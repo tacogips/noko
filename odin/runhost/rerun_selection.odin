@@ -175,7 +175,7 @@ fold_issue :: proc(f: ^Select_Fold, r: ^rs.Record, i: int) -> bool {
 		previous := &f.attempts[fact.last]
 		if previous.outcome != .Open {return false}
 		previous.outcome = .Revoked
-	case .Dispatch, .Progress, .Complete, .Stop, .Poll, .Park, .Answer_True, .Answer_False, .Replace_Reserve:
+	case .Dispatch, .Progress, .Complete, .Stop, .Poll, .Park, .Answer_True, .Answer_False, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry:
 		return false
 	}
 	f.tickets[t.serial].last = f.n_attempts

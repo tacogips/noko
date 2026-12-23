@@ -19,6 +19,10 @@ import check
 import history_fixtures as hf
 import sources
 
+sys.path.insert(0, str(sources.ROOT / "tests/launch_profiles/history_replay"))
+import scheduler  # noqa: E402
+import scheduler_checks  # noqa: E402
+
 ROOT = sources.ROOT
 MODEL = ROOT / "odin/runhost/profile_history.qnt"
 CONSUMER = "tests/launch_profiles/history_replay"
@@ -153,13 +157,24 @@ def main():
         need(res.returncode == 0 and "leaks=0 bad_frees=0" in res.stdout, f"replay {name}: {res.stdout}{res.stderr}")
         print(f"ok: replay {name}", flush=True)
 
-    shutil.rmtree(fixtures, ignore_errors=True)
-    shutil.copytree(pristine, fixtures, symlinks=True)
-    # Up to 60000 production CLI calls, each between two store snapshots.
-    res = run([ROOT / ".raven/raven", "quint", "test", MODEL, "safe", "1000", "60", "12345"],
-              env=dict(os.environ, HISTORY_FIXTURES=str(fixtures), RAVEN_RUNNER=CONSUMER), timeout=5400)
-    print(res.stdout + res.stderr, flush=True)
-    need(res.returncode == 0, "Raven random replay failed")
+    directed = [traces[name] for name in WITNESSES[:7]]
+    scheduler_checks.run(work, binary, pristine, directed)
+
+    # Up to 60000 production CLI calls, each between two store snapshots. Only
+    # this invocation selects the scheduling adapter as its runner.
+    env = dict(os.environ, RAVEN_RUNNER=f"{CONSUMER}/adapter")
+    env[scheduler.WORK_ENV] = str(work)
+    env[scheduler.DEADLINE_ENV] = str(scheduler.clock() + 5400 - 120)
+    # Owned here, outside the Raven process group, so a killed scheduler leaves no stores.
+    with scheduler.private_run() as private:
+        env[scheduler.RUN_ENV] = str(private.path)
+        code, out, err = scheduler.run_group(
+            [ROOT / ".raven/raven", "quint", "test", MODEL, "safe", "1000", "60", "12345"], env, ROOT, 5400, work)
+        print(out + err, flush=True)
+    need(code == 0, f"Raven random replay failed: {code}")
+    reports = [line for line in out.splitlines() if line.startswith("history batch ok: ")]
+    need(len(reports) == 1 and reports[0].startswith("history batch ok: traces=1000 "),
+         f"one validated batch report is required: {reports}")
 
     empty = work / "empty"
     empty.mkdir()

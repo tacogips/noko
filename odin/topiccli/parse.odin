@@ -26,6 +26,7 @@ Action :: enum u8 {
 	Resume,
 	Settle,
 	Archive,
+	Set_Policy,
 	Activity,
 }
 
@@ -43,6 +44,7 @@ ACTION_NAMES := [Action]string {
 	.Resume   = "resume",
 	.Settle   = "settle",
 	.Archive  = "archive",
+	.Set_Policy = "set-policy",
 	.Activity = "activity",
 }
 
@@ -62,8 +64,13 @@ Flag :: enum u8 {
 	Operation,
 	Write, // bare switch, takes no value
 	Expected,
+	Allow_Delegate_Tag, // repeatable
+	Allow_Node, // repeatable
+	Local_Only, // bare switch
+	Preferred_Workflow, // repeatable
+	Sync_Mode,
 }
-Flags :: bit_set[Flag;u16]
+Flags :: bit_set[Flag;u32]
 
 @(rodata)
 FLAG_NAMES := [Flag]string {
@@ -82,6 +89,11 @@ FLAG_NAMES := [Flag]string {
 	.Operation = "--operation",
 	.Write     = "--write",
 	.Expected  = "--expected",
+	.Allow_Delegate_Tag = "--allow-delegate-tag",
+	.Allow_Node         = "--allow-node",
+	.Local_Only         = "--local-only",
+	.Preferred_Workflow = "--preferred-workflow",
+	.Sync_Mode          = "--sync-mode",
 }
 
 MAX_STORE :: 1024
@@ -89,9 +101,13 @@ DEFAULT_LIMIT :: tp.MAX_HISTORY
 OPERATION_PREFIX :: "noko.topic."
 
 CONSENT_FLAGS :: Flags{.Profile, .Target, .Operation, .Write, .Expected}
+// Delegation settings accepted by create and set-policy.
+POLICY_FLAGS :: Flags{.Allow_Delegate_Tag, .Allow_Node, .Local_Only, .Preferred_Workflow, .Sync_Mode}
+REPEATABLE_FLAGS :: Flags{.Allow_Delegate_Tag, .Allow_Node, .Preferred_Workflow}
+SWITCH_FLAGS :: Flags{.Write, .Local_Only}
 
 is_write :: proc "contextless" (a: Action) -> bool {
-	return a >= .Create && a <= .Archive
+	return a >= .Create && a <= .Set_Policy
 }
 
 // Flags an action accepts and the subset it requires.
@@ -104,7 +120,7 @@ allowed :: proc "contextless" (a: Action) -> (all, required: Flags) {
 	case .Activity:
 		r := Flags{.Store, .Bot, .Topic, .Cursor, .Limit}
 		return r + {.Output}, r
-	case .Create, .Rename, .Reorder, .Pin, .Unpin, .Pause, .Snooze, .Resume, .Settle, .Archive:
+	case .Create, .Rename, .Reorder, .Pin, .Unpin, .Pause, .Snooze, .Resume, .Settle, .Archive, .Set_Policy:
 		base := Flags{.Store, .Bot, .Topic} + CONSENT_FLAGS
 		extra: Flags
 		#partial switch a {
@@ -119,7 +135,9 @@ allowed :: proc "contextless" (a: Action) -> (all, required: Flags) {
 		case .Snooze:
 			extra = {.Until}
 		}
-		return base + extra, base + extra
+		optional: Flags
+		if a == .Create || a == .Set_Policy {optional = POLICY_FLAGS}
+		return base + extra + optional, base + extra
 	}
 	return {}, {}
 }
@@ -129,6 +147,8 @@ Usage :: enum u8 {
 	Help_Root,
 	Help_Action,
 	Bad,
+	Repository_Required, // a well formed sync mode on a topic without a repository
+	Unsupported_Mode, // remote-ref in the repository grammar, a failure before IO
 }
 
 // A parsed invocation. Every string borrows argv.
@@ -145,6 +165,13 @@ Request :: struct {
 	cursor:   tp.Cursor,
 	limit:    int,
 	json:     bool,
+	policy:   tp.Policy,
+	// The repository grammar only. The path borrows argv.
+	positional: bool,
+	local:      bool, // the default store of the trusted home
+	variant:    Variant,
+	path:       string,
+	sync:       tp.Sync_Request,
 }
 
 // Canonical decimal through 2^63 minus 1. No sign, no leading zero, no space.
@@ -232,6 +259,18 @@ parse :: proc(args: []string) -> (req: Request, usage: Usage) {
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		return req, .Help_Action
 	}
+	if repository_form(req.action, args[1:]) {
+		return parse_repository(req.action, args[1:])
+	}
+	return parse_explicit(args)
+}
+
+// The explicit selector grammar. args[0] is an already recognized action.
+@(private)
+parse_explicit :: proc(args: []string) -> (req: Request, usage: Usage) {
+	for name, a in ACTION_NAMES {
+		if args[0] == name {req.action = a}
+	}
 
 	// Phase one: shape. Collect borrowed values, reject unknown, repeated,
 	// extraneous and valueless options. Nothing is decoded yet.
@@ -241,6 +280,9 @@ parse :: proc(args: []string) -> (req: Request, usage: Usage) {
 	}
 	seen: Flags
 	vals: [Flag]string
+	// Borrowed values of the repeatable flags in the order given.
+	repeated: [Flag][tp.MAX_ENTRIES]string
+	counts: [Flag]int
 	i := 1
 	for i < len(args) {
 		flag: Flag
@@ -256,21 +298,30 @@ parse :: proc(args: []string) -> (req: Request, usage: Usage) {
 				all += {flag}
 			}
 		}
-		if !known || flag not_in all || flag in seen {
+		if !known || flag not_in all || (flag in seen && flag not_in REPEATABLE_FLAGS) {
 			return {}, .Bad
 		}
 		seen += {flag}
 		i += 1
-		if flag == .Write {
+		if flag in SWITCH_FLAGS {
 			continue
 		}
 		if i >= len(args) {
 			return {}, .Bad
 		}
-		vals[flag] = args[i]
+		if flag in REPEATABLE_FLAGS {
+			if counts[flag] == tp.MAX_ENTRIES {return {}, .Bad}
+			repeated[flag][counts[flag]] = args[i]
+			counts[flag] += 1
+		} else {
+			vals[flag] = args[i]
+		}
 		i += 1
 	}
 	if required - seen != {} {
+		return {}, .Bad
+	}
+	if .Local_Only in seen && .Allow_Node in seen {
 		return {}, .Bad
 	}
 
@@ -334,6 +385,27 @@ parse :: proc(args: []string) -> (req: Request, usage: Usage) {
 		switch vals[.Output] {
 		case "json": req.json = true
 		case "text": req.json = false
+		case: return {}, .Bad
+		}
+	}
+	for k in 0 ..< counts[.Allow_Delegate_Tag] {
+		if !tp.list_add(&req.policy.tags, repeated[.Allow_Delegate_Tag][k]) {return {}, .Bad}
+	}
+	for k in 0 ..< counts[.Allow_Node] {
+		if !tp.list_add(&req.policy.nodes, repeated[.Allow_Node][k]) {return {}, .Bad}
+	}
+	for k in 0 ..< counts[.Preferred_Workflow] {
+		if !tp.list_add(&req.policy.workflows, repeated[.Preferred_Workflow][k]) {return {}, .Bad}
+	}
+	req.policy.restrict_nodes = .Allow_Node in seen || .Local_Only in seen
+	// Seeded defect: an empty allowlist becomes an absent one.
+	when MUTANT == "collapse_local_only" {
+		req.policy.restrict_nodes = .Allow_Node in seen
+	}
+	// The explicit selector form never changes a sync mode.
+	if .Sync_Mode in seen {
+		switch vals[.Sync_Mode] {
+		case "bundle", "presynced": return {}, .Repository_Required
 		case: return {}, .Bad
 		}
 	}

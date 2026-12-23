@@ -51,7 +51,7 @@ win_image :: proc(h: rs.Header, header_version: u16, frame_versions: []u16, reco
  copy(prior[:], header[112:])
  for r, i in records {
   body := write_record_body(r)
-  frame, digest, _ := encode_frame_envelope(body[:], prior, frame_versions[i])
+  frame, digest, _ := encode_frame_version(body[:], prior, frame_versions[i])
   copy(image[HEADER_BYTES+i*FRAME_BYTES:], frame[:])
   prior = digest
  }
@@ -118,7 +118,7 @@ window_versions_are_distinct_and_bound_into_digests :: proc(t: ^testing.T) {
  prior: Digest
  body := write_record_body(rs.Record{identity = h.identity, expected = 1, revision = 2})
  f1, d1, ok3 := encode_frame_envelope(body[:], prior)
- f2, d2, ok4 := encode_frame_envelope(body[:], prior, IMAGE_VERSION_WINDOW)
+ f2, d2, ok4 := encode_frame_version(body[:], prior, IMAGE_VERSION_WINDOW)
  testing.expect(t, ok3 && ok4 && d1 != d2)
  _, good := verify_frame_envelope(f1[:], prior)
  testing.expect(t, good)
@@ -143,7 +143,7 @@ window_versions_are_distinct_and_bound_into_digests :: proc(t: ^testing.T) {
  // Version two belongs to monitored runs; neither it nor any other unassigned
  // version can be built, and a correctly rehashed frame still never verifies.
  for version in ([4]u16{0, 2, 4, 255}) {
-  _, _, ok5 := encode_frame_envelope(body[:], prior, version)
+  _, _, ok5 := encode_frame_version(body[:], prior, version)
   testing.expect(t, !ok5)
   other := f2
   put_le(other[8:10], u64(version))
@@ -311,8 +311,8 @@ window_mixed_versions_forged_counts_and_checksums_fail :: proc(t: ^testing.T) {
   prior: Digest
   copy(prior[:], header[112:])
   route_body := write_record_body(records[0])
-  f1, d1, _ := encode_frame_envelope(route_body[:], prior, IMAGE_VERSION_WINDOW)
-  f2, d2, _ := encode_frame_envelope(body[:], d1, IMAGE_VERSION_WINDOW)
+  f1, d1, _ := encode_frame_version(route_body[:], prior, IMAGE_VERSION_WINDOW)
+  f2, d2, _ := encode_frame_version(body[:], d1, IMAGE_VERSION_WINDOW)
   seal, _ := encode_seal(3, d2)
   forged := make([]u8, HEADER_BYTES+2*FRAME_BYTES+SEAL_BYTES)
   copy(forged[:HEADER_BYTES], header[:])

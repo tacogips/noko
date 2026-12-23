@@ -5,7 +5,12 @@ package controlsession
 // odin/runtimesession. This package owns only the small value transitions of
 // one confirmed mutation.
 //
-//   0 <= replies <= settlements <= admissions <= dispatches <= reserved <= 1
+//   0 <= settlements <= admissions <= dispatches <= reserved <= 1
+//   dispatches + observations <= reserved
+//   replies <= settlements + observations
+//
+// An observation is a confirmed finished head answered without a write (see
+// docs/migration/noko-graphql-session-mutations.md).
 //
 // Pure: no IO, no host, store, cmd or vendor import. Every transition returns
 // whether it was accepted and leaves the whole value unchanged when refused.
@@ -34,6 +39,7 @@ Control :: struct {
 	admissions:  u8,
 	settlements: u8, // confirmed settlements only
 	replies:     u8,
+	observations: u8, // finished heads answered instead of a dispatch
 	closed:      bool, // a settlement of either kind was recorded
 	retired:     bool,
 }
@@ -64,7 +70,7 @@ cs_reserve :: proc "contextless" (c: ^Control, generation: u64) -> bool {
 
 // Spend the one dispatch immediately before entering runhost.
 cs_dispatch :: proc "contextless" (c: ^Control, generation: u64) -> bool {
-	if !cs_live(c, generation) || c.reserved != 1 || c.dispatches != 0 { return false }
+	if !cs_live(c, generation) || c.reserved != 1 || c.dispatches != 0 || c.observations != 0 { return false }
 	c.dispatches = 1
 	return true
 }
@@ -99,9 +105,18 @@ cs_settle :: proc "contextless" (c: ^Control, generation: u64, confirmed: bool) 
 	return true
 }
 
+// Record a confirmed finished head used instead of a dispatch. Only the resume
+// scope may accept this way. The head must be exact at the bound revision.
+cs_observe_terminal :: proc "contextless" (c: ^Control, generation, revision: u64, owner_exact: bool) -> bool {
+	if !cs_live(c, generation) || c.op != .Resume || c.reserved != 1 || c.dispatches != 0 || c.observations != 0 { return false }
+	if !owner_exact || revision != c.revision { return false }
+	c.observations = 1
+	return true
+}
+
 // The decision to hand a success to the transport. Late success is suppressed.
 cs_reply :: proc "contextless" (c: ^Control, generation: u64) -> bool {
-	if !cs_live(c, generation) || c.settlements != 1 || c.replies != 0 { return false }
+	if !cs_live(c, generation) || c.settlements + c.observations != 1 || c.replies != 0 { return false }
 	c.replies = 1
 	return true
 }
@@ -122,7 +137,9 @@ cs_can_rearm :: proc "contextless" (c: ^Control) -> bool {
 cs_invariant :: proc "contextless" (c: ^Control) -> bool {
 	if c == nil { return false }
 	if c.reserved > 1 || c.dispatches > c.reserved || c.admissions > c.dispatches { return false }
-	if c.settlements > c.admissions || c.replies > c.settlements { return false }
+	if c.settlements > c.admissions || c.replies > c.settlements + c.observations { return false }
+	if c.observations > 1 || c.dispatches + c.observations > c.reserved { return false }
+	if c.observations == 1 && c.op != .Resume { return false }
 	if c.settlements == 1 && !c.closed { return false }
 	if c.closed && c.dispatches != 1 { return false }
 	if c.admissions == 1 && (!cs_valid_operation(c.op) || c.revision == 0 || c.generation == 0) { return false }

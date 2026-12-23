@@ -80,14 +80,67 @@ verb_operation :: proc(verb: string) -> (Operation, bool) {
 	case "status": return .Status, true
 	case "cancel": return .Cancel, true
 	case "resume": return .Resume, true
+	case "reconcile": return .Reconcile, true
 	}
 	return .Run, false
+}
+
+// Exactly 64 lowercase hex digits. Nothing is partially filled on failure.
+@(private)
+hex32_parse :: proc(s: string) -> (out: [32]u8, ok: bool) {
+	if len(s) != 64 {
+		return {}, false
+	}
+	for i in 0 ..< 32 {
+		hi, hok := hex_nibble(s[2 * i])
+		lo, lok := hex_nibble(s[2 * i + 1])
+		if !hok || !lok {
+			return {}, false
+		}
+		out[i] = hi << 4 | lo
+	}
+	return out, true
+}
+
+// Fixed reconcile prefix after --store and --run-id. The order is exact and
+// each flag appears once. Returns the number of tokens consumed.
+@(private)
+RECONCILE_FLAGS :: [6]string{"--revision", "--digest", "--operation", "--dispatch-revision", "--dispatch-digest", "--confirm-failure"}
+
+@(private)
+parse_reconcile_prefix :: proc(rest: []string, args: ^Reconcile_Args) -> (used: int, ok: bool) {
+	flags := RECONCILE_FLAGS
+	if len(rest) < 11 {
+		return 0, false
+	}
+	for k in 0 ..< 5 {
+		if rest[2 * k] != flags[k] {
+			return 0, false
+		}
+	}
+	if rest[10] != flags[5] {
+		return 0, false
+	}
+	head_rev, rev_ok := canonical_run_id(rest[1])
+	head_digest, hd_ok := hex32_parse(rest[3])
+	operation, op_ok := hex32_parse(rest[5])
+	dispatch_rev, dr_ok := canonical_run_id(rest[7])
+	dispatch_digest, dd_ok := hex32_parse(rest[9])
+	if !rev_ok || !hd_ok || !op_ok || !dr_ok || !dd_ok {
+		return 0, false
+	}
+	args^ = {head_revision = head_rev, head_digest = head_digest, operation = operation, dispatch_revision = dispatch_rev, dispatch_digest = dispatch_digest}
+	return 11, true
 }
 
 parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 	// The durable window flag is claimed here (window_admit.odin). It is the
 	// only hook, and the rewritten tail comes back through this same parser.
 	if win, win_kind, taken := parse_window_flag(verb, tail); taken {
+		// This return bypasses the catalog checks below, so refuse its fields here.
+		if win_kind == .Ok && (win.has_snapshot || win.inputs.n_pairs != 0 || win.inputs.n_dependencies != 0) {
+			return {}, .Usage
+		}
 		return win, win_kind
 	}
 	if verb == "continue" {
@@ -122,6 +175,21 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 	}
 	req.run_id = id
 	rest := tail[4:]
+	// The version two contract is chosen only here, at creation, and only as
+	// the first token after the run id. Reopen never reads argv for it.
+	if op == .Run && len(rest) > 0 && rest[0] == "--pause-uncertain" {
+		req.pause_uncertain = true
+		rest = rest[1:]
+	}
+	prompt_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, options, pok := strip_prompt(op, rest, &prompt_buf)
+		if !pok {
+			return {}, .Usage
+		}
+		rest = stripped
+		req.prompt = options
+	}
 	progress_buf: [32]string
 	if op == .Run {
 		stripped, pr, pok := strip_progress(rest, &progress_buf)
@@ -130,9 +198,37 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		}
 		rest = stripped
 		req.progress = pr
+		// Monitored runs and the pause-uncertain contract never combine.
+		if req.progress.enabled && req.pause_uncertain {
+			return {}, .Usage
+		}
+	}
+	cat_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, cok := catalog_options(&req, rest, &cat_buf)
+		if !cok {
+			return {}, .Usage
+		}
+		rest = stripped
+		if req.progress.enabled && req.has_snapshot {
+			return {}, .Usage // monitored and catalog routes are exclusive
+		}
+		// A catalog binding never carries the version two contract, and a
+		// prompt repair never carries a catalog or its inputs.
+		has_inputs := req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0
+		if (req.pause_uncertain && req.has_snapshot) || (req.prompt != {} && (req.has_snapshot || has_inputs)) {
+			return {}, .Usage
+		}
+	}
+	if op == .Reconcile {
+		used, prefix_ok := parse_reconcile_prefix(rest, &req.reconcile)
+		if !prefix_ok {
+			return {}, .Usage
+		}
+		rest = rest[used:]
 	}
 	if (op == .Run || op == .Resume) && contains_profile_flag(rest) {
-		if req.progress.enabled {
+		if req.progress.enabled || req.pause_uncertain || req.prompt != {} {
 			return {}, .Usage // profiles are an unsupported opt-in combination
 		}
 		return parse_profile_grants(req, rest)
@@ -148,6 +244,14 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		}
 		rest = stripped
 		allow = a
+		// Model switching is not part of the version two contract.
+		if req.pause_uncertain && len(allow) != 0 {
+			return {}, .Usage
+		}
+	}
+	// The prompt opt-in excludes model switching, and a repair needs its grant.
+	if req.prompt != {} && (len(allow) != 0 || len(rest) == 0) {
+		return {}, .Usage
 	}
 	switch op {
 	case .Model_Inspect, .Model_Set, .Continue:
@@ -157,7 +261,7 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 		return req, .Ok
-	case .Resume:
+	case .Resume, .Reconcile:
 		// Grant-only: reject budget overrides, help and operands before
 		// delegating the grant grammar to flowrun.decide with a fixed
 		// dummy operand that is never opened.
@@ -212,11 +316,22 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		}
 		return req, .Ok
 	case .Run:
-		dec, code := fr.decide(rest)
+		// A catalog start has no FILE. A fixed operand stands in so the grant
+		// grammar is the same, and a user operand then leaves two and fails.
+		ext: [33]string
+		args := rest
+		if req.has_snapshot {
+			copy(ext[:], rest)
+			ext[len(rest)] = "catalog-dummy"
+			args = ext[:len(rest) + 1]
+		}
+		dec, code := fr.decide(args)
 		if code != .None || dec.help {
 			return {}, .Usage
 		}
-		req.file = dec.path
+		if !req.has_snapshot {
+			req.file = dec.path
+		}
 		req.max_steps = dec.max_steps
 		req.deadline_ms = dec.deadline_ms
 		req.has_grant = dec.has_grant
@@ -226,6 +341,9 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 				return {}, .Usage
 			}
 			req.allow_model = allow
+		}
+		if req.prompt != {} && !req.progress.enabled {
+			return {}, .Usage
 		}
 		if req.progress.enabled {
 			// A monitored agent turn needs a grant. Model switching is unsupported.

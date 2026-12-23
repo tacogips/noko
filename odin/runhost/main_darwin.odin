@@ -60,6 +60,9 @@ native_boot :: proc(ctx: rawptr) -> ([16]u8, bool) {
 
 @(private)
 native_platform :: proc() -> Platform {
+	when RUNHOST_DRIVER {
+		cut_init()
+	}
 	return {
 		snapshot = native_snapshot,
 		write = native_write,
@@ -115,8 +118,23 @@ process_main :: proc(verb: string, tail: []string) -> int {
 	case .Ok:
 	}
 	out: Report
+	when RUNHOST_DRIVER {driver_evidence_begin()}
 	// Only this entry may observe a historical profile run.
 	_ = execute_with(req, platform, context.allocator, &out, nil, true)
+	code := render_report(&out, platform, context.allocator)
+	when RUNHOST_DRIVER {driver_evidence_end()}
+	return code
+}
+
+// Catalog start. req comes from parse_request with has_snapshot set, or from a
+// typed caller, and host is the authorized adapter. Both are borrowed for the
+// call. Without a snapshot or a complete adapter this is a usage error that
+// touches no store. The report is rendered like any other durable run.
+catalog_main :: proc(req: Request, host: ^Catalog_Host) -> int {
+	fr.native_ignore_sigpipe()
+	platform := native_platform()
+	out: Report
+	_ = execute_catalog(req, host, platform, context.allocator, &out)
 	return render_report(&out, platform, context.allocator)
 }
 

@@ -7,12 +7,14 @@ package runhost
 // with injected clock and capture. Process level discovery lives elsewhere.
 
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import fr "../flowrun"
 import rs "../runstate"
 import st "../runstore"
+import ss "../sessionsnapshot"
 import sv "../sessionview"
 
 @(private="file")
@@ -430,6 +432,170 @@ session_views_read_family_singleton_and_missing_stores :: proc(t: ^testing.T) {
 	}
 	after: posix.stat_t
 	testing.expect(t, posix.stat(path, &after) != .OK)
+}
+
+@(test)
+session_snapshot_reads_confirmed_roots_and_separates_absence :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fam_store(t, &tmpl)
+	c := new(Fam_Ctx)
+	defer free(c)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	testing.expect(t, fam_run(c, {"run-child", "--store", root, "--run-id", "7", "parent", "child"}) == 0)
+	req, kind := parse_request("run", {"--store", root, "--run-id", "9", "parent"})
+	testing.expect(t, kind == .Ok)
+	out: Report
+	testing.expect(t, execute(req, fam_platform(c), context.allocator, &out) == 0)
+	// A root entry must be a literal or fail node, so CHILD_FAIL_DOC is not admissible here.
+	c.parent_doc = `{"format":"noko-local-v1","id":"parent","entryStepId":"a","nodes":[{"id":"lit","kind":"literal","text":"seed"},{"id":"f","kind":"fail"}],"steps":[{"id":"a","nodeId":"lit"},{"id":"b","nodeId":"f"}],"transitions":[{"fromStepId":"a","target":{"kind":"local","toStepId":"b"}}]}`
+	req, kind = parse_request("run", {"--store", root, "--run-id", "11", "parent"})
+	testing.expect(t, kind == .Ok)
+	failed_out: Report
+	testing.expect(t, execute(req, fam_platform(c), context.allocator, &failed_out) != 0)
+
+	open_descriptors :: proc() -> (n: int) {
+		for fd in 0 ..< 1024 {
+			if posix.fcntl(posix.FD(fd), .GETFD) != -1 { n += 1 }
+		}
+		return
+	}
+	descriptors := open_descriptors()
+
+	testing.expect_value(t, session_snapshot_read(root, 7), Snapshot_Read{outcome = .Confirmed, id = 7, cause = .Succeeded})
+	testing.expect_value(t, session_snapshot_read(root, 9), Snapshot_Read{outcome = .Confirmed, id = 9, cause = .Succeeded})
+	testing.expect_value(t, session_snapshot_read(root, 11), Snapshot_Read{outcome = .Confirmed, id = 11, cause = .Failed})
+	testing.expect_value(t, session_snapshot_read(root, 99), Snapshot_Read{outcome = .Missing})
+	testing.expect_value(t, session_snapshot_read(root, 0), Snapshot_Read{})
+	absent_root := strings.concatenate({root, "/absent"}, context.temp_allocator)
+	testing.expect_value(t, session_snapshot_read(absent_root, 7), Snapshot_Read{})
+
+	// Every partial run is a store failure, never a missing session.
+	receipt := strings.clone_to_cstring(strings.concatenate({root, "/h-0000000000000009/receipt"}, context.temp_allocator), context.temp_allocator)
+	testing.expect(t, posix.unlink(receipt) == .OK)
+	testing.expect_value(t, session_snapshot_read(root, 9), Snapshot_Read{})
+	for partial, i in ([]string{"/h-000000000000000b", "/0000000000000007"}) {
+		from := strings.clone_to_cstring(strings.concatenate({root, partial}, context.temp_allocator), context.temp_allocator)
+		to := strings.clone_to_cstring(strings.concatenate({root, "/moved-a" if i == 0 else "/moved-b"}, context.temp_allocator), context.temp_allocator)
+		testing.expect(t, posix.rename(from, to) == 0)
+		testing.expect_value(t, session_snapshot_read(root, 11 if i == 0 else 7), Snapshot_Read{})
+	}
+	// Success, absence and every failure path close what they opened.
+	testing.expect_value(t, open_descriptors(), descriptors)
+}
+
+// Replaces one store file with a new inode that holds the same bytes. It runs
+// once from a frame observer, so the pins are held and the final check is next.
+@(private="file")
+Swap :: struct {
+	path:    string, // empty replaces nothing
+	done:    bool,
+	swapped: bool,
+}
+
+@(private="file")
+swap_now :: proc(s: ^Swap) {
+	if s.done {return}
+	s.done = true
+	if len(s.path) == 0 {return}
+	data, err := os.read_entire_file(s.path, context.temp_allocator)
+	if err != nil {return}
+	next := strings.concatenate({s.path, ".next"}, context.temp_allocator)
+	if os.write_entire_file(next, data, {.Read_User, .Write_User}) != nil {return}
+	from := strings.clone_to_cstring(next, context.temp_allocator)
+	to := strings.clone_to_cstring(s.path, context.temp_allocator)
+	s.swapped = posix.rename(from, to) == 0
+}
+
+@(private="file")
+swap_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Record) {
+	swap_now((^Swap)(ctx))
+}
+
+@(private="file")
+swap_family_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Family_Record) {
+	swap_now((^Swap)(ctx))
+}
+
+// A family store holds run 7 and a singleton store holds run 9.
+@(private="file")
+snapshot_fixture :: proc(t: ^testing.T, tmpl: ^[posix.PATH_MAX + 1]u8, c: ^Fam_Ctx, id: u64) -> string {
+	root := fam_store(t, tmpl)
+	c.parent_doc, c.child_doc = PARENT_DOC, CHILD_OK_DOC
+	if id == 7 {
+		testing.expect(t, fam_run(c, {"run-child", "--store", root, "--run-id", "7", "parent", "child"}) == 0)
+	} else {
+		req, kind := parse_request("run", {"--store", root, "--run-id", "9", "parent"})
+		testing.expect(t, kind == .Ok)
+		out: Report
+		testing.expect(t, execute(req, fam_platform(c), context.allocator, &out) == 0)
+	}
+	return root
+}
+
+@(test)
+session_snapshot_rejects_a_file_replaced_before_the_final_check :: proc(t: ^testing.T) {
+	Target :: struct {
+		id:   u64,
+		file: string,
+	}
+	targets := [?]Target{
+		{9, "/h-0000000000000009/binding"}, {9, "/h-0000000000000009/receipt"}, {9, "/0000000000000009/journal"},
+		{7, "/h-0000000000000007/fbind"}, {7, "/h-0000000000000007/frcpt"}, {7, "/0000000000000007/journal"},
+	}
+	for target in targets {
+		tmpl: [posix.PATH_MAX + 1]u8
+		c := new(Fam_Ctx)
+		defer free(c)
+		root := snapshot_fixture(t, &tmpl, c, target.id)
+		want := Snapshot_Read{outcome = .Confirmed, id = target.id, cause = .Succeeded}
+
+		// Control: the observer runs and changes nothing.
+		control: Swap
+		testing.expect_value(t, session_snapshot_read_observed(root, target.id, swap_observe, swap_family_observe, &control), want)
+		testing.expect(t, control.done)
+
+		swap := Swap{path = strings.concatenate({root, target.file}, context.temp_allocator)}
+		got := session_snapshot_read_observed(root, target.id, swap_observe, swap_family_observe, &swap)
+		testing.expectf(t, swap.swapped, "%s was not replaced", target.file)
+		testing.expectf(t, got == Snapshot_Read{}, "%s: %v", target.file, got)
+		// The same bytes are sound for a fresh read, so only the replacement failed.
+		testing.expect_value(t, session_snapshot_read(root, target.id), want)
+	}
+}
+
+@(test)
+session_snapshot_rejects_unsupported_journal_layouts :: proc(t: ^testing.T) {
+	Layout :: enum {Window, Unknown_Version, Unknown_Magic}
+	for id in ([]u64{7, 9}) {
+		for layout in Layout {
+			// A family image has its own header. The window layout is singleton only.
+			if id == 7 && layout == .Window {continue}
+			tmpl: [posix.PATH_MAX + 1]u8
+			c := new(Fam_Ctx)
+			defer free(c)
+			root := snapshot_fixture(t, &tmpl, c, id)
+			path := strings.concatenate({root, "/0000000000000007/journal" if id == 7 else "/0000000000000009/journal"}, context.temp_allocator)
+			data, err := os.read_entire_file(path, context.temp_allocator)
+			if !testing.expect(t, err == nil && len(data) > st.HEADER_BYTES) {continue}
+			testing.expect_value(t, session_snapshot_read(root, id).outcome, ss.Outcome.Confirmed)
+			switch layout {
+			case .Window:
+				header, mode, ok := st.decode_image_header(data[:st.HEADER_BYTES])
+				testing.expect(t, ok && mode == .Normal)
+				window, encoded := st.encode_window_header(header)
+				testing.expect(t, encoded)
+				copy(data, window[:])
+			case .Unknown_Version:
+				data[8], data[9] = 0xff, 0xff
+			case .Unknown_Magic:
+				data[7] = '9'
+			}
+			testing.expect(t, os.write_entire_file(path, data) == nil)
+			// A store failure, never a missing session or a downgraded answer.
+			got := session_snapshot_read(root, id)
+			testing.expectf(t, got == Snapshot_Read{}, "run %d %v: %v", id, layout, got)
+		}
+	}
 }
 
 @(test)

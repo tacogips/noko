@@ -13,7 +13,7 @@ open_selected_image :: proc "contextless" (dir: i32, device: u64, uid: u32, kind
  found := false
  for attempt in 0..=16 {
   s: posix.stat_t
-  if posix.fstatat(posix.FD(dir), "journal", &s, {.SYMLINK_NOFOLLOW}) == .OK {
+  if sys_lstatat(posix.FD(dir), "journal", &s) == .OK {
    before, found = stat_metadata(s)
    if !found {return -1, .Policy}
    break
@@ -24,7 +24,7 @@ open_selected_image :: proc "contextless" (dir: i32, device: u64, uid: u32, kind
  }
  if !found {return -1, .IO}
  if !private_metadata(before, kind, device, uid, true) {return -1, .Policy}
- selected := posix.openat(posix.FD(dir), "journal", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ selected := sys_openat(posix.FD(dir), "journal", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if selected < 0 {return -1, checked_open_error(io_errno()^, false)}
  opened, ok := fd_metadata(i32(selected))
  if !ok {

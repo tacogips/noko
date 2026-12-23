@@ -218,7 +218,7 @@ review_publish :: proc(owner: ^Owner, token: u64, dir, source: i32, run_id: u64,
 		absent := false
 		for attempt in 0..=16 {
 			js: posix.stat_t
-			if posix.fstatat(posix.FD(dir), "journal", &js, {.SYMLINK_NOFOLLOW}) == .OK {status.reason = .Stale; return}
+			if sys_lstatat(posix.FD(dir), "journal", &js) == .OK {status.reason = .Stale; return}
 			err := io_errno()^
 			if err == 2 {absent = true; break}
 			if err != 4 || attempt == 16 {status.reason = .IO; return}
@@ -426,7 +426,7 @@ review_append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current:
 	body_end := size - SEAL_BYTES
 	copy(candidate[:body_end], pin.data[:body_end])
 	copy(candidate[body_end:], frame[:])
-	seal, sealed := encode_review_seal(record.revision, digest)
+	seal, sealed := encode_review_seal(record.revision, digest, record.target != .Invalid)
 	if !sealed {result.status.reason = .Invalid; return}
 	copy(candidate[body_end+REVIEW_FRAME_BYTES:], seal[:])
 	if _, checked, valid := validate_review_envelope(candidate); !valid || checked.revision != record.revision || checked.digest != digest {result.status.reason = .Invalid; return}

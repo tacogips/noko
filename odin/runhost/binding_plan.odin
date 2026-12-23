@@ -106,6 +106,8 @@ Binding_Kind :: enum u8 {
 	Model,
 	Profile,
 	Monitored, // NOKOHST4 only: legacy policy contract, never a plan binding
+	// Typed HTTP turns (NOKOHTP1, http_manifest.odin). A distinct domain.
+	Http,
 }
 
 Binding_Info :: struct {
@@ -136,6 +138,8 @@ binding_class :: proc(bytes: []u8) -> (kind: Binding_Kind, version: Policy_Versi
 		return .Model, .Plan_1
 	case BINDING_MAGIC_PLAN_PROFILE:
 		return .Profile, .Plan_1
+	case BINDING_MAGIC_HTTP:
+		return .Http, .Plan_1
 	}
 	return .Invalid, .Invalid
 }
@@ -146,6 +150,7 @@ plan_magic :: proc(kind: Binding_Kind) -> string {
 	case .Ordinary: return BINDING_MAGIC_PLAN
 	case .Model: return BINDING_MAGIC_PLAN_MODEL
 	case .Profile: return BINDING_MAGIC_PLAN_PROFILE
+	case .Http: return BINDING_MAGIC_HTTP
 	}
 	return ""
 }

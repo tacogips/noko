@@ -25,22 +25,50 @@ hash_bytes :: proc (data: []u8) -> Digest {
 	return result
 }
 
-// Encode only validated metadata in the exact version-one wire layout.
-encode_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool) {
-	return encode_header_version(h, IMAGE_VERSION_NORMAL)
+@(private)
+header_magic :: proc "contextless" (c: Contract) -> string {return "NOKORUN2" if c == .V2 else "NOKORUN1"}
+@(private)
+frame_magic :: proc "contextless" (c: Contract) -> string {return "NOKOREC2" if c == .V2 else "NOKOREC1"}
+@(private)
+seal_magic :: proc "contextless" (c: Contract) -> string {return "NOKOEND2" if c == .V2 else "NOKOEND1"}
+@(private)
+wire_version :: proc "contextless" (c: Contract) -> u64 {return 2 if c == .V2 else 1}
+@(private)
+contract_known :: proc "contextless" (c: Contract) -> bool {return c == .V1 || c == .V2}
+
+// The only supported (contract, image mode, monitored) rows. Every other
+// combination, including unknown enum values, is refused.
+@(private)
+format_valid :: proc "contextless" (contract: Contract, mode: Image_Mode, monitored: bool) -> bool {
+	switch contract {
+	case .V1: return mode == .Normal || (mode == .Window && !monitored)
+	case .V2: return mode == .Normal && !monitored
+	}
+	return false
 }
 
-// The version is part of the hashed header bytes. The caller names the image
-// version, one of the two in window_image.odin. A monitored header is a normal
-// image written as HEADER_VERSION_MONITORED and is never a window image.
+// Encode only validated metadata of a normal image. The default is the exact
+// version-one layout. A version two header is never monitored.
+encode_header :: proc (h: rs.Header, contract := Contract.V1) -> (out: [HEADER_BYTES]u8, ok: bool) {
+	if !format_valid(contract, .Normal, h.monitored) {return {}, false}
+	return encode_header_wire(h, header_magic(contract), HEADER_VERSION_MONITORED if h.monitored else wire_version(contract))
+}
+
+// The version is part of the hashed header bytes. The caller names the version
+// one image version, one of the two in window_image.odin. A monitored header is
+// a normal image written as HEADER_VERSION_MONITORED and is never a window image.
 @(private)
 encode_header_version :: proc (h: rs.Header, version: u16) -> (out: [HEADER_BYTES]u8, ok: bool) {
-	if !rs.header_valid(h) {return {}, false}
-	if version != IMAGE_VERSION_NORMAL && version != IMAGE_VERSION_WINDOW {return {}, false}
-	if h.monitored && version != IMAGE_VERSION_NORMAL {return {}, false}
-	copy(out[0:8], transmute([]u8)string("NOKORUN1"))
-	wire := u64(version)
-	if h.monitored {wire = HEADER_VERSION_MONITORED}
+	if version == IMAGE_VERSION_NORMAL {return encode_header(h)}
+	if version != IMAGE_VERSION_WINDOW || h.monitored {return {}, false}
+	return encode_header_wire(h, header_magic(.V1), u64(version))
+}
+
+@(private)
+encode_header_wire :: proc (h: rs.Header, magic: string, wire: u64) -> (out: [HEADER_BYTES]u8, ok: bool) {
+	// The normal and window headers cannot preserve a prompt repair receipt.
+	if !rs.header_valid(h) || h.prompt_retry {return {}, false}
+	copy(out[0:8], transmute([]u8)magic)
 	put_le(out[8:10], wire)
 	put_le(out[10:12], FRAME_BYTES)
 	put_le(out[12:20], h.identity.run_id)
@@ -55,21 +83,40 @@ encode_header_version :: proc (h: rs.Header, version: u16) -> (out: [HEADER_BYTE
 	return out, true
 }
 
-// No partial header escapes on failure.
+// Accept only a version-one header. No partial header escapes on failure.
 decode_header :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
-	if len(bytes) != HEADER_BYTES || get_le(bytes[8:10]) == u64(IMAGE_VERSION_WINDOW) {return {}, false}
-	return decode_header_any(bytes)
+	header, contract, valid := decode_header_any(bytes)
+	if !valid || contract != .V1 {return {}, false}
+	return header, true
 }
 
-// Accepts exactly the known versions. Callers read the version separately.
+// Accept either contract of a non-window image and report which one the hashed
+// bytes declare. No partial header escapes on failure.
+decode_header_any :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, ok: bool) {
+	header, found, mode, valid := decode_header_row(bytes)
+	if !valid || mode != .Normal {return {}, {}, false}
+	return header, found, true
+}
+
+// The one full-row header decoder. The V1 tag admits the normal, monitored and
+// window versions. The V2 tag admits only version 2 and is never monitored.
 @(private)
-decode_header_any :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
-	if len(bytes) != HEADER_BYTES || string(bytes[:8]) != "NOKORUN1" ||
-	   (get_le(bytes[8:10]) != u64(IMAGE_VERSION_NORMAL) && get_le(bytes[8:10]) != HEADER_VERSION_MONITORED &&
-	    get_le(bytes[8:10]) != u64(IMAGE_VERSION_WINDOW)) ||
-	   get_le(bytes[10:12]) != FRAME_BYTES {return {}, false}
+decode_header_row :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, mode: Image_Mode, ok: bool) {
+	if len(bytes) != HEADER_BYTES || get_le(bytes[10:12]) != FRAME_BYTES {return {}, {}, {}, false}
+	switch string(bytes[:8]) {
+	case "NOKORUN1": contract = .V1
+	case "NOKORUN2": contract = .V2
+	case: return {}, {}, {}, false
+	}
+	version := get_le(bytes[8:10])
+	switch {
+	case version == wire_version(contract):
+	case contract == .V1 && version == HEADER_VERSION_MONITORED: h.monitored = true
+	case contract == .V1 && version == u64(IMAGE_VERSION_WINDOW): mode = .Window
+	case: return {}, {}, {}, false
+	}
 	digest := hash_bytes(bytes[:112])
-	for b, i in digest {if b != bytes[112+i] {return {}, false}}
+	for b, i in digest {if b != bytes[112+i] {return {}, {}, {}, false}}
 	h.identity.run_id = get_le(bytes[12:20])
 	copy(h.identity.definition[:], bytes[20:52])
 	copy(h.identity.policy[:], bytes[52:84])
@@ -77,14 +124,13 @@ decode_header_any :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
 	h.start_ms = get_le(bytes[88:96])
 	h.deadline_ms = get_le(bytes[96:104])
 	h.stall_ms = get_le(bytes[104:112])
-	h.monitored = get_le(bytes[8:10]) == HEADER_VERSION_MONITORED
-	if !rs.header_valid(h) {return {}, false}
-	return h, true
+	if !rs.header_valid(h) {return {}, {}, {}, false}
+	return h, contract, mode, true
 }
 
-encode_seal :: proc (revision: u64, digest: Digest) -> (out: [SEAL_BYTES]u8, ok: bool) {
-	if _, valid := image_size(revision); !valid {return {}, false}
-	copy(out[0:8], transmute([]u8)string("NOKOEND1"))
+encode_seal :: proc (revision: u64, digest: Digest, contract := Contract.V1) -> (out: [SEAL_BYTES]u8, ok: bool) {
+	if _, valid := image_size(revision); !valid || !contract_known(contract) {return {}, false}
+	copy(out[0:8], transmute([]u8)seal_magic(contract))
 	put_le(out[8:16], revision)
 	for b, i in digest {out[16+i] = b}
 	hash := hash_bytes(out[:48])
@@ -92,8 +138,8 @@ encode_seal :: proc (revision: u64, digest: Digest) -> (out: [SEAL_BYTES]u8, ok:
 	return out, true
 }
 
-decode_seal :: proc (bytes: []u8, physical_size: u64) -> (revision: u64, digest: Digest, ok: bool) {
-	if len(bytes) != SEAL_BYTES || string(bytes[:8]) != "NOKOEND1" {return 0, {}, false}
+decode_seal :: proc (bytes: []u8, physical_size: u64, contract := Contract.V1) -> (revision: u64, digest: Digest, ok: bool) {
+	if len(bytes) != SEAL_BYTES || !contract_known(contract) || string(bytes[:8]) != seal_magic(contract) {return 0, {}, false}
 	r := get_le(bytes[8:16])
 	expected_size, valid := image_size(r)
 	if !valid || physical_size != expected_size {return 0, {}, false}
@@ -105,15 +151,22 @@ decode_seal :: proc (bytes: []u8, physical_size: u64) -> (revision: u64, digest:
 
 // Check the envelope and chain digest before any record body is interpreted.
 // Semantic validation and replay remain mandatory after this check.
-verify_frame_envelope :: proc (frame: []u8, previous: Digest) -> (digest: Digest, ok: bool) {
-	return verify_frame_version(frame, previous, IMAGE_VERSION_NORMAL)
+verify_frame_envelope :: proc (frame: []u8, previous: Digest, contract := Contract.V1) -> (digest: Digest, ok: bool) {
+	if !contract_known(contract) {return {}, false}
+	return verify_frame_wire(frame, previous, frame_magic(contract), wire_version(contract))
 }
 
-// The frame version must equal the header version of the same image.
+// Window frames carry the version of their header under the version one tag.
 @(private)
 verify_frame_version :: proc (frame: []u8, previous: Digest, version: u16) -> (digest: Digest, ok: bool) {
-	if len(frame) != FRAME_BYTES || string(frame[:8]) != "NOKOREC1" ||
-	   get_le(frame[8:10]) != u64(version) || get_le(frame[10:12]) != 1042 ||
+	if version != IMAGE_VERSION_NORMAL && version != IMAGE_VERSION_WINDOW {return {}, false}
+	return verify_frame_wire(frame, previous, frame_magic(.V1), u64(version))
+}
+
+@(private)
+verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version: u64) -> (digest: Digest, ok: bool) {
+	if len(frame) != FRAME_BYTES || string(frame[:8]) != magic ||
+	   get_le(frame[8:10]) != version || get_le(frame[10:12]) != 1042 ||
 	   get_le(frame[12:14]) != 0 {return {}, false}
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
@@ -128,10 +181,22 @@ verify_frame_version :: proc (frame: []u8, previous: Digest, version: u16) -> (d
 // This constructs only the envelope. Callers must first establish that the
 // body is the canonical encoding of a validated runstate record.
 @(private)
-encode_frame_envelope :: proc (body: []u8, previous: Digest, version: u16 = IMAGE_VERSION_NORMAL) -> (frame: [FRAME_BYTES]u8, digest: Digest, ok: bool) {
-	if len(body) != 1042 || (version != IMAGE_VERSION_NORMAL && version != IMAGE_VERSION_WINDOW) {return {}, {}, false}
-	copy(frame[:8], transmute([]u8)string("NOKOREC1"))
-	put_le(frame[8:10], u64(version))
+encode_frame_envelope :: proc (body: []u8, previous: Digest, contract := Contract.V1) -> (frame: [FRAME_BYTES]u8, digest: Digest, ok: bool) {
+	if !contract_known(contract) {return {}, {}, false}
+	return encode_frame_wire(body, previous, frame_magic(contract), wire_version(contract))
+}
+
+@(private)
+encode_frame_version :: proc (body: []u8, previous: Digest, version: u16) -> (frame: [FRAME_BYTES]u8, digest: Digest, ok: bool) {
+	if version != IMAGE_VERSION_NORMAL && version != IMAGE_VERSION_WINDOW {return {}, {}, false}
+	return encode_frame_wire(body, previous, frame_magic(.V1), u64(version))
+}
+
+@(private)
+encode_frame_wire :: proc (body: []u8, previous: Digest, magic: string, version: u64) -> (frame: [FRAME_BYTES]u8, digest: Digest, ok: bool) {
+	if len(body) != 1042 {return {}, {}, false}
+	copy(frame[:8], transmute([]u8)magic)
+	put_le(frame[8:10], version)
 	put_le(frame[10:12], 1042)
 	copy(frame[14:1056], body)
 	ctx: sha2.Context_256

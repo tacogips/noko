@@ -13,7 +13,7 @@ rebuild :: proc(
 	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
 	expected_revision: u64, read: Read_Record, ctx: rawptr,
 ) -> (head: ^Workspace, ok: bool) {
-	return rebuild_from(a, b, plan, header, expected, expected_revision, read, ctx, nil)
+	return rebuild_mode(a, b, plan, header, expected, expected_revision, read, ctx, false)
 }
 
 // Same replay for a derived journal. The seed is checked and applied by
@@ -23,13 +23,16 @@ rebuild_derived :: proc(
 	expected_revision: u64, read: Read_Record, ctx: rawptr,
 ) -> (head: ^Workspace, ok: bool) {
 	checked := seed
-	return rebuild_from(a, b, plan, header, expected, expected_revision, read, ctx, &checked)
+	return rebuild_mode(a, b, plan, header, expected, expected_revision, read, ctx, false, &checked)
 }
 
+// The version two contract never mixes with a monitored header or a derived
+// seed. Either mixture is refused and never reinterpreted.
 @(private)
-rebuild_from :: proc(
+rebuild_mode :: proc(
 	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
-	expected_revision: u64, read: Read_Record, ctx: rawptr, seed: ^Seed,
+	expected_revision: u64, read: Read_Record, ctx: rawptr, pause_uncertain: bool,
+	seed: ^Seed = nil,
 ) -> (head: ^Workspace, ok: bool) {
 	if a == nil || b == nil || a == b {return nil, false}
 	defer if !ok {
@@ -39,8 +42,10 @@ rebuild_from :: proc(
 	if header.identity != expected || expected_revision < 1 || expected_revision > MAX_REVISION || read == nil {
 		return nil, false
 	}
+	if pause_uncertain && (header.monitored || seed != nil) {return nil, false}
 	created := create(a, plan, header) if seed == nil else create_derived(a, plan, header, seed^)
 	if !created {return nil, false}
+	a.pause_uncertain = pause_uncertain
 	current, scratch := a, b
 	for current.revision < expected_revision {
 		r, bytes, status := read(ctx)

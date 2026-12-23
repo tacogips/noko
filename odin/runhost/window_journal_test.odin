@@ -445,6 +445,12 @@ window_journal_rejects_forged_foreign_and_stale_records :: proc(t: ^testing.T) {
 	replace := c.record
 	replace.event.op, replace.event.outcome = .Replace_Reserve, .None
 	testing.expect_value(t, window_journal_append(&fx.j, replace), Adv.Error)
+	for op in ([2]rs.Operation{.Prompt_Reject, .Prompt_Retry}) {
+		testing.expect_value(t, wj_adv(fx, {event = {op = op, key = key}}), Adv.Stale)
+		forged_prompt := replace
+		forged_prompt.event.op = op
+		testing.expect_value(t, window_journal_append(&fx.j, forged_prompt), Adv.Error)
+	}
 	testing.expect_value(t, fx.barriers, hits)
 	testing.expect_value(t, fx.s.head.revision, at)
 	testing.expect_value(t, wj_store_revision(fx), at)

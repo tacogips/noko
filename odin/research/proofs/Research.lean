@@ -1,0 +1,113 @@
+/-! Comparisons of `odin/research/decide.odin`: append admission and promotion
+recovery. These theorems do not claim IO durability. -/
+
+namespace NokoResearch
+
+def limit : Int := 9223372036854775807
+
+structure Facts where
+  owner : Nat
+  topic : Nat
+  isOpen : Bool
+  failed : Bool
+  archived : Bool
+  conflict : Bool
+  revision : Nat
+  last : Int
+
+structure Request where
+  owner : Nat
+  topic : Nat
+  revision : Nat
+  width : Int
+
+/-- The exact conditions the production comparison requires. -/
+def Admissible (f : Facts) (r : Request) : Prop :=
+  f.owner = r.owner ∧ f.topic = r.topic ∧ f.isOpen = true ∧ f.failed = false ∧
+  f.archived = false ∧ f.conflict = false ∧ f.revision = r.revision ∧ f.last ≤ limit - r.width
+
+instance (f : Facts) (r : Request) : Decidable (Admissible f r) := by
+  unfold Admissible
+  infer_instance
+
+def successors (last width : Int) : List Int :=
+  if width = 1 then [last + 1] else [last + 1, last + 2]
+
+def appendBatch (turns : List Int) (f : Facts) (r : Request) : List Int :=
+  if Admissible f r then turns ++ successors f.last r.width else turns
+
+theorem production_bound (last width : Int) :
+    ¬ last > limit - width ↔ last ≤ limit - width := by
+  omega
+
+theorem refusal_unchanged (turns : List Int) (f : Facts) (r : Request) (h : ¬ Admissible f r) :
+    appendBatch turns f r = turns := by
+  unfold appendBatch
+  split
+  · contradiction
+  · rfl
+
+theorem successors_ordered_in_range (f : Facts) (r : Request) (h : Admissible f r)
+    (hw : r.width = 1 ∨ r.width = 2) :
+    (successors f.last r.width).Pairwise (· < ·) ∧
+    ∀ s ∈ successors f.last r.width, f.last < s ∧ s ≤ limit := by
+  have hb : f.last ≤ limit - r.width := h.2.2.2.2.2.2.2
+  unfold successors
+  cases hw with
+  | inl one =>
+    rw [one] at hb ⊢
+    simp
+    omega
+  | inr two =>
+    rw [two] at hb ⊢
+    simp
+    omega
+
+inductive Recovery where
+  | apply
+  | replace
+  | adopt
+  | corrupt
+  | indeterminate
+  deriving DecidableEq
+
+def recover (v current edit revision : Nat) (present content : Bool) : Recovery :=
+  if current = v then .apply
+  else if current < v then .corrupt
+  else if present = false then .replace
+  else if edit = v + 1 ∧ revision = 0 then (if content = true then .adopt else .replace)
+  else .indeterminate
+
+theorem apply_only_at_recorded_version (v current edit revision : Nat) (present content : Bool) :
+    recover v current edit revision present content = .apply ↔ current = v := by
+  unfold recover
+  by_cases h : current = v
+  · simp [h]
+  · cases present <;> cases content <;> by_cases h2 : current < v <;>
+      by_cases h3 : edit = v + 1 ∧ revision = 0 <;> simp [h, h2, h3]
+
+theorem adopt_only_the_as_created_card (v current edit revision : Nat) (present content : Bool) :
+    recover v current edit revision present content = .adopt ↔
+      v < current ∧ present = true ∧ (edit = v + 1 ∧ revision = 0) ∧ content = true := by
+  unfold recover
+  by_cases h1 : current = v
+  · subst h1
+    simp
+  · by_cases h2 : current < v
+    · have h3 : ¬ v < current := by omega
+      simp [h1, h2, h3]
+    · have h3 : v < current := by omega
+      cases present <;> cases content <;> by_cases h4 : edit = v + 1 ∧ revision = 0 <;>
+        simp [h1, h2, h3, h4]
+
+private def base : Facts := ⟨7, 1, true, false, false, false, 3, 0⟩
+
+#guard decide (Admissible base ⟨7, 1, 3, 2⟩)
+#guard decide (Admissible { base with last := limit - 2 } ⟨7, 1, 3, 2⟩)
+#guard !decide (Admissible { base with last := limit - 1 } ⟨7, 1, 3, 2⟩)
+#guard !decide (Admissible base ⟨8, 1, 3, 2⟩)
+#guard decide (recover 9 9 0 0 false false = .apply)
+#guard decide (recover 9 12 10 0 true true = .adopt)
+#guard decide (recover 9 12 11 0 true true = .indeterminate)
+
+end NokoResearch

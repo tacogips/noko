@@ -6,13 +6,19 @@ import rs "../runstate"
 // The caller must create an empty, exclusive private file and verify its size,
 // binding and durability before publishing. This helper grants no authority.
 @(private)
-stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer, mode: Image_Mode = .Normal) -> (summary: Summary, reason: Reason) {
- if fd < 0 || transfer == nil {return {}, .Invalid}
- bytes, ok := encode_header_version(header, image_version(mode))
+stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer, contract := Contract.V1, mode: Image_Mode = .Normal) -> (summary: Summary, reason: Reason) {
+ if fd < 0 || transfer == nil || !format_valid(contract, mode, header.monitored) {return {}, .Invalid}
+ bytes: [HEADER_BYTES]u8
+ ok: bool
+ if mode == .Window {
+  bytes, ok = encode_header_version(header, IMAGE_VERSION_WINDOW)
+ } else {
+  bytes, ok = encode_header(header, contract)
+ }
  if !ok {return {}, .Invalid}
  digest: Digest
  copy(digest[:], bytes[112:144])
- seal, valid := encode_seal(1, digest)
+ seal, valid := encode_seal(1, digest, contract)
  if !valid {return {}, .Invalid}
  if _, written := transfer_all(fd, bytes[:], 0, true, transfer); !written {return {}, .IO}
  if _, written := transfer_all(fd, seal[:], HEADER_BYTES, true, transfer); !written {return {}, .IO}
@@ -21,5 +27,5 @@ stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer, mode: Imag
  if _, read := transfer_all_checked(fd, read_header[:], 0, false, transfer); read != .None {return {}, read}
  if _, read := transfer_all_checked(fd, read_seal[:], HEADER_BYTES, false, transfer); read != .None {return {}, read}
  if read_header != bytes || read_seal != seal {return {}, .Corrupt}
- return {identity = header.identity, revision = 1, digest = digest, mode = mode}, .None
+ return {identity = header.identity, revision = 1, digest = digest, mode = mode, contract = contract}, .None
 }

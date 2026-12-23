@@ -220,6 +220,12 @@ REASON_SLUGS := [wb.Reason]string {
 	.Bad_Predecessor    = "bad_predecessor",
 	.Clock_Regressed    = "clock_regressed",
 	.Conflict           = "conflict",
+	.Unsatisfied_Dependency = "unsatisfied_dependency",
+	.Self_Dependency    = "self_dependency",
+	.Duplicate_Dependency = "duplicate_dependency",
+	.Dependency_Cycle   = "dependency_cycle",
+	.Not_Linked         = "not_linked",
+	.Not_Dependent      = "not_dependent",
 }
 
 @(rodata)
@@ -258,6 +264,7 @@ outcome_of_reason :: proc(r: wb.Reason) -> Outcome {
 	case .Unsupported: return .Unsupported
 	case .Indeterminate: return .Indeterminate
 	case .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Invalid, .Lease_Expired, .Not_Interrupted, .Name_Busy, .Bad_Predecessor, .Clock_Regressed, .Conflict: return .Rejected
+	case .Unsatisfied_Dependency, .Self_Dependency, .Duplicate_Dependency, .Dependency_Cycle, .Not_Linked, .Not_Dependent: return .Rejected
 	}
 	return .Rejected
 }
@@ -296,6 +303,7 @@ Report :: struct {
 	has_fence:   bool,
 	fence:       Fence, // committed fences of a handover edit
 	handover:    ^Handover_View, // signing inputs of handover-show
+	board:       bool, // the board spelling
 }
 
 @(rodata)
@@ -339,7 +347,9 @@ put_anomalies :: proc(b: ^Buffer, an: wb.Anomalies, json: bool) {
 
 // Dispatch on the format. A topic is shown only when it was valid input.
 render :: proc(r: ^Report, json: bool, b: ^Buffer) {
-	if json {
+	if r.board {
+		render_board(r, json, b)
+	} else if json {
 		render_json(r, b)
 	} else {
 		render_human(r, b)
@@ -439,10 +449,14 @@ human_view :: proc(v: ^wv.View, b: ^Buffer) {
 			put_int(b, v.counts[s])
 		}
 		put_byte(b, '\n')
-		for row in v.rows {human_row(b, row, v.kind == .Lanes)}
+		for row, i in v.rows {
+			human_row(b, row, v.kind == .Lanes)
+			human_targets(b, wv.row_externals(v, i))
+		}
 	case .Detail:
 		d := &v.detail
 		human_row(b, d.row, false)
+		human_targets(b, wv.row_externals(v, 0))
 		for p in d.placements {
 			put(b, "placement: parent=")
 			put_u64(b, u64(p.parent))
@@ -487,6 +501,40 @@ human_view :: proc(v: ^wv.View, b: ^Buffer) {
 		}
 		put(b, "suppressed: ")
 		put_int(b, d.suppressed)
+		put_byte(b, '\n')
+	case .Tree:
+		line_u64(b, "root", u64(v.tree.root))
+		put(b, "depth: ")
+		put_int(b, v.tree.depth)
+		put_byte(b, '\n')
+		put(b, v.tree.truncated ? "truncated: yes\n" : "truncated: no\n")
+		put(b, "nodes: ")
+		put_int(b, len(v.tree.nodes))
+		put_byte(b, '\n')
+		for row in v.tree.nodes {human_row(b, row, true)}
+		for e in v.tree.edges {
+			put(b, "edge: parent=")
+			put_u64(b, u64(e.parent))
+			put(b, " child=")
+			put_u64(b, u64(e.child))
+			put(b, " position=")
+			put_u64(b, e.position)
+			put(b, e.primary ? " primary\n" : " secondary\n")
+		}
+	case .Dependencies:
+		line_u64(b, "task", u64(v.deps.task))
+		put(b, v.deps.ready ? "ready: yes\n" : "ready: no\n")
+		put(b, "direct:")
+		for id in v.deps.direct {
+			put_byte(b, ' ')
+			put_u64(b, u64(id))
+		}
+		put_byte(b, '\n')
+		put(b, "blockers:")
+		for id in v.deps.blockers {
+			put_byte(b, ' ')
+			put_u64(b, u64(id))
+		}
 		put_byte(b, '\n')
 	}
 }
@@ -538,8 +586,34 @@ render_json :: proc(r: ^Report, b: ^Buffer) {
 	put(b, "}\n")
 }
 
+// One line per reference, drone targets first.
 @(private)
-json_row :: proc(b: ^Buffer, row: wb.Row) {
+human_targets :: proc(b: ^Buffer, targets: []wb.External) {
+	for e in targets {
+		put(b, e.kind == .Drone ? "  drone " : "  note ")
+		put_quoted(b, e.target, false)
+		put_byte(b, '\n')
+	}
+}
+
+// Both arrays are always present. The table order is the sorted order.
+@(private)
+json_targets :: proc(b: ^Buffer, targets: []wb.External) {
+	for kind in wb.Target_Kind {
+		put(b, kind == .Drone ? `,"drone_links":[` : `,"note_links":[`)
+		first := true
+		for e in targets {
+			if e.kind != kind {continue}
+			if !first {put_byte(b, ',')}
+			put_quoted(b, e.target, true)
+			first = false
+		}
+		put_byte(b, ']')
+	}
+}
+
+@(private)
+json_row :: proc(b: ^Buffer, row: wb.Row, targets: []wb.External) {
 	put(b, `{"id":`)
 	j_id(b, u64(row.id))
 	put(b, `,"kind":"`)
@@ -558,6 +632,7 @@ json_row :: proc(b: ^Buffer, row: wb.Row) {
 	put_anomalies(b, row.anomalies, true)
 	put(b, `],"title":`)
 	put_quoted(b, row.title, true)
+	json_targets(b, targets)
 	put_byte(b, '}')
 }
 
@@ -579,13 +654,13 @@ json_view :: proc(v: ^wv.View, b: ^Buffer) {
 		put(b, `},"rows":[`)
 		for row, i in v.rows {
 			if i > 0 {put_byte(b, ',')}
-			json_row(b, row)
+			json_row(b, row, wv.row_externals(v, i))
 		}
 		put(b, "]}")
 	case .Detail:
 		d := &v.detail
 		put(b, `{"kind":"detail","row":`)
-		json_row(b, d.row)
+		json_row(b, d.row, wv.row_externals(v, 0))
 		put(b, `,"placements":[`)
 		for p, i in d.placements {
 			if i > 0 {put_byte(b, ',')}
@@ -635,5 +710,46 @@ json_view :: proc(v: ^wv.View, b: ^Buffer) {
 		put(b, `],"suppressed":`)
 		put_int(b, d.suppressed)
 		put_byte(b, '}')
+	case .Tree:
+		put(b, `{"kind":"tree","root":`)
+		j_id(b, u64(v.tree.root))
+		put(b, `,"depth":`)
+		put_int(b, v.tree.depth)
+		put(b, `,"truncated":`)
+		put(b, v.tree.truncated ? "true" : "false")
+		put(b, `,"nodes":[`)
+		for row, i in v.tree.nodes {
+			if i > 0 {put_byte(b, ',')}
+			json_row(b, row, wv.row_externals(v, i))
+		}
+		put(b, `],"edges":[`)
+		for e, i in v.tree.edges {
+			if i > 0 {put_byte(b, ',')}
+			put(b, `{"parent":`)
+			j_id(b, u64(e.parent))
+			put(b, `,"child":`)
+			j_id(b, u64(e.child))
+			put(b, `,"position":`)
+			j_id(b, e.position)
+			put(b, `,"primary":`)
+			put(b, e.primary ? "true}" : "false}")
+		}
+		put(b, "]}")
+	case .Dependencies:
+		put(b, `{"kind":"dependencies","task":`)
+		j_id(b, u64(v.deps.task))
+		put(b, `,"ready":`)
+		put(b, v.deps.ready ? "true" : "false")
+		put(b, `,"direct":[`)
+		for id, i in v.deps.direct {
+			if i > 0 {put_byte(b, ',')}
+			j_id(b, u64(id))
+		}
+		put(b, `],"blockers":[`)
+		for id, i in v.deps.blockers {
+			if i > 0 {put_byte(b, ',')}
+			j_id(b, u64(id))
+		}
+		put(b, "]}")
 	}
 }

@@ -48,6 +48,9 @@ Facts :: struct {
 	possible_write: bool,
 	client_error:   int,
 	client_phase:   int,
+	// Plain copy of the actual Miko facts taken before the caller can release the
+	// outcome. Codes and flags only. Zero when the adapter saw no Miko result.
+	miko:           adapter.Miko_Facts,
 }
 
 @(private)
@@ -133,6 +136,7 @@ run :: proc(in_: Run_Input, sink: agent.Event_Sink, cancel: agent.Cancel, a: mem
 		possible_write = ex.possible_write,
 		client_error   = int(ex.client_err),
 		client_phase   = int(ex.client_phase),
+		miko           = out.miko,
 	}
 	return out, facts
 }

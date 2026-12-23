@@ -24,10 +24,43 @@ IDS := [3]string{"", "topic:alpha", "topic:beta"}
 TITLES := [4]string{"", "日本語", "Beta", "題名3"}
 // Index reported for an id outside the two modelled topics.
 UNKNOWN_INDEX :: u64(99)
-KINDS := [11]string{"Created", "Renamed", "Reordered", "Pinned", "Unpinned", "Paused", "Resumed", "Snoozed", "Settled", "Archived", "Admitted"}
+KINDS := [12]string{"Created", "Renamed", "Reordered", "Pinned", "Unpinned", "Paused", "Resumed", "Snoozed", "Settled", "Archived", "Admitted", "Policy_Set"}
+// Modelled settings: defaults, local only and one named tag, node and workflow.
+SETTINGS :: 3
+
+append_settings :: proc(args: ^[dynamic]string, index: u64) {
+	switch index {
+	case 1: append(args, "--local-only")
+	case 2: append(args, "--allow-delegate-tag", "rust", "--allow-node", "node-a", "--preferred-workflow", "wf")
+	}
+}
+
+// Placement of a remote candidate named node-a under each modelled setting,
+// stated independently of the domain. Local work is eligible under all three.
+@(rodata)
+REMOTE_PLACEMENT := [SETTINGS]tp.Placement{.Unsupported_Remote, .Node_Excluded, .Unsupported_Remote}
 
 Topic_Obs :: struct {
-	present, life, pinned, revision, deadline, last_tick, timed, title: u64,
+	present, life, pinned, revision, deadline, last_tick, timed, title, pol: u64,
+}
+
+// The same three settings built independently of the parser under test.
+setting_value :: proc(index: int) -> (p: tp.Policy) {
+	if index == 0 {return}
+	p.restrict_nodes = true
+	if index == 2 {
+		tp.list_add(&p.tags, "rust")
+		tp.list_add(&p.nodes, "node-a")
+		tp.list_add(&p.workflows, "wf")
+	}
+	return
+}
+
+setting_index :: proc(p: tp.Policy) -> u64 {
+	for i in 0 ..< SETTINGS {
+		if p == setting_value(i) {return u64(i)}
+	}
+	return UNKNOWN_INDEX
 }
 
 Obs :: struct {
@@ -122,7 +155,7 @@ decode_obs :: proc(row: q.Record, name: string) -> (m: Obs, err: q.Decode_Error)
 	if len(ts) != 2 {return {}, bad("expected two topics")}
 	for x, i in ts {
 		tr := q.expect_record(x) or_return
-		q.require_exact_fields(tr, {"present", "life", "pinned", "rev", "dl", "last", "timed", "title", "ev"}) or_return
+		q.require_exact_fields(tr, {"present", "life", "pinned", "rev", "dl", "last", "timed", "title", "pol", "ev"}) or_return
 		present := q.expect_bool(q.field_value(tr, "present")) or_return
 		pinned := q.expect_bool(q.field_value(tr, "pinned")) or_return
 		timed := q.expect_bool(q.field_value(tr, "timed")) or_return
@@ -135,6 +168,7 @@ decode_obs :: proc(row: q.Record, name: string) -> (m: Obs, err: q.Decode_Error)
 		mt.last_tick = num(tr, "last") or_return
 		mt.timed = timed ? 1 : 0
 		mt.title = num(tr, "title") or_return
+		mt.pol = num(tr, "pol") or_return
 		evs := q.expect_list(q.field_value(tr, "ev")) or_return
 		for e in evs {
 			er := q.expect_record(e) or_return
@@ -233,6 +267,7 @@ observe :: proc(s: ^Replay_State) -> bool {
 		row.deadline = u64(t.deadline)
 		row.last_tick = u64(t.last_tick)
 		row.timed = t.timed ? 1 : 0
+		row.pol = setting_index(t.policy)
 		row.title = UNKNOWN_INDEX
 		for k in 1 ..= 3 {
 			if TITLES[k] == string(t.title[:t.title_n]) {row.title = u64(k)}
@@ -280,6 +315,7 @@ write_args :: proc(s: ^Replay_State, a: Action, action: string) -> [dynamic]stri
 	case "pin", "unpin": append(&args, "--order", fmt.tprintf("%d", a.ord))
 	case "snooze": append(&args, "--until", fmt.tprintf("%d", a.b * UNIT))
 	}
+	if action == "create" || action == "set-policy" {append_settings(&args, a.a % SETTINGS)}
 	profile, target := "local", "local"
 	operation := fmt.tprintf("noko.topic.%s", action)
 	switch a.consent {
@@ -362,6 +398,7 @@ cmp_obs :: proc(diffs: ^[dynamic]q.Field_Diff, label: string, want, got: Obs) ->
 	ok = q.check_field(diffs, fmt.tprintf("%s.pgc", label), want.pgc, got.pgc) && ok
 	ok = q.check_list(diffs, fmt.tprintf("%s.order", label), want.order[:], got.order[:]) && ok
 	for i in 0 ..< 2 {
+		ok = q.check_field(diffs, fmt.tprintf("%s.pol%d", label, i + 1), want.topic[i].pol, got.topic[i].pol) && ok
 		ok = q.check_field(diffs, fmt.tprintf("%s.topic%d", label, i + 1), want.topic[i], got.topic[i]) && ok
 		ok = q.check_list(diffs, fmt.tprintf("%s.ev%d", label, i + 1), want.ev[i][:], got.ev[i][:]) && ok
 	}
@@ -386,6 +423,14 @@ compare_reads :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Di
 		idx := index_of(out[i].id)
 		ok = q.check_field(diffs, fmt.tprintf("reads.revision%d", idx), e.cur.topic[idx - 1].revision, u64(out[i].revision)) && ok
 		ok = q.check_field(diffs, fmt.tprintf("reads.life%d", idx), e.cur.topic[idx - 1].life, u64(out[i].life)) && ok
+		ok = q.check_field(diffs, fmt.tprintf("reads.settings%d", idx), e.cur.topic[idx - 1].pol, setting_index(out[i].policy)) && ok
+		if want := e.cur.topic[idx - 1].pol; want < SETTINGS {
+			settings := out[i].policy
+			local := tp.placement(&settings, tp.Candidate{local = true})
+			remote := tp.placement(&settings, tp.Candidate{node = "node-a"})
+			ok = q.check_field(diffs, fmt.tprintf("reads.local%d", idx), int(tp.Placement.Eligible), int(local)) && ok
+			ok = q.check_field(diffs, fmt.tprintf("reads.remote%d", idx), int(REMOTE_PLACEMENT[want]), int(remote)) && ok
+		}
 	}
 	// The list and show commands render the same views the store returned.
 	list_args := []string{"list", "--store", s.path, "--bot", BOT_TEXT[e.cur.bot], "--output", "json"}

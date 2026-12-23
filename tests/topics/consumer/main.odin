@@ -129,10 +129,10 @@ scenario :: proc() {
 	// Two topics under one MainBot, Japanese title bytes preserved exactly.
 	title := "日本語のトピック 🗂"
 	order: tp.Order_Version
-	r := store.apply(dir, tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, order = order, op = tp.Create{title}}, a)
+	r := store.apply(dir, tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, order = order, op = tp.Create{title = title}}, a)
 	expect(r.reason, .None, "create alpha")
 	order = r.order
-	r = store.apply(dir, tp.Command{bot = BOT, target = beta, key = tp.Key{BOT, beta, 0}, order = order, op = tp.Create{"Beta"}}, a)
+	r = store.apply(dir, tp.Command{bot = BOT, target = beta, key = tp.Key{BOT, beta, 0}, order = order, op = tp.Create{title = "Beta"}}, a)
 	expect(r.reason, .None, "create beta")
 	order = r.order
 	v, gwhy := store.get(dir, BOT, alpha, a)
@@ -143,7 +143,7 @@ scenario :: proc() {
 	// Another MainBot cannot use or bind this instance.
 	before := snap(dir)
 	other := tp.MainBot_ID(43)
-	expect(store.apply(dir, tp.Command{bot = other, target = T("topic:gamma"), key = tp.Key{other, T("topic:gamma"), 0}, order = order, op = tp.Create{"G"}}, a).reason, .Wrong_Bot, "wrong bot")
+	expect(store.apply(dir, tp.Command{bot = other, target = T("topic:gamma"), key = tp.Key{other, T("topic:gamma"), 0}, order = order, op = tp.Create{title = "G"}}, a).reason, .Wrong_Bot, "wrong bot")
 	_, why = store.get(dir, other, alpha, a)
 	expect(why, .Wrong_Bot, "wrong bot get")
 	unchanged(dir, before, "wrong bot changed bytes")
@@ -225,7 +225,7 @@ scenario :: proc() {
 	f: Failing
 	f.inner = a
 	fa := mem.Allocator{failing_proc, &f}
-	first := tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, order = 0, op = tp.Create{title}}
+	first := tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, order = 0, op = tp.Create{title = title}}
 	for site in 1 ..= 8 {
 		f.seen, f.fail_at = 0, site
 		before = snap(fault_dir)
@@ -270,7 +270,7 @@ cuts :: proc() {
 	alpha := T("topic:alpha")
 	for cut in 1 ..= store.CUT_POINTS {
 		dir := fresh_dir(fmt.tprintf("cut%d", cut))
-		r := store.apply(dir, tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, op = tp.Create{"Alpha"}}, a)
+		r := store.apply(dir, tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, op = tp.Create{title = "Alpha"}}, a)
 		expect(r.reason, .None, "cut create")
 		k := key(dir, alpha)
 		before := snap(dir)
@@ -294,6 +294,29 @@ cuts :: proc() {
 		check(ad.reason == .None && !ad.fresh, "second retry never fresh")
 		p := store.history(dir, alpha, tp.Cursor{BOT, alpha, 0}, 32, a)
 		check(p.n == 2, "one admitted event")
+	}
+	// A settings replacement publishes whole or not at all, and a lost reply is
+	// reconciled by reopening, never by a second application.
+	for cut in 1 ..= store.CUT_POINTS {
+		dir := fresh_dir(fmt.tprintf("policy-cut%d", cut))
+		r := store.apply(dir, tp.Command{bot = BOT, target = alpha, key = tp.Key{BOT, alpha, 0}, op = tp.Create{title = "Alpha"}}, a)
+		expect(r.reason, .None, "policy cut create")
+		next: tp.Policy
+		next.restrict_nodes = true
+		command := tp.Command{bot = BOT, target = alpha, key = key(dir, alpha), op = tp.Set_Policy{policy = next}}
+		before := snap(dir)
+		r = store.apply(dir, command, a, store.Options{cut = cut})
+		if cut <= 4 {
+			expect(r.reason, .IO, "policy prepublish cut")
+			unchanged(dir, before, "old settings image kept")
+			expect(store.apply(dir, command, a).reason, .None, "policy retry")
+		} else {
+			expect(r.reason, .Indeterminate, "policy post-rename cut")
+			expect(store.apply(dir, command, a).reason, .Stale, "lost reply is not applied twice")
+		}
+		v, why := store.get(dir, BOT, alpha, a)
+		expect(why, .None, "policy reopen")
+		check(v.revision == 2 && v.policy == next, "settings after reopen")
 	}
 }
 

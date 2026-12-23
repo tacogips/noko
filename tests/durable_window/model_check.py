@@ -62,6 +62,21 @@ FLOWRUN = ROOT / "odin" / "flowrun"
 MODEL = RUNSTATE / "window.qnt"
 KERNEL = RUNSTATE / "window.odin"
 REPLAY = HERE / "replay"
+STRICT_PROOF = HERE / "StrictClock.lean"
+AUDIT = (r"axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theorems?, "
+         r"only propext/Classical.choice/Quot.sound\)")
+CLOCK_MODEL = HERE / "clock.qnt"
+CLOCK_REPLAY = HERE / "clock_replay"
+CLOCK_WITNESSES = ["justBeforeTest", "equalityTest", "regressionTest", "lossTest", "cancelTieTest", "recoveryTest"]
+CANCEL_FIRST = "\tif sample.cancel {return {priority = .Cancelled}}\n"
+# name, source under odin, edits, witness that diverges at step 1
+CLOCK_MUTANTS = [
+    ("inclusive-deadline", "flowrun/machine.odin",
+     [("if elapsed >= budget {", "if elapsed > budget {")], "equalityTest"),
+    ("reversed-priority", "runstate/admission.odin",
+     [(CANCEL_FIRST, ""), ("{return {priority = .Timeout}}\n", "{return {priority = .Timeout}}\n" + CANCEL_FIRST)],
+     "cancelTieTest"),
+]
 REGRESSIONS = HERE / "regressions"
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -84,6 +99,8 @@ WITNESSES = [
 PROTECTED = [
     "odin/runstate/window.odin", "odin/runstate/window_test.odin", "odin/runstate/window.qnt",
     "odin/flowrun/window.odin", "tests/durable_window/replay/main.odin",
+    "odin/flowrun/machine.odin", "odin/runstate/admission.odin", "tests/durable_window/clock.qnt",
+    "tests/durable_window/clock_replay/main.odin", "tests/durable_window/StrictClock.lean",
     "docs/migration/noko-window-durable.md",
 ]
 PUBLIC_IMPORTS = {
@@ -460,6 +477,59 @@ class Gate:
         self.need("kind PARSE" in out, "a truncated trace must be a parse fault")
         self.ok("production evidence: tampered replies, credits, decisions and malformed rows are rejected")
 
+    def stage_strict_proof(self):
+        self.stage("strict clock proof")
+        code = re.sub(r"--.*$", "", STRICT_PROOF.read_text(), flags=re.M)
+        self.need(not re.search(r"\b(sorry|admit|axiom|unsafe|native_decide)\b", code),
+                  "StrictClock.lean has an unproved or extra axiom")
+        out = self.cmd("strict-clock-lean", [ROOT / ".raven" / "raven", "lean", "prove", STRICT_PROOF],
+                       env=dict(self.env, RAVEN_LEAN_SRC=str(ROOT)))
+        self.need(re.search(AUDIT, out), "no successful axiom audit line in the StrictClock.lean proof log")
+
+    def stage_clock(self):
+        """Clock priority witnesses replayed through public runstate.decide_priority."""
+        self.stage("clock priority")
+        imports = set(re.findall(r'^import\s+(?:\w+\s+)?"([^"]+)"', (CLOCK_REPLAY / "main.odin").read_text(), re.M))
+        self.need(imports <= PUBLIC_IMPORTS, f"clock consumer imports {sorted(imports - PUBLIC_IMPORTS)}")
+        self.cmd("deps-clock-consumer", [sys.executable, "-B", DEPS, "tests/durable_window/clock_replay",
+                                         "--require", "odin/runstate", "--forbid", "odin/runstore",
+                                         "--forbid", "odin/runhost", "--forbid", "odin/cmd"])
+        self.cmd("clock-typecheck", [self.quint, "typecheck", CLOCK_MODEL])
+        self.cmd("clock-run-safe", [self.quint, "run", CLOCK_MODEL, "--main=clock", "--invariant=safe",
+                                    f"--max-samples={RUN_SAMPLES}", f"--max-steps={RUN_STEPS}", "--seed=12345",
+                                    "--backend", "rust", "--verbosity=1"])
+        out = self.work / "clock-directed"
+        out.mkdir()
+        self.cmd("clock-test", [self.quint, "test", CLOCK_MODEL, "--main=clock", "--match", "Test$",
+                                "--backend", "rust", "--seed=12345", "--out-itf", f"{out}/{{test}}.itf.json"])
+        found = {p.name[: -len(".itf.json")]: p for p in out.glob("*.itf.json")}
+        self.need(sorted(found) == sorted(CLOCK_WITNESSES), f"clock traces {sorted(found)} != {sorted(CLOCK_WITNESSES)}")
+        clean = f"Replayed {len(found)} traces (clock) leaks=0 bad_frees=0"
+        for mode in ("debug", "speed"):
+            exe = self.build(f"clock-{mode}", CLOCK_REPLAY, mode, self.work)
+            text = self.cmd(f"clock-{mode}-replay", [exe, *found.values()])
+            self.need(text.splitlines().count(clean) == 1, f"missing clean clock replay line in {mode}")
+        for name, rel, edits, witness in CLOCK_MUTANTS:
+            stage = self.work / f"clock-{name}"
+            shutil.copytree(ROOT / "odin", stage / "odin",
+                            ignore=shutil.ignore_patterns("*_test.odin", ".raven", "*.log"))
+            (stage / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
+            shutil.copytree(CLOCK_REPLAY, stage / "tests" / "durable_window" / "clock_replay")
+            target = stage / "odin" / rel
+            for old, new in edits:
+                text = target.read_text()
+                self.need(text.count(old) == 1, f"{name}: invalid mutation site {old!r} in {rel}")
+                target.write_text(text.replace(old, new))
+            # A mutant that does not compile fails the build command and never counts as a kill.
+            exe = self.build(f"clock-mutant-{name}", stage / "tests" / "durable_window" / "clock_replay",
+                             "debug", self.work)
+            output = self.cmd(f"clock-mutant-{name}-replay", [exe, found[witness]], expect=1)
+            lines, _, names = self.parse_failure(output)
+            header = f"{found[witness]} step 1 action sample kind STATE_MISMATCH"
+            self.need(lines[:1] == [header] and names[:1] == ["priority"],
+                      f"{name}: wanted '{header}' on priority, got {lines[:1]} {names[:1]}")
+            self.ok(f"production evidence: {name} diverges at step 1 of {witness}")
+
     def make_stage(self):
         stage = self.work / "stage"
         stage.mkdir()
@@ -565,6 +635,8 @@ main :: proc() {
         self.stage_replay()
         self.stage_negative()
         self.stage_mutants()
+        self.stage_strict_proof()
+        self.stage_clock()
         self.stage("after")
         self.need(self.baseline() == self.hashes, "a protected file changed during the gate")
         self.stage_deps("after")

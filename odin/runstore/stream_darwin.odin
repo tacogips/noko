@@ -21,12 +21,12 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  if size < HEADER_BYTES+SEAL_BYTES || size > MAX_IMAGE_BYTES {return {}, {}, .Corrupt}
  hbytes: [HEADER_BYTES]u8
  if _, r := transfer_all_checked(fd, hbytes[:], 0, false, transfer); r != .None {return {}, {}, r}
- h, mode, valid := decode_image_header(hbytes[:])
+ h, contract, mode, valid := decode_header_row(hbytes[:])
  if !valid {return {}, {}, .Corrupt}
  pin := window_pin_start(mode)
  seal: [SEAL_BYTES]u8
  if _, r := transfer_all_checked(fd, seal[:], size-SEAL_BYTES, false, transfer); r != .None {return {}, {}, r}
- revision, sealed, valid_seal := decode_seal(seal[:], size)
+ revision, sealed, valid_seal := decode_seal(seal[:], size, contract)
  if !valid_seal || checkpoint_revision > revision {return {}, {}, .Corrupt}
  digest: Digest
  copy(digest[:], hbytes[112:144])
@@ -42,7 +42,7 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
   if cancel != nil && cancel(cancel_ctx) {return {}, {}, .Cancelled}
   offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
   if _, r := transfer_all_checked(fd, frame[:], offset, false, transfer); r != .None {return {}, {}, r}
-  next, record, good := scan_frame(frame[:], digest, h, rev, mode, &pin)
+  next, record, good := scan_frame(frame[:], digest, h, rev, contract, mode, &pin)
   if !good || terminal {return {}, {}, .Corrupt}
   if record.terminal.cause != .None {
    terminal = true
@@ -60,5 +60,5 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  // chain that subsequently fails the seal or another frame check.
  if first != nil && first_revision >= 1 && first_revision <= revision {first^ = first_value}
  if second != nil && second_revision >= 1 && second_revision <= revision {second^ = second_value}
- return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode}, .None
+ return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode, contract = contract}, .None
 }

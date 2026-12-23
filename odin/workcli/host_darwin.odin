@@ -137,7 +137,7 @@ run_store :: proc(p: ^Parsed, cap: wp.Capability, rep: ^Report, out: ^Buffer) ->
 		rep.outcome, rep.reason = outcome_of_refusal(d.why), REFUSAL_SLUGS[d.why]
 		return finish(rep, p.json, out)
 	case wp.Query:
-		code := run_query(&state, d, rep, p.json, out)
+		code := run_query(&state, d, p.request, rep, p.json, out)
 		wb.state_release(&state)
 		return code
 	case wp.Dispatch:
@@ -297,16 +297,21 @@ read_lanes :: proc(root: string, topic: wb.Topic_ID, guard: Guard, ctx: rawptr, 
 }
 
 @(private)
-run_query :: proc(state: ^wb.State, q: wp.Query, rep: ^Report, json: bool, out: ^Buffer) -> int {
+run_query :: proc(state: ^wb.State, q: wp.Query, req: wp.Request, rep: ^Report, json: bool, out: ^Buffer) -> int {
 	if q.op == .Handover_Show {return run_handover_show(state, q, rep, json, out)}
 	vq := wv.Query{topic = q.topic, task = q.task}
 	#partial switch q.op {
 	case .List: vq.kind = .List
 	case .Lanes: vq.kind = .Lanes
 	case .Show: vq.kind = .Detail
+	case .Tree: vq.kind, vq.depth = .Tree, q.depth
+	case .Dependencies: vq.kind = .Dependencies
 	case:
 		rep.outcome, rep.reason = .Denied, "denied_operation"
 		return finish(rep, json, out)
+	}
+	if sel, ok := req.(wp.Select_Req); ok {
+		vq.parent, vq.children, vq.filter = sel.parent, sel.children, sel.status
 	}
 	view := wv.project(state, vq, context.allocator)
 	defer wv.view_release(&view)
@@ -344,7 +349,7 @@ report_apply :: proc(res: wb.Result, rep: ^Report, json: bool, out: ^Buffer) -> 
 	case .Indeterminate:
 		rep.has_version = false
 		set_reason(rep, .Indeterminate)
-	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task, .Stale_Lease, .Lease_Expired, .Not_Interrupted, .Name_Busy, .Stale_Policy, .Inactive_Policy, .Bad_Predecessor, .Clock_Regressed, .Conflict:
+	case .Stale_Version, .Stale_Revision, .Invalid_Topic, .Invalid_Text, .Invalid_Kind, .Invalid_ID, .Invalid_Status, .Missing_Topic, .No_Anchor, .Missing_Task, .Missing_Comment, .Invalid_Parent, .Cycle, .Location_Cap, .Not_Located, .Illegal_Transition, .Self_Link, .Duplicate_Link, .Link_Cycle, .Scope_Mismatch, .Already_Promoted, .Table_Full, .Overflow, .Corrupt_Graph, .Out_Of_Memory, .Invalid, .IO, .Corrupt, .Unsupported, .Busy, .Unsafe_Path, .Stale_Generation, .Stale_Attempt, .Stale_History, .Not_Authorized, .Bad_Signature, .Bad_Evidence, .Foreign_Store, .Managed_Task, .Stale_Lease, .Lease_Expired, .Not_Interrupted, .Name_Busy, .Stale_Policy, .Inactive_Policy, .Bad_Predecessor, .Clock_Regressed, .Conflict, .Unsatisfied_Dependency, .Self_Dependency, .Duplicate_Dependency, .Dependency_Cycle, .Not_Linked, .Not_Dependent:
 		rep.has_version, rep.version = true, res.version
 		set_reason(rep, res.reason)
 	}

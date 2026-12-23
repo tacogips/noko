@@ -208,6 +208,10 @@ main :: proc() {
 		send(finish(version, "end_turn"))
 	case "eof":
 		send(chunk("partial"))
+	case "peer-timeout":
+		// A peer error reply that copies the client deadline code.
+		send(`{"jsonrpc":"2.0","id":4,"error":{"code":-1001,"message":"ACP deadline exceeded"}}` + "\n")
+		drain()
 	case "hold":
 		send(chunk("partial"))
 		sleep(5)

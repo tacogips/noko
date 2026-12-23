@@ -1,0 +1,51 @@
+{
+  "frozen": {
+    "cases.json": "58fdd91d3e26ef9896553970d35cd6afdbeb20dd434919c68893c2f620115171"
+  },
+  "inputs": {
+    "odin/providertransport/dialer.odin": "c5689b2a15baac2baaff5efc3555443b13fc286abae28fb7915a3f209eede100",
+    "odin/providertransport/fd_darwin.odin": "8b3aba889e62032eafc378033be796b4468a0d1aa82dda5584ab520527cb5a73",
+    "odin/providertransport/launch_darwin.odin": "3be2ab0cd11baaccb97067d9434aa7a073149cadc8b0efe3fae321e838fa2dde",
+    "odin/providertransport/launch_helper_darwin.odin": "0f15ca27ccf6c166a4a3bb559e9e43b1d5753817c217b215b616351338123880",
+    "odin/providertransport/launch_image_darwin.odin": "c8d78874fd3c377e3ffd83229c4e306a817553bde93f1d0b78336ea80482ecd3",
+    "odin/providertransport/native_other.odin": "176d757a22022fcba1546391a4865bfc92673f132f520e07222458816d3f4bf0",
+    "odin/providertransport/policy.odin": "eec499337406cb26665b3c66665af0aad2590f8909e8f94c7f6d35948667e969",
+    "odin/providertransport/reserve.odin": "39e3256bb872cc97a7aa69b5011685794828485d3f1cb43eed465d7aad9adbdc",
+    "odin/providertransport/resolve_darwin.odin": "359286a2ae082e18816c10fb47d87a4de3cfd0cf42f50ff7dd65eee97ee490ca",
+    "odin/providertransport/session.odin": "263529c05ff8987d99d2906f43283941b63d2d81fa078b54c14d728f49853409",
+    "odin/providertransport/status.odin": "fe5d8082555d5228a1086efbdf11c82cca91ff05f5bf1bbc182ed385b4501a5a",
+    "odin/providertransport/tls_darwin.odin": "2d9f0bbb20c8a31bc852fad6863025b7c2b9c889ec2f533b889f1683dd40848c",
+    "odin/providertransport/trace_adapter.odin": "e1f132fa5177e113a6eb88952840859aa3123796cc8df84590565add9602f905",
+    "odin/providertransport/trust_child_darwin.odin": "5ab8033ecee2737f224a57d29b321d2323ab7b746cd62f5d77fa35be2ab0b188",
+    "odin/providertransport/trust_frame.odin": "52899143b3bc98c590aad438ea85c52c99ef6936bba58987b9bf6d1cab3739f3",
+    "odin/providertransport/trust_super_darwin.odin": "441c98a74c2f5f059ade14065f53d70349dfa5aea5627bf391f00bb8b193071e"
+  },
+  "substitution_old": {
+    "S1": "50445485dd555f6ae8c45493cdba7db87c3cd6e9431434f9277ebd851b40f80e"
+  },
+  "templates": {
+    "templates/harness_anchor.odin": "dd2a4423eaa96e334c71995ed668b61f38744a11a2fa04a614916dc20136074d",
+    "templates/harness_net.odin": "1eaccd82225d4148f1ae2f66c0a9a55a91fe482f339890dc3ea35ef91d5efbfa",
+    "templates/harness_resolve.odin": "c6e00af208444f6891cb4ca6e3d92ec003fef7eca502cd5d2cbce434d66021f0",
+    "templates/host_main.odin": "ff98587cfa015963f4af4a8161ca6a35842ff4a7313eb944c9adaccf620f519f"
+  },
+  "vendor_http": {
+    "vendor/odin-http-client/odin/http/decoder.odin": "dc5766137c19393890d6549ca6e32cd6d32dfd283f11a21aee083164cde64e78",
+    "vendor/odin-http-client/odin/http/exchange.odin": "5bafecb5aa64527b1d516f15c786ffd46d843be9ac885438c40ba081bd5ec1ba",
+    "vendor/odin-http-client/odin/http/http_test.odin": "28acb9bbd8d64a20a19d01fb558cc319d8b6ba8cdcc3e441ecf3f89b9bb83791",
+    "vendor/odin-http-client/odin/http/itf_test.odin": "96a87dace0a1ef3cc5f068fb6346618d293d5e3d1c2d2e98f599fb2576316395",
+    "vendor/odin-http-client/odin/http/limits_test.odin": "4a7ad8804d97bb05fddcf75e36703ba2b68a25ee46aa0e804b06dda2ac9e44ec",
+    "vendor/odin-http-client/odin/http/loopback_test.odin": "c97a6438a9926c4733b7de1bc4bb422b174a6c53fbb95247f8627c7c291bd18f",
+    "vendor/odin-http-client/odin/http/metadata_overflow_test.odin": "e4cb2c72c9eff2df737de14e596c3f2c65550c43e418b1dc4d0008a4f18ae9b4",
+    "vendor/odin-http-client/odin/http/model.odin": "52cd94b57b2e88e1361cf14f931bed3b5878af1c800f98db9cab884a688a338f",
+    "vendor/odin-http-client/odin/http/net_dialer.odin": "4885bd57277ce822f0d850ab767baedc279c76341b547230935d1b41c90b70d7",
+    "vendor/odin-http-client/odin/http/numeric.odin": "c7922d332ec08ec068899c3801d6491e57bfaaaba6cff4fbc11fd844b069af0c",
+    "vendor/odin-http-client/odin/http/perform.odin": "6e5c823b159cf010086789a02d11a3c926345a203d0942c3f56ac148887944bb",
+    "vendor/odin-http-client/odin/http/request.odin": "db2050d3414654ffba4d46822aad1202cf8e0b06c58d4834350f180dfbf647a4",
+    "vendor/odin-http-client/odin/http/stream_test.odin": "02624aeaa17b30ac6e5f04571527cc3f48ca4abdbd1ce632fb65c7ed45f1d6af",
+    "vendor/odin-http-client/odin/http/tls_gate.odin": "cfc68b405e0c3c9a2bd514f8aba3ab07373f76dbc60e2c0a16942623409f4e93",
+    "vendor/odin-http-client/odin/http/types.odin": "3e2ee2883ceb5703315a9de5d6767d834722135a08f15fd0dae4bc2a439a2d5e",
+    "vendor/odin-http-client/odin/http/uri.odin": "c1f26f90f8901c5f6bed66d74639271fd9091e6143a32830870b25680940fad0"
+  },
+  "version": 1
+}

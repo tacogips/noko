@@ -352,6 +352,11 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 		job_complete(job, .Internal, nil)
 		return
 	}
+	if job.turn != nil {
+		// A typed HTTP turn owns no local Grant and settles itself.
+		turn_job(job, a)
+		return
+	}
 	if g == nil {
 		g = rn.grant
 	}
@@ -372,8 +377,12 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 		ctx       = job,
 		requested = job_cancel_requested,
 	}
+	if job.turn_ms != 0 {
+		remaining = min(remaining, job.turn_ms)
+	}
 	outcome, launched := run_grant_step(job, g, job.eff, remaining, cancel, a)
 	if !launched {
+		job.nonlaunch = true // written before the Release publish in job_complete
 		job_complete(job, .Failed, nil)
 		return
 	}
@@ -404,6 +413,9 @@ host_start :: proc(ctx: rawptr, job: ^Job) -> bool {
 		g = job.owner.grant
 	}
 	if g != nil && !standalone_effect_ok(g, job.eff) {
+		return false
+	}
+	if job.turn != nil && !turn_effect_ok(job) {
 		return false
 	}
 	t := thread.create(worker_main)

@@ -80,6 +80,62 @@ run :: proc(tail: []string, out_fd, err_fd: i32, allocator: mem.Allocator, host_
 	return 0
 }
 
+// The explicit index command. Same exit statuses and the same rule that the
+// output is complete before the first byte is written.
+run_index :: proc(tail: []string, out_fd, err_fd: i32, allocator: mem.Allocator, host_hook: ^Host = nil) -> int {
+	context.allocator = allocator
+	parsed, pf := parse_index(tail, allocator)
+	if pf == .Usage {
+		_ = write_all(err_fd, "noko search-index: error: invalid usage\n")
+		_ = write_all(err_fd, INDEX_USAGE)
+		return 2
+	}
+	if pf != .None {
+		_ = write_all(err_fd, "noko search-index: error: out of memory\n")
+		return 1
+	}
+	defer parsed_release(&parsed)
+	if parsed.help {
+		if !write_all(out_fd, INDEX_HELP) {
+			_ = write_all(err_fd, "noko search-index: error: writing the result failed\n")
+			return 1
+		}
+		return 0
+	}
+	host := Host{bindings = parsed.bindings}
+	if host_hook != nil {
+		host = host_hook^
+		host.bindings = parsed.bindings
+	}
+	res, f := execute_index(&host, parsed.action, parsed.request, parsed.index_dir, allocator)
+	if f != .None {
+		_ = write_all(err_fd, "noko search-index: error: ")
+		_ = write_all(err_fd, failure_message(f))
+		_ = write_all(err_fd, "\n")
+		if f == .Usage {return 2}
+		return 1
+	}
+	defer index_result_release(&res)
+	text, ok := render_index(&res, parsed.request.output, allocator)
+	if !ok {
+		_ = write_all(err_fd, "noko search-index: error: out of memory\n")
+		return 1
+	}
+	defer delete(text, allocator)
+	if !write_all(out_fd, string(text)) {
+		_ = write_all(err_fd, "noko search-index: error: writing the result failed\n")
+		return 1
+	}
+	return 0
+}
+
+// `tail` is argv after "search-index".
+process_index_main :: proc(tail: []string) -> int {
+	ignore := Sigaction{handler = SIG_IGN}
+	_ = sc_sigaction(SIGPIPE, &ignore, nil)
+	return run_index(tail, STDOUT, STDERR, context.allocator)
+}
+
 // `tail` is argv after "search". SIGPIPE is ignored so a closed stdout is a
 // write error and not a signal death. SIGINT and SIGTERM end the process with
 // nothing written, because nothing is written before the result is complete.

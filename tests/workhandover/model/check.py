@@ -246,6 +246,7 @@ def main():
         shutil.copytree(PKG, tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs", "replay"))
         shutil.copytree(REPLAY, tree / "tests/workhandover/model", ignore=shutil.ignore_patterns("*.py"))
         shutil.copytree(ROOT / "odin/topics", tree / "odin/topics", ignore=shutil.ignore_patterns("proofs", "replay"))
+        shutil.copytree(ROOT / "odin/taskattempt", tree / "odin/taskattempt", ignore=shutil.ignore_patterns("proofs", "replay"))
         shutil.copytree(ROOT / "vendor/raven/quint-odin", tree / "vendor/raven/quint-odin")
         target = tree / "odin/workboard" / filename
         target.write_text(replace_nth(target.read_text(), old, nth, new, total, "mutant " + name))

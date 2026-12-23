@@ -158,6 +158,15 @@ local_main :: proc(group: string, args: []string) -> int {
 	if group == "doctor" && len(args) > 0 && args[0] == "storage" {
 		return doctor_storage_main(args[1:])
 	}
+	// Live status and reload are chosen before any local locator is resolved.
+	if group == "environment" && environment_live_selected(args) {
+		return environment_live_main(args)
+	}
+	// Without profile flags the config subcommands work on the default
+	// config.toml. Every profile form keeps the parser below.
+	if group == "config" && config_file_selected(args) {
+		return config_file_main(args)
+	}
 	a, ok := parse_local(group, args)
 	if !ok {return fail_usage()}
 	if a.help {
@@ -225,8 +234,10 @@ do_init :: proc(a: Local_Args, loc: ^lc.Locator) -> int {
 // Effective path of one data leaf as a report entry.
 put_effective :: proc(rep: ^Report, loc: ^lc.Locator, s: ^lc.Settings, key: lc.Key) -> bool {
 	leaf, source := lc.effective(s, key)
-	buf: [lc.MAX_PATH_BYTES + 1]u8
-	path, ok := lc.join_path(buf[:], lc.locator_root(loc), lc.locator_name(loc), leaf)
+	buf, base_buf: [lc.MAX_PATH_BYTES + 1]u8
+	base, based := lc.data_root(loc, base_buf[:])
+	if !based {return false}
+	path, ok := lc.join_path(buf[:], base, lc.locator_name(loc), leaf)
 	if !ok {return false}
 	name := lc.key_name(key)
 	src := source == .Default ? "default" : "settings"
@@ -401,8 +412,10 @@ do_session :: proc(a: Local_Args, loc: ^lc.Locator) -> int {
 	if r != .None {return fail_lc(a, r)}
 	snap, _ := lc.current(&state)
 	leaf, _ := lc.effective(&snap.settings, .Run_Store)
-	pbuf: [lc.MAX_PATH_BYTES + 1]u8
-	store, pok := lc.join_path(pbuf[:], lc.locator_root(loc), lc.locator_name(loc), leaf)
+	pbuf, base_buf: [lc.MAX_PATH_BYTES + 1]u8
+	base, based := lc.data_root(loc, base_buf[:])
+	if !based {return fail_lc(a, .IO)}
+	store, pok := lc.join_path(pbuf[:], base, lc.locator_name(loc), leaf)
 	if !pok {return fail_lc(a, .Bad_Locator)}
 	digits: [20]u8
 	argv: [6]string
@@ -484,9 +497,10 @@ do_doctor :: proc(a: Local_Args, loc: ^lc.Locator) -> int {
 	// missing session is expected; a policy or I/O refusal is not ready.
 	if d.status[.Run_Store] == .Ready && d.has_settings {
 		leaf, _ := lc.effective(&d.settings, .Run_Store)
-		pbuf: [lc.MAX_PATH_BYTES + 1]u8
-		store, pok := lc.join_path(pbuf[:], lc.locator_root(loc), lc.locator_name(loc), leaf)
-		if !pok {
+		pbuf, base_buf: [lc.MAX_PATH_BYTES + 1]u8
+		base, based := lc.data_root(loc, base_buf[:])
+		store, pok := lc.join_path(pbuf[:], base, lc.locator_name(loc), leaf)
+		if !based || !pok {
 			d.status[.Run_Store] = .Unsafe
 		} else {
 			_, sr := runhost.session_read(store, 1)

@@ -1,30 +1,69 @@
 # Noko CLI build reuse
 
-Transfer target and required HEAD are `227bcc6a8a4d8250037103ebedfc208de806c970`.
-Only this document changes before independent Neon design approval.
-Then limit Sonnet repairs to this document, `tests/cli_verification/` and
-the designated mise entries below. Preserve the supplied extraction,
-dependencies, workflows, product, profiles, fixtures, proofs and all gates.
-Use only offline fakes and synthetic stores.
+This design covers the joined working tree at `87cbcbecb68fb2b2d8bfdde80cfe48f0178a1534`
+with the real Hako SQLite and `odin-graphql` pins. Noko uses SQLite and no Turso.
+At historical Rust commit `a5e62e1a`, `src/main.rs` returns the CLI exit status
+after bounded runtime shutdown. Only this document and
+`docs/migration/noko-speed-build-ownership.md` change during design revision
+before independent Neon approval. Implementation edits are limited to the six
+scoped paths: `tests/cli_verification/matrix.py`,
+`tests/cli_verification/check.py`, `docs/migration/noko-cli-build-reuse.md`,
+`mise.toml` (only the single eligible CLI build line in
+`verify:plugin-exec-acquire`), `tests/noko_artifact/check.py` (only updating
+`ROLLOUT_MISE_SITES` from `63` to `64`), and
+`docs/migration/noko-speed-build-ownership.md`. Keep all other `mise.toml`
+tasks and task dependencies, `scripts/noko_artifact.py`,
+`tests/window_verification/`, all seven shell scripts in
+`tests/cli_verification/`, Odin sources, Lean proofs, Quint models and vendor
+pins unchanged. Use only offline fakes and synthetic stores in tests.
 
-## Contract
+## Scope and fail-fast decision
 
-In `tasks.test.depends` keep `verify:cli-matrix` once in place of the first
-selected name and keep the other six out. Preserve every other
-entry in order, all aggregate bodies, window tasks and unrelated definitions.
+The seven shell scripts under `tests/cli_verification/` are outside edit scope
+and each script loops over `none` and `speed` in one invocation. Every script
+expects all selected masters in `$1` before it starts. Adding a `-o:none`
+preflight inside `matrix.py` before `prebuild()` would run identical `-o:none`
+tests a second time when the scripts execute on a passing run. No identical
+successful preflight test may run twice as an optimization, and no second
+nominal `runhost` native suite may be added.
 
-Keep all seven standalone names and prerequisites. The matrix uses their
-union of `noko:raven`, `verify:packages` and `build:hako-sqlite`.
-Launch profiles alone omits SQLite. Keep `.raven/raven builds run -- sh -e -c`
-and leading `set -eu`. Run `python -B tests/cli_verification/check.py` first
-in the matrix. Invoke `python -B tests/cli_verification/matrix.py` with
-`matrix` or one known task name. Reject other selections.
+Because fail-fast inside `matrix.py` would require duplicate checks, `matrix.py`
+keeps its existing `prebuild()` stage ordering and semantics. It builds all
+selected masters once in first-use order before launching the first script.
+The coordinator handles fail-fast externally by running the fast `runhost`
+failure checks before the longer suite and handles aggregate duplication by
+running only `test` through the canonical command below. A separate `runhost`
+workflow fixes the eight known failures, and the full matrix runs after
+integrating both fixes.
 
-Keep `matrix.TASKS` as the sole ordered plan for scripts and destinations.
-Both entry points use the same extracted scripts, each starting with
-`set -eu`. The only execution order change is to prebuild the selected
-root binaries together before the first script, even for a single task.
-Run scripts serially in plan order and modes in original order, none then speed.
+```sh
+mise exec -- python -IB scripts/noko_artifact.py run -- mise run --jobs 1 --continue-on-error test
+```
+
+## Contract and aggregate coverage
+
+In `tasks.test.depends` keep `verify:cli-matrix` once and `verify:windows` once,
+and keep all seven standalone CLI matrix names and both standalone window names
+out of the transitive `depends` closure of `test`. The prerequisites of
+`verify:cli-matrix` and `verify:windows` (`noko:raven`, `verify:packages` and
+`build:hako-sqlite`) subsume the prerequisites of `test:model-switch`,
+`test:launch-profiles`, `verify:run-progress` and `verify:durable-window`.
+
+Via nested dispatch, `verify:cli-matrix` runs `tests/cli_verification/check.py`
+and `tests/cli_verification/matrix.py matrix`, launching every entry of
+`matrix.TASKS` in order, including `model_switch.sh`, `launch_profiles.sh` and
+`run_progress.sh`. Likewise `verify:windows` runs
+`tests/window_verification/check.py` and `tests/window_verification/run.py windows`,
+whose `combine(durable(), fanout())` executes every step of `plan("durable")`
+verbatim first. Therefore all four individual tasks run under reachable
+aggregate tasks in `test`, and no standalone duplicate calls are needed.
+
+Keep all seven standalone names, prerequisites, `.raven/raven builds run -- sh -e -c`
+shells and leading `set -eu` lines unchanged. Keep `matrix.TASKS` as the sole
+ordered plan for scripts and destinations. Both `matrix` and single-task
+selections use the same extracted scripts, prebuild all selected masters before
+the first script, run scripts serially in plan order and run modes in original
+order, `none` then `speed`.
 
 ## Outer staging
 
@@ -32,8 +71,9 @@ Require the physical checkout root as cwd and an existing absolute Raven run
 directory. Create a fresh private base inside that run. Use separate private
 siblings for masters, build temp and each task's temp directory.
 Set `TMPDIR`, `TMP` and `TEMP` to build temp for master builds and remove
-`RAVEN_RUN_DIR` from their environment. Give each script its own temp directory
-for all three variables.
+`RAVEN_RUN_DIR` from their environment while preserving `NOKO_ARTIFACT_STATE`,
+`NOKO_ARTIFACT_CAPABILITY` and `MISE_TASK_NAME` when present. Give each script
+its own temp directory for all three temp variables.
 
 ## Native task runs
 
@@ -47,24 +87,22 @@ pinned Raven child supplies the script's fresh `RAVEN_RUN_DIR`.
  str(root / SCRIPTS / script), str(masters)]
 ```
 
-Keep `execute(tasks, root, run_dir, builder=..., report=..., output=...)`
-compatible. Append an optional launcher defaulting to `subprocess.run`, with
-cwd, env and both output streams forwarded. Internal tests may pass absolute
+Keep `execute(tasks, root, run_dir, builder=..., report=..., output=..., launcher=...)`
+compatible with `builder=run_build` and `launcher=subprocess.run` defaults,
+forwarding cwd, env and both output streams. Internal tests may pass absolute
 fixture scripts and empty build sequences. The CLI accepts only plan selectors.
 
-Never infer a run name, adopt
-a caller path as child work, move outputs or clean a child by pathname.
-Raven pins the directory by file descriptor and verifies its inode for cleanup.
-A rename could capture a replacement directory or fail across filesystems.
-By default Raven removes each successful child's work directory and all traces
-inside it at exit, even if a later master check or task fails. Raven retains and
-reports a failed child's work in place. The outer Raven run separately owns
-masters and all temp directories, removing them on success and retaining them
-on failure. A prebuild failure starts no task. Forward Raven diagnostics and
-exit codes, including cleanup failures. Keep the existing 128 plus signal
-mapping for signal termination. Never retry with a bare shell.
+Never infer a run name, adopt a caller path as child work, move outputs or clean
+a child by pathname. Raven pins the directory by file descriptor and verifies
+its inode for cleanup. By default Raven removes each successful child's work
+directory and all traces inside it at exit, even if a later master check or task
+fails. Raven retains and reports a failed child's work in place. The outer Raven
+run separately owns masters and all temp directories, removing them on success
+and retaining them on failure. A prebuild failure starts no task. Forward Raven
+diagnostics and exit codes, including cleanup failures. Keep the existing 128
+plus signal mapping for signal termination. Never retry with a bare shell.
 
-## Master binaries
+## Master binaries and opted-in production speed reuse
 
 In `matrix.py` build each distinct selected variant and mode once in first-use
 order. Only share the identical checkout source and ordered arguments below,
@@ -75,146 +113,245 @@ odin build odin/cmd/noko -vet -o:"$mode" -out:"$masters/production-$mode"
 odin build odin/cmd/noko -vet -o:"$mode" -define:RUNHOST_DRIVER=true -out:"$masters/driver-$mode"
 ```
 
-The group produces `production-none`, `production-speed`, `driver-none` and
-`driver-speed`. Standalone durable routes needs only production. Across all
-standalones this gives seven production and six driver builds per mode,
-26 builds versus four grouped, with the same 26 independent deliveries.
+The grouped plan produces `production-none`, `production-speed`, `driver-none`
+and `driver-speed`. Standalone `verify:durable-routes` needs only production.
+Across all seven standalones this gives seven production and six driver builds
+per mode, 26 builds versus four grouped, with the same 26 independent deliveries.
 
-Require absent targets and successful builds yielding nonempty regular
-executables without links. Set binaries to `0o555` and their directory to
-`0o500` before use. For accidental changes compare simple stat snapshots
-including size, mode and change time after each script before continuing.
-Restore directory write permission in cleanup even on failure. Never read
-prior products or trust timestamps to select inputs.
+When an active artifact session is opted in via `NOKO_ARTIFACT_STATE`, route
+only `production-speed` through `scripts/noko_artifact.py` using
+`noko_artifact.command(argv)`. Keep all standalone runs without
+`NOKO_ARTIFACT_STATE`, all `-o:none` builds and all `RUNHOST_DRIVER=true`
+builds on the direct `odin build` command.
 
-Keep the 13 root build substitutions with `cp "$1/production-$mode" "$work/..."` or
-`cp "$1/driver-$mode" "$work/..."` using each exact original quoted destination.
-Every consumer gets a fresh executable copy, including the first. Use argv
-and quoted paths throughout. No build helper process, sockets, polling,
-request protocol, cache, executable overrides,
-PATH interception, compiler changes, eval, runtime rewriting or global settings.
+Implement a small named helper in `matrix.py` that constructs the base Odin
+command and checks every reuse condition before delegating. Use named constants
+for the source package `odin/cmd/noko`, the `production` variant, the `speed`
+mode and `noko_artifact.STATE_VARIABLE`. Delegate only when all of these hold.
+
+* The variant is `production` and the mode is `speed`.
+* `NOKO_ARTIFACT_STATE` is non-empty in the build environment.
+* The constructed compiler argument vector matches the exact plain production
+  speed recipe `["odin", "build", "odin/cmd/noko", "-vet", "-o:speed", f"-out:{master}"]`
+  with no extra flags, defines or altered source or mode.
+
+If any condition fails, decline reuse and return the direct `odin build` command
+unchanged. When all conditions hold, delegate through `noko_artifact.command(argv)`,
+which returns `[sys.executable, "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", *map(str, argv)]`
+when `NOKO_ARTIFACT_STATE` is set in `os.environ` and returns `argv` unchanged
+otherwise.
+
+`matrix.py` never reads or writes session files directly, never creates mutable
+aliases and never introduces a new persistent cache. `scripts/noko_artifact.py`
+keeps sole ownership of session validation, capability and lock checks, source
+and toolchain fingerprinting, `odin check` diagnostics, sealed publication and
+exclusive byte-verified delivery into the absent `masters/production-speed`
+path. If `noko_artifact.py` falls back because the recipe or toolchain does not
+match, it executes the original compiler command directly with exact streams,
+signals and exit status. If `noko_artifact.py` rejects a forged session,
+tampered master or input drift, it exits with status `3` and creates no product,
+which `matrix.py` reports as `cli-matrix: failure build status=3` without
+launching any script.
+
+Whether a master came from a direct build or from opted-in `noko_artifact.py`
+delivery, `matrix.py` enforces the same invariants on every target. Require an
+absent target before the build (`foreign-product`) and a successful exit
+yielding a nonempty, executable, singly linked regular file without links
+(`product`). Set each master binary to `0o555` and the masters directory to
+`0o500` before launching scripts. Compare stat snapshots including device,
+inode, mode, link count, size, modification time and change time before scripts
+and after each successful script (`master-unreadable`, `master-changed`).
+Restore masters directory write permission to `0o700` in cleanup even on failure
+or interruption. Never read prior products or trust timestamps to select inputs.
+
+Keep all 13 root build copy substitutions with `cp "$1/production-$mode" "$work/..."`
+or `cp "$1/driver-$mode" "$work/..."` using each exact original quoted
+destination. Every consumer gets a fresh executable copy, including the first.
+Use argv and quoted paths throughout. No build helper daemon, sockets, polling,
+request protocol, cache, executable overrides, PATH interception, compiler
+changes, eval, runtime rewriting or global settings.
 
 Wait for each foreground process and its cleanup before advancing. On
-interruption stop and reap owned children before releasing scratch. No
-overlap, detached work, orphaned descendants or retries. Stop at the first
-checker, build, copy or script failure. Preserve its status through cleanup
-and timing. Report secondary cleanup errors and fail an otherwise clean run
-on cleanup error. Reject unreadable snapshots even if both reads fail.
-Distinguish build-launch and task-launch errors (missing 127, other OS
-errors 126) from a started process returning nonzero.
-Keep child output direct. Report monotonic elapsed time and status for each
-build and task with fixed labels only. Never log private paths or payloads.
+interruption stop and reap owned children before releasing scratch. No overlap,
+detached work, orphaned descendants or retries. Stop at the first checker,
+build, copy or script failure. Preserve its status through cleanup and timing.
+Report secondary cleanup errors and fail an otherwise clean run on cleanup
+error. Reject unreadable snapshots even if both reads fail. Distinguish
+build-launch and task-launch errors (missing executable 127, other OS errors
+126) from a started process returning nonzero. Keep child output direct. Report
+monotonic elapsed time and status for each build and task with fixed labels
+only. Never log private paths or payloads.
 
 ## Retained coverage
 
-Keep every script line outside those substitutions. Model switch and launch
-profiles retain boundary checks, modelswitch and fixture runhost tests,
-CLI checks, Lean, model and profile Quint suites and replay builds and checks.
-Launch profiles keeps authority witnesses, mutants and private imports.
-In each mode retain the separate runstore lock fixture and run both
-`check.py` and `history_check.py` with production first and driver second.
-Keep production free of driver hooks. Preserve all independent scratch
-writers, driver builds, guarded consumers in both modes and allocation cuts.
-Sonnet 5.6 remains current. Allow 5.5 only for read-only terminal profile
-status and resume replay. Match writer output even without providers.
-Keep all refusal checks for set and exact retry, cancellation, invalid
-grants and bindings, damaged history and receipts, live, busy, pending,
-expired and plan records. Preserve exact diagnostics, empty output where
-required, store inventories, no repair, no new authority and no launches.
+Keep every script line outside those copy substitutions untouched. Model switch
+and launch profiles retain boundary checks, modelswitch and fixture runhost
+tests, CLI checks, Lean, model and profile Quint suites and replay builds and
+checks. Launch profiles keeps authority witnesses, mutants and private imports.
+In each mode retain the separate runstore lock fixture and run both `check.py`
+and `history_check.py` with production first and driver second. Keep production
+free of driver hooks. Preserve all independent scratch writers, driver builds,
+guarded consumers in both modes and allocation cuts. Keep all refusal checks,
+diagnostics, empty output rules and store inventories unchanged.
 
 Keep `ProfileHistory.lean`, both history consumer boundaries,
-`profile_history.qnt`, Rust witnesses and `history_replay_check.py` with
-eight witnesses, safe 1000 60 12345, missing fixtures, private imports and
-five targeted mutants with current-run controls. Run wait keeps
-both boundaries, flowrun tests and both wait checks. Durable routes keeps
-five boundaries, mode directories, consumer builds, unit and fixture tests,
-Grants Lean and Quint, replay, consumer and two-mode integration checks.
+`profile_history.qnt`, Rust witnesses and `history_replay_check.py` with eight
+witnesses, `safe 1000 60 12345`, missing fixtures, private imports and five
+targeted mutants with current-run controls. Run wait keeps both boundaries,
+flowrun tests and both wait checks. Durable routes keeps five boundaries, mode
+directories, consumer builds, unit and fixture tests, Grants Lean and Quint,
+replay, consumer and two-mode integration checks.
 
-Durable plan retains boundaries, Quint lookup and check, pinned Lean lookup
-and failure branch, proof, isolated axiom and replay audits, local and fixture
-tests and CLI checks with driver and legacy writer. For each mode preserve
-fresh extraction, Git commit check, archive of odin and examples at
-`e2d16fb06f3cf04b08085436fd4f5672f406fa23`, tar and vendor link. Keep exactly
-one independent invocation per mode in `durable_plan.sh`.
+Durable plan retains boundaries, Quint lookup and check, pinned Lean lookup and
+failure branch, proof, isolated axiom and replay audits, local and fixture tests
+and CLI checks with driver and legacy writer. For each mode preserve fresh
+extraction, Git commit check, archive of `odin` and `examples` at
+`e2d16fb06f3cf04b08085436fd4f5672f406fa23`, tar and vendor link, keeping
+exactly one independent legacy build per mode in `durable_plan.sh`.
 
 ```sh
 (cd "$legacy_src" && odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/noko-legacy-$mode")
 ```
 
-Run progress keeps its package gate and both CLI runs. Plan questions keeps
-both boundaries, flowplan and local tests,
+Run progress keeps its package gate and both CLI runs. Plan questions keeps both
+boundaries, flowplan and local tests,
 `catalog.typed_question_definition_is_refused_before_storage`, CLI checks and
 `odin/runhost/plan_question_gate.py`. Use `odin/verification/question_replay`
-for the boundary and both replay modes. Keep Lean mutation and restoration,
-directed and random traces, mutant observations and private symbol refusals.
-Preserve all other builds, flags, permissions, paths, fixture and
-cd steps, test selectors, memory checks, workers, proof environments, Rust
-witnesses, Raven traces, replay runners, mutants, negative controls and
-assertion counts. Leave existing checks and proof contracts untouched.
+for the boundary and both replay modes. Preserve all other builds, flags,
+permissions, paths, fixture and cd steps, test selectors, memory checks,
+workers, proof environments, Rust witnesses, Raven traces, replay runners,
+mutants, negative controls and assertion counts. Existing Lean and Quint
+coverage of the shipped CLI continues unchanged.
+
+## Parallel plugin-exec-acquire rollout site
+
+A parallel feature added `verify:plugin-exec-acquire` in `mise.toml` with a
+direct CLI build inside its `for mode in none speed` loop:
+
+```sh
+odin build odin/cmd/noko -vet -vet-packages:main,pluginexec,pluginexec_local -o:"$mode" $debug -out:"$work/noko-$mode"
+```
+
+Leaving that line direct causes `wired_sites()` in `tests/noko_artifact/check.py`
+to fail with two direct builds instead of one (`only the build:noko fallback
+stays direct, found 2`). Only `build:noko`'s fallback may remain direct.
+
+Eligibility is confirmed against `scripts/noko_artifact.py` without modifying
+the helper:
+
+* `verify:plugin-exec-acquire` runs from the physical checkout root via
+  `.raven/raven builds run -- sh -e -c` and writes to an absent fresh target
+  `"$work/noko-$mode"` under `$RAVEN_RUN_DIR`.
+* For `mode=speed`, `$debug` is empty (unquoted and elided by the shell), so
+  the expanded argv is
+  `["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,pluginexec,pluginexec_local", "-o:speed", f"-out:{work}/noko-speed"]`.
+  This satisfies `parse_recipe` (`SOURCE`, `-vet`, optional `-vet-packages:...`,
+  `-o:speed`, `-out:...`, with no extra or duplicate flags). On a session hit,
+  `check_diagnostics` runs a genuine `odin check` with the caller's exact
+  `-vet -vet-packages:main,pluginexec,pluginexec_local` flags before exclusive
+  byte-verified delivery into `"$work/noko-speed"`.
+* For `mode=none`, `$debug` expands to `-debug` alongside `-o:none`.
+  `parse_recipe` declines this via `Fallback("unsupported-flag")`, so
+  `scripts/noko_artifact.py` replaces itself with the original `odin build`
+  command directly, preserving exact streams, signals and exit status.
+* Without `NOKO_ARTIFACT_STATE`, `scripts/noko_artifact.py build` executes the
+  original `odin build` command directly in both modes.
+
+Implementation prepends only the canonical
+`python -IB scripts/noko_artifact.py build -- ` prefix to that single line in
+`verify:plugin-exec-acquire`, preserving every argument, mode variable
+(`$mode`, `$debug`), build and process assertion, boundary check, private
+probe, Lean proof, Quint witness/mutant replay, signer build, native `odin test`
+runs and `tests/plugin_exec/check.py`. No edits to `scripts/noko_artifact.py`
+or any other `mise.toml` task are allowed.
 
 ## Acceptance plan
 
-Keep all 21 current tests mandatory and archive-compatible. Derive selections, expected
-deliveries and build counts from `TASKS` by comparing the union of pairs
-with the sum across standalone selections. No Git baseline, frozen hashes,
-whole-body reconstruction or second task table.
+Update `ROLLOUT_MISE_SITES` in `tests/noko_artifact/check.py` from `63` to `64`
+to account for the genuine `verify:plugin-exec-acquire` site without loosening
+counts, exclusions, wrappers or negative controls. Keep `ROLLOUT_SCRIPTS = 61`
+and the exact single-fallback `build:noko` identity (`len(plain) == 1` matching
+`storagecli -o:speed`) unchanged. Because `tests/noko_artifact/check.py`
+scans every `tests/**/check.py` outside `tests/noko_artifact` for the literal
+substrings `noko_artifact.py` and `noko_artifact.command(`,
+`tests/cli_verification/check.py` must import the module under an alias such as
+`artifact` and reference `artifact.command`, `artifact.STATE_VARIABLE`,
+`artifact.CAPABILITY_VARIABLE` and `Path(artifact.__file__).resolve()` without
+embedding either scanned literal substring.
 
-* Check TOML selectors, shells, prerequisites, aggregate substitution and
-  checker order. Check actual copy operands against planned destinations for
-  both modes and the pinned legacy source, cd and build arguments separately.
-* Use a recording builder and injected launcher for the exact grouped plan
-  and each standalone in paths with spaces. Assert full ordered Odin and
-  Raven argv, one launch per script after prebuild, physical cwd, output
-  forwarding and no inherited run variable in either environment. Check
-  all three temp variables agree per launch and stay disjoint across tasks,
-  build temp, masters and work. Repeat with stale products present.
-* Have the launcher run disposable shells with fresh opaque fixture directories.
-  Inspect real copy results before fixture cleanup for exact names, contents,
-  executable modes and independent files. Change one copy in isolation.
-  Check failed work remains untouched. Use no Raven naming rules or relocated
-  output assumptions. Verify real scratch placement separately below.
-* Require detection of wrong flags, mode, source or destination, missing or
-  duplicate calls, changed legacy cd, missing output and damaged masters.
-  Force build, copy, launcher and child failures, including a missing executable,
-  a signal and a distinct nonzero Raven return. Check the first status survives and
-  later success sentinels never run. Synthetic checks establish behavior only.
-* Keep `test_launch_failures_and_forwarded_statuses`. For missing shell and
-  real absent Raven require the final two reports in order,
-  `cli-matrix: failure task-launch status=127` then
-  `cli-matrix: task one status=127 seconds=N.N` with one decimal place.
-  Require no script execution or later task. Keep single-launch checks for
-  forwarded 73 and SIGTERM mapped to 143. Check external output and exit
-  status as well as internal reports.
+Keep all 21 existing tests in `tests/cli_verification/check.py` mandatory and
+archive-compatible. In `Behavior.setUp()`, clear `NOKO_ARTIFACT_STATE` and
+`NOKO_ARTIFACT_CAPABILITY` from `os.environ` (restoring them on cleanup) so
+standalone tests remain deterministic even when `verify:cli-matrix` itself runs
+inside an active `noko_artifact` session. Derive selections, expected deliveries
+and build counts from `TASKS` without a second task table or hardcoded counts
+for unchanged suites.
 
-After implementation the coordinator runs the supplied gates once with pinned
-tools in this checkout. Run `git diff --check HEAD` and the supplied TOML
-and scope comparison against the exact HEAD above. Independently compare each original
-TOML run body line by line with its script. Require equal line counts and
-exact equality except for the 13 derived copy substitutions, preserving
-variant and destination. In plan order require 21, 46, 12, 27, 41, 8 and 15
-lines respectively, 157 unchanged lines and 13 copies executed twice.
-This one-time comparison plus identical script
-selection establishes command coverage for both paths.
+Extend `tests/cli_verification/check.py` with focused offline tests covering
+every contract requirement below.
 
-Then run `mise exec -- python -B tests/cli_verification/check.py` and
-`mise run --jobs 1 noko:raven`. With pinned Raven run the supplied outer
-`builds run -- python -IB` probe using the
-default launcher and two absolute script entries with no builds. Require two
-receipts from unmodified `odin/runhost/scratch.py` checks. Each `active_run()`
-must be fresh, distinct from the outer run and the other child, and parent
-its own `fixture_cwd()`. Require an existing masters directory and distinct
-task temps separate from work and masters. Verify both child directories
-are gone on return. This establishes placement only.
+* Prove aggregate coverage of all four individual tasks (`test:model-switch`,
+  `test:launch-profiles`, `verify:run-progress` and `verify:durable-window`).
+  Verify that `tasks.test.depends` includes `verify:cli-matrix` and
+  `verify:windows` once each, that none of the seven standalone matrix names or
+  two standalone window names appear in the transitive `depends` closure of
+  `test`, that aggregate prerequisites subsume the prerequisites of all four
+  individual tasks, that `verify:cli-matrix` selects all seven `matrix.TASKS`
+  scripts with identical copy plans to standalone runs, and that
+  `verify:windows` runs `window_verification/run.py windows` whose
+  `plan("windows")` begins with every step of `plan("durable")` verbatim.
+* Prove opted-in `production-speed` delegation only. With `NOKO_ARTIFACT_STATE`
+  set, verify `matrix.execute(matrix.TASKS, ...)` routes only
+  `("production", "speed")` through `artifact.command` and keeps
+  `("production", "none")`, `("driver", "none")` and `("driver", "speed")`
+  direct, preserving `prebuild()` stage ordering before the first script, exact
+  argv, physical cwd, session env forwarding, `RAVEN_RUN_DIR` stripping,
+  disjoint temp directories, `0o555` and `0o500` sealing and `0o700` cleanup.
+  Verify standalone runs without `NOKO_ARTIFACT_STATE` keep all four builds
+  direct, and verify standalone `verify:durable-routes` routes only
+  `production-speed` when opted in.
+* Prove recipe mismatch declines reuse. Verify the routing helper returns the
+  direct `odin build` command unchanged whenever the variant is not
+  `production`, the mode is not `speed`, `NOKO_ARTIFACT_STATE` is absent from
+  the build environment, or the recipe has a different source, missing `-vet`
+  or extra flags.
+* Prove real offline session behavior with a fake compiler and
+  `artifact.session(...)`. Verify the first `matrix.execute(...)` builds and
+  publishes `production-speed` while a second `matrix.execute(...)` in the same
+  session hits `check` and `copy` with no second `build`, delivering independent
+  executable copies to scripts and keeping sealed masters intact. Verify
+  fallback executes the original build and preserves compiler exit status.
+  Verify forged capability, tampered sealed master and drifted inputs fail with
+  status `3`, write no master, launch no scripts and restore masters to `0o700`.
+  Verify launch errors (`127` and `126`) and signal termination (`128 + signum`)
+  preserve exact failure labels and exit statuses.
 
-Require `mise run --jobs 1 verify:cli-matrix` for release. A missing Raven,
-successful probe or partial run cannot satisfy this gate. Review the complete
-real log for four shared builds, all seven successful task timings in order,
-both modes, unchanged assertion counts and both independent legacy builds.
-Require zero final exits and complete logs under `.raven` with paths and
-timings for every gate. Missing output, skipped cases, timeouts, orphaned
-work or partial success leave acceptance open. Require independent Neon
-final review of the actual changes and evidence.
-For separate standalone reproduction use `mise run --jobs 1 NAME` for each
-plan entry. Distinguish observed results from plan equivalence. Neon reviews
-coverage, failure masking, task behavior and isolation of source, arguments
-and products.
+## Verification gates
+
+The verification step owns these checks in this checkout.
+
+```sh
+git diff --check HEAD
+mise run --jobs 1 noko:raven
+mise exec -- .raven/raven builds run -- python -B tests/cli_verification/check.py
+mise exec -- .raven/raven builds run -- python -B tests/window_verification/check.py
+mise run --jobs 1 verify:noko-build-reuse
+```
+
+The verification step runs the exact routing and count probe
+(`ROLLOUT_SCRIPTS == 61`, `ROLLOUT_MISE_SITES == 64`, exact single-line prefix
+diff in `mise.toml`, and `wired_sites()`) ahead of expensive builds, both CLI
+and window verification control tests, and the complete
+`verify:noko-build-reuse` gate with two consumers. It also runs the scoped
+checkout integrity validator against `nkjoined60` restricting edits to the six
+exact paths: `tests/cli_verification/matrix.py`,
+`tests/cli_verification/check.py`, `docs/migration/noko-cli-build-reuse.md`,
+`mise.toml` (only `verify:plugin-exec-acquire`),
+`tests/noko_artifact/check.py`, and
+`docs/migration/noko-speed-build-ownership.md`.
+
+After integration of both fixes, the coordinator runs the full matrix and
+aggregate suite under an opted-in session, including
+`mise exec -- python -IB scripts/noko_artifact.py run -- mise run --jobs 1 --continue-on-error verify:cli-matrix`,
+recording complete `.raven` logs, exact exit statuses and timings. Require
+independent Neon final review of the actual changes and verification evidence.

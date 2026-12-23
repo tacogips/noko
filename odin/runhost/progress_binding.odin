@@ -13,6 +13,7 @@ import rc "../recovery"
 import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
+import sv "../sessionview"
 
 BINDING_MAGIC_V4 :: "NOKOHST4"
 PROGRESS_PREFIX :: "noko-progress-v1/runhost-1/recovery-policy"
@@ -40,9 +41,23 @@ Progress_State :: struct {
 	has_pending:    bool,
 	pending_record: rs.Record, // the Replace_Reserve record that owns pending
 	pending_replace: bool,
-	attach:         Attach, // the engine decision that rides on the next record
+	// Observation bytes of the record being published, kept for its retry.
+	frozen:         bool,
+	frozen_digest:  st.Digest,
+	frozen_time:    sv.Event_Time,
+	attach:        Attach, // the engine decision that rides on the next record
 	live:           Live,
 	ring:           Evidence_Ring,
+	// RC3 receipts. The paired engine and image are bounded session scratch.
+	report:         Monitor_Claim,
+	paired:         rc.Engine,
+	usage_image:    [rc.IMAGE_MAX]u8,
+	pending_usage:  st.Usage_Step,
+	pending_paired: bool,
+	// Event batch frozen with the record being published, kept for its retry.
+	events_frozen:  bool,
+	events_digest:  st.Digest,
+	events:         Event_Batch,
 }
 
 // Monitored run binding. Commitment comes from progress_commitment.

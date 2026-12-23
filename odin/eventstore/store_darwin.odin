@@ -49,9 +49,18 @@ Handle :: struct {
 	db_path:      [PATH_MAX]u8,
 	db:           rawptr,
 	mode:         Mode,
+	// Format, occurrence table and hook tables are tracked independently.
+	format:       Format,
+	routines:     bool,
+	shape:        Shape,
 	authority:    [16]u8,
 	instance:     [ID_MAX]u8,
 	instance_len: int,
+	// Version 2 state. owner names this handle in the attempt history. store_id
+	// binds frames to this store. init_bindings is borrowed during init.
+	owner:         [16]u8,
+	store_id:      [TOKEN_LEN]u8,
+	init_bindings: []policy.Binding,
 }
 
 @(private)
@@ -67,6 +76,12 @@ Row :: struct {
 	payload_len: int,
 	receipt:     i64,
 	has_receipt: bool,
+	// Version 2 columns. Zero for a version 1 row.
+	revision:    i64,
+	waiting:     bool,
+	quarantined: bool,
+	fault:       Error,
+	sink:        policy.Sink,
 }
 
 @(private)
@@ -85,6 +100,12 @@ close_handle :: proc(h: ^Handle) {
 // must still be the pinned file. Called immediately before each effect.
 @(private)
 root_bound :: proc(h: ^Handle) -> Error {
+	return root_bound_leaf(h, DB_LEAF)
+}
+
+// Shared with the claim store, which pins its own database name.
+@(private)
+root_bound_leaf :: proc(h: ^Handle, db_leaf: string) -> Error {
 	fd, id, res := walk_dir(string(h.root[:h.root_len]))
 	switch res {
 	case .Missing:
@@ -99,7 +120,7 @@ root_bound :: proc(h: ^Handle) -> Error {
 	}
 	s: posix.stat_t
 	l: Leaf
-	if posix.fstatat(posix.FD(h.root_fd), leaf_of(&l, DB_LEAF), &s, {.SYMLINK_NOFOLLOW}) != .OK {
+	if posix.fstatat(posix.FD(h.root_fd), leaf_of(&l, db_leaf), &s, {.SYMLINK_NOFOLLOW}) != .OK {
 		return .Missing_Store
 	}
 	if (Identity{u64(s.st_dev), u64(s.st_ino)}) != h.db_id || s.st_nlink != 1 {
@@ -127,12 +148,27 @@ open_private_dir :: proc(parent: i32, name: string) -> (fd: i32, err: Error) {
 }
 
 @(private)
-open_handle :: proc(h: ^Handle, root, instance: string, mode: Mode) -> Error {
+open_handle :: proc(h: ^Handle, root, instance: string, mode: Mode, bindings: []policy.Binding = nil) -> Error {
 	h^ = {}
 	h.root_fd, h.lock_fd, h.inbox_fd, h.sink_fd = -1, -1, -1, -1
 	h.mode = mode
 	if !policy.valid_id(instance) {
 		return .Invalid_Input
+	}
+	if bindings != nil {
+		// Validated before anything is created.
+		if mode != .Init || !policy.bindings_valid(bindings) {
+			return .Invalid_Input
+		}
+		h.init_bindings = bindings
+	}
+	if mode == .Write {
+		half := rand.uint64(crypto.random_generator())
+		other := rand.uint64(crypto.random_generator())
+		for i in 0 ..< 8 {
+			h.owner[i] = u8(half >> (u64(i) * 8))
+			h.owner[8 + i] = u8(other >> (u64(i) * 8))
+		}
 	}
 	if !path_ok(root) {
 		return .Unsafe_Store
@@ -270,9 +306,32 @@ open_handle_inner :: proc(h: ^Handle, instance: string) -> Error {
 		return e
 	}
 	if h.mode == .Init {
+		if len(h.init_bindings) > 0 {
+			return init_schema_bound(h, instance)
+		}
 		return init_schema(h, instance)
 	}
-	len_, verr := sql_validate(h.db, h.instance[:], &h.authority)
+	// The stored version selects exactly one validator. There is no fallback.
+	format, ferr := sql_format(h.db)
+	if ferr != .None {
+		return ferr
+	}
+	h.format = format
+	len_: int
+	verr: Error
+	switch format {
+	case .Legacy_V1:
+		len_, h.shape, verr = sql_validate(h.db, h.instance[:], &h.authority)
+		if verr == .None {
+			_, h.routines, verr = source_binding(h, "")
+		}
+	case .Bound_V2:
+		len_, verr = sql_validate_bound(h.db, h.instance[:], &h.authority)
+		if verr == .None {
+			h.shape, verr = sql_hook_shape(h.db)
+		}
+		h.store_id = derive_store_id(h.authority)
+	}
 	if verr != .None {
 		return verr
 	}
@@ -332,7 +391,7 @@ init_schema :: proc(h: ^Handle, instance: string) -> Error {
 	}
 	scratch: [ID_MAX]u8
 	auth: [16]u8
-	if _, e := sql_validate(h.db, scratch[:], &auth); e != .None {
+	if _, _, e := sql_validate(h.db, scratch[:], &auth); e != .None {
 		return e
 	}
 	if e := sql_execute(h.db, "COMMIT"); e != .None {
@@ -355,8 +414,51 @@ store_init :: proc(root, instance: string) -> Error {
 	return .None
 }
 
+// Whether an occurrence routine or a hook registration owns a source.
+@(private)
+extension_owner :: proc(h: ^Handle, source: string) -> (routine, hook: bool, err: Error) {
+	if h.routines {
+		routine, _, err = source_binding(h, source)
+		if err != .None {
+			return false, false, err
+		}
+	}
+	if h.shape == .Hook {
+		hook, err = count_where(h, "SELECT count(*) FROM hook_sources WHERE source=?1", []Arg{source})
+		if err != .None {
+			return false, false, err
+		}
+	}
+	return routine, hook, .None
+}
+
+// The load used outside this file. An open transaction there is always the
+// occurrence ledger load, which only a version 1 store admits and never for a
+// hook owned source. Outside a transaction it serves the bound operations and
+// the recheck after a rolled back commit. This file uses load_event directly.
 @(private)
 load_row :: proc(h: ^Handle, source, event: string, row: ^Row, payload: []u8) -> Error {
+	if sqlite3_get_autocommit(h.db) == 0 {
+		row^ = {}
+		if h.format != .Legacy_V1 {
+			return .Unsupported
+		}
+		_, hook, e := extension_owner(h, source)
+		if e != .None {
+			return e
+		}
+		if hook {
+			return .Conflict
+		}
+	}
+	return load_event(h, source, event, row, payload)
+}
+
+@(private)
+load_event :: proc(h: ^Handle, source, event: string, row: ^Row, payload: []u8) -> Error {
+	if h.format == .Bound_V2 {
+		return load_bound_row(h, source, event, row, payload)
+	}
 	row^ = {}
 	stmt, perr := sql_prepare(
 		h.db,
@@ -449,6 +551,12 @@ fill :: proc(h: ^Handle, s: ^Snapshot, ident: Ident, row: ^Row, payload: []u8, d
 	s.published = row.published
 	s.receipt = row.receipt
 	s.has_receipt = row.has_receipt
+	if h.format == .Bound_V2 {
+		if e := fill_bound(h, s, row); e != .None {
+			snapshot_destroy(s)
+			return e
+		}
+	}
 	return .None
 }
 
@@ -541,6 +649,18 @@ receive :: proc(root: string, req: Receive_Request, allocator := context.allocat
 	if env.instance != req.instance || env.source != req.source || env.event != req.event || env.position != req.position {
 		return {}, .Envelope_Mismatch
 	}
+	// A source owned by a routine or a hook takes no ordinary receive, not even
+	// a duplicate. Checked under the store lock before either format proceeds.
+	routine, hook, xerr := extension_owner(&h, req.source)
+	if xerr != .None {
+		return {}, xerr
+	}
+	if routine || hook {
+		return {}, .Conflict
+	}
+	if h.format == .Bound_V2 {
+		return receive_bound(&h, req, env, allocator)
+	}
 
 	if e := begin(&h); e != .None {
 		return {}, e
@@ -549,15 +669,9 @@ receive :: proc(root: string, req: Receive_Request, allocator := context.allocat
 	defer if !finished {
 		rollback(&h)
 	}
-	// A source bound to a routine only accepts occurrences.
-	if bound, _, berr := source_binding(&h, req.source); berr != .None {
-		return {}, berr
-	} else if bound {
-		return {}, .Conflict
-	}
 	row: Row
 	stored: [PAYLOAD_MAX]u8
-	if e := load_row(&h, req.source, req.event, &row, stored[:]); e != .None {
+	if e := load_event(&h, req.source, req.event, &row, stored[:]); e != .None {
 		return {}, e
 	}
 	cursor, cerr := source_cursor(&h, req.source)
@@ -637,7 +751,7 @@ receive :: proc(root: string, req: Receive_Request, allocator := context.allocat
 		finished = true
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
-		if load_row(&h, req.source, req.event, &check, scratch[:]) != .None || !check.found || check.position != req.position || string(scratch[:check.payload_len]) != string(env.payload) {
+		if load_event(&h, req.source, req.event, &check, scratch[:]) != .None || !check.found || check.position != req.position || string(scratch[:check.payload_len]) != string(env.payload) {
 			return {}, e
 		}
 		row = check
@@ -675,7 +789,7 @@ replay :: proc(root: string, ident: Ident, allocator := context.allocator) -> (s
 	defer close_handle(&h)
 	row: Row
 	stored: [PAYLOAD_MAX]u8
-	if e := load_row(&h, ident.source, ident.event, &row, stored[:]); e != .None {
+	if e := load_event(&h, ident.source, ident.event, &row, stored[:]); e != .None {
 		return {}, e
 	}
 	if !row.found {
@@ -809,9 +923,13 @@ deliver :: proc(root: string, req: Authority_Request, allocator := context.alloc
 		return {}, e
 	}
 	defer close_handle(&h)
+	if h.format != .Legacy_V1 {
+		// A bound store needs the revision and sink of deliver_bound.
+		return {}, .Unsupported
+	}
 	row: Row
 	stored: [PAYLOAD_MAX]u8
-	if e := load_row(&h, req.source, req.event, &row, stored[:]); e != .None {
+	if e := load_event(&h, req.source, req.event, &row, stored[:]); e != .None {
 		return {}, e
 	}
 	if !row.found {
@@ -890,7 +1008,7 @@ issue_and_publish :: proc(h: ^Handle, ident: Ident, row: ^Row, payload: []u8, al
 		finished = true
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
-		if load_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Issued || check.generation != generation {
+		if load_event(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Issued || check.generation != generation {
 			return {}, e
 		}
 	}
@@ -939,9 +1057,12 @@ ack :: proc(root: string, req: Authority_Request, allocator := context.allocator
 		return {}, e
 	}
 	defer close_handle(&h)
+	if h.format != .Legacy_V1 {
+		return {}, .Unsupported
+	}
 	row: Row
 	stored: [PAYLOAD_MAX]u8
-	if e := load_row(&h, req.source, req.event, &row, stored[:]); e != .None {
+	if e := load_event(&h, req.source, req.event, &row, stored[:]); e != .None {
 		return {}, e
 	}
 	if !row.found {
@@ -1036,18 +1157,63 @@ confirm :: proc(h: ^Handle, ident: Ident, row: ^Row, cursor: i64, payload: []u8,
 		finished = true
 		check: Row
 		scratch: [PAYLOAD_MAX]u8
-		if load_row(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Confirmed {
+		if load_event(h, ident.source, ident.event, &check, scratch[:]) != .None || !check.found || check.phase != .Confirmed {
 			return {}, e
 		}
 	}
 	finished = true
 	_ = fault("ack-committed")
 	again: Row
-	if e := load_row(h, ident.source, ident.event, &again, payload); e != .None || !again.found || again.phase != .Confirmed || !again.has_receipt {
+	if e := load_event(h, ident.source, ident.event, &again, payload); e != .None || !again.found || again.phase != .Confirmed || !again.has_receipt {
 		return {}, .Corrupt
 	}
 	if e := fill(h, &snap, ident, &again, payload, false, allocator); e != .None {
 		return {}, e
 	}
 	return snap, .None
+}
+
+// Explicit reconciliation of an uncertain event. Stores created by `init`
+// are version 1. They keep no durable pre-effect attempt record, so no retry
+// can be proved safe and every request is refused as unsupported. Nothing is
+// written, sent, confirmed or advanced here. Authority and the sink binding
+// are checked first so the refusal never reveals state to a caller without the
+// token.
+reconcile :: proc(root: string, req: Reconcile_Request, allocator := context.allocator) -> (snap: Snapshot, err: Error) {
+	if !authority_valid(req.auth) || req.revision <= 0 || !policy.valid_id(req.sink) {
+		return {}, .Invalid_Input
+	}
+	h: Handle
+	if e := open_handle(&h, root, req.instance, .Read); e != .None {
+		return {}, e
+	}
+	if h.format == .Bound_V2 {
+		// A bound store reconciles under the exclusive writer lock.
+		close_handle(&h)
+		return reconcile_bound(root, req, allocator)
+	}
+	defer close_handle(&h)
+	row: Row
+	stored: [PAYLOAD_MAX]u8
+	if e := load_event(&h, req.source, req.event, &row, stored[:]); e != .None {
+		return {}, e
+	}
+	if !row.found {
+		return {}, .Unknown_Event
+	}
+	if !row.binding_ok {
+		return {}, .Corrupt
+	}
+	authorized, why := check_authority(&row, req.auth)
+	verdict := policy.reconcile_decide(
+		req.action,
+		policy.Reconcile_Facts{format = .Legacy_V1, phase = row.phase, authorized = authorized, revision_ok = true, sink_ok = req.sink == SINK_BINDING},
+	)
+	#partial switch verdict {
+	case .Refuse:
+		return {}, why
+	case .Unsupported:
+		return {}, .Unsupported
+	}
+	return {}, .Corrupt
 }

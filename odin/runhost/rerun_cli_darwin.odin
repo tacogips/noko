@@ -54,7 +54,7 @@ lineage_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^
 		kind = .Accept
 	case .Progress, .Stop, .Poll, .Recover:
 		return
-	case .Park, .Answer_True, .Answer_False, .Replace_Reserve:
+	case .Park, .Answer_True, .Answer_False, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry:
 		// Question routes are not part of the reviewed rerun tally; report
 		// counts as unavailable rather than guess.
 		t.bad = true

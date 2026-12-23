@@ -23,6 +23,14 @@ import operator "../"
 MUTANT :: #config(OP_MUTANT, "")
 FIELDS :: 11
 MAX_LINE :: 4096
+// The modeled table size. Storage rows and the rows from INDEX_FIRST up to the
+// work additions record their whole limit. The others record excerpts.
+COUNT :: 149
+WORKER_LAST :: 118
+STORAGE_FIRST :: 119
+EVENT_ADDITIONS_FIRST :: 124
+INDEX_FIRST :: 126
+WORK_ADDITIONS_FIRST :: 139
 
 Step :: struct {
 	op:      string,
@@ -90,9 +98,56 @@ produce :: proc(s: Step) -> (e: operator.Entry, found: bool) {
 		if e.op == .Worker_Inspect {
 			e.effect += {.Writes_Store}
 		}
+	} else when MUTANT == "launching_reconcile" {
+		if e.op == .Workflow_Reconcile {
+			e.effect += {.Launches}
+		}
 	} else when MUTANT == "diff_64k" {
 		e.limit, _ = strings.replace_all(e.limit, "512 KiB", "64 KiB", context.temp_allocator)
 		e.condition, _ = strings.replace_all(e.condition, "512 KiB", "64 KiB", context.temp_allocator)
+	} else when MUTANT == "shifted_storage" {
+		if e.group == .Storage {
+			e, _ = operator.at(int(e.op) - 1)
+		}
+	} else when MUTANT == "writable_get" {
+		if e.op == .Storage_Get {
+			e.effect += {.Writes_Store}
+		}
+	} else when MUTANT == "storage_grant" {
+		if e.op == .Storage_Get {
+			e.grant = .Store_Write
+		}
+	} else when MUTANT == "storage_limit" {
+		// The recorded limit stays a substring, so only an exact comparison sees this.
+		if e.op == .Storage_Get {
+			e.limit = strings.concatenate({e.limit, " or more"}, context.temp_allocator)
+		}
+	} else when MUTANT == "dropped_reconcile_write" {
+		if e.op == .Events_Reconcile {
+			e.effect -= {.Writes_Store}
+		}
+	} else when MUTANT == "dropped_hook_listen" {
+		if e.op == .Hook_Intake {
+			e.effect -= {.Listens}
+		}
+	} else when MUTANT == "swapped_additions" {
+		if e.op == .Events_Reconcile {
+			e, _ = operator.at(int(operator.Operation.Hook_Intake))
+		} else if e.op == .Hook_Intake {
+			e, _ = operator.at(int(operator.Operation.Events_Reconcile))
+		}
+	} else when MUTANT == "weak_reconcile_bound" {
+		e.limit, _ = strings.replace_all(e.limit, "one event per request", "16 events per request", context.temp_allocator)
+	} else when MUTANT == "weak_hook_bound" {
+		e.limit, _ = strings.replace_all(e.limit, "body at most 32768", "body at most 65536", context.temp_allocator)
+	} else when MUTANT == "writable_query" {
+		if e.op == .Search_Index_Query {
+			e.effect += {.Writes_Store}
+		}
+	} else when MUTANT == "routine_grant" {
+		if e.op == .Routine_Inspect {
+			e.grant = .Store_Write
+		}
 	}
 	return
 }
@@ -125,13 +180,15 @@ unanswered :: proc(s: Step) -> bool {
 
 // The production table size and both ends, apart from any recorded trace.
 boundaries :: proc() -> bool {
-	if operator.count() != 119 {
+	if operator.count() != COUNT {
 		return false
 	}
-	last, last_ok := operator.at(118)
-	_, past := operator.at(119)
+	worker, worker_ok := operator.at(WORKER_LAST)
+	last, last_ok := operator.at(COUNT - 1)
+	_, past := operator.at(COUNT)
+	_, beyond := operator.at(COUNT + 1)
 	_, before := operator.at(-1)
-	return last_ok && int(last.op) == 118 && !past && !before
+	return worker_ok && int(worker.op) == WORKER_LAST && last_ok && int(last.op) == COUNT - 1 && last.op == .Workflow_Reconcile && !past && !beyond && !before
 }
 
 replay_file :: proc(path: string) -> bool {
@@ -192,7 +249,12 @@ replay_file :: proc(path: string) -> bool {
 		if s.result != "*" && reflect.enum_string(e.result) != s.result {
 			return mismatch(path, i + 1, "result")
 		}
-		if s.bound != "*" && !strings.contains(e.limit, s.bound) && !strings.contains(e.condition, s.bound) {
+		whole := (s.ordinal >= STORAGE_FIRST && s.ordinal < EVENT_ADDITIONS_FIRST) || (s.ordinal >= INDEX_FIRST && s.ordinal < WORK_ADDITIONS_FIRST)
+		if whole {
+			if e.limit != s.bound {
+				return mismatch(path, i + 1, "bound")
+			}
+		} else if s.bound != "*" && !strings.contains(e.limit, s.bound) && !strings.contains(e.condition, s.bound) {
 			return mismatch(path, i + 1, "bound")
 		}
 	}

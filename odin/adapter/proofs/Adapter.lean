@@ -1396,4 +1396,132 @@ theorem acp_pre_exposure_known (t : Bool) : acpUnknown false t = false := by
 
 theorem acp_interrupted_uncertain : acpUnknown true false = true := rfl
 
+/-! ## Entry authority and client deadline provenance
+
+The theorems assume that the drivers behind the owned entries report `-1001`
+only for their own expired budget. Native fixtures check that assumption
+against the pinned Miko. -/
+
+inductive Entry
+  | plain | antigravity | protocol | cursor | http
+  deriving DecidableEq, Repr
+
+inductive Target
+  | unspecified | claudeCode | codex | antigravity | piRpc | cursorAcp | kiroAcp
+  | openCodeAcp | museAcp | cursor | cursorApi | openAi | anthropic | gemini | openRouter
+  deriving DecidableEq, Repr
+
+def protocolTarget : Target → Bool
+  | .piRpc => true
+  | .cursorAcp => true
+  | .kiroAcp => true
+  | .openCodeAcp => true
+  | .museAcp => true
+  | _ => false
+
+/-- The entries that built a concrete client with its own budget. -/
+def ownsClientClock : Entry → Target → Bool
+  | .antigravity, .antigravity => true
+  | .protocol, t => protocolTarget t
+  | .cursor, .cursor => true
+  | _, _ => false
+
+def localExpiry (e : Entry) (t : Target) (k : ErrKind) (code : Int) : Bool :=
+  ownsClientClock e t && decide (k = .transport) && decide (code = -1001)
+
+/-- The cause after a valid Prompting return. -/
+def promptCause (prior : Cause) (e : Entry) (t : Target) (k : ErrKind) (code : Int)
+    (sampled : Bool) : Cause :=
+  if k ≠ .none ∧ (sampled = true ∨ localExpiry e t k code = true) ∧ prior = .none then .deadline
+  else prior
+
+theorem localExpiry_iff (e : Entry) (t : Target) (k : ErrKind) (code : Int) :
+    localExpiry e t k code = true ↔ ownsClientClock e t = true ∧ k = .transport ∧ code = -1001 := by
+  simp [localExpiry, and_assoc]
+
+theorem new_deadline_iff (e : Entry) (t : Target) (k : ErrKind) (code : Int) :
+    promptCause .none e t k code false = .deadline ↔ localExpiry e t k code = true := by
+  unfold promptCause
+  constructor
+  · intro h
+    by_cases hx : localExpiry e t k code = true
+    · exact hx
+    · have hc : ¬ (k ≠ .none ∧ (false = true ∨ localExpiry e t k code = true) ∧ Cause.none = .none) := by
+        intro hc
+        cases hc.2.1 with
+        | inl hf => exact Bool.noConfusion hf
+        | inr ht => exact hx ht
+      rw [iteF hc] at h
+      exact Cause.noConfusion h
+  · intro h
+    have hk : k ≠ .none := by
+      intro hk
+      have ht := ((localExpiry_iff e t k code).mp h).2.1
+      rw [hk] at ht
+      exact ErrKind.noConfusion ht
+    exact iteT ⟨hk, Or.inr h, rfl⟩
+
+theorem prompt_prior_stable (prior : Cause) (e : Entry) (t : Target) (k : ErrKind) (code : Int)
+    (sampled : Bool) (h : prior ≠ .none) : promptCause prior e t k code sampled = prior := by
+  unfold promptCause
+  exact iteF (fun hc => h hc.2.2)
+
+theorem prompt_success_preserved (prior : Cause) (e : Entry) (t : Target) (code : Int)
+    (sampled : Bool) : promptCause prior e t .none code sampled = prior := by
+  unfold promptCause
+  exact iteF (fun hc => hc.1 rfl)
+
+/-- With no sampled expiry a new deadline appears exactly when the cause was
+empty and the owned pair failed the prompt. -/
+theorem new_deadline_exact (prior : Cause) (e : Entry) (t : Target) (k : ErrKind) (code : Int) :
+    (prior ≠ .deadline ∧ promptCause prior e t k code false = .deadline) ↔
+      (prior = .none ∧ ownsClientClock e t = true ∧ k = .transport ∧ code = -1001) := by
+  constructor
+  · intro h
+    by_cases hp : prior = .none
+    · rw [hp] at h
+      exact ⟨hp, (localExpiry_iff e t k code).mp ((new_deadline_iff e t k code).mp h.2)⟩
+    · rw [prompt_prior_stable prior e t k code false hp] at h
+      exact absurd h.2 h.1
+  · intro h
+    rw [h.1]
+    exact ⟨fun hc => Cause.noConfusion hc,
+      (new_deadline_iff e t k code).mpr ((localExpiry_iff e t k code).mpr h.2)⟩
+
+/-- The shell machine reaches the same cause on a Prompting return. -/
+theorem prompting_return_cause (m : M) (hp : m.phase = .prompting) (e : Entry) (t : Target)
+    (k : ErrKind) (code : Int) (sampled : Bool) :
+    (step m (.promptDone (decide (k = .none)) (sampled || localExpiry e t k code))).cause
+      = promptCause m.cause e t k code sampled := by
+  unfold promptCause
+  by_cases hc : k ≠ .none ∧ (sampled = true ∨ localExpiry e t k code = true) ∧ m.cause = .none
+  · have hs : decide (k = .none) = false ∧ (sampled || localExpiry e t k code) = true ∧ m.cause = .none :=
+      ⟨decide_eq_false hc.1, (Bool.or_eq_true _ _).mpr hc.2.1, hc.2.2⟩
+    rw [iteT hc]
+    simp only [step]
+    rw [iteT hp, iteT hs]
+  · have hs : ¬ (decide (k = .none) = false ∧ (sampled || localExpiry e t k code) = true ∧ m.cause = .none) := by
+      intro h
+      exact hc ⟨of_decide_eq_false h.1, (Bool.or_eq_true _ _).mp h.2.1, h.2.2⟩
+    rw [iteF hc]
+    simp only [step]
+    rw [iteT hp, iteF hs]
+
+theorem plain_never_local (t : Target) (k : ErrKind) (code : Int) :
+    localExpiry .plain t k code = false := by
+  cases t <;> rfl
+
+theorem http_never_local (t : Target) (k : ErrKind) (code : Int) :
+    localExpiry .http t k code = false := by
+  cases t <;> rfl
+
+theorem claude_codex_never_local (e : Entry) (k : ErrKind) (code : Int) :
+    localExpiry e .claudeCode k code = false ∧ localExpiry e .codex k code = false := by
+  cases e <;> exact ⟨rfl, rfl⟩
+
+theorem boundary_pi_local : localExpiry .protocol .piRpc .transport (-1001) = true := by decide
+theorem boundary_adjacent_code : localExpiry .protocol .piRpc .transport (-1000) = false := by decide
+theorem boundary_peer_kind : localExpiry .protocol .museAcp .protocol (-1001) = false := by decide
+theorem boundary_wrong_entry : localExpiry .cursor .antigravity .transport (-1001) = false := by decide
+
 end Adapter

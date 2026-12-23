@@ -16,6 +16,9 @@ The driver build supplies exact crash cuts and clock injection only.
 
 Not covered here, and documented as open in docs/migration/noko-run-progress.md:
 see UNSUPPORTED below.
+
+Crash cuts inside publication and a clock change at sleep expiry run in
+tests/progress_cuts/check.py (mise run verify:progress-cuts).
 """
 import hashlib
 import json
@@ -49,11 +52,8 @@ UNSUPPORTED = {
     "wrong generation, ticket, attempt, sequence on a live successor": "a stopped provider is joined before its "
                             "successor starts, so no real process can emit stale events; the injected cases run "
                             "in test:runhost (evidence_admission_fences_stale_and_gapped_envelopes)",
-    "exact crash cuts at image sync, append, receipt, stop confirmation and successor claim": "the fixture driver "
-                            "has no barrier inside progress_publish yet; only the existing after_* points exist",
     "nudge claim, delivery, failure, grace and unknown": "a one-shot provider has no bound live session",
     "successful handover": "refused by eligibility, never reachable from the CLI",
-    "mid-run clock switch at sleep expiry": "the driver clock is fixed per process by env; boot loss is covered across two processes",
     "legacy stall freeze on an old store": "no CLI form creates a nonzero stall without the monitored flag",
     "transfer between a queued tick and append": "needs two owners racing inside one commit, covered by "
                             "runstore and runhost native tests",

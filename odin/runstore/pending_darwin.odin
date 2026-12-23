@@ -8,7 +8,7 @@ import "core:sys/posix"
 @(private)
 create_pending :: proc "contextless" (dir: i32, device: u64, uid: u32) -> (i32, Reason) {
  if dir < 0 {return -1, .Invalid}
- fd := posix.openat(posix.FD(dir), "pending", {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
+ fd := sys_openat(posix.FD(dir), "pending", {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
  if fd < 0 {
   if io_errno()^ == 17 {return -1, .Policy}
   return -1, .IO
@@ -29,7 +29,7 @@ create_pending :: proc "contextless" (dir: i32, device: u64, uid: u32) -> (i32, 
 // symlink-substituted name from transient I/O. The former loses the binding.
 @(private)
 reopen_pending :: proc(dir: i32) -> (i32, Reason) {
- fd := posix.openat(posix.FD(dir), "pending", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ fd := sys_openat(posix.FD(dir), "pending", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if fd < 0 {
   err := io_errno()^
   if err == 2 || err == 62 {return -1, .Ownership_Lost} // ENOENT, Darwin ELOOP

@@ -186,7 +186,7 @@ def main():
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli"
     for mode, extra in (("none", ["-debug"]), ("speed", [])):
         binary = work / f"noko-{mode}"
-        run("noko-build-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
+        run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])
         cli_scratch = private("cli-" + mode)
         out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, cli_scratch])

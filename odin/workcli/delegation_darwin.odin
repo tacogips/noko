@@ -195,6 +195,37 @@ report_status :: proc(d: ^Doc, s: ^wb.State, p: ^Delegation_Args, policy: topics
 }
 
 @(private)
+doc_list :: proc(d: ^Doc, key: string, l: ^$L) {
+	doc_key(d, key)
+	put(d.b, "[")
+	for i in 0 ..< int(l.n) {
+		if i > 0 {put(d.b, ",")}
+		put_quoted(d.b, tp.entry_string(&l.items[i]), true)
+	}
+	put(d.b, "]")
+	doc_line(d)
+}
+
+// The delegation settings read under the same lock as the fences. Only local
+// execution exists, whatever the settings name.
+@(private)
+put_settings :: proc(d: ^Doc, settings: ^tp.Policy) {
+	restriction := "unrestricted"
+	if settings.restrict_nodes {restriction = settings.nodes.n == 0 ? "local_only" : "listed"}
+	doc_text(d, "node_restriction", restriction)
+	doc_list(d, "delegatable_tags", &settings.tags)
+	if settings.restrict_nodes {
+		doc_list(d, "allow_delegate_nodes", &settings.nodes)
+	} else {
+		doc_key(d, "allow_delegate_nodes")
+		put(d.b, "null")
+		doc_line(d)
+	}
+	doc_list(d, "preferred_workflows", &settings.workflows)
+	doc_text(d, "execution", "local")
+}
+
+@(private)
 report_preview :: proc(d: ^Doc, s: ^wb.State, p: ^Delegation_Args, policy: topicstore.Scoped_Policy, t: ^wb.Task, managed: bool, now: u64) {
 	input := transmute([]u8)p.values[.Input]
 	pre, why := wb.predecessors(s, t.id)
@@ -203,10 +234,12 @@ report_preview :: proc(d: ^Doc, s: ^wb.State, p: ^Delegation_Args, policy: topic
 	for &other in s.handover.tasks {
 		if other.delegated && other.task != t.id && other.topic == p.topic && other.name == p.name && wb.lease_live(&other, now) {busy = true}
 	}
+	settings := policy.policy
 	switch {
 	case managed: reason = "managed_task"
 	case t.kind != .Task || t.status != .Todo: reason = "illegal_transition"
 	case policy.life != .Active: reason = "inactive_policy"
+	case tp.placement(&settings, tp.Candidate{local = true}) != .Eligible: reason = "unsupported_placement"
 	case p.worker == p.reviewer || p.worker == (wb.Key{}) || p.reviewer == (wb.Key{}): reason = "not_authorized"
 	case busy: reason = "name_busy"
 	case why != .None: reason = REASON_SLUGS[why]
@@ -217,6 +250,7 @@ report_preview :: proc(d: ^Doc, s: ^wb.State, p: ^Delegation_Args, policy: topic
 	doc_bool(d, "eligible", reason == "")
 	doc_text(d, "reason", reason)
 	put_fences(d, s, p, policy, t, &empty, now)
+	put_settings(d, &settings)
 	doc_hex(d, "worker", p.worker[:])
 	doc_hex(d, "reviewer", p.reviewer[:])
 	doc_num(d, "ttl", p.ttl)
@@ -445,6 +479,50 @@ execute_read :: proc(p: ^Delegation_Args, out: ^Buffer) -> int {
 }
 
 @(private)
+proposal_refusal :: proc(err: wb.Proposal_Error) -> (Outcome, string) {
+	switch err {
+	case .None: return .Ok, ""
+	case .Not_Found: return .Rejected, "proposal_not_found"
+	case .Already_Decided: return .Rejected, "proposal_already_decided"
+	case .Expired: return .Rejected, "proposal_expired"
+	case .Invalid_Proposal: return .Rejected, "invalid_proposal"
+	case .Busy: return .Busy, "busy"
+	case .Corrupt: return .Corrupt, "corrupt"
+	case .Unsafe_Store: return .Unsafe, "unsafe_store"
+	case .IO: return .Io, "io"
+	case .Out_Of_Memory: return .Io, "out_of_memory"
+	}
+	return .Io, "io"
+}
+
+// Resolve one proposal in the private app root. The root comes only from --store
+// or the named variable, never from the home or working directory.
+@(private)
+execute_approve :: proc(p: ^Approve_Args, out: ^Buffer) -> int {
+	root := p.store
+	if root == "" {
+		value := posix.getenv(DRONE_ROOT_ENV)
+		if value != nil {root = string(value)}
+	}
+	if root == "" || !path_ok(root) {return refuse(out, p.json, .Denied, "private_store_root_required")}
+	now, ok := trusted_seconds(nil)
+	if !ok {return refuse(out, p.json, .Io, "clock_unavailable")}
+	decided := store.proposal_decide_store(root, p.id, p.decision, i64(now))
+	if decided.err != .None {
+		outcome, reason := proposal_refusal(decided.err)
+		return refuse(out, p.json, outcome, reason)
+	}
+	d := Doc{b = out, json = p.json}
+	doc_text(&d, "outcome", "ok")
+	doc_text(&d, "operation", "noko.drone.approve")
+	doc_text(&d, "proposal_id", p.id)
+	doc_text(&d, "status", decided.next_status == .Approved ? "Approved" : "Rejected")
+	doc_bool(&d, "continuation", decided.enqueue_continuation)
+	doc_end(&d)
+	return 0
+}
+
+@(private)
 delegation_execute :: proc(group: string, args: []string, ctx: rawptr, runner: Literal_Runner, out: ^Buffer) -> (code: int, to_err: bool) {
 	wants_help :: proc(s: string) -> bool {return s == "--help" || s == "-h"}
 	if len(args) == 1 && wants_help(args[0]) {
@@ -457,7 +535,11 @@ delegation_execute :: proc(group: string, args: []string, ctx: rawptr, runner: L
 				delegation_help(out, group, v.action)
 				return 0, false
 			}
-			if p, ok := parse_delegation(v, args[1:]); ok {
+			if v.kind == .Approve {
+				if p, ok := parse_approve(args[1:]); ok {
+					return execute_approve(&p, out), false
+				}
+			} else if p, ok := parse_delegation(v, args[1:]); ok {
 				code = v.kind == .Edit ? execute_edit(&p, ctx, runner, out) : execute_read(&p, out)
 				return code, code == 2
 			}

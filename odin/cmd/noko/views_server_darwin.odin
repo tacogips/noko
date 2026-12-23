@@ -17,6 +17,106 @@ import rs "../../runtimesession"
 import sv "../../sessionview"
 import gql "../../../vendor/odin-graphql/graphql"
 
+// The one `sessionProgress` schema and projector of every launch. A launch
+// mounts one profile of the same field table under the same type name.
+Progress_Profile :: enum u8 {
+	Views, // --session-views: sessionId, revision, terminal, engine
+	Compatibility, // --session-activity and its helpers: all 18 keys
+	Health, // typed sessionHealth.progress: the six durable keys
+}
+
+// The keys with a durable source come first. The last twelve have none and are
+// null in the compatibility object only.
+PROGRESS_DURABLE_KEYS :: 6
+
+@(rodata)
+progress_keys := [18]string{
+	"sessionId", "revision", "terminal", "status", "engine", "latestBackendEventAgeMs",
+	"parentSessionId", "workflowId", "previousStatus", "failureKind", "currentStep", "currentStage",
+	"newExecutionCount", "effectiveStepBudget", "gateVisitCounts", "activeBackend", "createdAt", "updatedAt",
+}
+@(rodata)
+progress_engine_keys := [5]string{"engineRevision", "attempts", "receipts", "allowanceUsed", "allowanceLeft"}
+
+// The confirmed backend event age of the same report as the view.
+Progress_Age :: struct {
+	known: bool,
+	ms:    u64,
+}
+Views_Age_Proc :: #type proc(ctx: rawptr) -> Progress_Age
+
+progress_key_mounted :: proc "contextless" (profile: Progress_Profile, i: int) -> bool {
+	switch profile {
+	case .Views: return i == 0 || i == 1 || i == 2 || i == 4
+	case .Compatibility: return true
+	case .Health: return i < PROGRESS_DURABLE_KEYS
+	}
+	return false
+}
+
+// Fill the mounted view fields of one profile and the engine fields.
+progress_fields_init :: proc(profile: Progress_Profile, fields: ^[18]gql.Field_Def, engine: ^[5]gql.Field_Def) -> int {
+	count := 0
+	for name, i in progress_keys {
+		if !progress_key_mounted(profile, i) { continue }
+		ref: gql.Type_Ref
+		switch i {
+		case 0, 1: ref = gql.ty_nn("String")
+		case 2, 3: ref = gql.ty("String")
+		case 4: ref = gql.ty("SessionProgressEngine")
+		case: ref = gql.ty("JSON")
+		}
+		fields[count] = {name = name, type = ref}
+		count += 1
+	}
+	for name, i in progress_engine_keys {
+		engine[i] = {name = name, type = gql.ty_nn("String")}
+	}
+	return count
+}
+
+// The one progress object of a confirmed view. False means no partial data.
+progress_project :: proc(profile: Progress_Profile, view: runhost.Session_View, age: Progress_Age, arena: mem.Allocator) -> (gql.Value, bool) {
+	count := 0
+	for i in 0 ..< len(progress_keys) {
+		if progress_key_mounted(profile, i) { count += 1 }
+	}
+	fields, fields_err := make([]gql.Field_Value, count, arena)
+	if fields_err != nil { return {}, false }
+	slot := 0
+	for name, i in progress_keys {
+		if !progress_key_mounted(profile, i) { continue }
+		value := gql.v_null()
+		ok := true
+		switch i {
+		case 0: value, ok = views_decimal(view.id, arena)
+		case 1: value, ok = views_decimal(view.revision, arena)
+		case 2, 3: value, ok = views_text(view.terminal, arena)
+		case 4:
+			if view.has_engine {
+				engine, engine_err := make([]gql.Field_Value, len(progress_engine_keys), arena)
+				if engine_err != nil { return {}, false }
+				values := [5]u64{view.engine_revision, u64(view.attempts), u64(view.receipts), u64(view.allowance_used), u64(view.allowance_left)}
+				for engine_name, k in progress_engine_keys {
+					number, number_ok := views_decimal(values[k], arena)
+					if !number_ok { return {}, false }
+					engine[k] = {name = engine_name, value = number}
+				}
+				value = gql.v_obj(engine)
+			}
+		case 5:
+			if age.known {
+				if age.ms > sv.TIME_MS_MAX { return {}, false }
+				value = gql.v_int(i64(age.ms))
+			}
+		}
+		if !ok { return {}, false }
+		fields[slot] = {name = name, value = value}
+		slot += 1
+	}
+	return gql.v_obj(fields), true
+}
+
 // The injected snapshot read. Production uses views_read_confirmed.
 Views_Read_Proc :: #type proc(ctx: rawptr, root: string, id: u64, grant: sv.Grant) -> (runhost.Session_View, sv.Code)
 
@@ -33,7 +133,7 @@ Views_Schema :: struct {
 	family_fields:   [5]gql.Field_Def,
 	child_fields:    [4]gql.Field_Def,
 	result_fields:   [4]gql.Field_Def,
-	progress_fields: [4]gql.Field_Def,
+	progress_fields: [18]gql.Field_Def,
 	engine_fields:   [5]gql.Field_Def,
 	types:           [3]gql.Type_Def,
 	type_count:      int,
@@ -52,6 +152,11 @@ Views_Server :: struct {
 	read:      Views_Read_Proc,
 	read_ctx:  rawptr,
 	reads:     int, // reads charged at the resolver boundary
+	profile:   Progress_Profile,
+	age:       Views_Age_Proc, // nil outside the compatibility profile
+	// The admission gate. It is this server's own session unless an outer host
+	// that owns the one-shot lifetime lends its session.
+	gate:      ^rs.Runtime_Session,
 }
 
 views_principal :: proc(server: ^Views_Server) -> rawptr {
@@ -86,7 +191,7 @@ views_view_name :: proc(g: sv.Grant) -> string {
 
 // Only the granted field and its own types are mounted.
 @(private = "file")
-views_schema_init :: proc(s: ^Views_Schema, grant: sv.Grant) {
+views_schema_init :: proc(s: ^Views_Schema, grant: sv.Grant, profile: Progress_Profile) {
 	s^ = {}
 	s.envelope_fields = {
 		{name = "code", type = gql.ty_nn("String")},
@@ -121,20 +226,8 @@ views_schema_init :: proc(s: ^Views_Schema, grant: sv.Grant) {
 		s.types[1] = {name = "SessionResultView", kind = .Object, fields = s.result_fields[:]}
 		s.type_count = 2
 	case .Progress:
-		s.progress_fields = {
-			{name = "sessionId", type = gql.ty_nn("String")},
-			{name = "revision", type = gql.ty_nn("String")},
-			{name = "terminal", type = gql.ty("String")},
-			{name = "engine", type = gql.ty("SessionProgressEngine")},
-		}
-		s.engine_fields = {
-			{name = "engineRevision", type = gql.ty_nn("String")},
-			{name = "attempts", type = gql.ty_nn("String")},
-			{name = "receipts", type = gql.ty_nn("String")},
-			{name = "allowanceUsed", type = gql.ty_nn("String")},
-			{name = "allowanceLeft", type = gql.ty_nn("String")},
-		}
-		s.types[1] = {name = "SessionProgressView", kind = .Object, fields = s.progress_fields[:]}
+		count := progress_fields_init(profile, &s.progress_fields, &s.engine_fields)
+		s.types[1] = {name = "SessionProgressView", kind = .Object, fields = s.progress_fields[:count]}
 		s.types[2] = {name = "SessionProgressEngine", kind = .Object, fields = s.engine_fields[:]}
 		s.type_count = 3
 	case .None:
@@ -145,14 +238,15 @@ views_schema_init :: proc(s: ^Views_Schema, grant: sv.Grant) {
 
 // Prepare the server in place. False for an unusable operand; the session is
 // then still New and nothing was acquired.
-views_server_init :: proc(server: ^Views_Server, root: string, run_id: u64, grant: sv.Grant, read: Views_Read_Proc, read_ctx: rawptr) -> bool {
+views_server_init :: proc(server: ^Views_Server, root: string, run_id: u64, grant: sv.Grant, read: Views_Read_Proc, read_ctx: rawptr, profile := Progress_Profile.Views) -> bool {
 	if server == nil { return false }
 	server^ = {}
 	if len(root) == 0 || run_id == 0 || grant == .None || read == nil { return false }
 	server.root, server.run_id, server.grant, server.read, server.read_ctx = root, run_id, grant, read, read_ctx
 	server.tuple = {root = root, id = run_id, grant = grant}
 	rs.rs_init(&server.session)
-	views_schema_init(&server.schema, grant)
+	server.gate, server.profile = &server.session, profile
+	views_schema_init(&server.schema, grant, profile)
 	return true
 }
 
@@ -185,11 +279,11 @@ views_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: strin
 	server := cast(^Views_Server)host
 	if server == nil { return .Deny }
 	if !sv.admit(server.grant, views_query_ctx(server, principal, kind, field, args)) {
-		_ = rs.rs_check(&server.session, false)
+		_ = rs.rs_check(server.gate, false)
 		return .Deny
 	}
-	if server.session.base.admitted { return .Allow }
-	return .Allow if rs.rs_check(&server.session, true) else .Deny
+	if server.gate.base.admitted { return .Allow }
+	return .Allow if rs.rs_check(server.gate, true) else .Deny
 }
 
 // Copy a static or arena string into the request arena.
@@ -246,21 +340,7 @@ views_project_view :: proc(grant: sv.Grant, view: runhost.Session_View, arena: m
 		status, status_ok := views_text(sv.result_status(view.terminal), arena)
 		if !status_ok { return {}, false }
 		fields[3] = {name = "status", value = status}
-	case .Progress:
-		fields[3] = {name = "engine", value = gql.v_null()}
-		if view.has_engine {
-			engine, engine_err := make([]gql.Field_Value, 5, arena)
-			if engine_err != nil { return {}, false }
-			values := [5]u64{view.engine_revision, u64(view.attempts), u64(view.receipts), u64(view.allowance_used), u64(view.allowance_left)}
-			names := [5]string{"engineRevision", "attempts", "receipts", "allowanceUsed", "allowanceLeft"}
-			for i in 0 ..< 5 {
-				value, ok := views_decimal(values[i], arena)
-				if !ok { return {}, false }
-				engine[i] = {name = names[i], value = value}
-			}
-			fields[3].value = gql.v_obj(engine)
-		}
-	case .None:
+	case .Progress, .None: // progress_project owns the progress view
 		return {}, false
 	}
 	return gql.v_obj(fields), true
@@ -268,14 +348,22 @@ views_project_view :: proc(grant: sv.Grant, view: runhost.Session_View, arena: m
 
 // Build the envelope. A refusal carries the code and a null view.
 @(private = "file")
-views_project :: proc(grant: sv.Grant, code: sv.Code, view: runhost.Session_View, arena: mem.Allocator) -> (gql.Value, bool) {
+views_project :: proc(server: ^Views_Server, code: sv.Code, view: runhost.Session_View, arena: mem.Allocator) -> (gql.Value, bool) {
 	fields, fields_err := make([]gql.Field_Value, 2, arena)
 	text, text_ok := views_text(sv.code_name(code), arena)
 	if fields_err != nil || !text_ok { return {}, false }
 	fields[0] = {name = "code", value = text}
 	fields[1] = {name = "view", value = gql.v_null()}
 	if code == .Ok {
-		value, ok := views_project_view(grant, view, arena)
+		value: gql.Value
+		ok: bool
+		if server.grant == .Progress {
+			age: Progress_Age
+			if server.age != nil { age = server.age(server.read_ctx) }
+			value, ok = progress_project(server.profile, view, age, arena)
+		} else {
+			value, ok = views_project_view(server.grant, view, arena)
+		}
 		if !ok { return {}, false }
 		fields[1].value = value
 	}
@@ -291,14 +379,14 @@ views_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string,
 	if server == nil { return {}, .Failed }
 	if !sv.admit(server.grant, views_query_ctx(server, principal, kind, field, args)) { return {}, .Failed }
 	if !sv.may_read(true, server.reads) { return {}, .Failed }
-	if !rs.rs_dispatch(&server.session) { return {}, .Failed }
+	if !rs.rs_dispatch(server.gate) { return {}, .Failed }
 	server.reads += 1
 	view, code := server.read(server.read_ctx, server.root, server.run_id, server.grant)
 	value: gql.Value
 	projected := false
-	value, projected = views_project(server.grant, code, view, arena)
+	value, projected = views_project(server, code, view, arena)
 	// Settle first. Only a live settlement of a complete projection publishes.
-	settled := rs.rs_settle(&server.session, projected)
+	settled := rs.rs_settle(server.gate, projected)
 	publication := sv.publication(settled, code, projected, server.reads)
 	if publication == .None { return {}, .Failed }
 	return value, .None

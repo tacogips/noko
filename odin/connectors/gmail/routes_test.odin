@@ -1,0 +1,371 @@
+package gmail
+
+import "core:strings"
+import "core:testing"
+
+// JSON_U is a literal backslash (byte 92) followed by "u", the start of a JSON
+// unicode escape. It is built here so the source never holds a decoded escape.
+@(private)
+JSON_U :: "\\" + "u"
+
+@(private)
+as_bytes ::proc(s: string) -> []u8 {
+	return transmute([]u8)s
+}
+
+@(private)
+fresh :: proc() -> strings.Builder {
+	return strings.builder_make(context.temp_allocator)
+}
+
+// check_refused requires the typed refusal and that a refused projection wrote
+// nothing, so a failed read can never leave half of an answer behind. The
+// builder is reset for the next case.
+@(private)
+check_refused :: proc(t: ^testing.T, label: string, got, want: Status, out: ^strings.Builder) {
+	testing.expectf(t, got == want, "%s: got %v, want %v", label, got, want)
+	testing.expectf(t, strings.builder_len(out^) == 0, "%s: a refusal wrote %d bytes", label, strings.builder_len(out^))
+	strings.builder_reset(out)
+}
+
+@(private = "file")
+labels_body :: proc(n: int) -> string {
+	b := fresh()
+	strings.write_string(&b, `{"labels":[`)
+	for i in 0 ..< n {
+		if i > 0 {strings.write_byte(&b, ',')}
+		strings.write_string(&b, `{"id":"l`)
+		strings.write_int(&b, i)
+		strings.write_string(&b, `","name":"n"}`)
+	}
+	strings.write_string(&b, `]}`)
+	return strings.to_string(b)
+}
+
+@(private = "file")
+thread_body :: proc(n: int) -> string {
+	b := fresh()
+	strings.write_string(&b, `{"id":"t1","messages":[`)
+	for i in 0 ..< n {
+		if i > 0 {strings.write_byte(&b, ',')}
+		strings.write_string(&b, `{"id":"m`)
+		strings.write_int(&b, i)
+		strings.write_string(&b, `","threadId":"t1"}`)
+	}
+	strings.write_string(&b, `]}`)
+	return strings.to_string(b)
+}
+
+@(test)
+route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
+	testing.expect_value(t, profile_target(context.temp_allocator), "/gmail/v1/users/me/profile?fields=messagesTotal%2CthreadsTotal")
+	testing.expect_value(t, labels_target(context.temp_allocator), "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%29")
+	thread, thread_ok := thread_target("thread-1", context.temp_allocator)
+	testing.expect(t, thread_ok)
+	testing.expect_value(t, thread, "/gmail/v1/users/me/threads/thread-1?format=minimal&fields=id%2Cmessages%28id%2CthreadId%29")
+	plain, plain_ok := threads_target(25, "", "", false, context.temp_allocator)
+	testing.expect(t, plain_ok)
+	testing.expect_value(t, plain, "/gmail/v1/users/me/threads?maxResults=25&fields=threads%28id%29%2CnextPageToken")
+	paged, paged_ok := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
+	testing.expect(t, paged_ok)
+	testing.expect_value(t, paged, "/gmail/v1/users/me/threads?maxResults=2&pageToken=tok%20en&q=a%26b&fields=threads%28id%29%2CnextPageToken")
+	attachment, attachment_ok := attachment_target("m1", "a-1", context.temp_allocator)
+	testing.expect(t, attachment_ok)
+	testing.expect_value(t, attachment, "/gmail/v1/users/me/messages/m1/attachments/a-1?fields=size%2Cdata")
+	// Nothing outside the id alphabet or the page bounds is ever encoded.
+	for bad in ([]string{"", "../x", "a?b", "a/b", "a b", "a%2Fb"}) {
+		_, ok_thread := thread_target(bad, context.temp_allocator)
+		testing.expectf(t, !ok_thread, "thread id %q", bad)
+		_, ok_message := attachment_target(bad, "a1", context.temp_allocator)
+		testing.expectf(t, !ok_message, "attachment message %q", bad)
+		_, ok_id := attachment_target("m1", bad, context.temp_allocator)
+		testing.expectf(t, !ok_id, "attachment id %q", bad)
+	}
+	_, zero := threads_target(0, "", "", false, context.temp_allocator)
+	testing.expect(t, !zero)
+	_, over := threads_target(MAX_FIRST + 1, "", "", false, context.temp_allocator)
+	testing.expect(t, !over)
+	_, exact := threads_target(MAX_FIRST, "", "", false, context.temp_allocator)
+	testing.expect(t, exact)
+	long := strings.repeat("a", MAX_TEXT + 1, context.temp_allocator)
+	_, long_after := threads_target(1, long, "", false, context.temp_allocator)
+	testing.expect(t, !long_after)
+	_, long_query := threads_target(1, "", long, true, context.temp_allocator)
+	testing.expect(t, !long_query)
+	_, exact_after := threads_target(1, strings.repeat("a", MAX_TEXT, context.temp_allocator), "", false, context.temp_allocator)
+	testing.expect(t, exact_after)
+}
+
+@(test)
+duplicate_keys_escapes_and_depth_are_refused_before_decoding :: proc(t: ^testing.T) {
+	accepted := [?]string {
+		`{}`,
+		`{"a":1,"b":2}`,
+		`{"a":{"a":1},"b":{"a":2}}`,
+		`[{"a":1},{"a":2}]`,
+		`{"a":[{"k":1},{"k":2}],"b":1}`,
+		`{"a":"x,\"b\":1","b":"{\"a\":1,\"a\":2}"}`,
+	}
+	for body in accepted {
+		testing.expectf(t, keys_unique(as_bytes(body)), "accepted %s", body)
+	}
+	rejected := [?]string {
+		`{"a":1,"a":2}`,
+		`{"a":{"b":1,"b":2}}`,
+		`{"a":[{"k":1,"k":2}]}`,
+		`{"x":1,"a":{"y":1},"a":3}`,
+		// A key written with an escape could name an earlier key.
+		`{"a":1,"` + JSON_U + `0061":2}`,
+		`{"` + JSON_U + `0061":1,"a":2}`,
+		// Unterminated or unbalanced bodies.
+		`{"a":1`,
+		`{"a`,
+		`}`,
+		`{"a":1}}`,
+	}
+	for body in rejected {
+		testing.expectf(t, !keys_unique(as_bytes(body)), "rejected %s", body)
+	}
+	exact := strings.concatenate({strings.repeat("[", MAX_JSON_DEPTH, context.temp_allocator), strings.repeat("]", MAX_JSON_DEPTH, context.temp_allocator)}, context.temp_allocator)
+	testing.expect(t, keys_unique(as_bytes(exact)))
+	deep := strings.concatenate({strings.repeat("[", MAX_JSON_DEPTH + 1, context.temp_allocator), strings.repeat("]", MAX_JSON_DEPTH + 1, context.temp_allocator)}, context.temp_allocator)
+	testing.expect(t, !keys_unique(as_bytes(deep)))
+	testing.expect(t, depth_ok(as_bytes(exact)))
+	testing.expect(t, !depth_ok(as_bytes(deep)))
+	// The shared parser applies both checks before the decoder runs.
+	_, _, parsed := parse_object(as_bytes(`{"a":1,"a":2}`), 100, context.temp_allocator)
+	testing.expect(t, !parsed)
+	_, _, parsed = parse_object(as_bytes(`{"a":1,"b":2}`), 100, context.temp_allocator)
+	testing.expect(t, parsed)
+	_, _, parsed = parse_object(as_bytes(`{"a":1,"b":2}`), 5, context.temp_allocator)
+	testing.expect(t, !parsed)
+}
+
+@(test)
+profile_projection_keeps_two_counts_and_nothing_else :: proc(t: ^testing.T) {
+	out := fresh()
+	good := `{"messagesTotal":10,"threadsTotal":4,"emailAddress":"person@example.invalid","historyId":"9"}`
+	testing.expect_value(t, project_profile(as_bytes(good), &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"messagesTotal":10,"threadsTotal":4}`)
+	strings.builder_reset(&out)
+	edge := `{"messagesTotal":2147483647,"threadsTotal":0}`
+	testing.expect_value(t, project_profile(as_bytes(edge), &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"messagesTotal":2147483647,"threadsTotal":0}`)
+	strings.builder_reset(&out)
+	cases := [?]struct {
+		label: string,
+		body:  string,
+	} {
+		{"above the count ceiling", `{"messagesTotal":2147483648,"threadsTotal":0}`},
+		{"negative", `{"messagesTotal":-1,"threadsTotal":0}`},
+		{"text count", `{"messagesTotal":"1","threadsTotal":0}`},
+		{"fractional count", `{"messagesTotal":1.5,"threadsTotal":0}`},
+		{"missing count", `{"messagesTotal":1}`},
+		{"duplicate key", `{"messagesTotal":1,"messagesTotal":2,"threadsTotal":1}`},
+		{"not an object", `[]`},
+	}
+	for c in cases {
+		check_refused(t, c.label, project_profile(as_bytes(c.body), &out), .Bad_Response, &out)
+	}
+	huge := make([]u8, MAX_LIST_BODY + 1, context.temp_allocator)
+	check_refused(t, "oversize", project_profile(huge, &out), .Limit, &out)
+}
+
+@(test)
+labels_projection_keeps_ids_and_names_only :: proc(t: ^testing.T) {
+	out := fresh()
+	good := `{"labels":[{"id":"INBOX","name":"Inbox","type":"system"},{"id":"Label_1","name":"Work é","color":{"x":1}}]}`
+	testing.expect_value(t, project_labels(as_bytes(good), &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"labels":[{"id":"INBOX","name":"Inbox"},{"id":"Label_1","name":"Work é"}]}`)
+	strings.builder_reset(&out)
+	testing.expect_value(t, project_labels(as_bytes(`{}`), &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"labels":[]}`)
+	strings.builder_reset(&out)
+	// A name is data. A quote in it is escaped on the way out.
+	quoted := `{"labels":[{"id":"x","name":"a\"b"}]}`
+	testing.expect_value(t, project_labels(as_bytes(quoted), &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), quoted)
+	strings.builder_reset(&out)
+	longest := strings.concatenate({`{"labels":[{"id":"x","name":"`, strings.repeat("n", MAX_LABEL_NAME, context.temp_allocator), `"}]}`}, context.temp_allocator)
+	testing.expect_value(t, project_labels(as_bytes(longest), &out), Status.Ok)
+	strings.builder_reset(&out)
+	too_long := strings.concatenate({`{"labels":[{"id":"x","name":"`, strings.repeat("n", MAX_LABEL_NAME + 1, context.temp_allocator), `"}]}`}, context.temp_allocator)
+	check_refused(t, "name above the cap", project_labels(as_bytes(too_long), &out), .Bad_Response, &out)
+	cases := [?]struct {
+		label: string,
+		body:  string,
+	} {
+		{"duplicate id", `{"labels":[{"id":"a","name":"x"},{"id":"a","name":"y"}]}`},
+		{"empty name", `{"labels":[{"id":"a","name":""}]}`},
+		{"missing name", `{"labels":[{"id":"a"}]}`},
+		{"unsafe id", `{"labels":[{"id":"a b","name":"x"}]}`},
+		{"path id", `{"labels":[{"id":"a/b","name":"x"}]}`},
+		{"invalid encoding", "{\"labels\":[{\"id\":\"a\",\"name\":\"\xff\"}]}"},
+		{"list is not an array", `{"labels":{"id":"a"}}`},
+		{"item is not an object", `{"labels":["a"]}`},
+		{"duplicate key in an item", `{"labels":[{"id":"a","id":"b","name":"x"}]}`},
+		{"escaped key", `{"labels":[{"` + JSON_U + `0069d":"a","name":"x"}]}`},
+		{"escaped key for name", `{"labels":[{"id":"a","na` + JSON_U + `006de":"x"}]}`},
+	}
+	for c in cases {
+		check_refused(t, c.label, project_labels(as_bytes(c.body), &out), .Bad_Response, &out)
+	}
+	// Control: the same item with ordinary keys is accepted.
+	testing.expect_value(t, project_labels(as_bytes(`{"labels":[{"id":"a","name":"x"}]}`), &out), Status.Ok)
+	strings.builder_reset(&out)
+	testing.expect_value(t, project_labels(as_bytes(labels_body(MAX_LABELS)), &out), Status.Ok)
+	strings.builder_reset(&out)
+	check_refused(t, "one label over the cap", project_labels(as_bytes(labels_body(MAX_LABELS + 1)), &out), .Limit, &out)
+}
+
+@(test)
+thread_projection_binds_every_message_to_the_thread :: proc(t: ^testing.T) {
+	out := fresh()
+	// Different message ids in one thread are all kept, in provider order.
+	good := `{"id":"t1","historyId":"1","messages":[{"id":"m1","threadId":"t1","labelIds":["INBOX"]},{"id":"m2","threadId":"t1"}]}`
+	testing.expect_value(t, project_thread(as_bytes(good), "t1", &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"id":"t1","messages":[{"id":"m1","threadId":"t1"},{"id":"m2","threadId":"t1"}]}`)
+	strings.builder_reset(&out)
+	cases := [?]struct {
+		label: string,
+		body:  string,
+	} {
+		{"repeated message id", `{"id":"t1","messages":[{"id":"m1","threadId":"t1"},{"id":"m1","threadId":"t1"}]}`},
+		{"message names another thread", `{"id":"t1","messages":[{"id":"m1","threadId":"t1"},{"id":"m2","threadId":"t2"}]}`},
+		{"message without a thread", `{"id":"t1","messages":[{"id":"m1"}]}`},
+		{"thread answers for another id", `{"id":"t2","messages":[{"id":"m1","threadId":"t2"}]}`},
+		{"missing messages", `{"id":"t1"}`},
+		{"empty messages", `{"id":"t1","messages":[]}`},
+		{"messages is not an array", `{"id":"t1","messages":{"id":"m1"}}`},
+		{"unsafe message id", `{"id":"t1","messages":[{"id":"m 1","threadId":"t1"}]}`},
+		{"duplicate key", `{"id":"t1","id":"t1","messages":[{"id":"m1","threadId":"t1"}]}`},
+	}
+	for c in cases {
+		check_refused(t, c.label, project_thread(as_bytes(c.body), "t1", &out), .Bad_Response, &out)
+	}
+	testing.expect_value(t, project_thread(as_bytes(thread_body(MAX_THREAD_MESSAGES)), "t1", &out), Status.Ok)
+	strings.builder_reset(&out)
+	check_refused(t, "one message over the cap", project_thread(as_bytes(thread_body(MAX_THREAD_MESSAGES + 1)), "t1", &out), .Limit, &out)
+}
+
+@(test)
+threads_projection_checks_pages_tokens_and_repeats :: proc(t: ^testing.T) {
+	out := fresh()
+	good := `{"threads":[{"id":"t1","snippet":"drop"},{"id":"t2"}],"nextPageToken":"n1","resultSizeEstimate":5}`
+	testing.expect_value(t, project_threads(as_bytes(good), 25, &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"threads":[{"id":"t1"},{"id":"t2"}],"nextPageToken":"n1"}`)
+	strings.builder_reset(&out)
+	testing.expect_value(t, project_threads(as_bytes(`{}`), 25, &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"threads":[]}`)
+	strings.builder_reset(&out)
+	// Exactly the page size is accepted. One more is not.
+	testing.expect_value(t, project_threads(as_bytes(`{"threads":[{"id":"a"},{"id":"b"}]}`), 2, &out), Status.Ok)
+	strings.builder_reset(&out)
+	check_refused(t, "above the page size", project_threads(as_bytes(`{"threads":[{"id":"a"},{"id":"b"}]}`), 1, &out), .Bad_Response, &out)
+	longest := strings.concatenate({`{"nextPageToken":"`, strings.repeat("k", MAX_TEXT, context.temp_allocator), `"}`}, context.temp_allocator)
+	testing.expect_value(t, project_threads(as_bytes(longest), 25, &out), Status.Ok)
+	strings.builder_reset(&out)
+	too_long := strings.concatenate({`{"nextPageToken":"`, strings.repeat("k", MAX_TEXT + 1, context.temp_allocator), `"}`}, context.temp_allocator)
+	check_refused(t, "token above the cap", project_threads(as_bytes(too_long), 25, &out), .Bad_Response, &out)
+	cases := [?]struct {
+		label: string,
+		body:  string,
+	} {
+		{"repeated thread id", `{"threads":[{"id":"t1"},{"id":"t1"}]}`},
+		{"empty continuation", `{"threads":[],"nextPageToken":""}`},
+		{"numeric continuation", `{"threads":[],"nextPageToken":7}`},
+		{"unsafe id", `{"threads":[{"id":"a/b"}]}`},
+		{"item is not an object", `{"threads":["t1"]}`},
+		{"list is not an array", `{"threads":{"id":"t1"}}`},
+		{"duplicate continuation key", `{"nextPageToken":"a","nextPageToken":"b"}`},
+	}
+	for c in cases {
+		check_refused(t, c.label, project_threads(as_bytes(c.body), 25, &out), .Bad_Response, &out)
+	}
+}
+
+@(test)
+attachment_projection_checks_size_and_encoding_and_never_echoes_data :: proc(t: ^testing.T) {
+	out := fresh()
+	good := [?]struct {
+		body: string,
+		size: int,
+	}{{`{"size":3,"data":"YWJj"}`, 3}, {`{"size":2,"data":"YWI="}`, 2}, {`{"size":2,"data":"YWI"}`, 2}, {`{"size":1,"data":"YQ=="}`, 1}, {`{"size":1,"data":"YQ"}`, 1}, {`{"size":0,"data":""}`, 0}}
+	for c in good {
+		testing.expect_value(t, project_attachment(as_bytes(c.body), "m1", "a1", &out), Status.Ok)
+		wrote := strings.to_string(out)
+		testing.expectf(t, strings.has_prefix(wrote, `{"messageId":"m1","id":"a1","size":`), "%s wrote %s", c.body, wrote)
+		testing.expectf(t, strings.contains(wrote, strings.concatenate({`"size":`, itoa(c.size), "}"}, context.temp_allocator)), "%s wrote %s", c.body, wrote)
+		testing.expect(t, !strings.contains(wrote, "YWJj") && !strings.contains(wrote, "YWI") && !strings.contains(wrote, "YQ"))
+		strings.builder_reset(&out)
+	}
+	cases := [?]struct {
+		label: string,
+		body:  string,
+		want:  Status,
+	} {
+		{"stated size is larger than the data", `{"size":4,"data":"YWJj"}`, .Bad_Response},
+		{"stated size is smaller than the data", `{"size":2,"data":"YWJj"}`, .Bad_Response},
+		{"standard alphabet plus", `{"size":3,"data":"YW+j"}`, .Bad_Response},
+		{"standard alphabet slash", `{"size":3,"data":"YW/j"}`, .Bad_Response},
+		{"one trailing sextet", `{"size":3,"data":"YWJjZ"}`, .Bad_Response},
+		{"padding on a full group", `{"size":3,"data":"YWJj===="}`, .Bad_Response},
+		{"padding with the wrong length", `{"size":2,"data":"YWI=="}`, .Bad_Response},
+		{"short padding", `{"size":1,"data":"YQ="}`, .Bad_Response},
+		{"padding only", `{"size":0,"data":"==="}`, .Bad_Response},
+		{"whitespace in data", "{\"size\":3,\"data\":\"YWJj\\n\"}", .Bad_Response},
+		{"missing data", `{"size":0}`, .Bad_Response},
+		{"missing size", `{"data":""}`, .Bad_Response},
+		{"negative size", `{"size":-1,"data":""}`, .Bad_Response},
+		{"text size", `{"size":"3","data":"YWJj"}`, .Bad_Response},
+		{"fractional size", `{"size":3.5,"data":"YWJj"}`, .Bad_Response},
+		{"data is not text", `{"size":3,"data":7}`, .Bad_Response},
+		{"duplicate size", `{"size":3,"size":3,"data":"YWJj"}`, .Bad_Response},
+		{"duplicate data", `{"size":3,"data":"YWJj","data":"YWJj"}`, .Bad_Response},
+		{"above the inspection cap", `{"size":15000001,"data":""}`, .Limit},
+		{"cap size with no data", `{"size":15000000,"data":""}`, .Bad_Response},
+	}
+	for c in cases {
+		check_refused(t, c.label, project_attachment(as_bytes(c.body), "m1", "a1", &out), c.want, &out)
+	}
+	huge := make([]u8, MAX_ENVELOPE + 1)
+	defer delete(huge)
+	check_refused(t, "oversize envelope", project_attachment(huge, "m1", "a1", &out), .Limit, &out)
+}
+
+@(private = "file")
+itoa :: proc(n: int) -> string {
+	b := fresh()
+	strings.write_int(&b, n)
+	return strings.to_string(b)
+}
+
+@(test)
+base64url_length_is_exact_for_every_remainder :: proc(t: ^testing.T) {
+	good := [?]struct {
+		text: string,
+		n:    int,
+	}{{"", 0}, {"YQ", 1}, {"YQ==", 1}, {"YWI", 2}, {"YWI=", 2}, {"YWJj", 3}, {"YWJjZA", 4}, {"YWJjZA==", 4}, {"-_-_", 3}, {"YWJjZGU", 5}}
+	for c in good {
+		n, ok := base64url_decoded_len(c.text)
+		testing.expectf(t, ok && n == c.n, "%q gave %d %v, want %d", c.text, n, ok, c.n)
+	}
+	for text in ([]string{"Y", "YQ=", "YQ===", "Y Q", "Y+Q", "Y/Q", "YWJjZ", "====", "=", "YWI==", "YW\x00"}) {
+		_, ok := base64url_decoded_len(text)
+		testing.expectf(t, !ok, "%q must be refused", text)
+	}
+}
+
+@(test)
+malformed_json_is_refused_by_every_projection :: proc(t: ^testing.T) {
+	bodies := [?]string{``, `nul`, `{`, `{"a":`, `[]`, `"s"`, `7`, `{"a":1}}`, `}{`, `{"a" 1}`, `{"a":[}`}
+	out := fresh()
+	for body in bodies {
+		raw := as_bytes(body)
+		check_refused(t, body, project_profile(raw, &out), .Bad_Response, &out)
+		check_refused(t, body, project_labels(raw, &out), .Bad_Response, &out)
+		check_refused(t, body, project_thread(raw, "t1", &out), .Bad_Response, &out)
+		check_refused(t, body, project_threads(raw, 25, &out), .Bad_Response, &out)
+		check_refused(t, body, project_attachment(raw, "m1", "a1", &out), .Bad_Response, &out)
+	}
+}

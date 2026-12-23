@@ -252,7 +252,7 @@ def main():
     binaries = {}
     for label, mode, extra in (("none", "none", ["-debug"]), ("speed", "speed", [])):
         binary = work / ("noko-" + label)
-        run("noko-build-" + label, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", *extra, f"-out:{binary}"])
+        run("noko-build-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", *extra, f"-out:{binary}"])
         binaries[label] = binary
     shipped = ROOT / ".raven/bin/noko"
     require(shipped.exists(), "build:noko has not produced .raven/bin/noko")

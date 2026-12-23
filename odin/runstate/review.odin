@@ -10,7 +10,9 @@ import rp "../reviewpersist"
 // is never serialized and no stored decision flag is trusted. Replay computes
 // every successor again and compares the whole record.
 
-Review_Op :: enum u8 {Claim, Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover, Invalidate}
+// Skip is one explicit operator decision at a clean verified Review boundary. It
+// consumes a blocking visit and never approves, routes work or publishes.
+Review_Op :: enum u8 {Claim, Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover, Invalidate, Skip}
 
 // A convergence stop is a failed run with a review reason. Tree_Changed is the
 // stop for a snapshot that changed under a proof.
@@ -21,6 +23,8 @@ Review_Stop :: enum u8 {None, Cap, Repeat, Tree_Changed}
 Review_Evidence :: struct {
 	input, tree, proof, findings: [32]u8,
 	findings_ref: Ref,
+	// Typed runs only. The answering gate and the rejection destination.
+	gate, destination: rp.Target,
 }
 
 Review_Event :: struct {
@@ -46,6 +50,8 @@ Review_Header :: struct {
 	contract: [32]u8,
 	max_visits, max_equal: u32,
 	device, inode: u64,
+	// Invalid selects the legacy single gate contract.
+	initial: rp.Target,
 }
 
 Review_Receipt :: struct {
@@ -55,6 +61,7 @@ Review_Receipt :: struct {
 
 Review_Proof :: struct {
 	present: bool,
+	gate: rp.Target,
 	serial: u32,
 	content: u64,
 	proof, tree: [32]u8,
@@ -62,6 +69,7 @@ Review_Proof :: struct {
 
 Review_Approval :: struct {
 	present: bool,
+	gate: rp.Target,
 	verify_serial, serial: u32,
 	proof, tree: [32]u8,
 }
@@ -83,6 +91,8 @@ Review_Record :: struct {
 	verified, approved: bool,
 	stop: Review_Stop,
 	terminal: Terminal,
+	// The active gate after this record. Invalid in legacy journals.
+	target: rp.Target,
 }
 
 Review_Decision :: struct {
@@ -107,6 +117,17 @@ Review_Workspace :: struct {
 	input: [32]u8,
 	stop: Review_Stop,
 	terminal: Terminal,
+	// Typed runs keep the active gate, two histories and one stored set per gate.
+	// The conv value then holds only the run wide claim.
+	target: rp.Target,
+	paired: rp.Paired,
+	sets: [rp.Target]Review_Set,
+}
+
+// The exact stored set of a gate and the ticket serial of its rejecting review.
+Review_Set :: struct {
+	ref: Ref,
+	origin: u32,
 }
 
 #assert(size_of(Review_Workspace) <= 256*1024)
@@ -120,11 +141,21 @@ Review_View :: struct {
 	verified, approved, accepted: bool,
 	stop: Review_Stop,
 	used: u32,
+	// The active gate and both histories of a typed run.
+	target: rp.Target,
+	design_visits, design_streak, implementation_visits, implementation_streak: u32,
+}
+
+// The history that a decision for one gate reads. Invalid is the legacy gate.
+@(private)
+review_history :: proc "contextless" (s: ^Review_Workspace, t: rp.Target) -> ^rp.Conv {
+	if t == .Invalid {return &s.conv}
+	return rp.paired_history(&s.paired, t)
 }
 
 review_header_valid :: proc "contextless" (h: Review_Header) -> bool {
-	if !header_valid(h.base) || h.contract == ([32]u8{}) || h.inode == 0 {return false}
-	if h.max_visits != rp.MAX_VISITS || h.max_equal != rp.MAX_EQUAL {return false}
+	if !header_valid(h.base) || h.base.prompt_retry || h.contract == ([32]u8{}) || h.inode == 0 {return false}
+	if h.max_visits != rp.MAX_VISITS || h.max_equal != rp.MAX_EQUAL || h.initial > .Implementation {return false}
 	for step, i in h.steps {
 		if step >= fr.MAX_STEPS {return false}
 		for prior in 0..<i {
@@ -150,6 +181,10 @@ review_create :: proc(out: ^Review_Workspace, plan: ^fr.Plan, header: Review_Hea
 		header = header, revision = 1, last_ms = header.base.start_ms,
 		scheduler = scheduler, gate = gate, conv = rp.conv_create(),
 	}
+	if header.initial != .Invalid {
+		out.target = header.initial
+		out.paired = rp.paired_create()
+	}
 	return true
 }
 
@@ -166,6 +201,14 @@ review_valid :: proc(s: ^Review_Workspace) -> bool {
 	if !g.bound || g.steps != s.header.steps || !rp.conv_valid(s.conv) || g.live != (s.active_n == 1) {return false}
 	if g.verified != s.verify.present || g.approved != s.approval.present {return false}
 	if s.approval.present && !s.verify.present {return false}
+	if s.header.initial == .Invalid {
+		if s.target != .Invalid {return false}
+	} else if !rp.target_valid(s.target) || !rp.paired_valid(s.paired) || s.conv.visits != 0 || s.conv.streak != 0 {
+		return false
+	}
+	// A proof belongs to exactly the active gate.
+	if s.verify.present && s.verify.gate != s.target {return false}
+	if s.approval.present && s.approval.gate != s.target {return false}
 	if s.verify.present {
 		if s.verify.content != g.revision || s.verify.tree != s.tree || review_zero_digest(s.verify.proof) {return false}
 	}
@@ -231,7 +274,9 @@ review_set_range :: proc "contextless" (ref: Ref, limit: u32) -> bool {
 // means the host must retire the work as a failure, never approve it.
 @(private)
 review_evidence_ok :: proc(s: ^Review_Workspace, role: fr.Review_Role, verdict: fr.Review_Verdict, e: Review_Evidence) -> bool {
-	if review_zero_digest(e.input) {return false}
+	if review_zero_digest(e.input) || e.gate != s.target {return false}
+	redirect := s.target != .Invalid && role == .Review && verdict == .Rejected
+	if redirect != (e.destination != .Invalid) || e.destination > .Implementation {return false}
 	none := review_zero_digest(e.findings) && e.findings_ref == (Ref{})
 	switch role {
 	case .Verify:
@@ -239,14 +284,17 @@ review_evidence_ok :: proc(s: ^Review_Workspace, role: fr.Review_Role, verdict: 
 		// A changed snapshot needs fresh verification through Invalidate.
 		return review_zero_digest(s.tree) || e.tree == s.tree
 	case .Review:
-		if !s.verify.present || e.tree != s.verify.tree || e.proof != s.verify.proof {return false}
+		if !s.verify.present || s.verify.gate != s.target || e.tree != s.verify.tree || e.proof != s.verify.proof {return false}
 		if verdict == .Passed {return none}
 		if verdict != .Rejected {return false}
 		return !review_zero_digest(e.findings) && review_set_range(e.findings_ref, rp.MAX_SET_BYTES)
 	case .Repair:
+		// A typed repair needs the stored set of exactly the pending target.
+		if s.target != .Invalid && s.sets[s.target].ref.size == 0 {return false}
 		return verdict == .Repaired && none && !review_zero_digest(e.tree) && review_zero_digest(e.proof)
 	case .Accept:
 		if verdict != .Accepted || !none || !s.verify.present || !s.approval.present {return false}
+		if s.verify.gate != s.target || s.approval.gate != s.target {return false}
 		return e.tree == s.approval.tree && e.proof == s.approval.proof
 	}
 	return false
@@ -285,23 +333,29 @@ review_settle :: proc(s: ^Review_Workspace, r: ^Review_Record, c: Review_Command
 	case .Verify, .Repair, .Accept:
 	case .Review:
 		if c.verdict == .Passed {
-			if !rp.conv_pass(&s.conv) {return false}
+			if !rp.conv_pass(review_history(s, s.target)) {return false}
 		} else {
-			next = rp.conv_reject(&s.conv, e.findings)
+			// The legacy destination is Invalid and names the single history.
+			next = rp.conv_reject(review_history(s, e.destination), e.findings)
 			if next == .Rejected_State {return false}
 		}
 	}
 	if !fr.review_settle(&s.gate, &s.scheduler, t, role, c.content, c.verdict) {return false}
 	switch role {
 	case .Verify:
-		s.verify = {present = true, serial = t.serial, content = s.gate.revision, proof = e.proof, tree = e.tree}
+		s.verify = {present = true, gate = s.target, serial = t.serial, content = s.gate.revision, proof = e.proof, tree = e.tree}
 		s.tree = e.tree
 	case .Review:
 		if c.verdict == .Passed {
-			s.approval = {present = true, verify_serial = s.verify.serial, serial = t.serial, proof = e.proof, tree = e.tree}
+			s.approval = {present = true, gate = s.target, verify_serial = s.verify.serial, serial = t.serial, proof = e.proof, tree = e.tree}
+			if s.target != .Invalid {s.sets[s.target] = {}}
 		} else {
 			review_clear_proofs(s)
 			s.findings = e.findings_ref
+			if s.target != .Invalid {
+				s.target = e.destination
+				s.sets[s.target] = {ref = e.findings_ref, origin = t.serial}
+			}
 		}
 	case .Repair:
 		s.tree = e.tree
@@ -321,20 +375,58 @@ review_settle :: proc(s: ^Review_Workspace, r: ^Review_Record, c: Review_Command
 	return true
 }
 
+// A clean verified Review boundary below both limits. Nothing is live, nothing
+// is approved and the current Verify receipt backs the proof.
+@(private)
+review_skip_eligible :: proc "contextless" (s: ^Review_Workspace) -> bool {
+	g := &s.gate
+	sc := &s.scheduler
+	if !g.bound || g.live || g.accepted || g.approved || !g.verified || g.pending != .Review {return false}
+	if !sc.admitted || sc.phase != .Running || sc.has_wave || sc.live_n != 0 || s.active_n != 0 ||
+	   !sc.has_ready || sc.ready != g.steps[int(fr.Review_Role.Review)] {return false}
+	v := s.verify
+	if !v.present || v.content != g.revision || v.tree != s.tree || v.serial == 0 || v.serial > sc.used ||
+	   int(v.serial) > len(s.receipts) {return false}
+	receipt := s.receipts[v.serial-1]
+	if receipt.disposition != .Success || receipt.ticket.serial != v.serial ||
+	   receipt.ticket.step != g.steps[int(fr.Review_Role.Verify)] {return false}
+	if s.approval.present || s.stop != .None {return false}
+	// The limits are those of the active gate. A legacy run has one history.
+	history := review_history(s, s.target)
+	return history != nil && !history.stopped && history.visits < rp.MAX_VISITS && history.streak < rp.MAX_EQUAL
+}
+
+// The Skip that spends the last visit stops the run for the cap.
+@(private)
+review_skip_cap :: proc(s: ^Review_Workspace, r: ^Review_Record) {
+	r.stop, s.stop = .Cap, .Cap
+	review_freeze(s, r, .Failed)
+}
+
 @(private)
 review_check :: proc(s: ^Review_Workspace, c: Review_Command, replay: bool) -> (index: int, status: Status) {
-	if u8(c.op) > u8(Review_Op.Invalidate) || u8(c.outcome) > u8(Outcome.Lost) ||
+	if u8(c.op) > u8(Review_Op.Skip) ||u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) || u8(c.verdict) > u8(fr.Review_Verdict.Accepted) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION-1)) {return 0, .Invalid}
 	keyed := c.op == .Dispatch || c.op == .Progress || c.op == .Complete
 	success := c.op == .Complete && c.outcome == .Success
-	if !keyed && (c.key != (Key{}) || c.claim != 0) {return 0, .Invalid}
-	if c.op != .Complete && c.content != 0 {return 0, .Invalid}
+	skip := c.op == .Skip
+	if !keyed && (c.key != (Key{}) || (!skip && c.claim != 0)) {return 0, .Invalid}
+	if c.op != .Complete && !skip && c.content != 0 {return 0, .Invalid}
 	if !success && (c.verdict != .Invalid || c.output != (Ref{})) {return 0, .Invalid}
 	if c.op == .Invalidate {
 		e := c.evidence
 		if review_zero_digest(e.tree) || e != (Review_Evidence{tree = e.tree}) {return 0, .Invalid}
+	} else if skip {
+		e := c.evidence
+		if review_zero_digest(e.tree) || review_zero_digest(e.proof) ||
+		   e != (Review_Evidence{tree = e.tree, proof = e.proof}) {return 0, .Invalid}
+		// Another generation or content revision is stale and changes nothing.
+		if c.claim != s.conv.claim || c.content != s.gate.revision {return 0, .Stale}
+		if !review_skip_eligible(s) {return 0, .Invalid}
+		if e.tree != s.verify.tree || e.proof != s.verify.proof {return 0, .Stale}
+		return 0, .Prepared
 	} else if !success && c.evidence != (Review_Evidence{}) {return 0, .Invalid}
 	if !keyed {return 0, .Prepared}
 	want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
@@ -349,7 +441,9 @@ review_check :: proc(s: ^Review_Workspace, c: Review_Command, replay: bool) -> (
 @(private)
 review_seal :: proc(s: ^Review_Workspace, r: ^Review_Record) {
 	r.claim, r.content, r.pending = s.conv.claim, s.gate.revision, s.gate.pending
-	r.visits, r.streak = s.conv.visits, s.conv.streak
+	history := review_history(s, s.target)
+	r.visits, r.streak = history.visits, history.streak
+	r.target = s.target
 	r.verified, r.approved = s.gate.verified, s.gate.approved
 	r.stop = s.stop
 }
@@ -447,6 +541,24 @@ review_propose :: proc(
 			review_clear_proofs(s)
 			r.stop, s.stop = .Tree_Changed, .Tree_Changed
 			review_freeze(s, &r, .Failed)
+		case .Skip:
+			// The kernel runs once on scratch. Below both limits Review stays due.
+			// A repeat stop is impossible because Skip keeps the streak.
+			// Only the active gate is debited. A typed run keeps the run wide
+			// value for its claim alone, so those counters stay zero.
+			if s.target == .Invalid {
+				#partial switch rp.conv_skip(&s.conv) {
+				case .Repair:
+				case .Stop_Cap: review_skip_cap(s, &r)
+				case: return {}
+				}
+			} else {
+				#partial switch rp.conv_skip(review_history(s, s.target)) {
+				case .Repair:
+				case .Stop_Cap: review_skip_cap(s, &r)
+				case: return {}
+				}
+			}
 		case .Stop:
 			switch command.reason {
 			case .Internal: review_freeze(s, &r, .Internal)
@@ -534,9 +646,13 @@ review_head_revision :: proc(s: ^Review_Workspace) -> u64 {
 
 review_view :: proc(s: ^Review_Workspace) -> (Review_View, bool) {
 	if s == nil || s.revision == 0 {return {}, false}
+	history := review_history(s, s.target)
 	return {
+		target = s.target,
+		design_visits = s.paired.design.visits, design_streak = s.paired.design.streak,
+		implementation_visits = s.paired.implementation.visits, implementation_streak = s.paired.implementation.streak,
 		pending = s.gate.pending, content = s.gate.revision, claim = s.conv.claim,
-		visits = s.conv.visits, streak = s.conv.streak, verified = s.gate.verified,
+		visits = history.visits, streak = history.streak, verified = s.gate.verified,
 		approved = s.gate.approved, accepted = s.gate.accepted, stop = s.stop,
 		used = s.scheduler.used,
 	}, true

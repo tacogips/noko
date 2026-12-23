@@ -88,8 +88,11 @@ select_internal :: proc(o: ^Owner, caller: Caller, expected: Snapshot, revision,
  if expected.authority != o.root.authority || !valid_id(expected.id) || expected.sequence <= 0 { return {}, .Invalid_Input }
  head, exists, err := query_head(o, expected.id)
  if err != .None { return {}, err }
- if !exists || !head.live { return {}, .Missing }
+ admission := launch_admission(head, exists)
+ if admission == .Missing { return {}, .Missing }
  if head.key.sequence != expected.sequence { return {}, .Conflict }
+ // Refused before compilation, pin acquisition and slot registration.
+ if admission == .Inactive { return {}, .Inactive }
  plan: fp.Plan
  snapshot, se := load_snapshot(o, expected, a, &plan, inputs)
  if se != .None { return {}, se }

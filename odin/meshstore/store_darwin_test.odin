@@ -1,0 +1,496 @@
+#+test
+#+build darwin
+package meshstore
+
+// Native store tests on private directories under the isolated TMPDIR, which
+// must be a resolved path. Run with one test thread. Fault tests need
+// -define:MESH_FAULTS=true.
+
+import rules "../meshrules"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+SNAPSHOT :: `{"node_id":"remote","role":"sub","cpu_utilization":0.1,"memory_free_mib":256,"disk_free_mib":1024,"active_drones":0,"max_drones":1,"delegatable_tags":["rust"],"capability_tags":["auth:cursor"],"toolchains":[],"ai_quotas":[],"workflow_catalog_digest":"d\u0041","active_tasks":[],"epoch":18446744073709551615}`
+
+@(private = "file")
+cpath :: proc(root: string, rest: string) -> cstring {
+	return strings.clone_to_cstring(fmt.tprintf("%s%s", root, rest), context.temp_allocator)
+}
+
+@(private = "file")
+make_root :: proc(t: ^testing.T) -> string {
+	base := posix.getenv("TMPDIR")
+	if base == nil {
+		testing.fail_now(t, "TMPDIR is required")
+	}
+	buf: [700]u8
+	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/mesh-store.XXXXXX", strings.trim_right(string(base), "/")))
+	if posix.mkdtemp(raw_data(buf[:])) == nil {
+		testing.fail_now(t, "cannot create the private test directory")
+	}
+	return strings.clone(string(buf[:n]), context.temp_allocator)
+}
+
+// Removes only the names these tests create.
+@(private = "file")
+drop_root :: proc(root: string) {
+	for name in ([]string{"/mesh/mesh.sqlite", "/mesh/mesh.sqlite-journal", "/mesh/second"}) {
+		posix.unlink(cpath(root, name))
+	}
+	posix.rmdir(cpath(root, "/mesh"))
+	posix.rmdir(cpath(root, ""))
+}
+
+@(private = "file")
+config :: proc(env: string, role: rules.Role) -> Config_Input {
+	return Config_Input {
+		env_id = env,
+		role = role,
+		has_listen = role == .Sub,
+		listen = role == .Sub ? "100.64.0.1:4444" : "",
+		socket = "/synthetic/tailscaled.sock",
+	}
+}
+
+@(private = "file")
+seed :: proc(t: ^testing.T, root: string, sql: cstring, args: ..Arg) {
+	c, present, err := open_conn(root, .Write)
+	testing.expect_value(t, err, Error.None)
+	if !present {
+		testing.fail_now(t, "no store to seed")
+	}
+	defer close_conn(&c)
+	testing.expect_value(t, change(c.db, sql, ..args), Error.None)
+	testing.expect_value(t, commit(&c), Error.None)
+}
+
+// A raw connection without any admission, for damaging a fixture.
+@(private = "file")
+damage :: proc(t: ^testing.T, root: string, sql: cstring) {
+	db: rawptr
+	rc := sqlite3_open_v2(cpath(root, "/mesh/mesh.sqlite"), &db, SQLITE_OPEN_READWRITE, nil)
+	testing.expect_value(t, rc, i32(SQLITE_OK))
+	testing.expect_value(t, exec(db, sql), Error.None)
+	_ = sqlite3_close(db)
+}
+
+// Row counts of every relation, read through the store's own admission.
+@(private = "file")
+counts :: proc(t: ^testing.T, root: string) -> (out: [8]i64) {
+	c, present, err := open_conn(root, .Read)
+	testing.expect_value(t, err, Error.None)
+	if !present {
+		return
+	}
+	defer close_conn(&c)
+	queries := [8]cstring {
+		"SELECT count(*) FROM mesh_config",
+		"SELECT count(*) FROM peers",
+		"SELECT count(*) FROM mesh_peer_addrs",
+		"SELECT count(*) FROM peer_bindings",
+		"SELECT count(*) FROM delegate_policy",
+		"SELECT count(*) FROM telemetry_cache",
+		"SELECT count(*) FROM outbox",
+		"SELECT count(*) FROM dead_letters",
+	}
+	for sql, i in queries {
+		value, failed := scalar(c.db, sql)
+		testing.expect_value(t, failed, Error.None)
+		out[i] = value
+	}
+	return
+}
+
+// One peer with a binding, policy, cache and both queue kinds, plus rows of
+// another environment that no scoped operation may touch.
+@(private = "file")
+populate :: proc(t: ^testing.T, root: string) {
+	_, e1 := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, e1, Error.None)
+	r2, e2 := peer_add(root, "remote", "nodekey:abc", .Sub, true, "100.64.0.2:4444")
+	testing.expect_value(t, e2, Error.None)
+	testing.expect_value(t, r2, rules.Refusal.None)
+	_, e3 := policy_set(root, "remote", {"rust", "auth:cursor"})
+	testing.expect_value(t, e3, Error.None)
+	seed(t, root, "INSERT INTO peer_bindings VALUES('remote','nodekey:abc','opaque')")
+	seed(t, root, "INSERT INTO telemetry_cache VALUES('remote',?1,1000)", SNAPSHOT)
+	seed(t, root, "INSERT INTO delegate_policy VALUES('other','[\"x\"]')")
+	seed(t, root, "INSERT INTO outbox VALUES('o1','remote',x'00')")
+	seed(t, root, "INSERT INTO dead_letters VALUES('d1','remote',x'00')")
+	seed(t, root, "INSERT INTO dead_letters VALUES('d2','remote',x'01')")
+	seed(t, root, "INSERT INTO dead_letters VALUES('d3','other',x'02')")
+}
+
+POPULATED :: [8]i64{1, 1, 1, 1, 2, 1, 1, 3}
+
+@(test)
+lifecycle_reopen_and_scoped_deletion :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	populate(t, root)
+	testing.expect_value(t, counts(t, root), POPULATED)
+
+	list, err := read_peers(root)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(list.rows), 1)
+	if len(list.rows) == 1 {
+		p := list.rows[0]
+		testing.expect_value(t, p.env_id, "remote")
+		testing.expect_value(t, p.addr, "100.64.0.2:4444")
+		testing.expect_value(t, p.received_at_ms, i64(1000))
+		testing.expect_value(t, p.dead_letters, i64(2))
+		testing.expect(t, p.has_telemetry && p.active_drones == 0)
+	}
+	peers_destroy(&list)
+
+	entries, terr := read_telemetry(root, false, "")
+	testing.expect_value(t, terr, Error.None)
+	testing.expect_value(t, len(entries.rows), 1)
+	if len(entries.rows) == 1 {
+		s := entries.rows[0].snapshot
+		testing.expect_value(t, s.catalog_digest, "dA")
+		testing.expect_value(t, s.epoch, max(u64))
+	}
+	telemetry_destroy(&entries)
+
+	// A repeat keeps bindings and may clear the address.
+	refusal, aerr := peer_add(root, "remote", "nodekey:abc", .Sub, true, "[fd7a:115c:a1e0::2]:1")
+	testing.expect_value(t, aerr, Error.None)
+	testing.expect_value(t, refusal, rules.Refusal.None)
+	testing.expect_value(t, counts(t, root), POPULATED)
+
+	testing.expect_value(t, peer_remove(root, "remote"), Error.None)
+	testing.expect_value(t, counts(t, root), [8]i64{1, 0, 0, 0, 1, 0, 1, 3})
+	testing.expect_value(t, peer_remove(root, "remote"), Error.None)
+	testing.expect_value(t, counts(t, root), [8]i64{1, 0, 0, 0, 1, 0, 1, 3})
+}
+
+@(test)
+refusals_preserve_every_row_and_reset_clears :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	populate(t, root)
+
+	inits := [?]struct {
+		input: Config_Input,
+		want:  rules.Refusal,
+	}{{config("local", .Sub), .Role_Change}, {config("other", .Main), .Env_Change}}
+	for c in inits {
+		refusal, err := initialize(root, c.input, false)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, refusal, c.want)
+	}
+	adds := [?]struct {
+		env, id: string,
+		role:    rules.Role,
+		addr:    bool,
+		want:    rules.Refusal,
+	} {
+		{"local", "p", .Sub, true, .Same_Env},
+		{"second", "p", .Main, true, .Same_Role},
+		{"second", "p", .Sub, false, .Addr_Required},
+		{"remote", "p", .Sub, true, .Env_Conflict},
+		{"second", "nodekey:abc", .Sub, true, .Peer_Id_Conflict},
+	}
+	for c in adds {
+		refusal, err := peer_add(root, c.env, c.id, c.role, c.addr, "100.64.0.3:1")
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, refusal, c.want)
+	}
+	missing, merr := policy_set(root, "second", {"rust"})
+	testing.expect_value(t, merr, Error.None)
+	testing.expect_value(t, missing, rules.Refusal.Not_Enrolled)
+	testing.expect_value(t, counts(t, root), POPULATED)
+
+	seed(t, root, "UPDATE peer_bindings SET peer_id='held'")
+	bound, berr := peer_add(root, "second", "held", .Sub, true, "100.64.0.3:1")
+	testing.expect_value(t, berr, Error.None)
+	testing.expect_value(t, bound, rules.Refusal.Binding_Conflict)
+
+	// Reset confirms deletion even for an unchanged identity.
+	cleared, cerr := initialize(root, config("local", .Main), true)
+	testing.expect_value(t, cerr, Error.None)
+	testing.expect_value(t, cleared, rules.Refusal.None)
+	testing.expect_value(t, counts(t, root), [8]i64{1, 0, 0, 0, 0, 0, 0, 0})
+}
+
+@(test)
+missing_store_reads_are_empty_and_create_nothing :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	list, err := read_peers(root)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(list.rows), 0)
+	peers_destroy(&list)
+	policy, found, perr := read_policy(root, "remote")
+	testing.expect_value(t, perr, Error.None)
+	testing.expect(t, !found)
+	policy_destroy(&policy)
+	testing.expect_value(t, peer_remove(root, "remote"), Error.None)
+	refusal, aerr := peer_add(root, "remote", "p", .Sub, true, "100.64.0.2:1")
+	testing.expect_value(t, aerr, Error.None)
+	testing.expect_value(t, refusal, rules.Refusal.Not_Initialized)
+	st: posix.stat_t
+	testing.expect(t, posix.stat(cpath(root, "/mesh"), &st) != .OK)
+}
+
+@(test)
+unsafe_paths_are_refused :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	_, err := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, err, Error.None)
+	for bad in ([]string{"", "relative", "/", "//x", "/a/../b"}) {
+		_, e := initialize(bad, config("local", .Main), false)
+		testing.expect_value(t, e, Error.Invalid)
+	}
+
+	posix.chmod(cpath(root, ""), transmute(posix.mode_t)u16(0o755))
+	_, public := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, public, Error.Unsafe)
+	posix.chmod(cpath(root, ""), transmute(posix.mode_t)u16(0o700))
+
+	posix.chmod(cpath(root, "/mesh/mesh.sqlite"), transmute(posix.mode_t)u16(0o644))
+	_, mode := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, mode, Error.Unsafe)
+	posix.chmod(cpath(root, "/mesh/mesh.sqlite"), transmute(posix.mode_t)u16(0o600))
+
+	testing.expect_value(t, posix.link(cpath(root, "/mesh/mesh.sqlite"), cpath(root, "/mesh/second")), posix.result.OK)
+	_, linked := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, linked, Error.Unsafe)
+	posix.unlink(cpath(root, "/mesh/second"))
+
+	// A linked journal is unsafe and any WAL sidecar is unsupported.
+	sidecars := [?]struct {
+		name: string,
+		want: Error,
+	} {
+		{"/mesh/mesh.sqlite-journal", .Unsafe},
+		{"/mesh/mesh.sqlite-wal", .Unsupported},
+		{"/mesh/mesh.sqlite-shm", .Unsupported},
+	}
+	for c in sidecars {
+		testing.expect_value(t, posix.symlink(cpath(root, ""), cpath(root, c.name)), posix.result.OK)
+		_, sidecar := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, sidecar, c.want)
+		posix.unlink(cpath(root, c.name))
+	}
+	_, restored := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, restored, Error.None)
+
+	alias :=fmt.tprintf("%s.alias", root)
+	testing.expect_value(t, posix.symlink(cpath(root, ""), cpath(alias, "")), posix.result.OK)
+	_, aliased := initialize(alias, config("local", .Main), false)
+	testing.expect_value(t, aliased, Error.Unsafe)
+	posix.unlink(cpath(alias, ""))
+}
+
+@(test)
+unknown_layouts_and_damaged_rows_fail_closed :: proc(t: ^testing.T) {
+	cases := [?]struct {
+		sql:  cstring,
+		want: Error,
+	} {
+		{"PRAGMA user_version=8", .Unsupported},
+		{"PRAGMA application_id=7", .Unsupported},
+		{"DROP TABLE outbox", .Corrupt},
+		{"CREATE TRIGGER t AFTER DELETE ON peers BEGIN DELETE FROM outbox; END", .Unsupported},
+		{"CREATE TABLE extra(e TEXT REFERENCES peers(env_id) ON DELETE CASCADE)", .Unsupported},
+		{"INSERT INTO mesh_peer_addrs VALUES('ghost',NULL)", .Corrupt},
+		{"UPDATE peers SET role='main'", .Corrupt},
+		{"UPDATE telemetry_cache SET snapshot='{}'", .Corrupt},
+		{"UPDATE telemetry_cache SET received_at='x'", .Corrupt},
+		{"UPDATE mesh_peer_addrs SET addr='host:1'", .Corrupt},
+	}
+	for c in cases {
+		scratch := make_root(t)
+		populate(t, scratch)
+		damage(t, scratch, c.sql)
+		list, failed := read_peers(scratch)
+		testing.expectf(t, failed == c.want, "%s gave %v", c.sql, failed)
+		if failed == .None {
+			peers_destroy(&list)
+		}
+		drop_root(scratch)
+	}
+	root := make_root(t)
+	defer drop_root(root)
+	populate(t, root)
+	damage(t, root, "UPDATE delegate_policy SET allow_tags='[\"Bad\"]' WHERE env='remote'")
+	_, _, err := read_policy(root, "remote")
+	testing.expect_value(t, err, Error.Corrupt)
+	damage(t, root, "CREATE TABLE unrelated(v TEXT)")
+	damage(t, root, "INSERT INTO unrelated VALUES('keep')")
+	testing.expect_value(t, peer_remove(root, "remote"), Error.None)
+	_, reset := initialize(root, config("local", .Main), true)
+	testing.expect_value(t, reset, Error.None)
+	c, present, open_err := open_conn(root, .Read)
+	testing.expect_value(t, open_err, Error.None)
+	if present {
+		kept, _ := scalar(c.db, "SELECT count(*) FROM unrelated WHERE v='keep'")
+		testing.expect_value(t, kept, i64(1))
+		close_conn(&c)
+	}
+}
+
+@(test)
+snapshot_grammar_is_strict :: proc(t: ^testing.T) {
+	good, err := decode_snapshot(SNAPSHOT, context.allocator)
+	testing.expect_value(t, err, Error.None)
+	snapshot_free(&good, context.allocator)
+	cases := [?]struct {
+		old, new: string,
+		want:     Error,
+	} {
+		{`"epoch":`, `"epoch":1,"epoch":`, .Corrupt},
+		{`"epoch":`, `"extra":1,"epoch":`, .Corrupt},
+		{`,"max_drones":1`, ``, .Corrupt},
+		{`18446744073709551615`, `18446744073709551616`, .Corrupt},
+		{`"max_drones":1`, `"max_drones":-1`, .Corrupt},
+		{`"max_drones":1`, `"max_drones":1.0`, .Corrupt},
+		{`0.1`, `1e999`, .Corrupt},
+		{`0.1`, `NaN`, .Corrupt},
+		{`0.1`, `01`, .Corrupt},
+		{`"sub"`, `"admin"`, .Corrupt},
+		{`["rust"]`, `["Rust"]`, .Corrupt},
+		{`["rust"]`, `[1]`, .Corrupt},
+		{`"ai_quotas":[]`, `"ai_quotas":[{}]`, .Unsupported_Record},
+		{`"active_tasks":[]`, `"active_tasks":[1]`, .Unsupported_Record},
+		{`"epoch":18446744073709551615}`, `"epoch":1} x`, .Corrupt},
+		{`d\u0041`, `\ud800`, .Corrupt},
+		{`d\u0041`, "\x01", .Corrupt},
+	}
+	for c in cases {
+		text, _ := strings.replace(SNAPSHOT, c.old, c.new, 1, context.temp_allocator)
+		s, failed := decode_snapshot(text, context.allocator)
+		testing.expectf(t, failed == c.want, "%s -> %s gave %v", c.old, c.new, failed)
+		if failed == .None {
+			snapshot_free(&s, context.allocator)
+		}
+	}
+}
+
+@(private = "file")
+Budget :: struct {
+	backing: mem.Allocator,
+	left:    int,
+}
+
+@(private = "file")
+budget_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	b := (^Budget)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if b.left == 0 {
+			return nil, .Out_Of_Memory
+		}
+		b.left -= 1
+	}
+	return b.backing.procedure(b.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+every_allocation_failure_unwinds :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	populate(t, root)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	for reader in 0 ..< 4 {
+		succeeded := false
+		for allowed in 0 ..< 400 {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			a := mem.Allocator{budget_proc, &budget}
+			err: Error
+			switch reader {
+			case 0:
+				value, _, e := read_config(root, a)
+				err = e
+				if e == .None {
+					config_destroy(&value)
+				}
+			case 1:
+				value, e := read_peers(root, a)
+				err = e
+				if e == .None {
+					peers_destroy(&value)
+				}
+			case 2:
+				value, _, e := read_policy(root, "remote", a)
+				err = e
+				if e == .None {
+					policy_destroy(&value)
+				}
+			case 3:
+				value, e := read_telemetry(root, true, "remote", a)
+				err = e
+				if e == .None {
+					telemetry_destroy(&value)
+				}
+			}
+			testing.expect_value(t, len(track.allocation_map), 0)
+			if err == .None {
+				succeeded = true
+				break
+			}
+			testing.expect_value(t, err, Error.Out_Of_Memory)
+		}
+		testing.expectf(t, succeeded, "reader %d never succeeded", reader)
+	}
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+when FAULTS {
+	// Interrupt after each successive write until the operation completes.
+	// Every interrupted attempt must leave the earlier state.
+	@(test)
+	interrupted_writes_roll_back :: proc(t: ^testing.T) {
+		for operation in 0 ..< 3 {
+			root := make_root(t)
+			populate(t, root)
+			completed := 0
+			for point in 1 ..< 20 {
+				fail_after_writes = point
+				err: Error
+				switch operation {
+				case 0:
+					_, err = peer_add(root, "second", "p:2", .Sub, true, "100.64.0.3:1")
+				case 1:
+					err = peer_remove(root, "remote")
+				case 2:
+					_, err = initialize(root, config("local", .Sub), true)
+				}
+				fail_after_writes = 0
+				if err == .None {
+					completed = point
+					break
+				}
+				testing.expect_value(t, err, Error.IO)
+				testing.expect_value(t, counts(t, root), POPULATED)
+			}
+			testing.expect(t, completed > 2, "too few write points were interrupted")
+			drop_root(root)
+		}
+	}
+
+	@(test)
+	interrupted_migration_leaves_an_empty_store :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		for point in 1 ..= 10 {
+			fail_after_writes = point
+			_, err := initialize(root, config("local", .Main), false)
+			fail_after_writes = 0
+			testing.expect_value(t, err, Error.IO)
+			testing.expect_value(t, counts(t, root), [8]i64{})
+		}
+		_, final := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, final, Error.None)
+		testing.expect_value(t, counts(t, root), [8]i64{1, 0, 0, 0, 0, 0, 0, 0})
+	}
+}

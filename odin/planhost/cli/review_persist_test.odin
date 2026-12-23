@@ -10,7 +10,69 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import fr "../../flowrun"
 import rp "../../reviewpersist"
+import rhost "../../runhost"
+import rs "../../runstate"
+
+// Independent expectations written out here, never read from the production
+// tables, so an emptied, swapped or misnamed token fails.
+@(private = "file")
+EXPECT_CAUSES := [rs.Cause]string {
+	.None = "none", .Succeeded = "succeeded", .Failed = "failed", .Step_Limit = "step_limit",
+	.Timeout = "timeout", .Cancelled = "cancelled", .Stalled = "stalled", .Ambiguous = "ambiguous",
+	.Exhausted = "exhausted", .Internal = "internal", .Out_Of_Memory = "out_of_memory",
+}
+
+@(private = "file")
+EXPECT_STOPS := [rs.Review_Stop]string{.None = "none", .Cap = "cap", .Repeat = "repeat", .Tree_Changed = "tree_changed"}
+
+@(private = "file")
+EXPECT_ROLES := [fr.Review_Role]string{.Verify = "verify", .Review = "review", .Repair = "repair", .Accept = "accept"}
+
+@(test)
+persist_summary_names_every_enum_variant :: proc(t: ^testing.T) {
+	seen: map[string]bool
+	defer delete(seen)
+	for c in rs.Cause {
+		tok := EXPECT_CAUSES[c]
+		r: rhost.Review_Result
+		r.has_terminal = true
+		r.terminal.cause = c
+		out := persist_summary(r)
+		testing.expect(t, len(tok) > 0, "cause token non-empty")
+		testing.expect(t, strings.contains(out, fmt.tprintf("\"cause\":\"%s\"", tok)), "cause token rendered")
+		testing.expect_value(t, tok == "none", c == .None)
+		testing.expect(t, tok not_in seen, "cause token distinct")
+		seen[tok] = true
+	}
+	clear(&seen)
+	for s in rs.Review_Stop {
+		tok := EXPECT_STOPS[s]
+		r: rhost.Review_Result
+		r.has_view = true
+		r.view.stop = s
+		out := persist_summary(r)
+		testing.expect(t, len(tok) > 0, "stop token non-empty")
+		testing.expect(t, strings.contains(out, fmt.tprintf("\"stop\":\"%s\"", tok)), "stop token rendered")
+		testing.expect_value(t, tok == "none", s == .None)
+		testing.expect(t, tok not_in seen, "stop token distinct")
+		seen[tok] = true
+	}
+	clear(&seen)
+	for role in fr.Review_Role {
+		tok := EXPECT_ROLES[role]
+		r: rhost.Review_Result
+		r.has_view = true
+		r.view.pending = role
+		out := persist_summary(r)
+		testing.expect(t, len(tok) > 0, "role token non-empty")
+		testing.expect(t, strings.contains(out, fmt.tprintf("\"pending\":\"%s\"", tok)), "role token rendered")
+		testing.expect(t, tok != "none", "role never none")
+		testing.expect(t, tok not_in seen, "role token distinct")
+		seen[tok] = true
+	}
+}
 
 @(private = "file")
 PERSIST_SUFFIX :: [?]string{

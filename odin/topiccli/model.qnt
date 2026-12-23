@@ -13,15 +13,18 @@
 // 4 missing write switch, 5 missing expected version. Each must be refused with
 // status Usage before any store call. A cursor is crossed when its bot differs
 // from the explicit bot or its topic differs from the explicit topic.
+// Settings numbers: 0 defaults (no node filter), 1 local only (empty
+// allowlist), 2 named tag, node and workflow. Create and set-policy read the
+// wanted settings from input a modulo 3.
 module topiccli {
   type Event = { kind:str, rev:int, arg:int }
-  type Topic = { present:bool, life:int, pinned:bool, rev:int, dl:int, last:int, timed:bool, title:int, ev:List[Event] }
+  type Topic = { present:bool, life:int, pinned:bool, rev:int, dl:int, last:int, timed:bool, title:int, pol:int, ev:List[Event] }
   type Receipt = { req:int, topic:int, rev:int }
   type State = { bot:int, ord:int, order:List[int], t:List[Topic], rc:List[Receipt], calls:int, pgn:int, pgc:int }
   type Input = { op:str, bot:int, topic:int, ktopic:int, rev:int, ord:int, a:int, b:int, req:int, title:int, consent:int, cbot:int, after:int, limit:int }
   type Out = { s:State, st:str }
 
-  pure val blankT: Topic = { present:false, life:0, pinned:false, rev:0, dl:0, last:0, timed:false, title:0, ev:List() }
+  pure val blankT: Topic = { present:false, life:0, pinned:false, rev:0, dl:0, last:0, timed:false, title:0, pol:0, ev:List() }
   pure val blank: State = { bot:0, ord:0, order:List(), t:List(blankT, blankT), rc:List(), calls:0, pgn:0, pgc:0 }
   pure val noInput: Input = { op:"init", bot:1, topic:1, ktopic:0, rev:0, ord:0, a:0, b:0, req:0, title:0, consent:0, cbot:1, after:0, limit:1 }
 
@@ -38,7 +41,7 @@ module topiccli {
   pure def movable(l: int): bool = l <= 2
   pure def isWrite(op: str): bool =
     op == "create" or op == "rename" or op == "reorder" or op == "pin" or op == "unpin" or op == "pause" or
-    op == "snooze" or op == "resume" or op == "settle" or op == "archive"
+    op == "snooze" or op == "resume" or op == "settle" or op == "archive" or op == "set-policy"
   // Page and call observations belong to the step that made them.
   pure def quiet(s: State): State = { ...s, pgn:0, pgc:0 }
   pure def core(s: State): State = { ...s, calls:0, pgn:0, pgc:0 }
@@ -64,7 +67,7 @@ module topiccli {
     else if (a.ord != s.ord) refuse(s, "Stale_Order")
     else if (s.t[a.topic-1].present or titleTaken(s, a.title, 0)) refuse(s, "Duplicate")
     else {
-      val t = { present:true, life:0, pinned:false, rev:1, dl:0, last:0, timed:false, title:a.title,
+      val t = { present:true, life:0, pinned:false, rev:1, dl:0, last:0, timed:false, title:a.title, pol:a.a % 3,
                 ev:List({ kind:"Created", rev:1, arg:0 }) }
       ok({ ...s, bot:a.bot, ord:s.ord + 1, order:s.order.append(a.topic), t:s.t.replaceAt(a.topic - 1, t) })
     }
@@ -121,9 +124,15 @@ module topiccli {
       else ok(edited(s, a, { ...t, life:0, dl:0, last:a.a, timed:true }, "Resumed", a.a))
     } else refuse(s, "Illegal_Transition")
 
+  pure def doSetPolicy(s: State, a: Input, t: Topic): Out =
+    if (not(movable(t.life))) refuse(s, "Illegal_Transition")
+    else if (a.a % 3 == t.pol) refuse(s, "No_Op")
+    else ok(edited(s, a, { ...t, pol:a.a % 3 }, "Policy_Set", 0))
+
   pure def doEdit(s: State, a: Input): Out = {
     val t = s.t[a.topic-1]
     if (a.op == "rename") doRename(s, a, t)
+    else if (a.op == "set-policy") doSetPolicy(s, a, t)
     else if (a.op == "reorder") doReorder(s, a, t)
     else if (a.op == "pin") doPin(s, a, t)
     else if (a.op == "unpin") doUnpin(s, a, t)
@@ -221,7 +230,7 @@ module topiccli {
   }
 
   action step = {
-    nondet k = 0.to(15).oneOf()
+    nondet k = 0.to(17).oneOf()
     nondet i = 1.to(2).oneOf()
     nondet x = 0.to(4).oneOf()
     nondet y = 0.to(4).oneOf()
@@ -229,7 +238,8 @@ module topiccli {
     val op = if (k < 2) "create" else if (k == 2) "rename" else if (k == 3) "reorder"
       else if (k == 4) "pin" else if (k == 5) "unpin" else if (k == 6) "pause"
       else if (k == 7) "resume" else if (k == 8) "snooze" else if (k == 9) "settle"
-      else if (k == 10) "archive" else if (k < 13) "admit" else if (k < 15) "activity" else "reopen"
+      else if (k == 10) "archive" else if (k < 13) "admit" else if (k < 15) "activity"
+      else if (k < 17) "set-policy" else "reopen"
     val rev = if (op == "create") (if (noise == 0) 1 else 0)
       else if (noise == 0) cur.t[i-1].rev + 1 else cur.t[i-1].rev
     val ord = if (noise == 1) cur.ord + 1 else cur.ord
@@ -258,7 +268,8 @@ module topiccli {
       t.ev.length() == t.rev + t.ev.select(e => e.kind == "Admitted").length(),
       t.present implies (t.ev.length() > 0 and t.ev[t.ev.length() - 1].rev == t.rev),
       (t.life == 2) == (t.dl > 0),
-      s.bot != 0 or not(t.present)
+      s.bot != 0 or not(t.present),
+      t.present or t.pol == 0
     }
   }
 
@@ -382,4 +393,34 @@ module topiccli {
     .expect(safe and status == "Conflict")
     .then(act(mk("admit", 1, 2, 1, 1, 0, 0, 0, 2, 1, 0, 1, 0, 1)))
     .expect(safe and status == "Scope_Mismatch")
+  // Absent, then empty, then named, then reset, with one revision each.
+  run settings_run = first.then(act(mk("set-policy", 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Ok" and cur.t[0].pol == 1 and cur.t[0].rev == 2)
+    .then(act(mk("set-policy", 1, 1, 0, 2, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "No_Op" and core(cur) == core(prev))
+    .then(act(mk("set-policy", 1, 1, 0, 2, 0, 2, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Ok" and cur.t[0].pol == 2 and cur.t[0].rev == 3)
+    .then(act(mk("reopen", 1, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and cur.t[0].pol == 2)
+    .then(act(mk("set-policy", 1, 1, 0, 3, 0, 0, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Ok" and cur.t[0].pol == 0 and cur.t[0].rev == 4)
+    .then(act(mk("create", 1, 2, 0, 0, 1, 1, 0, 0, 2, 0, 1, 0, 1)))
+    .expect(safe and status == "Ok" and cur.t[1].pol == 1)
+  run stale_settings_run = first.then(act(mk("set-policy", 1, 1, 0, 1, 0, 2, 0, 0, 1, 0, 1, 0, 1)))
+    .then(act(mk("set-policy", 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Stale" and cur.t[0].pol == 2 and cur.t[0].rev == 2)
+  run archived_settings_run = first.then(act(mk("archive", 1, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 1)))
+    .then(act(mk("set-policy", 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Stale" and cur.t[0].life == 4)
+    .then(act(mk("set-policy", 1, 1, 0, 2, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Illegal_Transition" and cur.t[0].pol == 0)
+  run settings_before_admit_run = first.then(act(mk("set-policy", 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .then(act(mk("admit", 1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Stale" and cur.rc.length() == 0)
+  run admit_before_settings_run = first.then(act(mk("admit", 1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1)))
+    .then(act(mk("set-policy", 1, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0, 1)))
+    .then(act(mk("set-policy", 1, 1, 0, 2, 0, 0, 0, 0, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Ok" and cur.t[0].pol == 0 and cur.rc.length() == 1 and cur.rc[0].rev != cur.t[0].rev)
+    .then(act(mk("admit", 1, 1, 0, 1, 0, 0, 0, 1, 1, 0, 1, 0, 1)))
+    .expect(safe and status == "Stale" and cur.rc.length() == 1)
 }

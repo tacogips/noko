@@ -1,7 +1,7 @@
 package flowapi
 
-Catalog_Action :: enum { List, Versions, Show, Export, Compare, Receipt, Inspect, Validate, Import, Update, Restore, Delete }
-Catalog_Capability :: enum { Read, Source, Author, Delete }
+Catalog_Action :: enum { List, Versions, Show, Export, Compare, Receipt, Inspect, Validate, Import, Update, Restore, Delete, Activate, Deactivate }
+Catalog_Capability :: enum { Read, Source, Author, Delete, Activate, Deactivate }
 Catalog_Grants :: bit_set[Catalog_Capability; u8]
 Catalog_Field_Kind :: enum { Query, Mutation }
 Catalog_Field :: struct {
@@ -24,10 +24,12 @@ CATALOG_FIELDS := [?]Catalog_Field {
  {.Update, "catalogUpdate", .Mutation, {.Author}},
  {.Restore, "catalogRestore", .Mutation, {.Author}},
  {.Delete, "catalogDelete", .Mutation, {.Delete}},
+ {.Activate, "activateWorkflow", .Mutation, {.Activate}},
+ {.Deactivate, "deactivateWorkflow", .Mutation, {.Deactivate}},
 }
 
 // The caller owns the fixed-size result; entries are ordered as in CATALOG_FIELDS.
-catalog_allowed_fields :: proc(grants: Catalog_Grants) -> (fields: [12]Catalog_Field, count: int) {
+catalog_allowed_fields :: proc(grants: Catalog_Grants) -> (fields: [14]Catalog_Field, count: int) {
  for field in CATALOG_FIELDS {
   if field.grants != {} && field.grants & grants == field.grants {
    fields[count] = field

@@ -63,7 +63,25 @@ contract_rejections :: proc(t: ^testing.T) {
 }
 
 @(test)
-contract_bounds :: proc(t: ^testing.T) {
+contract_pin_path_ceiling_matches_exported_constant :: proc(t: ^testing.T) {
+	seg := strings.repeat("a/", (MAX_PIN_PATH - 1) / 2, context.temp_allocator)
+	exact := strings.concatenate({seg, strings.repeat("b", MAX_PIN_PATH - len(seg), context.temp_allocator)}, context.temp_allocator)
+	testing.expect_value(t, len(exact), MAX_PIN_PATH)
+	over := strings.concatenate({exact, "b"}, context.temp_allocator)
+	c, err := parse(fmt.tprintf("noko-review-contract-1\ncmd 1:61\npin %s %s\n", exact, ZERO_HASH))
+	testing.expect_value(t, err, Contract_Error.None)
+	if err == .None {contract_destroy(&c)}
+	expect_err(t, fmt.tprintf("noko-review-contract-1\ncmd 1:61\npin %s %s\n", over, ZERO_HASH), .Bad_Path)
+	// Traversal is still refused at the larger ceiling.
+	bad := strings.concatenate({exact[:MAX_PIN_PATH - 3], "/.."}, context.temp_allocator)
+	expect_err(t, fmt.tprintf("noko-review-contract-1\ncmd 1:61\npin %s %s\n", bad, ZERO_HASH), .Bad_Path)
+	// Finding locations keep their own ceiling.
+	testing.expect(t, !location_ok(strings.repeat("x", MAX_LOCATION_BYTES + 1, context.temp_allocator)))
+	testing.expect(t, location_ok(strings.repeat("x", MAX_LOCATION_BYTES, context.temp_allocator)))
+}
+
+@(test)
+contract_bounds ::proc(t: ^testing.T) {
 	var := strings.builder_make()
 	defer strings.builder_destroy(&var)
 	strings.write_string(&var, CONTRACT_VERSION)

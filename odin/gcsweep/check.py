@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Gate for `noko gc`.
+
+Run through `.raven/raven builds run -- python -B odin/gcsweep/check.py` so
+RAVEN_RUN_DIR names private scratch. Every stage is a foreground command. Its
+exit status and complete log path are printed.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from noko_simulation import run_dir  # noqa: E402
+
+os.chdir(ROOT)
+RUN = run_dir(ROOT) / "gcsweep-check"
+RUN.mkdir()
+DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+SPEC = "odin/gcsweep/model.qnt"
+PROOF = "odin/gcsweep/proofs/GcSweep.lean"
+NAMED = ["boundary", "stale", "busy", "pinned", "grace", "preview", "retry", "unverified", "cap",
+         "limit", "survey"]
+PURE_TESTS, READER_TESTS = 9, 4
+RESERVED_TESTS = ["service_reserved_keeps_the_gc_command",
+                  "service_serve_reserved_names_have_no_repeats"]
+SEED = "12345"
+COUNTER = [0]
+
+
+def run(label, cmd, expect=0, cwd=ROOT, contains=()):
+    COUNTER[0] += 1
+    log = RUN / f"{COUNTER[0]:02d}-{label}.log"
+    cmd = [str(c) for c in cmd]
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       stdin=subprocess.DEVNULL, timeout=1800)
+    out = p.stdout.decode("utf-8", "replace")
+    log.write_text("$ " + " ".join(cmd) + "\n" + out + f"\n[exit {p.returncode}]\n")
+    ok = p.returncode == expect and all(needle in out for needle in contains)
+    print(f"{'ok  ' if ok else 'FAIL'} {label}: exit {p.returncode} log: {log}", flush=True)
+    if not ok:
+        print(out[-6000:])
+        sys.exit(f"{label} failed, complete log {log}")
+    return out
+
+
+# Boundaries. The pure package never reaches storage, the command or a provider.
+forbid = ["odin/cmd", "odin/runhost", "odin/runstore", "odin/memory", "odin/doctorstorage", "odin/adapter",
+          "vendor"]
+flags = [part for name in forbid for part in ("--forbid", name)]
+run("deps-pure", ["python", "-B", DEPS, "odin/gcsweep", "--forbid", "odin/gcsweep/local", *flags])
+run("deps-reader", ["python", "-B", DEPS, "odin/gcsweep/local", "--require", "odin/gcsweep", *flags])
+run("deps-consumer", ["python", "-B", DEPS, "tests/gcsweep/consumer", "--require", "odin/gcsweep",
+                      "--require", "odin/gcsweep/local", *flags])
+run("deps-replay", ["python", "-B", DEPS, "odin/gcsweep/replay", "--require", "odin/gcsweep",
+                    "--forbid", "odin/gcsweep/local", "--forbid", "odin/cmd", "--forbid", "vendor/miko"])
+run("deps-command", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/gcsweep/local"])
+for source in sorted((ROOT / "odin/gcsweep").glob("*.odin")):
+    for name in re.findall(r'^import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M):
+        allowed = {"core:slice", "core:mem", "core:encoding/json"}
+        if source.name.endswith("_test.odin"):
+            allowed.add("core:testing")
+        if name not in allowed:
+            sys.exit(f"{source.name} imports {name}")
+for source in sorted((ROOT / "odin/gcsweep/local").glob("*.odin")):
+    text = source.read_text()
+    writes = r"posix\.(write|mkdir|mkdtemp|unlink|rmdir|rename|chmod|symlink|fork|exec|posix_spawn)"
+    if not source.name.endswith("_test.odin") and re.search(writes + r"|\.CREAT|\.WRONLY|\.RDWR|sqlite|core:os", text):
+        sys.exit(f"{source.name} is not read-only")
+
+if re.search(r"\b(sorry|axiom|admit)\b", (ROOT / PROOF).read_text()):
+    sys.exit("the proof uses sorry, axiom or admit")
+run("lean", [".raven/raven", "lean", "prove", PROOF])
+
+# Native tests, checked memory and exact counts. Each run has a fresh directory.
+for mode in ("none", "speed"):
+    common = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+    out = run(f"unit-pure-{mode}", ["odin", "test", ROOT / "odin/gcsweep", *common, f"-out:{RUN}/pure-{mode}"])
+    if not re.search(rf"Finished {PURE_TESTS} tests", out):
+        sys.exit(f"the pure suite did not run exactly {PURE_TESTS} tests")
+    fixture = RUN / f"fixture-{mode}"
+    (fixture / ".raven").mkdir(parents=True, mode=0o700)
+    out = run(f"unit-reader-{mode}", ["odin", "test", ROOT / "odin/gcsweep/local", *common,
+                                      "-define:GCSWEEP_FAULTS=true", f"-out:{RUN}/reader-{mode}"], cwd=fixture)
+    if not re.search(rf"Finished {READER_TESTS} tests", out):
+        sys.exit(f"the reader suite did not run exactly {READER_TESTS} tests")
+    run(f"consumer-build-{mode}", ["odin", "build", "tests/gcsweep/consumer", "-vet", "-vet-packages:main",
+                                   f"-o:{mode}", f"-out:{RUN}/consumer-{mode}"])
+    run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"], contains=["gcsweep consumer ok"])
+
+# Service discovery keeps `gc` reserved, so no plugin can shadow the command.
+reserved = ",".join(f"main.{name}" for name in RESERVED_TESTS)
+out = run("unit-reserved-word", ["odin", "test", ROOT / "odin/cmd/noko", "-vet", "-vet-packages:main",
+                                 "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                 f"-define:ODIN_TEST_NAMES={reserved}", f"-out:{RUN}/reserved"])
+if not re.search(rf"Finished {len(RESERVED_TESTS)} tests", out):
+    sys.exit("the reserved word tests did not all run")
+
+# Model, witnesses, production replay and the identity mutant.
+traces = RUN / "traces"
+traces.mkdir()
+run("quint-check", [".raven/raven", "quint", "check", SPEC])
+run("quint-witnesses", ["quint", "test", SPEC, "--match", "_run$", "--backend", "rust", f"--seed={SEED}",
+                        "--out-itf", f"{traces}/{{test}}.itf.json"])
+run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples=1000", "--max-steps=30",
+                        f"--seed={SEED}", "--backend", "rust", "--verbosity=1"])
+named = [traces / f"{n}_run.itf.json" for n in NAMED]
+if not all(p.is_file() for p in named) or len(list(traces.glob("*_run.itf.json"))) != len(NAMED):
+    sys.exit("the witness set is not exact")
+
+
+def build(label, *defines):
+    exe = RUN / label
+    run(f"build-{label}", ["odin", "build", "odin/gcsweep/replay", "-vet", "-vet-packages:main,gcsweep",
+                           *defines, f"-out:{exe}"])
+    return exe
+
+
+replay = build("replay")
+run("replay-named", [replay, *named])
+regressions = sorted((ROOT / "tests/gcsweep").glob("*.itf.json"))
+if regressions:
+    run("replay-regressions", [replay, *regressions])
+corrupt = json.loads((traces / "stale_run.itf.json").read_text())
+corrupt["states"][-1]["s"]["verdict"] = "committed"
+(RUN / "wrong-verdict.itf.json").write_text(json.dumps(corrupt))
+run("replay-negative", [replay, RUN / "wrong-verdict.itf.json"], expect=1,
+    contains=["STATE_MISMATCH", "verdict"])
+mutant = build("mutant-identity", "-define:GCSWEEP_MUTANT_IDENTITY=true")
+run("mutant-identity-diverges", [mutant, traces / "stale_run.itf.json"], expect=1,
+    contains=["STATE_MISMATCH", "verdict"])
+kept = RUN / f"mutant-identity-seed-{SEED}.itf.json"
+shutil.copyfile(traces / "stale_run.itf.json", kept)
+print(f"mutant trace retained: {kept}", flush=True)
+run("replay-restored", [replay, *named])
+
+# Real executables, checked and optimized.
+binaries = []
+for mode, extra in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    binary = RUN / f"noko-{mode}"
+    run(f"cli-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
+                              "-vet-packages:main,gcsweep,gcsweep_local", *extra, f"-out:{binary}"])
+    binaries.append(binary)
+run("cli", ["python", "-B", "tests/gcsweep/check.py", RUN / "cli", *binaries])
+print(f"\ngcsweep gate ok: {COUNTER[0]} commands, logs in {RUN}", flush=True)

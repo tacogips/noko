@@ -20,6 +20,8 @@ catalog_input_fields :: proc(action: Catalog_Action, storage: ^[10]gql.Input_Fie
   storage[n] = {name = "id", type = gql.ty_nn("String")}; n += 1
   storage[n] = {name = "left", type = gql.ty_nn("String")}; n += 1
   storage[n] = {name = "right", type = gql.ty_nn("String")}; n += 1
+ case .Activate, .Deactivate:
+  storage[n] = {name = "input", type = gql.ty_nn(ACTIVATION_INPUT_TYPE)}; n += 1
  case .Receipt:
   storage[n] = {name = "request", type = gql.ty_nn("String")}; n += 1
  case .Import:

@@ -1,0 +1,192 @@
+"""Evidence validators of the provider transport gate.
+
+Each validator returns a list of problems and is exercised by the gate against
+a damaged copy as a negative control.
+"""
+
+import copy
+import re
+import subprocess
+
+from common import PT
+
+SEEDS = (12345, 5162887)
+TRACES = 120
+STEPS = 40
+WITNESSES = 44
+REQUIRED_WITNESSES = ("early_seal_family_failedTest", "stalled_dial_write_reentryTest", "successTest")
+MUTANTS = (
+    "mixed-set-accepted", "peer-ignored", "trust-result-ignored", "expiry-after-equality",
+    "metadata-refreshes-deadline", "write-guard-skips-fault", "second-close-closes-again",
+    "release-keeps-owner-handle", "repeated-dial-admitted", "revocation-before-expiry",
+)
+MODES = ("none", "speed")
+
+# Install names the macOS linker may reference. Anything else is a new dependency.
+SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
+REQUIRED_FRAMEWORKS = ("Security.framework", "CoreFoundation.framework")
+# Symbol and text fragments that only a trace build carries.
+TRACE_MARKERS = (b"providertransport.trace_", b"PROVIDER_TRANSPORT_TRACE", b"trace_adapter")
+
+
+def replay_defaults(source):
+    """The replay must keep its full defaults, both seeds, 120 traces, 40 steps, both modes."""
+    bad = []
+    if re.search(r"^DEFAULT_SEEDS\s*=\s*\(%d,\s*%d\)" % SEEDS, source, re.M) is None:
+        bad.append("replay.py default seeds changed")
+    if re.search(r"^DEFAULT_TRACES\s*=\s*%d\b" % TRACES, source, re.M) is None:
+        bad.append("replay.py default trace count changed")
+    if re.search(r"^DEFAULT_STEPS\s*=\s*%d\b" % STEPS, source, re.M) is None:
+        bad.append("replay.py default step count changed")
+    if re.search(r'default="both"', source) is None:
+        bad.append("replay.py default mode is not both")
+    for name in MUTANTS:
+        if f'"{name}"' not in source:
+            bad.append(f"replay.py lost mutant {name}")
+    return bad
+
+
+def replay_report(report):
+    bad = []
+    if report.get("survivors"):
+        bad.append(f"survivors {report['survivors']}")
+    names = report.get("witnesses") or []
+    if len(names) != WITNESSES:
+        bad.append(f"{len(names)} witnesses, expected {WITNESSES}")
+    for name in REQUIRED_WITNESSES:
+        if name not in names:
+            bad.append(f"witness {name} missing")
+    modes = report.get("modes") or {}
+    if tuple(sorted(modes)) != tuple(sorted(MODES)):
+        bad.append(f"modes {sorted(modes)}")
+    expected_traces = WITNESSES + len(SEEDS) * TRACES
+    for mode in MODES:
+        entry = modes.get(mode) or {}
+        for part in ("baseline", "restored"):
+            s = entry.get(part)
+            if not s:
+                bad.append(f"{mode} {part} missing")
+            elif s.get("unexplained") != 0 or s.get("traces") != expected_traces or not s.get("steps"):
+                bad.append(f"{mode} {part} traces {s.get('traces')} unexplained {s.get('unexplained')}")
+        base, restored = entry.get("baseline") or {}, entry.get("restored") or {}
+        if base.get("failing") != restored.get("failing"):
+            bad.append(f"{mode} restored verdict differs from the first baseline")
+        mutants = entry.get("mutants") or {}
+        for name in MUTANTS:
+            status = (mutants.get(name) or {}).get("status")
+            if status != "DETECTED":
+                bad.append(f"{mode} mutant {name} is {status}")
+    return bad
+
+
+def damaged_reports(report):
+    """Copies that replay_report must reject, with the text it must name.
+
+    Only a complete passing report can be damaged. Anything else raises
+    ValueError, and no missing entry is ever filled in.
+    """
+    if not isinstance(report, dict):
+        raise ValueError("replay report is not a mapping")
+    problems = replay_report(report)
+    if problems:
+        raise ValueError("incomplete or failing replay report: " + "; ".join(problems))
+    for path in (("modes", "none", "mutants", MUTANTS[0], "status"), ("modes", "speed", "baseline", "traces")):
+        node = report
+        for key in path:
+            if not isinstance(node, dict) or key not in node:
+                raise ValueError(f"replay report lacks {'.'.join(path)}")
+            node = node[key]
+    out = []
+    survived = copy.deepcopy(report)
+    survived["modes"]["none"]["mutants"][MUTANTS[0]]["status"] = "SURVIVED"
+    out.append((survived, f"mutant {MUTANTS[0]}"))
+    short = copy.deepcopy(report)
+    del short["modes"]["speed"]
+    out.append((short, "modes"))
+    cut = copy.deepcopy(report)
+    cut["modes"]["speed"]["baseline"]["traces"] -= 1
+    out.append((cut, "baseline traces"))
+    return out
+
+
+STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+THEOREM_COUNT = 8  # the #print axioms lines at the end of Session.lean
+
+
+def lean_problems(text):
+    """Placeholders or axioms beyond the standard ones in a prove log."""
+    bad = []
+    if re.search(r"\b(sorry|admit)\b", text):
+        bad.append("proof log mentions a placeholder")
+    found = re.findall(r"depends on axioms: \[([^\]]*)\]", text)
+    reports = len(found) + text.count("does not depend on any axioms")
+    if reports < THEOREM_COUNT:
+        bad.append(f"{reports} axiom reports, expected at least {THEOREM_COUNT}")
+    for group in found:
+        extra = {a.strip() for a in group.split(",") if a.strip()} - STANDARD_AXIOMS
+        if extra:
+            bad.append("added axioms " + ",".join(sorted(extra)))
+    return bad
+
+
+def linkage(otool_text):
+    """Dependencies listed by `otool -L` for one binary."""
+    deps = []
+    for line in otool_text.splitlines()[1:]:
+        m = re.match(r"\s+(\S+)", line)
+        if m:
+            deps.append(m.group(1))
+    return deps
+
+
+def linkage_problems(deps, native):
+    bad = [d for d in deps if not d.startswith(SYSTEM_PREFIXES)]
+    bad = [f"non system dependency {d}" for d in bad]
+    if native:
+        for fw in REQUIRED_FRAMEWORKS:
+            if not any(d.endswith("/" + fw + "/Versions/A/" + fw[: -len(".framework")]) or fw in d for d in deps):
+                bad.append(f"native binary does not link {fw}")
+    return bad
+
+
+def otool(path):
+    out = subprocess.run(["otool", "-L", str(path)], capture_output=True, text=True, check=False)
+    if out.returncode != 0:
+        return None
+    return linkage(out.stdout)
+
+
+def has_trace(path):
+    data = path.read_bytes()
+    return [m.decode() for m in TRACE_MARKERS if m in data]
+
+
+def source_hooks(root):
+    """Every test hook must default off and sit behind a compile time guard."""
+    pkg = root / "odin" / "providertransport"
+    bad = []
+    reserve = (pkg / "reserve.odin").read_text()
+    if re.search(r"LAUNCH_ACCEPTANCE\s*::\s*#config\(NOKO_LAUNCH_ACCEPTANCE,\s*false\)", reserve) is None:
+        bad.append("launch acceptance does not default to false")
+    adapter = (pkg / "trace_adapter.odin").read_text()
+    if re.search(r"TRACE_ENABLED\s*::\s*#config\(PROVIDER_TRANSPORT_TRACE,\s*false\)", adapter) is None:
+        bad.append("trace adapter does not default to false")
+    status = (pkg / "status.odin").read_text()
+    if re.search(r"^ADAPTER_READY\s*::\s*false\b", status, re.M) is None:
+        bad.append("ADAPTER_READY is not false")
+    policy = (root / "odin" / "httpturns" / "policy.odin").read_text()
+    if re.search(r"^PUBLIC_TRANSPORT_READY\s*::\s*false\b", policy, re.M) is None:
+        bad.append("PUBLIC_TRANSPORT_READY is not false")
+    for f in sorted(pkg.glob("*.odin")):
+        if f.name.endswith("_test.odin"):
+            continue
+        text = f.read_text()
+        for m in re.finditer(r"\bODIN_TEST\b", text):
+            line = text[: m.start()].count("\n") + 1
+            if f.name != "launch_darwin.odin":
+                bad.append(f"{f.name}:{line} uses ODIN_TEST outside the launcher")
+    return bad
+
+
+def loopback_files():
+    return [PT / "loopback_tls" / n for n in ("selfcheck.py", "check.py")]

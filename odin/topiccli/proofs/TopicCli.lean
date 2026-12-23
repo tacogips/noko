@@ -9,7 +9,7 @@
 --      explicit selectors. A crossed bot or a crossed topic selects nothing.
 --   5. An expired cursor restarts at oldest minus one, which is not expired.
 -- Action numbers follow the Odin enum: 0 list, 1 show, 2 create through 11
--- archive, 12 activity. This covers the decision predicate only. Policy,
+-- archive, 12 set-policy, 13 activity. This covers the decision predicate only. Policy,
 -- revocation and storage stay with Topics.lean and the real files.
 -- No holes, no new axioms.
 
@@ -26,7 +26,7 @@ structure Req where
   expected : Option Nat
 
 abbrev Spec (r : Req) : Prop :=
-  (2 ≤ r.action ∧ r.action ≤ 11) ∧ r.profileLocal = true ∧ r.targetLocal = true ∧
+  (2 ≤ r.action ∧ r.action ≤ 12) ∧ r.profileLocal = true ∧ r.targetLocal = true ∧
   r.opAction = some r.action ∧ r.writeFlag = true ∧ r.expected.isSome = true ∧
   (r.action = 2 → r.expected = some 0)
 
@@ -48,7 +48,7 @@ theorem consent_complete (r : Req) (h : Spec r) : consentOk r = true := by
     exact absurd h hn
 
 theorem write_decision_is_exact (r : Req) (h : consentOk r = true) :
-    (2 ≤ r.action ∧ r.action ≤ 11) ∧ r.profileLocal = true ∧ r.targetLocal = true ∧
+    (2 ≤ r.action ∧ r.action ≤ 12) ∧ r.profileLocal = true ∧ r.targetLocal = true ∧
     r.opAction = some r.action ∧ r.writeFlag = true ∧ ∃ v, r.expected = some v := by
   obtain ⟨h1, h2, h3, h4, h5, h6, _⟩ := consent_sound r h
   refine ⟨h1, h2, h3, h4, h5, ?_⟩
@@ -105,7 +105,7 @@ theorem create_requires_zero (r : Req) (h : consentOk r = true) (hc : r.action =
   obtain ⟨_, _, _, _, _, _, h7⟩ := consent_sound r h
   exact h7 hc
 
-theorem read_is_never_a_write (r : Req) (h : r.action < 2 ∨ 11 < r.action) :
+theorem read_is_never_a_write (r : Req) (h : r.action < 2 ∨ 12 < r.action) :
     consentOk r = false := by
   cases hb : consentOk r with
   | false => rfl

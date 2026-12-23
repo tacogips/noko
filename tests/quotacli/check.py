@@ -204,7 +204,7 @@ def main():
     # ---- real CLI binaries, debug and optimized ---------------------------------------------------------------------------
     for mode in ("none", "speed"):
         binary = work / ("noko-" + mode)
-        run("cli-build-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", f"-out:{binary}"])
+        run("cli-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", f"-out:{binary}"])
         cli_cases(binary, mode, work, require, summary)
     summary["traces"] = len(traces)
     (evidence / "summary.json").write_text(json.dumps(summary, indent=1))

@@ -7,6 +7,8 @@ package modelswitch
 // Legacy propose keeps terminal-before-dedupe; propose_profile checks the
 // exact retry row first.
 
+import pm "../profilemodels"
+
 MAX_PROFILES :: 3
 
 Profile_ID :: enum u8 {
@@ -46,9 +48,11 @@ Effort :: enum u8 {
 	Medium,
 }
 
-// The one model the `claude` profile launches. Saved evidence of another model
+// The one model each fixed profile launches. Saved evidence of another model
 // never grants a launch of this one.
-CLAUDE_PROFILE_MODEL :: "claude-sonnet-5-6"
+CLAUDE_PROFILE_MODEL :: pm.CLAUDE_PROFILE_MODEL
+CODEX_PROFILE_MODEL :: pm.CODEX_PROFILE_MODEL
+AGY_PROFILE_MODEL :: pm.AGY_PROFILE_MODEL
 
 Profile_Spec :: struct {
 	id:            string,
@@ -64,8 +68,8 @@ Profile_Spec :: struct {
 profile_spec :: proc "contextless" (id: Profile_ID) -> (Profile_Spec, bool) {
 	switch id {
 	case .Claude: return Profile_Spec{"claude", .Claude_Code, CLAUDE_PROFILE_MODEL, .Medium, false}, true
-	case .Codex: return Profile_Spec{"codex", .Codex, "gpt-6.3-astra", .Medium, false}, true
-	case .Agy: return Profile_Spec{"agy", .Antigravity, "gemini-4-neon", .Unset, false}, true
+	case .Codex: return Profile_Spec{"codex", .Codex, CODEX_PROFILE_MODEL, .Medium, false}, true
+	case .Agy: return Profile_Spec{"agy", .Antigravity, AGY_PROFILE_MODEL, .Unset, false}, true
 	case .Pi_Rpc: return Profile_Spec{"pi-rpc", .Pi_Rpc, "", .Unset, true}, true
 	case .Cursor_Acp: return Profile_Spec{"cursor-acp", .Cursor_Acp, "", .Unset, true}, true
 	case .Kiro_Acp: return Profile_Spec{"kiro-acp", .Kiro_Acp, "", .Unset, true}, true

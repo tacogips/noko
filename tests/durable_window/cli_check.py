@@ -23,7 +23,9 @@ Not covered here, by design of the current production surface
 """
 import hashlib
 import json
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -71,6 +73,14 @@ def short_budget(c, got, what):
     ok = code == cc.FAIL_EXIT and ((v is not None and cause(v) == "step_limit" and sink_ref(v) is None) or b"step_limit" in err)
     check(ok, f"[{c.mode}] {what}: step_limit with no sink: {code} {out[:120]!r} {err!r}")
     check(c.events() == [], f"[{c.mode}] {what}: zero starts")
+
+
+# --- the fixture itself ---------------------------------------------------------------
+
+def case_fixture_order():
+    test = Path(__file__).resolve().parent / "test_fixture_order.py"
+    done = subprocess.run([sys.executable, "-B", str(test)], capture_output=True, timeout=cc.RUN_TIMEOUT)
+    check(done.returncode == 0, f"fixture publishes a start only after its ledger line: {done.stderr[-600:]!r}")
 
 
 # --- excluded modes and admission -----------------------------------------------------
@@ -229,7 +239,7 @@ def case_barriers_and_refill():
     for mode in BINS:
         # Item 0 is held until item 2 starts, which needs item 1 to settle first.
         n = 6
-        c, r = agent_case(mode, "refill", cc.tokens(n), 2, hold={0: "start-2"}, reply={k: v for k, v in enumerate(replies_for(n))})
+        c, r = agent_case(mode, "refill", cc.tokens(n), 2, hold={0: "start-2", 1: "start-0"}, reply={k: v for k, v in enumerate(replies_for(n))})
         judge_success(c, "refill after one settlement", r, replies_for(n), 2, want_peak=2)
         ev = order(c.events())
         if ("finish", 1) in ev and ("start", 2) in ev and ("finish", 0) in ev:
@@ -238,13 +248,13 @@ def case_barriers_and_refill():
         else:
             check(False, f"[{mode}] refill events missing: {ev}")
         # Repeated refills while 0 stays held.
-        c, r = agent_case(mode, "repeat", cc.tokens(8), 2, hold={0: "start-4"})
+        c, r = agent_case(mode, "repeat", cc.tokens(8), 2, hold={0: "start-4", 1: "start-0"})
         judge_success(c, "repeated refill", r, replies_for(8, False), 2, want_peak=2)
         started, finished, *_ = verdict(c.events())
         check(all(finished.index(k) < finished.index(0) for k in (1, 2, 3)), f"[{mode}] 1, 2 and 3 return while 0 is held: {finished}")
         # Reverse completion. Item 0 returns last. The array is still in index order.
         # Item 0 is released only after the last peer, finish-5, has been written to the ledger.
-        c, r = agent_case(mode, "reverse", cc.tokens(6), 2, hold={0: "finish-5"}, reply={k: v for k, v in enumerate(replies_for(6))})
+        c, r = agent_case(mode, "reverse", cc.tokens(6), 2, hold={0: "finish-5", 1: "start-0"}, reply={k: v for k, v in enumerate(replies_for(6))})
         judge_success(c, "reverse completion", r, replies_for(6), 2, want_peak=2)
         started, finished, *_ = verdict(c.events())
         # Items 0 and 1 launch together, so their start lines may land in either order.
@@ -254,7 +264,7 @@ def case_barriers_and_refill():
         for k in range(6):
             check(c.prompt(k) is not None and tokens(6)[k].encode() in c.prompt(k),
                   f"[{mode}] reverse: the prompt of index {k} is the operand of index {k}")
-        c, r = agent_case(mode, "interleave", cc.tokens(5), 2, hold={1: "finish-2"})
+        c, r = agent_case(mode, "interleave", cc.tokens(5), 2, hold={0: "start-1", 1: "finish-2"})
         judge_success(c, "interleaved completion", r, replies_for(5, False), 2, want_peak=2)
         check(verdict(c.events())[1] != [0, 1, 2, 3, 4], f"[{mode}] interleaved order is not index order")
         # Equal replies from distinct indices stay distinct.
@@ -270,14 +280,14 @@ def case_barriers_and_refill():
         judge_success(c, "empty wave", r, [], 1)
         check(c.events() == [], f"[{mode}] empty wave launches nothing")
         # The real join receives exactly the array.
-        c, r = agent_case(mode, "agent-join", cc.tokens(4), 2, hold={0: "start-2"}, reply={k: v for k, v in enumerate(replies_for(4))},
+        c, r = agent_case(mode, "agent-join", cc.tokens(4), 2, hold={0: "start-2", 1: "start-0"}, reply={k: v for k, v in enumerate(replies_for(4))},
                           join="agent")
         judge_success(c, "agent join", r, replies_for(4), 2, want_peak=2, agent_join=True)
         c, r = agent_case(mode, "agent-join-empty", [], 2, join="agent")
         judge_success(c, "agent join of an empty wave", r, [], 2, agent_join=True)
         # Sizes 9 and 17.
         for n in (9, 17):
-            c, r = agent_case(mode, f"n{n}", cc.tokens(n), 2, hold={0: "start-3"}, reply={k: v for k, v in enumerate(replies_for(n))})
+            c, r = agent_case(mode, f"n{n}", cc.tokens(n), 2, hold={0: "start-3", 1: "start-0"}, reply={k: v for k, v in enumerate(replies_for(n))})
             judge_success(c, f"N={n}", r, replies_for(n), 2, want_peak=2)
             c, r = agent_case(mode, f"n{n}-exact", cc.tokens(n), 2, extra=["--max-steps", str(n + 2)])
             judge_success(c, f"N={n} exact budget", r, replies_for(n, False), 2)
@@ -447,18 +457,34 @@ def case_failure_and_cancel():
         scode, sout, _ = c.noko(c.status_argv())
         check(scode == 0 and view(sout) == v, f"[{mode}] race: status equals the first terminal")
 
-        # Deadline with a held sibling.
+        # Native deadline with a held worker, on real elapsed time. The deadline may win before
+        # item 0 starts, so uncertainty is judged only from what did start. The deterministic
+        # held item case is in fault_check.py.
         c = make("deadline", mode)
         c.control(hold={0: "release"})
         c.write_plan(plan(tokens(3), worker="agent"))
+        began = time.monotonic()
         p = c.spawn(c.run_argv(extra=["--deadline-ms", "1500"]))
         code, out, err = finish(p)
+        elapsed = time.monotonic() - began
         v = view(out)
         check(code == cc.TIMEOUT_EXIT and v is not None and cause(v) == "timeout" and sink_ref(v) is None,
               f"[{mode}] deadline: exit 124, timeout, no sink: {code} {err!r} {out[:140]!r}")
+        check(elapsed >= 1.5, f"[{mode}] deadline: the real deadline elapsed: {elapsed}")
         started, finished, dups, joins, peak, _ = verdict(c.events())
-        check(0 in uncertain_items(v) and 0 not in finished and joins == 0 and dups == [] and c.survivors() == [],
-              f"[{mode}] deadline: held item 0 is uncertain and was reaped: {uncertain_items(v)} {finished}")
+        check(set(started) - set(finished) <= set(uncertain_items(v)) and 0 not in finished,
+              f"[{mode}] deadline: every started unfinished item is uncertain: {started} {finished} {uncertain_items(v)}")
+        check(joins == 0 and dups == [] and c.survivors() == [], f"[{mode}] deadline: no join, no repeat, no survivor")
+
+        # The plain binary ignores every driver clock control.
+        c = make("plain-clock", mode)
+        c.control()
+        c.write_plan(plan(tokens(2), worker="agent"))
+        evidence = c.dir / "evidence.log"
+        controls = {"RH_FAKE_NOW": "exact", "RH_FAKE_STRICT": "immediate", "RH_STORE": str(c.dir / "absent"),
+                    "RH_RUN_ID": str(c.rid), "RH_FAKE_EVIDENCE": str(evidence)}
+        judge_success(c, "plain binary under driver controls", c.noko(c.run_argv(), env_extra=controls), ["r0", "r1"], 2)
+        check(not evidence.exists(), f"[{mode}] the plain binary wrote no clock evidence")
 
 
 # --- restart in another process -----------------------------------------------------------------------

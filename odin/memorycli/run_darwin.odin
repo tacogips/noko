@@ -24,8 +24,100 @@ Commands
   delete   noko memory delete --store DIR --scope S --key K --expected N --delivery D
   history  noko memory history --store DIR --scope S --key K [--before V] [--limit N]
   diff     noko memory diff --store DIR --scope S --key K --from V --to V
-Put and update read the value from stdin. Names match [A-Za-z0-9_-]{1,128}.
+  restore  noko memory restore --store DIR --scope S --id I --expected E --delivery D
+  snapshot      noko memory snapshot --store DIR --scope S --id I
+  snapshot      noko memory snapshot (capture | list | inspect) --store DIR --scope S [options]
+  snapshot-get  noko memory snapshot-get --store DIR --scope S --id I --key K
+  pin      noko memory pin --store DIR --scope S --id I
+  unpin    noko memory unpin --store DIR --scope S --id I
+  stage    noko memory stage --store DIR --scope S --id A
+  release  noko memory release --store DIR --scope S --id A
+  rebuild  noko memory rebuild --store DIR
+  query    noko memory query --store DIR --scope S --limit N [--after K]
+  gc       noko memory gc --store DIR (--dry-run | --apply TOKEN) --limit N [--after HEX]
+Put, update and stage read the value from stdin. Names match [A-Za-z0-9_-]{1,128}.
 Use --help after a command for its notes.
+`
+
+SNAPSHOT_HELP :: `Usage: noko memory snapshot --store DIR --scope S --id I
+       noko memory snapshot capture --store DIR --scope S --id I --expected E --delivery D --expires-at T
+       noko memory snapshot list --store DIR --scope S [--after I] [--limit N]
+       noko memory snapshot inspect --store DIR --scope S --id I
+The first form binds I permanently to a sorted manifest of every head in scope S,
+deleted keys included. It prints the key count and the seal. The same capture again
+prints the same seal. A changed capture under the same ID exits 1. Read it with
+snapshot-get. It never frees any bytes.
+The sub-commands pin the heads of one scope until an expiry. E is the scope epoch,
+read it with list. T is absolute UTC Unix seconds, above now and at most 30 days
+ahead. Capture, list and inspect never change the epoch or any value.
+The two kinds of snapshot are separate. The same ID may name one of each.
+Values are never printed. Use --help after a sub-command for its notes.
+`
+
+CAPTURE_HELP :: `Usage: noko memory snapshot capture --store DIR --scope S --id I --expected E --delivery D --expires-at T
+Record every head of the scope including tombstones, as references to revisions.
+E must equal the current epoch. A repeated DELIVERY returns the first answer.
+Prints id, captured epoch, expiry, entry count and manifest SHA-256 separated by tabs.
+At most 1024 keys, 16 MiB live bytes, 64 active snapshots and 64 MiB pinned per scope.
+`
+
+LIST_HELP :: `Usage: noko memory snapshot list --store DIR --scope S [--after I] [--limit N]
+Print "epoch E" then the active snapshots in binary ID order after I.
+N is 1 to 100 and defaults to 32. Expired snapshots are hidden.
+`
+
+INSPECT_HELP :: `Usage: noko memory snapshot inspect --store DIR --scope S --id I
+Print the header then one row per key with key, source version, state and digest.
+A missing, expired or other scope snapshot exits 1.
+`
+
+RESTORE_HELP :: `Usage: noko memory restore --store DIR --scope S --id I --expected E --delivery D
+Append ordinary revisions so each key again holds the captured live bytes.
+History is never rolled back. E must equal the current epoch, not the captured one.
+A repeated DELIVERY returns the first answer and changes nothing.
+Prints id, expected epoch, committed epoch and the number of changed keys.
+`
+
+SNAPSHOT_GET_HELP :: `Usage: noko memory snapshot-get --store DIR --scope S --id I --key K
+Write the exact verified live bytes of K as captured. No newline is added.
+An unknown snapshot, a missing key and a deleted key exit 1.
+`
+
+PIN_HELP :: `Usage: noko memory pin --store DIR --scope S --id I
+Set the durable pin of an existing snapshot. Prints nothing. Repeating it succeeds.
+`
+
+UNPIN_HELP :: `Usage: noko memory unpin --store DIR --scope S --id I
+Clear the durable pin of an existing snapshot. Prints nothing. Repeating it succeeds.
+An unpin never releases snapshot bytes, a snapshot member stays protected.
+`
+
+STAGE_HELP :: `Usage: noko memory stage --store DIR --scope S --id A < VALUE
+Publish the bytes from stdin and an active root for A in one commit. Prints the digest.
+The same bytes again succeed. Other bytes under A exit 1.
+`
+
+RELEASE_HELP :: `Usage: noko memory release --store DIR --scope S --id A
+End the active root of A. The ID stays reserved. Prints nothing. Repeating it succeeds.
+The bytes remain until an explicit gc --apply proves them unreachable.
+`
+
+REBUILD_HELP :: `Usage: noko memory rebuild --store DIR
+Verify every revision then replace the query projection and its watermark atomically.
+Prints the watermark digest.
+`
+
+QUERY_HELP :: `Usage: noko memory query --store DIR --scope S --limit N [--after K]
+Print live keys of S in binary order after K as key, version and digest separated by tabs.
+N is 1 to 100. Reads only. An absent, stale or damaged index exits 1, run rebuild.
+`
+
+GC_HELP :: `Usage: noko memory gc --store DIR --dry-run --limit N [--after HEX]
+       noko memory gc --store DIR --apply TOKEN --limit N [--after HEX]
+Scan at most N blob rows after HEX in digest order. A dry run opens read-only and prints
+candidate digests then a summary of last digest, candidates, bytes checked and token.
+Apply deletes exactly the candidates of that plan after replanning under the writer lock.
+Any drift exits 1 and nothing is deleted. Age is never used.
 `
 
 GET_HELP :: `Usage: noko memory get --store DIR --scope S --key K [--version V]
@@ -61,12 +153,25 @@ WRITE_ERROR :: "noko: error: writing the result failed\n"
 
 @(rodata)
 VERB_HELP := [Command]string {
-	.Get     = GET_HELP,
-	.Put     = PUT_HELP,
-	.Update  = UPDATE_HELP,
-	.Delete  = DELETE_HELP,
-	.History = HISTORY_HELP,
-	.Diff    = DIFF_HELP,
+	.Get              = GET_HELP,
+	.Put              = PUT_HELP,
+	.Update           = UPDATE_HELP,
+	.Delete           = DELETE_HELP,
+	.History          = HISTORY_HELP,
+	.Diff             = DIFF_HELP,
+	.Restore          = RESTORE_HELP,
+	.Snapshot         = SNAPSHOT_HELP,
+	.Snapshot_Capture = CAPTURE_HELP,
+	.Snapshot_List    = LIST_HELP,
+	.Snapshot_Inspect = INSPECT_HELP,
+	.Snapshot_Get     = SNAPSHOT_GET_HELP,
+	.Pin              = PIN_HELP,
+	.Unpin            = UNPIN_HELP,
+	.Stage            = STAGE_HELP,
+	.Release          = RELEASE_HELP,
+	.Rebuild          = REBUILD_HELP,
+	.Query            = QUERY_HELP,
+	.Gc               = GC_HELP,
 }
 
 diagnostic :: proc(e: store.Error) -> string {
@@ -87,6 +192,8 @@ diagnostic :: proc(e: store.Error) -> string {
 		return "noko: error: memory store io failed\n"
 	case .Corrupt:
 		return "noko: error: memory store data is invalid\n"
+	case .Stale:
+		return "noko: error: memory query index is absent or stale, run noko memory rebuild\n"
 	}
 	return "noko: error: memory store io failed\n"
 }
@@ -134,15 +241,54 @@ read_bounded :: proc(fd: i32, dst: []u8) -> (n: int, ok: bool) {
 	return n, true
 }
 
-// A bounded output buffer sized for the largest page of rows.
+// A bounded output buffer sized for the largest result. Every result is
+// complete before the first byte is written.
 Out :: struct {
-	buf: [16384]u8,
+	buf: []u8,
 	n:   int,
 }
+
+SNAPSHOT_OUT :: 1 << 18
+// Holds the longest page of every other verb, 100 query rows with long keys.
+PAGE_OUT :: 1 << 15
 
 out_str :: proc(o: ^Out, s: string) {
 	n := copy(o.buf[o.n:], s)
 	o.n += n
+}
+
+out_hex :: proc(o: ^Out, d: memory.Digest) {
+	hex := memory.hex_of(d)
+	out_str(o, string(hex[:]))
+}
+
+out_header :: proc(o: ^Out, h: ^store.Header) {
+	out_str(o, store.header_id(h))
+	out_str(o, "\t")
+	out_u64(o, h.epoch)
+	out_str(o, "\t")
+	out_u64(o, h.expires)
+	out_str(o, "\t")
+	out_u64(o, h.count)
+	out_str(o, "\t")
+	hex := memory.hex_of(h.manifest)
+	out_str(o, string(hex[:]))
+	out_str(o, "\n")
+}
+
+out_member :: proc(o: ^Out, e: ^memory.Entry) {
+	out_str(o, memory.entry_key(e))
+	out_str(o, "\t")
+	out_u64(o, e.version)
+	out_str(o, "\t")
+	if e.state == .Live {
+		out_str(o, "live\t")
+		hex := memory.hex_of(e.digest)
+		out_str(o, string(hex[:]))
+	} else {
+		out_str(o, "deleted\t-")
+	}
+	out_str(o, "\n")
 }
 
 out_u64 :: proc(o: ^Out, v: u64) {
@@ -212,7 +358,15 @@ run :: proc(args: []string, s: Streams, allocator := context.allocator) -> int {
 	}
 
 	out: Out
+	obuf, oerr := make([]u8, SNAPSHOT_OUT if req.cmd == .Snapshot_Inspect || req.cmd == .Snapshot_List else PAGE_OUT, allocator)
+	if oerr != nil {
+		return fail(s, .Resource)
+	}
+	defer delete(obuf, allocator)
+	out.buf = obuf
 	switch req.cmd {
+	case .Snapshot_Capture, .Snapshot_List, .Snapshot_Inspect, .Restore:
+		return run_snapshot(req, &out, s, allocator)
 	case .Put, .Update, .Delete:
 		value: []u8
 		buf: []u8
@@ -275,6 +429,111 @@ run :: proc(args: []string, s: Streams, allocator := context.allocator) -> int {
 		out_row(&out, a)
 		out_row(&out, b)
 		out_str(&out, "same\n" if same else "changed\n")
+		return finish_out(&out, s)
+	case .Snapshot:
+		count, seal, _, err := store.snapshot(req.store, req.scope, req.id)
+		if err != .None {
+			return fail(s, err)
+		}
+		out_u64(&out, count)
+		out_str(&out, "\t")
+		out_hex(&out, seal)
+		out_str(&out, "\n")
+		return finish_out(&out, s)
+	case .Snapshot_Get:
+		value, err := store.snapshot_get(req.store, req.scope, req.id, req.key, allocator)
+		if err != .None {
+			return fail(s, err)
+		}
+		defer store.destroy_bytes(value, allocator)
+		if !write_all(s.out_fd, value) {
+			_ = write_all(s.err_fd, transmute([]u8)string(WRITE_ERROR))
+			return 1
+		}
+		return 0
+	case .Pin, .Unpin:
+		err := store.set_pin(req.store, req.scope, req.id, req.cmd == .Pin)
+		if err != .None {
+			return fail(s, err)
+		}
+		return 0
+	case .Stage:
+		buf, aerr := make([]u8, memory.MAX_VALUE + 1, allocator)
+		if aerr != nil {
+			return fail(s, .Resource)
+		}
+		defer delete(buf, allocator)
+		n, ok := read_bounded(s.in_fd, buf)
+		if !ok {
+			return fail(s, .Io)
+		}
+		if n > memory.MAX_VALUE {
+			return fail(s, .Invalid)
+		}
+		digest, err := store.stage(req.store, req.scope, req.id, buf[:n])
+		if err != .None {
+			return fail(s, err)
+		}
+		out_hex(&out, digest)
+		out_str(&out, "\n")
+		return finish_out(&out, s)
+	case .Release:
+		err := store.release(req.store, req.scope, req.id)
+		if err != .None {
+			return fail(s, err)
+		}
+		return 0
+	case .Rebuild:
+		mark, err := store.rebuild(req.store)
+		if err != .None {
+			return fail(s, err)
+		}
+		out_hex(&out, mark.digest)
+		out_str(&out, "\n")
+		return finish_out(&out, s)
+	case .Query:
+		rows, err := store.query(req.store, req.scope, req.after, req.limit, allocator)
+		if err != .None {
+			return fail(s, err)
+		}
+		defer store.destroy_keys(rows, allocator)
+		for _, i in rows {
+			out_str(&out, store.key_of(&rows[i]))
+			out_str(&out, "\t")
+			out_u64(&out, rows[i].version)
+			out_str(&out, "\t")
+			out_hex(&out, rows[i].digest)
+			out_str(&out, "\n")
+		}
+		return finish_out(&out, s)
+	case .Gc:
+		plan: store.Gc_Plan
+		err: store.Error
+		if req.apply {
+			plan, err = store.gc_apply(req.store, req.token, req.cursor, req.has_cursor, req.limit, allocator)
+		} else {
+			plan, err = store.gc_dry_run(req.store, req.cursor, req.has_cursor, req.limit, allocator)
+		}
+		if err != .None {
+			return fail(s, err)
+		}
+		defer store.destroy_plan(plan, allocator)
+		for d in plan.candidates {
+			out_hex(&out, d)
+			out_str(&out, "\n")
+		}
+		if plan.scanned == 0 {
+			out_str(&out, "-")
+		} else {
+			out_hex(&out, plan.last)
+		}
+		out_str(&out, "\t")
+		out_u64(&out, u64(len(plan.candidates)))
+		out_str(&out, "\t")
+		out_u64(&out, plan.checked)
+		out_str(&out, "\t")
+		out_hex(&out, plan.token)
+		out_str(&out, "\n")
 		return finish_out(&out, s)
 	}
 	return fail(s, .Io)

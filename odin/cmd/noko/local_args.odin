@@ -154,13 +154,27 @@ parse_local :: proc(group: string, args: []string) -> (a: Local_Args, ok: bool) 
 	return a, true
 }
 
-HELP_CONFIG :: `usage: noko config SUBCOMMAND --profile-dir ROOT --profile NAME [--output text|json]
+HELP_CONFIG :: `usage: noko config SUBCOMMAND [--output FORMAT]
+       noko config SUBCOMMAND --profile-dir ROOT --profile NAME [--output text|json]
+
+Without profile flags the commands work on the default config.toml, found at
+XDG_CONFIG_HOME/noko/config.toml, else HOME/.config/noko/config.toml.
+
+default file subcommands:
+  path [--output text|json]                 report the config.toml path
+  show [--effective] [--output toml|json]   report the file or effective values
+  init [--force] [--output text|json]       write a default 0600 config.toml
+  validate [--output text|json]             check permissions and schema
+  set KEY VALUE [--output text|json]        change one allowlisted dotted key
+
+exit: 0 success, 1 invalid or refused, 2 usage
 
 Local profile settings. ROOT is an existing private (0700) absolute directory
 and NAME matches [a-z][a-z0-9_-]{0,31}; settings live in ROOT/NAME/settings.
-Nothing is read from HOME, XDG, the working directory or the environment.
+With profile flags nothing is read from HOME, XDG, the working directory or the
+environment.
 
-subcommands:
+profile subcommands:
   path                  report the settings path (does not open it)
   init                  create the private profile and revision 1 settings
   show [--effective]    report stored (or effective) settings
@@ -180,6 +194,21 @@ subcommands:
   status                report the admitted local settings revision
   reload                reread settings into this process (monotonic)
   session ID            read a confirmed session receipt from the admitted run store
+
+live instance control:
+usage: noko environment {status|reload} --instance ID [--profile NAME] [--output text|json]
+
+Asks the running "noko serve --store ROOT --scope user|project" of the same
+profile. Prints the identity, variable names and generation. Never values.
+
+options:
+  --instance ID           instance identity
+  --profile NAME          serving profile (default "default")
+  --output text|json      output form (default text)
+  --server URL            not supported: there is no remote control
+  --auth-token-file PATH  not supported: the file is never opened
+
+exit: 0 success, 1 app_not_running or refused, 2 usage
 `
 
 HELP_DOCTOR :: `usage: noko doctor --profile-dir ROOT --profile NAME [--output text|json]

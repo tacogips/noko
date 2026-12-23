@@ -38,7 +38,17 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  // A successful selection must be installable. Refuse before reserving the
  // identifier or publishing an image when no fresh cursor can be issued.
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
- created := rs.create(out, binding.plan, header) if seed == nil else rs.create_derived(out, binding.plan, header, seed^)
+ // Only the supported format rows exist. A derived seed is a plain version one
+ // run, so it never mixes with version two or a window image.
+ if !format_valid(binding.contract, binding.mode, header.monitored) || (seed != nil && (binding.contract != .V1 || binding.mode != .Normal)) {result.status.reason = .Invalid; return}
+ created: bool
+ if binding.contract == .V2 {
+  created = rs.create_v2(out, binding.plan, header)
+ } else if seed == nil {
+  created = rs.create(out, binding.plan, header)
+ } else {
+  created = rs.create_derived(out, binding.plan, header, seed^)
+ }
  if !created {result.status.reason = .Invalid; return}
  dir, reserved := reserve_directory(owner, token, header.identity.run_id)
  if reserved.reason != .None {result.status = reserved; return}
@@ -48,7 +58,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if reason != .None {result.status.reason = reason; return}
  open := true
  defer if open {posix.close(posix.FD(fd))}
- summary, staged := stage_initial(fd, header, native_transfer, binding.mode)
+ summary, staged := stage_initial(fd, header, native_transfer, binding.contract, binding.mode)
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
@@ -84,7 +94,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  journal_absent := false
  for attempt in 0..=16 {
   js: posix.stat_t
-  if posix.fstatat(posix.FD(dir), "journal", &js, {.SYMLINK_NOFOLLOW}) == .OK {result.status.reason = .Stale; return}
+  if sys_lstatat(posix.FD(dir), "journal", &js) == .OK {result.status.reason = .Stale; return}
   err := io_errno()^
   if err == 2 {journal_absent = true; break}
   if err != 4 || attempt == 16 {result.status.reason = .IO; return}
@@ -92,7 +102,8 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if !journal_absent {result.status.reason = .IO; return}
  if cancel != nil && cancel(cancel_ctx) {result.status.phase = .Select; result.status.reason = .Cancelled; return}
  result.status.phase = .Select
- select_reason := select_fn != nil ? select_fn(dir, i32(pinned)) : native_select(dir, i32(pinned))
+ chosen := select_fn != nil ? select_fn : create_select_hook()
+ select_reason := chosen != nil ? chosen(dir, i32(pinned)) : native_select(dir, i32(pinned))
  if select_reason != .None {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
  }
@@ -101,6 +112,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if reason != .None {owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return}
  owner.plan = binding.plan
  owner.recovery_required = false
+ owner.paused_uncertain = false
  result.status.revision = summary.revision
  return
 }

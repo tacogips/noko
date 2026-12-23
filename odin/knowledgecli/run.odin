@@ -25,10 +25,16 @@ Ctx :: struct {
 	have_peer:   bool,
 }
 
+// The only grant this package mints: the local user over exact scopes.
+@(private)
+user_grant :: proc(ops: kn.Operations, scopes: []kn.Scope) -> kn.Grant {
+	return kn.Grant{actor = .User, ops = ops, scopes = scopes, indexing = false}
+}
+
 @(private)
 grant_for :: proc(c: ^Ctx, ops: kn.Operations) -> kn.Grant {
 	c.scopes[0] = kn.Scope{c.req.library, c.req.notebook, c.req.topic}
-	return kn.Grant{actor = .User, ops = ops, scopes = c.scopes[:], indexing = false}
+	return user_grant(ops, c.scopes[:])
 }
 
 @(private)
@@ -206,10 +212,13 @@ scan_free :: proc(s: ^Scan, a: mem.Allocator) {
 @(private)
 scan :: proc(c: ^Ctx, s: ^Scan, want: int, slug: string) -> kn.Reason {
 	req := c.req
+	// The category filter applies before pagination. Without it, and for
+	// knowledge, only notes this user may change are listed.
+	category := req.category.? or_else .Knowledge
 	filter := kn.Filter {
 		library  = req.library,
 		notebook = req.notebook,
-		category = kn.Category.Knowledge,
+		category = category,
 		topic    = topic_filter(req),
 	}
 	after := req.after
@@ -222,7 +231,7 @@ scan :: proc(c: ^Ctx, s: ^Scan, want: int, slug: string) -> kn.Reason {
 		}
 		stored := &s.pages[len(s.pages) - 1]
 		for &row in stored.rows {
-			if !eligible(&row) {continue}
+			if category == .Knowledge && !eligible(&row) {continue}
 			if len(slug) > 0 && !kn.slug_matches(row.title, slug) {continue}
 			if _, err := append(&s.visible, &row); err != nil {return .Out_Of_Memory}
 			if len(s.visible) >= want {return .None}
@@ -510,6 +519,8 @@ execute :: proc(req: ^Request, streams: Streams, a: mem.Allocator) -> int {
 // The only entry a process needs. argv is the arguments after the word
 // "knowledge"; the streams are borrowed and never closed. Returns 0, 1 or 2.
 run :: proc(argv: []string, streams: Streams, a: mem.Allocator) -> int {
+	// One grammar is chosen before anything is opened; a refusal never retries.
+	if legacy_routed(argv) {return run_legacy(argv, streams, a)}
 	req, usage := parse(argv)
 	switch usage {
 	case .None: return execute(&req, streams, a)

@@ -56,6 +56,8 @@ session_events_main :: proc(args: []string) -> int {
 session_main :: proc(args: []string) -> int {
 	if len(args) > 0 && args[0] == "result" {return session_result_main(args[1:])}
 	fr.native_ignore_sigpipe()
+	if len(args) > 0 && (args[0] == "list" || args[0] == "latest") {return session_directory_main(args)}
+	if len(args) > 0 && (args[0] == "reconcile" || args[0] == "prune") {return session_maintenance_main(args)}
 	if len(args) >= 1 && args[0] == "events" {
 		return session_events_main(args)
 	}
@@ -65,6 +67,9 @@ session_main :: proc(args: []string) -> int {
 	if len(args) > 0 && args[0] == "family" {return session_family_main(args)}
 	if len(args) >= 1 && args[0] == "lineage" {
 		return session_lineage_main(args)
+	}
+	if len(args) > 0 {
+		if _, report := report_action_of(args[0]); report {return session_report_main(args)}
 	}
 	valid := len(args) == 4 || len(args) == 6
 	if valid {

@@ -120,7 +120,7 @@ parse_token :: proc(field: []u8, allocator: runtime.Allocator) -> (tok: []u8, er
 
 @(private)
 path_valid :: proc(p: string) -> bool {
-	return len(p) <= MAX_PIN_PATH && location_ok(p)
+	return rel_path_ok(p, MAX_PIN_PATH)
 }
 
 @(private)

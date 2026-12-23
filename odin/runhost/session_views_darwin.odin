@@ -9,9 +9,13 @@ package runhost
 // with the monitored manifest and evidence chain, using the read parts that
 // the owner open uses.
 
+import fr "../flowrun"
+import ps "../publicsessions"
 import rc "../recovery"
 import rs "../runstate"
 import st "../runstore"
+import sd "../sessiondirectory"
+import ss "../sessionsnapshot"
 import sv "../sessionview"
 import "core:mem"
 
@@ -29,6 +33,9 @@ Session_View :: struct {
 	has_engine:       bool,
 	engine_revision:  u64,
 	attempts, receipts, allowance_used, allowance_left: u32,
+	// Latest committed backend observation of a monitored chain.
+	observed:         bool,
+	observed_ms:      u64,
 }
 
 // The typed code of the first failed check. A reason is mapped where the
@@ -76,20 +83,26 @@ family_view_of :: proc(row: Family_Row) -> Session_View {
 	return v
 }
 
-// The family image is tried first. Only Unsupported, which is how a version
-// one journal answers, falls back to the confirmed singleton read.
+// The one confirmed root row of a run. The family image is tried first. Only
+// Unsupported, which is how a version one journal answers, falls back to the
+// confirmed singleton read. The optional observers see validated frames before
+// the final check. Only tests pass them.
+@(private)
+confirmed_root_row :: proc(root_fd: i32, device, inode: u64, root: string, id: u64, observe: st.Observer = nil, family_observe: st.Family_Observer = nil, observe_ctx: rawptr = nil) -> (row: Family_Row, reason: st.Reason) {
+	row, reason = family_read_open(root_fd, device, inode, root, id, true, family_observe, observe_ctx)
+	if reason != .Unsupported {return}
+	receipt, legacy := session_read_observed(root, id, observe, observe_ctx, true)
+	if legacy != .None {return {}, legacy}
+	return {id = receipt.run_id, revision = receipt.revision, terminal = receipt.terminal.cause}, .None
+}
+
 @(private)
 family_view_read :: proc(root: string, id: u64) -> (view: Session_View, code: sv.Code) {
 	if id == 0 {return {}, .IO}
 	root_fd, device, inode, wr := walk_root(root)
 	if wr != .None {return {}, view_code(wr)}
-	row, reason := family_read_open(root_fd, device, inode, root, id, true)
+	row, reason := confirmed_root_row(root_fd, device, inode, root, id)
 	close_fd(root_fd)
-	if reason == .Unsupported {
-		receipt, legacy := session_read_observed(root, id, nil, nil, true)
-		if legacy != .None {return {}, view_code(legacy)}
-		return family_view_of({id = id, revision = receipt.revision, terminal = receipt.terminal.cause}), .Ok
-	}
 	if reason != .None {return {}, view_code(reason)}
 	return family_view_of(row), .Ok
 }
@@ -104,7 +117,7 @@ progress_manifest_bytes :: proc(host: i32, device: u64, dst: ^[st.MONITOR_MANIFE
 // monitor manifest. Every descriptor is closed and every scratch buffer is
 // wiped and freed on each return.
 @(private)
-progress_view_read :: proc(root: string, id: u64) -> (view: Session_View, code: sv.Code) {
+progress_view_read :: proc(root: string, id: u64, absent: ^bool = nil) -> (view: Session_View, code: sv.Code) {
 	if id == 0 {return {}, .IO}
 	root_fd, device, _, rr := walk_root(root)
 	if rr != .None {return {}, view_code(rr)}
@@ -115,6 +128,8 @@ progress_view_read :: proc(root: string, id: u64) -> (view: Session_View, code: 
 	copy(name[2:], hex[:])
 	host_name := string(name[:])
 	host, hr := open_named_dir(root_fd, host_name)
+	// Only a valid store without a directory for this run is absent.
+	if hr == .Missing && absent != nil {absent^ = true}
 	if hr != .None {return {}, view_code(hr)}
 	defer close_fd(host)
 	check := Session_Read_Check{root = root_fd, host = host, binding = -1, receipt = -1, device = device, root_path = root, host_name = host_name, binding_size = BINDING_BYTES, receipt_size = RECEIPT_BYTES, pin_fd = -1}
@@ -193,7 +208,9 @@ progress_view_read :: proc(root: string, id: u64) -> (view: Session_View, code: 
 	if chain.engine != 0 && rc.inspect(&s.mon.cur) != engine {return {}, .Stale}
 
 	view = Session_View{id = id, revision = summary.revision}
-	if receipt.terminal.cause != .None {view.terminal = cause_name(receipt.terminal.cause)}
+	confirmed := session_status(receipt)
+	if confirmed.terminal {view.terminal = confirmed.cause}
+	view.observed, view.observed_ms = chain.observed, chain.observed_ms
 	if chain.engine != 0 {
 		view.has_engine = true
 		view.engine_revision = chain.engine
@@ -212,4 +229,88 @@ session_stream_reason :: proc(selected: rs.Header, summary: st.Summary, header: 
 	if selected != header || summary.identity != header.identity {return .Identity_Mismatch}
 	if summary.revision > receipt.revision {return .Stale}
 	return .Bad_Result
+}
+
+// One confirmed rollup tree. `sessions[i]` belongs to `entries[i]`.
+Public_Tree :: struct {
+	outcome:   ss.Outcome,
+	truncated: bool,
+	entries:   []ps.Entry,
+	sessions:  []Public_Session,
+	allocator: mem.Allocator,
+}
+
+public_tree_release :: proc(tree: ^Public_Tree) {
+	if tree == nil {return}
+	if tree.allocator.procedure != nil {
+		for &item in tree.sessions {public_session_release(&item)}
+		delete(tree.sessions, tree.allocator)
+		delete(tree.entries, tree.allocator)
+	}
+	tree^ = {}
+}
+
+// The derived descendants of one run inside the same pinned root. Every run of
+// the store is confirmed, so one unsafe, stale or unsupported candidate fails
+// the whole tree.
+session_public_tree :: proc(root: string, id: u64, limit: int, a: mem.Allocator) -> (tree: Public_Tree) {
+	if id == 0 || limit < 1 {return}
+	root_fd, device, inode, walked := walk_root(root)
+	if walked != .None {return}
+	defer close_fd(root_fd)
+	if !st.descriptor_is_local(root_fd) {return}
+	before: Directory_Set
+	if directory_scan(root_fd, &before) != .None {return}
+	found := false
+	for i in 0 ..< before.count {
+		if before.ids[i] == id {found = true}
+	}
+	// A scan that succeeded pairs every run, so an unlisted id is absent.
+	if !found {return {outcome = .Missing}}
+
+	source, source_err := make([]u8, fr.MAX_INPUT_BYTES, a)
+	if source_err != nil {return}
+	defer {
+		mem.zero_explicit(raw_data(source), len(source))
+		delete(source, a)
+	}
+	all, all_err := make([]Public_Session, before.count, a)
+	if all_err != nil {return}
+	defer {
+		for &item in all {public_session_release(&item)}
+		delete(all, a)
+	}
+	nodes, nodes_err := make([]ps.Child, before.count, a)
+	if nodes_err != nil {return}
+	defer delete(nodes, a)
+	for i in 0 ..< before.count {
+		if !public_confirm(root_fd, device, root, before.ids[i], source, a, &all[i]) {return}
+		nodes[i] = {id = all[i].id, parent = all[i].parent, boot = all[i].boot, start_ms = all[i].start_ms}
+	}
+	out: [sd.MAX_ROWS + 1]ps.Entry
+	result, rolled := ps.rollup(nodes, id, limit, out[:])
+	if !rolled {return}
+	after: Directory_Set
+	if directory_scan(root_fd, &after) != .None || after != before {return}
+	if !public_root_unchanged(root, device, inode) {return}
+
+	entries, entries_err := make([]ps.Entry, result.count, a)
+	if entries_err != nil {return}
+	sessions, sessions_err := make([]Public_Session, result.count, a)
+	if sessions_err != nil {
+		delete(entries, a)
+		return
+	}
+	copy(entries, out[:result.count])
+	// Ownership of each visited session moves into the tree.
+	for entry, k in entries {
+		for &item in all {
+			if item.id == entry.id {
+				sessions[k] = item
+				item = {}
+				break
+			}
+		}
+	}
+	return {outcome = .Confirmed, truncated = result.truncated, entries = entries, sessions = sessions, allocator = a}
 }

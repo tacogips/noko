@@ -14,6 +14,7 @@ import hako "../../vendor/hako/search"
 import kn "../knowledge"
 import kstore "../knowledge/store"
 import rt "../retrieval"
+import si "../searchindex"
 import wb "../workboard"
 import board "../workboard/store"
 
@@ -60,6 +61,15 @@ Host :: struct {
 	phase:       proc(data: rawptr, p: Phase),
 	interrupted: proc(data: rawptr) -> bool,
 	cancel:      ^bool, // optional atomic cancellation flag
+	// Optional test hook of the explicit index actions. True fails at that
+	// point and leaves the files as a crash would.
+	index_fail:  proc(data: rawptr, p: si.Phase) -> bool,
+}
+
+// One eligible row captured by an index walk. Strings are owned.
+@(private)
+Collected :: struct {
+	key, title, body: string,
 }
 
 // Fallible byte budget for index bytes and per-row scratch.
@@ -101,10 +111,23 @@ Run :: struct {
 	auth:     Authority,
 	have_auth: bool,
 	index:    ^hako.Index,
+	// Index walks keep the prepared rows instead of building a disposable index.
+	collect:  bool,
+	rows:     [dynamic]Collected,
+}
+
+@(private)
+collected_release :: proc(c: ^Collected) {
+	if len(c.key) > 0 {delete(c.key)}
+	if len(c.title) > 0 {delete(c.title)}
+	if len(c.body) > 0 {delete(c.body)}
+	c^ = {}
 }
 
 @(private)
 run_release :: proc(r: ^Run) {
+	for &row in r.rows {collected_release(&row)}
+	delete(r.rows)
 	if r.index != nil {hako.close(r.index)}
 	if r.have_auth {authority_release(&r.auth)}
 	if r.have_b {wb.state_release(&r.bstate)}
@@ -350,10 +373,41 @@ field_for :: proc(r: ^Run, text: string, allocator: mem.Allocator) -> (field: st
 	return enc, len(enc) > 0, .None
 }
 
+@(private)
+clone_text :: proc(s: string) -> (string, bool) {
+	if len(s) == 0 {return "", true}
+	buf, err := make([]u8, len(s))
+	if err != .None {return "", false}
+	copy(buf, s)
+	return string(buf), true
+}
+
+// Keep one prepared row for the index actions. Charges its bytes.
+@(private)
+collect_row :: proc(r: ^Run, kind: Key_Kind, id: u64, title, body: string) -> Failure {
+	if !charge(&r.budget, len(title) + len(body) + KEY_MAX) {return .Too_Large}
+	key := key_make(kind, id)
+	row: Collected
+	ok1, ok2, ok3: bool
+	row.key, ok1 = clone_text(key_string(&key))
+	row.title, ok2 = clone_text(title)
+	row.body, ok3 = clone_text(body)
+	if !(ok1 && ok2 && ok3) {
+		collected_release(&row)
+		return .Allocation
+	}
+	if _, err := append(&r.rows, row); err != .None {
+		collected_release(&row)
+		return .Allocation
+	}
+	return .None
+}
+
 // Upsert one row. Charges its fields to the budget for the life of the index.
 @(private)
 put_row :: proc(r: ^Run, kind: Key_Kind, id: u64, title, body: string) -> Failure {
 	allocator := context.allocator
+	if r.collect {return collect_row(r, kind, id, title, body)}
 	tf, t_owned, f1 := field_for(r, title, allocator)
 	if f1 != .None {return f1}
 	defer if t_owned {delete(tf, allocator)}
@@ -460,6 +514,13 @@ build_index :: proc(r: ^Run) -> Failure {
 	made, herr := hako.open_memory()
 	if herr != .None {return engine_failure(herr)}
 	r.index = made
+	return walk_rows(r)
+}
+
+// The one eligibility walk: every row the scope, filters and grant admit is
+// handed to put_row, which either indexes it or collects it for the index actions.
+@(private)
+walk_rows :: proc(r: ^Run) -> Failure {
 	scope := r.req.scope
 	if scope_needs_board(scope) {
 		if f := build_board_rows(r, scope == .All || scope == .Work || scope == .Comments, scope == .All || scope == .Work || scope == .Tasks); f != .None {return f}

@@ -174,7 +174,7 @@ create_family_internal :: proc(owner: ^Owner, token: u64, header: Family_Image_H
 	journal_absent := false
 	for attempt in 0..=16 {
 		js: posix.stat_t
-		if posix.fstatat(posix.FD(dir), "journal", &js, {.SYMLINK_NOFOLLOW}) == .OK {result.status.reason = .Stale; return}
+		if sys_lstatat(posix.FD(dir), "journal", &js) == .OK {result.status.reason = .Stale; return}
 		err := io_errno()^
 		if err == 2 {journal_absent = true; break}
 		if err != 4 || attempt == 16 {result.status.reason = .IO; return}

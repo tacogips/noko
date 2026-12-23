@@ -63,7 +63,8 @@ Diff_Side :: struct {
 	header:                                  rs.Header,
 	receipt_data:                            Receipt_Data,
 	policy:                                  sd.Policy,
-	digest:                                  [32]u8,
+	contract:                                st.Contract,
+	digest:                                 [32]u8,
 	revision:                                u64,
 	fold:                                    sd.Fold,
 	first:                                   sd.Projection,
@@ -107,7 +108,7 @@ diff_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.
 
 @(private)
 diff_open_journal :: proc(run: i32, device: u64) -> (fd: i32, reason: st.Reason) {
-	fd = i32(posix.openat(posix.FD(run), "journal", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd = i32(sys_openat(posix.FD(run), "journal", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		if rh_errno()^ == ENOENT {return -1, .Missing}
 		return -1, .Policy
@@ -141,6 +142,7 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 	s.receipt_data, info, reason = session_pair_verified(s.host, device, &s.check, id)
 	if reason != .None {return reason}
 	s.header = info.header
+	s.contract = s.check.contract
 	fingerprint := info.fingerprint
 	// A derived child compares by its verified manifest, which covers its grant.
 	if s.check.value.kind == .Derived {fingerprint = s.check.value.manifest}
@@ -163,7 +165,7 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 		root_path = root, host_name = string(s.host_name[:]), binding_size = BINDING_BYTES, receipt_size = RECEIPT_BYTES,
 		binding_bytes = s.check.binding_bytes, receipt_bytes = s.check.receipt_bytes,
 		has_pin = s.check.has_pin, pin_fd = s.check.pin_fd, pin_bytes = s.check.pin_bytes,
-		manifest = s.check.manifest, value = s.check.value}
+		manifest = s.check.manifest, value = s.check.value, contract = s.check.contract}
 	return diff_staging_clean(s)
 }
 
@@ -171,10 +173,11 @@ diff_side_open :: proc(s: ^Diff_Side, root_fd: i32, device: u64, root: string, i
 @(private)
 diff_staging_clean :: proc(s: ^Diff_Side) -> st.Reason {
 	entry: posix.stat_t
-	if posix.fstatat(posix.FD(s.run), "pending", &entry, {.SYMLINK_NOFOLLOW}) == .OK {return .Stale}
+	if sys_lstatat(posix.FD(s.run), "pending", &entry) == .OK {return .Stale}
 	if rh_errno()^ != ENOENT {return .IO}
 	duplicate := posix.dup(posix.FD(s.host))
 	if duplicate < 0 {return .IO}
+	note_scan(i32(duplicate))
 	dir := posix.fdopendir(duplicate)
 	if dir == nil {
 		posix.close(duplicate)
@@ -200,10 +203,10 @@ diff_staging_clean :: proc(s: ^Diff_Side) -> st.Reason {
 // sealed validation succeeds and the fold reproduces the receipt exactly.
 @(private)
 diff_collect :: proc(s: ^Diff_Side, root_fd: i32) -> (^sd.Projection, st.Reason) {
-	if !sd.fold_init(&s.fold, s.header, s.policy, s.base_used) {return nil, .Bad_Result}
+	if !sd.fold_init_contract(&s.fold, s.header, s.policy, s.contract == .V2, s.base_used) {return nil, .Bad_Result}
 	selected, summary, status := st.committed(root_fd, s.id, session_read_final_check, &s.check, diff_observe, s)
 	if status.reason != .None {return nil, status.reason}
-	if !session_stream_matches(selected, summary, s.header, s.receipt_data) {return nil, .Bad_Result}
+	if !session_stream_matches(selected, summary, s.header, s.receipt_data, s.contract) {return nil, .Bad_Result}
 	projection, ok := sd.fold_finish(&s.fold, summary.terminal, summary.revision)
 	if !ok {return nil, .Bad_Result}
 	s.digest, s.revision = summary.digest, summary.revision
@@ -225,7 +228,7 @@ diff_pins_ok :: proc(s: ^Diff_Side, root_fd: i32, device: u64) -> bool {
 
 @(private)
 diff_lock_open :: proc(root_fd: i32, device: u64) -> (fd: i32, inode: u64, reason: st.Reason) {
-	fd = i32(posix.openat(posix.FD(root_fd), "owner.lock", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd = i32(sys_openat(posix.FD(root_fd), "owner.lock", {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		if rh_errno()^ == ENOENT {return -1, 0, .Missing}
 		return -1, 0, .Policy

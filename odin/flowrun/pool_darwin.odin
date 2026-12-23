@@ -104,6 +104,8 @@ Effect_Pool :: struct {
 	grant_copies: [MAX_CONCURRENCY]Grant,
 	inputs:     [MAX_CONCURRENCY][MAX_JOINED_BYTES]u8,
 	last_token: u64, // last token handed to a begin, never reused
+	// Durable HTTP turn bindings, one per job slot (turns_darwin.odin).
+	binds:      [MAX_CONCURRENCY]Turn_Bind,
 }
 
 // Allocate the stable backing Runner. now_fn/now_ctx optionally supply the
@@ -169,7 +171,7 @@ effect_pool_begin_monitored :: proc(pool: ^Effect_Pool, eff: Effect, grant: ^Gra
 // adapter event stream feeds from the worker thread. A nil sink keeps the
 // adapter's empty event sink.
 effect_pool_begin_evidence :: proc(
-	pool: ^Effect_Pool, eff: Effect, grant: ^Grant, sink: Start_Sink, evidence: Evidence_Sink,
+	pool: ^Effect_Pool, eff: Effect, grant: ^Grant, sink: Start_Sink, evidence: Evidence_Sink, turn_ms: u64 = 0,
 ) -> (^Job, bool) {
 	if pool == nil || pool.rn == nil || !grant_valid(grant) || pool.last_token == max(u64) {
 		return nil, false
@@ -189,6 +191,9 @@ effect_pool_begin_evidence :: proc(
 		// authority an earlier live worker is still reading.
 		pool.grant_copies[k] = grant^
 		job.grant = &pool.grant_copies[k]
+		// A turn job may have used this slot before.
+		job.turn = nil
+		job.bind = nil
 		job.owner = pool.rn
 		job.used = true
 		job.done = 0
@@ -200,6 +205,7 @@ effect_pool_begin_evidence :: proc(
 		job.eff = eff2
 		job_reset_monitor(job, pool.last_token + 1, sink)
 		job.evidence = evidence
+		job.turn_ms = turn_ms
 		if !host_start(&pool.rc, job) {
 			job_retire_monitor(job)
 			job.used = false

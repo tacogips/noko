@@ -3,6 +3,7 @@ package workboard
 import "core:mem"
 import "core:unicode"
 import "core:unicode/utf8"
+import ta "../taskattempt"
 
 // clone_string copies s with allocator a; empty strings allocate nothing.
 @(private)
@@ -60,10 +61,14 @@ state_release :: proc(s: ^State) {
 	context.allocator = s.allocator
 	for &t in s.tasks {delete(t.title)}
 	for &c in s.comments {delete(c.body)}
+	for &e in s.externals {delete(e.target)}
+	delete(s.externals)
 	delete(s.topics)
 	delete(s.tasks)
 	delete(s.comments)
 	delete(s.links)
+	delete(s.attempts)
+	delete(s.deps)
 	handover_release(&s.handover, s.allocator)
 	s^ = {}
 }
@@ -191,49 +196,117 @@ state_digest :: proc(s: ^State) -> u64 {
 		mix(&h, u64(l.from))
 		mix(&h, u64(l.to))
 	}
+	mix(&h, u64(len(s.externals)))
+	for e in s.externals {
+		mix(&h, u64(e.task))
+		mix(&h, u64(e.kind))
+		mixs(&h, e.target)
+	}
+	for d in s.deps {
+		mix(&h, u64(d.task))
+		mix(&h, u64(d.required))
+	}
 	mix(&h, s.handover.bound ? 1 : 0)
+	// An unbound board carries only the transient identity of its directory.
+	if s.handover.bound {
+		mix(&h, s.handover.device)
+		mix(&h, s.handover.inode)
+	}
 	for b in s.handover.nonce {mix(&h, u64(b))}
+	mix(&h, u64(len(s.handover.log)))
 	for e in s.handover.log {
 		for b in e.id {mix(&h, u64(b))}
+		mix(&h, e.at)
+	}
+	mix(&h, u64(len(s.handover.sessions)))
+	for e in s.handover.sessions {
+		for b in e.id {mix(&h, u64(b))}
+		mix(&h, e.at)
+	}
+	mix(&h, u64(len(s.attempts)))
+	if len(s.attempts) > 0 {
+		w := ta.Wire{writing = true, out = make([dynamic]u8, 0, 8192, context.temp_allocator)}
+		defer delete(w.out)
+		for &rec in s.attempts {
+			clear(&w.out)
+			copy_of := rec
+			ta.wire_record(&w, &copy_of)
+			mixs(&h, string(w.out[:]))
+		}
 	}
 	return h
 }
 
-// Deep copy used by the in-memory transaction check and by fault tests.
+// Deep copy used by the in-memory transaction check and by fault tests. Every
+// reservation is checked before the appends that rely on it.
 state_clone :: proc(s: ^State, allocator := context.allocator) -> (out: State, ok: bool) {
 	out = state_init(allocator)
 	out.version, out.next_task, out.next_comment, out.next_link = s.version, s.next_task, s.next_comment, s.next_link
 	context.allocator = allocator
-	failed := false
-	if _, err := append(&out.topics, ..s.topics[:]); err != .None {failed = true}
-	if !failed {
-		reserve(&out.tasks, len(s.tasks))
-		reserve(&out.comments, len(s.comments))
-		reserve(&out.links, len(s.links))
-	}
-	if !failed {
-		for t in s.tasks {
-			c := t
-			title, err := clone_string(t.title, allocator)
-			if err != .None {failed = true;break}
-			c.title = title
-			append(&out.tasks, c)
-		}
-	}
-	if !failed {
-		for cm in s.comments {
-			c := cm
-			body, err := clone_string(cm.body, allocator)
-			if err != .None {failed = true;break}
-			c.body = body
-			append(&out.comments, c)
-		}
-	}
-	if !failed {append(&out.links, ..s.links[:])}
-	if !failed {failed = !handover_clone(&s.handover, &out.handover, allocator)}
-	if failed || len(out.tasks) != len(s.tasks) || len(out.comments) != len(s.comments) {
+	if !clone_rows(s, &out, allocator) || !clone_history(&s.handover, &out.handover, allocator) {
 		state_release(&out)
 		return {}, false
 	}
 	return out, true
+}
+
+// Partial results stay in out, so one state_release frees them.
+@(private)
+clone_rows :: proc(s, out: ^State, allocator: mem.Allocator) -> bool {
+	if reserve(&out.topics, len(s.topics)) != .None || reserve(&out.tasks, len(s.tasks)) != .None ||
+	   reserve(&out.comments, len(s.comments)) != .None || reserve(&out.links, len(s.links)) != .None ||
+	   reserve(&out.externals, len(s.externals)) != .None || reserve(&out.attempts, len(s.attempts)) != .None ||
+	   reserve(&out.deps, len(s.deps)) != .None {
+		return false
+	}
+	append(&out.topics, ..s.topics[:])
+	append(&out.links, ..s.links[:])
+	append(&out.deps, ..s.deps[:])
+	append(&out.attempts, ..s.attempts[:])
+	for t in s.tasks {
+		c := t
+		title, err := clone_string(t.title, allocator)
+		if err != .None {return false}
+		c.title = title
+		append(&out.tasks, c)
+	}
+	for cm in s.comments {
+		c := cm
+		body, err := clone_string(cm.body, allocator)
+		if err != .None {return false}
+		c.body = body
+		append(&out.comments, c)
+	}
+	for ex in s.externals {
+		c := ex
+		target, err := clone_string(ex.target, allocator)
+		if err != .None {return false}
+		c.target = target
+		append(&out.externals, c)
+	}
+	return true
+}
+
+// The signed histories and the derived table, rebuilt through the entry
+// constructors.
+@(private)
+clone_history :: proc(src, dst: ^Handover, allocator: mem.Allocator) -> bool {
+	dst.bound, dst.nonce, dst.device, dst.inode = src.bound, src.nonce, src.device, src.inode
+	dst.next_attempt, dst.last_at = src.next_attempt, src.last_at
+	if reserve(&dst.log, len(src.log)) != .None || reserve(&dst.tasks, len(src.tasks)) != .None ||
+	   reserve(&dst.sessions, len(src.sessions)) != .None {
+		return false
+	}
+	append(&dst.tasks, ..src.tasks[:])
+	for e in src.log {
+		c, ok := entry_make(e.req, e.sig, allocator, e.at)
+		if !ok {return false}
+		append(&dst.log, c)
+	}
+	for e in src.sessions {
+		c, ok := session_entry_make(e.intent, e.sig, e.at, allocator)
+		if !ok {return false}
+		append(&dst.sessions, c)
+	}
+	return true
 }

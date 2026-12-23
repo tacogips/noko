@@ -361,5 +361,8 @@ real_host :: proc() -> Host {
 process_main :: proc(tail: []string) -> int {
 	ignore := Sigaction{handler = SIG_IGN}
 	_ = c_sigaction(SIGPIPE, &ignore, nil)
+	if len(tail) > 0 && inspect_verb_of(tail[0]) != .None {
+		return execute_inspect(tail, real_inspect_host(), context.allocator)
+	}
 	return execute(tail, real_host(), context.allocator)
 }

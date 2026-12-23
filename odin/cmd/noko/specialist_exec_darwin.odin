@@ -1,0 +1,675 @@
+package main
+
+// Host of `noko specialist execute` and `noko specialist serve`: catalog
+// re-admission, explicit launch grants, supervised flowrun execution and one
+// bounded serve pass. See docs/migration/noko-legacy-specialist-compatibility.md.
+
+import flowrun "../../flowrun"
+import sc "../../specialistcatalog"
+import cli "../../specialistcli"
+import host "../../specialisthost"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+@(private = "file")
+LEASE_NAME :: "noko-specialist"
+@(private = "file")
+LEASE_TTL_SECONDS :: 5
+@(private = "file")
+LEASE_RENEW_MS :: 1000
+@(private = "file")
+SERVE_LIMIT_MAX :: 200
+@(private = "file")
+DEFAULT_MOCK_NAME :: "mock"
+@(private = "file")
+SERVE_MODE :: "durable_supervised_lanes"
+@(private = "file")
+REQUIRES_WORKFLOW :: "specialist request requires workflow"
+@(private = "file")
+CANCELLED_REASON :: "task cancelled"
+@(private = "file")
+MATRIX_FIELDS_REASON :: "Matrix transport requires accountId, localUserId, and roomId"
+
+@(private = "file")
+Spec_Context :: struct {
+	command:       ^cli.Command,
+	cwd, job_root: string,
+}
+
+// A compiled, admitted workflow and the grant that may run it.
+@(private = "file")
+Spec_Prepared :: struct {
+	plan:      ^flowrun.Plan,
+	grant:     flowrun.Grant,
+	has_grant: bool,
+}
+
+@(private = "file")
+Spec_Lease :: struct {
+	store:      ^host.Store,
+	holder:     string,
+	generation: i64,
+	renewed_ms: u64,
+}
+
+@(private = "file")
+spec_lease_renew :: proc(lease: ^Spec_Lease) -> bool {
+	now := flowrun.darwin_now_ms(nil)
+	if now - lease.renewed_ms < LEASE_RENEW_MS {return true}
+	lease.renewed_ms = now
+	return host.renew_lease(lease.store, LEASE_NAME, lease.holder, lease.generation, LEASE_TTL_SECONDS) == .Ok
+}
+
+// Coordinator state of one run. Workers touch only their own record.
+@(private = "file")
+Spec_Runner :: struct {
+	store:      ^host.Store,
+	lease:      ^Spec_Lease,
+	task_id:    string,
+	grant:      ^flowrun.Grant,
+	allocator:  mem.Allocator,
+	records:    [flowrun.MAX_CONCURRENCY]flowrun.Agent_Rec,
+	polled_ms:  u64,
+	stopped:    bool,
+	store_lost: bool,
+}
+
+@(private = "file")
+spec_start :: proc(ctx: rawptr, job: ^flowrun.Job) -> bool {
+	runner := (^Spec_Runner)(ctx)
+	for &record in runner.records {
+		if record.handle != nil {continue}
+		record = flowrun.Agent_Rec{job = job, effect = job.eff, grant = runner.grant, a = runner.allocator}
+		return flowrun.start_agent_worker(&record)
+	}
+	return false
+}
+
+@(private = "file")
+spec_join :: proc(ctx: rawptr, job: ^flowrun.Job) {
+	runner := (^Spec_Runner)(ctx)
+	for &record in runner.records {
+		if record.job == job {flowrun.join_agent_worker(&record)}
+	}
+}
+
+// Every store call stays on the coordinator thread.
+@(private = "file")
+spec_cancelled :: proc(ctx: rawptr) -> bool {
+	runner := (^Spec_Runner)(ctx)
+	if runner.stopped {return true}
+	if flowrun.darwin_cancelled(nil) {
+		runner.stopped = true
+		return true
+	}
+	now := flowrun.darwin_now_ms(nil)
+	if runner.polled_ms != 0 && now - runner.polled_ms < flowrun.POLL_MS {return false}
+	runner.polled_ms = now
+	requested, status := host.is_cancel_requested(runner.store, runner.task_id)
+	if status != .Ok {runner.store_lost = true}
+	if runner.lease != nil && !spec_lease_renew(runner.lease) {runner.store_lost = true}
+	runner.stopped = requested || runner.store_lost
+	return runner.stopped
+}
+
+@(private = "file")
+spec_directory :: proc(path: string) -> bool {
+	st: posix.stat_t
+	return posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK && posix.S_ISDIR(st.st_mode)
+}
+
+@(private = "file")
+spec_real_path :: proc(path: string) -> (string, bool) {
+	resolved: [posix.PATH_MAX]u8
+	if posix.realpath(strings.clone_to_cstring(path, context.temp_allocator), raw_data(resolved[:])) == nil {return "", false}
+	return strings.clone(string(cstring(raw_data(resolved[:]))), context.temp_allocator), true
+}
+
+@(private = "file")
+spec_joined :: proc(base, path: string) -> string {
+	if len(path) > 0 && path[0] == '/' {return path}
+	return strings.concatenate({base, "/", path}, context.temp_allocator)
+}
+
+// Grant paths are real, caller owned, private and apart from every work tree.
+@(private = "file")
+spec_private_path :: proc(path: string, directory: bool, apart: []string) -> bool {
+	real, resolved := spec_real_path(path)
+	if !resolved || real != path {return false}
+	st: posix.stat_t
+	if posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) != .OK || st.st_uid != posix.geteuid() {return false}
+	mode := transmute(u16)st.st_mode
+	if directory {
+		if !posix.S_ISDIR(st.st_mode) || mode & 0o777 != 0o700 {return false}
+	} else if !posix.S_ISREG(st.st_mode) || mode & 0o022 != 0 {
+		return false
+	}
+	for tree in apart {
+		if !job_roots_apart(path, tree) {return false}
+	}
+	return true
+}
+
+// The grant comes from the command line alone.
+@(private = "file")
+spec_grant :: proc(ctx: ^Spec_Context) -> (grant: flowrun.Grant, ok: bool) {
+	values := ctx.command.values
+	grant.working_dir = ctx.cwd
+	switch ctx.command.route {
+	case .None:
+		return {}, false
+	case .Claude:
+		grant.executable, grant.home, grant.model = values[.Claude], values[.Home], values[.Model]
+		return grant, true
+	case .Codex:
+		grant.route, grant.executable, grant.home = .Codex, values[.Codex], values[.Home]
+		grant.model, grant.effort_medium = values[.Model], true
+	case .Antigravity:
+		grant.route, grant.executable, grant.home = .Antigravity, values[.Antigravity], values[.Scratch_Root]
+		grant.model = values[.Model]
+		if !strings.has_suffix(grant.executable, "/agy") {return {}, false}
+	case .Protocol:
+		route, known := flowrun.parse_grant_profile(values[.Protocol])
+		if !known || values[.Grant_Launcher] != values[.Protocol] || values[.Model] != values[.Grant_Model] {return {}, false}
+		grant.route, grant.executable, grant.home = route, values[.Executable], values[.Scratch_Root]
+		grant.standalone.model = values[.Model]
+	}
+	grant.child_per_dispatch = true
+	grant.standalone.active, grant.standalone.node_id = true, values[.Node]
+	return grant, true
+}
+
+// An absent or empty payload takes the fallback workflow.
+@(private = "file")
+spec_payload_workflow :: proc(payload, fallback: string) -> (workflow: string, reason: string) {
+	if payload == "null" || payload == "{}" {
+		return fallback, "" if fallback != "" else REQUIRES_WORKFLOW
+	}
+	if variables, found := cli.json_member(payload, "variables"); found && !strings.has_prefix(variables, "{") {
+		return "", "variables must be an object"
+	}
+	value, found := cli.json_member(payload, "workflow")
+	if !found {return "", REQUIRES_WORKFLOW}
+	text, is_text := cli.json_text(value)
+	if !is_text || text == "" {return "", REQUIRES_WORKFLOW}
+	return text, ""
+}
+
+// Everything a launch needs is checked here, before the first write. The
+// caller releases the plan.
+@(private = "file")
+spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: string) -> (out: Spec_Prepared, reason: string) {
+	config_root, store_root, workflow: string
+	if start.has_binding {
+		config_root, store_root, workflow = start.binding.config_root, start.binding.store_root, start.binding.workflow
+		// The binding wins over the payload, but variables must still be an object.
+		if variables, found := cli.json_member(start.payload, "variables"); found && !strings.has_prefix(variables, "{") {
+			return {}, "variables must be an object"
+		}
+	} else {
+		workflow, reason = spec_payload_workflow(start.payload, fallback)
+		if reason != "" {return {}, reason}
+		catalog_value := ctx.command.values[.Catalog_Root] if .Catalog_Root in ctx.command.present else "state"
+		store_ok, config_ok: bool
+		store_root, store_ok = sc.resolve_path(ctx.cwd, catalog_value, context.temp_allocator)
+		config_root, config_ok = sc.resolve_path(ctx.cwd, ".noko/config", context.temp_allocator)
+		if !store_ok || !config_ok {return {}, "unsafe catalog path"}
+	}
+	if !job_roots_apart(ctx.job_root, store_root) || !job_roots_apart(ctx.job_root, config_root) {
+		return {}, "state root overlaps the workflow catalog"
+	}
+	admitted, ok := job_admit_workflow(config_root, store_root, workflow, &out.plan)
+	if !ok {return {}, "workflow selection failed"}
+	bound := start.binding
+	if start.has_binding && (admitted.authority != bound.authority || admitted.revision != bound.revision || admitted.instance != bound.instance) {
+		flowrun.plan_release(&out.plan)
+		return {}, "workflow selection failed"
+	}
+	reason = spec_authorize(ctx, &out, config_root, store_root)
+	if reason != "" {flowrun.plan_release(&out.plan)}
+	return out, reason
+}
+
+@(private = "file")
+spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, store_root: string) -> string {
+	if ctx.command.route == .None {
+		return "" if out.plan.agents == 0 else "specialist workflow requires --authorize-launch"
+	}
+	grant, built := spec_grant(ctx)
+	if !built {return "launch grant refused"}
+	apart := [4]string{ctx.cwd, config_root, store_root, ctx.job_root}
+	if !spec_private_path(grant.executable, false, apart[:]) || !spec_private_path(grant.home, true, apart[:]) {
+		return "unsafe launch grant path"
+	}
+	if !flowrun.grant_valid(&grant) {return "launch grant refused"}
+	if grant.standalone.active && out.plan.agents > 0 {
+		nodes := make([dynamic]string, context.temp_allocator)
+		for step in 0 ..< out.plan.n_steps {
+			if flowrun.plan_node_kind(out.plan, u32(step)) == .Agent {append(&nodes, flowrun.plan_node_id(out.plan, u32(step)))}
+		}
+		if !flowrun.standalone_admit(&grant, nodes[:]) {return "launch grant refused"}
+	}
+	out.grant, out.has_grant = grant, true
+	return ""
+}
+
+// Starts, supervises and settles one preflighted dispatch. Signal handlers are
+// armed by the caller.
+@(private = "file")
+spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string, prepared: ^Spec_Prepared) -> (task_id: string, reason: string) {
+	lock, held := host.hold_run(ctx.job_root, dispatch_id)
+	if !held {return "", "dispatch is already running"}
+	defer host.release_run(&lock)
+	started, status := host.start_dispatch(store, dispatch_id)
+	if status != .Ok {return "", job_status_text(status)}
+	task_id = started.task_id
+
+	runner := Spec_Runner {
+		store     = store,
+		lease     = lease,
+		task_id   = task_id,
+		allocator = context.allocator,
+	}
+	if prepared.has_grant {runner.grant = &prepared.grant}
+	deadline_ms := u64(flowrun.DEFAULT_DEADLINE_MS)
+	if .Deadline_Ms in ctx.command.present {
+		parsed, _ := cli.parse_i64(ctx.command.values[.Deadline_Ms])
+		deadline_ms = u64(parsed)
+	}
+	config := flowrun.Run_Config {
+		run_id      = u64(time.to_unix_nanoseconds(time.now())),
+		max_steps   = flowrun.MAX_BUDGET,
+		deadline_ms = deadline_ms,
+		grant       = runner.grant,
+	}
+	callbacks := flowrun.Host {
+		ctx       = &runner,
+		start     = spec_start,
+		join      = spec_join,
+		wait      = flowrun.darwin_wait,
+		now_ms    = flowrun.darwin_now_ms,
+		cancelled = spec_cancelled,
+	}
+	// run joins every worker, so each child is reaped before the store settles.
+	result := flowrun.run(prepared.plan, config, callbacks, context.allocator)
+	defer flowrun.run_result_release(&result)
+
+	requested, read := host.is_cancel_requested(store, task_id)
+	succeeded := result.code == .None && !runner.store_lost && read == .Ok
+	if !requested {
+		status = host.finish_dispatch(store, dispatch_id, task_id, started.running_version, succeeded)
+		if status != .Ok {
+			// A cancel may commit between the last read and the finish.
+			requested, read = host.is_cancel_requested(store, task_id)
+			if !requested {return task_id, job_status_text(status)}
+		}
+	}
+	if requested {
+		if fenced := host.fence_cancelled_dispatch(store, dispatch_id, task_id); fenced != .Ok {
+			return task_id, job_status_text(fenced)
+		}
+		return task_id, CANCELLED_REASON
+	}
+	if !succeeded {
+		return task_id, fmt.tprintf("specialist workflow did not complete: %s", flowrun.code_text(result.code))
+	}
+	return task_id, ""
+}
+
+specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
+	ctx := Spec_Context{command, cwd, job_root}
+	if !spec_directory(cwd) {return job_error("working directory does not exist")}
+	prepared: Spec_Prepared
+	defer flowrun.plan_release(&prepared.plan)
+	{
+		// Refusals are decided over a read only store, so they write nothing.
+		reader, status := host.open_store(job_root, .Read, catalog_directory)
+		if status != .Ok {return job_error(job_status_text(status))}
+		defer host.close_store(&reader)
+		preview, read := host.dispatch_preview(&reader, command.id)
+		if read != .Ok {return job_error(job_status_text(read))}
+		reason: string
+		prepared, reason = spec_prepare(&ctx, &preview, "")
+		if reason != "" {return job_error(reason)}
+	}
+	store, status := host.open_store(job_root, .Write, catalog_directory)
+	if status != .Ok {return job_error(job_status_text(status))}
+	defer host.close_store(&store)
+	if !flowrun.darwin_arm(nil) {return job_error("cannot install signal handlers")}
+	defer flowrun.darwin_disarm(nil)
+	task_id, reason := spec_run(&ctx, &store, nil, command.id, &prepared)
+	if reason != "" {return job_error(reason)}
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"dispatchId":`)
+	cli.write_string(&b, command.id)
+	strings.write_string(&b, `,"state":"completed","taskId":`)
+	cli.write_string(&b, task_id)
+	strings.write_string(&b, `,"workingDir":`)
+	cli.write_string(&b, cwd)
+	strings.write_string(&b, "}\n")
+	return job_reply(strings.to_string(b))
+}
+
+// http only, a numeric loopback address and an explicit port.
+@(private = "file")
+spec_loopback_url :: proc(url: string) -> bool {
+	if !strings.has_prefix(url, "http://") || strings.contains_any(url, "?#@ \t\r\n") {return false}
+	authority := url[len("http://"):]
+	if slash := strings.index_byte(authority, '/'); slash >= 0 {authority = authority[:slash]}
+	port: string
+	for prefix in ([2]string{"127.0.0.1:", "[::1]:"}) {
+		if strings.has_prefix(authority, prefix) {port = authority[len(prefix):]}
+	}
+	if len(port) == 0 || len(port) > 5 {return false}
+	value := 0
+	for i in 0 ..< len(port) {
+		if port[i] < '0' || port[i] > '9' {return false}
+		value = value * 10 + int(port[i] - '0')
+	}
+	return value >= 1 && value <= 65535
+}
+
+@(private = "file")
+spec_member_text :: proc(object, key: string) -> (string, bool) {
+	value, found := cli.json_member(object, key)
+	if !found {return "", false}
+	return cli.json_text(value)
+}
+
+@(private = "file")
+spec_document :: proc(path: string) -> (string, bool) {
+	text, read := job_read_config(path)
+	if !read {return "", false}
+	b := strings.builder_make(context.temp_allocator)
+	if !cli.canonical(text, &b) {return "", false}
+	document := strings.to_string(b)
+	return document, strings.has_prefix(document, "{")
+}
+
+// No reason ever quotes a value, so the fixture token cannot leak.
+@(private = "file")
+spec_transport_reason :: proc(path: string) -> string {
+	document, ok := spec_document(path)
+	if !ok {return "cannot read transport config"}
+	if wrike, found := cli.json_member(document, "wrike"); found && wrike != "null" {
+		return "Wrike transport is not supported"
+	}
+	matrix_section, found := cli.json_member(document, "matrix")
+	if !found || !strings.has_prefix(matrix_section, "{") {return MATRIX_FIELDS_REASON}
+	homeserver, has_homeserver := spec_member_text(matrix_section, "homeserver")
+	if !has_homeserver || !spec_loopback_url(homeserver) {
+		return "Matrix transport requires a numeric loopback http homeserver"
+	}
+	for key in ([3]string{"accountId", "localUserId", "roomId"}) {
+		value, has_value := spec_member_text(matrix_section, key)
+		if !has_value || strings.trim_space(value) == "" {return MATRIX_FIELDS_REASON}
+	}
+	if environment, present := cli.json_member(matrix_section, "accessTokenEnvironment"); present && environment != "null" {
+		return "Matrix accessTokenEnvironment is refused"
+	}
+	token, has_token := spec_member_text(matrix_section, "fixtureAccessToken")
+	if !has_token || token == "" {return "Matrix transport requires fixtureAccessToken"}
+	return ""
+}
+
+@(private = "file")
+Spec_Event :: struct {
+	id, task_id, principal, payload, cursor: string,
+}
+
+@(private = "file")
+Spec_Scenario :: struct {
+	events:     [dynamic]Spec_Event,
+	cursor_key: string,
+	cursor:     string,
+	has_cursor: bool,
+	stored:     bool, // the cursor came from the store
+	first:      int,
+	count:      int,
+	limit:      int,
+}
+
+@(private = "file")
+spec_optional_text :: proc(object, key, fallback: string) -> (string, bool) {
+	value, found := cli.json_member(object, key)
+	if !found {return fallback, true}
+	return cli.json_text(value)
+}
+
+@(private = "file")
+spec_scenario_events :: proc(document: string, out: ^Spec_Scenario) -> bool {
+	list := cli.json_member(document, "events") or_return
+	items := cli.json_elements(list) or_return
+	out.events = make([dynamic]Spec_Event, context.temp_allocator)
+	for item in items {
+		event: Spec_Event
+		event.id = spec_member_text(item, "id") or_return
+		event.task_id = spec_member_text(item, "taskId") or_return
+		event.cursor = spec_member_text(item, "cursor") or_return
+		event.principal = spec_optional_text(item, "principal", DEFAULT_MOCK_NAME) or_return
+		payload, has_payload := cli.json_member(item, "payload")
+		event.payload = payload if has_payload else "null"
+		if event.id == "" || event.task_id == "" || event.cursor == "" {return false}
+		append(&out.events, event)
+	}
+	return true
+}
+
+// Reads the scenario, picks the slice after the cursor and preflights all of
+// it. Nothing is written.
+@(private = "file")
+spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
+	command := ctx.command
+	out.limit = max(int)
+	if .Limit in command.present {
+		limit, numeric := cli.parse_i64(command.values[.Limit])
+		if !numeric || limit < 1 || limit > SERVE_LIMIT_MAX {return "invalid --limit"}
+		out.limit = int(limit)
+	}
+	path, resolved := spec_real_path(spec_joined(ctx.cwd, command.values[.Mock_Scenario]))
+	if !resolved {return "cannot read mock scenario"}
+	document, ok := spec_document(path)
+	if !ok {return "cannot read mock scenario"}
+	provider, has_provider := spec_optional_text(document, "provider", DEFAULT_MOCK_NAME)
+	if !has_provider || !spec_scenario_events(document, out) {return "invalid mock scenario"}
+	out.cursor_key = host.deterministic_id({provider, path})
+	if .Cursor in command.present {
+		out.cursor, out.has_cursor = command.values[.Cursor], true
+	} else {
+		reader, status := host.open_store(ctx.job_root, .Read, catalog_directory)
+		if status != .Absent {
+			if status != .Ok {return job_status_text(status)}
+			defer host.close_store(&reader)
+			read: host.Status
+			out.cursor, out.has_cursor, read = host.get_cursor(&reader, out.cursor_key)
+			if read != .Ok {return job_status_text(read)}
+			out.stored = out.has_cursor
+		}
+	}
+	if out.has_cursor {
+		found := false
+		for event, index in out.events {
+			if event.cursor == out.cursor {
+				out.first, found = index + 1, true
+				break
+			}
+		}
+		if !found {return "cursor not found in mock scenario"}
+	}
+	out.count = min(out.limit, len(out.events) - out.first)
+	for event in out.events[out.first:][:out.count] {
+		start := host.Dispatch_Start{task_id = event.task_id, payload = event.payload}
+		prepared, reason := spec_prepare(ctx, &start, command.values[.Mock_Workflow])
+		if reason != "" {return reason}
+		flowrun.plan_release(&prepared.plan)
+	}
+	return ""
+}
+
+// Queued work of an existing store, preflighted before the pass writes.
+@(private = "file")
+Spec_Work :: struct {
+	dispatch_id: string,
+	prepared:    Spec_Prepared,
+}
+
+@(private = "file")
+spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work) -> string {
+	reader, status := host.open_store(ctx.job_root, .Read, catalog_directory)
+	if status == .Absent {return ""}
+	if status != .Ok {return job_status_text(status)}
+	defer host.close_store(&reader)
+	ids, listed := host.list_dispatchable(&reader)
+	if listed != .Ok {return job_status_text(listed)}
+	for id in ids {
+		preview, read := host.dispatch_preview(&reader, id)
+		if read != .Ok {return job_status_text(read)}
+		prepared, reason := spec_prepare(ctx, &preview, "")
+		if reason != "" {return reason}
+		append(work, Spec_Work{id, prepared})
+	}
+	return ""
+}
+
+@(private = "file")
+Spec_Report :: struct {
+	accepted, executed, delivered: [dynamic]string,
+}
+
+@(private = "file")
+spec_mock_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, scenario: ^Spec_Scenario, report: ^Spec_Report) -> string {
+	if scenario.stored {
+		cursor, found, read := host.get_cursor(store, scenario.cursor_key)
+		if read != .Ok {return job_status_text(read)}
+		if !found || cursor != scenario.cursor {return "mock cursor moved during preflight"}
+	}
+	for event in scenario.events[scenario.first:][:scenario.count] {
+		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
+		created, status := host.ingest_mock_event(store, event.task_id, event.principal, event.id, event.payload, scenario.cursor_key, event.cursor)
+		if status != .Ok {return job_status_text(status)}
+		if created {append(&report.accepted, event.id)}
+		scenario.cursor, scenario.has_cursor = event.cursor, true
+	}
+	// Only events at or before the durable cursor belong to this pass.
+	for event in scenario.events {
+		if len(report.executed) >= scenario.limit || flowrun.darwin_cancelled(nil) {break}
+		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
+		dispatch_id, eligible, status := host.select_mock_dispatchable(store, event.task_id, event.principal, event.id)
+		if status != .Ok {return job_status_text(status)}
+		if dispatch_id != "" {
+			if eligible {
+				preview, read := host.dispatch_preview(store, dispatch_id)
+				if read != .Ok {return job_status_text(read)}
+				prepared, reason := spec_prepare(ctx, &preview, ctx.command.values[.Mock_Workflow])
+				if reason != "" {return reason}
+				_, reason = spec_run(ctx, store, lease, dispatch_id, &prepared)
+				flowrun.plan_release(&prepared.plan)
+				if reason != "" {return reason}
+				append(&report.executed, dispatch_id)
+			}
+			delivered, sent := host.deliver_mock_outbox(store, event.task_id)
+			if sent != .Ok {return job_status_text(sent)}
+			append(&report.delivered, ..delivered[:])
+		}
+		if scenario.has_cursor && event.cursor == scenario.cursor {break}
+	}
+	return ""
+}
+
+@(private = "file")
+spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: []Spec_Work, report: ^Spec_Report) -> string {
+	for &item in work {
+		if flowrun.darwin_cancelled(nil) {break}
+		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
+		_, reason := spec_run(ctx, store, lease, item.dispatch_id, &item.prepared)
+		if reason != "" {return reason}
+		append(&report.executed, item.dispatch_id)
+	}
+	return ""
+}
+
+@(private = "file")
+spec_write_list :: proc(b: ^strings.Builder, items: []string) {
+	strings.write_byte(b, '[')
+	for item, index in items {
+		if index > 0 {strings.write_byte(b, ',')}
+		cli.write_string(b, item)
+	}
+	strings.write_byte(b, ']')
+}
+
+specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
+	ctx := Spec_Context{command, cwd, job_root}
+	mock := .Mock_Scenario in command.present
+	if .Once not_in command.present {
+		return job_error("mock transport requires --once" if mock else "serve requires --once")
+	}
+	if !spec_directory(cwd) {return job_error("working directory does not exist")}
+	if .Transport_Config in command.present {
+		reason := spec_transport_reason(spec_joined(cwd, command.values[.Transport_Config]))
+		if reason != "" {return job_error(reason)}
+		// The mock transport replaces a validated Matrix section. Nothing else does.
+		if !mock {return job_error("Matrix loopback delivery is not ported")}
+	}
+	if .Variables in command.present {
+		variables := strings.builder_make(context.temp_allocator)
+		if !cli.canonical(command.values[.Variables], &variables) || !strings.has_prefix(strings.to_string(variables), "{") {
+			return job_error("invalid variables JSON")
+		}
+	}
+	if .Specialist_Config in command.present {
+		if _, read := job_read_config(spec_joined(cwd, command.values[.Specialist_Config])); !read {
+			return job_error("cannot read specialist config")
+		}
+	}
+
+	scenario: Spec_Scenario
+	work := make([dynamic]Spec_Work, context.temp_allocator)
+	defer for &item in work {
+		flowrun.plan_release(&item.prepared.plan)
+	}
+	preflight := spec_scenario(&ctx, &scenario) if mock else spec_queued_work(&ctx, &work)
+	if preflight != "" {return job_error(preflight)}
+
+	store, status := host.open_store(job_root, .Create, catalog_directory)
+	if status != .Ok {return job_error(job_status_text(status))}
+	defer host.close_store(&store)
+	holder := fmt.tprintf("%d-%d", posix.getpid(), time.to_unix_nanoseconds(time.now()))
+	acquired, leased := host.acquire_lease(&store, LEASE_NAME, holder, LEASE_TTL_SECONDS)
+	if leased != .Ok {return job_error(job_status_text(leased))}
+	lease := Spec_Lease{&store, holder, acquired.generation, flowrun.darwin_now_ms(nil)}
+
+	report := Spec_Report {
+		accepted  = make([dynamic]string, context.temp_allocator),
+		executed  = make([dynamic]string, context.temp_allocator),
+		delivered = make([dynamic]string, context.temp_allocator),
+	}
+	reason := ""
+	if _, recovered := host.recover_orphans(&store, job_root); recovered != .Ok {
+		reason = job_status_text(recovered)
+	} else if !flowrun.darwin_arm(nil) {
+		reason = "cannot install signal handlers"
+	} else {
+		reason = spec_mock_pass(&ctx, &store, &lease, &scenario, &report) if mock else spec_queued_pass(&ctx, &store, &lease, work[:], &report)
+		if reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
+		flowrun.darwin_disarm(nil)
+	}
+	released := host.release_lease(&store, LEASE_NAME, holder, lease.generation)
+	if reason != "" {return job_error(reason)}
+	if released != .Ok {return job_error(job_status_text(released))}
+
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"acceptedInbound":`)
+	spec_write_list(&b, report.accepted[:])
+	strings.write_string(&b, `,"continuations":[],"deliveries":`)
+	spec_write_list(&b, report.delivered[:])
+	strings.write_string(&b, `,"executed":`)
+	spec_write_list(&b, report.executed[:])
+	strings.write_string(&b, `,"mode":`)
+	cli.write_string(&b, SERVE_MODE)
+	strings.write_string(&b, "}\n")
+	return job_reply(strings.to_string(b))
+}

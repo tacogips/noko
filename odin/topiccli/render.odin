@@ -11,9 +11,11 @@ Out :: struct {
 	over: bool,
 }
 
-// Largest rendering: 32 views, each with a title that escapes to six bytes
-// per control byte, plus fixed fields. Sized with headroom.
-OUT_CAP :: 96 * 1024
+// Largest rendering: every view with a title that escapes to six bytes per
+// control byte, three full lists (quotes and comma per entry) and fixed fields.
+VIEW_FIXED_MAX :: 512
+VIEW_MAX :: VIEW_FIXED_MAX + 6 * tp.MAX_TITLE + 6 * tp.MAX_ROOT + 3 * tp.MAX_ENTRIES * (tp.MAX_ENTRY + 3)
+OUT_CAP :: 64 + tp.MAX_TOPICS * VIEW_MAX
 
 out_bytes :: proc(o: ^Out) -> []u8 {
 	return o.data[:o.n]
@@ -89,6 +91,110 @@ KIND_NAMES := [tp.Event_Kind]string {
 	.Settled   = "settled",
 	.Archived  = "archived",
 	.Admitted  = "admitted",
+	.Policy_Set = "policy_set",
+}
+
+// Entries are restricted to bytes that never need escaping.
+@(private)
+out_list :: proc(o: ^Out, l: ^$L) {
+	out_str(o, "[")
+	for i in 0 ..< int(l.n) {
+		if i > 0 {out_str(o, ",")}
+		out_str(o, `"`)
+		out_str(o, tp.entry_string(&l.items[i]))
+		out_str(o, `"`)
+	}
+	out_str(o, "]")
+}
+
+@(private)
+out_nodes :: proc(o: ^Out, p: ^tp.Policy) {
+	if p.restrict_nodes {out_list(o, &p.nodes)} else {out_str(o, "null")}
+}
+
+MODE_NAMES := [tp.Sync_Mode]string {
+	.None                = "",
+	.Git_Bundle_Delta    = "GitBundleDelta",
+	.Pre_Synced_Checkout = "PreSyncedCheckout",
+}
+
+// The historical serialized form of a topic kind. A legacy local row is null.
+@(private)
+out_kind :: proc(o: ^Out, r: ^tp.Repository) {
+	switch r.kind {
+	case .Local: out_str(o, "null")
+	case .General: out_str(o, `"General"`)
+	case .Project:
+		out_str(o, `{"Project":{"root_path":`)
+		if r.root.n == 0 {
+			out_str(o, "null")
+		} else {
+			out_quoted(o, tp.root_string(&r.root))
+		}
+		out_str(o, "}}")
+	case .Git_Repo:
+		out_str(o, `{"GitRepo":{"root_path":`)
+		out_quoted(o, tp.root_string(&r.root))
+		out_str(o, `,"default_remote":null,"sync_mode":"`)
+		out_str(o, MODE_NAMES[r.mode])
+		out_str(o, `"}}`)
+	}
+}
+
+@(private)
+out_quoted :: proc(o: ^Out, s: string) {
+	out_str(o, `"`)
+	out_escaped(o, s)
+	out_str(o, `"`)
+}
+
+// The three delegation settings, shared by every JSON form.
+@(private)
+out_settings_json :: proc(o: ^Out, p: ^tp.Policy) {
+	out_str(o, `,"delegatable_tags":`)
+	out_list(o, &p.tags)
+	out_str(o, `,"allow_delegate_nodes":`)
+	out_nodes(o, p)
+	out_str(o, `,"preferred_workflows":`)
+	out_list(o, &p.workflows)
+}
+
+@(private)
+render_local_view :: proc(o: ^Out, v: ^tp.View) {
+	out_str(o, `{"id":`)
+	out_quoted(o, wb.topic_string(&v.id))
+	out_str(o, `,"kind":`)
+	out_kind(o, &v.repository)
+	out_settings_json(o, &v.policy)
+	out_str(o, "}")
+}
+
+@(private)
+render_local_created :: proc(o: ^Out, v: ^tp.View) {
+	out_str(o, wb.topic_string(&v.id))
+	out_str(o, "\n")
+}
+
+@(private)
+render_local_show :: proc(o: ^Out, v: ^tp.View) {
+	render_local_view(o, v)
+	out_str(o, "\n")
+}
+
+@(private)
+render_local_list :: proc(o: ^Out, views: ^[tp.MAX_TOPICS]tp.View, n: int, json: bool) {
+	if json {
+		out_str(o, `{"topics":[`)
+		for i in 0 ..< n {
+			if i > 0 {out_str(o, ",")}
+			render_local_view(o, &views[i])
+		}
+		out_str(o, "]}\n")
+		return
+	}
+	for i in 0 ..< n {
+		render_local_created(o, &views[i])
+	}
 }
 
 @(private)
@@ -109,6 +215,12 @@ render_view_json :: proc(o: ^Out, bot: tp.MainBot_ID, v: ^tp.View) {
 	out_u64(o, u64(v.revision))
 	out_str(o, `,"deadline":`)
 	out_u64(o, u64(v.deadline))
+	out_settings_json(o, &v.policy)
+	// Only typed rows add a kind, so earlier views are unchanged.
+	if v.repository.kind != .Local {
+		out_str(o, `,"kind":`)
+		out_kind(o, &v.repository)
+	}
 	out_str(o, "}")
 }
 
@@ -128,6 +240,16 @@ render_view_text :: proc(o: ^Out, bot: tp.MainBot_ID, v: ^tp.View) {
 	out_u64(o, u64(v.revision))
 	out_str(o, "\tdeadline=")
 	out_u64(o, u64(v.deadline))
+	out_str(o, "\tdelegatable_tags=")
+	out_list(o, &v.policy.tags)
+	out_str(o, "\tallow_delegate_nodes=")
+	out_nodes(o, &v.policy)
+	out_str(o, "\tpreferred_workflows=")
+	out_list(o, &v.policy.workflows)
+	if v.repository.kind != .Local {
+		out_str(o, "\tkind=")
+		out_kind(o, &v.repository)
+	}
 	out_str(o, "\ttitle=")
 	out_escaped(o, tp.view_title(v))
 	out_str(o, "\n")

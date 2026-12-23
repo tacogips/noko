@@ -230,6 +230,14 @@ do_edit :: proc(s: ^State, g: ^Grant, c: Edit) -> Result {
 	n := &s.notes[i]
 	if r := access(g, n, .Edit); r != .None {return fail(r)}
 	if r := writable(g, n); r != .None {return fail(r)}
+	when MUTANT == "drop_on_reject" {
+		// Seeded defect: a stale update loses the document it refused to change.
+		if c.expected_revision != n.revision {
+			note_release(n, a)
+			remove_at(&s.notes, i)
+			return fail(.Stale_Revision)
+		}
+	}
 	when MUTANT != "stale_revision" {
 		if c.expected_revision != n.revision {return fail(.Stale_Revision)}
 	}

@@ -1,0 +1,584 @@
+"""Gate of verify:specialist-lifecycle (docs/migration/noko-cli-specialist-lifecycle.md).
+
+Covers submit, status, cancel, smoke, reconcile, execute and serve with real
+noko executables, a real catalog, private synthetic rows and the scripted
+offline claude fixture. The execute and serve cases run last so that the other
+evidence is collected first.
+
+Not covered here: Codex, Antigravity and protocol grants at run time, Matrix
+delivery over HTTP and continuous serve.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+if not os.environ.get("RAVEN_RUN_DIR"):
+    sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+os.chdir(ROOT)
+RUN = Path(os.environ["RAVEN_RUN_DIR"]).resolve() / "specialist-lifecycle"
+RUN.mkdir(mode=0o700)
+TMP = RUN / "tmp"
+TMP.mkdir(mode=0o700)
+os.environ.update(TMPDIR=str(TMP), TMP=str(TMP), TEMP=str(TMP))
+DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+PKG = "odin/specialist"
+NATIVE_TESTS = {"odin/specialist": 10, "odin/specialistcli": 8}
+COUNT = [0]
+
+
+def run(label, cmd, expect=0, timeout=900):
+    COUNT[0] += 1
+    log = RUN / f"{COUNT[0]:02d}-{label}.log"
+    cmd = [str(c) for c in cmd]
+    result = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout)
+    out = result.stdout + result.stderr
+    log.write_bytes(b"$ " + " ".join(cmd).encode() + b"\n" + out + f"\n[exit {result.returncode}]\n".encode())
+    passed = result.returncode == expect
+    print(f"{'ok  ' if passed else 'FAIL'} {label}: exit {result.returncode} log: {log}", flush=True)
+    if not passed:
+        sys.exit(out.decode("utf-8", "replace")[-6000:] + f"\n{label} failed, complete log {log}")
+    return out.decode("utf-8", "replace")
+
+
+def line(value):
+    return (json.dumps(value, separators=(",", ":"), sort_keys=True) + "\n").encode()
+
+
+class Fixture:
+    def __init__(self, name, binary):
+        self.binary = str(binary)
+        self.job = TMP / name
+        self.wd = self.job / "wd"
+        self.config = self.wd / ".noko" / "config"
+        self.catalog_store = self.wd / "state"
+        self.project = self.job / "project"
+        self.home = self.job / "home"
+        for directory in (self.job, self.wd, self.wd / ".noko", self.config, self.catalog_store,
+                          self.project, self.home):
+            directory.mkdir(mode=0o700)
+        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(TMP), "HOME": str(self.home),
+                    "NOKO_STATE_DIR": str(self.job / "ignored")}
+        self.database = self.home / ".noko/nokoapp/sessions/runtime-message-log.sqlite"
+        self.catalog("init")
+        source = {"format": "noko-local-v1", "id": "flow", "entryStepId": "s",
+                  "nodes": [{"id": "n", "kind": "literal", "text": "a"}],
+                  "steps": [{"id": "s", "nodeId": "n"}], "transitions": []}
+        path = self.project / "flow.json"
+        path.write_text(json.dumps(source, separators=(",", ":")))
+        os.chmod(path, 0o600)
+        self.catalog("import", "flow", "flow.json", "--request", f"{1:032x}", "--reason", "gate")
+        (self.wd / "specialist.json").write_text('{"name":"synthetic"}')
+
+    def catalog(self, *args):
+        env = dict(self.env, NOKO_CATALOG_CONFIG=str(self.config), NOKO_CATALOG_STORE=str(self.catalog_store),
+                   NOKO_CATALOG_PROJECT=str(self.project))
+        result = subprocess.run([self.binary, "workflow", "catalog", *args], cwd=self.project, env=env,
+                                capture_output=True, timeout=60)
+        assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
+
+    def call(self, *args, code=0):
+        result = subprocess.run([self.binary, "specialist", *args], cwd=self.wd, env=self.env,
+                                capture_output=True, timeout=60)
+        assert result.returncode == code, (args, result.returncode, result.stdout, result.stderr)
+        if code != 0:
+            assert result.stdout == b"", (args, result.stdout)
+        return result.stdout if code == 0 else result.stderr
+
+    def submit(self, ident, *extra, code=0, workflow="flow"):
+        return self.call("submit", ident, "--workflow", workflow, "--specialist-config", "specialist.json",
+                         *extra, code=code)
+
+    def sql(self, statement, *args):
+        db = sqlite3.connect(self.database)
+        try:
+            with db:
+                return db.execute(statement, args).fetchall()
+        finally:
+            db.close()
+
+    def dump(self):
+        db = sqlite3.connect(self.database)
+        try:
+            return list(db.iterdump())
+        finally:
+            db.close()
+
+
+def cli_cases(label, binary):
+    f = Fixture(f"{label}-main", binary)
+
+    # Refusals before any store exists write nothing.
+    for args in (("status",), ("status", "a", "b"), ("smoke", "a"), ("status", "a", "--workflow", "w"),
+                 ("reconcile", "--event-id", "e"), ("cancel", "a", "--state-root", "x", "--state-root", "x")):
+        assert f.call(*args, code=2) == b"specialist: invalid specialist arguments\n"
+    assert f.call("status", "a", code=1) == b"specialist: not found\n"
+    assert f.call("cancel", "a", code=1) == b"specialist: not found\n"
+    assert f.call("reconcile") == line({"fenced": 0, "runningDispatchesRequireRecovery": 0})
+    f.call("submit", "a", code=1)
+    f.submit("a", "--variables", "{", code=1)
+    f.call("submit", "a", "--workflow", "missing", "--specialist-config", "specialist.json", code=1)
+    for overlapping in ("state", "state/jobs", ".noko/config", "."):
+        assert b"overlaps" in f.submit("a", "--state-root", overlapping, code=1), overlapping
+    assert not (f.home / ".noko").exists() and not (f.job / "ignored").exists()
+
+    # Two independent jobs, idempotent retry and conflicting retry.
+    variables = '{"z":{"b":1,"a":2}}'
+    assert f.submit("a", "--variables", variables) == line({"created": True, "state": "queued", "taskId": "a"})
+    assert f.submit("b") == line({"created": True, "state": "queued", "taskId": "b"})
+    before = f.dump()
+    assert f.submit("a", '--variables={"z":{"a":2,"b":1}}') == line({"created": False, "state": "queued", "taskId": "a"})
+    assert b"conflicts" in f.submit("a", "--variables", "{}", code=1)
+    assert f.dump() == before
+    assert f.sql("SELECT payload FROM specialist_continuations WHERE id='a'") == [
+        ('{"specialistConfig":"{\\"name\\":\\"synthetic\\"}","variables":{"z":{"a":2,"b":1}},"workflow":"flow"}',)]
+    assert f.sql("SELECT task_id,workflow_id,snapshot_sequence>0 FROM specialist_task_catalog_bindings ORDER BY 1") == [
+        ("a", "flow", 1), ("b", "flow", 1)]
+
+    # Fresh processes read and cancel one job without touching the other.
+    queued = {"owner": None, "state": "queued", "taskId": "a", "version": 0}
+    assert f.call("status", "a") == line(queued)
+    cancelled = dict(queued, state="cancel_requested", version=1)
+    assert f.call("cancel", "a") == line(cancelled)
+    before = f.dump()
+    assert f.call("cancel", "a", code=1) == b"specialist: invalid state transition\n"
+    assert f.call("status", "a") == line(cancelled)
+    assert f.call("status", "b") == line(dict(queued, taskId="b"))
+    assert f.dump() == before
+
+    # Smoke leaves no rows.
+    assert f.call("smoke") == line({"state": "running", "store": "ok", "version": 2})
+    assert f.sql("SELECT count(*) FROM specialist_tasks")[0][0] == 2
+    assert f.sql("SELECT count(*) FROM specialist_outbox WHERE destination='smoke'")[0][0] == 0
+
+    # Synthetic interrupted run and interrupted delivery, then reconciliation.
+    f.sql("UPDATE specialist_tasks SET state='running',owner='specialist-runner',version=2 WHERE task_id='b'")
+    f.sql("INSERT INTO specialist_dispatches VALUES('b','b','specialist-child','recovery_required',3)")
+    f.sql("UPDATE specialist_outbox SET state='delivering',generation=4,event_id='event-b',"
+          "stale_after='2000-01-01T00:00:00Z' WHERE task_id='b' AND seq=(SELECT max(seq) FROM specialist_outbox WHERE task_id='b')")
+    assert f.call("reconcile") == line({"fenced": 1, "runningDispatchesRequireRecovery": 0})
+    delivery = ("reconcile", "--event-id", "event-b", "--expected-generation", "4", "--remote-receipt-id", "receipt")
+    before = f.dump()
+    f.call("reconcile", "--event-id", "event-b", "--expected-generation", "3", "--remote-receipt-id", "receipt", code=1)
+    f.call("reconcile", "--event-id", "event-b", "--expected-generation", "x", "--remote-receipt-id", "receipt", code=1)
+    assert f.dump() == before
+    assert f.call(*delivery) == line({"eventId": "event-b", "reconciled": True})
+    before = f.dump()
+    assert f.call(*delivery, code=1) == b"specialist: delivery fence refused\n"
+    assert f.dump() == before
+
+    def dispatch(version="2", outcome="confirmed_no_effect", evidence="checked", code=0):
+        return f.call("reconcile", "--task-id", "b", "--request-id", "b", "--expected-version", version,
+                      "--outcome", outcome, "--evidence", evidence, code=code)
+
+    before = f.dump()
+    dispatch(version="1", code=1)
+    dispatch(outcome="unknown", code=1)
+    dispatch(evidence=" ", code=1)
+    assert f.dump() == before
+    settled = line({"reconciled": True, "taskId": "b"})
+    assert dispatch() == settled
+    after = f.dump()
+    assert dispatch() == settled
+    assert b"conflicts" in dispatch(evidence="different", code=1)
+    assert f.dump() == after
+    assert f.call("status", "b") == line({"owner": "specialist-runner", "state": "failed", "taskId": "b", "version": 3})
+
+    # Unsafe and foreign stores are refused unchanged.
+    foreign = f.job / "foreign"
+    foreign.mkdir(mode=0o700)
+    other = foreign / "runtime-message-log.sqlite"
+    db = sqlite3.connect(other)
+    with db:
+        db.execute("CREATE TABLE keep(x)")
+    db.close()
+    os.chmod(other, 0o600)
+    saved = other.read_bytes()
+    for leaf in (("smoke",), ("status", "a"), ("cancel", "a"), ("reconcile",)):
+        assert b"foreign" in f.call(*leaf, "--state-root", str(foreign), code=1), leaf
+    assert other.read_bytes() == saved
+    link = f.job / "link"
+    link.symlink_to(foreign)
+    assert b"unsafe" in f.call("smoke", "--state-root", str(link), code=1)
+    print(f"ok   CLI cases {label}", flush=True)
+
+
+def execution_cases(label, binary):
+    f = Fixture(f"{label}-execute", binary)
+
+    # Incomplete launch grants and misplaced flags are usage errors with no writes.
+    for args in (("execute",), ("execute", "a", "--authorize-launch"), ("execute", "a", "--claude", "/synthetic"),
+                 ("serve", "--once", "--authorize-launch"), ("serve", "--once", "--mock-workflow", "flow"),
+                 ("serve", "--once", "--event-id", "e")):
+        f.call(*args, code=2)
+    assert not (f.home / ".noko").exists()
+    for leaf in ("execute", "serve"):
+        assert f.call(leaf, "--help"), leaf
+
+    # A workflow without agent nodes needs no grant and runs exactly once.
+    f.submit("a")
+    f.submit("b")
+    done = {"dispatchId": "a", "state": "completed", "taskId": "a", "workingDir": str(f.wd)}
+    assert f.call("execute", "a") == line(done)
+    completed = line({"owner": "specialist-runner", "state": "completed", "taskId": "a", "version": 3})
+    assert f.call("status", "a") == completed
+    f.call("cancel", "b")
+    before = f.dump()
+    f.call("execute", "a", code=1)
+    f.call("execute", "b", code=1)
+    assert f.dump() == before
+    assert f.sql("SELECT count(*) FROM specialist_dispatches")[0][0] == 1
+
+    # One pass over an empty store.
+    s = Fixture(f"{label}-serve", binary)
+    empty = {"acceptedInbound": [], "continuations": [], "deliveries": [], "executed": [],
+             "mode": "durable_supervised_lanes"}
+    assert s.call("serve", "--once") == line(empty)
+
+    # Mock events page by limit, resume by cursor and do not run twice.
+    events = [{"id": f"e{n}", "taskId": f"task{n}", "principal": "mock", "payload": {}, "cursor": str(n)}
+              for n in (1, 2)]
+    (s.wd / "two.json").write_text(json.dumps({"provider": "mock", "events": events}))
+    mock = ("serve", "--mock-scenario", "two.json", "--mock-workflow", "flow")
+    refused = subprocess.run([s.binary, "specialist", *mock], cwd=s.wd, env=s.env, capture_output=True, timeout=60)
+    assert refused.returncode != 0 and refused.stdout == b"" and b"--once" in refused.stderr, refused
+    assert b"cursor" in s.call(*mock, "--once", "--cursor", "unknown", code=1)
+    before = s.dump()
+    assert b"requires workflow" in s.call("serve", "--once", "--mock-scenario", "two.json", code=1)
+    assert s.dump() == before
+    for limit in ("0", "201", "x"):
+        assert b"invalid --limit" in s.call(*mock, "--once", "--limit", limit, code=1), limit
+    # The whole slice is checked first, so a bad later event leaves the earlier one out too.
+    late = [events[0], dict(events[1], payload={"workflow": "missing"})]
+    (s.wd / "late.json").write_text(json.dumps({"provider": "mock", "events": late}))
+    assert b"workflow selection failed" in s.call("serve", "--once", "--mock-scenario", "late.json",
+                                                  "--mock-workflow", "flow", code=1)
+    assert s.dump() == before
+    for accepted in (["e1"], ["e2"], []):
+        reply = json.loads(s.call(*mock, "--once", "--limit", "1"))
+        assert reply["mode"] == "durable_supervised_lanes" and reply["continuations"] == [], reply
+        assert reply["acceptedInbound"] == accepted and len(reply["executed"]) == len(accepted), reply
+        if accepted == ["e1"]:
+            assert json.loads(s.call("status", "task1"))["state"] == "completed"
+            s.call("status", "task2", code=1)
+    assert json.loads(s.call("status", "task2"))["state"] == "completed"
+    assert s.sql("SELECT count(*) FROM specialist_dispatches")[0][0] == 2
+    assert s.sql("SELECT count(*) FROM specialist_outbox WHERE state!='delivered'")[0][0] == 0
+    print(f"ok   execute and serve cases {label}", flush=True)
+
+
+PROMPT = "ask the offline fixture"
+
+
+class Agent:
+    """One agent workflow and the scripted claude that serves it."""
+
+    def __init__(self, fixture):
+        self.fixture = fixture
+        source = {"format": "noko-local-v1", "id": "agent", "entryStepId": "s1",
+                  "nodes": [{"id": "ask", "kind": "literal", "text": PROMPT}, {"id": "work", "kind": "agent"}],
+                  "steps": [{"id": "s1", "nodeId": "ask"}, {"id": "s2", "nodeId": "work"}],
+                  "transitions": [{"fromStepId": "s1", "target": {"kind": "local", "toStepId": "s2"}}]}
+        path = fixture.project / "agent.json"
+        path.write_text(json.dumps(source, separators=(",", ":")))
+        os.chmod(path, 0o600)
+        fixture.catalog("import", "agent", "agent.json", "--request", f"{2:032x}", "--reason", "gate")
+        self.claude = fixture.job / "claude"
+        self.claude.write_text(f"#!{sys.executable}\n" + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text())
+        os.chmod(self.claude, 0o700)
+        self.home = fixture.job / "agent-home"
+        self.home.mkdir(mode=0o700)
+        self.grant = ("--authorize-launch", "--claude", str(self.claude), "--home", str(self.home))
+
+    def script(self, action, key):
+        rule = {"prompt": PROMPT, "action": action, "key": key, "text": "green"}
+        (self.home / "script.json").write_text(json.dumps({"rules": [rule]}))
+
+    def launches(self):
+        log = self.home / "launches.log"
+        return [json.loads(row) for row in log.read_text().splitlines()] if log.exists() else []
+
+    def start(self, *args):
+        return subprocess.Popen([self.fixture.binary, "specialist", *args, *self.grant], cwd=self.fixture.wd,
+                                env=self.fixture.env, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def launched(self, key, process):
+        marker = self.home / f"launch-{key}"
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            if marker.exists() and marker.read_text():
+                return int(marker.read_text())
+            assert process.poll() is None, process.communicate()
+            time.sleep(0.02)
+        process.kill()
+        raise AssertionError(f"no launch marker {key}")
+
+
+def finish(process, code=0):
+    out, err = process.communicate(timeout=60)
+    assert process.returncode == code, (process.returncode, out, err)
+    if code != 0:
+        assert out == b"", out
+        return err
+    return out
+
+
+def gone(pid):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def dispatch_state(fixture, ident):
+    return fixture.sql("SELECT state,launch_phase FROM specialist_dispatches WHERE dispatch_id=?", ident)
+
+
+def done_line(fixture, ident):
+    return line({"dispatchId": ident, "state": "completed", "taskId": ident, "workingDir": str(fixture.wd)})
+
+
+def state_of(fixture, ident):
+    return json.loads(fixture.call("status", ident))["state"]
+
+
+def agent_cases(label, binary):
+    f = Fixture(f"{label}-agent", binary)
+    agent = Agent(f)
+
+    # An agent workflow without a safe grant writes nothing and starts nothing.
+    f.submit("g", workflow="agent")
+    before = f.dump()
+    assert b"--authorize-launch" in f.call("execute", "g", code=1)
+    assert b"--authorize-launch" in f.call("serve", "--once", code=1)
+    os.chmod(agent.home, 0o755)
+    assert b"unsafe launch grant path" in f.call("execute", "g", *agent.grant, code=1)
+    os.chmod(agent.home, 0o700)
+    inner = f.wd / "inner-home"
+    inner.mkdir(mode=0o700)
+    assert b"unsafe launch grant path" in f.call("execute", "g", "--authorize-launch", "--claude",
+                                                 str(agent.claude), "--home", str(inner), code=1)
+    # Other routes parse, but the host refuses a wrong driver name or an unknown profile.
+    home, driver = str(agent.home), str(agent.claude)
+    for grant in (("--antigravity", driver, "--scratch-root", home, "--model", "m", "--node", "work"),
+                  ("--protocol", "unknown", "--grant-launcher", "unknown", "--executable", driver,
+                   "--scratch-root", home, "--model", "m", "--grant-model", "m", "--node", "work")):
+        assert b"launch grant refused" in f.call("execute", "g", "--authorize-launch", *grant, code=1), grant
+    assert f.dump() == before and agent.launches() == []
+
+    agent.script("reply", "g")
+    assert f.call("execute", "g", *agent.grant) == done_line(f, "g")
+    assert [row["prompt"] for row in agent.launches()] == [PROMPT]
+    assert state_of(f, "g") == "completed" and dispatch_state(f, "g") == [("completed", 3)]
+
+    # A cancel from another process stops and reaps the blocked child.
+    f.submit("c", workflow="agent")
+    agent.script("stall", "c")
+    running = agent.start("execute", "c")
+    child = agent.launched("c", running)
+    assert state_of(f, "c") == "running"
+    assert b"already running" in f.call("execute", "c", *agent.grant, code=1)
+    cancelled = line({"owner": "specialist-runner", "state": "cancel_requested", "taskId": "c", "version": 3})
+    assert f.call("cancel", "c") == cancelled
+    assert b"task cancelled" in finish(running, 1)
+    assert gone(child), child
+    assert f.call("status", "c") == cancelled and dispatch_state(f, "c") == [("recovery_required", 3)]
+
+    # A short deadline ends a hung turn and reaps the child.
+    f.submit("t", workflow="agent")
+    agent.script("stall", "t")
+    hung = agent.start("execute", "t", "--deadline-ms", "5000")
+    child = agent.launched("t", hung)
+    assert b"timeout" in finish(hung, 1)
+    assert gone(child), child
+    assert state_of(f, "t") == "failed" and dispatch_state(f, "t") == [("recovery_required", 3)]
+
+    # Serve leaves a live run alone, then recovers it once its process is gone.
+    f.submit("o", workflow="agent")
+    agent.script("stall", "o")
+    orphaned = agent.start("execute", "o")
+    child = agent.launched("o", orphaned)
+    try:
+        f.call("serve", "--once")
+        assert dispatch_state(f, "o") == [("running", 3)]
+        orphaned.kill()
+        orphaned.communicate(timeout=30)
+        f.call("serve", "--once")
+        assert dispatch_state(f, "o") == [("recovery_required", 3)] and state_of(f, "o") == "running"
+    finally:
+        if orphaned.poll() is None:
+            orphaned.kill()
+        try:
+            os.kill(child, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    # The lease stays exclusive past its five second term while a turn runs.
+    f.submit("q", workflow="agent")
+    agent.script("gate", "q")
+    serving = agent.start("serve", "--once")
+    agent.launched("q", serving)
+    assert b"lease is held" in f.call("serve", "--once", code=1)
+    time.sleep(6.5)
+    assert b"lease is held" in f.call("serve", "--once", code=1)
+    (agent.home / "release-q").write_text("")
+    assert json.loads(finish(serving))["executed"] == ["q"]
+    assert state_of(f, "q") == "completed"
+    assert f.sql("SELECT holder FROM specialist_service_leases") == [(None,)]
+
+    # A termination signal ends the pass, reaps the child, releases the lease
+    # and leaves the next queued task unstarted.
+    f.submit("u", workflow="agent")
+    f.submit("v", workflow="agent")
+    agent.script("stall", "u")
+    launched_before = len(agent.launches())
+    terminated = agent.start("serve", "--once")
+    child = agent.launched("u", terminated)
+    terminated.send_signal(signal.SIGTERM)
+    assert b"cancelled" in finish(terminated, 1)
+    assert gone(child), child
+    assert state_of(f, "u") == "failed" and dispatch_state(f, "u") == [("recovery_required", 3)]
+    assert state_of(f, "v") == "queued" and dispatch_state(f, "v") == []
+    assert len(agent.launches()) == launched_before + 1
+    assert f.sql("SELECT holder FROM specialist_service_leases") == [(None,)]
+    print(f"ok   agent grant, cancel, timeout, lease and termination cases {label}", flush=True)
+
+
+def store_cases(label, binary):
+    f = Fixture(f"{label}-store", binary)
+    tables = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'specialist_%'"
+
+    # A six table store reads unchanged and gains both tables on the first write.
+    f.submit("a")
+    f.sql("DROP TABLE specialist_provider_cursors")
+    f.sql("DROP TABLE specialist_service_leases")
+    before = f.dump()
+    assert state_of(f, "a") == "queued"
+    assert f.dump() == before and f.sql(tables) == [(6,)]
+    assert f.call("execute", "a") == done_line(f, "a")
+    assert f.sql(tables) == [(8,)]
+
+    # The submitted catalog revision is required, and it is found from another working directory.
+    f.submit("b")
+    bound = f.sql("SELECT revision_digest FROM specialist_task_catalog_bindings WHERE task_id='b'")[0][0]
+    change = "UPDATE specialist_task_catalog_bindings SET revision_digest=? WHERE task_id='b'"
+    f.sql(change, "0" * len(bound))
+    before = f.dump()
+    assert b"workflow selection failed" in f.call("execute", "b", code=1)
+    assert f.dump() == before
+    f.sql(change, bound)
+    other = f.job / "other"
+    other.mkdir(mode=0o700)
+    assert f.call("execute", "b", "--working-dir", str(other)) == line(
+        {"dispatchId": "b", "state": "completed", "taskId": "b", "workingDir": str(other)})
+
+    # A live lease refuses the pass without writes and an expired one is taken.
+    f.sql("INSERT INTO specialist_service_leases VALUES('noko-specialist','other',7,'2999-01-01T00:00:00Z')")
+    before = f.dump()
+    assert b"lease is held" in f.call("serve", "--once", code=1)
+    assert f.dump() == before
+    f.sql("UPDATE specialist_service_leases SET stale_after='2000-01-01T00:00:00Z'")
+    f.call("serve", "--once")
+    assert f.sql("SELECT holder,generation FROM specialist_service_leases") == [(None, 8)]
+
+
+def transport_cases(label, binary):
+    f = Fixture(f"{label}-transport", binary)
+    token = "synthetic-token-7f3a"
+    matrix = {"homeserver": "http://127.0.0.1:8008", "accountId": "a", "localUserId": "u", "roomId": "r",
+              "fixtureAccessToken": token}
+    bad = [{"matrix": dict(matrix, homeserver=url)} for url in (
+        "https://127.0.0.1:8008", "http://localhost:8008", "http://10.0.0.1:8008", "http://127.0.0.1",
+        "http://127.0.0.1:0", "http://127.0.0.1:65536", "http://user@127.0.0.1:8008",
+        "http://127.0.0.1:8008/?q=1")]
+    bad += [{"matrix": dict(matrix, roomId=" ")}, {"matrix": dict(matrix, accessTokenEnvironment="TOKEN")},
+            {"matrix": dict(matrix, fixtureAccessToken="")}, {"matrix": matrix, "wrike": {}}]
+    path = f.wd / "transport.json"
+    for config in [*bad, "{"]:
+        path.write_text(config if isinstance(config, str) else json.dumps(config))
+        reason = f.call("serve", "--once", "--transport-config", "transport.json", code=1)
+        assert token.encode() not in reason and b"not ported" not in reason, (config, reason)
+    for url in ("http://127.0.0.1:8008", "http://[::1]:8008"):
+        path.write_text(json.dumps({"matrix": dict(matrix, homeserver=url)}))
+        reason = f.call("serve", "--once", "--transport-config", "transport.json", code=1)
+        assert b"not ported" in reason and token.encode() not in reason, reason
+    assert b"--once" in f.call("serve", code=1)
+    assert not (f.home / ".noko").exists()
+
+
+def main():
+    for needed in ("quint", "lean", "odin"):
+        if not shutil.which(needed):
+            sys.exit(f"missing pinned tool {needed}")
+    for package in ("odin/specialist", "odin/specialistcli"):
+        run(f"deps-{Path(package).name}", ["python", "-B", DEPS, package, "--forbid", "odin/cmd",
+                                           "--forbid", "odin/catalog", "--forbid", "odin/adapter",
+                                           "--forbid", "vendor/miko"])
+    run("deps-host", ["python", "-B", DEPS, "odin/specialisthost", "--require", PKG, "--forbid", "odin/cmd",
+                      "--forbid", "vendor/miko"])
+
+    proof = ROOT / PKG / "proofs/Specialist.lean"
+    for banned in ("sorry", "admit", "native_decide", "axiom "):
+        assert not re.search(r"^\s*" + banned, proof.read_text(), re.M), banned
+    run("lean-raven", [".raven/raven", "lean", "prove", proof])
+    audit = run("lean-axioms", ["lean", proof])
+    for theorem in ("cancel_consumes_eligibility", "settled_is_stable", "at_most_one_effect",
+                    "launch_consumes_eligibility", "stale_finish_rejected_after_cancel"):
+        assert f"Specialist.{theorem}" in audit, (theorem, audit)
+    assert "warning" not in audit and "sorryAx" not in audit and "ofReduceBool" not in audit, audit
+
+    for mode in ("none", "speed"):
+        for package, count in NATIVE_TESTS.items():
+            name = Path(package).name
+            out = run(f"native-{name}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
+                                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                                 "-define:ODIN_TEST_THREADS=1", f"-out:{RUN}/{name}-{mode}"])
+            assert re.search(rf"Finished {count} tests\b", out) and "successful" in out, out
+        binary = RUN / f"noko-{mode}"
+        run(f"build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
+                              "-vet-packages:main,specialist,specialistcli,specialisthost", f"-o:{mode}",
+                              f"-out:{binary}"])
+        run(f"link-{mode}", ["python", "-B", "odin/catalog/check_link.py", binary])
+        cli_cases(mode, binary)
+
+    model = f"{PKG}/model.qnt"
+    run("quint-check", [".raven/raven", "quint", "check", model])
+    traces = RUN / "itf"
+    traces.mkdir()
+    run("quint-runs", ["quint", "test", model, "--main=specialist_lifecycle", "--match=_run$", "--backend", "rust",
+                       "--seed=12345", "--out-itf", f"{traces}/{{test}}.itf.json"])
+    run("quint-invariant", ["quint", "run", model, "--main=specialist_lifecycle", "--invariant=inv",
+                            "--max-samples=1000", "--max-steps=20", "--seed=12345", "--backend", "rust",
+                            "--verbosity=1"])
+    names = ("intake", "racing", "missing", "replay", "cancelled", "launch_finish", "cancel_race")
+    replay = RUN / "replay"
+    run("build-replay", ["odin", "build", f"{PKG}/replay", "-vet", f"-out:{replay}"])
+    for name in names:
+        run(f"replay-{name}", [replay, traces / f"{name}_run.itf.json"])
+    for mutant, trace in (("intake", "intake"), ("cancel", "racing"), ("version", "replay"), ("receipt", "replay"),
+                          ("stale_finish", "cancel_race")):
+        binary = RUN / f"replay-{mutant}"
+        run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
+                                f"-out:{binary}"])
+        out = run(f"reject-{mutant}", [binary, traces / f"{trace}_run.itf.json"], expect=1)
+        assert "STATE_MISMATCH" in out, (mutant, out)
+    for mode in ("none", "speed"):
+        for cases in (execution_cases, agent_cases, store_cases, transport_cases):
+            cases(mode, RUN / f"noko-{mode}")
+    print("specialist lifecycle gate passed")
+
+
+if __name__ == "__main__":
+    main()

@@ -3,6 +3,7 @@ package topiccli
 
 import tp "../topics"
 import store "../topics/store"
+import wb "../workboard"
 import "core:c"
 import "core:mem"
 import "core:strings"
@@ -32,14 +33,41 @@ trusted_clock :: proc() -> Clock {
 	return Clock{sample = system_seconds}
 }
 
+// Trusted lazy lookups of the repository grammar, installed by the process. The
+// parser, renderer and explicit selector form never call them. Registration
+// performs no IO. Paths are written into caller buffers.
+Host :: struct {
+	data:            rawptr,
+	// Open or create the private default store. The caller closes it.
+	open_default:    proc(data: rawptr) -> (fd: i32, ok: bool),
+	// Resolve a path against the invocation directory.
+	absolute:        proc(data: rawptr, path: string, out: []u8) -> (n: int, ok: bool),
+	// The worktree root of a local repository.
+	repository_root: proc(data: rawptr, path: string, out: []u8) -> (n: int, ok: bool),
+}
+
+@(private)
+installed_host: Host
+
+host_install :: proc "contextless" (h: Host) {
+	installed_host = h
+}
+
 ROOT_HELP :: `Usage: noko topic <action> [options]
 Local topic policy for the one MainBot of a private store directory.
+Local defaults, store under the trusted home
+  list      noko topic list --output text|json
+  show      noko topic show SLUG
+  create    noko topic create SLUG [--repo PATH | --project [PATH]] [--sync-mode bundle|presynced] [POLICY]
+  set-policy noko topic set-policy SLUG [--sync-mode bundle|presynced] [POLICY]
+SLUG may replace --topic in a complete create, show or set-policy below.
 Reads
   list      noko topic list --store DIR --bot B [--output text|json]
   show      noko topic show --store DIR --bot B --topic topic:SLUG [--output text|json]
   activity  noko topic activity --store DIR --bot B --topic topic:SLUG --cursor B/topic:SLUG/AFTER --limit N [--output text|json]
 Writes, each with WRITE = --profile local --target local --operation noko.topic.ACTION --write --expected R
-  create    noko topic create --store DIR --bot B --topic topic:SLUG --title TEXT --order V WRITE
+  create    noko topic create --store DIR --bot B --topic topic:SLUG --title TEXT --order V [POLICY] WRITE
+  set-policy noko topic set-policy --store DIR --bot B --topic topic:SLUG [POLICY] WRITE
   rename    noko topic rename --store DIR --bot B --topic topic:SLUG --title TEXT WRITE
   reorder   noko topic reorder --store DIR --bot B --topic topic:SLUG --order V --index I WRITE
   pin       noko topic pin --store DIR --bot B --topic topic:SLUG --order V WRITE
@@ -49,6 +77,7 @@ Writes, each with WRITE = --profile local --target local --operation noko.topic.
   resume    noko topic resume --store DIR --bot B --topic topic:SLUG WRITE
   settle    noko topic settle --store DIR --bot B --topic topic:SLUG WRITE
   archive   noko topic archive --store DIR --bot B --topic topic:SLUG WRITE
+POLICY = [--allow-delegate-tag TAG]... [--allow-node ENV]... [--local-only] [--preferred-workflow ID]...
 R is the revision seen by the caller, zero for create. V is the order version
 returned by the last create, reorder, pin or unpin. Nothing here launches.
 Use --help after an action for its notes.
@@ -57,11 +86,14 @@ Use --help after an action for its notes.
 READ_NOTE :: "Read only. Nothing is created or repaired. Exit 0 after the whole output is written.\n"
 WRITE_NOTE :: "One edit under the store lock. Exit 2 for usage or missing consent, 1 for denial or failure.\nAfter Indeterminate reopen and inspect state and activity before another edit.\n"
 
+POLICY_NOTE :: "POLICY = [--allow-delegate-tag TAG]... [--allow-node ENV]... [--local-only] [--preferred-workflow ID]...\nUp to 8 distinct entries per list, 64 bytes each. Omitted settings return to the defaults.\nNo --allow-node and no --local-only means no node filter. --local-only excludes every remote node.\nWith --topic, --sync-mode is refused. A positional SLUG changes it on a repository topic. Settings grant no launch.\n"
+LOCAL_NOTE :: "Local: noko topic ACTION SLUG uses the default store. --sync-mode bundle|presynced needs a repository.\n"
+
 @(rodata)
 ACTION_HELP := [Action]string {
-	.List     = "Usage: noko topic list --store DIR --bot B [--output text|json]\nList topics in display order, pinned first, archives included.\n" + READ_NOTE,
-	.Show     = "Usage: noko topic show --store DIR --bot B --topic topic:SLUG [--output text|json]\nShow one topic with its revision. Use that revision as R.\n" + READ_NOTE,
-	.Create   = "Usage: noko topic create --store DIR --bot B --topic topic:SLUG --title TEXT --order V WRITE\nAppend an active unpinned topic. R must be 0 and V the current order version, 0 for a new store.\nThe first create binds B to the store for good.\n" + WRITE_NOTE,
+	.List     = "Usage: noko topic list --store DIR --bot B [--output text|json]\nList topics in display order, pinned first, archives included.\nWith only --output, list the default store. Its first read adds topic:general.\n" + READ_NOTE,
+	.Show     = "Usage: noko topic show --store DIR --bot B --topic topic:SLUG [--output text|json]\nShow one topic with its revision. Use that revision as R.\n" + LOCAL_NOTE + READ_NOTE,
+	.Create   = "Usage: noko topic create --store DIR --bot B --topic topic:SLUG --title TEXT --order V WRITE\nAppend an active unpinned topic. R must be 0 and V the current order version, 0 for a new store.\nThe first create binds B to the store for good.\n" + LOCAL_NOTE + POLICY_NOTE + WRITE_NOTE,
 	.Rename   = "Usage: noko topic rename --store DIR --bot B --topic topic:SLUG --title TEXT WRITE\nChange the title of an active, paused or snoozed topic. The ID stays.\n" + WRITE_NOTE,
 	.Reorder  = "Usage: noko topic reorder --store DIR --bot B --topic topic:SLUG --order V --index I WRITE\nMove to zero-based index I within its pin group.\n" + WRITE_NOTE,
 	.Pin      = "Usage: noko topic pin --store DIR --bot B --topic topic:SLUG --order V WRITE\nMove to the end of the pinned group.\n" + WRITE_NOTE,
@@ -71,13 +103,21 @@ ACTION_HELP := [Action]string {
 	.Resume   = "Usage: noko topic resume --store DIR --bot B --topic topic:SLUG WRITE\nResume a paused topic, or a snoozed topic at or after its deadline. Time alone changes nothing.\n" + WRITE_NOTE,
 	.Settle   = "Usage: noko topic settle --store DIR --bot B --topic topic:SLUG WRITE\nSettle an active, paused or snoozed topic.\n" + WRITE_NOTE,
 	.Archive  = "Usage: noko topic archive --store DIR --bot B --topic topic:SLUG WRITE\nArchive a topic permanently. The store stays bound to B.\n" + WRITE_NOTE,
+	.Set_Policy = "Usage: noko topic set-policy --store DIR --bot B --topic topic:SLUG [POLICY] WRITE\nReplace all delegation settings of an active, paused or snoozed topic.\n" + LOCAL_NOTE + POLICY_NOTE + WRITE_NOTE,
 	.Activity = "Usage: noko topic activity --store DIR --bot B --topic topic:SLUG --cursor B/topic:SLUG/AFTER --limit N [--output text|json]\nPrint up to N events after sequence AFTER, N from 1 to 32, AFTER 0 from the start.\nThe cursor must name the same bot and topic. After an expiry restart at the reported value.\n" + READ_NOTE,
 }
 
 USAGE_ERROR :: "noko: error: invalid topic arguments, see noko topic --help\n"
+REPOSITORY_ERROR :: "noko: error: --sync-mode requires a repository topic, repository topics are not supported\n"
 WRITE_ERROR :: "noko: error: writing the result failed, a committed edit may be hidden, reopen and inspect\n"
 CLOCK_ERROR :: "noko: error: trusted system time is unavailable or out of range\n"
 OPEN_ERROR :: "noko: error: topic store directory could not be opened\n"
+REMOTE_REF_ERROR :: "noko: error: remote-ref sync mode is unsupported in this build\n"
+NOT_REPOSITORY_ERROR :: "noko: error: sync mode requires a repository topic\n"
+HOST_ERROR :: "noko: error: local topic support is unavailable\n"
+DEFAULT_STORE_ERROR :: "noko: error: default topic store needs a private directory under an absolute HOME\n"
+PATH_ERROR :: "noko: error: project path could not be resolved\n"
+REPOSITORY_PATH_ERROR :: "noko: error: path is not a git repository\n"
 
 diagnostic :: proc(r: tp.Reason) -> string {
 	switch r {
@@ -135,6 +175,10 @@ diagnostic :: proc(r: tp.Reason) -> string {
 		return "noko: error: topic store io failed\n"
 	case .Indeterminate:
 		return "noko: error: the edit may be committed, reopen and inspect state and activity before another edit\n"
+	case .Not_Repository:
+		return NOT_REPOSITORY_ERROR
+	case .Remote_Ref_Unsupported:
+		return REMOTE_REF_ERROR
 	}
 	return "noko: error: topic store io failed\n"
 }
@@ -175,27 +219,56 @@ Outcome :: struct {
 	page:   tp.Page,
 }
 
+// A pristine default store gains General on its first list or show of General.
+@(private)
+seed_on_read :: proc(req: ^Request, dir: i32, allocator: mem.Allocator) -> tp.Reason {
+	if !req.local {return .None}
+	if req.action == .Show {
+		general, ok := wb.topic_make(tp.GENERAL_ID)
+		if !ok || req.topic != general {return .None}
+	}
+	// A bound store needs no writer lock.
+	views: [tp.MAX_TOPICS]tp.View
+	n, why := store.list(dir, req.bot, &views, allocator)
+	if why != .None || n > 0 {return why}
+	return store.seed_default(dir, req.bot, allocator)
+}
+
 // Perform exactly one store call for a parsed request and render a success
-// into out. dir is a borrowed private directory descriptor.
-execute :: proc(req: ^Request, dir: i32, now: tp.Tick, out: ^Out, allocator: mem.Allocator) -> (o: Outcome) {
+// into out. dir is a borrowed private directory descriptor. A first default
+// read may publish General before its call.
+execute :: proc(req: ^Request, dir: i32, now: tp.Tick, out: ^Out, allocator: mem.Allocator, repository := tp.Repository_Request{}) -> (o: Outcome) {
 	switch req.action {
 	case .List:
 		views: [tp.MAX_TOPICS]tp.View
+		if o.reason = seed_on_read(req, dir, allocator); o.reason != .None {break}
 		n, why := store.list(dir, req.bot, &views, allocator)
 		o.calls, o.reason = 1, why
-		if why == .None {render_list(out, req.bot, &views, n, req.json)}
+		if why != .None {break}
+		if req.local {
+			render_local_list(out, &views, n, req.json)
+		} else {
+			render_list(out, req.bot, &views, n, req.json)
+		}
 	case .Show:
+		if o.reason = seed_on_read(req, dir, allocator); o.reason != .None {break}
 		v, why := store.get(dir, req.bot, req.topic, allocator)
 		o.calls, o.reason, o.view = 1, why, v
-		if why == .None {render_show(out, req.bot, &o.view, req.json)}
+		if why != .None {break}
+		if req.local {
+			render_local_show(out, &o.view)
+		} else {
+			render_show(out, req.bot, &o.view, req.json)
+		}
 	case .Activity:
 		o.page = store.history(dir, req.topic, req.cursor, req.limit, allocator)
 		o.calls, o.reason = 1, o.page.reason
 		if o.reason == .None {render_page(out, req, &o.page)}
-	case .Create, .Rename, .Reorder, .Pin, .Unpin, .Pause, .Snooze, .Resume, .Settle, .Archive:
+	case .Create, .Rename, .Reorder, .Pin, .Unpin, .Pause, .Snooze, .Resume, .Settle, .Archive, .Set_Policy:
 		op: tp.Op
 		switch req.action {
-		case .Create: op = tp.Create{req.title}
+		case .Create: op = tp.Create{title = req.title, policy = req.policy, repository = repository}
+		case .Set_Policy: op = tp.Set_Policy{policy = req.policy, sync = req.sync}
 		case .Rename: op = tp.Rename{req.title}
 		case .Reorder: op = tp.Reorder{req.index}
 		case .Pin: op = tp.Pin{}
@@ -206,6 +279,12 @@ execute :: proc(req: ^Request, dir: i32, now: tp.Tick, out: ^Out, allocator: mem
 		case .Settle: op = tp.Settle{}
 		case .Archive: op = tp.Archive{}
 		case .List, .Show, .Activity: return Outcome{code = 1, reason = .Invalid}
+		}
+		if req.local {
+			r := store.apply_default(dir, req.bot, req.topic, op, allocator)
+			o.calls, o.reason, o.view, o.order = 1, r.reason, r.view, r.order
+			if r.reason == .None && req.action == .Create {render_local_created(out, &o.view)}
+			break
 		}
 		key := tp.Key{req.bot, req.topic, req.expected}
 		when MUTANT == "drop_expected" {
@@ -240,13 +319,45 @@ fail :: proc(s: Streams, r: tp.Reason, o: ^Outcome) {
 	}
 }
 
+// Resolve the repository metadata of a positional create before any store
+// access. An empty error means success.
+@(private)
+resolve_repository :: proc(req: ^Request, host: Host) -> (q: tp.Repository_Request, error: string) {
+	q.sync = req.sync
+	if !req.positional || req.action != .Create {return}
+	q.kind = req.variant == .Repo ? tp.Topic_Kind.Git_Repo : tp.Topic_Kind.Project
+	if req.path == "" {return}
+	resolve := req.variant == .Repo ? host.repository_root : host.absolute
+	if resolve == nil {return {}, HOST_ERROR}
+	buf: [tp.MAX_ROOT]u8
+	n, ok := resolve(host.data, req.path, buf[:])
+	failure := req.variant == .Repo ? REPOSITORY_PATH_ERROR : PATH_ERROR
+	if !ok || n < 1 || n > len(buf) {return {}, failure}
+	q.root, ok = tp.root_make(string(buf[:n]))
+	if !ok {return {}, failure}
+	return
+}
+
 // Run one topic command with an explicit clock and report the outcome.
 run_clock :: proc(args: []string, s: Streams, clock: Clock, allocator := context.allocator) -> (o: Outcome) {
+	return run_host(args, s, clock, installed_host, allocator)
+}
+
+// Run one topic command with explicit trusted lookups.
+run_host :: proc(args: []string, s: Streams, clock: Clock, host: Host, allocator := context.allocator) -> (o: Outcome) {
 	req, usage := parse(args)
 	switch usage {
 	case .Bad:
 		_ = write_str(s.err_fd, USAGE_ERROR)
 		o.code = 2
+		return
+	case .Repository_Required:
+		_ = write_str(s.err_fd, REPOSITORY_ERROR)
+		o.code = 2
+		return
+	case .Unsupported_Mode:
+		_ = write_str(s.err_fd, REMOTE_REF_ERROR)
+		o.code, o.reason = 1, .Remote_Ref_Unsupported
 		return
 	case .Help_Root:
 		if !write_str(s.out_fd, ROOT_HELP) {
@@ -283,23 +394,45 @@ run_clock :: proc(args: []string, s: Streams, clock: Clock, allocator := context
 		return
 	}
 	defer delete(buf, allocator)
-	path, perr := strings.clone_to_cstring(req.store, allocator)
-	if perr != nil {
-		o.code, o.reason = 1, .Out_Of_Memory
-		fail(s, o.reason, &o)
-		return
-	}
-	defer delete(path, allocator)
-	fd := posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if fd < 0 {
-		_ = write_str(s.err_fd, OPEN_ERROR)
+	repository, resolve_error := resolve_repository(&req, host)
+	if resolve_error != "" {
+		_ = write_str(s.err_fd, resolve_error)
 		o.code = 1
 		return
 	}
-	defer posix.close(fd)
+	fd: i32 = -1
+	if req.local {
+		if host.open_default == nil {
+			_ = write_str(s.err_fd, HOST_ERROR)
+			o.code = 1
+			return
+		}
+		opened, ok := host.open_default(host.data)
+		if !ok {
+			_ = write_str(s.err_fd, DEFAULT_STORE_ERROR)
+			o.code = 1
+			return
+		}
+		fd = opened
+	} else {
+		path, perr := strings.clone_to_cstring(req.store, allocator)
+		if perr != nil {
+			o.code, o.reason = 1, .Out_Of_Memory
+			fail(s, o.reason, &o)
+			return
+		}
+		defer delete(path, allocator)
+		fd = i32(posix.open(path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+		if fd < 0 {
+			_ = write_str(s.err_fd, OPEN_ERROR)
+			o.code = 1
+			return
+		}
+	}
+	defer posix.close(posix.FD(fd))
 
 	out := Out{data = buf}
-	o = execute(&req, i32(fd), now, &out, allocator)
+	o = execute(&req, fd, now, &out, allocator, repository)
 	if o.code != 0 {
 		fail(s, o.reason, &o)
 		return

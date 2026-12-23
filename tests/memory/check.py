@@ -227,7 +227,7 @@ def main():
     run("harness-build", ["odin", "build", TESTS / "harness", "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}"])
     for mode, extra in (("none", ["-debug"]), ("speed", [])):
         binary = work / f"noko-{mode}"
-        run("noko-build-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
+        run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])
         # Native linkage: the pinned archive is inside, no system SQLite is loaded.
         linked = run("linkage-" + mode, ["otool", "-L", binary])

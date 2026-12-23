@@ -350,7 +350,7 @@ def build_binaries(g):
     exes = {}
     for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
         out = g.work / f"noko-{label}"
-        g.run(f"build-noko-{label}", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+        g.run(f"build-noko-{label}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet",
               "-vet-packages:main,workcli,workplan,workview,operator", *flags, f"-out:{out}"])
         exes[label] = out
     forge = g.work / "forge"

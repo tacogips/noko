@@ -13,7 +13,7 @@ open_lock_entry :: proc "contextless" (dir: i32, device: u64, uid: u32, create :
   found := false
   missing := false
   for attempt in 0..=16 {
-   if posix.fstatat(posix.FD(dir), "owner.lock", &s, {.SYMLINK_NOFOLLOW}) == .OK {found = true; break}
+   if sys_lstatat(posix.FD(dir), "owner.lock", &s) == .OK {found = true; break}
    err := io_errno()^
    if err == 2 {missing = true; break}
    if err != 4 || attempt == 16 {return -1, false, .IO}
@@ -28,7 +28,7 @@ open_lock_entry :: proc "contextless" (dir: i32, device: u64, uid: u32, create :
   if missing && !create {return -1, false, .Missing}
   flags: posix.O_Flags = {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}
   if missing {flags += {.CREAT, .EXCL}}
-  fd := posix.openat(posix.FD(dir), "owner.lock", flags, transmute(posix.mode_t)u16(0o600))
+  fd := sys_openat(posix.FD(dir), "owner.lock", flags, transmute(posix.mode_t)u16(0o600))
   if fd < 0 {
    if missing && io_errno()^ == 17 && pass == 0 {continue}
    return -1, false, .IO

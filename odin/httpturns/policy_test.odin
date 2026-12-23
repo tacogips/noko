@@ -2,6 +2,7 @@ package httpturns
 
 import "core:testing"
 import "../adapter"
+import "../turnprofile"
 
 @(test)
 test_loopback_base_grammar :: proc(t: ^testing.T) {
@@ -158,6 +159,27 @@ test_settle_http_preserves_uncertainty_and_cleanup :: proc(t: ^testing.T) {
 	testing.expect_value(t, o3.reason, adapter.Reason.Transport_Failed)
 }
 
+// The reason rewrite never touches or clears the real Miko facts.
+@(test)
+test_settle_http_preserves_miko_facts :: proc(t: ^testing.T) {
+	m := adapter.Miko_Facts {
+		captured        = true,
+		attempts        = 1,
+		primary         = .Transport,
+		close           = .CloseTimeout,
+		primary_unknown = true,
+		close_unknown   = true,
+		stop            = .Absent,
+		cause           = .Deadline,
+	}
+	o := adapter.Step_Outcome{reason = .Transport_Failed, category = .Provider_Error, miko = m}
+	settle_http(&o, .Idle_Timeout)
+	testing.expect_value(t, o.reason, adapter.Reason.Timed_Out)
+	testing.expect_value(t, o.miko, m)
+	settle_http(&o, .Revoked)
+	testing.expect_value(t, o.miko, m)
+}
+
 @(test)
 test_public_table_is_exact :: proc(t: ^testing.T) {
 	want := [5]struct {
@@ -182,4 +204,36 @@ test_public_table_is_exact :: proc(t: ^testing.T) {
 	}
 	// The public transport is not implemented, so nothing can enable it by data alone.
 	testing.expect(t, !PUBLIC_TRANSPORT_READY)
+}
+
+// The shared profile package must agree with the adapter predicate and the
+// endpoint table for every route and every probe, including non-HTTP routes.
+@(test)
+test_turnprofile_agrees_with_adapter_and_table :: proc(t: ^testing.T) {
+	probes := []string {
+		"", "m", "m-1", "gpt-4.1_mini", "a/b", "a/b/c", "/a", "a/", "a//b", "a/./b", "a/../b", ".", "..", ".x", "x.",
+		"m:1", "m 1", "m\x00", "m\n", "m\xc3\xa9", "m\\n", "A-Z_0.9", "vendor/model-1.2",
+	}
+	all := []adapter.Route{.Unspecified, .Claude_Code, .Codex, .Antigravity, .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp, .Cursor_Api, .OpenAi, .Anthropic, .Gemini, .OpenRouter}
+	for route in all {
+		p := profile_of_route(route)
+		row, known := endpoint_of(route)
+		testing.expect_value(t, p != .None, known)
+		if known {
+			testing.expect_value(t, turnprofile.base_of(p), row.public_base)
+		} else {
+			testing.expect_value(t, turnprofile.base_of(p), "")
+		}
+		for s in probes {
+			testing.expectf(t, turnprofile.model_valid(p, s) == adapter.http_model_valid(route, s), "%v %q", route, s)
+		}
+		long: [129]u8
+		for i in 0 ..< len(long) {
+			long[i] = 'a'
+		}
+		for n in ([]int{127, 128, 129}) {
+			s := string(long[:n])
+			testing.expect_value(t, turnprofile.model_valid(p, s), adapter.http_model_valid(route, s))
+		}
+	}
 }

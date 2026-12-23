@@ -1,0 +1,12 @@
+# Immutable pin table of odin/connectors/host. Every line is checked against the
+# manifest recomputed from the linked sources, in the binary on use and independently by
+# tests/connectorhost/check.py. A mismatch refuses every operation. Update a line only
+# after reviewing the changed source. The gate prints the expected replacement lines.
+# The vendor line is checked against the gitlink revision of vendor/odin-pdf.
+vendor odin-pdf 06a826fcb491092f7c7994f50ca960277d7234d1
+pin noko.document.detect 1 7a6e5ad75c470458974febadcd4a4ae8470b390bd3c586225e484a14b50fa998
+pin noko.document.detect 2 584d9796067b4f4e509a2e39b5222530ce8f80419542fd5c6f2e80dc9fbf8014
+pin noko.document.convert 1 e4231bbe04c122338f6ae426137ed1b94c0a5845ca994d084520eff5bd7c9457
+pin noko.document.convert 2 ef45d61b1611b05a4af0d85fca19fe4d9a13b4a2bc4fed6e1ee9018b082aee85
+pin noko.pdf.info 1 3f5bd433f056b37cbeed8c012c66a6f248f9597a8a79e3f9e5af7b0088a7a9dd
+pin noko.pdf.info 2 65cb92523c202868637bc267ed1fc472d3a2defbe582de96e8287740e3f01709

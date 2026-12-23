@@ -167,6 +167,7 @@ dir_empty_ok :: proc(path: string) -> bool {
 	if fd < 0 {
 		return false
 	}
+	note_scan(i32(fd))
 	dir := posix.fdopendir(fd)
 	if dir == nil {
 		posix.close(fd)

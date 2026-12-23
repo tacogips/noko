@@ -97,7 +97,7 @@ def main():
     fixture.chmod(0o755)
     for mode in ('none', 'speed'):
         binary = base / ('noko-' + mode)
-        subprocess.run(['odin', 'build', 'odin/cmd/noko', '-vet', '-o:' + mode, '-out:' + str(binary)], cwd=ROOT, check=True)
+        subprocess.run(['python', '-IB', str(ROOT / 'scripts/noko_artifact.py'), 'build', '--', 'odin', 'build', 'odin/cmd/noko', '-vet', '-o:' + mode, '-out:' + str(binary)], cwd=ROOT, check=True)
         fault_binary = base / ('noko-close-fault-' + mode)
         subprocess.run(['odin', 'build', 'odin/cmd/noko', '-vet', '-o:' + mode,
                         '-define:NOKO_USAGE_CLOSE_FAULT=true', '-out:' + str(fault_binary)],

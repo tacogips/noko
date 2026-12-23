@@ -204,3 +204,89 @@ identifiers_are_bounded_ascii :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, valid_id(string(long[:64])) && !valid_id(string(long[:65])))
 }
+
+@(test)
+reconcile_grants_retry_only_with_verified_absence_and_zero_effects :: proc(t: ^testing.T) {
+	base := Reconcile_Facts{format = .Bound_V2, phase = .Uncertain, authorized = true, revision_ok = true, sink_ok = true, known = true, evidence = .Missing, zero_effects = true}
+	testing.expect_value(t, reconcile_decide(.Retry, base), Reconcile_Verdict.Grant_Retry)
+	// Absence alone is not enough.
+	f := base
+	f.zero_effects = false
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Remain_Uncertain)
+	// Unknown evidence leaves uncertainty unchanged.
+	f = base
+	f.known = false
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Remain_Uncertain)
+	// Mismatch and verified evidence never grant a retry.
+	for ev in ([2]Evidence{.Mismatch, .Verified}) {
+		f = base
+		f.evidence = ev
+		testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Remain_Uncertain)
+	}
+}
+
+@(test)
+reconcile_refuses_legacy_stale_wrong_sink_and_unauthorized :: proc(t: ^testing.T) {
+	base := Reconcile_Facts{format = .Bound_V2, phase = .Uncertain, authorized = true, revision_ok = true, sink_ok = true, known = true, evidence = .Missing, zero_effects = true}
+	f := base
+	f.format = .Legacy_V1
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Unsupported)
+	f = base
+	f.revision_ok = false
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Stale)
+	f = base
+	f.sink_ok = false
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Wrong_Sink)
+	f = base
+	f.authorized = false
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Refuse)
+	for phase in ([3]Phase{.Pending, .Issued, .Confirmed}) {
+		f = base
+		f.phase = phase
+		testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Not_Uncertain)
+	}
+	f = base
+	f.quarantined = true
+	testing.expect_value(t, reconcile_decide(.Quarantine, f), Reconcile_Verdict.Not_Uncertain)
+}
+
+@(test)
+reconcile_quarantines_mismatch_and_never_confirms :: proc(t: ^testing.T) {
+	base := Reconcile_Facts{format = .Bound_V2, phase = .Uncertain, authorized = true, revision_ok = true, sink_ok = true, known = true, evidence = .Mismatch}
+	testing.expect_value(t, reconcile_decide(.Quarantine, base), Reconcile_Verdict.Seal_Quarantine)
+	f := base
+	f.evidence, f.zero_effects = .Missing, false
+	testing.expect_value(t, reconcile_decide(.Quarantine, f), Reconcile_Verdict.Seal_Quarantine)
+	f.zero_effects = true
+	testing.expect_value(t, reconcile_decide(.Quarantine, f), Reconcile_Verdict.Remain_Uncertain)
+	f = base
+	f.evidence = .Verified
+	testing.expect_value(t, reconcile_decide(.Quarantine, f), Reconcile_Verdict.Remain_Uncertain)
+	f = base
+	f.cancelled = true
+	testing.expect_value(t, reconcile_decide(.Quarantine, f), Reconcile_Verdict.Cancel)
+}
+
+@(test)
+reconcile_checks_run_in_a_fixed_order_and_cancel_wins :: proc(t: ^testing.T) {
+	// Every check fails at once. Authority is judged first so a refusal never
+	// reveals format, revision or sink state.
+	f := Reconcile_Facts{format = .Legacy_V1, phase = .Pending, quarantined = true}
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Refuse)
+	f.authorized = true
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Unsupported)
+	f.format = .Bound_V2
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Stale)
+	f.revision_ok = true
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Wrong_Sink)
+	f.sink_ok = true
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Not_Uncertain)
+	f.phase, f.quarantined = .Uncertain, false
+	// Cancellation beats a retry grant, even with perfect evidence.
+	f.cancelled, f.known, f.evidence, f.zero_effects = true, true, .Missing, true
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Cancel)
+	// Unknown evidence stays uncertain for both actions and never seals.
+	f.cancelled, f.known, f.evidence = false, false, .Mismatch
+	testing.expect_value(t, reconcile_decide(.Retry, f), Reconcile_Verdict.Remain_Uncertain)
+	testing.expect_value(t, reconcile_decide(.Quarantine, f), Reconcile_Verdict.Remain_Uncertain)
+}

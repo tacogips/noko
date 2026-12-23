@@ -278,7 +278,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	switch a.op {
 	case "create":
 		key = tp.Key{bot, target, tp.Revision(a.rev)}
-		op = tp.Create{TITLES[a.title]}
+		op = tp.Create{title = TITLES[a.title]}
 	case "rename": op = tp.Rename{TITLES[a.title]}
 	case "reorder": op = tp.Reorder{u8(a.a)}
 	case "pin": op = tp.Pin{}

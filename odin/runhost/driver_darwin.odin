@@ -11,12 +11,14 @@ RUNHOST_DRIVER :: #config(RUNHOST_DRIVER, false)
 
 import fr "../flowrun"
 import rs "../runstate"
+import st "../runstore"
 import "core:os"
 	import "core:strings"
 import "core:sys/posix"
 
 @(private)
 driver_import_anchor :: proc() {
+	_ = st.acquire
 	_ = fr.native_now_ms
 	_ = rs.Outcome.Success
 	_ = os.get_env_alloc
@@ -54,8 +56,49 @@ when RUNHOST_DRIVER {
 	driver_hit_count: [len(Barrier_Point)]int
 
 	@(private)
+	driver_note :: proc "contextless" (op: string, dir: i32, name: cstring) {
+		st.probe_note(op, dir, name)
+	}
+
+	@(private)
+	driver_stat_fault :: proc "contextless" (name: cstring) -> (i32, bool) {
+		return st.probe_stat_fault(name)
+	}
+
+	@(private)
+	driver_evidence_begin :: proc() {
+		st.probe_begin()
+	}
+
+	@(private)
+	driver_evidence_end :: proc() {
+		st.probe_end()
+	}
+
+	// Negative control for the neighbour isolation check. RH_PEEK names a
+	// root-relative path that is opened and read during fresh creation.
+	@(private)
+	driver_peek :: proc(root_fd: i32) {
+		want := os.get_env_alloc("RH_PEEK", context.temp_allocator)
+		if want == "" {
+			return
+		}
+		path := strings.clone_to_cstring(want, context.temp_allocator)
+		fd := i32(sys_openat(posix.FD(root_fd), path, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+		if fd < 0 {
+			return
+		}
+		buf: [16]u8
+		_, _ = read_exact_fd(fd, buf[:])
+		close_fd(fd)
+	}
+
+	@(private)
 	driver_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
 		_ = ctx
+		if point == .After_Dispatch {
+			st.probe_note("dispatch", -1, "/dispatch")
+		}
 		driver_crash_barrier(point)
 		if point == .After_Create && os.get_env_alloc("RH_PAUSE_POINT", context.allocator) == "after_create" {
 			// The test parent resumes or kills this process during cleanup.
@@ -110,75 +153,156 @@ when RUNHOST_DRIVER {
 		return v, v > 0
 	}
 
+	// A refused clock request leaves with this code. A requested sample is never
+	// replaced by native time or by clock loss.
 	@(private)
-	driver_header :: proc() -> (start_ms: u64, deadline_ms: u64, ok: bool) {
+	DRIVER_CLOCK_EXIT :: 45
+
+	@(private)
+	Driver_Binding :: enum u8 {Absent, Invalid, Valid}
+
+	// The binding of RH_RUN_ID under RH_STORE. Absent means unconfigured or no
+	// binding file yet. Every other defect, for both formats, is Invalid.
+	@(private)
+	driver_header :: proc() -> (header: rs.Header, state: Driver_Binding) {
 		root := os.get_env_alloc("RH_STORE", context.allocator)
+		defer delete(root, context.allocator)
 		id_s := os.get_env_alloc("RH_RUN_ID", context.allocator)
+		defer delete(id_s, context.allocator)
 		if root == "" || id_s == "" {
-			return 0, 0, false
+			return {}, .Absent
 		}
 		id, id_ok := canonical_run_id(id_s)
 		if !id_ok {
-			return 0, 0, false
+			return {}, .Invalid
 		}
 		idname := id_hex(id)
-		hname_arr: [18]u8
-		copy(hname_arr[:2], "h-")
-		copy(hname_arr[2:], idname[:])
-		buf: [512]u8
-		n := copy(buf[:], root)
-		if n + 1 + 18 + 8 >= len(buf) {
-			return 0, 0, false
+		path := strings.concatenate({root, "/h-", string(idname[:]), "/binding"}, context.allocator)
+		defer delete(path, context.allocator)
+		if !os.exists(path) {
+			return {}, .Absent
 		}
-		buf[n] = '/'
-		n += 1
-		n += copy(buf[n:], string(hname_arr[:]))
-		buf[n] = '/'
-		n += 1
-		n += copy(buf[n:], "binding")
-		data, err := os.read_entire_file(string(buf[:n]), context.allocator)
-		if err != nil || len(data) != BINDING_BYTES {
-			return 0, 0, false
-		}
+		data, err := os.read_entire_file(path, context.allocator)
 		defer delete(data, context.allocator)
-		header, _, _, dok := decode_binding(data)
-		if !dok {
-			return 0, 0, false
+		if err != nil || len(data) != BINDING_BYTES {
+			return {}, .Invalid
 		}
-		return header.start_ms, header.deadline_ms, true
+		h, _, _, _, ok := decode_binding_any(data)
+		if !ok || h.identity.run_id != id {
+			return {}, .Invalid
+		}
+		return h, .Valid
+	}
+
+	// One line per injected sample: mode, run id, start, duration, value and
+	// validity. False when no evidence path is set or the line was not written.
+	@(private)
+	driver_evidence :: proc(mode: string, h: rs.Header, value: u64, valid: bool) -> bool {
+		path := os.get_env_alloc("RH_FAKE_EVIDENCE", context.allocator)
+		defer delete(path, context.allocator)
+		if path == "" {
+			return false
+		}
+		cpath := strings.clone_to_cstring(path, context.allocator)
+		defer delete(cpath, context.allocator)
+		fd := posix.open(cpath, {.WRONLY, .CREAT, .APPEND, .CLOEXEC, .NOFOLLOW}, {.IRUSR, .IWUSR})
+		if fd < 0 {
+			return false
+		}
+		defer posix.close(fd)
+		buf: [160]u8
+		b := Builder{buf = buf[:], ok = true}
+		bput(&b, mode)
+		flag: u64 = 1 if valid else 0
+		for field in ([?]u64{h.identity.run_id, h.start_ms, h.deadline_ms, value, flag}) {
+			bput(&b, " ")
+			bput_u64(&b, field)
+		}
+		bput(&b, "\n")
+		return b.ok && int(posix.write(fd, raw_data(buf[:]), uint(b.n))) == b.n
 	}
 
 	@(private)
+	driver_gate_armed: bool
+
+	// RH_FAKE_NOW is exact, regress or lost. RH_FAKE_STRICT is unset, immediate
+	// or gated. Unset keeps the fresh run bootstrap: native time until the
+	// binding exists. Immediate needs a valid binding on the first sample. Gated
+	// is native until the file RH_FAKE_GATE exists, then immediate for the rest
+	// of the process. Strict samples and every lost sample need evidence.
+	@(private)
 	driver_now_ms :: proc(ctx: rawptr) -> (u64, bool) {
 		_ = ctx
+		if ms, ok, handled := cut_clock_now(); handled {
+			return ms, ok
+		}
 		mode := os.get_env_alloc("RH_FAKE_NOW", context.allocator)
-		if mode == "exact" || mode == "regress" {
-			// The exact expiry instant must not overflow the
-			// addition: deadline is bounded by MAX_DEADLINE_MS
-			// and start is a real monotonic reading; fall back
-			// to the native clock if the sum would wrap.
-			start, deadline, ok := driver_header()
-			if ok {
-				if mode == "exact" {
-					if start <= max(u64) - deadline {
-						return start + deadline, true
-					}
-				} else if start > 0 {
-					return start - 1, true
-				}
+		defer delete(mode, context.allocator)
+		strict := os.get_env_alloc("RH_FAKE_STRICT", context.allocator)
+		defer delete(strict, context.allocator)
+		if mode == "" && strict == "" {
+			_, ok := fr.native_boot_uuid()
+			return fr.native_now_ms(), ok
+		}
+		if mode != "exact" && mode != "regress" && mode != "lost" {
+			driver__exit(DRIVER_CLOCK_EXIT)
+		}
+		switch strict {
+		case "":
+			if mode == "lost" {
+				driver__exit(DRIVER_CLOCK_EXIT)
 			}
+		case "immediate":
+		case "gated":
+			if !driver_gate_armed {
+				gate := os.get_env_alloc("RH_FAKE_GATE", context.allocator)
+				defer delete(gate, context.allocator)
+				if gate == "" {
+					driver__exit(DRIVER_CLOCK_EXIT)
+				}
+				if !os.exists(gate) {
+					_, ok := fr.native_boot_uuid()
+					return fr.native_now_ms(), ok
+				}
+				driver_gate_armed = true
+			}
+		case:
+			driver__exit(DRIVER_CLOCK_EXIT)
+		}
+		header, state := driver_header()
+		if state == .Absent && strict == "" {
 			return fr.native_now_ms(), true
 		}
-		uuid, ok := fr.native_boot_uuid()
-		_ = uuid
-		return fr.native_now_ms(), ok
+		if state != .Valid {
+			driver__exit(DRIVER_CLOCK_EXIT)
+		}
+		value: u64
+		valid := true
+		switch mode {
+		case "exact":
+			if header.start_ms > max(u64) - header.deadline_ms {
+				driver__exit(DRIVER_CLOCK_EXIT)
+			}
+			value = header.start_ms + header.deadline_ms
+		case "regress":
+			if header.start_ms == 0 {
+				driver__exit(DRIVER_CLOCK_EXIT)
+			}
+			value = header.start_ms - 1
+		case "lost":
+			value, valid = fr.native_now_ms(), false
+		}
+		if !driver_evidence(mode, header, value, valid) && strict != "" {
+			driver__exit(DRIVER_CLOCK_EXIT)
+		}
+		return value, valid
 	}
 
 	@(private)
 	driver_boot_uuid :: proc(ctx: rawptr) -> ([16]u8, bool) {
 		_ = ctx
 		uuid, ok := fr.native_boot_uuid()
-		if ok && os.get_env_alloc("RH_FAKE_BOOT", context.allocator) == "1" {
+		if ok && (cut.boot_flip || os.get_env_alloc("RH_FAKE_BOOT", context.allocator) == "1") {
 			uuid[0] ~= 0xff
 		}
 		return uuid, ok
@@ -257,6 +381,45 @@ rerun_race_binding :: proc(root: string, parent: u64) {
 
 @(private)
 RACE_BINDING_BYTE :: 100
+
+// Driver-only cut or pause at a named catalog start boundary. RH_CRASH_POINT
+// stops the process with exit 42. RH_PAUSE_POINT raises SIGSTOP so the parent
+// can act and then resume or kill it. Release builds compile this to nothing.
+// Names in use are catalog_after_select, catalog_before_snapshot,
+// catalog_after_snapshot, catalog_before_create and catalog_after_create.
+// Integer ids keep the point names out of binaries built without the driver.
+@(private)
+CATALOG_CUT_AFTER_SELECT :: 1
+@(private)
+CATALOG_CUT_BEFORE_SNAPSHOT :: 2
+@(private)
+CATALOG_CUT_AFTER_SNAPSHOT :: 3
+@(private)
+CATALOG_CUT_BEFORE_CREATE :: 4
+@(private)
+CATALOG_CUT_AFTER_CREATE :: 5
+
+@(private)
+catalog_cut :: proc(point: int) {
+	_ = point
+	when RUNHOST_DRIVER {
+		name: string
+		switch point {
+		case CATALOG_CUT_AFTER_SELECT: name = "catalog_after_select"
+		case CATALOG_CUT_BEFORE_SNAPSHOT: name = "catalog_before_snapshot"
+		case CATALOG_CUT_AFTER_SNAPSHOT: name = "catalog_after_snapshot"
+		case CATALOG_CUT_BEFORE_CREATE: name = "catalog_before_create"
+		case CATALOG_CUT_AFTER_CREATE: name = "catalog_after_create"
+		case: return
+		}
+		if os.get_env_alloc("RH_CRASH_POINT", context.allocator) == name {
+			driver__exit(42)
+		}
+		if os.get_env_alloc("RH_PAUSE_POINT", context.allocator) == name {
+			_ = posix.raise(posix.Signal(posix.SIGSTOP))
+		}
+	}
+}
 
 // Driver-only crash cut inside the model history publication. Release
 // builds compile this to nothing. name is "history_before_rename" or

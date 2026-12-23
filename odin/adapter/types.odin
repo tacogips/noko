@@ -502,7 +502,34 @@ Cleanup_State :: enum u8 {
 	Failed,
 }
 
+// Actual facts of the Miko turn, copied from agent.Outcome before it is freed.
+// `captured` is set only by run_step_core after agent.run_turn returned. A zero
+// value means no Miko result was observed, so nothing may be read as complete.
+// Only codes, counts and flags live here, never text, message or session data.
+Miko_Facts :: struct {
+	captured:        bool,
+	attempts:        u32, // out.attempts as reported by agent.run_turn
+	primary:         agent.Error_Kind, // out.err.kind
+	close:           agent.Error_Kind, // out.close_error.kind
+	primary_unknown: bool, // out.err.unknown_outcome
+	close_unknown:   bool, // out.close_error.unknown_outcome
+	stop:            Stop_Class, // classified from Miko's own stop reason
+	cause:           Stop_Cause, // adapter stop cause, None when no stop was recorded
+	published:       bool, // result text and usage were moved into the outcome
+}
+
+Stop_Cause :: enum u8 {
+	None,
+	Host_Cancel,
+	Sink_Closed,
+	Deadline,
+	Output_Limit,
+	Event_Limit,
+	Permission_Denied,
+}
+
 Step_Outcome :: struct {
+	miko:            Miko_Facts,
 	cleanup:         Cleanup_State,
 	cleanup_kind:    agent.Error_Kind,
 	cleanup_code:    i64,

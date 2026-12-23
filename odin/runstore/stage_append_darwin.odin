@@ -19,16 +19,23 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  // damaged source image outranks a mismatched successor record.
  hbytes: [HEADER_BYTES]u8
  if _, r := transfer_all_checked(source, hbytes[:], 0, false, transfer); r != .None {return {}, r}
- header, mode, decoded := decode_image_header(hbytes[:])
- if !decoded || header.identity != expected.identity || mode != expected.mode {return {}, .Corrupt}
+ header, contract, mode, decoded := decode_header_row(hbytes[:])
+ if !decoded || header.identity != expected.identity || contract != expected.contract || mode != expected.mode {return {}, .Corrupt}
  if record.identity != expected.identity || record.expected != expected.revision || record.revision != expected.revision+1 {return {}, .Invalid}
  // A window record is judged against the pin of its prefix after the copy.
- if mode == .Normal && !canonical_record_slots(record, header, record.revision) {return {}, .Invalid}
+ if mode == .Normal && !canonical_record_slots(record, header, record.revision, {}, contract) {return {}, .Invalid}
  pin := window_pin_start(mode)
  body := write_record_body(record)
- frame, digest, ok := encode_frame_envelope(body[:], expected.digest, image_version(mode))
+ frame: [FRAME_BYTES]u8
+ digest: Digest
+ ok: bool
+ if mode == .Window {
+  frame, digest, ok = encode_frame_version(body[:], expected.digest, IMAGE_VERSION_WINDOW)
+ } else {
+  frame, digest, ok = encode_frame_envelope(body[:], expected.digest, contract)
+ }
  if !ok {return {}, .Invalid}
- seal, seal_ok := encode_seal(record.revision, digest)
+ seal, seal_ok := encode_seal(record.revision, digest, contract)
  if !seal_ok {return {}, .Invalid}
  if _, good := transfer_all(candidate, hbytes[:], 0, true, transfer); !good {return {}, .IO}
  running: Digest
@@ -39,7 +46,7 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
   offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
   if _, r := transfer_all_checked(source, frame_buf[:], offset, false, transfer); r != .None {return {}, r}
-  next, prior_record, good := scan_frame(frame_buf[:], running, header, rev, mode, &pin)
+  next, prior_record, good := scan_frame(frame_buf[:], running, header, rev, contract, mode, &pin)
   if !good || terminal_seen {return {}, .Corrupt}
   if prior_record.terminal.cause != .None {terminal_seen = true}
   if _, written := transfer_all(candidate, frame_buf[:], offset, true, transfer); !written {return {}, .IO}
@@ -51,7 +58,7 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  prefix := u64(HEADER_BYTES)+(expected.revision-1)*FRAME_BYTES
  if _, good := transfer_all(candidate, frame[:], prefix, true, transfer); !good {return {}, .IO}
  if _, good := transfer_all(candidate, seal[:], prefix+FRAME_BYTES, true, transfer); !good {return {}, .IO}
- return {identity = expected.identity, revision = record.revision, digest = digest, terminal = record.terminal, mode = mode}, .None
+ return {identity = expected.identity, revision = record.revision, digest = digest, terminal = record.terminal, mode = mode, contract = contract}, .None
 }
 
 @(private)

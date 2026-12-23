@@ -32,6 +32,6 @@ run_http_step :: proc(
 	// An HTTP turn has no launcher, directory or environment.
 	return run_step_core(
 		agent.run_turn, driver, step, auth, Launch{}, limits, limits.clock, sink, cancel, a,
-		nil, nil, acp = false, protocol = false, cursor = false, http = true,
+		nil, nil, Entry.HTTP,
 	)
 }

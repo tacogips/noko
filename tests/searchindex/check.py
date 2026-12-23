@@ -1,0 +1,435 @@
+"""Gate for the R5 persistent search index (odin/searchindex, `noko search-index`).
+
+Usage (through `.raven/raven builds run -- python -B tests/searchindex/check.py NOKO`):
+NOKO is the speed build of the root binary. A debug build is made here.
+
+Stages: package boundaries, Lean proofs with a negative control, unit tests in
+checked and speed modes with fatal bad-memory detection and seeded policy
+defects, the operator registry and its consumer, Quint model checking and real
+ITF replay through the shipped decisions with mutant controls shrunk to minimal
+traces, then the built root binary in debug and speed on private stores:
+rebuild, sync, status, query, idempotent retries, deletion, revocation, stale
+snapshots, corruption, refusal with no output and a comparison with disposable
+search and a brute-force eligible-corpus reference. Plain search stays no-write.
+Logs and metrics stay under .raven. Scratch is private (RAVEN_RUN_DIR)."""
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+from local_quint import verify as verify_quint  # noqa: E402
+
+PKG = ROOT / "odin/searchindex"
+POLICY = PKG / "policy"
+TESTS = ROOT / "tests/searchindex"
+HAKO = ROOT / "vendor/hako"
+SEEDS = 20
+STEPS = 30
+MUTANTS = ("partial_swap", "early_advance", "skip_grant", "premature_reclaim", "ignored_tombstone")
+# The replay field that must differ per mutant.
+FIELD = {"partial_swap": "head_gen", "early_advance": "head_gen", "skip_grant": "status",
+         "premature_reclaim": "gens", "ignored_tombstone": "visible"}
+GOALS = ("neverPublish", "neverIncomplete", "neverBase", "neverGrant", "neverRevoked", "neverStale",
+         "neverRefused", "neverSeen")
+
+
+def load_cases():
+    spec = importlib.util.spec_from_file_location("searchcli_check", ROOT / "tests/searchcli/check.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT).stdout.strip()
+
+
+def main():
+    os.chdir(ROOT)
+    noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / ".raven/bin/noko"
+    scratch_root = os.environ.get("RAVEN_RUN_DIR")
+    if not scratch_root:
+        sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    (ROOT / ".raven").mkdir(exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix="searchindex-check.", dir=ROOT / ".raven"))
+    work = Path(os.path.realpath(tempfile.mkdtemp(prefix="searchindex-bin.", dir=scratch_root)))
+    print("evidence", evidence.relative_to(ROOT), flush=True)
+    summary = {"revision": git("rev-parse", "HEAD"), "steps": [], "quint_verify": []}
+
+    def run(name, argv, env=None, expect_fail=False, cwd=None):
+        log = evidence / (name + ".log")
+        merged = dict(os.environ, **(env or {}))
+        with log.open("x") as output:
+            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                                    timeout=3600, env=merged, cwd=cwd or ROOT)
+        text = log.read_text(errors="replace")
+        ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
+        summary["steps"].append({"name": name, "exit": result.returncode,
+                                 "expected_failure": expect_fail, "log": str(log.relative_to(ROOT))})
+        print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
+        if not ok:
+            raise RuntimeError(name + " failed:\n" + text[-3000:])
+        return text
+
+    def require(ok, detail):
+        if not ok:
+            raise ValueError(detail)
+
+    require((HAKO / ".raven/libhako_sqlite.a").exists(), "pinned SQLite archive missing (build:hako-sqlite)")
+
+    # --- package boundaries ------------------------------------------------------------
+    deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
+    shared = ["--forbid", "odin/adapter", "--forbid", "vendor/miko", "--forbid", "odin/cmd",
+              "--forbid", "odin/aicli", "--forbid", "odin/flowapi", "--forbid", "odin/runhost",
+              "--forbid", "odin/runstore", "--forbid", "odin/runstate", "--forbid", "odin/tui",
+              "--forbid", "odin/planhost", "--forbid", "odin/pdfcli", "--forbid", "odin/flowrun",
+              "--forbid", "odin/searchcli", "--forbid", "odin/knowledge"]
+    # The pure policy never reaches workboard. The package reuses odin/retrieval, which
+    # legitimately imports workboard, so only the policy keeps that forbid.
+    run("deps-policy", [sys.executable, "-B", deps, POLICY, *shared, "--forbid", "odin/workboard",
+                        "--forbid", HAKO / "search"])
+    run("deps-package", [sys.executable, "-B", deps, PKG, "--require", POLICY, "--require", HAKO / "search",
+                         "--require", "odin/retrieval", *shared])
+    run("deps-replay", [sys.executable, "-B", deps, PKG / "replay", "--require", POLICY,
+                        "--require", "vendor/raven/quint-odin", "--forbid", "odin/retrieval",
+                        "--forbid", "odin/workboard", "--forbid", HAKO / "search"])
+    # The compiler closure cannot forbid PKG because policy and replay live below it, so
+    # reject an import of the parent package text directly.
+    for source in sorted((PKG / "replay").glob("*.odin")):
+        require(re.search(r'^\s*import\s+(\w+\s+)?"(\.\./?|\.\./\.\./searchindex/?)"', source.read_text(), re.M) is None,
+                f"{source.name} imports the storage package")
+    run("deps-operator", [sys.executable, "-B", deps, ROOT / "odin/operator", "--forbid", "odin/searchcli",
+                          "--forbid", "odin/searchindex", "--forbid", "odin/aicli", "--forbid", "odin/adapter",
+                          "--forbid", "vendor"])
+    run("deps-root", [sys.executable, "-B", deps, ROOT / "odin/cmd/noko", "--require", "odin/operator",
+                      "--require", "odin/searchcli"])
+    for source in sorted(POLICY.glob("*.odin")):
+        text = source.read_text()
+        if source.name.endswith("_test.odin"):
+            continue
+        require(re.search(r"\b(core:os|core:sys|core:c|foreign|posix|sqlite3_\w+|getenv|get_env)\b", text) is None,
+                f"{source.name} reaches IO or the environment")
+    for source in sorted(PKG.glob("*.odin")):
+        text = source.read_text()
+        require(not re.search(r"\b(sqlite3_\w+|exec_sql|\"SELECT|\"INSERT)", text), f"{source.name} contains SQL")
+        require(re.search(r"\b(http|https|socket|connect|getenv|get_env|system\()", text) is None,
+                f"{source.name} reaches the network or environment")
+
+    # --- Lean ----------------------------------------------------------------------------
+    lean = PKG / "proofs/Searchindex.lean"
+    code = "\n".join(line for line in lean.read_text().splitlines() if not line.lstrip().startswith("--"))
+    for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "extern"):
+        require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
+    require(code.count("theorem") >= 10 and code.count("example") >= 15, "proof file lost theorems or witnesses")
+    run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
+    run("lean-negative-baseline", [ROOT / ".raven/raven", "lean", "prove", TESTS / "negative/Baseline.lean"])
+    run("lean-negative-control", [ROOT / ".raven/raven", "lean", "prove", TESTS / "negative/Control.lean"],
+        expect_fail=True)
+
+    # --- unit tests: checked and speed builds, bad memory fatal --------------------------
+    env = {"TMPDIR": str(work)}
+    flags = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
+    for label, pkg in (("policy", POLICY), ("package", PKG), ("searchcli", ROOT / "odin/searchcli")):
+        for mode in ("none", "speed"):
+            run(f"unit-{label}-{mode}", ["odin", "test", pkg, *flags, f"-o:{mode}", f"-out:{work}/unit-{label}-{mode}"],
+                env=env)
+    for mutant in MUTANTS:
+        text = run("unit-control-" + mutant,
+                   ["odin", "test", POLICY, "-vet", "-o:none", f"-define:SEARCHINDEX_MUTANT={mutant}",
+                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"], expect_fail=True, env=env)
+        require("policy_test" in text or "FAILED" in text or "failed" in text, f"control {mutant} failed oddly")
+    for pkg in ("odin/retrieval", "odin/operator"):
+        run("unit-" + pkg.split("/")[-1], ["odin", "test", pkg, *flags, "-o:none",
+                                           f"-out:{work}/{pkg.split('/')[-1]}"], env=env)
+    run("operator-consumer-build", ["odin", "build", ROOT / "tests/operator_consumer", "-vet", "-vet-packages:main",
+                                    "-o:speed", f"-out:{work}/operator-consumer"])
+    run("operator-consumer", [work / "operator-consumer"])
+
+    # --- Quint model and replay through the shipped decisions ------------------------
+    model = PKG / "model.qnt"
+    run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
+    witnesses = run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$",
+                                         "--out-itf", str(evidence / "{test}.itf.json")])
+    require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
+    traces = sorted(evidence.glob("*_run*.itf.json")) or sorted(evidence.glob("*.itf.json"))
+    require(len(traces) >= 14, "expected a trace per named witness")
+    for seed in range(1, SEEDS + 1):
+        target = evidence / f"seed-{seed}.itf.json"
+        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                    "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
+                                    "--out-itf", str(target)])
+        traces.append(target)
+    for name, invariant, expect in (("quint-depth8", "safe", "safe"),
+                                    *(("quint-reach-" + goal, goal, "reachable") for goal in GOALS)):
+        verify_quint(model.resolve(), invariant, 8, expect, work, evidence, name, sink=summary["quint_verify"])
+        print(name, "accepted", flush=True)
+    accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
+    require(accepted == {"quint-depth8", *("quint-reach-" + goal for goal in GOALS)}, "not all Quint checks accepted")
+    clean = work / "replay-clean"
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    for mutant in MUTANTS:
+        binary = work / ("replay-" + mutant)
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+                                         f"-define:SEARCHINDEX_MUTANT={mutant}", f"-out:{binary}"])
+        failing = None
+        for trace in traces:
+            log = evidence / f"control-{mutant}-{trace.stem}.log"
+            with log.open("x") as output:
+                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
+            if result.returncode != 0 and FIELD[mutant] in log.read_text(errors="replace"):
+                failing = trace
+                break
+        require(failing is not None, f"control {mutant} never failed the {FIELD[mutant]} comparison")
+        minimized = evidence / f"minimized-{mutant}.itf.json"
+        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+            env={"RAVEN_RUNNER_BIN": str(binary), "RAVEN_RUN_DIR": str(work)})
+        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
+        run("minimized-" + mutant + "-clean", [clean, minimized], env={"RAVEN_RUN_DIR": str(work)})
+        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
+    run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+
+    # --- built binaries: debug and speed -----------------------------------------------------
+    debug = work / "noko-debug"
+    run("build-noko-debug", ["odin", "build", ROOT / "odin/cmd/noko", "-vet", "-vet-packages:main,searchcli,operator,searchindex",
+                             "-o:none", "-debug", f"-out:{debug}"])
+    fixture = work / "fixture"
+    run("build-fixture", ["odin", "build", ROOT / "tests/searchcli/fixture", "-vet", "-o:speed", f"-out:{fixture}"])
+    run("operator-discovery", [sys.executable, "-B", ROOT / "odin/operator/tests/check.py", noko])
+    base = load_cases()
+    metrics = {"binaries": {}}
+    for label, binary in (("debug", debug), ("speed", noko)):
+        cases = IndexCases(base, binary, fixture, work / ("cases-" + label), evidence)
+        cases.run_all()
+        metrics["binaries"][label] = cases.metrics
+        require(not cases.fails, f"{label} CLI failures:\n" + "\n".join(cases.fails))
+    summary["metrics"] = metrics
+    (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+    print("SEARCHINDEX_METRICS", json.dumps(metrics))
+    print("searchindex check passed", (evidence / "summary.json").relative_to(ROOT))
+
+
+def build_cases(base):
+    return base.Cases
+
+
+class IndexCases:
+    """Wraps the shared store fixture helpers with the search-index commands."""
+
+    def __init__(self, base, noko, fixture, path, evidence):
+        self.base = base
+        self.c = base.Cases(noko, fixture, path, evidence)
+        self.fails = self.c.fails
+        self.metrics = self.c.metrics
+        self.metrics.update({"recall": None, "query_ms": [], "index_bytes": None})
+
+    def check(self, cond, what):
+        self.c.check(cond, what)
+
+    def idx(self, name):
+        path = self.c.base / ("idx-" + name)
+        path.mkdir(mode=0o700, exist_ok=True)
+        os.chmod(path, 0o700)
+        return path
+
+    def stores(self):
+        return [*self.c.board_args(), *self.c.know_args()]
+
+    def index(self, action, idx, *extra, stores=True):
+        args = ["search-index", action, "--index", str(idx)]
+        if stores:
+            args += self.stores()
+        return self.c.noko_run([*args, *extra])
+
+    def query(self, idx, *words, output="json"):
+        start = time.monotonic()
+        done = self.index("query", idx, "--output", output, *words)
+        self.metrics["query_ms"].append((time.monotonic() - start) * 1000)
+        return done
+
+    def keys_of(self, done):
+        try:
+            return sorted(h["doc_key"] for h in json.loads(done.stdout)["results"])
+        except (ValueError, KeyError):
+            return None
+
+    def disposable(self, *words):
+        done = self.c.search(*self.stores(), "--output", "json", *words)
+        return self.keys_of(done)
+
+    def tree_sans(self, idx):
+        return self.base.tree(self.c.base / "std")
+
+    def run_all(self):
+        c = self.c
+        c.standard()
+        stores_before = self.base.tree(c.base / "std")
+        idx = self.idx("main")
+        self.help_and_grammar()
+        self.status_before_build(idx)
+        self.rebuild_query_equal(idx)
+        self.sync_cycle(idx)
+        self.refusals(idx)
+        self.corruption(idx)
+        self.differential()
+        self.check(self.base.tree(c.base / "std") == stores_before, "index actions changed the stores")
+        self.check(os.listdir(c.cwd) == [] and os.listdir(c.home) == [], "search-index wrote into cwd or HOME")
+        c.finish_metrics() if hasattr(c, "finish_metrics") else None
+
+    def help_and_grammar(self):
+        done = self.c.noko_run(["search-index", "--help"])
+        self.check(done.returncode == 0 and b"search-index" in done.stdout, "search-index help")
+        done = self.c.noko_run(["search-index"])
+        self.check(done.returncode == 2 and done.stdout == b"", "missing action is a usage error")
+        done = self.c.noko_run(["search-index", "rebuild"])
+        self.check(done.returncode == 2 and done.stdout == b"", "missing --index is a usage error")
+        done = self.c.noko_run(["search", "--index", str(self.idx("g")), "quartzneedle"])
+        self.check(done.returncode == 2 and done.stdout == b"", "plain search must reject --index")
+        done = self.index("rebuild", self.idx("g"), "quartzneedle")
+        self.check(done.returncode == 2 and done.stdout == b"", "rebuild must reject query words")
+
+    def status_before_build(self, idx):
+        done = self.index("status", idx)
+        self.check(done.returncode == 1 and done.stdout == b"", "status of an empty index fails with no output")
+        done = self.query(idx, "quartzneedle")
+        self.check(done.returncode == 1 and done.stdout == b"", "query of an empty index never falls back")
+
+    def rebuild_query_equal(self, idx):
+        done = self.index("rebuild", idx, "--output", "json")
+        self.check(done.returncode == 0, f"rebuild: {done.returncode} {done.stderr!r}")
+        try:
+            report = json.loads(done.stdout)
+        except ValueError:
+            report = {}
+        self.check(report.get("generation") == 1 and report.get("docs", 0) >= 2, f"rebuild report {report}")
+        self.check(report.get("unchanged") is False, "first rebuild is not unchanged")
+        for words in (["quartzneedle"], ["日本"], ["日本語の検索"], ["note"]):
+            got = self.keys_of(self.query(idx, *words))
+            want = self.disposable(*words)
+            self.check(got is not None and got == want, f"query {words} differs from disposable search: {got} {want}")
+        status = self.index("status", idx, "--output", "json")
+        try:
+            info = json.loads(status.stdout)
+        except ValueError:
+            info = {}
+        self.check(status.returncode == 0 and info.get("fresh") is True, f"status after rebuild {status.stdout[:200]!r}")
+        total = sum(f.stat().st_size for f in idx.rglob("*") if f.is_file())
+        self.metrics["index_bytes"] = total
+        raw = status.stdout + done.stdout
+        self.check(b"quartzneedle" not in raw and str(idx).encode() not in raw, "reports leak data or paths")
+
+    def sync_cycle(self, idx):
+        c = self.c
+        done = self.index("sync", idx, "--output", "json")
+        self.check(done.returncode == 0 and json.loads(done.stdout).get("unchanged") is True,
+                   f"sync of a fresh index is an idempotent no-op: {done.stdout[:200]!r}")
+        c.apply(c.board, c.know, ["task\ttopic:ops\tpurpleharbor task"])
+        stale = self.query(idx, "purpleharbor")
+        self.check(stale.returncode == 1 and stale.stdout == b"", "query against stale index refuses with no output")
+        done = self.index("sync", idx, "--output", "json")
+        self.check(done.returncode == 0 and json.loads(done.stdout).get("generation") == 2, "sync publishes generation 2")
+        got = self.keys_of(self.query(idx, "purpleharbor"))
+        self.check(got == self.disposable("purpleharbor") and got, "synced query sees the new task")
+        c.apply(c.board, c.know, ["delete\t1\t1\tops"])
+        self.check(self.query(idx, "日本語").returncode == 1, "deleted note leaves the index stale")
+        done = self.index("sync", idx, "--output", "json")
+        self.check(done.returncode == 0, "sync after delete")
+        self.check(self.keys_of(self.query(idx, "日本語")) == self.disposable("日本語"), "tombstoned note is gone")
+        retry = self.index("sync", idx, "--output", "json")
+        self.check(retry.returncode == 0 and json.loads(retry.stdout).get("unchanged") is True, "retry is idempotent")
+        done = self.index("rebuild", idx, "--output", "json")
+        self.check(done.returncode == 0 and json.loads(done.stdout).get("generation", 0) >= 3, "rebuild advances")
+
+    def refusals(self, idx):
+        c = self.c
+        # A narrower caller scope never sees rows of a wider build.
+        narrow = ["search-index", "query", "--index", str(idx), "--board", str(c.board), "--board-topic", "ops",
+                  "--output", "json", "purpleharbor"]
+        done = c.noko_run(narrow)
+        self.check(done.returncode in (0, 1), "narrow query exits cleanly")
+        if done.returncode == 0:
+            self.check(self.keys_of(done) == self.disposable_board("purpleharbor"), "narrow query leaks no knowledge rows")
+        other = self.idx("other-binding")
+        done = c.noko_run(["search-index", "sync", "--index", str(other), *self.stores()])
+        self.check(done.returncode == 1 and done.stdout == b"", "sync without a base refuses")
+        # The index directory may never be a store directory.
+        done = c.noko_run(["search-index", "rebuild", "--index", str(c.board), *self.stores()])
+        self.check(done.returncode != 0 and done.stdout == b"", "index inside a store is refused")
+        loose = self.idx("loose")
+        os.chmod(loose, 0o755)
+        done = self.index("rebuild", loose)
+        self.check(done.returncode != 0 and done.stdout == b"", "non-private index directory refused")
+
+    def disposable_board(self, *words):
+        done = self.c.search(*self.c.board_args(), "--output", "json", *words)
+        return self.keys_of(done)
+
+    def corruption(self, idx):
+        heads = idx / "head"
+        if not heads.exists():
+            self.check(False, "head missing after rebuild")
+            return
+        original = heads.read_bytes()
+        heads.write_bytes(original[:-3] + b"zzz")
+        done = self.index("status", idx)
+        self.check(done.returncode == 1 and done.stdout == b"", "corrupt head is refused")
+        done = self.query(idx, "quartzneedle")
+        self.check(done.returncode == 1 and done.stdout == b"", "corrupt head never ranks")
+        heads.write_bytes(original)
+        gens = sorted(p for p in idx.iterdir() if p.name.startswith("gen-"))
+        live = None
+        for gen in gens:
+            if (gen / "literal.db").exists():
+                live = gen / "literal.db"
+        if live is not None:
+            data = live.read_bytes()
+            live.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            done = self.query(idx, "quartzneedle")
+            self.check(done.returncode == 1 and done.stdout == b"", "flipped database byte is refused")
+            live.write_bytes(data)
+        self.check(self.query(idx, "quartzneedle").returncode == 0, "restored index serves again")
+
+    def differential(self):
+        """Independent corpus: brute-force substring reference against the persistent index."""
+        c = self.c
+        c.board, c.know = c.world("diff")
+        lines, docs = [], {}
+        words = ["alpha", "beta", "gammaray", "日本語", "検索", "éclair", "naïve", "zeta"]
+        for i in range(1, 13):
+            text = " ".join(words[(i * 3 + j) % len(words)] for j in range(3)) + f" token{i}"
+            lines.append("task\ttopic:ops\t" + text)
+            docs[("task", i)] = text
+        # Combining marks: decomposed and precomposed forms are distinct literal text.
+        for extra in ("café combiningmark", "café precomposedmark", "ka゙na combiningkana"):
+            lines.append("task\ttopic:ops\t" + extra)
+            docs[("task", len(docs) + 1)] = extra
+        c.apply(c.board, c.know, lines)
+        idx = self.idx("diff")
+        done = self.index("rebuild", idx)
+        self.check(done.returncode == 0, "differential rebuild")
+        hits = total = 0
+        for word in ("alpha", "gammaray", "日本", "検索", "token7", "zeta", "naïve",
+                     "café", "café", "ka゙", "combiningmark"):
+            reference = sorted(k for k, t in docs.items() if word in t)
+            got = self.keys_of(self.query(idx, word))
+            total += 1
+            if got is not None and len(got) == len(reference):
+                hits += 1
+            self.check(got == self.disposable(word), f"differential {word} differs from disposable search")
+        self.metrics["recall"] = hits / total if total else None
+        self.check(hits == total, f"recall {hits}/{total} against the brute-force reference")
+        if self.metrics["query_ms"]:
+            ordered = sorted(self.metrics["query_ms"])
+            self.metrics["query_p95_ms"] = ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))]
+
+
+if __name__ == "__main__":
+    main()

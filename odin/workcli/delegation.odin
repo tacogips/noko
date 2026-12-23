@@ -22,7 +22,11 @@ Verb_Kind :: enum u8 {
 	Status,
 	Monitor,
 	Edit,
+	Approve,
 }
+
+// The private app root of proposal resolution when --store is omitted.
+DRONE_ROOT_ENV :: "NOKO_DRONE_ROOT"
 
 Verb :: struct {
 	group, action: string,
@@ -45,6 +49,7 @@ VERBS := [?]Verb {
 	{"drone", "monitor", .Monitor, .None},
 	{"drone", "answer", .Edit, .Answer},
 	{"drone", "cancel", .Edit, .Cancel},
+	{"drone", "approve", .Approve, .Approve},
 	{"work", "accept", .Edit, .Accept},
 	{"work", "reject", .Edit, .Reject},
 	{"work", "supersede", .Edit, .Supersede},
@@ -74,6 +79,8 @@ Flag :: enum u8 {
 	Expected,
 	Request,
 	Signature,
+	// Only `drone approve` accepts it.
+	Decline,
 }
 
 Flags :: bit_set[Flag;u32]
@@ -102,6 +109,46 @@ FLAG_NAMES := [Flag]string {
 	.Expected  = "--expected",
 	.Request   = "--request",
 	.Signature = "--signature",
+	.Decline   = "--reject",
+}
+
+Approve_Args :: struct {
+	id:       string, // borrowed from argv
+	store:    string, // empty when --store is omitted
+	decision: wb.Proposal_Decision,
+	json:     bool,
+}
+
+// args are the arguments after `approve`: one proposal id and the options in any
+// order, each at most once.
+parse_approve :: proc(args: []string) -> (p: Approve_Args, ok: bool) {
+	seen: Flags
+	i := 0
+	for i < len(args) {
+		arg := args[i]
+		i += 1
+		flag: Flag
+		switch arg {
+		case FLAG_NAMES[.Store]: flag = .Store
+		case FLAG_NAMES[.Json]: flag = .Json
+		case FLAG_NAMES[.Decline]: flag = .Decline
+		case:
+			if p.id != "" || !wb.proposal_id_valid(arg) {return {}, false}
+			p.id = arg
+			continue
+		}
+		if flag in seen {return {}, false}
+		seen += {flag}
+		#partial switch flag {
+		case .Store:
+			if i >= len(args) || !path_ok(args[i]) {return {}, false}
+			p.store = args[i]
+			i += 1
+		case .Json: p.json = true
+		case .Decline: p.decision = .Reject
+		}
+	}
+	return p, p.id != ""
 }
 
 MAX_ENVELOPE :: 16 * 1024
@@ -143,6 +190,9 @@ allowed_flags :: proc(v: Verb) -> (allowed, required: Flags) {
 		required += {.Attempt, .Epoch}
 		allowed += {.Attempt, .Epoch}
 	case .Status:
+	case .Approve:
+		// Parsed by parse_approve, which has its own closed grammar.
+		return {}, {}
 	case .Edit:
 		// Missing authority is a denial, decided later, not a usage error.
 		required += {.Request, .Signature}
@@ -212,6 +262,10 @@ usage_line :: proc(b: ^Buffer, v: Verb) {
 	put(b, v.group)
 	put(b, " ")
 	put(b, v.action)
+	if v.kind == .Approve {
+		put(b, " <proposal-id> [--reject] [--store DIR] [--json]\n")
+		return
+	}
 	put(b, " --store DIR --topics DIR --bot B --topic topic:SLUG")
 	if v.kind != .List {put(b, " --task T --name NAME")}
 	switch v.kind {
@@ -221,6 +275,7 @@ usage_line :: proc(b: ^Buffer, v: Verb) {
 	case .Status:
 	case .Edit:
 		put(b, " EDIT")
+	case .Approve:
 	}
 	put(b, " [--json]\n")
 }

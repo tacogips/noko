@@ -146,6 +146,9 @@ Gen_Serve :: struct {
 	// Counters of the gates, read by tests and by nothing else.
 	executes:      int,
 	reads:         int,
+	// Set only by the console variant. Both stay nil for the receipt reader.
+	console:       rawptr,
+	executor:      transport.Execute_Proc,
 }
 
 gen_clock :: proc(g: ^Gen_Serve) -> u64 {
@@ -351,7 +354,9 @@ gen_call_end :: proc(g: ^Gen_Serve, serr: transport.Serve_Error) {
 
 gen_worker :: proc(t: ^thread.Thread) {
 	g := cast(^Gen_Serve)t.data
-	_, serr := transport.serve_one_with_executor(g.listener, gen_execute, rawptr(g), gen_identify, rawptr(g), runtime_limits(), context.allocator)
+	execute: transport.Execute_Proc = gen_execute
+	if g.executor != nil { execute = g.executor }
+	_, serr := transport.serve_one_with_executor(g.listener, execute, rawptr(g),gen_identify, rawptr(g), runtime_limits(), context.allocator)
 	gen_call_end(g, serr)
 }
 
@@ -506,6 +511,8 @@ gen_boot_secret :: proc(g: ^Gen_Serve) -> bool {
 
 // Entry for argv after `workflow serve` when it begins with --generation.
 generation_serve_main :: proc(tail: []string) -> int {
+	// The console variant appends `--console PROFILE` and mounts only its queries.
+	if len(tail) == 8 && tail[6] == "--console" { return console_serve_main(tail) }
 	opts, help, ok := generation_serve_parse(tail)
 	if !ok {
 		_ = pdfcli.write_all(.Err, GEN_USAGE)

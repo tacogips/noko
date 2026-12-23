@@ -32,6 +32,13 @@ Operation :: enum u8 {
 	Accept,
 	Reopen,
 	Handover_Show,
+	// Hierarchy and prerequisites. Appended after every earlier ordinal.
+	Tree,
+	Dependencies,
+	Unlink,
+	Depend,
+	Undepend,
+	Unblock,
 }
 
 @(rodata)
@@ -57,6 +64,12 @@ OP_NAMES := [Operation]string {
 	.Accept   = "accept",
 	.Reopen   = "reopen",
 	.Handover_Show = "handover-show",
+	.Tree     = "tree",
+	.Dependencies = "dependencies",
+	.Unlink   = "unlink",
+	.Depend   = "depend",
+	.Undepend = "undepend",
+	.Unblock  = "unblock",
 }
 
 op_name :: proc "contextless" (op: Operation) -> string {
@@ -82,7 +95,8 @@ is_edit :: proc "contextless" (op: Operation) -> bool {
 	switch op {
 	case .Register, .Create, .Retitle, .Move, .Locate, .Unlocate, .Status, .Link, .Comment, .Promote: return true
 	case .Assign, .Deliver, .Reject, .Retry, .Supersede, .Accept, .Reopen: return true
-	case .List, .Lanes, .Show, .Handover_Show: return false
+	case .Unlink, .Depend, .Undepend, .Unblock: return true
+	case .List, .Lanes, .Show, .Handover_Show, .Tree, .Dependencies: return false
 	}
 	return false
 }
@@ -149,6 +163,36 @@ Show_Req :: struct {
 	task:  wb.Task_ID,
 }
 
+Tree_Req :: struct {
+	topic: wb.Topic_ID,
+	root:  wb.Task_ID,
+	depth: int, // 0 through MAX_ROWS - 1
+}
+Dependencies_Req :: struct {
+	topic: wb.Topic_ID,
+	task:  wb.Task_ID,
+}
+Unlink_Req :: struct {
+	topic: wb.Topic_ID,
+	from:  wb.Task_ID,
+	to:    wb.Task_ID,
+}
+Depend_Req :: struct {
+	topic:    wb.Topic_ID,
+	task:     wb.Task_ID,
+	required: wb.Task_ID,
+}
+Undepend_Req :: struct {
+	topic:    wb.Topic_ID,
+	task:     wb.Task_ID,
+	required: wb.Task_ID,
+}
+Unblock_Req :: struct {
+	topic:    wb.Topic_ID,
+	task:     wb.Task_ID,
+	revision: u64,
+}
+
 Request :: union {
 	Register_Req,
 	Create_Req,
@@ -165,6 +209,30 @@ Request :: union {
 	Show_Req,
 	Handover_Req,
 	Handover_Show_Req,
+	Select_Req,
+	External_Link_Req,
+	Tree_Req,
+	Dependencies_Req,
+	Unlink_Req,
+	Depend_Req,
+	Undepend_Req,
+	Unblock_Req,
+}
+
+// A list narrowed by placement or current status. A nonzero parent selects its
+// direct children. children with no parent selects the topic anchor's.
+Select_Req :: struct {
+	topic:    wb.Topic_ID,
+	parent:   wb.Task_ID,
+	children: bool,
+	status:   Maybe(wb.Status),
+}
+// One external reference under the link grant. It is not a task edge.
+External_Link_Req :: struct {
+	topic:  wb.Topic_ID,
+	task:   wb.Task_ID,
+	kind:   wb.Target_Kind,
+	target: string,
 }
 
 // The operation is derived from the tag alone, never from a grant.
@@ -185,6 +253,14 @@ operation_of :: proc(req: Request) -> (Operation, bool) {
 	case Show_Req: return .Show, true
 	case Handover_Req: return action_operation(r.signed.action)
 	case Handover_Show_Req: return .Handover_Show, true
+	case Select_Req: return .List, true
+	case External_Link_Req: return .Link, true
+	case Tree_Req: return .Tree, true
+	case Dependencies_Req: return .Dependencies, true
+	case Unlink_Req: return .Unlink, true
+	case Depend_Req: return .Depend, true
+	case Undepend_Req: return .Undepend, true
+	case Unblock_Req: return .Unblock, true
 	}
 	return .Register, false
 }
@@ -206,6 +282,14 @@ topic_of :: proc(req: Request) -> (wb.Topic_ID, bool) {
 	case Show_Req: return r.topic, true
 	case Handover_Req: return r.signed.topic, true
 	case Handover_Show_Req: return r.topic, true
+	case Select_Req: return r.topic, true
+	case External_Link_Req: return r.topic, true
+	case Tree_Req: return r.topic, true
+	case Dependencies_Req: return r.topic, true
+	case Unlink_Req: return r.topic, true
+	case Depend_Req: return r.topic, true
+	case Undepend_Req: return r.topic, true
+	case Unblock_Req: return r.topic, true
 	}
 	return {}, false
 }
@@ -288,6 +372,7 @@ Query :: struct {
 	op:    Operation,
 	topic: wb.Topic_ID,
 	task:  wb.Task_ID,
+	depth: int, // Tree only
 }
 Dispatch :: struct {
 	op:       Operation,
@@ -341,6 +426,11 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 	if !is_edit(op) {
 		q := Query{op = op, topic = topic}
 		if s, ok := req.(Show_Req); ok {q.task = s.task}
+		if s, ok := req.(Tree_Req); ok {
+			if s.depth < 0 || s.depth >= wb.MAX_ROWS {return Reject{op, .Denied_Operation}}
+			q.task, q.depth = s.root, s.depth
+		}
+		if s, ok := req.(Dependencies_Req); ok {q.task = s.task}
 		if s, ok := req.(Handover_Show_Req); ok {
 			if why := handover_show_refusal(facts); why != .None {return Reject{op, why}}
 			q.task = s.task
@@ -376,8 +466,13 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 		case .Open:
 		}
 		cmd = wb.Promote{topic = r.topic, task = r.task, comment = r.comment}
+	case Unlink_Req: cmd = wb.Remove_Link{topic = r.topic, from = r.from, to = r.to}
+	case Depend_Req: cmd = wb.Add_Dependency{topic = r.topic, task = r.task, required = r.required}
+	case Undepend_Req: cmd = wb.Remove_Dependency{topic = r.topic, task = r.task, required = r.required}
+	case Unblock_Req: cmd = wb.Unblock{id = r.task, expected_revision = r.revision}
 	case Handover_Req: return Signed_Dispatch{op = op, req = r.signed, sig = r.sig, expected = cap.expected}
-	case List_Req, Lanes_Req, Show_Req, Handover_Show_Req: return Reject{op, .Denied_Operation}
+	case External_Link_Req: cmd = wb.Add_External{topic = r.topic, task = r.task, kind = r.kind, target = r.target}
+	case List_Req, Lanes_Req, Show_Req, Handover_Show_Req, Select_Req, Tree_Req, Dependencies_Req: return Reject{op, .Denied_Operation}
 	}
 	return Dispatch{op = op, command = cmd, expected = cap.expected}
 }
@@ -409,6 +504,14 @@ facts_of :: proc(s: ^wb.State, req: Request) -> Facts {
 	case Show_Req: f.a = task_ref(s, topic, r.task)
 	case Handover_Req: f.a = task_ref(s, topic, r.signed.task)
 	case Handover_Show_Req: f.a = task_ref(s, topic, r.task)
+	case Select_Req: f.a = task_ref(s, topic, r.parent)
+	case External_Link_Req: f.a = task_ref(s, topic, r.task)
+	case Tree_Req: f.a = task_ref(s, topic, r.root)
+	case Dependencies_Req: f.a = task_ref(s, topic, r.task)
+	case Unlink_Req: f.a, f.b = task_ref(s, topic, r.from), task_ref(s, topic, r.to)
+	case Depend_Req: f.a, f.b = task_ref(s, topic, r.task), task_ref(s, topic, r.required)
+	case Undepend_Req: f.a, f.b = task_ref(s, topic, r.task), task_ref(s, topic, r.required)
+	case Unblock_Req: f.a = task_ref(s, topic, r.task)
 	}
 	return f
 }

@@ -21,6 +21,7 @@ apply :: proc(o: ^Owner, caller: Caller, key: Request_ID, change: Change, a: mem
  active := true
  defer if active { if sql_rollback(o.db) != .None { o.quarantined = true } }
  if err = sql_check_authority(o.db, o.root.authority); err != .None { return {}, err }
+ if err = check_layout(o.db, o.root.authority); err != .None { return {}, err }
  replay, re := query_receipt(o, caller, key, &fingerprint, a)
  if re == .None {
   if sql_rollback(o.db) != .None { o.quarantined = true; release_receipt(&replay); active = false; return {}, .Unknown }
@@ -42,22 +43,36 @@ apply :: proc(o: ^Owner, caller: Caller, key: Request_ID, change: Change, a: mem
  if rerr != .None { return {}, rerr }
  success := false
  defer if !success { release_receipt(&receipt) }
- for p in prepared[:len(change.items)] {
-  err = append_snapshot(o, p.head, change.intent, p.restore, receipt.commit, p.revision, p.instance, p.bytes)
-  if err != .None { return {}, err }
-  _ = durability_fault("apply-between-items-v1")
- }
- if err = advance_commit(o.db, limits.high_water); err != .None { return {}, err }
- if err = store_receipt(o, caller, change, fingerprint, receipt); err != .None { return {}, err }
- _ = durability_fault("apply-after-receipt-v1")
- if err = guard_check(&guard); err != .None { return {}, err }
- if err = sql_check_authority(o.db, o.root.authority); err != .None { return {}, err }
- _ = sqlite3_commit_hook(o.db, sql_commit_hook, &guard)
- defer _ = sqlite3_commit_hook(o.db, nil, nil)
- _ = durability_fault("apply-before-commit-v1")
- if err = sql_execute(o.db, "COMMIT"); err != .None { o.quarantined = true; _ = sql_rollback(o.db); active = false; return {}, .Unknown }
- active = false
- _ = durability_fault("apply-after-commit-v1")
+ if err = publish_prepared(o, caller, change, fingerprint, prepared[:len(change.items)], receipt, limits.high_water); err != .None { return {}, err }
+ if err = commit_publication(o, &guard, &active); err != .None { return {}, err }
  success = true
  return receipt, .None
+}
+
+// The single publication body. The caller holds BEGIN IMMEDIATE.
+@(private)
+publish_prepared :: proc(o: ^Owner, caller: Caller, change: Change, fingerprint: Digest, prepared: []Prepared_Revision, receipt: Receipt, high_water: i64) -> Error {
+ for p in prepared {
+  if err := append_snapshot(o, p.head, change.intent, p.restore, receipt.commit, p.revision, p.instance, p.bytes); err != .None { return err }
+  _ = durability_fault("apply-between-items-v1")
+ }
+ if err := advance_commit(o.db, high_water); err != .None { return err }
+ if err := store_receipt(o, caller, change, fingerprint, receipt); err != .None { return err }
+ _ = durability_fault("apply-after-receipt-v1")
+ return .None
+}
+
+// Commit under the identity, cancellation and deadline guard. active is cleared
+// once no rollback is owed by the caller.
+@(private)
+commit_publication :: proc(o: ^Owner, guard: ^Operation_Guard, active: ^bool) -> Error {
+ if err := guard_check(guard); err != .None { return err }
+ if err := sql_check_authority(o.db, o.root.authority); err != .None { return err }
+ _ = sqlite3_commit_hook(o.db, sql_commit_hook, guard)
+ defer _ = sqlite3_commit_hook(o.db, nil, nil)
+ _ = durability_fault("apply-before-commit-v1")
+ if sql_execute(o.db, "COMMIT") != .None { o.quarantined = true; _ = sql_rollback(o.db); active^ = false; return .Unknown }
+ active^ = false
+ _ = durability_fault("apply-after-commit-v1")
+ return .None
 }

@@ -45,9 +45,34 @@ module discovery {
     "noko.workflow.serve.managed.catalog", "noko.workflow.serve.managed.runtime",
     "noko.specialist", "noko.drone",
     // Worker placement, appended at 115 to 118 with every observable pinned.
-    "noko.worker.classify", "noko.worker.resume", "noko.worker.cancel", "noko.worker.inspect"
+    "noko.worker.classify", "noko.worker.resume", "noko.worker.cancel", "noko.worker.inspect",
+    // Local object storage, appended at 119 to 123 with every observable pinned.
+    "noko.storage.put", "noko.storage.get", "noko.storage.head", "noko.storage.list", "noko.storage.delete",
+    // Event reconciliation at 124 and hook intake at 125, every observable pinned.
+    "noko.events.reconcile", "noko.hook.intake",
+    // Persistent search index, appended at 126 to 129 with every observable pinned.
+    "noko.search-index.rebuild", "noko.search-index.sync", "noko.search-index.status", "noko.search-index.query",
+    // Local routine registry, appended at 130 to 138 with every observable pinned.
+    "noko.routine.create", "noko.routine.inspect", "noko.routine.list", "noko.routine.disable",
+    "noko.routine.set-status", "noko.routine.set-overlap-policy", "noko.routine.complete",
+    "noko.routine.delete", "noko.routine.serve",
+    // Work deliverables at 139 to 141 and hierarchy actions at 142 to 147, every observable pinned.
+    "noko.work.deliverable-record", "noko.work.deliverable-list", "noko.work.deliverable-verify",
+    "noko.work.tree", "noko.work.dependencies", "noko.work.unlink", "noko.work.depend",
+    "noko.work.undepend", "noko.work.unblock",
+    // Manual reconcile, appended last at 148 with every observable pinned.
+    "noko.workflow.reconcile"
   ]
-  pure val COUNT = 119
+  pure val COUNT = 149
+  // Named segment starts. Each segment ends where the next begins.
+  pure val STORAGE_FIRST = 119
+  pure val RECONCILE_AT = 124
+  pure val HOOK_AT = 125
+  pure val INDEX_FIRST = 126
+  pure val ROUTINE_FIRST = 130
+  pure val DELIVERABLE_FIRST = 139
+  pure val TREE_FIRST = 142
+  pure val WORKFLOW_RECONCILE_AT = 148
 
   pure def idAt(i: int): str = nth(IDS, i)
 
@@ -64,10 +89,24 @@ module discovery {
     else if (i == 115 or i == 116) "Store_Launch"
     else if (i == 117) "Store_Write"
     else if (i == 118) "None"
+    else if (i == 119 or i == 123) "Store_Write"
+    else if (i >= 120 and i <= 122) "Store_Read"
+    else if (i == 124) "Store_Write"
+    else if (i == 125) "Loopback"
+    else if (i == 126 or i == 127) "Store_Write"
+    else if (i == 128 or i == 129) "None"
+    else if (i == 131 or i == 132) "None"
+    else if (i == 138) "Loopback"
+    else if (i >= 130 and i <= 137) "Store_Write"
+    else if (i == 139 or (i >= 144 and i <= 148)) "Store_Write"
+    else if (i >= 140 and i <= 143) "None"
     else "*"
 
   pure def effectsAt(i: int): str =
-    if (i == 115) "Reads_Local,Writes_Store,Launches"
+    if (i == 119) "Reads_Local,Reads_Store,Writes_Store"
+    else if (i >= 120 and i <= 122) "Reads_Store"
+    else if (i == 123) "Reads_Store,Writes_Store"
+    else if (i == 115)"Reads_Local,Writes_Store,Launches"
     else if (i == 116) "Reads_Store,Writes_Store,Launches"
     else if (i == 117) "Reads_Store,Writes_Store"
     else if (i == 118) "Reads_Store"
@@ -75,19 +114,53 @@ module discovery {
     else if (i == 104) "Reads_Store,Writes_Store,Listens"
     else if (i == 105 or i == 106) "Reads_Store,Writes_Store,Launches,Listens"
     else if (i == 96 or i == 107) "Reads_Store,Writes_Store,Launches"
-    else if (i == 98 or i == 100) "Reads_Store,Writes_Store"
+    else if (i == 98 or i == 100 or i == 148) "Reads_Store,Writes_Store"
     else if (i == 75 or i == 97) "Reads_Store"
+    else if (i == 124 or i == 126 or i == 127) "Reads_Store,Writes_Store"
+    else if (i == 125 or i == 138) "Reads_Store,Writes_Store,Listens"
+    else if (i == 128 or i == 129 or i == 131 or i == 132) "Reads_Store"
+    else if (i >= 130 and i <= 137) "Reads_Store,Writes_Store"
+    else if (i == 139 or (i >= 144 and i <= 147)) "Reads_Store,Writes_Store"
+    else if (i >= 140 and i <= 143) "Reads_Store"
     else "*"
 
   pure def resultAt(i: int): str =
     if (i == 99 or (i >= 101 and i <= 106)) "Stream"
     else if (i == 107 or i == 96) "Report"
-    else if (i == 97 or i == 98 or i == 100 or (i >= 115 and i <= 118)) "Json"
+    else if (i == 97 or i == 98 or i == 100 or (i >= 115 and i <= 118) or i == 148) "Json"
+    else if (i == 119 or i == 121 or i == 123) "Line"
+    else if (i == 120) "Stream"
+    else if (i == 122) "Report"
+    else if (i == 124 or i == 125) "Json"
+    else if (i >= 126 and i <= 129) "Report"
+    else if (i == 138) "Stream"
+    else if (i >= 130 and i <= 137) "Json"
+    else if (i >= 139 and i <= 147) "Report"
     else "*"
 
-  // A substring that the visible limit or condition must contain.
+  // A substring that the visible limit or condition must contain. The storage,
+  // search index and routine rows record the whole limit, which replay compares
+  // exactly. The two event rows at 124 and 125 record excerpts.
   pure def boundAt(i: int): str =
-    if (i == 98) "32 topics"
+    if (i == 124) "one event per request"
+    else if (i == 125) "body at most 32768"
+    else if (i >= 126 and i <= 128) "derived and rebuildable; no network"
+    else if (i == 129) "query 1..4096 bytes, limit 1..50, local lexical coverage only"
+    else if (i == 130) "N divides 60"
+    else if (i == 131) "one record"
+    else if (i == 132) "N is 1 to 1000"
+    else if (i == 133) "active only"
+    else if (i == 134) "completed is terminal"
+    else if (i == 135) "caps only with queue or concurrent"
+    else if (i == 136) "terminal until delete"
+    else if (i == 137) "permanent"
+    else if (i == 138) "one request, 60 seconds, 64 KiB response"
+    else if (i == 119) "body up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"
+    else if (i == 120) "object up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"
+    else if (i == 121) "key up to 1024 bytes and 64 components"
+    else if (i == 122) "limit 1 to 100, default 100; tree up to 4096 entries and 64 MiB"
+    else if (i == 123) "key up to 1024 bytes and 64 components; an unknown outcome is never retried"
+    else if (i == 98) "32 topics"
     else if (i == 99) "16 requests"
     else if (i == 100) "3600 seconds"
     else if (i == 101) "512 KiB"
@@ -99,6 +172,16 @@ module discovery {
     else if (i == 116) "two attempts per item"
     else if (i == 117) "repeats keep the first"
     else if (i == 118) "at most 16 items"
+    else if (i == 139) "4096 rows"
+    else if (i == 140) "32 rows per page"
+    else if (i == 141) "at most 4096 bytes"
+    else if (i == 142) "DEPTH 0 to 4095"
+    else if (i == 143) "one task of the selected topic"
+    else if (i == 144) "exact directed link"
+    else if (i == 145) "4096 prerequisites"
+    else if (i == 146) "exact prerequisite must exist"
+    else if (i == 147) "every transitive prerequisite done"
+    else if (i == 148) "positive decimals; HEAD, OP and HASH are 64 lowercase hex digits"
     else "*"
 
   // The scope tag: which host or command family the entry belongs to.
@@ -115,6 +198,14 @@ module discovery {
     else if (i == 70) "Runtime"
     else if (i == 71) "Work_Service"
     else if (i >= 115 and i <= 118) "Worker"
+    else if (i >= 119 and i <= 123) "Storage"
+    else if (i == 124) "Events"
+    else if (i == 125) "Hook"
+    else if (i >= 126 and i <= 129) "Search_Index"
+    else if (i >= 130 and i <= 138) "Routine"
+    else if (i >= 139 and i <= 141) "Handover"
+    else if (i >= 142 and i <= 147) "Work"
+    else if (i == 148) "Durable"
     else "*"
 
   var op: str
@@ -159,7 +250,11 @@ module discovery {
   pure val KEYS: Set[str] = 0.to(COUNT - 1).map(i => idAt(i)).union(Set(
     "", "noko.workflow.serve.session", "noko.workflow.serve.control", "noko.workflow.continue.local",
     "NOKO.WORKFLOW.CONTINUE", "noko.worker", "noko.worker.__child", "noko.worker.child", "noko.worker.inspect ",
-    "NOKO.WORKER.INSPECT"
+    "NOKO.WORKER.INSPECT", "noko.workflow.reconcil", "noko.workflow.reconcile ", "NOKO.WORKFLOW.RECONCILE",
+    "noko.storage", "noko.storage.PUT", "noko.storage.put ", "noko.storage.s3",
+    "noko.events.reconcil", "noko.events.reconcile.retry", "noko.hook", "noko.hook.intake ", "NOKO.HOOK.INTAKE",
+    "noko.search-index", "noko.search-index.", "noko.search-index.query ",
+    "noko.routine", "noko.routine.", "noko.routine.serve ", "NOKO.ROUTINE.SERVE"
   ))
 
   action step: bool = any {
@@ -201,8 +296,70 @@ module discovery {
     find("noko.worker.resume") == 116,
     find("noko.worker.cancel") == 117,
     find("noko.worker.inspect") == 118,
-    (hit and ordinal >= 115) implies and {
+    (hit and ordinal >= 115 and ordinal <= 118) implies and {
       group == "Worker", grant != "*", effects != "*", result == "Json", bound != "*",
+    },
+    // Storage follows worker placement and pins no wildcard.
+    find("noko.storage.put") == 119,
+    find("noko.storage.get") == 120,
+    find("noko.storage.head") == 121,
+    find("noko.storage.list") == 122,
+    find("noko.storage.delete") == 123,
+    (hit and ordinal >= STORAGE_FIRST and ordinal < RECONCILE_AT) implies and {
+      group == "Storage", grant != "*", effects != "*", result != "*", bound != "*",
+    },
+    // The two event additions follow storage and pin no wildcard.
+    find("noko.events.reconcile") == RECONCILE_AT,
+    find("noko.hook.intake") == HOOK_AT,
+    (hit and ordinal == RECONCILE_AT) implies and {
+      id == "noko.events.reconcile", group == "Events", grant == "Store_Write",
+      effects == "Reads_Store,Writes_Store", result == "Json", bound == "one event per request",
+    },
+    (hit and ordinal == HOOK_AT) implies and {
+      id == "noko.hook.intake", group == "Hook", grant == "Loopback",
+      effects == "Reads_Store,Writes_Store,Listens", result == "Json", bound == "body at most 32768",
+    },
+    // The search index and then the routine registry close the table.
+    find("noko.search-index.rebuild") == INDEX_FIRST,
+    find("noko.search-index.sync") == INDEX_FIRST + 1,
+    find("noko.search-index.status") == INDEX_FIRST + 2,
+    find("noko.search-index.query") == INDEX_FIRST + 3,
+    (hit and ordinal >= INDEX_FIRST and ordinal < ROUTINE_FIRST) implies and {
+      group == "Search_Index", grant != "*", effects != "*", result == "Report", bound != "*",
+    },
+    find("noko.routine.create") == ROUTINE_FIRST,
+    find("noko.routine.inspect") == ROUTINE_FIRST + 1,
+    find("noko.routine.list") == ROUTINE_FIRST + 2,
+    find("noko.routine.disable") == ROUTINE_FIRST + 3,
+    find("noko.routine.set-status") == ROUTINE_FIRST + 4,
+    find("noko.routine.set-overlap-policy") == ROUTINE_FIRST + 5,
+    find("noko.routine.complete") == ROUTINE_FIRST + 6,
+    find("noko.routine.delete") == ROUTINE_FIRST + 7,
+    find("noko.routine.serve") == ROUTINE_FIRST + 8,
+    (hit and ordinal >= ROUTINE_FIRST and ordinal < DELIVERABLE_FIRST) implies and {
+      group == "Routine", grant != "*", effects != "*", result != "*", bound != "*",
+    },
+    // The nine work rows keep their places and pin no wildcard. Only the record
+    // and the four hierarchy edits write.
+    find("noko.work.deliverable-record") == DELIVERABLE_FIRST,
+    find("noko.work.deliverable-list") == DELIVERABLE_FIRST + 1,
+    find("noko.work.deliverable-verify") == DELIVERABLE_FIRST + 2,
+    find("noko.work.tree") == TREE_FIRST,
+    find("noko.work.dependencies") == TREE_FIRST + 1,
+    find("noko.work.unlink") == TREE_FIRST + 2,
+    find("noko.work.depend") == TREE_FIRST + 3,
+    find("noko.work.undepend") == TREE_FIRST + 4,
+    find("noko.work.unblock") == TREE_FIRST + 5,
+    (hit and ordinal >= DELIVERABLE_FIRST and ordinal < WORKFLOW_RECONCILE_AT) implies and {
+      group == (if (ordinal < TREE_FIRST) "Handover" else "Work"), grant != "*", effects != "*",
+      result == "Report", bound != "*",
+      (grant == "Store_Write") == (ordinal == DELIVERABLE_FIRST or ordinal >= TREE_FIRST + 2),
+    },
+    // Manual reconcile closes the table and only reads and writes the store.
+    find("noko.workflow.reconcile") == WORKFLOW_RECONCILE_AT,
+    (hit and ordinal == WORKFLOW_RECONCILE_AT) implies and {
+      id == "noko.workflow.reconcile", group == "Durable", grant == "Store_Write",
+      effects == "Reads_Store,Writes_Store", result == "Json", bound != "*",
     },
   }
 
@@ -305,6 +462,143 @@ module discovery {
     .then(selectIdx(118))
     .expect(row(118, "noko.worker.inspect", "Worker", "None", "Reads_Store", "Json", "at most 16 items"))
 
+  run storage_run = init
+    .then(lookupKey("noko.storage.put"))
+    .expect(row(119, "noko.storage.put", "Storage", "Store_Write", "Reads_Local,Reads_Store,Writes_Store", "Line", "body up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"))
+    .then(selectIdx(119))
+    .expect(row(119, "noko.storage.put", "Storage", "Store_Write", "Reads_Local,Reads_Store,Writes_Store", "Line", "body up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"))
+    .then(lookupKey("noko.storage.get"))
+    .expect(row(120, "noko.storage.get", "Storage", "Store_Read", "Reads_Store", "Stream", "object up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"))
+    .then(selectIdx(120))
+    .expect(row(120, "noko.storage.get", "Storage", "Store_Read", "Reads_Store", "Stream", "object up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"))
+    .then(lookupKey("noko.storage.head"))
+    .expect(row(121, "noko.storage.head", "Storage", "Store_Read", "Reads_Store", "Line", "key up to 1024 bytes and 64 components"))
+    .then(selectIdx(121))
+    .expect(row(121, "noko.storage.head", "Storage", "Store_Read", "Reads_Store", "Line", "key up to 1024 bytes and 64 components"))
+    .then(lookupKey("noko.storage.list"))
+    .expect(row(122, "noko.storage.list", "Storage", "Store_Read", "Reads_Store", "Report", "limit 1 to 100, default 100; tree up to 4096 entries and 64 MiB"))
+    .then(selectIdx(122))
+    .expect(row(122, "noko.storage.list", "Storage", "Store_Read", "Reads_Store", "Report", "limit 1 to 100, default 100; tree up to 4096 entries and 64 MiB"))
+    .then(lookupKey("noko.storage.delete"))
+    .expect(row(123, "noko.storage.delete", "Storage", "Store_Write", "Reads_Store,Writes_Store", "Line", "key up to 1024 bytes and 64 components; an unknown outcome is never retried"))
+    .then(selectIdx(123))
+    .expect(row(123, "noko.storage.delete", "Storage", "Store_Write", "Reads_Store,Writes_Store", "Line", "key up to 1024 bytes and 64 components; an unknown outcome is never retried"))
+
+  run reconcile_run = init
+    .then(lookupKey("noko.events.reconcile"))
+    .expect(row(124, "noko.events.reconcile", "Events", "Store_Write", "Reads_Store,Writes_Store", "Json", "one event per request"))
+    .then(selectIdx(124))
+    .expect(row(124, "noko.events.reconcile", "Events", "Store_Write", "Reads_Store,Writes_Store", "Json", "one event per request"))
+
+  run hook_run = init
+    .then(lookupKey("noko.hook.intake"))
+    .expect(row(125, "noko.hook.intake", "Hook", "Loopback", "Reads_Store,Writes_Store,Listens", "Json", "body at most 32768"))
+    .then(selectIdx(125))
+    .expect(row(125, "noko.hook.intake", "Hook", "Loopback", "Reads_Store,Writes_Store,Listens", "Json", "body at most 32768"))
+
+  run search_index_run = init
+    .then(lookupKey("noko.search-index.rebuild"))
+    .expect(row(126, "noko.search-index.rebuild", "Search_Index", "Store_Write", "Reads_Store,Writes_Store", "Report", "derived and rebuildable; no network"))
+    .then(selectIdx(126))
+    .expect(row(126, "noko.search-index.rebuild", "Search_Index", "Store_Write", "Reads_Store,Writes_Store", "Report", "derived and rebuildable; no network"))
+    .then(lookupKey("noko.search-index.sync"))
+    .expect(row(127, "noko.search-index.sync", "Search_Index", "Store_Write", "Reads_Store,Writes_Store", "Report", "derived and rebuildable; no network"))
+    .then(selectIdx(127))
+    .expect(row(127, "noko.search-index.sync", "Search_Index", "Store_Write", "Reads_Store,Writes_Store", "Report", "derived and rebuildable; no network"))
+    .then(lookupKey("noko.search-index.status"))
+    .expect(row(128, "noko.search-index.status", "Search_Index", "None", "Reads_Store", "Report", "derived and rebuildable; no network"))
+    .then(selectIdx(128))
+    .expect(row(128, "noko.search-index.status", "Search_Index", "None", "Reads_Store", "Report", "derived and rebuildable; no network"))
+    .then(lookupKey("noko.search-index.query"))
+    .expect(row(129, "noko.search-index.query", "Search_Index", "None", "Reads_Store", "Report", "query 1..4096 bytes, limit 1..50, local lexical coverage only"))
+    .then(selectIdx(129))
+    .expect(row(129, "noko.search-index.query", "Search_Index", "None", "Reads_Store", "Report", "query 1..4096 bytes, limit 1..50, local lexical coverage only"))
+
+  run routine_run = init
+    .then(lookupKey("noko.routine.create"))
+    .expect(row(130, "noko.routine.create", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "N divides 60"))
+    .then(selectIdx(130))
+    .expect(row(130, "noko.routine.create", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "N divides 60"))
+    .then(lookupKey("noko.routine.inspect"))
+    .expect(row(131, "noko.routine.inspect", "Routine", "None", "Reads_Store", "Json", "one record"))
+    .then(selectIdx(131))
+    .expect(row(131, "noko.routine.inspect", "Routine", "None", "Reads_Store", "Json", "one record"))
+    .then(lookupKey("noko.routine.list"))
+    .expect(row(132, "noko.routine.list", "Routine", "None", "Reads_Store", "Json", "N is 1 to 1000"))
+    .then(selectIdx(132))
+    .expect(row(132, "noko.routine.list", "Routine", "None", "Reads_Store", "Json", "N is 1 to 1000"))
+    .then(lookupKey("noko.routine.disable"))
+    .expect(row(133, "noko.routine.disable", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "active only"))
+    .then(selectIdx(133))
+    .expect(row(133, "noko.routine.disable", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "active only"))
+    .then(lookupKey("noko.routine.set-status"))
+    .expect(row(134, "noko.routine.set-status", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "completed is terminal"))
+    .then(selectIdx(134))
+    .expect(row(134, "noko.routine.set-status", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "completed is terminal"))
+    .then(lookupKey("noko.routine.set-overlap-policy"))
+    .expect(row(135, "noko.routine.set-overlap-policy", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "caps only with queue or concurrent"))
+    .then(selectIdx(135))
+    .expect(row(135, "noko.routine.set-overlap-policy", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "caps only with queue or concurrent"))
+    .then(lookupKey("noko.routine.complete"))
+    .expect(row(136, "noko.routine.complete", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "terminal until delete"))
+    .then(selectIdx(136))
+    .expect(row(136, "noko.routine.complete", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "terminal until delete"))
+    .then(lookupKey("noko.routine.delete"))
+    .expect(row(137, "noko.routine.delete", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "permanent"))
+    .then(selectIdx(137))
+    .expect(row(137, "noko.routine.delete", "Routine", "Store_Write", "Reads_Store,Writes_Store", "Json", "permanent"))
+    .then(lookupKey("noko.routine.serve"))
+    .expect(row(138, "noko.routine.serve", "Routine", "Loopback", "Reads_Store,Writes_Store,Listens", "Stream", "one request, 60 seconds, 64 KiB response"))
+    .then(selectIdx(138))
+    .expect(row(138, "noko.routine.serve", "Routine", "Loopback", "Reads_Store,Writes_Store,Listens", "Stream", "one request, 60 seconds, 64 KiB response"))
+
+  run deliverable_run = init
+    .then(lookupKey("noko.work.deliverable-record"))
+    .expect(row(139, "noko.work.deliverable-record", "Handover", "Store_Write", "Reads_Store,Writes_Store", "Report", "4096 rows"))
+    .then(selectIdx(139))
+    .expect(row(139, "noko.work.deliverable-record", "Handover", "Store_Write", "Reads_Store,Writes_Store", "Report", "4096 rows"))
+    .then(lookupKey("noko.work.deliverable-list"))
+    .expect(row(140, "noko.work.deliverable-list", "Handover", "None", "Reads_Store", "Report", "32 rows per page"))
+    .then(selectIdx(140))
+    .expect(row(140, "noko.work.deliverable-list", "Handover", "None", "Reads_Store", "Report", "32 rows per page"))
+    .then(lookupKey("noko.work.deliverable-verify"))
+    .expect(row(141, "noko.work.deliverable-verify", "Handover", "None", "Reads_Store", "Report", "at most 4096 bytes"))
+    .then(selectIdx(141))
+    .expect(row(141, "noko.work.deliverable-verify", "Handover", "None", "Reads_Store", "Report", "at most 4096 bytes"))
+
+  run hierarchy_run = init
+    .then(lookupKey("noko.work.tree"))
+    .expect(row(142, "noko.work.tree", "Work", "None", "Reads_Store", "Report", "DEPTH 0 to 4095"))
+    .then(selectIdx(142))
+    .expect(row(142, "noko.work.tree", "Work", "None", "Reads_Store", "Report", "DEPTH 0 to 4095"))
+    .then(lookupKey("noko.work.dependencies"))
+    .expect(row(143, "noko.work.dependencies", "Work", "None", "Reads_Store", "Report", "one task of the selected topic"))
+    .then(selectIdx(143))
+    .expect(row(143, "noko.work.dependencies", "Work", "None", "Reads_Store", "Report", "one task of the selected topic"))
+    .then(lookupKey("noko.work.unlink"))
+    .expect(row(144, "noko.work.unlink", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "exact directed link"))
+    .then(selectIdx(144))
+    .expect(row(144, "noko.work.unlink", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "exact directed link"))
+    .then(lookupKey("noko.work.depend"))
+    .expect(row(145, "noko.work.depend", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "4096 prerequisites"))
+    .then(selectIdx(145))
+    .expect(row(145, "noko.work.depend", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "4096 prerequisites"))
+    .then(lookupKey("noko.work.undepend"))
+    .expect(row(146, "noko.work.undepend", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "exact prerequisite must exist"))
+    .then(selectIdx(146))
+    .expect(row(146, "noko.work.undepend", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "exact prerequisite must exist"))
+    .then(lookupKey("noko.work.unblock"))
+    .expect(row(147, "noko.work.unblock", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "every transitive prerequisite done"))
+    .then(selectIdx(147))
+    .expect(row(147, "noko.work.unblock", "Work", "Store_Write", "Reads_Store,Writes_Store", "Report", "every transitive prerequisite done"))
+
+  run workflow_reconcile_run = init
+    .then(lookupKey("noko.workflow.reconcile"))
+    .expect(row(148, "noko.workflow.reconcile", "Durable", "Store_Write", "Reads_Store,Writes_Store", "Json", "positive decimals; HEAD, OP and HASH are 64 lowercase hex digits"))
+    .then(selectIdx(148))
+    .expect(row(148, "noko.workflow.reconcile", "Durable", "Store_Write", "Reads_Store,Writes_Store", "Json", "positive decimals; HEAD, OP and HASH are 64 lowercase hex digits"))
+
+
   run near_miss_run = init
     .then(lookupKey("noko.workflow.serve.session")).expect(not(hit) and ordinal == -1 and safe)
     .then(lookupKey("noko.workflow.serve.runtime.event")).expect(not(hit) and safe)
@@ -318,11 +612,43 @@ module discovery {
     .then(lookupKey("noko.worker.child")).expect(not(hit) and safe)
     .then(lookupKey("noko.worker.inspect ")).expect(not(hit) and safe)
     .then(lookupKey("NOKO.WORKER.INSPECT")).expect(not(hit) and safe)
+    .then(lookupKey("noko.workflow.reconcil")).expect(not(hit) and safe)
+    .then(lookupKey("noko.workflow.reconcile ")).expect(not(hit) and safe)
+    .then(lookupKey("NOKO.WORKFLOW.RECONCILE")).expect(not(hit) and safe)
+    .then(lookupKey("noko.storage")).expect(not(hit) and safe)
+    .then(lookupKey("noko.storage.PUT")).expect(not(hit) and safe)
+    .then(lookupKey("noko.storage.put ")).expect(not(hit) and safe)
+    .then(lookupKey("noko.storage.s3")).expect(not(hit) and safe)
+    .then(lookupKey("noko.events.reconcil")).expect(not(hit) and safe)
+    .then(lookupKey("noko.events.reconcile.retry")).expect(not(hit) and safe)
+    .then(lookupKey("noko.hook")).expect(not(hit) and safe)
+    .then(lookupKey("noko.hook.intake ")).expect(not(hit) and safe)
+    .then(lookupKey("NOKO.HOOK.INTAKE")).expect(not(hit) and safe)
+    .then(lookupKey("noko.search-index")).expect(not(hit) and safe)
+    .then(lookupKey("noko.search-index.")).expect(not(hit) and safe)
+    .then(lookupKey("noko.search-index.query ")).expect(not(hit) and safe)
+    .then(lookupKey("noko.routine")).expect(not(hit) and safe)
+    .then(lookupKey("noko.routine.")).expect(not(hit) and safe)
+    .then(lookupKey("noko.routine.serve ")).expect(not(hit) and safe)
+    .then(lookupKey("NOKO.ROUTINE.SERVE")).expect(not(hit) and safe)
 
   run invalid_index_run = init
     .then(selectIdx(-1)).expect(not(hit) and ordinal == -1 and safe)
-    .then(selectIdx(119)).expect(not(hit) and safe)
-    .then(selectIdx(120)).expect(not(hit) and safe)
+    .then(selectIdx(COUNT)).expect(not(hit) and ordinal == -1 and safe)
+    .then(selectIdx(COUNT + 1)).expect(not(hit) and ordinal == -1 and safe)
+    .then(selectIdx(COUNT - 1)).expect(hit and ordinal == 148 and id == "noko.workflow.reconcile" and safe)
+    .then(selectIdx(147)).expect(hit and ordinal == 147 and id == "noko.work.unblock" and safe)
+    .then(selectIdx(140)).expect(hit and ordinal == 140 and id == "noko.work.deliverable-list" and safe)
+    .then(selectIdx(139)).expect(hit and ordinal == 139 and id == "noko.work.deliverable-record" and safe)
+    .then(selectIdx(138)).expect(hit and ordinal == 138 and id == "noko.routine.serve" and safe)
+    .then(selectIdx(130)).expect(hit and ordinal == 130 and id == "noko.routine.create" and safe)
+    .then(selectIdx(129)).expect(hit and ordinal == 129 and id == "noko.search-index.query" and safe)
+    .then(selectIdx(126)).expect(hit and ordinal == 126 and id == "noko.search-index.rebuild" and safe)
+    .then(selectIdx(125)).expect(hit and ordinal == 125 and id == "noko.hook.intake" and safe)
+    .then(selectIdx(124)).expect(hit and ordinal == 124 and id == "noko.events.reconcile" and safe)
+    .then(selectIdx(123)).expect(hit and ordinal == 123 and id == "noko.storage.delete" and safe)
+    .then(selectIdx(120)).expect(hit and ordinal == 120 and id == "noko.storage.get" and safe)
+    .then(selectIdx(119)).expect(hit and ordinal == 119 and id == "noko.storage.put" and safe)
     .then(selectIdx(118)).expect(hit and ordinal == 118 and id == "noko.worker.inspect" and safe)
     .then(selectIdx(115)).expect(hit and ordinal == 115 and id == "noko.worker.classify" and safe)
     .then(selectIdx(114)).expect(hit and ordinal == 114 and id == "noko.drone" and safe)

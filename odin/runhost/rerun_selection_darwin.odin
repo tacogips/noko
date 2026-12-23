@@ -140,10 +140,11 @@ select_parent_close :: proc(p: ^Select_Parent) {
 @(private)
 select_staging_clean :: proc(host, run: i32) -> st.Reason {
 	entry: posix.stat_t
-	if posix.fstatat(posix.FD(run), "pending", &entry, {.SYMLINK_NOFOLLOW}) == .OK {return .Stale}
+	if sys_lstatat(posix.FD(run), "pending", &entry) == .OK {return .Stale}
 	if rh_errno()^ != ENOENT {return .IO}
 	duplicate := posix.dup(posix.FD(host))
 	if duplicate < 0 {return .IO}
+	note_scan(i32(duplicate))
 	dir := posix.fdopendir(duplicate)
 	if dir == nil {
 		posix.close(duplicate)

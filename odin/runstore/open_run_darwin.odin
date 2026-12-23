@@ -18,7 +18,7 @@ open_run_directory :: proc(owner: ^Owner, token, id: u64) -> (fd: i32, status: S
  found := false
  for attempt in 0..=16 {
   s: posix.stat_t
-  if posix.fstatat(posix.FD(owner.root_fd), path, &s, {.SYMLINK_NOFOLLOW}) == .OK {
+  if sys_lstatat(posix.FD(owner.root_fd), path, &s) == .OK {
    before, found = stat_metadata(s)
    if !found {status.reason = .Policy; return}
    break
@@ -29,7 +29,7 @@ open_run_directory :: proc(owner: ^Owner, token, id: u64) -> (fd: i32, status: S
  }
  if !found {status.reason = .IO; return}
  if !private_metadata(before, .Directory, owner.root_device, owner.root_uid, true) {status.reason = .Policy; return}
- dir := posix.openat(posix.FD(owner.root_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ dir := sys_openat(posix.FD(owner.root_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if dir < 0 {
   status.reason = checked_open_error(io_errno()^, true)
   if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}

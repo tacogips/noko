@@ -322,8 +322,8 @@ class Case:
             except ProcessLookupError:
                 pass
         KILLED_ORPHANS += n
-        deadline = time.time() + 15
-        while time.time() < deadline and self.survivors():
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline and self.survivors():
             time.sleep(POLL_SECONDS)
         return n
 
@@ -386,8 +386,8 @@ def alive_here(pid, case_dir):
 
 def wait_events(case, proc, ready, timeout=90):
     """Waits for ready(events) or for the process to end. Waiting only, never evidence."""
-    end = time.time() + timeout
-    while time.time() < end:
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
         if ready(case.events()):
             return True
         if proc is not None and proc.poll() is not None:

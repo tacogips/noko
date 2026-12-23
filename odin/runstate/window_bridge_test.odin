@@ -527,6 +527,7 @@ window_bridge_live_refusals_charge_nothing_and_publish_nothing :: proc(t: ^testi
 	k0, ok0 := wb_issue(g, true)
 	k1, ok1 := wb_issue(g, false)
 	testing.expect(t, ok0 && ok1)
+	wb_refuses_version_two(t, g, k0, k1)
 	// Unstarted, duplicate, forged and foreign keys.
 	refused(t, g, saved, wb_cmd(.Complete, k1, .Success, wb_payload(g, .Plain, 1)), .Stale, "complete before dispatch")
 	refused(t, g, saved, wb_cmd(.Dispatch, k0), .Stale, "second dispatch")
@@ -539,6 +540,8 @@ window_bridge_live_refusals_charge_nothing_and_publish_nothing :: proc(t: ^testi
 	refused(t, g, saved, wb_cmd(.Park, k0), .Invalid, "waits do not exist in a window")
 	// Monitored-only replacement, offered from the Dispatched phase it would need.
 	refused(t, g, saved, wb_cmd(.Replace_Reserve, k0), .Invalid, "replacement is monitored-only")
+	refused(t, g, saved, wb_cmd(.Prompt_Reject, k0), .Invalid, "prompt rejection is monitored-only")
+	refused(t, g, saved, wb_cmd(.Prompt_Retry, k0), .Invalid, "prompt repair is monitored-only")
 	// The same operation inside a stored record revokes the scratch pair only.
 	g.now += 1
 	stored := window_prepare(g.cur, g.cc, g.fx.env, g.h.identity, g.cur.revision, {now_ms = g.now}, wb_cmd(.Progress, k0), g.scr, g.sc)
@@ -565,6 +568,69 @@ window_bridge_live_refusals_charge_nothing_and_publish_nothing :: proc(t: ^testi
 	testing.expect_value(t, g.cur.scheduler.used, used)
 	testing.expect_value(t, g.cc.cursor.window.done, u32(1))
 	testing.expect(t, window_cache_verify(g.cur, g.cc))
+}
+
+// A window admits none of the question, replacement, version two or prompt
+// repair tags and no unknown tag. It refuses them before priority, so neither
+// cancellation nor the deadline turns one into a record, and before the scratch
+// pair is written.
+// Takes a running head with one dispatched and one reserved worker. The head
+// pair stays unchanged and the scratch pair is left revoked.
+@(private = "file")
+wb_refuses_version_two :: proc(t: ^testing.T, g: ^Rig, k0, k1: Key) {
+	head, scratch_before := new(Workspace), new(Workspace)
+	defer free(head)
+	defer free(scratch_before)
+	head^ = g.cur^
+	// A marker that any write to the scratch pair would destroy.
+	g.scr.revision = 0xfeed
+	g.sc.source_step = 0xfe
+	scratch_before^ = g.scr^
+	cursor, refs, opened := g.cc.cursor, g.cc.refs, g.cc.opened
+	sc_cursor, sc_refs, sc_opened := g.sc.cursor, g.sc.refs, g.sc.opened
+	data := make([]u8, len(g.cc.data))
+	defer delete(data)
+	copy(data, g.cc.data)
+	sc_data := make([]u8, len(g.sc.data))
+	defer delete(sc_data)
+	copy(sc_data, g.sc.data)
+
+	late := g.h.deadline_ms
+	samples := [?]Sample{{now_ms = g.now + 1}, {now_ms = g.now + 1, cancel = true}, {now_ms = late}, {now_ms = late, cancel = true}}
+	for key in ([]Key{k0, k1}) {
+		for event in ([]Event{
+			{op = .Park, key = key}, {op = .Answer_True, key = key}, {op = .Answer_False, key = key},
+			{op = .Replace_Reserve, key = key}, {op = .Reconcile, key = key, outcome = .Failed},
+			{op = .Loss, key = key, outcome = .Lost}, {op = .Prompt_Reject, key = key}, {op = .Prompt_Retry, key = key},
+			{op = Operation(15), key = key}, {op = Operation(255), key = key},
+		}) {
+			for sample in samples {
+				for reason in ([]Stop_Reason{.None, .Cancel, .Clock_Lost}) {
+					command := Command{event = event}
+					command.event.reason = reason
+					d := window_prepare(g.cur, g.cc, g.fx.env, g.h.identity, g.cur.revision, sample, command, g.scr, g.sc)
+					testing.expectf(t, d.status == .Invalid && d.record == (Record{}), "%v %v status %v", event.op, reason, d.status)
+					testing.expect(t, g.cur^ == head^ && g.cc.cursor == cursor && g.cc.refs == refs && g.cc.opened == opened && string(g.cc.data) == string(data), "head pair changed")
+					testing.expect(t, g.scr^ == scratch_before^ && g.sc.source_step == 0xfe && g.sc.cursor == sc_cursor && g.sc.refs == sc_refs && g.sc.opened == sc_opened && string(g.sc.data) == string(sc_data), "scratch pair written")
+				}
+			}
+		}
+	}
+
+	// Control: the same cancelling sample does publish for an admitted operation.
+	control := window_prepare(g.cur, g.cc, g.fx.env, g.h.identity, g.cur.revision, samples[1], wb_cmd(.Poll), g.scr, g.sc)
+	testing.expect(t, control.status == .Prepared && control.record.event.reason == .Cancel, "control cancels")
+
+	// The same operations inside a stored record fail replay and revoke scratch.
+	for op in ([]Operation{.Park, .Answer_True, .Answer_False, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry, Operation(15), Operation(255)}) {
+		stored := control.record
+		stored.event = {op = op, key = k0}
+		if op == .Reconcile {stored.event.outcome = .Failed}
+		if op == .Loss {stored.event.outcome = .Lost}
+		testing.expect_value(t, window_apply_record(g.cur, g.cc, g.fx.env, stored, nil, g.scr, g.sc), Window_Verdict.Invalid)
+		testing.expect(t, g.cur^ == head^ && g.cc.cursor == cursor && g.cc.refs == refs && string(g.cc.data) == string(data), "head pair changed by replay")
+		testing.expect(t, g.scr.revision == 0 && !g.sc.opened, "scratch published")
+	}
 }
 
 @(test)

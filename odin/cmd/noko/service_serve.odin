@@ -18,13 +18,17 @@ SERVICE_ROOT_MAX :: 1024
 SERVICE_SERVE_RUN_NS :: i64(5) * 1_000_000_000
 SERVICE_SERVE_BACKSTOP_SECONDS :: 6
 
-// Top level command words of this binary. A plugin may not take one of them as a
-// workflow or action spelling. The host passes them, the owner does not know them.
+// Top level command words of this binary plus `quota`, sorted and without repeats.
+// A plugin may not take one of them as a workflow or action spelling. The host
+// passes them, the owner does not know them.
 @(rodata)
 SERVICE_RESERVED := [?]string {
-	"ai", "config", "doctor", "document", "drone", "environment", "events", "knowledge", "memory",
-	"pdf", "quota", "search", "service", "session", "specialist", "topic", "tui", "version", "work",
-	"workflow",
+	"ai", "auth", "board", "cache", "call-step", "config", "connector", "doctor", "document", "drone",
+	"environment", "events", "gc", "gmail", "gql", "graphql", "hook", "instance", "knowledge", "loop",
+	"memory", "mesh", "model", "node", "package", "pdf", "plugin", "provider", "quota", "research",
+	"routine", "rrun", "run", "sandbox", "search", "search-index", "send", "serve", "service", "session",
+	"setup", "specialist", "storage", "task", "topic", "tui", "version", "voice", "work", "worker",
+	"workflow", "workflow-call",
 }
 
 Service_Serve_Options :: struct {

@@ -118,6 +118,30 @@ machine_init :: proc(max_stream_bytes: u64, max_events: u32) -> Machine {
 	return Machine{max_stream_bytes = max_stream_bytes, max_events = max_events}
 }
 
+// True only when a failed prompt proves that the client's own budget expired.
+// The ACP, Pi RPC and Cursor drivers of the pinned Miko report that as Transport
+// with CURSOR_TIMEOUT_CODE and never forward a peer code there. Only the
+// adapter-owned entry that built one of those drivers may supply the fact.
+// Plain (Claude, Codex, injected) and HTTP drivers can carry any code. Recheck
+// this rule whenever the Miko pin changes.
+@(private)
+local_expiry :: proc "contextless" (entry: Entry, route: Route, kind: agent.Error_Kind, code: i64) -> bool {
+	if kind != .Transport || code != CURSOR_TIMEOUT_CODE {
+		return false
+	}
+	switch entry {
+	case .Antigravity:
+		return route == .Antigravity
+	case .Protocol:
+		return is_protocol_route(route)
+	case .Cursor:
+		return route == .Cursor
+	case .Plain, .HTTP:
+		return false
+	}
+	return false
+}
+
 // The subset of reasons that admission may produce. machine_admit refuses any
 // other value, so an admission refusal can never be read as success.
 is_admission_reason :: proc(r: Reason) -> bool {

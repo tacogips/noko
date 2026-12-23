@@ -20,6 +20,26 @@ MONITOR_MANIFEST_BYTES :: MONITOR_MANIFEST_BODY + 32
 EVIDENCE_BODY :: 300
 EVIDENCE_BYTES :: EVIDENCE_BODY + 32
 
+// The versioned time suffix of an observed entry. The body is the version one
+// body followed by a presence tag and one Unix millisecond, inside the entry
+// commitment. An entry without an observation keeps the version one bytes.
+EVIDENCE_TIMED_VERSION :: 2
+EVIDENCE_TIMED_BODY :: EVIDENCE_BODY + 12
+EVIDENCE_TIMED_BYTES :: EVIDENCE_TIMED_BODY + 32
+EVIDENCE_TIME_TAG :: 1
+EVIDENCE_TIME_MAX :: u64(max(i64))
+
+// Entries that own a backend event companion keep the plain and timed sizes
+// under distinct versions. A legacy version never selects a companion.
+EVIDENCE_LOGGED_VERSION :: 3
+EVIDENCE_LOGGED_TIMED_VERSION :: 4
+
+@(private)
+evidence_version :: proc "contextless" (logged, timed: bool) -> u64 {
+	if logged {return EVIDENCE_LOGGED_TIMED_VERSION if timed else EVIDENCE_LOGGED_VERSION}
+	return EVIDENCE_TIMED_VERSION if timed else MONITOR_VERSION
+}
+
 // Bounds sealed by every monitored run. The image bound equals recovery.IMAGE_MAX
 // and the host asserts that at compile time.
 MONITOR_MAX_REVISION :: 512
@@ -52,6 +72,11 @@ Evidence :: struct {
 	sample_ms: u64,
 	decision, charge: u32,
 	cancel: bool,
+	// Local UTC receipt instant of the latest admitted backend event.
+	observed: bool,
+	observed_ms: u64,
+	// The version of this entry requires its backend event companion.
+	logged: bool,
 }
 
 // Decision code of an entry that owns a Replace_Reserve record. Only the joint
@@ -73,6 +98,9 @@ Chain :: struct {
 	image: Digest,
 	image_size: u32,
 	count, replaced: u32,
+	// Maximum observed time of the accepted entries.
+	observed: bool,
+	observed_ms: u64,
 }
 
 @(private)
@@ -198,41 +226,71 @@ monitor_decode :: proc(bytes: []u8) -> (m: Monitor_Manifest, commit: Digest, ok:
 	return m, sum, true
 }
 
-// Encode one entry. The commitment is the trailing digest of its body.
+// Encode one version one entry. It carries no observation. The commitment is
+// the trailing digest of its body.
 evidence_encode :: proc(e: Evidence) -> (out: [EVIDENCE_BYTES]u8, commit: Digest) {
 	w := Wire{buf = out[:]}
-	copy(w.buf[:8], EVIDENCE_MAGIC)
-	w.pos = 8
-	wire_put(&w, 2, MONITOR_VERSION)
-	wire_put(&w, 2, 0)
-	wire_put(&w, 8, e.revision)
-	wire_put_digest(&w, e.digest)
-	wire_put_digest(&w, e.previous)
-	write_key(w.buf[w.pos:w.pos + 104], e.key)
-	w.pos += 104
-	wire_put(&w, 8, e.engine_before)
-	wire_put(&w, 8, e.engine_after)
-	wire_put(&w, 8, e.engine_head)
-	wire_put(&w, 4, u64(e.image_size))
-	wire_put_digest(&w, e.image)
-	wire_put_digest(&w, e.request)
-	wire_put(&w, 8, e.sample_ms)
-	wire_put(&w, 4, u64(e.decision))
-	wire_put(&w, 4, u64(e.charge))
-	wire_put(&w, 4, e.cancel ? 1 : 0)
+	evidence_put_body(&w, e, evidence_version(e.logged, false))
 	commit = hash_bytes(out[:EVIDENCE_BODY])
 	copy(out[EVIDENCE_BODY:], commit[:])
 	return
 }
 
+// Encode the exact bytes of one entry: version one without an observation and
+// version two with it. A time above the bound is refused with n zero.
+evidence_bytes :: proc(e: Evidence, out: ^[EVIDENCE_TIMED_BYTES]u8) -> (n: int, commit: Digest) {
+	out^ = {}
+	if !e.observed {
+		bytes, c := evidence_encode(e)
+		copy(out[:], bytes[:])
+		return EVIDENCE_BYTES, c
+	}
+	if e.observed_ms > EVIDENCE_TIME_MAX {return 0, {}}
+	w := Wire{buf = out[:]}
+	evidence_put_body(&w, e, evidence_version(e.logged, true))
+	wire_put(&w, 4, EVIDENCE_TIME_TAG)
+	wire_put(&w, 8, e.observed_ms)
+	commit = hash_bytes(out[:EVIDENCE_TIMED_BODY])
+	copy(out[EVIDENCE_TIMED_BODY:], commit[:])
+	return EVIDENCE_TIMED_BYTES, commit
+}
+
+@(private)
+evidence_put_body :: proc(w: ^Wire, e: Evidence, version: u64) {
+	copy(w.buf[:8], EVIDENCE_MAGIC)
+	w.pos = 8
+	wire_put(w, 2, version)
+	wire_put(w, 2, 0)
+	wire_put(w, 8, e.revision)
+	wire_put_digest(w, e.digest)
+	wire_put_digest(w, e.previous)
+	write_key(w.buf[w.pos:w.pos + 104], e.key)
+	w.pos += 104
+	wire_put(w, 8, e.engine_before)
+	wire_put(w, 8, e.engine_after)
+	wire_put(w, 8, e.engine_head)
+	wire_put(w, 4, u64(e.image_size))
+	wire_put_digest(w, e.image)
+	wire_put_digest(w, e.request)
+	wire_put(w, 8, e.sample_ms)
+	wire_put(w, 4, u64(e.decision))
+	wire_put(w, 4, u64(e.charge))
+	wire_put(w, 4, e.cancel ? 1 : 0)
+}
+
 evidence_decode :: proc(bytes: []u8) -> (e: Evidence, commit: Digest, ok: bool) {
-	if len(bytes) != EVIDENCE_BYTES || string(bytes[:8]) != EVIDENCE_MAGIC {return {}, {}, false}
-	sum := hash_bytes(bytes[:EVIDENCE_BODY])
+	timed := len(bytes) == EVIDENCE_TIMED_BYTES
+	if (len(bytes) != EVIDENCE_BYTES && !timed) || string(bytes[:8]) != EVIDENCE_MAGIC {return {}, {}, false}
+	body := EVIDENCE_TIMED_BODY if timed else EVIDENCE_BODY
+	sum := hash_bytes(bytes[:body])
 	for b, i in sum {
-		if b != bytes[EVIDENCE_BODY + i] {return {}, {}, false}
+		if b != bytes[body + i] {return {}, {}, false}
 	}
 	w := Wire{buf = bytes, pos = 8}
-	if wire_get(&w, 2) != MONITOR_VERSION || wire_get(&w, 2) != 0 {return {}, {}, false}
+	version := wire_get(&w, 2)
+	e.logged = version == evidence_version(true, timed)
+	if !e.logged && version != evidence_version(false, timed) {return {}, {}, false}
+	if wire_get(&w, 2) != 0 {return {}, {}, false}
 	e.revision = wire_get(&w, 8)
 	e.digest = wire_get_digest(&w)
 	e.previous = wire_get_digest(&w)
@@ -250,6 +308,12 @@ evidence_decode :: proc(bytes: []u8) -> (e: Evidence, commit: Digest, ok: bool) 
 	cancel := wire_get(&w, 4)
 	if cancel > 1 || w.pos != EVIDENCE_BODY {return {}, {}, false}
 	e.cancel = cancel == 1
+	if timed {
+		if wire_get(&w, 4) != EVIDENCE_TIME_TAG {return {}, {}, false}
+		e.observed_ms = wire_get(&w, 8)
+		if e.observed_ms > EVIDENCE_TIME_MAX {return {}, {}, false}
+		e.observed = true
+	}
 	if e.revision < 2 || e.engine_after < e.engine_before || e.engine_head >= e.revision {return {}, {}, false}
 	if e.engine_after == 0 {
 		// Before the first reservation there is no engine and no image.
@@ -352,6 +416,10 @@ chain_apply :: proc(c: ^Chain, e: Evidence, commit: Digest) {
 	c.charged += u64(e.charge)
 	c.image = e.image
 	c.image_size = e.image_size
+	if e.observed {
+		c.observed_ms = max(c.observed_ms, e.observed_ms) if c.observed else e.observed_ms
+		c.observed = true
+	}
 	c.count += 1
 }
 

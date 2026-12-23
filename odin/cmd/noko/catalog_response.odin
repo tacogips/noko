@@ -161,6 +161,15 @@ detail_json :: proc(buf: []u8, d: catalog.Detail) -> (string, bool) {
   if i > 0 && !response_append(buf, &used, ",") { return "", false }
   if !response_append(buf, &used, fmt.bprintf(tmp[:], "[%d,%d]", d.view.edge_from[i], d.view.edge_to[i])) { return "", false }
  }
- if !response_append(buf, &used, "]}}\n") { return "", false }
+ if !response_append(buf, &used, "]}") { return "", false }
+ // Present activation state is attached only to the current live head.
+ if d.current {
+  state := "ACTIVE" if d.active else "DEACTIVATED"
+  if !response_append(buf, &used, `,"originId":"`) || !response_append(buf, &used, token[:32]) ||
+     !response_append(buf, &used, "/") || !response_append(buf, &used, string(d.id[:d.id_len])) ||
+     !response_append(buf, &used, `","activationState":"`) || !response_append(buf, &used, state) ||
+     !response_append(buf, &used, `"`) { return "", false }
+ }
+ if !response_append(buf, &used, "}\n") { return "", false }
  return string(buf[:used]), true
 }

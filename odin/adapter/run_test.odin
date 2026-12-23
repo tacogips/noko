@@ -1225,3 +1225,55 @@ test_codex_original_deadline_expired_before_inner_open :: proc(t: ^testing.T) {
  testing.expect_value(t, p.prompts, 0)
  testing.expect_value(t, out.result_text, "")
 }
+
+// The Miko facts are the actual result, copied before agent.free_outcome.
+@(test)
+test_miko_facts_copy_actual_success :: proc(t: ^testing.T) {
+	r := valid_req()
+	p := Probe{result = ok_result("answer")}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect_value(t, out.reason, Reason.None)
+	testing.expect(t, out.miko.captured && out.miko.published)
+	testing.expect_value(t, out.miko.attempts, u32(1))
+	testing.expect_value(t, out.miko.primary, agent.Error_Kind.None)
+	testing.expect_value(t, out.miko.close, agent.Error_Kind.None)
+	testing.expect_value(t, out.miko.stop, Stop_Class.Completed)
+	testing.expect_value(t, out.miko.cause, Stop_Cause.None)
+	testing.expect(t, !out.miko.primary_unknown && !out.miko.close_unknown)
+}
+
+@(test)
+test_miko_facts_keep_prompt_failure_and_uncertainty :: proc(t: ^testing.T) {
+	r := valid_req()
+	p := Probe{prompt_err = agent.Agent_Error{kind = .Transport, code = 7, unknown_outcome = true}}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect(t, out.reason != .None)
+	testing.expect(t, out.miko.captured && !out.miko.published)
+	testing.expect_value(t, out.miko.primary, agent.Error_Kind.Transport)
+	testing.expect(t, out.miko.primary_unknown)
+	testing.expect_value(t, out.result_text, "")
+}
+
+@(test)
+test_miko_facts_keep_close_failure_unpublished :: proc(t: ^testing.T) {
+	r := valid_req()
+	p := Probe{result = ok_result("answer"), close_err = agent.Agent_Error{kind = .CloseTimeout, code = 9}}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect(t, out.reason != .None)
+	testing.expect(t, !out.miko.published)
+	testing.expect_value(t, out.miko.close, agent.Error_Kind.CloseTimeout)
+	testing.expect_value(t, out.result_text, "")
+}
+
+@(test)
+test_miko_facts_stay_zero_when_admission_refuses :: proc(t: ^testing.T) {
+	r := valid_req()
+	r.step.tools = .WebSearch
+	p := Probe{}
+	out := run_probe(&p, &r)
+	defer free_step_outcome(&out, context.allocator)
+	testing.expect_value(t, out.miko, Miko_Facts{})
+}

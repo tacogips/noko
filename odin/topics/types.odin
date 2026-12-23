@@ -67,6 +67,9 @@ Reason :: enum u8 {
 	Out_Of_Memory,
 	IO,
 	Indeterminate,
+	// Repository refusals are appended so earlier values keep their numbers.
+	Not_Repository, // a sync mode on a topic without a repository
+	Remote_Ref_Unsupported,
 }
 
 // Stored form of one topic. Titles are inline exact bytes.
@@ -82,6 +85,7 @@ Event_Kind :: enum u8 {
 	Settled,
 	Archived,
 	Admitted,
+	Policy_Set, // argument is always zero
 }
 
 Event :: struct {
@@ -104,6 +108,8 @@ Topic :: struct {
 	next_seq:  Sequence, // sequence of the next event, from 1
 	n_events:  u8,
 	events:    [MAX_HISTORY]Event, // newest last
+	policy:    Policy,
+	repository: Repository,
 }
 
 Receipt :: struct {
@@ -134,6 +140,8 @@ View :: struct {
 	revision: Revision,
 	deadline: Tick,
 	index:    u8,
+	policy:   Policy,
+	repository: Repository,
 }
 
 view_title :: proc(v: ^View) -> string {
@@ -148,7 +156,14 @@ Key :: struct {
 }
 
 Create :: struct {
-	title: string,
+	title:      string,
+	policy:     Policy,
+	repository: Repository_Request,
+}
+// Replace all delegation settings together. An omitted mode is retained.
+Set_Policy :: struct {
+	policy: Policy,
+	sync:   Sync_Request,
 }
 Rename :: struct {
 	title: string,
@@ -180,6 +195,7 @@ Op :: union {
 	Snooze,
 	Settle,
 	Archive,
+	Set_Policy,
 }
 
 Command :: struct {

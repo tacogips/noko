@@ -12,6 +12,7 @@ import "core:time"
 import "core:unicode/utf8"
 import agent "../../vendor/miko/agent"
 
+// The pinned Miko client deadline code. ACP and Pi RPC use the same value.
 CURSOR_TIMEOUT_CODE :: i64(-1001)
 WARNING_TEXT :: "agent warning"
 DENIED_TEXT :: "permission request denied"
@@ -30,6 +31,7 @@ Run :: struct {
 	m:            Machine,
 	inner:        agent.Driver,
 	route:        Route,
+	entry:        Entry,
 	stop_deferred: bool,
 	inner_handle: rawptr,
 	inner_open_ran: bool,
@@ -139,8 +141,8 @@ wrap_prompt :: proc(
 	if inner_err.kind != .None && !machine_stopping(&r.m) {
 		expired = deadline_expired(r.deadline_ms, read_clock(r))
 	}
-	// Miko's Cursor driver reports its own expired budget as Transport -1001.
-	if r.route == .Cursor && inner_err.kind == .Transport && inner_err.code == CURSOR_TIMEOUT_CODE {
+	// An owned client can exhaust its budget before the adapter clock sample.
+	if local_expiry(r.entry, r.route, inner_err.kind, inner_err.code) {
 		expired = true
 	}
 	if r.route == .Codex { r.stop_deferred = true }
@@ -301,14 +303,12 @@ run_step_core :: proc(
 	a: mem.Allocator,
 	configure: proc(rawptr, u64) = nil,
 	configure_ctx: rawptr = nil,
-	acp := false,
-	protocol := false,
-	cursor := false,
-	http := false,
+	entry := Entry.Plain,
 ) -> Step_Outcome {
 	r: Run
 	r.inner = driver
 	r.route = step.route
+	r.entry = entry
 	r.host_sink = sink
 	r.host_cancel = cancel
 	r.on_start = launch.on_start
@@ -336,7 +336,7 @@ run_step_core :: proc(
 		// The clock is read once, after the reservation; the deadline never moves.
 		r.deadline_ms = limits.absolute_deadline_ms
         if r.deadline_ms == 0 { r.deadline_ms = deadline_at(read_clock(&r), resolved.deadline_ms) }
-		preflight = admission_reason(driver, step, auth, launch, limits, cancel, acp, protocol, cursor, http)
+		preflight = entry_reason(entry, driver, step, auth, launch, limits, cancel)
 	}
 
 	out: agent.Outcome
@@ -350,7 +350,7 @@ run_step_core :: proc(
 		wrapped := agent.Driver{ctx = &r, open = wrap_open, prompt = wrap_prompt, close = wrap_close}
 		out = core(
 			wrapped,
-			session_config(step, launch, auth, http),
+			session_config(step, launch, auth, entry == .HTTP),
 			make_turn_input(step),
 			agent.Event_Sink{ctx = &r, emit = wrap_host_emit},
 			agent.Cancel{ctx = &r, requested = wrap_cancel},
@@ -393,10 +393,25 @@ run_step_core :: proc(
 	}
 
 	o := build_outcome(&r, reason, report, out)
+	// Copy the facts before agent.free_outcome. A turn that never reached the core
+	// stays uncaptured, so a zero value is never read as a completed turn.
+	if r.m.counts.opens > 0 || out.attempts > 0 || out.err.kind != .None {
+		o.miko = Miko_Facts {
+			captured        = true,
+			attempts        = out.attempts,
+			primary         = out.err.kind,
+			close           = out.close_error.kind,
+			primary_unknown = out.err.unknown_outcome,
+			close_unknown   = out.close_error.unknown_outcome,
+			stop            = report.stop,
+			cause           = Stop_Cause(r.m.cause),
+		}
+	}
 	if reason == .None {
 		o.result_text = out.result.result_text
 		o.usage = out.result.usage
 		out.result.result_text = ""
+		o.miko.published = o.miko.captured
 	}
 	agent.free_outcome(&out, a)
 	return o

@@ -51,6 +51,8 @@ catalog_admit :: proc(principal: rawptr, grants: Catalog_Grants, body: []byte, b
   _, ok := catalog_mutation_capacity(probe.action, bounds, limits.response_bytes)
   if !ok { return {}, false }
  }
+ // Activation has a fixed payload bound that is reserved before any effect.
+ if (probe.action == .Activate || probe.action == .Deactivate) && limits.response_bytes < CATALOG_ACTIVATION_RESPONSE_BYTES { return {}, false }
  return probe.action, true
 }
 

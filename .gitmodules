@@ -22,3 +22,6 @@
 [submodule "vendor/odin-epub"]
 	path = vendor/odin-epub
 	url = https://github.com/tacogips/odin-epub.git
+[submodule "vendor/soko"]
+	path = vendor/soko
+	url = https://github.com/tacogips/soko.git

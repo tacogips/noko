@@ -13,6 +13,7 @@ import rc "../recovery"
 import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
+import sr "../sessionreport"
 import "core:mem"
 
 @(private)
@@ -164,24 +165,37 @@ progress_image_present :: proc(dir: i32, image: st.Digest, size: u32, device: u6
 // accept each entry into the chain. Missing entries are an interrupted
 // publication. A digest that differs from the entry's is a replacement.
 @(private)
-progress_load_chain :: proc(dir: i32, device: u64, mon: ^Progress_State, digests: []st.Digest, head: u64, observed: ^Progress_Ctx = nil) -> st.Reason {
+progress_load_chain :: proc(dir: i32, device: u64, mon: ^Progress_State, digests: []st.Digest, head: u64, observed: ^Progress_Ctx = nil, events: ^Events_Join = nil) -> st.Reason {
 	mon.chain = st.chain_start(mon.manifest, mon.commit)
 	mon.key = {}
 	if head < 1 || head > u64(mon.manifest.max_revision) || u64(len(digests)) <= head {
 		return .Limit
 	}
 	nbuf: [PROGRESS_NAME_BYTES]u8
-	ebuf: [st.EVIDENCE_BYTES]u8
+	// Entries are single (untimed or timed) or paired. Each length is exact.
+	ebuf: [max(st.EVIDENCE_TIMED_BYTES, st.PAIR_TIMED_BYTES)]u8
 	for rev := u64(2); rev <= head; rev += 1 {
 		name := progress_evidence_name(&nbuf, rev, digests[rev])
-		n, r := read_private_file(dir, name, ebuf[:], st.EVIDENCE_BYTES, device)
+		n, r := read_private_file(dir, name, ebuf[:], 0, device)
 		if r == .Missing {
 			return .Incomplete
 		}
 		if r != .None {
 			return r
 		}
-		e, commit, ok := st.evidence_decode(ebuf[:n])
+		e: st.Evidence
+		commit: st.Digest
+		ok: bool
+		pair: st.Paired
+		paired := n == st.PAIR_BYTES || n == st.PAIR_TIMED_BYTES
+		if paired {
+			pair, commit, ok = st.evidence_pair_decode(ebuf[:n])
+			e = pair.primary
+		} else if n == st.EVIDENCE_BYTES || n == st.EVIDENCE_TIMED_BYTES {
+			e, commit, ok = st.evidence_decode(ebuf[:n])
+		} else {
+			return .Bad_Result
+		}
 		if !ok {
 			return .Corrupt
 		}
@@ -190,7 +204,13 @@ progress_load_chain :: proc(dir: i32, device: u64, mon: ^Progress_State, digests
 		if observed != nil && observed.replace_slot[rev] != 0 {
 			// A journal replacement must be owned by a replacement entry.
 			record := observed.replaces[observed.replace_slot[rev] - 1]
-			cr = st.chain_accept_replace(&mon.chain, e, commit, digests[rev], record, rc.SETTLE_RESERVE)
+			if paired {
+				cr = st.chain_accept_pair_replace(&mon.chain, pair, commit, digests[rev], record, rc.SETTLE_RESERVE)
+			} else {
+				cr = st.chain_accept_replace(&mon.chain, e, commit, digests[rev], record, rc.SETTLE_RESERVE)
+			}
+		} else if paired {
+			cr = st.chain_accept_pair(&mon.chain, pair, commit, digests[rev])
 		} else {
 			cr = st.chain_accept(&mon.chain, e, commit, digests[rev])
 		}
@@ -200,8 +220,19 @@ progress_load_chain :: proc(dir: i32, device: u64, mon: ^Progress_State, digests
 		if fresh && !progress_image_present(dir, e.image, e.image_size, device) {
 			return .Incomplete
 		}
+		if paired {
+			if rr := progress_pair_replay(dir, device, mon, pair); rr != .None {
+				return rr
+			}
+		}
 		if e.key != (rs.Key{}) {
 			mon.key = e.key
+		}
+		// Only the logs report joins companions to the accepted entries.
+		if events != nil {
+			if er := events_join_entry(dir, device, events, e, commit, digests[rev], rev); er != .None {
+				return er
+			}
 		}
 	}
 	if cr := st.chain_finish(mon.chain, head); cr != .None {
@@ -310,7 +341,14 @@ progress_publish :: proc(s: ^Session, e: st.Evidence, image: []u8) -> st.Reason 
 	}
 	m.pending_replace = false
 	m.pending_record = {}
-	return progress_write_entry(s, e, image)
+	when RUNHOST_DRIVER {
+		cut_point("cut_before_publish", cut.op, cut.attempt, cut.revision)
+	}
+	r := progress_write_entry(s, e, image)
+	when RUNHOST_DRIVER {
+		cut_point("cut_after_publish", cut.op, cut.attempt, cut.revision)
+	}
+	return r
 }
 
 // Publish the image and entry that own a Replace_Reserve record. The joint
@@ -333,8 +371,14 @@ progress_publish_replace :: proc(s: ^Session, e: st.Evidence, image: []u8, recor
 	if cr := st.chain_check_replace(m.chain, e, e.digest, record, rc.SETTLE_RESERVE); cr != .None {
 		return progress_chain_reason(cr)
 	}
+	when RUNHOST_DRIVER {
+		cut_point("cut_before_publish", cut.op, cut.attempt, cut.revision)
+	}
 	if r := progress_write_entry(s, e, image); r != .None {
 		return r
+	}
+	when RUNHOST_DRIVER {
+		cut_point("cut_after_publish", cut.op, cut.attempt, cut.revision)
 	}
 	m.pending_record = record
 	m.pending_replace = true
@@ -354,12 +398,22 @@ progress_write_entry :: proc(s: ^Session, e: st.Evidence, image: []u8) -> st.Rea
 			return r
 		}
 	}
-	bytes, commit := st.evidence_encode(e)
+	bytes: [st.EVIDENCE_TIMED_BYTES]u8
+	size, commit := st.evidence_bytes(e, &bytes)
+	if size == 0 {
+		return .Invalid
+	}
+	if e.logged {
+		if r := progress_write_events(s, e, commit); r != .None {
+			return r
+		}
+	}
 	name := progress_evidence_name(&nbuf, e.revision, e.digest)
-	if r := progress_write_same(s.host_fd, name, bytes[:], m.scratch[:], s.device); r != .None {
+	if r := progress_write_same(s.host_fd, name, bytes[:size], m.scratch[:], s.device); r != .None {
 		return r
 	}
 	m.pending = e
+	m.pending_paired = false
 	m.pending_commit = commit
 	m.has_pending = true
 	return .None
@@ -408,11 +462,22 @@ progress_pre_append :: proc(s: ^Session, sample: rs.Sample, record: rs.Record) -
 			request = attach.request, sample_ms = record.now_ms, decision = attach.decision,
 			charge = attach.charge, cancel = sample.cancel,
 		}
+		// The replacement takes its issued key first, so the old attempt's
+		// uncommitted time never moves to it.
 		if record.event.op == .Replace_Reserve {
 			if record.issued_count != 1 {
 				return .Invalid
 			}
 			e.key = record.issued[0]
+		}
+		progress_freeze_events(m, record, &e)
+		progress_stamp_time(m, &e)
+		if attach.paired {
+			u := attach.usage
+			u.engine_after = e.engine_after + 1
+			return progress_publish_pair(s, {e, u}, m.image[:attach.image_size], m.usage_image[:u.image_size], record)
+		}
+		if record.event.op == .Replace_Reserve {
 			return progress_publish_replace(s, e, m.image[:attach.image_size], record)
 		}
 		return progress_publish(s, e, m.image[:attach.image_size])
@@ -459,7 +524,44 @@ progress_pre_append :: proc(s: ^Session, sample: rs.Sample, record: rs.Record) -
 			e.key = record.event.key
 		}
 	}
+	progress_freeze_events(m, record, &e)
+	progress_stamp_time(m, &e)
 	return progress_publish(s, e, image)
+}
+
+// Freeze the pending classes of the dispatched attempt with the exact record
+// that owns them. A replacement record names the old key while its entry names
+// the fresh one. A retry of the same record reuses the frozen batch, so its
+// bytes stay identical. Pending classes never move to another key.
+@(private)
+progress_freeze_events :: proc(m: ^Progress_State, record: rs.Record, e: ^st.Evidence) {
+	if !(m.events_frozen && m.events_digest == e.digest) {
+		m.events_frozen, m.events_digest, m.events = true, e.digest, {}
+		live := &m.live
+		owner := record.event.key if record.event.op == .Replace_Reserve else e.key
+		if record.event.op != .Reserve && record.event.op != .Dispatch &&
+		   sr.batch_owned(live.bound.dispatched, owner != (rs.Key{}) && owner == live.env.key, live.pending_events.n) {
+			m.events = {key = owner, last = live.pending_seq, recent = live.pending_events}
+		}
+	}
+	e.logged = m.events.recent.n > 0
+}
+
+// Give the entry the pending observation of its own attempt. A retry of the
+// same record reuses the frozen value, so its bytes stay identical. A pending
+// time never moves to another key.
+@(private)
+progress_stamp_time :: proc(m: ^Progress_State, e: ^st.Evidence) {
+	if m.frozen && m.frozen_digest == e.digest {
+		e.observed, e.observed_ms = m.frozen_time.present, m.frozen_time.ms
+		return
+	}
+	at := m.live.pending_at
+	if at.present && e.key != (rs.Key{}) && e.key == m.live.env.key {
+		e.observed, e.observed_ms = true, at.ms
+	}
+	m.frozen, m.frozen_digest = true, e.digest
+	m.frozen_time = {present = e.observed, ms = e.observed_ms}
 }
 
 // After an acknowledged append the published entry becomes the chain head.
@@ -474,7 +576,14 @@ progress_post_append :: proc(s: ^Session) -> st.Reason {
 		return .Corrupt // the committed record is not the one that owns the entry
 	}
 	cr: st.Chain_Reason
-	if m.pending_replace {
+	if m.pending_paired {
+		pair := st.Paired{e, m.pending_usage}
+		if m.pending_replace {
+			cr = st.chain_accept_pair_replace(&m.chain, pair, m.pending_commit, e.digest, m.pending_record, rc.SETTLE_RESERVE)
+		} else {
+			cr = st.chain_accept_pair(&m.chain, pair, m.pending_commit, e.digest)
+		}
+	} else if m.pending_replace {
 		cr = st.chain_accept_replace(&m.chain, e, m.pending_commit, e.digest, m.pending_record, rc.SETTLE_RESERVE)
 	} else {
 		cr = st.chain_accept(&m.chain, e, m.pending_commit, e.digest)
@@ -484,6 +593,17 @@ progress_post_append :: proc(s: ^Session) -> st.Reason {
 	}
 	m.pending_replace = false
 	m.pending_record = {}
+	m.frozen = false
+	// The frozen batch is consumed once. Later classes stay pending.
+	if e.logged && m.events.key == m.live.env.key {
+		newer := m.live.pending_seq - m.events.last
+		sr.recent_keep(&m.live.pending_events, int(min(newer, u64(sr.RECENT_EVENT_LIMIT))))
+	}
+	m.events_frozen, m.events = false, {}
+	// A later observation that this entry does not carry stays pending.
+	if e.observed && e.key == m.live.env.key && m.live.pending_at.ms <= e.observed_ms {
+		m.live.pending_at = {}
+	}
 	if e.engine_after != e.engine_before {
 		m.cur = m.next
 	}
@@ -491,5 +611,6 @@ progress_post_append :: proc(s: ^Session) -> st.Reason {
 		m.key = e.key
 	}
 	m.has_pending = false
+	m.pending_paired = false
 	return .None
 }

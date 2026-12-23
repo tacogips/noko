@@ -1,0 +1,258 @@
+package main
+
+// ITF replay for odin/localweb/web.qnt. Every row decodes its inputs from
+// `inp`, runs the public production decisions and compares every field of `s`.
+// `vectors` mode runs the Lean #guard rows against the production comparisons.
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import lw ".."
+
+SUCCESSOR :: 99
+
+Record :: struct {
+	buf: [lw.RECORD_BUF]u8,
+	n:   int,
+}
+
+Runner :: struct {
+	phase:                       string,
+	requested, port, generation: int,
+	record, published:           Record,
+	inventory:                   lw.Inventory,
+	status:                      int,
+	code:                        string,
+}
+
+fail :: proc(text: string, detail: string = "") -> ! {
+	fmt.eprintln(text, detail)
+	os.exit(1)
+}
+
+integer :: proc(obj: json.Object, key: string) -> int {
+	#partial switch v in obj[key] {
+	case json.Object:
+		digits, ok := v["#bigint"].(json.String)
+		if ok {
+			value, parsed := strconv.parse_int(digits)
+			if parsed {return value}
+		}
+	case json.Integer:
+		return int(v)
+	}
+	fail("DECODE integer", key)
+}
+
+text :: proc(obj: json.Object, key: string) -> string {
+	v, ok := obj[key].(json.String)
+	if !ok {fail("DECODE string", key)}
+	return v
+}
+
+flag :: proc(obj: json.Object, key: string) -> bool {
+	v, ok := obj[key].(json.Boolean)
+	if !ok {fail("DECODE boolean", key)}
+	return v
+}
+
+object :: proc(value: json.Value, what: string) -> json.Object {
+	v, ok := value.(json.Object)
+	if !ok {fail("DECODE object", what)}
+	return v
+}
+
+token :: proc(generation: int, out: ^[lw.TOKEN_BYTES]u8) -> string {
+	digits := "0123456789abcdef"
+	for &c in out {c = digits[generation % 16]}
+	return string(out[:])
+}
+
+bytes_of :: proc(r: ^Record) -> []u8 {
+	return r.buf[:r.n]
+}
+
+make_record :: proc(r: ^Record, pid, port, generation: int) {
+	live: [lw.TOKEN_BYTES]u8
+	r.n = len(lw.render_record(r.buf[:], pid, u16(port), token(generation, &live)))
+}
+
+request :: proc(run: ^Runner, inp: json.Object) {
+	live, supplied: [lw.TOKEN_BYTES]u8
+	host_port := integer(inp, "hostPort")
+	presented := integer(inp, "token")
+	headers: [4]lw.Header
+	headers[0] = {"Host", fmt.tprintf("127.0.0.1:%d", host_port)}
+	count := 1
+	if presented >= 0 {
+		headers[1] = {"Origin", fmt.tprintf("http://127.0.0.1:%d", host_port)}
+		headers[2] = {"X-Noko-CSRF", token(presented, &supplied)}
+		headers[3] = {"Content-Type", "application/json"}
+		count = 4
+	}
+	scratch: [256]u8
+	admitted, reject := lw.admit(
+		lw.Gate{port = u16(run.port), csrf = token(run.generation, &live), peer_loopback = true},
+		text(inp, "method"),
+		text(inp, "path"),
+		headers[:count],
+		u64(integer(inp, "announced")),
+		scratch[:],
+	)
+	if reject != .None {
+		run.status, run.code = lw.reject_status(reject)
+		return
+	}
+	run.status = lw.reply_for(admitted.action, run.inventory).status
+	switch admitted.action {
+	case .Health: run.code = "health"
+	case .Overview: run.code = "empty" if run.status == 200 else "unavailable"
+	case .Bootstrap: run.code = "bootstrap"
+	case .Auth_Unavailable: run.code = "service_unavailable"
+	case .Unknown_Api, .Unknown_Auth, .Not_Found: run.code = "not_found"
+	}
+}
+
+step :: proc(run: ^Runner, inp: json.Object) {
+	run.status, run.code = 0, ""
+	switch text(inp, "op") {
+	case "bind":
+		ok := flag(inp, "ok")
+		wanted := integer(inp, "requested")
+		run.requested = wanted
+		run.phase = "bound" if ok else "stopped"
+		run.port = 0
+		if ok {run.port = integer(inp, "assigned") if wanted == 0 else wanted}
+		if !ok {run.code = "bind_failed"}
+	case "publish":
+		if flag(inp, "ok") {
+			make_record(&run.published, 1000, run.port, run.generation)
+			run.record = run.published
+			run.phase = "published"
+		} else {
+			run.phase, run.port, run.code = "stopped", 0, "publish_failed"
+		}
+	case "request":
+		request(run, inp)
+	case "stream":
+		scratch: [256]u8
+		host := [1]lw.Header{{"Host", fmt.tprintf("127.0.0.1:%d", run.port)}}
+		admitted, reject := lw.admit(lw.Gate{port = u16(run.port), peer_loopback = true}, "POST", text(inp, "path"), host[:], 0, scratch[:])
+		if reject != .None {fail("DECODE stream path")}
+		if !lw.append_fits(u64(integer(inp, "accumulated")), u64(integer(inp, "announced")), admitted.cap) {
+			run.status, run.code = lw.reject_status(.Body_Too_Large)
+		}
+	case "expire":
+		if lw.read_expired(i64(integer(inp, "elapsed"))) {run.status, run.code = 408, "read_timeout"}
+	case "inventory":
+		switch text(inp, "inventory") {
+		case "empty": run.inventory = .Proven_Empty
+		case "present": run.inventory = .Present
+		case "unreadable": run.inventory = .Unreadable
+		case: fail("DECODE inventory")
+		}
+	case "probe":
+		if run.record.n == 0 {
+			run.code = "no_state"
+			return
+		}
+		port, ok := lw.parse_record(bytes_of(&run.record))
+		same := string(bytes_of(&run.record)) == string(bytes_of(&run.published))
+		if ok && int(port) == run.port && run.phase == "published" && same {
+			run.status, run.code = 200, "health"
+		} else {
+			run.code = "refused"
+		}
+	case "replace":
+		make_record(&run.record, 2000, run.port + 1, run.generation)
+		run.phase = "replaced"
+	case "stop":
+		if lw.cleanup_decision(run.record.n > 0, true, bytes_of(&run.record), bytes_of(&run.published)) == .Remove {
+			run.record.n = 0
+		}
+		run.phase = "stopping"
+	case "exit":
+		run.phase, run.port = "stopped", 0
+		run.generation += 1
+	case:
+		fail("DECODE op")
+	}
+}
+
+compare :: proc(run: ^Runner, want: json.Object, path: string, row: int) {
+	observed_record := 0
+	if run.record.n > 0 {
+		mine := string(bytes_of(&run.record)) == string(bytes_of(&run.published))
+		observed_record = run.generation if mine else SUCCESSOR
+	}
+	inventory := "empty"
+	switch run.inventory {
+	case .Proven_Empty:
+	case .Present: inventory = "present"
+	case .Unreadable: inventory = "unreadable"
+	}
+	same :=
+		run.phase == text(want, "phase") &&
+		run.requested == integer(want, "requested") &&
+		run.port == integer(want, "port") &&
+		run.generation == integer(want, "generation") &&
+		observed_record == integer(want, "record") &&
+		inventory == text(want, "inventory") &&
+		text(want, "profile") == "default" &&
+		run.status == integer(want, "status") &&
+		run.code == text(want, "code")
+	if !same {
+		fmt.eprintfln("MISMATCH %s row %d: phase=%s port=%d record=%d status=%d code=%s", path, row, run.phase, run.port, observed_record, run.status, run.code)
+		os.exit(1)
+	}
+}
+
+replay :: proc(path: string) {
+	data, read_err := os.read_entire_file(path, context.allocator)
+	if read_err != nil {fail("DECODE read", path)}
+	defer delete(data)
+	value, parse_err := json.parse(data, json.DEFAULT_SPECIFICATION, true)
+	if parse_err != .None {fail("DECODE json", path)}
+	defer json.destroy_value(value)
+	states, ok := object(value, "trace")["states"].(json.Array)
+	if !ok || len(states) < 2 {fail("DECODE states", path)}
+	run := Runner{phase = "stopped", generation = 1}
+	for state, row in states {
+		fields := object(state, "state")
+		if row > 0 {step(&run, object(fields["inp"], "inp"))}
+		compare(&run, object(fields["s"], "s"), path, row)
+	}
+}
+
+vector :: proc(row: string) {
+	parts := strings.split(row, ",")
+	defer delete(parts)
+	if len(parts) != 5 {fail("DECODE vector", row)}
+	numbers: [3]u64
+	for i in 0 ..< 3 {
+		value, ok := strconv.parse_u64_maybe_prefixed(parts[i + 1])
+		if !ok {fail("DECODE vector number", row)}
+		numbers[i] = value
+	}
+	got := false
+	switch parts[0] {
+	case "sizeAdmit": got = lw.size_admit(numbers[0], numbers[1], numbers[2])
+	case "appendFits": got = lw.append_fits(numbers[0], numbers[1], numbers[2])
+	case: fail("DECODE vector name", row)
+	}
+	if got != (parts[4] == "true") {fail("MISMATCH vector", row)}
+}
+
+main :: proc() {
+	if len(os.args) < 2 {fail("usage: replay TRACE... | replay vectors ROW...")}
+	if os.args[1] == "vectors" {
+		if len(os.args) < 3 {fail("no vectors")}
+		for row in os.args[2:] {vector(row)}
+		fmt.println("vectors", len(os.args) - 2)
+		return
+	}
+	for path in os.args[1:] {replay(path)}
+	fmt.println("replayed", len(os.args) - 1)
+}

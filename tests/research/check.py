@@ -1,0 +1,628 @@
+"""Acceptance of `noko research` against real debug and speed executables.
+
+Ports research_show_json_schema, research_answer_and_close_archives and
+research_promote_creates_board_item from the pinned tests and extends them.
+Every store, home and process is a synthetic fixture under one private
+directory. The agent is the offline flowrun fixture reached through the
+production Claude Code adapter.
+
+usage: check.py NOKO CUT_NOKO SEED PRIVATE_DIR
+"""
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+NOKO, CUT_NOKO, SEED, BASE = (Path(a).resolve() for a in sys.argv[1:5])
+EVIDENCE = "evidence found"
+# Written out here, not read from the sources, so a changed instruction is noticed.
+SYSTEM_PROMPT = (
+    "Answer the research question from the supplied snippets only. "
+    "Reply with exactly one JSON object and no other text. "
+    "Fields: answer_markdown (string), cited_doc_keys (array of supplied doc_key strings), "
+    "needs_research_drone (boolean), research_plan (string)."
+)
+
+
+def require(ok, detail):
+    if not ok:
+        raise AssertionError(detail)
+
+
+def sent_request(stdin):
+    """Check the agent's stdin envelope and decode the user request it carries.
+
+    The pinned adapter contract is one JSON line holding one user message: an
+    instructions text block followed by a separate request text block.
+    """
+    require(stdin.endswith("\n") and stdin.count("\n") == 1, "stdin is not one record line")
+    record = json.loads(stdin)
+    require(set(record) == {"type", "message"} and record["type"] == "user", "record envelope")
+    message = record["message"]
+    require(set(message) == {"role", "content"} and message["role"] == "user", "message envelope")
+    blocks = message["content"]
+    require(isinstance(blocks, list) and len(blocks) == 2, "text block count")
+    for block in blocks:
+        require(set(block) == {"type", "text"} and block["type"] == "text" and isinstance(block["text"], str),
+                "text block shape")
+    instructions, user = (block["text"] for block in blocks)
+    require(instructions == "Instructions:\n" + SYSTEM_PROMPT, "instructions block")
+    request = json.loads(user)
+    require(set(request) == {"question", "snippets"}, "request fields")
+    return request
+
+
+def block_negatives(stdin):
+    """Swapped, merged or dropped blocks of a real record must be refused."""
+    record = json.loads(stdin)
+    instructions, user = record["message"]["content"]
+    merged = {"type": "text", "text": instructions["text"] + user["text"]}
+    for name, blocks, message in (
+        ("swapped", [user, instructions], "instructions block"),
+        ("merged", [merged], "text block count"),
+        ("without instructions", [user], "text block count"),
+        ("without request", [instructions], "text block count"),
+    ):
+        changed = dict(record, message=dict(record["message"], content=blocks))
+        try:
+            sent_request(json.dumps(changed) + "\n")
+        except AssertionError as error:
+            require(str(error) == message, f"{name} blocks: refused for {error}")
+        else:
+            raise AssertionError(f"{name} blocks were accepted")
+
+
+class Env:
+    def __init__(self, name, seed=True):
+        self.root = BASE / name
+        self.root.mkdir(mode=0o700)
+        for sub in ("store", "topics", "knowledge", "board", "cwd", "agenthome", "bin", "home", "xdg", "tmp"):
+            (self.root / sub).mkdir(mode=0o700)
+        self.agent = self.root / "bin" / "claude"
+        fixture = (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text()
+        self.agent.write_text(f"#!{sys.executable}\n" + fixture)
+        self.agent.chmod(0o700)
+        self.answer(EVIDENCE)
+        if seed:
+            self.seed("setup")
+
+    def variables(self):
+        names = {"STORE": "store", "TOPICS": "topics", "KNOWLEDGE": "knowledge", "BOARD": "board",
+                 "AGENT_CWD": "cwd", "AGENT_HOME": "agenthome"}
+        env = {f"NOKO_RESEARCH_{key}": str(self.root / value) for key, value in names.items()}
+        env.update(NOKO_RESEARCH_MAINBOT="7", NOKO_RESEARCH_WRITE="1", NOKO_RESEARCH_LIBRARY="lib",
+                   NOKO_RESEARCH_NOTEBOOK="nb", NOKO_RESEARCH_AGENT=str(self.agent))
+        env.update(HOME=str(self.root / "home"), XDG_CONFIG_HOME=str(self.root / "xdg"),
+                   TMPDIR=str(self.root / "tmp"), PATH="/usr/bin:/bin")
+        return env
+
+    def script(self, rule):
+        (self.root / "agenthome" / "script.json").write_text(json.dumps({"default": rule}))
+
+    def answer(self, text, cited=(), drone=False):
+        body = {"answer_markdown": text, "cited_doc_keys": list(cited),
+                "needs_research_drone": drone, "research_plan": "plan" if drone else ""}
+        self.script({"action": "reply", "text": json.dumps(body)})
+
+    def launches(self):
+        log = self.root / "agenthome" / "launches.log"
+        return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+    def run(self, *args, env=None, binary=NOKO, cut=None):
+        variables = self.variables() if env is None else env
+        if cut:
+            variables = dict(variables, RESEARCH_TEST_CUT=cut)
+            binary = CUT_NOKO
+        return subprocess.run([str(binary), *args], env=variables, cwd=self.root / "home",
+                              capture_output=True, text=True, timeout=180)
+
+    def ok(self, *args, **kw):
+        result = self.run(*args, **kw)
+        require(result.returncode == 0, f"{args}: exit {result.returncode} {result.stderr}")
+        return result
+
+    def refused(self, message, *args, code=1, **kw):
+        result = self.run(*args, **kw)
+        require(result.returncode == code, f"{args}: exit {result.returncode}, want {code}: {result.stderr}")
+        require(result.stdout == "", f"{args}: payload on refusal {result.stdout!r}")
+        require(message in result.stderr, f"{args}: want {message!r}, got {result.stderr!r}")
+        return result
+
+    def seed(self, command, *args):
+        result = subprocess.run([str(SEED), command, str(self.root), *args], capture_output=True, text=True,
+                                env={"PATH": "/usr/bin:/bin", "HOME": str(self.root / "home")}, timeout=60)
+        require(result.returncode == 0, f"seed {command}: {result.stderr}")
+        return result.stdout
+
+    def rows(self):
+        """Domain rows only. Receipts are deliberately excluded."""
+        path = self.root / "store" / "research.db"
+        if not path.exists():
+            return {}
+        db = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        try:
+            tables = ("threads", "turns", "archive_intents", "promote_intents", "links", "close_hooks")
+            return {t: sorted(db.execute(f"SELECT * FROM {t}").fetchall()) for t in tables}
+        finally:
+            db.close()
+
+    def domain(self):
+        return (self.rows(), (self.root / "board" / "board.img").read_bytes(), self.seed("notes"))
+
+    def ask(self, *args):
+        return json.loads(self.ok(*args, "--output", "json").stdout)
+
+    def show(self, ref):
+        return json.loads(self.ok("research", "show", ref, "--output", "json").stdout)
+
+
+def grammar():
+    env = Env("grammar", seed=False)
+    for args, message in (
+        ([], "missing research argument"), (["ask"], "missing research argument"),
+        (["--help"], "missing research argument"), (["q", "x"], "invalid argument: x"),
+        (["q", "--topic=a"], "invalid flag: --topic=a"), (["show", "r", "--thread", "r"], "invalid flag: --thread"),
+        (["close", "r", "--output", "json"], "invalid flag: --output"),
+        (["q", "--topic", "a", "--topic", "a"], "invalid flag: --topic"),
+        (["q", "--topic", "--thread"], "missing value for --topic"),
+        (["promote", "r"], "promote requires --title"), (["q", "--output", "yaml"], "invalid output format"),
+    ):
+        env.refused(message, "research", *args, code=2, env={})
+    require(not list((env.root / "store").iterdir()), "usage error created a file")
+    # No PATH entry can resolve a provider for the fallback route.
+    near = env.run("researc", "--help", env={"PATH": "/nonexistent", "HOME": str(env.root / "home")})
+    require("research host binding" not in near.stderr, "near match reached research")
+
+
+def binding():
+    env = Env("binding")
+    base = env.variables()
+    link = env.root / "link"
+    link.symlink_to(env.root / "store")
+    loose = env.root / "loose"
+    loose.mkdir(mode=0o755)
+    loose.chmod(0o755)
+    names = [k for k in base if k.startswith("NOKO_RESEARCH_")]
+    probes = [{k: v for k, v in base.items() if k != name} for name in names]
+    probes += [dict(base, **{name: ""}) for name in names]
+    for bad in ("relative", str(link), str(loose), base["NOKO_RESEARCH_TOPICS"]):
+        probes.append(dict(base, NOKO_RESEARCH_STORE=bad))
+    probes += [dict(base, NOKO_RESEARCH_MAINBOT=v) for v in ("0", "07", "x", "18446744073709551616")]
+    probes.append(dict(base, NOKO_RESEARCH_WRITE="yes"))
+    for probe in probes:
+        env.refused("research host binding unavailable", "research", "question", env=probe)
+    require(not list((env.root / "store").iterdir()), "binding refusal created a file")
+    require(env.launches() == [], "binding refusal started the agent")
+    missing = "01900000-0000-7000-8000-000000000000"
+    env.refused("research thread not found", "research", "show", missing)
+    env.refused("invalid ThreadRef", "research", "show", "nope")
+    env.refused("research thread not found", "research", "close", missing)
+    require(not list((env.root / "store").iterdir()), "read refusal created a database")
+
+
+def conversation():
+    env = Env("conversation")
+    first = env.ok("research", "evidence")
+    require(first.stdout == EVIDENCE + "\n" and first.stderr.startswith("Thread: "), f"text streams {first}")
+    ref = first.stderr.split()[1]
+    launch = env.launches()[-1]
+    require("claude-sonnet-5-6" in launch["argv"], f"model missing {launch['argv']}")
+    require(launch["env"]["HOME"] == launch["env"]["TMPDIR"] == str(env.root / "agenthome"), "agent home")
+    require(launch["env"]["PATH"] == "/usr/bin:/bin", "agent path")
+    require(not any(k.startswith("NOKO_") for k in launch["env"]), "host binding leaked to the agent")
+    request = sent_request(launch["stdin"])
+    block_negatives(launch["stdin"])
+    require(request["question"] == "evidence", f"sent question {request['question']!r}")
+    general = {s["doc_key"] for s in request["snippets"]}
+    require(general == {"note:00000000000000000001", "item:00000000000000000002"}, f"general sources {general}")
+    shown = env.show(ref)
+    require(shown["thread_ref"] == ref and shown["topic"] == "topic:general", f"show {shown}")
+    require(shown["status"] == "Open" and shown["closed_at"] is None and shown["created_at"].endswith("Z"), "metadata")
+    require(shown["turns"] == [
+        {"seq": 0, "role": "User", "text": "evidence", "cited_doc_keys": [], "drone_id": None},
+        {"seq": 1, "role": "Bot", "text": EVIDENCE, "cited_doc_keys": [], "drone_id": None}], f"turns {shown}")
+
+    # Saved wire shapes. Key order, spacing and the single newline are part of them.
+    def wire(value):
+        return json.dumps(value, separators=(",", ":")) + "\n"
+
+    raw = env.ok("research", "show", ref, "--output", "json")
+    saved = {"thread_ref": ref, "topic": "topic:general", "status": "Open", "created_at": shown["created_at"],
+             "closed_at": None, "turns": shown["turns"]}
+    require(raw.stderr == "" and raw.stdout == wire(saved), f"show bytes {raw.stdout!r}")
+    require(env.ok("research", "show", ref, "--output", "jsonl").stdout == raw.stdout, "jsonl show bytes")
+    for args in (("research", "show", ref), ("research", "show", ref, "--output", "text")):
+        text = env.ok(*args)
+        require(text.stdout == f"User: evidence\nBot: {EVIDENCE}\n" and text.stderr == "", f"show text {text}")
+    asked = env.ok("research", "evidence", "--output", "json")
+    other_ref = json.loads(asked.stdout)["thread_ref"]
+    require(other_ref != ref and asked.stderr == "" and asked.stdout == wire(
+        {"thread_ref": other_ref, "answer_markdown": EVIDENCE, "citations": [], "drone_refs": []}),
+        f"ask bytes {asked.stdout!r}")
+
+    key = "note:00000000000000000002"
+    env.answer('quoted "answer"\n\ttab', [key, key])
+    for spelling, output in (("ops", "json"), ("topic:ops", "jsonl")):
+        result = env.ok("research", "ask", "evidence", "--topic", spelling, "--output", output)
+        value = json.loads(result.stdout)
+        require(result.stderr == "" and result.stdout.count("\n") == 1, "one compact object")
+        require(value["citations"] == [key, key] and value["drone_refs"] == [], f"ask {value}")
+        require(value["answer_markdown"] == 'quoted "answer"\n\ttab', "escaping")
+    request = sent_request(env.launches()[-1]["stdin"])
+    require(request["question"] == "evidence", f"sent question {request['question']!r}")
+    snippets = request["snippets"]
+    sources = {s["doc_key"] for s in snippets}
+    require(sources == {"note:00000000000000000001", "note:00000000000000000002", "note:00000000000000000004",
+                        "item:00000000000000000002", "item:00000000000000000004"}, f"ops sources {sources}")
+    require(sum(len(s["text"].encode()) for s in snippets) <= 32768, "source bound")
+    require(not any("foreign" in s["text"] for s in snippets), "foreign topic leaked")
+
+    ops = value["thread_ref"]
+    for args in (("research", "more evidence", "--thread", ops),
+                 ("research", "ask", "more evidence", "--topic", "ops", "--thread", ops)):
+        require(env.ask(*args)["thread_ref"] == ops, "continuation")
+    turns = env.show(ops)["turns"]
+    require([t["seq"] for t in turns] == list(range(6)), "monotone sequence")
+    before, calls = env.domain(), len(env.launches())
+    env.refused("thread is closed or belongs to another topic", "research", "evidence", "--thread", ops,
+                "--topic", "general")
+    env.refused("research topic is not available", "research", "evidence", "--topic", "absent")
+    env.refused("research turn exceeds 64 KiB", "research", "e" * 65537)
+    env.refused("invalid research question", "research", "")
+    require(env.domain() == before and len(env.launches()) == calls, "refusal changed state or ran the agent")
+
+    for rule, message in (
+        ({"action": "exit", "code": 7}, "research agent did not complete"),
+        ({"action": "garbage"}, "research agent did not complete"),
+        ({"action": "reply", "text": "not json"}, "research agent returned an invalid answer"),
+    ):
+        env.script(rule)
+        env.refused(message, "research", "evidence", "--topic", "ops")
+        env.refused(message, "research", "evidence", "--thread", ops)
+    for args, message in (
+        (dict(text="   "), "research agent returned an invalid answer"),
+        (dict(text="x", cited=["note:00000000000000000003"]), "answer cites a document outside retrieved sources"),
+        (dict(text="x", drone=True), "research drone execution is unavailable"),
+    ):
+        env.answer(**args)
+        env.refused(message, "research", "evidence", "--topic", "ops")
+    require(env.domain() == before, "failed turns left domain data")
+
+    env.answer("saw sk-abcdefgh12345678")
+    secret = env.ask("research", "evidence sk-abcdefgh12345678")
+    require("sk-abcdefgh" not in json.dumps(env.show(secret["thread_ref"])), "stored text is not redacted")
+    require("sk-abcdefgh" not in env.launches()[-1]["prompt"], "prompt is not redacted")
+    env.answer(EVIDENCE)
+    env.ok("research", "e" * 65536)
+
+    # One pending handed over question is answered without a second User turn.
+    handed = "01900000-0000-7000-8000-000000000001"
+    env.seed("handoff", handed, "topic:ops", "evidence handed")
+    env.ask("research", "evidence handed", "--thread", handed)
+    require([t["role"] for t in env.show(handed)["turns"]] == ["User", "Bot"], "handoff duplicated")
+    env.ask("research", "evidence handed", "--thread", handed)
+    require(len(env.show(handed)["turns"]) == 4, "answered question is new work")
+
+    # Owner isolation.
+    other = dict(env.variables(), NOKO_RESEARCH_MAINBOT="8")
+    for args in (("show", ops), ("close", ops), ("evidence", "--thread", ops), ("promote", ops, "--title", "T")):
+        env.refused("research thread not found", "research", *args, env=other)
+    env.refused("research topic is not available", "research", "evidence", env=other)
+
+    # The Failed overlay keeps history and refuses turns.
+    env.seed("fail", handed)
+    env.refused("thread is closed or belongs to another topic", "research", "evidence", "--thread", handed)
+    env.ok("research", "close", handed)
+    require(env.show(handed)["status"] == "Failed", "overlay lost")
+
+    # Another connection holds the research database. Nothing succeeds or changes.
+    before, calls = env.domain(), len(env.launches())
+    lock = sqlite3.connect(env.root / "store" / "research.db", isolation_level=None)
+    try:
+        lock.execute("BEGIN EXCLUSIVE")
+        env.refused("research store is busy", "research", "show", ops)
+        env.refused("research store is busy", "research", "close", ops)
+        env.refused("research store is busy", "research", "promote", ops, "--title", "T")
+        env.refused("research store failed", "research", "evidence", "--topic", "ops")
+    finally:
+        lock.close()
+    require(env.domain() == before and len(env.launches()) == calls, "busy store changed state or ran the agent")
+    env.ok("research", "show", ops)
+
+    # A closed stdout is a failure.
+    reader, writer = os.pipe()
+    os.close(reader)
+    broken = subprocess.run([str(NOKO), "research", "show", ops], env=env.variables(), stdout=writer,
+                            stderr=subprocess.PIPE, timeout=60)
+    os.close(writer)
+    require(broken.returncode == 1, f"broken pipe exit {broken.returncode}")
+
+
+def interrupted():
+    env = Env("interrupted")
+    env.script({"action": "stall", "key": "stall"})
+    child = subprocess.Popen([str(NOKO), "research", "evidence"], env=env.variables(), cwd=env.root / "home",
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 30
+        while not (env.root / "agenthome" / "launch-stall").exists():
+            require(child.poll() is None and time.monotonic() < deadline, "agent did not start")
+            time.sleep(0.02)
+        child.send_signal(signal.SIGINT)
+        out, err = child.communicate(timeout=60)
+    finally:
+        if child.poll() is None:
+            child.kill()
+            child.wait()
+    require(child.returncode == 1 and out == "", f"interruption {child.returncode} {out!r} {err!r}")
+    require(env.rows()["threads"] == [], "interrupted turn left a thread")
+
+
+def archive_and_promote():
+    env = Env("promote")
+    ref = env.ask("research", "evidence", "--topic", "ops")["thread_ref"]
+    calls = len(env.launches())
+    bare = env.ask("research", "evidence", "--topic", "bare")["thread_ref"]
+    calls += 1
+    before = env.domain()
+    env.refused("topic has no board item", "research", "promote", bare, "--title", "T")
+    env.refused("invalid title", "research", "promote", ref, "--title", "   ")
+    require(env.domain() == before, "refused promotion had an effect")
+
+    image = env.root / "board" / "board.img"
+    saved = image.read_bytes()
+    image.write_bytes(b"not a board")
+    env.refused("research promotion failed", "research", "promote", ref, "--title", "Follow up evidence")
+    require(image.read_bytes() == b"not a board", "refused promotion rewrote the damaged board")
+    image.write_bytes(saved)
+    require(env.domain() == before, "damaged board promotion had an effect")
+
+    unrelated = env.seed("card", "ops", "Follow up evidence").strip()
+    task = env.ok("research", "promote", ref, "--title", "Follow up evidence").stdout.strip()
+    require(task.isdigit() and task != unrelated, f"same title adopted {task}")
+    shown = env.run("work", "show", "--store", str(env.root / "board"), "--topic", "topic:ops", "--json", task)
+    require(shown.returncode == 0, f"board readback {shown}")
+
+    def detail(item):
+        got = env.ok("work", "show", "--store", str(env.root / "board"), "--topic", "topic:ops", "--json", item)
+        return json.loads(got.stdout)["view"]
+
+    card = detail(task)
+    require(card["row"]["id"] == task and card["row"]["title"] == "Follow up evidence", f"card {card}")
+    require(card["row"]["kind"] == "task" and card["row"]["status"].lower() == "backlog", f"card lane {card}")
+
+    def primary(view):
+        return [p["parent"] for p in view["placements"] if p["primary"]]
+
+    # The card sits under the same topic anchor as the unrelated card.
+    require(len(primary(card)) == 1 and primary(card) == primary(detail(unrelated)), f"card parent {card}")
+    note, linked, key, text, topic = env.seed("link", ref, "Follow up evidence").rstrip("\n").split("\t")
+    require(linked == task and key == f"research-promote:{ref}:{task}", "hand-back key")
+    require(text == f"[board:{task}] Follow up evidence" and topic == "topic:ops", "hand-back text")
+    require(f"{note}\tresearch\tchat-log\ttopic:ops" in env.seed("notes"), "archive note")
+    require(env.show(ref)["status"] == "Open", "promotion changed status")
+    env.refused("thread is closed or belongs to another topic", "research", "evidence", "--thread", ref)
+    env.seed("retitle", task, "Edited")
+    before = env.domain()
+    require(env.ok("research", "promote", ref, "--title", "Follow up evidence").stdout.strip() == task, "repeat")
+    require(env.domain() == before, "repeat had an effect")
+
+    closed = env.ok("research", "close", ref).stdout.strip()
+    require(closed == note, "close reuses the archive")
+    first = env.show(ref)
+    require(first["status"] == "Closed" and len(first["turns"]) == 2 and first["closed_at"].endswith("Z"), "closed")
+    require(env.ok("research", "close", ref).stdout.strip() == note, "repeat close")
+    require(env.show(ref) == first and len(env.rows()["close_hooks"]) == 1, "repeat changed time or hook")
+    env.refused("thread is closed or belongs to another topic", "research", "evidence", "--thread", ref)
+    notes = env.seed("notes")
+    require(ref in notes and "User: evidence" in notes and f"Bot: {EVIDENCE}" in notes, "transcript")
+    require(len(env.launches()) == calls, "show, close or promote ran the agent")
+
+
+def moved_and_removed():
+    env = Env("moved")
+
+    def thread():
+        return env.ask("research", "evidence", "--topic", "ops")["thread_ref"]
+
+    def cut(point, *args):
+        result = env.run(*args, cut=point)
+        require(result.returncode == 70 and result.stdout == "", f"cut {point}: {result}")
+
+    # A retry that names another publication directory is refused.
+    ref = thread()
+    cut("after_archive_intent", "research", "close", ref)
+    empty = env.root / "other-knowledge"
+    empty.mkdir(mode=0o700)
+    before = env.domain()
+    env.refused("research host binding unavailable", "research", "close", ref,
+                env=dict(env.variables(), NOKO_RESEARCH_KNOWLEDGE=str(empty)))
+    require(env.domain() == before and not list(empty.iterdir()), "moved knowledge retry had an effect")
+    env.ok("research", "close", ref)
+
+    other = Env("moved-board")
+    ref = thread()
+    cut("after_promote_intent", "research", "promote", ref, "--title", "moved")
+    before, foreign = env.domain(), (other.root / "board" / "board.img").read_bytes()
+    env.refused("research host binding unavailable", "research", "promote", ref, "--title", "moved",
+                env=dict(env.variables(), NOKO_RESEARCH_BOARD=str(other.root / "board")))
+    require(env.domain() == before, "moved board retry had an effect")
+    require((other.root / "board" / "board.img").read_bytes() == foreign, "another board was written")
+    env.ok("research", "promote", ref, "--title", "moved")
+    shutil.rmtree(other.root)  # created by this case
+
+    # A tombstone under the intended note ID is an unknown outcome.
+    ref = thread()
+    cut("after_archive_intent", "research", "close", ref)
+    env.seed("tomb", str(env.rows()["archive_intents"][0][2]))
+    before = env.domain()
+    for _ in range(2):
+        env.refused("research archive outcome is indeterminate", "research", "close", ref)
+    env.refused("thread is closed or belongs to another topic", "research", "evidence", "--thread", ref)
+    require(env.domain() == before and env.show(ref)["status"] == "Open", "tombstoned archive had an effect")
+
+
+def cuts():
+    env = Env("cuts")
+
+    def thread():
+        return env.ask("research", "evidence", "--topic", "ops")["thread_ref"]
+
+    def cut(point, *args):
+        result = env.run(*args, cut=point)
+        require(result.returncode == 70 and result.stdout == "", f"cut {point}: {result}")
+
+    cut("before_ask_commit", "research", "evidence", "--topic", "ops")
+    require(env.rows()["threads"] == [], "cut before commit left a thread")
+
+    def chat_notes():
+        return env.seed("notes").count("# Research conversation")
+
+    for point in ("after_archive_intent", "after_archive_publish"):
+        ref, count = thread(), chat_notes()
+        cut(point, "research", "close", ref)
+        env.refused("thread is closed or belongs to another topic", "research", "evidence", "--thread", ref)
+        env.ok("research", "close", ref)
+        require(chat_notes() == count + 1, f"{point} duplicated the archive")
+
+    # Another writer takes the intended note ID, so a new ID is chosen.
+    ref = thread()
+    cut("after_archive_intent", "research", "close", ref)
+    taken = str(env.rows()["archive_intents"][0][2])
+    env.seed("note", taken, "# other writer")
+    require(env.ok("research", "close", ref).stdout.strip() != taken, "foreign note adopted")
+
+    def cards(title):
+        return env.run("work", "list", "--store", str(env.root / "board"), "--topic", "topic:ops", "--json").stdout.count(title)
+
+    for point, title in (("after_promote_intent", "cut intent"), ("after_board_apply", "cut applied"),
+                         ("after_promote_commit", "cut recorded")):
+        ref = thread()
+        cut(point, "research", "promote", ref, "--title", title)
+        task = env.ok("research", "promote", ref, "--title", title).stdout.strip()
+        require(cards(title) == 1, f"{point} duplicated the card")
+        require(env.ok("research", "promote", ref, "--title", title).stdout.strip() == task, "repeat")
+
+    ref = thread()
+    cut("after_promote_intent", "research", "promote", ref, "--title", "raced")
+    taken = env.seed("card", "ops", "competitor").strip()
+    require(env.ok("research", "promote", ref, "--title", "raced").stdout.strip() != taken, "competitor adopted")
+
+    ref = thread()
+    cut("after_board_apply", "research", "promote", ref, "--title", "edited")
+    planned = str(env.rows()["promote_intents"][0][8])
+    env.seed("retitle", planned, "changed by another writer")
+    before = env.domain()
+    env.refused("research promotion outcome is indeterminate", "research", "promote", ref, "--title", "edited")
+    require(env.domain() == before, "indeterminate recovery had an effect")
+
+
+def during_turn():
+    """Change state while the agent turn is open, then let the turn publish."""
+    env = Env("during-turn")
+    ref = env.ask("research", "evidence", "--topic", "ops")["thread_ref"]
+
+    def held(key, meanwhile, *args):
+        env.script({"action": "gate", "key": key, "text": json.dumps(
+            {"answer_markdown": "late", "cited_doc_keys": [], "needs_research_drone": False, "research_plan": ""})})
+        child = subprocess.Popen([str(NOKO), *args], env=env.variables(), cwd=env.root / "home",
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 30
+            while not (env.root / "agenthome" / f"launch-{key}").exists():
+                require(child.poll() is None and time.monotonic() < deadline, f"{key}: agent did not start")
+                time.sleep(0.02)
+            env.answer(EVIDENCE)
+            expected = meanwhile()
+            (env.root / "agenthome" / f"release-{key}").write_text("")
+            out, err = child.communicate(timeout=60)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        return child.returncode, out, err, expected
+
+    def lost(key, message, meanwhile, *args):
+        code, out, err, expected = held(key, meanwhile, *args)
+        require(code == 1 and out == "" and message in err, f"{key}: {code} {out!r} {err!r}")
+        require(env.domain() == expected, f"{key}: the refused turn changed domain data")
+
+    def requests(sql):
+        db = sqlite3.connect(env.root / "store" / "research.db")
+        try:
+            with db:
+                return db.execute(sql).rowcount
+        finally:
+            db.close()
+
+    def stale_writer():
+        env.ask("research", "evidence again", "--thread", ref)
+        return env.domain()
+
+    lost("stale", "thread is closed or belongs to another topic", stale_writer,
+         "research", "evidence", "--thread", ref)
+    require([t["seq"] for t in env.show(ref)["turns"]] == list(range(4)), "stale writer appended")
+
+    # The topic policy is read again at publication.
+    aside = env.root / "topics-aside"
+    aside.mkdir(mode=0o700)
+
+    def revoke():
+        for entry in list((env.root / "topics").iterdir()):
+            entry.rename(aside / entry.name)
+        return env.domain()
+
+    lost("revoked", "research topic is not available", revoke, "research", "evidence", "--thread", ref)
+    for entry in list(aside.iterdir()):
+        os.replace(entry, env.root / "topics" / entry.name)
+
+    # A receipt that vanished cannot become success and rolls the turn back.
+    def vanish():
+        require(requests("DELETE FROM requests WHERE state=1") == 1, "one pending request")
+        return env.domain()
+
+    lost("vanished", "thread is closed or belongs to another topic", vanish, "research", "evidence", "--thread", ref)
+
+    # A receipt for another input is reported as failure.
+    def mismatch():
+        require(requests("UPDATE requests SET input=x'00' WHERE state=1") == 1, "one pending request")
+
+    code, out, err, _ = held("mismatch", mismatch, "research", "evidence", "--thread", ref)
+    require(code == 1 and out == "" and "research request failed" in err, f"mismatch: {code} {out!r} {err!r}")
+
+    # Close wins over a turn that is still running.
+    def close():
+        env.ok("research", "close", ref)
+        return env.domain()
+
+    lost("closed", "thread is closed or belongs to another topic", close, "research", "evidence", "--thread", ref)
+
+
+def handback_is_recorded():
+    """A successful promotion always has its own recorded link and hand-back,
+    even when another bound board hands out the same task number."""
+    env, other = Env("handback"), Env("handback-board")
+    ref = env.ask("research", "evidence", "--topic", "ops")["thread_ref"]
+    first = env.ok("research", "promote", ref, "--title", "first").stdout
+    second = env.run("research", "promote", ref, "--title", "second",
+                     env=dict(env.variables(), NOKO_RESEARCH_BOARD=str(other.root / "board")))
+    links = len(env.rows()["links"])
+    if second.returncode == 0:
+        require(links == 2, f"success without a recorded hand-back: tasks {first!r} {second.stdout!r}, links {links}")
+    else:
+        require(second.returncode == 1 and second.stdout == "" and links == 1, f"refused promotion {second}")
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    for case in (grammar, binding, conversation, interrupted, archive_and_promote, moved_and_removed, cuts,
+                 during_turn, handback_is_recorded):
+        case()
+        print("case", case.__name__, "passed", flush=True)
+    print("research acceptance passed")

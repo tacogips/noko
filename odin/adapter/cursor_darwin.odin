@@ -59,6 +59,6 @@ run_cursor_step :: proc(
 	}
 	return run_step_core(
 		agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a,
-		configure_cursor_budget, &opts, false, false, true,
+		configure_cursor_budget, &opts, Entry.Cursor,
 	)
 }

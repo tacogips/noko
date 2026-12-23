@@ -25,6 +25,9 @@ foreign libc {
 @(private)
 native_transfer :: proc "contextless" (fd: i32, data: []u8, offset: i64, write: bool) -> (int, bool) {
  n: int
+ when RUNHOST_DRIVER {
+  if !write {probe_note("read", fd, nil)}
+ }
  if write {n = io_pwrite(fd, raw_data(data), len(data), offset)} else {n = io_pread(fd, raw_data(data), len(data), offset)}
  return n, n < 0 && io_errno()^ == 4
 }

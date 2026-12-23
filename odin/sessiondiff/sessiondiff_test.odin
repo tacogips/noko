@@ -248,6 +248,36 @@ fold_rejects_every_tampered_record :: proc(t: ^testing.T) {
 	testing.expect(t, f.failed)
 }
 
+// Monitored-only operations are refused without changing the folded state, in
+// the shape of a real record and of a terminal one.
+@(test)
+fold_rejects_monitored_only_operations :: proc(t: ^testing.T) {
+	r, ok := run_open(FANOUT, 7)
+	testing.expect(t, ok)
+	if !ok {return}
+	defer run_close(r)
+	run_drive(r, .Sequential, 2)
+	testing.expect_value(t, r.n, 2)
+	testing.expect_value(t, r.records[1].event.op, rs.Operation.Dispatch)
+	f, before := new(Fold), new(Fold)
+	defer free(f)
+	defer free(before)
+	for op in ([]rs.Operation{.Replace_Reserve, .Prompt_Reject, .Prompt_Retry}) {
+		for cause in ([]rs.Cause{.None, .Failed}) {
+			testing.expect(t, fold_init(f, r.header, policy_of(r.header)))
+			testing.expect(t, fold_step(f, 1, nil) && fold_step(f, 2, &r.records[0]))
+			before^ = f^
+			rec := r.records[1]
+			rec.event.op = op
+			rec.terminal.cause = cause
+			testing.expectf(t, !fold_step(f, 3, &rec), "%v accepted", op)
+			testing.expect(t, f.failed)
+			before.failed = true
+			testing.expectf(t, f^ == before^, "%v changed the fold", op)
+		}
+	}
+}
+
 @(test)
 fold_rejects_wrong_summary_and_gaps :: proc(t: ^testing.T) {
 	r, ok := run_open(FANOUT, 7)

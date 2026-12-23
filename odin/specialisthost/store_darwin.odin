@@ -1,0 +1,414 @@
+// Package specialisthost keeps specialist jobs in one private SQLite file.
+// Decisions come from odin/specialist. Every mutation runs in one immediate
+// transaction with checked row counts.
+package specialisthost
+
+import sp "../specialist"
+import "core:crypto/sha2"
+import "core:fmt"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+DATABASE_NAME :: "runtime-message-log.sqlite"
+
+@(private) APPLICATION_ID :: 1313756243
+@(private) CORE_TABLE_COUNT :: 6
+@(private) OPEN_READONLY :: i32(0x1)
+@(private) OPEN_READWRITE :: i32(0x2)
+@(private) OPEN_NOFOLLOW :: i32(0x01000000)
+
+Status :: enum {
+	Ok,
+	Absent,
+	Unsafe_Path,
+	Foreign_Store,
+	Store_Failed,
+	Not_Found,
+	Invalid_Transition,
+	Conflict,
+	Version_Conflict,
+	Delivery_Fence,
+	Lease_Held,
+	Invalid_Launch_Phase,
+}
+
+Access :: enum {
+	Read,
+	Write,
+	Create,
+}
+
+Store :: struct {
+	db: rawptr,
+}
+
+// Opens one absolute private directory component by component. Missing parts are
+// created with mode 0700 only when asked.
+@(private)
+walk :: proc(path: string, create: bool) -> Status {
+	if len(path) < 2 || path[0] != '/' {return .Unsafe_Path}
+	fd := posix.open("/", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
+	if fd < 0 {return .Unsafe_Path}
+	defer _ = posix.close(fd)
+	rest := path[1:]
+	for part in strings.split_iterator(&rest, "/") {
+		if part == "" || part == "." || part == ".." || strings.index_byte(part, 0) >= 0 {return .Unsafe_Path}
+		name := strings.clone_to_cstring(part, context.temp_allocator)
+		next := posix.openat(fd, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
+		if next < 0 {
+			if posix.errno() != .ENOENT {return .Unsafe_Path}
+			if !create {return .Absent}
+			if posix.mkdirat(fd, name, {.IRUSR, .IWUSR, .IXUSR}) != .OK && posix.errno() != .EEXIST {
+				return .Unsafe_Path
+			}
+			next = posix.openat(fd, name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
+			if next < 0 {return .Unsafe_Path}
+		}
+		_ = posix.close(fd)
+		fd = next
+		st: posix.stat_t
+		if posix.fstat(fd, &st) != .OK {return .Unsafe_Path}
+		mode := transmute(u16)st.st_mode
+		if (st.st_uid != posix.geteuid() && st.st_uid != 0) || mode & 0o022 != 0 {return .Unsafe_Path}
+	}
+	return .Ok
+}
+
+// The database leaf must be a private regular file with one link.
+@(private)
+check_leaf :: proc(directory: i32, create: bool) -> Status {
+	name := cstring(DATABASE_NAME)
+	st: posix.stat_t
+	if posix.fstatat(posix.FD(directory), name, &st, {.SYMLINK_NOFOLLOW}) != {} {
+		if posix.errno() != .ENOENT {return .Unsafe_Path}
+		if !create {return .Absent}
+		fd := posix.openat(posix.FD(directory), name, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
+		if fd >= 0 {
+			_ = posix.close(fd)
+		} else if posix.errno() != .EEXIST {
+			return .Unsafe_Path
+		}
+		if posix.fstatat(posix.FD(directory), name, &st, {.SYMLINK_NOFOLLOW}) != {} {return .Unsafe_Path}
+	}
+	mode := transmute(u16)st.st_mode
+	if !posix.S_ISREG(st.st_mode) || st.st_uid != posix.geteuid() || st.st_nlink != 1 || mode & 0o077 != 0 {
+		return .Unsafe_Path
+	}
+	return .Ok
+}
+
+@(private)
+SCHEMA := [?]cstring {
+	"CREATE TABLE specialist_tasks (task_id TEXT PRIMARY KEY, principal TEXT NOT NULL, request_hash BLOB NOT NULL, owner TEXT, state TEXT NOT NULL, version INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, capacity_wait INTEGER NOT NULL DEFAULT 0, event_at TEXT NOT NULL)",
+	"CREATE TABLE specialist_dispatches (dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, child_session_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL, launch_phase INTEGER NOT NULL)",
+	"CREATE TABLE specialist_outbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, destination TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending', generation INTEGER NOT NULL DEFAULT 0, next_retry_at TEXT, stale_after TEXT, event_id TEXT, account_id TEXT, actor_id TEXT, room_id TEXT, thread_id TEXT, operation TEXT NOT NULL DEFAULT 'lifecycle', remote_receipt_id TEXT)",
+	"CREATE TABLE specialist_continuations (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, payload TEXT NOT NULL)",
+	"CREATE TABLE specialist_dispatch_reconciliations (dispatch_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, expected_version INTEGER NOT NULL, outcome TEXT NOT NULL, evidence TEXT NOT NULL)",
+	"CREATE TABLE specialist_task_catalog_bindings (task_id TEXT PRIMARY KEY, catalog_config_root TEXT NOT NULL, catalog_store_root TEXT NOT NULL, catalog_authority TEXT NOT NULL, workflow_id TEXT NOT NULL, snapshot_sequence INTEGER NOT NULL, revision_digest TEXT NOT NULL, instance_digest TEXT NOT NULL)",
+	"CREATE TRIGGER specialist_task_insert_event AFTER INSERT ON specialist_tasks BEGIN INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation) VALUES(NEW.task_id,NEW.principal,json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at,NEW.state); END",
+	"CREATE TRIGGER specialist_task_update_event AFTER UPDATE OF version ON specialist_tasks BEGIN INSERT INTO specialist_outbox(task_id,destination,payload,created_at,operation) VALUES(NEW.task_id,NEW.principal,json_object('state',NEW.state,'version',NEW.version,'owner',NEW.owner),NEW.event_at,CASE WHEN OLD.owner IS NOT NEW.owner THEN 'ownership' ELSE NEW.state END); END",
+}
+
+// Added after the six core tables, so older stores are upgraded on first write.
+@(private)
+EXTENSION_TABLES := [?]cstring {
+	"CREATE TABLE IF NOT EXISTS specialist_provider_cursors (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS specialist_service_leases (name TEXT PRIMARY KEY, holder TEXT, generation INTEGER NOT NULL, stale_after TEXT NOT NULL)",
+}
+
+@(private)
+extensions_present :: proc(db: rawptr) -> (present: bool, ok: bool) {
+	tables := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('specialist_provider_cursors','specialist_service_leases')", 1) or_return
+	return tables.integers[0] == len(EXTENSION_TABLES), true
+}
+
+@(private)
+create_extensions :: proc(db: rawptr) -> bool {
+	for statement in EXTENSION_TABLES {
+		if _, done := execute(db, statement); !done {return false}
+	}
+	return true
+}
+
+@(private)
+begin :: proc(db: rawptr) -> bool {
+	_, ok := execute(db, "BEGIN IMMEDIATE")
+	return ok
+}
+
+// Commits an .Ok result and rolls back every other one.
+@(private)
+finish :: proc(db: rawptr, status: Status) -> Status {
+	if status == .Ok {
+		if _, ok := execute(db, "COMMIT"); ok {return .Ok}
+		_, _ = execute(db, "ROLLBACK")
+		return .Store_Failed
+	}
+	_, _ = execute(db, "ROLLBACK")
+	return status
+}
+
+@(private)
+identify :: proc(db: rawptr) -> (id: i64, objects: i64, ok: bool) {
+	app := query(db, "PRAGMA application_id", 1) or_return
+	count := query(db, "SELECT count(*) FROM sqlite_master", 1) or_return
+	return app.integers[0], count.integers[0], app.found && count.found
+}
+
+@(private)
+admit_schema :: proc(db: rawptr, access: Access) -> Status {
+	id, objects, ok := identify(db)
+	if !ok {return .Foreign_Store}
+	if id == 0 && objects == 0 {
+		if access != .Create {return .Absent}
+		if !begin(db) {return .Store_Failed}
+		// Another creator may have finished first.
+		again, present, read := identify(db)
+		if !read {return finish(db, .Store_Failed)}
+		if again == 0 && present == 0 {
+			for statement in SCHEMA {
+				if _, done := execute(db, statement); !done {return finish(db, .Store_Failed)}
+			}
+			if !create_extensions(db) {return finish(db, .Store_Failed)}
+			// APPLICATION_ID as SQL text. PRAGMA takes no bound values.
+			if _, done := execute(db, "PRAGMA application_id=1313756243"); !done {return finish(db, .Store_Failed)}
+		}
+		if status := finish(db, .Ok); status != .Ok {return status}
+		id = APPLICATION_ID
+		again_id, _, reread := identify(db)
+		if !reread || again_id != APPLICATION_ID {return .Foreign_Store}
+	}
+	if id != APPLICATION_ID {return .Foreign_Store}
+	tables, read := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('specialist_tasks','specialist_dispatches','specialist_outbox','specialist_continuations','specialist_dispatch_reconciliations','specialist_task_catalog_bindings')", 1)
+	if !read || tables.integers[0] != CORE_TABLE_COUNT {return .Foreign_Store}
+	if access == .Read {return .Ok}
+	present, known := extensions_present(db)
+	if !known {return .Store_Failed}
+	if present {return .Ok}
+	if !begin(db) {return .Store_Failed}
+	if !create_extensions(db) {return finish(db, .Store_Failed)}
+	present, known = extensions_present(db)
+	return finish(db, .Ok if known && present else .Store_Failed)
+}
+
+// root is an absolute clean directory path. Only .Create may add files.
+open_store :: proc(root: string, access: Access, open_directory: proc(path: string) -> i32) -> (Store, Status) {
+	create := access == .Create
+	if status := walk(root, create); status != .Ok {return {}, status}
+	directory := open_directory(root)
+	if directory < 0 {return {}, .Unsafe_Path}
+	defer _ = posix.close(posix.FD(directory))
+	if status := check_leaf(directory, create); status != .Ok {return {}, status}
+	path := strings.clone_to_cstring(strings.concatenate({root, "/", DATABASE_NAME}, context.temp_allocator), context.temp_allocator)
+	flags := (OPEN_READONLY if access == .Read else OPEN_READWRITE) | OPEN_NOFOLLOW
+	db: rawptr
+	if sqlite3_open_v2(path, &db, flags, nil) != SQLITE_OK {
+		if db != nil {_ = sqlite3_close(db)}
+		return {}, .Store_Failed
+	}
+	status := Status.Store_Failed
+	if _, ok := execute(db, "PRAGMA busy_timeout=2000"); ok {
+		status = admit_schema(db, access)
+	}
+	if status != .Ok {
+		_ = sqlite3_close(db)
+		return {}, status
+	}
+	return Store{db}, .Ok
+}
+
+close_store :: proc(store: ^Store) {
+	if store.db != nil {_ = sqlite3_close(store.db)}
+	store.db = nil
+}
+
+@(private)
+stamp :: proc(at: time.Time) -> string {
+	year, month, day := time.date(at)
+	hour, minute, second := time.clock_from_time(at)
+	return fmt.tprintf("%04d-%02d-%02dT%02d:%02d:%02dZ", year, int(month), day, hour, minute, second)
+}
+
+// SHA-256 over each part prefixed by its big-endian length.
+request_hash :: proc(principal, payload: string) -> (digest: [32]u8) {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	for part in ([2]string{principal, payload}) {
+		size := u64(len(part))
+		prefix: [8]u8
+		for i in 0 ..< 8 {
+			prefix[i] = u8(size >> uint(56 - 8 * i))
+		}
+		sha2.update(&ctx, prefix[:])
+		sha2.update(&ctx, transmute([]u8)part)
+	}
+	sha2.final(&ctx, digest[:])
+	return
+}
+
+// The admitted catalog identity of one submitted workflow.
+Binding :: struct {
+	config_root, store_root, authority, workflow: string,
+	sequence:                                     i64,
+	revision, instance:                           string,
+}
+
+// An equal request reuses its rows without resetting progress.
+submit :: proc(store: ^Store, task, principal, payload: string, binding: Binding) -> (created: bool, status: Status) {
+	db := store.db
+	if !begin(db) {return false, .Store_Failed}
+	digest := request_hash(principal, payload)
+	row, ok := query(db, "SELECT hex(request_hash) FROM specialist_tasks WHERE task_id=?1", 1, task)
+	if !ok {return false, finish(db, .Store_Failed)}
+	expected := strings.builder_make(context.temp_allocator)
+	for byte_value in digest {
+		fmt.sbprintf(&expected, "%02X", byte_value)
+	}
+	switch sp.intake_decide(row.found, row.texts[0] == strings.to_string(expected)) {
+	case .Reuse:
+		return false, finish(db, .Ok)
+	case .Conflict:
+		return false, finish(db, .Conflict)
+	case .Create:
+	}
+	now := stamp(time.now())
+	tasks, tasks_ok := execute(db, "INSERT INTO specialist_tasks(task_id,principal,request_hash,state,created_at,event_at) VALUES(?1,?2,?3,?4,?5,?5)",
+		task, principal, digest[:], sp.state_name(.Queued), now)
+	next, next_ok := execute(db, "INSERT INTO specialist_continuations(id,task_id,payload) VALUES(?1,?1,?2)", task, payload)
+	bound, bound_ok := execute(db, "INSERT INTO specialist_task_catalog_bindings VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+		task, binding.config_root, binding.store_root, binding.authority, binding.workflow, binding.sequence,
+		binding.revision, binding.instance)
+	if !tasks_ok || !next_ok || !bound_ok || tasks != 1 || next != 1 || bound != 1 {
+		return false, finish(db, .Store_Failed)
+	}
+	status = finish(db, .Ok)
+	return status == .Ok, status
+}
+
+// Text fields live in the temporary allocator.
+Task :: struct {
+	state:     string,
+	owner:     string,
+	has_owner: bool,
+	version:   i64,
+}
+
+task_read :: proc(store: ^Store, task: string) -> (Task, Status) {
+	row, ok := query(store.db, "SELECT state,owner,version FROM specialist_tasks WHERE task_id=?1", 3, task)
+	if !ok {return {}, .Store_Failed}
+	if !row.found {return {}, .Not_Found}
+	if _, known := sp.parse_state(row.texts[0]); !known {return {}, .Foreign_Store}
+	return Task{row.texts[0], row.texts[1], !row.null[1], row.integers[2]}, .Ok
+}
+
+cancel :: proc(store: ^Store, task: string) -> (Task, Status) {
+	db := store.db
+	if !begin(db) {return {}, .Store_Failed}
+	current, status := task_read(store, task)
+	if status != .Ok {return {}, finish(db, status)}
+	state, _ := sp.parse_state(current.state)
+	next, fits := sp.next_version(current.version)
+	if !sp.cancel_admit(state) || !fits {return {}, finish(db, .Invalid_Transition)}
+	changed, ok := execute(db, "UPDATE specialist_tasks SET state=?3,version=?4,event_at=?5 WHERE task_id=?1 AND version=?2",
+		task, current.version, sp.state_name(.Cancel_Requested), next, stamp(time.now()))
+	if !ok || changed != 1 {return {}, finish(db, .Store_Failed)}
+	after, read := task_read(store, task)
+	if read != .Ok {return {}, finish(db, read)}
+	return after, finish(db, .Ok)
+}
+
+SMOKE_VERSION :: 2
+
+// Claims and starts a synthetic task and removes every row before commit.
+smoke :: proc(store: ^Store) -> Status {
+	db := store.db
+	if !begin(db) {return .Store_Failed}
+	now := stamp(time.now())
+	id := fmt.tprintf("smoke-%d", time.to_unix_nanoseconds(time.now()))
+	digest := request_hash("smoke", "synthetic")
+	steps := [?]bool{false, false, false}
+	n, ok := execute(db, "INSERT INTO specialist_tasks(task_id,principal,request_hash,state,created_at,event_at) VALUES(?1,'smoke',?2,'queued',?3,?3)", id, digest[:], now)
+	steps[0] = ok && n == 1
+	n, ok = execute(db, "UPDATE specialist_tasks SET owner='smoke',version=1 WHERE task_id=?1 AND version=0 AND owner IS NULL", id)
+	steps[1] = ok && n == 1
+	n, ok = execute(db, "UPDATE specialist_tasks SET state='running',version=2 WHERE task_id=?1 AND version=1", id)
+	steps[2] = ok && n == 1
+	task, status := task_read(store, id)
+	if steps != {true, true, true} || status != .Ok || task.state != sp.state_name(.Running) || task.version != SMOKE_VERSION {
+		return finish(db, .Store_Failed)
+	}
+	_, outbox_ok := execute(db, "DELETE FROM specialist_outbox WHERE task_id=?1", id)
+	removed, removed_ok := execute(db, "DELETE FROM specialist_tasks WHERE task_id=?1", id)
+	if !outbox_ok || !removed_ok || removed != 1 {return finish(db, .Store_Failed)}
+	return finish(db, .Ok)
+}
+
+// Fences expired deliveries and counts dispatches that still need recovery.
+fence :: proc(store: ^Store) -> (fenced, running: i64, status: Status) {
+	db := store.db
+	if !begin(db) {return 0, 0, .Store_Failed}
+	changed, ok := execute(db, "UPDATE specialist_outbox SET state='uncertain' WHERE state='delivering' AND stale_after<?1", stamp(time.now()))
+	row, read := query(db, "SELECT count(*) FROM specialist_dispatches WHERE state='running'", 1)
+	if !ok || !read {return 0, 0, finish(db, .Store_Failed)}
+	status = finish(db, .Ok)
+	if status != .Ok {return 0, 0, status}
+	return i64(changed), row.integers[0], .Ok
+}
+
+reconcile_delivery :: proc(store: ^Store, event: string, generation: i64, receipt: string) -> Status {
+	db := store.db
+	if !begin(db) {return .Store_Failed}
+	row, ok := query(db, "SELECT count(*) FROM specialist_outbox WHERE event_id=?1 AND generation=?2 AND state='uncertain'", 1, event, generation)
+	if !ok {return finish(db, .Store_Failed)}
+	// The count joins state and generation, so one row carries both facts.
+	exact := row.integers[0] == 1
+	if !sp.delivery_admit(exact, exact, len(receipt) > 0) {return finish(db, .Delivery_Fence)}
+	changed, done := execute(db, "UPDATE specialist_outbox SET state='delivered',remote_receipt_id=?3 WHERE event_id=?1 AND generation=?2 AND state='uncertain'",
+		event, generation, receipt)
+	if !done || changed != 1 {return finish(db, .Store_Failed)}
+	return finish(db, .Ok)
+}
+
+reconcile_dispatch :: proc(store: ^Store, task, request: string, version: i64, outcome, evidence: string) -> Status {
+	if _, known := sp.parse_outcome(outcome); !known || !sp.evidence_admit(evidence) {return .Invalid_Transition}
+	kept := sp.evidence_prefix(evidence)
+	db := store.db
+	if !begin(db) {return .Store_Failed}
+	prior, prior_ok := query(db, "SELECT task_id,expected_version,outcome,evidence FROM specialist_dispatch_reconciliations WHERE dispatch_id=?1", 4, request)
+	linked, linked_ok := query(db, "SELECT t.version,d.state FROM specialist_tasks t JOIN specialist_dispatches d ON d.task_id=t.task_id WHERE t.task_id=?1 AND d.dispatch_id=?2", 2, task, request)
+	if !prior_ok || !linked_ok {return finish(db, .Store_Failed)}
+	decision := sp.reconcile_decide(sp.Reconcile_Facts {
+		has_receipt       = prior.found,
+		receipt_matches   = prior.texts[0] == task && prior.integers[1] == version && prior.texts[2] == outcome && prior.texts[3] == kept,
+		linked            = linked.found,
+		version_matches   = linked.integers[0] == version,
+		recovery_required = linked.texts[1] == "recovery_required",
+	})
+	switch decision {
+	case .Replay:
+		// Nothing was written, so the rollback keeps the store unchanged.
+		_, _ = execute(db, "ROLLBACK")
+		return .Ok
+	case .Conflict:
+		return finish(db, .Conflict)
+	case .Missing:
+		return finish(db, .Not_Found)
+	case .Version_Conflict:
+		return finish(db, .Version_Conflict)
+	case .Invalid_State:
+		return finish(db, .Invalid_Transition)
+	case .Apply:
+	}
+	next, fits := sp.next_version(version)
+	if !fits {return finish(db, .Invalid_Transition)}
+	dispatched, dispatched_ok := execute(db, "UPDATE specialist_dispatches SET state='completed' WHERE dispatch_id=?1 AND state='recovery_required'", request)
+	failed, failed_ok := execute(db, "UPDATE specialist_tasks SET state=?3,version=?4,event_at=?5 WHERE task_id=?1 AND version=?2",
+		task, version, sp.state_name(.Failed), next, stamp(time.now()))
+	saved, saved_ok := execute(db, "INSERT INTO specialist_dispatch_reconciliations(dispatch_id,task_id,expected_version,outcome,evidence) VALUES(?1,?2,?3,?4,?5)",
+		request, task, version, outcome, kept)
+	if !dispatched_ok || !failed_ok || !saved_ok || dispatched != 1 || failed != 1 || saved != 1 {
+		return finish(db, .Store_Failed)
+	}
+	return finish(db, .Ok)
+}

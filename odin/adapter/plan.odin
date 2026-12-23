@@ -201,6 +201,72 @@ cursor_paths_clean :: proc(executable, working_dir, home, tmp_dir: string) -> bo
 	return true
 }
 
+// The entry point that owns one run. Its wrapper selects exactly one value. The
+// Route is only the requested target and never supplies entry authority.
+@(private)
+Entry :: enum u8 {
+	Plain,
+	Antigravity,
+	Protocol,
+	Cursor,
+	HTTP,
+}
+
+// Claude and Codex keep their rules on every known entry. Every other route needs
+// its own entry. An unknown entry or route is never eligible.
+@(private)
+entry_eligible :: proc "contextless" (entry: Entry, route: Route) -> bool {
+	switch entry {
+	case .Plain, .Antigravity, .Protocol, .Cursor, .HTTP:
+	case:
+		return false
+	}
+	if route == .Claude_Code || route == .Codex {
+		return true
+	}
+	if route == .Antigravity {
+		return entry == .Antigravity
+	}
+	if is_protocol_route(route) {
+		return entry == .Protocol
+	}
+	if route == .Cursor {
+		return entry == .Cursor
+	}
+	if is_http_route(route) {
+		return entry == .HTTP
+	}
+	return false
+}
+
+// The permission and tool checks shared by every route, in this order.
+@(private)
+permission_reason :: proc(step: Step, auth: ^Authorization) -> Reason {
+	if step.permission == .Unspecified || auth.permission == .Unspecified {
+		return .Permission_Required
+	}
+	if step.permission != .Deny_All || auth.permission != .Deny_All {
+		return .Permission_Escalation
+	}
+	if step.tools != .NoTools {
+		return .Tools_Unavailable
+	}
+	return .None
+}
+
+// The last checks of every route. Invalid limits win over cancellation, and the
+// caller's cancel poll runs only when everything else passed.
+@(private)
+final_reason :: proc(limits: Limits, cancel: agent.Cancel) -> Reason {
+	if _, limits_ok := resolve_limits(limits); !limits_ok {
+		return .Invalid_Limits
+	}
+	if cancel.requested != nil && cancel.requested(cancel.ctx) {
+		return .Cancelled
+	}
+	return .None
+}
+
 // Admission of the Cursor CLI route. Pure, first failure decides. Everything the
 // child may see comes from the grant. The Step must agree with it byte for byte.
 @(private)
@@ -210,23 +276,13 @@ cursor_reason :: proc(
 	launch: Launch,
 	limits: Limits,
 	cancel: agent.Cancel,
-	entry: bool,
 ) -> Reason {
-	if !entry {
-		return .Unsupported_Route
-	}
 	g := auth.cursor
 	if !g.owned || auth.model_grant != "" || auth.protocol != (Protocol_Grant{}) || auth.http != (Http_Grant{}) {
 		return .Authorization_Mismatch
 	}
-	if step.permission == .Unspecified || auth.permission == .Unspecified {
-		return .Permission_Required
-	}
-	if step.permission != .Deny_All || auth.permission != .Deny_All {
-		return .Permission_Escalation
-	}
-	if step.tools != .NoTools {
-		return .Tools_Unavailable
+	if reason := permission_reason(step, auth); reason != .None {
+		return reason
 	}
 	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || !launch.trusted_profile ||
 	   launch.scratch_root != "" {
@@ -251,13 +307,7 @@ cursor_reason :: proc(
 	if !cursor_paths_clean(g.executable, g.working_dir, g.home, g.tmp_dir) {
 		return .Invalid_Working_Dir
 	}
-	if _, limits_ok := resolve_limits(limits); !limits_ok {
-		return .Invalid_Limits
-	}
-	if cancel.requested != nil && cancel.requested(cancel.ctx) {
-		return .Cancelled
-	}
-	return .None
+	return final_reason(limits, cancel)
 }
 
 // Admission of a protocol route, checks in order, first failure decides. Pure:
@@ -270,24 +320,14 @@ protocol_reason :: proc(
 	launch: Launch,
 	limits: Limits,
 	cancel: agent.Cancel,
-	entry: bool,
 ) -> Reason {
-	if !entry {
-		return .Unsupported_Route
-	}
 	g := auth.protocol
 	if !g.owned || g.route != step.route || auth.model_grant != "" || auth.cursor != (Cursor_Grant{}) ||
 	   auth.http != (Http_Grant{}) {
 		return .Authorization_Mismatch
 	}
-	if step.permission == .Unspecified || auth.permission == .Unspecified {
-		return .Permission_Required
-	}
-	if step.permission != .Deny_All || auth.permission != .Deny_All {
-		return .Permission_Escalation
-	}
-	if step.tools != .NoTools {
-		return .Tools_Unavailable
+	if reason := permission_reason(step, auth); reason != .None {
+		return reason
 	}
 	// No effort of any kind (none included), system prompt, trust attestation or
 	// feature request exists on these routes.
@@ -318,13 +358,7 @@ protocol_reason :: proc(
 	   !paths_disjoint(g.scratch_root, g.working_dir) {
 		return .Invalid_Working_Dir
 	}
-	if _, limits_ok := resolve_limits(limits); !limits_ok {
-		return .Invalid_Limits
-	}
-	if cancel.requested != nil && cancel.requested(cancel.ctx) {
-		return .Cancelled
-	}
-	return .None
+	return final_reason(limits, cancel)
 }
 
 // Pure path rule of a protocol grant: three clean bounded absolute paths, the
@@ -377,24 +411,14 @@ http_reason :: proc(
 	launch: Launch,
 	limits: Limits,
 	cancel: agent.Cancel,
-	entry: bool,
 ) -> Reason {
-	if !entry {
-		return .Unsupported_Route
-	}
 	g := auth.http
 	if !g.owned || g.route != step.route || auth.model_grant != "" || auth.protocol != (Protocol_Grant{}) ||
 	   auth.cursor != (Cursor_Grant{}) || g.provider != http_provider_name(step.route) || len(g.base) == 0 {
 		return .Authorization_Mismatch
 	}
-	if step.permission == .Unspecified || auth.permission == .Unspecified {
-		return .Permission_Required
-	}
-	if step.permission != .Deny_All || auth.permission != .Deny_All {
-		return .Permission_Escalation
-	}
-	if step.tools != .NoTools {
-		return .Tools_Unavailable
+	if reason := permission_reason(step, auth); reason != .None {
+		return reason
 	}
 	if step.requested != {} || step.effort != .Unset || step.system_prompt != "" || launch.trusted_profile ||
 	   launch.executable != "" || launch.working_dir != "" || launch.scratch_root != "" ||
@@ -413,13 +437,7 @@ http_reason :: proc(
 	if step.model != g.model {
 		return .Authorization_Mismatch
 	}
-	if _, limits_ok := resolve_limits(limits); !limits_ok {
-		return .Invalid_Limits
-	}
-	if cancel.requested != nil && cancel.requested(cancel.ctx) {
-		return .Cancelled
-	}
-	return .None
+	return final_reason(limits, cancel)
 }
 
 // Which Miko driver carries a protocol route.
@@ -458,7 +476,7 @@ plan_protocol :: proc(
 	limits: Limits,
 	cancel: agent.Cancel,
 ) -> Protocol_Plan {
-	reason := protocol_reason(step, auth, launch, limits, cancel, true)
+	reason := protocol_reason(step, auth, launch, limits, cancel)
 	vendor, driver, ok := protocol_vendor(step.route)
 	if reason == .None && !ok {
 		reason = .Unsupported_Route
@@ -548,6 +566,10 @@ env_valid :: proc(env: []agent.Env_Entry) -> bool {
 
 // Checks 3 to 18, in order; the first failure decides. The authorization is
 // only read. Returns .None when every check passes.
+//
+// This is a read-only shim for the named flags. The requested route picks the one
+// flag that counts. A missing flag leaves the Plain entry, which refuses the
+// route, and every other set flag stays inert. Execution never takes flags.
 admission_reason :: proc(
 	driver: agent.Driver,
 	step: Step,
@@ -560,6 +582,32 @@ admission_reason :: proc(
 	cursor := false, // true only for run_cursor_step, which owns the driver and the grant
 	http := false, // true only for run_http_step, which owns the driver and the grant
 ) -> Reason {
+	entry := Entry.Plain
+	switch {
+	case step.route == .Antigravity && acp:
+		entry = .Antigravity
+	case is_protocol_route(step.route) && protocol:
+		entry = .Protocol
+	case step.route == .Cursor && cursor:
+		entry = .Cursor
+	case is_http_route(step.route) && http:
+		entry = .HTTP
+	}
+	return entry_reason(entry, driver, step, auth, launch, limits, cancel)
+}
+
+// Admission for one owning entry. Driver, identity and route agreement come
+// first, then entry eligibility, then the grant and the route checks.
+@(private)
+entry_reason :: proc(
+	entry: Entry,
+	driver: agent.Driver,
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+) -> Reason {
 	if driver.open == nil || driver.prompt == nil || driver.close == nil {
 		return .Invalid_Driver
 	}
@@ -569,18 +617,30 @@ admission_reason :: proc(
 	if step.identity != auth.identity || step.route != auth.route {
 		return .Authorization_Mismatch
 	}
-	if is_protocol_route(step.route) {
-		return protocol_reason(step, auth, launch, limits, cancel, protocol)
-	}
-	if step.route == .Cursor {
-		return cursor_reason(step, auth, launch, limits, cancel, cursor)
-	}
-	if is_http_route(step.route) {
-		return http_reason(step, auth, launch, limits, cancel, http)
-	}
-	if step.route != .Claude_Code && step.route != .Codex && !(step.route == .Antigravity && acp) {
+	if !entry_eligible(entry, step.route) {
 		return .Unsupported_Route
 	}
+	if is_protocol_route(step.route) {
+		return protocol_reason(step, auth, launch, limits, cancel)
+	}
+	if step.route == .Cursor {
+		return cursor_reason(step, auth, launch, limits, cancel)
+	}
+	if is_http_route(step.route) {
+		return http_reason(step, auth, launch, limits, cancel)
+	}
+	return local_reason(step, auth, launch, limits, cancel)
+}
+
+// Claude Code, Codex and Antigravity. Entry eligibility already passed.
+@(private)
+local_reason :: proc(
+	step: Step,
+	auth: ^Authorization,
+	launch: Launch,
+	limits: Limits,
+	cancel: agent.Cancel,
+) -> Reason {
 	if (step.route != .Antigravity && auth.model_grant != "") || auth.protocol != (Protocol_Grant{}) ||
 	   auth.cursor != (Cursor_Grant{}) || auth.http != (Http_Grant{}) {
 		return .Authorization_Mismatch
@@ -588,14 +648,8 @@ admission_reason :: proc(
 	if launch.home != "" || launch.tmp_dir != "" {
 		return .Unsupported_Feature
 	}
-	if step.permission == .Unspecified || auth.permission == .Unspecified {
-		return .Permission_Required
-	}
-	if step.permission != .Deny_All || auth.permission != .Deny_All {
-		return .Permission_Escalation
-	}
-	if step.tools != .NoTools {
-		return .Tools_Unavailable
+	if reason := permission_reason(step, auth); reason != .None {
+		return reason
 	}
 	if step.requested != {} || u8(step.effort) > u8(agent.Effort.Max) ||
 	   (step.route == .Claude_Code && step.effort != .Unset && step.effort != .Medium) ||
@@ -627,13 +681,7 @@ admission_reason :: proc(
 		if len(launch.env) != 0 {
 			return .Environment_Not_Allowed
 		}
-		if _, limits_ok := resolve_limits(limits); !limits_ok {
-			return .Invalid_Limits
-		}
-		if cancel.requested != nil && cancel.requested(cancel.ctx) {
-			return .Cancelled
-		}
-		return .None
+		return final_reason(limits, cancel)
 	}
 	if !path_valid(launch.executable, MAX_EXECUTABLE_BYTES) {
 		return .Invalid_Executable
@@ -662,13 +710,7 @@ admission_reason :: proc(
 			return .Invalid_Environment
 		}
 	}
-	if _, limits_ok := resolve_limits(limits); !limits_ok {
-		return .Invalid_Limits
-	}
-	if cancel.requested != nil && cancel.requested(cancel.ctx) {
-		return .Cancelled
-	}
-	return .None
+	return final_reason(limits, cancel)
 }
 
 // The plan handed to Miko on admission (design.md section 5). Every field that

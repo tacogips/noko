@@ -181,6 +181,11 @@ evidence_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
 run_grant_step :: proc(
 	job: ^Job, g: ^Grant, eff: Effect, remaining: u64, cancel: agent.Cancel, a: mem.Allocator,
 ) -> (outcome: adapter.Step_Outcome, launched: bool) {
+	// A typed HTTP turn job settles in turn_job and never reaches a local
+	// launcher. Refuse it here, before any child or path exists.
+	if job == nil || job.turn != nil {
+		return {}, false
+	}
 	// A standalone grant accepts exactly its bound node. Nothing is created
 	// or launched for any other effect.
 	if !standalone_effect_ok(g, eff) {

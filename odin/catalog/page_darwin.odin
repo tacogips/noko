@@ -88,7 +88,7 @@ collect_page :: proc(stmt: rawptr, limit: int, authority: [16]u8, commit: i64, v
   if e != .None || !valid_id(string(entries[count].id[:n])) { return {}, .Corrupt }
   for col in i32(1)..=i32(3) { if sqlite3_column_type(stmt, col) != SQLITE_INTEGER { return {}, .Corrupt } }
   seq := sqlite3_column_int64(stmt, 1); c := sqlite3_column_int64(stmt, 2); k := sqlite3_column_int64(stmt, 3)
-  if seq <= 0 || c <= 0 || k < 1 || k > 4 { return {}, .Corrupt }
+  if seq <= 0 || c <= 0 || k < 1 || k > 5 { return {}, .Corrupt }
   entries[count].id_len = n; entries[count].sequence = seq; entries[count].commit = c; entries[count].kind = Intent(k-1)
   count += 1
  }

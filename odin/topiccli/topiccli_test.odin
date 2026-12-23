@@ -270,5 +270,110 @@ rendering_escapes_and_is_bounded :: proc(t: ^testing.T) {
 	big: [512]u8
 	j := Out{data = big[:]}
 	render_view_json(&j, 42, &v)
-	testing.expect_value(t, string(out_bytes(&j)), `{"bot":42,"id":"topic:alpha","title":"T\"x","lifecycle":"snoozed","pinned":true,"index":2,"revision":7,"deadline":99}`)
+	testing.expect_value(t, string(out_bytes(&j)), `{"bot":42,"id":"topic:alpha","title":"T\"x","lifecycle":"snoozed","pinned":true,"index":2,"revision":7,"deadline":99,"delegatable_tags":[],"allow_delegate_nodes":null,"preferred_workflows":[]}`)
+	v.policy.restrict_nodes = true
+	testing.expect(t, tp.list_add(&v.policy.tags, "rust"))
+	testing.expect(t, tp.list_add(&v.policy.workflows, "wf"))
+	j = Out{data = big[:]}
+	render_view_text(&j, 42, &v)
+	testing.expect_value(t, string(out_bytes(&j)), "bot=42\tid=topic:alpha\tlifecycle=snoozed\tpinned=true\tindex=2\trevision=7\tdeadline=99\tdelegatable_tags=[\"rust\"]\tallow_delegate_nodes=[]\tpreferred_workflows=[\"wf\"]\ttitle=T\\\"x\n")
+}
+
+// set-policy argv with the given optional settings, parsed.
+@(private)
+with_settings :: proc(extra: ..string) -> (Request, Usage) {
+	args := make([dynamic]string, context.temp_allocator)
+	append(&args, "set-policy", "--store", "d", "--bot", "1", "--topic", "topic:a")
+	append(&args, "--profile", "local", "--target", "local", "--operation", "noko.topic.set-policy", "--write", "--expected", "1")
+	append(&args, ..extra)
+	return parse(args[:])
+}
+
+@(test)
+settings_keep_order_and_distinguish_the_three_node_states :: proc(t: ^testing.T) {
+	req, u := with_settings()
+	testing.expect_value(t, u, Usage.None)
+	testing.expect(t, req.policy == {}, "no flags must mean the defaults")
+	req, u = with_settings("--local-only")
+	testing.expect_value(t, u, Usage.None)
+	testing.expect(t, req.policy.restrict_nodes && req.policy.nodes.n == 0)
+	req, u = with_settings("--allow-delegate-tag", "b", "--allow-node", "Node", "--allow-delegate-tag", "a", "--allow-node", "node", "--preferred-workflow", "wf/2", "--preferred-workflow", "wf/1")
+	testing.expect_value(t, u, Usage.None)
+	want: tp.Policy
+	want.restrict_nodes = true
+	for tag in ([]string{"b", "a"}) {tp.list_add(&want.tags, tag)}
+	for node in ([]string{"Node", "node"}) {tp.list_add(&want.nodes, node)}
+	for wf in ([]string{"wf/2", "wf/1"}) {tp.list_add(&want.workflows, wf)}
+	testing.expect(t, req.policy == want, "order or case changed")
+}
+
+@(test)
+malformed_settings_are_refused :: proc(t: ^testing.T) {
+	over := strings.repeat("x", tp.MAX_ENTRY + 1, context.temp_allocator)
+	cases := [][]string {
+		{"--allow-node", "n", "--local-only"},
+		{"--local-only", "--allow-node", "n"},
+		{"--local-only", "--local-only"},
+		{"--allow-node", "n", "--allow-node", "n"},
+		{"--allow-delegate-tag", "t", "--allow-delegate-tag", "t"},
+		{"--preferred-workflow", "w", "--preferred-workflow", "w"},
+		{"--allow-node"},
+		{"--allow-node", "--local-only"},
+		{"--allow-delegate-tag", "-x"},
+		{"--allow-delegate-tag", ""},
+		{"--preferred-workflow", over},
+		{"--sync-mode", "remote-ref"},
+		{"--sync-mode", "bundle", "--sync-mode", "bundle"},
+		{"--repo", "x"},
+		{"--project", "x"},
+		{"--sync", "x"},
+		{"--title", "x"},
+		{"--order", "0"},
+	}
+	for extra in cases {
+		_, u := with_settings(..extra)
+		testing.expectf(t, u == .Bad, "%v must be refused", extra)
+	}
+	for mode in ([]string{"bundle", "presynced"}) {
+		_, u := with_settings("--sync-mode", mode)
+		testing.expect_value(t, u, Usage.Repository_Required)
+	}
+	many := make([dynamic]string, context.temp_allocator)
+	names := "abcdefghi"
+	for i in 0 ..< tp.MAX_ENTRIES + 1 {
+		append(&many, "--allow-delegate-tag", names[i:i + 1])
+	}
+	_, u := with_settings(..many[:len(many) - 2])
+	testing.expect_value(t, u, Usage.None)
+	_, u = with_settings(..many[:])
+	testing.expect_value(t, u, Usage.Bad)
+}
+
+@(test)
+thirty_two_maximal_views_fit_the_output_bound :: proc(t: ^testing.T) {
+	policy: tp.Policy
+	policy.restrict_nodes = true
+	entry: [tp.MAX_ENTRY]u8
+	for &b in entry {b = 'a'}
+	for i in 0 ..< tp.MAX_ENTRIES {
+		entry[0] = u8('a' + i)
+		tp.list_add(&policy.tags, string(entry[:]))
+		tp.list_add(&policy.nodes, string(entry[:]))
+		tp.list_add(&policy.workflows, string(entry[:]))
+	}
+	views := new([tp.MAX_TOPICS]tp.View, context.temp_allocator)
+	for &v in views {
+		v.id, _ = wb.topic_make("topic:alpha")
+		v.life = .Snoozed
+		v.revision, v.deadline = tp.MAX_REVISION, tp.MAX_TICK
+		v.title_n = tp.MAX_TITLE
+		for &b in v.title {b = 1}
+		v.policy = policy
+	}
+	buf := make([]u8, OUT_CAP, context.temp_allocator)
+	for json in ([]bool{true, false}) {
+		o := Out{data = buf}
+		render_list(&o, max(tp.MainBot_ID), views, tp.MAX_TOPICS, json)
+		testing.expect(t, !o.over, "maximal list exceeds the output bound")
+	}
 }

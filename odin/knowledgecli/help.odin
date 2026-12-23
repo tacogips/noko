@@ -4,13 +4,24 @@ package knowledgecli
 // action with its syntax and gaps; it reads nothing and grants nothing.
 HELP :: "noko knowledge: local user notes in one private store directory (no daemon, no network)\n" +
 	"\n" +
+	"ordinary forms use the private store and search index under $HOME/.noko/nokoapp/knowledge:\n" +
+	"  noko knowledge add --library L --notebook N (--file PATH | --stdin) [--topic T] [--tag CLASS:VALUE]...\n" +
+	"  noko knowledge update ID --expected-revision R (--file PATH | --stdin)\n" +
+	"  noko knowledge show ID [--output text|json]\n" +
+	"  noko knowledge list [--library L] [--notebook N] [--topic T] [--category knowledge|chat-log] [--output text|json]\n" +
+	"  noko knowledge search QUERY [--topic T] [--class C] [--limit N] [--output text|json]\n" +
+	"  noko knowledge attach ID --file PATH [--media-type TYPE/SUBTYPE]\n" +
+	"  noko knowledge link SRC DST\n" +
+	"\n" +
+	"explicit forms (chosen by --store or any option only they have):\n" +
+	"\n" +
 	"SCOPE (every action) = --store ABS --library L --notebook B and exactly one of --topic T | --topicless\n" +
 	"  ABS is the absolute path of an existing private (0700) directory you own, with no links in the path.\n" +
 	"  Notes are matched by literal scope and topic presence; other scopes, system and chat material are never visible.\n" +
 	"  ID, revision and version are canonical decimals; you choose a new note ID yourself.\n" +
 	"\n" +
 	"reads (optional --output text|json; output is escaped and token-looking secrets are redacted):\n" +
-	"  noko knowledge list SCOPE [--after ID] [--limit 1..100]\n" +
+	"  noko knowledge list SCOPE [--after ID] [--limit 1..100] [--category knowledge|chat-log]\n" +
 	"  noko knowledge find SCOPE --title TEXT          first note whose title slug equals TEXT's\n" +
 	"  noko knowledge show SCOPE ID\n" +
 	"  noko knowledge related SCOPE ID                 outgoing links to notes you can read\n" +
@@ -28,5 +39,5 @@ HELP :: "noko knowledge: local user notes in one private store directory (no dae
 	"  A stale version or revision changes nothing: refresh, then confirm again.\n" +
 	"\n" +
 	"limits: Markdown 16 MiB of NUL-free UTF-8, attachments 32 MiB, 64 tags, title query 1024 bytes, page 100.\n" +
-	"gaps: no chat or system notes, no body or ranked search, no indexes, no remote access, no topic moves.\n" +
+	"explicit gaps: no system notes, no body or ranked search, no indexes, no remote access, no topic moves.\n" +
 	"exit: 0 success, 1 failure (reason and retry advice on stderr), 2 usage.\n"

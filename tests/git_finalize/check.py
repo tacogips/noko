@@ -186,7 +186,7 @@ def main():
     built = {}
     for mode in ("none", "speed"):
         binary = work / ("noko-" + mode)
-        run("cli-build-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", f"-out:{binary}"])
+        run("cli-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", f"-out:{binary}"])
         built[mode] = binary
     driver = work / "noko-driver"
     run("cli-build-driver", ["odin", "build", ROOT / "odin/cmd/noko", VET, "-o:none", "-define:GF_DRIVER=true", f"-out:{driver}"])

@@ -7,6 +7,7 @@ package runhost
 
 import fr "../flowrun"
 import ms "../modelswitch"
+import ph "../planhost"
 import rc "../recovery"
 import rs "../runstate"
 import st "../runstore"
@@ -38,18 +39,24 @@ Session :: struct {
 	has_pin:     bool, // new-version binding with a committed instance pin
 	pin:         [32]u8,
 	binding:     st.Binding,
+	// Framing contract read from the hashed binding header (or chosen once at
+	// creation). Never inferred from argv on reopen.
+	contract:    st.Contract,
 	result_ctx:  Result_Ctx,
 	ws_a:        ^rs.Workspace,
 	ws_b:        ^rs.Workspace,
 	head:        ^rs.Workspace,
 	scratch:     ^rs.Workspace,
+	// The prompt repair opt-in. It owns the host, whose plan, head and stamp the
+	// session borrows.
+	prompt:      ^Prompt_Live,
 	// A durable review run keeps its head here. It is exclusive with head.
 	review:      ^rs.Review_Workspace,
 	stamp:       st.Stamp,
 	summary:     st.Summary,
 	pool:        ^fr.Effect_Pool,
 	clock_ctx:   Clock_Ctx,
-	slots:       [2]Slot_State,
+	slots:       [fr.MAX_CONCURRENCY]Slot_State,
 	next_gen:    u64,
 	input_copy:  []u8,
 	has_grant:   bool,
@@ -79,8 +86,27 @@ Session :: struct {
 	rguard:      ^Rerun_Guard,
 	// Set only by the workflow CLI entry. No request field reaches it.
 	observer:    bool,
+	// Typed library calls only: the caller's expected stored revision.
+	expected:    Maybe(u64),
 	// The open run is a historical observation. It only yields a final view.
 	historical:  bool,
+	// Typed HTTP mode (NOKOHTP1, http_host.odin). `typed` is set for any
+	// typed entry. `http_on` only after a fresh run prepared its state.
+	typed:       ^Http_Input,
+	http_on:     bool,
+	http:        rawptr, // flowrun turn state, released with `a` after the pool is joined
+	http_clock:  Http_Clock,
+	pend:        Http_Pending,
+	// Catalog binding. cat is borrowed from the caller. cat_live means a
+	// selection is held and release is still owed. The snapshot token is a
+	// private copy, and the digests are the selected pair.
+	cat:          ^Catalog_Host,
+	cat_live:     bool,
+	is_catalog:   bool,
+	cat_snap:     [CATALOG_SNAPSHOT_MAX]u8,
+	cat_snap_n:   int,
+	cat_revision: [32]u8,
+	cat_instance: [32]u8,
 }
 
 // Typed Request validation for non-argv callers (design.md command
@@ -88,19 +114,33 @@ Session :: struct {
 // before any allocation or store touch.
 @(private)
 validate_request :: proc(req: Request) -> bool {
-	if u8(req.op) > u8(Operation.Continue) {
+	if u8(req.op) > u8(Operation.Reconcile) {
+		return false
+	}
+	has_inputs := req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0
+	// The version two contract is a creation choice. Models, profiles,
+	// monitoring, catalog selection and prompt repair are not part of it.
+	if req.pause_uncertain && (req.op != .Run || len(req.allow_model) != 0 || req.profile_mode ||
+	   req.progress.enabled || req.has_snapshot || req.prompt != {}) {
+		return false
+	}
+	if req.prompt != {} && (req.has_snapshot || has_inputs) {
 		return false
 	}
 	if req.verb != operation_name(req.op) {
 		return false
 	}
-	if !progress_request_valid(req) {
+	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
-	if !root_spelling_ok(req.root) || req.run_id == 0 {
+	if !root_spelling_ok(req.root) || req.run_id == 0 || !catalog_request_ok(req) {
 		return false
 	}
 	if !window_request_valid(req) {
+		return false
+	}
+	// The window route never sees the catalog alternative or its inputs.
+	if req.durable_window && (req.has_snapshot || has_inputs) {
 		return false
 	}
 	if req.has_grant {
@@ -134,7 +174,7 @@ validate_request :: proc(req: Request) -> bool {
 	}
 	switch req.op {
 	case .Run:
-		if len(req.file) == 0 || !no_nul(req.file) {
+		if !req.has_snapshot && (len(req.file) == 0 || !no_nul(req.file)) {
 			return false
 		}
 		if req.max_steps == 0 || req.max_steps > fr.MAX_BUDGET {
@@ -152,6 +192,11 @@ validate_request :: proc(req: Request) -> bool {
 		   req.if_revision > rs.MAX_REVISION {
 			return false
 		}
+	case .Reconcile:
+		args := req.reconcile
+		if len(req.file) != 0 || args.head_revision == 0 || args.dispatch_revision == 0 {
+			return false
+		}
 	case .Status, .Cancel:
 		if len(req.file) != 0 || req.has_grant {
 			return false
@@ -167,13 +212,47 @@ execute :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report
 	return execute_with(req, platform, a, out, nil)
 }
 
+// The typed HTTP entry. It carries no control guard and never observes.
 @(private)
-execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report, guard: ^Control_Guard, observer := false) -> int {
+execute_in :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^Report, typed: ^Http_Input) -> int {
+	return execute_with(req, platform, a, out, nil, false, typed)
+}
+
+// Compatibility signature for the control and typed routes. It never carries
+// a catalog.
+@(private)
+execute_with :: proc(
+	req: Request, platform: Platform, a: mem.Allocator, out: ^Report, guard: ^Control_Guard,
+	observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
+) -> int {
+	return execute_with_host(req, platform, nil, a, out, guard, observer, typed, expected)
+}
+
+// Typed entry for a catalog start. The adapter must be complete and the
+// request must name a snapshot. The adapter and request are borrowed for the
+// call. No other route reaches the catalog alternative.
+@(private)
+execute_catalog :: proc(req: Request, host: ^Catalog_Host, platform: Platform, a: mem.Allocator, out: ^Report) -> int {
+	if !catalog_host_complete(host) {
+		out^ = {}
+		out.verb = req.verb
+		out.op = req.op
+		report_error(out, "usage")
+		return 2
+	}
+	return execute_with_host(req, platform, host, a, out, nil)
+}
+
+@(private)
+execute_with_host :: proc(
+	req: Request, platform: Platform, cat: ^Catalog_Host, a: mem.Allocator, out: ^Report,
+	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
+) -> int {
 	out^ = {}
 	out.kind = .None
 	out.verb = req.verb
 	out.op = req.op
-	if !validate_request(req) {
+	if !validate_request(req) || req.has_snapshot != (cat != nil) {
 		report_error(out, "usage")
 		return 2
 	}
@@ -185,9 +264,12 @@ execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^R
 	s.a = a
 	s.platform = platform
 	s.req = req
+	s.cat = cat
 	s.out = out
 	s.guard = guard
 	s.observer = observer
+	s.typed = typed
+	s.expected = expected
 	s.root_fd = -1
 	s.host_fd = -1
 	s.lock_fd = -1
@@ -212,7 +294,7 @@ execute_with :: proc(req: Request, platform: Platform, a: mem.Allocator, out: ^R
 	switch req.op {
 	case .Run:
 		execute_run(s, out)
-	case .Status, .Cancel, .Resume, .Continue:
+	case .Status, .Cancel, .Resume, .Continue, .Reconcile:
 		execute_reopen(s, out)
 		if s.guard != nil { control_confirm(s, out) }
 	case .Model_Inspect, .Model_Set:
@@ -232,6 +314,14 @@ cleanup_session :: proc(s: ^Session) {
 	}
 	// Release progress state only after the pool has joined every worker.
 	progress_release(s)
+	prompt_release(s)
+	// Every worker is joined by now. The turn state outlives them.
+	if s.http != nil {
+		fr.turn_host_terminate(s.http)
+		fr.turn_host_release(s.http, a)
+		s.http = nil
+		s.http_on = false
+	}
 	if s.owner_live {
 		_ = st.close(&s.owner, s.token)
 		s.owner_live = false
@@ -255,6 +345,11 @@ cleanup_session :: proc(s: ^Session) {
 		close_fd(s.root_fd)
 		s.root_fd = -1
 	}
+	// Runstore resources first, then the catalog selection, so the release
+	// order is the reverse of the acquisition order. Every exit that never
+	// reached st.create refuses the run, so a release failure adds nothing.
+	_ = catalog_release(s)
+	mem.zero_explicit(&s.cat_snap, size_of(s.cat_snap))
 	// An admitted or question plan is released with its owner below. A durable
 	// review run compiles a plain plan that nothing else owns.
 	if s.plan != nil && !s.admitted.has && s.qplan == nil {
@@ -325,40 +420,86 @@ make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
 @(private)
 execute_run :: proc(s: ^Session, out: ^Report) {
 	req := s.req
-	if s.platform.snapshot == nil {
-		report_error(out, "internal")
-		return
-	}
-	snap := s.platform.snapshot(s.platform.ctx, req.file, s.a)
-	switch snap.status {
-	case .Ok:
-	case .Io:
-		report_error(out, "io")
-		return
-	case .Limit:
-		report_error(out, "limit")
-		return
-	case .Out_Of_Memory:
-		report_error(out, "out_of_memory")
-		return
-	}
-	s.source = snap.bytes
-	s.source_backing = snap.backing
-	if req.durable_window {
-		// Own pin, binding and driver. Never the legacy compile or create.
-		window_run(s, out)
-		return
+	// A file is snapshotted once. A catalog start reads no file.
+	if !req.has_snapshot {
+		if s.platform.snapshot == nil {
+			report_error(out, "internal")
+			return
+		}
+		snap := s.platform.snapshot(s.platform.ctx, req.file, s.a)
+		switch snap.status {
+		case .Ok:
+		case .Io:
+			report_error(out, "io")
+			return
+		case .Limit:
+			report_error(out, "limit")
+			return
+		case .Out_Of_Memory:
+			report_error(out, "out_of_memory")
+			return
+		}
+		s.source = snap.bytes
+		s.source_backing = snap.backing
+		if req.durable_window {
+			// Own pin, binding and driver. Never the legacy compile or create.
+			// The window path has no typed manifest check, so typed input stops here.
+			if s.typed != nil {
+				report_error(out, "denied")
+				return
+			}
+			window_run(s, out)
+			return
+		}
 	}
 	supplied := req.has_grant || req.profile_mode
-	ad, qplan, acode := admit_or_question(snap.bytes, supplied, s.a)
+	typed := s.typed != nil
+	ad: Admitted
+	qplan: ^fr.Plan
+	acode: string
+	if req.has_snapshot {
+		// Every supplied launch authority is checked before the catalog is
+		// opened, so a refusal here holds and commits nothing.
+		if !catalog_grant_preflight(req) {
+			report_error(out, "denied")
+			return
+		}
+		// Catalog first, runstore later. The selection stays held until the
+		// journal is published or the run is refused.
+		if code := catalog_select(s); len(code) != 0 {
+			report_error(out, code)
+			return
+		}
+		catalog_cut(CATALOG_CUT_AFTER_SELECT)
+		ad, acode = admit_source_inputs(s.source, ph.input_view(&s.req.inputs), supplied, s.a)
+	} else {
+		ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a)
+	}
 	if len(acode) != 0 {
 		report_error(out, acode)
 		return
 	}
 	s.admitted = ad
 	s.qplan = qplan
+	if req.has_snapshot {
+		s.is_catalog = true
+		if !catalog_plan_matches(s) {
+			report_error(out, "corrupt")
+			return
+		}
+	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	if req.prompt != {} {
+		// The prompt path has no typed manifest check, so typed input stops here.
+		if typed {
+			report_error(out, "denied")
+			return
+		}
+		// Own binding, journal and pairing. Never the legacy create below.
+		prompt_run(s, out)
+		return
+	}
 	// A monitored run starts with one tool-free agent turn at a time. Anything
 	// else, including a durable question source, is refused here, before a
 	// store, a manifest or a worker exists.
@@ -366,13 +507,35 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "unsupported")
 		return
 	}
-	if plan.agents > 0 && !supplied {
+	// The version two contract has no question record. A typed question plan is
+	// refused before a store or a directory exists.
+	if req.pause_uncertain && (s.qplan != nil || plan_has_question(plan)) {
+		report_error(out, "usage")
+		return
+	}
+	if plan.agents > 0 && !supplied && !typed {
 		report_error(out, "denied")
 		return
 	}
-	if plan.agents == 0 && supplied {
+	if plan.agents == 0 && (supplied || typed) {
 		report_error(out, "denied")
 		return
+	}
+	// Typed HTTP inputs never mix with a local grant, a model switch, a profile
+	// catalog, monitored progress or a question plan. The whole plan and manifest
+	// are checked here, before any directory, lock, pool or job exists.
+	http_fp: [32]u8
+	if typed {
+		if supplied || req.progress.enabled || req.pause_uncertain || len(req.allow_model) != 0 || qplan != nil || !fr.turn_host_check(plan, s.typed.turns, s.typed.ctx) {
+			report_error(out, "denied")
+			return
+		}
+		d, dok := http_manifest_digest(req.run_id, s.typed.turns, s.typed.ctx, s.a)
+		if !dok {
+			report_error(out, "denied")
+			return
+		}
+		http_fp = d
 	}
 	if req.has_grant && !fr.grant_valid(&req.grant) {
 		report_error(out, "denied")
@@ -450,6 +613,22 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.boot = boot
 	s.identity = {run_id = req.run_id}
+	if typed {
+		// A zero start could not be told from a lost clock, and the absolute end
+		// must not overflow. Both fail before any durable state exists.
+		if now == 0 || req.deadline_ms > max(u64) - now {
+			report_error(out, "clock")
+			return
+		}
+		s.http_clock = {platform = s.platform, boot = boot, start_ms = now}
+		h, hcode := fr.turn_host_prepare(plan, req.run_id, now + req.deadline_ms, s.typed.turns, s.typed.ctx, s.a)
+		if hcode != .None {
+			report_error(out, "out_of_memory" if hcode == .Out_Of_Memory else "denied")
+			return
+		}
+		s.http = h
+		s.http_on = true
+	}
 	if !make_pool(s, now, req.deadline_ms) {
 		report_error(out, "out_of_memory")
 		return
@@ -465,12 +644,15 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	copy(hname_arr[2:], idname[:])
 	hname := string(hname_arr[:])
 	idname_s := string(idname[:])
-	if exists, uncertain := entry_exists(s.root_fd, hname); exists || uncertain {
-		set_store_error(out, .Stale, .Reserve)
-		return
-	}
-	if exists, uncertain := entry_exists(s.root_fd, idname_s); exists || uncertain {
-		set_store_error(out, .Stale, .Reserve)
+	when RUNHOST_DRIVER {driver_peek(s.root_fd)}
+	host_state := observe_name(s.root_fd, hname)
+	run_state := observe_name(s.root_fd, idname_s)
+	when RUNHOST_DRIVER {st.probe_cut("observed")}
+	// Revalidate authority after the observations and before the first mkdir.
+	bound := st.owner_bound(&s.owner, s.token)
+	authority: Reservation_Authority = .Verified if bound == .None else .Unverified
+	if !reservation_permitted(authority, host_state, run_state) {
+		set_store_error(out, bound if bound != .None else .Stale, .Reserve)
 		return
 	}
 	// Launch only: the one final decision, under the owner, after both absences.
@@ -485,6 +667,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	s.host_fd = host_fd
 	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
+	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
 	definition := sha256(s.source)
 	fp := grant_fingerprint(req.has_grant, req.grant)
 	if manifest_n > 0 {
@@ -509,22 +692,37 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		stall_ms = pol.stall_ms
 		fp = progress_binding_field(pol, grant_fp)
 	}
+	if typed {
+		// The binding's fingerprint field commits the whole typed manifest.
+		fp = http_fp
+	}
 	// The plan ceiling (maxIssues) bounds the effective limit and policy.
 	// A durable question source and a monitored run (NOKOHST4) keep the
 	// legacy contract: no ceiling, no instance pin.
-	legacy := s.qplan != nil || req.progress.enabled
+	legacy := s.qplan != nil || req.progress.enabled || req.pause_uncertain
 	effective_limit := req.max_steps if legacy else min(req.max_steps, s.admitted.max_issues)
 	kind := Binding_Kind.Ordinary
 	if profile_n > 0 {
 		kind = .Profile
 	} else if manifest_n > 0 {
 		kind = .Model
+	} else if typed {
+		kind = .Http
 	}
 	base_policy := policy_digest(fp, boot, effective_limit, now, req.deadline_ms, stall_ms)
 	policy := base_policy
 	if !legacy {
 		pok: bool
-		policy, pok = plan_policy_digest(kind, definition, s.admitted.instance, base_policy)
+		if s.is_catalog {
+			coord, cok := catalog_snapshot_decode(s.cat_snap[:s.cat_snap_n])
+			if !cok {
+				report_error(out, "internal_validate")
+				return
+			}
+			policy, pok = catalog_policy_digest(kind, coord, definition, s.admitted.instance, base_policy)
+		} else {
+			policy, pok = plan_policy_digest(kind, definition, s.admitted.instance, base_policy)
+		}
 		if !pok || s.admitted.revision != definition {
 			report_error(out, "internal_validate")
 			return
@@ -550,7 +748,18 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
 	binding_bytes: [BINDING_BYTES]u8
 	bok: bool
-	if req.progress.enabled {
+	// The contract is chosen here once and hashed into the binding header.
+	// Only the plain legacy binding carries version two. Monitored runs, plan
+	// bindings, models, profiles, typed and question sources never take it.
+	contract := st.Contract.V2 if req.pause_uncertain else st.Contract.V1
+	if contract == .V2 && (req.progress.enabled || s.qplan != nil || profile_n > 0 || manifest_n > 0 || typed) {
+		report_error(out, "usage")
+		return
+	}
+	s.contract = contract
+	if s.is_catalog {
+		binding_bytes, bok = build_binding_catalog(kind, header, boot, fp)
+	} else if req.progress.enabled {
 		binding_bytes, bok = build_binding_v4(header, boot, fp)
 	} else if !legacy {
 		binding_bytes, bok = build_binding_plan(kind, header, boot, fp)
@@ -559,7 +768,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	} else if manifest_n > 0 {
 		binding_bytes, bok = build_binding_v2(header, boot, fp)
 	} else {
-		binding_bytes, bok = build_binding(header, boot, fp)
+		binding_bytes, bok = build_binding(header, boot, fp, contract)
 	}
 	if !bok {
 		report_error(out, "internal_validate")
@@ -633,6 +842,14 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	if s.is_catalog {
+		catalog_cut(CATALOG_CUT_BEFORE_SNAPSHOT)
+		if r := write_immutable(host_fd, SNAPSHOT_FILE_NAME, s.cat_snap[:s.cat_snap_n], device); r != .None {
+			set_store_error(out, r, .Stage)
+			return
+		}
+		catalog_cut(CATALOG_CUT_AFTER_SNAPSHOT)
+	}
 	if r := write_immutable(host_fd, "binding", binding_bytes[:], device); r != .None {
 		set_store_error(out, r, .Stage)
 		return
@@ -642,15 +859,35 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	delete(s.source_backing, s.a)
 	s.source_backing = nil
 	s.source = nil
-	s.binding = {plan = plan, identity = s.identity}
+	if s.is_catalog {
+		// Owner, authority and the expected live head, rechecked through the
+		// adapter while it still holds the catalog writer.
+		if cs := s.cat.revalidate(s.cat.ctx); cs != .Ok {
+			report_error(out, catalog_status_code(cs))
+			return
+		}
+		catalog_cut(CATALOG_CUT_BEFORE_CREATE)
+	}
+	s.binding = {plan = plan, identity = s.identity, contract = contract}
 	result, stamp := st.create(&s.owner, s.token, header, s.binding, s.ws_a)
 	model_unlock(s)
+	if s.is_catalog {
+		catalog_cut(CATALOG_CUT_AFTER_CREATE)
+	}
+	// Publication is decided. The catalog resources go now, before receipt,
+	// recovery or any launch, and never wait on a child.
+	released := catalog_release(s)
 	if result.status.reason == .Unknown_Commit {
 		handle_unknown(s, st.Stamp{}, result)
 		return
 	}
 	if result.status.reason != .None {
 		set_store_error(out, result.status.reason, result.status.phase)
+		return
+	}
+	if !released {
+		// The run stays committed. It is never launched from this process.
+		report_error(out, "catalog_release")
 		return
 	}
 	s.stamp = stamp
@@ -683,8 +920,10 @@ boot_of :: proc(platform: Platform) -> ([16]u8, bool) {
 
 @(private)
 structural :: proc(s: ^Session, out: ^Report, code: string) {
-	// A historical observation never publishes a partial view.
-	if s.historical {
+	// A historical observation never publishes a partial view. A catalog
+	// binding that failed verification, source recompilation or a required
+	// input never discloses a summary either. One redacted error only.
+	if s.historical || s.is_catalog {
 		report_error(out, code)
 		return
 	}
@@ -771,6 +1010,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return
 	}
+	// An explicit repair never falls through to a legacy or monitored resume.
+	if req.prompt != {} && !binding_is_v5(binding_buf[:]) {
+		report_error(out, "unsupported")
+		return
+	}
 	// A window binding takes its own path only. It is pinned and verified
 	// there, never through the legacy, derived or monitored readers.
 	if binding_is_window(binding_buf[:]) {
@@ -788,8 +1032,8 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		// The typed control host has no window owner check, so it is refused
-		// before any write.
-		if s.guard != nil {
+		// before any write. Typed input has no window manifest check either.
+		if s.guard != nil || s.typed != nil {
 			report_error(out, "denied")
 			return
 		}
@@ -801,31 +1045,92 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, .Policy, .Validate)
 		return
 	}
+	// The prompt repair version has its own paired open and no legacy fallback.
+	if binding_is_v5(binding_buf[:]) {
+		// No reconcile, typed manifest or catalog input exists on this path.
+		if req.op == .Reconcile {
+			set_store_error(out, .Unsupported, .Validate)
+			return
+		}
+		if s.typed != nil {
+			report_error(out, "denied")
+			return
+		}
+		if req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 {
+			report_error(out, "usage")
+			return
+		}
+		_ = st.close(&s.owner, s.token)
+		s.owner_live = false
+		if req.prompt != {} {
+			close_fd(s.host_fd)
+			s.host_fd = -1
+			prompt_resume(s, out)
+			return
+		}
+		prompt_session(s, out)
+		return
+	}
 	// A derived child never reopens as an ordinary entry run and a plain or plan
 	// binding never reaches the derived hook. verify_binding_any picks exactly
-	// one path from the magic and refuses everything else.
+	// one path from the magic and refuses everything else. A catalog binding
+	// uses its own pinned verifier and reads no mutable catalog data.
 	derived := binding_is_derived(binding_buf[:])
-	info, pin, vreason := verify_binding_any(host_fd, device, &binding_buf)
+	info: Binding_Info
+	pin: Maybe([32]u8)
+	vreason: st.Reason
+	if catalog_binding_kind(binding_buf[:]) != .Invalid {
+		info, pin, vreason = verify_catalog_binding(s, host_fd, device, binding_buf[:])
+	} else {
+		info, pin, vreason = verify_binding_any(host_fd, device, &binding_buf)
+	}
 	if vreason != .None {
 		set_store_error(out, vreason, .Validate)
 		return
 	}
 	header, boot, fp := info.header, info.boot, info.fingerprint
+	// The catalog verifier already refused any contract but version one.
+	contract := st.Contract.V1
+	if !s.is_catalog {
+		_, _, _, declared, dok := decode_binding_contract(binding_buf[:])
+		if !dok {
+			set_store_error(out, .Corrupt, .Validate)
+			return
+		}
+		contract = declared
+	}
 	if header.identity.run_id != req.run_id {
 		set_store_error(out, .Identity_Mismatch, .Validate)
+		return
+	}
+	// Inputs are for catalog bindings only. Anything else refuses them.
+	if !s.is_catalog && (req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0) {
+		report_error(out, "usage")
 		return
 	}
 	if stored, has := pin.?; has {
 		s.has_pin = true
 		s.pin = stored
 	}
+	// The hashed header selects the contract. Only the plain legacy binding may
+	// carry version two. Plan, derived, model, profile and monitored bindings
+	// never do, so a mixed binding is refused before any effect.
+	if contract == .V2 && (info.kind != .Ordinary || info.version != .Legacy || derived || header.monitored) {
+		set_store_error(out, .Unsupported, .Validate)
+		return
+	}
+	if req.op == .Reconcile && contract != .V2 {
+		set_store_error(out, .Unsupported, .Validate)
+		return
+	}
+	s.contract = contract
 	s.boot = boot
 	s.binding_fp = fp
 	s.binding_bytes = binding_buf
 	s.identity = header.identity
 	s.header = header
 	s.result_ctx = {host_fd = host_fd, device = device, identity = s.identity}
-	if binding_is_v2(binding_buf[:]) {
+	if info.kind == .Model {
 		// A required manifest that is missing or drifted fails closed even
 		// for status and safety-only recovery.
 		if r := model_open(s, fp); r != .None {
@@ -833,9 +1138,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	// Historical reads exist only for the original profile magics. A catalog
+	// profile binding always takes the ordinary profile open.
 	history: History_Evidence
-	if binding_is_v3(binding_buf[:]) {
-		if history_caller(s.observer, s.guard != nil, req.op) && history_binding(info.kind, info.version) {
+	if info.kind == .Profile {
+		if binding_is_v3(binding_buf[:]) && history_caller(s.observer, s.guard != nil, req.op) && history_binding(info.kind, info.version) {
 			historical, r := history_open(s, fp, &history)
 			if r != .None {
 				set_store_error(out, r, .Validate)
@@ -888,7 +1195,15 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
-	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a, info.version)
+	ad: Admitted
+	qplan: ^fr.Plan
+	acode: string
+	if s.is_catalog {
+		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
+		ad, acode = admit_source_inputs(source_buf[:sn], ph.input_view(&s.req.inputs), true, s.a)
+	} else {
+		ad, qplan, acode = admit_or_question(source_buf[:sn], true, s.a, info.version)
+	}
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
 	if len(acode) != 0 {
@@ -911,6 +1226,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, store_reason_name(pr))
 		return
 	}
+	if s.is_catalog && !catalog_reopen_matches(s) {
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
 	// Source and pin are frozen bytes. Recheck them once hydration is done.
@@ -918,8 +1237,21 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
+	// Typed reopen recomputes the whole supplied manifest before recovery or any
+	// mutation, even for a terminal head. A missing, changed or foreign binding
+	// fails closed. No fresh HTTP right is created here: the grant gate below has
+	// no matching legacy grant, so only read-only inspection, cancellation and
+	// safety-only recovery remain.
+	if s.typed != nil {
+		d, dok := http_manifest_digest(req.run_id, s.typed.turns, s.typed.ctx, s.a)
+		if info.kind != .Http || req.has_grant || req.profile_mode || len(req.allow_model) != 0 || !dok || d != fp ||
+		   !fr.turn_host_check(plan, s.typed.turns, s.typed.ctx) {
+			report_error(out, "denied")
+			return
+		}
+	}
 	s.plan_mask = agent_mask(plan)
-	s.binding = {plan = plan, identity = s.identity}
+	s.binding = {plan = plan, identity = s.identity, contract = contract}
 	head: ^rs.Workspace
 	stamp: st.Stamp
 	rst: st.Status
@@ -957,10 +1289,21 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		set_store_error(out, r, .Validate)
 		return
 	}
+	// The caller fence is compared with the rebuilt head under this owner, after
+	// the evidence checks and before any repair, recovery, write or launch.
+	if library_route(.Resume, {well_formed = true, expected = s.expected, observed = u64(stamp.revision)}) == .Refuse {
+		report_error(out, "stale_revision")
+		return
+	}
 	if is_terminal(s) {
 		if req.op == .Continue {
 			// A finished run has no question left. Nothing is committed.
 			report_error(out, "stale_question")
+			return
+		}
+		if req.op == .Reconcile {
+			// A repeated or late decision never appends or repairs here.
+			set_store_error(out, .Frozen, .Validate)
 			return
 		}
 		if req.op != .Status {
@@ -991,10 +1334,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	sample: rs.Sample
 	lost := false
 	have_sample := false
-	if req.op == .Resume || req.op == .Continue {
+	if req.op == .Resume || req.op == .Continue || req.op == .Reconcile {
 		sample, lost = current_sample(s)
 		have_sample = true
-		safety := safety_only(s, sample, lost)
+		// A failure decision always needs fresh matching authority. Only a
+		// resume and a continue consider the safety-only sample.
+		safety := req.op != .Reconcile && safety_only(s, sample, lost)
 		grant_matches: bool
 		supplied := req.has_grant || req.profile_mode
 		if s.profile_on {
@@ -1090,6 +1435,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		report_error(out, "internal")
+		return
+	}
+	if req.op == .Reconcile {
+		reconcile_run(s, sample, out)
 		return
 	}
 	own_lock := s.model_on && !s.locked
@@ -1204,10 +1553,28 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return false
 	}
+	// The prompt repair version verifies one stable committed snapshot, with its
+	// source and images, before the marker is placed.
+	if binding_is_v5(binding_buf[:]) {
+		if !window_mode_agrees(req, .Legacy) || s.guard != nil || req.profile_mode || len(req.allow_model) != 0 {
+			set_store_error(out, .Policy, .Validate)
+			return false
+		}
+		if r := prompt_snapshot_verify(s.root_fd, host_fd, s.device, req.run_id, s.a); r != .None {
+			set_store_error(out, r, .Validate)
+			return false
+		}
+		return cancel_mark_and_wait(s, out, host_fd)
+	}
 	if binding_is_window(binding_buf[:]) {
 		header, boot, fp, ok := decode_window_binding(binding_buf[:])
 		if !ok || header.identity.run_id != req.run_id || !window_mode_agrees(req, .Window) {
 			set_store_error(out, .Corrupt, .Validate)
+			return false
+		}
+		// Refused before any window pin read. No marker is placed.
+		if s.typed != nil {
+			report_error(out, "denied")
 			return false
 		}
 		s.boot = boot
@@ -1229,6 +1596,15 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		if header.identity.run_id != req.run_id || !window_mode_agrees(req, .Legacy) {
 			set_store_error(out, .Corrupt, .Validate)
 			return false
+		}
+		// A typed cancellation of a live run proves the same manifest first. No
+		// marker is placed for a foreign, changed or mixed HTTP binding.
+		if s.typed != nil {
+			d, dok := http_manifest_digest(req.run_id, s.typed.turns, s.typed.ctx, s.a)
+			if info.kind != .Http || req.has_grant || req.profile_mode || len(req.allow_model) != 0 || !dok || d != fp {
+				report_error(out, "denied")
+				return false
+			}
 		}
 		s.boot = boot
 		s.binding_fp = fp
@@ -1254,8 +1630,16 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 			return false
 		}
 	}
+	return cancel_mark_and_wait(s, out, host_fd)
+}
+
+// Place the marker under an already verified host directory and wait for the
+// owner.
+@(private)
+cancel_mark_and_wait :: proc(s: ^Session, out: ^Report, host_fd: i32) -> bool {
 	// The matching journal directory must exist; the marker carries no
 	// authority to write the journal itself.
+	idname := id_hex(s.req.run_id)
 	idname_s := string(idname[:])
 	jfd, jreason := open_named_dir(s.root_fd, idname_s)
 	if jreason != .None {
@@ -1285,4 +1669,52 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 	}
 	out.kind = .Pending_Cancel
 	return false
+}
+
+// The operator's one failure decision for a paused version two run. The owner
+// is fresh, the grant matched and the head was rebuilt under this owner. The
+// store rereads the selected image and checks the Dispatch frame, its chain
+// digest and the operation ID before anything is written. The sample is the
+// one taken at the grant gate, so a stop that already won also wins here and
+// freezes its own cause. No worker is started and none is waited for.
+@(private)
+reconcile_run :: proc(s: ^Session, sample: rs.Sample, out: ^Report) {
+	if s.contract != .V2 || !s.head.pause_uncertain {
+		set_store_error(out, .Unsupported, .Validate)
+		return
+	}
+	// Recheck the pinned host directory and the binding bytes just before the
+	// store entry, as a continued run does before its start.
+	if !recheck_binding(s) {
+		set_store_error(out, .Ownership_Lost, .Validate)
+		return
+	}
+	args := s.req.reconcile
+	request := st.Reconcile_Request {
+		head_revision     = args.head_revision,
+		head_digest       = args.head_digest,
+		operation         = args.operation,
+		dispatch_revision = args.dispatch_revision,
+		dispatch_digest   = args.dispatch_digest,
+	}
+	result, successor := st.reconcile(&s.owner, s.token, s.stamp, s.head, s.binding, sample, request, s.scratch)
+	if result.status.reason == .Unknown_Commit {
+		handle_unknown(s, s.stamp, result.commit)
+		return
+	}
+	if result.status.reason != .None {
+		set_store_error(out, result.status.reason, result.status.phase)
+		return
+	}
+	// Definite commit. Swap only now, then publish the usual guarded receipt.
+	old := s.head
+	s.head = s.scratch
+	s.scratch = old
+	s.stamp = successor
+	if reason := publish_receipt(s); reason != .None {
+		set_store_error(out, reason, .Acknowledge)
+		return
+	}
+	out.reconciled = result.reconciled
+	fill_view(s, out)
 }

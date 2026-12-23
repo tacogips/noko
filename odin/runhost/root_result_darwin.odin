@@ -95,6 +95,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	defer session_check_release(&check)
 	header := info.header
 	value := check.value
+	contract := check.contract
 	if receipt.terminal.cause != .Succeeded {return {}, .Bad_Result}
 
 	// The frozen source, never the original file, supplies the plan.
@@ -154,7 +155,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 
 	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, &check, seed)
 	if status.reason != .None {return {}, status.reason}
-	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal {return {}, .Bad_Result}
+	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return {}, .Bad_Result}
 	terminal, text, ok := rs.terminal_result(head)
 	if !ok || terminal != receipt.terminal || trace.overflow {return {}, .Bad_Result}
 
@@ -175,7 +176,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	if root_result_after_stage != nil {root_result_after_stage(root_result_after_stage_ctx)}
 	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, source, trace) &&
 		root_result_seed_unchanged(&check, root_fd, plan, derived, a) &&
-		root_result_rereplay(&check, root_fd, header, plan, receipt, trace, ws_a, ws_b, staged.data, seed)
+		root_result_rereplay(&check, root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, staged.data, seed)
 	return staged, .None
 }
 
@@ -216,14 +217,14 @@ root_result_seed_unchanged :: proc(check: ^Session_Read_Check, root_fd: i32, pla
 // the store and require the same checkpoint and the same root bytes, so a late
 // swap, corruption or unlink of the journal denies the export.
 @(private)
-root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8, seed: ^rs.Seed) -> bool {
+root_result_rereplay :: proc(check: ^Session_Read_Check, root_fd: i32, header: rs.Header, plan: ^fr.Plan, receipt: Receipt_Data, contract: st.Contract, trace: ^Result_Trace, ws_a, ws_b: ^rs.Workspace, want: []u8, seed: ^rs.Seed) -> bool {
 	mem.zero_explicit(ws_a, size_of(rs.Workspace))
 	mem.zero_explicit(ws_b, size_of(rs.Workspace))
 	trace.inner = {host_fd = check.host, device = check.device, identity = header.identity}
 	trace.n, trace.overflow = 0, false
 	head, summary, status := st.committed_replay(root_fd, header, plan, receipt.revision, receipt.chain, trace_reader, trace, ws_a, ws_b, session_read_final_check, check, seed)
 	if status.reason != .None || head == nil {return false}
-	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal {return false}
+	if summary.identity != header.identity || summary.revision != receipt.revision || summary.digest != receipt.chain || summary.terminal != receipt.terminal || summary.contract != contract || summary.mode != .Normal {return false}
 	terminal, text, ok := rs.terminal_result(head)
 	if !ok || terminal != receipt.terminal || trace.overflow || len(text) != len(want) {return false}
 	return mem.compare(transmute([]u8)text, want) == 0

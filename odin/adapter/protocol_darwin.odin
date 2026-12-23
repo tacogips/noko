@@ -87,6 +87,6 @@ run_protocol_step :: proc(
 	}
 	return run_step_core(
 		agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a,
-		configure, configure_ctx, false, true,
+		configure, configure_ctx, Entry.Protocol,
 	)
 }

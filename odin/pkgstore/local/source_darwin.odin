@@ -1,0 +1,332 @@
+#+build darwin
+// Offline package acquisition: directories, archives and local registry roots.
+// Every candidate is admitted by the injected package service before use.
+package pkgstore_local
+
+import "core:encoding/json"
+import "core:slice"
+import "core:strings"
+import "core:sys/posix"
+import zip "../../pkgarchive"
+import reg "../../pkgregistry"
+import view "../../pkgview"
+
+// Manifest facts of an already validated tree.
+@(private)
+Tree_Info :: struct {
+	name, version: string,
+	dependencies:  []string,
+	workflows:     []Workflow, // sorted by id
+}
+
+@(private)
+Candidate :: struct {
+	using info:                Tree_Info,
+	digest:                    string,
+	tree:                      string, // directory holding the validated files
+	source_kind, reference:    string,
+	registry:                  string,
+}
+
+// Private staging folders removed when the command ends.
+@(private)
+Work :: struct {
+	env:      Env,
+	services: Services,
+	stages:   [dynamic]string,
+}
+
+@(private)
+work_destroy :: proc(w: ^Work) {
+	for stage in w.stages {
+		parent, leaf := parent_of(stage)
+		dir, found := open_dir(parent)
+		if found != .Found {continue}
+		remove_tree(dir, leaf)
+		close_fd(dir)
+	}
+}
+
+@(private)
+read_manifest :: proc(tree: string) -> (json.Object, string) {
+	for name in ([]string{MANIFEST_NAME, LEGACY_MANIFEST_NAME}) {
+		data, result := read_path(join(tree, name))
+		if result == .Absent {continue}
+		if result != .Found {return nil, "unreadable package manifest"}
+		o, ok := parse_document(data)
+		if !ok {return nil, "malformed package manifest"}
+		return o, ""
+	}
+	return nil, "missing manifest"
+}
+
+// The same workflow selection the package validator applies.
+@(private)
+selections :: proc(manifest: json.Object) -> []string {
+	base := text_member(manifest, "workflowDirectory")
+	if base == "." {base = ""}
+	out := make([dynamic]string)
+	items := make([dynamic]json.Value)
+	if one, has := manifest["workflow"]; has {append(&items, one)}
+	if many, has := manifest["workflows"].(json.Array); has {
+		for item in many {append(&items, item)}
+	}
+	for item in items {
+		path, is_text := item.(json.String)
+		if !is_text {continue}
+		part := "" if path == "." || path == DEFINITION_NAME else strings.trim_suffix(path, "/" + DEFINITION_NAME)
+		joined := part
+		if part == "" {
+			joined = base
+		} else if base != "" {
+			joined = join(base, part)
+		}
+		if !slice.contains(out[:], joined) {append(&out, joined)}
+	}
+	if len(out) == 0 {append(&out, base)}
+	return out[:]
+}
+
+@(private)
+read_tree :: proc(tree: string) -> (info: Tree_Info, err: string) {
+	manifest, problem := read_manifest(tree)
+	if problem != "" {return info, problem}
+	info.name, info.version = text_member(manifest, "name"), text_member(manifest, "version")
+	dependencies := make([dynamic]string)
+	if listed, has := manifest["dependencies"].(json.Array); has {
+		for item in listed {
+			#partial switch x in item {
+			case json.String: append(&dependencies, x)
+			case json.Object: append(&dependencies, text_member(x, "packageId"))
+			}
+		}
+	}
+	slice.sort(dependencies[:])
+	info.dependencies = dependencies[:]
+	workflows := make([dynamic]Workflow)
+	for directory in selections(manifest) {
+		path := join(tree, DEFINITION_NAME) if directory == "" else join(join(tree, directory), DEFINITION_NAME)
+		data, result := read_path(path)
+		if result != .Found {return info, "missing workflow definition"}
+		definition, ok := parse_document(data)
+		if !ok {return info, "malformed workflow definition"}
+		append(&workflows, Workflow{text_member(definition, "id"), directory, data})
+	}
+	slice.sort_by(workflows[:], proc(a, b: Workflow) -> bool {return a.id < b.id})
+	info.workflows = workflows[:]
+	return info, ""
+}
+
+@(private)
+admit_directory :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
+	validated, refused := w.services.validate(w.services.ctx, path)
+	if refused != "" {return c, refused}
+	info, problem := read_tree(path)
+	if problem != "" {return c, problem}
+	c.info = info
+	if c.name != validated.name || c.version != validated.version {return c, "package changed while reading"}
+	c.digest, c.tree = validated.digest, path
+	c.source_kind, c.reference = kind, reference
+	return c, ""
+}
+
+@(private)
+new_stage :: proc(w: ^Work) -> (string, bool) {
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = "/tmp"}
+	buf: [posix.PATH_MAX]u8
+	if posix.realpath(cstr(temporary), raw_data(buf[:])) == nil {return "", false}
+	pattern := join(strings.clone(string(cstring(raw_data(buf[:])))), "noko-package.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if posix.mkdtemp(raw_data(buffer)) == nil {return "", false}
+	stage := string(buffer[:len(pattern)])
+	append(&w.stages, stage)
+	return stage, true
+}
+
+@(private)
+Archive_File :: struct {
+	fd: i32,
+}
+
+@(private)
+archive_read :: proc(data: rawptr, offset: u64, into: []u8) -> bool {
+	file := (^Archive_File)(data)
+	done := 0
+	for done < len(into) {
+		rest := len(into) - done
+		n := posix.pread(posix.FD(file.fd), raw_data(into[done:]), uint(rest), posix.off_t(offset + u64(done)))
+		if n <= 0 {return false}
+		done += int(n)
+	}
+	return true
+}
+
+@(private)
+archive_write :: proc(data: rawptr, chunk: []u8) -> bool {
+	return write_all((^Archive_File)(data).fd, chunk)
+}
+
+@(private)
+extract_entry :: proc(root: string, source: zip.Source, e: zip.Entry) -> bool {
+	full := join(root, e.name)
+	parent, leaf := parent_of(full)
+	if e.directory {parent = full}
+	dir, found := open_dir(parent, true)
+	if found != .Found {return false}
+	defer close_fd(dir)
+	if e.directory {return true}
+	mode: u16 = 0o700 if e.mode & 0o100 != 0 else 0o600
+	fd := i32(posix.openat(posix.FD(dir), cstr(leaf), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+	if fd < 0 {return false}
+	defer close_fd(fd)
+	output := Archive_File{fd}
+	return zip.extract(source, e, {&output, archive_write})
+}
+
+// Extract into private staging and admit the package root it holds.
+@(private)
+admit_archive :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
+	bad := "invalid package archive"
+	fd := i32(posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	if fd < 0 {return c, "cannot open package archive"}
+	defer close_fd(fd)
+	s: posix.stat_t
+	if posix.fstat(posix.FD(fd), &s) != .OK || !is_reg(meta_of(s)) {return c, "cannot open package archive"}
+	file := Archive_File{fd}
+	source := zip.Source{&file, archive_read, meta_of(s).size}
+	entries, parsed := zip.read_entries(source, ENTRY_LIMIT)
+	if !parsed {return c, bad}
+	stage, made := new_stage(w)
+	if !made {return c, "cannot create package staging"}
+	total: u64
+	for e in entries {
+		if !view.safe_inventory_path(e.name) || strings.count(e.name, "/") >= DEPTH_LIMIT {return c, "unsafe package archive path"}
+		if e.size > FILE_LIMIT || TOTAL_LIMIT - total < e.size {return c, "package is too large"}
+		total += e.size
+		if !extract_entry(stage, source, e) {return c, bad}
+	}
+	root := stage
+	if _, problem := read_manifest(stage); problem == "missing manifest" {
+		dir, found := open_dir(stage)
+		if found != .Found {return c, bad}
+		defer close_fd(dir)
+		names, listed := list_dir(dir)
+		if !listed {return c, bad}
+		wrappers := 0
+		for name in names {
+			if name == "__MACOSX" {continue}
+			m, state := stat_at(dir, name)
+			if state != .Found || !is_dir(m) {continue}
+			wrappers += 1
+			root = join(stage, name)
+		}
+		if wrappers != 1 {return c, "ambiguous package root"}
+	}
+	return admit_directory(w, root, kind, reference)
+}
+
+@(private)
+remote_source :: proc(typed: string) -> bool {
+	return strings.contains(typed, "://") || strings.has_prefix(typed, "git@")
+}
+
+@(private)
+path_kind :: proc(path: string) -> (Meta, Stat_Result) {
+	parent, leaf := parent_of(path)
+	dir, found := open_dir(parent)
+	if found != .Found {return {}, found}
+	defer close_fd(dir)
+	return stat_at(dir, leaf)
+}
+
+// A directory is a source package and a regular .nokopkg file an archive.
+@(private)
+admit_path :: proc(w: ^Work, path: string) -> (c: Candidate, err: string) {
+	m, found := path_kind(path)
+	if found == .Found && is_dir(m) {return admit_directory(w, path, KIND_SOURCE, path)}
+	if found == .Found && is_reg(m) && strings.has_suffix(path, ARCHIVE_SUFFIX) {return admit_archive(w, path, KIND_ARCHIVE, path)}
+	return c, strings.concatenate({"package path not found: ", path})
+}
+
+@(private)
+Registry_Root :: struct {
+	id, path: string,
+}
+
+// Configured registry rows of one scope. A missing file means no rows.
+@(private)
+registry_rows :: proc(config_root: string) -> ([]reg.Row, string) {
+	for directory in ([]string{".noko/workflow-packages", ".riela/workflow-packages"}) {
+		data, result := read_path(join(join(config_root, directory), "registries.json"))
+		if result == .Absent {continue}
+		if result != .Found {return nil, "unreadable registry config"}
+		root, ok := parse_document(data)
+		list, is_list := root["registries"].(json.Array)
+		if !ok || !is_list {return nil, "invalid registry config"}
+		rows := make([dynamic]reg.Row)
+		for item in list {
+			o, is_object := item.(json.Object)
+			if !is_object {return nil, "invalid registry config"}
+			row := reg.Row{id = text_member(o, "id"), url = text_member(o, "url"), branch = text_member(o, "defaultBranch")}
+			if row.branch == "" {row.branch = reg.DEFAULT_BRANCH}
+			row.local = text_member(o, "localPath")
+			row.has_local = row.local != ""
+			append(&rows, row)
+		}
+		if problem := reg.problem(rows[:]); problem != "" {return nil, problem}
+		return rows[:], ""
+	}
+	return nil, ""
+}
+
+@(private)
+registry_roots :: proc(w: ^Work, o: Options, config_root: string) -> ([]Registry_Root, string) {
+	roots := make([dynamic]Registry_Root)
+	if o.local_path != "" {
+		append(&roots, Registry_Root{o.registry, lexical(w.env.cwd, o.local_path)})
+		return roots[:], ""
+	}
+	all, problem := registry_rows(config_root)
+	if problem != "" {return nil, problem}
+	rows := reg.filter(all, o.registry, o.registry != "", o.registry_url, o.registry_url != "")
+	if len(rows) == 0 && (o.registry != "" || o.registry_url != "") {
+		return nil, "package registry not found offline"
+	}
+	for row in rows {
+		if row.has_local {append(&roots, Registry_Root{row.id, lexical(config_root, row.local)})}
+		append(&roots, Registry_Root{row.id, strings.concatenate({config_root, "-packages"})})
+		if w.env.home != "" {
+			append(&roots, Registry_Root{row.id, lexical(w.env.home, join(".noko/registries", row.id))})
+		}
+	}
+	return roots[:], ""
+}
+
+// The first local index record with this name. found is false when none has it.
+@(private)
+discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidate, found: bool, err: string) {
+	for root in roots {
+		data, result := read_path(join(root.path, "registry-index.json"))
+		if result == .Absent {continue}
+		if result != .Found {return c, false, "unsupported registry root"}
+		index, ok := parse_document(data)
+		list, is_list := index["packages"].(json.Array)
+		if !ok || !is_list {return c, false, "invalid registry index"}
+		for item in list {
+			record, is_object := item.(json.Object)
+			if !is_object {return c, false, "invalid registry index record"}
+			if text_member(record, "name") != name {continue}
+			directory := text_member(record, "directory")
+			if !view.safe_relative(directory, true) {return c, false, "invalid registry index record"}
+			path := root.path if directory == "." else join(root.path, directory)
+			admitted, refused := admit_directory(w, path, KIND_REGISTRY, path)
+			if refused != "" {return c, false, refused}
+			if admitted.name != name {return c, false, "registry record does not match its package"}
+			admitted.registry = root.id
+			return admitted, true, ""
+		}
+	}
+	return c, false, ""
+}

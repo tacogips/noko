@@ -66,7 +66,8 @@ parse_window_flag :: proc(verb: string, tail: []string) -> (req: Request, kind: 
 	n := copy(buf[:WINDOW_FLAG_AT], tail[:WINDOW_FLAG_AT])
 	n += copy(buf[n:], tail[WINDOW_FLAG_AT + 1:])
 	parsed, parsed_kind := parse_request(verb, buf[:n])
-	if parsed_kind != .Ok || parsed.profile_mode || len(parsed.allow_model) != 0 || parsed.progress.enabled {
+	if parsed_kind != .Ok || parsed.profile_mode || len(parsed.allow_model) != 0 || parsed.progress.enabled ||
+	   parsed.pause_uncertain || parsed.prompt != {} {
 		return {}, .Usage, true
 	}
 	parsed.durable_window = true
@@ -79,7 +80,7 @@ window_request_valid :: proc(req: Request) -> bool {
 		return true
 	}
 	return (req.op == .Run || req.op == .Resume) && !req.profile_mode && len(req.allow_model) == 0 &&
-	       !req.progress.enabled
+	       !req.progress.enabled && !req.pause_uncertain && req.prompt == {}
 }
 
 // Wrong mode is refused before any mutation. Status and cancel serve both
@@ -89,7 +90,7 @@ window_mode_agrees :: proc(req: Request, mode: Binding_Mode) -> bool {
 	switch req.op {
 	case .Status, .Cancel: return !req.durable_window
 	case .Resume: return req.durable_window == (mode == .Window)
-	case .Continue: return !req.durable_window && mode == .Legacy
+	case .Continue, .Reconcile: return !req.durable_window && mode == .Legacy
 	case .Run, .Model_Inspect, .Model_Set: return false
 	}
 	return false

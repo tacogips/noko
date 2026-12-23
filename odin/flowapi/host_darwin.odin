@@ -275,6 +275,12 @@ Input_Status :: enum u8 {
 // fstatfs. The descriptor is closed exactly once, by defer.
 @(private)
 read_input :: proc(path: string, a: mem.Allocator) -> (buf: []u8, n: int, st: Input_Status) {
+	return read_bounded(path, fg.MAX_INPUT_BYTES, a)
+}
+
+// read_input with an explicit byte bound. The buffer holds limit + 1 bytes.
+@(private)
+read_bounded :: proc(path: string, limit: int, a: mem.Allocator) -> (buf: []u8, n: int, st: Input_Status) {
 	if len(path) == 0 || len(path) > fg.MAX_PATH_BYTES { return nil, 0, .Io }
 	pbuf: [fg.MAX_PATH_BYTES + 1]u8
 	copy(pbuf[:], path)
@@ -302,7 +308,7 @@ read_input :: proc(path: string, a: mem.Allocator) -> (buf: []u8, n: int, st: In
 	}
 	if u32(fs[8] & 0xFFFFFFFF) & MNT_LOCAL == 0 { return nil, 0, .Io }
 
-	b, err := make([]u8, fg.MAX_INPUT_BYTES + 1, a)
+	b, err := make([]u8, limit + 1, a)
 	if err != nil { return nil, 0, .Out_Of_Memory }
 	total := 0
 	for total < len(b) {
@@ -317,7 +323,7 @@ read_input :: proc(path: string, a: mem.Allocator) -> (buf: []u8, n: int, st: In
 		delete(b, a)
 		return nil, 0, .Io
 	}
-	if total > fg.MAX_INPUT_BYTES {
+	if total > limit {
 		mem.zero_explicit(raw_data(b), len(b))
 		delete(b, a)
 		return nil, 0, .Limit

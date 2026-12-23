@@ -85,7 +85,8 @@ Operation :: enum u8 {
 	Document_Detect,
 	Document_Convert,
 	// Pinned ordinals: Document_Detect 68, Document_Convert 69, Serve_Runtime 70,
-	// Serve_Work 71. New entries are only ever appended.
+	// Serve_Work 71, Ai_Quota 72, Session_Result 73,
+	// Session_Events 74, Session_Diff 75, Workflow_Reconcile 148. New entries are only ever appended.
 	Serve_Runtime,
 	Serve_Work,
 	// Appended last so the earlier IDs keep their positions (Ai_Quota 72).
@@ -156,6 +157,46 @@ Operation :: enum u8 {
 	Worker_Resume,
 	Worker_Cancel,
 	Worker_Inspect,
+	// Local object storage verbs, appended last in the order of the storagecli
+	// verb table: Storage_Put 119 through Storage_Delete 123.
+	Storage_Put,
+	Storage_Get,
+	Storage_Head,
+	Storage_List,
+	Storage_Delete,
+	// Operator reconciliation of one uncertain bound event, appended: ordinal 124.
+	Events_Reconcile,
+	// Verified local hook intake, appended: ordinal 125.
+	Hook_Intake,
+	// Explicit persistent search index, appended: ordinals 126 to 129.
+	// Plain `noko search` stays disposable. Only rebuild and sync write.
+	Search_Index_Rebuild,
+	Search_Index_Sync,
+	Search_Index_Status,
+	Search_Index_Query,
+	// Local routine registry, appended last: ordinals 130 to 138.
+	Routine_Create,
+	Routine_Inspect,
+	Routine_List,
+	Routine_Disable,
+	Routine_Set_Status,
+	Routine_Set_Overlap_Policy,
+	Routine_Complete,
+	Routine_Delete,
+	Serve_Routine,
+	// Typed local work deliverables, appended after routine serving: ordinals 139 to 141.
+	Work_Deliverable_Record,
+	Work_Deliverable_List,
+	Work_Deliverable_Verify,
+	// Work hierarchy and prerequisite actions, appended after deliverables: ordinals 142 to 147.
+	Work_Tree,
+	Work_Dependencies,
+	Work_Unlink,
+	Work_Depend,
+	Work_Undepend,
+	Work_Unblock,
+	// Manual reconcile of one uncertain dispatch, appended last: ordinal 148.
+	Workflow_Reconcile,
 }
 
 Group :: enum u8 {
@@ -192,6 +233,10 @@ Group :: enum u8 {
 	Managed,
 	Delegation,
 	Worker,
+	Storage,
+	Hook,
+	Search_Index,
+	Routine,
 }
 
 Effect :: enum u8 {
@@ -216,6 +261,8 @@ Grant :: enum u8 {
 	Read_Directory,
 	Loopback_Write,
 	Loopback_Store_Launch,
+	// A read of one private directory that still needs a grant frame on an inherited descriptor.
+	Store_Read,
 }
 
 Result :: enum u8 {
@@ -269,14 +316,14 @@ GROUP_TITLES := [Group]string {
 	.History = "confirmed session history (read-only event pages from a private store; no launch, no write)",
 	.Compare  = "local session comparison (two saved runs, read-only, one shared store lock; no launch, no write)",
 	.Git_Final = "local Git finalization (one explicit request, one private local repository, one fixed branch update)",
-	.Memory   = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)",
+	.Memory   = "versioned durable memory (one private store directory; offline, no provider, only an explicit gc --apply deletes unreachable blobs)",
 	.Family = "local child reservations (one parent call of one child under one private journal; no agent, no provider)",
 	.Handover = "local task handover (signed by caller-held keys; the CLI never sees a private key)",
 	.Events  = "local event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state)",
 	.Derive  = "derived reruns (one settled run in a private store becomes a new linked run; the source is never changed)",
 	.Lineage  = "derived run lineage (read-only report of a saved derived run; no launch, no write)",
 	.Topic    = "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)",
-	.Generation = "generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)",
+	.Generation ="generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)",
 	.Serve_Compare = "local session comparison host (one loopback GraphQL read of two saved runs; no launch, no write)",
 	.Serve_Read = "local session read hosts (one loopback GraphQL event page or model read of one saved run; no launch, no write)",
 	.Serve_Control = "local workflow control hosts (one loopback GraphQL mutation of one saved run; each verb needs its own consent)",
@@ -284,7 +331,19 @@ GROUP_TITLES := [Group]string {
 	.Managed = "managed loopback grants (expiring, revocable; local only)",
 	.Delegation = "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)",
 	.Worker   = "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)",
+	.Storage  = "local object storage (one private directory and one grant descriptor per process; no server, no credentials, live S3 stays off)",
+	.Hook     = "verified local hook intake (one request on literal loopback into one private event ledger; no outbound call, no delivery, no schedule)",
+	.Search_Index = "local persistent search index (one explicit private index directory; derived, rebuildable, no network, no provider)",
+	.Routine  = "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)",
 }
+
+// Shared fields of the storage entries. The argv text equals the storagecli help lines.
+@(private)
+STORAGE_ARGV :: "--dir-fd N --grant-fd N --attempt N --owner N --generation N --bucket B"
+@(private)
+STORAGE_AUTH :: "private DIR on --dir-fd and one grant frame on --grant-fd, both inherited descriptors 3 to 255; the grant binds directory, owner, generation, bucket, prefix, verbs, byte ceiling and deadline; end of stream or expiry revokes"
+@(private)
+STORAGE_LOCAL :: "; one local operation per process, live S3 stays off"
 
 // Shared catalog fields. CAT is defined once in the index key.
 @(private)
@@ -302,7 +361,10 @@ WORK_EDIT_OFFLINE :: "noko work list --store DIR --topic TOPIC; noko work ACTION
 
 // Shared text of the durable run and resume entries, extended by window.odin.
 @(private)
-RUN_DURABLE_SYNTAX :: "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE"
+RUN_DURABLE_SYNTAX :: "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] (FILE | --catalog-snapshot AUTHORITY/ID/SEQ" + CATALOG_INPUT_SYNTAX + ")"
+// Inputs resupplied to a catalog start or a catalog resume.
+@(private)
+CATALOG_INPUT_SYNTAX :: " [--param K=V ...] [--allow-dependency ID ...]"
 @(private)
 RUN_DURABLE_CONDITION :: "private ROOT; GRANT (one distinct --allow-model needs an explicit base) or PGRANT, never both; the grant seals what later steps may use"
 @(private)
@@ -838,12 +900,12 @@ TABLE := #partial [Operation]Entry {
 		offline = "itself", limit = "run id ID is a positive decimal", result = .Json,
 	},
 	.Memory = {
-		op = .Memory, id = "noko.memory", group = .Memory, label = "read and write scoped versioned values with history and diff",
-		syntax = "noko memory (get | put | update | delete | history | diff) --store DIR --scope S --key K [options]",
+		op = .Memory, id = "noko.memory", group = .Memory, label = "read and write scoped versioned values with history, diff, snapshots and explicit retention",
+		syntax = "noko memory (get | put | update | delete | history | diff | restore | snapshot (capture | list | inspect) | snapshot | snapshot-get | pin | unpin | stage | release | rebuild | query | gc) --store DIR [options]",
 		example = `printf alpha | noko memory put --store "$DIR" --scope a --key k --expected 0 --delivery d1`,
-		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "put and update read one value from stdin then append once to DIR; get, history and diff only read", grant = .Store_Write,
-		condition = "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays",
-		offline = `noko memory history --store "$DIR" --scope a --key k; noko memory --help`, limit = "values up to 65536 bytes, history limit 1..100 default 32, nothing is deleted", result = .Report,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "put, update and stage read one value from stdin then write once to DIR; get, history, diff, snapshot-get, query and gc --dry-run only read; snapshot list and inspect write only pin lifetime observations; gc --apply deletes only unreachable blobs", grant = .Store_Write,
+		condition = "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays; snapshot capture and restore need the exact scope epoch from snapshot list and append only; gc --apply needs the token of an exact dry run",
+		offline = `noko memory history --store "$DIR" --scope a --key k; noko memory snapshot list --store "$DIR" --scope a; noko memory --help`, limit = "values up to 65536 bytes, history and query limit 1..100, snapshots 1024 keys and 64 active per scope, gc scans at most limit blobs, revisions and snapshots are never deleted", result = .Report,
 	},
 	.Workflow_Run_Child = {
 		op = .Workflow_Run_Child, id = "noko.workflow.run-child", group = .Family, label = "run a parent workflow whose second step calls one child workflow",
@@ -886,7 +948,7 @@ TABLE := #partial [Operation]Entry {
 		syntax = "noko events init --store ROOT --instance ID", example = `noko events init --store "$ROOT" --instance local`,
 		effect = {.Writes_Store}, effect_in = "creates the ledger, inbox and sink inside the empty private ROOT; never recreates or repairs",
 		grant = .Store_Write, condition = "absolute private ROOT (0700) that is empty; the instance ID is bound for good",
-		offline = "itself; noko events init --help", limit = "ID is 1 to 64 ASCII letters, digits, dot, underscore or hyphen", result = .Json,
+		offline = "itself; noko events init --help", limit = "ID is 1 to 64 ASCII letters, digits, dot, underscore or hyphen; repeat --bind SOURCE=SINK,POLICY up to 16 times to create a bound ledger (SINK local-sink-1 or local-sink-2, POLICY skip or queue)", result = .Json,
 	},
 	.Events_Receive = {
 		op = .Events_Receive, id = "noko.events.receive", group = .Events, label = "receive one event envelope from the private inbox",
@@ -910,7 +972,7 @@ TABLE := #partial [Operation]Entry {
 		example = `noko events deliver --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN"`,
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "issues the event, then publishes one framed file to ROOT/sink; an unconfirmed attempt is never repeated",
 		grant = .Store_Write, condition = "private ROOT; the exact cursor and the token returned by receive; run completion is not an input",
-		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "one event per request; an issued or uncertain event is never published again", result = .Json,
+		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "one event per request; an issued or uncertain event is never published again; a bound ledger needs --sink SINK --revision R after --token", result = .Json,
 	},
 	.Events_Ack = {
 		op = .Events_Ack, id = "noko.events.ack", group = .Events, label = "acknowledge one published event from verified sink evidence",
@@ -918,7 +980,7 @@ TABLE := #partial [Operation]Entry {
 		example = `noko events ack --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN"`,
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "reopens the sink file, compares the whole frame, then records one receipt and advances the cursor",
 		grant = .Store_Write, condition = "private ROOT; the exact cursor and token; missing or altered sink evidence blocks the cursor",
-		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "exact retries return the same receipt", result = .Json,
+		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "exact retries return the same receipt; a bound ledger needs --sink SINK --revision R after --token", result = .Json,
 	},
 	.Workflow_Rerun = {
 		op = .Workflow_Rerun, id = "noko.workflow.rerun", group = .Derive, label = "derive a new run from a settled run at one step",
@@ -937,7 +999,7 @@ TABLE := #partial [Operation]Entry {
 	},
 	.Topic = {
 		op = .Topic, id = "noko.topic", group = .Topic, label = "control topic policy and read scoped activity of the one MainBot",
-		syntax = "noko topic (list | show | create | rename | reorder | pin | unpin | pause | snooze | resume | settle | archive | activity) --store DIR --bot B [options]",
+		syntax = "noko topic (list | show | create | rename | reorder | pin | unpin | pause | snooze | resume | settle | archive | set-policy | activity) --store DIR --bot B [options]",
 		example = `noko topic pause --store "$DIR" --bot 42 --topic topic:alpha --profile local --target local --operation noko.topic.pause --write --expected 1`,
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "each write edits topics.img in DIR once under the store lock; list, show and activity only read; never launches", grant = .Store_Write,
 		condition = "private DIR with mode 0700; explicit BOT and TOPIC; a write needs --profile local --target local --operation noko.topic.ACTION --write --expected R",
@@ -1090,6 +1152,177 @@ TABLE := #partial [Operation]Entry {
 		grant = .None, condition = "absolute private ROOT of an earlier batch",
 		offline = "itself; noko worker --help", limit = "at most 16 items; raw inputs and private paths are never shown", result = .Json,
 	},
+	.Storage_Put = {
+		op = .Storage_Put, id = "noko.storage.put", group = .Storage, label = "store one bounded object from stdin",
+		syntax = "noko storage put " + STORAGE_ARGV + " --key K < BODY",
+		example = `noko storage put --dir-fd 3 --grant-fd 4 --attempt 1 --owner 7 --generation 1 --bucket demo --key a/x < "$BODY"`,
+		effect = {.Reads_Local, .Reads_Store, .Writes_Store}, effect_in = "reads one body from stdin, writes one object in DIR through the sibling worker, prints its size and etag" + STORAGE_LOCAL,
+		grant = .Store_Write, condition = STORAGE_AUTH + "; the write effect on KEY inside the grant prefix",
+		offline = "itself; noko storage put --help", limit = "body up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components", result = .Line,
+	},
+	.Storage_Get = {
+		op = .Storage_Get, id = "noko.storage.get", group = .Storage, label = "write one object's exact bytes to stdout",
+		syntax = "noko storage get " + STORAGE_ARGV + " --key K",
+		example = `noko storage get --dir-fd 3 --grant-fd 4 --attempt 2 --owner 7 --generation 1 --bucket demo --key a/x > "$OUT"`,
+		effect = {.Reads_Store}, effect_in = "reads one object in DIR through the sibling worker and writes only its bytes to stdout, nothing on failure" + STORAGE_LOCAL,
+		grant = .Store_Read, condition = STORAGE_AUTH + "; the read effect on KEY inside the grant prefix",
+		offline = "itself; noko storage get --help", limit = "object up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components", result = .Stream,
+	},
+	.Storage_Head = {
+		op = .Storage_Head, id = "noko.storage.head", group = .Storage, label = "read one object's size and etag",
+		syntax = "noko storage head " + STORAGE_ARGV + " --key K",
+		example = `noko storage head --dir-fd 3 --grant-fd 4 --attempt 3 --owner 7 --generation 1 --bucket demo --key a/x`,
+		effect = {.Reads_Store}, effect_in = "reads the metadata of one object in DIR through the sibling worker, prints its size and etag" + STORAGE_LOCAL,
+		grant = .Store_Read, condition = STORAGE_AUTH + "; the metadata effect on KEY inside the grant prefix",
+		offline = "itself; noko storage head --help", limit = "key up to 1024 bytes and 64 components", result = .Line,
+	},
+	.Storage_List = {
+		op = .Storage_List, id = "noko.storage.list", group = .Storage, label = "list one ordered page of objects under a prefix",
+		syntax = "noko storage list " + STORAGE_ARGV + " --prefix P [--limit N] [--cursor C]",
+		example = `noko storage list --dir-fd 3 --grant-fd 4 --attempt 4 --owner 7 --generation 1 --bucket demo --prefix a/ --limit 10`,
+		example2 = `noko storage list --dir-fd 3 --grant-fd 4 --attempt 5 --owner 7 --generation 1 --bucket demo --prefix a/ --limit 10 --cursor "$CURSOR"`,
+		effect = {.Reads_Store}, effect_in = "reads one page of object rows in DIR through the sibling worker, prints key, size and etag and at most one next cursor" + STORAGE_LOCAL,
+		grant = .Store_Read, condition = STORAGE_AUTH + "; the enumerate effect on a P of one slash-terminated prefix inside the grant prefix; the cursor binds grant, prefix and limit",
+		offline = "itself; noko storage list --help", limit = "limit 1 to 100, default 100; tree up to 4096 entries and 64 MiB", result = .Report,
+	},
+	.Storage_Delete = {
+		op = .Storage_Delete, id = "noko.storage.delete", group = .Storage, label = "remove one object, absent is success",
+		syntax = "noko storage delete " + STORAGE_ARGV + " --key K",
+		example = `noko storage delete --dir-fd 3 --grant-fd 4 --attempt 6 --owner 7 --generation 1 --bucket demo --key a/x`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "removes one object in DIR through the sibling worker, prints ok" + STORAGE_LOCAL,
+		grant = .Store_Write, condition = STORAGE_AUTH + "; the remove effect on KEY inside the grant prefix",
+		offline = "itself; noko storage delete --help", limit = "key up to 1024 bytes and 64 components; an unknown outcome is never retried", result = .Line,
+	},
+	.Events_Reconcile = {
+		op = .Events_Reconcile, id = "noko.events.reconcile", group = .Events, label = "retry or quarantine one uncertain event of a bound ledger",
+		syntax = "noko events reconcile --store ROOT --instance ID --source ID --event ID --cursor N --token TOKEN --sink SINK --revision R --action retry|quarantine",
+		example = `noko events reconcile --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN" --sink local-sink-1 --revision 3 --action retry`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "inspects the pinned sink without repair, then records one decision; sends, confirms and advances nothing",
+		grant = .Store_Write, condition = "bound ledger in a private ROOT owned by the caller; the exact cursor, token, sink and current revision of the uncertain head",
+		offline = "noko events replay --store \"$ROOT\" --instance local --source feed --event e1", limit = "one event per request; retry needs verified absence and no possible effect, quarantine seals a dead letter; an exact repeat returns the stored decision", result = .Json,
+	},
+	.Hook_Intake = {
+		op = .Hook_Intake, id = "noko.hook.intake", group = .Hook, label = "admit one signed local hook request into the event ledger",
+		syntax = "noko hook intake --once --store ROOT --instance ID --source ID --scope ID --address 127.0.0.1 --port N --body-limit N --skew S --deadline-ms MS --key-quota N --outcome-quota N",
+		example = `noko hook intake --once --store "$ROOT" --instance local --source feed --scope hooks --address 127.0.0.1 --port 0 --body-limit 32768 --skew 300 --deadline-ms 10000 --key-quota 1024 --outcome-quota 1024 < "$REGISTRATION"`,
+		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only and serves exactly one request; a verified record becomes one pending event or dead letter in ROOT; never delivers, acknowledges or moves the cursor",
+		grant = .Loopback, condition = "initialized private ROOT; one synthetic registration on stdin that agrees with INSTANCE, SOURCE and SCOPE; the key is never an argument",
+		offline = `noko events replay --store "$ROOT" --instance local --source feed --event E; noko hook intake --help`,
+		limit = "header at most 8192 bytes, body at most 32768; skew 0 to 300 seconds; whole exchange at most 10 seconds; one reply with an empty body", result = .Json,
+	},
+	.Search_Index_Rebuild = {
+		op = .Search_Index_Rebuild, id = "noko.search-index.rebuild", group = .Search_Index, label = "build a new persistent search index generation from the committed stores",
+		syntax = "noko search-index rebuild --index DIR [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--output text|json]",
+		example = `noko search-index rebuild --index "$INDEX" --board "$BOARD" --board-topic ops`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads the named stores under shared locks, writes a new generation and the head inside INDEX only; the stores are never written", grant = .Store_Write,
+		condition = "private INDEX directory distinct from every store directory; one binding per source",
+		offline = "itself; noko search-index --help", limit = "derived and rebuildable; no network", result = .Report,
+	},
+	.Search_Index_Sync = {
+		op = .Search_Index_Sync, id = "noko.search-index.sync", group = .Search_Index, label = "advance the published index by the exact difference since its watermark",
+		syntax = "noko search-index sync --index DIR [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--output text|json]",
+		example = `noko search-index sync --index "$INDEX" --board "$BOARD" --board-topic ops`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads the named stores under shared locks, copies and updates the published generation into a new one inside INDEX; an identical sync writes nothing", grant = .Store_Write,
+		condition = "private INDEX with a valid matching generation; refuses regression, a changed image or another binding",
+		offline = "itself; noko search-index --help", limit = "derived and rebuildable; no network", result = .Report,
+	},
+	.Search_Index_Status = {
+		op = .Search_Index_Status, id = "noko.search-index.status", group = .Search_Index, label = "report the index watermark and its freshness against the stores",
+		syntax = "noko search-index status --index DIR [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--output text|json]",
+		example = `noko search-index status --index "$INDEX" --board "$BOARD" --board-topic ops --output json`,
+		effect = {.Reads_Store}, effect_in = "reads the index and the named stores under shared locks; numbers only, no document data, nothing is written", grant = .None,
+		condition = "private INDEX with a valid generation and current authority",
+		offline = "itself; noko search-index --help", limit = "derived and rebuildable; no network", result = .Report,
+	},
+	.Search_Index_Query = {
+		op = .Search_Index_Query, id = "noko.search-index.query", group = .Search_Index, label = "search through the persistent index when it matches the stores",
+		syntax = "noko search-index query --index DIR [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--scope all|tasks|comments|notes] [--topic NAME | --topicless] [--mode literal|word] [--limit N] [--output text|json] [--] QUERY...",
+		example = `noko search-index query --index "$INDEX" --board "$BOARD" --board-topic ops --scope tasks quartzneedle`,
+		effect = {.Reads_Store}, effect_in = "reads the index and the named stores under shared locks; writes nothing and never syncs or falls back to disposable search", grant = .None,
+		condition = "private INDEX whose generation matches the requested sources and the current grant",
+		offline = "itself; noko search-index --help", limit = "query 1..4096 bytes, limit 1..50, local lexical coverage only", result = .Report,
+	},
+	.Routine_Create = {
+		op = .Routine_Create, id = "noko.routine.create", group = .Routine, label = "record a routine for an approved workflow",
+		syntax = "noko routine create --routine-store ROOT --name N --task T --workflow ID --catalog-token SNAP --request-id R --every Nm",
+		example = `noko routine create --routine-store "$ROOT" --name parity --task "synthetic task" --workflow example --catalog-token "$HEAD" --request-id "$KEY" --every 30m`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "reads the catalog, records one routine", grant = .Store_Write, condition = "private ROOT; CAT; SNAP the live head of ID",
+		offline = "noko routine --help", limit = "N divides 60", result = .Json,
+	},
+	.Routine_Inspect = {
+		op = .Routine_Inspect, id = "noko.routine.inspect", group = .Routine, label = "read one routine and optionally simulate eligibility",
+		syntax = "noko routine inspect ID --routine-store ROOT [--active A --queued Q]",
+		example = `noko routine inspect "$ID" --routine-store "$ROOT"`,
+		effect = {.Reads_Store}, effect_in = "reads the registry, never writes", grant = .None, condition = "private ROOT",
+		offline = "noko routine --help", limit = "one record", result = .Json,
+	},
+	.Routine_List = {
+		op = .Routine_List, id = "noko.routine.list", group = .Routine, label = "list live routines in ID order",
+		syntax = "noko routine list --routine-store ROOT [--status S] [--workflow ID] [--limit N]",
+		example = `noko routine list --routine-store "$ROOT" --status active`,
+		effect = {.Reads_Store}, effect_in = "reads one snapshot", grant = .None, condition = "private ROOT",
+		offline = "noko routine --help", limit = "N is 1 to 1000", result = .Json,
+	},
+	.Routine_Disable = {
+		op = .Routine_Disable, id = "noko.routine.disable", group = .Routine, label = "disable an active routine",
+		syntax = "noko routine disable ID --routine-store ROOT --request-id R --expected-revision V",
+		example = `noko routine disable "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 1`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "one atomic edit and receipt", grant = .Store_Write, condition = "private ROOT; current revision V",
+		offline = "noko routine --help", limit = "active only", result = .Json,
+	},
+	.Routine_Set_Status = {
+		op = .Routine_Set_Status, id = "noko.routine.set-status", group = .Routine, label = "switch between active and disabled",
+		syntax = "noko routine set-status ID active|disabled --routine-store ROOT --request-id R --expected-revision V",
+		example = `noko routine set-status "$ID" active --routine-store "$ROOT" --request-id "$KEY" --expected-revision 2`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "one atomic edit and receipt", grant = .Store_Write, condition = "private ROOT; CAT to reactivate",
+		offline = "noko routine --help", limit = "completed is terminal", result = .Json,
+	},
+	.Routine_Set_Overlap_Policy = {
+		op = .Routine_Set_Overlap_Policy, id = "noko.routine.set-overlap-policy", group = .Routine, label = "replace or clear the overlap override",
+		syntax = "noko routine set-overlap-policy ID --routine-store ROOT --request-id R --expected-revision V (--policy P | --clear)",
+		example = `noko routine set-overlap-policy "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 3 --policy queue`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "one atomic edit and receipt", grant = .Store_Write, condition = "private ROOT; current revision V",
+		offline = "noko routine --help", limit = "caps only with queue or concurrent", result = .Json,
+	},
+	.Routine_Complete = {
+		op = .Routine_Complete, id = "noko.routine.complete", group = .Routine, label = "complete a routine for good",
+		syntax = "noko routine complete ID --routine-store ROOT --request-id R --expected-revision V [--note T]",
+		example = `noko routine complete "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 4`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "freezes note and completion time", grant = .Store_Write, condition = "private ROOT; current revision V",
+		offline = "noko routine --help", limit = "terminal until delete", result = .Json,
+	},
+	.Routine_Delete = {
+		op = .Routine_Delete, id = "noko.routine.delete", group = .Routine, label = "tombstone a routine",
+		syntax = "noko routine delete ID --routine-store ROOT --request-id R --expected-revision V",
+		example = `noko routine delete "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 5`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "hides the record; its ID is never reused", grant = .Store_Write, condition = "private ROOT; current revision V",
+		offline = "noko routine --help", limit = "permanent", result = .Json,
+	},
+	.Serve_Routine = {
+		op = .Serve_Routine, id = "noko.routine.serve", group = .Routine, label = "serve one registry request over loopback GraphQL",
+		syntax = "noko routine serve --routine-store ROOT --once (--read | --mutate ACTION GRANTS)",
+		example = `noko routine serve --routine-store "$ROOT" --once --read < "$TOKEN"`,
+		effect = {.Reads_Store, .Writes_Store, .Listens}, effect_in = "binds 127.0.0.1 only; --read never writes", grant = .Loopback,
+		condition = "private ROOT; 64-hex token on stdin, bearer on the request; one granted action",
+		offline = "noko routine serve --help", limit = "one request, 60 seconds, 64 KiB response", result = .Stream,
+	},
+	.Work_Deliverable_Record = ENTRY_WORK_DELIVERABLE_RECORD,
+	.Work_Deliverable_List = ENTRY_WORK_DELIVERABLE_LIST,
+	.Work_Deliverable_Verify = ENTRY_WORK_DELIVERABLE_VERIFY,
+	.Work_Tree = ENTRY_WORK_TREE,
+	.Work_Dependencies = ENTRY_WORK_DEPENDENCIES,
+	.Work_Unlink = ENTRY_WORK_UNLINK,
+	.Work_Depend = ENTRY_WORK_DEPEND,
+	.Work_Undepend = ENTRY_WORK_UNDEPEND,
+	.Work_Unblock = ENTRY_WORK_UNBLOCK,
+	.Workflow_Reconcile = {
+		op = .Workflow_Reconcile, id = "noko.workflow.reconcile", group = .Durable, label = "fail a paused run whose one open dispatch cannot be confirmed",
+		syntax = "noko workflow reconcile --store ROOT --run-id N --revision REV --digest HEAD --operation OP --dispatch-revision D --dispatch-digest HASH --confirm-failure [GRANT | PGRANT]",
+		example = `noko workflow reconcile --store "$ROOT" --run-id 7 --revision "$REV" --digest "$HEAD" --operation "$OP" --dispatch-revision "$D" --dispatch-digest "$HASH" --confirm-failure GRANT`,
+		effect = {.Reads_Store, .Writes_Store}, effect_in = "appends one failure decision to a run opened with --pause-uncertain; never retries, launches or attests the remote effect", grant = .Store_Write,
+		condition = "private ROOT; exactly one open dispatch; REV, HEAD, OP, D and HASH copied from status; the entire matching GRANT or PGRANT of the run",
+		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow reconcile --help`, limit = "run id N, REV and D are positive decimals; HEAD, OP and HASH are 64 lowercase hex digits", result = .Json,
+	},
 }
 
 // Number of shipped entries.
@@ -1108,7 +1341,18 @@ at :: proc "contextless" (index: int) -> (e: Entry, ok: bool) {
 	if op >= .Document_Detect && op <= .Document_Convert {
 		return project(op, index - int(Operation.Document_Detect))
 	}
-	return with_window(TABLE[op]), true
+	return with_catalog(with_window(TABLE[op])), true
+}
+
+// The catalog resume form follows the ordinary and window forms, so catalog
+// inputs never read as window options.
+@(private)
+with_catalog :: proc "contextless" (e: Entry) -> Entry {
+	r := e
+	if e.op == .Workflow_Resume {
+		r.syntax = RESUME_SYNTAX + WINDOW_RESUME_SYNTAX + " | " + RESUME_SYNTAX + CATALOG_INPUT_SYNTAX
+	}
+	return r
 }
 
 @(private)

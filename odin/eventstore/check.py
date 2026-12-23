@@ -116,9 +116,12 @@ probe = RUN / "probe"
 probe.mkdir()
 HEAD = f'package main\nimport es "{os.path.relpath(PKG, probe / "x")}"\n'
 (probe / "good").mkdir()
-(probe / "good" / "main.odin").write_text(HEAD +"main :: proc() {\n\t_ = es.receive\n\t_ = es.deliver\n\t_ = es.ack\n\t_ = es.replay\n\t_ = es.store_init\n}\n")
+(probe / "good" / "main.odin").write_text(HEAD +"main :: proc() {\n\t_ = es.receive\n\t_ = es.deliver\n\t_ = es.ack\n\t_ = es.replay\n\t_ = es.store_init\n\t_ = es.store_init_bound\n\t_ = es.deliver_bound\n\t_ = es.ack_bound\n\t_ = es.reconcile\n\t_ = es.parse_binding\n\t_ = es.parse_action\n}\n")
 run("probe-public", ["odin", "check", probe / "good", "-vet", "-no-entry-point"])
-for name in ("sql_open", "open_handle", "Handle", "derive_token", "cancel_flag", "fault", "publish", "ALLOWED_ENTRIES", "snapshot_build"):
+for name in ("sql_open", "open_handle", "Handle", "derive_token", "cancel_flag", "fault", "publish", "ALLOWED_ENTRIES", "snapshot_build",
+             "reconcile_bound", "issue_bound", "confirm_bound", "load_bound_row", "fill_bound", "receive_bound",
+             "bound_frame", "open_bound_sink", "init_schema_bound", "bound_request_ok", "sql_validate_bound",
+             "derive_store_id"):
     d = probe / f"bad_{name}"
     d.mkdir()
     (d / "main.odin").write_text(HEAD + f"main :: proc() {{\n\t_ = es.{name}\n}}\n")

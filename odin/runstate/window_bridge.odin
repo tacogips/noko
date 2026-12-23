@@ -251,8 +251,9 @@ window_reserve :: proc(s: ^Workspace, c: ^Window_Cache, shape: fr.Window_Shape, 
 
 @(private)
 window_check :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
-	// The operation bound also refuses the monitored-only Replace_Reserve (12),
-	// before any scratch or cache is touched.
+	// Windows admit tags 0 to 6 only. The operation bound and the wait refusal
+	// below reject waits, Reconcile, Loss, monitored replacement and prompt
+	// repair before any priority decision and before scratch or cache is touched.
 	if u8(c.op) > u8(Operation.Answer_False) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
@@ -472,7 +473,8 @@ window_propose :: proc(
 				if window_apply(&sc.cursor, t.run_id, Window_Event{op = .Dispatch, ticket = t, slot = slot}) != .Applied {return {}}
 			}
 		case .Progress: s.active[i].last_progress_ms = tick.now_ms
-		case .Park, .Answer_True, .Answer_False, .Replace_Reserve: return {} // refused by window_check
+		case .Park, .Answer_True, .Answer_False, .Replace_Reserve, .Reconcile, .Loss, .Prompt_Reject, .Prompt_Retry:
+			return {} // refused by window_check
 		case .Complete:
 			if !window_complete(s, sc, env, shape, &r, i, command.payload) {return {}}
 		case .Stop:

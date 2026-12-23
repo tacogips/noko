@@ -11,6 +11,8 @@ Owner :: struct {
  writer_fd, candidate_fd, config_lock_fd: i32,
  root: Verified_Root,
  identity: File_Identity,
+ // True once the store carries the activation column and marker.
+ activation: bool,
 }
 
 open :: proc(root: Verified_Root, mode: Open_Mode, a: mem.Allocator) -> (Owner, Error) {
@@ -52,11 +54,13 @@ open :: proc(root: Verified_Root, mode: Open_Mode, a: mem.Allocator) -> (Owner, 
  if de != .None { return result, de }
  id, valid := validate_identity(root.store_fd, candidate.fd, "catalog.sqlite", false)
  if !valid || id != candidate.identity { _ = sql_close(db); return result, .Corrupt }
+ layout, layout_error := layout_of(db)
+ if layout_error != .None { _ = sql_close(db); return result, layout_error }
  // Retain the trusted binding used to validate SQLite for later transactions.
  bound_root := root
  bound_root.authority = record.authority
  success = true
- return Owner{db = db, writer_fd = writer, candidate_fd = candidate.fd, config_lock_fd = config_lock, root = bound_root, identity = id}, .None
+ return Owner{db = db, writer_fd = writer, candidate_fd = candidate.fd, config_lock_fd = config_lock, root = bound_root, identity = id, activation = layout.marker}, .None
 }
 
 close :: proc(o: ^Owner) -> Error {

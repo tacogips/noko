@@ -432,8 +432,8 @@ def main():
                             copy_root / 'vendor' / 'raven' / 'quint-odin', symlinks=True)
             ledger_src = copy_root / 'odin' / 'agentusage' / 'ledger.odin'
             convert_src = copy_root / 'odin' / 'agentusage' / 'convert.odin'
-            render_src = copy_root / 'odin' / 'agentusage' / 'render.odin'
-            originals = {p: p.read_text() for p in (ledger_src, convert_src, render_src)}
+            provider_src = copy_root / 'odin' / 'agentusage' / 'provider.odin'
+            originals = {p: p.read_text() for p in (ledger_src, convert_src, provider_src)}
 
             def scratch_replay(label):
                 out_bin = work / (label + '-replay')
@@ -489,16 +489,18 @@ def main():
                         'worked_run', 6, 'finish', 'status', 'Duplicate', 'Applied')
 
             # Reversed render output: native test must name the failure.
-            anchor = '"claude" if row.key.provider == .Claude_Code else "codex"'
-            if anchor in originals[render_src]:
+            claude, codex = 'label = "claude"', 'label = "codex"'
+            labels = originals[provider_src]
+            if labels.count(claude) == 1 and labels.count(codex) == 1:
                 test_args = ['odin', 'test', str(copy_root / 'odin/agentusage'), '-vet', '-o:speed',
                              '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-define:ODIN_TEST_THREADS=1',
                              '-define:ODIN_TEST_NAMES=agentusage.render_exact_and_short_buffer']
                 pre = run('render-pristine-test', ['mise', 'exec', '--', *test_args])
-                render_src.write_text(originals[render_src].replace(
-                    anchor, '"codex" if row.key.provider == .Claude_Code else "claude"'))
+                provider_src.write_text(labels.replace(claude, 'label = "swap"')
+                                        .replace(codex, claude)
+                                        .replace('label = "swap"', codex))
                 bad = run('render-mutant-test', ['mise', 'exec', '--', *test_args])
-                render_src.write_text(originals[render_src])
+                provider_src.write_text(labels)
                 good = run('render-restored-test', ['mise', 'exec', '--', *test_args])
                 note(pre.returncode == 0 and 'successful' in pre.stdout and
                      bad.returncode != 0 and 'render_exact_and_short_buffer' in bad.stdout and

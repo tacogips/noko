@@ -247,12 +247,16 @@ def positive(binary, root, label):
         case = Case(root, profile, "usage")
         done = run(case, binary, root, prompt="usage", extra=["--usage"])
         check_success(f"{label} {profile} usage", case, done, "usage")
-        expect(re.search(rb"^noko: " + profile.encode() + rb" usage serial=1 input=7 output=3 ", done.stderr, re.M) is not None,
-               f"{label} {profile} usage line: {done.stderr[-300:]!r}")
+        counts = (b"cached=? total=42 reasoning=? window=?" if profile == "pi-rpc"
+                  else b"cached=? total=? reasoning=? window=100")
+        line = b"noko: " + profile.encode() + b" usage serial=1 input=7 output=3 " + counts + b" cost_usd=?"
+        expect(line in done.stderr.splitlines(), f"{label} {profile} usage line: {done.stderr[-300:]!r}")
         case = Case(root, profile, "ok")
         done = run(case, binary, root, prompt="nousage", extra=["--usage"])
         check_success(f"{label} {profile} usage unknown", case, done, "nousage")
-        expect(re.search(rb"^noko: " + profile.encode() + rb" usage serial=1 input=\? output=\? cached=\? total=\? ", done.stderr, re.M) is not None,
+        line = (b"noko: " + profile.encode() +
+                b" usage serial=1 input=? output=? cached=? total=? reasoning=? window=? cost_usd=?")
+        expect(line in done.stderr.splitlines(),
                f"{label} {profile} unknown usage kept distinct from zero: {done.stderr[-300:]!r}")
     # Both ACP wire versions, and models advertised by the two profiles that may omit them.
     for profile in ("cursor-acp", "kiro-acp", "opencode-acp", "muse-acp"):

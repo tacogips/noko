@@ -1,11 +1,14 @@
 #+build darwin
 package main
 
-// `noko events`: the offline R5 local event ledger. Exact leaves are init,
-// receive, replay, deliver and ack. Every flag is required exactly once and
-// takes one value. Help and syntax errors perform no I/O beyond output. There
-// is no schedule, background activity, network, environment or user path
-// lookup. The store is an explicit private absolute directory.
+// `noko events`: the offline local event ledger. Exact leaves are init,
+// receive, replay, deliver, ack and reconcile. Every flag is required exactly
+// once and takes one value. The only extras are init --bind, which repeats up
+// to the binding bound, and the pair --sink and --revision on deliver and ack,
+// which select the version 2 store. Plain forms keep the version 1 behavior.
+// Help and syntax errors perform no I/O beyond output. There is no schedule,
+// background activity, network, environment or user path lookup. The store is
+// an explicit private absolute directory.
 //
 // Exit 0 for success including exact retries, 2 for usage and 1 for refusal or
 // failure. Success and failure each write one JSON line to stdout. Failure
@@ -13,6 +16,8 @@ package main
 
 import "core:sys/posix"
 import es "../../eventstore"
+import eventsserve "../../eventsserve"
+import eventvalidationcli "../../eventvalidationcli"
 import operator "../../operator"
 import pdfcli "../../pdfcli"
 
@@ -25,12 +30,18 @@ Ev_Flag :: enum u8 {
 	Cursor,
 	File,
 	Token,
+	Sink,
+	Revision,
+	Action,
+	Bind,
 }
 
 @(private = "file")
 Ev_Flags :: struct {
-	value: [Ev_Flag]string,
-	seen:  bit_set[Ev_Flag],
+	value:      [Ev_Flag]string,
+	seen:       bit_set[Ev_Flag],
+	binds:      [es.BINDINGS_MAX]string,
+	bind_count: int,
 }
 
 @(private = "file")
@@ -40,34 +51,52 @@ Ev_Leaf :: enum u8 {
 	Replay,
 	Deliver,
 	Ack,
+	Reconcile,
 }
 
 @(private = "file")
 EV_LEAF_NAMES := [Ev_Leaf]string {
-	.Init    = "init",
-	.Receive = "receive",
-	.Replay  = "replay",
-	.Deliver = "deliver",
-	.Ack     = "ack",
+	.Init      = "init",
+	.Receive   = "receive",
+	.Replay    = "replay",
+	.Deliver   = "deliver",
+	.Ack       = "ack",
+	.Reconcile = "reconcile",
 }
 
 @(private = "file")
 EV_LEAF_IDS := [Ev_Leaf]string {
-	.Init    = "noko.events.init",
-	.Receive = "noko.events.receive",
-	.Replay  = "noko.events.replay",
-	.Deliver = "noko.events.deliver",
-	.Ack     = "noko.events.ack",
+	.Init      = "noko.events.init",
+	.Receive   = "noko.events.receive",
+	.Replay    = "noko.events.replay",
+	.Deliver   = "noko.events.deliver",
+	.Ack       = "noko.events.ack",
+	.Reconcile = "noko.events.reconcile",
 }
 
 @(private = "file")
 EV_LEAF_FLAGS := [Ev_Leaf]bit_set[Ev_Flag] {
-	.Init    = {.Store, .Instance},
-	.Receive = {.Store, .Instance, .Source, .Event, .Cursor, .File},
-	.Replay  = {.Store, .Instance, .Source, .Event},
-	.Deliver = {.Store, .Instance, .Source, .Event, .Cursor, .Token},
-	.Ack     = {.Store, .Instance, .Source, .Event, .Cursor, .Token},
+	.Init      = {.Store, .Instance},
+	.Receive   = {.Store, .Instance, .Source, .Event, .Cursor, .File},
+	.Replay    = {.Store, .Instance, .Source, .Event},
+	.Deliver   = {.Store, .Instance, .Source, .Event, .Cursor, .Token},
+	.Ack       = {.Store, .Instance, .Source, .Event, .Cursor, .Token},
+	.Reconcile = {.Store, .Instance, .Source, .Event, .Cursor, .Token, .Sink, .Revision, .Action},
 }
+
+// Flags a leaf may add. Bind may repeat. Sink and Revision come together.
+@(private = "file")
+EV_LEAF_OPTIONAL := [Ev_Leaf]bit_set[Ev_Flag] {
+	.Init      = {.Bind},
+	.Receive   = {},
+	.Replay    = {},
+	.Deliver   = {.Sink, .Revision},
+	.Ack       = {.Sink, .Revision},
+	.Reconcile = {},
+}
+
+@(private = "file")
+EV_PAIRED :: bit_set[Ev_Flag]{.Sink, .Revision}
 
 @(private = "file")
 ev_flag_of :: proc(text: string) -> (Ev_Flag, bool) {
@@ -86,30 +115,53 @@ ev_flag_of :: proc(text: string) -> (Ev_Flag, bool) {
 		return .File, true
 	case "--token":
 		return .Token, true
+	case "--sink":
+		return .Sink, true
+	case "--revision":
+		return .Revision, true
+	case "--action":
+		return .Action, true
+	case "--bind":
+		return .Bind, true
 	}
 	return .Store, false
 }
 
 // Every wanted flag exactly once, each with one non-empty value that does not
-// look like a flag. Unknown, repeated, missing and extra arguments fail.
+// look like a flag. Optional flags are the repeated bind entries up to the
+// bound and the sink and revision pair, which is all or nothing. Unknown,
+// repeated, missing and extra arguments fail.
 @(private = "file")
-ev_parse_flags :: proc(args: []string, want: bit_set[Ev_Flag], out: ^Ev_Flags) -> bool {
-	if len(args) != 2 * card(want) {
+ev_parse_flags :: proc(args: []string, want, optional: bit_set[Ev_Flag], out: ^Ev_Flags) -> bool {
+	if len(args) % 2 != 0 {
 		return false
 	}
 	for i := 0; i < len(args); i += 2 {
 		flag, known := ev_flag_of(args[i])
-		if !known || flag not_in want || flag in out.seen {
+		if !known || (flag not_in want && flag not_in optional) {
 			return false
 		}
 		text := args[i + 1]
 		if len(text) == 0 || (len(text) >= 2 && text[:2] == "--") {
 			return false
 		}
+		if flag == .Bind {
+			if out.bind_count >= es.BINDINGS_MAX {
+				return false
+			}
+			out.binds[out.bind_count] = text
+			out.bind_count += 1
+		} else if flag in out.seen {
+			return false
+		}
 		out.value[flag] = text
 		out.seen += {flag}
 	}
-	return out.seen == want
+	if want - out.seen != {} {
+		return false
+	}
+	extra := optional & EV_PAIRED
+	return out.seen & extra == {} || out.seen & extra == extra
 }
 
 @(private = "file")
@@ -140,7 +192,7 @@ ev_usage :: proc(leaf: Ev_Leaf, known: bool) -> int {
 			return 2
 		}
 	}
-	_ = ev_write(.Err, "Run noko events --help for the six commands.\n")
+	_ = ev_write(.Err, "Run noko events --help for the seven commands.\n")
 	return 2
 }
 
@@ -216,6 +268,45 @@ ev_put_hex :: proc(o: ^Ev_Out, data: []u8) {
 }
 
 @(private = "file")
+ev_outcome_name :: proc(o: es.Attempt_Outcome) -> string {
+	switch o {
+	case .None:
+		return "none"
+	case .Open:
+		return "open"
+	case .Published:
+		return "published"
+	case .Uncertain:
+		return "uncertain"
+	}
+	return "none"
+}
+
+@(private = "file")
+ev_evidence_name :: proc(e: es.Evidence) -> string {
+	switch e {
+	case .Missing:
+		return "missing"
+	case .Mismatch:
+		return "mismatch"
+	case .Verified:
+		return "verified"
+	}
+	return "missing"
+}
+
+@(private = "file")
+ev_action_name :: proc(a: es.Reconcile_Action) -> string {
+	switch a {
+	case .Retry:
+		return "retry"
+	case .Quarantine:
+		return "quarantine"
+	}
+	return "retry"
+}
+
+@(private = "file")
 ev_phase_name :: proc(p: es.Phase) -> string {
 	switch p {
 	case .Pending:
@@ -228,6 +319,47 @@ ev_phase_name :: proc(p: es.Phase) -> string {
 		return "confirmed"
 	}
 	return "pending"
+}
+
+// Version 2 state. The sink is a fixed literal and the fault a bounded slug.
+@(private = "file")
+ev_render_bound :: proc(o: ^Ev_Out, s: ^es.Snapshot) {
+	ev_put(o, `,"sink":"`)
+	ev_put(o, s.sink)
+	ev_put(o, `","revision":`)
+	ev_put_int(o, s.revision)
+	ev_put(o, `,"generation":`)
+	ev_put_int(o, s.generation)
+	ev_put(o, `,"armed":`)
+	ev_put_bool(o, s.armed)
+	ev_put(o, `,"outcome":"`)
+	ev_put(o, ev_outcome_name(s.outcome))
+	ev_put(o, `","fault":`)
+	if s.fault == .None {
+		ev_put(o, "null")
+	} else {
+		ev_put(o, `"`)
+		ev_put(o, es.error_slug(s.fault))
+		ev_put(o, `"`)
+	}
+	ev_put(o, `,"quarantined":`)
+	ev_put_bool(o, s.quarantined)
+	ev_put(o, `,"waiting":`)
+	ev_put_bool(o, s.waiting)
+}
+
+// The typed reconciliation decision. A repeat shows the stored decision and
+// the duplicate field above is true.
+@(private = "file")
+ev_render_decision :: proc(o: ^Ev_Out, s: ^es.Snapshot) {
+	ev_put(o, `,"action":"`)
+	ev_put(o, ev_action_name(s.action))
+	ev_put(o, `","evidence":"`)
+	ev_put(o, ev_evidence_name(s.evidence))
+	ev_put(o, `","input_revision":`)
+	ev_put_int(o, s.input_revision)
+	ev_put(o, `,"result_revision":`)
+	ev_put_int(o, s.result_revision)
 }
 
 // Identifiers are restricted ASCII, so they need no escaping.
@@ -268,6 +400,12 @@ ev_render :: proc(o: ^Ev_Out, leaf: Ev_Leaf, s: ^es.Snapshot, ok: bool, slug: st
 		} else {
 			ev_put(o, "null")
 		}
+		if s.bound {
+			ev_render_bound(o, s)
+		}
+		if s.reconciled {
+			ev_render_decision(o, s)
+		}
 		if with_payload {
 			ev_put(o, `,"payload_hex":"`)
 			ev_put_hex(o, s.payload)
@@ -278,14 +416,18 @@ ev_render :: proc(o: ^Ev_Out, leaf: Ev_Leaf, s: ^es.Snapshot, ok: bool, slug: st
 }
 
 @(private = "file")
-ev_finish :: proc(leaf: Ev_Leaf, s: ^es.Snapshot, e: es.Error) -> int {
+ev_finish :: proc(leaf: Ev_Leaf, s: ^es.Snapshot, e: es.Error, bound_init := false) -> int {
 	o: Ev_Out
 	o.data = make([dynamic]u8, context.allocator)
 	defer delete(o.data)
 	ok := e == .None
 	slug := es.error_slug(e)
 	if leaf == .Init && ok {
-		ev_put(&o, "{\"ok\":true,\"op\":\"init\"}\n")
+		ev_put(&o, "{\"ok\":true,\"op\":\"init\"")
+		if bound_init {
+			ev_put(&o, ",\"format\":\"bound\"")
+		}
+		ev_put(&o, "}\n")
 	} else {
 		ev_render(&o, leaf, s, ok, slug, ok && leaf == .Replay)
 	}
@@ -307,11 +449,20 @@ events_main :: proc(args: []string) -> int {
 	if len(args) == 0 {
 		return ev_usage(.Init, false)
 	}
+	if args[0] == "schedules" {
+		return schedules_main(args[1:])
+	}
 	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
 		return ev_help(.Init, false)
 	}
 	if args[0] == "occurrence" {
 		return occurrence_main(args[1:])
+	}
+	if eventvalidationcli.claims(args) {
+		return eventvalidationcli.run(args, {open_root = catalog_read_root, close_root = catalog_close_root})
+	}
+	if eventsserve.claims(args) {
+		return events_emit_serve_main(args)
 	}
 	leaf: Ev_Leaf
 	known := false
@@ -327,7 +478,7 @@ events_main :: proc(args: []string) -> int {
 		return ev_help(leaf, true)
 	}
 	flags: Ev_Flags
-	if !ev_parse_flags(args[1:], EV_LEAF_FLAGS[leaf], &flags) {
+	if !ev_parse_flags(args[1:], EV_LEAF_FLAGS[leaf], EV_LEAF_OPTIONAL[leaf], &flags) {
 		return ev_usage(leaf, true)
 	}
 	position: i64
@@ -338,6 +489,30 @@ events_main :: proc(args: []string) -> int {
 		}
 		position = parsed
 	}
+	revision: i64
+	if .Revision in flags.seen {
+		parsed, valid := es.parse_cursor(flags.value[.Revision])
+		if !valid {
+			return ev_usage(leaf, true)
+		}
+		revision = parsed
+	}
+	action: es.Reconcile_Action
+	if .Action in flags.seen {
+		parsed, valid := es.parse_action(flags.value[.Action])
+		if !valid {
+			return ev_usage(leaf, true)
+		}
+		action = parsed
+	}
+	bindings: [es.BINDINGS_MAX]es.Binding
+	for i in 0 ..< flags.bind_count {
+		parsed, valid := es.parse_binding(flags.binds[i])
+		if !valid {
+			return ev_usage(leaf, true)
+		}
+		bindings[i] = parsed
+	}
 	ev_prepare_process()
 	ident := es.Ident {
 		instance = flags.value[.Instance],
@@ -347,17 +522,34 @@ events_main :: proc(args: []string) -> int {
 	snap: es.Snapshot
 	defer es.snapshot_destroy(&snap)
 	e: es.Error
+	auth := es.Authority_Request{ident = ident, position = position, token = flags.value[.Token]}
+	versioned := .Sink in flags.seen
 	switch leaf {
 	case .Init:
-		e = es.store_init(flags.value[.Store], flags.value[.Instance])
+		if flags.bind_count > 0 {
+			e = es.store_init_bound(flags.value[.Store], flags.value[.Instance], bindings[:flags.bind_count])
+		} else {
+			e = es.store_init(flags.value[.Store], flags.value[.Instance])
+		}
 	case .Receive:
 		snap, e = es.receive(flags.value[.Store], es.Receive_Request{ident = ident, position = position, file = flags.value[.File]})
 	case .Replay:
 		snap, e = es.replay(flags.value[.Store], ident)
 	case .Deliver:
-		snap, e = es.deliver(flags.value[.Store], es.Authority_Request{ident = ident, position = position, token = flags.value[.Token]})
+		if versioned {
+			snap, e = es.deliver_bound(flags.value[.Store], es.Bound_Request{auth = auth, sink = flags.value[.Sink], revision = revision})
+		} else {
+			snap, e = es.deliver(flags.value[.Store], auth)
+		}
 	case .Ack:
-		snap, e = es.ack(flags.value[.Store], es.Authority_Request{ident = ident, position = position, token = flags.value[.Token]})
+		if versioned {
+			snap, e = es.ack_bound(flags.value[.Store], es.Bound_Request{auth = auth, sink = flags.value[.Sink], revision = revision})
+		} else {
+			snap, e = es.ack(flags.value[.Store], auth)
+		}
+	case .Reconcile:
+		request := es.Reconcile_Request{auth = auth, sink = flags.value[.Sink], revision = revision, action = action}
+		snap, e = es.reconcile(flags.value[.Store], request)
 	}
-	return ev_finish(leaf, &snap, e)
+	return ev_finish(leaf, &snap, e, leaf == .Init && flags.bind_count > 0)
 }

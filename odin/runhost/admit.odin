@@ -50,6 +50,39 @@ admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator) -> (ad: Admitt
 	if d.code != .None {
 		return {}, admit_code_text(d.code)
 	}
+	return admit_finish(handle, ph.local_caps(agent), a)
+}
+
+// Same admission with explicit parameter values and dependency permissions.
+// Permissions come only from the inputs, and a permission no requirement uses
+// is refused. Codes never carry a name or a value.
+@(private)
+admit_source_inputs :: proc(source: []u8, in_: ph.Inputs, agent: bool, a: mem.Allocator) -> (ad: Admitted, code: string) {
+	handle, d := ph.open_inputs(source, in_, ph.local_caps(agent), a)
+	if d.code != .None {
+		return {}, admit_input_code_text(d)
+	}
+	return admit_finish(handle, ph.runtime_caps(agent, in_), a)
+}
+
+@(private)
+admit_input_code_text :: proc(d: fpl.Diagnostic) -> string {
+	if !ph.caller_diagnostic(d) {
+		return admit_code_text(d.code)
+	}
+	#partial switch d.code {
+	case .Denied: return "denied"
+	case .Limit, .Count_Limit: return "limit"
+	case .Out_Of_Memory: return "out_of_memory"
+	case .Internal: return "internal"
+	}
+	return "invalid_input"
+}
+
+// Takes the compiled and admitted handle. On any refusal it is released here.
+@(private)
+admit_finish :: proc(handle: fpl.Plan, caps: fpl.Capabilities, a: mem.Allocator) -> (ad: Admitted, code: string) {
+	handle := handle
 	sum, ok := fpl.summary(&handle)
 	if !ok {
 		fpl.release(&handle)
@@ -68,7 +101,7 @@ admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator) -> (ad: Admitt
 			return {}, "unsupported"
 		}
 	}
-	owner, c := local.open_owner(&handle, ph.local_caps(agent), a)
+	owner, c := local.open_owner(&handle, caps, a)
 	if c != .None {
 		fpl.release(&handle)
 		return {}, admit_code_text(c)
@@ -80,6 +113,16 @@ admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator) -> (ad: Admitt
 @(private)
 admitted_plan :: proc(ad: ^Admitted) -> ^fr.Plan {
 	return local.owner_plan(&ad.owner)
+}
+
+// True when the compiled plan ID equals id.
+@(private)
+admitted_id_is :: proc(ad: ^Admitted, id: string) -> bool {
+	if !ad.has {
+		return false
+	}
+	sum, ok := fpl.summary(&ad.handle)
+	return ok && sum.id == id
 }
 
 @(private)

@@ -145,4 +145,85 @@ theorem resume_after (d : Nat) : resumeOk (d + 1) d = true := by
   have h' : d ≤ d + 1 := by omega
   simp [resumeOk, h']
 
+/-! ## 7. Settings replacement fences every earlier revision -/
+
+structure Settings where
+  tags : List String
+  nodes : Option (List String)
+  workflows : List String
+deriving DecidableEq
+
+structure Scoped where
+  bot : Nat
+  topic : Nat
+  rev : Nat
+  settings : Settings
+
+def replace (s : Scoped) (key cap : Nat) (next : Settings) : Option Scoped :=
+  if s.rev = key ∧ s.rev < cap ∧ s.settings ≠ next then
+    some { s with rev := s.rev + 1, settings := next }
+  else none
+
+theorem replace_exact (s s' : Scoped) (key cap : Nat) (next : Settings)
+    (h : replace s key cap next = some s') :
+    s'.settings = next ∧ s'.bot = s.bot ∧ s'.topic = s.topic ∧ s'.rev = s.rev + 1 := by
+  unfold replace at h
+  split at h
+  · injection h with h
+    subst h
+    exact ⟨rfl, rfl, rfl, rfl⟩
+  · cases h
+
+theorem replace_stale (s : Scoped) (key cap : Nat) (next : Settings) (h : s.rev ≠ key) :
+    replace s key cap next = none := by
+  simp [replace, h]
+
+def attempt (cap : Nat) (s : Scoped) (edit : Nat × Settings) : Scoped :=
+  match replace s edit.1 cap edit.2 with
+  | some s' => s'
+  | none => s
+
+theorem refusal_preserves (cap : Nat) (s : Scoped) (edit : Nat × Settings)
+    (h : replace s edit.1 cap edit.2 = none) : attempt cap s edit = s := by
+  simp [attempt, h]
+
+theorem attempt_monotone (cap : Nat) (s : Scoped) (edit : Nat × Settings) :
+    s.rev ≤ (attempt cap s edit).rev := by
+  unfold attempt
+  split
+  · rename_i s' h
+    have hx := (replace_exact s s' edit.1 cap edit.2 h).2.2.2
+    omega
+  · exact Nat.le_refl _
+
+theorem attempts_monotone (cap : Nat) (edits : List (Nat × Settings)) :
+    ∀ s : Scoped, s.rev ≤ (edits.foldl (attempt cap) s).rev := by
+  induction edits with
+  | nil => intro s; exact Nat.le_refl _
+  | cons e rest ih =>
+    intro s
+    exact Nat.le_trans (attempt_monotone cap s e) (ih (attempt cap s e))
+
+theorem old_revision_never_returns (s s' : Scoped) (key cap : Nat) (next : Settings)
+    (h : replace s key cap next = some s') (edits : List (Nat × Settings)) :
+    (edits.foldl (attempt cap) s').rev ≠ s.rev := by
+  have h1 := (replace_exact s s' key cap next h).2.2.2
+  have h2 := attempts_monotone cap edits s'
+  omega
+
+def defaults : Settings := { tags := [], nodes := none, workflows := [] }
+def localOnly : Settings := { tags := [], nodes := some [], workflows := [] }
+
+example : (replace { bot := 1, topic := 1, rev := 1, settings := defaults } 1 9 localOnly).isSome = true := by
+  decide
+
+example : (replace { bot := 1, topic := 1, rev := 1, settings := defaults } 1 9 defaults).isSome = false := by
+  decide
+
+example : (replace { bot := 1, topic := 1, rev := 2, settings := localOnly } 1 9 defaults).isSome = false := by
+  decide
+
+#print axioms replace_exact
+#print axioms old_revision_never_returns
+
 end Topics

@@ -14,6 +14,12 @@ import fr "../flowrun"
 import rs "../runstate"
 import st "../runstore"
 
+// The view and session extents follow the admission limits that fill them.
+#assert(len(type_of(View{}.active)) == fr.MAX_CONCURRENCY)
+#assert(len(type_of(View{}.receipts)) == fr.MAX_BUDGET)
+#assert(len(type_of(View{}.pending_prompt)) == fr.MAX_QUESTION_PROMPT_BYTES)
+#assert(len(type_of(Session{}.slots)) == fr.MAX_CONCURRENCY)
+
 arr32 :: proc(first: u8) -> [32]u8 {
 	a: [32]u8
 	a[0] = first

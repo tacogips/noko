@@ -121,6 +121,7 @@ FAMILY_REFERENCE := [4]string {
 // signed handover 83 to 90, events 91 to 95, workflow rerun is 96,
 // session lineage is 97, topic is 98, generation serving is 99 and the event
 // occurrence leaf is 100. The installed hosts and local continue are 101 to 107.
+// Workflow reconcile is appended last, after the work tree entries, at 148.
 DOCUMENT_BASE :: 68
 RUNTIME_BASE :: 70
 WORK_SERVICE_BASE :: 71
@@ -219,6 +220,51 @@ WORKER_REFERENCE := [4]string {
 }
 WORKER_BASE :: DELEGATION_BASE + len(DELEGATION_REFERENCE)
 
+// Typed local work deliverables, appended after routine serving: ordinals 139 to 141.
+@(private, rodata)
+DELIVERABLE_REFERENCE := [3]string {
+	"noko.work.deliverable-record",
+	"noko.work.deliverable-list",
+	"noko.work.deliverable-verify",
+}
+DELIVERABLE_BASE :: ROUTINE_BASE + len(ROUTINE_REFERENCE)
+
+// Work hierarchy and prerequisite actions, appended after deliverables: 142 to 147.
+@(private, rodata)
+TREE_REFERENCE := [6]string {
+	"noko.work.tree",
+	"noko.work.dependencies",
+	"noko.work.unlink",
+	"noko.work.depend",
+	"noko.work.undepend",
+	"noko.work.unblock",
+}
+TREE_BASE :: DELIVERABLE_BASE + len(DELIVERABLE_REFERENCE)
+
+// The workflow reconcile operation, appended last: ordinal 148.
+WORKFLOW_RECONCILE_BASE :: TREE_BASE + len(TREE_REFERENCE)
+
+@(private, rodata)
+WORKFLOW_RECONCILE_REFERENCE := [1]string {
+	"noko.workflow.reconcile",
+}
+
+@(test)
+work_tree_entries_are_scoped_and_grant_only_edits :: proc(t: ^testing.T) {
+	for id, i in TREE_REFERENCE {
+		e, ok := lookup(id)
+		testing.expectf(t, ok, "%s missing", id)
+		testing.expect_value(t, int(e.op), TREE_BASE + i)
+		testing.expect_value(t, e.group, Group.Work)
+		edit := i >= 2
+		testing.expect_value(t, e.grant, edit ? Grant.Store_Write : Grant.None)
+		testing.expect_value(t, .Writes_Store in e.effect, edit)
+		testing.expect(t, .Reads_Store in e.effect && !(.Launches in e.effect) && !(.Reads_Local in e.effect))
+		testing.expect(t, strings.has_prefix(e.syntax, "noko work "))
+		if edit {testing.expect(t, strings.contains(e.example, id) && strings.contains(e.example, "--write --expected"))}
+	}
+}
+
 @(test)
 worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 	testing.expect_value(t, WORKER_BASE, 115)
@@ -236,7 +282,7 @@ worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		testing.expect_value(t, e.op, ops[i])
 		testing.expect_value(t, int(e.op), WORKER_BASE + i)
-		testing.expect_value(t, int(e.op), total() - len(WORKER_REFERENCE) + i)
+		testing.expect_value(t, int(e.op), total() - AFTER_STORAGE - len(STORAGE_REFERENCE) - len(WORKER_REFERENCE) + i)
 		by_index, aok := at(WORKER_BASE + i)
 		testing.expect(t, aok && by_index == e)
 		testing.expect_value(t, e.group, Group.Worker)
@@ -246,8 +292,20 @@ worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 	}
 	last, last_ok := at(118)
 	testing.expect(t, last_ok && last.id == "noko.worker.inspect")
-	_, past := at(119)
+	next, next_ok := at(119)
+	testing.expect(t, next_ok && next.id == "noko.storage.put")
+	former, former_ok := at(123)
+	testing.expect(t, former_ok && former.id == "noko.storage.delete")
+	appended, appended_ok := at(139)
+	testing.expect(t, appended_ok && appended.id == DELIVERABLE_REFERENCE[0])
+	reconcile, reconcile_ok := at(148)
+	testing.expect(t, reconcile_ok && reconcile.id == WORKFLOW_RECONCILE_REFERENCE[0])
+	_, past := at(149)
 	testing.expect(t, !past)
+	_, past_next := at(150)
+	testing.expect(t, !past_next)
+	_, negative := at(-1)
+	testing.expect(t, !negative)
 	buf: [ROOT_BUF_CAP]u8
 	out, rok := render_root(buf[:])
 	testing.expect(t, rok)
@@ -257,6 +315,170 @@ worker_operations_are_appended_last_with_exact_effects :: proc(t: ^testing.T) {
 		testing.expect(t, bok && strings.contains(string(out), string(one)))
 		short, short_ok := render_operation(id, block[:len(one) - 1])
 		testing.expect(t, !short_ok && len(short) == 0)
+	}
+}
+
+// Later segments append behind worker placement, so its own ordinals and both
+// of its neighbors stay exactly where they were.
+@(test)
+worker_operations_keep_their_ordinals_with_exact_effects :: proc(t: ^testing.T) {
+	ordinals := [4]int{115, 116, 117, 118}
+	ops := [4]Operation{.Worker_Classify, .Worker_Resume, .Worker_Cancel, .Worker_Inspect}
+	for id, i in WORKER_REFERENCE {
+		e, ok := at(ordinals[i])
+		testing.expect(t, ok)
+		testing.expect_value(t, e.id, id)
+		testing.expect_value(t, e.op, ops[i])
+		by_id, hit := lookup(id)
+		testing.expect(t, hit && by_id == e)
+	}
+	before, before_ok := at(WORKER_BASE - 1)
+	testing.expect(t, before_ok && before.id == DELEGATION_REFERENCE[len(DELEGATION_REFERENCE) - 1])
+	after, after_ok := at(WORKER_BASE + len(WORKER_REFERENCE))
+	testing.expect(t, after_ok && after.id == STORAGE_REFERENCE[0])
+}
+
+// Event reconciliation, appended after storage: ordinal 124.
+@(private, rodata)
+RECONCILE_REFERENCE := [1]string {
+	"noko.events.reconcile",
+}
+RECONCILE_BASE :: STORAGE_BASE + len(STORAGE_REFERENCE)
+
+// Verified local hook intake: ordinal 125.
+@(private, rodata)
+HOOK_REFERENCE := [1]string {
+	"noko.hook.intake",
+}
+HOOK_BASE :: RECONCILE_BASE + len(RECONCILE_REFERENCE)
+
+// The explicit persistent search index: ordinals 126 to 129.
+@(private, rodata)
+INDEX_REFERENCE := [4]string {
+	"noko.search-index.rebuild",
+	"noko.search-index.sync",
+	"noko.search-index.status",
+	"noko.search-index.query",
+}
+INDEX_BASE :: HOOK_BASE + len(HOOK_REFERENCE)
+
+// Local routine registry, appended last: ordinals 130 to 138.
+@(private, rodata)
+ROUTINE_REFERENCE := [9]string {
+	"noko.routine.create",
+	"noko.routine.inspect",
+	"noko.routine.list",
+	"noko.routine.disable",
+	"noko.routine.set-status",
+	"noko.routine.set-overlap-policy",
+	"noko.routine.complete",
+	"noko.routine.delete",
+	"noko.routine.serve",
+}
+ROUTINE_BASE :: INDEX_BASE + len(INDEX_REFERENCE)
+
+// Everything appended behind the storage verbs.
+AFTER_STORAGE :: len(RECONCILE_REFERENCE) + len(HOOK_REFERENCE) + len(INDEX_REFERENCE) + len(ROUTINE_REFERENCE) + len(DELIVERABLE_REFERENCE) + len(TREE_REFERENCE) + len(WORKFLOW_RECONCILE_REFERENCE)
+
+@(test)
+reconcile_operation_is_a_private_store_writer_after_workers :: proc(t: ^testing.T) {
+	e, ok := lookup(RECONCILE_REFERENCE[0])
+	testing.expect(t, ok)
+	testing.expect_value(t, RECONCILE_BASE, 124)
+	testing.expect_value(t, e.op, Operation.Events_Reconcile)
+	testing.expect_value(t, int(e.op), RECONCILE_BASE)
+	by_index, aok := at(124)
+	testing.expect(t, aok && by_index == e)
+	before, before_ok := at(RECONCILE_BASE - 1)
+	testing.expect(t, before_ok && before.id == STORAGE_REFERENCE[len(STORAGE_REFERENCE) - 1])
+	testing.expect_value(t, e.group, Group.Events)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Writes_Store})
+	testing.expect_value(t, e.grant, Grant.Store_Write)
+	testing.expect_value(t, e.result, Result.Json)
+	testing.expect(t, strings.contains(e.syntax, "--sink SINK --revision R --action retry|quarantine"))
+	testing.expect_value(t, e.limit, "one event per request; retry needs verified absence and no possible effect, quarantine seals a dead letter; an exact repeat returns the stored decision")
+}
+
+// The name records that intake closed the table when it was added. It now sits
+// between reconciliation and the search index.
+@(test)
+hook_intake_is_one_loopback_leaf_appended_last :: proc(t: ^testing.T) {
+	e, ok := lookup(HOOK_REFERENCE[0])
+	testing.expect(t, ok)
+	testing.expect_value(t, HOOK_BASE, 125)
+	testing.expect_value(t, e.op, Operation.Hook_Intake)
+	testing.expect_value(t, int(e.op), HOOK_BASE)
+	by_index, aok := at(125)
+	testing.expect(t, aok && by_index == e)
+	next, next_ok := at(HOOK_BASE + len(HOOK_REFERENCE))
+	testing.expect(t, next_ok && next.id == INDEX_REFERENCE[0])
+	testing.expect_value(t, e.group, Group.Hook)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Writes_Store, .Listens})
+	testing.expect_value(t, e.grant, Grant.Loopback)
+	testing.expect_value(t, e.result, Result.Json)
+	testing.expect(t, strings.has_prefix(e.syntax, "noko hook intake --once --store ROOT "))
+	testing.expect(t, strings.contains(e.syntax, "--address 127.0.0.1"))
+	testing.expect(t, strings.contains(e.condition, "registration on stdin") && strings.contains(e.condition, "never an argument"))
+	testing.expect(t, strings.contains(e.offline, "noko hook intake --help"))
+	testing.expect(t, strings.contains(e.effect_in, "127.0.0.1 only") && strings.contains(e.effect_in, "exactly one request"))
+	testing.expect_value(t, e.limit, "header at most 8192 bytes, body at most 32768; skew 0 to 300 seconds; whole exchange at most 10 seconds; one reply with an empty body")
+	buf: [4096]u8
+	block, rendered := render_operation(HOOK_REFERENCE[0], buf[:])
+	testing.expect(t, rendered && strings.has_prefix(string(block), "  noko.hook.intake  "))
+	root: [ROOT_BUF_CAP]u8
+	out, root_ok := render_root(root[:])
+	testing.expect(t, root_ok)
+	testing.expect(t, strings.contains(string(out), "\nverified local hook intake (one request on literal loopback"))
+	testing.expect(t, strings.index(string(out), "noko.hook.intake  ") > strings.index(string(out), "noko.worker.inspect  "))
+}
+
+@(test)
+routine_operations_are_appended_after_delegation_with_scoped_grants :: proc(t: ^testing.T) {
+	testing.expect_value(t, ROUTINE_BASE, 130)
+	// Delegation keeps its exact end; later segments sit between it and routine.
+	testing.expect_value(t, DELEGATION_BASE + len(DELEGATION_REFERENCE), 115)
+	testing.expect_value(t, group_title(.Routine), "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)")
+	before, before_ok := at(ROUTINE_BASE - 1)
+	testing.expect(t, before_ok && before.id == INDEX_REFERENCE[len(INDEX_REFERENCE) - 1])
+	limits := [9]string {
+		"N divides 60",
+		"one record",
+		"N is 1 to 1000",
+		"active only",
+		"completed is terminal",
+		"caps only with queue or concurrent",
+		"terminal until delete",
+		"permanent",
+		"one request, 60 seconds, 64 KiB response",
+	}
+	for id, i in ROUTINE_REFERENCE {
+		e, ok := lookup(id)
+		testing.expect(t, ok)
+		testing.expect_value(t, int(e.op), ROUTINE_BASE + i)
+		by_index, aok := at(ROUTINE_BASE + i)
+		testing.expect(t, aok && by_index == e)
+		testing.expect_value(t, e.group, Group.Routine)
+		testing.expect_value(t, e.limit, limits[i])
+		testing.expect(t, .Launches not_in e.effect && .Writes_Profile not_in e.effect)
+		testing.expect(t, strings.has_prefix(e.syntax, "noko routine "))
+		testing.expect(t, strings.contains(e.syntax, "--routine-store ROOT"))
+		serve := id == "noko.routine.serve"
+		read := id == "noko.routine.inspect" || id == "noko.routine.list"
+		testing.expect_value(t, .Reads_Store in e.effect, true)
+		testing.expect_value(t, .Listens in e.effect, serve)
+		testing.expect_value(t, .Writes_Store in e.effect, !read)
+		testing.expect_value(t, e.grant, serve ? Grant.Loopback : read ? Grant.None : Grant.Store_Write)
+		testing.expect_value(t, e.result, serve ? Result.Stream : Result.Json)
+		block: [4096]u8
+		out, bok := render_operation(id, block[:])
+		root: [ROOT_BUF_CAP]u8
+		text, rok := render_root(root[:])
+		testing.expect(t, bok && rok && strings.contains(string(text), string(out)))
+		size := len(out)
+		exact, eok := render_operation(id, block[:size])
+		testing.expect(t, eok && len(exact) == size)
+		short, sok := render_operation(id, block[:size - 1])
+		testing.expect(t, !sok && len(short) == 0)
 	}
 }
 
@@ -324,9 +546,21 @@ TOPIC_REFERENCE := [1]string {
 }
 TOPIC_BASE :: LINEAGE_BASE + len(LINEAGE_REFERENCE)
 
+// Local object storage verbs in the order of the storagecli verb table, appended
+// after worker placement: ordinals 119 to 123. The list is authored here, apart from the table.
+@(private, rodata)
+STORAGE_REFERENCE := [5]string {
+	"noko.storage.put",
+	"noko.storage.get",
+	"noko.storage.head",
+	"noko.storage.list",
+	"noko.storage.delete",
+}
+STORAGE_BASE :: WORKER_BASE + len(WORKER_REFERENCE)
+
 @(private)
 total :: proc() -> int {
-	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE) + len(EVENTS_REFERENCE) + len(DERIVE_REFERENCE) + len(LINEAGE_REFERENCE) + len(TOPIC_REFERENCE) + len(GENERATION_REFERENCE) + len(OCCURRENCE_REFERENCE) + len(SERVE_REFERENCE) + len(MANAGED_REFERENCE) + len(DELEGATION_REFERENCE) + len(WORKER_REFERENCE)
+	return REFERENCE_COUNT + len(KNOWLEDGE_REFERENCE) + len(SEARCH_REFERENCE) + len(DOCUMENT_REFERENCE) + len(RUNTIME_REFERENCE) + len(WORK_SERVICE_REFERENCE) + len(QUOTA_REFERENCE) + len(RESULT_REFERENCE) + len(HISTORY_REFERENCE) + len(COMPARE_REFERENCE) + len(GIT_FINALIZE_REFERENCE) + len(MEMORY_REFERENCE) + len(FAMILY_REFERENCE) + len(HANDOVER_REFERENCE) + len(EVENTS_REFERENCE) + len(DERIVE_REFERENCE) + len(LINEAGE_REFERENCE) + len(TOPIC_REFERENCE) + len(GENERATION_REFERENCE) + len(OCCURRENCE_REFERENCE) + len(SERVE_REFERENCE) + len(MANAGED_REFERENCE) + len(DELEGATION_REFERENCE) + len(WORKER_REFERENCE) + len(STORAGE_REFERENCE) + AFTER_STORAGE
 }
 
 @(test)
@@ -425,7 +659,7 @@ reference_id :: proc(i: int) -> string {
 	offset := i
 	for group in ([][]string{
 		REFERENCE[:], LOCAL_REFERENCE[:], WORK_REFERENCE[:], CATALOG_REFERENCE[:],
-		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:], OCCURRENCE_REFERENCE[:], SERVE_REFERENCE[:], MANAGED_REFERENCE[:], DELEGATION_REFERENCE[:], WORKER_REFERENCE[:],
+		KNOWLEDGE_REFERENCE[:], SEARCH_REFERENCE[:], DOCUMENT_REFERENCE[:], RUNTIME_REFERENCE[:], WORK_SERVICE_REFERENCE[:], QUOTA_REFERENCE[:], RESULT_REFERENCE[:], HISTORY_REFERENCE[:], COMPARE_REFERENCE[:], GIT_FINALIZE_REFERENCE[:], MEMORY_REFERENCE[:], FAMILY_REFERENCE[:], HANDOVER_REFERENCE[:], EVENTS_REFERENCE[:], DERIVE_REFERENCE[:], LINEAGE_REFERENCE[:], TOPIC_REFERENCE[:], GENERATION_REFERENCE[:], OCCURRENCE_REFERENCE[:], SERVE_REFERENCE[:], MANAGED_REFERENCE[:], DELEGATION_REFERENCE[:], WORKER_REFERENCE[:], STORAGE_REFERENCE[:], RECONCILE_REFERENCE[:], HOOK_REFERENCE[:], INDEX_REFERENCE[:], ROUTINE_REFERENCE[:], DELIVERABLE_REFERENCE[:], TREE_REFERENCE[:], WORKFLOW_RECONCILE_REFERENCE[:],
 	}) {
 		if offset < len(group) {return group[offset]}
 		offset -= len(group)
@@ -517,8 +751,25 @@ CATALOG_REFERENCE := [15]string {
 @(test)
 reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, REFERENCE_COUNT, len(REFERENCE) + len(LOCAL_REFERENCE) + len(WORK_REFERENCE) + len(CATALOG_REFERENCE))
-	testing.expect_value(t, count(), 119)
-	testing.expect_value(t, total(), 119)
+	testing.expect_value(t, count(), 149)
+	testing.expect_value(t, total(), 149)
+	testing.expect_value(t, DELIVERABLE_BASE, 139)
+	testing.expect_value(t, int(Operation.Work_Deliverable_Record), DELIVERABLE_BASE)
+	testing.expect_value(t, int(Operation.Work_Deliverable_Verify), DELIVERABLE_BASE + len(DELIVERABLE_REFERENCE) - 1)
+	testing.expect_value(t, TREE_BASE, 142)
+	testing.expect_value(t, int(Operation.Work_Tree), TREE_BASE)
+	testing.expect_value(t, int(Operation.Work_Unblock), TREE_BASE + len(TREE_REFERENCE) - 1)
+	testing.expect_value(t, int(Operation.Events_Reconcile), 124)
+	testing.expect_value(t, int(Operation.Hook_Intake), 125)
+	testing.expect_value(t, int(Operation.Search_Index_Rebuild), INDEX_BASE)
+	testing.expect_value(t, int(Operation.Search_Index_Query), INDEX_BASE + len(INDEX_REFERENCE) - 1)
+	testing.expect_value(t, INDEX_BASE, 126)
+	testing.expect_value(t, int(Operation.Routine_Create), ROUTINE_BASE)
+	testing.expect_value(t, int(Operation.Serve_Routine), ROUTINE_BASE + len(ROUTINE_REFERENCE) - 1)
+	testing.expect_value(t, ROUTINE_BASE, 130)
+	testing.expect_value(t, int(Operation.Storage_Put), STORAGE_BASE)
+	testing.expect_value(t, int(Operation.Storage_Delete), STORAGE_BASE + len(STORAGE_REFERENCE) - 1)
+	testing.expect_value(t, STORAGE_BASE, 119)
 	testing.expect_value(t, int(Operation.Worker_Classify), WORKER_BASE)
 	testing.expect_value(t, int(Operation.Worker_Resume), 116)
 	testing.expect_value(t, int(Operation.Worker_Cancel), 117)
@@ -546,6 +797,9 @@ reference_count_matches_parts :: proc(t: ^testing.T) {
 	testing.expect_value(t, int(Operation.Session_Lineage), LINEAGE_BASE)
 	testing.expect_value(t, int(Operation.Work_Assign), HANDOVER_BASE)
 	testing.expect_value(t, int(Operation.Work_Handover_Show), HANDOVER_BASE + len(HANDOVER_REFERENCE) - 1)
+	testing.expect_value(t, int(Operation.Workflow_Reconcile), WORKFLOW_RECONCILE_BASE)
+	testing.expect_value(t, WORKFLOW_RECONCILE_BASE, TREE_BASE + len(TREE_REFERENCE))
+	testing.expect_value(t, WORKFLOW_RECONCILE_BASE, 148)
 	testing.expect_value(t, int(Operation.Serve_Work), WORK_SERVICE_BASE)
 	testing.expect_value(t, int(Operation.Session_Events), HISTORY_BASE)
 	testing.expect_value(t, int(Operation.Session_Diff), COMPARE_BASE)
@@ -636,6 +890,25 @@ family_operations_are_local_and_exact :: proc(t: ^testing.T) {
 }
 
 @(test)
+reconcile_operation_is_a_store_write_without_launch :: proc(t: ^testing.T) {
+	e, ok := lookup(WORKFLOW_RECONCILE_REFERENCE[0])
+	testing.expect(t, ok)
+	testing.expect_value(t, e.group, Group.Durable)
+	testing.expect_value(t, e.effect, Effects{.Reads_Store, .Writes_Store})
+	testing.expect_value(t, e.grant, Grant.Store_Write)
+	testing.expect_value(t, e.result, Result.Json)
+	for flag in ([]string{"--revision REV", "--digest HEAD", "--operation OP", "--dispatch-revision D", "--dispatch-digest HASH", "--confirm-failure"}) {
+		testing.expectf(t, strings.contains(e.syntax, flag), "%s missing", flag)
+	}
+	// The flags keep the exact order the parser requires.
+	testing.expect(t, strings.index(e.syntax, "--revision") < strings.index(e.syntax, "--digest"))
+	testing.expect(t, strings.index(e.syntax, "--dispatch-digest") < strings.index(e.syntax, "--confirm-failure"))
+	testing.expect(t, strings.contains(e.offline, "noko workflow reconcile --help"))
+	testing.expect_value(t, int(e.op), WORKFLOW_RECONCILE_BASE)
+	testing.expect_value(t, int(e.op), total() - 1)
+}
+
+@(test)
 runtime_operation_is_a_loopback_read_with_exact_text :: proc(t: ^testing.T) {
 	e, ok := lookup(RUNTIME_REFERENCE[0])
 	testing.expect(t, ok)
@@ -664,6 +937,7 @@ runtime_operation_is_a_loopback_read_with_exact_text :: proc(t: ^testing.T) {
 	testing.expect_value(t, group_title(.Work_Service), "local work list over loopback GraphQL")
 	testing.expect(t, strings.contains(text, "\nlocal work list over loopback GraphQL:\n  noko.work.serve  "))
 	testing.expect(t, strings.index(text, "noko.work.serve  ") > strings.index(text, "noko.workflow.serve.runtime  "))
+	testing.expect(t, strings.index(text, "noko.workflow.reconcile  ") > strings.index(text, "noko.work.serve  "))
 	testing.expect(t, strings.contains(text, "noko work --help, noko work serve --help,\n"))
 	testing.expect(t, strings.contains(w.offline, "noko work list --store"))
 	// The quota group is last, after the work list host.
@@ -719,8 +993,24 @@ durable_entries_show_both_selection_forms :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 }
 
+// The catalog snapshot selector is additive on durable run and carries only
+// the bound inputs on resume. Legacy file runs keep their entry and ID.
 @(test)
-local_operations_are_local_and_honest :: proc(t: ^testing.T) {
+durable_entries_show_the_snapshot_selector :: proc(t: ^testing.T) {
+	run, run_ok := lookup("noko.workflow.run.durable")
+	testing.expect(t, run_ok)
+	testing.expect(t, strings.contains(run.syntax, "(FILE | --catalog-snapshot AUTHORITY/ID/SEQ [--param K=V ...] [--allow-dependency ID ...])"))
+	testing.expect_value(t, strings.count(run.syntax, "--catalog-snapshot"), 1)
+	resume, resume_ok := lookup("noko.workflow.resume")
+	testing.expect(t, resume_ok)
+	testing.expect(t, strings.has_suffix(resume.syntax, "PGRANT] [--param K=V ...] [--allow-dependency ID ...]"))
+	testing.expect(t, !strings.contains(resume.syntax, "--catalog-snapshot"))
+	plain, plain_ok := lookup("noko.workflow.run")
+	testing.expect(t, plain_ok && !strings.contains(plain.syntax, "--catalog-snapshot"))
+}
+
+@(test)
+local_operations_are_local_and_honest ::proc(t: ^testing.T) {
 	for id in LOCAL_REFERENCE {
 		e, ok := lookup(id)
 		testing.expectf(t, ok, "%s missing", id)
@@ -783,13 +1073,15 @@ lookup_is_exact_and_unambiguous :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		testing.expect_value(t, e.id, id)
 		testing.expect_value(t, int(e.op), i)
+		by_index, aok := at(i)
+		testing.expect(t, aok && by_index == e)
 		// Every proper prefix, truncation and case change misses.
 		_, hit := lookup(id[:len(id) - 1])
 		testing.expect(t, !hit)
 		_, hit = lookup(id[len(ID_PREFIX):])
 		testing.expect(t, !hit)
 	}
-	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "NOKO.PDF.INFO", "noko.ai.run ", " noko.ai.run", "noko.workflow.run.durable.x", "noko.catalog.list", "noko.work", "noko.work.", "noko.work.edit", "NOKO.WORK.LIST", "preview a workflow topology", "noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel", "noko.worker", "noko.worker.", "noko.worker.__child", "noko.worker.child"}) {
+	for key in ([]string{"", "noko", "noko.", "noko.workflow", "noko.workflow.", "noko.pdf", "NOKO.PDF.INFO", "noko.ai.run ", " noko.ai.run", "noko.workflow.run.durable.x", "noko.catalog.list", "noko.work", "noko.work.", "noko.work.edit", "NOKO.WORK.LIST", "preview a workflow topology", "noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel", "noko.worker", "noko.worker.", "noko.worker.__child", "noko.worker.child", "noko.events.reconcil", "noko.events.reconcile.retry", "noko.events.reconciles", "noko.hook", "noko.hook.", "noko.hook.intake ", "noko.hook.intake.once", "noko.hook.intakes", "NOKO.HOOK.INTAKE", "noko.search-index", "noko.search-index.", "noko.search-index.query ", "noko.routine", "noko.routine.", "noko.routine.serve ", "NOKO.ROUTINE.SERVE"}) {
 		_, hit := lookup(key)
 		testing.expectf(t, !hit, "%q must miss", key)
 	}
@@ -801,6 +1093,14 @@ at_rejects_out_of_range :: proc(t: ^testing.T) {
 		e, ok := at(i)
 		testing.expect(t, !ok)
 		testing.expect_value(t, e.id, "")
+	}
+	// The former segment ends and the new last entry still hit.
+	ends := [5]int{118, 123, 138, 147, 148}
+	names := [5]string{"noko.worker.inspect", "noko.storage.delete", "noko.routine.serve", "noko.work.unblock", "noko.workflow.reconcile"}
+	for i, n in ends {
+		e, ok := at(i)
+		testing.expect(t, ok)
+		testing.expect_value(t, e.id, names[n])
 	}
 }
 
@@ -960,14 +1260,16 @@ events_leaves_are_offline_store_operations_after_every_earlier_id :: proc(t: ^te
 	testing.expect(t, rok)
 	text := string(out)
 	testing.expect(t, strings.contains(text, "\nlocal event ledger (one explicit private store; offline, explicit requests only, no schedule, network or run state):\n  noko.events.init  "))
-	ids: [len(EVENTS_REFERENCE) + len(OCCURRENCE_REFERENCE)]string
+	ids: [len(EVENTS_REFERENCE) + len(OCCURRENCE_REFERENCE) + len(RECONCILE_REFERENCE)]string
 	copy(ids[:], EVENTS_REFERENCE[:])
 	copy(ids[len(EVENTS_REFERENCE):], OCCURRENCE_REFERENCE[:])
+	copy(ids[len(EVENTS_REFERENCE) + len(OCCURRENCE_REFERENCE):], RECONCILE_REFERENCE[:])
+	ordinals := [len(EVENTS_REFERENCE) + len(OCCURRENCE_REFERENCE) + len(RECONCILE_REFERENCE)]int{91, 92, 93, 94, 95, 100, 124}
 	for id, i in ids {
 		e, ok := lookup(id)
 		testing.expect(t, ok)
 		testing.expect_value(t, e.group, Group.Events)
-		testing.expect_value(t, int(e.op), i < len(EVENTS_REFERENCE) ? EVENTS_BASE + i : OCCURRENCE_BASE)
+		testing.expect_value(t, int(e.op), ordinals[i])
 		testing.expect(t, .Launches not_in e.effect && .Listens not_in e.effect && .Writes_Profile not_in e.effect)
 		testing.expect(t, strings.has_prefix(e.syntax, "noko events "))
 		testing.expect(t, strings.contains(e.syntax, "--store ROOT") && strings.contains(e.syntax, "--instance ID"))
@@ -1051,4 +1353,132 @@ window_discovery_is_always_listed :: proc(t: ^testing.T) {
 		testing.expect(t, block_ok)
 		testing.expect(t, strings.contains(string(block), "--durable-window"))
 	}
+}
+
+// Written apart from the table. The argv equals the storagecli help lines.
+@(private)
+STORAGE_COMMON :: "--dir-fd N --grant-fd N --attempt N --owner N --generation N --bucket B"
+
+@(test)
+storage_verbs_are_exact_local_entries_after_topic ::proc(t: ^testing.T) {
+	testing.expect_value(t, len(STORAGE_REFERENCE), 5)
+	testing.expect_value(t, STORAGE_BASE + len(STORAGE_REFERENCE), total() - AFTER_STORAGE)
+	testing.expect_value(t, int(Operation.Worker_Inspect) + 1, int(Operation.Storage_Put))
+	testing.expect_value(t, int(Operation.Storage_Delete) + 1, int(Operation.Events_Reconcile))
+	want_syntax := [5]string {
+		"noko storage put " + STORAGE_COMMON + " --key K < BODY",
+		"noko storage get " + STORAGE_COMMON + " --key K",
+		"noko storage head " + STORAGE_COMMON + " --key K",
+		"noko storage list " + STORAGE_COMMON + " --prefix P [--limit N] [--cursor C]",
+		"noko storage delete " + STORAGE_COMMON + " --key K",
+	}
+	want_effect := [5]Effects {
+		{.Reads_Local, .Reads_Store, .Writes_Store},
+		{.Reads_Store},
+		{.Reads_Store},
+		{.Reads_Store},
+		{.Reads_Store, .Writes_Store},
+	}
+	want_grant := [5]Grant{.Store_Write, .Store_Read, .Store_Read, .Store_Read, .Store_Write}
+	want_need := [5]string{"the write effect on KEY", "the read effect on KEY", "the metadata effect on KEY", "the enumerate effect on a P", "the remove effect on KEY"}
+	for id, i in STORAGE_REFERENCE {
+		e, ok := lookup(id)
+		testing.expect(t, ok)
+		testing.expect_value(t, int(e.op), STORAGE_BASE + i)
+		testing.expect_value(t, e.group, Group.Storage)
+		testing.expect_value(t, e.syntax, want_syntax[i])
+		testing.expect_value(t, e.effect, want_effect[i])
+		testing.expect_value(t, e.grant, want_grant[i])
+		verb := id[len("noko.storage."):]
+		testing.expect(t, strings.has_prefix(e.example, strings.concatenate({"noko storage ", verb, " --dir-fd "}, context.temp_allocator)))
+		testing.expect(t, strings.contains(e.offline, strings.concatenate({"noko storage ", verb, " --help"}, context.temp_allocator)))
+		// Authority is complete: both descriptors, the grant contents, revocation and the exact effect.
+		testing.expect(t, strings.contains(e.condition, "private DIR on --dir-fd") && strings.contains(e.condition, "grant frame on --grant-fd"))
+		testing.expect(t, strings.contains(e.condition, "owner, generation, bucket, prefix, verbs, byte ceiling and deadline"))
+		testing.expect(t, strings.contains(e.condition, "end of stream or expiry revokes"))
+		testing.expect(t, strings.contains(e.condition, want_need[i]))
+		testing.expect(t, strings.contains(e.effect_in, "live S3 stays off"))
+		// Nothing launches, listens, reaches a network or touches a profile.
+		testing.expect(t, .Launches not_in e.effect && .Listens not_in e.effect && .Network not_in e.effect && .Writes_Profile not_in e.effect && .Reads_Profile not_in e.effect)
+		// No override, credential, transport or live S3 option or word is offered.
+		for bad in ([]string{"--endpoint", "--credential", "--access-key", "--secret", "--token", "--region", "--proxy", "--url", "--tls", "--redirect", "--retry", "--s3", "--store", "http", "env", "PATH"}) {
+			for text in ([]string{e.syntax, e.example, e.example2, e.condition, e.effect_in, e.limit, e.offline}) {
+				testing.expectf(t, !strings.contains(text, bad), "%s mentions %q", id, bad)
+			}
+		}
+		// Only the verb's own option set appears.
+		allowed: map[string]bool
+		allowed.allocator = context.temp_allocator
+		for flag in ([]string{"--dir-fd", "--grant-fd", "--attempt", "--owner", "--generation", "--bucket"}) {
+			allowed[flag] = true
+		}
+		if id == "noko.storage.list" {
+			for flag in ([]string{"--prefix", "--limit", "--cursor"}) {
+				allowed[flag] = true
+			}
+		} else {
+			allowed["--key"] = true
+		}
+		for text in ([]string{e.syntax, e.example, e.example2}) {
+			for word in strings.fields(text, context.temp_allocator) {
+				if strings.has_prefix(word, "--") {
+					testing.expectf(t, word in allowed, "%s uses %q", id, word)
+				}
+			}
+		}
+		// Writes carry the store write grant and reads never claim it.
+		testing.expect_value(t, e.grant == .Store_Write, .Writes_Store in e.effect)
+		testing.expect_value(t, len(e.example2) > 0, id == "noko.storage.list")
+		testing.expect_value(t, strings.contains(e.syntax, "--prefix"), id == "noko.storage.list")
+		testing.expect_value(t, strings.contains(e.syntax, "--key K"), id != "noko.storage.list")
+		// The block is the same text in the root index and needs its whole size.
+		block: [4096]u8
+		out, bok := render_operation(id, block[:])
+		testing.expect(t, bok && len(out) > 0)
+		_, small := render_operation(id, block[:len(out) - 1])
+		testing.expect(t, !small)
+	}
+	get, _ := lookup("noko.storage.get")
+	testing.expect_value(t, get.result, Result.Stream)
+	list, _ := lookup("noko.storage.list")
+	testing.expect_value(t, list.result, Result.Report)
+	testing.expect(t, strings.contains(list.limit, "limit 1 to 100") && strings.contains(list.limit, "4096 entries and 64 MiB"))
+	// Near misses and unrelated names do not name a storage verb.
+	for key in ([]string{"noko.storage", "noko.storage.", "noko.storage.put ", "noko.storage.PUT", "noko.storage.puts", "noko.storage.s3", "noko.storage.list.next", "noko.s3.put", "noko.object.put"}) {
+		_, hit := lookup(key)
+		testing.expectf(t, !hit, "%q must miss", key)
+	}
+	testing.expect_value(t, group_title(.Storage), "local object storage (one private directory and one grant descriptor per process; no server, no credentials, live S3 stays off)")
+	buf: [ROOT_BUF_CAP]u8
+	out, ok := render_root(buf[:])
+	testing.expect(t, ok)
+	text := string(out)
+	testing.expect(t, strings.contains(text, "\nlocal object storage (one private directory and one grant descriptor per process; no server, no credentials, live S3 stays off):\n  noko.storage.put  "))
+	testing.expect(t, strings.index(text, "noko.storage.put  ") > strings.index(text, "noko.topic  "))
+	testing.expect(t, strings.has_suffix(text, "noko workflow serve --managed --help, noko storage --help\n"))
+	testing.expect(t, !strings.contains(text, "noko storage s3") && !strings.contains(text, "--s3"))
+}
+
+@(test)
+ai_run_lists_every_http_provider_and_the_complete_http_usage :: proc(t: ^testing.T) {
+	e, ok := lookup("noko.ai.run")
+	testing.expect(t, ok)
+	testing.expect_value(t, int(e.op), 14)
+	testing.expect_value(t, e.effect, Effects{.Launches, .Network})
+	testing.expect_value(t, e.grant, Grant.Launch)
+	// The one HTTP usage line, whole and last, after the two earlier forms.
+	HTTP_USAGE :: "noko ai run --authorize-launch --http PROVIDER --grant-provider PROVIDER --model ID --grant-model ID --endpoint BASE --grant-endpoint BASE --credential-fd FD [--revoke-fd FD] --prompt-stdin"
+	testing.expect(t, strings.has_suffix(e.syntax, " | " + HTTP_USAGE))
+	testing.expect_value(t, strings.count(e.syntax, "noko ai run --authorize-launch"), 3)
+	testing.expect(t, strings.has_prefix(e.syntax, "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin | noko ai run --authorize-launch --protocol PROFILE"))
+	// All five providers are named exactly once in the condition.
+	for provider in ([]string{"cursor-api", "openai", "anthropic", "gemini", "openrouter"}) {
+		testing.expectf(t, strings.count(e.condition, provider) == 1, "%s listed %d times", provider, strings.count(e.condition, provider))
+	}
+	testing.expect(t, strings.contains(e.condition, "PROVIDER is cursor-api, openai, anthropic, gemini or openrouter with its own exact provider, model and endpoint grant and a private credential pipe (public sends stay blocked in this build)"))
+	testing.expect(t, strings.contains(e.effect_in, "for --http, sends one request to the one granted endpoint"))
+	buf: [ROOT_BUF_CAP]u8
+	out, rok := render_root(buf[:])
+	testing.expect(t, rok)
+	testing.expect(t, strings.contains(string(out), HTTP_USAGE))
 }

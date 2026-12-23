@@ -367,9 +367,25 @@ def process_tests(worker, work, evidence, require, summary):
     corrupt("empty", b"", "Corrupt")
     corrupt("trailing", good + b"\0", "Corrupt")
     corrupt("oversized", good + b"\0" * (1 << 20), "Corrupt")
+    # The image is version 2. The next version is unknown.
     version = bytearray(good)
-    version[8:12] = struct.pack("<I", 2)
-    corrupt("version2", bytes(version), "Unsupported")
+    version[8:12] = struct.pack("<I", 3)
+    corrupt("version3", bytes(version), "Unsupported")
+    # A version 1 header cannot carry the settings bytes of version 2.
+    version[8:12] = struct.pack("<I", 1)
+    corrupt("version1-header", bytes(version), "Corrupt")
+    # The template ends with four empty settings bytes: tags, node presence, nodes, workflows.
+    require(good[-4:] == bytes(4), "settings are not the last bytes of the template")
+
+    def settings_tail(tail):
+        raw = bytearray(good[:-4] + tail)
+        raw[12:16] = struct.pack("<I", len(raw) - 24)
+        return reseal(raw)
+
+    for name, tail in (("tag-count", b"\x09\x00\x00\x00"), ("presence", b"\x00\x02\x00\x00"),
+                       ("nodes-without-allowlist", b"\x00\x00\x01\x01n\x00"),
+                       ("duplicate-tag", b"\x02\x01t\x01t\x00\x00\x00"), ("truncated-workflow", b"\x00\x00\x00\x01")):
+        corrupt("settings-" + name, settings_tail(tail), "Corrupt")
     forged = bytearray(good)
     forged[24 + 22] = ord("T")  # first byte of the topic id prefix
     corrupt("forged-id", reseal(forged), "Corrupt")

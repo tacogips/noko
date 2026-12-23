@@ -100,6 +100,7 @@ def main():
     for name, filename, old, new in mutants:
         tree = work / ("mutant-" + name)
         shutil.copytree(ROOT / "odin/workboard", tree / "odin/workboard", ignore=shutil.ignore_patterns("proofs"))
+        shutil.copytree(ROOT / "odin/taskattempt", tree / "odin/taskattempt", ignore=shutil.ignore_patterns("proofs", "replay"))
         shutil.copytree(TESTS / "consumer", tree / "tests/workhandover/consumer")
         shutil.copytree(ROOT / "odin/topics", tree / "odin/topics", ignore=shutil.ignore_patterns("proofs", "replay"))
         target = tree / "odin/workboard" / filename

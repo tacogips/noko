@@ -1,0 +1,323 @@
+package main
+
+// Host of the specialist job leaves: argv, paths, catalog admission, output and
+// exit codes. See docs/migration/noko-cli-specialist-lifecycle.md.
+
+import catalog "../../catalog"
+import flowrun "../../flowrun"
+import pdfcli "../../pdfcli"
+import sc "../../specialistcatalog"
+import cli "../../specialistcli"
+import host "../../specialisthost"
+import "core:encoding/hex"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:unicode/utf8"
+
+@(private = "file")
+CONFIG_LIMIT :: 1024 * 1024
+
+@(private)
+job_error :: proc(message: string) -> int {
+	_ = pdfcli.write_all(.Err, fmt.tprintf("specialist: %s\n", message))
+	return 1
+}
+
+@(private)
+job_status_text :: proc(status: host.Status) -> string {
+	switch status {
+	case .Ok: return ""
+	case .Absent: return "not found"
+	case .Unsafe_Path: return "unsafe state path"
+	case .Foreign_Store: return "foreign or damaged state store"
+	case .Store_Failed: return "state store failed"
+	case .Not_Found: return "not found"
+	case .Invalid_Transition: return "invalid state transition"
+	case .Conflict: return "request conflicts with prior request"
+	case .Version_Conflict: return "task version conflict"
+	case .Delivery_Fence: return "delivery fence refused"
+	case .Lease_Held: return "specialist service lease is held"
+	case .Invalid_Launch_Phase: return "invalid launch phase"
+	}
+	return "refused"
+}
+
+@(private)
+job_reply :: proc(text: string) -> int {
+	if !pdfcli.write_all(.Out, text) {return job_error("writing the result failed")}
+	return 0
+}
+
+// The job root and both catalog directories must be separate trees. Inodes are
+// compared for every existing prefix, so case aliases are caught too.
+@(private = "file")
+job_prefix_matches :: proc(path, directory: string) -> bool {
+	target: posix.stat_t
+	if posix.stat(strings.clone_to_cstring(directory, context.temp_allocator), &target) != .OK {return false}
+	for i in 1 ..= len(path) {
+		if i < len(path) && path[i] != '/' {continue}
+		st: posix.stat_t
+		if posix.stat(strings.clone_to_cstring(path[:i], context.temp_allocator), &st) != .OK {continue}
+		if st.st_dev == target.st_dev && st.st_ino == target.st_ino {return true}
+	}
+	return false
+}
+
+@(private)
+job_roots_apart :: proc(job, directory: string) -> bool {
+	return !catalog_run_nested(job, directory) && !job_prefix_matches(job, directory) && !job_prefix_matches(directory, job)
+}
+
+// The exact file text. Anything but a bounded regular UTF-8 file is refused.
+@(private)
+job_read_config :: proc(path: string) -> (string, bool) {
+	fd := posix.open(strings.clone_to_cstring(path, context.temp_allocator), {.NONBLOCK, .CLOEXEC}, {})
+	if fd < 0 {return "", false}
+	defer _ = posix.close(fd)
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK || !posix.S_ISREG(st.st_mode) || st.st_size > CONFIG_LIMIT {return "", false}
+	data := make([]u8, int(st.st_size) + 1, context.temp_allocator)
+	used := 0
+	for used < len(data) {
+		n := posix.read(fd, raw_data(data[used:]), uint(int(len(data)) - used))
+		if n < 0 {return "", false}
+		if n == 0 {break}
+		used += int(n)
+	}
+	text := string(data[:used])
+	return text, used == int(st.st_size) && utf8.valid_string(text)
+}
+
+// Admits one active user owned head through the public catalog API and releases
+// every catalog lock before returning. A plan is compiled from the verified
+// bytes only when asked, and the caller releases it.
+@(private)
+job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil) -> (binding: host.Binding, ok: bool) {
+	config_fd := catalog_directory(config_root)
+	if config_fd < 0 {return {}, false}
+	defer _ = posix.close(posix.FD(config_fd))
+	store_fd := catalog_directory(store_root)
+	if store_fd < 0 {return {}, false}
+	defer _ = posix.close(posix.FD(store_fd))
+	config_stat, store_stat: posix.stat_t
+	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, false}
+	root := catalog.Verified_Root {
+		store_fd      = store_fd,
+		config_fd     = config_fd,
+		device        = u64(store_stat.st_dev),
+		inode         = u64(store_stat.st_ino),
+		config_device = u64(config_stat.st_dev),
+		config_inode  = u64(config_stat.st_ino),
+	}
+	caller := catalog.Caller{principal = "local", read = true, source = true}
+	sequence: i64
+	authority: [16]u8
+	{
+		reader, opened := catalog.open_reader(root)
+		if opened != .None {return {}, false}
+		defer _ = catalog.close(&reader)
+		set, listed := catalog.enumerate_active(&reader, caller, context.allocator)
+		if listed != .None {return {}, false}
+		defer catalog.release_published(&set)
+		authority = set.authority
+		found := false
+		for &entry in set.entries[:set.count] {
+			if string(entry.id[:entry.id_len]) == workflow {
+				sequence, found = entry.sequence, true
+			}
+		}
+		if !found {return {}, false}
+	}
+	owner, opened := catalog.open(root, .Existing, context.allocator)
+	if opened != .None {return {}, false}
+	expected := catalog.Snapshot{authority = authority, id = workflow, sequence = sequence}
+	selection, selected := catalog.select_durable(&owner, caller, expected, nil, {}, context.allocator)
+	if selected != .None {
+		_ = catalog.close(&owner)
+		return {}, false
+	}
+	checked := catalog.durable_check(&selection)
+	revision := selection.revision
+	instance := selection.instance
+	compiled: ^flowrun.Plan
+	code := flowrun.Code.None
+	if plan != nil && checked == .None {compiled, code = flowrun.plan_compile(selection.bytes, context.allocator)}
+	released := catalog.durable_release(&selection)
+	if checked != .None || released != .None || code != .None {
+		flowrun.plan_release(&compiled)
+		return {}, false
+	}
+	if plan != nil {plan^ = compiled}
+	authority_hex := hex.encode(authority[:], context.temp_allocator)
+	revision_hex := hex.encode(revision[:], context.temp_allocator)
+	instance_hex := hex.encode(instance[:], context.temp_allocator)
+	return host.Binding {
+			config_root = config_root,
+			store_root = store_root,
+			authority = string(authority_hex),
+			workflow = workflow,
+			sequence = sequence,
+			revision = string(revision_hex),
+			instance = string(instance_hex),
+		},
+		true
+}
+
+@(private = "file")
+job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
+	if .Workflow not_in command.present {return job_error("--workflow is required")}
+	if .Specialist_Config not_in command.present {return job_error("--specialist-config is required")}
+	if command.id == "" || !utf8.valid_string(command.id) {return job_error("invalid request id")}
+	catalog_value := command.values[.Catalog_Root] if .Catalog_Root in command.present else "state"
+	store_root, store_ok := sc.resolve_path(cwd, catalog_value, context.temp_allocator)
+	config_root, config_ok := sc.resolve_path(cwd, ".noko/config", context.temp_allocator)
+	if !store_ok || !config_ok {return job_error("unsafe catalog path")}
+	if !job_roots_apart(job_root, store_root) || !job_roots_apart(job_root, config_root) {
+		return job_error("state root overlaps the workflow catalog")
+	}
+	config_path, path_ok := sc.resolve_path(cwd, command.values[.Specialist_Config], context.temp_allocator)
+	if !path_ok {return job_error("unsafe specialist config path")}
+	config, read := job_read_config(config_path)
+	if !read {return job_error("cannot read specialist config")}
+	variables := strings.builder_make(context.temp_allocator)
+	source := command.values[.Variables] if .Variables in command.present else "{}"
+	if !cli.canonical(source, &variables) {return job_error("invalid variables JSON")}
+	binding, admitted := job_admit_workflow(config_root, store_root, command.values[.Workflow])
+	if !admitted {return job_error("workflow selection failed")}
+	body := strings.builder_make(context.temp_allocator)
+	cli.payload(&body, command.values[.Workflow], config, strings.to_string(variables))
+	store, status := host.open_store(job_root, .Create, catalog_directory)
+	if status != .Ok {return job_error(job_status_text(status))}
+	defer host.close_store(&store)
+	created, submitted := host.submit(&store, command.id, "cli", strings.to_string(body), binding)
+	if submitted != .Ok {return job_error(job_status_text(submitted))}
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, `{{"created":%v,"state":"queued","taskId":`, created)
+	cli.write_string(&b, command.id)
+	strings.write_string(&b, "}\n")
+	return job_reply(strings.to_string(b))
+}
+
+@(private = "file")
+job_task_reply :: proc(id: string, task: host.Task) -> int {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"owner":`)
+	if task.has_owner {
+		cli.write_string(&b, task.owner)
+	} else {
+		strings.write_string(&b, "null")
+	}
+	strings.write_string(&b, `,"state":`)
+	cli.write_string(&b, task.state)
+	strings.write_string(&b, `,"taskId":`)
+	cli.write_string(&b, id)
+	fmt.sbprintf(&b, ",\"version\":%d}}\n", task.version)
+	return job_reply(strings.to_string(b))
+}
+
+@(private = "file")
+job_reconcile :: proc(command: ^cli.Command, job_root: string) -> int {
+	delivery := .Event_Id in command.present
+	dispatch := .Task_Id in command.present
+	number: i64
+	if delivery || dispatch {
+		option := cli.Option.Expected_Generation if delivery else cli.Option.Expected_Version
+		parsed, ok := cli.parse_i64(command.values[option])
+		if !ok {return job_error(fmt.tprintf("invalid %s", cli.OPTION_NAMES[option]))}
+		number = parsed
+	}
+	store, status := host.open_store(job_root, .Write, catalog_directory)
+	if status == .Absent && !delivery && !dispatch {
+		return job_reply("{\"fenced\":0,\"runningDispatchesRequireRecovery\":0}\n")
+	}
+	if status != .Ok {return job_error(job_status_text(status))}
+	defer host.close_store(&store)
+	b := strings.builder_make(context.temp_allocator)
+	switch {
+	case delivery:
+		event := command.values[.Event_Id]
+		settled := host.reconcile_delivery(&store, event, number, command.values[.Remote_Receipt_Id])
+		if settled != .Ok {return job_error(job_status_text(settled))}
+		strings.write_string(&b, `{"eventId":`)
+		cli.write_string(&b, event)
+		strings.write_string(&b, ",\"reconciled\":true}\n")
+	case dispatch:
+		task := command.values[.Task_Id]
+		settled := host.reconcile_dispatch(&store, task, command.values[.Request_Id], number, command.values[.Outcome], command.values[.Evidence])
+		if settled != .Ok {return job_error(job_status_text(settled))}
+		strings.write_string(&b, `{"reconciled":true,"taskId":`)
+		cli.write_string(&b, task)
+		strings.write_string(&b, "}\n")
+	case:
+		fenced, running, settled := host.fence(&store)
+		if settled != .Ok {return job_error(job_status_text(settled))}
+		fmt.sbprintf(&b, "{{\"fenced\":%d,\"runningDispatchesRequireRecovery\":%d}}\n", fenced, running)
+	}
+	return job_reply(strings.to_string(b))
+}
+
+// The default sessions directory ignores NOKO_STATE_DIR as the source did.
+@(private = "file")
+job_state_root :: proc(command: ^cli.Command, base: string) -> (string, bool) {
+	if .State_Root in command.present {
+		return sc.resolve_path(base, command.values[.State_Root], context.temp_allocator)
+	}
+	home, found := os.lookup_env_alloc("HOME", context.temp_allocator)
+	if !found || len(home) == 0 || home[0] != '/' {return "", false}
+	return sc.resolve_path(home, ".noko/nokoapp/sessions", context.temp_allocator)
+}
+
+specialist_jobs_main :: proc(tail: []string) -> int {
+	command, ok := cli.parse(tail)
+	if !ok {
+		_ = pdfcli.write_all(.Err, "specialist: invalid specialist arguments\n")
+		return 2
+	}
+	if command.help {
+		b := strings.builder_make(context.temp_allocator)
+		cli.usage(command.leaf, &b)
+		return job_reply(strings.to_string(b))
+	}
+	buffer: [CATALOG_PATH_MAX + 1]u8
+	if posix.getcwd(raw_data(buffer[:]), len(buffer)) == nil {return job_error("unsafe working directory")}
+	cwd := string(cstring(&buffer[0]))
+	if .Working_Dir in command.present {
+		resolved, fine := sc.resolve_path(cwd, command.values[.Working_Dir], context.temp_allocator)
+		if !fine {return job_error("unsafe working directory")}
+		cwd = resolved
+	}
+	job_root, rooted := job_state_root(&command, cwd)
+	if !rooted {return job_error("unsafe state path")}
+	switch command.leaf {
+	case .Submit:
+		return job_submit(&command, cwd, job_root)
+	case .Reconcile:
+		return job_reconcile(&command, job_root)
+	case .Execute:
+		return specialist_execute(&command, cwd, job_root)
+	case .Serve:
+		return specialist_serve(&command, cwd, job_root)
+	case .Smoke:
+		store, status := host.open_store(job_root, .Create, catalog_directory)
+		if status != .Ok {return job_error(job_status_text(status))}
+		defer host.close_store(&store)
+		if checked := host.smoke(&store); checked != .Ok {return job_error(job_status_text(checked))}
+		return job_reply("{\"state\":\"running\",\"store\":\"ok\",\"version\":2}\n")
+	case .Status, .Cancel:
+		access := host.Access.Read if command.leaf == .Status else host.Access.Write
+		store, status := host.open_store(job_root, access, catalog_directory)
+		if status != .Ok {return job_error(job_status_text(status))}
+		defer host.close_store(&store)
+		task: host.Task
+		if command.leaf == .Status {
+			task, status = host.task_read(&store, command.id)
+		} else {
+			task, status = host.cancel(&store, command.id)
+		}
+		if status != .Ok {return job_error(job_status_text(status))}
+		return job_task_reply(command.id, task)
+	}
+	return 2
+}

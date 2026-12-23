@@ -197,8 +197,8 @@ id_hex :: proc(id: u64) -> (name: [16]u8) {
 
 // Binding, exactly 232 bytes: magic, the 144-byte runstore header, boot
 // UUID, grant fingerprint, then SHA-256 of all preceding bytes.
-build_binding :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
-	return build_binding_magic(BINDING_MAGIC, header, boot, fingerprint)
+build_binding :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8, contract := st.Contract.V1) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding_magic(BINDING_MAGIC, header, boot, fingerprint, contract)
 }
 
 // Model-switch runs use the dedicated binding version: identical layout, but
@@ -264,8 +264,8 @@ decode_binding_review :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, 
 }
 
 @(private)
-build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
-	enc, ok := st.encode_header(header)
+build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, contract := st.Contract.V1) -> ([BINDING_BYTES]u8, bool) {
+	enc, ok := st.encode_header(header, contract)
 	if !ok {
 		return {}, false
 	}
@@ -282,24 +282,52 @@ build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fing
 }
 
 decode_binding :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
+	header, boot, fingerprint, _, ok = decode_binding_contract(bytes)
+	return
+}
+
+// Same checks, and also reports the framing contract the embedded hashed
+// header declares. A caller that opens a journal passes it on to the store.
+// Argv never selects it. This is not the window selector decode_binding_any.
+decode_binding_contract :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, contract: st.Contract, ok: bool) {
 	// The envelope (layout and digest) is shared by plain, plan and derived
 	// magics. Which policy the magic means is decided by the caller.
 	if kind, _ := binding_class(bytes); kind == .Invalid && !binding_is_derived(bytes) {
+		return {}, {}, {}, {}, false
+	}
+	return decode_binding_envelope(bytes)
+}
+
+// Layout, checksum and header only. The caller has already classified the
+// magic, so a catalog binding decodes here and never through decode_binding.
+// A catalog binding only ever carries the version one contract.
+@(private)
+decode_binding_body :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, ok: bool) {
+	h, b, fp, contract, valid := decode_binding_envelope(bytes)
+	if !valid || contract != .V1 {
 		return {}, {}, {}, false
+	}
+	return h, b, fp, true
+}
+
+@(private)
+decode_binding_envelope :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, fingerprint: [32]u8, contract: st.Contract, ok: bool) {
+	if len(bytes) != BINDING_BYTES {
+		return {}, {}, {}, {}, false
 	}
 	digest := sha256(bytes[:200])
 	for b, i in digest {
 		if b != bytes[200 + i] {
-			return {}, {}, {}, false
+			return {}, {}, {}, {}, false
 		}
 	}
-	h, hok := st.decode_header(bytes[8:8 + st.HEADER_BYTES])
+	h, c, hok := st.decode_header_any(bytes[8:8 + st.HEADER_BYTES])
 	if !hok {
-		return {}, {}, {}, false
+		return {}, {}, {}, {}, false
 	}
 	copy(boot[:], bytes[152:168])
 	copy(fingerprint[:], bytes[168:200])
-	return h, boot, fingerprint, true
+	return h, boot, fingerprint, c, true
 }
 
 @(private)

@@ -218,4 +218,141 @@ example : allowed ⟨true, true, true, true, true, true, true, true, true, false
 example : adopt 1 4 = some 2 := by decide
 example : adopt 4 4 = none := by decide
 
+/-! ## Derived children
+
+The observations are assumed authentic. Native replay, locking and persistence
+are covered by process cases. The checks mirror `derived_eligible` and
+`derived_publish_allowed`. -/
+
+structure Generation where
+  run : Nat
+  revision : Nat
+  definition : Nat
+  policy : Nat
+  digest : Nat
+  ticket : Nat
+  attempt : Nat
+  deriving DecidableEq
+
+structure Evidence where
+  generation : Generation
+  lineage : Nat
+  parent : Nat
+  parentRevision : Nat
+  parentChain : Nat
+  deriving DecidableEq
+
+structure Approval where
+  repo : Bool
+  grant : Bool
+  parentGrant : Bool
+  policy : Bool
+
+inductive Reason where
+  | none
+  | identity
+  | lineage
+  | grant
+  | unsupportedPolicy
+  deriving DecidableEq
+
+def eligible (e o : Evidence) (a : Approval) : Reason :=
+  if e.generation ≠ o.generation then Reason.identity
+  else if e.lineage ≠ o.lineage ∨ e.parent ≠ o.parent ∨ e.parentRevision ≠ o.parentRevision ∨
+      e.parentChain ≠ o.parentChain then Reason.lineage
+  else if a.repo = false ∨ a.grant = false then Reason.grant
+  else if a.policy = false then Reason.unsupportedPolicy
+  else Reason.none
+
+theorem eligible_exact (e o : Evidence) (a : Approval) (h : eligible e o a = Reason.none) :
+    e = o ∧ a.repo = true ∧ a.grant = true ∧ a.policy = true := by
+  unfold eligible at h
+  split at h
+  · cases h
+  rename_i hg
+  split at h
+  · cases h
+  rename_i hl
+  split at h
+  · cases h
+  rename_i ha
+  split at h
+  · cases h
+  rename_i hp
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · obtain ⟨eg, el, epa, erv, ec⟩ := e
+    obtain ⟨og, ol, opa, orv, oc⟩ := o
+    simp at hg hl
+    simp [hg, hl]
+  · cases hr : a.repo
+    · exact absurd (Or.inl hr) ha
+    · rfl
+  · cases hr : a.grant
+    · exact absurd (Or.inr hr) ha
+    · rfl
+  · cases hr : a.policy
+    · exact absurd hr hp
+    · rfl
+
+/-- The authority of a parent never replaces the grant of the child. -/
+theorem parent_authority_insufficient (e o : Evidence) (a : Approval) (h : a.grant = false) :
+    eligible e o a ≠ Reason.none := by
+  intro hc
+  have := (eligible_exact e o a hc).2.2.1
+  rw [h] at this
+  cases this
+
+def derivedStep (g : Guards) (e o : Evidence) (a : Approval) (act : Act) (refs : Nat → Nat)
+    (q : Req) : Nat → Nat :=
+  if eligible e o a = Reason.none then casStep g act refs q else refs
+
+/-- A derived commit implies exact child evidence with its policy, every
+approval, a live exact claim and the predecessor at the tip. -/
+theorem derived_commit (g : Guards) (e o : Evidence) (a : Approval) (act : Act) (refs : Nat → Nat)
+    (q : Req) (h : derivedStep g e o a act refs q ≠ refs) :
+    e = o ∧ a.repo = true ∧ a.grant = true ∧ a.policy = true ∧ spec g ∧ act = Act.sendCas ∧
+      refs q.ref = q.p ∧ derivedStep g e o a act refs q q.ref = q.c ∧
+      ∀ x, x ≠ q.ref → derivedStep g e o a act refs q x = refs x := by
+  by_cases he : eligible e o a = Reason.none
+  · have step : derivedStep g e o a act refs q = casStep g act refs q := by
+      unfold derivedStep
+      simp [he]
+    rw [step] at h ⊢
+    have x := eligible_exact e o a he
+    have y := cas_effect g act refs q h
+    exact ⟨x.1, x.2.1, x.2.2.1, x.2.2.2, (allowed_iff g).1 y.1, y.2.1, y.2.2.1, y.2.2.2.1, y.2.2.2.2⟩
+  · have step : derivedStep g e o a act refs q = refs := by
+      unfold derivedStep
+      simp [he]
+    exact absurd step h
+
+theorem derived_denied_preserves (g : Guards) (e o : Evidence) (a : Approval) (act : Act)
+    (refs : Nat → Nat) (q : Req) (h : eligible e o a ≠ Reason.none) :
+    derivedStep g e o a act refs q = refs := by
+  unfold derivedStep
+  simp [h]
+
+theorem derived_reconcile_at_successor_preserves (p : Bool) (ph : Phase) (g : Guards)
+    (e o : Evidence) (a : Approval) (refs : Nat → Nat) (q : Req) :
+    derivedStep g e o a (observe p ph Tip.isC) refs q = refs := by
+  unfold derivedStep
+  split
+  · exact reconcile_at_successor_preserves p ph g refs q
+  · rfl
+
+-- The same vectors as the Odin tests.
+def childVector : Evidence := ⟨⟨8, 3, 0, 0, 0, 1, 1⟩, 0, 7, 5, 0⟩
+def fullApproval : Approval := ⟨true, true, true, true⟩
+
+example : eligible childVector childVector fullApproval = Reason.none := by decide
+example : eligible childVector { childVector with generation := ⟨9, 3, 0, 0, 0, 1, 1⟩ } fullApproval = Reason.identity := by decide
+example : eligible childVector { childVector with generation := ⟨8, 3, 0, 1, 0, 1, 1⟩ } fullApproval = Reason.identity := by decide
+example : eligible childVector { childVector with lineage := 1 } fullApproval = Reason.lineage := by decide
+example : eligible childVector { childVector with parent := 6 } fullApproval = Reason.lineage := by decide
+example : eligible childVector { childVector with parentRevision := 6 } fullApproval = Reason.lineage := by decide
+example : eligible childVector { childVector with parentChain := 1 } fullApproval = Reason.lineage := by decide
+example : eligible childVector childVector ⟨false, true, true, true⟩ = Reason.grant := by decide
+example : eligible childVector childVector ⟨true, false, true, true⟩ = Reason.grant := by decide
+example : eligible childVector childVector ⟨true, true, true, false⟩ = Reason.unsupportedPolicy := by decide
+
 end Verified

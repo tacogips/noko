@@ -1,0 +1,385 @@
+#+build darwin
+package meshstore
+
+// Public writers and typed readers. Arguments are borrowed for the call. Every
+// column is copied before its statement steps again. On a returned error the
+// result value holds nothing the caller may use or destroy.
+
+import rules "../meshrules"
+import "core:mem"
+
+// Insert or replace the local configuration. A changed role or environment
+// needs reset, and reset alone confirms deletion of all peer state and queues.
+initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal: rules.Refusal, err: Error) {
+	if !rules.env_valid(config.env_id) || !rules.socket_valid(config.socket) {
+		return .None, .Invalid
+	}
+	if config.role == .Sub && !config.has_listen {
+		return .None, .Invalid
+	}
+	if config.has_listen {
+		address, ok := rules.parse_socket_addr(config.listen)
+		if !ok || !rules.is_tailnet(address) {
+			return .None, .Invalid
+		}
+	}
+	c, _ := open_conn(root, .Init) or_return
+	defer close_conn(&c)
+
+	facts := rules.Init_Facts{reset = reset}
+	{
+		stmt := prepare(c.db, "SELECT role, env_id FROM mesh_config WHERE singleton=1", nil) or_return
+		defer sqlite3_finalize(stmt)
+		more := next_row(stmt) or_return
+		if more {
+			role := col_view(stmt, 0) or_return
+			env := col_view(stmt, 1) or_return
+			facts.exists = true
+			facts.same_role = role == rules.role_name(config.role)
+			facts.same_env = env == config.env_id
+		}
+	}
+	verdict := rules.decide_init(facts)
+	if verdict.refusal != .None {
+		return verdict.refusal, .None
+	}
+	if verdict.clear {
+		statements := [?]cstring {
+			"DELETE FROM mesh_peer_addrs",
+			"DELETE FROM peer_bindings",
+			"DELETE FROM peers",
+			"DELETE FROM telemetry_cache",
+			"DELETE FROM delegate_policy",
+			"DELETE FROM outbox",
+			"DELETE FROM dead_letters",
+		}
+		for sql in statements {
+			change(c.db, sql) or_return
+		}
+	}
+	listen: Arg
+	if config.has_listen {
+		listen = config.listen
+	}
+	change(c.db, "INSERT INTO mesh_config(singleton,env_id,role,listen,tailscale_socket) VALUES(1,?1,?2,?3,?4) ON CONFLICT(singleton) DO UPDATE SET env_id=excluded.env_id,role=excluded.role,listen=excluded.listen,tailscale_socket=excluded.tailscale_socket", config.env_id, rules.role_name(config.role), listen, config.socket) or_return
+	commit(&c) or_return
+	return .None, .None
+}
+
+// Enroll a peer, or refresh only its address when the identity is unchanged.
+peer_add :: proc(root, env, peer_id: string, role: rules.Role, has_addr: bool, addr: string) -> (refusal: rules.Refusal, err: Error) {
+	if !rules.env_valid(env) || !rules.peer_valid(peer_id) {
+		return .None, .Invalid
+	}
+	if has_addr {
+		if _, ok := rules.parse_socket_addr(addr); !ok {
+			return .None, .Invalid
+		}
+	}
+	c, present := open_conn(root, .Write) or_return
+	if !present {
+		return .Not_Initialized, .None
+	}
+	defer close_conn(&c)
+
+	facts := rules.Add_Facts{has_addr = has_addr}
+	{
+		stmt := prepare(c.db, "SELECT role, env_id FROM mesh_config WHERE singleton=1", nil) or_return
+		defer sqlite3_finalize(stmt)
+		more := next_row(stmt) or_return
+		if more {
+			local_role := col_view(stmt, 0) or_return
+			local_env := col_view(stmt, 1) or_return
+			facts.initialized = true
+			facts.is_local_env = env == local_env
+			facts.opposite_role = rules.role_name(role) != local_role
+			facts.local_is_main = local_role == rules.ROLE_MAIN
+		}
+	}
+	{
+		stmt := prepare(c.db, "SELECT peer_id, role FROM peers WHERE env_id=?1", {env}) or_return
+		defer sqlite3_finalize(stmt)
+		more := next_row(stmt) or_return
+		if more {
+			old_id := col_view(stmt, 0) or_return
+			old_role := col_view(stmt, 1) or_return
+			facts.enrolled = true
+			facts.same_identity = old_id == peer_id && old_role == rules.role_name(role)
+		}
+	}
+	taken := scalar(c.db, "SELECT count(*) FROM peers WHERE peer_id=?1 AND env_id<>?2", peer_id, env) or_return
+	bound := scalar(c.db, "SELECT count(*) FROM peer_bindings WHERE (env_id=?1 AND peer_id<>?2) OR (env_id<>?1 AND peer_id=?2)", env, peer_id) or_return
+	facts.peer_id_taken = taken != 0
+	facts.binding_conflict = bound != 0
+
+	verdict := rules.decide_add(facts)
+	if verdict.refusal != .None {
+		return verdict.refusal, .None
+	}
+	if verdict.insert {
+		change(c.db, "INSERT INTO peers(env_id,peer_id,role) VALUES(?1,?2,?3)", env, peer_id, rules.role_name(role)) or_return
+	}
+	address: Arg
+	if has_addr {
+		address = addr
+	}
+	change(c.db, "INSERT INTO mesh_peer_addrs(env_id,addr) VALUES(?1,?2) ON CONFLICT(env_id) DO UPDATE SET addr=excluded.addr", env, address) or_return
+	commit(&c) or_return
+	return .None, .None
+}
+
+// Delete one environment. A missing store or peer is success. Queues remain.
+peer_remove :: proc(root, env: string) -> (err: Error) {
+	if !rules.env_valid(env) {
+		return .Invalid
+	}
+	c, present := open_conn(root, .Write) or_return
+	if !present {
+		return .None
+	}
+	defer close_conn(&c)
+	statements := [?]cstring {
+		"DELETE FROM peer_bindings WHERE env_id=?1",
+		"DELETE FROM mesh_peer_addrs WHERE env_id=?1",
+		"DELETE FROM telemetry_cache WHERE env=?1",
+		"DELETE FROM delegate_policy WHERE env=?1",
+		"DELETE FROM peers WHERE env_id=?1",
+	}
+	for sql in statements {
+		change(c.db, sql, env) or_return
+	}
+	return commit(&c)
+}
+
+// Replace the ordered tag list of an enrolled peer.
+policy_set :: proc(root, env: string, tags: []string) -> (refusal: rules.Refusal, err: Error) {
+	if !rules.env_valid(env) || !rules.tags_valid(tags) {
+		return .None, .Invalid
+	}
+	c, present := open_conn(root, .Write) or_return
+	if !present {
+		return rules.decide_policy(false), .None
+	}
+	defer close_conn(&c)
+	enrolled := scalar(c.db, "SELECT count(*) FROM peers WHERE env_id=?1", env) or_return
+	refusal = rules.decide_policy(enrolled != 0)
+	if refusal != .None {
+		return refusal, .None
+	}
+	// Valid tags hold no byte that needs a JSON escape. The buffer holds the
+	// largest admitted list, so encoding cannot fail or drop bytes.
+	raw: [rules.TAGS_MAX * (rules.TAG_MAX + 3) + 1]u8
+	raw[0] = '['
+	n := 1
+	for tag, i in tags {
+		if i > 0 {
+			raw[n] = ','
+			n += 1
+		}
+		raw[n] = '"'
+		n += 1
+		n += copy(raw[n:], tag)
+		raw[n] = '"'
+		n += 1
+	}
+	raw[n] = ']'
+	n += 1
+	change(c.db, "INSERT INTO delegate_policy(env,allow_tags) VALUES(?1,?2) ON CONFLICT(env) DO UPDATE SET allow_tags=excluded.allow_tags", env, string(raw[:n])) or_return
+	commit(&c) or_return
+	return .None, .None
+}
+
+read_config :: proc(root: string, allocator := context.allocator) -> (config: Config, found: bool, err: Error) {
+	config.allocator = allocator
+	defer if err != .None {
+		config_destroy(&config)
+	}
+	c, present := open_conn(root, .Read) or_return
+	if !present {
+		return
+	}
+	defer close_conn(&c)
+	stmt := prepare(c.db, "SELECT env_id,role,listen,tailscale_socket FROM mesh_config WHERE singleton=1", nil) or_return
+	defer sqlite3_finalize(stmt)
+	more := next_row(stmt) or_return
+	if !more {
+		return
+	}
+	config.env_id = col_owned(stmt, 0, allocator) or_return
+	role := col_view(stmt, 1) or_return
+	parsed, ok := rules.role_parse(role)
+	if !ok {
+		return config, false, .Corrupt
+	}
+	config.role = parsed
+	if !col_is_null(stmt, 2) {
+		config.listen = col_owned(stmt, 2, allocator) or_return
+		config.has_listen = true
+	}
+	config.socket = col_owned(stmt, 3, allocator) or_return
+	return config, true, .None
+}
+
+@(private)
+read_peer :: proc(stmt: rawptr, p: ^Peer, allocator: mem.Allocator) -> Error {
+	p.env_id = col_owned(stmt, 0, allocator) or_return
+	p.peer_id = col_owned(stmt, 1, allocator) or_return
+	role := col_view(stmt, 2) or_return
+	parsed, ok := rules.role_parse(role)
+	if !ok || !rules.env_valid(p.env_id) || !rules.peer_valid(p.peer_id) {
+		return .Corrupt
+	}
+	p.role = parsed
+	if !col_is_null(stmt, 3) {
+		p.addr = col_owned(stmt, 3, allocator) or_return
+		p.has_addr = true
+		if _, good := rules.parse_socket_addr(p.addr); !good {
+			return .Corrupt
+		}
+	}
+	if !col_is_null(stmt, 4) {
+		p.received_at_ms = col_int(stmt, 4) or_return
+		raw := col_view(stmt, 5) or_return
+		snapshot := decode_snapshot(raw, allocator) or_return
+		defer snapshot_free(&snapshot, allocator)
+		if snapshot.node_id != p.env_id || snapshot.role != p.role {
+			return .Corrupt
+		}
+		p.active_drones = snapshot.active_drones
+		p.has_telemetry = true
+	}
+	p.dead_letters = col_int(stmt, 6) or_return
+	return .None
+}
+
+// Every peer in binary environment order, with its cache and dead letter count.
+read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_List, err: Error) {
+	rows, aerr := make([dynamic]Peer, allocator)
+	if aerr != nil {
+		return {}, .Out_Of_Memory
+	}
+	list = Peer_List{rows = rows, allocator = allocator}
+	defer if err != .None {
+		peers_destroy(&list)
+	}
+	c, present := open_conn(root, .Read) or_return
+	if !present {
+		return
+	}
+	defer close_conn(&c)
+	stmt := prepare(c.db, "SELECT p.env_id,p.peer_id,p.role,a.addr,t.received_at,t.snapshot,(SELECT count(*) FROM dead_letters d WHERE d.target_env=p.env_id) FROM peers p LEFT JOIN mesh_peer_addrs a ON a.env_id=p.env_id LEFT JOIN telemetry_cache t ON t.env=p.env_id ORDER BY p.env_id COLLATE BINARY", nil) or_return
+	defer sqlite3_finalize(stmt)
+	for {
+		more := next_row(stmt) or_return
+		if !more {
+			break
+		}
+		peer: Peer
+		if failed := read_peer(stmt, &peer, allocator); failed != .None {
+			peer_free(peer, allocator)
+			return list, failed
+		}
+		if _, e := append(&list.rows, peer); e != nil {
+			peer_free(peer, allocator)
+			return list, .Out_Of_Memory
+		}
+	}
+	return
+}
+
+// The ordered tags of one node. A missing policy is an empty list.
+read_policy :: proc(root, env: string, allocator := context.allocator) -> (policy: Policy, found: bool, err: Error) {
+	if !rules.env_valid(env) {
+		return {}, false, .Invalid
+	}
+	policy.allocator = allocator
+	c, present := open_conn(root, .Read) or_return
+	if !present {
+		return
+	}
+	defer close_conn(&c)
+	stmt := prepare(c.db, "SELECT allow_tags FROM delegate_policy WHERE env=?1", {env}) or_return
+	defer sqlite3_finalize(stmt)
+	more := next_row(stmt) or_return
+	if !more {
+		return
+	}
+	raw := col_view(stmt, 0) or_return
+	policy.tags = decode_tags(raw, allocator) or_return
+	return policy, true, .None
+}
+
+@(private)
+read_entry :: proc(db, stmt: rawptr, row: ^Telemetry, allocator: mem.Allocator) -> Error {
+	row.node = col_owned(stmt, 0, allocator) or_return
+	if !rules.env_valid(row.node) {
+		return .Corrupt
+	}
+	raw := col_view(stmt, 1) or_return
+	row.received_at_ms = col_int(stmt, 2) or_return
+	row.snapshot = decode_snapshot(raw, allocator) or_return
+	if row.snapshot.node_id != row.node {
+		return .Corrupt
+	}
+	peer := prepare(db, "SELECT role FROM peers WHERE env_id=?1", {row.node}) or_return
+	defer sqlite3_finalize(peer)
+	more := next_row(peer) or_return
+	if more {
+		role := col_view(peer, 0) or_return
+		if role != rules.role_name(row.snapshot.role) {
+			return .Corrupt
+		}
+	}
+	return .None
+}
+
+@(private)
+entry_free :: proc(row: ^Telemetry, allocator: mem.Allocator) {
+	delete(row.node, allocator)
+	snapshot_free(&row.snapshot, allocator)
+}
+
+// Cached snapshots, independent of peers. The filter applies before decoding.
+read_telemetry :: proc(root: string, filtered: bool, node: string, allocator := context.allocator) -> (list: Telemetry_List, err: Error) {
+	if filtered && !rules.env_valid(node) {
+		return {}, .Invalid
+	}
+	rows, aerr := make([dynamic]Telemetry, allocator)
+	if aerr != nil {
+		return {}, .Out_Of_Memory
+	}
+	list = Telemetry_List{rows = rows, allocator = allocator}
+	defer if err != .None {
+		telemetry_destroy(&list)
+	}
+	c, present := open_conn(root, .Read) or_return
+	if !present {
+		return
+	}
+	defer close_conn(&c)
+	sql: cstring = "SELECT env,snapshot,received_at FROM telemetry_cache ORDER BY env COLLATE BINARY"
+	args: []Arg
+	chosen := [1]Arg{node}
+	if filtered {
+		sql = "SELECT env,snapshot,received_at FROM telemetry_cache WHERE env=?1"
+		args = chosen[:]
+	}
+	stmt := prepare(c.db, sql, args) or_return
+	defer sqlite3_finalize(stmt)
+	for {
+		more := next_row(stmt) or_return
+		if !more {
+			break
+		}
+		row: Telemetry
+		if failed := read_entry(c.db, stmt, &row, allocator); failed != .None {
+			entry_free(&row, allocator)
+			return list, failed
+		}
+		if _, e := append(&list.rows, row); e != nil {
+			entry_free(&row, allocator)
+			return list, .Out_Of_Memory
+		}
+	}
+	return
+}

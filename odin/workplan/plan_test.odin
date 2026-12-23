@@ -155,6 +155,11 @@ every_edit_dispatches_its_own_command :: proc(t: ^testing.T) {
 		Link_Req{tp, 2, 3},
 		Comment_Req{topic = tp, task = 2, body = "b", reply = 1},
 		Promote_Req{tp, 2, 1},
+		External_Link_Req{tp, 2, .Note, "n"},
+		Unlink_Req{tp, 2, 3},
+		Depend_Req{tp, 2, 3},
+		Undepend_Req{tp, 2, 3},
+		Unblock_Req{topic = tp, task = 2, revision = 0},
 	}
 	for req in reqs {
 		op, _ := operation_of(req)
@@ -172,6 +177,11 @@ every_edit_dispatches_its_own_command :: proc(t: ^testing.T) {
 		case wb.Add_Link: matches = op == .Link
 		case wb.Add_Comment: matches = op == .Comment
 		case wb.Promote: matches = op == .Promote
+		case wb.Add_External: matches = op == .Link && c.task == 2 && c.kind == .Note && c.target == "n"
+		case wb.Remove_Link: matches = op == .Unlink && c.from == 2 && c.to == 3
+		case wb.Add_Dependency: matches = op == .Depend && c.task == 2 && c.required == 3
+		case wb.Remove_Dependency: matches = op == .Undepend && c.task == 2 && c.required == 3
+		case wb.Unblock: matches = op == .Unblock && c.id == 2
 		}
 		testing.expectf(t, matches, "wrong command for %v", op)
 	}

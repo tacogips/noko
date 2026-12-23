@@ -8,6 +8,10 @@ import "core:sys/posix"
 
 // inspect admits the stored settings without creating anything.
 inspect :: proc(loc: ^Locator) -> (s: Settings, r: Reason) {
+	if loc.valid {
+		if owner_bypass(loc) {return {}, .Unsafe}
+		if root_adopted(locator_root(loc)) {return owner_inspect(loc)}
+	}
 	p: Profile
 	if r = open_profile(loc, &p); r != .None {return {}, r}
 	defer profile_close(&p)
@@ -18,6 +22,12 @@ inspect :: proc(loc: ^Locator) -> (s: Settings, r: Reason) {
 // one without settings) and publishes revision 1 exclusively.
 init :: proc(loc: ^Locator) -> (s: Settings, r: Reason) {
 	if !loc.valid {return {}, .Bad_Locator}
+	if owner_bypass(loc) {return {}, .Unsafe}
+	// An adopted ROOT gains members only through the owner.
+	if root_adopted(locator_root(loc)) {
+		if _, found := owner_inspect(loc); found == .None {return {}, .Exists}
+		return {}, .Invalid
+	}
 	p := Profile{root = -1, dir = -1}
 	rfd, dev, wr := walk_private_dir(locator_root(loc))
 	if wr != .None {return {}, wr}
@@ -50,18 +60,71 @@ init :: proc(loc: ^Locator) -> (s: Settings, r: Reason) {
 	return s, .None
 }
 
+@(private = "file")
+Leaf_Change :: struct {
+	key:   Key,
+	value: string,
+}
+
 // set replaces one allowlisted key if expected is the stored revision.
 set :: proc(loc: ^Locator, key: Key, value: string, expected: u64) -> (s: Settings, r: Reason) {
 	if key == .None {return {}, .Bad_Key}
 	if !valid_leaf(value) {return {}, .Bad_Value}
 	if expected == 0 {return {}, .Bad_Revision}
+	if loc.valid {
+		if owner_bypass(loc) {return {}, .Unsafe}
+		if root_adopted(locator_root(loc)) {
+			leaf := Leaf_Change{key, value}
+			return owner_update(loc, expected, proc(ctx: rawptr, settings: ^Settings) -> Reason {
+				edit := cast(^Leaf_Change)ctx
+				target := &settings.run_store
+				if edit.key == .Artifact_Root {target = &settings.artifact_root}
+				if !set_leaf(target, edit.value) || !leaves_distinct(settings) {return .Bad_Value}
+				return .None
+			}, &leaf)
+		}
+	}
 	p: Profile
 	if r = open_profile(loc, &p); r != .None {return {}, r}
 	defer profile_close(&p)
 	if r = lock_profile(&p); r != .None {return {}, r}
+	// A conversion may have finished while this writer waited.
+	if owner_bypass(loc) || root_adopted(locator_root(loc)) {return {}, .Busy}
 	cur: Settings
 	if cur, r = read_settings(&p); r != .None {return {}, r}
 	next, dr := decide_set(cur, expected, key, value)
+	if dr != .None {return {}, dr}
+	if r = publish(&p, &next, false); r != .None {
+		if r == .Uncertain {return next, r}
+		return {}, r
+	}
+	return next, .None
+}
+
+// set_appearance publishes one color under the same exclusive lock and writer
+// as set. expected_profile must equal the bound name. A result other than
+// .None and .Uncertain left the settings bytes unchanged.
+set_appearance :: proc(loc: ^Locator, expected_profile: string, change: Appearance_Change) -> (s: Settings, r: Reason) {
+	if !loc.valid {return {}, .Bad_Locator}
+	if !appearance_name_ok(locator_name(loc), expected_profile) {return {}, .Bad_Profile}
+	if change.color == .Unset {return {}, .Bad_Value}
+	if change.expected == 0 {return {}, .Bad_Revision}
+	if owner_bypass(loc) {return {}, .Unsafe}
+	if root_adopted(locator_root(loc)) {
+		color := change.color
+		return owner_update(loc, change.expected, proc(ctx: rawptr, settings: ^Settings) -> Reason {
+			settings.color = (cast(^Color)ctx)^
+			return .None
+		}, &color)
+	}
+	p: Profile
+	if r = open_profile(loc, &p); r != .None {return {}, r}
+	defer profile_close(&p)
+	if r = lock_profile(&p); r != .None {return {}, r}
+	if owner_bypass(loc) || root_adopted(locator_root(loc)) {return {}, .Busy}
+	cur: Settings
+	if cur, r = read_settings(&p); r != .None {return {}, r}
+	next, dr := decide_appearance(cur, locator_name(loc), expected_profile, change)
 	if dr != .None {return {}, dr}
 	if r = publish(&p, &next, false); r != .None {
 		if r == .Uncertain {return next, r}
@@ -225,7 +288,18 @@ diagnose :: proc(loc: ^Locator) -> Diagnosis {
 		finish(&d)
 		return d
 	}
-	rfd, dev, rr := walk_private_dir(locator_root(loc))
+	// An adopted member's settings come from the owner and its data
+	// directories may live in a generation.
+	shared_settings: Settings
+	shared_reason := Reason.None
+	adopted := root_adopted(locator_root(loc))
+	base_buf: [MAX_PATH_BYTES]u8
+	base := locator_root(loc)
+	if adopted {
+		shared_settings, shared_reason = owner_inspect(loc)
+		if moved, ok := data_root(loc, base_buf[:]); ok {base = moved}
+	}
+	rfd, dev, rr := walk_private_dir(base)
 	d.status[Check_Id.Root] = status_of(rr)
 	if rr != .None {
 		finish(&d)
@@ -233,7 +307,7 @@ diagnose :: proc(loc: ^Locator) -> Diagnosis {
 	}
 	p.root, p.device = rfd, dev
 	defer profile_close(&p)
-	full, ok := join_path(p.path_buf[:], locator_root(loc), locator_name(loc), "")
+	full, ok := join_path(p.path_buf[:], base, locator_name(loc), "")
 	if !ok {
 		d.status[Check_Id.Profile] = .Invalid
 		finish(&d)
@@ -247,7 +321,8 @@ diagnose :: proc(loc: ^Locator) -> Diagnosis {
 		return d
 	}
 	p.dir = dfd
-	s, sr := read_settings(&p)
+	s, sr := shared_settings, shared_reason
+	if !adopted {s, sr = read_settings(&p)}
 	d.status[Check_Id.Settings] = status_of(sr)
 	if sr == .None {
 		d.settings, d.has_settings = s, true

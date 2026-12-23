@@ -24,6 +24,8 @@ restart is another process without the variable. Evidence
 No sleeps are evidence. A child that survives its crashed parent is awaited by
 its process state, then reaped by this script.
 """
+import hashlib
+import json
 import os
 import subprocess
 import sys
@@ -60,8 +62,8 @@ def crash_run(c, point, occurrence):
 
 def quiesce(c, label):
     """Waits until no fixture child of the case runs. Children without a hold end on their own."""
-    end = time.time() + QUIESCE_SECONDS
-    while time.time() < end and c.survivors():
+    end = time.monotonic() + QUIESCE_SECONDS
+    while time.monotonic() < end and c.survivors():
         time.sleep(cc.POLL_SECONDS)
     left = c.survivors()
     if left:
@@ -306,6 +308,325 @@ def case_join_cuts():
                   f"[{mode}] the terminal sink is published once from the settled join without relaunch: {code} {err!r}")
         else:
             check(cause(v0) == "succeeded", f"[{mode}] a cut after the terminal commit is already frozen")
+
+
+# --- strict driver clock -----------------------------------------------------------------------
+#
+# RH_FAKE_STRICT makes a requested sample mandatory. A refused request leaves with exit 45. Every
+# injected sample writes one evidence line, compared here with an independent read of the binding.
+
+CLOCK_EXIT = 45
+BINDING_BYTES = 232
+IMAGE_HEADER, IMAGE_FRAME, IMAGE_SEAL = 144, 1088, 80
+
+
+def binding_path(store, rid):
+    return Path(store) / f"h-{rid:016x}" / "binding"
+
+
+def binding_clock(path):
+    """(magic, start, duration) of a sealed binding, read without the code under test."""
+    data = path.read_bytes()
+    if len(data) != BINDING_BYTES or hashlib.sha256(data[:200]).digest() != data[200:]:
+        raise RuntimeError("fixture binding is not sealed")
+    return data[:8], int.from_bytes(data[96:104], "little"), int.from_bytes(data[104:112], "little")
+
+
+def record_times(c):
+    """now_ms of every record of the run journal, in order."""
+    data = (c.store / f"{c.rid:016x}" / "journal").read_bytes()
+    size = len(data) - IMAGE_HEADER - IMAGE_SEAL
+    if size < 0 or size % IMAGE_FRAME:
+        raise RuntimeError("partial journal")
+    bodies = (IMAGE_HEADER + i * IMAGE_FRAME + 14 for i in range(size // IMAGE_FRAME))
+    return [int.from_bytes(data[b + 88:b + 96], "little") for b in bodies]
+
+
+def clock_env(c, now, strict="immediate", store=None):
+    env = {"RH_STORE": str(store or c.store), "RH_RUN_ID": str(c.rid), "RH_FAKE_NOW": now,
+           "RH_FAKE_EVIDENCE": str(c.dir / "evidence.log")}
+    if strict:
+        env["RH_FAKE_STRICT"] = strict
+    return env
+
+
+def judge_evidence(c, label, now):
+    """Positive evidence of the injected samples. Returns the fixture start and duration."""
+    path = c.dir / "evidence.log"
+    rows = [line.split() for line in path.read_text().splitlines()] if path.exists() else []
+    _, start, duration = binding_clock(binding_path(c.store, c.rid))
+    check(rows != [], f"[{c.mode}] {label}: the driver recorded an injected sample")
+    for row in rows:
+        head = [now, str(c.rid), str(start), str(duration)]
+        ok = len(row) == 6 and row[:4] == head
+        if ok and now == "exact":
+            ok = row[4:] == [str(start + duration), "1"]
+        elif ok and now == "regress":
+            ok = start > 0 and row[4:] == [str(start - 1), "1"]
+        elif ok:
+            ok = row[5] == "0"
+        check(ok, f"[{c.mode}] {label}: evidence agrees with the fixture binding: {row} {start} {duration}")
+    return start, duration
+
+
+def judge_stop(c, label, v, uncertain):
+    """A frozen stop: no sink, join, repeat, later launch or survivor. Status and reopen agree."""
+    mode = c.mode
+    check(v is not None and sink_ref(v) is None and uncertain_items(v) == uncertain,
+          f"[{mode}] {label}: no sink and uncertain {uncertain}: {v and v.get('terminal')}")
+    events = c.events()
+    check(verdict(events)[2] == [] and verdict(events)[3] == 0 and c.survivors() == [],
+          f"[{mode}] {label}: no repeat, join or surviving worker")
+    scode, v1, serr = cut_state(c)
+    check(scode == 0 and v1 == v, f"[{mode}] {label}: status equals the stop: {scode} {serr!r}")
+    again = c.noko(c.resume_argv())
+    check(view(again[1]) == v and c.events() == events, f"[{mode}] {label}: a reopen repeats it and starts nothing")
+
+
+def case_strict_stop_cuts():
+    for mode in BINS:
+        for label, point, occurrence, now in (("exact-created", "after_create", 1, "exact"),
+                                              ("exact-reserved", "after_reserve", 2, "exact"),
+                                              ("regress-reserved", "after_reserve", 2, "regress"),
+                                              ("lost-reserved", "after_reserve", 2, "lost")):
+            c = serial(mode, label, point, occurrence)
+            scode, v0, _ = cut_state(c)
+            phase = [] if point == "after_create" else ["reserved"]
+            check(scode == 0 and v0 is not None and cause(v0) is None and phases(v0) == phase and c.events() == [],
+                  f"[{mode}] {label}: precondition: {scode} {v0 and phases(v0)}")
+            before = record_times(c)
+            code, out, err = c.noko(c.resume_argv(), env_extra=clock_env(c, now))
+            v = view(out)
+            check(code == cc.TIMEOUT_EXIT and v is not None and cause(v) == "timeout",
+                  f"[{mode}] {label}: timeout exit 124: {code} {err!r} {out[:160]!r}")
+            if v is None or v0 is None:
+                continue
+            check(v.get("used") == v0.get("used") and v.get("active") == [] and c.events() == [],
+                  f"[{mode}] {label}: charge unchanged, nothing replaced or started: {v0.get('used')} {v.get('used')}")
+            start, duration = judge_evidence(c, label, now)
+            times = record_times(c)
+            want = {"exact": start + duration, "regress": start - 1, "lost": before[-1] if before else None}[now]
+            check(times[:len(before)] == before and len(times) == len(before) + 1 and times[-1] == want,
+                  f"[{mode}] {label}: one stop record at time {want}: {before} {times}")
+            judge_stop(c, label, v, [])
+
+
+def case_cancel_wins_at_exact_expiry():
+    for mode in BINS:
+        c = serial(mode, "cancel-expiry", "after_reserve", 2)
+        code, out, err = c.noko(c.cancel_argv(), env_extra=clock_env(c, "exact"))
+        v = view(out)
+        check(code == 0 and err == b"" and v is not None and cause(v) == "cancelled",
+              f"[{mode}] cancel wins the exact expiry sample: {code} {err!r} {out[:160]!r}")
+        start, duration = judge_evidence(c, "cancel-expiry", "exact")
+        check(record_times(c)[-1] == start + duration, f"[{mode}] the cancel record carries the expiry instant")
+        judge_stop(c, "cancel-expiry", v, [])
+
+
+def case_exact_expiry_with_held_items():
+    for mode in BINS:
+        c = make("held-expiry", mode)
+        c.control(hold={0: "release", 1: "release"})
+        c.write_plan(plan(tokens(3), worker="agent"))
+        gate = c.dir / "gate"
+        env = {**clock_env(c, "exact", strict="gated"), "RH_FAKE_GATE": str(gate)}
+        p = c.spawn(c.run_argv(extra=["--deadline-ms", "120000"]), env_extra=env)
+        try:
+            held = wait_events(c, p, cc.all_of(has_start(0), has_start(1)))
+            check(held and p.poll() is None, f"[{mode}] held-expiry: the barrier was observed with a live owner")
+            check(not (c.dir / "evidence.log").exists(), f"[{mode}] held-expiry: nothing is injected before the gate")
+            gate.write_text("")
+            code, out, err = cc.finish(p)
+            v = view(out)
+            check(code == cc.TIMEOUT_EXIT and v is not None and cause(v) == "timeout",
+                  f"[{mode}] held-expiry: timeout exit 124: {code} {err!r} {out[:160]!r}")
+            started, finished, *_ = verdict(c.events())
+            check(sorted(started) == [0, 1] and finished == [], f"[{mode}] held-expiry: 0 and 1 unfinished: {started} {finished}")
+            judge_evidence(c, "held-expiry", "exact")
+            judge_stop(c, "held-expiry", v, [0, 1])
+        finally:
+            c.release_all(3)
+            cc.kill_group(p)
+            c.kill_orphans()
+
+
+def case_bootstrap_then_verified_injection():
+    for mode in BINS:
+        c = make("bootstrap-expiry", mode)
+        c.control()
+        c.write_plan(plan(tokens(2), worker="agent"))
+        code, out, err = c.noko(c.run_argv(), env_extra=clock_env(c, "exact", strict=None))
+        v = view(out)
+        check(code == cc.TIMEOUT_EXIT and v is not None and cause(v) == "timeout" and c.events() == [],
+              f"[{mode}] a fresh run bootstraps natively and then expires exactly: {code} {err!r} {out[:160]!r}")
+        judge_evidence(c, "bootstrap-expiry", "exact")
+
+
+def reseal(sealed, start):
+    """The binding with another start instant and both digests recomputed, so the decoder admits it."""
+    body = bytearray(sealed)
+    body[96:104] = start.to_bytes(8, "little")
+    body[120:152] = hashlib.sha256(body[8:120]).digest()
+    body[200:232] = hashlib.sha256(body[:200]).digest()
+    return bytes(body)
+
+
+def judge_refused_controls(c, sealed, head):
+    """Bad controls, a foreign run id and impossible arithmetic leave with the driver error."""
+    mode = c.mode
+    start = int.from_bytes(sealed[96:104], "little")
+    check(reseal(sealed, start) == sealed, f"[{mode}] the fixture sealer reproduces the production bytes")
+
+    def source(label, rid, data):
+        root = c.dir / f"source-{label}"
+        root.mkdir(mode=0o700)
+        target = binding_path(root, rid)
+        target.parent.mkdir(mode=0o700)
+        target.write_bytes(data)
+        return root
+
+    valid = clock_env(c, "exact")
+    foreign = c.rid + 1
+    rows = (("unknown-mode", {**valid, "RH_FAKE_NOW": "later"}),
+            ("unknown-strictness", {**valid, "RH_FAKE_STRICT": "sometimes"}),
+            ("strict-without-mode", {**valid, "RH_FAKE_NOW": ""}),
+            ("gate-unnamed", {**valid, "RH_FAKE_STRICT": "gated"}),
+            ("loss-not-strict", clock_env(c, "lost", strict=None)),
+            ("no-store", {**valid, "RH_STORE": ""}),
+            ("no-run-id", {**valid, "RH_RUN_ID": ""}),
+            ("padded-run-id", {**valid, "RH_RUN_ID": f"0{c.rid}"}),
+            ("no-evidence-path", {**valid, "RH_FAKE_EVIDENCE": ""}),
+            ("foreign-binding", {**valid, "RH_RUN_ID": str(foreign),
+                                 "RH_STORE": str(source("foreign", foreign, sealed))}),
+            ("overflow", {**valid, "RH_STORE": str(source("overflow", c.rid, reseal(sealed, 2 ** 64 - 1)))}),
+            ("underflow", {**clock_env(c, "regress"),
+                           "RH_STORE": str(source("underflow", c.rid, reseal(sealed, 0)))}))
+    for label, env in rows:
+        code, out, err = c.noko(c.resume_argv(), env_extra=env)
+        check(code == CLOCK_EXIT and out == b"", f"[{mode}] {label} is refused: {code} {err!r} {out[:80]!r}")
+        check(not (c.dir / "evidence.log").exists() and c.events() == [] and record_times(c) == head,
+              f"[{mode}] {label}: no sample, launch or record")
+
+
+def case_strict_read_refuses_bad_bindings():
+    """A fresh or corrupt clock source never yields a sample, so it cannot pass as exact expiry."""
+    for mode in BINS:
+        c = serial(mode, "clock-source", "after_create", 1)
+        sealed = binding_path(c.store, c.rid).read_bytes()
+        check(binding_clock(binding_path(c.store, c.rid))[0] == b"NOKOWIN1", f"[{mode}] the fixture is a window binding")
+        flipped = sealed[:100] + bytes([sealed[100] ^ 1]) + sealed[101:]
+        head = record_times(c)
+        for label, data, strict in (("fresh", None, "immediate"), ("corrupt", flipped, "immediate"),
+                                    ("short", sealed[:-1], "immediate"), ("long", sealed + b"\0", "immediate"),
+                                    ("corrupt-bootstrap", flipped, None)):
+            probe = c.dir / f"probe-{label}"
+            probe.mkdir(mode=0o700)
+            if data is not None:
+                target = binding_path(probe, c.rid)
+                target.parent.mkdir(mode=0o700)
+                target.write_bytes(data)
+            code, out, err = c.noko(c.resume_argv(), env_extra=clock_env(c, "exact", strict, store=probe))
+            check(code == CLOCK_EXIT and out == b"", f"[{mode}] {label} clock source is refused: {code} {err!r} {out[:80]!r}")
+            check(not (c.dir / "evidence.log").exists() and c.events() == [] and record_times(c) == head,
+                  f"[{mode}] {label}: no sample, launch or record")
+        judge_refused_controls(c, sealed, head)
+        # The same fixture with its own valid window binding is sampled.
+        code, out, err = c.noko(c.resume_argv(), env_extra=clock_env(c, "exact"))
+        check(code == cc.TIMEOUT_EXIT, f"[{mode}] the valid window binding is read: {code} {err!r}")
+        judge_evidence(c, "clock-source", "exact")
+
+        # Strict creation has no binding yet, so the first sample is refused.
+        c = make("strict-create", mode)
+        c.control()
+        c.write_plan(plan(tokens(2), worker="agent"))
+        code, out, err = c.noko(c.run_argv(), env_extra=clock_env(c, "exact"))
+        check(code == CLOCK_EXIT and out == b"" and c.events() == [] and not binding_path(c.store, c.rid).exists(),
+              f"[{mode}] strict creation publishes and starts nothing: {code} {err!r}")
+
+        # A corrupt binding is also refused by the ordinary reopen, with no clock control.
+        c = serial(mode, "corrupt-reopen", "after_create", 1)
+        target = binding_path(c.store, c.rid)
+        data = target.read_bytes()
+        target.write_bytes(data[:100] + bytes([data[100] ^ 1]) + data[101:])
+        code, out, err = c.noko(c.resume_argv())
+        check(code == cc.FAIL_EXIT and out == b"" and cc.ERROR_LINE.fullmatch(err) is not None and c.events() == [],
+              f"[{mode}] the ordinary reopen refuses a corrupt binding: {code} {err!r}")
+
+
+def case_strict_read_of_a_legacy_binding():
+    legacy = json.dumps({
+        "format": "noko-local-v1", "id": "demo", "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "go"}, {"id": "w", "kind": "pass"}, {"id": "j", "kind": "pass"}],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "each", "nodeId": "w"}, {"id": "end", "nodeId": "j"}],
+        "transitions": [{"fromStepId": "start", "target": {"kind": "fanout", "targetStepId": "each", "joinStepId": "end",
+                                                           "fanoutDecl": {"items": ["a", "b"], "concurrency": 2}}}]})
+    for mode in BINS:
+        c = make("legacy-expiry", mode)
+        c.write_plan(legacy)
+        code, out, err = c.noko(c.run_argv(grant=False, flag=False), env_extra={CRASH_ENV: "after_reserve:1"})
+        check(code == cc.CRASH_EXIT, f"[{mode}] the legacy run stopped at the cut: {code} {err!r}")
+        check(binding_clock(binding_path(c.store, c.rid))[0] != b"NOKOWIN1", f"[{mode}] the fixture is a legacy binding")
+        code, out, err = c.noko(c.resume_argv(grant=False, flag=False), env_extra=clock_env(c, "exact"))
+        v = view(out)
+        check(code == cc.TIMEOUT_EXIT and v is not None and cause(v) == "timeout" and sink_ref(v) is None,
+              f"[{mode}] the legacy binding is read and expires exactly: {code} {err!r} {out[:160]!r}")
+        judge_evidence(c, "legacy-expiry", "exact")
+
+
+# --- monotonic harness waits -------------------------------------------------------------------
+
+class FakeTime:
+    """Monotonic time that advances on every read. The wall clock fails on access."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        self.now += 1.0
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+    def time(self):
+        raise AssertionError("a wait read the wall clock")
+
+
+def case_waits_use_monotonic_time():
+    mode = next(iter(BINS))
+    c = make("waits", mode)
+    g = globals()
+    real = (g["time"], cc.time, cc.alive_here, g["check"])
+    complaints, got = [], {}
+
+    def elapsed(name, call):
+        fake = g["time"] = cc.time = FakeTime()
+        got[name] = (call(), fake.now)
+
+    try:
+        cc.alive_here = lambda pid, case_dir: False  # no real signal in this case
+        g["check"] = lambda cond, what: complaints.append(what) if not cond else None
+        c.events = lambda: []
+        c.survivors = lambda: [0]
+        elapsed("events-expire", lambda: wait_events(c, None, lambda ev: False, timeout=5))
+        elapsed("events-early", lambda: wait_events(c, None, lambda ev: True, timeout=5))
+        elapsed("orphans-expire", c.kill_orphans)
+        c.kill_orphans = lambda: 0
+        elapsed("quiesce-expire", lambda: quiesce(c, "waits"))
+        expired = len(complaints)
+        c.survivors = lambda: []
+        del c.kill_orphans
+        elapsed("orphans-early", c.kill_orphans)
+        elapsed("quiesce-early", lambda: quiesce(c, "waits"))
+    finally:
+        g["time"], cc.time, cc.alive_here, g["check"] = real
+    check(got["events-expire"][0] is False and 5 <= got["events-expire"][1] <= 10, f"wait_events expires: {got}")
+    check(got["events-early"][0] is True and got["events-early"][1] <= 3, f"wait_events ends early: {got}")
+    check(15 <= got["orphans-expire"][1] <= 20, f"kill_orphans expires: {got}")
+    check(QUIESCE_SECONDS <= got["quiesce-expire"][1] <= QUIESCE_SECONDS + 5 and expired == 1,
+          f"quiesce expires and reports: {got} {complaints}")
+    check(got["orphans-early"][1] <= 3 and got["quiesce-early"][1] <= 3 and len(complaints) == expired,
+          f"quiet cases end early: {got} {complaints}")
 
 
 # --- process identity of the fixture scan ------------------------------------------------------

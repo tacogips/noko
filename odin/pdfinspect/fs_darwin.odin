@@ -1,0 +1,416 @@
+#+build darwin
+package pdfinspect
+
+// The real filesystem table. Every operation is descriptor relative and every
+// open uses O_NOFOLLOW. Names come from this package only and are copied to
+// a NUL terminated stack buffer. Nothing here reads the environment, starts a
+// process or touches a path outside the granted directory.
+
+import "core:c"
+
+foreign import libc "system:c"
+
+@(private) O_RDONLY    :: 0x0000
+@(private) O_WRONLY    :: 0x0001
+@(private) O_NOFOLLOW  :: 0x0100
+@(private) O_CREAT     :: 0x0200
+@(private) O_EXCL      :: 0x0800
+@(private) O_NOCTTY    :: 0x20000
+@(private) O_DIRECTORY :: 0x100000
+@(private) O_CLOEXEC   :: 0x01000000
+@(private) AT_FDCWD    :: -2
+@(private) AT_NOFOLLOW :: 0x0020
+@(private) AT_REMOVEDIR :: 0x0080
+@(private) RENAME_EXCL :: 0x4
+@(private) S_IFMT      :: 0o170000
+@(private) S_IFREG     :: 0o100000
+@(private) S_IFDIR     :: 0o040000
+
+@(private) E_PERM    :: 1
+@(private) E_NOENT   :: 2
+@(private) E_INTR    :: 4
+@(private) E_ACCES   :: 13
+@(private) E_EXIST   :: 17
+@(private) E_NOTDIR  :: 20
+@(private) E_NOTSUP  :: 45
+@(private) E_LOOP    :: 62
+@(private) E_INVAL   :: 22
+
+@(private)
+Native_Stat :: struct #align(8) {
+	dev:     i32,
+	mode:    u16,
+	nlink:   u16,
+	ino:     u64,
+	uid:     u32,
+	gid:     u32,
+	rdev:    i32,
+	pad:     i32,
+	times:   [8]i64,
+	size:    i64,
+	blocks:  i64,
+	blksize: i32,
+	flags:   u32,
+	gen:     u32,
+	lspare:  i32,
+	qspare:  [2]i64,
+}
+
+#assert(size_of(Native_Stat) == 144)
+
+@(private)
+Native_Dirent :: struct {
+	ino:     u64,
+	seekoff: u64,
+	reclen:  u16,
+	namlen:  u16,
+	kind:    u8,
+	name:    [1024]u8,
+}
+
+@(default_calling_convention = "c")
+foreign libc {
+	@(private, link_name = "__error")
+	fs_errno :: proc() -> ^c.int ---
+	@(private, link_name = "openat$NOCANCEL")
+	fs_openat :: proc(dir: c.int, path: cstring, flags: c.int, #c_vararg mode: ..c.int) -> c.int ---
+	@(private, link_name = "close$NOCANCEL")
+	fs_close :: proc(fd: c.int) -> c.int ---
+	@(private, link_name = "read$NOCANCEL")
+	fs_read :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
+	@(private, link_name = "write$NOCANCEL")
+	fs_write :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
+	@(private, link_name = "mkdirat")
+	fs_mkdirat :: proc(dir: c.int, path: cstring, mode: u16) -> c.int ---
+	@(private, link_name = "unlinkat")
+	fs_unlinkat :: proc(dir: c.int, path: cstring, flags: c.int) -> c.int ---
+	@(private, link_name = "renameatx_np")
+	fs_renameatx :: proc(from_dir: c.int, from: cstring, to_dir: c.int, to: cstring, flags: c.uint) -> c.int ---
+	@(private, link_name = "fchmod")
+	fs_fchmod :: proc(fd: c.int, mode: u16) -> c.int ---
+	@(private, link_name = "geteuid")
+	fs_geteuid :: proc() -> u32 ---
+	@(private, link_name = "dup")
+	fs_dup :: proc(fd: c.int) -> c.int ---
+	@(private, link_name = "fdopendir")
+	fs_fdopendir :: proc(fd: c.int) -> rawptr ---
+	@(private, link_name = "readdir")
+	fs_readdir :: proc(dir: rawptr) -> ^Native_Dirent ---
+	@(private, link_name = "closedir")
+	fs_closedir :: proc(dir: rawptr) -> c.int ---
+}
+
+when ODIN_ARCH == .arm64 {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(private, link_name = "fstat")
+		fs_fstat :: proc(fd: c.int, buf: ^Native_Stat) -> c.int ---
+		@(private, link_name = "fstatat")
+		fs_fstatat :: proc(dir: c.int, path: cstring, buf: ^Native_Stat, flags: c.int) -> c.int ---
+	}
+} else {
+	@(default_calling_convention = "c")
+	foreign libc {
+		@(private, link_name = "fstat$INODE64")
+		fs_fstat :: proc(fd: c.int, buf: ^Native_Stat) -> c.int ---
+		@(private, link_name = "fstatat$INODE64")
+		fs_fstatat :: proc(dir: c.int, path: cstring, buf: ^Native_Stat, flags: c.int) -> c.int ---
+	}
+}
+
+@(private)
+cname :: proc(buf: []u8, name: string) -> (cstring, bool) {
+	if len(name) == 0 || len(name) >= len(buf) {
+		return nil, false
+	}
+	for k in 0 ..< len(name) {
+		if name[k] == 0 {
+			return nil, false
+		}
+		buf[k] = name[k]
+	}
+	buf[len(name)] = 0
+	return cstring(raw_data(buf)), true
+}
+
+@(private)
+map_errno :: proc(e: c.int) -> Fs_Err {
+	switch e {
+	case E_NOENT:
+		return .Missing
+	case E_EXIST:
+		return .Exists
+	case E_ACCES, E_PERM, E_LOOP, E_NOTDIR:
+		return .Denied
+	case E_NOTSUP, E_INVAL:
+		return .Unsupported
+	}
+	return .Io
+}
+
+@(private)
+open_at :: proc(dir: c.int, name: string, flags: c.int) -> (i32, Fs_Err) {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return -1, .Denied
+	}
+	for {
+		fd := fs_openat(dir, cs, flags | O_CLOEXEC | O_NOCTTY)
+		if fd >= 0 {
+			return i32(fd), .None
+		}
+		if fs_errno()^ != E_INTR {
+			return -1, map_errno(fs_errno()^)
+		}
+	}
+}
+
+@(private)
+real_open_root :: proc(ctx: rawptr, path: string) -> (fd: i32, err: Fs_Err) {
+	if !grant_path_ok(path) {
+		return -1, .Denied
+	}
+	cur, oerr := open_at(AT_FDCWD, "/", O_RDONLY | O_DIRECTORY)
+	if oerr != .None {
+		return -1, oerr
+	}
+	start := 1
+	for k in 1 ..= len(path) {
+		if k == len(path) || path[k] == '/' {
+			next, nerr := open_at(c.int(cur), path[start:k], O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+			_ = fs_close(c.int(cur))
+			if nerr != .None {
+				return -1, nerr
+			}
+			cur = next
+			start = k + 1
+		}
+	}
+	return cur, .None
+}
+
+@(private)
+to_info :: proc(st: Native_Stat) -> Stat_Info {
+	kind := File_Kind.Other
+	switch u32(st.mode) & S_IFMT {
+	case S_IFREG:
+		kind = .Regular
+	case S_IFDIR:
+		kind = .Dir
+	}
+	return Stat_Info {
+		kind = kind,
+		dev = u64(u32(st.dev)),
+		ino = st.ino,
+		size = u64(max(st.size, 0)),
+		nlink = u32(st.nlink),
+		uid = st.uid,
+		mode = u32(st.mode) & 0o7777,
+	}
+}
+
+@(private)
+real_stat :: proc(ctx: rawptr, fd: i32) -> (Stat_Info, Fs_Err) {
+	st: Native_Stat
+	if fs_fstat(c.int(fd), &st) != 0 {
+		return {}, map_errno(fs_errno()^)
+	}
+	return to_info(st), .None
+}
+
+@(private)
+real_euid :: proc(ctx: rawptr) -> u32 {
+	return fs_geteuid()
+}
+
+@(private)
+real_exists :: proc(ctx: rawptr, dir: i32, name: string) -> (bool, Fs_Err) {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return false, .Denied
+	}
+	st: Native_Stat
+	if fs_fstatat(c.int(dir), cs, &st, AT_NOFOLLOW) == 0 {
+		return true, .None
+	}
+	if fs_errno()^ == E_NOENT {
+		return false, .None
+	}
+	return false, map_errno(fs_errno()^)
+}
+
+@(private)
+real_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err) {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return -1, .Denied
+	}
+	if fs_mkdirat(c.int(dir), cs, 0o700) != 0 {
+		return -1, map_errno(fs_errno()^)
+	}
+	fd, err := open_at(c.int(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+	if err != .None {
+		_ = fs_unlinkat(c.int(dir), cs, AT_REMOVEDIR)
+		return -1, err
+	}
+	if fs_fchmod(c.int(fd), 0o700) != 0 {
+		_ = fs_close(c.int(fd))
+		_ = fs_unlinkat(c.int(dir), cs, AT_REMOVEDIR)
+		return -1, .Io
+	}
+	return fd, .None
+}
+
+@(private)
+real_create :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err) {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return -1, .Denied
+	}
+	fd := fs_openat(c.int(dir), cs, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, c.int(0o600))
+	if fd < 0 {
+		return -1, map_errno(fs_errno()^)
+	}
+	if fs_fchmod(fd, 0o600) != 0 {
+		_ = fs_close(fd)
+		_ = fs_unlinkat(c.int(dir), cs, 0)
+		return -1, .Io
+	}
+	return i32(fd), .None
+}
+
+@(private)
+real_open_read :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err) {
+	return open_at(c.int(dir), name, O_RDONLY | O_NOFOLLOW)
+}
+
+@(private)
+real_write :: proc(ctx: rawptr, fd: i32, data: []u8) -> (int, Fs_Err) {
+	for {
+		n := fs_write(c.int(fd), raw_data(data), uint(len(data)))
+		if n >= 0 {
+			return n, .None
+		}
+		if fs_errno()^ != E_INTR {
+			return 0, .Io
+		}
+	}
+}
+
+@(private)
+real_read :: proc(ctx: rawptr, fd: i32, buf: []u8) -> (int, Fs_Err) {
+	for {
+		n := fs_read(c.int(fd), raw_data(buf), uint(len(buf)))
+		if n >= 0 {
+			return n, .None
+		}
+		if fs_errno()^ != E_INTR {
+			return 0, .Io
+		}
+	}
+}
+
+@(private)
+real_close :: proc(ctx: rawptr, fd: i32) -> Fs_Err {
+	if fs_close(c.int(fd)) != 0 {
+		return .Io
+	}
+	return .None
+}
+
+@(private)
+real_entries :: proc(ctx: rawptr, dir: i32, visit: Visit, user: rawptr) -> Fs_Err {
+	d := fs_dup(c.int(dir))
+	if d < 0 {
+		return .Io
+	}
+	handle := fs_fdopendir(d)
+	if handle == nil {
+		_ = fs_close(d)
+		return .Io
+	}
+	defer fs_closedir(handle)
+	for {
+		fs_errno()^ = 0
+		e := fs_readdir(handle)
+		if e == nil {
+			return .Io if fs_errno()^ != 0 else .None
+		}
+		n := int(e.namlen)
+		if n > len(e.name) {
+			return .Io
+		}
+		if !visit(user, string(e.name[:n])) {
+			return .Io
+		}
+	}
+}
+
+@(private)
+real_rename_excl :: proc(ctx: rawptr, dir: i32, from, to: string) -> Fs_Err {
+	b1, b2: [1024]u8
+	c1, ok1 := cname(b1[:], from)
+	c2, ok2 := cname(b2[:], to)
+	if !ok1 || !ok2 {
+		return .Denied
+	}
+	if fs_renameatx(c.int(dir), c1, c.int(dir), c2, RENAME_EXCL) != 0 {
+		return map_errno(fs_errno()^)
+	}
+	return .None
+}
+
+@(private)
+real_unlink :: proc(ctx: rawptr, dir: i32, name: string) -> Fs_Err {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return .Denied
+	}
+	if fs_unlinkat(c.int(dir), cs, 0) != 0 {
+		return map_errno(fs_errno()^)
+	}
+	return .None
+}
+
+@(private)
+real_rmdir :: proc(ctx: rawptr, dir: i32, name: string) -> Fs_Err {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return .Denied
+	}
+	if fs_unlinkat(c.int(dir), cs, AT_REMOVEDIR) != 0 {
+		return map_errno(fs_errno()^)
+	}
+	return .None
+}
+
+@(private)
+real_cancelled :: proc(ctx: rawptr) -> bool {
+	return false
+}
+
+real_fs :: proc() -> Fs {
+	return Fs {
+		open_root = real_open_root,
+		stat = real_stat,
+		euid = real_euid,
+		exists = real_exists,
+		mkdir = real_mkdir,
+		create = real_create,
+		open_read = real_open_read,
+		write = real_write,
+		read = real_read,
+		close = real_close,
+		entries = real_entries,
+		rename_excl = real_rename_excl,
+		unlink = real_unlink,
+		rmdir = real_rmdir,
+		cancelled = real_cancelled,
+	}
+}

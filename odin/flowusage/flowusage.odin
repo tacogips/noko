@@ -1,23 +1,22 @@
 package flowusage
 
 // Workflow usage settlement for one successful local run. The collector from
-// odin/flowrun holds accepted attempt snapshots. This package folds them
-// through the checked odin/agentusage ledger and renders one bounded ASCII
-// summary line. No IO, no provider data and no raw frames. Any defect is
-// `.Internal` so the caller never publishes a partial or invented total.
+// odin/flowrun holds accepted attempt snapshots. This package maps each local
+// grant route to its Miko vendor, settles it through odin/agentusage, sums
+// HTTP turns beside the ledger and projects the totals. No IO, no provider
+// data and no raw frames. Any defect is `.Internal` so the caller never
+// publishes a partial or invented total.
 
 import "core:mem"
 import au "../agentusage"
 import fr "../flowrun"
+import agent "../../vendor/miko/agent"
 
-MAX_LINE :: 512
-PREFIX :: "noko: workflow usage attempts="
+MAX_LINE :: au.MAX_LINE
+PREFIX :: au.WORKFLOW_PREFIX
 
 // Settled totals. A field is `known` only when every accepted row reported it.
-Field :: struct {
-	known: bool,
-	sum:   u128,
-}
+Field :: au.Value
 
 Totals :: struct {
 	attempts:  u32,
@@ -29,45 +28,36 @@ Totals :: struct {
 	cost_nano: Field,
 }
 
-// The ledger names only the Claude and Codex providers. Every other route
-// has no ledger key and is never relabeled. Its rows are folded by `fold_own`.
+// Explicit mapping of the grant routes. On failure the vendor is meaningless.
+// An HTTP turn snapshot names no vendor, so it never enters the ledger.
 @(private)
-key_for :: proc(run_id: u64, s: fr.Usage_Snapshot) -> (au.Key, bool) {
-	k := au.Key {
-		run        = run_id,
-		generation = 1,
-		route_id   = 1,
-		serial     = s.ticket.serial,
-		step       = s.ticket.step,
-		wave       = s.ticket.wave,
-		item       = s.ticket.item,
+route_vendor :: proc(route: fr.Grant_Route) -> (agent.Vendor, bool) {
+	switch route {
+	case .Claude_Code:  return .ClaudeCode, true
+	case .Codex:        return .Codex, true
+	case .Antigravity:  return .Antigravity, true
+	case .Pi_Rpc:       return .PiRpc, true
+	case .Cursor_Acp:   return .CursorAcp, true
+	case .Kiro_Acp:     return .KiroAcp, true
+	case .OpenCode_Acp: return .OpenCodeAcp, true
+	case .Muse_Acp:     return .MuseAcp, true
+	case .Http_Turn:    return {}, false
 	}
-	#partial switch s.route {
-	case .Claude_Code:
-		k.provider, k.transport = .Claude_Code, .Claude_Stream
-	case .Codex:
-		k.provider, k.transport = .Codex, .Codex_App_Server
-	case .Antigravity, .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
-		return {}, false // never relabeled
-	}
-	return k, true
+	return {}, false
 }
 
-// Rows of the routes without a ledger provider. Same single interval rule as
-// the ledger: a field is known only when every row reported it. Sums of at
-// most 256 u64 values never overflow u128.
+// Rows of `.Http_Turn`, summed outside the ledger in ledger summary terms.
 @(private)
-Own_Rows :: struct {
-	count: u32,
-	known: [au.ADD_COUNT]u32,
-	sum:   [au.ADD_COUNT]u128,
+Http_Rows :: struct {
+	count:  u32,
+	fields: [au.ADD_COUNT]au.Field_Summary,
 }
 
-// Same dimension rules the ledger enforces for its own rows.
+// Same ticket dimensions the ledger enforces, applied to every row.
 @(private)
-own_key_ok :: proc(run_id: u64, s: fr.Usage_Snapshot) -> bool {
+row_admitted :: proc(run_id: u64, s: fr.Usage_Snapshot, index: int) -> bool {
 	t := s.ticket
-	if t.run_id != run_id || t.serial == 0 || t.step >= au.MAX_STEPS {
+	if t.run_id != run_id || u64(t.serial) != u64(index) + 1 || t.serial > au.MAX_SLOTS || t.step >= au.MAX_STEPS {
 		return false
 	}
 	if t.wave == 0 {
@@ -76,28 +66,49 @@ own_key_ok :: proc(run_id: u64, s: fr.Usage_Snapshot) -> bool {
 	return t.wave < t.serial && t.item < au.MAX_ITEMS
 }
 
+// The one ledger key of a vendor row. ok=false for every unmapped route.
 @(private)
-fold_own :: proc(o: ^Own_Rows, run_id: u64, s: fr.Usage_Snapshot) -> bool {
-	if !own_key_ok(run_id, s) {
-		return false
+vendor_key :: proc(run_id: u64, s: fr.Usage_Snapshot) -> (au.Key, bool) {
+	vendor, admitted := route_vendor(s.route)
+	if !admitted {
+		return {}, false
 	}
-	sample, st := au.canonical_sample(s.usage)
-	if st != .Applied {
+	at := au.Position {
+		serial = s.ticket.serial,
+		step   = s.ticket.step,
+		wave   = s.ticket.wave,
+		item   = s.ticket.item,
+	}
+	return au.bind(vendor, run_id, u64(s.route) + 1, at)
+}
+
+// Add one HTTP sample with the ledger's checks, rounding and presence rules.
+@(private)
+http_add :: proc(h: ^Http_Rows, usage: agent.Usage) -> bool {
+	sample, status := au.canonical_sample(usage)
+	if status != .Applied {
 		return false
 	}
 	for f in au.Add_Field {
 		v, present := au.add_value(sample, f)
-		if present {
-			o.known[int(f)] += 1
-			o.sum[int(f)] += u128(v)
+		if !present {
+			continue
 		}
+		fs := &h.fields[int(f)]
+		if fs.sum > max(u128) - u128(v) {
+			return false
+		}
+		fs.sum += u128(v)
+		fs.known_intervals += 1
+		fs.full_rows += 1
 	}
-	o.count += 1
+	h.count += 1
 	return true
 }
 
-// Fold the collector in ascending serial order into a private fresh ledger.
-// `l` must be zeroed storage owned by the caller and is wiped by the caller.
+// Fold the collector in ascending serial order. Vendor rows settle into a
+// private fresh ledger and HTTP rows into private sums. `l` must be zeroed
+// storage owned by the caller and is wiped by the caller.
 fold :: proc(c: ^fr.Usage_Collector, run_id: u64, l: ^au.Ledger) -> (Totals, fr.Code) {
 	if c == nil || l == nil || run_id == 0 || c.failed {
 		return {}, .Internal
@@ -105,59 +116,88 @@ fold :: proc(c: ^fr.Usage_Collector, run_id: u64, l: ^au.Ledger) -> (Totals, fr.
 	if au.init(l, run_id) != .Applied {
 		return {}, .Internal
 	}
-	accepted: u32
-	mapped: u32
-	own: Own_Rows
-	for row in c.rows {
-		if !row.valid {
+	http: Http_Rows
+	for s, index in c.rows {
+		if !s.valid {
 			continue
 		}
-		key, ok := key_for(run_id, row)
-		if ok {
-			if au.reserve(l, key) != .Applied {
-				return {}, .Internal
-			}
-			rc := au.Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = row.usage}
-			if au.finish(l, key, rc) != .Applied {
-				return {}, .Internal
-			}
-			mapped += 1
-		} else if !fold_own(&own, run_id, row) {
+		if !row_admitted(run_id, s, index) {
 			return {}, .Internal
 		}
-		accepted += 1
+		if s.route == .Http_Turn {
+			if !http_add(&http, s.usage) {
+				return {}, .Internal
+			}
+			continue
+		}
+		key, bound := vendor_key(run_id, s)
+		if !bound || au.settle_success(l, key, s.usage) != .Applied {
+			return {}, .Internal
+		}
 	}
-	if accepted != c.count || mapped + own.count != accepted {
+	return project_totals(c, run_id, l, &http)
+}
+
+// Read-only projection. Every occupied collector slot must be exactly one
+// sealed ledger success under its own key, or one HTTP row with an empty slot.
+@(private)
+project_totals :: proc(c: ^fr.Usage_Collector, run_id: u64, l: ^au.Ledger, http: ^Http_Rows) -> (Totals, fr.Code) {
+	if c == nil || l == nil || http == nil || run_id == 0 || c.failed || !l.initialized || l.run != run_id {
 		return {}, .Internal
+	}
+	occupied, vendors, turns: u32
+	for s, index in c.rows {
+		if !s.valid {
+			continue
+		}
+		if !row_admitted(run_id, s, index) {
+			return {}, .Internal
+		}
+		occupied += 1
+		row, status := au.read(l, s.ticket.serial)
+		if s.route == .Http_Turn {
+			if status != .Empty {
+				return {}, .Internal
+			}
+			turns += 1
+			continue
+		}
+		key, bound := vendor_key(run_id, s)
+		if !bound || status != .Applied || row.key != key || row.epoch != 1 || row.disposition != .Success {
+			return {}, .Internal
+		}
+		vendors += 1
 	}
 	sum, st := au.summary(l, .All)
-	if st != .Applied || sum.pending != 0 || sum.sealed != mapped {
+	if st != .Applied || sum.pending != 0 || sum.sealed != vendors ||
+	   sum.disp_counts[int(au.Disposition.Success)] != vendors ||
+	   turns != http.count || occupied != c.count {
 		return {}, .Internal
 	}
-	out := Totals{attempts = accepted}
-	// Known only when every ledger row and every other row reported the field.
-	// With no attempt at all nothing is known.
-	set :: proc(sum: au.Summary, own: Own_Rows, mapped, accepted: u32, f: au.Add_Field) -> Field {
-		if accepted == 0 || own.known[int(f)] != own.count {
-			return {}
+	// HTTP rows join every denominator of a local summary copy.
+	merged := sum
+	for f in au.Add_Field {
+		fs := &merged.fields[int(f)]
+		own := http.fields[int(f)]
+		if fs.sum > max(u128) - own.sum {
+			return {}, .Internal
 		}
-		total := own.sum[int(f)]
-		if mapped > 0 {
-			if au.classify_field(sum, f) == .Complete {
-				total += sum.fields[int(f)].sum
-			} else {
-				return {}
-			}
-		}
-		return {known = true, sum = total}
+		fs.sum += own.sum
+		fs.known_intervals += own.known_intervals
+		fs.total_intervals += u64(http.count)
+		fs.full_rows += own.full_rows
 	}
-	out.input = set(sum, own, mapped, accepted, .Input)
-	out.output = set(sum, own, mapped, accepted, .Output)
-	out.cached = set(sum, own, mapped, accepted, .Cached_Input)
-	out.total = set(sum, own, mapped, accepted, .Total)
-	out.reasoning = set(sum, own, mapped, accepted, .Reasoning_Output)
-	out.cost_nano = set(sum, own, mapped, accepted, .Cost)
-	return out, .None
+	// With no attempt at all nothing is known.
+	values := au.project_values(merged)
+	return Totals {
+		attempts  = occupied,
+		input     = values[int(au.Add_Field.Input)],
+		output    = values[int(au.Add_Field.Output)],
+		cached    = values[int(au.Add_Field.Cached_Input)],
+		total     = values[int(au.Add_Field.Total)],
+		reasoning = values[int(au.Add_Field.Reasoning_Output)],
+		cost_nano = values[int(au.Add_Field.Cost)],
+	}, .None
 }
 
 // Fold with a heap ledger from `a` that is wiped and freed on every path.
@@ -173,78 +213,21 @@ settle :: proc(c: ^fr.Usage_Collector, run_id: u64, a: mem.Allocator) -> (Totals
 	return fold(c, run_id, l)
 }
 
-@(private)
-put :: proc(buf: []u8, n: ^int, s: string) -> bool {
-	if n^ + len(s) > len(buf) {
-		return false
-	}
-	copy(buf[n^:], s)
-	n^ += len(s)
-	return true
-}
-
-@(private)
-put_u128 :: proc(buf: []u8, n: ^int, v: u128, min_digits: int) -> bool {
-	digits: [40]u8
-	c: int
-	x := v
-	for x > 0 {
-		digits[c] = u8('0' + x % 10)
-		c += 1
-		x /= 10
-	}
-	for c < min_digits {
-		digits[c] = '0'
-		c += 1
-	}
-	if c == 0 {
-		return put(buf, n, "0")
-	}
-	if n^ + c > len(buf) {
-		return false
-	}
-	for c > 0 {
-		c -= 1
-		buf[n^] = digits[c]
-		n^ += 1
-	}
-	return true
-}
-
-@(private)
-put_field :: proc(buf: []u8, n: ^int, name: string, f: Field) -> bool {
-	put(buf, n, name) or_return
-	if !f.known {
-		return put(buf, n, "?")
-	}
-	return put_u128(buf, n, f.sum, 0)
-}
-
-// One LF terminated line of at most MAX_LINE bytes. Capacity is checked before
-// every append. The line is borrowed from `dst`.
+// One LF terminated line of at most MAX_LINE bytes. The line is borrowed from
+// `dst`, which is unchanged on failure.
 render :: proc(t: Totals, dst: []u8) -> (string, fr.Code) {
-	n: int
-	ok := put(dst, &n, PREFIX) &&
-	      put_u128(dst, &n, u128(t.attempts), 0) &&
-	      put_field(dst, &n, " input=", t.input) &&
-	      put_field(dst, &n, " output=", t.output) &&
-	      put_field(dst, &n, " cached=", t.cached) &&
-	      put_field(dst, &n, " total=", t.total) &&
-	      put_field(dst, &n, " reasoning=", t.reasoning) &&
-	      put(dst, &n, " cost_usd=")
-	if ok {
-		if t.cost_nano.known {
-			ok = put_u128(dst, &n, t.cost_nano.sum / au.NANO_SCALE, 0) &&
-			     put(dst, &n, ".") &&
-			     put_u128(dst, &n, t.cost_nano.sum % au.NANO_SCALE, 9)
-		} else {
-			ok = put(dst, &n, "?")
-		}
-	}
-	if !ok || !put(dst, &n, "\n") || n > MAX_LINE {
+	values: [au.ADD_COUNT]au.Value
+	values[int(au.Add_Field.Input)] = t.input
+	values[int(au.Add_Field.Output)] = t.output
+	values[int(au.Add_Field.Cached_Input)] = t.cached
+	values[int(au.Add_Field.Total)] = t.total
+	values[int(au.Add_Field.Reasoning_Output)] = t.reasoning
+	values[int(au.Add_Field.Cost)] = t.cost_nano
+	line, status := au.render_totals(dst, t.attempts, values)
+	if status != .Applied {
 		return "", .Internal
 	}
-	return string(dst[:n]), .None
+	return line, .None
 }
 
 // Settle and render in one call. `dst` must hold at least MAX_LINE bytes.

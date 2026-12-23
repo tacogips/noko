@@ -71,7 +71,7 @@ acc_init :: proc(acc: ^Page_Acc, after, limit: u64) {
 event_row_of :: proc(revision: u64, record: ^rs.Record) -> Event_Row {
 	row := Event_Row{revision = revision, kind = record.event.op, outcome = record.event.outcome, cause = record.terminal.cause}
 	#partial switch record.event.op {
-	case .Dispatch, .Progress, .Complete:
+	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False, .Reconcile, .Loss:
 		row.has_key = true
 		row.serial = record.event.key.ticket.serial
 		row.attempt = record.event.key.attempt
@@ -140,6 +140,10 @@ event_kind_name :: proc "contextless" (o: rs.Operation) -> string {
 	case .Answer_True: return "answer_true"
 	case .Answer_False: return "answer_false"
 	case .Replace_Reserve: return "replace_reserve"
+	case .Reconcile: return "reconcile"
+	case .Loss: return "loss"
+	case .Prompt_Reject: return "prompt_reject"
+	case .Prompt_Retry: return "prompt_retry"
 	}
 	return "reserve"
 }

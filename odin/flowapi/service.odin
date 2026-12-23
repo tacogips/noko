@@ -62,6 +62,10 @@ Impl :: struct {
 	server:         gql.Server,
 	limits:         gql.Limits,
 	resolver_calls: int,
+	// Local execution (local_darwin.odin). A local service holds no credential
+	// and drives its own one-slot session from admission to dispatch.
+	local:          bool,
+	session:        Session,
 }
 
 // The finite request budgets of design.md, validated by the engine at mount.
@@ -195,6 +199,15 @@ authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, arg
 	if host == nil || principal == nil { return .Deny }
 	im := cast(^Impl)host
 	if principal != rawptr(&im.principal) { return .Deny }
+	decision := authorize_root(im, kind, field, args)
+	if !im.local || decision != .Allow { return decision }
+	// One admission per local request. A later root keeps it.
+	if im.session.admitted || session_check(&im.session, true) { return .Allow }
+	return .Deny
+}
+
+@(private)
+authorize_root :: proc(im: ^Impl, kind: gql.Op_Kind, field: string, args: gql.Value) -> gql.Decision {
 	if kind != .Query { return .Deny }
 	if field == "metadata" {
 		if args.kind == .Object && len(args.fields) != 0 { return .Deny }
@@ -230,6 +243,7 @@ resolve :: proc(
 	im := cast(^Impl)host
 	im.resolver_calls += 1
 	if authorize(host, principal, kind, field, args) != .Allow { return {}, .Failed }
+	if im.local && !session_dispatch(&im.session) { return {}, .Failed }
 	snap := &im.snap
 
 	if field == "metadata" {
@@ -307,6 +321,7 @@ ascii_fold_equal :: proc "contextless" (name, lower: string) -> bool {
 // When the host set an authority, exactly one Host header must equal it.
 @(private)
 credentials_ok :: proc(im: ^Impl, headers: []transport.Header) -> bool {
+	if im.local { return false }
 	auth_count, host_count := 0, 0
 	value, host_value: string
 	for h in headers {
@@ -369,6 +384,13 @@ hex_into :: proc(out: []u8, v: [32]u8) {
 // this call. On any failure nothing is published and nothing leaks.
 service_create_ex :: proc(input, token: []u8, opts: Create_Options, detail: ^fg.Detail, a: mem.Allocator) -> (s: Service, err: Create_Error, code: fg.Code) {
 	if !token_valid(token) { return nil, .Bad_Token, .None }
+	return create_service(input, token, opts, detail, a)
+}
+
+// service_create_ex after the token check. An empty token is valid only for a
+// local service, which refuses every credential.
+@(private)
+create_service :: proc(input, token: []u8, opts: Create_Options, detail: ^fg.Detail, a: mem.Allocator) -> (s: Service, err: Create_Error, code: fg.Code) {
 	im, nerr := new(Impl, a)
 	if nerr != nil { return nil, .Out_Of_Memory, .None }
 	im.alloc = a
@@ -400,6 +422,18 @@ service_create_ex :: proc(input, token: []u8, opts: Create_Options, detail: ^fg.
 		return nil, .Mount, .None
 	}
 	return Service(rawptr(im)), .None, .None
+}
+
+// The file profile schema without any input, for SDL derivation. The schema is
+// valid only during the visit. False when allocation or the visit fails.
+Schema_Visitor :: #type proc(ctx: rawptr, schema: gql.Schema) -> bool
+
+with_service_schema :: proc(visit: Schema_Visitor, ctx: rawptr, a: mem.Allocator) -> bool {
+	im, err := new(Impl, a)
+	if err != nil { return false }
+	defer free(im, a)
+	init_schema(im)
+	return visit(ctx, gql.Schema{types = im.types[:], queries = im.roots[:]})
 }
 
 // Plain default wrapper: preview for unversioned input, admission for

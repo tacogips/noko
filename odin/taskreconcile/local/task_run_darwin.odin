@@ -1,0 +1,423 @@
+#+build darwin
+package reconcilestore
+
+// The storage of `noko task run ID`
+// (docs/migration/noko-task-command-parity.md). Every call is one transaction, so
+// no lock is held while a step runs. Every write after admission is guarded by
+// the live lease. Results are owned by the caller allocator, which must be an
+// arena. A nonempty message is a failure and nothing was written.
+
+import "core:strings"
+import tr ".."
+import tc "../../taskcommand"
+
+SESSION_UNVERIFIED :: "session missing or failed verification"
+
+// The lease of one admitted attempt. digest is what the lease row stores.
+Run_Owner :: struct {
+	task, attempt, session, digest: string,
+	fence:                          i64,
+}
+
+// credential and launch_token are raw secrets. Only their digests are stored.
+Run_Request :: struct {
+	task, workflow, session, attempt, decision, claim, credential, launch_token: string,
+	expected_version:                                                            i64,
+	ttl_nanos:                                                                   i64,
+}
+
+// One update of a session. An empty payload records no execution. handover is
+// the JSON record kept in the session header.
+Run_Record :: struct {
+	session, payload, failure, handover, nested_key: string,
+	status:                                          tc.Session_Status,
+}
+
+Run_Receipt :: struct {
+	status:                        tc.Session_Status,
+	failure, task_state, handover: string,
+}
+
+@(private = "file")
+stamp_of :: proc(db: ^Db, at: tr.Instant) -> string {
+	buf: [tr.TIMESTAMP_BYTES]u8
+	return strings.clone(tr.format_rfc3339(at, .Millis, &buf), db.allocator)
+}
+
+@(private = "file")
+later :: proc(now: tr.Instant, nanos: i64) -> tr.Instant {
+	return tr.from_unix_nanos(now.seconds * 1_000_000_000 + i64(now.nanos) + nanos)
+}
+
+// One active registration visible in the scope. A missing table finds nothing.
+run_workflow :: proc(database, name: string, scope: tc.Scope, allocator := context.allocator) -> (definition, payloads: string, found: bool, message: string) {
+	db := Db{allocator = allocator}
+	defer db_close(&db)
+	absent, failed := read_open(&db, database)
+	if absent || failed != "" {return "", "", false, failed}
+	present, ok := has_table(&db, "workflows")
+	if !ok {return "", "", false, db_message(&db)}
+	if !present {return}
+	names := [tc.Scope]string{.Any = "any", .Project = "project", .User = "user"}
+	stmt, prepared := prepare(&db, "SELECT definition_json,payloads_json FROM workflows WHERE id=?1 AND active=1 AND (?2='any' OR (?2='project' AND source_kind='package' AND source_scope='project') OR (?2='user' AND (source_kind='user' OR (source_kind='package' AND source_scope='user'))))", {name, names[scope]})
+	if !prepared {return "", "", false, db_message(&db)}
+	defer _ = sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == STEP_DONE {return}
+	if rc != STEP_ROW {
+		db_note(&db)
+		return "", "", false, db_message(&db)
+	}
+	first, a := column_string(&db, stmt, 0)
+	second, b := column_string(&db, stmt, 1)
+	if !a || !b {return "", "", false, "invalid registered workflow"}
+	return first, second, true, ""
+}
+
+@(private = "file")
+insert_session :: proc(db: ^Db, session, root, parent, workflow, stamp: string) -> bool {
+	return run(db, "INSERT INTO workflow_runtime_snapshots(session_id,root_session_id,parent_session_id,header_json) VALUES(?1,?2,NULLIF(?3,''),json_object('sessionId',?1,'rootSessionId',?2,'parentSessionId',NULLIF(?3,''),'workflowId',?4,'status','created','failureKind',NULL,'createdAt',?5,'updatedAt',?5,'_rielaExecutionCount',0,'_rielaExecutionWitness',?6))",
+		{session, root, parent, workflow, stamp, witness_of(db, nil)}, 1)
+}
+
+// The latest decision must be an applied human full rerun of this attempt whose
+// named evidence all exists.
+@(private = "file")
+rerun_authorized :: proc(db: ^Db, task: string, prior: ^Attempt_Row, version: i64) -> (authorized, ok: bool) {
+	n := one_integer(db, "SELECT count(*) FROM (SELECT id,session_id,payload_json FROM work_decisions WHERE task_id=?1 ORDER BY rowid DESC LIMIT 1) d JOIN work_decision_applications p ON p.decision_id=d.id WHERE json_extract(d.payload_json,'$.producer') IS 'human' AND json_extract(d.payload_json,'$.kind.kind') IS 'rerun' AND json_extract(d.payload_json,'$.kind.from_step_id') IS NULL AND json_extract(d.payload_json,'$.kind.fromStepId') IS NULL AND json_extract(d.payload_json,'$.attempt_id') IS ?2 AND d.session_id IS ?3 AND json_extract(p.payload_json,'$.toVersion') IS ?4 AND NOT EXISTS (SELECT 1 FROM json_each(d.payload_json,'$.caused_by') c WHERE NOT EXISTS (SELECT 1 FROM work_evidence e WHERE e.id=c.value AND e.task_id=?1 AND e.session_id=?3))",
+		{task, prior.id, prior.session, version}) or_return
+	return n == 1, true
+}
+
+// Rechecks every guard and takes the lease before any step runs.
+run_admit :: proc(database: string, request: Run_Request, now: tr.Instant, allocator := context.allocator) -> (owner: Run_Owner, message: string) {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := writer_begin(&w, database); failure != "" {return {}, failure}
+	db := &w.db
+
+	row, found, read := task_row(db, request.task)
+	if !read {return {}, db_message(db)}
+	if !found {return {}, tc.run_refusal_message(.Not_Runnable)}
+	prior, attempted, attempt_read := latest_attempt(db, request.task)
+	if !attempt_read {return {}, db_message(db)}
+
+	busy, a := one_integer(db, "SELECT (SELECT count(*) FROM work_attempts WHERE task_id=?1 AND state IN ('prepared','running')) + (SELECT count(*) FROM work_leases l JOIN work_attempts a ON a.session_id=l.session_id WHERE a.task_id=?1 AND l.state='active')", {request.task})
+	reserved, b := one_integer(db, "SELECT count(*) FROM work_pending_reservations WHERE task_id=?1 AND consumed=0", {request.task})
+	cancelling, c := one_integer(db, "SELECT count(*) FROM work_cancellations x JOIN work_attempts a ON a.session_id=x.session_id WHERE a.task_id=?1 AND (x.pending<>0 OR x.pending_handover<>0)", {request.task})
+	unmet, d := one_integer(db, "SELECT count(*) FROM json_each(?1,'$.dependsOn') d WHERE NOT EXISTS (SELECT 1 FROM work_tasks t WHERE t.id=d.value AND t.state='succeeded')", {row.payload})
+	placed, e := one_integer(db, "SELECT json_extract(?1,'$.placement') IS NULL OR json_extract(?1,'$.placement.kind') IS 'local'", {row.payload})
+	guarded, f := one_integer(db, "SELECT json_extract(?1,'$.guard.budget') IS NULL AND json_extract(?1,'$.guard.convergence') IS NULL AND json_extract(?1,'$.guard.inactivity') IS NULL", {row.payload})
+	if !a || !b || !c || !d || !e || !f {return {}, db_message(db)}
+	others: i64
+	authorized: bool
+	if attempted {
+		counted, allowed: bool
+		others, counted = one_integer(db, "SELECT count(*) FROM work_attempts WHERE task_id=?1 AND generation>=?2 AND attempt_id<>?3", {request.task, prior.generation, prior.id})
+		authorized, allowed = rerun_authorized(db, request.task, &prior, row.version)
+		if !counted || !allowed {return {}, db_message(db)}
+	}
+	advance := tc.admit({
+		preflighted = true,
+		runnable_state = row.state == "ready" || row.state == "scheduled",
+		scheduled = row.state == "scheduled",
+		consistent = row.consistent,
+		version = row.version,
+		expected = request.expected_version,
+		fence = row.fence,
+		busy = busy != 0,
+		reserved = reserved != 0,
+		cancel_pending = cancelling != 0,
+		dependencies_met = unmet == 0,
+		local_placement = placed == 1,
+		guard_supported = guarded == 1,
+		prior_attempt = attempted,
+		prior_latest = others == 0,
+		prior_generation = prior.generation,
+		prior_reconciled = prior.state == "reconciled",
+		prior_superseded = prior.superseded_by_fence,
+		rerun_authorized = authorized,
+	})
+	if advance.refusal != .None {return {}, tc.run_refusal_message(advance.refusal)}
+
+	owner = {task = request.task, attempt = request.attempt, session = request.session, digest = digest_hex(db, request.credential), fence = advance.fence}
+	stamp := stamp_of(db, now)
+	expires := stamp_of(db, later(now, request.ttl_nanos))
+	generation := prior.generation + 1 if attempted else 1
+	entry := `{"kind":"rerunFromStep","stepId":null}` if attempted else `{"kind":"start"}`
+	placement := strings.concatenate({"evidence-", request.session, "-placement"}, allocator)
+	resolved := strings.concatenate({"evidence-", request.session, "-workflow"}, allocator)
+	written := insert_session(db, request.session, request.session, "", request.workflow, stamp) &&
+		run(db, "INSERT INTO work_attempts(session_id,attempt_id,task_id,state,generation,launch_phase,superseded_by_fence,payload_json) VALUES(?1,?2,?3,'running',?4,'started',NULL,json_object('id',?2,'taskId',?3,'sessionId',?1,'generation',?4,'state','running','workflowName',?5,'entry',json(?7),'launch',json_object('phase','started','tokenDigest',?8,'reservedAt',?6,'updatedAt',?6),'supersededByFence',NULL,'outcome',NULL))",
+			{request.session, request.attempt, request.task, generation, request.workflow, stamp, entry, digest_hex(db, request.launch_token)}, 1) &&
+		run(db, "INSERT INTO work_leases(session_id,fence,state,credential_digest,expires_at) VALUES(?1,?2,'active',?3,?4)",
+			{request.session, advance.fence, owner.digest, expires}, 1) &&
+		run(db, "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,json_object('attemptId',?4,'kind','placement','placement','local'))",
+			{placement, request.task, request.session, request.attempt}, 1) &&
+		run(db, "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,json_object('attemptId',?4,'kind','workflow','workflowName',?5))",
+			{resolved, request.task, request.session, request.attempt, request.workflow}, 1) &&
+		run(db, "INSERT INTO workflow_session_claims(session_id,generation,owner,phase,execution_id) VALUES(?1,?2,?3,'active',NULL)",
+			{request.session, request.claim, request.attempt}, 1) &&
+		run(db, "UPDATE work_tasks SET state='running',version=?3,fence=?4,payload_json=json_set(payload_json,'$.state','running','$.version',?3,'$.fence',?4) WHERE id=?1 AND version=?2",
+			{request.task, row.version, advance.version, advance.fence}, 1)
+	// Only the initial start is a runner decision. A rerun was decided by a person.
+	if written && !attempted {
+		written = run(db, "INSERT INTO work_decisions(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,json_object('id',?1,'task_id',?2,'attempt_id',?4,'producer','runner','kind',json_object('kind','start'),'created_at',?5))",
+			{request.decision, request.task, request.session, request.attempt, stamp}, 1)
+	}
+	if !written {return {}, db_message(db)}
+	return owner, writer_commit(&w)
+}
+
+@(private = "file")
+lease_facts :: proc(db: ^Db, owner: Run_Owner, now: tr.Instant) -> (facts: tc.Lease_Facts, ok: bool) {
+	stmt := prepare(db, "SELECT l.state='active', l.fence=?2 AND t.fence=?2, l.credential_digest IS ?3, COALESCE(julianday(l.expires_at)>julianday(?4),0), EXISTS(SELECT 1 FROM work_cancellations c WHERE c.session_id=?1 AND (c.pending<>0 OR c.pending_handover<>0)) FROM work_leases l JOIN work_tasks t ON t.id=?5 WHERE l.session_id=?1",
+		{owner.session, owner.fence, owner.digest, stamp_of(db, now), owner.task}) or_return
+	defer _ = sqlite3_finalize(stmt)
+	rc := sqlite3_step(stmt)
+	if rc == STEP_DONE {return {}, true}
+	if rc != STEP_ROW {
+		db_note(db)
+		return
+	}
+	active := column_integer(stmt, 0) or_return
+	fenced := column_integer(stmt, 1) or_return
+	digest := column_integer(stmt, 2) or_return
+	unexpired := column_integer(stmt, 3) or_return
+	cancelled := column_integer(stmt, 4) or_return
+	return {active = active == 1, fence_matches = fenced == 1, digest_matches = digest == 1, unexpired = unexpired == 1, cancel_pending = cancelled != 0}, true
+}
+
+@(private = "file")
+guarded_begin :: proc(w: ^Writer, database: string, owner: Run_Owner, now: tr.Instant) -> string {
+	if failure := writer_begin(w, database); failure != "" {return failure}
+	facts, ok := lease_facts(&w.db, owner, now)
+	if !ok {return db_message(&w.db)}
+	return tc.run_refusal_message(tc.lease_stop(facts))
+}
+
+run_renew :: proc(database: string, owner: Run_Owner, ttl_nanos: i64, now: tr.Instant, allocator := context.allocator) -> string {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := guarded_begin(&w, database, owner, now); failure != "" {return failure}
+	if !run(&w.db, "UPDATE work_leases SET expires_at=?3 WHERE session_id=?1 AND fence=?2 AND state='active'", {owner.session, owner.fence, stamp_of(&w.db, later(now, ttl_nanos))}, 1) {
+		return db_message(&w.db)
+	}
+	return writer_commit(&w)
+}
+
+run_child :: proc(database: string, owner: Run_Owner, child, parent, workflow: string, now: tr.Instant, allocator := context.allocator) -> string {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := guarded_begin(&w, database, owner, now); failure != "" {return failure}
+	if !insert_session(&w.db, child, owner.session, parent, workflow, stamp_of(&w.db, now)) {return db_message(&w.db)}
+	return writer_commit(&w)
+}
+
+// Appends the execution, then updates the header count and witness with it.
+run_record :: proc(database: string, owner: Run_Owner, record: Run_Record, now: tr.Instant, allocator := context.allocator) -> string {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := guarded_begin(&w, database, owner, now); failure != "" {return failure}
+	db := &w.db
+	session, loaded := load_session(db, record.session)
+	if !loaded {return db.failed if db.failed != "" else SESSION_UNVERIFIED}
+	payloads := make([dynamic]string, allocator)
+	append(&payloads, ..session.payloads)
+	if record.payload != "" {
+		digest := digest_hex(db, record.payload)
+		if !run(db, "INSERT OR IGNORE INTO workflow_runtime_payloads(root_session_id,sha256,payload) VALUES(?1,?2,CAST(?3 AS BLOB))", {owner.session, digest, record.payload}) ||
+		   !run(db, "INSERT INTO workflow_runtime_executions(session_id,ordinal,root_session_id,payload_sha256) VALUES(?1,?2,?3,?4)", {record.session, i64(len(payloads)), owner.session, digest}, 1) {
+			return db_message(db)
+		}
+		append(&payloads, record.payload)
+		if record.nested_key != "" {
+			nested, ok := has_table(db, "workflow_nested_invocation_refs")
+			if !ok {return db_message(db)}
+			if nested && !run(db, "INSERT INTO workflow_nested_invocation_refs(invocation_key,root_session_id,payload_sha256,role) VALUES(?1,?2,?3,'caller')", {record.nested_key, owner.session, digest}, 1) {
+				return db_message(db)
+			}
+		}
+	}
+	if !run(db, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.status',?2,'$.failureKind',NULLIF(?3,''),'$.updatedAt',?4,'$._rielaExecutionCount',?5,'$._rielaExecutionWitness',?6) WHERE session_id=?1",
+		{record.session, tc.SESSION_STATUS_NAMES[record.status], record.failure, stamp_of(db, now), i64(len(payloads)), witness_of(db, payloads[:])}, 1) {
+		return db_message(db)
+	}
+	if record.handover != "" && !run(db, "UPDATE workflow_runtime_snapshots SET header_json=json_set(header_json,'$.handover',json(?2)) WHERE session_id=?1", {record.session, record.handover}, 1) {
+		return db_message(db)
+	}
+	return writer_commit(&w)
+}
+
+// The verified committed state of one session.
+run_session_state :: proc(database, session: string, allocator := context.allocator) -> (status: tc.Session_Status, failure, message: string) {
+	db := Db{allocator = allocator}
+	defer db_close(&db)
+	absent, failed := read_open(&db, database)
+	if absent {return .Created, "", "work store not found"}
+	if failed != "" {return .Created, "", failed}
+	return session_state(&db, session)
+}
+
+@(private = "file")
+session_state :: proc(db: ^Db, id: string) -> (status: tc.Session_Status, failure, message: string) {
+	session, loaded := load_session(db, id)
+	if !loaded {return .Created, "", db.failed if db.failed != "" else SESSION_UNVERIFIED}
+	known: bool
+	status, known = tc.session_status_of(session.status)
+	if !known {return .Created, "", SESSION_UNVERIFIED}
+	kind, read := one_text(db, "SELECT COALESCE(json_extract(header_json,'$.failureKind'),'') FROM workflow_runtime_snapshots WHERE session_id=?1", {id})
+	if !read {return .Created, "", db_message(db)}
+	return status, kind, ""
+}
+
+// What a close or settlement observed about the owner inside its transaction.
+@(private = "file")
+Owned :: struct {
+	row:     Task_Row,
+	running: bool, // task and the owner's attempt are running
+	lease:   tc.Lease_Facts,
+}
+
+@(private = "file")
+observe_owner :: proc(db: ^Db, owner: Run_Owner, now: tr.Instant) -> (out: Owned, ok: bool) {
+	row, found := task_row(db, owner.task) or_return
+	attempt, attempted := latest_attempt(db, owner.task) or_return
+	out.lease = lease_facts(db, owner, now) or_return
+	out.row = row
+	out.running = found && attempted && row.consistent && row.state == "running" && attempt.state == "running" &&
+		attempt.id == owner.attempt && attempt.session == owner.session
+	return out, true
+}
+
+// Settles the pending cancellation of the owned attempt in one transaction.
+run_cancel :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocator := context.allocator) -> string {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := writer_begin(&w, database); failure != "" {return failure}
+	db := &w.db
+	seen, ok := observe_owner(db, owner, now)
+	if !ok {return db_message(db)}
+	verdict := tc.cancel_run({running = seen.running, lease = seen.lease, version = seen.row.version, fence = seen.row.fence})
+	if verdict.refusal != .None {return tc.run_refusal_message(verdict.refusal)}
+
+	session, loaded := load_session(db, owner.session)
+	if !loaded {return db.failed if db.failed != "" else SESSION_UNVERIFIED}
+	if !end_descendants(db, owner.session, now) || !cancel_child(db, owner.session, &session, now) || !release_claims(db, owner.session) {
+		return db_message(db)
+	}
+	outcome, projected := outcome_of(db, session.payloads, "cancelled", CANCELLED)
+	if !projected {return db_message(db)}
+	stamp := stamp_of(db, now)
+	evidence := strings.concatenate({"evidence-", owner.session, "-outcome"}, allocator)
+	written := run(db, "UPDATE work_tasks SET state=?3,version=?4,fence=?5,payload_json=json_set(payload_json,'$.state',?3,'$.version',?4,'$.fence',?5) WHERE id=?1 AND version=?2",
+			{owner.task, seen.row.version, verdict.state, verdict.version, verdict.fence}, 1) &&
+		run(db, "UPDATE work_attempts SET state='reconciled',launch_phase='settled',superseded_by_fence=?2,payload_json=json_set(payload_json,'$.state','reconciled','$.launch.phase','settled','$.launch.updatedAt',?3,'$.supersededByFence',?2,'$.outcome',json(?4)) WHERE session_id=?1 AND state='running'",
+			{owner.session, verdict.fence, stamp, outcome}, 1) &&
+		run(db, "UPDATE work_leases SET state='released',credential_digest=NULL WHERE session_id=?1 AND state='active' AND fence=?2", {owner.session, owner.fence}, 1) &&
+		run(db, "UPDATE work_cancellations SET pending=0,pending_handover=0 WHERE session_id=?1", {owner.session}, 1) &&
+		run(db, "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,json_object('attemptId',?4,'kind','sessionOutcome','sessionStatus','cancelled'))",
+			{evidence, owner.task, owner.session, owner.attempt}, 1)
+	if !written {return db_message(db)}
+	return writer_commit(&w)
+}
+
+// Fences a failed attempt and leaves it reconciled for a decision, only while
+// this owner still holds the lease.
+run_abort :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocator := context.allocator) -> string {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := writer_begin(&w, database); failure != "" {return failure}
+	db := &w.db
+	seen, ok := observe_owner(db, owner, now)
+	if !ok {return db_message(db)}
+	// Only an explicit policy takes the decision away from a person.
+	human, read := one_integer(db, "SELECT json_extract(?1,'$.director.humanEscalation.escalateOnGuardViolation') IS NOT 0", {seen.row.payload})
+	if !read {return db_message(db)}
+	verdict := tc.abort_run({running = seen.running, lease = seen.lease, human_decides = human == 1, version = seen.row.version, fence = seen.row.fence})
+	if verdict.refusal != .None {return tc.run_refusal_message(verdict.refusal)}
+	// Reconciliation admits only a lease that expired strictly before now.
+	if !run(db, "UPDATE work_leases SET expires_at=?2 WHERE session_id=?1 AND state='active'", {owner.session, stamp_of(db, later(now, -1_000_000_000))}, 1) {
+		return db_message(db)
+	}
+	if failure := fence_orphan(db, owner.session, now); failure != "" {return failure}
+	if !reconcile_fenced(db, owner.task, owner.session, verdict.state) {return db_message(db)}
+	return writer_commit(&w)
+}
+
+// The sealed packet of a suspended attempt, readable by `task answer`.
+@(private = "file")
+issue_handover :: proc(db: ^Db, owner: Run_Owner, task_payload, stamp: string) -> (id: string, ok: bool) {
+	id = strings.concatenate({"handover-", owner.session}, db.allocator)
+	body := one_text(db, "SELECT json_object('version',1,'id',?6,'contract',json_object('guardPolicy',json(COALESCE(json_extract(?1,'$.guard'),'{}'))),'sinks',json('[]'),'digest','','taskId',?2,'fromAttemptId',?3,'fromSessionId',?4,'createdAt',?5,'reason',json(json_remove(json_extract(header_json,'$.handover'),'$.resumeStepId'))) FROM workflow_runtime_snapshots WHERE session_id=?4",
+		{task_payload, owner.task, owner.attempt, owner.session, stamp, id}) or_return
+	parsed := tc.json_parse(body, db.allocator) or_return
+	digest := digest_hex(db, tc.json_text(parsed, true, db.allocator))
+	run(db, `INSERT INTO work_handovers(id,task_id,session_id,payload_json,digest,status) VALUES(?1,?2,?3,json_set(?4,'$.digest',?5,'$.sinks',json('[{"kind":"store"}]')),?5,'sealed')`,
+		{id, owner.task, owner.session, body, digest}, 1) or_return
+	return id, true
+}
+
+run_settle :: proc(database: string, owner: Run_Owner, now: tr.Instant, allocator := context.allocator) -> (receipt: Run_Receipt, message: string) {
+	w := Writer{db = {allocator = allocator}}
+	defer writer_end(&w)
+	if failure := writer_begin(&w, database); failure != "" {return {}, failure}
+	db := &w.db
+
+	seen, ok := observe_owner(db, owner, now)
+	if !ok {return {}, db_message(db)}
+	row := seen.row
+	status, failure, broken := session_state(db, owner.session)
+	if broken != "" {return {}, broken}
+
+	satisfied := false
+	if status == .Completed && seen.running {
+		// The same completion rule as `decide --accept`, over this outcome.
+		completed := Attempt_Row{payload = `{"outcome":{"sessionStatus":"completed"}}`}
+		admitted, admitted_ok := accept_clear(db, owner.task, &row, &completed)
+		automatic, read_ok := one_integer(db, "SELECT COALESCE(json_extract(?1,'$.completion.requiresHumanAccept'),0)=0", {row.payload})
+		if !admitted_ok || !read_ok {return {}, db_message(db)}
+		satisfied = admitted && automatic == 1
+	}
+	settlement := tc.settle({
+		running = seen.running,
+		lease = seen.lease,
+		status = status,
+		completion_clear = satisfied,
+		version = row.version,
+		fence = row.fence,
+	})
+	if settlement.refusal != .None {return {}, tc.run_refusal_message(settlement.refusal)}
+
+	receipt = {status = status, failure = failure, task_state = settlement.state}
+	stamp := stamp_of(db, now)
+	name := tc.SESSION_STATUS_NAMES[status]
+	kind := "null"
+	if failure != "" {
+		quoted := strings.builder_make(allocator)
+		tc.json_write_string(&quoted, failure)
+		kind = strings.to_string(quoted)
+	}
+	session, loaded := load_session(db, owner.session)
+	if !loaded {return {}, db.failed if db.failed != "" else SESSION_UNVERIFIED}
+	outcome, projected := outcome_of(db, session.payloads, name, kind)
+	if !projected {return {}, db_message(db)}
+	evidence := strings.concatenate({"evidence-", owner.session, "-outcome"}, allocator)
+	written := run(db, "UPDATE work_tasks SET state=?3,version=?4,fence=?5,payload_json=json_set(payload_json,'$.state',?3,'$.version',?4,'$.fence',?5) WHERE id=?1 AND version=?2",
+			{owner.task, row.version, settlement.state, settlement.version, settlement.fence}, 1) &&
+		run(db, "UPDATE work_attempts SET state='reconciled',launch_phase='settled',superseded_by_fence=?2,payload_json=json_set(payload_json,'$.state','reconciled','$.launch.phase','settled','$.launch.updatedAt',?3,'$.supersededByFence',?2,'$.outcome',json(?4)) WHERE session_id=?1 AND state='running'",
+			{owner.session, settlement.fence, stamp, outcome}, 1) &&
+		run(db, "UPDATE work_leases SET state='released',credential_digest=NULL WHERE session_id=?1 AND state='active' AND fence=?2", {owner.session, owner.fence}, 1) &&
+		run(db, "INSERT INTO work_evidence(id,task_id,session_id,payload_json) VALUES(?1,?2,?3,json_object('attemptId',?4,'kind','sessionOutcome','sessionStatus',?5))",
+			{evidence, owner.task, owner.session, owner.attempt, name}, 1) &&
+		release_claims(db, owner.session)
+	if !written {return {}, db_message(db)}
+	if status == .Suspended {
+		issued: bool
+		receipt.handover, issued = issue_handover(db, owner, row.payload, stamp)
+		if !issued {return {}, db_message(db)}
+	} else if !save_terminal(db, owner.session, name, kind, stamp, witness_of(db, session.payloads)) {
+		return {}, db_message(db)
+	}
+	return receipt, writer_commit(&w)
+}

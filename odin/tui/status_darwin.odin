@@ -4,58 +4,84 @@ import "core:fmt"
 import ui "../../vendor/neko"
 import tty "../../vendor/neko/tty"
 import host "../runhost"
+import input "../terminalinput"
 
-HELP :: "noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   Redirect output for a plain snapshot."
+HELP :: "noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel."
 
-paint :: proc(s: ^ui.Screen, list: ^ui.List, v: ^host.View, interactive := true) {
-	buf: [160]byte
+PROMPT :: "Find> "
+
+// Decimal digits of the widest printed number.
+@(private)
+NUMBER_BYTES :: 20
+// At least the longest spelling of a terminal cause.
+@(private)
+CAUSE_BYTES :: 32
+@(private)
+STATS_BYTES :: CAUSE_BYTES + len("   steps    active    receipts ") + 3 * NUMBER_BYTES
+
+@(private)
+stats_text :: proc(buf: []u8, v: ^host.View) -> string {
+	cause_buf: [CAUSE_BYTES]u8
+	cause := "Running"
+	if v.has_terminal {cause = fmt.bprintf(cause_buf[:], "%v", v.terminal.cause)}
+	return fmt.bprintf(buf, "%s   steps %d   active %d   receipts %d", cause, v.used, v.active_count, v.receipt_count)
+}
+
+// The one row formatter. Painting and finding read the same text.
+receipt_text :: proc(buf: []byte, v: ^host.View, index: int) -> string {
+	r := &v.receipts[index]
+	return fmt.bprintf(buf, "Attempt %d   %v   rev %d   %d bytes",
+	                   r.attempt, r.disposition, r.revision, r.output.size)
+}
+
+notice_text :: proc(notice: input.Notice) -> string {
+	switch notice {
+	case .None:           return ""
+	case .Rejected_Text:  return "text refused"
+	case .Text_Full:      return "text full"
+	case .Paste_Ignored:  return "paste ignored"
+	case .Paste_Rejected: return "paste refused"
+	case .Empty_Find:     return "nothing to find"
+	case .No_Receipts:    return "no receipts"
+	case .No_Match:       return "no match"
+	case .Eof_Refused:    return "Ctrl-G cancels"
+	}
+	return ""
+}
+
+// A nil state paints the plain snapshot, which has no footer.
+paint :: proc(s: ^ui.Screen, list: ^ui.List, v: ^host.View, state: ^input.State = nil) {
+	buf: [input.ROW_BYTES]byte
 	title, rest := ui.split(ui.begin(s), .Vertical, 1)
 	status := fmt.bprintf(buf[:], "Noko   Run %d   revision %d", v.identity.run_id, v.revision)
 	ui.line(s, title, status, .Title)
 	stats, below := ui.split(rest, .Vertical, 1)
-	cause := "Running"
-	if v.has_terminal {cause = fmt.bprintf(buf[128:], "%v", v.terminal.cause)}
-	ui.line(s, stats, fmt.bprintf(buf[:128], "%s   steps %d   active %d   receipts %d",
-	        cause, v.used, v.active_count, v.receipt_count), .Accent)
-	rows, footer := ui.split(below, .Vertical, max(0, below.h-1) if interactive else below.h)
+	stats_buf: [STATS_BYTES]u8
+	ui.line(s, stats, stats_text(stats_buf[:], v), .Accent)
+	rows, footer := ui.split(below, .Vertical, max(0, below.h-1) if state != nil else below.h)
 	a, b := ui.visible(list, v.receipt_count, rows.h)
 	for i in a..<b {
-		r := &v.receipts[i]
-		text := fmt.bprintf(buf[:], "Attempt %d   %v   rev %d   %d bytes",
-		                    r.attempt, r.disposition, r.revision, r.output.size)
-		ui.list_row(s, rows, list^, i, text)
+		ui.list_row(s, rows, list^, i, receipt_text(buf[:], v, i))
 	}
 	if v.receipt_count == 0 {ui.line(s, rows, "No receipts", .Muted)}
-	ui.line(s, footer, "j/k move   r refresh   q quit", .Muted)
+	if state != nil {paint_footer(s, footer, state)}
 }
 
-watch :: proc(t: ^tty.Session, s: ^ui.Screen, tail: []string, report: ^host.Report) -> int {
-	list: ui.List
-	keys: [64]byte
-	redraw := true
-	for {
-		w, h, ok := tty.size()
-		if !ok {return 1}
-		if redraw || w != s.width || h != s.height {
-			if !ui.resize(s, w, h) {return 1}
-			paint(s, &list, &report.view)
-			if !tty.draw(t, s, true) {return 1}
-			redraw = false
-		}
-		n, read_ok := tty.read(t, keys[:])
-		if !read_ok {return 1}
-		refresh := false
-		for key in keys[:n] {
-			switch key {
-			case 3, 4, 'q': return 0
-			case 'j': list.selected += 1
-			case 'k': list.selected = max(0, list.selected-1)
-			case 'r': refresh = true
-			case: continue
-			}
-			redraw = true
-		}
-		if refresh && host.status_snapshot(tail, report) != 0 {return 1}
+// The prompt is clipped first. The draft keeps its newest whole clusters.
+@(private)
+paint_footer :: proc(s: ^ui.Screen, footer: ui.Rect, state: ^input.State) {
+	note := notice_text(state.notice)
+	if state.focus == .Browse {
+		ui.line(s, footer, note if note != "" else "j/k move   r refresh   q quit   / find", .Muted)
+		return
+	}
+	prompt, field := ui.split(footer, .Horizontal, len(PROMPT))
+	ui.line(s, prompt, PROMPT, .Accent)
+	drawn := ui.line(s, field, input.suffix(input.draft(state), field.w))
+	if note != "" {
+		_, tail := ui.split(field, .Horizontal, drawn)
+		_, place := ui.split(tail, .Horizontal, 2)
+		if len(note) <= place.w {ui.line(s, place, note, .Warning)}
 	}
 }
 
@@ -64,25 +90,28 @@ process_main :: proc(tail: []string) -> int {
 		fmt.println(HELP)
 		return 0
 	}
+	// The explicit control form and its private worker never reach the snapshot.
+	if len(tail) > 0 && tail[0] == WORKER_ARG {return worker_main(tail[1:])}
+	for arg in tail {
+		if arg == "--control" {return control_main(tail)}
+	}
 	report: host.Report
 	rc := host.status_snapshot(tail, &report)
 	if rc != 0 {
 		fmt.eprintln(HELP if rc == 2 else "noko tui: cannot read workflow status")
 		return rc
 	}
-	s: ui.Screen
-	defer ui.destroy(&s)
-	t: tty.Session
 	if !tty.available() {
+		s: ui.Screen
+		defer ui.destroy(&s)
+		t: tty.Session
 		if !ui.resize(&s, 80, 2+max(1, report.view.receipt_count)) {return 1}
 		list: ui.List
-		paint(&s, &list, &report.view, false)
+		paint(&s, &list, &report.view)
 		if !tty.draw(&t, &s, false) {return 1}
 		return 0
 	}
-	if !tty.open(&t) {return 1}
-	result := watch(&t, &s, tail, &report)
-	if !tty.close(&t) || result != 0 {
+	if !run_live(tail, &report) {
 		fmt.eprintln("noko tui: terminal or status refresh failed")
 		return 1
 	}

@@ -1,0 +1,513 @@
+#!/usr/bin/env python3
+"""Gate for local definition prompt updates, undo and redo.
+
+Run by `mise run verify:definition-edits`. RAVEN_RUN_DIR holds builds, traces
+and logs. TMPDIR is a private run directory that holds every fixture. All
+children are foreground or owned and reaped. Loopback only, synthetic data.
+"""
+import fcntl
+import http.client
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import sqlite3
+import subprocess
+import sys
+import tempfile
+from contextlib import ExitStack
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "odin" / "catalog"))
+from fixture_fds import fixture_fds, fd_env  # noqa: E402
+
+if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
+    sys.exit("run through mise run verify:definition-edits")
+RUN = Path(tempfile.mkdtemp(prefix="definition-edits.", dir=os.environ["RAVEN_RUN_DIR"]))
+SCRATCH = Path(os.environ["TMPDIR"])
+DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
+MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+SENTINEL = "SENTINEL-PROMPT-7f3a"
+COUNTER = [0]
+
+
+def require(cond, what):
+    if not cond:
+        raise SystemExit(f"FAIL {what} (logs in {RUN})")
+
+
+def run(label, cmd, expect=(0,)):
+    COUNTER[0] += 1
+    log = RUN / f"{COUNTER[0]:02d}-{label}.log"
+    cmd = [str(c) for c in cmd]
+    p = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                       timeout=1800)
+    log.write_bytes(b"$ " + " ".join(cmd).encode() + b"\n" + p.stdout + f"\n[exit {p.returncode}]\n".encode())
+    out = p.stdout.decode("utf-8", "replace")
+    print(f"{label}: exit {p.returncode} log {log}", flush=True)
+    if p.returncode not in expect:
+        print(out[-8000:])
+        require(False, label)
+    return out
+
+
+# -- static gates -----------------------------------------------------------
+
+def boundaries():
+    run("deps-decision", ["python", "-B", DEPS, "odin/definitionedit", "--forbid", "odin/catalog", "--forbid",
+                          "odin/flowplan", "--forbid", "odin/cmd", "--forbid", "vendor"])
+    run("deps-catalog", ["python", "-B", DEPS, "odin/catalog", "--require", "odin/definitionedit", "--require",
+                         "odin/flowplan", "--forbid", "odin/definitionapi", "--forbid", "odin/cmd", "--forbid",
+                         "vendor/odin-graphql"])
+    run("deps-api", ["python", "-B", DEPS, "odin/definitionapi", "--require", "odin/catalog", "--forbid", "odin/cmd"])
+    run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/definitionapi"])
+    out = run("probe-private", ["odin", "build", "tests/definition_edits/probe_private", "-max-error-count:20",
+                                f"-out:{RUN}/probe-private"], expect=(1,))
+    for name in ("publish_prepared", "commit_publication", "load_branch", "plan_definition", "record_definition"):
+        require(f"'{name}' is not exported by 'catalog'" in out, f"private name {name} was not refused")
+
+
+def lean(source="odin/definitionedit/proofs/DefinitionEdit.lean", namespace="DefinitionEdit", count=6):
+    proof = ROOT / source
+    text = proof.read_text()
+    require(re.search(r"\b(sorry|admit|axiom|native_decide|unsafe)\b", text) is None, "unchecked proof construct")
+    run("lean", [".raven/raven", "lean", "prove", proof.relative_to(ROOT)])
+    theorems = re.findall(r"^theorem (\w+)", text, re.M)
+    require(len(theorems) == count, "the proof lost a theorem")
+    audit = RUN / "Axioms.lean"
+    audit.write_text(text + "".join(f"#print axioms {namespace}.{t}\n" for t in theorems))
+    # A bare `lean` can be an elan shim with no default toolchain, so ask mise for the pinned install.
+    where = run("lean-where", ["mise", "where", "github:leanprover/lean4"]).strip().splitlines()
+    install = Path(where[-1] if where else "")
+    require(install.is_absolute() and install.is_dir(), "missing pinned lean install")
+    binary = next((p for p in (install / ".mise-bins" / "lean", install / "bin" / "lean") if p.is_file()), None)
+    require(binary is not None and os.access(binary, os.X_OK), "missing pinned lean executable")
+    require("version 4.36.0" in run("lean-version", [binary, "--version"]), "lean is not the pinned 4.36.0")
+    out = run("lean-axioms", [binary, audit])
+    found = set()
+    for group in re.findall(r"depends on axioms: \[([^\]]*)\]", out):
+        found |= {a.strip() for a in group.split(",") if a.strip()}
+    require(found <= {"propext", "Classical.choice", "Quot.sound"}, f"unexpected axioms {found}")
+    require(all(f"{namespace}.{t}" in out for t in theorems), "a theorem has no axiom report")
+
+
+def unit():
+    suites = (("odin/definitionedit", "", 4),
+              ("odin/flowplan", ",".join("flowplan." + n for n in (
+                  "text_replacement_changes_only_the_selected_token",
+                  "text_replacement_refuses_every_other_target",
+                  "text_replacement_enforces_the_decoded_limit",
+                  "text_replacement_escapes_controls_and_matches_decoded_ids",
+                  "text_replacement_enforces_the_escaped_document_limit",
+                  "text_replacement_refuses_inherited_and_bound_text")), 6),
+              ("odin/catalog", ",".join("catalog." + n for n in (
+                  "definition_edit_moves_replays_and_replaces_the_redo_branch",
+                  "definition_preview_and_refusals_write_nothing",
+                  "definition_ordinary_publication_starts_a_fresh_branch",
+                  "definition_delete_and_restore_start_a_fresh_branch",
+                  "definition_histories_and_request_keys_stay_independent",
+                  "definition_damaged_history_fails_closed",
+                  "definition_allocation_failure_writes_nothing")), 7))
+    for mode in ("none", "speed"):
+        for package, names, count in suites:
+            label = f"unit-{Path(package).name}-{mode}"
+            cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *MEMORY, f"-out:{RUN}/{label}"]
+            if names:
+                cmd.append(f"-define:ODIN_TEST_NAMES={names}")
+            out = run(label, cmd)
+            require(re.search(rf"Finished {count} tests", out), f"{label} did not run exactly {count} tests")
+
+
+def model():
+    spec = "tests/definition_edits/DefinitionEdit.qnt"
+    witnesses = ["both_directions", "branch_replacement", "stale_aba", "exact_retry", "revocation", "full_history"]
+    traces = RUN / "traces"
+    traces.mkdir()
+    run("quint-check", [".raven/raven", "quint", "check", spec])
+    run("quint-witnesses", ["quint", "test", spec, "--match", "_run$", "--backend", "rust", "--seed=12345",
+                            "--out-itf", f"{traces}/{{test}}.itf.json"])
+    run("quint-invariant", ["quint", "run", spec, "--invariant=safe", "--max-samples=1000", "--max-steps=12",
+                            "--seed=12345", "--backend", "rust", "--verbosity=1"])
+    named = [traces / f"{w}_run.itf.json" for w in witnesses]
+    require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
+            "the witness traces are not exactly the named set")
+    replay = RUN / "replay"
+    run("replay-build", ["odin", "build", "tests/definition_edits/replay", "-vet", f"-out:{replay}"])
+    run("replay", [replay, *named])
+    mutants = (("DEFINITION_MUTANT", "off_by_one", "both_directions", 2, "version"),
+               ("DEFINITION_MUTANT", "missing_revision_check", "stale_aba", 3, "status"),
+               ("DEFINITION_MUTANT", "retained_redo", "branch_replacement", 5, "branch"),
+               ("REPLAY_MUTANT", "wrong_owner", "both_directions", 1, "cursor"),
+               ("REPLAY_MUTANT", "double_publication", "both_directions", 1, "revision"))
+    for key, mutant, witness, step, field in mutants:
+        exe = RUN / f"replay-{mutant}"
+        run(f"build-{mutant}", ["odin", "build", "tests/definition_edits/replay", f"-define:{key}={mutant}",
+                                f"-out:{exe}"])
+        out = run(f"mutant-{mutant}", [exe, traces / f"{witness}_run.itf.json"], expect=(1,))
+        require(f"step={step} field={field}" in out, f"mutant {mutant} did not diverge at step {step} on {field}")
+
+
+# -- processes --------------------------------------------------------------
+
+def document(ident, first, second="same"):
+    return ('{"format":"noko-local-v1","id":"%s","entryStepId":"s",  "nodes":['
+            '{"id":"n","kind":"literal","text":%s},{"id":"m","kind":"literal","text":%s}],'
+            '"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"m"}],'
+            '"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}\n'
+            % (ident, json.dumps(first, ensure_ascii=False), json.dumps(second))).encode()
+
+
+def request_id(n):
+    return f"{n:032x}"
+
+
+class Fixture:
+    def __init__(self, binary, consumer, stack):
+        self.binary, self.consumer = binary, consumer
+        self.job = Path(tempfile.mkdtemp(prefix="job.", dir=SCRATCH)).resolve()
+        for name in ("config", "store", "project", "cwd", "home"):
+            (self.job / name).mkdir(mode=0o700)
+        self.fds = stack.enter_context(fixture_fds(self.job))
+        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.job / "home"), "TMPDIR": str(SCRATCH)}
+        fd_env(self.env, self.fds)
+
+    def call(self, *args, expect=0, binary=None):
+        p = subprocess.run([binary or self.binary, "workflow", *args], cwd=self.job / "cwd", env=self.env,
+                           pass_fds=self.fds, capture_output=True, timeout=60)
+        require(p.returncode == expect, f"{args[:3]} exit {p.returncode} want {expect}: {p.stderr[:600]!r}")
+        if expect:
+            require(SENTINEL.encode() not in p.stdout + p.stderr, f"{args[:3]} echoed prompt text")
+        return p.stdout
+
+    def edit(self, verb, name, version, revision, n, *extra, expect=0):
+        return self.call("definition", verb, name, "--expected-version", str(version), "--expected-revision",
+                         str(revision), "--request-id", request_id(n), "--yes", "--output", "json", *extra,
+                         expect=expect)
+
+    def consume(self, *args):
+        p = subprocess.run([self.consumer, args[0], self.job / "config", self.job / "store", *args[1:]],
+                           env=self.env, capture_output=True, timeout=60)
+        require(p.returncode == 0, f"consumer {args[0]} exit {p.returncode}: {p.stderr[:600]!r}")
+        return p.stdout
+
+    def current(self, name):
+        head, _, body = self.consume("current", name).partition(b"\n")
+        version, revision = head.split()
+        return int(version), int(revision), body
+
+    def import_workflow(self, name, data):
+        path = self.job / "project" / f"{name}.json"
+        path.write_bytes(data)
+        path.chmod(0o600)
+        self.consume("import", name, str(path))
+
+    def state(self):
+        db = self.job / "store" / "catalog.sqlite"
+        with sqlite3.connect(db.as_uri() + "?mode=ro", uri=True) as con:
+            schema = con.execute("SELECT type, name, sql FROM sqlite_master ORDER BY name").fetchall()
+            rows = {n: sorted(con.execute(f'SELECT * FROM "{n}"').fetchall(), key=repr)
+                    for t, n, _ in schema if t == "table"}
+        con.close()
+        return schema, rows
+
+
+class Listener:
+    def __init__(self, fixture, *flags):
+        self.token = secrets.token_hex(32)
+        self.stderr = tempfile.TemporaryFile(dir=SCRATCH)
+        self.proc = subprocess.Popen([fixture.binary, "workflow", "definition", "serve", *flags],
+                                     cwd=fixture.job / "cwd", env=fixture.env, pass_fds=fixture.fds,
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.stderr)
+        try:
+            self.proc.stdin.write(self.token.encode() + b"\n")
+            self.proc.stdin.close()
+            require(select.select([self.proc.stdout], [], [], 20)[0], "no listener announcement")
+            match = re.match(rb"^http://127\.0\.0\.1:([0-9]{1,5})/graphql\n$", self.proc.stdout.readline())
+            require(match, "bad listener announcement")
+            self.port = int(match.group(1))
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=15)
+        self.proc.stdout.close()
+        self.stderr.seek(0)
+        require(SENTINEL.encode() not in self.stderr.read(), "the listener logged prompt text")
+        self.stderr.close()
+
+    def post(self, query, variables=None, token=None):
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        try:
+            body = {"query": query}
+            if variables is not None:
+                body["variables"] = variables
+            connection.request("POST", "/graphql", json.dumps(body).encode(),
+                               {"Content-Type": "application/json",
+                                "Authorization": "Bearer " + (token or self.token)})
+            response = connection.getresponse()
+            return response.status, json.loads(response.read())
+        finally:
+            connection.close()
+
+
+SELECT = "{ version { versionId revision documentJson } }"
+QUERY = 'query { workflowDefinition(workflowName: "demo") %s }' % SELECT
+INPUTS = {"updateWorkflowDefinitionPrompt": "UpdateWorkflowDefinitionPromptInput",
+          "undoWorkflowDefinition": "WorkflowDefinitionMoveInput",
+          "redoWorkflowDefinition": "WorkflowDefinitionMoveInput"}
+
+
+def mutate(server, field, version, revision, n, select_text=SELECT, **extra):
+    query = "mutation($input: %s!) { %s(input: $input) %s }" % (INPUTS[field], field, select_text)
+    value = {"workflowName": "demo", "expectedVersionId": str(version), "expectedRevision": revision,
+             "requestId": request_id(n), **extra}
+    return server.post(query, {"input": value})
+
+
+def version_of(reply, field):
+    status, body = reply
+    require(status == 200 and "errors" not in body, f"{field} failed: {status} {body.get('errors')}")
+    v = body["data"][field]["version"]
+    return int(v["versionId"]), v["revision"], (v["documentJson"] or "").encode()
+
+
+def refused(reply, what):
+    status, body = reply
+    require(body.get("errors") and not body.get("data"), f"{what} was not refused: {status}")
+    require(SENTINEL not in json.dumps(body), f"{what} echoed prompt text")
+
+
+def scenario(binary, consumer, stack):
+    f = Fixture(binary, consumer, stack)
+    f.call("catalog", "init")
+    a = document("demo", "a \"quoted\" é")
+    b = document("demo", SENTINEL + " B\n")
+    other = document("other", "x")
+    f.import_workflow("demo", a)
+    f.import_workflow("other", other)
+    (f.job / "project" / "b.txt").write_bytes((SENTINEL + " B\n").encode())
+    (f.job / "project" / "b.txt").chmod(0o600)
+    (f.job / "project" / "link.txt").symlink_to(f.job / "project" / "b.txt")
+
+    # Previews and rejected requests leave every durable row and the schema alone.
+    before = f.state()
+    fences = ("--expected-version", "1", "--expected-revision", "1")
+    preview = json.loads(f.call("definition", "update-prompt", "demo", *fences, "--node", "n", "--text-file",
+                                "b.txt", "--dry-run", "--output", "json"))
+    require(preview == {"version": "2", "revision": 2, "dryRun": True}, f"preview {preview}")
+    for verb in ("undo", "redo"):
+        f.call("definition", verb, "demo", *fences, "--dry-run", expect=1)
+    base = ("definition", "update-prompt", "demo", *fences, "--node", "n", "--text", SENTINEL)
+    for extra in ((), ("--yes",), ("--request-id", request_id(9)),
+                  ("--yes", "--request-id", request_id(9), "--history-retention", "1"),
+                  ("--yes", "--request-id", request_id(9), "--yes"),
+                  ("--yes", "--request-id", request_id(9), "--text-file", "b.txt"),
+                  ("--yes", "--request-id", request_id(9), "surplus")):
+        f.call(*base, *extra, expect=2)
+    for extra in (("--text-file", "link.txt"), ("--text-file", "../cwd"), ("--text-file", "absent")):
+        f.call("definition", "update-prompt", "demo", *fences, "--node", "n", *extra, "--dry-run", expect=1)
+    f.call("definition", "update-prompt", "demo", *fences, "--text", SENTINEL, "--dry-run", expect=1)
+    f.edit("update-prompt", "demo", 1, 1, 9, "--node", "absent", "--text", SENTINEL, expect=1)
+    require(f.state() == before, "a preview or rejection wrote durable state")
+
+    written = json.loads(f.edit("update-prompt", "demo", 1, 1, 10, "--node", "n", "--text-file", "b.txt"))
+    require(written["version"] == "2" and written["revision"] == 2 and written["snapshot"].endswith("/demo/2"),
+            f"update {written}")
+    require(f.current("demo") == (2, 2, b), "B is not byte exact")
+    require(f.current("other") == (1, 1, other), "another workflow changed")
+
+    # Limited grants refuse before any write.
+    durable = f.state()
+    with Listener(f, "--read") as server:
+        refused(server.post(QUERY), "document without source")
+        refused(mutate(server, "undoWorkflowDefinition", 2, 2, 11, "{ version { versionId } }"), "no author")
+    with Listener(f, "--read", "--author") as server:
+        refused(mutate(server, "undoWorkflowDefinition", 2, 2, 11), "selected document without source")
+        refused(mutate(server, "undoWorkflowDefinition", 2, 2, 11,
+                       "{ ...F } } fragment F on DefinitionNavigationPayload { version { documentJson }"),
+                "document through a fragment")
+    with Listener(f, "--read", "--source", "--author") as server:
+        refused(server.post(QUERY, token=secrets.token_hex(32)), "wrong bearer")
+        # Aliases are admitted within one root. Two roots are refused.
+        status, body = server.post('query { a: workflowDefinition(workflowName: "demo") { v: version { n: revision } } }')
+        require(status == 200 and body["data"]["a"]["v"]["n"] == 2, "an alias was refused")
+        refused(server.post("mutation { a: undoWorkflowDefinition(input: {workflowName: \"demo\", "
+                            "expectedVersionId: \"2\", expectedRevision: 2, requestId: \"%s\"}) "
+                            "{ version { versionId } } b: undoWorkflowDefinition(input: {workflowName: \"demo\", "
+                            "expectedVersionId: \"2\", expectedRevision: 2}) { version { versionId } } }"
+                            % request_id(11)), "two roots")
+        refused(mutate(server, "updateWorkflowDefinitionPrompt", 2, 2, 11, nodeId="n", field="promptTemplate",
+                       text=SENTINEL), "unknown field spelling")
+        require(f.state() == durable, "a refused GraphQL request wrote durable state")
+        require(version_of(server.post(QUERY), "workflowDefinition") == (2, 2, b), "inspect B")
+        undone = version_of(mutate(server, "undoWorkflowDefinition", 2, 2, 12), "undoWorkflowDefinition")
+        require(undone == (1, 3, a), f"undo to A: {undone[:2]}")
+
+    # A new process redoes with durable readback.
+    redone = json.loads(f.edit("redo", "demo", 1, 3, 13))
+    require(redone["version"] == "2" and redone["revision"] == 4, f"redo {redone}")
+    require(f.current("demo") == (2, 4, b), "redo readback")
+
+    c = document("demo", "C")
+    with Listener(f, "--read", "--source", "--author") as server:
+        updated = version_of(mutate(server, "updateWorkflowDefinitionPrompt", 2, 4, 14, nodeId="n",
+                                    field="prompt", text="C"), "updateWorkflowDefinitionPrompt")
+        require(updated == (5, 5, c), f"GraphQL update {updated[:2]}")
+        require(version_of(mutate(server, "undoWorkflowDefinition", 5, 5, 15), "undoWorkflowDefinition")
+                == (2, 6, b), "GraphQL undo")
+        require(version_of(mutate(server, "redoWorkflowDefinition", 2, 6, 16), "redoWorkflowDefinition")
+                == (5, 7, c), "GraphQL redo")
+        stale = f.state()
+        refused(mutate(server, "undoWorkflowDefinition", 5, 5, 17), "stale caller")
+        require(f.state() == stale, "a stale GraphQL request wrote")
+    cli_undo = json.loads(f.edit("undo", "demo", 5, 7, 18))
+    require(cli_undo["version"] == "2" and cli_undo["revision"] == 8, f"CLI undo {cli_undo}")
+
+    durable = f.state()
+    for verb, expect in (("undo", 0), ("redo", 0)):
+        f.call("definition", verb, "demo", "--expected-version", "2", "--expected-revision", "8", "--dry-run",
+               expect=expect)
+    f.edit("undo", "demo", 2, 7, 19, expect=1)
+    f.edit("undo", "demo", 5, 8, 19, expect=1)
+    # Exact retry returns the original result, a changed payload conflicts.
+    retry = json.loads(f.edit("redo", "demo", 1, 3, 13))
+    require(retry == redone, f"retry {retry}")
+    f.edit("redo", "demo", 1, 4, 13, expect=1)
+    with Listener(f, "--read", "--source") as server:
+        refused(mutate(server, "undoWorkflowDefinition", 2, 2, 12), "revoked retry")
+    require(f.state() == durable, "preview, retry or refusal wrote durable state")
+
+    # Both ends and a replaced redo branch. The abandoned content stays pinned.
+    f.edit("undo", "demo", 2, 8, 20)
+    f.edit("undo", "demo", 1, 9, 21, expect=1)
+    f.edit("update-prompt", "demo", 1, 9, 22, "--node", "n", "--text", "D")
+    f.edit("redo", "demo", 10, 10, 23, expect=1)
+    require(f.current("demo")[:2] == (10, 10), "branch replacement")
+    rows = f.state()[1]
+    require(sum(1 for r in rows["content"] if r[0] == "demo") == 10, "history content was pruned")
+    require(len(rows["definition_events"]) == 9 and len(rows["receipts"]) == 11, "receipt and audit counts")
+
+    # Two writers at one fence commit exactly once.
+    argv = [[f.binary, "workflow", "definition", "update-prompt", "demo", "--expected-version", "10",
+             "--expected-revision", "10", "--node", "n", "--text", t, "--yes", "--request-id", request_id(n)]
+            for n, t in ((30, "E"), (31, "F"))]
+    children = [subprocess.Popen(v, cwd=f.job / "cwd", env=f.env, pass_fds=f.fds, stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE) for v in argv]
+    codes = []
+    for child in children:
+        child.communicate(timeout=60)
+        codes.append(child.returncode)
+    require(sorted(codes) == [0, 1], f"concurrent writers {codes}")
+    require(f.current("demo")[1] == 11, "concurrent writers moved twice")
+
+    # Ordinary catalog reads keep working on the extended store.
+    f.call("catalog", "inspect", "demo")
+    listed = json.loads(f.call("catalog", "list"))
+    require(any(e["id"] == "demo" for e in listed["entries"]), "list after edits")
+
+    # A damaged extension fails closed.
+    for damage in ("DELETE FROM definition_events WHERE seq=2 AND id='demo'",
+                   "CREATE TRIGGER t AFTER INSERT ON receipts BEGIN SELECT 1; END",
+                   "ALTER TABLE definition_events ADD COLUMN extra TEXT"):
+        copy = Fixture(binary, consumer, stack)
+        copy.call("catalog", "init")
+        copy.import_workflow("demo", a)
+        copy.edit("update-prompt", "demo", 1, 1, 1, "--node", "n", "--text", "z")
+        with sqlite3.connect(copy.job / "store" / "catalog.sqlite") as con:
+            con.execute(damage)
+        con.close()
+        copy.call("definition", "undo", "demo", "--expected-version", "2", "--expected-revision", "2",
+                  "--dry-run", expect=1)
+
+
+def interrupted(probe, binary, consumer, stack):
+    """A cut before commit leaves nothing. A lost response replays once."""
+    for point in ("apply-before-commit-v1", "apply-after-commit-v1"):
+        f = Fixture(binary, consumer, stack)
+        f.call("catalog", "init")
+        f.import_workflow("demo", document("demo", "a"))
+        before = f.state()
+        sr, sw = os.pipe()
+        cr, cw = os.pipe()
+        safe = tuple(fcntl.fcntl(fd, fcntl.F_DUPFD, 40) for fd in f.fds)
+        sw2, cr2 = (fcntl.fcntl(fd, fcntl.F_DUPFD, 20) for fd in (sw, cr))
+        for fd in (sr, sw, cr, cw, sw2, cr2, *safe):
+            stack.callback(os.close, fd)
+        for fd in (*safe, sw2, cr2):
+            os.set_inheritable(fd, True)
+        env = dict(f.env, NOKO_CATALOG_DURABILITY_TEST=point)
+        fd_env(env, safe)
+
+        def setup():
+            os.dup2(sw2, 3)
+            os.dup2(cr2, 4)
+
+        args = ["workflow", "definition", "update-prompt", "demo", "--expected-version", "1",
+                "--expected-revision", "1", "--node", "n", "--text", "b", "--yes", "--request-id", request_id(1)]
+        child = subprocess.Popen([probe, *args], cwd=f.job / "cwd", env=env, close_fds=False, preexec_fn=setup,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            os.write(cw, b"NOKODUR1")
+            require(select.select([sr], [], [], 15)[0], f"{point} was not reached")
+            require(os.read(sr, 2) == b"D\n", point)
+            child.kill()
+            child.communicate(timeout=30)
+            require(child.returncode == -signal.SIGKILL, point)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.communicate(timeout=15)
+        committed = point == "apply-after-commit-v1"
+        require((f.state() != before) == committed, f"{point} durable state")
+        f.edit("update-prompt", "demo", 1, 1, 1, "--node", "n", "--text", "b")
+        require(f.current("demo")[:2] == (2, 2), f"{point} retry moved twice")
+        require(len(f.state()[1]["definition_events"]) == 1, f"{point} audit count")
+
+
+def processes():
+    consumer = RUN / "consumer"
+    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+        binary = RUN / f"noko-{mode}"
+        run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,definitionapi,definitionedit",
+                                   *flags, f"-out:{binary}"])
+        run(f"build-consumer-{mode}", ["odin", "build", "tests/definition_edits/consumer", "-vet", *flags,
+                                       f"-out:{consumer}-{mode}"])
+        with ExitStack() as stack:
+            scenario(str(binary), f"{consumer}-{mode}", stack)
+        print(f"process scenario {mode}: ok", flush=True)
+    probe = RUN / "noko-durability"
+    run("build-probe", ["odin", "build", "odin/cmd/noko", "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
+                        f"-out:{probe}"])
+    with ExitStack() as stack:
+        interrupted(str(probe), str(RUN / "noko-speed"), f"{consumer}-speed", stack)
+    print("interrupted publication: ok", flush=True)
+
+
+def main():
+    os.chdir(ROOT)
+    boundaries()
+    lean()
+    unit()
+    model()
+    processes()
+    print(f"definition edits gate ok, logs in {RUN}")
+
+
+if __name__ == "__main__":
+    main()

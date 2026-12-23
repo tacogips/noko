@@ -23,10 +23,21 @@ Fold :: struct {
 	terminal: rs.Terminal,
 	wait:     rs.Wait_Phase,
 	park:     rs.Key,
+	// Version two contract. Only then may Loss and Reconcile records appear.
+	v2:       bool,
+	// Open dispatches whose result was recorded lost. Never part of a row.
+	lost:     [MAX_ROWS]bool,
 	proj:     Projection,
 }
 
+// Version one fold, the default for existing callers.
 fold_init :: proc(f: ^Fold, header: rs.Header, policy: Policy, base_used: u32 = 0) -> bool {
+	return fold_init_contract(f, header, policy, false, base_used)
+}
+
+// The caller passes the authenticated durable contract explicitly. It is part
+// of the compared policy and never inferred from the binding kind.
+fold_init_contract :: proc(f: ^Fold, header: rs.Header, policy: Policy, v2: bool, base_used: u32 = 0) -> bool {
 	f^ = {}
 	if !rs.header_valid(header) || base_used > MAX_BASE_USED || base_used >= header.limit {
 		f.failed = true
@@ -35,6 +46,8 @@ fold_init :: proc(f: ^Fold, header: rs.Header, policy: Policy, base_used: u32 = 
 	f.header = header
 	f.policy = policy
 	f.base_used = base_used
+	f.policy.v2 = v2
+	f.v2 = v2
 	f.next = 1
 	return true
 }
@@ -195,6 +208,28 @@ terminal_ok :: proc(f: ^Fold, rec: ^rs.Record, completed: rs.Key, have_completed
 	return true
 }
 
+// Reconcile closes exactly the named open dispatch Uncertain with no failure
+// or output, closes every other row Unlaunched and freezes Failed with that
+// dispatch as the sole uncertain and decisive key. No Complete receipt exists.
+@(private)
+reconcile_ok :: proc(rec: ^rs.Record) -> bool {
+	t := rec.terminal
+	key := rec.event.key
+	if t.cause != .Failed || t.decisive != key || t.uncertain_count != 1 || t.uncertain[0] != key ||
+	   t.sink != (rs.Ref{}) {return false}
+	found := 0
+	for i in 0 ..< int(rec.closed_count) {
+		c := rec.closed[i]
+		if c.disposition == .Uncertain {
+			if c.ticket != key.ticket || c.attempt != key.attempt || c.failure != .None || c.output != (rs.Ref{}) {return false}
+			found += 1
+		} else if c.disposition != .Unlaunched {
+			return false
+		}
+	}
+	return found == 1
+}
+
 fold_step :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 	if f == nil || f.failed {return false}
 	if !fold_step_inner(f, revision, rec) {
@@ -213,7 +248,7 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 		return true
 	}
 	if revision < 2 || rec.revision != revision || rec.expected != revision - 1 || rec.identity != f.header.identity ||
-	   rec.issued_count > 2 || rec.closed_count > 2 || u8(rec.event.op) > u8(rs.Operation.Answer_False) {return false}
+	   rec.issued_count > 2 || rec.closed_count > 2 || u8(rec.event.op) > u8(rs.Operation.Loss) {return false}
 	for i in int(rec.issued_count) ..< len(rec.issued) {
 		if !key_zero(rec.issued[i]) {return false}
 	}
@@ -223,12 +258,32 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 	terminal := rec.terminal.cause != .None
 	if !terminal && rec.terminal != (rs.Terminal{}) {return false}
 	op := rec.event.op
+	if (op == .Reconcile || op == .Loss) && !f.v2 {return false}
 	keyed := op == .Dispatch || op == .Progress || op == .Complete || op == .Park || op == .Answer_True ||
-		op == .Answer_False
+		op == .Answer_False || op == .Reconcile || op == .Loss
 	if !keyed && !key_zero(rec.event.key) {return false}
-	if (op == .Complete) != (rec.event.outcome != .None) || (op == .Stop) != (rec.event.reason != .None) {return false}
+	outcome_ok: bool
+	#partial switch op {
+	case .Complete: outcome_ok = rec.event.outcome != .None
+	case .Reconcile: outcome_ok = rec.event.outcome == .Failed
+	case .Loss: outcome_ok = rec.event.outcome == .Lost
+	case: outcome_ok = rec.event.outcome == .None
+	}
+	if !outcome_ok || (op == .Stop) != (rec.event.reason != .None) {return false}
 	if terminal {
 		if rec.issued_count != 0 {return false}
+		// A terminal Loss is impossible: a stop replaces it. Keyed events
+		// that survive a terminal still name a live row of the right phase.
+		#partial switch op {
+		case .Loss: return false
+		case .Dispatch, .Park, .Answer_True, .Answer_False:
+			if _, ok := live_row(f, rec.event.key, .Reserved); !ok {return false}
+		case .Progress, .Complete:
+			// A lost dispatch accepts no late progress or completion.
+			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok || f.lost[rec.event.key.ticket.serial - 1] {return false}
+		case .Reconcile:
+			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok {return false}
+		}
 	} else {
 		switch op {
 		case .Reserve:
@@ -242,9 +297,19 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 			row.state = .Dispatched
 		case .Progress:
 			if rec.issued_count != 0 || rec.closed_count != 0 {return false}
-			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok {return false}
+			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok || f.lost[rec.event.key.ticket.serial - 1] {return false}
 		case .Complete:
 			if rec.issued_count != 0 || rec.closed_count != 1 {return false}
+			// A lost effect supplies no output, failure or settlement.
+			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok || f.lost[rec.event.key.ticket.serial - 1] {return false}
+		case .Loss:
+			// Marks one open dispatch lost. It stays Dispatched and live.
+			if rec.issued_count != 0 || rec.closed_count != 0 {return false}
+			if _, ok := live_row(f, rec.event.key, .Dispatched); !ok || f.lost[rec.event.key.ticket.serial - 1] {return false}
+			f.lost[rec.event.key.ticket.serial - 1] = true
+		case .Reconcile:
+			// Reconcile always freezes, so a live record is impossible.
+			return false
 		case .Park:
 			// One park per run, only for the sole live reservation. The row stays Reserved.
 			if rec.issued_count != 0 || rec.closed_count != 0 || f.wait != .None || f.live_n != 1 {return false}
@@ -256,8 +321,9 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 			   rec.event.key != f.park {return false}
 			if _, ok := live_row(f, rec.event.key, .Reserved); !ok {return false}
 			f.wait = .Answered
-		case .Stop, .Poll, .Replace_Reserve:
-			// Replace_Reserve is monitored-only; this reader accepts no monitored runs.
+		case .Stop, .Poll, .Replace_Reserve, .Prompt_Reject, .Prompt_Retry:
+			// Replace_Reserve, Prompt_Reject and Prompt_Retry are monitored-only;
+			// this reader accepts no monitored runs.
 			return false
 		}
 		if (op == .Reserve || op == .Recover) && rec.closed_count != 0 {return false}
@@ -280,6 +346,7 @@ fold_step_inner :: proc(f: ^Fold, revision: u64, rec: ^rs.Record) -> bool {
 	}
 	if op == .Complete && rec.event.outcome != .Lost && !have_completed {return false}
 	if op != .Complete && have_completed {return false}
+	if op == .Reconcile && !reconcile_ok(rec) {return false}
 	if terminal {
 		if !terminal_ok(f, rec, completed, have_completed, completed_state, completed_ref) {return false}
 		f.done = true

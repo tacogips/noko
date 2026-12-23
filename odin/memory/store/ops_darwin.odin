@@ -210,6 +210,16 @@ mutate :: proc(root: string, input: memory.Request, value: []u8) -> (rev: memory
 	if e := insert_revision(&c, req, d.rev); e != .None {
 		return {}, false, e
 	}
+	// Each installed feature observes the append in the same commit. The scoped
+	// ledger advances its epoch and the retention index loses validity.
+	if e := bump_epoch(&c, req.scope); e != .None {
+		return {}, false, e
+	}
+	if has_retention(&c) {
+		if e := note_append(&c); e != .None {
+			return {}, false, e
+		}
+	}
 	if e := fault(.After_Row); e != .None {
 		return {}, false, e
 	}

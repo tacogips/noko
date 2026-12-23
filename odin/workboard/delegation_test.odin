@@ -341,3 +341,38 @@ a_full_history_refuses_without_a_change :: proc(t: ^testing.T) {
 	testing.expect_value(t, commit(&w, over, at).reason, Reason.Table_Full)
 	testing.expect_value(t, w.s.version, version)
 }
+
+@(test)
+proposal_resolves_once_and_only_approval_continues :: proc(t: ^testing.T) {
+	pending := Proposal_Record{status = .Pending, created_at = 1000}
+	approved := proposal_decide(true, pending, .Approve, 1001)
+	testing.expect_value(t, approved, Proposal_Outcome{next_status = .Approved, enqueue_continuation = true, issue_token = true, decided_at = 1001})
+	rejected := proposal_decide(true, pending, .Reject, 1001)
+	testing.expect_value(t, rejected, Proposal_Outcome{next_status = .Rejected, decided_at = 1001})
+	for status in ([]Proposal_Status{.Approved, .Rejected, .Expired}) {
+		for decision in Proposal_Decision {
+			again := proposal_decide(true, Proposal_Record{status = status, created_at = 1000}, decision, 1001)
+			testing.expect_value(t, again, Proposal_Outcome{err = .Already_Decided, next_status = status})
+		}
+	}
+	testing.expect_value(t, proposal_decide(false, pending, .Approve, 1001), Proposal_Outcome{err = .Not_Found})
+}
+
+@(test)
+proposal_expiry_is_inclusive_and_id_grammar_is_closed :: proc(t: ^testing.T) {
+	pending := Proposal_Record{status = .Pending, created_at = 1000}
+	testing.expect_value(t, proposal_decide(true, pending, .Approve, 1000 + PROPOSAL_EXPIRY_SECONDS - 1).err, Proposal_Error.None)
+	late := proposal_decide(true, pending, .Approve, 1000 + PROPOSAL_EXPIRY_SECONDS)
+	testing.expect_value(t, late, Proposal_Outcome{err = .Expired, next_status = .Expired, decided_at = 1000 + PROPOSAL_EXPIRY_SECONDS})
+	// A clock behind the creation time never expires a proposal.
+	testing.expect_value(t, proposal_decide(true, pending, .Approve, 1).err, Proposal_Error.None)
+	for id in ([]string{"p", "prop-1_a.b:c", "-x"}) {testing.expectf(t, proposal_id_valid(id), "%q refused", id)}
+	long: [MAX_PROPOSAL_ID + 1]u8
+	for &c in long {c = 'a'}
+	testing.expect(t, proposal_id_valid(string(long[:MAX_PROPOSAL_ID])))
+	for id in ([]string{"", "--reject", "a b", "a/b", "a\x00b", "a\nb", "é", string(long[:])}) {
+		testing.expectf(t, !proposal_id_valid(id), "%q admitted", id)
+	}
+	testing.expect_value(t, route_action(.Approve), Action.None)
+	testing.expect_value(t, u8(Route.Approve), u8(Route.Reopen) + 1)
+}

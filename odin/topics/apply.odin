@@ -45,6 +45,8 @@ view_of :: proc(s: ^State, i: int) -> (v: View) {
 	v.revision = t.revision
 	v.deadline = t.life == .Snoozed ? t.deadline : 0
 	v.index = u8(i)
+	v.policy = t.policy
+	v.repository = t.repository
 	return
 }
 
@@ -200,6 +202,15 @@ apply :: proc(s: ^State, cmd: Command) -> (r: Result) {
 		if t.life == .Archived {r.reason = .Illegal_Transition;return}
 		t.life, t.deadline = .Archived, 0
 		kind = .Archived
+	case Set_Policy:
+		if !movable(t.life) {r.reason = .Illegal_Transition;return}
+		next := o.policy
+		if !policy_valid(&next) {r.reason = .Invalid;return}
+		repository, refused := sync_replace(t.repository, o.sync)
+		if refused != .None {r.reason = refused;return}
+		if next == t.policy && repository == t.repository {r.reason = .No_Op;return}
+		t.policy, t.repository = next, repository
+		kind = .Policy_Set
 	}
 	t.revision += 1
 	push_event(t, kind, arg)
@@ -221,6 +232,10 @@ apply_create :: proc(s: ^State, cmd: Command, c: Create) -> Reason {
 	if cmd.key.revision != 0 {return .Stale}
 	if cmd.order != s.order {return .Stale_Order}
 	if !title_ok(c.title) {return .Invalid_Title}
+	policy := c.policy
+	if !policy_valid(&policy) {return .Invalid}
+	repository, refused := repository_create(c.repository)
+	if refused != .None {return refused}
 	if find(s, cmd.target) >= 0 {return .Duplicate}
 	if title_taken(s, c.title, -1) {return .Duplicate}
 	if s.n_topics >= MAX_TOPICS {return .Limit}
@@ -231,6 +246,8 @@ apply_create :: proc(s: ^State, cmd: Command, c: Create) -> Reason {
 	t.id = cmd.target
 	t.title_n = u16(copy(t.title[:], c.title))
 	t.revision, t.next_seq = 1, 1
+	t.policy = policy
+	t.repository = repository
 	s.n_topics += 1
 	push_event(t, .Created, 0)
 	s.order += 1

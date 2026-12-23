@@ -80,7 +80,21 @@ if test "$pkg" = odin/adapter; then
   mkdir -p "$work/acp/miko" "$work/acp/local" "$work/acp/cases" "$work/acp/scratch"
   odin build vendor/miko/acp/tests/fixture -out:"$work/acp/miko/agy"
   odin build odin/adapter/tests/agy -out:"$work/acp/local/agy"
-  set -- "-define:NOKO_ADAPTER_FIXTURE=$work/fixture" "-define:NOKO_ACP_ROOT=$work/acp"
+  # The pinned offline Pi peer, and the witnesses of entry authority and client
+  # deadlines that entry_test.odin replays through the production decisions.
+  mkdir -p "$work/pi/cases" "$work/pi/scratch" "$work/entry-traces"
+  odin build vendor/miko/pi_rpc/tests/fixture -out:"$work/pi/fixture"
+  # The offline Cursor launcher and the three directories of its grant.
+  mkdir -p "$work/cursor/bin" "$work/cursor/work" "$work/cursor/home" "$work/cursor/tmp"
+  odin build tests/local_cursor/child -vet -vet-packages:main -out:"$work/cursor/bin/launcher"
+  .raven/raven quint check odin/adapter/entry.qnt
+  quint test odin/adapter/entry.qnt --match '_run$' --backend rust --seed=12345 \
+    --out-itf "$work/entry-traces/{test}.itf.json"
+  set -- "$work"/entry-traces/*_run.itf.json
+  test "$#" -eq 17
+  set -- "-define:NOKO_ADAPTER_FIXTURE=$work/fixture" "-define:NOKO_ACP_ROOT=$work/acp" \
+    "-define:NOKO_PI_ROOT=$work/pi" "-define:NOKO_CURSOR_ROOT=$work/cursor" \
+    "-define:NOKO_ENTRY_TRACES=$work/entry-traces"
 fi
 for mode in -debug -o:speed; do
   odin test "$pkg" -vet "$mode" "$@" -define:ODIN_TEST_THREADS=1 \

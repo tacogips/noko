@@ -1,0 +1,35 @@
+
+open PromptTurns
+
+def bit (x : Bool) : Nat := if x then 1 else 0
+
+def stops : List (Nat × Stop) :=
+  [(0, Stop.absent), (1, Stop.completed), (2, Stop.truncated), (3, Stop.refused),
+   (4, Stop.tool), (5, Stop.unrecognized)]
+
+def bools : List Bool := [false, true]
+
+def times : List (Nat × Nat × Nat) :=
+  [(1000, 1000, 300000), (1000, 1001, 300000), (1000, 1000, 300001), (1000, 1000, 86399000),
+   (1000, 86399999, 86399000), (1000, 301000, 600000), (1000, 301001, 600000),
+   (1000, 601000, 600000), (1000, 999, 600000), (5, 5, 1)]
+
+#eval show IO Unit from do
+  for r in bools do
+    for (code, s) in stops do
+      for ran in bools do
+        for completed in bools do
+          for ev in [479, 511, 478, 223] do
+            for cl in [0, 1, 2, 3] do
+              for failed in bools do
+                for unknown in bools do
+                  let o : Outcome := ⟨r, s, ran, completed, ev, cl, failed, unknown⟩
+                  IO.println s!"V R {bit r} {code} {bit ran} {bit completed} {ev} {cl} {bit failed} {bit unknown} {bit (cleanRefusal o)}"
+  for (start, now, deadline) in times do
+    let g : Gate := ⟨true, true, true, true, true, false, false, start, now, deadline⟩
+    IO.println s!"V T {start} {now} {deadline} {(gate g).getD 0}"
+  for mask in List.range 128 do
+    let flag := fun (i : Nat) => decide ((mask / 2 ^ i) % 2 = 1)
+    let g : Gate := ⟨flag 0, flag 1, flag 2, flag 3, flag 4, flag 5, flag 6, 1000, 1000, 600000⟩
+    for (index, slot) in [(0, Slot.fresh), (1, Slot.held), (2, Slot.spent)] do
+      IO.println s!"V G {mask} {index} {bit (issue g slot).2}"

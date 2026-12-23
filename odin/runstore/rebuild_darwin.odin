@@ -11,6 +11,15 @@ Binding :: struct {
  plan: ^fr.Plan,
  identity: rs.Identity,
  mode: Image_Mode, // must equal the version of the selected image
+ // Must equal the contract in the hashed image header. The zero value is the
+ // original version one contract, so existing bindings are unchanged.
+ contract: Contract,
+}
+
+// The contract a workspace was created or rebuilt under.
+@(private)
+workspace_contract :: proc "contextless" (s: ^rs.Workspace) -> Contract {
+ return .V2 if s != nil && s.pause_uncertain else .V1
 }
 
 // Rebuild exposes a cursor only after the selected image, replay, owner and
@@ -46,11 +55,12 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  if reason := validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
  invalidate_cursor(owner)
  retired = true
- if a == nil || b == nil || a == b || binding.plan == nil || binding.identity != expected.identity || (binding.mode == .Window) != (window != nil) {
+ if a == nil || b == nil || a == b || binding.plan == nil || binding.identity != expected.identity || (binding.mode == .Window) != (window != nil) ||
+    !format_valid(binding.contract, binding.mode, expected.monitored) {
   status.reason = .Invalid; return
  }
  // Mixed modes are refused before the store is read.
- if (seed != nil && (binding.mode == .Window || expected.monitored)) || (binding.mode == .Window && expected.monitored) {
+ if seed != nil && (binding.mode == .Window || expected.monitored || binding.contract != .V1) {
   status.reason = .Invalid; return
  }
  dir, opened := open_run_directory(owner, token, expected.identity.run_id)
@@ -63,7 +73,7 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  status.phase = .Validate
  header, selected, valid := validate_selected(dir, fd, owner.root_device, owner.root_uid, checkpoint_revision, checkpoint, cancel, cancel_ctx)
  if valid != .None {status.reason = valid; return}
- if header != expected || selected.mode != binding.mode {status.reason = .Identity_Mismatch; return}
+ if header != expected || selected.mode != binding.mode || selected.contract != binding.contract {status.reason = .Identity_Mismatch; return}
  // No cursor can be installed once the sequence is exhausted. Avoid calling
  // the result reader or replaying a journal whose head cannot be exposed.
  if owner.cursor == max(u64) {status.reason = .Limit; return}
@@ -87,6 +97,9 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  if reason != .None {status.reason = reason; return}
  owner.plan = binding.plan
  owner.recovery_required = candidate.terminal.cause == .None
+ // A fresh owner never issued the open dispatch it finds, so the effect is
+ // uncertain until one explicit decision or a stop closes the run.
+ owner.paused_uncertain = rs.project(candidate) == .Paused_Uncertain
  head = candidate
  status.revision = summary.revision
  return

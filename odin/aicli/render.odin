@@ -92,76 +92,34 @@ exit codes:
   124 deadline expired           130 cancelled by SIGINT, SIGTERM or SIGHUP
 `
 
-// One field of a usage line: the decimal value, or "?" when the provider did not
-// report it. A reported zero stays "0".
+// Compatibility helpers over one canonical sample for direct tests. The shared
+// package formats. They grant no publication authority. Both return "" when the
+// line does not leave one spare byte in dst.
 @(private)
-usage_field :: proc(dst: []u8, present: bool, v: u64) -> string {
-	if !present {
-		return "?"
+sample_line :: proc(dst: []u8, route: adapter.Route, s: agentusage.Sample) -> string {
+	vendor, admitted := route_vendor(route)
+	provider, known := agentusage.vendor_provider(vendor)
+	if !admitted || !known || len(dst) == 0 {
+		return ""
 	}
-	return fmt.bprintf(dst, "%d", v)
+	line, status := agentusage.render_sample(dst[:len(dst) - 1], provider, s)
+	if status != .Applied {
+		return ""
+	}
+	return line
 }
 
-// The usage line of a local protocol route, in the field order of the Claude and
-// Codex line, from one validated sample. Returns "" when dst is too small.
+// The serial style line of a local protocol or HTTP route.
 render_protocol_usage :: proc(dst: []u8, route: adapter.Route, s: agentusage.Sample) -> string {
-	name := adapter.protocol_profile_name(route)
-	if name == "" {
-		// An HTTP route has its own provider label, never a Claude or Codex one.
-		name = adapter.http_provider_name(route)
-	}
-	if name == "" {
+	if !adapter.is_protocol_route(route) && !adapter.is_http_route(route) {
 		return ""
 	}
-	f: [6][24]u8
-	cost: [40]u8
-	cost_text := "?"
-	if .Cost_USD in s.present {
-		cost_text = fmt.bprintf(cost[:], "%d.%09d", s.cost_nano / agentusage.NANO_SCALE, s.cost_nano % agentusage.NANO_SCALE)
-	}
-	line := fmt.bprintf(
-		dst,
-		"noko: %s usage serial=1 input=%s output=%s cached=%s total=%s reasoning=%s window=%s cost_usd=%s",
-		name,
-		usage_field(f[0][:], .Input in s.present, s.input_tokens),
-		usage_field(f[1][:], .Output in s.present, s.output_tokens),
-		usage_field(f[2][:], .Cached_Input in s.present, s.cached_input_tokens),
-		usage_field(f[3][:], .Total in s.present, s.total_tokens),
-		usage_field(f[4][:], .Reasoning_Output in s.present, s.reasoning_output_tokens),
-		usage_field(f[5][:], .Context_Window in s.present, s.context_window),
-		cost_text,
-	)
-	if len(line) >= len(dst) {
-		return ""
-	}
-	return line
+	return sample_line(dst, route, s)
 }
 
-// The usage line of the standalone Cursor route: all eight fields, a missing one
-// as "?" and an explicit zero as 0. Returns "" when dst is too small.
+// The line of the standalone Cursor route.
 render_cursor_usage :: proc(dst: []u8, s: agentusage.Sample) -> string {
-	f: [7][24]u8
-	cost: [40]u8
-	cost_text := "?"
-	if .Cost_USD in s.present {
-		cost_text = fmt.bprintf(cost[:], "%d.%09d", s.cost_nano / agentusage.NANO_SCALE, s.cost_nano % agentusage.NANO_SCALE)
-	}
-	line := fmt.bprintf(
-		dst,
-		"noko: cursor usage input=%s output=%s cached=%s total=%s reasoning=%s context_used=%s window=%s cost_usd=%s",
-		usage_field(f[0][:], .Input in s.present, s.input_tokens),
-		usage_field(f[1][:], .Output in s.present, s.output_tokens),
-		usage_field(f[2][:], .Cached_Input in s.present, s.cached_input_tokens),
-		usage_field(f[3][:], .Total in s.present, s.total_tokens),
-		usage_field(f[4][:], .Reasoning_Output in s.present, s.reasoning_output_tokens),
-		usage_field(f[5][:], .Context_Used in s.present, s.context_used),
-		usage_field(f[6][:], .Context_Window in s.present, s.context_window),
-		cost_text,
-	)
-	if len(line) >= len(dst) {
-		return ""
-	}
-	return line
+	return sample_line(dst, .Cursor, s)
 }
 
 // "noko <VERSION> (odin)" and LF.

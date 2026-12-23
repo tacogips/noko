@@ -160,8 +160,15 @@ findings_hook :: proc(ctx: rawptr, reply: []u8, dst: []rp.Finding) -> (n: int, o
 	return n, n > 0
 }
 
+// Typed replies use the production framing parser.
+@(private = "file")
+targeted_hook :: proc(ctx: rawptr, reply: []u8, gate: rp.Target, rejected: bool, dst: []rp.Finding) -> (n: int, destination: rp.Target, ok: bool) {
+	if rejected {trace("findings")}
+	return cli.review_target_reply(reply, gate, rejected, dst)
+}
+
 main :: proc() {
-	hooks := rhost.Review_Hooks{tree = tree_hook, proof = proof_hook, findings = findings_hook}
+	hooks := rhost.Review_Hooks{tree = tree_hook, proof = proof_hook, findings = findings_hook, targeted = targeted_hook}
 	// The harness takes the same argv as the production binary.
 	args := os.args[1:]
 	if len(args) < 2 || args[0] != "workflow" || args[1] != "review-run" {os.exit(2)}

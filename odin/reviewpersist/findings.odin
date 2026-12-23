@@ -32,7 +32,13 @@ text_ok :: proc(s: string, limit: int) -> bool {
 
 @(private)
 location_ok :: proc(s: string) -> bool {
-	if !text_ok(s, MAX_LOCATION_BYTES) || s[0] == '/' {return false}
+	return rel_path_ok(s, MAX_LOCATION_BYTES)
+}
+
+// Shared traversal and text validation. Only the byte ceiling differs by caller.
+@(private)
+rel_path_ok :: proc(s: string, limit: int) -> bool {
+	if !text_ok(s, limit) || s[0] == '/' {return false}
 	start := 0
 	for i in 0 ..= len(s) {
 		if i == len(s) || s[i] == '/' {

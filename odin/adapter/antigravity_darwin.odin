@@ -54,6 +54,6 @@ run_antigravity_step :: proc(
 	}
 	return run_step_core(
 		agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a,
-		configure_acp_budget, &opts, true,
+		configure_acp_budget, &opts, Entry.Antigravity,
 	)
 }

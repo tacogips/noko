@@ -78,6 +78,17 @@ Parsed :: struct {
 	help:      bool,
 	request:   Request,
 	bindings:  Bindings,
+	action:    Index_Action, // none for plain search
+	index_dir: string, // the explicit private index directory of search-index
+}
+
+// The explicit persistent index actions of `noko search-index`.
+Index_Action :: enum u8 {
+	None,
+	Rebuild,
+	Sync,
+	Status,
+	Query,
 }
 
 parsed_release :: proc(p: ^Parsed) {
@@ -104,6 +115,9 @@ Failure :: enum u8 {
 	Engine,
 	Query, // the engine rejected the query text
 	Source, // any other store failure
+	Mismatch, // the index no longer matches the stores or the request, or a sync was refused
+	Uncertain, // the head moved but its durability is unknown
+	Missing_Index, // no index has been published in the named directory
 }
 
 Row :: struct {
@@ -145,6 +159,9 @@ failure_message :: proc "contextless" (f: Failure) -> string {
 	case .Engine: return "the search engine failed"
 	case .Query: return "the query cannot be searched"
 	case .Source: return "a store could not be read"
+	case .Mismatch: return "the index does not match the stores or the request, rebuild or sync it"
+	case .Uncertain: return "publication is uncertain, run status and retry"
+	case .Missing_Index: return "no index has been published in that directory"
 	}
 	return "failed"
 }

@@ -3,6 +3,8 @@ package runhost
 
 import rs "../runstate"
 import st "../runstore"
+import sd "../sessiondiff"
+import ss "../sessionstatus"
 import "base:runtime"
 import "core:sys/posix"
 
@@ -23,6 +25,9 @@ Session_Read_Check :: struct {
  // binding has a manifest and no pin.
  manifest: Pinned_Manifest,
  value: Binding_Check, // the shared hook result, set by session_pair_verified
+ // Durable framing contract from the hashed binding header, set by
+ // session_pair_verified. Zero is version one.
+ contract: st.Contract,
 }
 
 // Rechecks the Plan_1 instance pin by descriptor and by name.
@@ -63,23 +68,24 @@ session_read_final_check :: proc "contextless" (ctx: rawptr) -> bool {
 session_open_file :: proc(dir: i32, name: string, device: u64, dst: []u8) -> (fd: i32, reason: st.Reason) {
  buf, valid := name_buffer(name)
  if !valid {return -1, .Invalid}
- fd = i32(posix.openat(posix.FD(dir), cname_of(&buf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
- if fd < 0 {
+ // Owned apart from the result, which every refusal overwrites with -1.
+ opened := i32(sys_openat(posix.FD(dir), cname_of(&buf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+ if opened < 0 {
   if rh_errno()^ == ENOENT {return -1, .Missing}
   return -1, .Policy
  }
  keep := false
- defer if !keep {posix.close(posix.FD(fd))}
- if !file_binding_ok(dir, name, fd, device) {return -1, .Policy}
- _, _, _, size, _, _, ok := fd_meta(fd)
+ defer if !keep {posix.close(posix.FD(opened))}
+ if !file_binding_ok(dir, name, opened, device) {return -1, .Policy}
+ _, _, _, size, _, _, ok := fd_meta(opened)
  if !ok || size != u64(len(dst)) {return -1, .Bad_Result}
- n, read_ok := read_exact_fd(fd, dst)
+ n, read_ok := read_exact_fd(opened, dst)
  if !read_ok || n != len(dst) {return -1, .IO}
- _, _, _, final_size, _, _, final_ok := fd_meta(fd)
+ _, _, _, final_size, _, _, final_ok := fd_meta(opened)
  _, _, _, named_size, _, _, named_ok, found := named_meta(dir, cname_of(&buf))
- if !final_ok || !named_ok || !found || final_size != u64(len(dst)) || named_size != final_size || !file_binding_ok(dir, name, fd, device) {return -1, .Policy}
+ if !final_ok || !named_ok || !found || final_size != u64(len(dst)) || named_size != final_size || !file_binding_ok(dir, name, opened, device) {return -1, .Policy}
  keep = true
- return fd, .None
+ return opened, .None
 }
 
 // The confirmed-receipt decision shared by `noko session status` and the
@@ -87,11 +93,7 @@ session_open_file :: proc(dir: i32, name: string, device: u64, dst: []u8) -> (fd
 // it, and this projection is the only data either surface derives from it.
 // `terminal` is false for a confirmed nonterminal head; otherwise `cause` is
 // the static CLI cause name. Nothing here depends on request or store bytes.
-Session_Status :: struct {
- session_id, revision: u64,
- terminal: bool,
- cause: string,
-}
+Session_Status :: ss.Session_Status
 
 session_status :: proc(receipt: Receipt_Data) -> Session_Status {
  status := Session_Status{session_id = receipt.run_id, revision = receipt.revision}
@@ -129,6 +131,11 @@ session_pair_verified :: proc(host: i32, device: u64, check: ^Session_Read_Check
  binfo, pin, vr := verify_binding(host, device, check.binding_bytes[:])
  if vr != .None {return {}, {}, vr}
  if decoded.binding != check.binding_bytes || decoded.run_id != id || binfo.header.identity.run_id != id {return {}, {}, .Bad_Result}
+ // The contract comes from the hashed header. Version two only pairs with the
+ // plain legacy binding, never a plan, model, profile or monitored one.
+ _, _, _, contract, contract_ok := decode_binding_contract(check.binding_bytes[:])
+ if !contract_ok || (contract == .V2 && !contract_v2_binding_ok(binfo)) {return {}, {}, .Bad_Result}
+ check.contract = contract
  if binfo.version == .Plan_1 {
   want, has := pin.?
   if !has {return {}, {}, .Corrupt}
@@ -150,24 +157,76 @@ session_check_release :: proc(check: ^Session_Read_Check) {
  derived_manifest_close(&check.manifest)
 }
 
+// Version two pairs only with the plain legacy binding. Plan, derived, model,
+// profile and monitored bindings never carry it.
+@(private)
+contract_v2_binding_ok :: proc(info: Binding_Info) -> bool {
+ return info.kind == .Ordinary && info.version == .Legacy && !info.header.monitored
+}
+
 // The hook form for a caller that holds the manifest itself. The shared
 // derived_binding_check hook must accept the
 // binding with its manifest. The manifest is empty for a plain binding. The
-// hook value carries the kind, base_used and verified manifest digest.
+// hook value carries the kind, base_used and verified manifest digest. A
+// derived child is always version one.
 @(private)
-session_pair_valid :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIPT_BYTES]u8, manifest: []u8, id: u64) -> (receipt: Receipt_Data, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, value: Binding_Check, ok: bool) {
+session_pair_valid_hook :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIPT_BYTES]u8, manifest: []u8, id: u64) -> (receipt: Receipt_Data, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, value: Binding_Check, ok: bool) {
  decoded, valid := decode_receipt(bytes[:])
- h, b, fp, binding_valid := decode_binding(binding[:])
+ h, b, fp, c, binding_valid := decode_binding_contract(binding[:])
  if !valid || !binding_valid || decoded.binding != binding^ || decoded.run_id != id || h.identity.run_id != id {return}
+ if c != .V1 {return}
  checked, hook_ok := derived_binding_check(binding[:], manifest, h.identity.definition, fp)
  if !hook_ok {return}
  return decoded, h, b, fp, checked, true
 }
 
-// The selected stream must be exactly the one the receipt and binding name.
+// The legacy form that also reports the contract. The contract comes from the
+// hashed header. Version two never pairs with any binding but the plain one.
 @(private)
-session_stream_matches :: proc(selected: rs.Header, summary: st.Summary, header: rs.Header, receipt: Receipt_Data) -> bool {
- return selected == header && summary.identity == header.identity && summary.revision == receipt.revision && summary.digest == receipt.chain && summary.terminal == receipt.terminal
+session_pair_valid_contract :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIPT_BYTES]u8, id: u64) -> (receipt: Receipt_Data, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, contract: st.Contract, ok: bool) {
+ decoded, valid := decode_receipt(bytes[:])
+ h, b, fp, c, binding_valid := decode_binding_contract(binding[:])
+ if !valid || !binding_valid || decoded.binding != binding^ || decoded.run_id != id || h.identity.run_id != id {return}
+ kind, version := binding_class(binding[:])
+ if c == .V2 && (kind != .Ordinary || version != .Legacy || h.monitored) {return}
+ if policy_digest(fp, b, h.limit, h.start_ms, h.deadline_ms, h.stall_ms) != h.identity.policy {return}
+ return decoded, h, b, fp, c, true
+}
+
+// Two explicit forms. The manifest form has four arguments, the contract form
+// has three.
+session_pair_valid :: proc{session_pair_valid_hook, session_pair_valid_contract}
+
+// The selected stream must be exactly the one the receipt and binding name,
+// framed under the contract the authenticated binding declares.
+@(private)
+session_stream_matches_contract :: proc(selected: rs.Header, summary: st.Summary, header: rs.Header, receipt: Receipt_Data, contract: st.Contract) -> bool {
+ return selected == header && summary.identity == header.identity && summary.revision == receipt.revision && summary.digest == receipt.chain && summary.terminal == receipt.terminal && summary.contract == contract && summary.mode == .Normal
+}
+
+// Version one form for callers that only handle legacy framing.
+@(private)
+session_stream_matches_v1 :: proc(selected: rs.Header, summary: st.Summary, header: rs.Header, receipt: Receipt_Data) -> bool {
+ return session_stream_matches_contract(selected, summary, header, receipt, .V1)
+}
+
+session_stream_matches :: proc{session_stream_matches_contract, session_stream_matches_v1}
+
+// Provisional checked fold shared by status and event reads. It sees every
+// record, also outside a requested page, then forwards to the caller.
+@(private)
+Read_Fold :: struct {
+ fold: sd.Fold,
+ next: st.Observer,
+ ctx: rawptr,
+}
+
+@(private)
+read_fold_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Record) {
+ r := (^Read_Fold)(ctx)
+ if r == nil {return}
+ _ = sd.fold_step(&r.fold, revision, record)
+ if r.next != nil {r.next(r.ctx, revision, digest, record)}
 }
 
 // Read a receipt only when it identifies the selected committed journal.
@@ -204,15 +263,37 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
  if pair_reason != .None {return {}, pair_reason}
  defer session_check_release(&check)
  header := info.header
- selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
- if status.reason != .None {return {}, status.reason}
- if !session_stream_matches(selected, summary, header, receipt) {
-  if typed {
-   // Distinct reasons for the read-only session views. The CLI collapses both.
-   if selected != header || summary.identity != header.identity {return {}, .Identity_Mismatch}
-   if summary.revision > receipt.revision {return {}, .Stale}
-  }
-  return {}, .Bad_Result
+ contract := check.contract
+ fingerprint := info.fingerprint
+ // A derived child folds by its verified manifest, which covers its grant.
+ if check.value.kind == .Derived {fingerprint = check.value.manifest}
+ // A monitored run is version one only and may carry Replace_Reserve, which
+ // the checked fold refuses. It reads without the fold, as before the join.
+ if header.monitored {
+  if contract == .V2 {return {}, .Bad_Result}
+  selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, observe, observe_ctx)
+  if status.reason != .None {return {}, status.reason}
+  if !session_stream_matches(selected, summary, header, receipt, contract) {return {}, session_mismatch_reason(selected, summary, header, receipt, typed)}
+  return receipt, .None
  }
+ tracker := new(Read_Fold)
+ defer free(tracker)
+ policy := sd.Policy{kind = binding_kind(&binding), fingerprint = fingerprint, limit = header.limit, deadline_ms = header.deadline_ms, stall_ms = header.stall_ms}
+ if !sd.fold_init_contract(&tracker.fold, header, policy, contract == .V2, check.value.base_used) {return {}, .Bad_Result}
+ tracker.next, tracker.ctx = observe, observe_ctx
+ selected, summary, status := st.committed(root_fd, id, session_read_final_check, &check, read_fold_observe, tracker)
+ if status.reason != .None {return {}, status.reason}
+ if !session_stream_matches(selected, summary, header, receipt, contract) {return {}, session_mismatch_reason(selected, summary, header, receipt, typed)}
+ if _, folded := sd.fold_finish(&tracker.fold, summary.terminal, summary.revision); !folded {return {}, .Bad_Result}
  return receipt, .None
+}
+
+// Distinct reasons for the read-only session views. The CLI collapses both.
+@(private)
+session_mismatch_reason :: proc(selected: rs.Header, summary: st.Summary, header: rs.Header, receipt: Receipt_Data, typed: bool) -> st.Reason {
+ if typed {
+  if selected != header || summary.identity != header.identity {return .Identity_Mismatch}
+  if summary.revision > receipt.revision {return .Stale}
+ }
+ return .Bad_Result
 }

@@ -23,6 +23,12 @@ REVIEW_WAIT_MS :: 20
 
 #assert(len(REVIEW_FINDINGS_TAG) + 2*rp.MAX_SET_BYTES <= fr.MAX_JOINED_BYTES)
 
+// First line of every typed request and reply, and the typed repair input.
+REVIEW_TARGET_TAG :: "noko-target-2 "
+REVIEW_TARGET_FINDINGS_TAG :: "noko-findings-2 "
+
+#assert(len(REVIEW_TARGET_TAG) + len(REVIEW_TARGET_FINDINGS_TAG) + 2*len("implementation") + 2 + 2*rp.MAX_SET_BYTES <= fr.MAX_JOINED_BYTES)
+
 // One dispatch. The grant and input borrow the host until join.
 Review_Job :: struct {
 	grant: fr.Grant,
@@ -62,7 +68,18 @@ Review_Hooks :: struct {
 	tree: proc(ctx: rawptr) -> (digest: [32]u8, ok: bool),
 	proof: proc(ctx: rawptr, tree: [32]u8) -> (digest: [32]u8, ok: bool),
 	findings: proc(ctx: rawptr, reply: []u8, dst: []rp.Finding) -> (n: int, ok: bool),
+	// Typed runs only. It checks the echoed gate and the whole reply. Only a
+	// rejection yields findings and one agreed repair destination.
+	targeted: proc(ctx: rawptr, reply: []u8, gate: rp.Target, rejected: bool, dst: []rp.Finding) -> (n: int, destination: rp.Target, ok: bool),
 }
+
+// Drive is the zero value and the existing behavior. Pause stops before the
+// first clean Review is reserved. Skip commits one operator skip and starts
+// nothing.
+Review_Action :: enum u8 {Drive, Pause, Skip}
+
+// What a Pause or Skip committed. None for every Drive request.
+Review_Action_Outcome :: enum u8 {None, Paused, Skipped, Cap, Stopped}
 
 // Strings borrow the caller. A create names the plan file and both limits.
 // A resume names neither and repeats roles, contract and a fresh grant.
@@ -80,6 +97,12 @@ Review_Request :: struct {
 	// zero because the host seals its own snapshot.
 	definition: [32]u8,
 	grant: fr.Grant,
+	// The initial gate of a typed run. Invalid selects the legacy contract. A
+	// resume repeats the value of the create, whatever gate is active now.
+	target: rp.Target,
+	action: Review_Action,
+	// Skip only. The journal chain digest the operator last saw.
+	head: st.Digest,
 }
 
 // Committed facts only. It carries no prompt, grant or reply text.
@@ -92,6 +115,7 @@ Review_Result :: struct {
 	terminal: rs.Terminal,
 	has_terminal: bool,
 	accepted: bool,
+	outcome: Review_Action_Outcome,
 }
 
 @(private)
@@ -106,6 +130,7 @@ Review_Host :: struct {
 	prompt, set, cmp: []u8,
 	findings: [rp.MAX_FINDINGS]rp.Finding,
 	job: Review_Job,
+	outcome: Review_Action_Outcome,
 }
 
 @(private)
@@ -123,13 +148,18 @@ review_request_valid :: proc(req: Review_Request, hooks: Review_Hooks, d: Review
 			if step == req.steps[prior] {return false}
 		}
 	}
+	if req.action > .Skip || (req.action == .Skip) != !review_zero(req.head) ||
+	   (req.action == .Skip && !req.resume) {return false}
 	if req.resume {
 		if len(req.file) != 0 || req.max_steps != 0 || req.deadline_ms != 0 {return false}
+		// Both new resume actions bind the admitted plan bytes.
+		if req.action != .Drive && review_zero(req.definition) {return false}
 	} else if !review_zero(req.definition) {
 		return false
 	} else if len(req.file) == 0 || !no_nul(req.file) || req.max_steps == 0 || req.max_steps > fr.MAX_BUDGET ||
 	   req.deadline_ms == 0 || req.deadline_ms > fr.MAX_DEADLINE_MS {return false}
 	if hooks.tree == nil || hooks.proof == nil || hooks.findings == nil {return false}
+	if req.target > .Implementation || (req.target != .Invalid && hooks.targeted == nil) {return false}
 	return d.now_ms != nil && d.cancelled != nil && d.lease != nil && d.start != nil && d.poll != nil &&
 		d.stop != nil && d.join != nil && d.wait != nil && d.device != 0 && d.inode != 0
 }
@@ -161,7 +191,7 @@ review_blob_fail :: proc(dst: []u8, reason: st.Reason) -> (int, st.Reason) {
 review_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int, st.Reason) {
 	c := cast(^Result_Ctx)ctx
 	if c == nil || c.host_fd < 0 {return review_blob_fail(dst, .Missing_Result)}
-	if key.identity != c.identity || ref.size == 0 || ref.size > rp.MAX_SET_BYTES || int(ref.size) > len(dst) ||
+	if key.identity != c.identity || ref.size == 0 || ref.size > rp.MAX_TARGETED_SET_BYTES || int(ref.size) > len(dst) ||
 	   review_zero(ref.hash) {return review_blob_fail(dst, .Bad_Result)}
 	name_arr := result_name(key, ref)
 	n, reason := read_private_file(c.host_fd, string(name_arr[:]), dst, int(ref.size), c.device)
@@ -181,7 +211,7 @@ review_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int,
 @(private)
 review_stage :: proc(ctx: ^Result_Ctx, key: rs.Key, data, cmp: []u8) -> (ref: rs.Ref, reason: st.Reason) {
 	if ctx == nil || ctx.host_fd < 0 {return {}, .IO}
-	if len(data) == 0 || len(data) > rp.MAX_SET_BYTES || len(cmp) < len(data) {return {}, .Bad_Result}
+	if len(data) == 0 || len(data) > rp.MAX_TARGETED_SET_BYTES || len(cmp) < len(data) {return {}, .Bad_Result}
 	ref = st.review_payload_ref(data)
 	name_arr := result_name(key, ref)
 	name := string(name_arr[:])
@@ -296,6 +326,7 @@ review_advance :: proc(h: ^Review_Host, command_in: rs.Review_Command) -> Adv {
 // set of the last rejecting review as bounded hex. Raw replies are never kept.
 @(private)
 review_input :: proc(h: ^Review_Host, role: fr.Review_Role) -> (n: int, ok: bool) {
+	if h.head.target != .Invalid {return review_target_input(h, role)}
 	buf := h.prompt
 	mem.zero_explicit(raw_data(buf), len(buf))
 	plan := h.s.plan
@@ -319,15 +350,61 @@ review_input :: proc(h: ^Review_Host, role: fr.Review_Role) -> (n: int, ok: bool
 	return n, true
 }
 
+@(private)
+review_put :: proc(buf: []u8, n: ^int, text: string) -> bool {
+	if len(text) > len(buf) - n^ {return false}
+	n^ += copy(buf[n^:], text)
+	return true
+}
+
+// Typed input. The gate line comes first. Repair then carries only the stored
+// set of the pending target, read back from its originating receipt.
+@(private)
+review_target_input :: proc(h: ^Review_Host, role: fr.Review_Role) -> (n: int, ok: bool) {
+	buf := h.prompt
+	mem.zero_explicit(raw_data(buf), len(buf))
+	head := h.head
+	gate := rp.target_name(head.target)
+	if !review_put(buf, &n, REVIEW_TARGET_TAG) || !review_put(buf, &n, gate) || !review_put(buf, &n, "\n") {return 0, false}
+	if role != .Repair {
+		seed := fr.plan_literal(h.s.plan, h.s.plan.entry)
+		if len(seed) == 0 || !review_put(buf, &n, seed) {return 0, false}
+		return n, true
+	}
+	stored := head.sets[head.target]
+	if stored.origin == 0 || stored.origin > head.scheduler.used || stored.ref.size == 0 || int(stored.ref.size) > len(h.set) {return 0, false}
+	prior := head.receipts[stored.origin-1]
+	if prior.disposition != .Success || prior.ticket.serial != stored.origin {return 0, false}
+	key := rs.Key{identity = h.s.identity, ticket = prior.ticket, attempt = prior.attempt}
+	got, reason := review_reader(&h.s.result_ctx, key, stored.ref, h.set)
+	if reason != .None || got != int(stored.ref.size) {return 0, false}
+	defer mem.zero_explicit(raw_data(h.set), len(h.set))
+	set, _, valid := rp.tagged_set_valid(h.set[:got], head.target)
+	if !valid {return 0, false}
+	if !review_put(buf, &n, REVIEW_TARGET_FINDINGS_TAG) || !review_put(buf, &n, gate) || !review_put(buf, &n, " ") {return 0, false}
+	if 2*len(set) > len(buf) - n {return 0, false}
+	n += hex_lower(buf[n:], set)
+	return n, true
+}
+
 // Build the successful completion for one joined role. A false answer means
 // the host retires the work as a failure and never approves it.
 @(private)
 review_success :: proc(h: ^Review_Host, key: rs.Key, role: fr.Review_Role, claim, content: u64, input: [32]u8, c: ^Review_Completion) -> (command: rs.Review_Command, ok: bool) {
 	head := h.head
 	hooks := h.hooks
-	e := rs.Review_Evidence{input = input}
+	e := rs.Review_Evidence{input = input, gate = head.target}
 	verdict := c.verdict
 	if c.n < 0 || c.n > len(c.bytes) {return}
+	// A typed reply is checked whole before any verifier run or staged byte.
+	typed := head.target != .Invalid
+	count: int
+	destination: rp.Target
+	if typed {
+		parsed: bool
+		count, destination, parsed = hooks.targeted(hooks.ctx, c.bytes[:c.n], head.target, verdict == .Rejected, h.findings[:])
+		if !parsed {return}
+	}
 	switch role {
 	case .Verify:
 		if verdict != .Passed {return}
@@ -338,23 +415,41 @@ review_success :: proc(h: ^Review_Host, key: rs.Key, role: fr.Review_Role, claim
 		after, after_ok := hooks.tree(hooks.ctx)
 		if !after_ok || after != tree {return}
 		e.tree, e.proof = tree, proof
+		if typed {e.proof = rp.target_proof_digest(head.target, proof)}
 	case .Review:
 		if (verdict != .Passed && verdict != .Rejected) || !head.verify.present {return}
 		now, now_ok := hooks.tree(hooks.ctx)
 		if !now_ok || now != head.verify.tree {return}
 		e.tree, e.proof = head.verify.tree, head.verify.proof
 		if verdict == .Rejected {
-			count, found := hooks.findings(hooks.ctx, c.bytes[:c.n], h.findings[:])
-			if !found || count < 1 || count > len(h.findings) {return}
+			if !typed {
+				found: bool
+				count, found = hooks.findings(hooks.ctx, c.bytes[:c.n], h.findings[:])
+				if !found {return}
+			}
+			if count < 1 || count > len(h.findings) {return}
 			set, digest, err := rp.canonical_set(h.findings[:count], h.a)
 			if err != .None {return}
 			defer {
 				mem.zero_explicit(raw_data(set), len(set))
 				delete(set, h.a)
 			}
-			ref, reason := review_stage(&h.s.result_ctx, key, set, h.cmp)
-			if reason != .None {return}
-			e.findings, e.findings_ref = digest, ref
+			if typed {
+				blob := rp.tagged_set(destination, set, h.a)
+				if blob == nil {return}
+				defer {
+					mem.zero_explicit(raw_data(blob), len(blob))
+					delete(blob, h.a)
+				}
+				ref, reason := review_stage(&h.s.result_ctx, key, blob, h.cmp)
+				if reason != .None {return}
+				e.findings, e.findings_ref = rp.target_set_digest(destination, set), ref
+				e.destination = destination
+			} else {
+				ref, reason := review_stage(&h.s.result_ctx, key, set, h.cmp)
+				if reason != .None {return}
+				e.findings, e.findings_ref = digest, ref
+			}
 		}
 	case .Repair:
 		if verdict != .Repaired {return}
@@ -562,6 +657,10 @@ review_drive :: proc(h: ^Review_Host) {
 		guarded = false
 		if review_terminal(h) {return}
 		entries := rs.review_active_view(h.head)
+		if h.req.action == .Pause && len(entries) == 0 && h.head.gate.pending == .Review {
+			review_pause(h)
+			return
+		}
 		if len(entries) == 1 && entries[0].phase == .Reserved {
 			if !review_dispatch(h, entries[0].key) {return}
 			continue
@@ -636,6 +735,96 @@ review_reopen :: proc(h: ^Review_Host) -> bool {
 		return false
 	}
 	return !review_terminal(h)
+}
+
+// ---- Operator pause and skip ------------------------------------------------
+
+// Report paused only after one fresh sample leaves the boundary open. A stop
+// that the sample commits wins and is reported instead.
+@(private)
+review_pause :: proc(h: ^Review_Host) {
+	adv := review_advance(h, rs.Review_Command{event = {op = .Poll}})
+	if adv == .Idle && !review_terminal(h) {
+		h.outcome = .Paused
+		return
+	}
+	if adv != .Error && adv != .Unknown && !review_terminal(h) && h.s.out.kind != .Error {
+		report_error(h.s.out, "internal")
+	}
+}
+
+@(private)
+review_skip_boundary :: proc(w: ^rs.Review_Workspace) -> bool {
+	// The view counts the active gate of a typed run or the one legacy history.
+	view, ok := rs.review_view(w)
+	return ok && w.terminal.cause == .None && w.active_n == 0 && view.pending == .Review &&
+		view.verified && !view.approved && view.visits < rp.MAX_VISITS && view.streak < rp.MAX_EQUAL
+}
+
+@(private)
+review_leased :: proc(h: ^Review_Host) -> bool {
+	grant := h.req.grant
+	return fr.grant_valid(&grant) && h.driver.lease(h.driver.ctx, grant, h.driver.device, h.driver.inode)
+}
+
+// Commit at most one Skip for the head the operator saw. It never drives the
+// loop, so no worker and no verifier command can start on any path.
+@(private)
+review_skip :: proc(h: ^Review_Host) {
+	s := h.s
+	out := s.out
+	if h.req.head != s.stamp.digest {
+		set_store_error(out, .Stale, .Validate)
+		return
+	}
+	if !review_skip_boundary(h.head) || !review_leased(h) {
+		report_error(out, "denied")
+		return
+	}
+	revision, claim, content, target := h.head.revision, h.head.conv.claim, h.head.gate.revision, h.head.target
+	if !review_reopen(h) {
+		// The claim or recovery rules stopped the run. No Skip is recorded.
+		if out.kind != .Error && review_terminal(h) {h.outcome = .Stopped}
+		return
+	}
+	// Exactly the next claim and revision over the same eligible gate and content.
+	if h.head.revision != revision + 1 || h.head.conv.claim != claim + 1 ||
+	   h.head.gate.revision != content || h.head.target != target || !review_skip_boundary(h.head) {
+		report_error(out, "internal")
+		return
+	}
+	if !review_guard_tree(h) {
+		if out.kind != .Error {report_error(out, "internal")}
+		return
+	}
+	if out.kind == .Error {return}
+	if review_terminal(h) {
+		h.outcome = .Stopped
+		return
+	}
+	if !review_leased(h) {
+		report_error(out, "denied")
+		return
+	}
+	before, viewed := rs.review_view(h.head)
+	if !viewed {
+		report_error(out, "internal")
+		return
+	}
+	command := rs.Review_Command{
+		event = {op = .Skip, claim = h.head.conv.claim, content = content},
+		evidence = {tree = h.head.verify.tree, proof = h.head.verify.proof},
+	}
+	adv := review_advance(h, command)
+	// A selected commit that fails its receipt is never reported as success.
+	if adv == .Error || adv == .Unknown {return}
+	after, reviewed := rs.review_view(h.head)
+	switch {
+	case adv == .Committed && reviewed && after.visits == before.visits + 1:
+		h.outcome = .Cap if review_terminal(h) else .Skipped
+	case review_terminal(h): h.outcome = .Stopped
+	case: report_error(out, "internal")
+	}
 }
 
 // ---- Create and resume ------------------------------------------------------
@@ -741,6 +930,7 @@ review_create_run :: proc(h: ^Review_Host) {
 		base = base, steps = req.steps, contract = req.contract,
 		max_visits = rp.MAX_VISITS, max_equal = rp.MAX_EQUAL,
 		device = h.driver.device, inode = h.driver.inode,
+		initial = req.target,
 	}
 	if !rs.header_valid(base) || !rs.review_header_valid(h.header) {
 		report_error(out, "invalid_validate")
@@ -843,7 +1033,7 @@ review_resume_run :: proc(h: ^Review_Host) {
 	}
 	stored, stored_ok := st.decode_review_header(header_buf[:])
 	if !stored_ok || stored.base != base || stored.steps != req.steps || stored.contract != req.contract ||
-	   stored.device != h.driver.device || stored.inode != h.driver.inode {
+	   stored.device != h.driver.device || stored.inode != h.driver.inode || stored.initial != req.target {
 		set_store_error(out, .Identity_Mismatch, .Validate)
 		return
 	}
@@ -889,6 +1079,19 @@ review_resume_run :: proc(h: ^Review_Host) {
 	h.head = head
 	h.scratch = h.rv_b if head == h.rv_a else h.rv_a
 	s.review, s.stamp = head, stamp
+	switch req.action {
+	case .Drive:
+	case .Pause:
+		// Refuse before the claim so an ineligible head stays byte identical.
+		if head.terminal.cause != .None || head.gate.pending == .Accept ||
+		   (head.gate.pending == .Review && head.active_n != 0) {
+			report_error(out, "denied")
+			return
+		}
+	case .Skip:
+		review_skip(h)
+		return
+	}
 	if !review_reopen(h) {return}
 	review_drive(h)
 }
@@ -976,12 +1179,12 @@ review_execute :: proc(req: Review_Request, hooks: Review_Hooks, driver: Review_
 		report_error(out, "out_of_memory")
 		return 1
 	}
-	h.set, err = make([]u8, rp.MAX_SET_BYTES, a)
+	h.set, err = make([]u8, rp.MAX_TARGETED_SET_BYTES, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
 		return 1
 	}
-	h.cmp, err = make([]u8, rp.MAX_SET_BYTES, a)
+	h.cmp, err = make([]u8, rp.MAX_TARGETED_SET_BYTES, a)
 	if err != nil {
 		report_error(out, "out_of_memory")
 		return 1
@@ -992,6 +1195,9 @@ review_execute :: proc(req: Review_Request, hooks: Review_Hooks, driver: Review_
 		review_create_run(h)
 	}
 	review_fill(h, result)
+	// A stop reached by a Pause request is never reported as paused.
+	if req.action == .Pause && h.outcome == .None && review_terminal(h) {h.outcome = .Stopped}
+	result.outcome = h.outcome
 	if out.kind == .Error {
 		return 2 if report_code(out) == "usage" else 1
 	}

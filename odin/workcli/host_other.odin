@@ -20,6 +20,18 @@ run_store :: proc(p: ^Parsed, cap: wp.Capability, rep: ^Report, out: ^Buffer) ->
 	return exit_code(rep.outcome)
 }
 
+@(private)
+run_public :: proc(p: ^Parsed, out: ^Buffer) -> (code: int, to_err: bool) {
+	put(out, "board store is unsupported\n")
+	return 1, true
+}
+
+run_deliverable :: proc(p: ^Deliverable_Parsed, rep: ^Deliverable_Report, out: ^Buffer) -> int {
+	rep.outcome, rep.reason = .Unsupported, "unsupported"
+	render_deliverable(rep, p.json, out)
+	return exit_code(rep.outcome)
+}
+
 List_Consumer :: #type proc(ctx: rawptr, view: ^wv.View, version: u64) -> bool
 
 // Without verified private-descriptor storage no list read is possible.

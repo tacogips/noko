@@ -1,0 +1,202 @@
+#+build darwin
+// Installed and ephemeral execution. The admitted definition bytes are lent to
+// runhost through its catalog host boundary.
+package pkgstore_local
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:strings"
+import "core:time"
+import fpl "../../flowplan"
+import ph "../../planhost"
+import runhost "../../runhost"
+import store "../../pkgstore"
+import view "../../pkgview"
+
+@(private)
+Selected :: struct {
+	paths:       Paths,
+	coord:       runhost.Catalog_Coord,
+	source:      []u8,
+	revision:    [32]u8,
+	instance:    [32]u8,
+	lock_digest: string, // "" for an ephemeral run
+}
+
+@(private)
+lend :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status {
+	s := (^Selected)(ctx)
+	out^ = {coord = s.coord, source = s.source, revision = s.revision, instance = s.instance}
+	return .Ok
+}
+
+// An installed run stays bound to the lockfile it was admitted under.
+@(private)
+recheck :: proc(ctx: rawptr) -> runhost.Catalog_Status {
+	s := (^Selected)(ctx)
+	if s.lock_digest == "" {return .Ok}
+	lock, problem := read_lockfile(s.paths.lock_root)
+	if problem != "" {return .Corrupt}
+	if lock.digest != s.lock_digest || journal_pending(s.paths) {return .Conflict}
+	return .Ok
+}
+
+@(private)
+give_back :: proc(ctx: rawptr) -> bool {
+	return true
+}
+
+@(private)
+read_inputs :: proc(w: ^Work, path: string) -> ([]string, string) {
+	if path == "" {return nil, ""}
+	data, result := read_path(lexical(w.env.cwd, path))
+	if result != .Found {return nil, "cannot read the input file"}
+	o, ok := parse_document(data)
+	if !ok {return nil, "input file must be a JSON object of strings"}
+	out := make([dynamic]string)
+	for key in sorted_keys(o) {
+		value, is_text := o[key].(json.String)
+		if !is_text || strings.contains(key, "=") {return nil, "input file must be a JSON object of strings"}
+		append(&out, fmt.aprintf("%s=%s", key, value))
+	}
+	return out[:], ""
+}
+
+// Run the definition and let runhost write its report. The exit code is its.
+@(private)
+start :: proc(w: ^Work, o: Options, paths: Paths, source: []u8, lock_digest: string) -> (code: int, err: string) {
+	params, input_problem := read_inputs(w, o.input)
+	if input_problem != "" {return 1, input_problem}
+	set: ph.Input_Set
+	for param in params {
+		eq := strings.index_byte(param, '=')
+		if ph.input_add_binding(&set, param[:eq], param[eq + 1:]) != .None {return 1, "unsupported input"}
+	}
+	plan, diagnostic := ph.open_inputs(source, ph.input_view(&set), ph.local_caps(len(o.grant) > 0), context.allocator)
+	if diagnostic.code != .None {return 1, "workflow definition is not admitted for execution"}
+	summary, summarized := fpl.summary(&plan)
+	if !summarized {
+		fpl.release(&plan)
+		return 1, "workflow definition is not admitted for execution"
+	}
+	selected := Selected{paths = paths, source = source, revision = summary.revision, instance = summary.instance, lock_digest = lock_digest}
+	id := strings.clone(summary.id)
+	fpl.release(&plan)
+
+	authority := view.sha256_raw(transmute([]u8)paths.store_root)
+	copy(selected.coord.authority[:], authority[:16])
+	selected.coord.id = id
+	selected.coord.sequence = 1
+
+	root := o.run_store
+	if root != "" {
+		root = lexical(w.env.cwd, root)
+	} else if paths.scope == SCOPE_USER {
+		root = join(paths.lock_root, USER_RUN_STORE)
+	} else {
+		root = join(paths.lock_root, RUN_STORE_DIRECTORY)
+	}
+	fd, found := open_dir(root, true)
+	if found != .Found {return 1, "unsafe run store"}
+	close_fd(fd)
+
+	args := make([dynamic]string)
+	token := fmt.aprintf("%s/%s/%d", view.hex_text(selected.coord.authority[:], ""), id, selected.coord.sequence)
+	run_id := fmt.aprintf("%d", time.time_to_unix_nano(time.now()))
+	append(&args, "--store", root, "--run-id", run_id, runhost.CATALOG_OPTION, token)
+	for param in params {append(&args, "--param", param)}
+	append(&args, ..o.grant)
+	request, kind := runhost.parse_request("run", args[:])
+	if kind != .Ok {return 2, "unsupported run options"}
+	host := runhost.Catalog_Host{ctx = &selected, begin = lend, revalidate = recheck, release = give_back}
+	return runhost.catalog_main(request, &host), ""
+}
+
+@(private)
+installed_definition :: proc(w: ^Work, paths: Paths, name: string) -> (source: []u8, lock_digest: string, err: string) {
+	guard, present, problem := guard_take(paths, false)
+	if problem != "" {return nil, "", problem}
+	// Held until the rows are read. An absent guard closes nothing.
+	defer guard_release(&guard)
+	pending := journal_pending(paths)
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	entry, installed := find_entry(lock, name)
+
+	db: rawptr
+	_, database := path_kind(w.env.db_path)
+	state: store.Sync_State
+	if database == .Found {
+		opened: bool
+		db, opened = open_database(w.env.db_path)
+		if !opened {return nil, "", "cannot open the package database"}
+		read: bool
+		state, read = sync_state(db, paths)
+		if !read {
+			close_database(db)
+			return nil, "", "corrupt package database"
+		}
+	}
+	defer close_database(db)
+	outcome, reason := store.decide({
+		verb = .Run,
+		lock_valid = lock_problem == "",
+		pending = pending,
+		installed = installed,
+		synced = store.is_synced(state, lock.digest),
+	})
+	if outcome != .Admitted {
+		#partial switch reason {
+		case .Invalid_Lock: return nil, "", lock_problem
+		case .Pending_Transaction: return nil, "", "package store has an interrupted transaction"
+		case .Not_Installed: return nil, "", fmt.aprintf("package %s is not installed", name)
+		}
+		return nil, "", UNSYNCED_HINT
+	}
+	if db == nil || !present {return nil, "", UNSYNCED_HINT}
+
+	rows, ok := query(db, "SELECT workflow_id, definition_json, content_digest FROM package_workflows WHERE store_scope=?1 AND store_root=?2 AND package_name=?3 AND active=1 ORDER BY workflow_id", {paths.scope, paths.store_root, entry.name})
+	if !ok {return nil, "", "corrupt package database"}
+	if len(rows) == 0 {return nil, "", UNSYNCED_HINT}
+	return choose(rows, entry.name, lock.digest)
+}
+
+@(private)
+choose :: proc(rows: [][]Cell, name, lock_digest: string) -> ([]u8, string, string) {
+	ids := make([]string, len(rows))
+	for row, i in rows {
+		id, ok := text_cell(row, 0)
+		if !ok {return nil, "", "corrupt package database"}
+		ids[i] = id
+	}
+	at, chosen := store.select_workflow(ids, name)
+	if !chosen {
+		return nil, "", fmt.aprintf("installed package '%s' contains multiple workflows (%s); run one directly with 'noko run <workflow-id>'", name, strings.join(ids, ", "))
+	}
+	definition, is_blob := text_cell(rows[at], 1)
+	digest, is_text := text_cell(rows[at], 2)
+	if !is_blob || !is_text || hex_sha256(transmute([]u8)definition) != digest {return nil, "", "corrupt package database"}
+	return transmute([]u8)definition, lock_digest, ""
+}
+
+// Stage an unadopted package into TEMP tables of an in-memory database, so no
+// persistent database or store is touched.
+@(private)
+ephemeral_definition :: proc(w: ^Work, path: string) -> (source: []u8, err: string) {
+	candidate, refused := admit_path(w, path)
+	if refused != "" {return nil, refused}
+	db, opened := open_database(MEMORY_DATABASE)
+	if !opened {return nil, "cannot open the package database"}
+	defer close_database(db)
+	failed := "staging the package workflows failed"
+	if !execute_sql(db, TEMPORARY_SCHEMA) {return nil, failed}
+	for workflow in candidate.workflows {
+		if !view.valid_workflow_id(workflow.id) {return nil, "unsupported workflow definition"}
+		if !execute_sql(db, "INSERT INTO temp_package_workflows VALUES(?1,?2,?3,?4)", {candidate.name, workflow.id, workflow.bytes, hex_sha256(workflow.bytes)}) {
+			return nil, failed
+		}
+	}
+	rows, ok := query(db, "SELECT workflow_id, definition_json, content_digest FROM temp_package_workflows ORDER BY workflow_id")
+	if !ok || len(rows) == 0 {return nil, failed}
+	definition, _, problem := choose(rows, candidate.name, "")
+	return definition, problem
+}

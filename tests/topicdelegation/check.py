@@ -10,6 +10,7 @@ and reads, that no byte of either store changed.
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
@@ -482,6 +483,96 @@ def runner_and_clock_faults():
     require(w.send("specialist", "run", signed, values)["replayed"] is False, "rerun")
 
 
+def settings(tags=("rust",), nodes=("node-a",), workflows=("wf",), local_only=False):
+    args = [part for tag in tags for part in ("--allow-delegate-tag", tag)]
+    args += ["--local-only"] if local_only else [part for node in nodes for part in ("--allow-node", node)]
+    return args + [part for workflow in workflows for part in ("--preferred-workflow", workflow)]
+
+
+def settings_fences():
+    """Every settings change fences signed work, and only local work runs."""
+    w = World("settings")
+    plain = w.preview()
+    require(plain["node_restriction"] == "unrestricted" and plain["allow_delegate_nodes"] is None
+            and plain["execution"] == "local" and plain["delegatable_tags"] == [], plain)
+    w.topic_write("set-policy", 1, *settings())
+    revision = 2
+    changes = (settings(tags=("go",)), settings(nodes=("node-b",)), settings(local_only=True),
+               settings(nodes=()), settings(workflows=("other",)))
+    for change in changes:
+        seen = w.preview()
+        require(seen["eligible"] is True and seen["policy"] == revision, seen)
+        signed = w.envelope("delegate", OWNER, seen, payload="report ready", deadline=seen["now"] + 60)
+        w.topic_write("set-policy", revision, *change)
+        require(w.send("specialist", "delegate", *signed, code=1)["reason"] == "stale_policy", change)
+        # Restoring identical settings never revives the signed revision.
+        w.topic_write("set-policy", revision + 1, *settings())
+        require(w.send("specialist", "delegate", *signed, code=1)["reason"] == "stale_policy", change)
+        revision += 2
+    named = w.preview()
+    require(named["node_restriction"] == "listed" and named["allow_delegate_nodes"] == ["node-a"]
+            and named["delegatable_tags"] == ["rust"] and named["preferred_workflows"] == ["wf"], named)
+    # Maximal settings are reported whole within the output bound.
+    most = tuple(str(i) * 64 for i in range(8))
+    w.topic_write("set-policy", revision, *settings(tags=most, nodes=most, workflows=most))
+    revision += 1
+    full = w.preview()
+    require(full["eligible"] is True and full["delegatable_tags"] == list(most)
+            and full["allow_delegate_nodes"] == list(most) and full["preferred_workflows"] == list(most), full)
+    # A local-only topic still runs local work, once, with exact replay.
+    w.topic_write("set-policy", revision, *settings(local_only=True))
+    local = w.preview()
+    require(local["eligible"] is True and local["node_restriction"] == "local_only"
+            and local["allow_delegate_nodes"] == [], local)
+    signed, values = w.envelope("delegate", OWNER, local, payload="report ready", deadline=local["now"] + 600)
+    first = w.send("specialist", "delegate", signed, values)
+    live = w.status()
+    run_signed, run_values = w.envelope("run", WORKER, live, payload="report ready")
+    board = tree(w.board)
+    w.topic_write("set-policy", revision + 1, *settings(nodes=("builder",)))
+    stale = guarded(w, run_signed, "ok")
+    require(stale["reason"] == "Stale_Policy" and stale["calls"] == "0" and tree(w.board) == board, stale)
+    again = w.send("specialist", "delegate", signed, values)
+    require(again["replayed"] is True and again["version"] == first["version"] and tree(w.board) == board, again)
+    require(w.edit("specialist", "run", WORKER, w.status(), 1, payload="report ready")["reason"] == "stale_policy", "owner")
+
+
+def settings_lock_orders():
+    """Both orders of a settings edit against a guarded commit."""
+    w = World("settings-order")
+    w.delegate(ttl=600)
+    signed, values = w.envelope("run", WORKER, w.status(), payload="report ready")
+    change = ["topic", "set-policy", "--store", w.topics, "--bot", BOT, "--topic", TOPIC, "--local-only",
+              "--profile", "local", "--target", "local", "--operation", "noko.topic.set-policy", "--write",
+              "--expected", 1]
+    held = subprocess.Popen([CUTS, str(w.board), str(w.topics), *signed, "hold", "0"], stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        ready, _, _ = select.select([held.stderr], [], [], 60)
+        require(ready and held.stderr.readline() == b"holding\n", "the commit never took the locks")
+        topics = tree(w.topics)
+        require(b"locked" in run(change, 1).stderr and tree(w.topics) == topics, "edit was not Busy")
+        out, err = held.communicate(b"x", timeout=60)
+    finally:
+        if held.poll() is None:
+            held.kill()
+            held.wait()
+    require(held.returncode == 0 and b"reason=None" in out and b"calls=1" in out, (out, err))
+    # The commit came first. The original edit inputs now succeed once.
+    board = tree(w.board)
+    run(change)
+    require(tree(w.board) == board and w.status()["phase"] == "pending", "the edit moved the board")
+    require(w.send("specialist", "run", signed, values)["replayed"] is True, "replay after edit")
+
+    w = World("settings-first")
+    w.delegate(ttl=600)
+    signed, _ = w.envelope("run", WORKER, w.status(), payload="report ready")
+    w.topic_write("set-policy", 1, "--local-only")
+    board = tree(w.board)
+    out = guarded(w, signed, "ok")
+    require(out["reason"] == "Stale_Policy" and out["calls"] == "0" and tree(w.board) == board, out)
+
+
 def help_and_usage():
     for group, actions in (("specialist", "preview delegate renew run handover release resume retry"),
                            ("drone", "list status monitor answer cancel")):
@@ -504,7 +595,8 @@ with tempfile.TemporaryDirectory(dir=os.environ["RAVEN_RUN_DIR"]) as scratch:
     BASE = Path(scratch).resolve()
     KEYS = forge("keys")
     for case in (help_and_usage, journeys, interruptions, expiry_and_policy, scope_and_predecessors, races,
-                 both_orders, historical, damaged_and_unsafe, interrupted_publication, runner_and_clock_faults):
+                 both_orders, historical, damaged_and_unsafe, interrupted_publication, runner_and_clock_faults,
+                 settings_fences, settings_lock_orders):
         case()
         print("ok", case.__name__, flush=True)
 print("topic delegation process acceptance passed")

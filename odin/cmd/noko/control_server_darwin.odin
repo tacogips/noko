@@ -131,7 +131,6 @@ control_server_mount_ok :: proc(server: ^Control_Server) -> bool {
 
 // Authorization admits only this generation's principal, the mutation kind and
 // the one granted root. The query placeholder always denies.
-@(private = "file")
 control_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value) -> gql.Decision {
 	server := cast(^Control_Server)host
 	if server == nil { return .Deny }
@@ -182,7 +181,6 @@ control_probe_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field:
 
 // The owner admission callback. Checked after owner validation and before the
 // first effect: a live generation, the bound scope and revision, no expiry.
-@(private = "file")
 control_admit_proc :: proc(ctx: rawptr) -> bool {
 	server := cast(^Control_Server)ctx
 	if server == nil { return false }

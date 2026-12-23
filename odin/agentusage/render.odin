@@ -1,79 +1,113 @@
 package agentusage
 
-// render formats one sealed successful row into dst. No partial writes:
-// on Short_Buffer dst is unchanged. Result borrows dst until reused.
+// Every usage line is staged in one bounded writer and copied only when it
+// fits. On Short_Buffer dst is unchanged. Results borrow dst until reused.
+
+MAX_LINE :: 512
+WORKFLOW_PREFIX :: "noko: workflow usage attempts="
 
 @(private)
-append_str :: proc(buf: ^[512]u8, n: ^int, s: string) {
-	for i in 0 ..< len(s) {
-		buf[n^] = s[i]
-		n^ += 1
-	}
+Writer :: struct {
+	buf:  [MAX_LINE]u8,
+	n:    int,
+	full: bool,
 }
 
 @(private)
-append_u128 :: proc(buf: ^[512]u8, n: ^int, v: u128) {
-	if v == 0 {
-		buf[n^] = '0'
-		n^ += 1
+put_str :: proc(w: ^Writer, s: string) {
+	if w.full || len(s) > MAX_LINE - w.n {
+		w.full = true
 		return
 	}
+	copy(w.buf[w.n:], s)
+	w.n += len(s)
+}
+
+@(private)
+put_u128 :: proc(w: ^Writer, v: u128, min_digits := 1) {
 	digits: [40]u8
-	c: int
+	at := len(digits)
 	x := v
-	for x > 0 {
-		digits[c] = u8('0' + x % 10)
-		c += 1
+	for x > 0 || len(digits) - at < min_digits {
+		at -= 1
+		digits[at] = u8('0' + x % 10)
 		x /= 10
 	}
-	for c > 0 {
-		c -= 1
-		buf[n^] = digits[c]
-		n^ += 1
-	}
+	put_str(w, string(digits[at:]))
 }
 
+// name then the decimal value, or "?" when unknown.
 @(private)
-append_u64 :: proc(buf: ^[512]u8, n: ^int, v: u64) {
-	append_u128(buf, n, u128(v))
-}
-
-// Additive field text: decimal sum when complete in every interval, else '?'.
-@(private)
-append_add_field :: proc(buf: ^[512]u8, n: ^int, row: Row, f: Add_Field) {
-	if row_field_complete(row, f) {
-		append_u128(buf, n, row.sums[int(f)])
+put_count :: proc(w: ^Writer, name: string, v: Value) {
+	put_str(w, name)
+	if v.known {
+		put_u128(w, v.sum)
 	} else {
-		buf[n^] = '?'
-		n^ += 1
+		put_str(w, "?")
 	}
 }
 
 @(private)
-append_cost :: proc(buf: ^[512]u8, n: ^int, row: Row) {
-	if !row_field_complete(row, .Cost) {
-		buf[n^] = '?'
-		n^ += 1
+put_counts :: proc(w: ^Writer, values: [ADD_COUNT]Value) {
+	put_count(w, " input=", values[int(Add_Field.Input)])
+	put_count(w, " output=", values[int(Add_Field.Output)])
+	put_count(w, " cached=", values[int(Add_Field.Cached_Input)])
+	put_count(w, " total=", values[int(Add_Field.Total)])
+	put_count(w, " reasoning=", values[int(Add_Field.Reasoning_Output)])
+}
+
+// Nanodollars as decimal dollars with exactly nine fractional digits.
+@(private)
+put_cost :: proc(w: ^Writer, v: Value) {
+	put_str(w, " cost_usd=")
+	if !v.known {
+		put_str(w, "?")
 		return
 	}
-	nano := row.sums[int(Add_Field.Cost)]
-	append_u128(buf, n, nano / NANO_SCALE)
-	buf[n^] = '.'
-	n^ += 1
-	frac := u64(nano % NANO_SCALE)
-	// exactly nine fractional digits
-	div: u64 = 100000000
-	for div > 0 {
-		buf[n^] = u8('0' + (frac / div) % 10)
-		n^ += 1
-		div /= 10
-	}
+	put_u128(w, v.sum / NANO_SCALE)
+	put_str(w, ".")
+	put_u128(w, v.sum % NANO_SCALE, 9)
 }
 
-render :: proc(dst: []u8, l: ^Ledger, serial: u32) -> (string, Status) {
-	if !ledger_ready(l) || !serial_ok(serial) {
-		return "", .Invalid_Argument
+@(private)
+commit :: proc(w: ^Writer, dst: []u8) -> (string, Status) {
+	if w.full || w.n > len(dst) {
+		return "", .Short_Buffer
 	}
+	copy(dst, w.buf[:w.n])
+	return string(dst[:w.n]), .Applied
+}
+
+@(private)
+render_row :: proc(dst: []u8, row: Row) -> (string, Status) {
+	d, ok := describe(row.key.provider)
+	if !ok {
+		return "", .Invalid_Key
+	}
+	values: [ADD_COUNT]Value
+	for f in Add_Field {
+		if row_field_complete(row, f) {
+			values[int(f)] = {known = true, sum = row.sums[int(f)]}
+		}
+	}
+	w: Writer
+	put_str(&w, "noko: ")
+	put_str(&w, d.label)
+	put_str(&w, " usage")
+	if d.style == .Serial {
+		put_count(&w, " serial=", {known = true, sum = u128(row.key.serial)})
+	}
+	put_counts(&w, values)
+	if d.style == .Standalone {
+		put_count(&w, " context_used=", {known = .Context_Used in row.gauge_present, sum = u128(row.context_used)})
+	}
+	put_count(&w, " window=", {known = .Context_Window in row.gauge_present, sum = u128(row.context_window)})
+	put_cost(&w, values[int(Add_Field.Cost)])
+	return commit(&w, dst)
+}
+
+// One sealed successful ledger row.
+render :: proc(dst: []u8, l: ^Ledger, serial: u32) -> (string, Status) {
 	row, st := read(l, serial)
 	if st != .Applied {
 		return "", st
@@ -81,34 +115,35 @@ render :: proc(dst: []u8, l: ^Ledger, serial: u32) -> (string, Status) {
 	if row.disposition != .Success {
 		return "", .Unpublished
 	}
-	buf: [512]u8
-	n: int
-	append_str(&buf, &n, "noko: ")
-	append_str(&buf, &n, "claude" if row.key.provider == .Claude_Code else "codex")
-	append_str(&buf, &n, " usage serial=")
-	append_u64(&buf, &n, u64(row.key.serial))
-	append_str(&buf, &n, " input=")
-	append_add_field(&buf, &n, row, .Input)
-	append_str(&buf, &n, " output=")
-	append_add_field(&buf, &n, row, .Output)
-	append_str(&buf, &n, " cached=")
-	append_add_field(&buf, &n, row, .Cached_Input)
-	append_str(&buf, &n, " total=")
-	append_add_field(&buf, &n, row, .Total)
-	append_str(&buf, &n, " reasoning=")
-	append_add_field(&buf, &n, row, .Reasoning_Output)
-	append_str(&buf, &n, " window=")
-	if .Context_Window in row.gauge_present {
-		append_u64(&buf, &n, row.context_window)
-	} else {
-		buf[n] = '?'
-		n += 1
+	return render_row(dst, row)
+}
+
+// Formatting of one canonical sample as serial one. It grants no publication
+// authority. Consumers publish through `render`.
+render_sample :: proc(dst: []u8, provider: Provider, s: Sample) -> (string, Status) {
+	row := Row {
+		key = {provider = provider, serial = 1},
+		epoch = 1,
+		gauge_present = s.present & {.Context_Used, .Context_Window},
+		context_used = s.context_used,
+		context_window = s.context_window,
 	}
-	append_str(&buf, &n, " cost_usd=")
-	append_cost(&buf, &n, row)
-	if n > len(dst) {
-		return "", .Short_Buffer
+	for f in Add_Field {
+		if v, present := add_value(s, f); present {
+			row.sums[int(f)] = u128(v)
+			row.known[int(f)] = 1
+		}
 	}
-	copy(dst, buf[:n])
-	return string(dst[:n]), .Applied
+	return render_row(dst, row)
+}
+
+// One LF terminated workflow totals line. Gauges are never aggregated.
+render_totals :: proc(dst: []u8, attempts: u32, values: [ADD_COUNT]Value) -> (string, Status) {
+	w: Writer
+	put_str(&w, WORKFLOW_PREFIX)
+	put_u128(&w, u128(attempts))
+	put_counts(&w, values)
+	put_cost(&w, values[int(Add_Field.Cost)])
+	put_str(&w, "\n")
+	return commit(&w, dst)
 }

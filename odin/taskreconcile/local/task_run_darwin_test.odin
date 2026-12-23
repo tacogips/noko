@@ -1,0 +1,210 @@
+#+build darwin
+package reconcilestore
+
+import "core:mem/virtual"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import tr ".."
+
+@(private = "file")
+WORK_SCHEMA :: #load("../../../tests/task_command/schema.sql", string)
+@(private = "file")
+RUNTIME_SCHEMA :: #load("../../../tests/task_reconcile/schema.sql", string)
+
+@(private = "file")
+NOW :: tr.Instant{1_700_000_000, 0}
+@(private = "file")
+TTL_NANOS :: i64(60_000_000_000)
+
+@(private = "file")
+SEED := [?]cstring {
+	"PRAGMA user_version=15",
+	"INSERT INTO work_intents VALUES('i','{}')",
+	`INSERT INTO work_tasks VALUES('done','i',1,0,'ready','{"id":"done","state":"ready","version":1,"fence":0}')`,
+	`INSERT INTO work_tasks VALUES('late','i',1,0,'ready','{"id":"late","state":"ready","version":1,"fence":0}')`,
+}
+
+// A private seeded database. The caller context allocator must be an arena.
+@(private = "file")
+Fixture :: struct {
+	database, directory: string,
+}
+
+@(private = "file")
+fixture_open :: proc(t: ^testing.T) -> (out: Fixture) {
+	base := posix.getenv("TMPDIR")
+	testing.expect(t, base != nil)
+	pattern := strings.concatenate({string(base), "/task-run.XXXXXX"})
+	template := make([]u8, len(pattern) + 1)
+	copy(template, pattern)
+	made := posix.mkdtemp(raw_data(template))
+	testing.expect(t, made != nil)
+	resolved: [posix.PATH_MAX]u8
+	real := posix.realpath(made, raw_data(resolved[:]))
+	testing.expect(t, real != nil)
+	out.directory = strings.clone(string(real))
+	out.database = strings.concatenate({out.directory, "/db.sqlite"})
+	fd := posix.open(strings.clone_to_cstring(out.database), {.CREAT, .EXCL, .WRONLY}, transmute(posix.mode_t)u16(0o600))
+	testing.expect(t, fd >= 0)
+	posix.close(fd)
+
+	db := Db{allocator = context.allocator}
+	defer db_close(&db)
+	testing.expect(t, db_open(&db, out.database, OPEN_READWRITE))
+	for schema in ([]string{WORK_SCHEMA, RUNTIME_SCHEMA}) {
+		rest := schema
+		for line in strings.split_lines_iterator(&rest) {
+			// The work tables of the reconciliation fixture are narrower, so only its runtime tables apply.
+			if line == "" || (schema == RUNTIME_SCHEMA && !strings.has_prefix(line, "CREATE TABLE workflow_")) {continue}
+			testing.expect(t, run(&db, strings.clone_to_cstring(line)), db.failed)
+		}
+	}
+	for statement in SEED {
+		testing.expect(t, run(&db, statement), db.failed)
+	}
+	return
+}
+
+@(private = "file")
+fixture_close :: proc(f: Fixture) {
+	_ = posix.unlink(strings.clone_to_cstring(f.database))
+	_ = posix.unlink(strings.clone_to_cstring(strings.concatenate({f.directory, "/owner.lock"})))
+	_ = posix.rmdir(strings.clone_to_cstring(f.directory))
+}
+
+@(private = "file")
+integer :: proc(t: ^testing.T, database: string, sql: cstring) -> i64 {
+	db := Db{allocator = context.allocator}
+	defer db_close(&db)
+	testing.expect(t, db_open(&db, database, OPEN_READONLY))
+	n, ok := one_integer(&db, sql)
+	testing.expect(t, ok, db.failed)
+	return n
+}
+
+@(private = "file")
+execute_one :: proc(t: ^testing.T, database: string, sql: cstring) {
+	db := Db{allocator = context.allocator}
+	defer db_close(&db)
+	testing.expect(t, db_open(&db, database, OPEN_READWRITE))
+	testing.expect(t, run(&db, sql), db.failed)
+}
+
+@(private = "file")
+request :: proc(task, suffix: string, ttl_nanos: i64) -> Run_Request {
+	return {
+		task = task,
+		workflow = "w",
+		session = strings.concatenate({"session-", suffix}),
+		attempt = strings.concatenate({"attempt-", suffix}),
+		decision = strings.concatenate({"decision-", suffix}),
+		claim = suffix,
+		credential = suffix,
+		launch_token = suffix,
+		expected_version = 1,
+		ttl_nanos = ttl_nanos,
+	}
+}
+
+// Every write of a stale owner must be refused.
+@(private = "file")
+refuses_owner :: proc(t: ^testing.T, database: string, owner: Run_Owner) {
+	testing.expect_value(t, run_renew(database, owner, TTL_NANOS, NOW), "task lease lost")
+	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Completed}, NOW), "task lease lost")
+	_, unsettled := run_settle(database, owner, NOW)
+	testing.expect_value(t, unsettled, "task lease lost")
+}
+
+@(test)
+run_store_refuses_duplicate_start_and_stale_settlement :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil)
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+
+	f := fixture_open(t)
+	defer fixture_close(f)
+	database := f.database
+
+	owner, refused := run_admit(database, request("done", "first", TTL_NANOS), NOW)
+	testing.expect_value(t, refused, "")
+	_, again := run_admit(database, request("done", "second", TTL_NANOS), NOW)
+	testing.expect_value(t, again, "task is not runnable")
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM workflow_runtime_snapshots"), 1)
+
+	_, early := run_settle(database, owner, NOW)
+	testing.expect_value(t, early, "session has not finished")
+
+	wrong_fence := owner
+	wrong_fence.fence += 1
+	refuses_owner(t, database, wrong_fence)
+	wrong_secret := owner
+	wrong_secret.digest = "0"
+	refuses_owner(t, database, wrong_secret)
+	testing.expect_value(t, run_abort(database, wrong_secret, NOW), "task lease lost")
+	testing.expect_value(t, integer(t, database, "SELECT version FROM work_tasks WHERE id='done'"), 2)
+
+	testing.expect_value(t, run_record(database, owner, {session = owner.session, status = .Completed}, NOW), "")
+	receipt, unsettled := run_settle(database, owner, NOW)
+	testing.expect_value(t, unsettled, "")
+	testing.expect_value(t, receipt.task_state, "succeeded")
+	_, twice := run_settle(database, owner, NOW)
+	testing.expect_value(t, twice, "task lease lost")
+	testing.expect_value(t, integer(t, database, "SELECT version FROM work_tasks WHERE id='done'"), 3)
+
+	// An expired lease cannot write or settle. Its owner can still give it up.
+	stale, late := run_admit(database, request("late", "third", -1_000_000_000), NOW)
+	testing.expect_value(t, late, "")
+	refuses_owner(t, database, stale)
+	testing.expect_value(t, run_abort(database, stale, NOW), "")
+	refuses_owner(t, database, stale)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE state='reconciled' AND launch_phase='fenced'"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_tasks WHERE id='late' AND state='needsDecision' AND version=3 AND fence=2"), 1)
+}
+
+@(test)
+run_store_closes_cancellation_and_recovers_fenced_owners :: proc(t: ^testing.T) {
+	arena_storage: virtual.Arena
+	testing.expect(t, virtual.arena_init_growing(&arena_storage) == nil)
+	defer virtual.arena_destroy(&arena_storage)
+	context.allocator = virtual.arena_allocator(&arena_storage)
+
+	f := fixture_open(t)
+	defer fixture_close(f)
+	database := f.database
+
+	owner, refused := run_admit(database, request("done", "first", TTL_NANOS), NOW)
+	testing.expect_value(t, refused, "")
+	testing.expect_value(t, run_child(database, owner, "session-child", owner.session, "w", NOW), "")
+	testing.expect_value(t, run_cancel(database, owner, NOW), "session has not finished")
+	execute_one(t, database, "INSERT INTO work_cancellations VALUES('session-first',1,0,'cancel')")
+	testing.expect_value(t, run_renew(database, owner, TTL_NANOS, NOW), "cancellation is pending")
+	testing.expect_value(t, run_abort(database, owner, NOW), "cancellation is pending")
+	testing.expect_value(t, run_cancel(database, owner, NOW), "")
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_tasks WHERE id='done' AND state='cancelled' AND version=3 AND fence=2"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE state='reconciled' AND launch_phase='settled'"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_leases WHERE state='released' AND credential_digest IS NULL"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_cancellations WHERE pending=0 AND pending_handover=0"), 1)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM workflow_session_claims WHERE phase<>'released'"), 0)
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM workflow_runtime_snapshots WHERE json_extract(header_json,'$.status')='cancelled'"), 2)
+	testing.expect_value(t, run_cancel(database, owner, NOW), "task lease lost")
+
+	// An external reconcile leaves a fenced attempt that only a decision frees.
+	stale, late := run_admit(database, request("late", "second", -1_000_000_000), NOW)
+	testing.expect_value(t, late, "")
+	testing.expect_value(t, apply(database, {stale.session}, NOW), "")
+	_, early := run_admit(database, request("late", "third", TTL_NANOS), NOW)
+	testing.expect_value(t, early, "task is not runnable")
+	rerun := Decide_Input{task = "late", principal = "local", decision_id = "d-1", expected = 3, choice = .Rerun}
+	testing.expect_value(t, decide_task(database, rerun, NOW), "")
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_attempts WHERE session_id='session-second' AND state='reconciled'"), 1)
+	next := request("late", "fourth", TTL_NANOS)
+	next.expected_version = 4
+	_, reran := run_admit(database, next, NOW)
+	testing.expect_value(t, reran, "")
+	testing.expect_value(t, integer(t, database, "SELECT generation FROM work_attempts WHERE session_id='session-fourth'"), 2)
+	// Only the first start of a task is a runner decision.
+	testing.expect_value(t, integer(t, database, "SELECT count(*) FROM work_decisions WHERE task_id='late' AND json_extract(payload_json,'$.producer')='runner'"), 1)
+}

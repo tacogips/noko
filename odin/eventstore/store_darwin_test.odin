@@ -745,3 +745,38 @@ tokens_are_unique_across_events_and_stores :: proc(t: ^testing.T) {
 database_application_id_matches_the_pragma :: proc(t: ^testing.T) {
 	testing.expect_value(t, APPLICATION_ID, 1313555798)
 }
+
+@(test)
+legacy_reconciliation_is_refused_and_changes_nothing :: proc(t: ^testing.T) {
+	root := fresh(t)
+	rec, e0 := receive_one(t, root, "feed", "e1", 1, "x")
+	defer snapshot_destroy(&rec)
+	testing.expect_value(t, e0, Error.None)
+	good := authority("feed", "e1", &rec)
+	raw_sql(t, root, "UPDATE meta SET next_generation=2; UPDATE events SET phase=2, generation=1")
+	actions := [2]Reconcile_Action{.Retry, .Quarantine}
+	for action in actions {
+		req := Reconcile_Request {
+			auth     = good,
+			sink     = SINK_BINDING,
+			revision = 1,
+			action   = action,
+		}
+		s, err := reconcile(root, req)
+		snapshot_destroy(&s)
+		testing.expect_value(t, err, Error.Unsupported)
+	}
+	// A wrong token never reaches the legacy refusal.
+	bad := good
+	bad.token = "00000000000000000000000000000000"
+	s2, err2 := reconcile(root, Reconcile_Request{auth = bad, sink = SINK_BINDING, revision = 1, action = .Retry})
+	snapshot_destroy(&s2)
+	testing.expect_value(t, err2, Error.Wrong_Token)
+	// Malformed requests are invalid input.
+	s3, err3 := reconcile(root, Reconcile_Request{auth = good, sink = SINK_BINDING, revision = 0, action = .Retry})
+	snapshot_destroy(&s3)
+	testing.expect_value(t, err3, Error.Invalid_Input)
+	// Nothing was sent, confirmed or advanced.
+	testing.expect_value(t, sink_count(root), 0)
+	expect_phase(t, root, "feed", "e1", .Uncertain, 0)
+}

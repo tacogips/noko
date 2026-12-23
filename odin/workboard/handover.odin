@@ -115,12 +115,15 @@ Handover :: struct {
 	last_at:      u64, // latest committed trusted second
 	log:         [dynamic]Entry,
 	tasks:        [dynamic]Managed, // ascending by task, derived from log
+	sessions:     [dynamic]Session_Entry, // signed session history, oldest first
 }
 
 handover_release :: proc(h: ^Handover, allocator: mem.Allocator) {
 	for &e in h.log {entry_release(&e, allocator)}
 	delete(h.log)
 	delete(h.tasks)
+	for &e in h.sessions {session_entry_release(&e, allocator)}
+	delete(h.sessions)
 	h^ = {}
 }
 
@@ -142,6 +145,15 @@ handover_clone :: proc(src, dst: ^Handover, allocator: mem.Allocator) -> bool {
 	if err != .None {
 		handover_release(dst, allocator)
 		return false
+	}
+	reserve(&dst.sessions, len(src.sessions))
+	for e in src.sessions {
+		c, ok := session_entry_make(e.intent, e.sig, e.at, allocator)
+		if !ok {
+			handover_release(dst, allocator)
+			return false
+		}
+		append(&dst.sessions, c)
 	}
 	return true
 }
@@ -622,7 +634,7 @@ handover_validate :: proc(s: ^State) -> Reason {
 	h := &s.handover
 	if len(h.log) > MAX_HISTORY {return .Corrupt}
 	if !h.bound {
-		if len(h.log) != 0 {return .Corrupt}
+		if len(h.log) != 0 || len(h.sessions) != 0 {return .Corrupt}
 		return .None
 	}
 	clear(&h.tasks)
@@ -640,7 +652,7 @@ handover_validate :: proc(s: ^State) -> Reason {
 		ti := find_task(s, m.task)
 		if ti < 0 || s.tasks[ti].kind != .Task || s.tasks[ti].status != phase_status(m.phase) {return .Corrupt}
 	}
-	return .None
+	return session_validate(s)
 }
 
 // ---- commit ----------------------------------------------------------------
@@ -715,6 +727,14 @@ apply_signed :: proc(s: ^State, expected_version: u64, req: Request, sig: Signat
 		}
 		scope_commit(&m, &req_copy, u64(len(h.log) + 1), at, high)
 	}
+	// The same readiness predicate as ordinary status. Delivery and rejection
+	// start nothing and stay open. Replay never calls this.
+	if action_gated(req.action) {
+		if why := dependency_gate(s, req.task); why != .None {
+			r.reason = why
+			return
+		}
+	}
 	entry, eok := entry_make(req, sig, s.allocator, at)
 	if !eok {r.reason = .Out_Of_Memory;return}
 	if err := reserve(&h.log, len(h.log) + 1); err != .None {
@@ -756,6 +776,16 @@ apply_signed :: proc(s: ^State, expected_version: u64, req: Request, sig: Signat
 
 @(private)
 Nonce_Zero :: [16]u8{}
+
+@(private)
+action_gated :: proc(a: Action) -> bool {
+	#partial switch a {
+	case .Assign, .Retry, .Supersede, .Reopen: return true
+	case .Accept:
+		when MUTANT == "skip_accept_guard" {return false} else {return true}
+	}
+	return false
+}
 
 // Reject an ordinary edit that would bypass the signed table.
 @(private)

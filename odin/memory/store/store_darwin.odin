@@ -8,19 +8,114 @@ import "core:sys/posix"
 SCHEMA_BLOBS :: "CREATE TABLE blobs (digest BLOB PRIMARY KEY CHECK(length(digest)=32), size INTEGER NOT NULL CHECK(size BETWEEN 0 AND 65536), bytes BLOB NOT NULL CHECK(length(bytes)=size)) STRICT"
 SCHEMA_REVISIONS :: "CREATE TABLE revisions (scope TEXT NOT NULL CHECK(length(scope) BETWEEN 1 AND 128), key TEXT NOT NULL CHECK(length(key) BETWEEN 1 AND 128), version INTEGER NOT NULL CHECK(version>0), parent INTEGER NOT NULL CHECK(parent=version-1), verb INTEGER NOT NULL CHECK(verb BETWEEN 0 AND 2), delivery TEXT NOT NULL UNIQUE CHECK(length(delivery) BETWEEN 1 AND 128), state INTEGER NOT NULL CHECK(state IN (0,1)), digest BLOB REFERENCES blobs(digest), PRIMARY KEY(scope,key,version), CHECK((state=1 AND digest IS NOT NULL AND length(digest)=32) OR (state=0 AND digest IS NULL)), CHECK((verb=2)=(state=0))) STRICT"
 
+// Scoped snapshot extension of the MEM1 format, user version 2. The revisions
+// table and its 128 byte delivery check are shared with version 1 unmodified.
+SCHEMA_EPOCHS :: "CREATE TABLE epochs (scope TEXT PRIMARY KEY CHECK(length(scope) BETWEEN 1 AND 128), epoch INTEGER NOT NULL CHECK(epoch>=0), floor INTEGER NOT NULL CHECK(floor>=0)) STRICT"
+SCHEMA_SNAPSHOTS :: "CREATE TABLE snapshots (scope TEXT NOT NULL REFERENCES epochs(scope), id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 128), epoch INTEGER NOT NULL CHECK(epoch>=0), expires INTEGER NOT NULL CHECK(expires>0), count INTEGER NOT NULL CHECK(count BETWEEN 0 AND 1024), manifest BLOB NOT NULL CHECK(length(manifest)=32), PRIMARY KEY(scope,id)) STRICT"
+SCHEMA_MEMBERS :: "CREATE TABLE members (scope TEXT NOT NULL, id TEXT NOT NULL, key TEXT NOT NULL CHECK(length(key) BETWEEN 1 AND 128), version INTEGER NOT NULL CHECK(version>0), state INTEGER NOT NULL CHECK(state IN (0,1)), digest BLOB CHECK(digest IS NULL OR length(digest)=32), PRIMARY KEY(scope,id,key), FOREIGN KEY(scope,id) REFERENCES snapshots(scope,id), FOREIGN KEY(scope,key,version) REFERENCES revisions(scope,key,version), CHECK((state=1)=(digest IS NOT NULL))) STRICT"
+SCHEMA_RECEIPTS :: "CREATE TABLE receipts (scope TEXT NOT NULL REFERENCES epochs(scope), delivery TEXT NOT NULL CHECK(length(delivery) BETWEEN 1 AND 128), verb INTEGER NOT NULL CHECK(verb IN (0,1)), id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 128), expected INTEGER NOT NULL CHECK(expected>=0), expires INTEGER NOT NULL CHECK(expires>=0), epoch INTEGER NOT NULL CHECK(epoch>=0), count INTEGER NOT NULL CHECK(count>=0), manifest BLOB NOT NULL CHECK(length(manifest)=32), PRIMARY KEY(scope,delivery)) STRICT"
+SCHEMA_RESTORES :: "CREATE TABLE restores (rec INTEGER PRIMARY KEY CHECK(rec>0), scope TEXT NOT NULL, delivery TEXT NOT NULL, children INTEGER NOT NULL CHECK(children BETWEEN 0 AND 1024), UNIQUE(scope,delivery), FOREIGN KEY(scope,delivery) REFERENCES receipts(scope,delivery)) STRICT"
+SCHEMA_CHILDREN :: "CREATE TABLE restore_children (rec INTEGER NOT NULL REFERENCES restores(rec), idx INTEGER NOT NULL CHECK(idx>=0), key TEXT NOT NULL CHECK(length(key) BETWEEN 1 AND 128), delivery TEXT NOT NULL UNIQUE REFERENCES revisions(delivery), PRIMARY KEY(rec,idx)) STRICT"
+SCHEMA_META :: "CREATE TABLE meta (name TEXT PRIMARY KEY CHECK(name='restore_seq'), value INTEGER NOT NULL CHECK(value>=0)) STRICT"
+
+// The combined form keeps the retention `snapshots` table, so the scoped header
+// is renamed. These texts are exactly what Hako ALTER TABLE RENAME stores.
+SCHEMA_SCOPED_SNAPSHOTS :: "CREATE TABLE \"scoped_snapshots\" (scope TEXT NOT NULL REFERENCES epochs(scope), id TEXT NOT NULL CHECK(length(id) BETWEEN 1 AND 128), epoch INTEGER NOT NULL CHECK(epoch>=0), expires INTEGER NOT NULL CHECK(expires>0), count INTEGER NOT NULL CHECK(count BETWEEN 0 AND 1024), manifest BLOB NOT NULL CHECK(length(manifest)=32), PRIMARY KEY(scope,id)) STRICT"
+SCHEMA_SCOPED_MEMBERS :: "CREATE TABLE members (scope TEXT NOT NULL, id TEXT NOT NULL, key TEXT NOT NULL CHECK(length(key) BETWEEN 1 AND 128), version INTEGER NOT NULL CHECK(version>0), state INTEGER NOT NULL CHECK(state IN (0,1)), digest BLOB CHECK(digest IS NULL OR length(digest)=32), PRIMARY KEY(scope,id,key), FOREIGN KEY(scope,id) REFERENCES \"scoped_snapshots\"(scope,id), FOREIGN KEY(scope,key,version) REFERENCES revisions(scope,key,version), CHECK((state=1)=(digest IS NOT NULL))) STRICT"
+INDEX_SCOPED_MEMBERS :: "CREATE INDEX scoped_members_digest ON members(digest)"
+
+// One catalog object. The SQL text is compared byte for byte.
+@(private)
+Object :: struct {
+	kind:  cstring,
+	name:  cstring,
+	table: cstring,
+	sql:   cstring,
+}
+
+@(private, rodata)
+BASE_OBJECTS := [?]Object{{"table", "blobs", "blobs", SCHEMA_BLOBS}, {"table", "revisions", "revisions", SCHEMA_REVISIONS}}
+
+// Both scoped inventories are listed in creation order.
+@(private, rodata)
+SCOPED_OBJECTS := [?]Object {
+	{"table", "epochs", "epochs", SCHEMA_EPOCHS},
+	{"table", "snapshots", "snapshots", SCHEMA_SNAPSHOTS},
+	{"table", "receipts", "receipts", SCHEMA_RECEIPTS},
+	{"table", "members", "members", SCHEMA_MEMBERS},
+	{"table", "restores", "restores", SCHEMA_RESTORES},
+	{"table", "restore_children", "restore_children", SCHEMA_CHILDREN},
+	{"table", "meta", "meta", SCHEMA_META},
+}
+
+@(private, rodata)
+COMBINED_OBJECTS := [?]Object {
+	{"table", "epochs", "epochs", SCHEMA_EPOCHS},
+	{"table", "scoped_snapshots", "scoped_snapshots", SCHEMA_SCOPED_SNAPSHOTS},
+	{"table", "receipts", "receipts", SCHEMA_RECEIPTS},
+	{"table", "members", "members", SCHEMA_SCOPED_MEMBERS},
+	{"table", "restores", "restores", SCHEMA_RESTORES},
+	{"table", "restore_children", "restore_children", SCHEMA_CHILDREN},
+	{"table", "meta", "meta", SCHEMA_META},
+	{"index", "scoped_members_digest", "members", INDEX_SCOPED_MEMBERS},
+}
+
+when FAULTS {
+	// Rewrites the stat of the store directory before it is judged.
+	stat_hook: proc(st: ^posix.stat_t)
+}
+
 @(private)
 Mode :: enum u8 {
 	Read, // snapshot of an existing store
 	Write, // BEGIN IMMEDIATE on an existing store
 	Init, // Write that may initialize a fresh store
+	Read_Only, // read-only handle, never recovers a journal and never writes
 }
 
 // One open store. Closing rolls back anything uncommitted.
 @(private)
 Conn :: struct {
-	db:     rawptr,
-	dir:    posix.FD,
-	in_txn: bool,
+	db:      rawptr,
+	dir:     posix.FD,
+	in_txn:  bool,
+	id:      Identity, // device and inode of the checked database file
+	version: i64, // validated MEM1 user_version
+	format:  Format, // validated catalog, fixed before any dispatch
+}
+
+// The four supported catalogs. Version 2 has two distinct inventories.
+@(private)
+Format :: enum u8 {
+	Base,
+	Scoped,
+	Retention,
+	Combined,
+}
+
+@(private)
+has_scoped :: proc(c: ^Conn) -> bool {
+	return c.format == .Scoped || c.format == .Combined
+}
+
+@(private)
+has_retention :: proc(c: ^Conn) -> bool {
+	return c.format == .Retention || c.format == .Combined
+}
+
+@(private)
+format_version :: proc(format: Format) -> i64 {
+	switch format {
+	case .Base:
+		return SCHEMA_VERSION
+	case .Scoped:
+		return SCHEMA_VERSION_SCOPED
+	case .Retention:
+		return SCHEMA_VERSION_RETENTION
+	case .Combined:
+		return SCHEMA_VERSION_COMBINED
+	}
+	return 0
 }
 
 @(private)
@@ -53,7 +148,7 @@ close_conn :: proc(c: ^Conn) {
 // Open the 0700 root and its fixed 0600 database, then begin the transaction
 // and validate the format. On any error the connection is already closed.
 @(private)
-open_conn :: proc(root: string, mode: Mode) -> (c: Conn, err: Error) {
+open_conn :: proc(root: string, mode: Mode, strict := false) -> (c: Conn, err: Error) {
 	c.dir = -1
 	defer if err != .None {
 		close_conn(&c)
@@ -80,14 +175,26 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, err: Error) {
 	if posix.fstat(c.dir, &dst) != .OK {
 		return c, .Io
 	}
+	when FAULTS {
+		// Test-only injected stat evidence, for wrong-owner paths.
+		if stat_hook != nil {
+			stat_hook(&dst)
+		}
+	}
 	// Directory, exactly 0700, owned by the caller.
 	if sys_mode(dst) != 0o040700 || u32(dst.st_uid) != u32(posix.geteuid()) {
 		return c, .Invalid
+	}
+	if strict {
+		if e := check_sidecars(c.dir, mode == .Read_Only); e != .None {
+			return c, e
+		}
 	}
 	file_id, found, ferr := check_file(c.dir, mode)
 	if ferr != .None {
 		return c, ferr
 	}
+	c.id = file_id
 	if !found {
 		return c, .Not_Found
 	}
@@ -98,7 +205,11 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, err: Error) {
 	if sqlite3_libversion_number() < 3037000 {
 		return c, .Corrupt
 	}
-	rc := sqlite3_open_v2(cstring(&full[0]), &c.db, SQLITE_OPEN_READWRITE, nil)
+	flags: i32 = SQLITE_OPEN_READWRITE
+	if mode == .Read_Only {
+		flags = SQLITE_OPEN_READONLY
+	}
+	rc := sqlite3_open_v2(cstring(&full[0]), &c.db, flags, nil)
 	if rc != SQLITE_OK {
 		if c.db != nil {
 			_ = sqlite3_close(c.db)
@@ -147,21 +258,27 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, err: Error) {
 		}
 	}
 	begin: cstring = "BEGIN IMMEDIATE"
-	if mode == .Read {
+	if mode == .Read || mode == .Read_Only {
 		begin = "BEGIN"
 	}
 	if e := exec(c.db, begin); e != .None {
 		return c, e
 	}
 	c.in_txn = true
-	return c, validate(&c, mode == .Init)
+	// Validate first, because it records the schema version in c.
+	err = validate(&c, mode == .Init)
+	return c, err
 }
 
 // Create the database file for an initializing put. An existing file,
 // including an interrupted empty initialization, is used as is.
 @(private)
 check_file :: proc(dir: posix.FD, mode: Mode) -> (id: Identity, found: bool, err: Error) {
-	fd := posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	access := posix.O_Flags{.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}
+	if mode == .Read_Only {
+		access = {.NOFOLLOW, .CLOEXEC, .NONBLOCK}
+	}
+	fd := posix.openat(dir, DB_NAME, access)
 	if fd < 0 {
 		if posix.errno() != .ENOENT {
 			return {}, false, .Invalid
@@ -237,22 +354,20 @@ validate :: proc(c: ^Conn, may_init: bool) -> Error {
 		}
 		app, ver = APPLICATION_ID, SCHEMA_VERSION
 	}
-	if app != APPLICATION_ID || ver != SCHEMA_VERSION {
+	if app != APPLICATION_ID {
 		return .Corrupt
 	}
-	n1, e4 := count_table(c.db, "blobs", SCHEMA_BLOBS)
-	n2, e5 := count_table(c.db, "revisions", SCHEMA_REVISIONS)
-	if e4 != .None || e5 != .None {
-		return e4 if e4 != .None else e5
+	format, ferr := match_format(c.db)
+	if ferr != .None {
+		return ferr
 	}
-	// Exactly the two tables, their automatic indexes and nothing else.
-	others, e6 := scalar(c.db, "SELECT count(*) FROM sqlite_master WHERE NOT (type='table' AND name IN ('blobs','revisions')) AND NOT (type='index' AND sql IS NULL)")
-	if e6 != .None {
-		return e6
-	}
-	if n1 != 1 || n2 != 1 || others != 0 {
+	if ver != format_version(format) {
 		return .Corrupt
 	}
+	if e := check_singletons(c.db, format); e != .None {
+		return e
+	}
+	c.version, c.format = ver, format
 	// Rollback journaling only.
 	stmt, perr := prepare(c.db, "PRAGMA journal_mode")
 	if perr != .None {
@@ -265,6 +380,72 @@ validate :: proc(c: ^Conn, may_init: bool) -> Error {
 	text, ok := col_blob_text(stmt, 0)
 	if !ok || text != "delete" {
 		return .Corrupt
+	}
+	return .None
+}
+
+// Exactly one inventory must equal the whole catalog by kind, name, owning
+// table and byte-exact SQL. Only the implied automatic indexes are extra.
+@(private)
+match_format :: proc(db: rawptr) -> (format: Format, err: Error) {
+	total, e := scalar(db, "SELECT count(*) FROM sqlite_master WHERE NOT (type='index' AND sql IS NULL)")
+	if e != .None {
+		return .Base, e
+	}
+	for candidate in Format {
+		parts := inventory(candidate)
+		if i64(len(parts[0]) + len(parts[1]) + len(parts[2])) != total {
+			continue
+		}
+		matched := true
+		scan: for part in parts {
+			for object in part {
+				n := count_object(db, object) or_return
+				if n != 1 {
+					matched = false
+					break scan
+				}
+			}
+		}
+		if matched {
+			return candidate, .None
+		}
+	}
+	return .Base, .Corrupt
+}
+
+// Base, scoped and retention objects of one format.
+@(private)
+inventory :: proc(format: Format) -> [3][]Object {
+	switch format {
+	case .Base:
+		return {BASE_OBJECTS[:], nil, nil}
+	case .Scoped:
+		return {BASE_OBJECTS[:], SCOPED_OBJECTS[:], nil}
+	case .Retention:
+		return {BASE_OBJECTS[:], nil, RETENTION_OBJECTS[:]}
+	case .Combined:
+		return {BASE_OBJECTS[:], COMBINED_OBJECTS[:], RETENTION_OBJECTS[:]}
+	}
+	return {}
+}
+
+// Each extension keeps exactly one metadata row.
+@(private)
+check_singletons :: proc(db: rawptr, format: Format) -> Error {
+	if format == .Scoped || format == .Combined {
+		n := scalar(db, "SELECT count(*) FROM meta WHERE name='restore_seq'") or_return
+		total := scalar(db, "SELECT count(*) FROM meta") or_return
+		if n != 1 || total != 1 {
+			return .Corrupt
+		}
+	}
+	if format == .Retention || format == .Combined {
+		n := scalar(db, "SELECT count(*) FROM retention WHERE id=1") or_return
+		total := scalar(db, "SELECT count(*) FROM retention") or_return
+		if n != 1 || total != 1 {
+			return .Corrupt
+		}
 	}
 	return .None
 }
@@ -397,7 +578,7 @@ check_blob :: proc(c: ^Conn, digest: memory.Digest, copy_out: bool, allocator: m
 	}
 	if copy_out {
 		buf, aerr := make([]u8, len(view), allocator)
-		if aerr != nil {
+		if aerr != nil || (len(view) > 0 && raw_data(buf) == nil) {
 			return nil, .Resource
 		}
 		copy(buf, view)

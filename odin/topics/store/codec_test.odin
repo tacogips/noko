@@ -21,7 +21,15 @@ sample :: proc(t: ^testing.T, a: mem.Allocator) -> ^tp.State {
 	for name, n in ([]string{"topic:alpha", "topic:beta"}) {
 		id := topic(name)
 		title := n == 0 ? "first" : "second"
-		r := tp.apply(s, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 0}, order = s.order, op = tp.Create{title}})
+		// The second topic carries populated settings, so every image test covers them.
+		settings: tp.Policy
+		if n == 1 {
+			settings.restrict_nodes = true
+			testing.expect(t, tp.list_add(&settings.tags, "sample"))
+			testing.expect(t, tp.list_add(&settings.nodes, "node-z"))
+			testing.expect(t, tp.list_add(&settings.workflows, "wf-z"))
+		}
+		r := tp.apply(s, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 0}, order = s.order, op = tp.Create{title = title, policy = settings}})
 		testing.expect_value(t, r.reason, tp.Reason.None)
 	}
 	id := topic("topic:alpha")
@@ -95,9 +103,118 @@ every_truncation_and_header_flip_is_rejected :: proc(t: ^testing.T) {
 	c := make([]u8, len(img))
 	defer delete(c)
 	copy(c, img)
-	c[8] = 2
+	c[8] = u8(VERSION) + 1
 	_, why = decode(c, context.allocator)
 	testing.expect_value(t, why, tp.Reason.Unsupported)
+}
+
+// Frozen version 1 payload written field by field, independent of the encoder:
+// bot 7, order 1, one active topic "topic:alpha" titled "first" at revision 1
+// with a Created and an Admitted event, and the receipt of request 41.
+LEGACY_PAYLOAD :: "\x07\x00\x00\x00\x00\x00\x00\x00" +
+	"\x01\x00\x00\x00\x00\x00\x00\x00" +
+	"\x01" + "\x01\x00\x00\x00" +
+	"\x0btopic:alpha" + "\x05\x00\x00\x00first" + "\x00\x00" +
+	"\x01\x00\x00\x00\x00\x00\x00\x00" +
+	"\x00\x00\x00\x00\x00\x00\x00\x00" +
+	"\x00\x00\x00\x00\x00\x00\x00\x00" + "\x00" +
+	"\x03\x00\x00\x00\x00\x00\x00\x00" + "\x02" +
+	"\x01\x00\x00\x00\x00\x00\x00\x00" + "\x00" + "\x01\x00\x00\x00\x00\x00\x00\x00" + "\x00\x00\x00\x00\x00\x00\x00\x00" +
+	"\x02\x00\x00\x00\x00\x00\x00\x00" + "\x0a" + "\x01\x00\x00\x00\x00\x00\x00\x00" + "\x29\x00\x00\x00\x00\x00\x00\x00" +
+	"\x29\x00\x00\x00\x00\x00\x00\x00" + "\x0btopic:alpha" + "\x01\x00\x00\x00\x00\x00\x00\x00"
+
+legacy_image :: proc() -> []u8 {
+	img := make([]u8, HEADER + len(LEGACY_PAYLOAD))
+	copy(img, MAGIC)
+	img[8] = u8(VERSION_LEGACY)
+	n := u32(len(LEGACY_PAYLOAD))
+	for i in 0 ..< 4 {img[12 + i] = u8(n >> (8 * u32(i)))}
+	copy(img[HEADER:], LEGACY_PAYLOAD)
+	reseal(img)
+	return img
+}
+
+@(test)
+legacy_image_reads_defaults_and_migrates_on_edit :: proc(t: ^testing.T) {
+	img := legacy_image()
+	defer delete(img)
+	s, why := decode(img, context.allocator)
+	testing.expect_value(t, why, tp.Reason.None)
+	if why != .None {return}
+	defer tp.state_free(s)
+	id := topic("topic:alpha")
+	v, _ := tp.get(s, BOT, id)
+	testing.expect_value(t, v.revision, tp.Revision(1))
+	testing.expect(t, v.policy == {}, "legacy settings are not the defaults")
+	st, _ := tp.receipt_lookup(s, BOT, id, tp.Key{BOT, id, 1}, 41)
+	testing.expect_value(t, st, tp.Receipt_State.Current)
+
+	next: tp.Policy
+	next.restrict_nodes = true
+	r := tp.apply(s, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 1}, op = tp.Set_Policy{policy = next}})
+	testing.expect_value(t, r.reason, tp.Reason.None)
+	out, ew := encode(s, context.allocator)
+	testing.expect_value(t, ew, tp.Reason.None)
+	defer delete(out)
+	testing.expect_value(t, out[8], u8(VERSION))
+	back, bw := decode(out, context.allocator)
+	testing.expect_value(t, bw, tp.Reason.None)
+	if bw != .None {return}
+	defer tp.state_free(back)
+	v, _ = tp.get(back, BOT, id)
+	testing.expect(t, v.policy == next, "local only did not survive")
+	st, _ = tp.receipt_lookup(back, BOT, id, tp.Key{BOT, id, 1}, 41)
+	testing.expect_value(t, st, tp.Receipt_State.Revoked)
+}
+
+// A version 1 header cannot carry the newer event kind.
+@(test)
+legacy_image_refuses_the_new_event_kind :: proc(t: ^testing.T) {
+	img := legacy_image()
+	defer delete(img)
+	// The kind byte of the second event, before its revision, arg and the receipt.
+	receipt_bytes := 8 + 1 + len("topic:alpha") + 8
+	at := len(img) - receipt_bytes - 8 - 8 - 1
+	testing.expect_value(t, img[at], u8(tp.Event_Kind.Admitted))
+	img[at] = u8(tp.Event_Kind.Policy_Set)
+	reseal(img)
+	_, why := decode(img, context.allocator)
+	testing.expect_value(t, why, tp.Reason.Corrupt)
+}
+
+@(test)
+settings_round_trip_canonically_and_reject_forged_bytes :: proc(t: ^testing.T) {
+	s := sample(t, context.allocator)
+	defer tp.state_free(s)
+	id := topic("topic:beta")
+	next: tp.Policy
+	testing.expect(t, tp.list_add(&next.tags, "Rust"))
+	testing.expect(t, tp.list_add(&next.tags, "ops"))
+	testing.expect(t, tp.list_add(&next.nodes, "node-a"))
+	testing.expect(t, tp.list_add(&next.workflows, "wf/one"))
+	next.restrict_nodes = true
+	r := tp.apply(s, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 1}, op = tp.Set_Policy{policy = next}})
+	testing.expect_value(t, r.reason, tp.Reason.None)
+	img, why := encode(s, context.allocator)
+	testing.expect_value(t, why, tp.Reason.None)
+	defer delete(img)
+	back, bw := decode(img, context.allocator)
+	testing.expect_value(t, bw, tp.Reason.None)
+	if bw != .None {return}
+	v, _ := tp.get(back, BOT, id)
+	testing.expect(t, v.policy == next, "settings changed in the image")
+	tp.state_free(back)
+	// "ops" becomes a duplicate of nothing but a malformed entry.
+	at := -1
+	for i in HEADER ..< len(img) - 3 {
+		if string(img[i:i + 3]) == "ops" {at = i}
+	}
+	testing.expect(t, at >= 0)
+	if at < 0 {return}
+	img[at] = '-'
+	reseal(img)
+	_, bw = decode(img, context.allocator)
+	testing.expect_value(t, bw, tp.Reason.Corrupt)
 }
 
 // With the checksum repaired, any mutation must either fail closed or yield a
@@ -155,6 +272,72 @@ allocator_failure_is_typed_and_retains_nothing :: proc(t: ^testing.T) {
 	out, ew := encode(s, small)
 	testing.expect_value(t, ew, tp.Reason.Out_Of_Memory)
 	testing.expect_value(t, out == nil, true)
+}
+
+@(test)
+typed_rows_use_version_four_and_reject_noncanonical_metadata :: proc(t: ^testing.T) {
+	s := sample(t, context.allocator)
+	defer tp.state_free(s)
+	plain, _ := encode(s, context.allocator)
+	defer delete(plain)
+	testing.expect_value(t, plain[8], u8(VERSION))
+
+	root, ok := tp.root_make("/synthetic/repo")
+	testing.expect(t, ok)
+	id := topic("topic:repo")
+	create := tp.Create{title = "repo", repository = {kind = .Git_Repo, root = root, sync = .Presynced}}
+	r := tp.apply(s, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 0}, order = s.order, op = create})
+	testing.expect_value(t, r.reason, tp.Reason.None)
+	img, why := encode(s, context.allocator)
+	testing.expect_value(t, why, tp.Reason.None)
+	defer delete(img)
+	testing.expect_value(t, img[8], u8(VERSION_TYPED))
+	back, bw := decode(img, context.allocator)
+	testing.expect_value(t, bw, tp.Reason.None)
+	if bw != .None {return}
+	v, _ := tp.get(back, BOT, id)
+	testing.expect(t, v.repository == r.view.repository, "metadata changed in the image")
+	old, _ := tp.get(back, BOT, topic("topic:beta"))
+	testing.expect(t, old.repository == {}, "a legacy row gained metadata")
+	tp.state_free(back)
+
+	// The repository row is the last one, so the image ends with its mode byte
+	// followed only by the receipt. The mode sits just after the root bytes.
+	at := -1
+	text := "/synthetic/repo"
+	for i in HEADER ..< len(img) - len(text) {
+		if string(img[i:i + len(text)]) == text {at = i}
+	}
+	testing.expect(t, at >= 0)
+	if at < 0 {return}
+	kind_at := at - 3
+	mode_at := at + len(text)
+	Forgery :: struct {
+		index: int,
+		value: u8,
+	}
+	for f in ([]Forgery{{mode_at, 0}, {mode_at, 3}, {kind_at, 4}, {kind_at, u8(tp.Topic_Kind.General)}, {at, 'r'}, {at, 0}}) {
+		c := make([]u8, len(img))
+		defer delete(c)
+		copy(c, img)
+		c[f.index] = f.value
+		reseal(c)
+		_, forged := decode(c, context.allocator)
+		testing.expect_value(t, forged, tp.Reason.Corrupt)
+	}
+	// Neither a typed header over plain rows nor a plain header over typed rows.
+	crossed := make([]u8, len(plain))
+	defer delete(crossed)
+	copy(crossed, plain)
+	crossed[8] = u8(VERSION_TYPED)
+	_, pw := decode(crossed, context.allocator)
+	testing.expect_value(t, pw, tp.Reason.Corrupt)
+	downgraded := make([]u8, len(img))
+	defer delete(downgraded)
+	copy(downgraded, img)
+	downgraded[8] = u8(VERSION)
+	_, dw := decode(downgraded, context.allocator)
+	testing.expect_value(t, dw, tp.Reason.Corrupt)
 }
 
 @(test)

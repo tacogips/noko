@@ -1,0 +1,199 @@
+// `noko node list|search`: argv, formatting and checked writes.
+package main
+
+import flowrun "../../flowrun"
+import nc "../../nodecatalog"
+import nl "../../nodecatalog/local"
+import pdfcli "../../pdfcli"
+import "core:strings"
+import "core:sys/posix"
+import "core:unicode/utf8"
+
+NODE_USAGE :: "noko node: usage: noko node list|search [query] [--scope auto|user|project] [--registry ID] [--refresh] [--output text|table|json]\n"
+
+Node_Output :: enum u8 {Text, Table, Json}
+
+Node_Args :: struct {
+	request: nc.Request,
+	output:  Node_Output,
+}
+
+// At most one query and each option once, in separate or attached form.
+node_parse :: proc(action: nc.Action, tail: []string) -> (parsed: Node_Args, ok: bool) {
+	parsed.request.action = action
+	seen: bit_set[enum {Query, Scope, Registry, Refresh, Output}]
+	for i := 0; i < len(tail); i += 1 {
+		arg := tail[i]
+		if len(arg) < 2 || arg[0] != '-' {
+			if .Query in seen {
+				return parsed, false
+			}
+			seen += {.Query}
+			parsed.request.query = arg
+			continue
+		}
+		if arg == "--refresh" {
+			if .Refresh in seen {
+				return parsed, false
+			}
+			seen += {.Refresh}
+			parsed.request.refresh = true
+			continue
+		}
+		name, value := arg, ""
+		if equals := strings.index_byte(arg, '='); equals >= 0 {
+			name, value = arg[:equals], arg[equals + 1:]
+		} else {
+			if i + 1 >= len(tail) || strings.has_prefix(tail[i + 1], "-") {
+				return parsed, false
+			}
+			i += 1
+			value = tail[i]
+		}
+		if value == "" {
+			return parsed, false
+		}
+		switch name {
+		case "--scope":
+			if .Scope in seen {
+				return parsed, false
+			}
+			seen += {.Scope}
+			switch value {
+			case "auto":    parsed.request.scope = .Auto
+			case "user":    parsed.request.scope = .User
+			case "project": parsed.request.scope = .Project
+			case:           return parsed, false
+			}
+		case "--registry":
+			if .Registry in seen {
+				return parsed, false
+			}
+			seen += {.Registry}
+			parsed.request.registry = value
+			parsed.request.has_registry = true
+		case "--output":
+			if .Output in seen {
+				return parsed, false
+			}
+			seen += {.Output}
+			switch value {
+			case "text":  parsed.output = .Text
+			case "table": parsed.output = .Table
+			case "json":  parsed.output = .Json
+			case:         return parsed, false
+			}
+		case:
+			return parsed, false
+		}
+	}
+	return parsed, true
+}
+
+// The whole report in one buffer. Row and ID bounds keep it under 4 MiB.
+node_render :: proc(rows: []nc.Row, output: Node_Output, allocator := context.allocator) -> string {
+	b := strings.builder_make(allocator)
+	switch output {
+	case .Text:
+		for row in rows {
+			strings.write_string(&b, row.id)
+			strings.write_byte(&b, '\n')
+		}
+	case .Table:
+		node_table_row(&b, "ACTION ID", "TYPE")
+		for row in rows {
+			node_table_row(&b, row.id, "action")
+		}
+	case .Json:
+		strings.write_string(&b, `{"nodes":[`)
+		for row, i in rows {
+			if i > 0 {
+				strings.write_byte(&b, ',')
+			}
+			// Valid IDs hold no control characters.
+			strings.write_byte(&b, '"')
+			for j in 0 ..< len(row.id) {
+				if row.id[j] == '"' || row.id[j] == '\\' {
+					strings.write_byte(&b, '\\')
+				}
+				strings.write_byte(&b, row.id[j])
+			}
+			strings.write_byte(&b, '"')
+		}
+		strings.write_string(&b, "]}\n")
+	}
+	return strings.to_string(b)
+}
+
+node_table_row :: proc(b: ^strings.Builder, id, kind: string) {
+	strings.write_string(b, id)
+	for _ in utf8.rune_count_in_string(id) ..< 40 {
+		strings.write_byte(b, ' ')
+	}
+	strings.write_byte(b, ' ')
+	strings.write_string(b, kind)
+	strings.write_byte(b, '\n')
+}
+
+// Stable messages without paths or file content.
+node_message :: proc(err: nc.Error) -> string {
+	switch err {
+	case .None:                    return "noko node: internal state\n"
+	case .Out_Of_Memory:           return "noko node: out of memory\n"
+	case .Limit:                   return "noko node: a source exceeds a size limit\n"
+	case .Invalid_Id:              return "noko node: a source declares an invalid ID\n"
+	case .Home_Unavailable:        return "noko node: HOME must be an absolute path\n"
+	case .Unsafe_Path:             return "noko node: a source path is a link or special file\n"
+	case .Io:                      return "noko node: reading a source failed\n"
+	case .Invalid_Workflow:        return "noko node: invalid local workflow declaration\n"
+	case .Store_Unsupported:       return "noko node: installed plugin stores are not supported yet\n"
+	case .Invalid_Record:          return "noko node: invalid installed plugin record\n"
+	case .Refresh_Unsupported:     return "noko node: registry refresh is not supported offline\n"
+	case .Invalid_Registry_Config: return "noko node: invalid package registry configuration\n"
+	case .Unknown_Registry:        return "noko node: package registry not found\n"
+	case .Registry_Unavailable:    return "noko node: package registry has no readable local source\n"
+	case .Registry_Unsupported:    return "noko node: unpacked package registries are not supported yet\n"
+	case .Invalid_Registry_Index:  return "noko node: invalid package registry index\n"
+	}
+	return "noko node: failed\n"
+}
+
+node_write_failed :: proc() -> int {
+	_ = pdfcli.write_all(.Err, "noko node: writing the result failed\n")
+	return 1
+}
+
+node_catalog_main :: proc(action: string, tail: []string) -> int {
+	flowrun.native_ignore_sigpipe()
+	// Help wins over every other argument.
+	for arg in tail {
+		if arg == "-h" || arg == "--help" {
+			help := strings.concatenate({"Usage: noko node ", action, " [arguments]\nOptions: --scope --registry --refresh --output\n"})
+			defer delete(help)
+			return pdfcli.write_all(.Out, help) ? 0 : node_write_failed()
+		}
+	}
+	parsed, ok := node_parse(action == "list" ? nc.Action.List : nc.Action.Search, tail)
+	if !ok {
+		_ = pdfcli.write_all(.Err, NODE_USAGE)
+		return 2
+	}
+	cwd_buf: [4096]u8
+	roots: nl.Roots
+	if cwd := posix.getcwd(raw_data(cwd_buf[:]), len(cwd_buf)); cwd != nil {
+		roots.cwd = string(cwd)
+	}
+	roots.home = string(posix.getenv("HOME"))
+	collector: nc.Collector
+	defer nc.destroy(&collector)
+	if !nl.load(&collector, parsed.request, roots) {
+		_ = pdfcli.write_all(.Err, node_message(collector.error))
+		return 1
+	}
+	report := node_render(collector.rows[:], parsed.output)
+	defer delete(report)
+	if len(report) > 0 && !pdfcli.write_all(.Out, report) {
+		return node_write_failed()
+	}
+	return 0
+}

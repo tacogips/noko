@@ -63,7 +63,7 @@ HEADER = (
 FOOTER = ("\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n"
           "      noko config --help, noko environment --help, noko doctor --help, noko work --help, noko work serve --help,\n"
           "      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help, noko ai quota --help,\n"
-          "      noko service key --help, noko workflow serve --managed --help\n")
+          "      noko service key --help, noko workflow serve --managed --help, noko storage --help\n")
 ROOT_LIMIT = 131072
 DOCUMENT_GROUP = "local documents (read-only, untrusted output; explicit read authorization)"
 QUOTA_GROUP = "offline quota inspection (one response on stdin; no provider, no model start)"
@@ -101,7 +101,7 @@ ROWS = [
      "binds loopback and serves one immutable graph", "launcher secret on stdin, bearer on each request",
      'noko workflow inspect "$FILE"; noko workflow serve --help'),
     ("durable runs and sessions", "noko.workflow.run.durable", "run with durable saved state",
-     "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] FILE"
+     "noko workflow run --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] (FILE | --catalog-snapshot AUTHORITY/ID/SEQ [--param K=V ...] [--allow-dependency ID ...])"
      " | noko workflow run --store ROOT --run-id N --durable-window [--max-steps N] [--deadline-ms MS] [GRANT] FILE",
      ['noko workflow run --store "$ROOT" --run-id 7 --durable-window GRANT "$FILE"',
       'noko workflow run --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE" "$FILE"'],
@@ -126,7 +126,8 @@ ROWS = [
      'noko workflow status --store "$ROOT" --run-id 7; noko workflow cancel --help'),
     ("durable runs and sessions", "noko.workflow.resume", "continue saved work",
      "noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT]"
-     " | noko workflow resume --store ROOT --run-id N --durable-window [GRANT]",
+     " | noko workflow resume --store ROOT --run-id N --durable-window [GRANT]"
+     " | noko workflow resume --store ROOT --run-id N [GRANT [--allow-model NAME] | PGRANT] [--param K=V ...] [--allow-dependency ID ...]",
      ['noko workflow resume --store "$ROOT" --run-id 7 --durable-window GRANT',
       'noko workflow resume --store "$ROOT" --run-id 7 --authorize-launch --workdir "$WORK" --default-profile claude --profile claude "$CLAUDE" "$PRIVATE"'],
      "may write the store and launch agent steps in a new process; same run, journal and prior outputs",
@@ -472,14 +473,14 @@ ROWS += [
      "itself"),
 ]
 GIT_PRIOR = [r[1] for r in ROWS]
-MEMORY_GROUP = "versioned durable memory (one private store directory; offline, no provider, nothing is ever deleted)"
+MEMORY_GROUP = "versioned durable memory (one private store directory; offline, no provider, only an explicit gc --apply deletes unreachable blobs)"
 ROWS += [
-    (MEMORY_GROUP, "noko.memory", "read and write scoped versioned values with history and diff",
-     "noko memory (get | put | update | delete | history | diff) --store DIR --scope S --key K [options]",
+    (MEMORY_GROUP, "noko.memory", "read and write scoped versioned values with history, diff, snapshots and explicit retention",
+     "noko memory (get | put | update | delete | history | diff | restore | snapshot (capture | list | inspect) | snapshot | snapshot-get | pin | unpin | stage | release | rebuild | query | gc) --store DIR [options]",
      ['printf alpha | noko memory put --store "$DIR" --scope a --key k --expected 0 --delivery d1'],
-     "put and update read one value from stdin then append once to DIR; get, history and diff only read",
-     "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays",
-     'noko memory history --store "$DIR" --scope a --key k; noko memory --help'),
+     "put, update and stage read one value from stdin then write once to DIR; get, history, diff, snapshot-get, query and gc --dry-run only read; snapshot list and inspect write only pin lifetime observations; gc --apply deletes only unreachable blobs",
+     "private DIR with mode 0700; only put may initialize it; EXPECTED must equal the current version; a repeated DELIVERY replays; snapshot capture and restore need the exact scope epoch from snapshot list and append only; gc --apply needs the token of an exact dry run",
+     'noko memory history --store "$DIR" --scope a --key k; noko memory snapshot list --store "$DIR" --scope a; noko memory --help'),
 ]
 MEMORY_PRIOR = [r[1] for r in ROWS]
 ROWS += [
@@ -664,7 +665,7 @@ LINEAGE_PRIOR = list(WANT_IDS)
 TOPIC_GROUP = "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)"
 ROWS += [
     (TOPIC_GROUP, "noko.topic", "control topic policy and read scoped activity of the one MainBot",
-     "noko topic (list | show | create | rename | reorder | pin | unpin | pause | snooze | resume | settle | archive | activity) --store DIR --bot B [options]",
+     "noko topic (list | show | create | rename | reorder | pin | unpin | pause | snooze | resume | settle | archive | set-policy | activity) --store DIR --bot B [options]",
      ['noko topic pause --store "$DIR" --bot 42 --topic topic:alpha --profile local --target local --operation noko.topic.pause --write --expected 1'],
      "each write edits topics.img in DIR once under the store lock; list, show and activity only read; never launches",
      "private DIR with mode 0700; explicit BOT and TOPIC; a write needs --profile local --target local --operation noko.topic.ACTION --write --expected R",
@@ -798,7 +799,223 @@ WANT_IDS = [r[1] for r in ROWS]
 check(len(DELEGATION_PRIOR) == 115 and WANT_IDS[:115] == DELEGATION_PRIOR and len(WANT_IDS) == 119
       and WANT_IDS[115:] == ["noko.worker.classify", "noko.worker.resume", "noko.worker.cancel", "noko.worker.inspect"]
       and len(set(WANT_IDS)) == 119,
-      "119 IDs, the prior 115 unchanged, worker placement last at 115 to 118")
+      "119 IDs, the prior 115 unchanged, worker placement at 115 to 118")
+WORKER_PRIOR = list(WANT_IDS)
+
+# Local object storage: five verbs of `noko storage`, authored here from the design
+# (docs/migration/noko-storage-soko.md), apart from odin/operator and odin/storagecli.
+STORAGE_GROUP = ("local object storage (one private directory and one grant descriptor per process;"
+                 " no server, no credentials, live S3 stays off)")
+ST_ARGV = "--dir-fd N --grant-fd N --attempt N --owner N --generation N --bucket B"
+ST_AUTH = ("private DIR on --dir-fd and one grant frame on --grant-fd, both inherited descriptors 3 to 255;"
+           " the grant binds directory, owner, generation, bucket, prefix, verbs, byte ceiling and deadline;"
+           " end of stream or expiry revokes")
+ST_LOCAL = "; one local operation per process, live S3 stays off"
+STORAGE_VERBS = ["put", "get", "head", "list", "delete"]
+ST_SYNTAX = {
+    "put": f"noko storage put {ST_ARGV} --key K < BODY",
+    "get": f"noko storage get {ST_ARGV} --key K",
+    "head": f"noko storage head {ST_ARGV} --key K",
+    "list": f"noko storage list {ST_ARGV} --prefix P [--limit N] [--cursor C]",
+    "delete": f"noko storage delete {ST_ARGV} --key K",
+}
+ROWS += [
+    (STORAGE_GROUP, "noko.storage.put", "store one bounded object from stdin", ST_SYNTAX["put"],
+     ['noko storage put --dir-fd 3 --grant-fd 4 --attempt 1 --owner 7 --generation 1 --bucket demo --key a/x < "$BODY"'],
+     "reads one body from stdin, writes one object in DIR through the sibling worker, prints its size and etag" + ST_LOCAL,
+     ST_AUTH + "; the write effect on KEY inside the grant prefix", "itself; noko storage put --help"),
+    (STORAGE_GROUP, "noko.storage.get", "write one object's exact bytes to stdout", ST_SYNTAX["get"],
+     ['noko storage get --dir-fd 3 --grant-fd 4 --attempt 2 --owner 7 --generation 1 --bucket demo --key a/x > "$OUT"'],
+     "reads one object in DIR through the sibling worker and writes only its bytes to stdout, nothing on failure" + ST_LOCAL,
+     ST_AUTH + "; the read effect on KEY inside the grant prefix", "itself; noko storage get --help"),
+    (STORAGE_GROUP, "noko.storage.head", "read one object's size and etag", ST_SYNTAX["head"],
+     ["noko storage head --dir-fd 3 --grant-fd 4 --attempt 3 --owner 7 --generation 1 --bucket demo --key a/x"],
+     "reads the metadata of one object in DIR through the sibling worker, prints its size and etag" + ST_LOCAL,
+     ST_AUTH + "; the metadata effect on KEY inside the grant prefix", "itself; noko storage head --help"),
+    (STORAGE_GROUP, "noko.storage.list", "list one ordered page of objects under a prefix", ST_SYNTAX["list"],
+     ["noko storage list --dir-fd 3 --grant-fd 4 --attempt 4 --owner 7 --generation 1 --bucket demo --prefix a/ --limit 10",
+      'noko storage list --dir-fd 3 --grant-fd 4 --attempt 5 --owner 7 --generation 1 --bucket demo --prefix a/ --limit 10 --cursor "$CURSOR"'],
+     "reads one page of object rows in DIR through the sibling worker, prints key, size and etag and at most one next cursor" + ST_LOCAL,
+     ST_AUTH + "; the enumerate effect on a P of one slash-terminated prefix inside the grant prefix; the cursor binds grant, prefix and limit",
+     "itself; noko storage list --help"),
+    (STORAGE_GROUP, "noko.storage.delete", "remove one object, absent is success", ST_SYNTAX["delete"],
+     ["noko storage delete --dir-fd 3 --grant-fd 4 --attempt 6 --owner 7 --generation 1 --bucket demo --key a/x"],
+     "removes one object in DIR through the sibling worker, prints ok" + ST_LOCAL,
+     ST_AUTH + "; the remove effect on KEY inside the grant prefix", "itself; noko storage delete --help"),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(WORKER_PRIOR) == 119 and len(WANT_IDS) == 124 and WANT_IDS[:119] == WORKER_PRIOR
+      and WANT_IDS[119:] == [f"noko.storage.{v}" for v in STORAGE_VERBS] and WANT_IDS[118] == "noko.worker.inspect"
+      and len(set(WANT_IDS)) == 124,
+      "124 distinct IDs, the prior 119 unchanged, the five storage verbs appended at 119 to 123 in verb order")
+check(len({r[0] for r in ROWS[119:]}) == 1 and ROWS[119][0] != ROWS[118][0], "storage rows share one new group")
+STORAGE_PRIOR = list(WANT_IDS)
+
+# Appended after storage, so the events group title appears a second time.
+HOOK_GROUP = ("verified local hook intake (one request on literal loopback into one private event ledger;"
+              " no outbound call, no delivery, no schedule)")
+ROWS += [
+    (EVENTS_GROUP, "noko.events.reconcile", "retry or quarantine one uncertain event of a bound ledger",
+     "noko events reconcile --store ROOT --instance ID --source ID --event ID --cursor N --token TOKEN --sink SINK --revision R --action retry|quarantine",
+     ['noko events reconcile --store "$ROOT" --instance local --source feed --event e1 --cursor 1 --token "$TOKEN" --sink local-sink-1 --revision 3 --action retry'],
+     "inspects the pinned sink without repair, then records one decision; sends, confirms and advances nothing",
+     "bound ledger in a private ROOT owned by the caller; the exact cursor, token, sink and current revision of the uncertain head",
+     EVENTS_REPLAY),
+    (HOOK_GROUP, "noko.hook.intake", "admit one signed local hook request into the event ledger",
+     "noko hook intake --once --store ROOT --instance ID --source ID --scope ID --address 127.0.0.1 --port N --body-limit N --skew S --deadline-ms MS --key-quota N --outcome-quota N",
+     ['noko hook intake --once --store "$ROOT" --instance local --source feed --scope hooks --address 127.0.0.1 --port 0 --body-limit 32768 --skew 300 --deadline-ms 10000 --key-quota 1024 --outcome-quota 1024 < "$REGISTRATION"'],
+     "binds 127.0.0.1 only and serves exactly one request; a verified record becomes one pending event or dead letter in ROOT; never delivers, acknowledges or moves the cursor",
+     "initialized private ROOT; one synthetic registration on stdin that agrees with INSTANCE, SOURCE and SCOPE; the key is never an argument",
+     'noko events replay --store "$ROOT" --instance local --source feed --event E; noko hook intake --help'),
+]
+
+SEARCH_INDEX_GROUP = "local persistent search index (one explicit private index directory; derived, rebuildable, no network, no provider)"
+INDEX_BINDINGS = "[--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)]"
+INDEX_OFFLINE = "itself; noko search-index --help"
+ROWS += [
+    (SEARCH_INDEX_GROUP, "noko.search-index.rebuild", "build a new persistent search index generation from the committed stores",
+     f"noko search-index rebuild --index DIR {INDEX_BINDINGS} [--output text|json]",
+     ['noko search-index rebuild --index "$INDEX" --board "$BOARD" --board-topic ops'],
+     "reads the named stores under shared locks, writes a new generation and the head inside INDEX only; the stores are never written",
+     "private INDEX directory distinct from every store directory; one binding per source", INDEX_OFFLINE),
+    (SEARCH_INDEX_GROUP, "noko.search-index.sync", "advance the published index by the exact difference since its watermark",
+     f"noko search-index sync --index DIR {INDEX_BINDINGS} [--output text|json]",
+     ['noko search-index sync --index "$INDEX" --board "$BOARD" --board-topic ops'],
+     "reads the named stores under shared locks, copies and updates the published generation into a new one inside INDEX; an identical sync writes nothing",
+     "private INDEX with a valid matching generation; refuses regression, a changed image or another binding", INDEX_OFFLINE),
+    (SEARCH_INDEX_GROUP, "noko.search-index.status", "report the index watermark and its freshness against the stores",
+     f"noko search-index status --index DIR {INDEX_BINDINGS} [--output text|json]",
+     ['noko search-index status --index "$INDEX" --board "$BOARD" --board-topic ops --output json'],
+     "reads the index and the named stores under shared locks; numbers only, no document data, nothing is written",
+     "private INDEX with a valid generation and current authority", INDEX_OFFLINE),
+    (SEARCH_INDEX_GROUP, "noko.search-index.query", "search through the persistent index when it matches the stores",
+     f"noko search-index query --index DIR {INDEX_BINDINGS} [--scope all|tasks|comments|notes] [--topic NAME | --topicless] [--mode literal|word] [--limit N] [--output text|json] [--] QUERY...",
+     ['noko search-index query --index "$INDEX" --board "$BOARD" --board-topic ops --scope tasks quartzneedle'],
+     "reads the index and the named stores under shared locks; writes nothing and never syncs or falls back to disposable search",
+     "private INDEX whose generation matches the requested sources and the current grant", INDEX_OFFLINE),
+]
+
+ROUTINE_GROUP = "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)"
+ROUTINE_OFFLINE = "noko routine --help"
+ROWS += [
+    (ROUTINE_GROUP, "noko.routine.create", "record a routine for an approved workflow",
+     "noko routine create --routine-store ROOT --name N --task T --workflow ID --catalog-token SNAP --request-id R --every Nm",
+     ['noko routine create --routine-store "$ROOT" --name parity --task "synthetic task" --workflow example --catalog-token "$HEAD" --request-id "$KEY" --every 30m'],
+     "reads the catalog, records one routine", "private ROOT; CAT; SNAP the live head of ID", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.inspect", "read one routine and optionally simulate eligibility",
+     "noko routine inspect ID --routine-store ROOT [--active A --queued Q]",
+     ['noko routine inspect "$ID" --routine-store "$ROOT"'],
+     "reads the registry, never writes", "private ROOT", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.list", "list live routines in ID order",
+     "noko routine list --routine-store ROOT [--status S] [--workflow ID] [--limit N]",
+     ['noko routine list --routine-store "$ROOT" --status active'],
+     "reads one snapshot", "private ROOT", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.disable", "disable an active routine",
+     "noko routine disable ID --routine-store ROOT --request-id R --expected-revision V",
+     ['noko routine disable "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 1'],
+     "one atomic edit and receipt", "private ROOT; current revision V", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.set-status", "switch between active and disabled",
+     "noko routine set-status ID active|disabled --routine-store ROOT --request-id R --expected-revision V",
+     ['noko routine set-status "$ID" active --routine-store "$ROOT" --request-id "$KEY" --expected-revision 2'],
+     "one atomic edit and receipt", "private ROOT; CAT to reactivate", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.set-overlap-policy", "replace or clear the overlap override",
+     "noko routine set-overlap-policy ID --routine-store ROOT --request-id R --expected-revision V (--policy P | --clear)",
+     ['noko routine set-overlap-policy "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 3 --policy queue'],
+     "one atomic edit and receipt", "private ROOT; current revision V", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.complete", "complete a routine for good",
+     "noko routine complete ID --routine-store ROOT --request-id R --expected-revision V [--note T]",
+     ['noko routine complete "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 4'],
+     "freezes note and completion time", "private ROOT; current revision V", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.delete", "tombstone a routine",
+     "noko routine delete ID --routine-store ROOT --request-id R --expected-revision V",
+     ['noko routine delete "$ID" --routine-store "$ROOT" --request-id "$KEY" --expected-revision 5'],
+     "hides the record; its ID is never reused", "private ROOT; current revision V", ROUTINE_OFFLINE),
+    (ROUTINE_GROUP, "noko.routine.serve", "serve one registry request over loopback GraphQL",
+     "noko routine serve --routine-store ROOT --once (--read | --mutate ACTION GRANTS)",
+     ['noko routine serve --routine-store "$ROOT" --once --read < "$TOKEN"'],
+     "binds 127.0.0.1 only; --read never writes",
+     "private ROOT; 64-hex token on stdin, bearer on the request; one granted action",
+     "noko routine serve --help"),
+]
+
+# Named segments of the appended tail, checked against the whole reference list.
+RECONCILE_AT, HOOK_AT, INDEX_FIRST, ROUTINE_FIRST, TOTAL = 124, 125, 126, 130, 139
+ROUTINE_ACTIONS = ("create", "inspect", "list", "disable", "set-status", "set-overlap-policy", "complete", "delete", "serve")
+WANT_IDS = [r[1] for r in ROWS]
+check(len(STORAGE_PRIOR) == RECONCILE_AT and WANT_IDS[:RECONCILE_AT] == STORAGE_PRIOR
+      and WANT_IDS[RECONCILE_AT:HOOK_AT] == ["noko.events.reconcile"]
+      and WANT_IDS[HOOK_AT:INDEX_FIRST] == ["noko.hook.intake"]
+      and WANT_IDS[INDEX_FIRST:ROUTINE_FIRST] == [f"noko.search-index.{a}" for a in ("rebuild", "sync", "status", "query")]
+      and WANT_IDS[ROUTINE_FIRST:] == [f"noko.routine.{a}" for a in ROUTINE_ACTIONS]
+      and len(WANT_IDS) == TOTAL and len(set(WANT_IDS)) == TOTAL,
+      "139 distinct IDs, the prior 124 unchanged, then reconcile, hook intake, search index and routine")
+# Snapshot the independent 139-row prefix before appending deliverables, hierarchy actions and reconcile.
+ROUTINE_PRIOR = list(WANT_IDS)
+D_TAIL = " --store DIR --topic TOPIC --task N --revision R --generation G --attempt A --delivery HEX --accept HEX"
+D_FENCE = ' --task 3 --revision 5 --generation 1 --attempt 1 --delivery "$DELIVERY" --accept "$ACCEPT"'
+D_OFFLINE = "noko work handover-show --store DIR --topic TOPIC TASK; noko work deliverable-ACTION --help"
+D_PREFIX = 'noko work deliverable-%s --store "$DIR" --topic topic:demo' + D_FENCE
+ROWS += [
+    (HANDOVER_GROUP, "noko.work.deliverable-record", "record one typed local deliverable for an accepted delivery",
+     "noko work deliverable-record" + D_TAIL + " --profile local --target local --operation noko.work.deliverable-record --write --expected VERSION < FRAME",
+     [D_PREFIX % "record" + " --profile local --target local --operation noko.work.deliverable-record --write --expected 7 < frame.bin"],
+     "reads one frame from standard input, then commits one immutable row below DIR/deliverables; the board is never edited and no task is closed",
+     "private DIR; grant naming this exact operation and the current board VERSION; FRAME is a four byte big endian length, one typed JSON value, then the exact signed delivery bytes through EOF",
+     D_OFFLINE),
+    (HANDOVER_GROUP, "noko.work.deliverable-list", "list the deliverables of one confirmed accepted delivery",
+     "noko work deliverable-list" + D_TAIL + " [--after SEQ] [--limit N] [--json]",
+     [D_PREFIX % "list" + " --json"],
+     "takes the work lock, reloads the board and reads the database; creates nothing; missing storage is an empty list",
+     "private DIR; the fence must match the confirmed accepted parent",
+     D_OFFLINE),
+    (HANDOVER_GROUP, "noko.work.deliverable-verify", "verify one stored deliverable against its signed delivery",
+     "noko work deliverable-verify" + D_TAIL + " --id HEX [--export] [--json]",
+     [D_PREFIX % "verify" + ' --id "$ID" --export'],
+     "reopens the database, recomputes the ID, digest and length and compares every byte with the signed delivery; only an explicit --export writes the verified bytes to standard output",
+     "private DIR; the fence must match the confirmed accepted parent; --export cannot be combined with --json",
+     D_OFFLINE),
+]
+TREE_FX = "reads board.img; never creates, locks or repairs; refuses a malformed graph as corrupt_graph"
+T_EDIT = 'noko work %s --store "$DIR" --topic topic:demo --profile local --target local --operation noko.work.%s --write --expected %s'
+
+
+def t_edit(action, label, syntax_tail, expected, tail, off):
+    return (W_GROUP, f"noko.work.{action}", label, f"noko work {action} EDIT{syntax_tail}",
+            [T_EDIT % (action, action, expected) + tail], W_EDIT_FX, W_EDIT_AUTH, off)
+
+
+def t_read(action, label, syntax_tail, tail):
+    return (W_GROUP, f"noko.work.{action}", label, f"noko work {action} READ{syntax_tail}",
+            [f'noko work {action} --store "$DIR" --topic topic:demo' + tail], TREE_FX, W_READ_AUTH,
+            f"itself; noko work {action} --help")
+
+
+T_DEPS_OFF = "noko work dependencies --store DIR --topic TOPIC TASK; noko work %s --help"
+ROWS += [
+    t_read("tree", "read the bounded placement graph below one item", " ROOT DEPTH", " 2 3"),
+    t_read("dependencies", "read direct prerequisites, blockers and readiness of one task", " TASK", " 3"),
+    t_edit("unlink", "remove one directed generic link", " FROM TO", "8", " 3 2", W_EDIT_OFF),
+    t_edit("depend", "require one task to be done before another starts or closes", " TASK REQUIRED", "9", " 3 2",
+           T_DEPS_OFF % "depend"),
+    t_edit("undepend", "remove one prerequisite", " TASK REQUIRED", "10", " 3 2", T_DEPS_OFF % "undepend"),
+    t_edit("unblock", "move a blocked task back to todo when its prerequisites are done", " TASK REVISION", "11", " 3 2",
+           T_DEPS_OFF % "unblock"),
+]
+ROWS += [
+    ("durable runs and sessions", "noko.workflow.reconcile", "fail a paused run whose one open dispatch cannot be confirmed",
+     "noko workflow reconcile --store ROOT --run-id N --revision REV --digest HEAD --operation OP --dispatch-revision D --dispatch-digest HASH --confirm-failure [GRANT | PGRANT]",
+     ['noko workflow reconcile --store "$ROOT" --run-id 7 --revision "$REV" --digest "$HEAD" --operation "$OP" --dispatch-revision "$D" --dispatch-digest "$HASH" --confirm-failure GRANT'],
+     "appends one failure decision to a run opened with --pause-uncertain; never retries, launches or attests the remote effect",
+     "private ROOT; exactly one open dispatch; REV, HEAD, OP, D and HASH copied from status; the entire matching GRANT or PGRANT of the run",
+     'noko workflow status --store "$ROOT" --run-id 7; noko workflow reconcile --help'),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(ROUTINE_PRIOR) == 139 and WANT_IDS[:139] == ROUTINE_PRIOR and len(WANT_IDS) == 149
+      and WANT_IDS[139:142] == [f"noko.work.deliverable-{v}" for v in ("record", "list", "verify")]
+      and WANT_IDS[142:148] == ["noko.work.tree", "noko.work.dependencies", "noko.work.unlink", "noko.work.depend",
+                                "noko.work.undepend", "noko.work.unblock"]
+      and WANT_IDS[148:] == ["noko.workflow.reconcile"] and len(set(WANT_IDS)) == 149,
+      "149 distinct IDs, the prior 139 unchanged, deliverables at 139 to 141, hierarchy actions at 142 to 147 and workflow reconcile at 148")
 
 
 def block(row):
@@ -1016,7 +1233,7 @@ check(run(["pdf", "-h"]).stdout == pdf.stdout, "pdf -h")
 
 tui_help = run(["tui", "--help"])
 check(tui_help.returncode == 0 and tui_help.stderr == b"" and
-      tui_help.stdout == b"noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   Redirect output for a plain snapshot.\n",
+      tui_help.stdout == b"noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel.\n",
       "tui --help")
 
 # Dedicated help for routes that provide it (sole --help only, never -h).
@@ -1028,6 +1245,7 @@ DEDICATED = {
     ("workflow", "status", "--help"): b"usage: noko workflow status --store ROOT --run-id ID\n",
     ("workflow", "cancel", "--help"): b"usage: noko workflow cancel --store ROOT --run-id ID\n",
     ("workflow", "resume", "--help"): b"usage: noko workflow resume --store ROOT --run-id ID",
+    ("workflow", "reconcile", "--help"): b"usage: noko workflow reconcile --store ROOT --run-id ID --revision REV",
     ("workflow", "review-run", "--help"): b"usage: noko workflow review-run --verify ID --review ID --repair ID --accept ID",
     ("workflow", "serve", "--help"): b"usage: noko workflow serve [--once] FILE\n",
     ("workflow", "model", "inspect", "--help"): b"usage: noko workflow model inspect --store ROOT --run-id ID\n",
@@ -1055,6 +1273,7 @@ TAILS = [
     ["workflow", "run", *GRANT, FILE, "--help"],
     ["workflow", "resume", "--store", STORE, "--run-id", "7", *GRANT, "--help"],
     ["workflow", "cancel", "--store", STORE, "--run-id", "7", "--help"],
+    ["workflow", "reconcile", "--store", STORE, "--run-id", "7", "--help"],
     ["workflow", "status", "--store", STORE, "--run-id", "7", "--help"],
     ["workflow", "status", "--help", "--store", STORE, "--run-id", "7"],
     ["workflow", "serve", "--once", "--help"],
@@ -1112,7 +1331,7 @@ for args in LOCAL_HELP:
     check(proc.stdout != EXPECTED, f"{args}: must not render the root index")
     check(tree(SCRATCH) == snapshot, f"{args}: help changed the scratch tree")
     check(CANARY.encode() not in proc.stdout + proc.stderr, f"{args}: echoed a secret")
-for args in (["config"], ["config", "bogus"], ["config", "path"], ["doctor", "--profile", "dev"],
+for args in (["config"], ["config", "bogus"], ["config", "path", "--profile", "dev"], ["doctor", "--profile", "dev"],
              ["environment", "session", "--profile-dir", PROFILES, "--profile", "dev"],
              ["config", "set", "run_store", "x", "--profile-dir", PROFILES, "--profile", "dev"],
              ["doctor", "--profile-dir", "relative", "--profile", "dev", "extra"]):
@@ -1183,7 +1402,9 @@ check(not os.path.exists(SENTINEL), "documented flow launched a program")
 
 CAT_HELP = ("Usage: noko workflow catalog <command>\n"
             "Set NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE to absolute private directories.\n"
-            + "".join(f"  {r[3][len(CP):]}\n" for r in ROWS if r[1].startswith("noko.workflow.catalog.")))
+            + "".join(f"  {r[3][len(CP):]}\n" for r in ROWS if r[1].startswith("noko.workflow.catalog."))
+            + "Launch admission: noko workflow activate|deactivate ID [--scope auto|user] [--origin-id TOKEN] [--output text|json] [--expected SNAPSHOT] [--expected-active true|false]\n"
+            + "Deactivated workflows refuse new runs with Inactive. See noko workflow activate --help.\n")
 snapshot = tree(SCRATCH)
 proc = run(["workflow", "catalog", "--help"])
 check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == CAT_HELP.encode(), "catalog --help bytes")
@@ -1313,6 +1534,20 @@ Only the named mutation is mounted. The answer is true or false and both
 continue. The result is one String, the confirmed revision in decimal. A
 refused, stale, busy, unconfirmed or expired operation answers with a fixed
 error and no data. After a lost reply, inspect with "noko session status".
+
+Session mutations on a run bound to the workflow ID W:
+  --allow stopSession --if-revision R --workflow-id W
+  --allow resumeSession --if-revision R --workflow-id W [GRANT]
+  --allow continueSession --if-revision R --workflow-id W [GRANT]
+  --allow continueSession --if-revision R --workflow-id W --question-id Q GRANT
+Mutation: stopSession(input: {workflowId: "W", sessionId: "ID"})
+          resumeSession(input: {workflowId: "W", sessionId: "ID"})
+            { result { accepted status diagnostics } sessionId status
+              lineage { sessionId parentSessionId rootSessionId entryMode sourceStepId } }
+          continueSession(input: {workflowId: "W", sessionId: "ID", input: {}})
+            { accepted status diagnostics }
+With Q the input is {answer: true} or {answer: false}. Reasons, manager
+sessions, acknowledgements and other input are refused before any read.
 """
 CONTINUE_HELP = (b"usage: noko workflow continue --store ROOT --run-id ID --question-id Q --if-revision N --answer true|false GRANT\n"
                  b"Answers the pending boolean question of a durable run exactly once, then resumes the run.\n"
@@ -1382,6 +1617,32 @@ USAGE_REJECTED = [
     (["--control", "7", "--store", STORE, "--allow", "cancel", "--once", "--if-revision", "3"], CONTROL_USAGE),
     (["--control", "7", "--store", STORE, "--once", "--allow", "cancel", "--allow", "resume", "--if-revision", "3"], CONTROL_USAGE),
 ]
+
+
+def session_tail(verb, revision="3", workflow="demo"):
+    return ["--control", "7", "--store", STORE, "--once", "--allow", verb, "--if-revision", revision,
+            "--workflow-id", workflow]
+
+
+SESSION_REJECTED = [
+    # grants: stop takes none, a question needs one, reserved flags never enter a grant.
+    [*session_tail("stopSession"), *GRANT_TAIL],
+    [*session_tail("continueSession"), "--question-id", QUESTION],
+    *[[*session_tail("resumeSession"), *GRANT_TAIL, flag] for flag in ("--once", "--runtime", "--answer", "--workflow-id")],
+    # question: only continueSession takes one, and only a complete well-formed one.
+    *[[*session_tail(verb), "--question-id", QUESTION, *GRANT_TAIL] for verb in ("stopSession", "resumeSession")],
+    *[[*session_tail("continueSession"), "--question-id", bad, *GRANT_TAIL] for bad in ("", "ab" * 111, "AB" * 112)],
+    [*session_tail("continueSession"), "--question-id"],
+    # revision
+    *[session_tail(verb, bad) for verb in ("stopSession", "resumeSession", "continueSession")
+      for bad in ("0", "4097", "03")],
+    # workflow: missing, invalid, duplicated, or on a legacy verb.
+    session_tail("stopSession")[:-2],
+    session_tail("stopSession", workflow="bad name"),
+    [*session_tail("resumeSession"), "--workflow-id", "demo"],
+    *[session_tail(verb) for verb in ("cancel", "resume", "continue")],
+]
+USAGE_REJECTED += [(tail, CONTROL_USAGE) for tail in SESSION_REJECTED]
 snapshot = tree(SCRATCH)
 for tail, usage in USAGE_REJECTED:
     proc = run(["workflow", "serve", *tail])  # held-open stdin: a token read would time out
@@ -1391,6 +1652,12 @@ for tail, usage in USAGE_REJECTED:
     check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
           f"{label}: rejection touched a store, the scratch tree or launched")
     check(CANARY.encode() not in proc.stdout + proc.stderr, f"{label}: echoed a secret")
+# The web host owns `noko serve`. It never routes to the workflow control host.
+proc = run(["serve", "--control", "--help"])  # held-open stdin
+check(proc.returncode == 2 and proc.stdout == b"", f"serve --control: web host refusal, got {proc.returncode}")
+check(proc.stderr != CONTROL_USAGE and CONTROL_HELP not in proc.stderr, "serve --control: routed to the workflow host")
+check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
+      "serve --control: refusal touched a store, the scratch tree or launched")
 # Direct continue: the question options vary in order but occur once each.
 DIRECT_BASE = ["--store", STORE, "--run-id", "7"]
 DIRECT_OPTS = ["--question-id", QUESTION, "--if-revision", "3", "--answer", "true"]
@@ -1432,6 +1699,14 @@ VALID_TAILS = [
     ["workflow", "serve", "--control", "7", "--store", STORE, "--once", "--allow", "resume", "--if-revision", "3", *GRANT_TAIL],
     ["workflow", "serve", "--control", "7", "--store", STORE, "--once", "--allow", "continue", "--if-revision", "3",
      "--question-id", QUESTION, *GRANT_TAIL],
+    *[["workflow", "serve", *tail] for tail in (
+        session_tail("stopSession"),
+        session_tail("resumeSession"),
+        [*session_tail("resumeSession"), *GRANT_TAIL],
+        session_tail("continueSession"),
+        [*session_tail("continueSession"), *GRANT_TAIL],
+        [*session_tail("continueSession"), "--question-id", QUESTION, *GRANT_TAIL],
+    )],
     ["workflow", "continue", *DIRECT_BASE, "--answer", "false", "--if-revision", "3", "--question-id", QUESTION, *GRANT_TAIL],
     ["workflow", "continue", *DIRECT_BASE, *DIRECT_OPTS, *GRANT_TAIL],
 ]
@@ -1605,6 +1880,277 @@ child = run_eof(["worker", "__child"])
 check(child.returncode == 2 and child.stdout == b"", f"bare worker child: exit {child.returncode}")
 check(tree(SCRATCH) == snapshot and not os.path.exists(SENTINEL), "bare worker child changed the scratch tree or launched")
 check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "worker checks wrote HOME or the working directory")
+
+
+# --------------------------------------------------------------------------
+# 12. Storage discovery: the index and `noko storage` help agree on every argv, and
+#    refusals dispatch nothing. No valid operation runs here: the verbs need two
+#    inherited descriptors and a sibling worker, which belong to the storage checks.
+
+USAGE_LINE = b"noko: error: invalid storage arguments, see noko storage --help\n"
+ST_ROOT_HELP = ("Usage: noko storage <command> [options]\n"
+                "One local object operation per process on a private directory, through Soko.\n"
+                "Live S3 is not reachable. The caller must hand over two open descriptors.\n"
+                "Commands\n"
+                + "".join(f"  {v:<9}{ST_SYNTAX[v]}\n" for v in STORAGE_VERBS)
+                + "Use --help after a command for its notes.\n").encode()
+ST_COMMON_TAIL = (b"Exit 0 is success, 1 is any failure and 2 is a usage error. Failures print one stable slug.\n")
+snapshot = tree(SCRATCH)
+sroot = run(["storage", "--help"])
+check(sroot.returncode == 0 and sroot.stderr == b"" and sroot.stdout == ST_ROOT_HELP, "storage --help bytes")
+check(run(["storage", "-h"]).stdout == sroot.stdout, "storage -h equals --help")
+check(sroot.stdout != EXPECTED and b"noko.storage" not in sroot.stdout, "storage help is not the root index")
+for verb in STORAGE_VERBS:
+    # The index syntax of each verb is the exact first line of that verb's own help.
+    row = next(r for r in ROWS if r[1] == f"noko.storage.{verb}")
+    vhelp = run(["storage", verb, "--help"])
+    check(vhelp.returncode == 0 and vhelp.stderr == b"", f"storage {verb} --help: exit {vhelp.returncode}")
+    check(vhelp.stdout.startswith(f"Usage: {row[3]}\n".encode()), f"storage {verb} help does not start with the index syntax")
+    check(vhelp.stdout.endswith(ST_COMMON_TAIL), f"storage {verb} help lacks the exit-code note")
+    check(run(["storage", verb, "-h"]).stdout == vhelp.stdout, f"storage {verb} -h equals --help")
+    check(vhelp.stdout != sroot.stdout, f"storage {verb} help is the root help")
+    check(row[3].encode() in sroot.stdout, f"index syntax of {verb} absent from storage --help")
+    # Every example of the index parses under the same flags: option names only come from the syntax.
+    syntax_flags = set(re.findall(r"--[a-z-]+", row[3]))
+    for example in row[4]:
+        check(set(re.findall(r"--[a-z-]+", example)) <= syntax_flags, f"{verb} example uses a flag its syntax lacks")
+        check(example.startswith(f"noko storage {verb} --dir-fd "), f"{verb} example does not start with the verb and descriptors")
+OVERRIDES = [["--endpoint", "http://127.0.0.1:1"], ["--access-key", "k"], ["--secret-key", "k"], ["--credential-fd", "5"],
+             ["--region", "r"], ["--proxy", "http://127.0.0.1:1"], ["--s3", "1"], ["--url", "x"], ["--store", "x"]]
+ST_COMMON = ["--dir-fd", "3", "--grant-fd", "4", "--attempt", "1", "--owner", "7", "--generation", "1", "--bucket", "demo"]
+ST_REFUSED = [
+    ["storage"], ["storage", "bogus"], ["storage", "PUT"], ["storage", "put "], ["storage", "s3"],
+    ["storage", "--help", "extra"], ["storage", "-h", "-h"], ["storage", "put", "--help", "x"], ["storage", "get", "-h", "--key", "k"],
+    ["storage", "put"], ["storage", "get", *ST_COMMON], ["storage", "put", *ST_COMMON[:-2], "--key", "a/x"],
+    ["storage", "get", *ST_COMMON, "--key", "a/x", "--key", "a/y"],
+    ["storage", "get", *ST_COMMON, "--key", "a/x", "--limit", "5"],
+    ["storage", "get", *ST_COMMON, "--key", "a/x", "--prefix", "a/"],
+    ["storage", "head", *ST_COMMON, "--key", "a/x", "--cursor", "c"],
+    ["storage", "delete", *ST_COMMON, "--key"],
+    ["storage", "list", *ST_COMMON, "--key", "a/x"], ["storage", "list", *ST_COMMON],
+    ["storage", "list", *ST_COMMON, "--prefix", "a/", "--limit", "0"],
+    ["storage", "list", *ST_COMMON, "--prefix", "a/", "--limit", "101"],
+    ["storage", "list", *ST_COMMON, "--prefix", "a/", "--limit", "010"],
+    ["storage", "list", *ST_COMMON, "--prefix", "a/", "--limit", "-1"],
+    ["storage", "get", "--dir-fd", "2", *ST_COMMON[2:], "--key", "a/x"],
+    ["storage", "get", "--dir-fd", "256", *ST_COMMON[2:], "--key", "a/x"],
+    ["storage", "get", "--dir-fd", "03", *ST_COMMON[2:], "--key", "a/x"],
+    ["storage", "get", "--dir-fd", "3", "--grant-fd", "3", *ST_COMMON[4:], "--key", "a/x"],
+    ["storage", "get", *ST_COMMON[:-1], "", "--key", "a/x"],
+    ["storage", "get", *ST_COMMON, "--key", ""],
+    ["storage", "get", *ST_COMMON, "--key", "a b"],
+    ["storage", "get", *ST_COMMON, "--key", "a/é"],
+    ["storage", "get", *ST_COMMON, "--key", "k" * 1025],
+    ["storage", "get", *ST_COMMON, "--attempt", "2", "--key", "a/x"],
+    ["storage", "get", *ST_COMMON[:2], "--grant-fd", "4", "--attempt", "-1", *ST_COMMON[6:], "--key", "a/x"],
+]
+for verb in ("get", "put", "head", "delete"):
+    for flag in OVERRIDES:
+        ST_REFUSED.append(["storage", verb, *ST_COMMON, "--key", "a/x", *flag])
+for flag in OVERRIDES:
+    ST_REFUSED.append(["storage", "list", *ST_COMMON, "--prefix", "a/", *flag])
+for args in ST_REFUSED:
+    check(args[0] == "storage", f"{args[:2]}: refusal list holds only the exact command")
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"" and proc.stderr == USAGE_LINE, f"{args[:4]}: storage refusal exit {proc.returncode}")
+    check(tree(SCRATCH) == snapshot, f"{args[:4]}: storage refusal changed the scratch tree")
+    check(not os.path.exists(SENTINEL), f"{args[:4]}: storage refusal launched a program")
+    check(proc.stdout != EXPECTED and proc.stdout != sroot.stdout, f"{args[:4]}: refusal rendered help")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{args[:4]}: refusal echoed a secret")
+for args in (["Storage", "get"], [" storage", "get"]):
+    proc = run(args)
+    check(proc.returncode == 2 and proc.stdout == b"", f"{args}: near spelling exit {proc.returncode}")
+    check(b"invalid storage arguments" not in proc.stderr, f"{args}: near spelling reached the storage parser")
+check(tree(SCRATCH) == snapshot, "storage help or refusal changed the scratch tree")
+check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "storage help or refusal wrote HOME or the working directory")
+check(not os.path.exists(STORE), "storage help or refusal created a store")
+
+# --------------------------------------------------------------------------
+# 13. The HTTP route of noko ai run is listed in the index exactly once, with its five
+#     providers, and every flag of its index usage line is in the narrow help.
+
+HTTP_ROW = next(r for r in ROWS if r[1] == "noko.ai.run")
+HTTP_ALT = HTTP_ROW[3].split(" | ")[-1]
+check(len(HTTP_ROW[3].split(" | ")) == 3 and HTTP_ALT.startswith("noko ai run --authorize-launch --http PROVIDER "),
+      "ai run index syntax lists the claude, protocol and HTTP forms in that order")
+for flag in re.findall(r"--[a-z-]+", HTTP_ALT):
+    check(flag.encode() in narrow.stdout, f"index HTTP flag {flag} absent from noko ai run --help")
+check(b"cursor-api, openai, anthropic, gemini or openrouter" in narrow.stdout, "ai run --help lacks the five HTTP providers")
+check(EXPECTED.count(HTTP_ALT.encode()) == 1, "index must carry the HTTP usage once")
+for provider in ("cursor-api", "openai", "anthropic", "gemini", "openrouter"):
+    check(HTTP_ROW[6].count(provider) == 1, f"index auth line does not list provider {provider} once")
+check(b"(public sends stay blocked in this build)" in EXPECTED, "index must say public HTTP sends stay blocked")
+
+# --------------------------------------------------------------------------
+# 14. Event and hook help render the same blocks as the index. The events family
+#     lists reconcile before occurrence.
+
+snapshot = tree(SCRATCH)
+
+
+def row_of(ident):
+    return next(r for r in ROWS if r[1] == ident)
+
+
+EVENT_HELP_ORDER = ["init", "receive", "replay", "deliver", "ack", "reconcile", "occurrence"]
+EVENTS_HELP = ("Usage: noko events <command>\nAn offline local event ledger in one explicit private store.\n"
+               + "".join(block(row_of(f"noko.events.{leaf}")) for leaf in EVENT_HELP_ORDER)).encode()
+HOOK_BLOCK = block(row_of("noko.hook.intake")).encode()
+HOOK_HELP = (b"Usage: noko hook intake --once [options]\nOne verified local hook request on 127.0.0.1, then exit.\n"
+             + HOOK_BLOCK)
+HELP_CASES = []
+for alias in ("--help", "-h"):
+    HELP_CASES.append((["events", alias], EVENTS_HELP))
+    HELP_CASES.append((["hook", alias], HOOK_HELP))
+    HELP_CASES.append((["hook", "intake", alias], HOOK_BLOCK))
+    for leaf in EVENT_HELP_ORDER[:-1]:
+        HELP_CASES.append((["events", leaf, alias], block(row_of(f"noko.events.{leaf}")).encode()))
+for args, want in HELP_CASES:
+    proc = run(args)  # stdin stays open and unwritten
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == want,
+          f"{args}: exact help, " + first_difference(proc.stdout, want))
+
+#     `hook` has two owners. Only `intake` and a lone help alias reach local intake.
+#     Every other tail keeps the agent hook receipt diagnostics and previews.
+
+HOOK_MISSING = b"hook error: expected hook vendor claude, codex, cursor or gemini\n"
+HOOK_UNKNOWN = b"hook error: unknown hook vendor\n"
+HOOK_INVALID = b"hook error: invalid hook arguments\n"
+HOOK_USAGE = b"noko: error: usage\n" + HOOK_BLOCK
+HOOK_REFUSED = [(tail, HOOK_MISSING) for tail in ([], ["--dry-run"], ["-x"], ["--help", "extra"], ["-h", "intake"])]
+HOOK_REFUSED += [(tail, HOOK_UNKNOWN) for tail in (["bogus"], ["Intake"], ["intake-x"], ["help"], [""])]
+HOOK_REFUSED += [(tail, HOOK_INVALID) for tail in (["codex", "--other"], ["codex", "--dry-run", "intake"])]
+HOOK_REFUSED += [(tail, HOOK_USAGE) for tail in (["intake"], ["intake", "--once"], ["intake", "bogus"],
+                                                 ["intake", "--help", "extra"])]
+for tail, want in HOOK_REFUSED:
+    proc = run(["hook", *tail])
+    check(proc.returncode == 2 and proc.stdout == b"" and proc.stderr == want,
+          f"hook {tail}: exit {proc.returncode}, " + first_difference(proc.stderr, want))
+# Without workflow context a preview is skipped and records nothing.
+for vendor in ("claude", "codex", "cursor", "gemini"):
+    proc = run(["hook", vendor, "--dry-run"])
+    want = f'{{"command":"{vendor}","records":[],"scope":"hook","status":"skipped","target":"dry-run"}}\n'.encode()
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == want,
+          f"hook {vendor} preview: exit {proc.returncode}, " + first_difference(proc.stdout, want))
+check(tree(SCRATCH) == snapshot and not os.path.exists(SENTINEL), "hook routing had an effect")
+
+# --------------------------------------------------------------------------
+# 15. Routine registry and its GraphQL host: exact offline help.
+
+ROUTINE_HELP = b"""usage: noko routine create --routine-store ROOT --name NAME --task TEXT --workflow ID --catalog-token SNAPSHOT --request-id R (--every Nm | --schedule "*/N * * * *") [--criteria TEXT] [--policy P] [--queue-cap N] [--concurrency-cap N]
+       noko routine inspect ID --routine-store ROOT [--active A --queued Q]
+       noko routine list --routine-store ROOT [--status active|disabled|completed] [--workflow ID] [--limit N]
+       noko routine disable ID --routine-store ROOT --request-id R --expected-revision N
+       noko routine set-status ID active|disabled --routine-store ROOT --request-id R --expected-revision N
+       noko routine set-overlap-policy ID --routine-store ROOT --request-id R --expected-revision N (--policy P [--queue-cap N | --concurrency-cap N] | --clear)
+       noko routine complete ID --routine-store ROOT --request-id R --expected-revision N [--note TEXT]
+       noko routine delete ID --routine-store ROOT --request-id R --expected-revision N
+       noko routine serve --routine-store ROOT --once --read
+       noko routine serve --routine-store ROOT --once --mutate ACTION GRANTS
+A local registry only. Active means eligible for simulation. No schedule or
+service is registered and no workflow is launched. ROOT is an absolute private
+(0700) directory. R is 32 lowercase hex and repeats an exact retry. N is a
+divisor of 60. P is skip, cancelRunning, queue or concurrent. SNAPSHOT is the
+AUTHORITY/ID/N token of the live catalog definition of ID. Completion is
+terminal. See noko routine serve --help for the loopback form.
+"""
+ROUTINE_SERVE_HELP = b"""usage: noko routine serve --routine-store ROOT --once --read [--target ID]
+       noko routine serve --routine-store ROOT --once --mutate create --workflow ID --catalog-token SNAPSHOT --request-id R
+       noko routine serve --routine-store ROOT --once --mutate disable|set-status|set-overlap-policy|complete|delete --target ID --request-id R --expected-revision N
+Serve exactly one request on 127.0.0.1 over GraphQL. stdin carries either 64
+lowercase hex characters and one LF (the local owner, Operate scope) or the
+launcher record "noko-routine-credential-v1", the 64 hex token, the owner ID
+and read, operate or admin, one per line, then EOF. The request sends the token
+as "Authorization: Bearer <secret>". stdout receives the URL. The server stops
+after 60 seconds (hard alarm at 61) and the response is at most 64 KiB.
+Query:    routine(routineId, active, queued)  routines(filter)
+Mutation: createRoutine setRoutineStatus setRoutineOverlapPolicy
+          completeRoutine deleteRoutine (each takes input)
+--read mounts only the two queries. --mutate mounts only the one mutation.
+"""
+for args, want in ((["routine", "--help"], ROUTINE_HELP), (["routine", "serve", "--help"], ROUTINE_SERVE_HELP)):
+    proc = run(args)
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == want,
+          f"{args}: exact help, " + first_difference(proc.stdout, want))
+for row in [r for r in ROWS if r[0] == ROUTINE_GROUP]:
+    verb = row[1].rsplit(".", 1)[1]
+    check(f"noko routine {verb} ".encode() in ROUTINE_HELP, f"routine help lacks {verb}")
+check(tree(SCRATCH) == snapshot and not os.path.exists(SENTINEL), "event, hook or routine help had an effect")
+
+# --------------------------------------------------------------------------
+# 16. Search index: the offline route the four rows name prints exact help, and
+#     usage refusals happen before any index or store path is opened or created.
+
+INDEX_USAGE = (b"usage: noko search-index (rebuild|sync|status) --index DIR [--board DIR --board-topic SLUG] "
+               b"[--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--output text|json]\n"
+               b"       noko search-index query --index DIR [the noko search options] [--] QUERY...\n")
+INDEX_HELP = (b"noko search-index: explicit local persistent index of the committed Noko stores you name\n\n"
+              + INDEX_USAGE +
+              b"\nPlain noko search never reads or writes an index. rebuild writes a new generation from the complete committed stores.\n"
+              b"sync applies the exact difference to the published generation and refuses a regression, a changed image or another binding.\n"
+              b"status reports the generation, the applied and current versions and freshness, never document data. query ranks like noko search\n"
+              b"but needs a fresh matching generation, never syncs and never falls back to disposable search. --index names a private (0700)\n"
+              b"directory that is never one of the store directories. Writes happen only for rebuild and sync, inside that directory.\n"
+              b"Exit 0 success, 1 operational failure with no partial output, 2 usage.\n"
+              b"Example: noko search-index rebuild --index ./index --board ./board --board-topic ops\n")
+ABSENT_INDEX = os.path.join(SCRATCH, "absent search index")
+ABSENT_BOARD = os.path.join(SCRATCH, "absent search board")
+snapshot = tree(SCRATCH)
+for alias in ("--help", "-h"):
+    proc = run(["search-index", alias])
+    check(proc.returncode == 0 and proc.stderr == b"" and proc.stdout == INDEX_HELP, f"search-index {alias}: exact help")
+for row in [r for r in ROWS if r[0] == SEARCH_INDEX_GROUP]:
+    check(row[7] == INDEX_OFFLINE, f"{row[1]}: offline help route")
+BOUND = ["--index", ABSENT_INDEX, "--board", ABSENT_BOARD, "--board-topic", "ops"]
+INDEX_REFUSED = [
+    [], ["bogus", *BOUND], ["REBUILD", *BOUND], ["--help", CANARY], ["-h", "-h"],
+    ["rebuild"], ["sync", "--board", ABSENT_BOARD, "--board-topic", "ops"], ["status", "--index", ABSENT_INDEX],
+    ["query", "--board", ABSENT_BOARD, "--board-topic", "ops", CANARY], ["query", *BOUND],
+    ["rebuild", *BOUND, CANARY], ["sync", *BOUND, "--limit", "5"], ["status", *BOUND, "--mode", "word"],
+    ["rebuild", *BOUND, "--index", ABSENT_INDEX], ["rebuild", *BOUND, "--help"],
+    ["query", *BOUND, "--limit", "0", CANARY], ["query", *BOUND, "--limit", "51", CANARY],
+    ["query", *BOUND, "x" * 4097],
+]
+for args in INDEX_REFUSED:
+    proc = run(["search-index", *args])
+    label = f"search-index {args[:1]} with {len(args)} words"
+    check(proc.returncode == 2 and proc.stdout == b""
+          and proc.stderr == b"noko search-index: error: invalid usage\n" + INDEX_USAGE,
+          f"{label}: expected usage exit 2, got {proc.returncode} {proc.stderr[:80]!r}")
+    check(CANARY.encode() not in proc.stderr, f"{label}: echoed a secret")
+    check(tree(SCRATCH) == snapshot, f"{label}: refusal changed the scratch tree")
+check(not os.path.exists(ABSENT_INDEX) and not os.path.exists(ABSENT_BOARD), "search-index parsing created a path")
+check(not os.path.exists(SENTINEL), "search-index parsing launched a program")
+check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "added help checks wrote HOME or the working directory")
+
+# --------------------------------------------------------------------------
+# 17. Deliverables and hierarchy actions: registry help is offline and exact, and
+#     incomplete or out-of-bound forms are refused without creating the store.
+snapshot = tree(SCRATCH)
+LATER_ROWS = ROWS[139:148]
+check(len(LATER_ROWS) == 9, "nine later rows")
+for row in LATER_ROWS:
+    action = row[1].removeprefix("noko.work.")
+    proc = run(["work", action, "--help"])
+    check(proc.returncode == 0 and proc.stderr == b"", f"{row[1]} help: exit {proc.returncode}")
+    check((block(row) + "    limit:   ").encode() in proc.stdout, f"{row[1]} help differs from the registry row")
+    check(CANARY.encode() not in proc.stdout, f"{row[1]} help echoed a secret")
+    proc = run(["work", action, "--store", STORE, "--topic", "topic:demo"])
+    check(proc.returncode == 2, f"{row[1]} without operands: exit {proc.returncode}")
+group_help = run(["work", "--help"])
+check(group_help.returncode == 0 and group_help.stderr == b"", "work --help")
+for row in LATER_ROWS:
+    check(f"  {row[1]}  {row[2]}\n    syntax:  {row[3]}\n".encode() in group_help.stdout, f"work --help lacks {row[1]}")
+for args in (["tree", "--store", STORE, "--topic", "topic:demo", "2", "4096"],
+             ["tree", "--store", STORE, "--topic", "topic:demo", "2", CANARY]):
+    proc = run(["work", *args])
+    check(proc.returncode == 2, f"work {args[0]} depth refusal: exit {proc.returncode}")
+    check(CANARY.encode() not in proc.stdout + proc.stderr, "tree refusal echoed a secret")
+for action in ("unlink", "depend", "undepend", "unblock"):
+    proc = run(["work", action, "--store", STORE, "--topic", "topic:demo", "3", "2"])
+    check(proc.returncode in (1, 2), f"work {action} without a grant: exit {proc.returncode}")
+check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
+      "work help or refusals changed the scratch tree or launched")
 
 if FAILS:
     print(f"{len(FAILS)} discovery check(s) failed", file=sys.stderr)

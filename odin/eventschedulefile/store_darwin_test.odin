@@ -1,0 +1,339 @@
+#+build darwin
+package eventschedulefile
+
+// Native tests of the production adapter over private directories created
+// below EVENTSCHEDULEFILE_TEST_ROOT. Faults and intervening edits enter through
+// the private hooks, so production builds carry no switch.
+
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+TEST_ROOT :: #config(EVENTSCHEDULEFILE_TEST_ROOT, "")
+
+@(private = "file")
+NOW :: i64(1772366400) // 2026-03-01T12:00:00Z
+
+@(private = "file")
+DOC :: `{ "zeta":123456789012345678901234567890,
+ "sources": [ {"kind":"webhook","id":"w"}, {"schedule":"0 * * * * *","kind":"cron", "id":"a","overlapPolicy":"queue"},
+  {"kind":"cron","id":"b","schedule":"0 0 * * * *","paused" : false}, {"kind":"file-change","id":"f","path":"/x","paused":true} ],
+ "rules":[{"id":"r","source":"a","workflow":"w","input_template":{"n":1.5e400,"t":"{{event.id}}"},"extra":[null]}], "more":{"k":"é\u00e9"} }
+`
+
+@(private = "file")
+counter: int
+
+// A fresh private directory holding one private events.json.
+@(private = "file")
+fixture :: proc(t: ^testing.T, content: string) -> string {
+	testing.expect(t, TEST_ROOT != "", "EVENTSCHEDULEFILE_TEST_ROOT is required")
+	counter += 1
+	dir := fmt.tprintf("%s/case-%d-%d", TEST_ROOT, posix.getpid(), counter)
+	testing.expect(t, posix.mkdir(strings.clone_to_cstring(dir, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	write_config(t, dir, content)
+	return dir
+}
+
+@(private = "file")
+config_path :: proc(dir: string) -> cstring {
+	return strings.clone_to_cstring(fmt.tprintf("%s/events.json", dir), context.temp_allocator)
+}
+
+@(private = "file")
+write_config :: proc(t: ^testing.T, dir, content: string) {
+	fd := posix.open(config_path(dir), {.WRONLY, .CREAT, .TRUNC}, {.IRUSR, .IWUSR})
+	testing.expect(t, fd >= 0)
+	defer posix.close(fd)
+	testing.expect(t, write_exact(i32(fd), transmute([]u8)content))
+}
+
+@(private = "file")
+contents :: proc(t: ^testing.T, dir: string) -> string {
+	fd := posix.open(config_path(dir), {})
+	testing.expect(t, fd >= 0)
+	defer posix.close(fd)
+	buf := make([]u8, 8192, context.temp_allocator)
+	n := esf_read(i32(fd), raw_data(buf), len(buf))
+	testing.expect(t, n >= 0)
+	return string(buf[:max(n, 0)])
+}
+
+// Entries other than events.json, so a leftover temporary file is visible.
+@(private = "file")
+extra_entries :: proc(dir: string) -> int {
+	handle := posix.opendir(strings.clone_to_cstring(dir, context.temp_allocator))
+	if handle == nil {
+		return -1
+	}
+	defer posix.closedir(handle)
+	n := 0
+	for {
+		item := posix.readdir(handle)
+		if item == nil {
+			return n
+		}
+		name := string(cstring(rawptr(&item.d_name[0])))
+		if name != "." && name != ".." && name != "events.json" {
+			n += 1
+		}
+	}
+}
+
+@(private = "file")
+paused_b :: proc() -> string {
+	out, _ := strings.replace(DOC, `"paused" : false`, `"paused" : true`, 1, context.temp_allocator)
+	return out
+}
+
+@(test)
+test_list_inspect_and_order :: proc(t: ^testing.T) {
+	dir := fixture(t, DOC)
+	all, status := read(dir, "", false, NOW)
+	defer result_destroy(&all)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, len(all.rows), 2)
+	if len(all.rows) == 2 {
+		testing.expect_value(t, all.rows[0].id, "a")
+		testing.expect_value(t, all.rows[1].id, "b")
+		testing.expect_value(t, all.rows[0].next, NOW + 60)
+		testing.expect_value(t, all.rows[1].next, NOW + 3600)
+	}
+	for id in ([]string{"w", "f", "missing", "A"}) {
+		one, one_status := read(dir, id, true, NOW)
+		testing.expect_value(t, one_status, Status.Not_Found)
+		testing.expect_value(t, one.message, "schedule not found")
+		result_destroy(&one)
+	}
+	testing.expect_value(t, contents(t, dir), DOC)
+	testing.expect_value(t, extra_entries(dir), 0)
+}
+
+@(test)
+test_cancel_patches_one_token :: proc(t: ^testing.T) {
+	dir := fixture(t, DOC)
+	for _ in 0 ..< 2 {
+		r, status := cancel(dir, "b", NOW)
+		testing.expect_value(t, status, Status.Ok)
+		testing.expect(t, len(r.rows) == 1 && r.rows[0].paused && !r.rows[0].has_next)
+		result_destroy(&r)
+		testing.expect_value(t, contents(t, dir), paused_b())
+	}
+	inserted, inserted_status := cancel(dir, "a", NOW)
+	testing.expect_value(t, inserted_status, Status.Ok)
+	result_destroy(&inserted)
+	want, _ := strings.replace(paused_b(), `"overlapPolicy":"queue"`, `"overlapPolicy":"queue","paused":true`, 1, context.temp_allocator)
+	// Both inserted and replaced tokens survive an independent reopen.
+	testing.expect_value(t, contents(t, dir), want)
+	all, all_status := read(dir, "", false, NOW)
+	defer result_destroy(&all)
+	testing.expect_value(t, all_status, Status.Ok)
+	for row in all.rows {
+		testing.expect(t, row.paused && !row.has_next)
+	}
+	testing.expect_value(t, extra_entries(dir), 0)
+}
+
+@(test)
+test_invalid_documents_are_preserved :: proc(t: ^testing.T) {
+	cases := []struct {
+		doc:    string,
+		status: Status,
+	} {
+		{``, .Invalid},
+		{`[]`, .Invalid},
+		{`{"sources":[],"rules":[]} x`, .Invalid},
+		{`{"sources":[],"rules":[],"a":1,"\u0061":2}`, .Invalid},
+		{`{"sources":[{"kind":"cron","id":"a","schedule":"* * * * * *","overlap_policy":"skip","overlapPolicy":"skip"}],"rules":[]}`, .Invalid},
+		{`{"sources":[{"kind":"cron","id":"a","schedule":"* * * * * *","extra":1}],"rules":[]}`, .Invalid},
+		{`{"sources":[{"kind":"cron","id":"a","schedule":"* * * * * *","paused":"no"}],"rules":[]}`, .Invalid},
+		{`{"sources":[{"kind":"cron","id":"a","schedule":"* * * * * *","overlapPolicy":null}],"rules":[]}`, .Invalid},
+		{`{"sources":[{"kind":"nope","id":"a"}],"rules":[]}`, .Invalid},
+		{`{"sources":[],"rules":[],"read_only":null}`, .Invalid},
+		{`{"sources":[],"rules":[],"x":01}`, .Invalid},
+		{`{"sources":[],"rules":[],"x":"\ud800"}`, .Invalid},
+		{`{"sources":[{"kind":"cron","id":"a","schedule":"bad"}],"rules":[]}`, .Rejected},
+		{`{"sources":[{"kind":"cron","id":"a","schedule":"* * * * * *"},{"kind":"webhook","id":"a"}],"rules":[]}`, .Rejected},
+		{`{"sources":[{"kind":"chat-sdk","id":"a"}],"rules":[]}`, .Rejected},
+		{`{"sources":[],"rules":[{"id":"r","source":"a","workflow":"w","input_template":["{{bad}}"]}]}`, .Rejected},
+	}
+	for each in cases {
+		dir := fixture(t, each.doc)
+		listed, status := read(dir, "", false, NOW)
+		testing.expect_value(t, status, each.status)
+		testing.expect_value(t, len(listed.rows), 0)
+		result_destroy(&listed)
+		cancelled, cancel_status := cancel(dir, "a", NOW)
+		testing.expect_value(t, cancel_status, each.status)
+		result_destroy(&cancelled)
+		testing.expect_value(t, contents(t, dir), each.doc)
+		testing.expect_value(t, extra_entries(dir), 0)
+	}
+}
+
+@(test)
+test_private_paths_only :: proc(t: ^testing.T) {
+	dir := fixture(t, DOC)
+	for bad in ([]string{"", "relative", fmt.tprintf("%s/", dir), fmt.tprintf("%s/.", dir), fmt.tprintf("%s/../x", dir), fmt.tprintf("%s/none", dir)}) {
+		r, status := read(bad, "", false, NOW)
+		testing.expect_value(t, status, Status.Unreadable)
+		result_destroy(&r)
+	}
+	refused :: proc(t: ^testing.T, dir: string, loc := #caller_location) {
+		denied, code := cancel(dir, "b", NOW)
+		testing.expect_value(t, code, Status.Unreadable, loc = loc)
+		result_destroy(&denied)
+	}
+	// Only entries created by this fixture are changed and restored.
+	name := config_path(dir)
+	cdir := strings.clone_to_cstring(dir, context.temp_allocator)
+	testing.expect(t, posix.chmod(name, {.IRUSR, .IWUSR, .IRGRP}) == .OK)
+	refused(t, dir)
+	testing.expect(t, posix.chmod(name, {.IRUSR, .IWUSR}) == .OK)
+	testing.expect(t, posix.chmod(cdir, {.IRUSR, .IWUSR, .IXUSR, .IXOTH}) == .OK)
+	refused(t, dir)
+	testing.expect(t, posix.chmod(cdir, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	second := strings.clone_to_cstring(fmt.tprintf("%s/second", dir), context.temp_allocator)
+	testing.expect(t, posix.link(name, second) == .OK)
+	refused(t, dir)
+	testing.expect(t, posix.unlink(second) == .OK)
+	testing.expect(t, posix.rename(name, second) == 0)
+	refused(t, dir)
+	testing.expect(t, posix.symlink("second", name) == .OK)
+	refused(t, dir)
+	testing.expect(t, posix.unlink(name) == .OK)
+	testing.expect(t, posix.rename(second, name) == 0)
+	alias := strings.clone_to_cstring(fmt.tprintf("%s.link", dir), context.temp_allocator)
+	testing.expect(t, posix.symlink(cdir, alias) == .OK)
+	refused(t, string(alias))
+	testing.expect(t, posix.unlink(alias) == .OK)
+	testing.expect_value(t, contents(t, dir), DOC)
+	restored, restored_status := cancel(dir, "b", NOW)
+	testing.expect_value(t, restored_status, Status.Ok)
+	result_destroy(&restored)
+}
+
+@(test)
+test_faults_before_and_after_commit :: proc(t: ^testing.T) {
+	for step in ([]Step{.Temp_Create, .Short_Write, .File_Sync, .Close, .Rename}) {
+		dir := fixture(t, DOC)
+		r, status := cancel_with(dir, "b", NOW, {faults = {step}}, context.allocator)
+		testing.expect_value(t, status, Status.Write_Failed)
+		result_destroy(&r)
+		testing.expect_value(t, contents(t, dir), DOC)
+		testing.expect_value(t, extra_entries(dir), 0)
+		again, again_status := cancel(dir, "b", NOW)
+		testing.expect_value(t, again_status, Status.Ok)
+		result_destroy(&again)
+		testing.expect_value(t, contents(t, dir), paused_b())
+	}
+	synced := fixture(t, DOC)
+	for _ in 0 ..< 2 {
+		// The first pass fails after the rename, the second on the retry path.
+		unknown, unknown_status := cancel_with(synced, "b", NOW, {faults = {.Dir_Sync}}, context.allocator)
+		testing.expect_value(t, unknown_status, Status.Durability_Unknown)
+		result_destroy(&unknown)
+		testing.expect_value(t, contents(t, synced), paused_b())
+		testing.expect_value(t, extra_entries(synced), 0)
+	}
+	confirmed, confirmed_status := cancel(synced, "b", NOW)
+	testing.expect_value(t, confirmed_status, Status.Ok)
+	result_destroy(&confirmed)
+}
+
+@(private = "file")
+Swap :: struct {
+	t:    ^testing.T,
+	dir:  string,
+	text: string,
+}
+
+@(test)
+test_stale_snapshot_keeps_newer_file :: proc(t: ^testing.T) {
+	newer, _ := strings.replace(DOC, `"zeta":1`, `"zeta":2`, 1, context.temp_allocator)
+	dir := fixture(t, DOC)
+	swap := Swap{t = t, dir = dir, text = newer}
+	hooks := Hooks {
+		data = &swap,
+		before_rename = proc(data: rawptr) {
+			s := (^Swap)(data)
+			write_config(s.t, s.dir, s.text)
+		},
+	}
+	r, status := cancel_with(dir, "b", NOW, hooks, context.allocator)
+	defer result_destroy(&r)
+	testing.expect_value(t, status, Status.Stale)
+	testing.expect_value(t, contents(t, dir), newer)
+	testing.expect_value(t, extra_entries(dir), 0)
+}
+
+@(test)
+test_lock_contention_and_release :: proc(t: ^testing.T) {
+	dir := fixture(t, DOC)
+	holder, _, ok := open_root(dir)
+	testing.expect(t, ok)
+	testing.expect_value(t, lock_root(holder), Status.Ok)
+	blocked, status := cancel(dir, "b", NOW)
+	testing.expect_value(t, status, Status.Busy)
+	result_destroy(&blocked)
+	testing.expect_value(t, contents(t, dir), DOC)
+	// Readers do not take the writer lock.
+	listed, list_status := read(dir, "", false, NOW)
+	testing.expect_value(t, list_status, Status.Ok)
+	result_destroy(&listed)
+	esf_close(holder)
+	r, after := cancel(dir, "b", NOW)
+	testing.expect_value(t, after, Status.Ok)
+	result_destroy(&r)
+}
+
+@(private = "file")
+Failing :: struct {
+	backing:  mem.Allocator,
+	left:     int,
+	live:     int,
+}
+
+@(private = "file")
+failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Failing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if size > 0 {
+			if f.left == 0 {
+				return nil, .Out_Of_Memory
+			}
+			f.left -= 1
+			f.live += 1
+		}
+	case .Free:
+		if old != nil {
+			f.live -= 1
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// Every allocation point fails once. Nothing leaks and nothing is written.
+@(test)
+test_allocation_failure :: proc(t: ^testing.T) {
+	dir := fixture(t, DOC)
+	finished := false
+	for limit in 0 ..< 64 {
+		f := Failing{backing = context.allocator, left = limit}
+		r, status := cancel_with(dir, "b", NOW, {}, mem.Allocator{failing_proc, &f})
+		result_destroy(&r)
+		testing.expect_value(t, f.live, 0)
+		if status == .Ok {
+			finished = true
+			break
+		}
+		testing.expect_value(t, status, Status.Out_Of_Memory)
+		testing.expect_value(t, contents(t, dir), DOC)
+		testing.expect_value(t, extra_entries(dir), 0)
+	}
+	testing.expect(t, finished)
+	testing.expect_value(t, contents(t, dir), paused_b())
+}

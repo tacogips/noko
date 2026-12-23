@@ -73,7 +73,7 @@ open_lock_file :: proc(dir: i32, name: string, device: u64) -> (fd: i32, reason:
 	if !ok || dir < 0 {
 		return -1, .Invalid
 	}
-	fd = i32(posix.openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd = i32(sys_openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		err := rh_errno()^
 		if err == ENOENT {
@@ -99,7 +99,7 @@ resync_named :: proc(dir: i32, name: string, device: u64) -> st.Reason {
 	if !ok || dir < 0 {
 		return .Invalid
 	}
-	fd := i32(posix.openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd := i32(sys_openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		if rh_errno()^ == ENOENT {
 			return .Missing
@@ -124,7 +124,7 @@ publish_history :: proc(dir: i32, device: u64, data: []u8) -> st.Reason {
 	if !sok || !dok || dir < 0 || len(data) == 0 || len(data) > HISTORY_MAX {
 		return .Invalid
 	}
-	fd := i32(posix.openat(posix.FD(dir), cname_of(&sbuf), {.CREAT, .TRUNC, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
+	fd := i32(sys_openat(posix.FD(dir), cname_of(&sbuf), {.CREAT, .TRUNC, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {
 		return .IO
 	}
@@ -678,6 +678,16 @@ model_operation :: proc(req: Request, a: mem.Allocator, out: ^Report, sink: Insp
 	info, pin, vreason := verify_binding(host_fd, device, binding_buf[:n])
 	if vreason != .None {
 		set_store_error(out, vreason, .Validate)
+		return
+	}
+	_, _, _, contract, dok := decode_binding_contract(binding_buf[:n])
+	if !dok {
+		set_store_error(out, .Corrupt, .Validate)
+		return
+	}
+	// The pause-uncertain contract never pairs with a model or profile binding.
+	if contract == .V2 {
+		set_store_error(out, .Corrupt, .Validate)
 		return
 	}
 	header, fp := info.header, info.fingerprint

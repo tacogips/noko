@@ -10,7 +10,7 @@ import "core:strings"
 WORK_HEADER :: "noko work: local work board actions (noko work --help | noko work ACTION --help)\n" +
 	"Every data action: noko work ACTION --store DIR --topic topic:SLUG [--json] ...\n" +
 	"DIR is an existing private directory (mode 0700, yours); nothing is created or repaired.\n" +
-	"Reads (list, lanes, show) need no grant. Each edit also needs\n" +
+	"Reads (list, lanes, show, tree, dependencies) need no grant. Each edit also needs\n" +
 	"  --profile local --target local --operation noko.work.ACTION --write --expected VERSION\n" +
 	"where VERSION is the store version from a read. Options precede positionals.\n" +
 	"The signed handover actions (assign deliver reject retry supersede accept reopen) also take\n" +
@@ -50,6 +50,14 @@ put_entry :: proc(b: ^Buffer, e: operator.Entry, full: bool) {
 	put_byte(b, '\n')
 }
 
+render_deliverable_entry :: proc(b: ^Buffer, op: wp.Deliverable_Op) -> bool {
+	id := strings.concatenate({wp.DELIVERABLE_PREFIX, wp.deliverable_name(op)}, context.temp_allocator)
+	e, ok := operator.lookup(id)
+	if !ok {return false}
+	put_entry(b, e, true)
+	return true
+}
+
 // Help for the whole group, or for one action. Returns false when the
 // registry lacks an entry, which is a defect caught by the tests.
 render_help :: proc(b: ^Buffer, any_help: bool, op: wp.Operation) -> bool {
@@ -63,6 +71,13 @@ render_help :: proc(b: ^Buffer, any_help: bool, op: wp.Operation) -> bool {
 	put(b, WORK_HEADER)
 	for each in wp.Operation {
 		id := strings.concatenate({wp.OP_PREFIX, wp.op_name(each)}, context.temp_allocator)
+		e, ok := operator.lookup(id)
+		if !ok {return false}
+		put_entry(b, e, false)
+	}
+	put(b, "\nlocal work deliverables (noko work deliverable-ACTION --help):\n")
+	for each in wp.Deliverable_Op {
+		id := strings.concatenate({wp.DELIVERABLE_PREFIX, wp.deliverable_name(each)}, context.temp_allocator)
 		e, ok := operator.lookup(id)
 		if !ok {return false}
 		put_entry(b, e, false)

@@ -9,9 +9,10 @@ package flowrun
 
 import "core:unicode/utf8"
 import "../adapter"
+import pm "../profilemodels"
 
-STANDALONE_CODEX_MODEL :: "gpt-6.3-astra" // reviewed durable tuple, medium effort
-STANDALONE_AGY_MODEL   :: "gemini-4-neon" // reviewed durable tuple, no effort
+STANDALONE_CODEX_MODEL :: pm.CODEX_PROFILE_MODEL // reviewed durable tuple, medium effort
+STANDALONE_AGY_MODEL   :: pm.AGY_PROFILE_MODEL // reviewed durable tuple, no effort
 MAX_NODE_ID_BYTES      :: 128
 
 // What the operator typed for one route. `complete` is true when every

@@ -375,7 +375,7 @@ snapshot :: proc(l: ^Ledger, serial: u32) -> (Snapshot, Status) {
 }
 
 summary :: proc(l: ^Ledger, filter: Filter) -> (Summary, Status) {
-	if !ledger_ready(l) || (filter != .All && filter != .Claude_Code && filter != .Codex) {
+	if !ledger_ready(l) || !filter_valid(filter) {
 		return {}, .Invalid_Argument
 	}
 	out: Summary

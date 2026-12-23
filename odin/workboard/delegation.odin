@@ -30,6 +30,85 @@ Route :: enum u8 {
 	Reject,
 	Supersede,
 	Reopen,
+	// Local Drone proposal resolution. It is never carried in a signed envelope
+	// and stays after Reopen so earlier ordinals and handover bounds hold.
+	Approve,
+}
+
+// A pending proposal older than this can no longer be resolved.
+PROPOSAL_EXPIRY_SECONDS :: i64(24 * 60 * 60)
+MAX_PROPOSAL_ID :: 128
+
+Proposal_Status :: enum u8 {
+	Pending,
+	Approved,
+	Rejected,
+	Expired,
+}
+
+Proposal_Decision :: enum u8 {
+	Approve,
+	Reject,
+}
+
+Proposal_Error :: enum u8 {
+	None,
+	Not_Found,
+	Already_Decided,
+	Expired,
+	Invalid_Proposal,
+	Busy,
+	Corrupt,
+	Unsafe_Store,
+	IO,
+	Out_Of_Memory,
+}
+
+Proposal_Record :: struct {
+	status:         Proposal_Status,
+	created_at:     i64,
+	decided_at:     i64,
+	has_decided_at: bool,
+}
+
+// What a resolution may do. Only an approval issues a token and a continuation.
+Proposal_Outcome :: struct {
+	err:                  Proposal_Error,
+	next_status:          Proposal_Status,
+	enqueue_continuation: bool,
+	issue_token:          bool,
+	decided_at:           i64,
+}
+
+// ASCII letters, digits and - _ . : only. A leading -- is an option spelling.
+proposal_id_valid :: proc(id: string) -> bool {
+	if len(id) < 1 || len(id) > MAX_PROPOSAL_ID {return false}
+	if len(id) >= 2 && id[0] == '-' && id[1] == '-' {return false}
+	for c in transmute([]u8)id {
+		switch c {
+		case 'a' ..= 'z', 'A' ..= 'Z', '0' ..= '9', '-', '_', '.', ':':
+		case:
+			return false
+		}
+	}
+	return true
+}
+
+// Total single resolution decision. The caller supplies the stored row and time.
+proposal_decide :: proc(found: bool, record: Proposal_Record, decision: Proposal_Decision, now_sec: i64) -> Proposal_Outcome {
+	if !found {return {err = .Not_Found}}
+	if record.status != .Pending {return {err = .Already_Decided, next_status = record.status}}
+	// Unsigned wrapping subtraction is the exact difference once now is later.
+	if now_sec >= record.created_at && u64(now_sec) - u64(record.created_at) >= u64(PROPOSAL_EXPIRY_SECONDS) {
+		return {err = .Expired, next_status = .Expired, decided_at = now_sec}
+	}
+	switch decision {
+	case .Approve:
+		return {next_status = .Approved, enqueue_continuation = true, issue_token = true, decided_at = now_sec}
+	case .Reject:
+		return {next_status = .Rejected, decided_at = now_sec}
+	}
+	return {err = .Invalid_Proposal}
 }
 
 Choice :: enum u8 {
@@ -102,6 +181,7 @@ route_action :: proc "contextless" (r: Route) -> Action {
 	case .Accept: return .Accept
 	case .Reject: return .Reject
 	case .Reopen: return .Reopen
+	case .Approve: return .None
 	}
 	return .None
 }

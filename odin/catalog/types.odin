@@ -16,12 +16,12 @@ Verified_Root :: struct {
 Open_Mode :: enum { Init, Existing }
 Request_ID :: [16]u8
 Digest :: [32]u8
-Caller :: struct { principal: string, read, source, author, delete: bool }
+Caller :: struct { principal: string, read, source, author, delete, activate, deactivate, consolidate: bool }
 Error :: enum {
  None, Invalid_Input, Invalid_Input_File, Unauthorized, Missing, Reserved,
  Conflict, In_Use, Invalid_Target, Invalid_Cursor, Stale_Cursor, Full,
  Busy, Corrupt, Damaged_Snapshot, Request_Conflict, Unknown, Write_Failed,
- Cancelled, Deadline, Unsupported, Out_Of_Memory,
+ Cancelled, Deadline, Unsupported, Out_Of_Memory, Inactive,
 }
 Limits :: struct {
  max_items, max_item_bytes, max_total_bytes, max_ids, max_history: int,
@@ -77,6 +77,8 @@ validate_change :: proc(change: Change) -> Error {
  limits := default_limits()
  switch change.intent {
  case .Import, .Update, .Restore, .Delete:
+ // Consolidation has its own entry and never passes through apply.
+ case .Consolidate: return .Invalid_Input
  case: return .Invalid_Input
  }
  if len(change.items) == 0 || len(change.items) > limits.max_items { return .Invalid_Input }

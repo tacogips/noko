@@ -11,6 +11,8 @@ import rc "../recovery"
 import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
+import sr "../sessionreport"
+import sv "../sessionview"
 
 PROGRESS_REQUEST_PREFIX :: "noko-progress-v1/runhost-1/request"
 PROGRESS_REF_PREFIX :: "noko-progress-v1/runhost-1/auth-ref"
@@ -179,11 +181,16 @@ mon_ride :: proc(
 	decision, charge: u32, engine_key: rs.Key,
 ) -> (adv: Adv, applied: bool) {
 	m := s.mon
-	want := m.next.revision
 	if !mon_arm(s, req, command.event.op, command.event.key, engine_key, decision, charge) {
 		report_error(s.out, "internal_validate")
 		return .Error, false
 	}
+	// A replacement entry is a confirmed stop for accounting.
+	if !mon_usage_pair(s, sample, decision == st.DECISION_REPLACE ? DECISION_STOP_CONFIRMED : decision) {
+		m.attach = {}
+		return .Error, false
+	}
+	want := m.next.revision
 	adv = advance(s, sample, command, lost)
 	m.attach = {}
 	applied = adv == .Committed && m.cur.revision == want
@@ -307,6 +314,11 @@ mon_sinks :: proc(s: ^Session, generation: u64, key: rs.Key) -> (fr.Start_Sink, 
 mon_drain :: proc(s: ^Session, now: u64) {
 	m := s.mon
 	live := &m.live
+	// Observations of this batch count only if the batch has no gap or loss.
+	batch: sv.Event_Time
+	classes: sr.Recent
+	classes_seq: u64
+	damaged := false
 	for _ in 0 ..< PROGRESS_BATCH {
 		e, ok := ring_pop(&m.ring)
 		if !ok {
@@ -317,6 +329,11 @@ mon_drain :: proc(s: ^Session, now: u64) {
 		}
 		ev := rp.Evidence{kind = e.kind, generation = e.generation, key = e.key, seq = e.seq, text_len = e.text_len}
 		_, a := rp.admit(live.bound, ev, 0)
+		if a == .Progress || a == .Liveness || a == .Ignored {
+			batch = sv.fold_event_time(batch, e.at)
+			sr.recent_push(&classes, mon_event_class(e.kind))
+			classes_seq = e.seq
+		}
 		switch a {
 		case .Progress:
 			live.bound.last_seq = ev.seq
@@ -329,12 +346,35 @@ mon_drain :: proc(s: ^Session, now: u64) {
 			live.bound.last_seq = ev.seq
 		case .Bad_Sequence:
 			live.closed = true
+			damaged = true
 		case .Stale_Generation, .Stale_Key, .Inactive:
 		}
 	}
 	if ring_lost(&m.ring) {
 		live.closed = true
+		damaged = true
 	}
+	if !damaged {
+		live.pending_at = sv.fold_event_time(live.pending_at, batch)
+		if classes.n > 0 {
+			sr.recent_fold(&live.pending_events, classes)
+			live.pending_seq = classes_seq
+		}
+	}
+}
+
+// The stored class of an admitted envelope. The sink never emits a heartbeat.
+// An admitted one still used a sequence, so it stays coarse.
+@(private)
+mon_event_class :: proc "contextless" (kind: rp.Kind) -> sr.Event_Class {
+	switch kind {
+	case .Output: return .Output
+	case .Snapshot: return .Snapshot
+	case .Warning: return .Warning
+	case .Usage: return .Usage
+	case .Heartbeat, .Other: return .Other
+	}
+	return .Other
 }
 
 @(private)
@@ -461,6 +501,9 @@ mon_poll :: proc(s: ^Session) -> bool {
 	}
 	if !live.start_committed {
 		if ring_started(&m.ring, live.token) {
+			when RUNHOST_DRIVER {
+				cut_point("cut_after_start", "-", live.env.key.attempt, s.head.revision)
+			}
 			return mon_start(s, sample, lost)
 		}
 		return true
@@ -503,9 +546,14 @@ mon_settle :: proc(s: ^Session, slot_idx: int) -> bool {
 	job := s.slots[slot_idx].job
 	env := s.slots[slot_idx].env
 	stopping := live.stopping
+	bound := mon_usage_bound(s, slot_idx, job, env)
 	fr.effect_pool_join(s.pool, job)
+	when RUNHOST_DRIVER {
+		cut_point("cut_before_settle", "-", env.key.attempt, s.head.revision)
+	}
 	mapped := rp.map_job(job.scalars)
 	verified := job.n >= 0 && job.n <= fr.MAX_TEXT_BYTES && fr.job_verified(job) && fr.text_valid(job.out[:job.n])
+	mon_usage_capture(s, job, env, mapped, verified, bound)
 	started := ring_started(&m.ring, live.token)
 	live.active = false
 	ok: bool
@@ -514,6 +562,7 @@ mon_settle :: proc(s: ^Session, slot_idx: int) -> bool {
 	} else {
 		ok = mon_complete(s, slot_idx, env, mapped, verified, started)
 	}
+	m.report = {}
 	s.slots[slot_idx].in_use = false
 	s.slots[slot_idx].job = nil
 	return ok
@@ -534,6 +583,11 @@ mon_complete :: proc(s: ^Session, slot_idx: int, env: Envelope, mapped: rp.Mappe
 			}
 		}
 	}
+	// The worker is joined. Its accepted final events are drained before the
+	// settlement record so that their receipt time can ride on it.
+	for _ in 0 ..< PROGRESS_RING / PROGRESS_BATCH {
+		mon_drain(s, live.live_ms)
+	}
 	sample, lost := current_sample(s)
 	outcome := mon_outcome(mapped, verified)
 	payload: []u8
@@ -541,6 +595,9 @@ mon_complete :: proc(s: ^Session, slot_idx: int, env: Envelope, mapped: rp.Mappe
 		payload = s.slots[slot_idx].job.out[:s.slots[slot_idx].job.n]
 	}
 	if live.start_committed && !lost && !stop_wins(s, sample, lost) {
+		if mon_usage_defect(s) {
+			return false
+		}
 		i := mon_attempt(&m.cur, key)
 		engine_outcome := mapped.outcome
 		if !verified && engine_outcome == .Success {
@@ -554,10 +611,19 @@ mon_complete :: proc(s: ^Session, slot_idx: int, env: Envelope, mapped: rp.Mappe
 			result, committed := mon_prepare(s, req, sample)
 			if committed && (result.status == .Applied) {
 				if mon_arm(s, req, .Complete, key, key, DECISION_COMPLETE, 0) {
+					if !mon_usage_pair(s, sample, DECISION_COMPLETE) {
+						m.attach = {}
+						return false
+					}
 					adv := deliver(s, env, outcome, payload)
 					m.attach = {}
 					return mon_adv_ok(s, adv)
 				}
+			}
+			if m.report.armed && result.reason == .Request_Capacity {
+				// Never publish an unmetered success for lack of receipt room.
+				report_error(s.out, "limit")
+				return false
 			}
 		}
 	}
@@ -573,15 +639,24 @@ mon_complete :: proc(s: ^Session, slot_idx: int, env: Envelope, mapped: rp.Mappe
 mon_stop_settle :: proc(s: ^Session, env: Envelope, mapped: rp.Mapped) -> bool {
 	m := s.mon
 	key := env.key
+	when RUNHOST_DRIVER {
+		cut_point("cut_before_confirm", "-", key.attempt, s.head.revision)
+	}
 	sample, lost := mon_fresh_sample(s, key)
 	if lost || stop_wins(s, sample, lost) {
 		return mon_adv_ok(s, advance(s, sample, {event = {op = .Poll}}, lost))
+	}
+	if mon_usage_defect(s) {
+		return false
 	}
 	teardown := rc.Teardown{key = key, exited = true, joined = true, retired = true, effects = mapped.effects}
 	req := rc.Request{id = m.cur.revision + 1, op = .Stop_Confirmed, key = key}
 	result, committed := mon_prepare(s, req, sample, teardown)
 	if !committed {
 		return mon_end(s, key, .Lost)
+	}
+	when RUNHOST_DRIVER {
+		cut_point("cut_confirm_prepared", "-", key.attempt, s.head.revision)
 	}
 	command := rs.Command{event = {op = .Progress, key = key}}
 	if result.status != .Applied || m.next.cause == .Uncertain {

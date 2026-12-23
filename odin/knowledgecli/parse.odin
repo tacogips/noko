@@ -12,7 +12,7 @@ WRITE :: Flags{.Actor, .Version, .Revision, .Confirm}
 @(private)
 allowed_flags :: proc(v: Verb) -> Flags {
 	switch v {
-	case .List: return COMMON + {.Output, .After, .Limit}
+	case .List: return COMMON + {.Output, .After, .Limit, .Category}
 	case .Find: return COMMON + {.Output, .Title}
 	case .Show, .Related: return COMMON + {.Output}
 	case .Export: return COMMON + {.Revision, .Raw_Stdout}
@@ -179,7 +179,7 @@ parse :: proc(argv: []string) -> (req: Request, why: Usage) {
 			cf, ok := parse_confirm(&cur)
 			if !ok {return {}, .Bad_Consent}
 			req.confirm = cf
-		case .Store, .Library, .Notebook, .Topic, .Output, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version:
+		case .Store, .Library, .Notebook, .Topic, .Output, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version, .Category, .Class, .Expected_Revision:
 			value, ok := take(&cur)
 			if !ok {return {}, .Bad_Value}
 			if r := parse_valued(&req, flag, value); r != .None {return {}, r}
@@ -211,7 +211,7 @@ usage_output :: proc(argv: []string) -> Output {
 			case "text": return .Text
 			case "json": return .Json
 			}
-		case .Store, .Library, .Notebook, .Topic, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version:
+		case .Store, .Library, .Notebook, .Topic, .After, .Limit, .Title, .Revision, .Digest, .Tag, .Media_Type, .File, .Peer_Revision, .Actor, .Version, .Category, .Class, .Expected_Revision:
 			_, _ = take(&cur)
 		}
 	}
@@ -270,6 +270,10 @@ parse_valued :: proc(req: ^Request, flag: Flag, value: string) -> Usage {
 		req.media_type = value
 	case .Actor:
 		ok = value == "user"
+	case .Category:
+		category: kn.Category
+		category, ok = kn.category_parse(value)
+		req.category = category
 	case .Tag:
 		if req.tag_count >= kn.MAX_TAGS {return .Oversized}
 		t: kn.Tag

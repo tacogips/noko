@@ -9,7 +9,10 @@ import fr "../flowrun"
 import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
+import sr "../sessionreport"
+import sv "../sessionview"
 import "base:intrinsics"
+import "core:time"
 
 // Bounds of the live monitor. The ring holds evidence between two coordinator
 // passes. A flood fills it and then closes admission instead of growing.
@@ -33,7 +36,11 @@ Ring_Entry :: struct {
 	key:        rs.Key,
 	seq:        u64,
 	text_len:   u64,
+	at:         sv.Event_Time, // local UTC receipt of the backend callback
 }
+
+// The producer clock. Tests inject their own.
+Event_Clock :: #type proc() -> sv.Event_Time
 
 // Single producer (the worker thread), single consumer (the coordinator).
 Evidence_Ring :: struct {
@@ -44,6 +51,7 @@ Evidence_Ring :: struct {
 	generation: u64, // bound at launch, read by the producer
 	key:        rs.Key,
 	seq:        u64, // producer only
+	clock:      Event_Clock, // set at reset, read by the producer
 }
 
 // The engine decision that rides on the next journal record. The image bytes
@@ -59,6 +67,17 @@ Attach :: struct {
 	image:       st.Digest,
 	image_size:  u32,
 	engine_head: u64,
+	// The trailing Usage step of a paired entry (RC3).
+	paired:      bool,
+	usage:       st.Usage_Step,
+}
+
+// The pending classes of one attempt as frozen with their owning record.
+@(private)
+Event_Batch :: struct {
+	key:    rs.Key,
+	last:   u64,
+	recent: sr.Recent,
 }
 
 // The one live worker of a monitored run.
@@ -75,6 +94,12 @@ Live :: struct {
 	pending_output:  bool,
 	next_tick_ms:    u64,
 	live_ms:         u64, // coalesced liveness, never journaled
+	// Latest admitted receipt instant not yet published for this attempt.
+	pending_at:      sv.Event_Time,
+	// Admitted classes not yet published for this attempt and the sequence of
+	// the newest one.
+	pending_events:  sr.Recent,
+	pending_seq:     u64,
 }
 
 @(private)
@@ -82,6 +107,13 @@ ring_reset :: proc(r: ^Evidence_Ring, generation: u64, key: rs.Key) {
 	r^ = {}
 	r.generation = generation
 	r.key = key
+	r.clock = utc_event_time
+}
+
+// Current UTC as a checked millisecond.
+@(private)
+utc_event_time :: proc() -> sv.Event_Time {
+	return sv.event_time_from_unix_nanos(time.time_to_unix_nano(time.now()))
 }
 
 // Producer side with explicit binding. The sink calls it with the ring's own
@@ -129,6 +161,11 @@ progress_emit_evidence :: proc(ctx: rawptr, token: u64, class: fr.Event_Class, t
 	if r == nil || token == 0 {
 		return
 	}
+	// Sampled at callback receipt, before the ring publication.
+	at: sv.Event_Time
+	if r.clock != nil {
+		at = r.clock()
+	}
 	kind := rp.Kind.Other
 	switch class {
 	case .Output: kind = .Output
@@ -142,7 +179,7 @@ progress_emit_evidence :: proc(ctx: rawptr, token: u64, class: fr.Event_Class, t
 		return
 	}
 	next := r.seq + 1
-	if ring_push(r, {kind = kind, generation = r.generation, key = r.key, seq = next, text_len = text_len}) {
+	if ring_push(r, {kind = kind, generation = r.generation, key = r.key, seq = next, text_len = text_len, at = at}) {
 		r.seq = next
 	}
 }

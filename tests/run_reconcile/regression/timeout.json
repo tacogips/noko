@@ -1,0 +1,14 @@
+{
+  "seed": 12345,
+  "directed": "reconcile_timeout",
+  "schedule": [
+    {"op": "init", "id": 1, "budget": 4},
+    {"op": "reserve", "slot": 0, "now": 0, "cancel": false, "owner": 1},
+    {"op": "dispatch", "slot": 0, "now": 0, "cancel": false, "owner": 1},
+    {"op": "success", "slot": 0, "now": 0, "cancel": false, "owner": 1},
+    {"op": "reserve", "slot": 1, "now": 0, "cancel": false, "owner": 1},
+    {"op": "reserve", "slot": 2, "now": 0, "cancel": false, "owner": 1},
+    {"op": "dispatch", "slot": 1, "now": 0, "cancel": false, "owner": 1},
+    {"op": "reconcile", "slot": 1, "now": 40, "cancel": false, "owner": 1}
+  ]
+}

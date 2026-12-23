@@ -17,12 +17,29 @@ Provider :: enum u8 {
 	Invalid,
 	Claude_Code,
 	Codex,
+	// Appended: no earlier ordinal is renumbered.
+	Antigravity,
+	Pi_Rpc,
+	Cursor_Acp,
+	Kiro_Acp,
+	Open_Code_Acp,
+	Muse_Acp,
+	Cursor,
+	Cursor_Api,
+	Open_Ai,
+	Anthropic,
+	Gemini,
+	Open_Router,
 }
 
 Transport :: enum u8 {
 	Invalid,
 	Claude_Stream,
 	Codex_App_Server,
+	Acp,
+	Pi_Rpc,
+	Cursor_Cli,
+	Http,
 }
 
 Disposition :: enum u8 {
@@ -54,6 +71,19 @@ Filter :: enum u8 {
 	All,
 	Claude_Code,
 	Codex,
+	// Appended: no earlier ordinal is renumbered.
+	Antigravity,
+	Pi_Rpc,
+	Cursor_Acp,
+	Kiro_Acp,
+	Open_Code_Acp,
+	Muse_Acp,
+	Cursor,
+	Cursor_Api,
+	Open_Ai,
+	Anthropic,
+	Gemini,
+	Open_Router,
 }
 
 Status :: enum u8 {
@@ -219,7 +249,8 @@ Summary :: struct {
 }
 
 route_pair_valid :: proc(p: Provider, t: Transport) -> bool {
-	return (p == .Claude_Code && t == .Claude_Stream) || (p == .Codex && t == .Codex_App_Server)
+	d, ok := describe(p)
+	return ok && d.transport == t
 }
 
 key_dims_valid :: proc(k: Key) -> bool {
@@ -235,16 +266,33 @@ key_dims_valid :: proc(k: Key) -> bool {
 	return k.wave < k.serial && k.item < MAX_ITEMS
 }
 
+filter_valid :: proc(f: Filter) -> bool {
+	return f != .Invalid && u8(f) <= u8(max(Filter))
+}
+
+// All matches every described provider. A provider filter matches only the
+// provider of the same name. Invalid and out of range values match nothing.
 filter_matches :: proc(f: Filter, p: Provider) -> bool {
-	switch f {
-	case .All:
-		return p == .Claude_Code || p == .Codex
-	case .Claude_Code:
-		return p == .Claude_Code
-	case .Codex:
-		return p == .Codex
-	case .Invalid:
+	if _, ok := describe(p); !ok {
 		return false
+	}
+	switch f {
+	case .Invalid:       return false
+	case .All:           return true
+	case .Claude_Code:   return p == .Claude_Code
+	case .Codex:         return p == .Codex
+	case .Antigravity:   return p == .Antigravity
+	case .Pi_Rpc:        return p == .Pi_Rpc
+	case .Cursor_Acp:    return p == .Cursor_Acp
+	case .Kiro_Acp:      return p == .Kiro_Acp
+	case .Open_Code_Acp: return p == .Open_Code_Acp
+	case .Muse_Acp:      return p == .Muse_Acp
+	case .Cursor:        return p == .Cursor
+	case .Cursor_Api:    return p == .Cursor_Api
+	case .Open_Ai:       return p == .Open_Ai
+	case .Anthropic:     return p == .Anthropic
+	case .Gemini:        return p == .Gemini
+	case .Open_Router:   return p == .Open_Router
 	}
 	return false
 }

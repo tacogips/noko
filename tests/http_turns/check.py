@@ -207,6 +207,12 @@ def success_cases(binary, label):
                     err = done.stderr.decode(errors="replace")
                     expect("noko http status provider=" + provider in err, f"{tag}: missing status line")
                     expect(("usage" in err.replace("noko http status", "")) == usage, f"{tag}: usage line presence")
+                    if usage:
+                        counts = "input=? output=?" if provider == "cursor-api" else "input=3 output=2"
+                        cost = "0.500000000" if provider == "openrouter" else "?"
+                        line = (f"noko: {provider} usage serial=1 {counts} cached=? total=? reasoning=? "
+                                f"window=? cost_usd={cost}")
+                        expect(line in err.splitlines(), f"{tag}: usage line {err[-300:]!r}")
                     for secret in (TOKEN, base64.b64encode(TOKEN.encode()).decode()):
                         expect(secret not in err and secret.encode() not in done.stdout, f"{tag}: secret in output")
 

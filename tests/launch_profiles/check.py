@@ -15,6 +15,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import signal
 import struct
 import subprocess
@@ -798,6 +799,33 @@ def case_terminal_and_unknown_run():
     check(r.returncode == 1 and v == {}, f"unknown run is refused: {r.returncode} {r.stderr!r}")
     check(not (c.store / f"h-{999:016x}").exists(), "unknown run creates no durable state")
     check(len(c.launches()) == n, "refused selections launch nothing")
+
+
+def case_help_bytes():
+    """Model help matches checked-in bytes that no production value generates."""
+    golden = Path(__file__).resolve().parent / "golden"
+    for verb, name in ((["model"], "model-help.txt"), (["model", "set"], "model-set-help.txt")):
+        r = subprocess.run([BIN, "workflow", *verb, "--help"], capture_output=True, timeout=60, env=ENV)
+        check(r.returncode == 0 and r.stderr == b"" and r.stdout == (golden / name).read_bytes(),
+              f"workflow {' '.join(verb)} --help is byte-identical to {name}: {r.returncode} {r.stdout!r} {r.stderr!r}")
+
+
+def string_literals(path):
+    """String literals of one Odin source. Comments are skipped."""
+    tokens = re.findall(r"""//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])+'|"(?:\\.|[^"\\\n])*"|`[^`]*`""",
+                        path.read_text(), re.S)
+    return [t for t in tokens if t[0] in '"`']
+
+
+def case_single_model_authority():
+    """Only the leaf spells a fixed model. Equal duplicates escape behavior checks."""
+    leaf = ROOT / "odin/profilemodels/models.odin"
+    for role, model in MODELS.items():
+        line = f'{role.upper()}_PROFILE_MODEL :: "{model}"'
+        check(leaf.read_text().splitlines().count(line) == 1, f"the leaf declares {line}")
+        check(sum(s.count(model) for s in string_literals(leaf)) == 1, f"the leaf spells {model} once")
+        for rel in ("odin/modelswitch/profile.odin", "odin/flowrun/standalone.odin", "odin/runhost/types.odin"):
+            check(not any(model in s for s in string_literals(ROOT / rel)), f"{rel} does not spell {model}")
 
 
 def case_help_and_raw_model_ids():

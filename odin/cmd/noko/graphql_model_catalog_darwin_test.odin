@@ -1,0 +1,203 @@
+#+build darwin
+package main
+
+// The runtime catalog over real private stores, and a second caller of the
+// typed registration that has no argv and no listener.
+
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import ca "../../configadmin"
+import lc "../../localconfig"
+import mc "../../modelcatalog"
+import pv "../../providers"
+import rs "../../runtimesession"
+import gql "../../../vendor/odin-graphql/graphql"
+
+@(private = "file")
+Catalog_Store :: struct {
+	root: [posix.PATH_MAX + 1]u8,
+	n:    int,
+}
+
+@(private = "file")
+catalog_root :: proc(store: ^Catalog_Store) -> string {
+	return string(store.root[:store.n])
+}
+
+@(private = "file")
+catalog_open :: proc(t: ^testing.T, store: ^Catalog_Store) {
+	parent := posix.realpath(".raven", raw_data(store.root[:]))
+	if parent == nil {testing.fail_now(t, "cannot resolve .raven")}
+	n := len(string(parent))
+	suffix := "/runtime-catalog-XXXXXX"
+	copy(store.root[n:], suffix)
+	store.n = n + len(suffix)
+	store.root[store.n] = 0
+	if posix.mkdtemp(raw_data(store.root[:])) == nil {testing.fail_now(t, "cannot create fixture")}
+	loc, r := lc.resolve(catalog_root(store), "default")
+	testing.expect_value(t, r, lc.Reason.None)
+	_, r = lc.init(&loc)
+	testing.expect_value(t, r, lc.Reason.None)
+}
+
+@(private = "file")
+catalog_add :: proc(t: ^testing.T, store: ^Catalog_Store, id, driver: string, models: []string, expected: u64) {
+	loc, resolved := provider_resolve(catalog_root(store), "default", PROVIDER_DEFAULT_ACTOR)
+	testing.expect_value(t, resolved, pv.Reason.None)
+	cmd, ok := provider_command(.Add, id, driver, "", models, len(models) > 0)
+	testing.expect(t, ok)
+	scope := Provider_Scope{loc = loc, actor = PROVIDER_DEFAULT_ACTOR, grant = {.Add}, expected = expected}
+	snap := new(pv.Snapshot, context.temp_allocator)
+	testing.expect_value(t, provider_apply(&scope, &cmd, snap), pv.Reason.None)
+}
+
+@(private = "file")
+catalog_reg :: proc(snap: ^pv.Snapshot, id: string, driver: pv.Driver, models: []string) {
+	reg := &snap.regs[snap.reg_count]
+	reg.id, _ = pv.text_make(id)
+	reg.driver = driver
+	for model in models {_ = pv.models_add(&reg.custom, model)}
+	snap.reg_count += 1
+}
+
+@(test)
+runtime_catalog_keys_name_one_instance :: proc(t: ^testing.T) {
+	snap := new(pv.Snapshot, context.temp_allocator)
+	snap.revision = 1
+	catalog_reg(snap, "a", .Codex, {"shared", "only-a"})
+	catalog_reg(snap, "a/b", .Codex, {"shared"})
+	catalog_reg(snap, "empty", .OpenAI, {})
+	catalog := new(mc.Runtime_Catalog, context.temp_allocator)
+	mc.runtime_catalog(snap, NOKO_VENDORS, catalog)
+	testing.expect_value(t, catalog.count, 5)
+	for i in 0 ..< catalog.count {
+		group := &catalog.groups[i]
+		for model in group.models[:group.model_count] {
+			index, found := mc.runtime_lookup(catalog, mc.runtime_vendor(group), model)
+			testing.expect(t, found && index == i)
+			testing.expect(t, ca.valid_choice_syntax(mc.runtime_vendor(group), model))
+		}
+	}
+	nested, found := mc.runtime_lookup(catalog, "instance/a/b", "shared")
+	testing.expect(t, found && catalog.groups[nested].instance == "a/b")
+	_, found = mc.runtime_lookup(catalog, "instance/a/b", "only-a")
+	testing.expect(t, !found)
+	vendor, model, _, selected := mc.runtime_select(catalog, NOKO_VENDORS, "", "")
+	testing.expect(t, selected)
+	testing.expect_value(t, vendor, ca.VENDOR_ANTHROPIC)
+	testing.expect_value(t, model, ca.DEFAULT_MODEL)
+	for id in ([]string{"", "a", "a/b", "/a", "A", "a_b-c", "a b", "instance", strings.repeat("x", 65, context.temp_allocator)}) {
+		testing.expectf(t, ca.valid_instance_id(id) == pv.valid_id(id), "%q", id)
+	}
+
+	// An unavailable instance is not selectable and an unknown one still is.
+	snap.obs[0] = {state = .Unavailable, driver = .Codex}
+	snap.obs[0].id, _ = pv.text_make("a")
+	snap.obs[1] = {state = .Unknown, driver = .Codex}
+	snap.obs[1].id, _ = pv.text_make("a/b")
+	snap.obs_count = 2
+	mc.runtime_catalog(snap, NOKO_VENDORS, catalog)
+	_, found = mc.runtime_lookup(catalog, "instance/a", "only-a")
+	testing.expect(t, !found)
+	_, found = mc.runtime_lookup(catalog, "instance/a/b", "shared")
+	testing.expect(t, found)
+}
+
+@(private = "file")
+Composed_Host :: struct {
+	unified:  ^Config_Unified_Server,
+	provider: ^Provider_Server,
+}
+
+@(private = "file")
+composed_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value) -> gql.Decision {
+	composed := cast(^Composed_Host)host
+	if principal != host || kind != .Query {return .Deny}
+	session := field == noko_root_name(.Configuration) ? &composed.unified.session : &composed.provider.session
+	return .Allow if rs.rs_check(session, true) else .Deny
+}
+
+@(private = "file")
+composed_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, args: gql.Value, arena: mem.Allocator) -> (gql.Value, gql.Resolver_Error) {
+	composed := cast(^Composed_Host)host
+	if field == noko_root_name(.Configuration) {
+		return config_unified_resolve(rawptr(composed.unified), config_unified_principal(composed.unified), kind, field, args, arena)
+	}
+	return provider_gql_resolve(rawptr(composed.provider), provider_principal(composed.provider), kind, field, args, arena)
+}
+
+@(private = "file")
+composed_ready :: proc(session: ^rs.Runtime_Session) -> bool {
+	return rs.rs_prepare(session, true) && rs.rs_bind(session, true) && rs.rs_begin(session) && rs.rs_identify(session, true)
+}
+
+@(private = "file")
+composed_query :: proc(t: ^testing.T, store: ^Catalog_Store, document: string) -> string {
+	unified := new(Config_Unified_Server)
+	defer free(unified)
+	opts := Config_Unified_Options{root = catalog_root(store), allow = "configuration", field = .Read}
+	testing.expect(t, config_unified_server_init(unified, opts))
+	provider := new(Provider_Server)
+	defer free(provider)
+	loc, resolved := lc.resolve(catalog_root(store), "default")
+	testing.expect_value(t, resolved, lc.Reason.None)
+	testing.expect(t, provider_server_init(provider, loc, PROVIDER_DEFAULT_ACTOR, .List, 0))
+	provider.historical_models = true
+	testing.expect(t, composed_ready(&unified.session) && composed_ready(&provider.session))
+	composed := Composed_Host{unified = unified, provider = provider}
+	schema := new(Noko_Schema)
+	defer free(schema)
+	all: Noko_Roots
+	for root in Noko_Root {all += {root}}
+	noko_register(schema, all, composed_resolve)
+	limits := provider_limits()
+	mounted, mount_err := gql.mount(schema.schema, composed_authorize, rawptr(&composed), limits)
+	testing.expect_value(t, mount_err, gql.Config_Error.None)
+	escaped, _ := strings.replace_all(document, `"`, `\"`, context.temp_allocator)
+	text := strings.concatenate({`{"query":"`, escaped, `"}`}, context.temp_allocator)
+	response, err := gql.execute_json(&mounted, rawptr(&composed), transmute([]byte)text, limits, context.allocator)
+	defer gql.destroy_response(&response, context.allocator)
+	if unified.open {lc.owner_end(&unified.txn)}
+	testing.expect_value(t, err, gql.Exec_Error.None)
+	return strings.clone(string(response.body), context.temp_allocator)
+}
+
+@(test)
+runtime_catalog_registration_composes_for_a_second_caller :: proc(t: ^testing.T) {
+	store: Catalog_Store
+	catalog_open(t, &store)
+	catalog_add(t, &store, "a", "codex", {"shared"}, 0)
+	configuration := composed_query(t, &store, `{ configuration { assistant { vendor model modelCatalogs { vendor models } } } }`)
+	testing.expect_value(t, configuration, `{"data":{"configuration":{"assistant":{"vendor":"anthropic","model":"claude-sonnet-5-6","modelCatalogs":[{"vendor":"anthropic","models":["claude-sonnet-5-6"]},{"vendor":"openai","models":["gpt-6.3-astra"]},{"vendor":"google","models":["gemini-4-neon"]},{"vendor":"instance/a","models":["gpt-6.3-astra","shared"]}]}}}}`)
+	filtered := composed_query(t, &store, `{ modelCatalog(providerInstanceId: "a") { providers { instanceId models { id label origin { remote } } } } }`)
+	testing.expect_value(t, filtered, `{"data":{"modelCatalog":{"providers":[{"instanceId":"a","models":[{"id":"gpt-6.3-astra","label":null,"origin":{"remote":"local"}},{"id":"shared","label":"shared","origin":{"remote":"local"}}]}]}}}`)
+}
+
+@(test)
+runtime_catalog_listener_observation_drives_server_state :: proc(t: ^testing.T) {
+	Case :: struct {
+		enabled:  bool,
+		listener: Maybe(u16),
+		restart:  bool,
+	}
+	for c in ([]Case{{true, nil, true}, {false, nil, false}, {true, u16(9000), false}, {true, u16(9001), true}, {false, u16(9000), true}}) {
+		status := ca.http_status(c.enabled, 9000, c.listener)
+		testing.expect_value(t, status.restart_required, c.restart)
+		testing.expect_value(t, status.running, c.listener != nil)
+	}
+	store: Catalog_Store
+	catalog_open(t, &store)
+	server := new(Config_Unified_Server)
+	defer free(server)
+	opts := Config_Unified_Options{root = catalog_root(&store), allow = "configuration", field = .Read}
+	testing.expect(t, config_unified_server_init(server, opts))
+	server.admin.listener = u16(9001)
+	testing.expect(t, composed_ready(&server.session))
+	text := `{"query":"{ configuration { server { boundPort restartRequired state } } }"}`
+	response, err := config_unified_execute_proc(rawptr(server), config_unified_principal(server), transmute([]byte)text, config_admin_limits(), context.allocator)
+	defer gql.destroy_response(&response, context.allocator)
+	testing.expect_value(t, err, gql.Exec_Error.None)
+	testing.expect_value(t, string(response.body), `{"data":{"configuration":{"server":{"boundPort":9001,"restartRequired":true,"state":"running"}}}}`)
+}

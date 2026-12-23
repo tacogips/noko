@@ -135,6 +135,28 @@ TABLE :: [Verb]Descriptor {
 	.Run = {"run", .Run, .Run, USAGE_RUN, LABEL_RUN, EXAMPLE_RUN, EFFECT_RUN, RIGHT_RUN, LIMIT_RUN, false, false},
 }
 
+// Launch admission verbs live outside TABLE, so the fourteen catalog verbs and
+// their ordinals stay unchanged. They are `noko workflow activate|deactivate`.
+ACTIVATION_USAGE :: "noko workflow activate|deactivate ID [--scope auto|user] [--origin-id TOKEN] [--output text|json] [--expected SNAPSHOT] [--expected-active true|false]"
+
+ACTIVATION_HELP :: "usage: " + ACTIVATION_USAGE + `
+Change whether the bound user catalog may start new runs of ID. Definition
+bytes, history and revision never change. Scope defaults to auto, which means
+the bound user catalog. TOKEN is AUTHORITY/ID. SNAPSHOT is AUTHORITY/ID/N.
+An omitted --expected or --expected-active takes the current value under the
+writer lock. A stale value is refused with Conflict. A selected workflow is
+refused with In_Use. A matching state succeeds without a write.
+Text output prints ID. JSON output has id, workflow_id, active, revision,
+snapshot and originId. After lost output read the current state with
+noko workflow catalog show ID before any retry.
+The first deactivation upgrades the store. Older executables then refuse it,
+so upgrade every reader and writer first.
+`
+
+// Appended to the catalog help. No line starts with two spaces, so the verb
+// list stays exactly the TABLE verbs.
+ACTIVATION_CATALOG_HELP :: "Launch admission: " + ACTIVATION_USAGE + "\nDeactivated workflows refuse new runs with Inactive. See noko workflow activate --help.\n"
+
 // Rights a verb passes to the library. Mutations pass exactly one of Author
 // or Delete; the read verbs pass Read, and Source verbs also pass Source.
 Rights :: struct {

@@ -48,6 +48,8 @@ freeze :: proc(s: ^Workspace, r: ^Record, cause: Cause, decisive := Key{}) {
 			end.uncertain[end.uncertain_count] = s.active[0].key
 			end.uncertain_count += 1
 			close_entry(s, r, 0, .Uncertain)
+		} else if s.active[0].phase == .Rejected {
+			close_entry(s, r, 0, .Failure, {}, .Failed)
 		} else {
 			close_entry(s, r, 0, .Unlaunched)
 		}
@@ -129,20 +131,32 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 	return true
 }
 
-// Strict wire set: 0-9 legacy and 12 Replace_Reserve. The reserved gap 10, 11
-// never enters, so a forged enum value cannot pass a bound check.
+// Strict set: tags 0 to 14. Anything else, including a forged enum value, is
+// unknown. Each mode still refuses the tags it does not admit: Reconcile and
+// Loss need a version two run, Replace_Reserve a monitored run without prompt
+// repair and the two prompt edges a prompt repair header.
 operation_known :: proc "contextless" (op: Operation) -> bool {
-	return u8(op) <= u8(Operation.Answer_False) || op == .Replace_Reserve
+	return u8(op) <= u8(Operation.Prompt_Retry)
 }
 
 @(private)
-check_command ::proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
+check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -> (index: int, status: Status) {
 	if !operation_known(c.op) || u8(c.outcome) > u8(Outcome.Lost) ||
 	   u8(c.reason) > u8(Stop_Reason.Exhausted) {return 0, .Invalid}
+	// Monitored (tag 12) and version two (tags 10, 11) never mix.
+	if s.pause_uncertain && (s.header.monitored || c.op == .Replace_Reserve) {return 0, .Invalid}
+	if c.op == .Reconcile {return check_reconcile(s, c)}
+	if c.op == .Loss {return check_loss(s, c)}
 	if (c.op == .Stop) != (c.reason != .None) || (c.op == .Complete) != (c.outcome != .None) ||
 	   (c.reason == .Exhausted && (!replay || s.revision != MAX_REVISION-1)) {return 0, .Invalid}
-	if c.op == .Replace_Reserve && (!s.header.monitored || c.outcome != .None || c.reason != .None) {
+	if c.op == .Replace_Reserve && (!s.header.monitored || s.header.prompt_retry || c.outcome != .None || c.reason != .None) {
 		return 0, .Invalid
+	}
+	if c.op == .Prompt_Reject || c.op == .Prompt_Retry {
+		if !s.header.prompt_retry || c.outcome != .None || c.reason != .None || len(c.payload) != 0 {
+			return 0, .Invalid
+		}
+		return prompt_check(s, plan, c.op, c.key)
 	}
 	if c.op == .Park || c.op == .Answer_True || c.op == .Answer_False {
 		if len(c.payload) != 0 {return 0, .Invalid}
@@ -156,7 +170,8 @@ check_command ::proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) ->
 	if c.op == .Dispatch || c.op == .Progress || c.op == .Complete || c.op == .Replace_Reserve {
 		want := Active_Phase.Reserved if c.op == .Dispatch else Active_Phase.Dispatched
 		i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], c.key, want)
-		if !ok {return 0, .Stale}
+		// A lost effect supplies no output and no progress.
+		if !ok || (want == .Dispatched && s.active[i].lost) {return 0, .Stale}
 		if c.op == .Dispatch && wait_blocks_dispatch(s, plan, c.key) {return 0, .Stale}
 		if c.op == .Complete && c.outcome == .Success && fr.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 && (c.outcome != .Success || fr.plan_node_kind(plan, c.key.ticket.step) != .Agent) {
@@ -194,10 +209,13 @@ propose :: proc(
 	tick.cancel = tick.cancel || command.reason == .Cancel
 	lost := command.reason == .Clock_Lost
 	entries := current.active[:current.active_n]
-	guard := decide_priority(current.header, current.last_ms, entries, tick, lost, command.op == .Recover)
+	guard := decide_priority(current.header, current.last_ms, entries, tick, lost, command.op == .Recover && !current.pause_uncertain)
 	if guard.priority == .Proceed {
+		// Version two keeps an open dispatch paused. Takeover writes nothing.
+		if command.op == .Recover && current.pause_uncertain && has_dispatched(entries) {return {status = .Idle}}
 		// A pending question is recovered as Idle: the attempt never rotates.
 		if command.op == .Poll || (command.op == .Recover && (len(entries) == 0 || current.wait.phase == .Pending)) ||
+		   (command.op == .Recover && prompt_blocks_recover(current)) ||
 		   (command.op == .Progress && tick.now_ms <= entries[i].last_progress_ms) {
 			return {status = .Idle}
 		}
@@ -258,7 +276,10 @@ propose :: proc(
 				s.active[i] = {key = key, reservation_revision = r.revision}
 				r.issued[0] = key
 				r.issued_count = 1
-			case .Dispatch:
+		case .Prompt_Reject: prompt_park(s, i, r.revision)
+		case .Prompt_Retry:
+			if !prompt_reserve(s, &r, i) {return {status = .Idle}}
+		case .Dispatch:
 			s.active[i].phase = .Dispatched
 			s.active[i].dispatch_revision = r.revision
 			s.active[i].last_progress_ms = tick.now_ms
@@ -276,6 +297,8 @@ propose :: proc(
 			case .Exhausted: freeze(s, &r, .Exhausted)
 			case .None, .Cancel, .Clock_Lost: return {}
 			}
+		case .Reconcile: freeze(s, &r, .Failed, command.key)
+		case .Loss: s.active[i].lost = true
 		case .Poll: return {status = .Idle}
 		}
 	}

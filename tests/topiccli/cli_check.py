@@ -134,16 +134,221 @@ def retry_busy(call, tries=200):
     raise AssertionError("store stayed busy")
 
 
+DEFAULT_SETTINGS = {"delegatable_tags": [], "allow_delegate_nodes": None, "preferred_workflows": []}
+REPOSITORY = b"noko: error: --sync-mode requires a repository topic, repository topics are not supported\n"
+MAX_ENTRIES, MAX_ENTRY = 8, 64
+
+
 def view_line(bot, topic, title, life, pinned, index, revision, deadline=0):
     return {"bot": bot, "id": topic, "title": title, "lifecycle": life, "pinned": pinned, "index": index,
-            "revision": revision, "deadline": deadline}
+            "revision": revision, "deadline": deadline, **DEFAULT_SETTINGS}
+
+
+def settings_of(shown):
+    return {name: shown[name] for name in DEFAULT_SETTINGS}
+
+
+def repeat(flag, values):
+    return [part for value in values for part in (flag, value)]
+
+
+def settings_cases(s):
+    """Create, replace, reset and refusals of the delegation settings across processes."""
+    full = [*repeat("--allow-delegate-tag", ["Rust", "ops"]), *repeat("--allow-node", ["node-b", "node-a"]),
+            *repeat("--preferred-workflow", ["wf/2", "wf:1"])]
+    named = {"delegatable_tags": ["Rust", "ops"], "allow_delegate_nodes": ["node-b", "node-a"],
+             "preferred_workflows": ["wf/2", "wf:1"]}
+    made = ok_json(write("create", s, "topic:set", 0, "--title", "Set", "--order", 0, *full))
+    check(settings_of(made["topic"]) == named and made["topic"]["revision"] == 1, made)
+    check(settings_of(view(s, "topic:set")) == named, "create settings lost on reopen")
+    check(settings_of(listing(s)[0]) == named, "list omits settings")
+    # Partial omission replaces all three lists together.
+    partial = ok_json(write("set-policy", s, "topic:set", 1, "--allow-delegate-tag", "go"))["topic"]
+    check(settings_of(partial) == {**DEFAULT_SETTINGS, "delegatable_tags": ["go"]} and partial["revision"] == 2, partial)
+    local = ok_json(write("set-policy", s, "topic:set", 2, "--local-only"))["topic"]
+    check(local["allow_delegate_nodes"] == [] and local["delegatable_tags"] == [], local)
+    code, out, err = noko("show", "--store", s, "--bot", 42, "--topic", "topic:set")
+    check(code == 0 and b"\tallow_delegate_nodes=[]\t" in out, out)
+    reset = ok_json(write("set-policy", s, "topic:set", 3))["topic"]
+    check(settings_of(reset) == DEFAULT_SETTINGS and reset["revision"] == 4, reset)
+    code, out, err = noko("show", "--store", s, "--bot", 42, "--topic", "topic:set")
+    check(code == 0 and b"\tallow_delegate_nodes=null\t" in out, out)
+    check([e["kind"] for e in events(s, "topic:set")] == ["created", "policy_set", "policy_set", "policy_set"], "activity")
+    # No-op, stale and missing replacements keep every byte.
+    before = snap(s)
+    fails(write("set-policy", s, "topic:set", 4), 1, NOOP)
+    fails(write("set-policy", s, "topic:set", 1, "--local-only"), 1, STALE)
+    fails(write("set-policy", s, "topic:ghost", 1, "--local-only"), 1, MISSING)
+    fails(write("set-policy", s, "topic:set", 4, "--local-only", bot=43), 1, WRONG_BOT)
+    # Modes, malformed and duplicate options are refused before storage.
+    for mode in ("bundle", "presynced"):
+        args = write("set-policy", s, "topic:set", 4, "--sync-mode", mode)
+        fails(args, 2, REPOSITORY)
+        got = drv(1000, *args)
+        check(got[0] == 2 and got[2] == REPOSITORY and got[3]["calls"] == 0, got)
+        fails(write("create", s, "topic:repo", 0, "--title", "Repo", "--order", 1, "--sync-mode", mode), 2, REPOSITORY)
+    bad = [["--sync-mode", "remote-ref"], ["--sync-mode", "x"], ["--repo", "x"], ["--project", "x"], ["--sync", "x"],
+           ["--title", "x"], ["--order", "1"], ["--local-only", "--allow-node", "n"], ["--allow-node", "n", "--local-only"],
+           ["--local-only", "--local-only"], ["--allow-node"], ["--allow-node", "--local-only"], ["--allow-node", "-n"],
+           ["--allow-delegate-tag", "x" * (MAX_ENTRY + 1)], repeat("--allow-node", ["n", "n"]),
+           repeat("--preferred-workflow", [str(i) for i in range(MAX_ENTRIES + 1)])]
+    for extra in bad:
+        args = write("set-policy", s, "topic:set", 4, *extra)
+        got = drv(1000, *args)
+        check(got[0] == 2 and got[1] == b"" and got[2] == USAGE and got[3]["calls"] == 0, f"{extra}: {got}")
+    wrong = write("set-policy", s, "topic:set", 4)[:-len(consent("set-policy", 4))] + consent("set-policy", 4, "noko.topic.create")
+    fails(wrong, 2, USAGE)
+    check(snap(s) == before, "a refusal changed the store")
+    # Create refuses the same conflicts before storage.
+    for extra in (["--local-only", "--allow-node", "n"], ["--sync-mode", "remote-ref"]):
+        args = write("create", s, "topic:bad", 0, "--title", "Bad", "--order", 1, *extra)
+        got = drv(1000, *args)
+        check(got[0] == 2 and got[2] == USAGE and got[3]["calls"] == 0, f"{extra}: {got}")
+    check(snap(s) == before, "a refused create changed the store")
+    # The exact limits are accepted.
+    most = [str(i) * MAX_ENTRY for i in range(MAX_ENTRIES)]
+    top = ok_json(write("set-policy", s, "topic:set", 4, *repeat("--allow-delegate-tag", most)))["topic"]
+    check(top["delegatable_tags"] == most, top)
+    # Paused topics accept a replacement. Settled and archived topics refuse it, stale keys first.
+    ok_json(write("pause", s, "topic:set", 5))
+    paused = ok_json(write("set-policy", s, "topic:set", 6, "--local-only"))["topic"]
+    check(paused["lifecycle"] == "paused", paused)
+    ok_json(write("archive", s, "topic:set", 7))
+    before = snap(s)
+    fails(write("set-policy", s, "topic:set", 7), 1, STALE)
+    fails(write("set-policy", s, "topic:set", 8), 1, ILLEGAL)
+    check(snap(s) == before and view(s, "topic:set")["lifecycle"] == "archived", "an archive was resurrected")
+
+
+def replacement_races(_unused):
+    """Same-revision replacements and archive against replacement have one winner."""
+    for round_ in range(8):
+        d = store("replace")
+        ok_json(write("create", d, "topic:r", 0, "--title", "R", "--order", 0))
+        second = write("archive", d, "topic:r", 1) if round_ % 2 else write("set-policy", d, "topic:r", 1, "--allow-node", "b")
+        calls = [write("set-policy", d, "topic:r", 1, "--allow-node", "a"), second]
+        procs = [subprocess.Popen([str(NOKO), "topic", *a], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV) for a in calls]
+        done = [(p.communicate(timeout=60), p.returncode) for p in procs]
+        wins = []
+        for call, ((out, err), code) in zip(calls, done):
+            if code != 0 and err == BUSY:
+                code, out, err = retry_busy(lambda: noko(*call))
+            if code == 0:
+                wins.append(call)
+            else:
+                check(err == STALE, f"loser {err!r}")
+        shown = view(d, "topic:r")
+        check(len(wins) == 1 and shown["revision"] == 2, f"round {round_}: {len(wins)} winners {shown}")
+        if wins[0][0] == "archive":
+            check(shown["lifecycle"] == "archived" and shown["allow_delegate_nodes"] is None, shown)
+        else:
+            check(shown["lifecycle"] == "active" and shown["allow_delegate_nodes"] == [wins[0][wins[0].index("--allow-node") + 1]], shown)
+
+
+def settings_admission():
+    """Both orders of a replacement against admission, contention and a real race."""
+    def driver(verb, d, revision):
+        out = subprocess.run([str(DRIVER), verb, d, "42", "topic:adm", str(revision), "5"], capture_output=True,
+                             text=True, timeout=60, env=ENV).stdout
+        return dict(part.split("=") for part in out.split())
+
+    def fresh(name):
+        d = store(name)
+        ok_json(write("create", d, "topic:adm", 0, "--title", "Adm", "--order", 0))
+        return d
+
+    d = fresh("settings-first")
+    ok_json(write("set-policy", d, "topic:adm", 1, "--local-only"))
+    check(driver("admit", d, 1)["reason"] == "Stale", "admission at the replaced revision")
+    check(driver("receipt", d, 1)["state"] == "Absent", "a refused admission left a receipt")
+
+    d = fresh("settings-second")
+    check(driver("admit", d, 1) == {"reason": "None", "fresh": "true"}, "admission first")
+    ok_json(write("set-policy", d, "topic:adm", 1, "--local-only"))
+    ok_json(write("set-policy", d, "topic:adm", 2))
+    check(driver("receipt", d, 1)["state"] == "Revoked", "reset revived a receipt")
+    check(driver("admit", d, 1)["reason"] == "Stale", "reset revived a revision")
+    check([e["kind"] for e in events(d, "topic:adm")] == ["created", "admitted", "policy_set", "policy_set"], "one receipt")
+
+    # A shared holder, as in a guarded commit, and an exclusive holder both block a replacement.
+    import fcntl
+    d = fresh("settings-busy")
+    for held in (fcntl.LOCK_SH, fcntl.LOCK_EX):
+        before = snap(d)
+        handle = os.open(d, os.O_RDONLY)
+        fcntl.flock(handle, held)
+        try:
+            fails(write("set-policy", d, "topic:adm", 1, "--local-only"), 1, BUSY)
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            os.close(handle)
+        check(snap(d) == before, "a busy replacement changed the store")
+    check(ok_json(write("set-policy", d, "topic:adm", 1, "--local-only"))["topic"]["revision"] == 2, "retry")
+
+    for round_ in range(8):
+        d = fresh("settings-race")
+        call = write("set-policy", d, "topic:adm", 1, "--local-only")
+        edit = subprocess.Popen([str(NOKO), "topic", *call], stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV)
+        admit = subprocess.Popen([str(DRIVER), "admit", d, "42", "topic:adm", "1", "5"], stdout=subprocess.PIPE,
+                                 stderr=subprocess.PIPE, text=True, env=ENV)
+        _, err = edit.communicate(timeout=60)
+        out, _ = admit.communicate(timeout=60)
+        if edit.returncode != 0:
+            check(err == BUSY, f"replacement failed for another reason {err!r}")
+            code, _, err = retry_busy(lambda: noko(*call))
+            check(code == 0, f"replacement retry {err!r}")
+        fields = dict(part.split("=") for part in out.split())
+        if fields["reason"] == "Busy":
+            fields = admit_retry(d)
+        state = driver("receipt", d, 1)["state"]
+        want = "Revoked" if fields["reason"] == "None" else "Absent"
+        check(fields["reason"] in ("None", "Stale") and state == want, f"round {round_}: {fields} {state}")
+        check(view(d, "topic:adm")["allow_delegate_nodes"] == [], "the replacement was lost")
+
+
+def legacy_image():
+    """A version 1 image written field by field, independent of the encoder."""
+    def number(value, size=8):
+        return value.to_bytes(size, "little")
+
+    def text(value, size=1):
+        return number(len(value), size) + value
+
+    payload = (number(42) + number(1) + number(1, 1) + number(1, 4)
+               + text(b"topic:old") + text(b"Old", 4) + number(0, 1) + number(0, 1) + number(1) + number(0) + number(0)
+               + number(0, 1) + number(3) + number(2, 1)
+               + number(1) + number(0, 1) + number(1) + number(0)
+               + number(2) + number(10, 1) + number(1) + number(41)
+               + number(41) + text(b"topic:old") + number(1))
+    digest = 0xcbf29ce484222325
+    for byte in payload:
+        digest = ((digest ^ byte) * 0x100000001b3) % (1 << 64)
+    return b"NKTP0001" + number(1, 4) + number(len(payload), 4) + number(digest) + payload
+
+
+def legacy_cases(s):
+    image = Path(s) / "topics.img"
+    old = legacy_image()
+    image.write_bytes(old)
+    os.chmod(image, 0o600)
+    check(view(s, "topic:old") == view_line(42, "topic:old", "Old", "active", False, 0, 1), "legacy view")
+    check([e["kind"] for e in events(s, "topic:old")] == ["created", "admitted"], "legacy history")
+    fails(write("set-policy", s, "topic:old", 1), 1, NOOP)
+    fails(write("set-policy", s, "topic:old", 2, "--local-only"), 1, STALE)
+    check(image.read_bytes() == old, "a read or refusal rewrote the legacy image")
+    moved = ok_json(write("set-policy", s, "topic:old", 1, "--local-only"))["topic"]
+    check(image.read_bytes()[8:12] == (2).to_bytes(4, "little"), "not migrated")
+    for _ in range(2):
+        check(view(s, "topic:old") == moved and moved["allow_delegate_nodes"] == [], "migration lost state")
+    out = subprocess.run([str(DRIVER), "receipt", s, "42", "topic:old", "1", "41"], capture_output=True, text=True, env=ENV).stdout
+    check("state=Revoked" in out, out)
 
 
 def help_and_usage(s):
     code, out, err = noko("--help")
     check(code == 0 and err == b"" and b"noko topic list" in out and b"WRITE" in out, "root help")
     for action in ("list", "show", "create", "rename", "reorder", "pin", "unpin", "pause", "snooze", "resume",
-                   "settle", "archive", "activity"):
+                   "settle", "archive", "set-policy", "activity"):
         code, out, err = noko(action, "--help")
         check(code == 0 and err == b"" and out.startswith(f"Usage: noko topic {action} ".encode()), f"{action} help")
     for args in ([], ["bogus"], ["List"], ["list"], ["list", "--help", "x"], ["--help", "list"],
@@ -597,7 +802,8 @@ def sweeps(s):
              (["show", "--store", s, "--bot", "42", "--topic", "topic:m"], False),
              (["activity", "--store", s, "--bot", "42", "--topic", "topic:m", "--cursor", "42/topic:m/0", "--limit", "5"], False),
              (write("pause", s, "topic:m", 1), True),
-             (write("rename", s, "topic:n", 1, "--title", "N2"), True)]
+             (write("rename", s, "topic:n", 1, "--title", "N2"), True),
+             (write("set-policy", s, "topic:n", 2, "--allow-node", "node-a", "--preferred-workflow", "wf"), True)]
     for args, writes in cases:
         before = len(events(s, "topic:m")) + len(events(s, "topic:n"))
         result = subprocess.run([str(DRIVER), "sweep", "1000", *map(str, args)], capture_output=True, text=True, timeout=300, env=ENV, cwd=SCRATCH)
@@ -625,6 +831,10 @@ def run_all():
     snooze_and_time(store("snooze"))
     synthetic_clock(store("clock"))
     activity_cases(store("activity"))
+    settings_cases(store("settings"))
+    replacement_races(None)
+    settings_admission()
+    legacy_cases(store("legacy"))
     competing_edits(store("compete"))
     admission_and_races(store("admission"), full_cap=(MODE == "speed"))
     private_failures(store("private"))

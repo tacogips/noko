@@ -1,0 +1,7 @@
+both|2:7,10:4|10:4,2:7|held|settled|publish
+single|2:7|2:7|held|settled|publish
+membership|2:7,10:4|3:7|held|settled|refuse
+baseline|2:7|2:7,10:4|held|settled|refuse
+revision|2:7,10:4|2:7,10:3|held|settled|refuse
+fence|2:7|2:7|lost|settled|refuse
+settlement|2:7|2:7|held|refused|refuse

@@ -159,3 +159,74 @@ adoption_is_same_lineage_and_monotone :: proc(t: ^testing.T) {
 	_, reason = adopt(r, c)
 	testing.expect_value(t, reason, Reason.Conflict)
 }
+
+child_evidence_vector :: proc() -> Child_Evidence {
+	return Child_Evidence{
+		generation = {run_id = 8, revision = 3, ticket = {1, 0, 0, 0}, attempt = 1},
+		parent = 7, parent_revision = 5,
+	}
+}
+
+// The same vectors as the Lean examples. One field changes in each negative.
+@(test)
+derived_eligibility_requires_exact_evidence_and_own_approval :: proc(t: ^testing.T) {
+	e := child_evidence_vector()
+	ok := Child_Approval{repo = true, grant = true, parent_grant = true, policy = true}
+	testing.expect_value(t, derived_eligible(e, e, ok), Reason.None)
+	o := e
+	o.generation.run_id = 9
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.generation.revision = 4
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.generation.definition[0] = 1
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.generation.policy[0] = 1
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.generation.digest[0] = 1
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.generation.ticket[0] = 2
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.generation.attempt = 2
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Identity)
+	o = e
+	o.lineage[0] = 1
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Lineage)
+	o = e
+	o.parent = 6
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Lineage)
+	o = e
+	o.parent_revision = 6
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Lineage)
+	o = e
+	o.parent_chain[0] = 1
+	testing.expect_value(t, derived_eligible(e, o, ok), Reason.Lineage)
+	a := ok
+	a.repo = false
+	testing.expect_value(t, derived_eligible(e, e, a), Reason.Grant)
+	a = ok
+	a.grant = false
+	testing.expect_value(t, derived_eligible(e, e, a), Reason.Grant)
+	a = ok
+	a.policy = false
+	testing.expect_value(t, derived_eligible(e, e, a), Reason.Unsupported_Policy)
+}
+
+@(test)
+derived_publication_repeats_evidence_after_live_guards :: proc(t: ^testing.T) {
+	e := child_evidence_vector()
+	ok := Child_Approval{repo = true, grant = true, policy = true}
+	live := Guards{true, true, true, true, true, true, true, true, true, true, false, false}
+	testing.expect_value(t, derived_publish_allowed(e, e, ok, live), Reason.None)
+	changed := e
+	changed.lineage[0] = 1
+	testing.expect_value(t, derived_publish_allowed(e, changed, ok, live), Reason.Lineage)
+	revoked := live
+	revoked.revoked = true
+	testing.expect_value(t, derived_publish_allowed(e, changed, ok, revoked), Reason.Revoked)
+}

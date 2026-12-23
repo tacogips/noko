@@ -1,0 +1,519 @@
+#+build darwin
+// The eight public operations.
+package pkgstore_local
+
+import "base:runtime"
+import "core:encoding/json"
+import "core:fmt"
+import vmem "core:mem/virtual"
+import "core:slice"
+import "core:strings"
+import "core:sys/posix"
+import store "../../pkgstore"
+import view "../../pkgview"
+
+@(private)
+scope_paths :: proc(env: Env, scope: string) -> (Paths, string) {
+	switch scope {
+	case SCOPE_PROJECT:
+		return Paths{scope, join(env.cwd, STORE_DIRECTORY), env.cwd}, ""
+	case SCOPE_USER:
+		if env.home == "" {return {}, "home directory is unavailable"}
+		return Paths{scope, join(env.home, STORE_DIRECTORY), join(env.home, USER_ROOT_DIRECTORY)}, ""
+	}
+	return {}, "scope must be project or user"
+}
+
+// The directory holding the registry configuration of one scope.
+@(private)
+config_root :: proc(env: Env, scope: string) -> string {
+	return env.home if scope == SCOPE_USER else env.cwd
+}
+
+@(private)
+report :: proc(o: Options, command, verb_text: string, entries: []Entry) -> string {
+	b := strings.builder_make()
+	if !o.json {
+		for e in entries {fmt.sbprintf(&b, "%s %s %s %s\n", verb_text, e.name, e.version, e.digest)}
+		return strings.to_string(b)
+	}
+	list := make(json.Array)
+	for e in entries {
+		item := make(json.Object)
+		item["name"] = json.String(e.name)
+		item["version"] = json.String(e.version)
+		item["digest"] = json.String(e.digest)
+		append(&list, item)
+	}
+	root := make(json.Object)
+	root["command"] = json.String(command)
+	root["dryRun"] = json.Boolean(o.dry_run)
+	root["packages"] = list
+	return strings.concatenate({canonical(root), "\n"})
+}
+
+// Reconcile after a committed store change. A failure leaves the database
+// behind the lockfile, which installed runs refuse.
+@(private)
+sync_after :: proc(w: ^Work, paths: Paths) -> string {
+	if _, problem := sync_scope(w, paths); problem != "" {
+		return fmt.aprintf("package: store committed; database not synced: %s\n", problem)
+	}
+	return ""
+}
+
+@(private)
+Result :: struct {
+	out, warning, err: string,
+}
+
+@(private)
+refuse :: proc(reason: string) -> Result {
+	return {err = reason}
+}
+
+// An installed tree that still matches its pin.
+@(private)
+installed_intact :: proc(w: ^Work, paths: Paths, e: Entry) -> bool {
+	found, refused := w.services.validate(w.services.ctx, join(paths.store_root, view.installed_key(e.name)))
+	return refused == "" && found.name == e.name && found.version == e.version && found.digest == e.digest
+}
+
+@(private)
+root_candidate :: proc(w: ^Work, o: Options, paths: Paths) -> (c: Candidate, err: string) {
+	if o.target == "" {return c, "expected one package source"}
+	if remote_source(o.target) {return c, "remote package sources are not available offline"}
+	path := lexical(w.env.cwd, o.target)
+	_, found := path_kind(path)
+	configured := o.registry != "" || o.registry_url != "" || o.local_path != ""
+	if !configured && found == .Found {return admit_path(w, path)}
+	if !view.valid_package_name(o.target) {return c, strings.concatenate({"package path not found: ", path})}
+	roots, problem := registry_roots(w, o, config_root(w.env, paths.scope))
+	if problem != "" {return c, problem}
+	candidate, listed, refused := discover(w, roots, o.target)
+	if refused != "" {return c, refused}
+	if !listed {return c, strings.concatenate({"package not found in offline registry: ", o.target})}
+	return candidate, ""
+}
+
+@(private)
+install :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
+	root, problem := root_candidate(w, o, paths)
+	if problem != "" {return refuse(problem)}
+	if journal_pending(paths) {return refuse("package store has an interrupted transaction")}
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	if lock_problem != "" {return refuse(lock_problem)}
+
+	acquired := make([dynamic]Candidate)
+	append(&acquired, root)
+	if !o.no_dependencies {
+		nodes := make([dynamic]store.Node)
+		append(&nodes, store.Node{root.name, root.dependencies})
+		queue := slice.clone_to_dynamic(root.dependencies)
+		roots, roots_problem := registry_roots(w, o, config_root(w.env, paths.scope))
+		for at := 0; at < len(queue); at += 1 {
+			name := queue[at]
+			known := false
+			for n in nodes {
+				if n.name == name {known = true}
+			}
+			if known {continue}
+			// A verified installed dependency is satisfied and never rewritten.
+			if e, locked := find_entry(lock, name); locked {
+				if !installed_intact(w, paths, e) {return refuse(fmt.aprintf("installed dependency is damaged: %s", name))}
+				append(&nodes, store.Node{name, e.dependencies})
+				append(&queue, ..e.dependencies)
+				continue
+			}
+			if roots_problem != "" {return refuse(roots_problem)}
+			found, listed, refused := discover(w, roots, name)
+			if refused != "" {return refuse(refused)}
+			if !listed {return refuse(fmt.aprintf("missing dependency: %s", name))}
+			append(&acquired, found)
+			append(&nodes, store.Node{name, found.dependencies})
+			append(&queue, ..found.dependencies)
+		}
+		order, reason := store.dependency_order(nodes[:], root.name)
+		if reason == .Dependency_Cycle {return refuse("package dependency cycle")}
+		if reason != .None {return refuse("missing dependency")}
+		// Dependencies are published before the packages that name them.
+		sorted := make([dynamic]Candidate)
+		for name in order {
+			for c in acquired {
+				if c.name == name {append(&sorted, c)}
+			}
+		}
+		acquired = sorted
+	}
+
+	_, installed := find_entry(lock, root.name)
+	outcome, reason := store.decide({verb = .Install, lock_valid = true, installed = installed, overwrite = o.overwrite, dependencies_present = true})
+	if outcome != .Committed {
+		if reason == .Already_Installed {return refuse(fmt.aprintf("package %s is already installed; use --overwrite", root.name))}
+		return refuse("install refused")
+	}
+	upserts := make([dynamic]Upsert)
+	entries := make([dynamic]Entry)
+	for c in acquired {
+		e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies)
+		append(&upserts, Upsert{c, e})
+		append(&entries, e)
+	}
+	if failed := commit(w, paths, {before = lock, upserts = upserts[:]}); failed != "" {return refuse(failed)}
+	return {out = report(o, "install", "installed", entries[:]), warning = sync_after(w, paths)}
+}
+
+// Whether the pin selectors of this command agree with the locked source.
+@(private)
+selectors_agree :: proc(w: ^Work, o: Options, paths: Paths, e: Entry) -> bool {
+	if o.source != "" && lexical(w.env.cwd, o.source) != e.reference {return false}
+	if o.registry != "" && o.registry != e.registry {return false}
+	if o.local_path != "" && !within(lexical(w.env.cwd, o.local_path), e.reference) {return false}
+	if o.registry_url != "" {
+		rows, problem := registry_rows(config_root(w.env, paths.scope))
+		if problem != "" {return false}
+		matched := false
+		for row in rows {
+			if row.id == e.registry && row.url == o.registry_url {matched = true}
+		}
+		if !matched {return false}
+	}
+	return true
+}
+
+// Acquire the locked source of one entry again.
+@(private)
+reacquire :: proc(w: ^Work, paths: Paths, e: Entry) -> (c: Candidate, err: string) {
+	switch e.source_kind {
+	case KIND_SOURCE, KIND_REGISTRY:
+		c, err = admit_directory(w, e.reference, e.source_kind, e.reference)
+	case KIND_ARCHIVE:
+		c, err = admit_archive(w, e.reference, e.source_kind, e.reference)
+	case KIND_INSTALLED:
+		// Staging replaces the tree, so copy it aside before admission.
+		stage, made := new_stage(w)
+		if !made {return c, "cannot create package staging"}
+		parent, found := open_dir(stage)
+		if found != .Found {return c, "cannot create package staging"}
+		defer close_fd(parent)
+		if !copy_into(join(paths.store_root, view.installed_key(e.name)), parent, "tree") {return c, "installed package is unavailable"}
+		c, err = admit_directory(w, join(stage, "tree"), e.source_kind, e.reference)
+	case:
+		return c, "GitHub package sources are not available offline"
+	}
+	c.registry = e.registry
+	return c, err
+}
+
+@(private)
+ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Result {
+	if journal_pending(paths) {return refuse("package store has an interrupted transaction")}
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	if lock_problem != "" {return refuse(lock_problem)}
+	if !lock.present {return refuse("missing lockfile")}
+
+	selected := make([dynamic]Entry)
+	if o.target == "" {
+		append(&selected, ..lock.entries)
+	} else {
+		first, found := find_entry(lock, o.target)
+		if !found {return refuse(fmt.aprintf("package %s is not installed", o.target))}
+		append(&selected, first)
+		if with_dependencies {
+			nodes := make([]store.Node, len(lock.entries))
+			for e, i in lock.entries {nodes[i] = {e.name, e.dependencies}}
+			order, reason := store.dependency_order(nodes, o.target)
+			if reason != .None {return refuse("missing dependency in lockfile")}
+			clear(&selected)
+			for name in order {
+				e, _ := find_entry(lock, name)
+				append(&selected, e)
+			}
+		}
+	}
+
+	upserts := make([dynamic]Upsert)
+	for e in selected {
+		mismatch := fmt.aprintf("package ci lock mismatch for %s", e.name)
+		if !selectors_agree(w, o, paths, e) {return refuse(mismatch)}
+		c, problem := reacquire(w, paths, e)
+		if problem != "" {return refuse(problem)}
+		locked := store.Pin{e.name, e.version, e.digest, e.source_kind, e.reference}
+		observed := store.Pin{c.name, c.version, c.digest, c.source_kind, c.reference}
+		outcome, _ := store.decide({verb = .Ci, lock_valid = true, installed = true, pin_matches = store.pin_matches(locked, observed)})
+		if outcome != .Committed {return refuse(mismatch)}
+		append(&upserts, Upsert{c, e})
+	}
+	if failed := commit(w, paths, {before = lock, upserts = upserts[:], preserve_lock = true}); failed != "" {return refuse(failed)}
+	return {out = report(o, "ci", "replayed", selected[:]), warning = sync_after(w, paths)}
+}
+
+@(private)
+update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
+	if o.target == "" {return refuse("expected one package name")}
+	pending := journal_pending(paths)
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	if lock_problem != "" {return refuse(lock_problem)}
+	old, installed := find_entry(lock, o.target)
+	if pending {return refuse("package store has an interrupted transaction")}
+	if !installed {return refuse(fmt.aprintf("package %s is not installed", o.target))}
+
+	// A local registry update looks the name up again when a root is named.
+	c: Candidate
+	if old.source_kind == KIND_REGISTRY && o.local_path != "" {
+		found, listed, refused := discover(w, {{old.registry, lexical(w.env.cwd, o.local_path)}}, old.name)
+		if refused != "" {return refuse(refused)}
+		if !listed {return refuse(fmt.aprintf("package not found in offline registry: %s", old.name))}
+		c = found
+	} else {
+		problem: string
+		c, problem = reacquire(w, paths, old)
+		if problem != "" {return refuse(problem)}
+	}
+	if c.name != old.name {return refuse("package source now holds another package")}
+	present := true
+	for name in c.dependencies {
+		e, locked := find_entry(lock, name)
+		if !locked || !installed_intact(w, paths, e) {present = false}
+	}
+	outcome, _ := store.decide({verb = .Update, lock_valid = true, installed = true, dependencies_present = present, dry_run = o.dry_run})
+	e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies)
+	#partial switch outcome {
+	case .Planned:
+		return {out = report(o, "update", "would update", {e})}
+	case .Committed:
+		if failed := commit(w, paths, {before = lock, upserts = {{c, e}}}); failed != "" {return refuse(failed)}
+		return {out = report(o, "update", "updated", {e}), warning = sync_after(w, paths)}
+	}
+	return refuse("missing dependency")
+}
+
+@(private)
+remove :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
+	if o.target == "" {return refuse("expected one package name")}
+	pending := journal_pending(paths)
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	if lock_problem != "" {return refuse(lock_problem)}
+	old, installed := find_entry(lock, o.target)
+	nodes := make([]store.Node, len(lock.entries))
+	for e, i in lock.entries {nodes[i] = {e.name, e.dependencies}}
+	outcome, reason := store.decide({verb = .Remove, lock_valid = true, pending = pending, installed = installed, has_dependents = store.has_dependents(nodes, o.target)})
+	if outcome != .Committed {
+		#partial switch reason {
+		case .Pending_Transaction: return refuse("package store has an interrupted transaction")
+		case .Has_Dependents: return refuse(fmt.aprintf("package %s is required by another installed package", o.target))
+		}
+		return refuse(fmt.aprintf("package %s is not installed", o.target))
+	}
+	if failed := commit(w, paths, {before = lock, removal = old.name}); failed != "" {return refuse(failed)}
+	return {out = report(o, "remove", "removed", {old}), warning = sync_after(w, paths)}
+}
+
+// Never the store, a lock root or anything that contains them.
+@(private)
+destination_allowed :: proc(env: Env, paths: Paths, destination: string) -> bool {
+	if within(paths.store_root, destination) || within(destination, paths.store_root) {return false}
+	if within(destination, paths.lock_root) || within(join(env.cwd, USER_ROOT_DIRECTORY), destination) {return false}
+	if env.home != "" && within(join(env.home, USER_ROOT_DIRECTORY), destination) {return false}
+	return true
+}
+
+@(private)
+checkout :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
+	if o.target == "" {return refuse("expected one package name")}
+	if remote_source(o.target) {return refuse("GitHub checkout is not available offline")}
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	if lock_problem != "" {return refuse(lock_problem)}
+	e, installed := find_entry(lock, o.target)
+	if !installed {return refuse(fmt.aprintf("package %s is not installed", o.target))}
+	damaged := w.services.verify_scope(w.services.ctx, paths.scope)
+	outcome, _ := store.decide({verb = .Checkout, lock_valid = true, pending = journal_pending(paths), installed = true, pin_matches = damaged == ""})
+	if outcome != .Admitted {
+		return refuse(damaged if damaged != "" else "package store has an interrupted transaction")
+	}
+
+	typed := o.destination if o.destination != "" else view.installed_key(e.name)
+	destination := lexical(w.env.cwd, typed)
+	if !destination_allowed(w.env, paths, destination) {return refuse("unsafe checkout destination")}
+	parent_path, leaf := parent_of(destination)
+	parent, found := open_dir(parent_path)
+	if found != .Found || leaf == "" {return refuse("destination parent is missing or unsafe")}
+	defer close_fd(parent)
+	m, existing := stat_at(parent, leaf)
+	if existing == .Failed || existing == .Found && !is_dir(m) {return refuse("unsafe checkout destination")}
+	if existing == .Found && !o.overwrite {return refuse("destination exists; use --overwrite")}
+
+	guard, present, problem := guard_take(paths, false)
+	if problem != "" {return refuse(problem)}
+	if !present {return refuse("incomplete installation evidence: store guard")}
+	defer guard_release(&guard)
+	stage := fmt.aprintf(".noko-checkout-%d", posix.getpid())
+	backup := fmt.aprintf(".noko-checkout-old-%d", posix.getpid())
+	if _, taken := stat_at(parent, stage); taken != .Absent {return refuse("checkout staging already exists")}
+	if _, taken := stat_at(parent, backup); taken != .Absent {return refuse("checkout staging already exists")}
+	defer {
+		if _, left := stat_at(parent, stage); left == .Found {remove_tree(parent, stage)}
+	}
+	if !copy_into(join(paths.store_root, view.installed_key(e.name)), parent, stage) {return refuse("copying the package failed")}
+	copied, refused := w.services.validate(w.services.ctx, join(parent_path, stage))
+	if refused != "" {return refuse(refused)}
+	if copied.digest != e.digest {return refuse("package digest mismatch")}
+	if existing == .Found && !rename_at(parent, leaf, parent, backup) {return refuse("replacing the destination failed")}
+	if !rename_at(parent, stage, parent, leaf) {
+		if existing == .Found {_ = rename_at(parent, backup, parent, leaf)}
+		return refuse("publishing the checkout failed")
+	}
+	if existing == .Found {remove_tree(parent, backup)}
+	if !o.json {return {out = fmt.aprintf("checked out %s to %s\n", e.name, destination)}}
+	root := make(json.Object)
+	root["command"] = json.String("checkout")
+	root["name"] = json.String(e.name)
+	root["destination"] = json.String(destination)
+	return {out = strings.concatenate({canonical(root), "\n"})}
+}
+
+// JSON failures of sync are data on stdout, matching the historical command.
+@(private)
+sync_all :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
+	scope := o.scope if o.scope != "" else SCOPE_ALL
+	if scope != SCOPE_ALL && scope != SCOPE_USER && scope != SCOPE_PROJECT {
+		return 1, "", "scope must be user, project, or all"
+	}
+	// User stores are reconciled first.
+	names := [2]string{SCOPE_USER, SCOPE_PROJECT}
+	text := strings.builder_make()
+	reports := make(json.Array)
+	for name in names {
+		if scope != SCOPE_ALL && scope != name {continue}
+		// Without a home there is no user store to reconcile.
+		if name == SCOPE_USER && w.env.home == "" && scope == SCOPE_ALL {continue}
+		paths, problem := scope_paths(w.env, name)
+		if problem != "" {return 1, "", problem}
+		result, failed := sync_scope(w, paths)
+		if failed != "" {
+			if !o.json {return 1, strings.to_string(text), failed}
+			detail := make(json.Object)
+			detail["scope"] = json.String(name)
+			detail["reason"] = json.String(failed)
+			root := make(json.Object)
+			root["ok"] = json.Boolean(false)
+			root["error"] = detail
+			return 1, strings.concatenate({canonical(root), "\n"}), ""
+		}
+		if !result.present {continue}
+		d := result.delta
+		fmt.sbprintf(&text, "synced %s (%s): packages=%d inserted=%d updated=%d unchanged=%d pruned=%d\n", name, paths.store_root, result.packages, d.inserted, d.updated, d.unchanged, d.pruned)
+		item := make(json.Object)
+		item["scope"] = json.String(name)
+		item["storeRoot"] = json.String(paths.store_root)
+		item["packages"] = json.Integer(result.packages)
+		item["inserted"] = json.Integer(d.inserted)
+		item["updated"] = json.Integer(d.updated)
+		item["unchanged"] = json.Integer(d.unchanged)
+		item["pruned"] = json.Integer(d.pruned)
+		append(&reports, item)
+	}
+	if o.json {
+		root := make(json.Object)
+		root["ok"] = json.Boolean(true)
+		root["scopes"] = reports
+		return 0, strings.concatenate({canonical(root), "\n"}), ""
+	}
+	if len(reports) == 0 {return 0, "no package stores found to sync\n", ""}
+	return 0, strings.to_string(text), ""
+}
+
+@(private)
+execute_run :: proc(w: ^Work, o: Options, paths: Paths) -> (code: int, err: string) {
+	if o.target == "" {return 1, "expected one package argument"}
+	path := lexical(w.env.cwd, o.target)
+	m, found := path_kind(path)
+	ephemeral := o.verb == .Temp_Run
+	// An existing package directory or archive runs without being installed.
+	if !ephemeral && found == .Found {
+		if is_reg(m) {
+			ephemeral = strings.has_suffix(path, ARCHIVE_SUFFIX)
+		} else if is_dir(m) {
+			_, marker := read_manifest(path)
+			ephemeral = marker == ""
+		}
+	}
+	if ephemeral {
+		source, problem := ephemeral_definition(w, path)
+		if problem != "" {return 1, problem}
+		return start(w, o, paths, source, "")
+	}
+	source, digest, problem := installed_definition(w, paths, o.target)
+	if problem != "" {return 1, problem}
+	return start(w, o, paths, source, digest)
+}
+
+@(private)
+dispatch :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
+	if o.verb == .Sync {
+		status, text, problem := sync_all(w, o)
+		if problem != "" {return status, text, fmt.aprintf("package: %s\n", problem)}
+		return status, text, ""
+	}
+	paths, scope_problem := scope_paths(w.env, o.scope if o.scope != "" else SCOPE_PROJECT)
+	if scope_problem != "" {return 1, "", fmt.aprintf("package: %s\n", scope_problem)}
+	result: Result
+	switch o.verb {
+	case .Install:
+		// A locked install is a pin replay of the same source selectors.
+		if o.locked {
+			replay := o
+			replay.target = ""
+			replay.source = o.target
+			if o.target != "" && view.valid_package_name(o.target) {
+				_, found := path_kind(lexical(w.env.cwd, o.target))
+				if found != .Found {replay.target, replay.source = o.target, ""}
+			}
+			result = ci(w, replay, paths, !o.no_dependencies)
+		} else {
+			result = install(w, o, paths)
+		}
+	case .Ci: result = ci(w, o, paths, false)
+	case .Update: result = update(w, o, paths)
+	case .Remove: result = remove(w, o, paths)
+	case .Checkout: result = checkout(w, o, paths)
+	case .Run, .Temp_Run:
+		status, problem := execute_run(w, o, paths)
+		if problem != "" {return status, "", fmt.aprintf("package: %s\n", problem)}
+		return status, "", ""
+	case .Sync:
+	}
+	if result.err != "" {return 1, "", fmt.aprintf("package: %s\n", result.err)}
+	return 0, result.out, result.warning
+}
+
+// Execute one parsed command. Run verbs write their report directly.
+run :: proc(o: Options, env: Env, services: Services, allocator := context.allocator) -> Outcome {
+	arena: vmem.Arena
+	if vmem.arena_init_growing(&arena) != nil {return Outcome{code = 1}}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	w := Work{env = env, services = services}
+	defer work_destroy(&w)
+	code, out, err := dispatch(&w, o)
+	return owned(code, out, err, allocator)
+}
+
+@(private)
+owned :: proc(code: int, out, err: string, allocator: runtime.Allocator) -> Outcome {
+	o, failed := strings.clone(out, allocator)
+	if failed != nil {return Outcome{code = 1}}
+	d, again := strings.clone(err, allocator)
+	if again != nil {
+		delete(o, allocator)
+		return Outcome{code = 1}
+	}
+	return Outcome{code, o, d}
+}
+
+outcome_destroy :: proc(o: ^Outcome, allocator := context.allocator) {
+	delete(o.out, allocator)
+	delete(o.err, allocator)
+	o^ = {}
+}

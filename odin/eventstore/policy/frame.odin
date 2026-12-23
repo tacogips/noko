@@ -220,3 +220,57 @@ frame_write :: proc "contextless" (out: []u8, f: Frame_Fields) -> (n: int, ok: b
 	copy(out[at:], f.payload)
 	return at + len(f.payload), true
 }
+
+// Version 2 frame. It binds the store identity, sink and issue generation.
+//
+//   noko-delivery 2
+//   store HEX32
+//   token HEX32
+//   instance ID
+//   source ID
+//   event ID
+//   cursor N
+//   sink TAG
+//   generation N
+//   length N
+//   PAYLOAD
+Frame_Fields_V2 :: struct {
+	store:      string,
+	sink:       string,
+	generation: i64,
+	using base: Frame_Fields,
+}
+
+frame_write_v2 :: proc "contextless" (out: []u8, f: Frame_Fields_V2) -> (n: int, ok: bool) {
+	if !valid_token(f.store) || !valid_token(f.token) || !valid_id(f.sink) || f.generation <= 0 {
+		return 0, false
+	}
+	if !valid_id(f.instance) || !valid_id(f.source) || !valid_id(f.event) || f.position <= 0 || len(f.payload) > PAYLOAD_MAX {
+		return 0, false
+	}
+	at := 0
+	put(out, &at, "noko-delivery 2\nstore ") or_return
+	put(out, &at, f.store) or_return
+	put(out, &at, "\ntoken ") or_return
+	put(out, &at, f.token) or_return
+	put(out, &at, "\ninstance ") or_return
+	put(out, &at, f.instance) or_return
+	put(out, &at, "\nsource ") or_return
+	put(out, &at, f.source) or_return
+	put(out, &at, "\nevent ") or_return
+	put(out, &at, f.event) or_return
+	put(out, &at, "\ncursor ") or_return
+	put_dec(out, &at, u64(f.position)) or_return
+	put(out, &at, "\nsink ") or_return
+	put(out, &at, f.sink) or_return
+	put(out, &at, "\ngeneration ") or_return
+	put_dec(out, &at, u64(f.generation)) or_return
+	put(out, &at, "\nlength ") or_return
+	put_dec(out, &at, u64(len(f.payload))) or_return
+	put(out, &at, "\n") or_return
+	if at + len(f.payload) > len(out) {
+		return 0, false
+	}
+	copy(out[at:], f.payload)
+	return at + len(f.payload), true
+}

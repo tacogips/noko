@@ -75,6 +75,11 @@ work_mount_proc :: proc(ctx: rawptr) -> bool {
 
 // Entry for argv after `work` when it begins with serve.
 work_serve_main :: proc(tail: []string) -> int {
+	// Any --write-once token selects the separate one-edit write host. Its own
+	// parser rejects mixed modes, repeats and invalid tails with exit 2.
+	for tok in tail {
+		if tok == "--write-once" { return work_control_main(tail) }
+	}
 	if work_detail_selected(tail) { return work_detail_main(tail) }
 	opts, help, ok := work_serve_parse(tail)
 	if !ok {

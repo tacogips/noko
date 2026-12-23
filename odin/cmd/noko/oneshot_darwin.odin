@@ -66,15 +66,19 @@ oneshot_close_listener :: proc(shot: ^Oneshot) {
 	}
 }
 
+// Reads the private stdin credential of a host with its own credential form.
+Oneshot_Secret_Proc :: #type proc(ctx: rawptr, out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool
+
 // Run one attempt. The caller has initialised the session and defers
 // oneshot_close. Order: the stdin token, the mount check, the listener, the
 // announcement, then one reserved transport attempt before the deadline.
 oneshot_run :: proc(
 	shot: ^Oneshot, session: ^rs.Runtime_Session, mount_ok: Oneshot_Mount_Proc, mount_ctx: rawptr,
 	execute: transport.Execute_Proc, execute_ctx: rawptr, identify: transport.Identify_Proc, identify_ctx: rawptr,
-	limits: gql.Limits, start: time.Tick,
+	limits: gql.Limits, start: time.Tick, read_secret: Oneshot_Secret_Proc = nil, secret_ctx: rawptr = nil,
 ) -> int {
-	if !catalog_serve_secret(&shot.token) {
+	got := read_secret(secret_ctx, &shot.token) if read_secret != nil else catalog_serve_secret(&shot.token)
+	if !got {
 		_ = rs.rs_prepare(session, false)
 		return catalog_serve_fail("secret", 1)
 	}

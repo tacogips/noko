@@ -177,12 +177,24 @@ denied :: proc(r: Result, reason: Reason) -> Result {
 	return out
 }
 
+// The package test entry for the first claim rule.
+@(private)
+resolve_first_claim :: proc(s: ^Engine, req: Request) -> (mode: Mode, why: Reason) {
+	return resolve_launch_mode(s, req)
+}
+
 // Which attempt mode a Claim or Retry request asks for, or the denial reason.
 @(private = "file")
 resolve_launch_mode :: proc(s: ^Engine, req: Request) -> (mode: Mode, why: Reason) {
 	if req.op == .Claim {
 		if s.attempt_n == 0 {
-			if req.key != s.first {return .Initial, .Not_Fresh}
+			// Host recovery rotates an unclaimed reservation to a higher
+			// attempt of the same ticket. That key may take the first claim.
+			// An older attempt or another ticket stays refused.
+			if req.key.identity != s.first.identity || req.key.ticket != s.first.ticket ||
+			   req.key.attempt < s.first.attempt {
+				return .Initial, .Not_Fresh
+			}
 			return .Initial, .None
 		}
 		#partial switch s.next {
@@ -201,6 +213,7 @@ resolve_launch_mode :: proc(s: ^Engine, req: Request) -> (mode: Mode, why: Reaso
 @(private = "file")
 record_local_overflow :: proc(s: ^Engine, req: Request, now: u64, mode: Mode, idx: int, r0: Result) -> Result {
 	r := r0
+	if idx == 0 {s.first = req.key}
 	s.attempts[idx] = Attempt{
 		key = req.key, mode = mode, phase = .Closed, result = .Local_Overflow,
 		input_rev = req.input_rev, final_bytes = req.final_bytes, claim_ms = now,
@@ -277,6 +290,7 @@ launch :: proc(s: ^Engine, v: ^View, req: Request, now: u64, r0: Result) -> Resu
 		out.park = v.retry_delay_ms >= rem
 		return out
 	}
+	if idx == 0 {s.first = req.key}
 	s.attempts[idx] = Attempt{
 		key = req.key, mode = mode, phase = .Claimed, input_rev = req.input_rev,
 		final_bytes = req.final_bytes, grant_ref = req.auth.grant_ref, charge_ref = req.auth.charge_ref,

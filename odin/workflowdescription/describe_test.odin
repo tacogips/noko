@@ -1,0 +1,195 @@
+package workflowdescription
+
+import "core:mem"
+import "core:strings"
+import "core:testing"
+
+@(private="file")
+SOURCE :: `{"format":"noko-plan-1","id":"w","entryStepId":"s","nodes":[{"text":"a\u00e9\n","kind":"literal","id":"n","role":"compute"}],"steps":[{"nodeId":"n","id":"s"}],"transitions":[]}`
+
+@(private="file")
+NODE :: "{\"id\":\"n\",\"kind\":\"literal\",\"text\":\"a\u00e9\\n\"}"
+
+@(private="file")
+WORKFLOW :: `{"defaults":{},"entryStepId":"s","format":"noko-plan-1","id":"w","nodes":[` + NODE + `],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private="file")
+AGENT :: `{"format":"noko-local-v1","id":"w","entryStepId":"s","nodes":[{"id":"n","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private="file")
+ALL :: Rights{read = true, source = true}
+
+@(private="file")
+subject :: proc(source: []u8) -> Subject {
+	return {found = true, current = true, active = true, id = "w", sequence = 7, source = source}
+}
+
+@(private="file")
+bytes :: proc(text: string) -> []u8 {
+	return transmute([]u8)strings.clone(text, context.temp_allocator)
+}
+
+@(private="file")
+expect_report :: proc(t: ^testing.T, args: []string, source, want: string, loc := #caller_location) {
+	request, parsed := parse(args, context.allocator)
+	testing.expect_value(t, parsed, Parse_Result.Ok, loc = loc)
+	report, refusal := describe(request, ALL, subject(bytes(source)), context.allocator)
+	defer release(&report)
+	testing.expect_value(t, refusal, Refusal.None, loc = loc)
+	testing.expect_value(t, string(report.bytes[:]), want, loc = loc)
+}
+
+@(private="file")
+refusal_of :: proc(args: []string, source: string, rights := ALL) -> Refusal {
+	request, parsed := parse(args, context.allocator)
+	if parsed != .Ok {return .Invalid_Patch}
+	report, refusal := describe(request, rights, subject(bytes(source)), context.allocator)
+	release(&report)
+	return refusal
+}
+
+@(test)
+routes_follow_argv_tokens_alone :: proc(t: ^testing.T) {
+	claimed := [][]string{
+		{"usage"}, {"usage", "w"}, {"status", "w"}, {"status", "--bogus"}, {"status", "w", "--help"},
+		{"inspect", "w", "--scope", "auto"}, {"inspect", "--output=json", "w"}, {"inspect", "--structure"},
+	}
+	declined := [][]string{
+		{}, {"status"}, {"status", "--help"}, {"status", "-h"}, {"status", "w", "--store", "r"},
+		{"status", "--run-id=7", "w"}, {"status", "--store=r"}, {"inspect"}, {"inspect", "w"},
+		{"inspect", "a", "b"}, {"inspect", "--help"}, {"inspect", "--file", "w", "--output", "json"},
+		{"inspect", "--check-agent=1", "--scope", "auto"}, {"validate", "w"}, {"usages", "w"},
+	}
+	for args in claimed {testing.expectf(t, claims(args), "claimed %v", args)}
+	for args in declined {testing.expectf(t, !claims(args), "declined %v", args)}
+}
+
+@(test)
+grammar_is_closed :: proc(t: ^testing.T) {
+	request, ok := parse({"inspect", "--output", "json", "w", "--output=jsonl", "--strict-host", "--strict-host"}, context.allocator)
+	testing.expect(t, ok == .Ok && request.format == .Jsonl && request.strict_host && request.id == "w")
+	refused := [][]string{
+		{"usage"}, {"usage", "a", "b"}, {"usage", "../a"}, {"usage", "a/b/1"}, {"usage", "w", "--scope", "bad", "--scope", "auto"},
+		{"usage", "w", "--output", "yaml"}, {"usage", "w", "--working-dir"}, {"usage", "w", "--host="},
+		{"usage", "w", "--structure=1"}, {"usage", "w", "--mutable"}, {"usage", "w", "--session-store", "x"},
+		{"usage", "w", "-x"}, {"status", "w", "--structure"}, {"status", "w", "--executable"},
+		{"status", "w", "--node-patch", "{}"}, {"usage", "w", "--node-patch", "[]"},
+		{"usage", "w", "--node-patch", `{"n":{"model":null}}`}, {"usage", "w", "--node-patch", `{"n":{"model":" "}}`},
+		{"usage", "w", "--node-patch", `{"n":{"other":"x"}}`}, {"usage", "w", "--node-patch", `{"n":{},"n":{}}`},
+		{"usage", "w", "--node-patch", `{"n":{"effort":"max"}}`}, {"usage", "w", "--node-patch", `{} x`},
+		{"usage", "w", "--node-patch", "{", "--node-patch", "{}"},
+	}
+	for args in refused {
+		_, result := parse(args, context.allocator)
+		testing.expectf(t, result == .Usage, "refused %v", args)
+	}
+}
+
+@(test)
+projections_are_canonical :: proc(t: ^testing.T) {
+	expect_report(t, {"usage", "w", "--output", "json"}, SOURCE, WORKFLOW + "\n")
+	expect_report(t, {"inspect", "w", "--output", "jsonl"}, SOURCE, WORKFLOW + "\n")
+	expect_report(t, {"usage", "w", "--structure", "--node-patch", "{}", "--output", "json"}, SOURCE,
+		`{"id":"w","nodes":[` + NODE + `],"steps":[{"id":"s","nodeId":"n"}]}` + "\n")
+	expect_report(t, {"usage", "w", "--node-patch", `{"n":{"model":" m ","executionBackend":"museAcpAgent"}}`, "--output", "json"}, SOURCE,
+		`{"nodePayloads":{"n":{"executionBackend":"muse-acp-agent","kind":"literal","model":"m","role":"compute","text":"a` + "\u00e9" + `\n"}},"workflow":` + WORKFLOW + "}\n")
+	expect_report(t, {"status", "w", "--output", "json"}, SOURCE,
+		`{"active":true,"digest":"0000000000000000000000000000000000000000000000000000000000000000","id":"w","name":"w","revision":7,"sourceKind":"user","sourcePackage":null,"sourceScope":null}` + "\n")
+	expect_report(t, {"usage", "w", "--structure"}, AGENT,
+		"{\n  \"id\": \"w\",\n  \"nodes\": [\n    {\n      \"id\": \"n\",\n      \"kind\": \"agent\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"id\": \"s\",\n      \"nodeId\": \"n\"\n    }\n  ]\n}\n")
+}
+
+@(test)
+refusals_follow_the_guard_order :: proc(t: ^testing.T) {
+	testing.expect_value(t, refusal_of({"usage", "w"}, SOURCE, {read = true}), Refusal.Unauthorized)
+	testing.expect_value(t, refusal_of({"usage", "w"}, SOURCE, {source = true}), Refusal.Unauthorized)
+	testing.expect_value(t, refusal_of({"usage", "w", "--scope", "user"}, SOURCE), Refusal.Hidden)
+	testing.expect_value(t, refusal_of({"status", "w", "--scope", "project"}, SOURCE), Refusal.Hidden)
+	testing.expect_value(t, refusal_of({"usage", "other"}, SOURCE), Refusal.Hidden)
+	testing.expect_value(t, refusal_of({"usage", "w"}, "{}"), Refusal.Invalid)
+	testing.expect_value(t, refusal_of({"status", "w"}, "not json"), Refusal.Invalid)
+	// A step that names an absent node is an invalid reference on every verb.
+	dangling, _ := strings.replace(SOURCE, `"nodeId":"n"`, `"nodeId":"z"`, 1, context.temp_allocator)
+	testing.expect_value(t, refusal_of({"usage", "w"}, dangling), Refusal.Invalid)
+	testing.expect_value(t, refusal_of({"status", "w"}, dangling), Refusal.Invalid)
+	testing.expect_value(t, refusal_of({"usage", "w", "--node-patch", `{"absent":{}}`}, SOURCE), Refusal.Unknown_Node)
+	testing.expect_value(t, refusal_of({"usage", "w", "--node-patch", `{"n":{"model":"m"},"z":{}}`}, SOURCE), Refusal.Unknown_Node)
+	testing.expect_value(t, refusal_of({"usage", "w", "--node-patch", `{"n":{"sandbox":{}}}`}, SOURCE), Refusal.Unsupported_Sandbox)
+	testing.expect_value(t, refusal_of({"usage", "w", "--executable", "--node-patch", `{"n":{"model":"m"}}`}, SOURCE), Refusal.Unsupported_Executable)
+	testing.expect_value(t, refusal_of({"usage", "w", "--executable", "--node-patch", "{}"}, SOURCE), Refusal.None)
+	testing.expect_value(t, refusal_of({"usage", "w", "--executable"}, AGENT), Refusal.Not_Executable)
+	testing.expect_value(t, refusal_of({"usage", "w", "--host", "far", "--strict-host"}, SOURCE), Refusal.Host_Unavailable)
+	testing.expect_value(t, refusal_of({"usage", "w", "--host", "localhost", "--strict-host"}, SOURCE), Refusal.None)
+
+	stale := subject(bytes(SOURCE))
+	stale.current = false
+	elsewhere := subject(bytes(SOURCE))
+	elsewhere.authority[0] = 1
+	inactive := subject(bytes(SOURCE))
+	inactive.active = false
+	for observed, i in ([]Subject{stale, elsewhere, inactive}) {
+		report, refusal := describe({verb = .Usage, id = "w"}, ALL, observed, context.allocator)
+		release(&report)
+		testing.expect_value(t, refusal, Refusal.Inactive if i == 2 else Refusal.Hidden)
+	}
+	report, refusal := describe({verb = .Status, id = "w", format = .Json}, ALL, inactive, context.allocator)
+	defer release(&report)
+	testing.expect(t, refusal == .None && strings.has_prefix(string(report.bytes[:]), `{"active":false,`))
+}
+
+@(test)
+frozen_models_and_backend_changes_apply_to_payload_objects :: proc(t: ^testing.T) {
+	cases := []struct {payload, patch: string, want: Refusal, result: string}{
+		{`{"n":{"model":"old","modelFreeze":true}}`, `{"n":{"model":"new"}}`, .Frozen_Model, ""},
+		{`{"n":{"model":"old","modelFreeze":true}}`, `{"n":{"model":" old "}}`, .None, `{"n":{"model":"old","modelFreeze":true}}`},
+		{`{"n":{"agentSandbox":"read-only"}}`, `{"n":{"executionBackend":"official/openai-sdk"}}`, .None, `{"n":{"executionBackend":"official/openai-sdk"}}`},
+		{`{"n":{"agentSandbox":"read-only"}}`, `{"n":{"executionBackend":"codex-agent","effort":"low"}}`, .None, `{"n":{"agentSandbox":"read-only","effort":"low","executionBackend":"codex-agent"}}`},
+	}
+	for c in cases {
+		payloads, e1 := parse_document(c.payload, context.allocator)
+		patch, e2 := parse_document(c.patch, context.allocator)
+		testing.expect(t, e1 == .None && e2 == .None)
+		testing.expect_value(t, apply_patch(&payloads.root, patch.root), c.want)
+		if c.want == .None {
+			w: Writer
+			encode(&w, payloads.root, false, 0)
+			testing.expect_value(t, string(w.bytes[:]), c.result)
+			delete(w.bytes)
+		}
+		destroy_document(&payloads)
+		destroy_document(&patch)
+	}
+}
+
+@(private="file")
+Failing :: struct {backing: mem.Allocator, remaining: int}
+
+@(private="file")
+failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := cast(^Failing)data
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if f.remaining == 0 {return nil, .Out_Of_Memory}
+		f.remaining -= 1
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+every_failed_allocation_publishes_nothing :: proc(t: ^testing.T) {
+	request := Request{verb = .Usage, id = "w", has_patch = true, patch = `{"n":{"model":"m"}}`}
+	source := bytes(SOURCE)
+	for limit in 0 ..< 1000 {
+		f := Failing{context.allocator, limit}
+		report, refusal := describe(request, ALL, subject(source), {failing_proc, &f})
+		if refusal == .None {
+			testing.expect(t, limit > 0 && len(report.bytes) > 0)
+			release(&report)
+			return
+		}
+		testing.expect_value(t, refusal, Refusal.Out_Of_Memory)
+		testing.expect_value(t, len(report.bytes), 0)
+		release(&report)
+	}
+	testing.expect(t, false, "allocation failures never ended")
+}

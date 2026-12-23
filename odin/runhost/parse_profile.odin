@@ -71,7 +71,7 @@ parse_profile_grants :: proc(req: Request, rest: []string) -> (Request, Parse_Ki
 			return {}, .Usage
 		}
 		if tok[0] != '-' {
-			if out.op != .Run {
+			if out.op != .Run || out.has_snapshot {
 				return {}, .Usage
 			}
 			have_file = true
@@ -162,7 +162,7 @@ parse_profile_grants :: proc(req: Request, rest: []string) -> (Request, Parse_Ki
 	if !have_auth || !have_workdir || !have_default || out.profile_count == 0 {
 		return {}, .Usage
 	}
-	if out.op == .Run && !have_file {
+	if out.op == .Run && !have_file && !out.has_snapshot {
 		return {}, .Usage
 	}
 	ids: [ms.MAX_PROFILES]ms.Profile_ID

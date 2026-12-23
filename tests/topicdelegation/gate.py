@@ -164,7 +164,7 @@ def main():
     # Real executables over private stores, debug and optimized.
     for mode, extra in (("none", ["-debug"]), ("speed", [])):
         noko, forge = work / f"noko-{mode}", work / f"forge-{mode}"
-        run("build-noko-" + mode, ["odin", "build", "odin/cmd/noko", "-vet",
+        run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                    "-vet-packages:main,operator,workcli,workplan,workview", f"-o:{mode}", *extra,
                                    f"-out:{noko}"])
         run("build-forge-" + mode, ["odin", "build", TESTS / "forge", "-vet", f"-o:{mode}", *extra, f"-out:{forge}"])

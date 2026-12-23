@@ -254,6 +254,24 @@ unsupported_route_and_bad_key_fail_closed :: proc(t: ^testing.T) {
 }
 
 @(test)
+foreign_or_misplaced_rows_fail_closed :: proc(t: ^testing.T) {
+	for r in ([?]fr.Grant_Route{.Claude_Code, .Muse_Acp}) {
+		c := new_collector()
+		defer free(c)
+		collect(c, snap(tk(1), full(1, 2, 3, 0.5), r))
+		c.rows[0].ticket.run_id = 2
+		_, foreign_code := line_of(t, c)
+		testing.expect_value(t, foreign_code, fr.Code.Internal)
+
+		c.rows[0].ticket.run_id = RUN
+		c.rows[1] = c.rows[0]
+		c.rows[0] = {}
+		_, misplaced := line_of(t, c)
+		testing.expect_value(t, misplaced, fr.Code.Internal)
+	}
+}
+
+@(test)
 short_buffers_and_allocation_failure :: proc(t: ^testing.T) {
 	c := new_collector()
 	defer free(c)

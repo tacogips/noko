@@ -358,6 +358,8 @@ Scoped_Policy :: struct {
 	device, inode: u64,
 	revision:      tp.Revision,
 	life:          tp.Lifecycle,
+	policy:        tp.Policy,
+	repository:    tp.Repository,
 }
 
 // Run `use` while the shared policy lock is held, so no edit can change the
@@ -372,7 +374,7 @@ with_policy :: proc(dir_fd: i32, bot: tp.MainBot_ID, id: tp.Topic_ID, ctx: rawpt
 	if why != .None {return why}
 	m, ok := fd_meta(sess.dir)
 	if !ok {return .IO}
-	use(ctx, Scoped_Policy{device = m.device, inode = m.inode, revision = view.revision, life = view.life})
+	use(ctx, Scoped_Policy{device = m.device, inode = m.inode, revision = view.revision, life = view.life, policy = view.policy, repository = view.repository})
 	return .None
 }
 

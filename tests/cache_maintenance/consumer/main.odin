@@ -1,0 +1,377 @@
+// Independent public consumer of odin/cache and odin/workflowcache over real
+// private files. "scenarios ROOT" asserts the contracts. "fault-publish ROOT"
+// and "fault-commit ROOT" exit 86 inside a write when built with CACHE_FAULTS.
+package main
+
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+import cache "../../../odin/cache"
+import policy "../../../odin/cachepolicy"
+import workflow "../../../odin/workflowcache"
+
+NOW :: i64(1_700_000_000_000)
+FETCHED :: "2023-11-14T22:13:20.000Z"
+
+failures: int
+
+check :: proc(ok: bool, label: string, loc := #caller_location) {
+	if !ok {
+		failures += 1
+		fmt.eprintln("check failed:", label, loc)
+	}
+}
+
+entry :: proc(key: string, value := 1, protected := false) -> cache.Put {
+	return {key = key, fetched_at = FETCHED, payload = fmt.tprintf(`{{"value":%d}}`, value), protect = protected}
+}
+
+subdir :: proc(root, name: string) -> cache.Store {
+	path := strings.concatenate({root, "/", name}, context.temp_allocator)
+	_ = posix.mkdir(strings.clone_to_cstring(path, context.temp_allocator), transmute(posix.mode_t)u16(0o700))
+	return {root = path}
+}
+
+store_rows :: proc(store: cache.Store, id, scope: string, rows: []cache.Put, now := NOW) -> (first: string, err: cache.Error) {
+	result := cache.put(store, id, scope, rows, now) or_return
+	defer cache.destroy_result(&result)
+	if len(result.results) > 0 && result.results[0].has_entry {
+		first = strings.clone(result.results[0].entry.revision, context.temp_allocator)
+	}
+	return
+}
+
+// Status, revision and protection of each key without touching access order.
+state :: proc(store: cache.Store, id, scope: string, keys: []string, now := NOW) -> string {
+	result, err := cache.get(store, id, scope, keys, now, touch = false)
+	if err != .None {
+		return fmt.tprintf("error %v", err)
+	}
+	defer cache.destroy_result(&result)
+	b := strings.builder_make(context.temp_allocator)
+	for item in result.results {
+		fmt.sbprintf(&b, "%s:%s:%s:%v;", item.key, item.status, item.entry.revision, item.entry.protect)
+	}
+	fmt.sbprintf(&b, "%d/%d/%d", result.stats.policy.ttl_seconds, result.stats.policy.max_bytes, result.stats.entry_count)
+	return strings.to_string(b)
+}
+
+statuses :: proc(store: cache.Store, id, scope: string, keys: []string, now := NOW) -> string {
+	result, err := cache.get(store, id, scope, keys, now, touch = false)
+	if err != .None {
+		return fmt.tprintf("error %v", err)
+	}
+	defer cache.destroy_result(&result)
+	b := strings.builder_make(context.temp_allocator)
+	for item in result.results {
+		fmt.sbprintf(&b, "%s ", item.status)
+	}
+	return strings.clone(strings.trim_space(strings.to_string(b)), context.temp_allocator)
+}
+
+golden :: proc(root: string) {
+	store := subdir(root, "golden")
+	row := cache.Put{key = "é/\"", fetched_at = "2023-11-15T07:13:20+09:00", payload = `{"line":"x\n/y\u0001"}`}
+	revision, err := store_rows(store, "golden", "scope", {row})
+	check(err == .None && revision == "8265d0f3c9646c182a5012d7f60ea478b359debcca49a83592a6ca02d26cb8ea", "golden revision")
+	other, _ := store_rows(store, "golden", "other", {row})
+	check(other != "" && other != revision, "revision depends on scope")
+}
+
+rollback :: proc(root: string) {
+	store := subdir(root, "rollback")
+	a, err := store_rows(store, "c", "s", {entry("a", 1, true), entry("b", 2)})
+	check(err == .None, "seed rows")
+	before := state(store, "c", "s", {"a", "b"})
+	check(statuses(store, "c", "other", {"a"}) == "miss", "scope isolation")
+
+	zero := strings.repeat("0", 64, context.temp_allocator)
+	_, delete_err := cache.delete_entries(store, "c", "s", {{"a", a}, {"b", zero}}, NOW)
+	check(delete_err == .Revision_Conflict, "late delete conflict")
+	check(state(store, "c", "s", {"a", "b"}) == before, "delete rolled back")
+
+	_, reconcile_err := cache.reconcile(store, "c", "s", fmt.tprintf(`[{{"key":"b","revision":"%s"}}]`, zero), NOW)
+	check(reconcile_err == .Revision_Conflict, "stale reference")
+	check(state(store, "c", "s", {"a", "b"}) == before, "reconcile rolled back")
+
+	_, protect_err := cache.protect(store, "c", "s", {{"a", a, false}, {"absent", a, true}}, NOW)
+	check(protect_err == .Revision_Conflict, "protect requires a live row")
+	check(state(store, "c", "s", {"a", "b"}) == before, "protect rolled back")
+
+	_, shrink_err := cache.configure(store, "c", {1000, 100}, NOW)
+	check(shrink_err == .Protected_Capacity, "protected policy shrink")
+	check(state(store, "c", "s", {"a", "b"}) == before, "shrink rolled back")
+
+	_, get_err := cache.get(store, "c", "s", {"a"}, NOW, 1)
+	check(get_err == .Oversized, "oversized get")
+	check(state(store, "c", "s", {"a", "b"}) == before, "get rolled back")
+
+	stale := entry("a", 9)
+	stale.fetched_at = "2023-11-14T22:13:19.000Z"
+	_, stale_err := cache.put(store, "c", "s", {entry("n"), stale}, NOW)
+	check(stale_err == .Invalid, "newer row wins")
+	check(state(store, "c", "s", {"a", "b"}) == before, "put rolled back")
+}
+
+eviction :: proc(root: string) {
+	store := subdir(root, "eviction")
+	configured, err := cache.configure(store, "c", {86400, 1100}, NOW)
+	check(err == .None, "configure")
+	cache.destroy_result(&configured)
+	_, _ = store_rows(store, "c", "s", {entry("a", 1, true), entry("b", 2)})
+	_, _ = store_rows(store, "c", "s", {entry("c", 3)})
+	check(statuses(store, "c", "s", {"a", "b", "c"}) == "hit miss hit", "protected row survives")
+
+	touched := subdir(root, "touched")
+	configured, err = cache.configure(touched, "c", {86400, 1100}, NOW)
+	check(err == .None, "configure")
+	cache.destroy_result(&configured)
+	_, _ = store_rows(touched, "c", "s", {entry("a"), entry("b")})
+	hit, hit_err := cache.get(touched, "c", "s", {"a"}, NOW)
+	check(hit_err == .None, "touching get")
+	cache.destroy_result(&hit)
+	_, _ = store_rows(touched, "c", "s", {entry("c")})
+	check(statuses(touched, "c", "s", {"a", "b", "c"}) == "hit miss hit", "access order")
+
+	ttl := subdir(root, "ttl")
+	_, _ = store_rows(ttl, "c", "s", {entry("a", 1, true)})
+	short, short_err := cache.configure(ttl, "c", {1, 10000}, NOW + 1000)
+	check(short_err == .None && short.stats.expired_count == 1 && short.stats.entry_count == 0, "expiry ignores protection")
+	cache.destroy_result(&short)
+	long, long_err := cache.configure(ttl, "c", {86400, 10000}, NOW + 1000)
+	check(long_err == .None && long.stats.entry_count == 0, "no resurrection")
+	cache.destroy_result(&long)
+}
+
+exchange_once :: proc(store: cache.Store, expected: Maybe(string)) -> (string, cache.Error) {
+	revision, err := cache.exchange(store, "cache", "scope", entry("key"), expected, NOW, 1024)
+	return strings.clone(string(revision[:]), context.temp_allocator), err
+}
+
+exchange :: proc(root: string) {
+	store := subdir(root, "exchange")
+	first, e1 := exchange_once(store, nil)
+	second, e2 := exchange_once(store, first)
+	check(e1 == .None && e2 == .None && first != second, "two exchanges")
+	_, stale := exchange_once(store, first)
+	check(stale == .Revision_Conflict, "stale exchange")
+	ordinary, put_err := store_rows(store, "cache", "scope", {entry("key")})
+	check(put_err == .None, "ordinary put")
+	_, after_put := exchange_once(store, second)
+	check(after_put == .Revision_Conflict, "put ends the exchange revision")
+	removed, delete_err := cache.delete_entries(store, "cache", "scope", {{"key", ordinary}}, NOW)
+	check(delete_err == .None && removed.deleted_count == 1, "delete")
+	cache.destroy_result(&removed)
+	third, e3 := exchange_once(store, nil)
+	check(e3 == .None && third != first && third != second, "no reuse after delete")
+	_, small := cache.exchange(store, "cache", "scope", entry("key"), third, NOW, 10)
+	check(small == .Oversized, "output budget")
+	again, e4 := exchange_once(store, third)
+	check(e4 == .None && again != third, "refused output published nothing")
+}
+
+Ticks :: struct {
+	values: []i64,
+	at:     int,
+}
+
+tick :: proc(data: rawptr) -> i64 {
+	ticks := cast(^Ticks)data
+	value := ticks.values[ticks.at]
+	ticks.at += 1
+	return value
+}
+
+maintenance :: proc(root: string) {
+	store := subdir(root, "maintain")
+	_, _ = store_rows(store, "a", "s", {entry("x")})
+	_, _ = store_rows(store, "b", "s", {entry("x")})
+	ticks := Ticks{values = {0, 0, 1_000_000_000}}
+	report, err := cache.maintain(store, {"b", "a", "missing"}, NOW + 86_400_000, 1_000_000_000, {&ticks, tick})
+	check(err == .None, "maintain")
+	check(report.status == "deferred" && report.cache_count == 1 && report.deferred_cache_count == 1, "deadline equality defers")
+	check(report.skipped_cache_count == 1 && report.expired_entry_count == 1, "missing is skipped")
+	cache.destroy_maintenance(&report)
+	_, duplicate := cache.maintain(store, {"a", "a"}, NOW, 1)
+	check(duplicate == .Invalid, "duplicate id")
+}
+
+clock :: proc(data: rawptr) -> i64 {
+	return NOW
+}
+
+call :: proc(host: workflow.Host, builtin, input: string, config := "", workflow_id := "flow", cancelled := false) -> (string, cache.Error) {
+	out, handled, err := workflow.execute(host, {builtin = builtin, workflow_id = workflow_id, input = input, config = config, cancelled = cancelled})
+	defer if len(out) > 0 {
+		delete(out)
+	}
+	check(handled, "cache builtin handled")
+	return strings.clone(out, context.temp_allocator), err
+}
+
+workflows :: proc(root: string) {
+	store := subdir(root, "workflow")
+	host := workflow.Host{store = store, workflow_id = "flow", allowed_scopes = {"shared"}, maintenance_ids = {"retrieval-cache", "x-gateway-a"}, now_ms = clock}
+
+	out, err := call(host, "noko/cache-put", fmt.tprintf(`{{"key":"k","fetchedAt":"%s","payload":{{"b":1,"a":2}}}}`, FETCHED))
+	check(err == .None && strings.contains(out, `"status":"stored"`), "workflow put")
+	// The store API reads what the workflow wrote.
+	check(statuses(store, "retrieval-cache", "flow", {"k"}) == "hit", "cross read")
+
+	templated, template_err := call(host, "noko/cache-get", `{"wanted":{"list":["k"]},"key":"absent"}`, `{"keys":"{{ input.wanted.list }}"}`)
+	check(template_err == .None && strings.contains(templated, `"payload":{"a":2,"b":1}`), "template and config precedence")
+
+	for refused in ([]struct {
+		builtin, input, config, workflow: string,
+		cancelled:                        bool,
+	} {
+		{"noko/cache-get", `{"key":"k"}`, "", "other", false},
+		{"noko/cache-get", `{"key":"k"}`, "", "", false},
+		{"noko/cache-get", `{"key":"k"}`, "", "flow", true},
+		{"noko/cache-get", `{"key":"k","root":"/"}`, "", "flow", false},
+		{"noko/cache-get", `{"key":"k"}`, `{"cacheRoot":"a"}`, "flow", false},
+		{"noko/cache-get", `{"key":"k","scope":"foreign"}`, "", "flow", false},
+		{"noko/cache-get", `{"key":"k","scope":"x-plugin-a"}`, "", "flow", false},
+		{"noko/cache-get", `{"key":"k","cacheId":"x-gateway-a"}`, "", "flow", false},
+		{"noko/cache-get", `{}`, `{"key":"{{missing}}"}`, "flow", false},
+		{"noko/cache-get", `{"key":"k"}`, `{"key":"{{key"}`, "flow", false},
+		{"noko/cache-maintain", `{"cacheIds":["ungranted"]}`, "", "flow", false},
+		{"noko/cache-maintain", `{"cacheIds":["retrieval-cache"],"maxDurationSeconds":0}`, "", "flow", false},
+		{"noko/cache-protect", `{}`, "", "flow", false},
+		{"noko/cache-exchange", fmt.tprintf(`{{"key":"k","fetchedAt":"%s","payload":1}}`, FETCHED), "", "flow", false},
+	}) {
+		_, refusal := call(host, refused.builtin, refused.input, refused.config, refused.workflow, refused.cancelled)
+		check(refusal == .Invalid, refused.input)
+	}
+
+	granted, granted_err := call(host, "noko/cache-get", `{"keys":["k"],"scope":"shared"}`)
+	check(granted_err == .None && strings.contains(granted, `"status":"miss"`), "granted scope is separate")
+	report, report_err := call(host, "noko/cache-maintain", `{"cacheIds":["retrieval-cache","x-gateway-a"],"maxDurationSeconds":1.5}`)
+	check(report_err == .None && strings.contains(report, `"cacheCount":1`) && strings.contains(report, `"skippedCacheCount":1`), "granted maintenance")
+	exchanged, exchange_err := call(host, "noko/cache-exchange", fmt.tprintf(`{{"key":"fresh","fetchedAt":"%s","payload":null,"expectedRevision":null}}`, FETCHED))
+	check(exchange_err == .None && strings.has_prefix(exchanged, `{"revision":"00000000000000000000000000000000`), "workflow exchange")
+
+	_, handled, unrelated := workflow.execute(host, {builtin = "noko/other", workflow_id = "flow", input = "{}"})
+	check(!handled && unrelated == .None, "unrelated call is delegated")
+}
+
+// The remaining workflow built-ins, the request version and the template budget.
+lifecycle :: proc(root: string) {
+	store := subdir(root, "lifecycle")
+	host := workflow.Host{store = store, workflow_id = "flow", now_ms = clock}
+
+	_, put_err := call(host, "noko/cache-put", fmt.tprintf(`{{"entries":[{{"key":"a","fetchedAt":"%s","payload":1}}]}}`, FETCHED))
+	check(put_err == .None, "workflow batch put")
+	saved, get_err := cache.get(store, "retrieval-cache", "flow", {"a"}, NOW, touch = false)
+	if get_err != .None || len(saved.results) != 1 || !saved.results[0].has_entry {
+		check(false, "saved workflow revision")
+		return
+	}
+	revision := strings.clone(saved.results[0].entry.revision, context.temp_allocator)
+	cache.destroy_result(&saved)
+
+	protected, protect_err := call(host, "noko/cache-protect", fmt.tprintf(`{{"entries":[{{"key":"a","revision":"%s","protectFromEviction":true}}]}}`, revision))
+	check(protect_err == .None && strings.contains(protected, `"status":"protected"`), "workflow protect")
+	released, release_err := call(host, "noko/cache-reconcile", `{"references":[]}`)
+	check(release_err == .None && strings.contains(released, `"status":"released"`), "workflow reconcile")
+
+	_, retain_err := call(host, "noko/cache-put", fmt.tprintf(`{{"key":"b","fetchedAt":"%s","payload":2,"retainedReferences":[{{"key":"a","revision":"%s"}}]}}`, FETCHED, revision))
+	check(retain_err == .None, "workflow retained put")
+	kept, kept_err := call(host, "noko/cache-get", `{"key":"a"}`)
+	check(kept_err == .None && strings.contains(kept, `"protectFromEviction":true`), "retained references protect")
+
+	deleted, delete_err := call(host, "noko/cache-delete", fmt.tprintf(`{{"key":"a","expectedRevision":"%s"}}`, revision))
+	check(delete_err == .None && strings.contains(deleted, `"deletedCount":1`), "workflow delete")
+	configured, configure_err := call(host, "noko/cache-configure", `{"ttlSeconds":60,"maxBytes":10000}`)
+	check(configure_err == .None && strings.contains(configured, `"ttlSeconds":60`), "workflow configure")
+	pruned, prune_err := call(host, "noko/cache-prune", `{}`)
+	check(prune_err == .None && strings.contains(pruned, `"results":[]`), "workflow prune")
+
+	output, handled, version_err := workflow.execute(host, {builtin = "noko/cache-get", workflow_id = "flow", input = `{"key":"b"}`, version = "1"})
+	check(handled && version_err == .None && len(output) > 0, "version one")
+	delete(output)
+	_, _, other_version := workflow.execute(host, {builtin = "noko/cache-get", workflow_id = "flow", input = `{"key":"b"}`, version = "2"})
+	check(other_version == .Invalid, "unknown version")
+
+	big := strings.repeat("x", 600_000, context.temp_allocator)
+	input := strings.concatenate({`{"key":"b","big":"`, big, `"}`}, context.temp_allocator)
+	_, within := call(host, "noko/cache-get", input, `{"unused":"{{big}}"}`)
+	check(within == .None, "template within budget")
+	_, over := call(host, "noko/cache-get", input, `{"unused":"{{big}}{{big}}"}`)
+	check(over == .Invalid, "template over budget")
+}
+
+expired_reason :: proc(root: string) {
+	store := subdir(root, "expired")
+	_, _ = store_rows(store, "c", "s", {entry("a", 1, true)})
+	result, err := cache.get(store, "c", "s", {"a", "none"}, NOW + 86_400_000)
+	check(err == .None && len(result.results) == 2, "expired get")
+	if err != .None {
+		return
+	}
+	defer cache.destroy_result(&result)
+	check(result.results[0].status == "miss" && result.results[0].reason == "expired", "expired reason")
+	check(result.results[1].reason == "notFound", "absent reason")
+	check(result.stats.expired_count == 1 && result.stats.entry_count == 0, "get expires protected rows")
+}
+
+// The CLI checks read these stores under the real clock, so fault rows use it.
+current :: proc(key: string) -> (row: cache.Put, now: i64) {
+	now = time.to_unix_nanoseconds(time.now()) / 1_000_000
+	row = entry(key)
+	row.fetched_at = policy.format_ms(now, context.temp_allocator)
+	return
+}
+
+fault :: proc(root: string, point: cache.Fault) {
+	// Exits inside the write.
+	store := cache.Store{root = root, fault = point}
+	id := "crash" if point == .Before_Publish else "staged"
+	row, now := current("interrupted")
+	_, _ = store_rows(store, id, "s", {row}, now)
+	fmt.eprintln("fault point was not reached")
+	os.exit(1)
+}
+
+main :: proc() {
+	if len(os.args) != 3 {
+		os.exit(2)
+	}
+	mode, root := os.args[1], os.args[2]
+	switch mode {
+	case "fault-publish":
+		fault(root, .Before_Publish)
+	case "fault-commit":
+		// An admitted database exists before the interrupted write.
+		row, now := current("kept")
+		_, err := store_rows({root = root}, "staged", "s", {row}, now)
+		if err != .None {
+			os.exit(1)
+		}
+		fault(root, .Before_Commit)
+	}
+	if mode != "scenarios" {
+		os.exit(2)
+	}
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	context.allocator = mem.tracking_allocator(&track)
+	golden(root)
+	rollback(root)
+	eviction(root)
+	exchange(root)
+	maintenance(root)
+	workflows(root)
+	lifecycle(root)
+	expired_reason(root)
+	for _, leak in track.allocation_map {
+		fmt.eprintln("leak", leak.location, leak.size)
+	}
+	if failures != 0 || len(track.allocation_map) != 0 || len(track.bad_free_array) != 0 {
+		os.exit(1)
+	}
+	fmt.println("cache consumer ok")
+}

@@ -27,7 +27,7 @@ named_metadata :: proc "contextless" (dir: i32, name: cstring) -> (Metadata, boo
  if dir < 0 || name == nil {return {}, false}
  for attempt in 0..=16 {
   s: posix.stat_t
-  if posix.fstatat(posix.FD(dir), name, &s, {.SYMLINK_NOFOLLOW}) == .OK {return stat_metadata(s)}
+  if sys_lstatat(posix.FD(dir), name, &s) == .OK {return stat_metadata(s)}
   if io_errno()^ != 4 || attempt == 16 {return {}, false}
  }
  return {}, false

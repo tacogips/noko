@@ -8,6 +8,7 @@ package runhost
 
 import fr "../flowrun"
 import ms "../modelswitch"
+import ph "../planhost"
 import rs "../runstate"
 import st "../runstore"
 import "core:mem"
@@ -20,9 +21,19 @@ Operation :: enum u8 {
 	Model_Inspect,
 	Model_Set,
 	Continue,
+	Reconcile,
 }
 
 MAX_MODEL_STEPS :: 128
+
+// Version two views list every unresolved dispatch. Two slots bound the
+// scheduler, and the count is checked at the call so truncation fails closed.
+MAX_PENDING :: 2
+
+HELP_RECONCILE :: "usage: noko workflow reconcile --store ROOT --run-id ID --revision REV --digest HEAD --operation OP --dispatch-revision N --dispatch-digest HASH --confirm-failure [GRANT]\n" +
+	"Fails a paused run opened with --pause-uncertain after the operator decides the one open\n" +
+	"dispatch cannot be confirmed. It does not attest remote failure or success and never retries.\n" +
+	"Read REV, HEAD, OP, N and HASH from noko workflow status. Digests and OP are 64 lowercase hex digits.\n"
 
 HELP_MODEL_INSPECT :: "usage: noko workflow model inspect --store ROOT --run-id ID\n" +
 	"Prints the sealed models, per-step desired and last dispatched model, and the\n" +
@@ -39,8 +50,8 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"\n" +
 	"Launch-profile mode (per-step provider and model): replace --model NAME with --profile ID.\n" +
 	"usage: noko workflow model set --store ROOT --run-id ID --if-revision N --step STEP [--step STEP ...] --profile ID\n" +
-	"IDs are exactly claude (Claude Code, " + ms.CLAUDE_PROFILE_MODEL + ", medium), codex (Codex, gpt-6.3-astra, medium)\n" +
-	"and agy (Antigravity, gemini-4-neon). The ID must be in the catalog sealed by the run.\n" +
+	"IDs are exactly claude (Claude Code, " + ms.CLAUDE_PROFILE_MODEL + ", medium), codex (Codex, " + ms.CODEX_PROFILE_MODEL + ", medium)\n" +
+	"and agy (Antigravity, " + ms.AGY_PROFILE_MODEL + "). The ID must be in the catalog sealed by the run.\n" +
 	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --workdir \"$WD\" --default-profile claude --profile claude \"$C\" \"$CH\" --profile codex \"$X\" \"$XH\" --profile agy \"$A\" \"$AS\" \"$FILE\"\n" +
 	"         --profile ID EXECUTABLE PRIVATE_ROOT is repeated one to three times with distinct IDs; PRIVATE_ROOT is a\n" +
 	"         stable private parent directory (mode 0700, owned by you); each dispatch uses a fresh child of it.\n" +
@@ -52,7 +63,7 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"limits:  at most 3 profiles, 64 successful requests and 128 step indices per run; a request applies only to dispatches\n" +
 	"         committed after its anchor, never to work already dispatched.\n"
 
-HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
+HELP_RUN    :: "usage: noko workflow run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE\n"
 HELP_STATUS :: "usage: noko workflow status --store ROOT --run-id ID\n"
 HELP_CANCEL :: "usage: noko workflow cancel --store ROOT --run-id ID\n"
 HELP_RESUME :: "usage: noko workflow resume --store ROOT --run-id ID [GRANT]\n"
@@ -105,8 +116,31 @@ Request :: struct {
 	// Run only. Zero value means no stall policy was requested.
 	progress:      Progress_Request,
 	// Run and Resume only. Selects the durable window mode (window_admit.odin).
-	// Never combined with a progress policy.
+	// Never combined with a progress policy, the version two contract or
+	// catalog selection.
 	durable_window: bool,
+	// Run and Resume only. Zero value means no prompt repair opt-in.
+	prompt:        Prompt_Options,
+	// Run only: select the version two contract at creation. Never read on reopen.
+	pause_uncertain: bool,
+	// Reconcile only. Every field is parsed from canonical argv text.
+	reconcile:     Reconcile_Args,
+	// Catalog selection. Run starts from has_snapshot instead of file. Resume
+	// may resupply inputs for a catalog binding. The ID and the values borrow
+	// argv or the typed caller for the whole call.
+	has_snapshot:  bool,
+	snapshot:      Catalog_Coord,
+	inputs:        ph.Input_Set,
+}
+
+// The operator's inspected coordinates. None of them is trusted on its own.
+// The store rechecks each against the selected image.
+Reconcile_Args :: struct {
+	head_revision:     u64,
+	head_digest:       st.Digest,
+	operation:         rs.Operation_Id,
+	dispatch_revision: u64,
+	dispatch_digest:   st.Digest,
 }
 
 Parse_Kind :: enum u8 {
@@ -128,6 +162,7 @@ operation_name :: proc "contextless" (op: Operation) -> string {
 	case .Model_Inspect: return "model inspect"
 	case .Model_Set: return "model set"
 	case .Continue: return "continue"
+	case .Reconcile: return "reconcile"
 	}
 	return "run"
 }
@@ -141,6 +176,7 @@ help_text :: proc "contextless" (op: Operation) -> string {
 	case .Model_Inspect: return HELP_MODEL_INSPECT
 	case .Model_Set: return HELP_MODEL_SET
 	case .Continue: return HELP_CONTINUE
+	case .Reconcile: return HELP_RECONCILE
 	}
 	return HELP_RUN
 }
@@ -195,9 +231,13 @@ View :: struct {
 	has_plan:        bool,
 	plan_revision:   [32]u8,
 	plan_instance:   [32]u8,
-	active:          [2]rs.Active,
+	// Catalog runs only. The verified snapshot token bytes.
+	has_snapshot:    bool,
+	snapshot:        [CATALOG_SNAPSHOT_MAX]u8,
+	snapshot_n:      int,
+	active:         [fr.MAX_CONCURRENCY]rs.Active,
 	active_count:    int,
-	receipts:        [256]rs.Receipt,
+	receipts:        [fr.MAX_BUDGET]rs.Receipt,
 	receipt_count:   int,
 	terminal:        rs.Terminal,
 	has_terminal:    bool,
@@ -206,8 +246,20 @@ View :: struct {
 	has_pending:     bool,
 	pending_key:     rs.Key,
 	pending_revision: u64,
-	pending_prompt:  [128]u8,
+	pending_prompt:  [fr.MAX_QUESTION_PROMPT_BYTES]u8,
 	pending_prompt_len: int,
+	// Version two only. Version one views never carry these fields.
+	v2:              bool,
+	paused:          bool,
+	pending:         [MAX_PENDING]Pending_View,
+	pending_count:   int,
+}
+
+// One unresolved dispatch with the chain digest of its Dispatch frame, which
+// the operator copies into a reconcile command.
+Pending_View :: struct {
+	item:   rs.Pending,
+	digest: st.Digest,
 }
 
 Report_Kind :: enum u8 {
@@ -238,6 +290,8 @@ Report :: struct {
 	unknown_prop_digest: st.Digest,
 	unknown_resolution: st.Resolution,
 	has_resolution: bool,
+	// Reconcile only. True when this command committed the operator failure.
+	reconciled: bool,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in

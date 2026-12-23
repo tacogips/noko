@@ -23,7 +23,7 @@ append :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Workspace, 
  active: ^rs.Workspace
  if owner != nil {active = owner.workspace}
  defer if result.status.reason != .None && scratch != nil && scratch != current && scratch != active {mem.zero_explicit(scratch, size_of(rs.Workspace))}
- if command.event.op == .Recover || command.event.reason == .Exhausted {result.status = {reason = .Invalid, phase = .Validate}; return}
+ if command.event.op == .Recover || command.event.op == .Reconcile || command.event.reason == .Exhausted {result.status = {reason = .Invalid, phase = .Validate}; return}
  return append_internal(owner, token, stamp, current, binding, sample, command, record, reader, ctx, scratch, false, cancel, cancel_ctx)
 }
 
@@ -44,9 +44,17 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  }
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
- if binding.plan == nil || binding.plan != owner.plan || (binding.mode == .Window) != (window != nil) {result.status.reason = .Invalid; return}
+ if binding.plan == nil || binding.plan != owner.plan || (binding.mode == .Window) != (window != nil) ||
+    !format_valid(binding.contract, binding.mode, current.header.monitored) {result.status.reason = .Invalid; return}
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
  if owner.recovery_required && !recovery && !(command.event.op == .Stop && command.event.reason == .Clock_Lost) {result.status.reason = .Invalid; return}
+ // The binding, the workspace and the image must all name one contract.
+ if binding.contract != workspace_contract(current) {result.status.reason = .Identity_Mismatch; return}
+ // An open dispatch from an earlier owner is uncertain. Nothing may schedule,
+ // progress or settle around it. Only a stop, recovery or the one reconcile
+ // entry can commit. Reconcile reaches here only through reconcile().
+ if owner.paused_uncertain && command.event.op != .Stop && command.event.op != .Recover && command.event.op != .Reconcile {result.status.reason = .Invalid; return}
+ if command.event.op == .Reconcile && (!recovery || !owner.paused_uncertain) {result.status.reason = .Invalid; return}
  dir, opened := open_run_directory(owner, token, stamp.identity.run_id)
  if opened.reason != .None {result.status = opened; return}
  defer if result.status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
@@ -56,7 +64,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  defer posix.close(posix.FD(source))
  header, selected, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
  if valid != .None {result.status.reason = valid; return}
- if header != current.header || selected.mode != binding.mode {result.status.reason = .Identity_Mismatch; return}
+ if header != current.header || selected.mode != binding.mode || selected.contract != binding.contract {result.status.reason = .Identity_Mismatch; return}
  if reason = compare_head(stamp, selected); reason != .None {result.status.reason = reason; return}
  if window != nil {
   reason = validate_window_transition(current, binding, record, window, window_ctx, scratch)
@@ -122,6 +130,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  successor, reason = install_cursor(owner, token, i32(posix.getpid()), scratch, summary)
  if reason != .None {owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return}
  owner.plan = binding.plan
+ if summary.terminal.cause != .None {owner.paused_uncertain = false}
  result.status.revision = summary.revision
  return
 }

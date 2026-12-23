@@ -22,9 +22,10 @@ release_snapshot :: proc(s: ^Loaded_Snapshot) {
  s^ = {}
 }
 
-// The caller owns a read transaction and keeps the authority stable throughout.
+// Check stored framing, content length and source hash. No parameter is bound
+// and no plan is compiled. The caller owns a transaction and the result.
 @(private)
-load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil, inputs: host.Inputs = {}) -> (Loaded_Snapshot, Error) {
+read_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator) -> (Loaded_Snapshot, Error) {
  if o == nil || o.db == nil || key.authority != o.root.authority || !valid_id(key.id) || key.sequence <= 0 { return {}, .Invalid_Input }
  if e := sql_check_authority(o.db, key.authority); e != .None { return {}, e }
  stmt, e := sql_prepare(o.db, "SELECT parent, kind, restore_seq, commit_id, tag, digest, size FROM history WHERE id=?1 AND seq=?2")
@@ -44,7 +45,7 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
  restore: i64
  if sqlite3_column_type(stmt, 0) == SQLITE_INTEGER { parent = sqlite3_column_int64(stmt, 0) } else if sqlite3_column_type(stmt, 0) != SQLITE_NULL { return {}, .Corrupt }
  if sqlite3_column_type(stmt, 2) == SQLITE_INTEGER { restore = sqlite3_column_int64(stmt, 2) } else if sqlite3_column_type(stmt, 2) != SQLITE_NULL { return {}, .Corrupt }
- if kind < 1 || kind > 4 || commit <= 0 || size < 0 || size > 1024*1024 || parent != key.sequence-1 || (kind == 3 && (restore <= 0 || restore >= key.sequence)) || (kind != 3 && restore != 0) { return {}, .Corrupt }
+ if kind < 1 || kind > 5 || commit <= 0 || size < 0 || size > 1024*1024 || parent != key.sequence-1 || (kind == 3 && (restore <= 0 || restore >= key.sequence)) || (kind != 3 && restore != 0) { return {}, .Corrupt }
  tag: [1]u8
  digests: [64]u8
  n, te := sql_column_blob(stmt, 4, tag[:])
@@ -80,6 +81,18 @@ load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.
  sha2.update(&hash_ctx, result.bytes)
  sha2.final(&hash_ctx, source_hash[:])
  if source_hash != result.revision { return {}, .Damaged_Snapshot }
+ success = true
+ return result, .None
+}
+
+// The caller owns a read transaction and keeps the authority stable throughout.
+@(private)
+load_snapshot :: proc(o: ^Owner, key: Snapshot, a: mem.Allocator, admitted: ^fp.Plan = nil, inputs: host.Inputs = {}) -> (Loaded_Snapshot, Error) {
+ result, read_error := read_snapshot(o, key, a)
+ if read_error != .None { return {}, read_error }
+ if result.kind == .Delete { return result, .None }
+ success := false
+ defer if !success { release_snapshot(&result) }
  plan, diagnostic, compile_err := compile_candidate_inputs(key.id, result.bytes, inputs, candidate_caps(), a)
  if compile_err != .None {
   if compile_err == .Unsupported { return {}, .Unsupported }
@@ -149,6 +162,10 @@ append_snapshot :: proc(o: ^Owner, head: Head, kind: Intent, restore, commit: i6
  if err != .None { return err }
  if finished != .None { return finished }
  _ = durability_fault("snapshot-after-history-v1")
+ // Consolidation writes its own activation facts after this call.
+ if kind != .Consolidate {
+  if err = carry_activation(o.db, key.id, key.sequence, commit); err != .None { return err }
+ }
  if kind == .Delete { return .None }
  stmt, err = sql_prepare(o.db, "INSERT INTO content(id,seq,bytes) VALUES(?1,?2,?3)")
  if err != .None { return err }

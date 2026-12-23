@@ -347,16 +347,18 @@ Still unsupported, named in the script output and not claimed.
 * Stale generation, ticket, attempt and sequence on a live successor. A
   stopped provider is joined first, so no real process can emit one. The
   injected cases stay in the native runhost tests.
-* Exact crash cuts at image sync, append, receipt, stop confirmation and
-  successor claim. The driver has no barrier inside `progress_publish` yet.
 * Bound nudge and handover. A one-shot provider has no live session.
-* A mid-run clock switch at sleep expiry. The driver clock is fixed per process.
 * A legacy stall freeze on an old store. No CLI form can create it.
 * Transfer between a queued tick and append, left to the native suites.
 
 The expectations were written from the contract and this step ran nothing. The
 coordinator run is the first evidence, and any mismatch is a finding, not a
 reason to relax a case.
+
+Crash cuts around publication, sync, append, receipt, confirmation and
+successor claim, and a clock change at sleep expiry, have executable cases in
+[tests/progress_cuts](../../tests/progress_cuts/check.py). See
+[progress across owner loss](noko-progress-restart-cuts.md) for their status.
 
 ## Quint model and production replay (implemented fifth)
 

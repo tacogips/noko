@@ -23,6 +23,7 @@ Reason :: enum u8 {
 	None, Usage, Sink, Namespace, Lineage, Missing_Evidence, Identity,
 	Workspace, Claim, Revoked, Cancelled, Stale_Owner, Exhausted,
 	No_Intent, Unchanged, Divergent, Drift, Conflict, Done, Unknown,
+	Grant, Unsupported_Policy,
 }
 
 Action :: enum u8 {
@@ -217,4 +218,45 @@ publish_allowed :: proc "contextless" (g: Guards) -> Reason {
 	if g.revoked {return .Revoked}
 	if g.cancelled {return .Cancelled}
 	return .None
+}
+
+// Independently observed facts of one derived child. The expected side is what
+// the sealed child claims. The observed side is rebuilt from live parent
+// evidence, the child journal and the persisted control policy.
+Child_Evidence :: struct {
+	generation:      Generation,
+	lineage:         [32]u8, // digest of the canonical lineage manifest
+	parent:          u64,
+	parent_revision: u64,
+	parent_chain:    [32]u8,
+}
+
+// What the child itself demands. repo is the explicit local repository request.
+// grant is the exact persisted grant commitment of this child. parent_grant only
+// says that the parent held a launch grant. It never authorizes anything.
+Child_Approval :: struct {
+	repo, grant, parent_grant, policy: bool,
+}
+
+// A derived child is eligible only on exact evidence and its own approvals.
+derived_eligible :: proc "contextless" (expected, observed: Child_Evidence, approval: Child_Approval) -> Reason {
+	e, o := expected.generation, observed.generation
+	if MUTANT == "ignore_policy" {o.policy = e.policy}
+	if e != o {return .Identity}
+	if MUTANT != "ignore_lineage" && (expected.lineage != observed.lineage || expected.parent != observed.parent ||
+	   expected.parent_revision != observed.parent_revision || expected.parent_chain != observed.parent_chain) {
+		return .Lineage
+	}
+	granted := approval.grant || (MUTANT == "parent_authority" && approval.parent_grant)
+	if !approval.repo || !granted {return .Grant}
+	if !approval.policy {return .Unsupported_Policy}
+	return .None
+}
+
+// The publication boundary of a derived child. Live authority is judged first so
+// existing guard reasons stay the same. The repeated evidence check is last.
+derived_publish_allowed :: proc "contextless" (expected, observed: Child_Evidence, approval: Child_Approval, g: Guards) -> Reason {
+	if denied := publish_allowed(g); denied != .None {return denied}
+	if MUTANT == "skip_final_evidence" {return .None}
+	return derived_eligible(expected, observed, approval)
 }

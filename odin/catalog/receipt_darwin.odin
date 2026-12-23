@@ -16,7 +16,15 @@ query_receipt :: proc(o: ^Owner, caller: Caller, request: Request_ID, fingerprin
  if err == .None { err = sql_bind_blob(stmt, 2, request_copy[:]) }
  if err != .None { return {}, err }
  rc := sqlite3_step(stmt)
- if rc == SQLITE_DONE { return {}, .Missing }
+ if rc == SQLITE_DONE {
+  // A publication cannot reuse the key of a history cleanup.
+  if fingerprint != nil {
+   used, ue := retention_key_used(o.db, caller.principal, request)
+   if ue != .None { return {}, ue }
+   if used { return {}, .Request_Conflict }
+  }
+  return {}, .Missing
+ }
  if rc != SQLITE_ROW { return {}, sql_error(rc) }
  stored: Digest
  n, e := sql_column_blob(stmt, 0, stored[:])
@@ -46,7 +54,7 @@ query_receipt :: proc(o: ^Owner, caller: Caller, request: Request_ID, fingerprin
   kind := sqlite3_column_int64(rows, 3); history_commit := sqlite3_column_int64(rows, 4); ordinal := sqlite3_column_int64(rows, 5)
   buf: [MAX_ID_BYTES]u8
   size, read_err := sql_column_text(rows, 1, buf[:])
-  if read_err != .None || !valid_id(string(buf[:size])) || position != i64(count) || seq <= 0 || kind < 1 || kind > 4 || history_commit != commit || ordinal < 1 || ordinal > 4096 { return {}, .Corrupt }
+  if read_err != .None || !valid_id(string(buf[:size])) || position != i64(count) || seq <= 0 || kind < 1 || kind > 5 || history_commit != commit || ordinal < 1 || ordinal > 4096 { return {}, .Corrupt }
   action := Intent(kind-1)
   if count > 0 && action != result.action { return {}, .Corrupt }
   result.action = action
@@ -57,9 +65,32 @@ query_receipt :: proc(o: ^Owner, caller: Caller, request: Request_ID, fingerprin
   count += 1
  }
  if count == 0 { return {}, .Corrupt }
+ if result.action == .Consolidate {
+  if consolidation_err := check_consolidation_receipt(o.db, commit, count); consolidation_err != .None { return {}, consolidation_err }
+ }
  result.items = result.items[:count]
  success = true
  return result, .None
+}
+
+// Position zero is the replacement. Every other item is a retired source of the
+// same commit, and the commit owns no other role.
+@(private)
+check_consolidation_receipt :: proc(db: rawptr, commit: i64, count: int) -> Error {
+ if count < CONSOLIDATE_MIN_SOURCES+1 || count > CONSOLIDATE_MAX_SOURCES+1 { return .Corrupt }
+ queries := [2]cstring{
+  "SELECT count(*) FROM receipt_items i JOIN activation a ON a.id=i.id AND a.seq=i.seq WHERE i.commit_id=?1 AND a.commit_id=?1 AND ((i.position=0 AND a.role=1) OR (i.position>0 AND a.role=2 AND a.active=0))",
+  "SELECT count(*) FROM activation WHERE commit_id=?1 AND role<>0",
+ }
+ for query in queries {
+  stmt, err := sql_prepare(db, query)
+  if err != .None { return .Corrupt }
+  err = sql_error(sqlite3_bind_int64(stmt, 1, commit))
+  matched := err == .None && sqlite3_step(stmt) == SQLITE_ROW && sqlite3_column_type(stmt, 0) == SQLITE_INTEGER && sqlite3_column_int64(stmt, 0) == i64(count)
+  finished := sql_finish(stmt)
+  if !matched || finished != .None { return .Corrupt }
+ }
+ return .None
 }
 
 release_receipt :: proc(receipt: ^Receipt) {
@@ -96,14 +127,20 @@ store_receipt :: proc(o: ^Owner, caller: Caller, change: Change, fingerprint: Di
  if o == nil || o.db == nil { return .Invalid_Input }
  if err := validate_change_authority(o.root.authority, caller, receipt.key, change); err != .None { return err }
  if receipt.commit <= 0 || len(receipt.items) != len(change.items) || receipt.action != change.intent { return .Invalid_Input }
+ return insert_receipt(o, caller.principal, fingerprint, change.reason, receipt)
+}
+
+// Both writers share these rows. The caller owns the transaction.
+@(private)
+insert_receipt :: proc(o: ^Owner, principal: string, fingerprint: Digest, reason: string, receipt: Receipt) -> Error {
  stmt, err := sql_prepare(o.db, "INSERT INTO receipts(principal,request,fingerprint,reason,commit_id) VALUES(?1,?2,?3,?4,?5)")
  if err != .None { return err }
  request := receipt.key
  digest := fingerprint
- err = sql_bind_text(stmt, 1, caller.principal)
+ err = sql_bind_text(stmt, 1, principal)
  if err == .None { err = sql_bind_blob(stmt, 2, request[:]) }
  if err == .None { err = sql_bind_blob(stmt, 3, digest[:]) }
- if err == .None { err = sql_bind_text(stmt, 4, change.reason) }
+ if err == .None { err = sql_bind_text(stmt, 4, reason) }
  if err == .None { err = sql_error(sqlite3_bind_int64(stmt, 5, receipt.commit)) }
  if err == .None { err = sql_error(sqlite3_step(stmt)) }
  finished := sql_finish(stmt)

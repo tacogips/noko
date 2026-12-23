@@ -1,0 +1,275 @@
+"""Gate for the read-only Gmail connector (odin/connectors/gmail): package and
+import boundaries, source rules, the Lean page theorem with a byte-restored
+guard mutation, unit tests with fatal bad memory in checked and speed modes for
+the shipping and the fixture configuration, seeded defects that must fail named
+tests, private-access compile failures, an external consumer, the independent
+Quint model with named witnesses and fixed-seed traces, replay through the
+production page decisions and a real private store with five seeded defects
+(clean baseline first, minimized replay, clean baseline last), and real
+processes against debug and -o:speed builds of the shipping noko and the
+fixture driver with a loopback provider. Run through `raven builds run` so
+RAVEN_RUN_DIR is a private scratch directory. Evidence and complete logs stay
+under .raven. All data is synthetic. Nothing outside the run directory is
+deleted.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "odin/connectors/gmail"
+TESTS = ROOT / "tests/gmail"
+SEEDS = 20
+STEPS = 30
+WITNESSES = ["denial_run", "expiry_run", "duplicate_run", "cycle_run", "cancel_run", "stale_run", "restart_run",
+             "completion_run", "empty_page_run"]
+# mutant: unit tests that must fail and the replay comparison label that must differ
+MUTANTS = {
+    "bypass_grant": ("every_refusal_preserves_rows_and_head", "status"),
+    "ignore_cancel": ("every_refusal_preserves_rows_and_head", "status"),
+    "accept_cycle": ("every_refusal_preserves_rows_and_head", "status"),
+    "dup_insert": ("pages_commit_the_union_and_advance_once", "cur.rows"),
+    "early_cursor": ("every_refusal_preserves_rows_and_head", "cur.head"),
+}
+THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_refused", "refusal_preserves", "step_some",
+            "commit_rows_exact", "commit_gen_once", "commit_not_cycle", "step_inv", "run_inv", "run_gen_mono", "run_rows_mono"]
+# Exact native test counts. The fixture configuration adds the OAuth test.
+# By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 3,
+# routes_test 9, attach_test 9, collect_test 5, ledger_darwin_test 8.
+UNIT_COUNT = {"shipping": 50, "fixture": 51}
+TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 3, "routes_test.odin": 9, "attach_test.odin": 9,
+              "collect_test.odin": 5, "ledger_darwin_test.odin": 8}
+FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/runhost", "odin/runstore", "odin/planhost",
+          "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
+
+
+def main():
+    os.chdir(ROOT)
+    scratch_root = os.environ.get("RAVEN_RUN_DIR")
+    if not scratch_root:
+        sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    scratch_root = os.path.realpath(scratch_root)
+    raven = ROOT / ".raven/raven"
+    archive = ROOT / "vendor/hako/.raven/libhako_sqlite.a"
+    for prerequisite in (raven, archive):
+        if not prerequisite.exists():
+            sys.exit(f"missing prerequisite {prerequisite.relative_to(ROOT)}, run its mise task first")
+    (ROOT / ".raven").mkdir(exist_ok=True)
+    evidence = Path(tempfile.mkdtemp(prefix="gmail-check.", dir=ROOT / ".raven"))
+    work = Path(tempfile.mkdtemp(prefix="gmail-bin.", dir=scratch_root))
+    tmp = work / "tmp"
+    tmp.mkdir(mode=0o700)
+    base_env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
+    print("evidence", evidence.relative_to(ROOT), flush=True)
+    summary = {"revision": git("rev-parse", "HEAD"), "steps": []}
+
+    def run(name, argv, env=None, expect_fail=False, cwd=None):
+        log = evidence / (name + ".log")
+        merged = dict(base_env, **(env or {}))
+        with log.open("x") as output:
+            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                                    timeout=3600, env=merged, cwd=cwd or ROOT)
+        text = log.read_text(errors="replace")
+        ok = (result.returncode != 0) if expect_fail else (result.returncode == 0)
+        summary["steps"].append({"name": name, "exit": result.returncode, "expected_failure": expect_fail,
+                                 "log": str(log.relative_to(ROOT))})
+        print(name, "exit", result.returncode, "(expected failure)" if expect_fail else "", flush=True)
+        if not ok:
+            raise RuntimeError(name + " failed:\n" + text[-3000:])
+        return text
+
+    def require(ok, detail):
+        if not ok:
+            raise ValueError(detail)
+
+    # Package boundaries, transitive. Gmail never imports a CLI, a writer or auth lifecycle code.
+    deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
+    forbids = [x for f in FORBID for x in ("--forbid", f)]
+    run("deps-gmail", [sys.executable, "-B", deps, PKG, "--require", "vendor/odin-http-client", *forbids])
+    run("deps-driver", [sys.executable, "-B", deps, TESTS / "driver", "--define", "GMAIL_FIXTURE=true", "--require", PKG])
+    # The inspector builds only what the switches say: the driver closure needs
+    # the fixture switch, and malformed or repeated switches stop before a build.
+    def driver_deps(name, args, code, marker):
+        text = run(name, [sys.executable, "-B", deps, TESTS / "driver", *args], expect_fail=True)
+        require(summary["steps"][-1]["exit"] == code and marker in text, f"{name} did not exit {code} with {marker}")
+
+    enabled = ["--define", "GMAIL_FIXTURE=true"]
+    driver_deps("deps-driver-default", ["--require", PKG], 1, "GMAIL_FIXTURE")
+    driver_deps("deps-driver-false", ["--define", "GMAIL_FIXTURE=false", "--require", PKG], 1, "GMAIL_FIXTURE")
+    driver_deps("deps-driver-forbidden", [*enabled, "--define", "DEPS_UNUSED=false", "--forbid", PKG], 1,
+                "forbidden odin/connectors/gmail")
+    rejected = [["-debug"], ["no_value"], ["name="], ["=true"], ["9invalid=true"], ["X=unknown"], ["X=True"],
+                ["X=true", "X=true"], ["X=true", "X=false"]]
+    for index, values in enumerate(rejected):
+        driver_deps(f"deps-define-rejected-{index}", [x for v in values for x in ("--define", v)], 2, "usage:")
+    run("deps-consumer", [sys.executable, "-B", deps, TESTS / "consumer", "--require", PKG, *forbids])
+    run("deps-replay", [sys.executable, "-B", deps, PKG / "replay", "--require", PKG, "--require", "vendor/raven/quint-odin",
+                        "--forbid", "odin/cmd", "--forbid", "odin/operator"])
+    run("deps-noko", [sys.executable, "-B", deps, ROOT / "odin/cmd/noko", "--require", PKG])
+    # The catalog and the operator order stay independent of the connector.
+    for other in ("odin/connectors/catalog", "odin/operator"):
+        run("deps-isolated-" + other.replace("/", "-"), [sys.executable, "-B", deps, other, "--forbid", PKG])
+
+    # Source rules. Reads only. No write verb, send, draft, environment, user path or credential store.
+    for source in sorted(PKG.glob("*.odin")):
+        if source.name.endswith("_test.odin"):
+            continue
+        text = source.read_text()
+        for word in ("getenv", "get_env", "/Users", "/Volumes", "keychain", "Keychain", "/messages/send", "/drafts", "/modify",
+                     "/trash", ".POST", ".PUT", ".PATCH", ".DELETE", "net.dial", "core:net", "refresh_token", "client_secret"):
+            require(word not in text, f"{source.name} mentions {word}")
+    # Declared native tests, counted from the sources, must match the counts the
+    # runs below require. A test file nobody lists, or a count that drifts, fails.
+    declared = {source.name: len(re.findall(r"^\s*@\(test\)", source.read_text(), re.M))
+                for source in sorted(PKG.glob("*_test.odin"))}
+    require(declared == TEST_FILES, f"declared native tests {declared} differ from {TEST_FILES}")
+    require(sum(declared.values()) == UNIT_COUNT["fixture"] == UNIT_COUNT["shipping"] + 1,
+            "the fixture configuration must add exactly the OAuth test")
+    # The one shipping route in noko stays a single exact branch.
+    main_source = (ROOT / "odin/cmd/noko/main.odin").read_text()
+    require(len(re.findall(r'args\[1\] == "gmail"', main_source)) == 1, "exactly one exact gmail route")
+    require("gmail.process_main(args[2:])" in main_source, "the route calls the shipping entry")
+    require(sum(1 for line in main_source.splitlines() if "gmail" in line and "//" not in line.split("gmail")[0]) == 3,
+            "only the import, the route test and the call name the connector")
+    # Fixture code lives only behind the switch.
+    fixture = (PKG / "fixture.odin").read_text()
+    require(re.search(r"^when FIXTURE \{", fixture, re.M) is not None, "fixture.odin is not behind the switch")
+    run_text = (PKG / "run_darwin.odin").read_text()
+    require("synthetic-bearer-token" not in run_text, "run_darwin.odin holds fixture data")
+    require("127.0.0.1" in run_text and run_text.index("127.0.0.1") > run_text.index("when !FIXTURE"), "loopback host outside the fixture branch")
+
+    # Lean theorem: no holes, named theorems, then a guard mutation on a copy.
+    lean = PKG / "proofs/Gmail.lean"
+    source_bytes = lean.read_bytes()
+    code = "\n".join(line for line in source_bytes.decode().splitlines() if not line.lstrip().startswith("--"))
+    for banned in ("sorry", "admit", "axiom", "native_decide", "partial", "unsafe"):
+        require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
+    for theorem in THEOREMS:
+        require("theorem " + theorem in code, "missing theorem " + theorem)
+    run("lean", [raven, "lean", "prove", lean])
+    guard = "  else if p.gen ≠ s.gen ∨ p.cur ≠ s.head then none\n"
+    require(source_bytes.decode().count(guard) == 1, "stale guard line not found exactly once")
+    mutated = evidence / "GmailNoStaleGuard.lean"
+    mutated.write_text(source_bytes.decode().replace(guard, ""))
+    text = run("lean-mutant", [raven, "lean", "prove", mutated], expect_fail=True)
+    lines = source_bytes.decode().splitlines()
+    first = next(i for i, l in enumerate(lines, 1) if l.startswith("theorem stale_refused"))
+    end = next(i for i, l in enumerate(lines, 1) if i > first and l.startswith("theorem "))
+    # The mutated file has one line less after the guard, theorems before it keep their numbers.
+    errors = [int(m.group(1)) for m in re.finditer(r"Gmail[A-Za-z]*\.lean:(\d+):\d+: error", text)]
+    require(any(first - 1 <= n < end - 1 for n in errors) or "stale_refused" in text,
+            "the stale guard mutation did not fail stale_refused")
+    require("sorry" not in text, "mutant run reported a placeholder")
+    require(lean.read_bytes() == source_bytes and hashlib.sha256(lean.read_bytes()).hexdigest() ==
+            hashlib.sha256(source_bytes).hexdigest(), "the proof source changed")
+    run("lean-restored", [raven, "lean", "prove", lean])
+
+    # Unit tests, both configurations and modes, bad memory fatal, exact counts.
+    flags = ["-vet", "-debug", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
+    for config, extra in (("shipping", []), ("fixture", ["-define:GMAIL_FIXTURE=true"])):
+        for mode in ("none", "speed"):
+            text = run(f"unit-{config}-{mode}", ["odin", "test", PKG, *flags, f"-o:{mode}", *extra,
+                                                 f"-out:{work}/unit-{config}-{mode}"])
+            match = re.search(r"Finished (\d+) tests?", text)
+            require(match is not None and int(match.group(1)) == UNIT_COUNT[config],
+                    f"unit-{config}-{mode} ran {match.group(1) if match else 'no'} tests, wanted {UNIT_COUNT[config]}")
+    for mutant, (test, _) in MUTANTS.items():
+        text = run("unit-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:GMAIL_MUTANT={mutant}",
+                                               "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"], expect_fail=True)
+        require(test in text, f"control {mutant} did not fail {test}")
+
+    # Private helpers and fixture entry points are unreachable from outside.
+    text = run("negative-private", ["odin", "check", TESTS / "negative/private_access.odin", "-file", "-vet"], expect_fail=True)
+    require("valid_account" in text, "private access failed for the wrong reason")
+    run("negative-typed-ok", ["odin", "check", TESTS / "negative/typed_ok.odin", "-file", "-vet"])
+    text = run("negative-fixture-off", ["odin", "check", TESTS / "driver", "-vet"], expect_fail=True)
+    require("GMAIL_FIXTURE" in text, "the driver compiled without the fixture switch")
+    for mode in ("none", "speed"):
+        binary = work / f"consumer-{mode}"
+        run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main", f"-o:{mode}", f"-out:{binary}"])
+        require("gmail consumer ok" in run("consumer-run-" + mode, [binary]), "consumer did not finish")
+
+    # Quint: model check, named witnesses and fixed seeds.
+    model = PKG / "model.qnt"
+    run("quint-check", [raven, "quint", "check", model])
+    witnesses = run("quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$",
+                                         "--out-itf", str(evidence / "{test}.itf.json")])
+    require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
+    traces = sorted(evidence.glob("*_run*.itf.json"))
+    for name in WITNESSES:
+        require(any(t.name.startswith(name) for t in traces), f"missing witness trace {name}")
+    for trace in traces:
+        data = json.loads(trace.read_text())
+        require(len(data.get("states", [])) >= 2, f"empty trace {trace.name}")
+    for seed in list(range(1, SEEDS + 1)) + [5162887]:
+        target = evidence / f"seed-{seed}.itf.json"
+        run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
+                                    "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
+                                    "--out-itf", str(target)])
+        traces.append(target)
+    env = {"RAVEN_RUN_DIR": str(work)}
+
+    # Replay through the production decisions: clean first, then each seeded defect, clean last.
+    clean = work / "replay-clean"
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-clean", [clean, *traces], env=env)
+    for mutant, (_, field) in MUTANTS.items():
+        binary = work / ("replay-" + mutant)
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+                                         f"-define:GMAIL_MUTANT={mutant}", f"-out:{binary}"])
+        failing = None
+        for trace in traces:
+            log = evidence / f"control-{mutant}-{trace.stem}.log"
+            with log.open("x") as output:
+                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                                        env=dict(base_env, **env), timeout=900)
+            if result.returncode != 0 and field in log.read_text(errors="replace"):
+                failing = trace
+                break
+        require(failing is not None, f"control {mutant} never failed the {field} comparison")
+        minimized = evidence / f"minimized-{mutant}.itf.json"
+        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+            env={"RAVEN_RUNNER_BIN": str(binary), **env})
+        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
+        run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
+        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
+    run("replay-clean-final", [clean, *traces], env=env)
+    summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS + 1, "steps_per_seed": STEPS}
+
+    # Real processes. The shipping noko and the fixture driver in checked and speed builds.
+    packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,topiccli"
+    marker = b"synthetic-bearer-token"
+    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+        noko = work / f"noko-{mode}"
+        run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
+                                    f"-o:{mode}", *extra, f"-out:{noko}"])
+        driver = work / f"driver-{mode}"
+        run("driver-build-" + mode, ["odin", "build", TESTS / "driver", "-vet", "-vet-packages:main", f"-o:{mode}", *extra,
+                                      "-define:GMAIL_FIXTURE=true", f"-out:{driver}"])
+        require(marker not in noko.read_bytes(), "the shipping noko holds the synthetic token")
+        require(b"fixture-principal" not in noko.read_bytes(), "the shipping noko holds the fixture principal")
+        require(marker in driver.read_bytes(), "the fixture driver lacks the synthetic token")
+        scratch = work / ("cli-" + mode)
+        scratch.mkdir(mode=0o700)
+        out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", noko, driver, scratch, mode])
+        require("gmail CLI checks ok" in out, "CLI checks did not finish")
+
+    (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
+    print("gmail check passed", (evidence / "summary.json").relative_to(ROOT))
+
+
+def git(*args):
+    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT).stdout.strip()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

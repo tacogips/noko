@@ -1,5 +1,7 @@
 package localconfig
 
+import ca "../configadmin"
+
 // Local profile settings for Noko: a typed, bounded, strictly admitted
 // key=value file under ROOT/NAME/settings. The package is independent of the
 // CLI, provider launch profiles and runhost. Pure admission and revision
@@ -76,10 +78,32 @@ Leaf :: struct {
 	n:   u8,
 }
 
+// The stored appearance choice. Unset means the line is absent and reads as
+// system. An explicit system stays stored.
+Color :: enum u8 {
+	Unset,
+	Light,
+	Dark,
+	System,
+}
+
+// The optional administrative extension record, stored as one "admin=" line.
+// Unused bytes stay zero so whole Settings values remain comparable.
+Admin_Blob :: struct {
+	buf: [ca.MAX_RECORD_BYTES]u8,
+	n:   u16,
+}
+
+admin_string :: proc(b: ^Admin_Blob) -> string {
+	return string(b.buf[:b.n])
+}
+
 Settings :: struct {
 	revision:      u64,
 	run_store:     Leaf,
 	artifact_root: Leaf,
+	color:         Color,
+	admin:         Admin_Blob,
 }
 
 Key :: enum u8 {

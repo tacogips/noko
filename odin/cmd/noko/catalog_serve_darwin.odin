@@ -5,6 +5,8 @@ package main
 //
 //   noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]
 //
+// The independent --activate and --deactivate grants are accepted as well.
+//
 // The mode is selected only by the literal --catalog flag. Any argv that
 // contains --catalog is parsed here and never falls back to the legacy serve
 // route. The project is the explicit local one selected by the host
@@ -40,8 +42,14 @@ CATALOG_SERVE_MAX_ATTEMPTS :: 64
 CATALOG_SERVE_USAGE :: "usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]\n"
 CATALOG_SERVE_HELP :: `usage: noko workflow serve --catalog [--once] [--read] [--source] [--author] [--delete] [--allow-dependency ID ...]
 Serve the explicit local catalog on 127.0.0.1 over GraphQL. Grants default to
-none: at least one of --read, --source, --author or --delete is required, and
---source needs --read. Each --allow-dependency ID (up to 64, distinct) is only
+none: at least one of --read, --source, --author, --delete, --activate or
+--deactivate is required, and --source needs --read. --activate exposes only
+mutation activateWorkflow and --deactivate only deactivateWorkflow. Neither
+implies the other or any other right. Both take input
+SetWorkflowActivationInput with target (workflowId, scope USER, originId
+AUTHORITY/ID), expectedDefinitionRevision AUTHORITY/ID/N and
+expectedActivationState ACTIVE or DEACTIVATED. catalogShow of the current head
+reports originId and activationState. Each --allow-dependency ID (up to 64, distinct) is only
 an operator ceiling. A request still names its own subset of it and nothing
 is inferred from source, history or the environment. NOKO_CATALOG_CONFIG and NOKO_CATALOG_STORE (or the
 matching _FD variables) select the private project. stdin carries exactly 64
@@ -49,6 +57,13 @@ lowercase hex characters and one LF, then EOF; requests send it as
 "Authorization: Bearer <secret>". On success stdout receives one line,
 http://127.0.0.1:PORT/graphql. At most 64 requests are served, or one with
 --once, and the server stops after 60 seconds.
+
+The roots workflows and workflow need --read, registerMutableWorkflow and
+updateMutableWorkflow need --author and deleteMutableWorkflow needs --author
+with --delete. Selecting definition also needs --read and --source. Add
+--run-store ROOT with --allow-run-read and --read to answer
+workflowExecution(workflowExecutionId) { session { sessionId } } from that
+absolute private run store.
 `
 
 @(private="file")
@@ -154,8 +169,8 @@ catalog_serve_ceiling :: proc(opts: ^Catalog_Serve_Options) -> []string {
 // --read are invalid. Each --allow-dependency ID adds one distinct ceiling ID.
 catalog_serve_parse :: proc(tail: []string) -> (opts: Catalog_Serve_Options, help: bool, ok: bool) {
  if len(tail) == 2 && tail[0] == "--catalog" && tail[1] == "--help" { return {}, true, true }
- if len(tail) < 1 || len(tail) > 5 + 1 + 2*ph.MAX_INPUT_DEPENDENCIES || tail[0] != "--catalog" { return {}, false, false }
- seen: [5]bool
+ if len(tail) < 1 || len(tail) > 7 + 1 + 2*ph.MAX_INPUT_DEPENDENCIES || tail[0] != "--catalog" { return {}, false, false }
+ seen: [7]bool
  for i := 1; i < len(tail); i += 1 {
   arg := tail[i]
   if arg == "--allow-dependency" {
@@ -176,14 +191,16 @@ catalog_serve_parse :: proc(tail: []string) -> (opts: Catalog_Serve_Options, hel
   case "--source": index = 2
   case "--author": index = 3
   case "--delete": index = 4
+  case "--activate": index = 5
+  case "--deactivate": index = 6
   case: return {}, false, false
   }
   if seen[index] { return {}, false, false }
   seen[index] = true
  }
- if !(seen[1] || seen[2] || seen[3] || seen[4]) || (seen[2] && !seen[1]) { return {}, false, false }
+ if !(seen[1] || seen[2] || seen[3] || seen[4] || seen[5] || seen[6]) || (seen[2] && !seen[1]) { return {}, false, false }
  opts.once = seen[0]
- opts.caller = catalog.Caller{principal = "local", read = seen[1], source = seen[2], author = seen[3], delete = seen[4]}
+ opts.caller = catalog.Caller{principal = "local", read = seen[1], source = seen[2], author = seen[3], delete = seen[4], activate = seen[5], deactivate = seen[6]}
  return opts, false, true
 }
 
@@ -192,6 +209,7 @@ catalog_serve_parse :: proc(tail: []string) -> (opts: Catalog_Serve_Options, hel
 catalog_serve_grants :: proc(caller: ^catalog.Caller) -> flowapi.Catalog_Grants {
  grants: flowapi.Catalog_Grants
  for descriptor in catalog.cli_descriptors { grants |= catalog_server_grants(descriptor.name, caller) }
+ grants |= catalog_server_grants("activate", caller) | catalog_server_grants("deactivate", caller)
  return grants
 }
 
@@ -265,6 +283,24 @@ catalog_serve_secret :: proc(out: ^[CATALOG_SERVE_TOKEN_BYTES]u8) -> bool {
  return true
 }
 
+// The whole private stdin up to EOF into out, never a terminal. Filling out is
+// an overflow, so callers pass one byte more than their longest record.
+catalog_serve_read_all :: proc(out: []u8) -> (int, bool) {
+ if len(out) == 0 || serve_isatty(0) != 0 { return 0, false }
+ total := 0
+ for {
+  if total == len(out) { return 0, false }
+  left := len(out) - total
+  got := serve_read(0, rawptr(&out[total]), uint(left))
+  if got > 0 { total += got; continue }
+  if got == 0 { return total, true }
+  e := serve_errno_loc()^
+  if e == c.int(posix.Errno.EINTR) { continue }
+  if e == c.int(posix.Errno.EAGAIN) { pfd := Pollfd{fd = 0, events = SERVE_POLLIN}; _ = serve_poll(&pfd, 1, CATALOG_SERVE_POLL_MS); continue }
+  return 0, false
+ }
+}
+
 catalog_serve_fail :: proc(text: string, code: int) -> int {
  _ = pdfcli.write_all(.Err, "noko: workflow serve: ")
  _ = pdfcli.write_all(.Err, text)
@@ -276,8 +312,16 @@ catalog_serve_fail :: proc(text: string, code: int) -> int {
 // transport executor is catalog_server_execute_proc, the typed production
 // catalog executor.
 catalog_serve_main :: proc(tail: []string) -> int {
- opts, help, ok := catalog_serve_parse(tail)
- if !ok {
+ // The shared lifecycle endpoint is selected only by this second word.
+ if len(tail) >= 2 && tail[0] == "--catalog" && tail[1] == "--lifecycle" { return lifecycle_serve_main(tail) }
+ // The consolidation grant has its own parser and never combines with others.
+ if consolidate_serve_selected(tail) { return consolidate_serve_main(tail) }
+ // The execution binding is split off first, so the grant parser is unchanged.
+ words: [8 + 2*ph.MAX_INPUT_DEPENDENCIES]string
+ rest, run_store, bound := catalog_run_store_split(tail, words[:])
+ opts, help, ok := catalog_serve_parse(rest)
+ // A run store needs the read grant, and help takes no binding.
+ if !bound || !ok || (len(run_store) != 0 && (help || !opts.caller.read)) {
   _ = pdfcli.write_all(.Err, CATALOG_SERVE_USAGE)
   return 2
  }
@@ -285,7 +329,7 @@ catalog_serve_main :: proc(tail: []string) -> int {
  start := time.tick_now()
  if !catalog_serve_signals() { return catalog_serve_fail("signal", 1) }
  catalog_serve_arm_backstop()
- return catalog_serve_run(opts, start)
+ return catalog_serve_run(opts, run_store, start)
 }
 
 // The hard alarm behind blocking reads; the loop enforces the 60 second lifetime.
@@ -305,7 +349,7 @@ catalog_serve_wait :: proc(listener: net.TCP_Socket, start: time.Tick) -> Serve_
 }
 
 @(private="file")
-catalog_serve_run :: proc(opts: Catalog_Serve_Options, start: time.Tick) -> int {
+catalog_serve_run :: proc(opts: Catalog_Serve_Options, run_store: string, start: time.Tick) -> int {
  serve: Catalog_Serve
  defer mem.zero_explicit(&serve, size_of(serve))
  if !catalog_serve_secret(&serve.token) { return catalog_serve_fail("secret", 1) }
@@ -318,7 +362,7 @@ catalog_serve_run :: proc(opts: Catalog_Serve_Options, start: time.Tick) -> int 
  grants := catalog_serve_grants(&caller)
  if grants == {} { return catalog_serve_fail("grants", 1) }
  // The ceiling borrows argv and options, which outlive the server loop.
- serve.server = Catalog_Server{root = &root, caller = &caller, grants = grants, ceiling = catalog_serve_ceiling(&options)}
+ serve.server = Catalog_Server{root = &root, caller = &caller, grants = grants, ceiling = catalog_serve_ceiling(&options), run_store = run_store}
  defer catalog_server_destroy(&serve.server)
 
  listener, port, lerr := transport.listen(0)

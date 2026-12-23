@@ -36,9 +36,10 @@ state_valid :: proc(s: ^State) -> bool {
 		prev_rev := Revision(0)
 		for k in 0 ..< int(t.n_events) {
 			e := t.events[k]
-			if e.seq != first + Sequence(k) || e.kind > .Admitted || e.revision < prev_rev || e.revision > t.revision {return false}
+			if e.seq != first + Sequence(k) || e.kind > .Policy_Set || (e.kind == .Policy_Set && e.arg != 0) || e.revision < prev_rev || e.revision > t.revision {return false}
 			prev_rev = e.revision
 		}
+		if !policy_valid(&t.policy) || !repository_valid(&t.repository) {return false}
 		if t.events[t.n_events - 1].revision != t.revision {return false}
 		for k in int(t.n_events) ..< MAX_HISTORY {
 			if t.events[k] != {} {return false}

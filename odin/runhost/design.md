@@ -28,7 +28,7 @@ proof, process and acceptance checks below remain pending.
 In odin/cmd/noko/main.odin branch before the existing workflow fallback.
 After `noko workflow` accept these tails, with the durable prefix in this order.
 
-    run --store ROOT --run-id ID [--max-steps N] [--deadline-ms N] [GRANT] FILE
+    run --store ROOT --run-id ID [--pause-uncertain] [--max-steps N] [--deadline-ms N] [GRANT] FILE
     status --store ROOT --run-id ID
     cancel --store ROOT --run-id ID
     resume --store ROOT --run-id ID [GRANT]

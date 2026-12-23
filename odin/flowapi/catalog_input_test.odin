@@ -19,7 +19,10 @@ catalog_input_contract_test :: proc(t: ^testing.T) {
    case "limit": limit = true
    }
   }
-  testing.expect_value(t, reason, field.kind == .Mutation)
+  // Activation is a request-key free state setter with one input object.
+  activation := field.action == .Activate || field.action == .Deactivate
+  if activation { testing.expect(t, len(args) == 1 && args[0].name == "input" && len(args[0].type.wrap) == 1 && args[0].type.wrap[0] == .Non_Null) }
+  testing.expect_value(t, reason, field.kind == .Mutation && !activation)
   testing.expect_value(t, expected, field.action == .Update || field.action == .Restore || field.action == .Delete)
   testing.expect_value(t, after, field.action == .List)
   testing.expect_value(t, before, field.action == .Versions)

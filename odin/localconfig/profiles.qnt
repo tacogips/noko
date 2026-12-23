@@ -1,0 +1,111 @@
+module profiles {
+  // Bounded model of the profile catalog decision. `s` holds the revision, the
+  // active profile, the sorted members and the last status. `inp` carries each
+  // step's operation and inputs so the replay runner can drive the production
+  // decision from the trace alone. Profile 1 is "default", n > 1 is "pNNN"
+  // (so number order is byte order) and 0 is an invalid name.
+  type S = { rev: int, active: int, members: List[int], status: str }
+  type Inp = { op: str, ex: int, ea: int, name: int, rev: int, count: int }
+  var s: S
+  var inp: Inp
+
+  pure val MAX_REV = 2147483647
+  pure val CAP = 256
+
+  pure def mk(o: str): Inp = { op: o, ex: 0, ea: 0, name: 0, rev: 0, count: 0 }
+  pure def has(m: List[int], n: int): bool = m.indices().exists(i => m[i] == n)
+  pure def without(m: List[int], n: int): List[int] = m.select(x => x != n)
+  pure def inserted(m: List[int], n: int): List[int] =
+    m.select(x => x < n).append(n).concat(m.select(x => x > n))
+
+  action init: bool = all {
+    s' = { rev: 0, active: 1, members: [1], status: "ok" },
+    inp' = mk("start")
+  }
+
+  pure def accept(c: S, active: int, members: List[int]): S =
+    { rev: c.rev + 1, active: active, members: members, status: "ok" }
+
+  // Ranges, then exhaustion, then both fences together, then the rule.
+  pure def decide(c: S, op: str, ex: int, ea: int, n: int): S =
+    if (n < 1 or ea < 1 or ex < 0 or ex > MAX_REV) { ...c, status: "invalid_operation" }
+    else if (c.rev >= MAX_REV) { ...c, status: "exhausted" }
+    else if (ex != c.rev or ea != c.active) { ...c, status: "conflict" }
+    else if (op == "create") {
+      if (has(c.members, n) or length(c.members) >= CAP) { ...c, status: "invalid_operation" }
+      else accept(c, c.active, inserted(c.members, n))
+    } else if (op == "switch") {
+      if (not(has(c.members, n))) { ...c, status: "invalid_operation" }
+      else accept(c, n, c.members)
+    } else {
+      if (not(has(c.members, n)) or n == c.active) { ...c, status: "invalid_operation" }
+      else accept(c, c.active, without(c.members, n))
+    }
+
+  action createProfile(ex: int, ea: int, n: int): bool = all {
+    s' = decide(s, "create", ex, ea, n),
+    inp' = { ...mk("create"), ex: ex, ea: ea, name: n }
+  }
+
+  action switchProfile(ex: int, ea: int, n: int): bool = all {
+    s' = decide(s, "switch", ex, ea, n),
+    inp' = { ...mk("switch"), ex: ex, ea: ea, name: n }
+  }
+
+  action removeProfile(ex: int, ea: int, n: int): bool = all {
+    s' = decide(s, "remove", ex, ea, n),
+    inp' = { ...mk("remove"), ex: ex, ea: ea, name: n }
+  }
+
+  // Start from a stored catalog of `count` members with profile 1 active.
+  action seedCatalog(rev: int, count: int): bool = all {
+    count >= 1, count <= CAP, rev >= 0, rev <= MAX_REV,
+    s' = { rev: rev, active: 1, members: range(1, count + 1), status: "ok" },
+    inp' = { ...mk("seed"), rev: rev, count: count }
+  }
+
+  action step = {
+    nondet ex = oneOf(Set(0, 1, 2, 3, 4))
+    nondet ea = oneOf(Set(1, 2, 3))
+    nondet n = oneOf(Set(0, 1, 2, 3))
+    any {
+      createProfile(ex, ea, n), switchProfile(ex, ea, n), removeProfile(ex, ea, n)
+    }
+  }
+
+  val activeMember = has(s.members, s.active)
+  val countBounded = length(s.members) >= 1 and length(s.members) <= CAP
+  val revisionBounded = s.rev >= 0 and s.rev <= MAX_REV
+  val sortedUnique = s.members.indices().forall(i => i == 0 or s.members[i - 1] < s.members[i])
+  val safe = and { activeMember, countBounded, revisionBounded, sortedUnique }
+
+  run rulesTest = init.then(createProfile(0, 1, 2)).then(createProfile(1, 1, 2))
+    .then(switchProfile(1, 1, 3)).then(removeProfile(1, 1, 3)).then(removeProfile(1, 1, 1))
+    .then(switchProfile(1, 1, 1)).then(switchProfile(2, 1, 2)).then(switchProfile(3, 2, 1))
+    .then(removeProfile(4, 1, 2)).then(createProfile(5, 1, 0))
+    .expect(s.rev == 5 and s.members == [1] and s.status == "invalid_operation" and safe)
+
+  run staleRevisionTest = init.then(createProfile(0, 1, 2)).then(switchProfile(0, 1, 2))
+    .expect(s.rev == 1 and s.active == 1 and s.status == "conflict")
+
+  run staleProfileTest = init.then(createProfile(0, 1, 2)).then(switchProfile(1, 2, 2))
+    .expect(s.rev == 1 and s.active == 1 and s.status == "conflict")
+
+  run sameNameTest = init.then(switchProfile(0, 1, 1))
+    .expect(s.rev == 1 and s.active == 1 and s.status == "ok")
+
+  run activeRemovalTest = init.then(createProfile(0, 1, 2)).then(removeProfile(1, 1, 1))
+    .expect(s.members == [1, 2] and s.status == "invalid_operation" and safe)
+
+  run competingWritesTest = init.then(createProfile(0, 1, 2)).then(createProfile(1, 1, 3))
+    .then(switchProfile(2, 1, 2)).then(switchProfile(2, 1, 3))
+    .expect(s.rev == 3 and s.active == 2 and s.status == "conflict")
+
+  run capacityTest = init.then(seedCatalog(7, 255)).then(createProfile(7, 1, 256))
+    .then(createProfile(8, 1, 257))
+    .expect(s.rev == 8 and length(s.members) == 256 and s.status == "invalid_operation" and safe)
+
+  run exhaustionTest = init.then(seedCatalog(MAX_REV - 1, 2)).then(switchProfile(MAX_REV - 1, 1, 2))
+    .then(switchProfile(MAX_REV, 2, 1))
+    .expect(s.rev == MAX_REV and s.active == 2 and s.status == "exhausted" and safe)
+}

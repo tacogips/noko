@@ -14,6 +14,11 @@ usage:
   noko pdf pages [--pages SPEC] FILE
   noko pdf text  [--pages SPEC] [--max-text-bytes N] FILE
   noko pdf outline FILE
+  noko pdf validate FILE
+  noko pdf attachments FILE
+  noko pdf images FILE
+  noko pdf extract-attachments --output-dir DIR FILE
+  noko pdf extract-images --output-dir DIR FILE
   noko pdf --help | -h | noko pdf COMMAND --help
 
 commands:
@@ -25,8 +30,18 @@ commands:
            when the destination is missing or does not name a page of this
            file; a valid file without bookmarks gives an empty list; at most
            20000 bookmarks and 16 MiB of titles; no action is run
+  validate, attachments, images, extract-attachments, extract-images
+           strict bounded checks of a simple unencrypted classic-xref PDF.
+           validate reports the page count. attachments and images list
+           embedded files and page images. The extract commands write each
+           decoded attachment or raw image sample into one new directory
+           (attachments or images) inside --output-dir. Damaged and
+           unsupported files are refused whole with a fixed finding code.
 
 options:
+  --output-dir DIR      extract commands only: an existing absolute directory
+                        owned by you with mode 0700 and no symbolic links in
+                        its path; the new directory must not exist yet
   --pages SPEC          pages to report, in the order written, e.g. 3,1 or 1,3-5,8-
                         N is one page, N-M a range, N- from N to the last page;
                         N is 1 to 100000 without a leading zero; at most 32 items
@@ -38,7 +53,8 @@ options:
   --help, -h            show this text
 
 FILE is one ordinary local file; -- allows a name that starts with -. Standard
-input, URLs, remote names, encrypted documents and every write are refused. The
+input, URLs, remote names, encrypted documents and every write other than the
+extract commands are refused. The
 answer is one line of JSON on standard output, printed only after every check
 passed.
 
@@ -51,6 +67,8 @@ exit codes:
   4 empty, invalid PDF or unusable page size    5 over a limit
   6 encrypted document      7 the file could not be opened or read
   (outline: 5 also when the outline exceeds its fixed limits)
+  (extract: 3 also for a refused directory or an existing destination, 7 also
+  for a failed write; 4 and 5 also for damaged, unsupported or oversized files)
 `
 
 // Static name of the option a diagnostic refers to, "" when there is none.

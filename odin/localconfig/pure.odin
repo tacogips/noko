@@ -1,6 +1,7 @@
 package localconfig
 
 import "core:unicode/utf8"
+import ca "../configadmin"
 
 // Pure admission and revision decisions. Nothing here touches a descriptor.
 
@@ -113,6 +114,15 @@ leaves_distinct :: proc(s: ^Settings) -> bool {
 	return a != b
 }
 
+// Store an admitted extension record. The empty string removes it.
+set_admin :: proc(b: ^Admin_Blob, v: string) -> bool {
+	if v != "" && !ca.record_ok(v) {return false}
+	b^ = {}
+	copy(b.buf[:], v)
+	b.n = u16(len(v))
+	return true
+}
+
 // Strict admission of the complete file image.
 parse_settings :: proc(data: []u8) -> (s: Settings, r: Reason) {
 	if len(data) == 0 || len(data) > MAX_SETTINGS_BYTES {return {}, .Invalid}
@@ -122,7 +132,7 @@ parse_settings :: proc(data: []u8) -> (s: Settings, r: Reason) {
 		if (data[i] < 0x20 && data[i] != '\n') || data[i] == 0x7f {return {}, .Invalid}
 	}
 	if data[len(data) - 1] != '\n' {return {}, .Invalid}
-	seen_format, seen_rev, seen_run, seen_art := false, false, false, false
+	seen_format, seen_rev, seen_run, seen_art, seen_admin := false, false, false, false, false
 	pos := 0
 	for pos < len(text) {
 		end := pos
@@ -154,6 +164,19 @@ parse_settings :: proc(data: []u8) -> (s: Settings, r: Reason) {
 		case "artifact_root":
 			if seen_art || !set_leaf(&s.artifact_root, value) {return {}, .Invalid}
 			seen_art = true
+		case "color_scheme":
+			// Disk values are canonical. A second line is invalid because the
+			// first one already left color set.
+			if s.color != .Unset {return {}, .Invalid}
+			switch value {
+			case "light": s.color = .Light
+			case "dark": s.color = .Dark
+			case "system": s.color = .System
+			case: return {}, .Invalid
+			}
+		case "admin":
+			if seen_admin || !set_admin(&s.admin, value) {return {}, .Invalid}
+			seen_admin = true
 		case:
 			return {}, .Invalid
 		}
@@ -183,6 +206,16 @@ render_settings :: proc(s: ^Settings, dst: ^[MAX_SETTINGS_BYTES]u8) -> int {
 		put(dst, &n, leaf_string(&s.artifact_root))
 		put(dst, &n, "\n")
 	}
+	if s.color != .Unset {
+		put(dst, &n, "color_scheme=")
+		put(dst, &n, color_text(s.color))
+		put(dst, &n, "\n")
+	}
+	if s.admin.n > 0 {
+		put(dst, &n, "admin=")
+		put(dst, &n, admin_string(&s.admin))
+		put(dst, &n, "\n")
+	}
 	return n
 }
 
@@ -204,6 +237,78 @@ decide_set :: proc(cur: Settings, expected: u64, key: Key, value: string) -> (ne
 	if key == .Artifact_Root {target = &next.artifact_root}
 	_ = set_leaf(target, value)
 	if !leaves_distinct(&next) {return {}, .Bad_Value}
+	return next, .None
+}
+
+// The logical color name. An absent line reads as system and no operating
+// system preference is ever consulted.
+color_text :: proc(c: Color) -> string {
+	switch c {
+	case .Light: return "light"
+	case .Dark: return "dark"
+	case .Unset, .System: return "system"
+	}
+	return "system"
+}
+
+// Operator input only. ASCII letter case folds. Everything else must be exact.
+parse_color :: proc(v: string) -> (Color, bool) {
+	folded: [6]u8
+	if len(v) == 0 || len(v) > len(folded) {return .Unset, false}
+	for i in 0 ..< len(v) {
+		c := v[i]
+		if c >= 'A' && c <= 'Z' {c += 'a' - 'A'}
+		folded[i] = c
+	}
+	switch string(folded[:len(v)]) {
+	case "light": return .Light, true
+	case "dark": return .Dark, true
+	case "system": return .System, true
+	}
+	return .Unset, false
+}
+
+// Targeted negative controls for the replay gate. Production builds leave this
+// empty. Accepted values are name, revision, color and twice.
+@(private)
+MUTANT :: #config(LOCALCONFIG_MUTANT, "")
+
+@(private)
+appearance_name_ok :: proc(bound, expected: string) -> bool {
+	return MUTANT == "name" || bound == expected
+}
+
+// One admitted appearance request. It holds values only.
+Appearance_Change :: struct {
+	color:    Color,
+	expected: u64,
+}
+
+// Admit the three request strings against the bound profile name before any
+// IO. The name is only compared and never used to locate a file. An expected
+// revision at the u64 bound has no successor.
+admit_appearance :: proc(bound, expected_profile, expected_revision, color_scheme: string) -> (change: Appearance_Change, r: Reason) {
+	if !appearance_name_ok(bound, expected_profile) {return {}, .Bad_Profile}
+	expected, rok := parse_revision(expected_revision)
+	if !rok {return {}, .Bad_Revision}
+	color, cok := parse_color(color_scheme)
+	if !cok {return {}, .Bad_Value}
+	if expected == max(u64) {return {}, .Exhausted}
+	return Appearance_Change{color = color, expected = expected}, .None
+}
+
+// The pure appearance decision. Stale is decided before exhaustion. Both leaves
+// are copied unchanged and the revision moves by exactly one, also when the
+// color stays the same.
+decide_appearance :: proc(cur: Settings, bound, expected_profile: string, change: Appearance_Change) -> (next: Settings, r: Reason) {
+	if !appearance_name_ok(bound, expected_profile) {return {}, .Bad_Profile}
+	if change.color == .Unset {return {}, .Bad_Value}
+	if change.expected == 0 {return {}, .Bad_Revision}
+	if MUTANT != "revision" && change.expected != cur.revision {return {}, .Stale}
+	if cur.revision == max(u64) {return {}, .Exhausted}
+	next = cur
+	next.revision = cur.revision + (2 if MUTANT == "twice" else 1)
+	if MUTANT != "color" {next.color = change.color}
 	return next, .None
 }
 

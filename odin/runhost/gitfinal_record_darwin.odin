@@ -195,6 +195,7 @@ gf_adopt_name :: proc(epoch: u64) -> (name: [21]u8) {
 @(private)
 gf_write_phase :: proc(host_fd: i32, device: u64, name: string, r: gf.Record) -> st.Reason {
 	bytes := gf_encode(r)
+	if gf_fault(name) {return .IO}
 	reason := write_immutable(host_fd, name, bytes[:], device)
 	if reason == .Stale {
 		// An identical earlier write is accepted, anything else is a conflict.

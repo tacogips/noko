@@ -39,6 +39,11 @@ digest :: proc(s: ^State) -> u64 {
 			e := tt.events[k]
 			mix(&h, u64(e.seq));mix(&h, u64(e.kind));mix(&h, u64(e.revision));mix(&h, e.arg)
 		}
+		// Policy holds only bytes and bools, so it has no padding.
+		stored := tt.policy
+		for b in (cast(^[size_of(Policy)]u8)&stored)^ {mix(&h, u64(b))}
+		repository := tt.repository
+		for b in (cast(^[size_of(Repository)]u8)&repository)^ {mix(&h, u64(b))}
 	}
 	for k in 0 ..< int(s.n_receipts) {
 		mix(&h, u64(s.receipts[k].request));mix(&h, u64(s.receipts[k].revision))
@@ -52,7 +57,7 @@ keyof :: proc(s: ^State, id: Topic_ID) -> Key {
 }
 
 mk :: proc(t: ^testing.T, s: ^State, id: string, title: string) -> Result {
-	r := apply(s, Command{bot = BOT, target = T(id), key = Key{BOT, T(id), 0}, order = s.order, op = Create{title}})
+	r := apply(s, Command{bot = BOT, target = T(id), key = Key{BOT, T(id), 0}, order = s.order, op = Create{title = title}})
 	testing.expect_value(t, r.reason, Reason.None)
 	return r
 }
@@ -115,7 +120,7 @@ forged_noncanonical_ids_are_rejected_everywhere :: proc(t: ^testing.T) {
 		before := digest(s)
 		_, why := get(s, BOT, f)
 		testing.expect_value(t, why, Reason.Invalid_Topic)
-		r := apply(s, Command{bot = BOT, target = f, key = Key{BOT, f, 0}, order = s.order, op = Create{"Forged"}})
+		r := apply(s, Command{bot = BOT, target = f, key = Key{BOT, f, 0}, order = s.order, op = Create{title = "Forged"}})
 		testing.expect_value(t, r.reason, Reason.Invalid_Topic)
 		r = apply(s, Command{bot = BOT, target = f, key = Key{BOT, f, 1}, order = s.order, op = Pause{}})
 		testing.expect_value(t, r.reason, Reason.Invalid_Topic)
@@ -147,7 +152,7 @@ first_create_binds_one_mainbot_and_reads_register_nothing :: proc(t: ^testing.T)
 	testing.expect_value(t, admit(s, BOT, T("topic:a"), Key{BOT, T("topic:a"), 1}, 1).reason, Reason.Missing)
 	testing.expect_value(t, history(s, T("topic:a"), Cursor{BOT, T("topic:a"), 0}, 1).reason, Reason.Missing)
 	testing.expect_value(t, digest(s), before)
-	r := apply(s, Command{bot = 0, target = T("topic:a"), key = Key{0, T("topic:a"), 0}, op = Create{"A"}})
+	r := apply(s, Command{bot = 0, target = T("topic:a"), key = Key{0, T("topic:a"), 0}, op = Create{title = "A"}})
 	testing.expect_value(t, r.reason, Reason.Invalid)
 	r = apply(s, Command{bot = BOT, target = T("topic:a"), key = Key{BOT, T("topic:a"), 1}, op = Pause{}})
 	testing.expect_value(t, r.reason, Reason.Missing)
@@ -155,17 +160,17 @@ first_create_binds_one_mainbot_and_reads_register_nothing :: proc(t: ^testing.T)
 	mk(t, s, "topic:b", "B")
 	testing.expect_value(t, s.bot, BOT)
 	other := MainBot_ID(8)
-	r = apply(s, Command{bot = other, target = T("topic:c"), key = Key{other, T("topic:c"), 0}, order = s.order, op = Create{"C"}})
+	r = apply(s, Command{bot = other, target = T("topic:c"), key = Key{other, T("topic:c"), 0}, order = s.order, op = Create{title = "C"}})
 	testing.expect_value(t, r.reason, Reason.Wrong_Bot)
 	_, why = get(s, other, T("topic:a"))
 	testing.expect_value(t, why, Reason.Wrong_Bot)
 	testing.expect_value(t, r.order, s.order)
-	denied(t, s, "topic:a", Create{"dup"}, .Stale) // create needs revision 0 in the key
-	r = apply(s, Command{bot = BOT, target = T("topic:a"), key = Key{BOT, T("topic:a"), 0}, order = s.order, op = Create{"Other"}})
+	denied(t, s, "topic:a", Create{title = "dup"}, .Stale) // create needs revision 0 in the key
+	r = apply(s, Command{bot = BOT, target = T("topic:a"), key = Key{BOT, T("topic:a"), 0}, order = s.order, op = Create{title = "Other"}})
 	testing.expect_value(t, r.reason, Reason.Duplicate)
-	r = apply(s, Command{bot = BOT, target = T("topic:z"), key = Key{BOT, T("topic:z"), 0}, order = s.order, op = Create{"A"}})
+	r = apply(s, Command{bot = BOT, target = T("topic:z"), key = Key{BOT, T("topic:z"), 0}, order = s.order, op = Create{title = "A"}})
 	testing.expect_value(t, r.reason, Reason.Duplicate) // same title
-	r = apply(s, Command{bot = BOT, target = T("topic:z"), key = Key{BOT, T("topic:z"), 0}, order = s.order + 1, op = Create{"Z"}})
+	r = apply(s, Command{bot = BOT, target = T("topic:z"), key = Key{BOT, T("topic:z"), 0}, order = s.order + 1, op = Create{title = "Z"}})
 	testing.expect_value(t, r.reason, Reason.Stale_Order)
 	testing.expect(t, state_valid(s))
 }
@@ -179,7 +184,7 @@ topic_table_is_bounded :: proc(t: ^testing.T) {
 		mk(t, s, string(id[:]), string(id[:]))
 	}
 	before := digest(s)
-	r := apply(s, Command{bot = BOT, target = T("topic:zz"), key = Key{BOT, T("topic:zz"), 0}, order = s.order, op = Create{"zz"}})
+	r := apply(s, Command{bot = BOT, target = T("topic:zz"), key = Key{BOT, T("topic:zz"), 0}, order = s.order, op = Create{title = "zz"}})
 	testing.expect_value(t, r.reason, Reason.Limit)
 	testing.expect_value(t, digest(s), before)
 	testing.expect(t, state_valid(s))

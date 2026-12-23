@@ -1,0 +1,471 @@
+#+build darwin
+package runstore
+
+// Version 3 codec, the charge rule, chain refusals and interrupted
+// publication of creation. Append cuts are driven through the private seams.
+
+import fr "../flowrun"
+import rs "../runstate"
+import "core:sys/posix"
+import "core:testing"
+
+@(private = "file")
+prompt_test_header :: proc() -> rs.Header {
+	return {
+		identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}},
+		limit = 4, deadline_ms = 100000, stall_ms = 10, monitored = true, prompt_retry = true,
+	}
+}
+
+@(private = "file")
+prompt_test_anchor :: proc() -> Prompt_Anchor {
+	return {manifest = {0 = 3}, final_limit = 200, step_ceiling = 6, max_replacements = 1}
+}
+
+// The same rows are the examples of proofs/PromptReceipt.lean.
+@(test)
+prompt_charge_boundary_vectors :: proc(t: ^testing.T) {
+	Row :: struct {used: u64, limit, ceiling, renewal, sealed: u32, ok: bool}
+	rows := [?]Row{
+		{3, 4, 6, 0, 4, true},
+		{3, 4, 6, 5, 5, false},
+		{3, 4, 6, 0, 5, false},
+		{4, 4, 6, 0, 4, false},
+		{4, 4, 6, 4, 4, false},
+		{4, 4, 6, 5, 5, true},
+		{4, 4, 6, 6, 6, true},
+		{4, 4, 6, 7, 7, false},
+		{5, 4, 6, 5, 5, false},
+		{4, 4, 6, 5, 6, false},
+		{max(u64), 4, 6, 6, 6, false},
+	}
+	for row, i in rows {
+		testing.expectf(t, prompt_charge_ok(row.used, row.limit, row.ceiling, row.renewal, row.sealed) == row.ok, "row %d", i)
+	}
+}
+
+@(test)
+prompt_header_and_receipt_are_canonical_and_versioned :: proc(t: ^testing.T) {
+	header := prompt_test_header()
+	bytes, ok := encode_prompt_header(header)
+	if !testing.expect(t, ok) {return}
+	testing.expect(t, bytes[8] == 3 && bytes[9] == 0 && bytes[10] == 0x40 && bytes[11] == 0x0c)
+	decoded, good := decode_prompt_header(bytes[:])
+	testing.expect(t, good && decoded == header)
+	_, legacy := decode_header(bytes[:])
+	testing.expect(t, !legacy, "a version 1 and 2 reader accepted version 3")
+	for i in 0 ..< len(bytes) {
+		bad := bytes
+		bad[i] ~= 1
+		_, accepted := decode_prompt_header(bad[:])
+		testing.expectf(t, !accepted, "header byte %d", i)
+	}
+	old := header
+	old.prompt_retry = false
+	_, encoded := encode_prompt_header(old)
+	testing.expect(t, !encoded)
+
+	receipt: Prompt_Receipt
+	receipt.identity = header.identity
+	receipt.revision = 2
+	receipt.kind = .Repair
+	receipt.op = .Prompt_Retry
+	receipt.rejection = .None
+	receipt.consent = true
+	receipt.retry_id = 9
+	receipt.charge = 1
+	raw := prompt_receipt_encode(receipt)
+	testing.expect(t, string(raw[:8]) == PROMPT_RECEIPT_MAGIC && raw[8] == 1)
+	again, fine := prompt_receipt_decode(raw[:])
+	testing.expect(t, fine && again == receipt)
+	padded := raw
+	padded[len(padded) - 1] = 1
+	_, loose := prompt_receipt_decode(padded[:])
+	testing.expect(t, !loose, "nonzero padding")
+	_, short := prompt_receipt_decode(raw[:len(raw) - 1])
+	testing.expect(t, !short)
+}
+
+@(test)
+prompt_chain_refuses_broken_links :: proc(t: ^testing.T) {
+	header := prompt_test_header()
+	start, ok := prompt_chain_start(header, prompt_test_anchor())
+	if !testing.expect(t, ok) {return}
+	record := rs.Record{identity = header.identity, expected = 1, revision = 2, now_ms = 5, event = {op = .Poll}}
+	receipt: Prompt_Receipt
+	receipt.identity = header.identity
+	receipt.revision = 2
+	receipt.journal_previous = start.journal
+	receipt.receipt_previous = start.receipt
+	receipt.record = prompt_record_digest(record)
+	receipt.op = .Poll
+	receipt.now_ms = 5
+
+	chain := start
+	testing.expect_value(t, prompt_chain_accept(&chain, record, receipt, {0 = 4}), Prompt_Chain_Reason.None)
+	testing.expect(t, chain.revision == 2 && chain.journal == Digest{0 = 4})
+
+	Case :: struct {receipt: Prompt_Receipt, want: Prompt_Chain_Reason}
+	cases: [6]Case
+	for &c in cases {c.receipt = receipt}
+	cases[0].receipt.journal_previous[0] ~= 1
+	cases[0].want = .Link
+	cases[1].receipt.receipt_previous[0] ~= 1
+	cases[1].want = .Link
+	cases[2].receipt.identity.run_id = 8
+	cases[2].want = .Identity
+	cases[3].receipt.record[0] ~= 1
+	cases[3].want = .Record
+	cases[4].receipt.charge = 1
+	cases[4].want = .Charge
+	cases[5].receipt.engine_after = 1
+	cases[5].want = .Engine
+	for c, i in cases {
+		unchanged := start
+		testing.expectf(t, prompt_chain_accept(&unchanged, record, c.receipt, {0 = 4}) == c.want, "case %d", i)
+		testing.expectf(t, unchanged == start, "state changed in case %d", i)
+	}
+}
+
+@(private = "file")
+prompt_cut_select :: proc "contextless" (dir, fd: i32) -> Reason {return .IO}
+
+@(private = "file")
+prompt_cut_sync :: proc "contextless" (fd: i32) -> Reason {return .IO}
+
+// The rename and both barriers happen, then the acknowledgement is lost.
+@(private = "file")
+prompt_cut_ack :: proc "contextless" (dir, fd: i32) -> Reason {
+	if r := native_select(dir, fd); r != .None {return r}
+	return .IO
+}
+
+@(private = "file")
+prompt_cut_cancel :: proc "contextless" (ctx: rawptr) -> bool {return true}
+
+// The rename happened and neither post-rename barrier ran.
+@(private = "file")
+prompt_cut_renamed :: proc "contextless" (dir, fd: i32) -> Reason {
+	if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {return .Invalid}
+	return .IO
+}
+
+// The directory barrier ran and the volume barrier did not.
+@(private = "file")
+prompt_cut_dir_synced :: proc "contextless" (dir, fd: i32) -> Reason {
+	if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {return .Invalid}
+	if posix.fsync(posix.FD(dir)) != .OK {return .Invalid}
+	return .IO
+}
+
+// Every cut of one append leaves exactly the old or the new prefix selected and
+// only the uncut append returns a stamp. A fresh owner reopens the same prefix.
+@(test)
+prompt_append_cuts_select_one_whole_prefix :: proc(t: ^testing.T) {
+	Cut :: enum {None, Cancel, Sync, Select, Renamed, Dir_Synced, Lost_Ack}
+	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
+	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	if !testing.expect(t, code == .None && plan != nil) {return}
+	defer fr.plan_release(&plan)
+	for cut in Cut {
+		path := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'a', 'c', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
+		if !testing.expect(t, posix.mkdtemp(&path[0]) != nil) {return}
+		root := posix.open(cstring(&path[0]), {.DIRECTORY})
+		if !testing.expect(t, root >= 0) {return}
+		defer posix.close(root)
+		meta, ok := fd_metadata(i32(root))
+		if !testing.expect(t, ok) {return}
+		owner: Owner
+		token, status := acquire(&owner, i32(root), meta.device, meta.inode)
+		if !testing.expect(t, status.reason == .None) {return}
+		defer close(&owner, token)
+		out, scratch, a, b := new(rs.Workspace), new(rs.Workspace), new(rs.Workspace), new(rs.Workspace)
+		defer {
+			free(out)
+			free(scratch)
+			free(a)
+			free(b)
+		}
+		header := prompt_test_header()
+		anchor := prompt_test_anchor()
+		binding := Binding{plan = plan, identity = header.identity}
+		created, stamp := create_prompt(&owner, token, header, binding, anchor, out)
+		if !testing.expect_value(t, created.status.reason, Reason.None) {return}
+
+		sample := rs.Sample{now_ms = 5}
+		command := rs.Command{event = {op = .Reserve}}
+		decision := rs.prepare(out, plan, header.identity, 1, sample, command, scratch)
+		if !testing.expect_value(t, decision.status, rs.Status.Prepared) {return}
+		receipt: Prompt_Receipt
+		receipt.kind = .Carry
+		receipt.op = .Reserve
+		receipt.now_ms = decision.record.now_ms
+
+		cancel: Cancel_Check
+		sync_fn: Sync_Fn
+		select_fn: Select_Fn
+		want := Reason.None
+		revision := u64(2)
+		switch cut {
+		case .None:
+		case .Cancel: cancel, want, revision = prompt_cut_cancel, .Cancelled, 1
+		case .Sync: sync_fn, want, revision = prompt_cut_sync, .IO, 1
+		case .Select: select_fn, want, revision = prompt_cut_select, .Unknown_Commit, 1
+		case .Renamed: select_fn, want = prompt_cut_renamed, .Unknown_Commit
+		case .Dir_Synced: select_fn, want = prompt_cut_dir_synced, .Unknown_Commit
+		case .Lost_Ack: select_fn, want = prompt_cut_ack, .Unknown_Commit
+		}
+		result, successor := append_prompt_internal(&owner, token, stamp, out, binding, anchor, sample, command, decision.record, receipt, nil, nil, scratch, cancel, nil, select_fn, sync_fn)
+		testing.expectf(t, result.status.reason == want, "%v reason %v", cut, result.status.reason)
+		testing.expectf(t, (successor == Stamp{}) == (cut != .None), "%v stamp", cut)
+		testing.expectf(t, owner.poisoned == (want == .Unknown_Commit), "%v owner", cut)
+
+		head, _, summary, read := committed_prompt(i32(root), header, plan, anchor, nil, nil, nil, nil, a, b)
+		testing.expectf(t, read.reason == .None && head != nil, "%v read %v", cut, read.reason)
+		testing.expectf(t, summary.revision == revision, "%v revision %d", cut, summary.revision)
+
+		// The reopen completes both barriers itself before it exposes the prefix.
+		_ = close(&owner, token)
+		owner = {}
+		second, again := acquire(&owner, i32(root), meta.device, meta.inode)
+		if !testing.expect(t, again.reason == .None) {return}
+		rhead, _, rsummary, _, reopened := reopen_prompt(&owner, second, header, binding, anchor, nil, nil, nil, nil, a, b)
+		testing.expectf(t, reopened.reason == .None && rhead != nil && rsummary == summary, "%v reopen %v", cut, reopened.reason)
+		_ = close(&owner, second)
+	}
+}
+
+// A cut before selection leaves no journal. A failed selection is unknown and
+// poisons the owner. After the rename the journal holds exactly revision 1. No
+// cut acknowledges a stamp.
+@(test)
+prompt_create_cuts_never_acknowledge :: proc(t: ^testing.T) {
+	json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
+	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	if !testing.expect(t, code == .None && plan != nil) {return}
+	defer fr.plan_release(&plan)
+	Cut :: enum {Sync, Cancel, Select, Renamed, Dir_Synced, Lost_Ack}
+	for cut in Cut {
+		path := [18]u8{'.', 'r', 'a', 'v', 'e', 'n', '/', 'p', 'c', 't', '-', 'X', 'X', 'X', 'X', 'X', 'X', 0}
+		if !testing.expect(t, posix.mkdtemp(&path[0]) != nil) {return}
+		root := posix.open(cstring(&path[0]), {.DIRECTORY})
+		if !testing.expect(t, root >= 0) {return}
+		defer posix.close(root)
+		meta, ok := fd_metadata(i32(root))
+		if !testing.expect(t, ok) {return}
+		owner: Owner
+		token, status := acquire(&owner, i32(root), meta.device, meta.inode)
+		if !testing.expect(t, status.reason == .None) {return}
+		defer close(&owner, token)
+		out := new(rs.Workspace)
+		defer free(out)
+		header := prompt_test_header()
+		cancel: Cancel_Check
+		select_fn: Select_Fn
+		sync_fn: Sync_Fn
+		want := Reason.Unknown_Commit
+		selected := false
+		switch cut {
+		case .Sync: sync_fn, want = prompt_cut_sync, .IO
+		case .Cancel: cancel, want = prompt_cut_cancel, .Cancelled
+		case .Select: select_fn = prompt_cut_select
+		case .Renamed: select_fn, selected = prompt_cut_renamed, true
+		case .Dir_Synced: select_fn, selected = prompt_cut_dir_synced, true
+		case .Lost_Ack: select_fn, selected = prompt_cut_ack, true
+		}
+		anchor := prompt_test_anchor()
+		result, stamp := create_prompt_internal(&owner, token, header, {plan = plan, identity = header.identity}, anchor, out, cancel, nil, select_fn, sync_fn)
+		testing.expectf(t, result.status.reason == want, "%v reason %v", cut, result.status.reason)
+		testing.expectf(t, stamp == (Stamp{}) && out.revision == 0, "%v stamp", cut)
+		testing.expectf(t, owner.poisoned == (want == .Unknown_Commit), "%v owner", cut)
+		info: posix.stat_t
+		present := posix.fstatat(root, "0000000000000007/journal", &info, {.SYMLINK_NOFOLLOW}) == .OK
+		testing.expectf(t, present == selected, "%v journal", cut)
+		if !selected {continue}
+		a, b := new(rs.Workspace), new(rs.Workspace)
+		defer free(a)
+		defer free(b)
+		head, _, summary, read := committed_prompt(i32(root), header, plan, anchor, nil, nil, nil, nil, a, b)
+		testing.expectf(t, read.reason == .None && head != nil && summary.revision == 1, "%v read %v", cut, read.reason)
+	}
+}
+
+// Every receipt field has one pinned offset and width. Together they tile the
+// bytes after the version and everything past them is zero.
+@(test)
+prompt_receipt_offsets_are_pinned :: proc(t: ^testing.T) {
+	Field :: struct {at, width: int, set: proc(r: ^Prompt_Receipt)}
+	fill :: proc(bytes: []u8) {
+		for &b in bytes {b = 0xff}
+	}
+	wide_key :: proc() -> rs.Key {
+		return {identity = {run_id = max(u64)}, attempt = max(u64)}
+	}
+	fields := [?]Field{
+		{10, 72, proc(r: ^Prompt_Receipt) {
+			r.identity.run_id = max(u64)
+			fill(r.identity.definition[:])
+			fill(r.identity.policy[:])
+		}},
+		{82, 8, proc(r: ^Prompt_Receipt) {r.revision = max(u64)}},
+		{90, 32, proc(r: ^Prompt_Receipt) {fill(r.journal_previous[:])}},
+		{122, 32, proc(r: ^Prompt_Receipt) {fill(r.receipt_previous[:])}},
+		{154, 32, proc(r: ^Prompt_Receipt) {fill(r.record[:])}},
+		{186, 1, proc(r: ^Prompt_Receipt) {r.kind = .Repair}},
+		{187, 1, proc(r: ^Prompt_Receipt) {r.op = .Prompt_Retry}},
+		{188, 1, proc(r: ^Prompt_Receipt) {r.rejection = .Provider_Refusal}},
+		{189, 1, proc(r: ^Prompt_Receipt) {r.cancel = true}},
+		{190, 8, proc(r: ^Prompt_Receipt) {r.now_ms = max(u64)}},
+		{198, 104, proc(r: ^Prompt_Receipt) {r.key = wide_key()}},
+		{302, 8, proc(r: ^Prompt_Receipt) {r.engine_before = max(u64)}},
+		{310, 8, proc(r: ^Prompt_Receipt) {r.engine_after = max(u64)}},
+		{318, 8, proc(r: ^Prompt_Receipt) {r.engine_head = max(u64)}},
+		{326, 4, proc(r: ^Prompt_Receipt) {r.image_size = max(u32)}},
+		{330, 32, proc(r: ^Prompt_Receipt) {fill(r.image[:])}},
+		{362, 32, proc(r: ^Prompt_Receipt) {fill(r.request_digest[:])}},
+		{394, 8, proc(r: ^Prompt_Receipt) {r.request.id = max(u64)}},
+		{402, 1, proc(r: ^Prompt_Receipt) {r.request.op = max(u8)}},
+		{403, 104, proc(r: ^Prompt_Receipt) {r.request.key = wide_key()}},
+		{507, 104, proc(r: ^Prompt_Receipt) {r.request.parent = wide_key()}},
+		{611, 8, proc(r: ^Prompt_Receipt) {r.request.seq = max(u64)}},
+		{619, 8, proc(r: ^Prompt_Receipt) {r.request.input_rev = max(u64)}},
+		{627, 8, proc(r: ^Prompt_Receipt) {r.request.final_bytes = max(u64)}},
+		{635, 1, proc(r: ^Prompt_Receipt) {r.request.outcome = max(u8)}},
+		{636, 1, proc(r: ^Prompt_Receipt) {r.request.progress = max(u8)}},
+		{637, 8, proc(r: ^Prompt_Receipt) {r.request.auth.request = max(u64)}},
+		{645, 104, proc(r: ^Prompt_Receipt) {r.request.auth.key = wide_key()}},
+		{749, 8, proc(r: ^Prompt_Receipt) {r.request.auth.input_rev = max(u64)}},
+		{757, 4, proc(r: ^Prompt_Receipt) {r.request.auth.route = max(u32)}},
+		{761, 8, proc(r: ^Prompt_Receipt) {r.request.auth.revision = max(u64)}},
+		{769, 8, proc(r: ^Prompt_Receipt) {r.request.auth.grant_ref = max(u64)}},
+		{777, 8, proc(r: ^Prompt_Receipt) {r.request.auth.charge_ref = max(u64)}},
+		{785, 4, proc(r: ^Prompt_Receipt) {r.request.auth.units = max(u32)}},
+		{789, 4, proc(r: ^Prompt_Receipt) {r.request.auth.limit = max(u32)}},
+		{793, 1, proc(r: ^Prompt_Receipt) {r.status = max(u8)}},
+		{794, 1, proc(r: ^Prompt_Receipt) {r.reason = max(u8)}},
+		{795, 1, proc(r: ^Prompt_Receipt) {r.effect.kind = max(u8)}},
+		{796, 1, proc(r: ^Prompt_Receipt) {r.effect.mode = max(u8)}},
+		{797, 104, proc(r: ^Prompt_Receipt) {r.effect.key = wide_key()}},
+		{901, 8, proc(r: ^Prompt_Receipt) {r.effect.input_rev = max(u64)}},
+		{909, 8, proc(r: ^Prompt_Receipt) {r.effect.final_bytes = max(u64)}},
+		{917, 4, proc(r: ^Prompt_Receipt) {r.launches = max(u32)}},
+		{921, 4, proc(r: ^Prompt_Receipt) {r.charge = max(u32)}},
+		{925, 32, proc(r: ^Prompt_Receipt) {fill(r.body[:])}},
+		{957, 32, proc(r: ^Prompt_Receipt) {fill(r.assembly[:])}},
+		{989, 32, proc(r: ^Prompt_Receipt) {fill(r.frame[:])}},
+		{1021, 8, proc(r: ^Prompt_Receipt) {r.input_rev = max(u64)}},
+		{1029, 8, proc(r: ^Prompt_Receipt) {r.frame_bytes = max(u64)}},
+		{1037, 1, proc(r: ^Prompt_Receipt) {r.stop_refused = true}},
+		{1038, 1, proc(r: ^Prompt_Receipt) {r.terminal_evidence = true}},
+		{1039, 1, proc(r: ^Prompt_Receipt) {r.exited = true}},
+		{1040, 1, proc(r: ^Prompt_Receipt) {r.joined = true}},
+		{1041, 1, proc(r: ^Prompt_Receipt) {r.retired = true}},
+		{1042, 1, proc(r: ^Prompt_Receipt) {r.cleanup_done = true}},
+		{1043, 1, proc(r: ^Prompt_Receipt) {r.effects = max(u8)}},
+		{1044, 8, proc(r: ^Prompt_Receipt) {r.retry_id = max(u64)}},
+		{1052, 8, proc(r: ^Prompt_Receipt) {r.retry_head = max(u64)}},
+		{1060, 1, proc(r: ^Prompt_Receipt) {r.consent = true}},
+		{1061, 1, proc(r: ^Prompt_Receipt) {r.owner_ok = true}},
+		{1062, 1, proc(r: ^Prompt_Receipt) {r.revoked = true}},
+		{1063, 1, proc(r: ^Prompt_Receipt) {r.cancelled = true}},
+		{1064, 1, proc(r: ^Prompt_Receipt) {r.expired = true}},
+		{1065, 16, proc(r: ^Prompt_Receipt) {fill(r.boot[:])}},
+		{1081, 32, proc(r: ^Prompt_Receipt) {fill(r.supplied_grant[:])}},
+		{1113, 4, proc(r: ^Prompt_Receipt) {r.renewal = max(u32)}},
+		{1117, 8, proc(r: ^Prompt_Receipt) {r.parked_revision = max(u64)}},
+		{1125, 104, proc(r: ^Prompt_Receipt) {r.parent = wide_key()}},
+		{1229, 104, proc(r: ^Prompt_Receipt) {r.successor = wide_key()}},
+		{1333, 32, proc(r: ^Prompt_Receipt) {fill(r.intent[:])}},
+		{1365, 4, proc(r: ^Prompt_Receipt) {r.limit = max(u32)}},
+		{1369, 8, proc(r: ^Prompt_Receipt) {r.scheduler_used = max(u64)}},
+		{1377, 8, proc(r: ^Prompt_Receipt) {r.monitor_charged = max(u64)}},
+		{1385, 8, proc(r: ^Prompt_Receipt) {r.grant_ref = max(u64)}},
+		{1393, 8, proc(r: ^Prompt_Receipt) {r.charge_ref = max(u64)}},
+	}
+	zero := prompt_receipt_encode({})
+	next := 10
+	for field in fields {
+		testing.expectf(t, field.at == next, "gap before offset %d", field.at)
+		next = field.at + field.width
+		receipt: Prompt_Receipt
+		field.set(&receipt)
+		raw := prompt_receipt_encode(receipt)
+		for b, i in raw {
+			if i < field.at || i >= next {
+				if b != zero[i] {testing.expectf(t, false, "offset %d also changes byte %d", field.at, i)}
+			}
+		}
+		testing.expectf(t, raw[field.at] != zero[field.at] && raw[next - 1] != zero[next - 1], "offset %d width %d", field.at, field.width)
+	}
+	testing.expect_value(t, next, 1401)
+	for b, i in zero[next:] {
+		if b != 0 {testing.expectf(t, false, "nonzero tail byte %d", next + i)}
+	}
+	testing.expect(t, PROMPT_ENVELOPE_BYTES == 14 && PROMPT_DIGEST_OFFSET == 3104 && PROMPT_FRAME_BYTES == 3136)
+}
+
+// The older wire layouts built by hand at literal offsets.
+@(test)
+prompt_older_formats_keep_golden_bytes :: proc(t: ^testing.T) {
+	header := prompt_test_header()
+	header.prompt_retry = false
+	for version in u8(1) ..= 3 {
+		h := header
+		h.monitored = version >= 2
+		h.prompt_retry = version == 3
+		want: [HEADER_BYTES]u8
+		copy(want[:8], "NOKORUN1")
+		want[8] = version
+		// Frame width 1088 for versions 1 and 2 and 3136 for version 3.
+		want[10] = 0x40
+		want[11] = version == 3 ? 0x0c : 0x04
+		want[12] = 7
+		want[20] = 1
+		want[52] = 2
+		want[84] = 4
+		// Deadline 100000 is 0x0186a0.
+		want[96], want[97], want[98] = 0xa0, 0x86, 0x01
+		want[104] = 10
+		digest := hash_bytes(want[:112])
+		copy(want[112:], digest[:])
+		got: [HEADER_BYTES]u8
+		ok: bool
+		if version == 3 {
+			got, ok = encode_prompt_header(h)
+		} else {
+			got, ok = encode_header(h)
+		}
+		testing.expectf(t, ok && got == want, "header version %d", version)
+	}
+
+	record := rs.Record{identity = header.identity, expected = 1, revision = 2, now_ms = 5, event = {op = .Poll}}
+	body: [1042]u8
+	body[0] = 7
+	body[8] = 1
+	body[40] = 2
+	body[72] = 1
+	body[80] = 2
+	body[88] = 5
+	body[96] = 5 // Poll
+	testing.expect(t, write_record_body(record) == body, "record body")
+
+	// Zero previous digest, then the frame up to its own digest.
+	chained: [32 + 1056]u8
+	copy(chained[32:40], "NOKOREC1")
+	chained[32 + 8] = 1
+	chained[32 + 10], chained[32 + 11] = 0x12, 0x04 // 1042
+	copy(chained[32 + 14:], body[:])
+	want_digest := hash_bytes(chained[:])
+	frame, digest, framed := encode_frame_envelope(body[:], {})
+	testing.expect(t, framed && digest == want_digest)
+	testing.expect(t, string(frame[:1056]) == string(chained[32:]) && string(frame[1056:]) == string(want_digest[:]))
+
+	seal: [SEAL_BYTES]u8
+	copy(seal[:8], "NOKOEND1")
+	seal[8] = 2
+	seal[16] = 9
+	sum := hash_bytes(seal[:48])
+	copy(seal[48:], sum[:])
+	got_seal, sealed := encode_seal(2, {0 = 9})
+	testing.expect(t, sealed && got_seal == seal, "seal")
+}

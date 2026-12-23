@@ -20,7 +20,10 @@ Evidence under RECORD, never inferred from time
                   join PID        a join prompt was read
                   dup K PID       a second start of K (a forbidden repeat)
                   noindex PID     a prompt without token that is not a join
-  started-K     created exclusively at start of worker K
+  started-K     created exclusively at start of worker K, before any prompt
+                write. It only detects a repeated start
+  published-K   created after the complete start line of K is in the ledger.
+                The "start-J" barrier waits for published-J
   finished-K    created right after the finish line of K
   prompt-K      exact prompt bytes of worker K
   prompt-join   exact prompt bytes of the join
@@ -50,8 +53,11 @@ POLL_SECONDS = 0.01
 
 def append(line):
     fd = os.open(os.path.join(RECORD, "ledger.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-    os.write(fd, (line + "\n").encode())
+    data = (line + "\n").encode()
+    written = os.write(fd, data)
     os.close(fd)
+    if written != len(data):
+        raise OSError("incomplete ledger append")
 
 
 def touch_exclusive(name):
@@ -84,7 +90,7 @@ def condition_file(wanted, k):
         return f"release-{k}"
     kind, _, other = wanted.partition("-")
     if kind == "start":
-        return f"started-{other}"
+        return f"published-{other}"
     if kind == "finish":
         return f"finished-{other}"
     return f"release-{k}"
@@ -145,6 +151,8 @@ def main():
     else:
         write_bytes(f"prompt-{k}", prompt.encode("utf-8"))
     append(f"start {k} {pid}")
+    # Published only now, so a peer released by "start-K" finds the ledger line.
+    touch_exclusive(f"published-{k}")
     if k in ctl.get("fail", []):
         sys.exit(EXIT_FAIL)
     wanted = ctl.get("hold", {}).get(str(k))

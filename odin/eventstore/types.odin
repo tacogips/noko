@@ -48,6 +48,14 @@ Error :: enum u8 {
 	Out_Of_Memory,
 	Storage,
 	Rollback,
+	// Appended for bound stores and hook admission so earlier values are unchanged.
+	Unbound_Source,
+	Stale_Revision,
+	Wrong_Sink,
+	Quarantined,
+	Not_Head,
+	Owner_Lost,
+	Bad_Mutation,
 }
 
 // Stable bounded slug. It never contains payload bytes.
@@ -105,6 +113,20 @@ error_slug :: proc "contextless" (e: Error) -> string {
 		return "storage_failure"
 	case .Rollback:
 		return "clock_rollback"
+	case .Unbound_Source:
+		return "unbound_source"
+	case .Stale_Revision:
+		return "stale_revision"
+	case .Wrong_Sink:
+		return "wrong_sink"
+	case .Quarantined:
+		return "quarantined"
+	case .Not_Head:
+		return "not_head"
+	case .Owner_Lost:
+		return "owner_lost"
+	case .Bad_Mutation:
+		return "bad_mutation"
 	}
 	return "storage_failure"
 }
@@ -149,4 +171,69 @@ Snapshot :: struct {
 	receipt:    i64,
 	has_receipt: bool,
 	payload:    []u8,
+	// Version 2 fields. All are zero for a version 1 store. sink is a static
+	// literal and is never freed. fault is the first recorded failure.
+	bound:          bool,
+	sink:           string,
+	revision:       i64,
+	generation:     i64,
+	armed:          bool,
+	outcome:        Attempt_Outcome,
+	fault:          Error,
+	quarantined:    bool,
+	waiting:        bool,
+	reconciled:     bool,
+	action:         Reconcile_Action,
+	evidence:       Evidence,
+	input_revision: i64,
+	result_revision: i64,
+}
+
+// Outcome of the newest attempt of an event. None means no attempt exists.
+Attempt_Outcome :: enum u8 {
+	None,
+	Open,
+	Published,
+	Uncertain,
+}
+
+Format :: policy.Format
+Binding :: policy.Binding
+Evidence :: policy.Evidence
+
+BINDINGS_MAX :: policy.BINDINGS_MAX
+
+// Parses one SOURCE=SINK,POLICY init entry. The text is borrowed and the
+// result's source aliases it.
+parse_binding :: proc "contextless" (text: string) -> (b: Binding, ok: bool) {
+	return policy.parse_binding(text)
+}
+
+// Exact lowercase operator action names. Every other text is refused.
+parse_action :: proc "contextless" (text: string) -> (a: Reconcile_Action, ok: bool) {
+	switch text {
+	case "retry":
+		return .Retry, true
+	case "quarantine":
+		return .Quarantine, true
+	}
+	return .Retry, false
+}
+
+// A v2 deliver or ack carries the revision and sink the caller observed.
+Bound_Request :: struct {
+	using auth: Authority_Request,
+	sink:       string,
+	revision:   i64,
+}
+
+// Operator reconciliation of one uncertain event. revision is the event
+// revision the caller observed. Only stores in the bound format can carry it.
+Reconcile_Action :: policy.Reconcile_Action
+
+Reconcile_Request :: struct {
+	using auth: Authority_Request,
+	sink:       string,
+	revision:   i64,
+	action:     Reconcile_Action,
 }

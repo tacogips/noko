@@ -90,7 +90,7 @@ gf_repo_still_pinned :: proc(path: string, r: ^Gf_Repo) -> bool {
 gf_read_small :: proc(dir: i32, name: string, dst: []u8) -> (n: int, found: bool, ok: bool) {
 	nbuf, nok := name_buffer(name)
 	if !nok {return 0, false, false}
-	fd := i32(posix.openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd := i32(sys_openat(posix.FD(dir), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		if rh_errno()^ == ENOENT {return 0, false, true}
 		return 0, true, false
@@ -119,7 +119,7 @@ gf_open_chain :: proc(dir: i32, names: []string) -> (fd: i32, found: bool, ok: b
 			close_fd(cur)
 			return -1, false, false
 		}
-		next := i32(posix.openat(posix.FD(cur), cname_of(&nbuf), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+		next := i32(sys_openat(posix.FD(cur), cname_of(&nbuf), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 		close_fd(cur)
 		if next < 0 {
 			if rh_errno()^ == ENOENT {return -1, false, true}
@@ -162,7 +162,7 @@ gf_exists_rel :: proc(dir: i32, rel: string) -> (exists: bool, uncertain: bool) 
 	if len(rel) == 0 || len(rel) >= len(nbuf) {return false, true}
 	copy(nbuf[:], rel)
 	s: posix.stat_t
-	if posix.fstatat(posix.FD(dir), cstring(&nbuf[0]), &s, {.SYMLINK_NOFOLLOW}) == .OK {return true, false}
+	if sys_lstatat(posix.FD(dir), cstring(&nbuf[0]), &s) == .OK {return true, false}
 	if rh_errno()^ == ENOENT {return false, false}
 	return false, true
 }

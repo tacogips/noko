@@ -19,10 +19,11 @@ import fp "../../flowplan"
 import local "../../flowplan/local"
 import fr "../../flowrun"
 import rp "../../reviewpersist"
+import rs "../../runstate"
 import rhost "../../runhost"
 import ph ".."
 
-REVIEW_PERSIST_HELP :: "usage: noko workflow review-run --store ROOT --run-id ID --verifier-contract PATH [--resume] --verify ID --review ID --repair ID --accept ID --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] FILE\n"
+REVIEW_PERSIST_HELP :: "usage: noko workflow review-run --store ROOT --run-id ID --verifier-contract PATH [--review-target design|implementation] [--resume] [--pause-at-review | --skip-review HEAD] --verify ID --review ID --repair ID --accept ID --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] FILE\n"
 
 // Parsed durable prefix. Strings borrow argv.
 @(private)
@@ -31,7 +32,27 @@ Persist_Args :: struct {
  run_id: u64,
  contract_path: string,
  resume: bool,
+ action: rhost.Review_Action,
+ head: [32]u8,
  suffix: []string,
+ target: rp.Target,
+}
+
+// Exactly 64 lowercase hex digits of a nonzero chain digest.
+@(private)
+persist_head :: proc(text: string) -> (head: [32]u8, ok: bool) {
+ if len(text) != 64 {return {}, false}
+ for i in 0..<64 {
+  ch := text[i]
+  digit: u8
+  switch ch {
+  case '0'..='9': digit = ch - '0'
+  case 'a'..='f': digit = ch - 'a' + 10
+  case: return {}, false
+  }
+  head[i/2] = head[i/2] << 4 | digit
+ }
+ return head, head != ([32]u8{})
 }
 
 // The plan bytes admitted once. The platform snapshot hands out copies.
@@ -76,13 +97,17 @@ review_trusted_findings :: proc(ctx: rawptr, reply: []u8, dst: []rp.Finding) -> 
 }
 
 review_trusted_hooks :: proc() -> rhost.Review_Hooks {
- return rhost.Review_Hooks{tree = review_trusted_tree, proof = review_trusted_proof, findings = review_trusted_findings}
+ return rhost.Review_Hooks{
+  tree = review_trusted_tree, proof = review_trusted_proof, findings = review_trusted_findings,
+  targeted = review_trusted_targeted,
+ }
 }
 
 // ---- Parsing ----------------------------------------------------------------
 
-// Fixed order. --store ROOT --run-id ID --verifier-contract PATH [--resume]
-// then the shared suffix. Anything else is usage.
+// --store ROOT --run-id ID --verifier-contract PATH [--review-target design|implementation]
+// [--resume] [--pause-at-review | --skip-review HEAD] and then the shared suffix.
+// Skipping a pending review requires --resume. All options have fixed positions.
 @(private)
 persist_parse :: proc(tail: []string) -> (args: Persist_Args, ok: bool) {
  if len(tail) < 7 || tail[0] != "--store" || tail[2] != "--run-id" || tail[4] != "--verifier-contract" {return}
@@ -90,11 +115,32 @@ persist_parse :: proc(tail: []string) -> (args: Persist_Args, ok: bool) {
  id, id_ok := rhost.canonical_run_id(tail[3])
  if !id_ok {return}
  args = Persist_Args{root = tail[1], run_id = id, contract_path = tail[5], suffix = tail[6:]}
- if args.suffix[0] == "--resume" {
+ if args.suffix[0] == "--review-target" {
+  if len(args.suffix) < 2 {return {}, false}
+  target, known := rp.target_parse(args.suffix[1])
+  if !known {return {}, false}
+  args.target = target
+  args.suffix = args.suffix[2:]
+ }
+ if len(args.suffix) > 0 && args.suffix[0] == "--resume" {
   args.resume = true
   args.suffix = args.suffix[1:]
  }
+ if len(args.suffix) > 0 && args.suffix[0] == "--pause-at-review" {
+  args.action = .Pause
+  args.suffix = args.suffix[1:]
+ } else if len(args.suffix) > 0 && args.suffix[0] == "--skip-review" {
+  if !args.resume || len(args.suffix) < 2 {return {}, false}
+  head, head_ok := persist_head(args.suffix[1])
+  if !head_ok {return {}, false}
+  args.action, args.head = .Skip, head
+  args.suffix = args.suffix[2:]
+ }
  if len(args.suffix) == 0 {return {}, false}
+ // A duplicate or misplaced selection is usage.
+ for token in args.suffix {
+  if token == "--review-target" {return {}, false}
+ }
  // Limits are fixed by the journal. A resume may not override them.
  if args.resume {
   for token in args.suffix[:len(args.suffix) - 1] {
@@ -428,26 +474,79 @@ persist_driver :: proc(p: ^Persist_Driver) -> rhost.Review_Driver {
 
 // ---- Report -----------------------------------------------------------------
 
+// Exhaustive enum keyed tables. A new variant fails to compile until named.
 @(private)
-persist_summary :: proc(result: rhost.Review_Result) -> string {
- causes := [11]string{"none", "succeeded", "failed", "step_limit", "timeout", "cancelled", "stalled", "ambiguous", "exhausted", "internal", "out_of_memory"}
- stops := [4]string{"none", "cap", "repeat", "tree_changed"}
- names := [4]string{"verify", "review", "repair", "accept"}
+PERSIST_CAUSES := [rs.Cause]string {
+ .None = "none", .Succeeded = "succeeded", .Failed = "failed", .Step_Limit = "step_limit",
+ .Timeout = "timeout", .Cancelled = "cancelled", .Stalled = "stalled", .Ambiguous = "ambiguous",
+ .Exhausted = "exhausted", .Internal = "internal", .Out_Of_Memory = "out_of_memory",
+}
+
+@(private)
+PERSIST_STOPS := [rs.Review_Stop]string{.None = "none", .Cap = "cap", .Repeat = "repeat", .Tree_Changed = "tree_changed"}
+
+@(private)
+PERSIST_ROLES := [fr.Review_Role]string{.Verify = "verify", .Review = "review", .Repair = "repair", .Accept = "accept"}
+
+@(private)
+persist_summary ::proc(result: rhost.Review_Result) -> string {
  cause := "none"
- if result.has_terminal && int(result.terminal.cause) < len(causes) {cause = causes[int(result.terminal.cause)]}
+ if result.has_terminal {cause = PERSIST_CAUSES[result.terminal.cause]}
  view := result.view
  stop := "none"
- if result.has_view && int(view.stop) < len(stops) {stop = stops[int(view.stop)]}
+ if result.has_view {stop = PERSIST_STOPS[view.stop]}
  pending := "null"
  // An exhausted budget leaves the gated role unrun, so it stays visible.
  open := !result.has_terminal || cause == "step_limit"
- if result.has_view && open && int(view.pending) < len(names) {
-  pending = fmt.tprintf("\"%s\"", names[int(view.pending)])
+ if result.has_view && open {
+  pending = fmt.tprintf("\"%s\"", PERSIST_ROLES[view.pending])
  }
  return fmt.tprintf(
-  "%s\"accepted\":%v,\"cause\":\"%s\",\"stop\":\"%s\",\"used\":%d,\"revision\":%d,\"runId\":%d,\"content\":%d,\"claim\":%d,\"visits\":%d,\"streak\":%d,\"verified\":%v,\"approved\":%v,\"pending\":%s%s\n",
+  "%s\"accepted\":%v,\"cause\":\"%s\",\"stop\":\"%s\",\"used\":%d,\"revision\":%d,\"runId\":%d,\"content\":%d,\"claim\":%d,\"visits\":%d,\"streak\":%d,\"verified\":%v,\"approved\":%v,\"pending\":%s%s%s\n",
   "{", result.accepted, cause, stop, view.used, result.revision, result.identity.run_id,
-  view.content, view.claim, view.visits, view.streak, view.verified, view.approved, pending, "}",
+  view.content, view.claim, view.visits, view.streak, view.verified, view.approved, pending,
+  persist_target_fields(result), "}",
+ )
+}
+
+// Typed runs add the active gate, both histories and the replan request of a
+// convergence stop. Legacy output is unchanged.
+@(private)
+persist_target_fields :: proc(result: rhost.Review_Result) -> string {
+ view := result.view
+ if view.target == .Invalid {return ""}
+ return fmt.tprintf(
+  ",\"target\":\"%s\",\"design\":[%d,%d],\"implementation\":[%d,%d],\"replan\":%v",
+  rp.target_name(view.target), view.design_visits, view.design_streak,
+  view.implementation_visits, view.implementation_streak, view.stop == .Cap || view.stop == .Repeat,
+ )
+}
+
+// Pause and Skip extend the summary with the committed action and, while the
+// run is open, the head that a later Skip must name. Cap only indicates that
+// the plan needs replanning. Nothing replans or launches here.
+@(private)
+persist_action_summary :: proc(result: rhost.Review_Result) -> string {
+ actions := [rhost.Review_Action_Outcome]string{.None = "none", .Paused = "paused", .Skipped = "skipped", .Cap = "cap", .Stopped = "stopped"}
+ base := persist_summary(result)
+ head := "null"
+ if result.outcome == .Paused || result.outcome == .Skipped {
+  digest := result.digest
+  text: [64]u8
+  hexes := "0123456789abcdef"
+  for b, i in digest {
+   text[2*i] = hexes[b >> 4]
+   text[2*i+1] = hexes[b & 15]
+  }
+  head = fmt.tprintf("\"%s\"", string(text[:]))
+ }
+ // A typed base line already carries replan, which also covers a repeat stop.
+ replan := ""
+ if result.view.target == .Invalid {replan = fmt.tprintf(",\"replan\":%v", result.outcome == .Cap)}
+ // The base line ends with a closing brace and a newline.
+ return fmt.tprintf(
+  "%s,\"action\":\"%s\"%s,\"head\":%s%s\n",
+  base[:len(base) - 2], actions[result.outcome], replan, head, "}",
  )
 }
 
@@ -522,7 +621,8 @@ review_persist_main :: proc(h: Host, tail: []string, hooks: rhost.Review_Hooks) 
 
  request := rhost.Review_Request{
   root = args.root, run_id = args.run_id, resume = args.resume, steps = steps,
-  contract = contract.digest, grant = req.grant,
+  contract = contract.digest, grant = req.grant, target = args.target,
+  action = args.action, head = args.head,
  }
  // The flowrun view drops root maxIssues and step input. The stored contract
  // binding therefore also covers the exact admitted plan bytes, so a resume with
@@ -567,6 +667,7 @@ review_persist_main :: proc(h: Host, tail: []string, hooks: rhost.Review_Hooks) 
   if !rhost.review_write_error(&out, platform) {return 1}
   return status
  }
- if !write_all(h, .Out, persist_summary(result)) {return 1}
+ summary := persist_summary(result) if args.action == .Drive else persist_action_summary(result)
+ if !write_all(h, .Out, summary) {return 1}
  return status
 }

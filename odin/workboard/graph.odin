@@ -66,7 +66,7 @@ graph_ok :: proc(s: ^State) -> (ok: bool, reason: Reason) {
 			}
 		}
 	}
-	return true, .None
+	return deps_ok(s)
 }
 
 // Is `target` reachable from `start` by walking up through every location?

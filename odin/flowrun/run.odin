@@ -53,6 +53,10 @@ Grant_Route :: enum u8 {
 	Kiro_Acp,
 	OpenCode_Acp,
 	Muse_Acp,
+	// Typed HTTP Turn attempts of run_with_turns. Never a Grant route, because
+	// grant_valid rejects it. It only labels a usage snapshot. Consumers of the
+	// snapshot route must handle it before they accept a turn run collector.
+	Http_Turn,
 }
 
 // Operator binding of one explicit node to a standalone route and model for
@@ -100,9 +104,12 @@ Job :: struct {
 	n:      int,
 	verified: bool, // durable evidence: set only by job_complete on Ok within bounds
 	usage:  Usage_Snapshot, // written by the worker before job_complete, read after join
+	nonlaunch: bool, // set only when no child was created; a proven nonlaunch is never a loss
 	recovery: bool, // set only by a successful recovery substitution
 	out:    [MAX_TEXT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
+	turn:   rawptr, // run owned HTTP turn state (turns_darwin.odin), nil for every other job
+	bind:   rawptr, // durable host binding of one turn job (pool owned), nil for the standalone scheduler
 	// Monitored jobs only. Zero values keep every legacy path unchanged.
 	token:       u64, // atomic: fresh nonzero per begin, zero once the slot is joined
 	stop_state:  u32, // atomic Job_Stop
@@ -111,6 +118,7 @@ Job :: struct {
 	start_sink:  Start_Sink,
 	evidence:    Evidence_Sink, // typed event classes only, set before the worker starts
 	scalars:     Job_Scalars, // written by the worker before job_complete
+	turn_ms:     u64, // per-attempt deadline below the run budget, zero means none
 }
 
 // Per-job stop. Draining lets the turn run until stop_until, then the cancel
@@ -153,6 +161,8 @@ Job_Scalars :: struct {
 	unknown_outcome: bool,
 	turn_ran:        bool,
 	turn_completed:  bool, // definitive terminal receipt evidence
+	stop:            adapter.Stop_Class, // exact closed stop class
+	refused:         bool, // checked clean provider refusal, never truncation
 }
 
 // Closed classes of the adapter outcome. They keep flowrun consumers free of
@@ -194,7 +204,18 @@ scalars_of :: proc(o: ^adapter.Step_Outcome) -> Job_Scalars {
 		unknown_outcome = o.unknown_outcome,
 		turn_ran = o.turn_ran,
 		turn_completed = o.turn_completed && o.evidence == adapter.ALL_EVIDENCE && !o.cleanup_failed,
+		stop = o.stop,
+		refused = clean_refusal(o),
 	}
+}
+
+// A clean refusal holds every success evidence bit except Stop_Ok, with the
+// reason and the stop class both Refused and no doubt about effects or teardown.
+@(private)
+clean_refusal :: proc(o: ^adapter.Step_Outcome) -> bool {
+	return o.reason == .Refused && o.stop == .Refused && o.turn_ran && o.turn_completed &&
+	       o.evidence == adapter.ALL_EVIDENCE - {.Stop_Ok} && !o.cleanup_failed &&
+	       (o.cleanup == .Unnecessary || o.cleanup == .Succeeded) && !o.unknown_outcome
 }
 
 // Arm or disarm the one-shot Started slot for a fresh begin.
@@ -376,6 +397,7 @@ Runner :: struct {
 	win_res:   []u8, // owned, one text slot per window operand
 	win_len:   [WINDOW_MAX_ITEMS]u32,
 	win_limit: bool, // the stop was the escaped join ceiling
+	turn:      rawptr, // borrowed prepared HTTP turn state, nil unless run_with_turns
 }
 
 // Worker side: copy the outcome into the job and publish it. A result larger
@@ -655,6 +677,7 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 		job.status = .Internal
 		job.usage = {}
 		job.recovery = false
+		job.turn = rn.turn
 		job.eff = Effect {
 			ticket  = t,
 			kind    = kind,
@@ -809,7 +832,7 @@ run :: proc(plan: ^Plan, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res:
 }
 
 @(private)
-run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: mem.Allocator) -> (res: Run_Result) {
+run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: mem.Allocator, turn: rawptr = nil) -> (res: Run_Result) {
 	res.a = a
 	if plan == nil || !plan.admitted || cfg.run_id == 0 || host.now_ms == nil {
 		res.code = .Internal
@@ -833,7 +856,7 @@ run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: 
 		return
 	}
 	// Authority is checked for the whole plan before the first effect.
-	if plan.agents > 0 && cfg.grant == nil {
+	if plan.agents > 0 && cfg.grant == nil && turn == nil {
 		res.code = .Denied
 		return
 	}
@@ -870,6 +893,7 @@ run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: 
 		return
 	}
 	rn.plan, rn.sched, rn.host, rn.grant = plan, sched, host, cfg.grant
+	rn.turn = turn
 	rn.run_id, rn.budget_ms, rn.final = cfg.run_id, cfg.deadline_ms, final
 	if cfg.usage != nil {
 		cfg.usage^ = {}

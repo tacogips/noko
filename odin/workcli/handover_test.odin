@@ -197,7 +197,7 @@ registry_lists_every_handover_action_last :: proc(t: ^testing.T) {
 	for id, i in ids {
 		e, ok := operator.lookup(id)
 		testing.expectf(t, ok, "%s", id)
-		testing.expect_value(t, int(e.op), 76 + i)
+		testing.expect_value(t, int(e.op), int(operator.Operation.Work_Assign) + i)
 		testing.expect_value(t, e.group, operator.Group.Handover)
 		testing.expect(t, strings.has_prefix(e.syntax, "noko work "))
 		edit := i < 7

@@ -17,7 +17,9 @@ prepare_recovery :: proc(current: ^rs.Workspace, binding: Binding, sample: rs.Sa
  case .Prepared: return decision, .None
  case .Idle:
   // A pending durable question parks its sole reservation. Recovery is Idle.
-  if current.active_n != 0 && current.wait.phase != .Pending {return {}, .Invalid}
+  // A version two open dispatch stays pending. Takeover writes nothing for it
+  // and rebuild already fenced scheduling through the owner.
+  if current.active_n != 0 && current.wait.phase != .Pending && rs.project(current) != .Paused_Uncertain {return {}, .Invalid}
   return decision, .None
  case .Frozen: return decision, .Frozen
  case: return {}, .Invalid

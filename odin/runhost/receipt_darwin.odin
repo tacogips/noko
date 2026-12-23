@@ -158,21 +158,18 @@ revalidate_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> bool {
 }
 
 // Receipt_Decision is the guarded publication decision for repair.
-@(private)
 Receipt_Decision :: enum u8 {Install, Unchanged, Replace, Reject}
 
 // Receipt_Obs is every fact the decision depends on. Shape means a canonical
 // decode with equal binding and run, zero terminal and a revision r with
 // 1 <= r < head revision. Ancestry means the committed journal confirms that
 // prefix and returns the full current head summary.
-@(private)
 Receipt_Obs :: struct {
 	missing, exact, shape, ancestry: bool,
 }
 
 // The decision table. Absent installs, exact current bytes stay untouched,
 // a proven strict prefix is replaced and everything else fails closed.
-@(private)
 receipt_decide :: proc "contextless" (o: Receipt_Obs) -> Receipt_Decision {
 	if o.missing {return .Install}
 	if o.exact {return .Unchanged}
@@ -227,7 +224,7 @@ publish_receipt_bytes :: proc(s: ^Session, data: []u8, hold: ^Receipt_Hold) -> s
 		n := string(name[:])
         nbuf, ok := name_buffer(n)
         if !ok {return .Invalid}
-        fd := i32(posix.openat(posix.FD(s.host_fd), cname_of(&nbuf), {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
+        fd := i32(sys_openat(posix.FD(s.host_fd), cname_of(&nbuf), {.CREAT, .EXCL, .RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
         if fd < 0 {
             if rh_errno()^ == EEXIST {continue}
             return .IO
@@ -374,11 +371,17 @@ RECEIPT_BYTES :: 8 + BINDING_BYTES + 8 + 32 + 8 + 445 + 32
 encode_receipt :: proc(v: Receipt_Data) -> (out: [RECEIPT_BYTES]u8, ok: bool) {
  binding := v.binding
  chain := v.chain
+ // Plain, plan, derived, monitored and window magics first.
  h, _, _, _, valid := decode_binding_any(binding[:])
+ if !valid {
+  // Catalog magics decode only here.
+  h, _, _, valid = decode_binding_catalog(binding[:])
+ }
  if !valid {
   // A review run binds its receipt to the review marker. The decoders accept
   // disjoint magics, so no route can read another's binding.
   h, _, _, valid = decode_binding_review(binding[:])
+  valid = valid && !h.monitored
  }
  if !valid || v.run_id == 0 || v.run_id != h.identity.run_id || v.revision > rs.MAX_REVISION {return {}, false}
  t := v.terminal

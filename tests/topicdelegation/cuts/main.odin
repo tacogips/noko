@@ -41,6 +41,11 @@ runner :: proc(ctx: rawptr, input: []u8, out: []u8) -> (int, bool) {
 	case "exit-in-runner": os.exit(7)
 	case "runner-fail": return 0, false
 	case "wrong-output": return copy(out, "other"), true
+	case "hold":
+		// Both locks are held here. Report it, then wait for one byte or EOF.
+		fmt.eprintln("holding")
+		release: [1]u8
+		_ = posix.read(posix.FD(0), &release[0], 1)
 	}
 	return copy(out, input), true
 }

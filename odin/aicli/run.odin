@@ -168,35 +168,39 @@ read_prompt :: proc(host: Host, a: mem.Allocator, budget_ms, t0: u64) -> Stdin_R
 	return res
 }
 
+// Explicit mapping of the admitted AI routes. Antigravity is library only.
+// On failure the vendor is meaningless.
+@(private)
+route_vendor :: proc(route: adapter.Route) -> (agent.Vendor, bool) {
+	switch route {
+	case .Claude_Code:  return .ClaudeCode, true
+	case .Codex:        return .Codex, true
+	case .Pi_Rpc:       return .PiRpc, true
+	case .Cursor_Acp:   return .CursorAcp, true
+	case .Kiro_Acp:     return .KiroAcp, true
+	case .OpenCode_Acp: return .OpenCodeAcp, true
+	case .Muse_Acp:     return .MuseAcp, true
+	case .Cursor:       return .Cursor, true
+	case .Cursor_Api:   return .CursorApi, true
+	case .OpenAi:       return .OpenAi, true
+	case .Anthropic:    return .Anthropic, true
+	case .Gemini:       return .Gemini, true
+	case .OpenRouter:   return .OpenRouter, true
+	case .Unspecified, .Antigravity:
+	}
+	return {}, false
+}
+
 // A settlement accepts only the first delivery of a dispatched outcome.
 settle :: proc(m: ^Machine, ledger: ^agentusage.Ledger, route: adapter.Route, usage: bool, outcome: adapter.Step_Outcome, late: bool, buf: []u8) -> string {
 	if m.phase != .Running || m.launches != 1 { return "" }
 	_ = machine_outcome(m, view_of(outcome), late)
 	if m.stop != .Completed { return "" }
-	if adapter.is_protocol_route(route) || route == .Cursor || adapter.is_http_route(route) {
-		// The sample is validated and rendered here, never through a Claude or
-		// Codex ledger key. An invalid sample or an overflow fails closed.
-		sample, status := agentusage.canonical_sample(outcome.usage)
-		if status != .Applied {
-			m.stop = .Unverified
-			m.stdout = .None
-			return ""
-		}
-		if usage {
-			if len(buf) < USAGE_BUF_LEN { m.stop = .Unverified; m.stdout = .None; return "" }
-			line := render_cursor_usage(usage_payload(buf), sample) if route == .Cursor else render_protocol_usage(usage_payload(buf), route, sample)
-			if line == "" { m.stop = .Unverified; m.stdout = .None; return "" }
-			return usage_framed(buf, line)
-		}
-		return ""
-	}
-	key :=agentusage.Key{run = 1, generation = 1, serial = 1, route_id = 1, provider = .Claude_Code, transport = .Claude_Stream}
-	if route == .Codex {
-		key.route_id = 2
-		key.provider = .Codex
-		key.transport = .Codex_App_Server
-	}
-	if agentusage.init(ledger, 1) != .Applied || agentusage.reserve(ledger, key) != .Applied || agentusage.finish(ledger, key, agentusage.Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = outcome.usage}) != .Applied {
+	// Every route settles through the one ledger, with or without --usage. The
+	// route ordinal is the fixed nonzero route ID of its binding.
+	vendor, admitted := route_vendor(route)
+	key, bound := agentusage.bind(vendor, 1, u64(route), {serial = 1})
+	if !admitted || !bound || agentusage.init(ledger, 1) != .Applied || agentusage.settle_success(ledger, key, outcome.usage) != .Applied {
 		m.stop = .Unverified
 		m.stdout = .None
 		return ""

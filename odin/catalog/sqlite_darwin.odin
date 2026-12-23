@@ -10,6 +10,8 @@ foreign sqlite {
  sqlite3_commit_hook :: proc "c" (db: rawptr, callback: proc "c" (rawptr) -> i32, arg: rawptr) -> rawptr ---
  sqlite3_progress_handler :: proc "c" (db: rawptr, count: i32, callback: proc "c" (rawptr) -> i32, arg: rawptr) ---
  sqlite3_open :: proc "c" (name: cstring, db: ^rawptr) -> i32 ---
+ sqlite3_open_v2 :: proc "c" (name: cstring, db: ^rawptr, flags: i32, vfs: cstring) -> i32 ---
+ sqlite3_db_readonly :: proc "c" (db: rawptr, name: cstring) -> i32 ---
  sqlite3_close :: proc "c" (db: rawptr) -> i32 ---
  sqlite3_prepare_v2 :: proc "c" (db: rawptr, sql: cstring, n: i32, stmt: ^rawptr, tail: ^cstring) -> i32 ---
  sqlite3_step :: proc "c" (stmt: rawptr) -> i32 ---
@@ -106,7 +108,17 @@ sql_column_text :: proc(stmt: rawptr, col: i32, out: []u8) -> (int, Error) {
 @(private)
 query_head :: proc(o: ^Owner, id: string) -> (Head, bool, Error) {
  if o == nil || o.db == nil || !valid_id(id) { return {}, false, .Invalid_Input }
- stmt, err := sql_prepare(o.db, "SELECT id, seq, ordinal, live, ownership, claim FROM heads WHERE id=?1")
+ layout, layout_err := layout_of(o.db)
+ if layout_err != .None { return {}, false, layout_err }
+ // The current launch bit lives in heads when the marker exists. A version 2
+ // store keeps it in the facts of the head revision. Older stores are active.
+ query: cstring = "SELECT id, seq, ordinal, live, ownership, claim, 1 FROM heads WHERE id=?1"
+ if layout.marker {
+  query = "SELECT id, seq, ordinal, live, ownership, claim, active FROM heads WHERE id=?1"
+ } else if layout.facts {
+  query = "SELECT h.id, h.seq, h.ordinal, h.live, h.ownership, h.claim, a.active FROM heads h LEFT JOIN activation a ON a.id=h.id AND a.seq=h.seq WHERE h.id=?1"
+ }
+ stmt, err := sql_prepare(o.db, query)
  if err != .None { return {}, false, err }
  defer _ = sql_finish(stmt)
  err = sql_bind_text(stmt, 1, id)
@@ -117,7 +129,7 @@ query_head :: proc(o: ^Owner, id: string) -> (Head, bool, Error) {
  buf: [MAX_ID_BYTES]u8
  n, read_err := sql_column_text(stmt, 0, buf[:])
  if read_err != .None || string(buf[:n]) != id { return {}, false, .Corrupt }
- for col in i32(1)..=i32(5) {
+ for col in i32(1)..=i32(6) {
   if sqlite3_column_type(stmt, col) != SQLITE_INTEGER { return {}, false, .Corrupt }
  }
  seq := sqlite3_column_int64(stmt, 1)
@@ -125,9 +137,10 @@ query_head :: proc(o: ^Owner, id: string) -> (Head, bool, Error) {
  live := sqlite3_column_int64(stmt, 3)
  ownership := sqlite3_column_int64(stmt, 4)
  claim := sqlite3_column_int64(stmt, 5)
- if seq <= 0 || ordinal < 1 || ordinal > MAX_IDS || live < 0 || live > 1 || ownership < 0 || ownership > 1 || claim < 0 || claim > 1 { return {}, false, .Corrupt }
+ bit := sqlite3_column_int64(stmt, 6)
+ if seq <= 0 || ordinal < 1 || ordinal > MAX_IDS || live < 0 || live > 1 || ownership < 0 || ownership > 1 || claim < 0 || claim > 1 || bit < 0 || bit > 1 { return {}, false, .Corrupt }
  if sqlite3_step(stmt) != SQLITE_DONE { return {}, false, .Corrupt }
- return Head{key = {authority = o.root.authority, id = id, sequence = seq}, ordinal = ordinal, live = live == 1, user_owned = ownership == 1, claimed = claim == 1}, true, .None
+ return Head{key = {authority = o.root.authority, id = id, sequence = seq}, ordinal = ordinal, live = live == 1, user_owned = ownership == 1, claimed = claim == 1, inactive = bit == 0}, true, .None
 }
 @(private)
 sql_column_blob :: proc(stmt: rawptr, col: i32, out: []u8) -> (int, Error) {
@@ -159,6 +172,13 @@ sql_rollback :: proc(db: rawptr) -> Error {
  return sql_execute(db, "ROLLBACK")
 }
 
+// The activation extension. SQLite stores the added column after the last one.
+@(private)
+ACTIVATION_ADD_COLUMN :: "ALTER TABLE heads ADD COLUMN active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1))"
+// Older executables reject any extra table.
+@(private)
+activation_marker_schema :: "CREATE TABLE activation_format (singleton INTEGER PRIMARY KEY CHECK(singleton=1), format INTEGER NOT NULL CHECK(format=1), authority BLOB NOT NULL CHECK(length(authority)=16)) STRICT"
+
 // Fixed schema, one statement per entry for bounded prepared execution.
 @(private)
 catalog_schema := [6]cstring {
@@ -181,7 +201,8 @@ sql_check_authority :: proc(db: rawptr, expected: [16]u8) -> Error {
  actual: [16]u8
  n, read_err := sql_column_blob(stmt, 0, actual[:])
  if read_err != .None || n != 16 || actual != expected { return .Corrupt }
- if sqlite3_column_type(stmt, 1) != SQLITE_INTEGER || sqlite3_column_int64(stmt, 1) != 1 { return .Corrupt }
+ // check_layout decides which objects each version requires.
+ if sqlite3_column_type(stmt, 1) != SQLITE_INTEGER || sqlite3_column_int64(stmt, 1) < 1 || sqlite3_column_int64(stmt, 1) > AUDIT_VERSION { return .Corrupt }
  if sqlite3_column_type(stmt, 2) != SQLITE_INTEGER || sqlite3_column_int64(stmt, 2) < 0 { return .Corrupt }
  if sqlite3_step(stmt) != SQLITE_DONE { return .Corrupt }
  return .None
@@ -252,8 +273,7 @@ sql_open_private :: proc(parent: i32, name: cstring, candidate: ^Candidate, auth
   if sql_execute(db, "PRAGMA application_id=1313819467") != .None { return nil, .Write_Failed }
  }
  if sql_scalar(db, "PRAGMA application_id", 1313819467) != .None || sql_check_authority(db, authority) != .None { return nil, .Corrupt }
- if sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('meta','heads','history','content','receipts','receipt_items')", 6) != .None { return nil, .Corrupt }
- if sql_scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='table' AND name NOT IN ('meta','heads','history','content','receipts','receipt_items'))", 0) != .None { return nil, .Corrupt }
+ if check_layout(db, authority) != .None { return nil, .Corrupt }
  if sql_scalar(db, "SELECT CASE WHEN high_water=(SELECT count(*) FROM receipts) AND high_water=coalesce((SELECT max(commit_id) FROM receipts),0) THEN 1 ELSE 0 END FROM meta WHERE singleton=1", 1) != .None { return nil, .Corrupt }
  if sql_execute(db, "COMMIT") != .None { return nil, .Write_Failed }
  committed = true

@@ -1,7 +1,9 @@
 """Run one CLI verification task, or all seven serially with shared root builds.
 
-See docs/migration/noko-cli-build-reuse.md. The selected root binaries are built
-fresh in this invocation before the first script. Scripts copy them from $1.
+See docs/migration/noko-cli-build-reuse.md. The selected root binaries are placed
+in this invocation before the first script. Scripts copy them from $1. They are
+built fresh, except that an owned artifact session may deliver the production
+speed build.
 """
 
 import os
@@ -13,8 +15,15 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import noko_artifact  # noqa: E402
+
 SCRIPTS = Path("tests/cli_verification")
 MODES = ("none", "speed")
+SOURCE_PACKAGE = "odin/cmd/noko"
+# The only build that an owned artifact session may deliver.
+SESSION_VARIANT = "production"
+SESSION_MODE = "speed"
 
 
 def requests(*outputs):
@@ -53,7 +62,20 @@ def select_tasks(name):
 
 def command(variant, mode, out):
     define = {"production": [], "driver": ["-define:RUNHOST_DRIVER=true"]}[variant]
-    return ["odin", "build", "odin/cmd/noko", "-vet", f"-o:{mode}", *define, f"-out:{out}"]
+    return ["odin", "build", SOURCE_PACKAGE, "-vet", f"-o:{mode}", *define, f"-out:{out}"]
+
+
+def build_command(variant, mode, out, env):
+    """The direct build, or the session helper for the exact plain production speed recipe."""
+    argv = command(variant, mode, out)
+    plain = ["odin", "build", SOURCE_PACKAGE, "-vet", f"-o:{SESSION_MODE}", f"-out:{out}"]
+    reusable = (
+        variant == SESSION_VARIANT
+        and mode == SESSION_MODE
+        and bool(env.get(noko_artifact.STATE_VARIABLE))
+        and argv == plain
+    )
+    return noko_artifact.command(argv) if reusable else argv
 
 
 def run_build(argv, cwd, env):
@@ -126,7 +148,7 @@ def prebuild(tasks, root, masters, env, builder, report):
         start = time.monotonic()
         label, status = "build", 1
         try:
-            status = exit_status(builder(command(variant, mode, master), root, env))
+            status = exit_status(builder(build_command(variant, mode, master, env), root, env))
         except OSError as error:
             label, status = "build-launch", launch_status(error)
         finally:

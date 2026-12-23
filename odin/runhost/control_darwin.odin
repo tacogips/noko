@@ -74,7 +74,7 @@ control_request :: proc(op: Operation, run_id, root, revision, question: string,
 		if len(grant) == 0 { return {}, false }
 		ok = ok && put(&tail, &n, "--question-id") && put(&tail, &n, question) && put(&tail, &n, "--if-revision") &&
 			put(&tail, &n, revision) && put(&tail, &n, "--answer") && put(&tail, &n, "true")
-	case .Run, .Status, .Model_Inspect, .Model_Set:
+	case .Run, .Status, .Model_Inspect, .Model_Set, .Reconcile:
 		return {}, false
 	}
 	if !ok { return {}, false }
@@ -128,7 +128,7 @@ control_result :: proc(out: ^Report) -> Control_Result {
 @(private)
 control_lock_exists :: proc(s: ^Session) -> bool {
 	meta: posix.stat_t
-	return posix.fstatat(posix.FD(s.root_fd), "owner.lock", &meta, {.SYMLINK_NOFOLLOW}) == .OK
+	return sys_lstatat(posix.FD(s.root_fd), "owner.lock", &meta) == .OK
 }
 
 // True when the published receipt is byte for byte the confirmed receipt of the
@@ -158,7 +158,7 @@ control_owner_check :: proc(s: ^Session) -> (code: string, ok: bool) {
 		if !question_matches(s) { return "stale_question", false }
 	case .Cancel, .Resume:
 		if s.stamp.revision != g.revision { return "stale_control", false }
-	case .Run, .Status, .Model_Inspect, .Model_Set:
+	case .Run, .Status, .Model_Inspect, .Model_Set, .Reconcile:
 		return "stale_control", false
 	}
 	return "", true

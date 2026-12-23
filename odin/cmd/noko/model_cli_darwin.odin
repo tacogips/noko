@@ -1,0 +1,150 @@
+package main
+
+// `noko model list|show`: the local legacy catalog. Without the profile pair
+// the command lists built-ins and opens no store. With it the command reads one
+// owner namespace through the provider List admission. It never writes, starts
+// a process or contacts a network. All decisions live in odin/modelcatalog.
+
+import "core:strings"
+import cliargs "../../cliargs"
+import lc "../../localconfig"
+import mc "../../modelcatalog"
+import pdfcli "../../pdfcli"
+import pv "../../providers"
+
+MODEL_USAGE :: "noko: error: usage: noko model list [--provider NAME] | show ID, with [--output text|json] [--profile-dir ROOT --profile NAME [--actor ACTOR]]\n"
+
+// Larger than any checked catalog in either format.
+MODEL_RENDER_CAP :: 1 << 22
+
+Model_Flag :: enum u8 {
+	Provider,
+	Output,
+	Root,
+	Name,
+	Actor,
+}
+
+Model_Args :: struct {
+	show:              bool,
+	json:              bool,
+	id:                string,
+	filter:            mc.Filter,
+	root, name, actor: string,
+	seen:              bit_set[Model_Flag],
+}
+
+// args is everything after `model`. Purely structural.
+model_parse :: proc(args: []string) -> (a: Model_Args, ok: bool) {
+	if len(args) == 0 {return}
+	switch args[0] {
+	case "list":
+	case "show": a.show = true
+	case: return
+	}
+	a.actor = PROVIDER_DEFAULT_ACTOR
+	has_id := false
+	for i := 1; i < len(args); i += 1 {
+		t := cliargs.classify(args[i])
+		value := t.value
+		switch t.kind {
+		case .Positional:
+			if !a.show || has_id {return}
+			a.id, has_id = t.value, true
+			continue
+		case .Long_Attached:
+		case .Long:
+			// A flag-like argument is never consumed as a value.
+			if i + 1 >= len(args) || cliargs.classify(args[i + 1]).kind != .Positional {return}
+			i += 1
+			value = args[i]
+		case .Terminator, .Short:
+			return
+		}
+		flag: Model_Flag
+		switch t.name {
+		case "provider": flag = .Provider
+		case "output": flag = .Output
+		case "profile-dir": flag = .Root
+		case "profile": flag = .Name
+		case "actor": flag = .Actor
+		case: return
+		}
+		if flag in a.seen {return}
+		a.seen += {flag}
+		switch flag {
+		case .Provider:
+			if a.show {return}
+			a.filter = {present = true, value = value}
+		case .Output:
+			if value != "text" && value != "json" {return}
+			a.json = value == "json"
+		case .Root: a.root = value
+		case .Name: a.name = value
+		case .Actor: a.actor = value
+		}
+	}
+	if a.show && !has_id {return}
+	if (.Root in a.seen) != (.Name in a.seen) {return}
+	if .Actor in a.seen && .Root not_in a.seen {return}
+	return a, true
+}
+
+@(private = "file")
+model_fail :: proc(reason: string, code: int) -> int {
+	_ = pdfcli.write_all(.Err, "noko: error: model: ")
+	_ = pdfcli.write_all(.Err, reason)
+	_ = pdfcli.write_all(.Err, "\n")
+	return code
+}
+
+model_main :: proc(args: []string) -> int {
+	a, ok := model_parse(args)
+	if !ok {
+		_ = pdfcli.write_all(.Err, MODEL_USAGE)
+		return 2
+	}
+	has_profile := .Root in a.seen
+	loc: lc.Locator
+	if has_profile {
+		lr: pv.Reason
+		loc, lr = provider_resolve(a.root, a.name, a.actor)
+		if lr != .None {return model_fail(pv.reason_text(lr), 2)}
+	}
+	if r := mc.filter_syntax(a.filter); r != .None {return model_fail(mc.reason_text(r), mc.reason_exit(r))}
+
+	snap, err := new(pv.Snapshot)
+	if err != nil {return model_fail(mc.reason_text(.Memory), 1)}
+	defer free(snap)
+	if has_profile {
+		// A refused private read is never downgraded to the anonymous view.
+		scope := Provider_Scope{loc = loc, actor = a.actor, grant = {.List}}
+		cmd := pv.Command{op = .List}
+		if r := provider_apply(&scope, &cmd, snap); r != .None {return model_fail(pv.reason_text(r), 1)}
+	}
+
+	storage, rows, r := mc.catalog(snap, a.filter)
+	if r != .None {return model_fail(mc.reason_text(r), mc.reason_exit(r))}
+	defer delete(storage)
+	shown := 0
+	if a.show {
+		shown = mc.show_index(rows, a.id)
+		if shown < 0 {return model_fail(mc.reason_text(.Model_Unknown), mc.reason_exit(.Model_Unknown))}
+	}
+
+	b, berr := strings.builder_make_len_cap(0, MODEL_RENDER_CAP)
+	if berr != nil {return model_fail(mc.reason_text(.Memory), 1)}
+	defer strings.builder_destroy(&b)
+	switch {
+	case a.show && a.json: mc.show_json(&b, &rows[shown])
+	case a.show: mc.entry_text(&b, &rows[shown])
+	case a.json: mc.list_json(&b, rows)
+	case: mc.list_text(&b, rows)
+	}
+	if strings.builder_len(b) >= MODEL_RENDER_CAP {return model_fail(mc.reason_text(.Too_Many), 1)}
+	if !pdfcli.write_all(.Out, strings.to_string(b)) {
+		_ = pdfcli.write_all(.Err, "noko: error: writing the result failed\n")
+		return 1
+	}
+	return 0
+}

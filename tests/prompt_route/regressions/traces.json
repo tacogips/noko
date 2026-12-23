@@ -1,0 +1,100 @@
+{
+  "comment": "Minimized action lists of the mutants and their control. Each step lists the inputs that differ from 'input' and the observed fields that change from the previous step (from 'state' at init). check.py expands each to ITF, requires equality with the directed model run of the same name, and replays the expansion. Indices were fixed from these lists before any mutant ran.",
+  "input": {
+    "op": "none", "plan": 0, "text": 0, "b": 0, "steps": 0, "ceil": 0, "reps": 0, "id": 0,
+    "head": 0, "renew": 0, "grant": 0, "key": 0, "clock": 0, "boot": 0, "owner": 0, "cancel": 0,
+    "revoked": 0, "consent": 1, "cut": 0, "worker": 0, "probe": 0
+  },
+  "state": {
+    "reason": "None", "status": "None", "deny": "None", "repair": "None", "class": "None",
+    "event": "None", "recovery": "None", "terminal": "None", "outcome": "None",
+    "phase": 0, "rev": 0, "engine": 0, "parkRev": 0, "retryRev": 0, "parent": 0,
+    "successor": 0, "keyed": 1, "size": 0, "succSize": 0, "body": 0, "succBody": 0, "used": 0,
+    "charged": 0, "limit": 0, "allowance": 0, "launches": 0, "intent": 0, "blocked": 0,
+    "unknown": 0, "right": 0, "issues": 0, "turn": 0, "cont": 1, "open": 0, "mSize": 0,
+    "mLine": 0, "probeLimit": 0
+  },
+  "init": {
+    "inp": {"op": "init", "steps": 4, "ceil": 6, "reps": 1},
+    "cur": {"status": "Prepared", "event": "Reserve", "rev": 5, "engine": 1, "used": 2, "limit": 4, "open": 1}
+  },
+  "traces": {
+    "control_run": {
+      "b": 0,
+      "steps": [
+        {"inp": {"op": "crash"}, "cur": {"status": "Crashed", "event": "None", "open": 0}},
+        {"inp": {"op": "reopen"}, "cur": {"status": "Opened", "open": 1}}
+      ]
+    },
+    "mut_handover_run": {
+      "b": 0,
+      "steps": [
+        {"inp": {"op": "measure", "text": 3, "worker": 2},
+         "cur": {"status": "Measured", "event": "None", "mSize": 163, "mLine": 1}}
+      ]
+    },
+    "mut_length_run": {
+      "b": 0,
+      "steps": [
+        {"inp": {"op": "measure", "text": 1},
+         "cur": {"status": "Measured", "event": "None", "mSize": 215}}
+      ]
+    },
+    "mut_equal_run": {
+      "b": 3,
+      "steps": [
+        {"inp": {"op": "dispatch"},
+         "cur": {"event": "Dispatch", "rev": 6, "engine": 2, "recovery": "Applied/Local_Overflow", "size": 215, "body": 1}},
+        {"inp": {"op": "reject"},
+         "cur": {"event": "Prompt_Reject", "rev": 7, "parkRev": 7, "phase": 1, "parent": 2}},
+        {"inp": {"op": "probe", "text": 3, "probe": 1},
+         "cur": {"status": "Probed", "event": "None", "repair": "Not_Smaller"}}
+      ]
+    },
+    "mut_grant_run": {
+      "b": 3,
+      "steps": [
+        {"inp": {"op": "dispatch"},
+         "cur": {"event": "Dispatch", "rev": 6, "engine": 2, "recovery": "Applied/Local_Overflow", "size": 215, "body": 1}},
+        {"inp": {"op": "reject"},
+         "cur": {"event": "Prompt_Reject", "rev": 7, "parkRev": 7, "phase": 1, "parent": 2}},
+        {"inp": {"op": "probe", "text": 3, "probe": 2},
+         "cur": {"status": "Probed", "event": "None", "repair": "Grant"}}
+      ]
+    },
+    "mut_effects_run": {
+      "b": 3,
+      "steps": [
+        {"inp": {"op": "dispatch"},
+         "cur": {"event": "Dispatch", "rev": 6, "engine": 2, "recovery": "Applied/Local_Overflow", "size": 215, "body": 1}},
+        {"inp": {"op": "reject"},
+         "cur": {"event": "Prompt_Reject", "rev": 7, "parkRev": 7, "phase": 1, "parent": 2}},
+        {"inp": {"op": "probe", "text": 3, "probe": 3},
+         "cur": {"status": "Probed", "event": "None", "repair": "Unsafe_Effects"}}
+      ]
+    },
+    "mut_depleted_run": {
+      "b": 3,
+      "steps": [
+        {"inp": {"op": "dispatch"},
+         "cur": {"event": "Dispatch", "rev": 6, "engine": 2, "recovery": "Applied/Local_Overflow", "size": 215, "body": 1}},
+        {"inp": {"op": "reject"},
+         "cur": {"event": "Prompt_Reject", "rev": 7, "parkRev": 7, "phase": 1, "parent": 2}},
+        {"inp": {"op": "probe", "text": 3, "probe": 4},
+         "cur": {"status": "Probed", "event": "None", "repair": "Step_Limit"}}
+      ]
+    },
+    "mut_reissue_run": {
+      "b": 0,
+      "steps": [
+        {"inp": {"op": "dispatch"},
+         "cur": {"event": "Dispatch", "rev": 6, "engine": 2, "recovery": "Applied/None", "size": 215, "body": 1}},
+        {"inp": {"op": "issue"},
+         "cur": {"status": "Issued", "event": "None", "turn": 300000, "issues": 1, "right": 1}},
+        {"inp": {"op": "join", "worker": 3},
+         "cur": {"status": "Joined", "turn": 0, "outcome": "Success/None_Outstanding", "right": 2}},
+        {"inp": {"op": "issue"}, "cur": {"status": "Denied", "outcome": "None"}}
+      ]
+    }
+  }
+}

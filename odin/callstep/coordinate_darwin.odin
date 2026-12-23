@@ -1,0 +1,173 @@
+#+build darwin
+package callstep
+
+// At-most-once issue of one selected step: reserve a fresh key, commit the
+// issue, run and join, commit the terminal receipt, then reopen and compare.
+// Every admission and settlement decision is the one in decide.
+
+import "core:crypto"
+import "core:mem"
+import "decide"
+
+// Test failure points. Production passes the zero value.
+Fault :: enum u8 {None, Reserve_Commit, Issue_Commit, Settle_Commit, Damage_Readback}
+
+Executed :: struct {
+	status:     decide.Status,
+	issues:     u32,
+	has_output: bool,
+	length:     int,
+}
+
+// run returns only after every worker it started was physically joined. It
+// writes at most len(out) accepted bytes.
+Executor :: struct {
+	ctx:       rawptr,
+	now_ms:    proc(ctx: rawptr) -> u64,
+	cancelled: proc(ctx: rawptr) -> bool,
+	run:       proc(ctx: rawptr, remaining_ms: u64, out: []u8) -> Executed,
+}
+
+// facts.elapsed_ms and facts.cancelled are sampled here from the executor.
+Request :: struct {
+	root:       Store_Root,
+	run_id:     u64,
+	binding:    decide.Binding,
+	facts:      decide.Facts,
+	started_ms: u64,
+	fault:      Fault,
+}
+
+Outcome :: struct {
+	status:     decide.Status,
+	verdict:    decide.Verdict,
+	issues:     u32,
+	receipted:  bool,
+	has_output: bool,
+	length:     int,
+	buffer:     []u8,
+	allocator:  mem.Allocator,
+}
+
+output_bytes :: proc(o: ^Outcome) -> []u8 {
+	if o.buffer == nil || !o.has_output {return nil}
+	return o.buffer[:o.length]
+}
+
+release_outcome :: proc(o: ^Outcome) {
+	if o.buffer != nil {
+		mem.zero_explicit(raw_data(o.buffer), len(o.buffer))
+		delete(o.buffer, o.allocator)
+	}
+	o^ = {}
+}
+
+@(private)
+sample :: proc(req: ^Request, ex: Executor) -> decide.Facts {
+	f := req.facts
+	now := ex.now_ms(ex.ctx)
+	// A clock that moved backwards counts as expiry.
+	f.elapsed_ms = now - req.started_ms if now >= req.started_ms else max(u64)
+	f.cancelled = ex.cancelled(ex.ctx)
+	return f
+}
+
+coordinate :: proc(request: Request, ex: Executor, a: mem.Allocator) -> (o: Outcome, err: Error) {
+	req := request
+	if req.run_id == 0 || req.run_id > u64(max(i64)) || ex.now_ms == nil || ex.cancelled == nil || ex.run == nil {
+		return {}, .Refused
+	}
+	encoded: [MAX_BINDING_BYTES]u8
+	size, fits := encode_binding(req.binding, encoded[:])
+	if !fits {return {}, .Refused}
+	identity := encoded[:size]
+
+	// A preflight refusal leaves no reservation.
+	early := decide.issue_verdict(sample(&req, ex), true, 0)
+	if early == .Cancelled || early == .Expired {
+		o.verdict = early
+		o.status = .Cancelled if early == .Cancelled else .Timed_Out
+		return o, .None
+	}
+	if early != .Issue {return {verdict = early}, .Refused}
+
+	// All storage exists before any effect.
+	buffer, alloc_err := make([]u8, 2 * MAX_OUTPUT, a)
+	if alloc_err != nil {return {}, .Out_Of_Memory}
+	// The caller releases the outcome on every path.
+	o.buffer, o.allocator = buffer, a
+	out, readback := buffer[:MAX_OUTPUT], buffer[MAX_OUTPUT:]
+
+	random: [8]u8
+	crypto.rand_bytes(random[:])
+	ticket: u64
+	for b in random {ticket = ticket << 8 | u64(b)}
+	ticket = max(ticket & u64(max(i64)), 1)
+
+	db := open_store(req.root) or_return
+	defer if db != nil {_ = close_store(db)}
+	if req.fault == .Reserve_Commit {return o, .Storage}
+	store_reserve(db, req.run_id, ticket, identity) or_return
+	state, reserved := decide.reserve({}, req.binding, ticket)
+	if !reserved {return o, .Refused}
+
+	verdict: decide.Verdict
+	state, verdict = decide.issue(state, req.binding, sample(&req, ex))
+	o.verdict = verdict
+	executed: Executed
+	from := Stored_Phase.Reserved
+	#partial switch verdict {
+	case .Issue:
+		if req.fault == .Issue_Commit {return o, .Storage}
+		store_advance(db, req.run_id, identity, .Reserved, {ticket = ticket, phase = .Issued, issues = 1}, nil) or_return
+		from = .Issued
+		now := sample(&req, ex)
+		if now.cancelled {
+			executed.status = .Cancelled
+		} else if now.elapsed_ms >= now.timeout_ms {
+			executed.status = .Timed_Out
+		} else {
+			executed = ex.run(ex.ctx, now.timeout_ms - now.elapsed_ms, out)
+		}
+		joined: bool
+		state, joined = decide.join(state, ticket)
+		if !joined {return o, .Refused}
+	case .Cancelled, .Expired:
+	case:
+		return o, .Refused
+	}
+
+	after := sample(&req, ex)
+	cancelled := after.cancelled || verdict == .Cancelled
+	expired := after.elapsed_ms >= after.timeout_ms || verdict == .Expired
+	settled: bool
+	state, settled = decide.settle(state, req.binding, ticket, executed.status, cancelled, expired)
+	if !settled {return o, .Refused}
+	row := Row{ticket = ticket, phase = .Terminal, status = state.status, issues = min(executed.issues, 1)}
+	if state.status == .Completed && executed.has_output {
+		if executed.length < 0 || executed.length > len(out) {return o, .Refused}
+		row.has_output, row.length = true, executed.length
+	}
+	if req.fault == .Settle_Commit {return o, .Storage}
+	store_advance(db, req.run_id, identity, from, row, out[:row.length]) or_return
+	if req.fault == .Damage_Readback {
+		sql_run(db, "UPDATE receipts SET status=0") or_return
+	}
+	closing := db
+	db = nil
+	close_store(closing) or_return
+
+	// Report only what a fresh connection reads back.
+	reopened := open_store(req.root) or_return
+	db = reopened
+	stored := store_read(db, req.run_id, identity, readback) or_return
+	if stored != row || string(readback[:stored.length]) != string(out[:row.length]) {return o, .Corrupt}
+	closing = db
+	db = nil
+	close_store(closing) or_return
+
+	o.status, o.issues, o.receipted = stored.status, stored.issues, true
+	o.has_output, o.length = stored.has_output, stored.length
+	copy(out, readback[:stored.length])
+	return o, .None
+}

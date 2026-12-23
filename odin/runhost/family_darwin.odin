@@ -844,7 +844,7 @@ family_read :: proc(root: string, id: u64) -> (row: Family_Row, reason: st.Reaso
 }
 
 @(private)
-family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64, typed := false) -> (row: Family_Row, reason: st.Reason) {
+family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64, typed := false, observe: st.Family_Observer = nil, observe_ctx: rawptr = nil) -> (row: Family_Row, reason: st.Reason) {
 	name: [18]u8
 	copy(name[:2], "h-")
 	hex := id_hex(id)
@@ -869,7 +869,7 @@ family_read_open :: proc(root_fd: i32, device, inode: u64, root: string, id: u64
 			check.have = true
 		}
 	}
-	header, head, status := st.family_committed(root_fd, id, family_read_final_check, &check)
+	header, head, status := st.family_committed(root_fd, id, family_read_final_check, &check, observe, observe_ctx)
 	if status.reason != .None {
 		// Without both pins the final check refuses with Ownership_Lost. The
 		// typed views report the failed open instead. The CLI is unchanged.

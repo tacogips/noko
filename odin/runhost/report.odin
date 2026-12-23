@@ -43,6 +43,7 @@ phase_name :: proc "contextless" (p: rs.Active_Phase) -> string {
 	switch p {
 	case .Reserved: return "reserved"
 	case .Dispatched: return "dispatched"
+	case .Rejected: return "rejected"
 	}
 	return "reserved"
 }
@@ -107,6 +108,23 @@ bput_hex32 :: proc(b: ^Builder, digest: [32]u8) {
 	d := digest
 	n := hex_lower(tmp[:], d[:])
 	bput(b, string(tmp[:n]))
+}
+
+// The exact AUTHORITY/ID/SEQ token of a verified snapshot. Bad bytes print
+// nothing, so a damaged token never reaches the output.
+@(private)
+bput_snapshot :: proc(b: ^Builder, snap: []u8) {
+	c, ok := catalog_snapshot_decode(snap)
+	if !ok {
+		return
+	}
+	tmp: [32]u8
+	n := hex_lower(tmp[:], snap[:16])
+	bput(b, string(tmp[:n]))
+	bput(b, "/")
+	bput(b, c.id)
+	bput(b, "/")
+	bput_u64(b, u64(c.sequence))
 }
 
 @(private)
@@ -200,6 +218,11 @@ render_view_json :: proc(b: ^Builder, v: View) {
 		bput_hex32(b, v.plan_revision)
 		bput(b, "\",\"planInstance\":\"")
 		bput_hex32(b, v.plan_instance)
+		if v.has_snapshot {
+			bput(b, "\",\"snapshot\":\"")
+			snap := v.snapshot // a parameter is not addressable
+			bput_snapshot(b, snap[:v.snapshot_n])
+		}
 	}
 	bput(b, "\",\"used\":\"")
 	bput_u64(b, u64(v.used))
@@ -255,7 +278,40 @@ render_view_json :: proc(b: ^Builder, v: View) {
 	if v.has_pending {
 		render_pending(b, v)
 	}
+	if v.v2 {
+		render_v2_fields(b, v)
+	}
 	bput(b, "}\n")
+}
+
+// Version two only, appended after the version one fields. The head revision
+// and digest are the view's own "revision" and "digest". Each pending row has
+// everything a reconcile command needs besides the operator's decision.
+@(private)
+render_v2_fields :: proc(b: ^Builder, v: View) {
+	bput(b, ",\"contract\":\"2\",\"state\":\"")
+	switch {
+	case v.has_terminal: bput(b, "terminal")
+	case v.paused: bput(b, "paused_uncertain")
+	case: bput(b, "running")
+	}
+	bput(b, "\",\"pending\":[")
+	for i in 0 ..< v.pending_count {
+		if i > 0 {
+			bput(b, ",")
+		}
+		p := v.pending[i]
+		bput(b, "{\"key\":")
+		bput_key(b, p.item.key)
+		bput(b, ",\"operation\":\"")
+		bput_hex32(b, p.item.id)
+		bput(b, "\",\"dispatch_revision\":\"")
+		bput_u64(b, p.item.dispatch_revision)
+		bput(b, "\",\"dispatch_digest\":\"")
+		bput_hex32(b, p.digest)
+		bput(b, "\"}")
+	}
+	bput(b, "]")
 }
 
 @(private)
@@ -301,6 +357,11 @@ exit_for_report :: proc(out: ^Report) -> int {
 		}
 		if out.op == .Cancel {
 			return 0 if cause == .Cancelled else 1
+		}
+		// Only a committed operator decision exits 0. The workflow itself
+		// failed. A stop that won the sample keeps its own exit code.
+		if out.op == .Reconcile && out.reconciled && cause == .Failed {
+			return 0
 		}
 		#partial switch cause {
 		case .Succeeded: return 0

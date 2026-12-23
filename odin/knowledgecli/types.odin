@@ -99,6 +99,9 @@ Flag :: enum u8 {
 	Actor,
 	Version,
 	Confirm,
+	Category,
+	Class, // ordinary search only
+	Expected_Revision, // ordinary update only
 }
 Flags :: bit_set[Flag;u32]
 
@@ -125,6 +128,9 @@ FLAG_NAMES := [Flag]string {
 	.Actor         = "--actor",
 	.Version       = "--version",
 	.Confirm       = "--confirm",
+	.Category      = "--category",
+	.Class         = "--class",
+	.Expected_Revision = "--expected-revision",
 }
 
 Output :: enum u8 {
@@ -203,6 +209,7 @@ Request :: struct {
 	input:         Input_Kind,
 	file:          string,
 	confirm:       Confirm,
+	category:      Maybe(kn.Category), // explicit list filter
 }
 
 // What the host observed before asking admit. Everything here is a fact about

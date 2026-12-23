@@ -1,0 +1,433 @@
+#!/usr/bin/env python3
+"""The seven editor operations over real loopback HTTP against an owned host.
+
+Usage: cli.py WORK NOKO... Every HOME, project and record is synthetic and lives
+below WORK. Only loopback is used. Each child is owned, bounded and reaped.
+"""
+import fcntl
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+CANARY = "CANARY-editor-91ab"
+BASE = "/api/v1/"
+
+
+def check(condition, what):
+    if not condition:
+        raise AssertionError(what)
+
+
+def workflow(name, first="left", then="right", failing=False):
+    """One branching literal. The taken arm passes, the other one fails if asked."""
+    nodes = [{"id": "pick", "kind": "literal", "text": first}, {"id": "keep", "kind": "pass"},
+             {"id": "other", "kind": "fail" if failing else "pass"},
+             {"id": "note", "kind": "literal", "text": CANARY}]
+    steps = [{"id": "choose", "nodeId": "pick"}, {"id": "one", "nodeId": "keep"},
+             {"id": "two", "nodeId": "other"}, {"id": "tail", "nodeId": "note"}]
+    edges = [{"fromStepId": "choose", "target": {"kind": "local", "toStepId": "one", "equals": then}},
+             {"fromStepId": "choose", "target": {"kind": "local", "toStepId": "two", "otherwise": True}},
+             {"fromStepId": "one", "target": {"kind": "local", "toStepId": "tail"}}]
+    document = {"format": "noko-local-v1", "id": name, "entryStepId": "choose", "nodes": nodes,
+                "steps": steps, "transitions": edges}
+    # Irregular spacing and an escape make byte preservation observable.
+    text = json.dumps(document, indent=3).replace('"text": "%s"' % first, '"text" :   "\\u%04x%s"' % (ord(first[0]), first[1:]))
+    return text.encode() + b"\n"
+
+
+class Fixture:
+    def __init__(self, work, binary, name):
+        self.binary = str(binary)
+        self.root = Path(os.path.realpath(tempfile.mkdtemp(prefix=name + ".", dir=work)))
+        self.home = self.root / "home"
+        self.projects = self.root / "projects"
+        self.team = self.projects / "team"
+        for path in (self.home, self.projects, self.team, self.team / "sources", self.team / "copies"):
+            self.private_dir(path)
+        self.env = {"HOME": str(self.home), "PATH": "/usr/bin:/bin", "TMPDIR": str(self.root),
+                    "TMP": str(self.root), "TEMP": str(self.root)}
+
+    def private_dir(self, path):
+        path.mkdir(mode=0o700, exist_ok=True)
+        path.chmod(0o700)
+
+    def source(self, name, data):
+        self.private_dir(self.team / "sources" / name)
+        path = self.team / "sources" / name / "workflow.json"
+        path.write_bytes(data)
+        path.chmod(0o600)
+        return path
+
+    def snapshot(self):
+        found = {}
+        for path in sorted(self.projects.rglob("*")):
+            found[str(path.relative_to(self.projects))] = None if path.is_dir() else path.read_bytes()
+        return found
+
+
+class Server:
+    def __init__(self, fixture, *args):
+        self.process = subprocess.Popen([fixture.binary, "serve", "--port", "0", *args], env=fixture.env,
+                                        cwd=fixture.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE)
+        try:
+            ready, _, _ = select.select([self.process.stdout], [], [], 30)
+            check(ready, "no readiness line")
+            line = os.read(self.process.stdout.fileno(), 256)
+            check(line.startswith(b"http://127.0.0.1:"), "readiness line")
+            self.port = int(line.decode().strip().rsplit(":", 1)[1])
+            self.token = json.loads(self.raw("GET", BASE + "bootstrap", [])[2])["csrfToken"]
+        except BaseException:
+            self.kill()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.kill()
+
+    def kill(self):
+        if self.process.poll() is None:
+            self.process.kill()
+        self.process.wait(timeout=10)
+        for stream in (self.process.stdout, self.process.stderr):
+            if not stream.closed:
+                stream.close()
+
+    def stop(self):
+        self.process.send_signal(signal.SIGINT)
+        out, err = self.process.communicate(timeout=10)
+        check(self.process.returncode == 0 and out == b"" and err == b"", "clean host exit")
+
+    def exchange(self, data, finish=False, head_only=False):
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as sock:
+            sock.sendall(data)
+            if finish:
+                sock.shutdown(socket.SHUT_WR)
+            reply = b""
+            while chunk := sock.recv(65536):
+                reply += chunk
+        head, separator, body = reply.partition(b"\r\n\r\n")
+        check(separator, "incomplete response")
+        lines = head.decode("ascii").split("\r\n")
+        if head_only:
+            check(body == b"", "HEAD reply carried a body")
+        else:
+            check(f"Content-Length: {len(body)}" in lines, "complete body")
+        return int(lines[0].split(" ")[1]), lines[1:], body
+
+    def raw(self, method, path, headers, body=None, host=None):
+        lines = [f"{method} {path} HTTP/1.1", f"Host: {host or f'127.0.0.1:{self.port}'}", *headers]
+        if body is not None:
+            lines.append(f"Content-Length: {len(body)}")
+        return self.exchange(("\r\n".join(lines) + "\r\n\r\n").encode() + (body or b""))
+
+    def headers(self):
+        return [f"Origin: http://127.0.0.1:{self.port}", f"X-Noko-CSRF: {self.token}",
+                "Content-Type: application/json", "X-Noko-Profile: team"]
+
+    def post(self, path, body, status=200, headers=None):
+        data = body if isinstance(body, bytes) else json.dumps(body).encode()
+        got, _, reply = self.raw("POST", BASE + path, self.headers() if headers is None else headers, data)
+        check(got == status, f"POST {path}: {got} {reply} wanted {status}")
+        check(CANARY.encode() not in reply, "instruction text leaked")
+        return json.loads(reply)
+
+    def get(self, path, status=200):
+        got, _, reply = self.raw("GET", BASE + path, ["X-Noko-Profile: team"])
+        check(got == status, f"GET {path}: {got} {reply} wanted {status}")
+        check(CANARY.encode() not in reply, "instruction text leaked")
+        return json.loads(reply)
+
+    def definition(self, source, view, status=200):
+        return self.post("workflow-editor/definition", {"sourceId": source, "view": view}, status)
+
+    def create(self, source, status=200):
+        revision = self.definition(source, "source")["revision"]
+        return self.post(f"workflows/sources/{source}/editable-copy", {"expectedRevision": revision}, status)
+
+    def settings(self, source, status=200, **change):
+        definition = self.definition(source, "copy")
+        node = next(n for n in definition["nodes"] if n["nodeId"] == "pick")
+        body = {"sourceId": source, "nodeId": "pick", "expectedRevision": definition["revision"],
+                "expectedAssetRevision": node["assetRevision"], **change}
+        return self.post("workflow-editor/node-settings", body, status)
+
+    def launch(self, source, status=202):
+        revision = self.definition(source, "copy")["revision"]
+        return self.post("workflow-editor/launches", {"sourceId": source, "expectedRevision": revision}, status)
+
+    def finish(self, launch):
+        for _ in range(600):
+            state = self.get(f"workflow-editor/launches/{launch['launchId']}")
+            for key in ("sessionId", "revision"):
+                check(state[key] == launch[key], "stable launch binding")
+            if state["state"] not in ("accepted", "running"):
+                return state["state"]
+            time.sleep(0.05)
+        raise AssertionError("launch never finished")
+
+    def evidence(self, launch):
+        run = self.get(f"workflow-editor/runs/{launch['sessionId']}")
+        check(run["launchId"] == launch["launchId"] and run["revision"] == launch["revision"], "run binding")
+        for ordinal, entry in enumerate(run["executions"], 1):
+            step = self.get(f"workflow-editor/runs/{launch['sessionId']}/steps/{entry['executionId']}")
+            check(step["ordinal"] == ordinal and step["sessionId"] == launch["sessionId"], "execution join")
+            check(step["stepId"] == entry["stepId"] and step["outcome"] == entry["outcome"], "execution facts")
+        return [(e["stepId"], e["outcome"]) for e in run["executions"]], run
+
+
+def journey(work, binary):
+    f = Fixture(work, binary, "journey")
+    demo = f.source("demo", workflow("demo"))
+    broken = f.source("broken", workflow("broken", "go", "stop", failing=True))
+    originals = (demo.read_bytes(), broken.read_bytes())
+    mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
+    record = f.team / "copies" / "demo.rec"
+    with Server(f, *mount) as server:
+        source = server.definition("demo", "source")
+        check(source["workflowId"] == "demo" and source["entryStepId"] == "choose", "identity")
+        check([s["stepId"] for s in source["steps"]] == ["choose", "one", "two", "tail"], "ordered steps")
+        check([e["condition"] for e in source["edges"]] == ["equals", "otherwise", "always"], "edges")
+        server.definition("demo", "copy", 404)
+        made = server.create("demo")
+        check(made["baseRevision"] == source["revision"] and made["revision"] != source["revision"], "copy revisions")
+        first_record = record.read_bytes()
+        server.create("demo", 409)
+        check(record.read_bytes() == first_record, "conflicting copy left bytes")
+        read = server.settings("demo")
+        check(read["choice"] == 0 and read["choices"] == [0, 1] and read["revision"] == made["revision"], "read")
+
+        # Original choice takes the otherwise arm, so the tail is skipped.
+        launch = server.launch("demo")
+        check(launch["state"] == "accepted", "accepted")
+        check(server.finish(launch) == "succeeded", "original run")
+        path, before = server.evidence(launch)
+        check(path == [("choose", "succeeded"), ("two", "succeeded")], f"otherwise path {path}")
+
+        stale = {"sourceId": "demo", "nodeId": "pick", "expectedRevision": read["revision"],
+                 "expectedAssetRevision": read["assetRevision"], "choice": 1}
+        edited = server.settings("demo", choice=1)
+        check(edited["choice"] == 1 and edited["revision"] != read["revision"], "edit")
+        server.post("workflow-editor/node-settings", stale, 409)
+        server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": read["revision"]}, 409)
+        server.settings("demo", 400, choice=1)
+        check(server.evidence(launch)[1] == before, "old evidence changed with an edit")
+        server.stop()
+
+    old_launch = launch
+    with Server(f, *mount) as server:
+        server.get(f"workflow-editor/launches/{old_launch['launchId']}", 404)
+        server.get(f"workflow-editor/runs/{old_launch['sessionId']}", 404)
+        check(server.settings("demo")["revision"] == edited["revision"], "reopened copy")
+        one, two = server.launch("demo"), server.launch("demo")
+        check(one["sessionId"] != two["sessionId"], "distinct jobs")
+        check(server.finish(two) == "succeeded" and server.finish(one) == "succeeded", "edited runs")
+        path, run = server.evidence(one)
+        check(path == [("choose", "succeeded"), ("one", "succeeded"), ("tail", "succeeded")], f"equals path {path}")
+        check(server.evidence(one)[1] == run, "repeated evidence")
+        foreign = server.evidence(two)[1]["executions"][0]["executionId"]
+        server.get(f"workflow-editor/runs/{one['sessionId']}/steps/{foreign}", 404)
+        server.get(f"workflow-editor/runs/{one['sessionId']}/steps/missing", 404)
+        server.get("workflow-editor/runs/missing", 404)
+        server.get("workflow-editor/launches/missing", 404)
+
+        restored = server.settings("demo", restore=True)
+        check(restored["choice"] == 0 and restored["assetRevision"] == read["assetRevision"], "restore")
+        check(restored["revision"] not in (made["revision"], edited["revision"]), "restore advances")
+        check(record.read_bytes().count(originals[0]) == 2, "restore is byte exact")
+        launch = server.launch("demo")
+        check(server.finish(launch) == "succeeded", "restored run")
+        check(server.evidence(launch)[0] == [("choose", "succeeded"), ("two", "succeeded")], "other branch")
+
+        server.create("broken")
+        launch = server.launch("broken")
+        check(server.finish(launch) == "failed", "real failure")
+        check(server.evidence(launch)[0] == [("choose", "succeeded"), ("two", "failed")], "failure evidence")
+        server.stop()
+    check((demo.read_bytes(), broken.read_bytes()) == originals, "sources changed")
+    check(sorted(p.name for p in (f.team / "copies").iterdir()) == ["broken.rec", "demo.rec"], "residue")
+
+
+def read_only_and_default(work, binary):
+    f = Fixture(work, binary, "readonly")
+    f.source("demo", workflow("demo"))
+    before = f.snapshot()
+    with Server(f, "--profile", "team") as server:
+        server.definition("demo", "source", 404)
+        server.get("workflow-editor/launches/x", 404)
+        server.stop()
+    with Server(f, "--profile", "team", "--editor-root", str(f.projects)) as server:
+        revision = server.definition("demo", "source")["revision"]
+        server.post("workflows/sources/demo/editable-copy", {"expectedRevision": revision}, 403)
+        server.post("workflow-editor/launches", {"sourceId": "demo", "expectedRevision": revision}, 403)
+        server.post("workflow-editor/node-settings", {"sourceId": "demo", "nodeId": "pick",
+                    "expectedRevision": revision, "expectedAssetRevision": revision, "choice": 1}, 403)
+        server.stop()
+    check(f.snapshot() == before, "read-only host wrote")
+
+
+def refusals(work, binary):
+    f = Fixture(work, binary, "refusals")
+    good = workflow("demo")
+    f.source("demo", good)
+    agent = f.source("agent", json.dumps({"format": "noko-local-v1", "id": "agent", "entryStepId": "a",
+                     "nodes": [{"id": "n", "kind": "literal", "text": "x"}, {"id": "m", "kind": "agent"}],
+                     "steps": [{"id": "a", "nodeId": "n"}, {"id": "b", "nodeId": "m"}],
+                     "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "b"}}]}).encode())
+    f.source("renamed", good)
+    linked = f.source("linked", workflow("linked"))
+    os.link(linked, f.root / "alias")
+    open_mode = f.source("open", workflow("open"))
+    open_mode.chmod(0o644)
+    f.private_dir(f.team / "sources" / "symlink")
+    os.symlink(agent, f.team / "sources" / "symlink" / "workflow.json")
+    f.source("huge", b" " * ((1 << 20) + 1))
+    mount = ["--profile", "team", "--editor-root", str(f.projects), "--editor-write"]
+    with Server(f, *mount) as server:
+        before = f.snapshot()
+        revision = server.definition("demo", "source")["revision"]
+        body = {"sourceId": "demo", "view": "source"}
+        path = "workflow-editor/definition"
+        server.definition("agent", "source", 400)
+        server.definition("renamed", "source", 400)
+        server.definition("missing", "source", 404)
+        server.definition("huge", "source", 413)
+        for unsafe in ("linked", "open", "symlink"):
+            check(server.definition(unsafe, "source", 500)["error"] == "corrupt_storage", unsafe)
+        server.post("workflows/sources/demo/editable-copy", {"expectedRevision": "0" * 64}, 409)
+        for bad in (b"", b"[]", b"{", json.dumps({**body, "extra": "x"}).encode(),
+                    b'{"sourceId":"demo","sourceId":"demo","view":"source"}',
+                    b'{"sourceId":null,"view":"source"}', b'{"sourceId":"../x","view":"source"}',
+                    json.dumps(body).encode() + b"{}", b'{"sourceId":"demo","view":"other"}'):
+            server.post(path, bad, 400)
+        headers = server.headers()
+        for index, status, code in ((0, 403, "invalid_origin"), (1, 403, "invalid_csrf"),
+                                    (2, 415, "json_content_type_required"), (3, 409, "conflict")):
+            reply = server.post(path, body, status, headers[:index] + headers[index + 1:])
+            check(reply["error"] == code, code)
+        server.post(path, body, 409, headers[:3] + ["X-Noko-Profile: other"])
+        server.post(path, body, 403, headers[:3] + ["X-Noko-Profile: team", "X-Noko-Profile: team"])
+        server.post(path, body, 403, [headers[0], "X-Noko-CSRF: " + "0" * 64, *headers[2:]])
+        server.post(path, body, 200, headers[:3] + ["X-Riela-Profile: team"])
+        data = json.dumps(body).encode()
+        check(server.raw("POST", BASE + path, headers, data, host="example.test")[0] == 403, "bad host")
+        for near in (path + "?x=1", path + "/x", "workflow-editor/%64efinition"):
+            check(server.raw("POST", BASE + near, headers, data)[0] == 404, near)
+        check(server.raw("GET", BASE + "workflow-editor/runs/x", ["X-Noko-Profile: team"], b"x")[0] == 400, "GET body")
+        server.get("workflow-editor/runs/x", 404)
+        check(server.raw("GET", BASE + "workflow-editor/runs/x", [])[0] == 409, "profile on GET")
+
+        head = "\r\n".join([f"POST {BASE}{path} HTTP/1.1", f"Host: 127.0.0.1:{server.port}", *headers])
+        chunked = (head + "\r\nTransfer-Encoding: chunked\r\n\r\n").encode()
+        pieces = b"".join(b"%x\r\n%s\r\n" % (len(data[i:i + 7]), data[i:i + 7]) for i in range(0, len(data), 7))
+        check(server.exchange(chunked + pieces + b"0\r\n\r\n")[0] == 200, "chunked body")
+        check(server.exchange(chunked + pieces + b"0\r\n\r\nx")[0] == 400, "chunked surplus")
+        check(server.exchange(chunked + b"zz\r\n")[0] == 400, "malformed chunk")
+        check(server.exchange(chunked + b"200001\r\n")[0] == 413, "chunk over cap")
+        fixed = (head + f"\r\nContent-Length: {len(data)}\r\n\r\n").encode()
+        check(server.exchange(fixed + data + b"x")[0] == 400, "surplus")
+        check(server.exchange(fixed + data[:5], finish=True)[0] == 400, "truncated")
+        over = (head + f"\r\nContent-Length: {2 * 1024 * 1024 + 1}\r\n\r\n").encode()
+        check(server.exchange(over)[0] == 413, "length over cap")
+        with socket.create_connection(("127.0.0.1", server.port), timeout=30) as sock:
+            sock.sendall(fixed)
+            for at in range(0, len(data), 5):
+                sock.sendall(data[at:at + 5])
+                time.sleep(0.01)
+            check(sock.recv(64).startswith(b"HTTP/1.1 200 "), "split body")
+        # A write route requires its mutation checks even without any browser header.
+        copy_path = "workflows/sources/demo/editable-copy"
+        for bare in ([], ["Content-Type: application/json"]):
+            check(server.post(path, body, 403, bare)["error"] == "invalid_origin", "headerless read POST")
+            reply = server.post(copy_path, {"expectedRevision": revision}, 403, bare)
+            check(reply["error"] == "invalid_origin", "headerless write POST")
+
+        # Other verbs never reach the editor.
+        probe = (f"HEAD {BASE}workflow-editor/runs/x HTTP/1.1\r\nHost: 127.0.0.1:{server.port}\r\n"
+                 "X-Noko-Profile: team\r\n\r\n")
+        check(server.exchange(probe.encode(), head_only=True)[0] == 404, "HEAD")
+        check(server.raw("PUT", BASE + path, headers, data)[0] == 404, "PUT")
+        check(server.raw("DELETE", BASE + copy_path, headers)[0] == 404, "DELETE")
+
+        # Another holder of the project lock refuses reads and writes alike.
+        holder = os.open(f.team, os.O_RDONLY)
+        try:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            server.definition("demo", "source", 409)
+            server.post(copy_path, {"expectedRevision": revision}, 409)
+        finally:
+            os.close(holder)
+        server.definition("demo", "source")
+        check(f.snapshot() == before, "a refusal left residue")
+
+        # An interrupted stage is recovered and damage is not mistaken for absence.
+        stage = f.team / "copies" / "demo.stage"
+        stage.write_bytes(b"partial")
+        stage.chmod(0o600)
+        server.create("demo")
+        check(not stage.exists(), "stage not recovered")
+        record = f.team / "copies" / "demo.rec"
+        kept = record.read_bytes()
+        record.write_bytes(kept[:-1])
+        check(server.definition("demo", "copy", 500)["error"] == "corrupt_storage", "damaged record")
+        record.write_bytes(kept)
+        source = f.team / "sources" / "demo" / "workflow.json"
+        source.write_bytes(good + b" ")
+        server.definition("demo", "copy", 409)
+        source.write_bytes(good)
+        server.definition("demo", "copy")
+
+        # A replaced or missing project is an unavailable owner, never recreated.
+        moved = f.projects / "moved"
+        f.team.rename(moved)
+        server.definition("demo", "source", 503)
+        check(not f.team.exists(), "read recreated the project")
+        f.private_dir(f.team)
+        server.definition("demo", "source", 503)
+        f.team.rmdir()
+        moved.rename(f.team)
+        server.definition("demo", "source")
+        server.stop()
+
+    for bad in (["--profile", "team", "--editor-root", str(f.projects / "absent")],
+                ["--profile", "absent", "--editor-root", str(f.projects)]):
+        result = subprocess.run([f.binary, "serve", "--port", "0", *bad], env=f.env, cwd=f.root,
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        check(result.returncode == 1 and not result.stdout, f"startup {bad}")
+        check(str(f.root).encode() not in result.stderr, "path leaked")
+
+
+def capacity(work, binary):
+    f = Fixture(work, binary, "capacity")
+    f.source("demo", workflow("demo"))
+    with Server(f, "--profile", "team", "--editor-root", str(f.projects), "--editor-write") as server:
+        server.create("demo")
+        launches = [server.launch("demo") for _ in range(64)]
+        check(len({entry["sessionId"] for entry in launches}) == 64, "distinct sessions")
+        before = f.snapshot()
+        check(server.launch("demo", 503)["error"] == "unavailable", "capacity")
+        for entry in (launches[0], launches[-1]):
+            check(server.finish(entry) == "succeeded", "job kept at capacity")
+        check(f.snapshot() == before, "refused launch left residue")
+        server.stop()
+
+
+def main():
+    work = Path(sys.argv[1])
+    for index, binary in enumerate(sys.argv[2:]):
+        for scenario in (journey, read_only_and_default, refusals, capacity):
+            scenario(work, binary)
+            print(f"ok binary {index} {scenario.__name__}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

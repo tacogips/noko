@@ -1,0 +1,217 @@
+package providers
+
+import "core:testing"
+import ms "../modelswitch"
+
+@(private = "file")
+all_ops :: Grant{.List, .Show, .Add, .Update, .Refresh, .Remove}
+
+@(private = "file")
+command :: proc(op: Op, expected: u64, id: string, driver: Driver = .None, models: []string = nil) -> (c: Command) {
+	c = Command{op = op, grant = all_ops, expected = expected, driver = driver}
+	c.id, _ = text_make(id)
+	for m in models {
+		c.has_custom = true
+		assert(models_add(&c.custom, m))
+	}
+	return
+}
+
+@(private = "file")
+apply :: proc(t: ^testing.T, s: ^Snapshot, c: Command, want: Reason = .None, loc := #caller_location) {
+	cmd := c
+	next := new(Snapshot)
+	defer free(next)
+	before := new_clone(s^)
+	defer free(before)
+	got := decide(s, &cmd, next)
+	testing.expect_value(t, got, want, loc = loc)
+	if got != .None {
+		testing.expect(t, next^ == before^, "rejection preserves state", loc = loc)
+		return
+	}
+	testing.expect_value(t, next.revision, before.revision + (is_write(c.op) ? 1 : 0), loc = loc)
+	testing.expect(t, snapshot_valid(next), "accepted state is valid", loc = loc)
+	s^ = next^
+}
+
+@(private = "file")
+model_ids :: proc(s: ^Snapshot, id: string) -> [dynamic]string {
+	out := make([dynamic]string, context.temp_allocator)
+	v, ok := find_view(s, id)
+	if !ok {return out}
+	models: [MAX_VIEW_MODELS]Model_View
+	for i in 0 ..< instance_models(v, &models) {append(&out, models[i].id)}
+	return out
+}
+
+@(private = "file")
+expect_ids :: proc(t: ^testing.T, got: [dynamic]string, want: []string, loc := #caller_location) {
+	testing.expect_value(t, len(got), len(want), loc = loc)
+	if len(got) != len(want) {return}
+	for w, i in want {testing.expect_value(t, got[i], w, loc = loc)}
+}
+
+@(test)
+builtin_values_follow_the_profile_authority :: proc(t: ^testing.T) {
+	model, effort := driver_default(.Claude_Code)
+	testing.expect_value(t, model, ms.CLAUDE_PROFILE_MODEL)
+	testing.expect_value(t, effort, "medium")
+	codex, _ := ms.profile_spec(.Codex)
+	model, _ = driver_default(.Codex)
+	testing.expect_value(t, model, codex.model)
+	for d in ([]Driver{.Cursor_Acp, .Kiro_Acp, .Muse_Acp, .OpenCode_Acp, .Pi_Rpc, .OpenAI, .Anthropic, .Gemini, .OpenRouter, .TypeSafe}) {
+		model, _ = driver_default(d)
+		testing.expect_value(t, model, "")
+	}
+	for id in ([]string{"claude-code", "codex", "cursor-acp", "kiro-acp", "muse-acp", "opencode-acp", "pi-rpc", "antigravity", "openai", "anthropic", "gemini", "openrouter", "typesafe"}) {
+		testing.expect(t, reserved_id(id), id)
+	}
+	_, ok := driver_parse("cursor")
+	testing.expect(t, !ok, "cursor is never inferred as cursor-acp")
+	_, ok = driver_parse("cursor-api")
+	testing.expect(t, !ok)
+}
+
+@(test)
+ordered_union_keeps_first_positions_and_both_tags :: proc(t: ^testing.T) {
+	out: [8]Model_View
+	n := project([]string{"d", "e"}, "medium", []string{"z", "d", "a", "z"}, out[:])
+	testing.expect_value(t, n, 4)
+	want := []string{"d", "e", "z", "a"}
+	for w, i in want {testing.expect_value(t, out[i].id, w)}
+	testing.expect_value(t, out[0].sources, Sources{.Default, .Custom})
+	testing.expect_value(t, out[0].effort, "medium")
+	testing.expect_value(t, out[2].sources, Sources{.Custom})
+	testing.expect_value(t, out[2].effort, "")
+}
+
+@(test)
+declarations_dedupe_update_and_stay_per_instance :: proc(t: ^testing.T) {
+	s := new(Snapshot)
+	defer free(s)
+	codex_model, _ := driver_default(.Codex)
+	apply(t, s, command(.Add, 0, "fixture", .Codex, {"model-one", "model-one"}))
+	apply(t, s, command(.Add, 1, "remaining", .Codex, {"z", "a", "z", codex_model}))
+	apply(t, s, command(.Update, 2, "fixture", models = {"model-one", "model-two", "model-two"}))
+	expect_ids(t, model_ids(s, "fixture"), {codex_model, "model-one", "model-two"})
+	expect_ids(t, model_ids(s, "remaining"), {codex_model, "z", "a"})
+	expect_ids(t, model_ids(s, "codex"), {codex_model})
+	apply(t, s, command(.Remove, 3, "fixture"))
+	expect_ids(t, model_ids(s, "remaining"), {codex_model, "z", "a"})
+	testing.expect_value(t, s.reg_count, 1)
+	apply(t, s, command(.Add, 4, "fixture", .Codex))
+	expect_ids(t, model_ids(s, "fixture"), {codex_model})
+}
+
+@(test)
+registrations_are_ordered_by_bytewise_id :: proc(t: ^testing.T) {
+	s := new(Snapshot)
+	defer free(s)
+	for id, i in ([]string{"b", "a/x", "a", "c"}) {
+		apply(t, s, command(.Add, u64(i), id, .OpenAI))
+	}
+	for want, i in ([]string{"a", "a/x", "b", "c"}) {
+		testing.expect_value(t, view_at(s, BUILTIN_COUNT + i).id, want)
+	}
+}
+
+@(test)
+guards_reject_without_change :: proc(t: ^testing.T) {
+	s := new(Snapshot)
+	defer free(s)
+	apply(t, s, command(.Add, 0, "one", .Codex))
+	apply(t, s, command(.Add, 0, "two", .Codex), .Stale)
+	apply(t, s, command(.Add, 1, "one", .Codex), .Exists)
+	apply(t, s, command(.Add, 1, "codex", .Codex), .Reserved)
+	apply(t, s, command(.Add, 1, "Bad", .Codex), .Bad_Value)
+	apply(t, s, command(.Add, 1, "two", .None), .Bad_Value)
+	apply(t, s, command(.Remove, 1, "codex"), .Reserved)
+	apply(t, s, command(.Remove, 1, "absent"), .Missing)
+	apply(t, s, command(.Update, 1, "absent"), .Missing)
+	apply(t, s, command(.Show, 0, "absent"), .Missing)
+	denied := command(.Remove, 1, "one")
+	denied.grant = {.List}
+	apply(t, s, denied, .Forbidden)
+	env := command(.Add, 1, "three", .Codex)
+	env.has_env = true
+	env.env, _ = text_make("SYNTHETIC_KEY")
+	apply(t, s, env, .Bad_Value)
+	env.driver = .OpenAI
+	apply(t, s, env)
+	apply(t, s, command(.Update, 2, "three", .Codex), .Bad_Value)
+	s.revision = MAX_REVISION
+	apply(t, s, command(.Remove, MAX_REVISION, "one"), .Exhausted)
+}
+
+@(test)
+refresh_takes_exactly_the_selection_and_unknown_is_not_configured :: proc(t: ^testing.T) {
+	s := new(Snapshot)
+	defer free(s)
+	apply(t, s, command(.Add, 0, "one", .Codex))
+	report := Observation{driver = .Codex, state = .Unknown, at = 7}
+	report.id, _ = text_make("one")
+	reports := [1]Observation{report}
+	c := command(.Refresh, 1, "one")
+	c.reports = reports[:]
+	apply(t, s, c)
+	v, _ := find_view(s, "one")
+	testing.expect_value(t, v.obs.state, Availability.Unknown)
+	sibling, _ := find_view(s, "codex")
+	testing.expect(t, sibling.obs == nil, "no report before refresh")
+	wrong := command(.Refresh, 2, "codex")
+	wrong.reports = reports[:]
+	apply(t, s, wrong, .Mismatch)
+	// A configuration change invalidates the old observation; a no-op keeps it.
+	apply(t, s, command(.Update, 2, "one"))
+	v, _ = find_view(s, "one")
+	testing.expect(t, v.obs != nil)
+	apply(t, s, command(.Update, 3, "one", models = {"m"}))
+	v, _ = find_view(s, "one")
+	testing.expect(t, v.obs == nil)
+	// A typed update keeps the driver and every omitted value.
+	typed := command(.Update, 4, "one")
+	typed.keep_driver = true
+	typed.has_label = true
+	typed.label, _ = text_make("Label")
+	apply(t, s, typed)
+	testing.expect_value(t, text_of(&s.regs[0].label), "Label")
+	testing.expect_value(t, s.regs[0].custom.count, 1)
+	changed := command(.Update, 5, "one", .OpenAI)
+	changed.keep_driver = true
+	apply(t, s, changed, .Mismatch)
+	blank := command(.Update, 5, "one")
+	blank.has_label = true
+	blank.label, _ = text_make("  ")
+	apply(t, s, blank, .Bad_Value)
+	// The direct command may still change the driver and keeps the label.
+	apply(t, s, command(.Update, 5, "one", .OpenAI))
+	testing.expect_value(t, s.regs[0].driver, Driver.OpenAI)
+	testing.expect_value(t, text_of(&s.regs[0].label), "Label")
+}
+
+@(test)
+input_bounds_are_enforced :: proc(t: ^testing.T) {
+	m: Models
+	for bad in ([]string{"", "  ", "default", "a\nb", "a\x7fb"}) {
+		testing.expect(t, !models_add(&m, bad), bad)
+	}
+	for i in 0 ..< MAX_CUSTOM {
+		b := [2]u8{'m', u8('A' + i)}
+		testing.expect(t, models_add(&m, string(b[:])))
+	}
+	testing.expect(t, models_add(&m, "mA"), "a duplicate never exceeds the bound")
+	testing.expect(t, !models_add(&m, "extra"))
+	for bad in ([]string{"", "-a", "A", "a b", "a.b"}) {
+		testing.expect(t, !valid_id(bad), bad)
+	}
+	for bad in ([]string{"", "1A", "a", "A-B", "sk-literal"}) {
+		testing.expect(t, !valid_env(bad), bad)
+	}
+	_, ok := parse_revision("9223372036854775807")
+	testing.expect(t, ok)
+	for bad in ([]string{"", "01", "-1", "+1", "9223372036854775808"}) {
+		_, ok = parse_revision(bad)
+		testing.expect(t, !ok, bad)
+	}
+}

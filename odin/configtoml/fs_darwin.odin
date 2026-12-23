@@ -1,0 +1,344 @@
+#+build darwin
+// Private file admission and atomic replacement. Directories are walked from
+// "/" without following links. Reads never create anything.
+package configtoml
+
+import "core:mem"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+import "core:unicode/utf8"
+
+foreign import configtoml_libc "system:c"
+
+@(default_calling_convention = "c")
+foreign configtoml_libc {
+	@(private, link_name = "__error")
+	ct_errno :: proc() -> ^i32 ---
+	@(private, link_name = "renameatx_np")
+	ct_renameatx :: proc(from_fd: i32, from: cstring, to_fd: i32, to: cstring, flags: u32) -> i32 ---
+}
+
+@(private)
+EINTR :: 4
+@(private)
+ENOENT :: 2
+@(private)
+EEXIST :: 17
+@(private)
+ENOTDIR :: 20
+@(private)
+RENAME_EXCL :: 4
+@(private)
+TEMP_ATTEMPTS :: 8
+
+// Root owned system links that Darwin places in front of temporary trees.
+@(private)
+SYSTEM_LINKS := [2]string{"/var", "/tmp"}
+
+@(private)
+Meta :: struct {
+	links:      u64,
+	size:       i64,
+	uid, mode:  u32,
+}
+
+@(private)
+TYPE_MASK :: 0o170000
+@(private)
+TYPE_REGULAR :: 0o100000
+@(private)
+TYPE_DIRECTORY :: 0o040000
+@(private)
+TYPE_LINK :: 0o120000
+
+@(private)
+meta_of :: proc(s: posix.stat_t) -> Meta {
+	return {u64(s.st_nlink), i64(s.st_size), u32(s.st_uid), u32(transmute(posix._mode_t)s.st_mode)}
+}
+
+@(private)
+close_fd :: proc(fd: i32) {
+	if fd >= 0 {posix.close(posix.FD(fd))}
+}
+
+@(private)
+lstat_path :: proc(path: string, allocator: mem.Allocator) -> (m: Meta, err: i32) {
+	c := strings.clone_to_cstring(path, allocator)
+	s: posix.stat_t
+	if posix.lstat(c, &s) != .OK {return {}, ct_errno()^}
+	return meta_of(s), 0
+}
+
+// Does anything, of any type, have this name?
+path_exists :: proc(path: string, allocator: mem.Allocator) -> bool {
+	_, err := lstat_path(path, allocator)
+	return err == 0
+}
+
+@(private)
+Walk_Error :: enum u8 {
+	None,
+	Symlink,
+	Unsafe,
+	Io,
+}
+
+@(private)
+DIR_FLAGS :: posix.O_Flags{.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}
+
+@(private)
+trusted_link :: proc(parent: i32, prefix: string, link: Meta) -> bool {
+	listed := false
+	for s in SYSTEM_LINKS {
+		if s == prefix {listed = true}
+	}
+	if !listed || link.uid != 0 {return false}
+	ps: posix.stat_t
+	if posix.fstat(posix.FD(parent), &ps) != .OK {return false}
+	pm := meta_of(ps)
+	return pm.uid == 0 && pm.mode & 0o022 == 0
+}
+
+// Open the directory that holds path's last component.
+@(private)
+open_parent :: proc(path: string, create: bool, allocator: mem.Allocator) -> (fd: i32, leaf: cstring, err: Walk_Error) {
+	slash := strings.last_index_byte(path, '/')
+	if slash < 0 || slash == len(path) - 1 {return -1, nil, .Unsafe}
+	leaf = strings.clone_to_cstring(path[slash + 1:], allocator)
+	cur := i32(posix.open("/", DIR_FLAGS))
+	if cur < 0 {return -1, nil, .Io}
+	keep := false
+	defer if !keep {close_fd(cur)}
+	start := 1
+	for start < slash {
+		end := start
+		for end < slash && path[end] != '/' {end += 1}
+		part := path[start:end]
+		start = end + 1
+		if part == "" || part == "." {continue}
+		name := strings.clone_to_cstring(part, allocator)
+		created := false
+		next := i32(posix.openat(posix.FD(cur), name, DIR_FLAGS))
+		if next < 0 && ct_errno()^ == ENOENT && create {
+			if posix.mkdirat(posix.FD(cur), name, transmute(posix.mode_t)u16(0o700)) == .OK {
+				created = true
+			} else if ct_errno()^ != EEXIST {
+				return -1, nil, .Io
+			}
+			next = i32(posix.openat(posix.FD(cur), name, DIR_FLAGS))
+		}
+		if next < 0 {
+			s: posix.stat_t
+			if posix.fstatat(posix.FD(cur), name, &s, {.SYMLINK_NOFOLLOW}) != .OK {return -1, nil, .Io}
+			m := meta_of(s)
+			if m.mode & TYPE_MASK != TYPE_LINK {return -1, nil, m.mode & TYPE_MASK == TYPE_DIRECTORY ? .Io : .Unsafe}
+			if !trusted_link(cur, path[:end], m) {return -1, nil, .Symlink}
+			next = i32(posix.openat(posix.FD(cur), name, {.DIRECTORY, .CLOEXEC, .NONBLOCK}))
+			if next < 0 {return -1, nil, .Io}
+		}
+		if created && posix.fchmod(posix.FD(next), transmute(posix.mode_t)u16(0o700)) != .OK {
+			close_fd(next)
+			return -1, nil, .Io
+		}
+		close_fd(cur)
+		cur = next
+	}
+	keep = true
+	return cur, leaf, .None
+}
+
+@(private)
+read_bounded :: proc(fd: i32, limit: int, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
+	out := make([dynamic]u8, allocator)
+	chunk: [16 * 1024]u8
+	for len(out) <= limit {
+		n := posix.read(posix.FD(fd), raw_data(chunk[:]), len(chunk))
+		if n < 0 {
+			if ct_errno()^ == EINTR {continue}
+			return nil, false
+		}
+		if n == 0 {break}
+		append(&out, ..chunk[:n])
+	}
+	return out[:], true
+}
+
+// Filesystem invariants of resolved locations.
+@(private)
+check_resolved_paths :: proc(p: Runtime_Paths, allocator: mem.Allocator) -> Admission_Error {
+	if path_depth(p.database) < 2 {
+		return {.Invalid_Path, "paths.database must have a non-root parent directory and filename"}
+	}
+	if m, err := lstat_path(p.database, allocator); err == 0 && m.mode & TYPE_MASK == TYPE_DIRECTORY {
+		return {.Invalid_Path, "paths.database must not point to a directory"}
+	}
+	if path_depth(p.artifact_root) == 0 || path_depth(p.event_root) == 0 || path_depth(p.web_auth_root) == 0 {
+		return {.Invalid_Path, "a root path must not be /"}
+	}
+	for dir in ([]string{p.artifact_root, p.event_root}) {
+		if m, err := lstat_path(dir, allocator); err == 0 && m.mode & TYPE_MASK == TYPE_REGULAR {
+			return {.Invalid_Path, "paths.artifact_root and paths.event_root must not point to an existing file"}
+		}
+	}
+	return {}
+}
+
+// Parse text and validate every managed invariant.
+parse_and_validate_toml :: proc(text, home: string, allocator: mem.Allocator) -> (config: Runtime_Config, root: ^Table, error: Admission_Error) {
+	parsed, ok := parse_toml(text, allocator)
+	if !ok {return {}, nil, {.Toml_Syntax, "invalid TOML syntax, duplicate key or redefined table"}}
+	config, error = validate_document(parsed, home, allocator)
+	if error.kind == .None {error = check_resolved_paths(config.paths, allocator)}
+	if error.kind != .None {return {}, nil, error}
+	return config, parsed, {}
+}
+
+// Stage B admission of the located file. Nothing is created.
+admit_config :: proc(location: Location, home: string, allocator: mem.Allocator) -> Admission {
+	refuse :: proc(kind: Admission_Kind, message: string) -> Admission {
+		return {state = .Invalid, error = {kind, message}, present = true}
+	}
+	named, lerr := lstat_path(location.path, allocator)
+	if lerr == ENOENT || lerr == ENOTDIR {
+		if !is_valid_abs_path(home) {
+			return {state = .Invalid, error = {.Invalid_Path, "missing or invalid home directory"}}
+		}
+		return {state = .Absent_Defaults, config = {paths = default_runtime_paths(home, allocator)}}
+	}
+	if lerr != 0 {
+		return {state = .Invalid, error = {.Unreadable, "configuration path cannot be inspected"}}
+	}
+	if named.mode & TYPE_MASK == TYPE_LINK {
+		return refuse(.Symlink_Or_Hardlink, "configuration path must not be a symbolic link")
+	}
+	dir, leaf, werr := open_parent(location.path, false, allocator)
+	if werr == .Symlink {return refuse(.Symlink_Or_Hardlink, "a parent directory is a symbolic link")}
+	if werr != .None {return refuse(.Unreadable, "parent directory cannot be opened")}
+	defer close_fd(dir)
+	fd := i32(posix.openat(posix.FD(dir), leaf, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
+	if fd < 0 {return refuse(.Unreadable, "configuration file cannot be opened")}
+	defer close_fd(fd)
+	s: posix.stat_t
+	if posix.fstat(posix.FD(fd), &s) != .OK {return refuse(.Unreadable, "configuration file cannot be inspected")}
+	m := meta_of(s)
+	if m.mode & TYPE_MASK != TYPE_REGULAR || m.links != 1 {
+		return refuse(.Symlink_Or_Hardlink, "configuration must be a single-link regular file")
+	}
+	if m.uid != u32(posix.geteuid()) || m.mode & 0o7777 != 0o600 {
+		return refuse(.Insecure_Permissions, "configuration must be owned by the current user with mode 0600")
+	}
+	if m.size > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file is larger than 1 MiB")}
+	data, rok := read_bounded(fd, MAX_CONFIG_BYTES, allocator)
+	if !rok || len(data) > MAX_CONFIG_BYTES {return refuse(.Unreadable, "configuration file cannot be read within 1 MiB")}
+	text := string(data)
+	if !utf8.valid_string(text) {return refuse(.Invalid_Utf8, "configuration file is not valid UTF-8")}
+	config, root, error := parse_and_validate_toml(text, home, allocator)
+	if error.kind != .None {return refuse(error.kind, error.message)}
+	return {state = .Valid, config = config, text = text, root = root, present = true}
+}
+
+@(private)
+write_all_fd :: proc(fd: i32, data: []u8) -> bool {
+	done := 0
+	for done < len(data) {
+		remaining := len(data) - done
+		n := posix.write(posix.FD(fd), raw_data(data[done:]), uint(remaining))
+		if n < 0 {
+			if ct_errno()^ == EINTR {continue}
+			return false
+		}
+		if n == 0 {return false}
+		done += int(n)
+	}
+	return true
+}
+
+// Replace the file through a private sibling and rename. Links, special files,
+// hard links, foreign owners and unsafe parents are refused even with force.
+write_config_atomic :: proc(location: Location, content: string, force: bool, allocator: mem.Allocator) -> Write_Error {
+	dir, leaf, werr := open_parent(location.path, true, allocator)
+	if werr != .None {return .Inadmissible_Target}
+	defer close_fd(dir)
+	ds: posix.stat_t
+	if posix.fstat(posix.FD(dir), &ds) != .OK {return .Inadmissible_Target}
+	dm := meta_of(ds)
+	if dm.uid != u32(posix.geteuid()) || dm.mode & 0o777 != 0o700 {return .Inadmissible_Target}
+
+	exists := false
+	s: posix.stat_t
+	if posix.fstatat(posix.FD(dir), leaf, &s, {.SYMLINK_NOFOLLOW}) == .OK {
+		m := meta_of(s)
+		if m.mode & TYPE_MASK != TYPE_REGULAR || m.links != 1 || m.uid != u32(posix.geteuid()) {
+			return .Inadmissible_Target
+		}
+		if !force {return .Already_Exists}
+		exists = true
+	} else if ct_errno()^ != ENOENT {
+		return .Inadmissible_Target
+	}
+
+	temp: cstring
+	fd: i32 = -1
+	for attempt in 0 ..< TEMP_ATTEMPTS {
+		pid_buf, seq_buf: [32]u8
+		pid := strconv.write_int(pid_buf[:], i64(posix.getpid()), 10)
+		seq := strconv.write_int(seq_buf[:], i64(attempt), 10)
+		temp = strings.clone_to_cstring(strings.concatenate({".noko-config.", pid, ".", seq}, allocator), allocator)
+		fd = i32(posix.openat(posix.FD(dir), temp, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
+		if fd >= 0 || ct_errno()^ != EEXIST {break}
+	}
+	if fd < 0 {return .Io}
+	defer close_fd(fd)
+	published := false
+	defer if !published {_ = posix.unlinkat(posix.FD(dir), temp, {})}
+	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o600)) != .OK {return .Io}
+	if !write_all_fd(fd, transmute([]u8)content) || posix.fsync(posix.FD(fd)) != .OK {return .Io}
+	if !exists {
+		// A file that appeared since the check is never replaced.
+		if ct_renameatx(dir, temp, dir, leaf, RENAME_EXCL) != 0 {
+			return ct_errno()^ == EEXIST ? .Already_Exists : .Io
+		}
+	} else if posix.renameat(posix.FD(dir), temp, posix.FD(dir), leaf) != .OK {
+		return .Io
+	}
+	published = true
+	if posix.fsync(posix.FD(dir)) != .OK {return .Io}
+	return .None
+}
+
+// Set one allowlisted key. The edited document is validated before any write.
+set_config_key :: proc(location: Location, home, key, value: string, allocator: mem.Allocator) -> Set_Result {
+	found_key, known := find_set_key(key)
+	if !known {return {status = .Usage, message = allowed_keys_message(allocator)}}
+	if !is_valid_abs_path(home) {return {status = .Usage, message = "missing or invalid home directory"}}
+	admission := admit_config(location, home, allocator)
+	if admission.state == .Invalid {
+		return {status = .Corrupt_Existing, message = strings.concatenate({
+			"refusing to mutate invalid configuration (invalid configuration at ", location.path, ": ", admission.error.message,
+			"); run `noko config validate` or `noko config init --force`",
+		}, allocator)}
+	}
+	root := admission.state == .Valid ? admission.root : table_new(.Header, allocator)
+	clear := value == ""
+	if clear && !key_clearable(found_key.rule) {
+		return {status = .Usage, message = strings.concatenate({"'", found_key.name, "' requires a valid absolute path and cannot be cleared with an empty value"}, allocator)}
+	}
+	is_path := found_key.rule == .Required_Path || found_key.rule == .Optional_Path
+	if !utf8.valid_string(value) || (!clear && is_path && !is_valid_abs_path(value)) {
+		return {status = .Usage, message = strings.concatenate({"invalid value for '", found_key.name, "'"}, allocator)}
+	}
+	edit: Maybe(string)
+	if !clear {edit = value}
+	if !apply_dotted_key(root, found_key.name, edit, allocator) {
+		return {status = .Usage, message = "a parent of the key is not a TOML table"}
+	}
+	rendered := render_toml(root, allocator)
+	if len(rendered) > MAX_CONFIG_BYTES {return {status = .Usage, message = "configuration would exceed 1 MiB"}}
+	config, _, error := parse_and_validate_toml(rendered, home, allocator)
+	if error.kind != .None {return {status = .Usage, message = error.message}}
+	if e := write_config_atomic(location, rendered, true, allocator); e != .None {
+		return {status = .Write_Failed, message = write_error_message(e)}
+	}
+	return {status = .Updated, config = config}
+}

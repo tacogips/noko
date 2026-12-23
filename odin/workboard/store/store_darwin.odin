@@ -73,6 +73,9 @@ Store :: struct {
 	cut:          int,
 	needs_reload: bool,
 	steps:        int,
+	// Test control: the confirming read after an external reference
+	// publication fails.
+	readback_fault: bool,
 	stage_seq:    u64,
 	barrier:      Read_Barrier,
 }
@@ -258,6 +261,13 @@ load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.R
 	}
 	state, why = decode_image(buf, allocator, true)
 	if why != .None {return}
+	// Attempt records are bound to one directory too.
+	for &rec in state.attempts {
+		if rec.source.device != s.device || rec.source.inode != s.inode {
+			wb.state_release(&state)
+			return {}, .Foreign_Store
+		}
+	}
 	// A managed image is bound to one directory. A copy elsewhere is refused.
 	if state.handover.bound {
 		if state.handover.device != s.device || state.handover.inode != s.inode {
@@ -268,6 +278,28 @@ load :: proc(s: ^Store, allocator: mem.Allocator) -> (state: wb.State, why: wb.R
 		state.handover.device, state.handover.inode = s.device, s.inode
 	}
 	return state, .None
+}
+
+// Take the same exclusive nonblocking directory lock that every edit takes. A
+// caller that must keep its own commit atomic with a board decision holds it
+// until its commit is confirmed. Each handle owns an independent lock
+// description, so two handles in one process exclude each other.
+lock :: proc(s: ^Store) -> wb.Reason {
+	if sys_flock(s.dir, 2 | 4) != 0 {
+		if sys_errno()^ == EWOULDBLOCK {return .Busy}
+		return .IO
+	}
+	return .None
+}
+
+unlock :: proc(s: ^Store) {
+	sys_flock(s.dir, 8)
+}
+
+// The handle's own private directory descriptor. Borrowed, never closed by
+// the caller.
+dir_fd :: proc(s: ^Store) -> i32 {
+	return s.dir
 }
 
 // Directory identity of the open store, for signing offline.
@@ -429,8 +461,13 @@ publish :: proc(s: ^Store, image: []u8, version: u64) -> wb.Reason {
 	// Identity of descriptor and name immediately before publication.
 	named, nfound, nok := named_meta(s.dir, name)
 	if !nok || !nfound || named.inode != staged.inode || named.device != staged.device || !file_ok(named, s.device) {return .Unsafe_Path}
-	if cut_here(s) {return .IO}
+	when wb.MUTANT != "premature_publish" {
+		if cut_here(s) {return .IO}
+	}
 	if posix.renameat(posix.FD(s.dir), name, posix.FD(s.dir), IMAGE_NAME) != .OK {return .IO}
+	when wb.MUTANT == "premature_publish" {
+		if cut_here(s) {return .IO}
+	}
 	s.needs_reload = true
 	if cut_here(s) {return .Indeterminate}
 	if posix.fsync(posix.FD(s.dir)) != .OK {return .Indeterminate}
@@ -503,5 +540,27 @@ run_edit :: proc(s: ^Store, edit: Edit, allocator: mem.Allocator) -> (r: wb.Resu
 		if pr != .Indeterminate {r.version = state.version - 1}
 		return
 	}
+	if !edit.signed {
+		if _, external := edit.cmd.(wb.Add_External); external && !confirm_image(s, image, allocator) {
+			s.needs_reload = true
+			r.reason = .Indeterminate
+		}
+	}
 	return
+}
+
+// Read the complete committed image back under the writer lock. The bytes
+// carry the version, so equality confirms both.
+@(private)
+confirm_image :: proc(s: ^Store, image: []u8, allocator: mem.Allocator) -> bool {
+	if s.readback_fault {return false}
+	fd := i32(posix_open_image(s.dir))
+	if fd < 0 {return false}
+	defer posix_close(fd)
+	m, ok := fd_meta(fd)
+	if !ok || !file_ok(m, s.device) || m.size != u64(len(image)) || !acl_private(fd) {return false}
+	buf, err := make([]u8, len(image), allocator)
+	if err != .None {return false}
+	defer delete(buf, allocator)
+	return read_all(fd, buf) && string(buf) == string(image)
 }

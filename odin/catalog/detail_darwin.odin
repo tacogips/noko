@@ -13,6 +13,9 @@ Detail :: struct {
  kind: Intent,
  revision, instance: Digest,
  view: host.View,
+ // Set only for the current live head of a user owned workflow. A historical
+ // snapshot never carries the present activation state.
+ current, active: bool,
  bytes: []u8,
  allocator: mem.Allocator,
 }
@@ -34,6 +37,8 @@ detail_inputs :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, incl
  if o == nil || o.db == nil || o.quarantined || !valid_id(id) { return {}, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
  defer if sql_rollback(o.db) != .None { o.quarantined = true; release_detail(&result); err = .Unknown }
+ // The activation bit is trusted only from a layout proved in this transaction.
+ if e := check_layout(o.db, o.root.authority); e != .None { return {}, e }
  selected := key
  if selected == (Snapshot{}) {
   head, exists, e := query_head(o, id)
@@ -52,6 +57,12 @@ detail_inputs :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, incl
    if diagnostic.code == .Out_Of_Memory { return {}, .Out_Of_Memory }
    return {}, .Damaged_Snapshot
   }
+ }
+ head, exists, head_error := query_head(o, id)
+ if head_error != .None { return {}, head_error }
+ if exists && head.live && head.user_owned && head.key == selected {
+  result.current = true
+  result.active = !head.inactive
  }
  copy(result.id[:], id); result.id_len = len(id)
  result.authority = selected.authority; result.sequence = selected.sequence

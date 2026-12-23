@@ -17,6 +17,9 @@ Header :: struct {
 	limit: u32,
 	start_ms, deadline_ms, stall_ms: u64,
 	monitored: bool,
+	// The explicit one-repair opt-in of a monitored run. It admits Prompt_Reject
+	// and Prompt_Retry and refuses Replace_Reserve.
+	prompt_retry: bool,
 }
 
 // Replacement attempts a monitored run may add beyond one attempt per ticket.
@@ -28,12 +31,14 @@ Key :: struct {
 	attempt: u64,
 }
 
-Active_Phase :: enum u8 {Reserved, Dispatched}
+// Rejected is a joined, parked attempt with no launch right and no open effect.
+Active_Phase :: enum u8 {Reserved, Dispatched, Rejected}
 
 Active :: struct {
 	key: Key,
 	phase: Active_Phase,
 	reservation_revision, dispatch_revision, last_progress_ms: u64,
+	lost: bool, // a live Loss event was committed for this open dispatch
 }
 
 Sample :: struct {
@@ -52,7 +57,8 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 	return h.identity.run_id != 0 && h.identity.definition != [32]u8{} &&
 	       h.identity.policy != [32]u8{} && h.limit > 0 && h.limit <= fr.MAX_BUDGET &&
 	       h.deadline_ms > 0 && h.deadline_ms <= fr.MAX_DEADLINE_MS &&
-	       h.stall_ms <= fr.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0)
+	       h.stall_ms <= fr.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0) &&
+	       (!h.prompt_retry || h.monitored)
 }
 
 // Shape checks alone confer no authority. The scheduler and the committed

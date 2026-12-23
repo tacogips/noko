@@ -18,7 +18,8 @@ import "core:sys/posix"
 @(private)
 GF_DRIVER :: #config(GF_DRIVER, false)
 
-// Test-only crash cut. Release builds compile this to nothing.
+// Test-only crash cut and hold barrier. Release builds compile this to nothing.
+// A held process stops itself so a test can change evidence and continue it.
 @(private)
 gf_cut :: proc(name: string) {
 	when GF_DRIVER {
@@ -26,7 +27,22 @@ gf_cut :: proc(name: string) {
 		if point != nil && string(point) == name {
 			posix._exit(42)
 		}
+		hold := posix.getenv("GF_HOLD_POINT")
+		if hold != nil && string(hold) == name {
+			_ = posix.raise(posix.Signal(posix.SIGSTOP))
+		}
 	}
+}
+
+// Test-only failed persistence of one record. Release builds always say false.
+@(private)
+gf_fault :: proc(name: string) -> (hit: bool) {
+	_ = name
+	when GF_DRIVER {
+		point := posix.getenv("GF_FAULT_POINT")
+		hit = point != nil && string(point) == name
+	}
+	return
 }
 
 @(private)
@@ -125,6 +141,8 @@ gf_reason_name :: proc(r: gf.Reason) -> string {
 	case .Conflict: return "conflict"
 	case .Done: return "done"
 	case .Unknown: return "unknown"
+	case .Grant: return "grant"
+	case .Unsupported_Policy: return "unsupported_policy"
 	}
 	return "unknown"
 }
@@ -198,19 +216,22 @@ gf_open_host :: proc(s: ^Session, root: string, id: u64) -> st.Reason {
 	return .None
 }
 
-// Rebuild the confirmed head exactly as the existing reopen path does.
+// Rebuild the confirmed head exactly as the existing reopen path does. A derived
+// child is reviewed against its source first and replayed with its own seed.
+// Ordinary runs report every failure as missing evidence.
 @(private)
-gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Reason {
+gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8, d: ^Gf_Derived) -> gf.Reason {
 	binding_buf: [BINDING_BYTES]u8
 	n, breason := read_private_file(s.host_fd, "binding", binding_buf[:], BINDING_BYTES, s.device)
-	if breason != .None {return breason}
-	if n != BINDING_BYTES {return .Corrupt}
-	info, pin, vreason := verify_binding(s.host_fd, s.device, binding_buf[:])
-	if vreason != .None {return vreason}
+	if breason != .None || n != BINDING_BYTES {return .Missing_Evidence}
+	// The magic selects exactly one verifier. A failed derived check is final.
+	derived := binding_is_derived(binding_buf[:])
+	info, pin, vreason := verify_binding_any(s.host_fd, s.device, &binding_buf)
+	if vreason != .None {return .Missing_Evidence}
 	// Monitored runs are not finalized by this reader; refuse before any state.
-	if info.kind == .Monitored {return .Corrupt}
+	if info.kind == .Monitored {return .Missing_Evidence}
 	header, boot, fp := info.header, info.boot, info.fingerprint
-	if header.identity.run_id != id {return .Identity_Mismatch}
+	if header.identity.run_id != id {return .Missing_Evidence}
 	if stored, has := pin.?; has {
 		s.has_pin = true
 		s.pin = stored
@@ -218,46 +239,55 @@ gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8) -> st.Re
 	s.boot, s.binding_fp, s.binding_bytes, s.identity, s.header = boot, fp, binding_buf, header.identity, header
 	s.result_ctx = {host_fd = s.host_fd, device = s.device, identity = s.identity}
 	if binding_is_v2(binding_buf[:]) {
-		if r := model_open(s, fp); r != .None {return r}
+		if model_open(s, fp) != .None {return .Missing_Evidence}
 	}
 	if binding_is_v3(binding_buf[:]) {
-		if r := profile_open(s, fp); r != .None {return r}
+		if profile_open(s, fp) != .None {return .Missing_Evidence}
 	}
 	summary, ist := st.inspect(&s.owner, s.token, s.identity, revision, st.Digest(digest))
-	if ist.reason != .None {return ist.reason}
-	if summary.identity != s.identity || summary.revision != revision || summary.digest != st.Digest(digest) {return .Identity_Mismatch}
+	if ist.reason != .None {return .Missing_Evidence}
+	if summary.identity != s.identity || summary.revision != revision || summary.digest != st.Digest(digest) {return .Missing_Evidence}
 	s.summary = summary
 	source_buf, serr := make([]u8, fr.MAX_INPUT_BYTES, s.a)
-	if serr != nil {return .Limit}
+	if serr != nil {return .Missing_Evidence}
 	sn, sreason := read_private_file(s.host_fd, "source", source_buf, 0, s.device)
 	if sreason != .None {
 		mem.zero_explicit(raw_data(source_buf), len(source_buf))
 		delete(source_buf, s.a)
-		return sreason
+		return .Missing_Evidence
 	}
 	if sha256(source_buf[:sn]) != s.identity.definition {
 		mem.zero_explicit(raw_data(source_buf), len(source_buf))
 		delete(source_buf, s.a)
-		return .Corrupt
+		return .Missing_Evidence
 	}
 	ad, qplan, acode := admit_or_question(source_buf[:sn], true, s.a, info.version)
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
-	if len(acode) != 0 {return .Invalid}
+	if len(acode) != 0 {return .Missing_Evidence}
 	s.admitted = ad
 	s.qplan = qplan
-	if qplan != nil && (info.version != .Legacy || s.has_pin) {return .Corrupt}
-	if info.version == .Plan_1 && header.limit > s.admitted.max_issues {return .Corrupt}
-	if pr := check_admitted_pin(info, pin, &s.admitted); pr != .None {return pr}
+	if qplan != nil && derived {return .Unsupported_Policy}
+	if qplan != nil && (info.version != .Legacy || s.has_pin) {return .Missing_Evidence}
+	if info.version == .Plan_1 && header.limit > s.admitted.max_issues {return .Missing_Evidence}
+	if check_admitted_pin(info, pin, &s.admitted) != .None {return .Missing_Evidence}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
-	if !recheck_plan_material(s) {return .Corrupt}
+	if !recheck_plan_material(s) {return .Missing_Evidence}
 	s.binding = {plan = plan, identity = s.identity}
-	head, stamp, rst := st.rebuild(
-		&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
-		result_reader, &s.result_ctx, s.ws_a, s.ws_b,
-	)
-	if rst.reason != .None {return rst.reason}
+	head: ^rs.Workspace
+	stamp: st.Stamp
+	rst: st.Status
+	if derived {
+		if r := gf_derived_admit(s, d); r != .None {return r}
+		head, stamp, rst = derived_rebuild(s, header, summary)
+	} else {
+		head, stamp, rst = st.rebuild(
+			&s.owner, s.token, header, s.binding, summary.revision, summary.digest,
+			result_reader, &s.result_ctx, s.ws_a, s.ws_b,
+		)
+	}
+	if rst.reason != .None {return .Missing_Evidence}
 	s.head, s.stamp = head, stamp
 	return .None
 }
@@ -271,6 +301,7 @@ Gf_Final :: struct {
 	epoch:   u64,
 	receipt: [RECEIPT_BYTES]u8,
 	binding: [BINDING_BYTES]u8,
+	derived: ^Gf_Derived,
 }
 
 // settled selects the expected tip. Before the update the prepared ref holds
@@ -314,6 +345,21 @@ gf_guards :: proc(s: ^Session, f: ^Gf_Final, settled: bool) -> gf.Guards {
 	return g
 }
 
+// The one decision of both boundaries. A derived child repeats its evidence
+// first, so owner, repository, claim, revocation and cancellation are observed
+// last with nothing between them and the caller.
+@(private)
+gf_gate :: proc(s: ^Session, f: ^Gf_Final, settled: bool) -> gf.Reason {
+	d := f.derived
+	if !d.active {return gf.publish_allowed(gf_guards(s, f, settled))}
+	gf_derived_observe(s, d, f.args.revision, f.args.digest)
+	guards := gf_guards(s, f, settled)
+	r := gf.derived_publish_allowed(d.expected, d.observed, d.approval, guards)
+	// A live authority denial keeps its own reason.
+	if gf.publish_allowed(guards) != .None {return r}
+	return gf_derived_cause(d, r)
+}
+
 // Publish with one fenced transaction. The commit line is sent at most once
 // and only after the last guard passes with the prepared ref still locked.
 @(private)
@@ -348,7 +394,7 @@ gf_publish :: proc(s: ^Session, f: ^Gf_Final) -> (reason: gf.Reason, sent: bool)
 	child.n = 0
 	gf_cut("prepared")
 	// The last boundary. Nothing runs between approval and the commit line.
-	if denied := gf.publish_allowed(gf_guards(s, f, false)); denied != .None {
+	if denied := gf_gate(s, f, false); denied != .None {
 		// EOF before commit aborts the preparation and releases the ref lock.
 		gf_close_stdin(child)
 		_ = gf_child_finish(child)
@@ -433,7 +479,16 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 	s.ws_a = new(rs.Workspace, s.a)
 	s.ws_b = new(rs.Workspace, s.a)
 	if s.ws_a == nil || s.ws_b == nil {return gf_fail(.Unknown)}
-	if r := gf_rebuild(s, a.id, a.revision, a.digest); r != .None {return gf_fail(.Missing_Evidence)}
+	derived, derr := new(Gf_Derived, s.a)
+	if derr != nil {return gf_fail(.Unknown)}
+	defer {
+		mem.zero_explicit(derived, size_of(Gf_Derived))
+		free(derived, s.a)
+	}
+	derived.root = a.root
+	if r := gf_rebuild(s, a.id, a.revision, a.digest, derived); r != .None {return gf_fail(r)}
+	// The receipt was read before ownership. Its binding must be the owned one.
+	if s.binding_bytes != receipt.binding {return gf_fail(.Identity)}
 	term, text, tok := rs.terminal_result(s.head)
 	if !tok || term != receipt.terminal || term.cause != .Succeeded || term.uncertain_count != 0 || term.sink != ref_of(transmute([]u8)text) {
 		return gf_fail(.Missing_Evidence)
@@ -458,6 +513,12 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 		attempt = term.decisive.attempt,
 	}
 	if r := gf.select(sink, a.req, expected, observed, true, false, false); r != .None {return gf_fail(r)}
+	if derived.active {
+		// The persisted policy of the child must be the recomputed derived one.
+		derived.expected.generation, derived.observed.generation = expected, gf_generation(term, s.summary.digest)
+		derived.expected.generation.policy = rs.derived_policy(derived.expected.lineage, derived.lineage.grant, derived.lineage.commitment)
+		if r := gf.derived_eligible(derived.expected, derived.observed, derived.approval); r != .None {return gf_fail(r)}
+	}
 	ref := string(a.req.ref[:a.req.ref_len])
 	if !gf_layout_ok(&repo, ref, true) {return gf_fail(.Workspace)}
 	if r := gf_git_lineage(a); r != .None {return gf_fail(r)}
@@ -467,7 +528,7 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 	want := gf.Record{phase = .Pending, claim = claim}
 	tip := gf_tip(&repo, ref, a.req.p, a.req.c)
 	decision := gf.observe(state.present, state.phase, tip)
-	f := Gf_Final{args = a, repo = &repo, intent = gf_encode(want), epoch = 1}
+	f := Gf_Final{args = a, repo = &repo, intent = gf_encode(want), epoch = 1, derived = derived}
 	rn, rr := read_private_file(s.host_fd, "receipt", f.receipt[:], RECEIPT_BYTES, s.device)
 	if rr != .None || rn != RECEIPT_BYTES {return gf_fail(.Missing_Evidence)}
 	rdec, rdok := decode_receipt(f.receipt[:])
@@ -475,6 +536,15 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 	f.binding = s.binding_bytes
 	// A recorded intent must be the exact request. A foreign intent is never adopted.
 	if state.present && !gf.request_matches(state.intent, claim) {return gf_fail(.Identity)}
+	// Evidence is read again before any intent or adoption is recorded.
+	#partial switch decision.action {
+	case .Start_Intent, .Send_Cas, .Settle_Done:
+		gf_cut("admit")
+		if derived.active {
+			gf_derived_observe(s, derived, a.revision, a.digest)
+			if r := gf.derived_eligible(derived.expected, derived.observed, derived.approval); r != .None {return gf_fail(gf_derived_cause(derived, r))}
+		}
+	}
 	switch decision.action {
 	case .Deny, .Report_Unknown:
 		return gf_fail(decision.reason)
@@ -518,7 +588,7 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 
 @(private)
 gf_settle :: proc(s: ^Session, f: ^Gf_Final, want: gf.Record) -> int {
-	if denied := gf.publish_allowed(gf_guards(s, f, true)); denied != .None {
+	if denied := gf_gate(s, f, true); denied != .None {
 		// Authority was lost after the update. The next owner reconciles.
 		return gf_fail(denied)
 	}

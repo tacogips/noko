@@ -2,8 +2,8 @@
 
 Usage: python mutants.py ABSOLUTE_SCRATCH_DIR ITF_LIST_FILE FIXTURE_DIR
 
-Each mutant is one literal source edit of odin/flowrun or odin/flowusage in a
-private copy of the tree. The unmutated copy must pass the native suite first.
+Each mutant is one literal source edit of odin/flowrun, odin/flowusage or
+odin/agentusage in a private copy of the tree. The unmutated copy must pass the native suite first.
 Every mutant must then build and fail it. A missing edit target, a mutant
 that passes or a build failure that is not a test failure stops the run.
 Standard library only. The real tree is never written.
@@ -23,8 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 MUTANTS = [
     ("count_on_ready", "odin/flowrun/usage.odin", "\tslot^ = snap\n\tc.count += 1\n", "\tslot^ = snap\n\tc.count += 2\n"),
     ("merge_by_step", "odin/flowusage/flowusage.odin", "= s.ticket.serial,", "= s.ticket.step,"),
-    ("missing_as_zero", "odin/flowusage/flowusage.odin", "if au.classify_field(sum, f) == .Complete {",
-     "if au.classify_field(sum, f) != .Invalid {"),
+    ("missing_as_zero", "odin/agentusage/project.odin", "if classify_field(s, f) == .Complete {",
+     "if classify_field(s, f) != .Invalid {"),
     ("publish_after_cancel", "odin/flowrun/usage.odin", "\tif job.owner != nil && job_stop_requested(job) {\n\t\treturn {}, false\n\t}\n", ""),
     ("duplicate_double_count", "odin/flowrun/usage.odin", "\t\tif slot^ != snap {\n\t\t\tc.failed = true\n\t\t}\n\t\treturn\n",
      "\t\tc.count += 1\n\t\treturn\n"),
@@ -37,7 +37,7 @@ def copy_tree(dst):
     dst.mkdir(parents=True)
     (dst / "odin").mkdir()
     for entry in (ROOT / "odin").iterdir():
-        if entry.name in ("flowrun", "flowusage"):
+        if entry.name in ("agentusage", "flowrun", "flowusage"):
             shutil.copytree(entry, dst / "odin" / entry.name, ignore=shutil.ignore_patterns(".raven"))
         else:
             os.symlink(entry, dst / "odin" / entry.name)

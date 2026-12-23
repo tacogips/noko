@@ -1,0 +1,326 @@
+#+build darwin
+package main
+
+// The local instance commands over a real private store, the real engine and
+// its journals. Run with ODIN_TEST_THREADS=1 and a private TMPDIR.
+
+import ins "../../instances"
+import "core:c"
+import "core:fmt"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+@(private = "file")
+EXEC_FIRST :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+@(private = "file")
+EXEC_SECOND :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"fail"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private = "file")
+Exec_Fixture :: struct {
+	target:     ins.Target,
+	definition: string,
+}
+
+@(private = "file")
+exec_definition :: proc(t: ^testing.T, path, data: string) {
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	posix.unlink(cpath)
+	fd := posix.open(cpath, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+	testing.expect(t, fd >= 0)
+	testing.expect_value(t, int(posix.write(fd, raw_data(data), c.size_t(len(data)))), len(data))
+	posix.close(fd)
+}
+
+@(private = "file")
+exec_fixture :: proc(t: ^testing.T) -> Exec_Fixture {
+	base := posix.getenv("TMPDIR")
+	if base == nil { testing.fail_now(t, "TMPDIR is required") }
+	resolved: [1024]u8
+	if posix.realpath(base, raw_data(resolved[:])) == nil { testing.fail_now(t, "TMPDIR is unresolved") }
+	buf: [1100]u8
+	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/execution.XXXXXX", string(cstring(raw_data(resolved[:])))))
+	if posix.mkdtemp(raw_data(buf[:])) == nil { testing.fail_now(t, "cannot create the private directory") }
+	dir := strings.clone(string(buf[:n]), context.temp_allocator)
+	f := Exec_Fixture{{fmt.tprintf("%s/store", dir), "local", .User}, fmt.tprintf("%s/plan.json", dir)}
+	root := strings.clone_to_cstring(f.target.root, context.temp_allocator)
+	testing.expect(t, posix.mkdir(root, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	exec_definition(t, f.definition, EXEC_FIRST)
+	r := ins.execute(f.target, {verb = .Create, identity = "nightly", workflow = "report", display_name = "Nightly", definition = f.definition})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	return f
+}
+
+// The exit code, the public failure name and the exact answer of one command.
+@(private = "file")
+exec_command :: proc(f: Exec_Fixture, verb: string, operands: []string, hooks := Instance_Hooks{}) -> (int, string, string) {
+	request, ok := instance_execution_parse(instance_execution_verb(verb), operands)
+	if !ok { return 2, "usage", "" }
+	b := strings.builder_make(context.temp_allocator)
+	code, failure := instance_execution(f.target, request, hooks, &b)
+	return code, failure, strings.to_string(b)
+}
+
+@(private = "file")
+exec_reload :: proc(f: Exec_Fixture, revision := "1") -> (int, string, string) {
+	return exec_command(f, "reload", {"--identity", "nightly", "--if-revision", revision, "--definition", f.definition})
+}
+
+@(private = "file")
+exec_run :: proc(f: Exec_Fixture, revision := "1", hooks := Instance_Hooks{}) -> (int, string, string) {
+	return exec_command(f, "run", {"--identity", "nightly", "--if-revision", revision, "--wait"}, hooks)
+}
+
+@(private = "file")
+exec_history :: proc(f: Exec_Fixture, limit := "100") -> (int, string, string) {
+	return exec_command(f, "executions", {"--identity", "nightly", "--limit", limit})
+}
+
+@(test)
+instance_execution_runs_the_saved_selection :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	_, failure, _ := exec_run(f)
+	testing.expect_value(t, failure, "Unselected")
+	exec_definition(t, f.definition, EXEC_SECOND)
+	_, failure, _ = exec_reload(f)
+	testing.expect_value(t, failure, "SelectionMismatch")
+	exec_definition(t, f.definition, EXEC_FIRST)
+	code, why, answer := exec_reload(f)
+	testing.expect(t, code == 0 && why == "" && strings.contains(answer, `"reloaded":true`))
+	// A changed source file does not change what runs.
+	exec_definition(t, f.definition, EXEC_SECOND)
+	code, why, answer = exec_run(f)
+	testing.expect(t, code == 0 && why == "")
+	testing.expectf(t, strings.contains(answer, `"sessionId":"1"`) && strings.contains(answer, `"status":"completed"`), "%s", answer)
+	code, why, _ = exec_reload(f)
+	testing.expect(t, code == 0 && why == "")
+	code, why, answer = exec_run(f)
+	testing.expect(t, code == 1 && why == "")
+	testing.expectf(t, strings.contains(answer, `"sessionId":"2"`) && strings.contains(answer, `"status":"failed"`), "%s", answer)
+	_, _, third := exec_run(f)
+	testing.expect(t, strings.contains(third, `"sessionId":"3"`))
+	_, _, newest := exec_history(f, "2")
+	testing.expect_value(t, newest, `[{"sessionId":"3","status":"failed","exitCode":1,"reason":null},{"sessionId":"2","status":"failed","exitCode":1,"reason":null}]` + "\n")
+	_, _, all := exec_history(f)
+	_, _, again := exec_history(f)
+	testing.expect(t, all == again && strings.contains(all, `{"sessionId":"1","status":"completed","exitCode":0,"reason":null}`))
+}
+
+@(private = "file")
+Exec_Probe :: struct {
+	f:           Exec_Fixture,
+	calls:       int,
+	active:      string,
+	second:      string,
+	reloaded:    string,
+	wrong:       string,
+	cancelled:   string,
+	cancel_code: int,
+}
+
+@(private = "file")
+exec_while_active :: proc(ctx: rawptr) {
+	p := (^Exec_Probe)(ctx)
+	p.calls += 1
+	_, _, p.active = exec_history(p.f)
+	_, p.second, _ = exec_run(p.f)
+	_, p.reloaded, _ = exec_reload(p.f)
+	_, p.wrong, _ = exec_command(p.f, "cancel", {"--identity", "nightly", "--if-revision", "1", "--session", "9"})
+	p.cancel_code, _, p.cancelled = exec_command(p.f, "cancel",
+		{"--identity", "nightly", "--if-revision", "1", "--session", "1", "--reason", "operator stop"})
+}
+
+@(test)
+instance_execution_cancels_the_active_run_only :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	_, failure, _ := exec_reload(f)
+	testing.expect_value(t, failure, "")
+	probe := Exec_Probe{f = f}
+	code, why, answer := exec_run(f, "1", {ctx = &probe, journaled = exec_while_active})
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.active, `[{"sessionId":"1","status":"running","exitCode":null,"reason":null}]` + "\n")
+	testing.expect_value(t, probe.second, "Busy")
+	testing.expect_value(t, probe.reloaded, "Busy")
+	testing.expect_value(t, probe.wrong, "NotFound")
+	testing.expect_value(t, probe.cancel_code, 0)
+	testing.expect_value(t, probe.cancelled, `{"sessionId":"1","cancellationRequested":true,"status":"cancelling"}` + "\n")
+	testing.expect(t, code == 1 && why == "")
+	testing.expectf(t, strings.contains(answer, `"status":"cancelled"`), "%s", answer)
+	_, _, rows := exec_history(f)
+	testing.expect_value(t, rows, `[{"sessionId":"1","status":"cancelled","exitCode":1,"reason":"operator stop"}]` + "\n")
+	_, why, _ = exec_command(f, "cancel", {"--identity", "nightly", "--if-revision", "1", "--session", "1"})
+	testing.expect_value(t, why, "Settled")
+	// A later session is untouched by the earlier cancellation.
+	code, why, answer = exec_run(f)
+	testing.expect(t, code == 0 && why == "" && strings.contains(answer, `"sessionId":"2"`))
+}
+
+@(test)
+instance_execution_isolates_edits_and_recreation :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	_, failure, _ := exec_reload(f)
+	testing.expect_value(t, failure, "")
+	code, _, _ := exec_run(f)
+	testing.expect_value(t, code, 0)
+	r := ins.execute(f.target, {verb = .Update, identity = "nightly", display_name = "Daily", expected = 1})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	_, failure, _ = exec_run(f, "1")
+	testing.expect_value(t, failure, "Stale")
+	_, failure, _ = exec_run(f, "2")
+	testing.expect_value(t, failure, "Unselected")
+	_, _, rows := exec_history(f)
+	testing.expect(t, strings.contains(rows, `"sessionId":"1"`))
+	r = ins.execute(f.target, {verb = .Remove, identity = "nightly", expected = 2})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	_, failure, _ = exec_history(f)
+	testing.expect_value(t, failure, "NotFound")
+	r = ins.execute(f.target, {verb = .Create, identity = "nightly", workflow = "report", display_name = "Again", definition = f.definition, expected = 3})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	_, _, rows = exec_history(f)
+	testing.expect_value(t, rows, "[]\n")
+	_, failure, _ = exec_run(f, "4")
+	testing.expect_value(t, failure, "Unselected")
+}
+
+@(test)
+instance_execution_rejects_unsupported_input :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	for operands in ([][]string{
+		{"--identity", "nightly", "--if-revision", "1", "--server", "x"},
+		{"--identity", "nightly", "--if-revision", "01"},
+		{"--identity", "nightly", "--if-revision", "1", "--wait", "--wait"},
+	}) {
+		code, _, _ := exec_command(f, "run", operands)
+		testing.expectf(t, code == 2, "%v", operands)
+	}
+	code, _, _ := exec_command(f, "executions", {"--identity", "nightly", "--limit", "101"})
+	testing.expect_value(t, code, 2)
+	code, _, _ = exec_command(f, "cancel", {"--identity", "nightly", "--if-revision", "1", "--session", "0"})
+	testing.expect_value(t, code, 2)
+	// A well formed graph that needs the agent grant is refused by admission.
+	exec_definition(t, f.definition, `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"},{"id":"a","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"},{"id":"x","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"x"}}]}`)
+	_, failure, _ := exec_reload(f)
+	testing.expect_value(t, failure, "DefinitionDenied")
+	_, _, rows := exec_history(f)
+	testing.expect_value(t, rows, "[]\n")
+}
+
+@(test)
+instance_execution_rejects_malformed_definition :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	// An agent cannot be the entry step, so compilation fails before admission.
+	exec_definition(t, f.definition, `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`)
+	_, failure, _ := exec_reload(f)
+	testing.expect_value(t, failure, "InvalidDefinition")
+	_, _, rows := exec_history(f)
+	testing.expect_value(t, rows, "[]\n")
+}
+
+@(private = "file")
+exec_missing :: proc(path: string) -> bool {
+	st: posix.stat_t
+	return posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &st) != .OK
+}
+
+@(private = "file")
+exec_every_verb :: proc(t: ^testing.T, f: Exec_Fixture, want: string, loc := #caller_location) {
+	code, why, answer := exec_reload(f)
+	testing.expect(t, code == 1 && why == want && answer == "", why, loc = loc)
+	code, why, answer = exec_run(f)
+	testing.expect(t, code == 1 && why == want && answer == "", why, loc = loc)
+	code, why, answer = exec_history(f)
+	testing.expect(t, code == 1 && why == want && answer == "", why, loc = loc)
+	code, why, answer = exec_command(f, "cancel", {"--identity", "nightly", "--if-revision", "1", "--session", "1"})
+	testing.expect(t, code == 1 && why == want && answer == "", why, loc = loc)
+}
+
+@(test)
+instance_execution_refuses_unsafe_and_foreign_targets :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	_, failure, _ := exec_reload(f)
+	testing.expect_value(t, failure, "")
+	code, _, _ := exec_run(f)
+	testing.expect_value(t, code, 0)
+	_, _, before := exec_history(f)
+
+	root := strings.clone_to_cstring(f.target.root, context.temp_allocator)
+	testing.expect(t, posix.chmod(root, transmute(posix.mode_t)u16(0o750)) == .OK)
+	exec_every_verb(t, f, "Unsafe")
+	testing.expect(t, posix.chmod(root, transmute(posix.mode_t)u16(0o700)) == .OK)
+
+	linked := f
+	linked.target.root = fmt.tprintf("%s.link", f.target.root)
+	testing.expect(t, posix.symlink(root, strings.clone_to_cstring(linked.target.root, context.temp_allocator)) == .OK)
+	exec_every_verb(t, linked, "Unsafe")
+
+	// Another profile or scope never reaches the key.
+	other_profile := f
+	other_profile.target.profile = "other"
+	exec_every_verb(t, other_profile, "NotFound")
+	other_scope := f
+	other_scope.target.scope = .Project
+	exec_every_verb(t, other_scope, "NotFound")
+
+	testing.expect(t, exec_missing(fmt.tprintf("%s/run-2", f.target.root)))
+	_, _, after := exec_history(f)
+	testing.expect_value(t, after, before)
+}
+
+// SQLite stores user_version big endian at header offset 60.
+@(private = "file")
+exec_format :: proc(t: ^testing.T, f: Exec_Fixture) -> int {
+	path := strings.clone_to_cstring(fmt.tprintf("%s/instances.img", f.target.root), context.temp_allocator)
+	fd := posix.open(path, {})
+	testing.expect(t, fd >= 0)
+	defer posix.close(fd)
+	header: [64]u8
+	testing.expect_value(t, int(posix.read(fd, raw_data(header[:]), len(header))), len(header))
+	return int(header[63])
+}
+
+@(test)
+instance_execution_upgrades_only_on_write_and_keeps_crud :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	r := ins.execute(f.target, {verb = .Create, identity = "weekly", workflow = "report", display_name = "Weekly", definition = f.definition})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	testing.expect_value(t, exec_format(t, f), 2)
+
+	// Reads and refusals keep the older format.
+	_, _, rows := exec_history(f)
+	testing.expect_value(t, rows, "[]\n")
+	_, failure, _ := exec_run(f)
+	testing.expect_value(t, failure, "Unselected")
+	exec_definition(t, f.definition, EXEC_SECOND)
+	_, failure, _ = exec_reload(f)
+	testing.expect_value(t, failure, "SelectionMismatch")
+	testing.expect_value(t, exec_format(t, f), 2)
+
+	exec_definition(t, f.definition, EXEC_FIRST)
+	_, failure, _ = exec_reload(f)
+	testing.expect_value(t, failure, "")
+	testing.expect_value(t, exec_format(t, f), 3)
+	code, _, _ := exec_run(f)
+	testing.expect_value(t, code, 0)
+	_, _, before := exec_history(f)
+
+	// The other key stays unselected while ordinary CRUD runs on version 3.
+	_, failure, _ = exec_command(f, "run", {"--identity", "weekly", "--if-revision", "1"})
+	testing.expect_value(t, failure, "Unselected")
+	r = ins.execute(f.target, {verb = .Update, identity = "weekly", display_name = "Renamed", expected = 1})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	r = ins.execute(f.target, {verb = .List})
+	testing.expect(t, r.error == .None && len(r.items) == 2)
+	ins.result_release(&r)
+	r = ins.execute(f.target, {verb = .Remove, identity = "weekly", expected = 2})
+	testing.expect_value(t, r.error, ins.Error.None)
+	ins.result_release(&r)
+	testing.expect_value(t, exec_format(t, f), 3)
+	_, _, after := exec_history(f)
+	testing.expect_value(t, after, before)
+}

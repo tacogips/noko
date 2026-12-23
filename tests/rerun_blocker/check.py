@@ -139,7 +139,7 @@ def processes():
     for mode, flags in MODES.items():
         out = private_dir(f"cli-{mode}-")
         cli, fixture = out / "noko", out / "fixture"
-        built, _ = run(f"cli-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator",
+        built, _ = run(f"cli-build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator",
                                              *flags, f"-out:{cli}"])
         exported, _ = run(f"fixture-build-{mode}", ["odin", "build", "odin/runhost", "-build-mode:test", "-vet", *flags,
                                                     *TEST, "-define:ODIN_TEST_NAMES=runhost.native_blocked_agent_wave_fixture",

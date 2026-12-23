@@ -14,6 +14,7 @@ Replay_Image_Ctx :: struct {
 	data: []u8,
 	plan: ^fr.Plan,
 	header: rs.Header,
+	contract: Contract,
 	final_revision: u64,
 	next_rev: u64,
 	reader: Result_Reader,
@@ -29,7 +30,7 @@ replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, sta
 	if c.next_rev > c.final_revision {return {}, nil, .End}
 	offset := HEADER_BYTES + int(c.next_rev-2)*FRAME_BYTES
 	if offset+FRAME_BYTES > len(c.data) {c.reason = .Corrupt; return {}, nil, .Failed}
-	rec, decoded := read_record_body(c.data[offset+14:offset+1056])
+	rec, decoded := read_record_body(c.data[offset+14:offset+1056], c.contract)
 	if !decoded {c.reason = .Corrupt; return {}, nil, .Failed}
 	c.next_rev += 1
 	if rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
@@ -59,13 +60,16 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
  // The in-memory reader has no window fold. Use the streaming window entry.
  if info.mode == .Window {return nil, {}, .Unsupported}
  stream := Replay_Image_Ctx{
-	data = data, plan = plan, header = header, final_revision = info.revision,
+	data = data, plan = plan, header = header, contract = info.contract, final_revision = info.revision,
 	next_rev = 2, reader = read_result, rctx = ctx,
  }
  defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
  candidate: ^rs.Workspace
  replay_ok: bool
- if seed == nil {
+ if info.contract == .V2 {
+  if seed != nil {return nil, {}, .Invalid}
+  candidate, replay_ok = rs.rebuild_v2(a, b, plan, header, expected.identity, info.revision, replay_image_read, &stream)
+ } else if seed == nil {
   candidate, replay_ok = rs.rebuild(a, b, plan, header, expected.identity, info.revision, replay_image_read, &stream)
  } else {
   candidate, replay_ok = rs.rebuild_derived(a, b, plan, header, seed^, expected.identity, info.revision, replay_image_read, &stream)

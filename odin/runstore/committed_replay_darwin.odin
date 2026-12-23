@@ -46,13 +46,13 @@ committed_replay_core :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, ch
  copy(raw[:16], name[:])
  path := cstring(&raw[0])
  entry: posix.stat_t
- if posix.fstatat(posix.FD(root), path, &entry, {.SYMLINK_NOFOLLOW}) != .OK {
+ if sys_lstatat(posix.FD(root), path, &entry) != .OK {
   if io_errno()^ == 2 {status.reason = .Missing} else {status.reason = .IO}
   return
  }
  before_name, found_name := stat_metadata(entry)
  if !found_name || !private_metadata(before_name, .Directory, meta.device, uid, true) {status.reason = .Policy; return}
- dir := posix.openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ dir := sys_openat(posix.FD(root), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if dir < 0 {status.reason = checked_open_error(io_errno()^, true); return}
  defer posix.close(dir)
  opened, opened_ok := fd_metadata(i32(dir))

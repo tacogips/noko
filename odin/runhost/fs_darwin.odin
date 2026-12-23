@@ -72,7 +72,7 @@ named_meta :: proc(dir: i32, name: cstring) -> (device: u64, inode: u64, links: 
 	}
 	for attempt in 0 ..= 16 {
 		s: posix.stat_t
-		if posix.fstatat(posix.FD(dir), name, &s, {.SYMLINK_NOFOLLOW}) == .OK {
+		if sys_lstatat(posix.FD(dir), name, &s) == .OK {
 			d, i, l, z, u, m, mok := meta_of(s)
 			return d, i, l, z, u, m, mok, true
 		}
@@ -85,6 +85,31 @@ named_meta :: proc(dir: i32, name: cstring) -> (device: u64, inode: u64, links: 
 		}
 	}
 	return 0, 0, 0, 0, 0, 0, false, false
+}
+
+// One no-follow lookup decides a reservation name. Only ENOENT means absent.
+// Any entry, even a dangling link, means occupied. A hard error is never
+// retried into absence.
+@(private)
+observe_name :: proc(dir: i32, name: string) -> Name_State {
+	nbuf, ok := name_buffer(name)
+	if !ok || dir < 0 {
+		return .Unknown
+	}
+	for _ in 0 ..= 16 {
+		s: posix.stat_t
+		if sys_lstatat(posix.FD(dir), cname_of(&nbuf), &s) == .OK {
+			return .Occupied
+		}
+		err := rh_errno()^
+		if err == ENOENT {
+			return .Absent
+		}
+		if err != EINTR {
+			return .Unknown
+		}
+	}
+	return .Unknown
 }
 
 @(private)
@@ -253,7 +278,7 @@ marker_name_ok :: proc(parent: i32, name: string, device: u64) -> bool {
 	if !ok || parent < 0 {
 		return false
 	}
-	fd := i32(posix.openat(posix.FD(parent), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd := i32(sys_openat(posix.FD(parent), cname_of(&nbuf), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		return false
 	}
@@ -343,7 +368,7 @@ walk_root :: proc(root: string) -> (fd: i32, device: u64, inode: u64, reason: st
 			return -1, 0, 0, .Policy
 		}
 		copy(buf[:], comp)
-		next := posix.openat(posix.FD(cur), cstring(&buf[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+		next := sys_openat(posix.FD(cur), cstring(&buf[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 		if next < 0 {
 			err := rh_errno()^
 			if err == ENOENT {
@@ -393,7 +418,7 @@ open_named_dir :: proc(root_fd: i32, name: string) -> (fd: i32, reason: st.Reaso
 	if !rok || rdev == 0 {
 		return -1, .Policy
 	}
-	fd = i32(posix.openat(posix.FD(root_fd), cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd = i32(sys_openat(posix.FD(root_fd), cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		err := rh_errno()^
 		if err == ENOENT {
@@ -425,10 +450,14 @@ make_host_dir :: proc(root_fd: i32, name: string) -> (fd: i32, reason: st.Reason
 		}
 		return -1, .IO
 	}
-	if posix.fsync(posix.FD(root_fd)) != .OK {
+	synced := posix.fsync(posix.FD(root_fd)) == .OK
+	when RUNHOST_DRIVER {
+		if st.probe_fault("host_sync") {synced = false}
+	}
+	if !synced {
 		return -1, .IO
 	}
-	fd = i32(posix.openat(posix.FD(root_fd), cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd = i32(sys_openat(posix.FD(root_fd), cname, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		return -1, .IO
 	}
@@ -456,7 +485,7 @@ entry_exists :: proc(dir: i32, name: string) -> (exists: bool, uncertain: bool) 
 	// so re-probe errno through fstatat directly is unnecessary here since
 	// callers treat uncertain=true conservatively only on Policy reasons.
 	s: posix.stat_t
-	if posix.fstatat(posix.FD(dir), cname, &s, {.SYMLINK_NOFOLLOW}) == .OK {
+	if sys_lstatat(posix.FD(dir), cname, &s) == .OK {
 		return true, false
 	}
 	if rh_errno()^ == ENOENT {
@@ -489,6 +518,7 @@ write_all_fd :: proc(fd: i32, data: []u8) -> bool {
 
 @(private)
 read_exact_fd :: proc(fd: i32, dst: []u8) -> (int, bool) {
+	when RUNHOST_DRIVER {st.probe_note("read", fd, nil)}
 	done := 0
 	interrupted := 0
 	for done < len(dst) {
@@ -521,7 +551,7 @@ write_immutable :: proc(dir: i32, name: string, data: []u8, device: u64) -> st.R
 	if !ok || dir < 0 {
 		return .Invalid
 	}
-	fd := i32(posix.openat(posix.FD(dir), cname, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
+	fd := i32(sys_openat(posix.FD(dir), cname, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 	if fd < 0 {
 		if rh_errno()^ == EEXIST {
 			return .Stale
@@ -538,8 +568,14 @@ write_immutable :: proc(dir: i32, name: string, data: []u8, device: u64) -> st.R
 	if !write_all_fd(fd, data) {
 		return .IO
 	}
+	when RUNHOST_DRIVER {
+		cut_file(true, name)
+	}
 	if r := sync_file_and_dir(fd, dir); r != .None {
 		return r
+	}
+	when RUNHOST_DRIVER {
+		cut_file(false, name)
 	}
 	// Revalidate after I/O: both snapshots must succeed (a discarded
 	// fd_meta error once hid drift), agree on the inode, stay private
@@ -571,7 +607,7 @@ read_private_file :: proc(
 	if !ok || dir < 0 {
 		return 0, .Invalid
 	}
-	fd := i32(posix.openat(posix.FD(dir), cname, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	fd := i32(sys_openat(posix.FD(dir), cname, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		err := rh_errno()^
 		if err == ENOENT {

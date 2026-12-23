@@ -109,6 +109,109 @@ control_parse_accepts_only_the_exact_forms :: proc(t: ^testing.T) {
 	}
 }
 
+// Authored apart from the production constants so a changed line is detected.
+CONTROL_EXPECTED_USAGE :: "usage: noko workflow serve --control ID --store ROOT --once --allow cancel|resume|continue --if-revision R [--question-id Q] [GRANT]\n"
+CONTROL_EXPECTED_HELP :: `usage: noko workflow serve --control ID --store ROOT --once --allow cancel --if-revision R
+       noko workflow serve --control ID --store ROOT --once --allow resume --if-revision R [GRANT]
+       noko workflow serve --control ID --store ROOT --once --allow continue --if-revision R --question-id Q GRANT
+Serve exactly one confirmed workflow mutation on 127.0.0.1 over GraphQL. ID is
+the run id (a positive decimal), ROOT an absolute private store, R the checked
+revision and Q the 224 hex character question id of a parked run. GRANT is the
+complete launch grant of "noko workflow resume" and is separate consent. stdin
+carries exactly 64 lowercase hex characters and one LF, then EOF; the request
+sends it as "Authorization: Bearer <secret>". On success stdout receives one
+line, http://127.0.0.1:PORT/graphql. Exactly one request is served, the server
+stops after 60 seconds (hard alarm at 61), and the response is at most 64 KiB.
+Mutation: workflowCancel(ifRevision: "R")
+          workflowResume(ifRevision: "R")
+          workflowContinue(ifRevision: "R", questionId: "Q", answer: true)
+Only the named mutation is mounted. The answer is true or false and both
+continue. The result is one String, the confirmed revision in decimal. A
+refused, stale, busy, unconfirmed or expired operation answers with a fixed
+error and no data. After a lost reply, inspect with "noko session status".
+
+Session mutations on a run bound to the workflow ID W:
+  --allow stopSession --if-revision R --workflow-id W
+  --allow resumeSession --if-revision R --workflow-id W [GRANT]
+  --allow continueSession --if-revision R --workflow-id W [GRANT]
+  --allow continueSession --if-revision R --workflow-id W --question-id Q GRANT
+Mutation: stopSession(input: {workflowId: "W", sessionId: "ID"})
+          resumeSession(input: {workflowId: "W", sessionId: "ID"})
+            { result { accepted status diagnostics } sessionId status
+              lineage { sessionId parentSessionId rootSessionId entryMode sourceStepId } }
+          continueSession(input: {workflowId: "W", sessionId: "ID", input: {}})
+            { accepted status diagnostics }
+With Q the input is {answer: true} or {answer: false}. Reasons, manager
+sessions, acknowledgements and other input are refused before any read.
+`
+
+@(test)
+control_help_and_usage_are_pinned :: proc(t: ^testing.T) {
+	testing.expect_value(t, CONTROL_SERVE_HELP, CONTROL_EXPECTED_HELP)
+	testing.expect_value(t, CONTROL_SERVE_USAGE, CONTROL_EXPECTED_USAGE)
+}
+
+@(private = "file")
+control_session_tail :: proc(verb: string, extra: []string, revision := "12", workflow := "demo") -> []string {
+	head := []string{"--control", "7", "--store", CONTROL_ROOT, "--once", "--allow", verb, "--if-revision", revision, "--workflow-id", workflow}
+	tail := make([dynamic]string, context.temp_allocator)
+	append(&tail, ..head)
+	append(&tail, ..extra)
+	return tail[:]
+}
+
+@(test)
+control_parse_covers_session_mutation_tails :: proc(t: ^testing.T) {
+	grant_array := CONTROL_GRANT
+	grant := grant_array[:]
+	answer := make([dynamic]string, context.temp_allocator)
+	append(&answer, "--question-id", CONTROL_Q)
+	append(&answer, ..grant)
+	good := [][]string {
+		control_session_tail("stopSession", nil),
+		control_session_tail("resumeSession", nil),
+		control_session_tail("resumeSession", grant),
+		control_session_tail("continueSession", nil),
+		control_session_tail("continueSession", grant),
+		control_session_tail("continueSession", answer[:]),
+	}
+	for tail in good {
+		opts, help, ok := control_serve_parse(tail)
+		testing.expect(t, ok && !help && opts.session, strings.join(tail, " ", context.temp_allocator))
+		testing.expect_value(t, opts.workflow_id, "demo")
+	}
+	bad := [][]string {
+		// grants
+		control_session_tail("stopSession", grant),
+		control_session_tail("continueSession", {"--question-id", CONTROL_Q}),
+		control_session_tail("resumeSession", {"--once"}),
+		control_session_tail("resumeSession", {"--runtime"}),
+		control_session_tail("resumeSession", {"--answer"}),
+		control_session_tail("resumeSession", {"--workflow-id"}),
+		// question
+		control_session_tail("stopSession", answer[:]),
+		control_session_tail("resumeSession", answer[:]),
+		control_session_tail("continueSession", {"--question-id", "", "--authorize-launch"}),
+		control_session_tail("continueSession", {"--question-id", "abc", "--authorize-launch"}),
+		control_session_tail("continueSession", {"--question-id"}),
+		// revision
+		control_session_tail("stopSession", nil, "0"),
+		control_session_tail("resumeSession", nil, "4097"),
+		control_session_tail("continueSession", nil, "03"),
+		// workflow
+		control_session_tail("stopSession", nil, "12", "bad name"),
+		control_session_tail("resumeSession", {"--workflow-id", "demo"}),
+		control_session_tail("cancel", nil),
+		control_session_tail("resume", nil),
+		control_session_tail("continue", nil),
+		{"--control", "7", "--store", CONTROL_ROOT, "--once", "--allow", "stopSession", "--if-revision", "12"},
+	}
+	for tail in bad {
+		_, _, accepted := control_serve_parse(tail)
+		testing.expect(t, !accepted, strings.join(tail, " ", context.temp_allocator))
+	}
+}
+
 @(test)
 control_resume_success_fills_the_reserved_slot :: proc(t: ^testing.T) {
 	fake := Fake_Run{outcome = .Confirmed, revision = 12, admit = true}

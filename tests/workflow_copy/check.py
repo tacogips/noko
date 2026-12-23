@@ -1,0 +1,296 @@
+"""Real `noko workflow checkout|create` processes over private synthetic catalogs.
+
+usage: check.py NOKO [NOKO ...]
+
+Each binary runs the same cases in its own directory under TMPDIR. The catalog
+is initialized and filled through `workflow catalog`. Every copy is compared
+with an independent `catalog export` in a new process.
+"""
+from contextlib import ExitStack
+import json
+import os
+from pathlib import Path
+import shutil
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'odin' / 'catalog'))
+from fixture_fds import fixture_fds, fd_env  # noqa: E402
+
+
+def definition(identifier, text):
+    # Noncanonical spacing, and nested values equal to the root identifier.
+    return (f'{{ "format" : "noko-local-v1",\n  "id":  "{identifier}" ,"entryStepId":"one",\n'
+            f' "nodes":[{{"id":"one","kind":"literal","text":"{text}"}}],'
+            f'"steps":[{{"id":"one","nodeId":"one"}}],"transitions":[] }}\n').encode()
+
+
+def renamed(source, old, new):
+    token = f'"id":  "{old}" ,'.encode()
+    assert source.count(token) == 1
+    return source.replace(token, f'"id":  "{new}" ,'.encode())
+
+
+class Fixture:
+    def __init__(self, binary, job, descriptors):
+        self.binary, self.job = binary, job
+        for name in ('config', 'store', 'project', 'work', 'home'):
+            (job / name).mkdir(mode=0o700)
+        self.work, self.store, self.project = job / 'work', job / 'store', job / 'project'
+        self.fds = descriptors.enter_context(fixture_fds(job))
+        self.env = {key: os.environ[key] for key in ('PATH', 'TMPDIR') if key in os.environ}
+        self.env.update(HOME=str(job / 'home'), XDG_CONFIG_HOME=str(job / 'home' / '.config'))
+        fd_env(self.env, self.fds)
+        self.key = 0
+
+    def process(self, *args, env=None, **kw):
+        kw.setdefault('capture_output', True)
+        return subprocess.run([self.binary, *args], cwd=self.work, env=self.env if env is None else env,
+                              pass_fds=self.fds, timeout=60, **kw)
+
+    def catalog(self, *args):
+        result = self.process('workflow', 'catalog', *args)
+        assert result.returncode == 0, (args, result.returncode, result.stdout, result.stderr)
+        return result.stdout
+
+    def change(self, verb, *args):
+        self.key += 1
+        out = self.catalog(verb, *args, '--request', f'{self.key:032x}', '--reason', 'fixture')
+        return json.loads(out)['snapshots'][0]
+
+    def source(self, name, data):
+        path = self.project / name
+        path.write_bytes(data)
+        os.chmod(path, 0o600)
+        return name
+
+    def copy(self, verb, *args, **kw):
+        return self.process('workflow', verb, *args, **kw)
+
+    def remnants(self):
+        return [p for p in self.job.rglob('.noko-copy-*')]
+
+    def published(self, verb, args, destination, expected):
+        result = self.copy(verb, *args)
+        assert result.returncode == 0, (verb, args, result.returncode, result.stdout, result.stderr)
+        assert result.stdout == f'{destination}\n'.encode() and result.stderr == b'', (result.stdout, result.stderr)
+        assert sorted(p.name for p in destination.iterdir()) == ['workflow.json']
+        assert stat.S_IMODE(destination.stat().st_mode) == 0o700
+        assert stat.S_IMODE((destination / 'workflow.json').stat().st_mode) == 0o600
+        assert (destination / 'workflow.json').read_bytes() == expected, (verb, args)
+        assert self.remnants() == []
+
+    def refused(self, verb, args, message, code=1, env=None):
+        before = tree(self.work)
+        result = self.copy(verb, *args, env=env)
+        assert result.returncode == code, (verb, args, result.returncode, result.stdout, result.stderr)
+        assert result.stdout == b'', (args, result.stdout)
+        assert message.encode() in result.stderr, (args, message, result.stderr)
+        assert tree(self.work) == before, (verb, args)
+
+
+def tree(path):
+    out = []
+    for p in sorted(path.rglob('*')):
+        kind = stat.S_IFMT(p.lstat().st_mode)
+        out.append((str(p.relative_to(path)), kind, p.read_bytes() if stat.S_ISREG(p.lstat().st_mode) else None))
+    return out
+
+
+def usage(f):
+    empty = {key: value for key, value in f.env.items() if not key.startswith('NOKO_')}
+    cases = [
+        ([], 'missing workflow'),
+        (['a', 'b'], 'invalid workflow copy arguments'),
+        (['a', '-x'], 'invalid workflow copy arguments'),
+        (['a', '--'], 'invalid workflow copy arguments'),
+        (['a', '--force=yes'], 'invalid workflow copy arguments'),
+        (['a', '--source'], 'option requires a value'),
+        (['a', '--source', '--force'], 'option value looks like an option'),
+        (['a', '--scope', 'both'], 'invalid scope'),
+        (['a', '--output', 'json'], 'unsupported option --output'),
+    ]
+    for flag in ('workflow-definition-dir', 'session-store', 'mutable', 'exclude-mutable'):
+        cases.append((['a', f'--{flag}'], f'--{flag} has been removed'))
+        cases.append((['a', f'--{flag}=value'], f'--{flag} has been removed'))
+    for verb in ('checkout', 'create'):
+        for args, message in cases:
+            f.refused(verb, args, message, code=2, env=empty)
+        f.refused(verb, ['a'], 'catalog configuration is unavailable', env=empty)
+        for name in ('', '.', '..', 'a/b'):
+            f.refused(verb, [name], 'invalid workflow name', env=empty)
+
+
+def lifecycle(f):
+    one = definition('one', 'first')
+    two = definition('one', 'second, a longer text')
+    other = definition('longer.identifier_2-x', 'other')
+    f.catalog('init')
+    s1 = f.change('import', 'one', f.source('one.json', one))
+    f.change('import', 'longer.identifier_2-x', f.source('other.json', other))
+    (f.project / 'one.json').unlink()
+    (f.project / 'other.json').unlink()
+    assert f.catalog('export', 'one') == one
+    history = f.catalog('versions', 'one')
+    work = f.work
+
+    f.published('checkout', ['copy', '--source', 'one', '--destination', 'checked-out'], work / 'checked-out', one)
+    f.published('create', ['newname', '--source', 'one', '--destination', 'created'], work / 'created',
+                renamed(one, 'one', 'newname'))
+    f.published('create', ['one'], work / 'one', one)
+    f.published('checkout', ['alias-a', '--from', 'one', '--dest', 'a1', '--yes'], work / 'a1', one)
+    f.published('checkout', ['alias-b', '--source', 'absent', '--source=one', '--to', 'unused', '--destination', 'a2'],
+                work / 'a2', one)
+    assert not (work / 'unused').exists()
+    f.published('create', ['a3', '--from=one', f'--to={work}/a3', '--scope=project'], work / 'a3',
+                renamed(one, 'one', 'a3'))
+    f.published('checkout', ['one', '--destination', 'deep/er/out', '--scope', 'auto'], work / 'deep' / 'er' / 'out', one)
+    f.published('checkout', ['longer.identifier_2-x'], work / 'longer.identifier_2-x', other)
+    for name in ('z', 'n' * 128):
+        f.published('create', [name, '--source', 'longer.identifier_2-x'], work / name,
+                    renamed(other, 'longer.identifier_2-x', name))
+    for flag in ('--overwrite', '--force', '-f'):
+        f.published('checkout', ['one', flag], work / 'one', one)
+    # The last repeated scope and destination win.
+    f.published('checkout', ['one', '--scope', 'user', '--scope', 'auto', '--destination', 'first-destination',
+                             '--destination', 'last-destination'], work / 'last-destination', one)
+    assert not (work / 'first-destination').exists()
+    f.refused('checkout', ['one', '--scope', 'auto', '--scope', 'user', '-f'], "unsupported scope 'user'")
+    assert f.catalog('versions', 'one') == history
+
+    # No copy is registered until a separate explicit import.
+    missing = f.process('workflow', 'catalog', 'show', 'newname')
+    assert missing.returncode == 1, missing
+    f.change('import', 'newname', f.source('newname.json', (work / 'created' / 'workflow.json').read_bytes()))
+    assert f.catalog('inspect', 'newname')
+
+    for verb in ('checkout', 'create'):
+        f.refused(verb, ['one'], 'destination already exists; use --overwrite')
+        f.refused(verb, ['one', '--yes'], 'destination already exists; use --overwrite')
+    f.refused('checkout', ['nope'], "unknown workflow 'nope'")
+    f.refused('checkout', ['x', '--source', ''], "unknown workflow ''")
+    f.refused('create', ['bad name', '--source', 'one'], 'invalid workflow name')
+    f.refused('checkout', ['one', '--scope', 'user', '-f'], "unsupported scope 'user'")
+    for bad in ('', '..', 'a//b', 'a/', './a', 'a/../b'):
+        f.refused('checkout', ['one', '--destination', bad], 'invalid destination')
+    unbound = {key: value for key, value in f.env.items() if key != 'NOKO_CATALOG_PROJECT_FD'}
+    f.refused('checkout', ['one', '--scope', 'project', '-f'], 'requires a catalog project binding', env=unbound)
+
+    # Force replaces only a complete export of a verified revision.
+    s2 = f.change('update', 'one', f.source('two.json', two), '--expected', s1)
+    f.refused('checkout', ['copy', '--source', 'one', '--destination', 'checked-out'], 'destination already exists')
+    f.published('checkout', ['one', '--destination', 'checked-out', '--overwrite'], work / 'checked-out', two)
+    s3 = f.change('restore', 'one', s1, '--expected', s2)
+    f.published('checkout', ['one', '--destination', 'checked-out', '-f'], work / 'checked-out', one)
+    f.published('create', ['newname', '--source', 'one', '--destination', 'created', '-f'], work / 'created',
+                renamed(one, 'one', 'newname'))
+    f.refused('create', ['another', '--source', 'one', '--destination', 'checked-out', '-f'],
+              'destination is not an owned workflow bundle')
+    stale = work / 'checked-out' / 'stale'
+    stale.write_bytes(b'unrelated')
+    f.refused('checkout', ['one', '--destination', 'checked-out', '--force'], 'destination is not an owned workflow bundle')
+    assert stale.read_bytes() == b'unrelated'
+    stale.unlink()
+    (work / 'checked-out' / 'workflow.json').write_bytes(one + b' ')
+    f.refused('checkout', ['one', '--destination', 'checked-out', '--force'], 'destination is not an owned workflow bundle')
+
+    # Links, unsafe modes and catalog storage.
+    (work / 'link').symlink_to(work / 'a1')
+    f.refused('checkout', ['one', '--destination', 'link', '-f'], 'destination is not an owned workflow bundle')
+    f.refused('checkout', ['one', '--destination', 'link/out'], 'invalid destination')
+    (work / 'shared').mkdir(mode=0o755)
+    os.chmod(work / 'shared', 0o755)
+    f.refused('checkout', ['one', '--destination', 'shared/out'], 'invalid destination')
+    for inside in (f.store / 'out', f.job / 'config' / 'out'):
+        f.refused('checkout', ['one', '--destination', str(inside)], 'invalid destination')
+        assert not inside.exists()
+    # The catalog directories themselves are never a destination, even with force.
+    for directory in (f.store, f.job / 'config'):
+        before = sorted(p.name for p in directory.iterdir())
+        f.refused('checkout', ['one', '--destination', str(directory), '-f'], 'invalid destination')
+        assert sorted(p.name for p in directory.iterdir()) == before
+    assert f.catalog('export', 'one') == one
+
+    # A closed stdout is a reported failure after a confirmed publication.
+    read_end, write_end = os.pipe()
+    os.close(read_end)
+    try:
+        result = f.copy('checkout', 'one', '--destination', 'silent', capture_output=False,
+                        stdout=write_end, stderr=subprocess.PIPE)
+    finally:
+        os.close(write_end)
+    assert result.returncode == 1 and b'reporting failed' in result.stderr, result
+    assert (work / 'silent' / 'workflow.json').read_bytes() == one
+
+    # Competing creators leave one complete tree.
+    racers = [subprocess.Popen([f.binary, 'workflow', 'checkout', 'one', '--destination', 'raced'], cwd=work,
+                               env=f.env, pass_fds=f.fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+              for _ in range(4)]
+    codes = []
+    for racer in racers:
+        racer.communicate(timeout=60)
+        codes.append(racer.returncode)
+    assert codes.count(0) == 1 and set(codes) <= {0, 1}, codes
+    assert (work / 'raced' / 'workflow.json').read_bytes() == one and f.remnants() == []
+
+    f.change('delete', 'one', '--expected', s3)
+    for verb in ('checkout', 'create'):
+        f.refused(verb, ['one', '-f'], "unknown workflow 'one'")
+    assert (work / 'one' / 'workflow.json').read_bytes() == one
+
+    # Existing routes still answer.
+    assert f.process('--help').returncode == 0
+    assert f.process('workflow', 'catalog', '--help').returncode == 0
+
+
+def gaps(f):
+    """States without durable support are refused at registration. Not ports."""
+    f.catalog('init')
+    count = 0
+    legacy = definition('one', 'x').replace(b'"id":  "one" ,', b'"workflowId": "one" ,')
+    payload = definition('one', 'x').replace(b'"kind":"literal","text":"x"', b'"nodeFile":"nodes/one.json"')
+    for name, data in (('legacy.json', legacy), ('payload.json', payload)):
+        result = f.process('workflow', 'catalog', 'import', 'one', f.source(name, data),
+                           '--request', f'{count + 1:032x}', '--reason', 'gap')
+        assert result.returncode == 1, (name, result)
+        f.refused('create', ['copy', '--source', 'one'], "unknown workflow 'one'")
+        count += 1
+    print(f'explicit gap refusals={count}')
+
+
+def corrupt(f):
+    f.catalog('init')
+    f.change('import', 'one', f.source('one.json', definition('one', 'first')))
+    databases = [p for p in f.store.iterdir() if p.is_file() and p.read_bytes()[:16] == b'SQLite format 3\x00']
+    assert len(databases) == 1, databases
+    db = sqlite3.connect(databases[0])
+    try:
+        with db:
+            changed = db.execute("UPDATE content SET bytes=CAST(replace(bytes,'first','FIRST') AS BLOB) WHERE id='one'")
+            assert changed.rowcount == 1
+    finally:
+        db.close()
+    f.refused('checkout', ['one'], 'Damaged_Snapshot')
+    assert not (f.work / 'one').exists()
+
+
+def main():
+    assert len(sys.argv) > 1, 'no executables'
+    for binary in sys.argv[1:]:
+        binary = str(Path(binary).resolve(strict=True))
+        base = Path(tempfile.mkdtemp(prefix='wfc-cli-', dir=os.environ['TMPDIR'])).resolve()
+        try:
+            with ExitStack() as descriptors:
+                for group in (usage, lifecycle, gaps, corrupt):
+                    job = base / group.__name__
+                    job.mkdir(mode=0o700)
+                    group(Fixture(binary, job, descriptors))
+                    print(f'ok: {group.__name__} {binary}', flush=True)
+        finally:
+            shutil.rmtree(base)
+
+
+main()

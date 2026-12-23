@@ -18,7 +18,7 @@ acquire_existing :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64) 
 acquire_owner_lock :: proc(out: ^Owner, trusted_root_fd: i32, device, inode: u64, create: bool) -> (token: u64, status: Status) {
  status.phase = .Acquire
  if out == nil || out^ != (Owner{}) || trusted_root_fd < 0 || inode == 0 {status.reason = .Invalid; return}
- root := posix.openat(posix.FD(trusted_root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+ root := sys_openat(posix.FD(trusted_root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
  if root < 0 {status.reason = .IO; return}
  keep_root := false
  defer if !keep_root {posix.close(root)}

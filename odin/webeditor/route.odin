@@ -1,0 +1,71 @@
+package webeditor
+
+Op :: enum u8 {
+	None,
+	Definition,
+	Editable_Copy,
+	Node_Settings,
+	Launch_Start,
+	Launch_Status,
+	Run_Evidence,
+	Step_Evidence,
+}
+
+Route :: struct {
+	op:   Op,
+	a, b: Small, // path identifiers
+}
+
+op_is_post :: proc(op: Op) -> bool {
+	#partial switch op {
+	case .Definition, .Editable_Copy, .Node_Settings, .Launch_Start: return true
+	}
+	return false
+}
+
+@(private)
+strip :: proc(s, prefix: string) -> (rest: string, ok: bool) {
+	if len(s) < len(prefix) || s[:len(prefix)] != prefix {return "", false}
+	return s[len(prefix):], true
+}
+
+// The raw request target must match exactly, so queries, encoded aliases,
+// extra segments and other verbs never match.
+match :: proc(method, target: string) -> (route: Route) {
+	rest, ok := strip(target, "/api/v1/")
+	if !ok {return}
+	if method == "POST" {
+		switch rest {
+		case "workflow-editor/definition": route.op = .Definition
+		case "workflow-editor/node-settings": route.op = .Node_Settings
+		case "workflow-editor/launches": route.op = .Launch_Start
+		case:
+			tail := strip(rest, "workflows/sources/") or_else ""
+			SUFFIX :: "/editable-copy"
+			if len(tail) > len(SUFFIX) && tail[len(tail) - len(SUFFIX):] == SUFFIX {
+				id := tail[:len(tail) - len(SUFFIX)]
+				if public_id(id) {route.op, route.a = .Editable_Copy, small(id)}
+			}
+		}
+		return
+	}
+	if method != "GET" {return}
+	if id, found := strip(rest, "workflow-editor/launches/"); found {
+		if public_id(id) {route.op, route.a = .Launch_Status, small(id)}
+		return
+	}
+	tail, found := strip(rest, "workflow-editor/runs/")
+	if !found {return}
+	cut := 0
+	for cut < len(tail) && tail[cut] != '/' {cut += 1}
+	if !public_id(tail[:cut]) {return}
+	if cut == len(tail) {
+		route.op, route.a = .Run_Evidence, small(tail)
+		return
+	}
+	step, is_step := strip(tail[cut:], "/steps/")
+	if is_step && public_id(step) {
+		route.op, route.a, route.b = .Step_Evidence, small(tail[:cut]), small(step)
+	}
+	return
+}

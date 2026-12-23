@@ -3,6 +3,7 @@
 package workboard
 
 import "core:mem"
+import ta "../taskattempt"
 
 // Distinct counters: a Comment_ID or Link_ID never converts to a Task_ID
 // without an explicit cast. Zero is never a valid identifier.
@@ -15,6 +16,7 @@ mem_allocator :: mem.Allocator
 MAX_ROWS :: 4096
 MAX_TEXT :: 4096
 MAX_LOCATIONS :: 20
+MAX_DEPS :: 4096
 MAX_IMAGE :: 64 * 1024 * 1024
 MAX_TOPIC_SLUG :: 64
 TOPIC_PREFIX :: "topic:"
@@ -103,6 +105,13 @@ Reason :: enum u8 {
 	Bad_Predecessor,
 	Clock_Regressed,
 	Conflict,
+	// Dependency reasons. Appended so every earlier value keeps its ordinal.
+	Unsatisfied_Dependency,
+	Self_Dependency,
+	Duplicate_Dependency,
+	Dependency_Cycle,
+	Not_Linked,
+	Not_Dependent,
 }
 
 Location :: struct {
@@ -137,6 +146,13 @@ Link :: struct {
 	to:   Task_ID,
 }
 
+// A directed prerequisite: `task` needs `required` to be Done before it may
+// be assigned, started or closed. It is independent of Link and Location.
+Dependency :: struct {
+	task:     Task_ID,
+	required: Task_ID,
+}
+
 // A complete image. Tables are strictly ascending by identifier. The next_*
 // counters are the next identifier to issue and only move forward.
 State :: struct {
@@ -149,7 +165,11 @@ State :: struct {
 	tasks:        [dynamic]Task,
 	comments:     [dynamic]Comment,
 	links:        [dynamic]Link,
+	externals:    [dynamic]External,
+	deps:         [dynamic]Dependency, // strictly ascending by (task, required)
 	handover:     Handover,
+	// Local task attempts, at most one record per task.
+	attempts:     [dynamic]ta.Record,
 }
 
 Register_Topic :: struct {
@@ -200,6 +220,27 @@ Promote :: struct {
 	comment: Comment_ID,
 }
 
+Remove_Link :: struct {
+	topic: Topic_ID,
+	from:  Task_ID,
+	to:    Task_ID,
+}
+Add_Dependency :: struct {
+	topic:    Topic_ID,
+	task:     Task_ID,
+	required: Task_ID,
+}
+Remove_Dependency :: struct {
+	topic:    Topic_ID,
+	task:     Task_ID,
+	required: Task_ID,
+}
+// Blocked to Todo through the ordinary status decision, never for managed tasks.
+Unblock :: struct {
+	id:                Task_ID,
+	expected_revision: u64,
+}
+
 Command :: union {
 	Register_Topic,
 	Create,
@@ -211,6 +252,11 @@ Command :: union {
 	Add_Link,
 	Add_Comment,
 	Promote,
+	Add_External,
+	Remove_Link,
+	Add_Dependency,
+	Remove_Dependency,
+	Unblock,
 }
 
 // Outcome of one command. On any reason other than None the state is

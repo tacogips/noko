@@ -5,6 +5,8 @@ checks are evidence only when verify:cli-matrix runs them.
 """
 
 import contextlib
+import importlib.util
+import json
 import os
 import shlex
 import shutil
@@ -19,6 +21,7 @@ from pathlib import Path
 from unittest import mock
 
 import matrix
+import noko_artifact as artifact  # matrix puts scripts/ on the import path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -29,6 +32,51 @@ LEGACY = (
     '(cd "$legacy_src" && odin build odin/cmd/noko -vet -o:"$mode" '
     '-out:"$work/noko-legacy-$mode")'
 )
+INDIVIDUAL_TASKS = {
+    "test:model-switch": "verify:cli-matrix",
+    "test:launch-profiles": "verify:cli-matrix",
+    "verify:run-progress": "verify:cli-matrix",
+    "verify:durable-window": "verify:windows",
+}
+STANDALONE_WINDOWS = ("verify:durable-window", "verify:fanout-window")
+REUSED = ("production", "speed")
+SESSION_VARIABLES = (artifact.STATE_VARIABLE, artifact.CAPABILITY_VARIABLE)
+HELPER = [sys.executable, "-IB", str(Path(artifact.__file__).resolve()), "build", "--"]
+
+FAKE_COMPILER = """#!{python}
+import os, signal, sys
+from pathlib import Path
+here = Path(__file__).resolve().parent
+with open(here / "calls", "a") as log:
+    log.write(sys.argv[1] + "\\n")
+if (here / "signal").exists():
+    os.kill(os.getpid(), signal.SIGTERM)
+if (here / "fail").exists():
+    sys.exit(7)
+if sys.argv[1] == "build":
+    out = Path(sys.argv[-1].removeprefix("-out:"))
+    stamp = (here / "stamp").read_text()
+    out.write_text(" ".join(["odin", *sys.argv[1:-1]]) + "\\n" + stamp + "\\n")
+    out.chmod(0o755)
+"""
+
+# The real helper over a fixture checkout. Its CLI always uses the real checkout.
+SESSION_HELPER = """import sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import noko_artifact as artifact
+root, tools = Path(sys.argv[2]), Path(sys.argv[3])
+
+def toolchain(config, environ):
+    if (tools / "unproven").exists():
+        raise artifact.Fallback("unproven-toolchain")
+    return "toolchain"
+
+config = artifact.Config(
+    root=root, compiler=str(tools / "odin"), gitlinks=lambda root: "pins", toolchain=toolchain
+)
+sys.exit(artifact.build(sys.argv[4:], config))
+"""
 
 
 def expected_flags(variant, mode):
@@ -69,6 +117,28 @@ def root_builds(text):
     return [line.strip() for line in text.splitlines() if "odin build odin/cmd/noko " in line]
 
 
+def closure(tasks, names):
+    """Every task that the depends lists reach from names, names included."""
+    found, pending = set(), list(names)
+    while pending:
+        name = pending.pop()
+        if name not in found:
+            found.add(name)
+            pending.extend(tasks.get(name, {}).get("depends", []))
+    return found
+
+
+def window_plan():
+    spec = importlib.util.spec_from_file_location(
+        "window_plan", ROOT / "tests/window_verification/plan.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    # Its dataclass looks the module up by name while it loads.
+    with mock.patch.dict(sys.modules, {spec.name: module}):
+        spec.loader.exec_module(module)
+    return module
+
+
 class Plan(unittest.TestCase):
     def test_task_wiring(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
@@ -95,6 +165,63 @@ class Plan(unittest.TestCase):
         aggregate = tasks["test"]["depends"]
         self.assertEqual(aggregate.count("verify:cli-matrix"), 1)
         self.assertFalse(set(NAMES) & set(aggregate))
+
+    def test_aggregates_cover_the_individual_tasks(self):
+        """test needs no standalone call because its aggregates run the same work."""
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        aggregate = tasks["test"]["depends"]
+        reached = closure(tasks, aggregate)
+        for standalone in (*NAMES, *STANDALONE_WINDOWS):
+            self.assertNotIn(standalone, reached)
+        for name, group in INDIVIDUAL_TASKS.items():
+            self.assertEqual(aggregate.count(group), 1, group)
+            self.assertLessEqual(set(tasks[name]["depends"]), set(tasks[group]["depends"]), name)
+
+        group_lines = tasks["verify:cli-matrix"]["run"].splitlines()
+        self.assertIn("python -B tests/cli_verification/matrix.py matrix", group_lines)
+        grouped = matrix.select_tasks("matrix")
+        self.assertEqual(grouped, matrix.TASKS)
+        for name, group in INDIVIDUAL_TASKS.items():
+            if group == "verify:cli-matrix":
+                (alone,) = matrix.select_tasks(name)
+                self.assertIn(alone, grouped, name)
+
+        windows_lines = tasks["verify:windows"]["run"].splitlines()
+        self.assertIn("python -B tests/window_verification/run.py windows", windows_lines)
+        durable_lines = tasks["verify:durable-window"]["run"].strip().splitlines()
+        self.assertEqual(durable_lines, ["python -B tests/window_verification/run.py durable"])
+        windows = window_plan()
+        durable = windows.plan("durable")
+        self.assertTrue(durable)
+        self.assertEqual(windows.plan("windows")[: len(durable)], durable)
+
+    def test_only_the_exact_recipe_is_delegated(self):
+        out = Path("/private/masters/production-speed")
+        opted = {artifact.STATE_VARIABLE: "/private/session"}
+        plain = expected_flags(*REUSED) + [f"-out:{out}"]
+        with mock.patch.dict(os.environ, opted):
+            self.assertEqual(matrix.build_command(*REUSED, out, opted), [*HELPER, *plain])
+            for variant, mode in (("production", "none"), ("driver", "none"), ("driver", "speed")):
+                self.assertEqual(
+                    matrix.build_command(variant, mode, out, opted),
+                    matrix.command(variant, mode, out),
+                    (variant, mode),
+                )
+            for env in ({}, {artifact.STATE_VARIABLE: ""}):
+                self.assertEqual(matrix.build_command(*REUSED, out, env), plain, env)
+            for changed in (
+                [item.replace("cmd/noko", "cmd/other") for item in plain],
+                [item for item in plain if item != "-vet"],
+                [*plain[:-1], "-debug", plain[-1]],
+                [*plain[:-1], "-define:RUNHOST_DRIVER=true", plain[-1]],
+                [item.replace("-o:speed", "-o:none") for item in plain],
+            ):
+                with mock.patch.object(matrix, "command", return_value=changed):
+                    self.assertEqual(matrix.build_command(*REUSED, out, opted), changed)
+            # The variant and mode refuse on their own, even beside the exact plain recipe.
+            with mock.patch.object(matrix, "command", return_value=plain):
+                for other in (("driver", "speed"), ("production", "none")):
+                    self.assertEqual(matrix.build_command(*other, out, opted), plain, other)
 
     def test_selection(self):
         self.assertEqual(len(set(NAMES)), len(NAMES))
@@ -185,6 +312,12 @@ class Plan(unittest.TestCase):
 
 class Behavior(unittest.TestCase):
     def setUp(self):
+        # The gate may itself run inside a session. Each test opts in explicitly.
+        environment = mock.patch.dict(os.environ)
+        environment.start()
+        self.addCleanup(environment.stop)
+        for variable in SESSION_VARIABLES:
+            os.environ.pop(variable, None)
         temporary = tempfile.TemporaryDirectory(prefix="cli check ")
         self.addCleanup(temporary.cleanup)
         base = Path(temporary.name).resolve()
@@ -231,6 +364,12 @@ class Behavior(unittest.TestCase):
         work = Path(tempfile.mkdtemp(dir=self.works))
         launch = {"argv": argv, "env": env, "output": (stdout, stderr), "work": work}
         launch["built"] = len(self.built)
+        # Permissions as the script finds them, before any cleanup restores write access.
+        masters = Path(argv[-1])
+        launch["sealed"] = {
+            path.name: stat.S_IMODE(path.lstat().st_mode)
+            for path in (masters, *masters.iterdir())
+        }
         self.launches.append(launch)
         done = subprocess.run(
             argv[4:],
@@ -286,6 +425,8 @@ class Behavior(unittest.TestCase):
                 launch["argv"], self.raven_argv(self.scripts / script, masters), name
             )
             self.assertEqual(launch["built"], len(pairs(tasks)), name)
+            sealed = {f"{variant}-{mode}": 0o555 for variant, mode in pairs(tasks)}
+            self.assertEqual(launch["sealed"], {masters.name: 0o500, **sealed}, name)
             self.assertEqual(launch["output"], (subprocess.DEVNULL, subprocess.DEVNULL), name)
             got = launch["files"]
             self.assertEqual(set(got), {out for _, _, out in sequence}, name)
@@ -301,12 +442,12 @@ class Behavior(unittest.TestCase):
         wanted = [expected_flags(variant, mode) for variant, mode in pairs(tasks)]
         self.assertEqual(self.built, wanted)
 
-    def run_fresh(self, tasks):
+    def run_fresh(self, tasks, builder=None):
         before = set(self.run_dir.glob("cm.*"))
         self.built.clear()
         self.products.clear()
         self.launches.clear()
-        self.assertEqual(self.execute(tasks), 0, self.reports)
+        self.assertEqual(self.execute(tasks, builder), 0, self.reports)
         (created,) = set(self.run_dir.glob("cm.*")) - before
         self.assert_builds(tasks)
         self.assert_deliveries(tasks, created / "m")
@@ -334,6 +475,192 @@ class Behavior(unittest.TestCase):
             standalone += len(self.built)
         self.assertEqual(standalone, sum(len(pairs((task,))) for task in matrix.TASKS))
         self.assertLess(grouped, standalone)
+
+    def test_opted_in_runs_delegate_only_production_speed(self):
+        self.real_copy_scripts()
+        routed = []
+
+        def builder(argv, cwd, env):
+            delegated = argv[: len(HELPER)] == HELPER
+            routed.append(delegated)
+            return self.fake_build(argv[len(HELPER) :] if delegated else argv, cwd, env)
+
+        session = {variable: f"opted {variable}" for variable in SESSION_VARIABLES}
+        session[artifact.TASK_VARIABLE] = "verify:cli-matrix"
+        selections = (matrix.TASKS, matrix.select_tasks("verify:durable-routes"))
+        for opted in (True, False):
+            for tasks in selections:
+                with self.subTest(opted=opted, tasks=len(tasks)):
+                    routed.clear()
+                    self.build_envs.clear()
+                    added = dict(session if opted else {}, RAVEN_RUN_DIR=str(self.run_dir))
+                    with mock.patch.dict(os.environ, added):
+                        self.run_fresh(tasks, builder)
+                    self.assertEqual(routed, [opted and pair == REUSED for pair in pairs(tasks)])
+                    launched = [launch["env"] for launch in self.launches]
+                    for env in (*self.build_envs, *launched):
+                        self.assertNotIn("RAVEN_RUN_DIR", env)
+                        for variable in SESSION_VARIABLES:
+                            self.assertEqual(env.get(variable), session[variable] if opted else None)
+                        if opted:
+                            self.assertEqual(env[artifact.TASK_VARIABLE], "verify:cli-matrix")
+                    temps = {env["TMPDIR"] for env in launched}
+                    temps.add(self.build_envs[0]["TMPDIR"])
+                    self.assertEqual(len(temps), len(tasks) + 1)
+
+    def session_fixture(self):
+        """A fixture checkout source and a fake compiler for real artifact sessions."""
+        source = self.root / artifact.SOURCE
+        source.mkdir(parents=True)
+        self.main_source = source / "main.odin"
+        self.main_source.write_text("package main\n")
+        self.tools = self.root.parent / "tools"
+        self.tools.mkdir()
+        compiler = self.tools / "odin"
+        compiler.write_text(FAKE_COMPILER.format(python=sys.executable))
+        compiler.chmod(0o700)
+        (self.tools / "stamp").write_text(self.stamp)
+        self.sessions = self.root.parent / artifact.session_parent_name(self.root)
+        self.sessions.mkdir()
+        self.helper_errors = []
+        os.environ["PATH"] = f"{self.tools}{os.pathsep}{os.environ['PATH']}"
+
+    @contextlib.contextmanager
+    def session(self):
+        config = artifact.Config(root=self.root)
+        with artifact.session(config, self.sessions) as (state, environment, errors):
+            with mock.patch.dict(os.environ, environment):
+                yield state
+        self.assertEqual(errors, [])
+        self.assertFalse(state.exists())
+        self.assertEqual(list(self.raven.iterdir()), [self.run_dir])
+
+    def session_build(self, argv, cwd, env):
+        """Direct builds are faked. Delegated builds run the real session helper."""
+        if argv[: len(HELPER)] != HELPER:
+            return self.fake_build(argv, cwd, env)
+        helper = [sys.executable, "-IB", "-c", SESSION_HELPER, str(ROOT / "scripts")]
+        done = subprocess.run(
+            [*helper, str(self.root), str(self.tools), *argv[len(HELPER) :]],
+            cwd=cwd,
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        self.helper_errors.append(done.stderr)
+        return done.returncode
+
+    def compiler_calls(self):
+        log = self.tools / "calls"
+        return log.read_text().split() if log.exists() else []
+
+    def sealed_directory(self, state):
+        return Path(json.loads((state / artifact.PUBLISHED).read_text())["directory"])
+
+    def test_session_reuses_one_production_speed_build(self):
+        self.real_copy_scripts()
+        self.session_fixture()
+        speed = " ".join(expected_flags(*REUSED)) + "\nfirst\n"
+        with self.session() as state:
+            for stamp, calls in (("first", ["build"]), ("second", ["build", "check"])):
+                self.stamp = stamp
+                (self.tools / "stamp").write_text(stamp)
+                self.launches.clear()
+                self.assertEqual(self.execute(matrix.TASKS, self.session_build), 0, self.reports)
+                self.assertEqual(self.compiler_calls(), calls)
+                for launch, (name, _, sequence) in zip(self.launches, matrix.TASKS, strict=True):
+                    for mode, variant, out in sequence:
+                        content, permissions, links = launch["files"][out]
+                        wanted = " ".join(expected_flags(variant, mode)) + f"\n{stamp}\n"
+                        self.assertEqual(
+                            content, speed if (variant, mode) == REUSED else wanted, name
+                        )
+                        self.assertTrue(permissions & stat.S_IXUSR, name)
+                        self.assertEqual(links, 1, name)
+                master = self.sealed_directory(state) / artifact.MASTER
+                self.assertEqual(master.read_text(), speed)
+                self.assertEqual(master.stat().st_mode & 0o777, artifact.MASTER_MODE)
+            found = [entry["event"] for entry in artifact.events(state)]
+            self.assertEqual(found, ["build", "check", "copy"])
+
+    def speed_only(self):
+        return (("one", "one.sh", (("speed", "production", "a"),)),)
+
+    def assert_speed_build_refused(self, status):
+        """No script starts and the private masters stay empty and removable."""
+        self.script("one.sh", 'touch "$PWD/later"\n')
+        before = set(self.run_dir.glob("cm.*"))
+        self.reports.clear()
+        self.launches.clear()
+        self.assertEqual(self.execute(self.speed_only(), self.session_build), status, self.reports)
+        self.assertEqual(self.reports[-1], f"cli-matrix: failure build status={status}")
+        self.assertEqual(self.launches, [])
+        self.assertFalse((self.root / "later").exists())
+        (created,) = set(self.run_dir.glob("cm.*")) - before
+        self.assertEqual(list((created / "m").iterdir()), [])
+        self.assertEqual((created / "m").stat().st_mode & 0o777, 0o700)
+
+    def test_session_rejections_launch_nothing(self):
+        self.session_fixture()
+
+        def forged(state):
+            os.environ[artifact.CAPABILITY_VARIABLE] = "0" * 64
+
+        def tampered(state):
+            directory = self.sealed_directory(state)
+            directory.chmod(0o700)
+            master = directory / artifact.MASTER
+            master.chmod(0o700)
+            master.write_text("tampered")
+            master.chmod(artifact.MASTER_MODE)
+            directory.chmod(artifact.SEALED_MODE)
+
+        def drifted(state):
+            self.main_source.write_text("package drifted\n")
+
+        for damage in (forged, tampered, drifted):
+            with self.subTest(damage=damage.__name__), self.session() as state:
+                self.script("one.sh", "")
+                self.assertEqual(self.execute(self.speed_only(), self.session_build), 0)
+                damage(state)
+                self.helper_errors.clear()
+                self.assert_speed_build_refused(artifact.REJECTED)
+                self.assertIn("noko-artifact: rejected:", "".join(self.helper_errors))
+
+    def test_session_fallback_runs_the_original_build(self):
+        self.session_fixture()
+        (self.tools / "unproven").touch()
+        self.script("one.sh", "")
+        with self.session() as state:
+            for _ in range(2):
+                self.assertEqual(self.execute(self.speed_only(), self.session_build), 0)
+            self.assertEqual(self.compiler_calls(), ["build", "build"])
+            found = [(entry["event"], entry["reason"]) for entry in artifact.events(state)]
+            self.assertEqual(found, [("fallback", "unproven-toolchain")] * 2)
+            (self.tools / "fail").touch()
+            self.assert_speed_build_refused(7)
+
+    def test_session_keeps_compiler_statuses(self):
+        self.session_fixture()
+        for flag, status in (("fail", 7), ("signal", 128 + signal.SIGTERM)):
+            for fallback in (False, True):
+                with self.subTest(flag=flag, fallback=fallback):
+                    (self.tools / flag).touch()
+                    if fallback:
+                        (self.tools / "unproven").touch()
+                    with self.session():
+                        self.assert_speed_build_refused(status)
+                    (self.tools / flag).unlink()
+                    (self.tools / "unproven").unlink(missing_ok=True)
+        # The helper starts, so a compiler it cannot launch is a build status.
+        (self.tools / "unproven").touch()
+        denied = self.root.parent / "denied"
+        denied.mkdir()
+        (denied / "odin").write_text("")
+        for path, status in ((self.root.parent / "absent", 127), (denied, 126)):
+            with self.subTest(status=status):
+                with mock.patch.dict(os.environ, {"PATH": str(path)}), self.session():
+                    self.assert_speed_build_refused(status)
 
     def test_changed_builds_are_detected(self):
         self.real_copy_scripts()

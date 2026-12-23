@@ -6,7 +6,7 @@ so RAVEN_RUN_DIR names private scratch. Every stage is a foreground command run
 to exit and its command line, status and complete log path are printed. The
 stages are Quint typecheck, named witness runs and the invariant, trace
 conversion with witness requirements, replay of every recorded step through the
-public operator.lookup and operator.at, malformed trace rejection and five
+public operator.lookup and operator.at, malformed trace rejection and
 targeted production observation mutants that must each diverge on the same
 traces the original passes. A mutant build failure is a failure, never a
 rejection. Standard library only. No network, account, desktop or provider.
@@ -69,7 +69,8 @@ run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples
                         "--seed=12345", "--backend", "rust", "--verbosity=1"])
 
 NAMED = ["topic", "generation", "occurrence", "diff", "events", "models", "cancel", "resume", "continue_host", "local_continue", "status", "lineage",
-         "worker", "near_miss", "invalid_index"]
+         "worker", "storage", "reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy",
+         "workflow_reconcile", "near_miss", "invalid_index"]
 FIELDS = ["op", "key", "idx", "hit", "id", "ordinal", "group", "grant", "effects", "result", "bound"]
 
 
@@ -116,6 +117,12 @@ for name in NAMED:
 
 # 2. Witness requirements: reject a trace set that no longer covers each case.
 CONTROL_FX = "Reads_Store,Writes_Store,Launches,Listens"
+# Named table boundaries, authored apart from the model and production.
+COUNT = 149
+READS = "Reads_Store"
+EDITS = "Reads_Store,Writes_Store"
+SERVES = "Reads_Store,Writes_Store,Listens"
+INDEX_LIMIT = "derived and rebuildable; no network"
 # id, ordinal, group, grant, effects, result, bound
 ROWS = [
     ("noko.topic", 98, "Topic", "Store_Write", "Reads_Store,Writes_Store", "Json", "32 topics"),
@@ -140,20 +147,66 @@ ROWS = [
      "two attempts per item"),
     ("noko.worker.cancel", 117, "Worker", "Store_Write", "Reads_Store,Writes_Store", "Json", "repeats keep the first"),
     ("noko.worker.inspect", 118, "Worker", "None", "Reads_Store", "Json", "at most 16 items"),
+    ("noko.storage.put", 119, "Storage", "Store_Write", "Reads_Local,Reads_Store,Writes_Store", "Line",
+     "body up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"),
+    ("noko.storage.get", 120, "Storage", "Store_Read", "Reads_Store", "Stream",
+     "object up to 1 MiB and the grant ceiling; key up to 1024 bytes and 64 components"),
+    ("noko.storage.head", 121, "Storage", "Store_Read", "Reads_Store", "Line",
+     "key up to 1024 bytes and 64 components"),
+    ("noko.storage.list", 122, "Storage", "Store_Read", "Reads_Store", "Report",
+     "limit 1 to 100, default 100; tree up to 4096 entries and 64 MiB"),
+    ("noko.storage.delete", 123, "Storage", "Store_Write", "Reads_Store,Writes_Store", "Line",
+     "key up to 1024 bytes and 64 components; an unknown outcome is never retried"),
+    ("noko.events.reconcile", 124, "Events", "Store_Write", EDITS, "Json", "one event per request"),
+    ("noko.hook.intake", 125, "Hook", "Loopback", SERVES, "Json", "body at most 32768"),
+    ("noko.search-index.rebuild", 126, "Search_Index", "Store_Write", EDITS, "Report", INDEX_LIMIT),
+    ("noko.search-index.sync", 127, "Search_Index", "Store_Write", EDITS, "Report", INDEX_LIMIT),
+    ("noko.search-index.status", 128, "Search_Index", "None", READS, "Report", INDEX_LIMIT),
+    ("noko.search-index.query", 129, "Search_Index", "None", READS, "Report",
+     "query 1..4096 bytes, limit 1..50, local lexical coverage only"),
+    ("noko.routine.create", 130, "Routine", "Store_Write", EDITS, "Json", "N divides 60"),
+    ("noko.routine.inspect", 131, "Routine", "None", READS, "Json", "one record"),
+    ("noko.routine.list", 132, "Routine", "None", READS, "Json", "N is 1 to 1000"),
+    ("noko.routine.disable", 133, "Routine", "Store_Write", EDITS, "Json", "active only"),
+    ("noko.routine.set-status", 134, "Routine", "Store_Write", EDITS, "Json", "completed is terminal"),
+    ("noko.routine.set-overlap-policy", 135, "Routine", "Store_Write", EDITS, "Json",
+     "caps only with queue or concurrent"),
+    ("noko.routine.complete", 136, "Routine", "Store_Write", EDITS, "Json", "terminal until delete"),
+    ("noko.routine.delete", 137, "Routine", "Store_Write", EDITS, "Json", "permanent"),
+    ("noko.routine.serve", 138, "Routine", "Loopback", SERVES, "Stream", "one request, 60 seconds, 64 KiB response"),
+    ("noko.work.deliverable-record", 139, "Handover", "Store_Write", EDITS, "Report", "4096 rows"),
+    ("noko.work.deliverable-list", 140, "Handover", "None", READS, "Report", "32 rows per page"),
+    ("noko.work.deliverable-verify", 141, "Handover", "None", READS, "Report", "at most 4096 bytes"),
+    ("noko.work.tree", 142, "Work", "None", READS, "Report", "DEPTH 0 to 4095"),
+    ("noko.work.dependencies", 143, "Work", "None", READS, "Report", "one task of the selected topic"),
+    ("noko.work.unlink", 144, "Work", "Store_Write", EDITS, "Report", "exact directed link"),
+    ("noko.work.depend", 145, "Work", "Store_Write", EDITS, "Report", "4096 prerequisites"),
+    ("noko.work.undepend", 146, "Work", "Store_Write", EDITS, "Report", "exact prerequisite must exist"),
+    ("noko.work.unblock", 147, "Work", "Store_Write", EDITS, "Report", "every transitive prerequisite done"),
+    ("noko.workflow.reconcile", 148, "Durable", "Store_Write", EDITS, "Json",
+     "positive decimals; HEAD, OP and HASH are 64 lowercase hex digits"),
 ]
 for row in ROWS:
     full = dict(zip(FIELDS[4:], row))
     for op, idx in (("lookup", -1), ("select", row[1])):
         require(any(s["op"] == op and s["hit"] and s["idx"] == idx and all(s[k] == v for k, v in full.items())
                     for s in seen), f"no full-row {op} witness for {row[0]} at {row[1]}")
-for group in ("Topic", "Generation", "Events","Serve_Compare", "Serve_Read", "Serve_Control", "Continue", "Runtime", "Work_Service", "Derive", "Lineage", "Worker"):
+for group in ("Topic", "Generation", "Events","Serve_Compare", "Serve_Read", "Serve_Control", "Continue", "Runtime", "Work_Service", "Derive", "Lineage", "Worker", "Storage", "Hook", "Search_Index", "Routine", "Handover", "Work", "Durable"):
     require(any(s["hit"] and s["group"] == group for s in seen), f"no scope witness for {group}")
-for grant in ("Loopback", "Loopback_Write", "Loopback_Store_Launch", "Store_Launch", "Store_Write", "None"):
+for grant in ("Loopback", "Loopback_Write", "Loopback_Store_Launch", "Store_Launch", "Store_Write", "Store_Read", "None"):
     require(any(s["hit"] and s["grant"] == grant for s in seen), f"no grant witness for {grant}")
 require(any(s["hit"] and s["ordinal"] == 96 for s in seen) and any(s["hit"] and s["ordinal"] == 97 for s in seen),
         "no status or lineage witness at 96 and 97")
 require(sum(1 for s in seen if s["op"] == "lookup" and not s["hit"]) >= 7, "fewer than seven near-miss witnesses")
-for bad in (-1, 119, 120):
+for key in ("noko.workflow.reconcil", "noko.workflow.reconcile ", "NOKO.WORKFLOW.RECONCILE"):
+    require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
+for key in ("noko.storage","noko.storage.PUT", "noko.storage.put ", "noko.storage.s3"):
+    require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
+for key in ("noko.events.reconcil", "noko.events.reconcile.retry", "noko.hook", "noko.hook.intake ", "NOKO.HOOK.INTAKE",
+            "noko.search-index", "noko.search-index.", "noko.search-index.query ", "noko.routine", "noko.routine.",
+            "noko.routine.serve ", "NOKO.ROUTINE.SERVE"):
+    require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
+for bad in (-1, COUNT, COUNT + 1):
     require(any(s["op"] == "select" and not s["hit"] and s["idx"] == bad for s in seen), f"no invalid index witness {bad}")
 require(len(seen) >= 40, "too few recorded states")
 
@@ -196,6 +249,10 @@ if exe:
     reject("m-ordinal.tsv", "\n".join([base[0], "\t".join(cols[:5] + ["102"] + cols[6:])]) + "\n", "MISMATCH")
     reject("m-grant.tsv", "\n".join([base[0], "\t".join(cols[:7] + ["None"] + cols[8:])]) + "\n", "MISMATCH")
     reject("m-hit.tsv", "\n".join([base[0], "\t".join(cols[:3] + ["false"] + cols[4:])]) + "\n", "MISMATCH")
+    # A storage row records its whole limit: a shortened one is a mismatch.
+    stored = (tsv / "storage.tsv").read_text().splitlines()
+    put = stored[1].split("\t")
+    reject("m-storage-limit.tsv", "\n".join([stored[0], "\t".join(put[:10] + [put[10][:-1]])]) + "\n", "MISMATCH")
 
 # 5. Targeted production mutants: each must build, then diverge on traces the original passes.
 MUTANTS = {
@@ -205,6 +262,18 @@ MUTANTS = {
     "writable_read": "diff",
     "diff_64k": "diff",
     "writable_inspect": "worker",
+    "launching_reconcile": "workflow_reconcile",
+    "shifted_storage": "storage",
+    "writable_get": "storage",
+    "storage_grant": "storage",
+    "storage_limit": "storage",
+    "dropped_reconcile_write": "reconcile",
+    "dropped_hook_listen": "hook",
+    "swapped_additions": "reconcile_hook",
+    "weak_reconcile_bound": "reconcile",
+    "weak_hook_bound": "hook",
+    "writable_query": "search_index",
+    "routine_grant": "routine",
 }
 for mutant, trace in MUTANTS.items():
     mexe = RUN / f"replay-mutant-{mutant}"
@@ -212,12 +281,14 @@ for mutant, trace in MUTANTS.items():
                                               f"-define:OP_MUTANT={mutant}", f"-out:{mexe}"])
     if not built:
         continue
-    names = {"events_models": ["events", "models"]}.get(trace, [trace])
+    names = {"events_models": ["events", "models"], "reconcile_hook": ["reconcile", "hook"]}.get(trace, [trace])
     ok, out = run(f"mutant-diverges-{mutant}", [mexe, *[tsv / f"{n}.tsv" for n in names]], expect=(1,))
     require("MISMATCH" in out, f"mutant {mutant} did not report an observable mismatch")
 # The unperturbed replay accepts the worker trace again after its mutant diverged.
 if "none" in exes:
     run("replay-restored-worker", [exes["none"], tsv / "worker.tsv"])
+    run("replay-restored-storage", [exes["none"], tsv / "storage.tsv"])
+    run("replay-restored-additions", [exes["none"], *[tsv / f"{n}.tsv" for n in ("reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy", "workflow_reconcile")]])
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

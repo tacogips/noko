@@ -54,7 +54,7 @@ main :: proc() {
 	switch cmd {
 	case "init":
 		id := topic(args[3])
-		r := store.apply(fd, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 0}, order = tp.Order_Version(num(args[5])), op = tp.Create{args[4]}})
+		r := store.apply(fd, tp.Command{bot = BOT, target = id, key = tp.Key{BOT, id, 0}, order = tp.Order_Version(num(args[5])), op = tp.Create{title = args[4]}})
 		fmt.printfln("reason=%v revision=%d order=%d", r.reason, r.view.revision, r.order)
 	case "get":
 		v, why := store.get(fd, BOT, topic(args[3]))

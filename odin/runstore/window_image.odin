@@ -27,13 +27,12 @@ encode_window_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool)
 	return encode_header_version(h, IMAGE_VERSION_WINDOW)
 }
 
-// Decode a header of any known version and report its mode. The legacy
-// decode_header accepts the normal and monitored versions only.
+// Decode a version one header of any known version and report its mode. The
+// legacy decode_header accepts the normal and monitored versions only.
 decode_image_header :: proc (bytes: []u8) -> (h: rs.Header, mode: Image_Mode, ok: bool) {
-	h, ok = decode_header_any(bytes)
-	if !ok {return {}, .Normal, false}
-	if get_le(bytes[8:10]) == u64(IMAGE_VERSION_WINDOW) {mode = .Window}
-	return h, mode, true
+	header, contract, found, valid := decode_header_row(bytes)
+	if !valid || contract != .V1 {return {}, .Normal, false}
+	return header, found, true
 }
 
 // What a window image has pinned so far. The pin is the fold of the selected
@@ -94,17 +93,24 @@ window_key_ok :: proc "contextless" (key: rs.Key, pin: Window_Pin) -> bool {
 	return t.step == pin.join && t.item == 0
 }
 
-// Verify one frame of an image of the given version and apply the structural
+// Verify one frame of an image of the given format and apply the structural
 // record rules. The caller keeps its own terminal ordering check. The pin only
 // advances when the whole frame is accepted.
 @(private)
-scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u64, mode: Image_Mode, pin: ^Window_Pin) -> (next: Digest, record: rs.Record, ok: bool) {
-	digest, good := verify_frame_version(frame, previous, image_version(mode))
+scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u64, contract: Contract, mode: Image_Mode, pin: ^Window_Pin) -> (next: Digest, record: rs.Record, ok: bool) {
+	if !format_valid(contract, mode, header.monitored) {return {}, {}, false}
+	digest: Digest
+	good: bool
+	if mode == .Window {
+		digest, good = verify_frame_version(frame, previous, IMAGE_VERSION_WINDOW)
+	} else {
+		digest, good = verify_frame_envelope(frame, previous, contract)
+	}
 	if !good {return {}, {}, false}
-	body, decoded := read_record_body(frame[14:1056])
+	body, decoded := read_record_body(frame[14:1056], contract)
 	if !decoded || body.identity != header.identity || body.expected != revision-1 || body.revision != revision {return {}, {}, false}
 	moved, advanced := window_pin_advance(pin^, body)
-	if !advanced || !canonical_record_slots(body, header, revision, moved) {return {}, {}, false}
+	if !advanced || !canonical_record_slots(body, header, revision, moved, contract) {return {}, {}, false}
 	if body.terminal.cause != .None && !canonical_terminal(body.terminal, header, revision, moved) {return {}, {}, false}
 	pin^ = moved
 	return digest, body, true

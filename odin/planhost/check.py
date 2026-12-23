@@ -305,10 +305,10 @@ class Check:
         (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
         # Copy the full replay closure (replay now drives
         # flowplan/local.execute through flowrun): planhost, flowplan
-        # (incl. local), flowrun, flowgraph and adapter, non-test
-        # sources only, preserving directory shape.
+        # (incl. local), flowrun, flowgraph, adapter and profilemodels,
+        # non-test sources only, preserving directory shape.
         originals = {}
-        for sub in ("planhost", "flowplan", "flowrun", "flowgraph", "adapter"):
+        for sub in ("planhost", "flowplan", "flowrun", "flowgraph", "adapter", "profilemodels"):
             for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
                 if path.name.endswith("_test.odin"):
                     continue

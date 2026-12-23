@@ -1,0 +1,17 @@
+CREATE TABLE workflow_runtime_snapshots (session_id TEXT PRIMARY KEY, root_session_id TEXT NOT NULL, parent_session_id TEXT, header_json TEXT NOT NULL);
+CREATE TABLE workflow_runtime_executions (session_id TEXT NOT NULL, ordinal INTEGER NOT NULL, root_session_id TEXT NOT NULL, payload_sha256 TEXT NOT NULL, PRIMARY KEY(session_id,ordinal));
+CREATE TABLE workflow_runtime_payloads (root_session_id TEXT NOT NULL, sha256 TEXT NOT NULL, payload BLOB NOT NULL, PRIMARY KEY(root_session_id,sha256));
+CREATE TABLE workflow_runtime_payload_refs (root_session_id TEXT NOT NULL, parent_sha256 TEXT NOT NULL, child_sha256 TEXT NOT NULL, PRIMARY KEY(root_session_id,parent_sha256,child_sha256));
+CREATE TABLE workflow_nested_invocation_refs (invocation_key TEXT, root_session_id TEXT, payload_sha256 TEXT, role TEXT);
+CREATE TABLE workflow_local_fanout_waves (parent_session_id TEXT NOT NULL, wave_json TEXT NOT NULL);
+CREATE TABLE workflow_local_fanout_child_claims (child_session_id TEXT PRIMARY KEY);
+CREATE TABLE workflow_session_claims (session_id TEXT NOT NULL, generation TEXT NOT NULL, owner TEXT NOT NULL, phase TEXT NOT NULL, execution_id TEXT, PRIMARY KEY(session_id,generation));
+CREATE TABLE workflow_attempt_proofs (session_id TEXT NOT NULL, attempt_id TEXT NOT NULL, owner TEXT NOT NULL, settled INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(session_id,attempt_id));
+CREATE TABLE workflow_inbound_receipt_state (session_id TEXT PRIMARY KEY, terminal_at INTEGER, outcome TEXT NOT NULL);
+CREATE TABLE work_intents (id TEXT PRIMARY KEY, payload_json TEXT NOT NULL);
+CREATE TABLE work_tasks (id TEXT PRIMARY KEY, intent_id TEXT NOT NULL, version INTEGER NOT NULL, fence INTEGER NOT NULL, state TEXT NOT NULL, payload_json TEXT NOT NULL);
+CREATE TABLE work_attempts (session_id TEXT PRIMARY KEY, attempt_id TEXT, task_id TEXT, state TEXT, launch_phase TEXT, superseded_by_fence INTEGER, payload_json TEXT);
+CREATE TABLE work_leases (session_id TEXT PRIMARY KEY, fence INTEGER NOT NULL, state TEXT NOT NULL, credential_digest TEXT, expires_at TEXT NOT NULL);
+CREATE TABLE work_cancellations (session_id TEXT PRIMARY KEY, pending INTEGER NOT NULL DEFAULT 0, pending_handover INTEGER NOT NULL DEFAULT 0, cancellation_kind TEXT);
+CREATE TABLE work_evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, session_id TEXT, payload_json TEXT NOT NULL);
+CREATE TABLE work_handover_requests (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, consumed INTEGER NOT NULL DEFAULT 0, payload_json TEXT NOT NULL);

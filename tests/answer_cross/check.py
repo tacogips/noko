@@ -483,11 +483,92 @@ def wait_until(predicate, seconds=30):
     return False
 
 
-def case_race(answer):
-    """Both processes are in flight while the winning fake is held."""
+def parse_reply(reply):
+    """(HTTP status, JSON body) of one complete response. Unparsable parts are empty."""
+    head, sep, body = reply.partition("\r\n\r\n")
+    m = re.match(r"HTTP/1\.1 ([0-9]{3}) ", head)
+    try:
+        doc = json.loads(body) if sep else {}
+    except ValueError:
+        doc = {}
+    return int(m.group(1)) if m else None, doc if isinstance(doc, dict) else {}
+
+
+def judge_cli_winner(c, code, out, err):
+    got = json.loads(out) if out.startswith("{") else {}
+    check(code == 0 and err == "" and got.get("terminal", {}).get("cause") == "succeeded" and got == c.status(),
+          f"{c.label}: cli winner {code} {out!r} {err!r}")
+
+
+def judge_svc_winner(c, code, reply):
+    revision = str(len(c.records()) + 1)
+    check(code == 0 and parse_reply(reply) == (200, {"data": {"workflowContinue": revision}}),
+          f"{c.label}: service winner {code} {reply!r} want revision {revision}")
+
+
+def held_case(label, answer):
+    """A parked run whose answered worker stays held at gate G."""
     rules = [{"prompt": "left", "action": "reply", "text": "left-out"},
              {"prompt": answer, "action": "gate", "key": "G", "text": f"{answer}-out"}]
-    c = Case(f"race-{answer}", rules=rules)
+    return Case(label, rules=rules)
+
+
+def stale_retries(c, answer):
+    before = c.snapshot()
+    cli_refused(c.cont(c.q, answer), "stale_question", "continue", c.label)
+    reply, _ = c.svc_continue(c.q, answer)
+    check(refused(reply), f"{c.label}: retry after contention {reply!r}")
+    c.unchanged(before, "retry after contention")
+
+
+def case_collision(answer, owner):
+    """One chosen channel holds the store at gate G while the other contends."""
+    c = held_case(f"collision-{owner}-{answer}", answer)
+    if owner == "cli":
+        proc = subprocess.Popen([BIN, *map(str, c.cont_args(c.q, answer))], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, text=True, env=ENV, cwd=WORK)
+        PROCS.append(proc)
+    else:
+        host = c.serve("continue", c.q["revision"], c.q["id"], True)
+        proc = host.proc
+        result = {}
+        body = {"query": QUERY["continue"],
+                "variables": {"r": c.q["revision"], "q": c.q["id"], "a": answer == "true"}}
+        thread = threading.Thread(target=lambda: result.update(reply=host.send(body)), daemon=True)
+        thread.start()
+    try:
+        started = check(wait_until((c.home / "launch-G").exists), f"{c.label}: the winner started")
+        if not check(started and proc.poll() is None, f"{c.label}: the winner is a live owner"):
+            return
+        held = c.snapshot()
+        if owner == "cli":
+            reply, code = c.svc_continue(c.q, answer)
+            status, doc = parse_reply(reply)
+            errors = doc.get("errors") or []
+            codes = [e.get("extensions", {}).get("code") for e in errors]
+            check(code == 0 and status == 200 and codes == ["RESOLVER"] and confirmed(reply) is None,
+                  f"{c.label}: service contender {code} {reply!r}")
+        else:
+            cli_refused(c.cont(c.q, answer), "busy_acquire", "continue", c.label)
+        check(proc.poll() is None, f"{c.label}: the winner is still held after contention")
+        c.unchanged(held, "contention")
+    finally:
+        (c.home / "release-G").touch()
+    if owner == "cli":
+        out, err = proc.communicate(timeout=60)
+        judge_cli_winner(c, proc.returncode, out, err)
+    else:
+        thread.join(60)
+        judge_svc_winner(c, host.finish(), result.get("reply", ""))
+    c.assert_finished(answer, PARKED + [f"answer_{answer}"] + FINISH)
+    stale_retries(c, answer)
+    key = f"collision-{owner}-owns"
+    COUNTS[key] = COUNTS.get(key, 0) + 1
+
+
+def case_race(answer):
+    """Both processes are in flight while the winning fake is held. No preferred winner."""
+    c = held_case(f"race-{answer}", answer)
     host = c.serve("continue", c.q["revision"], c.q["id"], True)
     barrier = threading.Barrier(2, timeout=20)
     result = {}
@@ -509,10 +590,14 @@ def case_race(answer):
     (c.home / "release-G").touch()
     thread.join(60)
     out, err = proc.communicate(timeout=60)
-    host.finish()
+    host_code = host.finish()
     reply = result.get("reply", "")
     cli_won, svc_won = proc.returncode == 0, confirmed(reply) is not None
     check(cli_won != svc_won, f"{c.label}: exactly one winner cli={proc.returncode} {err!r} svc={reply!r}")
+    if cli_won:
+        judge_cli_winner(c, proc.returncode, out, err)
+    if svc_won:
+        judge_svc_winner(c, host_code, reply)
     if not cli_won:
         check(proc.returncode == 1 and out == "" and
               re.fullmatch(r"noko: workflow continue: (stale_question|busy[a-z_]*)\n", err) is not None,
@@ -521,11 +606,7 @@ def case_race(answer):
         check(refused(reply), f"{c.label}: service loser {reply!r}")
     COUNTS[f"race-won-{'cli' if cli_won else 'svc'}"] = 1
     c.assert_finished(answer, PARKED + [f"answer_{answer}"] + FINISH)
-    before = c.snapshot()
-    cli_refused(c.cont(c.q, answer), "stale_question", "continue", c.label)
-    reply, _ = c.svc_continue(c.q, answer)
-    check(refused(reply), f"{c.label}: retry after race {reply!r}")
-    c.unchanged(before, "retry after race")
+    stale_retries(c, answer)
 
 
 def cut_continue(c, channel, answer, point):
@@ -709,12 +790,16 @@ def main():
             case_earlier_question(answer)
             case_duplicates(answer)
             case_race(answer)
+            for owner in ("cli", "svc"):
+                case_collision(answer, owner)
             case_cuts(answer)
             case_ambiguous(answer)
             case_trusted_receipt(answer)
             case_oracle(answer)
     finally:
         cleanup()
+    for owner in ("cli", "svc"):
+        check(COUNTS.get(f"collision-{owner}-owns") == 2, f"both Booleans ran the {owner} owned collision: {COUNTS}")
     print(f"answer-cross: checked={CHECKED[0]} failures={len(FAILURES)} cases={len(CASES)} {COUNTS}")
     print("answer-cross: NOT COVERED: a second park in one run (one question per acyclic plan)")
     for failure in FAILURES:

@@ -4,6 +4,7 @@ package searchcli
 // is never echoed. The query text is the positional words joined by one space,
 // everything after a bare "--" is data, and every other word is a flag.
 
+import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 import wb "../workboard"
@@ -25,6 +26,19 @@ HELP :: "noko search: lexical search over local committed Noko stores\n\n" +
 	"JSON: {\"results\":[{\"doc_key\":..,\"rank\":N,\"snippet\":..,\"title\":..}]}. Exit 0 results (possibly none), 1 operational\n" +
 	"failure with no partial results, 2 usage. Coverage is local lexical only; link relevance, Jev scoring and research are not offered.\n" +
 	"Example: noko search --board ./board --board-topic ops --scope tasks quartzneedle\n"
+
+INDEX_USAGE :: "usage: noko search-index (rebuild|sync|status) --index DIR [--board DIR --board-topic SLUG] [--knowledge DIR (--note-scope LIB BOOK TOPIC | --note-scope-none LIB BOOK)] [--output text|json]\n" +
+	"       noko search-index query --index DIR [the noko search options] [--] QUERY...\n"
+
+INDEX_HELP :: "noko search-index: explicit local persistent index of the committed Noko stores you name\n\n" +
+	INDEX_USAGE +
+	"\nPlain noko search never reads or writes an index. rebuild writes a new generation from the complete committed stores.\n" +
+	"sync applies the exact difference to the published generation and refuses a regression, a changed image or another binding.\n" +
+	"status reports the generation, the applied and current versions and freshness, never document data. query ranks like noko search\n" +
+	"but needs a fresh matching generation, never syncs and never falls back to disposable search. --index names a private (0700)\n" +
+	"directory that is never one of the store directories. Writes happen only for rebuild and sync, inside that directory.\n" +
+	"Exit 0 success, 1 operational failure with no partial output, 2 usage.\n" +
+	"Example: noko search-index rebuild --index ./index --board ./board --board-topic ops\n"
 
 @(private)
 own :: proc(p: ^Parsed, s: string) -> (string, bool) {
@@ -107,13 +121,48 @@ scope_needs_notes :: proc "contextless" (s: Scope) -> bool {
 	return s == .All || s == .Notes
 }
 
+// Which grammar a parse accepts. Plain search never accepts --index.
+@(private)
+Parse_Kind :: enum u8 {
+	Search,
+	Build, // rebuild, sync and status take bindings only, no query and no filters
+	Query, // search-index query takes the search grammar plus --index
+}
+
 // Parse the words after "noko search". The result borrows nothing from argv.
 parse :: proc(argv: []string, allocator := context.allocator) -> (p: Parsed, f: Parse_Failure) {
+	return parse_kind(argv, .Search, allocator)
+}
+
+// Parse the words after "noko search-index": ACTION then options.
+parse_index :: proc(argv: []string, allocator := context.allocator) -> (p: Parsed, f: Parse_Failure) {
+	if len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") {
+		p.allocator = allocator
+		p.help = true
+		return p, .None
+	}
+	if len(argv) == 0 {return {}, .Usage}
+	action: Index_Action
+	switch argv[0] {
+	case "rebuild": action = .Rebuild
+	case "sync": action = .Sync
+	case "status": action = .Status
+	case "query": action = .Query
+	case: return {}, .Usage
+	}
+	p, f = parse_kind(argv[1:], .Query if action == .Query else .Build, allocator)
+	if f != .None {return {}, f}
+	p.action = action
+	return p, .None
+}
+
+@(private)
+parse_kind :: proc(argv: []string, kind: Parse_Kind, allocator: mem.Allocator) -> (p: Parsed, f: Parse_Failure) {
 	p.allocator = allocator
 	p.owned = make([dynamic]string, allocator)
 	p.classes = make([dynamic]string, allocator)
 	p.request = Request{scope = .All, mode = .Literal, limit = DEFAULT_LIMIT, output = .Text}
-	got := parse_into(&p, argv)
+	got := parse_into(&p, argv, kind)
 	if got != .None {
 		parsed_release(&p)
 		return {}, got
@@ -137,8 +186,8 @@ take_owned :: proc(p: ^Parsed, argv: []string, i: ^int, seen: ^bool, as_path: bo
 }
 
 @(private)
-parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
-	if len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") {
+parse_into :: proc(p: ^Parsed, argv: []string, kind: Parse_Kind) -> Parse_Failure {
+	if kind == .Search && len(argv) == 1 && (argv[0] == "--help" || argv[0] == "-h") {
 		p.help = true
 		return .None
 	}
@@ -146,7 +195,7 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 	words := make([dynamic]string, p.allocator)
 	defer delete(words)
 	seen: struct {
-		scope, topic, library, notebook, mode, limit, output, board, board_topic, knowledge, note_scope: bool,
+		scope, topic, library, notebook, mode, limit, output, board, board_topic, knowledge, note_scope, index: bool,
 	}
 	board_dir, board_topic_text, know_dir, lib, book: string
 	note_topic: Maybe(string)
@@ -227,6 +276,12 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 			case: return .Usage
 			}
 			i += 1
+		case "--index":
+			// Only the explicit search-index command names an index directory.
+			if kind == .Search {return .Usage}
+			f: Parse_Failure
+			p.index_dir, f = take_owned(p, argv, &i, &seen.index, true)
+			if f != .None {return f}
 		case "--board":
 			f: Parse_Failure
 			board_dir, f = take_owned(p, argv, &i, &seen.board, true)
@@ -284,6 +339,28 @@ parse_into :: proc(p: ^Parsed, argv: []string) -> Parse_Failure {
 		}
 	}
 
+	if kind != .Search && !seen.index {return .Usage}
+	if kind == .Build {
+		// Rebuild, sync and status cover the full binding: no query and no narrowing.
+		if len(words) > 0 || seen.scope || seen.topic || req.topicless || seen.library || seen.notebook || seen.mode || seen.limit || len(p.classes) > 0 {
+			return .Usage
+		}
+		want_board := scope_needs_board(req.scope)
+		want_notes := scope_needs_notes(req.scope)
+		have_board := seen.board || seen.board_topic
+		have_notes := seen.knowledge || seen.note_scope
+		if want_board != have_board || want_notes != have_notes {return .Usage}
+		if want_board {
+			if !(seen.board && seen.board_topic) {return .Usage}
+			p.bindings.board = Board_Binding{dir = board_dir, topic = board_topic_text}
+		}
+		if want_notes {
+			if !(seen.knowledge && seen.note_scope) {return .Usage}
+			p.bindings.notes = Note_Binding{dir = know_dir, library = lib, notebook = book, topic = note_topic}
+		}
+		if !have_board && !have_notes {return .Usage}
+		return .None
+	}
 	// Query: size before allocation, then trim and reject blank.
 	total := 0
 	for w, k in words {

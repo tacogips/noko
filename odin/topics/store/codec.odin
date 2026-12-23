@@ -7,7 +7,13 @@ import wb "../../workboard"
 import "core:mem"
 
 MAGIC :: "NKTP0001"
-VERSION :: u32(1)
+// Version 1 images have no delegation settings and are read with the defaults.
+// Every successful mutation writes the current version.
+VERSION_LEGACY :: u32(1)
+VERSION :: u32(2)
+// Version 3 stays unsupported. Version 4 appends repository metadata to every
+// row and is written only when at least one row has it.
+VERSION_TYPED :: u32(4)
 HEADER :: 24
 MAX_IMAGE :: 1 << 20
 
@@ -23,6 +29,12 @@ Writer :: struct {
 put_u8 :: proc(w: ^Writer, v: u8) {
 	if w.buf != nil {w.buf[w.at] = v}
 	w.at += 1
+}
+
+@(private)
+put_u16 :: proc(w: ^Writer, v: u16) {
+	put_u8(w, u8(v))
+	put_u8(w, u8(v >> 8))
 }
 
 @(private)
@@ -47,7 +59,41 @@ put_topic :: proc(w: ^Writer, id: ^tp.Topic_ID) {
 }
 
 @(private)
+put_list :: proc(w: ^Writer, l: ^$L) {
+	put_u8(w, l.n)
+	for i in 0 ..< int(l.n) {
+		put_u8(w, l.items[i].n)
+		put_bytes(w, l.items[i].bytes[:l.items[i].n])
+	}
+}
+
+@(private)
+put_policy :: proc(w: ^Writer, p: ^tp.Policy) {
+	put_list(w, &p.tags)
+	put_u8(w, p.restrict_nodes ? 1 : 0)
+	put_list(w, &p.nodes)
+	put_list(w, &p.workflows)
+}
+
+@(private)
+put_repository :: proc(w: ^Writer, r: ^tp.Repository) {
+	put_u8(w, u8(r.kind))
+	put_u16(w, r.root.n)
+	put_bytes(w, r.root.bytes[:r.root.n])
+	put_u8(w, u8(r.mode))
+}
+
+@(private)
+has_typed_rows :: proc(s: ^tp.State) -> bool {
+	for i in 0 ..< int(s.n_topics) {
+		if s.topics[i].repository != {} {return true}
+	}
+	return false
+}
+
+@(private)
 payload :: proc(w: ^Writer, s: ^tp.State) {
+	typed := has_typed_rows(s)
 	put_u64(w, u64(s.bot))
 	put_u64(w, u64(s.order))
 	put_u8(w, s.n_topics)
@@ -72,6 +118,8 @@ payload :: proc(w: ^Writer, s: ^tp.State) {
 			put_u64(w, u64(e.revision))
 			put_u64(w, e.arg)
 		}
+		put_policy(w, &t.policy)
+		if typed {put_repository(w, &t.repository)}
 	}
 	for k in 0 ..< int(s.n_receipts) {
 		rc := &s.receipts[k]
@@ -101,7 +149,7 @@ encode :: proc(s: ^tp.State, allocator: mem.Allocator) -> (image: []u8, why: tp.
 	payload(&body, s)
 	head := Writer{buf = buf[:HEADER]}
 	put_bytes(&head, transmute([]u8)string(MAGIC))
-	put_u32(&head, VERSION)
+	put_u32(&head, has_typed_rows(s) ? VERSION_TYPED : VERSION)
 	put_u32(&head, u32(count.at))
 	put_u64(&head, checksum(buf[HEADER:]))
 	return buf, .None
@@ -167,7 +215,7 @@ decode :: proc(data: []u8, allocator: mem.Allocator) -> (s: ^tp.State, why: tp.R
 	version := get_u32(&hr)
 	length := int(get_u32(&hr))
 	sum := get_u64(&hr)
-	if version != VERSION {return nil, .Unsupported}
+	if version != VERSION && version != VERSION_LEGACY && version != VERSION_TYPED {return nil, .Unsupported}
 	if length != len(data) - HEADER || sum != checksum(data[HEADER:]) {return nil, .Corrupt}
 	st, ok := tp.state_new(allocator)
 	if !ok {return nil, .Out_Of_Memory}
@@ -181,18 +229,20 @@ decode :: proc(data: []u8, allocator: mem.Allocator) -> (s: ^tp.State, why: tp.R
 	if r.bad || nt > tp.MAX_TOPICS || nr > tp.MAX_RECEIPTS {return nil, .Corrupt}
 	st.n_topics, st.n_receipts = u8(nt), u16(nr)
 	for i in 0 ..< nt {
-		if !decode_topic(&r, &st.topics[i]) {return nil, .Corrupt}
+		if !decode_topic(&r, &st.topics[i], version) {return nil, .Corrupt}
 	}
 	for k in 0 ..< nr {
 		if !decode_receipt(&r, &st.receipts[k]) {return nil, .Corrupt}
 	}
 	if r.bad || r.at != len(data) || !tp.state_valid(st) {return nil, .Corrupt}
+	// A typed header without a typed row is not canonical.
+	if version == VERSION_TYPED && !has_typed_rows(st) {return nil, .Corrupt}
 	return st, .None
 }
 
 // One topic record with its event history; false on any malformed field.
 @(private = "file")
-decode_topic :: proc(r: ^Reader, t: ^tp.Topic) -> bool {
+decode_topic :: proc(r: ^Reader, t: ^tp.Topic, version: u32) -> bool {
 	id, iok := get_topic(r)
 	if !iok {return false}
 	t.id = id
@@ -220,12 +270,53 @@ decode_topic :: proc(r: ^Reader, t: ^tp.Topic) -> bool {
 		e := &t.events[k]
 		e.seq = tp.Sequence(get_u64(r))
 		kind := get_u8(r)
-		if kind > u8(tp.Event_Kind.Admitted) {return false}
+		newest := version == VERSION_LEGACY ? tp.Event_Kind.Admitted : tp.Event_Kind.Policy_Set
+		if kind > u8(newest) {return false}
 		e.kind = tp.Event_Kind(kind)
 		e.revision = tp.Revision(get_u64(r))
 		e.arg = get_u64(r)
 	}
+	if version != VERSION_LEGACY && !decode_policy(r, &t.policy) {return false}
+	if version == VERSION_TYPED && !decode_repository(r, &t.repository) {return false}
 	return !r.bad
+}
+
+// Tags and lengths are checked here, combinations and the path by state_valid.
+@(private = "file")
+decode_repository :: proc(r: ^Reader, repository: ^tp.Repository) -> bool {
+	kind := get_u8(r)
+	low := get_u8(r)
+	high := get_u8(r)
+	n := int(low) | int(high) << 8
+	if r.bad || kind > u8(tp.Topic_Kind.Git_Repo) || n > tp.MAX_ROOT {return false}
+	b := take(r, n)
+	mode := get_u8(r)
+	if r.bad || mode > u8(tp.Sync_Mode.Pre_Synced_Checkout) {return false}
+	repository.kind, repository.mode = tp.Topic_Kind(kind), tp.Sync_Mode(mode)
+	repository.root.n = u16(n)
+	copy(repository.root.bytes[:], b)
+	return true
+}
+
+// Entries pass the same canonical check as parsing and typed calls.
+@(private = "file")
+decode_list :: proc(r: ^Reader, l: ^$L) -> bool {
+	n := int(get_u8(r))
+	if r.bad || n > tp.MAX_ENTRIES {return false}
+	for _ in 0 ..< n {
+		b := take(r, int(get_u8(r)))
+		if r.bad || !tp.list_add(l, string(b)) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+decode_policy :: proc(r: ^Reader, p: ^tp.Policy) -> bool {
+	if !decode_list(r, &p.tags) {return false}
+	restrict := get_u8(r)
+	if r.bad || restrict > 1 {return false}
+	p.restrict_nodes = restrict == 1
+	return decode_list(r, &p.nodes) && decode_list(r, &p.workflows)
 }
 
 // One receipt record; false on a malformed topic id.

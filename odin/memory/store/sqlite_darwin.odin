@@ -24,6 +24,8 @@ foreign sqlite {
 	sqlite3_column_blob :: proc "c" (stmt: rawptr, col: i32) -> rawptr ---
 	sqlite3_column_bytes :: proc "c" (stmt: rawptr, col: i32) -> i32 ---
 	sqlite3_column_int64 :: proc "c" (stmt: rawptr, col: i32) -> i64 ---
+	sqlite3_reset :: proc "c" (stmt: rawptr) -> i32 ---
+	sqlite3_changes ::proc "c" (db: rawptr) -> i32 ---
 	sqlite3_limit :: proc "c" (db: rawptr, id, value: i32) -> i32 ---
 	sqlite3_compileoption_used :: proc "c" (option: cstring) -> i32 ---
 	sqlite3_libversion_number :: proc "c" () -> i32 ---
@@ -62,6 +64,8 @@ SQLITE_BLOB :: 4
 @(private)
 SQLITE_NULL :: 5
 
+@(private)
+SQLITE_OPEN_READONLY :: 0x1
 @(private)
 SQLITE_OPEN_READWRITE :: 0x2
 @(private)
@@ -183,20 +187,21 @@ scalar :: proc(db: rawptr, sql: cstring) -> (i64, Error) {
 	return v, .None
 }
 
-// Count of master rows whose SQL text equals the given text exactly.
+// Count of master rows equal to the object by kind, name, owning table and
+// byte-exact SQL text.
 @(private)
-count_table :: proc(db: rawptr, name: cstring, sql: string) -> (i64, Error) {
-	stmt, err := prepare(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?1 AND sql=?2")
+count_object :: proc(db: rawptr, object: Object) -> (i64, Error) {
+	stmt, err := prepare(db, "SELECT count(*) FROM sqlite_master WHERE type=?1 AND name=?2 AND tbl_name=?3 AND sql=?4")
 	if err != .None {
 		return 0, err
 	}
 	defer finish(stmt)
-	text := string(name)
-	if rc_error(sqlite3_bind_text(stmt, 1, raw_data(text), i32(len(text)), rawptr(~uintptr(0)))) != .None {
-		return 0, .Io
-	}
-	if rc_error(sqlite3_bind_text(stmt, 2, raw_data(sql), i32(len(sql)), rawptr(~uintptr(0)))) != .None {
-		return 0, .Io
+	parts := [4]cstring{object.kind, object.name, object.table, object.sql}
+	for part, i in parts {
+		text := string(part)
+		if rc_error(sqlite3_bind_text(stmt, i32(i + 1), raw_data(text), i32(len(text)), rawptr(~uintptr(0)))) != .None {
+			return 0, .Io
+		}
 	}
 	rc := sqlite3_step(stmt)
 	if rc != SQLITE_ROW {

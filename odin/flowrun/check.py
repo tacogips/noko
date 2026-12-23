@@ -419,6 +419,7 @@ class Check:
         deps = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
         self.cmd("deps", "flowrun", [sys.executable, deps, "odin/flowrun", "--require", "odin/flowgraph",
                                      "--require", "odin/adapter", "--require", "vendor/miko/agent",
+                                     "--require", "odin/httpgrant",
                                      "--forbid", "odin/cmd", "--forbid", "odin/flowapi", "--forbid", "odin/aicli",
                                      "--forbid", "odin/pdfcli", "--forbid", "odin/cliargs"])
         self.cmd("deps", "noko", [sys.executable, deps, "odin/cmd/noko", "--require", "odin/flowrun",

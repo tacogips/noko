@@ -25,14 +25,20 @@ SEEDS = 20
 STEPS = 30
 WITNESSES = ["wrong_consent_run", "crossed_cursor_run", "activity_pages_run", "stale_edit_run", "competing_order_run",
              "pause_before_admit_run", "admit_before_pause_run", "exact_resume_run", "snooze_bounds_run", "bot_run",
-             "lifecycle_run", "duplicate_request_run"]
+             "lifecycle_run", "duplicate_request_run", "settings_run", "stale_settings_run",
+             "archived_settings_run", "settings_before_admit_run", "admit_before_settings_run"]
 CONTROLS = {
     # mutant: (unit tests that must fail, replay comparison label that must differ)
     "skip_consent": (["consent_must_match_exactly", "reads_refuse_consent_and_writes_need_all_of_it"], "status"),
     "cursor_scope": (["cursor_must_name_the_same_bot_and_topic"], "status"),
     # Only a real store exposes a substituted revision, so replay is the detector.
     "drop_expected": ([], "status"),
+    "collapse_local_only": (["settings_keep_order_and_distinguish_the_three_node_states"], "cur.pol"),
+    # The revision fence of the domain, compiled into the same replay.
+    "stale_bypass": ([], "status"),
 }
+# Controls whose seeded defect is configured outside odin/topiccli.
+CONTROL_DEFINES = {"stale_bypass": "TOPICS_MUTANT"}
 SHARED_FORBID = ["odin/adapter", "vendor/miko", "odin/cmd", "odin/aicli", "odin/connectors", "odin/flowapi", "odin/flowrun",
                  "odin/runhost", "odin/runstore", "odin/runstate", "odin/planhost", "odin/tui", "odin/operator",
                  "odin/localconfig", "odin/workboard/store", "odin/workcli", "odin/memory", "odin/memorycli",
@@ -174,7 +180,7 @@ def main():
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
-                                         f"-define:TOPICCLI_MUTANT={mutant}", f"-out:{binary}"])
+                                         f"-define:{CONTROL_DEFINES.get(mutant, 'TOPICCLI_MUTANT')}={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
             log = evidence / f"control-{mutant}-{trace.stem}.log"
@@ -198,7 +204,7 @@ def main():
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,topiccli"
     for mode, extra in (("none", ["-debug"]), ("speed", [])):
         binary = work / f"noko-{mode}"
-        run("noko-build-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
+        run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])
         driver = work / f"driver-{mode}"
         run("driver-build-" + mode, ["odin", "build", TESTS / "driver", "-vet", "-vet-packages:main,topiccli",

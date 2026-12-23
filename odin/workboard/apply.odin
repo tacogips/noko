@@ -36,6 +36,11 @@ apply :: proc(s: ^State, expected_version: u64, cmd: Command) -> (r: Result) {
 	case Add_Link: do_link(s, c, &r)
 	case Add_Comment: do_comment(s, c, &r)
 	case Promote: do_promote(s, c, &r)
+	case Add_External: do_external(s, c, &r)
+	case Remove_Link: do_unlink(s, c, &r)
+	case Add_Dependency: do_depend(s, c, &r)
+	case Remove_Dependency: do_undepend(s, c, &r)
+	case Unblock: do_unblock(s, c, &r)
 	case: r.reason = .Invalid
 	}
 	if r.reason == .None && r.changed {
@@ -49,6 +54,19 @@ apply :: proc(s: ^State, expected_version: u64, cmd: Command) -> (r: Result) {
 // would bypass the signed table or invalidate a signed fence.
 @(private)
 generic_blocked :: proc(s: ^State, cmd: Command) -> bool {
+	// A running local attempt guards its task the same way.
+	if len(s.attempts) > 0 {
+		id: Task_ID
+		#partial switch c in cmd {
+		case Retitle: id = c.id
+		case Move: id = c.id
+		case Locate: id = c.id
+		case Unlocate: id = c.id
+		case Set_Status: id = c.id
+		case Unblock: id = c.id
+		}
+		if id != 0 && attempt_running(s, id) {return true}
+	}
 	if len(s.handover.tasks) == 0 {return false}
 	#partial switch c in cmd {
 	case Retitle: return is_managed(s, c.id)
@@ -56,6 +74,7 @@ generic_blocked :: proc(s: ^State, cmd: Command) -> bool {
 	case Locate: return is_managed(s, c.id)
 	case Unlocate: return is_managed(s, c.id)
 	case Set_Status: return is_managed(s, c.id)
+	case Unblock: return is_managed(s, c.id)
 	}
 	return false
 }
@@ -119,6 +138,13 @@ push_task :: proc(s: ^State, topic: Topic_ID, kind: Kind, title: string, parent:
 
 @(private)
 do_create :: proc(s: ^State, c: Create, r: ^Result) {
+	create_item(s, c, .Backlog, "", r)
+}
+
+// Shared creation. The initial lane belongs to the new item only. An empty
+// anchor title names the anchor after its topic.
+@(private)
+create_item :: proc(s: ^State, c: Create, initial: Status, anchor_name: string, r: ^Result) {
 	if !topic_valid(c.topic) {r.reason = .Invalid_Topic;return}
 	if c.kind == .Topic {r.reason = .Invalid_Kind;return}
 	if !text_valid(c.title) {r.reason = .Invalid_Text;return}
@@ -150,7 +176,7 @@ do_create :: proc(s: ^State, c: Create, r: ^Result) {
 	anchor_title: string
 	if anchor < 0 {
 		t := c.topic
-		a, aerr := clone_string(topic_string(&t), s.allocator)
+		a, aerr := clone_string(anchor_name != "" ? anchor_name : topic_string(&t), s.allocator)
 		if aerr != .None {
 			delete(title, s.allocator)
 			r.reason = .Out_Of_Memory
@@ -169,6 +195,7 @@ do_create :: proc(s: ^State, c: Create, r: ^Result) {
 	if !registered {append(&s.topics, c.topic)}
 	if anchor < 0 {push_task(s, c.topic, .Topic, anchor_title, 0, 0, r)}
 	id := push_task(s, c.topic, c.kind, title, parent, position, r)
+	s.tasks[len(s.tasks) - 1].status = initial
 	r.task = id
 	r.revision = 0
 	r.changed = true
@@ -196,7 +223,11 @@ elect :: proc(t: ^Task) {
 	best := 0
 	for i in 1 ..< int(t.count) {
 		a, b := t.locations[i], t.locations[best]
-		if a.position < b.position || a.position == b.position && a.parent < b.parent {best = i}
+		less := a.position < b.position || a.position == b.position && a.parent < b.parent
+		when MUTANT == "wrong_election" {
+			less = !less
+		}
+		if less {best = i}
 	}
 	t.locations[best].primary = true
 }
@@ -288,6 +319,12 @@ transition_allowed :: proc(from, to: Status) -> bool {
 	return false
 }
 
+// Statuses that start or finish work need every prerequisite Done.
+@(private)
+gated_status :: proc(to: Status) -> bool {
+	return to == .Todo || to == .In_Progress || to == .Done
+}
+
 @(private)
 do_status :: proc(s: ^State, c: Set_Status, r: ^Result) {
 	idx := find_task(s, c.id)
@@ -296,6 +333,9 @@ do_status :: proc(s: ^State, c: Set_Status, r: ^Result) {
 	if t.revision != c.expected_revision {r.reason = .Stale_Revision;return}
 	if int(c.status) >= LANE_COUNT {r.reason = .Invalid_Status;return}
 	if !transition_allowed(t.status, c.status) {r.reason = .Illegal_Transition;return}
+	if gated_status(c.status) {
+		if why := dependency_gate(s, c.id); why != .None {r.reason = why;return}
+	}
 	if !revision_open(s, idx) {r.reason = .Overflow;return}
 	t.status = c.status
 	touch(s, idx, r)

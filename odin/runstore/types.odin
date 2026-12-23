@@ -14,6 +14,13 @@ MAX_IMAGE_BYTES :: 4455584
 
 Digest :: [32]u8
 
+// Durable framing contract. V1 is the original byte layout and is the zero
+// value so every existing caller keeps it. V2 has its own header, frame and
+// seal tags, allows the Reconcile record and keeps open dispatches uncertain.
+// The contract is chosen at creation and read back from the hashed header.
+// It is never inferred from argv or upgraded in place.
+Contract :: enum u8 {V1, V2}
+
 Reason :: enum u8 {
 	None, Invalid, Busy, Ownership_Lost, Policy, Unsupported, Missing,
 	Incomplete, Identity_Mismatch, Stale, Frozen, Limit, Corrupt,
@@ -48,6 +55,7 @@ Summary :: struct {
 	digest: Digest,
 	terminal: rs.Terminal,
 	mode: Image_Mode, // the image version, normal unless the header says window
+	contract: Contract,
 }
 
 // The coordinator serializes all use. Tokens and cursors never cross processes.
@@ -59,6 +67,10 @@ Owner :: struct {
 	root_device, root_inode: u64,
 	root_uid: u32,
 	live, poisoned, recovery_required: bool,
+	// Set by rebuild when a version two journal holds an open dispatch from an
+	// earlier owner. Only a stop, recovery or reconcile may commit until the
+	// run is terminal.
+	paused_uncertain: bool,
 	active_stamp: Stamp,
 	workspace: ^rs.Workspace,
 	plan: ^fr.Plan,

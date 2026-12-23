@@ -17,11 +17,26 @@ Catalog_Server :: struct {
  // serve options. Empty means no request may assert a permission. The
  // GraphQL stage checks each request subset with planhost.within_ceiling.
  ceiling: []string,
+ // Operator selected private run store for workflowExecution. Empty means no
+ // run permission. Borrowed from argv.
+ run_store: string,
+ // Set after a commit with an unknown outcome. Further registry mutations are
+ // refused until a restart reopens the store.
+ uncertain: bool,
 }
 
 // command is selected by the local host, never taken from a request body.
 catalog_server_grants :: proc(command: string, caller: ^catalog.Caller) -> flowapi.Catalog_Grants {
  if caller == nil || len(caller.principal) == 0 { return {} }
+ // Activation verbs are independent rights outside the catalog verb table.
+ if command == "activate" {
+  if !caller.activate { return {} }
+  return {.Activate}
+ }
+ if command == "deactivate" {
+  if !caller.deactivate { return {} }
+  return {.Deactivate}
+ }
  for descriptor in catalog.cli_descriptors {
   if descriptor.name != command { continue }
   allowed := false
@@ -134,6 +149,7 @@ catalog_server_resolve :: proc(host, principal: rawptr, kind: gql.Op_Kind, field
   }
  }
  if !found || len(server.caller.principal) == 0 { return {}, .Failed }
+ if kind == .Mutation && (action == .Activate || action == .Deactivate) { return catalog_server_activation(server, action, args, arena) }
  if kind == .Mutation { return catalog_server_mutation(server, action, args, arena) }
  if !server.caller.read { return {}, .Failed }
  if action != .List && action != .Versions && action != .Receipt { return catalog_server_resolve_detail(server, action, args, arena) }
@@ -344,6 +360,9 @@ catalog_server_execute_proc :: proc(ctx, principal: rawptr, body: []byte, limits
  if server == nil || server.caller == nil || principal != rawptr(server.caller) {
   return gql.error_response(.Unauthenticated, allocator = allocator), .None
  }
+ // Registry roots have their own schema. A document that does not plan there
+ // falls through to the strict typed route with no effect.
+ if registry, handled := catalog_registry_execute(server, principal, body, limits, allocator); handled { return registry, .None }
  response, ok := catalog_server_execute(server, body, limits, allocator)
  if !ok { return gql.error_response(.Forbidden, allocator = allocator), .None }
  return response, .None

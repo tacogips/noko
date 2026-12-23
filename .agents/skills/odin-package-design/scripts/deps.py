@@ -3,6 +3,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,8 @@ def main():
     parser.add_argument("entry")
     parser.add_argument("--collection", action="append", default=[], metavar="NAME=DIR")
     parser.add_argument("--attribute", action="append", default=[], metavar="NAME")
+    parser.add_argument("--define", action="append", default=[], metavar="NAME=true|false",
+                        help="set a compile-time boolean for the inspected build")
     parser.add_argument("--forbid-tests-under", action="append", default=[], metavar="DIR",
                         help="reject *_test.odin in the production source closure below DIR")
     for rule in ("require", "forbid"):
@@ -39,6 +42,15 @@ def main():
     if any(not name.isidentifier() for name in args.attribute):
         parser.error("expected an attribute name")
     attributes = ["-custom-attribute:" + ",".join(args.attribute)] if args.attribute else []
+    defines, defined = [], set()
+    for item in args.define:
+        match = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)=(true|false)", item)
+        if not match:
+            parser.error("expected --define NAME=true|false")
+        if match[1] in defined:
+            parser.error(f"duplicate --define name: {match[1]}")
+        defined.add(match[1])
+        defines.append("-define:" + item)
     active = root / ".raven"
     candidates = (root / "vendor/raven/cli/build_paths.py", root / "cli/build_paths.py")
     metadata = root / ".gitmodules"
@@ -110,7 +122,7 @@ def main():
     with tempfile.TemporaryDirectory(dir=work, prefix="deps.") as tmp:
         report = Path(tmp) / "files.json"
         status = subprocess.run([
-            "odin", "build", str(entry), *collections, *attributes,
+            "odin", "build", str(entry), *collections, *attributes, *defines,
             "-build-mode:obj", "-no-entry-point",
             f"-out:{tmp}/entry.o", "-export-dependencies:json",
             f"-export-dependencies-file:{report}",

@@ -9,9 +9,9 @@ import fr "../flowrun"
 @(private)
 validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint: Digest) -> (header: rs.Header, summary: Summary, ok: bool) {
 	if len(data) < HEADER_BYTES+SEAL_BYTES || len(data) > MAX_IMAGE_BYTES {return {}, {}, false}
-	h, mode, valid := decode_image_header(data[:HEADER_BYTES])
+	h, contract, mode, valid := decode_header_row(data[:HEADER_BYTES])
 	if !valid {return {}, {}, false}
-	revision, sealed, seal_valid := decode_seal(data[len(data)-SEAL_BYTES:], u64(len(data)))
+	revision, sealed, seal_valid := decode_seal(data[len(data)-SEAL_BYTES:], u64(len(data)), contract)
 	if !seal_valid || checkpoint_revision > revision {return {}, {}, false}
 	digest: Digest
 	terminal := false
@@ -22,7 +22,7 @@ validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint
 	for rev in u64(2)..=revision {
 		offset := HEADER_BYTES + int(rev-2)*FRAME_BYTES
 		frame := data[offset:offset+FRAME_BYTES]
-		next, record, good := scan_frame(frame, digest, h, rev, mode, &pin)
+		next, record, good := scan_frame(frame, digest, h, rev, contract, mode, &pin)
 		if !good || terminal {return {}, {}, false}
 		if record.terminal.cause != .None {
 			terminal = true
@@ -33,7 +33,7 @@ validate_image_envelope :: proc(data: []u8, checkpoint_revision: u64, checkpoint
 	}
 	if digest != sealed {return {}, {}, false}
 	if revision == rs.MAX_REVISION && !terminal {return {}, {}, false}
-	return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode}, true
+	return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode, contract = contract}, true
 }
 
 @(private)
@@ -68,7 +68,7 @@ canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Head
 // These checks are necessary for every canonical record, independently of the
 // plan. Full admission still requires runstate replay of the selected image.
 @(private)
-canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Header, revision: u64, pin: Window_Pin = {}) -> bool {
+canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Header, revision: u64, pin: Window_Pin = {}, contract := Contract.V1) -> bool {
 	if record.issued_count > 2 || record.closed_count > 2 || record.terminal.uncertain_count > 2 {return false}
 	for i in 0..<int(record.issued_count) {
 		if !canonical_key(record.issued[i], header, revision, pin) {return false}
@@ -90,17 +90,27 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		} else if r.failure != .None {return false}
 	}
 	e := record.event
-	if (e.op == .Stop) != (e.reason != .None) || (e.op == .Complete) != (e.outcome != .None) {return false}
+	// Reconcile carries a Failed outcome without being a Complete. It exists
+	// only in version two histories and never carries a stop reason.
+	// Loss carries the Lost outcome without being a Complete. It exists only in
+	// version two histories, names one dispatch and never carries a stop reason.
+	if e.op == .Reconcile {
+		if contract != .V2 || e.outcome != .Failed || e.reason != .None {return false}
+	} else if e.op == .Loss {
+		if contract != .V2 || e.outcome != .Lost || e.reason != .None {return false}
+	} else if (e.op == .Stop) != (e.reason != .None) || (e.op == .Complete) != (e.outcome != .None) {return false}
 	if e.reason == .Exhausted && revision != rs.MAX_REVISION {return false}
 	switch e.op {
 	case .Reserve, .Stop, .Poll, .Recover:
 		if e.key != (rs.Key{}) {return false}
 	case .Replace_Reserve:
-		// Only a monitored header admits it. One old key and one fresh
-		// successor of the same logical ticket with a higher attempt.
-		if !header.monitored || !canonical_key(e.key, header, revision) || record.issued_count != 1 ||
+		// Only a monitored version one header admits it. One old key and one
+		// fresh successor of the same logical ticket with a higher attempt.
+		if contract != .V1 || !header.monitored || !canonical_key(e.key, header, revision) || record.issued_count != 1 ||
 		   record.issued[0].ticket != e.key.ticket || record.issued[0].attempt <= e.key.attempt {return false}
-	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False:
+	case .Prompt_Reject, .Prompt_Retry:
+		return false // only the prompt history admits these, through its own check
+	case .Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False, .Reconcile, .Loss:
 		if !canonical_key(e.key, header, revision, pin) {return false}
 	case: return false
 	}

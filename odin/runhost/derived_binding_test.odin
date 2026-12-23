@@ -261,13 +261,17 @@ unknown_binding_magic_is_refused :: proc(t: ^testing.T) {
 	testing.expect(t, !monitored_accepted, "monitored NOKOHST4 accepted as derived")
 }
 
+plain_build_binding_v1 :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	return build_binding(header, boot, fingerprint)
+}
+
 @(test)
 plain_bindings_keep_their_exact_check :: proc(t: ^testing.T) {
 	boot := arr16(5)
 	fp := arr32(6)
 	header := rs.Header{identity = {run_id = 21, definition = arr32(1)}, limit = 10, start_ms = 100, deadline_ms = 1000, stall_ms = 0}
 	header.identity.policy = policy_digest(fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms)
-	builders := [?]proc(rs.Header, [16]u8, [32]u8) -> ([BINDING_BYTES]u8, bool){build_binding, build_binding_v2, build_binding_v3}
+	builders := [?]proc(rs.Header, [16]u8, [32]u8) -> ([BINDING_BYTES]u8, bool){plain_build_binding_v1, build_binding_v2, build_binding_v3}
 	for build in builders {
 		binding, ok := build(header, boot, fp)
 		testing.expect(t, ok)

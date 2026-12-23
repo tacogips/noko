@@ -10,6 +10,7 @@ package httpturns
 
 import "base:runtime"
 import "../adapter"
+import "../turnprofile"
 
 // Where the endpoint lives. The zero value is Public, the only production mode.
 Mode :: enum u8 {
@@ -48,6 +49,12 @@ endpoint_of :: proc "contextless" (route: adapter.Route) -> (e: Endpoint, ok: bo
 		return Endpoint{route, "https://openrouter.ai/api/v1", "/api/v1", .Bearer}, true
 	}
 	return {}, false
+}
+
+// The shared pure profile of a route. None for every non-HTTP route. The policy
+// package and this host check the same exact base and model grammar through it.
+profile_of_route :: proc "contextless" (route: adapter.Route) -> turnprofile.Profile {
+	return turnprofile.profile_of(adapter.http_provider_name(route))
 }
 
 // The public transport (resolution checked for public unicast addresses,

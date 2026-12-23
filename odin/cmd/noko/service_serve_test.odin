@@ -2,40 +2,103 @@ package main
 
 import operator "../../operator"
 import sm "../../servicemanifest"
+import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
-// Every top-level word the shipped CLI table registers is reserved, so a plugin can
-// never shadow a shipped command. The table is the authoritative source.
-@(test)
-service_reserved_covers_every_shipped_top_level_command :: proc(t: ^testing.T) {
-	seen := 0
+// The reserved plugin names must join every shipped route. Words come from the
+// production dispatch source and the operator registry, never from a copied list.
+
+// Reserved although no route or registry entry starts with it: `ai quota`.
+LEGACY_WORD :: "quota"
+
+MAIN_SOURCE :: #load("main.odin", string)
+
+// Every `args[1] == "word"` comparison outside comments, without options.
+add_dispatch_words :: proc(words: ^map[string]bool) {
+	OPEN :: `args[1] == "`
+	source: string = MAIN_SOURCE
+	for line in strings.split_lines_iterator(&source) {
+		rest := line
+		if comment := strings.index(rest, "//"); comment >= 0 {rest = rest[:comment]}
+		for {
+			start := strings.index(rest, OPEN)
+			if start < 0 {break}
+			rest = rest[start + len(OPEN):]
+			end := strings.index_byte(rest, '"')
+			if end < 0 {break}
+			if end > 0 && rest[0] != '-' {words[rest[:end]] = true}
+			rest = rest[end + 1:]
+		}
+	}
+}
+
+// The second word of every `noko ...` syntax alternative, without options.
+add_registry_words :: proc(t: ^testing.T, words: ^map[string]bool) {
 	for i in 0 ..< operator.count() {
 		e, ok := operator.at(i)
 		testing.expect(t, ok)
-		for alt in strings.split_iterator(&e.syntax, "|") {
+		syntax := e.syntax
+		for alt in strings.split_iterator(&syntax, "|") {
 			rest := strings.trim_space(alt)
 			if !strings.has_prefix(rest, "noko ") {continue}
 			rest = rest[len("noko "):]
 			end := strings.index_byte(rest, ' ')
 			word := rest if end < 0 else rest[:end]
-			if len(word) == 0 || word[0] == '-' {continue}
-			found := false
-			for r in SERVICE_RESERVED {
-				if r == word {found = true}
-			}
-			testing.expectf(t, found, "top-level command %q is missing from SERVICE_RESERVED", word)
-			seen += 1
+			if len(word) > 0 && word[0] != '-' {words[word] = true}
 		}
 	}
-	testing.expect(t, seen > 0)
-	for word in ([?]string{"topic", "events"}) {
-		found := false
-		for r in SERVICE_RESERVED {
-			if r == word {found = true}
-		}
-		testing.expectf(t, found, "%q must be reserved", word)
+}
+
+service_reserves :: proc(word: string) -> bool {
+	for r in SERVICE_RESERVED {
+		if r == word {return true}
 	}
+	return false
+}
+
+expect_reserved_words :: proc(t: ^testing.T) {
+	dispatch := make(map[string]bool, allocator = context.temp_allocator)
+	registry := make(map[string]bool, allocator = context.temp_allocator)
+	add_dispatch_words(&dispatch)
+	add_registry_words(t, &registry)
+	testing.expect(t, len(dispatch) > 0 && len(registry) > 0)
+	for word in dispatch {
+		testing.expectf(t, service_reserves(word), "dispatched command %q is missing from SERVICE_RESERVED", word)
+	}
+	for word in registry {
+		testing.expectf(t, service_reserves(word), "registered command %q is missing from SERVICE_RESERVED", word)
+	}
+	for word in ([?]string{LEGACY_WORD, "topic", "events"}) {
+		testing.expectf(t, service_reserves(word), "%q must be reserved", word)
+	}
+	for word, i in SERVICE_RESERVED {
+		testing.expectf(t, word == LEGACY_WORD || word in dispatch || word in registry, "%q has no owner", word)
+		if i > 0 {testing.expectf(t, SERVICE_RESERVED[i - 1] < word, "%q is out of order or repeated", word)}
+	}
+	testing.expect(t, len(SERVICE_RESERVED) <= sm.MAX_LIST)
+}
+
+// Every shipped top-level word is reserved, so a plugin can never shadow a shipped
+// command. The word checks hold in every build. A Darwin test build also runs the
+// loader refusals, so the named selection of this test exercises them.
+@(test)
+service_reserved_covers_every_shipped_top_level_command :: proc(t: ^testing.T) {
+	expect_reserved_words(t)
+	when ODIN_OS == .Darwin && ODIN_TEST {
+		expect_reservation_refusals(t)
+	}
+}
+
+// `gc` is routed outside the operator table, so it needs its own reservation check.
+@(test)
+service_reserved_keeps_the_gc_command :: proc(t: ^testing.T) {
+	found := 0
+	for r in SERVICE_RESERVED {
+		if r == "gc" {found += 1}
+	}
+	testing.expect_value(t, found, 1)
 }
 
 @(test)
@@ -116,5 +179,99 @@ service_serve_reserved_names_have_no_repeats :: proc(t: ^testing.T) {
 		for b in SERVICE_RESERVED[i + 1:] {
 			testing.expect(t, a != b)
 		}
+	}
+}
+
+// In-memory service root, so the loader refusals below need no disk and no host.
+@(private = "file")
+memory_read :: proc(data: rawptr, rel: string, limit: int, a: mem.Allocator) -> ([]byte, sm.Read_Status) {
+	files := (^map[string]string)(data)
+	text, found := files[rel]
+	if !found {return nil, .Missing}
+	if len(text) > limit {return nil, .Too_Large}
+	bytes, err := make([]byte, len(text), a)
+	if err != nil {return nil, .Out_Of_Memory}
+	copy(bytes, text)
+	return bytes, .Ok
+}
+
+// The host pin map with the given package digest.
+@(private = "file")
+memory_pins :: proc(digest: sm.Digest) -> string {
+	HEAD :: `{"version":1,"sources":[{"key":"local","kind":"local","dir":"local"},` +
+	`{"key":"pkg","kind":"package","dir":"pkg","id":"acme","version":"1.2.0","digest":"`
+	digits := "0123456789abcdef"
+	hex: [2 * len(sm.Digest)]u8
+	for v, i in digest {
+		hex[2 * i] = digits[v >> 4]
+		hex[2 * i + 1] = digits[v & 15]
+	}
+	return strings.concatenate({HEAD, string(hex[:]), `"}]}`}, context.temp_allocator)
+}
+
+// One package action and one local command with the given spellings, loaded and
+// compiled with the shipped reservation list.
+@(private = "file")
+expect_plugin_spelling :: proc(t: ^testing.T, command, alias, workflow: string, want: sm.Source_Error, want_detail: sm.Error) {
+	INDEX_HEAD :: `{"version":1,"package_root":"pkg","local_root":"local","sources":[` +
+	`{"key":"pkg","kind":"package","dir":"pkg","id":"acme","version":"1.2.0","operations":[{"kind":"action","name":"fetch","input":"a","output":"b"}]},` +
+	`{"key":"local","kind":"local","dir":"local","id":"local","version":"0.1.0","operations":[{"kind":"command","name":"`
+	INDEX_TAIL :: `","input":"a","output":"b"}]}]}`
+
+	package_text := "id = \"acme\"\nversion = \"1.2.0\"\n\n[[actions]]\nname = \"fetch\"\nentrypoint = \"bin/fetch\"\nscopes = [\"read\"]\n"
+	if workflow != "" {package_text = fmt.tprintf("%sworkflows = [\"%s\"]\n", package_text, workflow)}
+	local_text := fmt.tprintf("id = \"local\"\nversion = \"0.1.0\"\n\n[[commands]]\nname = \"%s\"\nentrypoint = \"bin/go\"\nscopes = [\"read\"]\n", command)
+	if alias != "" {local_text = fmt.tprintf("%saliases = [\"%s\"]\n", local_text, alias)}
+
+	files := make(map[string]string, allocator = context.temp_allocator)
+	files[sm.INDEX_NAME] = strings.concatenate({INDEX_HEAD, command, INDEX_TAIL}, context.temp_allocator)
+	files[sm.PINS_NAME] = memory_pins({})
+	files["pkg/noko-plugin.toml"] = package_text
+	files["pkg/bin/fetch"] = "fetch"
+	files["local/noko-plugin.toml"] = local_text
+	files["local/bin/go"] = "go"
+	fs := sm.Fs{data = &files, read = memory_read}
+
+	// A workflow collision refuses at load. Every other case gets its real pin, so
+	// a refusal cannot come from a digest mismatch.
+	loaded, load_error := sm.load(fs, SERVICE_RESERVED[:])
+	if load_error == .None {
+		digest, found := sm.source_digest_of(loaded.sources, "pkg")
+		testing.expect(t, found)
+		sm.close_loaded(&loaded)
+		files[sm.PINS_NAME] = memory_pins(digest)
+	}
+
+	service, err, detail := sm.open_service(fs, .Darwin, SERVICE_RESERVED[:])
+	testing.expectf(
+		t,
+		err == want && detail == want_detail,
+		"command %q alias %q workflow %q gave %v %v",
+		command, alias, workflow, err, detail,
+	)
+	if err == .None {sm.close_service(&service)}
+}
+
+// `run`, `setup` and `workflow-call` are routed by main.odin, so no plugin may
+// spell a command, alias or workflow like them.
+@(test)
+service_reserved_blocks_integrated_cli_entry_points :: proc(t: ^testing.T) {
+	dispatch := make(map[string]bool, allocator = context.temp_allocator)
+	add_dispatch_words(&dispatch)
+
+	// Without this control every refusal below could come from a broken fixture.
+	expect_plugin_spelling(t, "collect", "gather", "tidy", .None, .None)
+
+	for word in ([?]string{"run", "setup", "workflow-call"}) {
+		testing.expectf(t, word in dispatch, "%q is not routed", word)
+		found := 0
+		for r in SERVICE_RESERVED {
+			if r == word {found += 1}
+		}
+		testing.expectf(t, found == 1, "%q is reserved %d times", word, found)
+
+		expect_plugin_spelling(t, word, "", "", .Compile, .Reserved_Alias)
+		expect_plugin_spelling(t, "collect", word, "", .Compile, .Reserved_Alias)
+		expect_plugin_spelling(t, "collect", "", word, .Duplicate, .None)
 	}
 }

@@ -146,6 +146,31 @@ slot_has_fixed_length_for_every_decimal_width :: proc(t: ^testing.T) {
 	testing.expect(t, !cs_fill_slot(exact[:], 0x1_0000_0000), "above u32")
 }
 
+@(test)
+a_finished_head_replaces_the_dispatch_only_for_resume :: proc(t: ^testing.T) {
+	c := fresh(t)
+	testing.expect(t, !cs_observe_terminal(&c, 7, 12, true), "observation needs a reservation")
+	testing.expect(t, cs_reserve(&c, 7))
+	before := c
+	testing.expect(t, !cs_observe_terminal(&c, 8, 12, true))
+	testing.expect(t, !cs_observe_terminal(&c, 7, 11, true))
+	testing.expect(t, !cs_observe_terminal(&c, 7, 12, false))
+	testing.expect_value(t, c, before)
+	testing.expect(t, cs_observe_terminal(&c, 7, 12, true) && cs_invariant(&c))
+	testing.expect(t, !cs_observe_terminal(&c, 7, 12, true), "observed once")
+	testing.expect(t, !cs_dispatch(&c, 7), "no write after an observation")
+	testing.expect(t, cs_reply(&c, 7) && cs_invariant(&c))
+	testing.expect(t, !cs_reply(&c, 7))
+	for op in ([]Operation{.Cancel, .Continue, .Rerun}) {
+		d := fresh(t, op)
+		testing.expect(t, cs_reserve(&d, 7))
+		testing.expect(t, !cs_observe_terminal(&d, 7, 12, true))
+	}
+	late := fresh(t)
+	testing.expect(t, cs_reserve(&late, 7) && cs_observe_terminal(&late, 7, 12, true) && cs_retire(&late))
+	testing.expect(t, !cs_reply(&late, 7), "late success")
+}
+
 // Exhaustive reachability over every transition: the count order always holds.
 @(test)
 exhaustive_walk_preserves_the_invariant :: proc(t: ^testing.T) {
@@ -158,6 +183,8 @@ exhaustive_walk_preserves_the_invariant :: proc(t: ^testing.T) {
 		Settle_Refused,
 		Reply,
 		Retire,
+		Observe,
+		Observe_Stale,
 	}
 	visited := 0
 	walk :: proc(t: ^testing.T, start: Control, depth: int, visited: ^int) {
@@ -177,9 +204,11 @@ exhaustive_walk_preserves_the_invariant :: proc(t: ^testing.T) {
 			case .Settle_Refused: ok = cs_settle(&n, 7, false)
 			case .Reply: ok = cs_reply(&n, 7)
 			case .Retire: ok = cs_retire(&n)
+			case .Observe: ok = cs_observe_terminal(&n, 7, 12, true)
+			case .Observe_Stale: ok = cs_observe_terminal(&n, 7, 13, true)
 			}
 			if !ok { testing.expect_value(t, n, c) }
-			if s == .Admit_Bad_Revision { testing.expect(t, !ok) }
+			if s == .Admit_Bad_Revision || s == .Observe_Stale { testing.expect(t, !ok) }
 			walk(t, n, depth - 1, visited)
 		}
 	}

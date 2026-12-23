@@ -17,7 +17,10 @@ package eventstore
 // Points: receive-write, receive-committed, issue-before, issue-write,
 // issue-committed, stage-written, publish-linked, publish-synced,
 // mark-before, ack-verified, ack-write, ack-committed, occurrence-write,
-// occurrence-binding, occurrence-commit, occurrence-committed.
+// occurrence-binding, occurrence-commit, occurrence-committed, hook-migrate,
+// hook-repair, hook-before, hook-write, hook-committed. Bound stores add
+// arm-before, arm-write, arm-committed, link-before, mark-committed,
+// reconcile-write and reconcile-committed.
 
 import "base:intrinsics"
 import "core:sys/posix"

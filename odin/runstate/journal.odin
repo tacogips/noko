@@ -35,15 +35,24 @@ Terminal :: struct {
 	uncertain_count: u32,
 }
 
-// Park and the two answers are wire tags 7, 8 and 9 (see wait.odin). Tags 10
-// and 11 are reserved for Reconcile and Loss of another checkout and are never
-// accepted here.
+// Park and the two answers are wire tags 7, 8 and 9 (see wait.odin). Reconcile
+// and Loss are tags 10 and 11.
+// Reconcile and Loss exist only in version two histories. Version one codecs
+// reject them. Loss records that this coordinator lost the result of one
+// dispatched effect while its issuance cannot be excluded. It carries the Lost
+// outcome, closes nothing and grants nothing. A definite failure stays Complete
+// with Failed and a proven nonlaunch stays Complete with Internal.
 // Replace_Reserve (12) is the monitored-only edge from a Dispatched entry to a
 // Reserved successor of the same logical ticket. The key names the old
 // attempt and the record issues the new one. Legacy headers reject it.
+// Prompt_Reject (13) and Prompt_Retry (14) exist only under a prompt_retry
+// header (see prompt_retry.odin). No store admits them until it defines a new
+// binding version.
 Operation :: enum u8 {
 	Reserve, Dispatch, Progress, Complete, Stop, Poll, Recover, Park, Answer_True, Answer_False,
-	Replace_Reserve = 12,
+	Reconcile = 10, Loss = 11, Replace_Reserve = 12,
+	Prompt_Reject = 13,
+	Prompt_Retry = 14,
 }
 Outcome :: enum u8 {None, Success, Failed, Internal, Out_Of_Memory, Cancelled, Timeout, Lost}
 Stop_Reason :: enum u8 {None, Cancel, Clock_Lost, Internal, Out_Of_Memory, Exhausted}
@@ -92,8 +101,10 @@ Workspace :: struct {
 	active_n: int,
 	receipts: [fr.MAX_BUDGET]Receipt,
 	terminal: Terminal,
+	pause_uncertain: bool, // version two contract, fixed at creation, never inferred
 	source_step: u32,
 	wait: Wait,
+	prompt: Prompt_State,
 	input: Ref,
 	slots: [fr.MAX_ITEMS]Ref,
 	text: [fr.MAX_JOINED_BYTES]u8,

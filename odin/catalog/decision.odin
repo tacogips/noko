@@ -14,9 +14,11 @@ Head :: struct {
  live: bool,
  user_owned: bool,
  claimed: bool,
+ // Zero means active, so every legacy and imported head starts active.
+ inactive: bool,
 }
 
-Intent :: enum { Import, Update, Restore, Delete }
+Intent :: enum { Import, Update, Restore, Delete, Consolidate }
 Decision_Error :: enum { None, Reserved, Missing, Conflict, Pinned, Invalid_Target, Full }
 Facts :: struct {
  exists: bool,
@@ -39,6 +41,8 @@ decide :: proc(head: Head, intent: Intent, expected: Snapshot, facts: Facts) -> 
   key.sequence = 1
   return {.None, {key = key, ordinal = facts.ordinal, live = true, user_owned = true}}
  }
+ // Consolidation has its own rule in decide_consolidation.
+ if intent == .Consolidate { return {.Reserved, {}} }
  if !facts.exists { return {.Missing, {}} }
  if !head.user_owned || head.claimed { return {.Reserved, {}} }
  if head.key != expected { return {.Conflict, {}} }

@@ -21,8 +21,13 @@ reserve_directory :: proc(owner: ^Owner, token, id: u64) -> (fd: i32, status: St
  }
  // Sync the reservation before any journal can be selected. An error is not
  // permission to remove the entry or try the same ID again.
- if posix.fsync(posix.FD(owner.root_fd)) != .OK {status.reason = .IO; return}
- dir := posix.openat(posix.FD(owner.root_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ synced := posix.fsync(posix.FD(owner.root_fd)) == .OK
+ when RUNHOST_DRIVER {
+  if probe_fault("run_sync") {synced = false}
+ }
+ if !synced {status.reason = .IO; return}
+ when RUNHOST_DRIVER {probe_cut("synced_run")}
+ dir := sys_openat(posix.FD(owner.root_fd), path, {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if dir < 0 {status.reason = .IO; return}
  keep := false
  defer if !keep {posix.close(dir)}

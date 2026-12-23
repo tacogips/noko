@@ -15,9 +15,9 @@ EARLIER = "claude-sonnet-5-5"
 CURRENT = "claude-sonnet-5-6"
 
 # Checked-in files outside the copied directories that odin/ sources `#load`.
-LOADED_FILES = ("examples/workflows/fanout.json",)
+LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.sql")
 # The one production line that names the active fixed Claude model.
-MODEL_FILE = "odin/modelswitch/profile.odin"
+MODEL_FILE = "odin/profilemodels/models.odin"
 MODEL_LINE = f'CLAUDE_PROFILE_MODEL :: "{CURRENT}"'
 # The one production line that frames the model into a launch fingerprint.
 FINGERPRINT_FILE = "odin/runhost/profile.odin"

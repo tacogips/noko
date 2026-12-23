@@ -1,0 +1,489 @@
+package gmail
+
+import "core:strings"
+import "core:testing"
+
+@(private = "file")
+grant :: proc(op: Operation, expires: i64 = 100) -> Grant {
+	return Grant{account = "acct1", op = op, readonly = true, expires = expires, store_read = true, store_write = true}
+}
+
+@(private = "file")
+read_grants := [?]Grant {
+	{account = "acct1", op = .Message_Get, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Messages_List, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Messages_Search, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Collect, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Resume, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Digest, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Profile, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Labels, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Thread_Get, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Threads_List, readonly = true, expires = 100, store_read = true, store_write = true},
+	{account = "acct1", op = .Attachment_Get, readonly = true, expires = 100, store_read = true, store_write = true},
+}
+
+@(private = "file")
+trusted :: proc(now: i64 = 10) -> Context {
+	return Context{principal = "p1", grants = read_grants[:], now = now}
+}
+
+@(test)
+parse_accepts_each_read_route :: proc(t: ^testing.T) {
+	req, st := parse({"message", "get", "--account", "acct1", "--id", "fixture-1"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.op, Operation.Message_Get)
+	testing.expect_value(t, req.id, "fixture-1")
+	req, st = parse({"messages", "search", "--account", "acct1", "--q", "from:a b", "--first", "100", "--after", "tok"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.first, 100)
+	testing.expect_value(t, req.after, "tok")
+	req, st = parse({"messages", "list", "--account", "acct1"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.first, DEFAULT_FIRST)
+	_, st = parse({"collect", "--account", "acct1", "--q", "x"})
+	testing.expect_value(t, st, Status.Ok)
+	_, st = parse({"digest", "--account", "acct1", "--q", "x"})
+	testing.expect_value(t, st, Status.Ok)
+}
+
+@(test)
+parse_refuses_malformed_arguments :: proc(t: ^testing.T) {
+	cases := [?][]string {
+		{"message", "get", "--account", "acct1"},
+		{"message", "get", "--account", "acct1", "--id", "../other"},
+		{"message", "get", "--account", "acct1", "--id", "a?fields=all"},
+		{"message", "get", "--account", "acct1", "--id", ""},
+		{"message", "get", "--id", "x"},
+		{"message", "get", "--account", "acct1", "--account", "acct1", "--id", "x"},
+		{"message", "get", "--account", "acct1", "--id", "x", "--first", "3"},
+		{"messages", "list", "--account", "acct1", "--first", "0"},
+		{"messages", "list", "--account", "acct1", "--first", "101"},
+		{"messages", "list", "--account", "acct1", "--first", "1x"},
+		{"messages", "list", "--account", "acct1", "--bogus", "1"},
+		{"messages", "list", "--account", "acct1", "--after"},
+		{"messages", "search", "--account", "acct1"},
+		{"collect", "--account", "acct1"},
+		{"digest", "--account", "acct1", "--q", "x", "--after", "t"},
+		{"profile", "--account", "acct1", "--id", "x"},
+	}
+	for c in cases {
+		_, st := parse(c)
+		testing.expect_value(t, st, Status.Invalid)
+	}
+	long := strings.repeat("a", MAX_ID + 1, context.temp_allocator)
+	_, st := parse({"message", "get", "--account", "acct1", "--id", long})
+	testing.expect_value(t, st, Status.Invalid)
+	_, st = parse({"message", "get", "--account", "acct1", "--id", strings.repeat("a", MAX_ID, context.temp_allocator)})
+	testing.expect_value(t, st, Status.Ok)
+	big := strings.repeat("q", MAX_TEXT + 1, context.temp_allocator)
+	_, st = parse({"messages", "search", "--account", "acct1", "--q", big})
+	testing.expect_value(t, st, Status.Invalid)
+}
+
+@(test)
+parse_separates_missing_from_denied :: proc(t: ^testing.T) {
+	_, st := parse({})
+	testing.expect_value(t, st, Status.Missing)
+	_, st = parse({"nonsense"})
+	testing.expect_value(t, st, Status.Missing)
+	_, st = parse({"message", "frobnicate"})
+	testing.expect_value(t, st, Status.Missing)
+	for name in ([]string{"send", "draft", "mailbox", "raw", "delete", "modify"}) {
+		_, st = parse({name, "--account", "acct1"})
+		testing.expect_value(t, st, Status.Denied)
+	}
+}
+
+@(test)
+admit_needs_exact_grant_scope_and_time :: proc(t: ^testing.T) {
+	req, _ := parse({"message", "get", "--account", "acct1", "--id", "m1"})
+	testing.expect_value(t, admit(nil, req, true), Status.Denied)
+	empty := Context{principal = "", grants = read_grants[:], now = 1}
+	testing.expect_value(t, admit(&empty, req, true), Status.Denied)
+	ctx := trusted()
+	testing.expect_value(t, admit(&ctx, req, true), Status.Ok)
+	// The grant expires at 100. Expiry is exclusive.
+	ctx.now = 99
+	testing.expect_value(t, admit(&ctx, req, true), Status.Ok)
+	ctx.now = 100
+	testing.expect_value(t, admit(&ctx, req, true), Status.Denied)
+	testing.expect_value(t, authority_of(&ctx, req), Authority.Expired)
+	// Another account selector gets nothing.
+	other, _ := parse({"message", "get", "--account", "acct2", "--id", "m1"})
+	ctx.now = 10
+	testing.expect_value(t, admit(&ctx, other, true), Status.Denied)
+	// Missing readonly scope.
+	weak := [?]Grant{{account = "acct1", op = .Message_Get, readonly = false, expires = 100}}
+	wctx := Context{principal = "p1", grants = weak[:], now = 1}
+	testing.expect_value(t, admit(&wctx, req, true), Status.Denied)
+	// Duplicate matching grants are ambiguous.
+	dup := [?]Grant{grant(.Message_Get), grant(.Message_Get)}
+	dctx := Context{principal = "p1", grants = dup[:], now = 1}
+	testing.expect_value(t, admit(&dctx, req, true), Status.Denied)
+}
+
+@(test)
+admit_checks_nested_and_store_authority :: proc(t: ^testing.T) {
+	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
+	ctx := trusted()
+	testing.expect_value(t, admit(&ctx, req, true), Status.Ok)
+	// Collection needs list and get reads, not only its own grant.
+	only := [?]Grant{grant(.Collect), grant(.Messages_List)}
+	octx := Context{principal = "p1", grants = only[:], now = 1}
+	testing.expect_value(t, admit(&octx, req, true), Status.Denied)
+	nostore := [?]Grant {
+		{account = "acct1", op = .Collect, readonly = true, expires = 100, store_write = false},
+		grant(.Messages_List),
+		grant(.Message_Get),
+	}
+	nctx := Context{principal = "p1", grants = nostore[:], now = 1}
+	testing.expect_value(t, admit(&nctx, req, true), Status.Denied)
+	// Expiry of only a nested read still refuses.
+	nested := [?]Grant{grant(.Collect), grant(.Messages_List, 5), grant(.Message_Get)}
+	xctx := Context{principal = "p1", grants = nested[:], now = 5}
+	testing.expect_value(t, admit(&xctx, req, true), Status.Denied)
+}
+
+@(test)
+admit_reports_unimplemented_after_authority :: proc(t: ^testing.T) {
+	ctx := trusted()
+	// Without a transport a read is unimplemented and a digest still runs.
+	get, _ := parse({"message", "get", "--account", "acct1", "--id", "m1"})
+	testing.expect_value(t, admit(&ctx, get, false), Status.Unimplemented)
+	dig, _ := parse({"digest", "--account", "acct1", "--q", "x"})
+	testing.expect_value(t, admit(&ctx, dig, false), Status.Ok)
+	// Authority is checked first. A route without grants is denied not unimplemented,
+	// with or without a transport, for every read route.
+	bare := Context{principal = "p1", now = 10}
+	all_reads := [?][]string {
+		{"message", "get", "--account", "acct1", "--id", "m1"},
+		{"profile", "--account", "acct1"},
+		{"labels", "--account", "acct1"},
+		{"thread", "get", "--account", "acct1", "--id", "t1"},
+		{"threads", "list", "--account", "acct1"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1"},
+	}
+	for args in all_reads {
+		req, pst := parse(args)
+		testing.expect_value(t, pst, Status.Ok)
+		testing.expect_value(t, admit(&bare, req, true), Status.Denied)
+		testing.expect_value(t, admit(&bare, req, false), Status.Denied)
+		testing.expect_value(t, admit(nil, req, true), Status.Denied)
+	}
+}
+
+@(test)
+parse_accepts_and_refuses_the_five_read_routes :: proc(t: ^testing.T) {
+	req, st := parse({"profile", "--account", "acct1"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.op, Operation.Profile)
+	req, st = parse({"labels", "--account", "acct1"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.op, Operation.Labels)
+	req, st = parse({"thread", "get", "--account", "acct1", "--id", "thread-1"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.op, Operation.Thread_Get)
+	testing.expect_value(t, req.id, "thread-1")
+	req, st = parse({"threads", "list", "--account", "acct1", "--first", "2", "--after", "tp1", "--q", "x"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.op, Operation.Threads_List)
+	testing.expect_value(t, req.first, 2)
+	testing.expect_value(t, req.after, "tp1")
+	testing.expect_value(t, req.q, "x")
+	req, st = parse({"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1"})
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, req.op, Operation.Attachment_Get)
+	testing.expect_value(t, req.message, "m1")
+	testing.expect_value(t, req.id, "a1")
+	cases := [?][]string {
+		// An attachment is only reachable through its message.
+		{"attachment", "get", "--account", "acct1", "--id", "a1"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1"},
+		{"attachment", "get", "--account", "acct1", "--message", "../m", "--id", "a1"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a?1"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1", "--first", "2"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1", "--after", "t"},
+		{"message", "get", "--account", "acct1", "--id", "m1", "--message", "m2"},
+		{"thread", "get", "--account", "acct1"},
+		{"thread", "get", "--account", "acct1", "--id", "a/b"},
+		{"thread", "get", "--account", "acct1", "--id", "t1", "--first", "2"},
+		{"thread", "get", "--account", "acct1", "--id", "t1", "--after", "t"},
+		{"profile", "--account", "acct1", "--first", "2"},
+		{"profile", "--account", "acct1", "--after", "t"},
+		{"labels", "--account", "acct1", "--first", "2"},
+		{"labels", "--account", "acct1", "--id", "x"},
+		{"threads", "list", "--account", "acct1", "--first", "0"},
+		{"threads", "list", "--account", "acct1", "--first", "101"},
+		{"threads", "list", "--account", "acct1", "--id", "t1"},
+		{"threads", "list", "--account", "acct1", "--after"},
+		{"threads", "list"},
+		{"threads"},
+		{"thread"},
+		{"attachment"},
+	}
+	for c in cases {
+		_, bad := parse(c)
+		testing.expectf(t, bad == .Invalid || bad == .Missing, "%v gave %v", c, bad)
+	}
+	// Both words of a two word route are required and exact.
+	_, st = parse({"threads", "get", "--account", "acct1", "--id", "t1"})
+	testing.expect_value(t, st, Status.Missing)
+	_, st = parse({"thread", "list", "--account", "acct1"})
+	testing.expect_value(t, st, Status.Missing)
+}
+
+@(test)
+admit_runs_each_new_route_only_with_a_transport :: proc(t: ^testing.T) {
+	ctx := trusted()
+	routes := [?][]string {
+		{"profile", "--account", "acct1"},
+		{"labels", "--account", "acct1"},
+		{"thread", "get", "--account", "acct1", "--id", "t1"},
+		{"threads", "list", "--account", "acct1"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1"},
+	}
+	for args in routes {
+		req, pst := parse(args)
+		testing.expect_value(t, pst, Status.Ok)
+		testing.expect(t, has_transport_route(req.op))
+		// With the authorized fixture transport the route runs. Without one it is
+		// the ordinary refusal and nothing else.
+		testing.expectf(t, admit(&ctx, req, true) == .Ok, "%v with a transport", args)
+		testing.expectf(t, admit(&ctx, req, false) == .Unimplemented, "%v without a transport", args)
+		// Authority comes first at the exact expiry and for another account.
+		expired := trusted(100)
+		testing.expectf(t, admit(&expired, req, true) == .Denied, "%v at expiry", args)
+		other := req
+		other.account = "acct2"
+		testing.expectf(t, admit(&ctx, other, true) == .Denied, "%v for another account", args)
+		// Reads of the store grant nothing here. A grant for another operation does not carry over.
+		one := [?]Grant{grant(.Profile)}
+		wrong := Context{principal = "p1", grants = one[:], now = 10}
+		if req.op != .Profile {
+			testing.expectf(t, admit(&wrong, req, true) == .Denied, "%v with only a profile grant", args)
+		}
+		// Two matching grants are ambiguous and refuse.
+		twice := [?]Grant{grant(req.op), grant(req.op)}
+		dup := Context{principal = "p1", grants = twice[:], now = 10}
+		testing.expectf(t, admit(&dup, req, true) == .Denied, "%v with duplicate grants", args)
+	}
+	// These routes never need store authority and never touch the store.
+	for op in ([]Operation{.Profile, .Labels, .Thread_Get, .Threads_List, .Attachment_Get}) {
+		testing.expect(t, !writes_store(op) && !reads_store(op))
+	}
+	testing.expect(t, !has_transport_route(.None))
+}
+
+@(test)
+targets_are_exact_and_encoded_once :: proc(t: ^testing.T) {
+	target, ok := message_target("fixture-1", context.temp_allocator)
+	testing.expect(t, ok)
+	testing.expect_value(t, target, "/gmail/v1/users/me/messages/fixture-1?format=metadata&fields=id%2CthreadId%2Csnippet")
+	_, bad := message_target("../other", context.temp_allocator)
+	testing.expect(t, !bad)
+	list, lok := list_target(25, "tok en", "a&b=c", true, context.temp_allocator)
+	testing.expect(t, lok)
+	testing.expect_value(t, list, "/gmail/v1/users/me/messages?maxResults=25&pageToken=tok%20en&q=a%26b%3Dc&fields=messages%28id%2CthreadId%29%2CnextPageToken")
+	_, big := list_target(101, "", "", false, context.temp_allocator)
+	testing.expect(t, !big)
+}
+
+@(test)
+message_projection_drops_extra_fields_and_checks_identity :: proc(t: ^testing.T) {
+	good := `{"id":"fixture-1","threadId":"thread-1","snippet":"synthetic","payload":{"headers":[{"name":"X"}]}}`
+	m, st := project_message(transmute([]u8)good, "fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
+	b := strings.builder_make(context.temp_allocator)
+	message_json(&b, m)
+	testing.expect_value(t, strings.to_string(b), `{"id":"fixture-1","threadId":"thread-1","snippet":"synthetic"}`)
+	_, st = project_message(transmute([]u8)good, "fixture-2", context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+	missing := `{"id":"fixture-1","threadId":"thread-1"}`
+	_, st = project_message(transmute([]u8)missing, "fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+	empty_thread := `{"id":"fixture-1","threadId":"","snippet":"s"}`
+	_, st = project_message(transmute([]u8)empty_thread, "fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+	_, st = project_message(transmute([]u8)string("[]"), "fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+	huge := make([]u8, MAX_METADATA + 1, context.temp_allocator)
+	_, st = project_message(huge, "fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Limit)
+	deep := strings.repeat("[", MAX_JSON_DEPTH + 1, context.temp_allocator)
+	_, st = project_message(transmute([]u8)deep, "fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+}
+
+@(test)
+list_projection_checks_tokens_and_counts :: proc(t: ^testing.T) {
+	body := `{"messages":[{"id":"a","threadId":"t1","extra":1},{"id":"b","threadId":"t1"}],"nextPageToken":"n1"}`
+	refs, next, st := project_refs(transmute([]u8)body, 25, context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, len(refs), 2)
+	testing.expect_value(t, next, "n1")
+	_, _, st = project_refs(transmute([]u8)body, 1, context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+	empty_token := `{"messages":[],"nextPageToken":""}`
+	_, _, st = project_refs(transmute([]u8)empty_token, 25, context.temp_allocator)
+	testing.expect_value(t, st, Status.Bad_Response)
+	last := `{}`
+	refs, next, st = project_refs(transmute([]u8)last, 25, context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, len(refs), 0)
+	testing.expect_value(t, next, "")
+}
+
+@(private)
+items :: proc(ids: ..string) -> []Item {
+	out := make([]Item, len(ids), context.temp_allocator)
+	for id, i in ids {
+		out[i] = Item{id, strings.concatenate({"t-", id}, context.temp_allocator), strings.concatenate({"s-", id}, context.temp_allocator)}
+	}
+	return out
+}
+
+@(private = "file")
+step :: proc(c: ^Collection, ids: []string, next: string, auth: Authority = .Granted, cancelled := false) -> Status {
+	st := page_admit(c, auth, cancelled)
+	if st != .Ok {return st}
+	return page_commit(c, Page{gen = c.gen, cursor = c.cursor, items = items(..ids), next = next}, auth, cancelled)
+}
+
+@(test)
+pages_commit_the_union_and_advance_once :: proc(t: ^testing.T) {
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	testing.expect_value(t, step(&c, {"A", "B"}, "p2"), Status.Ok)
+	testing.expect_value(t, c.gen, u64(1))
+	testing.expect_value(t, c.cursor, "p2")
+	testing.expect_value(t, step(&c, {"B", "C", "C"}, ""), Status.Ok)
+	testing.expect_value(t, c.gen, u64(2))
+	testing.expect_value(t, len(c.rows), 3)
+	testing.expect(t, c.done)
+	testing.expect_value(t, c.calls, u64(2))
+	testing.expect_value(t, step(&c, {"D"}, ""), Status.Complete)
+	testing.expect_value(t, c.calls, u64(2))
+	testing.expect_value(t, len(c.rows), 3)
+}
+
+@(test)
+every_refusal_preserves_rows_and_head :: proc(t: ^testing.T) {
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	testing.expect_value(t, step(&c, {"A"}, "p2"), Status.Ok)
+	testing.expect_value(t, step(&c, {"B"}, "p3"), Status.Ok)
+	rows, gen, cursor, hist := len(c.rows), c.gen, strings.clone(c.cursor, context.temp_allocator), len(c.cursors)
+	same := proc(t: ^testing.T, c: ^Collection, rows: int, gen: u64, cursor: string, hist: int) {
+		testing.expect_value(t, len(c.rows), rows)
+		testing.expect_value(t, c.gen, gen)
+		testing.expect_value(t, c.cursor, cursor)
+		testing.expect_value(t, len(c.cursors), hist)
+	}
+	testing.expect_value(t, step(&c, {"X"}, "p4", .Denied), Status.Denied)
+	same(t, &c, rows, gen, cursor, hist)
+	testing.expect_value(t, step(&c, {"X"}, "p4", .Expired), Status.Denied)
+	same(t, &c, rows, gen, cursor, hist)
+	testing.expect_value(t, step(&c, {"X"}, "p4", .Granted, true), Status.Cancelled)
+	same(t, &c, rows, gen, cursor, hist)
+	// A cursor cycle back to p2, an earlier consumed token, is refused.
+	testing.expect_value(t, step(&c, {"X"}, "p2"), Status.Cycle)
+	same(t, &c, rows, gen, cursor, hist)
+	// A self cycle is refused.
+	testing.expect_value(t, step(&c, {"X"}, "p3"), Status.Cycle)
+	same(t, &c, rows, gen, cursor, hist)
+	// Stale generation and stale cursor are refused.
+	stale := page_commit(&c, Page{gen = gen - 1, cursor = c.cursor, items = items("X"), next = "p9"}, .Granted, false)
+	testing.expect_value(t, stale, Status.Stale)
+	stale = page_commit(&c, Page{gen = gen, cursor = "p1", items = items("X"), next = "p9"}, .Granted, false)
+	testing.expect_value(t, stale, Status.Stale)
+	same(t, &c, rows, gen, cursor, hist)
+	// Authority lost between the read and the commit.
+	testing.expect_value(t, page_admit(&c, .Granted, false), Status.Ok)
+	late := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = items("X"), next = "p9"}, .Expired, false)
+	testing.expect_value(t, late, Status.Denied)
+	same(t, &c, rows, gen, cursor, hist)
+	// Cancellation observed after the read and before the commit.
+	cancel_late := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = items("X"), next = "p9"}, .Granted, true)
+	testing.expect_value(t, cancel_late, Status.Cancelled)
+	same(t, &c, rows, gen, cursor, hist)
+	// Inconsistent identity of one message is refused.
+	clash := [?]Item{{"A", "other-thread", "s-A"}}
+	bad := page_commit(&c, Page{gen = gen, cursor = c.cursor, items = clash[:], next = "p9"}, .Granted, false)
+	testing.expect_value(t, bad, Status.Duplicate)
+	same(t, &c, rows, gen, cursor, hist)
+}
+
+@(test)
+digest_is_stable_across_arrival_order :: proc(t: ^testing.T) {
+	a := collection_make(context.allocator)
+	defer collection_destroy(&a)
+	b := collection_make(context.allocator)
+	defer collection_destroy(&b)
+	testing.expect_value(t, step(&a, {"m2", "m1"}, "x"), Status.Ok)
+	testing.expect_value(t, step(&a, {"m3"}, ""), Status.Ok)
+	testing.expect_value(t, step(&b, {"m3", "m1"}, "y"), Status.Ok)
+	testing.expect_value(t, step(&b, {"m2", "m1"}, ""), Status.Ok)
+	da := digest(&a, context.temp_allocator)
+	db := digest(&b, context.temp_allocator)
+	testing.expect_value(t, da, db)
+	testing.expect(t, strings.contains(da, `"messages":3`))
+	testing.expect(t, strings.contains(da, `"threads":3`))
+	testing.expect(t, !strings.contains(da, "\"x\""))
+}
+
+@(test)
+text_summary_follows_the_reference_bounds :: proc(t: ^testing.T) {
+	text := "  Invoice \n\t number   7  "
+	testing.expect_value(t, text_summary(transmute([]u8)text, context.temp_allocator), "Invoice number 7")
+	// A code point split by the 256000 byte cap is dropped.
+	data := make([]u8, MAX_TEXT_PREFIX + 1, context.temp_allocator)
+	for i in 0 ..< len(data) {data[i] = 'a'}
+	data[MAX_TEXT_PREFIX - 1] = 0xE3
+	data[MAX_TEXT_PREFIX] = 0x81
+	out := text_summary(data, context.temp_allocator)
+	testing.expect_value(t, len(out), MAX_SUMMARY_SCALARS)
+	cut := []u8{'o', 'k', 0xE3, 0x81}
+	testing.expect_value(t, text_summary(cut, context.temp_allocator), "ok")
+	// An invalid interior byte is replaced.
+	bad := []u8{'a', 0xFF, 'b'}
+	testing.expect_value(t, text_summary(bad, context.temp_allocator), "a�b")
+	// Precedence is billing, contract, incident, report.
+	testing.expect_value(t, classify_text("Quarterly REPORT of an INCIDENT under CONTRACT with INVOICE"), "billing")
+	testing.expect_value(t, classify_text("contract incident report"), "contract")
+	testing.expect_value(t, classify_text("incident report"), "incident_report")
+	testing.expect_value(t, classify_text("a report"), "report")
+	testing.expect_value(t, classify_text("hello"), "text_attachment")
+}
+
+@(test)
+shipping_status_codes_are_distinct :: proc(t: ^testing.T) {
+	testing.expect_value(t, exit_code(.Ok), 0)
+	testing.expect_value(t, exit_code(.Missing), 2)
+	testing.expect_value(t, exit_code(.Invalid), 2)
+	testing.expect_value(t, exit_code(.Denied), 3)
+	testing.expect_value(t, exit_code(.Unimplemented), 4)
+	testing.expect_value(t, exit_code(.Cancelled), 6)
+	testing.expect_value(t, exit_code(.Auth), 5)
+}
+
+when FIXTURE {
+	@(test)
+	oauth_fixture_rejects_unsafe_responses :: proc(t: ^testing.T) {
+		body, _ := fixture_oauth_response("good")
+		tok, exp, st := parse_oauth(body, 10)
+		testing.expect_value(t, st, Status.Ok)
+		testing.expect_value(t, tok, FIXTURE_TOKEN)
+		testing.expect_value(t, exp, i64(3610))
+		for name in ([]string{"overprivileged", "expired"}) {
+			b, _ := fixture_oauth_response(name)
+			_, _, st = parse_oauth(b, 10)
+			testing.expect_value(t, st, Status.Denied)
+		}
+		for name in ([]string{"empty_token", "no_token", "wrong_type", "mismatched", "malformed"}) {
+			b, _ := fixture_oauth_response(name)
+			_, _, st = parse_oauth(b, 10)
+			testing.expect(t, st != .Ok)
+		}
+	}
+}

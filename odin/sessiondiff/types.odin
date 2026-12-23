@@ -34,6 +34,8 @@ Policy :: struct {
 	limit:       u32,
 	deadline_ms: u64,
 	stall_ms:    u64,
+	// Version two (pause-uncertain) durable contract. Compared as policy.
+	v2:          bool,
 }
 
 // A key with run identity removed and the ticket mapped to its row alignment.

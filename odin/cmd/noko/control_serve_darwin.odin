@@ -15,12 +15,18 @@ package main
 // order are those of the runtime host and live in oneshot_darwin.odin. The
 // optional GRANT is the separate launch consent of the CLI and is never
 // inferred from the bearer, the environment or the write scope.
+//
+// The public session mutations stopSession, resumeSession and continueSession
+// use the same host with a workflow ID operand. Their GraphQL side is in
+// session_mutations_darwin.odin.
 
 import "core:mem"
 import "core:time"
 import cs "../../controlsession"
 import pdfcli "../../pdfcli"
 import runhost "../../runhost"
+import sm "../../sessionmutations"
+import tr "../../typedrun"
 import "../../../vendor/odin-graphql/graphql/transport"
 
 CONTROL_SERVE_USAGE :: "usage: noko workflow serve --control ID --store ROOT --once --allow cancel|resume|continue --if-revision R [--question-id Q] [GRANT]\n"
@@ -42,18 +48,36 @@ Only the named mutation is mounted. The answer is true or false and both
 continue. The result is one String, the confirmed revision in decimal. A
 refused, stale, busy, unconfirmed or expired operation answers with a fixed
 error and no data. After a lost reply, inspect with "noko session status".
+
+Session mutations on a run bound to the workflow ID W:
+  --allow stopSession --if-revision R --workflow-id W
+  --allow resumeSession --if-revision R --workflow-id W [GRANT]
+  --allow continueSession --if-revision R --workflow-id W [GRANT]
+  --allow continueSession --if-revision R --workflow-id W --question-id Q GRANT
+Mutation: stopSession(input: {workflowId: "W", sessionId: "ID"})
+          resumeSession(input: {workflowId: "W", sessionId: "ID"})
+            { result { accepted status diagnostics } sessionId status
+              lineage { sessionId parentSessionId rootSessionId entryMode sourceStepId } }
+          continueSession(input: {workflowId: "W", sessionId: "ID", input: {}})
+            { accepted status diagnostics }
+With Q the input is {answer: true} or {answer: false}. Reasons, manager
+sessions, acknowledgements and other input are refused before any read.
 `
 
 Control_Serve_Options :: struct {
 	req:           runhost.Request,
 	revision_text: string, // borrowed from argv
 	question:      string, // borrowed from argv
+	session:       bool, // a public session mutation
+	verb:          sm.Verb,
+	workflow_id:   string, // borrowed from argv
+	session_text:  string, // borrowed from argv
 }
 
 @(private = "file")
 control_serve_reserved :: proc(tok: string) -> bool {
 	switch tok {
-	case "--control", "--runtime", "--catalog", "--store", "--once", "--allow", "--if-revision", "--question-id", "--run-id", "--answer", "--help":
+	case "--control", "--runtime", "--catalog", "--store", "--once", "--allow", "--if-revision", "--question-id", "--workflow-id", "--run-id", "--answer", "--help":
 		return true
 	}
 	return false
@@ -66,15 +90,30 @@ control_serve_parse :: proc(tail: []string) -> (opts: Control_Serve_Options, hel
 		return {}, false, false
 	}
 	op: runhost.Operation
+	verb: sm.Verb
+	session := false
 	switch tail[6] {
 	case "cancel": op = .Cancel
 	case "resume": op = .Resume
 	case "continue": op = .Continue
+	case SESSION_STOP_FIELD: op, verb, session = .Cancel, .Stop, true
+	case SESSION_RESUME_FIELD: op, verb, session = .Resume, .Resume, true
+	case SESSION_CONTINUE_FIELD: op, verb, session = .Resume, .Continue, true
 	case: return {}, false, false
 	}
 	rest := 9
-	question := ""
-	if op == .Continue {
+	question, workflow := "", ""
+	if session {
+		if len(tail) < 11 || tail[9] != "--workflow-id" || !tr.name_valid(tail[10]) { return {}, false, false }
+		workflow = tail[10]
+		rest = 11
+		// A question turns an empty continuation into an answer.
+		if verb == .Continue && len(tail) > rest && tail[rest] == "--question-id" {
+			if len(tail) < rest + 2 || len(tail[rest + 1]) == 0 { return {}, false, false }
+			op, question = .Continue, tail[rest + 1]
+			rest += 2
+		}
+	} else if op == .Continue {
 		if len(tail) < 12 || tail[9] != "--question-id" { return {}, false, false }
 		question = tail[10]
 		rest = 11
@@ -85,7 +124,7 @@ control_serve_parse :: proc(tail: []string) -> (opts: Control_Serve_Options, hel
 	}
 	req, req_ok := runhost.control_request(op, tail[1], tail[3], tail[8], question, grant)
 	if !req_ok { return {}, false, false }
-	return Control_Serve_Options{req = req, revision_text = tail[8], question = question}, false, true
+	return Control_Serve_Options{req = req, revision_text = tail[8], question = question, session = session, verb = verb, workflow_id = workflow, session_text = tail[1]}, false, true
 }
 
 Control_Serve :: struct {
@@ -102,7 +141,6 @@ control_serve_identify :: proc(ctx: rawptr, headers: []transport.Header, arena: 
 	return oneshot_identify(&serve.shot, headers, arena)
 }
 
-@(private = "file")
 control_serve_close :: proc(serve: ^Control_Serve) {
 	// Expiry, stop or release retires the write authority first.
 	_ = cs.cs_retire(&serve.server.ctl)
@@ -135,6 +173,7 @@ control_serve_main :: proc(tail: []string) -> int {
 
 @(private = "file")
 control_serve_run :: proc(opts: Control_Serve_Options, start: time.Tick) -> int {
+	if opts.session { return session_mutation_serve_run(opts, start) }
 	serve: Control_Serve
 	defer mem.zero_explicit(&serve, size_of(serve))
 	if !control_server_init(&serve.server, opts.req, opts.revision_text, opts.question, control_run_native, nil) {

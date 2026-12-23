@@ -309,7 +309,212 @@ reload_keeps_last_good_snapshot :: proc(t: ^testing.T) {
 	testing.expect(t, !has)
 }
 
+// Exact bytes of one settings file.
+settings_text :: proc(path: cstring, buf: ^[MAX_SETTINGS_BYTES]u8) -> string {
+	fd := posix.open(path, {})
+	if fd < 0 {return ""}
+	defer posix.close(fd)
+	n := posix.read(fd, raw_data(buf[:]), uint(len(buf)))
+	if n < 0 {return ""}
+	return string(buf[:n])
+}
+
+LEGACY_IMAGE :: "artifact_root=beta\nrevision=1\nrun_store=alpha\nformat=1\n"
+
+@(test)
+color_line_is_optional_canonical_and_single :: proc(t: ^testing.T) {
+	old, r := parse_settings(transmute([]u8)string(LEGACY_IMAGE))
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, old.color, Color.Unset)
+	testing.expect_value(t, color_text(old.color), "system")
+	image: [MAX_SETTINGS_BYTES]u8
+	first := initial_settings()
+	n := render_settings(&first, &image)
+	testing.expect_value(t, string(image[:n]), "format=1\nrevision=1\n")
+
+	Case :: struct {text: string, color: Color}
+	for c in ([]Case{
+		{"format=1\nrevision=2\ncolor_scheme=light\n", .Light},
+		{"color_scheme=dark\nformat=1\nrevision=2\nrun_store=a\n", .Dark},
+		{"format=1\ncolor_scheme=system\nrevision=2\n", .System},
+	}) {
+		s, pr := parse_settings(transmute([]u8)c.text)
+		testing.expectf(t, pr == .None && s.color == c.color, "%q", c.text)
+		m := render_settings(&s, &image)
+		again, ar := parse_settings(image[:m])
+		testing.expect_value(t, ar, Reason.None)
+		testing.expect_value(t, again, s)
+	}
+	s, _ := parse_settings(transmute([]u8)string("format=1\nrevision=3\ncolor_scheme=system\nartifact_root=b\n"))
+	m := render_settings(&s, &image)
+	testing.expect_value(t, string(image[:m]), "format=1\nrevision=3\nartifact_root=b\ncolor_scheme=system\n")
+
+	for bad in ([]string{"DARK", "Dark", " dark", "dark ", "blue", "", "d\u00e1rk"}) {
+		text := [128]u8{}
+		k := copy(text[:], "format=1\nrevision=1\ncolor_scheme=")
+		k += copy(text[k:], bad)
+		text[k] = '\n'
+		_, pr := parse_settings(text[:k + 1])
+		testing.expectf(t, pr == .Invalid, "%q", bad)
+	}
+	_, r = parse_settings(transmute([]u8)string("format=1\nrevision=1\ncolor_scheme=dark\ncolor_scheme=dark\n"))
+	testing.expect_value(t, r, Reason.Invalid)
+}
+
+@(test)
+appearance_admission_and_decision :: proc(t: ^testing.T) {
+	change, r := admit_appearance("dev", "dev", "5", "DaRk")
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, change, Appearance_Change{color = .Dark, expected = 5})
+	_, r = admit_appearance("dev", "Dev", "5", "dark")
+	testing.expect_value(t, r, Reason.Bad_Profile)
+	for bad in ([]string{"", "0", "05", "18446744073709551616"}) {
+		_, r = admit_appearance("dev", "dev", bad, "dark")
+		testing.expectf(t, r == .Bad_Revision, "%q", bad)
+	}
+	for bad in ([]string{"", "blue", " dark", "dark ", "d\u00e1rk", "systemsystem"}) {
+		_, r = admit_appearance("dev", "dev", "5", bad)
+		testing.expectf(t, r == .Bad_Value, "%q", bad)
+	}
+	_, r = admit_appearance("dev", "dev", "18446744073709551615", "dark")
+	testing.expect_value(t, r, Reason.Exhausted)
+
+	cur := Settings{revision = 5}
+	_ = set_leaf(&cur.run_store, "alpha")
+	_ = set_leaf(&cur.artifact_root, "beta")
+	next, dr := decide_appearance(cur, "dev", "dev", change)
+	testing.expect_value(t, dr, Reason.None)
+	want := cur
+	want.revision, want.color = 6, .Dark
+	testing.expect_value(t, next, want)
+	// The same color still advances once.
+	same, sr := decide_appearance(next, "dev", "dev", {color = .Dark, expected = 6})
+	testing.expect_value(t, sr, Reason.None)
+	testing.expect_value(t, same.revision, u64(7))
+	_, dr = decide_appearance(next, "dev", "dev", change)
+	testing.expect_value(t, dr, Reason.Stale)
+	_, dr = decide_appearance(cur, "dev", "other", change)
+	testing.expect_value(t, dr, Reason.Bad_Profile)
+	top := Settings{revision = max(u64)}
+	_, dr = decide_appearance(top, "dev", "dev", {color = .Dark, expected = max(u64)})
+	testing.expect_value(t, dr, Reason.Exhausted)
+	_, dr = decide_appearance(top, "dev", "dev", change)
+	testing.expect_value(t, dr, Reason.Stale)
+	// A changed color under the same revision is a rollback for reload.
+	changed := cur
+	changed.color = .Light
+	testing.expect_value(t, decide_reload(true, cur, changed), Reason.Rollback)
+}
+
+@(test)
+appearance_publishes_once_and_preserves_leaves :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture(t, &tmpl, "/lc-color-XXXXXX")
+	pbuf: [posix.PATH_MAX + 1]u8
+	ibuf: [MAX_SETTINGS_BYTES]u8
+	loc := must_loc(t, root, "dev")
+	testing.expect(t, posix.mkdir(path_in(&pbuf, root, "/dev"), transmute(posix.mode_t)u16(0o700)) == .OK)
+	testing.expect(t, write_raw(path_in(&pbuf, root, "/dev/settings"), LEGACY_IMAGE, 0o600))
+	st := open_state(loc)
+	testing.expect_value(t, reload(&st), Reason.None)
+	_, r := inspect(&loc)
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, settings_text(path_in(&pbuf, root, "/dev/settings"), &ibuf), LEGACY_IMAGE)
+
+	s, wr := set_appearance(&loc, "dev", {color = .Dark, expected = 1})
+	testing.expect_value(t, wr, Reason.None)
+	testing.expect_value(t, s.revision, u64(2))
+	testing.expect_value(t, settings_text(path_in(&pbuf, root, "/dev/settings"), &ibuf), "format=1\nrevision=2\nrun_store=alpha\nartifact_root=beta\ncolor_scheme=dark\n")
+	testing.expect_value(t, reload(&st), Reason.None)
+	s, wr = set_appearance(&loc, "dev", {color = .Dark, expected = 2})
+	testing.expect_value(t, wr, Reason.None)
+	testing.expect_value(t, s.revision, u64(3))
+	// Set keeps the color and its presence.
+	s, wr = set(&loc, .Run_Store, "gamma", 3)
+	testing.expect_value(t, wr, Reason.None)
+	testing.expect_value(t, s.color, Color.Dark)
+	testing.expect_value(t, reload(&st), Reason.None)
+	// An older image with another color is refused and the snapshot stays.
+	testing.expect(t, posix.unlink(path_in(&pbuf, root, "/dev/settings")) == .OK)
+	testing.expect(t, write_raw(path_in(&pbuf, root, "/dev/settings"), "format=1\nrevision=4\ncolor_scheme=light\n", 0o600))
+	testing.expect_value(t, reload(&st), Reason.Rollback)
+	snap, ok := current(&st)
+	testing.expect(t, ok && snap.settings.color == .Dark && snap.settings.revision == 4)
+}
+
+@(test)
+appearance_refusals_preserve_bytes :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture(t, &tmpl, "/lc-color-no-XXXXXX")
+	pbuf: [posix.PATH_MAX + 1]u8
+	ibuf: [MAX_SETTINGS_BYTES]u8
+	loc := must_loc(t, root, "dev")
+	change := Appearance_Change{color = .Dark, expected = 1}
+	_, r := set_appearance(&loc, "dev", change)
+	testing.expect_value(t, r, Reason.Missing)
+	stat: posix.stat_t
+	testing.expect(t, posix.stat(path_in(&pbuf, root, "/dev"), &stat) != .OK, "a refusal creates nothing")
+	_, ir := init(&loc)
+	testing.expect_value(t, ir, Reason.None)
+	before := "format=1\nrevision=1\n"
+	_, r = set_appearance(&loc, "sibling", change)
+	testing.expect_value(t, r, Reason.Bad_Profile)
+	_, r = set_appearance(&loc, "dev", {color = .Dark, expected = 2})
+	testing.expect_value(t, r, Reason.Stale)
+	_, r = set_appearance(&loc, "dev", {color = .Unset, expected = 1})
+	testing.expect_value(t, r, Reason.Bad_Value)
+	_, r = set_appearance(&loc, "dev", {color = .Dark, expected = 0})
+	testing.expect_value(t, r, Reason.Bad_Revision)
+
+	held := posix.open(path_in(&pbuf, root, "/dev"), {})
+	testing.expect(t, held >= 0 && lc_flock(i32(held), 2 | 4) == 0)
+	_, r = set_appearance(&loc, "dev", change)
+	testing.expect_value(t, r, Reason.Busy)
+	posix.close(held)
+	testing.expect_value(t, settings_text(path_in(&pbuf, root, "/dev/settings"), &ibuf), before)
+
+	testing.expect(t, posix.unlink(path_in(&pbuf, root, "/dev/settings")) == .OK)
+	testing.expect(t, write_raw(path_in(&pbuf, root, "/dev/settings"), "garbage\n", 0o600))
+	_, r = set_appearance(&loc, "dev", change)
+	testing.expect_value(t, r, Reason.Invalid)
+	testing.expect_value(t, settings_text(path_in(&pbuf, root, "/dev/settings"), &ibuf), "garbage\n")
+
+	testing.expect(t, posix.unlink(path_in(&pbuf, root, "/dev/settings")) == .OK)
+	testing.expect(t, write_raw(path_in(&pbuf, root, "/dev/settings"), "format=1\nrevision=18446744073709551615\n", 0o600))
+	_, r = set_appearance(&loc, "dev", {color = .Dark, expected = max(u64)})
+	testing.expect_value(t, r, Reason.Exhausted)
+}
+
 when FAULTS {
+	@(test)
+	appearance_faults_keep_or_publish_whole_images :: proc(t: ^testing.T) {
+		tmpl: [posix.PATH_MAX + 1]u8
+		root := fixture(t, &tmpl, "/lc-color-fault-XXXXXX")
+		pbuf: [posix.PATH_MAX + 1]u8
+		ibuf: [MAX_SETTINGS_BYTES]u8
+		loc := must_loc(t, root, "dev")
+		_, r := init(&loc)
+		testing.expect_value(t, r, Reason.None)
+		change := Appearance_Change{color = .Dark, expected = 1}
+		for f in ([]Fault{.Create, .Write, .File_Sync, .Rename}) {
+			inject_fault(f)
+			_, wr := set_appearance(&loc, "dev", change)
+			testing.expectf(t, wr == .IO, "%v -> %v", f, wr)
+			testing.expect_value(t, settings_text(path_in(&pbuf, root, "/dev/settings"), &ibuf), "format=1\nrevision=1\n")
+		}
+		inject_fault(.Dir_Sync)
+		_, r = set_appearance(&loc, "dev", change)
+		testing.expect_value(t, r, Reason.Uncertain)
+		testing.expect_value(t, settings_text(path_in(&pbuf, root, "/dev/settings"), &ibuf), "format=1\nrevision=2\ncolor_scheme=dark\n")
+		// No staging debris is left after the failures.
+		dir := posix.opendir(path_in(&pbuf, root, "/dev"))
+		if dir == nil {testing.fail_now(t, "cannot list the profile")}
+		names := 0
+		for posix.readdir(dir) != nil {names += 1}
+		posix.closedir(dir)
+		testing.expect_value(t, names, 3) // ".", ".." and settings
+	}
+
 	@(test)
 	faults_leave_target_unchanged :: proc(t: ^testing.T) {
 		tmpl: [posix.PATH_MAX + 1]u8

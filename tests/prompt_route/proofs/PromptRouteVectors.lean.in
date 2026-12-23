@@ -1,0 +1,78 @@
+
+-- Appended to PromptRoute.lean. The grid, order and line format of
+-- replay/vectors.odin.
+open PromptRoute
+
+def base (refusal : Bool) : Input :=
+  { rejection := if refusal then 2 else 1, launches := if refusal then 1 else 0,
+    stopRefused := refusal, terminal := refusal, cleanup := refusal, effects := 1,
+    repaired := false, body := 1, assembly := 2, inputRev := 3, frame := 200,
+    newBody := 4, newAssembly := 5, newInputRev := 7, newFrame := 150,
+    boundGrant := 9, suppliedGrant := 9, consent := true, ownerOk := true, revoked := false,
+    cancelled := false, expired := false, finalLimit := 160, scheduler := 1, charged := 0,
+    stepLimit := 4, ceiling := 6, renewed := 0, stopped := false, allowanceUsed := 0,
+    maxReplacements := 1, attempt := 1, maxAttempts := 2, room := true }
+
+def vary (v : Input) : Nat → Input
+  | 1 => { v with rejection := 0 }
+  | 2 => { v with launches := v.launches + 1 }
+  | 3 => { v with stopRefused := !v.stopRefused }
+  | 4 => { v with terminal := false }
+  | 5 => { v with cleanup := false }
+  | 6 => { v with effects := 0 }
+  | 7 => { v with effects := 2 }
+  | 8 => { v with repaired := true }
+  | 9 => { v with cancelled := true }
+  | 10 => { v with expired := true }
+  | 11 => { v with ownerOk := false }
+  | 12 => { v with revoked := true }
+  | 13 => { v with consent := false }
+  | 14 => { v with boundGrant := 0, suppliedGrant := 0 }
+  | 15 => { v with suppliedGrant := 8 }
+  | 16 => { v with newBody := 0 }
+  | 17 => { v with newAssembly := 0 }
+  | 18 => { v with newInputRev := 0 }
+  | 19 => { v with newFrame := 0 }
+  | 20 => { v with newBody := v.body }
+  | 21 => { v with newAssembly := v.assembly }
+  | 22 => { v with newInputRev := v.inputRev }
+  | 23 => { v with stopped := true }
+  | 24 => { v with allowanceUsed := 1 }
+  | 25 => { v with attempt := 2 }
+  | 26 => { v with room := false }
+  | 27 => { v with ceiling := 3 }
+  | 28 => { v with ceiling := 257 }
+  | 29 => { v with stepLimit := 0 }
+  | 30 => { v with scheduler := 18446744073709551615, charged := 1 }
+  | _ => v
+
+def bit (b : Bool) : Nat := if b then 1 else 0
+
+def emit (kind : String) (i j k l m : Nat) (v : Input) : IO Unit :=
+  let after := { reserve v with newBody := 6 }
+  let consumed := accept v && !accept after
+  IO.println s!"V {kind} {i} {j} {k} {l} {m} {bit (accept v)} {limit v} {bit consumed}"
+
+def indexed (xs : List Nat) : List (Nat × Nat) := (List.range xs.length).zip xs
+
+def grid : IO Unit := do
+  for r in List.range 2 do
+    for i in List.range 31 do
+      emit "G" r i 0 0 0 (vary (base (r == 1)) i)
+  let used := [0, 3, 4, 5, 18446744073709551614, 18446744073709551615]
+  let renewed := [0, 3, 4, 5, 6, 7]
+  let limits := [0, 4]
+  let ceilings := [3, 4, 6, 256, 257]
+  for (i, u) in indexed used do
+    for charged in List.range 2 do
+      for (m, k) in indexed renewed do
+        for (j, bound) in indexed limits do
+          for (l, ceiling) in indexed ceilings do
+            emit "C" i charged m j l
+              { base false with scheduler := u, charged := charged, renewed := k,
+                                stepLimit := bound, ceiling := ceiling }
+  for (i, frame) in indexed [0, 199, 200, 201] do
+    for (j, bound) in indexed [0, 1, 199, 200, 262144, 262145] do
+      emit "F" i j 0 0 0 { base false with newFrame := frame, finalLimit := bound }
+
+#eval grid

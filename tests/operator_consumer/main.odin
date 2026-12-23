@@ -128,7 +128,11 @@ WANT :: [?]string {
 // leaves are 91 to 95, workflow rerun is 96, session lineage is 97, topic is 98, serve
 // generation is 99 and the event occurrence leaf is 100. The installed loopback hosts and
 // local continue are 101 to 107. These 108 are the base. Managed grants are 108 to 112
-// and local delegation is 113 and 114. Worker placement is 115 to 118, last. The total is 119.
+// and local delegation is 113 and 114. Worker placement is 115 to 118. The five local storage
+// verbs are 119 to 123 in the storagecli verb order. Event reconciliation is 124,
+// hook intake 125, the search index 126 to 129 and the routine registry 130 to
+// 138. Work deliverables are 139 to 141, the work hierarchy and prerequisite actions
+// 142 to 147 and manual workflow reconcile is 148, last. The total is 149.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -158,8 +162,25 @@ OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
 // Installed loopback hosts and local continue are appended at 101 to 107.
 SERVE_ORDINAL :: 101
 BASE_COUNT :: 108
-TOTAL_COUNT :: 119
+TOTAL_COUNT :: 149
 WORKER_ORDINAL :: 115
+STORAGE_ORDINAL :: 119
+STORAGE_COUNT :: 5
+// The segments appended behind storage.
+RECONCILE_ORDINAL :: 124
+HOOK_ORDINAL :: 125
+INDEX_ORDINAL :: 126
+INDEX_COUNT :: 4
+ROUTINE_ORDINAL :: 130
+ROUTINE_COUNT :: 9
+// Typed local work deliverables follow routine serving at 139 to 141.
+DELIVERABLE_ORDINAL :: 139
+DELIVERABLE_COUNT :: 3
+// Work hierarchy and prerequisite actions follow at 142 to 147.
+TREE_ORDINAL :: DELIVERABLE_ORDINAL + DELIVERABLE_COUNT
+TREE_COUNT :: 6
+// Manual workflow reconcile is last.
+WORKFLOW_RECONCILE_ORDINAL :: TREE_ORDINAL + TREE_COUNT
 
 // The appended rows, authored here apart from the registry, in index order from 108.
 Extension_Row :: struct {
@@ -173,7 +194,7 @@ Extension_Row :: struct {
 }
 
 @(rodata)
-EXTENSION := [11]Extension_Row {
+EXTENSION := [41]Extension_Row {
 	{108, .Service_Key_Issue, "noko.service.key.issue", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
 	{109, .Service_Key_Inspect, "noko.service.key.inspect", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 	{110, .Service_Key_Revoke, "noko.service.key.revoke", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
@@ -185,6 +206,36 @@ EXTENSION := [11]Extension_Row {
 	{116, .Worker_Resume, "noko.worker.resume", .Worker, {.Reads_Store, .Writes_Store, .Launches}, .Store_Launch, .Json},
 	{117, .Worker_Cancel, "noko.worker.cancel", .Worker, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 	{118, .Worker_Inspect, "noko.worker.inspect", .Worker, {.Reads_Store}, .None, .Json},
+	{119, .Storage_Put, "noko.storage.put", .Storage, {.Reads_Local, .Reads_Store, .Writes_Store}, .Store_Write, .Line},
+	{120, .Storage_Get, "noko.storage.get", .Storage, {.Reads_Store}, .Store_Read, .Stream},
+	{121, .Storage_Head, "noko.storage.head", .Storage, {.Reads_Store}, .Store_Read, .Line},
+	{122, .Storage_List, "noko.storage.list", .Storage, {.Reads_Store}, .Store_Read, .Report},
+	{123, .Storage_Delete, "noko.storage.delete", .Storage, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
+	{124, .Events_Reconcile, "noko.events.reconcile", .Events, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{125, .Hook_Intake, "noko.hook.intake", .Hook, {.Reads_Store, .Writes_Store, .Listens}, .Loopback, .Json},
+	{126, .Search_Index_Rebuild, "noko.search-index.rebuild", .Search_Index, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{127, .Search_Index_Sync, "noko.search-index.sync", .Search_Index, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{128, .Search_Index_Status, "noko.search-index.status", .Search_Index, {.Reads_Store}, .None, .Report},
+	{129, .Search_Index_Query, "noko.search-index.query", .Search_Index, {.Reads_Store}, .None, .Report},
+	{130, .Routine_Create, "noko.routine.create", .Routine, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{131, .Routine_Inspect, "noko.routine.inspect", .Routine, {.Reads_Store}, .None, .Json},
+	{132, .Routine_List, "noko.routine.list", .Routine, {.Reads_Store}, .None, .Json},
+	{133, .Routine_Disable, "noko.routine.disable", .Routine, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{134, .Routine_Set_Status, "noko.routine.set-status", .Routine, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{135, .Routine_Set_Overlap_Policy, "noko.routine.set-overlap-policy", .Routine, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{136, .Routine_Complete, "noko.routine.complete", .Routine, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{137, .Routine_Delete, "noko.routine.delete", .Routine, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{138, .Serve_Routine, "noko.routine.serve", .Routine, {.Reads_Store, .Writes_Store, .Listens}, .Loopback, .Stream},
+	{139, .Work_Deliverable_Record, "noko.work.deliverable-record", .Handover, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{140, .Work_Deliverable_List, "noko.work.deliverable-list", .Handover, {.Reads_Store}, .None, .Report},
+	{141, .Work_Deliverable_Verify, "noko.work.deliverable-verify", .Handover, {.Reads_Store}, .None, .Report},
+	{142, .Work_Tree, "noko.work.tree", .Work, {.Reads_Store}, .None, .Report},
+	{143, .Work_Dependencies, "noko.work.dependencies", .Work, {.Reads_Store}, .None, .Report},
+	{144, .Work_Unlink, "noko.work.unlink", .Work, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{145, .Work_Depend, "noko.work.depend", .Work, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{146, .Work_Undepend, "noko.work.undepend", .Work, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{147, .Work_Unblock, "noko.work.unblock", .Work, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
+	{148, .Workflow_Reconcile, "noko.workflow.reconcile", .Durable, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 }
 
 // The fourteen catalog verbs, written here independently of the registry.
@@ -239,7 +290,10 @@ main :: proc() {
 		"noko.workflow.catalog.exports", "noko.workflow.serve.", "noko.workflow.serve.catalog.x", "noko.catalog.import",
 		// Family prefixes and edit-operation names are not registry entries.
 		"noko.service", "noko.service.key", "noko.workflow.serve.managed", "noko.specialist.delegate", "noko.drone.cancel",
-		"noko.worker", "noko.worker.", "noko.worker.__child", "noko.worker.child"}) {
+		"noko.worker", "noko.worker.", "noko.worker.__child", "noko.worker.child",
+		"noko.events.reconcile.retry", "noko.events.reconciles", "noko.hook", "noko.hook.", "noko.hook.intake.once",
+		"noko.search-index", "noko.search-index.", "noko.search-index.query ",
+		"noko.routine", "noko.routine.", "noko.routine.serve "}) {
 		_, hit := operator.lookup(key)
 		expect(!hit, "ambiguous or unknown %q matched", key)
 	}
@@ -271,6 +325,10 @@ main :: proc() {
 	expect(ws_ok && ws.effect == {.Reads_Store, .Listens} && int(ws.op) == WORK_SERVICE_ORDINAL, "work service effects or ordinal")
 	expect(ws_ok && ws.syntax == "noko work serve --store ROOT --topic TOPIC --once", "work service syntax")
 	expect(want[WORK_SERVICE_ORDINAL] == "noko.work.serve", "work service ID is not at its pinned ordinal")
+	rc, rc_ok := operator.at(WORKFLOW_RECONCILE_ORDINAL)
+	expect(rc_ok && rc.id == "noko.workflow.reconcile" && rc.group == .Durable && rc.grant == .Store_Write, "workflow reconcile entry at %d", WORKFLOW_RECONCILE_ORDINAL)
+	expect(rc_ok && rc.effect == {.Reads_Store, .Writes_Store} && int(rc.op) == WORKFLOW_RECONCILE_ORDINAL, "workflow reconcile effects or ordinal")
+	expect(rc_ok && WORKFLOW_RECONCILE_ORDINAL == 148 && WORKFLOW_RECONCILE_ORDINAL + 1 == TOTAL_COUNT, "workflow reconcile ID is not last")
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
@@ -333,12 +391,72 @@ main :: proc() {
 	expect(tok && te.effect == {.Reads_Store, .Writes_Store} && te.grant == .Store_Write, "topic effects and grant")
 	expect(want[SERVE_ORDINAL - 3] == "noko.topic" && TOPIC_ORDINAL == 98, "topic is not directly before generation serving")
 	expect(operator.group_title(.Generation) == "generation-controlled local serving (one trusted parent over private pipes; read-only, no write route)", "generation group title")
+	expect(STORAGE_ORDINAL == WORKER_ORDINAL + 4 && STORAGE_ORDINAL + STORAGE_COUNT == RECONCILE_ORDINAL, "storage ordinals")
+	expect(RECONCILE_ORDINAL + 1 == HOOK_ORDINAL && HOOK_ORDINAL + 1 == INDEX_ORDINAL && INDEX_ORDINAL + INDEX_COUNT == ROUTINE_ORDINAL && ROUTINE_ORDINAL + ROUTINE_COUNT == DELIVERABLE_ORDINAL, "appended segments are not contiguous")
+	for id, i in ([]string{"noko.work.deliverable-record", "noko.work.deliverable-list", "noko.work.deliverable-verify"}) {
+		de, dok := operator.at(DELIVERABLE_ORDINAL + i)
+		expect(dok && de.id == id && de.group == .Handover && int(de.op) == DELIVERABLE_ORDINAL + i, "deliverable entry %q at %d", id, DELIVERABLE_ORDINAL + i)
+		expect(dok && .Launches not_in de.effect && .Listens not_in de.effect && (de.grant == .Store_Write) == (i == 0), "deliverable entry %q effects and grant", id)
+	}
+	for id, i in ([]string{"noko.work.tree", "noko.work.dependencies", "noko.work.unlink", "noko.work.depend", "noko.work.undepend", "noko.work.unblock"}) {
+		te_entry, te_ok := operator.at(TREE_ORDINAL + i)
+		expect(te_ok && te_entry.id == id && te_entry.group == .Work && int(te_entry.op) == TREE_ORDINAL + i, "tree entry %q at %d", id, TREE_ORDINAL + i)
+		expect(te_ok && .Launches not_in te_entry.effect && .Listens not_in te_entry.effect && (te_entry.grant == .Store_Write) == (i >= 2), "tree entry %q effects and grant", id)
+		expect(te_ok && strings.has_prefix(te_entry.syntax, "noko work "), "tree entry %q syntax", id)
+	}
+	expect(TREE_ORDINAL + TREE_COUNT == WORKFLOW_RECONCILE_ORDINAL, "tree entries do not precede workflow reconcile")
+	rec, rec_ok := operator.at(RECONCILE_ORDINAL)
+	expect(rec_ok && rec.id == "noko.events.reconcile" && int(rec.op) == RECONCILE_ORDINAL && strings.contains(rec.syntax, "--action retry|quarantine"), "reconcile entry")
+	expect(rec_ok && rec.limit == "one event per request; retry needs verified absence and no possible effect, quarantine seals a dead letter; an exact repeat returns the stored decision", "reconcile limit")
+	hook, hook_ok := operator.at(HOOK_ORDINAL)
+	expect(hook_ok && hook.id == "noko.hook.intake" && int(hook.op) == HOOK_ORDINAL, "hook intake entry")
+	expect(hook_ok && hook.limit == "header at most 8192 bytes, body at most 32768; skew 0 to 300 seconds; whole exchange at most 10 seconds; one reply with an empty body", "hook intake limit")
+	expect(operator.group_title(.Hook) == "verified local hook intake (one request on literal loopback into one private event ledger; no outbound call, no delivery, no schedule)", "hook group title")
+	for i in 0 ..< INDEX_COUNT {
+		ie, iok := operator.at(INDEX_ORDINAL + i)
+		writes := i < 2
+		expect(iok && (.Writes_Store in ie.effect) == writes && (ie.grant == .Store_Write) == writes && .Reads_Store in ie.effect, "search index entry %d writes only for rebuild and sync", i)
+		expect(iok && .Launches not_in ie.effect && .Listens not_in ie.effect && .Network not_in ie.effect, "search index entry %d effects", i)
+		want_limit := "query 1..4096 bytes, limit 1..50, local lexical coverage only" if i == INDEX_COUNT - 1 else "derived and rebuildable; no network"
+		expect(iok && ie.limit == want_limit, "search index entry %d limit", i)
+	}
+	expect(operator.group_title(.Search_Index) == "local persistent search index (one explicit private index directory; derived, rebuildable, no network, no provider)", "search index group title")
+	plain_search, plain_ok := operator.lookup("noko.search")
+	expect(plain_ok && plain_search.effect == {.Reads_Store} && plain_search.grant == .None && !strings.contains(plain_search.syntax, "--index"), "plain search stays disposable")
+	routine_limits := [ROUTINE_COUNT]string{"N divides 60", "one record", "N is 1 to 1000", "active only", "completed is terminal", "caps only with queue or concurrent", "terminal until delete", "permanent", "one request, 60 seconds, 64 KiB response"}
+	for limit, i in routine_limits {
+		re, rok := operator.at(ROUTINE_ORDINAL + i)
+		expect(rok && re.group == .Routine && re.limit == limit && .Launches not_in re.effect, "routine entry %d", i)
+	}
+	expect(operator.group_title(.Routine) == "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)", "routine group title")
+	storage_verbs := [STORAGE_COUNT]string{"put", "get", "head", "list", "delete"}
+	for verb, i in storage_verbs {
+		se, sok := operator.at(STORAGE_ORDINAL + i)
+		id := strings.concatenate({"noko.storage.", verb}, context.temp_allocator)
+		expect(sok && se.id == id && se.group == .Storage && int(se.op) == STORAGE_ORDINAL + i, "storage entry %q at %d", id, STORAGE_ORDINAL + i)
+		prefix := strings.concatenate({"noko storage ", verb, " --dir-fd N --grant-fd N --attempt N --owner N --generation N --bucket B --"}, context.temp_allocator)
+		expect(sok && strings.has_prefix(se.syntax, prefix) && strings.has_prefix(se.example, strings.concatenate({"noko storage ", verb, " --dir-fd "}, context.temp_allocator)), "storage syntax of %q: %q", id, se.syntax)
+		// Reads and writes name different grants; nothing launches, listens, uses a network or a profile.
+		writes := verb == "put" || verb == "delete"
+		expect(sok && (se.grant == .Store_Write) == writes && (se.grant == .Store_Read) == !writes && (.Writes_Store in se.effect) == writes, "storage grant of %q", id)
+		expect(sok && .Launches not_in se.effect && .Listens not_in se.effect && .Network not_in se.effect && .Reads_Profile not_in se.effect && .Writes_Profile not_in se.effect, "storage effect of %q", id)
+		expect(sok && strings.contains(se.condition, "--dir-fd") && strings.contains(se.condition, "--grant-fd") && strings.contains(se.condition, "end of stream or expiry revokes"), "storage authority of %q", id)
+		for bad in ([]string{"--endpoint", "--credential", "--region", "--proxy", "--access-key", "--secret", "http"}) {
+			expect(sok && !strings.contains(se.syntax, bad) && !strings.contains(se.example, bad) && !strings.contains(se.condition, bad) && !strings.contains(se.effect_in, bad), "storage %q mentions %q", id, bad)
+		}
+	}
+	expect(operator.group_title(.Storage) == "local object storage (one private directory and one grant descriptor per process; no server, no credentials, live S3 stays off)", "storage group title")
+	nrun, nok := operator.lookup("noko.ai.run")
+	expect(nok && nrun.effect == {.Launches, .Network} && strings.has_suffix(nrun.syntax, "--http PROVIDER --grant-provider PROVIDER --model ID --grant-model ID --endpoint BASE --grant-endpoint BASE --credential-fd FD [--revoke-fd FD] --prompt-stdin"), "ai run HTTP usage line")
+	for provider in ([]string{"cursor-api", "openai", "anthropic", "gemini", "openrouter"}) {
+		expect(nok && strings.count(nrun.condition, provider) == 1, "ai run provider %q", provider)
+	}
 	expect(operator.group_title(.Topic) == "local topic policy (one private store directory, one MainBot; offline, no provider, never launches)", "topic group title")
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
 	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
-	// The extension: exact address, position and public effect, then uniqueness across all 119.
-	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == TOTAL_COUNT, "worker entries are not last")
+	// The extension: exact address, position and public effect, then uniqueness across all 149.
+	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == STORAGE_ORDINAL, "worker entries do not precede storage")
 	expect(operator.group_title(.Worker) == "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)", "worker group title")
 	last_entry, last_ok := operator.at(118)
 	expect(last_ok && last_entry.id == "noko.worker.inspect", "at(118) is not worker inspect")
@@ -360,8 +478,14 @@ main :: proc() {
 			expect(id != other, "duplicate %q", id)
 		}
 	}
-	past, past_ok := operator.at(119)
-	expect(!past_ok && past.id == "", "at(119) must miss")
+	former, former_ok := operator.at(RECONCILE_ORDINAL - 1)
+	expect(former_ok && former.id == "noko.storage.delete", "the former last entry moved")
+	last_routine, last_routine_ok := operator.at(DELIVERABLE_ORDINAL - 1)
+	expect(last_routine_ok && last_routine.id == "noko.routine.serve", "routine serve does not precede deliverables")
+	for i in ([]int{TOTAL_COUNT, TOTAL_COUNT + 1}) {
+		past, past_ok := operator.at(i)
+		expect(!past_ok && past.id == "", "at(%d) must miss", i)
+	}
 	expect(operator.group_title(.Managed) == "managed loopback grants (expiring, revocable; local only)", "managed group title")
 	expect(operator.group_title(.Delegation) == "local specialist delegation (one board and one topic policy directory, offline, no provider, never launches)", "delegation group title")
 	Serve_Row :: struct {
@@ -395,7 +519,7 @@ main :: proc() {
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")
-	// Each of the 119 blocks appears once, in static order.
+	// Each of the 149 blocks appears once, in static order.
 	cursor := 0
 	for id in all_ids {
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)

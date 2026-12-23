@@ -11,7 +11,7 @@ cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner
  found := false
  for attempt in 0..=16 {
   s: posix.stat_t
-  if posix.fstatat(posix.FD(dir), "pending", &s, {.SYMLINK_NOFOLLOW}) == .OK {
+  if sys_lstatat(posix.FD(dir), "pending", &s) == .OK {
    before, found = stat_metadata(s)
    if !found {return .Policy}
    break
@@ -28,7 +28,7 @@ cleanup_pending :: proc(dir, selected: i32, device: u64, uid: u32, owner: ^Owner
   if selected_reason != .None {return selected_reason}
  }
  if !private_metadata(before, kind, device, uid, true) {return .Policy}
- fd := posix.openat(posix.FD(dir), "pending", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+ fd := sys_openat(posix.FD(dir), "pending", {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
  if fd < 0 {return checked_open_error(io_errno()^, false)}
  defer posix.close(fd)
  opened, ok := fd_metadata(i32(fd))

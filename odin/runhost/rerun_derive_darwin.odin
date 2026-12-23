@@ -188,11 +188,18 @@ Derive_Final :: struct {
 	cause:    rs.Cause, // terminal the drive reported
 }
 
-// The same operation with an optional typed guard, see rerun_guard_darwin.odin.
-// A nil guard is the CLI path and changes nothing. done is filled under the
+// The same derive with a caller-pinned parent revision. The revision is
+// compared with the selected head under the same owner, before child staging.
+rerun_derive_fenced :: proc(req: Derive_Request, expected: Maybe(u64), platform: Platform, a: mem.Allocator, out: ^Report, result: ^Derive_Outcome) -> int {
+	return rerun_derive_with(req, nil, platform, a, out, result, expected = expected)
+}
+
+// The one body of every derive entry. guard is the optional typed guard, see
+// rerun_guard_darwin.odin, and expected the optional parent revision, where zero
+// is a value. With both absent this is the CLI path. done is filled under the
 // owner and only read after this returns.
 @(private)
-rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Platform, a: mem.Allocator, out: ^Report, result: ^Derive_Outcome, done: ^Derive_Final = nil) -> int {
+rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Platform, a: mem.Allocator, out: ^Report, result: ^Derive_Outcome, done: ^Derive_Final = nil, expected: Maybe(u64) = nil) -> int {
 	out^ = {}
 	out.kind, out.verb, out.op = .None, "run", .Run
 	if result == nil || !derive_request_ok(req) {
@@ -212,6 +219,7 @@ rerun_derive_with :: proc(req: Derive_Request, guard: ^Rerun_Guard, platform: Pl
 	s.clock_ctx = {platform = platform}
 	s.result_ctx.host_fd = -1
 	s.identity = {run_id = req.child}
+	s.expected = expected
 	defer cleanup_session(s)
 	w, provisioned := derive_provision(s, a)
 	defer if w != nil {
@@ -273,6 +281,10 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		return
 	}
 	defer selection_release(&sel, s.a)
+	if library_route(.Rerun, {well_formed = true, expected = s.expected, observed = u64(sel.revision)}) == .Refuse {
+		report_error(out, "stale_revision")
+		return
+	}
 	rerun_race_binding(req.root, req.parent)
 	parent, fingerprint, pinfo, ppin, preason := derive_parent_read(s, w, sel)
 	if preason != .None {

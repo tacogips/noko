@@ -1,0 +1,469 @@
+#+build darwin
+#+test
+package runhost
+
+// Native create, release and reopen cases for the durable catalog start. The
+// adapter is a counting fake over real runstore files, so the lock, staging,
+// publication and reopen code is the production code. The adapter owns no
+// SQLite here. Catalog-side behavior is tested with its own package.
+
+import "core:mem"
+import "core:sys/posix"
+import "core:testing"
+import ph "../planhost"
+
+@(private = "file")
+LITERAL :: `{"format":"noko-local-v1","id":"t","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"go"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+@(private = "file")
+PARAMETERIZED :: `{"format":"noko-plan-1","id":"w","entryStepId":"s","requires":["db"],"nodes":[{"id":"n","kind":"literal","text":{"param":"p"}}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[],"parameters":[{"name":"p","type":"text"}]}`
+
+@(private = "file")
+TOKEN_T3 :: "01010101010101010101010101010101/t/3"
+
+@(private = "file")
+TOKEN_W5 :: "01010101010101010101010101010101/w/5"
+
+@(private = "file")
+Fake_Cat :: struct {
+	source:       []u8,
+	coord:        Catalog_Coord,
+	revision:     [32]u8,
+	instance:     [32]u8,
+	begin_status: Catalog_Status,
+	reval_status: Catalog_Status,
+	release_ok:   bool,
+	scribble:     bool,
+	begins:       int,
+	revals:       int,
+	releases:     int,
+}
+
+@(private = "file")
+fake_begin :: proc(ctx: rawptr, out: ^Catalog_Selected) -> Catalog_Status {
+	f := cast(^Fake_Cat)ctx
+	f.begins += 1
+	if f.begin_status != .Ok {
+		return f.begin_status
+	}
+	out^ = {coord = f.coord, source = f.source, revision = f.revision, instance = f.instance}
+	return .Ok
+}
+
+@(private = "file")
+fake_reval :: proc(ctx: rawptr) -> Catalog_Status {
+	f := cast(^Fake_Cat)ctx
+	f.revals += 1
+	if f.scribble {
+		// The adapter reuses its buffer after the host copied it.
+		for i in 0 ..< len(f.source) {f.source[i] = 'X'}
+	}
+	return f.reval_status
+}
+
+@(private = "file")
+fake_release :: proc(ctx: rawptr) -> bool {
+	f := cast(^Fake_Cat)ctx
+	f.releases += 1
+	return f.release_ok
+}
+
+@(private = "file")
+fake_host :: proc(f: ^Fake_Cat) -> Catalog_Host {
+	return {ctx = f, begin = fake_begin, revalidate = fake_reval, release = fake_release}
+}
+
+@(private = "file")
+Cat_Run_Ctx :: struct {
+	bar:                 Bar_Ctx,
+	cat:                 ^Fake_Cat,
+	releases_at_receipt: int,
+}
+
+@(private = "file")
+cat_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
+	c := cast(^Cat_Run_Ctx)ctx
+	bar_hit(&c.bar, point)
+	if point == .Before_Initial_Receipt {
+		c.releases_at_receipt = c.cat.releases
+	}
+}
+
+@(private = "file")
+cat_platform :: proc(c: ^Cat_Run_Ctx) -> Platform {
+	return Platform{
+		ctx = c, write = bar_write, snapshot = fake_snapshot,
+		arm = fake_arm, disarm = fake_disarm, signalled = fake_signalled,
+		wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot,
+		barrier = cat_barrier,
+	}
+}
+
+@(private = "file")
+literal_fake :: proc(t: ^testing.T, source: string, id: string, seq: i64, in_: ph.Inputs, agent: bool) -> (f: Fake_Cat, ok: bool) {
+	src := transmute([]u8)source
+	ad, code := admit_source_inputs(src, in_, agent, context.allocator)
+	if !testing.expect_value(t, code, "") {return}
+	defer admitted_release(&ad)
+	f.source = make([]u8, len(src), context.temp_allocator)
+	copy(f.source, src)
+	for i in 0 ..< 16 {f.coord.authority[i] = 1}
+	f.coord.id = id
+	f.coord.sequence = seq
+	f.revision, f.instance = ad.revision, ad.instance
+	f.release_ok = true
+	return f, true
+}
+
+@(private = "file")
+run_catalog :: proc(t: ^testing.T, root: string, run_id: string, token: string, f: ^Fake_Cat, extra: []string = nil) -> (out: Report, code: int, c: Cat_Run_Ctx) {
+	args: [16]string
+	args[0], args[1], args[2], args[3] = "--store", root, "--run-id", run_id
+	args[4], args[5] = "--catalog-snapshot", token
+	n := 6
+	for e in extra {
+		args[n] = e
+		n += 1
+	}
+	req, kind := parse_request("run", args[:n])
+	if !testing.expect(t, kind == .Ok && req.has_snapshot) {return}
+	c.cat = f
+	host := fake_host(f)
+	code = execute_catalog(req, &host, cat_platform(&c), context.allocator, &out)
+	return
+}
+
+@(test)
+catalog_token_is_canonical :: proc(t: ^testing.T) {
+	c, ok := catalog_token_parse(TOKEN_T3)
+	testing.expect(t, ok && c.id == "t" && c.sequence == 3 && c.authority[15] == 1)
+	bads := [?]string{
+		"", "latest", "01010101010101010101010101010101/t", "01010101010101010101010101010101/t/",
+		"01010101010101010101010101010101/t/0", "01010101010101010101010101010101/t/03",
+		"01010101010101010101010101010101/t/-3", "01010101010101010101010101010101/t/9223372036854775808",
+		"0101010101010101010101010101010A/t/3", "00000000000000000000000000000000/t/3",
+		"01010101010101010101010101010101/-t/3", "01010101010101010101010101010101/a..b/3",
+		"01010101010101010101010101010101//3", "01010101010101010101010101010101/t/3/x",
+		"0101010101010101010101010101010/t/3",
+	}
+	for b in bads {
+		_, bok := catalog_token_parse(b)
+		testing.expect(t, !bok)
+	}
+	_, max_ok := catalog_token_parse("01010101010101010101010101010101/t/9223372036854775807")
+	testing.expect(t, max_ok)
+}
+
+@(test)
+catalog_parse_accepts_only_the_designed_forms :: proc(t: ^testing.T) {
+	base := []string{"--store", "/tmp/store-x", "--run-id", "9"}
+	req, kind := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3,
+		"--max-steps", "4", "--param", "p=a=b é", "--allow-dependency", "db", "--param", "q=2"})
+	testing.expect(t, kind == .Ok && req.has_snapshot && req.file == "" && req.max_steps == 4 && !req.has_grant)
+	testing.expect(t, req.inputs.n_pairs == 2 && req.inputs.n_dependencies == 1)
+	testing.expect(t, req.inputs.pairs[0].name == "p" && req.inputs.pairs[0].value == "a=b é" && req.inputs.dependencies[0] == "db")
+	testing.expect(t, validate_request(req))
+	// The same grant grammar applies, with no FILE.
+	g, gkind := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3,
+		"--authorize-launch", "--claude", "/bin/claude", "--workdir", "/tmp", "--home", "/tmp", "--model", "m-1"})
+	testing.expect(t, gkind == .Ok && g.has_grant && g.has_snapshot)
+	// Resume resupplies inputs. Status and cancel take none.
+	r, rkind := parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "9", "--param", "p=v", "--allow-dependency", "db"})
+	testing.expect(t, rkind == .Ok && r.inputs.n_pairs == 1 && r.inputs.n_dependencies == 1 && !r.has_snapshot && validate_request(r))
+	_, skind := parse_request("status", {"--store", "/tmp/store-x", "--run-id", "9", "--param", "p=v"})
+	testing.expect(t, skind == .Usage)
+	_, ckind := parse_request("cancel", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3})
+	testing.expect(t, ckind == .Usage)
+	// Refusals. Each is usage and none opens anything.
+	bads := [?][]string{
+		{"--catalog-snapshot", TOKEN_T3, "--catalog-snapshot", TOKEN_T3},
+		{"--catalog-snapshot", TOKEN_T3, "wf.json"},
+		{"--catalog-snapshot", "latest"},
+		{"--catalog-snapshot"},
+		{"--catalog-snapshot", TOKEN_T3, "--param", "novalue"},
+		{"--catalog-snapshot", TOKEN_T3, "--param", "=v"},
+		{"--catalog-snapshot", TOKEN_T3, "--param"},
+		{"--catalog-snapshot", TOKEN_T3, "--allow-dependency", ""},
+		{"--catalog-snapshot", TOKEN_T3, "--max-steps", "0"},
+		{"--param", "p=v", "wf.json"},
+		{"--allow-dependency", "db", "wf.json"},
+		{"--catalog-snapshot", TOKEN_T3, "--allow-model", "m"},
+	}
+	for tail in bads {
+		full: [16]string
+		copy(full[:], base)
+		copy(full[4:], tail)
+		_, bkind := parse_request("run", full[:4 + len(tail)])
+		testing.expect(t, bkind == .Usage)
+	}
+	// A selector on resume is refused.
+	_, rs_kind := parse_request("resume", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3})
+	testing.expect(t, rs_kind == .Usage)
+	// Input capacity is bounded before any store.
+	many: [2 + 2 * (ph.MAX_INPUT_BINDINGS + 1)]string
+	many[0], many[1] = "--catalog-snapshot", TOKEN_T3
+	for i in 0 ..< ph.MAX_INPUT_BINDINGS + 1 {
+		many[2 + 2 * i], many[3 + 2 * i] = "--param", "p=v"
+	}
+	big: [4 + len(many)]string
+	copy(big[:], base)
+	copy(big[4:], many[:])
+	_, bigkind := parse_request("run", big[:])
+	testing.expect(t, bigkind == .Usage)
+}
+
+@(test)
+catalog_typed_requests_are_checked :: proc(t: ^testing.T) {
+	req, kind := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "--catalog-snapshot", TOKEN_T3})
+	testing.expect(t, kind == .Ok && validate_request(req))
+	bad := req
+	bad.snapshot.sequence = 0
+	testing.expect(t, !validate_request(bad))
+	bad = req
+	bad.snapshot.authority = {}
+	testing.expect(t, !validate_request(bad))
+	bad = req
+	bad.file = "wf.json"
+	testing.expect(t, !validate_request(bad))
+	bad = req
+	bad.inputs.n_pairs = ph.MAX_INPUT_BINDINGS + 1
+	testing.expect(t, !validate_request(bad))
+	bad = req
+	bad.op = .Status
+	bad.verb = "status"
+	testing.expect(t, !validate_request(bad))
+	// Inputs without a snapshot are refused on a file run and a file run is unchanged.
+	file_req, _ := parse_request("run", {"--store", "/tmp/store-x", "--run-id", "9", "wf.json"})
+	file_req.inputs.pairs[0] = {"p", "v"}
+	file_req.inputs.n_pairs = 1
+	testing.expect(t, !validate_request(file_req))
+	// execute without the adapter, or an adapter without a snapshot, is usage.
+	out: Report
+	cap: Cap2
+	platform := Platform{ctx = &cap, write = cap2_write, snapshot = fake_snapshot, arm = fake_arm, disarm = fake_disarm,
+		signalled = fake_signalled, wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot}
+	testing.expect(t, execute(req, platform, context.allocator, &out) == 2 && report_code(&out) == "usage")
+	f: Fake_Cat
+	host := fake_host(&f)
+	testing.expect(t, execute_catalog(file_req, &host, platform, context.allocator, &out) == 2)
+	incomplete := Catalog_Host{ctx = &f}
+	testing.expect(t, execute_catalog(req, &incomplete, platform, context.allocator, &out) == 2)
+	testing.expect(t, f.begins == 0 && f.releases == 0)
+}
+
+@(test)
+catalog_create_releases_before_receipt_and_reopens_without_catalog :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
+	f, ok := literal_fake(t, LITERAL, "t", 3, {}, false)
+	if !ok {return}
+	f.scribble = true
+	out, code, c := run_catalog(t, root, "77", TOKEN_T3, &f)
+	testing.expect(t, code == 0 && out.kind == .View_Report && out.view.has_terminal && out.view.terminal.cause == .Succeeded)
+	testing.expect(t, f.begins == 1 && f.revals == 1 && f.releases == 1)
+	// Release precedes the initial receipt, so no catalog resource spans a launch.
+	testing.expect_value(t, c.releases_at_receipt, 1)
+	testing.expect(t, out.view.has_plan && out.view.has_snapshot && out.view.snapshot_n == 16 + 1 + 1 + 8)
+	snap := out.view.snapshot
+	token, tok := catalog_snapshot_decode(snap[:out.view.snapshot_n])
+	testing.expect(t, tok && token.id == "t" && token.sequence == 3)
+	testing.expect(t, out.view.plan_revision == f.revision && out.view.plan_instance == f.instance)
+
+	// A fresh status uses the frozen private files only. The adapter is never reached.
+	f2 := f
+	sreq, skind := parse_request("status", {"--store", root, "--run-id", "77"})
+	testing.expect(t, skind == .Ok)
+	var_out: Report
+	var_cap: Cat_Run_Ctx
+	var_cap.cat = &f2
+	scode := execute(sreq, cat_platform(&var_cap), context.allocator, &var_out)
+	testing.expect(t, scode == 0 && var_out.kind == .View_Report && var_out.view.has_snapshot)
+	testing.expect(t, f2.begins == f.begins && f2.revals == f.revals && f2.releases == f.releases)
+
+	// Replacing the snapshot with another valid coordinate is refused.
+	idname := id_hex(77)
+	hname_arr: [18]u8
+	copy(hname_arr[:2], "h-")
+	copy(hname_arr[2:], idname[:])
+	root_fd, device, _, wr := walk_root(root)
+	if !testing.expect(t, wr == .None) {return}
+	defer close_fd(root_fd)
+	host_fd, hr := open_named_dir(root_fd, string(hname_arr[:]))
+	if !testing.expect(t, hr == .None) {return}
+	defer close_fd(host_fd)
+	other := Catalog_Coord{id = "t", sequence = 4}
+	for i in 0 ..< 16 {other.authority[i] = 1}
+	obuf: [CATALOG_SNAPSHOT_MAX]u8
+	on, eok := catalog_snapshot_encode(other, &obuf)
+	testing.expect(t, eok)
+	testing.expect(t, posix.unlinkat(posix.FD(host_fd), SNAPSHOT_FILE_NAME, {}) == .OK)
+	testing.expect(t, write_immutable(host_fd, SNAPSHOT_FILE_NAME, obuf[:on], device) == .None)
+	var_out = {}
+	_ = execute(sreq, cat_platform(&var_cap), context.allocator, &var_out)
+	testing.expect(t, var_out.kind == .Error && report_code(&var_out) == "policy_validate")
+	// A missing snapshot is corrupt, never a downgrade to a plan binding.
+	testing.expect(t, posix.unlinkat(posix.FD(host_fd), SNAPSHOT_FILE_NAME, {}) == .OK)
+	var_out = {}
+	_ = execute(sreq, cat_platform(&var_cap), context.allocator, &var_out)
+	testing.expect(t, var_out.kind == .Error && report_code(&var_out) == "corrupt_validate")
+}
+
+@(test)
+catalog_refusals_release_exactly_once :: proc(t: ^testing.T) {
+	Case :: struct {
+		begin, reval: Catalog_Status,
+		release_ok:   bool,
+		code:         string,
+		begins, revals, releases: int,
+	}
+	cases := [?]Case{
+		{.Conflict, .Ok, true, "conflict", 1, 0, 0},
+		{.Missing, .Ok, true, "missing", 1, 0, 0},
+		{.Busy, .Ok, true, "busy", 1, 0, 0},
+		{.Unauthorized, .Ok, true, "unauthorized", 1, 0, 0},
+		{.Ok, .Conflict, true, "conflict", 1, 1, 1},
+		{.Ok, .Missing, true, "missing", 1, 1, 1},
+		{.Ok, .Busy, false, "busy", 1, 1, 1},
+	}
+	for cs in cases {
+		tmpl: [posix.PATH_MAX + 1]u8
+		root := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
+		f, ok := literal_fake(t, LITERAL, "t", 3, {}, false)
+		if !ok {return}
+		f.begin_status, f.reval_status, f.release_ok = cs.begin, cs.reval, cs.release_ok
+		out, code, _ := run_catalog(t, root, "78", TOKEN_T3, &f)
+		testing.expect(t, code == 1 && out.kind == .Error && report_code(&out) == cs.code)
+		testing.expect(t, f.begins == cs.begins && f.revals == cs.revals && f.releases == cs.releases)
+		// Nothing was published for a refused start.
+		root_fd, _, _, wr := walk_root(root)
+		if !testing.expect(t, wr == .None) {return}
+		idname := id_hex(78)
+		exists, _ := entry_exists(root_fd, string(idname[:]))
+		testing.expect(t, !exists)
+		close_fd(root_fd)
+	}
+}
+
+@(test)
+catalog_adapter_mismatch_is_refused_and_released :: proc(t: ^testing.T) {
+	mutate := [?]proc(f: ^Fake_Cat){
+		proc(f: ^Fake_Cat) {f.coord.sequence = 4},
+		proc(f: ^Fake_Cat) {f.coord.id = "u"},
+		proc(f: ^Fake_Cat) {f.coord.authority[0] = 2},
+		proc(f: ^Fake_Cat) {f.instance[0] ~= 1},
+		proc(f: ^Fake_Cat) {f.revision[0] ~= 1},
+		proc(f: ^Fake_Cat) {f.source[len(f.source) - 3] = 'X'},
+	}
+	for m in mutate {
+		tmpl: [posix.PATH_MAX + 1]u8
+		root := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
+		f, ok := literal_fake(t, LITERAL, "t", 3, {}, false)
+		if !ok {return}
+		m(&f)
+		out, code, _ := run_catalog(t, root, "79", TOKEN_T3, &f)
+		testing.expect(t, code == 1 && out.kind == .Error)
+		testing.expect(t, f.begins == 1 && f.revals == 0 && f.releases == 1)
+	}
+}
+
+@(test)
+catalog_release_failure_keeps_commit_and_refuses_launch :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
+	f, ok := literal_fake(t, LITERAL, "t", 3, {}, false)
+	if !ok {return}
+	f.release_ok = false
+	out, code, c := run_catalog(t, root, "80", TOKEN_T3, &f)
+	testing.expect(t, code == 1 && out.kind == .Error && report_code(&out) == "catalog_release")
+	testing.expect(t, f.releases == 1)
+	// Neither a receipt nor a dispatch happened, but the journal is committed.
+	testing.expect(t, bar_index(&c.bar, .Before_Initial_Receipt) < 0 && bar_index(&c.bar, .After_Dispatch) < 0)
+	root_fd, _, _, wr := walk_root(root)
+	if !testing.expect(t, wr == .None) {return}
+	defer close_fd(root_fd)
+	idname := id_hex(80)
+	exists, _ := entry_exists(root_fd, string(idname[:]))
+	testing.expect(t, exists)
+}
+
+@(test)
+catalog_inputs_bind_the_run_and_must_be_resupplied :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
+	set: ph.Input_Set
+	testing.expect_value(t, ph.input_add_binding(&set, "p", "a=b é"), ph.Input_Error.None)
+	testing.expect_value(t, ph.input_add_dependency(&set, "db"), ph.Input_Error.None)
+	f, ok := literal_fake(t, PARAMETERIZED, "w", 5, ph.input_view(&set), false)
+	if !ok {return}
+	// Missing, surplus and unknown inputs fail before any store exists.
+	for extra in ([?][]string{
+		{}, {"--param", "p=a=b é"}, {"--param", "p=a=b é", "--allow-dependency", "db", "--allow-dependency", "zz"},
+		{"--param", "q=1", "--allow-dependency", "db"}, {"--param", "p=x", "--param", "p=y", "--allow-dependency", "db"},
+	}) {
+		bad, bcode, _ := run_catalog(t, root, "81", TOKEN_W5, &f, extra)
+		testing.expect(t, bcode == 1 && bad.kind == .Error)
+	}
+	testing.expect(t, f.releases == f.begins)
+	good, gcode, _ := run_catalog(t, root, "81", TOKEN_W5, &f, {"--allow-dependency", "db", "--param", "p=a=b é"})
+	testing.expect(t, gcode == 0 && good.view.has_terminal && good.view.terminal.cause == .Succeeded)
+	testing.expect(t, good.view.plan_instance == f.instance)
+
+	// Reopen needs the same effective values, in any order.
+	c: Cat_Run_Ctx
+	c.cat = &f
+	resume :: proc(t: ^testing.T, root: string, c: ^Cat_Run_Ctx, tail: []string) -> Report {
+		args: [12]string
+		args[0], args[1], args[2], args[3] = "--store", root, "--run-id", "81"
+		copy(args[4:], tail)
+		req, kind := parse_request("resume", args[:4 + len(tail)])
+		testing.expect(t, kind == .Ok)
+		out: Report
+		_ = execute(req, cat_platform(c), context.allocator, &out)
+		return out
+	}
+	ok1 := resume(t, root, &c, {"--param", "p=a=b é", "--allow-dependency", "db"})
+	testing.expect(t, ok1.kind == .View_Report && ok1.view.has_snapshot)
+	ok2 := resume(t, root, &c, {"--allow-dependency", "db", "--param", "p=a=b é"})
+	testing.expect(t, ok2.kind == .View_Report)
+	missing := resume(t, root, &c, {})
+	testing.expect(t, missing.kind == .Structural_Report || missing.kind == .Error)
+	changed := resume(t, root, &c, {"--param", "p=other", "--allow-dependency", "db"})
+	testing.expect(t, changed.kind == .Structural_Report || changed.kind == .Error)
+	denied := resume(t, root, &c, {"--param", "p=a=b é"})
+	testing.expect(t, denied.kind == .Structural_Report || denied.kind == .Error)
+	// The catalog was never opened on any reopen.
+	testing.expect(t, f.begins == f.releases && f.revals == 1)
+
+	// A non-catalog binding refuses inputs on resume.
+	root2 := fixture_store(t, &tmpl, "/rh-cat-XXXXXX")
+	bp: Bar_Ctx
+	platform := Platform{ctx = &bp, write = bar_write, snapshot = bar_snapshot, arm = fake_arm, disarm = fake_disarm,
+		signalled = fake_signalled, wait_ms = fake_wait, now_ms = fake_now, boot_uuid = fake_boot}
+	freq, _ := parse_request("run", {"--store", root2, "--run-id", "82", "wf.json"})
+	fout: Report
+	testing.expect(t, execute(freq, platform, context.allocator, &fout) == 0)
+	rreq, _ := parse_request("resume", {"--store", root2, "--run-id", "82", "--param", "p=v"})
+	rout: Report
+	testing.expect(t, execute(rreq, platform, context.allocator, &rout) == 2 && report_code(&rout) == "usage")
+}
+
+@(test)
+catalog_start_frees_every_allocation_and_releases :: proc(t: ^testing.T) {
+	req, kind := parse_request("run", {"--store", "/nonexistent-runhost-root-xyz", "--run-id", "9", "--catalog-snapshot", TOKEN_T3})
+	testing.expect(t, kind == .Ok)
+	f, ok := literal_fake(t, LITERAL, "t", 3, {}, false)
+	if !ok {return}
+	for at in 1 ..= 40 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+		f.begins, f.revals, f.releases = 0, 0, 0
+		c: Cat_Run_Ctx
+		c.cat = &f
+		host := fake_host(&f)
+		out: Report
+		code := execute_catalog(req, &host, cat_platform(&c), a, &out)
+		testing.expect(t, code == 1 && out.kind == .Error)
+		testing.expect(t, fa.live == 0)
+		testing.expect(t, f.releases == f.begins)
+	}
+}

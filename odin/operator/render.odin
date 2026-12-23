@@ -88,7 +88,7 @@ render_all :: proc "contextless" (w: ^Writer) {
 		}
 		render_entry(w, e)
 	}
-	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help, noko work --help, noko work serve --help,\n      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help, noko ai quota --help,\n      noko service key --help, noko workflow serve --managed --help\n")
+	put(w, "\nmore: noko ai run --help, noko pdf --help, noko tui --help,\n      noko config --help, noko environment --help, noko doctor --help, noko work --help, noko work serve --help,\n      noko workflow catalog --help, noko workflow serve --catalog --help, noko workflow serve --runtime --help,\n      noko knowledge --help, noko search --help, noko document --help, noko ai quota --help,\n      noko service key --help, noko workflow serve --managed --help, noko storage --help\n")
 }
 
 // Renders one operation block, the same text as its block in the root index, into
