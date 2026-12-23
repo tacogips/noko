@@ -24,8 +24,9 @@ MUTANT :: #config(OP_MUTANT, "")
 FIELDS :: 11
 MAX_LINE :: 4096
 // The modeled table size. Storage rows and the rows from INDEX_FIRST up to the
-// work additions record their whole limit. The others record excerpts.
-COUNT :: 149
+// work additions, and the service rows, record their whole limit. The others record excerpts.
+COUNT :: 151
+SERVICE_FIRST :: 149
 WORKER_LAST :: 118
 STORAGE_FIRST :: 119
 EVENT_ADDITIONS_FIRST :: 124
@@ -148,6 +149,28 @@ produce :: proc(s: Step) -> (e: operator.Entry, found: bool) {
 		if e.op == .Routine_Inspect {
 			e.grant = .Store_Write
 		}
+	} else when MUTANT == "swapped_service" {
+		if e.op == .Service_Discover {
+			e, _ = operator.at(int(operator.Operation.Service_Serve))
+		} else if e.op == .Service_Serve {
+			e, _ = operator.at(int(operator.Operation.Service_Discover))
+		}
+	} else when MUTANT == "writable_service_discover" {
+		if e.op == .Service_Discover {
+			e.effect += {.Writes_Store}
+		}
+	} else when MUTANT == "dropped_service_listen" {
+		if e.op == .Service_Serve {
+			e.effect -= {.Listens}
+		}
+	} else when MUTANT == "service_serve_grant" {
+		if e.op == .Service_Serve {
+			e.grant = .None
+		}
+	} else when MUTANT == "weak_service_bound" {
+		if e.op == .Service_Serve {
+			e.limit, _ = strings.replace_all(e.limit, "256 KiB response", "512 KiB response", context.temp_allocator)
+		}
 	}
 	return
 }
@@ -185,10 +208,12 @@ boundaries :: proc() -> bool {
 	}
 	worker, worker_ok := operator.at(WORKER_LAST)
 	last, last_ok := operator.at(COUNT - 1)
+	reconcile, reconcile_ok := operator.at(148)
+	discover, discover_ok := operator.at(SERVICE_FIRST)
 	_, past := operator.at(COUNT)
 	_, beyond := operator.at(COUNT + 1)
 	_, before := operator.at(-1)
-	return worker_ok && int(worker.op) == WORKER_LAST && last_ok && int(last.op) == COUNT - 1 && last.op == .Workflow_Reconcile && !past && !beyond && !before
+	return worker_ok && int(worker.op) == WORKER_LAST && last_ok && int(last.op) == COUNT - 1 && last.op == .Service_Serve && reconcile_ok && reconcile.op == .Workflow_Reconcile && discover_ok && discover.op == .Service_Discover && !past && !beyond && !before
 }
 
 replay_file :: proc(path: string) -> bool {
@@ -249,7 +274,7 @@ replay_file :: proc(path: string) -> bool {
 		if s.result != "*" && reflect.enum_string(e.result) != s.result {
 			return mismatch(path, i + 1, "result")
 		}
-		whole := (s.ordinal >= STORAGE_FIRST && s.ordinal < EVENT_ADDITIONS_FIRST) || (s.ordinal >= INDEX_FIRST && s.ordinal < WORK_ADDITIONS_FIRST)
+		whole := (s.ordinal >= STORAGE_FIRST && s.ordinal < EVENT_ADDITIONS_FIRST) || (s.ordinal >= INDEX_FIRST && s.ordinal < WORK_ADDITIONS_FIRST) || s.ordinal >= SERVICE_FIRST
 		if whole {
 			if e.limit != s.bound {
 				return mismatch(path, i + 1, "bound")

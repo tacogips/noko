@@ -1,3 +1,4 @@
+#+test
 package operator
 
 import "core:strings"
@@ -37,11 +38,11 @@ rerun_and_lineage_are_appended_with_their_own_groups_and_authority :: proc(t: ^t
 	testing.expect_value(t, int(l.op), LINEAGE_BASE + len(LINEAGE_REFERENCE) - 1)
 	testing.expect_value(t, int(r.op), DERIVE_BASE + len(DERIVE_REFERENCE) - 1)
 	testing.expect_value(t, STORAGE_BASE, 119)
-	testing.expect_value(t, total(), 149)
-	testing.expect_value(t, count(), 149)
-	// The six hierarchy entries sit just before the workflow reconcile tail and move no earlier ordinal.
-	testing.expect_value(t, TREE_BASE, total() - len(WORKFLOW_RECONCILE_REFERENCE) - len(TREE_REFERENCE))
-	testing.expect_value(t, WORKFLOW_RECONCILE_BASE, total() - 1)
+	testing.expect_value(t, total(), 151)
+	testing.expect_value(t, count(), 151)
+	// The six hierarchy entries sit just before the workflow reconcile and service tail and move no earlier ordinal.
+	testing.expect_value(t, TREE_BASE, total() - len(SERVICE_REFERENCE) - len(WORKFLOW_RECONCILE_REFERENCE) - len(TREE_REFERENCE))
+	testing.expect_value(t, WORKFLOW_RECONCILE_BASE, total() - len(SERVICE_REFERENCE) - 1)
 	testing.expect_value(t, l.group, Group.Lineage)
 	testing.expect_value(t, l.effect, Effects{.Reads_Store})
 	testing.expect_value(t, l.grant, Grant.None)

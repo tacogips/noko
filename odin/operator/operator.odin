@@ -86,7 +86,8 @@ Operation :: enum u8 {
 	Document_Convert,
 	// Pinned ordinals: Document_Detect 68, Document_Convert 69, Serve_Runtime 70,
 	// Serve_Work 71, Ai_Quota 72, Session_Result 73,
-	// Session_Events 74, Session_Diff 75, Workflow_Reconcile 148. New entries are only ever appended.
+	// Session_Events 74, Session_Diff 75, Workflow_Reconcile 148,
+	// Service_Discover 149, Service_Serve 150. New entries are only ever appended.
 	Serve_Runtime,
 	Serve_Work,
 	// Appended last so the earlier IDs keep their positions (Ai_Quota 72).
@@ -195,8 +196,11 @@ Operation :: enum u8 {
 	Work_Depend,
 	Work_Undepend,
 	Work_Unblock,
-	// Manual reconcile of one uncertain dispatch, appended last: ordinal 148.
+	// Manual reconcile of one uncertain dispatch, appended: ordinal 148.
 	Workflow_Reconcile,
+	// Local service catalog commands, appended last: ordinals 149 and 150.
+	Service_Discover,
+	Service_Serve,
 }
 
 Group :: enum u8 {
@@ -237,6 +241,7 @@ Group :: enum u8 {
 	Hook,
 	Search_Index,
 	Routine,
+	Service,
 }
 
 Effect :: enum u8 {
@@ -335,6 +340,7 @@ GROUP_TITLES := [Group]string {
 	.Hook     = "verified local hook intake (one request on literal loopback into one private event ledger; no outbound call, no delivery, no schedule)",
 	.Search_Index = "local persistent search index (one explicit private index directory; derived, rebuildable, no network, no provider)",
 	.Routine  = "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)",
+	.Service  = "local service catalog (read-only declarations and availability; never launches or writes)",
 }
 
 // Shared fields of the storage entries. The argv text equals the storagecli help lines.
@@ -1322,6 +1328,23 @@ TABLE := #partial [Operation]Entry {
 		effect = {.Reads_Store, .Writes_Store}, effect_in = "appends one failure decision to a run opened with --pause-uncertain; never retries, launches or attests the remote effect", grant = .Store_Write,
 		condition = "private ROOT; exactly one open dispatch; REV, HEAD, OP, D and HASH copied from status; the entire matching GRANT or PGRANT of the run",
 		offline = `noko workflow status --store "$ROOT" --run-id 7; noko workflow reconcile --help`, limit = "run id N, REV and D are positive decimals; HEAD, OP and HASH are 64 lowercase hex digits", result = .Json,
+	},
+	.Service_Discover = {
+		op = .Service_Discover, id = "noko.service.discover", group = .Service, label = "list shipped or private-root service declarations and availability",
+		syntax = "noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]",
+		example = `noko service discover --profile inspect`,
+		example2 = `noko service discover --root "$DIR" --profile reader --scope discover --scope read --executable-only`,
+		effect = {.Reads_Local}, effect_in = "compiles built-in connectors or reads private DIR once and prints JSON; executes nothing, writes nothing", grant = .None,
+		condition = "--profile inspect or reader; optional private DIR (0700, no links); requested --scope values must lie within the profile ceiling",
+		offline = "itself", limit = "root path up to 1024 bytes, up to 16 --scope operands, 128 operations, 32 sources, 4 MiB total", result = .Json,
+	},
+	.Service_Serve = {
+		op = .Service_Serve, id = "noko.service.serve", group = .Service, label = "serve one compiled service catalog read over loopback GraphQL",
+		syntax = "noko service serve --once --root DIR --profile inspect|reader",
+		example = `noko service serve --once --root "$DIR" --profile inspect < "$TOKEN"`,
+		effect = {.Reads_Local, .Listens}, effect_in = "binds 127.0.0.1 only; serves one read-only serviceManifest GraphQL query from compiled DIR; never writes or launches", grant = .Loopback,
+		condition = "private DIR (0700, no links); --profile inspect or reader; 64-hex token on stdin, bearer with bound Host and matching or absent Origin; serviceManifest only",
+		offline = `noko service discover --root "$DIR" --profile inspect`, limit = "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response", result = .Stream,
 	},
 }
 

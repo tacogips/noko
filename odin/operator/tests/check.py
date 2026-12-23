@@ -8,6 +8,7 @@ window. Scratch directories are created under TMPDIR and left for the owner of
 the run to reclaim.
 """
 import hashlib
+import json
 import os
 import re
 import stat
@@ -1016,6 +1017,28 @@ check(len(ROUTINE_PRIOR) == 139 and WANT_IDS[:139] == ROUTINE_PRIOR and len(WANT
                                 "noko.work.undepend", "noko.work.unblock"]
       and WANT_IDS[148:] == ["noko.workflow.reconcile"] and len(set(WANT_IDS)) == 149,
       "149 distinct IDs, the prior 139 unchanged, deliverables at 139 to 141, hierarchy actions at 142 to 147 and workflow reconcile at 148")
+# Snapshot the independent 149-row prefix before appending the service catalog commands.
+RECONCILE_PRIOR = list(WANT_IDS)
+SERVICE_GROUP = "local service catalog (read-only declarations and availability; never launches or writes)"
+ROWS += [
+    (SERVICE_GROUP, "noko.service.discover", "list shipped or private-root service declarations and availability",
+     "noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]",
+     ['noko service discover --profile inspect',
+      'noko service discover --root "$DIR" --profile reader --scope discover --scope read --executable-only'],
+     "compiles built-in connectors or reads private DIR once and prints JSON; executes nothing, writes nothing",
+     "--profile inspect or reader; optional private DIR (0700, no links); requested --scope values must lie within the profile ceiling",
+     "itself"),
+    (SERVICE_GROUP, "noko.service.serve", "serve one compiled service catalog read over loopback GraphQL",
+     "noko service serve --once --root DIR --profile inspect|reader",
+     ['noko service serve --once --root "$DIR" --profile inspect < "$TOKEN"'],
+     "binds 127.0.0.1 only; serves one read-only serviceManifest GraphQL query from compiled DIR; never writes or launches",
+     "private DIR (0700, no links); --profile inspect or reader; 64-hex token on stdin, bearer with bound Host and matching or absent Origin; serviceManifest only",
+     'noko service discover --root "$DIR" --profile inspect'),
+]
+WANT_IDS = [r[1] for r in ROWS]
+check(len(RECONCILE_PRIOR) == 149 and WANT_IDS[:149] == RECONCILE_PRIOR and len(WANT_IDS) == 151
+      and WANT_IDS[149:] == ["noko.service.discover", "noko.service.serve"] and len(set(WANT_IDS)) == 151,
+      "151 distinct IDs, the prior 149 unchanged, then service discover and serve")
 
 
 def block(row):
@@ -2151,6 +2174,80 @@ for action in ("unlink", "depend", "undepend", "unblock"):
     check(proc.returncode in (1, 2), f"work {action} without a grant: exit {proc.returncode}")
 check(tree(SCRATCH) == snapshot and not os.path.exists(STORE) and not os.path.exists(SENTINEL),
       "work help or refusals changed the scratch tree or launched")
+
+# --------------------------------------------------------------------------
+# 18. Service discovery and loopback service host: discovery without a root is a
+#     pure read; usage errors and refusals precede stdin, paths, sockets and launches.
+SERVICE_DISCOVER_USAGE = (b"usage: noko service discover [--root DIR] --profile inspect|reader "
+                          b"[--scope discover|read ...] [--id ID] [--executable-only]\n")
+SERVICE_SERVE_USAGE = b"usage: noko service serve --once --root DIR --profile inspect|reader\n"
+SERVICE_USAGE = SERVICE_DISCOVER_USAGE + SERVICE_SERVE_USAGE
+ABSENT_SERVICE_ROOT = os.path.join(SCRATCH, "absent service root")
+snapshot = tree(SCRATCH)
+
+
+def service_untouched(label, proc):
+    check(CANARY.encode() not in proc.stdout + proc.stderr, f"{label}: echoed a secret")
+    check(tree(SCRATCH) == snapshot and not os.path.exists(ABSENT_SERVICE_ROOT) and not os.path.exists(STORE)
+          and not os.path.exists(SENTINEL), f"{label}: changed the scratch tree, created a path or launched")
+    check(os.listdir(HOME) == [] and os.listdir(CWD) == [], f"{label}: wrote HOME or the working directory")
+
+
+for args, profile, scopes in (
+        (["--profile", "inspect"], "inspect", ["discover"]),
+        (["--profile", "reader", "--scope", "discover", "--scope", "read", "--executable-only"], "reader",
+         ["discover", "read"])):
+    proc = run(["service", "discover", *args])
+    label = f"service discover {profile}"
+    check(proc.returncode == 0 and proc.stderr == b"", f"{label}: exit {proc.returncode} {proc.stderr[:80]!r}")
+    try:
+        body = json.loads(proc.stdout)
+    except ValueError:
+        body = None
+    check(isinstance(body, dict) and body.get("profile") == profile and body.get("scopes") == scopes,
+          f"{label}: JSON profile and scopes, got {proc.stdout[:160]!r}")
+    service_untouched(label, proc)
+
+DISCOVER = ["service", "discover"]
+SERVE_ONCE = ["service", "serve", "--once", "--root", ABSENT_SERVICE_ROOT]
+SERVE_FULL = [*SERVE_ONCE, "--profile", "inspect"]
+for args, usage in (
+        (["service"], SERVICE_USAGE),
+        (["service", "--help"], SERVICE_USAGE),
+        (DISCOVER, SERVICE_USAGE),
+        ([*DISCOVER, "--help"], SERVICE_USAGE),
+        ([*DISCOVER, "--profile", "bogus"], SERVICE_USAGE),
+        ([*DISCOVER, "--profile", "inspect", "--root", "relative/path"], SERVICE_USAGE),
+        ([*DISCOVER, "--profile", "inspect", "--root", "/tmp/a/../b"], SERVICE_USAGE),
+        ([*DISCOVER, "--profile", "inspect", "--profile", "reader"], SERVICE_USAGE),
+        ([*DISCOVER, "--profile", "inspect", "--executable-only", "--executable-only"], SERVICE_USAGE),
+        (["service", "serve"], SERVICE_SERVE_USAGE),
+        (["service", "serve", "--help"], SERVICE_SERVE_USAGE),
+        (SERVE_ONCE, SERVICE_SERVE_USAGE),
+        (["service", "serve", "--root", ABSENT_SERVICE_ROOT, "--profile", "inspect"], SERVICE_SERVE_USAGE),
+        (["service", "serve", "--once", "--root", "relative", "--profile", "inspect"], SERVICE_SERVE_USAGE),
+        ([*SERVE_ONCE, "--profile", "bogus"], SERVICE_SERVE_USAGE),
+        (["service", "serve", "--once", *SERVE_FULL[2:]], SERVICE_SERVE_USAGE),
+        ([*SERVE_FULL, "--extra"], SERVICE_SERVE_USAGE)):
+    proc = run(args)
+    label = f"{args[:3]} with {len(args)} words"
+    check(proc.returncode == 2 and proc.stdout == b"" and proc.stderr == usage,
+          f"{label}: expected usage exit 2, got {proc.returncode} {proc.stderr[:80]!r}")
+    service_untouched(label, proc)
+for args, code in (
+        ([*DISCOVER, "--profile", "inspect", "--scope", "read"], b"scope_not_granted"),
+        ([*DISCOVER, "--profile", "inspect", "--root", ABSENT_SERVICE_ROOT], b"root"),
+        (SERVE_FULL, b"root")):
+    proc = run(args)
+    label = f"{args[:2]} refusal {code.decode()}"
+    check(proc.returncode == 1 and proc.stdout == b"" and proc.stderr == b"noko: refused: " + code + b"\n",
+          f"{label}: got {proc.returncode} {proc.stderr[:80]!r}")
+    service_untouched(label, proc)
+for args in (["Service", "discover", "--profile", "inspect"], [" service", "discover", "--profile", "inspect"]):
+    proc = run(args)
+    check(proc.returncode == 2 and b"usage: noko service discover" not in proc.stderr,
+          f"{args[0]!r}: near spelling routed to service, exit {proc.returncode}")
+    service_untouched(f"near spelling {args[0]!r}", proc)
 
 if FAILS:
     print(f"{len(FAILS)} discovery check(s) failed", file=sys.stderr)

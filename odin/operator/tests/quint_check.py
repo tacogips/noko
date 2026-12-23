@@ -70,7 +70,7 @@ run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples
 
 NAMED = ["topic", "generation", "occurrence", "diff", "events", "models", "cancel", "resume", "continue_host", "local_continue", "status", "lineage",
          "worker", "storage", "reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy",
-         "workflow_reconcile", "near_miss", "invalid_index"]
+         "workflow_reconcile", "service", "near_miss", "near_miss_added", "invalid_index"]
 FIELDS = ["op", "key", "idx", "hit", "id", "ordinal", "group", "grant", "effects", "result", "bound"]
 
 
@@ -118,7 +118,7 @@ for name in NAMED:
 # 2. Witness requirements: reject a trace set that no longer covers each case.
 CONTROL_FX = "Reads_Store,Writes_Store,Launches,Listens"
 # Named table boundaries, authored apart from the model and production.
-COUNT = 149
+COUNT = 151
 READS = "Reads_Store"
 EDITS = "Reads_Store,Writes_Store"
 SERVES = "Reads_Store,Writes_Store,Listens"
@@ -185,13 +185,17 @@ ROWS = [
     ("noko.work.unblock", 147, "Work", "Store_Write", EDITS, "Report", "every transitive prerequisite done"),
     ("noko.workflow.reconcile", 148, "Durable", "Store_Write", EDITS, "Json",
      "positive decimals; HEAD, OP and HASH are 64 lowercase hex digits"),
+    ("noko.service.discover", 149, "Service", "None", "Reads_Local", "Json",
+     "root path up to 1024 bytes, up to 16 --scope operands, 128 operations, 32 sources, 4 MiB total"),
+    ("noko.service.serve", 150, "Service", "Loopback", "Reads_Local,Listens", "Stream",
+     "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response"),
 ]
 for row in ROWS:
     full = dict(zip(FIELDS[4:], row))
     for op, idx in (("lookup", -1), ("select", row[1])):
         require(any(s["op"] == op and s["hit"] and s["idx"] == idx and all(s[k] == v for k, v in full.items())
                     for s in seen), f"no full-row {op} witness for {row[0]} at {row[1]}")
-for group in ("Topic", "Generation", "Events","Serve_Compare", "Serve_Read", "Serve_Control", "Continue", "Runtime", "Work_Service", "Derive", "Lineage", "Worker", "Storage", "Hook", "Search_Index", "Routine", "Handover", "Work", "Durable"):
+for group in ("Topic", "Generation", "Events","Serve_Compare", "Serve_Read", "Serve_Control", "Continue", "Runtime", "Work_Service", "Derive", "Lineage", "Worker", "Storage", "Hook", "Search_Index", "Routine", "Handover", "Work", "Durable", "Service"):
     require(any(s["hit"] and s["group"] == group for s in seen), f"no scope witness for {group}")
 for grant in ("Loopback", "Loopback_Write", "Loopback_Store_Launch", "Store_Launch", "Store_Write", "Store_Read", "None"):
     require(any(s["hit"] and s["grant"] == grant for s in seen), f"no grant witness for {grant}")
@@ -205,6 +209,9 @@ for key in ("noko.storage","noko.storage.PUT", "noko.storage.put ", "noko.storag
 for key in ("noko.events.reconcil", "noko.events.reconcile.retry", "noko.hook", "noko.hook.intake ", "NOKO.HOOK.INTAKE",
             "noko.search-index", "noko.search-index.", "noko.search-index.query ", "noko.routine", "noko.routine.",
             "noko.routine.serve ", "NOKO.ROUTINE.SERVE"):
+    require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
+for key in ("noko.service", "noko.service.", "noko.service.discover ", "noko.service.serve ", "NOKO.SERVICE.DISCOVER",
+            "NOKO.SERVICE.SERVE"):
     require(any(s["op"] == "lookup" and not s["hit"] and s["key"] == key for s in seen), f"no near-miss witness {key!r}")
 for bad in (-1, COUNT, COUNT + 1):
     require(any(s["op"] == "select" and not s["hit"] and s["idx"] == bad for s in seen), f"no invalid index witness {bad}")
@@ -274,6 +281,11 @@ MUTANTS = {
     "weak_hook_bound": "hook",
     "writable_query": "search_index",
     "routine_grant": "routine",
+    "swapped_service": "service",
+    "writable_service_discover": "service",
+    "dropped_service_listen": "service",
+    "service_serve_grant": "service",
+    "weak_service_bound": "service",
 }
 for mutant, trace in MUTANTS.items():
     mexe = RUN / f"replay-mutant-{mutant}"
@@ -288,7 +300,7 @@ for mutant, trace in MUTANTS.items():
 if "none" in exes:
     run("replay-restored-worker", [exes["none"], tsv / "worker.tsv"])
     run("replay-restored-storage", [exes["none"], tsv / "storage.tsv"])
-    run("replay-restored-additions", [exes["none"], *[tsv / f"{n}.tsv" for n in ("reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy", "workflow_reconcile")]])
+    run("replay-restored-additions", [exes["none"], *[tsv / f"{n}.tsv" for n in ("reconcile", "hook", "search_index", "routine", "deliverable", "hierarchy", "workflow_reconcile", "service")]])
 
 if FAILURES:
     print("\nFAILED:", *FAILURES, sep="\n  ")

@@ -126,17 +126,17 @@ runtime generation or one service catalog read. Their sources are
 ### What root help lists
 
 Root `noko --help` renders the [operator registry](../../odin/operator/operator.odin).
-It advertises the `--catalog`, `--runtime` and `--generation` hosts, the file
-server and `work serve`. It does not list these implemented modes.
-
-- `workflow serve --control` and `workflow serve --session-diff`
-- `workflow serve --runtime` with `--events` or `--models`
-- `workflow continue`
-- `service discover` and `service serve`
+Alongside the other registered command families, it advertises the `--catalog`,
+`--runtime` (including `--events` and `--models`), `--generation`, `--control` and
+`--session-diff` hosts, `workflow continue`, the file server, `work serve`,
+`service discover` and `service serve`.
 
 The `--control`, `--session-diff` and `--runtime` modes have their own `--help`.
+`service discover` and `service serve` have no `--help` route that exits 0.
+Invalid arguments print usage to stderr and exit 2.
 The [registry check](../../odin/operator/tests/check.py) covers root discovery.
-It does not prove that every implemented mode is listed.
+It does not prove that every subcommand routed by
+[`main.odin`](../../odin/cmd/noko/main.odin) is listed.
 
 ### Offline checks and live access
 

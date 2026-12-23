@@ -132,7 +132,8 @@ WANT :: [?]string {
 // verbs are 119 to 123 in the storagecli verb order. Event reconciliation is 124,
 // hook intake 125, the search index 126 to 129 and the routine registry 130 to
 // 138. Work deliverables are 139 to 141, the work hierarchy and prerequisite actions
-// 142 to 147 and manual workflow reconcile is 148, last. The total is 149.
+// 142 to 147, manual workflow reconcile is 148 and the two service catalog commands are
+// 149 and 150, last. The total is 151.
 DOCUMENT_BASE :: 68
 EVENTS_ORDINAL :: HANDOVER_ORDINAL + HANDOVER_COUNT
 EVENTS_COUNT :: 5
@@ -162,7 +163,7 @@ OCCURRENCE_ORDINAL :: GENERATION_ORDINAL + 1
 // Installed loopback hosts and local continue are appended at 101 to 107.
 SERVE_ORDINAL :: 101
 BASE_COUNT :: 108
-TOTAL_COUNT :: 149
+TOTAL_COUNT :: 151
 WORKER_ORDINAL :: 115
 STORAGE_ORDINAL :: 119
 STORAGE_COUNT :: 5
@@ -179,8 +180,11 @@ DELIVERABLE_COUNT :: 3
 // Work hierarchy and prerequisite actions follow at 142 to 147.
 TREE_ORDINAL :: DELIVERABLE_ORDINAL + DELIVERABLE_COUNT
 TREE_COUNT :: 6
-// Manual workflow reconcile is last.
+// Manual workflow reconcile follows the hierarchy actions.
 WORKFLOW_RECONCILE_ORDINAL :: TREE_ORDINAL + TREE_COUNT
+// The service catalog commands are last.
+SERVICE_ORDINAL :: WORKFLOW_RECONCILE_ORDINAL + 1
+SERVICE_COUNT :: 2
 
 // The appended rows, authored here apart from the registry, in index order from 108.
 Extension_Row :: struct {
@@ -194,7 +198,7 @@ Extension_Row :: struct {
 }
 
 @(rodata)
-EXTENSION := [41]Extension_Row {
+EXTENSION := [43]Extension_Row {
 	{108, .Service_Key_Issue, "noko.service.key.issue", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
 	{109, .Service_Key_Inspect, "noko.service.key.inspect", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
 	{110, .Service_Key_Revoke, "noko.service.key.revoke", .Managed, {.Reads_Store, .Writes_Store}, .Store_Write, .Line},
@@ -236,6 +240,8 @@ EXTENSION := [41]Extension_Row {
 	{146, .Work_Undepend, "noko.work.undepend", .Work, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
 	{147, .Work_Unblock, "noko.work.unblock", .Work, {.Reads_Store, .Writes_Store}, .Store_Write, .Report},
 	{148, .Workflow_Reconcile, "noko.workflow.reconcile", .Durable, {.Reads_Store, .Writes_Store}, .Store_Write, .Json},
+	{149, .Service_Discover, "noko.service.discover", .Service, {.Reads_Local}, .None, .Json},
+	{150, .Service_Serve, "noko.service.serve", .Service, {.Reads_Local, .Listens}, .Loopback, .Stream},
 }
 
 // The fourteen catalog verbs, written here independently of the registry.
@@ -293,7 +299,8 @@ main :: proc() {
 		"noko.worker", "noko.worker.", "noko.worker.__child", "noko.worker.child",
 		"noko.events.reconcile.retry", "noko.events.reconciles", "noko.hook", "noko.hook.", "noko.hook.intake.once",
 		"noko.search-index", "noko.search-index.", "noko.search-index.query ",
-		"noko.routine", "noko.routine.", "noko.routine.serve "}) {
+		"noko.routine", "noko.routine.", "noko.routine.serve ",
+		"noko.service.", "noko.service.discover ", "noko.service.serve ", "NOKO.SERVICE.DISCOVER", "NOKO.SERVICE.SERVE"}) {
 		_, hit := operator.lookup(key)
 		expect(!hit, "ambiguous or unknown %q matched", key)
 	}
@@ -328,7 +335,15 @@ main :: proc() {
 	rc, rc_ok := operator.at(WORKFLOW_RECONCILE_ORDINAL)
 	expect(rc_ok && rc.id == "noko.workflow.reconcile" && rc.group == .Durable && rc.grant == .Store_Write, "workflow reconcile entry at %d", WORKFLOW_RECONCILE_ORDINAL)
 	expect(rc_ok && rc.effect == {.Reads_Store, .Writes_Store} && int(rc.op) == WORKFLOW_RECONCILE_ORDINAL, "workflow reconcile effects or ordinal")
-	expect(rc_ok && WORKFLOW_RECONCILE_ORDINAL == 148 && WORKFLOW_RECONCILE_ORDINAL + 1 == TOTAL_COUNT, "workflow reconcile ID is not last")
+	expect(rc_ok && WORKFLOW_RECONCILE_ORDINAL == 148 && WORKFLOW_RECONCILE_ORDINAL + 1 == SERVICE_ORDINAL, "workflow reconcile does not precede the service commands")
+	expect(SERVICE_ORDINAL + SERVICE_COUNT == TOTAL_COUNT, "service commands are not last")
+	expect(operator.group_title(.Service) == "local service catalog (read-only declarations and availability; never launches or writes)", "service group title")
+	sd, sd_ok := operator.at(SERVICE_ORDINAL)
+	expect(sd_ok && sd.syntax == "noko service discover [--root DIR] --profile inspect|reader [--scope discover|read ...] [--id ID] [--executable-only]", "service discover syntax")
+	expect(sd_ok && sd.offline == "itself" && sd.limit == "root path up to 1024 bytes, up to 16 --scope operands, 128 operations, 32 sources, 4 MiB total", "service discover offline and limit")
+	ss, ss_ok := operator.at(SERVICE_ORDINAL + 1)
+	expect(ss_ok && ss.syntax == "noko service serve --once --root DIR --profile inspect|reader", "service serve syntax")
+	expect(ss_ok && ss.offline == `noko service discover --root "$DIR" --profile inspect` && ss.limit == "one request, 5 seconds (hard alarm 6), 16 KiB body, 8 KiB document, depth 7, 64 selections, 256 KiB response", "service serve offline and limit")
 	expect(operator.group_title(.Work_Service) == "local work list over loopback GraphQL", "work service group title")
 	q, q_ok := operator.at(QUOTA_ORDINAL)
 	expect(q_ok && q.id == "noko.ai.quota" && q.group == .Quota && q.grant == .None && int(q.op) == QUOTA_ORDINAL, "quota entry at %d", QUOTA_ORDINAL)
@@ -455,7 +470,7 @@ main :: proc() {
 	expect(operator.group_title(.Runtime) == "local workflow runtime (one loopback GraphQL read of one saved run; no launch, no write)", "runtime group title")
 	expect(operator.count() == TOTAL_COUNT && SERVE_ORDINAL == OCCURRENCE_ORDINAL + 1 && SERVE_ORDINAL == 101, "total %d", operator.count())
 	expect(want[SERVE_ORDINAL + 6] == "noko.workflow.continue" && want[BASE_COUNT - 1] == "noko.workflow.continue", "last base ID")
-	// The extension: exact address, position and public effect, then uniqueness across all 149.
+	// The extension: exact address, position and public effect, then uniqueness across all 151.
 	expect(WORKER_ORDINAL == BASE_COUNT + 7 && WORKER_ORDINAL + 4 == STORAGE_ORDINAL, "worker entries do not precede storage")
 	expect(operator.group_title(.Worker) == "offline worker placement (two isolated local processes of this executable, one private batch root; no network, no provider, no other program)", "worker group title")
 	last_entry, last_ok := operator.at(118)
@@ -519,7 +534,7 @@ main :: proc() {
 	buf := make([]u8, size)
 	out, ok := operator.render_root(buf)
 	expect(ok && len(out) == size, "exact storage must render")
-	// Each of the 149 blocks appears once, in static order.
+	// Each of the 151 blocks appears once, in static order.
 	cursor := 0
 	for id in all_ids {
 		line := strings.concatenate({"\n  ", id, "  "}, context.temp_allocator)

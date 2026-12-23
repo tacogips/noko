@@ -148,7 +148,9 @@ theorem lookup_miss (l : List Key) (k : Key) (h : occ l k = 0) : find l k 0 = no
 /-! Append-only growth. Entries added after an existing prefix never move an old
 key, and each new key resolves at the prefix length plus its suffix index. The
 native counterpart is the explicit literal order in operator_test.odin and the
-independent consumer, where 98 prior positions are checked beside seven new ones. -/
+independent consumer, where prior positions are checked beside each appended
+suffix (including the 149-entry prefix followed by `noko.service.discover` at 149
+and `noko.service.serve` at 150). -/
 
 theorem occ_append : ∀ (a b : List Key) (k : Key), occ (a ++ b) k = occ a k + occ b k
   | [], b, k => by simp [occ]
@@ -212,5 +214,74 @@ theorem suffix_key_at_prefix_length (a b : List Key) (hn : Nodup (a ++ b)) (i : 
 theorem appended_miss (a b : List Key) (k : Key) (ha : occ a k = 0) (hb : occ b k = 0) :
     find (a ++ b) k 0 = none :=
   lookup_miss (a ++ b) k (by rw [occ_append, ha, hb])
+
+/-! Concrete specialization for the two-entry service discovery suffix
+(`noko.service.discover` at `a.length`, `noko.service.serve` at `a.length + 1`,
+i.e. ordinals 149 and 150 after the 149-entry prefix). -/
+
+def encodeAscii (s : String) : Key := s.toList.map Char.toNat
+
+def serviceDiscoverKey : Key := encodeAscii "noko.service.discover"
+def serviceServeKey : Key := encodeAscii "noko.service.serve"
+def serviceSuffix : List Key := [serviceDiscoverKey, serviceServeKey]
+
+theorem service_keys_distinct : serviceDiscoverKey ≠ serviceServeKey := by
+  decide
+
+theorem service_suffix_nodup : Nodup serviceSuffix := by
+  show occ [serviceServeKey] serviceDiscoverKey = 0 ∧ (occ [] serviceServeKey = 0 ∧ True)
+  decide
+
+theorem service_append_nodup (a : List Key) (ha : Nodup a)
+    (hd : occ a serviceDiscoverKey = 0) (hs : occ a serviceServeKey = 0) :
+    Nodup (a ++ serviceSuffix) := by
+  apply nodup_append a serviceSuffix ha service_suffix_nodup
+  intro k hk
+  show (if serviceDiscoverKey = k then 1 else 0) + ((if serviceServeKey = k then 1 else 0) + 0) = 0
+  have hne1 : ¬ serviceDiscoverKey = k := by
+    intro h
+    rw [← h] at hk
+    omega
+  have hne2 : ¬ serviceServeKey = k := by
+    intro h
+    rw [← h] at hk
+    omega
+  simp [hne1, hne2]
+
+/-- Every key in the prior prefix keeps its exact ordinal after appending the service suffix. -/
+theorem service_append_preserves_prefix (a : List Key) (ha : Nodup a)
+    (hd : occ a serviceDiscoverKey = 0) (hs : occ a serviceServeKey = 0)
+    (i : Nat) (k : Key) (h : nth a i = some k) :
+    find (a ++ serviceSuffix) k 0 = some i :=
+  old_key_keeps_index a serviceSuffix (service_append_nodup a ha hd hs) i k h
+
+/-- `noko.service.discover` resolves at `a.length` (ordinal 149 after the 149-entry prefix). -/
+theorem service_discover_at_prefix_len (a : List Key) (ha : Nodup a)
+    (hd : occ a serviceDiscoverKey = 0) (hs : occ a serviceServeKey = 0) :
+    find (a ++ serviceSuffix) serviceDiscoverKey 0 = some a.length := by
+  have := suffix_key_at_prefix_length a serviceSuffix (service_append_nodup a ha hd hs) 0 serviceDiscoverKey rfl
+  simpa using this
+
+/-- `noko.service.serve` resolves at `a.length + 1` (ordinal 150 after the 149-entry prefix). -/
+theorem service_serve_at_prefix_len_succ (a : List Key) (ha : Nodup a)
+    (hd : occ a serviceDiscoverKey = 0) (hs : occ a serviceServeKey = 0) :
+    find (a ++ serviceSuffix) serviceServeKey 0 = some (a.length + 1) :=
+  suffix_key_at_prefix_length a serviceSuffix (service_append_nodup a ha hd hs) 1 serviceServeKey rfl
+
+/-- Negative controls: bare, trailing-space, and upper-case near misses are absent from `serviceSuffix`. -/
+theorem service_near_misses_absent :
+    occ serviceSuffix (encodeAscii "noko.service") = 0 ∧
+    occ serviceSuffix (encodeAscii "noko.service.") = 0 ∧
+    occ serviceSuffix (encodeAscii "noko.service.discover ") = 0 ∧
+    occ serviceSuffix (encodeAscii "noko.service.serve ") = 0 ∧
+    occ serviceSuffix (encodeAscii "NOKO.SERVICE.DISCOVER") = 0 ∧
+    occ serviceSuffix (encodeAscii "NOKO.SERVICE.SERVE") = 0 := by
+  decide
+
+/-- Any near miss absent from the prior prefix still misses after appending `serviceSuffix`. -/
+theorem service_append_miss (a : List Key) (k : Key)
+    (ha : occ a k = 0) (hs : occ serviceSuffix k = 0) :
+    find (a ++ serviceSuffix) k 0 = none :=
+  appended_miss a serviceSuffix k ha hs
 
 end Operator

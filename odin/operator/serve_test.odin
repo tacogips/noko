@@ -1,3 +1,4 @@
+#+test
 package operator
 
 import "core:strings"
