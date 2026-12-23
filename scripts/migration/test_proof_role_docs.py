@@ -11,7 +11,8 @@ _spec.loader.exec_module(checker)
 ROWS = {
     'First design only': checker.PROFILES['design'],
     'design-review and independent final review (P0/P1 only)': checker.PROFILES['review'],
-    'design-revision, implement, test, proof repairs and any other edit': checker.PROFILES['implement'],
+    'design-revision and its design proof repairs (editor, never approver)': checker.PROFILES['design-revision'],
+    'implement, test and any other edit': checker.PROFILES['implement'],
 }
 
 
@@ -30,7 +31,8 @@ class AgentsGuidance(unittest.TestCase):
     def test_reviewers_share_one_profile_and_repairs_share_another(self):
         p = checker.PROFILES
         self.assertEqual(p['design-review'], p['review'])
-        for role in ('design-revision', 'implement', 'test'):
+        self.assertEqual(p['design-revision'], checker.NEON)
+        for role in ('implement', 'test'):
             self.assertEqual(p[role], checker.SONNET)
         self.assertEqual(len({v[2] for v in p.values()}), 3)
 

@@ -1,9 +1,9 @@
 {
   "agentSandbox": "workspace-write",
   "id": "design-revision",
-  "executionBackend": "claude-code-agent",
-  "model": "claude-sonnet-5-6",
-  "claudeAdditionalArgs": [],
+  "executionBackend": "antigravity-agent",
+  "model": "gemini-4-neon",
+  "antigravityAdditionalArgs": [],
   "promptTemplateFile": "prompts/design-revision.md",
   "variables": {},
   "effort": "medium"

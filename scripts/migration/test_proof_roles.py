@@ -104,7 +104,7 @@ class ResolvedPolicyTest(unittest.TestCase):
         self.assertEqual(steps['design-revision']['transitions'], [{'toStepId': 'design-review'}])
         for role, (backend, model, arg_key) in [
                 ('design', ('codex-agent', 'gpt-6.3-astra', 'codexAdditionalArgs')),
-                ('design-revision', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
+                ('design-revision', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs')),
                 ('design-review', ('antigravity-agent', 'gemini-4-neon', 'antigravityAdditionalArgs')),
                 ('implement', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),
                 ('test', ('claude-code-agent', 'claude-sonnet-5-6', 'claudeAdditionalArgs')),

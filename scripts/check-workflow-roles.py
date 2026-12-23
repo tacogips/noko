@@ -16,7 +16,8 @@ PROFILES = {
     "design": CODEX,
     "design-review": NEON,
     "review": NEON,
-    "design-revision": SONNET,
+    # An editor, not an approval step: a separate review still judges its work.
+    "design-revision": NEON,
     "implement": SONNET,
     "test": SONNET,
 }
@@ -81,8 +82,12 @@ def check_profile(label, role, node):
     require(not banned, f"{label} {role} carries override {sorted(banned)}")
 
 
-def check_profiles(label, base):
-    """Resolve each step through its node and compare with the role table."""
+def check_profiles(label, base, review_sandbox="workspace-write"):
+    """Resolve each step through its node and compare with the role table.
+
+    Reviewers of tracked and queued jobs write their report. Feature gates
+    pass review_sandbox="read-only" because their reviewers write nothing.
+    """
     graph, nodes, steps = load(base)
     seen = set()
     for step_id, step in steps.items():
@@ -94,6 +99,10 @@ def check_profiles(label, base):
         require(step_id in PROFILES and node.get("id") == step_id,
                 f"{label} unexpected agent step {step_id}")
         check_profile(label, step_id, node)
+        if step_id == "design-revision" or step_id in REVIEWERS:
+            sandbox = review_sandbox if step_id in REVIEWERS else "workspace-write"
+            require(node.get("agentSandbox") == sandbox,
+                    f"{label} {step_id} requires the {sandbox} sandbox")
         seen.add(step_id)
     require(seen == set(PROFILES), f"{label} missing agent roles {sorted(set(PROFILES) - seen)}")
     return graph, nodes, steps
@@ -116,8 +125,8 @@ def check_prompts(label, base, nodes, steps):
         require(not STALE_TEXT.search(readme.read_text()), f"{label} README names a stale role or model")
 
 
-def check_branching(label, base):
-    graph, nodes, steps = check_profiles(label, base)
+def check_branching(label, base, review_sandbox="workspace-write"):
+    graph, nodes, steps = check_profiles(label, base, review_sandbox)
     require(set(steps) == set(BRANCH_STEPS), f"{label} unexpected steps")
     for step_id, edges in BRANCH_STEPS.items():
         require(steps[step_id].get("transitions", []) == edges, f"{label} invalid routing at {step_id}")

@@ -130,9 +130,10 @@ ROLES = {
     resource bounds, ownership and integration tests. Author proofs/TITLE.lean with
     meaningful general theorems and no postulates, admissions or placeholders.
     Do not edit production code or tests.""",
-    "design-revision": """claude-sonnet-5-6 on claude-code-agent. Revision and every proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
+    "design-revision": """gemini-4-neon on antigravity-agent, as an editor and never an approver. Revision and every design proof repair belong here, never to the first design: create missing proofs or revise the current design.md and its proofs in response
     to the latest review or verification failures. Retain correct decisions and proofs. Do not
-    change production code, tests or approvals. Return a summary of the corrections.""",
+    change production code, tests or approvals. A separate review step judges your revision.
+    Return a summary of the corrections.""",
     "design-review": """gemini-4-neon on antigravity-agent, P0/P1 only. You cannot edit work, repair proofs, waive
     verification or issue acceptance records; only the command gates accept. If this review
     is unavailable the stage stays open. Independently review design, write design-review.md starting

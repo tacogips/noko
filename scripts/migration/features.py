@@ -224,7 +224,7 @@ def prompt(feature, role):
 
 def validate_bundle(feature, base, riela="riela"):
     """Apply the role and routing policy, then the installed offline validator."""
-    _checks().check_branching(feature, base)
+    _checks().check_branching(feature, base, review_sandbox="read-only")
     subprocess.run([riela, "workflow", "validate", "noko-" + feature,
                     "--workflow-definition-dir", str(base.parent)], check=True,
                    stdin=subprocess.DEVNULL)

@@ -48,7 +48,12 @@ Never carry another provider's flags, speed modes or high/fast overrides.
 | --- | --- | --- |
 | First design only | codex-agent | gpt-6.3-astra |
 | design-review and independent final review (P0/P1 only) | antigravity-agent | gemini-4-neon |
-| design-revision, implement, test, proof repairs and any other edit | claude-code-agent | claude-sonnet-5-6 |
+| design-revision and its design proof repairs (editor, never approver) | antigravity-agent | gemini-4-neon |
+| implement, test and any other edit | claude-code-agent | claude-sonnet-5-6 |
+
+design-revision edits with workspace-write and never approves its own work;
+a separate review-only step judges it. Reviewers that write a report use
+workspace-write and freshly generated feature gates stay read-only.
 
 Reviewers write their report and verdict only. They never edit work, repair
 proofs, waive a gate or authorize their own acceptance, and an unavailable

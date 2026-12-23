@@ -70,8 +70,10 @@ verification command until the feature implements them.
    approval before implementation. Rejection goes to `design-revision` and
    fresh review. A changed contract invalidates approval.
 2. Use codex-agent gpt-6.3-astra only for first design, claude-code-agent
-   claude-sonnet-5-6 for revision, implementation, tests and repairs, and
-   antigravity-agent gemini-4-neon for both read-only P0/P1 reviews.
+   claude-sonnet-5-6 for implementation, tests and their repairs,
+   antigravity-agent gemini-4-neon with workspace-write for design revision
+   (an editor, never an approver) and separate antigravity-agent
+   gemini-4-neon steps for both read-only P0/P1 reviews.
    Use medium effort and only the backend's empty argument array.
    Reviewers return report and verdict only. Workers never run commands,
    launch workflows or control acceptance. The coordinator owns command nodes.
