@@ -150,7 +150,7 @@ def check_admission():
     refused(root, "mesh is not configured", "serve")
     require(list(root.iterdir()) == [], "serve touched storage")
     message = "NOKO_MESH_ROOT must name a private absolute directory"
-    refused(None, message, "peer", "list")
+    silent(None, "peer", "list")
     refused("relative", message, "peer", "list")
     public = fresh()
     os.chmod(public, 0o755)

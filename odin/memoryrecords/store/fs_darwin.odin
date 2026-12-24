@@ -2,7 +2,7 @@
 package memoryrecordstore
 
 // Private paths. A root must be canonical and mode 0700. Only the ambient root
-// is ever created here.
+// is ever created, by the shared walk in odin/approot.
 // Database files are mode 0600 regular files with one link. A cooperating
 // owner holds an exclusive lock on the directory for the whole operation.
 
@@ -90,81 +90,6 @@ lock_dir :: proc(dir: posix.FD) -> Error {
 		time.sleep(LOCK_WAIT)
 	}
 	return .Busy
-}
-
-// HOME must be canonical, owned by this user and closed to other writers.
-@(private)
-open_home :: proc(home: string) -> (dir: posix.FD, err: Error) {
-	if len(home) > MAX_PATH {
-		return -1, .Unsafe
-	}
-	path: [MAX_PATH + 1]u8
-	copy(path[:], home)
-	resolved: [4096]u8
-	real := posix.realpath(cstring(&path[0]), raw_data(resolved[:]))
-	if real == nil || string(real) != home {
-		return -1, .Unsafe
-	}
-	dir = posix.open(cstring(&path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {
-		return -1, .Unsafe
-	}
-	// A directory without group or other write bits.
-	st: posix.stat_t
-	if posix.fstat(dir, &st) != .OK || sys_mode(st) & 0o170022 != 0o040000 || u32(st.st_uid) != u32(posix.geteuid()) {
-		posix.close(dir)
-		return -1, .Unsafe
-	}
-	return dir, .None
-}
-
-// One ambient component. present is false only for an absent entry that may not
-// be created. The mode of an existing directory is never changed.
-@(private)
-open_component :: proc(parent: posix.FD, part: cstring, create: bool) -> (dir: posix.FD, present: bool, err: Error) {
-	made := false
-	dir = posix.openat(parent, part, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {
-		if posix.errno() != .ENOENT {
-			return -1, false, .Unsafe
-		}
-		if !create {
-			return -1, false, .None
-		}
-		made = posix.mkdirat(parent, part, transmute(posix.mode_t)u16(0o700)) == .OK
-		if !made && posix.errno() != .EEXIST {
-			return -1, false, .Io
-		}
-		dir = posix.openat(parent, part, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-		if dir < 0 {
-			return -1, false, .Unsafe
-		}
-	}
-	// The umask may have narrowed a directory that this call made.
-	if made && posix.fchmod(dir, transmute(posix.mode_t)u16(0o700)) != .OK {
-		posix.close(dir)
-		return -1, false, .Io
-	}
-	if !private_dir(dir) {
-		posix.close(dir)
-		return -1, false, .Unsafe
-	}
-	return dir, true, .None
-}
-
-// Walk from HOME to the ambient memory directory without following links.
-@(private)
-open_ambient :: proc(home: string, create: bool) -> (dir: posix.FD, present: bool, err: Error) {
-	current := open_home(home) or_return
-	for part in AMBIENT_PARTS {
-		next, found, failed := open_component(current, part, create)
-		posix.close(current)
-		if failed != .None || !found {
-			return -1, false, failed
-		}
-		current = next
-	}
-	return current, true, .None
 }
 
 @(private)

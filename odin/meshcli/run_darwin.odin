@@ -4,6 +4,7 @@ package meshcli
 // Host of the local mesh commands. Writes are silent. Exit 0 on success, 2 for
 // invalid syntax or values and 1 for any operational failure.
 
+import approot "../approot"
 import rules "../meshrules"
 import serve "../meshserve"
 import store "../meshstore"
@@ -21,6 +22,7 @@ Streams :: struct {
 ROOT_ERROR :: "noko: error: NOKO_MESH_ROOT must name a private absolute directory\n"
 WRITE_ERROR :: "noko: error: writing the result failed\n"
 MEMORY_ERROR :: "noko: error: out of memory\n"
+HOME_ERROR :: "noko: error: mesh needs NOKO_MESH_ROOT or a HOME directory\n"
 
 @(private)
 write_all :: proc(fd: i32, data: []u8) -> bool {
@@ -195,16 +197,84 @@ execute :: proc(req: ^Request, s: Streams, root: string, options: serve.Options)
 	return emit(s, &out)
 }
 
+// Parse one request and report a usage problem.
+@(private)
+admit_request :: proc(args: []string, s: Streams) -> (req: Request, ok: bool) {
+	problem: string
+	req, problem = parse(args)
+	if problem == "" {
+		return req, true
+	}
+	_ = say(s.err_fd, "noko: error: ")
+	_ = say(s.err_fd, problem)
+	_ = say(s.err_fd, "\n")
+	if problem == BAD_SHAPE || problem == "missing mesh action" {
+		_ = say(s.err_fd, USAGE)
+	}
+	return req, false
+}
+
+// The answers of an existing root without a mesh store, for a default root
+// that does not exist yet. Nothing is created.
+@(private)
+execute_absent :: proc(req: ^Request, s: Streams) -> int {
+	out: Out
+	defer delete(out.buf)
+	switch req.action {
+	case .Init:
+		// Init asks for creation, so its root is never absent.
+		return failed(s, store_message(.IO))
+	case .Serve:
+		_ = say(s.err_fd, "noko: error: ")
+		_ = say(s.err_fd, serve.refusal_text(.Not_Configured))
+		_ = say(s.err_fd, "\n")
+		return 1
+	case .Peer_Add:
+		return failed(s, refusal_message(.Not_Initialized))
+	case .Policy_Set:
+		return failed(s, refusal_message(.Not_Enrolled))
+	case .Peer_Remove:
+		return 0
+	case .Policy_Show:
+		put(&out, "\n")
+	case .Peer_List, .Nodes:
+		key := req.action == .Nodes ? "nodes" : "peers"
+		render_peers(&out, nil, wall_ms(), req.json, key)
+	case .Telemetry:
+		render_telemetry(&out, nil, req.json)
+	}
+	return emit(s, &out)
+}
+
+// Run one request against HOME/.noko/nokoapp. Only init creates it.
+run_default :: proc(args: []string, s: Streams, home: string, options: serve.Options = {}) -> int {
+	req, ok := admit_request(args, s)
+	if !ok {
+		return 2
+	}
+	switch approot.admit(home, .App, req.action == .Init) {
+	case .Ready:
+	case .Absent:
+		return execute_absent(&req, s)
+	case .No_Home:
+		return failed(s, HOME_ERROR)
+	case .Unsafe:
+		return failed(s, store_message(.Unsafe))
+	case .IO:
+		return failed(s, store_message(.IO))
+	}
+	buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .App, buf[:])
+	if !located {
+		return failed(s, store_message(.Unsafe))
+	}
+	return execute(&req, s, root, options)
+}
+
 // Run one request. An empty root is a refusal after the request is admitted.
 run :: proc(args: []string, s: Streams, root: string, options: serve.Options = {}) -> int {
-	req, problem := parse(args)
-	if problem != "" {
-		_ = say(s.err_fd, "noko: error: ")
-		_ = say(s.err_fd, problem)
-		_ = say(s.err_fd, "\n")
-		if problem == BAD_SHAPE || problem == "missing mesh action" {
-			_ = say(s.err_fd, USAGE)
-		}
+	req, ok := admit_request(args, s)
+	if !ok {
 		return 2
 	}
 	if root == "" {
@@ -222,5 +292,14 @@ process_main :: proc(args: []string) -> int {
 	if bound := posix.getenv(serve.MAX_REQUESTS_ENV); bound != nil {
 		options.has_max_requests, options.max_requests = true, string(bound)
 	}
-	return run(args, Streams{out_fd = 1, err_fd = 2}, root == nil ? "" : string(root), options)
+	// A set variable is explicit even when empty. Only an unset one defaults.
+	home := posix.getenv("HOME")
+	home_text := home == nil ? "" : string(home)
+	s := Streams{out_fd = 1, err_fd = 2}
+	switch approot.choose(root != nil, home_text) {
+	case .Explicit:
+		return run(args, s, string(root), options)
+	case .Default, .No_Home:
+	}
+	return run_default(args, s, home_text, options)
 }

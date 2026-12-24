@@ -7,12 +7,13 @@ package main
 
 import "core:strings"
 import "core:time"
+import approot "../../approot"
 import lc "../../localconfig"
 import pdfcli "../../pdfcli"
 import pv "../../providers"
 import ps "../../providers/store"
 
-PROVIDER_HELP :: `usage: noko provider VERB --profile-dir ROOT --profile NAME [--actor ACTOR]
+PROVIDER_HELP :: `usage: noko provider VERB [--profile-dir ROOT --profile NAME] [--actor ACTOR]
   list [--output text|json]
   show ID [--output text|json]
   add --id ID --driver DRIVER [--custom-model MODEL]... [--api-key-env NAME] --expected-revision N
@@ -22,6 +23,9 @@ PROVIDER_HELP :: `usage: noko provider VERB --profile-dir ROOT --profile NAME [-
   serve --once --operation list|show|refresh|add|update|remove [--expected-revision N]
 
 Local provider metadata of one initialized profile (see noko config init).
+The profile pair is optional except for serve. Without it ROOT is
+HOME/.noko/nokoapp/profiles and NAME is default, created by the first change,
+which uses revision 0.
 ACTOR selects a private namespace and defaults to local. Listing a model grants
 nothing. NAME of --api-key-env is stored and never read. refresh records only
 what ROOT/NAME/provider-observations declares, one "ACTOR ID DRIVER STATE"
@@ -171,7 +175,9 @@ provider_parse :: proc(args: []string) -> (a: Provider_Args, ok: bool) {
 			if !a.has_operation {return}
 		}
 	}
-	if .Root not_in a.seen || .Name not_in a.seen {return}
+	// The pair defaults as a unit. The served form stays explicit.
+	if (.Root in a.seen) != (.Name in a.seen) {return}
+	if a.verb == .Serve && .Root not_in a.seen {return}
 	switch a.verb {
 	case .None: return
 	case .List, .Refresh:
@@ -380,7 +386,14 @@ provider_main :: proc(args: []string) -> int {
 	}
 	a, ok := provider_parse(args)
 	if !ok {return provider_usage()}
-	loc, lr := provider_resolve(a.root, a.name, a.actor)
+	choice := approot.choose(.Root in a.seen, process_home())
+	loc: lc.Locator
+	lr: pv.Reason
+	switch choice {
+	case .Explicit: loc, lr = provider_resolve(a.root, a.name, a.actor)
+	case .Default: loc, lr = default_profile_locator(process_home(), a.actor)
+	case .No_Home: lr = .Bad_Locator
+	}
 	if lr != .None {return provider_fail(lr)}
 	expected: u64
 	if .Expected in a.seen {
@@ -408,7 +421,8 @@ provider_main :: proc(args: []string) -> int {
 	snap, err := new(pv.Snapshot)
 	if err != nil {return provider_fail(.IO)}
 	defer free(snap)
-	if r := provider_apply(&scope, &cmd, snap); r != .None {return provider_fail(r)}
+	applied := choice == .Default ? default_provider_apply(process_home(), &scope, &cmd, snap) : provider_apply(&scope, &cmd, snap)
+	if applied != .None {return provider_fail(applied)}
 	if a.verb == .Add || a.verb == .Update {return 0}
 
 	b, berr := strings.builder_make_len_cap(0, 1 << 20)

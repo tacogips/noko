@@ -7,6 +7,7 @@ package memoryrecordstore
 // refusal or a failed commit yields no result.
 
 import mr ".."
+import approot "../../approot"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
@@ -87,12 +88,6 @@ absent_action :: proc(verb: mr.Verb, has_links: bool) -> Absent_Action {
 	return .Not_Found
 }
 
-// The private root used when a request names none, relative to HOME.
-AMBIENT_SUFFIX :: "/.noko/nokoapp/memory"
-
-@(private, rodata)
-AMBIENT_PARTS := [3]cstring{".noko", "nokoapp", "memory"}
-
 // Serve one command. The returned line is owned by the caller and released
 // with destroy_output.
 execute :: proc(cmd: ^mr.Command, allocator := context.allocator) -> (out: []u8, err: Error) {
@@ -126,13 +121,11 @@ execute_ambient :: proc(cmd: ^mr.Command, home: string, allocator := context.all
 	}
 	defer virtual.arena_destroy(&arena)
 	scratch := virtual.arena_allocator(&arena)
-	if len(home) < 2 || home[0] != '/' || home[len(home) - 1] == '/' || strings.index_byte(home, 0) >= 0 ||
-	   len(home) + len(AMBIENT_SUFFIX) > mr.MAX_ROOT_BYTES {
+	// The private root used when a request names none. It borrows the buffer.
+	buf: [approot.MAX_PATH]u8
+	root, located := approot.locate(home, .Memory, buf[:])
+	if !located || len(root) > mr.MAX_ROOT_BYTES {
 		return nil, .Unsafe
-	}
-	root, aerr := strings.concatenate({home, AMBIENT_SUFFIX}, scratch)
-	if aerr != nil {
-		return nil, .Resource
 	}
 	resolved := cmd^
 	resolved.root = root
@@ -185,10 +178,17 @@ serve_ambient :: proc(cmd: ^mr.Command, home: string, sink: ^Sink, a: mem.Alloca
 		return .Unsafe
 	}
 	action := absent_action(cmd.verb, len(cmd.related) > 0)
-	dir, present := open_ambient(home, action == .Create) or_return
-	if !present {
+	fd, status := approot.open(home, .Memory, action == .Create)
+	switch status {
+	case .Ready:
+	case .Absent:
 		return serve_absent(cmd, action, sink, a)
+	case .IO:
+		return .Io
+	case .No_Home, .Unsafe:
+		return .Unsafe
 	}
+	dir := posix.FD(fd)
 	defer posix.close(dir)
 	lock_dir(dir) or_return
 	return serve_locked(cmd, dir, &file, sink, a)

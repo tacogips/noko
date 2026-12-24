@@ -87,6 +87,7 @@ def main():
         for package in ("providers", "modelcatalog"):
             shutil.copytree(ROOT / "odin" / package, tree / "odin" / package)
         os.symlink(ROOT / "odin" / "modelswitch", tree / "odin" / "modelswitch")
+        os.symlink(ROOT / "odin" / "profilemodels", tree / "odin" / "profilemodels")
         os.symlink(ROOT / "vendor", tree / "vendor")
         path = tree / "odin" / leaf
         text = path.read_text()

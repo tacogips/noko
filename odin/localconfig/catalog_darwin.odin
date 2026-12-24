@@ -167,7 +167,7 @@ member_open_locked :: proc(s: ^Root_Store, m: ^Catalog_Member, p: ^Profile) -> C
 
 // Read the authoritative state. Only an absent index bootstraps revision zero
 // with the single default member. Every referenced store must be valid.
-@(private = "file")
+@(private)
 catalog_load :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
 	c := cname(CATALOG_NAME)
 	_, ok, found := named_meta(s.fd, cptr(&c))

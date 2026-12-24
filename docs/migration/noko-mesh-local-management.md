@@ -74,7 +74,9 @@ Apply environment validation to NODE too. Do not claim full wire parity.
 
 Proposed explicit host input is `NOKO_MESH_ROOT`, an absolute private app
 root supplied by the caller. Append only `mesh/mesh.sqlite`. No implicit
-home or cwd lookup. Reject missing input, traversal, links, wrong owner,
+home or cwd lookup. Superseded for an unset variable only by
+`noko-default-root.md`: the CLI then uses `HOME/.noko/nokoapp`, and only
+`init` creates it. Reject an empty or relative value, traversal, links, wrong owner,
 public access, nonregular or multiply linked files and unsafe sidecars.
 Walk without following links. Pin directory identity through open and
 check the opened file. Refuse unsupported platforms or unsafe replacement.

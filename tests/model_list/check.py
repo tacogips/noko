@@ -69,6 +69,8 @@ class Env:
         self.base.mkdir(mode=0o700)
         self.home = self.base / "home dir"
         self.home.mkdir(mode=0o700)
+        # The default profile refuses a HOME that is not canonical.
+        self.home = pathlib.Path(os.path.realpath(self.home))
         self.root = self.base / "zone cfg"
         self.root.mkdir(mode=0o700)
         os.chmod(self.root, 0o700)

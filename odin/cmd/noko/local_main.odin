@@ -6,6 +6,7 @@ package main
 // object, including for operational failures.
 
 import aicli "../../aicli"
+import approot "../../approot"
 import lc "../../localconfig"
 import pdfcli "../../pdfcli"
 import runhost "../../runhost"
@@ -184,8 +185,18 @@ local_main :: proc(group: string, args: []string) -> int {
 		rep.has_data = true
 		return emit(a, &rep, "ok", 0)
 	}
-	loc, lr := lc.resolve(a.root, a.name)
-	if lr != .None {return fail_lc(a, lr)}
+	loc: lc.Locator
+	defaulted := a.op == .Doctor && !a.have_root
+	if defaulted {
+		home := process_home()
+		if approot.choose(false, home) == .No_Home {return fail_lc(a, .Bad_Locator)}
+		// A refused HOME leaves an invalid locator. do_doctor reports it.
+		loc, _ = default_profile_locator(home, PROVIDER_DEFAULT_ACTOR)
+	} else {
+		lr: lc.Reason
+		loc, lr = lc.resolve(a.root, a.name)
+		if lr != .None {return fail_lc(a, lr)}
+	}
 	switch a.op {
 	case .Path: return do_path(a, &loc)
 	case .Init: return do_init(a, &loc)
@@ -194,7 +205,7 @@ local_main :: proc(group: string, args: []string) -> int {
 	case .Set: return do_set(a, &loc)
 	case .Status, .Reload: return do_environment(a, &loc)
 	case .Session: return do_session(a, &loc)
-	case .Doctor: return do_doctor(a, &loc)
+	case .Doctor: return do_doctor(a, &loc, defaulted)
 	case .None, .Version: return fail_usage()
 	}
 	return fail_usage()
@@ -428,7 +439,14 @@ do_session :: proc(a: Local_Args, loc: ^lc.Locator) -> int {
 	return runhost.session_main(argv[:n])
 }
 
-advice :: proc(id: lc.Check_Id, status: lc.Check_Status) -> string {
+// The first provider change creates the default profile. config init would
+// write config.toml instead.
+DEFAULT_PROFILE_ADVICE :: "created by the first noko provider change"
+
+advice :: proc(id: lc.Check_Id, status: lc.Check_Status, defaulted: bool) -> string {
+	if defaulted && status == .Missing && (id == .Root || id == .Profile || id == .Settings) {
+		return DEFAULT_PROFILE_ADVICE
+	}
 	switch id {
 	case .Root:
 		switch status {
@@ -491,8 +509,21 @@ required_check :: proc(id: lc.Check_Id) -> bool {
 	return false
 }
 
-do_doctor :: proc(a: Local_Args, loc: ^lc.Locator) -> int {
+do_doctor :: proc(a: Local_Args, loc: ^lc.Locator, defaulted: bool) -> int {
 	d := lc.diagnose(loc)
+	// An unsafe component above the profile root is never reported as missing.
+	if defaulted {
+		switch approot.admit(process_home(), .Profiles, false) {
+		case .Ready, .Absent:
+		case .No_Home: return fail_lc(a, .Bad_Locator)
+		case .IO: return fail_lc(a, .IO)
+		case .Unsafe:
+			d.status[.Root] = .Unsafe
+			for id in ([]lc.Check_Id{.Profile, .Settings, .Run_Store, .Artifact_Root}) {d.status[id] = .Unchecked}
+			d.has_settings = false
+			d.ready = false
+		}
+	}
 	// Cross-check the run store with the real runhost walk criteria. A
 	// missing session is expected; a policy or I/O refusal is not ready.
 	if d.status[.Run_Store] == .Ready && d.has_settings {
@@ -526,13 +557,13 @@ do_doctor :: proc(a: Local_Args, loc: ^lc.Locator) -> int {
 		b_put(&rep.data, "\",\"required\":")
 		b_put(&rep.data, required_check(id) ? "true" : "false")
 		b_put(&rep.data, ",\"advice\":")
-		b_json(&rep.data, advice(id, status))
+		b_json(&rep.data, advice(id, status, defaulted))
 		b_put(&rep.data, "}")
 		b_put(&rep.text, lc.check_name(id))
 		b_put(&rep.text, ": ")
 		b_put(&rep.text, lc.status_name(status))
 		b_put(&rep.text, " - ")
-		b_put(&rep.text, advice(id, status))
+		b_put(&rep.text, advice(id, status, defaulted))
 		b_put(&rep.text, "\n")
 	}
 	b_put(&rep.data, "]")
