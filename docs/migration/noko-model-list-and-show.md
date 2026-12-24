@@ -174,9 +174,12 @@ implements two. Show is a paired parser action with no separate inventory row.
   duplicate flags, missing values and invalid formats before any IO.
   An explicit empty provider is invalid. Preserve presence separately.
 * As a local extension accept the provider pair `--profile-dir ROOT` and
-  `--profile NAME` once together on either action. Neither means anonymous
-  built-ins only with zero store access. Never infer a profile from HOME.
-  Partial or invalid selectors fail. Never downgrade a failed private read.
+  `--profile NAME` once together on either action. Neither selects the
+  default profile under `HOME/.noko/nokoapp`, read through the same List
+  admission and creating nothing (see `noko-default-root.md`, which replaces
+  the earlier rule against inferring a profile from HOME). Only an unset or
+  empty HOME means built-ins with zero store access. Partial or invalid
+  selectors fail. Never downgrade a failed private read.
 * As a second local extension accept `--actor ACTOR` at most once on either
   action. It requires the profile pair. It defaults to `local` when omitted,
   like `noko provider`. Validate it with `localconfig.valid_name`. An actor

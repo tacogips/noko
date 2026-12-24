@@ -1,7 +1,7 @@
 #+build darwin
 package main
 
-// The direct `noko workflow list|show|update|delete` commands. Parsing and every
+// The direct `noko workflow list|show|update|delete|import|export` commands. Parsing and every
 // decision live in workflowcli. This host only reads, publishes and writes. See
 // docs/migration/noko-legacy-workflowcli-compatibility.md.
 
@@ -43,6 +43,10 @@ workflow_cli_caller :: proc(request: workflowcli.Request) -> catalog.Caller {
 		caller.source, caller.author = true, true
 	case .Delete:
 		caller.delete = true
+	case .Import:
+		caller.read, caller.author = false, true
+	case .Export:
+		caller.source = true
 	}
 	return caller
 }
@@ -82,8 +86,8 @@ workflow_cli_storage_refusal :: proc(err: catalog.Error) -> workflowcli.Refusal 
 	return .None
 }
 
-@(private = "file")
-say :: proc(message: string) -> int {
+@(private)
+workflow_cli_say :: proc(message: string) -> int {
 	line := message[:min(len(message), DIAGNOSTIC_LIMIT)]
 	_ = pdfcli.write_all(.Err, line)
 	_ = pdfcli.write_all(.Err, "\n")
@@ -92,7 +96,7 @@ say :: proc(message: string) -> int {
 
 @(private = "file")
 refuse :: proc(refusal: workflowcli.Refusal, id, authored: string, a: mem.Allocator) -> int {
-	return say(workflow_cli_refusal_message(refusal, id, authored, a))
+	return workflow_cli_say(workflow_cli_refusal_message(refusal, id, authored, a))
 }
 
 @(private = "file")
@@ -149,8 +153,8 @@ workflow_cli_load :: proc(path: string, a: mem.Allocator) -> (data: []u8, ok: bo
 	return bytes, err == .None
 }
 
-@(private = "file")
-digest_text :: proc(digest: catalog.Digest, a: mem.Allocator) -> string {
+@(private)
+workflow_cli_digest_text :: proc(digest: catalog.Digest, a: mem.Allocator) -> string {
 	buffer: [64]u8
 	return strings.clone(hex_digest(buffer[:], digest), a)
 }
@@ -202,7 +206,7 @@ run_list :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflo
 			record.description, record.has_description = description, ok && has_description
 		}
 		if workflowcli.matches_list_filter(record, request, context_of(caller)) {
-			append(&items, workflowcli.Item{meta = record, digest = digest_text(summary.revision, a)})
+			append(&items, workflowcli.Item{meta = record, digest = workflow_cli_digest_text(summary.revision, a)})
 		}
 	}
 	return workflowcli.format_list(items[:], request.output, a), 0
@@ -227,10 +231,10 @@ run_show :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workflo
 	sha2.init_256(&hash)
 	sha2.update(&hash, found.bytes)
 	sha2.final(&hash, digest[:])
-	item := workflowcli.Item{meta = record, digest = digest_text(digest, a)}
+	item := workflowcli.Item{meta = record, digest = workflow_cli_digest_text(digest, a)}
 	result, ok := workflowcli.format_show(item, string(found.bytes), request.output, request.compact, a, a)
 	if !ok {
-		return "", say("unsupported definition source")
+		return "", workflow_cli_say("unsupported definition source")
 	}
 	return result, 0
 }
@@ -264,7 +268,7 @@ run_update :: proc(owner: ^catalog.Owner, caller: catalog.Caller, request: workf
 		return "", storage_refuse(publish_error, request.id, a)
 	}
 	record.revision = result.revision
-	item := workflowcli.Item{meta = record, digest = digest_text(result.digest, a)}
+	item := workflowcli.Item{meta = record, digest = workflow_cli_digest_text(result.digest, a)}
 	return workflowcli.format_updated(item, request.output, a), 0
 }
 
@@ -294,15 +298,21 @@ workflow_cli_main :: proc(args: []string) -> int {
 	fr.native_ignore_sigpipe()
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil {
-		return say("Out_Of_Memory")
+		return workflow_cli_say("Out_Of_Memory")
 	}
 	defer virtual.arena_destroy(&arena)
 	a := virtual.arena_allocator(&arena)
 
 	request, refusal, diagnostic := workflowcli.parse(args, a)
 	if refusal != .None {
-		_ = say(diagnostic)
+		_ = workflow_cli_say(diagnostic)
 		return 2
+	}
+	#partial switch request.verb {
+	case .Import:
+		return workflow_import_run(request, a)
+	case .Export:
+		return workflow_export_run(request, a)
 	}
 	// Input is read and checked before any storage is opened.
 	source: []u8
@@ -310,18 +320,18 @@ workflow_cli_main :: proc(args: []string) -> int {
 	if request.verb == .Update {
 		loaded, ok := workflow_cli_load(request.path, a)
 		if !ok {
-			return say("cannot read input file")
+			return workflow_cli_say("cannot read input file")
 		}
 		id, _, _, parsed := workflowcli.definition_facts(string(loaded), a)
 		if !parsed {
-			return say("invalid workflow definition")
+			return workflow_cli_say("invalid workflow definition")
 		}
 		source, authored = loaded, id
 	}
 
 	root, valid_root := catalog_read_root()
 	if !valid_root {
-		return say("catalog root unavailable")
+		return workflow_cli_say("catalog root unavailable")
 	}
 	defer catalog_close_root(root)
 	owner, open_error := catalog.open(root, .Existing, context.allocator)
@@ -342,13 +352,15 @@ workflow_cli_main :: proc(args: []string) -> int {
 		output, code = run_update(&owner, caller, request, source, authored, a)
 	case .Delete:
 		output, code = run_delete(&owner, caller, request, a)
+	case .Import, .Export:
+		// Routed to workflow_transfer_darwin.odin above.
 	}
 	if code != 0 {
 		return code
 	}
 	// Nothing is printed for a store that did not close cleanly.
 	if owner.quarantined || catalog.close(&owner) != .None {
-		return say("catalog did not close cleanly")
+		return workflow_cli_say("catalog did not close cleanly")
 	}
 	return 0 if pdfcli.write_all(.Out, output) else 1
 }

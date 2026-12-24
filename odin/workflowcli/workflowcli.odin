@@ -11,6 +11,8 @@ Verb :: enum u8 {
 	Show,
 	Update,
 	Delete,
+	Import,
+	Export,
 }
 
 Scope :: enum u8 {
@@ -65,6 +67,10 @@ Request :: struct {
 	compact:               bool,
 	expected_revision:     i64,
 	has_expected_revision: bool,
+	paths:                 []string, // import only, owned by the parse allocator
+	file, dir:             string,
+	has_file, has_dir:     bool,
+	overwrite:             bool,
 }
 
 @(private)
@@ -76,6 +82,8 @@ VERB_NAMES := [Verb]string {
 	.Show   = "show",
 	.Update = "update",
 	.Delete = "delete",
+	.Import = "import",
+	.Export = "export",
 }
 
 @(private)
@@ -89,6 +97,9 @@ Flag :: enum u8 {
 	Compact,
 	Expected_Revision,
 	Origin_Id,
+	File,
+	Dir,
+	Overwrite,
 }
 
 @(private)
@@ -102,6 +113,9 @@ FLAG_NAMES := [Flag]string {
 	.Compact           = "compact",
 	.Expected_Revision = "expected-revision",
 	.Origin_Id         = "origin-id",
+	.File              = "file",
+	.Dir               = "dir",
+	.Overwrite         = "overwrite",
 }
 
 @(private)
@@ -110,6 +124,8 @@ VERB_FLAGS := [Verb]bit_set[Flag] {
 	.Show   = {.Compact, .Scope, .Output},
 	.Update = {.Expected_Revision, .Scope, .Origin_Id, .Output},
 	.Delete = {.Scope, .Origin_Id, .Output},
+	.Import = {.Overwrite, .Output},
+	.Export = {.File, .Dir, .Compact, .Scope, .Output},
 }
 
 @(private)
@@ -122,7 +138,7 @@ verb_named :: proc "contextless" (word: string) -> (Verb, bool) {
 	return .List, false
 }
 
-// Only the four verbs handled here. `restore` belongs to the version grammar.
+// Only the direct verbs handled here. `restore` belongs to the version grammar.
 claims :: proc "contextless" (args: []string) -> bool {
 	if len(args) == 0 {
 		return false
@@ -181,9 +197,15 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, refusal: R
 	request.verb = verb
 	positionals: [2]string
 	count := 0
+	// Import takes any number of paths.
+	paths := make([dynamic]string, a)
 	for i := 1; i < len(args); i += 1 {
 		token := args[i]
 		if len(token) < 2 || token[0] != '-' {
+			if verb == .Import {
+				append(&paths, token)
+				continue
+			}
 			if count >= positional_limit(verb) {
 				refusal, diagnostic = usage(a, "invalid workflow ", args[0], " arguments")
 				return
@@ -223,6 +245,10 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, refusal: R
 			request.compact = true
 			continue
 		}
+		if flag == .Overwrite {
+			request.overwrite = true
+			continue
+		}
 		if i + 1 >= len(args) || strings.has_prefix(args[i + 1], "--") {
 			refusal, diagnostic = usage(a, "--", name, " requires a value")
 			return
@@ -230,8 +256,12 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, refusal: R
 		i += 1
 		value := args[i]
 		switch flag {
-		case .Compact, .Origin_Id:
+		case .Compact, .Overwrite, .Origin_Id:
 		// The origin ID is accepted for callers and never selects a workflow.
+		case .File:
+			request.file, request.has_file = value, true
+		case .Dir:
+			request.dir, request.has_dir = value, true
 		case .Source:
 			switch value {
 			case "user":
@@ -305,6 +335,19 @@ parse :: proc(args: []string, a: mem.Allocator) -> (request: Request, refusal: R
 			return {}, .Usage, "workflow update requires 2 positional argument(s)"
 		}
 		request.id, request.path = positionals[0], positionals[1]
+	case .Import:
+		if len(paths) == 0 {
+			return {}, .Usage, "workflow import requires at least one path"
+		}
+		request.paths = paths[:]
+	case .Export:
+		if count != 1 {
+			return {}, .Usage, "missing workflow id"
+		}
+		if request.has_file && request.has_dir {
+			return {}, .Usage, "--file and --dir cannot be combined"
+		}
+		request.id = positionals[0]
 	}
 	return request, .None, ""
 }

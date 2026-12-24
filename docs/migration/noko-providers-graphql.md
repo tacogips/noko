@@ -57,7 +57,9 @@ only the exact instance. Removal cannot erase a shared declaration.
 
 ## Authority and transitions
 
-Require explicit `--profile-dir ROOT --profile NAME` on every command.
+Require explicit `--profile-dir ROOT --profile NAME` on the served form.
+The CLI verbs may omit the pair as a unit and then use the default profile
+(see `noko-default-root.md`).
 Use existing private profile admission. Pin the absolute root, profile
 identity, actor, read grant, permitted operation and expected catalog revision
 before dispatch. Bind each actor to its operator-selected private namespace.

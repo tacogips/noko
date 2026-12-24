@@ -3,9 +3,12 @@
 Run through `.raven/raven builds run -- python -B tests/specialist_catalog/check.py`
 so RAVEN_RUN_DIR names private scratch. Every stage runs in the foreground and
 keeps a complete log. CLI cases use real noko executables, real catalog
-authoring commands and synthetic fixtures below the run directory. Cancellation
+authoring commands and synthetic fixtures below
+the run directory, or below the per-user temporary directory when an ancestor of
+the run directory is writable by others. Cancellation
 and allocation faults are injected only by the native Odin tests.
 """
+import atexit
 import hashlib
 import json
 import os
@@ -15,8 +18,10 @@ import resource
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import fcntl
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +37,39 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PKG = "odin/specialistcatalog"
 NATIVE_TESTS = 7
 COUNT = [0]
+
+
+def ancestors_private(path):
+    """The rule the CLI applies to a private root: no ancestor others can write."""
+    for directory in path.parents:
+        info = os.stat(directory)
+        if info.st_uid not in (0, os.geteuid()) or stat.S_IMODE(info.st_mode) & 0o022:
+            return False
+    return True
+
+
+def private_scratch():
+    """Fixture scratch below the Raven run directory when the CLI accepts private
+    roots there, else the same checkout-hashed layout below the per-user temporary
+    directory. Only the new run directory is removed at exit."""
+    base = RUN
+    if not ancestors_private(base / "x"):
+        user_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
+                                  stdin=subprocess.DEVNULL, timeout=30).stdout.decode().strip()
+        env = dict(os.environ, ODIN_BUILD_ROOT=os.path.join(os.path.realpath(user_tmp), "odin"))
+        root = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True, env=env,
+                              cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+        base = Path(root.stdout.decode().strip())
+    if not ancestors_private(base / "x"):
+        sys.exit(f"no private scratch base for fixtures: {base} has an ancestor others can write")
+    path = Path(tempfile.mkdtemp(prefix="run.", dir=base)).resolve()
+    path.chmod(0o700)
+    atexit.register(shutil.rmtree, path, True)
+    print(f"fixtures: {path}", flush=True)
+    return path
+
+
+FIXTURES = private_scratch()
 
 
 def run(label, cmd, expect=0, timeout=900):
@@ -53,7 +91,7 @@ class Fixture:
 
     def __init__(self, name, binary, init=True, store="state"):
         self.binary = str(binary)
-        self.job = TMP / name
+        self.job = FIXTURES / name
         self.wd = self.job / "wd"
         self.private = self.wd / ".noko"
         self.config = self.private / "config"
@@ -63,7 +101,7 @@ class Fixture:
         self.home = self.job / "home"
         for directory in (self.job, self.wd, self.project, self.other, self.home):
             directory.mkdir(mode=0o700)
-        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(TMP), "HOME": str(self.home),
+        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(FIXTURES), "HOME": str(self.home),
                     "XDG_CONFIG_HOME": str(self.home / ".config")}
         # Ambient catalog settings that specialist commands must never follow.
         self.hostile = dict(self.env, NOKO_CATALOG_CONFIG=str(self.other), NOKO_CATALOG_STORE=str(self.other))
@@ -302,6 +340,15 @@ def cli_cases(label, binary):
         os.chmod(directory, 0o755)
         f.call("catalog", code=1)
         os.chmod(directory, 0o700)
+    assert f.call("catalog") == filtered
+
+    # A working directory below a directory that others can write is refused.
+    for mode in (0o770, 0o707):
+        os.chmod(f.job, mode)
+        for verb in ("catalog", "catalog-refresh"):
+            assert b"path refused" in f.call(verb, code=1), (oct(mode), verb)
+        assert f.published() == filtered and f.staging() == []
+        os.chmod(f.job, 0o700)
     assert f.call("catalog") == filtered
 
     # A store bound to another working directory is refused.

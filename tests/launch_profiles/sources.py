@@ -15,7 +15,11 @@ EARLIER = "claude-sonnet-5-5"
 CURRENT = "claude-sonnet-5-6"
 
 # Checked-in files outside the copied directories that odin/ sources `#load`.
-LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.sql")
+LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.sql",
+                "tests/task_command/schema.sql")
+# Packages outside odin/ that a test file under odin/ imports. The compiler
+# resolves those imports even when it builds the product.
+IMPORTED_PACKAGES = ("tests/web_auth_accounts/authenticator", "tests/graphql_loop_views/fixture")
 # The one production line that names the active fixed Claude model.
 MODEL_FILE = "odin/profilemodels/models.odin"
 MODEL_LINE = f'CLAUDE_PROFILE_MODEL :: "{CURRENT}"'
@@ -37,7 +41,7 @@ def scratch_tree(dest, edits, extra=()):
     """Copy odin/, each `extra` directory and LOADED_FILES into dest, then apply the edits."""
     dest = Path(dest)
     dest.mkdir(parents=True)
-    for rel in ("odin", *extra):
+    for rel in ("odin", *IMPORTED_PACKAGES, *extra):
         shutil.copytree(ROOT / rel, dest / rel, ignore=shutil.ignore_patterns(".raven", "__pycache__"))
     for rel in LOADED_FILES:
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)

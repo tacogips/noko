@@ -8,6 +8,7 @@ evidence is collected first.
 Not covered here: Codex, Antigravity and protocol grants at run time, Matrix
 delivery over HTTP and continuous serve.
 """
+import atexit
 import json
 import os
 from pathlib import Path
@@ -15,8 +16,10 @@ import re
 import shutil
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,6 +35,39 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PKG = "odin/specialist"
 NATIVE_TESTS = {"odin/specialist": 10, "odin/specialistcli": 8}
 COUNT = [0]
+
+
+def ancestors_private(path):
+    """The rule the CLI applies to a private root: no ancestor others can write."""
+    for directory in path.parents:
+        info = os.stat(directory)
+        if info.st_uid not in (0, os.geteuid()) or stat.S_IMODE(info.st_mode) & 0o022:
+            return False
+    return True
+
+
+def private_scratch():
+    """Fixture scratch below the Raven run directory when the CLI accepts private
+    roots there, else the same checkout-hashed layout below the per-user temporary
+    directory. Only the new run directory is removed at exit."""
+    base = RUN
+    if not ancestors_private(base / "x"):
+        user_tmp = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
+                                  stdin=subprocess.DEVNULL, timeout=30).stdout.decode().strip()
+        env = dict(os.environ, ODIN_BUILD_ROOT=os.path.join(os.path.realpath(user_tmp), "odin"))
+        root = subprocess.run([sys.executable, "-B", str(ROOT / "scripts" / "odin_paths.py")], check=True, env=env,
+                              cwd=ROOT, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=60)
+        base = Path(root.stdout.decode().strip())
+    if not ancestors_private(base / "x"):
+        sys.exit(f"no private scratch base for fixtures: {base} has an ancestor others can write")
+    path = Path(tempfile.mkdtemp(prefix="run.", dir=base)).resolve()
+    path.chmod(0o700)
+    atexit.register(shutil.rmtree, path, True)
+    print(f"fixtures: {path}", flush=True)
+    return path
+
+
+FIXTURES = private_scratch()
 
 
 def run(label, cmd, expect=0, timeout=900):
@@ -55,7 +91,7 @@ def line(value):
 class Fixture:
     def __init__(self, name, binary):
         self.binary = str(binary)
-        self.job = TMP / name
+        self.job = FIXTURES / name
         self.wd = self.job / "wd"
         self.config = self.wd / ".noko" / "config"
         self.catalog_store = self.wd / "state"
@@ -64,7 +100,7 @@ class Fixture:
         for directory in (self.job, self.wd, self.wd / ".noko", self.config, self.catalog_store,
                           self.project, self.home):
             directory.mkdir(mode=0o700)
-        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(TMP), "HOME": str(self.home),
+        self.env = {"PATH": os.environ["PATH"], "TMPDIR": str(FIXTURES), "HOME": str(self.home),
                     "NOKO_STATE_DIR": str(self.job / "ignored")}
         self.database = self.home / ".noko/nokoapp/sessions/runtime-message-log.sqlite"
         self.catalog("init")

@@ -121,10 +121,10 @@ theorem ranks_pick_left (w c : Cand) : ranks w (pick w c) := by
   unfold pick
   cases hb : beats c w with
   | false =>
-    simp only [cond_false]
+    simp only [Bool.cond_false]
     exact ranks_refl w
   | true =>
-    simp only [cond_true]
+    simp only [Bool.cond_true]
     simp only [beats, Bool.or_eq_true, Bool.and_eq_true, decide_eq_true_eq] at hb
     cases hb with
     | inl h => exact Or.inl h
@@ -134,10 +134,10 @@ theorem ranks_pick_right (w c : Cand) : ranks c (pick w c) := by
   unfold pick
   cases hb : beats c w with
   | true =>
-    simp only [cond_true]
+    simp only [Bool.cond_true]
     exact ranks_refl c
   | false =>
-    simp only [cond_false]
+    simp only [Bool.cond_false]
     simp only [beats, Bool.or_eq_false_iff, Bool.and_eq_false_imp, decide_eq_false_iff_not,
       decide_eq_true_eq] at hb
     obtain ⟨h1, h2⟩ := hb
