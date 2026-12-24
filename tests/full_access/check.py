@@ -191,7 +191,8 @@ def refusals():
         c = Case(f"refused-durable-{i}", "claude", level)
         agy = c.launcher("agy")
         grant = ["--authorize-launch", "--workdir", c.work, "--default-profile", "claude",
-                 "--profile", "claude", c.exe, c.home, "--profile", "agy", agy, c.scratch]
+                 "--profile", "claude", c.exe, c.home, "--grant-model", "claude-test",
+                 "--profile", "agy", agy, c.scratch, "--grant-model", "agy-test"]
         r = c.run(PLAIN, *c.durable("run", *grant))
         want = f"noko: workflow run: access_unsupported node=a route=antigravity agentSandbox={level}\n"
         label = f"T11 durable antigravity {level}"
