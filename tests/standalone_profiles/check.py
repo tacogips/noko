@@ -35,7 +35,7 @@ ROUTES = ["claude", "codex", "agy", "pi-rpc", "cursor-acp", "kiro-acp", "opencod
 FAKES = ("claude", "codex", "agy")
 PROTOCOLS = ROUTES[3:]
 MODELS = {
-    "claude": "claude-sonnet-5-6", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon",
+    "claude": "fake-claude-model", "codex": "fake-codex-model", "agy": "fake-agy-model",
     "pi-rpc": "openai/gpt-test", "cursor-acp": "cursor-model-1", "kiro-acp": "kiro-model:2",
     "opencode-acp": "opencode/model-3", "muse-acp": "muse-model.4",
 }
@@ -317,10 +317,10 @@ def check_success(label, case, done, stderr=b""):
             home = Path(env["HOME"])
             expect(home.parent == case.root and home.name.startswith("c-"), f"{label}: home {home}")
             expect(x["home_listing"] == [], f"{label}: home was not empty")
-            expect(x["model"] == "gpt-6.3-astra" and x["effort"] == "medium", f"{label}: tuple {x['model']} {x['effort']}")
+            expect(x["model"] == case.model and x["effort"] == "medium", f"{label}: tuple {x['model']} {x['effort']}")
         else:
             expect(x["argv"][:1] == ["acp"], f"{label}: argv {x['argv']}")
-            expect(x["model"] == "gemini-4-neon" and x["effort"] is None, f"{label}: tuple {x['model']} {x['effort']}")
+            expect(x["model"] == case.model and x["effort"] is None, f"{label}: tuple {x['model']} {x['effort']}")
             home = Path(env.get("HOME", ""))
             expect(case.root in home.parents, f"{label}: HOME outside the scratch root: {home}")
         return
@@ -376,13 +376,10 @@ def usage_cases(case):
         "unknown option": dict(extra=("--plugin", "x")),
     }
     if r != "claude":
-        cases["missing model"] = dict(drop=("--model",))
         cases["missing node"] = dict(drop=("--node",))
         cases["empty node"] = dict(replace={"--node": ""})
         cases["mixed claude"] = dict(extra=("--claude", "/bin/true", "--home", "/tmp"))
         cases["mixed other selector"] = dict(extra=(("--antigravity" if r == "codex" else "--codex"), "/bin/true"))
-    if r in ("codex", "agy"):
-        cases["other model"] = dict(replace={"--model": case.model + "x"})
     if r == "codex":
         cases["missing trust"] = dict(drop=("--trusted-profile",))
         cases["missing home"] = dict(drop=("--home",))
@@ -394,7 +391,8 @@ def usage_cases(case):
         cases["overlapping scratch"] = dict(replace={"--scratch-root": str(case.work / "inner")})
     if r in PROTOCOLS:
         other = "muse-acp" if r != "muse-acp" else "pi-rpc"
-        default = {"pi-rpc": "pi", "opencode-acp": "opencode", "muse-acp": "muse"}.get(r, "a//b")
+        # Only these routes have a default sentinel or a shape that refuses it.
+        default = {"pi-rpc": "pi", "opencode-acp": "opencode", "muse-acp": "muse"}.get(r)
         cases["unknown profile"] = dict(replace={"--protocol": "pi"})
         cases["wrong launcher"] = dict(replace={"--grant-launcher": other})
         cases["missing launcher"] = dict(drop=("--grant-launcher",))
@@ -402,13 +400,25 @@ def usage_cases(case):
         cases["missing scratch"] = dict(drop=("--scratch-root",))
         cases["missing grant model"] = dict(drop=("--grant-model",))
         cases["model mismatch"] = dict(replace={"--grant-model": case.model + "x"})
-        cases["default model"] = dict(replace={"--model": default, "--grant-model": default})
+        if default:
+            cases["default model"] = dict(replace={"--model": default, "--grant-model": default})
         cases["home"] = dict(extra=("--home", "/tmp"))
         cases["trust"] = dict(extra=("--trusted-profile",))
         cases["overlapping scratch"] = dict(replace={"--scratch-root": str(case.work / "inner")})
         cases["launcher inside workdir"] = dict(replace={"--executable": str(case.work / "peer")})
         cases["relative executable"] = dict(replace={"--executable": "peer"})
     return cases
+
+
+def missing_model(binary, root, label):
+    """No model and no models file: refused before any launch, naming the fix."""
+    for route, name, refresh in (("codex", "codex", "noko model refresh --route codex or "), ("agy", "antigravity", "")):
+        case = Case(root, route)
+        done = run(case, binary, root, drop=("--model",))
+        want = f"noko: error: model: {name} needs a model: pass one, or run {refresh}noko model default set --route {name} MODEL\n"
+        expect(done.returncode == 2 and done.stdout == b"" and done.stderr == want.encode(),
+               f"{label} {route} missing model: {done.returncode} {done.stderr!r}")
+        expect(case.launches() == [] and os.listdir(case.root) == [], f"{label} {route} missing model: something ran")
 
 
 def positive(binary, root, label):
@@ -686,6 +696,7 @@ def main():
         root = Path(os.path.realpath(work / f"mode{index}"))
         root.mkdir(parents=True)
         positive(binary, root, label)
+        missing_model(binary, root, label)
         negative(binary, root, label)
         lifecycle(binary, root, label)
         usage_positive(binary, root, label)

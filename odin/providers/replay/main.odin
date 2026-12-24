@@ -139,13 +139,14 @@ id_name :: proc(id: i64) -> string {
 	return ""
 }
 
+// The default the replay host supplies, as cmd/noko does from its config.
+CODEX_DEFAULT :: "fake-codex-default"
+
 model_name :: proc(code: i64) -> string {
 	switch code {
 	case 1: return "model-one"
 	case 2: return "model-two"
-	case 9:
-		model, _ := pv.driver_default(.Codex)
-		return model
+	case 9: return CODEX_DEFAULT
 	}
 	return ""
 }
@@ -172,6 +173,7 @@ revision_of :: proc(model: i64) -> u64 {
 apply_init :: proc(s: ^State, action: Action) -> bool {
 	if action.op != "start" {return false}
 	heads = {}
+	for &head in heads {head.defaults[.Codex], _ = pv.text_make(CODEX_DEFAULT)}
 	s^ = State{initialized = true, reason = "ok"}
 	return true
 }

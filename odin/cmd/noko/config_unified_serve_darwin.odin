@@ -167,8 +167,8 @@ config_unified_copy_allowed :: proc(server: ^Config_Unified_Server, arena: mem.A
 	if !ca.decode(lc.admin_string(&source), &record) {return .Io}
 	descriptors, ok := runtime_models_descriptors(arena)
 	if !ok {return .Io}
-	_, _, _, selectable := mc.runtime_select(&descriptors.catalog, NOKO_VENDORS, record.vendor, record.model)
-	return selectable ? .Admit : .Unavailable
+	_, _, _, selection := mc.runtime_select(&descriptors.catalog, NOKO_VENDORS, record.vendor, record.model)
+	return selection != .Missing ? .Admit : .Unavailable
 }
 
 // The fence, then the one typed change.

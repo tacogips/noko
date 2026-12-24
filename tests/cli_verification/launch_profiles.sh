@@ -2,7 +2,7 @@ set -eu
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 # Package boundaries: pure policy, provider-free plan admission, adapter without CLI.
-python -B "$deps" odin/modelswitch --require odin/profilemodels --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid odin/adapter --forbid vendor/miko
+python -B "$deps" odin/modelswitch --forbid odin/flowrun --forbid odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid odin/adapter --forbid vendor/miko
 # The model spelling leaf stays below every consumer.
 python -B "$deps" odin/profilemodels --forbid odin/runhost --forbid odin/runstore --forbid odin/runstate --forbid odin/flowrun --forbid odin/modelswitch --forbid odin/adapter --forbid odin/cmd --forbid odin/aicli --forbid odin/cliargs --forbid vendor/miko
 python -B "$deps" odin/planhost --forbid odin/adapter --forbid vendor/miko

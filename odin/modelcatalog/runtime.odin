@@ -1,8 +1,7 @@
 // The selectable runtime choices of one checked provider snapshot. Every
 // eligible instance has its own vendor key, so a vendor and model pair names
 // exactly one instance and driver. The configuration owner passes its vendor
-// names. Strings borrow the snapshot, the static profile table and those
-// names. Nothing here allocates.
+// names. Strings borrow the snapshot and those names. Nothing here allocates.
 package modelcatalog
 
 import pv "../providers"
@@ -23,12 +22,14 @@ Runtime_Group :: struct {
 	driver:      pv.Driver,
 	models:      [pv.MAX_VIEW_MODELS]string,
 	model_count: int,
+	default_model: string, // configured, "" when none
 }
 
 // Eligible instances in view order. Large, so allocate it.
 Runtime_Catalog :: struct {
 	groups: [pv.MAX_VIEW]Runtime_Group,
 	count:  int,
+	claude_default: string, // configured, "" when none. Borrows the snapshot.
 }
 
 // The result borrows g.
@@ -36,7 +37,7 @@ runtime_vendor :: proc "contextless" (g: ^Runtime_Group) -> string {
 	return string(g.vendor_buf[:g.vendor_n])
 }
 
-// Built-ins with a vendor name. Other built-ins declare no default model.
+// Built-ins with a vendor name. Other built-ins have no configured default.
 @(private)
 builtin_vendor :: proc "contextless" (names: Vendor_Names, d: pv.Driver) -> (string, bool) {
 	#partial switch d {
@@ -56,6 +57,7 @@ observation_selectable :: proc "contextless" (v: pv.Instance) -> bool {
 runtime_catalog :: proc(snap: ^pv.Snapshot, names: Vendor_Names, out: ^Runtime_Catalog) {
 	out^ = {}
 	if len(names.custom_prefix) > MAX_CUSTOM_PREFIX {return}
+	out.claude_default, _ = pv.driver_default(snap, .Claude_Code)
 	views: [pv.MAX_VIEW_MODELS]pv.Model_View
 	for i in 0 ..< pv.view_count(snap) {
 		v := pv.view_at(snap, i)
@@ -73,6 +75,7 @@ runtime_catalog :: proc(snap: ^pv.Snapshot, names: Vendor_Names, out: ^Runtime_C
 		g.instance, g.driver = v.id, v.driver
 		for k in 0 ..< n {g.models[k] = views[k].id}
 		g.model_count = n
+		g.default_model = v.default_model
 		out.count += 1
 	}
 }
@@ -89,16 +92,27 @@ runtime_lookup :: proc "contextless" (c: ^Runtime_Catalog, vendor, model: string
 	return 0, false
 }
 
-// Resolve a saved pair. Only the absent pair requests the Claude profile
+// Missing: no eligible instance serves the pair. Unset: nothing is saved and no
+// Claude default is configured. Selected: index names the serving group.
+Selection :: enum u8 {
+	Missing,
+	Unset,
+	Selected,
+}
+
+// Resolve a saved pair. Only the absent pair requests the configured Claude
 // default, and even that must be a member.
-runtime_select :: proc "contextless" (c: ^Runtime_Catalog, names: Vendor_Names, saved_vendor, saved_model: string) -> (vendor, model: string, index: int, found: bool) {
+runtime_select :: proc "contextless" (c: ^Runtime_Catalog, names: Vendor_Names, saved_vendor, saved_model: string) -> (vendor, model: string, index: int, state: Selection) {
 	vendor, model = saved_vendor, saved_model
 	if saved_vendor == "" && saved_model == "" {
 		vendor = names.anthropic
-		model, _ = pv.driver_default(.Claude_Code)
+		model = c.claude_default
+		if model == "" {return vendor, "", -1, .Unset}
 	}
+	found: bool
 	index, found = runtime_lookup(c, vendor, model)
-	return
+	if !found {return vendor, model, -1, .Missing}
+	return vendor, model, index, .Selected
 }
 
 // The number of selectable pairs.

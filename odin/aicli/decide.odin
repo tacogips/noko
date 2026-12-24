@@ -216,7 +216,7 @@ decide_run :: proc(tail: []string, buf: []cliargs.Item) -> Decision {
 	if !has_codex && (trusted || has_effort) { return usage_decision(.Codex_Options_Invalid) }
 	if has_codex {
 		if !trusted { return usage_decision(.Trust_Required) }
-		if !has_model || !adapter.codex_model_valid(model.value) { return usage_decision(.Model_Invalid) }
+		if has_model && !adapter.codex_model_valid(model.value) { return usage_decision(.Model_Invalid) }
 		effort = .Medium
 		if has_effort {
 			switch effort_item.value {

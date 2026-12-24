@@ -13,7 +13,6 @@ import directrun "../../directrun"
 import fp "../../flowplan"
 import local "../../flowplan/local"
 import fr "../../flowrun"
-import ms "../../modelswitch"
 import pdfcli "../../pdfcli"
 import ph "../../planhost"
 import phcli "../../planhost/cli"
@@ -26,8 +25,6 @@ import "core:sys/posix"
 RUN_COMMAND :: "run"
 @(private = "file")
 CALL_COMMAND :: "workflow-call"
-@(private = "file")
-DIRECT_MODEL :: ms.CLAUDE_PROFILE_MODEL
 // Inline and file variables plus one source for each --var.
 @(private = "file")
 MAX_DIRECT_SOURCES :: directrun.MAX_BINDINGS + 2
@@ -479,11 +476,14 @@ workflow_call_main :: proc(args: []string) -> int {
 	grant: fr.Grant
 	cfg := fr.Run_Config{run_id = o.run_id, max_steps = o.max_steps, deadline_ms = o.timeout_ms}
 	if authorize {
+		// No model option here: the configured claude-code model, before any receipt.
+		model, refused := configured_model(.Claude_Code, context.allocator)
+		if refused != 0 {return refused}
 		grant = {
 			executable    = o.values[.Claude],
 			working_dir   = o.values[.Workdir],
 			home          = o.values[.Home],
-			model         = DIRECT_MODEL,
+			model         = model,
 			effort_medium = true,
 		}
 		if !fr.grant_valid(&grant) {return fail_direct(2, CALL_COMMAND, "incomplete launch grant", "invalid path")}

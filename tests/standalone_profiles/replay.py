@@ -40,8 +40,9 @@ MUTANTS = {
                     "case .Cursor_Acp:   return .Kiro_Acp, true", 2, ["cursor_run"]),
     "ignored_node": ("standalone.odin", "if id != offers[0].node_id {", "if false && id != offers[0].node_id {", 1,
                      ["later_node_run", "other_node_run"]),
-    "ignored_model": ("standalone.odin", "return o.model == STANDALONE_CODEX_MODEL", "return true", 1,
-                      ["other_model_run"]),
+    # The grant model agreement is the one model fact only the offer decision sees.
+    "ignored_model": ("standalone.odin", "o.model == o.grant_model && adapter.protocol_model_valid(ar, o.model)",
+                      "true", 1, ["mismatch_model_run"]),
     "ignored_launcher": ("standalone.odin", "adapter.protocol_profile_name(ar) == o.launcher &&", "true &&", 1,
                          ["launcher_run"]),
     "ignored_path": ("decide.odin", "if g.route != .Codex && !adapter.protocol_paths_clean(",

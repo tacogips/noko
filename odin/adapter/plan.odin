@@ -9,6 +9,7 @@ package adapter
 import "core:strings"
 import "core:unicode/utf8"
 import agent "../../vendor/miko/agent"
+import pm "../profilemodels"
 
 // Limits after defaults. Valid only when resolve_limits returned ok.
 Resolved_Limits :: struct {
@@ -95,24 +96,13 @@ prompt_valid :: proc(prompt, system_prompt: string) -> bool {
 }
 
 model_valid :: proc(s: string) -> bool {
-	if len(s) == 0 {
-		return true
-	}
-	if len(s) > MAX_MODEL_BYTES {
-		return false
-	}
-	for i in 0 ..< len(s) {
-		ch := s[i]
-		alnum := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-		if i == 0 {
-			if !alnum {
-				return false
-			}
-		} else if !(alnum || ch == '.' || ch == '_' || ch == ':' || ch == '-') {
-			return false
-		}
-	}
-	return true
+	return len(s) == 0 || pm.valid(s, .Restricted)
+}
+
+// The Antigravity (ACP) driver passes any text through, so only argv and wire
+// syntax is checked.
+antigravity_model_valid :: proc "contextless" (s: string) -> bool {
+	return pm.valid(s, .Open)
 }
 
 // Codex requires an explicit model; Claude continues to allow the empty default.
@@ -120,67 +110,21 @@ codex_model_valid :: proc(s: string) -> bool {
 	return len(s) > 0 && model_valid(s)
 }
 
-// Model grammar of the five protocol routes: nonempty, at most MAX_MODEL_BYTES,
-// components that start with an ASCII alphanumeric and continue with
-// alphanumerics or . _ - :, joined by slashes. Pi needs exactly one slash, an
-// ACP profile at most one. The defaults "pi", "muse" and "opencode" are refused
-// everywhere, so a concrete choice is always required.
+// Model syntax of the five protocol routes. Pi needs provider/model; the ACP
+// routes take any visible ASCII. A route's own default sentinel is refused.
 protocol_model_valid :: proc(route: Route, s: string) -> bool {
-	if !is_protocol_route(route) || len(s) == 0 || len(s) > MAX_MODEL_BYTES {
+	if !is_protocol_route(route) {
 		return false
 	}
-	if s == "pi" || s == "muse" || s == "opencode" {
+	if (route == .OpenCode_Acp && s == "opencode") || (route == .Muse_Acp && s == "muse") {
 		return false
 	}
-	slashes := 0
-	component_start := true
-	for i in 0 ..< len(s) {
-		ch := s[i]
-		alnum := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-		if ch == '/' {
-			if component_start {
-				return false
-			}
-			slashes += 1
-			component_start = true
-			continue
-		}
-		if component_start {
-			if !alnum {
-				return false
-			}
-			component_start = false
-		} else if !(alnum || ch == '.' || ch == '_' || ch == '-' || ch == ':') {
-			return false
-		}
-	}
-	if component_start {
-		return false
-	}
-	if route == .Pi_Rpc {
-		return slashes == 1
-	}
-	return slashes <= 1
+	return pm.valid(s, route == .Pi_Rpc ? pm.Rule.Pi : pm.Rule.Open)
 }
 
-// Model grammar of the Cursor CLI route: 1 to 128 ASCII bytes, alphanumeric
-// first, then alphanumerics or . _ -. No colon, slash, space or default.
+// Model syntax of the Cursor CLI route, as the pinned driver takes it.
 cursor_model_valid :: proc "contextless" (s: string) -> bool {
-	if len(s) < 1 || len(s) > MAX_MODEL_BYTES {
-		return false
-	}
-	for i in 0 ..< len(s) {
-		ch := s[i]
-		alnum := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-		if i == 0 {
-			if !alnum {
-				return false
-			}
-		} else if !(alnum || ch == '.' || ch == '_' || ch == '-') {
-			return false
-		}
-	}
-	return true
+	return pm.valid(s, .Cursor)
 }
 
 // Pure path rule of a Cursor grant: four clean absolute paths under 1024 bytes,
@@ -370,34 +314,13 @@ protocol_paths_clean :: proc(executable, working_dir, scratch_root: string) -> b
 	       !path_within(executable, working_dir) && !path_within(executable, scratch_root)
 }
 
-// Model grammar of the five HTTP routes: nonempty, at most MAX_MODEL_BYTES,
-// segments of ASCII letters, digits, dot, underscore or hyphen, never empty and
-// never "." or "..". Slash separates segments on OpenRouter only. The segment
-// rule matches the one Miko applies before it builds a request target.
+// Model syntax of the five HTTP routes. Gemini puts the model in the request
+// path, so it takes one path segment; the others send it in the body.
 http_model_valid :: proc "contextless" (route: Route, s: string) -> bool {
-	if !is_http_route(route) || len(s) == 0 || len(s) > MAX_MODEL_BYTES {
+	if !is_http_route(route) {
 		return false
 	}
-	seg_start := 0
-	for i in 0 ..= len(s) {
-		if i == len(s) || s[i] == '/' {
-			if i < len(s) && route != .OpenRouter {
-				return false
-			}
-			seg := s[seg_start:i]
-			if len(seg) == 0 || seg == "." || seg == ".." {
-				return false
-			}
-			seg_start = i + 1
-			continue
-		}
-		ch := s[i]
-		ok := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' || ch == '_' || ch == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
+	return pm.valid(s, route == .Gemini ? pm.Rule.Segment : pm.Rule.Open)
 }
 
 // Admission of an HTTP route, checks in order, first failure decides. Pure: no
@@ -661,13 +584,18 @@ local_reason :: proc(
 	if !prompt_valid(step.prompt, step.system_prompt) {
 		return .Invalid_Prompt
 	}
-	if !model_valid(step.model) || (step.route == .Codex && !codex_model_valid(step.model)) ||
-	   ((step.route == .Antigravity || step.effort == .Medium) && !codex_model_valid(step.model)) {
+	// Codex may have no model (its own default); Claude medium effort and
+	// Antigravity need one.
+	if step.route == .Antigravity {
+		if !antigravity_model_valid(step.model) {
+			return .Invalid_Model
+		}
+	} else if !model_valid(step.model) || (step.route == .Claude_Code && step.effort == .Medium && len(step.model) == 0) {
 		return .Invalid_Model
 	}
 	if step.route == .Antigravity {
 		// Two nonempty, valid, byte-identical IDs. No alias, trimming or default.
-		if !codex_model_valid(auth.model_grant) || step.model != auth.model_grant {
+		if !antigravity_model_valid(auth.model_grant) || step.model != auth.model_grant {
 			return .Authorization_Mismatch
 		}
 		if !clean_abs(launch.executable, MAX_WORKING_DIR_BYTES) || !exe_named_agy(launch.executable) {

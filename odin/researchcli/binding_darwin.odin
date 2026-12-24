@@ -47,6 +47,7 @@ Binding :: struct {
 	library:  string,
 	notebook: string,
 	agent:    string,
+	model:    string, // the configured claude-code model, borrowed. Set for ask.
 }
 
 @(private)

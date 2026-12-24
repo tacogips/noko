@@ -18,6 +18,7 @@ RESERVED_MODEL :: "default"
 // One selectable pair. Strings borrow the snapshot that produced it.
 Choice :: struct {
 	vendor, model: string,
+	is_default:    bool, // the configured default model of this vendor's backend
 }
 
 // Targeted negative control for the replay gate. Production builds leave this

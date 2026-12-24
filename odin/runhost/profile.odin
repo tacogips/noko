@@ -11,7 +11,10 @@ import ms "../modelswitch"
 import rs "../runstate"
 import "core:crypto/sha2"
 
-PROFILE_MANIFEST_MAGIC  :: "NOKOPRF1"
+PROFILE_MANIFEST_MAGIC_V1 :: "NOKOPRF1"
+// Version 2 stores the model of every slot and has no historical slots.
+PROFILE_MANIFEST_MAGIC    :: "NOKOPRF2"
+PROFILE_MANIFEST_VERSION  :: 2
 PROFILE_MANIFEST_DOMAIN :: "noko-profile-manifest-v1"
 PROFILE_FP_DOMAIN       :: "noko-launch-profile-v1"
 PROFILE_ENTRY_MAX       :: 1 + 1 + 1 + 4 + fr.MAX_MODEL_BYTES + 32
@@ -20,33 +23,26 @@ PROFILE_HISTORY_MAGIC   :: "NOKOPHS1"
 PROFILE_HISTORY_MAX     :: HISTORY_HEAD + ms.MAX_REQUESTS * HISTORY_ROW + 32
 
 Profile_Manifest :: struct {
+	version:    u8,
 	catalog:    ms.Catalog,
 	fps:        [ms.MAX_PROFILES][32]u8, // aligned with catalog.ids
-	// Explicit models of protocol profiles, owned bytes with lengths. Fixed
-	// profiles keep length zero.
+	// The sealed model of every slot, owned bytes with lengths.
 	model_lens: [ms.MAX_PROFILES]u8,
 	models:     [ms.MAX_PROFILES][fr.MAX_MODEL_BYTES]u8,
 }
 
-// The sealed model of one slot. Fixed profiles use the closed table. The
-// result borrows `m` and is only valid until `m` moves or changes.
+// The sealed model of one slot, read from the record. The result borrows `m`
+// and is only valid until `m` moves or changes.
 profile_manifest_model :: proc(m: ^Profile_Manifest, slot: int) -> (string, bool) {
 	if slot < 0 || slot >= int(m.catalog.count) {
 		return "", false
-	}
-	spec, ok := ms.profile_spec(m.catalog.ids[slot])
-	if !ok {
-		return "", false
-	}
-	if !spec.explicit_model {
-		return spec.model, true
 	}
 	n := int(m.model_lens[slot])
 	return string(m.models[slot][:n]), n > 0
 }
 
 // Inputs bound into one profile's launch fingerprint. Strings are borrowed.
-// `model` is the explicit choice of a protocol profile and empty otherwise.
+// `model` is the concrete model of this launch.
 Profile_Grant :: struct {
 	id:           ms.Profile_ID,
 	executable:   string,
@@ -92,32 +88,23 @@ profile_fingerprint :: proc(g: Profile_Grant) -> (fp: [32]u8, ok: bool) {
 	return fp, true
 }
 
-// Fixed profiles only (legacy catalogs). A catalog with a protocol profile
-// needs its explicit models and goes through profile_manifest_make_models.
-profile_manifest_make :: proc(c: ms.Catalog, fps: [][32]u8) -> (m: Profile_Manifest, ok: bool) {
-	return profile_manifest_make_models(c, fps, nil)
-}
-
-// `models` is aligned with the catalog slots, or empty when no slot is explicit.
+// `models` is aligned with the catalog slots, one concrete model each.
 profile_manifest_make_models :: proc(
 	c: ms.Catalog, fps: [][32]u8, models: []string,
 ) -> (m: Profile_Manifest, ok: bool) {
-	if !ms.catalog_valid(c) || len(fps) != int(c.count) || (len(models) != 0 && len(models) != int(c.count)) {
+	if !ms.catalog_valid(c) || len(fps) != int(c.count) || len(models) != int(c.count) {
 		return {}, false
 	}
+	m.version = PROFILE_MANIFEST_VERSION
 	m.catalog = c
 	for i in 0 ..< int(c.count) {
 		m.fps[i] = fps[i]
-		supplied := models[i] if len(models) != 0 else ""
-		model, mok := profile_model_resolve(c.ids[i], supplied)
+		model, mok := profile_model_resolve(c.ids[i], models[i])
 		if !mok {
 			return {}, false
 		}
-		spec, _ := ms.profile_spec(c.ids[i])
-		if spec.explicit_model {
-			m.model_lens[i] = u8(len(model))
-			copy(m.models[i][:], model)
-		}
+		m.model_lens[i] = u8(len(model))
+		copy(m.models[i][:], model)
 	}
 	return m, true
 }
@@ -127,7 +114,13 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 		return 0
 	}
 	mm := m
-	n := copy(out, PROFILE_MANIFEST_MAGIC)
+	magic: string
+	switch m.version {
+	case 1: magic = PROFILE_MANIFEST_MAGIC_V1
+	case PROFILE_MANIFEST_VERSION: magic = PROFILE_MANIFEST_MAGIC
+	case: return 0
+	}
+	n := copy(out, magic)
 	out[n] = m.catalog.count
 	n += 1
 	out[n] = u8(m.catalog.default)
@@ -153,12 +146,28 @@ profile_manifest_encode :: proc(m: Profile_Manifest, out: []u8) -> int {
 	return n
 }
 
-// The one earlier Claude model whose sealed bytes may still be read as history.
+// The SHA-256 of the one earlier Claude model whose version 1 sealed bytes may
+// still be read as history. A digest, so no model name is spelled here.
 @(private)
-PROFILE_HISTORICAL_CLAUDE_MODEL :: "claude-sonnet-5-5"
+HISTORICAL_CLAUDE_MODEL_SHA256 :: "c13e66682022f86247ee30b2336ba8d28a498e2b2f683b85dd5290315ceb7949"
 
-// Read-only view of sealed bytes. `historical` marks a Claude slot that holds
-// the earlier model. It is never launch authority. Its manifest must not reach
+@(private)
+historical_claude_model :: proc(model: []u8) -> bool {
+	digest := sha256(model)
+	hex := string(HISTORICAL_CLAUDE_MODEL_SHA256)
+	digits := "0123456789abcdef"
+	for b, i in digest {
+		hi := digits[b >> 4]
+		lo := digits[b & 15]
+		if hex[2 * i] != hi || hex[2 * i + 1] != lo {
+			return false
+		}
+	}
+	return true
+}
+
+// Read-only view of sealed bytes. `historical` marks a version 1 Claude slot
+// that holds the earlier model. It is never launch authority. Its manifest must not reach
 // encoding, grant construction, authorization or dispatch.
 @(private)
 Profile_Inspection :: struct {
@@ -167,8 +176,9 @@ Profile_Inspection :: struct {
 }
 
 // Strict decoding for every launch path. It re-derives every public tuple from
-// the closed table: any drift in adapter, model or effort, ordering,
-// duplication or a non-member default is refused, as is a bad trailing digest.
+// the closed table: any drift in adapter or effort, ordering, duplication, a
+// model the route rule refuses or a non-member default is refused, as is a bad
+// trailing digest.
 profile_manifest_decode :: proc(data: []u8) -> (m: Profile_Manifest, ok: bool) {
 	parsed := profile_manifest_parse(data, false) or_return
 	return parsed.manifest, true
@@ -183,8 +193,13 @@ profile_manifest_inspect :: proc(data: []u8) -> (Profile_Inspection, bool) {
 @(private)
 profile_manifest_parse :: proc(data: []u8, allow_historical: bool) -> (out: Profile_Inspection, ok: bool) {
 	m: Profile_Manifest
-	if len(data) < 8 + 2 + 32 || len(data) > PROFILE_MANIFEST_MAX || string(data[:8]) != PROFILE_MANIFEST_MAGIC {
+	if len(data) < 8 + 2 + 32 || len(data) > PROFILE_MANIFEST_MAX {
 		return {}, false
+	}
+	switch string(data[:8]) {
+	case PROFILE_MANIFEST_MAGIC_V1: m.version = 1
+	case PROFILE_MANIFEST_MAGIC: m.version = PROFILE_MANIFEST_VERSION
+	case: return {}, false
 	}
 	count := int(data[8])
 	if count < 1 || count > ms.MAX_PROFILES {
@@ -212,15 +227,14 @@ profile_manifest_parse :: proc(data: []u8, allow_historical: bool) -> (out: Prof
 			return {}, false
 		}
 		ml := int(mlen)
-		if spec.explicit_model {
-			// Same rule as input: the typed adapter grammar, never empty.
-			if _, mok := profile_model_resolve(id, string(data[n:n + ml])); !mok {
-				return {}, false
-			}
-			m.model_lens[i] = u8(ml)
-			copy(m.models[i][:], data[n:n + ml])
-		} else if string(data[n:n + ml]) != spec.model {
-			if !allow_historical || id != .Claude || string(data[n:n + ml]) != PROFILE_HISTORICAL_CLAUDE_MODEL {
+		// Same rule as input: the route's syntax, never empty.
+		if _, mok := profile_model_resolve(id, string(data[n:n + ml])); !mok {
+			return {}, false
+		}
+		m.model_lens[i] = u8(ml)
+		copy(m.models[i][:], data[n:n + ml])
+		if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml]) {
+			if !allow_historical {
 				return {}, false
 			}
 			out.historical[i] = true
@@ -282,7 +296,7 @@ profile_manifest_authorizes :: proc(m: ^Profile_Manifest, default: ms.Profile_ID
 			if g.id == m.catalog.ids[i] {
 				sealed, sok := profile_manifest_model(m, i)
 				fp, ok := profile_fingerprint(g)
-				if !ok || !sok || fp != m.fps[i] || (ms_explicit(g.id) && g.model != sealed) {
+				if !ok || !sok || fp != m.fps[i] || g.model != sealed {
 					return false
 				}
 				found = true

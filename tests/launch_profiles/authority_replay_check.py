@@ -35,10 +35,12 @@ WITNESSES = ("current_run", "earlier_run", "earlier_current_fingerprint_run", "s
 MUTANTS = {
     "relabel_on_inspection": (
         "odin/runhost/model_host_darwin.odin",
-        "return PROFILE_HISTORICAL_CLAUDE_MODEL, true", "return model, ok", "earlier_run", 1, "claude"),
+        "return profile_manifest_model(&c.pmanifest, slot)",
+        f'if c.historical[slot] {{return "{CUR}", true}}\n\treturn profile_manifest_model(&c.pmanifest, slot)',
+        "earlier_run", 1, "claude"),
     "accept_earlier_grants": (
         "odin/runhost/profile.odin",
-        "if !allow_historical || id != .Claude", "if id != .Claude", "earlier_current_fingerprint_run", 2, "ok"),
+        "if !allow_historical {", "if false && !allow_historical {", "earlier_run", 2, "ok"),
     "ignore_unused_drift": (
         "odin/runhost/profile.odin",
         "!sok || fp != m.fps[i] ||", "!sok || (g.id == default && fp != m.fps[i]) ||", "unused_drift_run", 1, "ok"),
@@ -94,8 +96,9 @@ def make_fixture(base, fx, writer, default):
             exes[role].chmod(0o755)
         (d / "wf.json").write_text(json.dumps(WF))
         grant = ["--authorize-launch", "--workdir", wd, "--default-profile", default]
+        models = {"claude": FIXTURES[fx][0], "codex": "gpt-6.3-astra", "agy": "gemini-4-neon"}
         for role in roots:
-            grant += ["--profile", role, exes[role], roots[role]]
+            grant += ["--profile", role, exes[role], roots[role], "--grant-model", models[role]]
         common = ["--store", store, "--run-id", rid]
         first = run([writer, "workflow", "run", *common, *grant, d / "wf.json"],
                     env=dict(ENV, RH_CRASH_POINT=f"after_receipt_commit:{cut}"), timeout=60)

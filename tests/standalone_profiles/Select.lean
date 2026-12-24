@@ -16,8 +16,9 @@ inductive Route where
   deriving DecidableEq, Repr
 
 -- The static facts are already reduced to booleans by the parser: every
--- required option present, the launcher equal to the profile, the model equal
--- to the reviewed tuple or to the grant model.
+-- required option present, the launcher equal to the profile, the model
+-- accepted by the route's syntax rule and, for a protocol route, equal to the
+-- grant model.
 structure Offer where
   route : Route
   complete : Bool

@@ -17,7 +17,9 @@ Sources :: bit_set[Source]
 
 MAX_EFFORTS :: 4
 // Bound checked before any allocation.
-MAX_CANDIDATES :: pv.MAX_VIEW * pv.MAX_VIEW_MODELS * 2
+MAX_CANDIDATES :: pv.MAX_VIEW * pv.MAX_VIEW_MODELS * 2 + MAX_REPORTED
+// Fetched lists the host may add: 14 routes of 1024 models.
+MAX_REPORTED :: 14 * 1024
 
 Option :: struct {
 	name, value: string,

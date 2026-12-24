@@ -19,7 +19,7 @@ import time
 
 HERE = Path(__file__).resolve().parent
 FAKE = (HERE / "fake_claude.py").read_text()
-DEFAULT_MODEL = "claude-sonnet-5-6"
+DEFAULT_MODEL = "fake-claude-default"
 OTHER_MODEL = "claude-opus-5-6"
 INPUT_CANARY = 'canary-input-"7a2c'
 REPLACEMENT_CANARY = 'canary-repl-"9d4b'
@@ -95,15 +95,21 @@ class Case:
         (self.record / "script.json").write_text(json.dumps(script))
         self.file = self.dir / "plan.json"
         self.file.write_text(plan(text, agents), encoding="utf-8")
+        # The user's default, used only when a command omits --model.
+        config = self.dir / ".noko" / "nokoapp"
+        config.mkdir(mode=0o700, parents=True)
+        os.chmod(self.dir / ".noko", 0o700)
+        (config / "models.conf").write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={DEFAULT_MODEL}\n")
+        os.chmod(config / "models.conf", 0o600)
 
-    def grant(self, model=None):
+    def grant(self, model=DEFAULT_MODEL):
         argv = ["--authorize-launch", "--claude", str(self.claude), "--workdir", str(self.wd), "--home", str(self.home)]
         return argv + (["--model", model] if model else [])
 
     def base(self, verb):
         return ["workflow", verb, "--store", str(self.store), "--run-id", "7"]
 
-    def run_argv(self, limit, steps=8, ceiling=None, stall=30, model=None, extra=(), deadline=600000):
+    def run_argv(self, limit, steps=8, ceiling=None, stall=30, model=DEFAULT_MODEL, extra=(), deadline=600000):
         argv = self.base("run") + ["--stall-seconds", str(stall), "--max-replacements", "1",
                                    "--max-steps", str(steps), "--deadline-ms", str(deadline),
                                    "--prompt-limit", str(limit)]
@@ -111,7 +117,7 @@ class Case:
             argv += ["--retry-step-ceiling", str(ceiling)]
         return argv + list(extra) + self.grant(model) + [str(self.file)]
 
-    def repair_argv(self, text, head, rid=1, renew=None, model=None):
+    def repair_argv(self, text, head, rid=1, renew=None, model=DEFAULT_MODEL):
         path = self.dir / f"replacement-{len(list(self.dir.glob('replacement-*')))}"
         path.write_bytes(text.encode("utf-8"))
         argv = self.base("resume") + ["--retry-prompt", str(path), "--retry-id", str(rid), "--if-revision", str(head)]
@@ -120,7 +126,7 @@ class Case:
         return argv + self.grant(model)
 
     def cli(self, argv):
-        r = subprocess.run([self.noko, *argv], capture_output=True, timeout=120, env={"PATH": "/usr/bin:/bin"})
+        r = subprocess.run([self.noko, *argv], capture_output=True, timeout=120, env={"PATH": "/usr/bin:/bin", "HOME": str(self.dir)})
         outputs.append(r.stdout + r.stderr)
         view = None
         if r.stdout.startswith(b"{"):

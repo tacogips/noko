@@ -52,19 +52,21 @@ profile_grant_route :: proc(id: ms.Profile_ID) -> (fr.Grant_Route, bool) {
 	return .Claude_Code, false
 }
 
-// The concrete model of one profile. A fixed profile takes no supplied model.
-// An explicit profile requires one valid model from the grant. Nothing here
-// invents a default.
+// The concrete model of one profile, always supplied: by the grant of a new
+// run or by the sealed bytes of an existing one. Nothing here invents a
+// default. Claude and Codex take what their drivers take, Antigravity any
+// visible text and a protocol profile its route rule.
 profile_model_resolve :: proc(id: ms.Profile_ID, supplied: string) -> (model: string, ok: bool) {
 	spec, sok := ms.profile_spec(id)
-	if !sok {
+	if !sok || len(supplied) == 0 || len(supplied) > fr.MAX_MODEL_BYTES {
 		return "", false
 	}
 	if !spec.explicit_model {
-		return spec.model, len(supplied) == 0
+		valid := adapter.antigravity_model_valid(supplied) if id == .Agy else adapter.model_valid(supplied)
+		return supplied, valid
 	}
 	route, rok := profile_adapter_route(id)
-	if !rok || len(supplied) > fr.MAX_MODEL_BYTES || !adapter.protocol_model_valid(route, supplied) {
+	if !rok || !adapter.protocol_model_valid(route, supplied) {
 		return "", false
 	}
 	return supplied, true

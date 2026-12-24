@@ -436,7 +436,7 @@ turns_every_row_issues_settles_and_collects_once :: proc(t: ^testing.T) {
 }
 
 @(test)
-turns_openrouter_slash_model_is_exact_and_other_rows_refuse_it :: proc(t: ^testing.T) {
+turns_slash_model_is_exact_and_gemini_refuses_it :: proc(t: ^testing.T) {
 	defer turn_test_settle_set(nil, nil)
 	f: Tt
 	tt_init(&f, "openrouter")
@@ -457,10 +457,15 @@ turns_openrouter_slash_model_is_exact_and_other_rows_refuse_it :: proc(t: ^testi
 		tt_arm(&g)
 		other := [1]Turn_Request{tt_turn("ag", vendor)}
 		other[0].request.model, other[0].authority.request.model, other[0].launcher.model = m, m, m
-		denied := tt_run(&g, TT_ONE, other[:], tt_ctx(&g, 1))
-		testing.expectf(t, denied.code == .Denied, "%s must refuse a slash model", vendor)
-		tt_expect_quiet(t, &g, vendor)
-		run_result_release(&denied)
+		got := tt_run(&g, TT_ONE, other[:], tt_ctx(&g, 1))
+		if vendor == "gemini" {
+			testing.expectf(t, got.code == .Denied, "%s must refuse a slash model", vendor)
+			tt_expect_quiet(t, &g, vendor)
+		} else {
+			tt_expect_success(t, &got, vendor)
+			testing.expectf(t, string(g.seen_model[:g.seen_model_len]) == m, "%s model changed", vendor)
+		}
+		run_result_release(&got)
 	}
 }
 
@@ -620,7 +625,7 @@ turns_missing_or_malformed_authority_is_denied_before_any_effect :: proc(t: ^tes
 		case .Vendor_Case:
 			turns[0].request.vendor, turns[0].authority.request.vendor, turns[0].launcher.vendor = "OpenAI", "OpenAI", "OpenAI"
 		case .Model_Slash:
-			turns[0].request.model, turns[0].authority.request.model, turns[0].launcher.model = "a/b", "a/b", "a/b"
+			turns[0].request.model, turns[0].authority.request.model, turns[0].launcher.model = "a b", "a b", "a b"
 		case .Model_Empty:
 			turns[0].request.model, turns[0].authority.request.model, turns[0].launcher.model = "", "", ""
 		case .Model_Long:

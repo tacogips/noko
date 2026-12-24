@@ -1,5 +1,9 @@
 # Fixed profile model identifiers
 
+Superseded on 2026-12-24 for model names by
+[model discovery](noko-model-discovery.md): production Noko spells no model
+name, so the fixed values below are history. The authorization rules still hold.
+
 First design only. Implementation waits for explicit approval from read-only
 Neon design review. No build or check result is claimed.
 

@@ -3,10 +3,12 @@ package turnprofile
 // Value-only checks of an HTTP Turn profile (docs/migration/noko-workflow-http-grants.md).
 //
 // Nothing here allocates, performs I/O, reads a clock or calls a callback. The
-// package imports nothing, so agentpolicy and httpturns can share it without a
-// driver, file, network or Miko dependency.
+// package imports only the model syntax leaf, so agentpolicy and httpturns can
+// share it without a driver, file, network or Miko dependency.
 
-MAX_MODEL_BYTES :: 128
+import pm "../profilemodels"
+
+MAX_MODEL_BYTES :: pm.MAX_BYTES
 // Longest endpoint string worth comparing. Every exact base is shorter.
 MAX_ENDPOINT_BYTES :: 128
 MAX_PROMPT_BYTES :: 65536
@@ -65,33 +67,13 @@ base_of :: proc "contextless" (p: Profile) -> string {
 	return ""
 }
 
-// Model grammar. Letters, digits, dot, underscore and dash. Slash separates
-// nonempty segments for OpenRouter only. No segment is "." or "..". Length is
-// checked first.
+// Model syntax. Gemini puts the model in the request path, so it takes one path
+// segment; the other profiles send it in the body.
 model_valid :: proc "contextless" (p: Profile, s: string) -> bool {
-	if p == .None || len(s) == 0 || len(s) > MAX_MODEL_BYTES {
+	if p == .None {
 		return false
 	}
-	seg_start := 0
-	for i in 0 ..= len(s) {
-		if i == len(s) || s[i] == '/' {
-			if i < len(s) && p != .OpenRouter {
-				return false
-			}
-			seg := s[seg_start:i]
-			if len(seg) == 0 || seg == "." || seg == ".." {
-				return false
-			}
-			seg_start = i + 1
-			continue
-		}
-		c := s[i]
-		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
-		if !ok {
-			return false
-		}
-	}
-	return true
+	return pm.valid(s, p == .Gemini ? pm.Rule.Segment : pm.Rule.Open)
 }
 
 // Generic limit validity. Same bounds as the local agentpolicy rule.

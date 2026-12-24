@@ -69,6 +69,9 @@ runtime_catalog_keys_name_one_instance :: proc(t: ^testing.T) {
 	catalog_reg(snap, "a", .Codex, {"shared", "only-a"})
 	catalog_reg(snap, "a/b", .Codex, {"shared"})
 	catalog_reg(snap, "empty", .OpenAI, {})
+	snap.defaults[.Claude_Code], _ = pv.text_make("fake-claude-default")
+	snap.defaults[.Codex], _ = pv.text_make("fake-codex-default")
+	snap.defaults[.Antigravity], _ = pv.text_make("fake-agy-default")
 	catalog := new(mc.Runtime_Catalog, context.temp_allocator)
 	mc.runtime_catalog(snap, NOKO_VENDORS, catalog)
 	testing.expect_value(t, catalog.count, 5)
@@ -85,9 +88,9 @@ runtime_catalog_keys_name_one_instance :: proc(t: ^testing.T) {
 	_, found = mc.runtime_lookup(catalog, "instance/a/b", "only-a")
 	testing.expect(t, !found)
 	vendor, model, _, selected := mc.runtime_select(catalog, NOKO_VENDORS, "", "")
-	testing.expect(t, selected)
+	testing.expect_value(t, selected, mc.Selection.Selected)
 	testing.expect_value(t, vendor, ca.VENDOR_ANTHROPIC)
-	testing.expect_value(t, model, ca.DEFAULT_MODEL)
+	testing.expect_value(t, model, "fake-claude-default")
 	for id in ([]string{"", "a", "a/b", "/a", "A", "a_b-c", "a b", "instance", strings.repeat("x", 65, context.temp_allocator)}) {
 		testing.expectf(t, ca.valid_instance_id(id) == pv.valid_id(id), "%q", id)
 	}

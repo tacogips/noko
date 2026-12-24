@@ -66,6 +66,9 @@ Observation :: struct {
 
 // One namespace at one revision. Registrations are sorted by bytewise ID.
 Snapshot :: struct {
+	// Configured default model per driver, supplied by the host after each load.
+	// Not stored, not part of the revision and not compared by any store.
+	defaults:  [Driver]Text,
 	revision:  u64,
 	reg_count: int,
 	regs:      [MAX_REGISTRATIONS]Registration,

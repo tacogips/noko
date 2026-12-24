@@ -174,7 +174,7 @@ build :: proc(act: Action) -> (req: ca.Request, grant: ca.Grant) {
 	case .None:
 	case .Assistant:
 		if v == 3 {
-			req.vendor, req.model = "openai", "gpt-6.3-astra"
+			req.vendor, req.model = "openai", "fake-openai"
 		} else {
 			words := [3]string{"", "one", "two"}
 			req.assistance = words[v]
@@ -238,7 +238,7 @@ mutate :: proc(s: ^State, act: Action) {
 		s.outcome = "io"
 		return
 	}
-	choices := [2]ca.Choice{{ca.DEFAULT_VENDOR, ca.DEFAULT_MODEL}, {ca.VENDOR_OPENAI, "gpt-6.3-astra"}}
+	choices := [2]ca.Choice{{ca.DEFAULT_VENDOR, "fake-claude-default", true}, {ca.VENDOR_OPENAI, "fake-openai", false}}
 	outcome, next := ca.decide(&rec, &req, &grant, "/d", choices[:], ca.Facts{
 		principal = principal,
 		base = act.base,

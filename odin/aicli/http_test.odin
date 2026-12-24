@@ -131,8 +131,8 @@ test_http_decisions_refuse_before_any_effect :: proc(t: ^testing.T) {
 		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--model", "m", "--grant-model", "m", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Grant_Invalid},
 		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--grant-model", "m", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Model_Invalid},
 		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "m", "--grant-model", "other", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Model_Invalid},
-		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "a/b", "--grant-model", "a/b", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Model_Invalid},
-		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "..", "--grant-model", "..", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Model_Invalid},
+		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "a b", "--grant-model", "a b", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Model_Invalid},
+		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "é", "--grant-model", "é", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p"}, .Http_Model_Invalid},
 		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "m", "--grant-model", "m", "--endpoint", "e", "--grant-endpoint", "f", "--test-loopback", "--", "p"}, .Http_Endpoint_Invalid},
 		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "m", "--grant-model", "m", "--endpoint", "e", "--test-loopback", "--", "p"}, .Http_Endpoint_Invalid},
 		{[]string{"ai", "run", "--authorize-launch", "--http", "openai", "--grant-provider", "openai", "--model", "m", "--grant-model", "m", "--endpoint", "e", "--grant-endpoint", "e", "--", "p"}, .Http_Credential_Invalid},
@@ -157,14 +157,14 @@ test_http_decisions_refuse_before_any_effect :: proc(t: ^testing.T) {
 		d := decide_http_args(row.args)
 		testing.expectf(t, d.kind == .Usage && d.stop == row.want, "row %d: %v %v want %v", i, d.kind, d.stop, row.want)
 	}
-	// Only OpenRouter accepts a slash in a model.
-	for provider, i in PROVIDERS {
+	// Gemini puts the model in the request path, so only it refuses a slash.
+	for provider in PROVIDERS {
 		args := []string{
 			"ai", "run", "--authorize-launch", "--http", provider, "--grant-provider", provider,
 			"--model", "a/b", "--grant-model", "a/b", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p",
 		}
 		d := decide_http_args(args)
-		testing.expectf(t, (d.kind == .Run) == (i == 4), "%s: %v %v", provider, d.kind, d.stop)
+		testing.expectf(t, (d.kind == .Run) == (provider != "gemini"), "%s: %v %v", provider, d.kind, d.stop)
 	}
 }
 

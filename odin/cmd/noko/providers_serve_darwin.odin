@@ -451,6 +451,8 @@ provider_answer :: proc(server: ^Provider_Server, field: string, args: gql.Value
 	server.applies += 1
 	server.reason = provider_apply(&server.scope, &cmd, snap)
 	if server.reason != .None {return {}, false}
+	// An unusable models file shows no default.
+	_ = snapshot_load_defaults(snap, process_home())
 	b := Builder_Arena{arena = arena, ok = true, observed = observed, historical_models = server.historical_models}
 	shown := id
 	if server.operation == .Remove {shown = ""}

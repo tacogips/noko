@@ -11,7 +11,6 @@ import decide "../../callstep/decide"
 import fp "../../flowplan"
 import local "../../flowplan/local"
 import fr "../../flowrun"
-import ms "../../modelswitch"
 import pdfcli "../../pdfcli"
 import ph "../../planhost"
 import phcli "../../planhost/cli"
@@ -19,8 +18,6 @@ import "core:fmt"
 import "core:mem"
 import "core:sys/posix"
 
-@(private = "file")
-CALL_STEP_MODEL :: ms.CLAUDE_PROFILE_MODEL
 
 @(private = "file")
 fail_call :: proc(exit: int, category: string, detail: string = "") -> int {
@@ -207,11 +204,14 @@ call_step_main :: proc(args: []string) -> int {
 	grant: fr.Grant
 	cfg := fr.Run_Config{run_id = options.run_id, max_steps = options.max_steps, deadline_ms = options.timeout_ms}
 	if options.authorize {
+		// No model option here: the configured claude-code model, before any store.
+		model, refused := configured_model(.Claude_Code, context.allocator)
+		if refused != 0 {return refused}
 		grant = {
 			executable    = options.values[.Claude],
 			working_dir   = options.values[.Workdir],
 			home          = options.values[.Home],
-			model         = CALL_STEP_MODEL,
+			model         = model,
 			effort_medium = true,
 		}
 		cfg.grant = &grant

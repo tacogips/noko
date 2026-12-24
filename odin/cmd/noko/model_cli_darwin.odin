@@ -3,7 +3,8 @@ package main
 // `noko model list|show`: the local legacy catalog. The command reads one
 // owner namespace through the provider List admission, of the named profile or
 // of the default profile. Without HOME and without the pair it lists built-ins
-// and opens no store. It never writes, starts a process or contacts a network.
+// and opens no provider store. `list` and `show` also read the private models
+// file and never write, start a process or contact a network.
 // All catalog decisions live in odin/modelcatalog.
 
 import "core:strings"
@@ -101,6 +102,8 @@ model_fail :: proc(reason: string, code: int) -> int {
 }
 
 model_main :: proc(args: []string) -> int {
+	if len(args) > 0 && args[0] == "refresh" {return model_refresh_main(args[1:])}
+	if len(args) > 0 && args[0] == "default" {return model_default_main(args[1:])}
 	a, ok := model_parse(args)
 	if !ok {
 		_ = pdfcli.write_all(.Err, MODEL_USAGE)
@@ -135,7 +138,17 @@ model_main :: proc(args: []string) -> int {
 		}
 	}
 
-	storage, rows, r := mc.catalog(snap, a.filter)
+	// Configured defaults and fetched lists. Without HOME there is no config.
+	models: Models_Config
+	models_config_load(&models, process_home())
+	defer models_config_destroy(&models)
+	if reason := models_status_reason(models.status); reason != "" {return model_fail(reason, 1)}
+	snapshot_defaults(snap, &models.config)
+	reported, listed := reported_candidates(&models.config, context.allocator)
+	if !listed {return model_fail(mc.reason_text(.Memory), 1)}
+	defer delete(reported)
+
+	storage, rows, r := mc.catalog(snap, a.filter, reported = reported)
 	if r != .None {return model_fail(mc.reason_text(r), mc.reason_exit(r))}
 	defer delete(storage)
 	shown := 0

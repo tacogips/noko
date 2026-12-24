@@ -266,6 +266,15 @@ main :: proc() {
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		os.exit(root_help())
 	}
+	// Launch commands that leave the model unnamed get the configured one here,
+	// so parsers, grants and drivers see one explicit model.
+	when ODIN_OS == .Darwin {
+		filled, refused := model_args_apply(args)
+		if refused != 0 {
+			os.exit(refused)
+		}
+		args = filled
+	}
 	// Local operator records: the exact pair `service records` owns its tails.
 	if records_cli_route(args) {
 		os.exit(records_cli_main(args[3:]))
@@ -350,7 +359,7 @@ main :: proc() {
 	}
 	// Local research conversations: exact `research` only, before the fallback.
 	if len(args) >= 2 && args[1] == "research" {
-		os.exit(researchcli.process_main(args[2:]))
+		os.exit(researchcli.process_main(args[2:], research_model))
 	}
 	// Local routine registry: exact `routine` only, before the fallback.
 	if len(args) >= 2 && args[1] == "routine" {

@@ -282,7 +282,8 @@ def negative_args(binary, root, label):
             "model mismatch": dict(replace={"--grant-model": model + "x"}),
             "empty model": dict(replace={"--model": "", "--grant-model": ""}),
             "default sentinel": dict(replace={"--model": BAD_DEFAULT[profile], "--grant-model": BAD_DEFAULT[profile]}),
-            "slash model": dict(replace={"--model": "a//b", "--grant-model": "a//b"}),
+            # Only pi needs a provider/model shape; the ACP routes take any visible text.
+            **({"slash model": dict(replace={"--model": "a//b", "--grant-model": "a//b"})} if profile == "pi-rpc" else {}),
             "alias model": dict(replace={"--model": "-" + model, "--grant-model": "-" + model}),
             "relative executable": dict(replace={"--executable": "peer"}),
             "unclean workdir": dict(replace={"--workdir": "PLACEHOLDER/../x"}),

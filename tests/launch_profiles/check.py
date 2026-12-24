@@ -37,7 +37,7 @@ import sources  # noqa: E402
 WORK = Path(os.path.realpath(tempfile.mkdtemp(prefix="launch-profiles-", dir=active_run() or (ROOT / ".raven").resolve(strict=True))))
 CANARY = "canary-7f3a9c"
 ENV = {"PATH": "/usr/bin:/bin", "NOKO_CANARY_SECRET": CANARY}
-MODELS = {"claude": "claude-sonnet-5-6", "codex": "gpt-6.3-astra", "agy": "gemini-4-neon"}
+MODELS = {"claude": sources.CURRENT, "codex": "fake-codex-model", "agy": "fake-agy-model"}
 FAKE = (Path(__file__).resolve().parent / "fake_provider.py").read_text()
 
 failures = []
@@ -153,10 +153,13 @@ class Case:
         """The fake claude replies only for this exact model and medium effort."""
         (self.rec / "expect-claude").write_text(json.dumps({"--model": model, "--effort": "medium"}))
 
-    def grant(self, default="claude", roles=("claude", "codex", "agy")):
+    def grant(self, default="claude", roles=("claude", "codex", "agy"), models=MODELS):
+        """The profile grant. A role absent from `models` gets no --grant-model."""
         g = ["--authorize-launch", "--workdir", str(self.wd), "--default-profile", default]
         for r in roles:
             g += ["--profile", r, str(self.exe[r]), str(self.roots[r])]
+            if r in models:
+                g += ["--grant-model", models[r]]
         return g
 
     def base(self, rid):
@@ -810,29 +813,18 @@ def case_help_bytes():
               f"workflow {' '.join(verb)} --help is byte-identical to {name}: {r.returncode} {r.stdout!r} {r.stderr!r}")
 
 
-def string_literals(path):
-    """String literals of one Odin source. Comments are skipped."""
-    tokens = re.findall(r"""//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\\n])+'|"(?:\\.|[^"\\\n])*"|`[^`]*`""",
-                        path.read_text(), re.S)
-    return [t for t in tokens if t[0] in '"`']
-
-
-def case_single_model_authority():
-    """Only the leaf spells a fixed model. Equal duplicates escape behavior checks."""
-    leaf = ROOT / "odin/profilemodels/models.odin"
-    for role, model in MODELS.items():
-        line = f'{role.upper()}_PROFILE_MODEL :: "{model}"'
-        check(leaf.read_text().splitlines().count(line) == 1, f"the leaf declares {line}")
-        check(sum(s.count(model) for s in string_literals(leaf)) == 1, f"the leaf spells {model} once")
-        for rel in ("odin/modelswitch/profile.odin", "odin/flowrun/standalone.odin", "odin/runhost/types.odin"):
-            check(not any(model in s for s in string_literals(ROOT / rel)), f"{rel} does not spell {model}")
+def case_no_model_names_in_production():
+    """No production source spells a model. Equal duplicates escape behavior checks."""
+    r = subprocess.run([sys.executable, "-B", str(ROOT / "tests/model_discovery/names_check.py")],
+                       capture_output=True, text=True, timeout=600)
+    check(r.returncode == 0, f"production names a model: {r.stdout}{r.stderr}")
 
 
 def case_help_and_raw_model_ids():
     """Ordered help names the current tuple, and a model name is never an ID."""
     r = run(["workflow", "model", "--help"])
-    lines = ("IDs are exactly claude (Claude Code, claude-sonnet-5-6, medium), codex (Codex, gpt-6.3-astra, medium)\n"
-             "and agy (Antigravity, gemini-4-neon). The ID must be in the catalog sealed by the run.\n")
+    lines = ("IDs are exactly claude (Claude Code, medium), codex (Codex, medium) and agy (Antigravity).\n"
+             "The ID must be in the catalog sealed by the run.\n")
     check(r.returncode == 0 and r.stdout.count(lines) == 1 and sources.EARLIER not in r.stdout,
           f"model set help names the fixed tuple in order: {r.returncode} {r.stdout!r}")
     c = Case()
@@ -867,8 +859,8 @@ def literal_fingerprint(c, role, adapter, effort, model):
 def literal_manifest(c, claude_model, fingerprinted):
     """The sealed three-profile manifest with default claude, from literal tuples."""
     out = b"NOKOPRF1" + bytes([3, 1])
-    for tag, role, adapter, effort, model in ((1, "claude", 1, 1, claude_model), (2, "codex", 2, 1, "gpt-6.3-astra"),
-                                              (3, "agy", 3, 0, "gemini-4-neon")):
+    for tag, role, adapter, effort, model in ((1, "claude", 1, 1, claude_model), (2, "codex", 2, 1, MODELS["codex"]),
+                                              (3, "agy", 3, 0, MODELS["agy"])):
         sealed = fingerprinted if role == "claude" else model
         out += bytes([tag, adapter, effort]) + literal_frame(model.encode())
         out += literal_fingerprint(c, role, adapter, effort, sealed)
@@ -892,7 +884,8 @@ def interrupted_mixed_run(binary, rid, sealed, default="claude", selected="codex
     for n in range(1, 6):
         c = Case()
         c.expect_claude(sealed)
-        r = subprocess.run([binary, "workflow", "run", *c.base(rid), *c.grant(default), str(c.wf)], capture_output=True,
+        grant = c.grant(default, models=dict(MODELS, claude=sealed))
+        r = subprocess.run([binary, "workflow", "run", *c.base(rid), *grant, str(c.wf)], capture_output=True,
                            text=True, timeout=60, env=dict(ENV, RH_CRASH_POINT=f"after_receipt_commit:{n}"))
         if r.returncode == 42 and len(c.launches()) == 1:
             break
@@ -940,8 +933,10 @@ def check_no_new_authority(c, rid, set_refused, default="claude",
         for rev, step, profile in sets:
             r, v = c.set(rid, rev, [step], profile)
             check(r.returncode == 1 and v == {}, f"set on an earlier binding is refused: {r.returncode} {r.stderr!r}")
-    r = run(["workflow", "resume", *c.base(rid), *c.grant(default)])
-    check(r.returncode == 1 and r.stdout == "", f"resume is refused: {r.returncode} {r.stdout!r} {r.stderr!r}")
+    # Without --grant-model the sealed models are used, and with the earlier one named.
+    for models in ({}, dict(MODELS, claude=sources.EARLIER)):
+        r = run(["workflow", "resume", *c.base(rid), *c.grant(default, models=models)])
+        check(r.returncode == 1 and r.stdout == "", f"resume is refused: {r.returncode} {r.stdout!r} {r.stderr!r}")
     check(tree_bytes(c.store) == before, "refusals leave every durable byte unchanged")
     check(len(c.launches()) == launched, "refusals start no provider")
 

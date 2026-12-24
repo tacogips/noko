@@ -77,6 +77,13 @@ class Fixture:
         self.env = {"PATH": "/usr/bin:/bin", "HOME": str(job / "home"), "XDG_CONFIG_HOME": str(job / "home" / ".config"),
                     "TMPDIR": str(job / "tmp"), "TMP": str(job / "tmp"), "TEMP": str(job / "tmp")}
         fd_env(self.env, self.fds)
+        # No model name is built in: the grant takes the user's configured default.
+        for part in ("home/.noko", "home/.noko/nokoapp"):
+            (job / part).mkdir(mode=0o700)
+            (job / part).chmod(0o700)
+        models = job / "home" / ".noko" / "nokoapp" / "models.conf"
+        models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={"claude-sonnet-5-6"}\n")
+        models.chmod(0o600)
         self.claude = job / "claude"
         command = [sys.executable, "-IB", str(HERE / "fake_claude.py"), str(job / "record")]
         self.claude.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')

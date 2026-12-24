@@ -287,7 +287,7 @@ stop_message :: proc "contextless" (s: Stop) -> string {
 	case .Trust_Required: return "--trusted-profile is required for Codex"
 	case .Codex_Options_Invalid: return "Codex options require --codex"
 	case .Effort_Invalid: return "invalid --effort"
-	case .Model_Invalid: return "Codex requires a valid --model"
+	case .Model_Invalid: return "Codex --model is invalid"
 	case .Workdir_Required:        return "--workdir is required"
 	case .Workdir_Not_Absolute:    return "--workdir must be an absolute path"
 	case .Home_Required:           return "--home is required"

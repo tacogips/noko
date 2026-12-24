@@ -5,7 +5,6 @@ package runhost
 
 import ap "../agentpolicy"
 import fr "../flowrun"
-import ms "../modelswitch"
 import rc "../recovery"
 import st "../runstore"
 
@@ -155,14 +154,11 @@ strip_prompt :: proc(op: Operation, rest: []string, buf: ^[32]string) -> (out: [
 	return buf[:n], o, true
 }
 
-// An omitted model is the fixed Claude profile model. An explicit one is kept.
+// The grant is used as typed: an omitted model is refused by the policy rule
+// below, because Claude's medium effort needs one and nothing invents it.
 @(private)
 prompt_resolved_grant :: proc(g: fr.Grant) -> fr.Grant {
-	out := g
-	if len(out.model) == 0 {
-		out.model = ms.CLAUDE_PROFILE_MODEL
-	}
-	return out
+	return g
 }
 
 // The policy layer's own path, placement and model rule, so that nothing is

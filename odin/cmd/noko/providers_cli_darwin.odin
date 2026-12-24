@@ -424,6 +424,12 @@ provider_main :: proc(args: []string) -> int {
 	applied := choice == .Default ? default_provider_apply(process_home(), &scope, &cmd, snap) : provider_apply(&scope, &cmd, snap)
 	if applied != .None {return provider_fail(applied)}
 	if a.verb == .Add || a.verb == .Update {return 0}
+	// An unusable models file is reported, and no default is shown from it.
+	if reason := snapshot_load_defaults(snap, process_home()); reason != "" {
+		_ = pdfcli.write_all(.Err, "noko: model: ")
+		_ = pdfcli.write_all(.Err, reason)
+		_ = pdfcli.write_all(.Err, "\n")
+	}
 
 	b, berr := strings.builder_make_len_cap(0, 1 << 20)
 	if berr != nil {return provider_fail(.IO)}

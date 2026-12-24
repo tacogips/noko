@@ -9,10 +9,7 @@ package flowrun
 
 import "core:unicode/utf8"
 import "../adapter"
-import pm "../profilemodels"
 
-STANDALONE_CODEX_MODEL :: pm.CODEX_PROFILE_MODEL // reviewed durable tuple, medium effort
-STANDALONE_AGY_MODEL   :: pm.AGY_PROFILE_MODEL // reviewed durable tuple, no effort
 MAX_NODE_ID_BYTES      :: 128
 
 // What the operator typed for one route. `complete` is true when every
@@ -82,9 +79,9 @@ offer_static_ok :: proc(o: Offer) -> bool {
 	}
 	#partial switch o.route {
 	case .Codex:
-		return o.model == STANDALONE_CODEX_MODEL
+		return adapter.codex_model_valid(o.model)
 	case .Antigravity:
-		return o.model == STANDALONE_AGY_MODEL
+		return adapter.antigravity_model_valid(o.model)
 	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
 		ar, _ := grant_adapter_route(o.route)
 		return adapter.protocol_profile_name(ar) == o.launcher &&

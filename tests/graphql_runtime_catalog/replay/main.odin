@@ -25,7 +25,7 @@ INSTANCE_B :: 4
 
 // The saved pair codes of the model.
 VENDORS := [5]string{"", "anthropic", "openai", "instance/a", "instance/b"}
-MODELS := [5]string{"", "claude-sonnet-5-6", "gpt-6.3-astra", "shared", "only-b"}
+MODELS := [5]string{"", "fake-claude-default", "fake-codex-default", "shared", "only-b"}
 MEMBERS := [2]string{"default", "other"}
 
 NAMES := mc.Vendor_Names{ca.VENDOR_ANTHROPIC, ca.VENDOR_OPENAI, ca.VENDOR_GOOGLE, ca.CUSTOM_VENDOR_PREFIX}
@@ -38,7 +38,7 @@ offered :: proc(c: ^mc.Runtime_Catalog) -> (out: []ca.Choice, ok: bool) {
 	for i in 0 ..< c.count {
 		g := &c.groups[i]
 		for k in 0 ..< g.model_count {
-			rows[at] = {mc.runtime_vendor(g), g.models[k]}
+			rows[at] = {mc.runtime_vendor(g), g.models[k], g.models[k] == g.default_model}
 			at += 1
 		}
 	}
@@ -162,6 +162,10 @@ apply_init :: proc(s: ^State, action: Action) -> bool {
 // Rebuild what one member's scope samples. A generated member sees no store.
 project :: proc(s: ^State, holder: int) {
 	s.snapshot = {}
+	// The defaults the host supplies from its config, for every member scope.
+	s.snapshot.defaults[.Claude_Code], _ = pv.text_make(MODELS[1])
+	s.snapshot.defaults[.Codex], _ = pv.text_make(MODELS[2])
+	s.snapshot.defaults[.Antigravity], _ = pv.text_make("fake-agy-default")
 	if holder == 0 {
 		ids := [2]string{"a", "b"}
 		drivers := [2]pv.Driver{.Claude_Code, .Codex}
@@ -220,8 +224,8 @@ switch_member :: proc(s: ^State, act: Action) {
 		return
 	}
 	project(s, act.target)
-	_, _, _, selectable := mc.runtime_select(&s.catalog, NAMES, VENDORS[s.vendor[act.target]], MODELS[s.model[act.target]])
-	if !selectable {
+	_, _, _, selection := mc.runtime_select(&s.catalog, NAMES, VENDORS[s.vendor[act.target]], MODELS[s.model[act.target]])
+	if selection == .Missing {
 		s.outcome = "unavailable"
 		return
 	}
@@ -248,9 +252,9 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 
 compare :: proc(s: ^State, expected: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	project(s, s.active)
-	_, _, index, selectable := mc.runtime_select(&s.catalog, NAMES, VENDORS[s.vendor[s.active]], MODELS[s.model[s.active]])
+	_, _, index, selection := mc.runtime_select(&s.catalog, NAMES, VENDORS[s.vendor[s.active]], MODELS[s.model[s.active]])
 	served := 0
-	if selectable {
+	if selection == .Selected {
 		switch s.catalog.groups[index].instance {
 		case "claude-code": served = 1
 		case "codex": served = 2

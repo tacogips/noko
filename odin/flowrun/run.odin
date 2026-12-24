@@ -434,7 +434,7 @@ grant_valid :: proc(g: ^Grant) -> bool {
 	   (g.child_per_dispatch && len(g.model) == 0 && len(g.standalone.model) == 0) {
 		return false
 	}
-	model_good := len(g.model) == 0 || model_ok(g.model)
+	model_good := len(g.model) == 0 || grant_model_ok(g)
 	if route, protocol := grant_adapter_route(g.route); protocol {
 		// The one typed model rule of the five routes, with no effort. The
 		// model sits in exactly one slot: Standalone.model when bound,
@@ -864,7 +864,7 @@ run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: 
 		if !abs_path_ok(g.executable, MAX_PATH_BYTES) ||
 		   !abs_path_ok(g.working_dir, MAX_WORKDIR_BYTES) ||
 		   !abs_path_ok(g.home, MAX_HOME_BYTES) ||
-		   (len(g.model) != 0 && !model_ok(g.model)) {
+		   (len(g.model) != 0 && !grant_model_ok(g)) {
 			res.code = .Usage
 			return
 		}

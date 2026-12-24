@@ -29,7 +29,14 @@ if not os.environ.get("RAVEN_RUN_DIR"):
 if len(sys.argv) < 2 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO [...]")
 RUN = Path(tempfile.mkdtemp(prefix="runtime-catalog.", dir=run_dir(ROOT))).resolve()
-(RUN / "no-home").mkdir()
+(RUN / "no-home").mkdir(mode=0o700)
+# No model name is built in: these are the user's own defaults for the scenarios.
+(RUN / "no-home" / ".noko").mkdir(mode=0o700)
+(RUN / "no-home" / ".noko" / "nokoapp").mkdir(mode=0o700)
+(RUN / "no-home" / ".noko" / "nokoapp" / "models.conf").write_text(
+    "format=noko-models-1\nrevision=1\nroute=claude-code\nuser=claude-sonnet-5-6\n"
+    "route=codex\nuser=gpt-6.3-astra\nroute=antigravity\nuser=gemini-4-neon\n")
+(RUN / "no-home" / ".noko" / "nokoapp" / "models.conf").chmod(0o600)
 KEY_NAME = "NOKO_SYNTHETIC_API_KEY"
 KEY_VALUE = "synthetic-credential-canary-57c"
 ENV = {"PATH": "/usr/bin:/bin", "HOME": str(RUN / "no-home"), "XDG_CONFIG_HOME": str(RUN / "no-home"),
@@ -175,7 +182,7 @@ class Case:
     def change(self, field, **values):
         """One fenced unified mutation at the current revision and profile."""
         current = self.unified("configuration", "{ configuration { profile revision } }")
-        here = current.get("data", {}).get("configuration")
+        here = (current.get("data") or {}).get("configuration")
         if here is None:
             # The view can be unavailable. The fence values then come from the
             # last mutation or the older settings file.

@@ -94,6 +94,14 @@ def private_cli(self, argv, binary=None, extra=None):
         path = self.dir / name
         path.mkdir(mode=0o700, exist_ok=True)
         env.update({key: str(path) for key in keys})
+    # The user's default for a command that omits --model, as in prompt_turns.
+    config = self.dir / "cli-home" / ".noko" / "nokoapp"
+    if not (config / "models.conf").exists():
+        config.mkdir(mode=0o700, parents=True, exist_ok=True)
+        (self.dir / "cli-home" / ".noko").chmod(0o700)
+        config.chmod(0o700)
+        (config / "models.conf").write_bytes((self.dir / ".noko" / "nokoapp" / "models.conf").read_bytes())
+        (config / "models.conf").chmod(0o600)
     env.update(extra or {})
     r = subprocess.run([binary or self.noko, *argv], capture_output=True, timeout=120, env=env,
                        cwd=self.dir / "cli-cwd")

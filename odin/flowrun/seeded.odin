@@ -32,7 +32,7 @@ run_seeded :: proc(plan: ^Plan, incoming: string, cfg: Run_Config, host: Host, a
 		if !abs_path_ok(g.executable, MAX_PATH_BYTES) ||
 		   !abs_path_ok(g.working_dir, MAX_WORKDIR_BYTES) ||
 		   !abs_path_ok(g.home, MAX_HOME_BYTES) ||
-		   (len(g.model) != 0 && !model_ok(g.model)) {
+		   (len(g.model) != 0 && !grant_model_ok(g)) {
 			res.code = .Usage
 			return
 		}

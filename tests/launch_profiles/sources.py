@@ -12,23 +12,30 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 EARLIER = "claude-sonnet-5-5"
+# Production spells no model name. The harness passes this one with --grant-model.
 CURRENT = "claude-sonnet-5-6"
 
 # Checked-in files outside the copied directories that odin/ sources `#load`.
 LOADED_FILES = ("examples/workflows/fanout.json", "tests/task_reconcile/schema.sql")
-# The one production line that names the active fixed Claude model.
-MODEL_FILE = "odin/profilemodels/models.odin"
-MODEL_LINE = f'CLAUDE_PROFILE_MODEL :: "{CURRENT}"'
+PROFILE_FILE = "odin/runhost/profile.odin"
+# The one production line that picks the version of a new manifest.
+VERSION_LINE = "\tm.version = PROFILE_MANIFEST_VERSION\n"
+# The one decoder rule that treats an earlier version 1 model as history.
+HISTORY_LINE = "if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml]) {"
 # The one production line that frames the model into a launch fingerprint.
-FINGERPRINT_FILE = "odin/runhost/profile.odin"
 FINGERPRINT_LINE = "frame(&ctx, transmute([]u8)model)\n"
 
 
 def writer_edits(sealed, fingerprinted):
-    """A writer that seals `sealed` bytes under a `fingerprinted` model grant."""
-    edits = [(MODEL_FILE, MODEL_LINE, f'CLAUDE_PROFILE_MODEL :: "{sealed}"')]
+    """A writer of version 1 records without the digest rule.
+
+    The caller passes `sealed` with --grant-model. `fingerprinted` is the model
+    framed into the claude launch fingerprint when it differs.
+    """
+    edits = [(PROFILE_FILE, VERSION_LINE, "\tm.version = 1\n"),
+             (PROFILE_FILE, HISTORY_LINE, "if false && historical_claude_model(data[n:n + ml]) {")]
     if fingerprinted != sealed:
-        edits.append((FINGERPRINT_FILE, FINGERPRINT_LINE,
+        edits.append((PROFILE_FILE, FINGERPRINT_LINE,
                       f'frame(&ctx, transmute([]u8)(string("{fingerprinted}") if g.id == .Claude else model))\n'))
     return edits
 
@@ -43,6 +50,12 @@ def scratch_tree(dest, edits, extra=()):
         (dest / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / rel, dest / rel)
     os.symlink(ROOT / "vendor", dest / "vendor")
+    # Test files under odin/ import and `#load` other fixtures, and the parser
+    # reads them. Link every directory that was not copied; none is written.
+    (dest / "tests").mkdir(exist_ok=True)
+    for child in (ROOT / "tests").iterdir():
+        if child.is_dir() and not (dest / "tests" / child.name).exists():
+            os.symlink(child, dest / "tests" / child.name)
     for rel, old, new in edits:
         path = dest / rel
         text = path.read_text(encoding="utf-8")

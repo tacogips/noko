@@ -300,7 +300,7 @@ noko_choices :: proc(catalog: ^mc.Runtime_Catalog, allocator: mem.Allocator) -> 
 	for i in 0 ..< catalog.count {
 		group := &catalog.groups[i]
 		for k in 0 ..< group.model_count {
-			rows[at] = {mc.runtime_vendor(group), group.models[k]}
+			rows[at] = {mc.runtime_vendor(group), group.models[k], group.models[k] == group.default_model}
 			at += 1
 		}
 	}
@@ -325,6 +325,7 @@ runtime_models_load :: proc(root, name: string, generation: u64, allocator: mem.
 		case: return nil, .Io
 		}
 	}
+	if snapshot_load_defaults(&models.snapshot, process_home()) != "" {return nil, .Unavailable}
 	mc.runtime_catalog(&models.snapshot, NOKO_VENDORS, &models.catalog)
 	return models, .Admit
 }
@@ -335,6 +336,8 @@ runtime_models_descriptors :: proc(allocator: mem.Allocator) -> (^Runtime_Models
 	models, err := new(Runtime_Models, allocator)
 	if err != nil {return nil, false}
 	models.scope = .Descriptors_Only
+	// An unusable models file offers no default, so a saved one is unavailable.
+	_ = snapshot_load_defaults(&models.snapshot, process_home())
 	mc.runtime_catalog(&models.snapshot, NOKO_VENDORS, &models.catalog)
 	return models, true
 }
@@ -374,8 +377,8 @@ config_view_catalogs :: proc(models: ^Runtime_Models, arena: mem.Allocator) -> (
 config_view_value :: proc(input: Config_View_Input, arena: mem.Allocator) -> (gql.Value, ca.Outcome) {
 	if input.models == nil {return {}, .Io}
 	record := input.record
-	vendor, model, _, selectable := mc.runtime_select(&input.models.catalog, NOKO_VENDORS, record.vendor, record.model)
-	if !selectable {return {}, .Unavailable}
+	vendor, model, _, selection := mc.runtime_select(&input.models.catalog, NOKO_VENDORS, record.vendor, record.model)
+	if selection == .Missing {return {}, .Unavailable}
 	catalogs, listed := config_view_catalogs(input.models, arena)
 	if !listed {return {}, .Io}
 	port := input.port != 0 ? input.port : ca.DEFAULT_PORT

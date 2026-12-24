@@ -138,8 +138,9 @@ def case_a():
     check(shown.startswith(b"id: codex\ndriver: codex\nbuilt_in: yes\n"), shown)
     unchanged("provider show")
     models = box.ok("model", "list")
-    check(b"claude-sonnet-5-6" in models, models[:300])
-    check(b"claude-sonnet-5-6" in box.ok("model", "show", "claude-sonnet-5-6"), "model show")
+    # No model name is built in: without a models file there is nothing to list.
+    check(models == b"", models[:300])
+    box.exits(1, b"noko: error: model: model_unknown\n", "model", "show", "fake-unknown-model")
     unchanged("model")
     r = box.run("doctor", "--output", "json")
     check(r.returncode == 1 and r.stderr == b"", r)
@@ -309,7 +310,7 @@ def case_h():
         check(r.returncode == 2 and r.stdout == b"", r)
         box.exits(1, MESH_HOME_ERROR, "mesh", "peer", "list", home=home)
         box.exits(1, MESH_HOME_ERROR, *INIT, home=home)
-        check(b"claude-sonnet-5-6" in box.ok("model", "list", home=home), "built-ins")
+        check(box.ok("model", "list", home=home) == b"", "no built-in model")
         check(tree(box.cwd) == {}, "cwd was written", sorted(tree(box.cwd)))
 
 

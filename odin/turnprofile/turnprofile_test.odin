@@ -19,14 +19,14 @@ profile_ids_are_exact :: proc(t: ^testing.T) {
 
 @(test)
 model_grammar :: proc(t: ^testing.T) {
-	testing.expect(t, model_valid(.OpenAi, "gpt-4.1_mini"))
+	testing.expect(t, model_valid(.OpenAi, "fake-4.1_mini"))
 	testing.expect(t, model_valid(.OpenRouter, "vendor/model-1.2"))
-	testing.expect(t, !model_valid(.OpenAi, "vendor/model"))
-	testing.expect(t, !model_valid(.OpenRouter, "/model"))
-	testing.expect(t, !model_valid(.OpenRouter, "vendor/"))
-	testing.expect(t, !model_valid(.OpenRouter, "a//b"))
-	testing.expect(t, !model_valid(.OpenRouter, "a/../b"))
-	testing.expect(t, !model_valid(.OpenRouter, "a/./b"))
+	// A body field: slashes, colons, at signs and brackets pass unchanged.
+	for p in ([]Profile{.Cursor_Api, .OpenAi, .Anthropic, .OpenRouter}) {
+		testing.expectf(t, model_valid(p, "vend/fake@1:free[x]"), "%v", p)
+		testing.expectf(t, !model_valid(p, "-fake"), "%v", p)
+		testing.expectf(t, !model_valid(p, ""), "%v", p)
+	}
 	testing.expect(t, !model_valid(.Gemini, ""))
 	testing.expect(t, !model_valid(.Gemini, "m:1"))
 	testing.expect(t, !model_valid(.Gemini, "m 1"))
@@ -109,14 +109,11 @@ model_rejects_bytes_outside_grammar :: proc(t: ^testing.T) {
 	testing.expect(t, !model_valid(.OpenAi, "m\n"))
 	testing.expect(t, !model_valid(.OpenAi, "m\xc3\xa9"))
 	testing.expect(t, !model_valid(.OpenRouter, "a/b c"))
-	testing.expect(t, !model_valid(.OpenRouter, "a\\b"))
-	testing.expect(t, !model_valid(.Cursor_Api, "a/b"))
-	testing.expect(t, !model_valid(.Gemini, "a/b"))
-	testing.expect(t, !model_valid(.Anthropic, "a/b"))
-	testing.expect(t, model_valid(.OpenRouter, "a/b/c"))
-	testing.expect(t, model_valid(.Cursor_Api, ".hidden"))
-	testing.expect(t, !model_valid(.OpenAi, "."))
-	testing.expect(t, !model_valid(.OpenAi, ".."))
+	// Gemini puts the model in the request path: one safe segment only.
+	for bad in ([]string{"a/b", "/model", "vendor/", "a//b", "a/../b", "a/./b", "a\\b", ".", "..", "m@1", "m[x]"}) {
+		testing.expectf(t, !model_valid(.Gemini, bad), "%q", bad)
+	}
+	testing.expect(t, model_valid(.Gemini, ".hidden"))
 	slashes: [129]u8
 	for i in 0 ..< len(slashes) {
 		slashes[i] = '/'

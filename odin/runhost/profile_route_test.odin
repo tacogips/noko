@@ -43,8 +43,16 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 	for id in protocol_ids {
 		_, ok := profile_model_resolve(id, "")
 		testing.expect(t, !ok, "an explicit profile never invents a model")
-		for sentinel in ([?]string{"pi", "muse", "opencode"}) {
-			_, ok = profile_model_resolve(id, sentinel)
+		// Only a route's own default sentinel is refused.
+		#partial switch id {
+		case .Pi_Rpc:
+			_, ok = profile_model_resolve(id, "pi")
+			testing.expect(t, !ok, "sentinel refused")
+		case .Muse_Acp:
+			_, ok = profile_model_resolve(id, "muse")
+			testing.expect(t, !ok, "sentinel refused")
+		case .OpenCode_Acp:
+			_, ok = profile_model_resolve(id, "opencode")
 			testing.expect(t, !ok, "sentinel refused")
 		}
 		for variant in 0 ..< 2 {
@@ -55,7 +63,7 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 		_, ok = profile_model_resolve(id, "bad model")
 		testing.expect(t, !ok, "space")
 		_, ok = profile_model_resolve(id, "a/b/c")
-		testing.expect(t, !ok, "two slashes")
+		testing.expect(t, ok == (id != .Pi_Rpc), "two slashes are Pi's limit only")
 		long := [fr.MAX_MODEL_BYTES + 1]u8{}
 		for i in 0 ..< len(long) {
 			long[i] = 'a'
@@ -67,10 +75,18 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 	testing.expect(t, !ok, "pi requires exactly one slash")
 	_, ok = profile_model_resolve(.Cursor_Acp, "vendor/model")
 	testing.expect(t, ok, "acp allows one slash")
-	m, ok2 := profile_model_resolve(.Claude, "")
-	testing.expect(t, ok2 && m == "claude-sonnet-5-6", "fixed profile keeps its tuple")
-	_, ok = profile_model_resolve(.Claude, "other")
-	testing.expect(t, !ok, "a fixed profile takes no supplied model")
+	for id in ([?]ms.Profile_ID{.Claude, .Codex, .Agy}) {
+		_, ok = profile_model_resolve(id, "")
+		testing.expect(t, !ok, "no profile invents a model")
+		m, mok := profile_model_resolve(id, "fake-model.1:x-2")
+		testing.expect(t, mok && m == "fake-model.1:x-2", "a supplied model is kept verbatim")
+		_, ok = profile_model_resolve(id, "bad model")
+		testing.expect(t, !ok, "space")
+	}
+	_, ok = profile_model_resolve(.Claude, "vend/fake@1")
+	testing.expect(t, !ok, "the pinned Claude driver refuses a slash")
+	_, ok = profile_model_resolve(.Agy, "vend/fake@1:free[x]")
+	testing.expect(t, ok, "Antigravity takes any visible text")
 }
 
 @(private)
@@ -97,9 +113,9 @@ test_fingerprint_binds_the_actual_model_and_route :: proc(t: ^testing.T) {
 		testing.expect(t, !ok, "a protocol grant without a model has no fingerprint")
 	}
 	fixed := pgrant(.Codex)
-	fixed.model = "gpt-6.3-astra"
+	fixed.model = ""
 	_, ok := profile_fingerprint(fixed)
-	testing.expect(t, !ok, "a fixed profile takes no supplied model")
+	testing.expect(t, !ok, "a fixed profile without a model has no fingerprint")
 }
 
 @(private)
@@ -172,10 +188,11 @@ test_legacy_manifest_encoding_is_byte_stable :: proc(t: ^testing.T) {
 	m, grants := all_manifest(.Codex)
 	buf: [PROFILE_MANIFEST_MAX]u8
 	n := profile_manifest_encode(m, buf[:])
-	// 8 magic, count, default, then three fixed entries and the digest.
-	expect := 8 + 2 + 3 * (3 + 4 + 32) + len("claude-sonnet-5-6") + len("gpt-6.3-astra") + len("gemini-4-neon") + 32
+	// 8 magic, count, default, then three fixed entries and the digest. New
+	// records are version 2; version 1 bytes are covered by literal fixtures.
+	expect := 8 + 2 + 3 * (3 + 4 + 32) + len("fake-claude-1") + len("fake-codex-1") + len("fake/agy@1") + 32
 	testing.expect_value(t, n, expect)
-	testing.expect_value(t, string(buf[:8]), "NOKOPRF1")
+	testing.expect_value(t, string(buf[:8]), "NOKOPRF2")
 	testing.expect_value(t, buf[8], u8(3))
 	testing.expect_value(t, buf[9], u8(ms.Profile_ID.Codex))
 	testing.expect_value(t, buf[10], u8(ms.Profile_ID.Claude))
@@ -231,10 +248,12 @@ test_parse_grant_model_grammar_and_refusals :: proc(t: ^testing.T) {
 	refuse(t, "missing value", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model"})
 	refuse(t, "repeated", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--grant-model", "n", "/f.json"})
 	refuse(t, "detached", pre, []string{"--grant-model", "m", "--profile", "kiro-acp", "/x/k", "/p/k", "/f.json"})
-	refuse(t, "model on a fixed profile", []string{"--store", "/r", "--run-id", "7", "--authorize-launch", "--workdir", "/w", "--default-profile", "claude"}, []string{"--profile", "claude", "/x/c", "/p/c", "--grant-model", "m", "/f.json"})
-	refuse(t, "sentinel", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "opencode", "/f.json"})
+	claude := []string{"--store", "/r", "--run-id", "7", "--authorize-launch", "--workdir", "/w", "--default-profile", "claude"}
+	refuse(t, "new fixed run without a model", claude, []string{"--profile", "claude", "/x/c", "/p/c", "/f.json"})
+	refuse(t, "bad model on a fixed profile", claude, []string{"--profile", "claude", "/x/c", "/p/c", "--grant-model", "vend/fake", "/f.json"})
+	refuse(t, "sentinel", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "opencode-acp", "/x/o", "/p/o", "--grant-model", "opencode", "/f.json"})
 	refuse(t, "pi without slash", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "pi-rpc", "/x/p", "/p/p", "--grant-model", "noslash", "/f.json"})
-	refuse(t, "bad characters", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m;x", "/f.json"})
+	refuse(t, "bad characters", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m x", "/f.json"})
 	refuse(t, "duplicate id with another model", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "kiro-acp", "/x/k2", "/p/k2", "--grant-model", "n", "/f.json"})
 	refuse(t, "legacy model flag", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--model", "m", "/f.json"})
 	refuse(t, "non-member default", []string{"--store", "/r", "--run-id", "7", "--authorize-launch", "--workdir", "/w", "--default-profile", "muse-acp"}, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "/f.json"})

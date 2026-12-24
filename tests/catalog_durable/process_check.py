@@ -223,12 +223,13 @@ GRANT_PRESENT, GRANT_ABSENT = b"\x01", b"\x00"
 GRANT_FIELDS = ("executable", "workdir", "home", "model")
 BASE_MODEL, ALT_MODEL = "opus-5.5", "opus-5.5-medium"
 MODEL_MANIFEST_MAGIC, MODEL_MANIFEST_DOMAIN, MODEL_ROUTE_CLAUDE = b"NOKOMDL1", b"noko-model-manifest-v1", 1
-PROFILE_MANIFEST_MAGIC, PROFILE_MANIFEST_DOMAIN = b"NOKOPRF1", b"noko-profile-manifest-v1"
+PROFILE_MANIFEST_MAGIC, PROFILE_MANIFEST_DOMAIN = b"NOKOPRF2", b"noko-profile-manifest-v1"
 PROFILE_FP_DOMAIN = b"noko-launch-profile-v1"
 PROFILE_LAUNCH_POLICY = b"deny-all/no-tools/fresh-turn/private-child/empty-env"
-# Closed table row of the fixed Claude profile (modelswitch profile_spec): tag, adapter, effort, name, model.
+# Closed table row of the fixed Claude profile (modelswitch profile_spec): tag, adapter, effort, name.
+# The model is the one this harness names with --grant-model.
 PROFILE_CLAUDE_ID, PROFILE_CLAUDE_ADAPTER, PROFILE_CLAUDE_EFFORT = 1, 1, 1
-PROFILE_CLAUDE_NAME, PROFILE_CLAUDE_MODEL = "claude", "claude-sonnet-5-5"
+PROFILE_CLAUDE_NAME, PROFILE_CLAUDE_MODEL = "claude", "fake-profile-model"
 
 
 def le32(n):
@@ -1127,7 +1128,7 @@ def profile_install(job):
     exe.write_text(header + (ROOT / "tests/launch_profiles/fake_provider.py").read_text().replace("__RECORD__", str(rec)))
     exe.chmod(0o755)
     grant = ["--authorize-launch", "--workdir", str(job.wd), "--default-profile", PROFILE_CLAUDE_NAME,
-             "--profile", PROFILE_CLAUDE_NAME, str(exe), str(root)]
+             "--profile", PROFILE_CLAUDE_NAME, str(exe), str(root), "--grant-model", PROFILE_CLAUDE_MODEL]
     return grant, exe, exe.read_bytes(), job.wd, root, rec
 
 

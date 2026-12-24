@@ -3,6 +3,7 @@ package agentpolicy
 import "core:strings"
 import "core:unicode/utf8"
 import agent "../../vendor/miko/agent"
+import pm "../profilemodels"
 import "../turnprofile"
 
 // Route borrows its inputs. Selection alone confers no authority to run.
@@ -69,15 +70,7 @@ within :: proc(x, ceiling: Limits) -> bool {
 }
 @(private)
 valid_model :: proc(s: string) -> bool {
- if len(s) < 1 || len(s) > 128 { return false }
- // The grammar is byte-defined ASCII. Inspect bytes directly so malformed
- // UTF-8 and multibyte characters cannot be interpreted as model syntax.
- for i in 0..<len(s) {
-  c := s[i]
-  alnum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-  if !alnum && (i == 0 || (c != '.' && c != '_' && c != ':' && c != '-')) { return false }
- }
- return true
+ return pm.valid(s, .Restricted)
 }
 @(private)
 valid_path :: proc(s: string) -> bool {

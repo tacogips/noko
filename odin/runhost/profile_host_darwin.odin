@@ -343,7 +343,27 @@ profile_seal :: proc(
 profile_resume_authorizes :: proc(
 	m: ^Profile_Manifest, req: Request, pg: ^[ms.MAX_PROFILES]Profile_Grant, gr: ^[ms.MAX_PROFILES]fr.Grant,
 ) -> bool {
-	if !profile_preflight(req, pg, gr) || req.catalog != m.catalog {
+	// A fixed profile may omit --grant-model on resume: the sealed bytes name
+	// its model and the unchanged fingerprint check decides. A supplied one
+	// must equal the sealed one. A protocol profile still requires it.
+	filled := req
+	for k in 0 ..< filled.profile_count {
+		spec, sok := ms.profile_spec(filled.profiles[k].id)
+		if !sok || spec.explicit_model || len(filled.profiles[k].model) != 0 {
+			continue
+		}
+		for slot in 0 ..< int(m.catalog.count) {
+			if m.catalog.ids[slot] != filled.profiles[k].id {
+				continue
+			}
+			model, mok := profile_manifest_model(m, slot)
+			if !mok {
+				return false
+			}
+			filled.profiles[k].model = model
+		}
+	}
+	if !profile_preflight(filled, pg, gr) || req.catalog != m.catalog {
 		return false
 	}
 	list := pg[:int(m.catalog.count)]
@@ -360,7 +380,7 @@ profile_slot_ok :: proc(m: ^Profile_Manifest, pg: ^[ms.MAX_PROFILES]Profile_Gran
 		return false
 	}
 	sealed, sok := profile_manifest_model(m, slot)
-	if !sok || g.id != m.catalog.ids[slot] || (ms_explicit(g.id) && g.model != sealed) ||
+	if !sok || g.id != m.catalog.ids[slot] || g.model != sealed ||
 	   !route_paths_ok(g.id, g.executable, g.working_dir, g.private_root) || !dir_owned_ok(g.private_root, true) {
 		return false
 	}

@@ -45,11 +45,20 @@ module Route {
     "foreign_route", "grant_other_route"
   )
 
+  // The route's own default sentinel. Cursor and Kiro have none but the empty name.
+  pure def default_of(route: str): str =
+    if (route == "pi-rpc") "pi"
+    else if (route == "opencode-acp") "opencode"
+    else if (route == "muse-acp") "muse"
+    else ""
+
   // The concrete models of the finite domain that satisfy each route's grammar:
-  // Pi needs exactly one slash, an ACP profile at most one; defaults never qualify.
+  // Pi needs provider/model, an ACP profile takes any visible text, and a route's
+  // own default sentinel never qualifies.
   pure def model_ok(route: str, m: str): bool =
     if (route == "pi-rpc") Set("openai/gpt-4o", "anthropic/claude-x").contains(m)
-    else if (PROFILES.contains(route)) Set("openai/gpt-4o", "gpt-4o").contains(m)
+    else if (PROFILES.contains(route))
+      m != default_of(route) and Set("openai/gpt-4o", "gpt-4o", "a/b/c", "a//b", "pi").contains(m)
     else false
 
   pure def good_model(route: str): str = if (route == "pi-rpc") "openai/gpt-4o" else "gpt-4o"
@@ -70,7 +79,7 @@ module Route {
     else if (k == "effort_medium") { ...base(r), effort: "medium" }
     else if (k == "feature") { ...base(r), feature: true }
     else if (k == "prompt") { ...base(r), prompt: false }
-    else if (k == "model_default") { ...base(r), model: "pi", grant_model: "pi" }
+    else if (k == "model_default") { ...base(r), model: default_of(r), grant_model: default_of(r) }
     else if (k == "model_blank") { ...base(r), model: "", grant_model: "" }
     else if (k == "model_bad") { ...base(r), model: "bad model", grant_model: "bad model" }
     else if (k == "model_other_route") {

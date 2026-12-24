@@ -477,11 +477,7 @@ bput_profile_tuple :: proc(b: ^Builder, c: ^Model_Ctx, t: ms.Target) {
 // the typed snapshot. The result borrows `c`.
 @(private)
 profile_view_model :: proc(c: ^Model_Ctx, slot: int) -> (string, bool) {
-	model, ok := profile_manifest_model(&c.pmanifest, slot)
-	if ok && c.historical[slot] {
-		return PROFILE_HISTORICAL_CLAUDE_MODEL, true
-	}
-	return model, ok
+	return profile_manifest_model(&c.pmanifest, slot)
 }
 
 // Public spellings shared by the CLI renderer and the typed snapshot.

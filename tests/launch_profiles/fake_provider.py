@@ -189,7 +189,12 @@ def agy():
     version = 2 if init.get("params", {}).get("protocolVersion") == 2 else 1
     emit({"jsonrpc": "2.0", "id": init["id"], "result": {"protocolVersion": version, "agentCapabilities": {}}})
     new = next_json()
-    wanted = "gemini-4-neon"
+    # The one model this fake offers besides another; RECORD/offer-agy names it.
+    offer = os.path.join(RECORD, "offer-agy")
+    wanted = "fake-agy-model"
+    if os.path.exists(offer):
+        with open(offer) as source:
+            wanted = source.read()
     emit({"jsonrpc": "2.0", "id": new["id"], "result": {"sessionId": "s1", "models": {
         "currentModelId": "other-model", "availableModels": [{"modelId": "other-model"}, {"modelId": wanted}]}}})
     select = next_json()

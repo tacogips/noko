@@ -4,7 +4,8 @@ package runhost
 // `noko workflow resume`:
 //
 //   --authorize-launch --workdir WD --default-profile ID
-//   --profile ID EXECUTABLE PRIVATE_ROOT   (one to three, distinct IDs)
+//   --profile ID EXECUTABLE PRIVATE_ROOT [--grant-model MODEL]
+//                                          (one to three, distinct IDs)
 //
 // Run additionally accepts the existing --max-steps N and --deadline-ms N
 // before the one trailing FILE. Resume repeats the whole grant and takes no
@@ -20,7 +21,7 @@ Profile_Arg :: struct {
 	id:           ms.Profile_ID,
 	executable:   string, // borrows argv
 	private_root: string, // borrows argv
-	model:        string, // borrows argv; --grant-model of a protocol profile, else empty
+	model:        string, // borrows argv; --grant-model, empty when a resume omits it
 }
 
 @(private)
@@ -119,10 +120,16 @@ parse_profile_grants :: proc(req: Request, rest: []string) -> (Request, Parse_Ki
 			arg := Profile_Arg{id = id, executable = rest[i + 2], private_root = rest[i + 3]}
 			used := 4
 			spec, _ := ms.profile_spec(id)
-			if spec.explicit_model {
-				// The grant supplies the sole concrete model, immediately
-				// after the triple. A model name never selects a profile.
-				if i + 5 >= len(rest) || rest[i + 4] != "--grant-model" || !no_nul(rest[i + 5]) {
+			// The grant supplies the sole concrete model, immediately after
+			// the triple. A model name never selects a profile. A fixed
+			// profile may omit it except on a new run, because a resume reads
+			// the sealed model.
+			granted := i + 4 < len(rest) && rest[i + 4] == "--grant-model"
+			if !granted && (spec.explicit_model || out.op == .Run) {
+				return {}, .Usage
+			}
+			if granted {
+				if i + 5 >= len(rest) || !no_nul(rest[i + 5]) {
 					return {}, .Usage
 				}
 				if _, mok := profile_model_resolve(id, rest[i + 5]); !mok {

@@ -7,7 +7,13 @@ import "core:testing"
 
 @(private)
 pgrant :: proc(id: ms.Profile_ID) -> Profile_Grant {
-	return Profile_Grant{id = id, executable = "/bin/x", exe_digest = {0 = 1, 1 = 2, 2 = 3}, working_dir = "/w", private_root = "/w/p"}
+	g := Profile_Grant{id = id, executable = "/bin/x", exe_digest = {0 = 1, 1 = 2, 2 = 3}, working_dir = "/w", private_root = "/w/p"}
+	#partial switch id {
+	case .Claude: g.model = "fake-claude-1"
+	case .Codex: g.model = "fake-codex-1"
+	case .Agy: g.model = "fake/agy@1"
+	}
+	return g
 }
 
 @(private)
@@ -15,11 +21,13 @@ all_manifest :: proc(default: ms.Profile_ID) -> (Profile_Manifest, [3]Profile_Gr
 	c, _ := ms.catalog_make({.Claude, .Codex, .Agy}, default)
 	grants: [3]Profile_Grant
 	fps: [3][32]u8
+	models: [3]string
 	for i in 0 ..< 3 {
 		grants[i] = pgrant(c.ids[i])
 		fps[i], _ = profile_fingerprint(grants[i])
+		models[i] = grants[i].model
 	}
-	m, _ := profile_manifest_make(c, fps[:])
+	m, _ := profile_manifest_make_models(c, fps[:], models[:])
 	return m, grants
 }
 
@@ -90,15 +98,15 @@ test_profile_manifest_roundtrip_and_tamper :: proc(t: ^testing.T) {
 test_profile_manifest_rejects_noncanonical_catalogs :: proc(t: ^testing.T) {
 	c1, _ := ms.catalog_make({.Agy}, .Agy)
 	fp, _ := profile_fingerprint(pgrant(.Agy))
-	m1, ok := profile_manifest_make(c1, [][32]u8{fp})
+	m1, ok := profile_manifest_make_models(c1, [][32]u8{fp}, []string{"fake/agy@1"})
 	testing.expect(t, ok, "single entry")
 	buf: [PROFILE_MANIFEST_MAX]u8
 	n := profile_manifest_encode(m1, buf[:])
 	_, dok := profile_manifest_decode(buf[:n])
 	testing.expect(t, dok, "one entry decodes")
-	_, ok = profile_manifest_make(c1, [][32]u8{fp, fp})
+	_, ok = profile_manifest_make_models(c1, [][32]u8{fp, fp}, []string{"fake/agy@1"})
 	testing.expect(t, !ok, "fingerprint count must match the catalog")
-	_, ok = profile_manifest_make({}, {})
+	_, ok = profile_manifest_make_models({}, {}, {})
 	testing.expect(t, !ok, "empty catalog")
 }
 
@@ -160,7 +168,7 @@ test_profile_parse_grammar :: proc(t: ^testing.T) {
 	base := []string{"--store", "/s", "--run-id", "7"}
 	grant := []string{
 		"--authorize-launch", "--workdir", "/w", "--default-profile", "claude",
-		"--profile", "claude", "/bin/c", "/w/h", "--profile", "codex", "/bin/x", "/w/x",
+		"--profile", "claude", "/bin/c", "/w/h", "--grant-model", "m", "--profile", "codex", "/bin/x", "/w/x", "--grant-model", "m",
 	}
 	join :: proc(parts: ..[]string) -> []string {
 		out := make([dynamic]string, context.temp_allocator)
@@ -178,21 +186,30 @@ test_profile_parse_grammar :: proc(t: ^testing.T) {
 	testing.expect_value(t, req.catalog.default, ms.Profile_ID.Claude)
 	_, kind = parse("resume", join(base, grant))
 	testing.expect_value(t, kind, Parse_Kind.Ok)
+	// A resume may omit the model of a fixed profile, a new run may not.
+	bare := []string{
+		"--authorize-launch", "--workdir", "/w", "--default-profile", "claude",
+		"--profile", "claude", "/bin/c", "/w/h", "--profile", "codex", "/bin/x", "/w/x",
+	}
+	again, rk := parse("resume", join(base, bare))
+	testing.expect(t, rk == .Ok && again.profiles[0].model == "" && again.profiles[1].model == "")
+	_, rk = parse("run", join(base, bare, []string{"/f.json"}))
+	testing.expect_value(t, rk, Parse_Kind.Usage)
 	bad := [?][]string {
 		join(base, grant), // run without FILE
 		join(base, grant, []string{"/f.json", "/g.json"}),
-		join(base, []string{"--authorize-launch", "--workdir", "/w", "--profile", "claude", "/b", "/h", "/f"}), // no default
-		join(base, []string{"--authorize-launch", "--workdir", "/w", "--default-profile", "codex", "--profile", "claude", "/b", "/h", "/f"}), // default not a member
-		join(base, grant, []string{"--profile", "codex", "/b", "/h", "/f"}), // duplicate ID
+		join(base, []string{"--authorize-launch", "--workdir", "/w", "--profile", "claude", "/b", "/h", "--grant-model", "m", "/f"}), // no default
+		join(base, []string{"--authorize-launch", "--workdir", "/w", "--default-profile", "codex", "--profile", "claude", "/b", "/h", "--grant-model", "m", "/f"}), // default not a member
+		join(base, grant, []string{"--profile", "codex", "/b", "/h", "--grant-model", "m", "/f"}), // duplicate ID
 		join(base, grant, []string{"--claude", "/b", "/f"}), // mixed legacy
 		join(base, grant, []string{"--allow-model", "m", "/f"}),
-		join(base, grant, []string{"--profile", "gpt", "/b", "/h", "/f"}), // unknown ID
+		join(base, grant, []string{"--profile", "gpt", "/b", "/h", "--grant-model", "m", "/f"}), // unknown ID
 		join(base, grant, []string{"--default-profile", "codex", "/f"}), // repeated default
 		join(base, grant, []string{"--workdir", "/v", "/f"}),
-		join(base, []string{"--workdir", "/w", "--default-profile", "claude", "--profile", "claude", "/b", "/h", "/f"}), // no authorize
+		join(base, []string{"--workdir", "/w", "--default-profile", "claude", "--profile", "claude", "/b", "/h", "--grant-model", "m", "/f"}), // no authorize
 		join(base, []string{"--authorize-launch", "--workdir", "/w", "--default-profile", "claude", "--profile", "claude", "/b", "/f"}), // missing root
-		join(base, []string{"--authorize-launch", "--workdir", "w", "--default-profile", "claude", "--profile", "claude", "/b", "/h", "/f"}), // relative
-		join(base, []string{"--authorize-launch", "--workdir", "/w/../x", "--default-profile", "claude", "--profile", "claude", "/b", "/h", "/f"}),
+		join(base, []string{"--authorize-launch", "--workdir", "w", "--default-profile", "claude", "--profile", "claude", "/b", "/h", "--grant-model", "m", "/f"}), // relative
+		join(base, []string{"--authorize-launch", "--workdir", "/w/../x", "--default-profile", "claude", "--profile", "claude", "/b", "/h", "--grant-model", "m", "/f"}),
 	}
 	for args, i in bad {
 		_, k := parse("run", args)
@@ -238,8 +255,8 @@ test_profile_model_set_parse :: proc(t: ^testing.T) {
 // A sealed one-entry manifest written from literal bytes, independent of the
 // production encoder.
 @(private)
-literal_manifest :: proc(id, adapter, effort: u8, model: string, fp: [32]u8, out: []u8) -> int {
-	n := copy(out, "NOKOPRF1")
+literal_manifest :: proc(id, adapter, effort: u8, model: string, fp: [32]u8, out: []u8, magic := "NOKOPRF1") -> int {
+	n := copy(out, magic)
 	out[n] = 1
 	out[n + 1] = id
 	out[n + 2] = id
@@ -268,7 +285,7 @@ test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
 	testing.expect(t, iok && old.historical[0], "the earlier model stays readable")
 	testing.expect(t, old.manifest.fps[0] == fp, "sealed bytes are kept")
 
-	n = literal_manifest(1, 1, 1, "claude-sonnet-5-6", fp, buf[:])
+	n = literal_manifest(1, 1, 1, "fake-claude-1", fp, buf[:])
 	m, dok := profile_manifest_decode(buf[:n])
 	testing.expect(t, dok, "the current model decodes")
 	now, nok := profile_manifest_inspect(buf[:n])
@@ -277,25 +294,45 @@ test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
 	en := profile_manifest_encode(m, encoded[:])
 	testing.expect(t, string(encoded[:en]) == string(buf[:n]), "exact current encoding")
 
-	// Only that exact tuple is extra.
-	Bad :: struct {
+	// Only that exact version 1 Claude slot is historical. Any other recorded
+	// model, and any recorded model of another slot, stays launchable.
+	Row :: struct {
 		id, adapter, effort: u8,
 		model:               string,
 	}
-	bad := [?]Bad {
+	kept := [?]Row {
 		{1, 1, 1, "claude-sonnet-5-4"},
 		{1, 1, 1, "claude-sonnet-5-5-medium"},
 		{1, 1, 1, "claude-sonnet-5-"},
-		{1, 1, 0, "claude-sonnet-5-5"},
-		{1, 2, 1, "claude-sonnet-5-5"},
 		{2, 2, 1, "claude-sonnet-5-5"},
 		{3, 3, 0, "claude-sonnet-5-5"},
 	}
-	for b in bad {
-		n = literal_manifest(b.id, b.adapter, b.effort, b.model, fp, buf[:])
+	for r in kept {
+		n = literal_manifest(r.id, r.adapter, r.effort, r.model, fp, buf[:])
+		got, strict := profile_manifest_decode(buf[:n])
+		old_view, inspected := profile_manifest_inspect(buf[:n])
+		testing.expectf(t, strict && inspected && !old_view.historical[0], "kept %v", r)
+		model, mok := profile_manifest_model(&got, 0)
+		testing.expectf(t, mok && model == r.model, "recorded model %v", r)
+	}
+	// Version 2 has no historical slot.
+	n = literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:], "NOKOPRF2")
+	v2, v2ok := profile_manifest_decode(buf[:n])
+	testing.expect(t, v2ok && v2.version == 2, "version 2 launches the recorded model")
+	v2n := profile_manifest_encode(v2, encoded[:])
+	testing.expect(t, string(encoded[:v2n]) == string(buf[:n]), "exact version 2 encoding")
+	bad := [?]Row {
+		{1, 1, 1, "bad model"},
+		{1, 1, 1, ""},
+		{2, 2, 1, "a/b"},
+		{1, 1, 0, "claude-sonnet-5-5"},
+		{1, 2, 1, "claude-sonnet-5-5"},
+	}
+	for r in bad {
+		n = literal_manifest(r.id, r.adapter, r.effort, r.model, fp, buf[:])
 		_, strict := profile_manifest_decode(buf[:n])
 		_, inspected := profile_manifest_inspect(buf[:n])
-		testing.expectf(t, !strict && !inspected, "refused tuple %v", b)
+		testing.expectf(t, !strict && !inspected, "refused tuple %v", r)
 	}
 	n = literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, buf[:])
 	_, cut := profile_manifest_inspect(buf[:n - 1])
@@ -332,7 +369,7 @@ literal_claude_fingerprint :: proc(model: string) -> (fp: [32]u8) {
 
 @(test)
 test_fingerprint_binds_the_claude_model :: proc(t: ^testing.T) {
-	current := literal_claude_fingerprint("claude-sonnet-5-6")
+	current := literal_claude_fingerprint("fake-claude-1")
 	earlier := literal_claude_fingerprint("claude-sonnet-5-5")
 	got, ok := profile_fingerprint(pgrant(.Claude))
 	testing.expect(t, ok && got == current, "current fingerprint")
@@ -341,10 +378,10 @@ test_fingerprint_binds_the_claude_model :: proc(t: ^testing.T) {
 	// Well-formed current bytes with the earlier fingerprint grant nothing.
 	buf: [PROFILE_MANIFEST_MAX]u8
 	grants := []Profile_Grant{pgrant(.Claude)}
-	n := literal_manifest(1, 1, 1, "claude-sonnet-5-6", earlier, buf[:])
+	n := literal_manifest(1, 1, 1, "fake-claude-1", earlier, buf[:])
 	stale, sok := profile_manifest_decode(buf[:n])
 	testing.expect(t, sok && !profile_manifest_authorizes(&stale, .Claude, grants), "stale fingerprint")
-	n = literal_manifest(1, 1, 1, "claude-sonnet-5-6", current, buf[:])
+	n = literal_manifest(1, 1, 1, "fake-claude-1", current, buf[:])
 	fresh, fok := profile_manifest_decode(buf[:n])
 	testing.expect(t, fok && profile_manifest_authorizes(&fresh, .Claude, grants), "current grant")
 }
@@ -370,7 +407,7 @@ test_historical_inspection_keeps_canonical_order :: proc(t: ^testing.T) {
 	fp: [32]u8 = {0 = 4}
 	a, b, buf: [PROFILE_MANIFEST_MAX]u8
 	an := literal_manifest(1, 1, 1, "claude-sonnet-5-5", fp, a[:])
-	bn := literal_manifest(2, 2, 1, "gpt-6.3-astra", fp, b[:])
+	bn := literal_manifest(2, 2, 1, "fake-codex-1", fp, b[:])
 
 	n := literal_pair(a[:an], b[:bn], buf[:])
 	_, strict := profile_manifest_decode(buf[:n])

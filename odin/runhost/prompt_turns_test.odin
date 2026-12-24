@@ -17,7 +17,7 @@ import "core:testing"
 @(private = "file")
 PT_GRANT := [?]string{
 	"--authorize-launch", "--claude", "/synthetic/agent", "--workdir", "/synthetic/work",
-	"--home", "/synthetic/work/home",
+	"--home", "/synthetic/work/home", "--model", "fake-claude-1",
 }
 
 @(private = "file")
@@ -178,7 +178,7 @@ prompt_turns_typed_request_is_closed :: proc(t: ^testing.T) {
 	r.profile_mode = true
 	refuse(t, r)
 	r = run
-	r.allow_model = "claude-sonnet-5-6"
+	r.allow_model = "fake-claude-2"
 	refuse(t, r)
 	r = run
 	r.progress = {}
@@ -239,11 +239,13 @@ prompt_turns_typed_request_is_closed :: proc(t: ^testing.T) {
 prompt_turns_paths_and_model_are_bounded :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	base := fr.Grant{executable = "/synthetic/agent", working_dir = "/synthetic/work", home = "/synthetic/work/home"}
-	// An omitted model is the pinned profile model, an explicit one is kept.
-	testing.expect_value(t, prompt_resolved_grant(base).model, "claude-sonnet-5-6")
+	// Nothing invents a model: an omitted one is refused, an explicit one is kept.
+	testing.expect_value(t, prompt_resolved_grant(base).model, "")
+	testing.expect(t, !prompt_grant_ok(base))
+	base.model = "fake-claude-1"
 	explicit := base
-	explicit.model = "claude-opus-5-6"
-	testing.expect_value(t, prompt_resolved_grant(explicit).model, "claude-opus-5-6")
+	explicit.model = "fake-opus-2"
+	testing.expect_value(t, prompt_resolved_grant(explicit).model, "fake-opus-2")
 	testing.expect(t, prompt_grant_ok(base) && prompt_grant_ok(explicit))
 
 	longest := strings.concatenate({"/", strings.repeat("a", 1022)})
@@ -388,13 +390,13 @@ prompt_turns_only_clean_refusal_classifies :: proc(t: ^testing.T) {
 
 @(test)
 prompt_turns_issue_is_consumed_once :: proc(t: ^testing.T) {
-	grant := prompt_resolved_grant({executable = "/synthetic/agent", working_dir = "/synthetic/work", home = "/synthetic/work/home"})
+	grant := prompt_resolved_grant({executable = "/synthetic/agent", working_dir = "/synthetic/work", home = "/synthetic/work/home", model = "fake-claude-1"})
 	key := rs.Key{identity = {run_id = 7}, ticket = {run_id = 7, step = 1}, attempt = 1}
 	attempt := prompt_attempt_of(key, 1, 1)
 	route, ok := prompt_route(grant, attempt, "do it", 3, 300000, true)
 	testing.expect(t, ok)
 	testing.expect_value(t, route.limits.deadline_ms, 300000)
-	testing.expect_value(t, route.request.model, "claude-sonnet-5-6")
+	testing.expect_value(t, route.request.model, "fake-claude-1")
 
 	_, unconsented := prompt_route(grant, attempt, "do it", 3, 300000, false)
 	testing.expect(t, !unconsented)

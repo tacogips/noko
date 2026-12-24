@@ -46,7 +46,7 @@ def status_args(c, rid):
 
 
 def resume_args(c, rid, grant=True):
-    return ["workflow", "resume", *c.base(rid), *(c.grant() if grant else [])]
+    return ["workflow", "resume", *c.base(rid), *(c.grant(models={}) if grant else [])]
 
 
 def cancel_args(c, rid):

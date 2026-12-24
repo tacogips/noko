@@ -4,7 +4,7 @@ import "core:testing"
 
 // The checked choices handed to the patch decision by these tests.
 @(private = "file")
-TEST_CHOICES := [2]Choice{{DEFAULT_VENDOR, DEFAULT_MODEL}, {VENDOR_OPENAI, "gpt-6.3-astra"}}
+TEST_CHOICES := [2]Choice{{DEFAULT_VENDOR, "fake-claude-default", true}, {VENDOR_OPENAI, "fake-openai", false}}
 
 // The boundary vectors of proofs/Configadmin.lean against the production gate.
 @(test)
@@ -62,7 +62,12 @@ patches_validate_and_preserve :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply(&rec, &blank, &g, "/d", TEST_CHOICES[:]), Outcome.Invalid)
 	mismatch := Request{kind = .Assistant, vendor = "openai"}
 	testing.expect_value(t, apply(&rec, &mismatch, &g, "/d", TEST_CHOICES[:]), Outcome.Invalid)
-	pair := Request{kind = .Assistant, vendor = "openai", model = "gpt-6.3-astra"}
+	// The unsaved pair is the default choice, or the default vendor without one.
+	vendor, model := effective_model(&rec, TEST_CHOICES[:])
+	testing.expect(t, vendor == DEFAULT_VENDOR && model == "fake-claude-default")
+	vendor, model = effective_model(&rec, TEST_CHOICES[1:])
+	testing.expect(t, vendor == DEFAULT_VENDOR && model == "")
+	pair := Request{kind = .Assistant, vendor = "openai", model = "fake-openai"}
 	testing.expect_value(t, apply(&rec, &pair, &g, "/d", TEST_CHOICES[:]), Outcome.Admit)
 
 	for port in ([]i64{0, -1, 65536, 4294967297}) {
@@ -75,7 +80,7 @@ patches_validate_and_preserve :: proc(t: ^testing.T) {
 	testing.expect_value(t, apply(&rec, &off, &g, "/d", TEST_CHOICES[:]), Outcome.Admit)
 	testing.expect_value(t, rec.port, u16(65535))
 	testing.expect_value(t, rec.enabled, Tri.False)
-	testing.expect_value(t, rec.model, "gpt-6.3-astra")
+	testing.expect_value(t, rec.model, "fake-openai")
 
 	for path in ([]string{"/z", "/a", "/z"}) {
 		req := Request{kind = .Add_Directory, path = path}

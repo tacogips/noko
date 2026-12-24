@@ -122,12 +122,14 @@ merge :: proc(candidates: []Candidate, allocator := context.allocator) -> (out: 
 }
 
 // Every declaration of one checked snapshot, through the same view and model
-// projection the GraphQL catalog uses. Current profile defaults are the
-// Default layer and registrations are the Custom layer. No durable manifest or
-// reported payload exists, so neither layer is produced here. Strings borrow
-// the snapshot. The caller owns the slice.
-snapshot_candidates :: proc(snap: ^pv.Snapshot, allocator := context.allocator) -> (out: []Candidate, r: Reason) {
-	total := 0
+// projection the GraphQL catalog uses. Configured defaults are the Default
+// layer and registrations are the Custom layer. reported rows are the host's
+// fetched lists and form the Reported layer. No durable manifest exists, so
+// that layer is not produced here. Strings borrow the snapshot and reported.
+// The caller owns the slice.
+snapshot_candidates :: proc(snap: ^pv.Snapshot, allocator := context.allocator, reported: []Candidate = nil) -> (out: []Candidate, r: Reason) {
+	if len(reported) > MAX_REPORTED {return nil, .Too_Many}
+	total := len(reported)
 	models: [pv.MAX_VIEW_MODELS]pv.Model_View
 	for i in 0 ..< pv.view_count(snap) {
 		n := pv.instance_models(pv.view_at(snap, i), &models)
@@ -161,6 +163,11 @@ snapshot_candidates :: proc(snap: ^pv.Snapshot, allocator := context.allocator) 
 				at += 1
 			}
 		}
+	}
+	for row in reported {
+		rows[at] = row
+		rows[at].layer = .Reported
+		at += 1
 	}
 	return rows, .None
 }
@@ -214,15 +221,15 @@ show_index :: proc "contextless" (entries: []Entry, id: string) -> int {
 
 // The complete list decision. storage is the merged slice the caller deletes.
 // rows is the selected part of it. Both borrow the snapshot.
-catalog :: proc(snap: ^pv.Snapshot, f: Filter, allocator := context.allocator) -> (storage, rows: []Entry, r: Reason) {
+catalog :: proc(snap: ^pv.Snapshot, f: Filter, allocator := context.allocator, reported: []Candidate = nil) -> (storage, rows: []Entry, r: Reason) {
 	driver, fr := filter_driver(snap, f)
 	if fr != .None {return nil, nil, fr}
-	candidates, cr := snapshot_candidates(snap, allocator)
+	candidates, cr := snapshot_candidates(snap, allocator, reported)
 	if cr != .None {return nil, nil, cr}
 	defer delete(candidates, allocator)
 	merged, mr := merge(candidates, allocator)
 	if mr != .None {return nil, nil, mr}
 	// Entries copy their fields, so the candidate slice can be released. Their
-	// strings borrow the snapshot and the static profile table.
+	// strings borrow the snapshot and reported.
 	return merged, restrict(merged, driver), .None
 }

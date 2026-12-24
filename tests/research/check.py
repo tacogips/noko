@@ -89,6 +89,12 @@ class Env:
         self.agent.write_text(f"#!{sys.executable}\n" + fixture)
         self.agent.chmod(0o700)
         self.answer(EVIDENCE)
+        # The model is the user's configured default for claude-code.
+        config = self.root / "home" / ".noko" / "nokoapp"
+        config.mkdir(mode=0o700, parents=True)
+        os.chmod(self.root / "home" / ".noko", 0o700)
+        (config / "models.conf").write_text("format=noko-models-1\nrevision=1\nroute=claude-code\nuser=fake-claude-default\n")
+        os.chmod(config / "models.conf", 0o600)
         if seed:
             self.seed("setup")
 
@@ -212,7 +218,7 @@ def conversation():
     require(first.stdout == EVIDENCE + "\n" and first.stderr.startswith("Thread: "), f"text streams {first}")
     ref = first.stderr.split()[1]
     launch = env.launches()[-1]
-    require("claude-sonnet-5-6" in launch["argv"], f"model missing {launch['argv']}")
+    require("fake-claude-default" in launch["argv"], f"model missing {launch['argv']}")
     require(launch["env"]["HOME"] == launch["env"]["TMPDIR"] == str(env.root / "agenthome"), "agent home")
     require(launch["env"]["PATH"] == "/usr/bin:/bin", "agent path")
     require(not any(k.startswith("NOKO_") for k in launch["env"]), "host binding leaked to the agent")

@@ -1,7 +1,6 @@
 package providers
 
 import "core:testing"
-import ms "../modelswitch"
 
 @(private = "file")
 all_ops :: Grant{.List, .Show, .Add, .Update, .Refresh, .Remove}
@@ -52,17 +51,39 @@ expect_ids :: proc(t: ^testing.T, got: [dynamic]string, want: []string, loc := #
 	for w, i in want {testing.expect_value(t, got[i], w, loc = loc)}
 }
 
+@(private = "file")
+configured :: proc() -> ^Snapshot {
+	s := new(Snapshot)
+	s.defaults[.Claude_Code], _ = text_make("fake-claude-default")
+	s.defaults[.Codex], _ = text_make("fake-codex-default")
+	s.defaults[.Antigravity], _ = text_make("fake-agy-default")
+	return s
+}
+
 @(test)
-builtin_values_follow_the_profile_authority :: proc(t: ^testing.T) {
-	model, effort := driver_default(.Claude_Code)
-	testing.expect_value(t, model, ms.CLAUDE_PROFILE_MODEL)
+builtin_values_follow_the_supplied_defaults :: proc(t: ^testing.T) {
+	s := configured()
+	defer free(s)
+	model, effort := driver_default(s, .Claude_Code)
+	testing.expect_value(t, model, "fake-claude-default")
 	testing.expect_value(t, effort, "medium")
-	codex, _ := ms.profile_spec(.Codex)
-	model, _ = driver_default(.Codex)
-	testing.expect_value(t, model, codex.model)
+	model, effort = driver_default(s, .Codex)
+	testing.expect_value(t, model, "fake-codex-default")
+	testing.expect_value(t, effort, "medium")
+	model, effort = driver_default(s, .Antigravity)
+	testing.expect_value(t, model, "fake-agy-default")
+	testing.expect_value(t, effort, "")
+	// Explicit-model and metadata-only drivers take no default, supplied or not.
 	for d in ([]Driver{.Cursor_Acp, .Kiro_Acp, .Muse_Acp, .OpenCode_Acp, .Pi_Rpc, .OpenAI, .Anthropic, .Gemini, .OpenRouter, .TypeSafe}) {
-		model, _ = driver_default(d)
-		testing.expect_value(t, model, "")
+		s.defaults[d], _ = text_make("fake-ignored")
+		model, effort = driver_default(s, d)
+		testing.expect(t, model == "" && effort == "")
+	}
+	bare := new(Snapshot)
+	defer free(bare)
+	for d in Driver {
+		model, effort = driver_default(bare, d)
+		testing.expect(t, model == "" && effort == "")
 	}
 	for id in ([]string{"claude-code", "codex", "cursor-acp", "kiro-acp", "muse-acp", "opencode-acp", "pi-rpc", "antigravity", "openai", "anthropic", "gemini", "openrouter", "typesafe"}) {
 		testing.expect(t, reserved_id(id), id)
@@ -88,9 +109,9 @@ ordered_union_keeps_first_positions_and_both_tags :: proc(t: ^testing.T) {
 
 @(test)
 declarations_dedupe_update_and_stay_per_instance :: proc(t: ^testing.T) {
-	s := new(Snapshot)
+	s := configured()
 	defer free(s)
-	codex_model, _ := driver_default(.Codex)
+	codex_model, _ := driver_default(s, .Codex)
 	apply(t, s, command(.Add, 0, "fixture", .Codex, {"model-one", "model-one"}))
 	apply(t, s, command(.Add, 1, "remaining", .Codex, {"z", "a", "z", codex_model}))
 	apply(t, s, command(.Update, 2, "fixture", models = {"model-one", "model-two", "model-two"}))

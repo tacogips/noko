@@ -191,6 +191,14 @@ authorize :: proc(fx, drift: i64) -> (out: Observed, ok: bool) {
 	if !dok {
 		return {}, true
 	}
+	// As a resume without --grant-model: each slot launches its sealed model.
+	for i in 0 ..< int(m.catalog.count) {
+		for &g in grants {
+			if g.id == m.catalog.ids[i] {
+				g.model, _ = runhost.profile_manifest_model(&m, i)
+			}
+		}
+	}
 	commitment := runhost.profile_manifest_commitment(data)
 	binding, berr := os.read_entire_file(fmt.tprintf("%s/store/h-%016x/binding", dir, u64(100 + fx)), context.temp_allocator)
 	if berr != nil || len(binding) != 232 {

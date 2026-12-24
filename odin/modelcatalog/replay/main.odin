@@ -196,19 +196,18 @@ driver_code :: proc(d: pv.Driver) -> i64 {
 	return 0
 }
 
-// Defaults come from the production profile table, never from this file.
+// The defaults the replay host supplies, as cmd/noko does from its config. The
+// spellings keep the byte order of the model's codes.
+CLAUDE_DEFAULT :: "b-fake-claude-default"
+AGY_DEFAULT :: "c-fake-agy-default"
+CODEX_DEFAULT :: "d-fake-codex-default"
+
 model_name :: proc(code: i64) -> string {
 	switch code {
 	case 1: return "a"
-	case 2:
-		model, _ := pv.driver_default(.Claude_Code)
-		return model
-	case 3:
-		model, _ := pv.driver_default(.Antigravity)
-		return model
-	case 5:
-		model, _ := pv.driver_default(.Codex)
-		return model
+	case 2: return CLAUDE_DEFAULT
+	case 3: return AGY_DEFAULT
+	case 5: return CODEX_DEFAULT
 	case 7: return "absent-model"
 	case 9: return "z"
 	}
@@ -272,6 +271,11 @@ apply_init :: proc(s: ^State, action: Action) -> bool {
 		if !(names[i - 1] < names[i]) {return false}
 	}
 	heads = {}
+	for &head in heads {
+		head.defaults[.Claude_Code], _ = pv.text_make(CLAUDE_DEFAULT)
+		head.defaults[.Antigravity], _ = pv.text_make(AGY_DEFAULT)
+		head.defaults[.Codex], _ = pv.text_make(CODEX_DEFAULT)
+	}
 	s^ = State{initialized = true, reason = "ok"}
 	return true
 }

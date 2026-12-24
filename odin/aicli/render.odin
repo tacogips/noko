@@ -38,7 +38,7 @@ options:
   --effort LEVEL      Codex: none, low, medium, high, xhigh or max (default medium)
   --workdir DIR       absolute working directory of the child
   --home DIR          Claude login home; for Codex an empty private directory below workdir
-  --model NAME        model name; required for Codex, optional for Claude
+  --model NAME        model name; optional for Claude and Codex
   --deadline-ms N     total budget in milliseconds, 1 to 86399000, default 300000
   --usage             report usage on standard error after verified completion
   --prompt-stdin      read the prompt from standard input (at most 1048576 bytes)

@@ -513,7 +513,9 @@ promote :: proc(b: ^Binding, ref: rs.Thread_Ref, title: string) -> int {
 
 // tail is argv after "research". Usage is decided before the host binding is
 // read, any store is opened or anything is dispatched.
-process_main :: proc(tail: []string) -> int {
+// resolve supplies the configured claude-code model for ask. A nonzero exit
+// means it has already reported why there is none.
+process_main :: proc(tail: []string, resolve: proc() -> (model: string, exit: int)) -> int {
 	posix.signal(.SIGPIPE, on_pipe)
 	cmd, diag := parse(tail, context.temp_allocator)
 	if diag != "" {return fail(diag, 2)}
@@ -533,6 +535,9 @@ process_main :: proc(tail: []string) -> int {
 	case .Show:
 		return show(&binding, thread_ref, cmd.output.? or_else "text")
 	case .Ask:
+		model, refused := resolve()
+		if refused != 0 {return refused}
+		binding.model = model
 		posix.signal(.SIGINT, on_signal)
 		posix.signal(.SIGTERM, on_signal)
 		return ask(&binding, cmd, ref)

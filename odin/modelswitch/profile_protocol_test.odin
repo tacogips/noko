@@ -19,13 +19,13 @@ test_protocol_profiles_extend_the_closed_table_without_renumbering :: proc(t: ^t
 		spec, sok := profile_spec(id)
 		testing.expect(
 			t,
-			sok && spec.id == name && spec.model == "" && spec.explicit_model && spec.effort == .Unset,
+			sok && spec.id == name && spec.explicit_model && spec.effort == .Unset,
 			"explicit tuple",
 		)
 	}
 	for id in ([?]Profile_ID{.Claude, .Codex, .Agy}) {
 		spec, _ := profile_spec(id)
-		testing.expect(t, !spec.explicit_model && spec.model != "", "legacy tuples stay fixed")
+		testing.expect(t, !spec.explicit_model, "legacy tuples stay fixed")
 	}
 	_, ok := profile_parse("PI-RPC")
 	testing.expect(t, !ok, "case sensitive")

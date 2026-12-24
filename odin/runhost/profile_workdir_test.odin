@@ -73,7 +73,7 @@ test_codex_workdir_mode_drift_refused_at_use_and_resume :: proc(t: ^testing.T) {
 	catalog, cok := ms.catalog_make({.Codex}, .Codex)
 	testing.expect(t, cok, "catalog")
 	req := Request{profile_mode = true, workdir = wd, profile_count = 1, catalog = catalog}
-	req.profiles[0] = Profile_Arg{id = .Codex, executable = exe, private_root = root}
+	req.profiles[0] = Profile_Arg{id = .Codex, executable = exe, private_root = root, model = "fake-codex-1"}
 
 	pg: [ms.MAX_PROFILES]Profile_Grant
 	gr: [ms.MAX_PROFILES]fr.Grant

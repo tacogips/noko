@@ -49,13 +49,25 @@ keys :: proc(rows: []Entry) -> string {
 
 @(private = "file")
 default_of :: proc(d: pv.Driver) -> string {
-	model, _ := pv.driver_default(d)
-	return model
+	#partial switch d {
+	case .Claude_Code: return "fake-claude-default"
+	case .Codex: return "fake-codex-default"
+	case .Antigravity: return "fake-agy-default"
+	}
+	return ""
+}
+
+// An empty snapshot with the host's configured defaults.
+@(private = "file")
+configured :: proc() -> ^pv.Snapshot {
+	snap := new(pv.Snapshot)
+	for d in pv.Driver {snap.defaults[d], _ = pv.text_make(default_of(d))}
+	return snap
 }
 
 @(test)
 anonymous_catalog_is_exactly_the_declared_defaults :: proc(t: ^testing.T) {
-	snap := new(pv.Snapshot)
+	snap := configured()
 	defer free(snap)
 	storage, rows, r := catalog(snap, {})
 	defer delete(storage)
@@ -68,6 +80,22 @@ anonymous_catalog_is_exactly_the_declared_defaults :: proc(t: ^testing.T) {
 		"\n",
 	}, context.temp_allocator)
 	testing.expect_value(t, rendered(rows), want)
+
+	// Without configured defaults there are no rows.
+	bare := new(pv.Snapshot)
+	defer free(bare)
+	none_storage, none, nr := catalog(bare, {})
+	defer delete(none_storage)
+	testing.expect(t, nr == .None && len(none) == 0)
+
+	// The host's fetched lists are the Reported layer, whatever layer they carry.
+	fetched := [2]Candidate{cand(.Codex, x, x, .Default), cand(.OpenAI, "fake-listed", "fake-listed", .Custom)}
+	listed_storage, listed, lr := catalog(snap, {}, reported = fetched[:])
+	defer delete(listed_storage)
+	testing.expect_value(t, lr, Reason.None)
+	testing.expect_value(t, keys(listed), strings.concatenate({"antigravity/", a, " claude-code/", c, " codex/", x, " openai/fake-listed"}, context.temp_allocator))
+	testing.expect_value(t, listed[2].sources, Sources{.Default, .Reported})
+	testing.expect_value(t, listed[3].sources, Sources{.Reported})
 }
 
 @(test)
@@ -154,7 +182,7 @@ order_is_canonical_before_wire_renaming :: proc(t: ^testing.T) {
 
 @(test)
 filter_selects_one_driver_and_show_takes_the_first_row :: proc(t: ^testing.T) {
-	snap := new(pv.Snapshot)
+	snap := configured()
 	defer free(snap)
 	codex := default_of(.Codex)
 	add(t, snap, "fixture", .Codex, {"z", "a", "z", codex})
@@ -182,7 +210,7 @@ filter_selects_one_driver_and_show_takes_the_first_row :: proc(t: ^testing.T) {
 
 @(test)
 filter_refusals_are_distinct :: proc(t: ^testing.T) {
-	snap := new(pv.Snapshot)
+	snap := configured()
 	defer free(snap)
 	cases := [7]struct {
 		value: string,
@@ -235,7 +263,7 @@ failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: in
 
 @(test)
 every_allocation_failure_is_reported_and_leaks_nothing :: proc(t: ^testing.T) {
-	snap := new(pv.Snapshot)
+	snap := configured()
 	defer free(snap)
 	add(t, snap, "fixture", .Codex, {"z"})
 	succeeded := false

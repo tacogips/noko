@@ -44,14 +44,14 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"Requests that future agent dispatches of exactly the named steps use NAME, which must\n" +
 	"be the sealed base or the one alternate sealed at run time with --allow-model.\n" +
 	"A request grants no launch right and never changes work already dispatched.\n" +
-	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --claude \"$BIN\" --workdir \"$WD\" --home \"$HOME_DIR\" --model opus-5.5 --allow-model opus-5.5-medium \"$FILE\"\n" +
-	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --model opus-5.5-medium\n" +
+	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --claude \"$BIN\" --workdir \"$WD\" --home \"$HOME_DIR\" --model \"$MODEL\" --allow-model \"$OTHER_MODEL\" \"$FILE\"\n" +
+	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --model \"$OTHER_MODEL\"\n" +
 	"resume:  repeat the same grant with --allow-model on noko workflow resume\n" +
 	"\n" +
 	"Launch-profile mode (per-step provider and model): replace --model NAME with --profile ID.\n" +
 	"usage: noko workflow model set --store ROOT --run-id ID --if-revision N --step STEP [--step STEP ...] --profile ID\n" +
-	"IDs are exactly claude (Claude Code, " + ms.CLAUDE_PROFILE_MODEL + ", medium), codex (Codex, " + ms.CODEX_PROFILE_MODEL + ", medium)\n" +
-	"and agy (Antigravity, " + ms.AGY_PROFILE_MODEL + "). The ID must be in the catalog sealed by the run.\n" +
+	"IDs are exactly claude (Claude Code, medium), codex (Codex, medium) and agy (Antigravity).\n" +
+	"The ID must be in the catalog sealed by the run.\n" +
 	"seal:    noko workflow run --store \"$ROOT\" --run-id 7 --authorize-launch --workdir \"$WD\" --default-profile claude --profile claude \"$C\" \"$CH\" --profile codex \"$X\" \"$XH\" --profile agy \"$A\" \"$AS\" \"$FILE\"\n" +
 	"         --profile ID EXECUTABLE PRIVATE_ROOT is repeated one to three times with distinct IDs; PRIVATE_ROOT is a\n" +
 	"         stable private parent directory (mode 0700, owned by you); each dispatch uses a fresh child of it.\n" +
@@ -60,6 +60,7 @@ HELP_MODEL_SET :: "usage: noko workflow model set --store ROOT --run-id ID --if-
 	"         an empty private WD and a PRIVATE_ROOT disjoint from WD. The grant names the only model; there is no default.\n" +
 	"example: noko workflow model set --store \"$ROOT\" --run-id 7 --if-revision 0 --step review --step revision --profile codex\n" +
 	"resume:  repeat the entire grant (--authorize-launch --workdir --default-profile and every --profile) on noko workflow resume\n" +
+	"         For claude, codex and agy --grant-model is optional on resume: the run keeps its sealed model.\n" +
 	"limits:  at most 3 profiles, 64 successful requests and 128 step indices per run; a request applies only to dispatches\n" +
 	"         committed after its anchor, never to work already dispatched.\n"
 

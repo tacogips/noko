@@ -4,7 +4,6 @@ package researchcli
 // One foreground turn through the Miko backed Claude Code adapter.
 
 import "../adapter"
-import rs "../research"
 import agent "../../vendor/miko/agent"
 import "core:encoding/json"
 import "core:strings"
@@ -105,7 +104,7 @@ run_agent :: proc(b: ^Binding, request_id, question: string, sources: []Source) 
 	identity := adapter.Step_Identity{workflow_execution_id = request_id, step_id = "research", node_id = "research-answer", execution_index = 1}
 	step := adapter.Step{
 		identity = identity, route = .Claude_Code, permission = .Deny_All, effort = .Medium,
-		model = rs.MODEL_ID, prompt = strings.to_string(prompt), system_prompt = SYSTEM_PROMPT,
+		model = b.model, prompt = strings.to_string(prompt), system_prompt = SYSTEM_PROMPT,
 	}
 	auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
 	home := b.dirs[.Agent_Home].path

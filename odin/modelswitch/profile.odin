@@ -7,8 +7,6 @@ package modelswitch
 // Legacy propose keeps terminal-before-dedupe; propose_profile checks the
 // exact retry row first.
 
-import pm "../profilemodels"
-
 MAX_PROFILES :: 3
 
 Profile_ID :: enum u8 {
@@ -48,33 +46,26 @@ Effort :: enum u8 {
 	Medium,
 }
 
-// The one model each fixed profile launches. Saved evidence of another model
-// never grants a launch of this one.
-CLAUDE_PROFILE_MODEL :: pm.CLAUDE_PROFILE_MODEL
-CODEX_PROFILE_MODEL :: pm.CODEX_PROFILE_MODEL
-AGY_PROFILE_MODEL :: pm.AGY_PROFILE_MODEL
-
 Profile_Spec :: struct {
 	id:            string,
 	adapter:        Adapter_Kind,
-	model:          string, // "" for an explicit-model profile
 	effort:         Effort,
-	// True when the grant supplies the sole concrete model. There is no fixed
-	// production model for these routes.
+	// True when the profile requires --grant-model on every verb. No profile
+	// has a built-in model: the model always comes from the grant or the record.
 	explicit_model: bool,
 }
 
 // The only tuples that exist in profile mode (one authoritative table).
 profile_spec :: proc "contextless" (id: Profile_ID) -> (Profile_Spec, bool) {
 	switch id {
-	case .Claude: return Profile_Spec{"claude", .Claude_Code, CLAUDE_PROFILE_MODEL, .Medium, false}, true
-	case .Codex: return Profile_Spec{"codex", .Codex, CODEX_PROFILE_MODEL, .Medium, false}, true
-	case .Agy: return Profile_Spec{"agy", .Antigravity, AGY_PROFILE_MODEL, .Unset, false}, true
-	case .Pi_Rpc: return Profile_Spec{"pi-rpc", .Pi_Rpc, "", .Unset, true}, true
-	case .Cursor_Acp: return Profile_Spec{"cursor-acp", .Cursor_Acp, "", .Unset, true}, true
-	case .Kiro_Acp: return Profile_Spec{"kiro-acp", .Kiro_Acp, "", .Unset, true}, true
-	case .OpenCode_Acp: return Profile_Spec{"opencode-acp", .OpenCode_Acp, "", .Unset, true}, true
-	case .Muse_Acp: return Profile_Spec{"muse-acp", .Muse_Acp, "", .Unset, true}, true
+	case .Claude: return Profile_Spec{"claude", .Claude_Code, .Medium, false}, true
+	case .Codex: return Profile_Spec{"codex", .Codex, .Medium, false}, true
+	case .Agy: return Profile_Spec{"agy", .Antigravity, .Unset, false}, true
+	case .Pi_Rpc: return Profile_Spec{"pi-rpc", .Pi_Rpc, .Unset, true}, true
+	case .Cursor_Acp: return Profile_Spec{"cursor-acp", .Cursor_Acp, .Unset, true}, true
+	case .Kiro_Acp: return Profile_Spec{"kiro-acp", .Kiro_Acp, .Unset, true}, true
+	case .OpenCode_Acp: return Profile_Spec{"opencode-acp", .OpenCode_Acp, .Unset, true}, true
+	case .Muse_Acp: return Profile_Spec{"muse-acp", .Muse_Acp, .Unset, true}, true
 	case .None:
 	}
 	return {}, false

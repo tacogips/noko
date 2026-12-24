@@ -75,10 +75,10 @@ def main():
         proof = run('lean-proof', ['sh', 'scripts/verify-design.sh', 'agentpolicy', 'check'])
         note(proof.returncode == 0 and 'axiom audit ok' in proof.stdout, 'Lean proof audit')
 
-        # The value-only turnprofile package is the one addition to each closure.
-        # The previous exact closures stay listed so a test can assert nothing
-        # else changed.
-        shared = 'odin/turnprofile'
+        # The value-only turnprofile package and the model syntax leaf it calls
+        # are the only additions to each closure. The previous exact closures
+        # stay listed so a test can assert nothing else changed.
+        shared = {'odin/turnprofile', 'odin/profilemodels'}
         previous = {
             'odin/agentpolicy': {'odin/agentpolicy', 'vendor/miko/agent'},
             'odin/agentpolicy/replay': {'odin/agentpolicy', 'odin/agentpolicy/replay',
@@ -88,10 +88,10 @@ def main():
                                         'vendor/miko/codex', 'vendor/miko/process',
                                         'vendor/miko/wire'},
         }
-        closures = {entry: want | {shared} for entry, want in previous.items()}
-        note(all(closures[entry] - {shared} == want and shared not in want
+        closures = {entry: want | shared for entry, want in previous.items()}
+        note(all(closures[entry] - shared == want and not (shared & want)
                  for entry, want in previous.items()),
-             'closures differ from the previous ones only by ' + shared)
+             'closures differ from the previous ones only by ' + ', '.join(sorted(shared)))
         forbidden = ('odin/cmd', 'odin/flowrun', 'odin/adapter',
                      'vendor/odin-http-client', 'vendor/odin-graphql')
         for entry, want in closures.items():
@@ -295,6 +295,8 @@ def main():
         # agentpolicy imports the value-only turnprofile package, so the
         # scratch tree needs it for the replay production-mutant builds.
         shutil.copytree(ROOT / 'odin/turnprofile', copy_root / 'odin/turnprofile',
+                        symlinks=True)
+        shutil.copytree(ROOT / 'odin/profilemodels', copy_root / 'odin/profilemodels',
                         symlinks=True)
         shutil.copytree(ROOT / 'vendor/miko', copy_root / 'vendor/miko', symlinks=True)
         shutil.copytree(ROOT / 'vendor/raven/quint-odin',

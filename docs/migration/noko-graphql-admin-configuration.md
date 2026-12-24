@@ -228,7 +228,9 @@ line.
 Trusted defaults are assistance `on`, vendor `anthropic`, model
 `claude-sonnet-5-6`, color scheme `system`, a disabled server and port 8080.
 The offline catalog also pairs `openai` with `gpt-6.3-astra` and `google` with
-`gemini-4-neon`. Agree these values and `.workflow-storage` with the read and
+`gemini-4-neon`. Since 2026-12-24 these three names are not built in: each is
+the configured default of its route, or none, as described in
+[model discovery](noko-model-discovery.md). Agree these values and `.workflow-storage` with the read and
 appearance lanes before merge.
 
 ### Unsupported legacy options

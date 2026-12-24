@@ -46,6 +46,15 @@ class Env:
         self.base.mkdir(mode=0o700)
         self.home = self.base / "home dir"
         self.home.mkdir(mode=0o700)
+        # No model name is built in: these are the user's own defaults.
+        config = self.home / ".noko" / "nokoapp"
+        config.mkdir(mode=0o700, parents=True)
+        os.chmod(self.home / ".noko", 0o700)
+        os.chmod(config, 0o700)
+        (config / "models.conf").write_text("format=noko-models-1\nrevision=1\nroute=claude-code\n"
+                                            "user=fake-claude-default\nroute=codex\nuser=fake-codex-default\n"
+                                            "route=antigravity\nuser=fake-agy-default\n")
+        os.chmod(config / "models.conf", 0o600)
         self.root = self.base / "zone cfg"
         self.root.mkdir(mode=0o700)
         os.chmod(self.root, 0o700)

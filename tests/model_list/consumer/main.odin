@@ -9,6 +9,8 @@ import "core:os"
 import "core:strings"
 import lc "../../../odin/localconfig"
 import mc "../../../odin/modelcatalog"
+import cfg "../../../odin/modelconfig"
+import mstore "../../../odin/modelconfig/store"
 import pv "../../../odin/providers"
 import ps "../../../odin/providers/store"
 
@@ -19,6 +21,14 @@ run :: proc(args: []string) -> int {
 	snap := new(pv.Snapshot)
 	defer free(snap)
 	if ps.load(&loc, args[3], snap) != .None {return 1}
+	// Defaults are configuration: the consumer supplies them as the CLI does.
+	config, status := mstore.load(os.get_env("HOME", context.temp_allocator), context.temp_allocator)
+	if status != .Ready && status != .Absent {return 1}
+	for route in cfg.Route {
+		driver, known := pv.driver_parse(cfg.route_name(route))
+		if !known {continue}
+		snap.defaults[driver], _ = pv.text_make(cfg.resolve(&config, route, "").model)
+	}
 	filter: mc.Filter
 	if len(args) == 5 {filter = {true, args[4]}}
 	storage, rows, r := mc.catalog(snap, filter)

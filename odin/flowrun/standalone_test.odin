@@ -10,7 +10,7 @@ parse :: proc(args: ..string) -> (Request, Code) {
 @(test)
 standalone_codex_row_parses_to_a_tagged_grant :: proc(t: ^testing.T) {
 	req, code := parse("--authorize-launch", "--codex", "/x/codex", "--trusted-profile", "--workdir", "/w",
-		"--home", "/w/h", "--node", "n", "--model", "gpt-6.3-astra", "/f.json")
+		"--home", "/w/h", "--node", "n", "--model", "fake-codex-1", "/f.json")
 	testing.expect_value(t, code, Code.None)
 	g := req.grant
 	testing.expect(t, req.has_grant && g.standalone.active, "tagged")
@@ -21,15 +21,15 @@ standalone_codex_row_parses_to_a_tagged_grant :: proc(t: ^testing.T) {
 }
 
 @(test)
-standalone_agy_row_needs_the_agy_name_and_its_model :: proc(t: ^testing.T) {
+standalone_agy_row_needs_the_agy_name_and_a_model :: proc(t: ^testing.T) {
 	_, code := parse("--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s",
-		"--node", "n", "--model", "gemini-4-neon", "/f.json")
+		"--node", "n", "--model", "fake-agy-1", "/f.json")
 	testing.expect_value(t, code, Code.None)
 	_, code = parse("--authorize-launch", "--antigravity", "/x/other", "--workdir", "/w", "--scratch-root", "/s",
-		"--node", "n", "--model", "gemini-4-neon", "/f.json")
+		"--node", "n", "--model", "fake-agy-1", "/f.json")
 	testing.expect_value(t, code, Code.Usage)
 	_, code = parse("--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s",
-		"--node", "n", "--model", "gemini-4-other", "/f.json")
+		"--node", "n", "--model", "fake agy", "/f.json")
 	testing.expect_value(t, code, Code.Usage)
 }
 
@@ -119,7 +119,7 @@ standalone_rejects_missing_unknown_mixed_and_foreign_options :: proc(t: ^testing
 @(test)
 strict_entry_never_accepts_new_selectors :: proc(t: ^testing.T) {
 	_, code := decide([]string{"--authorize-launch", "--codex", "/x/codex", "--trusted-profile", "--workdir", "/w",
-		"--home", "/w/h", "--node", "n", "--model", "gpt-6.3-astra", "/f.json"})
+		"--home", "/w/h", "--node", "n", "--model", "fake-codex-1", "/f.json"})
 	testing.expect_value(t, code, Code.Usage)
 	req, code2 := decide([]string{"--authorize-launch", "--claude", "/x/c", "--workdir", "/w", "--home", "/h", "/f.json"})
 	testing.expect_value(t, code2, Code.None)
@@ -133,7 +133,7 @@ strict_entry_never_accepts_new_selectors :: proc(t: ^testing.T) {
 
 @(test)
 selection_needs_exactly_one_eligible_offer_and_one_node :: proc(t: ^testing.T) {
-	o := Offer{route = .Codex, complete = true, model = STANDALONE_CODEX_MODEL, node_id = "n"}
+	o := Offer{route = .Codex, complete = true, model = "fake-codex-1", node_id = "n"}
 	r, ok := standalone_select([]Offer{o}, []string{"n", "n"})
 	testing.expect(t, ok && r == .Codex, "single eligible")
 	_, ok = standalone_select({}, []string{"n"})
@@ -145,7 +145,7 @@ selection_needs_exactly_one_eligible_offer_and_one_node :: proc(t: ^testing.T) {
 	_, ok = standalone_select([]Offer{o}, {})
 	testing.expect(t, !ok, "no agent node")
 	bad := o
-	bad.model = "gpt-6.3-astra "
+	bad.model = "fake-codex-1 "
 	_, ok = standalone_select([]Offer{bad}, []string{"n"})
 	testing.expect(t, !ok, "no trimming")
 	bad = o
@@ -160,7 +160,7 @@ selection_needs_exactly_one_eligible_offer_and_one_node :: proc(t: ^testing.T) {
 @(test)
 admission_and_effect_identity_follow_the_bound_node :: proc(t: ^testing.T) {
 	req, _ := parse("--authorize-launch", "--antigravity", "/x/agy", "--workdir", "/w", "--scratch-root", "/s",
-		"--node", "n", "--model", "gemini-4-neon", "/f.json")
+		"--node", "n", "--model", "fake-agy-1", "/f.json")
 	g := req.grant
 	testing.expect(t, standalone_admit(&g, []string{"n"}), "same node")
 	testing.expect(t, !standalone_admit(&g, []string{"n", "o"}), "second node denied before the first effect")
@@ -194,7 +194,7 @@ grant_validity_rejects_forged_standalone_shapes :: proc(t: ^testing.T) {
 	testing.expect(t, !grant_valid(&bad), "children required")
 	claude := Grant{executable = "/e", working_dir = "/w", home = "/h", standalone = Standalone{active = true, node_id = "n"}}
 	testing.expect(t, !grant_valid(&claude), "claude is never standalone")
-	durable := Grant{executable = "/e", working_dir = "/w", home = "/r", model = "gpt-6.3-astra", route = .Codex,
+	durable := Grant{executable = "/e", working_dir = "/w", home = "/r", model = "fake-codex-1", route = .Codex,
 		child_per_dispatch = true, effort_medium = true}
 	testing.expect(t, grant_valid(&durable), "durable codex grant unchanged")
 }

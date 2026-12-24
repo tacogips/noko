@@ -11,7 +11,6 @@ REVISION_CAPACITY :: u64(2147483647)
 
 DEFAULT_ASSISTANCE :: "on"
 DEFAULT_VENDOR :: "anthropic"
-DEFAULT_MODEL :: "claude-sonnet-5-6"
 DEFAULT_COLOR_SCHEME :: "system"
 DEFAULT_PORT :: u16(8080)
 
@@ -189,7 +188,7 @@ apply_assistant :: proc(rec: ^Record, req: ^Request, choices: []Choice) -> Outco
 		rec.assistance = assistance
 	}
 	if has_vendor || has_model {
-		next_vendor, next_model := effective_model(rec)
+		next_vendor, next_model := effective_model(rec, choices)
 		if has_vendor {next_vendor = vendor}
 		if has_model {next_model = model}
 		if !choice_member(choices, next_vendor, next_model) {return .Invalid}
@@ -198,9 +197,14 @@ apply_assistant :: proc(rec: ^Record, req: ^Request, choices: []Choice) -> Outco
 	return .Admit
 }
 
-effective_model :: proc(rec: ^Record) -> (vendor, model: string) {
-	if rec.vendor == "" {return DEFAULT_VENDOR, DEFAULT_MODEL}
-	return rec.vendor, rec.model
+// The saved pair, else the configured default choice of the default vendor,
+// else that vendor without a model.
+effective_model :: proc(rec: ^Record, choices: []Choice) -> (vendor, model: string) {
+	if rec.vendor != "" {return rec.vendor, rec.model}
+	for c in choices {
+		if c.is_default && c.vendor == DEFAULT_VENDOR {return c.vendor, c.model}
+	}
+	return DEFAULT_VENDOR, ""
 }
 
 @(private)

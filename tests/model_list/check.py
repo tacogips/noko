@@ -48,6 +48,10 @@ def strict_json(text):
     return json.loads(text, object_pairs_hook=pairs)
 
 
+# Route order of the models file.
+DEFAULTS = {"claude-code": "fake-claude-default", "codex": "fake-codex-default", "antigravity": "fake-agy-default"}
+
+
 def compact(value, **options):
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False, **options) + "\n"
 
@@ -87,6 +91,16 @@ class Env:
         self.proxy.listen(8)
         self.proxy.setblocking(False)
         address = f"http://127.0.0.1:{self.proxy.getsockname()[1]}"
+        # The defaults are the user's own, from the private models file. Names are invented.
+        config = self.home / ".noko" / "nokoapp"
+        config.mkdir(mode=0o700, parents=True)
+        os.chmod(self.home / ".noko", 0o700)
+        os.chmod(config, 0o700)
+        self.models_file = config / "models.conf"
+        self.models_bytes = ("format=noko-models-1\nrevision=1\n" + "".join(
+            f"route={route}\nuser={model}\n" for route, model in DEFAULTS.items())).encode()
+        self.models_file.write_bytes(self.models_bytes)
+        os.chmod(self.models_file, 0o600)
         self.env = {"PATH": str(self.traps), "HOME": str(self.home), "XDG_CONFIG_HOME": str(self.home / "xdg"),
                     "OPENAI_API_KEY": SECRET, "ANTHROPIC_API_KEY": SECRET, "http_proxy": address,
                     "https_proxy": address, "HTTP_PROXY": address, "HTTPS_PROXY": address}
@@ -103,7 +117,9 @@ class Env:
             check(True, "no proxy connection")
         self.proxy.close()
         check(not self.marker.exists(), "no trapped executable ran")
-        check(list(self.home.iterdir()) == [], "nothing written under HOME")
+        written = sorted(str(p.relative_to(self.home)) for p in self.home.rglob("*"))
+        check(written == [".noko", ".noko/nokoapp", ".noko/nokoapp/models.conf"]
+              and self.models_file.read_bytes() == self.models_bytes, "nothing written under HOME", written)
 
     def loc(self, name="dev", actor=None):
         base = ["--profile-dir", str(self.root), "--profile", name]
@@ -220,7 +236,7 @@ def defaults_of(env):
         for model in provider["models"]:
             found[provider["driver"]] = (model["id"], model["reasoning_efforts"])
     check(sorted(found) == ["antigravity", "claude-code", "codex"], "drivers with a default", sorted(found))
-    check(found["claude-code"][0] == "claude-sonnet-5-6", "active Claude Sonnet 5.6 policy", found["claude-code"])
+    check({driver: model for driver, (model, _) in found.items()} == DEFAULTS, "the configured defaults", found)
     return found
 
 

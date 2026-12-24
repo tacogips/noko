@@ -2,12 +2,10 @@
 // provider dependency lives in this package.
 package research
 
-import ms "../modelswitch"
 import wb "../workboard"
 
 Topic_ID :: wb.Topic_ID
 
-MODEL_ID :: ms.CLAUDE_PROFILE_MODEL
 MAX_TURN_BYTES :: 65536
 MAX_SOURCE_BYTES :: 32768
 MAX_HITS :: 20

@@ -11,6 +11,7 @@ package flowrun
 // Codex, Antigravity and protocol grants. A selector of the wider entry is an
 // unknown option to the strict one.
 
+import pm "../profilemodels"
 import "core:unicode/utf8"
 import "../adapter"
 
@@ -58,23 +59,22 @@ abs_path_ok :: proc(s: string, limit: int) -> bool {
 	return len(s) >= 1 && len(s) <= limit && s[0] == '/' && no_nul(s) && utf8.valid_string(s)
 }
 
+// The route's own rule for a grant's concrete model. Antigravity and the
+// protocol routes take what their drivers take.
+@(private)
+grant_model_ok :: proc(g: ^Grant) -> bool {
+	if g.route == .Antigravity {
+		return adapter.antigravity_model_valid(g.model)
+	}
+	if route, protocol := grant_adapter_route(g.route); protocol {
+		return adapter.protocol_model_valid(route, g.model)
+	}
+	return model_ok(g.model)
+}
+
 @(private)
 model_ok :: proc(s: string) -> bool {
-	if len(s) < 1 || len(s) > MAX_MODEL_BYTES {
-		return false
-	}
-	for i in 0 ..< len(s) {
-		ch := s[i]
-		alnum := (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9')
-		if i == 0 {
-			if !alnum {
-				return false
-			}
-		} else if !(alnum || ch == '.' || ch == '_' || ch == ':' || ch == '-') {
-			return false
-		}
-	}
-	return true
+	return pm.valid(s, .Restricted)
 }
 
 // `args` is argv after `workflow run`. Strict entry: Claude grant only.

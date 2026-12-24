@@ -5,6 +5,7 @@ package local
 import "core:unicode/utf8"
 import fp ".."
 import fr "../../flowrun"
+import pm "../../profilemodels"
 
 @(private)
 config_error :: proc(code: fp.Code, field: string, child: string = "") -> (d: fp.Diagnostic) {
@@ -22,14 +23,10 @@ absolute_path :: proc(s: string, limit: int) -> bool {
  return true
 }
 
+// The route rule was already checked by the grant in fr.grant_valid.
 @(private)
 model_valid :: proc(s: string) -> bool {
- if len(s) == 0 || len(s) > fr.MAX_MODEL_BYTES {return false}
- for b, i in transmute([]u8)s {
-  alnum := b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
-  if !alnum && (i == 0 || b != '.' && b != '_' && b != ':' && b != '-') {return false}
- }
- return true
+ return pm.valid(s, .Open)
 }
 
 @(private)

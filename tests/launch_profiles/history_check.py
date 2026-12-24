@@ -220,7 +220,7 @@ def case_pending_earlier_question(writer):
     c = check.Case()
     c.expect_claude(hf.OLD)
     wf = c.write_wf(hf.QUESTION_WF)
-    r = hf.invoke(writer, ["workflow", "run", *c.base(rid), *c.grant(), str(wf)])
+    r = hf.invoke(writer, ["workflow", "run", *c.base(rid), *c.grant(models=dict(check.MODELS, claude=hf.OLD)), str(wf)])
     ensure(r.returncode == 0 and "pending_question" in r.stdout, f"the writer parks a question: {r.stderr!r}")
     ensure((hf.host(c, rid) / "binding").read_bytes()[:8] == b"NOKOHST3", "parked profile binding")
     for args in (hf.status_args(c, rid), hf.resume_args(c, rid), hf.cancel_args(c, rid)):
@@ -232,7 +232,7 @@ def case_safety_only_earlier_run(writer):
     for n in range(1, 6):
         c = check.Case()
         c.expect_claude(hf.OLD)
-        r = hf.invoke(writer, ["workflow", "run", *c.base(rid), "--deadline-ms", "1500", *c.grant(), str(c.wf)],
+        r = hf.invoke(writer, ["workflow", "run", *c.base(rid), "--deadline-ms", "1500", *c.grant(models=dict(check.MODELS, claude=hf.OLD)), str(c.wf)],
                       crash=f"after_receipt_commit:{n}")
         if r.returncode != 42 or len(c.launches()) >= 1:
             break

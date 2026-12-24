@@ -1,7 +1,8 @@
 package providers
 
 // The single built-in catalog authority. Every transport and the storage
-// validator read this table. Default model IDs come from modelswitch profiles.
+// validator read this table. It names no model: the host supplies each default
+// in the snapshot.
 
 import "core:unicode/utf8"
 import ms "../modelswitch"
@@ -68,15 +69,17 @@ driver_parse :: proc "contextless" (s: string) -> (Driver, bool) {
 	return .None, false
 }
 
-// The declared default model of a driver, or "" for explicit-model and
-// metadata-only drivers. effort is the trusted capability of that default.
-driver_default :: proc "contextless" (d: Driver) -> (model: string, effort: string) {
+// The configured default model of a driver, or "" for explicit-model and
+// metadata-only drivers and when the host supplied none. effort is the trusted
+// capability of that default. The model borrows s.
+driver_default :: proc "contextless" (s: ^Snapshot, d: Driver) -> (model: string, effort: string) {
 	desc, ok := descriptor(d)
 	if !ok {return "", ""}
 	spec, found := ms.profile_spec(desc.profile)
 	if !found || spec.explicit_model {return "", ""}
-	if spec.effort == .Medium {return spec.model, "medium"}
-	return spec.model, ""
+	model = text_of(&s.defaults[d])
+	if model != "" && spec.effort == .Medium {effort = "medium"}
+	return
 }
 
 reserved_id :: proc "contextless" (id: string) -> bool {
@@ -188,6 +191,7 @@ Instance :: struct {
 	built_in: bool,
 	reg:      ^Registration, // nil for a built-in
 	obs:      ^Observation, // nil before any observation
+	default_model, default_effort: string, // "" without a configured default
 }
 
 view_count :: proc "contextless" (s: ^Snapshot) -> int {
@@ -215,6 +219,7 @@ view_at :: proc "contextless" (s: ^Snapshot, i: int) -> Instance {
 		v.id = text_of(&v.reg.id)
 	}
 	v.obs = find_observation(s, v.id, v.driver)
+	v.default_model, v.default_effort = driver_default(s, v.driver)
 	return v
 }
 
@@ -228,7 +233,7 @@ find_view :: proc "contextless" (s: ^Snapshot, id: string) -> (Instance, bool) {
 
 // The ordered model view of one instance, recomputed on every call.
 instance_models :: proc "contextless" (v: Instance, out: ^[MAX_VIEW_MODELS]Model_View) -> int {
-	model, effort := driver_default(v.driver)
+	model, effort := v.default_model, v.default_effort
 	d: [1]string
 	dn := 0
 	if model != "" {

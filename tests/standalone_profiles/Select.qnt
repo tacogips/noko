@@ -43,25 +43,34 @@ module Select {
     "model_mismatch", "paths", "nodes_none", "nodes_later", "nodes_other"
   )
 
-  // The finite model domain. A protocol model follows the production grammar:
-  // Pi needs exactly one slash, an ACP profile at most one, defaults never qualify.
+  // The finite model domain. Codex and Antigravity take any model their driver
+  // syntax allows, so no list exists. A protocol model follows the same kind of
+  // rule: Pi needs provider/model, an ACP route takes visible text, and a route's
+  // own default sentinel never qualifies.
   pure def model_ok(r: str, m: str): bool =
-    if (r == "codex") m == "gpt-6.3-astra"
-    else if (r == "agy") m == "gemini-4-neon"
+    if (r == "codex") Set("fake-codex-1", "fake-codex-2", "openai/gpt-4o").contains(m) and m != "openai/gpt-4o"
+    else if (r == "agy") Set("vend/fake@1:free[x]", "openai/gpt-4o").contains(m)
     else if (r == "pi-rpc") Set("openai/gpt-4o", "anthropic/claude-x").contains(m)
-    else Set("openai/gpt-4o", "anthropic/claude-x", "gpt-4o").contains(m)
+    else Set("openai/gpt-4o", "anthropic/claude-x", "gpt-4o", "a/b/c").contains(m)
 
   pure def good_model(r: str): str =
-    if (r == "codex") "gpt-6.3-astra"
-    else if (r == "agy") "gemini-4-neon"
+    if (r == "codex") "fake-codex-1"
+    else if (r == "agy") "vend/fake@1:free[x]"
     else if (r == "pi-rpc") "openai/gpt-4o"
     else "gpt-4o"
 
+  // A model the route's own syntax refuses.
   pure def other_model(r: str): str =
-    if (r == "codex") "gpt-6.3-other"
-    else if (r == "agy") "gemini-4-other"
+    if (r == "codex") "fake/codex"
+    else if (r == "agy") "fake agy"
     else if (r == "pi-rpc") "gpt-4o"
-    else "a/b/c"
+    else "a b"
+
+  pure def default_sentinel(r: str): str =
+    if (r == "pi-rpc") "pi"
+    else if (r == "muse-acp") "muse"
+    else if (r == "opencode-acp") "opencode"
+    else "bad model"
 
   pure def other_valid_model(r: str): str = if (r == "pi-rpc") "anthropic/claude-x" else "openai/gpt-4o"
 
@@ -77,7 +86,7 @@ module Select {
     else if (k == "two") { ...base(r), count: 2 }
     else if (k == "incomplete") { ...base(r), complete: false }
     else if (k == "launcher") { ...base(r), launcher: other_route(r) }
-    else if (k == "model_default") { ...base(r), model: "pi", grant_model: "pi" }
+    else if (k == "model_default") { ...base(r), model: default_sentinel(r), grant_model: default_sentinel(r) }
     else if (k == "model_bad") { ...base(r), model: "bad model", grant_model: "bad model" }
     else if (k == "model_other") { ...base(r), model: other_model(r), grant_model: other_model(r) }
     else if (k == "model_mismatch") { ...base(r), grant_model: other_valid_model(r) }

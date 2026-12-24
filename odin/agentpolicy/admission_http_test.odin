@@ -41,14 +41,14 @@ http_resolve_accepts_each_profile_and_issues_once :: proc(t: ^testing.T) {
 }
 
 @(test)
-http_openrouter_alone_takes_slash_models :: proc(t: ^testing.T) {
+http_gemini_alone_refuses_slash_models :: proc(t: ^testing.T) {
  for vendor in HTTP_IDS {
   r, p, l, w := http_base(vendor, http_caps)
   r.model = "vendor/model-1"
   l.model = r.model
   p.request = r
   _, reason := resolve(r, p, l, w, http_caps)
-  testing.expect_value(t, reason, Reason.None if vendor == "openrouter" else Reason.Invalid_Input)
+  testing.expect_value(t, reason, Reason.Invalid_Input if vendor == "gemini" else Reason.None)
  }
 }
 
@@ -149,12 +149,12 @@ http_rejects_bad_request_shape :: proc(t: ^testing.T) {
    case 4: r.endpoint = "https://api.openai.com/v1/"
    case 5: r.endpoint = "http://127.0.0.1:80/v1"
    case 6: r.model = "bad model"
-   case 7: r.model = "m:1"
+   case 7: r.model = "m:1" if vendor == "gemini" else "m\x01"
    case 8: r.prompt = " \n\t"
    case 9: r.prompt = "a\x00b"
    case 10: r.prompt = "a\xffb"
-   case 11: r.model = "a/../b"
-   case 12: r.model = "/m"
+   case 11: r.model = "a/../b" if vendor == "gemini" else "-m"
+   case 12: r.model = "/m" if vendor == "gemini" else "m\xc3\xa9"
    case 13: r.prompt = "\xc2\xa0" // U+00A0 only
    case 14: r.prompt = "\xe3\x80\x80" // U+3000 only
    }
