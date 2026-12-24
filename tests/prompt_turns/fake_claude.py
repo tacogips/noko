@@ -26,6 +26,13 @@ REPLY_CANARY = "canary-reply-5e1f"
 WAIT_LIMIT = 30.0
 
 
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+def permission_echo():
+    if "--permission-mode" not in sys.argv[:-1]:
+        return {}
+    return {"permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1]}
+
+
 def write_exclusive(name, data):
     fd = os.open(os.path.join(RECORD, name), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     os.write(fd, data)
@@ -48,7 +55,7 @@ def emit(obj):
 
 
 def opening(model, text):
-    emit({"type": "system", "subtype": "init", "session_id": "s", "model": model})
+    emit({"type": "system", "subtype": "init", "session_id": "s", "model": model, **permission_echo()})
     emit({"type": "stream_event", "session_id": "s", "event": {
         "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
 

@@ -9,6 +9,8 @@ package cli
 // succeeds there is no arm, grant use, worker start or output.
 
 import "core:mem"
+import "core:strings"
+import "../../agentaccess"
 import fp "../../flowplan"
 import local "../../flowplan/local"
 import ph ".."
@@ -58,7 +60,7 @@ write_all :: proc(h: Host, stream: fr.Stream, data: string) -> bool {
 
 @(private)
 run_line :: proc(h: Host, text: string) -> int {
-	buf: [96]u8
+	buf: [512]u8
 	n := copy(buf[:], "noko: workflow run: ")
 	n += copy(buf[n:], text)
 	buf[n] = '\n'
@@ -74,6 +76,15 @@ report_run_code :: proc(h: Host, c: fr.Code) -> int {
 	}
 	_ = run_line(h, fr.code_text(c))
 	return fr.exit_code(c)
+}
+
+@(private)
+access_line :: proc(h: Host, r: fr.Access_Refusal) -> int {
+	buf: [480]u8
+	text := fr.access_refusal_text(buf[:], r)
+	if text == "" { return report_run_code(h, .Access_Unsupported) }
+	_ = run_line(h, text)
+	return fr.exit_code(.Access_Unsupported)
 }
 
 // `noko: workflow: <text>\n` on stderr with the given exit status;
@@ -241,6 +252,11 @@ execute_admitted_windows :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities,
 
 @(private)
 admitted_body :: proc(h: Host, plan: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, strict: bool, a: mem.Allocator, windows: bool) -> int {
+	// Refused before the driver, the signals or any child exist, in one line
+	// for both the strict and the plain form.
+	if cfg.grant != nil {
+		if r := local.access_refusal(plan, cfg.grant); r.refused { return access_line(h, r) }
+	}
 	driver := h.driver(h.ctx, cfg.grant)
 	if !h.arm(h.ctx) { return report_run_code(h, .Io) }
 	observations: local.Observations
@@ -311,6 +327,26 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 	if diag.code != .None { return strict_line(h, diag) }
 
 	s, sok := fp.summary(&plan)
+	// Built before release: the node IDs borrow the plan.
+	access: strings.Builder
+	strings.builder_init(&access, a)
+	defer strings.builder_destroy(&access)
+	if sok {
+		for i in 0 ..< s.nodes {
+			n, found := fp.node(&plan, fp.Node_Index(i))
+			if !found { sok = false; break }
+			if n.kind != .Agent { continue }
+			strings.write_string(&access, ",\"agentAccess\":[" if strings.builder_len(access) == 0 else ",")
+			strings.write_string(&access, "{\"node\":\"")
+			strings.write_string(&access, n.id)
+			strings.write_string(&access, "\",\"agentSandbox\":\"")
+			strings.write_string(&access, agentaccess.name(n.access.level))
+			strings.write_string(&access, "\",\"source\":\"")
+			strings.write_string(&access, agentaccess.source_name(n.access.source))
+			strings.write_string(&access, "\"}")
+		}
+		if strings.builder_len(access) != 0 { strings.write_string(&access, "]") }
+	}
 	fp.release(&plan)
 	if !sok { return workflow_line(h, "internal", 1) }
 	buf: [512]u8
@@ -333,7 +369,9 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 		if v == 0 { break }
 	}
 	n += copy(buf[n:], tmp[ti:])
-	n += copy(buf[n:], "}\n")
-	if !write_all(h, .Out, string(buf[:n])) { return workflow_line(h, "write_failed", 1) }
+	// One line: the fixed head, then the agent levels of the compiled plan.
+	line := strings.concatenate({string(buf[:n]), strings.to_string(access), "}\n"}, a)
+	defer delete(line, a)
+	if !write_all(h, .Out, line) { return workflow_line(h, "write_failed", 1) }
 	return 0
 }

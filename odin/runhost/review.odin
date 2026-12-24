@@ -890,8 +890,15 @@ review_create_run :: proc(h: ^Review_Host) {
 		return
 	}
 	s.plan = plan
+	s.rule = ACCESS_CREATE_RULE
 	if !review_plan_ok(plan, req.steps) {
 		report_error(out, "usage")
+		return
+	}
+	// The controller protocol has no field for a level: a stated one is refused.
+	if refused := fr.turns_access_check(plan); refused.refused {
+		refused.route = "review-controller"
+		report_access(out, refused)
 		return
 	}
 	if !review_open_root(h) || !review_arm(h) {return}
@@ -924,7 +931,7 @@ review_create_run :: proc(h: ^Review_Host) {
 	s.host_fd = host_fd
 	fp := grant_fingerprint(true, req.grant)
 	s.binding_fp = fp
-	s.identity = {run_id = req.run_id, definition = sha256(s.source), policy = policy_digest(fp, boot, req.max_steps, now, req.deadline_ms, 0)}
+	s.identity = {run_id = req.run_id, definition = sha256(s.source), policy = policy_digest(fp, boot, req.max_steps, now, req.deadline_ms, 0, ACCESS_CREATE_RULE)}
 	base := rs.Header{identity = s.identity, limit = req.max_steps, start_ms = now, deadline_ms = req.deadline_ms}
 	h.header = rs.Review_Header{
 		base = base, steps = req.steps, contract = req.contract,
@@ -1017,7 +1024,8 @@ review_resume_run :: proc(h: ^Review_Host) {
 		set_store_error(out, .Identity_Mismatch, .Validate)
 		return
 	}
-	if policy_digest(fp, boot, base.limit, base.start_ms, base.deadline_ms, base.stall_ms) != base.identity.policy ||
+	_, matched := policy_rule(base.identity.policy, fp, boot, base.limit, base.start_ms, base.deadline_ms, base.stall_ms)
+	if !matched ||
 	   grant_fingerprint(true, req.grant) != fp {
 		report_error(out, "denied")
 		return

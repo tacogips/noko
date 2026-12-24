@@ -20,6 +20,10 @@ Session :: struct {
 	req:         Request,
 	out:         ^Report,
 	plan:        ^fr.Plan,
+	// Borrowed window owner view, used only to report access when plan is nil.
+	window_plan: ^fr.Plan,
+	// The record generation of this run. The zero value runs locked.
+	rule:        Access_Rule,
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
@@ -490,6 +494,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	s.rule = ACCESS_CREATE_RULE
+	apply_access_rule(plan, s.rule)
 	if req.prompt != {} {
 		// The prompt path has no typed manifest check, so typed input stops here.
 		if typed {
@@ -526,6 +532,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// are checked here, before any directory, lock, pool or job exists.
 	http_fp: [32]u8
 	if typed {
+		if r := fr.turns_access_check(plan); r.refused {
+			report_access(out, r)
+			return
+		}
 		if supplied || req.progress.enabled || req.pause_uncertain || len(req.allow_model) != 0 || qplan != nil || !fr.turn_host_check(plan, s.typed.turns, s.typed.ctx) {
 			report_error(out, "denied")
 			return
@@ -588,6 +598,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		s.alt_grant = req.grant
 		s.alt_grant.model = req.allow_model
 		s.plan_mask = agent_mask(plan)
+	}
+	// Every route that could run an agent must express its level, and this is
+	// checked before a directory, store entry or child exists.
+	if !typed && refuse_access(s, out, plan) {
+		return
 	}
 	// Walk the root and arm signals before creating anything durable.
 	root_fd, device, inode, wreason := walk_root(req.root)
@@ -709,7 +724,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	} else if typed {
 		kind = .Http
 	}
-	base_policy := policy_digest(fp, boot, effective_limit, now, req.deadline_ms, stall_ms)
+	base_policy := policy_digest(fp, boot, effective_limit, now, req.deadline_ms, stall_ms, s.rule)
 	policy := base_policy
 	if !legacy {
 		pok: bool
@@ -1232,6 +1247,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	// The record generation that admitted this run, never the current one.
+	s.rule = info.rule
+	apply_access_rule(plan, s.rule)
 	// Source and pin are frozen bytes. Recheck them once hydration is done.
 	if !recheck_plan_material(s) {
 		structural(s, out, "corrupt_validate")
@@ -1411,6 +1429,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 					s.alt_grant = req.grant
 					s.alt_grant.model = req.allow_model
 				}
+			}
+			// Before any recovery write or child.
+			if refuse_access(s, out, plan) {
+				return
 			}
 		}
 	}

@@ -35,6 +35,9 @@ import sys
 import time
 
 INIT = {"type": "system", "subtype": "init", "session_id": "sess-1", "model": "claude-test-1"}
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+if "--permission-mode" in sys.argv[:-1]:
+    INIT["permissionMode"] = sys.argv[sys.argv.index("--permission-mode") + 1]
 USAGE = {"input_tokens": 3, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 5, "output_tokens": 2}
 HOME = os.environ.get("HOME", "/")
 WAIT_LIMIT = 40.0  # a fixture never outlives a failed check by more than this
@@ -173,6 +176,17 @@ def main():
             }
         )
         time.sleep(WAIT_LIMIT)
+    elif action == "permission":
+        emit(INIT)
+        emit({"type": "control_request", "request_id": "p1",
+              "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {}}})
+        time.sleep(WAIT_LIMIT)
+    elif action == "tool_exit":
+        emit(INIT)
+        emit({"type": "assistant", "session_id": "sess-1",
+              "message": {"role": "assistant",
+                          "content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {}}]}})
+        sys.exit(int(rule.get("code", 7)))
     elif action in ("stall", "ignore_term"):
         if action == "ignore_term":
             signal.signal(signal.SIGTERM, signal.SIG_IGN)

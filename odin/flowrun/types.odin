@@ -43,6 +43,8 @@ Code :: enum u8 {
 	Internal,
 	Out_Of_Memory,
 	Write_Failed,
+	// A granted route cannot express a node's access level. Appended.
+	Access_Unsupported,
 }
 
 // Fixed literals only. No payload, path, OS text or child text is ever added.
@@ -62,6 +64,7 @@ code_text :: proc "contextless" (c: Code) -> string {
 	case .Internal:      return "internal"
 	case .Out_Of_Memory: return "out_of_memory"
 	case .Write_Failed:  return "write_failed"
+	case .Access_Unsupported: return "access_unsupported"
 	}
 	return ""
 }

@@ -652,3 +652,28 @@ allocation_failures_leave_nothing_behind :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, done, "the unseal sweep reaches a success")
 }
+
+@(test)
+window_records_reopen_with_their_generation :: proc(t: ^testing.T) {
+	source := win_doc(AGENT_W, `"a","b"`, 2)
+	defer delete(source)
+	bytes := transmute([]u8)source
+	request := win_request(.Run, true)
+	pin, code := window_admit_run(bytes, request, context.allocator)
+	if !testing.expect_value(t, code, fr.Code.None) {return}
+	defer window_pin_release(&pin)
+	seal, sealed := window_seal(&pin, bytes, request, BOOT, 50)
+	if !testing.expect(t, sealed) {return}
+	for rule in ([2]Access_Rule{.Locked_V1, .Node_Access_V2}) {
+		header := seal.header
+		header.identity.policy = window_policy_digest(
+			&pin, seal.grant_fp, BOOT, header.limit, header.start_ms, header.deadline_ms, header.stall_ms, rule,
+		)
+		binding, built := build_window_binding(header, BOOT, seal.grant_fp)
+		if !testing.expect(t, built) {return}
+		re, fail, _ := window_unseal(binding[:], bytes, request.run_id, context.allocator)
+		if !testing.expect_value(t, fail, Window_Fail.None) {return}
+		testing.expectf(t, re.rule == rule, "T15-legacy-locked: window %v read as %v", rule, re.rule)
+		window_pin_release(&re.pin)
+	}
+}

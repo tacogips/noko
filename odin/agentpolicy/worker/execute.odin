@@ -144,6 +144,11 @@ execute_with_clock :: proc(request: policy.Request, authority: policy.Policy, la
  if ticket != control.ticket || grant.serial != ticket.serial || grant.route.request.attempt != ticket.attempt { out.admission = .Stale; return }
  route, why := policy.resolve(request, authority, launcher, workspace, limits)
  if why != .None { out.admission = .Rejected; out.reason = why; return }
+ // This worker builds a locked session only. A request that admission accepts
+ // at a tool level is refused here, never run locked without saying so.
+ if request.permission != .Deny_All || request.access != .Locked {
+  out.admission = .Rejected; out.reason = .Unsupported_Feature; return
+ }
  state: policy.Lifecycle
  reservation := policy.controlled_begin(grant, &state, control, route, ticket.serial)
  if reservation != .Ok {

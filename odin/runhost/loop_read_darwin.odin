@@ -351,8 +351,10 @@ loop_read :: proc(r: ^Loop_Reader, side: ^Loop_Side, first: bool, facts: ^Loop_F
 	defer loop_free(r, binding_bytes)
 	base, boot, fingerprint, bound := decode_binding_review(binding_bytes)
 	if !bound || string(receipt.binding[:]) != string(binding_bytes) || base.identity.run_id != side.id ||
-	   base.identity.definition != side.definition ||
-	   policy_digest(fingerprint, boot, base.limit, base.start_ms, base.deadline_ms, base.stall_ms) != base.identity.policy {
+	   base.identity.definition != side.definition {
+		return .Mismatch
+	}
+	if _, matched := policy_rule(base.identity.policy, fingerprint, boot, base.limit, base.start_ms, base.deadline_ms, base.stall_ms); !matched {
 		return .Mismatch
 	}
 

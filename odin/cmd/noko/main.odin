@@ -466,8 +466,8 @@ main :: proc() {
 		if len(args) >= 3 && args[1] == "specialist" && (args[2] == "catalog" || args[2] == "catalog-refresh") {
 			os.exit(specialist_catalog_main(args[2:]))
 		}
-		// Store-backed job leaves. execute and serve are not ported yet and keep
-		// the delegation usage refusal.
+		// Store-backed job leaves: submit, status, cancel, smoke, reconcile,
+		// execute and serve are handled here. Other words stay delegation.
 		if len(args) >= 3 && args[1] == "specialist" {
 			if _, job := specialistcli.leaf_of(args[2]); job { os.exit(specialist_jobs_main(args[2:])) }
 		}
@@ -601,7 +601,7 @@ main :: proc() {
 		flowrun.native_ignore_sigpipe()
 		os.exit(pkgcli.workflow_process_main(args[4:]))
 	}
-	// Direct catalog list, show, update and delete.
+	// Direct catalog list, show, update, delete, import and export.
 	if len(args) >= 3 && args[1] == "workflow" && workflowcli.claims(args[2:]) {
 		os.exit(workflow_cli_main(args[2:]))
 	}

@@ -71,7 +71,7 @@ Review_Report :: struct {
 
 @(private)
 review_config :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, driver: Review_Driver) -> fp.Diagnostic {
- d := preflight(p, caps, cfg, fr.Host{now_ms=driver.now_ms, start=bridge_start, join=bridge_join})
+ d := preflight(p, caps, cfg, fr.Host{now_ms=driver.now_ms, start=bridge_start, join=bridge_join}, review = true)
  if d.code != .None {return d}
  if driver.cancelled == nil || driver.lease == nil || driver.start == nil ||
     driver.poll == nil || driver.stop == nil || driver.join == nil || driver.wait == nil {

@@ -108,11 +108,13 @@ grant_fingerprint :: proc(has_grant: bool, grant: fr.Grant) -> [32]u8 {
 // u64 little-endian.
 policy_digest :: proc(
 	fingerprint: [32]u8, boot: [16]u8, limit: u32, start_ms: u64, deadline_ms: u64, stall_ms: u64,
+	rule := Access_Rule.Locked_V1,
 ) -> [32]u8 {
 	fp := fingerprint
 	bt := boot
 	buf: [129]u8
-	n := copy(buf[:], POLICY_PREFIX)
+	prefix := POLICY_PREFIX_V2 if rule == .Node_Access_V2 else POLICY_PREFIX
+	n := copy(buf[:], prefix)
 	copy(buf[n:n + 32], fp[:])
 	n += 32
 	copy(buf[n:n + 16], bt[:])
@@ -125,6 +127,18 @@ policy_digest :: proc(
 	n += 8
 	put_le(buf[n:n + 8], stall_ms)
 	return sha256(buf[:])
+}
+
+// Which generation of policy_digest produced a committed digest, if either.
+policy_rule :: proc(
+	stored, fingerprint: [32]u8, boot: [16]u8, limit: u32, start_ms, deadline_ms, stall_ms: u64,
+) -> (Access_Rule, bool) {
+	for rule in ([2]Access_Rule{.Node_Access_V2, .Locked_V1}) {
+		if policy_digest(fingerprint, boot, limit, start_ms, deadline_ms, stall_ms, rule) == stored {
+			return rule, true
+		}
+	}
+	return {}, false
 }
 
 // Canonical result-hash preimage, exactly 140 bytes: identity (run,

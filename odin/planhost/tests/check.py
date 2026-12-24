@@ -397,7 +397,8 @@ def differential():
         _h.update(_b)
     f3_inst = _h.digest()
     cli(binp, "f3-validate-check", ["workflow", "validate", "--check-agent", "--file", f3_path], 0,
-        b'{"revision":"' + f3_rev.hex().encode() + b'","instance":"' + f3_inst.hex().encode() + b'","maxIssues":256}\n', b"")
+        b'{"revision":"' + f3_rev.hex().encode() + b'","instance":"' + f3_inst.hex().encode() + b'","maxIssues":256,'
+        b'"agentAccess":[{"node":"a","agentSandbox":"danger-full-access","source":"default"}]}\n', b"")
     cli(binp, "f3-inspect-check", ["workflow", "inspect", "--check-agent", "--file", f3_path], 0,
         b'{"revision":"' + f3_rev.hex().encode() + b'","instance":"' + f3_inst.hex().encode() +
         b'","maxIssues":256,"entryStep":0,"nodeCount":4,"stepCount":4,"dependencyCount":3,"diagnosticCount":0}\n', b"")

@@ -65,6 +65,7 @@ Binding_Check :: struct {
 	kind:      Derived_Binding_Kind,
 	base_used: u32,
 	manifest:  [32]u8,
+	rule:      Access_Rule,
 }
 
 @(private)
@@ -308,10 +309,11 @@ lineage_seal :: proc(l: ^Lineage, input: []u8) -> bool {
 }
 
 // The child header for a sealed lineage and the manifest digest it commits.
-// The policy is the one domain separated policy rs.derived_policy defines.
-lineage_header :: proc(l: ^Lineage, manifest: []u8) -> (header: rs.Header, ok: bool) {
+// The policy is the one domain separated policy rs.derived_policy defines. A
+// child takes its parent's access rule.
+lineage_header :: proc(l: ^Lineage, manifest: []u8, rule := Access_Rule.Locked_V1) -> (header: rs.Header, ok: bool) {
 	if l == nil || !lineage_valid(l) || len(manifest) != LINEAGE_BYTES {return {}, false}
-	policy := rs.derived_policy(lineage_digest(manifest), l.grant, l.commitment)
+	policy := rs.derived_policy(lineage_digest(manifest), l.grant, l.commitment, rule == .Node_Access_V2)
 	header = rs.Header{
 		identity = {run_id = l.child, definition = l.definition, policy = policy},
 		limit = l.limit, start_ms = l.start_ms, deadline_ms = l.deadline_ms, stall_ms = l.stall_ms,
@@ -321,12 +323,12 @@ lineage_header :: proc(l: ^Lineage, manifest: []u8) -> (header: rs.Header, ok: b
 
 // Create the manifest and NOKODRV1 binding of a sealed lineage. The result is
 // verified through the same hook the readers use before it is returned.
-derived_binding_build :: proc(l: Lineage) -> (binding: [BINDING_BYTES]u8, manifest: [LINEAGE_BYTES]u8, ok: bool) {
+derived_binding_build :: proc(l: Lineage, rule := Access_Rule.Locked_V1) -> (binding: [BINDING_BYTES]u8, manifest: [LINEAGE_BYTES]u8, ok: bool) {
 	v := l
 	encoded: bool
 	manifest, encoded = lineage_encode(v)
 	if !encoded {return {}, {}, false}
-	header, hok := lineage_header(&v, manifest[:])
+	header, hok := lineage_header(&v, manifest[:], rule)
 	if !hok {return {}, {}, false}
 	built: bool
 	binding, built = build_binding_derived(header, v.boot, v.grant)
@@ -353,10 +355,11 @@ derived_binding_check :: proc(binding, manifest: []u8, definition, grant: [32]u8
 		// binding_policy_ok, never by the legacy digest here.
 		if _, version := binding_class(binding); version != .Legacy {return {}, false}
 		if len(manifest) != 0 {return {}, false}
-		if policy_digest(fingerprint, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms) != header.identity.policy {
+		rule, matched := policy_rule(header.identity.policy, fingerprint, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms)
+		if !matched {
 			return {}, false
 		}
-		return {}, true
+		return Binding_Check{rule = rule}, true
 	}
 	l, valid := lineage_decode(manifest)
 	if !valid || !rs.header_valid(header) {return {}, false}
@@ -366,6 +369,11 @@ derived_binding_check :: proc(binding, manifest: []u8, definition, grant: [32]u8
 		return {}, false
 	}
 	digest := lineage_digest(manifest)
-	if header.identity.policy != rs.derived_policy(digest, l.grant, l.commitment) {return {}, false}
-	return Binding_Check{kind = .Derived, base_used = l.base_used, manifest = digest}, true
+	for node_access in ([2]bool{true, false}) {
+		if header.identity.policy == rs.derived_policy(digest, l.grant, l.commitment, node_access) {
+			rule := Access_Rule.Node_Access_V2 if node_access else Access_Rule.Locked_V1
+			return Binding_Check{kind = .Derived, base_used = l.base_used, manifest = digest, rule = rule}, true
+		}
+	}
+	return {}, false
 }

@@ -5,6 +5,8 @@ import fr "../flowrun"
 
 SEED_DOMAIN :: "noko.runstate.derived-seed.v1"
 POLICY_DOMAIN :: "noko.runstate.derived-policy.v1"
+// Children of runs that execute agents at their stated or default level.
+POLICY_DOMAIN_V2 :: "noko.runstate.derived-policy.v2"
 
 // Ready starts one ordinary step with verified input and base_used 0.
 // Wave starts the whole worker wave of a fanout step and reserves serial 1
@@ -19,6 +21,8 @@ Seed :: struct {
 	step: u32,
 	input: []u8,
 	manifest, grant: [32]u8,
+	// Selects the policy domain. False is the record generation of old runs.
+	node_access: bool,
 }
 
 seed_base :: proc "contextless" (kind: Seed_Kind) -> u32 {
@@ -57,10 +61,11 @@ seed_commitment :: proc(identity: Identity, seed: Seed) -> (digest: [32]u8, ok: 
 
 // The only policy a derived journal accepts. It is domain separated and
 // covers the manifest digest, the grant commitment and the seed commitment.
-derived_policy :: proc(manifest, grant, commitment: [32]u8) -> [32]u8 {
+derived_policy :: proc(manifest, grant, commitment: [32]u8, node_access := false) -> [32]u8 {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
-	sha2.update(&ctx, transmute([]u8)string(POLICY_DOMAIN))
+	domain: string = POLICY_DOMAIN_V2 if node_access else POLICY_DOMAIN
+	sha2.update(&ctx, transmute([]u8)domain)
 	m, g, c := manifest, grant, commitment
 	sha2.update(&ctx, m[:])
 	sha2.update(&ctx, g[:])
@@ -97,7 +102,7 @@ seed_valid :: proc(plan: ^fr.Plan, header: Header, seed: Seed) -> bool {
 		   route.c > route.n || route.n > fr.MAX_ITEMS {return false}
 	}
 	commitment, ok := seed_commitment(header.identity, seed)
-	return ok && header.identity.policy == derived_policy(seed.manifest, seed.grant, commitment)
+	return ok && header.identity.policy == derived_policy(seed.manifest, seed.grant, commitment, seed.node_access)
 }
 
 // Checked derived initializer. Only ready state and verified input are seeded.

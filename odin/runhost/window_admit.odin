@@ -294,8 +294,9 @@ window_effective_limit :: proc(max_steps, max_issues: u32) -> u32 {
 // boot, clock and limit policy keep their one definition.
 window_policy_digest :: proc(
 	pin: ^Window_Pin, grant_fp: [32]u8, boot: [16]u8, limit: u32, start_ms, deadline_ms, stall_ms: u64,
+	rule := Access_Rule.Locked_V1,
 ) -> [32]u8 {
-	base := policy_digest(grant_fp, boot, limit, start_ms, deadline_ms, stall_ms)
+	base := policy_digest(grant_fp, boot, limit, start_ms, deadline_ms, stall_ms, rule)
 	buf: [WINDOW_POLICY_BYTES]u8
 	n := copy(buf[:], WINDOW_POLICY_TAG)
 	copy(buf[n:n + 32], base[:])
@@ -335,6 +336,7 @@ window_seal :: proc(pin: ^Window_Pin, source: []u8, req: Request, boot: [16]u8, 
 	}
 	seal.header.identity.policy = window_policy_digest(
 		pin, seal.grant_fp, boot, seal.header.limit, seal.header.start_ms, seal.header.deadline_ms, seal.header.stall_ms,
+		ACCESS_CREATE_RULE,
 	)
 	if !rs.header_valid(seal.header) {
 		return {}, false
@@ -360,6 +362,7 @@ Window_Reopened :: struct {
 	header:   rs.Header,
 	boot:     [16]u8,
 	grant_fp: [32]u8,
+	rule:     Access_Rule,
 }
 
 // Reopens from the pinned bytes only. Order is binding, identity, source
@@ -385,12 +388,14 @@ window_unseal :: proc(binding, source: []u8, run_id: u64, a: mem.Allocator) -> (
 		window_pin_release(&pin)
 		return {}, .Policy, .None
 	}
-	want := window_policy_digest(&pin, grant_fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms)
-	if want != header.identity.policy {
-		window_pin_release(&pin)
-		return {}, .Policy, .None
+	for rule in ([2]Access_Rule{.Node_Access_V2, .Locked_V1}) {
+		want := window_policy_digest(&pin, grant_fp, boot, header.limit, header.start_ms, header.deadline_ms, header.stall_ms, rule)
+		if want == header.identity.policy {
+			return {pin = pin, header = header, boot = boot, grant_fp = grant_fp, rule = rule}, .None, .None
+		}
 	}
-	return {pin = pin, header = header, boot = boot, grant_fp = grant_fp}, .None, .None
+	window_pin_release(&pin)
+	return {}, .Policy, .None
 }
 
 Window_Authority :: enum u8 {

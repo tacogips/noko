@@ -30,7 +30,7 @@ model_valid :: proc(s: string) -> bool {
 }
 
 @(private)
-preflight :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, host: fr.Host) -> fp.Diagnostic {
+preflight :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, host: fr.Host, review := false, only: Maybe(fp.Step_Index) = nil) -> fp.Diagnostic {
  s, ok := fp.summary(p)
  if !ok {return config_error(.Internal, "plan")}
  if cfg.run_id == 0 {return config_error(.Internal, "run_id")}
@@ -45,6 +45,16 @@ preflight :: proc(p: ^fp.Plan, caps: fp.Capabilities, cfg: fr.Run_Config, host: 
      !absolute_path(g.home, fr.MAX_HOME_BYTES) || (len(g.model) > 0 && !model_valid(g.model)) {
    return config_error(.Usage, "grant")
   }
+  // After the grant checks and before any driver callback.
+  refusal: fr.Access_Refusal
+  if ordinal, selected := only.?; selected {
+   refusal = step_access_refusal(p, ordinal, g)
+  } else if review {
+   refusal = review_access_refusal(p)
+  } else {
+   refusal = access_refusal(p, g)
+  }
+  if refusal.refused {return access_diagnostic(p, refusal.node)}
  }
  if s.agents > 0 && host.start == nil {return config_error(.Internal, "driver", "start")}
  if s.agents > 0 && host.join == nil {return config_error(.Internal, "driver", "join")}

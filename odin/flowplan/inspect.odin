@@ -1,5 +1,7 @@
 package flowplan
 
+import "../agentaccess"
+
 Summary :: struct {
 	id: string,
 	entry: Step_Index,
@@ -15,6 +17,7 @@ Node_View :: struct {
 	kind: Node_Kind,
 	role: Role,
 	literal_size: u32,
+	access: agentaccess.Access, // source .None for non-agent nodes
 }
 
 Step_View :: struct {
@@ -96,7 +99,7 @@ node :: proc(p: ^Plan, i: Node_Index) -> (Node_View,bool) {
 	b := backing(p)
 	if b == nil || u32(i) >= b.graph.n_nodes {return {},false}
 	n := &b.graph.nodes[i]
-	return {material(b.pool,b.nodes[i].span),b.nodes[i].at,n.kind,b.roles[i],n.text.size},true
+	return {material(b.pool,b.nodes[i].span),b.nodes[i].at,n.kind,b.roles[i],n.text.size,b.access[i]},true
 }
 
 step :: proc(p: ^Plan, i: Step_Index) -> (Step_View,bool) {

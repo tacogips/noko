@@ -33,6 +33,22 @@ window_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	defer window_pin_release(&pin)
+	// Levels are fixed and checked against the grant before anything durable.
+	owned, has_view := local.window_owner_view(&pin.owner)
+	if !has_view {
+		report_error(out, "internal")
+		return
+	}
+	s.rule = ACCESS_CREATE_RULE
+	apply_access_rule(owned.plan, s.rule)
+	s.window_plan = owned.plan
+	defer s.window_plan = nil
+	if req.has_grant {
+		if r := fr.grant_access_check(owned.plan, &req.grant); r.refused {
+			report_access(out, r)
+			return
+		}
+	}
 	root_fd, device, inode, wreason := walk_root(req.root)
 	if wreason != .None {
 		set_store_error(out, wreason, .Acquire)

@@ -2,6 +2,7 @@ package workflowdescription
 
 import "core:fmt"
 import "core:mem"
+import "../agentaccess"
 import fp "../flowplan"
 
 Rights :: struct {read, source: bool}
@@ -82,6 +83,7 @@ describe :: proc(request: Request, rights: Rights, subject: Subject, a: mem.Allo
 		if !decode_patch(patch.root) {return {}, .Invalid_Patch}
 		if problem := apply_patch(&payloads, patch.root); problem != .None {return {}, problem}
 	}
+	if problem := fill_access(&doc.root, &payloads, &plan); problem != .None {return {}, problem}
 
 	// Admitted sources declare no environment names, so a local inventory
 	// always passes. No other host has an inventory and none is contacted.
@@ -145,6 +147,38 @@ describe :: proc(request: Request, rights: Rights, subject: Subject, a: mem.Allo
 	}
 	report.bytes = w.bytes
 	return report, .None
+}
+
+// Show the effective level of every agent node that does not spell it out, as
+// compiled, so an inherited statement is correct. A payload patched to a backend
+// without tools gets none, because the field would be an error there.
+@(private)
+fill_access :: proc(root, payloads: ^Value, plan: ^fp.Plan) -> Refusal {
+	s, ok := fp.summary(plan)
+	if !ok {fmt.eprintln("DBG summary"); return .Invalid}
+	nodes := member_index(root^, "nodes")
+	for i in 0 ..< s.nodes {
+		n, found := fp.node(plan, fp.Node_Index(i))
+		if !found {fmt.eprintln("DBG node", i, s.nodes); return .Invalid}
+		if n.kind != .Agent {continue}
+		level := Value{kind = .String, text = agentaccess.name(n.access.level)}
+		if nodes >= 0 {
+			for &node in root.items[nodes].items {
+				id := member_index(node, "id")
+				if id < 0 || node.items[id].text != n.id || member_index(node, agentaccess.KEY) >= 0 {continue}
+				if !set_member(&node, agentaccess.KEY, level) {return .Out_Of_Memory}
+			}
+		}
+		at := member_index(payloads^, n.id)
+		if at < 0 {continue}
+		payload := &payloads.items[at]
+		if member_index(payload^, agentaccess.KEY) >= 0 {continue}
+		if b := member_index(payload^, "executionBackend"); b >= 0 {
+			if backend, known := find_backend(payload.items[b].text); !known || !backend.cli {continue}
+		}
+		if !set_member(payload, agentaccess.KEY, level) {return .Out_Of_Memory}
+	}
+	return .None
 }
 
 // Index each authored inline node by its decoded ID, without the identity.

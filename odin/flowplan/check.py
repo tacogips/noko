@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
-from boundaries import linked
+from boundaries import CONSUMER_SYSTEM, linked
 
 PKG = Path("odin/flowplan")
 MODEL = PKG / "model.qnt"
@@ -74,7 +74,8 @@ def verify(work):
             binary = work / (target + "-" + mode)
             run("build-" + binary.name, "odin", "build", PKG / target, *flags,
                 "-out:" + str(binary))
-            linked(run("links-" + binary.name, "otool", "-L", binary))
+            linked(run("links-" + binary.name, "otool", "-L", binary),
+                   CONSUMER_SYSTEM if target == "consumer" else frozenset())
             if target == "replay":
                 output = run(binary.name, binary, *traces)
                 expected = f"Replayed {len(traces)} traces (flowplan) leaks=0 bad_frees=0"

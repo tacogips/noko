@@ -21,6 +21,7 @@ package flowrun
 import "base:intrinsics"
 import "core:mem"
 import "../adapter"
+import "../agentaccess"
 
 Status :: enum u8 {
 	Ok,
@@ -39,6 +40,8 @@ Effect :: struct {
 	step_id: string,
 	node_id: string,
 	input:   string,
+	// The node's effective level. Zero is Locked.
+	access:  agentaccess.Level,
 }
 
 // Trusted caller authority. Never read from workflow data.
@@ -163,6 +166,7 @@ Job_Scalars :: struct {
 	turn_completed:  bool, // definitive terminal receipt evidence
 	stop:            adapter.Stop_Class, // exact closed stop class
 	refused:         bool, // checked clean provider refusal, never truncation
+	tools_ran:       bool, // a tool started or may have: effects are unknown
 }
 
 // Closed classes of the adapter outcome. They keep flowrun consumers free of
@@ -206,6 +210,7 @@ scalars_of :: proc(o: ^adapter.Step_Outcome) -> Job_Scalars {
 		turn_completed = o.turn_completed && o.evidence == adapter.ALL_EVIDENCE && !o.cleanup_failed,
 		stop = o.stop,
 		refused = clean_refusal(o),
+		tools_ran = o.tools_ran,
 	}
 }
 
@@ -215,7 +220,7 @@ scalars_of :: proc(o: ^adapter.Step_Outcome) -> Job_Scalars {
 clean_refusal :: proc(o: ^adapter.Step_Outcome) -> bool {
 	return o.reason == .Refused && o.stop == .Refused && o.turn_ran && o.turn_completed &&
 	       o.evidence == adapter.ALL_EVIDENCE - {.Stop_Ok} && !o.cleanup_failed &&
-	       (o.cleanup == .Unnecessary || o.cleanup == .Succeeded) && !o.unknown_outcome
+	       (o.cleanup == .Unnecessary || o.cleanup == .Succeeded) && !o.unknown_outcome && !o.tools_ran
 }
 
 // Arm or disarm the one-shot Started slot for a fresh begin.
@@ -684,6 +689,7 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 			step_id = plan_step_id(p, t.step),
 			node_id = plan_node_id(p, t.step),
 			input   = input,
+			access  = plan_step_access(p, t.step),
 		}
 		if rn.host.start == nil || !rn.host.start(rn.host.ctx, job) {
 			// The ticket is consumed and never retried.

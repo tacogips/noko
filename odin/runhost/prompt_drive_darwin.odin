@@ -49,6 +49,7 @@ prompt_sync :: proc(s: ^Session) {
 prompt_attach :: proc(s: ^Session, h: ^Prompt_Host) {
 	s.prompt.host = h
 	s.plan = h.plan
+	s.rule = h.policy.rule
 	s.identity = h.policy.header.identity
 	s.header = h.policy.header
 	s.boot = h.policy.boot
@@ -274,6 +275,7 @@ prompt_begin :: proc(s: ^Session, key: rs.Key, eff: fr.Effect, grant: ^fr.Grant,
 	}
 	route, resolved := prompt_route(
 		grant^, prompt_attempt_of(key, generation, s.token), eff.input, s.stamp.revision, turn_ms, s.has_grant,
+		fr.miko_access(eff.access),
 	)
 	if !resolved || !prompt_issue_begin(&p.issue, route, key.attempt) {
 		return nil, false

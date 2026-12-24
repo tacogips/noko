@@ -32,10 +32,10 @@ MUTANTS = [
 
 
 def copy_tree(dst):
-    """Copy only the replayed package and its one local import. No links."""
+    """Copy only the replayed package and its local imports. No links."""
     if dst.exists():
         shutil.rmtree(dst)
-    for name in ("noderun", "flowplan"):
+    for name in ("noderun", "flowplan", "agentaccess"):
         shutil.copytree(ROOT / "odin" / name, dst / "odin" / name)
 
 

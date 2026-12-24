@@ -123,6 +123,7 @@ compact_fr_code :: proc "contextless" (d: fp.Diagnostic) -> fr.Code {
 	if d.phase == .Syntax && d.code == .Invalid_Json { return .Invalid_Json }
 	if d.phase == .Syntax && d.code == .Limit { return .Limit }
 	if d.code == .Denied { return .Denied }
+	if d.code == .Unsupported_Access { return .Access_Unsupported }
 	if d.phase == .Schema || d.phase == .Resolution || d.phase == .Graph { return .Invalid_Plan }
 	return .Internal
 }

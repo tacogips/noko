@@ -91,6 +91,7 @@ review_main :: proc(tail: []string) -> int {
   roles[j] = idx
  }
  if !local.review_shape_valid(&plan, roles) {return workflow_line(h, "invalid_plan", 1)}
+ if r := local.review_access_refusal(&plan); r.refused {return access_line(h, r)}
  // The lease owns the process signal scope through every worker join.
  rh: Review_Host
  if !review_host_open(&rh, req.grant, context.allocator) {return workflow_line(h, "io", 1)}

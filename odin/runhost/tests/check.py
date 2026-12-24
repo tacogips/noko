@@ -684,8 +684,8 @@ def run_cases():
     if recs:
         rec = recs[0]
         want_argv = ["-p", "--input-format", "stream-json", "--output-format", "stream-json",
-                     "--verbose", "--include-partial-messages", "--tools", "",
-                     "--permission-mode", "dontAsk", "--disable-slash-commands",
+                     "--verbose", "--include-partial-messages",
+                     "--permission-mode", "bypassPermissions", "--disable-slash-commands",
                      "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
                      "--no-session-persistence"]
         check(rec.get("argv") == want_argv, f"launch argv is the exact pinned argv: {rec.get('argv')!r}")

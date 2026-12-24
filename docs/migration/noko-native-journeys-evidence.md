@@ -66,7 +66,9 @@ Hash raw bytes throughout. Encode only final display digests as lowercase hex.
 
 Compute base as SHA256 of the following concatenation in order, as `policy_digest` does.
 
-* ASCII `noko-local-v1/runhost-1/claude-code/deny-all/no-tools`
+* ASCII `noko-local-v1/runhost-2/node-access/stated-or-default` for records created
+  now. Records created before `agentSandbox` use
+  `noko-local-v1/runhost-1/claude-code/deny-all/no-tools` and stay locked.
 * The 32-byte grant fingerprint
 * Recorded 16-byte boot ID and little-endian u32 limit 256
 * Little-endian u64 journal start time, deadline 300000 and stall 0

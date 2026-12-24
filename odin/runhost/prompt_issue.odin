@@ -47,6 +47,7 @@ prompt_turn_ms :: proc(start_ms, now_ms, deadline_ms: u64) -> (u64, bool) {
 
 prompt_route :: proc(
 	grant: fr.Grant, attempt: ap.Attempt, prompt: string, policy_revision, turn_ms: u64, consent: bool,
+	level: agent.Access_Level = .Locked,
 ) -> (route: ap.Route, ok: bool) {
 	vendor := agent.vendor_info(.ClaudeCode).id
 	limits := ap.Limits{
@@ -55,6 +56,9 @@ prompt_route :: proc(
 	request := ap.Request{
 		attempt = attempt, vendor = vendor, model = grant.model, prompt = prompt, workspace_id = attempt.run,
 		operation = .Turn, output = .Text, tools = .NoTools, permission = .Deny_All,
+	}
+	if level != .Locked {
+		request.permission, request.access = .Node_Access, level
 	}
 	launcher := ap.Launcher{
 		id = 1, revision = 1, vendor = vendor, model = grant.model, executable = grant.executable,

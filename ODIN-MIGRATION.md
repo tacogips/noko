@@ -191,6 +191,14 @@ The defaults are 256 steps and a 300,000 ms deadline. Agent plans require
 `--home` paths. A live agent may send data to a provider. The verification
 suite uses a local fixture with Miko.
 
+An agent node may state `agentSandbox` as `read-only`, `workspace-write` or
+`danger-full-access`. An omitted value means `danger-full-access`, so the agent
+runs its tools without asking. A route that cannot express a level refuses the
+run before launch. HTTP turns have no tools and reject a stated value. Records
+written before this rule resume without tools. `noko ai run` stays without
+tools. See the [full access design](docs/migration/noko-full-access.md), whose
+section 9 lists what remains open.
+
 ## Parallel work
 
 Riela runs noko-adapter and noko-cliargs independently. The noko-aicli

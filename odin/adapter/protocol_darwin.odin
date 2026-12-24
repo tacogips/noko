@@ -53,11 +53,20 @@ run_protocol_step :: proc(
 	// synchronous run, as both drivers require. Pi gets no credential and no
 	// tool grant; ACP gets the model grant as a scalar.
 	models := [1]string{auth.protocol.model}
+	// Exactly the tools Miko selects for the level; none when locked.
+	read_tools := [4]string{"find", "grep", "ls", "read"}
+	all_tools := [7]string{"bash", "edit", "find", "grep", "ls", "read", "write"}
+	allowed: []string
+	#partial switch step.access {
+	case .ReadOnly:         allowed = read_tools[:]
+	case .DangerFullAccess: allowed = all_tools[:]
+	}
 	pi_opts := pi_rpc.Options {
 		executable      = auth.protocol.executable,
 		working_dir     = auth.protocol.working_dir,
 		scratch_root    = auth.protocol.scratch_root,
 		allowed_models  = models[:],
+		allowed_tools   = allowed,
 		live_credential = false,
 		turn_ms         = PROTOCOL_MAX_TURN_MS, // replaced by configure_pi_budget after admission
 		grace_ms        = PROTOCOL_GRACE_MS,

@@ -29,6 +29,13 @@ ROLE = os.path.basename(sys.argv[0])
 WAIT_LIMIT = 40.0
 
 
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+def permission_echo():
+    if "--permission-mode" not in sys.argv[:-1]:
+        return {}
+    return {"permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1]}
+
+
 def append_record(entry):
     fd = os.open(os.path.join(RECORD, "launches.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     os.write(fd, (json.dumps(entry, ensure_ascii=True) + "\n").encode())
@@ -125,7 +132,7 @@ def claude():
     check_expected(argv)
     gate(n)
     text = f"claude:{model}:{n}"
-    emit({"type": "system", "subtype": "init", "session_id": "s", "model": model})
+    emit({"type": "system", "subtype": "init", "session_id": "s", "model": model, **permission_echo()})
     emit({"type": "stream_event", "session_id": "s", "event": {
         "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
     emit({"type": "assistant", "session_id": "s", "message": {
@@ -152,7 +159,8 @@ def codex():
     next_json()  # initialized
     thread = next_json()
     tparams = thread.get("params", {})
-    emit({"id": thread["id"], "result": {"thread": {"id": "thr-1"}}})
+    emit({"id": thread["id"], "result": {"thread": {"id": "thr-1"},
+                                         "sandbox": {"type": tparams.get("sandbox")}}})
     turn = next_json()
     params = turn.get("params", {})
     text_in = "".join(item.get("text", "") for item in params.get("input", []) if item.get("type") == "text")

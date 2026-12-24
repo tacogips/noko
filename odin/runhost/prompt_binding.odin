@@ -36,6 +36,8 @@ Prompt_Policy :: struct {
 	grant, field: st.Digest,
 	recovery: rc.Policy,
 	anchor: st.Prompt_Anchor,
+	// The policy generation, derived from header.identity.policy.
+	rule: Access_Rule,
 }
 
 // The monitored defaults with final_limit replaced by B.
@@ -112,7 +114,8 @@ prompt_seal_policy :: proc(run_id: u64, definition, grant: st.Digest, boot: [16]
 		limit = cfg.max_steps, start_ms = now_ms, deadline_ms = cfg.deadline_ms,
 		stall_ms = p.recovery.stall_ms, monitored = true, prompt_retry = true,
 	}
-	p.header.identity.policy = policy_digest(p.field, boot, cfg.max_steps, now_ms, cfg.deadline_ms, p.recovery.stall_ms)
+	p.rule = ACCESS_CREATE_RULE
+	p.header.identity.policy = policy_digest(p.field, boot, cfg.max_steps, now_ms, cfg.deadline_ms, p.recovery.stall_ms, p.rule)
 	if !rs.header_valid(p.header) {return {}, false}
 	p.anchor.step_ceiling = ceiling
 	manifest := prompt_manifest_encode(p) or_return
@@ -154,10 +157,17 @@ prompt_open_policy :: proc(binding, manifest: []u8) -> (p: Prompt_Policy, ok: bo
 	   p.grant == (st.Digest{}) {return {}, false}
 	p.recovery = prompt_recovery_policy(p.header.stall_ms / 1000, replacements, p.header.deadline_ms, limit) or_return
 	h := p.header
-	if p.field != prompt_field(p.grant, p.recovery, h.limit, ceiling) ||
-	   h.identity.policy != policy_digest(p.field, p.boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms) {
+	if p.field != prompt_field(p.grant, p.recovery, h.limit, ceiling) {
 		return {}, false
 	}
+	matched := false
+	for rule in ([2]Access_Rule{.Node_Access_V2, .Locked_V1}) {
+		if h.identity.policy == policy_digest(p.field, p.boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms, rule) {
+			p.rule, matched = rule, true
+			break
+		}
+	}
+	if !matched {return {}, false}
 	p.anchor.step_ceiling = ceiling
 	want := prompt_manifest_encode(p) or_return
 	for b, i in want {

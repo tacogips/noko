@@ -48,6 +48,8 @@ Run :: struct {
 	close_diag:   Diag,
 	on_start:     Start_Sink,
 	start_fired:  bool,
+	access:       agent.Access_Level,
+	tools_started: u32, // Miko's count, from a prompt that succeeded
 }
 
 // agent.run_turn, or a stand-in in tests.
@@ -152,6 +154,7 @@ wrap_prompt :: proc(
 	if inner_err.kind != .None {
 		return {}, plain_error(inner_err)
 	}
+	r.tools_started = inner_result.tools.started
 	return inner_result, {}
 }
 
@@ -185,7 +188,13 @@ wrap_close :: proc(handle: rawptr, scratch: mem.Allocator) -> agent.Agent_Error 
 @(private = "file")
 wrap_inner_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
 	r := (^Run)(ctx)
-	if !machine_event(&r.m, event.kind, u64(len(event.text))) {
+	// At a tool level Miko keeps the turn alive after a denial, so the machine
+	// charges it as a warning. The original event is still forwarded.
+	kind := event.kind
+	if kind == .PermissionDenied && r.access != .Locked {
+		kind = .Warning
+	}
+	if !machine_event(&r.m, kind, u64(len(event.text))) {
 		return false
 	}
 	if !r.start_fired {
@@ -309,6 +318,7 @@ run_step_core :: proc(
 	r.inner = driver
 	r.route = step.route
 	r.entry = entry
+	r.access = step.access
 	r.host_sink = sink
 	r.host_cancel = cancel
 	r.on_start = launch.on_start
@@ -466,15 +476,27 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	case r.close_diag.kind != .None:
 		o.miko_kind, o.code = r.close_diag.kind, r.close_diag.code
 	}
+	outcome_flags(r, reason, out, &o, first)
+	// A tool that started is work that may have happened. Miko marks a failed
+	// turn whose tool started as unknown, which the second term covers.
+	o.tools_ran = r.tools_started > 0 || (r.access != .Locked && r.prompt_diag.unknown)
+	if o.tools_ran && reason != .None {
+		o.unknown_outcome, o.retry_safe = true, false
+	}
+	return o
+}
+
+@(private = "file")
+outcome_flags :: proc(r: ^Run, reason: Reason, out: agent.Outcome, o: ^Step_Outcome, first: Diag) {
 	if reason == .None {
-		return o
+		return
 	}
 	if r.route == .Antigravity || r.route == .Cursor || is_protocol_route(r.route) {
 		// Uncertainty and retry advice come from the pure decision the replay drives.
 		o.unknown_outcome, o.retry_safe = acp_flags(
 			reason, r.m.counts.prompts, r.prompt_diag.kind, r.prompt_diag.unknown, out.err.unknown_outcome,
 		)
-		return o
+		return
 	}
 	if r.m.counts.prompts > 0 {
 		driver_unknown := out.err.unknown_outcome
@@ -485,5 +507,4 @@ build_outcome :: proc(r: ^Run, reason: Reason, report: Core_Report, out: agent.O
 	}
 	// Advice to the host only. The adapter never retries.
 	o.retry_safe = reason == .Transport_Failed && first.retryable && !first.unknown && r.m.counts.events == 0
-	return o
 }

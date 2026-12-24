@@ -979,3 +979,29 @@ worker_sentinel_not_disclosed_on_failure :: proc(t: ^testing.T) {
  testing.expect(t, !strings.contains(out.text, sentinel) && out.text == "")
  testing.expect(t, out.receipt.lifecycle.ticket.serial == 42 && out.receipt.vendor == .Codex)
 }
+
+// T19. Admission accepts a tool level for Claude Code; this worker only builds a
+// locked session, so it refuses before reserving authority or sampling a clock.
+@(test)
+worker_refuses_a_tool_level_it_cannot_express :: proc(t: ^testing.T) {
+ for level in ([]agent.Access_Level{.ReadOnly, .WorkspaceWrite, .DangerFullAccess}) {
+  r, p, l, w, limits := fixture()
+  r.vendor, l.vendor, w.codex_home, p.codex_home = "claude-code", "claude-code", "", ""
+  r.permission, r.access = .Node_Access, level
+  p.request = r
+  route, why := policy.resolve(r, p, l, w, limits)
+  testing.expect_value(t, why, policy.Reason.None)
+  g: policy.Grant
+  testing.expect(t, policy.grant_issue(&g, route, 42) == .Ok)
+  before_grant := g
+  control := policy.Control{ticket = {r.attempt, 42}}
+  before_control := control
+  clock := Test_Clock{first = 100}
+  out := execute_with_clock(r, p, l, w, limits, &g, &control, {}, context.allocator, &clock, test_clock_read)
+  defer release(&out, context.allocator)
+  testing.expect_value(t, out.admission, Admission.Rejected)
+  testing.expect_value(t, out.reason, policy.Reason.Unsupported_Feature)
+  testing.expect(t, g == before_grant && control == before_control && clock.calls == 0)
+  testing.expect(t, out.receipt.attempts == 0 && !out.receipt.lifecycle.charged && out.text == "")
+ }
+}

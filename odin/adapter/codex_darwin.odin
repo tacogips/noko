@@ -21,7 +21,10 @@ run_codex_step :: proc(
  step: Step, auth: ^Authorization, launch: Launch, limits: Limits,
  sink: agent.Event_Sink, cancel: agent.Cancel, a: mem.Allocator,
 ) -> Step_Outcome {
- opts := codex.Options{trusted_profile = launch.trusted_profile}
+ // The restricted profile asserts an executable that cannot run tools, so it
+ // is offered to Miko only for a locked turn. Admission still requires the
+ // host attestation at every level.
+ opts := codex.Options{trusted_profile = launch.trusted_profile && step.access == .Locked}
  driver := codex.driver(&opts)
  if step.route != .Codex { driver = {} }
  return run_step_core(agent.run_turn, driver, step, auth, launch, limits, limits.clock, sink, cancel, a, configure_codex_backstop, &opts)

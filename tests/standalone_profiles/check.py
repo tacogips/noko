@@ -325,7 +325,9 @@ def check_success(label, case, done, stderr=b""):
             expect(case.root in home.parents, f"{label}: HOME outside the scratch root: {home}")
         return
     if r == "pi-rpc":
-        argv = PI_FIXED + ["--provider", "openrouter", "--model", case.model]
+        # A node with no agentSandbox has full access.
+        argv = PI_FIXED[:-1] + ["--tools", "bash,edit,find,grep,ls,read,write",
+                                "--provider", "openrouter", "--model", case.model]
         env = ["HOME", "TEMP", "TMP", "TMPDIR"]
         commands = ["get_state", "set_model", "prompt"]
     else:

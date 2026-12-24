@@ -596,6 +596,9 @@ review_persist_main :: proc(h: Host, tail: []string, hooks: rhost.Review_Hooks) 
   roles[j] = idx
  }
  if !local.review_shape_valid(&plan, roles) {return workflow_line(h, "invalid_plan", 1)}
+ // The controller has no field for a level: a stated one is refused before the
+ // view, the lease or the store exists.
+ if r := local.review_access_refusal(&plan); r.refused {return access_line(h, r)}
 
  // The journal runs on the flowrun compile of the same bytes. Each role must
  // name the same step there or the plan is rejected.
