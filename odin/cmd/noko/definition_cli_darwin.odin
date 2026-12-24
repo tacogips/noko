@@ -33,7 +33,7 @@ RENAME_EXCL_FLAG :: 0x4
 
 foreign import definition_cli_system "system:System"
 
-@(private = "file", default_calling_convention = "c")
+@(private, default_calling_convention = "c")
 foreign definition_cli_system {
 	@(link_name = "renameatx_np")
 	dc_renameatx :: proc(from_fd: i32, from: cstring, to_fd: i32, to: cstring, flags: u32) -> i32 ---
@@ -219,7 +219,7 @@ read_file :: proc(path: string, a: mem.Allocator) -> (data: string, ok: bool) {
 	return string(bytes), err == .None
 }
 
-@(private = "file")
+@(private)
 is_catalog_directory :: proc(root: catalog.Verified_Root, st: posix.stat_t) -> bool {
 	device, inode := u64(st.st_dev), u64(st.st_ino)
 	return (device == root.device && inode == root.inode) || (device == root.config_device && inode == root.config_inode)
@@ -281,7 +281,7 @@ replaceable :: proc(dir: i32) -> bool {
 	}
 }
 
-@(private = "file")
+@(private)
 write_new_file :: proc(dir: i32, name: cstring, bytes: []u8) -> bool {
 	fd := posix.openat(posix.FD(dir), name, {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {
