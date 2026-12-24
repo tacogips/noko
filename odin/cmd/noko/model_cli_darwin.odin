@@ -1,11 +1,13 @@
 package main
 
-// `noko model list|show`: the local legacy catalog. Without the profile pair
-// the command lists built-ins and opens no store. With it the command reads one
-// owner namespace through the provider List admission. It never writes, starts
-// a process or contacts a network. All decisions live in odin/modelcatalog.
+// `noko model list|show`: the local legacy catalog. The command reads one
+// owner namespace through the provider List admission, of the named profile or
+// of the default profile. Without HOME and without the pair it lists built-ins
+// and opens no store. It never writes, starts a process or contacts a network.
+// All catalog decisions live in odin/modelcatalog.
 
 import "core:strings"
+import approot "../../approot"
 import cliargs "../../cliargs"
 import lc "../../localconfig"
 import mc "../../modelcatalog"
@@ -104,23 +106,33 @@ model_main :: proc(args: []string) -> int {
 		_ = pdfcli.write_all(.Err, MODEL_USAGE)
 		return 2
 	}
-	has_profile := .Root in a.seen
+	choice := approot.choose(.Root in a.seen, process_home())
 	loc: lc.Locator
-	if has_profile {
-		lr: pv.Reason
+	lr: pv.Reason
+	switch choice {
+	case .Explicit:
 		loc, lr = provider_resolve(a.root, a.name, a.actor)
 		if lr != .None {return model_fail(pv.reason_text(lr), 2)}
+	case .Default:
+		loc, lr = default_profile_locator(process_home(), a.actor)
+		if lr != .None {return model_fail(pv.reason_text(lr), pv.reason_exit(lr))}
+	case .No_Home:
 	}
 	if r := mc.filter_syntax(a.filter); r != .None {return model_fail(mc.reason_text(r), mc.reason_exit(r))}
 
 	snap, err := new(pv.Snapshot)
 	if err != nil {return model_fail(mc.reason_text(.Memory), 1)}
 	defer free(snap)
-	if has_profile {
+	if choice != .No_Home {
 		// A refused private read is never downgraded to the anonymous view.
 		scope := Provider_Scope{loc = loc, actor = a.actor, grant = {.List}}
 		cmd := pv.Command{op = .List}
-		if r := provider_apply(&scope, &cmd, snap); r != .None {return model_fail(pv.reason_text(r), 1)}
+		if choice == .Explicit {
+			if r := provider_apply(&scope, &cmd, snap); r != .None {return model_fail(pv.reason_text(r), 1)}
+		} else {
+			r := default_provider_apply(process_home(), &scope, &cmd, snap)
+			if r != .None {return model_fail(pv.reason_text(r), pv.reason_exit(r))}
+		}
 	}
 
 	storage, rows, r := mc.catalog(snap, a.filter)

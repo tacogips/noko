@@ -58,6 +58,7 @@ USAGE :: `Usage: noko mesh <init|peer|serve|nodes|telemetry|delegate-policy> [ar
   peer remove ENV | peer list [--output text|json]
   serve | nodes [--output text|json] | telemetry [NODE] [--output text|json]
   delegate-policy set NODE --allow-tags TAGS | show NODE
+The root is NOKO_MESH_ROOT when set, else HOME/.noko/nokoapp.
 `
 
 BAD_SHAPE :: "invalid mesh arguments"

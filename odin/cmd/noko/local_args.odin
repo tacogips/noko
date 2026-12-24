@@ -148,7 +148,10 @@ parse_local :: proc(group: string, args: []string) -> (a: Local_Args, ok: bool) 
 			i += 1
 		}
 	}
-	if local && (!a.have_root || !a.have_name) {return}
+	// The pair is given whole or not at all, and only doctor may omit it here.
+	// Flagless config never reaches this parser.
+	if local && a.have_root != a.have_name {return}
+	if local && !a.have_root && a.op != .Doctor {return}
 	if a.op == .Set && (a.positionals != 2 || !a.have_expected) {return}
 	if a.op == .Session && a.positionals != 1 {return}
 	return a, true
@@ -211,10 +214,12 @@ options:
 exit: 0 success, 1 app_not_running or refused, 2 usage
 `
 
-HELP_DOCTOR :: `usage: noko doctor --profile-dir ROOT --profile NAME [--output text|json]
+HELP_DOCTOR :: `usage: noko doctor [--profile-dir ROOT --profile NAME] [--output text|json]
 
 Offline readiness: profile admission, run store, artifact root and platform
 prerequisites. Uses file metadata only; no program is executed.
+The pair is optional: the default ROOT is HOME/.noko/nokoapp/profiles and NAME
+is default. Nothing is created.
 
 exit: 0 ready, 1 not ready, 2 usage
 `
