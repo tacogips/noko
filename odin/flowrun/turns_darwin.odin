@@ -172,6 +172,10 @@ turn_prepare_at :: proc(plan: ^Plan, run_id, run_end_ms: u64, turns: []Turn_Requ
 	if run_id == 0 || run_end_ms == 0 || !turn_plan_ok(plan, turns, c) {
 		return nil, .Denied
 	}
+	// HTTP turns have no tools, so a stated level cannot be honoured.
+	if turns_access_check(plan).refused {
+		return nil, .Access_Unsupported
+	}
 	size := 0
 	for r in turns {
 		size += len(r.node_id) + len(r.request.vendor) + len(r.request.model)

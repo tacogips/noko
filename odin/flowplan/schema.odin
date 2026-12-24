@@ -1,5 +1,7 @@
 package flowplan
 
+import "../agentaccess"
+
 // Phase 2 consumes the successful scan. Token zero is the root, so zero
 // can mark an absent member value. Only schema constants enter diagnostics.
 @(private)
@@ -133,14 +135,20 @@ dependencies :: proc(s: ^Schema, i: u32) -> bool {
 
 @(private)
 schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
-	names := []string{"id","kind","text","placement","role","requires"}
+	names := []string{"id","kind","text",agentaccess.KEY,"placement","role","requires"}
 	f: Fields
-	if !fields(s,i,names[:6 if s.extended else 3],2,&f) {return false}
-	id, kind, text, placement, role, deps := f.values[0], f.values[1], f.values[2], f.values[3], f.values[4], f.values[5]
+	if !fields(s,i,names[:7 if s.extended else 4],2,&f) {return false}
+	id, kind, text, sandbox := f.values[0], f.values[1], f.values[2], f.values[3]
+	placement, role, deps := f.values[4], f.values[5], f.values[6]
 	if !id_field(s,id) || !choice(s,kind,{"literal","pass","fail","agent"}) {return false}
 	if decoded(s,kind) == "literal" {
 		if !required(s,i,text,"text") || !schema_operand(s,text) {return false}
 	} else if text != 0 {return reject(s,text-1,.Unsupported)}
+	if sandbox != 0 {
+		if decoded(s,kind) != "agent" {return reject(s,sandbox-1,.Unsupported)}
+		if s.tape[sandbox].kind != .Text {return reject(s,sandbox,.Wrong_Type)}
+		if _, ok := agentaccess.parse(decoded(s,sandbox)); !ok {return reject(s,sandbox,.Unsupported)}
+	}
 	if placement != 0 && !choice(s,placement,{"local"}) {return false}
 	if role != 0 {
 		if decoded(s,kind) == "agent" {

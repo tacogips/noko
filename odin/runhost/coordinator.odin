@@ -427,6 +427,13 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 	if s.contract == .V2 && !fill_pending(s, &v, out) {
 		return
 	}
+	// Review runs have no level: the controller protocol carries none.
+	plan := s.plan if s.plan != nil else s.window_plan
+	if s.review == nil && plan != nil {
+		kind, _ := binding_class(s.binding_bytes[:])
+		http := s.typed != nil || kind == .Http || catalog_binding_kind(s.binding_bytes[:]) == .Http
+		v.agent_access_n = render_agent_access(v.agent_access[:], plan, http)
+	}
 	out.view = v
 	out.kind = .View_Report
 }
@@ -1186,6 +1193,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		step_id = fr.plan_step_id(s.plan, key.ticket.step),
 		node_id = fr.plan_node_id(s.plan, key.ticket.step),
 		input = input_copy,
+		access = effect_access(s.rule, s.plan, key.ticket.step),
 	}
 	grantp: ^fr.Grant
 	if s.has_grant {

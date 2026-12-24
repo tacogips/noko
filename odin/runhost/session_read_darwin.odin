@@ -189,7 +189,7 @@ session_pair_valid_contract :: proc(binding: ^[BINDING_BYTES]u8, bytes: ^[RECEIP
  if !valid || !binding_valid || decoded.binding != binding^ || decoded.run_id != id || h.identity.run_id != id {return}
  kind, version := binding_class(binding[:])
  if c == .V2 && (kind != .Ordinary || version != .Legacy || h.monitored) {return}
- if policy_digest(fp, b, h.limit, h.start_ms, h.deadline_ms, h.stall_ms) != h.identity.policy {return}
+ if _, matched := policy_rule(h.identity.policy, fp, b, h.limit, h.start_ms, h.deadline_ms, h.stall_ms); !matched {return}
  return decoded, h, b, fp, c, true
 }
 

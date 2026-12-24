@@ -123,7 +123,7 @@ derived_seed_fill :: proc(out: ^Derived_Seed, root_fd: i32, device: u64, binding
 	} else if ref_of(input) != l.input {
 		return .Bad_Result
 	}
-	seed := rs.Seed{kind = l.kind, step = l.step, input = input, manifest = value.manifest, grant = l.grant}
+	seed := rs.Seed{kind = l.kind, step = l.step, input = input, manifest = value.manifest, grant = l.grant, node_access = value.rule == .Node_Access_V2}
 	commitment, committed := rs.seed_commitment(header.identity, seed)
 	if !committed || commitment != l.commitment || !rs.seed_valid(plan, header, seed) {return .Bad_Result}
 	out.seed, out.base_used, out.manifest = seed, value.base_used, value.manifest

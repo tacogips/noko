@@ -116,6 +116,8 @@ Binding_Info :: struct {
 	fingerprint: [32]u8,
 	kind:        Binding_Kind,
 	version:     Policy_Version,
+	// Which policy generation the committed digest matched.
+	rule:        Access_Rule,
 }
 
 // Classifies the eight magic bytes. Anything else is invalid.
@@ -202,19 +204,32 @@ decode_binding_info :: proc(bytes: []u8) -> (info: Binding_Info, ok: bool) {
 // the old digest and ignores the pin. A Plan_1 binding needs the pin and
 // binds revision (the definition) and instance into the digest.
 binding_policy_ok :: proc(info: Binding_Info, pin: Maybe([32]u8)) -> bool {
+	_, ok := binding_policy_rule(info, pin)
+	return ok
+}
+
+// The same check, also reporting which policy generation matched. A policy that
+// matches neither is refused.
+binding_policy_rule :: proc(info: Binding_Info, pin: Maybe([32]u8)) -> (Access_Rule, bool) {
 	h := info.header
-	base := policy_digest(info.fingerprint, info.boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms)
-	switch info.version {
-	case .Legacy:
-		return base == h.identity.policy
-	case .Plan_1:
-		instance, has := pin.?
-		if !has {
-			return false
+	for rule in ([2]Access_Rule{.Node_Access_V2, .Locked_V1}) {
+		base := policy_digest(info.fingerprint, info.boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms, rule)
+		switch info.version {
+		case .Legacy:
+			if base == h.identity.policy {
+				return rule, true
+			}
+		case .Plan_1:
+			instance, has := pin.?
+			if !has {
+				return {}, false
+			}
+			want, ok := plan_policy_digest(info.kind, h.identity.definition, instance, base)
+			if ok && want == h.identity.policy {
+				return rule, true
+			}
+		case .Invalid:
 		}
-		want, ok := plan_policy_digest(info.kind, h.identity.definition, instance, base)
-		return ok && want == h.identity.policy
-	case .Invalid:
 	}
-	return false
+	return {}, false
 }

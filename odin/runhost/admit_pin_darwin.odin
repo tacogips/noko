@@ -53,7 +53,8 @@ verify_binding :: proc(host_fd: i32, device: u64, bytes: []u8) -> (info: Binding
 		}
 		pin = p
 	}
-	if !binding_policy_ok(info, pin) {
+	matched: bool
+	if info.rule, matched = binding_policy_rule(info, pin); !matched {
 		return {}, nil, .Policy
 	}
 	return info, pin, .None

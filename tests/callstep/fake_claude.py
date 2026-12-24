@@ -13,6 +13,13 @@ RECORD = sys.argv[1]
 MODEL = "claude-sonnet-5-6"
 
 
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+def permission_echo():
+    if "--permission-mode" not in sys.argv[:-1]:
+        return {}
+    return {"permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1]}
+
+
 def append(entry):
     fd = os.open(os.path.join(RECORD, "ledger"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     os.write(fd, (json.dumps(entry) + "\n").encode())
@@ -46,7 +53,7 @@ def main():
         sys.exit(94)
     text = "answer"
     usage = {"input_tokens": 3, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 5, "output_tokens": 2}
-    emit({"type": "system", "subtype": "init", "session_id": "s", "model": MODEL})
+    emit({"type": "system", "subtype": "init", "session_id": "s", "model": MODEL, **permission_echo()})
     emit({"type": "stream_event", "session_id": "s", "event": {
         "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
     emit({"type": "assistant", "session_id": "s", "message": {

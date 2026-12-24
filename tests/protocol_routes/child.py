@@ -87,6 +87,7 @@ def start_record(argv, expected_env):
 
 PI_FIXED = ["--mode", "rpc", "--no-session", "--no-extensions", "--no-skills", "--no-prompt-templates",
             "--no-themes", "--no-context-files", "--no-mcp", "--no-approve", "--no-tools"]
+PI_FIXED_TOOLS = PI_FIXED[:-1] + ["--tools", "bash,edit,find,grep,ls,read,write"]
 
 
 def respond(ident, command, data, success=True):
@@ -98,9 +99,12 @@ def delta(text):
 
 
 def pi_main(args):
-    if args[: len(PI_FIXED)] != PI_FIXED or len(args) != len(PI_FIXED) + 4:
+    # `ai run` stays locked; a workflow node defaults to the full tool list.
+    # Exactly these two forms are accepted; each check.py asserts which one.
+    fixed = PI_FIXED_TOOLS if "--tools" in args else PI_FIXED
+    if args[: len(fixed)] != fixed or len(args) != len(fixed) + 4:
         os._exit(97)
-    if args[len(PI_FIXED) : len(PI_FIXED) + 3] != ["--provider", "openrouter", "--model"]:
+    if args[len(fixed) : len(fixed) + 3] != ["--provider", "openrouter", "--model"]:
         os._exit(97)
     model = args[-1]
     start_record(args, ["HOME", "TMP", "TEMP", "TMPDIR"])

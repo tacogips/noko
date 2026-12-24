@@ -64,6 +64,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 		id, copied := put(&v, n.id)
 		if !copied {release_view(&v); return v, .Internal}
 		p.nodes[i].id = id
+		p.nodes[i].access = n.access
 		switch n.kind {
 		case .Literal:
 			p.nodes[i].kind = .Literal

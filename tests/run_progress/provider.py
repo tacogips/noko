@@ -38,6 +38,13 @@ RECORD = "__RECORD__"
 WAIT_LIMIT = 40.0
 
 
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+def permission_echo():
+    if "--permission-mode" not in sys.argv[:-1]:
+        return {}
+    return {"permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1]}
+
+
 def path(name):
     return os.path.join(RECORD, name)
 
@@ -123,7 +130,7 @@ def main():
                               "prompt": hashlib.sha256(prompt.encode()).hexdigest()}) + "\n").encode())
     os.close(fd)
     signal.signal(signal.SIGTERM, on_term("silent"))
-    emit({"type": "system", "subtype": "init", "session_id": "s", "model": "m"})
+    emit({"type": "system", "subtype": "init", "session_id": "s", "model": "m", **permission_echo()})
     for line in actions():
         verb, _, arg = line.partition(" ")
         if verb == "mark":

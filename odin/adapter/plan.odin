@@ -245,8 +245,14 @@ permission_reason :: proc(step: Step, auth: ^Authorization) -> Reason {
 	if step.permission == .Unspecified || auth.permission == .Unspecified {
 		return .Permission_Required
 	}
-	if step.permission != .Deny_All || auth.permission != .Deny_All {
+	// Permission and level agree on both sides, and Deny_All means Locked.
+	if step.permission != auth.permission || step.access != auth.access ||
+	   (step.permission == .Deny_All) != (step.access == .Locked) ||
+	   (step.permission != .Deny_All && step.permission != .Node_Access) {
 		return .Permission_Escalation
+	}
+	if !access_supported(step.route, step.access) && step.access != .Locked {
+		return .Access_Unsupported
 	}
 	if step.tools != .NoTools {
 		return .Tools_Unavailable
@@ -714,8 +720,9 @@ local_reason :: proc(
 }
 
 // The plan handed to Miko on admission (design.md section 5). Every field that
-// widens authority is fixed here, whatever the request or the grant was: no
-// tools, no permission negotiation, no web search, no arguments, no provider
+// widens authority is fixed here, whatever the request or the grant was, except
+// the access level, which admission proved equal to the grant's: no tool policy
+// (Miko selects tools from the level), no permission negotiation, no web search, no arguments, no provider
 // overrides, no session resume or reuse and exactly one attempt.
 make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config {
 	if step.route == .Cursor {
@@ -726,6 +733,7 @@ make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config 
 		ccfg.retry = agent.Retry_Policy{max_attempts = 1}
 		ccfg.tool_policy = .NoTools
 		ccfg.permissions = .None
+		ccfg.access = step.access
 		return ccfg // explicit Unset effort; no env, arguments, prompts, session or reuse
 	}
 	if vendor, ok := http_vendor(step.route); ok {
@@ -737,6 +745,7 @@ make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config 
 		hcfg.tool_policy = .NoTools
 		hcfg.permissions = .None
 		hcfg.web_search = false
+		hcfg.access = step.access
 		return hcfg
 	}
 	if vendor, driver, ok := protocol_vendor(step.route); ok {
@@ -749,6 +758,7 @@ make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config 
 		pcfg.retry = agent.Retry_Policy{max_attempts = 1}
 		pcfg.tool_policy = .NoTools
 		pcfg.permissions = .None
+		pcfg.access = step.access
 		return pcfg // explicit Unset effort; no env, arguments, prompts, session or reuse
 	}
 	cfg := agent.default_config(.ClaudeCode)
@@ -763,6 +773,7 @@ make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config 
 		cfg.retry = agent.Retry_Policy{max_attempts = 1}
 		cfg.tool_policy = .NoTools
 		cfg.permissions = .None
+		cfg.access = step.access
 		return cfg // no env, system prompt, effort, arguments or session reuse
 	}
 	if step.route == .Codex {
@@ -779,6 +790,7 @@ make_session_config :: proc(step: Step, launch: Launch) -> agent.Session_Config 
 	cfg.tool_policy = .NoTools
 	cfg.permissions = .None
 	cfg.web_search = false
+	cfg.access = step.access
 	return cfg
 }
 

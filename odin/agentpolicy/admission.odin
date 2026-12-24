@@ -7,7 +7,7 @@ import "../turnprofile"
 
 // Route borrows its inputs. Selection alone confers no authority to run.
 Decision_Provider :: enum u8 { Unspecified, TypeSafe, OpenRouter }
-Permission :: enum u8 { Invalid, Deny_All }
+Permission :: enum u8 { Invalid, Deny_All, Node_Access }
 Limits :: struct { deadline_ms, stream_bytes, result_bytes: u64, events: u32 }
 // Explicit network permission of one authority. A local launch or read bit never
 // stands in for it. The zero value grants nothing.
@@ -24,6 +24,8 @@ Request :: struct {
  features: u64,
  // Exact public base of an HTTP Turn profile. Empty for every local request.
  endpoint: string,
+ // The node's tool level. Zero is Locked. Bound into the policy by p.request == r.
+ access: agent.Access_Level,
 }
 Policy :: struct {
  consent: bool,
@@ -107,10 +109,10 @@ launch_inputs_ok :: proc(executable, cwd, home, model: string) -> bool {
 // for the lifetime of a route and any grant subsequently bound to it.
 resolve :: proc(r: Request, p: Policy, l: Launcher, w: Workspace, limits: Limits) -> (route: Route, reason: Reason) {
  a := r.attempt
- if a.run == 0 || a.generation == 0 || a.owner == 0 || a.execution == 0 || a.step == 0 || a.node == 0 || r.workspace_id == 0 || r.vendor == "" || r.operation < .Turn || r.operation > .Decision || r.decision > .OpenRouter || r.tools > .ShellReadonly || r.permission > .Deny_All { return {}, .Invalid_Request }
+ if a.run == 0 || a.generation == 0 || a.owner == 0 || a.execution == 0 || a.step == 0 || a.node == 0 || r.workspace_id == 0 || r.vendor == "" || r.operation < .Turn || r.operation > .Decision || r.decision > .OpenRouter || r.tools > .ShellReadonly || r.permission > .Node_Access || r.access > .DangerFullAccess { return {}, .Invalid_Request }
  if r.operation == .Turn {
   if r.output < .Text || r.output > .Approved || r.decision != .Unspecified || r.model == "" || r.prompt == "" || r.permission == .Invalid { return {}, .Invalid_Request }
- } else if r.endpoint != "" || r.output != .Invalid || r.model != "" || r.prompt != "" || r.permission != .Invalid || r.features != 0 || r.tools != .NoTools || (r.operation == .Decision && r.decision == .Unspecified) || (r.operation == .Subscription_Fetch && r.decision != .Unspecified) { return {}, .Invalid_Request }
+ } else if r.endpoint != "" || r.output != .Invalid || r.model != "" || r.prompt != "" || r.permission != .Invalid || r.features != 0 || r.tools != .NoTools || r.access != .Locked || (r.operation == .Decision && r.decision == .Unspecified) || (r.operation == .Subscription_Fetch && r.decision != .Unspecified) { return {}, .Invalid_Request }
  c, why := capabilities(r.vendor)
  if why != .None { return {}, why }
  if r.operation == .Decision { return {}, .Unsupported_Decision }
@@ -121,7 +123,10 @@ resolve :: proc(r: Request, p: Policy, l: Launcher, w: Workspace, limits: Limits
  if c.transport == .HTTP && r.endpoint != "" { return resolve_http(r, p, l, w, limits, c.vendor) }
  if r.endpoint != "" || !permit_unset(p.http) || !permit_unset(l.http) || !permit_unset(w.http) { return {}, .Invalid_Request }
  if .Turn not_in c.operations { return {}, .Unsupported_Transport }
- if r.output not_in c.outputs || r.tools != .NoTools || r.permission != .Deny_All || r.features != 0 { return {}, .Unsupported_Feature }
+ // A tool level is admitted only as an exact pair and only for Claude Code.
+ locked := r.permission == .Deny_All && r.access == .Locked
+ tool_level := r.permission == .Node_Access && r.access != .Locked && c.vendor == .ClaudeCode
+ if r.output not_in c.outputs || r.tools != .NoTools || !(locked || tool_level) || r.features != 0 { return {}, .Unsupported_Feature }
  // Bound every string equality before comparing its contents.  Authorities are
  // supplied independently, so a hostile equal-length value must not force an
  // unbounded comparison even when it will eventually be rejected.
@@ -160,7 +165,7 @@ permit_matches :: proc(h: Http_Permit, endpoint: string) -> bool {
 resolve_http :: proc(r: Request, p: Policy, l: Launcher, w: Workspace, limits: Limits, vendor: agent.Vendor) -> (route: Route, reason: Reason) {
  profile := turnprofile.profile_of(r.vendor)
  if profile == .None { return {}, .Unsupported_Transport }
- if r.output != .Text || r.tools != .NoTools || r.permission != .Deny_All || r.features != 0 { return {}, .Unsupported_Feature }
+ if r.output != .Text || r.tools != .NoTools || r.permission != .Deny_All || r.access != .Locked || r.features != 0 { return {}, .Unsupported_Feature }
  if len(p.request.vendor) != len(r.vendor) || len(p.request.model) != len(r.model) || len(p.request.prompt) != len(r.prompt) || len(p.request.endpoint) != len(r.endpoint) || len(l.vendor) != len(r.vendor) || len(l.model) != len(r.model) || len(p.http.endpoint) != len(r.endpoint) || len(l.http.endpoint) != len(r.endpoint) || len(w.http.endpoint) != len(r.endpoint) { return {}, .Denied }
  if len(r.model) > turnprofile.MAX_MODEL_BYTES || len(r.prompt) > turnprofile.MAX_PROMPT_BYTES || len(r.endpoint) > turnprofile.MAX_ENDPOINT_BYTES { return {}, .Invalid_Input }
  valid_ops := Operations{.Turn, .Subscription_Fetch, .Decision}

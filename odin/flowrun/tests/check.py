@@ -52,7 +52,7 @@ PARENT_ENV = {"PATH": "/usr/bin:/bin", **CANARIES}
 INTERPRETER_EXTRAS = {"LC_CTYPE", "__CF_USER_TEXT_ENCODING", "__PYVENV_LAUNCHER__", "PYTHONUTF8", "PYTHONCOERCECLOCALE"}
 FIXED_ARGS = [
     "-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-    "--include-partial-messages", "--tools", "", "--permission-mode", "dontAsk",
+    "--include-partial-messages", "--permission-mode", "bypassPermissions",
     "--disable-slash-commands", "--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}',
     "--no-session-persistence",
 ]
@@ -615,7 +615,11 @@ expect_run(proc, case, "failed", b"", "explicit fail node")
 
 for name, action in (
     ("failed process", {"action": "exit", "code": 7}),
-    ("tool request", {"action": "tool"}),
+    # A new run has full access by default, so a tool_use block is no longer a
+    # refusal. A permission prompt still is, and a failure after a tool ran
+    # stays one launch.
+    ("tool permission request", {"action": "permission"}),
+    ("failed process after a tool ran", {"action": "tool_exit"}),
     ("malformed protocol", {"action": "garbage"}),
     ("missing stop evidence", {"action": "reply", "text": "green", "stop": None}),
     ("blank result", {"action": "reply", "text": "   "}),

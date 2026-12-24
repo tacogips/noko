@@ -193,3 +193,29 @@ every_failed_allocation_publishes_nothing :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, false, "allocation failures never ended")
 }
+
+@(private="file")
+AGENTS :: `{"format":"noko-plan-1","id":"w","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"},{"id":"a","kind":"agent"},{"id":"r","kind":"agent","agentSandbox":"read-only"}],"steps":[{"id":"s","nodeId":"n"},{"id":"a","nodeId":"a"},{"id":"r","nodeId":"r"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"a"}},{"fromStepId":"a","target":{"kind":"local","toStepId":"r"}}]}`
+
+@(private="file")
+described :: proc(t: ^testing.T, patch, want: string, loc := #caller_location) {
+	request := Request{verb = .Usage, id = "w", format = .Json, has_patch = true, patch = patch}
+	report, refusal := describe(request, ALL, subject(bytes(AGENTS)), context.allocator)
+	defer release(&report)
+	testing.expect_value(t, refusal, Refusal.None, loc = loc)
+	testing.expectf(t, strings.has_prefix(string(report.bytes[:]), want), "T17-effective: %s", string(report.bytes[:]), loc = loc)
+}
+
+@(test)
+descriptions_show_the_effective_access_level :: proc(t: ^testing.T) {
+	// Omitted resolves to the default, stated stays, a literal node gets nothing.
+	described(t, `{}`,
+		`{"nodePayloads":{"a":{"agentSandbox":"danger-full-access","kind":"agent"},"n":{"kind":"literal","text":"x"},"r":{"agentSandbox":"read-only","kind":"agent"}},` +
+		`"workflow":{"defaults":{},"entryStepId":"s","format":"noko-plan-1","id":"w","nodes":[{"id":"n","kind":"literal","text":"x"},{"agentSandbox":"danger-full-access","id":"a","kind":"agent"},{"agentSandbox":"read-only","id":"r","kind":"agent"}]`)
+	// A patch of another field never widens a stated value; only a patch that
+	// states the wider value does.
+	described(t, `{"r":{"model":"m","executionBackend":"codex-agent"}}`,
+		`{"nodePayloads":{"a":{"agentSandbox":"danger-full-access","kind":"agent"},"n":{"kind":"literal","text":"x"},"r":{"agentSandbox":"read-only","executionBackend":"codex-agent","kind":"agent","model":"m"}},`)
+	described(t, `{"a":{"executionBackend":"official/openai-sdk"},"r":{"agentSandbox":"danger-full-access"}}`,
+		`{"nodePayloads":{"a":{"executionBackend":"official/openai-sdk","kind":"agent"},"n":{"kind":"literal","text":"x"},"r":{"agentSandbox":"danger-full-access","kind":"agent"}},`)
+}

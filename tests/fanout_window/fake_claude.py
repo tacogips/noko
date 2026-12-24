@@ -30,6 +30,13 @@ MODEL = "claude-sonnet-5-6"
 WAIT_LIMIT = 40.0
 
 
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+def permission_echo():
+    if "--permission-mode" not in sys.argv[:-1]:
+        return {}
+    return {"permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1]}
+
+
 def append(line):
     fd = os.open(os.path.join(RECORD, "ledger.log"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     os.write(fd, (line + "\n").encode())
@@ -95,7 +102,7 @@ def main():
     append(f"finish {k} {pid}")
     usage = {"input_tokens": 3, "cache_creation_input_tokens": 4, "cache_read_input_tokens": 5, "output_tokens": 2}
     model = MODEL
-    emit({"type": "system", "subtype": "init", "session_id": "s", "model": model})
+    emit({"type": "system", "subtype": "init", "session_id": "s", "model": model, **permission_echo()})
     emit({"type": "stream_event", "session_id": "s", "event": {
         "type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}})
     emit({"type": "assistant", "session_id": "s", "message": {

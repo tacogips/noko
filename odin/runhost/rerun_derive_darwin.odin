@@ -159,11 +159,11 @@ derive_seal :: proc(s: ^Session, w: ^Derive_Work, sel: ^Selection, parent: rs.He
 	if !selection_lineage(sel, &w.lineage) {return {}, false}
 	limit, admitted := tr.rerun_limit(req.max_steps, parent.limit, w.lineage.base_used)
 	if !admitted || limit != w.lineage.limit {return {}, false}
-	binding, manifest, built := derived_binding_build(w.lineage)
+	binding, manifest, built := derived_binding_build(w.lineage, s.rule)
 	if !built {return {}, false}
 	s.binding_bytes, w.manifest = binding, manifest
 	if r := derived_seed_reconstruct(&w.derived, s.root_fd, s.device, s.binding_bytes[:], w.manifest[:], s.plan); r != .None {return {}, false}
-	return lineage_header(&w.lineage, w.manifest[:])
+	return lineage_header(&w.lineage, w.manifest[:], s.rule)
 }
 
 @(private)
@@ -319,6 +319,9 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 	}
 	plan := admitted_plan(&s.admitted)
 	s.plan = plan
+	// A child takes its parent's rule, so a child of a legacy run stays locked.
+	s.rule = pinfo.rule
+	apply_access_rule(plan, s.rule)
 	// The child never inherits a live capability. The supplied grant must
 	// reproduce exactly the fingerprint the parent sealed.
 	grant := grant_fingerprint(req.has_grant, req.grant)
@@ -327,6 +330,7 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 		return
 	}
 	s.has_grant, s.grant, s.binding_fp = req.has_grant, req.grant, grant
+	if refuse_access(s, out, plan) {return}
 	header, sealed := derive_seal(s, w, sel, parent, grant, now, boot, req)
 	if !sealed {
 		report_error(out, "internal_validate")
@@ -368,14 +372,14 @@ derive_run :: proc(s: ^Session, w: ^Derive_Work, req: Derive_Request, result: ^D
 // The manifest is pinned and the hook checks it against the binding and the
 // grant commitment the binding stores. Failure is the ordinary policy refusal.
 @(private)
-derived_reopen_check :: proc(host: i32, device: u64, binding: ^[BINDING_BYTES]u8) -> bool {
+derived_reopen_check :: proc(host: i32, device: u64, binding: ^[BINDING_BYTES]u8) -> (Access_Rule, bool) {
 	header, _, fingerprint, decoded := decode_binding(binding[:])
-	if !decoded {return false}
+	if !decoded {return {}, false}
 	pinned: Pinned_Manifest
-	if derived_manifest_open(host, device, binding, &pinned) != .None {return false}
+	if derived_manifest_open(host, device, binding, &pinned) != .None {return {}, false}
 	defer derived_manifest_close(&pinned)
 	value, checked := derived_binding_check(binding[:], derived_manifest_slice(&pinned), header.identity.definition, fingerprint)
-	return checked && value.kind == .Derived
+	return value.rule, checked && value.kind == .Derived
 }
 
 // The single reader entry for a stored binding. A derived binding (NOKODRV1)
@@ -391,8 +395,9 @@ verify_binding_any :: proc(host: i32, device: u64, binding: ^[BINDING_BYTES]u8) 
 	}
 	header, boot, fingerprint, decoded := decode_binding(binding[:])
 	if !decoded {return {}, nil, .Corrupt}
-	if !derived_reopen_check(host, device, binding) {return {}, nil, .Policy}
-	return Binding_Info{header = header, boot = boot, fingerprint = fingerprint, kind = .Ordinary, version = .Legacy}, nil, .None
+	rule, checked := derived_reopen_check(host, device, binding)
+	if !checked {return {}, nil, .Policy}
+	return Binding_Info{header = header, boot = boot, fingerprint = fingerprint, kind = .Ordinary, version = .Legacy, rule = rule}, nil, .None
 }
 
 // Rebuild the head of a derived child through the same checked seed as

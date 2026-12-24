@@ -13,7 +13,7 @@ no_clock :: proc(ctx: rawptr) -> u64 {return 0}
 
 @(private)
 selected_preflight :: proc(p: ^fp.Plan, ordinal: fp.Step_Index, caps: fp.Capabilities, cfg: fr.Run_Config, host: fr.Host) -> fp.Diagnostic {
- if d := preflight(p, caps, cfg, host); d.code != .None {return d}
+ if d := preflight(p, caps, cfg, host, only = ordinal); d.code != .None {return d}
  st, found := fp.step(p, ordinal)
  if !found {return config_error(.Usage, "step")}
  // A worker or join needs live wave state that a single call cannot supply.

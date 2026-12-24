@@ -10,19 +10,24 @@ DEPS = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
 CORE = "odin/flowplan"
 REPLAY = CORE + "/replay"
 RAVEN = "vendor/raven/quint-odin"
+ACCESS = "odin/agentaccess"
 FORBID = ("odin/flowrun", "odin/flowgraph", "odin/adapter", "vendor/miko")
 SYSTEM = {"/usr/lib/libSystem.B.dylib",
           "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation"}
+# The consumer compares against the independent workflow runner, whose import
+# closure also links CoreFoundation (it does so on the base commit 685771e).
+# Only that binary may; the compiler and replay closures may not.
+CONSUMER_SYSTEM = {"/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"}
 
 
-def linked(output):
+def linked(output, extra=frozenset()):
     lines = output.splitlines()
     if not lines or not lines[0].endswith(":"):
         raise ValueError("missing otool header")
     names = set()
     for row in lines[1:]:
         path, sep, _ = row.strip().partition(" (compatibility version ")
-        if not sep or path not in SYSTEM:
+        if not sep or (path not in SYSTEM and path not in extra):
             raise ValueError(f"unexpected linked dependency {row}")
         names.add(path)
     if "/usr/lib/libSystem.B.dylib" not in names:
@@ -48,7 +53,8 @@ def verify():
         command("revision", "git", "rev-parse", "HEAD")
         command("pins", "git", "submodule", "status", "--recursive")
         flags = [arg for path in FORBID for arg in ("--forbid", path)]
-        for label, entry, expected in (("compiler", CORE, {CORE}), ("replay", REPLAY, {CORE, REPLAY, RAVEN})):
+        for label, entry, expected in (("compiler", CORE, {CORE, ACCESS}),
+                                       ("replay", REPLAY, {CORE, REPLAY, RAVEN, ACCESS})):
             observed = command(label, sys.executable, "-B", DEPS, entry, *flags)
             if set(observed.splitlines()) != expected:
                 raise ValueError(f"{label} source boundary changed: {observed}")

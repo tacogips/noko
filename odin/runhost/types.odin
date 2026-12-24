@@ -84,6 +84,10 @@ BINDING_MAGIC_REVIEW :: "NOKOHSR1"
 REVIEW_BINDING_REJECTED :: "review_binding"
 BINDING_BYTES :: 232
 POLICY_PREFIX :: "noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
+// The current generation: agents run at their stated or default level. The
+// same length keeps the 129-byte preimage.
+POLICY_PREFIX_V2 :: "noko-local-v1/runhost-2/node-access/stated-or-default"
+#assert(len(POLICY_PREFIX_V2) == len(POLICY_PREFIX))
 
 // Pure argv result. Strings borrow argv; nothing is opened by parsing.
 Request :: struct {
@@ -249,6 +253,9 @@ View :: struct {
 	pending_prompt:  [fr.MAX_QUESTION_PROMPT_BYTES]u8,
 	pending_prompt_len: int,
 	// Version two only. Version one views never carry these fields.
+	// "agentAccess" of the applied plan, empty for a plan without agents.
+	agent_access:    [ACCESS_JSON_MAX]u8,
+	agent_access_n:  int,
 	v2:              bool,
 	paused:          bool,
 	pending:         [MAX_PENDING]Pending_View,
@@ -292,6 +299,8 @@ Report :: struct {
 	has_resolution: bool,
 	// Reconcile only. True when this command committed the operator failure.
 	reconciled: bool,
+	// Set with code access_unsupported: the refused node, route and level.
+	access:     Access_Detail,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in

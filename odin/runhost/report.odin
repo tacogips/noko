@@ -1,5 +1,7 @@
 package runhost
 
+import "../agentaccess"
+
 // Compact LF-terminated JSON views on stdout (design.md "Command boundary").
 // Fixed field order; unsigned values as decimal strings; hashes lowercase
 // hex; enum names lowercase snake case. No payloads, paths or secrets.
@@ -281,6 +283,11 @@ render_view_json :: proc(b: ^Builder, v: View) {
 	if v.v2 {
 		render_v2_fields(b, v)
 	}
+	if v.agent_access_n > 0 {
+		bput(b, ",\"agentAccess\":")
+		access := v.agent_access // a parameter is not addressable
+		bput(b, string(access[:v.agent_access_n]))
+	}
 	bput(b, "}\n")
 }
 
@@ -381,13 +388,21 @@ write_error_line :: proc(out: ^Report, platform: Platform) -> bool {
 	// `noko: workflow VERB: CODE` plus LF; unknown commits append the exact
 	// predecessor and proposed coordinates on the same line.
 	b: Builder
-	buf: [256]u8
+	buf: [512]u8
 	b.buf = buf[:]
 	b.ok = true
 	bput(&b, "noko: workflow ")
 	bput(&b, out.verb)
 	bput(&b, ": ")
 	bput(&b, report_code(out))
+	if out.access.set {
+		bput(&b, " node=")
+		bput(&b, string(out.access.node[:out.access.node_len]))
+		bput(&b, " route=")
+		bput(&b, out.access.route)
+		bput(&b, " agentSandbox=")
+		bput(&b, agentaccess.name(out.access.level))
+	}
 	if out.has_unknown {
 		bput(&b, " id=")
 		bput_u64(&b, out.unknown_id)

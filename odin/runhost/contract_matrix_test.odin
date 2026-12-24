@@ -207,7 +207,7 @@ window_store_refuses_substitutions_without_launch :: proc(t: ^testing.T) {
 	script := `#!/bin/sh
 /bin/cat >/dev/null
 printf 'x\n' >> "$HOME/starts"
-printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1"}'
+printf '%s\n' '{"type":"system","subtype":"init","session_id":"sess-1","model":"claude-test-1","permissionMode":"bypassPermissions"}'
 printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"sess-1","result":"ok","total_cost_usd":0.5,"usage":{"input_tokens":3,"cache_creation_input_tokens":4,"cache_read_input_tokens":5,"output_tokens":2},"modelUsage":{"claude-test-1":{"contextWindow":200000}},"stop_reason":"end_turn"}'
 `
 	if !testing.expect(t, os.write_entire_file(exe, transmute([]u8)script) == nil) {return}

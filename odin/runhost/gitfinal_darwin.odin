@@ -231,6 +231,7 @@ gf_rebuild :: proc(s: ^Session, id: u64, revision: u64, digest: [32]u8, d: ^Gf_D
 	// Monitored runs are not finalized by this reader; refuse before any state.
 	if info.kind == .Monitored {return .Missing_Evidence}
 	header, boot, fp := info.header, info.boot, info.fingerprint
+	s.rule = info.rule
 	if header.identity.run_id != id {return .Missing_Evidence}
 	if stored, has := pin.?; has {
 		s.has_pin = true
@@ -516,7 +517,7 @@ gf_finalize :: proc(s: ^Session, a: ^Gf_Args, receipt: Receipt_Data, state: ^Gf_
 	if derived.active {
 		// The persisted policy of the child must be the recomputed derived one.
 		derived.expected.generation, derived.observed.generation = expected, gf_generation(term, s.summary.digest)
-		derived.expected.generation.policy = rs.derived_policy(derived.expected.lineage, derived.lineage.grant, derived.lineage.commitment)
+		derived.expected.generation.policy = rs.derived_policy(derived.expected.lineage, derived.lineage.grant, derived.lineage.commitment, s.rule == .Node_Access_V2)
 		if r := gf.derived_eligible(derived.expected, derived.observed, derived.approval); r != .None {return gf_fail(r)}
 	}
 	ref := string(a.req.ref[:a.req.ref_len])

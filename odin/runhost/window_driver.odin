@@ -486,6 +486,7 @@ window_drive_dispatch_one :: proc(d: ^Window_Driver, key: rs.Key) -> Wd_Next {
 		step_id = fr.plan_step_id(j.env.plan, key.ticket.step),
 		node_id = fr.plan_node_id(j.env.plan, key.ticket.step),
 		input   = input,
+		access  = effect_access(s.rule, j.env.plan, key.ticket.step),
 	}
 	job, started := fr.effect_pool_begin(s.pool, eff, &s.grant)
 	if !started {

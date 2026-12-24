@@ -165,20 +165,30 @@ build_binding_catalog :: proc(kind: Binding_Kind, header: rs.Header, boot: [16]u
 // definition must equal SHA-256 of source and revision per the design, so the
 // caller passes the revision it verified. Any changed coordinate fails.
 catalog_binding_policy_ok :: proc(bytes: []u8, snapshot: []u8, revision, instance: [32]u8) -> bool {
+	_, ok := catalog_binding_policy_rule(bytes, snapshot, revision, instance)
+	return ok
+}
+
+catalog_binding_policy_rule :: proc(bytes: []u8, snapshot: []u8, revision, instance: [32]u8) -> (Access_Rule, bool) {
 	kind := catalog_binding_kind(bytes)
 	if kind == .Invalid {
-		return false
+		return {}, false
 	}
 	// decode_binding refuses these magics by design.
 	h, boot, fp, ok := decode_binding_catalog(bytes)
 	if !ok {
-		return false
+		return {}, false
 	}
 	c, cok := catalog_snapshot_decode(snapshot)
 	if !cok || h.identity.definition != revision {
-		return false
+		return {}, false
 	}
-	base := policy_digest(fp, boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms)
-	want, wok := catalog_policy_digest(kind, c, revision, instance, base)
-	return wok && want == h.identity.policy
+	for rule in ([2]Access_Rule{.Node_Access_V2, .Locked_V1}) {
+		base := policy_digest(fp, boot, h.limit, h.start_ms, h.deadline_ms, h.stall_ms, rule)
+		want, wok := catalog_policy_digest(kind, c, revision, instance, base)
+		if wok && want == h.identity.policy {
+			return rule, true
+		}
+	}
+	return {}, false
 }

@@ -111,6 +111,8 @@ parse_protocol_profile :: proc "contextless" (id: string) -> (Route, bool) {
 Permission :: enum u8 {
 	Unspecified,
 	Deny_All,
+	// The step runs tools at exactly Step.access. Appended.
+	Node_Access,
 }
 
 Feature :: enum u8 {
@@ -154,6 +156,9 @@ Authorization :: struct {
 	cursor: Cursor_Grant,
 	// Trusted HTTP grant, HTTP routes only. Zero on every other route.
 	http: Http_Grant,
+	// The tool level granted by the host. Zero is Locked. Set only through
+	// authorize_access.
+	access: agent.Access_Level,
 }
 
 // One host grant for the standalone Cursor CLI route: the launcher, the three
@@ -352,6 +357,8 @@ Step :: struct {
 	system_prompt: string, // optional
 	tools:         agent.Tool_Policy, // only the zero value .NoTools is accepted
 	requested:     bit_set[Feature;u16], // set by the host decoder; must be empty
+	// Zero is Locked. permission is Deny_All exactly when this is Locked.
+	access:        agent.Access_Level,
 }
 
 // Optional one-shot callback. The adapter calls it once, from the stepping
@@ -450,6 +457,8 @@ Reason :: enum u8 {
 	Unverified,
 	Invalid_Result,
 	Contract_Violation,
+	// The route cannot express the stated access level. Appended.
+	Access_Unsupported,
 }
 
 Category :: enum u8 {
@@ -548,6 +557,9 @@ Step_Outcome :: struct {
 	usage:           agent.Usage, // zero unless reason == .None
 	evidence:        bit_set[Evidence;u16],
 	counts:          Counts,
+	// A tool started during the turn, or may have at a tool level. Such a turn
+	// that did not succeed has an unknown outcome.
+	tools_ran:       bool,
 }
 
 // Releases result_text with the allocator that was given to run_step and zeroes
@@ -579,7 +591,7 @@ reason_category :: proc(r: Reason) -> Category {
 		return .None
 	case .Duplicate_Dispatch, .Authorization_Mismatch, .Unsupported_Route, .Permission_Required,
 	     .Permission_Escalation, .Tools_Unavailable, .Unsupported_Feature, .Environment_Not_Allowed,
-	     .Permission_Denied, .Capability_Blocked, .Tool_Stop:
+	     .Permission_Denied, .Capability_Blocked, .Tool_Stop, .Access_Unsupported:
 		return .Policy_Blocked
 	case .Invalid_Driver, .Invalid_Identity, .Invalid_Prompt, .Invalid_Model, .Invalid_Executable,
 	     .Invalid_Working_Dir, .Invalid_Environment, .Invalid_Limits, .Driver_Rejected:
@@ -640,6 +652,7 @@ reason_message :: proc(r: Reason) -> string {
 	case .Unverified:              return "stop reason is missing or unknown"
 	case .Invalid_Result:          return "result text is not valid UTF-8"
 	case .Contract_Violation:      return "call order contract violated"
+	case .Access_Unsupported:      return "route cannot express the access level"
 	}
 	return "unknown reason"
 }

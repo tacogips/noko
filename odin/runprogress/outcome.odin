@@ -54,7 +54,8 @@ job_scalars :: proc(j: fr.Job_Scalars) -> Scalars {
 	return Scalars {
 		reason = j.reason,
 		cleanup = j.cleanup,
-		unknown_outcome = j.unknown_outcome,
+		// A tool that ran leaves work outstanding, so a stopped turn is never replaced.
+		unknown_outcome = j.unknown_outcome || j.tools_ran,
 		turn_ran = j.turn_ran,
 		terminal_receipt = j.turn_completed,
 	}

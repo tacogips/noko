@@ -80,6 +80,18 @@ window_reopen :: proc(s: ^Session, out: ^Report, binding: []u8) {
 		report_error(out, "internal")
 		return
 	}
+	s.rule = re.rule
+	apply_access_rule(view.plan, s.rule)
+	s.window_plan = view.plan
+	defer s.window_plan = nil
+	// Before any repair or child.
+	if auth == .Granted {
+		grant := req.grant
+		if r := fr.grant_access_check(view.plan, &grant); r.refused {
+			report_access(out, r)
+			return
+		}
+	}
 	j: Window_Journal
 	defer window_journal_release(&j)
 	if !window_journal_init(&j, s, view, s.a) {

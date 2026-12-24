@@ -10,6 +10,8 @@ Code :: enum u8 {
 	Missing_Entry, Missing_Node, Unused_Node, Missing_Source, Ambiguous_Route,
 	Invalid_Guard, Missing_Target, Role_Conflict, Invalid_Entry, Cycle,
 	Unreachable, Projection_Limit, Invalid_Policy, Internal, Usage, Denied,
+	// A granted route cannot express a node's access level. Appended.
+	Unsupported_Access,
 }
 
 Phase :: enum u8 {None, Syntax, Schema, Resolution, Graph, Admission, Execution}
@@ -58,6 +60,7 @@ safe_field :: proc(key: string) -> string {
 		"maxIssues","name","type","default","nodeId","input","failurePolicy","kind","placement","role","text",
 		"param","value","fromStepId","target","toStepId","equals","otherwise","targetStepId","joinStepId",
 		"fanoutDecl","items","concurrency","window","question","item","prompt","response","required",
+		"agentSandbox",
 	}) {
 		if name == key {return name}
 	}
@@ -172,7 +175,7 @@ prepare_diagnostic :: proc(p: ^Preparation, e: Prepare_Error) -> (d: Diagnostic)
 // buffer makes short destinations and invalid externally-constructed values
 // fail without modifying the destination or allocating.
 format_diagnostic :: proc(d: Diagnostic, dst: []u8) -> (int, bool) {
- if int(d.code) > int(Code.Denied) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Agent) {return 0, false}
+ if int(d.code) > int(Code.Unsupported_Access) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Agent) {return 0, false}
  buf: [8192]u8
  n := len(fmt.bprintf(buf[:], "%v %v %v ", d.phase, d.code, d.denial))
  ok: bool

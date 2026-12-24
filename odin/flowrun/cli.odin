@@ -49,6 +49,20 @@ report :: proc(h: Cli_Host, code: Code) -> bool {
 	return h.write(h.ctx, .Err, string(buf[:n + 1]))
 }
 
+@(private)
+report_access :: proc(h: Cli_Host, r: Access_Refusal) {
+	buf: [512]u8
+	n := copy(buf[:], PREFIX)
+	text := access_refusal_text(buf[n:len(buf) - 1], r)
+	if text == "" {
+		_ = report(h, .Access_Unsupported)
+		return
+	}
+	n += len(text)
+	buf[n] = '\n'
+	_ = h.write(h.ctx, .Err, string(buf[:n + 1]))
+}
+
 // Returns the process exit code. Reporting never changes the decision.
 execute :: proc(args: []string, h: Cli_Host, a: mem.Allocator) -> int {
 	req, code := decide(args)
@@ -90,9 +104,19 @@ execute :: proc(args: []string, h: Cli_Host, a: mem.Allocator) -> int {
 	}
 
 	res: Run_Result
+	refusal: Access_Refusal
+	if req.has_grant {
+		refusal = grant_access_check(plan, &req.grant)
+	}
 	if plan.agents > 0 && !req.has_grant {
 		// Missing authority is decided before any signal or worker exists.
 		code = .Denied
+	} else if refusal.refused {
+		// Reported while the plan still owns the node ID.
+		code = .Access_Unsupported
+		report_access(h, refusal)
+		plan_release(&plan)
+		return exit_code(code)
 	} else if !h.arm(h.ctx) {
 		code = .Io
 	} else {

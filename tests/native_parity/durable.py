@@ -6,7 +6,7 @@ The policy formulas follow odin/runhost/pure.odin and binding_plan.odin.
 import hashlib
 import struct
 
-PREFIX = b"noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
+PREFIX = b"noko-local-v1/runhost-2/node-access/stated-or-default"
 PLAN_TAG = b"noko-durable-plan-1"
 PLAN_MAGIC = b"NOKOPLN1"
 LEGACY_MAGIC = b"NOKOHST1"

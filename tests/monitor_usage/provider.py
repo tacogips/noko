@@ -23,6 +23,13 @@ RECORD = "__RECORD__"
 COST = "absent"
 
 
+# The real CLI echoes its permission mode, and a tool level requires the echo.
+def permission_echo():
+    if "--permission-mode" not in sys.argv[:-1]:
+        return {}
+    return {"permissionMode": sys.argv[sys.argv.index("--permission-mode") + 1]}
+
+
 def path(name):
     return os.path.join(RECORD, name)
 
@@ -72,7 +79,7 @@ def main():
         plan = path("plan-default")
     with open(plan) as handle:
         actions = [line.rstrip("\n") for line in handle if line.strip()]
-    emit({"type": "system", "subtype": "init", "session_id": "s", "model": "m"})
+    emit({"type": "system", "subtype": "init", "session_id": "s", "model": "m", **permission_echo()})
     for line in actions:
         verb, _, arg = line.partition(" ")
         if verb == "cost":

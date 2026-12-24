@@ -1,6 +1,7 @@
 package flowplan
 
 import "core:mem"
+import "../agentaccess"
 
 Plan :: distinct rawptr
 Param_Index :: distinct u32
@@ -27,6 +28,7 @@ Backing :: struct {
 	workflow: Span,
 	nodes, steps: [128]Stored_Id,
 	roles: [128]Role,
+	access: [128]agentaccess.Access, // agent nodes only; zero elsewhere
 	deps: [64]Stored_Id,
 	params: [64]Stored_Id,
 	param_sizes: [64]u32,
@@ -101,6 +103,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		if node_kind(s,obj) == .Agent {
 			role := lookup_member(s,obj,"role")
 			b.roles[i] = .Reviewer if role != 0 && decoded(s,role) == "reviewer" else .Assistant
+			b.access[i] = node_access(p,row)
 		}
 		if d := add_requirements(p,b,obj); d.code != .None {return d}
 	}
@@ -116,6 +119,27 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		return d
 	}
 	return {}
+}
+
+// The effective level of the final record of one agent node. A derived layer
+// replaces a whole node record, so a silent derived node keeps the level of the
+// nearest layer that states one for the same agent node. A base that says
+// read-only is never widened by silence. The default applies only when no layer
+// states a value.
+@(private)
+node_access :: proc(p: ^Preparation, row: Record) -> agentaccess.Access {
+	s, m := &p.schema, &p.merged
+	stated := lookup_member(s,row.decl.token,agentaccess.KEY)
+	for k := int(m.depth)-1; k >= 0 && stated == 0; k -= 1 {
+		for decl in s.layers[m.order[k]].nodes {
+			if decl.id != row.decl.id || node_kind(s,decl.token) != .Agent {continue}
+			stated = lookup_member(s,decl.token,agentaccess.KEY)
+			break
+		}
+	}
+	// The schema pass accepted every stated value of every layer.
+	access, _ := agentaccess.resolve(decoded(s,stated) if stated != 0 else "", stated != 0)
+	return access
 }
 
 // Publish only after complete validation. The tape and all temporary borrowed

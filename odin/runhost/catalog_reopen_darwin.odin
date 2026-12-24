@@ -46,14 +46,15 @@ verify_catalog_binding :: proc(s: ^Session, host_fd: i32, device: u64, bytes: []
 	if sr != .None {
 		return {}, nil, sr
 	}
-	if !catalog_binding_policy_ok(bytes, snap[:n], h.identity.definition, instance) {
+	rule, matched := catalog_binding_policy_rule(bytes, snap[:n], h.identity.definition, instance)
+	if !matched {
 		return {}, nil, .Policy
 	}
 	s.is_catalog = true
 	copy(s.cat_snap[:], snap[:n])
 	s.cat_snap_n = n
 	pin = instance
-	info = {header = h, boot = boot, fingerprint = fp, kind = kind, version = .Plan_1}
+	info = {header = h, boot = boot, fingerprint = fp, kind = kind, version = .Plan_1, rule = rule}
 	return info, pin, .None
 }
 

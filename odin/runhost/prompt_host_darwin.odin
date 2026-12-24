@@ -195,6 +195,7 @@ prompt_host_create :: proc(root: string, source: []u8, run_id: u64, boot: [16]u8
 	policy, sealed := prompt_seal_policy(run_id, sha256(source), commitment, boot, now_ms, cfg)
 	if !sealed {return nil, .Invalid}
 	host.policy = policy
+	apply_access_rule(host.plan, policy.rule)
 	manifest, encoded := prompt_manifest_encode(policy)
 	binding, bound := build_binding_v5(policy)
 	if !encoded || !bound {return nil, .Invalid}
@@ -256,6 +257,7 @@ prompt_load :: proc(h: ^Prompt_Host, run_id: u64) -> st.Reason {
 	if sr != .None {return sr}
 	if sha256(source[:sn]) != policy.header.identity.definition {return .Corrupt}
 	if !prompt_compile(h, source[:sn]) {return .Corrupt}
+	apply_access_rule(h.plan, policy.rule)
 	prompt_arm_result(h)
 	return .None
 }
@@ -588,6 +590,7 @@ prompt_session :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	s.head, s.stamp, s.plan = h.head, h.stamp, h.plan
+	s.rule = h.policy.rule
 	fill_view(s, out)
 	// The host still owns both and releases them.
 	s.head, s.stamp, s.plan = nil, {}, nil

@@ -1,0 +1,17 @@
+# route	locked	read-only	workspace-write	danger-full-access
+# 1 expressible, 0 refused. Typed from Miko's document
+# vendor/miko/docs/migration/miko-full-access.md, not from Noko code.
+claude-code	1	1	1	1
+codex	1	1	1	1
+cursor	1	1	0	1
+pi-rpc	1	1	0	1
+antigravity	1	0	0	1
+cursor-acp	1	0	0	1
+kiro-acp	1	0	0	1
+opencode-acp	1	0	0	1
+muse-acp	1	0	0	1
+cursor-api	1	0	0	0
+openai	1	0	0	0
+anthropic	1	0	0	0
+gemini	1	0	0	0
+openrouter	1	0	0	0

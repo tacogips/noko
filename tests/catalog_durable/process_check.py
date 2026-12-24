@@ -93,7 +93,7 @@ RUN = 1
 MAGIC_ORDINARY, MAGIC_MODEL, MAGIC_PROFILE = b"NOKOCAT1", b"NOKOCAT2", b"NOKOCAT3"
 MAGIC_PLAN, MAGIC_LEGACY, MAGIC_UNKNOWN = b"NOKOPLN1", b"NOKOHST1", b"NOKOCAT9"
 POLICY_TAG = b"noko-catalog-durable-1"
-POLICY_PREFIX = b"noko-local-v1/runhost-1/claude-code/deny-all/no-tools"
+POLICY_PREFIX = b"noko-local-v1/runhost-2/node-access/stated-or-default"
 # Binding layout (pure.odin): magic, 144-byte header, boot, fingerprint, checksum.
 BINDING_LEN, CHECKED_LEN = 232, 200
 HDR = slice(8, 152)
@@ -587,7 +587,13 @@ def verify_view(job, r, rid, token, source, pairs, binding, what, launches):
     w = f"{job.label}/{job.name} {what}"
     v = view_of(r)
     check(r.returncode == 0 and r.stderr == "", f"{w}: exit 0 and empty stderr: rc={r.returncode} {r.stderr[:120]!r}")
-    check(set(v) == VIEW_KEYS, f"{w}: exact report keys: {sorted(set(v) ^ VIEW_KEYS)}")
+    # A newly created run reports the level of every agent node; these sources
+    # state none, so each is the default.
+    access = [{"node": n["id"], "agentSandbox": "danger-full-access", "source": "default"}
+              for n in json.loads(source)["nodes"] if n["kind"] == "agent"]
+    keys = VIEW_KEYS | ({"agentAccess"} if access else set())
+    check(set(v) == keys, f"{w}: exact report keys: {sorted(set(v) ^ keys)}")
+    check(v.get("agentAccess", []) == access, f"{w}: effective agent access: {v.get('agentAccess')}")
     check(v.get("id") == str(rid) and v.get("planRevision") == revision_of(source).hex()
           and v.get("planInstance") == instance_of(source, pairs).hex() and v.get("snapshot") == token,
           f"{w}: reports id, planRevision, planInstance and the exact snapshot token")

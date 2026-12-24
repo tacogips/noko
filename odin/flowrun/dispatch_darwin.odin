@@ -3,9 +3,9 @@ package flowrun
 
 // One closed adapter dispatch for both Darwin worker paths (the standalone
 // Job path and the planhost/runhost Agent_Rec path). The route comes from the
-// per-job Grant: Claude Code, Codex or Antigravity. Every route keeps
-// Deny_All and NoTools, an explicit environment and exactly the projected
-// prompt bytes. Provider protocols stay in Miko behind the adapter.
+// per-job Grant: Claude Code, Codex or Antigravity. Every route runs at the
+// effect's access level (Deny_All when Locked) with NoTools policy, an explicit
+// environment and exactly the projected prompt bytes. Provider protocols stay in Miko behind the adapter.
 //
 // Profile-mode grants (child_per_dispatch) name a validated stable
 // PRIVATE_ROOT in `home`. Each dispatch creates a fresh exclusive child there,
@@ -174,6 +174,12 @@ evidence_emit :: proc(ctx: rawptr, event: agent.Event) -> bool {
 	return true
 }
 
+// A locked step keeps the Deny_All authorization; a tool level raises it.
+@(private)
+grant_level :: proc(auth: ^adapter.Authorization, level: agent.Access_Level) -> bool {
+	return level == .Locked || adapter.authorize_access(auth, level)
+}
+
 // Run one authorized dispatch. The caller maps the outcome and frees it.
 // On a refusal before launch the outcome carries the adapter reason, or
 // `.Failed` status is derived by the caller through map_outcome; a local
@@ -246,9 +252,13 @@ run_grant_step :: proc(
 		identity   = identity,
 		route      = route,
 		permission = .Deny_All,
+		access     = miko_access(eff.access),
 		model      = g.model,
 		prompt     = eff.input,
 		tools      = .NoTools,
+	}
+	if step.access != .Locked {
+		step.permission = .Node_Access
 	}
 	if g.effort_medium {
 		step.effort = .Medium
@@ -259,9 +269,20 @@ run_grant_step :: proc(
 		max_stream_bytes = MAX_STREAM_BYTES,
 		max_events       = MAX_EVENTS,
 	}
+	// A tool turn emits far more events than a locked answer. A prompt repair
+	// (turn_ms != 0) keeps the sealed agentpolicy ceiling.
+	if step.access != .Locked && job.turn_ms == 0 {
+		limits.max_events = adapter.DEFAULT_EVENTS
+		limits.max_stream_bytes = adapter.DEFAULT_STREAM_BYTES
+	}
+	// The grant could not express the level. Earlier checks refuse first.
+	unsupported := adapter.Step_Outcome{reason = .Access_Unsupported, category = .Policy_Blocked}
 	#partial switch g.route {
 	case .Claude_Code:
 		auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
+		if !grant_level(&auth, step.access) {
+			return unsupported, true
+		}
 		env := [2]agent.Env_Entry{{"HOME", home}, {"PATH", CHILD_PATH}}
 		launch := adapter.Launch{on_start = start, executable = g.executable, working_dir = g.working_dir, env = env[:]}
 		return adapter.run_claude_step(step, &auth, launch, limits, events, cancel, a), true
@@ -270,6 +291,9 @@ run_grant_step :: proc(
 			return {}, false
 		}
 		auth := adapter.authorize(identity, .Codex, .Deny_All)
+		if !grant_level(&auth, step.access) {
+			return unsupported, true
+		}
 		env := [2]agent.Env_Entry{{"HOME", home}, {"CODEX_HOME", home}}
 		launch := adapter.Launch {
 			on_start        = start,
@@ -284,6 +308,9 @@ run_grant_step :: proc(
 			return {}, false
 		}
 		auth := adapter.authorize_antigravity(identity, g.model)
+		if !grant_level(&auth, step.access) {
+			return unsupported, true
+		}
 		launch := adapter.Launch{on_start = start, executable = g.executable, working_dir = g.working_dir, scratch_root = home}
 		return adapter.run_antigravity_step(step, &auth, launch, limits, events, cancel, a), true
 	case .Pi_Rpc, .Cursor_Acp, .Kiro_Acp, .OpenCode_Acp, .Muse_Acp:
@@ -298,6 +325,9 @@ run_grant_step :: proc(
 			return adapter.Step_Outcome{reason = .Out_Of_Memory}, true
 		}
 		defer adapter.free_protocol_authorization(&auth, a)
+		if !grant_level(&auth, step.access) {
+			return unsupported, true
+		}
 		return adapter.run_protocol_step(step, &auth, limits, {}, cancel, a), true
 	}
 	return {}, false

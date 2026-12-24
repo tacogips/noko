@@ -15,6 +15,7 @@ import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 import flowgraph "../flowgraph"
+import "../agentaccess"
 
 Span :: struct {
 	off, len: u32,
@@ -44,6 +45,7 @@ Node :: struct {
 	id:   Span,
 	kind: Node_Kind,
 	text: Span,
+	access: agentaccess.Access, // agent nodes only; zero elsewhere
 }
 
 Step :: struct {
@@ -107,6 +109,21 @@ plan_node_id :: proc(p: ^Plan, step: u32) -> string {
 
 plan_node_kind :: proc(p: ^Plan, step: u32) -> Node_Kind {
 	return p.nodes[p.steps[step].node].kind
+}
+
+// The effective level of the step's node; Locked for a non-agent node.
+plan_step_access :: proc(p: ^Plan, step: u32) -> agentaccess.Level {
+	return p.nodes[p.steps[step].node].access.level
+}
+
+// Every agent node becomes agentaccess.legacy(). Called only for a record sealed
+// before agentSandbox existed, whose source must not be widened by the default.
+plan_lock_access :: proc(p: ^Plan) {
+	for &n in p.nodes[:p.n_nodes] {
+		if n.kind == .Agent {
+			n.access = agentaccess.legacy()
+		}
+	}
 }
 
 plan_literal :: proc(p: ^Plan, step: u32) -> string {
@@ -191,7 +208,7 @@ Parser :: struct {
 }
 
 @(private) ROOT_KEYS   := [?]string{"format", "id", "entryStepId", "nodes", "steps", "transitions"}
-@(private) NODE_KEYS   := [?]string{"id", "kind", "text"}
+@(private) NODE_KEYS   := [?]string{"id", "kind", "text", agentaccess.KEY}
 @(private) STEP_KEYS   := [?]string{"id", "nodeId"}
 @(private) TRANS_KEYS  := [?]string{"fromStepId", "target"}
 @(private) TARGET_KEYS := [?]string{"kind", "toStepId", "equals", "otherwise", "targetStepId", "joinStepId", "fanoutDecl"}
@@ -552,6 +569,8 @@ parse_node :: proc(ps: ^Parser, node: ^Node) -> bool {
 		return false
 	}
 	seen: u32
+	sandbox: [24]u8
+	sandbox_n: int
 	for {
 		k, st := pnext_key(ps, NODE_KEYS[:], &seen)
 		if st == .Bad {
@@ -579,6 +598,9 @@ parse_node :: proc(ps: ^Parser, node: ^Node) -> bool {
 			}
 		case 2:
 			node.text, ok = ptext(ps)
+		case 3:
+			// A longer value fails to decode; a non-string has no opening quote.
+			sandbox_n, ok = pdecode(ps, sandbox[:])
 		}
 		if !ok {
 			return false
@@ -586,6 +608,17 @@ parse_node :: proc(ps: ^Parser, node: ^Node) -> bool {
 	}
 	if seen & 3 != 3 {
 		return false
+	}
+	has_access := seen & 8 != 0
+	if has_access && node.kind != .Agent {
+		return false
+	}
+	if node.kind == .Agent {
+		access, good := agentaccess.resolve(string(sandbox[:sandbox_n]) if has_access else "", has_access)
+		if !good {
+			return false
+		}
+		node.access = access
 	}
 	has_text := seen & 4 != 0
 	return has_text == (node.kind == .Literal)
