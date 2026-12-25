@@ -139,6 +139,11 @@ It also creates drafts and, with `--allow-send`, sends (N35,
 `noko-gmail-write.md`); that code is type checked only, and its gate
 `verify:gmail-write` has not been run.
 There is no Docs or Calendar connector (N36, N38). Linux and Windows report
+Only Google has a sign-in and commands to list and revoke accounts. The shipped
+`noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
+and there is no Docs connector (N36). `noko calendar`
+([noko-calendar.md](noko-calendar.md)) reads and changes Google Calendar; it is
+not yet built, tested or used with a real account. Linux and Windows report
 `Unsupported`.
 Only Google has a sign-in and commands to list and revoke accounts. The shipped
 `noko gmail` still refuses every read because it does not call `google.lease`
