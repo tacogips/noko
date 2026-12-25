@@ -253,9 +253,10 @@ send :: proc(s: ^Session, txn, thread, text: string) -> Send_Report
 
 page_parse :: proc(body: []u8, room, user: string) -> (Page, bool) // pure
 receipt_parse :: proc(body: []u8) -> (string, bool)                // pure
-sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.Code)
-send_url :: proc(c: ^Config, txn: string) -> (string, transport.Code)
-send_body :: proc(thread, text: string) -> (string, bool)
+encode :: proc(b: ^strings.Builder, value: string) -> bool         // all of the value or nothing
+sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, bool)
+send_url :: proc(c: ^Config, txn: string) -> (string, bool)
+send_body :: proc(thread, text: string) -> string                  // empty when it cannot be built
 ```
 
 A URL value is 1 to 512 bytes without control characters and is percent encoded. Each URL and body is built in one

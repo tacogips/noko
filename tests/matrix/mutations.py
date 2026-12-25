@@ -19,10 +19,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import job_record  # noqa: E402
 
 LIMIT = 1800
-WORKERS = 3
+WORKERS = 2
 PACKAGES = ("specialist", "specialisthost", "specialistcli")
 HOST = "specialisthost"
 # label, package and file of the change, the text, its replacement, the test of
@@ -59,13 +61,16 @@ def private(path):
     return True
 
 
-def scratch_tmp(tree):
+def scratch_tmp(record, tree):
     """TMPDIR for the store tests: below the tree, else below the per-user
     temporary directory."""
     base = tree
     if not private(base / "x"):
-        out = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, stdout=subprocess.PIPE,
-                             stdin=subprocess.DEVNULL, timeout=LIMIT).stdout.decode().strip()
+        argv = ["getconf", "DARWIN_USER_TEMP_DIR"]
+        with record.command(argv) as entry:
+            done = subprocess.run(argv, check=True, stdout=subprocess.PIPE, stdin=subprocess.DEVNULL, timeout=LIMIT)
+            entry["exit"] = done.returncode
+        out = done.stdout.decode().strip()
         base = Path(os.path.realpath(out))
     if not private(base / "x"):
         sys.exit(f"no private scratch for store tests: {base}")
@@ -82,16 +87,31 @@ def copy_tree(directory):
     (directory / "vendor").symlink_to(ROOT / "vendor")
 
 
-def run_tests(tree, tmp, label, name=None):
-    cmd = ["odin", "test", str(tree / "odin" / HOST), *check_modes.plain(),
-           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{tree}/{label}"]
-    if name:
-        cmd.append(f"-define:ODIN_TEST_NAMES=specialisthost.{name}")
+def command(record, tree, tmp, log, cmd, tests=()):
     env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
-    result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+    with record.command(cmd, tests) as entry:
+        result = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+        entry["exit"] = result.returncode
     out = (result.stdout + result.stderr).decode("utf-8", "replace")
-    (tree / f"{label}.log").write_text(f"$ {' '.join(cmd)}\n{out}\n[exit {result.returncode}]\n")
+    (tree / f"{log}.log").write_text(f"$ {' '.join(cmd)}\n{out}\n[exit {result.returncode}]\n")
     return result.returncode, out
+
+
+def build_tests(record, tree, tmp, label):
+    """One test binary of the tree. A build that fails is never a detection."""
+    out = tree / label
+    code, text = command(record, tree, tmp, f"{label}.build", [
+        "odin", "build", str(tree / "odin" / HOST), "-build-mode:test", *check_modes.plain(),
+        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{out}"])
+    assert code == 0, (label, "did not build", text[-6000:])
+    return out
+
+
+def run_tests(record, tree, tmp, label, binary, names=()):
+    cmd = [str(binary)]
+    if names:
+        cmd.append("-tests:" + ",".join(f"{HOST}.{name}" for name in names))
+    return command(record, tree, tmp, label, cmd, names)
 
 
 def main():
@@ -99,28 +119,40 @@ def main():
         sys.exit("usage: mutations.py <new scratch directory>")
     root = Path(sys.argv[1]).resolve()
     root.mkdir(parents=True)
+    with job_record.recording("matrix-mutations", root / "jobs.json") as record:
+        controls(record, root)
+
+
+def controls(record, root):
     clean = root / "clean"
     copy_tree(clean)
-    tmp = scratch_tmp(clean)
-    code, out = run_tests(clean, tmp, "clean")
+    tmp = scratch_tmp(record, clean)
+    binary = build_tests(record, clean, tmp, "clean")
+    code, out = run_tests(record, clean, tmp, "clean", binary)
     assert code == 0 and "successful" in out, out[-6000:]
+    # Every named control test exists and passes unedited.
+    named = sorted({mutant[5] for mutant in MUTANTS})
+    code, out = run_tests(record, clean, tmp, "clean-named", binary, named)
+    assert code == 0 and re.search(rf"Finished {len(named)} tests?\b", out), (named, code, out[-6000:])
     print("ok   clean", flush=True)
 
     def one(mutant):
         label, package, leaf, original, changed, test = mutant
-        tree = root / label
-        copy_tree(tree)
-        path = tree / "odin" / package / leaf
-        source = path.read_text()
-        assert source.count(original) == 1, (label, source.count(original))
-        path.write_text(source.replace(original, changed))
-        code, out = run_tests(tree, scratch_tmp(tree), label, test)
+        with record.job(label, "edited", [test]):
+            tree = root / label
+            copy_tree(tree)
+            path = tree / "odin" / package / leaf
+            source = path.read_text()
+            assert source.count(original) == 1, (label, source.count(original))
+            path.write_text(source.replace(original, changed))
+            tmp = scratch_tmp(record, tree)
+            binary = build_tests(record, tree, tmp, f"{label}-tests")
+            code, out = run_tests(record, tree, tmp, label, binary, [test])
         assert code != 0 and re.search(r"Finished 1 test\b", out), (label, code, out[-6000:])
         print(f"ok   mutant {label} rejected by {test}", flush=True)
 
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         list(pool.map(one, MUTANTS))
-
 
 if __name__ == "__main__":
     main()

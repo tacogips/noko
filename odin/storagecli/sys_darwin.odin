@@ -239,23 +239,74 @@ read_exact :: proc(fd: posix.FD, dst: []u8, d: Deadline) -> Io {
 	return .Ok
 }
 
-// True while the grant channel is silent and open. End of stream, an error or any byte
-// closes authority for good, exactly as the worker reads it.
-channel_quiet :: proc(fd: posix.FD) -> bool {
+// The host end of the grant channel. poll and read are nil except in tests, which
+// replace the two system calls of a probe; ctx is theirs.
+Channel :: struct {
+	fd:   posix.FD,
+	poll: proc(ctx: rawptr, fd: posix.FD) -> (ready: int, err: posix.Errno),
+	read: proc(ctx: rawptr, fd: posix.FD) -> (got: int, err: posix.Errno),
+	ctx:  rawptr,
+}
+
+// Interrupted and empty probes before the channel counts as lost.
+PROBE_TRIES :: 16
+
+@(private = "file")
+probe_poll :: proc(ch: Channel) -> (int, posix.Errno) {
+	if ch.poll != nil {
+		return ch.poll(ch.ctx, ch.fd)
+	}
 	p := Pollfd {
-		fd     = c.int(fd),
+		fd     = c.int(ch.fd),
 		events = POLLIN,
 	}
-	if poll_fds([]Pollfd{p}, 0) <= 0 {
-		return true
+	ready := poll_fds([]Pollfd{p}, 0)
+	return ready, ready < 0 ? posix.errno() : .NONE
+}
+
+@(private = "file")
+probe_read :: proc(ch: Channel) -> (int, posix.Errno) {
+	if ch.read != nil {
+		return ch.read(ch.ctx, ch.fd)
 	}
 	probe: [1]u8
-	got := posix.read(fd, &probe[0], 1)
-	if got < 0 {
-		e := posix.errno()
-		return e == .EINTR || e == .EAGAIN
+	got := posix.read(ch.fd, &probe[0], 1)
+	return int(got), got < 0 ? posix.errno() : .NONE
+}
+
+// True only when a probe confirmed that the grant channel is silent and open. End of
+// stream, an error or any byte closes authority for good, exactly as the worker reads
+// it. An interrupted probe is repeated while there is no stop and time is left;
+// readiness alone never counts as silence.
+channel_quiet :: proc(ch: Channel, d: Deadline) -> bool {
+	for _ in 0 ..< PROBE_TRIES {
+		if stop_requested() || left_ms(d) <= 0 {
+			return false
+		}
+		ready, poll_err := probe_poll(ch)
+		if ready == 0 {
+			return true
+		}
+		if ready < 0 {
+			if poll_err == .EINTR {
+				continue
+			}
+			return false
+		}
+		got, read_err := probe_read(ch)
+		if got >= 0 || (read_err != .EINTR && read_err != .EAGAIN) {
+			return false
+		}
 	}
 	return false
+}
+
+// Why a channel that is not quiet ends the attempt. A stop comes before the deadline.
+closed_reason :: proc(d: Deadline) -> storage.Status {
+	if !stop_requested() && left_ms(d) <= 0 {
+		return .Timeout
+	}
+	return .Cancelled
 }
 
 // Moves a descriptor above the fixed child slots and keeps close on exec. Returns -1 on

@@ -41,12 +41,14 @@ SUITE = ROOT / "tests" / "http_models"
 LOOPBACK = ROOT / "tests" / "provider_transport" / "loopback_tls"
 sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(LOOPBACK))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import job_record  # noqa: E402
 from pki import Pki  # noqa: E402
 
 RAVEN = ROOT / ".raven" / "raven"
 SEED = 12345
-WORKERS = 3
+WORKERS = 2
 BUILD_TIMEOUT = 3600
 STEP_TIMEOUT = 1800
 CASE_TIMEOUT = 1800
@@ -73,6 +75,8 @@ PROVIDERS = {
 
 FAILURES: list[str] = []
 _LOCK = threading.Lock()
+# The jobs and commands of this invocation, set by main.
+RECORD: job_record.Record
 
 
 def fail(message):
@@ -94,9 +98,11 @@ def load(path, name):
     return module
 
 
-def run(argv, *, cwd=ROOT, timeout=STEP_TIMEOUT, log=None):
-    done = subprocess.run([str(a) for a in argv], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=timeout, check=False)
+def run(argv, *, cwd=ROOT, timeout=STEP_TIMEOUT, log=None, tests=()):
+    with RECORD.command(argv, tests) as entry:
+        done = subprocess.run([str(a) for a in argv], cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, timeout=timeout, check=False)
+        entry["exit"] = done.returncode
     text = done.stdout.decode("utf-8", "replace")
     if log is not None:
         Path(log).write_text(text)
@@ -191,7 +197,7 @@ def test_binary(tree, package, out, *defines):
 
 
 def run_tests(binary, names):
-    code, text = run([binary, "-tests:" + ",".join(names)], cwd=binary.parent)
+    code, text = run([binary, "-tests:" + ",".join(names)], cwd=binary.parent, tests=names)
     ran = re.search(r"Finished (\d+) tests?", text)
     return code, text, int(ran.group(1)) if ran else 0
 
@@ -207,7 +213,8 @@ def model(work):
         expect(text.count(line) == 1, f"switch {defect} is not declared exactly once")
         copy = fresh(work / defect) / spec.name
         copy.write_text(text.replace(line, f"pure val {defect} = true"))
-        code, out = run([RAVEN, "quint", "simulate", copy, "safe", "2000", "12", str(SEED)])
+        with RECORD.job(defect, "edited"):
+            code, out = run([RAVEN, "quint", "simulate", copy, "safe", "2000", "12", str(SEED)])
         expect(code != 0 and "safe" in out, f"model defect {defect} did not break the invariant (exit {code})")
     binary = test_binary(ROOT, "publicturns", work / "replay", f"-define:GATE_TRACE_DIR={traces}")
     code, out, ran = run_tests(binary, ["publicturns.gate_witnesses_replay_through_production"])
@@ -247,15 +254,79 @@ MUTANTS = {
 }
 
 
+def defines_of(package, traces):
+    return (f"-define:GATE_TRACE_DIR={traces}",) if package == "publicturns" else ()
+
+
+def baselines(work, tree, traces, pool, build=test_binary, execute=run_tests, label="clean"):
+    """Builds each unedited package once and runs every test that a control of it
+    names. Returns the packages that passed and what was wrong with the others.
+    A build that fails raises: it is never a detection."""
+    wanted = {}
+    for package, _, _, _, tests in MUTANTS.values():
+        names = wanted.setdefault(package, [])
+        names += [test for test in tests if test not in names]
+
+    def one(package):
+        with RECORD.job(package, label, wanted[package]):
+            binary = build(tree, package, work / f"clean-{package}", *defines_of(package, traces))
+            code, out, ran = execute(binary, wanted[package])
+        if code == 0 and ran == len(wanted[package]):
+            return package, None
+        return package, (f"{package}: the unedited copy must pass {len(wanted[package])} tests "
+                         f"(exit {code}, {ran} ran)\n{out[-2000:]}")
+
+    results = list(pool.map(one, wanted))
+    return {p for p, wrong in results if wrong is None}, [wrong for _, wrong in results if wrong is not None]
+
+
+def baselines_are_shared(work, traces, pool):
+    """Stand-in builds and runs: one build per package, every name selected, and
+    a missing test, a failed run and a failed build are each refused."""
+    built = []
+
+    def build(tree, package, out, *defines):
+        built.append((package, defines))
+        return package
+
+    selected = {}
+
+    def execute(binary, names):
+        selected[binary] = list(names)
+        return 0, "", len(names)
+
+    passed, wrong = baselines(work, None, traces, pool, build, execute, label="double")
+    packages = sorted({row[0] for row in MUTANTS.values()})
+    expect(sorted(p for p, _ in built) == packages and passed == set(packages) and not wrong,
+           f"baselines: built {built}, passed {passed}")
+    expect(all(dict(built).get(p) == defines_of(p, traces) for p in packages), "baselines: wrong defines")
+    for package, _, _, _, tests in MUTANTS.values():
+        expect(set(tests) <= set(selected.get(package, [])), f"baselines: {package} did not select {tests}")
+    for code, short in ((0, 1), (1, 0)):
+        passed, wrong = baselines(work, None, traces, pool, build,
+                                  lambda binary, names, c=code, s=short: (c, "", len(names) - s), label="double")
+        expect(not passed and len(wrong) == len(packages), f"baselines: exit {code}, {short} missing was accepted")
+
+    def broken(tree, package, out, *defines):
+        raise SystemExit("stand-in build failure")
+
+    try:
+        baselines(work, None, traces, pool, broken, execute, label="double")
+    except SystemExit:
+        return
+    expect(False, "baselines: a failed build was accepted")
+
+
 def mutant(work, name, traces):
     package, file, old, new, tests = MUTANTS[name]
+    with RECORD.job(name, "edited", tests):
+        kill(work, name, package, file, old, new, tests, traces)
+
+
+def kill(work, name, package, file, old, new, tests, traces):
     base = fresh(work / name)
     tree = private_tree(base / "tree")
-    defines = [f"-define:GATE_TRACE_DIR={traces}"] if package == "publicturns" else []
-    clean = test_binary(tree, package, base / "clean", *defines)
-    code, out, ran = run_tests(clean, tests)
-    if not expect(code == 0 and ran == len(tests), f"{name}: the unedited copy must pass (exit {code}, {ran} tests)\n{out[-2000:]}"):
-        return
+    defines = defines_of(package, traces)
     edit(tree / "odin" / package / file, old, new)
     # A mutant that does not compile is a failure of the control, not a kill.
     edited = test_binary(tree, package, base / "edited", *defines)
@@ -265,6 +336,11 @@ def mutant(work, name, traces):
 
 def no_enter(work):
     """Without publicturns.enter in main the success case is a policy block."""
+    with RECORD.job("no-enter", "edited"):
+        no_enter_case(work)
+
+
+def no_enter_case(work):
     base = fresh(work / "no-enter")
 
     def mutate(tree):
@@ -280,9 +356,15 @@ def no_enter(work):
 
 def mutants(work):
     fresh(work)
+    job_record.self_test(work)
     traces = witness_traces(SUITE / "Gate.qnt", work / "traces")
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-        jobs = [pool.submit(mutant, work, name, traces) for name in MUTANTS]
+        baselines_are_shared(work, traces, pool)
+        tree = private_tree(fresh(work / "clean") / "tree")
+        passed, wrong = baselines(work / "clean", tree, traces, pool)
+        for message in wrong:
+            fail(message)
+        jobs = [pool.submit(mutant, work, name, traces) for name, row in MUTANTS.items() if row[0] in passed]
         jobs.append(pool.submit(no_enter, work))
         for job in concurrent.futures.as_completed(jobs):
             job.result()
@@ -460,11 +542,13 @@ class Env:
         argv = [str(binary)] + [a.replace("{fd}", str(rd)).replace("{revoke}", str(revoke_fds[0]) if revoke_fds else "") for a in args]
         proc = None
         try:
-            proc = subprocess.Popen(argv, cwd=self.root, env=self.environment(port), stdin=subprocess.PIPE,
-                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=keep)
-            if on_start:
-                on_start(proc)
-            out, err = proc.communicate(stdin, timeout=CASE_TIMEOUT)
+            with RECORD.command(argv) as entry:
+                proc = subprocess.Popen(argv, cwd=self.root, env=self.environment(port), stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=keep)
+                if on_start:
+                    on_start(proc)
+                out, err = proc.communicate(stdin, timeout=CASE_TIMEOUT)
+                entry["exit"] = proc.returncode
             os.set_blocking(rd, False)
             left = os.read(rd, len(key) + 1) if key else b""
         finally:
@@ -482,7 +566,11 @@ class Env:
     def no_leftovers(binary):
         # Other cases run the same binary at once, so only orphans count: a child
         # whose noko parent is gone has parent 1.
-        table = subprocess.run(["/bin/ps", "-axo", "ppid=,command="], stdout=subprocess.PIPE, timeout=60).stdout.decode("utf-8", "replace")
+        argv = ["/bin/ps", "-axo", "ppid=,command="]
+        with RECORD.command(argv) as entry:
+            done = subprocess.run(argv, stdout=subprocess.PIPE, timeout=60)
+            entry["exit"] = done.returncode
+        table = done.stdout.decode("utf-8", "replace")
         orphans = [line for line in table.splitlines() if str(binary) in line and line.split(None, 1)[0] == "1"]
         expect(not orphans, f"a child process was left behind: {orphans}")
 
@@ -728,9 +816,13 @@ def e2e(work):
         cases.append((name, lambda env, f=func: f(binary, env)))
     cases.append(("ordinary", lambda env: check_ordinary(ordinary, env)))
 
+    def one(name, func):
+        with RECORD.job(name):
+            func(Env(work / "cases" / name))
+
     # A case writes its own anchor, so each one has its own directory.
     with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-        jobs = {pool.submit(func, Env(work / "cases" / name)): name for name, func in cases}
+        jobs = {pool.submit(one, name, func): name for name, func in cases}
         for job in concurrent.futures.as_completed(jobs):
             try:
                 job.result()
@@ -742,8 +834,11 @@ def e2e(work):
 def main():
     if len(sys.argv) != 3 or sys.argv[1] not in ("model", "mutants", "e2e"):
         raise SystemExit(__doc__)
-    work = Path(sys.argv[2]).resolve()
-    {"model": model, "mutants": mutants, "e2e": e2e}[sys.argv[1]](work)
+    global RECORD
+    mode, work = sys.argv[1], Path(sys.argv[2]).resolve()
+    # Written beside the work directory's contents, which each mode empties first.
+    with job_record.recording(mode, work / "jobs.json") as RECORD:
+        {"model": model, "mutants": mutants, "e2e": e2e}[mode](work)
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} HTTP model checks failed")
     print(f"HTTP model checks passed: {sys.argv[1]}")

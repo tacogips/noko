@@ -57,6 +57,17 @@ op_create :: proc(path: string) -> (id: Digest, why: Reason) {
 	return s.id, .None
 }
 
+// The clock of one resolve or invoke after its first trusted read: a later read
+// that goes back is as unavailable as none. The first read passed the watermark,
+// so every read that passes here does too.
+@(private)
+later_of :: proc(last: ^u64, env: Env) -> (u64, bool) {
+	now, ok := env.now(env.ctx)
+	if !ok || now < last^ {return 0, false}
+	last^ = now
+	return now, true
+}
+
 // One lifecycle change. Returns the slot after the confirmed change.
 op_change :: proc(s: ^Store, kind: Change, route: int, a: Args, env: Env) -> (Slot, Reason) {
 	if s.mode != .Ready {return {}, .Unknown_Write}
@@ -143,8 +154,8 @@ op_inspect :: proc(s: ^Store, route: int, expected: Digest, env: Env) -> (Inspec
 	if s.mode != .Ready {return {}, .Unknown_Write}
 	if route < 0 || route >= ROUTES {return {}, .Invalid_Request}
 	if expected != s.id {return {}, .Wrong_Store}
-	now, ok := env.now(env.ctx)
-	if !ok || now == 0 {return {}, .Clock}
+	now, nw := now_of(s, env)
+	if nw != .None {return {}, nw}
 	slot := s.img.slots[route]
 	r := Inspection{slot = slot, now = now}
 	r.live = slot.state == .Active && now >= slot.grant.issued && now < slot.grant.expiry
@@ -161,6 +172,7 @@ Prepared :: struct {
 	req:     Request,
 	snap:    Snapshot,
 	handler: catalog.Handler,
+	now:     u64, // the trusted time this was prepared at
 }
 
 prepared_release :: proc(p: ^Prepared, a: runtime.Allocator) {
@@ -195,6 +207,7 @@ prepare :: proc(s: ^Store, route: int, a: Args, env: Env) -> (p: Prepared, why: 
 	if !rok {return {}, .Unsupported}
 	snap, sw := input_snapshot(a.dir, a.leaf, input_cap, s, cancel_of(env), env.allocator)
 	if sw != .None {return {}, sw}
+	p.now = now
 	p.slot = slot
 	p.ceil = ce
 	p.snap = snap
@@ -227,7 +240,8 @@ op_resolve :: proc(s: ^Store, route: int, a: Args, env: Env) -> (Resolution, Rea
 	if why != .None {return {}, why}
 	defer prepared_release(&p, env.allocator)
 	ctx := Invoke_Ctx {
-		env = env,
+		env  = env,
+		last = p.now,
 	}
 	hooks := Hooks {
 		ctx       = &ctx,
@@ -241,6 +255,7 @@ op_resolve :: proc(s: ^Store, route: int, a: Args, env: Env) -> (Resolution, Rea
 @(private)
 Invoke_Ctx :: struct {
 	env:     Env,
+	last:    u64, // the latest trusted time of this operation
 	handler: catalog.Handler,
 	release: u32,
 	leaf:    string,
@@ -252,7 +267,7 @@ Invoke_Ctx :: struct {
 @(private)
 hook_now :: proc(ctx: rawptr) -> (u64, bool) {
 	c := (^Invoke_Ctx)(ctx)
-	return c.env.now(c.env.ctx)
+	return later_of(&c.last, c.env)
 }
 
 @(private)
@@ -291,6 +306,7 @@ op_invoke :: proc(s: ^Store, route: int, a: Args, env: Env) -> (inv: Invocation,
 	defer prepared_release(&p, env.allocator)
 	ctx := Invoke_Ctx {
 		env     = env,
+		last    = p.now,
 		handler = p.handler,
 		release = p.slot.release,
 		leaf    = a.leaf,

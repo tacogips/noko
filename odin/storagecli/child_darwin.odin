@@ -4,7 +4,8 @@ package storagecli
 // The fixed sibling worker and its lifetime. The worker is the file named noko-storage
 // in the directory of the running host, after symlinks are resolved. It is never searched
 // on PATH and never started through a shell. It gets an empty argument list, an empty
-// environment and exactly the descriptors 0 to 4. Every other descriptor is closed.
+// environment and exactly the descriptors 0 to 4: the spawn closes every other one
+// by default, whatever its number.
 
 import "core:c"
 import "core:sys/posix"
@@ -13,8 +14,30 @@ import "core:time"
 WORKER_NAME :: "noko-storage"
 STOP_GRACE :: 1 * time.Second
 REAP_STEP :: 2 * time.Millisecond
-// Descriptors above the fixed slots are closed in the child up to this bound.
-FD_CLOSE_LIMIT :: 1024
+// Darwin: only what a file action names is inherited.
+@(private = "file")
+SPAWN_CLOEXEC_DEFAULT :: c.short(0x4000)
+
+foreign import spawn_system "system:System"
+
+// The signatures match the declarations of odin/tui.
+@(default_calling_convention = "c")
+foreign spawn_system {
+	@(private = "file", link_name = "posix_spawn")
+	c_spawn :: proc(pid: ^c.int, path: cstring, actions: ^rawptr, attr: ^rawptr, argv: [^]cstring, envp: [^]cstring) -> c.int ---
+	@(private = "file", link_name = "posix_spawn_file_actions_init")
+	c_actions_init :: proc(actions: ^rawptr) -> c.int ---
+	@(private = "file", link_name = "posix_spawn_file_actions_destroy")
+	c_actions_destroy :: proc(actions: ^rawptr) -> c.int ---
+	@(private = "file", link_name = "posix_spawn_file_actions_adddup2")
+	c_actions_dup2 :: proc(actions: ^rawptr, from, to: c.int) -> c.int ---
+	@(private = "file", link_name = "posix_spawnattr_init")
+	c_attr_init :: proc(attr: ^rawptr) -> c.int ---
+	@(private = "file", link_name = "posix_spawnattr_destroy")
+	c_attr_destroy :: proc(attr: ^rawptr) -> c.int ---
+	@(private = "file", link_name = "posix_spawnattr_setflags")
+	c_attr_flags :: proc(attr: ^rawptr, flags: c.short) -> c.int ---
+}
 
 // Child slots, matching the worker contract.
 SLOT_IN :: 0
@@ -106,10 +129,82 @@ child_close :: proc(ch: ^Child) {
 	close_fd(&ch.chan_fd)
 }
 
+// The system calls that start a worker, so that each can be made to fail in a test.
+Spawn_System :: struct {
+	ctx:      rawptr,
+	pipe:     proc(ctx: rawptr, ends: ^[2]posix.FD) -> bool, // both close on exec
+	lift:     proc(ctx: rawptr, fd: posix.FD) -> posix.FD, // above the slots, -1 on failure
+	spawn:    proc(ctx: rawptr, path: cstring, slots: [5]posix.FD) -> (pid: posix.pid_t, ok: bool),
+	nonblock: proc(ctx: rawptr, fd: posix.FD) -> bool,
+	close:    proc(ctx: rawptr, fd: posix.FD),
+	reap:     proc(ctx: rawptr, ch: ^Child), // kills and joins
+}
+
+@(private = "file")
+system_pipe :: proc(_: rawptr, ends: ^[2]posix.FD) -> bool {
+	made: [2]posix.FD
+	if posix.pipe(&made) != .OK {
+		return false
+	}
+	for fd in made {
+		if posix.fcntl(fd, .SETFD, c.int(posix.FD_CLOEXEC)) < 0 {
+			posix.close(made[0])
+			posix.close(made[1])
+			return false
+		}
+	}
+	ends^ = made
+	return true
+}
+
+// The sources are above the slots, so no dup2 overwrites a later source.
+@(private = "file")
+system_spawn :: proc(_: rawptr, path: cstring, slots: [5]posix.FD) -> (pid: posix.pid_t, ok: bool) {
+	actions, attr: rawptr
+	if c_actions_init(&actions) != 0 {
+		return 0, false
+	}
+	defer c_actions_destroy(&actions)
+	if c_attr_init(&attr) != 0 {
+		return 0, false
+	}
+	defer c_attr_destroy(&attr)
+	if c_attr_flags(&attr, SPAWN_CLOEXEC_DEFAULT) != 0 {
+		return 0, false
+	}
+	for source, slot in slots {
+		if c_actions_dup2(&actions, c.int(source), c.int(slot)) != 0 {
+			return 0, false
+		}
+	}
+	argv := [2]cstring{path, nil}
+	envp := [1]cstring{nil}
+	made: c.int
+	if c_spawn(&made, path, &actions, &attr, raw_data(argv[:]), raw_data(envp[:])) != 0 || made <= 0 {
+		return 0, false
+	}
+	return posix.pid_t(made), true
+}
+
+system_spawner :: proc() -> Spawn_System {
+	return {
+		pipe = system_pipe,
+		lift = proc(_: rawptr, fd: posix.FD) -> posix.FD {return lift_fd(fd)},
+		spawn = system_spawn,
+		nonblock = proc(_: rawptr, fd: posix.FD) -> bool {return set_nonblock(fd)},
+		close = proc(_: rawptr, fd: posix.FD) {posix.close(fd)},
+		reap = proc(_: rawptr, ch: ^Child) {_ = child_kill_reap(ch)},
+	}
+}
+
 // Starts the worker with the checked directory and the four pipes. The caller owns the
 // returned child until child_stop or a successful child_wait. The directory descriptor
-// stays open in the host.
+// stays open in the host. On failure nothing is left open or running.
 spawn_worker :: proc(path: cstring, dir_fd: posix.FD) -> (ch: Child, ok: bool) {
+	return spawn_worker_with(system_spawner(), path, dir_fd)
+}
+
+spawn_worker_with :: proc(system: Spawn_System, path: cstring, dir_fd: posix.FD) -> (ch: Child, ok: bool) {
 	ch = Child {
 		in_fd   = -1,
 		out_fd  = -1,
@@ -123,46 +218,38 @@ spawn_worker :: proc(path: cstring, dir_fd: posix.FD) -> (ch: Child, ok: bool) {
 		f = -1
 	}
 	defer {
-		for &f in held {
-			close_fd(&f)
+		for f in held {
+			if f >= 0 {
+				system.close(system.ctx, f)
+			}
 		}
 	}
 	for i in 0 ..< 4 {
 		p: [2]posix.FD
-		if posix.pipe(&p) != .OK {
+		if !system.pipe(system.ctx, &p) {
 			return ch, false
 		}
 		held[2 * i] = p[0]
 		held[2 * i + 1] = p[1]
 	}
 	// Request in, reply out, slug out and the channel in are the child ends.
-	held[8 + SLOT_IN] = lift_fd(held[0])
-	held[8 + SLOT_OUT] = lift_fd(held[3])
-	held[8 + SLOT_ERR] = lift_fd(held[5])
-	held[8 + SLOT_DIR] = lift_fd(dir_fd)
-	held[8 + SLOT_CHAN] = lift_fd(held[6])
-	for i in 8 ..< 13 {
-		if held[i] < 0 {
+	sources: [5]posix.FD
+	sources[SLOT_IN] = held[0]
+	sources[SLOT_OUT] = held[3]
+	sources[SLOT_ERR] = held[5]
+	sources[SLOT_DIR] = dir_fd
+	sources[SLOT_CHAN] = held[6]
+	slots: [5]posix.FD
+	for source, slot in sources {
+		held[8 + slot] = system.lift(system.ctx, source)
+		if held[8 + slot] < 0 {
 			return ch, false
 		}
+		slots[slot] = held[8 + slot]
 	}
-	argv := [2]cstring{path, nil}
-	envp := [1]cstring{nil}
-	pid := posix.fork()
-	if pid < 0 {
+	pid, spawned := system.spawn(system.ctx, path, slots)
+	if !spawned {
 		return ch, false
-	}
-	if pid == 0 {
-		for slot in 0 ..< 5 {
-			if posix.dup2(held[8 + slot], posix.FD(slot)) < 0 {
-				posix._exit(127)
-			}
-		}
-		for fd in 5 ..< FD_CLOSE_LIMIT {
-			posix.close(posix.FD(fd))
-		}
-		_ = posix.execve(path, raw_data(argv[:]), raw_data(envp[:]))
-		posix._exit(127)
 	}
 	ch.pid = pid
 	ch.live = true
@@ -171,9 +258,12 @@ spawn_worker :: proc(path: cstring, dir_fd: posix.FD) -> (ch: Child, ok: bool) {
 	ch.err_fd, held[4] = held[4], -1
 	ch.chan_fd, held[7] = held[7], -1
 	for fd in ([?]posix.FD{ch.in_fd, ch.out_fd, ch.err_fd, ch.chan_fd}) {
-		if !set_nonblock(fd) {
-			_ = child_kill_reap(&ch)
-			child_close(&ch)
+		if !system.nonblock(system.ctx, fd) {
+			system.reap(system.ctx, &ch)
+			for end in ([?]^posix.FD{&ch.in_fd, &ch.out_fd, &ch.err_fd, &ch.chan_fd}) {
+				system.close(system.ctx, end^)
+				end^ = -1
+			}
 			return ch, false
 		}
 	}

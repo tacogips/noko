@@ -33,6 +33,9 @@ Layout assumption: Soko stores an object at <dir>/store/<bucket>/<key>. The roun
 checks it first, so one failure names a changed layout.
 """
 import argparse
+import collections
+import contextlib
+import errno
 import fcntl
 import hashlib
 import json
@@ -90,6 +93,223 @@ def lift(fd):
     new = fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
     os.close(fd)
     return new
+
+
+class Sys:
+    """The descriptor and process calls a launch makes. Controls refuse single ones."""
+
+    def pipe(self):
+        return os.pipe()
+
+    def open(self, path, flags):
+        return os.open(path, flags)
+
+    def dup_high(self, fd):
+        """A close-on-exec duplicate at 10 or above."""
+        return fcntl.fcntl(fd, fcntl.F_DUPFD_CLOEXEC, 10)
+
+    def dup_to(self, fd, slot):
+        os.dup2(fd, slot, inheritable=True)
+
+    def close(self, fd):
+        os.close(fd)
+
+    def write(self, fd, data):
+        return os.write(fd, data)
+
+    def popen(self, argv, **kw):
+        return subprocess.Popen(argv, **kw)
+
+
+class Owned:
+    """The descriptors a launch must close, each exactly once."""
+
+    def __init__(self, sys_):
+        self.sys, self.fds = sys_, []
+
+    def take(self, fd):
+        self.fds.append(fd)
+        return fd
+
+    def pipe(self):
+        reader, writer = self.sys.pipe()
+        return self.take(reader), self.take(writer)
+
+    def dup_high(self, fd):
+        """A high duplicate of a borrowed descriptor."""
+        return self.take(self.sys.dup_high(fd))
+
+    def lift(self, fd):
+        """Moves an owned descriptor to 10 or above."""
+        high = self.dup_high(fd)
+        self.close(fd)
+        return high
+
+    def map(self, fd, slot):
+        self.sys.dup_to(fd, slot)
+        self.take(slot)
+
+    def give(self, fd):
+        """Hands the descriptor to another owner."""
+        self.fds.remove(fd)
+        return fd
+
+    def close(self, fd):
+        # Ownership ends first, so a reused number is never closed twice.
+        self.fds.remove(fd)
+        self.sys.close(fd)
+
+    def close_all(self):
+        """Tries every close and reports the first failure."""
+        failed = None
+        while self.fds:
+            try:
+                self.close(self.fds[-1])
+            except OSError as error:
+                failed = failed or error
+        if failed is not None:
+            raise failed
+
+
+def write_all(fd, data, write=os.write):
+    view = memoryview(data)
+    while view:
+        n = write(fd, view)
+        if n <= 0:
+            raise OSError("a write made no progress")
+        view = view[n:]
+
+
+def reap(proc, wait_s=10):
+    """Ends a live child, waits for it within a bound and closes its three streams."""
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=wait_s)
+    finally:
+        failed = None
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            try:
+                if stream is not None:
+                    stream.close()
+            except BrokenPipeError:
+                pass
+            except OSError as error:
+                failed = failed or error
+        if failed is not None:
+            raise failed
+
+
+class DirectWorker:
+    """A worker started on the contract descriptors, and its grant writer."""
+
+    def __init__(self, proc, owned, writer):
+        self.proc, self.owned, self.writer = proc, owned, writer
+
+    def send(self, data):
+        write_all(self.writer, data, self.owned.sys.write)
+
+    def shut(self):
+        if self.writer is not None:
+            fd, self.writer = self.writer, None
+            self.owned.close(fd)
+
+
+@contextlib.contextmanager
+def direct_worker(tree, argv, sys_=None):
+    """Starts argv with the tree on 3 and the grant reader on 4, which must be free.
+    Leaving the block closes the writer and ends, reaps and drains the child."""
+    sys_ = sys_ or Sys()
+    owned, proc = Owned(sys_), None
+    try:
+        reader, writer = owned.pipe()
+        # Both ends leave the low numbers before either slot is mapped.
+        reader, writer = owned.lift(reader), owned.lift(writer)
+        directory = owned.dup_high(tree.fd)
+        owned.map(directory, 3)
+        owned.map(reader, 4)
+        proc = sys_.popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          pass_fds=(3, 4), env={}, close_fds=True)
+        for fd in (3, 4, reader, directory):
+            owned.close(fd)
+        yield DirectWorker(proc, owned, writer)
+    finally:
+        try:
+            owned.close_all()
+        finally:
+            if proc is not None:
+                reap(proc)
+
+
+class Recording(Sys):
+    """Records what a launch acquires and releases, and refuses the nth call of one kind.
+    A refused close still releases the descriptor, so a control leaks nothing."""
+
+    def __init__(self, refuse="", nth=1):
+        self.refuse, self.nth = refuse, nth
+        self.calls = collections.Counter()
+        self.taken, self.closed, self.procs = [], [], []
+
+    def _call(self, name):
+        self.calls[name] += 1
+        if name == self.refuse and self.calls[name] == self.nth:
+            raise OSError(errno.EMFILE, "refused " + name)
+
+    def pipe(self):
+        self._call("pipe")
+        ends = super().pipe()
+        self.taken += ends
+        return ends
+
+    def open(self, path, flags):
+        self._call("open")
+        fd = super().open(path, flags)
+        self.taken.append(fd)
+        return fd
+
+    def dup_high(self, fd):
+        self._call("dup_high")
+        high = super().dup_high(fd)
+        self.taken.append(high)
+        return high
+
+    def dup_to(self, fd, slot):
+        self._call("dup_to")
+        super().dup_to(fd, slot)
+        self.taken.append(slot)
+
+    def close(self, fd):
+        self.closed.append(fd)
+        super().close(fd)
+        self._call("close")
+
+    def write(self, fd, data):
+        self._call("write")
+        return super().write(fd, data)
+
+    def popen(self, argv, **kw):
+        self._call("popen")
+        proc = super().popen(argv, **kw)
+        self.procs.append(proc)
+        return proc
+
+
+def refused(c, what, action):
+    try:
+        action()
+    except OSError:
+        return
+    c.ok(False, what + ": the failure was not reported")
+
+
+def released(c, sys_, tree, what):
+    """Every acquired end was closed once, the borrowed tree is open and nothing runs."""
+    c.eq(sorted(sys_.closed), sorted(sys_.taken), what + ": each end released once")
+    c.ok(tree.fd not in sys_.closed and fd_open(tree.fd), what + ": the tree descriptor was closed")
+    c.ok(not fd_open(3) and not fd_open(4), what + ": slots 3 and 4 are not free")
+    for proc in sys_.procs:
+        c.ok(proc.returncode is not None, what + ": child not reaped")
+        c.ok(all(s.closed for s in (proc.stdin, proc.stdout, proc.stderr)), what + ": a stream stayed open")
 
 
 def fl(slug, cause=None):
@@ -267,49 +487,70 @@ class Host:
 
     def __init__(self, tree, verb, g=None, *, noko=None, stdin=b"", key=None, prefix=None, limit=None,
                  cursor=None, owner=OWNER, gen=GEN, bucket=BUCKET, attempt=1, grant_bytes=None,
-                 grant_tail=b"", close_grant=False, raw=None, env=None, grant_file=None, dirfd=None):
+                 grant_tail=b"", close_grant=False, raw=None, env=None, grant_file=None, dirfd=None,
+                 launcher=None, sys_=None):
         g = g or G()
-        self.stdin, self.timed_out, self.w = stdin, False, None
-        gb = (g.frame(tree) if grant_bytes is None else grant_bytes) + grant_tail
-        if grant_file is not None:
-            with open(grant_file, "wb") as f:
-                f.write(gb)
-            gfd = lift(os.open(grant_file, os.O_RDONLY))
-        else:
-            r, self.w = os.pipe()
-            gfd = lift(r)
-        dfd = lift(os.dup(tree.fd)) if dirfd is None else dirfd
-        if raw is not None:
-            args = [a.replace("{D}", str(dfd)).replace("{G}", str(gfd)) for a in raw]
-        else:
-            args = [verb, "--dir-fd", str(dfd), "--grant-fd", str(gfd), "--attempt", str(attempt),
-                    "--owner", str(owner), "--generation", str(gen), "--bucket", bucket]
-            if verb == "list":
-                args += ["--prefix", prefix or "a/"]
-                if limit is not None:
-                    args += ["--limit", str(limit)]
-                if cursor:
-                    args += ["--cursor", cursor]
-            else:
-                args += ["--key", key or "a/x"]
-        try:
-            self.proc = subprocess.Popen([noko or NOKO, "storage"] + args, stdin=subprocess.PIPE,
-                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                         pass_fds=(dfd, gfd), env=env or host_env(), close_fds=True)
-        finally:
-            os.close(gfd)
-            if dirfd is None:
-                os.close(dfd)
-        if self.w is not None:
-            os.write(self.w, gb)
-            if close_grant:
-                self.shut()
+        self.sys = sys_ or Sys()
+        self.stdin, self.timed_out, self.w, self.proc = stdin, False, None, None
         self.thread, self.res = None, None
+        gb = (g.frame(tree) if grant_bytes is None else grant_bytes) + grant_tail
+        owned, writer = Owned(self.sys), None
+        try:
+            if grant_file is not None:
+                with open(grant_file, "wb") as f:
+                    f.write(gb)
+                gfd = owned.lift(owned.take(self.sys.open(grant_file, os.O_RDONLY)))
+            else:
+                reader, writer = owned.pipe()
+                gfd, writer = owned.lift(reader), owned.lift(writer)
+            dfd = owned.dup_high(tree.fd) if dirfd is None else dirfd
+            if raw is not None:
+                args = [a.replace("{D}", str(dfd)).replace("{G}", str(gfd)) for a in raw]
+            else:
+                args = [verb, "--dir-fd", str(dfd), "--grant-fd", str(gfd), "--attempt", str(attempt),
+                        "--owner", str(owner), "--generation", str(gen), "--bucket", bucket]
+                if verb == "list":
+                    args += ["--prefix", prefix or "a/"]
+                    if limit is not None:
+                        args += ["--limit", str(limit)]
+                    if cursor:
+                        args += ["--cursor", cursor]
+                else:
+                    args += ["--key", key or "a/x"]
+            argv, env = [noko or NOKO, "storage"] + args, env or host_env()
+            # Called once the two inputs have their numbers; it may put a launcher
+            # in front, which must end by exec of this command.
+            if launcher is not None:
+                argv = launcher(dfd, gfd, argv, env)
+            self.proc = self.sys.popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, pass_fds=(dfd, gfd), env=env, close_fds=True)
+            owned.close(gfd)
+            if dirfd is None:
+                owned.close(dfd)
+            if writer is not None:
+                self.w = owned.give(writer)
+                write_all(self.w, gb, self.sys.write)
+                if close_grant:
+                    self.shut()
+        except BaseException:
+            try:
+                owned.close_all()
+            finally:
+                if self.proc is not None:
+                    self.abort()
+            raise
+
+    def abort(self):
+        """Closes the grant writer and finishes the host, whatever state it is in."""
+        try:
+            self.shut()
+        finally:
+            reap(self.proc)
 
     def shut(self):
         if self.w is not None:
-            os.close(self.w)
-            self.w = None
+            fd, self.w = self.w, None
+            self.sys.close(fd)
 
     def revoke_byte(self):
         os.write(self.w, b"x")
@@ -351,35 +592,20 @@ def run_plain(args, noko=None, env=None):
 
 
 def run_worker(tree, grant_b, req_b, start_b=b"", *, close_chan=False, chan_tail=b"", argv=(),
-               stdin_tail=b"", timeout=60):
+               stdin_tail=b"", timeout=60, sys_=None):
     """Runs the real worker directly with the contract descriptors 0 to 4."""
-    r, wr = os.pipe()
-    r2 = lift(r)
-    d2 = lift(os.dup(tree.fd))
-    os.dup2(d2, 3, inheritable=True)
-    os.dup2(r2, 4, inheritable=True)
-    try:
-        p = subprocess.Popen([WORKER] + list(argv), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, pass_fds=(3, 4), env={}, close_fds=True)
-    finally:
-        for fd in (3, 4, r2, d2):
-            os.close(fd)
     timed = False
-    try:
-        os.write(wr, grant_b + start_b + chan_tail)
+    with direct_worker(tree, [WORKER] + list(argv), sys_) as child:
+        child.send(grant_b + start_b + chan_tail)
         if close_chan:
-            os.close(wr)
-            wr = None
+            child.shut()
         try:
-            out, err = p.communicate(req_b + stdin_tail, timeout=timeout)
+            out, err = child.proc.communicate(req_b + stdin_tail, timeout=timeout)
         except subprocess.TimeoutExpired:
-            p.kill()
-            out, err = p.communicate()
+            child.proc.kill()
+            out, err = child.proc.communicate()
             timed = True
-    finally:
-        if wr is not None:
-            os.close(wr)
-    return R(p.returncode, out, err, timed)
+    return R(child.proc.returncode, out, err, timed)
 
 
 class Fixture:
@@ -814,6 +1040,32 @@ def grant_and_directory_faults_start_nothing(c):
     c.eq(cli(t, "put", renewed, key="a/x", stdin=b"two", gen=GEN + 1).code, 0, "renewed generation")
     c.eq(cli(t, "get", renewed, key="a/x").triple(), (1, b"", fl("denied")), "old request generation under the renewed grant")
     c.eq(cli(t, "get", renewed, key="a/x", gen=GEN + 1).out, b"two", "new generation reads")
+    host_construction_rolls_back(c)
+
+
+def host_construction_rolls_back(c):
+    """Refuses each late step of a Host and checks what it had acquired."""
+    fx = Fixture(c, {"mode": "hang"})
+    t = c.tree()
+    gfile = os.path.join(c.root, "rollback.bin")
+
+    def refuse_launcher(dfd, gfd, argv, env):
+        raise OSError(errno.EPERM, "refused launcher")
+
+    rows = [
+        ("launcher refused", Recording(), {"launcher": refuse_launcher}, 0),
+        ("launch refused", Recording("popen"), {}, 0),
+        ("launch refused, borrowed directory", Recording("popen"), {"dirfd": t.fd}, 0),
+        ("launch refused, grant file", Recording("popen"), {"grant_file": gfile}, 0),
+        ("directory refused", Recording("dup_high", 3), {}, 0),
+        ("grant write refused", Recording("write"), {}, 1),
+        # The third close is the grant reader's, after the launch.
+        ("close after launch refused", Recording("close", 3), {}, 1),
+    ]
+    for what, sys_, kw, children in rows:
+        refused(c, what, lambda: Host(t, "get", noko=fx.noko, sys_=sys_, **kw))
+        c.eq(len(sys_.procs), children, what + ": children")
+        released(c, sys_, t, what)
 
 
 def prime(c, t, key="a/x", body=b"seed"):
@@ -1174,29 +1426,36 @@ def worker_list_replies_are_validated_against_the_request(c):
 def worker_failures_are_classified_and_redacted(c):
     secret = "/Users/someone/secret token=abc123\n"
     table = [
-        ("known slug", {"mode": "slug", "text": "storage\n"}, "storage", None),
-        ("not found slug", {"mode": "slug", "text": "not-found\n"}, "not-found", None),
-        ("limit slug", {"mode": "slug", "text": "limit\n"}, "limit", None),
-        ("unknown mutation slug is not trusted", {"mode": "slug", "text": "unknown-mutation\n"}, "unavailable", "mut"),
-        ("cleanup slug is not trusted", {"mode": "slug", "text": "cleanup-failed\n"}, "unavailable", "mut"),
-        ("free text", {"mode": "slug", "text": secret}, "unavailable", "mut"),
-        ("slug without newline", {"mode": "slug", "text": "storage"}, "unavailable", "mut"),
-        ("two slugs", {"mode": "slug", "text": "storage\nstorage\n"}, "unavailable", "mut"),
-        ("long stderr", {"mode": "slug", "text": "storage\n" + "x" * 500}, "unavailable", "mut"),
-        ("slug with exit 0", {"mode": "slug", "text": "storage\n", "exit": 0}, "unavailable", "mut"),
-        ("slug with exit 2", {"mode": "slug", "text": "storage\n", "exit": 2}, "unavailable", "mut"),
-        ("silent exit", {"mode": "silent"}, "unavailable", "mut"),
-        ("silent exit 0", {"mode": "silent", "exit": 0}, "unavailable", "mut"),
-        ("no reply frame, exit 0", {"mode": "reply", "raw": ""}, "unavailable", "mut"),
+        ("known slug", {"mode": "slug", "text": "storage\n"}, "storage"),
+        ("not found slug", {"mode": "slug", "text": "not-found\n"}, "not-found"),
+        ("limit slug", {"mode": "slug", "text": "limit\n"}, "limit"),
+        ("unknown mutation slug is not trusted", {"mode": "slug", "text": "unknown-mutation\n"}, "unavailable"),
+        ("cleanup slug is not trusted", {"mode": "slug", "text": "cleanup-failed\n"}, "unavailable"),
+        ("free text", {"mode": "slug", "text": secret}, "unavailable"),
+        ("slug without newline", {"mode": "slug", "text": "storage"}, "unavailable"),
+        ("two slugs", {"mode": "slug", "text": "storage\nstorage\n"}, "unavailable"),
+        ("long stderr", {"mode": "slug", "text": "storage\n" + "x" * 500}, "unavailable"),
+        ("slug with exit 0", {"mode": "slug", "text": "storage\n", "exit": 0}, "unavailable"),
+        ("slug with exit 2", {"mode": "slug", "text": "storage\n", "exit": 2}, "unavailable"),
+        ("silent exit", {"mode": "silent"}, "unavailable"),
+        ("silent exit 0", {"mode": "silent", "exit": 0}, "unavailable"),
+        ("no reply frame, exit 0", {"mode": "reply", "raw": ""}, "unavailable"),
     ]
-    for why, cfg, slug, kind in table:
+    for why, cfg, slug in table:
         for verb in ("get", "put", "delete"):
             fx, t, h = fixture_run(c, cfg, verb)
             r = h.run()
-            want = after_start_failure(verb, slug) if kind == "mut" else fl(slug)
+            want = after_start_failure(verb, slug)
+            c.ok(os.path.exists(fx.path("started")), "%s on %s: the start frame was not read" % (why, verb))
             c.eq(r.triple(), (1, b"", want), "%s on %s" % (why, verb))
             c.ok(b"secret" not in r.err and b"abc123" not in r.err and b"/Users" not in r.err, "leaked text: " + why)
             c.ok(fx.spawned() and pid_dead(fx.pid()), "%s on %s: worker not reaped" % (why, verb))
+    # Before start a known slug is an ordinary failure. The body is larger than a pipe
+    # holds, so a worker that reads nothing exits before the host can send start.
+    for slug in ("storage", "not-found"):
+        fx, t, h = fixture_run(c, {"mode": "early", "text": slug + "\n"}, "put", body=blob(1 << 19))
+        c.eq(h.run().triple(), (1, b"", fl(slug)), "%s before start" % slug)
+        c.ok(not os.path.exists(fx.path("started")) and pid_dead(fx.pid()), "%s before start: worker" % slug)
     # Forced cleanup failure and unknown mutation arrive with their primary cause.
     for verb in ("put", "delete"):
         fx, t, h = fixture_run(c, {"mode": "reply", "status": 10, "cause": 9, "exit": 1}, verb)
@@ -1211,6 +1470,102 @@ def worker_failures_are_classified_and_redacted(c):
     r = h.join(20)
     c.eq(r.triple(), (1, b"", fl("unknown-mutation", "cancelled")), "stubborn worker")
     c.ok(pid_dead(fx.pid()), "stubborn worker survived")
+
+
+@case
+def worker_inherits_only_its_five_descriptors(c):
+    # The launcher takes every number through TOP in the host, so the host's pipes to
+    # the worker lie above 1024 and a surviving request writer would keep the worker
+    # from seeing end of stream. The harness keeps its own limit.
+    top, limit = 1100, 2048
+    # The worker gives up first, then the grant ends, then the guard around the host.
+    worker_s, grant_s, guard_s = 20, 45.0, 90
+    for verb in ("put", "delete"):
+        fx = Fixture(c, {"mode": "reply", "size": "request", "scan": limit, "deadline_s": worker_s})
+        t = c.tree()
+        stdin, key = request_args(verb)
+        record = fx.path("filled")
+
+        def launcher(dfd, gfd, argv, env):
+            return [sys.executable, "-IB", str(HERE / "fill_exec.py"), str(dfd), str(gfd), str(top), str(limit),
+                    record, json.dumps(env), *argv]
+
+        h = None
+        try:
+            h = Host(t, verb, G(ttl=grant_s), noko=fx.noko, stdin=stdin, key=key, launcher=launcher)
+            r = h.run(timeout=guard_s)
+            c.ok(os.path.exists(record), verb + ": the launcher did not complete its setup")
+            if os.path.exists(record):
+                with open(record) as f:
+                    filled = json.load(f)
+                c.eq((filled["low"], filled["high"], filled["above"]), (3, top, True), verb + ": filled range")
+            c.ok(not os.path.exists(fx.path("timeout")), verb + ": the worker gave up waiting")
+            c.ok(os.path.exists(fx.path("eof")), verb + ": the request never ended")
+            c.ok(os.path.exists(fx.path("started")), verb + ": the start frame was not read")
+            c.eq((r.code, r.err, r.timed_out), (0, b"", False), verb + " with filled descriptors")
+            found = None
+            if os.path.exists(fx.path("fds")):
+                with open(fx.path("fds")) as f:
+                    found = json.load(f)
+            c.eq(found, [], verb + ": inherited descriptors")
+        finally:
+            if h is not None:
+                h.abort()
+            c.ok(fx.spawned() and fx.pid() > 0 and pid_dead(fx.pid()), verb + ": worker not reaped")
+    request_writer_left_open_times_out(c)
+    direct_launch_releases_what_it_takes(c)
+
+
+def request_writer_left_open_times_out(c):
+    """Control of the case above: the harness holds the request writer, so the worker
+    must record a timeout, never the end of the request or a start."""
+    fx = Fixture(c, {"mode": "reply", "deadline_s": 3})
+    t = c.tree()
+    # A raw grant pipe would take exactly these two numbers.
+    c.ok(not fd_open(3) and not fd_open(4), "open writer: slots 3 and 4 start free")
+    began = time.monotonic()
+    with direct_worker(t, [fx.sibling]) as child:
+        child.send(w.u(1, 4) + b"g")  # one frame stands for the grant
+        child.proc.stdin.write(b"part of a request")
+        child.proc.stdin.flush()
+        try:
+            code = child.proc.wait(timeout=60)
+        except subprocess.TimeoutExpired:
+            code = None
+    c.eq(code, 9, "open writer: the worker's exit")
+    c.ok(time.monotonic() - began >= 3, "open writer: the worker left before its deadline")
+    c.ok(os.path.exists(fx.path("granted")), "open writer: the grant was not read")
+    c.ok(os.path.exists(fx.path("timeout")), "open writer: no timeout was recorded")
+    c.ok(not os.path.exists(fx.path("eof")), "open writer: an end of request was recorded")
+    c.ok(not os.path.exists(fx.path("started")), "open writer: a start was read")
+    c.ok(child.proc.returncode is not None and pid_dead(child.proc.pid), "open writer: worker not reaped")
+
+
+def direct_launch_releases_what_it_takes(c):
+    """Refuses each step of a direct launch in turn."""
+    fx = Fixture(c, {"mode": "reply", "deadline_s": 3})
+    t = c.tree()
+
+    def launch(sys_):
+        with direct_worker(t, [fx.sibling], sys_) as child:
+            child.send(w.u(1, 4) + b"g")
+
+    before = [("pipe", 1), ("dup_high", 1), ("close", 1), ("dup_high", 2), ("close", 2), ("dup_high", 3),
+              ("dup_to", 1), ("dup_to", 2), ("popen", 1)]
+    # The grant write, the first close of the setup and the close of the writer.
+    after = [("write", 1), ("close", 3), ("close", 7)]
+    for rows, children in ((before, 0), (after, 1)):
+        for step, nth in rows:
+            what = "launch with %s %d refused" % (step, nth)
+            sys_ = Recording(step, nth)
+            refused(c, what, lambda: launch(sys_))
+            c.eq(len(sys_.procs), children, what + ": children")
+            released(c, sys_, t, what)
+    # A short write goes on and a write without progress fails.
+    sent = []
+    write_all(-1, b"abc", lambda fd, data: sent.append(bytes(data[:1])) or 1)
+    c.eq(sent, [b"a", b"b", b"c"], "short writes")
+    refused(c, "a stalled write", lambda: write_all(-1, b"abc", lambda fd, data: 0))
 
 
 @case
@@ -1440,6 +1795,11 @@ def real_worker_framing_start_and_authority_faults(c):
     c.eq(run_worker(t, bad_frame, req, st).err, b"protocol\n", "worker grant version")
     c.eq(run_worker(t, gb[:10], req, b"", close_chan=True).err, b"protocol\n", "worker grant cut short")
     c.eq(run_worker(t, b"", req, b"", close_chan=True).err, b"cancelled\n", "worker grant never sent")
+    # A grant write that fails still reaps the real worker and closes each end once.
+    sys_ = Recording("write")
+    refused(c, "worker grant write refused", lambda: run_worker(t, gb, req, st, sys_=sys_))
+    c.eq(len(sys_.procs), 1, "worker grant write refused: children")
+    released(c, sys_, t, "worker grant write refused")
     c.ok(not os.path.exists(t.obj("a/x")), "grant faults left an object")
 
 

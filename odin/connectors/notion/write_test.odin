@@ -453,9 +453,182 @@ receipt_is_cleaned :: proc(t: ^testing.T) {
 	}
 }
 
+// An allocator that refuses the fail_at-th allocation and every later one, and
+// notes any block that is released or moved while it still holds secret.
+@(private = "file")
+Watch :: struct {
+	backing:       mem.Allocator,
+	secret:        string,
+	fail_at:       int, // 0 never refuses
+	count:         int,
+	refused, left: bool,
+}
+
+@(private = "file")
+watch_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	w := (^Watch)(data) // lifetime: the Watch of the test
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		w.count += 1
+		if w.fail_at > 0 && w.count >= w.fail_at {
+			w.refused = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	if old_memory != nil && (mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed) {
+		if strings.contains(string(([^]u8)(old_memory)[:old_size]), w.secret) {w.left = true}
+	}
+	return w.backing.procedure(w.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The kept answer of a standalone upload holds no sent token in any spelling, an
+// attachment keeps none at all, and both refuse another upload's id.
+@(private = "file")
+upload_answer_is_cleaned :: proc(t: ^testing.T) {
+	TOKEN :: "ntn_canary_upload_0123456789"
+	// The second member spells the first letter of the token as an escape.
+	BODY :: `{"id":"` + ID + `", "status":"uploaded", "a":"` + TOKEN + `", "b":"\u006etn_canary_upload_0123456789"}`
+	WANT :: `{"id":"` + ID + `","status":"uploaded","a":"[redacted]","b":"[redacted]"}`
+	OTHER :: "00000000-0000-4000-8000-000000000002"
+	s: Session
+	defer session_destroy(&s)
+	testing.expect(t, hold_token(&s, TOKEN) == .Ok, "the token was not held")
+	for keep in ([?]bool{true, false}) {
+		id: Id
+		testing.expect(t, id_set(&id, OTHER))
+		watch := Watch{backing = context.allocator, secret = TOKEN}
+		answer: Sink
+		// lifetime: watch outlives answer, which is destroyed in this iteration.
+		answer.b.buf.allocator = {watch_proc, &watch}
+		defer sink_destroy(&answer)
+		got := uploaded_answer(&s, transmute([]u8)string(BODY), &id, keep, &answer)
+		testing.expect_value(t, got, Status.Bad_Response)
+		testing.expect_value(t, len(sink_text(&answer)), 0)
+		testing.expect_value(t, watch.count, 0)
+	}
+	{
+		id: Id
+		testing.expect(t, id_set(&id, ID))
+		watch := Watch{backing = context.allocator, secret = TOKEN}
+		answer: Sink
+		// lifetime: watch outlives answer, which is destroyed in this block.
+		answer.b.buf.allocator = {watch_proc, &watch}
+		defer sink_destroy(&answer)
+		testing.expect_value(t, uploaded_answer(&s, transmute([]u8)string(BODY), &id, false, &answer), Status.Ok)
+		testing.expect_value(t, watch.count, 0)
+		testing.expect_value(t, len(sink_text(&answer)), 0)
+	}
+	finished := false
+	for fail_at in 1 ..< 64 {
+		id: Id
+		testing.expect(t, id_set(&id, ID))
+		watch := Watch{backing = context.allocator, secret = TOKEN, fail_at = fail_at}
+		answer: Sink
+		// lifetime: watch outlives answer, which is destroyed in this iteration.
+		answer.b.buf.allocator = {watch_proc, &watch}
+		got := uploaded_answer(&s, transmute([]u8)string(BODY), &id, true, &answer)
+		if watch.refused {
+			testing.expect_value(t, got, Status.Memory)
+			testing.expect_value(t, len(sink_text(&answer)), 0)
+		} else {
+			testing.expect_value(t, got, Status.Ok)
+			testing.expect_value(t, sink_text(&answer), WANT)
+		}
+		sink_destroy(&answer)
+		testing.expect(t, !watch.left, "a released block still held the token")
+		if !watch.refused {
+			finished = true
+			break
+		}
+	}
+	testing.expect(t, finished, "the answer was never built")
+}
+
+// Refuses the fail_at-th allocation only, so that later rendering succeeds.
+@(private = "file")
+Single :: struct {
+	backing:        mem.Allocator,
+	count, fail_at: int,
+	refused:        bool,
+}
+
+@(private = "file")
+single_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	o := (^Single)(data) // lifetime: the Single of the test
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		o.count += 1
+		if o.count == o.fail_at {
+			o.refused = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return o.backing.procedure(o.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Each growth of the list of made pages fails once, on the first and on the
+// second entry: what is reported stays JSON with exactly the whole entries.
+@(private = "file")
+a_receipt_is_recorded_whole_or_not_at_all :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	FIRST :: `{"id":"` + ID + `"}`
+	OTHER :: "00000000-0000-4000-8000-000000000002"
+	SECOND :: `{"id":"` + OTHER + `"}`
+	first_title := strings.repeat("f", 300, context.temp_allocator)
+	second_title := strings.repeat("s", 900, context.temp_allocator)
+	one := strings.concatenate({`{"id":"`, ID, `","title":"`, first_title, `"}`}, context.temp_allocator)
+	two := strings.concatenate({`{"id":"`, OTHER, `","title":"`, second_title, `"}`}, context.temp_allocator)
+	s: Session
+	defer session_destroy(&s)
+	p: Write_Plan
+	p.op, _ = write_find("ensurePagePath")
+	for on_second in ([?]bool{false, true}) {
+		refusals := 0
+		finished := false
+		for nth in 1 ..< 32 {
+			memory := Single{backing = context.allocator}
+			progress: Progress
+			// lifetime: memory outlives progress, destroyed in this iteration.
+			progress.created.b.buf.allocator = {single_proc, &memory}
+			defer progress_destroy(&progress)
+			if on_second {
+				_, made := receive_page(&s, &p, transmute([]u8)string(FIRST), first_title, &progress, false)
+				testing.expect_value(t, made, Status.Ok)
+			}
+			memory.fail_at = memory.count + nth
+			body, title := string(FIRST), first_title
+			if on_second {body, title = SECOND, second_title}
+			_, st := receive_page(&s, &p, transmute([]u8)body, title, &progress, false)
+			memory.fail_at = 0
+			want: string
+			if memory.refused {
+				refusals += 1
+				testing.expect_value(t, st, Status.Memory)
+				want = on_second ? strings.concatenate({`{"createdPages":[`, one, `]}`}, context.temp_allocator) : `{"createdPages":[]}`
+			} else {
+				testing.expect_value(t, st, Status.Ok)
+				entries := on_second ? strings.concatenate({one, ",", two}, context.temp_allocator) : one
+				want = strings.concatenate({`{"createdPages":[`, entries, `]}`}, context.temp_allocator)
+			}
+			out: Sink
+			defer sink_destroy(&out)
+			put_progress(&out, &s, &p, &progress, false)
+			testing.expect_value(t, sink_text(&out), want)
+			_ = object_of(t, sink_text(&out))
+			if !memory.refused {
+				finished = true
+				break
+			}
+		}
+		testing.expect(t, finished && refusals > 0, "no growth was refused, or the entry was never made")
+	}
+}
+
 @(test)
 outcomes :: proc(t: ^testing.T) {
 	receipt_is_cleaned(t)
+	upload_answer_is_cleaned(t)
+	a_receipt_is_recorded_whole_or_not_at_all(t)
 	for row in ([]struct {
 		code:     transport.Code,
 		delivery: transport.Delivery,

@@ -10,8 +10,10 @@ import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import catalog "../catalog"
 
 BASE_TIME :: u64(1_800_000_000)
@@ -21,6 +23,8 @@ Fake :: struct {
 	clock_ok:  bool,
 	cancelled: bool,
 	ticks:     u64, // added to now after every read of the clock
+	script:    []u64, // borrowed; when set, the answers in order, the last repeating
+	read:      int,
 }
 
 fake_env :: proc(f: ^Fake, a: runtime.Allocator) -> Env {
@@ -28,6 +32,11 @@ fake_env :: proc(f: ^Fake, a: runtime.Allocator) -> Env {
 		ctx = f,
 		now = proc(ctx: rawptr) -> (u64, bool) {
 			x := (^Fake)(ctx)
+			if len(x.script) > 0 {
+				v := x.script[min(x.read, len(x.script) - 1)]
+				x.read += 1
+				return v, x.clock_ok
+			}
 			v := x.now
 			x.now += x.ticks
 			return v, x.clock_ok
@@ -140,8 +149,71 @@ registrations_are_closed :: proc(t: ^testing.T) {
 	}
 }
 
+@(private = "file")
+PUBLICATIONS :: 16
+
+// One worker's store and counter. The test owns everything pointed to and joins
+// every worker before it returns.
+@(private = "file")
+Publisher :: struct {
+	store:        ^Store,
+	ready, start: ^sync.Sema,
+	published:    ^int, // written by one worker, read after its join
+}
+
+@(private = "file")
+publisher :: proc(job: Publisher) {
+	sync.sema_post(job.ready)
+	sync.sema_wait(job.start)
+	for _ in 0 ..< PUBLICATIONS {
+		if p, why := publish(job.store, job.store.img, false); p == .Done && why == .None {
+			job.published^ += 1
+		}
+	}
+}
+
+// Two stores have their own locks and share only the stage numbering. Run it
+// under the thread sanitizer to see an unsynchronised counter.
+@(private = "file")
+stores_publish_side_by_side :: proc(t: ^testing.T) {
+	stores: [2]Store
+	defer for &s in stores {store_close(&s)}
+	for &s in stores {
+		buf: [posix.PATH_MAX + 1]u8
+		dir := fixture(t, &buf, "/connector-pair.XXXXXXXX")
+		_, why := op_create(dir)
+		testing.expect_value(t, why, Reason.None)
+		if !testing.expect_value(t, store_open(&s, dir, false), Reason.None) {return}
+	}
+	ready, start: sync.Sema
+	published: [2]int
+	workers: [2]^thread.Thread
+	before := sync.atomic_load(&staging_seq)
+	started := 0
+	for i in 0 ..< len(workers) {
+		// lifetime: the stores, semaphores and counters are this frame's; both
+		// workers are joined below.
+		worker := thread.create_and_start_with_poly_data(Publisher{&stores[i], &ready, &start, &published[i]}, publisher)
+		if !testing.expect(t, worker != nil, "no thread") {break}
+		workers[i] = worker
+		started += 1
+	}
+	for _ in 0 ..< started {sync.sema_wait(&ready)}
+	sync.sema_post(&start, started)
+	for worker in workers[:started] {thread.destroy(worker)}
+	testing.expect_value(t, published, [2]int{PUBLICATIONS, PUBLICATIONS})
+	testing.expect(t, sync.atomic_load(&staging_seq) - before >= 2 * PUBLICATIONS, "a stage number was taken twice")
+	for &s in stores {
+		path_buf: [MAX_PATH_BYTES + 1]u8
+		path := string(path_buf[:copy(path_buf[:], store_path(&s))])
+		store_close(&s)
+		testing.expect_value(t, store_open(&s, path, false), Reason.None)
+	}
+}
+
 @(test)
 store_create_reopen_contention_and_unsafe_heads :: proc(t: ^testing.T) {
+	stores_publish_side_by_side(t)
 	buf: [posix.PATH_MAX + 1]u8
 	dir := fixture(t, &buf, "/connector-store.XXXXXXXX")
 	s: Store
@@ -616,6 +688,79 @@ malformed_inputs_fail_without_confirmation :: proc(t: ^testing.T) {
 	a3 := bring_up(t, &lab3, 1, 2, "x.pdf", lab3_pdf, BASE_TIME + 60, env)
 	_, why = invoke_in(&lab3, 1, a3, env)
 	testing.expect_value(t, why, Reason.Handler)
+}
+
+// A grant issued at 100, a watermark of 150 and an expiry at 200, all after
+// BASE_TIME. No read of one operation may go back, below the watermark or below
+// the read before it.
+@(test)
+a_clock_that_goes_back_is_refused_at_every_read :: proc(t: ^testing.T) {
+	lab: Lab
+	lab_make(t, &lab)
+	f := new_fake()
+	env := fake_env(&f, context.allocator)
+	csv := "name,value\nalpha,42\n"
+	content := transmute([]u8)csv
+	testing.expect(t, write_file(lab.input, "a.csv", content, 0o600))
+	route := 1
+	f.now = BASE_TIME + 100
+	a := bring_up(t, &lab, route, 2, "a.csv", content, BASE_TIME + 200, env)
+	f.now = BASE_TIME + 150
+	pin0, _ := verified_pin(route_id(0), 1)
+	_, installed := change(t, &lab, .Install, 0, Args{pin = pin0, release = 1}, env)
+	testing.expect_value(t, installed, Reason.None)
+
+	Row :: struct {
+		name:  string,
+		reads: []u64,
+		want:  Reason,
+		calls: u32,
+	}
+	for row in ([]Row {
+		{"below the watermark after the first read", {BASE_TIME + 160, BASE_TIME + 140}, .Clock, 0},
+		{"back but above the watermark", {BASE_TIME + 170, BASE_TIME + 160}, .Clock, 0},
+		{"equal samples", {BASE_TIME + 160}, .None, 1},
+	}) {
+		f.script, f.read = row.reads, 0
+		testing.expectf(t, resolve_in(&lab, route, a, env) == row.want, "resolve: %s", row.name)
+		f.read = 0
+		s: Store
+		testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+		args := a
+		args.store_id = lab.id
+		handler_calls_reset()
+		inv, why := op_invoke(&s, route, args, env)
+		testing.expectf(t, why == row.want, "invoke: %s: %v", row.name, why)
+		testing.expectf(t, inv.outcome.calls == row.calls && handler_call_count(.Anydoc_Convert) == row.calls, "calls: %s", row.name)
+		testing.expectf(t, (inv.envelope != nil) == (row.want == .None) && inv.outcome.confirmed == (row.want == .None), "envelope: %s", row.name)
+		invocation_release(&inv, env.allocator)
+		store_close(&s)
+	}
+	// The clock goes back only after the handler ran: nothing is confirmed.
+	{
+		f.script, f.read = {BASE_TIME + 160, BASE_TIME + 160, BASE_TIME + 160, BASE_TIME + 155}, 0
+		s: Store
+		testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+		args := a
+		args.store_id = lab.id
+		inv, why := op_invoke(&s, route, args, env)
+		testing.expect_value(t, why, Reason.Clock)
+		testing.expect(t, inv.outcome.calls == 1 && !inv.outcome.confirmed && inv.envelope == nil)
+		invocation_release(&inv, env.allocator)
+		store_close(&s)
+	}
+	for row in ([]struct {
+		now:  u64,
+		want: Reason,
+	}{{BASE_TIME + 140, .Clock}, {BASE_TIME + 150, .None}}) {
+		f.script, f.read, f.now = nil, 0, row.now
+		s: Store
+		testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+		ins, why := op_inspect(&s, route, lab.id, env)
+		testing.expect_value(t, why, row.want)
+		testing.expect_value(t, ins.live, row.want == .None)
+		store_close(&s)
+	}
 }
 
 // Fails the n-th allocation and everything after it.

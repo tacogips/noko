@@ -36,8 +36,9 @@ DISABLED_TEXT = "local file attachments are disabled"
 class Case(base.Case):
     def put(self, account="default", token=TOKEN, write=True):
         words = ["put", account] + (["write"] if write else [])
+        self.canaries.add(token.encode())
         done = self.process([str(self.run.driver), str(self.config({})), *words], token.encode())
-        require(done.returncode == 0, f"put: {done.stderr!r}")
+        require(done.returncode == 0, f"put: exit {done.returncode}")
 
     def publish(self, fake, values, *options):
         with self.server(script=fake) as server:
@@ -538,6 +539,7 @@ def stops(c):
                             process.kill()
                             process.wait()
                     c.seen += [out, err]
+                    c.clean(out, err)
                     r = base.Result(process.returncode, out, err)
             sent = [(q["method"], q["path"]) for q in server.requests]
             method = clean[number - 1][0]

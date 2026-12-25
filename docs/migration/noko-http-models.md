@@ -215,8 +215,11 @@ and stays denied.
 repeats an argument.
 
 `execute` order: usage, read and compile the plan, access check, binding check,
-descriptor check, arm signals, read the key, run, wipe the key, disarm, usage
-line, answer. The plan input is wiped after the compile. Time spent on the key
+descriptor check, node binding, arm signals, read the key, run, wipe the key,
+disarm, usage line, answer. More than 16 distinct agent nodes give `limit`
+before the key is touched, and the run uses the requests and offers bound there
+(`Bound`). `Bound` stays private: a caller of `execute` with its own `Host` keeps
+the original `run` callback. The plan input is wiped after the compile. Time spent on the key
 counts against `--deadline-ms`.
 
 `run_native` keeps a `flowrun.Effect_Pool` on the heap only to borrow its native

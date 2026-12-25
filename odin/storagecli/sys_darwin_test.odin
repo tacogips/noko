@@ -1,0 +1,410 @@
+#+build darwin
+#+test
+package storagecli
+
+// The grant probe with replaced system calls, alone and at the two points where it
+// guards an effect: before the start frame and before a result is shown.
+
+import "core:c"
+import "core:sys/posix"
+import "core:testing"
+import "core:time"
+import storage "../storage"
+
+@(private = "file")
+Answer :: struct {
+	n:   int,
+	err: posix.Errno,
+}
+
+// The answers of a probe in order; the last of each list repeats.
+@(private = "file")
+Script :: struct {
+	polls, reads: []Answer,
+	polled, read: int,
+}
+
+@(private = "file")
+script_poll :: proc(ctx: rawptr, _: posix.FD) -> (int, posix.Errno) {
+	s := (^Script)(ctx) // lifetime: the Script of the test
+	a := s.polls[min(s.polled, len(s.polls) - 1)]
+	s.polled += 1
+	return a.n, a.err
+}
+
+@(private = "file")
+script_read :: proc(ctx: rawptr, _: posix.FD) -> (int, posix.Errno) {
+	s := (^Script)(ctx) // lifetime: the Script of the test
+	a := s.reads[min(s.read, len(s.reads) - 1)]
+	s.read += 1
+	return a.n, a.err
+}
+
+@(private = "file")
+Probed :: struct {
+	name:         string,
+	polls, reads: []Answer,
+	quiet:        bool,
+}
+
+@(private = "file")
+QUIET := []Answer{{0, .NONE}}
+@(private = "file")
+BROKEN := []Answer{{-1, .EBADF}}
+@(private = "file")
+READY := []Answer{{1, .NONE}}
+@(private = "file")
+INTERRUPTED_THEN_EOF := []Answer{{-1, .EINTR}, {0, .NONE}}
+
+unconfirmed_silence_closes_authority :: proc(t: ^testing.T) {
+	d := deadline_after(time.Minute)
+	for row in ([]Probed {
+		{"quiet", {{0, .NONE}}, {{0, .NONE}}, true},
+		{"interrupted poll, then quiet", {{-1, .EINTR}, {0, .NONE}}, {{0, .NONE}}, true},
+		{"interrupted read, then quiet", {{1, .NONE}, {0, .NONE}}, {{-1, .EINTR}}, true},
+		{"failed poll", {{-1, .EBADF}}, {{0, .NONE}}, false},
+		{"interrupted read, then end of stream", {{1, .NONE}}, {{-1, .EINTR}, {0, .NONE}}, false},
+		{"control byte", {{1, .NONE}}, {{1, .NONE}}, false},
+		{"failed read", {{1, .NONE}}, {{-1, .EIO}}, false},
+		{"always interrupted", {{-1, .EINTR}}, {{0, .NONE}}, false},
+		{"always ready and empty", {{1, .NONE}}, {{-1, .EAGAIN}}, false},
+	}) {
+		script := Script{polls = row.polls, reads = row.reads}
+		ch := Channel{poll = script_poll, read = script_read, ctx = &script}
+		testing.expect(t, channel_quiet(ch, d) == row.quiet, row.name)
+		testing.expect(t, script.polled <= PROBE_TRIES, row.name)
+	}
+	script := Script{polls = QUIET, reads = QUIET}
+	spent := Channel{poll = script_poll, read = script_read, ctx = &script}
+	testing.expect(t, !channel_quiet(spent, deadline_after(0)), "no time left")
+
+	refused_setup_leaks_nothing(t)
+	no_start_without_confirmed_silence(t)
+	no_result_without_confirmed_silence(t)
+}
+
+// The system calls of a row's setup, so that each can be refused.
+@(private = "file")
+Ops :: struct {
+	ctx:   rawptr,
+	pipe:  proc(ctx: rawptr, ends: ^[2]posix.FD) -> bool,
+	write: proc(ctx: rawptr, fd: posix.FD, data: []u8) -> bool,
+	fork:  proc(ctx: rawptr) -> posix.pid_t,
+	close: proc(ctx: rawptr, fd: posix.FD),
+}
+
+@(private = "file")
+system_ops :: proc() -> Ops {
+	return {
+		pipe = proc(_: rawptr, ends: ^[2]posix.FD) -> bool {return posix.pipe(ends) == .OK},
+		write = proc(_: rawptr, fd: posix.FD, data: []u8) -> bool {
+			return posix.write(fd, raw_data(data), c.size_t(len(data))) == len(data)
+		},
+		fork = proc(_: rawptr) -> posix.pid_t {
+			pid := posix.fork()
+			if pid == 0 {
+				posix._exit(0)
+			}
+			return pid
+		},
+		close = proc(_: rawptr, fd: posix.FD) {posix.close(fd)},
+	}
+}
+
+// The pipes of one row, in the order they are acquired.
+@(private = "file")
+CHAN :: 0
+@(private = "file")
+REQUEST :: 1
+@(private = "file")
+REPLY :: 2
+@(private = "file")
+SLUG :: 3
+@(private = "file")
+CALLER :: 4
+@(private = "file")
+OUTPUT :: 5
+
+// The only owner of a row's descriptors until they are taken. -1 is not owned.
+@(private = "file")
+Rig :: struct {
+	ops:  Ops,
+	ends: [6][2]posix.FD,
+}
+
+@(private = "file")
+rig_init :: proc(r: ^Rig, ops: Ops) {
+	r.ops = ops
+	for &pair in r.ends {
+		pair = {-1, -1}
+	}
+}
+
+@(private = "file")
+rig_close :: proc(r: ^Rig, fd: ^posix.FD) {
+	if fd^ >= 0 {
+		r.ops.close(r.ops.ctx, fd^)
+		fd^ = -1
+	}
+}
+
+@(private = "file")
+rig_destroy :: proc(r: ^Rig) {
+	for &pair in r.ends {
+		rig_close(r, &pair[0])
+		rig_close(r, &pair[1])
+	}
+}
+
+// Moves a descriptor to the caller, who closes it from then on.
+@(private = "file")
+take :: proc(fd: ^posix.FD) -> posix.FD {
+	v := fd^
+	fd^ = -1
+	return v
+}
+
+// The first count pipes. What was acquired before a refusal stays in the rig.
+@(private = "file")
+rig_open :: proc(r: ^Rig, count: int) -> bool {
+	for &pair in r.ends[:count] {
+		ends: [2]posix.FD
+		if !r.ops.pipe(r.ops.ctx, &ends) {
+			return false
+		}
+		pair = ends
+	}
+	return true
+}
+
+// Five pipes; the worker's ends of reply and slug are closed, so both streams have ended.
+@(private = "file")
+start_setup :: proc(r: ^Rig) -> bool {
+	if !rig_open(r, OUTPUT) {
+		return false
+	}
+	rig_close(r, &r.ends[REPLY][1])
+	rig_close(r, &r.ends[SLUG][1])
+	return true
+}
+
+// Six pipes, the reply frame and a child that has already left. No child exists on failure.
+@(private = "file")
+result_setup :: proc(r: ^Rig, frame: []u8) -> (pid: posix.pid_t, ok: bool) {
+	if !rig_open(r, len(r.ends)) || !r.ops.write(r.ops.ctx, r.ends[REPLY][1], frame) {
+		return 0, false
+	}
+	rig_close(r, &r.ends[REPLY][1])
+	rig_close(r, &r.ends[SLUG][1])
+	pid = r.ops.fork(r.ops.ctx)
+	if pid <= 0 {
+		return 0, false
+	}
+	return pid, true
+}
+
+// Moves the host's four ends into a Child, which exchange closes.
+@(private = "file")
+taken_child :: proc(r: ^Rig) -> Child {
+	return {
+		in_fd = take(&r.ends[REQUEST][1]),
+		out_fd = take(&r.ends[REPLY][0]),
+		err_fd = take(&r.ends[SLUG][0]),
+		chan_fd = take(&r.ends[CHAN][1]),
+	}
+}
+
+// Descriptor numbers that are never real, each open or closed.
+@(private = "file")
+Ledger :: struct {
+	open:                                [12]bool,
+	made, pipes, closes, forks, unowned: int,
+	refuse_pipe:                         int, // this acquisition fails, 0 for none
+	refuse_write, refuse_fork:           bool,
+}
+
+@(private = "file")
+LEDGER_BASE :: 1000
+
+@(private = "file")
+ledger_ops :: proc(l: ^Ledger) -> Ops {
+	// lifetime: l is the caller's and outlives the rig that holds these calls.
+	return {
+		ctx = l,
+		pipe = proc(ctx: rawptr, ends: ^[2]posix.FD) -> bool {
+			l := (^Ledger)(ctx)
+			l.pipes += 1
+			if l.pipes == l.refuse_pipe {
+				return false
+			}
+			for &end in ends {
+				l.open[l.made] = true
+				end = posix.FD(LEDGER_BASE + l.made)
+				l.made += 1
+			}
+			return true
+		},
+		write = proc(ctx: rawptr, _: posix.FD, _: []u8) -> bool {return !(^Ledger)(ctx).refuse_write},
+		fork = proc(ctx: rawptr) -> posix.pid_t {
+			l := (^Ledger)(ctx)
+			l.forks += 1
+			return l.refuse_fork ? -1 : 1
+		},
+		close = proc(ctx: rawptr, fd: posix.FD) {
+			l := (^Ledger)(ctx)
+			i := int(fd) - LEDGER_BASE
+			if i < 0 || i >= l.made || !l.open[i] {
+				l.unowned += 1
+				return
+			}
+			l.open[i] = false
+			l.closes += 1
+		},
+	}
+}
+
+// Every refused step of both setups unwinds exactly what was acquired.
+@(private = "file")
+refused_setup_leaks_nothing :: proc(t: ^testing.T) {
+	Row :: struct {
+		refuse_pipe:               int,
+		refuse_write, refuse_fork: bool,
+		result:                    bool, // the six pipe setup
+		ends:                      int,
+	}
+	rows := [?]Row {
+		{refuse_pipe = 1, ends = 0}, {refuse_pipe = 2, ends = 2}, {refuse_pipe = 3, ends = 4},
+		{refuse_pipe = 4, ends = 6}, {refuse_pipe = 5, ends = 8},
+		{refuse_pipe = 1, result = true, ends = 0}, {refuse_pipe = 2, result = true, ends = 2},
+		{refuse_pipe = 3, result = true, ends = 4}, {refuse_pipe = 4, result = true, ends = 6},
+		{refuse_pipe = 5, result = true, ends = 8}, {refuse_pipe = 6, result = true, ends = 10},
+		{refuse_write = true, result = true, ends = 12}, {refuse_fork = true, result = true, ends = 12},
+	}
+	for row, i in rows {
+		ledger := Ledger{refuse_pipe = row.refuse_pipe, refuse_write = row.refuse_write, refuse_fork = row.refuse_fork}
+		rig: Rig
+		rig_init(&rig, ledger_ops(&ledger))
+		ok: bool
+		if row.result {
+			_, ok = result_setup(&rig, nil)
+		} else {
+			ok = start_setup(&rig)
+		}
+		rig_destroy(&rig)
+		rig_destroy(&rig) // a second pass closes nothing
+		testing.expectf(t, !ok, "row %d was accepted", i)
+		testing.expectf(t, ledger.made == row.ends && ledger.closes == row.ends && ledger.unowned == 0,
+			"row %d: %d made, %d closed, %d unowned", i, ledger.made, ledger.closes, ledger.unowned)
+		testing.expectf(t, ledger.forks == (row.refuse_fork ? 1 : 0), "row %d: %d forks", i, ledger.forks)
+	}
+}
+
+// Everything left in a pipe whose writers are closed.
+@(private = "file")
+drained :: proc(fd: posix.FD, into: []u8) -> string {
+	n := 0
+	for n < len(into) {
+		got := posix.read(fd, raw_data(into[n:]), c.size_t(len(into)) - c.size_t(n))
+		if got <= 0 {
+			break
+		}
+		n += int(got)
+	}
+	return string(into[:n])
+}
+
+@(private = "file")
+no_start_without_confirmed_silence :: proc(t: ^testing.T) {
+	for row in ([]Probed {
+		{"quiet", QUIET, QUIET, true},
+		{"failed poll", BROKEN, QUIET, false},
+		{"interrupted read, then end of stream", READY, INTERRUPTED_THEN_EOF, false},
+	}) {
+		rig: Rig
+		rig_init(&rig, system_ops())
+		defer rig_destroy(&rig)
+		if !testing.expect(t, start_setup(&rig), "setup") {
+			return
+		}
+		script := Script{polls = row.polls, reads = row.reads}
+		ch := taken_child(&rig)
+		grant_frame := [1]u8{'g'}
+		start := [1]u8{'s'}
+		rf := storage.Request_Frame{req = storage.Request{verb = .Put}}
+		f := exchange(&ch, grant_frame[:], nil, start[:], storage.Grant_Frame{}, rf,
+			deadline_after(time.Minute), Channel{fd = rig.ends[CALLER][0], poll = script_poll, read = script_read, ctx = &script},
+			Streams{-1, -1, -1})
+		// exchange closed the child's descriptors.
+		sent: [8]u8
+		if row.quiet {
+			testing.expect_value(t, drained(rig.ends[CHAN][0], sent[:]), "gs")
+			testing.expect_value(t, f.status, storage.Status.Unknown_Mutation)
+		} else {
+			testing.expect_value(t, drained(rig.ends[CHAN][0], sent[:]), "g")
+			testing.expect_value(t, f, Failure{.Cancelled, .Ok})
+		}
+	}
+}
+
+// Quiet until the child is reaped, which is after the last probe of the loop.
+@(private = "file")
+Late :: struct {
+	child:  ^Child,
+	lose:   bool,
+	script: Script,
+}
+
+@(private = "file")
+late_poll :: proc(ctx: rawptr, fd: posix.FD) -> (int, posix.Errno) {
+	l := (^Late)(ctx) // lifetime: the Late of the test
+	if !l.lose || l.child.live {
+		return 0, .NONE
+	}
+	return script_poll(&l.script, fd)
+}
+
+@(private = "file")
+late_read :: proc(ctx: rawptr, fd: posix.FD) -> (int, posix.Errno) {
+	l := (^Late)(ctx) // lifetime: the Late of the test
+	return script_read(&l.script, fd)
+}
+
+@(private = "file")
+no_result_without_confirmed_silence :: proc(t: ^testing.T) {
+	frame := storage.encode_reply(storage.Reply{attempt = 1, generation = 3, verb = .Delete, target = "a/x", status = .Ok})
+	if !testing.expect(t, frame != nil) {
+		return
+	}
+	defer delete(frame)
+	for row in ([]Probed {
+		{"quiet", QUIET, QUIET, true},
+		{"failed poll", BROKEN, QUIET, false},
+		{"interrupted read, then end of stream", READY, INTERRUPTED_THEN_EOF, false},
+	}) {
+		rig: Rig
+		rig_init(&rig, system_ops())
+		defer rig_destroy(&rig)
+		pid, ready := result_setup(&rig, frame)
+		if !testing.expect(t, ready, "setup") {
+			return
+		}
+		ch := taken_child(&rig)
+		ch.pid, ch.live = pid, true
+		late := Late{child = &ch, lose = !row.quiet, script = Script{polls = row.polls, reads = row.reads}}
+		grant_frame := [1]u8{'g'}
+		start := [1]u8{'s'}
+		rf := storage.Request_Frame{attempt = 1, req = storage.Request{verb = .Delete, name = "a/x", generation = 3}}
+		f := exchange(&ch, grant_frame[:], nil, start[:], storage.Grant_Frame{}, rf,
+			deadline_after(time.Minute), Channel{fd = rig.ends[CALLER][0], poll = late_poll, read = late_read, ctx = &late},
+			Streams{-1, i32(rig.ends[OUTPUT][1]), -1})
+		rig_close(&rig, &rig.ends[OUTPUT][1])
+		shown: [512]u8
+		if row.quiet {
+			testing.expect_value(t, f, Failure{})
+			testing.expect(t, len(drained(rig.ends[OUTPUT][0], shown[:])) > 0, "the control shows no result")
+		} else {
+			testing.expect_value(t, f, Failure{.Unknown_Mutation, .Cancelled})
+			testing.expect_value(t, drained(rig.ends[OUTPUT][0], shown[:]), "")
+		}
+	}
+}

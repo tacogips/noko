@@ -129,32 +129,134 @@ urls_are_encoded :: proc(t: ^testing.T) {
 	a_failed_build_sends_nothing_and_retries_the_same_bytes(t)
 	config := fixture_config(t)
 	defer config_destroy(&config)
-	url, code := send_url(&config, "a/b c")
+	url, code := send_url_checked(&config, "a/b c")
 	testing.expect_value(t, code, transport.Code.None)
 	testing.expect_value(t, url, "https://matrix.example.test/base/_matrix/client/v3/rooms/%21r%3Ax/send/m.room.message/a%2Fb%20c")
-	_, empty := send_url(&config, "")
+	_, empty := send_url_checked(&config, "")
 	testing.expect_value(t, empty, transport.Code.Invalid_Request)
-	_, control := send_url(&config, "a\nb")
+	_, control := send_url_checked(&config, "a\nb")
 	testing.expect_value(t, control, transport.Code.Invalid_Request)
 	long := strings.repeat("a", 513, context.temp_allocator)
-	_, too_long := send_url(&config, long)
+	_, too_long := send_url_checked(&config, long)
 	testing.expect_value(t, too_long, transport.Code.Invalid_Request)
-	with_since, fine := sync_url(&config, "s1_2/3", 25000)
+	with_since, fine := sync_url_checked(&config, "s1_2/3", 25000)
 	testing.expect_value(t, fine, transport.Code.None)
 	testing.expect(t, strings.has_prefix(with_since, "https://matrix.example.test/base/_matrix/client/v3/sync?timeout=25000&filter="))
 	testing.expect(t, strings.has_suffix(with_since, "&since=s1_2%2F3"))
 	// A position may be longer than an id.
 	position := strings.repeat("p", MAX_POSITION, context.temp_allocator)
-	_, long_fine := sync_url(&config, position, 0)
+	_, long_fine := sync_url_checked(&config, position, 0)
 	testing.expect_value(t, long_fine, transport.Code.None)
-	_, too_far := sync_url(&config, strings.concatenate({position, "p"}, context.temp_allocator), 0)
+	_, too_far := sync_url_checked(&config, strings.concatenate({position, "p"}, context.temp_allocator), 0)
 	testing.expect_value(t, too_far, transport.Code.Invalid_Request)
-	plain, plain_built := send_body("", "a \"b\"\n\x01")
+	plain, plain_built := send_body_checked("", "a \"b\"\n\x01")
 	testing.expect(t, plain_built)
 	testing.expect_value(t, plain, `{"body":"a \"b\"\n\u0001","msgtype":"m.notice"}`)
-	threaded, threaded_built := send_body("$root", "x")
+	threaded, threaded_built := send_body_checked("$root", "x")
 	testing.expect(t, threaded_built)
 	testing.expect_value(t, threaded, `{"body":"x","msgtype":"m.notice","m.relates_to":{"event_id":"$root","rel_type":"m.thread"}}`)
+	original_forms_answer_as_before(t, &config)
+	a_refused_growth_writes_nothing(t)
+	a_value_borrowed_from_the_builder_survives_growth(t)
+}
+
+// An allocator whose resize always moves to a new block and overwrites the old
+// one. Every block is kept until mover_destroy, so a stale read sees the poison.
+@(private = "file")
+Mover :: struct {
+	backing:      mem.Allocator,
+	blocks:       [4][]u8,
+	count, moves: int,
+	refuse:       bool,
+}
+
+@(private = "file")
+mover_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Mover)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if m.refuse || m.count == len(m.blocks) {return nil, .Out_Of_Memory}
+		block, failed := make([]u8, size, m.backing)
+		if failed != nil {return nil, failed}
+		if old_memory != nil {
+			mem.copy(raw_data(block), old_memory, min(size, old_size))
+			// An unreserved byte, so that a stale read is encoded unchanged.
+			mem.set(old_memory, 'z', old_size)
+			m.moves += 1
+		}
+		m.blocks[m.count] = block
+		m.count += 1
+		return block, nil
+	case .Free:
+		return nil, nil
+	}
+	return nil, .Mode_Not_Implemented
+}
+
+@(private = "file")
+mover_destroy :: proc(m: ^Mover) {
+	for block in m.blocks[:m.count] {delete(block, m.backing)}
+	m.count = 0
+}
+
+// encode of the builder's own text, or of a part of it, while the builder grows.
+@(private = "file")
+a_value_borrowed_from_the_builder_survives_growth :: proc(t: ^testing.T) {
+	Row :: struct {
+		from: int,
+		want: string,
+	}
+	for row in ([2]Row{{0, "a/ba%2Fb"}, {1, "a/b%2Fb"}}) {
+		memory := Mover{backing = context.allocator}
+		defer mover_destroy(&memory)
+		// lifetime: memory outlives b, whose blocks mover_destroy releases.
+		b, failed := strings.builder_make_len_cap(0, 3, {mover_proc, &memory})
+		if !testing.expect(t, failed == nil) {return}
+		strings.write_string(&b, "a/b")
+		memory.refuse = true
+		testing.expect(t, !encode(&b, strings.to_string(b)[row.from:]))
+		testing.expect_value(t, strings.to_string(b), "a/b")
+		memory.refuse = false
+		testing.expect(t, encode(&b, strings.to_string(b)[row.from:]))
+		testing.expect_value(t, memory.moves, 1)
+		testing.expect_value(t, strings.to_string(b), row.want)
+	}
+}
+
+// The forms without a code: the same text, and false or empty on refusal.
+@(private = "file")
+original_forms_answer_as_before :: proc(t: ^testing.T, config: ^Config) {
+	url, sendable := send_url(config, "a/b c")
+	testing.expect(t, sendable)
+	testing.expect_value(t, url, "https://matrix.example.test/base/_matrix/client/v3/rooms/%21r%3Ax/send/m.room.message/a%2Fb%20c")
+	_, empty := send_url(config, "")
+	testing.expect(t, !empty)
+	since, fine := sync_url(config, "s1_2/3", 25000)
+	testing.expect(t, fine && strings.has_suffix(since, "&since=s1_2%2F3"))
+	_, negative := sync_url(config, "", -1)
+	testing.expect(t, !negative)
+	testing.expect_value(t, send_body("", "x"), `{"body":"x","msgtype":"m.notice"}`)
+}
+
+// encode reserves its whole addition first: a refusal leaves the prefix as it
+// was, and the same call succeeds once the builder may grow.
+@(private = "file")
+a_refused_growth_writes_nothing :: proc(t: ^testing.T) {
+	memory := Once{backing = context.allocator}
+	// lifetime: memory outlives b, which is destroyed before this returns.
+	b, failed := strings.builder_make_len_cap(0, 4, {once_proc, &memory})
+	if !testing.expect(t, failed == nil) {return}
+	defer strings.builder_destroy(&b)
+	strings.write_string(&b, "ab=")
+	memory.fail_at = memory.count + 1
+	// "x%20y" does not fit the one free byte.
+	testing.expect(t, !encode(&b, "x y"))
+	testing.expect_value(t, strings.to_string(b), "ab=")
+	testing.expect_value(t, memory.count, memory.fail_at)
+	testing.expect(t, encode(&b, "x y"))
+	testing.expect_value(t, strings.to_string(b), "ab=x%20y")
+	testing.expect(t, !encode(&b, "a\nb"))
+	testing.expect_value(t, strings.to_string(b), "ab=x%20y")
 }
 
 @(private = "file")
@@ -176,7 +278,7 @@ decoded :: proc(text: string) -> string {
 filter_names_only_this_room :: proc(t: ^testing.T) {
 	config := fixture_config(t)
 	defer config_destroy(&config)
-	url, code := sync_url(&config, "", 0)
+	url, code := sync_url_checked(&config, "", 0)
 	testing.expect_value(t, code, transport.Code.None)
 	testing.expect(t, !strings.contains(url, "since"))
 	at := strings.index(url, "&filter=")
@@ -373,12 +475,12 @@ a_failed_build_sends_nothing_and_retries_the_same_bytes :: proc(t: ^testing.T) {
 		memory := Once{backing = backing, fail_at = fail_at}
 		wire := Wire{memory = &memory, answer = `{"event_id":"$sent"}`}
 		// lifetime: memory and wire outlive both sends, which are synchronous.
-		session := Session{config = &config, client = &wire.client, perform = wire_perform}
+		session := Session{config = &config, client = &wire.client}
 		context.temp_allocator = {once_proc, &memory}
-		failed := send(&session, TXN, THREAD, TEXT)
+		failed := send_with(&session, TXN, THREAD, TEXT, wire_perform)
 		testing.expect(t, failed.outcome == .Retry && failed.code == .Memory && wire.calls == 0)
 		memory.count, memory.fail_at = 0, 0
-		sent := send(&session, TXN, THREAD, TEXT)
+		sent := send_with(&session, TXN, THREAD, TEXT, wire_perform)
 		context.temp_allocator = backing
 		testing.expect(t, sent.outcome == .Sent && wire.calls == 1)
 		testing.expect_value(t, wire.built, 2) // neither buffer ever grew
@@ -386,18 +488,18 @@ a_failed_build_sends_nothing_and_retries_the_same_bytes :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(wire.body[:wire.body_len]), WANT_BODY)
 	}
 	// The filter and the URL of one sync.
-	reference, code := sync_url(&config, "s1_2/3", 0)
+	reference, code := sync_url_checked(&config, "s1_2/3", 0)
 	testing.expect_value(t, code, transport.Code.None)
 	for fail_at in 1 ..= 2 {
 		memory := Once{backing = backing, fail_at = fail_at}
 		wire := Wire{memory = &memory, answer = `{"next_batch":"n2"}`}
 		// lifetime: memory and wire outlive both polls, which are synchronous.
-		session := Session{config = &config, client = &wire.client, perform = wire_perform}
+		session := Session{config = &config, client = &wire.client}
 		context.temp_allocator = {once_proc, &memory}
-		_, failed := poll(&session, "s1_2/3", 0)
+		_, failed := poll_with(&session, "s1_2/3", 0, wire_perform)
 		testing.expect(t, failed.end == .Retry && failed.code == .Memory && wire.calls == 0)
 		memory.count, memory.fail_at = 0, 0
-		page, sent := poll(&session, "s1_2/3", 0)
+		page, sent := poll_with(&session, "s1_2/3", 0, wire_perform)
 		context.temp_allocator = backing
 		testing.expect(t, sent.end == .Page && wire.calls == 1 && page.next == "n2")
 		testing.expect_value(t, wire.built, 2)

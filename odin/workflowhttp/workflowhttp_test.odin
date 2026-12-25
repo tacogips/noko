@@ -119,7 +119,11 @@ Fake :: struct {
 	plan:        string,
 	verdict:     httpturns.Verdict,
 	use_real_check: bool,
-	secrets, runs: int,
+	arms, secrets, runs: int,
+	offers:      int, // of the last bound run
+	offers_ok:   bool,
+	ids:         [256]u8, // its offered node ids, each followed by a comma
+	ids_n:       int,
 	secret_ok:   bool,
 	stopped:     bool,
 	now:         u64,
@@ -175,6 +179,7 @@ h_fd_open :: proc(ctx: rawptr, fd: i32) -> bool {
 
 @(private = "file")
 h_arm :: proc(ctx: rawptr) -> bool {
+	(^Fake)(ctx).arms += 1
 	return true
 }
 
@@ -215,6 +220,22 @@ h_run :: proc(ctx: rawptr, plan: ^fr.Plan, cfg: fr.Run_Config, g: Grant, credent
 	return {code = .None, output = output, len = 6, a = a}
 }
 
+// The private callback: records the offers while the plan they borrow is alive,
+// then answers as h_run does.
+@(private = "file")
+h_run_bound :: proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
+	f := (^Fake)(ctx)
+	f.offers = bound.n
+	f.offers_ok = true
+	for i in 0 ..< bound.n {
+		o := bound.offers[i]
+		f.offers_ok &&= o.node_id == bound.turns[i].node_id && o.handle == handle_of(i)
+		f.ids_n += copy(f.ids[f.ids_n:], o.node_id)
+		f.ids_n += copy(f.ids[f.ids_n:], ",")
+	}
+	return h_run(ctx, plan, cfg, g, credential, revoke_fd, a)
+}
+
 @(private = "file")
 fake_new :: proc(plan: string) -> Fake {
 	return Fake{plan = plan, verdict = .Ok, secret_ok = true, now = 1000}
@@ -224,6 +245,13 @@ fake_new :: proc(plan: string) -> Fake {
 run_cmd :: proc(f: ^Fake, tail: []string) -> int {
 	h := Host{f, h_snapshot, h_write, h_check, h_fd_open, h_arm, h_disarm, h_secret, h_stopped, h_now, h_run}
 	return execute(tail, h, context.allocator)
+}
+
+// run_cmd through the path process_main takes, with the bound-aware callback.
+@(private = "file")
+run_bound_cmd :: proc(f: ^Fake, tail: []string) -> int {
+	h := Host{f, h_snapshot, h_write, h_check, h_fd_open, h_arm, h_disarm, h_secret, h_stopped, h_now, h_run}
+	return execute_with(tail, h, h_run_bound, context.allocator)
 }
 
 @(test)
@@ -250,6 +278,38 @@ nothing_is_read_from_the_key_pipe_before_the_plan_and_binding_pass :: proc(t: ^t
 	f := fake_new(SANDBOXED)
 	_ = run_cmd(&f, good_tail())
 	testing.expect(t, strings.contains(string(f.err[:f.err_n]), "access_unsupported node=a"))
+	too_many_nodes_leave_the_key_alone(t)
+}
+
+// The node bound is decided before the signals are armed and the key is read.
+@(private = "file")
+too_many_nodes_leave_the_key_alone :: proc(t: ^testing.T) {
+	f := fake_new(chain(17))
+	testing.expect_value(t, run_cmd(&f, good_tail()), fr.exit_code(.Limit))
+	testing.expect(t, strings.contains(string(f.err[:f.err_n]), fr.code_text(.Limit)))
+	testing.expect_value(t, f.arms, 0)
+	testing.expect_value(t, f.secrets, 0)
+	testing.expect_value(t, f.runs, 0)
+	testing.expect_value(t, f.out_n, 0)
+
+	// A public caller's callback still runs for an admitted plan.
+	public := fake_new(chain(16))
+	testing.expect_value(t, run_cmd(&public, good_tail()), 0)
+	testing.expect_value(t, public.runs, 1)
+	testing.expect_value(t, string(public.seen_key[:public.seen_key_n]), "sk-workflow")
+
+	// 16 distinct nodes and 17 uses of one node are inside the bound.
+	sixteen := "a1,a2,a3,a4,a5,a6,a7,a8,a9,a10,a11,a12,a13,a14,a15,a16,"
+	for row in ([]struct {plan: string, offers: int, ids: string}{{chain(16), 16, sixteen}, {reused(17), 1, "ag,"}}) {
+		g := fake_new(row.plan)
+		testing.expect_value(t, run_bound_cmd(&g, good_tail()), 0)
+		testing.expect_value(t, g.arms, 1)
+		testing.expect_value(t, g.secrets, 1)
+		testing.expect_value(t, g.runs, 1)
+		testing.expect_value(t, g.offers, row.offers)
+		testing.expect_value(t, string(g.ids[:g.ids_n]), row.ids)
+		testing.expect(t, g.offers_ok)
+	}
 }
 
 @(test)
@@ -328,6 +388,20 @@ chain :: proc(n: int) -> string {
 	}
 	return fmt.tprintf(`{{"format":"noko-local-v1","id":"t","entryStepId":"s0","nodes":[%s],"steps":[%s],"transitions":[%s]}}`,
 		strings.to_string(nodes), strings.to_string(steps), strings.to_string(moves))
+}
+
+// A literal step followed by n steps of one agent node.
+@(private = "file")
+reused :: proc(n: int) -> string {
+	steps := strings.builder_make(context.temp_allocator)
+	moves := strings.builder_make(context.temp_allocator)
+	strings.write_string(&steps, `{"id":"s0","nodeId":"lit"}`)
+	for i in 1 ..= n {
+		fmt.sbprintf(&steps, `,{{"id":"s%d","nodeId":"ag"}}`, i)
+		fmt.sbprintf(&moves, `%s{{"fromStepId":"s%d","target":{{"kind":"local","toStepId":"s%d"}}}}`, "," if i > 1 else "", i - 1, i)
+	}
+	return fmt.tprintf(`{{"format":"noko-local-v1","id":"t","entryStepId":"s0","nodes":[{{"id":"lit","kind":"literal","text":"go"}},{{"id":"ag","kind":"agent"}}],"steps":[%s],"transitions":[%s]}}`,
+		strings.to_string(steps), strings.to_string(moves))
 }
 
 @(private = "file")

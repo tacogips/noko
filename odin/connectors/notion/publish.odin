@@ -128,7 +128,7 @@ upload_only :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, out: ^Sink) -> Fau
 	defer files_close(&files)
 	up: Uploaded
 	defer uploaded_destroy(&up)
-	f := upload_file(s, &files, p.file, &up)
+	f := upload_file(s, &files, p.file, true, &up)
 	if f.status != .Ok {return f}
 	put_uploaded(s, out, &up)
 	// The upload is there, so a failure to print it must not read as "not sent".
@@ -161,7 +161,7 @@ upload_attachments :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, progress: ^
 		if stopped(s.env) {return fault_of(.Cancelled)}
 		up: Uploaded
 		defer uploaded_destroy(&up)
-		f := upload_file(s, &files, {path = a.path}, &up)
+		f := upload_file(s, &files, {path = a.path}, false, &up)
 		if f.status == .Ok {
 			a.id, a.done = up.id, true
 			continue
@@ -235,13 +235,18 @@ receive_page :: proc(s: ^Session, p: ^Write_Plan, body: []u8, title: string, pro
 	clean_id: Sink
 	defer sink_destroy(&clean_id)
 	if !redacted(&clean_id, id_text(&id), held) {return {}, .Memory}
-	if len(progress.created.b.buf) > 0 {put(&progress.created, ",")}
+	mark := len(progress.created.b.buf)
+	if mark > 0 {put(&progress.created, ",")}
 	put(&progress.created, `{"id":`)
 	quote(&progress.created, sink_text(&clean_id))
 	put(&progress.created, `,"title":`)
 	quote(&progress.created, title)
 	put(&progress.created, "}")
-	if progress.created.failed {return {}, .Memory}
+	if progress.created.failed {
+		// A failed put may keep part of itself: only whole entries are reported.
+		resize(&progress.created.b.buf, mark)
+		return {}, .Memory
+	}
 	if last {
 		if url, has := page["url"].(json.String); has {
 			clean: Sink // owned by the plan's arena

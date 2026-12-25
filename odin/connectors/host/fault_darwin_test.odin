@@ -2,15 +2,20 @@
 #+test
 package connector_host
 
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 // Publication cuts. Built only with -define:HOST_FAULTS=true, which the gate does in
 // its own run. Each cut is followed by an independent reopen that must see exactly the
 // old or the new complete head.
 
-// Keeps the import used when HOST_FAULTS is off.
-@(private = "file")
-Fault_Test_T :: testing.T
+// Keep the imports used when HOST_FAULTS is off.
+_ :: os
+_ :: strings
+_ :: posix
+_ :: testing
 
 when FAULTS {
 	@(private = "file")
@@ -32,8 +37,72 @@ when FAULTS {
 		return why, mode
 	}
 
+	// The name and identity of the file that took the stage's place.
+	@(private = "file")
+	swapped: Cname
+	@(private = "file")
+	swapped_inode: u64
+
+	// Puts another file of the image's size under the stage name.
+	@(private = "file")
+	swap_stage :: proc(dir: i32, name: cstring) {
+		swapped = cname(string(name))
+		_ = posix.unlinkat(posix.FD(dir), name, {})
+		fd := i32(posix.openat(posix.FD(dir), name, {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, transmute(posix.mode_t)u16(0o600)))
+		if fd < 0 {return}
+		defer close_fd(fd)
+		other: [IMAGE_BYTES]u8
+		for &b in other {b = 'x'}
+		_ = write_fd_all(fd, other[:])
+		m, _ := fd_meta(fd)
+		swapped_inode = m.inode
+	}
+
+	// A stage name that no longer leads to the open file is not ours to remove.
+	@(private = "file")
+	a_replaced_stage_is_left_alone :: proc(t: ^testing.T) {
+		for row in ([]struct {
+			early: bool,
+			fault: Fault,
+			want:  Reason,
+		} {
+			{false, .None, .Unsafe}, // found by the check before the rename
+			{true, .Write, .IO}, // an earlier failure
+		}) {
+			lab: Lab
+			lab_make(t, &lab)
+			fk := new_fake()
+			env := fake_env(&fk, context.allocator)
+			pin, _ := verified_pin(route_id(1), 2)
+			s: Store
+			testing.expect_value(t, store_open(&s, lab.store, false), Reason.None)
+			// Set only now: creating the store publishes too.
+			swapped, swapped_inode = {}, 0
+			if row.early {stage_made = swap_stage} else {stage_written = swap_stage}
+			inject_fault(row.fault)
+			_, why := op_change(&s, .Install, 1, Args{store_id = lab.id, pin = pin, release = 2}, env)
+			testing.expect_value(t, why, row.want)
+			testing.expect_value(t, s.mode, Mode.Ready)
+			store_close(&s)
+			testing.expect(t, swapped.ok && swapped_inode != 0, "nothing was swapped")
+			path := strings.concatenate({lab.store, "/", string(cptr(&swapped))}, context.temp_allocator)
+			content, failed := os.read_entire_file(path, context.temp_allocator)
+			if testing.expect(t, failed == nil, "the other file was removed") {
+				testing.expect_value(t, len(content), IMAGE_BYTES)
+				testing.expect(t, content[0] == 'x' && content[len(content) - 1] == 'x', "the other file was changed")
+			}
+			st: posix.stat_t
+			kept := posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK
+			testing.expect(t, kept && u64(st.st_ino) == swapped_inode, "another file has the name")
+			ins := inspect(t, &lab, 1, env)
+			testing.expect(t, ins.slot.state == .Absent && ins.slot.generation == 0, "the head changed")
+		}
+		free_all(context.temp_allocator)
+	}
+
 	@(test)
 	cuts_before_the_rename_keep_the_old_head :: proc(t: ^testing.T) {
+		a_replaced_stage_is_left_alone(t)
 		for f in ([]Fault{.Create, .Write, .File_Sync, .Rename}) {
 			lab: Lab
 			why, mode := install_with_fault(t, &lab, f)

@@ -32,6 +32,8 @@ from xml.sax.saxutils import escape
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+sys.path.append(str(ROOT / "tests"))
+import job_record  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server  # noqa: E402
 
@@ -279,7 +281,8 @@ class S3(Server):
 # The runner.
 
 class Run:
-    def __init__(self, driver, noko, directory):
+    def __init__(self, driver, noko, directory, record):
+        self.record = record
         self.driver, self.noko = Path(driver).resolve(), Path(noko).resolve()
         self.dir = Path(directory).resolve()
         self.dir.mkdir(parents=True, mode=0o700, exist_ok=False)
@@ -320,8 +323,11 @@ class Case:
                   "args": list(args), "cancel_file": str(cancel_file), "read_mark": str(read_mark)}
         path = self.dir / f"config-{self.calls}.json"
         path.write_text(json.dumps(config))
-        result = subprocess.run([str(self.run.driver), str(path)], input=stdin, cwd=self.dir, env=self.environment(),
-                                capture_output=True, timeout=PROCESS_LIMIT)
+        argv = [str(self.run.driver), str(path)]
+        with self.run.record.command(argv) as entry:
+            result = subprocess.run(argv, input=stdin, cwd=self.dir, env=self.environment(),
+                                    capture_output=True, timeout=PROCESS_LIMIT)
+            entry["exit"] = result.returncode
         self.output += result.stdout + result.stderr
         require(result.returncode == code, f"{args[:1]}: exit {result.returncode}, want {code}: "
                 + (result.stdout + result.stderr)[-800:].decode(errors="replace"))
@@ -470,6 +476,72 @@ def scope(c):
     c.fails(4, "ACCESS", "list", "--account", "reports", "--prefix", "rep")
     equal(c.server.connections, before, "a refused command reaches no service")
     require(not mark.exists(), "a refused put read its input")
+
+
+def destination_drift(c):
+    """A put reads its input for one destination. The account is replaced while
+    the driver waits for it: nothing may be signed for the new one."""
+    elsewhere = "https://" + OTHER
+
+    def login(endpoint=ENDPOINT, bucket=BUCKET, replace=False):
+        args = ["login", "--account", "reports", "--endpoint", endpoint, "--region", REGION, "--bucket", bucket,
+                "--allow", "read,write,delete", "--prefix=reports/", *(["--replace"] if replace else [])]
+        equal(c.ok(*args, stdin=CREDENTIAL), {"status": "ok", "account": "reports"}, "login")
+
+    def replaced_bucket():
+        login(bucket="other-data", replace=True)
+
+    def replaced_endpoint():
+        login(endpoint=elsewhere, replace=True)
+
+    def recreated():
+        # Generation 1 again, with another destination.
+        equal(c.ok("logout", "--account", "reports"), {"status": "ok", "account": "reports"}, "logout")
+        login(bucket="other-data")
+
+    def unchanged():
+        pass
+
+    for change in (replaced_bucket, replaced_endpoint, recreated, unchanged):
+        if c.record_path().exists():
+            c.ok("logout", "--account", "reports")
+        login()
+        c.server.objects.clear()
+        second = c.serve()
+        before = c.server.connections
+        mark = c.dir / f"input-{change.__name__}"
+        c.calls += 1
+        config = {"root": str(c.store), "roots": [str(c.run.pki.ca_pem)],
+                  "grants": [{"host": HOST, "port": c.server.port}, {"host": OTHER, "port": second.port}],
+                  "args": ["put", "--account", "reports", "--key", "reports/a"], "cancel_file": "",
+                  "read_mark": str(mark)}
+        path = c.dir / f"config-{c.calls}.json"
+        path.write_text(json.dumps(config))
+        argv = [str(c.run.driver), str(path)]
+        with c.run.record.command(argv) as entry:
+            process = subprocess.Popen(argv, cwd=c.dir, env=c.environment(),
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + PROCESS_LIMIT
+                while not mark.exists():
+                    require(time.monotonic() < deadline and process.poll() is None, "the input was not asked for")
+                    time.sleep(0.01)
+                change()
+                out, err = process.communicate(b"data", timeout=PROCESS_LIMIT)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            entry["exit"] = process.returncode
+        c.output += out + err
+        if change is unchanged:
+            equal((process.returncode, err), (0, b""), "an unchanged account")
+            equal(c.server.objects["reports/a"]["body"], b"data", "stored")
+            continue
+        equal((process.returncode, out), (5, b""), change.__name__)
+        equal(error_of(err.decode())["code"], "TEMPORARY", change.__name__)
+        equal((c.server.connections - before, second.connections, c.server.objects), (0, 0, {}),
+              change.__name__ + ": no request and no change")
 
 
 def cursor_binding(c):
@@ -659,8 +731,11 @@ def shipped(c):
     home.mkdir(mode=0o700)
 
     def noko(*args, code=0, stdin=subprocess.DEVNULL):
-        result = subprocess.run([str(c.run.noko), *args], stdin=stdin, cwd=c.dir, env=c.environment(home),
-                                capture_output=True, timeout=PROCESS_LIMIT)
+        argv = [str(c.run.noko), *args]
+        with c.run.record.command(argv) as entry:
+            result = subprocess.run(argv, stdin=stdin, cwd=c.dir, env=c.environment(home),
+                                    capture_output=True, timeout=PROCESS_LIMIT)
+            entry["exit"] = result.returncode
         c.output += result.stdout + result.stderr
         equal(result.returncode, code, f"noko {args}: {result.stderr[-400:]!r}")
         return result.stdout, result.stderr.decode()
@@ -701,35 +776,45 @@ def shipped(c):
     require(b"noko storage s3 --help" in out, "the local help names the command")
 
 
-CASES = [round_trip, odd_keys, pages, ranges, conditions, scope, cursor_binding, service_errors, lost_answer,
+CASES = [round_trip, odd_keys, pages, ranges, conditions, scope, destination_drift, cursor_binding, service_errors, lost_answer,
          reads_repeat, limits, redirect, bad_pages, stored_gzip, accounts, certificate, shipped]
+EXCLUSIVE = (destination_drift,)
 
 
-def run_cases(driver, noko, directory, names=None):
-    """Runs the cases with at most three at once; returns {name: error} of the failed ones."""
-    run = Run(driver, noko, directory)
+def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
+    """Runs the cases with at most two commands at once; returns {name: error} of
+    the failed ones."""
+    if record is None:
+        with job_record.recording("s3-cases", Path(directory) / "jobs.json") as record:
+            return run_cases(driver, noko, directory, names, record, label)
+    run = Run(driver, noko, directory, record)
     chosen = [f for f in CASES if names is None or f.__name__ in names]
 
-    def one(case):
+    def one(case, slots=1):
         start = time.monotonic()
         context = None
-        try:
-            context = Case(run, case.__name__)
-            case(context)
-            context.scan()
-            faults = [fault for server in context.servers for fault in server.failures]
-            require(not faults, f"the service saw a wrong request: {faults}")
-            fault = None
-        except Exception:
-            fault = traceback.format_exc()
-        finally:
-            if context:
-                context.close()
+        with record.job(f"{run.dir.name}/{case.__name__}", label, slots=slots) as entry:
+            try:
+                context = Case(run, case.__name__)
+                case(context)
+                context.scan()
+                faults = [fault for server in context.servers for fault in server.failures]
+                require(not faults, f"the service saw a wrong request: {faults}")
+                fault = None
+            except Exception as error:
+                entry["failure"] = job_record.category(error)
+                fault = traceback.format_exc()
+            finally:
+                if context:
+                    context.close()
         print(f"{'ok  ' if fault is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
         return case.__name__, fault
 
-    with ThreadPoolExecutor(3) as pool:
-        return {name: fault for name, fault in pool.map(one, chosen) if fault is not None}
+    with ThreadPoolExecutor(job_record.LIMIT) as pool:
+        results = list(pool.map(one, [f for f in chosen if f not in EXCLUSIVE]))
+    # These keep one command paused while others run, so each takes both slots.
+    results += [one(f, job_record.LIMIT) for f in chosen if f in EXCLUSIVE]
+    return {name: fault for name, fault in results if fault is not None}
 
 
 # Source rules.

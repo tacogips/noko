@@ -5,11 +5,19 @@ worker speaks the real descriptor contract: request on 0, reply on 1, slug on 2,
 on 3 and the grant channel on 4. It never touches the directory. Marker files in its own
 directory give the test deterministic synchronisation points:
   spawned  the pid, written first
+  granted  written after the grant frame was read
   started  written after the start frame was read
   replied  written after the reply was sent and stdout and stderr were closed
+  fds      with "scan", the open descriptors from 5 up to that number
+  eof      written after the request reached end of stream
+  timeout  written when "deadline_s" passed while a read was still waiting
+Mode "early" writes its slug and exits without reading anything.
 """
+import fcntl
 import json
+import errno
 import os
+import select
 import signal
 import sys
 import time
@@ -28,10 +36,27 @@ def mark(name, text="1"):
     os.rename(tmp, os.path.join(HERE, name))
 
 
+# The monotonic end of every protocol read when "deadline_s" is set. It is fixed once,
+# so partial reads cannot restart it.
+DEADLINE = None
+
+
+class Late(Exception):
+    pass
+
+
+def read_some(fd, n):
+    if DEADLINE is not None:
+        left = DEADLINE - time.monotonic()
+        if left <= 0 or not select.select([fd], [], [], left)[0]:
+            raise Late
+    return os.read(fd, n)
+
+
 def read_exact(fd, n):
     out = b""
     while len(out) < n:
-        b = os.read(fd, n - len(out))
+        b = read_some(fd, n - len(out))
         if not b:
             raise EOFError
         out += b
@@ -46,7 +71,7 @@ def read_frame(fd):
 def read_all(fd):
     out = b""
     while True:
-        b = os.read(fd, 65536)
+        b = read_some(fd, 65536)
         if not b:
             return out
         out += b
@@ -58,13 +83,44 @@ def write_all(fd, data):
         data = data[n:]
 
 
+def open_descriptors(limit):
+    """Every open descriptor above the five slots."""
+    found = []
+    for fd in range(5, limit):
+        try:
+            fcntl.fcntl(fd, fcntl.F_GETFD)
+        except OSError as error:
+            if error.errno != errno.EBADF:
+                raise
+            continue
+        found.append(fd)
+    return found
+
+
 def main():
+    global DEADLINE
+    if "deadline_s" in CFG:
+        DEADLINE = time.monotonic() + CFG["deadline_s"]
+    if "scan" in CFG:
+        # Before this worker opens anything of its own.
+        mark("fds", json.dumps(open_descriptors(CFG["scan"])))
     mark("spawned", str(os.getpid()))
     if CFG.get("ignore_term"):
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-    read_frame(4)
-    req = w.parse_request(read_all(0))
-    read_frame(4)
+    if CFG["mode"] == "early":
+        os.write(2, CFG["text"].encode())
+        return 1
+    try:
+        read_frame(4)
+        mark("granted")
+        raw = read_all(0)
+        mark("eof")
+        req = w.parse_request(raw)
+        read_frame(4)
+    except Late:
+        # Never taken for the end of the request.
+        mark("timeout")
+        return 9
     mark("started")
     mode = CFG["mode"]
     if mode == "hang":

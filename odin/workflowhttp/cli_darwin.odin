@@ -1,8 +1,8 @@
 package workflowhttp
 
 // The effect sequence of `noko workflow run --http`:
-//   usage -> plan -> access -> binding -> signals -> credential -> run ->
-//   wipe -> disarm -> usage line -> answer.
+//   usage -> plan -> access -> binding -> nodes -> signals -> credential ->
+//   run -> wipe -> disarm -> usage line -> answer.
 // Nothing is read from the credential descriptor before the whole plan, every
 // agent node and the exact provider, model and base have been accepted.
 
@@ -29,6 +29,10 @@ Host :: struct {
 	run:      proc(ctx: rawptr, plan: ^fr.Plan, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result,
 }
 
+// Host.run for a caller that also takes the nodes bound before the key was read.
+@(private)
+Bound_Run :: #type proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result
+
 @(private)
 refuse :: proc(h: Host, code: fr.Code) -> int {
 	buf: [64]u8
@@ -40,6 +44,12 @@ refuse :: proc(h: Host, code: fr.Code) -> int {
 }
 
 execute :: proc(tail: []string, h: Host, a: mem.Allocator) -> int {
+	return execute_with(tail, h, nil, a)
+}
+
+// execute. A non-nil bound_run is called in place of h.run.
+@(private)
+execute_with :: proc(tail: []string, h: Host, bound_run: Bound_Run, a: mem.Allocator) -> int {
 	req, ok := decide(tail)
 	if !ok {
 		return refuse(h, .Usage)
@@ -83,6 +93,12 @@ execute :: proc(tail: []string, h: Host, a: mem.Allocator) -> int {
 	if !h.fd_open(h.ctx, req.credential_fd) || (req.revoke_fd >= 0 && !h.fd_open(h.ctx, req.revoke_fd)) {
 		return refuse(h, .Usage)
 	}
+	// Every node is bound before the one-use key is touched.
+	// lifetime: `bound` borrows `plan` and argv, and run_armed joins every worker.
+	bound: Bound
+	if bcode := bind_plan(plan, Grant{req.provider, req.model, req.endpoint}, &bound); bcode != .None {
+		return refuse(h, bcode)
+	}
 
 	collector: ^fr.Usage_Collector
 	if req.usage {
@@ -94,7 +110,7 @@ execute :: proc(tail: []string, h: Host, a: mem.Allocator) -> int {
 	}
 	defer if collector != nil { free(collector, a) }
 
-	res, rcode := run_armed(h, req, plan, collector, a)
+	res, rcode := run_armed(h, bound_run, req, plan, &bound, collector, a)
 	defer fr.run_result_release(&res)
 	if rcode != .None {
 		return refuse(h, rcode)
@@ -116,9 +132,9 @@ execute :: proc(tail: []string, h: Host, a: mem.Allocator) -> int {
 }
 
 // lifetime: `secret` is the only copy of the credential outside the turn that
-// uses it. Every worker is joined inside h.run, so nothing borrows it after.
+// uses it. Every worker is joined inside the run, so nothing borrows it after.
 @(private)
-run_armed :: proc(h: Host, req: Request, plan: ^fr.Plan, collector: ^fr.Usage_Collector, a: mem.Allocator) -> (res: fr.Run_Result, code: fr.Code) {
+run_armed :: proc(h: Host, bound_run: Bound_Run, req: Request, plan: ^fr.Plan, bound: ^Bound, collector: ^fr.Usage_Collector, a: mem.Allocator) -> (res: fr.Run_Result, code: fr.Code) {
 	if !h.arm(h.ctx) {
 		return {a = a}, .Io
 	}
@@ -139,7 +155,13 @@ run_armed :: proc(h: Host, req: Request, plan: ^fr.Plan, collector: ^fr.Usage_Co
 		return {a = a}, .Timeout
 	}
 	cfg := fr.Run_Config{run_id = RUN_ID, max_steps = req.max_steps, deadline_ms = left - now, usage = collector}
-	out := h.run(h.ctx, plan, cfg, Grant{req.provider, req.model, req.endpoint}, string(secret[:n]), req.revoke_fd, a)
+	g := Grant{req.provider, req.model, req.endpoint}
+	out: fr.Run_Result
+	if bound_run != nil {
+		out = bound_run(h.ctx, plan, bound, cfg, g, string(secret[:n]), req.revoke_fd, a)
+	} else {
+		out = h.run(h.ctx, plan, cfg, g, string(secret[:n]), req.revoke_fd, a)
+	}
 	return out, out.code
 }
 
@@ -178,14 +200,14 @@ host_never_revoked :: proc(ctx: rawptr) -> bool {
 // lifetime: the probe is on this frame, which outlives every worker. Workers
 // only poll the descriptor, and it is closed after they were joined.
 @(private)
-host_run :: proc(ctx: rawptr, plan: ^fr.Plan, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
+host_run_bound :: proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
 	probe := httpturns.Fd_Probe{fd = c.int(revoke_fd)}
 	defer httpturns.fd_close(&probe)
 	revoke := httpturns.Revoke{revoked = host_never_revoked}
 	if revoke_fd >= 0 {
 		revoke = {ctx = &probe, revoked = httpturns.fd_revoked}
 	}
-	return run_native(plan, cfg, g, credential, revoke, a)
+	return run_native_bound(plan, bound, cfg, g, credential, revoke, a)
 }
 
 // `tail` is argv after `workflow run`.
@@ -201,7 +223,6 @@ process_main :: proc(tail: []string) -> int {
 		secret   = host_secret,
 		stopped  = host_stopped,
 		now_ms   = host_now,
-		run      = host_run,
 	}
-	return execute(tail, h, context.allocator)
+	return execute_with(tail, h, host_run_bound, context.allocator)
 }

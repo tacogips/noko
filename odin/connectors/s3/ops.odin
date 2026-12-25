@@ -222,11 +222,13 @@ succeed :: proc(env: ^Env, r: ^Request, call: ^Call, binding: Binding, sent_toke
 }
 
 // Reads the body of put. A command the account refuses never reads its input.
+// approved is the record the input was admitted against; the caller destroys it
+// after every outcome and compares it with the record that signs.
 @(private)
-put_body :: proc(env: ^Env, r: ^Request, body: ^[dynamic]u8) -> Status {
+put_body :: proc(env: ^Env, r: ^Request, body: ^[dynamic]u8, approved: ^auth.Summary) -> Status {
 	summary, st := auth.inspect(env.store, SERVICE, r.name)
 	if st != .Ok {return status_of(st)}
-	defer auth.summary_destroy(&summary)
+	approved^ = summary
 	if summary.state != .Active {return .No_Account}
 	a, ok := account_decode(summary.subject, summary.scopes)
 	if !ok {return .Store_Failed}
@@ -245,20 +247,32 @@ put_body :: proc(env: ^Env, r: ^Request, body: ^[dynamic]u8) -> Status {
 	return len(body) > a.max_bytes ? .Too_Large : .Ok
 }
 
+// Whether both reads saw one active record. A record that was replaced, or
+// deleted and made again, differs in its generation, destination or rights.
+@(private)
+same_record :: proc(approved, opened: auth.Summary) -> bool {
+	return opened.state == .Active && approved.generation == opened.generation &&
+		approved.subject == opened.subject && approved.scopes == opened.scopes
+}
+
 // check, put, get, head, list and delete.
 @(private)
 object :: proc(env: ^Env, r: ^Request) -> Status {
 	if env.store == nil || !env.store.open {return .No_Account}
 	body: [dynamic]u8
 	defer delete(body)
+	approved: auth.Summary // of put only
+	defer auth.summary_destroy(&approved)
 	if r.verb == .Put {
-		if st := put_body(env, r, &body); st != .Ok {return st}
+		if st := put_body(env, r, &body, &approved); st != .Ok {return st}
 	}
 	if env.armed != nil {env.armed(env.ctx)}
 
 	opened: Opened
 	defer opened_destroy(&opened)
 	if st := account_open(env, r.name, &opened); st != .Ok {return st}
+	// The bytes were read for one destination; they are signed for no other.
+	if r.verb == .Put && !same_record(approved, opened.summary) {return .Store_Busy}
 	a := opened.account
 	list_prefix := r.prefix.? or_else a.prefix
 	if st := admit(a, r, list_prefix); st != .Ok {return st}

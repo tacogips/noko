@@ -145,7 +145,7 @@ read_grant_frame :: proc(fd: posix.FD, d: Deadline) -> (frame: []u8, st: storage
 // Reads the put body to its end. One byte beyond the ceiling is read as a probe and
 // refused, so an oversized body fails before any child exists.
 @(private)
-read_body :: proc(fd: posix.FD, caller: posix.FD, ceiling: int, d: Deadline) -> (body: []u8, st: storage.Status) {
+read_body :: proc(fd: posix.FD, caller: Channel, ceiling: int, d: Deadline) -> (body: []u8, st: storage.Status) {
 	buf: [dynamic]u8
 	chunk: [CHUNK]u8
 	for {
@@ -158,9 +158,9 @@ read_body :: proc(fd: posix.FD, caller: posix.FD, ceiling: int, d: Deadline) -> 
 			delete(buf)
 			return nil, .Timeout
 		}
-		if !channel_quiet(caller) {
+		if !channel_quiet(caller, d) {
 			delete(buf)
-			return nil, .Cancelled
+			return nil, closed_reason(d)
 		}
 		p := Pollfd {
 			fd     = c.int(fd),
@@ -193,15 +193,15 @@ read_body :: proc(fd: posix.FD, caller: posix.FD, ceiling: int, d: Deadline) -> 
 
 // The late gate. A result that arrives after revocation, expiry or cancellation is dropped.
 @(private)
-authority_lost :: proc(d: Deadline, caller: posix.FD) -> storage.Status {
+authority_lost :: proc(d: Deadline, caller: Channel) -> storage.Status {
 	if stop_requested() {
 		return .Cancelled
 	}
 	if left_ms(d) <= 0 {
 		return .Timeout
 	}
-	if !channel_quiet(caller) {
-		return .Cancelled
+	if !channel_quiet(caller, d) {
+		return closed_reason(d)
 	}
 	return .Ok
 }
@@ -209,11 +209,11 @@ authority_lost :: proc(d: Deadline, caller: posix.FD) -> storage.Status {
 // Phase one. Returns .Ok in the status after the output was written.
 @(private)
 operate :: proc(a: Args, s: Streams) -> Failure {
-	caller := posix.FD(a.grant_fd)
-	if !channel_ok(caller) {
+	caller := Channel{fd = posix.FD(a.grant_fd)}
+	if !channel_ok(caller.fd) {
 		return Failure{.Invalid_Input, .Ok}
 	}
-	frame, fst := read_grant_frame(caller, deadline_after(HANDSHAKE))
+	frame, fst := read_grant_frame(caller.fd, deadline_after(HANDSHAKE))
 	if fst != .Ok {
 		return Failure{fst, .Ok}
 	}
@@ -305,7 +305,7 @@ exchange :: proc(
 	gf: storage.Grant_Frame,
 	rf: storage.Request_Frame,
 	dl: Deadline,
-	caller: posix.FD,
+	caller: Channel,
 	s: Streams,
 ) -> Failure {
 	defer {
@@ -341,8 +341,8 @@ exchange :: proc(
 			why = .Timeout
 			break
 		}
-		if !channel_quiet(caller) {
-			why = .Cancelled
+		if !channel_quiet(caller, dl) {
+			why = closed_reason(dl)
 			break
 		}
 		// The single start decision, after the request is delivered and authority was just seen live.
@@ -358,7 +358,7 @@ exchange :: proc(
 		fds: [4]Pollfd
 		count := 0
 		fds[count] = Pollfd {
-			fd     = c.int(caller),
+			fd     = c.int(caller.fd),
 			events = POLLIN,
 		}
 		count += 1
@@ -448,11 +448,11 @@ exchange :: proc(
 	}
 
 	if len(reply) == 0 {
-		// No reply frame means the worker failed before it read a request, so no effect ran.
-		// A known slug and a plain failure exit say which failure. Anything else is a loss.
+		// A known slug and a plain failure exit say which failure. It is bound to no
+		// request, so after start it cannot say whether a mutation ran.
 		if st, ok := slug_status(slug[:slug_n]); ok && !slug_over && exited_with(wait_status, 1) {
 			if st != .Cleanup_Failed && st != .Unknown_Mutation {
-				return Failure{st, .Ok}
+				return lost(verb, started, st)
 			}
 		}
 		return lost(verb, started, .Unavailable)

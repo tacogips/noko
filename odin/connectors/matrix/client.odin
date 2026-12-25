@@ -20,16 +20,16 @@ SYNC_BODY_LIMIT :: 16 * 1024 * 1024
 @(private)
 SEND_BODY_LIMIT :: 1024 * 1024
 
-// Replaces transport.perform in tests.
+// The exchange of poll_with and send_with. Tests pass a fake.
+@(private)
 Perform :: #type proc(c: ^transport.Client, r: transport.Request) -> (transport.Response, transport.Failure)
 
 // Everything is borrowed.
 Session :: struct {
-	config:  ^Config,
-	client:  ^transport.Client,
-	token:   secret.Secret,
-	cancel:  ^transport.Cancel,
-	perform: Perform, // nil is transport.perform
+	config: ^Config,
+	client: ^transport.Client,
+	token:  secret.Secret,
+	cancel: ^transport.Cancel,
 }
 
 Event :: struct {
@@ -183,10 +183,33 @@ filter :: proc(room: string) -> (string, bool) {
 	return strings.to_string(b), true
 }
 
-// Temporary allocator. An empty since asks for the first page. The code is
-// Invalid_Request for a value that cannot be sent and Memory when the URL could
-// not be built.
-sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.Code) {
+// Percent encodes one path segment or query value of 1 to 512 bytes without
+// control characters. Nothing is written for any other value, or when b cannot
+// grow to hold the whole encoded value. value may borrow b.
+encode :: proc(b: ^strings.Builder, value: string) -> bool {
+	if !encodable(value, MAX_FIELD) {return false}
+	added := encoded_size(value)
+	if added > max(int) - len(b.buf) {return false}
+	// Growth may move the buffer that value borrows, so a copy is read instead.
+	// encodable bounds the length.
+	stable: [MAX_FIELD]u8
+	source := string(stable[:copy(stable[:], value)])
+	if reserve(&b.buf, len(b.buf) + added) != nil {return false}
+	percent_write(b, source)
+	return true
+}
+
+// Temporary allocator. An empty since asks for the first page. False for a value
+// that cannot be sent and when the URL could not be built.
+sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, bool) {
+	url, code := sync_url_checked(c, since, wait_ms)
+	return url, code == .None
+}
+
+// sync_url, telling the two failures apart: Invalid_Request for a value that
+// cannot be sent and Memory when the URL could not be built.
+@(private)
+sync_url_checked :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.Code) {
 	if wait_ms < 0 || (since != "" && !encodable(since, MAX_POSITION)) {return "", .Invalid_Request}
 	wanted, filtered := filter(c.room)
 	if !filtered {return "", .Memory}
@@ -211,8 +234,15 @@ sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.
 	return strings.to_string(b), .None
 }
 
-// Temporary allocator. Codes as for sync_url.
-send_url :: proc(c: ^Config, txn: string) -> (string, transport.Code) {
+// Temporary allocator. False as for sync_url.
+send_url :: proc(c: ^Config, txn: string) -> (string, bool) {
+	url, code := send_url_checked(c, txn)
+	return url, code == .None
+}
+
+// Codes as for sync_url_checked.
+@(private)
+send_url_checked :: proc(c: ^Config, txn: string) -> (string, transport.Code) {
 	if !encodable(c.room, MAX_FIELD) || !encodable(txn, MAX_FIELD) {return "", .Invalid_Request}
 	ROOMS :: "/_matrix/client/v3/rooms/"
 	SEND :: "/send/m.room.message/"
@@ -226,9 +256,16 @@ send_url :: proc(c: ^Config, txn: string) -> (string, transport.Code) {
 	return strings.to_string(b), .None
 }
 
-// Temporary allocator. A notice, so that another bot does not answer it. False
-// when it could not be built.
-send_body :: proc(thread, text: string) -> (string, bool) {
+// Temporary allocator. A notice, so that another bot does not answer it. Empty,
+// never cut short, when it could not be built.
+send_body :: proc(thread, text: string) -> string {
+	body, _ := send_body_checked(thread, text)
+	return body
+}
+
+// send_body, telling a failed build apart.
+@(private)
+send_body_checked :: proc(thread, text: string) -> (string, bool) {
 	HEAD :: `{"body":`
 	NOTICE :: `,"msgtype":"m.notice"`
 	RELATION :: `,"m.relates_to":{"event_id":`
@@ -398,16 +435,15 @@ credential :: proc(s: ^Session) -> transport.Credential {
 	return {host = s.config.host, header = "Authorization", prefix = "Bearer ", value = s.token}
 }
 
-@(private = "file")
-exchange :: proc(s: ^Session, r: transport.Request) -> (transport.Response, transport.Failure) {
-	if s.perform != nil {return s.perform(s.client, r)}
-	return transport.perform(s.client, r)
-}
-
 // One sync request. since is empty for the first page.
 poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
+	return poll_with(s, since, wait_ms, transport.perform)
+}
+
+@(private)
+poll_with :: proc(s: ^Session, since: string, wait_ms: int, exchange: Perform) -> (Page, Poll_Report) {
 	report := Poll_Report{end = .Halt, retry_after_s = -1}
-	url, built := sync_url(s.config, since, wait_ms)
+	url, built := sync_url_checked(s.config, since, wait_ms)
 	if built != .None {
 		report.code = built
 		if built == .Memory {report.end = .Retry}
@@ -420,7 +456,7 @@ poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
 	limits.total = 60 * time.Second
 	if wait_ms == 0 {limits.head, limits.total = 30 * time.Second, 30 * time.Second}
 	headers := [?]http.Field{{"Accept", "application/json"}}
-	response, failure := exchange(s, transport.Request {
+	response, failure := exchange(s.client, transport.Request {
 		method     = .GET,
 		url        = url,
 		headers    = headers[:],
@@ -464,15 +500,20 @@ poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
 // Posts one message under the transaction id txn. Every repeat of a send must
 // use the same txn, thread and text.
 send :: proc(s: ^Session, txn, thread, text: string) -> Send_Report {
+	return send_with(s, txn, thread, text, transport.perform)
+}
+
+@(private)
+send_with :: proc(s: ^Session, txn, thread, text: string, exchange: Perform) -> Send_Report {
 	report := Send_Report{outcome = .Refused, retry_after_s = -1}
 	// Nothing has left the machine while these are built, so a memory failure is
 	// retried under the same transaction id with the same bytes.
-	url, built := send_url(s.config, txn)
+	url, built := send_url_checked(s.config, txn)
 	if built == .Invalid_Request {
 		report.code = built
 		return report
 	}
-	body, written := send_body(thread, text)
+	body, written := send_body_checked(thread, text)
 	if built != .None || !written {
 		report.outcome, report.code = .Retry, .Memory
 		return report
@@ -481,7 +522,7 @@ send :: proc(s: ^Session, txn, thread, text: string) -> Send_Report {
 	limits.body = SEND_BODY_LIMIT
 	limits.total = 30 * time.Second
 	headers := [?]http.Field{{"Content-Type", "application/json"}, {"Accept", "application/json"}}
-	response, failure := exchange(s, transport.Request {
+	response, failure := exchange(s.client, transport.Request {
 		method     = .PUT,
 		url        = url,
 		headers    = headers[:],

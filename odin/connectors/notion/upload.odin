@@ -40,7 +40,7 @@ Uploaded :: struct {
 	filename: string, // borrowed from the options
 	content:  string, // borrowed from the options or static
 	size:     int,
-	answer:   Sink, // owned: Notion's answer, compact
+	answer:   Sink, // owned: Notion's answer, compact and without any sent token; empty unless asked for
 }
 
 @(private)
@@ -96,6 +96,41 @@ upload_answer :: proc(body: []u8, status: string, id: ^Id) -> Status {
 	return id_set(id, found) ? .Ok : .Bad_Response
 }
 
+// The answer of the send request: its id and status are checked, and only when
+// keep says so is it rendered into answer, which stays empty on failure.
+@(private)
+uploaded_answer :: proc(s: ^Session, body: []u8, id: ^Id, keep: bool, answer: ^Sink) -> Status {
+	if got := upload_answer(body, "uploaded", id); got != .Ok {return got}
+	if !keep {return .Ok}
+	got := clean_answer(s, body, answer)
+	if got != .Ok {sink_destroy(answer)}
+	return got
+}
+
+// body compact and with every sent token replaced. Compacting turns an escaped
+// spelling of a token into the token itself, so the replacement comes after it.
+// The compact copy still holds the tokens: it is reserved once, so that growth
+// leaves no copy behind, and wiped before it is released.
+@(private)
+clean_answer :: proc(s: ^Session, body: []u8, answer: ^Sink) -> Status {
+	// Only these bytes can be written longer than they are, by at most 5 each.
+	widened := 0
+	for c in body {
+		if c >= 0x7f {widened += 1}
+	}
+	scratch: Sink
+	scratch.b.buf.allocator = answer.b.buf.allocator
+	defer {
+		mem.zero_explicit(raw_data(scratch.b.buf), cap(scratch.b.buf))
+		sink_destroy(&scratch)
+	}
+	if reserve(&scratch.b.buf, len(body) + 5 * widened) != nil {return .Memory}
+	// Its own reservation is made while scratch is still empty.
+	if a := append_answer(&scratch, body); a.status != .Ok {return a.status}
+	list: [MAX_TOKENS]string
+	return redacted(answer, sink_text(&scratch), held_tokens(s, &list)) ? .Ok : .Memory
+}
+
 // A 2xx answer that cannot be used: the upload may be there.
 @(private)
 unusable :: proc(st: Status) -> Fault {
@@ -105,9 +140,10 @@ unusable :: proc(st: Status) -> Fault {
 }
 
 // Uploads the file of o.path, which must lie below a folder of files. up is
-// filled on success only; release it with uploaded_destroy.
+// filled on success only; release it with uploaded_destroy. keep_answer asks for
+// Notion's answer in up.answer, for the output of uploadLocalFile.
 @(private)
-upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, up: ^Uploaded) -> Fault {
+upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, keep_answer: bool, up: ^Uploaded) -> Fault {
 	filename := o.filename == "" ? last_part(o.path) : o.filename
 	if !safe_filename(filename) || (o.content != "" && !content_type_ok(o.content)) {return fault_of(.File_Refused)}
 	data, st := files_read(files, o.path, MULTIPART_BEFORE, MULTIPART_AFTER)
@@ -153,12 +189,8 @@ upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, up: ^Uploaded
 	resp, f := call(s, {http = .Post, path = sink_text(&path), body = body, content = sink_text(&content_header)})
 	defer transport.response_destroy(&resp)
 	if f.status != .Ok {return f}
-	if got := upload_answer(resp.body, "uploaded", &id); got != .Ok {return unusable(got)}
 	answer: Sink
-	if append_answer(&answer, resp.body).status != .Ok {
-		sink_destroy(&answer)
-		return unusable(.Memory)
-	}
+	if got := uploaded_answer(s, resp.body, &id, keep_answer, &answer); got != .Ok {return unusable(got)}
 	up^ = {id = id, filename = filename, content = content, size = len(file), answer = answer}
 	return fault_of(.Ok)
 }
@@ -175,7 +207,5 @@ put_uploaded :: proc(s: ^Session, out: ^Sink, up: ^Uploaded) {
 	quote(out, up.filename)
 	put(out, `,"sizeBytes":`, strconv.write_int(number[:], i64(up.size), 10))
 	put(out, `,"upload":`)
-	list: [MAX_TOKENS]string
-	if !redacted(out, sink_text(&up.answer), held_tokens(s, &list)) {out.failed = true}
-	put(out, "}")
+	put(out, sink_text(&up.answer), "}")
 }

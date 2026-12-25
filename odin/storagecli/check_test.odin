@@ -198,6 +198,9 @@ check_lost_replies_report_unknown_only_for_started_mutations :: proc(t: ^testing
 	testing.expect(t, !mutates(.Get))
 	testing.expect(t, !mutates(.Head))
 	testing.expect(t, !mutates(.List))
+	when ODIN_OS == .Darwin {
+		unconfirmed_silence_closes_authority(t)
+	}
 }
 
 @(test)
@@ -238,6 +241,9 @@ check_slugs_are_exact_known_failures :: proc(t: ^testing.T) {
 
 @(test)
 check_child_exit_codes_are_exact :: proc(t: ^testing.T) {
+	when ODIN_OS == .Darwin {
+		a_failed_spawn_leaves_nothing(t)
+	}
 	testing.expect(t, exited_with(0, 0))
 	testing.expect(t, exited_with(1 << 8, 1))
 	testing.expect(t, exited_with(2 << 8, 2))
