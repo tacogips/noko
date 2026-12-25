@@ -298,13 +298,14 @@ advance :: proc(s: ^Session, sample: rs.Sample, command_in: rs.Command, clock_lo
 	// operation: when cancellation, expiry or clock loss wins inside
 	// rs.prepare the record is Stop/Poll with zeroed outputs, and
 	// staging must not run at all.
-	if record.event.op == .Complete && record.event.outcome == .Success &&
-	   fr.plan_node_kind(s.plan, record.event.key.ticket.step) == .Agent {
-		if record.closed_count != 1 {
-			report_error(s.out, "internal_validate")
-			return .Error
-		}
-		ref := record.closed[0].output
+	// An agent success, a command success and the report of a failed command
+	// all name result bytes, by the one rule replay uses too.
+	ref, needed, shaped := rs.record_payload(s.plan, s.head.header, record)
+	if !shaped {
+		report_error(s.out, "internal_validate")
+		return .Error
+	}
+	if needed {
 		if ref.size == 0 || ref.hash == ([32]u8{}) {
 			report_error(s.out, "internal_validate")
 			return .Error
@@ -368,7 +369,8 @@ deliver :: proc(s: ^Session, env: Envelope, outcome: rs.Outcome, data: []u8) -> 
 		}
 		sample, lost := current_sample(s)
 		cmd := rs.Command{event = {op = .Complete, key = env.key, outcome = outcome}}
-		if outcome == .Success {
+		// A failed command also hands over its report.
+		if outcome == .Success || outcome == .Failed && fr.plan_node_kind(s.plan, env.key.ticket.step) == .Command {
 			cmd.payload = data
 		}
 		return advance(s, sample, cmd, lost)
@@ -414,6 +416,7 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 			v.receipt_count += 1
 		}
 	}
+	fill_command_failures(s, &v)
 	term, has := rs.terminal_view(s.head)
 	v.terminal = term
 	v.has_terminal = has
@@ -785,6 +788,15 @@ drive :: proc(s: ^Session, out: ^Report) {
 				outcome = .Success
 				payload = data
 			}
+			if job.eff.kind == .Command {
+				switch {
+				case job.status == .Cancelled:
+					outcome = .Cancelled // the coordinator's cancel sample decides
+				case job.command_failed && fr.text_valid(data):
+					outcome = .Failed
+					payload = data
+				}
+			}
 			// A typed HTTP success keeps a private checked usage copy, taken after
 			// the join and before the slot or the job can be reused. It reaches the
 			// collector only after the exact committed success is proven below.
@@ -932,7 +944,8 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	// failure aborts before Dispatch is proposed, so nothing launches.
 	input_n := 0
 	// A prompt repair reopen holds no projection: the repair replaces the input.
-	if kind == .Agent && s.qplan == nil && (s.prompt == nil || s.admitted.has) {
+	// A command takes the same projection as its standard input.
+	if (kind == .Agent || kind == .Command) && s.qplan == nil && (s.prompt == nil || s.admitted.has) {
 		pn, pok := project_into(&s.admitted.handle, fpl.Step_Index(key.ticket.step), input, s.input_copy[:])
 		if !pok {
 			report_error(out, "internal")
@@ -1131,6 +1144,9 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
 	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
 	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
+	if kind == .Command {
+		has_auth = s.command.granted
+	}
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&
@@ -1175,7 +1191,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		}
 		return true
 	}
-	if kind != .Agent {
+	if kind != .Agent && kind != .Command {
 		outcome := rs.Outcome.Success
 		if kind == .Fail {
 			outcome = .Failed
@@ -1223,6 +1239,11 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			revoke            = {ctx = &s.http_clock, revoked = http_clock_revoked},
 		}
 		job, started = fr.effect_pool_begin_turn(s.pool, eff, s.http, bind)
+	} else if kind == .Command {
+		// The slot keeps the request stable until the job is joined.
+		if command_prepare(s, slot_idx, key.ticket.step) {
+			job, started = fr.effect_pool_begin_command(s.pool, eff, {ctx = s.command.slots[slot_idx], run = command_work})
+		}
 	} else {
 		job, started = fr.effect_pool_begin(s.pool, eff, grantp)
 	}

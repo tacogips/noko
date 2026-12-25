@@ -22,16 +22,18 @@ validate_append_transition :: proc(current: ^rs.Workspace, binding: Binding, sam
  payload: []u8
  buffer: [fr.MAX_TEXT_BYTES]u8
  defer mem.zero_explicit(raw_data(buffer[:]), len(buffer))
- if record.event.op == .Complete && record.event.outcome == .Success {
+ ref, needed, shaped := rs.record_payload(binding.plan, current.header, record)
+ if !shaped {return .Invalid}
+ if needed || record.event.op == .Complete && record.event.outcome == .Success {
   key := record.event.key
   _, live := rs.worker_slot(current.header, &current.scheduler, current.active[:current.active_n], key, .Dispatched)
   if !live {return .Invalid}
-  if fr.plan_node_kind(binding.plan, key.ticket.step) == .Agent {
-   if record.closed_count != 1 || record.closed[0].ticket != key.ticket || record.closed[0].attempt != key.attempt || record.closed[0].disposition != .Success || record.closed[0].output.size > len(buffer) {return .Invalid}
+  if needed {
+   if ref.size > len(buffer) {return .Invalid}
    if reader == nil {return .Missing_Result}
-   n, status := reader(ctx, key, record.closed[0].output, buffer[:])
+   n, status := reader(ctx, key, ref, buffer[:])
    if status != .None {return status}
-   if n < 0 || n > len(buffer) || n != int(record.closed[0].output.size) || n != len(command.payload) {return .Bad_Result}
+   if n < 0 || n > len(buffer) || n != int(ref.size) || n != len(command.payload) {return .Bad_Result}
    for i in 0..<n {if buffer[i] != command.payload[i] {return .Bad_Result}}
    payload = buffer[:n]
   }

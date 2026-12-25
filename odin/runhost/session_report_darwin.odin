@@ -377,7 +377,7 @@ report_read_into :: proc(run: ^Report_Run, stamp: ^Report_Stamp, root_fd: i32, d
 	sn, sreason := read_private_file(host, "source", source, 0, device)
 	if sreason != .None {reason = report_reason_of(sreason); return}
 	if sha256(source[:sn]) != info.header.identity.definition {reason = .Corrupt; return}
-	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version)
+	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version, info.header.commands)
 	if len(acode) != 0 {
 		reason = .Limit if acode == "out_of_memory" || acode == "limit" else .Unsupported
 		return

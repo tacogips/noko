@@ -65,6 +65,20 @@ canonical_terminal :: proc "contextless" (terminal: rs.Terminal, header: rs.Head
 	return true
 }
 
+// A failed receipt of a command run may hold the report: only for the key that
+// completed Failed, and only as the sole closure of that key.
+@(private)
+command_evidence :: proc "contextless" (record: rs.Record, header: rs.Header, at: int) -> bool {
+	e := record.event
+	r := record.closed[at]
+	if !header.commands || e.op != .Complete || e.outcome != .Failed || r.ticket != e.key.ticket ||
+	   r.attempt != e.key.attempt || r.output.size == 0 || r.output.hash == ([32]u8{}) {return false}
+	for i in 0 ..< int(record.closed_count) {
+		if i != at && record.closed[i].ticket == r.ticket && record.closed[i].attempt == r.attempt {return false}
+	}
+	return true
+}
+
 // These checks are necessary for every canonical record, independently of the
 // plan. Full admission still requires runstate replay of the selected image.
 @(private)
@@ -81,9 +95,12 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		if r.disposition == .Success {
 			if r.output.size == 0 || r.output.hash == ([32]u8{}) {return false}
 		} else if r.output != (rs.Ref{}) {
-			// The sole exception is the evidence of a window overflow.
+			// The two exceptions are the evidence of a window overflow and the
+			// report of a failed command.
 			if r.disposition != .Failure {return false}
-			if at, overflow := window_overflow_closure(record, header, revision, pin); !overflow || at != i {return false}
+			if !command_evidence(record, header, i) {
+				if at, overflow := window_overflow_closure(record, header, revision, pin); !overflow || at != i {return false}
+			}
 		}
 		if r.disposition == .Failure {
 			if r.failure != .Failed && r.failure != .Internal && r.failure != .Out_Of_Memory && r.failure != .Timeout && r.failure != .Cancelled {return false}

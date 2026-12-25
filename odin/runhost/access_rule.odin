@@ -127,6 +127,9 @@ refuse_access :: proc(s: ^Session, out: ^Report, plan: ^fr.Plan) -> bool {
 		return false
 	}
 	r := session_access_refusal(s, plan)
+	if !r.refused {
+		r = command_access_check(plan)
+	}
 	if r.refused {
 		report_access(out, r)
 	}

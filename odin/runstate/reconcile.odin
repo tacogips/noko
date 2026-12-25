@@ -72,7 +72,7 @@ operation_id :: proc(header_digest: [32]u8, key: Key) -> (id: Operation_Id) {
 
 // Select the version two contract at creation only.
 create_v2 :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
-	if header.monitored {return false}
+	if header.monitored || header.commands {return false}
 	if !create(out, plan, header) {return false}
 	out.pause_uncertain = true
 	return true

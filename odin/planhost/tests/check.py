@@ -30,6 +30,8 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+# A loaded machine needs longer than one CLI probe to optimize the whole CLI.
+BUILD_TIMEOUT = 3000
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
 
@@ -229,11 +231,11 @@ def differential():
         # Optimizing the full CLI can take longer than a single CLI probe.
         code, _, err = run_logged(
             f"build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", *flags, "-out:" + str(b)],
-            timeout=900,
+            timeout=BUILD_TIMEOUT,
         )
         ready = code == 0 and b.is_file() and os.access(b, os.X_OK)
         if err.endswith(b"\nTIMEOUT\n"):
-            reason = "timeout after 900s"
+            reason = f"timeout after {BUILD_TIMEOUT}s"
         elif code == 127 and err.startswith(b"launch failed:"):
             reason = err.decode(errors="replace").strip()
         else:

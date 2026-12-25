@@ -45,7 +45,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if reason := validate_owner_binding(owner, token); reason != .None {result.status.reason = reason; return}
  if !cursor_valid(owner, token, i32(posix.getpid()), stamp, current) {result.status.reason = .Stale; return}
  if binding.plan == nil || binding.plan != owner.plan || (binding.mode == .Window) != (window != nil) ||
-    !format_valid(binding.contract, binding.mode, current.header.monitored) {result.status.reason = .Invalid; return}
+    !format_valid(binding.contract, binding.mode, current.header.monitored, current.header.commands) {result.status.reason = .Invalid; return}
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
  if owner.recovery_required && !recovery && !(command.event.op == .Stop && command.event.reason == .Clock_Lost) {result.status.reason = .Invalid; return}
  // The binding, the workspace and the image must all name one contract.

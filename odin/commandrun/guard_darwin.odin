@@ -1,0 +1,487 @@
+package commandrun
+
+// The guard: noko itself, started as the leader of a private process group. It
+// starts the program inside that group and kills the group when noko closes its
+// pipe, by any death including SIGKILL. Single threaded.
+
+import "core:c"
+import "core:mem"
+
+foreign import libc "system:c"
+
+GUARD_VERB       :: "__command-guard"
+// Grace between the polite stop and the group kill.
+DEFAULT_GRACE_MS :: 2000
+
+@(private)
+SIGHUP :: 1
+@(private)
+SIGINT :: 2
+@(private)
+SIGQUIT :: 3
+@(private)
+SIGKILL :: 9
+@(private)
+SIGPIPE :: 13
+@(private)
+SIGTERM :: 15
+@(private)
+SIG_DFL :: uintptr(0)
+@(private)
+SIG_IGN :: uintptr(1)
+@(private)
+Handler :: #type proc "c" (sig: c.int)
+@(private)
+SIG_SETMASK :: 3
+@(private)
+EINTR :: 4
+@(private)
+EPIPE :: 32
+@(private)
+EAGAIN :: 35
+@(private)
+F_SETFD :: 2
+@(private)
+F_GETFL :: 3
+@(private)
+F_SETFL :: 4
+@(private)
+O_WRONLY :: 0x0001
+@(private)
+O_NONBLOCK :: 0x0004
+@(private)
+WNOHANG :: 0x0001
+@(private)
+POLLIN :: 0x0001
+@(private)
+POLLOUT :: 0x0004
+@(private)
+CHECK_SLICE_MS :: 20
+@(private)
+DRAIN_LIMIT :: 1 << 20
+
+@(private)
+Poll_Fd :: struct {
+	fd:      c.int,
+	events:  c.short,
+	revents: c.short,
+}
+
+@(default_calling_convention = "c")
+foreign libc {
+	@(private, link_name = "getpid")
+	g_getpid :: proc() -> c.int ---
+	@(private, link_name = "getpgrp")
+	g_getpgrp :: proc() -> c.int ---
+	@(private, link_name = "signal")
+	g_signal :: proc(sig: c.int, handler: Handler) -> Handler ---
+	@(private, link_name = "sigprocmask")
+	g_sigprocmask :: proc(how: c.int, set, old: ^u32) -> c.int ---
+	@(private, link_name = "fork")
+	g_fork :: proc() -> c.int ---
+	@(private, link_name = "execve")
+	g_execve :: proc(path: cstring, argv, envp: [^]cstring) -> c.int ---
+	@(private, link_name = "_exit")
+	g_exit :: proc(code: c.int) -> ! ---
+	@(private, link_name = "pipe")
+	g_pipe :: proc(fds: ^[2]c.int) -> c.int ---
+	@(private, link_name = "dup2")
+	g_dup2 :: proc(fd, newfd: c.int) -> c.int ---
+	@(private, link_name = "close")
+	g_close :: proc(fd: c.int) -> c.int ---
+	@(private, link_name = "open")
+	g_open :: proc(path: cstring, flags: c.int, #c_vararg args: ..any) -> c.int ---
+	@(private, link_name = "fcntl")
+	g_fcntl :: proc(fd: c.int, cmd: c.int, #c_vararg args: ..any) -> c.int ---
+	@(private, link_name = "chdir")
+	g_chdir :: proc(path: cstring) -> c.int ---
+	@(private, link_name = "read")
+	g_read :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
+	@(private, link_name = "write")
+	g_write :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
+	@(private, link_name = "poll")
+	g_poll :: proc(fds: [^]Poll_Fd, nfds: c.uint, timeout: c.int) -> c.int ---
+	@(private, link_name = "waitpid")
+	g_waitpid :: proc(pid: c.int, status: ^c.int, options: c.int) -> c.int ---
+	@(private, link_name = "kill")
+	g_kill :: proc(pid: c.int, sig: c.int) -> c.int ---
+	@(private, link_name = "__error")
+	g_errno :: proc() -> ^c.int ---
+	@(private, link_name = "clock_gettime_nsec_np")
+	g_clock :: proc(clock_id: c.int) -> u64 ---
+	@(private, link_name = "_NSGetExecutablePath")
+	g_exe_path :: proc(buf: [^]u8, size: ^u32) -> c.int ---
+	@(private, link_name = "realpath")
+	g_realpath :: proc(path: cstring, resolved: [^]u8) -> cstring ---
+}
+
+// The resolved path of the running program, "" when it cannot be named.
+self_path :: proc(buf: ^[1100]u8) -> string {
+	raw: [1100]u8
+	size := u32(len(raw) - 1)
+	if g_exe_path(raw_data(raw[:]), &size) != 0 {return ""}
+	if g_realpath(cstring(raw_data(raw[:])), raw_data(buf[:])) == nil {return ""}
+	return string(cstring(raw_data(buf[:])))
+}
+
+@(private)
+now_ms :: proc "contextless" () -> u64 {
+	return g_clock(4) / 1_000_000
+}
+
+// The guard signals only a group it leads.
+@(private)
+signal_own_group :: proc "contextless" (sig: c.int) {
+	me := g_getpid()
+	if me > 1 && g_getpgrp() == me {
+		g_kill(-me, sig)
+	}
+}
+
+@(private)
+write_all :: proc "contextless" (fd: c.int, data: []u8) -> bool {
+	done := 0
+	for done < len(data) {
+		left := len(data) - done
+		n := g_write(fd, raw_data(data[done:]), uint(left))
+		if n > 0 {
+			done += n
+			continue
+		}
+		if n < 0 && g_errno()^ == EINTR {continue}
+		return false
+	}
+	return true
+}
+
+@(private)
+read_exact :: proc "contextless" (fd: c.int, data: []u8) -> bool {
+	done := 0
+	for done < len(data) {
+		left := len(data) - done
+		n := g_read(fd, raw_data(data[done:]), uint(left))
+		if n > 0 {
+			done += n
+			continue
+		}
+		if n < 0 && g_errno()^ == EINTR {continue}
+		return false
+	}
+	return true
+}
+
+@(private)
+send_frame :: proc "contextless" (tag: u8, payload: []u8) -> bool {
+	head: [FRAME_HEAD]u8
+	frame_head(&head, tag, len(payload))
+	return write_all(1, head[:]) && write_all(1, payload)
+}
+
+@(private)
+Child_Fds :: struct {
+	stdin, stdout, status, null: c.int,
+}
+
+@(private)
+Status_Note :: struct #packed {
+	stage: u8,
+	error: i32,
+}
+
+// Between fork and execve: async-signal-safe calls only, no allocation.
+@(private)
+exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]cstring) -> ! {
+	for sig in ([?]c.int{SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGTERM}) {
+		g_signal(sig, transmute(Handler)SIG_DFL)
+	}
+	none: u32 = 0
+	g_sigprocmask(SIG_SETMASK, &none, nil)
+	note := Status_Note{stage = u8(Spawn_Stage.Exec)}
+	if g_dup2(fds.stdin, 0) >= 0 && g_dup2(fds.stdout, 1) >= 0 && g_dup2(fds.null, 2) >= 0 {
+		if g_chdir(cwd) != 0 {
+			note.stage = u8(Spawn_Stage.Chdir)
+		} else {
+			g_execve(argv[0], argv, envp)
+		}
+	}
+	note.error = i32(g_errno()^)
+	_ = g_write(fds.status, &note, size_of(note))
+	g_exit(127)
+}
+
+@(private)
+open_pipe :: proc "contextless" () -> (rd, wr: c.int, ok: bool) {
+	fds: [2]c.int
+	if g_pipe(&fds) != 0 {return -1, -1, false}
+	if g_fcntl(fds[0], F_SETFD, c.int(1)) != 0 || g_fcntl(fds[1], F_SETFD, c.int(1)) != 0 {
+		return -1, -1, false
+	}
+	return fds[0], fds[1], true
+}
+
+@(private)
+nonblocking :: proc "contextless" (fd: c.int) {
+	flags := g_fcntl(fd, F_GETFL)
+	if flags >= 0 {g_fcntl(fd, F_SETFL, c.int(flags | O_NONBLOCK))}
+}
+
+@(private)
+Guard :: struct {
+	phase:                Guard_Phase,
+	pid:                  c.int,
+	child_in, child_out:  c.int,
+	status_rd:            c.int,
+	written:              int,
+	note:                 Status_Note,
+	failed_start:         bool,
+	stop_since:           u64,
+	end:                  End,
+}
+
+@(private)
+close_fd :: proc "contextless" (fd: ^c.int) {
+	if fd^ >= 0 {
+		g_close(fd^)
+		fd^ = -1
+	}
+}
+
+// Applies one action. false means the guard is finished.
+@(private)
+act :: proc(g: ^Guard, event: Guard_Event) -> bool {
+	next, action := guard_step(g.phase, event)
+	g.phase = next
+	switch action {
+	case .None, .Spawn:
+		return true
+	case .Term_Group:
+		g.stop_since = now_ms()
+		signal_own_group(SIGTERM)
+		return true
+	case .Kill_Group:
+		signal_own_group(SIGKILL)
+		return false
+	case .Report:
+		payload: [END_SIZE]u8
+		encode_end(&payload, g.end)
+		_ = send_frame('X', payload[:])
+		// Descendants end with the command.
+		signal_own_group(SIGKILL)
+		return false
+	case .Exit:
+		return false
+	}
+	return false
+}
+
+@(private)
+spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) -> bool {
+	fail :: proc(g: ^Guard, stage: Spawn_Stage, code: c.int) -> bool {
+		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(code)}
+		return false
+	}
+	in_rd, in_wr, ok1 := open_pipe()
+	if !ok1 {return fail(g, .Pipe, g_errno()^)}
+	out_rd, out_wr, ok2 := open_pipe()
+	if !ok2 {return fail(g, .Pipe, g_errno()^)}
+	st_rd, st_wr, ok3 := open_pipe()
+	if !ok3 {return fail(g, .Pipe, g_errno()^)}
+	null := g_open("/dev/null", c.int(O_WRONLY))
+	if null < 0 {return fail(g, .Pipe, g_errno()^)}
+	if g_fcntl(null, F_SETFD, c.int(1)) != 0 {return fail(g, .Pipe, g_errno()^)}
+	pid := g_fork()
+	if pid < 0 {return fail(g, .Fork, g_errno()^)}
+	if pid == 0 {
+		exec_child({stdin = in_rd, stdout = out_wr, status = st_wr, null = null}, cwd, argv, envp)
+	}
+	g.pid = pid
+	g.child_in, g.child_out, g.status_rd = in_wr, out_rd, st_rd
+	g_close(in_rd)
+	g_close(out_wr)
+	g_close(st_wr)
+	g_close(null)
+	nonblocking(g.child_in)
+	nonblocking(g.child_out)
+	nonblocking(g.status_rd)
+	if !has_input {close_fd(&g.child_in)}
+	return true
+}
+
+@(private)
+drain_status :: proc "contextless" (g: ^Guard) {
+	if g.status_rd < 0 {return}
+	note: Status_Note
+	n := g_read(g.status_rd, &note, size_of(note))
+	if n == size_of(note) {
+		g.note, g.failed_start = note, true
+	}
+	if n == size_of(note) || n == 0 {close_fd(&g.status_rd)}
+}
+
+// One read of the program's output, forwarded as one frame. The second result
+// is false when the pipe had nothing more.
+@(private)
+forward_output :: proc(g: ^Guard) -> (moved: int, more: bool, owner: bool) {
+	if g.child_out < 0 {return 0, false, true}
+	buf: [FRAME_MAX]u8
+	n := g_read(g.child_out, &buf[0], len(buf))
+	if n > 0 {
+		return n, true, send_frame('O', buf[:n])
+	}
+	if n == 0 || g_errno()^ != EAGAIN && g_errno()^ != EINTR {close_fd(&g.child_out)}
+	return 0, false, true
+}
+
+// Every decision comes from guard_step.
+@(private)
+supervise :: proc(g: ^Guard, stdin: []u8) {
+	head: [FRAME_HEAD]u8
+	head_n := 0
+	for {
+		fds: [4]Poll_Fd
+		n := 0
+		fds[n] = {fd = 0, events = POLLIN}
+		n += 1
+		out_at, status_at, in_at := -1, -1, -1
+		if g.child_out >= 0 {
+			fds[n] = {fd = g.child_out, events = POLLIN}
+			out_at = n
+			n += 1
+		}
+		if g.status_rd >= 0 {
+			fds[n] = {fd = g.status_rd, events = POLLIN}
+			status_at = n
+			n += 1
+		}
+		if g.child_in >= 0 {
+			fds[n] = {fd = g.child_in, events = POLLOUT}
+			in_at = n
+			n += 1
+		}
+		if g_poll(raw_data(fds[:]), c.uint(n), CHECK_SLICE_MS) < 0 && g_errno()^ != EINTR {
+			_ = act(g, .Owner_Gone)
+			return
+		}
+		if fds[0].revents != 0 {
+			got := g_read(0, &head[head_n], uint(FRAME_HEAD - head_n))
+			if got == 0 || got < 0 && g_errno()^ != EINTR && g_errno()^ != EAGAIN {
+				_ = act(g, .Owner_Gone)
+				return
+			}
+			if got > 0 {head_n += got}
+			if head_n == FRAME_HEAD {
+				head_n = 0
+				// Anything but the empty stop frame is a broken owner.
+				stop := head[0] == 'T' && head[1] == 0 && head[2] == 0 && head[3] == 0 && head[4] == 0
+				if !act(g, .Stop if stop else .Owner_Gone) {return}
+			}
+		}
+		if status_at >= 0 && fds[status_at].revents != 0 {drain_status(g)}
+		if in_at >= 0 && fds[in_at].revents != 0 {
+			if g.written < len(stdin) {
+				left := len(stdin) - g.written
+				w := g_write(g.child_in, raw_data(stdin[g.written:]), uint(left))
+				if w > 0 {g.written += w}
+				// A program that closed its stdin is not an error.
+				if w < 0 && g_errno()^ != EAGAIN && g_errno()^ != EINTR {g.written = len(stdin)}
+			}
+			if g.written >= len(stdin) {close_fd(&g.child_in)}
+		}
+		if out_at >= 0 && fds[out_at].revents != 0 {
+			if _, _, owner := forward_output(g); !owner {
+				_ = act(g, .Owner_Gone)
+				return
+			}
+		}
+		status: c.int
+		if g_waitpid(g.pid, &status, WNOHANG) == g.pid {
+			drain_status(g)
+			drained := 0
+			for drained < DRAIN_LIMIT {
+				moved, more, owner := forward_output(g)
+				if !owner {
+					_ = act(g, .Owner_Gone)
+					return
+				}
+				if !more {break}
+				drained += moved
+			}
+			signal := status & 0x7f
+			if g.failed_start {
+				g.end = {kind = .Spawn_Failed, stage = Spawn_Stage(g.note.stage), code = g.note.error}
+				_ = act(g, .Spawn_Failed)
+			} else {
+				g.end = {kind = .Exited, code = i32((status >> 8) & 0xff)} if signal == 0 else {kind = .Signalled, code = i32(signal)}
+				_ = act(g, .Child_Ended)
+			}
+			return
+		}
+		if g.phase == .Stopping && now_ms() - g.stop_since >= DEFAULT_GRACE_MS {
+			_ = act(g, .Grace_Over)
+			return
+		}
+	}
+}
+
+@(private)
+cstring_of :: proc(s: string, a: mem.Allocator) -> (cstring, bool) {
+	buf, err := make([]u8, len(s) + 1, a)
+	if err != nil {return nil, false}
+	copy(buf, s)
+	return cstring(raw_data(buf)), true
+}
+
+@(private)
+read_request :: proc(a: mem.Allocator) -> (r: Request, event: Guard_Event) {
+	head: [FRAME_HEAD]u8
+	if !read_exact(0, head[:]) {return {}, .Owner_Gone}
+	size := int(load_u32(head[1:]))
+	if head[0] == 'T' && size == 0 {return {}, .Stop}
+	if head[0] != 'R' || size < 1 || size > MAX_REQUEST {return {}, .Request_Bad}
+	body, err := make([]u8, size, a)
+	if err != nil {return {}, .Request_Bad}
+	if !read_exact(0, body) {return {}, .Owner_Gone}
+	request, ok := decode_request(body, a)
+	if !ok {return {}, .Request_Bad}
+	return request, .Request_Ok
+}
+
+// The whole guard process. Its memory ends with it.
+guard_main :: proc() -> int {
+	if g_getpgrp() != g_getpid() {return 2}
+	for sig in ([?]c.int{SIGHUP, SIGINT, SIGQUIT, SIGPIPE, SIGTERM}) {
+		g_signal(sig, transmute(Handler)SIG_IGN)
+	}
+	hello := HELLO
+	if !send_frame('H', transmute([]u8)hello) {return 1}
+	a := context.allocator
+	request, event := read_request(a)
+	g := Guard{child_in = -1, child_out = -1, status_rd = -1}
+	next, action := guard_step(g.phase, event)
+	g.phase = next
+	if action != .Spawn {return 0}
+	argv, aerr := make([]cstring, len(request.argv) + 1, a)
+	envp, eerr := make([]cstring, len(request.env) + 1, a)
+	if aerr != nil || eerr != nil {return 1}
+	for arg, i in request.argv {
+		text, ok := cstring_of(arg, a)
+		if !ok {return 1}
+		argv[i] = text
+	}
+	for entry, i in request.env {
+		buf, err := make([]u8, len(entry.name) + len(entry.value) + 2, a)
+		if err != nil {return 1}
+		copy(buf, entry.name)
+		buf[len(entry.name)] = '='
+		copy(buf[len(entry.name) + 1:], entry.value)
+		envp[i] = cstring(raw_data(buf))
+	}
+	cwd, ok := cstring_of(request.cwd, a)
+	if !ok {return 1}
+	if !spawn(&g, cwd, raw_data(argv), raw_data(envp), len(request.stdin) > 0) {
+		_ = act(&g, .Spawn_Failed)
+		return 0
+	}
+	supervise(&g, request.stdin)
+	return 0
+}

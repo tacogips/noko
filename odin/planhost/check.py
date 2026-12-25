@@ -438,7 +438,7 @@ class Check:
         started = time.monotonic()
         try:
             proc = subprocess.run([sys.executable, "-B", PKG / "tests" / "check.py"],
-                                  cwd=ROOT, env=self.env, timeout=3600,
+                                  cwd=ROOT, env=self.env, timeout=4800,
                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                   stderr=subprocess.STDOUT)
             status, out = proc.returncode, proc.stdout.decode("utf-8", "replace")

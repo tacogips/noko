@@ -238,7 +238,7 @@ public_confirm :: proc(
 
 	pin: Maybe([32]u8)
 	if check.read.has_pin {pin = check.read.pin_bytes}
-	ad, qplan, code := admit_or_question(source[:n], true, a, info.version)
+	ad, qplan, code := admit_or_question(source[:n], true, a, info.version, info.header.commands)
 	if len(code) != 0 {return false}
 	defer {
 		admitted_release(&ad)

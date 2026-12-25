@@ -355,6 +355,8 @@ effect_pool_begin_turn :: proc(pool: ^Effect_Pool, eff: Effect, handle: rawptr, 
 		eff2.input = string(pool.inputs[k][:len(eff.input)])
 		pool.binds[k] = bind
 		job.grant = nil
+		job.command = {}
+		job.command_failed = false
 		job.turn = tr
 		job.bind = &pool.binds[k]
 		job.owner = pool.rn

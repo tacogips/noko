@@ -82,7 +82,7 @@ put_number :: proc "contextless" (dst: []u8, value: u64) {
 
 // Shape and binding checks. No state is touched.
 seed_valid :: proc(plan: ^fr.Plan, header: Header, seed: Seed) -> bool {
-	if plan == nil || !plan.admitted || !header_valid(header) || header.prompt_retry || u8(seed.kind) > u8(Seed_Kind.Wave) {
+	if plan == nil || !plan.admitted || !header_valid(header) || header.prompt_retry || header.commands || u8(seed.kind) > u8(Seed_Kind.Wave) {
 		return false
 	}
 	zero: [32]u8

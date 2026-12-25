@@ -129,6 +129,7 @@ kind_name :: proc "contextless" (k: fpl.Node_Kind) -> string {
 	case .Pass: return "pass"
 	case .Fail: return "fail"
 	case .Agent: return "agent"
+	case .Command: return "command"
 	}
 	return ""
 }
@@ -136,7 +137,7 @@ kind_name :: proc "contextless" (k: fpl.Node_Kind) -> string {
 // Only grant-free native operations are supported.
 builtin_of :: proc "contextless" (id: string) -> (fpl.Node_Kind, bool) {
 	for k in fpl.Node_Kind {
-		if k != .Agent && kind_name(k) == id {
+		if k != .Agent && k != .Command && kind_name(k) == id {
 			return k, true
 		}
 	}
@@ -234,7 +235,7 @@ prepare :: proc(req: ^Request, in_: ^Inputs, a: mem.Allocator) -> (p: Prepared, 
 		put_text(&o, `"transitions":[{"fromStepId":"input","target":{"kind":"local","toStepId":"node"}}]}`)
 	case .Fail:
 		put_text(&o, `{"id":"node","kind":"fail"}],"steps":[{"id":"node","nodeId":"node"}],"transitions":[]}`)
-	case .Agent:
+	case .Agent, .Command:
 		return {}, .Unsupported
 	}
 	if !o.ok || o.n > MAX_SOURCE_BYTES {

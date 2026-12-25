@@ -209,7 +209,7 @@ compile_graph :: proc(e: ^Editor, data: []u8, source: string, graph: ^we.Graph) 
 			out.text = fr.plan_literal(plan, step)
 		case .Pass: out.kind = .Pass
 		case .Fail: out.kind = .Fail
-		case .Agent: ok = false
+		case .Agent, .Command: ok = false
 		}
 		switch raw.succ {
 		case .Finish: out.succ = .Finish
@@ -525,7 +525,7 @@ advance_run :: proc(e: ^Editor, run: ^Run, slot: int) {
 	switch fr.plan_node_kind(run.plan, ticket.step) {
 	case .Literal: run.output = fr.plan_literal(run.plan, ticket.step)
 	case .Pass: // the previous output passes through
-	case .Fail, .Agent: succeeded = false
+	case .Fail, .Agent, .Command: succeeded = false
 	}
 	if succeeded {
 		route := fr.plan_route(run.plan, ticket.step, transmute([]u8)run.output)

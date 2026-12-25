@@ -111,6 +111,8 @@ Job :: struct {
 	recovery: bool, // set only by a successful recovery substitution
 	out:    [MAX_TEXT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
+	command: Command_Worker, // set only by effect_pool_begin_command
+	command_failed: bool, // the text is the failure report of a command
 	turn:   rawptr, // run owned HTTP turn state (turns_darwin.odin), nil for every other job
 	bind:   rawptr, // durable host binding of one turn job (pool owned), nil for the standalone scheduler
 	// Monitored jobs only. Zero values keep every legacy path unchanged.
@@ -668,6 +670,9 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 		_ = settle(rn, Completion{ticket = t, status = .Ok, data = bytes_of(input)})
 	case .Fail:
 		_ = settle(rn, Completion{ticket = t, status = .Failed})
+	case .Command:
+		// Admission refuses a command plan for every standalone run.
+		_ = settle(rn, Completion{ticket = t, status = .Internal})
 	case .Agent:
 		job := free_job(rn)
 		if job == nil {
@@ -683,6 +688,8 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 		job.usage = {}
 		job.recovery = false
 		job.turn = rn.turn
+		job.command = {}
+		job.command_failed = false
 		job.eff = Effect {
 			ticket  = t,
 			kind    = kind,

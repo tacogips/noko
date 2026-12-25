@@ -11,6 +11,7 @@ Capabilities :: struct {
 	roles: Roles,
 	dependencies: []string,
 	agent: bool,
+	command: bool,
 }
 
 @(private)
@@ -33,6 +34,10 @@ Backing :: struct {
 	params: [64]Stored_Id,
 	param_sizes: [64]u32,
 	n_deps, n_params: u32,
+	commands: [128]Command_Record, // command nodes only
+	args: [MAX_PLAN_COMMAND_ARGS]Span,
+	envs: [MAX_PLAN_COMMAND_ENV]Command_Env_Span,
+	n_args, n_env: u32,
 	mode: Plan_Mode,
 }
 
@@ -105,6 +110,10 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 			b.roles[i] = .Reviewer if role != 0 && decoded(s,role) == "reviewer" else .Assistant
 			b.access[i] = node_access(p,row)
 		}
+		if node_kind(s,obj) == .Command {
+			b.access[i] = node_access(p,row)
+			if d := lower_command(p,b,i,obj); d.code != .None {return d}
+		}
 		if d := add_requirements(p,b,obj); d.code != .None {return d}
 	}
 	for row,i in m.steps.rows[:m.steps.count] {
@@ -130,9 +139,10 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 node_access :: proc(p: ^Preparation, row: Record) -> agentaccess.Access {
 	s, m := &p.schema, &p.merged
 	stated := lookup_member(s,row.decl.token,agentaccess.KEY)
+	kind := node_kind(s,row.decl.token)
 	for k := int(m.depth)-1; k >= 0 && stated == 0; k -= 1 {
 		for decl in s.layers[m.order[k]].nodes {
-			if decl.id != row.decl.id || node_kind(s,decl.token) != .Agent {continue}
+			if decl.id != row.decl.id || node_kind(s,decl.token) != kind {continue}
 			stated = lookup_member(s,decl.token,agentaccess.KEY)
 			break
 		}
@@ -218,6 +228,11 @@ admit :: proc(p: ^Plan, caps: Capabilities) -> Diagnostic {
 	if !caps.agent {
 		for st,i in b.graph.steps[:b.graph.n_steps] {
 			if b.graph.nodes[st.node].kind == .Agent {return {code=.Denied,denial=.Agent,phase=.Admission,at=b.steps[i].at}}
+		}
+	}
+	if !caps.command {
+		for st,i in b.graph.steps[:b.graph.n_steps] {
+			if b.graph.nodes[st.node].kind == .Command {return {code=.Denied,denial=.Command,phase=.Admission,at=b.steps[i].at}}
 		}
 	}
 	return {}

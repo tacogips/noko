@@ -26,6 +26,8 @@ Node_Kind :: enum u8 {
 	Pass,
 	Fail,
 	Agent,
+	// noko-plan-2 only, lowered by flowplan/local. Settled by the durable host.
+	Command,
 }
 
 Succ_Kind :: enum u8 {
@@ -45,7 +47,8 @@ Node :: struct {
 	id:   Span,
 	kind: Node_Kind,
 	text: Span,
-	access: agentaccess.Access, // agent nodes only; zero elsewhere
+	access: agentaccess.Access, // agent and command nodes; zero elsewhere
+	repeatable: bool, // command nodes that may run again after a lost attempt
 }
 
 Step :: struct {
@@ -76,6 +79,7 @@ Plan :: struct {
 	n_steps:  int,
 	entry:    u32,
 	agents:   int, // number of agent steps
+	commands: int, // number of command steps
 	admitted: bool,
 	a:        mem.Allocator,
 }
@@ -109,6 +113,12 @@ plan_node_id :: proc(p: ^Plan, step: u32) -> string {
 
 plan_node_kind :: proc(p: ^Plan, step: u32) -> Node_Kind {
 	return p.nodes[p.steps[step].node].kind
+}
+
+// The one repeat rule of the engine: only a command node that says so.
+plan_repeatable :: proc(p: ^Plan, step: u32) -> bool {
+	n := &p.nodes[p.steps[step].node]
+	return n.kind == .Command && n.repeatable
 }
 
 // The effective level of the step's node; Locked for a non-agent node.

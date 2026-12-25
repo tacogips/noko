@@ -95,7 +95,7 @@ task_evidence :: proc(root: string, id, want: u64, a: mem.Allocator) -> (ev: Tas
 	sn, sreason := read_private_file(host, "source", source, 0, device)
 	if sreason != .None {return {}, sreason}
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
-	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version)
+	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version, info.header.commands)
 	if len(acode) != 0 {return {}, .Unsupported}
 	defer admitted_release(&admitted)
 	defer question_release(&qplan)

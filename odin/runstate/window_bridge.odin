@@ -294,6 +294,7 @@ window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape:
 		case .Agent:
 			if fr.text_valid(data) {text = string(data)}
 			else {outcome = .Failed}
+		case .Command: return false // no window run holds a command
 		case .Fail: outcome = .Failed
 		case .Literal: text = fr.plan_literal(plan, t.step)
 		case .Pass:

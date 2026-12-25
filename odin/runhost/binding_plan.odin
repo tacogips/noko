@@ -15,7 +15,7 @@ import "core:mem"
 //   exact older local question            older durable compiler, no pin
 //   Plan_1 with that older source         strict admission, which refuses it
 @(private)
-admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version := Policy_Version.Invalid) -> (ad: Admitted, qplan: ^fr.Plan, code: string) {
+admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version := Policy_Version.Invalid, command := false) -> (ad: Admitted, qplan: ^fr.Plan, code: string) {
 	form := fpl.source_form(source, a)
 	switch form {
 	case .Out_Of_Memory:
@@ -27,7 +27,7 @@ admit_or_question :: proc(source: []u8, agent: bool, a: mem.Allocator, version :
 		}
 	case .Other:
 	}
-	ad, code = admit_source(source, agent, a)
+	ad, code = admit_source(source, agent, a, command)
 	if len(code) != 0 {
 		return {}, nil, code
 	}
@@ -182,6 +182,17 @@ build_binding_plan :: proc(kind: Binding_Kind, header: rs.Header, boot: [16]u8, 
 		return {}, false
 	}
 	return build_binding_magic(magic, header, boot, fingerprint)
+}
+
+// The binding of a command run: NOKOPLN1 around the version two header of the
+// same run without the command flag. The policy is the ordinary plan policy.
+build_binding_command :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
+	if !header.commands {
+		return {}, false
+	}
+	plain := header
+	plain.commands = false
+	return build_binding_magic(BINDING_MAGIC_PLAN, plain, boot, fingerprint, .V2)
 }
 
 // Decodes the envelope and records the explicit kind and policy version.

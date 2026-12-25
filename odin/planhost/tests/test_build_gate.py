@@ -17,7 +17,7 @@ class BuildGate(unittest.TestCase):
         def compile_cli(cmd, **kw):
             calls.append(cmd)
             self.assertEqual(cmd[:2], ["odin", "build"])
-            self.assertEqual(kw["timeout"], 900)
+            self.assertEqual(kw["timeout"], 3000)
             output = Path(cmd[-1].removeprefix("-out:"))
             if len(calls) == 1:
                 output.touch(mode=0o700)
@@ -43,7 +43,7 @@ class BuildGate(unittest.TestCase):
         self.check_failure("launch", "launch failed: compiler unavailable")
 
     def test_compile_timeout(self):
-        self.check_failure("timeout", "timeout after 900s")
+        self.check_failure("timeout", "timeout after 3000s")
 
     def test_exit_zero_without_executable(self):
         self.check_failure("missing", "missing executable")

@@ -41,13 +41,22 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 	if !good {c.reason = .Corrupt; return {}, nil, .Failed}
 	c.prior = next
 	c.next_rev += 1
-	if rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
-		// The decisive closure of a canonical overflow carries the evidence.
-		// Otherwise the one matching Success closure does.
-		at, overflow := 0, false
-		if c.mode == .Window {at, overflow = window_overflow_closure(rec, c.header, rec.revision, c.pin)}
-		if !overflow && (rec.closed_count != 1 || rec.closed[0].ticket != rec.event.key.ticket || rec.closed[0].attempt != rec.event.key.attempt || rec.closed[0].disposition != .Success) {c.reason = .Corrupt; return {}, nil, .Failed}
-		evidence := rec.closed[at].output
+	// The decisive closure of a canonical overflow carries the evidence.
+	// Otherwise record_payload names the reference.
+	at, overflow := 0, false
+	if c.mode == .Window && rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
+		at, overflow = window_overflow_closure(rec, c.header, rec.revision, c.pin)
+	}
+	evidence: rs.Ref
+	needed := overflow
+	if overflow {
+		evidence = rec.closed[at].output
+	} else {
+		shaped: bool
+		evidence, needed, shaped = rs.record_payload(c.plan, c.header, rec)
+		if !shaped {c.reason = .Corrupt; return {}, nil, .Failed}
+	}
+	if needed {
 		if evidence.size == 0 || evidence.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
 		if c.reader == nil {c.reason = .Missing_Result; return {}, nil, .Failed}
 		mem.zero_explicit(raw_data(c.buffer[:]), len(c.buffer))

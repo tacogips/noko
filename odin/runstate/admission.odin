@@ -20,6 +20,9 @@ Header :: struct {
 	// The explicit one-repair opt-in of a monitored run. It admits Prompt_Reject
 	// and Prompt_Retry and refuses Replace_Reserve.
 	prompt_retry: bool,
+	// A run whose plan has a command step (journal header version 4). It never
+	// combines with the monitored, prompt repair or stall modes.
+	commands: bool,
 }
 
 // Replacement attempts a monitored run may add beyond one attempt per ticket.
@@ -58,7 +61,8 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 	       h.identity.policy != [32]u8{} && h.limit > 0 && h.limit <= fr.MAX_BUDGET &&
 	       h.deadline_ms > 0 && h.deadline_ms <= fr.MAX_DEADLINE_MS &&
 	       h.stall_ms <= fr.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0) &&
-	       (!h.prompt_retry || h.monitored)
+	       (!h.prompt_retry || h.monitored) &&
+	       (!h.commands || !h.monitored && !h.prompt_retry && h.stall_ms == 0)
 }
 
 // Shape checks alone confer no authority. The scheduler and the committed

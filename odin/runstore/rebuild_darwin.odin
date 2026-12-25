@@ -56,7 +56,7 @@ rebuild_core :: proc(owner: ^Owner, token: u64, expected: rs.Header, binding: Bi
  invalidate_cursor(owner)
  retired = true
  if a == nil || b == nil || a == b || binding.plan == nil || binding.identity != expected.identity || (binding.mode == .Window) != (window != nil) ||
-    !format_valid(binding.contract, binding.mode, expected.monitored) {
+    !format_valid(binding.contract, binding.mode, expected.monitored, expected.commands) {
   status.reason = .Invalid; return
  }
  // Mixed modes are refused before the store is read.

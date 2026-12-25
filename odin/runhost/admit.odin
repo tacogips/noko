@@ -45,12 +45,13 @@ admit_checked_plan :: proc(source: []u8, agent_cap: bool, a: mem.Allocator) -> (
 // agent is the validated consent bit. Reopen passes true because launch
 // authority is checked separately against the sealed grant or manifest.
 @(private)
-admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator) -> (ad: Admitted, code: string) {
-	handle, d := ph.open(source, nil, ph.local_caps(agent), a)
+admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator, command := false) -> (ad: Admitted, code: string) {
+	caps := ph.run_caps(agent, command)
+	handle, d := ph.open(source, nil, caps, a)
 	if d.code != .None {
 		return {}, admit_code_text(d.code)
 	}
-	return admit_finish(handle, ph.local_caps(agent), a)
+	return admit_finish(handle, caps, a)
 }
 
 // Same admission with explicit parameter values and dependency permissions.

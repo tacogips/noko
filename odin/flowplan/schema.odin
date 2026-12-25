@@ -16,6 +16,7 @@ Schema :: struct {
 	source, pool: []u8,
 	tape: []Token,
 	extended: bool,
+	commands: bool, // noko-plan-2: noko-plan-1 plus the command kind
 	window: bool, // the caller opted in to checked window declarations
 	window_items: u32, // operands of window declarations seen so far
 	err: Schema_Error,
@@ -135,17 +136,21 @@ dependencies :: proc(s: ^Schema, i: u32) -> bool {
 
 @(private)
 schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
-	names := []string{"id","kind","text",agentaccess.KEY,"placement","role","requires"}
+	names := []string{"id","kind","text",agentaccess.KEY,"placement","role","requires","command"}
 	f: Fields
-	if !fields(s,i,names[:7 if s.extended else 4],2,&f) {return false}
+	if !fields(s,i,names[:8 if s.commands else 7 if s.extended else 4],2,&f) {return false}
 	id, kind, text, sandbox := f.values[0], f.values[1], f.values[2], f.values[3]
-	placement, role, deps := f.values[4], f.values[5], f.values[6]
-	if !id_field(s,id) || !choice(s,kind,{"literal","pass","fail","agent"}) {return false}
+	placement, role, deps, command := f.values[4], f.values[5], f.values[6], f.values[7]
+	kinds := []string{"literal","pass","fail","agent","command"}
+	if !id_field(s,id) || !choice(s,kind,kinds[:5 if s.commands else 4]) {return false}
+	if decoded(s,kind) == "command" {
+		if !required(s,i,command,"command") || !schema_command(s,command) {return false}
+	} else if command != 0 {return reject(s,command-1,.Unsupported)}
 	if decoded(s,kind) == "literal" {
 		if !required(s,i,text,"text") || !schema_operand(s,text) {return false}
 	} else if text != 0 {return reject(s,text-1,.Unsupported)}
 	if sandbox != 0 {
-		if decoded(s,kind) != "agent" {return reject(s,sandbox-1,.Unsupported)}
+		if decoded(s,kind) != "agent" && decoded(s,kind) != "command" {return reject(s,sandbox-1,.Unsupported)}
 		if s.tape[sandbox].kind != .Text {return reject(s,sandbox,.Wrong_Type)}
 		if _, ok := agentaccess.parse(decoded(s,sandbox)); !ok {return reject(s,sandbox,.Unsupported)}
 	}
@@ -362,12 +367,13 @@ schema_check :: proc(s: ^Schema) -> bool {
 	if s.tape[0].kind != .Object {return reject(s,0,.Wrong_Type)}
 	for i: u32 = 1; i < s.tape[0].next; i = s.tape[i+1].next {
 		if decoded(s,i) == "format" {
-			s.extended = s.tape[i+1].kind == .Text && decoded(s,i+1) == "noko-plan-1"
+			s.commands = s.tape[i+1].kind == .Text && decoded(s,i+1) == "noko-plan-2"
+			s.extended = s.commands || s.tape[i+1].kind == .Text && decoded(s,i+1) == "noko-plan-1"
 			break
 		}
 	}
 	if !fields(s,0,root[:11 if s.extended else 6],2 if s.extended else 6,&f) ||
-	   !choice(s,f.values[0],{"noko-local-v1","noko-plan-1"}) {return false}
+	   !choice(s,f.values[0],{"noko-local-v1","noko-plan-1","noko-plan-2"}) {return false}
 	def: Fields
 	copy(def.values[:8],f.values[1:9])
 	if !schema_definition(s,0,&def) {return false}

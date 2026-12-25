@@ -279,6 +279,10 @@ decode_binding_review :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8, 
 
 @(private)
 build_binding_magic :: proc(magic: string, header: rs.Header, boot: [16]u8, fingerprint: [32]u8, contract := st.Contract.V1) -> ([BINDING_BYTES]u8, bool) {
+	// A command run has its own binding shape: build_binding_command.
+	if header.commands {
+		return {}, false
+	}
 	enc, ok := st.encode_header(header, contract)
 	if !ok {
 		return {}, false
@@ -309,7 +313,20 @@ decode_binding_contract :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8
 	if kind, _ := binding_class(bytes); kind == .Invalid && !binding_is_derived(bytes) {
 		return {}, {}, {}, {}, false
 	}
-	return decode_binding_envelope(bytes)
+	header, boot, fingerprint, contract, ok = decode_binding_envelope(bytes)
+	// A plan magic never carries the version two contract, except that exactly
+	// NOKOPLN1 with it is the binding of a command run. An older binary refuses
+	// that pair when it validates the journal.
+	if ok && contract == .V2 {
+		switch string(bytes[:8]) {
+		case BINDING_MAGIC_PLAN:
+			header.commands = true
+			contract = .V1
+		case BINDING_MAGIC_PLAN_MODEL, BINDING_MAGIC_PLAN_PROFILE, BINDING_MAGIC_HTTP:
+			return {}, {}, {}, {}, false
+		}
+	}
+	return
 }
 
 // Layout, checksum and header only. The caller has already classified the
@@ -336,7 +353,8 @@ decode_binding_envelope :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8
 		}
 	}
 	h, c, hok := st.decode_header_any(bytes[8:8 + st.HEADER_BYTES])
-	if !hok {
+	// No binding embeds a command journal header.
+	if !hok || h.commands {
 		return {}, {}, {}, {}, false
 	}
 	copy(boot[:], bytes[152:168])

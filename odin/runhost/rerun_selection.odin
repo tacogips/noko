@@ -432,7 +432,7 @@ carry_of :: proc(f: ^Select_Fold, serial: u32, c: ^Resolution) -> Select_Status 
 		case .Agent:
 			c.form, c.n_origins = .Single, 1
 			return {}
-		case .Literal:
+		case .Literal, .Command:
 			return refuse(.Unsupported_Carry)
 		case .Fail:
 			return refuse(.Corrupt)
