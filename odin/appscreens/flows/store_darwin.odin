@@ -1,0 +1,432 @@
+#+build darwin
+// The production store: the default workflow catalog and the user scope of the
+// package store, through pkgcli and pkgstore_local. Everything runs on the
+// worker. Offline: no registry URL is ever opened.
+package flows_screen
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+
+import appmodel "../../appmodel"
+import appservice "../../appservice"
+import approot "../../approot"
+import catalog "../../catalog"
+import pkgcli "../../pkgcli"
+import store "../../pkgstore"
+import pkglocal "../../pkgstore/local"
+
+// The working folder of an install. root_candidate takes cwd/NAME before any
+// registry, so with HOME as cwd a folder ~/app would be installed instead of
+// the offer. /dev/null is never a folder, so nothing can appear below it.
+@(private = "file")
+NO_FOLDER :: "/dev/null/noko-app"
+
+@(private = "file")
+CALLER :: catalog.Caller{principal = "local", read = true}
+
+@(private = "file")
+PAGES :: 41 // 41 * 100 >= the catalog's limit of 4096
+
+@(private = "file")
+PAGE :: 100 // the largest page of catalog.read
+
+// home is borrowed from Env, which outlives the hub; real and db are owned.
+Native :: struct {
+	home:      string, // lifetime: borrowed from Env
+	real:      string, // realpath of HOME, "" when it cannot be resolved
+	db:        string, // the package database path
+	allocator: mem.Allocator,
+}
+
+@(private)
+native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
+	n^ = {home = home, allocator = a}
+	if !strings.has_prefix(home, "/") {return true}
+	buf: [posix.PATH_MAX]u8
+	typed: [posix.PATH_MAX]u8
+	if len(home) >= len(typed) {return true}
+	copy(typed[:], home)
+	if posix.realpath(cstring(&typed[0]), raw_data(buf[:])) == nil {return true}
+	real, err := strings.clone(string(cstring(raw_data(buf[:]))), a)
+	if err != nil {return false}
+	n.real = real
+	db, made := database_path(string(posix.getenv("NOKO_DB_PATH")), real, a)
+	if !made {
+		native_close(n)
+		return false
+	}
+	n.db = db
+	return true
+}
+
+@(private)
+native_close :: proc(n: ^Native) {
+	delete(n.real, n.allocator)
+	delete(n.db, n.allocator)
+	n.real, n.db = "", ""
+}
+
+// The CLI's rule: NOKO_DB_PATH wins when it is absolute, with its existing
+// parent resolved once; else HOME/.noko/noko.db.
+@(private)
+database_path :: proc(configured, home: string, a: mem.Allocator) -> (string, bool) {
+	if configured == "" {
+		out, err := strings.concatenate({home, "/", pkglocal.DATABASE_NAME}, a)
+		return out, err == nil
+	}
+	if configured[0] != '/' {return "", true}
+	slash := strings.last_index_byte(configured, '/')
+	parent := configured[:max(slash, 1)]
+	typed: [posix.PATH_MAX]u8
+	buf: [posix.PATH_MAX]u8
+	if len(parent) < len(typed) {
+		copy(typed[:], parent)
+		if posix.realpath(cstring(&typed[0]), raw_data(buf[:])) != nil {
+			out, err := strings.concatenate({string(cstring(raw_data(buf[:]))), configured[slash:]}, a)
+			return out, err == nil
+		}
+	}
+	out, err := strings.clone(configured, a)
+	return out, err == nil
+}
+
+// The identity of a file: all zero when it is absent or the path too long.
+@(private = "file")
+file_stamp :: proc(parts: ..string) -> File_Stamp {
+	full: [approot.MAX_PATH + 64]u8
+	n := 0
+	for part in parts {
+		if n + len(part) >= len(full) {return {}}
+		n += copy(full[n:], part)
+	}
+	full[n] = 0
+	st: posix.stat_t
+	if posix.lstat(cstring(&full[0]), &st) != .OK {return {}}
+	return {
+		device      = u64(st.st_dev),
+		inode       = u64(st.st_ino),
+		size        = u64(st.st_size),
+		seconds     = i64(st.st_mtim.tv_sec),
+		nanoseconds = i64(st.st_mtim.tv_nsec),
+	}
+}
+
+@(private = "file")
+stamp :: proc(user: rawptr, part: Part) -> (out: Stamp) {
+	n := (^Native)(user)
+	switch part {
+	case .Workflows:
+		buf: [approot.MAX_PATH]u8
+		if path, ok := approot.locate(n.home, .Catalog_Store, buf[:]); ok {out[0] = file_stamp(path, "/catalog.sqlite")}
+		if path, ok := approot.locate(n.home, .Catalog_Config, buf[:]); ok {out[1] = file_stamp(path, "/catalog.authority")}
+	case .Installed:
+		if n.real != "" {out = {file_stamp(n.real, "/.noko/noko-lock.json"), file_stamp(n.real, "/.noko/riela-lock.json")}}
+	case .Offered:
+		if n.real != "" {
+			out = {file_stamp(n.real, "/.noko/workflow-packages/registries.json"), file_stamp(n.real, "/.riela/workflow-packages/registries.json")}
+		}
+	}
+	return
+}
+
+// ---- the catalog -------------------------------------------------------------
+
+@(private = "file")
+Catalog :: struct {
+	config, store: i32, // descriptors, -1 when closed
+	owner:         catalog.Owner,
+	open:          bool,
+}
+
+@(private = "file")
+refusal_text :: proc(why: approot.Refusal, a: mem.Allocator) -> string {
+	text := fmt.aprintf("The workflow catalog cannot be used: %s %s.", why.part, approot.cause_text(why.cause), allocator = a)
+	return text if text != "" else NO_MEMORY
+}
+
+// Opens one of the two default folders for reading. absent is true when it is
+// not there.
+@(private = "file")
+area_open :: proc(home: string, area: approot.Area, a: mem.Allocator) -> (fd: i32, absent: bool, problem: string) {
+	raw, status, why := approot.open_explained(home, area, false)
+	switch status {
+	case .Ready: return raw, false, ""
+	case .Absent: return -1, true, ""
+	case .No_Home: return -1, false, "HOME is not set."
+	case .Unsafe, .IO: return -1, false, refusal_text(why, a)
+	}
+	return -1, false, "HOME is not set."
+}
+
+@(private = "file")
+present :: proc(dir: i32, name: cstring) -> bool {
+	st: posix.stat_t
+	return posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) == .OK
+}
+
+@(private = "file")
+open_text :: proc(e: catalog.Error) -> string {
+	if e == .Busy {return "The workflow catalog is in use by another noko command."}
+	return "The workflow catalog cannot be read."
+}
+
+// Reading creates nothing. exists is false when there is no catalog, which is no
+// problem. Never waits for a busy catalog.
+@(private = "file")
+catalog_open :: proc(c: ^Catalog, home: string, a: mem.Allocator) -> (exists: bool, problem: string) {
+	c^ = {config = -1, store = -1}
+	absent: bool
+	c.config, absent, problem = area_open(home, .Catalog_Config, a)
+	if problem != "" || absent {return false, problem}
+	c.store, absent, problem = area_open(home, .Catalog_Store, a)
+	if problem != "" || absent {
+		catalog_close(c)
+		return false, problem
+	}
+	authority := present(c.config, "catalog.authority")
+	database := present(c.store, "catalog.sqlite")
+	if !authority && !database {
+		catalog_close(c)
+		return false, ""
+	}
+	cs, ds: posix.stat_t
+	if posix.fstat(posix.FD(c.config), &cs) != .OK || posix.fstat(posix.FD(c.store), &ds) != .OK {
+		catalog_close(c)
+		return false, "The workflow catalog cannot be read."
+	}
+	root := catalog.Verified_Root {
+		store_fd = c.store, config_fd = c.config, device = u64(ds.st_dev), inode = u64(ds.st_ino),
+		config_device = u64(cs.st_dev), config_inode = u64(cs.st_ino),
+	}
+	owner, err := catalog.open(root, .Existing, a)
+	if err != .None {
+		catalog_close(c)
+		return false, open_text(err)
+	}
+	c.owner, c.open = owner, true
+	return true, ""
+}
+
+// The owner is closed first. A failed close keeps its descriptors, and ours.
+@(private = "file")
+catalog_close :: proc(c: ^Catalog) -> (problem: string) {
+	if c.open {
+		if catalog.close(&c.owner) != .None {return "The workflow catalog cannot be read."}
+		c.open = false
+	}
+	if c.store >= 0 {_ = posix.close(posix.FD(c.store))}
+	if c.config >= 0 {_ = posix.close(posix.FD(c.config))}
+	c.config, c.store = -1, -1
+	return ""
+}
+
+@(private = "file")
+list_pages :: proc(c: ^Catalog, a: mem.Allocator) -> ([]Found, string) {
+	found, err := make([dynamic]Found, 0, 64, a)
+	if err != nil {return nil, NO_MEMORY}
+	query := catalog.Query{kind = .List, limit = PAGE}
+	for _ in 0 ..< PAGES {
+		reply, e := catalog.read(&c.owner, CALLER, query, a)
+		if e != .None {return nil, open_text(e)}
+		for i in 0 ..< reply.count {
+			entry := &reply.entries[i]
+			id, cerr := strings.clone(string(entry.id[:entry.id_len]), a)
+			if cerr != nil {
+				catalog.release_reply(&reply)
+				return nil, NO_MEMORY
+			}
+			if _, aerr := append(&found, Found{id = id, sequence = entry.sequence}); aerr != nil {
+				catalog.release_reply(&reply)
+				return nil, NO_MEMORY
+			}
+		}
+		more := reply.count == PAGE && reply.next.id_len > 0
+		query.cursor = reply.next
+		catalog.release_reply(&reply)
+		if !more {break}
+	}
+	// safety: allocated in the scratch arena, which the reader resets; never deleted.
+	return found[:], ""
+}
+
+@(private = "file")
+workflows :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
+	n := (^Native)(user)
+	context.allocator = a
+	c: Catalog
+	exists, problem := catalog_open(&c, n.home, a)
+	if problem != "" || !exists {return nil, problem}
+	found, failed := list_pages(&c, a)
+	closed := catalog_close(&c)
+	if failed != "" {return nil, failed}
+	if closed != "" {return nil, closed}
+	return found, ""
+}
+
+@(private = "file")
+definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string) {
+	n := (^Native)(user)
+	context.allocator = a
+	c: Catalog
+	exists, problem := catalog_open(&c, n.home, a)
+	if problem != "" {return {}, problem}
+	if !exists {return {}, "This workflow is no longer registered."}
+	caller := CALLER
+	caller.source = true
+	detail, e := catalog.detail_inputs(&c.owner, caller, id, {}, true, {}, a)
+	closed := catalog_close(&c)
+	#partial switch e {
+	case .None:
+	case .Missing: return {}, "This workflow is no longer registered."
+	case .Invalid_Input, .Unauthorized, .Conflict, .Unsupported:
+		text := fmt.aprintf("The steps need inputs or permissions. See: noko workflow show %s", id, allocator = a)
+		return {}, text if text != "" else NO_MEMORY
+	case: return {}, "The steps of this workflow cannot be read."
+	}
+	if closed != "" {return {}, closed}
+	return Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}, ""
+}
+
+// ---- the package store -------------------------------------------------------
+
+// A refusal of a package command without its prefix, cut, and cloned into a.
+@(private = "file")
+reason :: proc(text: string, a: mem.Allocator) -> string {
+	trimmed := cut(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"), 300)
+	out, err := strings.clone(trimmed, a)
+	return out if err == nil && out != "" else "The package command failed."
+}
+
+@(private = "file")
+NO_REGISTRIES :: "no local registry roots found"
+
+@(private = "file")
+packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (string, string) {
+	n := (^Native)(user)
+	if n.real == "" {return "", "HOME is not set."}
+	args := []string{"list", "--scope", "user", "--output", "json"}
+	if listing == .Offered {
+		args = []string{"search", "--scope", "user", "--output", "json", "--limit", "2049"}
+	}
+	// pkgcli sets its own allocators for the call.
+	result := pkgcli.run(args, n.real, n.real, a)
+	defer pkgcli.outcome_destroy(&result, a)
+	if result.code != 0 {
+		if listing == .Offered && strings.contains(result.err, NO_REGISTRIES) {return `{"packages":[]}`, ""}
+		return "", reason(result.err, a)
+	}
+	out, err := strings.clone(result.out, a)
+	if err != nil {return "", NO_MEMORY}
+	return out, ""
+}
+
+// The validation service of pkgstore_local, as in odin/cmd/noko. Returned
+// strings are cloned with the allocator of the call, the arena of the run.
+@(private = "file")
+validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, err: string) {
+	n := (^Native)(ctx)
+	result := pkgcli.run({"validate", path, "--output", "json"}, n.real, n.real)
+	defer pkgcli.outcome_destroy(&result)
+	if result.code != 0 {return v, refused(result.err)}
+	parsed, problem := json.parse(transmute([]u8)result.out, .JSON, true)
+	object, is_object := parsed.(json.Object)
+	if problem != nil || !is_object {return v, "unreadable package validation"}
+	name, named := object["name"].(json.String)
+	version, versioned := object["version"].(json.String)
+	digest, digested := object["digest"].(json.String)
+	if !named || !versioned || !digested {return v, "unreadable package validation"}
+	cloned_name, e1 := strings.clone(string(name))
+	cloned_version, e2 := strings.clone(string(version))
+	cloned_digest, e3 := strings.clone(string(digest))
+	if e1 != nil || e2 != nil || e3 != nil {return v, "package verification failed"}
+	return pkglocal.Validated{cloned_name, cloned_version, cloned_digest}, ""
+}
+
+// An empty refusal text would mean "accepted", so a failure always has one.
+@(private = "file")
+refused :: proc(text: string) -> string {
+	out, err := strings.clone(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"))
+	return out if err == nil && out != "" else "package verification failed"
+}
+
+// The installed join of one scope: lockfile, receipts, digests and
+// dependencies. pkgstore asks it before it writes the database.
+@(private = "file")
+verify_service :: proc(ctx: rawptr, scope: string) -> string {
+	n := (^Native)(ctx)
+	result := pkgcli.run({"list", "--scope", scope}, n.real, n.real)
+	defer pkgcli.outcome_destroy(&result)
+	if result.code != 0 {return refused(result.err)}
+	return ""
+}
+
+@(private = "file")
+install_package :: proc(user: rawptr, name: string, a: mem.Allocator) -> (out, warning, problem: string) {
+	n := (^Native)(user)
+	if n.real == "" {return "", "", "HOME is not set."}
+	options := pkglocal.Options{verb = store.Verb.Install, target = name, scope = pkglocal.SCOPE_USER, json = true}
+	env := pkglocal.Env{cwd = NO_FOLDER, home = n.real, db_path = n.db}
+	// lifetime: n outlives the call.
+	services := pkglocal.Services{n, validate_service, verify_service}
+	result := pkglocal.run(options, env, services, a)
+	defer pkglocal.outcome_destroy(&result, a)
+	if result.code != 0 {return "", "", reason(result.err, a)}
+	text, err := strings.clone(result.out, a)
+	// Installed by now: without memory for the report the text names the offer.
+	if err != nil {return "{}", "", ""}
+	if result.err != "" {warning = reason(result.err, a)}
+	return text, warning, ""
+}
+
+native_store :: proc(n: ^Native) -> Store {
+	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, packages = packages, install = install_package}
+}
+
+// ---- the source --------------------------------------------------------------
+
+@(private)
+Source_State :: struct {
+	native:    Native,
+	reader:    ^Reader,
+	allocator: mem.Allocator,
+}
+
+@(private)
+source_open :: proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {
+	s, err := new(Source_State, a)
+	if err != nil {return nil, false}
+	s.allocator = a
+	if !native_open(&s.native, env.home, a) {
+		free(s, a)
+		return nil, false
+	}
+	reader, ok := reader_open(native_store(&s.native), a)
+	if !ok {
+		native_close(&s.native)
+		free(s, a)
+		return nil, false
+	}
+	s.reader = reader
+	return s, true
+}
+
+@(private)
+source_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	return reader_read((^Source_State)(state).reader, full, stop, draft, problem)
+}
+
+@(private)
+source_act :: proc(state: rawptr, action: appmodel.Action, stop: ^appservice.Signal) -> u8 {
+	return reader_act((^Source_State)(state).reader, action)
+}
+
+@(private)
+source_close :: proc(state: rawptr) {
+	s := (^Source_State)(state)
+	reader_close(s.reader)
+	native_close(&s.native)
+	free(s, s.allocator)
+}

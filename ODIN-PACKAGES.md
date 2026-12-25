@@ -161,6 +161,8 @@ The Instances and Settings screens (`odin/appscreens/instances` and
 odin/cmd/noko-app/          composition only: HOME, logs folder, exit status
   screens.odin              the registration list, one line per screen
 odin/appscreens/<name>/     one package per screen: its data type, its reader, its drawing
+odin/appscreens/flows/      Workflows: browse workflows, install packages (docs/migration/noko-app-workflows.md, `mise run verify:app-workflows`)
+odin/appscreens/flows/canvas/  pure canvas geometry: layout, edges, viewport
 odin/appshell/              window, status item, sidebar, input, frame builder
 odin/appshell/decide/       pure decisions: rows, confirmation, resident turn
 odin/appmodel/              the shared read-only model and the worker that feeds it

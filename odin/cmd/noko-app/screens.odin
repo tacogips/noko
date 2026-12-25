@@ -3,6 +3,7 @@ package main
 
 import operations_screen "../../appscreens/operations"
 import instances_screen "../../appscreens/instances"
+import flows_screen "../../appscreens/flows"
 import runs_screen "../../appscreens/runs"
 import timeline_screen "../../appscreens/timeline"
 import settings_screen "../../appscreens/settings"
@@ -16,4 +17,5 @@ SCREENS := [?]appshell.Screen {
 	operations_screen.SCREEN,
 	instances_screen.SCREEN,
 	settings_screen.SCREEN,
+	flows_screen.SCREEN,
 }

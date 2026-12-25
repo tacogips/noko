@@ -1,0 +1,530 @@
+#+build darwin
+// The reader behind the screen. It runs on the worker thread only.
+//
+// Each of the three parts keeps the rows of its last good read. A part is read
+// again when the stamp of its files changed, on a full read, or a few reads
+// after a failure, so an idle screen costs a few lstat calls (invariants I1,
+// I2). Rows of one read live in one Bundle, which replaces the old one only
+// when it is complete (I7).
+package flows_screen
+
+import "core:mem"
+import "core:mem/virtual"
+import "core:slice"
+import "core:strings"
+
+import appmodel "../../appmodel"
+import appservice "../../appservice"
+import flowcanvas "canvas"
+
+// Heap allocated: its arena must not move. Each kind of read uses its own field.
+@(private)
+Bundle :: struct {
+	arena:     virtual.Arena,
+	workflows: []Workflow,
+	listed:    []Listed, // one listing, sorted by name
+	packages:  []Package, // the merge
+	more:      bool,
+	graph:     Graph,
+}
+
+@(private)
+Part_State :: struct {
+	bundle:    ^Bundle, // the last good read; nil before one
+	stamp:     Stamp, // taken before that read or failure
+	seen:      Stamp, // taken in the present call
+	stale:     bool,
+	ready:     bool,
+	retry_in:  int, // reads until a failed part is read again; 0 none
+	problem:   [MAX_PROBLEM_TEXT]u8,
+	problem_n: int,
+}
+
+Reader :: struct {
+	store:       Store,
+	allocator:   mem.Allocator,
+	scratch:     virtual.Arena, // reset at the start of each call
+	keys:        map[string]u64, // owns its keys, "w:" or "p:" in front
+	next_key:    u64,
+	parts:       [Part]Part_State,
+	merged:      ^Bundle, // packages of both listings
+	graph:       ^Bundle,
+	wanted:      u64, // the workflow to draw; 0 none
+	graph_stale: bool,
+	graph_retry: int, // after no memory for a graph
+	serial:      u64,
+	result_key:  u64,
+	result_code: Act_Code,
+	result_text: [MAX_RESULT_TEXT]u8,
+	result_n:    int,
+	dirty:       bool, // something changed since the last publication
+}
+
+reader_open :: proc(store: Store, a: mem.Allocator) -> (^Reader, bool) {
+	r, err := new(Reader, a)
+	if err != nil {return nil, false}
+	r.store, r.allocator = store, a
+	r.keys = make(map[string]u64, a)
+	if virtual.arena_init_growing(&r.scratch) != nil {
+		reader_close(r)
+		return nil, false
+	}
+	for &p in r.parts {p.stale = true}
+	return r, true
+}
+
+reader_close :: proc(r: ^Reader) {
+	if r == nil {return}
+	for &p in r.parts {bundle_free(r, p.bundle)}
+	bundle_free(r, r.merged)
+	bundle_free(r, r.graph)
+	for key in r.keys {delete(key, r.allocator)}
+	delete(r.keys)
+	virtual.arena_destroy(&r.scratch)
+	free(r, r.allocator)
+}
+
+@(private)
+bundle_new :: proc(r: ^Reader) -> (^Bundle, bool) {
+	b, err := new(Bundle, r.allocator)
+	if err != nil {return nil, false}
+	if virtual.arena_init_growing(&b.arena) != nil {
+		free(b, r.allocator)
+		return nil, false
+	}
+	return b, true
+}
+
+@(private)
+bundle_free :: proc(r: ^Reader, b: ^Bundle) {
+	if b == nil {return}
+	virtual.arena_destroy(&b.arena)
+	free(b, r.allocator)
+}
+
+// The key of a name, which never names another one while the reader lives (I6).
+// 0: no memory or too many names; the row is shown and cannot be selected.
+@(private)
+key_of :: proc(r: ^Reader, kind: u8, name: string) -> u64 {
+	buf: [640]u8
+	if len(name) + 2 > len(buf) {return 0}
+	buf[0], buf[1] = kind, ':'
+	copy(buf[2:], name)
+	text := string(buf[:len(name) + 2])
+	if key, has := r.keys[text]; has {return key}
+	if len(r.keys) >= MAX_KEYS {return 0}
+	owned, err := strings.clone(text, r.allocator)
+	if err != nil {return 0}
+	if reserve(&r.keys, len(r.keys) + 1) != nil {
+		delete(owned, r.allocator)
+		return 0
+	}
+	r.keys[owned] = r.next_key + 1
+	// A map insertion without memory is silent.
+	if _, stored := r.keys[owned]; !stored {
+		delete(owned, r.allocator)
+		return 0
+	}
+	r.next_key += 1
+	return r.next_key
+}
+
+@(private)
+problem_of :: proc(p: ^Part_State) -> string {
+	return string(p.problem[:p.problem_n])
+}
+
+// True when the text shown changed.
+@(private)
+part_failed :: proc(p: ^Part_State, text: string) -> bool {
+	p.retry_in = RETRY_READS
+	shown := cut(text, MAX_PROBLEM_TEXT)
+	if problem_of(p) == shown {return false}
+	p.problem_n = copy(p.problem[:], shown)
+	return true
+}
+
+// Replaces the bundle of a part and clears its problem. True when what is shown
+// changed: rows, the first read or the problem.
+@(private)
+part_succeeded :: proc(p: ^Part_State, same_rows: bool) -> bool {
+	changed := !same_rows || !p.ready || p.problem_n != 0
+	p.ready, p.problem_n, p.retry_in = true, 0, 0
+	return changed
+}
+
+@(private)
+workflow_of :: proc(r: ^Reader, key: u64) -> ^Workflow {
+	b := r.parts[.Workflows].bundle
+	if b == nil || key == 0 {return nil}
+	for &row in b.workflows {
+		if row.key == key {return &row}
+	}
+	return nil
+}
+
+@(private)
+found_by_id :: proc(a, b: Found) -> bool {
+	return a.id < b.id
+}
+
+@(private)
+same_workflows :: proc(a, b: []Workflow) -> bool {
+	if len(a) != len(b) {return false}
+	for row, i in a {
+		if row.key != b[i].key || row.id != b[i].id || row.sequence != b[i].sequence {return false}
+	}
+	return true
+}
+
+@(private)
+read_workflows :: proc(r: ^Reader) -> bool {
+	p := &r.parts[.Workflows]
+	scratch := virtual.arena_allocator(&r.scratch)
+	found, problem := r.store.workflows(r.store.user, scratch)
+	if problem != "" {return part_failed(p, problem)}
+	b, ok := bundle_new(r)
+	if !ok {return part_failed(p, NO_MEMORY)}
+	a := virtual.arena_allocator(&b.arena)
+	slice.sort_by(found, found_by_id)
+	count := min(len(found), MAX_WORKFLOWS)
+	rows, err := make([]Workflow, count, a)
+	if err != nil {
+		bundle_free(r, b)
+		return part_failed(p, NO_MEMORY)
+	}
+	for f, i in found[:count] {
+		id, cerr := strings.clone(f.id, a)
+		if cerr != nil {
+			bundle_free(r, b)
+			return part_failed(p, NO_MEMORY)
+		}
+		rows[i] = {key = key_of(r, 'w', id), id = id, sequence = f.sequence}
+	}
+	b.workflows = rows
+	same := p.bundle != nil && same_workflows(p.bundle.workflows, rows)
+	changed := part_succeeded(p, same)
+	if same {
+		bundle_free(r, b)
+		return changed
+	}
+	bundle_free(r, p.bundle)
+	p.bundle = b
+	// A wanted workflow that left the list takes its graph along.
+	if r.wanted != 0 && workflow_of(r, r.wanted) == nil {
+		r.wanted = 0
+		bundle_free(r, r.graph)
+		r.graph = nil
+		changed = true
+	}
+	return changed
+}
+
+@(private)
+listed_of :: proc(p: ^Part_State) -> []Listed {
+	return p.bundle.listed if p.bundle != nil else nil
+}
+
+@(private)
+same_listed :: proc(a, b: []Listed) -> bool {
+	if len(a) != len(b) {return false}
+	for row, i in a {
+		if row != b[i] {return false}
+	}
+	return true
+}
+
+// Rows that got no key without memory get one now. True when one did.
+@(private)
+key_missing :: proc(r: ^Reader) -> (keyed: bool) {
+	if r.merged == nil {return false}
+	for &row in r.merged.packages {
+		if row.key != 0 {continue}
+		row.key = key_of(r, 'p', row.name)
+		if row.key != 0 {keyed = true}
+	}
+	return
+}
+
+@(private)
+read_listing :: proc(r: ^Reader, part: Part) -> bool {
+	p := &r.parts[part]
+	listing := Listing.Installed if part == .Installed else Listing.Offered
+	scratch := virtual.arena_allocator(&r.scratch)
+	text, problem := r.store.packages(r.store.user, listing, scratch)
+	if problem != "" {return part_failed(p, problem)}
+	b, ok := bundle_new(r)
+	if !ok {return part_failed(p, NO_MEMORY)}
+	a := virtual.arena_allocator(&b.arena)
+	parsed: bool
+	b.listed, parsed = parse_listing(text, listing, a, scratch)
+	if !parsed {
+		bundle_free(r, b)
+		return part_failed(p, CANNOT_READ_PACKAGES)
+	}
+	if p.bundle != nil && same_listed(p.bundle.listed, b.listed) {
+		bundle_free(r, b)
+		keyed := key_missing(r)
+		return part_succeeded(p, true) || keyed
+	}
+	// Merge before the old rows are released, so that the two always agree.
+	m, made := bundle_new(r)
+	if !made {
+		bundle_free(r, b)
+		return part_failed(p, NO_MEMORY)
+	}
+	installed := b.listed if part == .Installed else listed_of(&r.parts[.Installed])
+	offered := b.listed if part == .Offered else listed_of(&r.parts[.Offered])
+	merged: bool
+	m.packages, m.more, merged = merge_listings(installed, offered, virtual.arena_allocator(&m.arena))
+	if !merged {
+		bundle_free(r, b)
+		bundle_free(r, m)
+		return part_failed(p, NO_MEMORY)
+	}
+	for &row in m.packages {row.key = key_of(r, 'p', row.name)}
+	bundle_free(r, p.bundle)
+	p.bundle = b
+	bundle_free(r, r.merged)
+	r.merged = m
+	_ = part_succeeded(p, false)
+	return true
+}
+
+@(private)
+graph_due :: proc(r: ^Reader) -> bool {
+	if r.wanted == 0 || r.graph_retry > 0 {return false}
+	row := workflow_of(r, r.wanted)
+	if row == nil {return false}
+	return r.graph_stale || r.graph == nil || r.graph.graph.key != r.wanted || row.sequence != r.graph.graph.row_sequence
+}
+
+@(private)
+same_graph :: proc(a, b: ^Graph) -> bool {
+	if a.key != b.key || a.row_sequence != b.row_sequence || a.sequence != b.sequence || a.active != b.active {return false}
+	if a.problem != b.problem || a.entry != b.entry || a.world != b.world {return false}
+	if len(a.steps) != len(b.steps) || len(a.edges) != len(b.edges) {return false}
+	for s, i in a.steps {
+		if s != b.steps[i] {return false}
+	}
+	for e, i in a.edges {
+		if e != b.edges[i] {return false}
+	}
+	return true
+}
+
+@(private)
+read_graph :: proc(r: ^Reader) -> bool {
+	r.graph_stale = false
+	row := workflow_of(r, r.wanted)
+	if row == nil {return false}
+	scratch := virtual.arena_allocator(&r.scratch)
+	// row.id lives in the workflow bundle, which this call does not replace.
+	def, problem := r.store.definition(r.store.user, row.id, scratch)
+	b, ok := bundle_new(r)
+	if !ok {
+		r.graph_retry = RETRY_READS
+		return false
+	}
+	a := virtual.arena_allocator(&b.arena)
+	g := &b.graph
+	g.key, g.row_sequence = r.wanted, row.sequence
+	if problem != "" {
+		text, err := strings.clone(problem, a)
+		g.problem = text if err == nil else NO_MEMORY
+	} else {
+		g.sequence, g.active = def.sequence, def.active
+		if !graph_build(g, def.bytes, a, scratch) {g.problem = STEPS_UNREADABLE}
+	}
+	if r.graph != nil && same_graph(&r.graph.graph, g) {
+		bundle_free(r, b)
+		return false
+	}
+	bundle_free(r, r.graph)
+	r.graph = b
+	return true
+}
+
+@(private)
+publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
+	data, ok := appmodel.draft_new(draft, Data)
+	if !ok {return false}
+	a := draft.allocator
+	for part in Part {
+		p := &r.parts[part]
+		note := &data.notes[part]
+		note.ready = p.ready
+		if p.problem_n > 0 {
+			note.problem = keep(problem_of(p), a) or_return
+		}
+	}
+	if b := r.parts[.Workflows].bundle; b != nil {
+		rows, err := make([]Workflow, len(b.workflows), a)
+		if err != nil {return false}
+		for row, i in b.workflows {
+			rows[i] = row
+			rows[i].id = keep(row.id, a) or_return
+		}
+		data.workflows = rows
+	}
+	if m := r.merged; m != nil {
+		rows, err := make([]Package, len(m.packages), a)
+		if err != nil {return false}
+		for row, i in m.packages {
+			out := row
+			out.name = keep(row.name, a) or_return
+			out.title = keep(row.title, a) or_return
+			out.description = keep(row.description, a) or_return
+			out.offered = keep(row.offered, a) or_return
+			out.installed = keep(row.installed, a) or_return
+			out.directory = keep(row.directory, a) or_return
+			out.kind = keep(row.kind, a) or_return
+			out.workflows = keep(row.workflows, a) or_return
+			out.needs = keep(row.needs, a) or_return
+			out.tags = keep(row.tags, a) or_return
+			rows[i] = out
+		}
+		data.packages, data.more_packages = rows, m.more
+	}
+	if r.wanted != 0 && r.graph != nil {
+		g := r.graph.graph
+		out := g
+		out.problem = keep(g.problem, a) or_return
+		steps, serr := make([]Step, len(g.steps), a)
+		edges, eerr := make([]flowcanvas.Edge, len(g.edges), a)
+		if serr != nil || eerr != nil {return false}
+		for s, i in g.steps {
+			steps[i] = s
+			steps[i].name = keep(s.name, a) or_return
+		}
+		copy(edges, g.edges)
+		out.steps, out.edges = steps, edges
+		data.graph = out
+	}
+	data.result = {serial = r.serial, key = r.result_key, code = r.result_code}
+	data.result.text = keep(string(r.result_text[:r.result_n]), a) or_return
+	return true
+}
+
+reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	free_all(virtual.arena_allocator(&r.scratch))
+	if full {
+		for &p in r.parts {p.stale = true}
+		r.graph_stale = true
+		r.graph_retry = 0
+	}
+	if r.graph_retry > 0 {r.graph_retry -= 1}
+	for part in Part {
+		p := &r.parts[part]
+		p.seen = r.store.stamp(r.store.user, part)
+		if MUTANT == "reread" || p.seen != p.stamp {
+			p.stale = true
+		} else if p.retry_in > 0 {
+			p.retry_in -= 1
+			if p.retry_in == 0 {p.stale = true}
+		}
+	}
+	// Workflows, graph, Installed, Offered: one change per call, so that the
+	// other screens get their turn between slow listings.
+	for item in 0 ..< 4 {
+		if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+		changed := false
+		switch item {
+		case 1:
+			if graph_due(r) {changed = read_graph(r)}
+		case:
+			part := Part.Workflows if item == 0 else (Part.Installed if item == 2 else Part.Offered)
+			p := &r.parts[part]
+			if p.stale {
+				p.stale, p.stamp = false, p.seen
+				p.retry_in = 0
+				changed = read_workflows(r) if part == .Workflows else read_listing(r, part)
+			}
+		}
+		if changed {
+			r.dirty = true
+			break
+		}
+	}
+	if !r.dirty {return .Unchanged}
+	if !publish(r, draft) {
+		set_problem(problem, NO_MEMORY)
+		return .Failed
+	}
+	r.dirty = false
+	for &p in r.parts {
+		if p.stale {return .More}
+	}
+	return .More if graph_due(r) else .Published
+}
+
+@(private)
+package_of :: proc(r: ^Reader, key: u64) -> ^Package {
+	if r.merged == nil || key == 0 {return nil}
+	for &row in r.merged.packages {
+		if row.key == key {return &row}
+	}
+	return nil
+}
+
+// Publishes the outcome of an install and has both listings read again.
+@(private)
+finish_install :: proc(r: ^Reader, key: u64, code: Act_Code, text: string) -> u8 {
+	r.serial += 1
+	r.result_key, r.result_code = key, code
+	r.result_n = copy(r.result_text[:], cut(text, MAX_RESULT_TEXT))
+	for part in ([2]Part{.Installed, .Offered}) {
+		r.parts[part].stale = true
+		r.parts[part].retry_in = 0
+	}
+	r.dirty = true
+	return u8(code)
+}
+
+@(private)
+install :: proc(r: ^Reader, key: u64) -> u8 {
+	scratch := virtual.arena_allocator(&r.scratch)
+	// The row lives in the merged bundle, which only a read replaces.
+	row := package_of(r, key)
+	if row == nil || row.state != .Offered {
+		return finish_install(r, key, .Gone, "This package is not offered any more.")
+	}
+	// Install only what was shown (I3). The name is checked against the registry
+	// again, never taken as a path (I4).
+	when MUTANT != "blind_install" {
+		text, problem := r.store.packages(r.store.user, .Offered, scratch)
+		if problem != "" {return finish_install(r, key, .Failed, problem)}
+		offered, parsed := parse_listing(text, .Offered, scratch, scratch)
+		if !parsed {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
+		count := 0
+		same := false
+		for o in offered {
+			if o.name != row.name {continue}
+			count += 1
+			same = o.kind == "workflow" && o.version == row.offered && o.directory == row.directory
+		}
+		if count != 1 || !same {
+			return finish_install(r, key, .Changed, "The registry changed. Look at it again before you install.")
+		}
+	}
+	report, warning, failure := r.store.install(r.store.user, row.name, scratch)
+	if failure != "" {return finish_install(r, key, .Failed, failure)}
+	out: [MAX_RESULT_TEXT]u8
+	return finish_install(r, key, .Done, install_text(out[:], row.name, row.offered, report, warning, scratch))
+}
+
+reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	free_all(virtual.arena_allocator(&r.scratch))
+	switch action.verb {
+	case VERB_SHOW:
+		if workflow_of(r, action.key) == nil {return u8(Act_Code.Gone)}
+		r.wanted = action.key
+		r.graph_retry = 0
+		// A click on a row that failed reads it again.
+		if r.graph != nil && r.graph.graph.key == action.key && r.graph.graph.problem != "" {r.graph_stale = true}
+		return u8(Act_Code.Done)
+	case VERB_INSTALL:
+		return install(r, action.key)
+	}
+	return appmodel.CODE_UNSUPPORTED
+}
