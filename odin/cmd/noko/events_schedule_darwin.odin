@@ -543,7 +543,7 @@ ees_hand_over :: proc(server: ^Ees_Server, at: int, second: i64, allocator: mem.
 	case .Stopped:
 	// No receipt was written and the loop ends.
 	case .Log_Failed, .Memory, .Full, .Torn, .Torn_After_Run, .Cut_Unconfirmed, .Cut_Unconfirmed_After_Run,
-	     .Uncertain, .Unrecorded, .Uncorrected:
+	     .Uncertain, .Unrecorded, .Uncorrected, .Too_Large:
 		// Settled once: no requeue, no fired count and no limit step. A manual
 		// redelivery is a different matter, which the reason states.
 		sf.settle(&row.state, &row.spec, now, false)

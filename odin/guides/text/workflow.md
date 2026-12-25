@@ -41,6 +41,7 @@ noko workflow inspect ID --output text|json|jsonl [--structure] [--executable]
 noko workflow usage ID [--output text|json|jsonl]
 noko workflow validate [--check-agent] --file FILE
 noko workflow manifest validate PATH [--working-dir DIR] [--output text|json]
+noko workflow convert PATH... [--base PATH]... [--dir DIR] [--output text|json]
 noko workflow package ACTION [OPTIONS]
 noko workflow run [OPTIONS] FILE
 noko workflow run --store ROOT --run-id N [OPTIONS] FILE
@@ -88,4 +89,8 @@ catalog; take expected revisions from a fresh read. `noko workflow --help`,
 `noko workflow reconcile --help`, `noko workflow validate --help`, `noko workflow serve --help`,
 `noko workflow catalog --help` and `noko workflow manager --help` print exact options, and
 `noko package list --help` those of `workflow package`.
+`convert` reads Rust workflow folders: PATH is a JSON file, a folder with workflow.json or a folder
+scanned one level deep, and --base takes the same forms to supply parents only. Without --dir it
+only reports; with --dir it writes the converted definitions into that directory, which must be
+outside every source folder. It opens no catalog and starts no agent.
 Exit 0 success, 1 failure, 2 usage. See `noko help run`, `noko help session`, `noko help package`.

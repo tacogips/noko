@@ -189,8 +189,10 @@ definition_cli_path :: proc(cwd, path: string, a: mem.Allocator) -> (string, boo
 		if part == ".." || len(part) > 255 || strings.index_byte(part, 0) >= 0 {
 			return "", false
 		}
-		strings.write_byte(&b, '/')
-		strings.write_string(&b, part)
+		// A write that got no memory would name a different, shorter path.
+		if strings.write_byte(&b, '/') != 1 || strings.write_string(&b, part) != len(part) {
+			return "", false
+		}
 	}
 	out := strings.to_string(b)
 	return out, len(out) > 1 && len(out) <= CATALOG_PATH_MAX

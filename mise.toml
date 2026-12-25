@@ -2436,13 +2436,13 @@ python -B "$deps" odin/nodecatalog/local --require odin/nodecatalog --require od
 python -B "$deps" odin/pluginexec --forbid odin/pluginexec/local --forbid odin/connectors --forbid odin/cmd --forbid vendor
 python -B "$deps" odin/pluginexec/local --require odin/connectors/transport --require odin/pkgarchive --forbid odin/connectors/auth --forbid odin/connectors/registry --forbid odin/cmd --forbid odin/runhost
 python -B "$suite/check.py" rules
-for row in pluginexec:8 pluginexec/local:5 nodecatalog:10; do
-  package="${row%:*}"; count="${row#*:}"
+for package in pluginexec pluginexec/local nodecatalog; do
   name=$(echo "$package" | tr / -)
   fixture=$(mktemp -d "$d/$name.XXXXXXXX")
   out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$name-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished $count tests"
+  printf '%s\n' "$out" > "$d/$name-tests.log"
+  python -B "$suite/check.py" inventory "$package" "$d/$name-tests.log"
 done
 odin build tests/plugin_exec/signer -vet -vet-packages:main -o:none -out:"$d/signer"
 odin build tests/nodecatalog/consumer -vet -vet-packages:main,nodecatalog,nodecataloglocal -o:none -out:"$d/consumer"
@@ -5935,6 +5935,10 @@ for mode in $check_modes; do
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
+  names=main.delegate_serve_bounds_one_shot_retries,main.delegate_serve_keeps_a_continuous_host_running,main.delegate_serve_claim_tells_the_refusals_apart
+  out=$(odin test odin/cmd/noko -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES="$names" -out:"$d/$mode/serve-host-tests" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 3 tests"
 done
 odin build odin/cmd/noko -vet -vet-packages:main,delegate,delegateagent,delegatestore -debug -out:"$d/noko-debug"
 if [ -n "$check_release" ]; then
@@ -6569,11 +6573,14 @@ version=$(cat VERSION)
 catalog=packaging/homebrew/units.toml
 mkdir -p .raven/dist/Formula
 work=$(mktemp -d .raven/noko-release.XXXXXXXX)
-trap 'rm -rf "$work"' EXIT
+root=$(python3 -B scripts/odin_paths.py)
+stage=$(mktemp -d "$root/run.XXXXXXXX")
+# A stage the tool could not remove is kept: only an empty directory goes.
+trap 'rm -rf "$work"; rmdir "$stage" || echo "release:cli: retained $stage" >&2' EXIT
 odin build odin/cmd/noko -o:speed -define:NOKO_VERSION="$version" -out:"$work/noko"
 cp .raven/bin/noko-storage "$work/noko-storage"
 odin build odin/cmd/noko-release -o:none -out:"$work/noko-release"
-"$work/noko-release" archive --catalog "$catalog" --unit noko --version "$version" --bin-dir "$work" --out-dir .raven/dist
+TMPDIR="$stage" "$work/noko-release" archive --catalog "$catalog" --unit noko --version "$version" --bin-dir "$work" --out-dir .raven/dist
 "$work/noko-release" formula --catalog "$catalog" --formula noko --version "$version" --dist .raven/dist --out-dir .raven/dist/Formula
 "$work/noko-release" formula --catalog "$catalog" --formula noko --version "$version" --dist .raven/dist --out-dir .raven/dist/Formula --pinned
 '''
@@ -6594,16 +6601,17 @@ deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/packaging --require odin/configtoml --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/cmd/noko-release --require odin/packaging --forbid vendor --forbid odin/cmd/noko --forbid odin/aicli
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
-for mode in $check_modes; do
-  mkdir "$work/$mode"
-  odin test odin/packaging $opts -o:"$mode" -out:"$work/$mode/packaging-tests"
-  odin test odin/cmd/noko-release $opts -o:"$mode" -out:"$work/$mode/release-tests"
-done
-odin build odin/cmd/noko-release -vet -o:"$check_tool" -out:"$work/noko-release"
 fixtures="$work/fixtures"
 product="$work/product"
 mkdir -p "$fixtures" "$product/0.1.0" "$product/0.2.0"
 python -B tests/cli_package/fixtures.py "$fixtures"
+# The release unit tests start fixture programs, so the fixtures come first.
+for mode in $check_modes; do
+  mkdir "$work/$mode"
+  odin test odin/packaging $opts -o:"$mode" -out:"$work/$mode/packaging-tests"
+  odin test odin/cmd/noko-release $opts -o:"$mode" -define:RELEASE_FIXTURES="$(cd "$fixtures" && pwd -P)" -out:"$work/$mode/release-tests"
+done
+odin build odin/cmd/noko-release -vet -o:"$check_tool" -out:"$work/noko-release"
 odin build odin/cmd/noko-storage -o:"$check_tool" -out:"$product/0.1.0/noko-storage"
 cp "$product/0.1.0/noko-storage" "$product/0.2.0/noko-storage"
 for version in 0.1.0 0.2.0; do

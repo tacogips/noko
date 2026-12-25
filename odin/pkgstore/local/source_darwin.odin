@@ -142,6 +142,16 @@ read_tree :: proc(tree: string) -> (info: Tree_Info, err: string) {
 
 @(private)
 admit_directory :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
+	if w.services.snapshot != nil {
+		taken, refused := w.services.snapshot(w.services.ctx, path)
+		if refused != "" {return c, refused}
+		if !complete(w) {return c, OUT_OF_MEMORY}
+		if taken.name == "" || taken.version == "" || taken.digest == "" || len(taken.workflows) == 0 {return c, UNREADABLE_VALIDATION}
+		c.info = {taken.name, taken.version, taken.dependencies, taken.workflows}
+		c.digest, c.tree = taken.digest, path
+		c.source_kind, c.reference = kind, reference
+		return c, ""
+	}
 	validated, refused := w.services.validate(w.services.ctx, path)
 	if refused != "" {return c, refused}
 	info, problem := read_tree(path)

@@ -389,6 +389,94 @@ def child_lifetime(scratch):
                 os.kill(int(ready.read_text()), signal.SIGKILL)
 
 
+def acquisition_failures(scratch):
+    """A failed acquisition leaves no descriptor, child, watchdog or handler behind."""
+    sleeper = [sys.executable, "-IB", "-c", "import time; time.sleep(600)"]
+    numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    real = (subprocess.Popen, os.fork, os.killpg, os.write, signal.signal)
+    popen, fork, killpg, write, install = real
+    handlers = [signal.getsignal(n) for n in numbers]
+    artifact.supervise(["/usr/bin/true"], capture=True)
+
+    def attempt(argv, fail):
+        """One supervision with spies. `fail` names the acquisition that is refused."""
+        seen = {"children": [], "watchdogs": [], "killed": [], "written": [], "installed": []}
+        refusal = OSError(errno.EAGAIN, f"forced {fail} failure")
+
+        def spawn(*arguments, **options):
+            if fail == "popen":
+                raise refusal
+            seen["children"].append(popen(*arguments, **options))
+            return seen["children"][-1]
+
+        def split():
+            if fail == "fork":
+                raise refusal
+            pid = fork()
+            if pid:
+                seen["watchdogs"].append(pid)
+            return pid
+
+        def kill(group, number):
+            seen["killed"].append((group, number))
+            return killpg(group, number)
+
+        def record(descriptor, data):
+            seen["written"].append(data)
+            return write(descriptor, data)
+
+        def handle(number, handler):
+            # The second new handler is refused; restoring the first still works.
+            if fail == "handler" and number == signal.SIGTERM and not seen["installed"][1:]:
+                seen["installed"].append(handler)
+                raise refusal
+            seen["installed"].append(handler)
+            return install(number, handler)
+
+        descriptors = sorted(os.listdir("/dev/fd"))
+        subprocess.Popen, os.fork, os.killpg, os.write, signal.signal = spawn, split, kill, record, handle
+        try:
+            seen["result"] = artifact.supervise(argv, capture=True)
+            raised = None
+        except OSError as error:
+            raised = error
+        finally:
+            subprocess.Popen, os.fork, os.killpg, os.write, signal.signal = real
+        require(raised is (refusal if fail else None), f"{fail}: the first failure was replaced by {raised!r}")
+        require(sorted(os.listdir("/dev/fd")) == descriptors, f"{fail}: descriptors are not balanced")
+        require([signal.getsignal(n) for n in numbers] == handlers, f"{fail}: handlers are not restored")
+        for pid in [child.pid for child in seen["children"]] + seen["watchdogs"]:
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                continue
+            require(False, f"{fail}: process {pid} was not reaped")
+        return seen
+
+    seen = attempt(sleeper, "popen")
+    require(not seen["children"] and not seen["watchdogs"] and not seen["killed"], "popen: something ran")
+    for fail, watchdogs in (("fork", 0), ("handler", 1)):
+        seen = attempt(sleeper, fail)
+        child = seen["children"][0]
+        require(seen["killed"] == [(child.pid, signal.SIGKILL)], f"{fail}: signals {seen['killed']}")
+        require(child.returncode == -signal.SIGKILL, f"{fail}: child status {child.returncode}")
+        require(len(seen["watchdogs"]) == watchdogs, f"{fail}: watchdogs {seen['watchdogs']}")
+        require(seen["written"] == [b"."] * watchdogs, f"{fail}: the watchdog was not stood down")
+
+    seen = attempt(["sh", "-c", "exit 7"], None)
+    require(seen["result"] == (7, b""), f"status {seen['result']}")
+    require(not seen["killed"], f"a finished child was signalled {seen['killed']}")
+    # The handler that was installed signals nothing once the child is reaped.
+    forward = seen["installed"][0]
+    signalled = []
+    os.killpg = lambda group, number: signalled.append((group, number))
+    try:
+        forward(signal.SIGTERM, None)
+    finally:
+        os.killpg = killpg
+    require(not signalled, f"a reaped identity was signalled {signalled}")
+
+
 def exact_compiler_argv(scratch):
     """The producer runs the caller's argv and each hit checks with the caller's own vet list."""
     fixture = Fixture(scratch, "argv")
@@ -662,7 +750,7 @@ def main():
         scratch = Path(temporary).resolve()
         for case in (reuse_and_isolation, unsupported_recipes, forged_sessions, tampering, loaded_data,
                      independent_owners, failures, standalone, owner_status, cleanup_failure, child_lifetime,
-                     exact_compiler_argv, missing_product, toolchain_binding, gitlink_binding,
+                     acquisition_failures, exact_compiler_argv, missing_product, toolchain_binding, gitlink_binding,
                      routed_commands, release_dispatch, relocated_root):
             case(scratch)
             print(f"ok   {case.__name__}", flush=True)

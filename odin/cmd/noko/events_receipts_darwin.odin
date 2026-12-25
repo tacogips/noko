@@ -102,7 +102,7 @@ Ees_Append :: enum u8 {
 	Ok,
 	Full, // nothing was written: the log would pass its limit
 	Failed, // the record is not in the log, which ends where it did
-	Torn, // an incomplete record could not be removed
+	Torn, // a write stopped part way and could not be cut; the tail may still parse
 	Cut_Unconfirmed, // an incomplete record was cut but the cut was not synced
 	Uncertain, // the whole record is in the log but was not synced
 }
@@ -307,13 +307,14 @@ Ees_Done :: enum u8 {
 	Log_Failed,
 	Memory, // an allocation was refused before this rule did anything
 	Full, // this rule would pass the log limit: it started nothing
-	Torn, // the log holds an incomplete record that could not be removed
+	Torn, // part of a record could not be removed; the log may or may not still read
 	Torn_After_Run, // the same, and a workflow ran in this process
 	Cut_Unconfirmed, // an incomplete record was removed, not confirmed durable
 	Cut_Unconfirmed_After_Run, // the same, and a workflow ran in this process
 	Uncertain, // a whole receipt was written but not synced: it started no agent
 	Unrecorded, // a workflow ran in this process and its receipt is not in the log
 	Uncorrected, // a failed agent run stays recorded as dispatched
+	Too_Large, // the receipt of this event could not be read back: nothing was done
 	Busy, // no free slot: this rule has no receipt and started nothing
 	Stopped, // a stop arrived first: this rule has no receipt and started nothing
 }
@@ -330,9 +331,10 @@ ees_done_reason :: proc "contextless" (done: Ees_Done) -> (text, code: string) {
 	case .Full:
 		return "receipt log full; see noko events --skill", "receipt_log_full"
 	case .Torn:
-		return "receipt log damaged: an incomplete record could not be removed", "receipt_log_damaged"
+		return "receipt log may be damaged: an incomplete record could not be removed; check its last line before anything is sent again",
+			"receipt_log_damaged"
 	case .Torn_After_Run:
-		return "a workflow ran and the receipt log is damaged: an incomplete record could not be removed; sending the event again after repair may run it again",
+		return "a workflow ran and the receipt log may be damaged: an incomplete record could not be removed; sending the event again, even at once, may run it again",
 			"effect_unrecorded_log_damaged"
 	case .Cut_Unconfirmed:
 		return "an incomplete receipt was removed but the removal is not confirmed durable",
@@ -348,6 +350,8 @@ ees_done_reason :: proc "contextless" (done: Ees_Done) -> (text, code: string) {
 	case .Uncorrected:
 		return "a failed agent run could not be corrected and stays recorded as dispatched",
 			"correction_unrecorded"
+	case .Too_Large:
+		return evs.ADMIT_MESSAGES[.Too_Large], "payload_too_large"
 	}
 	return "receipt log unavailable", "receipt_log_unavailable"
 }
@@ -467,6 +471,30 @@ ees_launch :: proc(
 	return .Ok
 }
 
+// The values a receipt line adds around its payload: the record, agent_access,
+// the envelope with its event_id, occurred_at and source_id, event_id, the
+// outcome with its kind and its session or reason, receipt_id and rule_id.
+@(private = "file")
+EES_ROW_NODES :: 12
+
+@(private = "file")
+ees_count_nodes :: proc(d: ^evs.Doc, at: int) -> int {
+	count := 1
+	// The reader bounds the depth of a document, and so of this walk.
+	for child := d.nodes[at].first; child != 0; child = d.nodes[child].sibling {
+		count += ees_count_nodes(d, child)
+	}
+	return count
+}
+
+// Whether a receipt holding this payload stays within the reader's node limit.
+// The byte limit of the log does not say that: a line past the node limit is
+// written and then refuses the whole log.
+@(private = "file")
+ees_payload_readable :: proc(d: ^evs.Doc, payload: int) -> bool {
+	return ees_count_nodes(d, payload) <= evs.MAX_NODES - EES_ROW_NODES
+}
+
 Ees_Item :: struct {
 	receipt:   evs.Receipt,
 	duplicate: bool,
@@ -517,6 +545,7 @@ ees_process :: proc(
 	   reserve(&log.keys, len(log.keys) + matching) != nil {
 		return items, suppressed, .Memory
 	}
+	readable := false
 	for rule in rules {
 		if rule.source != envelope.source_id {
 			continue
@@ -526,6 +555,15 @@ ees_process :: proc(
 		if plan.step == .Duplicate {
 			append(&items, Ees_Item{log.receipts[plan.existing], true})
 			continue
+		}
+		// A recorded event answers above whatever its size. Every rule carries
+		// the same payload, so it is measured once, before the first record or
+		// effect. A read only server writes nothing and measures nothing.
+		if !readable && (plan.append || plan.step == .Dispatch) {
+			if !ees_payload_readable(events, envelope.payload) {
+				return items, suppressed, .Too_Large
+			}
+			readable = true
 		}
 		id := evs.receipt_id(key.source, key.event, key.rule)
 		receipt := evs.Receipt {

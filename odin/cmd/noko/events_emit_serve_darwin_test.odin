@@ -442,3 +442,165 @@ incomplete_appends_are_cut_or_reported :: proc(t: ^testing.T) {
 	testing.expect_value(t, ees_box_emit(&box, "e1").done, Ees_Done.Log_Failed)
 	testing.expect_value(t, box.faults.executed, 0)
 }
+
+// A cut that fails does not always leave a log that is refused. What remains
+// decides whether the event is known, and the report warns in both cases.
+@(test)
+failed_cuts_can_leave_a_readable_log :: proc(t: ^testing.T) {
+	box: Ees_Box
+	if !ees_box_open(t, &box) {
+		return
+	}
+	defer ees_box_close(&box)
+	testing.expect_value(t, ees_box_emit(&box, "e1").done, Ees_Done.Ok)
+	first := strings.clone(ees_box_log(&box), context.temp_allocator)
+	testing.expect(t, strings.has_suffix(first, "\n"))
+	bare := first[:len(first) - 1]
+
+	// The record of e2 is as long as that of e1, so the append is the missing
+	// separator, len(bare) bytes of record and a line feed.
+	for whole in ([]bool{false, true}) {
+		ees_box_write(t, &box, 0, bare)
+		short := 1 + len(bare) if whole else 1
+		box.faults = {dispatch = true, fail_append = 1, short = short, error = .ENOSPC, truncate = true}
+		damaged := ees_box_emit(&box, "e2")
+		testing.expect_value(t, damaged.done, Ees_Done.Torn_After_Run)
+		testing.expect(t, box.faults.short_writes == 1 && box.faults.write_errors == 1 && box.faults.cuts == 1)
+		testing.expect_value(t, box.faults.executed, 1)
+		reason, code := ees_done_reason(damaged.done)
+		testing.expect(t, strings.contains(reason, "may be damaged"), reason)
+		testing.expect(t, strings.contains(reason, "even at once, may run it again"), reason)
+		testing.expect_value(t, code, "effect_unrecorded_log_damaged")
+		testing.expect_value(t, ees_box_size(&box), len(bare) + short)
+
+		// Reopened: the earlier event is known either way.
+		box.faults = {dispatch = true}
+		old := ees_box_emit(&box, "e1")
+		testing.expect(t, old.done == .Ok && old.duplicate[0])
+		testing.expect_value(t, box.faults.executed, 0)
+		again := ees_box_emit(&box, "e2")
+		testing.expect_value(t, again.done, Ees_Done.Ok)
+		testing.expect_value(t, again.duplicate[0], whole)
+		testing.expect_value(t, box.faults.executed, 0 if whole else 1)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The reader's node limit
+// ---------------------------------------------------------------------------
+
+// An array of count zeros between prefix and suffix, from context.temp_allocator.
+@(private = "file")
+ees_zeros :: proc(count: int, prefix := "", suffix := "") -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, prefix)
+	strings.write_byte(&b, '[')
+	for i in 0 ..< count {
+		if i > 0 {
+			strings.write_byte(&b, ',')
+		}
+		strings.write_byte(&b, '0')
+	}
+	strings.write_byte(&b, ']')
+	strings.write_string(&b, suffix)
+	return strings.to_string(b)
+}
+
+// One emit of this event file, as ees_emit makes it.
+@(private = "file")
+ees_box_emit_body :: proc(box: ^Ees_Box, event, body: string) -> (done: Ees_Done, duplicate: bool) {
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {
+		return .Memory, false
+	}
+	defer virtual.arena_destroy(&arena)
+	guard: Ees_Guard
+	allocator := ees_guard_init(&guard, virtual.arena_allocator(&arena))
+	events, parsed := evs.parse(transmute([]u8)body, allocator)
+	if !parsed {
+		return .Memory, false
+	}
+	envelope := evs.envelope_for_emit(&events, "hook", event, 1)
+	rendered := make([dynamic]u8, allocator)
+	evs.render_envelope(&events, envelope, &rendered)
+	items: [dynamic]Ees_Item
+	items, _, done = ees_process(&box.run, box.rules[:1], &events, envelope, string(rendered[:]), &guard)
+	return done, len(items) == 1 && items[0].duplicate
+}
+
+// A receipt is read back under the limit its payload was read under, so the
+// values a receipt adds are counted before anything is done. The largest array
+// of zeros that fits has 65536 - 12 values of wrapping and itself around it.
+@(test)
+payloads_past_the_reader_limit_are_refused_before_any_effect :: proc(t: ^testing.T) {
+	box: Ees_Box
+	if !ees_box_open(t, &box) {
+		return
+	}
+	defer ees_box_close(&box)
+	LARGEST :: 65523
+	largest := ees_zeros(LARGEST)
+	over := ees_zeros(LARGEST + 1)
+
+	done, duplicate := ees_box_emit_body(&box, "big", largest)
+	testing.expect(t, done == .Ok && !duplicate)
+	testing.expect_value(t, box.faults.executed, 1)
+	// The log reads again.
+	done, duplicate = ees_box_emit_body(&box, "big", largest)
+	testing.expect(t, done == .Ok && duplicate)
+
+	// An agent run writes the dispatch and then its correction.
+	box.faults = {dispatch = true, launch = true}
+	done, duplicate = ees_box_emit_body(&box, "agent", largest)
+	testing.expect(t, done == .Ok && !duplicate)
+	testing.expect_value(t, box.faults.spawned, 1)
+	done, duplicate = ees_box_emit_body(&box, "agent", largest)
+	testing.expect(t, done == .Ok && duplicate)
+	testing.expect_value(t, box.faults.spawned, 1)
+
+	prior := strings.clone(ees_box_log(&box), context.temp_allocator)
+	// A run here, an agent launch and a skipped receipt.
+	for kind in 0 ..< 3 {
+		box.faults = {dispatch = true, launch = kind == 1}
+		box.run.opts.read_only = kind == 2
+		done, _ = ees_box_emit_body(&box, "over", over)
+		testing.expectf(t, done == .Too_Large, "case %d: %v", kind, done)
+		testing.expect(t, box.faults.executed == 0 && box.faults.spawned == 0 && box.faults.appends == 0)
+		testing.expectf(t, ees_box_log(&box) == prior, "case %d: the log changed", kind)
+	}
+	box.run.opts.read_only = false
+	box.faults = {dispatch = true}
+
+	// A recorded event answers whatever comes with it now.
+	done, duplicate = ees_box_emit_body(&box, "big", over)
+	testing.expect(t, done == .Ok && duplicate)
+	// A read only server writes nothing, so it has nothing to refuse.
+	box.run.mode, box.run.opts.read_only = .Serve, true
+	done, duplicate = ees_box_emit_body(&box, "over", over)
+	testing.expect(t, done == .Ok && !duplicate)
+	testing.expect(t, ees_box_log(&box) == prior)
+	box.run.mode, box.run.opts.read_only = .Emit, false
+
+	// Only the payload is kept, so only it counts.
+	wrapped := ees_zeros(LARGEST, `{"source_id":"hook","event_id":"wrapped","occurred_at":1,"payload":{},"ignored":`, "}")
+	done, duplicate = ees_box_emit_body(&box, "unused", wrapped)
+	testing.expect(t, done == .Ok && !duplicate)
+	testing.expect_value(t, box.faults.executed, 1)
+	done, duplicate = ees_box_emit_body(&box, "unused", wrapped)
+	testing.expect(t, done == .Ok && duplicate)
+
+	// The server says which request cannot be recorded.
+	box.config.sources = make([dynamic]Ees_Source, context.temp_allocator)
+	box.config.rules = make([dynamic]Ees_Rule, context.temp_allocator)
+	append(&box.config.sources, Ees_Source{id = "hook"})
+	append(&box.config.rules, box.rules[0])
+	server := new(Ees_Server, context.temp_allocator)
+	server.run = box.run
+	server.run.mode = .Serve
+	recorded := strings.clone(ees_box_log(&box), context.temp_allocator)
+	body := ees_zeros(LARGEST + 1, `{"source_id":"hook","event_id":"http","payload":`, "}")
+	reply := ees_intake(server, transmute([]u8)body, context.temp_allocator)
+	testing.expect_value(t, reply.status, 413)
+	testing.expect_value(t, reply.body, `{"error":"payload_too_large"}`)
+	testing.expect(t, ees_box_log(&box) == recorded)
+}

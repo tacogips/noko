@@ -234,7 +234,7 @@ noko-release archive --catalog FILE --unit NAME --version V --bin-dir DIR --out-
 noko-release formula --catalog FILE --formula NAME --version V --dist DIR --out-dir DIR [--pinned]
 ```
 
-Each flag is given once, in any order, as two words. No prompt, no environment variable, no network. The target of `archive` is the machine the tool was compiled for, because I3 has to run the program. Exit 0 success, 1 refusal or failure, 2 usage. One tab separated line on standard output:
+Each flag is given once, in any order, as two words. No prompt, no network. The only environment variable read is `TMPDIR`, by `archive`, for its workspace. The target of `archive` is the machine the tool was compiled for, because I3 has to run the program. Exit 0 success, 1 refusal or failure, 2 usage. One tab separated line on standard output:
 
 ```text
 catalog	units=1	binaries=1	companions=1	formulas=1
@@ -242,9 +242,13 @@ archive	noko-0.1.0-darwin-arm64.tar.gz	<sha256>	<bytes>	written|unchanged
 formula	noko.rb	<sha256>	<bytes>	written|unchanged
 ```
 
-Errors go to standard error as `noko-release: error: <name>: <subject>`, where the name is `error_name` or one of `usage`, `read`, `write`, `exists`, `version_run`, and the subject is a flag, file or program name.
+Errors go to standard error as `noko-release: error: <name>: <subject>`, where the name is `error_name` or one of `usage`, `read`, `write`, `exists`, `version_run`, `changed`, `cleanup`, `workspace`, and the subject is a flag, file, directory or program name.
 
-**Version run.** Create a private file `.probe.<pid>` in the output directory (`Create`, `Excl`, 0600) and remove its name after the run. Start `<bin-dir>/<binary> <version_command>` with that file as standard output, no standard input or error, and the environment `LC_ALL=C` only. A nil environment would inherit the caller's. Wait 10 seconds; on timeout kill, then wait again to reap. Require a normal exit 0 and at most 256 bytes equal to `version_output`.
+**Workspace.** The stage lives in the directory named by `TMPDIR`, never in the input or output directory. It must exist, not be a link as its last name, belong to the user running the tool, give group and others no permission (POSIX mode; ACLs are not examined) and differ by device and inode from `--bin-dir` and `--out-dir`. Otherwise the command fails with `workspace` before anything is written. This is the trust boundary: only this user's processes can change names there, and they are trusted not to replace the new stage before the tool records its identity. `release:cli` passes a fresh private run directory.
+
+**Version run.** After the capture, create `.stage.<pid>` in the workspace (mode 0700, never an existing one), record its no-follow identity, open it and require that the opened directory and the name still have that identity (`changed` otherwise, and nothing is written or removed). Hold the workspace and stage directories by descriptor, write every captured binary and companion into the stage with mode 0700 and remember the identity of each file as soon as it is created. The input directory is not read again, and the same bytes are archived. Each binary is started as `./<binary> <version_command>` with the held stage as working directory, standard output in the new file `.probe` inside the stage, standard input and error on `/dev/null`, and the environment `LC_ALL=C` only. Wait 10 seconds; on timeout kill, then wait again to reap. Require a normal exit 0 and at most 256 bytes equal to `version_output`. Before each start and after each wait the stage name must still be the held directory and every member the created file with the captured content, else the command fails with `changed`.
+
+**Stage removal** happens before anything is published and on every outcome. Only files and the empty directory that this command created, confirmed by identity after capturing each under another name, are removed. Anything else, such as a replacement or an unexpected child, is left in place and reported as `noko-release: warning: stage retained: <path>` or `stage moved or changed, location unknown: <path>`. A removal that leaves something fails the command with `cleanup`, unless an earlier failure is already being reported. The output directory receives only the two publications.
 
 **Publishing** (`publish(dir, name, data, replace) -> (Outcome, Fault)`): write `.<name>.<pid>.tmp` with `Create` and `Excl`, loop over short writes, `sync`, `close`, and check each result.
 
@@ -342,6 +346,7 @@ ruby brew.rb PREFIX ASSETS install|upgrade|link|unlink|uninstall|test|list NAME
 | `archive_repeat` | second run `unchanged`, same inode; changed program: `exists`, exit 1, old bytes kept |
 | `archive_crash` | checksum file removed: a repeat restores it; other files unchanged |
 | `version_run` | `dev`, `hang`, `fail` and `chatty` give `version_run`, exit 1 and an output directory without any file; `hang` leaves no process |
+| `signal_authority` | scripted process groups: only "no such group" passes after completion, no terminating signal follows a reap, and a timeout kills and reaps the still owned leader within bounds |
 | `archive_tampered` | one changed byte: `checksum_mismatch`, no formula file |
 | `formula_files` | names `noko.rb` and `noko@0.1.0.rb`; `ruby -c` accepts; the pinned file is not replaceable, the stable one is |
 | `libraries` | `/usr/bin/otool -L` on both real programs lists only the two system prefixes |

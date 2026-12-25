@@ -312,7 +312,6 @@ new_entry :: proc(name, version, digest, registry, source_kind, reference: strin
 	return Entry{name, version, digest, registry, source_kind, reference, revision, branch, names, raw}
 }
 
-@(private)
 Workflow :: struct {
 	id, path: string,
 	bytes:    []u8,

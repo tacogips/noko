@@ -36,7 +36,8 @@ directory. `noko events --help` prints the ledger actions and `occurrence`, `nok
 The options of the others are printed by `noko events occurrence --help`, `noko events emit --help`,
 `noko events serve --help`, `noko events list --help` and `noko events schedules --help`.
 `emit` and `serve` record what each rule did in receipts.jsonl in the events root, and an event that
-is recorded there never runs again. The log holds 64 MiB. A rule whose records would not fit starts
+is recorded there never runs again. A payload with so many values that its record could not be read
+back is refused before anything runs, with the size limit message. The log holds 64 MiB. A rule whose records would not fit starts
 nothing and reports `receipt log full`; events that are already recorded still answer. To make room,
 stop every `serve` and `emit`, make sure no sender will deliver an old event again, and rename
 receipts.jsonl to an archive name in the same directory. Keep the archive: it is the record of what
@@ -44,7 +45,11 @@ ran, and an event found only there runs again if it is delivered again. Nothing 
 automatically.
 
 A record that could not be written whole is cut off. If the cut fails, the log is reported as
-damaged and is refused until the incomplete last line is removed by hand from a copy kept beside it.
+possibly damaged. It is not always refused: what remains may still read, and an event with no whole
+record there runs again as soon as it is delivered again. Stop every `serve` and `emit` and hold
+back senders. Copy receipts.jsonl beside itself and keep the copy. Then check the last line of the
+log: keep every complete record, including a last one that only lacks its line feed, and remove
+nothing but an incomplete last line.
 If the cut works but cannot be synced, the report says the removal is not confirmed durable.
 A report that a workflow ran without a receipt, in any of these cases, means that sending the event
 again may run it again. A scheduler never offers such an occurrence a second time by itself.

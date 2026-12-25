@@ -331,40 +331,70 @@ def events(state):
 
 
 def supervise(argv, cwd=None, env=None, capture=False):
-    """Run a compiler child that cannot outlive this process, even after SIGKILL."""
-    reader, writer = os.pipe()
-    pipe = subprocess.PIPE if capture else None
-    child = subprocess.Popen(
-        argv, cwd=cwd, env=env, process_group=0, stdout=pipe,
-        stderr=subprocess.STDOUT if capture else None,
-    )
-    watchdog = os.fork()
-    if watchdog == 0:
-        try:
-            os.close(writer)
-            os.setpgid(0, 0)
-            null = os.open(os.devnull, os.O_RDWR)
-            for descriptor in (0, 1, 2):
-                os.dup2(null, descriptor)
-            if child.stdout:
-                child.stdout.close()
-            if not os.read(reader, 1):
-                os.killpg(child.pid, signal.SIGKILL)
-        finally:
-            os._exit(0)
-    os.close(reader)
+    """Run a compiler child that cannot outlive this process, even after SIGKILL.
+
+    Every acquisition is covered: whatever fails, the pipe is closed, the child
+    group and the watchdog are reaped, the handlers are restored and the first
+    failure is the one raised.
+    """
+    reader = writer = child = watchdog = output = None
+    previous = {}
 
     def forward(number, _frame):
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, number)
+        # A reaped identity may already name another process group.
+        if child.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, number)
 
-    previous = {n: signal.signal(n, forward) for n in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     try:
+        reader, writer = os.pipe()
+        pipe = subprocess.PIPE if capture else None
+        child = subprocess.Popen(
+            argv, cwd=cwd, env=env, process_group=0, stdout=pipe,
+            stderr=subprocess.STDOUT if capture else None,
+        )
+        watchdog = os.fork()
+        if watchdog == 0:
+            try:
+                os.close(writer)
+                os.setpgid(0, 0)
+                null = os.open(os.devnull, os.O_RDWR)
+                for descriptor in (0, 1, 2):
+                    os.dup2(null, descriptor)
+                if child.stdout:
+                    child.stdout.close()
+                if not os.read(reader, 1):
+                    os.killpg(child.pid, signal.SIGKILL)
+            finally:
+                os._exit(0)
+        os.close(reader)
+        reader = None
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            previous[number] = signal.signal(number, forward)
         output = child.communicate()[0]
-        os.write(writer, b".")
     finally:
-        os.close(writer)
-        os.waitpid(watchdog, 0)
+        if child is not None:
+            if child.returncode is None:
+                with contextlib.suppress(OSError):
+                    os.killpg(child.pid, signal.SIGKILL)
+                with contextlib.suppress(OSError):
+                    child.wait()
+            if child.stdout:
+                with contextlib.suppress(OSError):
+                    child.stdout.close()
+        if reader is not None:
+            with contextlib.suppress(OSError):
+                os.close(reader)
+        if writer is not None:
+            # The child is reaped, so the watchdog must not signal its identity.
+            if watchdog and child.returncode is not None:
+                with contextlib.suppress(OSError):
+                    os.write(writer, b".")
+            with contextlib.suppress(OSError):
+                os.close(writer)
+        if watchdog:
+            with contextlib.suppress(OSError):
+                os.waitpid(watchdog, 0)
         for number, handler in previous.items():
             signal.signal(number, handler)
     return child.returncode, output or b""

@@ -235,6 +235,185 @@ contested_publication :: proc(t: ^testing.T, what: Interference) {
 	}
 }
 
+// What goes wrong while an install takes back its own sidecar and tree, in that
+// order, after the index rename was refused.
+@(private = "file")
+Capture_Case :: enum u8 {
+	Swapped_Tree, // replaced between the lookup and the capture
+	Swapped_Sidecar,
+	Disposal_Fails, // both objects are captured and cannot be removed
+	Holder_Not_Empty, // the object goes, its holder cannot
+	Object_Lost, // the captured object is moved away again
+}
+
+@(private = "file")
+LATER :: "a later occupant"
+
+@(private = "file")
+Capture_Rival :: struct {
+	what:      Capture_Case,
+	home_root: string,
+	before:    int,
+	after:     int,
+	owned:     [2]Object_Id, // the install's sidecar and tree as they were captured
+	planted:   Object_Id, // what replaced one of them
+	later:     Object_Id, // what took the public name after the capture
+}
+
+@(private = "file")
+holder_of :: proc(home_root: string) -> string {
+	names, _ := entry_names(home_root)
+	for name in names {
+		if strings.has_prefix(name, ".discard.") {return join(home_root, name)}
+	}
+	return ""
+}
+
+// Put a fresh object holding text at path: a folder for the tree, else a file.
+@(private = "file")
+plant :: proc(path, text: string, folder: bool) -> (Object_Id, bool) {
+	file := path
+	if folder {
+		if !private_dir(path) {return {}, false}
+		file = join(path, "sentinel")
+	}
+	if !create_file(file, transmute([]u8)text, 0o600) {return {}, false}
+	return identity_of(path)
+}
+
+@(private = "file")
+capture_at :: proc(data: rawptr, point: Install_Point) {
+	r := (^Capture_Rival)(data)
+	paths := [2]string{join(r.home_root, "verified-releases/demo.json"), join(r.home_root, "installed/demo")}
+	#partial switch point {
+	case .Before_Capture:
+		at := r.before
+		r.before += 1
+		if at > 1 {return}
+		r.owned[at], _ = identity_of(paths[at])
+		swapped := r.what == .Swapped_Sidecar && at == 0 || r.what == .Swapped_Tree && at == 1
+		if !swapped {return}
+		if posix.rename(cstr(paths[at]), cstr(join(r.home_root, "saved"))) != 0 {return}
+		r.planted, _ = plant(paths[at], SENTINEL, at == 1)
+	case .After_Capture:
+		at := r.after
+		r.after += 1
+		switch r.what {
+		case .Swapped_Sidecar:
+			if at == 0 {r.later, _ = plant(paths[0], LATER, false)}
+		case .Swapped_Tree:
+			if at == 1 {r.later, _ = plant(paths[1], LATER, true)}
+		case .Holder_Not_Empty:
+			if at == 0 {_ = create_file(join(holder_of(r.home_root), "kept"), transmute([]u8)string(SENTINEL), 0o600)}
+		case .Object_Lost:
+			if at == 0 {_ = posix.rename(cstr(join(holder_of(r.home_root), "object")), cstr(join(r.home_root, "moved-away")))}
+		case .Disposal_Fails:
+		}
+	}
+}
+
+// The paths that the diagnostic lines starting with prefix name, in order.
+@(private = "file")
+reported :: proc(diagnostic, prefix: string) -> []string {
+	found := make([dynamic]string)
+	rest := diagnostic
+	for line in strings.split_lines_iterator(&rest) {
+		if strings.has_prefix(line, prefix) {append(&found, line[len(prefix):])}
+	}
+	return found[:]
+}
+
+@(private = "file")
+holds :: proc(path, text: string) -> bool {
+	data, _, status := read_file(path, 1 << 20)
+	return status == .Ok && string(data) == text
+}
+
+@(private = "file")
+captured_cleanup :: proc(t: ^testing.T, what: Capture_Case) {
+	w := make_world(t)
+	defer remove_world(w)
+	installed_again(t, w, "peer", "other", "user")
+	home_root, rooted := store_root(w.env.home)
+	testing.expect(t, rooted)
+	files, readable := read_tree(join(w.root, "source"))
+	testing.expect(t, readable)
+	manifest, valid := px.parse_manifest(MANIFEST)
+	testing.expect(t, valid)
+	defer px.destroy_manifest(&manifest)
+	release := px.Release {
+		registry_id    = "local",
+		plugin_id      = "demo",
+		version        = "1.0.0",
+		target         = "aarch64-apple-darwin",
+		archive_sha256 = strings.repeat("a", 64),
+		catalog_serial = 3,
+	}
+	for &c in release.signature_sha256 {c = 'b'}
+	rival := Capture_Rival{what = what, home_root = home_root}
+	faults := Faults {
+		index_rename = true,
+		disposal     = what == .Disposal_Fails,
+		at           = capture_at,
+		data         = &rival,
+	}
+	env := w.env
+	env.fault = &faults
+	session := Session{env = env}
+	session.out = strings.builder_make()
+	session.diag = strings.builder_make()
+	code := install(&session, home_root, home_root, files, &manifest, "https://catalog.example.test/demo.zip", &release)
+	testing.expect_value(t, code, EXIT_FAILURE)
+	diagnostic := strings.to_string(session.diag)
+	testing.expect_value(t, rival.before, 2)
+	testing.expect_value(t, rival.after, 2)
+
+	tree := join(home_root, "installed/demo")
+	sidecar := join(home_root, "verified-releases/demo.json")
+	retained := reported(diagnostic, "plugin store recovery required; retained at: ")
+	switch what {
+	case .Swapped_Tree, .Swapped_Sidecar:
+		folder := what == .Swapped_Tree
+		public := tree if folder else sidecar
+		testing.expect_value(t, len(retained), 1)
+		if len(retained) != 1 {return}
+		held, found := identity_of(retained[0])
+		testing.expect(t, found && held == rival.planted, diagnostic)
+		testing.expect(t, holds(join(retained[0], "sentinel") if folder else retained[0], SENTINEL), diagnostic)
+		// The later occupant of the public name is left alone.
+		now, present := identity_of(public)
+		testing.expect(t, present && now == rival.later, diagnostic)
+		testing.expect(t, holds(join(public, "sentinel") if folder else public, LATER))
+		// The object that was swapped away and the other object of the install.
+		saved, kept := identity_of(join(home_root, "saved"))
+		testing.expect(t, kept && saved == rival.owned[1 if folder else 0])
+		testing.expect(t, !exists(sidecar if folder else tree))
+	case .Disposal_Fails:
+		testing.expect_value(t, len(retained), 2)
+		if len(retained) != 2 {return}
+		for path, i in retained {
+			held, found := identity_of(path)
+			testing.expect(t, found && held == rival.owned[i], diagnostic)
+		}
+		testing.expect(t, holds(join(retained[1], "run.sh"), "#!/bin/sh\nexit 7\n"))
+		testing.expect(t, !exists(tree) && !exists(sidecar))
+	case .Holder_Not_Empty:
+		empty := reported(diagnostic, "plugin store recovery required; empty holder left at: ")
+		testing.expect(t, len(retained) == 0 && len(empty) == 1, diagnostic)
+		if len(empty) != 1 {return}
+		testing.expect(t, holds(join(empty[0], "kept"), SENTINEL) && !exists(join(empty[0], "object")))
+		testing.expect(t, !exists(tree) && !exists(sidecar))
+	case .Object_Lost:
+		unknown := reported(diagnostic, "plugin store recovery required; location unconfirmed, check: ")
+		testing.expect(t, len(retained) == 0 && len(unknown) == 1, diagnostic)
+		if len(unknown) != 1 {return}
+		testing.expect(t, is_directory(unknown[0]) && !exists(join(unknown[0], "object")))
+		moved, kept := identity_of(join(home_root, "moved-away"))
+		testing.expect(t, kept && moved == rival.owned[0])
+		testing.expect(t, !strings.contains(diagnostic, sidecar), diagnostic)
+	}
+}
+
 // One verified release install through the publication step, with the index
 // rename or only its directory sync failing.
 @(test)
@@ -242,6 +421,9 @@ publication_faults_keep_what_the_index_names :: proc(t: ^testing.T) {
 	context.allocator = context.temp_allocator
 	for what in Interference {
 		contested_publication(t, what)
+	}
+	for what in Capture_Case {
+		captured_cleanup(t, what)
 	}
 	for visible in ([]bool{true, false}) {
 		w := make_world(t)

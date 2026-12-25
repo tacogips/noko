@@ -4,9 +4,11 @@ package pkgcli
 
 import "base:runtime"
 import "core:mem"
+import vmem "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import view "../pkgview"
 
 @(test)
 unavailable_verbs_are_claimed_and_refused :: proc(t: ^testing.T) {
@@ -176,4 +178,254 @@ the_boundary_owns_its_result :: proc(t: ^testing.T) {
 	starved := run({"list", "--bogus"}, "/", "", failing)
 	testing.expect_value(t, starved.code, 1)
 	testing.expect_value(t, starved.out, "")
+	snapshot_cases(t)
+}
+
+// A definition replaced after it was framed, under the same id.
+@(private = "file")
+REPLACEMENT :: `{"id":"example","nodes":[{"id":"later"}]}` + "\n"
+
+@(private = "file")
+replace_definition :: proc(root: i32) {
+	posix.unlinkat(posix.FD(root), "workflow.json", {})
+	create_file(root, "workflow.json", REPLACEMENT)
+}
+
+@(private = "file")
+Nth_Refusal :: struct {
+	backing:          mem.Allocator,
+	calls, refuse_at: int,
+}
+
+@(private = "file")
+refuse_nth :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Nth_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.calls += 1
+		if s.calls == s.refuse_at {return nil, .Out_Of_Memory}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// A package folder of `package init` below a fresh private folder.
+@(private = "file")
+initialized_package :: proc(t: ^testing.T) -> (folder, path: string, ok: bool) {
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base, resolved := real_path(temporary)
+	if !testing.expect(t, resolved, "cannot resolve the temporary folder") {return}
+	pattern := join(base, "pkgcli-snapshot-test.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if !testing.expect(t, posix.mkdtemp(raw_data(buffer)) != nil, "cannot create the fixture") {return}
+	folder = string(buffer[:len(pattern)])
+	path = join(folder, "pkg")
+	o := run({"init", path}, folder, "")
+	return folder, path, testing.expect_value(t, o.code, 0)
+}
+
+@(private = "file")
+remove_package :: proc(folder: string) {
+	root, found := open_dir(folder)
+	if found == .Found {
+		clear_stage(root)
+		close_fd(root)
+	}
+	posix.rmdir(cstr(folder))
+}
+
+// The bytes a caller is handed are the bytes the digest was computed over, and
+// an unframed selection or a short snapshot is refused whole.
+@(private = "file")
+snapshot_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	folder, path, made := initialized_package(t)
+	if !made {return}
+	defer remove_package(folder)
+
+	whole, refused := snapshot(path, folder)
+	testing.expect_value(t, refused, "")
+	testing.expect_value(t, len(whole.workflows), 1)
+	if len(whole.workflows) != 1 {return}
+	testing.expect_value(t, string(whole.workflows[0].bytes), STAGED_WORKFLOW)
+	testing.expect(t, whole.workflows[0].id == "example" && whole.workflows[0].path == "")
+	testing.expect(t, whole.version == "0.1.0" && len(whole.dependencies) == 0)
+
+	// Every refused copy refuses the whole result.
+	for k in 1 ..< 64 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = k}
+		s, problem := snapshot(path, folder, mem.Allocator{refuse_nth, &state})
+		if state.calls < k {
+			testing.expect_value(t, problem, "")
+			testing.expect_value(t, s.digest, whole.digest)
+			break
+		}
+		testing.expect(t, problem != "", "a partial snapshot")
+		testing.expect(t, s.name == "" && s.digest == "" && s.workflows == nil && s.dependencies == nil)
+	}
+
+	root, found := open_dir(path)
+	if !testing.expect(t, found == .Found) {return}
+	defer close_fd(root)
+	p, problem := inspect(root, nil, replace_definition)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, p.digest, whole.digest)
+	testing.expect_value(t, len(p.definitions), 1)
+	if len(p.definitions) == 1 {testing.expect_value(t, string(p.definitions[0].bytes), STAGED_WORKFLOW)}
+	// The replacement is on disk, and the next validation sees it as a mismatch.
+	_, later := snapshot(path, folder)
+	testing.expect_value(t, later, "package digest mismatch")
+
+	// A selection the framing skips has no covered bytes.
+	hidden := join(path, ".git")
+	testing.expect(t, posix.mkdir(cstr(hidden), transmute(posix.mode_t)u16(0o700)) == .OK)
+	inside, opened := open_dir(hidden)
+	if !testing.expect(t, opened == .Found) {return}
+	_, wrote := create_file(inside, "workflow.json", STAGED_WORKFLOW)
+	testing.expect(t, wrote)
+	close_fd(inside)
+	integrity := object({"algorithm", "digest", "format"}, {str("sha256"), str(whole.digest), str("noko-pkg-sha256-v1")})
+	manifest := object({"integrity", "name", "version", "workflowDirectory"}, {integrity, str(whole.name), str("0.1.0"), str(".git")})
+	posix.unlinkat(posix.FD(root), "noko-package.json", {})
+	_, wrote = create_file(root, "noko-package.json", encode_json(manifest, true))
+	testing.expect(t, wrote)
+	_, unframed := snapshot(path, folder)
+	testing.expect_value(t, unframed, "missing workflow definition: .git/workflow.json")
+	refused_scratch_cases(t)
+}
+
+// Digests computed outside this package from the documented framing of the
+// manifest below and the two definitions.
+@(private = "file")
+ROOT_DEFINITION :: `{"id":"root","nodes":[]}` + "\n"
+@(private = "file")
+NESTED_DEFINITION :: `{"id":"nested","nodes":[]}` + "\n"
+@(private = "file")
+LISTED_DIGEST :: "sha256:d249e4ea23128ebda6ad51e6e48e008fbfd9f44a7ec6bbd0c6819214071a1de8"
+@(private = "file")
+UNLISTED_DIGEST :: "sha256:040108ba6e11568d7c46498c8d1ca233bfddf4bd51d70a992485bcebe2fce6c8"
+@(private = "file")
+LISTED_MANIFEST :: `{"name":"fixture","version":"1.0.0","dependencies":["dep"],"workflowDirectory":"flows","workflows":["nested"],` +
+	`"integrity":{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":"` + LISTED_DIGEST + `"}}`
+@(private = "file")
+UNLISTED_MANIFEST :: `{"name":"fixture","version":"1.0.0","dependencies":["dep"],"workflowDirectory":"flows",` +
+	`"integrity":{"algorithm":"sha256","format":"noko-pkg-sha256-v1","digest":"` + UNLISTED_DIGEST + `"}}`
+
+// Refuses once the growth of exactly size bytes asked for by procedure, after
+// skip such requests; paired also demands the size of the request before it.
+@(private = "file")
+Site_Refusal :: struct {
+	backing:                      mem.Allocator,
+	procedure:                    string,
+	size, paired, skip, previous: int,
+	hits:                         int,
+}
+
+@(private = "file")
+refuse_site :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Site_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && loc.procedure == s.procedure {
+			previous := s.previous
+			s.previous = size
+			if s.hits == 0 && size == s.size && (s.paired == 0 || previous == s.paired) {
+				if s.skip > 0 {
+					s.skip -= 1
+				} else {
+					s.hits += 1
+					return nil, .Out_Of_Memory
+				}
+			}
+		}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+listed_package :: proc(t: ^testing.T, folder, name, manifest: string) -> (path: string, ok: bool) {
+	path = join(folder, name)
+	flows := join(path, "flows")
+	nested := join(flows, "nested")
+	for directory in ([]string{path, flows, nested}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	files := [3][3]string {
+		{path, "noko-package.json", manifest},
+		{flows, "workflow.json", ROOT_DEFINITION},
+		{nested, "workflow.json", NESTED_DEFINITION},
+	}
+	for file in files {
+		dir, found := open_dir(file[0])
+		if !testing.expect(t, found == .Found) {return}
+		_, wrote := create_file(dir, file[1], file[2])
+		close_fd(dir)
+		if !testing.expect(t, wrote) {return}
+	}
+	return path, true
+}
+
+// A refusal inside the working memory refuses the whole snapshot, although the
+// caller's allocator is healthy and every later request succeeds. Without it a
+// lost selection falls back to the root definition of the same digest.
+@(private = "file")
+refused_scratch_cases :: proc(t: ^testing.T) {
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base, resolved := real_path(temporary)
+	if !testing.expect(t, resolved) {return}
+	pattern := join(base, "pkgcli-scratch-test.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if !testing.expect(t, posix.mkdtemp(raw_data(buffer)) != nil) {return}
+	folder := string(buffer[:len(pattern)])
+	defer remove_package(folder)
+	listed, listed_ok := listed_package(t, folder, "listed", LISTED_MANIFEST)
+	unlisted, unlisted_ok := listed_package(t, folder, "unlisted", UNLISTED_MANIFEST)
+	if !listed_ok || !unlisted_ok {return}
+
+	scratch: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&scratch) == nil) {return}
+	defer vmem.arena_destroy(&scratch)
+
+	// The clean controls.
+	clean, problem := snapshot_within(listed, folder, vmem.arena_allocator(&scratch), context.allocator)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, clean.digest, LISTED_DIGEST)
+	testing.expect(t, len(clean.dependencies) == 1 && clean.dependencies[0] == "dep")
+	if testing.expect_value(t, len(clean.workflows), 1) {
+		testing.expect_value(t, clean.workflows[0].id, "nested")
+		testing.expect_value(t, clean.workflows[0].path, "flows/nested")
+		testing.expect_value(t, string(clean.workflows[0].bytes), NESTED_DEFINITION)
+	}
+	fallback, fallback_problem := snapshot_within(unlisted, folder, vmem.arena_allocator(&scratch), context.allocator)
+	testing.expect_value(t, fallback_problem, "")
+	testing.expect(t, len(fallback.workflows) == 1 && fallback.workflows[0].id == "root" && fallback.workflows[0].path == "flows")
+
+	Case :: struct {
+		name, path, procedure: string,
+		size, paired, skip:    int,
+	}
+	TEXT :: 8 * size_of(string)
+	cases := []Case {
+		{"first selection", listed, "add", TEXT, 0, 0},
+		{"second inspection", listed, "add", TEXT, 0, 1},
+		{"base join", listed, "add", len("flows/nested"), 0, 0},
+		{"dependency", listed, "dependency_list", 8 * size_of(view.Dependency), 0, 0},
+		{"fallback", unlisted, "selection_paths", TEXT, 0, 0},
+		{"paired object items", listed, "parse_value", 8 * size_of(Value), TEXT, 0},
+	}
+	for c in cases {
+		vmem.arena_free_all(&scratch)
+		state := Site_Refusal{backing = vmem.arena_allocator(&scratch), procedure = c.procedure, size = c.size, paired = c.paired, skip = c.skip}
+		s, refused := snapshot_within(c.path, folder, mem.Allocator{refuse_site, &state}, context.allocator)
+		testing.expectf(t, state.hits == 1, "%s: the site was not reached", c.name)
+		testing.expectf(t, refused == SNAPSHOT_MEMORY, "%s: %q", c.name, refused)
+		testing.expectf(t, s.name == "" && s.digest == "" && s.workflows == nil && s.dependencies == nil, "%s: partial snapshot", c.name)
+	}
 }

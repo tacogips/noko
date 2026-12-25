@@ -32,6 +32,8 @@ TOO_LARGE :: "workflow import accepts at most 4 MiB in one batch"
 @(private = "file")
 UNKNOWN_COMMIT :: "commit outcome unknown; run noko workflow list before retrying"
 @(private = "file")
+NOT_PRINTED :: "the import was committed but its reply could not be built; run noko workflow list"
+@(private = "file")
 NOT_JSON :: "only JSON workflow definitions are supported"
 
 // One definition file to load. name is the path that diagnostics report.
@@ -46,7 +48,9 @@ current_directory :: proc(a: mem.Allocator) -> (string, bool) {
 	if posix.getcwd(raw_data(buffer[:]), len(buffer)) == nil {
 		return "", false
 	}
-	return strings.clone_from_cstring(cstring(raw_data(buffer[:])), a), true
+	// A refused copy would leave "", which turns a relative path into one at the root.
+	directory, err := strings.clone_from_cstring(cstring(raw_data(buffer[:])), a)
+	return directory, err == nil
 }
 
 @(private = "file")
@@ -115,7 +119,10 @@ entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
 		if name == "." || name == ".." {
 			continue
 		}
-		append(&found, strings.clone(name, a))
+		kept, clone_error := strings.clone(name, a)
+		if _, err := append(&found, kept); clone_error != nil || err != nil {
+			return nil, false
+		}
 	}
 	slice.sort(found[:])
 	return found[:], true
@@ -126,7 +133,9 @@ add_source :: proc(sources: ^[dynamic]Source, name, file: string) -> (diagnostic
 	if len(sources) >= catalog.default_limits().max_items {
 		return TOO_MANY
 	}
-	append(sources, Source{name, file})
+	if _, err := append(sources, Source{name, file}); err != nil {
+		return "cannot collect the import sources"
+	}
 	return ""
 }
 
@@ -354,10 +363,21 @@ workflow_import_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 		return workflow_cli_say("catalog did not close cleanly")
 	}
 	items := make([]workflowcli.Imported, len(entries), a)
-	for record, i in records {
-		items[i] = {id = entries[i].id, digest = workflow_cli_digest_text(record.revision, a), revision = record.sequence}
+	if len(items) != len(entries) {
+		return workflow_cli_say(NOT_PRINTED)
 	}
-	return 0 if pdfcli.write_all(.Out, workflowcli.format_imported(items, request.output, a)) else 1
+	for record, i in records {
+		digest := workflow_cli_digest_text(record.revision, a)
+		if digest == "" {
+			return workflow_cli_say(NOT_PRINTED)
+		}
+		items[i] = {id = entries[i].id, digest = digest, revision = record.sequence}
+	}
+	reply, built := workflowcli.format_imported(items, request.output, a)
+	if !built {
+		return workflow_cli_say(NOT_PRINTED)
+	}
+	return 0 if pdfcli.write_all(.Out, reply) else 1
 }
 
 // Open the directory at an absolute path for writing an export. Missing
@@ -430,7 +450,10 @@ place_export :: proc(root: catalog.Verified_Root, destination, text: string, bun
 	}
 	nonce: [8]u8
 	crypto.rand_bytes(nonce[:])
-	stage := fmt.caprintf("%s%02x%02x%02x%02x%02x%02x%02x%02x", STAGE_PREFIX, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7], allocator = a)
+	// A fixed buffer: an allocated name could be cut short. The last byte stays zero.
+	stage_bytes: [len(STAGE_PREFIX) + 17]u8
+	fmt.bprintf(stage_bytes[:len(stage_bytes) - 1], "%s%02x%02x%02x%02x%02x%02x%02x%02x", STAGE_PREFIX, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7])
+	stage := cstring(raw_data(stage_bytes[:]))
 	published := false
 	if write_new_file(parent, stage, transmute([]u8)text) {
 		kept := true
@@ -481,33 +504,56 @@ workflow_export_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 		return workflow_cli_say("catalog did not close cleanly")
 	}
 
-	source := string(found.bytes)
-	output: string
+	cwd := ""
+	if request.has_file || request.has_dir {
+		have_cwd: bool
+		if cwd, have_cwd = current_directory(a); !have_cwd {
+			return workflow_cli_say("invalid export destination")
+		}
+	}
+	output, diagnostic := workflow_export_reply(root, cwd, string(found.bytes), request, a)
+	if diagnostic != "" {
+		return workflow_cli_say(diagnostic)
+	}
+	return 0 if pdfcli.write_all(.Out, output) else 1
+}
+
+// Everything an export does after its catalog read. The whole reply is built
+// before anything is placed, so a refusal leaves no stage and no changed
+// destination, and it returns nothing to print.
+@(private)
+workflow_export_reply :: proc(
+	root: catalog.Verified_Root,
+	cwd, source: string,
+	request: workflowcli.Request,
+	a: mem.Allocator,
+) -> (output, diagnostic: string) {
 	if !request.has_file && !request.has_dir {
 		result, ok := workflowcli.format_exported(request.id, source, request.output, request.compact, a, a)
 		if !ok {
-			return workflow_cli_say("unsupported definition source")
+			return "", "unsupported definition source"
 		}
-		output = result
-	} else {
-		text, ok := workflowcli.render_definition(source, request.compact, a, a)
-		if !ok {
-			return workflow_cli_say("unsupported definition source")
-		}
-		argument := request.dir if request.has_dir else request.file
-		cwd, have_cwd := current_directory(a)
-		destination, valid := definition_cli_path(cwd, argument, a)
-		if !have_cwd || !valid {
-			return workflow_cli_say("invalid export destination")
-		}
-		if diagnostic := place_export(root, destination, text, request.has_dir, a); diagnostic != "" {
-			return workflow_cli_say(diagnostic)
-		}
-		printed := argument
-		if argument[0] != '/' {
-			printed = join(a, cwd, "/", argument)
-		}
-		output = workflowcli.format_exported_path(request.id, printed, request.has_dir, request.output, a)
+		return result, ""
 	}
-	return 0 if pdfcli.write_all(.Out, output) else 1
+	text, ok := workflowcli.render_definition(source, request.compact, a, a)
+	if !ok {
+		return "", "unsupported definition source"
+	}
+	argument := request.dir if request.has_dir else request.file
+	destination, valid := definition_cli_path(cwd, argument, a)
+	if !valid {
+		return "", "invalid export destination"
+	}
+	printed := argument
+	if argument[0] != '/' {
+		printed = join(a, cwd, "/", argument)
+	}
+	reply, built := workflowcli.format_exported_path(request.id, printed, request.has_dir, request.output, a)
+	if printed == "" || !built {
+		return "", "cannot build the export reply; nothing was written"
+	}
+	if refused := place_export(root, destination, text, request.has_dir, a); refused != "" {
+		return "", refused
+	}
+	return reply, ""
 }

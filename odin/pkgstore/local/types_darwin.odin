@@ -37,13 +37,42 @@ Validated :: struct {
 	name, version, digest: string,
 }
 
+// One validated package directory with the very definition bytes its digest was
+// computed over. Everything belongs to the allocator current at the call.
+Package_Snapshot :: struct {
+	using validated: Validated,
+	dependencies:    []string, // sorted
+	workflows:       []Workflow, // sorted by id
+}
+
+Verified_Package :: struct {
+	name, version: string,
+	workflows:     []Workflow, // sorted by id
+}
+
+// The installations of one scope that passed verification, the lockfile they
+// passed under and the definition bytes that verification read.
+Scope_Evidence :: struct {
+	lock_name:  string, // "" without a lockfile
+	lock_bytes: []u8,
+	packages:   []Verified_Package, // one per lock entry, sorted by name
+}
+
 // The existing validated package service and the GitHub download. A non-empty
 // string is a refusal. Results are allocated with the allocator current at the
 // call.
 Services :: struct {
 	ctx:          rawptr,
 	validate:     proc(ctx: rawptr, path: string) -> (Validated, string),
+	// Validation that also hands out what it validated. When set, admission
+	// uses its result alone and never reads the manifest or a definition again.
+	// A host without it reads them after validate.
+	snapshot:     proc(ctx: rawptr, path: string) -> (Package_Snapshot, string),
 	verify_scope: proc(ctx: rawptr, scope: string) -> string,
+	// verify_scope that also hands out what it verified. When set, sync records
+	// exactly this and reads no installation itself. A host without it verifies
+	// and then reads the trees.
+	verified:     proc(ctx: rawptr, scope: string) -> (Scope_Evidence, string),
 	// Writes one repository snapshot to the new file path. revision "" follows
 	// the branch of source. "" means the file is complete. nil means GitHub
 	// sources are unavailable. source borrows for the call.

@@ -129,11 +129,21 @@ reached :: proc(fault: ^Faults, point: Install_Point) {
 	if fault != nil && fault.at != nil {fault.at(fault.data, point)}
 }
 
-// Take back one object this install made, or say where it was left.
+// Take back one object this install made, or say where it was left. A location
+// is only claimed where the outcome establishes it.
 @(private)
 discard :: proc(s: ^Session, store_path, path: string, owned: Object_Id) {
-	if !discard_owned(store_path, path, owned) {
-		say(s, "plugin store recovery required; left in place: ", path)
+	result := discard_owned(store_path, path, owned, s.env.fault)
+	switch result.outcome {
+	case .Removed, .Absent:
+	case .Foreign:
+		say(s, "plugin store recovery required; another object holds: ", result.location)
+	case .Retained:
+		say(s, "plugin store recovery required; retained at: ", result.location)
+	case .Empty_Holder:
+		say(s, "plugin store recovery required; empty holder left at: ", result.location)
+	case .Unconfirmed:
+		say(s, "plugin store recovery required; location unconfirmed, check: ", result.location)
 	}
 }
 

@@ -29,16 +29,18 @@ WORKERS = 3
 ACTIONS = """list show register import export update delete activate deactivate checkout create consolidate
 self-improve catalog versions version restore definition inspect usage validate manifest package run
 review-run status cancel resume continue reconcile rerun run-child resume-child cancel-child model manager
-git-finalize serve""".split()
+git-finalize convert serve""".split()
 
 GRAPHQL = """execute document schema session inspect-session workflow-session session-health session-progress
 manager-session send-manager-message replay-communication retry-communication retry-communication-delivery"""
 
 WORDS = {word: actions.split() for word, actions in {
     "ai": "run quota",
+    "apple": "permissions status request calendar sources list events reminders notes accounts folders get search mail mailboxes messages create update delete replace move create-folder delete-folder set-read set-flagged notifications post alarms toggle",
     "auth": "invite users revoke-user revoke-key",
     "board": "create move locate unlocate status comment promote list show view link",
     "cache": "configure put get keys protect reconcile maintain delete prune",
+    "calendar": "calendars events event free-busy graphql raw-api create update delete",
     "call-step": "",
     "config": "path show init validate set",
     "connector": "list create install inspect activate resolve invoke revoke remove upgrade",
@@ -48,6 +50,7 @@ WORDS = {word: actions.split() for word, actions in {
     "environment": "status reload session",
     "events": "init receive replay deliver ack reconcile occurrence schedules validate emit serve list replies",
     "gc": "",
+    "gdocs": "document spreadsheet values developer-metadata about changes shared-drives files permissions comments replies revisions sheet folders get get-by-data-filter batch-get batch-get-by-data-filter search start-token list download export create batch-update copy-to append update clear batch-clear batch-clear-by-data-filter batch-update-by-data-filter upload copy rename move trash untrash delete",
     "gmail": "message messages collect resume digest profile labels thread threads attachment",
     "google": "auth login accounts status refresh logout revoke",
     "gql": GRAPHQL,
@@ -60,6 +63,7 @@ WORDS = {word: actions.split() for word, actions in {
     "mesh": "init peer serve nodes telemetry delegate-policy",
     "model": "list show refresh default",
     "node": "list search run install",
+    "notion": "auth login accounts logout searchPages searchDataSources page pageMarkdown pageProperty block blockChildren findChildPage fileUpload downloadBlockFile downloadBlockImage database dataSource queryDataSource comments comment createPage updatePage archivePage restorePage appendBlocks updateBlock deleteBlock updateMarkdown createFileUpload createAttachmentUpload ensurePagePath uploadLocalFile publishPage",
     "package": "init validate list status pack search registry publish install ci update remove checkout sync run temp-run",
     "pdf": "info pages text outline validate attachments images extract-attachments extract-images",
     "plugin": "list enable disable log install link unlink uninstall update trust search download action exec config config-dir",
@@ -340,6 +344,12 @@ def controls(work):
     check(not word_problems(texts), "the unchanged guides hold every word")
     lost = dict(texts, session=re.sub(r"(?<![a-z0-9-])lineage(?![a-z0-9-])", "x", texts["session"]))
     check(word_problems(lost) == ["session lineage"], "lost_action is noticed", word_problems(lost))
+    # A connector write and the conversion action cannot drop out of their guides.
+    for word, action in (("notion", "publishPage"), ("gdocs", "untrash"), ("apple", "set-flagged"),
+                         ("calendar", "free-busy"), ("workflow", "convert")):
+        lost = dict(texts)
+        lost[word] = re.sub(rf"(?<![a-z0-9-]){action}(?![a-z0-9-])", "x", texts[word])
+        check(word_problems(lost) == [f"{word} {action}"], f"lost {word} {action} is noticed", word_problems(lost))
 
 
 def main():

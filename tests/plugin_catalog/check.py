@@ -2,6 +2,7 @@
 (docs/migration/noko-plugin-catalog.md, section 9).
 
 usage: check.py rules
+       check.py inventory <package> <log of its complete odin test run>
        check.py run <consumer> <driver> <signer> <noko> <dir>
        check.py case <consumer> <driver> <signer> <noko> <dir> <name>...
 
@@ -22,6 +23,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 import traceback
@@ -700,6 +702,74 @@ def run_cases(run, cases):
         return {name: error for name, error in pool.map(one, cases) if error is not None}
 
 
+# The complete native suites by name, kept apart from the sources. A test that
+# is added, dropped or renamed is changed here on purpose.
+SUITES = {
+    "pluginexec": """
+        launch_refuses_each_failed_fact acquisition_refuses_rollback_and_hooks manifest_is_strict
+        denials_cover_flagged_subcommands arguments_stop_at_the_terminator tiers_and_protected_directories
+        release_needs_the_enrolled_signature official_names_are_reserved
+        step_ids_match_by_action_package_and_workflow_id the_timeout_is_the_shorter_one
+        a_step_refuses_scopes_backends_and_long_arguments the_target_digest_changes_with_every_field
+    """,
+    "pluginexec/local": """
+        archive_addresses_follow_the_catalog zip_bounds_are_checked
+        install_lists_launches_and_refuses_duplicates drifted_executable_is_refused_before_launch
+        project_catalog_and_unconfigured_download_refuse publication_faults_keep_what_the_index_names
+        incomplete_lookup_neither_fetches_nor_launches
+        resolve_reads_two_stores_and_creates_nothing resolve_refuses_every_drift
+        resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails
+    """,
+    "nodecatalog": """
+        test_builtins_are_the_executable_kinds test_query_is_literal_contiguous_bytes
+        test_rows_are_ordered_distinct_and_merged test_id_bounds test_row_bound
+        test_package_guard_and_first_package_wins test_package_bound_and_invalid_package_id
+        test_store_and_record_decisions test_refusal_is_sticky_and_drops_rows
+        test_every_allocation_failure_rolls_back
+    """,
+}
+TEST_DECLARATION = re.compile(r"^@\(test\)\s*\n(?:@\([^)\n]*\)\s*\n)*(\w+)\s*::\s*proc", re.M)
+
+
+def declared_tests(directory):
+    """Names of the tests of one package directory, subpackages excluded."""
+    return [name for path in sorted(directory.glob("*_test.odin"))
+            for name in TEST_DECLARATION.findall(path.read_text())]
+
+
+def check_inventory(package, directory, log):
+    names = SUITES[package].split()
+    equal(sorted(declared_tests(directory)), sorted(names), f"tests declared by {package}")
+    finished = re.search(r"Finished (\d+) tests? in .*?All tests were successful", log, flags=re.S)
+    require(finished, f"{package}: the run did not finish successfully")
+    equal(int(finished.group(1)), len(names), f"tests run by {package}")
+
+
+def inventory_controls():
+    """A wrong suite is refused: one missing, one renamed, a failed or short run."""
+    names = SUITES["nodecatalog"].split()
+    good = f"Finished {len(names)} tests in 1ms. All tests were successful."
+    with tempfile.TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+
+        def refused(declared, log, what):
+            (directory / "catalog_test.odin").write_text(
+                "".join(f"@(test)\n{name} :: proc(t: ^testing.T) {{}}\n" for name in declared))
+            try:
+                check_inventory("nodecatalog", directory, log)
+            except AssertionError:
+                return
+            raise AssertionError(f"inventory accepted {what}")
+
+        (directory / "catalog_test.odin").write_text(
+            "".join(f"@(test)\n{name} :: proc(t: ^testing.T) {{}}\n" for name in names))
+        check_inventory("nodecatalog", directory, good)
+        refused(names[1:], good, "a missing test")
+        refused(names[1:] + ["test_another"], good, "a substituted name")
+        refused(names, f"Finished {len(names)} tests in 1ms. 1 test failed.", "a failed run")
+        refused(names, f"Finished {len(names) - 1} tests in 1ms. All tests were successful.", "a short run")
+
+
 def rules():
     def sources(directory):
         return sorted((ROOT / directory).rglob("*.odin"))
@@ -714,6 +784,7 @@ def rules():
         require(not re.search(r"\btransport\s*=(?!=)", path.read_text()), f"{path.name} fills the test transport")
     performs = {p.name: len(re.findall(r"\bhttp\.perform", p.read_text())) for p in sources("odin/pluginexec/local")}
     equal({k: v for k, v in performs.items() if v}, {"catalog_darwin.odin": 1}, "plain client calls")
+    inventory_controls()
     print("source rules hold", flush=True)
 
 
@@ -721,6 +792,11 @@ def main():
     mode, *args = sys.argv[1:]
     if mode == "rules":
         rules()
+        return
+    if mode == "inventory":
+        package, log = args
+        check_inventory(package, ROOT / "odin" / package, Path(log).read_text())
+        print(f"{package}: every named test ran")
         return
     consumer, driver, signer, noko, directory, *names = args
     run = Run(consumer, driver, signer, noko, directory)

@@ -12,6 +12,7 @@ import vmem "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import view "../../pkgview"
 
 @(private)
 LIMIT :: 100_000
@@ -776,6 +777,214 @@ sync_fault_cases :: proc(t: ^testing.T) {
 	fixture_destroy(f)
 	selection_cases(t)
 	input_cases(t)
+	admission_snapshot_cases(t)
+	scope_evidence_cases(t)
+}
+
+@(private = "file")
+Interfering :: enum u8 {
+	Trees_Edited, // every installed definition is replaced after verification
+	Lock_Edited,
+	Row_Dropped,
+}
+
+@(private = "file")
+Verifier :: struct {
+	paths: Paths,
+	what:  Interfering,
+}
+
+// Verification with the definition bytes it read, then another writer.
+@(private = "file")
+verify_then_interfere :: proc(ctx: rawptr, scope: string) -> (Scope_Evidence, string) {
+	v := (^Verifier)(ctx)
+	lock, problem := read_lockfile(v.paths.lock_root)
+	if problem != "" {return {}, problem}
+	packages, unread := installed_packages(v.paths, lock)
+	if unread != "" {return {}, unread}
+	edited := true
+	switch v.what {
+	case .Trees_Edited:
+		for p in packages {
+			dir, found := open_dir(join(v.paths.store_root, view.installed_key(p.name)))
+			if found != .Found {return {}, "fixture edit failed"}
+			later := strings.concatenate({`{"id":"`, p.name, `","nodes":["later"]}`})
+			edited &&= write_atomic(dir, DEFINITION_NAME, transmute([]u8)later, 0o644)
+			close_fd(dir)
+		}
+	case .Lock_Edited:
+		dir, found := open_dir(v.paths.lock_root)
+		if found != .Found {return {}, "fixture edit failed"}
+		edited = write_atomic(dir, lock.name, transmute([]u8)strings.concatenate({string(lock.bytes), "\n"}), 0o644)
+		close_fd(dir)
+	case .Row_Dropped:
+		packages = packages[:len(packages) - 1]
+	}
+	if !edited {return {}, "fixture edit failed"}
+	return {lock.name, lock.bytes, packages}, ""
+}
+
+@(private = "file")
+sync_with :: proc(f: ^Fixture, verifier: ^Verifier) -> (code: int, err: string) {
+	outer := context.allocator
+	arena: vmem.Arena
+	if vmem.arena_init_growing(&arena) != nil {return 99, ""}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	services := SERVICES
+	services.ctx = verifier
+	services.verified = verify_then_interfere
+	w := Work{env = f.env, services = services}
+	status, _, problem := execute(&w, {verb = .Sync, scope = SCOPE_PROJECT})
+	return status, strings.clone(problem, outer)
+}
+
+// Sync records what verification read, whole and under the same lockfile.
+@(private = "file")
+scope_evidence_cases :: proc(t: ^testing.T) {
+	for what in Interfering {
+		f := installed(t)
+		defer fixture_destroy(f)
+		context.allocator = vmem.arena_allocator(&f.arena)
+		context.temp_allocator = context.allocator
+		paths, _ := scope_paths(f.env, SCOPE_PROJECT)
+		recorded := workflows(f)
+		// A stale state row makes this sync write.
+		execute_on(t, f, "UPDATE package_sync_state SET generation=7, lock_digest='0000000000000000000000000000000000000000000000000000000000000000'")
+		execute_on(t, f, "DELETE FROM package_workflows WHERE package_name='lib'")
+		before := rows(f)
+		verifier := Verifier{paths, what}
+		code, err := sync_with(f, &verifier)
+		switch what {
+		case .Trees_Edited:
+			testing.expectf(t, code == 0, "sync: %s", err)
+			testing.expect_value(t, generation(f), i64(8))
+			testing.expect_value(t, workflows(f), recorded)
+			db, opened := open_database(f.env.db_path)
+			testing.expect(t, opened)
+			stored, ok := query(db, "SELECT definition_json FROM package_workflows WHERE package_name='lib'")
+			testing.expect(t, ok && len(stored) == 1)
+			if ok && len(stored) == 1 {
+				definition, _ := text_cell(stored[0], 0)
+				testing.expect_value(t, definition, `{"id":"lib"}`)
+			}
+			close_database(db)
+			// The installed run is the verified one.
+			w := Work{env = f.env, services = SERVICES}
+			w.strict.backing = context.allocator
+			chosen, _, refused := installed_definition(&w, paths, "lib")
+			testing.expect_value(t, refused, "")
+			testing.expect_value(t, string(chosen), `{"id":"lib"}`)
+			work_destroy(&w)
+		case .Lock_Edited:
+			testing.expect(t, code != 0 && strings.contains(err, "package lockfile changed during verification"), err)
+			testing.expect_value(t, rows(f), before)
+		case .Row_Dropped:
+			testing.expect(t, code != 0 && strings.contains(err, "incomplete package verification"), err)
+			testing.expect_value(t, rows(f), before)
+		}
+	}
+}
+
+// The package service hands out what it validated, and another writer replaces
+// every definition right after, under the same ids, names and versions.
+@(private = "file")
+snapshot_then_edit :: proc(ctx: rawptr, path: string) -> (Package_Snapshot, string) {
+	validated, problem := fake_validate(ctx, path)
+	if problem != "" {return {}, problem}
+	info, unread := read_tree(path)
+	if unread != "" {return {}, unread}
+	for workflow in info.workflows {
+		directory := path if workflow.path == "" else join(path, workflow.path)
+		dir, found := open_dir(directory)
+		if found != .Found {return {}, "fixture edit failed"}
+		later := strings.concatenate({`{"id":"`, workflow.id, `","nodes":["later"]}`})
+		written := write_atomic(dir, DEFINITION_NAME, transmute([]u8)later, 0o644)
+		close_fd(dir)
+		if !written {return {}, "fixture edit failed"}
+	}
+	return {validated = validated, dependencies = info.dependencies, workflows = info.workflows}, ""
+}
+
+@(private = "file")
+empty_snapshot :: proc(ctx: rawptr, path: string) -> (Package_Snapshot, string) {
+	return {validated = {"solo", "1.0.0", "sha256:0"}}, ""
+}
+
+@(private = "file")
+admission_snapshot_cases :: proc(t: ^testing.T) {
+	f := fixture(t)
+	defer fixture_destroy(f)
+	source := join(f.root, "solo")
+	_ = package_at(t, f.root, "solo", "solo", "1.0.0", "")
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	outer := context.allocator
+	defer {
+		context.allocator = outer
+		vmem.arena_destroy(&arena)
+	}
+	services := SERVICES
+	services.snapshot = snapshot_then_edit
+	w := Work{env = f.env, services = services}
+	w.strict = {backing = vmem.arena_allocator(&arena)}
+	context.allocator = strict_allocator(&w.strict)
+	context.temp_allocator = context.allocator
+	defer work_destroy(&w)
+
+	// Temporary and directory runs use the admitted bytes, not the later ones.
+	bytes, problem := ephemeral_definition(&w, source)
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, string(bytes), `{"id":"solo"}`)
+	later, result := read_path(join(source, DEFINITION_NAME))
+	testing.expect(t, result == .Found && string(later) == `{"id":"solo","nodes":["later"]}`)
+
+	// A snapshot without its definitions admits nothing.
+	w.services.snapshot = empty_snapshot
+	nothing, refused := ephemeral_definition(&w, source)
+	testing.expect(t, nothing == nil)
+	testing.expect_value(t, refused, UNREADABLE_VALIDATION)
+
+	// A refused snapshot ends both verbs: a directory with a valid manifest is
+	// neither validated nor read a second way, and nothing is started or stored.
+	paths, scope_problem := scope_paths(w.env, SCOPE_PROJECT)
+	testing.expect_value(t, scope_problem, "")
+	calls: Snapshot_Calls
+	w.services = {ctx = &calls, snapshot = refusing_snapshot, validate = counted_validate}
+	seeded, _ := read_path(w.env.db_path)
+	for verb, i in ([]type_of(Options{}.verb){.Run, .Temp_Run}) {
+		code, failed := execute_run(&w, {verb = verb, target = source}, paths)
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, failed, SNAPSHOT_REFUSAL)
+		testing.expect_value(t, calls.snapshots, i + 1)
+		testing.expect_value(t, calls.validations, 0)
+		database, _ := read_path(w.env.db_path)
+		testing.expect(t, string(database) == string(seeded), "the database changed")
+		// A started run creates its store before anything else.
+		_, run_store := path_kind(join(w.env.cwd, RUN_STORE_DIRECTORY))
+		testing.expect_value(t, run_store, type_of(run_store).Absent)
+	}
+}
+
+@(private = "file")
+SNAPSHOT_REFUSAL :: "out of memory"
+
+@(private = "file")
+Snapshot_Calls :: struct {
+	snapshots, validations: int,
+}
+
+@(private = "file")
+refusing_snapshot :: proc(ctx: rawptr, path: string) -> (Package_Snapshot, string) {
+	(^Snapshot_Calls)(ctx).snapshots += 1
+	return {}, SNAPSHOT_REFUSAL
+}
+
+@(private = "file")
+counted_validate :: proc(ctx: rawptr, path: string) -> (Validated, string) {
+	(^Snapshot_Calls)(ctx).validations += 1
+	return fake_validate(ctx, path)
 }
 
 @(private = "file")

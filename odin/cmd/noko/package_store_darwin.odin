@@ -160,6 +160,10 @@ Package_Store_Host :: struct {
 	connected: bool,
 	// Tests replace the package service call; nil runs pkgcli.
 	command:   proc(args: []string, cwd, home: string, allocator: runtime.Allocator) -> pkgcli.Outcome,
+	// Tests replace the snapshot; nil runs pkgcli.
+	snapshot:  proc(path, cwd: string, allocator: runtime.Allocator) -> (pkgcli.Snapshot, string),
+	// Tests replace the scope verification; nil runs pkgcli.
+	scope:     proc(scope, cwd, home: string, allocator: runtime.Allocator) -> (pkgcli.Verified_Scope, string),
 }
 
 // One package service call of this host.
@@ -173,6 +177,51 @@ package_validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Vali
 	defer pkgcli.outcome_destroy(&result)
 	if result.code != 0 {return v, pkglocal.service_reason(result.err)}
 	return pkglocal.validated_result(result.out)
+}
+
+@(private = "file")
+package_workflows :: proc(taken: []pkgcli.Snapshot_Workflow) -> ([]pkglocal.Workflow, bool) {
+	workflows, failed := make([]pkglocal.Workflow, len(taken))
+	if failed != nil {return nil, false}
+	for w, i in taken {workflows[i] = {w.id, w.path, w.bytes}}
+	return workflows, true
+}
+
+// The verified installations of one scope with their definition bytes.
+package_verified_service :: proc(ctx: rawptr, scope: string) -> (v: pkglocal.Scope_Evidence, err: string) {
+	host := (^Package_Store_Host)(ctx)
+	taken: pkgcli.Verified_Scope
+	if host.scope != nil {
+		taken, err = host.scope(scope, host.cwd, host.home, context.allocator)
+	} else {
+		taken, err = pkgcli.verified_scope(scope, host.cwd, host.home)
+	}
+	if err != "" {return v, err}
+	packages, failed := make([]pkglocal.Verified_Package, len(taken.packages))
+	if failed != nil {return v, "out of memory"}
+	for p, i in taken.packages {
+		workflows, ok := package_workflows(p.workflows)
+		if !ok {return v, "out of memory"}
+		packages[i] = {p.name, p.version, workflows}
+	}
+	return {taken.lock_name, taken.lock_bytes, packages}, ""
+}
+
+// The validated facts and definition bytes of one directory, from one sample.
+package_snapshot_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Package_Snapshot, err: string) {
+	host := (^Package_Store_Host)(ctx)
+	taken: pkgcli.Snapshot
+	if host.snapshot != nil {
+		taken, err = host.snapshot(path, host.cwd, context.allocator)
+	} else {
+		taken, err = pkgcli.snapshot(path, host.cwd)
+	}
+	if err != "" {return v, err}
+	workflows, ok := package_workflows(taken.workflows)
+	if !ok {return v, "out of memory"}
+	v.validated = {taken.name, taken.version, taken.digest}
+	v.dependencies, v.workflows = taken.dependencies, workflows
+	return v, ""
 }
 
 // The installed join of one scope: lockfile, receipts, digests and dependencies.
@@ -240,6 +289,8 @@ package_store_main :: proc(args: []string) -> int {
 	services := pkglocal.Services {
 		ctx          = &host,
 		validate     = package_validate_service,
+		snapshot     = package_snapshot_service,
+		verified     = package_verified_service,
 		verify_scope = package_verify_service,
 		github       = package_github_service,
 	}

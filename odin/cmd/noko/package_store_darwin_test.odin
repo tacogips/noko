@@ -4,11 +4,14 @@ package main
 import "base:runtime"
 import "core:mem"
 import vmem "core:mem/virtual"
+import "core:os"
+import "core:sys/posix"
 import "core:slice"
 import "core:strings"
 import "core:testing"
 import pkgcli "../../pkgcli"
 import pkglocal "../../pkgstore/local"
+import pkgview "../../pkgview"
 
 @(private = "file")
 package_store_refuse_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
@@ -126,6 +129,107 @@ package_store_service_cases :: proc(t: ^testing.T) {
 			testing.expect(t, reply.code == 0 || (problem != "" && verified != ""))
 			if state.calls < k {break}
 		}
+	}
+	package_store_snapshot_cases(t)
+	package_store_framed_cases(t)
+}
+
+@(private = "file")
+STARTER :: `{"id":"example","nodes":[]}` + "\n"
+
+@(private = "file", thread_local)
+edited_tree: string // the installed definition the next verification replaces
+
+// The real verification, then another writer in the installed tree.
+@(private = "file")
+package_store_verify_then_edit :: proc(scope, cwd, home: string, allocator: runtime.Allocator) -> (pkgcli.Verified_Scope, string) {
+	verified, err := pkgcli.verified_scope(scope, cwd, home, allocator)
+	if err == "" && os.write_entire_file(edited_tree, `{"id":"example","nodes":[{"id":"later"}]}`) != nil {
+		return {}, "fixture edit failed"
+	}
+	return verified, err
+}
+
+// A package of `package init`, installed and synced through the real services.
+@(private = "file")
+package_store_framed_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	temporary := string(posix.getenv("TMPDIR"))
+	folder, resolved := package_real_path(temporary if temporary != "" else "/tmp")
+	if !testing.expect(t, resolved) {return}
+	pattern := strings.clone_to_cstring(strings.concatenate({folder, "/noko-framed.XXXXXX"}))
+	if !testing.expect(t, posix.mkdtemp(([^]u8)(pattern)) != nil) {return}
+	folder = string(pattern)
+	defer os.remove_all(folder)
+	source := strings.concatenate({folder, "/pkg"})
+	project := strings.concatenate({folder, "/project"})
+	if !testing.expect(t, os.make_directory(project, os.perm_number(0o700)) == nil) {return}
+	started := pkgcli.run({"init", source}, folder, "")
+	if !testing.expect_value(t, started.code, 0) {return}
+
+	host := Package_Store_Host{cwd = project}
+	services := pkglocal.Services {
+		ctx          = &host,
+		validate     = package_validate_service,
+		snapshot     = package_snapshot_service,
+		verify_scope = package_verify_service,
+		verified     = package_verified_service,
+	}
+	environment := pkglocal.Env{project, "", strings.concatenate({folder, "/noko.db"})}
+	// Install ends with the automatic sync.
+	installed := pkglocal.run({verb = .Install, target = source, scope = "project"}, environment, services)
+	if !testing.expectf(t, installed.code == 0 && installed.err == "", "install: %s", installed.err) {return}
+
+	evidence, problem := package_verified_service(&host, "project")
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, evidence.lock_name, "noko-lock.json")
+	if !testing.expect_value(t, len(evidence.packages), 1) || !testing.expect_value(t, len(evidence.packages[0].workflows), 1) {return}
+	testing.expect_value(t, string(evidence.packages[0].workflows[0].bytes), STARTER)
+
+	edited_tree = strings.concatenate({project, "/.noko/packages/", pkgview.installed_key(evidence.packages[0].name), "/workflow.json"})
+	host.scope = package_store_verify_then_edit
+	// The explicit sync keeps the verified bytes: nothing differs from the rows.
+	synced := pkglocal.run({verb = .Sync, scope = "project"}, environment, services)
+	testing.expectf(t, synced.code == 0 && strings.contains(synced.out, "updated=0 unchanged=1"), "%s%s", synced.out, synced.err)
+	host.scope = nil
+	drifted := pkglocal.run({verb = .Sync, scope = "project"}, environment, services)
+	testing.expectf(t, drifted.code != 0 && strings.contains(drifted.err, "digest mismatch"), "%s", drifted.err)
+}
+
+@(private = "file")
+package_store_fake_snapshot :: proc(path, cwd: string, allocator: runtime.Allocator) -> (pkgcli.Snapshot, string) {
+	if path == "refused" {return {}, "denied"}
+	@(static, rodata) DEFINITION := [2]u8{'{', '}'}
+	@(static) workflows := [1]pkgcli.Snapshot_Workflow{{id = "w", path = ""}}
+	workflows[0].bytes = DEFINITION[:]
+	return {name = "n", version = "1", digest = "d", workflows = workflows[:]}, ""
+}
+
+// The snapshot reaches the store whole or not at all.
+@(private = "file")
+package_store_snapshot_cases :: proc(t: ^testing.T) {
+	host := Package_Store_Host{snapshot = package_store_fake_snapshot}
+	refused, denied := package_snapshot_service(&host, "refused")
+	testing.expect(t, denied == "denied" && refused.name == "" && refused.workflows == nil)
+	for k in 1 ..< 8 {
+		state := Nth_Allocator{backing = context.allocator, refuse_at = k}
+		v: pkglocal.Package_Snapshot
+		problem: string
+		{
+			context.allocator = mem.Allocator{package_store_refuse_nth, &state}
+			v, problem = package_snapshot_service(&host, "p")
+		}
+		if problem != "" {
+			testing.expect(t, v.name == "" && v.digest == "" && v.workflows == nil)
+			continue
+		}
+		testing.expect(t, v.validated == pkglocal.Validated{"n", "1", "d"})
+		testing.expect(t, len(v.workflows) == 1 && v.workflows[0].id == "w" && string(v.workflows[0].bytes) == "{}")
+		if state.calls < k {break}
 	}
 }
 

@@ -178,26 +178,54 @@ claim_dir :: proc(path: string) -> (Object_Id, bool) {
 	return identity_of(path)
 }
 
+// What became of an object this operation made and tried to take back.
+@(private)
+Discard_Outcome :: enum u8 {
+	Unconfirmed, // where the object is could not be established
+	Removed,
+	Absent, // the public name was already empty
+	Foreign, // another object holds the public name; it was not moved
+	Retained, // moved into a private holder and kept there
+	Empty_Holder, // removed, but the holder folder remains
+}
+
+// location is where a caller must look: the public path for Foreign and
+// Unconfirmed, the held object for Retained, the folder for Empty_Holder. It is
+// empty for Removed and Absent and lives in context.allocator.
+@(private)
+Discarded :: struct {
+	outcome:  Discard_Outcome,
+	location: string,
+}
+
 // Remove path only while it is the object this operation made. It is first moved
 // into a folder created here below holder_parent, so a later occupant of the
-// public name is never deleted. False leaves objects behind for recovery.
+// public name is never deleted. Whatever is not removed stays for recovery.
 @(private)
-discard_owned :: proc(holder_parent, path: string, owned: Object_Id) -> bool {
+discard_owned :: proc(holder_parent, path: string, owned: Object_Id, fault: ^Faults = nil) -> Discarded {
 	now, found := identity_of(path)
-	if !found {return pxl_errno()^ == ENOENT}
-	if now != owned {return false}
+	if !found {
+		if pxl_errno()^ == ENOENT {return {.Absent, ""}}
+		return {.Unconfirmed, path}
+	}
+	if now != owned {return {.Foreign, path}}
 	template := transmute([]u8)strings.concatenate({holder_parent, "/.discard.XXXXXXXX", "\x00"})
-	if len(template) == 0 || posix.mkdtemp(raw_data(template)) == nil {return false}
+	if len(template) == 0 || posix.mkdtemp(raw_data(template)) == nil {return {.Unconfirmed, path}}
 	holder := string(template[:len(template) - 1])
 	held := join(holder, "object")
+	reached(fault, .Before_Capture)
 	if posix.rename(cstr(path), cstr(held)) != 0 {
 		_ = posix.rmdir(cstr(holder))
-		return false
+		return {.Unconfirmed, path}
 	}
+	reached(fault, .After_Capture)
 	// An object swapped in since the first look stays in the holder.
 	moved, seen := identity_of(held)
-	if !seen || moved != owned || !remove_tree(held) {return false}
-	return posix.rmdir(cstr(holder)) == .OK
+	if !seen {return {.Unconfirmed, holder}}
+	if moved != owned {return {.Retained, held}}
+	if (fault != nil && fault.disposal) || !remove_tree(held) {return {.Retained, held}}
+	if posix.rmdir(cstr(holder)) != .OK {return {.Empty_Holder, holder}}
+	return {.Removed, ""}
 }
 
 // A new private file that must not exist yet. made names it when it was kept.

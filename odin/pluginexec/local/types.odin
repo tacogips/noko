@@ -23,12 +23,15 @@ Env :: struct {
 Install_Point :: enum u8 {
 	Staged, // the stage is written and not yet renamed
 	Before_Index, // tree and sidecar are in place
+	Before_Capture, // an owned object was recognized and is about to be moved for removal
+	After_Capture, // it was moved into its holder and is not yet checked or removed
 }
 
 // Injected failures and observed effects of one test operation.
 Faults :: struct {
 	index_rename, index_sync:     bool, // fail that step of the index publication
 	stage_write, tree_sync:       bool, // fail that step of the tree publication
+	disposal:                     bool, // a captured object cannot be removed
 	refuse_fetch:                 bool, // count a catalog fetch and stop before transport
 	at:                           proc(data: rawptr, point: Install_Point), // run at each point
 	data:                         rawptr,

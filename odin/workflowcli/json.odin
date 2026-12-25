@@ -240,15 +240,25 @@ read_value :: proc(r: ^Reader, depth: int) -> (node: Node, ok: bool) {
 	return node, true
 }
 
-// a should be an arena. The tree borrows text.
+// a should be an arena. The tree borrows text. ok is also false when a refused
+// allocation left the tree, a key set or a string short.
 read_document :: proc(text: string, a: mem.Allocator) -> (node: Node, ok: bool) {
 	if !utf8.valid_string(text) {
 		return {}, false
 	}
-	r := Reader{text = text, a = a}
+	// lifetime: the tree's arrays keep this allocator, so the latch lives in a.
+	latch, err := new(Latch, a)
+	if err != nil {
+		return {}, false
+	}
+	latch.parent = a
+	r := Reader{text = text, a = latch_allocator(latch)}
 	node = read_value(&r, 0) or_return
 	skip_space(&r)
-	return node, r.at == len(r.text)
+	if latch.failed || r.at != len(r.text) {
+		return {}, false
+	}
+	return node, true
 }
 
 write_string :: proc(out: ^strings.Builder, text: string) {

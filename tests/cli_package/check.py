@@ -17,6 +17,7 @@ import importlib.util
 import os
 import shutil
 import stat
+import signal
 import subprocess
 import sys
 import tarfile
@@ -28,6 +29,7 @@ ROOT = HERE.parents[1]
 CATALOG = ROOT / "packaging" / "homebrew" / "units.toml"
 BREW = HERE / "brew.rb"
 TIMEOUT = 1800
+DRAIN = 30
 SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
 LINE = b"noko: error: storage"
 
@@ -67,6 +69,70 @@ def archive_name(version):
     return f"noko-{version}-{target()}.tar.gz"
 
 
+class Operations:
+    """What one run of a process group uses. A control passes scripted ones."""
+
+    spawn = staticmethod(subprocess.Popen)
+    killpg = staticmethod(os.killpg)
+
+
+def group_absent(killpg, pgid):
+    """Signal 0 only: the leader is reaped, so the number may name another group.
+    Only "no such group" proves absence."""
+    try:
+        killpg(pgid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def end_group(process, killpg):
+    """Kills and reaps while the unreaped leader still pins the group number.
+    Returns what failed, or an empty string."""
+    if process.returncode is not None:
+        return ""
+    problems = []
+    try:
+        killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    except OSError as error:
+        problems.append(f"kill: {error!r}")
+    try:
+        process.communicate(timeout=DRAIN)
+    except Exception as error:  # noqa: BLE001
+        problems.append(f"drain: {error!r}")
+        if process.returncode is None:
+            try:
+                process.wait(timeout=DRAIN)
+            except Exception as late:  # noqa: BLE001
+                problems.append(f"reap: {late!r}")
+    return "; ".join(problems)
+
+
+def run_group(argv, env, cwd, operations):
+    """Runs argv as the leader of a new process group and requires that nothing
+    it started is left in that group. No signal is sent after the leader is
+    reaped."""
+    process = operations.spawn(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=TIMEOUT)
+    except BaseException as failure:
+        problem = end_group(process, operations.killpg)
+        if problem:
+            raise Failed(f"{failure!r}; cleanup failed: {problem}") from failure
+        raise
+    finally:
+        process.stdout.close()
+        process.stderr.close()
+    expect(group_absent(operations.killpg, process.pid),
+           "a started program still runs, or its group cannot be observed")
+    return subprocess.CompletedProcess(argv, process.returncode, out, err)
+
+
 class Box:
     """One case: a private home, temporary directory and work area."""
 
@@ -90,9 +156,16 @@ class Box:
     def tool(self, *args):
         return self.run([TOOL, *args])
 
+    def archive_args(self, bin_dir, version, out):
+        return ("archive", "--catalog", CATALOG, "--unit", "noko", "--version", version,
+                "--bin-dir", bin_dir, "--out-dir", out)
+
     def archive(self, bin_dir, version, out):
-        return self.tool("archive", "--catalog", CATALOG, "--unit", "noko", "--version", version,
-                         "--bin-dir", bin_dir, "--out-dir", out)
+        return self.tool(*self.archive_args(bin_dir, version, out))
+
+    def alone(self, *args):
+        """The tool as the leader of its own process group, see run_group."""
+        return run_group([str(part) for part in (TOOL, *args)], self.env, self.root, Operations)
 
     def formula(self, version, dist, out, pinned=False):
         flags = ["--pinned"] if pinned else []
@@ -200,14 +273,79 @@ def version_run(box):
     for variant in ("dev", "hang", "fail", "chatty"):
         bin_dir = box.programs(FIXTURES / variant, f"bin-{variant}")
         out = box.dir(f"dist-{variant}")
-        result = box.archive(bin_dir, "0.1.0", out)
+        result = box.alone(*box.archive_args(bin_dir, "0.1.0", out))
         equal(result.returncode, 1, f"{variant} exit")
         equal(result.stderr.decode(), "noko-release: error: version_run: noko\n", f"{variant} message")
         equal([p.name for p in out.iterdir()], [], f"{variant} output directory")
-        if variant == "hang":
-            listed = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT)
-            done(listed, "ps")
-            expect(str(bin_dir / "noko").encode() not in listed.stdout, "the hanging program still runs")
+
+
+class Stream:
+    closed = False
+
+    def close(self):
+        self.closed = True
+
+
+class Scripted:
+    """One scripted process group. `communicate` lists what each call does, and
+    `observed` is what signal 0 raises, None for a group that is there."""
+
+    pid = 4242
+
+    def __init__(self, communicate, observed=ProcessLookupError, wait="ok"):
+        self.script, self.observed, self.wait_result = list(communicate), observed, wait
+        self.events = []
+        self.returncode = None
+        self.stdout, self.stderr = Stream(), Stream()
+
+    def spawn(self, argv, **options):
+        equal(options.get("start_new_session"), True, "own group")
+        return self
+
+    def killpg(self, pgid, signum):
+        equal(pgid, self.pid, "group")
+        self.events.append(("killpg", signum))
+        if signum == 0 and self.observed is not None:
+            raise self.observed()
+
+    def communicate(self, timeout=None):
+        self.events.append(("communicate", timeout))
+        if self.script.pop(0) == "timeout":
+            raise subprocess.TimeoutExpired("scripted", timeout)
+        self.returncode = 0
+        return b"", b""
+
+    def wait(self, timeout=None):
+        self.events.append(("wait", timeout))
+        if self.wait_result == "timeout":
+            raise subprocess.TimeoutExpired("scripted", timeout)
+        self.returncode = -9
+
+
+@case
+def signal_authority(box):
+    """run_group never signals a group after its leader was reaped."""
+    finished = [("communicate", TIMEOUT), ("killpg", 0)]
+    ended = [("communicate", TIMEOUT), ("killpg", signal.SIGKILL), ("communicate", DRAIN)]
+    rows = (
+        ("absent group", Scripted(["ok"]), None, finished),
+        ("present or reused group", Scripted(["ok"], observed=None), Failed, finished),
+        ("denied observation", Scripted(["ok"], observed=PermissionError), Failed, finished),
+        ("failed observation", Scripted(["ok"], observed=OSError), Failed, finished),
+        ("timeout", Scripted(["timeout", "ok"]), subprocess.TimeoutExpired, ended),
+        ("timeout that does not drain", Scripted(["timeout", "timeout"]), Failed, ended + [("wait", DRAIN)]),
+        ("timeout that does not end", Scripted(["timeout", "timeout"], wait="timeout"), Failed,
+         ended + [("wait", DRAIN)]),
+    )
+    for name, script, failure, events in rows:
+        raised = None
+        try:
+            run_group(["scripted"], box.env, box.root, script)
+        except Exception as error:  # noqa: BLE001
+            raised = type(error)
+        equal(raised, failure, f"{name}: outcome")
+        equal(script.events, events, f"{name}: calls")
+        expect(script.stdout.closed and script.stderr.closed, f"{name}: streams left open")
 
 
 @case

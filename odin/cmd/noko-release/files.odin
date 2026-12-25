@@ -18,6 +18,9 @@ Fault :: enum u8 {
 	Too_Large,
 	Out_Of_Memory,
 	Version_Run,
+	Changed,
+	Cleanup,
+	Workspace,
 }
 
 Outcome :: enum u8 {
@@ -34,6 +37,9 @@ fault_name :: proc(f: Fault) -> string {
 	case .Too_Large: return "too_large"
 	case .Out_Of_Memory: return "out_of_memory"
 	case .Version_Run: return "version_run"
+	case .Changed: return "changed"
+	case .Cleanup: return "cleanup"
+	case .Workspace: return "workspace"
 	}
 	return "unknown"
 }
@@ -103,8 +109,8 @@ holds :: proc(path: string, data: []u8, allocator: mem.Allocator) -> bool {
 // Writes a new private file completely, syncs and closes it. The caller removes
 // the name in every case.
 @(private)
-write_new :: proc(path: string, data: []u8) -> bool {
-	file, open_err := os.open(path, {.Write, .Create, .Excl}, {.Read_User, .Write_User, .Read_Group, .Read_Other})
+write_new :: proc(path: string, data: []u8, mode := os.Permissions{.Read_User, .Write_User, .Read_Group, .Read_Other}) -> bool {
+	file, open_err := os.open(path, {.Write, .Create, .Excl}, mode)
 	if open_err != nil {
 		return false
 	}
@@ -163,42 +169,4 @@ publish :: proc(dir, name: string, data: []u8, replace: bool, allocator: mem.All
 		return .Unchanged, .None
 	}
 	return .Written, .Exists
-}
-
-// Starts `program command` with only LC_ALL=C and requires a normal exit 0 and
-// exactly `expected` on standard output within VERSION_TIMEOUT. The output goes
-// to a private file in `dir`, which is removed again.
-run_version :: proc(program, command, expected, dir: string, allocator: mem.Allocator) -> Fault {
-	probe := fmt.aprintf("%s/.probe.%d", dir, os.get_pid(), allocator = allocator)
-	output, open_err := os.open(probe, {.Read, .Write, .Create, .Excl}, {.Read_User, .Write_User})
-	if open_err != nil {
-		return .Write
-	}
-	defer {
-		os.close(output)
-		os.remove(probe)
-	}
-	// A nil environment would inherit ours, so it is given in full.
-	environment := []string{"LC_ALL=C"}
-	argv := []string{program, command}
-	process, start_err := os.process_start({command = argv, env = environment, stdout = output})
-	if start_err != nil {
-		return .Version_Run
-	}
-	state, wait_err := os.process_wait(process, VERSION_TIMEOUT)
-	if wait_err != nil {
-		// Kill, then wait again to reap. The second wait is bounded too.
-		_ = os.process_kill(process)
-		_, _ = os.process_wait(process, VERSION_TIMEOUT)
-		return .Version_Run
-	}
-	if !state.exited || !state.success {
-		return .Version_Run
-	}
-	buffer: [MAX_VERSION_OUTPUT + 1]u8
-	got, read_err := os.read_at(output, buffer[:], 0)
-	if (read_err != nil && read_err != .EOF) || got < 0 || got > MAX_VERSION_OUTPUT {
-		return .Version_Run
-	}
-	return string(buffer[:got]) == expected ? .None : .Version_Run
 }

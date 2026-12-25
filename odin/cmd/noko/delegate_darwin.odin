@@ -33,13 +33,13 @@ POLL :: 100 * time.Millisecond
 @(private = "file")
 CANCEL_WAIT :: 15 * time.Second
 
-@(private = "file")
+@(private)
 Home :: struct {
 	fd:   i32, // the drone folder
 	path: string, // heap
 }
 
-@(private = "file")
+@(private)
 Slot :: struct {
 	used:     bool,
 	turn:     delegateagent.Turn, // the strings are heap copies
@@ -197,7 +197,8 @@ work_turn :: proc(t: ^delegateagent.Turn) {
 	delegateagent.run(t, context.allocator)
 }
 
-// Settles with three tries; the row later becomes Unknown if all fail.
+// Settles with three tries; the row later becomes Unknown if all fail. True when
+// an outcome is recorded, by this call or earlier by someone else.
 @(private = "file")
 settle :: proc(
 	s: ^dstore.Store,
@@ -209,9 +210,8 @@ settle :: proc(
 	for attempt in 0 ..< 3 {
 		if attempt > 0 {time.sleep(200 * time.Millisecond)}
 		status := dstore.settle(s, id, state, reason, detail, usage, answer, total)
-		if status == .Ok {return true}
-		// Someone else settled it: nothing to repeat.
-		if status == .Stale {break}
+		// Stale: someone else settled it, so there is nothing to repeat.
+		if status == .Ok || status == .Stale {return true}
 	}
 	err_line("noko: send: drone ", id, ": the outcome could not be recorded")
 	return false
@@ -227,9 +227,9 @@ free_turn :: proc(t: ^delegateagent.Turn) {
 }
 
 // The row is already Starting and the run lock is held. On failure the drone is
-// settled and the lock released.
+// settled and the lock released: .Settled when that was recorded, else .Unrecorded.
 @(private = "file")
-start_slot :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, r: dstore.Record, l: dstore.Launch) -> bool {
+start_slot :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, r: dstore.Record, l: dstore.Launch) -> Serve_Claim {
 	slot.turn = {
 		id          = strings.clone(r.id),
 		text        = strings.clone(l.text),
@@ -258,19 +258,20 @@ start_slot :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, r: dstore.Record, l: 
 		if slot.worker == nil {failure = "thread_unavailable"}
 	}
 	if failure != "" {
-		_ = settle(s, slot.turn.id, .Failed_Error, failure, failure, "", "", 0)
+		recorded := settle(s, slot.turn.id, .Failed_Error, failure, failure, "", "", 0)
 		free_turn(&slot.turn)
 		dstore.lock_release(&slot.lock)
-		return false
+		return .Settled if recorded else .Unrecorded
 	}
 	slot.used = true
-	return true
+	return .Started
 }
 
-// Writes the counters and, at the end of the turn, settles it. True once the
-// slot is free again. `stop` asks the turn to end.
+// Writes the counters and, at the end of the turn, settles it. finished is true
+// once the slot is free again, and recorded is false when the outcome of that
+// turn could not be written. `stop` asks the turn to end.
 @(private = "file")
-tick_slot :: proc(s: ^dstore.Store, slot: ^Slot, stop: bool) -> (finished: bool) {
+tick_slot :: proc(s: ^dstore.Store, slot: ^Slot, stop: bool) -> (finished, recorded: bool) {
 	t := &slot.turn
 	done := intrinsics.atomic_load(&t.done)
 	cancel := stop
@@ -290,7 +291,7 @@ tick_slot :: proc(s: ^dstore.Store, slot: ^Slot, stop: bool) -> (finished: bool)
 			}
 		}
 	}
-	if !done {return false}
+	if !done {return false, true}
 
 	thread.join(slot.worker)
 	thread.destroy(slot.worker)
@@ -303,11 +304,11 @@ tick_slot :: proc(s: ^dstore.Store, slot: ^Slot, stop: bool) -> (finished: bool)
 		kept, _ = delegate.cut_answer(result.answer, delegate.MAX_ANSWER_BYTES)
 	}
 	total := state == .Completed || state == .Truncated ? i64(len(result.answer)) : 0
-	_ = settle(s, t.id, state, reason, result.reason, result.usage, kept, total)
+	recorded = settle(s, t.id, state, reason, result.reason, result.usage, kept, total)
 	free_turn(&slot.turn)
 	dstore.lock_release(&slot.lock)
 	slot.used = false
-	return true
+	return true, recorded
 }
 
 // --- send ---
@@ -568,11 +569,12 @@ send_direct :: proc(
 		print_progress(r, q.format)
 		previous = r.state
 	}
-	started := start_slot(s, h, &slot, record, l)
+	started := start_slot(s, h, &slot, record, l) == .Started
 	signalled := false
 	for started {
 		signalled = signalled || flowrun.darwin_cancelled(nil)
-		finished := tick_slot(s, &slot, signalled)
+		// The row read below shows whether the outcome was recorded.
+		finished, _ := tick_slot(s, &slot, signalled)
 		if r, got := dstore.get(s, id); got == .Ok && r.state != previous {
 			print_progress(r, q.format)
 			previous = r.state
@@ -677,57 +679,186 @@ serve :: proc(once: bool) -> int {
 	defer flowrun.darwin_disarm(nil)
 	err_line("noko: send: host ready")
 
+	// lifetime: worker threads point into slots; serve_loop returns only when every slot is free.
 	slots: [delegate.MAX_ACTIVE]Slot
+	real := Serve_Real{&s, h, &slots}
+	end := serve_loop(serve_real_ops(&real), once)
+	if end.gave_up {err_line("noko: send: host gave up: ", serve_cause(end.cause))}
+	return 1 if end.gave_up || end.unrecorded else 0
+}
+
+// What one attempt on a queued drone did.
+@(private)
+Serve_Claim :: enum u8 {
+	Started, // a slot owns it
+	Settled, // the launch failed and that is recorded
+	Unrecorded, // the launch failed and could not be recorded
+	Contended, // another process holds it or has already moved it
+	Failed, // its lock or the store cannot be used
+}
+
+// A one-shot host makes this many passes in a row without progress, POLL apart,
+// before it gives up. A continuous host keeps trying.
+@(private)
+SERVE_RETRIES :: 50
+
+// Everything the host loop touches, so that a test can script it.
+@(private)
+Serve_Ops :: struct {
+	data:      rawptr, // lifetime: borrowed for the call of serve_loop
+	cancelled: proc(data: rawptr) -> bool,
+	observe:   proc(data: rawptr),
+	queued:    proc(data: rawptr) -> (string, dstore.Status),
+	claim:     proc(data: rawptr, slot: int, id: string) -> Serve_Claim,
+	tick:      proc(data: rawptr, slot: int, stop: bool) -> (finished, recorded: bool),
+	pause:     proc(data: rawptr),
+}
+
+@(private)
+Serve_Cause :: enum u8 {
+	None,
+	Queue_Unreadable,
+	Held_Elsewhere,
+	Unclaimable,
+}
+
+@(private)
+Serve_End :: struct {
+	gave_up:    bool,
+	cause:      Serve_Cause, // of the last attempt that made no progress
+	unrecorded: bool, // some outcome could not be written
+}
+
+@(private = "file")
+serve_cause :: proc(c: Serve_Cause) -> string {
+	switch c {
+	case .None: return "no progress"
+	case .Queue_Unreadable: return "the queue cannot be read"
+	case .Held_Elsewhere: return "a queued drone stays held by another process"
+	case .Unclaimable: return "a queued drone cannot be claimed"
+	}
+	return "no progress"
+}
+
+// Returns only when it owns no drone: after a signal, or, once, when the queue is
+// empty or no progress is possible.
+@(private)
+serve_loop :: proc(ops: Serve_Ops, once: bool) -> (end: Serve_End) {
+	held: [delegate.MAX_ACTIVE]bool
 	stopping := false
+	misses := 0
 	for {
-		stopping = stopping || flowrun.darwin_cancelled(nil)
-		if ids, listed := dstore.active(&s); listed == .Ok {
-			for id in ids {observe(&s, h, id)}
-		}
+		stopping = stopping || ops.cancelled(ops.data)
+		ops.observe(ops.data)
 		busy := 0
-		for &slot in slots {
-			if slot.used && !tick_slot(&s, &slot, stopping) {busy += 1}
+		for &owned, i in held {
+			if !owned {continue}
+			finished, recorded := ops.tick(ops.data, i, stopping)
+			if !recorded {end.unrecorded = true}
+			if finished {owned = false} else {busy += 1}
 		}
+		// Whether a drone may still wait in the queue.
 		queued := false
-		if !stopping {
-			for &slot in slots {
-				if slot.used {continue}
-				id, status := dstore.oldest_queued(&s)
-				if status != .Ok {
-					queued = status != .Not_Found
+		if !stopping && !end.gave_up {
+			cause := Serve_Cause.None
+			for &owned, i in held {
+				if owned {continue}
+				id, status := ops.queued(ops.data)
+				if status == .Not_Found {
+					misses, queued = 0, false
 					break
 				}
 				queued = true
-				if !claim_into(&s, h, &slot, id) {break}
-				busy += 1
-				queued = false
+				if status != .Ok {
+					cause = .Queue_Unreadable
+					break
+				}
+				switch ops.claim(ops.data, i, id) {
+				case .Started:
+					owned = true
+					busy += 1
+					misses, queued = 0, false
+				case .Settled:
+					misses = 0
+				case .Unrecorded:
+					misses = 0
+					end.unrecorded = true
+				case .Contended:
+					cause = .Held_Elsewhere
+				case .Failed:
+					cause = .Unclaimable
+				}
+				if cause != .None {break}
 			}
-			// Every slot is taken: the rest waits.
-			if !queued && busy == len(slots) {
-				_, status := dstore.oldest_queued(&s)
-				queued = status == .Ok
+			if cause != .None {
+				end.cause = cause
+				misses += 1
+				// Claim nothing more; the owned drones still run to their end.
+				end.gave_up = once && misses >= SERVE_RETRIES
 			}
 		}
-		if busy == 0 && (stopping || (once && !queued)) {break}
-		free_all(context.temp_allocator)
-		time.sleep(POLL)
+		if busy == 0 && (stopping || end.gave_up || (once && !queued)) {return}
+		ops.pause(ops.data)
 	}
-	return 0
 }
 
-// Takes the run lock, claims the queued drone and starts it. False leaves it
-// queued for a later pass.
 @(private = "file")
-claim_into :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, id: string) -> bool {
+Serve_Real :: struct {
+	// lifetime: the store and the slots belong to serve, which outlives the loop.
+	s:     ^dstore.Store,
+	h:     Home,
+	slots: ^[delegate.MAX_ACTIVE]Slot,
+}
+
+@(private = "file")
+serve_real_ops :: proc(real: ^Serve_Real) -> Serve_Ops {
+	return {
+		data = real,
+		cancelled = proc(data: rawptr) -> bool {return flowrun.darwin_cancelled(nil)},
+		observe = proc(data: rawptr) {
+			real := (^Serve_Real)(data)
+			if ids, listed := dstore.active(real.s); listed == .Ok {
+				for id in ids {observe(real.s, real.h, id)}
+			}
+		},
+		queued = proc(data: rawptr) -> (string, dstore.Status) {
+			return dstore.oldest_queued((^Serve_Real)(data).s)
+		},
+		claim = proc(data: rawptr, slot: int, id: string) -> Serve_Claim {
+			real := (^Serve_Real)(data)
+			return claim_into(real.s, real.h, &real.slots[slot], id)
+		},
+		tick = proc(data: rawptr, slot: int, stop: bool) -> (bool, bool) {
+			real := (^Serve_Real)(data)
+			return tick_slot(real.s, &real.slots[slot], stop)
+		},
+		pause = proc(data: rawptr) {
+			free_all(context.temp_allocator)
+			time.sleep(POLL)
+		},
+	}
+}
+
+// Takes the run lock, claims the queued drone and starts it.
+@(private)
+claim_into :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, id: string) -> Serve_Claim {
 	buffer: [64]u8
 	name, named := dstore.run_lock_name(&buffer, id)
-	if !named || dstore.lock_acquire(&slot.lock, h.fd, name, false) != .Free {return false}
+	if !named {return .Failed}
+	switch dstore.lock_acquire(&slot.lock, h.fd, name, false) {
+	case .Free:
+	case .Held: return .Contended
+	case .Failed: return .Failed
+	}
 	r, l, claimed := dstore.claim(s, id, now_ms())
 	if claimed != .Ok {
 		dstore.lock_release(&slot.lock)
-		return false
+		// Withdrawn, cancelled or claimed meanwhile, or another writer is at work.
+		#partial switch claimed {
+		case .Stale, .Not_Found, .Busy: return .Contended
+		}
+		return .Failed
 	}
-	// A start that fails is already settled; the next pass goes on.
 	return start_slot(s, h, slot, r, l)
 }
 

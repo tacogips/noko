@@ -113,41 +113,48 @@ Imported :: struct {
 	revision:   i64,
 }
 
-format_imported :: proc(items: []Imported, output: Output, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
+format_imported :: proc(items: []Imported, output: Output, a: mem.Allocator) -> (result: string, ok: bool) #optional_ok {
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
+	write_imported(&out, items, output)
+	return latched_text(strings.to_string(out), latch.failed)
+}
+
+@(private)
+write_imported :: proc(out: ^strings.Builder, items: []Imported, output: Output) {
 	if output != .Json {
 		for item in items {
-			strings.write_string(&out, item.id)
-			strings.write_byte(&out, '\n')
+			strings.write_string(out, item.id)
+			strings.write_byte(out, '\n')
 		}
-		return strings.to_string(out)
+		return
 	}
-	strings.write_string(&out, `{"count":`)
-	strings.write_int(&out, len(items))
-	strings.write_string(&out, `,"imported":[`)
+	strings.write_string(out, `{"count":`)
+	strings.write_int(out, len(items))
+	strings.write_string(out, `,"imported":[`)
 	for item, i in items {
 		if i > 0 {
-			strings.write_byte(&out, ',')
+			strings.write_byte(out, ',')
 		}
-		strings.write_string(&out, `{"digest":`)
-		write_string(&out, item.digest)
-		strings.write_string(&out, `,"id":`)
-		write_string(&out, item.id)
-		strings.write_string(&out, `,"revision":`)
-		strings.write_i64(&out, item.revision)
-		strings.write_byte(&out, '}')
+		strings.write_string(out, `{"digest":`)
+		write_string(out, item.digest)
+		strings.write_string(out, `,"id":`)
+		write_string(out, item.id)
+		strings.write_string(out, `,"revision":`)
+		strings.write_i64(out, item.revision)
+		strings.write_byte(out, '}')
 	}
-	strings.write_string(&out, "]}\n")
-	return strings.to_string(out)
+	strings.write_string(out, "]}\n")
 }
 
 // The reply after an export wrote path, a file or a bundle directory.
-format_exported_path :: proc(id, path: string, directory: bool, output: Output, a: mem.Allocator) -> string {
-	out := strings.builder_make(a)
+format_exported_path :: proc(id, path: string, directory: bool, output: Output, a: mem.Allocator) -> (result: string, ok: bool) #optional_ok {
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
 	if output != .Json {
 		strings.write_string(&out, path)
 		strings.write_byte(&out, '\n')
-		return strings.to_string(out)
+		return latched_text(strings.to_string(out), latch.failed)
 	}
 	if directory {
 		strings.write_string(&out, `{"dir":`)
@@ -160,26 +167,29 @@ format_exported_path :: proc(id, path: string, directory: bool, output: Output, 
 	}
 	write_string(&out, id)
 	strings.write_string(&out, "}\n")
-	return strings.to_string(out)
+	return latched_text(strings.to_string(out), latch.failed)
 }
 
 // The definition exactly as show prints it, without the final newline. scratch
-// should be an arena. ok is false for a source that is not JSON.
+// should be an arena. ok is false for a source that is not JSON and when a refused
+// allocation left the text short.
 render_definition :: proc(source: string, compact: bool, scratch, a: mem.Allocator) -> (text: string, ok: bool) {
 	definition := read_document(source, scratch) or_return
-	out := strings.builder_make(a)
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
 	write_value(&out, definition, !compact, 0)
-	return strings.to_string(out), true
+	return latched_text(strings.to_string(out), latch.failed)
 }
 
 // The reply of an export to stdout.
 format_exported :: proc(id, source: string, output: Output, compact: bool, scratch, a: mem.Allocator) -> (result: string, ok: bool) {
-	out := strings.builder_make(a)
+	latch := Latch{parent = a}
+	out := strings.builder_make(latch_allocator(&latch))
 	if output != .Json {
 		text := render_definition(source, compact, scratch, scratch) or_return
 		strings.write_string(&out, text)
 		strings.write_byte(&out, '\n')
-		return strings.to_string(out), true
+		return latched_text(strings.to_string(out), latch.failed)
 	}
 	text := render_definition(source, true, scratch, scratch) or_return
 	strings.write_string(&out, `{"definition":`)
@@ -187,5 +197,5 @@ format_exported :: proc(id, source: string, output: Output, compact: bool, scrat
 	strings.write_string(&out, `,"id":`)
 	write_string(&out, id)
 	strings.write_string(&out, "}\n")
-	return strings.to_string(out), true
+	return latched_text(strings.to_string(out), latch.failed)
 }

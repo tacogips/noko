@@ -96,7 +96,8 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 	if integrity, has := get(v, "integrity"); has {
 		n := normalize(integrity, .Integrity) or_return
 		_ = get(n, "digest") or_return
-		v = replace(v, "integrity", with_default(n, "algorithm", str("sha256")))
+		defaulted := with_default(n, "algorithm", str("sha256")) or_return
+		v = replace(v, "integrity", defaulted)
 	}
 
 	dependencies, has_dependencies := get(v, "dependencies")
@@ -116,7 +117,8 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 	if has_legacy {plugins = legacy}
 	if !has_plugins && !has_legacy {plugins = Value{kind = .Array}}
 	if plugins.kind != .Array {return}
-	items := make([]Value, len(plugins.items))
+	items, items_failed := make([]Value, len(plugins.items))
+	if items_failed != nil {return}
 	for p, i in plugins.items {
 		n := pick(p, LOCK_PLUGIN_FIELDS) or_return
 		if !strings_only(n, {}) || text_of(n, "name") == "" || text_of(n, "version") == "" {return}
@@ -135,7 +137,8 @@ lock_entry :: proc(key: string, raw: Value) -> (l: Locked, ok: bool) {
 	v = replace(v, "plugins", Value{kind = .Array, items = items})
 
 	// The fingerprint covers the typed entry with sorted dependencies and plugins.
-	sorted_names := make([]Value, len(names))
+	sorted_names, sorted_failed := make([]Value, len(names))
+	if sorted_failed != nil {return}
 	for n, i in names {sorted_names[i] = str(n)}
 	sorted_plugins := slice.clone(items)
 	slice.sort_by(sorted_plugins, compare_values)
@@ -185,7 +188,8 @@ private_owned :: proc(m: Meta) -> bool {
 
 @(private)
 digest_array :: proc(digest: [32]u8) -> Value {
-	items := make([]Value, 32)
+	items, failed := make([]Value, 32)
+	if failed != nil {return {}}
 	for b, i in digest {items[i] = Value{kind = .Int, s = fmt.aprintf("%d", b)}}
 	return Value{kind = .Array, items = items}
 }
@@ -231,9 +235,18 @@ read_receipt :: proc(store: i32, key: string) -> (r: Receipt, err: string) {
 	return Receipt{data, record}, ""
 }
 
+// The definitions of one verified installation, as framed for its digest.
+@(private)
+Captured_Package :: struct {
+	name, version: string,
+	definitions:   []Definition,
+}
+
 @(private)
 Scope_Capture :: struct {
 	rows:     []view.Row,
+	lock:     Lock, // the lockfile the rows were admitted under
+	packages: []Captured_Package, // one per lock entry, in its order
 	states:   []view.State, // typed readiness, never rendered
 	present:  bool, // the package store exists
 	evidence: string, // everything that must be unchanged before emission
@@ -277,9 +290,11 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 	fmt.sbprintf(&stamp, "%d %d %s %s %q\n", lock_identity.ino, store_identity.ino, lock.file, string(lock.bytes), store_root)
 
 	rows := make([dynamic]view.Row)
+	captured, captured_failed := make([]Captured_Package, len(lock.entries))
+	if captured_failed != nil {return s, "out of memory"}
 	installed := make([dynamic]view.Installed_Row)
 	shapes := make([dynamic][2]int) // definitions and required loop issues
-	for entry in lock.entries {
+	for entry, at in lock.entries {
 		key := view.installed_key(entry.name)
 		installation := join(store_root, key)
 		names, listed := list_dir(store)
@@ -312,7 +327,8 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 			append(&claimed_refs, view.Workflow_Ref{text_of(x, "id"), text_of(x, "relativePath")})
 		}
 		slice.sort_by(claimed_refs[:], ref_less)
-		observed_refs := make([]view.Workflow_Ref, len(p.definitions))
+		observed_refs, refs_failed := make([]view.Workflow_Ref, len(p.definitions))
+		if refs_failed != nil {return s, "out of memory"}
 		for d, i in p.definitions {observed_refs[i] = {d.id, d.path}}
 
 		fingerprint, _ := get(record, "lockEntryDigest")
@@ -360,14 +376,16 @@ capture_scope :: proc(lock_root, store_root: string) -> (s: Scope_Capture, err: 
 		}
 		append(&shapes, [2]int{len(p.definitions), issues})
 		append(&rows, view.Row{entry.name, text_of(entry.entry, "version"), encode_json(entry.entry)})
+		captured[at] = {entry.name, text_of(entry.entry, "version"), p.definitions}
 		fmt.sbprintf(&stamp, "%q %d %s %s\n%s", entry.name, p.identity.ino, p.digest, string(receipt.bytes), p.inventory)
 	}
-	states := make([]view.State, len(installed))
+	states, states_failed := make([]view.State, len(installed))
+	if states_failed != nil {return s, "out of memory"}
 	for row, i in installed {
 		closure := view.dependency_closure(installed[:], row.name)
 		if !closure {return s, fmt.aprintf("unresolved package dependencies: %s", row.name)}
 		states[i], _ = view.classify(true, .None, shapes[i][0], closure, shapes[i][1])
 	}
 	view.sort_rows(rows[:])
-	return Scope_Capture{rows[:], states, true, strings.to_string(stamp)}, ""
+	return Scope_Capture{rows = rows[:], lock = lock, packages = captured, states = states, present = true, evidence = strings.to_string(stamp)}, ""
 }
