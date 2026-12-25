@@ -1,6 +1,7 @@
 #+build darwin
 package main
 
+import flows_screen "../../appscreens/flows"
 import runs_screen "../../appscreens/runs"
 import appshell "../../appshell"
 
@@ -8,4 +9,5 @@ import appshell "../../appshell"
 // its import.
 SCREENS := [?]appshell.Screen {
 	runs_screen.SCREEN,
+	flows_screen.SCREEN,
 }

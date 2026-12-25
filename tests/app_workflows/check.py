@@ -1,0 +1,300 @@
+"""Gate for the Workflows screen (docs/migration/noko-app-workflows.md, section 10).
+
+usage: check.py source
+       check.py run <driver> <noko-app> <noko> <dir>
+
+Expected values are written by hand from the design. Every HOME is new and lies
+below <dir>. No window is shown, noko-app is only started with --help, and no
+network is used: a registry URL is never opened.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import fcntl
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import threading
+
+ROOT = Path(__file__).resolve().parents[2]
+PROCESS_LIMIT = 1800
+FLOWS = ROOT / "odin/appscreens/flows"
+
+SPEC = importlib.util.spec_from_file_location("package_store_cli", ROOT / "tests/package_store/cli.py")
+store_cli = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(store_cli)
+package, literal, compact = store_cli.package, store_cli.literal, store_cli.compact
+
+DAILY = {"format": "noko-plan-1", "id": "daily", "entryStepId": "a",
+         "nodes": [{"id": "seed", "kind": "literal", "text": "q"}], "steps": [{"id": "a", "nodeId": "seed"}],
+         "transitions": []}
+WAVE = {"format": "noko-local-v1", "id": "wave", "entryStepId": "start",
+        "nodes": [{"id": "seed", "kind": "literal", "text": "go"}, {"id": "worker", "kind": "pass"}],
+        "steps": [{"id": "start", "nodeId": "seed"}, {"id": "each", "nodeId": "worker"},
+                  {"id": "end", "nodeId": "worker"}],
+        "transitions": [{"fromStepId": "start", "target": {
+            "kind": "fanout", "targetStepId": "each", "joinStepId": "end",
+            "fanoutDecl": {"items": ["a", "b"], "concurrency": 1}}}]}
+
+
+def require(ok, what):
+    if not ok:
+        raise AssertionError(what)
+
+
+def equal(got, want, what):
+    require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+def source():
+    """The drawing files do no IO."""
+    forbidden = ("catalog", "pkgcli", "pkgstore", "core:os", "core:sys/posix", "approot")
+    for name in ("view.odin", "canvas_view.odin"):
+        imports = [line for line in (FLOWS / name).read_text().splitlines() if line.startswith("import ")]
+        require(len(imports) > 0, f"{name} has no imports")
+        for line in imports:
+            path = line.split('"')[1]
+            parts = path.replace("../", "").split("/")
+            for word in forbidden:
+                require(path != word and word not in parts, f"{name} imports {path!r}")
+    print("source: view.odin and canvas_view.odin import no IO package", flush=True)
+
+
+def private(path):
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(path, 0o700)
+    return path
+
+
+class Box:
+    """One part with private HOMEs below its own folder."""
+
+    def __init__(self, directory, name):
+        self.base = private(directory / name)
+
+    def home(self, name="home"):
+        return private(self.base / name)
+
+    def env(self, home):
+        return {"PATH": "/usr/bin:/bin", "HOME": str(home), "TMPDIR": str(self.base)}
+
+    def run(self, home, binary, *args, code=0):
+        r = subprocess.run([str(binary), *args], env=self.env(home), cwd=self.base, stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=PROCESS_LIMIT)
+        require(code is None or r.returncode == code,
+                f"{Path(binary).name} {args}: exit {r.returncode}: {(r.stdout + r.stderr)[-2000:]!r}")
+        return r
+
+    def driver(self, home, driver, mode):
+        out = self.run(home, driver, mode, str(self.base)).stdout
+        return [json.loads(line) for line in out.decode().splitlines()]
+
+
+def registries(home, registry):
+    """The user's registry file, naming one local folder."""
+    private(home / ".noko")
+    folder = private(home / ".noko" / "workflow-packages")
+    row = {"id": "one", "url": "https://github.com/owner/repo", "defaultBranch": "main", "localPath": str(registry)}
+    path = folder / "registries.json"
+    path.write_text(compact({"registries": [row]}))
+    path.chmod(0o600)
+
+
+def make_registry(path, names, dependencies=("lib",)):
+    """A registry folder with an index. app depends on dependencies."""
+    rows = []
+    for name in names:
+        needs = dependencies if name == "app" else ()
+        workflow = {"app": "app", "lib": "lib-flow"}.get(name, name)
+        package(path / name, name, literal(workflow, "marker-" + name), dependencies=needs)
+        rows.append({"name": name, "directory": name, "kind": "workflow", "version": "1.0.0"})
+    (path / "registry-index.json").write_text(compact({"packages": rows}))
+
+
+def tree(root):
+    """path -> (mode, size, mtime, bytes) below root."""
+    out = {}
+    if not root.exists():
+        return out
+    for path in sorted(root.rglob("*")):
+        st = path.lstat()
+        data = path.read_bytes() if path.is_file() and not path.is_symlink() else None
+        out[str(path.relative_to(root))] = (st.st_mode, st.st_size, st.st_mtime_ns, data)
+    return out
+
+
+def listing(workflows, packages, problems=("", "", "")):
+    return {"workflows": workflows, "problems": list(problems), "packages": packages}
+
+
+def register(box, home, noko, document):
+    path = box.base / (document["id"] + ".json")
+    path.write_text(json.dumps(document, separators=(",", ":")))
+    path.chmod(0o600)
+    box.run(home, noko, "workflow", "register", path.name)
+
+
+def empty_home(box, driver):
+    home = box.home("empty")
+    got = box.driver(home, driver, "real")
+    equal(got, [listing([], [])], "a HOME without .noko")
+    equal(list(home.iterdir()), [], "the HOME after reading")
+
+
+def browse_and_install(box, driver, noko):
+    registry = box.base / "registry"
+    make_registry(registry, ["app", "lib"])
+    home = box.home("home")
+    registries(home, registry)
+    register(box, home, noko, DAILY)
+    register(box, home, noko, WAVE)
+    # A folder in HOME with the name of the offer must not be installed.
+    package(home / "app", "app", literal("app", "decoy"), version="9.9.9")
+    catalog = home / ".noko/nokoapp/catalog"
+    before = tree(catalog)
+    require(len(before) > 0, "no catalog")
+
+    got = box.driver(home, driver, "real")
+    equal(tree(catalog), before, "the catalog files after the driver")
+    equal(got[0], listing(["daily", "wave"], ["app Offered", "lib Offered"]), "the first read")
+    equal(got[1], {"graph": "wave", "layers": [0, 1, 2]}, "the graph of wave")
+    equal(got[2], {"code": "Done", "text": "Installed app 1.0.0 and 1 package it needs."}, "the install")
+    equal(got[3], listing(["daily", "wave"], ["app Installed", "lib Installed"]), "after the install")
+    equal(len(got), 4, "driver lines")
+
+    out = box.run(home, noko, "package", "list", "--scope", "user").stdout
+    equal(out, b"app\t1.0.0\nlib\t1.0.0\n", "noko package list")
+    box.run(home, noko, "package", "run", "app", "--scope", "user")
+
+    second = box.home("second")
+    registries(second, registry)
+    box.run(second, noko, "package", "install", "app", "--scope", "user")
+    locks = [json.loads((h / ".noko/noko-lock.json").read_text())["packages"] for h in (home, second)]
+    equal(locks[0], locks[1], "the lock entries of the CLI and the app")
+
+
+def missing_dependency(box, driver, noko):
+    registry = box.base / "registry"
+    make_registry(registry, ["app", "other"])
+    home = box.home("home")
+    registries(home, registry)
+    box.run(home, noko, "package", "install", "other", "--scope", "user")
+    lock = (home / ".noko/noko-lock.json").read_bytes()
+    stored = tree(home / ".noko/packages")
+    got = box.driver(home, driver, "real")
+    equal(got[0]["packages"], ["app Offered", "other Installed"], "before the refused install")
+    equal(got[1], {"code": "Failed", "text": "missing dependency: lib"}, "the refused install")
+    equal((home / ".noko/noko-lock.json").read_bytes(), lock, "the lockfile")
+    after = tree(home / ".noko/packages")
+    equal({k: v[3] for k, v in after.items()}, {k: v[3] for k, v in stored.items()}, "the store")
+
+
+def damaged_neighbour(box, driver, noko):
+    registry = box.base / "registry"
+    make_registry(registry, ["app", "lib", "other"])
+    home = box.home("home")
+    registries(home, registry)
+    box.run(home, noko, "package", "install", "other", "--scope", "user")
+    found = [p for p in (home / ".noko/packages").rglob("workflow.json") if b"marker-other" in p.read_bytes()]
+    equal(len(found), 1, "the installed workflow of other")
+    found[0].write_bytes(found[0].read_bytes() + b" ")
+
+    got = box.driver(home, driver, "real")
+    mismatch = "package digest mismatch"
+    equal(got[0]["problems"][1], mismatch, "the installed part before")
+    equal(got[1], {"code": "Done",
+                   "text": "Installed app 1.0.0 and 1 package it needs. store committed; "
+                           "database not synced: " + mismatch}, "the install beside a damaged package")
+    equal(got[2]["problems"][1], mismatch, "the installed part after")
+    r = box.run(home, noko, "package", "run", "app", "--scope", "user", code=None)
+    require(r.returncode != 0, "the run of an unsynced package was accepted")
+
+
+def busy(box, driver, noko):
+    home = box.home("home")
+    register(box, home, noko, DAILY)
+    with open(home / ".noko/nokoapp/catalog/store/catalog.lock", "rb+") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        process = subprocess.Popen([str(driver), "busy", str(box.base)], env=box.env(home), cwd=box.base,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        watchdog = threading.Timer(PROCESS_LIMIT, process.kill)
+        watchdog.start()
+        try:
+            first = json.loads(process.stdout.readline())
+            equal((first["workflows"], first["problems"][0]),
+                  ([], "The workflow catalog is in use by another noko command."), "while locked")
+            equal(json.loads(process.stdout.readline()), {"unlock": True}, "the driver asks to unlock")
+            fcntl.flock(guard, fcntl.LOCK_UN)
+            then = json.loads(process.stdout.readline())
+            equal((then["workflows"], then["problems"][0]), (["daily"], ""), "after the lock is gone")
+            equal(process.wait(PROCESS_LIMIT), 0, "the driver: " + process.stderr.read().decode())
+        finally:
+            watchdog.cancel()
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+
+
+def close_to(got, want, what):
+    require(len(got) == len(want) and all(abs(a - b) <= 1 for a, b in zip(got, want)),
+            f"{what}: got {got}, want {want}")
+
+
+def pixels(box, driver):
+    shots = box.driver(box.home(), driver, "pixels")
+    equal([(s["shot"], s["scale"]) for s in shots],
+          [("list", 1), ("graph", 1), ("graph", 2), ("dark", 1), ("dark", 2), ("hundred", 1), ("again", 1),
+           ("tall", 1), ("tall", 2), ("packages", 1)], "shots")
+    for s in shots:
+        what = f"{s['shot']} at scale {s['scale']}"
+        equal((s["width"], s["height"]), (1380 * s["scale"], 840 * s["scale"]), what + " size")
+        # The list is 776 points high: 776 / 44 = 17.6, so 18 rows meet it.
+        equal(s["rows"], 18, what + " row targets")
+        # BGRA.
+        dark = s["shot"] == "dark"
+        close_to(s["canvas"], [0x14, 0x0f, 0x0c, 0xff] if dark else [0xf9, 0xf6, 0xf4, 0xff], what + " canvas")
+        if s["shot"] in ("graph", "dark"):
+            close_to(s["bar"], [0xf8, 0xbd, 0x38, 0xff] if dark else [0xfa, 0x90, 0x2e, 0xff], what + " step bar")
+        if s["shot"] in ("graph", "dark", "tall"):
+            equal(s["strip_ink"], 0, what + " ink in the map strip")
+    by_name = {s["shot"]: s for s in shots}
+    equal(by_name["hundred"]["commands"], by_name["again"]["commands"], "100 and 4096 workflows cost the same")
+
+
+def entry(box, app):
+    home = box.home()
+    r = box.run(home, app, "--help")
+    equal((r.stdout, r.stderr), (b"usage: noko-app [--help]\n", b""), "--help")
+    equal(list(home.iterdir()), [], "HOME after --help")
+
+
+def run(driver, app, noko, directory):
+    driver, app, noko = (Path(p).resolve() for p in (driver, app, noko))
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    parts = {
+        "pixels": lambda: pixels(Box(directory, "pixels"), driver),
+        "empty": lambda: empty_home(Box(directory, "empty"), driver),
+        "browse": lambda: browse_and_install(Box(directory, "browse"), driver, noko),
+        "missing": lambda: missing_dependency(Box(directory, "missing"), driver, noko),
+        "damaged": lambda: damaged_neighbour(Box(directory, "damaged"), driver, noko),
+        "busy": lambda: busy(Box(directory, "busy"), driver, noko),
+        "entry": lambda: entry(Box(directory, "entry"), app),
+    }
+    with ThreadPoolExecutor(3) as pool:
+        futures = {name: pool.submit(part) for name, part in parts.items()}
+        failed = {name: f.exception() for name, f in futures.items() if f.exception() is not None}
+    for name, error in failed.items():
+        print(f"--- {name}: {type(error).__name__}: {error}", flush=True)
+    require(not failed, f"failed parts: {sorted(failed)}")
+    print(f"app workflows: {', '.join(parts)} ok", flush=True)
+
+
+def main():
+    mode, *args = sys.argv[1:]
+    {"source": source, "run": run}[mode](*args)
+
+
+if __name__ == "__main__":
+    main()
