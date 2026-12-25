@@ -89,6 +89,10 @@ kind_id :: proc(kind: fp.Node_Kind) -> string {
 	case .Sleep:   return "sleep"
 	case .Data:    return "data"
 	case .Container: return "container"
+	case .Records: return "records"
+	case .Git:     return "git"
+	case .Plugin:  return "plugin"
+	case .Workflow: return "workflow"
 	}
 	return ""
 }

@@ -439,6 +439,7 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 		http := s.typed != nil || kind == .Http || catalog_binding_kind(s.binding_bytes[:]) == .Http
 		v.agent_access_n = render_agent_access(v.agent_access[:], plan, http)
 	}
+	fill_calls(s, &v)
 	out.view = v
 	out.kind = .View_Report
 }
@@ -1145,11 +1146,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	sample2, lost2 := current_sample(s)
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
 	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
-	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
-	if kind == .Command {
-		has_auth = s.command.granted
-	}
-	if kind == .Container {has_auth = s.container.granted}
+	has_auth := step_authority(s, kind, key.ticket.step, s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&
@@ -1244,7 +1241,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		job, started = fr.effect_pool_begin_turn(s.pool, eff, s.http, bind)
 	} else if fr.kind_traits(kind).recorded && kind != .Agent {
 		// The slot keeps the request stable until the job is joined.
-		if w, ready := step_worker(s, slot_idx, kind, key.ticket); ready {
+		if w, ready := step_worker(s, slot_idx, kind, key); ready {
 			job, started = fr.effect_pool_begin_command(s.pool, eff, w)
 		}
 	} else {

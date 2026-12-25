@@ -118,3 +118,33 @@ dynamic_items_need_their_capability :: proc(t: ^testing.T) {
 	defer release(&static_plan)
 	testing.expect_value(t, admit(&static_plan, {roles = {.Compute}}).code, Code.None)
 }
+
+// Both writer rules of a plan apply: check_dynamic for the fan-out and
+// check_git for the git step (docs/migration/noko-step-union.md section 6).
+@(test)
+step_writers_follow_the_fanout_rules :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	PLUGIN :: `"kind":"plugin","plugin":{"id":"send"}`
+	WRITE :: `"kind":"records","records":{"op":"noko/kv-set","config":{"key":"k","value":"v"}}`
+	READ :: `"kind":"records","records":{"op":"noko/kv-get","config":{"key":"k"}}`
+	GIT :: `"kind":"git","git":{"op":"noko/git-commit","config":{"allowCommit":true,"commitMessageTemplate":"m","committedFilesTemplate":["a"]}}`
+	two := `{"itemsFrom":"","concurrency":2}`
+	one := `{"itemsFrom":"","concurrency":1}`
+	shared := `{"itemsFrom":"","concurrency":2,"writeOwnership":{"mode":"shared-workspace"}}`
+	read_only := `{"itemsFrom":"","concurrency":1,"writeOwnership":{"mode":"read-only"}}`
+	testing.expect_value(t, compiled_code(dynamic_source(two, PLUGIN)), Code.Invalid_Policy)
+	testing.expect_value(t, compiled_code(dynamic_source(one, PLUGIN)), Code.None)
+	testing.expect_value(t, compiled_code(dynamic_source(shared, PLUGIN)), Code.None)
+	testing.expect_value(t, compiled_code(dynamic_source(read_only, PLUGIN)), Code.Invalid_Policy)
+	testing.expect_value(t, compiled_code(dynamic_source(read_only, WRITE)), Code.Invalid_Policy)
+	testing.expect_value(t, compiled_code(dynamic_source(two, WRITE)), Code.None)
+	testing.expect_value(t, compiled_code(dynamic_source(read_only, READ)), Code.None)
+	testing.expect_value(t, compiled_code(dynamic_source(one, GIT)), Code.Role_Conflict)
+
+	// One plan with a plugin fan-out and a git step after its join: the git
+	// rule passes there and the fan-out rule still refuses.
+	both, _ := strings.replace(dynamic_source(two, PLUGIN), `{"id":"j","kind":"pass"}`, `{"id":"j",` + GIT + `}`, 1, context.temp_allocator)
+	testing.expect_value(t, compiled_code(both), Code.Invalid_Policy)
+	held, _ := strings.replace(dynamic_source(shared, PLUGIN), `{"id":"j","kind":"pass"}`, `{"id":"j",` + GIT + `}`, 1, context.temp_allocator)
+	testing.expect_value(t, compiled_code(held), Code.None)
+}

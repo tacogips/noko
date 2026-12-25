@@ -121,11 +121,18 @@ enumerate_active :: proc(o: ^Owner, caller: Caller, a: mem.Allocator) -> (result
  record, re := read_authority(o.root.config_fd, "catalog.authority")
  if re != .None || record.authority != o.root.authority || record.identity != identity { return {}, .Corrupt }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
- defer if sql_rollback(o.db) != .None {
+ local, failure := enumerate_active_in_transaction(o, a)
+ if sql_rollback(o.db) != .None {
   o.quarantined = true
-  release_published(&result)
-  err = .Unknown
+  release_published(&local)
+  return {}, .Unknown
  }
+ if failure != .None { release_published(&local); return {}, failure }
+ return local, .None
+}
+
+@(private)
+enumerate_active_in_transaction :: proc(o: ^Owner, a: mem.Allocator) -> (result: Published_Set, err: Error) {
  if e := sql_check_authority(o.db, o.root.authority); e != .None { return {}, e }
  commit, ce := read_integer(o.db, "SELECT high_water FROM meta WHERE singleton=1")
  if ce != .None { return {}, ce }

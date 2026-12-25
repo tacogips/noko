@@ -30,7 +30,11 @@ Node_Kind :: enum u8 {
 	Command = 4,
 	Sleep   = 5,
 	Data    = 6,
+	Records = 7,
+	Plugin  = 8,
 	Container = 9,
+	Workflow = 10,
+	Git     = 11,
 }
 
 Succ_Kind :: enum u8 {
@@ -51,7 +55,7 @@ Node :: struct {
 	kind: Node_Kind,
 	text: Span,
 	access: agentaccess.Access, // agent and command nodes; zero elsewhere
-	repeatable: bool, // command nodes that may run again after a lost attempt
+	repeatable: bool, // command and plugin nodes that may run again after a lost attempt
 }
 
 Step :: struct {
@@ -87,8 +91,12 @@ Plan :: struct {
 	agents:   int, // number of agent steps
 	commands: int, // number of command steps
 	containers: int, // number of container steps
+	records:  int, // number of records steps
+	plugins:  int, // number of plugin steps
+	calls:    int, // number of workflow call steps (flowplan/local)
 	versioned: int, // number of steps whose kind needs version 4 records
 	dynamics: int, // number of dynamic fan-out sources (dynamic.odin)
+	gits, pushes: int, // number of git steps, and of those the push steps
 	admitted: bool,
 	a:        mem.Allocator,
 }

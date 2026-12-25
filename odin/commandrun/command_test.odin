@@ -233,3 +233,17 @@ guard_decisions_are_the_whole_table :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, pairs, 28)
 }
+
+@(test)
+the_sink_sees_every_byte :: proc(t: ^testing.T) {
+	seen := 0
+	c := new(Capture)
+	defer free(c)
+	c.sink = proc(ctx: rawptr, data: []u8) {(^int)(ctx)^ += len(data)}
+	c.sink_ctx = &seen
+	part: [3000]u8
+	for _ in 0 ..< 3 {capture_add(c, part[:])}
+	testing.expect_value(t, seen, 9000)
+	testing.expect_value(t, c.n, CAPTURE_BYTES)
+	testing.expect_value(t, c.total, u64(9000))
+}

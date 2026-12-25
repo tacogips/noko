@@ -9,6 +9,7 @@ import "core:testing"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import fp "../../flowplan"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import window "../../../vendor/emaki/odin/gekko/window"
@@ -799,4 +800,14 @@ allocation_failures :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	}
 	testing.expect(t, passed)
+}
+
+// Every stored kind has a title, and only a literal is shown as text.
+@(test)
+each_stored_kind_has_a_title :: proc(t: ^testing.T) {
+	for kind in fp.Node_Kind {
+		shown := step_kind({kind = kind})
+		testing.expectf(t, kind_title(shown) != "", "%v has no title", kind)
+		testing.expectf(t, (kind_title(shown) == "Text") == (kind == .Literal), "%v is shown as %s", kind, kind_title(shown))
+	}
 }

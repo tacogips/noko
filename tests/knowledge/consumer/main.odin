@@ -10,6 +10,7 @@ import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import kn "../../../odin/knowledge"
@@ -344,31 +345,161 @@ case_policy :: proc() {
 	check(store.apply(w.h, w.ver, ai, kn.Edit{id = 1, expected_revision = 1, markdown = "x"}).reason == .Denied, "AI cannot edit User notes")
 }
 
-Race :: struct {
-	dir:    i32,
-	id:     kn.Note_ID,
-	ver:    u64,
-	reason: kn.Reason,
+// Holds the winner inside store.apply, under the directory lock: the first
+// allocation of a gated apply is made by the reload after the lock is taken.
+Gate :: struct {
+	passed:  bool, // only the gated worker uses it
+	held:    bool, // read by the controller after holding
+	holding: sync.Sema,
+	release: sync.Sema,
 }
 
-race_worker :: proc(t: ^thread.Thread) {
-	r := cast(^Race)t.data
+gate_alloc :: proc(allocator_data: rawptr, mode: mem.Allocator_Mode, size: int, alignment: int, old_memory: rawptr, old_size: int, location: runtime.Source_Code_Location) -> ([]byte, mem.Allocator_Error) {
+	g := cast(^Gate)allocator_data
+	if !g.passed && (mode == .Alloc || mode == .Alloc_Non_Zeroed) {
+		g.passed, g.held = true, true
+		sync.sema_post(&g.holding)
+		sync.sema_wait(&g.release)
+	}
+	backing := runtime.heap_allocator()
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// One contender with its own handle. The controller sets the inputs before the
+// thread starts, reads an outcome only after the post that follows it, and owns
+// the struct until the join.
+Race :: struct {
+	dir:       i32,
+	id:        kn.Note_ID,
+	ver:       u64,
+	budget:    int, // first attempt repeats while Busy, up to this many calls
+	gate:      ^Gate, // lifetime: owned by race(), which joins the worker first
+	ready:     sync.Sema,
+	start:     sync.Sema,
+	reported:  sync.Sema,
+	resume:    sync.Sema,
+	cancelled: bool, // set before start and resume are posted
+	retry:     bool, // set before resume is posted
+	open:      kn.Reason,
+	first:     kn.Reason,
+	final:     kn.Reason,
+	attempts:  int,
+}
+
+race_apply :: proc(r: ^Race, h: ^store.Store) -> kn.Reason {
+	a := runtime.heap_allocator()
+	if r.gate != nil {a = mem.Allocator{data = r.gate, procedure = gate_alloc}}
+	r.attempts += 1
+	return store.apply(h, r.ver, user(), kn.Create{id = r.id, library = "lib", notebook = "book", markdown = "# race"}, a).reason
+}
+
+race_worker :: proc(r: ^Race) {
 	h, why := store.open(r.dir, runtime.heap_allocator())
-	if why != .None {
-		r.reason = why
-		return
+	r.open = why
+	sync.sema_post(&r.ready)
+	sync.sema_wait(&r.start)
+	if why == .None && !r.cancelled {
+		for _ in 0 ..< r.budget {
+			r.first = race_apply(r, h)
+			if r.first != .Busy {break}
+			posix.sched_yield()
+		}
+		r.final = r.first
 	}
-	defer store.close(h)
-	for _ in 0 ..< 100000 {
-		res := store.apply(h, r.ver, user(), kn.Create{id = r.id, library = "lib", notebook = "book", markdown = "# race"}, runtime.heap_allocator())
-		r.reason = res.reason
-		if res.reason != .Busy {return}
-		posix.sched_yield()
+	// A gated worker that never reached the gate must not strand the controller.
+	if r.gate != nil {sync.sema_post(&r.gate.holding)}
+	sync.sema_post(&r.reported)
+	sync.sema_wait(&r.resume)
+	if r.retry {r.final = race_apply(r, h)}
+	if why == .None {store.close(h)}
+}
+
+SPIN_BUDGET :: 100000
+
+// Two concurrent first attempts at one version on independent handles. A Busy
+// contender tries once more, only after its peer reported success: that call
+// has returned, so its lock is released. With forced set, the first contender
+// is held under the lock while the second exhausts the spin budget.
+race :: proc(dir: i32, forced: bool) -> (winner: kn.Note_ID) {
+	gate: Gate
+	races := [2]Race{{dir = dir, id = 10, ver = 2, budget = 1}, {dir = dir, id = 11, ver = 2, budget = 1}}
+	if forced {
+		races[0].gate = &gate
+		races[1].budget = SPIN_BUDGET
 	}
+	threads: [2]^thread.Thread
+	started := true
+	for &r, i in races {
+		// lifetime: races and gate outlive both threads, joined below
+		threads[i] = thread.create_and_start_with_poly_data(&r, race_worker)
+		if threads[i] == nil {
+			started = false
+			break
+		}
+	}
+	for &r, i in races {
+		if threads[i] == nil {continue}
+		sync.sema_wait(&r.ready)
+		r.cancelled = !started
+	}
+	if started && forced {
+		sync.sema_post(&races[0].start)
+		sync.sema_wait(&gate.holding)
+		sync.sema_post(&races[1].start)
+		sync.sema_wait(&races[1].reported) // the winner is still held
+		sync.sema_post(&gate.release)
+		sync.sema_wait(&races[0].reported)
+	} else {
+		for &r, i in races {
+			if threads[i] != nil {sync.sema_post(&r.start)}
+		}
+		for &r, i in races {
+			if threads[i] != nil {sync.sema_wait(&r.reported)}
+		}
+	}
+	// Contention is retried, never counted: the peer's success is confirmed first.
+	for &r, i in races {
+		if threads[i] == nil {continue}
+		r.retry = r.first == .Busy && races[1 - i].first == .None
+		sync.sema_post(&r.resume)
+	}
+	for t in threads {
+		if t == nil {continue}
+		thread.join(t)
+		thread.destroy(t)
+	}
+	check(started, "race threads start")
+	for r in races {
+		fmt.println("race forced", forced, "id", r.id, "open", r.open, "first", r.first, "final", r.final, "attempts", r.attempts)
+	}
+	for r in races {
+		check(r.open == .None, "contender opens")
+		check(r.first == .None || r.first == .Stale_Version || r.first == .Busy, "expected first outcome")
+	}
+	if forced {
+		check(gate.held, "winner held inside apply")
+		check(races[1].first == .Busy && races[1].attempts >= SPIN_BUDGET, "busy through the whole spin budget under exclusion")
+		check(races[0].first == .None, "held writer succeeds")
+	}
+	wins, stale := 0, 0
+	for r in races {
+		if r.final == .None {
+			wins += 1
+			winner = r.id
+		}
+		if r.final == .Stale_Version {stale += 1}
+	}
+	check(wins == 1 && stale == 1, "one winner, one stale")
+	return
 }
 
 case_stale_writers :: proc() {
-	dir := fresh_dir("writers")
+	stale_writer_case("writers", false)
+	stale_writer_case("writers-contended", true)
+}
+
+stale_writer_case :: proc(name: string, forced: bool) {
+	dir := fresh_dir(name)
 	one := open_w(dir)
 	two := open_w(dir)
 	defer store.close(one.h)
@@ -386,24 +517,21 @@ case_stale_writers :: proc() {
 	check(run(&one, kn.Edit{id = 1, expected_revision = 7, markdown = "# x"}).reason == .Stale_Revision, "stale revision")
 
 	// Two racing writers from one version: exactly one wins.
-	racers := [2]Race{{dir = dir, id = 10, ver = 2}, {dir = dir, id = 11, ver = 2}}
-	threads: [2]^thread.Thread
-	for i in 0 ..< 2 {
-		threads[i] = thread.create(race_worker)
-		threads[i].data = &racers[i]
-		thread.start(threads[i])
-	}
-	for i in 0 ..< 2 {
-		thread.join(threads[i])
-		thread.destroy(threads[i])
-	}
-	wins, stale := 0, 0
-	for r in racers {
-		if r.reason == .None {wins += 1}
-		if r.reason == .Stale_Version {stale += 1}
-	}
-	check(wins == 1 && stale == 1, "one winner, one stale")
+	winner := race(dir, forced)
 	check(version_of(one.h) == 3, "exactly one more version")
+	reopened, why := store.open(dir)
+	check(why == .None, "reopen after race")
+	defer store.close(reopened)
+	listed, lrc := store.list(reopened, user(), kn.Filter{}, 0, 10)
+	check(lrc == .None && len(listed.rows) == 3, "two original notes and one racer")
+	kn.page_release(&listed, context.allocator)
+	for id in ([?]kn.Note_ID{1, 2, 10, 11}) {
+		title, _, trc := title_of(reopened, id)
+		if id == 1 {check(trc == .None && title == "first", "first note kept")}
+		if id == 2 {check(trc == .None && title == "late", "second note kept")}
+		if id >= 10 {check(trc == (kn.Reason.None if id == winner else .Missing), "only the winner is stored")}
+		delete(title)
+	}
 }
 
 case_faults :: proc() {

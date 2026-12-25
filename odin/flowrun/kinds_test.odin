@@ -120,3 +120,27 @@ job_clock_is_the_pool_clock :: proc(t: ^testing.T) {
 	_, known := job_now_ms(nil)
 	testing.expect(t, !known)
 }
+
+@(test)
+records_steps_repeat_only_when_marked :: proc(t: ^testing.T) {
+	traits := kind_traits(.Records)
+	testing.expect(t, traits.input && traits.recorded && traits.evidence && traits.versioned)
+	testing.expect(t, traits.repeat == .Declared && traits.limit == 65536)
+	plan := new(Plan)
+	defer free(plan)
+	plan.nodes[0] = {kind = .Records}
+	plan.nodes[1] = {kind = .Records, repeatable = true}
+	plan.steps[1].node = 1
+	testing.expect(t, !plan_repeatable(plan, 0))
+	testing.expect(t, plan_repeatable(plan, 1))
+}
+
+@(test)
+git_traits_and_limit :: proc(t: ^testing.T) {
+	step := kind_traits(.Git)
+	testing.expect(t, step.input && step.recorded && step.evidence && step.versioned)
+	// Declared: it has outside effects and repeats only because it reconciles.
+	testing.expect(t, step.repeat == .Declared && step.limit == 65536)
+	testing.expect_value(t, result_limit(.Git, 0), 65536)
+	testing.expect_value(t, result_limit(.Git, 1), 4096)
+}

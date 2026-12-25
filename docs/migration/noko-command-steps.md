@@ -876,9 +876,13 @@ production replay, stored fixtures, the base-binary check, mutation controls and
 `verify:command-steps`.
 
 Audit row N02 (a workflow step can run a command) is **met for the durable run only**. The
-`noko-workflow`, `noko-runner` row stays PARTIAL: container, plugin, projection, dynamic and
-external fan-out (N26 to N30) are not built. Sleep and data steps (N25) are written but not yet
-built or tested, see [the N25 status](noko-data-steps.md#implementation-status-2026-12-26).
+`noko-workflow`, `noko-runner` row stays PARTIAL: projection and external fan-out are not built.
+The durable run now has these step kinds: agent, command, sleep, data, records (key-value, page state,
+cache, memory and routines), plugin, container, git and workflow call, plus fan-out over the items of a
+step result. All but agent and command are written and not yet built or tested as one set, see
+[the combined slice](noko-step-union.md), [N25](noko-data-steps.md#implementation-status-2026-12-26),
+[N26](noko-state-steps.md#implementation-status-2026-12-26) and
+[N30](noko-workflow-calls.md#implementation-status-2026-12-26).
 
 Differences from the design above:
 

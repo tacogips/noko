@@ -104,10 +104,21 @@ registry_summaries :: proc(o: ^Owner, caller: Caller, with_source: bool, a: mem.
  if !caller.read || (with_source && !caller.source) || !valid_principal(caller.principal) { return nil, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined { return nil, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return nil, e }
+ local, failure := registry_summaries_in_transaction(o, with_source, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_registry_summaries(local, a)
+  return nil, .Unknown
+ }
+ if failure != .None { release_registry_summaries(local, a); return nil, failure }
+ return local, .None
+}
+
+@(private)
+registry_summaries_in_transaction :: proc(o: ^Owner, with_source: bool, a: mem.Allocator) -> (result: []Registry_Summary, err: Error) {
  items := make([dynamic]Registry_Summary, a)
  success := false
  defer if !success { release_registry_summaries(items[:], a) }
- defer if sql_rollback(o.db) != .None { o.quarantined = true; success = false; result = nil; err = .Unknown }
  if e := sql_check_authority(o.db, o.root.authority); e != .None { return nil, e }
  if e := check_layout(o.db, o.root.authority); e != .None { return nil, e }
  stmt, se := sql_prepare(o.db, "SELECT id FROM heads WHERE live=1 AND ownership=1 ORDER BY id COLLATE BINARY")

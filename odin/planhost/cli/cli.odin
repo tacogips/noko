@@ -322,7 +322,7 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 	case .Out_Of_Memory: return workflow_line(h, "out_of_memory", 1)
 	case .Limit:         return strict_line(h, ph.limit_diagnostic())
 	}
-	plan, diag := open_for(snap.bytes, ph.run_caps(check_agent, check_agent), a, windows)
+	plan, diag := open_for(snap.bytes, ph.run_caps(check_agent, check_agent, true), a, windows)
 	wipe_snapshot(snap, a)
 	if diag.code != .None { return strict_line(h, diag) }
 

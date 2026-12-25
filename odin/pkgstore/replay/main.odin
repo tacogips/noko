@@ -6,6 +6,7 @@ package main
 import "core:fmt"
 import "core:mem"
 import "core:os"
+import "core:reflect"
 import store "../../pkgstore"
 import q "../../../vendor/raven/quint-odin"
 
@@ -138,7 +139,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		synced = store.is_synced(state, lock_digest),
 		rows_match = a.rows,
 	})
-	s.outcome, s.reason = fmt.aprint(outcome), fmt.aprint(reason)
+	s.outcome, s.reason = reflect.enum_string(outcome), reflect.enum_string(reason)
 	if outcome != .Committed {return true}
 	if verb == .Install || verb == .Update || verb == .Remove {
 		publication := store.Publication.Durable
