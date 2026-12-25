@@ -730,7 +730,7 @@ for mode in $check_modes; do
   for row in appscreens/flows/canvas:10 appscreens/flows:15; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -738,7 +738,7 @@ for mode in $check_modes; do
   odin build odin/cmd/noko-app -vet -vet-packages:main,flows_screen,flowcanvas -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_workflows/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_workflows/mutants.py "$d/mutants"
+python -B tests/app_workflows/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

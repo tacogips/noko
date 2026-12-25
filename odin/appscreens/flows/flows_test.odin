@@ -2,6 +2,7 @@
 #+build darwin
 package flows_screen
 
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
@@ -1544,6 +1545,174 @@ allocation_failures :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	}
 	testing.expect(t, passed)
+}
+
+// Refuses one allocation, the `refuse`th, and allows every later one.
+@(private = "file")
+Once :: struct {
+	backing:      mem.Allocator,
+	refuse, seen: int,
+}
+
+@(private = "file")
+once_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	x := (^Once)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		x.seen += 1
+		if x.seen - 1 == x.refuse {return nil, .Out_Of_Memory}
+	}
+	return x.backing.procedure(x.backing.data, mode, size, alignment, old, old_size, location)
+}
+
+// The destination's first allocation arms the scratch allocator, which then
+// refuses one growth past 64 bytes and allows everything else. Arming there
+// leaves the JSON parse alone.
+@(private = "file")
+Growth :: struct {
+	backing:        mem.Allocator,
+	armed, refused: bool,
+}
+
+@(private = "file")
+arming_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	x := (^Growth)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		x.armed = true
+	}
+	return x.backing.procedure(x.backing.data, mode, size, alignment, old, old_size, location)
+}
+
+@(private = "file")
+growth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	x := (^Growth)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if x.armed && !x.refused && size > 64 {
+			x.refused = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return x.backing.procedure(x.backing.data, mode, size, alignment, old, old_size, location)
+}
+
+// A joined list is whole or cut at a character, never a part that a refused
+// allocation left behind, and a bad item past the cut still refuses it.
+@(test)
+joined_list_is_bounded :: proc(t: ^testing.T) {
+	long: [600]u8
+	for &c in long {c = 'x'}
+	xs := string(long[:])
+	object :: proc(t: ^testing.T, items: ..string) -> (row: json.Object, made: bool) {
+		list, jerr := strings.join(items, ",", context.temp_allocator)
+		if !testing.expect(t, jerr == nil) {return}
+		text, cerr := strings.concatenate({`{"d":[`, list, `]}`}, context.temp_allocator)
+		if !testing.expect(t, cerr == nil) {return}
+		value, perr := json.parse_string(text, .JSON, true, context.temp_allocator)
+		if !testing.expectf(t, perr == .None, "%s: %v", text, perr) {return}
+		row, made = value.(json.Object)
+		testing.expectf(t, made, "%s is no object", text)
+		return
+	}
+	quoted :: proc(t: ^testing.T, text: string) -> (string, bool) {
+		out, err := strings.concatenate({`"`, text, `"`}, context.temp_allocator)
+		return out, testing.expect(t, err == nil)
+	}
+	// What comes before "é" and what is kept of it: ", é" is 4 bytes and the
+	// limit is 480.
+	cases := [?]struct {
+		first:     int,
+		tail_kept: string,
+	}{{476, ", é"}, {477, ", "}, {478, ", "}, {479, ","}, {480, ""}, {600, ""}}
+	for c in cases {
+		first, quoted_ok := quoted(t, xs[:c.first])
+		if !quoted_ok {return}
+		row, made := object(t, first, `"é"`)
+		if !made {return}
+		want, werr := strings.concatenate({xs[:min(c.first, 480)], c.tail_kept}, context.temp_allocator)
+		if !testing.expect(t, werr == nil) {return}
+		got, ok := joined_of(row, "d", context.temp_allocator)
+		testing.expectf(t, ok && got == want, "%d: %d bytes, want %d", c.first, len(got), len(want))
+	}
+	// A wrong type after the cut.
+	whole, quoted_ok := quoted(t, xs)
+	if !quoted_ok {return}
+	tail, tail_made := object(t, whole, "7")
+	if !tail_made {return}
+	_, typed := joined_of(tail, "d", context.temp_allocator)
+	testing.expect(t, !typed)
+	// Absent and null are empty. Another type is refused.
+	row, made := object(t)
+	if !made {return}
+	got, ok := joined_of(row, "other", context.temp_allocator)
+	testing.expect(t, ok && got == "")
+	value, perr := json.parse_string(`{"n":null,"s":"a"}`, .JSON, true, context.temp_allocator)
+	if !testing.expect(t, perr == .None) {return}
+	other, is_object := value.(json.Object)
+	if !testing.expect(t, is_object) {return}
+	got, ok = joined_of(other, "n", context.temp_allocator)
+	testing.expect(t, ok && got == "")
+	_, ok = joined_of(other, "s", context.temp_allocator)
+	testing.expect(t, !ok)
+	// One allocation, the copy that is kept. Refused it refuses, and then works.
+	row, made = object(t, `"lib"`, `"other"`)
+	if !made {return}
+	// lifetime: once is a local of this test; a borrows it for the two calls below.
+	once := Once{context.temp_allocator, 0, 0}
+	a := mem.Allocator{once_proc, &once}
+	got, ok = joined_of(row, "d", a)
+	testing.expect(t, !ok && got == "")
+	got, ok = joined_of(row, "d", a)
+	testing.expect(t, ok && got == "lib, other")
+	testing.expect_value(t, once.seen, 2)
+
+	// The hook by itself: a 64-byte builder that cannot grow keeps what fits,
+	// and the next allocation works.
+	// lifetime: probe is a local of this test, borrowed by hooked while it runs.
+	probe := Growth{backing = context.temp_allocator, armed = true}
+	hooked := mem.Allocator{growth_proc, &probe}
+	b, berr := strings.builder_make(0, 64, hooked)
+	if !testing.expect(t, berr == nil) {return}
+	strings.write_string(&b, "lib, ")
+	written, short := strings.write_string(&b, xs)
+	testing.expect(t, probe.refused && short == .Out_Of_Memory)
+	testing.expect_value(t, written, 59)
+	after, after_err := make([]u8, 128, hooked)
+	testing.expect(t, after_err == nil && len(after) == 128)
+
+	// A scratch that cannot grow while a listing is read must not shorten what
+	// is kept: "lib, " and 475 of the x make 480 bytes.
+	text, terr := strings.concatenate({`{"packages":[{"name":"app","dependencies":["lib","`, xs, `"]}]}`}, context.temp_allocator)
+	if !testing.expect(t, terr == nil) {return}
+	wanted: [480]u8
+	copy(wanted[:], "lib, ")
+	for &c in wanted[5:] {c = 'x'}
+	// lifetime: growth is a local of this test; both allocators borrow it only
+	// while parse_listing runs, and the rows live in the temporary allocator.
+	growth := Growth{backing = context.temp_allocator}
+	rows, cut_off, parsed := parse_listing(text, .Installed, {arming_proc, &growth}, {growth_proc, &growth})
+	testing.expect(t, growth.armed)
+	if !testing.expect(t, parsed && !cut_off && len(rows) == 1) {return}
+	testing.expectf(t, rows[0].needs == string(wanted[:]), "kept %d bytes, want 480", len(rows[0].needs))
+}
+
+// A listing with a bad item late in a list keeps the last good rows.
+@(test)
+malformed_tail_keeps_rows :: proc(t: ^testing.T) {
+	f := Fake{listings = #partial {.Installed = INSTALLED_APP}}
+	defer fake_done(&f)
+	r, ready := opened(t, &f)
+	if !ready {return}
+	defer reader_close(r)
+	if _, ok := settle(t, r); !ok {return}
+	f.listings[.Installed] = `{"packages":[{"name":"app","version":"2.0.0","dependencies":["lib",7]}]}`
+	f.stamps[.Installed] += 1
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, data.notes[.Installed].problem, CANNOT_READ_PACKAGES)
+	if !testing.expect_value(t, len(data.packages), 1) {return}
+	testing.expect_value(t, data.packages[0].installed, "1.0.0")
 }
 
 // ---- fixtures ----------------------------------------------------------------

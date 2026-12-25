@@ -5,6 +5,7 @@
 package operations_screen
 
 import appshell "../../appshell"
+import runs_screen "../runs"
 
 // Test only. Empty in every shipped build.
 MUTANT :: #config(OPERATIONS_SCREEN_MUTANT, "")
@@ -26,6 +27,7 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	uses = runs_screen.ID,
 }
 
 MAX_TAIL :: 64 * 1024

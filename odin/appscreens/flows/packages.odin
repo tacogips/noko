@@ -49,24 +49,26 @@ text_of :: proc(row: json.Object, key: string, limit: int, a: mem.Allocator) -> 
 	return "", false
 }
 
-// The string list joined with ", " and cut. False for another type.
+// The string list joined with ", " and cut to MAX_JOINED bytes. Every item is
+// checked, also those past the cut. False for another type or no memory.
 @(private)
-joined_of :: proc(row: json.Object, key: string, a, scratch: mem.Allocator) -> (string, bool) {
+joined_of :: proc(row: json.Object, key: string, a: mem.Allocator) -> (string, bool) {
 	value, has := row[key]
 	if !has {return "", true}
 	if _, none := value.(json.Null); none {return "", true}
 	list, is_list := value.(json.Array)
 	if !is_list {return "", false}
-	b, err := strings.builder_make(0, 64, scratch)
-	if err != nil {return "", false}
+	// Fixed, with room for the character that the cut falls into: the only
+	// allocation is the kept result.
+	joined: [MAX_JOINED + utf8.UTF_MAX]u8
+	n := 0
 	for item, i in list {
 		s, is_text := item.(json.String)
 		if !is_text {return "", false}
-		if strings.builder_len(b) > MAX_JOINED {continue}
-		if i > 0 {strings.write_string(&b, ", ")}
-		strings.write_string(&b, string(s))
+		if i > 0 {n += copy(joined[n:], ", ")}
+		n += copy(joined[n:], string(s))
 	}
-	return keep(cut(strings.to_string(b), MAX_JOINED), a)
+	return keep(cut(string(joined[:n]), MAX_JOINED), a)
 }
 
 @(private)
@@ -101,14 +103,14 @@ parse_listing :: proc(text: string, listing: Listing, a, scratch: mem.Allocator)
 		if !kept {return}
 		r.version = text_of(row, "version", max(int), a) or_return
 		if listing == .Installed {
-			r.needs = joined_of(row, "dependencies", a, scratch) or_return
+			r.needs = joined_of(row, "dependencies", a) or_return
 		} else {
 			r.directory = text_of(row, "directory", max(int), a) or_return
 			r.kind = text_of(row, "kind", max(int), a) or_return
 			r.title = text_of(row, "title", MAX_JOINED, a) or_return
 			r.description = text_of(row, "description", MAX_JOINED, a) or_return
-			r.workflows = joined_of(row, "workflowIds", a, scratch) or_return
-			r.tags = joined_of(row, "tags", a, scratch) or_return
+			r.workflows = joined_of(row, "workflowIds", a) or_return
+			r.tags = joined_of(row, "tags", a) or_return
 		}
 		if _, e := append(&out, r); e != nil {return}
 	}

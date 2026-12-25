@@ -32,6 +32,8 @@ Probe :: struct {
 	lost:        bool, // an event could not be recorded; the history is incomplete
 	hide_first:  bool,
 	break_build: bool,
+	redraw:      bool, // every event asks for a redraw
+	builds:      int,
 	menu_rows:   int,
 	badge:       int,
 	menu_calls:  int,
@@ -52,6 +54,7 @@ probe_destroy :: proc(state: rawptr, a: mem.Allocator) {}
 @(private = "file")
 probe_build :: proc(state: rawptr, v: ^View, f: ^Frame) {
 	p := (^Probe)(state)
+	p.builds += 1
 	if !p.hide_first {
 		frame_target(f, {v.area.left + 10, 100, 100, 30}, {1, 1}, v.theme.subtle)
 	}
@@ -67,7 +70,7 @@ probe_event :: proc(state: rawptr, v: ^View, e: Event) -> bool {
 	p := (^Probe)(state)
 	n, err := append(&p.seen, Seen{section = v.section, kind = e.kind, target = e.target, key = e.key, open = e.open})
 	if err != nil || n != 1 {p.lost = true}
-	return false
+	return p.redraw
 }
 
 @(private = "file")
@@ -1077,4 +1080,141 @@ build_failure_keeps_scene :: proc(t: ^testing.T) {
 	testing.expect(t, !view_presented(&view))
 	shell_shown(r.sh)
 	testing.expect(t, view_presented(&view))
+}
+
+// A read of a section that ends without a snapshot: Failed with a problem, or
+// Unchanged, which clears it.
+@(private = "file")
+read_without_data :: proc(hub: ^appmodel.Hub, section: int, status: appmodel.Read_Status) -> bool {
+	snapshot, draft, ok := appmodel.snapshot_begin(hub)
+	if !ok {return false}
+	problem: appmodel.Problem
+	appmodel.problem_set(&problem, "broken")
+	appmodel.read_complete(hub, section, snapshot, draft, status, problem)
+	return true
+}
+
+// Data and health of a section that is not shown are delivered and reach the
+// menu, but nothing is built, though the handler asks for a redraw.
+@(test)
+other_data_is_not_drawn :: proc(t: ^testing.T) {
+	r: Rig
+	if !rig_open(t, &r, 2) {return}
+	defer rig_close(&r)
+	r.probe.redraw, r.probe.menu_rows = true, 1
+	shell_build(r.sh, 1380, 840)
+	builds, generation, labels := r.probe.builds, r.sh.generation, r.sh.frame.label_count
+	menus := r.probe.menu_calls
+
+	if !testing.expect(t, publish_number(r.hub, 1)) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	if !expect_count(t, &r.probe, .Data, 1) {return}
+	delivered, ok := expect_last(t, &r.probe)
+	if !ok {return}
+	testing.expect_value(t, delivered.section, 1)
+	testing.expect(t, r.probe.menu_calls > menus)
+	testing.expect(t, !r.sh.dirty)
+	if !testing.expect(t, read_without_data(r.hub, 1, .Failed)) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	if !expect_count(t, &r.probe, .Data, 2) {return}
+	testing.expect(t, !r.sh.dirty)
+	shell_build(r.sh, 1380, 840)
+	testing.expect_value(t, r.probe.builds, builds)
+	testing.expect_value(t, r.sh.generation, generation)
+	testing.expect_value(t, r.sh.frame.label_count, labels)
+
+	// The data of the shown section is drawn.
+	if !testing.expect(t, publish_number(r.hub, 0)) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, r.sh.dirty)
+	shell_build(r.sh, 1380, 840)
+
+	// A screen that reads the other source is drawn for its data, failure and
+	// recovery.
+	r.sh.screens[0].uses = "b"
+	if !testing.expect(t, publish_number(r.hub, 1)) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, r.sh.dirty)
+	shell_build(r.sh, 1380, 840)
+	// The failure above still holds, so the recovery comes first.
+	for status in ([?]appmodel.Read_Status{.Unchanged, .Failed}) {
+		if !testing.expect(t, read_without_data(r.hub, 1, status)) {return}
+		_ = shell_turn({phase = .Live}, r.sh)
+		testing.expectf(t, r.sh.dirty, "%v", status)
+		shell_build(r.sh, 1380, 840)
+	}
+	// Switching to the updated section draws it.
+	shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
+	testing.expect(t, r.sh.dirty)
+}
+
+// The queued action, run and finished with code 0.
+@(private = "file")
+finish_next :: proc(t: ^testing.T, hub: ^appmodel.Hub) -> bool {
+	action, ok := appmodel.hub_begin_action(hub)
+	if !testing.expect(t, ok) {return false}
+	appmodel.hub_finish_action(hub, action, 0)
+	return true
+}
+
+// A result for another section draws a frame only when the shown screen was
+// refused a post that this room now admits.
+@(test)
+outcome_draws_only_for_refusal :: proc(t: ^testing.T) {
+	r: Rig
+	if !rig_open(t, &r, 2) {return}
+	defer rig_close(&r)
+	shell_build(r.sh, 1380, 840)
+
+	r.probe.redraw = true
+	_, posted := appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) || !finish_next(t, r.hub) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	if !expect_count(t, &r.probe, .Outcome, 1) {return}
+	testing.expect(t, !r.sh.dirty)
+	r.probe.redraw = false
+
+	r.hub.room = 1
+	shown, hidden := view_of(r.sh, 0), view_of(r.sh, 1)
+	// The shown screen was refused: one frame, once.
+	_, posted = appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) {return}
+	_, posted = view_post(&shown, 1, 2)
+	testing.expect(t, !posted)
+	if !finish_next(t, r.hub) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, r.sh.dirty)
+	shell_build(r.sh, 1380, 840)
+	shell_shown(r.sh)
+	_, posted = appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) || !finish_next(t, r.hub) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, !r.sh.dirty)
+
+	// A frame shown after the refusal asked again, so it is forgotten.
+	_, posted = appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) {return}
+	_, posted = view_post(&shown, 1, 2)
+	testing.expect(t, !posted)
+	r.sh.dirty = true
+	shell_build(r.sh, 1380, 840)
+	shell_shown(r.sh)
+	if !finish_next(t, r.hub) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, !r.sh.dirty)
+
+	// The refusal of a screen that is not shown draws nothing.
+	_, posted = appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) {return}
+	_, posted = view_post(&hidden, 1, 2)
+	testing.expect(t, !posted)
+	if !finish_next(t, r.hub) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, !r.sh.dirty)
+
+	// The shown screen's own result is drawn.
+	_, posted = view_post(&shown, 1, 2)
+	if !testing.expect(t, posted) || !finish_next(t, r.hub) {return}
+	_ = shell_turn({phase = .Live}, r.sh)
+	testing.expect(t, r.sh.dirty)
 }

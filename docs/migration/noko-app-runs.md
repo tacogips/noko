@@ -607,7 +607,9 @@ Top to bottom, 24 points in from the left:
 A private `tally(data: ^runs_screen.Data) -> Tally` makes the four counts and a fixed
 `[runs_screen.MAX_RUNS]u16` of indices for part 3 in one pass. `build` and the scroll
 event call it. Nothing is kept between calls, because the shell sends `Data` only to
-the section that changed and a borrowed row must not outlive a model update. The pass
+the section that changed and a borrowed row must not outlive a model update.
+Timeline and Operations name `runs` in `Screen.uses`, so a change of its data or
+health rebuilds them while they are shown. The pass
 is limited to 256 rows, and runs once for each publication of the Runs data: the
 screen keeps the counts and row indices with that publication's number.
 
@@ -1061,7 +1063,7 @@ for mode in $check_modes; do
   for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:24 appscreens/operations:16; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -1069,7 +1071,7 @@ for mode in $check_modes; do
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_runs/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_runs/mutants.py "$d/mutants"
+python -B tests/app_runs/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

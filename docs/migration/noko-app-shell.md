@@ -130,6 +130,7 @@ and one line. They need no change in the other packages of this slice.
   `Hub.pending`, or in `Model.current`, never in two places. A newer draft
   replaces and frees an untaken pending one.
 * **I3 No stale borrow.** The frame copies every text it draws. Taking a snapshot
+  of the shown section, or of a source that its screen reads (`Screen.uses`),
   marks the scene dirty, and a dirty scene is rebuilt before it is drawn.
 * **I4 Every accepted action gives exactly one outcome.** Queued, running and
   undelivered actions together never exceed `MAX_ACTIONS`, so an outcome always
@@ -417,6 +418,7 @@ Screen :: struct {
 	build:   proc(state: rawptr, v: ^View, f: ^Frame),
 	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
 	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
+	uses:    string, // id of another source that build reads, "" for none
 }
 
 // Valid for one call.
@@ -506,6 +508,13 @@ the size changed: `ui.begin_frame`, chrome, the active screen's `build`,
 target is gone. If a step fails, the label list is emptied, the earlier scene is
 drawn and the scene stays dirty. After a successful draw of a new build the
 active screen gets `Shown`.
+
+**What rebuilds.** Only the shown screen is drawn. Data or health of its section,
+or of the source named in `uses`, dirties the scene; other sections still get
+`Data` and still update the menu, and their wish to redraw is ignored. An outcome
+always reaches its screen. It dirties the scene when it is the shown screen's, or
+when that screen was refused a `view_post` (the queue was full) and the outcome
+has freed room; the next `Shown` then lets the screen ask again.
 
 **Input.** Pointer events go through `ui.input_down`, `input_move` and `input_up`.
 A `Click` is a release over the target that got the press. Hover does nothing.
@@ -891,8 +900,14 @@ clicks at the place of Cancel run: 0 calls, prompt closed); `problems`;
   creating anything below a private HOME. `noko-app` is never started without
   arguments in a check.
 
-**Mutation controls** (`mutants.py`): each must fail exactly the named tests, with
-a clean run before and after.
+**Mutation controls** (`mutants.py <dir> <kept test binaries>`): each must fail
+exactly the named tests, with a clean run before and after. The clean runs start
+the test binaries that the task compiled and kept, of the mode the mutants are
+built in; they compile nothing. `tests/app_shell/harness.py` is shared by the five
+app suites: it admits at most two jobs at once (fewer when `MISE_JOBS` says so),
+accepts only one complete test summary with the expected total, names and exit
+status, each failure row whole up to its line end, and compares file trees only after every listing and read worked.
+`harness_test.py` holds its controls.
 
 | Define | Defect | Must fail |
 | --- | --- | --- |
@@ -947,13 +962,14 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appshell/decide/replay -vet -o:none -out:"$d/confirm-replay"
 odin build odin/appmodel/replay -vet -o:none -out:"$d/feed-replay"
 python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$d/model"
+python -B tests/app_shell/harness_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   for row in appservice:11 appmodel:10 appshell/decide:8 appshell:16 appscreens/runs:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -961,7 +977,7 @@ for mode in $check_modes; do
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_shell/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_shell/mutants.py "$d/mutants"
+python -B tests/app_shell/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

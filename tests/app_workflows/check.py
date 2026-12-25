@@ -7,7 +7,6 @@ Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, noko-app is only started with --help, and no
 network is used: a registry URL is never opened.
 """
-from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import importlib.util
 import json
@@ -20,6 +19,9 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_LIMIT = 1800
 FLOWS = ROOT / "odin/appscreens/flows"
+
+sys.path.append(str(ROOT / "tests/app_shell"))
+from harness import close_to, equal, require, run_parts, snapshot  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("package_store_cli", ROOT / "tests/package_store/cli.py")
 store_cli = importlib.util.module_from_spec(SPEC)
@@ -36,15 +38,6 @@ WAVE = {"format": "noko-local-v1", "id": "wave", "entryStepId": "start",
         "transitions": [{"fromStepId": "start", "target": {
             "kind": "fanout", "targetStepId": "each", "joinStepId": "end",
             "fanoutDecl": {"items": ["a", "b"], "concurrency": 1}}}]}
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 def source():
@@ -115,15 +108,8 @@ def make_registry(path, names, dependencies=("lib",), versions=None):
 
 
 def tree(root):
-    """path -> (mode, size, mtime, bytes) below root."""
-    out = {}
-    if not root.exists():
-        return out
-    for path in sorted(root.rglob("*")):
-        st = path.lstat()
-        data = path.read_bytes() if path.is_file() and not path.is_symlink() else None
-        out[str(path.relative_to(root))] = (st.st_mode, st.st_size, st.st_mtime_ns, data)
-    return out
+    """path -> (mode, size, mtime, bytes or link target) below root, which must exist."""
+    return {name: (st.st_mode, st.st_size, st.st_mtime_ns, data) for name, (st, data) in snapshot(root).items()}
 
 
 def listing(workflows, packages, problems=("", "", "")):
@@ -276,11 +262,6 @@ def busy(box, driver, noko):
                 process.wait()
 
 
-def close_to(got, want, what):
-    require(len(got) == len(want) and all(abs(a - b) <= 1 for a, b in zip(got, want)),
-            f"{what}: got {got}, want {want}")
-
-
 def pixels(box, driver):
     shots = box.driver(box.home(), driver, "pixels")
     equal([(s["shot"], s["scale"]) for s in shots],
@@ -324,13 +305,7 @@ def run(driver, app, noko, directory):
         "busy": lambda: busy(Box(directory, "busy"), driver, noko),
         "entry": lambda: entry(Box(directory, "entry"), app),
     }
-    with ThreadPoolExecutor(3) as pool:
-        futures = {name: pool.submit(part) for name, part in parts.items()}
-        failed = {name: f.exception() for name, f in futures.items() if f.exception() is not None}
-    for name, error in failed.items():
-        print(f"--- {name}: {type(error).__name__}: {error}", flush=True)
-    require(not failed, f"failed parts: {sorted(failed)}")
-    print(f"app workflows: {', '.join(parts)} ok", flush=True)
+    run_parts("app workflows", parts)
 
 
 def main():

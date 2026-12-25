@@ -923,3 +923,67 @@ runs_notice_clears_the_tabs :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.run, u64(1))
 	testing.expect(t, drawn(&r, "12 replaced attempts are not shown."))
 }
+
+// A snapshot published while another screen is shown is drawn on switching, and
+// Runs data redraws this screen while it is shown.
+@(test)
+inactive_data_waits_for_switch :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !testing.expect(t, publish_runs(&r, .Nonterminal, 1)) {return}
+	draw(t, &r)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_1, modifiers = {.Command}})
+	draw(t, &r)
+	if !testing.expect(t, publish_omitted(&r, 1, 12)) {return}
+	testing.expect(t, !r.sh.dirty)
+	testing.expect(t, r.sh.model.current[1] != nil)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
+	testing.expect(t, r.sh.dirty)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "12 replaced attempts are not shown."))
+	if !testing.expect(t, publish_runs(&r, .Completed, 2, 1)) {return}
+	testing.expect(t, r.sh.dirty)
+}
+
+// The Runs section holds the only slot. Its result wakes the screen once, and
+// after the frame is shown the latest selection is asked for.
+@(test)
+refused_follow_wakes_once :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	r.hub.room = 1
+	_, posted := appmodel.hub_post(r.hub, 0, 0, 0)
+	if !testing.expect(t, posted) {return}
+	if !testing.expect(t, publish_runs(&r, .Completed, 2, 1)) {return}
+	draw(t, &r)
+	feed(t, &r) // the source is open: the follow is due and refused
+	draw(t, &r)
+	press(&r, 300, 130) // run 1
+	draw(t, &r)
+	press(&r, 300, 86) // run 2
+	draw(t, &r)
+	press(&r, 300, 130) // run 1
+	draw(t, &r)
+	testing.expect_value(t, r.hub.queued, 1)
+	turn(&r)
+	testing.expect(t, !r.sh.dirty)
+
+	other, took := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, took && other.section == 0) {return}
+	appmodel.hub_finish_action(r.hub, other, 0)
+	turn(&r)
+	testing.expect(t, r.sh.dirty)
+	testing.expect_value(t, r.hub.queued, 0) // not before the frame is shown
+	draw(t, &r)
+	testing.expect_value(t, r.hub.queued, 1)
+	want, _ := show_key(1, 0)
+	testing.expect_value(t, finish(t, &r), want)
+	draw(t, &r)
+	testing.expect_value(t, r.hub.queued, 0)
+}

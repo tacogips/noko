@@ -1240,8 +1240,28 @@ failed_reads_are_told :: proc(t: ^testing.T) {
 	testing.expect(t, !drawn(&r, PRIVATE_FOLDER) && drawn(&r, "alpha runs daily"))
 }
 
-// The other section holds the only slot. Its result frees the slot and reaches
-// this screen only as a redraw.
+// A result of the other section, with nothing refused here, builds nothing.
+@(test)
+unrelated_outcome_draws_nothing :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	r: Rig
+	if !rig_open(t, &r, &f, second = true) {return}
+	defer rig_close(&r)
+	if !rows_fed(t, &r, 1) {return}
+	draw(t, &r)
+	_, posted := appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) {return}
+	other, took := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, took) {return}
+	appmodel.hub_finish_action(r.hub, other, 0)
+	turn(&r)
+	testing.expect(t, !r.sh.dirty)
+}
+
+// The other section holds the only slot. Its result frees the slot, and this
+// screen, which was refused, is drawn once more.
 @(test)
 refused_detail_is_asked_again :: proc(t: ^testing.T) {
 	f := fake_make()

@@ -1,19 +1,19 @@
 """Mutation controls for the Instances and Settings screens: each seeded defect
 makes exactly its named tests fail; a clean run comes before and after.
 
-usage: mutants.py <dir>
+usage: mutants.py <dir> <binaries of the mode the mutants are built in>
 """
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 from pathlib import Path
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path += [str(ROOT / "tests/app_shell"), str(ROOT / "scripts")]
+sys.path.append(str(ROOT / "tests/app_shell"))
 
 import check  # noqa: E402
+import harness  # noqa: E402
 
-# failed_tests of the shell's mutation controls, whose file has this name too.
+# The replay control of the shell's mutation controls, whose file has this name too.
 _spec = importlib.util.spec_from_file_location("app_shell_mutants", ROOT / "tests/app_shell/mutants.py")
 shell = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(shell)
@@ -29,26 +29,6 @@ MUTANTS = [
 ]
 
 
-def clean(directory, when):
-    packages = sorted({m[2] for m in MUTANTS})
-
-    def one(package):
-        label = f"{when}-{package.replace('/', '-')}"
-        failed = shell.failed_tests(directory, label, package, None)
-        check.require(not failed, f"clean run of {package} failed: {failed}")
-
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(one, packages))
-
-
-def mutant(directory, entry):
-    define, value, package, expected = entry
-    label = f"{value}-{package.replace('/', '-')}"
-    failed = shell.failed_tests(directory, label, package, f"-define:{define}={value}")
-    check.equal(failed, sorted(expected), f"mutant {value} in {package}")
-    print(f"mutant {value} failed {', '.join(expected)} only", flush=True)
-
-
 def repeated_replay(directory):
     """The repeated request must also be caught by the replay of its trace."""
     traces = directory / "answered-waits"
@@ -61,13 +41,13 @@ def repeated_replay(directory):
 
 
 def main():
-    directory = Path(sys.argv[1]).resolve()
+    directory, binaries = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
     directory.mkdir(parents=True, mode=0o700)
-    clean(directory, "before")
-    with ThreadPoolExecutor(2) as pool:
-        list(pool.map(lambda entry: mutant(directory, entry), MUTANTS))
+    packages = [m[2] for m in MUTANTS]
+    harness.clean(binaries, directory, "before", packages)
+    harness.each(lambda entry: harness.mutant(directory, *entry), MUTANTS)
     repeated_replay(directory)
-    clean(directory, "after")
+    harness.clean(binaries, directory, "after", packages)
 
 
 if __name__ == "__main__":

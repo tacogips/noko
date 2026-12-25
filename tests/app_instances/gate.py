@@ -8,7 +8,6 @@ Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, noko-app is only asked for its help, the plan
 makes no agent call and every server listens on loopback.
 """
-from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
@@ -21,7 +20,7 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
 import check  # noqa: E402
-from check import Box, equal, private, quint, require  # noqa: E402
+from check import Box, equal, private, quint, require, run_parts  # noqa: E402
 
 check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
                        ["detail_run", "answered_waits_run", "stale_run", "back_and_forth_run", "full_hub_run"])
@@ -282,15 +281,14 @@ def run(driver, noko_app, noko, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
     driver, noko_app, noko = (Path(p).resolve() for p in (driver, noko_app, noko))
-    parts = [
-        lambda: instances_part(directory, driver, noko),
-        lambda: stop_part(directory, driver, noko),
-        lambda: profiles_part(directory, driver, noko),
-        lambda: workers_part(directory, driver, noko),
-        lambda: entry_part(directory, noko_app),
-    ]
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(lambda part: part(), parts))
+    parts = {
+        "instances": lambda: instances_part(directory, driver, noko),
+        "stop": lambda: stop_part(directory, driver, noko),
+        "profiles": lambda: profiles_part(directory, driver, noko),
+        "workers": lambda: workers_part(directory, driver, noko),
+        "entry": lambda: entry_part(directory, noko_app),
+    }
+    run_parts("app instances", parts)
 
 
 if __name__ == "__main__":

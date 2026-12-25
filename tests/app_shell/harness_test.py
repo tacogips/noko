@@ -1,0 +1,354 @@
+"""Controls of harness.py and of how the five app suites use it. Nothing here
+compiles or starts an Odin program: every run is a recorded fake.
+
+usage: harness_test.py
+"""
+from contextlib import redirect_stdout
+import importlib.util
+import io
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+import tomllib
+import unittest
+from unittest import mock
+
+sys.path.append(str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+from harness import COUNTS, ROOT  # noqa: E402
+import check_modes  # noqa: E402
+
+SUITES = ("app_shell", "app_instances", "app_runs", "app_topics", "app_workflows")
+# How long a pool gets to start a job beyond its width. One that is too wide
+# starts it at once.
+NOT_STARTED = 0.5
+
+
+def load(suite):
+    spec = importlib.util.spec_from_file_location(f"{suite}_mutants", ROOT / "tests" / suite / "mutants.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def output(total, failed=(), tail=None, name="appshell"):
+    """What the runner prints at the end of a run, written from core/testing."""
+    if tail is None:
+        if not failed:
+            tail = "All tests were successful."
+        elif len(failed) == total:
+            tail = "All tests failed."
+        else:
+            tail = f"{len(failed)} test{'' if len(failed) == 1 else 's'} failed."
+    lines = ["[ERROR] --- - a log line", f"Finished {total} tests in 12.5ms. \x1b[32m{tail}\x1b[0m"]
+    lines += [f" - {name}.{test}    \texpected 1" for test in failed]
+    if failed and len(failed) != total:
+        lines += ["", "To run only the failed tests, use:", f"\t-define:ODIN_TEST_NAMES={name}.{failed[0]},"]
+    return "\n".join(lines) + "\n"
+
+
+def read(text, code):
+    return harness.read_summary(text, code, "appshell", 3, "control")
+
+
+class Reader(unittest.TestCase):
+    def test_complete_runs(self):
+        self.assertEqual(read(output(3), 0), [])
+        self.assertEqual(read(output(3, ["b", "a"]), 1), ["a", "b"])
+        self.assertEqual(read(output(3, ["a", "b", "c"]), 1), ["a", "b", "c"])
+
+    def test_a_cut_failure_row_is_refused(self):
+        # One failure, so the count and the exit stay right however it is cut.
+        head = "Finished 3 tests in 1ms. 1 test failed.\n"
+        self.assertEqual(read(head + " - appshell.a  \texpected 1\n", 1), ["a"])
+        for what, row in (("cut after the name", " - appshell.a"),
+                          ("cut in the padding", " - appshell.a  "),
+                          ("cut after the tab", " - appshell.a  \t"),
+                          ("cut in the reason", " - appshell.a  \texpec"),
+                          ("a bare name", " - appshell.a\n"),
+                          ("an empty reason", " - appshell.a\t\n"),
+                          ("a reason without its LF", " - appshell.a\texpected 1")):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                read(head + row, 1)
+        # A bad row is refused although the good ones already make the count.
+        with self.assertRaises(AssertionError):
+            read(head + " - appshell.a\texpected 1\n - appshell.b", 1)
+
+    def test_every_other_end_is_refused(self):
+        seeded = output(3, ["a"])
+        for what, text, code in (
+                ("a shortened count", output(2, ["a"]), 1),
+                ("a wrong package", output(3, ["a"], name="appmodel"), 1),
+                ("a duplicate", output(3, ["a", "a"]), 1),
+                ("cut output", output(3, ["a", "b"]).split(" - appshell.b")[0], 1),
+                ("cut before the status", "Finished 3 tests in 1ms.", 0),
+                ("no summary", "nothing", 0),
+                ("two summaries", output(3) + output(3), 0),
+                ("tests left undone", output(3, tail="1 test was left undone. 1 test failed."), 1),
+                ("a signal", seeded, -11),
+                ("an abnormal exit", seeded, 2),
+                ("a failure that exits 0", seeded, 0),
+                ("success that exits 1", output(3), 1)):
+            with self.subTest(what), self.assertRaises(AssertionError) as caught:
+                read(text, code)
+            self.assertIn(text[-200:], str(caught.exception), "the diagnostics are kept")
+
+
+class Jobs(unittest.TestCase):
+    def peak(self, allowance, want):
+        lock, full, over, release = threading.Lock(), threading.Event(), threading.Event(), threading.Event()
+        entered, active, most, raised = [], [0], [0], []
+
+        def job(number):
+            with lock:
+                entered.append(number)
+                active[0] += 1
+                most[0] = max(most[0], active[0])
+                if active[0] >= want:
+                    full.set()
+                if active[0] > want:
+                    over.set()
+            release.wait(60)
+            with lock:
+                active[0] -= 1
+            if number == 1:
+                raise KeyError("seeded")
+
+        def run():
+            try:
+                harness.each(job, range(5))
+            except KeyError as error:
+                # Every job has ended and been joined by now.
+                raised.append((error.args[0], active[0], len(entered)))
+
+        environment = {} if allowance is None else {"MISE_JOBS": allowance}
+        with mock.patch.dict(os.environ, environment):
+            if allowance is None:
+                os.environ.pop("MISE_JOBS", None)
+            caller = threading.Thread(target=run)
+            caller.start()
+            try:
+                self.assertTrue(full.wait(60), "the allowed jobs never ran together")
+                self.assertFalse(over.wait(NOT_STARTED), "more jobs than allowed")
+            finally:
+                release.set()
+                caller.join(60)
+        self.assertFalse(caller.is_alive())
+        self.assertEqual(most[0], want)
+        self.assertEqual(sorted(entered), list(range(5)))
+        self.assertEqual(raised, [("seeded", 0, 5)])
+
+    def test_budget_one(self):
+        self.peak("1", 1)
+
+    def test_budget_two(self):
+        self.peak("2", 2)
+
+    def test_a_larger_allowance_stays_at_two(self):
+        self.peak("8", 2)
+
+    def test_no_allowance_given(self):
+        self.peak(None, 2)
+
+    def test_bad_allowance(self):
+        for text in ("0", "-1", "two"):
+            with mock.patch.dict(os.environ, {"MISE_JOBS": text}), self.assertRaises(AssertionError):
+                harness.slots()
+
+    def test_parts(self):
+        ran = []
+
+        def bad():
+            raise ValueError("seeded")
+
+        with redirect_stdout(io.StringIO()) as said, self.assertRaisesRegex(AssertionError, r"\['bad'\]"):
+            harness.run_parts("control", {"bad": bad, "a": lambda: ran.append("a"), "b": lambda: ran.append("b")})
+        self.assertEqual(sorted(ran), ["a", "b"])
+        self.assertIn("--- bad: ValueError: seeded", said.getvalue())
+
+
+class Snapshots(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+        self.root = self.base / "root"
+        (self.root / "nested").mkdir(parents=True)
+        (self.root / "sibling").write_bytes(b"one")
+        (self.root / "nested" / "file").write_bytes(b"two")
+        (self.root / "link").symlink_to("sibling")
+        (self.root / "owner.lock").write_bytes(b"")
+
+    def view(self):
+        return {name: (st.st_mode, data) for name, (st, data) in
+                harness.snapshot(self.root, skip=("owner.lock",)).items()}
+
+    def test_unchanged_and_changed(self):
+        before = self.view()
+        self.assertEqual(sorted(before), ["link", "nested", "nested/file", "sibling"])
+        self.assertEqual(self.view(), before)
+        (self.root / "nested" / "file").write_bytes(b"twx")
+        self.assertNotEqual(self.view(), before)
+
+    def test_link_targets_differ(self):
+        before = self.view()
+        self.assertEqual(before["link"][1], "sibling")
+        (self.root / "link").unlink()
+        (self.root / "link").symlink_to("nested/file")
+        self.assertNotEqual(self.view(), before)
+
+    def test_missing_or_linked_root(self):
+        with self.assertRaises(FileNotFoundError):
+            harness.snapshot(self.base / "none")
+        (self.base / "alias").symlink_to(self.root)
+        with self.assertRaises(AssertionError):
+            harness.snapshot(self.base / "alias")
+
+    def test_a_failed_listing_is_never_equality(self):
+        real = os.scandir
+        for failing in ((1,), (2,), (1, 2)):
+            listed = []
+
+            def scandir(folder):
+                if Path(folder).name == "nested":
+                    listed.append(folder)
+                    if len(listed) in failing:
+                        raise PermissionError("seeded")
+                return real(folder)
+
+            compared = []
+            with self.subTest(failing), mock.patch.object(os, "scandir", scandir):
+                with self.assertRaises(PermissionError):
+                    before = self.view()
+                    after = self.view()
+                    compared.append(before == after)
+            self.assertEqual(compared, [])
+
+
+class Pixels(unittest.TestCase):
+    def test_four_bytes(self):
+        want = [0xf9, 0xf6, 0xf4, 0xff]
+        harness.close_to([0xf8, 0xf7, 0xf4, 0xfe], want, "delta one")
+        for what, got in (("empty", []), ("three", want[:3]), ("five", want + [0]),
+                          ("not a byte", [0xf9, 0xf6, 0xf4, 0x100]), ("not an integer", [0xf9, 0xf6, 0xf4, 255.0]),
+                          ("delta two", [0xfb, 0xf6, 0xf4, 0xff])):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                harness.close_to(got, want, what)
+        for short in (want[:3], []):
+            with self.assertRaises(AssertionError):
+                harness.close_to(short, short, "a short pair")
+
+
+class Recorder:
+    """Stands for subprocess.run: records each command and passes it."""
+
+    def __init__(self, code=0, short=0, failed=()):
+        self.commands, self.lock = [], threading.Lock()
+        self.code, self.short, self.failed = code, short, failed
+
+    def __call__(self, command, cwd=None, env=None, **_):
+        with self.lock:
+            self.commands.append((command, Path(cwd), env["TMPDIR"]))
+        package = Path(command[0]).name.removesuffix("-tests")
+        known = {p.replace("/", "-"): p for p in COUNTS}[package]
+        text = output(COUNTS[known] - self.short, self.failed, name=harness.package_name(known))
+        return subprocess.CompletedProcess(command, self.code, "", text)
+
+
+class Kept(unittest.TestCase):
+    def setUp(self):
+        self.base = Path(tempfile.mkdtemp())
+
+    def binaries(self, mode):
+        folder = self.base / mode
+        folder.mkdir()
+        for package in COUNTS:
+            path = folder / f"{package.replace('/', '-')}-tests"
+            path.write_text("")
+            path.chmod(0o700)
+        return folder
+
+    def test_thirteen_clean_controls_compile_nothing(self):
+        for release in ("", "1"):
+            with self.subTest(release=release), mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release}):
+                mode = check_modes.tool().removeprefix("-o:")
+                binaries = self.binaries(mode)
+                total = 0
+                for suite in SUITES:
+                    module = load(suite)
+                    packages = {m[2] for m in module.MUTANTS} if suite != "app_topics" else {module.PACKAGE}
+                    total += len(packages)
+                    recorder = Recorder()
+                    work = self.base / f"{mode}-{suite}"
+                    work.mkdir()
+                    with redirect_stdout(io.StringIO()):
+                        for when in ("before", "after"):
+                            harness.clean(binaries, work, when, packages, recorder)
+                    want = sorted([str((binaries / f"{p.replace('/', '-')}-tests").resolve())]
+                                  for p in packages for _ in range(2))
+                    self.assertEqual(sorted(command for command, _, _ in recorder.commands), want)
+                    folders = [folder for _, folder, _ in recorder.commands]
+                    self.assertEqual(len(set(folders)), len(folders), "a fixture of its own for every run")
+                    self.assertTrue(all(tmp == str(folder) for _, folder, tmp in recorder.commands))
+                self.assertEqual(total, 13)
+
+    def test_refusals(self):
+        with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
+            good, wrong = self.binaries("none"), self.binaries("another-mode")
+            empty = self.base / "empty" / "none"
+            empty.mkdir(parents=True)
+            for number, (what, binaries, recorder) in enumerate((
+                    ("a missing binary", empty, Recorder()),
+                    ("a wrong mode", wrong, Recorder()),
+                    ("a nonzero exit", good, Recorder(code=1)),
+                    ("a wrong count", good, Recorder(short=1)),
+                    ("a failed test", good, Recorder(code=1, failed=("x",))))):
+                with self.subTest(what), self.assertRaises(AssertionError):
+                    harness.kept_tests(binaries, self.base, f"refused-{number}", "appmodel", recorder)
+
+    def test_a_seeded_run_compiles_with_its_define(self):
+        seen = []
+
+        def run(command, **_):
+            seen.append(command)
+            return subprocess.CompletedProcess(command, 1, "", output(10, ["room"], name="appmodel"))
+
+        with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": ""}):
+            self.assertEqual(harness.failed_tests(self.base, "seeded", "appmodel", "-define:X=y", run), ["room"])
+        [command] = seen
+        self.assertEqual(command[:2], ["odin", "test"])
+        self.assertIn("-o:none", command)
+        self.assertEqual(command[-1], "-define:X=y")
+
+
+class Recipes(unittest.TestCase):
+    """The mise tasks compile each package once, keep the binary and hand the
+    matching mode's folder to the controls."""
+
+    def test_tasks(self):
+        tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
+        for suite in SUITES:
+            script = tasks["verify:" + suite.replace("_", "-")]["run"]
+            with self.subTest(suite):
+                self.assertIn(f'python -B tests/{suite}/mutants.py "$d/mutants" "$d/$check_tool"\n', script)
+                compiles = [line for line in script.splitlines() if "odin test " in line]
+                self.assertEqual(len(compiles), 1)
+                self.assertIn(" -keep-executable", compiles[0])
+
+    def test_counts(self):
+        text = (ROOT / "mise.toml").read_text()
+        for package, count in COUNTS.items():
+            with self.subTest(package):
+                declared = sum(len(re.findall(r"^@\(test\)", path.read_text(), re.MULTILINE))
+                               for path in (ROOT / "odin" / package).glob("*.odin"))
+                self.assertEqual(declared, count)
+                if package == "appscreens/topics":
+                    self.assertIn(f"Finished {count} tests", text)
+                else:
+                    self.assertRegex(text, rf"(?<![\w/]){re.escape(package)}:{count}\b")
+
+
+if __name__ == "__main__":
+    unittest.main()

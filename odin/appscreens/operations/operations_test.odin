@@ -904,3 +904,30 @@ open_fails_cleanly :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, opened_once)
 }
+
+// The log published while another screen is shown is drawn on switching, and
+// Runs data redraws this screen while it is shown.
+@(test)
+inactive_data_waits_for_switch :: proc(t: ^testing.T) {
+	f := fake_of(line("feed", "restarted"))
+	reader, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(reader)
+	r: Rig
+	if !rig_open(t, &r) {return}
+	defer rig_close(&r)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_1, modifiers = {.Command}})
+	draw(t, &r)
+	if !fed(t, &r, reader, .Published) {return}
+	testing.expect(t, !r.sh.dirty)
+	testing.expect(t, r.sh.model.current[1] != nil)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
+	testing.expect(t, r.sh.dirty)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "1 restart"))
+
+	if !testing.expect(t, publish_rows(&r, ONE_OF_EACH[:], len(ONE_OF_EACH))) {return}
+	testing.expect(t, r.sh.dirty)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "noko session show 7"))
+}

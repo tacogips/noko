@@ -495,8 +495,9 @@ and without repeat, as in Runs.
 `need(s, v)` runs after each selection, `Data` and `Outcome`: it sends `Need` with
 the key of the selected row and posts `VERB_SHOW` when told to. A `Stale` outcome
 sends `Outcome{done = false}` first. When the hub refuses that post, because other
-screens' actions fill the queue, the next `Shown` runs `need` again: their results
-reach this screen only as a redraw, and each shown frame tries once.
+screens' actions fill the queue, the next `Shown` runs `need` again: the shell
+remembers the refusal and draws one frame when an outcome has freed room, and
+each shown frame tries once.
 
 | Situation | Text |
 | --- | --- |
@@ -871,8 +872,8 @@ from `tests/app_shell/check.py`.
 The driver refuses a HOME that is not below its scratch folder, as that of the
 shell does, and never opens a window.
 
-**Mutation controls** (`mutants.py`, using `failed_tests` of
-`tests/app_shell/mutants.py`; a clean run before and after). Each fails exactly:
+**Mutation controls** (`mutants.py`, through `tests/app_shell/harness.py`; a clean
+run of the kept test binaries before and after). Each fails exactly:
 
 | Define | Package | Must fail |
 | --- | --- | --- |
@@ -911,21 +912,23 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appscreens/fence/replay -vet -o:none -out:"$d/ask-replay"
 python -B tests/app_instances/gate.py model "$d/ask-replay" "$d/model"
 python -B tests/app_shell/check.py source
-client=webhost.workers_client_requests,webhost.workers_client_bootstrap,webhost.workers_client_snapshot,webhost.workers_client_faults
+python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6: appscreens/instances:20: appscreens/settings:20: webhost:4:$client; do
-    package="${row%%:*}"; rest="${row#*:}"; count="${rest%%:*}"; names="${rest#*:}"; label=$(echo "$package" | tr / -)
+  for row in appscreens/fence:6 appscreens/instances:24 appscreens/settings:20; do
+    package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" ${names:+-define:ODIN_TEST_NAMES=$names} -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
+  # The four workers client tests of odin/webhost: built once, selected at run time.
+  python -B tests/app_instances/webhost_client.py "$d/$mode" "$mode"
   odin build tests/app_instances/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,screenfence,screenprofiles,instances_screen,settings_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_instances/gate.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_instances/mutants.py "$d/mutants"
+python -B tests/app_instances/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

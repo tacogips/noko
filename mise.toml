@@ -6358,16 +6358,15 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appshell/decide/replay -vet -o:none -out:"$d/confirm-replay"
 odin build odin/appmodel/replay -vet -o:none -out:"$d/feed-replay"
 python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$d/model"
+python -B tests/app_shell/harness_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:17 appmodel:10 appshell/decide:8 appshell:17 appscreens/runs:23; do
+  for row in appservice:17 appmodel:10 appshell/decide:8 appshell:19 appscreens/runs:23; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    # appservice runs its binary a second time below; odin test removes it otherwise.
-    keep=
-    if [ "$package" = appservice ]; then keep=-keep-executable; fi
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" $keep 2>&1) || { echo "$out"; exit 1; }
+    # The mutation controls, and appservice below, run the kept binary again.
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
     if [ "$package" = appservice ]; then
@@ -6385,7 +6384,7 @@ for mode in $check_modes; do
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_shell/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_shell/mutants.py "$d/mutants"
+python -B tests/app_shell/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-topics"]
@@ -6400,18 +6399,19 @@ root="$(pwd -P)"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/appscreens/topics --require odin/appshell --require odin/topics/store --require odin/workboard/localdb --require odin/delegate/store --forbid odin/cmd --forbid odin/runhost --forbid odin/flowrun --forbid odin/adapter --forbid odin/delegate/agent --forbid vendor/raven
 python -B "$deps" odin/cmd/noko-app --require odin/appscreens/topics --forbid odin/cmd/noko --forbid vendor/raven
+python -B tests/app_topics/cleanup_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/topics-tests" 2>&1) || { echo "$out"; exit 1; }
+  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 31 tests"
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_topics/mutants.py "$d/mutants"
+python -B tests/app_topics/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-workflows"]
@@ -6433,10 +6433,10 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 python -B tests/app_workflows/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/flows/canvas:10 appscreens/flows:22; do
+  for row in appscreens/flows/canvas:10 appscreens/flows:24; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -6444,7 +6444,7 @@ for mode in $check_modes; do
   odin build odin/cmd/noko-app -vet -vet-packages:main,flows_screen,flowcanvas -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_workflows/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_workflows/mutants.py "$d/mutants"
+python -B tests/app_workflows/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-instances"]
@@ -6469,21 +6469,22 @@ if grep -nwE 'sorry|admit|native_decide|unsafe|partial|^axiom' "$proof"; then ec
 odin build odin/appscreens/fence/replay -vet -o:none -out:"$d/ask-replay"
 python -B tests/app_instances/gate.py model "$d/ask-replay" "$d/model"
 python -B tests/app_shell/check.py source
-client=webhost.workers_client_requests,webhost.workers_client_bootstrap,webhost.workers_client_snapshot,webhost.workers_client_faults
+python -B tests/app_instances/webhost_client_test.py
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6: appscreens/instances:23: appscreens/settings:20: "webhost:4:$client"; do
-    package="${row%%:*}"; rest="${row#*:}"; count="${rest%%:*}"; names="${rest#*:}"; label=$(echo "$package" | tr / -)
+  for row in appscreens/fence:6 appscreens/instances:24 appscreens/settings:20; do
+    package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" ${names:+-define:ODIN_TEST_NAMES=$names} -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
+  python -B tests/app_instances/webhost_client.py "$d/$mode" "$mode"
   odin build tests/app_instances/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,screenfence,screenprofiles,instances_screen,settings_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_instances/gate.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_instances/mutants.py "$d/mutants"
+python -B tests/app_instances/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:app-runs"]
@@ -6511,10 +6512,10 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:24 appscreens/operations:16; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:26 appscreens/operations:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done
@@ -6522,7 +6523,7 @@ for mode in $check_modes; do
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_runs/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_runs/mutants.py "$d/mutants"
+python -B tests/app_runs/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 
 [tasks."verify:otlp-traces"]

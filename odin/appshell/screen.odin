@@ -28,6 +28,9 @@ Screen :: struct {
 	build:   proc(state: rawptr, v: ^View, f: ^Frame),
 	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
 	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
+	// The id of another source whose data or health build reads, "" for none. A
+	// change of it rebuilds this screen while it is active.
+	uses:    string,
 }
 
 // Valid for one call.
@@ -85,8 +88,12 @@ view_acted :: proc(v: ^View) -> u64 {
 	return v.shell.model.health[v.section].acted
 }
 
+// A refusal is remembered: once an outcome frees room while this screen is
+// active, the shell draws one more frame, whose Shown lets the screen ask again.
 view_post :: proc(v: ^View, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
-	return appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
+	ticket, ok = appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
+	if !ok {v.shell.refused += {v.section}}
+	return
 }
 
 Event_Kind :: enum u8 {

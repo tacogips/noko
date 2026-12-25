@@ -5,6 +5,7 @@
 package timeline_screen
 
 import appshell "../../appshell"
+import runs_screen "../runs"
 import runhost "../../runhost"
 import rs "../../runstate"
 import runstore "../../runstore"
@@ -31,6 +32,7 @@ SCREEN :: appshell.Screen {
 	destroy = screen_destroy,
 	build = screen_build,
 	event = screen_event,
+	uses = runs_screen.ID,
 }
 
 VERB_SHOW :: u8(1)

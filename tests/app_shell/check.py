@@ -8,7 +8,6 @@ Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, noko-app is never started without an argument,
 and the only agent is the offline fixture, so no login or network is used.
 """
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -19,8 +18,10 @@ import subprocess
 import sys
 import time
 
-ROOT = Path(__file__).resolve().parents[2]
-PROCESS_LIMIT = 1800
+sys.path.append(str(Path(__file__).resolve().parent))
+import harness  # noqa: E402
+from harness import PROCESS_LIMIT, ROOT, close_to, equal, require, run_parts  # noqa: E402
+
 # The exit of a replay whose production code differs from a trace.
 MISMATCH_EXIT = 3
 MISMATCH_LINE = re.compile(rb"mismatch step=(\d+) field=(\w+) trace=(.+)\n")
@@ -43,15 +44,6 @@ AGENT = {"format": "noko-plan-1", "id": "ask", "entryStepId": "a",
          "steps": [{"id": "a", "nodeId": "seed"},
                    {"id": "q", "nodeId": "ask", "input": {"kind": "prefix", "value": "ASK:"}}],
          "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "q"}}]}
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 def require_mismatch(returncode, stderr, witness, step, field):
@@ -218,11 +210,6 @@ class Box:
         return [json.loads(line) for line in out.decode().splitlines()]
 
 
-def close_to(got, want, what):
-    require(len(got) == len(want) and all(abs(a - b) <= 1 for a, b in zip(got, want)),
-            f"{what}: got {got}, want {want}")
-
-
 def pixels(driver, directory):
     shots = Box(directory, "pixels").driver(driver, "pixels")
     equal([(s["shot"], s["scale"]) for s in shots],
@@ -258,17 +245,9 @@ def status(driver, directory):
 
 
 def content(root):
-    """path -> (type, mode, bytes) below root, without owner.lock."""
-    out = {}
-    for directory, dirs, files in os.walk(root, followlinks=False):
-        for name in dirs + files:
-            if name == "owner.lock":
-                continue
-            path = Path(directory) / name
-            st = path.lstat()
-            data = path.read_bytes() if stat.S_ISREG(st.st_mode) else None
-            out[str(path.relative_to(root))] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), data)
-    return out
+    """path -> (type, mode, bytes or link target) below root, without owner.lock."""
+    return {name: (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), data)
+            for name, (st, data) in harness.snapshot(root, skip=("owner.lock",)).items()}
 
 
 def listing(box, noko):
@@ -352,13 +331,7 @@ def run(driver, app, noko, directory):
         "runs": lambda: runs(driver, noko, directory),
         "entry": lambda: entry(app, directory),
     }
-    with ThreadPoolExecutor(3) as pool:
-        futures = {name: pool.submit(part) for name, part in parts.items()}
-        failed = {name: f.exception() for name, f in futures.items() if f.exception() is not None}
-    for name, error in failed.items():
-        print(f"--- {name}: {type(error).__name__}: {error}", flush=True)
-    require(not failed, f"failed parts: {sorted(failed)}")
-    print(f"app shell: {', '.join(parts)} ok", flush=True)
+    run_parts("app shell", parts)
 
 
 def main():

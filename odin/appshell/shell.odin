@@ -72,6 +72,7 @@ Shell :: struct {
 	dirty:         bool,
 	shown_pending: bool,
 	content_valid: bool,
+	refused:       appmodel.Sections, // view_post failed and no frame was asked for it yet
 	width, height: f64,
 	pressed:       ui.ID,
 	intents:       decide.Intents,
@@ -159,11 +160,12 @@ view_of :: proc(sh: ^Shell, section: int) -> View {
 	}
 }
 
+// Only the active screen is drawn, so only its wish to redraw dirties the view.
 @(private)
 send_event :: proc(sh: ^Shell, section: int, e: Event) -> bool {
 	view := view_of(sh, section)
 	redraw := sh.screens[section].event(sh.states[section], &view, e)
-	if redraw {sh.dirty = true}
+	if redraw && section == sh.active {sh.dirty = true}
 	return redraw
 }
 
@@ -249,6 +251,8 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 shell_shown :: proc(sh: ^Shell) {
 	if !sh.shown_pending {return}
 	sh.shown_pending = false
+	// The screen asks again now; a refusal puts the section back.
+	sh.refused -= {sh.active}
 	send_event(sh, sh.active, {kind = .Shown})
 }
 
@@ -485,19 +489,25 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 	for i in 0 ..< sh.count {
 		if i in changed {
 			send_event(sh, i, {kind = .Data})
-			sh.dirty = true
+			if i == sh.active || sh.screens[i].source.id == sh.screens[sh.active].uses {sh.dirty = true}
 			if sh.screens[i].menu != nil {sh.menu_stale = true}
 		}
 	}
+	freed := false
 	for {
 		outcome, ok := appmodel.model_outcome(&sh.model)
 		if !ok {break}
+		freed = true
 		if outcome.section >= 0 && outcome.section < sh.count {
 			send_event(sh, outcome.section, {kind = .Outcome, outcome = outcome})
-			// Keep this for every section's outcome: its redraw brings Shown to
-			// the active screen, which then retries what a full queue refused.
-			sh.dirty = true
+			if outcome.section == sh.active {sh.dirty = true}
 		}
+	}
+	// Room in the queue again: the frame's Shown lets the active screen retry what
+	// was refused. Nothing else is drawn for another screen's result.
+	if freed && sh.active in sh.refused {
+		sh.refused -= {sh.active}
+		sh.dirty = true
 	}
 	menu_publish(sh)
 	if phase == .Live {request_redraw(sh)}

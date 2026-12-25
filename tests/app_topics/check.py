@@ -7,11 +7,8 @@ below <dir>. No window is shown, noko-app is never started without an argument,
 and the only agent is the offline fixture of tests/delegate_agents, so no login
 or network is used.
 """
-from concurrent.futures import ThreadPoolExecutor
 import json
-import os
 from pathlib import Path
-import signal
 import subprocess
 import sys
 import time
@@ -20,7 +17,8 @@ ROOT = Path(__file__).resolve().parents[2]
 # Before this folder, so that "check" is the app shell's.
 sys.path.insert(0, str(ROOT / "tests/app_shell"))
 
-from check import Box, PROCESS_LIMIT, equal, private, require  # noqa: E402
+from check import Box, PROCESS_LIMIT, close_to, equal, private, require, run_parts  # noqa: E402
+from cleanup import held_agent  # noqa: E402
 
 APP = ".noko/nokoapp"
 
@@ -34,10 +32,10 @@ def pixels(driver, directory):
         equal((s["width"], s["height"]), (1380 * s["scale"], 840 * s["scale"]), what + " size")
         # BGRA.
         if s["shot"] == "dark":
-            require(all(abs(a - b) <= 1 for a, b in zip(s["canvas"], [0x14, 0x0f, 0x0c, 0xff])), what + " canvas")
+            close_to(s["canvas"], [0x14, 0x0f, 0x0c, 0xff], what + " canvas")
         else:
-            require(all(abs(a - b) <= 1 for a, b in zip(s["sidebar"], [0xff] * 4)), what + " sidebar")
-            require(all(abs(a - b) <= 1 for a, b in zip(s["canvas"], [0xf9, 0xf6, 0xf4, 0xff])), what + " canvas")
+            close_to(s["sidebar"], [0xff] * 4, what + " sidebar")
+            close_to(s["canvas"], [0xf9, 0xf6, 0xf4, 0xff], what + " canvas")
         # Output counts, not work counts.
         # The topic list is 720 points high: 720 / 44 = 16.4, so 17 rows meet
         # it. The lines are 664 high: 664 / 32 = 20.75, so 21 lines meet it, one
@@ -51,7 +49,8 @@ def pixels(driver, directory):
 
 
 def fixture(box):
-    """The offline agent of tests/delegate_agents, held until it ends itself."""
+    """The offline agent of tests/delegate_agents, held at its gate until the
+    cancel, its release file or its own time limit ends it."""
     folder = private(box.base / "bin")
     exe = folder / "claude"
     interpreter = sys.executable
@@ -60,24 +59,8 @@ def fixture(box):
     fake = (ROOT / "tests/delegate_agents/fake.py").read_text(encoding="utf-8")
     exe.write_text(f"{head}\n{fake}", encoding="utf-8")
     exe.chmod(0o700)
-    Path(f"{exe}.cfg").write_text(json.dumps({"scenario": "stall", "models": []}))
+    Path(f"{exe}.cfg").write_text(json.dumps({"scenario": "gate", "models": []}))
     return exe
-
-
-def kill_agents(exe):
-    """The fixture runs in its own process group."""
-    record = Path(f"{exe}.obs")
-    if not record.exists():
-        return
-    for line in record.read_text().splitlines():
-        if not line.endswith("}"):
-            continue
-        group = json.loads(line).get("pgid")
-        if group:
-            try:
-                os.killpg(group, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
 
 
 def header(title, n):
@@ -98,7 +81,7 @@ def topics(driver, noko, directory):
             [str(noko), "send", "say it", "--authorize-launch", "--agent", "claude-code", "--executable", str(exe),
              "--home", str(agent_home), "--model", "fixture-model", "--topic", "side"],
             env=box.env(), cwd=work, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        try:
+        with held_agent(exe, held) as run:
             deadline = time.monotonic() + 25  # the fixture ends itself after 40 seconds
             while True:
                 listed = box.run(noko, "drone", "list").stdout.decode()
@@ -107,15 +90,11 @@ def topics(driver, noko, directory):
                 require(held.poll() is None and time.monotonic() < deadline,
                         f"the held agent never showed running: {listed!r}")
                 time.sleep(0.05)
+            run.ready = True
             drone = listed.split()[0]
             before = board.read_bytes()
             got = box.driver(driver, "topics")
             held.wait(PROCESS_LIMIT)
-        finally:
-            if held.poll() is None:
-                held.kill()
-                held.wait()
-            kill_agents(exe)
 
     tasks = [header("To do", 1), {"task": "Write the guide"}, header("Done", 1), {"task": "Ship it"}]
     want = [{"topic": "topic:side", "open": 1, "working": 1}, header("Agents working", 1),
@@ -157,13 +136,7 @@ def run(driver, app, noko, directory):
         "empty": lambda: empty(driver, directory),
         "entry": lambda: entry(app, directory),
     }
-    with ThreadPoolExecutor(3) as pool:
-        futures = {name: pool.submit(part) for name, part in parts.items()}
-        failed = {name: f.exception() for name, f in futures.items() if f.exception() is not None}
-    for name, error in failed.items():
-        print(f"--- {name}: {type(error).__name__}: {error}", flush=True)
-    require(not failed, f"failed parts: {sorted(failed)}")
-    print(f"app topics: {', '.join(parts)} ok", flush=True)
+    run_parts("app topics", parts)
 
 
 def main():

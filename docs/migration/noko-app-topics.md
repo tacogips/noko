@@ -705,8 +705,7 @@ both lists, still, scrolled and after arrows, at both ends of 100 and 100 and of
 ### Mutation controls
 
 `tests/app_topics/mutants.py`: a clean run, then each mutant must fail exactly the
-named tests, then a clean run. Import `failed_tests` from
-`tests/app_shell/mutants.py` (add that folder to `sys.path`).
+named tests, then a clean run, all through `tests/app_shell/harness.py`.
 
 | `TOPICS_SCREEN_MUTANT` | Defect | Must fail |
 | --- | --- | --- |
@@ -735,11 +734,15 @@ window.
 * **`topics`**: `check.py` prepares a private HOME with the real `noko`:
   1. `topic create side`; `board create --topic side --title "Write the guide"
      --status todo`; the same with "Ship it" and `done`.
-  2. Start `tests/delegate_agents/fake.py` as a held agent (scenario `stall`) the
+  2. Start `tests/delegate_agents/fake.py` as a held agent (scenario `gate`) the
      way `tests/delegate_agents/check.py` does: `send "say it" --authorize-launch
      --topic side …` with the fixture executable, as a foreground child that is
-     always waited for or killed in `finally`. Wait until `drone list` shows it
-     running. The fixture ends itself after 40 seconds.
+     always waited for or killed. Wait until `drone list` shows it running. The
+     fixture ends itself after 40 seconds. `cleanup.py` ends a failed run through
+     the fixture's release file and observes that the fixture is gone. It never
+     signals the recorded process group. A release or reap that fails is
+     reported and the later steps still run. Once the agent showed running, and
+     on success, its launch record with a positive process number must be there.
   3. Record the bytes of `tasks.sqlite`, then run the driver with the native
      store, a real hub and supervisor and `HOME` of the box. It refuses a HOME
      outside its base folder.
@@ -775,18 +778,19 @@ root="$(pwd -P)"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/appscreens/topics --require odin/appshell --require odin/topics/store --require odin/workboard/localdb --require odin/delegate/store --forbid odin/cmd --forbid odin/runhost --forbid odin/flowrun --forbid odin/adapter --forbid odin/delegate/agent --forbid vendor/raven
 python -B "$deps" odin/cmd/noko-app --require odin/appscreens/topics --forbid odin/cmd/noko --forbid vendor/raven
+python -B tests/app_topics/cleanup_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/topics-tests" 2>&1) || { echo "$out"; exit 1; }
+  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/appscreens-topics-tests" -keep-executable 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 21 tests"
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
 done
-python -B tests/app_topics/mutants.py "$d/mutants"
+python -B tests/app_topics/mutants.py "$d/mutants" "$d/$check_tool"
 '''
 ```
 

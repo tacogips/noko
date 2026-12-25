@@ -8,7 +8,6 @@ Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, the only agent is the offline fixture, so no
 login or network is used.
 """
-from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 from pathlib import Path
@@ -32,6 +31,7 @@ def load(name, path):
 # Both files are called check.py, so the shell's one gets its own name.
 shell = load("app_shell_check", ROOT / "tests/app_shell/check.py")
 require, equal, close_to, private = shell.require, shell.equal, shell.close_to, shell.private
+run_parts = shell.run_parts
 
 FOLLOW = "odin/appscreens/timeline/decide/follow.qnt"
 WITNESSES = ["latest_wins_run", "failed_waits_run", "pause_run", "refused_run", "opening_run"]
@@ -224,13 +224,7 @@ def run(driver, noko, directory):
         "runs": lambda: runs(driver, noko, directory),
         "log": lambda: service_log(driver, directory),
     }
-    with ThreadPoolExecutor(3) as pool:
-        futures = {name: pool.submit(part) for name, part in parts.items()}
-        failed = {name: f.exception() for name, f in futures.items() if f.exception() is not None}
-    for name, error in failed.items():
-        print(f"--- {name}: {type(error).__name__}: {error}", flush=True)
-    require(not failed, f"failed parts: {sorted(failed)}")
-    print(f"app runs: {', '.join(parts)} ok", flush=True)
+    run_parts("app runs", parts)
 
 
 def main():

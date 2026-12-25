@@ -250,11 +250,13 @@ gives_up :: proc(t: ^testing.T, r: ^Rig) -> bool {
 }
 
 // The records of a log. Every record ends with a newline, so a cut tail is
-// refused, as is any record the supervisor would not write. Nothing is returned
+// refused, as is a zero byte, which the parser would take as the end of the
+// text, and any record the supervisor would not write. Nothing is returned
 // unless all of it was taken. a is an arena of the caller.
 @(private = "file")
 parse_lines :: proc(text: string, a: mem.Allocator) -> ([dynamic]Line, Seen) {
 	if text != "" && !strings.has_suffix(text, "\n") {return nil, .Malformed}
+	if strings.index_byte(text, 0) >= 0 {return nil, .Malformed}
 	out, made := make([dynamic]Line, a)
 	if made != nil {return nil, .Refused}
 	rest := text
@@ -682,7 +684,12 @@ refused_observations :: proc(t: ^testing.T) {
 		"{\"detail\":1,\"event\":\"started\",\"name\":\"one\"}\n",
 		"{\"detail\":null,\"event\":1,\"name\":\"one\"}\n",
 		"{\"detail\":null,\"event\":\"started\",\"name\":null}\n",
+		// A zero byte after the record, where a parser would stop reading.
+		strings.concatenate({record[:len(record) - 1], "\x00\n"}, context.temp_allocator),
 	}
+	clean, taken := parse_lines(record, context.temp_allocator)
+	testing.expect_value(t, taken, Seen.Whole)
+	testing.expect_value(t, len(clean), 1)
 	for text in bad {
 		for input in ([]string{text, strings.concatenate({record, text}, context.temp_allocator)}) {
 			lines, seen := parse_lines(input, context.temp_allocator)
