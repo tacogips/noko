@@ -10,6 +10,7 @@ written by hand from section 5 of the design and the Rust reference at 3c7ee38.
 `proofs` compares the table of upload_next with the one of the Lean model.
 The harness is the one of the read slice (check.py).
 """
+from collections import Counter
 import hashlib
 import os
 from pathlib import Path
@@ -396,6 +397,8 @@ def upload_refused(c):
         ("plain location", small, [reply(200, headers=[("Location", f"http://{DRIVE}/x")])], invalid, 1, NOT_CREATED),
         ("early 2xx", large, [opened(), reply(body=b'{"id":"x"}')], "OUTCOME_UNKNOWN", 2, UNKNOWN),
         ("all bytes", small, [opened(), resume(99)], "OUTCOME_UNKNOWN", 2, UNKNOWN),
+        ("all bytes bad location", small, [opened(), resume(99, [("Location", "https://evil.example/x")])], "OUTCOME_UNKNOWN", 2, UNKNOWN),
+        ("all bytes duplicate location", small, [opened(), resume(99, [("Location", session(DRIVE, 2)), ("Location", session(DRIVE, 3))])], "OUTCOME_UNKNOWN", 2, UNKNOWN),
         ("500 at start", small, [reply(500)], "PROVIDER_ERROR", 1, NOT_CREATED),
         ("500 in part 1", large, [opened(), reply(500)], "PROVIDER_ERROR", 2, NOT_CREATED),
         ("500 in the last", small, [opened(), reply(500)], "OUTCOME_UNKNOWN", 2, UNKNOWN),
@@ -418,6 +421,30 @@ def upload_refused(c):
     error = error_of(err)
     equal((out, error["code"]), (b"", "CANCELLED"), "cancelled in part 1")
     require(NOT_CREATED in error["message"], f"{error}")
+
+
+def upload_address_echo(c):
+    """A session address in the answer of an upload is never printed, whether it
+    is the first one or the one it moved to."""
+    c.put(WRITER_SCOPES)
+    data = os.urandom(100)
+    moved = [("Location", session(UPLOAD, 2))]
+    for url in (session(DRIVE), session(UPLOAD, 2)):
+        for written in (url, url.replace("/", "\\/")):
+            as_value = b'{"id":"r","uploadUrl":"' + written.encode() + b'"}'
+            as_key = b'{"' + written.encode() + b'":"r"}'
+            as_cursor = b'{"nextPageToken":"' + written.encode() + b'"}'
+            for body in (as_value, as_key, as_cursor):
+                before = len(c.requests())
+                methods = Counter(r["method"] for r in c.requests())
+                c.answer(opened(), resume(39, moved), reply(body=body))
+                error = c.fails(upload_args(c, data), 2, "REDACTION_FAILURE", "Google made the change.")
+                require("canary-session" not in error["message"], f"{error}")
+                equal(len(c.requests()) - before, 3, "no extra part")
+                equal(Counter(r["method"] for r in c.requests()) - methods, Counter(POST=1, PUT=2), "methods")
+    c.answer(opened(), resume(39, moved), reply(body=b'{"id":"r"}'))
+    out, _ = c.gdocs(*upload_args(c, data))
+    equal(out, b'{"id":"r"}\n', "a clean moved upload")
 
 
 def upload_input(c):
@@ -482,7 +509,7 @@ def shipped(c):
 
 
 CASES = [changes, guards, bodies, outcomes, renewed, upload, upload_resumed, upload_refused, upload_input, sign_in,
-         shipped]
+         shipped, upload_address_echo]
 
 
 def proofs(vectors, directory):

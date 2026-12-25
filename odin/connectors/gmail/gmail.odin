@@ -82,6 +82,7 @@ Reason :: enum u8 {
 	Not_Collected,
 	File_Exists,
 	File_Failed,
+	File_Unsynced, // the file is complete, but its folder entry may not be durable
 }
 
 Grant :: struct {

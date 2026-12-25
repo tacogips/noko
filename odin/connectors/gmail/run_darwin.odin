@@ -49,6 +49,9 @@ Env :: struct {
 	bind_mailbox: bool, // a collection checks the mailbox
 	http:         int, // status of the last answer, 0 if none
 	reason:       Reason, // why the last failure happened, if known
+	// Holds the staged page of a collection. Zero is context.temp_allocator; a
+	// test fails it to prove that nothing staged is lost silently.
+	staging:      mem.Allocator,
 }
 
 transport_present :: proc(env: ^Env) -> bool {
@@ -190,11 +193,25 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 		}
 		return nil, .Http
 	}
+	// Charged whether or not the bytes may be used.
+	env.bytes += len(resp.body)
+	// Checked here, while the bearer of this attempt is still alive.
+	found, scanned := echoed(resp.body, secret.expose(bearer))
+	if !scanned {return nil, .Storage}
+	if found && MUTANT != "echo_passed" {return nil, .Bad_Response}
 	copied := make([]u8, len(resp.body), allocator)
 	if copied == nil && len(resp.body) > 0 {return nil, .Storage}
 	copy(copied, resp.body)
-	env.bytes += len(copied)
 	return copied, .Ok
+}
+
+// The check of fetch for text that is derived from an answer, such as a decoded
+// attachment. Call it before the next request, which may renew the token.
+refuse_echo :: proc(env: ^Env, data: []u8) -> Status {
+	token := secret.expose(env.bearer) if env.client != nil else env.token
+	found, scanned := echoed(data, token)
+	if !scanned {return .Storage}
+	return .Bad_Response if found && MUTANT != "echo_passed" else .Ok
 }
 
 @(private)
@@ -295,6 +312,7 @@ save_attachment :: proc(env: ^Env, req: Request, body: []u8, out: ^strings.Build
 	data, dst := decode_envelope(body, -1, context.allocator, MAX_ATTACHMENT)
 	if dst != .Ok {return dst}
 	defer delete(data, context.allocator)
+	if est := refuse_echo(env, data); est != .Ok {return est}
 	st, reason := save_new(req.save, data)
 	if st != .Ok {
 		env.reason = reason
@@ -361,6 +379,7 @@ run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	}
 	defer store_close(&store)
 	key := collection_key(env.ctx.principal, req, context.temp_allocator)
+	if key == "" {return .Storage}
 	c, found, lst := store_load(&store, key, context.allocator)
 	if lst != .Ok {return lst}
 	if !found {
@@ -382,21 +401,52 @@ cancelled_at :: proc(env: ^Env, committed: int) -> bool {
 }
 
 // reconcile_commit closes the handle, opens a fresh one in place and asks the
-// head whether the uncertain page landed. Only a proven commit returns Ok. A
-// head that never moved returns Storage and a moved one returns Stale. Both
+// store whether the uncertain page landed. Only a proven commit returns Ok. A
+// head that never moved returns Storage and any other state returns Stale. Both
 // stop the run and a resume starts from the durable head. The ledger borrow is
 // detached while the handle is closed and returns, epoch intact, only with Ok.
 @(private)
-reconcile_commit :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, pg: Page) -> Status {
+reconcile_commit :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, after: ^Collection) -> Status {
 	borrow := ledger^
 	ledger^ = {}
 	store_close(store)
 	fresh, ost := store_open(store_path(env), true)
 	if ost != .Ok {return .Storage}
 	store^ = fresh
-	st := store_reconcile(store, key, before, pg)
+	st := store_reconcile(store, key, before, after)
 	if st == .Ok {ledger^ = borrow}
 	return st
+}
+
+// What one collection run carries from response to response.
+@(private)
+Run_State :: struct {
+	// lifetime: all three are owned by run_collect, which outlives this value.
+	env:    ^Env,
+	store:  ^Store,
+	ledger: ^Ledger,
+	req:    Request,
+	start:  time.Tick,
+	bound:   int, // env.renewals of the lease proved to read the bound mailbox
+	staging: mem.Allocator, // the staged page, released with the invocation
+}
+
+// One collection read. The lease that served it is bound to the mailbox before
+// any byte is used. When that check itself renews the token, the earlier lease
+// was never proved, so the bytes are dropped and the run stops as Stale. The
+// profile is not checked again, so there is no recursion.
+@(private)
+fetch_bound :: proc(rs: ^Run_State, target: string, cap: int, allocator: mem.Allocator, exact := false) -> (body: []u8, st: Status) {
+	body, st = fetch(rs.env, target, cap, allocator, exact, rs.ledger)
+	if st != .Ok {return}
+	lease := rs.env.renewals
+	st = bind_current(rs)
+	if st == .Ok && rs.env.bind_mailbox && rs.env.renewals != lease && MUTANT != "lease_unchecked" {st = .Stale}
+	if st != .Ok {
+		delete(body, allocator)
+		return nil, st
+	}
+	return
 }
 
 // stage_part plans one part and downloads it only when it is a known text part
@@ -404,25 +454,30 @@ reconcile_commit :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, key: string,
 // fetch before the request leaves. The decoded bytes are never held, only the
 // bounded prefix, and it is freed before return.
 @(private)
-stage_part :: proc(env: ^Env, ledger: ^Ledger, req: Request, message: string, p: Part, staged: ^[dynamic]Attachment, start: time.Tick, committed: int) -> Status {
+stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]Attachment, committed: int) -> Status {
+	env := rs.env
 	if len(staged) >= MAX_PAGE_ATTACHMENTS {return .Limit}
 	status, download := plan_part(p)
 	if !download {
-		append(staged, attachment_of(message, p, status))
+		if _, err := append(staged, attachment_of(message, p, status)); err != nil {return .Storage}
 		return .Ok
 	}
 	target, tok := attachment_target(message, p.key, context.temp_allocator)
 	if !tok {return .Bad_Response}
-	if authority_of(env.ctx, req) != .Granted {return .Denied}
+	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
 	if cancelled_at(env, committed) {return .Cancelled}
-	if time.tick_since(start) > invocation_limit(env) {return .Timeout}
-	body, fst := fetch(env, target, envelope_cap(p.size), context.allocator, true, ledger)
+	if time.tick_since(rs.start) > invocation_limit(env) {return .Timeout}
+	body, fst := fetch_bound(rs, target, envelope_cap(p.size), context.allocator, true)
 	if fst != .Ok {return fst}
 	prefix, dst := decode_envelope(body, p.size, context.allocator)
 	delete(body, context.allocator)
 	if dst != .Ok {return dst}
 	defer delete(prefix, context.allocator)
-	append(staged, attachment_extract(message, p, prefix, context.temp_allocator))
+	// The lease is unchanged since the bytes arrived, so this is their bearer.
+	if st := refuse_echo(env, prefix); st != .Ok {return st}
+	extract, extracted := attachment_extract(message, p, prefix, rs.staging)
+	if !extracted {return .Storage}
+	if _, err := append(staged, extract); err != nil {return .Storage}
 	return .Ok
 }
 
@@ -430,11 +485,12 @@ stage_part :: proc(env: ^Env, ledger: ^Ledger, req: Request, message: string, p:
 // the account name. It is read again only after a renewal, which may have
 // brought the token of another user. The request is budgeted like every other.
 @(private)
-bind_current :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, req: Request, start: time.Tick, bound: ^int) -> Status {
-	if !env.bind_mailbox || bound^ == env.renewals {return .Ok}
-	if authority_of(env.ctx, req) != .Granted {return .Denied}
-	if time.tick_since(start) > invocation_limit(env) {return .Timeout}
-	body, fst := fetch(env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = ledger)
+bind_current :: proc(rs: ^Run_State) -> Status {
+	env := rs.env
+	if !env.bind_mailbox || rs.bound == env.renewals {return .Ok}
+	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
+	if time.tick_since(rs.start) > invocation_limit(env) {return .Timeout}
+	body, fst := fetch(env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = rs.ledger)
 	if fst != .Ok {return fst}
 	value, o, ok := parse_object(body, MAX_METADATA, context.temp_allocator)
 	if !ok {return .Bad_Response}
@@ -442,12 +498,17 @@ bind_current :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, req: Request, st
 	p, pst := profile_fields(o)
 	if pst != .Ok {return pst}
 	if !p.has_address {return .Bad_Response}
-	if st := store_bind_mailbox(store, req.account, p.address); st != .Ok {
+	// The address is stored in lower case, and lowering can turn other text into
+	// the token. These are the bytes that are checked and written.
+	lower, lerr := strings.to_lower(p.address, context.temp_allocator)
+	if lerr != nil {return .Storage}
+	if st := refuse_echo(env, transmute([]u8)lower); st != .Ok {return st}
+	if st := store_bind_lower(rs.store, rs.req.account, lower); st != .Ok {
 		if st == .Denied {env.reason = .Other_Mailbox}
 		return st
 	}
 	// Set after the read: the answer belongs to the token of its last attempt.
-	bound^ = env.renewals
+	rs.bound = env.renewals
 	return .Ok
 }
 
@@ -457,6 +518,7 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	if sst != .Ok {return sst}
 	defer store_close(&store)
 	key := collection_key(env.ctx.principal, req, context.temp_allocator)
+	if key == "" {return .Storage}
 	if req.op == .Collect {
 		if st := store_create(&store, key); st != .Ok {
 			if st == .Invalid {env.reason = .Already_Collected}
@@ -475,28 +537,33 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	ledger: Ledger
 	if bst := ledger_begin(&ledger, &store, key, c.gen); bst != .Ok {return bst}
 	defer ledger = {}
-	start := time.tick_now()
+	staging := env.staging if env.staging.procedure != nil else context.temp_allocator
+	rs := Run_State{env = env, store = &store, ledger = &ledger, req = req, start = time.tick_now(), bound = -1, staging = staging}
+	start := rs.start
 	committed := 0
-	bound := -1
 	for !c.done {
 		// Committed pages of the whole collection, so a restart cannot reset it.
 		if c.gen >= MAX_PAGES {return .Limit}
 		if time.tick_since(start) > invocation_limit(env) {return .Timeout}
 		if st := page_admit(&c, authority_of(env.ctx, req), cancelled_at(env, committed)); st != .Ok {return st}
-		if mst := bind_current(env, &store, &ledger, req, start, &bound); mst != .Ok {return mst}
-		before, cursor := c.gen, strings.clone(c.cursor, context.temp_allocator)
+		if mst := bind_current(&rs); mst != .Ok {return mst}
+		before := c.gen
+		// The page borrows this copy, because the commit replaces c.cursor.
+		cursor, cerr := strings.clone(c.cursor, staging)
+		if cerr != nil {return .Storage}
 		target, tok := list_target(req.first, cursor, req.q, true, context.temp_allocator)
 		if !tok {return .Invalid}
 		// Authority and the deadline are rechecked before each request.
 		if authority_of(env.ctx, req) != .Granted {return .Denied}
-		body, st := fetch(env, target, MAX_LIST_BODY, context.temp_allocator, ledger = &ledger)
+		body, st := fetch_bound(&rs, target, MAX_LIST_BODY, context.temp_allocator)
 		if st != .Ok {return st}
 		refs, next, pst := project_refs(body, req.first, context.temp_allocator)
 		if pst != .Ok {return pst}
 		// References are charged as soon as they are projected, repeats included.
 		if rst := ledger_refs(&ledger, len(refs)); rst != .Ok {return rst}
-		staged := make([dynamic]Item, 0, len(refs), context.temp_allocator)
-		staged_att := make([dynamic]Attachment, 0, 0, context.temp_allocator)
+		staged, serr := make([dynamic]Item, 0, len(refs), staging)
+		staged_att, aerr := make([dynamic]Attachment, 0, 0, staging)
+		if serr != nil || aerr != nil {return .Storage}
 		for r in refs {
 			if _, have := find_row(&c, r.id); have {continue}
 			dup := false
@@ -504,30 +571,34 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 				if s.id == r.id {dup = true}
 			}
 			if dup {continue}
-			mt, mok := detail_target(r.id, context.temp_allocator)
-			if !mok {return .Bad_Response}
+			mt, tst := detail_target(r.id, context.temp_allocator)
+			if tst != .Ok {return tst}
 			if authority_of(env.ctx, req) != .Granted {return .Denied}
 			if time.tick_since(start) > invocation_limit(env) {return .Timeout}
-			mbody, mst := fetch(env, mt, MAX_DETAIL, context.temp_allocator, ledger = &ledger)
+			mbody, mst := fetch_bound(&rs, mt, MAX_DETAIL, context.temp_allocator)
 			if mst != .Ok {return mst}
 			m, parts, mpst := project_detail(mbody, r.id, context.temp_allocator)
 			if mpst != .Ok {return mpst}
 			if m.thread != r.thread {return .Bad_Response}
-			append(&staged, Item{m.id, m.thread, m.snippet})
+			// A lowered type can spell the token, and a type that is only
+			// recorded is stored and printed. All of them are checked here,
+			// while the lease of the detail lasts: a download may renew it.
+			for p in parts {
+				if est := refuse_echo(env, transmute([]u8)p.mime); est != .Ok {return est}
+			}
+			if _, err := append(&staged, Item{m.id, m.thread, m.snippet}); err != nil {return .Storage}
 			// Every attachment of this message is staged before the page can
 			// commit. Any failure returns here and nothing of the page lands.
 			for p in parts {
-				if ast := stage_part(env, &ledger, req, r.id, p, &staged_att, start, committed); ast != .Ok {return ast}
+				if ast := stage_part(&rs, r.id, p, &staged_att, committed); ast != .Ok {return ast}
 			}
 		}
-		// A renewal inside this page may have changed the mailbox.
-		if mst := bind_current(env, &store, &ledger, req, start, &bound); mst != .Ok {return mst}
 		pg := Page{gen = before, cursor = cursor, items = staged[:], next = next, attachments = staged_att[:]}
 		if cst := page_commit(&c, pg, authority_of(env.ctx, req), cancelled_at(env, committed)); cst != .Ok {return cst}
 		if wst, uncertain := store_commit_page(&store, key, before, pg, &c); wst != .Ok {
 			if !uncertain {return wst}
 			// The reply was lost. Reopen and read the head before anything else.
-			if rst := reconcile_commit(env, &store, &ledger, key, before, pg); rst != .Ok {return rst}
+			if rst := reconcile_commit(env, &store, &ledger, key, before, &c); rst != .Ok {return rst}
 		}
 		ledger.gen = c.gen
 		committed += 1

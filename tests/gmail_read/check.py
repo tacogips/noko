@@ -58,8 +58,11 @@ def fields(mask):
 
 
 PART = "partId,filename,mimeType,body(attachmentId,size)"
-# The root part and six nested levels.
-DETAIL_MASK = "id,threadId,snippet,payload(" + PART + (",parts(" + PART) * 6 + ")" * 7
+# The root part and six nested levels, then only the presence of children.
+DETAIL_MASK = ("id,threadId,snippet,payload(" + PART + (",parts(" + PART) * 6
+               + ",parts(partId)" + ")" * 7)
+# The same without the presence of children, as the depth mutant asks for depth7.
+UNMARKED_MASK = "id,threadId,snippet,payload(" + PART + (",parts(" + PART) * 6 + ")" * 7
 PROFILE_TARGET = BASE + "profile?" + fields("emailAddress,messagesTotal,threadsTotal,historyId")
 
 
@@ -69,12 +72,31 @@ def list_target(q, first=2, token=""):
             + fields("messages(id,threadId),nextPageToken"))
 
 
-def detail_target(message):
-    return BASE + f"messages/{message}?format=full&" + fields(DETAIL_MASK)
+def detail_target(message, mask=DETAIL_MASK):
+    return BASE + f"messages/{message}?format=full&" + fields(mask)
+
+
+def detail_targets(message):
+    """The targets that are answered. Only depth7 is also answered for the
+    unmarked mask, so that the depth mutant gets a successful, shortened detail."""
+    masks = (DETAIL_MASK, UNMARKED_MASK) if message == "depth7" else (DETAIL_MASK,)
+    return [detail_target(message, mask) for mask in masks]
 
 
 def attachment_target(message, key):
     return BASE + f"messages/{message}/attachments/{key}?" + fields("size,data")
+
+
+def projected(node, mask, level=0):
+    """A payload as Gmail returns it for the mask that the request really named."""
+    out = {k: node[k] for k in ("partId", "filename", "mimeType", "body") if k in node}
+    children = node.get("parts")
+    if children:
+        if level < mask.count("parts(" + PART):
+            out["parts"] = [projected(child, mask, level + 1) for child in children]
+        elif "parts(partId)" in mask:
+            out["parts"] = [{"partId": child["partId"]} for child in children]
+    return out
 
 
 def data_of(raw):
@@ -125,9 +147,9 @@ class Mail:
                 return "list", token, body
         if len(segments) == 2 and segments[0] == "messages":
             name = segments[1]
-            if name in self.threads and path == detail_target(name):
+            if name in self.threads and path in detail_targets(name):
                 return "detail", name, {"id": name, "threadId": self.threads[name], "snippet": "snip " + name,
-                                        "payload": self.payloads[name]}
+                                        "payload": projected(self.payloads[name], query["fields"])}
         if len(segments) == 4 and segments[2] == "attachments":
             key = (segments[1], segments[3])
             if key in self.raw and path == attachment_target(*key):
@@ -620,9 +642,146 @@ def noko_cli(c):
     equal(list(home.iterdir()), [], "nothing is created below HOME")
 
 
+def only_first(c, refuse):
+    """Answers the first request that refuse(kind, request) names with a 401."""
+    def before(kind, name, request):
+        if refuse(kind, request):
+            return reply(401)
+
+    c.mail.before = before
+
+
+def lease_moves_in_check(c):
+    """The list is served under a second token, and the mailbox check of that
+    token is refused, so that a third token answers it. The list was never proved
+    to belong to the bound mailbox, although the third token is the first one's."""
+    c.put()
+    only_first(c, lambda kind, request: (kind, bearer(request)) in (
+        ("list", "Bearer canary-access-0"), ("profile", "Bearer canary-access-1")))
+    c.fails("stale", 5, "collect", "--q", QUERY, "--first", "2")
+    equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), list_target(QUERY), PROFILE_TARGET, PROFILE_TARGET],
+          "requests")
+    equal([bearer(r) for r in c.gmail.requests], [f"Bearer canary-access-{n}" for n in (0, 0, 1, 1, 2)], "bearers")
+    equal(len(c.google.requests), 2, "two refreshes")
+    equal(c.rows(), [], "nothing of the unverified page is stored")
+    equal(c.query("SELECT count(*) FROM attachments"), [(0,)], "attachments")
+    equal(c.query("SELECT gen,done FROM heads"), [(0, 0)], "head")
+    equal(c.query("SELECT requests,bytes,pend_requests,pend_bytes FROM budgets"), [(5, c.sent, 0, 0)], "budget")
+
+
+def renewal_during_list(c):
+    c.put()
+    only_first(c, lambda kind, request: kind == "list" and bearer(request) == "Bearer canary-access-0")
+    equal(c.collect(), {"pages": 2, "messages": 3, "complete": True}, "collection")
+    # The mailbox is read with the new token before the list is used.
+    equal(c.paths(), FIRST_RUN[:2] + [list_target(QUERY), PROFILE_TARGET] + FIRST_RUN[2:], "requests")
+    equal(c.query("SELECT requests,bytes,pend_requests,pend_bytes FROM budgets"), [(8, c.sent, 0, 0)], "budget")
+
+
+def echoed_token(c):
+    c.put()
+    plain = json_reply({"id": "m1", "threadId": "t1", "snippet": "Bearer canary-access-0 back"})
+    escaped = reply(200, b'{"id":"m1","threadId":"t1","snippet":"canary\\u002daccess\\u002d0"}')
+    for answer in (plain, escaped):
+        c.script = lambda request, answer=answer: answer
+        c.fails("bad_response", 5, "message", "get", "--id", "m1")
+    near = {"id": "m1", "threadId": "t1", "snippet": "canary_access-0"}
+    c.script = lambda request: json_reply(near)
+    equal(c.ok("message", "get", "--id", "m1"), near, "a near miss is printed")
+    # The token inside the bytes of an attachment shows only after decoding.
+    c.script = c.mail.answer
+    c.mail.pages = {"": (["m1"], "")}
+    c.mail.attach("m1", "1", "ATT1", b"Bearer canary-access-0")
+    path = c.dir / "out.bin"
+    c.fails("bad_response", 5, "attachment", "get", "--message", "m1", "--id", "ATT1", "--save", str(path))
+    require(not path.exists(), "the echo was saved")
+    c.fails("bad_response", 5, "collect", "--q", QUERY, "--first", "2")
+    equal(c.rows(), [], "no page with the echo")
+    equal(c.query("SELECT gen,done FROM heads"), [(0, 0)], "head")
+
+
+def stored_nothing(c, mailboxes):
+    """A refused collection left no page: rows, parts, cursors and head."""
+    equal(c.query("SELECT account,address FROM mailboxes"), mailboxes, "mailbox")
+    equal(c.rows(), [], "no rows")
+    equal(c.query("SELECT count(*) FROM attachments"), [(0,)], "attachments")
+    equal(c.query("SELECT count(*) FROM cursors"), [(0,)], "cursors")
+    equal(c.query("SELECT gen,cursor,done FROM heads"), [(0, "", 0)], "head")
+
+
+def folded_mailbox_echo(c):
+    """An address that spells the token only once it is in lower case."""
+    c.put()
+    c.mail.address["Bearer canary-access-0"] = "CANARY-ACCESS-0@example.test"
+    err = c.fails("bad_response", 5, "collect", "--q", QUERY, "--first", "2")
+    require("canary" not in err.lower(), "the echo reached stderr")
+    equal(c.paths(), [PROFILE_TARGET], "no mail is read")
+    stored_nothing(c, [])
+    equal(c.query("SELECT requests,bytes,pend_requests,pend_bytes FROM budgets"), [(1, c.sent, 0, 0)], "budget")
+    # A near miss in the same shape is bound and collected.
+    c.mail.address["Bearer canary-access-0"] = "CANARY_ACCESS-0@example.test"
+    equal(c.collect("resume"), {"pages": 2, "messages": 3, "complete": True}, "a near miss")
+    equal(c.query("SELECT address FROM mailboxes"), [("canary_access-0@example.test",)], "stored in lower case")
+
+
+def folded_mime_echo(c):
+    """A type that spells the token only once it is in lower case, on a part
+    that is recorded and never downloaded. The text part before it would be."""
+    c.put()
+    c.mail.pages = {"": (["m1"], "")}
+    c.mail.attach("m1", "1", "ATT1", b"hello")
+    c.mail.attach("m1", "2", "ATT2", b"zz", name="b.bin", mime="application/CANARY-ACCESS-0")
+    err = c.fails("bad_response", 5, "collect", "--q", QUERY, "--first", "2")
+    require("canary" not in err.lower(), "the echo reached stderr")
+    equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), detail_target("m1")], "nothing is downloaded")
+    stored_nothing(c, [("google-personal", "ann@example.test")])
+    equal(c.query("SELECT requests,bytes,pend_requests,pend_bytes FROM budgets"), [(3, c.sent, 0, 0)], "budget")
+    c.mail.payloads["m1"]["parts"][1]["mimeType"] = "application/CANARY_ACCESS-0"
+    equal(c.collect("resume"), {"pages": 1, "messages": 1, "complete": True}, "a near miss")
+    attachments = c.ok("digest", "--q", QUERY, "--first", "2")["attachments"]
+    equal([(a["attachmentId"], a["mimeType"], a["status"]) for a in attachments],
+          [("ATT1", "text/plain", "extracted"), ("ATT2", "application/canary_access-0", "metadata_only")],
+          "offline types")
+
+
+def nested(levels):
+    """A payload with one text file whose part is `levels` below the root."""
+    node = file_part(".".join(["1"] * levels), "ATTD", b"hello")
+    for level in range(levels - 1, 0, -1):
+        node = {"partId": ".".join(["1"] * level), "filename": "", "mimeType": "multipart/mixed",
+                "body": {"size": 0}, "parts": [node]}
+    return {"partId": "", "filename": "", "mimeType": "multipart/mixed", "body": {"size": 0}, "parts": [node]}
+
+
+def mime_depth(c):
+    c.put()
+    c.mail.threads["depth7"] = "t7"
+    c.mail.payloads["depth7"] = nested(7)
+    c.mail.raw[("depth7", "ATTD")] = b"hello"
+    c.mail.pages = {"": (["depth7"], "")}
+    # What an unmarked request would get: a whole-looking tree without the file.
+    kind, _, body = c.mail.classify(detail_target("depth7", UNMARKED_MASK))
+    equal(kind, "detail", "the unmarked target")
+    require("ATTD" not in json.dumps(body), "the unmarked projection keeps the file")
+    err = c.fails("limit", 5, "collect", "--q", QUERY, "--first", "2")
+    require("narrower --q" in err, err)
+    equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), detail_target("depth7")], "nothing is downloaded")
+    equal(c.rows(), [], "no rows")
+    equal(c.query("SELECT count(*) FROM attachments"), [(0,)], "attachments")
+    equal(c.query("SELECT gen,done FROM heads"), [(0, 0)], "head")
+    c.mail.pages = {"": (["m1"], "")}
+    c.mail.payloads["m1"] = nested(6)
+    c.mail.raw[("m1", "ATTD")] = b"hello"
+    equal(c.collect(q="from:six"), {"pages": 1, "messages": 1, "complete": True}, "six levels")
+    digest = c.ok("digest", "--q", "from:six", "--first", "2")
+    equal([(a["partId"], a["preview"]) for a in digest["attachments"]], [("1.1.1.1.1.1", "hello")], "the leaf")
+
+
 CASES = [not_signed_in, reads, default_account, rejected_token, rejected_twice, forbidden_kinds,
          expiry_in_collection, renewal_fails, budget, other_mailbox, mailbox_changes_in_page, long_ids,
-         root_file, save_file, cancel, digest_offline, noko_cli]
+         root_file, save_file, cancel, digest_offline, noko_cli, lease_moves_in_check, renewal_during_list,
+         echoed_token, mime_depth, folded_mailbox_echo,
+         folded_mime_echo]
 
 
 def run_cases(driver, noko, directory, names=None, cases=None, make=None):

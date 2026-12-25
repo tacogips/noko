@@ -291,6 +291,27 @@ def pages(c):
 
     c.answer(reply(body=b'{"nextPageToken":7}'))
     c.fails(listing, 5, "PROVIDER_RESPONSE_INVALID")
+    escaped = b'{"nextPage\\u0054oken":"more"}'
+    start = len(c.servers[DRIVE].requests)
+    c.answer(reply(body=escaped), reply(body=three))
+    out, _ = c.gdocs(*listing)
+    equal(out, b'{"nextPageToken":null,"pages":[' + escaped + b"," + three + b"]}\n", "escaped cursor pages")
+    equal(sent(start), [V + "/files", V + "/files?pageToken=more"], "escaped cursor requests")
+
+    for duplicate in (b'{"nextPage\\u0054oken":"more","nextPageToken":"other"}',
+                      b'{"nextPageToken":"more","nextPage\\u0054oken":"other"}'):
+        start = len(c.servers[DRIVE].requests)
+        c.answer(reply(body=duplicate))
+        c.fails(listing, 5, "PROVIDER_RESPONSE_INVALID")
+        equal(sent(start), [V + "/files"], "duplicate cursor stops")
+
+    nested = b'{"nested":{"nextPage\\u0054oken":"more"}}'
+    start = len(c.servers[DRIVE].requests)
+    c.answer(reply(body=nested))
+    out, _ = c.gdocs(*listing)
+    equal(out, b'{"nextPageToken":null,"pages":[' + nested + b"]}\n", "nested cursor ignored")
+    equal(sent(start), [V + "/files"], "nested cursor requests")
+
     c.answer(reply(body=one), reply(500))
     c.fails(listing, 5, "PROVIDER_ERROR", "500")
 

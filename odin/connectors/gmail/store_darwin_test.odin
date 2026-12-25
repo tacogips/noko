@@ -7,17 +7,20 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-// A private directory under the isolated TMPDIR of the test run.
+// A private directory under the isolated TMPDIR of the test run. Callers join
+// paths onto it and remove them, so the test stops here unless it is confirmed.
 @(private)
 make_root ::proc(t: ^testing.T) -> string {
 	base := posix.getenv("TMPDIR")
-	testing.expect(t, base != nil && len(string(base)) > 0)
+	if base == nil || len(string(base)) == 0 {testing.fail_now(t, "TMPDIR is not set")}
+	pattern, perr := strings.concatenate({string(base), "/gmail-store.XXXXXX"}, context.temp_allocator)
 	buf: [512]u8
-	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/gmail-store.XXXXXX", string(base)))
-	if base == nil || n == 0 || posix.mkdtemp(raw_data(buf[:])) == nil {
-		testing.fail_now(t, "cannot create the private test directory")
-	}
-	return strings.clone(string(buf[:n]), context.temp_allocator)
+	if perr != nil || len(pattern) == 0 || len(pattern) >= len(buf) {testing.fail_now(t, "the private test directory has no usable name")}
+	n := copy(buf[:], pattern)
+	if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create the private test directory")}
+	root, cerr := strings.clone(string(buf[:n]), context.temp_allocator)
+	if cerr != nil || len(root) != n {testing.fail_now(t, "cannot keep the name of the private test directory")}
+	return root
 }
 
 @(private)
@@ -37,8 +40,130 @@ publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: stri
 	return store_commit(s, key, before, pg, c)
 }
 
+// Refuses the first temporary request of size bytes and no other.
+@(private = "file")
+refusing :: proc(size: int) -> Flaky {
+	return Flaky{backing = context.temp_allocator, only = size}
+}
+
+// A copy of SQL or of a path that has no memory never reads as success. Faults
+// hit context.temp_allocator only, around one production call, and the size
+// picks the copy, so no count of earlier allocations matters.
+@(private = "file")
+check_refused_copies :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := fmt.tprintf("%s/gmail.db", root)
+	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
+	key := collection_key("p1", req, context.temp_allocator)
+
+	// The injector does refuse the copy of a COMMIT, once.
+	control := refusing(len("COMMIT") + 1)
+	{
+		context.temp_allocator = flaky_allocator(&control)
+		_, first := strings.clone_to_cstring("COMMIT", context.temp_allocator)
+		_, second := strings.clone_to_cstring("COMMIT", context.temp_allocator)
+		testing.expect(t, first != nil && second == nil)
+	}
+
+	// Without the name of the database nothing is opened or created.
+	unnamed := refusing(len(path) + 1)
+	ost: Status
+	{
+		context.temp_allocator = flaky_allocator(&unnamed)
+		lost: Store
+		lost, ost = store_open(path, true)
+		store_close(&lost)
+	}
+	testing.expect_value(t, unnamed.refused, len(path) + 1)
+	testing.expect_value(t, ost, Status.Storage)
+	info: posix.stat_t
+	testing.expect(t, posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &info) != .OK)
+
+	writer, wst := store_open(path, true)
+	testing.expect_value(t, wst, Status.Ok)
+	defer store_close(&writer)
+	testing.expect_value(t, store_create(&writer, key), Status.Ok)
+	seed, found, sst := store_load(&writer, key, context.allocator)
+	testing.expect(t, found && sst == .Ok)
+	defer collection_destroy(&seed)
+	testing.expect_value(t, publish(&writer, key, &seed, {"A"}, "p2"), Status.Ok)
+
+	// A load ends its transaction: the same handle can begin another one.
+	reading := refusing(len("COMMIT") + 1)
+	held: Collection
+	there: bool
+	lst: Status
+	{
+		context.temp_allocator = flaky_allocator(&reading)
+		held, there, lst = store_load(&writer, key, context.allocator)
+	}
+	defer collection_destroy(&held)
+	testing.expect(t, there && lst == .Ok)
+	testing.expect(t, exec(&writer, "BEGIN IMMEDIATE"), "the load left its transaction open")
+	testing.expect(t, exec(&writer, "ROLLBACK"))
+
+	// A page that is reported as written is durable for another handle.
+	before := held.gen
+	pg := Page{gen = held.gen, cursor = strings.clone(held.cursor, context.temp_allocator), items = items("B")}
+	testing.expect_value(t, page_commit(&held, pg, .Granted, false), Status.Ok)
+	writing := refusing(len("COMMIT") + 1)
+	wrote: Status
+	uncertain: bool
+	{
+		context.temp_allocator = flaky_allocator(&writing)
+		wrote, uncertain = store_commit_page(&writer, key, before, pg, &held)
+	}
+	testing.expect_value(t, wrote, Status.Ok)
+	testing.expect(t, !uncertain)
+
+	// Built SQL whose copy is refused fails and runs nothing.
+	sql := "INSERT INTO mailboxes(account,address) VALUES('a','b')"
+	for prepared in ([]bool{false, true}) {
+		dynamic_sql := refusing(len(sql) + 1)
+		ran: bool
+		{
+			context.temp_allocator = flaky_allocator(&dynamic_sql)
+			if prepared {
+				st: Stmt
+				st, ran = prepare(&writer, sql)
+				sqlite3_finalize(st.h)
+			} else {
+				ran = exec(&writer, sql)
+			}
+		}
+		testing.expect_value(t, dynamic_sql.refused, len(sql) + 1)
+		testing.expect(t, !ran)
+	}
+	_, empty := prepare(&writer, "-- no statement")
+	testing.expect(t, !empty, "a statement without a handle")
+
+	store_close(&writer)
+	fresh, fst := store_open(path, false)
+	testing.expect_value(t, fst, Status.Ok)
+	defer store_close(&fresh)
+	landed, again, ast := store_load(&fresh, key, context.allocator)
+	testing.expect(t, again && ast == .Ok)
+	defer collection_destroy(&landed)
+	testing.expect_value(t, landed.gen, before + 1)
+	testing.expect(t, landed.done)
+	testing.expect_value(t, landed.cursor, "")
+	testing.expect_value(t, len(landed.rows), 2)
+	if len(landed.rows) == 2 {
+		testing.expect_value(t, landed.rows[1].id, "B")
+	}
+	testing.expect_value(t, len(landed.cursors), 1)
+	if len(landed.cursors) == 1 {
+		testing.expect_value(t, landed.cursors[0], "p2")
+	}
+	absent, aok := prepare(&fresh, "SELECT account FROM mailboxes")
+	testing.expect(t, aok && sqlite3_step(absent.h) == SQLITE_DONE, "the refused SQL ran")
+	sqlite3_finalize(absent.h)
+}
+
 @(test)
 store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
+	check_refused_copies(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
@@ -129,4 +254,82 @@ store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
 	// A read only open of a missing file creates nothing.
 	_, ost := store_open(fmt.tprintf("%s/missing.db", root), false)
 	testing.expect_value(t, ost, Status.Storage)
+}
+
+// A load sees one committed generation, even when a writer commits between the
+// read of the rows and the read of their attachments.
+@(test)
+load_reads_one_committed_generation :: proc(t: ^testing.T) {
+	root := make_root(t)
+	path := fmt.tprintf("%s/gmail.db", root)
+	defer {
+		for suffix in ([]string{"-wal", "-shm"}) {
+			posix.unlink(strings.clone_to_cstring(fmt.tprintf("%s%s", path, suffix), context.temp_allocator))
+		}
+		drop_root(root)
+	}
+	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
+	key := collection_key("p1", req, context.temp_allocator)
+	writer, wst := store_open(path, true)
+	testing.expect_value(t, wst, Status.Ok)
+	defer store_close(&writer)
+	// Write ahead logging lets the writer commit while the reader holds a snapshot.
+	testing.expect(t, exec(&writer, "PRAGMA journal_mode=WAL"))
+	testing.expect_value(t, store_create(&writer, key), Status.Ok)
+	Second :: struct {
+		t:    ^testing.T,
+		s:    ^Store,
+		key:  string,
+		runs: int,
+	}
+	commit_page_of :: proc(t: ^testing.T, s: ^Store, key, id, next: string) {
+		c, found, st := store_load(s, key, context.allocator)
+		testing.expect(t, found && st == .Ok)
+		defer collection_destroy(&c)
+		items := [?]Item{item_of(id, "t1")}
+		atts := [?]Attachment{att_of(id, "a1", "1")}
+		pg := Page{gen = c.gen, cursor = strings.clone(c.cursor, context.temp_allocator), items = items[:], next = next, attachments = atts[:]}
+		before := c.gen
+		testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
+		testing.expect_value(t, store_commit(s, key, before, pg, &c), Status.Ok)
+	}
+	commit_page_of(t, &writer, key, "A", "p2")
+
+	reader, rst := store_open(path, true)
+	testing.expect_value(t, rst, Status.Ok)
+	defer store_close(&reader)
+	second := Second{t = t, s = &writer, key = key}
+	reader.after_rows_data = &second // lifetime: second outlives the load below
+	reader.after_rows = proc(data: rawptr) {
+		x := (^Second)(data)
+		x.runs += 1
+		commit_page_of(x.t, x.s, x.key, "B", "")
+	}
+	old, found, st := store_load(&reader, key, context.allocator)
+	testing.expect(t, found && st == .Ok)
+	defer collection_destroy(&old)
+	testing.expect_value(t, second.runs, 1)
+	testing.expect_value(t, old.gen, u64(1))
+	testing.expect_value(t, len(old.rows), 1)
+	testing.expect_value(t, len(old.attachments), 1)
+	testing.expect_value(t, old.cursor, "p2")
+	reader.after_rows = nil
+	fresh, again, ast := store_load(&reader, key, context.allocator)
+	testing.expect(t, again && ast == .Ok)
+	defer collection_destroy(&fresh)
+	testing.expect_value(t, fresh.gen, u64(2))
+	testing.expect_value(t, len(fresh.rows), 2)
+	testing.expect_value(t, len(fresh.attachments), 2)
+	testing.expect(t, fresh.done)
+
+	// A missing head and a bad row both release the transaction: a new one opens.
+	_, absent, mst := store_load(&reader, "no-such-key", context.allocator)
+	testing.expect(t, !absent && mst == .Ok)
+	testing.expect(t, exec(&reader, "BEGIN IMMEDIATE"))
+	testing.expect(t, exec(&reader, "ROLLBACK"))
+	testing.expect(t, exec(&writer, "UPDATE attachments SET status='bogus'"))
+	_, bad, bst := store_load(&reader, key, context.allocator)
+	testing.expect(t, !bad && bst == .Storage)
+	testing.expect(t, exec(&reader, "BEGIN IMMEDIATE"))
+	testing.expect(t, exec(&reader, "ROLLBACK"))
 }

@@ -50,6 +50,9 @@ explain :: proc(b: ^strings.Builder, st: gmail.Status, signin: google.Status, re
 	case reason == .File_Failed:
 		gmail.write_json_string(&text, req.save)
 		strings.write_string(&text, " could not be written.")
+	case reason == .File_Unsynced:
+		gmail.write_json_string(&text, req.save)
+		strings.write_string(&text, " was written, but its folder could not be synced to disk.")
 	case st == .Auth && http == 401:
 		strings.write_string(&text, "Gmail refused the sign-in of ")
 		quoted(&text, req.account)

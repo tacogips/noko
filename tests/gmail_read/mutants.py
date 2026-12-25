@@ -11,11 +11,14 @@ import sys
 import check
 
 MUTANTS = {
-    "renew_never": ["budget", "rejected_token", "rejected_twice"],
+    "renew_never": ["budget", "lease_moves_in_check", "rejected_token", "rejected_twice", "renewal_during_list"],
     "renew_forbidden": ["forbidden_kinds"],
     "mailbox_unbound": ["mailbox_changes_in_page", "other_mailbox"],
     "short_attachment_id": ["long_ids"],
     "save_replaces": ["save_file"],
+    "lease_unchecked": ["lease_moves_in_check"],
+    "echo_passed": ["echoed_token", "folded_mailbox_echo", "folded_mime_echo"],
+    "depth_masked": ["mime_depth"],
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]

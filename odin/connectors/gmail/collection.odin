@@ -200,6 +200,24 @@ cursor_seen :: proc(c: ^Collection, tok: string) -> bool {
 	return false
 }
 
+// True when both hold the same head, rows, attachments and consumed cursors.
+// Rows and attachments are sorted in both. The cursor history is compared as a
+// set, because a load returns it sorted and a commit appends to it.
+same_collection :: proc(a, b: ^Collection) -> bool {
+	if a.gen != b.gen || a.cursor != b.cursor || a.done != b.done || a.calls != b.calls {return false}
+	if len(a.rows) != len(b.rows) || len(a.attachments) != len(b.attachments) || len(a.cursors) != len(b.cursors) {return false}
+	for row, i in a.rows {
+		if row != b.rows[i] {return false}
+	}
+	for attachment, i in a.attachments {
+		if attachment != b.attachments[i] {return false}
+	}
+	for tok in a.cursors {
+		if !cursor_seen(b, tok) {return false}
+	}
+	return true
+}
+
 // page_admit decides whether one page read may be dispatched. It runs before
 // the request. Success counts one admitted read.
 page_admit :: proc(c: ^Collection, auth: Authority, cancelled: bool) -> Status {
@@ -255,7 +273,13 @@ page_commit :: proc(c: ^Collection, pg: Page, auth: Authority, cancelled: bool) 
 		return .Storage
 	}
 	rows_before := len(c.rows)
-	added := make([dynamic]string, 0, len(pg.items), context.temp_allocator)
+	// Room to undo every insert, secured before the first one.
+	added, aerr := make([dynamic]string, 0, len(pg.items), context.temp_allocator)
+	if aerr != nil {
+		delete(new_cursor, c.alloc)
+		delete(consumed, c.alloc)
+		return .Storage
+	}
 	for it in pg.items {
 		a, ok := row_insert(c, it)
 		if !ok {

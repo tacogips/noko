@@ -115,32 +115,30 @@ read_stdin :: proc(limit: int, a: mem.Allocator) -> (data: []u8, problem: Read_P
 	return out, .None
 }
 
-// A regular file of at most limit bytes, read into a. With stdin, "-" reads
-// descriptor 0 instead and needs no file.
+// A regular file of at most limit bytes, read whole into a. A file that
+// shrank or grew since its size was read is refused. With stdin, "-" reads
+// descriptor 0 instead and needs no file. source is for tests.
 @(private)
-read_input :: proc(path: string, limit: int, stdin: bool, a: mem.Allocator) -> (data: []u8, problem: Read_Problem) {
+read_input :: proc(path: string, limit: int, stdin: bool, a: mem.Allocator, source: transport.Source = {}) -> (data: []u8, problem: Read_Problem) {
 	if stdin && path == "-" {return read_stdin(limit, a)}
 	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
 	if cerr != nil {return nil, .Memory}
 	fd := posix.open(cpath, {.CLOEXEC, .NONBLOCK})
 	if fd < 0 {return nil, .Failed}
-	defer posix.close(fd)
 	info: posix.stat_t
-	if posix.fstat(fd, &info) != .OK || !posix.S_ISREG(info.st_mode) || info.st_size < 0 {return nil, .Failed}
-	if i64(info.st_size) > i64(limit) {return nil, .Too_Large}
-	size := int(info.st_size)
-	// One byte more, so that a file that grows is noticed.
-	buf, err := make([]u8, size + 1, a)
-	if err != nil {return nil, .Memory}
-	n := 0
-	for n < len(buf) {
-		got, ok := read_some(fd, buf[n:])
-		if !ok {return nil, .Failed}
-		if got == 0 {break}
-		n += got
+	problem = .Failed
+	if posix.fstat(fd, &info) == .OK && posix.S_ISREG(info.st_mode) && info.st_size >= 0 {
+		if i64(info.st_size) > i64(limit) {
+			problem = .Too_Large
+		} else if buf, err := make([]u8, int(info.st_size), a); err != nil {
+			problem = .Memory
+		} else if transport.read_exact(i32(fd), buf, source) == .Ok {
+			data, problem = buf, .None
+		}
 	}
-	if n > size {return nil, .Failed}
-	return buf[:n], .None
+	// A failed close leaves the read in doubt.
+	if posix.close(fd) != .OK && problem == .None {return nil, .Failed}
+	return
 }
 
 @(private)
@@ -478,10 +476,11 @@ upload_run :: proc(env: ^gmail.Env, permit: Permit, verb: Verb, url: string, met
 		last_unknown = outcome == .Unknown
 		next, following := upload_next(u, event)
 		u, step = next, following
-		// A cancel ends the upload at once, unless the mail was accepted.
-		if step != .Accepted && is_cancelled(env) {
+		// A cancel ends an upload that would go on. A finished one keeps its
+		// verdict, so an answer that leaves the mail in doubt is not hidden.
+		if cancels, doubt := upload_cancel(u, step, last_unknown); cancels && is_cancelled(env) {
 			transport.response_destroy(&piece)
-			return {}, .Cancelled, u.unsure || last_unknown
+			return {}, .Cancelled, doubt
 		}
 		// A limit of requests has no answer to report.
 		if event.kind == .Refused {
@@ -570,6 +569,7 @@ apply_original_headers :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) 
 		context.temp_allocator,
 	)
 	if err != nil {return "", result_of(out_of_memory())}
+	// fetch refuses an answer that holds the token, so no header carries it on.
 	body, st := gmail.fetch(env, target, MAX_HEADERS, a)
 	if st != .Ok {return "", {st = st}}
 	_, o, ok := gmail.parse_object(body, MAX_HEADERS, a)
@@ -618,18 +618,27 @@ apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> R
 	if !has_raw {return result_of({.Original_Raw, ""})}
 	raw, decoded := decode_base64(encoded, false, a)
 	if !decoded {return result_of({.Original_Raw, ""})}
+	// The raw mail goes out again, so the token must not be inside it.
+	if est := gmail.refuse_echo(env, raw); est != .Ok {return {st = est}}
 	trouble := forward_apply(&p.mail, raw, p.req.as_attachment, a)
 	if trouble.problem != .None {return result_of(trouble)}
+	// A quote is decoded once more, out of its transfer encoding and encoded
+	// words, so the token can appear only here. Nothing was sent since the read.
+	if !p.req.as_attachment {
+		if est := gmail.refuse_echo(env, transmute([]u8)p.mail.text); est != .Ok {return {st = est}}
+	}
 	return {st = .Ok}
 }
 
 // Writes the answer of an accepted write. A failure here does not undo it.
 @(private)
-finish_write :: proc(op: Operation, resp: ^transport.Response, out: ^strings.Builder) -> Result {
+finish_write :: proc(env: ^gmail.Env, op: Operation, resp: ^transport.Response, out: ^strings.Builder) -> Result {
 	if op == .Draft_Delete {
 		strings.write_string(out, "{\"ok\":true,\"data\":null}")
 		return {st = .Ok}
 	}
+	// No request followed the one that was answered, so env.bearer is its token.
+	if gmail.refuse_echo(env, resp.body) != .Ok {return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}}
 	data := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&data)
 	strings.write_string(&data, "{\"ok\":true,\"data\":")
@@ -653,7 +662,7 @@ plain_write :: proc(env: ^gmail.Env, permit: Permit, op: Operation, call: Call, 
 	defer transport.response_destroy(&resp)
 	switch o {
 	case .Accepted:
-		return finish_write(op, &resp, out)
+		return finish_write(env, op, &resp, out)
 	case .Refused:
 		return {st = st}
 	case .Unknown:
@@ -707,7 +716,7 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 		resp, st, unknown := upload_run(env, permit, verb, url, metadata, mime, sends(req.op))
 		defer transport.response_destroy(&resp)
 		if st != .Ok || unknown {return {st = st, unknown = unknown}}
-		return finish_write(req.op, &resp, out)
+		return finish_write(env, req.op, &resp, out)
 	}
 	payload, perr := payload_build(mime, thread, draft, context.allocator)
 	if perr.problem != .None {return result_of(perr)}

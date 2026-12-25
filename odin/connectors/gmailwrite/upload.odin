@@ -63,3 +63,12 @@ upload_next :: proc "contextless" (u: Upload, e: Upload_Event) -> (Upload, Uploa
 	}
 	return n, .Unknown
 }
+
+// Whether a cancel seen after an answer may decide the outcome. It may only when
+// the upload would go on: a finished upload keeps the verdict of upload_next,
+// which is Unknown when the answer itself leaves it open. unknown is what a
+// cancel then reports.
+upload_cancel :: proc "contextless" (u: Upload, step: Upload_Step, last_unknown: bool) -> (cancels, unknown: bool) {
+	if step != .Send && step != .Ask {return false, false}
+	return true, u.unsure || last_unknown
+}

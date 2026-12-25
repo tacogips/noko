@@ -590,9 +590,93 @@ def noko_cli(c):
     equal(list(home.iterdir()), [], "nothing is created below HOME")
 
 
+def upload_contradicts(c):
+    """An acknowledgement of every byte without an accepted answer, or one that
+    goes backwards, leaves the mail in doubt. Nothing is sent again."""
+    c.put(scopes=SENDER)
+    mail, message = sized_mail(MAX_JSON_MIME + 1)
+    path = c.mail_file(mail)
+    full = reply(308, headers=[("Range", f"bytes=0-{len(message) - 1}")])
+    some = reply(308, headers=[("Range", "bytes=0-99999")])
+    back = reply(308, headers=[("Range", "bytes=0-9")])
+    for answers, sent in (([full], 2), ([some, back], 3)):
+        before = len(c.gmail.requests)
+        script_of(c, opened(c), *answers)
+        equal(c.fails("outcome_unknown", 5, "send", "message", "--mail", path, "--allow-send"), SENDING_LOST, "line")
+        equal(len(c.gmail.requests) - before, sent, "no resend")
+
+
+def echoed_receipt(c):
+    """The token in an answer is never printed. A write is not repeated."""
+    c.put(scopes=SENDER)
+    mail = c.mail_file()
+    send = ["send", "message", "--mail", mail, "--allow-send"]
+    literal = json_reply({"id": "m9", "threadId": "t9", "labelIds": ["SENT", "canary-access-0"]})
+    escaped = reply(200, b'{"id":"m9","threadId":"t9","labelIds":["canary\\u002daccess-0"]}')
+    for answer in (literal, escaped):
+        before = len(c.gmail.requests)
+        c.script = lambda request, answer=answer: answer
+        equal(c.fails("bad_response", 5, *send), UNREAD_LINE, "line")
+        equal(len(c.gmail.requests) - before, 1, "one mutation")
+    big, _ = sized_mail(MAX_JSON_MIME + 1)
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), literal)
+    equal(c.fails("bad_response", 5, "send", "message", "--mail", c.mail_file(big, "big.json"), "--allow-send"),
+          UNREAD_LINE, "uploaded receipt")
+    equal(len(c.gmail.requests) - before, 2, "one upload")
+    draft = (b'{"id":"r1","message":{"id":"m9","payload":{"headers":['
+             b'{"name":"Subject","value":"Bearer canary-access-0"}]}}}')
+    spelled = draft.replace(b"canary-access-0", b"canary\\u002daccess-0")
+    require(spelled != draft and b"canary-access-0" not in spelled, "the escaped spelling")
+    for body in (draft, spelled):
+        c.script = lambda request, body=body: reply(200, body)
+        equal(c.fails("bad_response", 5, "draft", "get", "--id", "r1"), "", "diagnostics")
+    near = {"id": "m9", "threadId": "t9", "labelIds": ["canary_access-0"]}
+    c.script = lambda request: json_reply(near)
+    equal(c.ok(*send), near, "a near miss is printed")
+
+
+def echoed_forward(c):
+    """The token that only the decoding of a forwarded text reveals is not quoted
+    into a new mail. Nothing is written."""
+    c.put(scopes=SENDER)
+    mail = c.mail_file({"from": "sender@example.test", "to": ["recipient@example.test"], "text": "Text"})
+
+    def original(token):
+        coded = base64.b64encode(token.encode())
+        head = b"From: author@example.test\r\nDate: Thu, 1 Jan 1970 00:00:00 +0000\r\n"
+        plain = b"Content-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n"
+        in_text = head + b"Subject: Topic\r\n" + plain + coded
+        in_word = head + b"Subject: =?utf-8?B?" + coded + b"?=\r\n" + plain + base64.b64encode(b"Body")
+        return in_text, in_word
+
+    def answer_with(data):
+        source = {"id": "m1", "raw": base64.urlsafe_b64encode(data).decode()}
+        c.script = lambda request: json_reply(source if request["method"] == "GET" else
+                                              SENT if request["path"].endswith("/send") else DRAFT)
+
+    kinds = (("draft", [], BASE + "drafts", DRAFT), ("send", ["--allow-send"], BASE + "messages/send", SENT))
+    for data in original("canary-access-0"):
+        require(b"canary-access-0" not in data, "the token shows only after decoding")
+        answer_with(data)
+        for kind, flags, _, _ in kinds:
+            before = len(c.gmail.requests)
+            equal(c.fails("bad_response", 5, kind, "forward", "--message", "m1", "--mail", mail, *flags), "",
+                  "diagnostics")
+            equal([(r["method"], r["path"]) for r in c.gmail.requests[before:]], [("GET", RAW_TARGET)], "no write")
+    for data in original("canary_access-0"):
+        answer_with(data)
+        for kind, flags, path, want in kinds:
+            before = len(c.gmail.requests)
+            equal(c.ok(kind, "forward", "--message", "m1", "--mail", mail, *flags), want, "a near miss is quoted")
+            read, write = c.gmail.requests[before:]
+            equal((read["path"], write["method"], write["path"]), (RAW_TARGET, "POST", path), "requests")
+
+
 CASES = [needs_the_flag, needs_the_send_scope, draft_create, draft_change, draft_reads, reply_and_forward, send_plain,
          drafts_never_send, bad_mail_sends_nothing, rejected_token, refusals_are_certain, lost_answer, accepted_unread,
-         upload, upload_resumes, upload_lost, upload_address, cancel, noko_cli]
+         upload, upload_resumes, upload_lost, upload_address, cancel, noko_cli, upload_contradicts,
+         echoed_receipt, echoed_forward]
 
 
 def run_cases(driver, noko, directory, names=None):

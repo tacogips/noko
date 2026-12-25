@@ -8,6 +8,7 @@ package gmail
 // before it writes. Columns are copied before a statement steps.
 
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 
 foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
@@ -59,12 +60,18 @@ EMPTY: [1]u8
 
 Store :: struct {
 	db: rawptr,
+	// Set only by tests, to write between two reads of one load.
+	// lifetime: owned by the test for as long as it uses the store.
+	after_rows:      proc(data: rawptr),
+	after_rows_data: rawptr,
 }
 
 // Open the database file. Read-only opens never create or repair anything.
 store_open :: proc(path: string, write: bool) -> (s: Store, st: Status) {
 	if len(path) == 0 || strings.contains_rune(path, 0) {return {}, .Storage}
-	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	// Without a copy of the name SQLite would open a private temporary database.
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil || cpath == nil {return {}, .Storage}
 	flags := i32(OPEN_READONLY)
 	if write {flags = OPEN_READWRITE | OPEN_CREATE}
 	if sqlite3_open_v2(cpath, &s.db, flags, nil) != SQLITE_OK {
@@ -94,10 +101,20 @@ CREATE TABLE IF NOT EXISTS budgets(key TEXT PRIMARY KEY, requests INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS mailboxes(account TEXT PRIMARY KEY, address TEXT NOT NULL);
 `
 
+// Runs fixed SQL, without any allocation. Transaction commands go through here:
+// SQLite takes SQL that could not be copied for empty SQL and reports success,
+// which would leave a transaction open or never start one.
+@(private)
+command :: proc(s: ^Store, sql: cstring) -> bool {
+	return sqlite3_exec(s.db, sql, nil, nil, nil) == SQLITE_OK
+}
+
+// Runs SQL that is built at run time.
 @(private)
 exec :: proc(s: ^Store, sql: string) -> bool {
-	c := strings.clone_to_cstring(sql, context.temp_allocator)
-	return sqlite3_exec(s.db, c, nil, nil, nil) == SQLITE_OK
+	c, err := strings.clone_to_cstring(sql, context.temp_allocator)
+	if err != nil || c == nil {return false}
+	return command(s, c)
 }
 
 @(private)
@@ -107,8 +124,10 @@ Stmt :: struct {
 
 @(private)
 prepare :: proc(s: ^Store, sql: string) -> (st: Stmt, ok: bool) {
-	c := strings.clone_to_cstring(sql, context.temp_allocator)
-	if sqlite3_prepare_v2(s.db, c, -1, &st.h, nil) != SQLITE_OK {return {}, false}
+	c, err := strings.clone_to_cstring(sql, context.temp_allocator)
+	if err != nil || c == nil {return {}, false}
+	// SQL without a statement is accepted and leaves no handle.
+	if sqlite3_prepare_v2(s.db, c, -1, &st.h, nil) != SQLITE_OK || st.h == nil {return {}, false}
 	return st, true
 }
 
@@ -132,18 +151,21 @@ col_text :: proc(st: Stmt, col: i32, a: mem.Allocator) -> string {
 	return strings.clone(string(([^]u8)(p)[:n]), a)
 }
 
-// Key binds principal, account, operation, query, page size and version.
+// A column that must be kept: false when the copy had no memory.
+@(private)
+col_kept :: proc(st: Stmt, col: i32, a: mem.Allocator, out: ^string) -> bool {
+	out^ = col_text(st, col, a)
+	return len(out^) == int(sqlite3_column_bytes(st.h, col))
+}
+
+// Key binds principal, account, operation, query, page size and version. It is
+// empty when there is no memory for it, so a cut key never names another
+// collection.
 collection_key :: proc(principal: string, req: Request, allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, "v1\x1f")
-	strings.write_string(&b, principal)
-	strings.write_string(&b, "\x1f")
-	strings.write_string(&b, req.account)
-	strings.write_string(&b, "\x1fmessages\x1f")
-	strings.write_string(&b, req.q)
-	strings.write_string(&b, "\x1f")
-	strings.write_int(&b, req.first)
-	return strings.to_string(b)
+	number: [20]u8
+	first := strconv.write_int(number[:], i64(req.first), 10)
+	key, err := strings.concatenate({"v1\x1f", principal, "\x1f", req.account, "\x1fmessages\x1f", req.q, "\x1f", first}, allocator)
+	return key if err == nil else ""
 }
 
 // store_bind_mailbox binds an account name to the mailbox address that was seen
@@ -153,6 +175,13 @@ collection_key :: proc(principal: string, req: Request, allocator: mem.Allocator
 store_bind_mailbox :: proc(s: ^Store, account, address: string) -> Status {
 	lower, lerr := strings.to_lower(address, context.temp_allocator)
 	if lerr != nil {return .Storage}
+	return store_bind_lower(s, account, lower)
+}
+
+// store_bind_mailbox for an address that the caller already put in lower case,
+// so that the bytes it checked are the bytes that are stored.
+@(private)
+store_bind_lower :: proc(s: ^Store, account, lower: string) -> Status {
 	w, wok := prepare(s, "INSERT OR IGNORE INTO mailboxes(account,address) VALUES(?1,?2)")
 	if !wok {return .Storage}
 	written := bind_text(w, 1, account) && bind_text(w, 2, lower) && sqlite3_step(w.h) == SQLITE_DONE
@@ -182,75 +211,81 @@ store_create :: proc(s: ^Store, key: string) -> Status {
 
 // store_load rebuilds the collection of one key. found is false when the key
 // has no head. A bound or version mismatch is Storage, never a silent restart.
+// Head, rows, attachments and cursors are read in one transaction, so they all
+// belong to one committed generation. Nothing is published unless that
+// transaction ends cleanly.
 store_load :: proc(s: ^Store, key: string, allocator: mem.Allocator) -> (c: Collection, found: bool, status: Status) {
-	c = collection_make(allocator)
+	if !command(s, "BEGIN") {return {}, false, .Storage}
+	loaded := collection_make(allocator)
+	there, st := load_snapshot(s, key, &loaded, allocator)
+	// Every statement is finalized by now, so the transaction can end.
+	if !command(s, "COMMIT") {
+		command(s, "ROLLBACK")
+		st = .Storage
+	}
+	if st != .Ok || !there {
+		collection_destroy(&loaded)
+		return {}, false, st
+	}
+	return loaded, true, .Ok
+}
+
+// Fills c inside the caller's transaction. The caller destroys c on failure.
+@(private)
+load_snapshot :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> (found: bool, status: Status) {
 	h, ok := prepare(s, "SELECT bound,version,gen,cursor,done,calls FROM heads WHERE key=?1")
-	if !ok {
-		collection_destroy(&c)
-		return {}, false, .Storage
-	}
-	bind_ok := bind_text(h, 1, key)
-	rc := sqlite3_step(h.h) if bind_ok else -1
-	if rc == SQLITE_DONE {
-		sqlite3_finalize(h.h)
-		collection_destroy(&c)
-		return {}, false, .Ok
-	}
-	if rc != SQLITE_ROW {
-		sqlite3_finalize(h.h)
-		collection_destroy(&c)
-		return {}, false, .Storage
-	}
+	if !ok {return false, .Storage}
+	defer sqlite3_finalize(h.h)
+	if !bind_text(h, 1, key) {return false, .Storage}
+	rc := sqlite3_step(h.h)
+	if rc == SQLITE_DONE {return false, .Ok}
+	if rc != SQLITE_ROW {return false, .Storage}
 	bound := col_text(h, 0, context.temp_allocator)
 	version := sqlite3_column_int64(h.h, 1)
 	c.gen = u64(sqlite3_column_int64(h.h, 2))
-	c.cursor = col_text(h, 3, allocator)
+	if !col_kept(h, 3, allocator, &c.cursor) {return false, .Storage}
 	c.done = sqlite3_column_int64(h.h, 4) == 1
 	c.calls = u64(sqlite3_column_int64(h.h, 5))
-	sqlite3_finalize(h.h)
-	if bound != key || version != SCHEMA_VERSION {
-		collection_destroy(&c)
-		return {}, false, .Storage
-	}
-	r, rok := prepare(s, "SELECT id,thread,snippet FROM rows WHERE key=?1 ORDER BY id")
-	if !rok || !bind_text(r, 1, key) {
-		if rok {sqlite3_finalize(r.h)}
-		collection_destroy(&c)
-		return {}, false, .Storage
-	}
+	if bound != key || version != SCHEMA_VERSION {return false, .Storage}
+	if st := load_rows(s, key, c, allocator); st != .Ok {return false, st}
+	if s.after_rows != nil {s.after_rows(s.after_rows_data)}
+	if st := load_attachments(s, key, c, allocator); st != .Ok {return false, st}
+	if st := load_cursors(s, key, c, allocator); st != .Ok {return false, st}
+	return true, .Ok
+}
+
+@(private)
+load_rows :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
+	r, ok := prepare(s, "SELECT id,thread,snippet FROM rows WHERE key=?1 ORDER BY id")
+	if !ok {return .Storage}
+	defer sqlite3_finalize(r.h)
+	if !bind_text(r, 1, key) {return .Storage}
 	for {
 		step := sqlite3_step(r.h)
-		if step == SQLITE_DONE {break}
-		if step != SQLITE_ROW {
-			sqlite3_finalize(r.h)
-			collection_destroy(&c)
-			return {}, false, .Storage
+		if step == SQLITE_DONE {return .Ok}
+		if step != SQLITE_ROW {return .Storage}
+		// Appended first, so that collection_destroy releases a partial row.
+		if _, err := append(&c.rows, Item{}); err != nil {return .Storage}
+		it := &c.rows[len(c.rows) - 1]
+		if !col_kept(r, 0, allocator, &it.id) || !col_kept(r, 1, allocator, &it.thread) || !col_kept(r, 2, allocator, &it.snippet) {
+			return .Storage
 		}
-		append(&c.rows, Item{col_text(r, 0, allocator), col_text(r, 1, allocator), col_text(r, 2, allocator)})
 	}
-	sqlite3_finalize(r.h)
-	if ast := load_attachments(s, key, &c, allocator); ast != .Ok {
-		collection_destroy(&c)
-		return {}, false, ast
-	}
-	t, tok := prepare(s, "SELECT tok FROM cursors WHERE key=?1 ORDER BY tok")
-	if !tok || !bind_text(t, 1, key) {
-		if tok {sqlite3_finalize(t.h)}
-		collection_destroy(&c)
-		return {}, false, .Storage
-	}
+}
+
+@(private)
+load_cursors :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
+	t, ok := prepare(s, "SELECT tok FROM cursors WHERE key=?1 ORDER BY tok")
+	if !ok {return .Storage}
+	defer sqlite3_finalize(t.h)
+	if !bind_text(t, 1, key) {return .Storage}
 	for {
 		step := sqlite3_step(t.h)
-		if step == SQLITE_DONE {break}
-		if step != SQLITE_ROW {
-			sqlite3_finalize(t.h)
-			collection_destroy(&c)
-			return {}, false, .Storage
-		}
-		append(&c.cursors, col_text(t, 0, allocator))
+		if step == SQLITE_DONE {return .Ok}
+		if step != SQLITE_ROW {return .Storage}
+		if _, err := append(&c.cursors, ""); err != nil {return .Storage}
+		if !col_kept(t, 0, allocator, &c.cursors[len(c.cursors) - 1]) {return .Storage}
 	}
-	sqlite3_finalize(t.h)
-	return c, true, .Ok
 }
 
 // load_attachments reads the committed attachment projections in storage
@@ -268,20 +303,17 @@ load_attachments :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.
 		status, sok := part_status_parse(col_text(a, 6, context.temp_allocator))
 		size := sqlite3_column_int64(a.h, 5)
 		if !sok || size < 0 || size > MAX_COUNT {return .Storage}
-		append(
-			&c.attachments,
-			Attachment {
-				message = col_text(a, 0, allocator),
-				key = col_text(a, 1, allocator),
-				part = col_text(a, 2, allocator),
-				filename = col_text(a, 3, allocator),
-				mime = col_text(a, 4, allocator),
-				size = int(size),
-				status = status,
-				category = col_text(a, 7, allocator),
-				summary = col_text(a, 8, allocator),
-			},
-		)
+		if _, err := append(&c.attachments, Attachment{size = int(size), status = status}); err != nil {return .Storage}
+		at := &c.attachments[len(c.attachments) - 1]
+		if !col_kept(a, 0, allocator, &at.message) ||
+		   !col_kept(a, 1, allocator, &at.key) ||
+		   !col_kept(a, 2, allocator, &at.part) ||
+		   !col_kept(a, 3, allocator, &at.filename) ||
+		   !col_kept(a, 4, allocator, &at.mime) ||
+		   !col_kept(a, 7, allocator, &at.category) ||
+		   !col_kept(a, 8, allocator, &at.summary) {
+			return .Storage
+		}
 	}
 }
 
@@ -325,9 +357,9 @@ store_commit :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Coll
 // may or may not be durable. The caller must reopen and reconcile before any
 // further work and must never infer a rollback from the failure alone.
 store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Collection) -> (status: Status, uncertain: bool) {
-	if !exec(s, "BEGIN IMMEDIATE") {return .Storage, false}
+	if !command(s, "BEGIN IMMEDIATE") {return .Storage, false}
 	fail :: proc(s: ^Store, st: Status) -> (Status, bool) {
-		return st, !exec(s, "ROLLBACK")
+		return st, !command(s, "ROLLBACK")
 	}
 	h, hok := prepare(s, "UPDATE heads SET gen=gen+1,cursor=?2,done=?3,calls=?4 WHERE key=?1 AND gen=?5")
 	if !hok {return fail(s, .Storage)}
@@ -360,29 +392,27 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 		}
 		sqlite3_finalize(t.h)
 	}
-	if !exec(s, "COMMIT") {
-		exec(s, "ROLLBACK")
+	if !command(s, "COMMIT") {
+		command(s, "ROLLBACK")
 		return .Storage, true
 	}
 	return .Ok, false
 }
 
 // store_reconcile decides what an uncertain commit did. It runs on a freshly
-// opened handle. Ok means the page is durable, which needs the head to sit
-// exactly one generation past before and to hold the page continuation. Storage
-// means the head is still at before, so nothing landed and a resume repeats the
-// read. Anything else is Stale. An unreadable head is Storage and infers nothing.
-store_reconcile :: proc(s: ^Store, key: string, before: u64, pg: Page) -> Status {
-	h, ok := prepare(s, "SELECT gen,cursor,done FROM heads WHERE key=?1")
-	if !ok {return .Storage}
-	defer sqlite3_finalize(h.h)
-	if !bind_text(h, 1, key) || sqlite3_step(h.h) != SQLITE_ROW {return .Storage}
-	gen := u64(sqlite3_column_int64(h.h, 0))
-	cursor := col_text(h, 1, context.temp_allocator)
-	done := sqlite3_column_int64(h.h, 2) == 1
-	if gen == before {return .Storage}
-	if gen == before + 1 && cursor == pg.next && done == (len(pg.next) == 0) {return .Ok}
-	return .Stale
+// opened handle. after is the collection that the page was meant to produce. Ok
+// means the durable collection, read as one snapshot, is exactly that: head,
+// rows, attachments and consumed cursors. Another writer can reach the same
+// generation and continuation with other rows, so the head alone proves nothing.
+// Storage means the head is still at before, so nothing landed and a resume
+// repeats the read. Anything else is Stale. An unreadable or absent head is
+// Storage and infers nothing.
+store_reconcile :: proc(s: ^Store, key: string, before: u64, after: ^Collection) -> Status {
+	durable, found, st := store_load(s, key, context.allocator)
+	if st != .Ok || !found {return .Storage}
+	defer collection_destroy(&durable)
+	if durable.gen == before {return .Storage}
+	return .Ok if durable.gen > before && durable.gen - before == 1 && same_collection(&durable, after) else .Stale
 }
 
 // Durable request and byte budgets of one collection. They live beside the
@@ -447,11 +477,11 @@ usage_read :: proc(s: ^Store, key: string) -> (u: Usage, st: Status) {
 @(private)
 tx_finish :: proc(s: ^Store, st: Status) -> Status {
 	if st != .Ok {
-		exec(s, "ROLLBACK")
+		command(s, "ROLLBACK")
 		return st
 	}
-	if !exec(s, "COMMIT") {
-		exec(s, "ROLLBACK")
+	if !command(s, "COMMIT") {
+		command(s, "ROLLBACK")
 		return .Storage
 	}
 	return .Ok
@@ -463,7 +493,7 @@ tx_finish :: proc(s: ^Store, st: Status) -> Status {
 // after the commit succeeds. Every failure leaves l zero.
 ledger_begin :: proc(l: ^Ledger, s: ^Store, key: string, gen: u64) -> Status {
 	l^ = {}
-	if !exec(s, "BEGIN IMMEDIATE") {return .Storage}
+	if !command(s, "BEGIN IMMEDIATE") {return .Storage}
 	_, ok := exec_bound(s, "INSERT OR IGNORE INTO budgets(key,requests,bytes,refs,epoch,pend_requests,pend_bytes) VALUES(?1,0,0,0,0,0,0)", key, nil)
 	if !ok {return tx_finish(s, .Storage)}
 	// Charge the full reservation, clamped at the ceilings.
@@ -491,7 +521,7 @@ ledger_reserve :: proc(l: ^Ledger, want: int, exact := false) -> (granted: int, 
 	if !l.active {return want, .Ok}
 	if l.open || want <= 0 {return 0, .Storage}
 	s := l.store
-	if !exec(s, "BEGIN IMMEDIATE") {return 0, .Storage}
+	if !command(s, "BEGIN IMMEDIATE") {return 0, .Storage}
 	g, gok := prepare(s, "SELECT gen,done FROM heads WHERE key=?1")
 	if !gok {return 0, tx_finish(s, .Storage)}
 	if !bind_text(g, 1, l.key) || sqlite3_step(g.h) != SQLITE_ROW {
@@ -545,7 +575,7 @@ ledger_settle :: proc(l: ^Ledger, received: int, failed: bool) -> Status {
 ledger_refs :: proc(l: ^Ledger, n: int) -> Status {
 	if !l.active {return .Ok}
 	s := l.store
-	if !exec(s, "BEGIN IMMEDIATE") {return .Storage}
+	if !command(s, "BEGIN IMMEDIATE") {return .Storage}
 	changes, ok := exec_bound(s, "UPDATE budgets SET refs=refs+?2 WHERE key=?1 AND epoch=?3", l.key, []u64{u64(max(n, 0)), l.epoch})
 	if !ok {return tx_finish(s, .Storage)}
 	if changes != 1 {return tx_finish(s, .Stale)}

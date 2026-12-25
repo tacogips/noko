@@ -29,9 +29,11 @@ LABELS_MASK = "labels(id,name,type,messageListVisibility,labelListVisibility,col
 THREAD_MASK = "id,historyId,snippet,messages(id,threadId,snippet)"
 THREADS_MASK = "threads(id,snippet,historyId),nextPageToken,resultSizeEstimate"
 # The detail mask of a collection. It names the part fields down to the nesting
-# limit of six and never selects inline data, headers or addresses.
+# limit of six, asks one level further only for child presence, and never selects
+# inline data, headers or addresses.
 PART_FIELDS = "partId,filename,mimeType,body(attachmentId,size)"
-DETAIL_MASK = "id,threadId,snippet,payload(" + PART_FIELDS + (",parts(" + PART_FIELDS) * 6 + ")" * 7
+DETAIL_MASK = ("id,threadId,snippet,payload(" + PART_FIELDS + (",parts(" + PART_FIELDS) * 6
+               + ",parts(partId)" + ")" * 7)
 DETAIL_QUERY = (("format", "full"), ("fields", DETAIL_MASK))
 ATT_QUERY = (("fields", "size,data"),)
 MAX_ATTACHMENT = 15_000_000

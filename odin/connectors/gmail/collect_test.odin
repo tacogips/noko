@@ -6,13 +6,17 @@ import "core:mem"
 import "core:strings"
 import "core:testing"
 
-// An allocator that fails the fail_at-th request and every later one. Zero never
-// fails. Frees always pass, so a rollback can release what it holds.
+// An allocator that fails the fail_at-th request and every later one, or with
+// once that request alone. Zero never fails. Frees always pass, so a rollback can
+// release what it holds.
 @(private)
 Flaky :: struct {
 	backing: mem.Allocator,
 	calls:   int,
 	fail_at: int,
+	once:    bool,
+	refused: int, // bytes asked for by the last refused request
+	only:    int, // when set, refuse just the first request of this many bytes
 }
 
 @(private)
@@ -31,7 +35,14 @@ flaky_proc :: proc(
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
 		f.calls += 1
-		if f.fail_at > 0 && f.calls >= f.fail_at {return nil, .Out_Of_Memory}
+		if f.only > 0 && size == f.only && f.refused == 0 {
+			f.refused = size
+			return nil, .Out_Of_Memory
+		}
+		if f.fail_at > 0 && (f.calls == f.fail_at || (!f.once && f.calls > f.fail_at)) {
+			f.refused = size
+			return nil, .Out_Of_Memory
+		}
 	}
 	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
@@ -347,4 +358,27 @@ digest_orders_attachments_by_thread_message_and_part_regardless_of_arrival :: pr
 	defer collection_destroy(&plain)
 	testing.expect_value(t, commit_only(&plain, {item_of("A", "t1")}, "", nil), Status.Ok)
 	testing.expect(t, !strings.contains(digest(&plain, context.temp_allocator), "attachments"))
+}
+
+// The room to undo a page comes from scratch memory and is secured before the
+// first row changes. Without it the page is refused and nothing moves.
+@(test)
+a_page_commit_without_scratch_memory_changes_nothing :: proc(t: ^testing.T) {
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	testing.expect_value(t, first_page(&c), Status.Ok)
+	before := snapshot(&c)
+	items := [?]Item{item_of("B", "t1")}
+	atts := [?]Attachment{att_of("B", "att-b", "1")}
+	pg := Page{gen = c.gen, cursor = "p2", items = items[:], next = "p3", attachments = atts[:]}
+	scratch := context.temp_allocator
+	f := Flaky{backing = scratch, fail_at = 1}
+	context.temp_allocator = flaky_allocator(&f)
+	st := page_commit(&c, pg, .Granted, false)
+	context.temp_allocator = scratch
+	testing.expect_value(t, st, Status.Storage)
+	testing.expect_value(t, f.calls, 1)
+	testing.expect_value(t, snapshot(&c), before)
+	testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
+	testing.expect_value(t, len(c.rows), 2)
 }

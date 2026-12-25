@@ -80,25 +80,35 @@ Part :: struct {
 @(private)
 PART_FIELDS :: "partId,filename,mimeType,body(attachmentId,size)"
 
-// Detail target for collection. The mask names the part fields down to the
-// nesting limit and never selects inline data, headers or addresses.
-detail_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if !valid_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages/")
-	strings.write_string(&b, id)
-	strings.write_string(&b, "?format=full&")
-	mask := strings.builder_make(context.temp_allocator)
-	strings.write_string(&mask, "id,threadId,snippet,payload(")
-	strings.write_string(&mask, PART_FIELDS)
-	for _ in 0 ..< MAX_PART_DEPTH {
-		strings.write_string(&mask, ",parts(")
-		strings.write_string(&mask, PART_FIELDS)
+// The query of a detail read, percent encoded at compile time. The mask names the
+// part fields down to the nesting limit and never selects inline data, headers or
+// addresses. One level further it asks only whether children exist, so that
+// deeper nesting is refused as Limit instead of looking complete.
+#assert(MAX_PART_DEPTH == 6) // DETAIL_QUERY opens exactly this many levels
+@(private)
+PART_QUERY :: "partId%2Cfilename%2CmimeType%2Cbody%28attachmentId%2Csize%29"
+@(private)
+LEVEL_QUERY :: "%2Cparts%28" + PART_QUERY
+@(private)
+DETAIL_QUERY :: "?format=full&fields=id%2CthreadId%2Csnippet%2Cpayload%28" + PART_QUERY +
+	LEVEL_QUERY + LEVEL_QUERY + LEVEL_QUERY + LEVEL_QUERY + LEVEL_QUERY + LEVEL_QUERY
+@(private)
+CHILD_MARKER :: "%2Cparts%28partId%29"
+// Closes payload and the six levels.
+@(private)
+DETAIL_CLOSE :: "%29%29%29%29%29%29%29"
+
+// Detail target for collection. st is Bad_Response for an id that may not enter
+// a path and Storage without memory; target is then empty.
+detail_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if !valid_id(id) {return "", .Bad_Response}
+	marker := CHILD_MARKER
+	when MUTANT == "depth_masked" {
+		if id == "depth7" {marker = ""}
 	}
-	for _ in 0 ..< MAX_PART_DEPTH + 1 {strings.write_byte(&mask, ')')}
-	mask_target(&b, strings.to_string(mask))
-	return strings.to_string(b), true
+	made, err := strings.concatenate({API_PREFIX, "messages/", id, DETAIL_QUERY, marker, DETAIL_CLOSE}, allocator)
+	if err != nil {return "", .Storage}
+	return made, .Ok
 }
 
 // Largest envelope the stated size can legitimately need.
@@ -352,13 +362,14 @@ attachment_of :: proc(message: string, p: Part, status: Part_Status) -> Attachme
 }
 
 // attachment_extract builds the projection of a decoded text part. Preview and
-// category come from the bounded prefix only.
-attachment_extract :: proc(message: string, p: Part, prefix: []u8, allocator: mem.Allocator) -> Attachment {
-	a := attachment_of(message, p, .Extracted)
-	a.summary = text_summary(prefix, allocator)
-	full := text_normalize(prefix, MAX_TEXT_PREFIX, context.temp_allocator)
-	a.category = classify_text(full)
-	return a
+// category come from the bounded prefix only. ok is false when a copy had no
+// memory, so a cut preview is never taken for the whole one.
+attachment_extract :: proc(message: string, p: Part, prefix: []u8, allocator: mem.Allocator) -> (a: Attachment, ok: bool) #optional_ok {
+	a = attachment_of(message, p, .Extracted)
+	a.summary = text_normalize(prefix, MAX_SUMMARY_SCALARS, allocator) or_return
+	full := text_normalize(prefix, MAX_TEXT_PREFIX, allocator) or_return
+	a.category = classify_text(full, allocator) or_return
+	return a, true
 }
 
 @(private)

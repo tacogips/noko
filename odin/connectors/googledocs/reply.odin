@@ -4,6 +4,7 @@ package connector_googledocs
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import google "../google"
@@ -12,22 +13,40 @@ import transport "../transport"
 @(private)
 Reply :: struct {
 	valid, object, leak, bad_next: bool,
+	hidden:                        bool, // the document holds one of the hidden strings
 	nodes:                         int,
 	next:                          string, // owned by the caller of scan; "" means the last page
 }
 
-// One pass over a JSON document: validity and depth, the top level kind, the
-// value count, the top level nextPageToken and any copy of token. is_valid
-// limits the depth to 128; the token loop does not recurse.
+// Every decoded string may be a copy of a secret, so it is wiped before its
+// memory is given back.
 @(private)
-scan :: proc(data: []u8, token: string, allocator := context.allocator) -> (r: Reply, err: runtime.Allocator_Error) {
+release_decoded :: proc(text: string, allocator := context.allocator) {
+	mem.zero_explicit(raw_data(text), len(text))
+	delete(text, allocator)
+}
+
+// One pass over a JSON document: validity and depth, the top level kind, the
+// value count, the top level nextPageToken and any copy of token or of a hidden
+// string, in a value or in a key, as written or with escapes. is_valid limits the
+// depth to 128; the token loop does not recurse. Without paged the cursor is
+// neither matched nor copied and next and bad_next stay empty. A next that the
+// caller does not keep goes to release_decoded.
+@(private)
+scan :: proc(data: []u8, token: string, allocator := context.allocator, hidden: []string = nil, paged := true) -> (r: Reply, err: runtime.Allocator_Error) {
 	// The tokenizer ends at a NUL byte, so bytes after one would pass unseen.
 	if strings.index_byte(string(data), 0) >= 0 || !json.is_valid(data, .JSON) {return {}, nil}
 	found: Reply
 	found.valid = true
 	found.leak = token != "" && strings.contains(string(data), token)
+	// The shortest string to look for; an escaped copy is never shorter.
+	shortest := len(token) if token != "" else max(int)
+	for secret in hidden {
+		shortest = min(shortest, len(secret))
+		if strings.contains(string(data), secret) {found.hidden = true}
+	}
 	published := false
-	defer if !published {delete(found.next, allocator)}
+	defer if !published {release_decoded(found.next, allocator)}
 	t := json.make_tokenizer(string(data), .JSON)
 	depth, seen_next := 0, false
 	before, last: json.Token
@@ -48,7 +67,17 @@ scan :: proc(data: []u8, token: string, allocator := context.allocator) -> (r: R
 			found.nodes += 1
 			value = last.kind == .Colon
 		}
-		if value && depth == 1 && before.text == `"nextPageToken"` {
+		is_next := false
+		if paged && value && depth == 1 && before.kind == .String {
+			is_next = before.text == `"nextPageToken"`
+			if !is_next && strings.index_byte(before.text, '\\') >= 0 {
+				key, uerr := json.unquote_string(before, .JSON, allocator)
+				if uerr != .None {return {}, .Out_Of_Memory}
+				is_next = key == "nextPageToken"
+				release_decoded(key, allocator)
+			}
+		}
+		if is_next {
 			if seen_next {found.bad_next = true}
 			seen_next = true
 			if k.kind == .String && len(k.text) > 2 {
@@ -62,16 +91,18 @@ scan :: proc(data: []u8, token: string, allocator := context.allocator) -> (r: R
 			}
 		}
 		if k.kind == .Open_Brace || k.kind == .Open_Bracket {depth += 1}
-		check_escaped := token != "" && !found.leak
+		check_escaped := (token != "" && !found.leak) || (len(hidden) > 0 && !found.hidden)
 		when MUTANT == "raw_token_only" {
 			check_escaped = false
 		}
-		// An escaped copy is never shorter than the token.
-		if check_escaped && k.kind == .String && len(k.text) >= len(token) + 2 && strings.index_byte(k.text, '\\') >= 0 {
+		if check_escaped && k.kind == .String && len(k.text) - 2 >= shortest && strings.index_byte(k.text, '\\') >= 0 {
 			plain, uerr := json.unquote_string(k, .JSON, allocator)
 			if uerr != .None {return {}, .Out_Of_Memory}
-			found.leak = strings.contains(plain, token)
-			delete(plain, allocator)
+			if token != "" && strings.contains(plain, token) {found.leak = true}
+			for secret in hidden {
+				if strings.contains(plain, secret) {found.hidden = true}
+			}
+			release_decoded(plain, allocator)
 		}
 		before, last = last, k
 	}
@@ -209,6 +240,8 @@ Outcome :: struct {
 UNKNOWN_TEXT :: "Google may have made the change. Check the result before you run the command again."
 @(private)
 UNUSABLE_TEXT :: "Google accepted the change, but its answer cannot be used. Check the result before you run the command again."
+@(private)
+ADDRESS_TEXT :: "Google made the change. Its answer holds the private upload address, so it was not printed."
 @(private)
 LEAKED_TEXT :: "Google made the change. Its answer holds the access token, so it was not printed."
 @(private)

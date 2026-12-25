@@ -311,7 +311,7 @@ trimmed :: proc(body: []u8) -> string {
 @(private)
 check_reply :: proc(page: Reply) -> Status {
 	if !page.valid || !page.object {return .Response_Invalid}
-	if page.leak {return .Redaction_Failure}
+	if page.leak || page.hidden {return .Redaction_Failure}
 	return .Ok
 }
 
@@ -322,7 +322,7 @@ read_one :: proc(s: ^Session, url: string, input: []u8, out: ^strings.Builder) -
 	defer transport.response_destroy(&sent.response)
 	body := sent.response.body
 	page, err := scan(body, secret.expose(s.lease.access))
-	defer delete(page.next)
+	defer release_decoded(page.next)
 	if err != nil {return {status = .Memory}}
 	if st := check_reply(page); st != .Ok {return {status = st}}
 	if !emit(out, trimmed(body)) || !emit(out, "\n") {return {status = .Memory}}
@@ -349,7 +349,7 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 		defer transport.response_destroy(&sent.response)
 		body := sent.response.body
 		page, err := scan(body, secret.expose(s.lease.access))
-		defer delete(page.next)
+		defer release_decoded(page.next)
 		if err != nil {return {status = .Memory}}
 		if st := check_reply(page); st != .Ok {return {status = st}}
 		if page.bad_next {return {status = .Response_Invalid}}
@@ -416,8 +416,7 @@ read_media :: proc(s: ^Session, url: string, out: ^strings.Builder) -> Outcome {
 	token := secret.expose(s.lease.access)
 	if token != "" && strings.contains(text, token) {return {status = .Redaction_Failure}}
 	// An export can be JSON, where the token may be written with escapes.
-	found, err := scan(sent.response.body, token)
-	defer delete(found.next)
+	found, err := scan(sent.response.body, token, paged = false)
 	if err != nil {return {status = .Memory}}
 	if found.leak {return {status = .Redaction_Failure}}
 	if !emit(out, text) {return {status = .Memory}}
@@ -430,8 +429,7 @@ load_input :: proc(path: string) -> ([]u8, Outcome) {
 	bad := Outcome{status = .Invalid_Argument, detail = "The --input-file must be a regular file of at most 8 MiB that holds a JSON object."}
 	data, st := read_input(path, INPUT_LIMIT)
 	if st != .Ok {return nil, st == .Invalid_Argument ? bad : Outcome{status = st}}
-	found, err := scan(data, "")
-	delete(found.next)
+	found, err := scan(data, "", paged = false)
 	if err != nil {
 		delete(data)
 		return nil, {status = .Memory}
@@ -444,21 +442,22 @@ load_input :: proc(path: string) -> ([]u8, Outcome) {
 }
 
 // The answer to an accepted change. Once here the change happened, so no
-// failure says that nothing did.
+// failure says that nothing did. An answer that holds one of hidden is not
+// printed.
 @(private)
-finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder) -> Outcome {
+finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder, hidden: []string = nil) -> Outcome {
 	body := sent.response.body
 	unusable := Outcome{status = .Outcome_Unknown, detail = UNUSABLE_TEXT}
 	if len(trimmed(body)) == 0 {
 		return emit(out, "{}\n") ? Outcome{status = .Ok} : unusable
 	}
-	reply, err := scan(body, secret.expose(s.lease.access))
-	defer delete(reply.next)
+	// No cursor: nothing of the answer is kept, so no copy of it outlives the scan.
+	reply, err := scan(body, secret.expose(s.lease.access), hidden = hidden, paged = false)
 	if err != nil {return unusable}
 	#partial switch check_reply(reply) {
 	case .Ok:
 	case .Redaction_Failure:
-		return {status = .Redaction_Failure, detail = LEAKED_TEXT}
+		return {status = .Redaction_Failure, detail = reply.leak ? LEAKED_TEXT : ADDRESS_TEXT}
 	case:
 		return unusable
 	}

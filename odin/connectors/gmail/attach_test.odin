@@ -72,8 +72,8 @@ DETAIL_SIGNATURE :: "1|att-a|one.txt|text/plain|20|true;10|att-b|ten.txt|text/pl
 
 @(test)
 detail_target_masks_nested_parts_and_never_selects_inline_data :: proc(t: ^testing.T) {
-	target, ok := detail_target("m1", context.temp_allocator)
-	testing.expect(t, ok)
+	target, st := detail_target("m1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
 	unit := "partId%2Cfilename%2CmimeType%2Cbody%28attachmentId%2Csize%29"
 	b := fresh()
 	strings.write_string(&b, "/gmail/v1/users/me/messages/m1?format=full&fields=id%2CthreadId%2Csnippet%2Cpayload%28")
@@ -82,18 +82,26 @@ detail_target_masks_nested_parts_and_never_selects_inline_data :: proc(t: ^testi
 		strings.write_string(&b, "%2Cparts%28")
 		strings.write_string(&b, unit)
 	}
+	// Below the last level only the presence of children is asked for.
+	strings.write_string(&b, "%2Cparts%28partId%29")
 	for _ in 0 ..< MAX_PART_DEPTH + 1 {strings.write_string(&b, "%29")}
 	testing.expect_value(t, target, strings.to_string(b))
 	// The mask is balanced and names exactly the nesting limit.
 	testing.expect_value(t, strings.count(target, "%28"), strings.count(target, "%29"))
-	testing.expect_value(t, strings.count(target, "parts%28"), MAX_PART_DEPTH)
+	testing.expect_value(t, strings.count(target, "parts%28"), MAX_PART_DEPTH + 1)
 	for word in ([]string{"data", "headers", "from", "bcc", "subject", "raw"}) {
 		testing.expectf(t, !strings.contains(strings.to_lower(target, context.temp_allocator), word), "the mask names %s", word)
 	}
 	for bad in ([]string{"", "../x", "a?b", "a/b", "a b"}) {
-		_, bad_ok := detail_target(bad, context.temp_allocator)
-		testing.expectf(t, !bad_ok, "detail id %q", bad)
+		empty, bad_st := detail_target(bad, context.temp_allocator)
+		testing.expectf(t, bad_st == .Bad_Response && empty == "", "detail id %q: %v", bad, bad_st)
 	}
+	// Without memory there is no target at all, never a shorter one.
+	f := Flaky{backing = context.temp_allocator, fail_at = 1}
+	cut, cut_st := detail_target("m1", flaky_allocator(&f))
+	testing.expect_value(t, cut_st, Status.Storage)
+	testing.expect_value(t, cut, "")
+	testing.expect_value(t, f.calls, 1)
 }
 
 @(test)

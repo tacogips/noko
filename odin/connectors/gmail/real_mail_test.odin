@@ -10,6 +10,7 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import transport "../transport"
 
 @(private = "file")
 run_length :: proc(n: int) -> string {
@@ -182,4 +183,274 @@ save_never_replaces :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, Status.Storage)
 	testing.expect_value(t, reason, Reason.File_Failed)
 	testing.expect(t, save_absent(missing))
+}
+
+@(private = "file")
+Fault :: struct {
+	fail:    transport.Save_Step,
+	install: transport.Save_Step, // another writer takes the name before this step
+	path:    string,
+	ran:     bool,
+}
+
+@(private = "file")
+fault_at :: proc(data: rawptr, step: transport.Save_Step) -> bool {
+	f := (^Fault)(data)
+	if step == f.install {
+		f.ran = true
+		other := "theirs"
+		_ = os.write_entire_file(f.path, transmute([]u8)other)
+	}
+	return step != f.fail
+}
+
+// Cleanup removes only what the save created. A competing file keeps its bytes,
+// whether the save then fails in a write, a close or at publication, and a
+// folder that cannot be synced leaves the published file.
+@(test)
+a_failed_save_never_removes_the_file_of_another_writer :: proc(t: ^testing.T) {
+	check_creation_failures(t)
+	data := []u8{0, 1, 2, 255}
+	cases := [?]struct {
+		fail, install: transport.Save_Step,
+		st:            Status,
+		reason:        Reason,
+	} {
+		{.Write, .Write, .Storage, .File_Failed},
+		{.Close, .Close, .Storage, .File_Failed},
+		// No injected failure: the exclusive rename itself refuses.
+		{.Sync_Dir, .Publish, .Invalid, .File_Exists},
+	}
+	for c in cases {
+		root := make_root(t)
+		path := fmt.tprintf("%s/out.bin", root)
+		defer {
+			posix.unlink(cstr(path))
+			// Fails when a part file was left behind.
+			testing.expect_value(t, posix.rmdir(cstr(root)), posix.result.OK)
+		}
+		fault := Fault{fail = c.fail, install = c.install, path = path}
+		st, reason := save_new(path, data, {fault_at, &fault})
+		testing.expect(t, fault.ran)
+		testing.expect_value(t, st, c.st)
+		testing.expect_value(t, reason, c.reason)
+		written, err := os.read_entire_file(path, context.temp_allocator)
+		testing.expect(t, err == nil)
+		testing.expect_value(t, string(written), "theirs")
+	}
+
+	// Without another writer a failed write leaves no file at all, and a failed
+	// folder sync after publication leaves the whole file.
+	root := make_root(t)
+	path := fmt.tprintf("%s/out.bin", root)
+	long := fmt.tprintf("%s/%s", root, run_length(255))
+	defer {
+		posix.unlink(cstr(path))
+		posix.unlink(cstr(long))
+		testing.expect_value(t, posix.rmdir(cstr(root)), posix.result.OK)
+	}
+	// Install names a step that the failed write never reaches.
+	fault := Fault{fail = .Write, install = .Publish, path = path}
+	st, reason := save_new(path, data, {fault_at, &fault})
+	testing.expect_value(t, st, Status.Storage)
+	testing.expect_value(t, reason, Reason.File_Failed)
+	testing.expect(t, save_absent(path))
+	fault = Fault{fail = .Sync_Dir, install = .Sync_Dir, path = fmt.tprintf("%s/unused", root)}
+	defer posix.unlink(cstr(fault.path))
+	st, reason = save_new(path, data, {fault_at, &fault})
+	testing.expect_value(t, st, Status.Storage)
+	testing.expect_value(t, reason, Reason.File_Unsynced)
+	written, err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, err == nil)
+	testing.expect_value(t, string(written), string(data))
+	// A name of the longest length still saves, through a shorter sibling name.
+	st, _ = save_new(long, data)
+	testing.expect_value(t, st, Status.Ok)
+}
+
+// A created part file that was never identified is left with its folder. One
+// that was identified goes, with its folder, when the mode cannot be set.
+@(private = "file")
+check_creation_failures :: proc(t: ^testing.T) {
+	for step in ([]transport.Save_Step{.Identify, .Chmod}) {
+		root := make_root(t)
+		path := fmt.tprintf("%s/out.bin", root)
+		// Install names a step that the failed creation never reaches.
+		fault := Fault{fail = step, install = .Publish, path = path}
+		st, reason := save_new(path, []u8{1}, {fault_at, &fault})
+		testing.expect_value(t, st, Status.Storage)
+		testing.expect_value(t, reason, Reason.File_Failed)
+		testing.expect(t, save_absent(path))
+		if step == .Identify {
+			staging := staging_in(root)
+			if !testing.expect(t, staging != "") {continue}
+			body := fmt.tprintf("%s/body", staging)
+			info: posix.stat_t
+			testing.expect_value(t, posix.lstat(cstr(body), &info), posix.result.OK)
+			testing.expect_value(t, int(info.st_size), 0)
+			testing.expect_value(t, posix.unlink(cstr(body)), posix.result.OK)
+			testing.expect_value(t, posix.rmdir(cstr(staging)), posix.result.OK)
+		}
+		testing.expect_value(t, posix.rmdir(cstr(root)), posix.result.OK)
+	}
+}
+
+// The staging folder that a save made in root, as a path.
+@(private = "file")
+staging_in :: proc(root: string) -> string {
+	d := posix.opendir(cstr(root))
+	if d == nil {return ""}
+	defer posix.closedir(d)
+	for entry := posix.readdir(d); entry != nil; entry = posix.readdir(d) {
+		name := string(cstring(raw_data(entry.d_name[:])))
+		if strings.has_suffix(name, ".part") {return fmt.aprintf("%s/%s", root, name, allocator = context.temp_allocator)}
+	}
+	return ""
+}
+
+@(private = "file")
+Substitute :: enum u8 {
+	Body,        // another file takes the name of the part file
+	Folder,      // another folder, with a file, takes the name of the staging folder
+	Empty_Folder, // another empty folder does, before the part file exists
+}
+
+@(private = "file")
+Takeover :: struct {
+	fail, at:       transport.Save_Step,
+	kind:           Substitute,
+	root:           string,
+	find:           proc(root: string) -> string, // of the staging folder
+	staging, aside: string,
+	done:           bool, // every step of the takeover succeeded
+	later:          int, // steps of the save that ran after the takeover
+	// Folder identities and modes right after an Empty_Folder takeover.
+	ours, theirs:   posix.stat_t,
+}
+
+// Moves what the save created and puts something else under its former name.
+// It stops at the first step that fails, before a path is built from it.
+@(private = "file")
+take_over :: proc(data: rawptr, step: transport.Save_Step) -> bool {
+	f := (^Takeover)(data)
+	if f.done {f.later += 1}
+	if step != f.at {return step != f.fail}
+	f.staging = f.find(f.root)
+	if f.staging == "" {return false}
+	body, berr := strings.concatenate({f.staging, "/body"}, context.temp_allocator)
+	if berr != nil {return false}
+	// The part file moves inside its folder, the folder moves inside the root.
+	parts := [2]string{f.staging, "/moved"} if f.kind == .Body else [2]string{f.root, "/aside"}
+	aside, aerr := strings.concatenate(parts[:], context.temp_allocator)
+	if aerr != nil {return false}
+	source := body if f.kind == .Body else f.staging
+	if posix.rename(cstr(source), cstr(aside)) != 0 {return false}
+	f.aside = aside
+	if f.kind != .Body && posix.mkdir(cstr(f.staging), {.IRUSR, .IWUSR, .IXUSR}) != .OK {return false}
+	if f.kind == .Empty_Folder {
+		// A mode of its own shows whether the save changed it.
+		if posix.chmod(cstr(f.staging), {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP}) != .OK {return false}
+		if posix.lstat(cstr(f.aside), &f.ours) != .OK || posix.lstat(cstr(f.staging), &f.theirs) != .OK {return false}
+	} else {
+		other := "theirs"
+		if os.write_entire_file(body, transmute([]u8)other) != nil {return false}
+	}
+	f.done = true
+	return step != f.fail
+}
+
+// The only source of the paths that are read and removed after a takeover.
+// Without a whole takeover there is none.
+@(private = "file")
+substitute_body :: proc(state: Takeover) -> (body: string, ok: bool) {
+	if !state.done {return "", false}
+	made, err := strings.concatenate({state.staging, "/body"}, context.temp_allocator)
+	return made, err == nil
+}
+
+// A takeover that cannot find the folder, and one that the save never reaches,
+// lead to no path at all.
+@(private = "file")
+check_failed_setups :: proc(t: ^testing.T) {
+	lost :: proc(root: string) -> string {return ""}
+	for reached in ([]bool{true, false}) {
+		root := make_root(t)
+		// A missing folder fails the save before any step.
+		path := fmt.tprintf("%s/out.bin", root) if reached else fmt.tprintf("%s/absent/out.bin", root)
+		state := Takeover{fail = .Write, at = .Write, kind = .Body, root = root, find = lost if reached else staging_in}
+		st, _ := save_new(path, []u8{1}, {take_over, &state})
+		testing.expect_value(t, st, Status.Storage)
+		testing.expect(t, !state.done && state.staging == "" && state.aside == "")
+		body, ok := substitute_body(state)
+		testing.expect(t, !ok && body == "")
+		// The save removed what it had made itself.
+		testing.expect_value(t, posix.rmdir(cstr(root)), posix.result.OK)
+	}
+}
+
+// Both folders are still the same, with the same mode, and empty.
+@(private = "file")
+expect_untouched :: proc(t: ^testing.T, path: string, before: posix.stat_t) {
+	after: posix.stat_t
+	if !testing.expect_value(t, posix.lstat(cstr(path), &after), posix.result.OK) {return}
+	testing.expect(t, after.st_dev == before.st_dev && after.st_ino == before.st_ino)
+	testing.expect_value(t, transmute(u16)after.st_mode, transmute(u16)before.st_mode)
+}
+
+// A part file or folder that somebody else put in place of ours is never
+// published and never removed, whether the save fails or goes on to publish.
+@(test)
+a_save_neither_publishes_nor_removes_a_substitute :: proc(t: ^testing.T) {
+	check_failed_setups(t)
+	data := []u8{0, 1, 2, 255}
+	cases := [?]struct {
+		fail, at: transport.Save_Step,
+		kind:     Substitute,
+	} {
+		{.Open_Folder, .Open_Folder, .Empty_Folder},
+		// The open succeeds: the identity check itself has to refuse.
+		{.Write, .Open_Folder, .Empty_Folder},
+		{.Identify, .Identify, .Body},
+		{.Chmod, .Chmod, .Body},
+		{.Write, .Write, .Body},
+		{.Close, .Close, .Body},
+		// No injected failure: the publication itself has to refuse.
+		{.Sync_Dir, .Publish, .Body},
+		{.Sync_Dir, .Publish, .Folder},
+	}
+	for c in cases {
+		root := make_root(t)
+		path := fmt.tprintf("%s/out.bin", root)
+		state := Takeover{fail = c.fail, at = c.at, kind = c.kind, root = root, find = staging_in}
+		st, reason := save_new(path, data, {take_over, &state})
+		testing.expect_value(t, st, Status.Storage)
+		testing.expect_value(t, reason, Reason.File_Failed)
+		testing.expect(t, save_absent(path))
+		// An incomplete takeover leaves its folder as it is.
+		body, ok := substitute_body(state)
+		if !testing.expectf(t, ok, "%v: the takeover failed", c.at) {continue}
+
+		if c.kind == .Empty_Folder {
+			// No body and no later step: the folder was never taken as ours.
+			testing.expect_value(t, state.later, 0)
+			testing.expect_value(t, transmute(u16)state.theirs.st_mode & 0o777, u16(0o750))
+			testing.expect(t, state.ours.st_ino != state.theirs.st_ino)
+			expect_untouched(t, state.aside, state.ours)
+			expect_untouched(t, state.staging, state.theirs)
+		} else {
+			written, err := os.read_entire_file(body, context.temp_allocator)
+			testing.expect(t, err == nil)
+			testing.expect_value(t, string(written), "theirs")
+			testing.expect_value(t, posix.unlink(cstr(body)), posix.result.OK)
+		}
+		if c.kind == .Body {
+			testing.expect_value(t, posix.unlink(cstr(state.aside)), posix.result.OK)
+		} else {
+			// The moved folder is empty: it had no part file yet, or ours was
+			// removed through the held folder.
+			testing.expect_value(t, posix.rmdir(cstr(state.aside)), posix.result.OK)
+		}
+		testing.expect_value(t, posix.rmdir(cstr(state.staging)), posix.result.OK)
+		testing.expect_value(t, posix.rmdir(cstr(root)), posix.result.OK)
+	}
 }

@@ -394,6 +394,10 @@ scan_values :: proc(t: ^testing.T) {
 		{`{"nextPageToken":["a"]}`, "", true},
 		{`{"nextPageToken":"a\u002bb","x":[]}`, "a+b", false},
 		{`{"nextPageToken":"one","nextPageToken":"two"}`, "one", true},
+		{`{"nextPage\u0054oken":"more"}`, "more", false},
+		{`{"nextPage\u0054oken":"one","nextPageToken":"two"}`, "one", true},
+		{`{"nextPageToken":"one","nextPage\u0054oken":"two"}`, "one", true},
+		{`{"nested":{"nextPage\u0054oken":"deep"}}`, "", false},
 		{`{"a":{"nextPageToken":"deep"},"b":[{"nextPageToken":"deeper"}]}`, "", false},
 		{`{"a":"nextPageToken","b":"x"}`, "", false},
 	}) {
@@ -495,6 +499,89 @@ scan_without_memory :: proc(t: ^testing.T) {
 			testing.expect_value(t, f.calls, 2)
 		}
 		delete(r.next, allocator)
+	}
+	// Decoding the escaped key and cloning its cursor are independent failures.
+	escaped := `{"nextPage\u0054oken":"more"}`
+	for fail in 1 ..= 3 {
+		f := Failing{backing = context.allocator, fail = fail}
+		allocator := runtime.Allocator{failing_proc, &f}
+		r, err := scan(transmute([]u8)escaped, "", allocator)
+		if fail < 3 {
+			testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
+			testing.expect(t, !r.valid && r.next == "")
+		} else {
+			testing.expect(t, err == nil && r.valid)
+			testing.expect_value(t, r.next, "more")
+			testing.expect_value(t, f.calls, 2)
+		}
+		delete(r.next, allocator)
+	}
+}
+
+@(private = "file")
+Recording :: struct {
+	backing:       runtime.Allocator,
+	calls, fail:   int, // the allocation with number fail, and only it, fails
+	live, unwiped: int, // blocks not yet freed; freed blocks that still held a byte
+}
+
+@(private = "file")
+recording_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	f := (^Recording)(data)
+	if mode == .Alloc || mode == .Alloc_Non_Zeroed {
+		f.calls += 1
+		if f.calls == f.fail {return nil, .Out_Of_Memory}
+	}
+	// The block is still ours here, so its bytes can be read.
+	if mode == .Free && old_memory != nil {
+		for b in ([^]u8)(old_memory)[:old_size] {
+			if b != 0 {
+				f.unwiped += 1
+				break
+			}
+		}
+		f.live -= 1
+	}
+	made, err := f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && err == nil {f.live += 1}
+	return made, err
+}
+
+// Every decoded copy of an answer is wiped before its memory is given back, on
+// success and on each failed allocation. A change keeps no cursor at all.
+@(test)
+scan_wipes_what_it_decodes :: proc(t: ^testing.T) {
+	hidden := []string{"https://u/canary-session-1", "https://u/canary-session-2"}
+	for c in ([]struct {
+		text, token:  string,
+		paged:        bool,
+		next:         string,
+		hidden, leak: bool,
+		calls:        int,
+	}{
+		// A change: an escaped key, an escaped and a literal cursor value.
+		{`{"https:\/\/u\/canary-session-1":"r"}`, "", false, "", true, false, 1},
+		{`{"nextPageToken":"https:\/\/u\/canary-session-2"}`, "", false, "", true, false, 1},
+		{`{"nextPageToken":"https://u/canary-session-1"}`, "", false, "", true, false, 0},
+		{`{"x":"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\u002bb"}`, "", false, "", false, false, 1},
+		// A read: the key is compared decoded, the cursor is copied.
+		{`{"https:\/\/u\/canary-session-1":"r"}`, "", true, "", true, false, 2},
+		{`{"nextPageToken":"canary\u002dtok"}`, "canary-tok", true, "canary-tok", false, true, 2},
+	}) {
+		for fail in 0 ..= c.calls {
+			f := Recording{backing = context.allocator, fail = fail}
+			allocator := runtime.Allocator{recording_proc, &f}
+			r, err := scan(transmute([]u8)c.text, c.token, allocator, hidden, c.paged)
+			if fail > 0 {
+				testing.expectf(t, err == .Out_Of_Memory && !r.valid && r.next == "", "%s: fail %d", c.text, fail)
+			} else {
+				testing.expectf(t, err == nil && r.valid && r.hidden == c.hidden && r.leak == c.leak, "%s: %v", c.text, r)
+				testing.expectf(t, r.next == c.next, "%s: next %q", c.text, r.next)
+				testing.expectf(t, f.calls == c.calls, "%s: %d allocations", c.text, f.calls)
+				release_decoded(r.next, allocator)
+			}
+			testing.expectf(t, f.live == 0 && f.unwiped == 0, "%s fail %d: %d live, %d unwiped", c.text, fail, f.live, f.unwiped)
+		}
 	}
 }
 

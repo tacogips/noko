@@ -317,16 +317,19 @@ trim_incomplete :: proc(p: []u8) -> int {
 // trailing code point, replace invalid interior bytes, collapse whitespace and
 // cap the result at 2000 Unicode scalars.
 text_summary :: proc(data: []u8, allocator: mem.Allocator) -> string {
-	return text_normalize(data, MAX_SUMMARY_SCALARS, allocator)
+	s, _ := text_normalize(data, MAX_SUMMARY_SCALARS, allocator)
+	return s
 }
 
 // text_normalize is the shared pass behind the preview and the category. The
 // preview stops at 2000 scalars. The category reads the whole bounded prefix.
-text_normalize :: proc(data: []u8, max_scalars: int, allocator: mem.Allocator) -> string {
+// ok is false when the result could not grow.
+text_normalize :: proc(data: []u8, max_scalars: int, allocator: mem.Allocator) -> (text: string, ok: bool) #optional_ok {
 	n := min(len(data), MAX_TEXT_PREFIX)
 	prefix := data[:n]
 	prefix = prefix[:trim_incomplete(prefix)]
-	b := strings.builder_make(allocator)
+	b, err := strings.builder_make(allocator)
+	if err != nil {return "", false}
 	scalars := 0
 	pending_space := false
 	i := 0
@@ -339,24 +342,26 @@ text_normalize :: proc(data: []u8, max_scalars: int, allocator: mem.Allocator) -
 			continue
 		}
 		if pending_space {
-			strings.write_byte(&b, ' ')
+			if strings.write_byte(&b, ' ') != 1 {return "", false}
 			scalars += 1
 			pending_space = false
 			if scalars >= max_scalars {break}
 		}
-		strings.write_rune(&b, r)
+		encoded, width := utf8.encode_rune(r)
+		if strings.write_bytes(&b, encoded[:width]) != width {return "", false}
 		scalars += 1
 	}
-	return strings.to_string(b)
+	return strings.to_string(b), true
 }
 
 // Category by precedence: invoice or billing, contract, incident, report.
 // Case insensitive. Anything else is text_attachment.
-classify_text :: proc(text: string) -> string {
-	lower := strings.to_lower(text, context.temp_allocator)
-	if strings.contains(lower, "invoice") || strings.contains(lower, "billing") {return "billing"}
-	if strings.contains(lower, "contract") {return "contract"}
-	if strings.contains(lower, "incident") {return "incident_report"}
-	if strings.contains(lower, "report") {return "report"}
-	return "text_attachment"
+classify_text :: proc(text: string, allocator := context.temp_allocator) -> (category: string, ok: bool) #optional_ok {
+	lower, err := strings.to_lower(text, allocator)
+	if err != nil {return "", false}
+	if strings.contains(lower, "invoice") || strings.contains(lower, "billing") {return "billing", true}
+	if strings.contains(lower, "contract") {return "contract", true}
+	if strings.contains(lower, "incident") {return "incident_report", true}
+	if strings.contains(lower, "report") {return "report", true}
+	return "text_attachment", true
 }

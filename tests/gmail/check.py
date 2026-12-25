@@ -41,12 +41,13 @@ MUTANTS = {
 THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_refused", "refusal_preserves", "step_some",
             "commit_rows_exact", "commit_gen_once", "commit_not_cycle", "step_inv", "run_inv", "run_gen_mono", "run_rows_mono"]
 # Exact native test counts. The fixture configuration adds the OAuth test.
-# By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 3,
-# routes_test 9, attach_test 9, collect_test 5, ledger_darwin_test 8,
-# real_mail_test 6.
-UNIT_COUNT = {"shipping": 56, "fixture": 57}
-TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 3, "routes_test.odin": 9, "attach_test.odin": 9,
-              "collect_test.odin": 5, "ledger_darwin_test.odin": 8, "real_mail_test.odin": 6}
+# By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 4,
+# routes_test 9, attach_test 9, collect_test 6, ledger_darwin_test 8,
+# real_mail_test 8, echo_test 1, ledger_host_darwin_test 0 (helpers that the
+# ledger tests call).
+UNIT_COUNT = {"shipping": 61, "fixture": 62}
+TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 4, "routes_test.odin": 9, "attach_test.odin": 9,
+              "collect_test.odin": 6, "ledger_darwin_test.odin": 8, "ledger_host_darwin_test.odin": 0, "real_mail_test.odin": 8, "echo_test.odin": 1}
 FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/runhost", "odin/runstore", "odin/planhost",
           "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
 

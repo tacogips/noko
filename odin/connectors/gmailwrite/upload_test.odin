@@ -46,3 +46,38 @@ requests_end :: proc(t: ^testing.T) {
 	_, step = upload_next(unsent, {kind = .Unsent})
 	testing.expect_value(t, step, Upload_Step.Refused)
 }
+
+// A cancel that arrives with a contradictory answer must not turn "unknown"
+// into "cancelled, nothing sent".
+@(test)
+a_cancel_keeps_an_unknown_verdict :: proc(t: ^testing.T) {
+	ends := [?]struct {
+		from: Upload,
+		have: int,
+	} {
+		// Every byte is acknowledged, yet there is no accepted answer.
+		{Upload{total = 10, requests = 1}, 10},
+		// The acknowledgement went backwards.
+		{Upload{total = 10, offset = 5, requests = 2}, 2},
+	}
+	for e in ends {
+		u, step := upload_next(e.from, {kind = .Incomplete, have = e.have})
+		testing.expect_value(t, step, Upload_Step.Unknown)
+		testing.expect(t, !u.unsure)
+		cancels, _ := upload_cancel(u, step, false)
+		testing.expect(t, !cancels)
+	}
+	// An accepted upload is reported as such.
+	u, step := upload_next(Upload{total = 10, requests = 1}, {kind = .Done})
+	cancels, _ := upload_cancel(u, step, false)
+	testing.expect(t, !cancels)
+	// An upload that would go on is cancelled, with what is known by then.
+	u, step = upload_next(Upload{total = 10, requests = 1}, {kind = .Incomplete, have = 2})
+	testing.expect_value(t, step, Upload_Step.Send)
+	unknown: bool
+	cancels, unknown = upload_cancel(u, step, false)
+	testing.expect(t, cancels && !unknown)
+	u, step = upload_next(Upload{total = 10, requests = 1}, {kind = .Lost})
+	cancels, unknown = upload_cancel(u, step, false)
+	testing.expect(t, cancels && unknown)
+}

@@ -303,7 +303,7 @@ Read, Start and Part use the existing mapping with their own accepted statuses.
 1. `read_input(path, limit)` reads the file with the limit `--max-bytes`. It must be a regular file with at least one byte. The whole file is in memory, as in Rust, so a change to it during the upload has no effect.
 2. **Start:** POST with the metadata, `X-Upload-Content-Length: N` and `X-Upload-Content-Type: application/octet-stream`. The answer needs exactly one `Location` that `session_host` accepts: `https://`, one of the two hosts, `/`, printable ASCII without `#` and `\`, at most `URL_LIMIT`. Because the host must be followed by `/`, a port or user name is refused.
 3. **Parts:** PUT to the session address with `Content-Range: bytes FROM-LAST/TOTAL`, at most 4 MiB, with the token and no `Content-Type`. The part that ends at the last byte is `Last`.
-4. **Answer:** 2xx is `complete`. For a 308, `Range: bytes=0-LAST` gives `acked = LAST + 1`, and no `Range` gives 0. A repeated `Range`, another form, or a number that does not fit is invalid. One valid `Location` replaces the session address; an invalid or a repeated one is invalid.
+4. **Answer:** 2xx is `complete`. For a 308, `Range: bytes=0-LAST` gives `acked = LAST + 1`, and no `Range` gives 0. A repeated `Range`, another form, or a number that does not fit is invalid. One valid `Location` replaces the session address. An invalid or a repeated one is invalid only when the upload would continue: an answer that acknowledges every byte stays `Unknown`. The final answer is refused as `REDACTION_FAILURE` when it holds any session address of the upload, as written or with escapes.
 5. `upload_next` decides: `Again` sends the next part, `Done` calls `finish_change`, `Unknown` is `Outcome_Unknown`, `Invalid` is `Response_Invalid`.
 
 ```odin
@@ -343,7 +343,7 @@ The last row is correct because every failure that leaves the file in doubt is `
 
 - `execute` owns the body builder, the uploaded bytes and the URL buffer until the last request. One `defer` each.
 - `document_body` owns the input file and frees it after copying it into the builder. Every `emit` is checked.
-- `run_upload` owns one session address, a clone made before the answer is destroyed. A new address is cloned first, then the old one is freed. A `defer` frees the current one.
+- `run_upload` owns every session address of the upload, each a clone made before its answer is destroyed. A `defer` wipes and frees them all.
 - Each answer is destroyed in the loop iteration that received it, after `finish_change`.
 - The header literals and the number buffers live in the same block as their `perform` call.
 - `read_input` gets a `limit` argument. It reads into a buffer of the file's size, then asks for one more byte to see that the file did not grow. It copies only when the file got shorter. A 64 MiB upload is then in memory once, not twice.
