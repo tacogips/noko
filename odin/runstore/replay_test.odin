@@ -3,15 +3,15 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 replay_rejects_rehashed_invalid_record :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -42,10 +42,10 @@ replay_rejects_rehashed_invalid_record :: proc(t: ^testing.T) {
 @(test)
 replay_rejects_binding_and_corruption_without_publishing :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  header, ok := encode_header(h)
  testing.expect(t, ok)
@@ -87,10 +87,10 @@ replay_rejects_binding_and_corruption_without_publishing :: proc(t: ^testing.T) 
 @(test)
 replay_rejects_invalid_second_transition_without_partial_head :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -144,10 +144,10 @@ replay_result_fixture :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) 
 @(test)
 replay_agent_result_failures_do_not_publish :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left"],"concurrency":1}}}]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 8, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)

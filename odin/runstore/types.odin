@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Fixed wire limits. The journal never stores runstate workspaces or payloads.
 HEADER_BYTES :: 144
@@ -78,7 +78,7 @@ Owner :: struct {
 	paused_uncertain: bool,
 	active_stamp: Stamp,
 	workspace: ^rs.Workspace,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	// The review cursor is exclusive with the ordinary one. A claim is
 	// committed once per non terminal reopen before any recovery decision.
 	review: ^rs.Review_Workspace,

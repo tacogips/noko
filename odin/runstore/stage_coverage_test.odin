@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -48,9 +48,9 @@ public_rebuild_distinguishes_blob_failures_and_inspect_keeps_terminal :: proc(t:
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left"],"concurrency":1}}}]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 8, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -122,9 +122,9 @@ append_rejects_fifo_pending_without_poisoning_owner :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -159,9 +159,9 @@ append_cancellation_before_selection_preserves_head :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)
@@ -232,9 +232,9 @@ append_discards_abandoned_pending_and_publishes_selected_successor :: proc(t: ^t
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  binding := Binding{plan = plan, identity = h.identity}
  a, b := new(rs.Workspace), new(rs.Workspace)

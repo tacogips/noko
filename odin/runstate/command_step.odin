@@ -4,16 +4,16 @@ package runstate
 // section 6.4): which recovery repeats a command, and which record carries a
 // result blob. The transition, the grant gate and every store reader call these.
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 // True when a Recover that no stop wins would start a dispatched command again:
 // every dispatched entry is a repeatable command and the attempt cap holds.
-can_repeat :: proc(s: ^Workspace, plan: ^fr.Plan) -> bool {
+can_repeat :: proc(s: ^Workspace, plan: ^fc.Plan) -> bool {
 	if s == nil || !s.header.commands || plan == nil {return false}
 	dispatched := 0
 	for e in s.active[:s.active_n] {
 		if e.phase != .Dispatched {continue}
-		if !fr.plan_repeatable(plan, e.key.ticket.step) {return false}
+		if !fc.plan_repeatable(plan, e.key.ticket.step) {return false}
 		dispatched += 1
 	}
 	return dispatched > 0 && s.highest_attempt + u64(s.active_n) <= u64(s.header.limit) + MAX_REPLACEMENTS
@@ -21,11 +21,11 @@ can_repeat :: proc(s: ^Workspace, plan: ^fr.Plan) -> bool {
 
 // Whether replay must read a result blob for this record, and which reference.
 // ok is false when a success lacks its single closure with a reference.
-record_payload :: proc(plan: ^fr.Plan, h: Header, r: Record) -> (ref: Ref, needed, ok: bool) {
+record_payload :: proc(plan: ^fc.Plan, h: Header, r: Record) -> (ref: Ref, needed, ok: bool) {
 	e := r.event
 	if plan == nil || e.op != .Complete {return {}, false, true}
-	kind := fr.plan_node_kind(plan, e.key.ticket.step)
-	traits := fr.kind_traits(kind)
+	kind := fc.plan_node_kind(plan, e.key.ticket.step)
+	traits := fc.kind_traits(kind)
 	// An agent result exists in every journal; other recorded kinds only in version 4.
 	recorded := traits.recorded && (kind == .Agent || h.commands)
 	evidence := keeps_evidence(plan, h, e.key.ticket.step)

@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // The run rules of node kinds (docs/migration/noko-data-steps.md section 4).
 // The switch is exhaustive on purpose: the compiler reports a kind without a row.

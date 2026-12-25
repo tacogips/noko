@@ -3,7 +3,7 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(private, thread_local) stream_fixture: [HEADER_BYTES+SEAL_BYTES]u8
 @(private, thread_local) stream_cut: int
@@ -30,10 +30,10 @@ stream_changed_seal :: proc "contextless" (fd: i32, data: []u8, offset: i64, wri
 @(test)
 stream_replay_rejects_seal_changed_after_validation :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  header, _ := encode_header(h)
  digest: Digest
@@ -241,10 +241,10 @@ cancel_fixture :: proc "contextless" (ctx: rawptr) -> bool {
 @(test)
 stream_replay_requires_valid_transitions :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
@@ -392,10 +392,10 @@ replay_injected_read :: proc "contextless" (fd: i32, data: []u8, offset: i64, wr
 @(test)
 stream_replay_distinguishes_read_failure_from_eof :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  header, _ := encode_header(h)
  digest: Digest
@@ -443,10 +443,10 @@ replay_chain_injected_read :: proc "contextless" (fd: i32, data: []u8, offset: i
 @(test)
 stream_replay_discards_applied_prefix_on_read_failure :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
- testing.expect_value(t, code, fr.Code.None)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
+ testing.expect_value(t, code, fc.Code.None)
  if plan == nil {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)

@@ -79,7 +79,7 @@ def replay(copy):
 
 # name, file, old, new, check, the text its failure must show
 CONTROLS = [
-    ("M1 every command repeats", "odin/flowrun/plan.odin",
+    ("M1 every command repeats", "odin/flowcore/plan.odin",
      "case .Declared: return n.repeatable", "case .Declared: return true",
      case("crash_plain"), "is never repeated"),
     ("M2 the guard signals one process", "odin/commandrun/guard_darwin.odin",

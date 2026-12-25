@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Items produced during the run (docs/migration/noko-dynamic-fanout.md section
 // 5): the rules that turn the successful result of a step into the item texts of
@@ -146,7 +146,7 @@ value_end :: proc "contextless" (d: []u8, at: int) -> int {
 	return i
 }
 
-@(private)
+// The value of one hexadecimal digit the caller has already checked.
 hex_digit :: proc "contextless" (c: u8) -> u32 {
 	switch {
 	case c >= '0' && c <= '9': return u32(c - '0')

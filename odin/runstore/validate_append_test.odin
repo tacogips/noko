@@ -3,7 +3,7 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 append_early_rejection_wipes_only_distinct_scratch :: proc(t: ^testing.T) {
@@ -28,9 +28,9 @@ append_early_rejection_wipes_only_distinct_scratch :: proc(t: ^testing.T) {
 @(test)
 append_transition_rejects_unavailable_and_changed_agent_results :: proc(t: ^testing.T) {
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left"],"concurrency":1}}}]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 8, deadline_ms = 100}
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)

@@ -3,7 +3,7 @@ package runstore
 
 import "base:builtin"
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
 
@@ -29,7 +29,7 @@ Rv_Blob :: struct {
 // The journal under test plus the blob store a reader resolves by reference.
 @(private = "file")
 Rv :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	cur, scratch: ^rs.Review_Workspace,
 	header: rs.Review_Header,
 	clock: u64,
@@ -47,8 +47,8 @@ rv_digest :: proc(n: u8) -> (d: [32]u8) {
 
 @(private = "file")
 rv_new :: proc(t: ^testing.T) -> (v: ^Rv, ok: bool) {
-	plan, code := fr.plan_compile(transmute([]u8)string(RV_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)string(RV_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if code != .None || plan == nil {return nil, false}
 	v = new(Rv)
 	v.plan = plan
@@ -69,7 +69,7 @@ rv_free :: proc(v: ^Rv) {
 	delete(v.records)
 	free(v.cur)
 	free(v.scratch)
-	fr.plan_release(&v.plan)
+	fc.plan_release(&v.plan)
 	free(v)
 }
 
@@ -111,7 +111,7 @@ rv_drive :: proc(v: ^Rv, c: rs.Review_Command) -> rs.Review_Decision {
 // Complete one role. The durable payload and any finding set are stored by
 // reference before the record that names them is prepared.
 @(private = "file")
-rv_complete :: proc(v: ^Rv, key: rs.Key, verdict: fr.Review_Verdict, e: rs.Review_Evidence, set: []u8) -> rs.Status {
+rv_complete :: proc(v: ^Rv, key: rs.Key, verdict: fc.Review_Verdict, e: rs.Review_Evidence, set: []u8) -> rs.Status {
 	role, claim, content := v.cur.gate.pending, v.cur.conv.claim, v.cur.gate.revision
 	payload := encode_review_payload(role, verdict, key, claim, content, e)
 	out := rv_put(v, payload[:])

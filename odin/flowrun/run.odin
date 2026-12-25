@@ -18,6 +18,7 @@ package flowrun
 //   * A completion carries its ticket and borrowed bytes that are valid only
 //     through settlement; accepted data is copied before the job is released.
 
+import "../flowcore"
 import "base:intrinsics"
 import "core:mem"
 import "../adapter"
@@ -493,55 +494,6 @@ runner_remaining :: proc(rn: ^Runner) -> (u64, bool) {
 	return remaining_ms(rn.start_ms, rn.host.now_ms(rn.host.ctx), rn.budget_ms)
 }
 
-@(private)
-emit :: proc(dst: []u8, pos: ^int, b: u8) -> bool {
-	if pos^ >= len(dst) {
-		return false
-	}
-	dst[pos^] = b
-	pos^ += 1
-	return true
-}
-
-// One quoted and escaped JSON string. Shared by every join encoder.
-@(private)
-emit_string :: proc(dst: []u8, pos: ^int, text: []u8) -> bool {
-	hex := "0123456789abcdef"
-	emit(dst, pos, '"') or_return
-	for b in text {
-		switch {
-		case b == '"' || b == '\\':
-			emit(dst, pos, '\\') or_return
-			emit(dst, pos, b) or_return
-		case b < 0x20:
-			emit(dst, pos, '\\') or_return
-			emit(dst, pos, 'u') or_return
-			emit(dst, pos, '0') or_return
-			emit(dst, pos, '0') or_return
-			emit(dst, pos, hex[b >> 4]) or_return
-			emit(dst, pos, hex[b & 15]) or_return
-		case:
-			emit(dst, pos, b) or_return
-		}
-	}
-	return emit(dst, pos, '"')
-}
-
-// Compact JSON array of n child texts. The capacity is checked before every
-// append, so the worst case of 196 633 bytes either fits or fails cleanly.
-join_array :: proc(slots: ^[MAX_ITEMS][MAX_TEXT_BYTES]u8, lens: ^[MAX_ITEMS]int, n: int, dst: []u8) -> (size: int, ok: bool) {
-	pos := 0
-	emit(dst, &pos, '[') or_return
-	for i in 0 ..< n {
-		if i > 0 {
-			emit(dst, &pos, ',') or_return
-		}
-		emit_string(dst, &pos, slots[i][:lens[i]]) or_return
-	}
-	emit(dst, &pos, ']') or_return
-	return pos, true
-}
-
 // Settle one completion. Rejects everything that is not exactly one live
 // ticket before touching its payload: wrong run, fabricated index, duplicate,
 // late (after terminal) and out-of-order all leave the Runner unchanged.
@@ -882,7 +834,7 @@ run_with :: proc(plan: ^Plan, set: ^Window_Set, cfg: Run_Config, host: Host, a: 
 			return
 		}
 	}
-	if set != nil && !window_set_valid(plan, set) {
+	if set != nil && !flowcore.window_set_valid(plan, set) {
 		res.code = .Internal
 		return
 	}

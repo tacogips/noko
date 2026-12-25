@@ -3,7 +3,7 @@ package runstore
 
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Pure image tests of the window version. They build exact images in memory
 // with the production encoders and mutate bytes behind a valid chain only where
@@ -179,8 +179,8 @@ window_route_counts_and_capacities :: proc(t: ^testing.T) {
  // not name a next step.
  variants := [4]rs.Record{win_route(h, 2, 2, 2), win_route(h, 2, 2, 2), win_route(h, 2, 2, 2), win_route(h, 2, 2, 2)}
  variants[0].route.join = variants[0].route.worker
- variants[1].route.worker = fr.MAX_STEPS
- variants[2].route.join = fr.MAX_STEPS
+ variants[1].route.worker = fc.MAX_STEPS
+ variants[2].route.join = fc.MAX_STEPS
  variants[3].route.next = 1
  for v, i in variants {
   records := [1]rs.Record{v}
@@ -456,9 +456,9 @@ window_overflow_closure_is_gated_to_the_canonical_window_shape :: proc(t: ^testi
   r := good
   switch variant {
   case 0: r.event.outcome = .Failed
-  case 1: r.has_route, r.route = true, fr.Route{kind = .Sink}
+  case 1: r.has_route, r.route = true, fc.Route{kind = .Sink}
   case 2: r.closed[0].output.size = 0
-  case 3: r.closed[0].output.size = fr.MAX_TEXT_BYTES + 1
+  case 3: r.closed[0].output.size = fc.MAX_TEXT_BYTES + 1
   case 4: r.closed[0].output.hash = {}
   case 5: r.closed[0].attempt = 18 // no closure matches the event
   case 6: r.terminal.cause = .Cancelled

@@ -1,6 +1,6 @@
 package runstate
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 // The store supplies a stable snapshot, followed by exactly one End.
 // Payload is borrowed until the next read and present only for agent success.
@@ -10,7 +10,7 @@ Read_Record :: #type proc(ctx: rawptr) -> (record: Record, payload: []u8, status
 // Both buffers are unpublished scratch. On failure revoke the partial head.
 // Neither success nor an outstanding Dispatched record grants launch rights.
 rebuild :: proc(
-	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
+	a, b: ^Workspace, plan: ^fc.Plan, header: Header, expected: Identity,
 	expected_revision: u64, read: Read_Record, ctx: rawptr,
 ) -> (head: ^Workspace, ok: bool) {
 	return rebuild_mode(a, b, plan, header, expected, expected_revision, read, ctx, false)
@@ -19,7 +19,7 @@ rebuild :: proc(
 // Same replay for a derived journal. The seed is checked and applied by
 // create_derived, so a missing or changed seed never falls back to entry.
 rebuild_derived :: proc(
-	a, b: ^Workspace, plan: ^fr.Plan, header: Header, seed: Seed, expected: Identity,
+	a, b: ^Workspace, plan: ^fc.Plan, header: Header, seed: Seed, expected: Identity,
 	expected_revision: u64, read: Read_Record, ctx: rawptr,
 ) -> (head: ^Workspace, ok: bool) {
 	checked := seed
@@ -30,7 +30,7 @@ rebuild_derived :: proc(
 // seed. Either mixture is refused and never reinterpreted.
 @(private)
 rebuild_mode :: proc(
-	a, b: ^Workspace, plan: ^fr.Plan, header: Header, expected: Identity,
+	a, b: ^Workspace, plan: ^fc.Plan, header: Header, expected: Identity,
 	expected_revision: u64, read: Read_Record, ctx: rawptr, pause_uncertain: bool,
 	seed: ^Seed = nil,
 ) -> (head: ^Workspace, ok: bool) {

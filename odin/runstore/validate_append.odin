@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 
 // Validate the host's decision against the committed workspace. For agent
@@ -20,7 +20,7 @@ validate_append_transition :: proc(current: ^rs.Workspace, binding: Binding, sam
  decision := rs.prepare(current, binding.plan, binding.identity, current.revision, sample, command, scratch)
  if decision.status != .Prepared || decision.record != record {return .Invalid}
  payload: []u8
- buffer: [fr.MAX_RESULT_BYTES]u8
+ buffer: [fc.MAX_RESULT_BYTES]u8
  defer mem.zero_explicit(raw_data(buffer[:]), len(buffer))
  ref, needed, shaped := rs.record_payload(binding.plan, current.header, record)
  if !shaped {return .Invalid}

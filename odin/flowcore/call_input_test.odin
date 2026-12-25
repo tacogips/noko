@@ -1,5 +1,5 @@
 #+test
-package flowrun
+package flowcore
 
 // Expected values are typed by hand. Nothing here derives them from the code
 // under test.

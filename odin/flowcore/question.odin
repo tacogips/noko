@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Durable boolean question (R2-F2 / RC2). One optional member of a serial
 // agent fanout's `fanoutDecl`:

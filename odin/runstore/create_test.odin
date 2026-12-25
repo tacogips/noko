@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -49,9 +49,9 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
  if !testing.expect(t, status.reason == .None) {return}
  defer close(&owner, token)
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
  reserved_dir, reserved_status := reserve_directory(&owner, token, 9)
  if !testing.expect(t, reserved_status.reason == .None) {return}
@@ -169,9 +169,9 @@ create_selects_initial_image_and_fences_reuse :: proc(t: ^testing.T) {
   testing.expect(t, cancelled_head == nil && cancelled_stamp == (Stamp{}) && owner.workspace == nil && !owner.poisoned)
   testing.expect(t, a.revision == 0 && b.revision == 0)
  }
- other_plan, other_code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ other_plan, other_code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, other_code == .None && other_plan != nil) {return}
- defer fr.plan_release(&other_plan)
+ defer fc.plan_release(&other_plan)
  idle_head, idle_stamp, idle_rebuild := rebuild(&owner, token, h, binding, 1, result.digest, nil, nil, a, b)
  if !testing.expect(t, idle_rebuild.reason == .None && idle_head != nil && owner.recovery_required) {return}
  idle_scratch := a

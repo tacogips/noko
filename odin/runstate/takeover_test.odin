@@ -2,17 +2,17 @@
 package runstate
 
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 test_crash_cut_dispatch_and_recovery :: proc(t: ^testing.T) {
 	json :: `{"format":"noko-local-v1","id":"recovery","entryStepId":"start",
 	"nodes":[{"id":"seed","kind":"literal","text":"ok"}],
 	"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
-	p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 13, definition = {0 = 7}, policy = {0 = 3}}, limit = 1, deadline_ms = 50, stall_ms = 10}
 	initial, reserved, dispatched := new(Workspace), new(Workspace), new(Workspace)
 	defer free(initial)
@@ -126,10 +126,10 @@ test_crash_cut_dispatch_and_recovery :: proc(t: ^testing.T) {
 @(test)
 test_failure_receipts_are_serial_ordered :: proc(t: ^testing.T) {
 	json :: `{"format":"noko-local-v1","id":"ordering","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],"concurrency":2}}}]}`
-	p, code := fr.plan_compile(transmute([]u8)string(json), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	p, code := fc.plan_compile(transmute([]u8)string(json), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	if p == nil {return}
-	defer fr.plan_release(&p)
+	defer fc.plan_release(&p)
 	h := Header{identity = {run_id = 17, definition = {0 = 1}, policy = {0 = 2}}, limit = 4, deadline_ms = 100}
 	s, scratch := new(Workspace), new(Workspace)
 	defer free(s)

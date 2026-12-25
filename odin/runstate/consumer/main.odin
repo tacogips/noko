@@ -3,7 +3,7 @@ package main
 import "base:runtime"
 import "core:mem"
 import "core:fmt"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 Fail_Alloc :: struct {
@@ -49,19 +49,19 @@ fixture :: `{"format":"noko-local-v1","id":"consumer","entryStepId":"start",
 "joinStepId":"end","fanoutDecl":{"items":["same","same","same","same","same","same","same","same"],"concurrency":2}}}]}`
 
 exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
-	plan, code := fr.plan_compile(transmute([]u8)string(fixture), a)
+	plan, code := fc.plan_compile(transmute([]u8)string(fixture), a)
 	if code != .None {
 		assert(plan == nil && code == .Out_Of_Memory)
 		return false
 	}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	spaces, err := make([]rs.Workspace, 2, a)
 	if err != nil {return false}
 	defer delete(spaces, a)
-	job0, err0 := make([]u8, fr.MAX_JOINED_BYTES, a)
+	job0, err0 := make([]u8, fc.MAX_JOINED_BYTES, a)
 	if err0 != nil {return false}
 	defer delete(job0, a)
-	job1, err1 := make([]u8, fr.MAX_JOINED_BYTES, a)
+	job1, err1 := make([]u8, fc.MAX_JOINED_BYTES, a)
 	if err1 != nil {return false}
 	defer delete(job1, a)
 	// Detect any use of the implicit allocator after setup.
@@ -71,7 +71,7 @@ exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
 	s, scratch := &spaces[0], &spaces[1]
 	h := rs.Header{identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 2}}, limit = 10, deadline_ms = 30}
 	assert(rs.create(s, plan, h))
-	direct, ok := fr.sched_init(plan, 1, 10)
+	direct, ok := fc.sched_init(plan, 1, 10)
 	assert(ok)
 	for {
 		_, terminal := rs.terminal_view(s)
@@ -90,24 +90,24 @@ exercise :: proc(a: mem.Allocator, fa: ^Fail_Alloc) -> bool {
 				kind, input, accepted := rs.reservation_input(s, plan, entry.key)
 				assert(accepted)
 				if kind == .Agent {assert(input == "same")}
-				if kind == .Pass {assert(len(input) == fr.MAX_JOINED_BYTES)}
+				if kind == .Pass {assert(len(input) == fc.MAX_JOINED_BYTES)}
 				c.op = .Dispatch
 			} else {
 				c.op, c.outcome = .Complete, .Success
 				if entry.key.ticket.wave != 0 {
 					job := job0 if entry.key.ticket.item%2 == 0 else job1
-					c.payload = job[:fr.MAX_TEXT_BYTES]
+					c.payload = job[:fc.MAX_TEXT_BYTES]
 					for &b in c.payload {b = 1}
 				}
-				route: fr.Route
-				if entry.key.ticket.serial == 1 {route = fr.plan_route(plan, 0, transmute([]u8)string("go"))}
-				assert(fr.sched_settle_success(&direct, entry.key.ticket, route))
+				route: fc.Route
+				if entry.key.ticket.serial == 1 {route = fc.plan_route(plan, 0, transmute([]u8)string("go"))}
+				assert(fc.sched_settle_success(&direct, entry.key.ticket, route))
 			}
 			d = rs.prepare(s, plan, h.identity, revision, {}, c, scratch)
 		}
 		assert(d.status == .Prepared)
 		if issue {
-			ticket, did := fr.sched_issue(&direct)
+			ticket, did := fc.sched_issue(&direct)
 			assert(did && d.record.issued_count == 1 && d.record.issued[0].ticket == ticket)
 		}
 		for &b in c.payload {b = 255}

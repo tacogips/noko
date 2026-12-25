@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 
 // Streaming replay context for rs.rebuild. The reader verifies each frame's
@@ -12,7 +12,7 @@ Replay_Stream_Ctx :: struct {
 	fd: i32,
 	size: u64,
 	transfer: Transfer,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Header,
 	contract: Contract,
 	mode: Image_Mode,
@@ -25,7 +25,7 @@ Replay_Stream_Ctx :: struct {
 	cancel: Cancel_Check,
 	cancel_ctx: rawptr,
 	reason: Reason,
-	buffer: [fr.MAX_RESULT_BYTES]u8,
+	buffer: [fc.MAX_RESULT_BYTES]u8,
 }
 
 @(private)
@@ -44,7 +44,7 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 	// The decisive closure of a canonical overflow carries the evidence.
 	// Otherwise record_payload names the reference.
 	at, overflow := 0, false
-	if c.mode == .Window && rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
+	if c.mode == .Window && rec.event.op == .Complete && rec.event.outcome == .Success && fc.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
 		at, overflow = window_overflow_closure(rec, c.header, rec.revision, c.pin)
 	}
 	evidence: rs.Ref
@@ -64,7 +64,7 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
 		if n < 0 || n != int(evidence.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
 		payload = c.buffer[:n]
-		text_good := fr.text_valid(payload) if overflow else replay_text_ok(c.plan, rec, payload)
+		text_good := fc.text_valid(payload) if overflow else replay_text_ok(c.plan, rec, payload)
 		if !text_good || hash_bytes(payload) != evidence.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
 	return rec, payload, .Next
@@ -73,7 +73,7 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 // Replay the pinned image with bounded memory. The caller must verify the
 // descriptor, its name and its size before and after this operation.
 @(private)
-replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, transfer: Transfer, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, seed: ^rs.Seed = nil, window: Window_Replay = nil, window_ctx: rawptr = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
+replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fc.Plan, checkpoint_revision: u64, checkpoint: Digest, transfer: Transfer, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, seed: ^rs.Seed = nil, window: Window_Replay = nil, window_ctx: rawptr = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
   mem.zero_explicit(a, size_of(rs.Workspace))

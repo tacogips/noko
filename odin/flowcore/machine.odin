@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Single-writer scheduler (design.md "Single-writer transition contract"). It
 // mirrors `schedStep` of proofs/Flowrun.lean one case at a time. Pure code: no
@@ -86,8 +86,7 @@ sched_terminal :: proc "contextless" (s: ^Sched) -> bool {
 	return s.phase == .Terminal
 }
 
-@(private)
-clear_live :: proc "contextless" (s: ^Sched) {
+sched_clear_live :: proc "contextless" (s: ^Sched) {
 	s.live_n = 0
 	s.live = [MAX_CONCURRENCY]Ticket{}
 }
@@ -98,7 +97,7 @@ finish :: proc "contextless" (s: ^Sched, cause: Term) {
 	s.cause = cause
 	s.has_ready = false
 	s.has_wave = false
-	clear_live(s)
+	sched_clear_live(s)
 }
 
 // True only for a ticket equal in every field to a live one.
@@ -111,8 +110,7 @@ sched_is_live :: proc "contextless" (s: ^Sched, t: Ticket) -> bool {
 	return false
 }
 
-@(private)
-remove_live :: proc "contextless" (s: ^Sched, t: Ticket) {
+sched_remove_live :: proc "contextless" (s: ^Sched, t: Ticket) {
 	for k in 0 ..< s.live_n {
 		if s.live[k] == t {
 			s.live[k] = s.live[s.live_n - 1]
@@ -123,8 +121,7 @@ remove_live :: proc "contextless" (s: ^Sched, t: Ticket) {
 	}
 }
 
-@(private)
-add_live :: proc "contextless" (s: ^Sched, t: Ticket) {
+sched_add_live :: proc "contextless" (s: ^Sched, t: Ticket) {
 	s.live[s.live_n] = t
 	s.live_n += 1
 }
@@ -164,7 +161,7 @@ sched_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 			s.used += 1
 			t = Ticket{run_id = s.run_id, serial = s.used, step = s.ready}
 			s.has_ready = false
-			add_live(s, t)
+			sched_add_live(s, t)
 			return t, true
 		}
 		finish(s, .Step_Limit)
@@ -181,7 +178,7 @@ sched_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 			s.used += 1
 			t = Ticket{run_id = s.run_id, serial = s.used, step = w.worker, wave = w.id, item = idx}
 			w.status[idx] = .Live
-			add_live(s, t)
+			sched_add_live(s, t)
 			return t, true
 		}
 		return {}, false
@@ -195,7 +192,7 @@ sched_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 			w.batch_end = w.batch_start + b
 			w.batch_open = true
 			w.status[idx] = .Live
-			add_live(s, t)
+			sched_add_live(s, t)
 			return t, true
 		}
 		finish(s, .Step_Limit)
@@ -215,11 +212,11 @@ sched_settle_success :: proc "contextless" (s: ^Sched, t: Ticket, r: Route) -> b
 			finish(s, .Succeeded)
 			s.has_final = true
 		case .Local:
-			clear_live(s)
+			sched_clear_live(s)
 			s.has_ready, s.ready = true, r.next
 		case .Fanout:
 			if r.c >= 1 && r.c <= MAX_CONCURRENCY && r.c <= r.n && r.n <= MAX_ITEMS {
-				clear_live(s)
+				sched_clear_live(s)
 				s.has_ready = false
 				s.has_wave = true
 				s.wave = Wave{id = t.serial, worker = r.worker, join = r.join, n = r.n, c = r.c}
@@ -231,18 +228,18 @@ sched_settle_success :: proc "contextless" (s: ^Sched, t: Ticket, r: Route) -> b
 	}
 	w := &s.wave
 	if w.dynamic_items {dynamic_settled(s, t); return true}
-	remove_live(s, t)
+	sched_remove_live(s, t)
 	w.status[t.item] = .Done
 	if all_done(w) {
 		if w.batch_end == w.n {
-			clear_live(s)
+			sched_clear_live(s)
 			s.has_ready, s.ready = true, w.join
 			s.has_wave = false
 			s.joins += 1
 		} else {
 			w.batch_start = w.batch_end
 			w.batch_open = false
-			clear_live(s)
+			sched_clear_live(s)
 		}
 	}
 	return true

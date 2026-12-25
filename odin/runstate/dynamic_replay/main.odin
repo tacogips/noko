@@ -12,7 +12,7 @@ import "core:strings"
 import q "../../../vendor/raven/quint-odin"
 import fpl "../../flowplan"
 import local "../../flowplan/local"
-import fr "../../flowrun"
+import fc "../../flowcore"
 import rs ".."
 
 RUN_ID :: u64(1)
@@ -40,7 +40,7 @@ Expected :: struct {cur: State_View, status: string}
 State :: struct {
 	handle: fpl.Plan,
 	owner_view: local.Owner,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	current, scratch: ^rs.Workspace,
 	identity: rs.Identity,
 	cur: State_View,
@@ -168,7 +168,7 @@ propose :: proc(s: ^State, command: rs.Command, at: rs.Sample) {
 }
 
 // The model's name of a ticket. The plan's steps are source, worker, join.
-item_of :: proc(t: fr.Ticket) -> int {
+item_of :: proc(t: fc.Ticket) -> int {
 	if t.wave != 0 {return int(t.item)}
 	return SOURCE if t.step == 0 else JOIN
 }

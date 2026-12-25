@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // The input object of a workflow call step: one JSON object whose members bind
 // the callee's parameters by name (docs/migration/noko-workflow-calls.md

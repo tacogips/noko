@@ -84,7 +84,7 @@ def big(n):
 
 
 # 1. Boundary. Production never names the replay or Raven and the replay stays outside it.
-# The compiler closure of the unchanged imports (flowrun, flowgraph, adapter) already reaches
+# The compiler closure of the unchanged imports (flowcore, flowgraph) already reaches
 # odin/planhost transitively, so a blanket `--forbid odin/planhost` on the closure fails for
 # code this lane did not change. The gate therefore measures that baseline with the dependency
 # tool at run time and forbids (a) any direct import of a restricted package and (b) any
@@ -105,7 +105,7 @@ def planhost_dirs(dirs):
 
 
 baseline = set()
-for old in ("flowrun", "flowgraph", "adapter"):
+for old in ("flowcore", "flowgraph"):
     if (ROOT / "odin" / old).is_dir():
         ok, dirs = closure(f"deps-baseline-{old}", f"odin/{old}")
         baseline |= planhost_dirs(dirs)
@@ -132,16 +132,22 @@ def check_closure(label, package, rules, forbidden):
     check_direct(package, forbidden)
 
 
+# The state package and its replay stay below the runner: no host, process, HTTP or
+# agent package may appear in either closure.
+HOST_FORBIDDEN = ("odin/flowrun", "odin/adapter", "odin/httpgrant", "odin/httpturns",
+                  "odin/agentpolicy", "odin/commandrun", "vendor/miko", "vendor/odin-http-client")
+NO_HOST = [arg for path in HOST_FORBIDDEN for arg in ("--forbid", path)]
+
 check_closure("deps-runstate", "odin/runstate",
-              ["--require", "odin/flowrun", "--require", "odin/reviewpersist", "--forbid", "odin/runhost",
+              [*NO_HOST, "--require", "odin/flowcore", "--require", "odin/reviewpersist", "--forbid", "odin/runhost",
                "--forbid", "odin/runstore", "--forbid", "odin/flowapi", "--forbid", "odin/cmd",
                "--forbid", "vendor/raven"], DIRECT_FORBIDDEN)
 check_closure("deps-replay", "odin/runstate/review_replay",
-              ["--require", "odin/runstate", "--require", "odin/reviewpersist", "--require", "odin/flowrun",
-               "--require", "vendor/raven/quint-odin", "--forbid", "odin/runhost", "--forbid", "odin/runstore",
+              ["--require", "odin/runstate", "--require", "odin/reviewpersist", "--require", "odin/flowcore",
+               *NO_HOST, "--require", "vendor/raven/quint-odin", "--forbid", "odin/runhost", "--forbid", "odin/runstore",
                "--forbid", "odin/cmd"], DIRECT_FORBIDDEN)
 check_direct("odin/reviewpersist", DIRECT_FORBIDDEN)
-for package in ("runstate", "reviewpersist", "flowrun"):
+for package in ("runstate", "reviewpersist", "flowcore", "flowrun"):
     for source in sorted((ROOT / "odin" / package).glob("*.odin")):
         text = source.read_text()
         require("review_replay" not in text and "quint-odin" not in text, f"{source.name} reaches the replay or Raven")

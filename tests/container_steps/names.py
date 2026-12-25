@@ -5,7 +5,7 @@ test cannot drop out of the gate unnoticed."""
 import sys
 
 TABLE = {
-    "flowrun": ["container_row_is_a_declared_repeat"],
+    "flowcore": ["container_row_is_a_declared_repeat"],
     "runhost": [
         "container_flag_is_stripped_exactly",
         "container_fingerprint_binds_every_part",

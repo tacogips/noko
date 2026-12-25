@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Review_Gate is an opt-in serial decision state. Evidence belongs to one
 // revision and is invalidated before repair; callers must join before settling.

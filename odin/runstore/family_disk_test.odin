@@ -2,7 +2,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
@@ -23,7 +23,7 @@ Fam_Fixture :: struct {
 	owner: Owner,
 	token: u64,
 	plans: Family_Plans,
-	wrong_child: ^fr.Plan,
+	wrong_child: ^fc.Plan,
 	header: Family_Image_Header,
 	head, scratch: ^rs.Family_Workspace,
 	stamp: Stamp,
@@ -45,12 +45,12 @@ fam_open :: proc(t: ^testing.T, child_json: string, limit: u32) -> ^Fam_Fixture 
 	meta, ok := fd_metadata(i32(fx.root))
 	if !ok {testing.expect(t, false); fam_cleanup(fx); return nil}
 	fx.meta = meta
-	code: fr.Code
-	fx.plans.parent, code = fr.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
+	code: fc.Code
+	fx.plans.parent, code = fc.plan_compile(transmute([]u8)string(PARENT_JSON), context.allocator)
 	if !testing.expect(t, code == .None) {fam_cleanup(fx); return nil}
-	fx.plans.child, code = fr.plan_compile_seeded(transmute([]u8)child_json, context.allocator)
+	fx.plans.child, code = fc.plan_compile_seeded(transmute([]u8)child_json, context.allocator)
 	if !testing.expect(t, code == .None) {fam_cleanup(fx); return nil}
-	fx.wrong_child, code = fr.plan_compile_seeded(transmute([]u8)string(CHILD_FAIL), context.allocator)
+	fx.wrong_child, code = fc.plan_compile_seeded(transmute([]u8)string(CHILD_FAIL), context.allocator)
 	if !testing.expect(t, code == .None) {fam_cleanup(fx); return nil}
 	call, shaped := rs.family_shape(fx.plans.parent, fx.plans.child)
 	if !testing.expect(t, shaped) {fam_cleanup(fx); return nil}
@@ -82,9 +82,9 @@ fam_cleanup :: proc(fx: ^Fam_Fixture) {
 	posix.rmdir(cstring(&fx.path[0]))
 	free(fx.head)
 	free(fx.scratch)
-	fr.plan_release(&fx.plans.parent)
-	fr.plan_release(&fx.plans.child)
-	fr.plan_release(&fx.wrong_child)
+	fc.plan_release(&fx.plans.parent)
+	fc.plan_release(&fx.plans.child)
+	fc.plan_release(&fx.wrong_child)
 	free(fx)
 }
 
@@ -188,9 +188,9 @@ family_create_selects_reads_and_splits_versions :: proc(t: ^testing.T) {
 	testing.expect(t, fx.head.revision == 1 && fx.stamp.digest == head.summary.digest && !fx.owner.recovery_required)
 
 	json := SINGLE_JSON
-	plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+	plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
 	if !testing.expect(t, code == .None) {return}
-	defer fr.plan_release(&plan)
+	defer fc.plan_release(&plan)
 	h := rs.Header{identity = {run_id = 8, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
 	ws := new(rs.Workspace)
 	defer free(ws)

@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Sliding fanout decision kernel (docs/migration/noko-fanout-window.md).
 // Pure code. No IO, no allocation, no clock. The coordinator orders every call.

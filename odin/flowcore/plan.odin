@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Plan creation (design.md "Preflight and data"). Pure: bytes in, an immutable
 // admitted plan out, nothing else. The whole snapshot is scanned first with the
@@ -340,25 +340,6 @@ pws :: proc(ps: ^Parser) {
 }
 
 @(private)
-hexv :: proc(c: u8) -> u32 {
-	switch {
-	case c >= '0' && c <= '9': return u32(c - '0')
-	case c >= 'a' && c <= 'f': return u32(c - 'a') + 10
-	case c >= 'A' && c <= 'F': return u32(c - 'A') + 10
-	}
-	return 0
-}
-
-@(private)
-hex4v :: proc(d: []u8, at: int) -> u32 {
-	v: u32
-	for k in 0 ..< 4 {
-		v = v << 4 | hexv(d[at + k])
-	}
-	return v
-}
-
-@(private)
 put :: proc(out: []u8, n: ^int, b: u8) {
 	if n^ < len(out) {
 		out[n^] = b
@@ -392,10 +373,10 @@ pdecode :: proc(ps: ^Parser, out: []u8) -> (n: int, ok: bool) {
 		case 'r': put(out, &n, 13)
 		case 't': put(out, &n, 9)
 		case 'u':
-			v := hex4v(d, i)
+			v := hex_unit(d, i)
 			i += 4
 			if v >= 0xD800 && v <= 0xDBFF {
-				lo := hex4v(d, i + 2)
+				lo := hex_unit(d, i + 2)
 				i += 6
 				v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00)
 			}

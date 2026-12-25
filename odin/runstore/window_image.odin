@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Committed window image (docs/migration/noko-window-durable.md).
 // A window image has its own header and frame version. It reuses the fixed
@@ -57,9 +57,9 @@ window_pin_start :: proc "contextless" (mode: Image_Mode) -> Window_Pin {
 // independent of the item count. Replay checks every index against the pinned
 // count, so the join is told apart from worker zero by its step.
 @(private)
-window_route_ok :: proc "contextless" (r: fr.Route) -> bool {
-	return r.kind == .Fanout && r.next == 0 && r.worker < fr.MAX_STEPS && r.join < fr.MAX_STEPS &&
-	       r.worker != r.join && r.n <= fr.WINDOW_MAX_ITEMS && r.c >= 1 && r.c <= fr.MAX_CONCURRENCY
+window_route_ok :: proc "contextless" (r: fc.Route) -> bool {
+	return r.kind == .Fanout && r.next == 0 && r.worker < fc.MAX_STEPS && r.join < fc.MAX_STEPS &&
+	       r.worker != r.join && r.n <= fc.WINDOW_MAX_ITEMS && r.c >= 1 && r.c <= fc.MAX_CONCURRENCY
 }
 
 // The pin that applies to this record. The source record that carries the
@@ -90,7 +90,7 @@ window_key_ok :: proc "contextless" (key: rs.Key, pin: Window_Pin) -> bool {
 		return !(pin.pinned && (t.step == pin.worker || t.step == pin.join))
 	}
 	if !pin.pinned || t.wave != pin.wave || t.wave >= t.serial {return false}
-	if t.step == pin.worker {return t.item < pin.n && t.item < fr.WINDOW_MAX_ITEMS}
+	if t.step == pin.worker {return t.item < pin.n && t.item < fc.WINDOW_MAX_ITEMS}
 	return t.step == pin.join && t.item == 0
 }
 
@@ -137,7 +137,7 @@ window_overflow_closure :: proc "contextless" (record: rs.Record, header: rs.Hea
 		r := record.closed[i]
 		if r.ticket != t || r.attempt != e.key.attempt {continue}
 		if r.revision != revision || r.disposition != .Failure || r.failure != .Failed ||
-		   r.output.size == 0 || r.output.size > fr.MAX_TEXT_BYTES || r.output.hash == ([32]u8{}) {return 0, false}
+		   r.output.size == 0 || r.output.size > fc.MAX_TEXT_BYTES || r.output.hash == ([32]u8{}) {return 0, false}
 		index = i
 		found += 1
 	}

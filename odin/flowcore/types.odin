@@ -1,11 +1,10 @@
-package flowrun
+package flowcore
 
-import pm "../profilemodels"
-
-// Local finite workflow runner (design.md). This file holds only constants and
-// failure codes. No file, stream, environment or process effect lives in
-// types.odin, plan.odin, machine.odin, run.odin or decide.odin; the effects are
-// in cli.odin (through Cli_Host) and host_darwin.odin.
+// The pure plan and scheduler of the local finite workflow runner
+// (odin/flowrun/design.md), split out so that the durable state and journal
+// packages reach no process, HTTP or agent code. No file, stream, environment
+// or process effect lives anywhere in this package; the effects are in
+// odin/flowrun, which re-exports these names.
 
 MAX_NODES        :: 128
 MAX_STEPS        :: 128
@@ -14,20 +13,10 @@ MAX_BUDGET       :: 256
 MAX_ITEMS        :: 8
 MAX_CONCURRENCY  :: 2
 MAX_TEXT_BYTES   :: 4096
-MAX_STREAM_BYTES :: 1_048_576
-MAX_EVENTS       :: 4096
 MAX_JOINED_BYTES :: 196_633 // 2 + 8 * (2 + 6 * 4096) + 7
 MAX_INPUT_BYTES  :: 1 << 20
 MAX_DEADLINE_MS  :: 86_399_000
-DEFAULT_DEADLINE_MS :: 300_000
-MAX_PATH_BYTES   :: 4096
-MAX_WORKDIR_BYTES :: 1023
-MAX_HOME_BYTES   :: 4096
-MAX_MODEL_BYTES  :: pm.MAX_BYTES
-POLL_MS          :: 20
 FORMAT           :: "noko-local-v1"
-
-HELP_TEXT :: "usage: noko workflow run [--max-steps N] [--deadline-ms N] [--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]] FILE\n"
 
 // The failure codes of design.md in processing order. `None` is success.
 Code :: enum u8 {

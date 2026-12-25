@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // The dynamic wave of the single-writer scheduler (design section 7). A free
 // slot takes the next item at once. Nothing here reads or writes the batch
@@ -10,7 +10,7 @@ package flowrun
 sched_open_dynamic :: proc "contextless" (s: ^Sched, t: Ticket, r: Route) -> bool {
 	if s.phase != .Running || s.has_wave || !sched_is_live(s, t) || r.kind != .Fanout {return false}
 	if r.n > MAX_DYNAMIC_ITEMS || r.c < 1 || r.c > MAX_CONCURRENCY {return false}
-	clear_live(s)
+	sched_clear_live(s)
 	s.has_ready = false
 	if r.n == 0 {
 		s.has_ready, s.ready = true, r.join
@@ -36,14 +36,14 @@ dynamic_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 	s.used += 1
 	t = Ticket{run_id = s.run_id, serial = s.used, step = w.worker, wave = w.id, item = w.next}
 	w.next += 1
-	add_live(s, t)
+	sched_add_live(s, t)
 	return t, true
 }
 
 @(private)
 dynamic_settled :: proc "contextless" (s: ^Sched, t: Ticket) {
 	w := &s.wave
-	remove_live(s, t)
+	sched_remove_live(s, t)
 	w.done += 1
 	if w.done == w.n {
 		s.has_ready, s.ready = true, w.join

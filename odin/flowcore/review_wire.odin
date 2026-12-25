@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 import "core:unicode/utf8"
 

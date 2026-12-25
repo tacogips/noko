@@ -5,7 +5,7 @@ package runstore
 // pending, sync, revalidate, select by rename and complete both barriers. Only
 // an exact acknowledgement installs a cursor. Nothing here grants a launch.
 
-import fr "../flowrun"
+import fc "../flowcore"
 import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
@@ -20,7 +20,7 @@ Prompt_Observer :: #type proc(ctx: rawptr, prior, next: ^rs.Workspace, record: ^
 // receipt history are checked.
 @(private)
 Prompt_Replay :: struct {
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	a, b: ^rs.Workspace,
 	reader: Result_Reader,
 	rctx: rawptr,
@@ -64,7 +64,7 @@ prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anch
 		if !rs.create(current, replay.plan, header) {return out, .Invalid}
 	}
 	frame: [PROMPT_FRAME_BYTES]u8
-	text: [fr.MAX_TEXT_BYTES]u8
+	text: [fc.MAX_TEXT_BYTES]u8
 	defer mem.zero_explicit(raw_data(text[:]), len(text))
 	terminal: rs.Terminal
 	for rev in u64(2) ..= revision {
@@ -86,7 +86,7 @@ prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anch
 		if replay == nil {continue}
 		payload: []u8
 		if record.event.op == .Complete && record.event.outcome == .Success &&
-		   fr.plan_node_kind(replay.plan, record.event.key.ticket.step) == .Agent {
+		   fc.plan_node_kind(replay.plan, record.event.key.ticket.step) == .Agent {
 			if record.closed_count != 1 || record.closed[0].ticket != record.event.key.ticket ||
 			   record.closed[0].attempt != record.event.key.attempt || record.closed[0].disposition != .Success ||
 			   record.closed[0].output.size > len(text) {return out, .Corrupt}
@@ -96,7 +96,7 @@ prompt_walk :: proc(fd: i32, size: u64, expected: rs.Header, anchor: Prompt_Anch
 			if status != .None {return out, status}
 			if n < 0 || n > len(text) || n != int(record.closed[0].output.size) {return out, .Bad_Result}
 			payload = text[:n]
-			if !fr.text_valid(payload) || hash_bytes(payload) != record.closed[0].output.hash {return out, .Bad_Result}
+			if !fc.text_valid(payload) || hash_bytes(payload) != record.closed[0].output.hash {return out, .Bad_Result}
 		}
 		if !rs.apply_record(current, replay.plan, record, payload, scratch) {return out, .Corrupt}
 		if replay.observe != nil {
@@ -378,7 +378,7 @@ check_prompt_owner :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs
 
 // Lock-free replay of one stable committed snapshot. It never writes. On any
 // failure both workspaces are wiped and no head is returned.
-committed_prompt :: proc(root: i32, expected: rs.Header, plan: ^fr.Plan, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, status: Status) {
+committed_prompt :: proc(root: i32, expected: rs.Header, plan: ^fc.Plan, anchor: Prompt_Anchor, reader: Result_Reader, rctx: rawptr, observe: Prompt_Observer, octx: rawptr, a, b: ^rs.Workspace) -> (head: ^rs.Workspace, chain: Prompt_Chain, summary: Summary, status: Status) {
 	status.phase = .Read
 	name, valid := run_name(expected.identity.run_id)
 	if root < 0 || !valid || plan == nil || a == nil || b == nil || a == b {status.reason = .Invalid; return}

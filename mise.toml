@@ -283,6 +283,9 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/workplan/replay --require odin/workplan --require vendor/raven/quint-odin --forbid odin/workboard/store",
   "python .agents/skills/odin-package-design/scripts/deps.py tests/agent_usage_settlement/replay --require odin/agentusage --forbid odin/adapter --forbid odin/aicli --forbid odin/flowrun --forbid odin/flowusage",
   "python -B scripts/check-test-tags.py",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/flowcore --require odin/flowgraph --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpgrant --forbid odin/httpturns --forbid odin/agentpolicy --forbid odin/runstate --forbid vendor",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/runstore --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/httpturns --forbid vendor",
 ]
 
 [tasks."build:noko"]
@@ -674,7 +677,7 @@ set -eu
 . scripts/check-modes.sh
 sh scripts/verify-design.sh runstate check
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/replay --require odin/runstate --require vendor/raven/quint-odin
 work="$RAVEN_RUN_DIR"
 for mode in $check_modes; do
@@ -695,7 +698,7 @@ set -eu
 . scripts/check-modes.sh
 sh scripts/verify-design.sh runstore check
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstore --require odin/runstate --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstore --require odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstore/replay --require odin/runstore --require vendor/raven/quint-odin
 work="$RAVEN_RUN_DIR"
 package="$(pwd -P)/odin/runstore"
@@ -719,7 +722,7 @@ set -eu
 . scripts/check-modes.sh
 home=$(.raven/raven home)
 work=$(mktemp -d "$home/review-gate.XXXXXXXX")
-for suite in flowrun flowplan/local planhost/cli; do
+for suite in flowcore flowrun flowplan/local planhost/cli; do
   odin test "odin/$suite" $check_plain -vet -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true \
     -define:ODIN_TEST_THREADS=1 -out:"$work/$(basename "$suite")"
 done
@@ -1082,7 +1085,7 @@ python -B "$deps" tests/standalone_profiles/replay --require odin/flowrun --requ
 work="$RAVEN_RUN_DIR"
 mkdir "$work/none" ${check_release:+"$work/speed"} "$work/native"
 for mode in $check_modes; do
-  for suite in flowrun planhost/cli; do
+  for suite in flowcore flowrun planhost/cli; do
     odin test "odin/$suite" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/native/$mode-$(basename "$suite")"
   done
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator -o:"$mode" -out:"$work/$mode/noko"
@@ -1271,7 +1274,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstore --require odin/runstate --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/family_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost --forbid odin/operator --forbid odin/flowapi --forbid odin/cmd
 python -B "$deps" odin/runhost --require odin/runstore --forbid odin/operator --forbid odin/cmd
@@ -3244,7 +3247,7 @@ set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/recovery --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/recovery --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/runstate/prompt_replay --require odin/runstate --require vendor/raven/quint-odin --forbid odin/runstore --forbid odin/runhost
 python -B "$deps" tests/prompt_park/consumer --require odin/runstate --forbid odin/runstore --forbid odin/runhost --forbid odin/cmd --forbid vendor/raven
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runstate/proofs/PromptPark.lean
@@ -3310,9 +3313,9 @@ set -eu
 . scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstore --require odin/runstate --forbid odin/runhost --forbid odin/recovery --forbid odin/runprogress --forbid odin/cmd
-# runstore already reaches adapter through flowrun, so only a direct import can be forbidden.
-# The runhost file that does import it is the positive control of the scan.
+python -B "$deps" odin/runstore --require odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/runhost --forbid odin/recovery --forbid odin/runprogress --forbid odin/cmd
+# The line above forbids the whole closure. The direct scan stays as a second guard, and
+# the runhost file that does import adapter is its positive control.
 adapter_import='^[[:space:]]*import[[:space:]].*"(\.\./)+adapter"'
 grep -Eq "$adapter_import" odin/runhost/prompt_host_darwin.odin
 if grep -En "$adapter_import" odin/runstore/*.odin; then echo "runstore imports adapter directly" >&2; exit 1; fi
@@ -3562,7 +3565,7 @@ run = '''
 set -eu
 . scripts/check-modes.sh
 deps=.agents/skills/odin-package-design/scripts/deps.py
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowapi --forbid odin/cmd --forbid odin/runstore --forbid odin/runhost --forbid vendor/raven
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowapi --forbid odin/cmd --forbid odin/runstore --forbid odin/runhost --forbid vendor/raven
 python -B "$deps" odin/runstate/replay --require odin/runstate --require vendor/raven/quint-odin
 test -s docs/migration/noko-run-reconcile.md
 work="$RAVEN_RUN_DIR"
@@ -6174,14 +6177,14 @@ work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/flowplan --require odin/datastep --forbid odin/flowrun --forbid odin/runhost --forbid vendor
 python -B "$deps" odin/flowrun --require odin/flowgraph --forbid odin/flowplan --forbid odin/runstate --forbid odin/runhost --forbid odin/cmd
-python -B "$deps" odin/runstate --require odin/flowrun --forbid odin/flowplan --forbid odin/runhost --forbid odin/cmd
+python -B "$deps" odin/runstate --require odin/flowcore --forbid odin/flowrun --forbid odin/adapter --forbid odin/flowplan --forbid odin/runhost --forbid odin/cmd
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
   for suite in flowplan flowplan/local runstate sessiondiff; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:7 runstore:2 runhost:4; do
+  for row in flowcore:7 runstore:2 runhost:4; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
@@ -6232,7 +6235,7 @@ for mode in $check_modes; do
   for suite in commandrun containerrun containercli flowplan flowplan/local noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:1 runhost:5; do
+  for row in flowcore:1 runhost:5; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"
@@ -6291,7 +6294,7 @@ work="$RAVEN_RUN_DIR"
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode" "$work/run-$mode"
-  for suite in agentaccess flowplan flowplan/local flowrun runprogress; do
+  for suite in agentaccess flowplan flowplan/local flowcore flowrun runprogress; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
   # The adapter suite needs test:adapter fixtures, and workflowdescription has two
@@ -6876,7 +6879,7 @@ for mode in $check_modes; do
   for suite in workflowcall flowplan flowplan/local runstate noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:2 runhost:4; do
+  for row in flowcore:2 runhost:4; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"

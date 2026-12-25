@@ -2,16 +2,16 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:sys/posix"
 import "core:testing"
 
 derived_store_json :: `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"},{"id":"child","kind":"agent"},{"id":"join","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each","nodeId":"child"},{"id":"end","nodeId":"join"}],"transitions":[{"fromStepId":"start","target":{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left"],"concurrency":1}}}]}`
 
 @(private)
-derived_store_step :: proc(p: ^fr.Plan, id: string) -> u32 {
+derived_store_step :: proc(p: ^fc.Plan, id: string) -> u32 {
  for i in 0..<p.n_steps {
-  if fr.plan_step_id(p, u32(i)) == id {return u32(i)}
+  if fc.plan_step_id(p, u32(i)) == id {return u32(i)}
  }
  return 0
 }
@@ -37,9 +37,9 @@ derived_wave_create_append_and_reopen_bind_the_seed :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  seed := rs.Seed{kind = .Wave, step = derived_store_step(plan, "start"), manifest = {0 = 7}, grant = {0 = 8}}
  h := derived_store_header(seed)
  binding := Binding{plan = plan, identity = h.identity}
@@ -90,9 +90,9 @@ derived_ready_input_is_bound_on_reopen :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  input := "carried"
  seed := rs.Seed{kind = .Ready, step = derived_store_step(plan, "end"), input = transmute([]u8)input, manifest = {0 = 7}, grant = {0 = 8}}
  h := derived_store_header(seed)
@@ -130,9 +130,9 @@ derived_create_refusal_keeps_the_identifier_free :: proc(t: ^testing.T) {
  defer posix.unlinkat(root, "0000000000000007/journal", {})
  defer posix.unlinkat(root, "0000000000000007", {.REMOVEDIR})
  defer posix.close(root)
- plan, code := fr.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  seed := rs.Seed{kind = .Wave, step = derived_store_step(plan, "start"), manifest = {0 = 7}, grant = {0 = 8}}
  h := derived_store_header(seed)
  binding := Binding{plan = plan, identity = h.identity}
@@ -154,9 +154,9 @@ derived_create_refusal_keeps_the_identifier_free :: proc(t: ^testing.T) {
 // selected image reopens only through the same seed.
 @(test)
 derived_interrupted_creation_resolves_without_entry_fallback :: proc(t: ^testing.T) {
- plan, code := fr.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)string(derived_store_json), context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  seed := rs.Seed{kind = .Wave, step = derived_store_step(plan, "start"), manifest = {0 = 7}, grant = {0 = 8}}
  h := derived_store_header(seed)
  binding := Binding{plan = plan, identity = h.identity}

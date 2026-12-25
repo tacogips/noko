@@ -5,7 +5,7 @@ test cannot drop out of the gate unnoticed."""
 import sys
 
 TABLE = {
-    "flowrun": [
+    "flowcore": [
         "call_objects_bind_by_name",
         "call_object_refusals_name_their_rule",
     ],

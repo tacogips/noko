@@ -9,7 +9,6 @@ package runhost
 import statestephost "../statestep/host"
 import fr "../flowrun"
 import ms "../modelswitch"
-import ph "../planhost"
 import rs "../runstate"
 import st "../runstore"
 import tm "../telemetry"
@@ -155,7 +154,7 @@ Request :: struct {
 	// argv or the typed caller for the whole call.
 	has_snapshot:  bool,
 	snapshot:      Catalog_Coord,
-	inputs:        ph.Input_Set,
+	inputs:        Input_Set,
 }
 
 // The operator's inspected coordinates. None of them is trusted on its own.

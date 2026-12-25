@@ -4,7 +4,7 @@ package runstore
 import "core:sys/posix"
 import "core:testing"
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 @(test)
 inspect_checks_identity_checkpoint_and_reservation :: proc(t: ^testing.T) {
@@ -54,9 +54,9 @@ inspect_checks_identity_checkpoint_and_reservation :: proc(t: ^testing.T) {
  }
  testing.expect(t, owner.workspace == nil && owner.active_stamp == (Stamp{}))
  json := `{"format":"noko-local-v1","id":"test","entryStepId":"start","nodes":[{"id":"seed","kind":"literal","text":"go"}],"steps":[{"id":"start","nodeId":"seed"}],"transitions":[]}`
- plan, code := fr.plan_compile(transmute([]u8)json, context.allocator)
+ plan, code := fc.plan_compile(transmute([]u8)json, context.allocator)
  if !testing.expect(t, code == .None && plan != nil) {return}
- defer fr.plan_release(&plan)
+ defer fc.plan_release(&plan)
  a, b := new(rs.Workspace), new(rs.Workspace)
  defer free(a); defer free(b)
  head, stamp, rebuilt := rebuild(&owner, token, h, {plan = plan, identity = h.identity}, 1, digest, nil, nil, a, b)

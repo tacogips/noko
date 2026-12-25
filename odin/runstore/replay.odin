@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 
 // Private replay primitive. The caller supplies a verified immutable binding and
@@ -12,7 +12,7 @@ Result_Reader :: #type proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) ->
 @(private)
 Replay_Image_Ctx :: struct {
 	data: []u8,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Header,
 	contract: Contract,
 	final_revision: u64,
@@ -20,7 +20,7 @@ Replay_Image_Ctx :: struct {
 	reader: Result_Reader,
 	rctx: rawptr,
 	reason: Reason,
-	buffer: [fr.MAX_RESULT_BYTES]u8,
+	buffer: [fc.MAX_RESULT_BYTES]u8,
 }
 
 @(private)
@@ -50,7 +50,7 @@ replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, sta
 }
 
 @(private)
-replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
+replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fc.Plan, checkpoint_revision: u64, checkpoint: Digest, read_result: Result_Reader, ctx: rawptr, a, b: ^rs.Workspace, seed: ^rs.Seed = nil) -> (head: ^rs.Workspace, summary: Summary, reason: Reason) {
  if a == nil || b == nil || a == b {return nil, {}, .Invalid}
  defer if reason != .None {
   mem.zero_explicit(a, size_of(rs.Workspace))
@@ -87,8 +87,8 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
 
 // A success text obeys the limit of its kind and wave; failure evidence is one text.
 @(private)
-replay_text_ok :: proc(plan: ^fr.Plan, record: rs.Record, payload: []u8) -> bool {
-	if record.event.outcome != .Success {return fr.text_valid(payload)}
+replay_text_ok :: proc(plan: ^fc.Plan, record: rs.Record, payload: []u8) -> bool {
+	if record.event.outcome != .Success {return fc.text_valid(payload)}
 	ticket := record.event.key.ticket
-	return fr.result_valid(fr.plan_node_kind(plan, ticket.step), ticket.wave, payload)
+	return fc.result_valid(fc.plan_node_kind(plan, ticket.step), ticket.wave, payload)
 }

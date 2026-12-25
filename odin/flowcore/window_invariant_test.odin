@@ -1,5 +1,5 @@
 #+test
-package flowrun
+package flowcore
 
 import "core:testing"
 

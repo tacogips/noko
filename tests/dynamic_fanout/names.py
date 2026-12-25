@@ -5,7 +5,7 @@ test cannot drop out of the gate unnoticed."""
 import sys
 
 TABLE = {
-    "flowrun": [
+    "flowcore": [
         "items_are_read_as_written_by_hand",
         "item_refusals_name_their_rule",
         "decoding_in_place_equals_decoding_apart",

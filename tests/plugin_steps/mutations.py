@@ -45,7 +45,7 @@ def model(copy):
 
 # name, file, [(old, new)], check, the text its failure must show
 CONTROLS = [
-    ("M1 every plugin repeats", "odin/flowrun/kinds.odin",
+    ("M1 every plugin repeats", "odin/flowcore/kinds.odin",
      [("case .Plugin:  return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared,",
        "case .Plugin:  return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Always,")],
      case("crash_plain"), "a plugin is never repeated"),

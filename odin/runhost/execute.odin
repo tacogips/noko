@@ -7,7 +7,6 @@ package runhost
 
 import fr "../flowrun"
 import ms "../modelswitch"
-import ph "../planhost"
 import rc "../recovery"
 import rs "../runstate"
 import st "../runstore"
@@ -522,7 +521,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
-		ad, acode = admit_source_inputs(s.source, ph.input_view(&s.req.inputs), supplied, s.a)
+		ad, acode = admit_source_inputs(s.source, input_view(&s.req.inputs), supplied, s.a)
 	} else {
 		if s.calls.frame != nil {
 			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
@@ -1312,7 +1311,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	acode: string
 	if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
-		ad, acode = admit_source_inputs(source_buf[:sn], ph.input_view(&s.req.inputs), true, s.a)
+		ad, acode = admit_source_inputs(source_buf[:sn], input_view(&s.req.inputs), true, s.a)
 	} else if s.calls.frame != nil {
 		ad, acode = admit_bound(source_buf[:sn], s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 	} else {

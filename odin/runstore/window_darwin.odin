@@ -1,7 +1,7 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 import "core:mem"
 import "core:sys/posix"
 
@@ -18,7 +18,7 @@ Window_Validate :: #type proc(ctx: rawptr, current: ^rs.Workspace, record: rs.Re
 
 // Folds the selected prefix of a window image into one of the two workspaces.
 // The reader is the streaming frame reader and ends with exactly one End.
-Window_Replay :: #type proc(ctx: rawptr, a, b: ^rs.Workspace, plan: ^fr.Plan, header: rs.Header, expected: rs.Identity, revision: u64, read: rs.Read_Record, read_ctx: rawptr) -> (head: ^rs.Workspace, ok: bool)
+Window_Replay :: #type proc(ctx: rawptr, a, b: ^rs.Workspace, plan: ^fc.Plan, header: rs.Header, expected: rs.Identity, revision: u64, read: rs.Read_Record, read_ctx: rawptr) -> (head: ^rs.Workspace, ok: bool)
 
 @(private)
 validate_window_transition :: proc(current: ^rs.Workspace, binding: Binding, record: rs.Record, validate: Window_Validate, ctx: rawptr, scratch: ^rs.Workspace) -> (reason: Reason) {

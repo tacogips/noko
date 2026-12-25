@@ -1,17 +1,17 @@
 package runstore
 
 import rs "../runstate"
-import fr "../flowrun"
+import fc "../flowcore"
 
 
 // Wire tags are fixed by design.md independent of Odin enum ordering. Fail
-// compilation if a runstate/flowrun enum is ever reordered.
+// compilation if a runstate/flowcore enum is ever reordered.
 #assert(u8(rs.Operation.Reserve) == 0 && u8(rs.Operation.Dispatch) == 1 && u8(rs.Operation.Progress) == 2 && u8(rs.Operation.Complete) == 3 && u8(rs.Operation.Stop) == 4 && u8(rs.Operation.Poll) == 5 && u8(rs.Operation.Recover) == 6 && u8(rs.Operation.Park) == 7 && u8(rs.Operation.Answer_True) == 8 && u8(rs.Operation.Answer_False) == 9 && u8(rs.Operation.Reconcile) == 10 && u8(rs.Operation.Loss) == 11 && u8(rs.Operation.Replace_Reserve) == 12)
 #assert(u8(rs.Outcome.None) == 0 && u8(rs.Outcome.Success) == 1 && u8(rs.Outcome.Failed) == 2 && u8(rs.Outcome.Internal) == 3 && u8(rs.Outcome.Out_Of_Memory) == 4 && u8(rs.Outcome.Cancelled) == 5 && u8(rs.Outcome.Timeout) == 6 && u8(rs.Outcome.Lost) == 7)
 #assert(u8(rs.Stop_Reason.None) == 0 && u8(rs.Stop_Reason.Cancel) == 1 && u8(rs.Stop_Reason.Clock_Lost) == 2 && u8(rs.Stop_Reason.Internal) == 3 && u8(rs.Stop_Reason.Out_Of_Memory) == 4 && u8(rs.Stop_Reason.Exhausted) == 5)
 #assert(u8(rs.Cause.None) == 0 && u8(rs.Cause.Succeeded) == 1 && u8(rs.Cause.Failed) == 2 && u8(rs.Cause.Step_Limit) == 3 && u8(rs.Cause.Timeout) == 4 && u8(rs.Cause.Cancelled) == 5 && u8(rs.Cause.Stalled) == 6 && u8(rs.Cause.Ambiguous) == 7 && u8(rs.Cause.Exhausted) == 8 && u8(rs.Cause.Internal) == 9 && u8(rs.Cause.Out_Of_Memory) == 10)
 #assert(u8(rs.Disposition.Absent) == 0 && u8(rs.Disposition.Success) == 1 && u8(rs.Disposition.Failure) == 2 && u8(rs.Disposition.Unlaunched) == 3 && u8(rs.Disposition.Uncertain) == 4)
-#assert(u8(fr.Route_Kind.Sink) == 0 && u8(fr.Route_Kind.Local) == 1 && u8(fr.Route_Kind.Fanout) == 2)
+#assert(u8(fc.Route_Kind.Sink) == 0 && u8(fc.Route_Kind.Local) == 1 && u8(fc.Route_Kind.Fanout) == 2)
 
 // Fixed-width components of the v1 record body. These functions only map
 // bytes; callers must validate all record semantics through runstate replay.
@@ -31,7 +31,7 @@ read_identity :: proc "contextless" (src: []u8) -> (v: rs.Identity) {
 }
 
 @(private)
-write_ticket :: proc "contextless" (dst: []u8, v: fr.Ticket) {
+write_ticket :: proc "contextless" (dst: []u8, v: fc.Ticket) {
 	put_le(dst[:8], v.run_id)
 	put_le(dst[8:12], u64(v.serial))
 	put_le(dst[12:16], u64(v.step))
@@ -40,7 +40,7 @@ write_ticket :: proc "contextless" (dst: []u8, v: fr.Ticket) {
 }
 
 @(private)
-read_ticket :: proc "contextless" (src: []u8) -> fr.Ticket {
+read_ticket :: proc "contextless" (src: []u8) -> fc.Ticket {
 	return {run_id = get_le(src[:8]), serial = u32(get_le(src[8:12])),
 		step = u32(get_le(src[12:16])), wave = u32(get_le(src[16:20])),
 		item = u32(get_le(src[20:24]))}
@@ -169,7 +169,7 @@ read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1) -> (
 
 	   src[201] > u8(rs.Outcome.Lost) || src[202] > u8(rs.Stop_Reason.Exhausted) ||
 	   get_le(src[411:415]) > 2 || get_le(src[571:575]) > 2 ||
-	   src[575] > 1 || src[576] > u8(fr.Route_Kind.Fanout) {return {}, false}
+	   src[575] > 1 || src[576] > u8(fc.Route_Kind.Fanout) {return {}, false}
 	v.identity = read_identity(src[:72])
 	v.expected, v.revision, v.now_ms = get_le(src[72:80]), get_le(src[80:88]), get_le(src[88:96])
 	v.event = {op = rs.Operation(src[96]), key = read_key(src[97:201]), outcome = rs.Outcome(src[201]), reason = rs.Stop_Reason(src[202])}
@@ -180,7 +180,7 @@ read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1) -> (
 	v.closed[1], valid = read_receipt(src[493:571]); if !valid {return {}, false}
 	v.closed_count = u32(get_le(src[571:575]))
 	v.has_route = src[575] == 1
-	v.route = {kind = fr.Route_Kind(src[576]), next = u32(get_le(src[577:581])), worker = u32(get_le(src[581:585])), join = u32(get_le(src[585:589])), n = u32(get_le(src[589:593])), c = u32(get_le(src[593:597]))}
+	v.route = {kind = fc.Route_Kind(src[576]), next = u32(get_le(src[577:581])), worker = u32(get_le(src[581:585])), join = u32(get_le(src[585:589])), n = u32(get_le(src[589:593])), c = u32(get_le(src[593:597]))}
 	v.terminal, valid = read_terminal(src[597:1042]); if !valid {return {}, false}
 	return v, true
 }

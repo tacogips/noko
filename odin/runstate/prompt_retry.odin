@@ -13,7 +13,7 @@ package runstate
 // for the replacement, including fresh authority and the monitored charge.
 // Neither record grants a launch right. Only an acknowledged Dispatch does.
 
-import fr "../flowrun"
+import fc "../flowcore"
 
 // Revisions a retry reservation needs: its own record, the successor Dispatch
 // and the successor settlement.
@@ -37,13 +37,13 @@ prompt_view :: proc(s: ^Workspace) -> (p: Prompt_State, ok: bool) {
 // Only the sole dispatched root agent of a run parks, and only once. A
 // successor that is rejected again settles through Complete.
 @(private)
-prompt_check :: proc(s: ^Workspace, plan: ^fr.Plan, op: Operation, key: Key) -> (index: int, status: Status) {
+prompt_check :: proc(s: ^Workspace, plan: ^fc.Plan, op: Operation, key: Key) -> (index: int, status: Status) {
 	want := Active_Phase.Dispatched if op == .Prompt_Reject else Active_Phase.Rejected
 	i, ok := worker_slot(s.header, &s.scheduler, s.active[:s.active_n], key, want)
 	if !ok {return 0, .Stale}
 	if op == .Prompt_Reject {
 		if s.prompt.phase != .None || s.active_n != 1 || key.ticket.wave != 0 ||
-		   fr.plan_node_kind(plan, key.ticket.step) != .Agent {return 0, .Stale}
+		   fc.plan_node_kind(plan, key.ticket.step) != .Agent {return 0, .Stale}
 	} else if s.prompt.phase != .Parked || s.prompt.parent != key {
 		return 0, .Stale
 	}

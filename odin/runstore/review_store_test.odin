@@ -3,7 +3,7 @@ package runstore
 
 import "core:sys/posix"
 import "core:testing"
-import fr "../flowrun"
+import fc "../flowcore"
 import rp "../reviewpersist"
 import rs "../runstate"
 
@@ -35,7 +35,7 @@ Rvs :: struct {
 	root: posix.FD,
 	owner: Owner,
 	token: u64,
-	plan: ^fr.Plan,
+	plan: ^fc.Plan,
 	header: rs.Review_Header,
 	head, spare: ^rs.Review_Workspace,
 	stamp: Stamp,
@@ -76,8 +76,8 @@ rvs_new :: proc(t: ^testing.T) -> (d: ^Rvs, ok: bool) {
 		free(d)
 		return nil, false
 	}
-	plan, code := fr.plan_compile(transmute([]u8)string(RVS_PLAN), context.allocator)
-	testing.expect_value(t, code, fr.Code.None)
+	plan, code := fc.plan_compile(transmute([]u8)string(RVS_PLAN), context.allocator)
+	testing.expect_value(t, code, fc.Code.None)
 	d.plan = plan
 	d.head, d.spare = new(rs.Review_Workspace), new(rs.Review_Workspace)
 	d.header = {
@@ -111,7 +111,7 @@ rvs_free :: proc(d: ^Rvs) {
 	for i in 0..<d.blob_n {delete(d.blobs[i].data)}
 	free(d.head)
 	free(d.spare)
-	if d.plan != nil {fr.plan_release(&d.plan)}
+	if d.plan != nil {fc.plan_release(&d.plan)}
 	free(d)
 }
 
@@ -169,7 +169,7 @@ rvs_dispatch :: proc(d: ^Rvs, key: rs.Key, claim: u64) -> Commit_Result {
 }
 
 @(private = "file")
-rvs_complete :: proc(d: ^Rvs, key: rs.Key, verdict: fr.Review_Verdict, e: rs.Review_Evidence, set: []u8) -> Commit_Result {
+rvs_complete :: proc(d: ^Rvs, key: rs.Key, verdict: fc.Review_Verdict, e: rs.Review_Evidence, set: []u8) -> Commit_Result {
 	role, claim, content := d.head.gate.pending, d.head.conv.claim, d.head.gate.revision
 	payload := encode_review_payload(role, verdict, key, claim, content, e)
 	out := rvs_put(d, payload[:])
@@ -492,9 +492,9 @@ review_store_rejects_other_bindings_roles_and_versions :: proc(t: ^testing.T) {
 	testing.expect_value(t, rvs_open_header(d, d.header).reason, Reason.None)
 
 	// An ordinary journal is not a review journal and the reverse holds too.
-	ordinary_plan, code := fr.plan_compile(transmute([]u8)string(RVS_ORDINARY_PLAN), context.allocator)
-	if !testing.expect_value(t, code, fr.Code.None) {return}
-	defer fr.plan_release(&ordinary_plan)
+	ordinary_plan, code := fc.plan_compile(transmute([]u8)string(RVS_ORDINARY_PLAN), context.allocator)
+	if !testing.expect_value(t, code, fc.Code.None) {return}
+	defer fc.plan_release(&ordinary_plan)
 	plain := rs.Header{identity = {run_id = 9, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
 	workspace, scratch := new(rs.Workspace), new(rs.Workspace)
 	defer free(workspace)

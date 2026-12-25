@@ -1,4 +1,4 @@
-package flowrun
+package flowcore
 
 // Read-only typed projection of checked window sources
 // (docs/migration/noko-window-durable.md, Admission and pinning).

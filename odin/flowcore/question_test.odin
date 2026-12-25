@@ -1,5 +1,5 @@
 #+test
-package flowrun
+package flowcore
 
 // Durable question declaration: closed grammar, every boundary and the
 // guarantee that the standalone compiler never accepts the extension.

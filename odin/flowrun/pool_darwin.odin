@@ -83,7 +83,7 @@ decode_boot_uuid :: proc(buf: []u8) -> (uuid: [16]u8, ok: bool) {
 		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
 			return {}, false
 		}
-		v := hexv(c)
+		v := hex_digit(c)
 		if out % 2 == 0 {
 			uuid[out / 2] = u8(v << 4)
 		} else {
