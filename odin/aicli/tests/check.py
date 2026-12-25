@@ -366,7 +366,8 @@ check(case.calls() == [], "blank prompt: no launch")
 
 case = Case("ok")
 proc = run(case.base("--model", "bad model!", "--", "p"))
-expect(proc, 2, b"", "model: claude-code: the model must be 1 to 256", case.secrets("bad model"), "invalid model")
+# The package's own command names the option, noko names the route: both state the whole rule.
+expect(proc, 2, b"", "must be 1 to 256 visible ASCII bytes without spaces, not starting with '-'", case.secrets("bad model"), "invalid model")
 check(case.calls() == [], "invalid model: no launch")
 
 # stdin on a terminal is refused without reading.
