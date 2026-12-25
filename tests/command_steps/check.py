@@ -34,6 +34,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
 FIXTURES = HERE / "fixtures"
 RECORDER = str(HERE / "recorder.py")
 PYTHON = sys.executable
@@ -946,7 +948,7 @@ def base_binary(scratch):
         tar.extractall(work, filter="data")
     (work / "vendor").symlink_to(ROOT / "vendor")
     out = work / "driver"
-    built = subprocess.run(["odin", "build", str(work / "odin/runhost/tests/driver"), "-define:RUNHOST_DRIVER=true",
+    built = subprocess.run(["odin", "build", str(work / "odin/runhost/tests/driver"), *check_modes.plain(), "-define:RUNHOST_DRIVER=true",
                             "-out:" + str(out)], capture_output=True, text=True, timeout=TIMEOUT, cwd=work)
     if built.returncode != 0:
         raise RuntimeError("the base driver does not build: " + built.stderr[-800:])

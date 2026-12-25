@@ -10,6 +10,9 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
+
 TIMEOUT = 1800
 
 
@@ -34,7 +37,7 @@ def unit(package, *tests):
         fixture = copy / ("fixture-" + package.replace("/", "-"))
         (fixture / ".raven").mkdir(parents=True, exist_ok=True)
         names = ",".join("%s.%s" % (package, t) for t in tests)
-        return sh(["odin", "test", str(copy / "odin" / package), "-define:ODIN_TEST_THREADS=1",
+        return sh(["odin", "test", str(copy / "odin" / package), *check_modes.plain(), "-define:ODIN_TEST_THREADS=1",
                    "-define:ODIN_TEST_NAMES=" + names, "-out:" + str(fixture / "tests")], fixture)
     return run
 
@@ -43,9 +46,9 @@ def case(name, kind="driver"):
     def run(copy):
         out = copy / (kind + "-bin")
         if kind == "driver":
-            build = ["odin", "build", "odin/runhost/tests/driver", "-define:RUNHOST_DRIVER=true", "-out:" + str(out)]
+            build = ["odin", "build", "odin/runhost/tests/driver", *check_modes.plain(), "-define:RUNHOST_DRIVER=true", "-out:" + str(out)]
         else:
-            build = ["odin", "build", "tests/command_steps/consumer", "-out:" + str(out)]
+            build = ["odin", "build", "tests/command_steps/consumer", *check_modes.plain(), "-out:" + str(out)]
         code, text = sh(build, copy)
         if code != 0:
             return code, "BUILD FAILED " + text
@@ -58,7 +61,7 @@ def replay(copy):
     # Run directories of Raven belong to the checkout, so the traces of the
     # staged model are replayed by a runner built from the staged sources.
     runner = copy / "replay-bin"
-    code, text = sh(["odin", "build", "odin/runhost/command_replay", "-out:" + str(runner)], copy)
+    code, text = sh(["odin", "build", "odin/runhost/command_replay", *check_modes.plain(), "-out:" + str(runner)], copy)
     if code != 0:
         return code, "BUILD FAILED " + text
     traces = copy / "traces"
