@@ -19,16 +19,32 @@ import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from workflow_fixture import DEPS, MEMORY, ROOT, Fixture, check_calls  # noqa: E402
+from workflow_process import ANY, Checkout, failures_of, memory_fault, source_line  # noqa: E402
 
-_spec = importlib.util.spec_from_file_location(
-    "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
-edits = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(edits)
+if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
+    sys.exit("run through mise run verify:workflow-convert")
+RUN = Path(tempfile.mkdtemp(prefix="workflow-convert.", dir=os.environ["RAVEN_RUN_DIR"]))
+SCRATCH = Path(os.environ["TMPDIR"])
+CHECKOUT = Checkout(RUN, ROOT)
 
-ROOT, RUN, require, run = edits.ROOT, edits.RUN, edits.require, edits.run
+
+def require(cond, what):
+    if not cond:
+        raise SystemExit(f"FAIL {what} (logs in {RUN})")
+
+
+def run(label, cmd, expect=(0,), checkout=None):
+    done = (checkout or CHECKOUT)(label, cmd, expect=expect)
+    require(done.ok, label)
+    return done.text
+
+
 PACKAGE = "odin/workflowconvert"
 FIXTURES = ROOT / "tests" / "workflow_convert" / "fixtures"
 LIMIT = 1800
@@ -100,12 +116,12 @@ NOTES = (
 # -- static and unit gates ---------------------------------------------------
 
 def boundaries():
-    run("deps-convert", ["python", "-B", edits.DEPS, PACKAGE, "--require", "odin/flowplan", "--require",
+    run("deps-convert", ["python", "-B", DEPS, PACKAGE, "--require", "odin/flowplan", "--require",
                          "odin/workflowcli", "--forbid", "odin/catalog", "--forbid", "odin/cmd", "--forbid",
                          "odin/runhost", "--forbid", "vendor"])
-    run("deps-workflowcli", ["python", "-B", edits.DEPS, "odin/workflowcli", "--forbid", "odin/catalog",
+    run("deps-workflowcli", ["python", "-B", DEPS, "odin/workflowcli", "--forbid", "odin/catalog",
                              "--forbid", "odin/cmd", "--forbid", "odin/flowplan", "--forbid", "vendor"])
-    run("deps-host", ["python", "-B", edits.DEPS, "odin/cmd/noko", "--require", PACKAGE])
+    run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", PACKAGE])
 
 
 # The packages a private copy needs beside the package under test.
@@ -150,7 +166,7 @@ def unit():
     for mode in check_modes.select(("none", "speed")):
         binary = RUN / f"unit-{mode}"
         run(f"build-unit-{mode}", ["odin", "build", clean / PACKAGE, "-build-mode:test", "-vet", f"-o:{mode}",
-                                   *edits.MEMORY, f"-out:{binary}"])
+                                   *MEMORY, f"-out:{binary}"])
         out = run(f"unit-{mode}", [binary])
         require(re.search(rf"Finished {count} tests in ", out) and "successful." in out,
                 f"unit-{mode} did not pass exactly {count} tests")
@@ -166,6 +182,42 @@ MUTANTS = (
     ("failed", "emit.odin", "if watched.failed do return nil, false", "", "allocation_failure_publishes_nothing"),
 )
 
+# mutant -> the test file and the assertions of it that the edit must break, each
+# as (statement, message). Other assertions may break with them.
+ASSERTIONS = {
+    # The one case that expects `branch` at `transitions` stops being refused.
+    "branch": ("refusal_test.odin", ((
+        'testing.expectf(t, has(results[0].refusals, c.code, c.where_, c.field), "%s %s", code_name(c.code), c.field)',
+        r"branch transitions"),)),
+    # Shortest first turns the expected `cc` into `bc`.
+    "order": ("inherit_test.odin", (
+        ('testing.expect(t, contains(results[0].bytes, `"value": "cc\\n\\nInput:\\n"`))',
+         re.escape('expected contains(results[0].bytes, `"value": "cc\\n\\nInput:\\n"`) to be true')),)),
+    # 4088 bytes and the 9 of the input suffix pass the 4096 byte boundary.
+    "text": ("prompt_test.odin", (
+        ("testing.expect_value(t, has_code(result.refusals, .Prompt_Too_Long), !c.fits)",
+         re.escape("expected has_code(result.refusals, .Prompt_Too_Long) to be true, got false")),)),
+    # The refusal of workflowInput.topic is gone.
+    "placeholder": ("prompt_test.odin", (
+        ("testing.expect_value(t, len(result.refusals), 1)",
+         re.escape("expected len(result.refusals) to be 1, got 0")),)),
+    # The first refused allocation that is ignored is reported as a conversion with no result.
+    "failed": ("convert_test.odin", (
+        ("testing.expect_value(t, len(results), 1)", re.escape("expected len(results) to be 1, got 0")),)),
+}
+
+
+def assertion_broke(name, test, text):
+    """One of the named assertions of this mutant failed, with its values."""
+    file, expected = ASSERTIONS[name]
+    records = failures_of(text)
+    for statement, message in expected:
+        line = source_line(ROOT / PACKAGE / file, test, statement)
+        if any(at == file and number == line and re.fullmatch(message, found, re.S)
+               for at, number, found in records):
+            return True
+    return False
+
 
 def mutant(case, launch, root):
     """Each mutant edits a private copy, so the checkout source never changes."""
@@ -179,12 +231,14 @@ def mutant(case, launch, root):
     require(text.count(clean) == 1, f"mutant {name} does not select exactly one site")
     target.write_text(text.replace(clean, broken))
     binary = root / f"test-{name}"
-    launch(f"build-{name}", ["odin", "build", copy / PACKAGE, "-build-mode:test", *check_modes.plain(), *edits.MEMORY,
+    launch(f"build-{name}", ["odin", "build", copy / PACKAGE, "-build-mode:test", *check_modes.plain(), *MEMORY,
                              f"-out:{binary}"])
     qualified = f"workflowconvert.{test}"
     out = launch(f"mutant-{name}", [binary, f"-tests:{qualified}"], expect=(1,))
     require(re.search(r"Finished 1 test in ", out) and qualified in out and "failed." in out,
             f"mutant {name} did not fail {test}")
+    require(assertion_broke(name, test, out) and not memory_fault(out),
+            f"mutant {name} failed {test} somewhere else")
 
 
 def mutants(launch=run, root=RUN):
@@ -192,12 +246,23 @@ def mutants(launch=run, root=RUN):
         list(pool.map(partial(mutant, launch=launch, root=root), MUTANTS))
 
 
+# What a correct mutant prints for its broken assertion, spelled a second time.
+SAMPLES = {
+    "branch": "branch transitions",
+    "order": 'expected contains(results[0].bytes, `"value": "cc\\n\\nInput:\\n"`) to be true',
+    "text": "expected has_code(result.refusals, .Prompt_Too_Long) to be true, got false",
+    "placeholder": "expected len(result.refusals) to be 1, got 0",
+    "failed": "expected len(results) to be 1, got 0",
+}
+
+
 class Recorder:
     """A launcher that compiles nothing. It records each command and answers as
-    correct mutants would, except for the one fault it is given."""
+    correct mutants would, except for the one fault it is given, or for `other`:
+    (mutant, statement or None, message), the one record that mutant prints."""
 
-    def __init__(self, fault=None):
-        self.fault, self.commands, self.started, self.ended = fault, [], 0, 0
+    def __init__(self, fault=None, other=None):
+        self.fault, self.other, self.commands, self.started, self.ended = fault, other, [], 0, 0
         self.lock = threading.Lock()
 
     def __call__(self, label, cmd, expect=(0,)):
@@ -219,14 +284,51 @@ class Recorder:
         if self.fault == "timeout":
             raise subprocess.TimeoutExpired(cmd, LIMIT)
         name = cmd[1].removeprefix("-tests:")
+        case = next(case for case in MUTANTS if name == f"workflowconvert.{case[4]}")
+        file, expected = ASSERTIONS[case[0]]
+        statement, message = expected[0][0], SAMPLES[case[0]]
+        if self.other and self.other[0] == case[0]:
+            statement, message = self.other[1] or statement, self.other[2]
+        line = source_line(ROOT / PACKAGE / file, case[4], statement)
         if self.fault == "name":
             name = "workflowconvert.other"
+        if self.fault == "assertion":
+            line += 1
+        if self.fault == "values":
+            message += " and something else"
+        record = f"[ERROR] --- [2000-01-01 00:00:00] [{file}:{line}:{case[4]}()] {message}\n"
+        if self.fault == "summary":
+            record = ""
+        if self.fault == "memory":
+            record += f"[ERROR] --- [runner.odin:1:x()] Memory failure in `{name}` with 1 leak and 0 bad frees.\n"
         count = 2 if self.fault == "count" else 1
-        return 1, f"Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n - {name}\n"
+        return 1, f"{record}Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n - {name}\n"
+
+
+def check_import():
+    """The shared modules are imported without creating or starting anything."""
+    effects = []
+
+    def effect(*args, **options):
+        effects.append(args)
+        raise OSError("an import had an effect")
+
+    real = os.mkdir, os.open, subprocess.Popen
+    os.mkdir = os.open = subprocess.Popen = effect
+    try:
+        for name in ("workflow_process", "workflow_fixture"):
+            spec = importlib.util.spec_from_file_location(f"fresh_{name}", ROOT / "tests" / f"{name}.py")
+            spec.loader.exec_module(importlib.util.module_from_spec(spec))
+    finally:
+        os.mkdir, os.open, subprocess.Popen = real
+    require(not effects, f"importing the shared modules had effects {effects}")
 
 
 def check_controls():
     """The mutation gate refuses what it must, before anything is compiled."""
+    check_import()
+    (RUN / "controls").mkdir()
+    check_calls(lambda stack, checkout: job("noko", stack, checkout), run, RUN / "controls" / "calls", require)
     broken = RUN / "controls" / "broken"
     stage(broken)
     shutil.rmtree(broken / "odin" / "datastep")
@@ -241,7 +343,8 @@ def check_controls():
     require(sorted(c[1:] for c in runs) == sorted([f"-tests:workflowconvert.{case[4]}"] for case in MUTANTS),
             f"not one selected test for each mutant: {runs}")
     require(good.started == good.ended == 10, "a worker was not joined")
-    for fault in ("count", "name", "compile", "timeout"):
+    check_other_records()
+    for fault in ("count", "name", "compile", "timeout", "summary", "assertion", "memory", "values"):
         bad = Recorder(fault)
         try:
             mutants(bad, RUN / "controls" / fault)
@@ -251,11 +354,34 @@ def check_controls():
             require(False, f"a mutant run with a {fault} fault was accepted")
 
 
+# Records at the right test, file and summary that are not what their mutant breaks.
+OTHER_RECORDS = (
+    ("branch", None, "branch label"),
+    ("branch", None, "branch condition"),
+    ("branch", None, "branch"),
+    ("failed", None, "expected len(results) to be 1, got 2"),
+    ("failed", "testing.expect_value(t, string(results[0].bytes), GOLDEN_OUTPUT)",
+     'expected string(results[0].bytes) to be bogus, got ""'),
+)
+
+
+def check_other_records():
+    """One mutant prints another record while the rest answer correctly."""
+    for number, other in enumerate(OTHER_RECORDS):
+        bad = Recorder(other=other)
+        try:
+            mutants(bad, RUN / "controls" / f"other-{number}")
+        except SystemExit as error:
+            require(f"mutant {other[0]} failed " in str(error), f"{other} was refused for another reason: {error}")
+            require(bad.started == bad.ended and bad.started > 0, f"a worker was not joined after {other}")
+        else:
+            require(False, f"mutant {other[0]} got credit for {other[2]!r}")
+
+
 # -- processes ---------------------------------------------------------------
 
 def convert(f, *args, expect=0):
-    p = subprocess.run([f.binary, "workflow", "convert", *args], cwd=f.job / "cwd", env=f.env, pass_fds=f.fds,
-                       stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+    p = f.launch("convert", [f.binary, "workflow", "convert", *args])
     require(p.returncode == expect, f"{args} exit {p.returncode} want {expect}: {p.stdout[:600]!r} {p.stderr[:600]!r}")
     require(SENTINEL.encode() not in p.stdout + p.stderr, f"{args} printed outside content")
     return p.stdout.decode(), p.stderr.decode()
@@ -286,8 +412,8 @@ def place(f, fixture, target):
     return f.job / "cwd" / target
 
 
-def job(binary, stack):
-    return edits.Fixture(binary, None, stack)
+def job(binary, stack, checkout=None):
+    return Fixture(binary, None, stack, SCRATCH, checkout or CHECKOUT, require, SENTINEL)
 
 
 def staged(path):
@@ -316,8 +442,7 @@ def report_and_publish(binary, stack):
     require(not staged(cwd / "out"), "a staged file was left behind")
 
     # The product accepts its own result through validate, import and show.
-    p = subprocess.run([binary, "workflow", "validate", "--check-agent", "--file", f"out/{ID}.json"], cwd=cwd,
-                       env=f.env, pass_fds=f.fds, stdin=subprocess.DEVNULL, capture_output=True, timeout=LIMIT)
+    p = f.launch("validate", [binary, "workflow", "validate", "--check-agent", "--file", f"out/{ID}.json"])
     require(p.returncode == 0, f"validate exit {p.returncode}: {p.stderr[:600]!r}")
     f.call("catalog", "init")
     require(f.call("import", "out") == f"{ID}\n".encode(), "import reply")

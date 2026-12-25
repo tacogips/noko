@@ -22,6 +22,9 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 from private_scratch import private_scratch  # noqa: E402
+from workflow_process import (  # noqa: E402
+    ANY, Checkout, ScriptedChild, ScriptedTests, failures_of, memory_fault, source_line, test_build,
+    test_launches, test_run)
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -37,7 +40,17 @@ MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=t
 SENTINEL = "SENTINEL-DEFINITION-4d1c"
 WITNESSES = ("aliases", "inactive", "masked", "recovery")
 USAGE = b"usage: noko workflow (inspect|usage|status) ID"
-COUNTER = [0]
+CHECKOUT = Checkout(RUN, ROOT)
+LAYOUT_NAME = "detail_refuses_damaged_layout_inside_its_transaction"
+LAYOUT_TEST = "catalog." + LAYOUT_NAME
+LAYOUT_FILE = "odin/catalog/detail_layout_darwin_test.odin"
+LAYOUT_PACKAGES = ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
+                   "definitioncli", "definitionretention", "workflowcli")
+# package, the tests selected at run time (none selects all), the exact count
+SUITES = ((PACKAGE, (), 7), ("odin/catalog", (LAYOUT_TEST,), 1))
+# The literal graph of replay/main.odin, spelled again here.
+NODE = {"id": "n", "kind": "literal", "text": "v"}
+STEP = {"id": "s", "nodeId": "n"}
 
 
 def require(condition, what):
@@ -45,21 +58,10 @@ def require(condition, what):
         raise SystemExit(f"FAIL {what} (logs in {RUN})")
 
 
-def run(label, command, expect=0):
-    COUNTER[0] += 1
-    log = RUN / f"{COUNTER[0]:02d}-{label}.log"
-    command = [str(part) for part in command]
-    # An optimised build of noko can take over 900 s on a loaded machine.
-    limit = 1800 if "build" in command else 900
-    done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=limit)
-    log.write_bytes(("$ " + " ".join(command) + "\n").encode() + done.stdout + f"\n[exit {done.returncode}]\n".encode())
-    text = done.stdout.decode("utf-8", "replace")
-    print(f"{label}: exit {done.returncode} log {log}", flush=True)
-    if done.returncode != expect:
-        print(text[-8000:])
-        require(False, label)
-    return text
+def run(label, command, expect=(0,)):
+    done = CHECKOUT(label, command, expect=expect)
+    require(done.ok, label)
+    return done.text
 
 
 # -- static gates -----------------------------------------------------------
@@ -72,7 +74,7 @@ def boundaries():
                           "odin/catalog", "--forbid", "odin/cmd", "--forbid", "vendor"])
     run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", PACKAGE, "--require", "odin/catalog"])
     out = run("probe-private", ["odin", "build", f"{HERE}/probe_private", *check_modes.plain(), "-max-error-count:20",
-                                f"-out:{RUN}/probe-private"], expect=1)
+                                f"-out:{RUN}/probe-private"], expect=(1,))
     for name in ("parse_document", "apply_patch", "collect_payloads"):
         require(f"'{name}' is not exported by 'wd'" in out, f"private name {name} was not refused")
 
@@ -100,31 +102,20 @@ def lean():
     require(all(f"WorkflowDescription.{t}" in out for t in theorems), "a theorem has no axiom report")
 
 
-def unit():
-    suites = ((PACKAGE, "", r"Finished 7 tests"),
-              ("odin/catalog", "catalog.detail_refuses_damaged_layout_inside_its_transaction",
-               r"Finished 1 tests?\b"))
+def unit(run=run, root=RUN):
     for mode in check_modes.select(("none", "speed")):
-        for package, names, finished in suites:
+        for package, names, count in SUITES:
             label = f"unit-{Path(package).name}-{mode}"
-            command = ["odin", "test", package, "-vet", f"-o:{mode}", *MEMORY, f"-out:{RUN}/{label}"]
-            if names:
-                command.append(f"-define:ODIN_TEST_NAMES={names}")
-            require(re.search(finished, run(label, command)), f"{label} did not run its exact tests")
-        consumer = RUN / f"consumer-{mode}"
+            test_build(run, f"build-{label}", package, root / label, ["-vet", f"-o:{mode}", *MEMORY])
+            _, finished = test_run(run, label, root / label, names, count)
+            require(finished, f"{label} did not run its exact tests")
+        consumer = root / f"consumer-{mode}"
         run(f"build-consumer-{mode}", ["odin", "build", f"{HERE}/consumer", "-vet", f"-o:{mode}", f"-out:{consumer}"])
         require("consumer ok" in run(f"consumer-{mode}", [consumer]), "consumer did not finish")
 
 
-def layout_mutant():
-    """Without the in-transaction layout check the damage test must fail.
-
-    A private source copy is tested twice. The unchanged copy is the control.
-    """
-    test = "catalog.detail_refuses_damaged_layout_inside_its_transaction"
-    tree = RUN / "layout-mutant"
-    for package in ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
-                    "definitioncli", "definitionretention", "workflowcli"):
+def layout_copy(tree):
+    for package in LAYOUT_PACKAGES:
         (tree / "odin" / package).mkdir(parents=True, exist_ok=True)
         for item in sorted((ROOT / "odin" / package).glob("*.odin")):
             if package == "catalog" or not item.name.endswith("_test.odin"):
@@ -132,17 +123,42 @@ def layout_mutant():
     library = Path("vendor/hako/.raven/libhako_sqlite.a")
     (tree / library).parent.mkdir(parents=True)
     shutil.copyfile(ROOT / library, tree / library)
-    command = ["odin", "test", tree / "odin/catalog", *check_modes.plain(), *MEMORY, f"-define:ODIN_TEST_NAMES={test}"]
-    out = run("layout-control", [*command, f"-out:{RUN}/layout-control"])
-    require(re.search(r"Finished 1 tests?\b", out), "the layout control did not run its test")
+
+
+def layout_line():
+    return source_line(ROOT / LAYOUT_FILE, LAYOUT_NAME, "testing.expect_value(t, e, Error.Corrupt)")
+
+
+def layout_refused(text):
+    """Every error record is the damaged helper receiving no error at all."""
+    wanted = (Path(LAYOUT_FILE).name, layout_line(), "expected e to be Corrupt, got None")
+    found = failures_of(text)
+    return bool(found) and all(record == wanted for record in found) and not memory_fault(text)
+
+
+def layout_mutant(run=run, root=RUN):
+    """Without the in-transaction layout check the damage test must fail.
+
+    Two private source copies are tested. The unchanged one is the control.
+    """
+    control, tree = root / "layout-control-tree", root / "layout-mutant-tree"
+    layout_copy(control)
+    test_build(run, "build-layout-control", control / "odin/catalog", root / "layout-control",
+               [*check_modes.plain(), *MEMORY])
+    _, finished = test_run(run, "layout-control", root / "layout-control", (LAYOUT_TEST,), 1)
+    require(finished, "the layout control did not run its test")
+    layout_copy(tree)
     target = tree / "odin/catalog/detail_darwin.odin"
     line = " if e := check_layout(o.db, o.root.authority); e != .None { return {}, e }\n"
     text = target.read_text()
     require(text.count(line) == 1, "the layout mutant no longer selects one site")
     target.write_text(text.replace(line, ""))
-    out = run("layout-mutant", [*command, f"-out:{RUN}/layout-mutant-test"], expect=1)
-    require(re.search(r"Finished 1 tests?\b", out) and test.split(".")[1] in out,
-            "the layout mutant did not fail its damage test")
+    # A build failure is fatal here, never a rejection of the mutant.
+    test_build(run, "build-layout-mutant", tree / "odin/catalog", root / "layout-mutant-test",
+               [*check_modes.plain(), *MEMORY])
+    out, finished = test_run(run, "layout-mutant", root / "layout-mutant-test", (LAYOUT_TEST,), 1, expect=(1,))
+    require(finished and LAYOUT_NAME in out and layout_refused(out),
+            "the layout mutant did not fail its damage assertion")
 
 
 # -- model and replay -------------------------------------------------------
@@ -165,8 +181,47 @@ def shape_of(body):
     return "workflow"
 
 
-def replay_trace(binary, path):
-    """Return the first divergence as (step, field) or None, and the reads done."""
+def expected_body(ident, want):
+    """The whole report of one admitted read, from the literal graph and the request."""
+    workflow = {"format": "noko-local-v1", "id": ident, "entryStepId": "s", "nodes": [NODE], "steps": [STEP],
+                "transitions": [], "defaults": {}}
+    if want["shape"] == "workflow":
+        return workflow
+    if want["shape"] == "structure":
+        return {"id": ident, "nodes": [NODE], "steps": [STEP]}
+    if want["shape"] == "patched":
+        return {"workflow": workflow, "nodePayloads": {"n": {"kind": "literal", "text": "v", "model": "m"}}}
+    return {"id": ident, "name": ident, "active": want["active"], "revision": want["revision"],
+            "digest": f"{want['digest']:064x}", "sourceKind": "user", "sourceScope": None, "sourcePackage": None}
+
+
+def body_divergence(ident, want, body):
+    """(field, expected, actual) of the first difference, or None."""
+    expected = expected_body(ident, want)
+    try:
+        document = json.loads(body)
+    except ValueError:
+        return "body", expected, body
+    if not isinstance(document, dict):
+        return "body", expected, document
+    if shape_of(document) != want["shape"]:
+        return "shape", want["shape"], shape_of(document)
+    if want["shape"] == "status":
+        digest = document.get("digest")
+        if isinstance(digest, str) and re.fullmatch(r"[0-9a-f]+", digest):
+            digest = int(digest, 16)
+        for field, actual in (("active", document.get("active")), ("revision", document.get("revision")),
+                              ("digest", digest)):
+            if actual != want[field]:
+                return field, want[field], actual
+    if canonical(document) != canonical(expected):
+        return "body", expected, document
+    return None
+
+
+def replay_trace(call, path):
+    """Return the first divergence as (step, field, expected, actual) or None, and
+    the reads done. `call(args)` runs the replay on one read."""
     reads = 0
     for number, state in enumerate(json.loads(path.read_text())["states"]):
         read, want = decode(state["lastInput"]), decode(state["lastOutcome"])
@@ -177,28 +232,57 @@ def replay_trace(binary, path):
         args = [request["caller"], request["id"], request["verb"], request["scope"], request["patch"],
                 str(request["structure"]).lower(), str(read["found"]).lower(), str(read["active"]).lower(),
                 read["seq"], read["digest"], str(read["damaged"]).lower()]
-        done = subprocess.run([str(binary), *map(str, args)], capture_output=True, timeout=60)
+        done = call([str(arg) for arg in args])
         require(done.returncode == 0, f"replay exit {done.returncode} at step {number}")
         head, _, body = done.stdout.partition(b"\n")
         match = re.fullmatch(rb"refusal=(\w+) unchanged=(true|false)", head)
         require(match is not None, f"replay printed {head!r}")
         if match[1].decode() != want["refusal"]:
-            return (number, "refusal"), reads
+            return (number, "refusal", want["refusal"], match[1].decode()), reads
         if match[2] != b"true":
-            return (number, "unchanged"), reads
+            return (number, "unchanged", "true", match[2].decode()), reads
         if want["refusal"] != "None":
             if body:
-                return (number, "output"), reads
+                return (number, "output", b"", body), reads
             continue
-        document = json.loads(body)
-        if shape_of(document) != want["shape"]:
-            return (number, "shape"), reads
-        if want["shape"] == "status":
-            for field, actual in (("active", document["active"]), ("revision", document["revision"]),
-                                  ("digest", int(document["digest"], 16))):
-                if actual != want[field]:
-                    return (number, field), reads
+        found = body_divergence(request["id"], want, body)
+        if found is not None:
+            return (number, *found), reads
     return None, reads
+
+
+def replay_call(binary):
+    def call(args):
+        done = CHECKOUT("replay", [binary, *args], split=True, quiet=True)
+        require(done.ok, f"replay: {done.status}, log {done.log}")
+        return done
+    return call
+
+
+# name, source, production text, mutated text, witness, and the row, field,
+# expected and actual value of its first divergence
+MUTANTS = (
+    ("scope", "decision.odin", "if f.scope != .Auto {return .Hidden}", "", "masked",
+     (6, "refusal", "Hidden", "None")),
+    ("rights", "decision.odin", "if !f.read || !f.source {return .Unauthorized}", "", "masked",
+     (4, "refusal", "Unauthorized", "None")),
+    ("active", "decision.odin", "&& !f.active {return .Inactive}", "&& f.active {return .Inactive}", "inactive",
+     (6, "refusal", "Inactive", "None")),
+    ("digest", "describe.odin", "= hex[b >> 4], hex[b & 15]", "= '0', '0'", "inactive", (5, "digest", 2, 0)),
+    ("shape", "describe.odin", "} else if request.structure {",
+     "} else if request.structure && !request.has_patch {", "aliases", (5, "shape", "structure", "patched")),
+    ("mutation", "describe.odin", "report.bytes = w.bytes",
+     "report.bytes = w.bytes\n\tif len(subject.source) > 0 {subject.source[0] = ' '}",
+     "aliases", (3, "unchanged", "true", "false")),
+)
+def mutant_rejected(name, trace, divergence):
+    """The replay of the named mutant ran its witness and first diverged exactly there."""
+    wanted = [(witness, first) for mutant, _, _, _, witness, first in MUTANTS if mutant == name]
+    return wanted == [(trace.name.removesuffix("_run.itf.json"), divergence)]
+
+
+# witness -> its observations, 17 together
+READS = {"aliases": 4, "inactive": 3, "masked": 5, "recovery": 5}
 
 
 def model():
@@ -219,28 +303,14 @@ def model():
     run("replay-build", build)
 
     def clean():
-        total = 0
-        for trace in named:
-            divergence, reads = replay_trace(replay, trace)
+        for witness, trace in zip(WITNESSES, named):
+            divergence, reads = replay_trace(replay_call(replay), trace)
             require(divergence is None, f"{trace.name} diverged at {divergence}")
-            total += reads
-        require(total == 17, f"replayed {total} reads, expected 17")
+            require(reads == READS[witness], f"{trace.name} replayed {reads} reads, expected {READS[witness]}")
 
     clean()
     # Each mutant edits a private copy of the production sources.
-    mutants = (
-        ("scope", "decision.odin", "if f.scope != .Auto {return .Hidden}", "", "masked", "refusal"),
-        ("rights", "decision.odin", "if !f.read || !f.source {return .Unauthorized}", "", "masked", "refusal"),
-        ("active", "decision.odin", "&& !f.active {return .Inactive}", "&& f.active {return .Inactive}",
-         "inactive", "refusal"),
-        ("digest", "describe.odin", "= hex[b >> 4], hex[b & 15]", "= '0', '0'", "inactive", "digest"),
-        ("shape", "describe.odin", "} else if request.structure {",
-         "} else if request.structure && !request.has_patch {", "aliases", "shape"),
-        ("mutation", "describe.odin", "report.bytes = w.bytes",
-         "report.bytes = w.bytes\n\tif len(subject.source) > 0 {subject.source[0] = ' '}",
-         "aliases", "unchanged"),
-    )
-    for name, source, before, after, witness, field in mutants:
+    for name, source, before, after, witness, expected in MUTANTS:
         tree = RUN / f"mutant-{name}"
         for package in ("workflowdescription", "flowplan", "agentaccess", "datastep"):
             (tree / "odin" / package).mkdir(parents=True)
@@ -255,10 +325,184 @@ def model():
         target.write_text(text.replace(before, after))
         binary = RUN / f"replay-{name}"
         run(f"build-mutant-{name}", ["odin", "build", tree / HERE / "replay", *check_modes.plain(), f"-out:{binary}"])
-        divergence, _ = replay_trace(binary, traces / f"{witness}_run.itf.json")
-        require(divergence is not None and divergence[1] == field, f"mutant {name} gave {divergence}, wanted {field}")
-        print(f"mutant {name}: diverged at step {divergence[0]} on {field}", flush=True)
+        trace = traces / f"{witness}_run.itf.json"
+        divergence, _ = replay_trace(replay_call(binary), trace)
+        require(mutant_rejected(name, trace, divergence),
+                f"mutant {name} gave {divergence} on {trace.name}, wanted {expected}")
+        print(f"mutant {name}: diverged at step {divergence[0]} on {divergence[1]}", flush=True)
     clean()
+
+
+# -- the gate's own judgments, before anything is compiled --------------------
+
+def footer_count(path):
+    return len(re.findall(rb"(?m)^\[(?:exit -?\d+|incomplete)[^\n]*\]$", path.read_bytes()))
+
+
+def check_evidence(logs):
+    """A command keeps its late bytes, its two streams and one terminal footer, and
+    a timed out or interrupted one never passes."""
+    checkout = Checkout(logs, ROOT)
+    for name, waits, raises, ok, status in (
+            ("late", (None, -9), None, False, "exit -9, timeout after 1800 s"),
+            ("lost", (None, None, 1), None, False, "exit 1, timeout after 1800 s"),
+            ("interrupted", (KeyboardInterrupt(), 1), KeyboardInterrupt, False,
+             "exit 1, interrupted by KeyboardInterrupt"),
+            ("clean", (1,), None, True, "exit 1")):
+        child = ScriptedChild(b"early\n", waits, b"late\n")
+        done, raised = None, None
+        try:
+            done = checkout(name, ["scripted", name], expect=(1,), popen=child)
+        except KeyboardInterrupt as error:
+            raised = error
+        require(type(raised) is raises if raises else done.ok == ok, f"evidence {name}: {raised!r} {done}")
+        log = next(logs.glob(f"*-{name}.log"))
+        require(log.read_text() == f"$ scripted {name}\nearly\nlate\n\n[{status}]\n" and footer_count(log) == 1,
+                f"evidence {name}: log")
+
+    def split(cmd, stdout, stderr, **options):
+        stdout.write(b"out\n")
+        stderr.write(b"err\n")
+        return ScriptedChild(b"", (0,), b"")(cmd, stdout=stdout)
+
+    done = checkout("split", ["scripted", "split"], popen=split, split=True)
+    require(done.ok and done.stdout == b"out\n" and done.stderr == b"err\n" and footer_count(done.log) == 1,
+            f"evidence split: {done}")
+
+
+def check_launches(root):
+    """Each source and mode is built once, the tests are selected at run time, and
+    a failed build or an empty selection is never a rejection of the mutant."""
+    counts = {f"unit-{Path(PACKAGE).name}-{mode}": 7 for mode in check_modes.select(("none", "speed"))}
+    line = layout_line()
+    record = (f"[ERROR] --- [2000-01-01 00:00:00] [{Path(LAYOUT_FILE).name}:{line}:damaged()] "
+              "expected e to be Corrupt, got None\n")
+    failing = {"layout-mutant-test": record * 3}
+    says = {f"consumer-{mode}": "consumer ok\n" for mode in check_modes.select(("none", "speed"))}
+    good = ScriptedTests(require, counts, failing, says=says)
+    (root / "good").mkdir()
+    unit(good, root / "good")
+    layout_mutant(good, root / "good")
+    host = "".join(check_modes.plain())
+    expected = {}
+    for mode in check_modes.select(("none", "speed")):
+        expected[(PACKAGE, f"-o:{mode}")] = [()]
+        expected[("odin/catalog", f"-o:{mode}")] = [(LAYOUT_TEST,)]
+    for tree in ("layout-control-tree", "layout-mutant-tree"):
+        expected[(str(root / "good" / tree / "odin/catalog"), host)] = [(LAYOUT_TEST,)]
+    require(test_launches(good.test_commands()) == expected, f"test launches {good.test_commands()}")
+    for number, fault in enumerate(("build-layout-mutant", "selection")):
+        (root / f"bad-{number}").mkdir()
+        try:
+            layout_mutant(ScriptedTests(require, counts, failing, fault), root / f"bad-{number}")
+        except SystemExit:
+            continue
+        require(False, f"a layout run with a {fault} fault was accepted")
+
+    # The summary alone does not prove which assertion failed.
+    summary = f"Finished 1 test in 1ms. The test failed.\n - {LAYOUT_TEST}\n"
+    require(layout_refused(record * 3 + summary), "the intended failures were refused")
+    for what, text in (
+            ("a setup failure", f"[ERROR] --- [{Path(LAYOUT_FILE).name}:39:x()] expected err to be None, got Corrupt\n"),
+            ("another value", record.replace("got None", "got Unknown")),
+            ("a second assertion", record + record.replace(f":{line}:", f":{line + 1}:")),
+            ("a memory error", record + "[ERROR] --- [runner.odin:1:x()] Memory failure in `catalog.x`\n"),
+            ("no diagnostic", "")):
+        require(not layout_refused(text + summary), f"{what} counted as the layout failure")
+
+
+def control_replay(path, rows, outputs):
+    """Replays synthetic reads against the given replay outputs."""
+    states = []
+    for refusal, shape, revision, digest in rows:
+        request = {"caller": 0, "id": "a", "verb": "status" if shape == "status" else "usage", "scope": "auto",
+                   "patch": "none", "structure": False}
+        states.append({
+            "lastInput": {"kind": "observe", "request": request, "found": True, "active": True, "seq": revision,
+                          "digest": digest, "damaged": False},
+            "lastOutcome": {"refusal": refusal, "shape": shape, "active": True, "revision": {"#bigint": str(revision)},
+                            "digest": digest}})
+    path.write_text(json.dumps({"states": states}))
+    replies = iter(outputs)
+
+    def call(args):
+        return subprocess.CompletedProcess(args, 0, next(replies), b"")
+
+    return replay_trace(call, path)
+
+
+def check_replay_judgment(root):
+    """The whole body is compared and a divergence names its row and both values."""
+    head = b"refusal=None unchanged=true\n"
+    graph = (b'"nodes":[{"id":"n","kind":"literal","text":"v"}],"steps":[{"id":"s","nodeId":"n"}]')
+    workflow = (b'{"defaults":{},"entryStepId":"s","format":"noko-local-v1","id":"a",' + graph +
+                b',"transitions":[]}')
+    structure = b'{"id":"a",' + graph + b'}'
+    patched = b'{"nodePayloads":{"n":{"kind":"literal","model":"m","text":"v"}},"workflow":' + workflow + b'}'
+    digest = b"0" * 62 + b"02"
+    status = (b'{"active":true,"digest":"' + digest + b'","id":"a","name":"a","revision":2,"sourceKind":"user",'
+              b'"sourcePackage":null,"sourceScope":null}')
+    rows = [("None", shape, 2, 2) for shape in ("workflow", "structure", "patched", "status")]
+    bodies = [workflow, structure, patched, status]
+    path = root / "control.itf.json"
+    require(control_replay(path, rows, [head + b for b in bodies]) == (None, 4), "the expected bodies were refused")
+    for what, at, body, wanted in (
+            ("an empty object", 0, b"{}", (0, "body")),
+            ("a missing payload", 2, patched.replace(b'"n":{"kind":"literal","model":"m","text":"v"}', b""),
+             (2, "body")),
+            ("altered text", 0, workflow.replace(b'"text":"v"', b'"text":"x"'), (0, "body")),
+            ("a wrong id", 0, workflow.replace(b'"id":"a"', b'"id":"b"'), (0, "body")),
+            ("a short digest", 3, status.replace(digest, b"2"), (3, "body")),
+            ("swapped rows", 0, structure, (0, "shape"))):
+        outputs = [head + (body if i == at else b) for i, b in enumerate(bodies)]
+        divergence, _ = control_replay(path, rows, outputs)
+        require(divergence is not None and divergence[:2] == wanted, f"{what} gave {divergence}")
+    zeroed = [head + b for b in (workflow, structure, patched, status.replace(digest, b"0" * 64))]
+    require(control_replay(path, rows, zeroed)[0] == (3, "digest", 2, 0), "a zeroed digest was not named")
+    hidden = [("Hidden", "none", 0, 0)]
+    require(control_replay(path, hidden, [head + workflow])[0] == (0, "refusal", "Hidden", "None"),
+            "a lost refusal was not named")
+    divergence, _ = control_replay(path, hidden, [b"refusal=Hidden unchanged=true\n" + workflow])
+    require(divergence is not None and divergence[:2] == (0, "output"), "output beside a refusal was accepted")
+
+
+def check_mutant_judgment():
+    """Only the named witness with the whole first divergence rejects a mutant. The
+    cases are read from the model and the replay contract, not from MUTANTS."""
+    cases = {
+        "scope": ("masked", (6, "refusal", "Hidden", "None")),
+        "rights": ("masked", (4, "refusal", "Unauthorized", "None")),
+        "active": ("inactive", (6, "refusal", "Inactive", "None")),
+        "digest": ("inactive", (5, "digest", 2, 0)),
+        "shape": ("aliases", (5, "shape", "structure", "patched")),
+        "mutation": ("aliases", (3, "unchanged", "true", "false")),
+    }
+
+    def judged(name, witness, divergence):
+        return mutant_rejected(name, Path(f"{witness}_run.itf.json"), divergence)
+
+    for name, (witness, divergence) in cases.items():
+        require(judged(name, witness, divergence), f"the {name} divergence was refused")
+    for what, name, witness, divergence in (
+            ("the rights divergence", "scope", "masked", (4, "refusal", "Unauthorized", "None")),
+            ("the scope divergence", "rights", "masked", (6, "refusal", "Hidden", "None")),
+            ("another row", "scope", "masked", (5, "refusal", "Hidden", "None")),
+            ("another expected value", "scope", "masked", (6, "refusal", "Unauthorized", "None")),
+            ("another actual value", "scope", "masked", (6, "refusal", "Hidden", "Inactive")),
+            ("another witness", "scope", "inactive", (6, "refusal", "Hidden", "None")),
+            ("another field", "scope", "masked", (6, "unchanged", "Hidden", "None")),
+            ("no divergence", "scope", "masked", None)):
+        require(not judged(name, witness, divergence), f"{what} rejected the {name} mutant")
+
+
+def check_controls():
+    root = RUN / "controls"
+    root.mkdir()
+    (root / "evidence").mkdir()
+    check_evidence(root / "evidence")
+    check_launches(root)
+    check_replay_judgment(root)
+    check_mutant_judgment()
 
 
 # -- processes --------------------------------------------------------------
@@ -310,8 +554,10 @@ class Job:
         return dict(self.base, NOKO_CATALOG_CONFIG=str(config), NOKO_CATALOG_STORE=str(store))
 
     def call(self, *args, env=None):
-        return subprocess.run([self.binary, "workflow", *args], cwd=self.path / "cwd", env=env or self.env,
-                              pass_fds=self.fds, capture_output=True, timeout=60)
+        done = CHECKOUT("call", [self.binary, "workflow", *args], expect=ANY, split=True, quiet=True,
+                        cwd=self.path / "cwd", env=env or self.env, pass_fds=self.fds)
+        require(done.ok, f"{args}: {done.status}, log {done.log}")
+        return done
 
     def ok(self, *args, env=None, stderr=b""):
         done = self.call(*args, env=env)
@@ -672,6 +918,7 @@ def processes():
 
 def main():
     os.chdir(ROOT)
+    check_controls()
     boundaries()
     lean()
     unit()

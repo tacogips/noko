@@ -21,8 +21,12 @@ import tempfile
 from contextlib import ExitStack
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "odin" / "catalog"))
-from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import workflow_fixture  # noqa: E402
+# fd_env and the constants stay part of this module's surface for the gates that load it.
+from workflow_fixture import DEPS, MEMORY, fd_env  # noqa: E402
+from workflow_process import (  # noqa: E402
+    PROCESS_LIMIT, Checkout, ScriptedTests, test_build, test_launches, test_run)
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -30,10 +34,8 @@ if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:definition-edits")
 RUN = Path(tempfile.mkdtemp(prefix="definition-edits.", dir=os.environ["RAVEN_RUN_DIR"]))
 SCRATCH = Path(os.environ["TMPDIR"])
-DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
-MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 SENTINEL = "SENTINEL-PROMPT-7f3a"
-COUNTER = [0]
+CHECKOUT = Checkout(RUN, ROOT)
 
 
 def require(cond, what):
@@ -41,19 +43,10 @@ def require(cond, what):
         raise SystemExit(f"FAIL {what} (logs in {RUN})")
 
 
-def run(label, cmd, expect=(0,)):
-    COUNTER[0] += 1
-    log = RUN / f"{COUNTER[0]:02d}-{label}.log"
-    cmd = [str(c) for c in cmd]
-    p = subprocess.run(cmd, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                       timeout=1800)
-    log.write_bytes(b"$ " + " ".join(cmd).encode() + b"\n" + p.stdout + f"\n[exit {p.returncode}]\n".encode())
-    out = p.stdout.decode("utf-8", "replace")
-    print(f"{label}: exit {p.returncode} log {log}", flush=True)
-    if p.returncode not in expect:
-        print(out[-8000:])
-        require(False, label)
-    return out
+def run(label, cmd, expect=(0,), checkout=None):
+    done = (checkout or CHECKOUT)(label, cmd, expect=expect)
+    require(done.ok, label)
+    return done.text
 
 
 # -- static gates -----------------------------------------------------------
@@ -96,31 +89,51 @@ def lean(source="odin/definitionedit/proofs/DefinitionEdit.lean", namespace="Def
     require(all(f"{namespace}.{t}" in out for t in theorems), "a theorem has no axiom report")
 
 
-def unit():
-    suites = (("odin/definitionedit", "", 4),
-              ("odin/flowplan", ",".join("flowplan." + n for n in (
-                  "text_replacement_changes_only_the_selected_token",
-                  "text_replacement_refuses_every_other_target",
-                  "text_replacement_enforces_the_decoded_limit",
-                  "text_replacement_escapes_controls_and_matches_decoded_ids",
-                  "text_replacement_enforces_the_escaped_document_limit",
-                  "text_replacement_refuses_inherited_and_bound_text")), 6),
-              ("odin/catalog", ",".join("catalog." + n for n in (
-                  "definition_edit_moves_replays_and_replaces_the_redo_branch",
-                  "definition_preview_and_refusals_write_nothing",
-                  "definition_ordinary_publication_starts_a_fresh_branch",
-                  "definition_delete_and_restore_start_a_fresh_branch",
-                  "definition_histories_and_request_keys_stay_independent",
-                  "definition_damaged_history_fails_closed",
-                  "definition_allocation_failure_writes_nothing")), 7))
+# package, the tests selected at run time (none selects all), the exact count
+SUITES = (("odin/definitionedit", (), 4),
+          ("odin/flowplan", tuple("flowplan." + n for n in (
+              "text_replacement_changes_only_the_selected_token",
+              "text_replacement_refuses_every_other_target",
+              "text_replacement_enforces_the_decoded_limit",
+              "text_replacement_escapes_controls_and_matches_decoded_ids",
+              "text_replacement_enforces_the_escaped_document_limit",
+              "text_replacement_refuses_inherited_and_bound_text")), 6),
+          ("odin/catalog", tuple("catalog." + n for n in (
+              "definition_edit_moves_replays_and_replaces_the_redo_branch",
+              "definition_preview_and_refusals_write_nothing",
+              "definition_ordinary_publication_starts_a_fresh_branch",
+              "definition_delete_and_restore_start_a_fresh_branch",
+              "definition_histories_and_request_keys_stay_independent",
+              "definition_damaged_history_fails_closed",
+              "definition_allocation_failure_writes_nothing")), 7))
+
+
+def unit(run=run, root=RUN):
     for mode in check_modes.select(("none", "speed")):
-        for package, names, count in suites:
+        for package, names, count in SUITES:
             label = f"unit-{Path(package).name}-{mode}"
-            cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *MEMORY, f"-out:{RUN}/{label}"]
-            if names:
-                cmd.append(f"-define:ODIN_TEST_NAMES={names}")
-            out = run(label, cmd)
-            require(re.search(rf"Finished {count} tests", out), f"{label} did not run exactly {count} tests")
+            test_build(run, f"build-{label}", package, root / label, ["-vet", f"-o:{mode}", *MEMORY])
+            _, finished = test_run(run, label, root / label, names, count)
+            require(finished, f"{label} did not run exactly {count} tests")
+
+
+def check_launches():
+    """Each suite is built once for a mode and selects its tests at run time. A
+    failed build or an empty selection never passes. Nothing is compiled."""
+    modes = check_modes.select(("none", "speed"))
+    counts = {f"unit-definitionedit-{mode}": 4 for mode in modes}
+    good = ScriptedTests(require, counts)
+    unit(good, RUN / "controls")
+    expected = {(package, f"-o:{mode}"): [names] for mode in modes for package, names, _ in SUITES}
+    require(test_launches(good.test_commands()) == expected, f"test launches {good.test_commands()}")
+    require([count for _, _, count in SUITES] == [4, 6, 7] and
+            all(not names or len(names) == count for _, names, count in SUITES), "the suite counts changed")
+    for fault in (f"build-unit-flowplan-{modes[0]}", "selection"):
+        try:
+            unit(ScriptedTests(require, counts, fault=fault), RUN / "controls")
+        except SystemExit:
+            continue
+        require(False, f"a unit run with a {fault} fault was accepted")
 
 
 def model():
@@ -166,23 +179,11 @@ def request_id(n):
     return f"{n:032x}"
 
 
-class Fixture:
-    def __init__(self, binary, consumer, stack):
-        self.binary, self.consumer = binary, consumer
-        self.job = Path(tempfile.mkdtemp(prefix="job.", dir=SCRATCH)).resolve()
-        for name in ("config", "store", "project", "cwd", "home"):
-            (self.job / name).mkdir(mode=0o700)
-        self.fds = stack.enter_context(fixture_fds(self.job))
-        self.env = {"PATH": "/usr/bin:/bin", "HOME": str(self.job / "home"), "TMPDIR": str(SCRATCH)}
-        fd_env(self.env, self.fds)
+class Fixture(workflow_fixture.Fixture):
+    """The shared job with this gate's scratch directory, logs and catalog consumer."""
 
-    def call(self, *args, expect=0, binary=None):
-        p = subprocess.run([binary or self.binary, "workflow", *args], cwd=self.job / "cwd", env=self.env,
-                           pass_fds=self.fds, capture_output=True, timeout=60)
-        require(p.returncode == expect, f"{args[:3]} exit {p.returncode} want {expect}: {p.stderr[:600]!r}")
-        if expect:
-            require(SENTINEL.encode() not in p.stdout + p.stderr, f"{args[:3]} echoed prompt text")
-        return p.stdout
+    def __init__(self, binary, consumer, stack, checkout=None, scratch=None):
+        super().__init__(binary, consumer, stack, scratch or SCRATCH, checkout or CHECKOUT, require, SENTINEL)
 
     def edit(self, verb, name, version, revision, n, *extra, expect=0):
         return self.call("definition", verb, name, "--expected-version", str(version), "--expected-revision",
@@ -190,10 +191,10 @@ class Fixture:
                          expect=expect)
 
     def consume(self, *args):
-        p = subprocess.run([self.consumer, args[0], self.job / "config", self.job / "store", *args[1:]],
-                           env=self.env, capture_output=True, timeout=60)
-        require(p.returncode == 0, f"consumer {args[0]} exit {p.returncode}: {p.stderr[:600]!r}")
-        return p.stdout
+        done = self.launch("consume", [self.consumer, args[0], self.job / "config", self.job / "store", *args[1:]],
+                           cwd=ROOT, pass_fds=())
+        require(done.returncode == 0, f"consumer {args[0]} exit {done.returncode}: {done.stderr[:600]!r}")
+        return done.stdout
 
     def current(self, name):
         head, _, body = self.consume("current", name).partition(b"\n")
@@ -413,7 +414,7 @@ def scenario(binary, consumer, stack):
                                  stderr=subprocess.PIPE) for v in argv]
     codes = []
     for child in children:
-        child.communicate(timeout=60)
+        child.communicate(timeout=PROCESS_LIMIT)
         codes.append(child.returncode)
     require(sorted(codes) == [0, 1], f"concurrent writers {codes}")
     require(f.current("demo")[1] == 11, "concurrent writers moved twice")
@@ -469,12 +470,12 @@ def interrupted(probe, binary, consumer, stack):
             require(select.select([sr], [], [], 15)[0], f"{point} was not reached")
             require(os.read(sr, 2) == b"D\n", point)
             child.kill()
-            child.communicate(timeout=30)
+            child.communicate(timeout=PROCESS_LIMIT)
             require(child.returncode == -signal.SIGKILL, point)
         finally:
             if child.poll() is None:
                 child.kill()
-                child.communicate(timeout=15)
+                child.communicate(timeout=PROCESS_LIMIT)
         committed = point == "apply-after-commit-v1"
         require((f.state() != before) == committed, f"{point} durable state")
         f.edit("update-prompt", "demo", 1, 1, 1, "--node", "n", "--text", "b")
@@ -503,6 +504,10 @@ def processes():
 
 def main():
     os.chdir(ROOT)
+    (RUN / "controls").mkdir()
+    check_launches()
+    workflow_fixture.check_calls(lambda stack, checkout: Fixture("noko", None, stack, checkout), run,
+                                 RUN / "controls" / "calls", require)
     boundaries()
     lean()
     unit()

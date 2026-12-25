@@ -355,7 +355,7 @@ This phase allows `odin check` and the slice's `typecheck.py` only. Write all te
 7. Write `drafts_test.odin`, extend the two listed tests, and write the suite.
 8. Write `drafts.qnt` and `tests/workflow_draft/replay/main.odin`.
 9. Write `tests/workflow_draft/journey.py`. Copy the small `Fixture`, `Server` and `Agent` helpers it needs; the originals carry assumptions of their own gates.
-10. Write `tests/workflow_draft/check.py` after `tests/device_approve/check.py`: boundaries of section 5, counted suite with fatal bad memory, the listed `webhost` and `webcli` tests by name, Quint check, witnesses, invariant and control, replay, the six mutants through `scratch_tree`, then the journey. Take modes from `check_modes`. A replay mutant must print `MISMATCH`. A test mutant must report the named test as failed.
+10. Write `tests/workflow_draft/check.py` after `tests/device_approve/check.py`: boundaries of section 5, counted suite with fatal bad memory, the listed `webhost` and `webcli` tests selected with `-tests:` from one build per package and mode, at most two workers, Quint check, witnesses, invariant and control, replay, the four replay mutants and the refused-slot control on private copies of the replay sources, the two host mutants through `scratch_tree`, then the journey. Take modes from `check_modes`. A replay mutant must exit 1 with the named row and field as its first `MISMATCH` line. A test mutant must report the named test as failed.
 11. Edit `mise.toml` as shown, nothing else in it.
 12. In `docs/migration/noko-web-editor.md`, add one line that links here for the draft routes.
 13. Run `odin check` on each changed package, `typecheck.py` and the safety checker with `--base 49c1912e9c671ef0d25b728a0cfb3e3082dd3fc9`.

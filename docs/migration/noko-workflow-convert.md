@@ -721,11 +721,11 @@ Write everything else and list it as NOT RUN in the notes file `implementation.m
     ```
 
 14. Unit tests of section 13. Every file starts with `#+test`.
-15. `tests/workflow_convert/check.py`: load `tests/definition_edits/check.py` as `tests/operator_gaps/check.py` does and reuse `RUN`, `run`, `require`,
-    `Fixture`, `DEPS` and `MEMORY`. Modes from `check_modes.select(("none", "speed"))`, mutants with `check_modes.plain()`.
+15. `tests/workflow_convert/check.py`: its own run directory. Take `Fixture`, `DEPS` and `MEMORY` from `tests/workflow_fixture.py` and the
+    launcher from `tests/workflow_process.py`; do not load another gate. Modes from `check_modes.select(("none", "speed"))`, mutants with `check_modes.plain()`.
     The expected count of `Finished N tests` is the number of `@(test)` lines in the package, and at least 24.
     For a private copy take `odin/workflowconvert`, `odin/workflowcli`, `odin/flowplan`, `odin/datastep` and `odin/agentaccess`.
-    Require a successful build, exit 1, one finished test and its name in the output.
+    Require a successful build, exit 1, one finished test, its name in the output and the failed assertion of the mutated rule.
 16. `mise.toml`: section 14.
 17. Run the package checks (`odin check PACKAGE -vet`, with `-no-entry-point` for a library), the whole type check, and `odin-safety/check.py --base a7b0d28bbd318f084929d665c3460d527815c80e`.
     Repair each finding on a changed line or explain it with `// safety:`.

@@ -111,14 +111,16 @@ replay :: proc(path: string) {
 			case "begin":
 				got, room := we.draft_room(&store)
 				result = status_text(room)
+				// Every returned slot is compared, a refusal included: the trace records -1.
+				if got != slot {mismatch(path, row, "slot")}
 				if room == .Ok {
+					if got < 0 || got >= SLOTS {mismatch(path, row, "slot")}
 					drafts += 1
 					id: we.Token
 					name := fmt.tprintf("%032d", drafts)
 					copy(id[:], name)
 					we.draft_begin(&store, got, id, "report")
 				}
-				if got != slot && (room == .Ok || slot != -1) {mismatch(path, row, "slot")}
 			case "answer", "fail":
 				if slot < 0 || slot >= SLOTS {bad(path, "inSlot")}
 				checked := we.Checked{state = .Failed, reason = "agent_failed"}

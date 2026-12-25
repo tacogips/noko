@@ -88,7 +88,7 @@ each_refusal_has_its_name :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, len(results), 1) {
 			continue
 		}
-		testing.expect(t, has(results[0].refusals, c.code, c.where_, c.field), code_name(c.code))
+		testing.expectf(t, has(results[0].refusals, c.code, c.where_, c.field), "%s %s", code_name(c.code), c.field)
 		testing.expect_value(t, len(results[0].bytes), 0)
 	}
 }

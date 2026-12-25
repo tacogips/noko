@@ -15,13 +15,13 @@ import re
 import subprocess
 import sys
 import tempfile
-import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
-sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+from workflow_process import PROCESS_LIMIT, ScriptedChild, judge, run_logged  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -35,49 +35,6 @@ PKG = ROOT / "odin" / "workflowcopy"
 TEST_FLAGS = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 FAILURES = []
 COUNTER = [0]
-# The bound on one command of this gate, and on reaping it after a kill.
-PROCESS_LIMIT = 1800
-
-
-def judge(code, expect, timeout, timed_out, interrupt):
-    """(passed, status) of one command. No terminal status, a timeout or an interrupted
-    wait never passes."""
-    status = "incomplete: no terminal status" if code is None else f"exit {code}"
-    if timed_out:
-        status += f", timeout after {timeout} s"
-    if interrupt is not None:
-        status += f", interrupted by {type(interrupt).__name__}"
-    ok = code is not None and not timed_out and interrupt is None and code in expect
-    return ok, status
-
-
-def reap(label, child, log, timeout):
-    """The one owner of `child`. Returns only after a wait delivered its terminal status,
-    so the caller cannot touch the shared log or start a command while the child runs.
-    A wait that times out or raises kills the child once, then waits on in bounded
-    steps. Gives (status, timed out, first exception a wait or the cleanup raised)."""
-    code, timed_out, interrupt, killed, first = None, False, None, False, True
-    while code is None:
-        expired = False
-        try:
-            code = child.wait(timeout=timeout if first else PROCESS_LIMIT)
-        except subprocess.TimeoutExpired:
-            expired = True
-        except BaseException as error:
-            interrupt = interrupt or error
-        try:
-            if expired and first:
-                timed_out = True
-            elif expired:
-                status = judge(None, (), timeout, timed_out, interrupt)[1]
-                print(f"INCOMPLETE {label}: {status}; still waiting after the kill, log: {log}", flush=True)
-            if code is None and not killed:
-                child.kill()
-                killed = True
-        except BaseException as error:
-            interrupt = interrupt or error
-        first = False
-    return code, timed_out, interrupt
 
 
 def run(label, cmd, expect=(0,), timeout=PROCESS_LIMIT, popen=subprocess.Popen, failures=FAILURES):
@@ -87,27 +44,13 @@ def run(label, cmd, expect=(0,), timeout=PROCESS_LIMIT, popen=subprocess.Popen, 
     The returned text is what the command wrote."""
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
-    cmd = [str(c) for c in cmd]
-    started = time.monotonic()
-    with log.open("x+b") as output:
-        output.write(b"$ " + " ".join(cmd).encode() + b"\n")
-        output.flush()
-        begin = output.tell()
-        child = popen(cmd, cwd=ROOT, env=ENV, stdout=output, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
-        code, timed_out, interrupt = reap(label, child, log, timeout)
-        output.seek(begin)
-        out = output.read()
-        ok, status = judge(code, expect, timeout, timed_out, interrupt)
-        output.seek(0, os.SEEK_END)
-        output.write(f"\n[{status}]\n".encode())
-    print(f"{'ok  ' if ok else 'FAIL'} {label}: {status} in {time.monotonic() - started:.1f}s log: {log}", flush=True)
-    text = out.decode("utf-8", "replace")
-    if not ok:
-        print(text[-6000:], flush=True)
-        failures.append(f"{label}: {status}, log {log}")
-    if interrupt is not None:
-        raise interrupt
-    return ok, text
+    done = run_logged(label, cmd, log, expect, timeout, popen, cwd=ROOT, env=ENV)
+    if not done.ok:
+        print(done.text[-6000:], flush=True)
+        failures.append(f"{label}: {done.status}, log {log}")
+    if done.interrupt is not None:
+        raise done.interrupt
+    return done.ok, done.text
 
 
 def diverged(text, trace, step, action, kind, line):
@@ -160,39 +103,6 @@ def check_witnesses():
             require(not diverged(text, trace, step, action, kind, line), f"witness {trace}: {what} was accepted")
 
 
-class ScriptedChild:
-    """A `run` child for check_evidence. It writes `said`, then answers each wait with
-    the next of `waits`: None times out and an exception is raised. Before a terminal
-    status it notes the log and the gate output so far, then writes `late`."""
-
-    def __init__(self, said, waits, late):
-        self.said, self.waits, self.late = said, list(waits), late
-        self.kills, self.limits = 0, []
-        self.log_before, self.printed_before = None, ""
-
-    def __call__(self, cmd, stdout, **options):
-        self.output = stdout
-        stdout.write(self.said)
-        stdout.flush()
-        return self
-
-    def wait(self, timeout):
-        self.limits.append(timeout)
-        status = self.waits.pop(0)
-        if status is None:
-            raise subprocess.TimeoutExpired("scripted", timeout)
-        if isinstance(status, BaseException):
-            raise status
-        self.log_before = Path(self.output.name).read_bytes()
-        self.printed_before = sys.stdout.getvalue()
-        self.output.write(self.late)
-        self.output.flush()
-        return status
-
-    def kill(self):
-        self.kills += 1
-
-
 def check_evidence():
     """Before any build: a command is reaped before its log is finished, keeps all it
     wrote and its real status, and is rejected after a timeout or an interrupted wait."""
@@ -229,10 +139,43 @@ def check_evidence():
         require(log == f"$ scripted {name}\n{said}\n[{status}]\n", f"evidence {name}: log {log!r}")
         require(failures == ([] if passes else [f"evidence-{name}: {status}, log {path}"]),
                 f"evidence {name}: failures {failures}")
+    check_failed_inspection()
     require(judge(None, (1,), 1800, True, None) == (False, "incomplete: no terminal status, timeout after 1800 s"),
             "a timed out command without a status was judged otherwise")
     require(judge(None, (None,), 1800, False, None) == (False, "incomplete: no terminal status"),
             "a command without a status was judged otherwise")
+
+
+def check_failed_inspection():
+    """A scripted child whose inspection raises still reports the status it consumed,
+    so the reaper gets it on the next wait and cannot retry an empty script forever."""
+    failure = OSError("the log could not be read")
+
+    def broken(output):
+        raise failure
+
+    # Two direct waits first: without the kept status the second one fails at once.
+    direct = ScriptedChild(b"", (1,), b"", broken)(["scripted"], stdout=io.BytesIO())
+    raised = None
+    try:
+        direct.wait(1)
+    except OSError as error:
+        raised = error
+    require(raised is failure and direct.wait(1) == 1 and direct.inspections == 1,
+            f"evidence inspect: the consumed status was lost, {direct.inspections} inspections")
+    said = b"scripted\n"
+    child, failures, raised = ScriptedChild(said, (1,), b"late\n", broken), [], None
+    try:
+        run("evidence-inspect", ["scripted", "inspect"], expect=(1,), popen=child, failures=failures)
+    except OSError as error:
+        raised = error
+    path = RUN / f"{COUNTER[0]:02d}-evidence-inspect.log"
+    status = "exit 1, interrupted by OSError"
+    require(raised is failure, f"evidence inspect: raised {raised!r}")
+    require(len(child.limits) == 2 and child.inspections == 1 and child.kills == 1,
+            f"evidence inspect: waits {child.limits}, {child.inspections} inspections, {child.kills} kills")
+    require(path.read_text() == f"$ scripted inspect\nscripted\n\n[{status}]\n", f"evidence inspect: log {path}")
+    require(failures == [f"evidence-inspect: {status}, log {path}"], f"evidence inspect: failures {failures}")
 
 
 def require(cond, what):

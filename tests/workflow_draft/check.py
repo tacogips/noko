@@ -2,36 +2,43 @@
 """Gate for workflow drafts from a description, run by `verify:workflow-draft`
 (docs/migration/noko-workflow-draft.md).
 
-Stages: package boundaries, the counted public suite and the listed webhost and
-webcli tests with fatal bad memory, the Quint model with its witnesses,
-invariant and control, production replay of the witnesses, six source mutation
-controls, and the real noko serve with a fixture agent over loopback.
-Independent stages run with at most three workers. Every child is a foreground
-command with a complete log. TMPDIR must be private to the run.
+Stages: the gate's own judgments, package boundaries, the counted public suite
+and the listed webhost and webcli tests with fatal bad memory, the Quint model
+with its witnesses, invariant and control, production replay of the witnesses,
+source mutation controls, and the real noko serve with a fixture agent over
+loopback. Independent stages run with at most two workers. Every child is a
+foreground command with a complete log. Each test binary is built once and its
+tests are selected at run time. TMPDIR must be private to the run.
 """
 from concurrent.futures import ThreadPoolExecutor
-import itertools
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests/launch_profiles"))
 import check_modes  # noqa: E402
 from sources import scratch_tree  # noqa: E402
+from workflow_process import (  # noqa: E402
+    Checkout, NONZERO, Recorder, ScriptedChild, test_build, test_launches, test_run)
 
 TESTS = "tests/workflow_draft"
 SUITE = f"{TESTS}/suite"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/webeditor/drafts.qnt"
 SEED = "12345"
-TIMEOUT = 1800
-WORKERS = 3
+WORKERS = 2
+# The limit that WORKERS must keep, stated apart from the setting it bounds.
+WORKER_CEILING = 2
 SUITE_COUNT = 10
+MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 RUNS = ["ready", "repair", "stale", "late", "failed", "full", "rejectedSave", "savedReuse"]
 MODEL_CONTROL = ('val accepted = s.state == "running"', 'val accepted = s.state != "none"')
 # package -> the tests of this slice that the older gates also list by name
@@ -39,17 +46,20 @@ LISTED = {
     "odin/webhost": ["editor_publication_failures_keep_source_and_recover"],
     "odin/webcli": ["editor_options_need_an_explicit_root_and_profile"],
 }
-# name -> (file, production text, mutated text, witness that must diverge)
+# name -> (file, production text, mutated text, witness, row and field of its first divergence)
 REPLAY_MUTANTS = {
     "late_answer": ("odin/webeditor/drafts.odin", "if d.state != .Running {return false}",
-                    "if d.state == .None {return false}", "late"),
+                    "if d.state == .None {return false}", "late", 4, "out"),
     "stale_revision": ("odin/webeditor/drafts.odin", "if string(d.revision[:]) != expected {return .Conflict}",
-                       "if len(expected) == 0 {return .Conflict}", "stale"),
+                       "if len(expected) == 0 {return .Conflict}", "stale", 4, "out"),
     "extra_turn": ("odin/webeditor/drafts.odin", "!fits(live, 1, u64(s.turns))",
-                   "!fits(live, 1, u64(s.turns) + 1)", "late"),
+                   "!fits(live, 1, u64(s.turns) + 1)", "late", 3, "slot"),
     "rejected_saved": ("odin/webeditor/drafts.odin", "if d.state != .Ready {return .Unsupported}",
-                       "if d.state == .None {return .Unsupported}", "rejectedSave"),
+                       "if d.state == .None {return .Unsupported}", "rejectedSave", 3, "out"),
 }
+# A refusal that names a slot. One binary must fail both witnesses on it.
+REFUSED_SLOT = ("odin/webeditor/drafts.odin", "return -1, .Unavailable}", "return 0, .Unavailable}")
+REFUSED_ROWS = (("late", 3), ("full", 5))
 # name -> (file, production text, mutated text); the listed webhost test must fail
 TEST_MUTANTS = {
     "source_replaced": ("odin/webhost/drafts_darwin.odin", '&name, source, ""), DRAFT_RENAME_EXCL) == 0',
@@ -71,133 +81,373 @@ class Failed(Exception):
     pass
 
 
+class Gate:
+    def __init__(self, work, logs, popen=subprocess.Popen):
+        self.work, self.logs = Path(work), Path(logs)
+        self.checkout = Checkout(self.logs, ROOT, popen)
+
+    def run(self, label, command, expect=(0,), popen=None):
+        done = self.checkout(label, command, expect=expect, popen=popen)
+        if not done.ok:
+            raise Failed(f"{label}: {done.status}, log {done.log}")
+        return done.text
+
+    def folder(self, name):
+        path = self.work / name
+        path.mkdir(mode=0o700)
+        return path
+
+    def build_tests(self, label, source, flags):
+        binary = self.work / f"tests-{label}"
+        test_build(self.run, f"build-{label}", source, binary, ["-vet", *flags, *MEMORY])
+        return binary
+
+    def selected(self, label, binary, names, count, expect=(0,)):
+        text, finished = test_run(self.run, label, binary, names, count, expect)
+        if not finished:
+            raise Failed(f"{label} did not finish {count} tests")
+        return text
+
+
+def qualified(path, names):
+    package = path.rsplit("/", 1)[1]
+    return [f"{package}.{name}" for name in names]
+
+
+def boundaries(gate):
+    for entry, require, forbid in BOUNDARIES:
+        command = ["python", "-B", DEPS, entry]
+        for path in require:
+            command += ["--require", path]
+        for path in forbid:
+            command += ["--forbid", path]
+        gate.run("deps-" + entry.replace("/", "-"), command)
+
+
+def suite(gate, mode):
+    declared = re.findall(r"^@\(test\)\n(\w+) ::", (ROOT / SUITE / "suite_test.odin").read_text(), re.M)
+    if len(declared) != SUITE_COUNT:
+        raise Failed(f"the suite declares {len(declared)} tests, expected {SUITE_COUNT}")
+    binary = gate.build_tests(f"suite-{mode}", SUITE, [f"-o:{mode}"])
+    gate.selected(f"suite-{mode}", binary, (), SUITE_COUNT)
+
+
+def listed(gate, path, mode):
+    package = path.rsplit("/", 1)[1]
+    names = qualified(path, LISTED[path])
+    binary = gate.build_tests(f"{package}-{mode}", path, [f"-o:{mode}"])
+    gate.selected(f"{package}-{mode}", binary, names, len(names))
+
+
+def host_tree(work, name):
+    rel, old, new = TEST_MUTANTS[name]
+    return scratch_tree(work / f"tree-{name}", [(rel, old, new)], extra=(TESTS,))
+
+
+def test_mutant(gate, name, tree_of=host_tree):
+    test = LISTED["odin/webhost"][0]
+    tree = tree_of(gate.work, name)
+    # A build failure is fatal here, never a rejection of the mutant.
+    binary = gate.build_tests(name, tree / "odin/webhost", check_modes.plain())
+    text = gate.selected(f"mutant-{name}", binary, qualified("odin/webhost", [test]), 1, expect=(1,))
+    if test not in text or "failed." not in text:
+        raise Failed(f"mutant {name} did not fail in {test}")
+
+
+def replay_sources():
+    """All that the replay compiles: the draft package and its driver."""
+    package = [p for p in sorted((ROOT / "odin/webeditor").glob("*.odin")) if not p.name.endswith("_test.odin")]
+    return [*package, ROOT / TESTS / "replay/main.odin"]
+
+
+def replay_tree(dest, edit):
+    """A private copy of the replay sources with one counted edit."""
+    dest = Path(dest)
+    dest.mkdir(parents=True)
+    for source in replay_sources():
+        target = dest / source.relative_to(ROOT)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, target)
+    rel, old, new = edit
+    target = dest / rel
+    text = target.read_text()
+    if text.count(old) != 1:
+        raise Failed(f"replay edit target must occur once in {rel}: {old!r}")
+    target.write_text(text.replace(old, new))
+    return dest
+
+
+def mismatch_line(trace, row, field):
+    return f"MISMATCH {trace} row {row} field {field}"
+
+
+def diverges(text, trace, row, field):
+    """The first mismatch line is exactly the named one."""
+    first = next((line for line in text.splitlines() if line.startswith("MISMATCH")), None)
+    return first == mismatch_line(trace, row, field)
+
+
+def build_replay(gate, name, edit):
+    tree = replay_tree(gate.work / f"tree-{name}", edit)
+    binary = gate.work / f"replay-{name}"
+    gate.run(f"mutant-build-{name}", ["odin", "build", tree / TESTS / "replay", *check_modes.plain(), f"-out:{binary}"])
+    return binary
+
+
+def replay_mutant(gate, label, binary, trace, row, field):
+    text = gate.run(label, [binary, trace], expect=(1,))
+    if not diverges(text, trace, row, field):
+        raise Failed(f"{label} did not first diverge at row {row} field {field}")
+
+
+def model(gate):
+    traces = gate.folder("traces")
+    gate.run("quint-check", [".raven/raven", "quint", "check", MODEL])
+    gate.run("quint-runs", ["quint", "test", MODEL, "--main=workflow_drafts", "--match=_run$", "--backend", "rust",
+                            f"--seed={SEED}", "--out-itf", f"{traces}/{{test}}.itf.json"])
+    explore = ["--main=workflow_drafts", "--invariant=safe", "--max-samples=20000", "--max-steps=30",
+               f"--seed={SEED}", "--backend", "rust", "--verbosity=1"]
+    gate.run("quint-invariant", ["quint", "run", MODEL, *explore])
+    text = (ROOT / MODEL).read_text()
+    old, new = MODEL_CONTROL
+    if text.count(old) != 1:
+        raise Failed("the model control no longer names one decision")
+    control = gate.folder("model-control") / "drafts.qnt"
+    control.write_text(text.replace(old, new))
+    if "violation" not in gate.run("quint-control", ["quint", "run", control, *explore], expect=NONZERO).lower():
+        raise Failed("the model control failed without a violation")
+    witnesses = [traces / f"{name}_run.itf.json" for name in RUNS]
+    if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
+        raise Failed("witness traces differ from the required set")
+    replay = gate.work / "replay"
+    gate.run("replay-build", ["odin", "build", f"{TESTS}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
+    if f"replayed {len(RUNS)} traces" not in gate.run("replay", [replay, *witnesses]):
+        raise Failed("replay did not cover every witness")
+    for name, (rel, old, new, witness, row, field) in REPLAY_MUTANTS.items():
+        binary = build_replay(gate, name, (rel, old, new))
+        replay_mutant(gate, f"mutant-{name}", binary, traces / f"{witness}_run.itf.json", row, field)
+    binary = build_replay(gate, "refused_slot", REFUSED_SLOT)
+    for witness, row in REFUSED_ROWS:
+        replay_mutant(gate, f"mutant-refused-slot-{witness}", binary, traces / f"{witness}_run.itf.json", row, "slot")
+
+
+def journey(gate, modes):
+    binaries = []
+    for mode in modes:
+        binary = gate.work / f"noko-{mode}"
+        gate.run(f"noko-build-{mode}", [
+            "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,webcli,webhost,localweb,webeditor",
+            f"-o:{mode}", f"-out:{binary}"])
+        binaries.append(binary)
+    gate.run("journey", ["python", "-B", f"{TESTS}/journey.py", gate.folder("journey"), *binaries])
+
+
+def test_jobs(gate, modes, tree_of=host_tree):
+    return [*[lambda mode=mode: suite(gate, mode) for mode in modes],
+            *[lambda path=path, mode=mode: listed(gate, path, mode) for path in LISTED for mode in modes],
+            *[lambda name=name: test_mutant(gate, name, tree_of) for name in TEST_MUTANTS]]
+
+
+def pooled(jobs):
+    """Runs every job, at most WORKERS at a time, joins them all and gives the failures."""
+    failures = []
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for future in [pool.submit(job) for job in jobs]:
+            try:
+                future.result()
+            except (Failed, SystemExit, OSError) as error:
+                failures.append(str(error))
+    return failures
+
+
+# -- the gate's own judgments, before anything is compiled --------------------
+
+def expect_failed(action, what):
+    try:
+        action()
+    except Failed:
+        return
+    raise Failed(f"control: {what} was accepted")
+
+
+def check(condition, what):
+    if not condition:
+        raise Failed(f"control: {what}")
+
+
+def bounded(configured):
+    return 0 < configured <= WORKER_CEILING
+
+
+def joined_within(recorder, configured):
+    """A pool of `configured` workers kept the ceiling and joined every child."""
+    return (bounded(configured) and 0 < recorder.peak <= configured and recorder.active == 0
+            and recorder.joined == len(recorder.commands))
+
+
+def check_ceiling():
+    """The worker judgment on given counts, before any pool is started."""
+    check(bounded(WORKERS), f"{WORKERS} workers are configured, at most {WORKER_CEILING} may run")
+    for configured, peak, accepted in ((2, 2, True), (3, 2, False), (2, 3, False), (3, 3, False)):
+        counts = SimpleNamespace(peak=peak, active=0, joined=peak, commands=[None] * peak)
+        check(joined_within(counts, configured) == accepted, f"{configured} workers with a peak of {peak}")
+
+
+def footer_count(path):
+    return len(re.findall(rb"(?m)^\[(?:exit -?\d+|incomplete)[^\n]*\]$", path.read_bytes()))
+
+
+def check_evidence(gate):
+    """A command keeps its late bytes and one terminal footer, and a timed out or
+    interrupted one is never a pass or a rejection."""
+    for name, waits, expect, raises, status in (
+            ("late", (None, -9), (0,), Failed, "exit -9, timeout after 1800 s"),
+            ("lost", (None, None, 1), (1,), Failed, "exit 1, timeout after 1800 s"),
+            ("interrupted", (KeyboardInterrupt(), 1), (1,), KeyboardInterrupt, "exit 1, interrupted by KeyboardInterrupt"),
+            ("clean", (0,), (0,), None, "exit 0"),
+            ("refused", (1,), (1,), None, "exit 1")):
+        child = ScriptedChild(b"early\n", waits, b"late\n")
+        raised = None
+        try:
+            gate.run(f"control-{name}", ["scripted", name], expect=expect, popen=child)
+        except (Failed, KeyboardInterrupt) as error:
+            raised = error
+        check(type(raised) is raises if raises else raised is None, f"evidence {name} raised {raised!r}")
+        log = next(gate.logs.glob(f"*-control-{name}.log"))
+        check(log.read_text() == f"$ scripted {name}\nearly\nlate\n\n[{status}]\n", f"evidence {name} log")
+        check(footer_count(log) == 1, f"evidence {name} footers")
+    children = {name: ScriptedChild(f"{name}\n".encode(), (0,), b"done\n") for name in ("first", "second")}
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for future in [pool.submit(gate.run, f"control-{name}", ["scripted", name], (0,), child)
+                       for name, child in children.items()]:
+            future.result()
+    for name in children:
+        log = next(gate.logs.glob(f"*-control-{name}.log"))
+        check(log.read_text() == f"$ scripted {name}\n{name}\ndone\n\n[exit 0]\n", f"concurrent log {name}")
+
+
+def check_divergences(gate):
+    trace = Path("/t/late_run.itf.json")
+    good = mismatch_line(trace, 3, "slot")
+    check(diverges(f"noise\n{good}\n", trace, 3, "slot"), "the exact divergence was refused")
+    for what, text in (("another path", mismatch_line("/t/full_run.itf.json", 3, "slot")),
+                       ("another row", mismatch_line(trace, 4, "slot")),
+                       ("another field", mismatch_line(trace, 3, "out")),
+                       ("a marker alone", "MISMATCH\n"),
+                       ("a later line", f"{mismatch_line(trace, 2, 'out')}\n{good}\n"),
+                       ("a longer line", good + "x\n")):
+        check(not diverges(text, trace, 3, "slot"), f"{what} counted as the divergence")
+    for name, waits in (("usage", (2,)), ("signal", (-9,)), ("timeout", (None, 1))):
+        child = ScriptedChild(good.encode() + b"\n", waits, b"")
+        expect_failed(lambda: gate.run(f"control-diverge-{name}", ["scripted", name], expect=(1,), popen=child),
+                      f"a divergence with a {name} exit")
+
+
+def scripted_tests(command, fault=None):
+    """What a correct build or test binary would answer, without compiling."""
+    command = [str(part) for part in command]
+    if command[0] == "odin":
+        return (1, b"Error: cannot build\n") if fault == "build" else (0, b"")
+    names = [part.removeprefix("-tests:").split(",") for part in command[1:] if part.startswith("-tests:")]
+    count = len(names[0]) if names else SUITE_COUNT
+    if fault == "selection" and names:
+        count = 0
+    plural = "" if count == 1 else "s"
+    if "/tests-source_replaced" in command[0] or "/tests-launch_before_check" in command[0]:
+        return 1, f"Finished {count} test{plural} in 1ms. The test failed.\n - {names[0][0]}\n".encode()
+    return 0, f"Finished {count} test{plural} in 1ms.\n".encode()
+
+
+def check_launches(work, logs):
+    """The test jobs build each binary once, select tests at run time, keep two
+    workers and join every child, also when one of them fails."""
+    modes = check_modes.select(("none", "speed"))
+    trees = lambda base, name: base / f"tree-{name}"
+    recorder = Recorder(scripted_tests, delay=0.05)
+    gate = Gate(work / "planned", logs / "planned", popen=recorder)
+    jobs = test_jobs(gate, modes, trees)
+    failures = pooled(jobs)
+    check(not failures, f"scripted test jobs failed: {failures}")
+    check(joined_within(recorder, WORKERS), f"peak {recorder.peak}, {recorder.active} open, {recorder.joined} of {len(recorder.commands)} joined")
+    expected = {}
+    for mode in modes:
+        expected[(SUITE, f"-o:{mode}")] = [()]
+        for path, names in LISTED.items():
+            expected[(path, f"-o:{mode}")] = [tuple(qualified(path, names))]
+    host = tuple(qualified("odin/webhost", LISTED["odin/webhost"]))
+    for name in TEST_MUTANTS:
+        expected[(str(gate.work / f"tree-{name}" / "odin/webhost"), "".join(check_modes.plain()))] = [host]
+    found = test_launches(recorder.commands)
+    check(found == expected, f"test launches {found}")
+    for fault in ("build", "selection"):
+        recorder = Recorder(lambda command: scripted_tests(command, fault), delay=0.01)
+        gate = Gate(work / fault, logs / fault, popen=recorder)
+        check(pooled(test_jobs(gate, modes, trees)), f"a {fault} fault was accepted")
+        check(joined_within(recorder, WORKERS), f"{fault}: peak {recorder.peak}, {recorder.active} open, "
+              f"{recorder.joined} of {len(recorder.commands)} joined")
+    # A name at build time, and a binary that is built and never run.
+    unrun = ["odin", "build", "x", "-build-mode:test", "-o:none", "-out:b"]
+    for extra in (["-define:ODIN_TEST_NAMES=a.b"], []):
+        try:
+            test_launches([[*unrun, *extra]])
+        except ValueError:
+            continue
+        check(False, f"launches accepted a build with {extra} and no run")
+
+
+def check_stage(work):
+    """A replay copy holds the compiled sources and nothing else, and editing it
+    changes neither the checkout nor a neighbouring copy."""
+    sources = replay_sources()
+    before = {path: path.read_bytes() for path in sources}
+    first = replay_tree(work / "stage-first", REFUSED_SLOT)
+    second = replay_tree(work / "stage-second", REPLAY_MUTANTS["extra_turn"][:3])
+    expected = {str(path.relative_to(ROOT)) for path in sources}
+    for tree, edit in ((first, REFUSED_SLOT), (second, REPLAY_MUTANTS["extra_turn"][:3])):
+        files = {str(p.relative_to(tree)) for p in tree.rglob("*") if p.is_file() or p.is_symlink()}
+        check(files == expected, f"{tree.name} holds {sorted(files ^ expected)}")
+        check(all(name.startswith("odin/webeditor/") or name == f"{TESTS}/replay/main.odin" for name in files),
+              f"{tree.name} holds an unrelated file")
+        check(not any(p.is_symlink() for p in tree.rglob("*")), f"{tree.name} holds a link")
+        rel, old, new = edit
+        total = sum((tree / name).stat().st_size for name in files)
+        check(total == sum(map(len, before.values())) + len(new) - len(old), f"{tree.name} holds {total} bytes")
+        for path, data in before.items():
+            name = str(path.relative_to(ROOT))
+            wanted = data.replace(old.encode(), new.encode()) if name == rel else data
+            check((tree / name).read_bytes() == wanted, f"{tree.name}/{name} differs")
+    check(all(path.read_bytes() == data for path, data in before.items()), "the checkout changed")
+    expect_failed(lambda: replay_tree(work / "stage-none", (REFUSED_SLOT[0], "no such text", "")), "a missing edit")
+
+
+def check_controls(work, logs):
+    check_ceiling()
+    for name in ("planned", "build", "selection"):
+        (work / name).mkdir(mode=0o700)
+        (logs / name).mkdir(mode=0o700)
+    gate = Gate(work, logs)
+    check_evidence(gate)
+    check_divergences(gate)
+    check_launches(work, logs)
+    check_stage(work)
+
+
 def main():
     os.chdir(ROOT)
     work = Path(tempfile.mkdtemp(prefix="workflow-draft.")).resolve(strict=True)
     (ROOT / ".raven").mkdir(exist_ok=True)
     logs = Path(tempfile.mkdtemp(prefix="workflow-draft-logs.", dir=ROOT / ".raven"))
     print("logs", logs, flush=True)
-    counter = itertools.count(1)
     modes = check_modes.select(("none", "speed"))
-
-    def run(label, command, fails=False):
-        log = logs / f"{next(counter):02d}-{label}.log"
-        with log.open("x") as output:
-            result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
-                                    stdin=subprocess.DEVNULL, timeout=TIMEOUT, cwd=ROOT)
-        text = log.read_text(errors="replace")
-        good = (result.returncode != 0) if fails else (result.returncode == 0)
-        print(f"{'ok  ' if good else 'FAIL'} {label}: exit {result.returncode} log {log}", flush=True)
-        if not good:
-            print(text[-6000:], flush=True)
-            raise Failed(label)
-        return text
-
-    def folder(name):
-        path = work / name
+    for path in (work / "controls", logs / "controls"):
         path.mkdir(mode=0o700)
-        return path
-
-    def boundaries():
-        for entry, require, forbid in BOUNDARIES:
-            command = ["python", "-B", DEPS, entry]
-            for path in require:
-                command += ["--require", path]
-            for path in forbid:
-                command += ["--forbid", path]
-            run("deps-" + entry.replace("/", "-"), command)
-
-    def build_tests(label, source, flags, names=()):
-        binary = work / f"tests-{label}"
-        command = ["odin", "build", source, "-build-mode:test", "-vet", *flags, "-define:ODIN_TEST_THREADS=1",
-                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{binary}"]
-        if names:
-            command.append("-define:ODIN_TEST_NAMES=" + ",".join(names))
-        run(f"build-{label}", command)
-        return binary
-
-    def finished(text, count, label):
-        if not re.search(rf"Finished {count} tests?\b", text):
-            raise Failed(f"{label} did not finish {count} tests")
-
-    def suite(mode):
-        declared = re.findall(r"^@\(test\)\n(\w+) ::", (ROOT / SUITE / "suite_test.odin").read_text(), re.M)
-        if len(declared) != SUITE_COUNT:
-            raise Failed(f"the suite declares {len(declared)} tests, expected {SUITE_COUNT}")
-        binary = build_tests(f"suite-{mode}", SUITE, [f"-o:{mode}"])
-        finished(run(f"suite-{mode}", [binary]), SUITE_COUNT, f"the {mode} suite")
-
-    def listed(path, mode):
-        package = path.rsplit("/", 1)[1]
-        names = [f"{package}.{name}" for name in LISTED[path]]
-        binary = build_tests(f"{package}-{mode}", path, [f"-o:{mode}"], names)
-        finished(run(f"{package}-{mode}", [binary]), len(names), f"{package} {mode}")
-
-    def tree_of(name, rel, old, new):
-        return scratch_tree(work / f"tree-{name}", [(rel, old, new)], extra=(TESTS,))
-
-    def test_mutant(name):
-        rel, old, new = TEST_MUTANTS[name]
-        test = LISTED["odin/webhost"][0]
-        tree = tree_of(name, rel, old, new)
-        # A build failure is fatal here, never a rejection of the mutant.
-        binary = build_tests(name, tree / "odin/webhost", check_modes.plain(), [f"webhost.{test}"])
-        text = run(f"mutant-{name}", [binary], fails=True)
-        if not re.search(r"Finished 1 test\b", text) or test not in text:
-            raise Failed(f"mutant {name} did not fail in {test}")
-
-    def model():
-        traces = folder("traces")
-        run("quint-check", [".raven/raven", "quint", "check", MODEL])
-        run("quint-runs", ["quint", "test", MODEL, "--main=workflow_drafts", "--match=_run$", "--backend", "rust",
-                           f"--seed={SEED}", "--out-itf", f"{traces}/{{test}}.itf.json"])
-        explore = ["--main=workflow_drafts", "--invariant=safe", "--max-samples=20000", "--max-steps=30",
-                   f"--seed={SEED}", "--backend", "rust", "--verbosity=1"]
-        run("quint-invariant", ["quint", "run", MODEL, *explore])
-        text = (ROOT / MODEL).read_text()
-        old, new = MODEL_CONTROL
-        if text.count(old) != 1:
-            raise Failed("the model control no longer names one decision")
-        control = folder("model-control") / "drafts.qnt"
-        control.write_text(text.replace(old, new))
-        if "violation" not in run("quint-control", ["quint", "run", control, *explore], fails=True).lower():
-            raise Failed("the model control failed without a violation")
-        witnesses = [traces / f"{name}_run.itf.json" for name in RUNS]
-        if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
-            raise Failed("witness traces differ from the required set")
-        replay = work / "replay"
-        run("replay-build", ["odin", "build", f"{TESTS}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
-        if f"replayed {len(RUNS)} traces" not in run("replay", [replay, *witnesses]):
-            raise Failed("replay did not cover every witness")
-        for name, (rel, old, new, witness) in REPLAY_MUTANTS.items():
-            tree = tree_of(name, rel, old, new)
-            mutated = work / f"replay-{name}"
-            run(f"mutant-build-{name}",
-                ["odin", "build", tree / TESTS / "replay", *check_modes.plain(), f"-out:{mutated}"])
-            if "MISMATCH" not in run(f"mutant-{name}", [mutated, traces / f"{witness}_run.itf.json"], fails=True):
-                raise Failed(f"mutant {name} failed without a divergence")
-
-    def journey():
-        binaries = []
-        for mode in modes:
-            binary = work / f"noko-{mode}"
-            run(f"noko-build-{mode}", [
-                "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,webcli,webhost,localweb,webeditor",
-                f"-o:{mode}", f"-out:{binary}"])
-            binaries.append(binary)
-        run("journey", ["python", "-B", f"{TESTS}/journey.py", folder("journey"), *binaries])
-
-    jobs = [boundaries, model, journey,
-            *[lambda mode=mode: suite(mode) for mode in modes],
-            *[lambda path=path, mode=mode: listed(path, mode) for path in LISTED for mode in modes],
-            *[lambda name=name: test_mutant(name) for name in TEST_MUTANTS]]
-    failures = []
-    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
-        for future in [pool.submit(job) for job in jobs]:
-            try:
-                future.result()
-            except (Failed, SystemExit, OSError, subprocess.TimeoutExpired) as error:
-                failures.append(str(error))
+    try:
+        check_controls(work / "controls", logs / "controls")
+    except Failed as error:
+        sys.exit(f"workflow-draft gate failed: {error}")
+    gate = Gate(work, logs)
+    failures = pooled([lambda: boundaries(gate), lambda: model(gate), lambda: journey(gate, modes),
+                       *test_jobs(gate, modes)])
     if failures:
         sys.exit("workflow-draft gate failed: " + "; ".join(failures))
     print(f"workflow-draft gate ok, {check_modes.describe(modes)}; logs {logs}", flush=True)
