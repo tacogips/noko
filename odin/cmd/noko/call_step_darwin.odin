@@ -234,6 +234,7 @@ call_step_main :: proc(args: []string) -> int {
 	case .Pass: route = .Pass
 	case .Fail: route = .Fail
 	case .Agent: route = .Agent
+	case .Command: return fail_call(1, "command steps need a durable run")
 	}
 	binding := decide.Binding {
 		authority = key.authority,

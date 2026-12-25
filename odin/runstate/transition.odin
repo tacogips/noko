@@ -70,7 +70,7 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 	text: string
 	if outcome == .Success {
 		switch fr.plan_node_kind(plan, t.step) {
-		case .Agent:
+		case .Agent, .Command:
 			if fr.text_valid(data) {text = string(data)}
 			else {outcome = .Failed}
 		case .Fail: outcome = .Failed
@@ -94,7 +94,14 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 		case .Lost, .Success, .None: return false
 		}
 		if !fr.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
-		close_entry(s, r, index, .Failure, {}, cause)
+		// A failed command keeps its report as evidence. It is neither an input
+		// nor a sink.
+		evidence: Ref
+		if r.event.outcome == .Failed && fr.plan_node_kind(plan, t.step) == .Command && len(data) > 0 && fr.text_valid(data) {
+			evidence = result_ref(data)
+			if evidence.hash == ([32]u8{}) {return false}
+		}
+		close_entry(s, r, index, .Failure, evidence, cause)
 		freeze(s, r, cause, key)
 		return true
 	}
@@ -174,8 +181,10 @@ check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -
 		if !ok || (want == .Dispatched && s.active[i].lost) {return 0, .Stale}
 		if c.op == .Dispatch && wait_blocks_dispatch(s, plan, c.key) {return 0, .Stale}
 		if c.op == .Complete && c.outcome == .Success && fr.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
-		if len(c.payload) != 0 && (c.outcome != .Success || fr.plan_node_kind(plan, c.key.ticket.step) != .Agent) {
-			return 0, .Invalid
+		if len(c.payload) != 0 {
+			kind := fr.plan_node_kind(plan, c.key.ticket.step)
+			evidence := c.outcome == .Failed && kind == .Command && fr.text_valid(c.payload)
+			if !evidence && (c.outcome != .Success || kind != .Agent && kind != .Command) {return 0, .Invalid}
 		}
 		return i, .Prepared
 	}
@@ -209,7 +218,10 @@ propose :: proc(
 	tick.cancel = tick.cancel || command.reason == .Cancel
 	lost := command.reason == .Clock_Lost
 	entries := current.active[:current.active_n]
-	guard := decide_priority(current.header, current.last_ms, entries, tick, lost, command.op == .Recover && !current.pause_uncertain)
+	// A repeatable command is started again instead of freezing the run. Stops
+	// still win: they are decided first, with recovering or not.
+	repeat := command.op == .Recover && can_repeat(current, plan)
+	guard := decide_priority(current.header, current.last_ms, entries, tick, lost, command.op == .Recover && !current.pause_uncertain && !repeat)
 	if guard.priority == .Proceed {
 		// Version two keeps an open dispatch paused. Takeover writes nothing.
 		if command.op == .Recover && current.pause_uncertain && has_dispatched(entries) {return {status = .Idle}}
@@ -254,7 +266,15 @@ propose :: proc(
 			} else {return {status = .Idle}}
 		case .Recover:
 			if revision < MAX_REVISION-1 {
-				next, high, ok := replacement_wave(entries, revision, s.highest_attempt)
+				wave: [fr.MAX_CONCURRENCY]Active
+				copy(wave[:], entries)
+				if repeat {
+					for &e in wave[:len(entries)] {
+						if e.phase != .Dispatched {continue}
+						e.phase, e.dispatch_revision, e.last_progress_ms = .Reserved, 0, 0
+					}
+				}
+				next, high, ok := replacement_wave(wave[:len(entries)], revision, s.highest_attempt)
 				if !ok {return {}}
 				s.active, s.highest_attempt = next, high
 				r.issued_count = u32(s.active_n)

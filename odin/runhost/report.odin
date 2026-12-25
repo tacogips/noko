@@ -288,6 +288,19 @@ render_view_json :: proc(b: ^Builder, v: View) {
 		access := v.agent_access // a parameter is not addressable
 		bput(b, string(access[:v.agent_access_n]))
 	}
+	if v.failure_count > 0 {
+		bput(b, ",\"commandFailures\":[")
+		for i in 0 ..< v.failure_count {
+			if i > 0 {bput(b, ",")}
+			row := v.failures[i] // a parameter is not addressable
+			bput(b, "{\"key\":")
+			bput_key(b, row.key)
+			bput(b, ",\"result\":")
+			bput(b, string(row.text[:row.n]))
+			bput(b, "}}")
+		}
+		bput(b, "]")
+	}
 	bput(b, "}\n")
 }
 
@@ -402,6 +415,12 @@ write_error_line :: proc(out: ^Report, platform: Platform) -> bool {
 		bput(&b, out.access.route)
 		bput(&b, " agentSandbox=")
 		bput(&b, agentaccess.name(out.access.level))
+	}
+	if out.command.set {
+		bput(&b, " node=")
+		bput(&b, string(out.command.node[:out.command.node_len]))
+		bput(&b, " name=")
+		bput(&b, string(out.command.name[:out.command.name_len]))
 	}
 	if out.has_unknown {
 		bput(&b, " id=")

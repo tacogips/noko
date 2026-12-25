@@ -2,9 +2,14 @@ package main
 
 import "core:os"
 import runhost "../.."
+import commandrun "../../../commandrun"
 
 main :: proc() {
 	args := os.args
+	// The guard of a command step is this same program.
+	if len(args) == 2 && args[1] == commandrun.GUARD_VERB {
+		os.exit(commandrun.guard_main())
+	}
 	if len(args) < 2 {
 		os.exit(2)
 	}

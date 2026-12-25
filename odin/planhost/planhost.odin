@@ -14,6 +14,14 @@ local_caps :: proc(check_agent: bool) -> fp.Capabilities {
 	return {roles = {.Compute, .Assistant}, agent = check_agent}
 }
 
+// The durable run and `validate --check-agent`, which launches nothing, also
+// admit command steps. Every other profile keeps command = false.
+run_caps :: proc(agent, command: bool) -> fp.Capabilities {
+	caps := local_caps(agent)
+	caps.command = command
+	return caps
+}
+
 // Definition-only profile. It admits Compute, Assistant and Reviewer roles and
 // agent syntax so a catalog may describe, validate and store a definition. It
 // carries no executable, driver or grant, so it can never start work. Launch

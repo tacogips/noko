@@ -29,7 +29,7 @@ WEB_CONSOLE_NODES :: 1 << 19
 WEB_CONSOLE_RESPONSE_BYTES :: 4 * 1024 * 1024
 
 @(private = "file")
-web_console_node_names := [fp.Node_Kind]string{.Literal = "literal", .Pass = "pass", .Fail = "fail", .Agent = "agent"}
+web_console_node_names := [fp.Node_Kind]string{.Literal = "literal", .Pass = "pass", .Fail = "fail", .Agent = "agent", .Command = "command"}
 @(private = "file")
 web_console_role_names := [fp.Role]string{.Compute = "compute", .Assistant = "assistant", .Reviewer = "reviewer"}
 @(private = "file")

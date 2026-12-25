@@ -550,7 +550,7 @@ maint_open :: proc(m: ^Maint, s: ^Session, host_name: string, id: u64) -> Maint_
 	if vr != .None || info.header.identity.run_id != id {return .Failed}
 	_, _, _, contract, declared := decode_binding_contract(binding[:])
 	if !declared {return .Failed}
-	if info.kind != .Ordinary || info.header.monitored || contract != .V1 {return .Unsupported}
+	if info.kind != .Ordinary || info.header.monitored || info.header.commands || contract != .V1 {return .Unsupported}
 	s.contract, s.boot, s.binding_fp, s.binding_bytes = contract, info.boot, info.fingerprint, binding
 	s.identity, s.header = info.header.identity, info.header
 	s.result_ctx = {host_fd = host, device = device, identity = s.identity}

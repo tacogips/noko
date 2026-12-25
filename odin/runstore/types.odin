@@ -8,6 +8,8 @@ HEADER_BYTES :: 144
 // Version one is the legacy header. Version two seals the monitored activation
 // mode and admits the Replace_Reserve record. The body layout is unchanged.
 HEADER_VERSION_MONITORED :: 2
+// A run whose plan has a command step. NOKORUN1 and normal frames only.
+HEADER_VERSION_COMMAND :: 4
 FRAME_BYTES :: 1088
 SEAL_BYTES :: 80
 MAX_IMAGE_BYTES :: 4455584

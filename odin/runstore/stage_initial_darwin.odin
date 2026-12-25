@@ -7,7 +7,7 @@ import rs "../runstate"
 // binding and durability before publishing. This helper grants no authority.
 @(private)
 stage_initial :: proc(fd: i32, header: rs.Header, transfer: Transfer, contract := Contract.V1, mode: Image_Mode = .Normal) -> (summary: Summary, reason: Reason) {
- if fd < 0 || transfer == nil || !format_valid(contract, mode, header.monitored) {return {}, .Invalid}
+ if fd < 0 || transfer == nil || !format_valid(contract, mode, header.monitored, header.commands) {return {}, .Invalid}
  bytes: [HEADER_BYTES]u8
  ok: bool
  if mode == .Window {

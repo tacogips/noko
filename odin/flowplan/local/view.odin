@@ -57,6 +57,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	v.pool = pool
 	p.pool = pool
 	p.n_nodes, p.n_steps, p.entry, p.agents = int(s.nodes), int(s.steps), u32(s.entry), int(s.agents)
+	p.commands = int(s.commands)
 	if p.entry >= s.steps {release_view(&v); return v, .Internal}
 	for i in 0 ..< s.nodes {
 		n, found := fp.node(source, fp.Node_Index(i))
@@ -76,6 +77,11 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 		case .Pass: p.nodes[i].kind = .Pass
 		case .Fail: p.nodes[i].kind = .Fail
 		case .Agent: p.nodes[i].kind = .Agent
+		case .Command:
+			p.nodes[i].kind = .Command
+			c, known := fp.command(source, fp.Node_Index(i))
+			if !known {release_view(&v); return v, .Internal}
+			p.nodes[i].repeatable = c.repeatable
 		}
 	}
 	for i in 0 ..< s.steps {

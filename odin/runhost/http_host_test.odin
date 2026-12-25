@@ -841,3 +841,23 @@ http_failed_synthetic_settlement_collects_nothing_and_never_retries :: proc(t: ^
 	_ = hx_verb(&f, "resume", root, "174", turns[:], hx_ctx(&f), &usage, &out2)
 	testing.expect(t, f.settles == 1 && f.seen == 1 && usage.count == 0)
 }
+
+// Commands have no typed route: a mixed plan is refused before any durable change.
+@(test)
+http_typed_entry_refuses_a_command_grant :: proc(t: ^testing.T) {
+	source := `{"format":"noko-plan-2","id":"hx","entryStepId":"seed","nodes":[{"id":"lit","kind":"literal","text":"go"},{"id":"ag","kind":"agent"},{"id":"cmd","kind":"command","command":{"argv":["/bin/true"],"output":"status"}}],"steps":[{"id":"seed","nodeId":"lit"},{"id":"work","nodeId":"ag"},{"id":"after","nodeId":"cmd"}],"transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"work"}},{"fromStepId":"work","target":{"kind":"local","toStepId":"after"}}]}`
+	f: Hx
+	hx_init(&f, source)
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-http-command-XXXXXX")
+	req, kind := parse_request("run", {"--store", root, "--run-id", "63", "--commands", "/tmp", "--authorize-launch", "wf.json"})
+	testing.expect(t, kind == .Ok && req.commands)
+	turns := []fr.Turn_Request{hx_turn("ag", f.vendor)}
+	out: Report
+	rc := execute_with_turns(req, hx_platform(&f), turns, hx_ctx(&f), nil, context.allocator, &out)
+	testing.expectf(t, rc == 1 && report_code(&out) == "denied", "rc=%d code=%s", rc, report_code(&out))
+	testing.expect(t, f.leases == 0 && f.settles == 0 && f.redeems == 0)
+	status: Report
+	code := hx_status_plain(&f, root, "63", &status)
+	testing.expectf(t, code == 1 && report_code(&status) == "missing_read", "rc=%d code=%s", code, report_code(&status))
+}

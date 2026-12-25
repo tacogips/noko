@@ -40,7 +40,7 @@ create_internal :: proc(owner: ^Owner, token: u64, header: rs.Header, binding: B
  if owner.cursor == max(u64) {result.status.reason = .Limit; return}
  // Only the supported format rows exist. A derived seed is a plain version one
  // run, so it never mixes with version two or a window image.
- if !format_valid(binding.contract, binding.mode, header.monitored) || (seed != nil && (binding.contract != .V1 || binding.mode != .Normal)) {result.status.reason = .Invalid; return}
+ if !format_valid(binding.contract, binding.mode, header.monitored, header.commands) || (seed != nil && (binding.contract != .V1 || binding.mode != .Normal)) {result.status.reason = .Invalid; return}
  created: bool
  if binding.contract == .V2 {
   created = rs.create_v2(out, binding.plan, header)

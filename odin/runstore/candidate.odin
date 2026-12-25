@@ -20,11 +20,13 @@ validate_candidate_inner :: proc(current: ^rs.Workspace, plan: ^fr.Plan, sample:
  decision := rs.prepare(current, plan, record.identity, record.expected, sample, command, scratch)
  if decision.status != .Prepared || decision.record != record {return false}
  payload: []u8
- if record.event.op == .Complete && record.event.outcome == .Success {
+ _, needed, shaped := rs.record_payload(plan, current.header, record)
+ if !shaped {return false}
+ if needed || record.event.op == .Complete && record.event.outcome == .Success {
   key := record.event.key
   _, live := rs.worker_slot(current.header, &current.scheduler, current.active[:current.active_n], key, .Dispatched)
   if !live {return false}
-  if fr.plan_node_kind(plan, key.ticket.step) == .Agent {payload = command.payload}
+  if needed {payload = command.payload}
  }
  return rs.apply_record(current, plan, record, payload, scratch)
 }

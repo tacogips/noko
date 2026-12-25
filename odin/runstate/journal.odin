@@ -116,6 +116,7 @@ Workspace :: struct {
 
 create :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
 	if out == nil || !header_valid(header) {return false}
+	if plan == nil || header.commands != (plan.commands > 0) {return false}
 	scheduler, ok := fr.sched_init(plan, header.identity.run_id, header.limit)
 	if !ok {return false}
 	out^ = {header = header, revision = 1, last_ms = header.start_ms, scheduler = scheduler}

@@ -220,6 +220,25 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	command_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, dir, found, cok := strip_commands(rest, &command_buf)
+		if !cok {
+			return {}, .Usage
+		}
+		if found {
+			// Commands run only in the ordinary durable run.
+			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
+			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
+				return {}, .Usage
+			}
+			for token in stripped {
+				if token == "--allow-model" {return {}, .Usage}
+			}
+			req.commands, req.command_dir = true, dir
+		}
+		rest = stripped
+	}
 	if op == .Reconcile {
 		used, prefix_ok := parse_reconcile_prefix(rest, &req.reconcile)
 		if !prefix_ok {

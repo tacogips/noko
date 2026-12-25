@@ -5,7 +5,7 @@ import "../agentaccess"
 Summary :: struct {
 	id: string,
 	entry: Step_Index,
-	nodes, steps, edges, parameters, dependencies, agents: u32,
+	nodes, steps, edges, parameters, dependencies, agents, commands: u32,
 	max_issues: u32,
 	explicit_limit: bool,
 	revision, instance: [32]u8,
@@ -91,6 +91,7 @@ summary :: proc(p: ^Plan) -> (v: Summary, ok: bool) {
 	v.max_issues = g.max_issues if v.explicit_limit else 256
 	for st in g.steps[:g.n_steps] {
 		if g.nodes[st.node].kind == .Agent {v.agents += 1}
+		if g.nodes[st.node].kind == .Command {v.commands += 1}
 	}
 	return v,true
 }

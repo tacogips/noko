@@ -522,6 +522,7 @@ workflow_call_main :: proc(args: []string) -> int {
 	case .Pass: route = .Pass
 	case .Fail: route = .Fail
 	case .Agent: route = .Agent
+	case .Command: return fail_direct(1, CALL_COMMAND, "command steps need a durable run")
 	}
 	if summary.agents > 0 {route = .Agent}
 

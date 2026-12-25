@@ -24,6 +24,7 @@ Session :: struct {
 	window_plan: ^fr.Plan,
 	// The record generation of this run. The zero value runs locked.
 	rule:        Access_Rule,
+	command:     Command_Session,
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
@@ -132,6 +133,15 @@ validate_request :: proc(req: Request) -> bool {
 		return false
 	}
 	if req.verb != operation_name(req.op) {
+		return false
+	}
+	if req.commands {
+		if (req.op != .Run && req.op != .Resume) || req.pause_uncertain || req.profile_mode || req.progress.enabled ||
+		   req.has_snapshot || has_inputs || req.durable_window || req.prompt != {} || len(req.allow_model) != 0 ||
+		   !root_spelling_ok(req.command_dir) {
+			return false
+		}
+	} else if len(req.command_dir) != 0 {
 		return false
 	}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
@@ -316,6 +326,8 @@ cleanup_session :: proc(s: ^Session) {
 		free(s.pool, a)
 		s.pool = nil
 	}
+	// The command slots are only borrowed by joined workers.
+	command_release(s)
 	// Release progress state only after the pool has joined every worker.
 	progress_release(s)
 	prompt_release(s)
@@ -477,7 +489,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
 		ad, acode = admit_source_inputs(s.source, ph.input_view(&s.req.inputs), supplied, s.a)
 	} else {
-		ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a)
+		ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands)
 	}
 	if len(acode) != 0 {
 		report_error(out, acode)
@@ -524,6 +536,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	if plan.agents == 0 && (supplied || typed) {
+		report_error(out, "denied")
+		return
+	}
+	// Commands need their own grant, and a grant needs commands.
+	if (plan.commands > 0) != req.commands || typed && req.commands {
 		report_error(out, "denied")
 		return
 	}
@@ -602,6 +619,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// Every route that could run an agent must express its level, and this is
 	// checked before a directory, store entry or child exists.
 	if !typed && refuse_access(s, out, plan) {
+		return
+	}
+	// Secrets are read before anything durable exists, so a missing one leaves
+	// no run behind.
+	s.command.granted = req.commands
+	if req.commands && !command_secrets(s, out) {
 		return
 	}
 	// Walk the root and arm signals before creating anything durable.
@@ -694,6 +717,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	// Opt-in progress policy: the resolved stall window replaces the literal
 	// zero stall input and the binding field commits grant, policy and bound.
+	if req.commands {
+		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
+	}
 	stall_ms: u64
 	progress_pol: rc.Policy
 	grant_fp := fp
@@ -754,6 +780,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		deadline_ms = req.deadline_ms,
 		stall_ms = stall_ms,
 		monitored = req.progress.enabled,
+		commands = req.commands,
 	}
 	s.header = header
 	if !rs.header_valid(header) {
@@ -776,6 +803,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		binding_bytes, bok = build_binding_catalog(kind, header, boot, fp)
 	} else if req.progress.enabled {
 		binding_bytes, bok = build_binding_v4(header, boot, fp)
+	} else if req.commands {
+		binding_bytes, bok = build_binding_command(header, boot, fp)
 	} else if !legacy {
 		binding_bytes, bok = build_binding_plan(kind, header, boot, fp)
 	} else if profile_n > 0 {
@@ -1217,7 +1246,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
 		ad, acode = admit_source_inputs(source_buf[:sn], ph.input_view(&s.req.inputs), true, s.a)
 	} else {
-		ad, qplan, acode = admit_or_question(source_buf[:sn], true, s.a, info.version)
+		ad, qplan, acode = admit_or_question(source_buf[:sn], true, s.a, info.version, info.header.commands)
 	}
 	mem.zero_explicit(raw_data(source_buf), len(source_buf))
 	delete(source_buf, s.a)
@@ -1247,6 +1276,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
+	if header.commands != (plan.commands > 0) {
+		structural(s, out, "corrupt_validate")
+		return
+	}
 	// The record generation that admitted this run, never the current one.
 	s.rule = info.rule
 	apply_access_rule(plan, s.rule)
@@ -1360,7 +1393,19 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		safety := req.op != .Reconcile && safety_only(s, sample, lost)
 		grant_matches: bool
 		supplied := req.has_grant || req.profile_mode
-		if s.profile_on {
+		// --commands on a run without command steps is refused like any other
+		// foreign authority.
+		if req.commands && !header.commands {
+			report_error(out, "denied")
+			return
+		}
+		if header.commands {
+			// One fingerprint seals the directory and the agent grant together.
+			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
+				(!req.has_grant || fr.grant_valid(&req.grant)) &&
+				(plan.agents == 0 || req.has_grant) &&
+				command_fingerprint(req.command_dir, req.has_grant, req.grant) == fp
+		} else if s.profile_on {
 			// Fresh authority: the complete original profile grant must
 			// reproduce the sealed catalog, default and every launch
 			// fingerprint, including entries no step currently uses.
@@ -1395,7 +1440,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// A live pending wait with no winning stop is only redisplayed: no
 		// grant is needed and nothing is committed.
 		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
-			if supplied && !grant_matches {
+			if (supplied || req.commands) && !grant_matches {
 				report_error(out, "denied")
 				return
 			}
@@ -1406,11 +1451,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
-		if plan.agents > 0 && !safety && !grant_matches {
+		launches := plan.agents > 0 || plan.commands > 0
+		if launches && !safety && !grant_matches {
 			report_error(out, "denied")
 			return
 		}
-		if plan.agents > 0 && supplied && !grant_matches {
+		if launches && (supplied || req.commands) && !grant_matches {
 			// An explicitly supplied mismatched (or invalid) grant is
 			// denied even when safety-only recovery is available:
 			// grant-free safety-only recovery is the only exception,
@@ -1418,13 +1464,13 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			report_error(out, "denied")
 			return
 		}
-		if grant_matches && plan.agents > 0 {
-			s.has_grant = true
+		if grant_matches && launches {
+			s.has_grant = plan.agents > 0
 			if s.profile_on {
 				def_slot, _ := ms.catalog_target(s.pmanifest.catalog, s.pmanifest.catalog.default)
 				s.grant = s.pfr[int(def_slot)]
 			} else {
-				s.grant = req.grant
+				if plan.agents > 0 {s.grant = req.grant}
 				if s.model_on {
 					s.alt_grant = req.grant
 					s.alt_grant.model = req.allow_model
@@ -1432,6 +1478,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			}
 			// Before any recovery write or child.
 			if refuse_access(s, out, plan) {
+				return
+			}
+			s.command.granted = plan.commands > 0 && !safety
+			if s.command.granted && !command_secrets(s, out) {
 				return
 			}
 		}
@@ -1542,7 +1592,8 @@ safety_only :: proc(s: ^Session, sample: rs.Sample, lost: bool) -> bool {
 	if lost {
 		return true
 	}
-	g := rs.decide_priority(s.head.header, s.head.last_ms, rs.active_view(s.head), sample, false, true)
+	// A dispatched command that may repeat is no reason to decide without a grant.
+	g := rs.decide_priority(s.head.header, s.head.last_ms, rs.active_view(s.head), sample, false, !rs.can_repeat(s.head, s.plan))
 	return g.priority != .Proceed
 }
 

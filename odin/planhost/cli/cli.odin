@@ -322,7 +322,7 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 	case .Out_Of_Memory: return workflow_line(h, "out_of_memory", 1)
 	case .Limit:         return strict_line(h, ph.limit_diagnostic())
 	}
-	plan, diag := open_for(snap.bytes, ph.local_caps(check_agent), a, windows)
+	plan, diag := open_for(snap.bytes, ph.run_caps(check_agent, check_agent), a, windows)
 	wipe_snapshot(snap, a)
 	if diag.code != .None { return strict_line(h, diag) }
 
@@ -346,6 +346,29 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 			strings.write_string(&access, "\"}")
 		}
 		if strings.builder_len(access) != 0 { strings.write_string(&access, "]") }
+		// Present only when the plan runs a command.
+		commands := false
+		for i in 0 ..< s.nodes {
+			n, found := fp.node(&plan, fp.Node_Index(i))
+			if !found { sok = false; break }
+			view, is_command := fp.command(&plan, fp.Node_Index(i))
+			if !is_command { continue }
+			strings.write_string(&access, ",\"commandSteps\":[" if !commands else ",")
+			commands = true
+			strings.write_string(&access, "{\"node\":\"")
+			strings.write_string(&access, n.id)
+			strings.write_string(&access, "\",\"output\":\"")
+			switch view.output {
+			case .Stdout: strings.write_string(&access, "stdout")
+			case .Status: strings.write_string(&access, "status")
+			case .Report: strings.write_string(&access, "report")
+			}
+			strings.write_string(&access, "\",\"accept\":\"")
+			strings.write_string(&access, "any" if view.accept_any else "success")
+			strings.write_string(&access, "\",\"repeatable\":")
+			strings.write_string(&access, "true}" if view.repeatable else "false}")
+		}
+		if commands { strings.write_string(&access, "]") }
 	}
 	fp.release(&plan)
 	if !sok { return workflow_line(h, "internal", 1) }

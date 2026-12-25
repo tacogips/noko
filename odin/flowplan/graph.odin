@@ -3,7 +3,7 @@ package flowplan
 Node_Index :: distinct u32
 Step_Index :: distinct u32
 Edge_Index :: distinct u32
-Node_Kind :: enum u8 {Literal, Pass, Fail, Agent}
+Node_Kind :: enum u8 {Literal, Pass, Fail, Agent, Command}
 Step_Role :: enum u8 {Ordinary, Worker, Join}
 Route_Kind :: enum u8 {Finish, Local, Branch, Fanout}
 Projection :: enum u8 {Incoming, Prefix, Constant}
@@ -112,6 +112,7 @@ node_kind :: proc(s: ^Schema, token: u32) -> Node_Kind {
 	case "pass": return .Pass
 	case "agent": return .Agent
 	case "fail": return .Fail
+	case "command": return .Command
 	}
 	unreachable()
 }
@@ -297,7 +298,7 @@ check_policy :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 			switch node.kind {
 			case .Literal: bound = node.text.size
 			case .Pass: bound = st.incoming
-			case .Agent: bound = 4096
+			case .Agent, .Command: bound = 4096
 			case .Fail: continue
 			}
 			for j in 0..<(2 if st.route == .Branch else 1) {
@@ -382,7 +383,7 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 		}
 		kind := g.nodes[st.node].kind
 		if st.role == .Worker && st.route != .Finish ||
-		   st.role == .Join && kind != .Pass && kind != .Agent {
+		   st.role == .Join && kind != .Pass && kind != .Agent && kind != .Command {
 			return graph_fault(s,.Role_Conflict,row.decl.token,steps[st.owner].decl.token)
 		}
 	}
@@ -394,7 +395,7 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 	for row,i in steps {
 		st := &g.steps[i]
 		if input := lookup_member(s,row.decl.token,"input"); input != 0 {
-			if g.nodes[st.node].kind != .Agent {return graph_fault(s,.Unsupported,input)}
+			if k := g.nodes[st.node].kind; k != .Agent && k != .Command {return graph_fault(s,.Unsupported,input)}
 			tag := decoded(s,lookup_member(s,input,"kind"))
 			if tag != "incoming" {
 				st.projection = .Prefix if tag == "prefix" else .Constant

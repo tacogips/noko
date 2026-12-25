@@ -101,7 +101,8 @@ reissue :: proc(f: ^Fold, rec: ^rs.Record) -> bool {
 	for i in 0 ..< int(f.proj.row_count) {
 		row := &f.proj.rows[i]
 		if row.state != .Reserved && row.state != .Dispatched {continue}
-		if row.state != .Reserved || idx >= n {return false}
+		// A command run repeats dispatched repeatable commands.
+		if row.state != .Reserved && !(f.header.commands && row.state == .Dispatched) || idx >= n {return false}
 		key := rec.issued[idx]
 		if key.identity != f.header.identity || key.ticket.serial != f.base_used + u32(i + 1) || key.ticket.serial <= prev ||
 		   !ticket_shape_ok(f, key.ticket) || key.ticket.step != row.step || key.ticket.wave != row.wave ||
@@ -113,7 +114,8 @@ reissue :: proc(f: ^Fold, rec: ^rs.Record) -> bool {
 	idx = 0
 	for i in 0 ..< int(f.proj.row_count) {
 		row := &f.proj.rows[i]
-		if row.state != .Reserved {continue}
+		if row.state != .Reserved && !(f.header.commands && row.state == .Dispatched) {continue}
+		row.state = .Reserved
 		row.attempt = rec.issued[idx].attempt
 		row.issuances += 1
 		idx += 1
@@ -153,7 +155,11 @@ close_row :: proc(f: ^Fold, rec: ^rs.Record, c: rs.Receipt, terminal: bool) -> (
 		row.output = c.output
 	case .Failure:
 		if row.state != .Dispatched || rec.event.op != .Complete || !terminal || event_key != key ||
-		   c.failure == .None || c.failure != outcome_cause(rec.event.outcome) || c.output != (rs.Ref{}) {return {}, false}
+		   c.failure == .None || c.failure != outcome_cause(rec.event.outcome) {return {}, false}
+		// Only the report of a failed command run is evidence on a failure.
+		if c.output != (rs.Ref{}) && (!f.header.commands || rec.event.outcome != .Failed || !ref_present(c.output)) {
+			return {}, false
+		}
 		row.failure = c.failure
 	case .Unlaunched:
 		if row.state != .Reserved || !terminal || c.output != (rs.Ref{}) || c.failure != .None {return {}, false}

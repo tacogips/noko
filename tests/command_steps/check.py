@@ -1,0 +1,1011 @@
+#!/usr/bin/env python3
+"""Black box checks of command steps (docs/migration/noko-command-steps.md).
+
+    check.py pure CONSUMER SCRATCH      result text and the guard, against a
+                                        separate reference written here
+    check.py records DRIVER SCRATCH     stored fixtures and the base binary
+    check.py process BINARY SCRATCH     real runs: BINARY is the runhost driver
+                                        or noko; crash cuts need the driver
+    check.py noko NOKO DRIVER SCRATCH   the other CLI surfaces and maintenance
+    check.py fixtures DRIVER SCRATCH    rewrite fixtures/command-stores.json
+    check.py case NAME BINARY SCRATCH   one group, for mutations.py
+
+Everything runs below SCRATCH with its own HOME. No provider, network or user
+file is touched."""
+import base64
+import codecs
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+
+HERE = Path(__file__).resolve().parent
+ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "odin" / "catalog"))
+from fixture_fds import fixture_fds, fd_env  # noqa: E402
+FIXTURES = HERE / "fixtures"
+RECORDER = str(HERE / "recorder.py")
+PYTHON = sys.executable
+BASE_COMMIT = "87ed07e355545334e789edacbd412ef755b715f1"
+TIMEOUT = 1800
+SECRET = "canary-6f1d0c9a-secret"
+KEEP, ESCAPED_ROOM, CAPTURE = 4097, 3936, 4097 + 4096
+
+LOCK = threading.Lock()
+checks = 0
+failures = []
+
+
+def expect(condition, what):
+    global checks
+    with LOCK:
+        checks += 1
+        if not condition:
+            failures.append(what)
+            print("FAIL " + what, flush=True)
+
+
+# ---------------------------------------------------------------- pure
+
+def mask(data, secrets):
+    window = data[:CAPTURE]
+    marked = set()
+    for secret in secrets:
+        s = secret.encode()
+        at = window.find(s)
+        while at >= 0:
+            marked.update(range(at, at + len(s)))
+            at = window.find(s, at + 1)
+    return bytes(42 if i in marked else b for i, b in enumerate(window))
+
+
+def escape(window, cut):
+    out, replaced, at = b"", False, 0
+    short = {'"': b'\\"', "\\": b"\\\\", "\n": b"\\n", "\r": b"\\r", "\t": b"\\t"}
+    while at < len(window):
+        char = None
+        for size in range(1, 5):
+            try:
+                char = window[at:at + size].decode("utf-8")
+                break
+            except UnicodeDecodeError:
+                pass
+        invalid = char is None
+        if invalid:
+            rest = window[at:]
+            try:
+                incomplete = len(rest) < 4 and codecs.getincrementaldecoder("utf-8")().decode(rest) == ""
+            except UnicodeDecodeError:
+                incomplete = False
+            if cut and incomplete:
+                return out, True, replaced
+            size, piece = 1, "\ufffd".encode()
+        elif char in short:
+            piece = short[char]
+        elif ord(char) < 0x20:
+            piece = b"\\u00%02x" % ord(char)
+        else:
+            piece = window[at:at + size]
+        if len(piece) > ESCAPED_ROOM - len(out):
+            return out, True, replaced
+        out += piece
+        replaced = replaced or invalid
+        at += size
+    return out, cut, replaced
+
+
+def report(data, total, end):
+    window = data[:KEEP]
+    out, truncated, replaced = escape(window, total > len(window))
+    kind, stage, code, timeout = end
+    head = {
+        "exited": '{"status":"exited","code":%d' % code,
+        "signalled": '{"status":"signalled","signal":%d' % code,
+        "spawn_failed": '{"status":"spawn_failed","stage":"%s","errno":%d' % (stage, code),
+        "timed_out": '{"status":"timed_out","timeoutMs":%d' % timeout,
+    }[kind]
+    flags = ',"stdoutBytes":%d,"stdoutTruncated":%s,"stdoutReplaced":%s,"stdout":"' % (
+        total, str(truncated).lower(), str(replaced).lower())
+    return head.encode() + flags.encode() + out + b'"}'
+
+
+def reference(data, form, accept_any, end, secrets):
+    total = len(data)
+    data = mask(data, secrets)
+    kind, stage, code, _ = end
+    success = kind == "exited" and code == 0
+    if success or accept_any:
+        if form == "report":
+            return report(data, total, end), False
+        if form == "status":
+            text = {"exited": "exited:%d" % code, "signalled": "signalled:%d" % code,
+                    "spawn_failed": "spawn_failed:%s:%d" % (stage, code), "timed_out": "timed_out"}[kind]
+            return text.encode(), False
+        if success and total <= KEEP and total == len(data):
+            text = data[:-1] if data.endswith(b"\n") else data
+            try:
+                decoded = text.decode("utf-8")
+            except UnicodeDecodeError:
+                decoded = None
+            if decoded is not None and 0 < len(text) <= 4096 and "\0" not in decoded and decoded.strip(" \t\n\v\f\r\x85\xa0"):
+                return text, False
+    return report(data, total, end), True
+
+
+def pure(consumer, scratch):
+    work = Path(tempfile.mkdtemp(prefix="pure.", dir=scratch))
+    ends = [("exited", "none", 0, 0), ("exited", "none", 3, 0), ("signalled", "none", 9, 0),
+            ("spawn_failed", "exec", 2, 0), ("spawn_failed", "chdir", 13, 0), ("timed_out", "none", 0, 7200000)]
+    texts = [b"", b"\n", b"  \n", b"hello\n", b'q"b\\s\n\r\t\x01\x1f', b"a\x00b", b"\xff\xfe mid \xc3", "é漢\n".encode()]
+    texts += [b"x" * n for n in (4095, 4096, 4097, 4098)]
+    texts += [b"x" * 4095 + b"\n", b"x" * 4096 + b"\n", b'"' * 4000, b"\x01" * 4000,
+              b"y" * 4096 + "é".encode() + b"tail", b"\xff" * 5000, b"z" * 20000]
+    cases = [(t, form, accept, end, []) for t in texts for form in ("stdout", "status", "report")
+             for accept in (False, True) for end in ends if not (form == "stdout" and accept)]
+    # The full product is large; texts meet every form on two ends, ends meet
+    # every form on two texts.
+    cases = [c for i, c in enumerate(cases) if c[3] in (ends[0], ends[1]) or c[0] in (texts[3], texts[-1])]
+    for offset in range(4085, 4101):
+        data = b"p" * offset + SECRET.encode() + b" tail"
+        cases.append((data, "report", False, ends[0], [SECRET]))
+        cases.append((data, "stdout", False, ends[0], [SECRET]))
+    cases.append((b"abcdefgh12345678\n", "stdout", False, ends[0], ["abcdefgh12", "gh12345678"]))
+
+    def one(item):
+        index, (data, form, accept, end, secrets) = item
+        source = work / ("data%d" % index)
+        source.write_bytes(data)
+        spec = work / ("spec%d.json" % index)
+        spec.write_text(json.dumps({"form": form, "accept_any": accept, "kind": end[0], "stage": end[1],
+                                    "code": end[2], "timeout_ms": end[3], "data_file": str(source),
+                                    "chunk": 1 + index % 977, "secrets": secrets}))
+        got = subprocess.run([consumer, "render", str(spec)], capture_output=True, timeout=TIMEOUT)
+        want, failed = reference(data, form, accept, end, secrets)
+        name = "render %d %s accept=%s %s len=%d" % (index, form, accept, end[0], len(data))
+        expect(got.returncode == (10 if failed else 0) and got.stdout == want,
+               name + ": rc=%d got %r want %r" % (got.returncode, got.stdout[:160], want[:160]))
+        if got.stdout.startswith(b'{"status"'):
+            expect(len(got.stdout) <= 4096 and json.loads(got.stdout), name + " is bounded JSON")
+        if secrets:
+            expect(SECRET[:6].encode() not in got.stdout and b"abcdefgh" not in got.stdout, name + " leaks")
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(one, enumerate(cases)))
+    guard_cases(consumer, work)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+def group_gone(pids, seconds=5):
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if not any(alive(p) for p in pids):
+            return True
+        time.sleep(0.05)
+    for p in pids:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    return False
+
+
+def wait_file(path, seconds=60):
+    end = time.monotonic() + seconds
+    while not path.exists():
+        if time.monotonic() > end:
+            raise RuntimeError("no " + str(path))
+        time.sleep(0.02)
+    return path.read_text()
+
+
+def guard_cases(consumer, work):
+    def run(name, argv, env=(), cwd=None, stdin=b"", timeout_ms=30000, cancel=None):
+        (work / (name + ".in")).write_bytes(stdin)
+        spec = {"argv": argv, "cwd": str(cwd or work), "env": list(env), "stdin_file": str(work / (name + ".in")),
+                "out_file": str(work / (name + ".out")), "timeout_ms": timeout_ms, "grace_ms": 500,
+                "cancel_file": str(cancel or "")}
+        (work / (name + ".json")).write_text(json.dumps(spec))
+        got = subprocess.run([consumer, "run", str(work / (name + ".json"))], capture_output=True, timeout=TIMEOUT)
+        expect(got.returncode == 0, name + " consumer: %r" % got.stderr[:200])
+        out = work / (name + ".out")
+        return json.loads(got.stdout), out.read_bytes() if out.exists() else b""
+
+    end, out = run("argv", ["/bin/echo", "a b", "$HOME", ";", "", "*"])
+    expect(out == b"a b $HOME ;  *\n", "argv is passed literally: %r" % out)
+    end, out = run("env", ["/usr/bin/env"], env=[["A", "1"], ["B", ""]])
+    expect(out == b"A=1\nB=\n", "the environment is exactly the stated one: %r" % out)
+    for name, argv, cwd, stage, code in (("enoent", ["/nonexistent/x"], None, "Exec", 2),
+                                         ("eacces", ["/etc/hosts"], None, "Exec", 13),
+                                         ("nocwd", ["/bin/echo"], work / "none", "Chdir", 2)):
+        end, _ = run(name, argv, cwd=cwd)
+        expect((end["kind"], end["stage"], end["code"]) == ("Spawn_Failed", stage, code), name + " %r" % end)
+    end, _ = run("exit", ["/bin/sh", "-c", "exit 7"])
+    expect((end["kind"], end["code"]) == ("Exited", 7), "exit status %r" % end)
+    end, _ = run("kill", ["/bin/sh", "-c", "kill -KILL $$"])
+    expect((end["kind"], end["code"]) == ("Signalled", 9), "signal %r" % end)
+    end, out = run("unread", ["/bin/echo", "ok"], stdin=b"q" * 190000)
+    expect(end["status"] == "Ended" and out == b"ok\n", "stdin that is never read %r" % end)
+    end, out = run("cat", ["/bin/cat"], stdin=b"z" * 100000)
+    expect(end["total"] == 100000 and len(out) == CAPTURE, "output is counted and bounded %r" % end)
+    end, out = run("background", ["/bin/sh", "-c", "sleep 100 & echo hi"])
+    expect((end["kind"], out) == ("Exited", b"hi\n"), "a background child does not hold the step %r" % end)
+    for name, kwargs, want in (("timeout", {"timeout_ms": 15000}, "Ended"), ("cancel", {}, "Cancelled")):
+        pids = work / (name + ".pids")
+        if name == "cancel":
+            flag = work / "cancel.flag"
+            threading.Thread(target=lambda: (wait_file(pids), flag.write_text(""))).start()
+            kwargs = {"cancel": flag}
+        end, _ = run(name, [PYTHON, RECORDER, str(work / (name + ".log")), "stubborn", str(pids)], **kwargs)
+        expect(end["status"] == want and (want != "Ended" or end["kind"] == "Timed_Out"), name + " %r" % end)
+        leader = [int(x) for x in wait_file(pids).split()]
+        expect(group_gone(leader[:2]), name + " leaves no process of the group")
+
+
+# ---------------------------------------------------------------- runs
+
+class Home:
+    """One private HOME, store and command directory, and one binary."""
+
+    def __init__(self, binary, scratch, name):
+        self.binary = str(Path(binary).resolve())
+        self.prefix = ["workflow"] if Path(self.binary).name == "noko" else []
+        self.root = Path(tempfile.mkdtemp(prefix=name + ".", dir=scratch)).resolve()
+        for part in ("home", "store", "work", "tmp"):
+            (self.root / part).mkdir(mode=0o700)
+        self.store, self.work, self.log = self.root / "store", self.root / "work", self.root / "starts.log"
+
+    def env(self, extra):
+        env = {"PATH": "/usr/bin:/bin", "HOME": str(self.root / "home"), "TMPDIR": str(self.root / "tmp")}
+        env.update(extra or {})
+        return env
+
+    def argv(self, verb, args):
+        return [self.binary, *self.prefix, verb, "--store", str(self.store), "--run-id", "7", *args]
+
+    def call(self, verb, *args, env=None):
+        done = subprocess.run(self.argv(verb, args), env=self.env(env), capture_output=True, text=True,
+                              timeout=TIMEOUT, stdin=subprocess.DEVNULL, cwd=self.root)
+        return done
+
+    def grant(self):
+        return ["--commands", str(self.work), "--authorize-launch"]
+
+    def plan(self, *commands, extra=None):
+        """A literal step followed by the given command nodes in a chain."""
+        nodes = [{"id": "s", "kind": "literal", "text": "from the first step"}]
+        for i, command in enumerate(commands):
+            nodes.append({"id": "c%d" % i, "kind": "command", "command": command, **(extra or {})})
+        ids = [n["id"] for n in nodes]
+        plan = {"format": "noko-plan-2", "id": "t", "entryStepId": "s", "nodes": nodes,
+                "steps": [{"id": i, "nodeId": i} for i in ids],
+                "transitions": [{"fromStepId": a, "target": {"kind": "local", "toStepId": b}}
+                                for a, b in zip(ids, ids[1:])]}
+        path = self.root / "plan.json"
+        path.write_text(json.dumps(plan))
+        return str(path)
+
+    def recorder(self, *actions, output="report", **more):
+        return {"argv": [PYTHON, RECORDER, str(self.log), *[str(a) for a in actions]], "output": output, **more}
+
+    def run(self, plan, *flags, env=None, grant=None):
+        return self.call("run", *(self.grant() if grant is None else grant), *flags, plan, env=env)
+
+    def starts(self):
+        if not self.log.exists():
+            return []
+        return [json.loads(line) for line in self.log.read_text().splitlines()]
+
+    def snapshot(self):
+        return {str(p.relative_to(self.store)): (p.read_bytes() if p.is_file() else b"")
+                for p in sorted(self.store.rglob("*")) if p.name != "owner.lock"}
+
+
+def view(done):
+    try:
+        return json.loads(done.stdout)
+    except ValueError:
+        return {}
+
+
+def cause(done):
+    return (view(done).get("terminal") or {}).get("cause")
+
+
+def describe(done):
+    return "rc=%s out=%s err=%s" % (done.returncode, done.stdout[-500:], done.stderr[-300:])
+
+
+def blobs(home):
+    return b"".join(data for data in home.snapshot().values())
+
+
+def results(home):
+    return [data for name, data in home.snapshot().items() if "/r-" in name]
+
+
+# ---------------------------------------------------------------- process
+
+def case_values(binary, scratch):
+    h = Home(binary, scratch, "values")
+    (h.work / "sub").mkdir()
+    plan = h.plan(
+        h.recorder("say", "first", output="stdout"),
+        h.recorder("say", "second", output="report", cwd="sub"),
+        {"argv": ["/usr/bin/env"], "output": "report", "env": [{"name": "A", "value": "1 $HOME"}]},
+        h.recorder("exit", 3, output="status", accept="any"),
+    )
+    done = h.run(plan)
+    expect(done.returncode == 0 and cause(done) == "succeeded", "a chain of commands succeeds " + describe(done))
+    seen = h.starts()
+    expect(len(seen) == 3, "each command started once %r" % seen)
+    if len(seen) == 3:
+        expect(seen[0]["stdin"] == hashlib.sha256(b"from the first step").hexdigest(), "stdin is the earlier result")
+        expect(seen[1]["stdin"] == hashlib.sha256(b"first").hexdigest(), "stdin is the earlier command result")
+        expect(seen[0]["cwd"] == str(h.work) and seen[1]["cwd"] == str(h.work / "sub"), "working directory")
+        expect(seen[0]["group"] != os.getpgrp(), "the command has its own process group")
+    stored = results(h)
+    expect(b"first" in stored and b"exited:3" in stored, "stdout and status results are stored %r" % stored)
+    expect(any(b'"stdout":"A=1 $HOME\\n"' in r for r in stored), "the environment is the stated one")
+    status = h.call("status")
+    expect(status.returncode == 0 and status.stdout == done.stdout, "status needs no grant " + describe(status))
+
+
+def case_failures(binary, scratch):
+    for name, command, part in (
+            ("exit", {"argv": ["/bin/sh", "-c", "exit 7"]}, {"status": "exited", "code": 7}),
+            ("signal", {"argv": ["/bin/sh", "-c", "kill -KILL $$"]}, {"status": "signalled", "signal": 9}),
+            ("enoent", {"argv": ["/nonexistent/program"]}, {"status": "spawn_failed", "stage": "exec", "errno": 2}),
+            ("eacces", {"argv": ["/etc/hosts"]}, {"status": "spawn_failed", "stage": "exec", "errno": 13}),
+            ("cwd", {"argv": ["/bin/echo"], "cwd": "missing"}, {"status": "spawn_failed", "stage": "chdir", "errno": 2})):
+        h = Home(binary, scratch, name)
+        done = h.run(h.plan({**command, "output": "stdout"}))
+        rows = view(done).get("commandFailures") or [{}]
+        result = rows[0].get("result", {})
+        expect(done.returncode == 1 and cause(done) == "failed" and all(result.get(k) == v for k, v in part.items()),
+               name + " is a distinct result " + describe(done))
+        expect(h.call("status").stdout == done.stdout, name + " status shows the same failure")
+
+
+def case_branch(binary, scratch):
+    """A later step is chosen by the status result of a command."""
+    h = Home(binary, scratch, "branch")
+    nodes = [{"id": "s", "kind": "literal", "text": "x"},
+             {"id": "t", "kind": "command",
+              "command": {"argv": ["/bin/sh", "-c", "exit 3"], "output": "status", "accept": "any"}},
+             {"id": "yes", "kind": "command", "command": h.recorder("say", "three", output="stdout")},
+             {"id": "no", "kind": "command", "command": h.recorder("say", "other", output="stdout")}]
+    path = h.root / "plan.json"
+    path.write_text(json.dumps({
+        "format": "noko-plan-2", "id": "t", "entryStepId": "s", "nodes": nodes,
+        "steps": [{"id": n["id"], "nodeId": n["id"]} for n in nodes],
+        "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "t"}},
+                        {"fromStepId": "t", "target": {"kind": "local", "toStepId": "yes", "equals": "exited:3"}},
+                        {"fromStepId": "t", "target": {"kind": "local", "toStepId": "no", "otherwise": True}}]}))
+    done = h.run(str(path))
+    expect(done.returncode == 0 and cause(done) == "succeeded" and [s["argv"] for s in h.starts()] == [["say", "three"]],
+           "the branch follows exited:3 " + describe(done))
+
+
+def case_validate(binary, scratch):
+    """validate launches nothing and lists the command steps."""
+    h = Home(binary, scratch, "validate")
+    plan = h.plan({"argv": ["/bin/echo"], "output": "report", "accept": "any", "repeatable": True})
+    for flags, ok in ((["--check-agent"], True), ([], False)):
+        done = subprocess.run([h.binary, "workflow", "validate", *flags, "--file", plan], env=h.env(None), cwd=h.root,
+                              capture_output=True, text=True, timeout=TIMEOUT)
+        if ok:
+            expect(done.returncode == 0 and view(done).get("commandSteps") ==
+                   [{"node": "c0", "output": "report", "accept": "any", "repeatable": True}],
+                   "validate lists command steps " + describe(done))
+        else:
+            expect(done.returncode != 0 and "Admission Denied Command" in done.stderr,
+                   "validate without the check refuses " + describe(done))
+    expect(not h.starts() and not any(h.store.iterdir()), "validate starts nothing")
+
+
+def case_parallel(binary, scratch):
+    h = Home(binary, scratch, "fanout")
+    nodes = [{"id": "s", "kind": "literal", "text": "items"},
+             {"id": "w", "kind": "command", "command": {"argv": ["/bin/cat"], "output": "stdout"}},
+             {"id": "j", "kind": "command", "command": {"argv": ["/bin/cat"], "output": "report"}}]
+    path = h.root / "plan.json"
+    path.write_text(json.dumps({
+        "format": "noko-plan-2", "id": "t", "entryStepId": "s", "nodes": nodes,
+        "steps": [{"id": n["id"], "nodeId": n["id"]} for n in nodes],
+        "transitions": [{"fromStepId": "s", "target": {"kind": "fanout", "targetStepId": "w", "joinStepId": "j",
+                                                       "fanoutDecl": {"items": ["a", "b"], "concurrency": 2}}}]}))
+    done = h.run(str(path))
+    expect(done.returncode == 0 and cause(done) == "succeeded", "two workers and a join " + describe(done))
+
+
+def session_reads(h, what):
+    """The two session readers, which only noko has."""
+    def read(*args):
+        return subprocess.run([h.binary, "session", *args, "--store", str(h.store)], env=h.env(None), cwd=h.root,
+                              capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+
+    diff = subprocess.run([h.binary, "session", "diff", "7", "7", "--store", str(h.store), "--output", "json"], env=h.env(None),
+                          cwd=h.root, capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+    expect(diff.returncode == 0 and '"equal":true' in diff.stdout, what + " session diff " + describe(diff))
+    events = read("events", "7")
+    expect(events.returncode == 0, what + " session events " + describe(events))
+
+
+def case_failed_sibling(binary, scratch):
+    """One failed worker closes its live sibling in the same record."""
+    h = Home(binary, scratch, "sibling")
+    pids = h.root / "pids"
+    nodes = [{"id": "s", "kind": "literal", "text": "items"},
+             {"id": "w", "kind": "command", "command": {
+                 "argv": ["/bin/sh", "-c", 'if [ "$(cat)" = a ]; then while [ ! -s "$1" ]; do sleep 0.05; done; exit 7; fi; '
+                          'echo "$$" > "$1"; exec sleep 100', "x", str(pids)], "output": "stdout"}},
+             {"id": "j", "kind": "command", "command": {"argv": ["/bin/cat"], "output": "report"}}]
+    path = h.root / "plan.json"
+    path.write_text(json.dumps({
+        "format": "noko-plan-2", "id": "t", "entryStepId": "s", "nodes": nodes,
+        "steps": [{"id": n["id"], "nodeId": n["id"]} for n in nodes],
+        "transitions": [{"fromStepId": "s", "target": {"kind": "fanout", "targetStepId": "w", "joinStepId": "j",
+                                                       "fanoutDecl": {"items": ["a", "b"], "concurrency": 2}}}]}))
+    done = h.run(str(path))
+    rows = view(done).get("commandFailures") or []
+    expect(done.returncode == 1 and cause(done) == "failed" and len(rows) == 1 and
+           rows[0].get("result", {}).get("code") == 7, "the failed worker is named " + describe(done))
+    expect(group_gone([int(wait_file(pids))]), "the live sibling is ended")
+    if Path(binary).name == "noko":
+        session_reads(h, "failed worker with a sibling")
+
+
+def case_failed_alone(binary, scratch):
+    h = Home(binary, scratch, "alone")
+    done = h.run(h.plan({"argv": ["/bin/sh", "-c", "exit 7"], "output": "stdout"}))
+    expect(cause(done) == "failed", "a lone failed command " + describe(done))
+    session_reads(h, "lone failed command")
+
+
+def case_stopping(binary, scratch, how):
+    h = Home(binary, scratch, how)
+    pids = h.root / "pids"
+    more = {"timeoutMs": 15000} if how == "step_timeout" else {}
+    plan = h.plan(h.recorder("stubborn", pids, **more))
+    flags = ["--deadline-ms", "30000"] if how == "run_deadline" else []
+    child = subprocess.Popen(h.argv("run", [*h.grant(), *flags, plan]), env=h.env(None), cwd=h.root,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        group = [int(x) for x in wait_file(pids).split()]
+        if how == "cancel":
+            expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
+        elif how == "sigint":
+            child.send_signal(signal.SIGINT)
+        elif how == "sigkill":
+            child.send_signal(signal.SIGKILL)
+        out, err = child.communicate(timeout=TIMEOUT)
+    finally:
+        if child.poll() is None:
+            child.kill()
+    done = subprocess.CompletedProcess([], child.returncode, out, err)
+    expect(group_gone(group[:2]), how + " ends the whole process group")
+    if how == "step_timeout":
+        result = (view(done).get("commandFailures") or [{}])[0].get("result", {})
+        expect(cause(done) == "failed" and result.get("status") == "timed_out", how + " " + describe(done))
+    elif how == "run_deadline":
+        expect(cause(done) == "timeout", how + " " + describe(done))
+    elif how in ("cancel", "sigint"):
+        expect(cause(done) == "cancelled", how + " " + describe(done))
+    else:
+        after = h.call("resume", *h.grant())
+        expect(cause(after) == "ambiguous" and len(h.starts()) == 1, "a killed command never repeats " + describe(after))
+
+
+def crashed(h, point, plan, *flags):
+    done = h.run(plan, *flags, env={"RH_CRASH_POINT": point})
+    expect(done.returncode == 42, "crash point %s reached %s" % (point, describe(done)))
+
+
+def case_crash(binary, scratch, point, repeatable):
+    """One row of the crash table: (where, starts before, starts after, cause)."""
+    name = "crash_%s_%s" % (point, repeatable)
+    h = Home(binary, scratch, name.replace(":", "_"))
+    plan = h.plan(h.recorder("say", "done", output="stdout", repeatable=repeatable))
+    crashed(h, point, plan)
+    before = len(h.starts())
+    ran = point.startswith(("after_result_sync", "after_receipt_commit"))
+    expect(before == (1 if ran else 0), name + " starts before recovery %d" % before)
+    stored = h.snapshot()
+    reserved_only = point.startswith("after_reserve")
+    needs_grant = reserved_only or point.startswith(("after_dispatch", "after_result_sync")) and repeatable
+    if needs_grant:
+        denied = h.call("resume")
+        expect(denied.returncode == 1 and "denied" in denied.stderr, name + " resume needs the grant " + describe(denied))
+        other = h.root / "other"
+        other.mkdir()
+        denied = h.call("resume", "--commands", str(other), "--authorize-launch")
+        expect(denied.returncode == 1 and "denied" in denied.stderr, name + " another directory is refused " + describe(denied))
+        expect(h.snapshot() == stored and len(h.starts()) == before, name + " a refusal changes nothing")
+        done = h.call("resume", *h.grant())
+    elif point.startswith("after_receipt_commit"):
+        done = h.call("resume", *h.grant())
+    else:
+        # A command that may have run is decided without a grant.
+        done = h.call("resume")
+    after = len(h.starts())
+    if reserved_only or point.startswith("after_receipt_commit"):
+        expect(cause(done) == "succeeded" and after == 1, name + " runs exactly once " + describe(done))
+    elif repeatable:
+        expect(cause(done) == "succeeded" and after == before + 1, name + " is repeated " + describe(done))
+    else:
+        expect(cause(done) == "ambiguous" and after == before and done.returncode == 1,
+               name + " is never repeated " + describe(done))
+
+
+def case_crash_running(binary, scratch, repeatable):
+    """A real SIGKILL while the program runs."""
+    h = Home(binary, scratch, "running_%s" % repeatable)
+    plan = h.plan(h.recorder("sleep", 15, "say", "done", output="stdout", repeatable=repeatable))
+    child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(None), cwd=h.root,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wait_file(h.log)
+    child.kill()
+    child.wait(timeout=TIMEOUT)
+    pid = h.starts()[0]["pid"]
+    expect(group_gone([pid]), "the command dies with its owner")
+    done = h.call("resume", *h.grant())
+    if repeatable:
+        expect(cause(done) == "succeeded" and len(h.starts()) == 2, "a repeatable command repeats " + describe(done))
+    else:
+        expect(cause(done) == "ambiguous" and len(h.starts()) == 1, "it is not repeated " + describe(done))
+
+
+def case_attempt_cap(binary, scratch):
+    h = Home(binary, scratch, "cap")
+    plan = h.plan(h.recorder("say", "x", output="stdout", repeatable=True))
+    crashed(h, "after_dispatch:2", plan, "--max-steps", "2")
+    resumes = 0
+    while resumes < 60:
+        done = h.call("resume", *h.grant(), env={"RH_CRASH_POINT": "after_dispatch"})
+        if done.returncode != 42:
+            break
+        resumes += 1
+    attempts = int(view(done).get("highest_attempt", "0"))
+    # limit 2 plus the 32 replacements of the engine.
+    expect(cause(done) == "ambiguous" and attempts == 34 and not h.starts(),
+           "repeating is bounded: %d resumes %s" % (resumes, describe(done)))
+
+
+def case_refusals(binary, scratch):
+    h = Home(binary, scratch, "refusals")
+    plan = h.plan(h.recorder("say", "x"))
+
+    def refused(done, word, what):
+        expect(done.returncode != 0 and word in done.stderr + done.stdout, what + " " + describe(done))
+        expect(not any(p.name != "owner.lock" for p in h.store.iterdir()), what + " creates nothing")
+
+    refused(h.run(plan, grant=[]), "denied", "no --commands")
+    refused(h.run(plan, grant=["--commands", str(h.work)]), "usage", "no --authorize-launch")
+    plain = h.root / "plain.json"
+    plain.write_text('{"format":"noko-plan-1","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"s"}]}')
+    refused(h.run(str(plain)), "denied", "--commands for a plan without commands")
+    narrow = h.plan(h.recorder("say", "x"), extra={"agentSandbox": "read-only"})
+    refused(h.run(narrow), "access_unsupported node=c0 route=command agentSandbox=read-only", "read-only by node")
+    layered = h.root / "layered.json"
+    body = {"argv": ["/usr/bin/true"], "output": "status"}
+    layered.write_text(json.dumps({"format": "noko-plan-2", "id": "root", "extends": "base",
+        "nodes": [{"id": "c0", "kind": "command", "command": body}],
+        "bases": [{"id": "base", "entryStepId": "s",
+                   "nodes": [{"id": "s", "kind": "literal", "text": "x"},
+                             {"id": "c0", "kind": "command", "command": body, "agentSandbox": "read-only"}],
+                   "steps": [{"id": "s", "nodeId": "s"}, {"id": "c0", "nodeId": "c0"}],
+                   "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "c0"}}]}]}))
+    refused(h.run(str(layered)), "access_unsupported node=c0 route=command agentSandbox=read-only", "read-only by base")
+    secret = h.plan({"argv": ["/usr/bin/true"], "output": "status", "env": [{"name": "K", "secret": "MY_SECRET"}]})
+    refused(h.run(secret), "secret_missing node=c0 name=MY_SECRET", "a missing secret")
+    refused(h.run(secret, env={"MY_SECRET": "short"}), "secret_invalid node=c0 name=MY_SECRET", "a short secret")
+    refused(h.run(h.plan(h.recorder("say", "x")), "--pause-uncertain"), "usage", "--pause-uncertain with --commands")
+    expect(not h.starts(), "no refusal started a program")
+
+
+def case_plain_run(binary, scratch):
+    h = Home(binary, scratch, "plain")
+    plain = h.root / "plain.json"
+    plain.write_text('{"format":"noko-plan-1","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"s"}]}')
+    done = h.run(str(plain), grant=[])
+    expect(done.returncode == 0, "a plan without commands runs as before " + describe(done))
+    u = Home(binary, scratch, "unfinished")
+    done = u.run(str(plain), grant=[], env={"RH_CRASH_POINT": "after_reserve"})
+    if Path(binary).name != "noko":
+        expect(done.returncode == 42, "a plain run is interrupted " + describe(done))
+        resume = u.call("resume", *u.grant())
+        expect(resume.returncode == 1 and "denied" in resume.stderr, "--commands on a run without commands " + describe(resume))
+
+
+def case_secret(binary, scratch, killed):
+    h = Home(binary, scratch, "secret_%s" % killed)
+    actions = ["secret", "TOKEN"] + (["sleep", 30] if killed else ["err", "x", "exit", 5])
+    plan = h.plan(h.recorder(*actions, env=[{"name": "TOKEN", "secret": "MY_SECRET"}]))
+    env = {"MY_SECRET": SECRET}
+    if killed:
+        child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(env), cwd=h.root,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        wait_file(h.log)
+        listing = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT).stdout
+        child.kill()
+        out, err = child.communicate(timeout=TIMEOUT)
+        after = h.call("resume", *h.grant(), env=env)
+        output = out + err + (after.stdout + after.stderr).encode() + listing
+        expect(group_gone([h.starts()[0]["pid"]]), "the killed secret run leaves nothing")
+    else:
+        done = h.run(plan, env=env)
+        status = h.call("status")
+        output = (done.stdout + done.stderr + status.stdout + status.stderr).encode()
+        expect(cause(done) == "failed", "the secret command fails " + describe(done))
+        expect(any(b"value=" + b"*" * len(SECRET) in r for r in results(h)), "the secret is masked %r" % results(h))
+    expect(SECRET.encode() not in output, "no output or argument holds the secret")
+    expect(SECRET.encode() not in blobs(h), "no stored file holds the secret")
+
+
+def process(binary, scratch):
+    driver = Path(binary).name != "noko"
+    cases = [(case_values,), (case_branch,), (case_failures,), (case_parallel,), (case_refusals,), (case_plain_run,),
+             (case_secret, False), (case_secret, True), (case_crash_running, False), (case_crash_running, True)]
+    cases += [(case_stopping, how) for how in ("step_timeout", "run_deadline", "cancel", "sigint", "sigkill")]
+    cases.append((case_failed_sibling,))
+    if not driver:
+        cases.append((case_validate,))
+        cases.append((case_failed_alone,))
+    if driver:
+        points = ("after_reserve:2", "after_dispatch:2", "after_result_sync", "after_receipt_commit:2")
+        cases += [(case_crash, p, r) for p in points for r in (False, True)]
+        cases.append((case_attempt_cap,))
+        cases += [(case_gate_stop, how) for how in ("deadline", "lost", "cancel")]
+
+    def one(case):
+        try:
+            case[0](binary, scratch, *case[1:])
+        except Exception:
+            expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
+
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(one, cases))
+
+
+# ---------------------------------------------------------------- surfaces
+
+def case_gate_stop(driver, scratch, how):
+    """A passed or unreadable deadline or a cancel marker ends a repeatable
+    dispatched command without a grant. Another directory is still refused. The
+    driver's scripted clock decides, so no run can expire before the cut."""
+    h = Home(driver, scratch, "gate_" + how)
+    plan = h.plan(h.recorder("say", "done", output="stdout", repeatable=True))
+    crashed(h, "after_dispatch:2", plan)
+    env = None
+    evidence = h.root / "clock"
+    if how == "cancel":
+        marker = h.store / "h-0000000000000007" / "cancel"
+        marker.touch()
+        marker.chmod(0o600)
+    else:
+        stored = h.snapshot()
+        denied = h.call("resume")
+        expect(denied.returncode == 1 and "denied" in denied.stderr and h.snapshot() == stored,
+               how + " in native time still needs the grant " + describe(denied))
+        env = {"RH_FAKE_NOW": "exact" if how == "deadline" else "lost", "RH_FAKE_STRICT": "immediate",
+               "RH_FAKE_EVIDENCE": str(evidence), "RH_STORE": str(h.store), "RH_RUN_ID": "7"}
+    other = h.root / "other"
+    other.mkdir()
+    stored = h.snapshot()
+    denied = h.call("resume", "--commands", str(other), "--authorize-launch", env=env)
+    expect(denied.returncode == 1 and "denied" in denied.stderr and h.snapshot() == stored,
+           how + " another directory is refused without a change " + describe(denied))
+    done = h.call("resume", env=env)
+    expect(cause(done) == ("cancelled" if how == "cancel" else "timeout") and not h.starts(),
+           how + " stops without a grant " + describe(done))
+    if env:
+        mode = env["RH_FAKE_NOW"] + " 7 "
+        lines = evidence.read_text().splitlines() if evidence.exists() else []
+        expect(any(line.startswith(mode) for line in lines), how + " used the scripted clock %r" % lines[:3])
+    if how == "lost":
+        expect(len(view(done).get("terminal", {}).get("uncertain", [])) == 1,
+               how + " keeps the command uncertain " + describe(done))
+
+
+def case_surfaces(noko, scratch):
+    """Every other CLI surface refuses a command plan: no run and no start."""
+    h = Home(noko, scratch, "surfaces")
+    plan = h.plan(h.recorder("say", "x", output="stdout"))
+    (h.work / "agent").mkdir(mode=0o700)
+    agent = ["--authorize-launch", "--claude", "/usr/bin/true", "--workdir", str(h.work), "--home", str(h.work / "agent"),
+             "--model", "fixture-model"]
+    store = ["--store", str(h.store), "--run-id", "9"]
+
+    def call(args, fds=()):
+        env = h.env(None)
+        if fds:
+            fd_env(env, fds)
+        return subprocess.run([noko, *args], env=env, cwd=h.root, capture_output=True, text=True, pass_fds=fds,
+                              timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+
+    def refused(args, code, word, what):
+        done = call(args)
+        expect(done.returncode == code and word in done.stderr, what + " " + describe(done))
+        expect(not any(p.name != "owner.lock" for p in h.store.iterdir()) and not h.starts(), what + " creates nothing")
+
+    refused(["workflow", "run", plan], 1, "denied", "standalone")
+    refused(["workflow", "run", *agent, plan], 1, "denied", "standalone with an agent grant")
+    refused(["workflow", "run", "--file", plan], 1, "Admission Denied Command", "standalone --file")
+    refused(["workflow", "run", *h.grant(), plan], 2, "usage", "standalone --commands")
+    for name, flags in (("monitored", ["--stall-seconds", "60", "--max-replacements", "1"]),
+                        ("prompt", ["--stall-seconds", "60", "--max-replacements", "1", "--prompt-limit", "2",
+                                    "--retry-step-ceiling", "4", "--max-steps", "4", "--deadline-ms", "600000"])):
+        refused(["workflow", "run", *store, *h.grant(), *flags, plan], 2, "usage", name + " with --commands")
+        refused(["workflow", "run", *store, *agent, *flags, plan], 1, "denied", name + " with an agent grant")
+    refused(["workflow", "run", *store, "--durable-window", *h.grant(), plan], 2, "usage", "window with --commands")
+    refused(["workflow", "run", *store, "--durable-window", *agent, plan], 1, "denied", "window")
+    refused(["workflow", "run", *store, "--pause-uncertain", plan], 1, "denied", "--pause-uncertain")
+    refused(["workflow", "review-run", "--verify", "s", "--review", "s", "--repair", "s", "--accept", "s",
+             "--authorize-launch", "--review-driver", "/usr/bin/true", "--workdir", str(h.work),
+             "--home", str(h.root / "home"), plan], 1, "Admission Denied Command", "review run")
+
+    # Catalog start, call-step and event start run stored catalog snapshots
+    # only, and the catalog takes no command plan.
+    for part in ("config", "project"):
+        (h.root / part).mkdir(mode=0o700)
+    plain = '{"format":"noko-local-v1","id":"q","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"q"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}'
+    for name, text in (("q.json", plain), ("t.json", Path(plan).read_text())):
+        (h.root / "project" / name).write_text(text)
+        (h.root / "project" / name).chmod(0o600)
+    with fixture_fds(h.root) as fds:
+        def catalog(*args):
+            return call(["workflow", "catalog", *args], fds)
+
+        expect(catalog("init").returncode == 0, "the catalog is created")
+        control = catalog("import", "q", "q.json", "--request", "1" * 32, "--reason", "control")
+        expect(control.returncode == 0, "a plain plan is imported " + describe(control))
+        before = catalog("list").stdout
+        done = catalog("import", "t", "t.json", "--request", "2" * 32, "--reason", "command")
+        expect(done.returncode == 1 and "Invalid_Input" in done.stderr and catalog("list").stdout == before,
+               "the catalog refuses a command plan " + describe(done))
+
+    done = h.run(plan)
+    expect(cause(done) == "succeeded" and len(h.starts()) == 1, "the source run " + describe(done))
+    stored = h.snapshot()
+    rerun = ["workflow", "rerun", "--store", str(h.store), "--run-id", "8", "--from-run", "7", "--from-step", "c0"]
+    # Rerun admits its source without the command capability and reports that
+    # source as unreadable (rerun_selection select_run).
+    for args, code, word in ((rerun, 1, "bad_result"), ([*rerun, *h.grant()], 2, "usage")):
+        answer = call(args)
+        expect(answer.returncode == code and word in answer.stderr and h.snapshot() == stored and len(h.starts()) == 1,
+               "rerun from a command run " + describe(answer))
+
+
+def case_maintenance(noko, driver, scratch):
+    """Reconcile keeps command runs protected and still settles a later plain run."""
+    h = Home(driver, scratch, "maintenance")
+    profile = h.root / "profiles"
+    profile.mkdir(mode=0o700)
+    where = ["--profile-dir", str(profile), "--profile", "main"]
+
+    def call(*args):
+        return subprocess.run([noko, *args], env=h.env(None), cwd=h.root, capture_output=True, text=True,
+                              timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+
+    expect(call("config", "init", *where).returncode == 0, "the profile is created")
+    store = profile / "main" / "runs"
+    if not store.exists():
+        store.mkdir(mode=0o700)
+    plain = h.root / "plain.json"
+    plain.write_text('{"format":"noko-plan-1","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"hi"}],"steps":[{"id":"s","nodeId":"s"}]}')
+    command = h.plan(h.recorder("say", "x", output="stdout"))
+
+    def producer(run_id, grant, plan, point, limit):
+        argv = [h.binary, "run", "--store", str(store), "--run-id", run_id, *grant, *limit, plan]
+        return subprocess.run(argv, env=h.env({"RH_CRASH_POINT": point} if point else None), cwd=h.root,
+                              capture_output=True, text=True, timeout=TIMEOUT, stdin=subprocess.DEVNULL)
+
+    # noko reads the real clock here. Runs 1 and 3 must expire before the
+    # reconcile, run 2 must finish.
+    later = ["--deadline-ms", "20000"]
+    for run_id, grant, plan, point, limit in (("1", h.grant(), command, "after_dispatch:2", later),
+                                              ("2", h.grant(), command, None, []),
+                                              ("3", [], str(plain), "after_create", later)):
+        done = producer(run_id, grant, plan, point, limit)
+        expect(done.returncode == (42 if point else 0), "producer %s %s" % (run_id, describe(done)))
+    expired = time.monotonic() + 20.5
+    while time.monotonic() < expired:
+        time.sleep(0.1)
+
+    def command_files():
+        return {str(p.relative_to(store)): p.read_bytes() for name in ("%016x" % 1, "%016x" % 2)
+                for d in (name, "h-" + name) for p in sorted((store / d).rglob("*"))
+                if p.is_file() and p.name != "owner.lock"}
+
+    def rows(applied, reason):
+        return {"sessions": [{"sessionId": "1", "applied": False, "reason": "protected"},
+                             {"sessionId": "2", "applied": False, "reason": "protected"},
+                             {"sessionId": "3", "applied": applied, "reason": reason}]}
+
+    before = command_files()
+    for extra, want in (([], rows(False, "candidate")), (["--apply"], rows(True, "reconciled")),
+                        (["--apply"], rows(False, "protected"))):
+        done = call("session", "reconcile", *where, "--abandoned-after-hours", "0", *extra)
+        expect(done.returncode == 0 and view(done) == want, "reconcile %s %s" % (extra, describe(done)))
+    expect(command_files() == before and len(h.starts()) == 1, "the command runs are untouched")
+
+
+def noko_cases(noko, driver, scratch):
+    for case in (lambda: case_surfaces(noko, scratch), lambda: case_maintenance(noko, driver, scratch)):
+        case()
+
+
+# ---------------------------------------------------------------- records
+
+def restore(files, store):
+    for entry in files:
+        path = store / entry["path"]
+        if entry["dir"]:
+            path.mkdir(exist_ok=True)
+        else:
+            path.write_bytes(base64.b64decode(entry["data"]))
+    for entry in sorted(files, key=lambda e: -len(e["path"])):
+        os.chmod(store / entry["path"], int(entry["mode"], 8))
+
+
+def capture_store(store):
+    out = []
+    for path in sorted(store.rglob("*")):
+        out.append({"path": str(path.relative_to(store)), "mode": oct(path.stat().st_mode & 0o777),
+                    "dir": path.is_dir(), "data": None if path.is_dir() else base64.b64encode(path.read_bytes()).decode()})
+    return out
+
+
+def fixtures(driver, scratch):
+    """Writes the three command stores this binary produces."""
+    cases = {}
+    for name, command, point in (
+            ("finished", {"argv": ["/bin/cat"], "output": "stdout"}, None),
+            ("failed", {"argv": ["/bin/sh", "-c", "echo out; exit 3"], "output": "stdout"}, None),
+            ("dispatched", {"argv": ["/bin/cat"], "output": "stdout"}, "after_dispatch:2")):
+        h = Home(driver, scratch, "fixture_" + name)
+        h.work = Path("/")
+        plan = h.plan(command)
+        done = h.run(plan, env={"RH_CRASH_POINT": point} if point else None)
+        expect(done.returncode == (42 if point else 1 if name == "failed" else 0), name + " fixture run " + describe(done))
+        files = capture_store(h.store)
+        status = h.call("status")
+        resume = h.call("resume")
+        cases[name] = {"source": Path(plan).read_text(), "files": files,
+                       "status": [status.returncode, status.stdout, status.stderr],
+                       "resume": [resume.returncode, resume.stdout, resume.stderr]}
+    FIXTURES.mkdir(exist_ok=True)
+    (FIXTURES / "command-stores.json").write_text(json.dumps({"runId": "7", "cases": cases}, indent=1) + "\n")
+
+
+def decisions(text):
+    """What a resume decided, without the time dependent revision digest."""
+    v = json.loads(text) if text else {}
+    return (v.get("terminal"), [(r["key"], r["disposition"], r["failure"], r["output"]) for r in v.get("receipts", [])])
+
+
+def stored_runs(driver, scratch, label, old):
+    data = json.loads((FIXTURES / (label + "-stores.json")).read_text())
+    for name, case in data["cases"].items():
+        h = Home(driver, scratch, "%s_%s" % (label, name))
+        restore(case["files"], h.store)
+        status = h.call("status")
+        expect([status.returncode, status.stdout, status.stderr] == case["status"],
+               "%s %s: status bytes are unchanged %s" % (label, name, describe(status)))
+        grant = []
+        if label == "legacy" and '"agent"' in case["source"]:
+            grant = data["grant"]
+        unfinished = view(status).get("terminal") is None
+        resume = h.call("resume", *grant)
+        if not unfinished:
+            expect(resume.returncode == case["resume"][0] and decisions(resume.stdout) == decisions(case["resume"][1]),
+                   "%s %s: resume decides as stored %s" % (label, name, describe(resume)))
+        elif label == "legacy":
+            # The deadline of a stored run has passed and depends on the boot
+            # clock, so the base binary decides the same store now.
+            b = Home(old, scratch, "base_%s" % name)
+            restore(case["files"], b.store)
+            before = b.call("resume", *grant)
+            expect(resume.returncode == before.returncode and decisions(resume.stdout) == decisions(before.stdout),
+                   "%s %s: resume decides as the base binary %s / %s" % (label, name, describe(resume), describe(before)))
+        else:
+            now, then = decisions(resume.stdout), decisions(case["resume"][1])
+            expect(resume.returncode != 0 and now[1] == then[1] and (now[0] or {}).get("uncertain") == then[0]["uncertain"],
+                   "%s %s: the dispatched command stays uncertain %s" % (label, name, describe(resume)))
+        if label == "legacy":
+            definition = view(status).get("definition")
+            expect(definition == hashlib.sha256(case["source"].encode()).hexdigest(), name + " keeps its revision")
+
+
+def base_binary(scratch):
+    """The driver of the commit before command steps. Unavailable means failed."""
+    work = Path(tempfile.mkdtemp(prefix="base.", dir=scratch))
+    archive = subprocess.run(["git", "-C", str(ROOT), "archive", BASE_COMMIT, "odin"],
+                             capture_output=True, timeout=TIMEOUT)
+    if archive.returncode != 0:
+        raise RuntimeError("the base commit is unavailable: %r" % archive.stderr)
+    with tarfile.open(fileobj=io.BytesIO(archive.stdout)) as tar:
+        tar.extractall(work, filter="data")
+    (work / "vendor").symlink_to(ROOT / "vendor")
+    out = work / "driver"
+    built = subprocess.run(["odin", "build", str(work / "odin/runhost/tests/driver"), "-define:RUNHOST_DRIVER=true",
+                            "-out:" + str(out)], capture_output=True, text=True, timeout=TIMEOUT, cwd=work)
+    if built.returncode != 0:
+        raise RuntimeError("the base driver does not build: " + built.stderr[-800:])
+    return str(out)
+
+
+def records(driver, scratch):
+    old = base_binary(scratch)
+    stored_runs(driver, scratch, "legacy", old)
+    stored_runs(driver, scratch, "command", old)
+    h = Home(old, scratch, "old_plan")
+    plan = h.plan({"argv": ["/bin/cat"], "output": "stdout"})
+    done = h.run(plan, grant=[])
+    expect(done.returncode == 1 and "invalid_plan" in done.stderr, "the base binary refuses a new plan " + describe(done))
+    data = json.loads((FIXTURES / "command-stores.json").read_text())
+    for name, case in data["cases"].items():
+        h = Home(old, scratch, "old_" + name)
+        restore(case["files"], h.store)
+        before = h.snapshot()
+        for verb in ("status", "resume", "cancel"):
+            done = h.call(verb)
+            expect(done.returncode == 1 and "unsupported_validate" in done.stderr,
+                   "the base binary refuses the %s store on %s %s" % (name, verb, describe(done)))
+        expect(h.snapshot() == before, "the base binary leaves the %s store unchanged" % name)
+
+
+def one_case(name, binary, scratch):
+    """One named group, for the mutation controls."""
+    if name == "guard":
+        guard_cases(binary, Path(tempfile.mkdtemp(prefix="guard.", dir=scratch)))
+    elif name == "sigkill":
+        case_stopping(binary, scratch, "sigkill")
+    elif name == "refusals":
+        case_refusals(binary, scratch)
+    else:
+        case_crash(binary, scratch, "after_dispatch:2", name == "crash_repeatable")
+
+
+def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "case":
+        mode = "case " + sys.argv[2]
+        binary, scratch = str(Path(sys.argv[3]).resolve()), Path(sys.argv[4]).resolve()
+        scratch.mkdir(parents=True, exist_ok=True)
+        one_case(sys.argv[2], binary, scratch)
+    elif len(sys.argv) == 5 and sys.argv[1] == "noko":
+        mode = "noko"
+        noko, driver, scratch = (str(Path(a).resolve()) for a in sys.argv[2:])
+        scratch = Path(scratch)
+        scratch.mkdir(parents=True, exist_ok=True)
+        noko_cases(noko, driver, scratch)
+    elif len(sys.argv) == 4 and sys.argv[1] in ("pure", "records", "process", "fixtures"):
+        mode, binary, scratch = sys.argv[1], str(Path(sys.argv[2]).resolve()), Path(sys.argv[3]).resolve()
+        scratch.mkdir(parents=True, exist_ok=True)
+        {"pure": pure, "records": records, "process": process, "fixtures": fixtures}[mode](binary, scratch)
+    else:
+        sys.exit(__doc__)
+    print("command_steps %s: %d checks, %d failures" % (mode, checks, len(failures)))
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

@@ -28,10 +28,11 @@ encode_window_header :: proc (h: rs.Header) -> (out: [HEADER_BYTES]u8, ok: bool)
 }
 
 // Decode a version one header of any known version and report its mode. The
-// legacy decode_header accepts the normal and monitored versions only.
+// legacy decode_header accepts the normal and monitored versions only. Neither
+// accepts a command run, which only the journal readers open.
 decode_image_header :: proc (bytes: []u8) -> (h: rs.Header, mode: Image_Mode, ok: bool) {
 	header, contract, found, valid := decode_header_row(bytes)
-	if !valid || contract != .V1 {return {}, .Normal, false}
+	if !valid || contract != .V1 || header.commands {return {}, .Normal, false}
 	return header, found, true
 }
 
@@ -98,7 +99,7 @@ window_key_ok :: proc "contextless" (key: rs.Key, pin: Window_Pin) -> bool {
 // advances when the whole frame is accepted.
 @(private)
 scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u64, contract: Contract, mode: Image_Mode, pin: ^Window_Pin) -> (next: Digest, record: rs.Record, ok: bool) {
-	if !format_valid(contract, mode, header.monitored) {return {}, {}, false}
+	if !format_valid(contract, mode, header.monitored, header.commands) {return {}, {}, false}
 	digest: Digest
 	good: bool
 	if mode == .Window {

@@ -303,7 +303,7 @@ console_graph :: proc(slot: ^Console_Slot, i: int, key: Console_Key_Read, source
 		case .Literal: node.kind = "literal"
 		case .Pass: node.kind = "pass"
 		case .Fail: node.kind = "fail"
-		case .Agent: return
+		case .Agent, .Command: return
 		}
 		switch view.role {
 		case .Compute: node.role = "compute"

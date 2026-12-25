@@ -401,6 +401,10 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 @(private)
 worker_main :: proc(t: ^thread.Thread) {
 	job := (^Job)(t.data)
+	if job.command.run != nil {
+		job.command.run(job.command.ctx, job)
+		return
+	}
 	rc := (^Real_Ctx)(job.owner.host.ctx)
 	agent_job(job, rc.a)
 }

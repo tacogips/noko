@@ -126,6 +126,9 @@ Request :: struct {
 	durable_window: bool,
 	// Run and Resume only. Zero value means no prompt repair opt-in.
 	prompt:        Prompt_Options,
+	// Run and resume only. The route selector of command steps.
+	commands:      bool,
+	command_dir:   string, // borrows argv
 	// Run only: select the version two contract at creation. Never read on reopen.
 	pause_uncertain: bool,
 	// Reconcile only. Every field is parsed from canonical argv text.
@@ -257,10 +260,30 @@ View :: struct {
 	// "agentAccess" of the applied plan, empty for a plan without agents.
 	agent_access:    [ACCESS_JSON_MAX]u8,
 	agent_access_n:  int,
+	// The report of a failed command, without its output.
+	failures:        [fr.MAX_CONCURRENCY]Command_Failure,
+	failure_count:   int,
 	v2:              bool,
 	paused:          bool,
 	pending:         [MAX_PENDING]Pending_View,
 	pending_count:   int,
+}
+
+COMMAND_METADATA_BYTES :: 192
+
+Command_Failure :: struct {
+	key:  rs.Key,
+	text: [COMMAND_METADATA_BYTES]u8,
+	n:    int,
+}
+
+// The node and variable NAME behind a secret refusal. Never a value.
+Command_Detail :: struct {
+	set:      bool,
+	node:     [128]u8,
+	node_len: int,
+	name:     [128]u8,
+	name_len: int,
 }
 
 // One unresolved dispatch with the chain digest of its Dispatch frame, which
@@ -302,6 +325,8 @@ Report :: struct {
 	reconciled: bool,
 	// Set with code access_unsupported: the refused node, route and level.
 	access:     Access_Detail,
+	// Set with codes secret_missing and secret_invalid.
+	command:    Command_Detail,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in

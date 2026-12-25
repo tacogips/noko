@@ -39,10 +39,12 @@ contract_known :: proc "contextless" (c: Contract) -> bool {return c == .V1 || c
 // The only supported (contract, image mode, monitored) rows. Every other
 // combination, including unknown enum values, is refused.
 @(private)
-format_valid :: proc "contextless" (contract: Contract, mode: Image_Mode, monitored: bool) -> bool {
+format_valid :: proc "contextless" (contract: Contract, mode: Image_Mode, monitored: bool, commands := false) -> bool {
 	switch contract {
-	case .V1: return mode == .Normal || (mode == .Window && !monitored)
-	case .V2: return mode == .Normal && !monitored
+	case .V1:
+		if commands {return mode == .Normal && !monitored}
+		return mode == .Normal || (mode == .Window && !monitored)
+	case .V2: return mode == .Normal && !monitored && !commands
 	}
 	return false
 }
@@ -50,8 +52,11 @@ format_valid :: proc "contextless" (contract: Contract, mode: Image_Mode, monito
 // Encode only validated metadata of a normal image. The default is the exact
 // version-one layout. A version two header is never monitored.
 encode_header :: proc (h: rs.Header, contract := Contract.V1) -> (out: [HEADER_BYTES]u8, ok: bool) {
-	if !format_valid(contract, .Normal, h.monitored) {return {}, false}
-	return encode_header_wire(h, header_magic(contract), HEADER_VERSION_MONITORED if h.monitored else wire_version(contract))
+	if !format_valid(contract, .Normal, h.monitored, h.commands) {return {}, false}
+	version := wire_version(contract)
+	if h.monitored {version = HEADER_VERSION_MONITORED}
+	if h.commands {version = HEADER_VERSION_COMMAND}
+	return encode_header_wire(h, header_magic(contract), version)
 }
 
 // The version is part of the hashed header bytes. The caller names the version
@@ -60,7 +65,7 @@ encode_header :: proc (h: rs.Header, contract := Contract.V1) -> (out: [HEADER_B
 @(private)
 encode_header_version :: proc (h: rs.Header, version: u16) -> (out: [HEADER_BYTES]u8, ok: bool) {
 	if version == IMAGE_VERSION_NORMAL {return encode_header(h)}
-	if version != IMAGE_VERSION_WINDOW || h.monitored {return {}, false}
+	if version != IMAGE_VERSION_WINDOW || h.monitored || h.commands {return {}, false}
 	return encode_header_wire(h, header_magic(.V1), u64(version))
 }
 
@@ -83,10 +88,11 @@ encode_header_wire :: proc (h: rs.Header, magic: string, wire: u64) -> (out: [HE
 	return out, true
 }
 
-// Accept only a version-one header. No partial header escapes on failure.
+// Accept only a version-one header without a command step: versions 1 and 2.
+// No partial header escapes on failure.
 decode_header :: proc (bytes: []u8) -> (h: rs.Header, ok: bool) {
 	header, contract, valid := decode_header_any(bytes)
-	if !valid || contract != .V1 {return {}, false}
+	if !valid || contract != .V1 || header.commands {return {}, false}
 	return header, true
 }
 
@@ -98,8 +104,8 @@ decode_header_any :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, ok
 	return header, found, true
 }
 
-// The one full-row header decoder. The V1 tag admits the normal, monitored and
-// window versions. The V2 tag admits only version 2 and is never monitored.
+// The one full-row header decoder. The V1 tag admits the normal, monitored,
+// window and command versions. The V2 tag admits only version 2 and is never monitored.
 @(private)
 decode_header_row :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, mode: Image_Mode, ok: bool) {
 	if len(bytes) != HEADER_BYTES || get_le(bytes[10:12]) != FRAME_BYTES {return {}, {}, {}, false}
@@ -113,6 +119,7 @@ decode_header_row :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, mo
 	case version == wire_version(contract):
 	case contract == .V1 && version == HEADER_VERSION_MONITORED: h.monitored = true
 	case contract == .V1 && version == u64(IMAGE_VERSION_WINDOW): mode = .Window
+	case contract == .V1 && version == HEADER_VERSION_COMMAND: h.commands = true
 	case: return {}, {}, {}, false
 	}
 	digest := hash_bytes(bytes[:112])

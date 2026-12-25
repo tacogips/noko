@@ -33,16 +33,18 @@ replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, sta
 	rec, decoded := read_record_body(c.data[offset+14:offset+1056], c.contract)
 	if !decoded {c.reason = .Corrupt; return {}, nil, .Failed}
 	c.next_rev += 1
-	if rec.event.op == .Complete && rec.event.outcome == .Success && fr.plan_node_kind(c.plan, rec.event.key.ticket.step) == .Agent {
-		if rec.closed_count != 1 || rec.closed[0].ticket != rec.event.key.ticket || rec.closed[0].attempt != rec.event.key.attempt || rec.closed[0].disposition != .Success || rec.closed[0].output.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
+	ref, needed, shaped := rs.record_payload(c.plan, c.header, rec)
+	if !shaped {c.reason = .Corrupt; return {}, nil, .Failed}
+	if needed {
+		if ref.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
 		if c.reader == nil {c.reason = .Missing_Result; return {}, nil, .Failed}
 		// Never expose bytes from an earlier result to a subsequent reader.
 		mem.zero_explicit(raw_data(c.buffer[:]), len(c.buffer))
-		n, rstatus := c.reader(c.rctx, rec.event.key, rec.closed[0].output, c.buffer[:])
+		n, rstatus := c.reader(c.rctx, rec.event.key, ref, c.buffer[:])
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
-		if n < 0 || n != int(rec.closed[0].output.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
+		if n < 0 || n != int(ref.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
 		payload = c.buffer[:n]
-		if !fr.text_valid(payload) || hash_bytes(payload) != rec.closed[0].output.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
+		if !fr.text_valid(payload) || hash_bytes(payload) != ref.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
 	return rec, payload, .Next
 }

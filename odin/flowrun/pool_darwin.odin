@@ -191,7 +191,9 @@ effect_pool_begin_evidence :: proc(
 		// authority an earlier live worker is still reading.
 		pool.grant_copies[k] = grant^
 		job.grant = &pool.grant_copies[k]
-		// A turn job may have used this slot before.
+		// A turn or command job may have used this slot before.
+		job.command = {}
+		job.command_failed = false
 		job.turn = nil
 		job.bind = nil
 		job.owner = pool.rn

@@ -29,7 +29,7 @@ Location :: struct {
 	count: u32,
 }
 
-Denial :: enum u8 {None, Role, Dependency, Agent}
+Denial :: enum u8 {None, Role, Dependency, Agent, Command}
 
 Diagnostic :: struct {
 	denial: Denial,
@@ -60,7 +60,7 @@ safe_field :: proc(key: string) -> string {
 		"maxIssues","name","type","default","nodeId","input","failurePolicy","kind","placement","role","text",
 		"param","value","fromStepId","target","toStepId","equals","otherwise","targetStepId","joinStepId",
 		"fanoutDecl","items","concurrency","window","question","item","prompt","response","required",
-		"agentSandbox",
+		"agentSandbox","command","argv","cwd","env","timeoutMs","output","accept","repeatable","secret",
 	}) {
 		if name == key {return name}
 	}
@@ -175,7 +175,7 @@ prepare_diagnostic :: proc(p: ^Preparation, e: Prepare_Error) -> (d: Diagnostic)
 // buffer makes short destinations and invalid externally-constructed values
 // fail without modifying the destination or allocating.
 format_diagnostic :: proc(d: Diagnostic, dst: []u8) -> (int, bool) {
- if int(d.code) > int(Code.Unsupported_Access) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Agent) {return 0, false}
+ if int(d.code) > int(Code.Unsupported_Access) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Command) {return 0, false}
  buf: [8192]u8
  n := len(fmt.bprintf(buf[:], "%v %v %v ", d.phase, d.code, d.denial))
  ok: bool

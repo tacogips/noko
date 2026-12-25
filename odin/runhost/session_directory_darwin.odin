@@ -245,7 +245,7 @@ directory_question_id :: proc(source: []u8, a: mem.Allocator, row: ^sd.Row) -> b
 // The reopen admission of the stored source, then the id of the admitted plan.
 @(private)
 directory_workflow :: proc(source: []u8, info: Binding_Info, pin: Maybe([32]u8), a: mem.Allocator, row: ^sd.Row) -> bool {
-	ad, qplan, code := admit_or_question(source, true, a, info.version)
+	ad, qplan, code := admit_or_question(source, true, a, info.version, info.header.commands)
 	if len(code) != 0 {return false}
 	defer {
 		admitted_release(&ad)
