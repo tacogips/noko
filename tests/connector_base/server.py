@@ -15,9 +15,10 @@ def reply(status=200, body=b"", headers=(), **extra):
 
 
 class Server:
-    def __init__(self, cert, key, script=None, silent_handshake=False):
+    def __init__(self, cert, key, script=None, silent_handshake=False, arrived=None):
         self.script = script if script is not None else [reply()]
         self.silent_handshake = silent_handshake
+        self.arrived = arrived  # file to create once the client is where the case wants it
         self.requests = []
         self.connections = 0
         self.lock = threading.Lock()
@@ -47,6 +48,10 @@ class Server:
     def __exit__(self, *_):
         self.close()
 
+    def _announce(self):
+        if self.arrived is not None:
+            self.arrived.touch()
+
     def _accept(self):
         while not self.stop.is_set():
             try:
@@ -65,6 +70,7 @@ class Server:
         try:
             raw.settimeout(20)
             if self.silent_handshake:
+                self._announce()
                 self.stop.wait(15)
                 return
             with self.context.wrap_socket(raw, server_side=True) as conn:
@@ -99,6 +105,7 @@ class Server:
         with self.lock:
             index = len(self.requests)
             self.requests.append(request)
+        self._announce()
         action = self.script(request) if callable(self.script) else self.script[min(index, len(self.script) - 1)]
         if action.get("delay"):
             self.stop.wait(action["delay"])
