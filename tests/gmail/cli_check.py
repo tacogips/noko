@@ -402,8 +402,11 @@ def main():
         (["thread", "get", "--account", "acct1", "--id", "thread-1"], 3, "denied"),
         (["threads", "list", "--account", "acct1", "--first", "2"], 3, "denied"),
         (["attachment", "get", "--account", "acct1", "--message", "na", "--id", "att-note"], 3, "denied"),
-        (["send", "--account", "acct1"], 3, "denied"),
-        (["draft"], 3, "denied"),
+        # The write words belong to the shipped command (noko-gmail-write.md):
+        # alone they name no command, and a send needs --allow-send.
+        (["send", "--account", "acct1"], 2, "missing"),
+        (["draft"], 2, "missing"),
+        (["send", "draft", "--id", "d1"], 3, "denied"),
         (["message", "get", "--account", "acct1", "--id", "../other"], 2, "invalid"),
         (["message", "get", "--account", "acct1", "--id", "a?fields=all"], 2, "invalid"),
         (["attachment", "get", "--account", "acct1", "--id", "att-note"], 2, "invalid"),
@@ -420,7 +423,7 @@ def main():
 
     for args, code, status in routes:
         rc, out, err = ship(*args)
-        explained = status == "denied" and args[0] not in ("send", "draft") or args[:1] == ["digest"]
+        explained = status == "denied" or args[:1] == ["digest"]
         expect(rc == code and status_of(out) == status, f"shipping {args} gave {rc} {out!r} {err!r}")
         expect(one_line(err) if explained else err == "", f"shipping {args} wrote {err!r}")
         expect(TOKEN not in out + err, "shipping output leaked the token")

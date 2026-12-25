@@ -109,7 +109,6 @@ depth_ok :: proc(body: []u8) -> bool {
 	return max_depth <= MAX_JSON_DEPTH && depth == 0
 }
 
-@(private)
 parse_object :: proc(body: []u8, cap: int, allocator: mem.Allocator) -> (v: json.Value, obj: json.Object, ok: bool) {
 	if len(body) == 0 || len(body) > cap || !depth_ok(body) || !keys_unique(body) {return nil, nil, false}
 	value, err := json.parse(body, .JSON, true, allocator)
@@ -125,7 +124,6 @@ parse_object :: proc(body: []u8, cap: int, allocator: mem.Allocator) -> (v: json
 	return value, o, true
 }
 
-@(private)
 string_field :: proc(o: json.Object, name: string) -> (s: string, ok: bool) {
 	v, found := o[name]
 	if !found {return "", false}
@@ -136,7 +134,6 @@ string_field :: proc(o: json.Object, name: string) -> (s: string, ok: bool) {
 
 // An absent field reads as "" with found false. A present value that is not a
 // string is refused.
-@(private)
 optional_string :: proc(o: json.Object, name: string) -> (s: string, found, ok: bool) {
 	v, has := o[name]
 	if !has {return "", false, true}

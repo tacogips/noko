@@ -1,0 +1,745 @@
+#+build darwin
+// Drafts and sending: the files of the request, the one procedure that writes
+// to Gmail, the upload, and the run of one command. The host supplies the
+// transport, the bearer and its renewal through gmail.Env. No thread is
+// started here.
+package connector_gmailwrite
+
+import "base:intrinsics"
+import "core:crypto"
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:time"
+import gmail "../gmail"
+import registry "../registry"
+import transport "../transport"
+
+// Both must be true before anything is sent.
+Permit :: struct {
+	asked, granted: bool, // --allow-send, and the stored gmail.send scope
+}
+
+// Filled in place and not moved: the allocator of the arena points into it.
+Prepared :: struct {
+	req:   Request,
+	mail:  Mail, // lifetime: points into arena
+	arena: virtual.Arena, // owned; released by prepared_destroy
+	open:  bool,
+}
+
+Result :: struct {
+	st:      gmail.Status,
+	unknown: bool, // a write may have happened
+	trouble: Trouble,
+}
+
+@(private)
+PREFIX :: "https://gmail.googleapis.com/gmail/v1/users/me/"
+@(private)
+UPLOAD_PREFIX :: "https://gmail.googleapis.com/upload/gmail/v1/users/me/"
+@(private)
+LOCATION_PREFIX :: "https://gmail.googleapis.com/"
+@(private)
+MAX_LOCATION :: 4096
+
+@(private)
+has_mail :: proc(op: Operation) -> bool {
+	#partial switch op {
+	case .Draft_Create, .Draft_Update, .Draft_Reply, .Draft_Forward, .Send_Message, .Send_Reply, .Send_Forward:
+		return true
+	}
+	return false
+}
+
+@(private)
+is_reply :: proc(op: Operation) -> bool {
+	return op == .Draft_Reply || op == .Send_Reply
+}
+
+@(private)
+is_forward :: proc(op: Operation) -> bool {
+	return op == .Draft_Forward || op == .Send_Forward
+}
+
+prepared_destroy :: proc(p: ^Prepared) {
+	if p.open {virtual.arena_destroy(&p.arena)}
+	p^ = {}
+}
+
+@(private)
+Read_Problem :: enum u8 {
+	None,
+	Failed, // cannot be opened or read, or is not a regular file
+	Too_Large,
+	Memory,
+}
+
+// One read that rides out EINTR and a descriptor that is not ready.
+@(private)
+read_some :: proc(fd: posix.FD, buf: []u8) -> (n: int, ok: bool) {
+	for {
+		got := posix.read(fd, raw_data(buf), uint(len(buf)))
+		if got >= 0 {return int(got), true}
+		#partial switch posix.errno() {
+		case .EINTR:
+		case .EAGAIN:
+			time.sleep(10 * time.Millisecond)
+		case:
+			return 0, false
+		}
+	}
+}
+
+// Standard input, at most limit bytes, copied into a.
+@(private)
+read_stdin :: proc(limit: int, a: mem.Allocator) -> (data: []u8, problem: Read_Problem) {
+	gathered, gerr := make([dynamic]u8, 0, 4096, context.allocator)
+	if gerr != nil {return nil, .Memory}
+	defer delete(gathered)
+	chunk: [64 * 1024]u8
+	for {
+		n, ok := read_some(posix.FD(0), chunk[:])
+		if !ok {return nil, .Failed}
+		if n == 0 {break}
+		if len(gathered) + n > limit {return nil, .Too_Large}
+		if _, err := append(&gathered, ..chunk[:n]); err != nil {return nil, .Memory}
+	}
+	out, err := make([]u8, len(gathered), a)
+	if err != nil {return nil, .Memory}
+	copy(out, gathered[:])
+	return out, .None
+}
+
+// A regular file of at most limit bytes, read into a. With stdin, "-" reads
+// descriptor 0 instead and needs no file.
+@(private)
+read_input :: proc(path: string, limit: int, stdin: bool, a: mem.Allocator) -> (data: []u8, problem: Read_Problem) {
+	if stdin && path == "-" {return read_stdin(limit, a)}
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil {return nil, .Memory}
+	fd := posix.open(cpath, {.CLOEXEC, .NONBLOCK})
+	if fd < 0 {return nil, .Failed}
+	defer posix.close(fd)
+	info: posix.stat_t
+	if posix.fstat(fd, &info) != .OK || !posix.S_ISREG(info.st_mode) || info.st_size < 0 {return nil, .Failed}
+	if i64(info.st_size) > i64(limit) {return nil, .Too_Large}
+	size := int(info.st_size)
+	// One byte more, so that a file that grows is noticed.
+	buf, err := make([]u8, size + 1, a)
+	if err != nil {return nil, .Memory}
+	n := 0
+	for n < len(buf) {
+		got, ok := read_some(fd, buf[n:])
+		if !ok {return nil, .Failed}
+		if got == 0 {break}
+		n += got
+	}
+	if n > size {return nil, .Failed}
+	return buf[:n], .None
+}
+
+@(private)
+content_type_of :: proc(name: string) -> string {
+	at := strings.last_index_byte(name, '.')
+	if at < 0 {return "application/octet-stream"}
+	ending := name[at + 1:]
+	table := [?][2]string {
+		{"pdf", "application/pdf"},
+		{"txt", "text/plain"},
+		{"csv", "text/csv"},
+		{"html", "text/html"},
+		{"json", "application/json"},
+		{"png", "image/png"},
+		{"jpg", "image/jpeg"},
+		{"jpeg", "image/jpeg"},
+		{"gif", "image/gif"},
+		{"zip", "application/zip"},
+		{"ics", "text/calendar"},
+		{"docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"},
+		{"xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"},
+		{"pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"},
+	}
+	for row in table {
+		if strings.equal_fold(ending, row[0]) {return row[1]}
+	}
+	return "application/octet-stream"
+}
+
+@(private)
+status_of_trouble :: proc(t: Trouble) -> gmail.Status {
+	#partial switch t.problem {
+	case .None:         return .Ok
+	case .Memory:       return .Storage
+	case .Original_Raw: return .Bad_Response
+	}
+	return .Invalid
+}
+
+// The files of --attach, added to the mail.
+@(private)
+add_files :: proc(p: ^Prepared, a: mem.Allocator) -> Trouble {
+	req := &p.req
+	total := len(p.mail.text)
+	for part in p.mail.attachments {total += len(part.bytes)}
+	if total > MAX_MESSAGE {return {.Too_Large, ""}}
+	if len(p.mail.attachments) + req.attach_n > MAX_ATTACHMENTS {return {.Mail_Field, "attachments"}}
+	if req.attach_n == 0 {return {}}
+	parts, err := make([]Attachment, len(p.mail.attachments) + req.attach_n, a)
+	if err != nil {return out_of_memory()}
+	n := copy(parts, p.mail.attachments)
+	for path in req.attach[:req.attach_n] {
+		name := path[strings.last_index_byte(path, '/') + 1:]
+		if !valid_file_name(name) {return {.Attachment_Name, name}}
+		data, problem := read_input(path, MAX_MESSAGE - total, false, a)
+		switch problem {
+		case .None:
+		case .Failed:    return {.Attachment_File, path}
+		case .Too_Large: return {.Too_Large, ""}
+		case .Memory:    return out_of_memory()
+		}
+		total += len(data)
+		parts[n] = {name, content_type_of(name), data}
+		n += 1
+	}
+	p.mail.attachments = parts[:n]
+	return {}
+}
+
+// Checks the permission flag, the mail file, the attachments and the size of
+// the message. It opens no credential store and sends nothing. p starts zeroed.
+// req borrows from the arguments, which must outlive p.
+prepare :: proc(req: Request, p: ^Prepared) -> (gmail.Status, Trouble) {
+	p.req = req
+	if sends(req.op) && !req.allow_send && MUTANT != "flag_ignored" {
+		return .Denied, {.No_Permission, ""}
+	}
+	if !has_mail(req.op) {return .Ok, {}}
+	if virtual.arena_init_growing(&p.arena) != nil {return .Storage, out_of_memory()}
+	p.open = true
+	a := virtual.arena_allocator(&p.arena)
+	data, problem := read_input(req.mail, MAX_MAIL_FILE, true, a)
+	switch problem {
+	case .None:
+	case .Failed, .Too_Large: return .Invalid, {.Mail_File, req.mail}
+	case .Memory:             return .Storage, out_of_memory()
+	}
+	needs_subject := req.op == .Draft_Create || req.op == .Draft_Update || req.op == .Send_Message
+	trouble: Trouble
+	p.mail, trouble = mail_parse(data, needs_subject, a)
+	if trouble.problem != .None {return status_of_trouble(trouble), trouble}
+	trouble = add_files(p, a)
+	if trouble.problem != .None {return status_of_trouble(trouble), trouble}
+	// Refused now, before an original is fetched. A reply or forward replaces
+	// the subject, so it is left out here.
+	trial := p.mail
+	if is_reply(req.op) || is_forward(req.op) {trial.subject = ""}
+	boundary: [37]u8
+	for &c in boundary {c = 'x'}
+	_, trouble = mime_measure(&trial, string(boundary[:]))
+	if trouble.problem != .None {return status_of_trouble(trouble), trouble}
+	return .Ok, {}
+}
+
+// ---------------------------------------------------------------------------
+// The one write.
+
+@(private)
+Verb :: enum u8 {
+	Post,
+	Put,
+	Delete,
+}
+
+// The field type of transport.Request.headers, which a connector may not import
+// from the HTTP client.
+@(private)
+Field :: intrinsics.type_elem_type(type_of(transport.Request{}.headers))
+
+@(private)
+Call :: struct {
+	verb:    Verb,
+	url:     string, // complete; never a secret of ours, but an upload address is private
+	body:    []u8,
+	headers: []Field,
+	sending: bool, // part of a send
+	upload:  bool, // part of an upload session, which the upload machine repeats
+}
+
+@(private)
+is_cancelled :: proc(env: ^gmail.Env) -> bool {
+	return env.cancel != nil && sync.atomic_load(&env.cancel.flag) != 0
+}
+
+@(private)
+refusal_status :: proc(env: ^gmail.Env, code: transport.Code, status: int) -> gmail.Status {
+	switch {
+	case status == 401:
+		return .Auth
+	case status == 403:
+		return .Http if env.reason == .Rate else .Auth
+	case status != 0:
+		return .Http
+	case code == .Cancelled:
+		return .Cancelled
+	case code == .Timeout:
+		return .Timeout
+	}
+	return .Transport
+}
+
+// The only procedure that writes to Gmail. A request whose path ends in /send,
+// and every request of a send, leaves only with a complete permit. It is
+// repeated once after a 401, when Gmail did nothing, with a renewed token.
+// resp is owned by the caller (transport.response_destroy). unsent: nothing
+// left this process.
+@(private)
+mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Response, o: Outcome, st: gmail.Status, unsent: bool) {
+	path := c.url
+	if at := strings.index_byte(path, '?'); at >= 0 {path = path[:at]}
+	if (c.sending || strings.has_suffix(path, "/send")) && MUTANT != "update_sends" {
+		if !permit.asked || !permit.granted {return {}, .Refused, .Denied, true}
+	}
+	if env.client == nil {return {}, .Refused, .Unimplemented, true}
+	rejected := false
+	for attempt in 0 ..< 2 {
+		env.http, env.reason = 0, .None
+		if env.renew != nil {
+			if rst := env.renew(env, rejected); rst != .Ok {return {}, .Refused, rst, true}
+		}
+		if is_cancelled(env) {return {}, .Refused, .Cancelled, true}
+		family, found := registry.find("gmail-write")
+		if !found {return {}, .Refused, .Unimplemented, true}
+		// A minute, and a second for each started 64 KiB of the body.
+		limit := 60 * time.Second + time.Duration((len(c.body) + 65535) / 65536) * time.Second
+		limits := transport.default_limits()
+		limits.body = MAX_ANSWER
+		limits.error_body = gmail.MAX_ERROR_BODY
+		limits.connect, limits.idle = 30 * time.Second, 30 * time.Second
+		limits.head, limits.total = limit, limit
+		limits.redirects, limits.attempts = 0, 1
+		req := transport.Request {
+			url        = c.url,
+			headers    = c.headers,
+			limits     = limits,
+			cancel     = env.cancel,
+			credential = transport.Credential{host = family.credential_hosts[0], header = "Authorization", prefix = "Bearer ", value = env.bearer},
+		}
+		switch c.verb {
+		case .Post:   req.method = .POST
+		case .Put:    req.method = .PUT
+		case .Delete: req.method = .DELETE
+		}
+		if len(c.body) > 0 {req.body = c.body}
+		answer, failure := transport.perform(env.client, req)
+		status := failure.status
+		if failure.code == .None {status = answer.status}
+		env.http = status
+		if status >= 400 {env.reason = gmail.reason_of_body(status, answer.body)}
+		if failure.code == .Rate_Limited {env.reason = .Rate}
+		o = outcome_of(failure.code, status, failure.delivery)
+		not_sent := failure.code != .None && failure.delivery == .Not_Sent
+		if status == 401 && attempt == 0 && env.renew != nil {
+			transport.response_destroy(&answer)
+			rejected = true
+			continue
+		}
+		when MUTANT == "repeat_unknown" {
+			if o == .Unknown && attempt == 0 && !c.upload && !is_cancelled(env) {
+				transport.response_destroy(&answer)
+				continue
+			}
+		}
+		switch o {
+		case .Accepted: st = .Ok
+		case .Refused:  st = refusal_status(env, failure.code, status)
+		case .Unknown:
+			st = failure.code == .Cancelled ? .Cancelled : failure.code == .Timeout ? .Timeout : status != 0 ? .Http : .Transport
+		}
+		return answer, o, st, not_sent
+	}
+	// The second attempt always returns above.
+	return {}, .Refused, .Auth, false
+}
+
+// ---------------------------------------------------------------------------
+// The upload.
+
+// "bytes=0-K" of a 308: the K+1 bytes that Gmail holds.
+@(private)
+range_held :: proc(value: string) -> (int, bool) {
+	if !strings.has_prefix(value, "bytes=0-") {return 0, false}
+	digits := value[len("bytes=0-"):]
+	if len(digits) < 1 || len(digits) > 12 {return 0, false}
+	n := 0
+	for c in transmute([]u8)digits {
+		if c < '0' || c > '9' {return 0, false}
+		n = n * 10 + int(c - '0')
+	}
+	return n + 1, true
+}
+
+@(private)
+valid_location :: proc(s: string) -> bool {
+	if len(s) > MAX_LOCATION || !strings.has_prefix(s, LOCATION_PREFIX) {return false}
+	for c in transmute([]u8)s {
+		if c < 0x21 || c > 0x7e || c == '#' {return false}
+	}
+	return true
+}
+
+// One second before a question, watching for a cancel.
+@(private)
+wait_before_ask :: proc(env: ^gmail.Env) {
+	for _ in 0 ..< 20 {
+		if is_cancelled(env) {return}
+		time.sleep(50 * time.Millisecond)
+	}
+}
+
+// Opens a session and sends the message in one piece, asking after a lost
+// answer. resp is the accepted answer, owned by the caller.
+@(private)
+upload_run :: proc(env: ^gmail.Env, permit: Permit, verb: Verb, url: string, metadata, mime: []u8, sending: bool) -> (resp: transport.Response, st: gmail.Status, unknown: bool) {
+	length_text: [20]u8
+	opening := [?]Field {
+		{"Content-Type", "application/json; charset=UTF-8"},
+		{"X-Upload-Content-Type", "message/rfc822"},
+		{"X-Upload-Content-Length", fmt.bprintf(length_text[:], "%d", len(mime))},
+	}
+	answer, o, ost, _ := mutate(env, permit, {verb = verb, url = url, body = metadata, headers = opening[:], sending = sending, upload = true})
+	// Opening a session sends no mail, so nothing here is uncertain.
+	if o != .Accepted {
+		transport.response_destroy(&answer)
+		return {}, ost == .Ok ? .Transport : ost, false
+	}
+	location, has_location := transport.header(&answer, "location")
+	if !has_location || !valid_location(location) {
+		transport.response_destroy(&answer)
+		return {}, .Bad_Response, false
+	}
+	// lifetime: this copy is owned here, because location points into answer.
+	address, cerr := strings.clone(location, context.allocator)
+	transport.response_destroy(&answer)
+	if cerr != nil {return {}, .Storage, false}
+	defer delete(address, context.allocator)
+
+	u := Upload{total = len(mime), requests = 1}
+	step := Upload_Step.Send
+	last_status := gmail.Status.Transport
+	last_unknown := false
+	range_text: [64]u8
+	for {
+		body: []u8
+		content_range: string
+		#partial switch step {
+		case .Send:
+			body = mime[u.offset:]
+			content_range = fmt.bprintf(range_text[:], "bytes %d-%d/%d", u.offset, u.total - 1, u.total)
+		case .Ask:
+			wait_before_ask(env)
+			content_range = fmt.bprintf(range_text[:], "bytes */%d", u.total)
+		case .Refused:
+			return {}, last_status, false
+		case .Unknown:
+			return {}, last_status, true
+		}
+		if is_cancelled(env) {
+			return {}, .Cancelled, u.unsure || last_unknown
+		}
+		headers := [?]Field{{"Content-Type", "message/rfc822"}, {"Content-Range", content_range}}
+		piece, outcome, pst, unsent := mutate(env, permit, {verb = .Put, url = address, body = body, headers = headers[:], sending = sending, upload = true})
+		event := Upload_Event{kind = .Refused}
+		switch {
+		case outcome == .Accepted:
+			event.kind = .Done
+		case env.http == 308:
+			event.kind = .Lost
+			value, has_range := transport.header(&piece, "range")
+			if !has_range {
+				event = {kind = .Incomplete}
+			} else if held, ok := range_held(value); ok {
+				event = {kind = .Incomplete, have = held}
+			}
+		case unsent:
+			// A token or permit that is gone will not come back within this run.
+			if pst != .Transport && pst != .Timeout && pst != .Cancelled {
+				transport.response_destroy(&piece)
+				return {}, pst, u.unsure
+			}
+			event.kind = .Unsent
+		case outcome == .Unknown:
+			event.kind = .Lost
+		}
+		last_unknown = outcome == .Unknown
+		next, following := upload_next(u, event)
+		u, step = next, following
+		// A cancel ends the upload at once, unless the mail was accepted.
+		if step != .Accepted && is_cancelled(env) {
+			transport.response_destroy(&piece)
+			return {}, .Cancelled, u.unsure || last_unknown
+		}
+		// A limit of requests has no answer to report.
+		if event.kind == .Refused {
+			last_status = pst
+		} else {
+			last_status = .Transport
+		}
+		if step == .Accepted {return piece, .Ok, false}
+		transport.response_destroy(&piece)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The run of one command.
+
+@(private)
+result_of :: proc(t: Trouble) -> Result {
+	return {st = status_of_trouble(t), trouble = t}
+}
+
+@(private)
+encoded_mask :: proc(mask: string) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	gmail.encode_query_value(&b, mask)
+	return strings.to_string(b)
+}
+
+@(private)
+drafts_target :: proc(req: Request) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, gmail.API_PREFIX)
+	strings.write_string(&b, "drafts?maxResults=")
+	strings.write_int(&b, req.first)
+	if req.after != "" {
+		strings.write_string(&b, "&pageToken=")
+		gmail.encode_query_value(&b, req.after)
+	}
+	if req.has_q {
+		strings.write_string(&b, "&q=")
+		gmail.encode_query_value(&b, req.q)
+	}
+	strings.write_string(&b, "&fields=")
+	gmail.encode_query_value(&b, "drafts(id,message(id,threadId)),nextPageToken,resultSizeEstimate")
+	return strings.to_string(b)
+}
+
+// drafts list and draft get.
+@(private)
+run_read :: proc(env: ^gmail.Env, req: Request, out: ^strings.Builder) -> Result {
+	target: string
+	if req.op == .Drafts_List {
+		target = drafts_target(req)
+	} else {
+		target = strings.concatenate(
+			{gmail.API_PREFIX, "drafts/", req.id, "?format=metadata&fields=", encoded_mask("id,message(id,threadId,labelIds,snippet,payload(headers))")},
+			context.temp_allocator,
+		)
+	}
+	body, st := gmail.fetch(env, target, MAX_ANSWER, context.temp_allocator)
+	if st != .Ok {return {st = st}}
+	data := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&data)
+	strings.write_string(&data, "{\"ok\":true,\"data\":")
+	pst := project_drafts(body, req.first, &data) if req.op == .Drafts_List else project_draft(body, req.id, &data)
+	if pst != .Ok {return {st = pst}}
+	strings.write_byte(&data, '}')
+	strings.write_string(out, strings.to_string(data))
+	return {st = .Ok}
+}
+
+// The original of a reply: its headers. Sets the mail and returns the thread.
+@(private)
+apply_original_headers :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> (thread: string, r: Result) {
+	target := strings.concatenate(
+		{
+			gmail.API_PREFIX, "messages/", p.req.message,
+			"?format=metadata&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=Subject&fields=",
+			encoded_mask("threadId,payload(headers)"),
+		},
+		context.temp_allocator,
+	)
+	body, st := gmail.fetch(env, target, MAX_HEADERS, a)
+	if st != .Ok {return "", {st = st}}
+	_, o, ok := gmail.parse_object(body, MAX_HEADERS, a)
+	if !ok {return "", {st = .Bad_Response}}
+	id, has_thread := gmail.string_field(o, "threadId")
+	if !has_thread || !gmail.valid_id(id) {return "", {st = .Bad_Response}}
+	values: [3]string // Message-ID, References, Subject
+	found: [3]bool
+	if payload_value, has := o["payload"]; has {
+		payload, is_object := payload_value.(json.Object)
+		if !is_object {return "", {st = .Bad_Response}}
+		if list_value, has_list := payload["headers"]; has_list {
+			list, is_array := list_value.(json.Array)
+			if !is_array {return "", {st = .Bad_Response}}
+			for item in list {
+				h, is_header := item.(json.Object)
+				if !is_header {return "", {st = .Bad_Response}}
+				name, has_name := gmail.string_field(h, "name")
+				value, has_value := gmail.string_field(h, "value")
+				if !has_name || !has_value {return "", {st = .Bad_Response}}
+				// The first header of a name counts.
+				for wanted, i in ([3]string{"Message-ID", "References", "Subject"}) {
+					if !found[i] && strings.equal_fold(name, wanted) {
+						values[i], found[i] = value, true
+					}
+				}
+			}
+		}
+	}
+	trouble := reply_apply(&p.mail, values[2], values[0], values[1], a)
+	if trouble.problem != .None {return "", result_of(trouble)}
+	return id, {st = .Ok}
+}
+
+// The original of a forward, as Gmail holds it.
+@(private)
+apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> Result {
+	target := strings.concatenate({gmail.API_PREFIX, "messages/", p.req.message, "?format=raw&fields=raw"}, context.temp_allocator)
+	body, st := gmail.fetch(env, target, MAX_RAW_ANSWER, a)
+	if st != .Ok {return {st = st}}
+	_, o, ok := gmail.parse_object(body, MAX_RAW_ANSWER, a)
+	if !ok {return result_of({.Original_Raw, ""})}
+	encoded, has_raw := gmail.string_field(o, "raw")
+	if !has_raw {return result_of({.Original_Raw, ""})}
+	raw, decoded := decode_base64(encoded, false, a)
+	if !decoded {return result_of({.Original_Raw, ""})}
+	trouble := forward_apply(&p.mail, raw, p.req.as_attachment, a)
+	if trouble.problem != .None {return result_of(trouble)}
+	return {st = .Ok}
+}
+
+// Writes the answer of an accepted write. A failure here does not undo it.
+@(private)
+finish_write :: proc(op: Operation, resp: ^transport.Response, out: ^strings.Builder) -> Result {
+	if op == .Draft_Delete {
+		strings.write_string(out, "{\"ok\":true,\"data\":null}")
+		return {st = .Ok}
+	}
+	data := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&data)
+	strings.write_string(&data, "{\"ok\":true,\"data\":")
+	if project_change(resp.body, !sends(op), &data) != .Ok {
+		return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
+	}
+	strings.write_byte(&data, '}')
+	before := strings.builder_len(out^)
+	strings.write_string(out, strings.to_string(data))
+	if strings.builder_len(out^) - before != strings.builder_len(data) {
+		resize(&out.buf, before)
+		return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
+	}
+	return {st = .Ok}
+}
+
+// A write that carries no message: delete and send draft.
+@(private)
+plain_write :: proc(env: ^gmail.Env, permit: Permit, op: Operation, call: Call, out: ^strings.Builder) -> Result {
+	resp, o, st, _ := mutate(env, permit, call)
+	defer transport.response_destroy(&resp)
+	switch o {
+	case .Accepted:
+		return finish_write(op, &resp, out)
+	case .Refused:
+		return {st = st}
+	case .Unknown:
+		return {st = st, unknown = true}
+	}
+	return {st = st, unknown = true}
+}
+
+// Builds the message and writes it, as JSON or through an upload.
+@(private)
+write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread: string, out: ^strings.Builder) -> Result {
+	req := p.req
+	random: [16]u8
+	crypto.rand_bytes(random[:])
+	boundary: [37]u8
+	copy(boundary[:], "noko-")
+	hex := "0123456789abcdef"
+	for c, i in random {
+		boundary[5 + 2 * i] = hex[c >> 4]
+		boundary[6 + 2 * i] = hex[c & 15]
+	}
+	mime, trouble := mime_build(&p.mail, string(boundary[:]), context.allocator)
+	if trouble.problem != .None {return result_of(trouble)}
+	mime_owned := true
+	defer if mime_owned {delete(mime, context.allocator)}
+
+	draft := !sends(req.op)
+	verb := Verb.Post
+	tail: string
+	switch req.op {
+	case .Draft_Create, .Draft_Reply, .Draft_Forward:
+		tail = "drafts"
+	case .Draft_Update:
+		verb = .Put
+		tail = strings.concatenate({"drafts/", req.id}, context.temp_allocator)
+		when MUTANT == "update_sends" {
+			verb = .Post
+			tail = "drafts/send"
+		}
+	case .Send_Message, .Send_Reply, .Send_Forward:
+		tail = "messages/send"
+	case .None, .Drafts_List, .Draft_Get, .Draft_Delete, .Send_Draft:
+		return {st = .Missing}
+	}
+
+	if len(mime) > MAX_JSON_MIME {
+		metadata, merr := metadata_build(thread, draft, context.allocator)
+		if merr.problem != .None {return result_of(merr)}
+		defer delete(metadata, context.allocator)
+		url := strings.concatenate({UPLOAD_PREFIX, tail, "?uploadType=resumable"}, context.temp_allocator)
+		resp, st, unknown := upload_run(env, permit, verb, url, metadata, mime, sends(req.op))
+		defer transport.response_destroy(&resp)
+		if st != .Ok || unknown {return {st = st, unknown = unknown}}
+		return finish_write(req.op, &resp, out)
+	}
+	payload, perr := payload_build(mime, thread, draft, context.allocator)
+	if perr.problem != .None {return result_of(perr)}
+	defer delete(payload, context.allocator)
+	delete(mime, context.allocator)
+	mime_owned = false
+	url := strings.concatenate({PREFIX, tail}, context.temp_allocator)
+	headers := [?]Field{{"Content-Type", "application/json; charset=UTF-8"}}
+	return plain_write(env, permit, req.op, {verb = verb, url = url, body = payload, headers = headers[:], sending = sends(req.op)}, out)
+}
+
+// Runs one prepared command. out receives the JSON line, without its newline,
+// only for a success.
+execute :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, out: ^strings.Builder) -> Result {
+	req := p.req
+	switch req.op {
+	case .Drafts_List, .Draft_Get:
+		return run_read(env, req, out)
+	case .Draft_Delete:
+		url := strings.concatenate({PREFIX, "drafts/", req.id}, context.temp_allocator)
+		return plain_write(env, permit, req.op, {verb = .Delete, url = url}, out)
+	case .Send_Draft:
+		// The id is checked and needs no escape.
+		body := strings.concatenate({"{\"id\":\"", req.id, "\"}"}, context.temp_allocator)
+		headers := [?]Field{{"Content-Type", "application/json; charset=UTF-8"}}
+		return plain_write(env, permit, req.op, {verb = .Post, url = PREFIX + "drafts/send", body = transmute([]u8)body, headers = headers[:], sending = true}, out)
+	case .Draft_Create, .Draft_Update, .Draft_Reply, .Draft_Forward, .Send_Message, .Send_Reply, .Send_Forward:
+		// Refused before an original is read.
+		if sends(req.op) && (!permit.asked || !permit.granted) {return {st = .Denied}}
+		if !p.open {return {st = .Invalid}}
+		a := virtual.arena_allocator(&p.arena)
+		thread := req.thread
+		if is_reply(req.op) {
+			found, r := apply_original_headers(env, p, a)
+			if r.st != .Ok {return r}
+			thread = found
+		} else if is_forward(req.op) {
+			if r := apply_original_raw(env, p, a); r.st != .Ok {return r}
+		}
+		return write_message_call(env, p, permit, thread, out)
+	case .None:
+	}
+	return {st = .Missing}
+}

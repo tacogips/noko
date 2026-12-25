@@ -138,7 +138,6 @@ keys_unique :: proc(body: []u8) -> bool {
 	return n == 0
 }
 
-@(private)
 int_field :: proc(o: json.Object, name: string, max: int) -> (n: int, ok: bool) {
 	v, found := o[name]
 	if !found {return 0, false}
@@ -149,7 +148,6 @@ int_field :: proc(o: json.Object, name: string, max: int) -> (n: int, ok: bool) 
 
 // next_token reads an optional continuation. It borrows from the parsed value.
 // A present but empty or oversized token is invalid.
-@(private)
 next_token :: proc(o: json.Object) -> (next: string, ok: bool) {
 	token, has := o["nextPageToken"]
 	if !has {return "", true}
@@ -158,14 +156,12 @@ next_token :: proc(o: json.Object) -> (next: string, ok: bool) {
 	return string(t), true
 }
 
-@(private)
 write_next :: proc(out: ^strings.Builder, next: string) {
 	if len(next) == 0 {return}
 	strings.write_string(out, ",\"nextPageToken\":")
 	write_json_string(out, next)
 }
 
-@(private)
 write_count_pair :: proc(out: ^strings.Builder, name: string, n: int) {
 	strings.write_byte(out, '"')
 	strings.write_string(out, name)

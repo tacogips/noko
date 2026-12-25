@@ -12,6 +12,7 @@ import "core:strings"
 import "core:time"
 import auth "../auth"
 import gmail "../gmail"
+import gmailwrite "../gmailwrite"
 import google "../google"
 import transport "../transport"
 
@@ -27,8 +28,22 @@ USAGE ::
 	"       noko gmail attachment get --message ID --id ID [--save PATH]\n" +
 	"       noko gmail collect | resume --q QUERY [--first N]\n" +
 	"       noko gmail digest --q QUERY [--first N]\n" +
+	"       noko gmail drafts list [--first N] [--after TOKEN] [--q QUERY]\n" +
+	"       noko gmail draft get | delete --id ID\n" +
+	"       noko gmail draft create --mail FILE [--thread ID] [--attach PATH]...\n" +
+	"       noko gmail draft update --id ID --mail FILE [--thread ID] [--attach PATH]...\n" +
+	"       noko gmail draft reply --message ID --mail FILE [--attach PATH]...\n" +
+	"       noko gmail draft forward --message ID --mail FILE [--as-attachment] [--attach PATH]...\n" +
+	"       noko gmail send message --mail FILE [--thread ID] [--attach PATH]... --allow-send\n" +
+	"       noko gmail send reply --message ID --mail FILE [--attach PATH]... --allow-send\n" +
+	"       noko gmail send forward --message ID --mail FILE [--as-attachment] [--attach PATH]... --allow-send\n" +
+	"       noko gmail send draft --id ID --allow-send\n" +
 	"\n" +
-	"--account defaults to google-personal. Nothing is ever sent, changed or deleted.\n" +
+	"--account defaults to google-personal. FILE is a JSON object with from, to, cc,\n" +
+	"subject, text, attachments, inReplyTo and references; - reads standard input.\n" +
+	"Draft commands need gmail:draft, sending needs gmail:sender and --allow-send.\n" +
+	"A draft command never sends. A reply or forward replaces the subject, and a\n" +
+	"quoted forward leaves out the attachments. draft delete is permanent.\n" +
 	"Sign in first: noko google auth login --account NAME --service gmail:reader\n"
 
 Host :: struct {
@@ -47,7 +62,8 @@ Host :: struct {
 
 // True for the words that only print USAGE.
 is_help :: proc(args: []string) -> bool {
-	return len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")
+	word := len(args) == 2 && gmailwrite.names(args) ? args[1] : len(args) == 1 ? args[0] : ""
+	return word == "--help" || word == "-h" || word == "help"
 }
 
 // Parses the words after `gmail` and adds the default account when none was
@@ -89,6 +105,9 @@ Session :: struct {
 	account: string, // lifetime: borrowed from the arguments
 	lease:   auth.Lease, // owned; destroyed at the end of run
 	signin:  google.Status, // last failure
+	need:    google.Need,
+	// A send: the stored scopes are checked before every new lease.
+	send_scope: bool,
 }
 
 // gmail.Env.renew. env.bearer borrows from the lease of the session, so it is
@@ -102,7 +121,13 @@ renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 		if expires == 0 || expires - auth.EXPIRY_MARGIN > g.now(g.ctx) {return .Ok}
 	}
 	held := rejected ? s.lease.generation : 0
-	lease, st := google.lease(g, s.account, NEED, held)
+	if s.send_scope && gmailwrite.MUTANT != "wide_scope" {
+		if st := send_allowed(g, s.account); st != .Ok {
+			s.signin = st
+			return status_of(st)
+		}
+	}
+	lease, st := google.lease(g, s.account, s.need, held)
 	if st != .Ok {
 		auth.lease_destroy(&lease)
 		s.signin = st
@@ -132,7 +157,7 @@ grants_of :: proc(req: gmail.Request, out: ^[3]gmail.Grant) -> []gmail.Grant {
 // Runs one parsed request. out receives one JSON line, also for a failure, and
 // err at most one explaining line. Returns the exit code.
 run :: proc(h: ^Host, req: gmail.Request, out, err: ^strings.Builder) -> int {
-	session := Session{host = h, account = req.account}
+	session := Session{host = h, account = req.account, need = NEED}
 	defer auth.lease_destroy(&session.lease)
 	storage: [3]gmail.Grant
 	ctx := gmail.Context{principal = PRINCIPAL, grants = grants_of(req, &storage), now = h.google.now(h.google.ctx)}

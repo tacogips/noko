@@ -18,6 +18,7 @@ import "core:time"
 import auth "../../../odin/connectors/auth"
 import gmail "../../../odin/connectors/gmail"
 import gmailcli "../../../odin/connectors/gmailcli"
+import gmailwrite "../../../odin/connectors/gmailwrite"
 import google "../../../odin/connectors/google"
 import registry "../../../odin/connectors/registry"
 import secret "../../../odin/connectors/secret"
@@ -102,26 +103,7 @@ run_gmail :: proc() -> int {
 		return code
 	}
 	offline := request.op == .Digest
-	if !offline {
-		opened, st := auth.open(config.root, false)
-		#partial switch st {
-		case .Ok:     store = opened
-		case .Absent:
-		case:         die(auth.status_text(st))
-		}
-		posix.signal(.SIGINT, stop)
-		cert_store.init(&roots)
-		for path in config.roots {
-			pem, rerr := os.read_entire_file(path, context.allocator)
-			if rerr != nil || cert_store.append_pem(&roots, pem) != nil {die("roots")}
-		}
-		for g in config.grants {
-			append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
-		}
-		setup = {grants = grants[:], roots = &roots}
-		open_client(&token_client, google.SERVICE)
-		open_client(&mail_client, "gmail")
-	}
+	if !offline {open_connections("gmail")}
 	env := google.Env{store = &store, client = &token_client, cancel = &cancel, now = now}
 	host := gmailcli.Host {
 		google     = &env,
@@ -133,6 +115,57 @@ run_gmail :: proc() -> int {
 	code := gmailcli.run(&host, request, &out, &err)
 	gmailcli.print(&out, &err)
 	return code
+}
+
+// Drafts and sending, in the order of odin/cmd/noko: parse and prepare before
+// the signal handler and before the store is opened.
+run_write :: proc() -> int {
+	out, err := strings.builder_make(), strings.builder_make()
+	defer strings.builder_destroy(&out)
+	defer strings.builder_destroy(&err)
+	prepared: gmailwrite.Prepared
+	defer gmailwrite.prepared_destroy(&prepared)
+	request, st := gmailcli.write_request_of(config.args)
+	trouble: gmailwrite.Trouble
+	if st == .Ok {st, trouble = gmailwrite.prepare(request, &prepared)}
+	if st != .Ok {
+		code := gmailcli.write_refused(request, st, trouble, &out, &err)
+		gmailcli.print(&out, &err)
+		return code
+	}
+	open_connections("gmail-write")
+	env := google.Env{store = &store, client = &token_client, cancel = &cancel, now = now}
+	host := gmailcli.Host {
+		google     = &env,
+		client     = &mail_client,
+		invocation = 10 * time.Minute,
+		request    = 30 * time.Second,
+	}
+	code := gmailcli.run_write(&host, &prepared, &out, &err)
+	gmailcli.print(&out, &err)
+	return code
+}
+
+// The credential store, the signal and the two clients to the loopback servers.
+open_connections :: proc(service: string) {
+	opened, st := auth.open(config.root, false)
+	#partial switch st {
+	case .Ok:     store = opened
+	case .Absent:
+	case:         die(auth.status_text(st))
+	}
+	posix.signal(.SIGINT, stop)
+	cert_store.init(&roots)
+	for path in config.roots {
+		pem, rerr := os.read_entire_file(path, context.allocator)
+		if rerr != nil || cert_store.append_pem(&roots, pem) != nil {die("roots")}
+	}
+	for g in config.grants {
+		append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+	}
+	setup = {grants = grants[:], roots = &roots}
+	open_client(&token_client, google.SERVICE)
+	open_client(&mail_client, service)
 }
 
 make_token :: proc(value: string) -> secret.Secret {
@@ -170,20 +203,24 @@ run_put :: proc() -> int {
 }
 
 main :: proc() {
-	if len(os.args) != 3 {die("usage: driver gmail|put <config.json>")}
+	if len(os.args) != 3 {die("usage: driver gmail|write|put <config.json>")}
 	data, err := os.read_entire_file(os.args[2], context.allocator)
 	if err != nil || json.unmarshal(data, &config) != nil {die("config")}
+	// Only put takes secrets; a write command may read its mail from stdin.
 	input: [dynamic]u8
-	buf: [4096]u8
-	for {
-		n, rerr := os.read(os.stdin, buf[:])
-		if n <= 0 || rerr != nil {break}
-		append(&input, ..buf[:n])
+	if os.args[1] == "put" {
+		buf: [4096]u8
+		for {
+			n, rerr := os.read(os.stdin, buf[:])
+			if n <= 0 || rerr != nil {break}
+			append(&input, ..buf[:n])
+		}
 	}
 	if len(input) > 0 && json.unmarshal(input[:], &secrets) != nil {die("secrets")}
 	code: int
 	switch os.args[1] {
 	case "gmail": code = run_gmail()
+	case "write": code = run_write()
 	case "put":   code = run_put()
 	case:         die("unknown operation")
 	}

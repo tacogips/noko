@@ -1,6 +1,6 @@
 #+build darwin
 // `noko gmail`: the one place that reads HOME, takes the signals, opens the
-// credential store and the two HTTPS clients. The reads themselves are
+// credential store and the two HTTPS clients. The commands themselves are
 // odin/connectors/gmailcli.
 package main
 
@@ -13,6 +13,7 @@ import approot "../../approot"
 import auth "../../connectors/auth"
 import gmail "../../connectors/gmail"
 import gmailcli "../../connectors/gmailcli"
+import gmailwrite "../../connectors/gmailwrite"
 import google "../../connectors/google"
 import registry "../../connectors/registry"
 import transport "../../connectors/transport"
@@ -81,21 +82,47 @@ gmail_fail :: proc(st: gmail.Status, text: string) -> int {
 	return code
 }
 
+// Parses and prepares a draft or send command; refused when it cannot run. It
+// runs before the signal handlers, so that Ctrl-C ends a wait on stdin.
+@(private = "file")
+gmail_prepare :: proc(args: []string, prepared: ^gmailwrite.Prepared) -> (code: int, refused: bool) {
+	req, st := gmailcli.write_request_of(args)
+	trouble: gmailwrite.Trouble
+	if st == .Ok {st, trouble = gmailwrite.prepare(req, prepared)}
+	if st == .Ok {return 0, false}
+	out := strings.builder_make(context.temp_allocator)
+	err := strings.builder_make(context.temp_allocator)
+	code = gmailcli.write_refused(req, st, trouble, &out, &err)
+	gmailcli.print(&out, &err)
+	return code, true
+}
+
 gmail_main :: proc(args: []string) -> int {
 	// Usage, help and bad arguments come first and touch nothing.
 	if gmailcli.is_help(args) {
 		os.write_string(os.stdout, gmailcli.USAGE)
 		return 0
 	}
-	request, parsed := gmailcli.request_of(args)
-	if parsed != .Ok {return gmail_fail(parsed, "")}
+	// A draft or send command reads and checks its files before anything else.
+	writing := gmailwrite.names(args)
+	request: gmail.Request
+	// Filled in place and not moved.
+	prepared: gmailwrite.Prepared
+	defer gmailwrite.prepared_destroy(&prepared)
+	if writing {
+		if code, refused := gmail_prepare(args, &prepared); refused {return code}
+	} else {
+		parsed: gmail.Status
+		request, parsed = gmailcli.request_of(args)
+		if parsed != .Ok {return gmail_fail(parsed, "")}
+	}
 	flowrun.native_ignore_sigpipe()
 
 	// The lease and the request must not share the temporary allocator with
 	// these strings: execute frees it.
 	home := os.get_env("HOME", context.allocator)
 	defer delete(home)
-	offline := request.op == .Digest
+	offline := !writing && request.op == .Digest
 
 	app_fd, app_status, why := approot.open_explained(home, .App, false)
 	if app_fd >= 0 {posix.close(posix.FD(app_fd))}
@@ -160,7 +187,7 @@ gmail_main :: proc(args: []string) -> int {
 	err := strings.builder_make()
 	defer strings.builder_destroy(&out)
 	defer strings.builder_destroy(&err)
-	code := gmailcli.run(&host, request, &out, &err)
+	code := gmailcli.run_write(&host, &prepared, &out, &err) if writing else gmailcli.run(&host, request, &out, &err)
 	gmailcli.print(&out, &err)
 	return code
 }

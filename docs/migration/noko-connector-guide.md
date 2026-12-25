@@ -135,5 +135,8 @@ once more with `rejected = lease.generation`. The store is
 Only Google has a sign-in and commands to list and revoke accounts. `noko gmail`
 reads and collects mail with it on macOS (N34, `noko-gmail-read.md`); its gate
 `verify:gmail-read` has not been run yet and nothing was checked against Google.
+It also creates drafts and, with `--allow-send`, sends (N35,
+`noko-gmail-write.md`); that code is type checked only, and its gate
+`verify:gmail-write` has not been run.
 There is no Docs or Calendar connector (N36, N38). Linux and Windows report
 `Unsupported`.
