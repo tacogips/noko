@@ -312,7 +312,7 @@ tick_slot :: proc(s: ^dstore.Store, slot: ^Slot, stop: bool) -> (finished: bool)
 
 // --- send ---
 
-@(private = "file")
+// Also the usage text of `noko tui --topics` and `--topic`.
 usage_message :: proc(u: delegate.Usage) -> string {
 	switch u {
 	case .None, .Invalid: return "invalid send arguments"
@@ -881,4 +881,63 @@ drone_cancel :: proc(q: delegate.Cancel_Request) -> int {
 	}
 	if !out_line(strings.to_string(b)) {return 1}
 	return state == .Cancelled ? 0 : 1
+}
+
+// --- For tui_desk_darwin.odin ---
+// Each call opens and closes the store, so nothing is held between two keys.
+// Results are temporary memory. A missing store gives .Absent.
+
+delegate_timeline :: proc(topic: string, limit: int) -> (rows: []dstore.Timeline_Row, more: bool, status: dstore.Status) {
+	h, s, opened := open_read()
+	if opened != .Ok {return nil, false, opened}
+	defer close_home(&h)
+	defer dstore.close(&s)
+	if ids, listed := dstore.active(&s); listed == .Ok {
+		for id in ids {observe(&s, h, id)}
+	}
+	return dstore.timeline(&s, topic, limit)
+}
+
+delegate_topics :: proc(limit: int) -> (rows: []dstore.Topic_Row, status: dstore.Status) {
+	h, s, opened := open_read()
+	if opened != .Ok {return nil, opened}
+	defer close_home(&h)
+	defer dstore.close(&s)
+	if ids, listed := dstore.active(&s); listed == .Ok {
+		for id in ids {observe(&s, h, id)}
+	}
+	return dstore.topics(&s, limit)
+}
+
+// The record, its message and, once the turn has one, the stored answer.
+delegate_turn :: proc(id: string) -> (r: dstore.Record, message, answer: string, status: dstore.Status) {
+	h, s, opened := open_read()
+	if opened != .Ok {return {}, "", "", opened}
+	defer close_home(&h)
+	defer dstore.close(&s)
+	record, got := look(&s, h, id)
+	if got != .Ok {return {}, "", "", got}
+	text: string
+	text, got = dstore.message(&s, id)
+	if got != .Ok {return {}, "", "", got}
+	kept: string
+	if record.state == .Completed || record.state == .Truncated {
+		kept, got = dstore.answer(&s, id)
+		if got != .Ok {return {}, "", "", got}
+	}
+	return record, text, kept, .Ok
+}
+
+// `noko drone cancel` without its wait. .Stale: the turn had already ended.
+delegate_request_cancel :: proc(id: string) -> (state: delegate.State, status: dstore.Status) {
+	h, s, opened := open_read()
+	if opened != .Ok {return .Unknown, opened}
+	defer close_home(&h)
+	defer dstore.close(&s)
+	r, got := look(&s, h, id)
+	if got != .Ok {return .Unknown, got}
+	if delegate.terminal(r.state) {return r.state, .Stale}
+	state, status = dstore.request_cancel(&s, id)
+	if status == .Ok && delegate.terminal(state) && state != .Cancelled {status = .Stale}
+	return
 }

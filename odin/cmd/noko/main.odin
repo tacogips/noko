@@ -449,6 +449,7 @@ main :: proc() {
 	}
 	if len(args) >= 2 && args[1] == "tui" {
 		if len(args) == 2 { os.exit(tui_runs_main()) }
+		if tui_desk_claims(args[2]) { os.exit(tui_desk_main(args[2:])) }
 		os.exit(tui.process_main(args[2:]))
 	}
 	// Local profile commands (config, environment, doctor, version).
