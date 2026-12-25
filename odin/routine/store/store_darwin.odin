@@ -37,9 +37,13 @@ Snapshot :: struct {
 	allocator: mem.Allocator,
 }
 
+// bound_device and bound_inode identify the directory this listing read, also
+// for an empty page. They are zero when there is no page, which names nothing.
 Page :: struct {
-	items:     [dynamic]Snapshot,
-	allocator: mem.Allocator,
+	items:        [dynamic]Snapshot,
+	allocator:    mem.Allocator,
+	bound_device: u64,
+	bound_inode:  u64,
 }
 
 Filter :: struct {
@@ -503,6 +507,14 @@ apply :: proc(root, owner, request_id: string, c: routine.Command, now_ms: i64, 
 	return apply_with_id(root, owner, request_id, c, string(id[:]), now_ms, link, allocator, admin)
 }
 
+when ODIN_TEST {
+	// A host test makes two stores that hold one routine id with different
+	// bindings. No product build has this procedure.
+	test_apply_with_id :: proc(root, owner, request_id: string, c: routine.Command, new_id: string, now_ms: i64, link: ^routine.Link, allocator := context.allocator) -> (Snapshot, routine.Error) {
+		return apply_with_id(root, owner, request_id, c, new_id, now_ms, link, allocator)
+	}
+}
+
 @(private)
 apply_with_id :: proc(root, owner, request_id: string, c: routine.Command, new_id: string, now_ms: i64, link: ^routine.Link, allocator: mem.Allocator, admin := false) -> (result: Snapshot, err: routine.Error) {
 	if FAULTS { load_fault() }
@@ -623,7 +635,7 @@ list :: proc(root, owner: string, filter: Filter, allocator := context.allocator
 	defer _ = sqlite3_finalize(stmt)
 	items, aerr := make([dynamic]Snapshot, 0, filter.limit, allocator)
 	if aerr != nil { return {}, .Out_Of_Memory }
-	page = Page{items = items, allocator = allocator}
+	page = Page{items = items, allocator = allocator, bound_device = h.root_id.dev, bound_inode = h.root_id.ino}
 	for {
 		rc := sqlite3_step(stmt)
 		if rc == SQLITE_DONE { break }

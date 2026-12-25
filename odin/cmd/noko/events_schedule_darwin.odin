@@ -48,12 +48,18 @@ Ees_Schedule :: struct {
 	fired:   u64, // occurrences settled with at least one new item
 }
 
+// A directory by identity, zero when a path names none.
+Ees_Directory :: struct {
+	device, inode: u64,
+}
+
 // lifetime: owned by ees_serve. rows and routine snapshots use context.allocator
 // and are released by ees_schedules_close before the command arena ends.
 Ees_Schedules :: struct {
 	rows:                [dynamic]Ees_Schedule,
 	store:               string, // borrows argv, empty without --routine-store
 	store_fd:            i32, // -1 when closed
+	bound:               Ees_Directory, // the routine rows were read from this store
 	last_tag:            u32,
 	cursor:              int,
 	events_held:         bool, // this server fires the cron sources
@@ -67,6 +73,10 @@ Ees_Schedules :: struct {
 	// lifetime: clock_user is owned by the test and outlives the schedules.
 	clock:               proc(user: rawptr) -> i64,
 	clock_user:          rawptr,
+	// Only tests set these: it runs before and after the listing of the store.
+	// lifetime: listing_user is owned by the test and outlives the schedules.
+	listing:             proc(user: rawptr, after: bool),
+	listing_user:        rawptr,
 }
 
 @(private = "file")
@@ -202,24 +212,55 @@ ees_page_find :: proc(items: []routinestore.Snapshot, id: string) -> int {
 	return low if low < len(items) && items[low].record.id == id else -1
 }
 
-// Closes the store descriptor when the path now names another directory, so
-// that the lock is taken again on the folder that is read.
+// The directory the routine store path names now. ok is false when that cannot
+// be told.
 @(private = "file")
-ees_store_identity :: proc(s: ^Ees_Schedules, allocator: mem.Allocator) {
-	if s.store_fd < 0 {
-		return
-	}
+ees_store_named :: proc(s: ^Ees_Schedules, allocator: mem.Allocator) -> (at: Ees_Directory, ok: bool) {
 	name, err := strings.clone_to_cstring(s.store, allocator)
 	if err != nil {
-		return
+		return {}, false
 	}
-	held, named: posix.stat_t
-	if posix.fstat(posix.FD(s.store_fd), &held) == .OK && posix.stat(name, &named) == .OK &&
-	   held.st_dev == named.st_dev && held.st_ino == named.st_ino {
-		return
+	st: posix.stat_t
+	if posix.stat(name, &st) != .OK {
+		return {}, posix.errno() == .ENOENT
 	}
-	_ = posix.close(posix.FD(s.store_fd))
+	return {u64(st.st_dev), u64(st.st_ino)}, true
+}
+
+// Removes every routine row. Cron rows stay. A running agent keeps its tag,
+// which no later row gets.
+@(private = "file")
+ees_store_drop_rows :: proc(s: ^Ees_Schedules) {
+	for i := 0; i < len(s.rows); {
+		if s.rows[i].source >= 0 {
+			i += 1
+			continue
+		}
+		routinestore.destroy(&s.rows[i].routine)
+		ordered_remove(&s.rows, i)
+		if s.cursor > i {
+			s.cursor -= 1
+		}
+	}
+}
+
+// Gives up everything that belongs to a directory the path no longer names:
+// the rows with their authority and the lock.
+@(private = "file")
+ees_store_forget :: proc(s: ^Ees_Schedules) {
+	ees_store_drop_rows(s)
+	if s.store_fd >= 0 {
+		_ = posix.close(posix.FD(s.store_fd))
+	}
 	s.store_fd, s.store_held = -1, false
+}
+
+// Drops what may rest on another directory than the bound one. Nothing fires
+// until a later read matches, and then from that second on.
+@(private = "file")
+ees_store_distrust :: proc(s: ^Ees_Schedules, now: i64) {
+	ees_store_forget(s)
+	s.readable, s.refreshed, s.watched = false, {}, now - 1
 }
 
 // Reads the active routines and brings the routine rows up to date. .None also
@@ -229,15 +270,40 @@ ees_store_identity :: proc(s: ^Ees_Schedules, allocator: mem.Allocator) {
 ees_refresh :: proc(server: ^Ees_Server, now: i64, allocator: mem.Allocator) -> routine.Error {
 	s := &server.schedules
 	s.refreshed = time.tick_now()
-	ees_store_identity(s, allocator)
+	// Rows are matched by id and revision only within one directory.
+	named, told := ees_store_named(s, allocator)
+	if !told || named != s.bound {
+		ees_store_forget(s)
+		s.bound, s.watched = named, now - 1
+	}
+	if !told {
+		s.readable = false
+		ees_schedule_notice(s, .Store_Unreadable, "routine store refused: cannot identify the folder")
+		return .Unsafe
+	}
+	when ODIN_TEST {
+		if s.listing != nil { s.listing(s.listing_user, false) }
+	}
 	page, err := routinestore.list(s.store, ROUTINE_PRINCIPAL,
 		{has_status = true, status = .Active, limit = routine.LIST_MAX})
+	when ODIN_TEST {
+		if s.listing != nil { s.listing(s.listing_user, true) }
+	}
 	if err != .None && err != .Missing_Store {
 		s.readable = false
 		ees_schedule_notice(s, .Store_Unreadable, "routine store refused: ", routine_error_name(err))
 		return err
 	}
 	defer routinestore.destroy_page(&page)
+	// The path may have named another folder while the listing ran and the bound
+	// one again since, so the page says which folder it read. A missing store has
+	// no page and no identity: its empty result only removes rows.
+	listed := Ees_Directory{page.bound_device, page.bound_inode}
+	after, still := ees_store_named(s, allocator)
+	if !still || after != s.bound || (err == .None && listed != s.bound) {
+		ees_store_distrust(s, now)
+		return .None
+	}
 	if len(page.items) == routine.LIST_MAX {
 		ees_schedule_notice(s, .Too_Many, "only the first 1000 routines fire")
 	}
@@ -365,15 +431,18 @@ ees_locks :: proc(server: ^Ees_Server, now: i64, allocator: mem.Allocator) {
 	if s.store_fd < 0 || !ees_lock(s, s.store_fd, .Store_Locked) {
 		return
 	}
+	held: posix.stat_t
+	if posix.fstat(posix.FD(s.store_fd), &held) != .OK {
+		ees_store_forget(s)
+		return
+	}
+	// Rows read before this lock may be of another directory. A fresh page is
+	// bound to the held one before anything of it fires, from this second on.
+	ees_store_drop_rows(s)
+	s.bound = {u64(held.st_dev), u64(held.st_ino)}
 	s.store_held = true
 	s.watched = now - 1
-	for &row in s.rows {
-		if row.source < 0 {
-			row.state = sf.init(&row.spec, ees_routine_start(now - 1, row.routine.record))
-		}
-	}
-	// Read the store again before anything of it fires.
-	s.refreshed = {}
+	_ = ees_refresh(server, now, allocator)
 }
 
 // Builds the rows, reads the routine store and takes the locks, before the
@@ -390,13 +459,12 @@ ees_schedules_open :: proc(server: ^Ees_Server) -> (reason: string, exit: int) {
 	if !ees_cron_rows(s, server.run.config, now) {
 		return "out of memory", 1
 	}
-	scratch: [4096]u8 // at most two copies of a path of 1024 bytes
+	scratch: [8192]u8 // at most five copies of a path of 1024 bytes
 	arena: mem.Arena
 	mem.arena_init(&arena, scratch[:])
 	allocator := mem.arena_allocator(&arena)
 	if opts.routine_store != "" {
 		s.store = opts.routine_store
-		s.store_fd = ees_open_store(s.store, allocator)
 		// A refused start is explained here, not by the line of a serving read.
 		s.said += {.Store_Unreadable}
 		if err := ees_refresh(server, now, allocator); err != .None {
@@ -566,8 +634,9 @@ ees_row_ticks :: proc(server: ^Ees_Server, row: ^Ees_Schedule) -> bool {
 	return (s.store_held || read_only) && s.readable
 }
 
-// True when a routine row would fire now. tick changes only the state it is
-// given, so looking at a copy changes nothing.
+// True when a routine row would now fire, or cancel a run that was not asked to
+// stop yet. tick changes only the state it is given, so looking at a copy
+// changes nothing.
 @(private = "file")
 ees_routine_due :: proc(server: ^Ees_Server, now: i64) -> bool {
 	room := ees_agents_free(&server.run.agents) >= 0
@@ -577,7 +646,7 @@ ees_routine_due :: proc(server: ^Ees_Server, now: i64) -> bool {
 		}
 		state := row.state
 		act, _ := sf.tick(&state, &row.spec, now, ees_agents_tagged(&server.run.agents, row.tag), room)
-		if act == .Fire {
+		if act == .Fire || act == .Cancel && ees_agents_uncancelled(&server.run.agents, row.tag) {
 			return true
 		}
 	}

@@ -140,9 +140,11 @@ store_request :: proc(req: ^Admit_Request, instance: string, limits: Limits) -> 
 // cancelled is the host cancellation observed just before the call. The store
 // also reads its own cancellation flag under the lock.
 //
+// budget is the host's exchange budget; the zero value is unbounded.
+//
 // A non nil error means the store refused or failed. Then no verdict outcome
 // may be reported as committed. Use admission_status for the HTTP status.
-store_admit :: proc(root: string, req: ^Admit_Request, limits: Limits, cancelled: bool) -> (out: Admission, err: es.Error) {
+store_admit :: proc(root: string, req: ^Admit_Request, limits: Limits, cancelled: bool, budget := es.Budget{}) -> (out: Admission, err: es.Error) {
 	if req == nil || limits.key_quota < 1 || limits.outcome_quota < 1 {
 		return {}, .Invalid_Input
 	}
@@ -150,7 +152,7 @@ store_admit :: proc(root: string, req: ^Admit_Request, limits: Limits, cancelled
 		req       = req,
 		cancelled = cancelled,
 	}
-	res, serr := es.hook_admit(root, store_request(req, req.instance, limits), bridge_decide, &bc)
+	res, serr := es.hook_admit(root, store_request(req, req.instance, limits), bridge_decide, &bc, budget)
 	if serr != .None {
 		return {}, serr
 	}
@@ -180,6 +182,8 @@ admission_status :: proc(out: Admission, err: es.Error) -> policy.Status {
 	#partial switch err {
 	case .Conflict:
 		return .Conflict
+	case .Expired:
+		return .Timeout
 	}
 	return .Unavailable
 }

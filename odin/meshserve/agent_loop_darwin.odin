@@ -56,12 +56,28 @@ result_target :: proc(root: string) -> (string, store.Error) {
 	return copied, .None
 }
 
+// Undo a claim for which nothing was started.
+@(private = "file")
+give_back :: proc(s: ^Server, task_id: string) -> store.Error {
+	target := result_target(s.root) or_return
+	return not_launched(s.root, task_id, target, now_seconds())
+}
+
 // Hand a claimed task to the runner. False when no drone row exists; the task
-// is then ended at once, so a retry never follows a refusal.
+// is then ended at once, so a retry never follows a refusal. After a stop signal
+// the claim is given back instead: nothing was started for it.
 @(private)
 launch_claimed :: proc(s: ^Server, task: Sub_Task, drone_id: string) -> (ok: bool, err: store.Error) {
+	if !may_start(stopped(), s.live, s.runner.max_drones) {
+		return false, give_back(s, task.task_id)
+	}
 	reason := "invalid_topic"
 	if s.runner.topic_ok(s.runner.ctx, task.topic) {
+		// The signal may have arrived inside the check. This is the last look
+		// before the task is handed to the runner.
+		if !may_start(stopped(), s.live, s.runner.max_drones) {
+			return false, give_back(s, task.task_id)
+		}
 		if s.runner.start(s.runner.ctx, {task.task_id, drone_id, task.topic, task.payload}) {
 			s.live += 1
 			s.work_due = true
@@ -105,10 +121,11 @@ reconcile :: proc(s: ^Server) -> store.Error {
 	return first
 }
 
-// Claim pending tasks, oldest first, while a drone is free.
+// Claim pending tasks, oldest first, while a drone is free. The stop signal is
+// looked at again before every claim.
 @(private)
 claim_pending :: proc(s: ^Server) -> store.Error {
-	for s.live < s.runner.max_drones {
+	for may_start(stopped(), s.live, s.runner.max_drones) {
 		buffer: [36]u8
 		drone_id := new_drone_id(&buffer)
 		task, found := claim_oldest(s.root, drone_id, now_seconds()) or_return
@@ -171,6 +188,8 @@ admit_with_agent :: proc(s: ^Server, body: []u8) -> (task: Sub_Task, refusal: Re
 launch_route :: proc(s: ^Server, body: []u8) -> Reply {
 	task, refusal, admitted := admit_with_agent(s, body)
 	if !admitted {return refusal}
+	// The admitted task stays pending for the next server.
+	if stopped() {return error_reply(503, "sub node is stopping")}
 	buffer: [36]u8
 	drone_id := new_drone_id(&buffer)
 	claimed, cerr := claim_task(s.root, task.task_id, drone_id, now_seconds())

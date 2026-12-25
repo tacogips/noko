@@ -908,10 +908,16 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 @(private = "file")
 ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	config: Ees_Config
-	defer ees_close(&config)
 	if reason := ees_load(&config, allocator); reason != "" {
+		ees_close(&config)
 		return ees_fail(.Serve, reason)
 	}
+	return ees_serve_loaded(&config, opts, allocator)
+}
+
+// Serves a loaded configuration and closes its descriptor on every path.
+ees_serve_loaded :: proc(config: ^Ees_Config, opts: evs.Options, allocator: mem.Allocator) -> int {
+	defer ees_close(config)
 	if opts.mock_scenario != "" && !ees_mock_valid(opts.mock_scenario, allocator) {
 		return ees_fail(.Serve, "invalid mock scenario")
 	}
@@ -951,8 +957,11 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	}
 	token := string(hex[:])
 
-	server := new(Ees_Server, allocator)
-	server.run = {config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
+	server, server_err := new(Ees_Server, allocator)
+	if server_err != nil || server == nil {
+		return ees_fail(.Serve, "out of memory")
+	}
+	server.run = {config = config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
 	// The grant is checked before anything is bound.
 	if reason, exit := ees_agents_prepare(&server.run.agents, opts, allocator); exit != 0 {
 		return ees_fail(.Serve, reason, exit) if reason != "" else exit

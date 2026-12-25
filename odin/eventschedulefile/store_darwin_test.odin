@@ -11,6 +11,7 @@ import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import es "../eventschedules"
 
 TEST_ROOT :: #config(EVENTSCHEDULEFILE_TEST_ROOT, "")
 
@@ -337,4 +338,71 @@ test_allocation_failure :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, finished)
 	testing.expect_value(t, contents(t, dir), paused_b())
+}
+
+// The whole file, however large.
+@(private = "file")
+large_contents :: proc(t: ^testing.T, dir: string) -> []u8 {
+	fd := posix.open(config_path(dir), {})
+	testing.expect(t, fd >= 0)
+	defer posix.close(fd)
+	buf := make([]u8, MAX_DOCUMENT + 64, context.allocator)
+	n := 0
+	for n < len(buf) {
+		got := esf_read(i32(fd), raw_data(buf[n:]), len(buf) - n)
+		if got <= 0 {
+			break
+		}
+		n += int(got)
+	}
+	return buf[:n]
+}
+
+@(test)
+test_cancel_never_stores_a_document_a_reader_refuses :: proc(t: ^testing.T) {
+	// Source a has no paused member, so cancelling it inserts 14 bytes.
+	INSERTED :: len(`,"paused":true`)
+	for size in ([3]int{MAX_DOCUMENT - INSERTED, MAX_DOCUMENT - INSERTED + 1, MAX_DOCUMENT}) {
+		padded := make([]u8, size, context.allocator)
+		defer delete(padded)
+		for i in copy(padded, DOC) ..< size {
+			padded[i] = ' '
+		}
+		dir := fixture(t, string(padded))
+		result, status := cancel(dir, "a", NOW)
+		after := large_contents(t, dir)
+		defer delete(after, context.allocator)
+		if size == MAX_DOCUMENT - INSERTED {
+			testing.expect_value(t, status, Status.Ok)
+			testing.expect_value(t, len(after), MAX_DOCUMENT)
+			reopened, again := read(dir, "a", true, NOW)
+			testing.expect_value(t, again, Status.Ok)
+			testing.expect(t, len(reopened.rows) == 1 && reopened.rows[0].paused)
+			result_destroy(&reopened)
+			owned := make([]u8, len(after), context.allocator)
+			copy(owned, after)
+			visited := 0
+			testing.expect_value(t, visit_bytes(owned, proc(_: ^es.Config, user: rawptr) {(^int)(user)^ += 1}, &visited), Visit_Status.Ok)
+			testing.expect_value(t, visited, 1)
+		} else {
+			testing.expect_value(t, status, Status.Write_Failed)
+			testing.expect_value(t, result.message, "cannot update event configuration: result exceeds bounds")
+			testing.expect(t, string(after) == string(padded), "the original was replaced")
+		}
+		result_destroy(&result)
+		testing.expect_value(t, extra_entries(dir), 0)
+	}
+	// Changing false to true shrinks the file, so it works at the cap.
+	full := make([]u8, MAX_DOCUMENT, context.allocator)
+	defer delete(full)
+	for i in copy(full, DOC) ..< len(full) {
+		full[i] = ' '
+	}
+	dir := fixture(t, string(full))
+	result, status := cancel(dir, "b", NOW)
+	defer result_destroy(&result)
+	testing.expect_value(t, status, Status.Ok)
+	after := large_contents(t, dir)
+	defer delete(after, context.allocator)
+	testing.expect_value(t, len(after), MAX_DOCUMENT - 1)
 }

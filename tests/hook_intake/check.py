@@ -80,7 +80,7 @@ FAILURES = []
 COUNTER = [0]
 
 POLICY_TESTS = 14
-HOOKINTAKE_TESTS = 22
+HOOKINTAKE_TESTS = 23
 STORE_HOOK_TESTS = [
     "scoped_identity_receipts_and_positions_are_per_source",
     "duplicate_and_alias_retries_resolve_across_reopen_and_after_ack",
@@ -98,6 +98,8 @@ STORE_HOOK_TESTS = [
 # These exist only in a build with -define:EVENTSTORE_FAULTS=true.
 STORE_HOOK_FAULT_TESTS = [
     "a_failed_write_at_every_hook_point_rolls_back_and_a_retry_succeeds",
+    "a_hook_commit_that_cannot_be_ended_is_never_reported_admitted",
+    "an_admit_past_its_budget_has_no_late_intake_and_retries_once",
     "cancellation_at_every_hook_point_applies_all_or_nothing",
     "process_loss_leaves_all_or_nothing_and_a_fresh_retry_resolves",
 ]

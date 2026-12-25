@@ -306,11 +306,18 @@ receipt_line_bound :: proc(r: Receipt, allocator: runtime.Allocator) -> (bytes: 
 	return len(out.bytes) + len(r.envelope) + MAX_DETAIL_BYTES + 2, true
 }
 
+// What a log line holds besides the payload: the envelope object and its three
+// scalars, then the record, its four strings, the outcome with its two, and the
+// optional access. Proved in proofs/EventsAgents.lean as admitted_line_readable.
+ENVELOPE_NODES :: 4
+RECEIPT_NODES :: 8
+MAX_RECEIPT_NODES :: MAX_NODES + ENVELOPE_NODES + RECEIPT_NODES
+
 // One log record under the same required members as noko events list. Every
 // string of the result is a copy that receipt_destroy releases. A failed copy
 // fails the record.
 parse_receipt :: proc(line: []u8, allocator: runtime.Allocator) -> (r: Receipt, ok: bool) {
-	d := parse(line, allocator, MAX_CONFIG_DEPTH) or_return
+	d := parse(line, allocator, MAX_CONFIG_DEPTH, MAX_RECEIPT_NODES) or_return
 	defer destroy(&d)
 	id := member_of_kind(&d, 0, "receipt_id", .String) or_return
 	event := member_of_kind(&d, 0, "event_id", .String) or_return

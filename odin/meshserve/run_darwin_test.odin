@@ -3,7 +3,9 @@
 package meshserve
 
 import store "../meshstore"
+import "base:intrinsics"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 @(private = "file")
@@ -147,6 +149,133 @@ a_crash_between_the_stores_never_launches_twice :: proc(t: ^testing.T) {
 		fake_release(&fake)
 		mesh_done(&f)
 	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+a_stop_signal_starts_nothing_more_until_a_restart :: proc(t: ^testing.T) {
+	defer intrinsics.atomic_store(&stop_flag, false)
+	// The signal arrives while reconciling, or inside the first start.
+	for during_look in ([]bool{true, false}) {
+		intrinsics.atomic_store(&stop_flag, false)
+		f: Mesh_Fixture
+		mesh_fixture(t, &f)
+		fake := Fake{accept = true, view = .Live}
+		s := fake_server(&f, &fake, 4)
+		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+		testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+		if during_look {
+			_, found, err := claim_oldest(f.root, "drone-one", 1)
+			testing.expect(t, found && err == .None)
+			fake.stop_on_inspect = true
+		} else {
+			fake.stop_on_start = true
+		}
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		testing.expect(t, stopped())
+		testing.expect_value(t, fake.starts, during_look ? 0 : 1)
+		second, _ := phase_of(t, f.root, "t-2")
+		testing.expect_value(t, second, Phase.Pending)
+
+		// A direct launch admits the task and starts nothing.
+		starts := fake.starts
+		direct := post(&s, "/sub/launch", `{"task_id":"t-3","topic":"topic:a","payload":"go"}`)
+		testing.expect_value(t, direct.status, 503)
+		testing.expect_value(t, fake.starts, starts)
+		third, _ := phase_of(t, f.root, "t-3")
+		testing.expect_value(t, third, Phase.Pending)
+
+		// A claim whose start the signal overtook goes back to pending.
+		buffer: [36]u8
+		drone_id := new_drone_id(&buffer)
+		claimed, cerr := claim_task(f.root, "t-3", drone_id, 1)
+		testing.expect(t, claimed && cerr == .None)
+		ok, lerr := launch_claimed(&s, {task_id = "t-3", topic = "topic:a", payload = "go"}, drone_id)
+		testing.expect(t, !ok && lerr == .None)
+		testing.expect_value(t, fake.starts, starts)
+		given_back, _ := phase_of(t, f.root, "t-3")
+		testing.expect_value(t, given_back, Phase.Pending)
+		fake_release(&fake)
+
+		// The next server starts the pending work.
+		intrinsics.atomic_store(&stop_flag, false)
+		next := Fake{accept = true, view = .Live}
+		restarted := fake_server(&f, &next, 2)
+		restarted.live = 1
+		next.live = 1
+		testing.expect_value(t, agent_pass(&restarted, false, true).err, store.Error.None)
+		testing.expect_value(t, next.starts, 1)
+		started, _ := phase_of(t, f.root, "t-2")
+		testing.expect_value(t, started, Phase.Running)
+		fake_release(&next)
+		mesh_done(&f)
+	}
+	stopped_inside_the_topic_check(t, false)
+	stopped_inside_the_topic_check(t, true)
+	free_all(context.temp_allocator)
+}
+
+// A signal inside the topic check of a launch, after the task was admitted and
+// claimed, starts nothing. The claim goes back and the next server runs it.
+@(private = "file")
+stopped_inside_the_topic_check :: proc(t: ^testing.T, direct: bool) {
+	intrinsics.atomic_store(&stop_flag, false)
+	defer intrinsics.atomic_store(&stop_flag, false)
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	fake := Fake{accept = true, view = .Live}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 4)
+	if direct {
+		// The first check admits the task, the second precedes the start.
+		fake.stop_on_topic = 2
+		testing.expect_value(t, post(&s, "/sub/launch", TASK_ONE).status, 502)
+	} else {
+		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+		fake.stop_on_topic = 1
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+	}
+	testing.expect(t, stopped())
+	testing.expect_value(t, fake.stop_on_topic, 0)
+	testing.expect_value(t, fake.starts, 0)
+	phase, found := phase_of(t, f.root, "t-1")
+	testing.expect(t, found)
+	testing.expect_value(t, phase, Phase.Pending)
+	testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+
+	intrinsics.atomic_store(&stop_flag, false)
+	next := Fake{accept = true, view = .Live}
+	defer fake_release(&next)
+	restarted := fake_server(&f, &next, 4)
+	testing.expect_value(t, agent_pass(&restarted, false, true).err, store.Error.None)
+	testing.expect_value(t, next.starts, 1)
+}
+
+@(test)
+a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure :: proc(t: ^testing.T) {
+	intrinsics.atomic_store(&stop_flag, false)
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	fake := Fake{accept = true, view = .Unknown}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 4)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+	_, found, err := claim_oldest(f.root, "drone-one", 1)
+	testing.expect(t, found && err == .None)
+
+	null := posix.open("/dev/null", {.WRONLY})
+	if !testing.expect(t, null >= 0) {return}
+	defer posix.close(null)
+	testing.expect(t, drain(&s, i32(null)) != 0)
+	testing.expect_value(t, fake.starts, 0)
+	first, _ := phase_of(t, f.root, "t-1")
+	testing.expect_value(t, first, Phase.Running)
+	testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+	second, _ := phase_of(t, f.root, "t-2")
+	testing.expect_value(t, second, Phase.Pending)
 	free_all(context.temp_allocator)
 }
 

@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Mutation controls of docs/migration/noko-research-mesh.md section 11.
 
-usage: mutations.py SCRATCH SEED
+usage: mutations.py SCRATCH SEED [SUITE]
+
+SUITE holds the test binaries that the task kept; the clean controls run
+them and compile nothing. Without it each package is compiled once.
 
 For each mutant odin/ is copied to SCRATCH, vendor/ is linked and
 each anchor, which must occur exactly once, is replaced. A mutant must still
@@ -19,10 +22,12 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import clean_tests  # noqa: E402
 import verdicts  # noqa: E402
 verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
+SUITE = Path(sys.argv[3]).resolve() if len(sys.argv) > 3 else None
 CHECK = ROOT / "tests" / "research_mesh" / "check.py"
 
 
@@ -109,13 +114,18 @@ def main():
     if any(WORK.iterdir()):
         sys.exit(f"scratch is not empty: {WORK}")
     # The unmutated tests pass first; the unmutated CLI cases ran in check.py.
+    clean = clean_tests.CleanTests(ROOT, WORK / "control", run, SUITE)
     for _, _, controls in MUTANTS:
         for control in controls:
-            if control[0] != "unit":
-                continue
-            code, output = run(test_argv(control[1], control[2], WORK / "control"), ROOT)
-            verdicts.succeeded(f"unmutated {control[2]}", code, output, "Finished 1 test")
-    (WORK / "control").unlink(missing_ok=True)
+            if control[0] == "unit":
+                clean.single(control[1], f"{PACKAGES[control[1]]}.{control[2]}")
+    clean.expect({
+        "research": ["research.rounds_stop_at_three_turns_and_two_drones"],
+        "researchcli": ["researchcli.drone_output_is_redacted_before_it_is_cut"],
+        "meshserve": ["meshserve.a_crash_between_the_stores_never_launches_twice",
+                      "meshserve.bearer_is_required_once_and_exact",
+                      "meshserve.capacity_refuses_without_a_row"],
+    })
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, MUTANTS))
     print(f"research_mesh mutations: {len(MUTANTS)} killed")

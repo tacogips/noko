@@ -60,6 +60,13 @@ CHILD_ENV = dict(os.environ, TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRI
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 FAILURES = []
+COMMIT_FAULT_TESTS = [
+    "a_legacy_commit_that_cannot_be_ended_reports_no_success_and_retries_once",
+    "a_durable_legacy_commit_reported_failed_recovers_once",
+    "bound_commits_that_cannot_be_ended_report_no_success_and_retry_once",
+    "durable_bound_commits_reported_failed_recover_once",
+    "an_occurrence_commit_that_cannot_be_ended_is_never_accepted",
+]
 COUNTER = [0]
 
 
@@ -146,6 +153,17 @@ for mode in check_modes.select(("none", "speed")):
     run(f"unit-store-{mode}", ["odin", "test", "odin/eventstore", "-vet", f"-o:{mode}", ATTR,
                                "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                f"-define:EVENTSTORE_TEST_ROOT={store_root}", f"-out:{RUN}/unit-store-{mode}"])
+    # A COMMIT that fails needs the fault build. The hook case runs in verify:hook-intake.
+    fault_root = PRIVATE / f"store-commit-{mode}"
+    fault_root.mkdir(mode=0o700)
+    os.chmod(fault_root, 0o700)
+    ok, text = run(f"unit-commit-faults-{mode}", [
+        "odin", "test", "odin/eventstore", "-vet", f"-o:{mode}", ATTR, "-define:EVENTSTORE_FAULTS=true",
+        "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+        "-define:ODIN_TEST_NAMES=" + ",".join(f"eventstore.{name}" for name in COMMIT_FAULT_TESTS),
+        f"-define:EVENTSTORE_TEST_ROOT={fault_root}", f"-out:{RUN}/unit-commit-faults-{mode}"])
+    require(re.search(rf"Finished {len(COMMIT_FAULT_TESTS)} tests? in ", text) is not None,
+            f"unit-commit-faults-{mode} did not finish exactly {len(COMMIT_FAULT_TESTS)} tests")
 
 # 5. Model.
 spec = "odin/eventstore/policy/ledger.qnt"

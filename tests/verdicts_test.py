@@ -22,6 +22,7 @@ sys.path.insert(0, str(HERE))
 sys.path.append(str(HERE.parent / "scripts"))
 sys.path.append(str(HERE / "graphql_work_control"))
 sys.path.append(str(HERE / "specialist_serve"))
+import clean_tests  # noqa: E402
 import owned  # noqa: E402
 import race_verdict  # noqa: E402
 import seam_guard  # noqa: E402
@@ -103,6 +104,88 @@ class Verdicts(unittest.TestCase):
         for code, output in ((0, "FAIL A3"), (-11, "FAIL A3"), (1, "compile error")):
             with self.assertRaises(Rejected):
                 verdicts.killed("m", code, output, "FAIL A3")
+
+    def test_single_test_verdict(self):
+        def ended(name, state="Successful"):
+            return f"[INFO ] --- [2026-01-01 00:00:00] Test #0 {name} changed state to {state}.\n"
+
+        finished = "Finished 1 test in 1.2ms. The test was successful.\n"
+        passed = ended("p.a") + finished
+        verdicts.single_test("p.a", 0, passed)
+        refused = (
+            (1, passed),
+            (-11, passed),
+            (0, "No tests to run.\n"),
+            (0, 'No test found for the name: "p.x"\nNo tests to run.\n'),
+            (0, 'No test found for the name: "p.y"\n' + passed),
+            # Another known test, a longer name, another package, no name and a
+            # failed state are not the selected test.
+            (0, ended("p.b") + finished),
+            (0, ended("p.a_more") + finished),
+            (0, ended("q.p.a") + finished),
+            (0, finished),
+            (0, ended("p.a", "Failed") + finished),
+            (0, ended("p.a") + ended("p.a") + finished),
+            (0, ended("p.a") + ended("p.b") + finished),
+            (0, ended("p.a") + "Finished 0 tests in 1ms.\n"),
+            (0, ended("p.a") + "Finished 2 tests in 1ms.\n"),
+            (0, ended("p.a") + "Finished 11 tests in 1ms.\n"),
+            (1, "Error: compile failed\n"),
+        )
+        for code, output in refused:
+            with self.assertRaises(Rejected, msg=(code, output)):
+                verdicts.single_test("p.a", code, output)
+
+    def test_clean_tests_compile_once_and_select_at_run_time(self):
+        calls = []
+        substitute = None
+
+        def run(argv, cwd):
+            calls.append(argv)
+            if argv[0] == "odin":
+                return 0, ""
+            name = substitute or argv[1].removeprefix("-tests:")
+            return 0, f"Test #0 {name} changed state to Successful.\nFinished 1 test in 1ms.\n"
+
+        with tempfile.TemporaryDirectory() as scratch:
+            clean = clean_tests.CleanTests(scratch, Path(scratch) / "work", run)
+            for name in ("p.a", "p.b", "p.c"):
+                clean.single("p", name)
+            clean.single("q", "q.d")
+            wanted = {"p": ["p.a", "p.b", "p.c"], "q": ["q.d"]}
+            clean.expect(wanted)
+            built = [argv for argv in calls if argv[0] == "odin"]
+            self.assertEqual([argv[2] for argv in built], ["odin/p", "odin/q"])
+            for argv in built:
+                self.assertIn("-define:ODIN_TEST_LOG_STATE_CHANGES=true", argv)
+            self.assertEqual([argv[1] for argv in calls if argv[0] != "odin"],
+                             ["-tests:p.a", "-tests:p.b", "-tests:p.c", "-tests:q.d"])
+            # A missing, extra, repeated or substituted name is refused.
+            for other in ({"p": ["p.a", "p.b"], "q": ["q.d"]},
+                          {"p": ["p.a", "p.b", "p.c", "p.e"], "q": ["q.d"]},
+                          {"p": ["p.a", "p.b", "p.b"], "q": ["q.d"]},
+                          {"p": ["p.a", "p.b", "p.e"], "q": ["q.d"]},
+                          {"p": ["p.a", "p.b", "p.c"]}):
+                with self.assertRaises(Rejected, msg=other):
+                    clean.expect(other)
+            substitute = "p.b"
+            with self.assertRaises(Rejected):
+                clean.single("p", "p.a")
+            substitute = None
+
+            # The task's binaries are used as they are, and a missing one is refused.
+            suite = Path(scratch) / "suite"
+            suite.mkdir()
+            (suite / "p-tests").write_text("")
+            calls.clear()
+            kept = clean_tests.CleanTests(scratch, Path(scratch) / "other", run, suite)
+            kept.single("p", "p.a")
+            kept.single("p", "p.b")
+            kept.expect({"p": ["p.a", "p.b"]})
+            self.assertEqual([argv[0] for argv in calls], [str(suite / "p-tests")] * 2)
+            self.assertEqual(kept.compiles, [])
+            with self.assertRaises(Rejected):
+                kept.single("q", "q.d")
 
     def test_replay_verdict(self):
         verdicts.replay_rejected(1, MISMATCH, TRACE, "skipped")

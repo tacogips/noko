@@ -35,6 +35,18 @@ def succeeded(name, code, output, *labels):
         raise Rejected(f"{name} fails ({code}), missing {missing}:\n{output[-6000:]}")
 
 
+def single_test(test, code, output):
+    """A clean control that selects the test package.name of a binary at run
+    time. The runner exits zero for a name it does not know, and a count does
+    not tell which test ran, so the runner's own line for that test is required.
+    The binary is built with ODIN_TEST_LOG_STATE_CHANGES=true."""
+    ran = re.findall(r"^Finished (\d+) tests? in ", output, re.M)
+    ended = re.findall(r"\bTest #\d+ (\S+) changed state to (Successful|Failed)\.", output)
+    if code != 0 or ran != ["1"] or ended != [(test, "Successful")] or "No test found for the name" in output:
+        raise Rejected(f"unmutated {test} did not run exactly that test and pass ({code}, finished {ran}, "
+                       f"ended {ended}):\n{output[-6000:]}")
+
+
 def killed(name, code, output, *labels):
     """A mutant is killed when it fails and every label is printed. A label
     printed by a run also proves that the mutant compiled. A signal is a

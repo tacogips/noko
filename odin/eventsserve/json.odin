@@ -42,6 +42,7 @@ Doc :: struct {
 	src:       []u8,
 	at:        int,
 	max_depth: int,
+	max_nodes: int,
 	allocator: runtime.Allocator,
 }
 
@@ -208,7 +209,7 @@ literal :: proc(d: ^Doc, word: string) -> bool {
 @(private)
 parse_value :: proc(d: ^Doc, depth: int) -> (index: int, ok: bool) {
 	skip_space(d)
-	if len(d.nodes) >= MAX_NODES {
+	if len(d.nodes) >= d.max_nodes {
 		return 0, false
 	}
 	index = len(d.nodes)
@@ -280,12 +281,13 @@ parse_value :: proc(d: ^Doc, depth: int) -> (index: int, ok: bool) {
 }
 
 // The caller releases a successful document with destroy. A failed parse
-// releases everything itself.
-parse :: proc(data: []u8, allocator: runtime.Allocator, max_depth := MAX_DEPTH) -> (d: Doc, ok: bool) {
+// releases everything itself. Every document from outside takes MAX_NODES; only
+// the receipt log reader, whose lines wrap an admitted payload, raises it.
+parse :: proc(data: []u8, allocator: runtime.Allocator, max_depth := MAX_DEPTH, max_nodes := MAX_NODES) -> (d: Doc, ok: bool) {
 	if !utf8.valid_string(string(data)) {
 		return {}, false
 	}
-	d.src, d.max_depth, d.allocator = data, max_depth, allocator
+	d.src, d.max_depth, d.max_nodes, d.allocator = data, max_depth, max_nodes, allocator
 	nodes, nodes_err := make([dynamic]Node, 0, 32, allocator)
 	d.nodes = nodes
 	text, text_err := make([]u8, len(data), allocator)

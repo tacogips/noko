@@ -3218,7 +3218,7 @@ for mode in $check_modes; do
   echo "$out" | grep -Eq "Finished 8 tests"
   out=$(odin test odin/routine/store -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/routine-store-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 7 tests"
+  echo "$out" | grep -Eq "Finished 8 tests"
   odin build tests/routine/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/routine-consumer-$mode"
   mkdir -m 700 "$scratch/consumer-$mode"
   "$work/routine-consumer-$mode" "$scratch/consumer-$mode"
@@ -5305,9 +5305,18 @@ set -eu
 python -B tests/specialist_lifecycle/check.py
 '''
 
+[tasks."verify:verdicts"]
+description = "Run the controls of the shared harness verdicts and clean test binaries"
+depends = ["noko:raven"]
+shell = ".raven/raven builds run -- sh -e -c"
+run = '''
+set -eu
+python -B tests/verdicts_test.py
+'''
+
 [tasks."verify:specialist-serve"]
 description = "Verify noko specialist serve without --once and the settlement of unstarted cancels: package boundaries, Lean, two Quint models with production replay and mutants, native store tests, source mutation controls and the real noko CLI over private stores"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5318,7 +5327,6 @@ python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cm
 .raven/raven lean prove odin/specialist/proofs/Specialist.lean
 .raven/raven quint check odin/specialist/model.qnt
 .raven/raven quint check odin/specialist/service.qnt
-python -B tests/verdicts_test.py
 # Only the tests fill the seams of a preflight and a run.
 python -B tests/specialist_serve/seam_guard.py odin/cmd/noko
 preflight=main.specialist_preflight_never_drops_a_prepared_plan,main.specialist_preflight_skips_only_a_refused_job
@@ -5955,7 +5963,7 @@ python -B "$suite/mutations.py" "$d/mutations"
 
 [tasks."verify:research-mesh"]
 description = "Verify research drones and mesh tasks run by an agent: boundaries, Quint replay, unit tests, the debug and speed CLIs with fixture agents over loopback, and mutation controls"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
+depends = ["noko:raven", "verify:verdicts", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5977,24 +5985,26 @@ quint run "$model" --main=meshrun --invariant=safe --max-samples=5000 --max-step
 mkdir "$d/traces"
 quint test "$model" --main=meshrun --match='Test$' --backend rust --seed=12345 --out-itf "$d/traces/{test}.itf.json"
 odin build "$suite/replay" $check_plain -vet -out:"$d/replay"
-for witness in completed killedBeforeRow killedWhileLive killedAfterSettle cancelPending cancelRunning; do
+for witness in completed killedBeforeRow killedWhileLive killedAfterSettle cancelPending cancelRunning stopped stoppedAfterHandoff; do
   test -s "$d/traces/${witness}Test.itf.json"
   "$d/replay" "$d/traces/${witness}Test.itf.json"
 done
+# The replay must reject a trace whose stop signal does not match its operations.
+python -B "$suite/reject_stopping.py" "$d/replay" "$d/traces/stoppedTest.itf.json" "$d/stale-stopping.itf.json"
 for mode in $check_modes; do
   mkdir "$d/$mode"
   while read -r package count names; do
     name="$(echo "$package" | tr / -)"
-    out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES="$names" -out:"$d/$mode/$name-tests" </dev/null 2>&1) || { echo "$out"; exit 1; }
+    out=$(odin test "odin/$package" -vet -keep-executable -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:ODIN_TEST_NAMES="$names" -out:"$d/$mode/$name-tests" </dev/null 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound
 research/store 2 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing
 researchcli 2 researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut
-delegate/host 3 delegatehost.a_refused_launch_is_recorded_and_settled,delegatehost.a_lost_owner_is_unknown,delegatehost.inspect_tells_absent_from_failure
-meshserve 7 meshserve.run_steps_follow_the_table,meshserve.bearer_is_required_once_and_exact,meshserve.tasks_run_once_and_settle_with_one_result,meshserve.a_crash_between_the_stores_never_launches_twice,meshserve.cancel_follows_the_phase,meshserve.capacity_refuses_without_a_row,meshserve.launch_runs_only_behind_the_injected_launcher
-meshagent 2 meshagent.serve_options_reuse_the_send_rules,meshagent.claims_only_the_agent_form
+delegate/host 5 delegatehost.a_failed_lock_check_is_a_read_failure,delegatehost.a_timed_out_drone_is_stopped_and_joined_before_teardown,delegatehost.a_refused_launch_is_recorded_and_settled,delegatehost.a_lost_owner_is_unknown,delegatehost.inspect_tells_absent_from_failure
+meshserve 9 meshserve.a_stop_signal_starts_nothing_more_until_a_restart,meshserve.a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure,meshserve.run_steps_follow_the_table,meshserve.bearer_is_required_once_and_exact,meshserve.tasks_run_once_and_settle_with_one_result,meshserve.a_crash_between_the_stores_never_launches_twice,meshserve.cancel_follows_the_phase,meshserve.capacity_refuses_without_a_row,meshserve.launch_runs_only_behind_the_injected_launcher
+meshagent 3 meshagent.a_failed_lock_check_is_unknown_to_the_server,meshagent.serve_options_reuse_the_send_rules,meshagent.claims_only_the_agent_form
 ROWS
 done
 odin build tests/research/seed $check_plain -vet -out:"$d/seed"
@@ -6005,7 +6015,7 @@ if [ -n "$check_release" ]; then
 fi
 unset NOKO_RESEARCH_MESH_CASES
 python -B "$suite/check.py" "$d/cli" "$d/seed" "$d/noko-debug" "${check_release:+$d/noko-speed}"
-python -B "$suite/mutations.py" "$d/mutations" "$d/seed"
+python -B "$suite/mutations.py" "$d/mutations" "$d/seed" "$d/none"
 '''
 
 [tasks."verify:custom-models"]
@@ -6679,7 +6689,8 @@ odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecuti
 odin build odin/instanceexecution/replay -vet -vet-packages:main,instanceexecution "$attr" $check_plain -define:IE_MUTANT=authored -out:"$d/replay-authored"
 if out=$("$d/replay-authored" "$suite/traces/patched_selection.itf.json" 2>&1); then echo "the authored mutant passed"; exit 1; fi
 echo "$out" | grep -q STATE_MISMATCH
-opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
+# The clean mutation controls run these binaries again, so they are kept.
+opts="-vet -keep-executable -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true"
 service=instances.agent_definitions_are_admitted_without_dependencies,instances.key_view_carries_the_configuration
 decision=instanceexecution.execution_selection_stores_the_applied_digests
 host=main.instance_agents_parse_only_the_documented_grant,main.instance_agents_need_consent,main.instance_agents_refuse_settings_by_name,main.instance_agents_missing_executable_releases_the_run
@@ -6701,5 +6712,5 @@ for mode in $check_modes; do
   unset NOKO_INSTANCE_CASES
   python -B "$suite/check.py" "$scratch/cli-$mode" "$d/$mode/noko"
 done
-python -B "$suite/mutations.py" "$scratch/mutations"
+python -B "$suite/mutations.py" "$scratch/mutations" "$d/none"
 '''

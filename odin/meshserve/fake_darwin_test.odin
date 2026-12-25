@@ -55,6 +55,10 @@ Fake :: struct {
 	finished:  bool,
 	drone_id:  string, // owned
 	cancelled: string, // owned
+	// A stop signal arrives inside the next start or look.
+	stop_on_start, stop_on_inspect: bool,
+	// A stop signal arrives inside this many topic checks from now, zero never.
+	stop_on_topic: int,
 }
 
 @(private)
@@ -65,6 +69,11 @@ fake_release :: proc(f: ^Fake) {
 
 @(private)
 fake_topic_ok :: proc(ctx: rawptr, topic: string) -> bool {
+	f := cast(^Fake)ctx
+	if f.stop_on_topic > 0 {
+		f.stop_on_topic -= 1
+		if f.stop_on_topic == 0 {on_stop(.SIGTERM)}
+	}
 	return strings.has_prefix(topic, "topic:")
 }
 
@@ -72,6 +81,7 @@ fake_topic_ok :: proc(ctx: rawptr, topic: string) -> bool {
 fake_start :: proc(ctx: rawptr, task: Run_Task) -> bool {
 	f := cast(^Fake)ctx
 	f.starts += 1
+	if f.stop_on_start {on_stop(.SIGTERM)}
 	f.seen = task.task_id == "t-1" && task.topic == "topic:a" && task.payload == "go"
 	delete(f.drone_id)
 	f.drone_id = strings.clone(task.drone_id)
@@ -95,6 +105,7 @@ fake_cancel :: proc(ctx: rawptr, drone_id: string) {
 @(private)
 fake_inspect :: proc(ctx: rawptr, drone_id: string, out: ^Run_Result) -> Drone_View {
 	f := cast(^Fake)ctx
+	if f.stop_on_inspect {on_stop(.SIGTERM)}
 	if f.view == .Settled {
 		out^ = {
 			state = strings.clone(f.state), reason = strings.clone(""), answer = strings.clone(f.answer),

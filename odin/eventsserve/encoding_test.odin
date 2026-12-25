@@ -277,3 +277,76 @@ a_stop_publishes_nothing :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// An array of zeros, inside a complete envelope when wrapped.
+@(private = "file")
+zeros_input :: proc(count: int, wrapped: bool) -> []u8 {
+	out := strings.builder_make(context.temp_allocator)
+	if wrapped {
+		strings.write_string(&out, `{"event_id":"big","occurred_at":1,"source_id":"s","payload":`)
+	}
+	strings.write_byte(&out, '[')
+	for i in 0 ..< count {
+		strings.write_string(&out, ",0" if i > 0 else "0")
+	}
+	strings.write_byte(&out, ']')
+	if wrapped {
+		strings.write_byte(&out, '}')
+	}
+	return out.buf[:]
+}
+
+@(test)
+a_line_for_the_largest_admitted_payload_is_read_again :: proc(t: ^testing.T) {
+	// One array and its zeros are the whole input cap, bare. The complete
+	// envelope adds four nodes, so four zeros fewer fit there.
+	for each in ([2]struct { count: int, wrapped: bool }{{65_535, false}, {65_531, true}}) {
+		defer free_all(context.temp_allocator)
+		_, over := parse(zeros_input(each.count + 1, each.wrapped), context.temp_allocator)
+		testing.expect(t, !over, "one node over the input cap")
+
+		events, admitted := parse(zeros_input(each.count, each.wrapped), context.temp_allocator)
+		if !testing.expect(t, admitted) {
+			return
+		}
+		envelope := envelope_for_emit(&events, "s", "big", 1)
+		rendered := writer(context.temp_allocator)
+		render_envelope(&events, envelope, &rendered)
+
+		// The historical skipped line, an agent dispatch and its correction. A
+		// short prior key stands before them.
+		receipt := Receipt{receipt_id = "evt-1", event_id = "big", rule_id = "r", source_id = "s",
+			envelope = string(rendered.bytes[:]), outcome = .Dispatched, detail = "7", agent_access = .Danger_Full_Access}
+		log := writer(context.temp_allocator)
+		put(&log, `{"envelope":{"event_id":"a","occurred_at":1,"payload":{},"source_id":"s"},"event_id":"a","outcome":{"kind":"skipped","reason":"read-only"},"receipt_id":"evt-a","rule_id":"r"}`)
+		put(&log, "\n")
+		legacy := receipt
+		legacy.receipt_id, legacy.rule_id, legacy.outcome, legacy.detail = "evt-2", "old", .Skipped, READ_ONLY_REASON
+		legacy.agent_access = .Unstated
+		render_receipt(&log, legacy)
+		put(&log, "\n")
+		render_receipt(&log, receipt)
+		put(&log, "\n")
+		receipt.outcome, receipt.detail, receipt.agent_access = .Failed, "agent run was not recorded", .None
+		render_receipt(&log, receipt)
+		put(&log, "\n")
+		testing.expect(t, !log.failed)
+
+		list, ok := parse_log(log.bytes[:], context.temp_allocator)
+		if !testing.expect(t, ok, "the written log is not readable") {
+			return
+		}
+		testing.expect_value(t, len(list), 4)
+		if len(list) != 4 {
+			return
+		}
+		keys := [4]Key{receipt_key(list[0]), receipt_key(list[1]), receipt_key(list[2]), receipt_key(list[3])}
+		plan := match_and_deduplicate(keys[:], {"s", "big", "r"}, .Serve, false)
+		testing.expect_value(t, plan.step, Step.Duplicate)
+		testing.expect_value(t, plan.existing, 3)
+		testing.expect_value(t, list[3].outcome, Outcome.Failed)
+		testing.expect_value(t, list[3].envelope, string(rendered.bytes[:]))
+		testing.expect_value(t, match_and_deduplicate(keys[:], {"s", "a", "r"}, .Serve, false).existing, 0)
+		testing.expect_value(t, match_and_deduplicate(keys[:], {"s", "big", "old"}, .Serve, false).existing, 1)
+	}
+}

@@ -103,6 +103,29 @@ theorem accepted_append_fits (size length limit : Nat) (h : fits size length lim
   simp [fits] at h
   omega
 
+/-- Mirrors `MAX_NODES`, the cap of a document from outside. -/
+def inputNodes : Nat := 65536
+
+/-- Mirrors `MAX_RECEIPT_NODES`: `ENVELOPE_NODES` is 4 and `RECEIPT_NODES` is 8. -/
+def receiptNodes : Nat := inputNodes + 4 + 8
+
+/-- A log line holds the payload, four envelope nodes outside it, seven record
+nodes and one more when the access is stated. -/
+def lineNodes (payload : Nat) (access : Bool) : Nat :=
+  payload + 4 + 7 + (if access then 1 else 0)
+
+/-- Every line written for an admitted payload is read again. -/
+theorem admitted_line_readable (payload : Nat) (access : Bool) (h : payload ≤ inputNodes) :
+    lineNodes payload access ≤ receiptNodes := by
+  unfold lineNodes receiptNodes
+  cases access <;> simp <;> omega
+
+/-- The allowance is no larger than the longest line needs. -/
+theorem receipt_allowance_is_tight : lineNodes inputNodes true = receiptNodes := by
+  rfl
+
+#print axioms admitted_line_readable
+#print axioms receipt_allowance_is_tight
 #print axioms accepted_append_fits
 #print axioms launch_needs_grant
 #print axioms launch_within_limit

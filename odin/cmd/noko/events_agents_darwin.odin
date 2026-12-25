@@ -235,6 +235,16 @@ ees_agents_tagged :: proc(a: ^Ees_Agents, tag: u32) -> u32 {
 	return n
 }
 
+// True while a run of the schedule was not yet asked to stop.
+ees_agents_uncancelled :: proc(a: ^Ees_Agents, tag: u32) -> bool {
+	for slot in a.slots {
+		if tag != 0 && slot.pid != 0 && slot.tag == tag && !slot.cancelling {
+			return true
+		}
+	}
+	return false
+}
+
 // Asks the running runs of one schedule to stop, once each, and never waits.
 // ees_agents_reap kills a run that does not end in time.
 ees_agents_cancel :: proc(a: ^Ees_Agents, tag: u32) {
