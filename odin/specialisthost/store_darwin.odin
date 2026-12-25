@@ -111,21 +111,36 @@ SCHEMA := [?]cstring {
 }
 
 // Added after the six core tables, so older stores are upgraded on first write.
+// The trigger copies the recipient of a Matrix task into every outbox row. The
+// partial indexes keep the head query small. See docs/migration/noko-matrix.md.
 @(private)
-EXTENSION_TABLES := [?]cstring {
+EXTENSIONS := [?]cstring {
 	"CREATE TABLE IF NOT EXISTS specialist_provider_cursors (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL)",
 	"CREATE TABLE IF NOT EXISTS specialist_service_leases (name TEXT PRIMARY KEY, holder TEXT, generation INTEGER NOT NULL, stale_after TEXT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS specialist_intake_metadata (task_id TEXT PRIMARY KEY, account_id TEXT NOT NULL, actor_id TEXT NOT NULL, room_id TEXT NOT NULL, thread_id TEXT NOT NULL, route TEXT NOT NULL, source_event_id TEXT NOT NULL)",
+	"CREATE TABLE IF NOT EXISTS specialist_matrix_sends (seq INTEGER PRIMARY KEY, first_sent_at TEXT NOT NULL, latched INTEGER NOT NULL DEFAULT 0)",
+	"CREATE TRIGGER IF NOT EXISTS specialist_outbox_recipient AFTER INSERT ON specialist_outbox WHEN EXISTS(SELECT 1 FROM specialist_intake_metadata WHERE task_id=NEW.task_id) BEGIN UPDATE specialist_outbox SET (account_id,actor_id,room_id,thread_id)=(SELECT account_id,actor_id,room_id,thread_id FROM specialist_intake_metadata WHERE task_id=NEW.task_id) WHERE seq=NEW.seq; END",
+	"CREATE INDEX IF NOT EXISTS specialist_outbox_matrix_room ON specialist_outbox(room_id,account_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')",
+	"CREATE INDEX IF NOT EXISTS specialist_outbox_matrix_task ON specialist_outbox(task_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')",
 }
 
 @(private)
 extensions_present :: proc(db: rawptr) -> (present: bool, ok: bool) {
-	tables := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('specialist_provider_cursors','specialist_service_leases')", 1) or_return
-	return tables.integers[0] == len(EXTENSION_TABLES), true
+	objects := query(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('table','trigger','index') AND name IN ('specialist_provider_cursors','specialist_service_leases','specialist_intake_metadata','specialist_matrix_sends','specialist_outbox_recipient','specialist_outbox_matrix_room','specialist_outbox_matrix_task')", 1) or_return
+	return objects.integers[0] == len(EXTENSIONS), true
+}
+
+// The cursor table alone, so that an older store opened read only still shows
+// its position.
+@(private)
+cursors_present :: proc(db: rawptr) -> (present: bool, ok: bool) {
+	row := query(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='specialist_provider_cursors'", 1) or_return
+	return row.integers[0] == 1, true
 }
 
 @(private)
 create_extensions :: proc(db: rawptr) -> bool {
-	for statement in EXTENSION_TABLES {
+	for statement in EXTENSIONS {
 		if _, done := execute(db, statement); !done {return false}
 	}
 	return true
@@ -302,17 +317,25 @@ task_read :: proc(store: ^Store, task: string) -> (Task, Status) {
 	return Task{row.texts[0], row.texts[1], !row.null[1], row.integers[2]}, .Ok
 }
 
+// Asks an active task to stop, inside the caller's transaction. Nothing is
+// written unless the result is .Ok or .Store_Failed.
+@(private)
+cancel_locked :: proc(store: ^Store, task: string) -> Status {
+	current, status := task_read(store, task)
+	if status != .Ok {return status}
+	state, _ := sp.parse_state(current.state)
+	next, fits := sp.next_version(current.version)
+	if !sp.cancel_admit(state) || !fits {return .Invalid_Transition}
+	changed, ok := execute(store.db, "UPDATE specialist_tasks SET state=?3,version=?4,event_at=?5 WHERE task_id=?1 AND version=?2",
+		task, current.version, sp.state_name(.Cancel_Requested), next, stamp(time.now()))
+	if !ok || changed != 1 {return .Store_Failed}
+	return .Ok
+}
+
 cancel :: proc(store: ^Store, task: string) -> (Task, Status) {
 	db := store.db
 	if !begin(db) {return {}, .Store_Failed}
-	current, status := task_read(store, task)
-	if status != .Ok {return {}, finish(db, status)}
-	state, _ := sp.parse_state(current.state)
-	next, fits := sp.next_version(current.version)
-	if !sp.cancel_admit(state) || !fits {return {}, finish(db, .Invalid_Transition)}
-	changed, ok := execute(db, "UPDATE specialist_tasks SET state=?3,version=?4,event_at=?5 WHERE task_id=?1 AND version=?2",
-		task, current.version, sp.state_name(.Cancel_Requested), next, stamp(time.now()))
-	if !ok || changed != 1 {return {}, finish(db, .Store_Failed)}
+	if status := cancel_locked(store, task); status != .Ok {return {}, finish(db, status)}
 	after, read := task_read(store, task)
 	if read != .Ok {return {}, finish(db, read)}
 	return after, finish(db, .Ok)

@@ -24,6 +24,7 @@ Family :: struct {
 	credential_header, credential_prefix: string,
 	operations:                         []Operation,
 	any_host:                           bool, // public web reader: no fixed hosts and no credential
+	configured_host:                    bool, // the user's configuration names the one host
 }
 
 MAX_FAMILIES :: 64
@@ -74,8 +75,8 @@ valid_id :: proc "contextless" (s: string) -> bool {
 	return true
 }
 
-// A lower-case DNS name with at least two labels, never an address.
-@(private)
+// A lower-case DNS name with at least two labels, never an address. A family
+// with a configured host applies this to the user's value.
 valid_host :: proc "contextless" (s: string) -> bool {
 	if len(s) == 0 || len(s) > 253 {return false}
 	label, dots, letters := 0, 0, false
@@ -105,7 +106,10 @@ table_validate :: proc(t: ^Table) -> Registry_Error {
 		for other in t.rows[:i] {
 			if other.id == f.id {return .Duplicate}
 		}
-		if f.any_host {
+		if f.configured_host {
+			// The host comes from the user's configuration, so the row names none.
+			if f.any_host || len(f.hosts) != 0 || len(f.credential_hosts) != 0 || f.credential_header == "" {return .Bad_Host}
+		} else if f.any_host {
 			if len(f.hosts) != 0 || len(f.credential_hosts) != 0 || f.credential_header != "" {return .Bad_Host}
 		} else if len(f.hosts) == 0 {
 			return .Bad_Host
@@ -120,7 +124,7 @@ table_validate :: proc(t: ^Table) -> Registry_Error {
 			}
 			if !listed {return .Bad_Host}
 		}
-		if (len(f.credential_hosts) == 0) != (f.credential_header == "") {return .Bad_Host}
+		if !f.configured_host && (len(f.credential_hosts) == 0) != (f.credential_header == "") {return .Bad_Host}
 		if len(f.operations) == 0 {return .Bad_Operation}
 		for op, j in f.operations {
 			if op.id == "" || op.scope == "" {return .Bad_Operation}

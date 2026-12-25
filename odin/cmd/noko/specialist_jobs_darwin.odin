@@ -98,15 +98,23 @@ ADMIT_ATTEMPTS :: 100
 @(private = "file")
 ADMIT_WAIT :: 20 * time.Millisecond
 
+// The message of a transport for a {{message}} literal. refused is set when the
+// workflow does not compile with it.
+@(private)
+Job_Message :: struct {
+	text:    string,
+	refused: bool,
+}
+
 // Admits one active user owned head through the public catalog API and releases
 // every catalog lock before returning. A plan is compiled from the verified
 // bytes only when asked, and the caller releases it. A busy catalog is tried
 // again: it waits up to two seconds in total, besides the attempts themselves.
 // Every other refusal is final at once.
 @(private)
-job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil) -> (binding: host.Binding, ok: bool) {
+job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil, message: ^Job_Message = nil) -> (binding: host.Binding, ok: bool) {
 	for attempt in 1 ..= ADMIT_ATTEMPTS {
-		admitted, done, busy := job_admit_once(config_root, store_root, workflow, plan)
+		admitted, done, busy := job_admit_once(config_root, store_root, workflow, plan, message)
 		if !busy || attempt == ADMIT_ATTEMPTS {return admitted, done}
 		time.sleep(ADMIT_WAIT)
 	}
@@ -114,7 +122,7 @@ job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^fl
 }
 
 @(private = "file")
-job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan) -> (binding: host.Binding, ok: bool, busy: bool) {
+job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan, message: ^Job_Message) -> (binding: host.Binding, ok: bool, busy: bool) {
 	config_fd := catalog_directory(config_root)
 	if config_fd < 0 {return {}, false, false}
 	defer _ = posix.close(posix.FD(config_fd))
@@ -164,8 +172,20 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 	compiled: ^flowrun.Plan
 	code := flowrun.Code.None
 	if plan != nil && checked == .None {compiled, code = flowrun.plan_compile(selection.bytes, context.allocator)}
+	// The message goes into the verified bytes after they compiled unchanged, and
+	// the result is compiled again. It is never cut.
+	if message != nil && checked == .None && code == .None && plan != nil {
+		text := strings.builder_make(context.temp_allocator)
+		filled, understood := cli.fill_message(string(selection.bytes), message.text, &text)
+		if filled || !understood {
+			flowrun.plan_release(&compiled)
+			if filled {compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), context.allocator)}
+			message.refused = !understood || code != .None
+		}
+	}
 	released := catalog.durable_release(&selection)
-	if checked != .None || released != .None || code != .None {
+	refused := message != nil && message.refused
+	if checked != .None || released != .None || code != .None || refused {
 		flowrun.plan_release(&compiled)
 		return {}, false, checked == .Busy
 	}

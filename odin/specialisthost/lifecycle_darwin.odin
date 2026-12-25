@@ -200,7 +200,9 @@ start_dispatch :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start, S
 	return started, .Ok
 }
 
-finish_dispatch :: proc(store: ^Store, dispatch_id, task_id: string, expected_version: i64, succeeded: bool) -> Status {
+// answer is posted with the completed state of a Matrix job. It must be valid
+// UTF-8 without U+0000, or empty.
+finish_dispatch :: proc(store: ^Store, dispatch_id, task_id: string, expected_version: i64, succeeded: bool, answer := "") -> Status {
 	db := store.db
 	if !begin(db) {return .Store_Failed}
 	task, status := task_read(store, task_id)
@@ -222,6 +224,14 @@ finish_dispatch :: proc(store: ^Store, dispatch_id, task_id: string, expected_ve
 	settled, settled_ok := execute(db, "UPDATE specialist_dispatches SET state=?2 WHERE dispatch_id=?1 AND state=?3",
 		dispatch_id, sp.dispatch_state_name(dispatch_state), sp.dispatch_state_name(.Running))
 	if !moved_ok || !settled_ok || moved != 1 || settled != 1 {return finish(db, .Store_Failed)}
+	if succeeded && answer != "" {
+		// The newest row is the completed state that the update just wrote. A CLI
+		// job has no room, so zero changed rows is right for it.
+		message := strings.concatenate({"task ", task_id, " is ", sp.state_name(.Completed), "\n\n", answer}, context.temp_allocator)
+		_, posted := execute(db, "UPDATE specialist_outbox SET payload=json_set(payload,'$.message',?2) WHERE seq=(SELECT max(seq) FROM specialist_outbox WHERE task_id=?1) AND room_id IS NOT NULL",
+			task_id, message)
+		if !posted {return finish(db, .Store_Failed)}
+	}
 	return finish(db, .Ok)
 }
 
@@ -255,7 +265,7 @@ list_dispatchable :: proc(store: ^Store) -> ([dynamic]string, Status) {
 
 // A store without the cursor table has no cursor yet.
 get_cursor :: proc(store: ^Store, provider_key: string) -> (cursor: string, found: bool, status: Status) {
-	present, known := extensions_present(store.db)
+	present, known := cursors_present(store.db)
 	if !known {return "", false, .Store_Failed}
 	if !present {return "", false, .Ok}
 	row, ok := query(store.db, "SELECT cursor FROM specialist_provider_cursors WHERE provider=?1", 1, provider_key)

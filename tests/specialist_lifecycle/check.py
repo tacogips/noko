@@ -35,7 +35,7 @@ TMP.mkdir(mode=0o700)
 os.environ.update(TMPDIR=str(TMP), TMP=str(TMP), TEMP=str(TMP))
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PKG = "odin/specialist"
-NATIVE_TESTS = {"odin/specialist": 16, "odin/specialistcli": 8}
+NATIVE_TESTS = {"odin/specialist": 20, "odin/specialistcli": 9}
 COUNT = [0]
 
 
@@ -498,15 +498,18 @@ def store_cases(label, binary):
     f = Fixture(f"{label}-store", binary)
     tables = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name LIKE 'specialist_%'"
 
-    # A six table store reads unchanged and gains both tables on the first write.
+    # A six table store reads unchanged and gains the four tables on the first write.
     f.submit("a")
+    f.sql("DROP TRIGGER specialist_outbox_recipient")  # it names the metadata table
+    f.sql("DROP TABLE specialist_intake_metadata")
+    f.sql("DROP TABLE specialist_matrix_sends")
     f.sql("DROP TABLE specialist_provider_cursors")
     f.sql("DROP TABLE specialist_service_leases")
     before = f.dump()
     assert state_of(f, "a") == "queued"
     assert f.dump() == before and f.sql(tables) == [(6,)]
     assert f.call("execute", "a") == done_line(f, "a")
-    assert f.sql(tables) == [(8,)]
+    assert f.sql(tables) == [(10,)]
 
     # The submitted catalog revision is required, and it is found from another working directory.
     f.submit("b")
@@ -547,11 +550,11 @@ def transport_cases(label, binary):
     for config in [*bad, "{"]:
         path.write_text(config if isinstance(config, str) else json.dumps(config))
         reason = f.call("serve", "--once", "--transport-config", "transport.json", code=1)
-        assert token.encode() not in reason and b"not ported" not in reason, (config, reason)
+        assert token.encode() not in reason, (config, reason)
     for url in ("http://127.0.0.1:8008", "http://[::1]:8008"):
         path.write_text(json.dumps({"matrix": dict(matrix, homeserver=url)}))
         reason = f.call("serve", "--once", "--transport-config", "transport.json", code=1)
-        assert b"not ported" in reason and token.encode() not in reason, reason
+        assert b"must be an HTTPS URL" in reason and token.encode() not in reason, reason
     # A bare serve keeps running, so only the mock form still refuses without --once.
     assert b"--once" in f.call("serve", "--mock-scenario", "x.json", code=1)
     assert not (f.home / ".noko").exists()

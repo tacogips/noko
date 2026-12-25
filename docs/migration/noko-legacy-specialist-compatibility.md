@@ -148,7 +148,7 @@ These points go beyond the reviewed text above and need the final reviewer's jud
 
 * Orphan proof. Each run holds an exclusive `flock` on a private file under the job root. `recover_orphans(store, root)` moves a `running` dispatch only when that lock is free, so a live `execute` is never recovered. A second launch of a locked dispatch is refused.
 * `serve --once` without a mock scenario also runs queued tasks whose stored payload names a workflow, as the historical one pass did. All of them are preflighted before the first write.
-* A valid loopback `--transport-config` without a mock scenario is refused because Matrix HTTP intake and delivery are not ported.
+* The loopback rule for `--transport-config` holds only with a mock scenario. Without one the file configures Matrix over HTTPS, see [noko-matrix.md](noko-matrix.md) (implemented, not yet verified).
 * `noko-local-v1` has no variable substitution. Stored `variables` and `specialistConfig` are validated and kept but the workflow does not receive them.
 * Cancelled tasks that never started are settled into `cancelled` by `serve` and a bare `reconcile`, see [noko-specialist-serve.md](noko-specialist-serve.md).
 

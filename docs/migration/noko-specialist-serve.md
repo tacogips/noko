@@ -28,7 +28,9 @@ Corrections to the audit:
   Settlement is in the `execute` closure of `live_service` (`serve.rs:377`): tasks in `cancel_requested`
   whose dispatch is missing or `prepared` become `cancelled`, and the `prepared` dispatch becomes `completed`.
 * `transport/worker.rs` delivers outbox rows to Matrix and a tracker. With neither configured it skips every
-  row. The port has no such transport yet (N24), so continuous serve leaves outbox rows untouched. This is parity.
+  row, and so does the port. With a Matrix configuration, rows that name a room are delivered by
+  [noko-matrix.md](noko-matrix.md) (N24, implemented, not yet verified). Every member of the room can start jobs, and
+  agents have full access by default.
 
 ### Rust behaviour used here
 
@@ -276,7 +278,7 @@ call keeps memory constant and lets a job submitted behind the current one run i
   a boolean, so nothing outlives the guard. `flowrun` itself does not use the temporary allocator.
 * `specialist_serve`:
   1. Without `--once` only the mock scenario is refused: `mock transport requires --once`. Exit 1 before any write.
-  2. All other checks stay, in the same order. A Matrix section is still refused as not ported (N24).
+  2. All other checks stay, in the same order. A Matrix section was refused as not ported here; [noko-matrix.md](noko-matrix.md) (N24) replaces that rule.
   3. The preflight of queued work runs only for `--once`.
   4. After the lease, `recover_orphans` and `darwin_arm`: with `--once` and no mock call `host.settle_cancelled`
      and then `spec_queued_pass`. Without `--once` call `spec_service`.
@@ -633,7 +635,8 @@ Do not change `flowplan`, `flowrun`, `runhost`, `runstore`, `planhost`, `vendor`
 
 ## 14. Left open
 
-* N24: Matrix intake, replies, status and cancel by message, tracker delivery. It also brings the routing of
+* N24: Matrix intake, replies, status and cancel by message are in [noko-matrix.md](noko-matrix.md), implemented and not
+  yet verified, so N24 stays open. Tracker delivery is not implemented. It also brings the routing of
   unrouted messages with `--workflow`, `--specialist-config` and `--variables`: only Matrix intake creates such rows,
   so continuous serve validates these options and otherwise ignores them, as `--once` does today.
 * Several jobs at the same time. Rust also runs one after another.
