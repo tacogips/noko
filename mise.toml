@@ -2105,6 +2105,7 @@ depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
+. scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 root="$(pwd -P)"
 deps=.agents/skills/odin-package-design/scripts/deps.py
@@ -2113,7 +2114,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/auth --forbi
 python -B "$deps" odin/connectors/transport --require odin/connectors/secret --require vendor/odin-http-client --forbid odin/connectors/auth --forbid odin/connectors/registry --forbid vendor/miko --forbid vendor/raven --forbid odin/cmd
 python -B "$deps" odin/connectors/auth --require odin/connectors/secret --forbid odin/connectors/transport --forbid odin/connectors/registry --forbid vendor --forbid odin/cmd
 python -B "$deps" odin/connectors/gmail --require odin/connectors/transport --require odin/connectors/registry --forbid odin/connectors/auth --forbid odin/cmd
-for mode in none speed; do
+for mode in $check_modes; do
   for row in secret:3 registry:2 transport:6 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$package-fixture.XXXXXXXX")
@@ -2124,14 +2125,18 @@ for mode in none speed; do
 done
 .raven/raven lean prove odin/connectors/transport/proofs/Hop.lean
 .raven/raven quint check odin/connectors/auth/refresh.qnt
-odin build tests/connector_base/vectors -vet -out:"$d/vectors"
-odin build odin/connectors/auth/replay -vet -out:"$d/replay"
+odin build tests/connector_base/vectors $check_plain -vet -out:"$d/vectors"
+odin build odin/connectors/auth/replay $check_plain -vet -out:"$d/replay"
 odin build tests/connector_base/driver -vet -debug -out:"$d/driver-debug"
-odin build tests/connector_base/driver -vet -o:speed -out:"$d/driver-speed"
+if [ -n "$check_release" ]; then
+  odin build tests/connector_base/driver -vet -o:speed -out:"$d/driver-speed"
+fi
 odin build odin/cmd/noko -vet -debug -out:"$d/noko"
 python -B tests/connector_base/check.py proofs "$d/vectors" "$d/replay" "$d/proofs"
 python -B tests/connector_base/check.py run "$d/driver-debug" "$d/noko" "$d/run-debug"
-python -B tests/connector_base/check.py run "$d/driver-speed" "$d/noko" "$d/run-speed"
+if [ -n "$check_release" ]; then
+  python -B tests/connector_base/check.py run "$d/driver-speed" "$d/noko" "$d/run-speed"
+fi
 python -B tests/connector_base/mutants.py "$d/mutants"
 '''
 
@@ -5201,10 +5206,11 @@ python -B tests/model_discovery/check.py "$d/cli" "$d/noko-debug" "${check_relea
 
 [tasks."verify:delegate-agents"]
 description = "Verify noko send and noko drone with real agent launches: boundaries, Lean, Quint replay, unit tests, the debug and speed CLIs with fixture agents, and mutation controls"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-storage"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
+. scripts/check-modes.sh
 d="$RAVEN_RUN_DIR"
 suite=tests/delegate_agents
 deps=.agents/skills/odin-package-design/scripts/deps.py
@@ -5221,12 +5227,12 @@ model="$suite/delegate.qnt"
 quint run "$model" --main=delegate --invariant=safe --max-samples=5000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 mkdir "$d/traces"
 quint test "$model" --main=delegate --match='Test$' --backend rust --seed=12345 --out-itf "$d/traces/{test}.itf.json"
-odin build "$suite/replay" -vet -out:"$d/replay"
+odin build "$suite/replay" $check_plain -vet -out:"$d/replay"
 for witness in completed lost cancelQueued cancelRunning race; do
   test -s "$d/traces/${witness}Test.itf.json"
   "$d/replay" "$d/traces/${witness}Test.itf.json"
 done
-for mode in none speed; do
+for mode in $check_modes; do
   mkdir "$d/$mode"
   for row in delegate:8 delegate/store:8 delegate/agent:3; do
     package="${row%:*}"; count="${row#*:}"
@@ -5237,8 +5243,10 @@ for mode in none speed; do
   done
 done
 odin build odin/cmd/noko -vet -vet-packages:main,delegate,delegateagent,delegatestore -debug -out:"$d/noko-debug"
-python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,delegate,delegateagent,delegatestore -o:speed -out:"$d/noko-speed"
-python -B "$suite/check.py" "$d/cli" "$d/noko-debug" "$d/noko-speed"
+if [ -n "$check_release" ]; then
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,delegate,delegateagent,delegatestore -o:speed -out:"$d/noko-speed"
+fi
+python -B "$suite/check.py" "$d/cli" "$d/noko-debug" "${check_release:+$d/noko-speed}"
 python -B "$suite/mutations.py" "$d/mutations"
 '''
 
@@ -5283,7 +5291,7 @@ python -B tests/custom_models/mutations.py "$d/mutations"
 
 [tasks."verify:run-defaults"]
 description = "Verify noko run by name with only HOME set: default catalog and run folders, unique run numbers, crash states, session list, show and resume, Lean, Quint, mutation controls and the real debug and speed CLIs"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-storage"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu

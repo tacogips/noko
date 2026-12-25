@@ -14,6 +14,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
 WORK = Path(sys.argv[1]).resolve()
 CHECK = ROOT / "tests" / "delegate_agents" / "check.py"
 CMD = "odin/cmd/noko/delegate_darwin.odin"
@@ -77,7 +79,7 @@ def run(argv, cwd, env=None):
 
 
 def test_argv(package, test, out):
-    return ["odin", "test", f"odin/{package}", f"-define:ODIN_TEST_NAMES={PACKAGE_NAMES[package]}.{test}",
+    return ["odin", "test", f"odin/{package}", *check_modes.plain(), f"-define:ODIN_TEST_NAMES={PACKAGE_NAMES[package]}.{test}",
             "-define:ODIN_TEST_THREADS=1", f"-out:{out}"]
 
 
