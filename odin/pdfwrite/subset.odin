@@ -107,9 +107,11 @@ Tree_Entry :: struct {
 	depth: int,
 }
 
-// The key and value nodes of a name tree, in order. Each node object is read once.
+// The key and value nodes of a name tree, in order. Each node object is read
+// once. `edges` bounds the kid references scheduled over the whole walk: many
+// parents may share one array, so the live stack alone does not bound the work.
 @(private)
-collect_tree :: proc(s: ^Source, root: u32, out: ^[dynamic]Pair) -> Failure {
+collect_tree :: proc(s: ^Source, root: u32, out: ^[dynamic]Pair, edges := MAX_TREE_NODES) -> Failure {
 	p := &s.pool
 	visited, err := make([]bool, len(s.objs), s.allocator)
 	if err != nil {
@@ -126,6 +128,7 @@ collect_tree :: proc(s: ^Source, root: u32, out: ^[dynamic]Pair) -> Failure {
 		return no_memory()
 	}
 	nodes := 0
+	remaining := edges
 	for len(stack) > 0 {
 		e := pop(&stack)
 		if num, good := ref_target(s, e.node); good {
@@ -156,10 +159,12 @@ collect_tree :: proc(s: ^Source, root: u32, out: ^[dynamic]Pair) -> Failure {
 		}
 		kids := lookup(s, dict, "Kids") or_return
 		if arr := p.nodes[kids]; arr.kind == .Array {
+			// Charged before the first push of this array.
+			if int(arr.count) > remaining {
+				return limited("name-tree")
+			}
+			remaining -= int(arr.count)
 			for i := int(arr.count) - 1; i >= 0; i -= 1 {
-				if len(stack) >= MAX_TREE_NODES {
-					return limited("name-tree")
-				}
 				if !push(&stack, Tree_Entry{node = p.kids[int(arr.first) + i], depth = e.depth + 1}) {
 					return no_memory()
 				}

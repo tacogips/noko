@@ -1,7 +1,9 @@
 #+test
 package workflowconvert
 
+import json_parser "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
@@ -280,5 +282,214 @@ code_names_are_unique :: proc(t: ^testing.T) {
 		testing.expect(t, name != "")
 		testing.expect(t, name not_in seen, name)
 		seen[name] = true
+	}
+}
+
+// Fails every request that would take the bytes asked for past limit.
+@(private = "file")
+Capped :: struct {
+	backing:     mem.Allocator,
+	used, limit: int,
+}
+
+@(private = "file")
+capped_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	c := (^Capped)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > c.limit - c.used {return nil, .Out_Of_Memory}
+		c.used += size
+	}
+	return c.backing.procedure(c.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// A node id of 400,000 bytes, referenced by a step, with 10,000 unknown keys.
+// Every finding about the node repeats its location.
+@(test)
+long_ids_get_one_compact_location :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	// Everything conversion and formatting retain. The document is under 1 MiB
+	// and each of the 10,000 keys costs well under 1 KiB of parsed value,
+	// finding and report text, so 64 MiB is several times what is needed and
+	// is passed by fewer than 200 retained copies of the id. A request past it
+	// fails, so such copies are never materialised.
+	capped := Capped{backing = virtual.arena_allocator(&arena), limit = 64 << 20}
+	a := mem.Allocator{capped_proc, &capped}
+	long := strings.repeat("x", 400_000, context.temp_allocator)
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, `{{"id":"w","nodes":[{{"id":"%s","kind":"agent","prompt":"P"`, long)
+	for i in 0 ..< 10_000 {
+		fmt.sbprintf(&b, `,"k%05d":1`, i)
+	}
+	fmt.sbprintf(&b, `}}],"steps":[{{"id":"s","nodeId":"%s"}}]}}`, long)
+	sources := []Source{bundle("/w")}
+	table := Table{files = {{0, "", strings.to_string(b)}}}
+	results, converted := convert(sources, {data = &table, read = table_read}, a, context.allocator)
+	if !testing.expect(t, converted) || !testing.expect_value(t, len(results), 1) {
+		return
+	}
+	unknown, longest := 0, 0
+	label := ""
+	same := true
+	for finding in results[0].refusals {
+		longest = max(longest, len(finding.where_))
+		if finding.code == .Unknown_Field {
+			unknown += 1
+			if label == "" {label = finding.where_}
+			same = same && finding.where_ == label
+		}
+	}
+	testing.expect_value(t, unknown, 10_000)
+	testing.expect(t, same)
+	// "node ", 128 bytes of the id, the mark and 32 hex digits. Nothing is
+	// formatted when the location is not compact.
+	if !testing.expect_value(t, longest, 5 + 128 + len("…[") + 32 + 1) {
+		return
+	}
+	testing.expect(t, strings.has_prefix(label, "node xxxxxxxx") && strings.has_suffix(label, "]"))
+	json, json_ok := format_json(sources, results, a)
+	text, text_ok := format_text(sources, results, false, a)
+	testing.expect(t, json_ok && text_ok)
+	testing.expect(t, len(json) < 4 << 20)
+	// The reparse is the test's own and is not measured.
+	value, parse_error := json_parser.parse(transmute([]u8)json, allocator = context.temp_allocator)
+	testing.expect_value(t, parse_error, json_parser.Error.None)
+	_ = value
+	// Every finding is one line of the text form.
+	testing.expect_value(t, strings.count(text, "  refused unknown-field: "), 10_000)
+}
+
+@(test)
+long_ids_with_a_common_prefix_stay_distinct :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	prefix := strings.repeat("p", 200, a)
+	first := location(a, "node ", join(a, prefix, "1"))
+	second := location(a, "node ", join(a, prefix, "2"))
+	testing.expect(t, first != second)
+	testing.expect_value(t, location(a, "node ", join(a, prefix, "1")), first)
+	exact := strings.repeat("p", MAX_LOCATION_ID, a)
+	testing.expect_value(t, location(a, "step ", exact), join(a, "step ", exact))
+	testing.expect(t, len(location(a, "step ", join(a, exact, "p"))) > len("step ") + MAX_LOCATION_ID)
+}
+
+// The whole report of one fixed refusal, written out by hand.
+@(private = "file")
+REFUSED_LINE :: `{"converted":[],"refused":[{"id":"w","notes":[],"reasons":[{"code":"memory","detail":"","field":"memories","where":"workflow"}],"source":"/w/a.json"}]}` + "\n"
+
+@(test)
+report_bound_counts_only_emitted_bytes :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	sources := []Source{bundle("/w/a.json")}
+	refusals := make([dynamic]Finding, a)
+	append(&refusals, Finding{.Memory, "workflow", "memories", ""})
+	results := []Result{{source = 0, id = "w", notes = make([dynamic]Finding, a), refusals = refusals}}
+	testing.expect_value(t, len(REFUSED_LINE), 152)
+	text, formatted := format_json(sources, results, a)
+	testing.expect(t, formatted)
+	testing.expect_value(t, text, REFUSED_LINE)
+	size, fits := report_capacity(sources, results, nil, nil, true)
+	testing.expect(t, fits)
+	testing.expect_value(t, size, 152)
+
+	// 16,777,216 - 152 bytes of detail fill the report exactly.
+	filler := make([]u8, 16_777_065)
+	defer delete(filler)
+	for &c in filler {c = 'x'}
+	results[0].refusals[0].detail = string(filler[:16_777_064])
+	exact, exact_ok := report_capacity(sources, results, nil, nil, true)
+	testing.expect(t, exact_ok)
+	testing.expect_value(t, exact, 16_777_216)
+	buf := make([]u8, exact)
+	defer delete(buf)
+	report, written := write_report(buf, sources, results, true, false)
+	testing.expect(t, written)
+	testing.expect_value(t, len(report), 16_777_216)
+	results[0].refusals[0].detail = string(filler)
+	_, over_ok := report_capacity(sources, results, nil, nil, true)
+	testing.expect(t, !over_ok)
+}
+
+@(test)
+report_bound_matches_fixed_outcomes :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	sources := []Source{bundle("/w/a.json"), bundle("/w/b\n.json"), bundle("/w/c.json")}
+	converted := Result{source = 0, id = "a", notes = make([dynamic]Finding, a), refusals = make([dynamic]Finding, a)}
+	append(&converted.notes, Finding{.Result_Limit, "workflow", "", ""}, Finding{.Description_Not_Kept, "workflow", "a\"b", "\x01"})
+	refused := Result{source = 1, id = "b\\", notes = make([dynamic]Finding, a), refusals = make([dynamic]Finding, a)}
+	append(&refused.refusals, Finding{.Memory, "workflow", "memories", ""}, Finding{.Memory, "step s", "", "\t"})
+	cases := [][]Result{
+		{},
+		{converted},
+		{refused},
+		{converted, refused},
+		{converted, converted, converted},
+		{refused, refused},
+		{refused, converted, refused, converted},
+	}
+	for results, i in cases {
+		for json in ([2]bool{false, true}) {
+			size, fits := report_capacity(sources, results, nil, nil, json)
+			testing.expect(t, fits)
+			report: string
+			ok: bool
+			if json {
+				report, ok = format_json(sources, results, a)
+			} else {
+				report, ok = format_text(sources, results, false, a)
+			}
+			testing.expect(t, ok)
+			testing.expectf(t, size == len(report), "case %d json %v: %d, %d bytes written", i, json, size, len(report))
+		}
+	}
+}
+
+// Every combination of publication outcomes of two planned results beside a
+// fixed refusal: the reservation is the longest of them.
+@(test)
+report_bound_is_the_longest_publication_outcome :: proc(t: ^testing.T) {
+	a := context.temp_allocator
+	sources := []Source{bundle("/w/a.json")}
+	planned := []string{"/out/w.json", "", "/out/second.json"}
+	names := []string{"w.json", "", "second.json"}
+	build :: proc(a: mem.Allocator) -> []Result {
+		results := make([]Result, 3, a)
+		for &result, i in results {
+			result = {source = 0, id = "w" if i == 0 else "second", notes = make([dynamic]Finding, a), refusals = make([dynamic]Finding, a)}
+		}
+		append(&results[0].notes, Finding{.Result_Limit, "workflow", "", ""}, Finding{.Description_Not_Kept, "workflow", "", ""})
+		append(&results[1].refusals, Finding{.Memory, "workflow", "memories", ""})
+		append(&results[2].notes, Finding{.Result_Limit, "workflow", "", ""})
+		return results
+	}
+	for json in ([2]bool{false, true}) {
+		size, fits := report_capacity(sources, build(a), planned, names, json)
+		testing.expect(t, fits)
+		longest := 0
+		// Outcome 0 is written, 1 output-exists, 2 write-failed.
+		for combination in 0 ..< 9 {
+			results := build(a)
+			outcomes := [2]int{combination % 3, combination / 3}
+			for index, k in ([2]int{0, 2}) {
+				switch outcomes[k] {
+				case 0:
+					results[index].file = planned[index]
+				case 1:
+					testing.expect(t, refuse_result(&results[index], .Output_Exists, names[index]))
+				case 2:
+					testing.expect(t, refuse_result(&results[index], .Write_Failed, names[index]))
+				}
+			}
+			buf := make([]u8, 4096, a)
+			report, written := write_report(buf, sources, results, json, true)
+			testing.expect(t, written)
+			longest = max(longest, len(report))
+			if outcomes == {1, 1} {
+				// A refusal drops the result-limit note and nothing else.
+				testing.expect(t, !strings.contains(report, "result-limit"))
+				testing.expect(t, strings.contains(report, code_name(.Description_Not_Kept)))
+			}
+		}
+		testing.expectf(t, size == longest, "json %v: reserved %d, longest %d", json, size, longest)
 	}
 }

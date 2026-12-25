@@ -2,6 +2,7 @@ package workflowconvert
 
 // Reading, the id and path rules, payloads and tree helpers.
 
+import "core:crypto/sha2"
 import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
@@ -133,6 +134,38 @@ text_node :: proc(value: string) -> Node {
 @(private)
 join :: proc(a: mem.Allocator, parts: ..string) -> string {
 	return strings.concatenate(parts, a)
+}
+
+// An authored id can be as long as its document, and its location is repeated
+// by every finding about it. A longer one than a valid id is shown as a prefix
+// of at most MAX_LOCATION_ID bytes, cut at a rune boundary, and 128 bits of the
+// SHA-256 of the whole id, which tells apart ids that share the prefix.
+@(private)
+MAX_LOCATION_ID :: 128
+
+// "node " or "step " and the id. Ids of at most MAX_LOCATION_ID bytes keep
+// their bytes; the compact form is always longer than that, so it cannot equal
+// a short one.
+@(private)
+location :: proc(a: mem.Allocator, kind, id: string) -> string {
+	if len(id) <= MAX_LOCATION_ID {
+		return join(a, kind, id)
+	}
+	end := MAX_LOCATION_ID
+	for end > 0 && !utf8.rune_start(id[end]) {
+		end -= 1
+	}
+	digest: [sha2.DIGEST_SIZE_256]u8
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	sha2.update(&ctx, transmute([]u8)id)
+	sha2.final(&ctx, digest[:])
+	hex := "0123456789abcdef"
+	shown: [32]u8
+	for i in 0 ..< 16 {
+		shown[2 * i], shown[2 * i + 1] = hex[digest[i] >> 4], hex[digest[i] & 15]
+	}
+	return join(a, kind, id[:end], "…[", string(shown[:]), "]")
 }
 
 // The id rule of flowplan.valid_id, which is private there.

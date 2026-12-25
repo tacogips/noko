@@ -28,6 +28,9 @@ Basic :: struct {
 	att_params:    string,
 	annot:         string,
 	trailer_extra: string,
+	// Object 6, when there is no attachment: a body, or a stream dictionary.
+	info_body:     string,
+	info_stream:   bool,
 	drift:         int,
 	gen_fix:       int,
 	len_delta:     int,
@@ -107,6 +110,13 @@ build_basic :: proc(o: Basic) -> Fx {
 			fx_stream(&fx, 7, fmt.tprintf("%s /Filter /FlateDecode", dict), HELLO_ZLIB[:])
 		} else {
 			fx_stream(&fx, 7, dict, hello)
+		}
+	}
+	if o.info_body != "" && !o.with_att {
+		if o.info_stream {
+			fx_stream(&fx, 6, o.info_body, transmute([]u8)string("x"))
+		} else {
+			fx_obj(&fx, 6, o.info_body)
 		}
 	}
 	if len(o.annot) > 0 {

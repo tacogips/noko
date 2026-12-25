@@ -274,7 +274,7 @@ apply_declaration :: proc(s: ^State, d: Declaration, workflow: ^Workflow) -> Pro
 				return {.Too_Large, "workflow", "extends.stringReplacements", ""}
 			}
 			if payload.node in seen {
-				return {.Duplicate_Id, join(s.a, "node ", payload.node), "id", ""}
+				return {.Duplicate_Id, location(s.a, "node ", payload.node), "id", ""}
 			}
 			seen[payload.node] = true
 		}

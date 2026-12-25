@@ -27,4 +27,24 @@ theorem padded_bounds (n : Nat) : n < padded n ∧ padded n ≤ n + 16 := by
 theorem offset_digits : (536870912 : Nat) < 10 ^ 10 := by
   decide
 
+-- The cumulative edge allowance of `collect_tree` in subset.odin: a kid array
+-- is admitted only when it fits what is left, and is charged before any push.
+def schedule (remaining count : Nat) : Option Nat :=
+  if count ≤ remaining then some (remaining - count) else none
+
+theorem schedule_conserves (r c r' : Nat) (h : schedule r c = some r') : r' + c = r := by
+  unfold schedule at h
+  split at h
+  · injection h with h
+    omega
+  · contradiction
+
+theorem schedule_exact (r : Nat) : schedule r r = some 0 := by
+  unfold schedule
+  rw [if_pos (Nat.le_refl r), Nat.sub_self]
+
+theorem schedule_over (r : Nat) : schedule r (r + 1) = none := by
+  unfold schedule
+  rw [if_neg (by omega)]
+
 end PdfWrite

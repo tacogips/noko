@@ -7,8 +7,6 @@ package main
 // docs/migration/noko-workflow-convert.md.
 
 import "base:runtime"
-import "core:crypto"
-import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
@@ -20,18 +18,9 @@ import workflowcli "../../workflowcli"
 import wc "../../workflowconvert"
 
 @(private = "file")
-STAGE_PREFIX :: ".noko-convert-"
-@(private = "file")
-RENAME_EXCL :: 0x4
-@(private = "file")
 NO_MEMORY :: "not enough memory"
 @(private = "file")
 TOO_MANY_SOURCES :: "workflow convert accepts at most 256 sources"
-
-@(private = "file")
-Identity :: struct {
-	device, inode: u64,
-}
 
 // The three lists of one call, in step. top is the descriptor of "/".
 @(private = "file")
@@ -188,29 +177,7 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, a: me
 	return ""
 }
 
-// Whether an existing part of the absolute path is one of the source folders.
-// Identities are compared, so another spelling of a folder is still found.
-@(private = "file")
-inside_source :: proc(path: string, trees: []Identity, a: mem.Allocator) -> bool {
-	for end := 1; end <= len(path); end += 1 {
-		// "/" itself, then each prefix that ends before a separator.
-		if end > 1 && end < len(path) && path[end] != '/' {
-			continue
-		}
-		st: posix.stat_t
-		if posix.stat(strings.clone_to_cstring(path[:end], a), &st) != .OK {
-			return false
-		}
-		for tree in trees {
-			if tree.device == u64(st.st_dev) && tree.inode == u64(st.st_ino) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// data is the Convert_Host in the frame of workflow_convert_main.
+// data is the Convert_Host in the frame of convert_prepared.
 @(private = "file")
 read_source :: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -> ([]u8, wc.Read_Status) {
 	h := (^Convert_Host)(data)
@@ -243,72 +210,168 @@ read_source :: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -
 	return owned, .Ok
 }
 
-// The destination directory, created private when only its leaf is missing.
-// The caller closes it.
+// Records any request the backing allocator could not serve. Path helpers that
+// drop an allocation error are run over it, so a partial path is never used.
 @(private = "file")
-open_output :: proc(path: string, a: mem.Allocator) -> (fd: i32, ok: bool) {
-	parent, leaf, opened := open_leaf_parent(path, a)
-	if !opened {
-		return -1, false
-	}
-	defer _ = posix.close(posix.FD(parent))
-	fd = i32(posix.openat(posix.FD(parent), leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-	if fd < 0 && posix.errno() == .ENOENT {
-		// Another process may create it first. The open below still refuses a link.
-		if posix.mkdirat(posix.FD(parent), leaf, {.IRUSR, .IWUSR, .IXUSR}) == .OK || posix.errno() == .EEXIST {
-			fd = i32(posix.openat(posix.FD(parent), leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-		}
-	}
-	return fd, fd >= 0
+Convert_Watch :: struct {
+	backing: mem.Allocator,
+	failed:  bool,
 }
 
-// One exclusive rename of a synced staged file. None on success.
 @(private = "file")
-publish :: proc(dir: i32, leaf: cstring, bytes: []u8, a: mem.Allocator) -> wc.Code {
-	nonce: [8]u8
-	crypto.rand_bytes(nonce[:])
-	stage := fmt.caprintf("%s%02x%02x%02x%02x%02x%02x%02x%02x", STAGE_PREFIX, nonce[0], nonce[1], nonce[2], nonce[3], nonce[4], nonce[5], nonce[6], nonce[7], allocator = a)
-	if stage == nil {
-		return .Write_Failed
+convert_watch_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	w := (^Convert_Watch)(data)
+	bytes, err := w.backing.procedure(w.backing.data, mode, size, alignment, old, old_size, loc)
+	// Mode_Not_Implemented makes the caller fall back to another mode.
+	if err != .None && err != .Mode_Not_Implemented {
+		w.failed = true
 	}
-	if !write_new_file(dir, stage, bytes) {
-		_ = posix.unlinkat(posix.FD(dir), stage, {})
-		return .Write_Failed
-	}
-	if dc_renameatx(dir, stage, dir, leaf, RENAME_EXCL) == 0 {
-		return .None
-	}
-	exists := posix.errno() == .EEXIST
-	_ = posix.unlinkat(posix.FD(dir), stage, {})
-	return .Output_Exists if exists else .Write_Failed
+	return bytes, err
 }
 
-// Write every converted result. synced is false when the directory could not be
-// synced, and memory is false when a refusal could not be recorded.
-@(private = "file")
-write_results :: proc(dir: i32, path: string, results: []wc.Result, a: mem.Allocator) -> (synced, memory: bool) {
-	published := false
-	for &result in results {
-		if len(result.refusals) > 0 {
-			continue
+// One PATH or --base with its absolute form; valid is false when it has none.
+@(private)
+Convert_Argument :: struct {
+	given, path:  string,
+	base, valid:  bool,
+}
+
+@(private)
+Convert_Prepared :: struct {
+	output:    string, // "" = report only
+	dir_valid: bool,
+	arguments: []Convert_Argument, // every PATH, then every --base
+}
+
+// Every path of the call in absolute form, before anything is looked at. ok is
+// false when an allocation failed; then nothing may be used. All of it belongs
+// to a, which must free as one arena.
+@(private)
+convert_prepare :: proc(command: wc.Command, working: string, a: mem.Allocator) -> (prepared: Convert_Prepared, ok: bool) {
+	watch := Convert_Watch{backing = a}
+	// lifetime: watch outlives every allocation through watched, and nothing
+	// returned keeps the allocator: the results are plain strings and a slice.
+	watched := mem.Allocator{convert_watch_proc, &watch}
+	cwd, cwd_error := strings.clone(working, watched)
+	if cwd_error != nil {
+		return {}, false
+	}
+	output := ""
+	dir_valid := true
+	if command.dir != "" {
+		output, dir_valid = definition_cli_path(cwd, command.dir, watched)
+		if watch.failed {
+			return {}, false
 		}
-		name, name_error := strings.concatenate({result.id, ".json"}, a)
-		file, file_error := strings.concatenate({path, "/", name}, a)
-		leaf, leaf_error := strings.clone_to_cstring(name, a)
-		if name_error != nil || file_error != nil || leaf_error != nil {
-			return true, false
-		}
-		code := publish(dir, leaf, result.bytes, a)
-		if code != .None {
-			if !wc.refuse_result(&result, code, name) {
-				return true, false
+	}
+	arguments, list_error := make([]Convert_Argument, len(command.paths) + len(command.bases), watched)
+	if list_error != nil {
+		return {}, false
+	}
+	at := 0
+	for group, base in ([2][]string{command.paths, command.bases}) {
+		for given in group {
+			path, valid := definition_cli_path(cwd, given, watched)
+			if watch.failed {
+				return {}, false
 			}
-			continue
+			arguments[at] = {given = given, path = path, base = base == 1, valid = valid}
+			at += 1
 		}
-		result.file = file
-		published = true
 	}
-	return !published || posix.fsync(posix.FD(dir)) == .OK, true
+	return {output = output, dir_valid = dir_valid, arguments = arguments}, true
+}
+
+// What follows a successful preparation. convert_run_with calls it once, before
+// it returns; prepared is borrowed from the arena of the call.
+@(private)
+Convert_Next :: struct {
+	// lifetime: ctx is borrowed by convert_run_with for the call only.
+	ctx: rawptr,
+	run: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: int, diagnostic: string),
+}
+
+// Prepares every path, then hands over to next. A failed preparation or an
+// invalid --dir never reaches it.
+@(private)
+convert_run_with :: proc(command: wc.Command, working: string, a: mem.Allocator, next: Convert_Next) -> (status: int, diagnostic: string) {
+	prepared, ok := convert_prepare(command, working, a)
+	if !ok {
+		return 1, NO_MEMORY
+	}
+	if !prepared.dir_valid {
+		return 2, "workflow convert: invalid --dir"
+	}
+	return next.run(next.ctx, prepared)
+}
+
+@(private = "file")
+Convert_Work :: struct {
+	io:   Convert_Io,
+	json: bool,
+	a:    mem.Allocator,
+}
+
+// Discovery, the destination check, conversion and publication. ctx is the
+// Convert_Work in the frame of convert_run.
+@(private = "file")
+convert_prepared :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: int, diagnostic: string) {
+	work := (^Convert_Work)(ctx)
+	a := work.a
+	output := prepared.output
+
+	h := Convert_Host{
+		sources     = make([dynamic]wc.Source, a),
+		definitions = make([dynamic]string, a),
+		folders     = make([dynamic]string, a),
+		trees       = make([dynamic]Identity, a),
+		top         = -1,
+	}
+	for argument in prepared.arguments {
+		if !argument.valid {
+			return 1, cannot(argument.given, a)
+		}
+		if refused := discover_argument(&h, argument.path, argument.base, a); refused != "" {
+			return 1, refused
+		}
+	}
+	// Discovery only reads, so this is still before any effect. The verified
+	// parent, or directory, stays open until the files are written.
+	dest := Destination{parent = -1, dir = -1}
+	defer destination_close(work.io, &dest)
+	if output != "" {
+		opened: Destination_Status
+		dest, opened = destination_open(work.io, output, h.trees[:], a)
+		switch opened {
+		case .Inside:
+			return 2, CONVERT_OUTSIDE
+		case .Failed:
+			return 1, strings.concatenate({"cannot create directory '", output, "'"}, a)
+		case .Ok:
+		}
+	}
+
+	h.top = i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
+	if h.top < 0 {
+		return 1, "cannot open the file system root"
+	}
+	defer _ = posix.close(posix.FD(h.top))
+	// lifetime: h lives in this frame and outlives convert, which borrows it.
+	results, converted := wc.convert(h.sources[:], {data = &h, read = read_source}, a, context.allocator)
+	if !converted {
+		return 1, NO_MEMORY
+	}
+
+	return convert_finish(work.io, h.sources[:], results, &dest, output, h.trees[:], work.json, a)
+}
+
+// The whole command after parsing. diagnostic is "" or what the caller says on
+// stderr. It borrows a or is a literal.
+@(private)
+convert_run :: proc(io: Convert_Io, command: wc.Command, working: string, a: mem.Allocator) -> (status: int, diagnostic: string) {
+	// lifetime: work lives in this frame and the continuation is synchronous.
+	work := Convert_Work{io = io, json = command.json, a = a}
+	return convert_run_with(command, working, a, {ctx = &work, run = convert_prepared})
 }
 
 workflow_convert_main :: proc(args: []string) -> int {
@@ -328,90 +391,13 @@ workflow_convert_main :: proc(args: []string) -> int {
 	if command.help {
 		return 0 if pdfcli.write_all(.Out, wc.USAGE) else 1
 	}
-	cwd, have_cwd := current_directory(a)
-	if !have_cwd {
+	buffer: [CATALOG_PATH_MAX]u8
+	if posix.getcwd(raw_data(buffer[:]), len(buffer)) == nil {
 		return workflow_cli_say("cannot read the working directory")
 	}
-	output := ""
-	if command.dir != "" {
-		full, valid := definition_cli_path(cwd, command.dir, a)
-		if !valid {
-			_ = workflow_cli_say("workflow convert: invalid --dir")
-			return 2
-		}
-		output = full
-	}
-
-	h := Convert_Host{
-		sources     = make([dynamic]wc.Source, a),
-		definitions = make([dynamic]string, a),
-		folders     = make([dynamic]string, a),
-		trees       = make([dynamic]Identity, a),
-		top         = -1,
-	}
-	for arguments, group in ([2][]string{command.paths, command.bases}) {
-		for argument in arguments {
-			path, valid := definition_cli_path(cwd, argument, a)
-			if !valid {
-				return workflow_cli_say(cannot(argument, a))
-			}
-			if diagnostic := discover_argument(&h, path, group == 1, a); diagnostic != "" {
-				return workflow_cli_say(diagnostic)
-			}
-		}
-	}
-	// Discovery only reads, so this is still before any effect.
-	if output != "" && inside_source(output, h.trees[:], a) {
-		_ = workflow_cli_say("workflow convert: --dir must be outside every source folder")
-		return 2
-	}
-
-	h.top = i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
-	if h.top < 0 {
-		return workflow_cli_say("cannot open the file system root")
-	}
-	defer _ = posix.close(posix.FD(h.top))
-	// lifetime: h lives in this frame and outlives convert, which borrows it.
-	results, converted := wc.convert(h.sources[:], {data = &h, read = read_source}, a, context.allocator)
-	if !converted {
-		return workflow_cli_say(NO_MEMORY)
-	}
-
-	synced := true
-	if output != "" {
-		dir, opened := open_output(output, a)
-		if !opened {
-			return workflow_cli_say(strings.concatenate({"cannot create directory '", output, "'"}, a))
-		}
-		defer _ = posix.close(posix.FD(dir))
-		written_synced, memory := write_results(dir, output, results, a)
-		if !memory {
-			return workflow_cli_say(NO_MEMORY)
-		}
-		synced = written_synced
-	}
-
-	report: string
-	formatted: bool
-	if command.json {
-		report, formatted = wc.format_json(h.sources[:], results, a)
-	} else {
-		report, formatted = wc.format_text(h.sources[:], results, output != "", a)
-	}
-	if !formatted {
-		return workflow_cli_say(NO_MEMORY)
-	}
-	status := 0
-	for result in results {
-		if len(result.refusals) > 0 {
-			status = 1
-		}
-	}
-	if !pdfcli.write_all(.Out, report) {
-		status = 1
-	}
-	if !synced {
-		status = workflow_cli_say(strings.concatenate({"cannot confirm the files in ", output}, a))
+	status, diagnostic := convert_run(convert_host_io(), command, string(cstring(raw_data(buffer[:]))), a)
+	if diagnostic != "" {
+		_ = workflow_cli_say(diagnostic)
 	}
 	return status
 }

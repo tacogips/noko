@@ -43,11 +43,11 @@ check_layer_duplicates :: proc(s: ^State, root: Node) -> Problem {
 			if id in seen {
 				switch section {
 				case "steps":
-					return {.Duplicate_Id, join(s.a, "step ", id), "id", ""}
+					return {.Duplicate_Id, location(s.a, "step ", id), "id", ""}
 				case "memories":
 					return {.Duplicate_Id, "workflow", "memories", ""}
 				case:
-					return {.Duplicate_Id, join(s.a, "node ", id), "id", ""}
+					return {.Duplicate_Id, location(s.a, "node ", id), "id", ""}
 				}
 			}
 			seen[id] = true

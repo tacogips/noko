@@ -143,8 +143,7 @@ outline_collect :: proc(j: ^Job, src, root: u32) -> Failure {
 		// collected descendant establishes its identity.
 		if is_null(p, type_node) && item.had_children && !item.has_target {
 			title := lookup(s, dict, "Title") or_return
-			t := p.nodes[title]
-			item.provisional = t.kind != .Raw || len(t.src) == 0 || (t.src[0] != '(' && t.src[0] != '<')
+			item.provisional = !is_string(p, title)
 		}
 		count := lookup(s, dict, "Count") or_return
 		if v, have := node_int(p, count); have {
@@ -206,6 +205,14 @@ outline_link :: proc "contextless" (items: []Outline_Item) {
 	}
 }
 
+// The root's declared Type. Looked up once per indirect root and part; the
+// count is kept in test builds only.
+@(private)
+outline_root_type :: proc(j: ^Job, src, root: u32) -> (u32, Failure) {
+	when ODIN_TEST {j.e.root_type_lookups += 1}
+	return lookup(&j.e.sources[src], root, "Type")
+}
+
 // Collects, prunes and numbers the outline. Leaves `outline` empty when
 // nothing survives.
 @(private)
@@ -222,12 +229,14 @@ outline_prepare :: proc(j: ^Job, src: u32) -> Failure {
 	reserve_page_resources(j, src) or_return
 	root := ref
  root_obj, indirect := ref_target(s, ref)
+ untyped := false
  if indirect {
   candidate, eligible := outline_candidate(j, src, root_obj) or_return
   if !eligible {j.warnings += {.Outline}; return nil}
   root = candidate
-  type_node := lookup(s, root, "Type") or_return
-  if !is_null(p, type_node) {
+  type_node := outline_root_type(j, src, root) or_return
+  untyped = is_null(p, type_node)
+  if !untyped {
    if p.nodes[type_node].kind != .Raw || !name_is(p.nodes[type_node].src, "Outlines") {
     j.warnings += {.Outline}
     return nil
@@ -243,10 +252,7 @@ outline_prepare :: proc(j: ^Job, src: u32) -> Failure {
   if p.nodes[root].kind != .Dict {j.warnings += {.Outline}; return nil}
  }
 	root_item := new_item(root_obj, root, -1)
-	if indirect {
-		type_node := lookup(s, root, "Type") or_return
-		root_item.provisional = is_null(p, type_node)
-	}
+	root_item.provisional = untyped
 	if !push(&e.outline, root_item) {
 		return no_memory()
 	}

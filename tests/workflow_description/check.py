@@ -424,20 +424,40 @@ FILE_GRAPH = ('{"id":"simple","nodes":[{"id":"one","kind":"agent"},{"id":"two","
               '"steps":[{"id":"one","nodeId":"one"},{"id":"two","nodeId":"two"}],'
               '"transitions":[{"fromStepId":"one","target":{"kind":"local","toStepId":"two"}}]}')
 FILE_LINE = b'{"entry":"one","steps":2,"transitions":1,"unreachable":[],"cyclic":[]}\n'
-FILE_FORMS = (("inspect", "linear.json"), ("inspect", "--file", "linear.json"),
-              ("inspect", "--check-agent", "--file", "linear.json"))
+# The unversioned graph has no format, so both strict forms refuse it here.
+STRICT_REFUSAL = b"noko: workflow: Schema Missing_Field None $.format@226\n"
+# The hand-authored fan-out document and summary of odin/flowgraph/flowgraph_test.odin,
+# kept in a file that shares the name of a catalog entry.
+VERSIONED_GRAPH = ('{"format":"noko-local-v1","id":"demo","entryStepId":"start","nodes":[{"id":"seed","kind":"literal",'
+                   '"text":"go"},{"id":"copy","kind":"pass"}],"steps":[{"id":"start","nodeId":"seed"},{"id":"each",'
+                   '"nodeId":"copy"},{"id":"end","nodeId":"copy"}],"transitions":[{"fromStepId":"start","target":'
+                   '{"kind":"fanout","targetStepId":"each","joinStepId":"end","fanoutDecl":{"items":["left","right"],'
+                   '"concurrency":2}}}]}')
+VERSIONED_LINE = (b'{"revision":"92adcf60b69a683b5297e90afec2a1f282a84e9e194e731266ea1086b939ef45",'
+                  b'"instance":"0500ce6108b734086e9afc10c29f0fee91d881beb0781371c84644bbdab0608b","maxIssues":256,'
+                  b'"entryStep":0,"nodeCount":2,"stepCount":3,"dependencyCount":2,"diagnosticCount":0}\n')
+# Every form has its own expected result, so two equal failures cannot agree
+# their way through the gate.
+FILE_FORMS = (
+    (("inspect", "linear.json"), 0, FILE_LINE, b""),
+    (("inspect", "--file", "linear.json"), 1, b"", STRICT_REFUSAL),
+    (("inspect", "--check-agent", "--file", "linear.json"), 1, b"", STRICT_REFUSAL),
+    (("inspect", "--file", "demo"), 0, VERSIONED_LINE, b""),
+    (("inspect", "--check-agent", "--file", "demo"), 0, VERSIONED_LINE, b""),
+)
 
 
 def file_results(job, env):
-    done = [job.call(*args, env=env) for args in FILE_FORMS]
-    require(done[0].returncode == 0 and done[0].stdout == FILE_LINE, f"bare file inspect: {done[0]}")
-    return [(d.returncode, d.stdout, d.stderr) for d in done]
+    for args, code, out, error in FILE_FORMS:
+        done = job.call(*args, env=env)
+        require(done.returncode == code and done.stdout == out and done.stderr == error, f"file form {args}: {done}")
 
 
 def flowgraph_routes(job):
     empty = job.paths_env(job.path / "empty-config", job.path / "empty-store")
     (job.path / "cwd" / "linear.json").write_text(FILE_GRAPH)
-    baseline = file_results(job, empty)
+    (job.path / "cwd" / "demo").write_text(VERSIONED_GRAPH)
+    file_results(job, empty)
     usage = (("inspect",), ("inspect", "-x"), ("inspect", "--", "x"), ("inspect", "a", "b"),
              ("inspect", "--help"), ("inspect", "--file", "linear.json", "--output", "json"))
     cases = [(("inspect", "missing.json"), 1, b"noko: workflow: io\n")]
@@ -452,10 +472,9 @@ def flowgraph_routes(job):
     require(list((job.path / "empty-config").iterdir()), "the open detector sees no open")
     require(not (job.path / "empty-store" / "catalog.sqlite").exists() and
             not (job.path / "empty-config" / "catalog.authority").exists(), "a read initialized storage")
-    return baseline
 
 
-def lifecycle(job, runs, durable, baseline):
+def lifecycle(job, runs, durable):
     first = definition("demo", "h\u00e9 \u2603 \"quoted\" \\ \n\t\u0001 " + SENTINEL)
     job.ok("catalog", "init")
     job.source("demo.json", first)
@@ -471,7 +490,8 @@ def lifecycle(job, runs, durable, baseline):
         job.change("import", ident, name)
 
     # Coexistence with a file and a catalog entry of one name.
-    require(file_results(job, job.env) == baseline, "catalog presence changed file inspection")
+    # The same expected results as without a catalog.
+    file_results(job, job.env)
     shared = job.ok("usage", "linear.json")
     require(job.ok("inspect", "linear.json", "--scope", "auto") == shared, "aliases differ")
     require(shared == canonical(authored(definition("linear.json", "catalog topology", extra=True)), pretty=True),
@@ -644,8 +664,8 @@ def processes():
         with ExitStack() as stack:
             job = Job(stack, binary)
             runs, durable = durable_and_syntax(job)
-            baseline = flowgraph_routes(job)
-            lifecycle(job, runs, durable, baseline)
+            flowgraph_routes(job)
+            lifecycle(job, runs, durable)
             authorities(binary, stack)
         print(f"process scenario {mode}: ok", flush=True)
 

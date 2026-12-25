@@ -211,29 +211,31 @@ read_structure :: proc(p: ^Parser, a: mem.Allocator) -> (header_end, xref_off, t
 }
 
 @(private)
-read_trailer :: proc(p: ^Parser, sx_end: int, slots: int) -> (root: u32, f: Failure) {
+// `info` is the object number of the document information dictionary, 0 without
+// one. Objects are not parsed yet, so check_info judges its value later.
+read_trailer :: proc(p: ^Parser, sx_end: int, slots: int) -> (root, info: u32, f: Failure) {
 	d, ok := parse_value(p, 0)
 	if !ok {
-		return 0, p.fail
+		return 0, 0, p.fail
 	}
 	if p.nodes[d].kind != .Dict {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	skip_ws(p)
 	if p.pos != sx_end {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	if _, enc := dict_find(p, d, "Encrypt"); enc {
-		return 0, Failure{status = .Encrypted}
+		return 0, 0, Failure{status = .Encrypted}
 	}
 	if _, prev := dict_find(p, d, "Prev"); prev {
-		return 0, damaged(.Revision)
+		return 0, 0, damaged(.Revision)
 	}
 	if _, stm := dict_find(p, d, "XRefStm"); stm {
-		return 0, damaged(.Revision)
+		return 0, 0, damaged(.Revision)
 	}
 	if !dict_only(p, d, {"Size", "Root", "Info", "ID"}) {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	sv, has := dict_find(p, d, "Size")
 	size: i64
@@ -242,31 +244,43 @@ read_trailer :: proc(p: ^Parser, sx_end: int, slots: int) -> (root: u32, f: Fail
 		size, sok = node_int(p, sv)
 	}
 	if !has || !sok || size != i64(slots) {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	rv, rhas := dict_find(p, d, "Root")
 	if !rhas || p.nodes[rv].kind != .Ref {
-		return 0, damaged(.Trailer)
+		return 0, 0, damaged(.Trailer)
 	}
 	if iv, ihas := dict_find(p, d, "Info"); ihas {
 		num, rok := resolve(p, iv)
 		if !rok {
-			return 0, p.fail
+			return 0, 0, p.fail
 		}
-		if p.nodes[p.objs[num].root].kind != .Dict {
-			return 0, damaged(.Trailer)
-		}
+		info = num
 	}
 	if idv, idhas := dict_find(p, d, "ID"); idhas {
 		if p.nodes[idv].kind != .Array {
-			return 0, damaged(.Trailer)
+			return 0, 0, damaged(.Trailer)
 		}
 		ids := array_items(p, idv)
 		if len(ids) != 2 || p.nodes[ids[0]].kind != .Str || p.nodes[ids[1]].kind != .Str {
-			return 0, damaged(.Trailer)
+			return 0, 0, damaged(.Trailer)
 		}
 	}
-	return rv, {}
+	return rv, info, {}
+}
+
+// The information dictionary must be a plain dictionary, judged after the
+// objects were parsed.
+@(private)
+check_info :: proc(p: ^Parser, info: u32) -> Failure {
+	if info == 0 {
+		return {}
+	}
+	o := p.objs[info]
+	if o.stream || p.nodes[o.root].kind != .Dict {
+		return damaged(.Trailer)
+	}
+	return {}
 }
 
 @(private)
@@ -468,12 +482,15 @@ inspect :: proc(bytes: []u8, budget: ^Budget, a: mem.Allocator) -> (ins: Inspect
 	}
 	sx_end -= 10 // "startxref\n"
 	p.pos = trailer_at
-	root, tf := read_trailer(&p, sx_end, len(p.objs))
+	root, info, tf := read_trailer(&p, sx_end, len(p.objs))
 	if tf.status != .Ok {
 		return {}, tf
 	}
 	if of := read_objects(&p, header_end, xref_off, a); of.status != .Ok {
 		return {}, of
+	}
+	if info_fail := check_info(&p, info); info_fail.status != .Ok {
+		return {}, info_fail
 	}
 	if vf := validate_streams(&p, a); vf.status != .Ok {
 		return {}, vf

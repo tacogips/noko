@@ -24,10 +24,8 @@ foreign import libc "system:c"
 @(private) S_IFMT     :: 0o170000
 @(private) S_IFREG    :: 0o100000
 @(private) EINTR      :: 4
-@(private) EAGAIN     :: 35
 @(private) SIGPIPE    :: 13
 @(private) SIG_IGN    :: uintptr(1)
-@(private) POLLOUT    :: 0x0004
 @(private) O_NOFOLLOW :: 0x0100
 @(private) MNT_LOCAL :: 0x00001000
 @(private) STATFS_BYTES :: 2176
@@ -42,21 +40,12 @@ Sigaction :: struct {
 	flags:   c.int,
 }
 
-@(private)
-Pollfd :: struct {
-	fd:      c.int,
-	events:  c.short,
-	revents: c.short,
-}
-
 @(default_calling_convention = "c")
 foreign libc {
 	@(private, link_name = "__error")
 	c_errno_loc :: proc() -> ^c.int ---
 	@(private, link_name = "sigaction")
 	c_sigaction :: proc(sig: c.int, act: ^Sigaction, old: ^Sigaction) -> c.int ---
-	@(private, link_name = "poll")
-	c_poll :: proc(fds: ^Pollfd, nfds: c.uint, timeout: c.int) -> c.int ---
 	// core:sys/posix declares `open` with other types; the NOCANCEL variant is
 	// the same call. O_CREAT is never passed, so no mode argument is declared.
 	@(private, link_name = "open$NOCANCEL")
@@ -65,8 +54,6 @@ foreign libc {
 	c_close :: proc(fd: c.int) -> c.int ---
 	@(private, link_name = "read")
 	c_read :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
-	@(private, link_name = "write")
-	c_write :: proc(fd: c.int, buf: rawptr, n: uint) -> int ---
 }
 
 when ODIN_ARCH == .arm64 {
@@ -158,37 +145,22 @@ host_snapshot_impl :: proc(ctx: rawptr, path: string, a: mem.Allocator, strict: 
 	return Snapshot{status = .Ok, bytes = buf[:total], backing = buf}
 }
 
-// All bytes or false. Retries EINTR and polls on EAGAIN; EPIPE (SIGPIPE is
-// ignored) and every other error fail.
+// The bounded descriptor writer of the composing command: all bytes or false.
+// It is injected so this package does not depend on the one that owns it.
+Descriptor_Write :: proc(fd: i32, data: string) -> bool
+
 @(private)
 host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
-	fd := c.int(2) if stream == .Err else c.int(1)
-	base := raw_data(data)
-	off := 0
-	for off < len(data) {
-		left := len(data) - off
-		wrote := c_write(fd, rawptr(&base[off]), uint(left))
-		if wrote > 0 {
-			off += wrote
-			continue
-		}
-		if wrote == 0 { return false }
-		e := c_errno_loc()^
-		if e == EINTR { continue }
-		if e == EAGAIN {
-			pfd := Pollfd{fd = fd, events = POLLOUT}
-			_ = c_poll(&pfd, 1, 100)
-			continue
-		}
-		return false
-	}
-	return true
+	write := (^Descriptor_Write)(ctx)^
+	return write(2 if stream == .Err else 1, data)
 }
 
 // Entry for `noko workflow ...`; `tail` is argv after `workflow`.
-process_main :: proc(tail: []string) -> int {
+process_main :: proc(tail: []string, write: Descriptor_Write) -> int {
 	act := Sigaction{handler = SIG_IGN}
 	_ = c_sigaction(SIGPIPE, &act, nil)
-	host := Host{snapshot = host_snapshot, snapshot_strict = host_snapshot_strict, write = host_write}
+	// lifetime: writer lives in this frame and the host is used only by execute.
+	writer := write
+	host := Host{ctx = &writer, snapshot = host_snapshot, snapshot_strict = host_snapshot_strict, write = host_write}
 	return execute(host, tail, context.allocator)
 }

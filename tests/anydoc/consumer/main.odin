@@ -322,13 +322,27 @@ scenario_limits :: proc(env: Env) {
 
 // ---- scenario G: rejection before any file access ----------------------------------------
 
-hook_calls: int
+// Stats of a leaf by name, counted in hook builds around the rejections.
+leaf_stats: int
+
+leaf_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
+	if stage == .Before_Leaf {leaf_stats += 1}
+}
 
 scenario_reject :: proc(env: Env) {
 	valid := []string{"basic.csv"}
 	bad_last := []string{"basic.csv", "notes.txt", "a/b"}
 	dup := []string{"basic.csv", "basic.csv"}
-	before := hook_calls
+	when local.HOOKS {
+		local.set_hook(local.Hook{ctx = nil, call = leaf_hook})
+		// The observer is live: a valid batch reaches its leaf.
+		seen, seen_rej := run_batch(env.dirfd, .Convert, .Stop, valid, base_limits())
+		check(seen_rej == .None && seen.completed == 1, "reject control: %v", seen_rej)
+		anydoc.batch_release(&seen)
+		check(leaf_stats > 0, "reject control: the observer saw no leaf")
+		leaf_stats = 0
+	}
+	defer when local.HOOKS {local.set_hook({})}
 	// A descriptor that is not a directory: the grant looks present, so only the order of
 	// checks decides whether names or the directory are judged first.
 	filefd := i32(posix.open(strings.clone_to_cstring(fmt.tprintf("%s/basic.csv", env.dir), context.temp_allocator), {}))
@@ -374,6 +388,7 @@ scenario_reject :: proc(env: Env) {
 		b, rej := local.run(&req, &grant, nil)
 		check(rej == c.want, "reject case %d: got %v want %v", i, rej, c.want)
 		check(b.items == nil && b.arena == nil && b.completed == 0, "reject case %d: returned a batch", i)
+		check(leaf_stats == 0, "reject case %d: %d leaf stats", i, leaf_stats)
 		anydoc.batch_release(&b)
 	}
 	// A nil grant, a public directory and a non-directory descriptor.
@@ -396,7 +411,7 @@ scenario_reject :: proc(env: Env) {
 	check(rej == .Bad_Directory, "public directory: %v", rej)
 	anydoc.batch_release(&b)
 	posix.close(posix.FD(pubfd))
-	check(hook_calls == before, "a rejected batch reached a file (%d hook calls)", hook_calls - before)
+	check(leaf_stats == 0, "a rejected batch reached a file (%d leaf stats)", leaf_stats)
 }
 
 // ---- scenario H/I: allocation faults, handle balance, no aliasing -------------------------
@@ -542,7 +557,6 @@ fresh_file :: proc(target, content: string) -> bool {
 fresh_swap :: proc() -> bool {return fresh_file("swap.csv", "a,b\n1,2\n")}
 
 race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
-	hook_calls += 1
 	if stage == .After_Open {race.opens += 1}
 	swap := path_in(race.target)
 	n := race.counter

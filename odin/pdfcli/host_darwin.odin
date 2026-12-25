@@ -306,37 +306,14 @@ host_close ::proc(ctx: rawptr, doc: ^Doc) {
 }
 
 @(private)
-fd_of :: proc "contextless" (stream: Stream) -> c.int {
+fd_of :: proc "contextless" (stream: Stream) -> i32 {
 	return 2 if stream == .Err else 1
 }
 
-// All bytes or false. EPIPE (SIGPIPE is ignored) and every other error fail.
+// All bytes or false, bounded as in stall_darwin.odin.
 @(private)
 host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
-	fd := fd_of(stream)
-	base := raw_data(data)
-	off := 0
-	for off < len(data) {
-		wrote := c_write(fd, rawptr(&base[off]), uint(len(data)) - uint(off))
-		if wrote > 0 {
-			off += wrote
-			continue
-		}
-		if wrote == 0 {
-			return false
-		}
-		err := c_errno_loc()^
-		if err == EINTR {
-			continue
-		}
-		if err == EAGAIN {
-			pfd := Pollfd{fd = fd, events = POLLOUT}
-			_ = c_poll(&pfd, 1, 100)
-			continue
-		}
-		return false
-	}
-	return true
+	return write_descriptor(fd_of(stream), data)
 }
 
 // For the entrypoint's discovery suffix. All bytes or false.

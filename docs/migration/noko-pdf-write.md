@@ -382,7 +382,7 @@ Every `make`, `reserve` and `append` result is checked before counters move. No 
 Named results are not touched in a `defer`.
 
 Host details (`write_host_darwin.odin`): `open_dir` is `open$NOCANCEL` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC`, EINTR retried; ENOENT gives Missing. `sync` is `fsync` with EINTR retried.
-`secret`: `/dev/fd/N` (digits only) is opened without O_NONBLOCK and may be a pipe; any other path uses the snapshot flags and must be regular. Read until end or `len(dst)`; short reads and EINTR continue. `random` is `crypto.rand_bytes`.
+`secret`: `/dev/fd/N` (digits only) is opened without O_NONBLOCK and may be a terminal, pipe or socket; any other path uses the snapshot flags and must be regular. Readiness is polled before every read, so a silent writer fails after 30 seconds without a byte (`Read_Failed`, exit 7). A handed descriptor that is not a regular file is made non-blocking for the transfer, because another reader could drain it after it became ready; nothing is read if that cannot be set. Its original flags are restored before the result is used, interrupted `fcntl` calls being retried 16 times, and a failed restore or close wipes the bytes and is `Read_Failed`. A process killed during the read leaves the descriptor non-blocking. Read until end or `len(dst)`; short reads and EINTR continue. `random` is `crypto.rand_bytes`.
 A killed process can leave one `.noko-pdf-*` name behind, never a partial output under the requested name.
 `agree` and `secret` reuse the private libc declarations of `host_darwin.odin`; add only `fsync`.
 
@@ -534,3 +534,12 @@ In this checkout the whole type check fails before any change on `odin/cmd/noko`
 13. Tests of section 11, then `oracle.py`, `check.py`, `mutants.py`.
 14. `mise.toml`: section 14, nothing else.
 15. `notes/implementation.md`: list every test, model, proof and control as NOT RUN. Name first for the build phase: the 2.B hash, xref streams with predictor, `renameatx_np` on the test volume, the `ctypes` signatures, and memory of the 1,000 part split.
+
+## Output progress bound
+
+`noko pdf` and the routes of `noko workflow` that `odin/flowgraph` answers (among them `workflow --help` and
+`inspect`) write stdout and stderr through one writer (`odin/pdfcli/stall_darwin.odin`). Other `workflow` routes
+have their own writers and are not covered. A nonblocking stream that takes no byte for 30 seconds is a write
+failure; EINTR, EAGAIN and spurious readiness do not extend the time. The writer does not change descriptor flags,
+so a blocking stream still blocks in the kernel. A published output file is kept when reporting it fails.
+`odin/flowgraph` gets the writer from the composing command and does not import `pdfcli`.

@@ -392,3 +392,49 @@ test_leaf_names_and_grant_paths :: proc(t: ^testing.T) {
 	testing.expect(t, !grant_path_ok("/a/b\x00c"))
 	testing.expect(t, !grant_path_ok(""))
 }
+
+@(test)
+test_inspect_trailer_info_is_judged_after_parsing :: proc(t: ^testing.T) {
+	inventory :: proc(t: ^testing.T, o: Basic) -> (pages, embedded, images: int) {
+		fx := build_basic(o)
+		defer delete(fx.buf)
+		b: Budget
+		ins, f := inspect(fx.buf[:], &b, context.allocator)
+		testing.expectf(t, f.status == .Ok, "%v %v", f.status, f.finding)
+		if f.status != .Ok {
+			return -1, -1, -1
+		}
+		defer release(&ins)
+		return ins.pages, len(ins.attachments), len(ins.images)
+	}
+	plain := basic_default()
+	plain.with_image = true
+	// Missing Info stays valid.
+	pages, embedded, images := inventory(t, plain)
+	titled := plain
+	titled.info_body = "<< /Title (Synthetic) >>"
+	titled.trailer_extra = "/Info 6 0 R"
+	titled_pages, titled_embedded, titled_images := inventory(t, titled)
+	testing.expect_value(t, pages, 1)
+	testing.expect_value(t, images, 1)
+	testing.expect_value(t, titled_pages, pages)
+	testing.expect_value(t, titled_embedded, embedded)
+	testing.expect_value(t, titled_images, images)
+
+	scalar := titled
+	scalar.info_body = "42"
+	expect_refusal(t, scalar, .Damaged, .Trailer)
+	stream := titled
+	stream.info_body = "/Title (Synthetic)"
+	stream.info_stream = true
+	expect_refusal(t, stream, .Damaged, .Trailer)
+	free := titled
+	free.trailer_extra = "/Info 7 0 R"
+	expect_refusal(t, free, .Damaged, .Missing_Reference)
+	generation := titled
+	generation.trailer_extra = "/Info 6 1 R"
+	expect_refusal(t, generation, .Damaged, .Missing_Reference)
+	direct := titled
+	direct.trailer_extra = "/Info << /Title (Synthetic) >>"
+	expect_refusal(t, direct, .Damaged, .Missing_Reference)
+}

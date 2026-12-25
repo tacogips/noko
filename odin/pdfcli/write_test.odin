@@ -1,10 +1,13 @@
 #+test
 package pdfcli
 
+import "core:c"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:testing"
+import "core:time"
+import "core:sys/posix"
 import "../pdfinspect"
 import "../pdfwrite"
 
@@ -91,6 +94,8 @@ Fail :: enum {
 Fake :: struct {
 	pdf:          []u8,
 	secret:       []u8,
+	// When set, the password goes through the production transfer.
+	transfer:     ^Transfer_Script,
 	fail:         Fail,
 	creates_ok:   int, // how many creations succeed before Fail.Create applies
 	unlink_fails: bool,
@@ -256,6 +261,9 @@ f_sync :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
 f_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (int, Secret_Status) {
 	s := (^Fake)(ctx)
 	s.effects += 1
+	if s.transfer != nil {
+		return stall_read_nonblocking(transfer_flags(s.transfer), stall_script_io(&s.transfer.stall), 3, dst)
+	}
 	n := copy(dst, s.secret)
 	return n, .Too_Large if n == len(dst) else .Ok
 }
@@ -519,4 +527,438 @@ test_write_password_files :: proc(t: ^testing.T) {
 		expect_names(t, &s, nil)
 	}
 	testing.expect_value(t, pdfwrite.MAX_INPUTS, 64)
+}
+
+// --- bounded transfers (stall_darwin.odin) --------------------------------------------------
+
+// One scripted answer of a read, a write or a poll. `took` advances the clock.
+@(private = "file")
+Stall_Step :: struct {
+	n:       int,
+	err:     c.int,
+	revents: c.short,
+	took:    i64,
+}
+
+@(private = "file")
+Stall_Script :: struct {
+	moves, polls: []Stall_Step,
+	move, poll:   int,
+	clock:        i64,
+	sent:         strings.Builder,
+	source:       string,
+}
+
+// The last answer of a list repeats, so a script can stall for ever.
+@(private = "file")
+stall_next_step :: proc(list: []Stall_Step, at: ^int) -> Stall_Step {
+	step := list[min(at^, len(list) - 1)]
+	at^ += 1
+	return step
+}
+
+@(private = "file")
+stall_script_now :: proc(ctx: rawptr) -> i64 {
+	return (^Stall_Script)(ctx).clock
+}
+
+@(private = "file")
+stall_script_wait :: proc(ctx: rawptr, fd: c.int, events: c.short, timeout_ms: c.int) -> (c.short, c.int) {
+	s := (^Stall_Script)(ctx)
+	step := stall_next_step(s.polls, &s.poll)
+	s.clock += step.took
+	return step.revents, step.err
+}
+
+@(private = "file")
+stall_script_write :: proc(ctx: rawptr, fd: c.int, data: string) -> (int, c.int) {
+	s := (^Stall_Script)(ctx)
+	step := stall_next_step(s.moves, &s.move)
+	s.clock += step.took
+	n := min(step.n, len(data))
+	if n > 0 {
+		strings.write_string(&s.sent, data[:n])
+	}
+	return n if step.err == 0 else -1, step.err
+}
+
+@(private = "file")
+stall_script_read :: proc(ctx: rawptr, fd: c.int, dst: []u8) -> (int, c.int) {
+	s := (^Stall_Script)(ctx)
+	step := stall_next_step(s.moves, &s.move)
+	s.clock += step.took
+	n := copy(dst, s.source[:min(step.n, len(s.source))])
+	s.source = s.source[n:]
+	return n if step.err == 0 else -1, step.err
+}
+
+// Ten units without progress fail a transfer.
+@(private = "file")
+stall_script_io :: proc(s: ^Stall_Script) -> Stall_Io {
+	return Stall_Io{ctx = s, limit = 10, now = stall_script_now, wait = stall_script_wait, read = stall_script_read, write = stall_script_write}
+}
+
+@(test)
+test_stall_write_is_bounded_by_progress :: proc(t: ^testing.T) {
+	{
+		// Each move resets the deadline: 6 + 6 + 6 units pass in all, in parts.
+		s := Stall_Script{moves = {{n = 2, took = 6}, {err = EINTR, took = 1}, {n = 2, took = 6}, {err = EAGAIN, took = 1}, {n = 2, took = 6}},
+			polls = {{revents = POLLOUT}}, sent = strings.builder_make(context.temp_allocator)}
+		testing.expect(t, stall_write(stall_script_io(&s), 1, "abcdef"))
+		testing.expect_value(t, strings.to_string(s.sent), "abcdef")
+	}
+	for err in ([]c.int{EINTR, EAGAIN}) {
+		// A transfer that never moves ends after ten units, whatever it is told.
+		s := Stall_Script{moves = {{err = err, took = 1}}, polls = {{revents = POLLOUT, took = 1}},
+			sent = strings.builder_make(context.temp_allocator)}
+		testing.expect(t, !stall_write(stall_script_io(&s), 1, "abc"))
+		testing.expect(t, s.move >= 5 && s.move <= 10)
+	}
+	for revents in ([]c.short{POLLERR, POLLHUP, POLLNVAL}) {
+		s := Stall_Script{moves = {{err = EAGAIN}}, polls = {{revents = revents}}, sent = strings.builder_make(context.temp_allocator)}
+		testing.expect(t, !stall_write(stall_script_io(&s), 1, "abc"))
+		testing.expect_value(t, s.move, 1)
+	}
+	// Another error, a zero count and a failed poll end at once.
+	for c_case in ([]Stall_Script{
+			{moves = {{err = 32}}, polls = {{}}},
+			{moves = {{n = 0}}, polls = {{}}},
+			{moves = {{err = EAGAIN}}, polls = {{err = 12}}},
+		}) {
+		s := c_case
+		testing.expect(t, !stall_write(stall_script_io(&s), 1, "abc"))
+		testing.expect_value(t, s.move, 1)
+	}
+}
+
+@(test)
+test_stall_read_polls_first_and_drains_a_hangup :: proc(t: ^testing.T) {
+	dst: [8]u8
+	{
+		s := Stall_Script{source = "pw\r\n", moves = {{n = 2}, {err = EINTR}, {n = 2}, {n = 0}},
+			polls = {{err = EINTR}, {revents = POLLIN}, {revents = 0, took = 1}, {revents = POLLIN}, {revents = POLLHUP}}}
+		n, st := stall_read(stall_script_io(&s), 3, dst[:])
+		testing.expect_value(t, st, Secret_Status.Ok)
+		testing.expect_value(t, string(dst[:n]), "pw\r\n")
+	}
+	{
+		// Silent after a prefix: no read is made without readiness.
+		s := Stall_Script{source = "pw", moves = {{n = 2}}, polls = {{revents = POLLIN}, {took = 3}}}
+		n, st := stall_read(stall_script_io(&s), 3, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, s.move, 1)
+	}
+	{
+		// Spurious readiness does not move the deadline.
+		s := Stall_Script{moves = {{err = EAGAIN, took = 2}}, polls = {{revents = POLLIN}}}
+		_, st := stall_read(stall_script_io(&s), 3, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, s.move, 5)
+	}
+	for revents in ([]c.short{POLLERR, POLLNVAL}) {
+		s := Stall_Script{moves = {{n = 1}}, polls = {{revents = revents}}}
+		_, st := stall_read(stall_script_io(&s), 3, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, s.move, 0)
+	}
+	{
+		s := Stall_Script{source = "123456789", moves = {{n = 9}}, polls = {{revents = POLLIN}}}
+		n, st := stall_read(stall_script_io(&s), 3, dst[:])
+		testing.expect_value(t, st, Secret_Status.Too_Large)
+		testing.expect_value(t, n, 8)
+	}
+}
+
+// Puts fd into the wanted mode and reads the flags back, keeping every other
+// bit. False means no byte may move through fd.
+@(private = "file")
+pipe_mode :: proc(flags: Flag_Io, fd: c.int, nonblocking: bool) -> bool {
+	held, got := stall_get_flags(flags, fd)
+	if !got {
+		return false
+	}
+	if nonblocking && held & O_NONBLOCK == 0 && !stall_set_flags(flags, fd, held | O_NONBLOCK) {
+		return false
+	}
+	now, read_back := stall_get_flags(flags, fd)
+	return read_back && (now & O_NONBLOCK != 0) == nonblocking
+}
+
+// Far more than a pipe holds: a writer that never reports a full pipe fails.
+@(private = "file")
+PIPE_FILL_CAP :: 1 << 22
+
+// Makes fd non-blocking, then writes until it would block, first in pages and
+// then in bytes. Nothing is written unless the mode is confirmed, and only
+// EAGAIN means full.
+@(private = "file")
+pipe_fill :: proc(flags: Flag_Io, io: Stall_Io, fd: c.int) -> bool {
+	if !pipe_mode(flags, fd, true) {
+		return false
+	}
+	block: [4096]u8
+	total := 0
+	for size in ([2]int{len(block), 1}) {
+		interrupted := 0
+		for {
+			n, err := io.write(io.ctx, fd, string(block[:size]))
+			if n > 0 {
+				total += n
+				interrupted = 0
+				if total > PIPE_FILL_CAP {
+					return false
+				}
+				continue
+			}
+			if n < 0 && err == EINTR && interrupted < FLAG_TRIES {
+				interrupted += 1
+				continue
+			}
+			if n < 0 && err == EAGAIN {
+				break
+			}
+			return false
+		}
+	}
+	return true
+}
+
+// A set that reports success and changes nothing.
+@(private = "file")
+transfer_set_ignored :: proc(ctx: rawptr, fd: c.int, flags: c.int) -> c.int {
+	return 0
+}
+
+// The guards of the real-pipe test, on scripts so that a broken one cannot hang.
+@(test)
+test_stall_pipe_setup_guards :: proc(t: ^testing.T) {
+	full := []Stall_Step{{n = 4096}, {err = EINTR}, {err = EAGAIN}, {n = 1}, {err = EAGAIN}}
+	{
+		s := transfer_script(full)
+		s.stall.sent = strings.builder_make(context.temp_allocator)
+		testing.expect(t, pipe_fill(transfer_flags(&s), stall_script_io(&s.stall), 3))
+		testing.expect_value(t, s.stall.move, 5)
+		testing.expect_value(t, s.flags, NONBLOCKING_FLAGS)
+	}
+	{
+		// A failed get.
+		s := transfer_script(full)
+		s.get_errs = {9}
+		testing.expect(t, !pipe_fill(transfer_flags(&s), stall_script_io(&s.stall), 3))
+		testing.expect(t, !pipe_mode(transfer_flags(&s), 3, false))
+		testing.expect_value(t, s.sets, 0)
+		testing.expect_value(t, s.stall.move, 0)
+	}
+	{
+		// A failed set.
+		s := transfer_script(full)
+		s.set_errs = {9}
+		testing.expect(t, !pipe_fill(transfer_flags(&s), stall_script_io(&s.stall), 3))
+		testing.expect_value(t, s.stall.move, 0)
+	}
+	{
+		// A successful set that reads back as blocking.
+		s := transfer_script(full)
+		flags := Flag_Io{ctx = &s, get = transfer_get, set = transfer_set_ignored}
+		testing.expect(t, !pipe_fill(flags, stall_script_io(&s.stall), 3))
+		testing.expect_value(t, s.stall.move, 0)
+		testing.expect(t, pipe_mode(flags, 3, false))
+	}
+	// Another error, a zero count and endless interruptions are not a full pipe.
+	for moves in ([][]Stall_Step{{{n = 4096}, {err = 32}}, {{n = 0}}, {{err = EINTR}}}) {
+		s := transfer_script(moves)
+		s.stall.sent = strings.builder_make(context.temp_allocator)
+		testing.expect(t, !pipe_fill(transfer_flags(&s), stall_script_io(&s.stall), 3))
+		testing.expect(t, s.stall.move <= FLAG_TRIES + 1)
+	}
+}
+
+// Real pipes that are held open. A short limit stands in for STALL_LIMIT.
+@(test)
+test_stall_real_pipes :: proc(t: ^testing.T) {
+	flags := Flag_Io{get = write_host_get_flags, set = write_host_set_flags}
+	for nonblocking in ([2]bool{false, true}) {
+		ends: [2]posix.FD
+		if posix.pipe(&ends) != .OK {testing.expect(t, false, "pipe"); return}
+		defer _ = posix.close(ends[0])
+		defer _ = posix.close(ends[1])
+		if !pipe_mode(flags, c.int(ends[0]), nonblocking) {testing.expect(t, false, "reader mode"); return}
+		start := time.tick_now()
+		io := stall_host(&start)
+		io.limit = i64(200 * time.Millisecond)
+		dst: [8]u8
+		_, st := stall_read(io, c.int(ends[0]), dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		if posix.write(ends[1], raw_data(string("pw")), 2) != 2 {testing.expect(t, false, "prefix"); return}
+		_, st = stall_read(io, c.int(ends[0]), dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+	}
+	// A full nonblocking pipe with a live reader that never reads.
+	ends: [2]posix.FD
+	if posix.pipe(&ends) != .OK {testing.expect(t, false, "pipe"); return}
+	defer _ = posix.close(ends[0])
+	defer _ = posix.close(ends[1])
+	// lifetime: start lives in this frame and every transfer is synchronous.
+	start := time.tick_now()
+	io := stall_host(&start)
+	if !pipe_fill(flags, io, c.int(ends[1])) {testing.expect(t, false, "fill"); return}
+	io.limit = i64(200 * time.Millisecond)
+	testing.expect(t, !stall_write(io, c.int(ends[1]), "result\n"))
+}
+
+// Scripted descriptor flags beside a scripted transfer. An answer of 0 is
+// success; the last answer of a list repeats.
+@(private = "file")
+Transfer_Script :: struct {
+	stall:              Stall_Script,
+	flags:              c.int,
+	get_errs, set_errs: []c.int,
+	gets, sets:         int,
+	history:            [8]c.int, // the flags of each successful set
+	changed:            int,
+}
+
+@(private = "file")
+transfer_get :: proc(ctx: rawptr, fd: c.int) -> (c.int, c.int) {
+	s := (^Transfer_Script)(ctx)
+	err := s.get_errs[min(s.gets, len(s.get_errs) - 1)]
+	s.gets += 1
+	return -1 if err != 0 else s.flags, err
+}
+
+@(private = "file")
+transfer_set :: proc(ctx: rawptr, fd: c.int, flags: c.int) -> c.int {
+	s := (^Transfer_Script)(ctx)
+	err := s.set_errs[min(s.sets, len(s.set_errs) - 1)]
+	s.sets += 1
+	if err == 0 {
+		s.flags = flags
+		if s.changed < len(s.history) {
+			s.history[s.changed] = flags
+		}
+		s.changed += 1
+	}
+	return err
+}
+
+@(private = "file")
+transfer_flags :: proc(s: ^Transfer_Script) -> Flag_Io {
+	return Flag_Io{ctx = s, get = transfer_get, set = transfer_set}
+}
+
+// Read and write access, without and with O_NONBLOCK (0x4), plus O_APPEND
+// (0x8) so that a restore of anything but the exact bits shows.
+@(private = "file")
+BLOCKING_FLAGS :: c.int(0x2 | 0x8)
+
+@(private = "file")
+NONBLOCKING_FLAGS :: c.int(0x2 | 0x4 | 0x8)
+
+@(private = "file")
+transfer_script :: proc(moves: []Stall_Step) -> Transfer_Script {
+	@(static, rodata) ready := [1]Stall_Step{{revents = POLLIN}}
+	@(static, rodata) fine := [1]c.int{0}
+	return {stall = {source = "pw", moves = moves, polls = ready[:]}, flags = BLOCKING_FLAGS, get_errs = fine[:], set_errs = fine[:]}
+}
+
+@(private = "file")
+transfer_run :: proc(s: ^Transfer_Script, dst: []u8) -> (int, Secret_Status) {
+	return stall_read_nonblocking(transfer_flags(s), stall_script_io(&s.stall), 3, dst)
+}
+
+@(test)
+test_stall_read_is_nonblocking_and_restores_the_flags :: proc(t: ^testing.T) {
+	whole := []Stall_Step{{n = 2}, {n = 0}}
+	dst: [8]u8
+	{
+		// A ready terminal that another reader drains: EAGAIN until the deadline.
+		s := transfer_script({{err = EAGAIN, took = 2}})
+		n, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, s.stall.move, 5)
+		testing.expect_value(t, s.changed, 2)
+		testing.expect_value(t, s.history[0], NONBLOCKING_FLAGS)
+		testing.expect_value(t, s.history[1], BLOCKING_FLAGS)
+	}
+	{
+		// Interrupted calls are retried.
+		s := transfer_script(whole)
+		s.get_errs = {EINTR, 0}
+		s.set_errs = {EINTR, 0, EINTR, 0}
+		n, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Ok)
+		testing.expect_value(t, string(dst[:n]), "pw")
+		testing.expect_value(t, s.gets, 2)
+		testing.expect_value(t, s.sets, 4)
+		testing.expect_value(t, s.flags, BLOCKING_FLAGS)
+	}
+	// A setup that fails, once or for ever, reads nothing.
+	{
+		s := transfer_script(whole)
+		s.get_errs = {EINTR}
+		_, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, s.gets, FLAG_TRIES)
+		testing.expect_value(t, s.sets, 0)
+		testing.expect_value(t, s.stall.move, 0)
+	}
+	for c_case in ([]struct {err: c.int, sets: int}{{EINTR, FLAG_TRIES}, {9, 1}}) {
+		s := transfer_script(whole)
+		errs := [1]c.int{c_case.err}
+		s.set_errs = errs[:]
+		_, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, s.sets, c_case.sets)
+		testing.expect_value(t, s.stall.move, 0)
+	}
+	{
+		// A restore that fails after end of file publishes no byte.
+		s := transfer_script(whole)
+		s.set_errs = {0, 9}
+		dst = {}
+		n, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Read_Failed)
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, s.stall.move, 2)
+		testing.expect_value(t, dst, [8]u8{})
+	}
+	{
+		s := transfer_script(whole)
+		s.flags = NONBLOCKING_FLAGS
+		n, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Ok)
+		testing.expect_value(t, n, 2)
+		testing.expect_value(t, s.sets, 0)
+		testing.expect_value(t, s.flags, NONBLOCKING_FLAGS)
+	}
+	{
+		// The oversize result restores too.
+		s := transfer_script({{n = 9}})
+		s.stall.source = "123456789"
+		_, st := transfer_run(&s, dst[:])
+		testing.expect_value(t, st, Secret_Status.Too_Large)
+		testing.expect_value(t, s.flags, BLOCKING_FLAGS)
+	}
+}
+
+// A timeout and a failed restore end the command before any output is staged.
+@(test)
+test_write_password_transfer_failures_exit_7 :: proc(t: ^testing.T) {
+	scripts := [2]Transfer_Script{
+		transfer_script({{err = EAGAIN, took = 2}}),
+		transfer_script({{n = 2}, {n = 0}}),
+	}
+	scripts[1].stall.source = "zq"
+	scripts[1].set_errs = {0, 9}
+	for &script in scripts {
+		s := Fake{pdf = paged_pdf(1), transfer = &script}
+		defer fake_destroy(&s)
+		testing.expect_value(t, run_fake(&s, {"encrypt", "a", "--user-password-file", "p", "--output", "o"}), 7)
+		testing.expect_value(t, string(s.err[:]), "noko: error: reading the password file failed\n")
+		testing.expect_value(t, len(s.out), 0)
+		testing.expect_value(t, len(s.log), 0)
+		expect_names(t, &s, nil)
+	}
 }

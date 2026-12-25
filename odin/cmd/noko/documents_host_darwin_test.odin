@@ -1,0 +1,747 @@
+#+test
+#+build darwin
+package main
+
+// Host tests of the document commands: the converter's destination walk, stage
+// ownership and publication, with synchronous fault injection. Synthetic data.
+
+import "core:mem"
+import "core:mem/virtual"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+import catalog "../../catalog"
+import pdfcli "../../pdfcli"
+import wc "../../workflowconvert"
+
+// Counts and fails the calls of a real Convert_Io.
+@(private = "file")
+Probe :: struct {
+	real:                               Convert_Io,
+	// The call with this 1-based number among open_dir and identify fails.
+	fail_walk, walk_calls:              int,
+	opened, closed, made, creates:      int,
+	unlinks, dir_syncs:                 int,
+	effect:                             bool,
+	dir_fd:                             i32,
+	zero_nonce, short_writes:           bool,
+	fail_write, fail_sync, fail_close:  bool,
+	fail_dir_sync, fail_out:            bool,
+	fail_rename_at, renames, writes:    int,
+	out:                                strings.Builder,
+}
+
+@(private = "file")
+probe_open_dir :: proc(ctx: rawptr, dir: i32, name: cstring) -> (i32, posix.Errno) {
+	p := (^Probe)(ctx)
+	p.walk_calls += 1
+	if p.walk_calls == p.fail_walk {
+		return -1, .EIO
+	}
+	fd, err := p.real.open_dir(nil, dir, name)
+	if fd >= 0 {
+		p.opened += 1
+	}
+	return fd, err
+}
+
+@(private = "file")
+probe_identify :: proc(ctx: rawptr, fd: i32) -> (Identity, bool) {
+	p := (^Probe)(ctx)
+	p.walk_calls += 1
+	if p.walk_calls == p.fail_walk {
+		return {}, false
+	}
+	return p.real.identify(nil, fd)
+}
+
+@(private = "file")
+probe_make_dir :: proc(ctx: rawptr, dir: i32, name: cstring) -> bool {
+	p := (^Probe)(ctx)
+	p.made += 1
+	p.effect = true
+	return p.real.make_dir(nil, dir, name)
+}
+
+@(private = "file")
+probe_close :: proc(ctx: rawptr, fd: i32) -> bool {
+	p := (^Probe)(ctx)
+	p.closed += 1
+	return p.real.close(nil, fd)
+}
+
+@(private = "file")
+probe_nonce :: proc(ctx: rawptr, dst: []u8) {
+	p := (^Probe)(ctx)
+	if p.zero_nonce {
+		mem.zero_slice(dst)
+		return
+	}
+	p.real.nonce(nil, dst)
+}
+
+@(private = "file")
+probe_create :: proc(ctx: rawptr, dir: i32, name: cstring) -> (i32, posix.Errno) {
+	p := (^Probe)(ctx)
+	p.creates += 1
+	p.effect = true
+	fd, err := p.real.create(nil, dir, name)
+	if fd >= 0 {
+		p.opened += 1
+	}
+	return fd, err
+}
+
+@(private = "file")
+probe_write :: proc(ctx: rawptr, fd: i32, data: []u8) -> (int, posix.Errno) {
+	p := (^Probe)(ctx)
+	p.writes += 1
+	if p.fail_write && p.writes > 1 {
+		return -1, .ENOSPC
+	}
+	if p.short_writes || p.fail_write {
+		if p.writes % 2 == 0 && p.short_writes {
+			return -1, .EINTR
+		}
+		return p.real.write(nil, fd, data[:1])
+	}
+	return p.real.write(nil, fd, data)
+}
+
+@(private = "file")
+probe_sync :: proc(ctx: rawptr, fd: i32) -> posix.Errno {
+	p := (^Probe)(ctx)
+	if fd == p.dir_fd {
+		p.dir_syncs += 1
+		return .EIO if p.fail_dir_sync else p.real.sync(nil, fd)
+	}
+	return .EIO if p.fail_sync else p.real.sync(nil, fd)
+}
+
+// The descriptor is closed for real either way, so nothing leaks.
+@(private = "file")
+probe_file_close :: proc(ctx: rawptr, fd: i32) -> bool {
+	p := (^Probe)(ctx)
+	ok := p.real.close(nil, fd)
+	p.closed += 1
+	return ok && !(p.fail_close && p.creates > 0 && fd != p.dir_fd)
+}
+
+@(private = "file")
+probe_rename :: proc(ctx: rawptr, dir: i32, from, to: cstring) -> posix.Errno {
+	p := (^Probe)(ctx)
+	p.renames += 1
+	if p.renames == p.fail_rename_at {
+		return .EIO
+	}
+	return p.real.rename(nil, dir, from, to)
+}
+
+@(private = "file")
+probe_unlink :: proc(ctx: rawptr, dir: i32, name: cstring) {
+	p := (^Probe)(ctx)
+	p.unlinks += 1
+	p.real.unlink(nil, dir, name)
+}
+
+@(private = "file")
+probe_out :: proc(ctx: rawptr, data: string) -> bool {
+	p := (^Probe)(ctx)
+	strings.write_string(&p.out, data)
+	return !p.fail_out
+}
+
+@(private = "file")
+probe_io :: proc(p: ^Probe) -> Convert_Io {
+	p.real = convert_host_io()
+	p.out = strings.builder_make(context.temp_allocator)
+	p.dir_fd = -2
+	return Convert_Io{
+		ctx = p, open_dir = probe_open_dir, identify = probe_identify, make_dir = probe_make_dir,
+		close = probe_close, nonce = probe_nonce, create = probe_create, write = probe_write,
+		sync = probe_sync, rename = probe_rename, unlink = probe_unlink, out = probe_out,
+	}
+}
+
+// A resolved private directory below TMPDIR with src/ and a/b/c/ inside. The
+// operator removes TMPDIR.
+@(private = "file")
+documents_fixture :: proc(t: ^testing.T) -> string {
+	tmp := os.get_env_alloc("TMPDIR", context.temp_allocator)
+	if tmp == "" {testing.fail_now(t, "no private TMPDIR")}
+	template := strings.clone_to_cstring(strings.concatenate({tmp, "/documents.XXXXXX"}, context.temp_allocator), context.temp_allocator)
+	if posix.mkdtemp(([^]u8)(template)) == nil {testing.fail_now(t, "cannot create the fixture")}
+	resolved: [1024]u8
+	if posix.realpath(template, raw_data(resolved[:])) == nil {testing.fail_now(t, "cannot resolve the fixture")}
+	base := strings.clone(string(cstring(raw_data(resolved[:]))), context.temp_allocator)
+	for name in ([]string{"/src", "/a", "/a/b", "/a/b/c"}) {
+		path := strings.clone_to_cstring(strings.concatenate({base, name}, context.temp_allocator), context.temp_allocator)
+		if posix.mkdir(path, {.IRUSR, .IWUSR, .IXUSR}) != .OK {testing.fail_now(t, "cannot create the fixture")}
+	}
+	return base
+}
+
+@(private = "file")
+in_dir :: proc(base, name: string) -> string {
+	return strings.concatenate({base, name}, context.temp_allocator)
+}
+
+@(private = "file")
+exists :: proc(path: string) -> bool {
+	st: posix.stat_t
+	return posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK
+}
+
+@(private = "file")
+identity_of :: proc(t: ^testing.T, path: string) -> Identity {
+	st: posix.stat_t
+	testing.expect(t, posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK)
+	return {u64(st.st_dev), u64(st.st_ino)}
+}
+
+@(private = "file")
+read_text :: proc(path: string) -> string {
+	data, err := os.read_entire_file_from_path(path, context.temp_allocator)
+	return string(data) if err == nil else "<unreadable>"
+}
+
+@(test)
+documents_destination_failures_never_create :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	out := in_dir(base, "/a/b/c/out")
+	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	clean: Probe
+	io := probe_io(&clean)
+	d, status := destination_open(io, out, trees, context.temp_allocator)
+	testing.expect_value(t, status, Destination_Status.Ok)
+	testing.expect_value(t, d.dir, i32(-1))
+	destination_close(io, &d)
+	testing.expect_value(t, clean.closed, clean.opened)
+	// Every existing prefix is opened and identified, then the missing leaf.
+	testing.expect(t, clean.walk_calls >= 2 * strings.count(base, "/") + 9)
+	for k in 1 ..= clean.walk_calls {
+		p := Probe{fail_walk = k}
+		failing := probe_io(&p)
+		got, result := destination_open(failing, out, trees, context.temp_allocator)
+		testing.expect_value(t, result, Destination_Status.Failed)
+		destination_close(failing, &got)
+		testing.expect_value(t, p.closed, p.opened)
+		testing.expect_value(t, p.made, 0)
+	}
+	testing.expect(t, !exists(out))
+}
+
+@(test)
+documents_destination_inside_a_source :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	trees := []Identity{identity_of(t, in_dir(base, "/a/b"))}
+	paths := make([dynamic]string, context.temp_allocator)
+	append(&paths, in_dir(base, "/a/b"), in_dir(base, "/a/b/new"), in_dir(base, "/a/b/c/out"))
+	// Another spelling, where the volume ignores case.
+	if exists(in_dir(base, "/A/B")) {
+		append(&paths, in_dir(base, "/A/B/c/out"))
+	}
+	for path in paths {
+		p: Probe
+		io := probe_io(&p)
+		d, status := destination_open(io, path, trees, context.temp_allocator)
+		testing.expectf(t, status == .Inside, "%s: %v", path, status)
+		destination_close(io, &d)
+		testing.expect_value(t, p.closed, p.opened)
+	}
+	p: Probe
+	io := probe_io(&p)
+	d, status := destination_open(io, in_dir(base, "/a/sibling"), trees, context.temp_allocator)
+	testing.expect_value(t, status, Destination_Status.Ok)
+	destination_close(io, &d)
+	testing.expect_value(t, p.closed, p.opened)
+}
+
+@(private = "file")
+Run :: struct {
+	results:    []wc.Result,
+	status:     int,
+	diagnostic: string,
+}
+
+@(private = "file")
+SOURCES := [2]wc.Source{{name = "/s/a.json"}, {name = "/s/b.json"}}
+
+@(private = "file")
+documents_results :: proc(a: mem.Allocator, count: int) -> []wc.Result {
+	results := make([]wc.Result, count, context.temp_allocator)
+	for &result, i in results {
+		result = {source = i, id = "a" if i == 0 else "b", notes = make([dynamic]wc.Finding, a), refusals = make([dynamic]wc.Finding, a)}
+		result.bytes = transmute([]u8)string("document-bytes" if i == 0 else "second-bytes")
+		append(&result.notes, wc.Finding{.Result_Limit, "workflow", "", ""})
+	}
+	return results
+}
+
+// Publishes `count` results into base/a/out through the probe.
+@(private = "file")
+documents_publish :: proc(t: ^testing.T, p: ^Probe, base: string, count: int, json := false) -> Run {
+	io := probe_io(p)
+	out := in_dir(base, "/a/out")
+	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	dest, opened := destination_open(io, out, trees, context.temp_allocator)
+	defer destination_close(io, &dest)
+	testing.expect_value(t, opened, Destination_Status.Ok)
+	// The directory is made before the probe can know its descriptor, so the
+	// tests that watch its sync create it first.
+	if dest.dir >= 0 {p.dir_fd = dest.dir}
+	io.close = probe_file_close
+	run := Run{results = documents_results(context.temp_allocator, count)}
+	run.status, run.diagnostic = convert_finish(io, SOURCES[:], run.results, &dest, out, trees, json, context.temp_allocator)
+	return run
+}
+
+@(private = "file")
+make_out :: proc(t: ^testing.T, base: string) -> string {
+	out := in_dir(base, "/a/out")
+	testing.expect(t, posix.mkdir(strings.clone_to_cstring(out, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	return out
+}
+
+@(private = "file")
+STAGE :: "/.noko-convert-0000000000000000"
+
+@(test)
+documents_publication_writes_exact_private_files :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	p := Probe{short_writes = true}
+	run := documents_publish(t, &p, base, 2)
+	testing.expect_value(t, run.status, 0)
+	testing.expect_value(t, run.diagnostic, "")
+	testing.expect_value(t, p.made, 1)
+	for name, body in ([2]string{"document-bytes", "second-bytes"}) {
+		path := in_dir(base, "/a/out/a.json" if body == 0 else "/a/out/b.json")
+		testing.expect_value(t, read_text(path), name)
+		st: posix.stat_t
+		testing.expect(t, posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK)
+		testing.expect_value(t, transmute(u16)st.st_mode & 0o777, u16(0o600))
+	}
+}
+
+@(test)
+documents_stage_collision_keeps_the_foreign_entry :: proc(t: ^testing.T) {
+	for link in ([2]bool{false, true}) {
+		base := documents_fixture(t)
+		out := make_out(t, base)
+		stage := strings.concatenate({out, STAGE}, context.temp_allocator)
+		marker := in_dir(base, "/marker")
+		testing.expect(t, os.write_entire_file(marker if link else stage, transmute([]u8)string("foreign")) == nil)
+		if link {
+			testing.expect(t, posix.symlink(strings.clone_to_cstring(marker, context.temp_allocator), strings.clone_to_cstring(stage, context.temp_allocator)) == .OK)
+		}
+		p := Probe{zero_nonce = true}
+		run := documents_publish(t, &p, base, 1)
+		testing.expect_value(t, run.status, 1)
+		testing.expect_value(t, p.creates, CONVERT_STAGE_TRIES)
+		testing.expect_value(t, p.unlinks, 0)
+		testing.expect_value(t, read_text(stage), "foreign")
+		testing.expect(t, !exists(in_dir(out, "/a.json")))
+		testing.expect(t, strings.contains(strings.to_string(p.out), "refused write-failed: document: a.json\n"))
+	}
+}
+
+@(test)
+documents_owned_stage_is_removed_on_failure :: proc(t: ^testing.T) {
+	faults := []Probe{{fail_write = true, zero_nonce = true}, {fail_sync = true, zero_nonce = true}, {fail_close = true, zero_nonce = true}}
+	for fault in faults {
+		base := documents_fixture(t)
+		out := make_out(t, base)
+		p := fault
+		run := documents_publish(t, &p, base, 1)
+		testing.expect_value(t, run.status, 1)
+		testing.expect_value(t, p.unlinks, 1)
+		testing.expect_value(t, p.renames, 0)
+		testing.expect(t, !exists(strings.concatenate({out, STAGE}, context.temp_allocator)))
+		testing.expect(t, !exists(in_dir(out, "/a.json")))
+	}
+}
+
+@(test)
+documents_existing_file_is_not_replaced :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	out := make_out(t, base)
+	testing.expect(t, os.write_entire_file(in_dir(out, "/a.json"), transmute([]u8)string("old")) == nil)
+	p := Probe{zero_nonce = true}
+	run := documents_publish(t, &p, base, 1)
+	testing.expect_value(t, run.status, 1)
+	testing.expect_value(t, read_text(in_dir(out, "/a.json")), "old")
+	testing.expect(t, !exists(strings.concatenate({out, STAGE}, context.temp_allocator)))
+	testing.expect(t, strings.contains(strings.to_string(p.out), "refused output-exists: document: a.json\n"))
+}
+
+@(test)
+documents_mixed_outcome_is_synced_once_and_reported_exactly :: proc(t: ^testing.T) {
+	for fail_sync in ([2]bool{false, true}) {
+		base := documents_fixture(t)
+		out := make_out(t, base)
+		p := Probe{fail_rename_at = 2, fail_dir_sync = fail_sync}
+		run := documents_publish(t, &p, base, 2)
+		testing.expect_value(t, run.status, 1)
+		testing.expect_value(t, p.dir_syncs, 1)
+		testing.expect_value(t, run.diagnostic, strings.concatenate({"cannot confirm the files in ", out}, context.temp_allocator) if fail_sync else "")
+		expected := strings.concatenate({
+			"converted a -> ", out, "/a.json\n  note result-limit: workflow\n",
+			"refused b (/s/b.json)\n  refused write-failed: document: b.json\n",
+		}, context.temp_allocator)
+		testing.expect_value(t, strings.to_string(p.out), expected)
+		testing.expect_value(t, read_text(in_dir(out, "/a.json")), "document-bytes")
+		testing.expect(t, !exists(in_dir(out, "/b.json")))
+	}
+}
+
+@(test)
+documents_failed_output_keeps_committed_files :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	p := Probe{fail_out = true}
+	run := documents_publish(t, &p, base, 2)
+	testing.expect_value(t, run.status, 1)
+	testing.expect_value(t, read_text(in_dir(base, "/a/out/a.json")), "document-bytes")
+	testing.expect_value(t, read_text(in_dir(base, "/a/out/b.json")), "second-bytes")
+}
+
+// A report past its cap stops the command before the destination is made.
+@(test)
+documents_oversized_report_writes_nothing :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	out := in_dir(base, "/a/out")
+	trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+	p: Probe
+	io := probe_io(&p)
+	dest, opened := destination_open(io, out, trees, context.temp_allocator)
+	defer destination_close(io, &dest)
+	testing.expect_value(t, opened, Destination_Status.Ok)
+	huge := make([]u8, wc.MAX_REPORT_BYTES)
+	defer delete(huge)
+	for &c in huge {c = 'x'}
+	results := documents_results(context.temp_allocator, 2)
+	append(&results[1].refusals, wc.Finding{.Memory, "workflow", "memories", string(huge)})
+	status, diagnostic := convert_finish(io, SOURCES[:], results, &dest, out, trees, true, context.temp_allocator)
+	testing.expect_value(t, status, 1)
+	testing.expect_value(t, diagnostic, "workflow convert: the report would exceed 16 MiB")
+	testing.expect_value(t, p.made, 0)
+	testing.expect_value(t, p.creates, 0)
+	testing.expect_value(t, strings.to_string(p.out), "")
+	testing.expect(t, !exists(out))
+}
+
+// Fails the allocation with this 1-based number and notes any made after the
+// first effect.
+@(private = "file")
+Sweep :: struct {
+	backing:       mem.Allocator,
+	probe:         ^Probe,
+	count, fail:   int,
+	late:          int,
+}
+
+@(private = "file")
+sweep_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	s := (^Sweep)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		s.count += 1
+		if s.probe.effect {s.late += 1}
+		if s.count == s.fail {return nil, .Out_Of_Memory}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(test)
+documents_allocation_failures_write_nothing :: proc(t: ^testing.T) {
+	for json in ([2]bool{false, true}) {
+		swept := 0
+		for k in 1 ..< 64 {
+			base := documents_fixture(t)
+			out := in_dir(base, "/a/out")
+			trees := []Identity{identity_of(t, in_dir(base, "/src"))}
+			arena: virtual.Arena
+			defer virtual.arena_destroy(&arena)
+			p: Probe
+			io := probe_io(&p)
+			dest, _ := destination_open(io, out, trees, context.temp_allocator)
+			defer destination_close(io, &dest)
+			sweep := Sweep{backing = virtual.arena_allocator(&arena), probe = &p, fail = k}
+			a := mem.Allocator{sweep_proc, &sweep}
+			// The results exist before the sweep starts to fail.
+			sweep.fail = 0
+			results := documents_results(a, 2)
+			sweep.fail = sweep.count + k
+			status, diagnostic := convert_finish(io, SOURCES[:], results, &dest, out, trees, json, a)
+			testing.expect_value(t, sweep.late, 0)
+			if sweep.count < sweep.fail {
+				testing.expect_value(t, status, 0)
+				testing.expect(t, exists(in_dir(out, "/b.json")))
+				break
+			}
+			swept += 1
+			testing.expect_value(t, status, 1)
+			testing.expect_value(t, diagnostic, "not enough memory")
+			testing.expect_value(t, p.made, 0)
+			testing.expect_value(t, p.creates, 0)
+			testing.expect(t, !exists(out))
+		}
+		// Two results need names, paths, C strings and refusal slots at least.
+		testing.expect(t, swept >= 8)
+	}
+}
+
+// Stands for everything after preparation: it counts, keeps the values and
+// touches nothing, so a broken guard cannot reach the file system.
+@(private = "file")
+Handoff :: struct {
+	count:    int,
+	// Borrowed from the arena of the call.
+	prepared: Convert_Prepared,
+}
+
+@(private = "file")
+HANDED_OVER :: "handed over"
+
+@(private = "file")
+handoff_run :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (int, string) {
+	h := (^Handoff)(ctx)
+	h.count += 1
+	h.prepared = prepared
+	return 7, HANDED_OVER
+}
+
+// Each allocation of the path preparation fails once, later ones succeeding.
+// Nothing may then be handed over, so nothing sees a partial path.
+@(test)
+documents_path_allocation_failures_stop_before_any_effect :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	input := `{"id":"solo","nodes":[{"id":"only","kind":"agent","prompt":"Go."}]}`
+	testing.expect(t, os.write_entire_file(in_dir(base, "/src/solo.json"), transmute([]u8)input) == nil)
+	// Relative to the synthetic working directory base.
+	command := wc.Command{paths = {"src/solo.json"}, bases = {"./src"}, dir = "a/b/c/out"}
+	out := in_dir(base, "/a/b/c/out")
+
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	unused: Probe
+	count := Sweep{backing = virtual.arena_allocator(&arena), probe = &unused}
+	// lifetime: clean and count live in this frame; both calls are synchronous.
+	clean: Handoff
+	passed, sentinel := convert_run_with(command, base, mem.Allocator{sweep_proc, &count}, {ctx = &clean, run = handoff_run})
+	testing.expect_value(t, passed, 7)
+	testing.expect_value(t, sentinel, HANDED_OVER)
+	testing.expect_value(t, clean.count, 1)
+	testing.expect_value(t, clean.prepared.output, out)
+	testing.expect(t, clean.prepared.dir_valid)
+	testing.expect_value(t, len(clean.prepared.arguments), 2)
+	if len(clean.prepared.arguments) == 2 {
+		testing.expect_value(t, clean.prepared.arguments[0], Convert_Argument{given = "src/solo.json", path = in_dir(base, "/src/solo.json"), valid = true})
+		testing.expect_value(t, clean.prepared.arguments[1], Convert_Argument{given = "./src", path = in_dir(base, "/src"), base = true, valid = true})
+	}
+	// The working directory, the argument list and two for each of three paths.
+	testing.expect(t, count.count >= 8)
+
+	for k in 1 ..= count.count {
+		handoff: Handoff
+		sweep := Sweep{backing = virtual.arena_allocator(&arena), probe = &unused, fail = k}
+		status, diagnostic := convert_run_with(command, base, mem.Allocator{sweep_proc, &sweep}, {ctx = &handoff, run = handoff_run})
+		testing.expectf(t, sweep.count >= k, "allocation %d was not reached", k)
+		testing.expectf(t, handoff.count == 0, "allocation %d was handed over", k)
+		testing.expectf(t, status == 1 && diagnostic == "not enough memory", "allocation %d: %d %q", k, status, diagnostic)
+	}
+	testing.expect(t, !exists(out))
+	testing.expect_value(t, read_text(in_dir(base, "/src/solo.json")), input)
+
+	p: Probe
+	io := probe_io(&p)
+	status, diagnostic := convert_run(io, command, base, virtual.arena_allocator(&arena))
+	testing.expect_value(t, status, 0)
+	testing.expect_value(t, diagnostic, "")
+	testing.expect_value(t, p.made, 1)
+	testing.expect_value(t, p.opened, p.closed)
+	testing.expect(t, exists(in_dir(out, "/solo.json")))
+
+	invalid := command
+	invalid.dir = "../out"
+	never: Handoff
+	refused, _ := convert_run_with(invalid, base, virtual.arena_allocator(&arena), {ctx = &never, run = handoff_run})
+	testing.expect_value(t, refused, 2)
+	testing.expect_value(t, never.count, 0)
+}
+
+// The steps of one copy, with every acquisition and release recorded.
+@(private = "file")
+Copy_Fake :: struct {
+	open_err, detail_err, select_err, close_err: catalog.Error,
+	evidence_bad, finish_bad, write_bad:         bool,
+	outcome:                                     Copy_Outcome,
+	events:                                      [dynamic]string,
+	// Held until the matching release succeeds.
+	owner, detail, selection, root:              bool,
+	finishes, releases, closes, root_closes:     int,
+	// Writes made while the owner, detail, selection or root was held.
+	held_writes:                                 int,
+	out, err:                                    strings.Builder,
+}
+
+@(private = "file")
+fake_open :: proc(ctx: rawptr) -> catalog.Error {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "open")
+	f.owner = f.open_err == .None
+	return f.open_err
+}
+
+@(private = "file")
+fake_detail :: proc(ctx: rawptr) -> catalog.Error {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "detail")
+	f.detail = f.detail_err == .None
+	return f.detail_err
+}
+
+@(private = "file")
+fake_evidence :: proc(ctx: rawptr) -> bool {
+	f := (^Copy_Fake)(ctx)
+	return !f.evidence_bad
+}
+
+@(private = "file")
+fake_select :: proc(ctx: rawptr) -> catalog.Error {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "select")
+	f.selection = f.select_err == .None
+	return f.select_err
+}
+
+@(private = "file")
+fake_work :: proc(ctx: rawptr) -> Copy_Outcome {
+	f := (^Copy_Fake)(ctx)
+	// The last callback of the publisher still has every resource.
+	if f.owner && f.detail && f.selection && f.root {append(&f.events, "callbacks")}
+	if f.outcome.end == .Reported {append(&f.events, "publish")}
+	return f.outcome
+}
+
+@(private = "file")
+fake_finish :: proc(ctx: rawptr) -> bool {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "finish")
+	f.finishes += 1
+	// catalog.finish releases the slot also when closing the pin fails.
+	f.selection = false
+	return !f.finish_bad
+}
+
+@(private = "file")
+fake_release :: proc(ctx: rawptr) {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "release")
+	f.releases += 1
+	f.detail = false
+}
+
+@(private = "file")
+fake_close :: proc(ctx: rawptr) -> catalog.Error {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "close")
+	f.closes += 1
+	f.owner = f.close_err != .None
+	return f.close_err
+}
+
+@(private = "file")
+fake_close_root :: proc(ctx: rawptr) {
+	f := (^Copy_Fake)(ctx)
+	append(&f.events, "root")
+	f.root_closes += 1
+	f.root = false
+}
+
+@(private = "file")
+fake_note :: proc(f: ^Copy_Fake) {
+	if f.owner || f.detail || f.selection || f.root {f.held_writes += 1}
+	append(&f.events, "output")
+}
+
+@(private = "file")
+fake_write :: proc(ctx: rawptr, stream: pdfcli.Stream, data: string) -> bool {
+	f := (^Copy_Fake)(ctx)
+	fake_note(f)
+	strings.write_string(&f.out if stream == .Out else &f.err, data)
+	return !f.write_bad
+}
+
+@(private = "file")
+fake_exit :: proc(ctx: rawptr, err: catalog.Error) -> int {
+	f := (^Copy_Fake)(ctx)
+	fake_note(f)
+	strings.write_string(&f.err, "catalog\n")
+	return 130 if err == .Cancelled else 1
+}
+
+@(private = "file")
+fake_prepare :: proc(f: ^Copy_Fake) {
+	f.root = true
+	f.events = make([dynamic]string, context.temp_allocator)
+	f.out = strings.builder_make(context.temp_allocator)
+	f.err = strings.builder_make(context.temp_allocator)
+}
+
+@(private = "file")
+Copy_Case :: struct {
+	fake:                              Copy_Fake,
+	status:                            int,
+	order, out, err:                   string,
+	finishes, releases, closes, held:  int,
+}
+
+@(test)
+documents_copy_closes_the_owner_before_output :: proc(t: ^testing.T) {
+	published := Copy_Outcome{end = .Reported, report = {status = .Published}}
+	retained := Copy_Outcome{end = .Reported, report = {status = .Recovery_Required}}
+	retained.report.path_len = copy(retained.report.path[:], "/dest/.noko-copy-kept")
+	full :: "open,detail,select,callbacks,publish,finish,release,close,root,output"
+	cases := []Copy_Case{
+		{fake = {outcome = published}, status = 0, order = full, out = "/dest/bundle\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {open_err = .Busy}, status = 1, order = "open,root,output", err = "catalog\n"},
+		{fake = {detail_err = .Missing}, status = 1, order = "open,detail,close,root,output", err = "unknown workflow 'one'\n", closes = 1},
+		{fake = {detail_err = .Cancelled}, status = 130, order = "open,detail,close,root,output", err = "catalog\n", closes = 1},
+		{fake = {evidence_bad = true}, status = 1, order = "open,detail,release,close,root,output", err = "catalog evidence does not match the source\n", releases = 1, closes = 1},
+		{fake = {select_err = .Conflict}, status = 1, order = "open,detail,select,release,close,root,output", err = "catalog\n", releases = 1, closes = 1},
+		{fake = {outcome = {end = .Refused, message = "workflow definition identity cannot be proven"}}, status = 1, order = "open,detail,select,callbacks,finish,release,close,root,output", err = "workflow definition identity cannot be proven\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = {end = .Reported, report = {status = .Exists}}}, status = 1, order = full, err = "destination already exists; use --overwrite\n", finishes = 1, releases = 1, closes = 1},
+		{fake = {outcome = retained}, status = 1, order = full, err = "recovery required: inspect /dest/.noko-copy-kept\n", finishes = 1, releases = 1, closes = 1},
+		// The committed result is told first, then the failed cleanup.
+		{fake = {outcome = published, finish_bad = true}, status = 1, order = full, out = "/dest/bundle\n", err = "catalog selection did not close cleanly\n", finishes = 1, releases = 1, closes = 1},
+		// A failed close was attempted once and the owner stays held: every
+		// write (path, newline, diagnostic, newline) sees it.
+		{fake = {outcome = published, close_err = .Write_Failed}, status = 1, order = full, out = "/dest/bundle\n", err = "catalog did not close cleanly\n", finishes = 1, releases = 1, closes = 1, held = 4},
+		// A failed stream reports the publication; nothing is undone.
+		{fake = {outcome = published, write_bad = true}, status = 1, order = full, out = "/dest/bundle", err = "published /dest/bundle but reporting failed\n", finishes = 1, releases = 1, closes = 1},
+	}
+	for c, i in cases {
+		f := c.fake
+		fake_prepare(&f)
+		status := copy_complete({
+			ctx = &f, open = fake_open, detail = fake_detail, evidence = fake_evidence, select = fake_select,
+			work = fake_work, finish = fake_finish, release = fake_release, close = fake_close,
+			close_root = fake_close_root, write = fake_write, exit = fake_exit,
+		}, "one", "/dest/bundle")
+		// Repeated writes collapse to the first one.
+		seen := make([dynamic]string, context.temp_allocator)
+		for event in f.events {
+			if event == "output" && len(seen) > 0 && seen[len(seen) - 1] == event {continue}
+			append(&seen, event)
+		}
+		order := strings.join(seen[:], ",", context.temp_allocator)
+		testing.expectf(t, status == c.status, "case %d: status %d", i, status)
+		testing.expectf(t, order == c.order, "case %d: %s", i, order)
+		testing.expectf(t, strings.to_string(f.out) == c.out, "case %d: out %q", i, strings.to_string(f.out))
+		testing.expectf(t, strings.to_string(f.err) == c.err, "case %d: err %q", i, strings.to_string(f.err))
+		testing.expectf(t, f.finishes == c.finishes && f.releases == c.releases && f.closes == c.closes && f.root_closes == 1,
+			"case %d: finish %d, release %d, close %d, root %d", i, f.finishes, f.releases, f.closes, f.root_closes)
+		testing.expectf(t, f.held_writes == c.held, "case %d: %d writes while held", i, f.held_writes)
+	}
+}

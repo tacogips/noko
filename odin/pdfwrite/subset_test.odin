@@ -564,3 +564,112 @@ test_outline_classifies_rejected_field_once_per_part :: proc(t: ^testing.T) {
   output_destroy(&out)
  }
 }
+
+@(test)
+test_outline_root_type_is_looked_up_once_per_part :: proc(t: ^testing.T) {
+ // A titled grouping item whose only child is a stream is pruned, so private
+ // references to it become null. A number is not a title: that item is never
+ // confirmed and stays an ordinary object.
+ titles := [3]string{"(Name)", "<4E616D65>", "42"}
+ for title, variant in titles {
+  for direct in ([2]bool{false, true}) {
+   root := "<< /Type /Outlines /First 6 0 R >>"
+   entry := root if direct else "5 0 R"
+   input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", entry), PAGES_TWO,
+    "<< /Type /Page /Parent 2 0 R /PieceInfo << /ItemRef 6 0 R >> >>",
+    "<< /Type /Page /Parent 2 0 R >>", root,
+    fmt.tprintf("<< /Title %s /First 7 0 R >>", title), stream_object("CHILD")})
+   s: Session
+   if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+   for part in 1 ..= 2 {
+    out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+    testing.expect(t, f == nil)
+    testing.expect_value(t, s.emitter.root_type_lookups, 0 if direct else part)
+    testing.expect(t, .Outline in out.warnings)
+    data := out.buf[:]
+    testing.expect(t, !strings.contains(object_text(data, 1), "/Outlines"))
+    page := object_text(data, 3)
+    if variant < 2 {
+     testing.expect(t, strings.contains(page, "/ItemRef null"), title)
+    } else {
+     testing.expect(t, !strings.contains(page, "/ItemRef null") && has(data, "/Title 42"), title)
+    }
+    output_destroy(&out)
+   }
+   session_close(&s)
+  }
+ }
+}
+
+// `parents` name-tree nodes that all share one indirect array of `kids` references
+// to the same two leaves, reached by both name trees.
+@(private = "file")
+shared_kids_pdf :: proc(parents, kids: int) -> []u8 {
+ root := strings.builder_make(context.temp_allocator)
+ strings.write_string(&root, "<< /Kids [")
+ for i in 0 ..< parents {fmt.sbprintf(&root, " %d 0 R", 9 + i)}
+ strings.write_string(&root, " ] >>")
+ array := strings.builder_make(context.temp_allocator)
+ strings.write_string(&array, "[")
+ for i in 0 ..< kids {fmt.sbprintf(&array, " %d 0 R", 6 + i % 2)}
+ strings.write_string(&array, " ]")
+ objects := make([dynamic]string, context.temp_allocator)
+ append(&objects,
+  "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 5 0 R /EmbeddedFiles 5 0 R >> >>",
+  "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+  "<< /Type /Page /Parent 2 0 R >>",
+  strings.to_string(array),
+  strings.to_string(root),
+  "<< /Names [(a) [3 0 R /Fit]] >>",
+  "<< /Names [(b) [3 0 R /Fit]] >>",
+  "<< >>")
+ for _ in 0 ..< parents {append(&objects, "<< /Kids 4 0 R >>")}
+ return build_pdf(objects[:])
+}
+
+@(test)
+test_name_tree_edges_are_charged_cumulatively :: proc(t: ^testing.T) {
+ // Root: 3 edges. Each of 3 parents schedules the 2 shared references: 9 in all.
+ s: Session
+ defer session_close(&s)
+ if session_open(&s, {shared_kids_pdf(3, 2)}) != nil {testing.expect(t, false, "open"); return}
+ source := &s.sources[0]
+ names, lf := lookup(source, source.catalog, "Names")
+ testing.expect(t, lf == nil)
+ for key in ([2]string{"Dests", "EmbeddedFiles"}) {
+  root := dict_find(&source.pool, names, key)
+  exact := make([dynamic]Pair)
+  f := collect_tree(source, root, &exact, 9)
+  testing.expect(t, f == nil, key)
+  testing.expect_value(t, len(exact), 2)
+  if len(exact) == 2 {
+   testing.expect_value(t, string(source.pool.nodes[exact[0].key].src), "(a)")
+   testing.expect_value(t, string(source.pool.nodes[exact[1].key].src), "(b)")
+  }
+  delete(exact)
+  short := make([dynamic]Pair)
+  over := collect_tree(source, root, &short, 8)
+  testing.expect_value(t, status_of(over), Status.Limit)
+  testing.expect_value(t, code_of(over), "name-tree")
+  delete(short)
+ }
+ for _ in 0 ..< 2 {
+  out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+  testing.expect(t, f == nil)
+  output_destroy(&out)
+ }
+}
+
+@(test)
+test_name_tree_shared_kids_hit_the_production_limit :: proc(t: ^testing.T) {
+ // 450 root edges plus 450 * 450 shared ones pass MAX_TREE_NODES (200000),
+ // while the live stack never holds more than about 900 entries.
+ s: Session
+ defer session_close(&s)
+ if session_open(&s, {shared_kids_pdf(450, 450)}) != nil {testing.expect(t, false, "open"); return}
+ out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+ defer output_destroy(&out)
+ testing.expect_value(t, status_of(f), Status.Limit)
+ testing.expect_value(t, code_of(f), "name-tree")
+ testing.expect_value(t, len(out.buf), 0)
+}

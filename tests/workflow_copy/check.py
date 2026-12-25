@@ -230,6 +230,25 @@ def lifecycle(f):
     assert result.returncode == 1 and b'reporting failed' in result.stderr, result
     assert (work / 'silent' / 'workflow.json').read_bytes() == one
 
+    # A full stdout with a reader that never reads ends in a bounded failure
+    # (30 s) and the published tree stays.
+    read_end, write_end = os.pipe()
+    try:
+        os.set_blocking(write_end, False)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(write_end, b'x' * size)
+            except BlockingIOError:
+                pass
+        result = f.copy('checkout', 'one', '--destination', 'stalled', capture_output=False,
+                        stdout=write_end, stderr=subprocess.PIPE)
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert result.returncode == 1 and b'reporting failed' in result.stderr, result
+    assert (work / 'stalled' / 'workflow.json').read_bytes() == one
+
     # Competing creators leave one complete tree.
     racers = [subprocess.Popen([f.binary, 'workflow', 'checkout', 'one', '--destination', 'raced'], cwd=work,
                                env=f.env, pass_fds=f.fds, stdout=subprocess.PIPE, stderr=subprocess.PIPE)

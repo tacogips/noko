@@ -14,7 +14,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -325,10 +327,108 @@ def refusal_section():
     area.inputs_unchanged()
 
 
+def run_bounded(jobs):
+    """Runs independent jobs, at most two at a time, and raises the first
+    failure only after every job has ended. No job submits to this pool.
+    Returns the number of jobs that ended and the peak number active."""
+    lock = threading.Lock()
+    seen = {"active": 0, "peak": 0, "ended": 0}
+
+    def counted(job):
+        with lock:
+            seen["active"] += 1
+            seen["peak"] = max(seen["peak"], seen["active"])
+        try:
+            job()
+        finally:
+            with lock:
+                seen["active"] -= 1
+                seen["ended"] += 1
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        errors = [future.exception() for future in [pool.submit(counted, job) for job in jobs]]
+    for error in errors:
+        if error is not None:
+            raise error
+    return seen["ended"], seen["peak"]
+
+
+def check_runner():
+    """Control: a failing job propagates and the others still run."""
+    ran = []
+
+    def fail():
+        raise RuntimeError("injected")
+
+    try:
+        run_bounded([fail, *[lambda i=i: ran.append(i) for i in range(5)]])
+        check(False, "an injected job failure did not propagate")
+    except RuntimeError:
+        pass
+    check(sorted(ran) == list(range(5)), f"jobs after a failure: {ran}")
+
+
+def stall_jobs():
+    """Silent password pipes and a full stdout end in a bounded failure (30 s
+    each). Returns the area and its six independent jobs; each closes its own
+    pipe."""
+    area = Area("stall")
+    a = area.put("a.pdf", oracle.document(A))
+    secret = b"zq-canary"
+
+    def silent(blocking, prefix):
+        reader, writer = os.pipe()
+        try:
+            os.set_blocking(reader, blocking)
+            if prefix:
+                os.write(writer, prefix)
+            out = area.out / f"{int(blocking)}-{len(prefix)}.pdf"
+            proc = subprocess.run([NOKO, "pdf", "encrypt", str(a), "--user-password-file", f"/dev/fd/{reader}",
+                                   "--output", str(out)], pass_fds=(reader,), capture_output=True, timeout=TIMEOUT)
+            what = f"silent password pipe blocking={blocking} prefix={len(prefix)}"
+            check(proc.returncode == 7, f"{what}: exit {proc.returncode} {proc.stderr!r}")
+            check(b"reading the password file failed" in proc.stderr, f"{what}: {proc.stderr!r}")
+            check(secret not in proc.stdout + proc.stderr, f"{what}: the password was printed")
+            check(os.get_blocking(reader) == blocking, f"{what}: the caller's flags changed")
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    def stalled(argv, diagnostic):
+        reader, writer = os.pipe()
+        try:
+            os.set_blocking(writer, False)
+            # A blocking writer would hang the filling loop.
+            if os.get_blocking(writer):
+                check(False, f"full stdout {argv[:2]}: the pipe stayed blocking")
+                return
+            for size in (4096, 1):
+                try:
+                    while True:
+                        os.write(writer, b"x" * size)
+                except BlockingIOError:
+                    pass
+            proc = subprocess.run([NOKO, *argv], stdout=writer, stderr=subprocess.PIPE, timeout=TIMEOUT)
+            check(proc.returncode == 1, f"full stdout {argv[:2]}: exit {proc.returncode} {proc.stderr!r}")
+            check(proc.stderr == diagnostic, f"full stdout {argv[:2]}: {proc.stderr!r}")
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    jobs = [partial(silent, blocking, prefix) for blocking in (True, False) for prefix in (b"", secret)]
+    # `workflow --help` is answered by flowgraph, which takes the injected writer.
+    jobs += [partial(stalled, ["pdf", "info", str(a)], b"noko: error: writing the result failed\n"),
+             partial(stalled, ["workflow", "--help"], b"noko: workflow: write_failed\n")]
+    return area, jobs
+
+
 try:
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        for job in [pool.submit(s) for s in (pages_section, metadata_section, encryption_section, refusal_section)]:
-            job.result()
+    check_runner()
+    stall_area, stalls = stall_jobs()
+    ended, peak = run_bounded([pages_section, metadata_section, encryption_section, refusal_section, *stalls])
+    check(ended == 10 and peak <= 2, f"{ended} jobs ended with a peak of {peak}")
+    check(stall_area.names() == [], f"a failed password read left {stall_area.names()}")
+    stall_area.inputs_unchanged()
 finally:
     shutil.rmtree(BASE, ignore_errors=True)
 

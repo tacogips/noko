@@ -183,8 +183,8 @@ schema_of :: proc(entry, payload: Node) -> ^Node {
 // entry is the node entry, payload its node file or a zero scalar.
 @(private)
 compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id: string) -> (result: Composed, ok: bool) {
-	node_where := join(j.s.a, "node ", node_id)
-	step_where := join(j.s.a, "step ", step.id)
+	node_where := location(j.s.a, "node ", node_id)
+	step_where := location(j.s.a, "step ", step.id)
 	role := "task"
 	if step.authored {
 		if authored := string_of(step.object, "role"); authored != "" {

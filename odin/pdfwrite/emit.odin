@@ -133,6 +133,7 @@ Emitter :: struct {
 	serial:    u32,
 	outline_classifications: Outline_Classification_Count,
 	resource_scans: Outline_Classification_Count,
+	root_type_lookups: Outline_Classification_Count,
 	// per source and object: decided in this part, its number (0: dropped),
 	// listed by a picked page, visited by a walk
 	mark:      [][]u32,

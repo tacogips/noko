@@ -29,6 +29,8 @@ Probe :: struct {
 HOOKS :: #config(ANYDOC_HOOKS, false)
 
 Stage :: enum u8 {
+	// Before any stat of a leaf by name; index is -1.
+	Before_Leaf,
 	After_Precheck,
 	After_Open,
 	After_Read,
@@ -89,6 +91,7 @@ fd_meta :: proc(fd: i32) -> (m: Meta, ok: bool) {
 // found=false with ok=true means the name does not exist.
 @(private)
 named_meta :: proc(dir: i32, name: cstring) -> (m: Meta, found: bool, ok: bool) {
+	fire(.Before_Leaf, -1)
 	for _ in 0 ..= EINTR_RETRIES {
 		s: posix.stat_t
 		if posix.fstatat(posix.FD(dir), name, &s, {.SYMLINK_NOFOLLOW}) == .OK {
@@ -121,6 +124,15 @@ Run :: struct {
 // has touched no input. `request`, `grant` and `probe` are borrowed through the return.
 run :: proc(request: ^anydoc.Request, grant: ^Grant, probe: ^Probe, allocator := context.allocator) -> (batch: anydoc.Batch, reject: anydoc.Reject) {
 	granted := grant != nil && grant.read && grant.dir >= 0
+	// The seeded defect of the rejection observer: the first name is looked at
+	// before the whole batch was admitted.
+	when anydoc.MUTANT == "early_leaf" {
+		if granted && len(request.names) > 0 {
+			early: [anydoc.MAX_NAME_BYTES + 1]u8
+			copy(early[:anydoc.MAX_NAME_BYTES], request.names[0])
+			_, _, _ = named_meta(grant.dir, cstring(&early[0]))
+		}
+	}
 	if r := anydoc.admit(request, granted); r != .None {return {}, r}
 	euid := u32(posix.geteuid())
 	dm, dok := fd_meta(grant.dir)

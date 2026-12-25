@@ -425,8 +425,30 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 | stdout closed | exit 1. Written files stay |
 | out of memory | stderr `not enough memory`, exit 1, nothing written |
 
-Writing one file: `write_new_file` to `.noko-convert-` + 16 random hex digits in `DIR` (0600, exclusive, synced), then
-`dc_renameatx` with `RENAME_EXCL`. `EEXIST` is `output-exists`. On every failure the staged name is unlinked. `DIR` is synced once after the last rename.
+Writing one file: a stage file `.noko-convert-` + 16 random hex digits is created in `DIR` (0600, exclusive, no-follow).
+At most four names are tried; a create that fails with `EEXIST` or `EINTR` moves to the next one. A call that never
+creates a stage unlinks nothing and reports `write-failed`, also when every name was taken. A created stage is written,
+synced and closed, then renamed with `RENAME_EXCL`. A final name that already exists (`EEXIST` from the rename) is
+`output-exists`; a stage collision is not. After a failure that follows the create, removal of the stage name is
+attempted. If any rename committed, one sync of `DIR` is attempted after the last one.
+
+### Destination, publication and report bounds
+
+- Before anything is converted, `DIR` is walked from `/` one component at a time without following links. Every directory
+  held on the way is compared by device and inode with every source folder. A source folder or a path below one is exit 2.
+  Any open or identity that cannot be verified is exit 1. Only a missing last component is accepted; it is made after
+  conversion below the held parent and checked again, also when somebody else made it first.
+- Names, stage storage, refusal slots, diagnostics and the report buffer are prepared before the first effect. Nothing is
+  allocated afterwards.
+- The report has at most 16 MiB (`MAX_REPORT_BYTES`), bounded over every combination of publication outcomes and
+  counting only bytes that combination writes, separators included. A larger one fails the call before anything is
+  written; no finding is left out.
+- `--dir`, every PATH and every `--base` are made absolute before anything is looked at. A failed allocation there is
+  `not enough memory`, exit 1; no partial path is used.
+- The host tests of the publication and of `workflow checkout|create` run from one test binary in
+  `verify:documents-host`, which `verify:workflow-convert` and `verify:workflow-copy` depend on.
+- A node or step id longer than 128 bytes is shown as a UTF-8 prefix of at most 128 bytes that ends on a rune boundary,
+  followed by `…[`, 32 lowercase hex digits (the first 16 bytes of the SHA-256 of the whole id) and `]`.
 
 ## 11. Differences from Rust
 

@@ -183,6 +183,16 @@ def main():
     text = run("consumer-run-group_ok", [mutant_bin, private, public, TESTS], expect_fail=True)
     require("public.csv" in text, "the permission defect was not caught on public.csv")
 
+    # A stat of the first name before the batch is admitted changes neither the
+    # rejection nor the empty batch; only the observer of a hook build sees it.
+    early_bin = work / "consumer-early-leaf"
+    run("consumer-build-early_leaf", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
+                                      check_modes.tool(), "-define:ANYDOC_HOOKS=true", "-define:ANYDOC_MUTANT=early_leaf",
+                                      f"-out:{early_bin}"])
+    private, public = prepare(work, "early-leaf", fixtures)
+    text = run("consumer-run-early_leaf", [early_bin, private, public, TESTS], expect_fail=True)
+    require("leaf stats" in text, "an early leaf stat was not caught")
+
     # A changed golden byte must fail the driver.
     shadow = work / "tests-shadow"
     shutil.copytree(TESTS / "golden", shadow / "golden")

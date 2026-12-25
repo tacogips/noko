@@ -318,6 +318,40 @@ def links(binary, stack):
     require(tree(cwd) == before, "a source folder changed")
 
 
+def destinations(binary, stack):
+    """A destination that cannot be verified gets no directory and no file."""
+    f = job(binary, stack)
+    cwd = f.job / "cwd"
+    place(f, "worker", "src/worker")
+    prefixes = [cwd / "d1", cwd / "d1" / "d2", cwd / "d1" / "d2" / "d3"]
+    prefixes[-1].mkdir(parents=True)
+    for prefix in prefixes:
+        mode = stat.S_IMODE(os.lstat(prefix).st_mode)
+        prefix.chmod(0o000)
+        try:
+            out, err = convert(f, "src/worker", "--dir", "d1/d2/d3/out", expect=1)
+        finally:
+            prefix.chmod(mode)
+        require(out == "" and err == f"cannot create directory '{prefixes[-1] / 'out'}'\n", f"{prefix.name} {err!r}")
+        require(not (prefixes[-1] / "out").exists(), f"{prefix.name}: the directory was made")
+    # A missing leaf outside every source is still made, private.
+    convert(f, "src/worker", "--dir", "d1/d2/d3/out")
+    require(stat.S_IMODE(os.lstat(prefixes[-1] / "out").st_mode) == 0o700, "directory mode")
+
+    # A closed standard output leaves the committed file.
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        p = subprocess.run([binary, "workflow", "convert", "src/worker", "--dir", "kept"], cwd=cwd, env=f.env,
+                           pass_fds=f.fds, stdin=subprocess.DEVNULL, stdout=writer, stderr=subprocess.PIPE,
+                           timeout=LIMIT)
+    finally:
+        os.close(writer)
+    require(p.returncode == 1, f"closed stdout exit {p.returncode}")
+    require((cwd / "kept" / f"{ID}.json").read_bytes() == GOLDEN.encode(), "the committed file changed")
+    require(not staged(cwd / "kept"), "a staged file was left behind")
+
+
 def usage(binary, stack):
     f = job(binary, stack)
     _, err = convert(f, expect=2)
@@ -329,7 +363,7 @@ def usage(binary, stack):
 
 def processes(binary):
     with ExitStack() as stack:
-        for case in (report_and_publish, refusals, parents, links, usage):
+        for case in (report_and_publish, refusals, parents, links, destinations, usage):
             case(binary, stack)
             print(f"{case.__name__}: ok", flush=True)
 

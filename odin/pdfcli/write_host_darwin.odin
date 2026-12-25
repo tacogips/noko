@@ -7,6 +7,8 @@ package pdfcli
 
 import "core:c"
 import "core:crypto"
+import "core:mem"
+import "core:time"
 import "../pdfinspect"
 
 foreign import libc "system:c"
@@ -14,11 +16,16 @@ foreign import libc "system:c"
 @(private) O_DIRECTORY :: 0x100000
 @(private) E_NOENT     :: 2
 @(private) DEV_FD      :: "/dev/fd/"
+@(private) F_GETFL     :: 3
+@(private) F_SETFL     :: 4
 
 @(default_calling_convention = "c")
 foreign libc {
 	@(private, link_name = "fsync")
 	c_fsync :: proc(fd: c.int) -> c.int ---
+	// Variadic in libc; the NOCANCEL name cannot clash with core:sys/posix.
+	@(private, link_name = "fcntl$NOCANCEL")
+	c_fcntl :: proc(fd: c.int, cmd: c.int, #c_vararg args: ..any) -> c.int ---
 }
 
 @(private)
@@ -83,7 +90,39 @@ write_is_descriptor :: proc "contextless" (path: string) -> bool {
 }
 
 @(private)
-write_host_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (n: int, st: Secret_Status) {
+write_host_get_flags :: proc(ctx: rawptr, fd: c.int) -> (c.int, c.int) {
+	held := c_fcntl(fd, F_GETFL)
+	return held, c_errno_loc()^ if held < 0 else 0
+}
+
+@(private)
+write_host_set_flags :: proc(ctx: rawptr, fd: c.int, flags: c.int) -> c.int {
+	return c_errno_loc()^ if c_fcntl(fd, F_SETFL, flags) < 0 else 0
+}
+
+// Reads an open password descriptor. A path this command opened must be a
+// regular file. A handed one may be anything; unless it is a regular file its
+// read could block, so it is made non-blocking for the transfer.
+@(private)
+write_host_transfer :: proc(fd: c.int, handed: bool, dst: []u8) -> (int, Secret_Status) {
+	stat: [STAT_BYTES / 8]u64
+	if fstat_retry(fd, raw_data(stat[:])) != 0 {
+		return 0, .Open_Failed
+	}
+	regular := u32((stat[0] >> 32) & 0xFFFF) & S_IFMT == S_IFREG
+	if !handed && !regular {
+		return 0, .Not_Regular
+	}
+	// lifetime: start lives in this frame and the transfer is synchronous.
+	start := time.tick_now()
+	if regular {
+		return stall_read(stall_host(&start), fd, dst)
+	}
+	return stall_read_nonblocking({get = write_host_get_flags, set = write_host_set_flags}, stall_host(&start), fd, dst)
+}
+
+@(private)
+write_host_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (int, Secret_Status) {
 	pbuf: [MAX_PATH_BYTES + 1]u8
 	cpath, ok := write_cpath(pbuf[:], path)
 	if !ok {
@@ -104,38 +143,13 @@ write_host_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (n: int, st: 
 	if fd < 0 {
 		return 0, .Not_Regular if c_errno_loc()^ == ELOOP else .Open_Failed
 	}
-	defer c_close(fd)
-	if !handed {
-		stat: [STAT_BYTES / 8]u64
-		if fstat_retry(fd, raw_data(stat[:])) != 0 {
-			return 0, .Open_Failed
-		}
-		if u32((stat[0] >> 32) & 0xFFFF) & S_IFMT != S_IFREG {
-			return 0, .Not_Regular
-		}
-	}
-	for n < len(dst) {
-		got := c_read(fd, rawptr(&dst[n]), uint(len(dst[n:])))
-		if got > 0 {
-			n += got
-			continue
-		}
-		if got == 0 {
-			return n, .Ok
-		}
-		e := c_errno_loc()^
-		if e == EINTR {
-			continue
-		}
-		if e == EAGAIN {
-			// A handed over descriptor may already be non-blocking.
-			pfd := Pollfd{fd = fd, events = 0x0001}
-			_ = c_poll(&pfd, 1, 100)
-			continue
-		}
+	n, st := write_host_transfer(fd, handed, dst)
+	// Closed once; a failed close is not retried.
+	if c_close(fd) != 0 && st == .Ok {
+		mem.zero_explicit(raw_data(dst), len(dst))
 		return 0, .Read_Failed
 	}
-	return n, .Too_Large
+	return n, st
 }
 
 // A plain output must open with its page count; an encrypted one must be seen
