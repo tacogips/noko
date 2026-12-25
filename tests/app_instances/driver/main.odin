@@ -161,12 +161,12 @@ detail_line :: proc(data: ^instances_screen.Data, a: mem.Allocator) -> (Detail_L
 // Nothing is asked for unless the line was written.
 rows_then :: proc(data: ^instances_screen.Data, memory: kit.Memory, act: kit.Act, ctx: rawptr, verb: u8, key: u64) -> bool {
 	line, ok := rows_line(data, memory.build)
-	return ok && kit.emit(line, memory.write) && act(ctx, verb, key)
+	return ok && kit.emit_step(line, memory) && act(ctx, verb, key)
 }
 
 detail_then :: proc(data: ^instances_screen.Data, memory: kit.Memory, act: kit.Act, ctx: rawptr, verb: u8, key: u64) -> bool {
 	line, ok := detail_line(data, memory.build)
-	return ok && kit.emit(line, memory.write) && act(ctx, verb, key)
+	return ok && kit.emit_step(line, memory) && act(ctx, verb, key)
 }
 
 emit_rows :: proc(data: ^instances_screen.Data) -> bool {
@@ -385,7 +385,7 @@ profiles_line :: proc(step: string, data: ^settings_screen.Data, a: mem.Allocato
 // Like rows_then, for the profiles.
 profiles_then :: proc(step: string, data: ^settings_screen.Data, memory: kit.Memory, act: kit.Act, ctx: rawptr, verb: u8, key: u64) -> bool {
 	line, ok := profiles_line(step, data, memory.build)
-	return ok && kit.emit(line, memory.write) && act(ctx, verb, key)
+	return ok && kit.emit_step(line, memory) && act(ctx, verb, key)
 }
 
 emit_profiles :: proc(step: string, data: ^settings_screen.Data) -> bool {
@@ -705,6 +705,43 @@ refusals_stop_the_steps :: proc(listed: ^instances_screen.Data, settings: ^setti
 			profiles = kit.short_memory(&profiles, c.profiles_build, c.profiles_write),
 			steps = &noted,
 		}
+		if !kit.traced(c.name, LIVE, control_steps, &control, &noted) {return false}
+	}
+	return output_faults_stop_the_steps(listed, settings)
+}
+
+// A line that is not written whole, after a prefix or at its LF, stops the steps
+// before the request that depends on it. Short writes that go on do not.
+// at: the faulted line, 0 rows, 1 details and 2 profiles; -1: none.
+output_faults_stop_the_steps :: proc(listed: ^instances_screen.Data, settings: ^settings_screen.Data) -> bool {
+	cases := [?]struct {
+		name:       string,
+		at, prefix: int,
+	}{
+		{"rows cut", 0, 5},
+		{"rows unended", 0, kit.ALL},
+		{"detail cut", 1, 5},
+		{"detail unended", 1, kit.ALL},
+		{"profiles cut", 2, 5},
+		{"profiles unended", 2, kit.ALL},
+		{"short writes", -1, 0},
+	}
+	for c in cases {
+		writers: [3]kit.Faulty
+		for &w in writers {w = kit.short_writes()}
+		if c.at >= 0 {writers[c.at] = {prefix = c.prefix, step = max(int)}}
+		noted: kit.Steps
+		control := Control{
+			listed = listed,
+			settings = settings,
+			rows = kit.live_memory(),
+			detail = kit.live_memory(),
+			profiles = kit.live_memory(),
+			steps = &noted,
+		}
+		control.rows.out = kit.faulty(&writers[0])
+		control.detail.out = kit.faulty(&writers[1])
+		control.profiles.out = kit.faulty(&writers[2])
 		if !kit.traced(c.name, LIVE, control_steps, &control, &noted) {return false}
 	}
 	return true

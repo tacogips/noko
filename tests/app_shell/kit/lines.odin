@@ -1,22 +1,107 @@
 #+build darwin
-// The output of the drivers: one JSON object per line, never a part of one, and
-// the allocator that shows it.
+// The output of the drivers: one JSON object per line, whole through its LF or
+// reported as not written, and the faults that show it.
 package kit
 
 import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
+import "core:strings"
+import "core:sys/posix"
 
-// Writes the line only when all of it could be made. The bytes stay with a.
-emit :: proc(value: any, a: mem.Allocator) -> bool {
+// Takes some of data and says how many bytes. ok false: an error.
+Write :: proc(ctx: rawptr, data: []u8) -> (n: int, ok: bool)
+
+// Where lines go. The zero value writes nothing and reports that.
+Writer :: struct {
+	ctx:   rawptr, // lifetime: owned by the maker of the writer
+	write: Write,
+}
+
+@(private)
+write_stdout :: proc(ctx: rawptr, data: []u8) -> (n: int, ok: bool) {
+	for {
+		got := posix.write(posix.STDOUT_FILENO, raw_data(data), uint(len(data)))
+		if got >= 0 {return int(got), true}
+		if posix.errno() != .EINTR {return 0, false}
+	}
+}
+
+stdout_writer :: proc() -> Writer {
+	return {write = write_stdout}
+}
+
+// The record and then its LF. It stops at an error or at a call that takes
+// nothing, and never writes a byte a second time.
+write_record :: proc(w: Writer, data: []u8) -> bool {
+	if w.write == nil {return false}
+	lf := [1]u8{'\n'}
+	for part in ([2][]u8{data, lf[:]}) {
+		rest := part
+		for len(rest) > 0 {
+			n, ok := w.write(w.ctx, rest)
+			if !ok || n <= 0 || n > len(rest) {return false}
+			rest = rest[n:]
+		}
+	}
+	return true
+}
+
+// Writes nothing of a value that cannot be serialized. The bytes stay with a.
+emit_to :: proc(value: any, a: mem.Allocator, out: Writer) -> bool {
 	data, err := json.marshal(value, {}, a)
 	if err != nil {
-		fmt.eprintfln("driver: cannot write a line: %v", err)
+		fmt.eprintfln("driver: cannot serialize a line: %v", err)
 		return false
 	}
-	fmt.println(string(data))
+	if !write_record(out, data) {
+		fmt.eprintln("driver: a line was not written")
+		return false
+	}
 	return true
+}
+
+emit :: proc(value: any, a: mem.Allocator) -> bool {
+	return emit_to(value, a, stdout_writer())
+}
+
+// A writer of the controls. `whole` records reach the output. Of the next one it
+// takes `prefix` bytes, ALL for all before its LF, and discards them; from then
+// on it takes nothing, with an error or, when it stalls, with no progress. No
+// call takes more than `step` bytes.
+Faulty :: struct {
+	whole, prefix, step: int,
+	stalls:              bool,
+	taken:               int, // of the faulted record
+}
+
+// Every record, at most three bytes at a time.
+short_writes :: proc() -> Faulty {
+	return {whole = ALL, step = 3}
+}
+
+// lifetime: f outlives the returned writer.
+faulty :: proc(f: ^Faulty) -> Writer {
+	return {ctx = f, write = write_faulty}
+}
+
+@(private)
+write_faulty :: proc(ctx: rawptr, data: []u8) -> (n: int, ok: bool) {
+	f := (^Faulty)(ctx)
+	n = min(len(data), f.step)
+	lf := strings.index_byte(string(data[:n]), '\n')
+	if f.whole > 0 {
+		if lf >= 0 {n = lf + 1}
+		got := write_stdout(nil, data[:n]) or_return
+		if got > 0 && data[got - 1] == '\n' {f.whole -= 1}
+		return got, true
+	}
+	if lf >= 0 {n = lf}
+	n = min(n, f.prefix - f.taken)
+	if n <= 0 {return 0, f.stalls}
+	f.taken += n
+	return n, true
 }
 
 // Grants `left` requests for memory and refuses every later one.
@@ -43,14 +128,20 @@ refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: i
 	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-// The memory of one step of a driver: what its record is built with and what
-// serializes its line.
+// The memory and output of one step of a driver: what its record is built with,
+// what serializes its line and where the line goes.
 Memory :: struct {
 	build, write: mem.Allocator, // lifetime: borrowed for the step
+	out:          Writer,
 }
 
 live_memory :: proc() -> Memory {
-	return {context.temp_allocator, context.temp_allocator}
+	return {build = context.temp_allocator, write = context.temp_allocator, out = stdout_writer()}
+}
+
+// The line of one step, serialized and written as its memory says.
+emit_step :: proc(value: any, m: Memory) -> bool {
+	return emit_to(value, m.write, m.out)
 }
 
 // No refusal in a part of Short.

@@ -623,18 +623,9 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 	when MUTANT != "blind_install" {
 		text, problem := r.store.packages(r.store.user, .Offered, scratch)
 		if problem != "" {return finish_install(r, key, .Failed, problem)}
-		offered, _, parsed := parse_listing(text, .Offered, scratch, scratch)
-		if !parsed {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
-		count := 0
-		same := false
-		for o in offered {
-			if o.name != row.name {continue}
-			count += 1
-			same = o.kind == "workflow" && o.version == row.offered && o.directory == row.directory
-		}
-		if count != 1 || !same {
-			return finish_install(r, key, .Changed, CHANGED)
-		}
+		same, read := still_offered(text, row.name, row.offered, row.directory, scratch)
+		if !read {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
+		if !same {return finish_install(r, key, .Changed, CHANGED)}
 	}
 	report, warning, failure := r.store.install(r.store.user, row.name, row.offered, scratch)
 	if failure != "" {return finish_install(r, key, .Failed, failure)}

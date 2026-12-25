@@ -388,6 +388,8 @@ owner_waits :: proc(user: rawptr) -> bool {
 // ---- the package store -------------------------------------------------------
 
 // A refusal of a package command without its prefix, cut, and cloned into a.
+// When a refuses the clone, or nothing is left of the text, the result is a
+// static literal that is not of a: only an arena reset may release a reason.
 @(private = "file")
 reason :: proc(text: string, a: mem.Allocator) -> string {
 	trimmed := cut(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"), 300)
@@ -409,13 +411,21 @@ packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (string, s
 	// pkgcli sets its own allocators for the call.
 	result := pkgcli.run(args, n.real, n.real, a)
 	defer pkgcli.outcome_destroy(&result, a)
+	return listing_of(&result, listing, a)
+}
+
+// What a list or search command answered. Its streams are of a: a successful
+// stdout is moved out of the outcome, not copied, and lives as long as a. A
+// refusal is told by reason, which may not be of a.
+@(private)
+listing_of :: proc(result: ^pkgcli.Outcome, listing: Listing, a: mem.Allocator) -> (text: string, problem: string) {
 	if result.code != 0 {
 		if listing == .Offered && strings.contains(result.err, NO_REGISTRIES) {return `{"packages":[]}`, ""}
 		return "", reason(result.err, a)
 	}
-	out, err := strings.clone(result.out, a)
-	if err != nil {return "", NO_MEMORY}
-	return out, ""
+	text = result.out
+	result.out = {}
+	return text, ""
 }
 
 // What one install was asked for: both services get it.

@@ -14,6 +14,7 @@ import appmodel "../../appmodel"
 import appshell "../../appshell"
 import approot "../../approot"
 import catalog "../../catalog"
+import pkgcli "../../pkgcli"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
@@ -944,6 +945,176 @@ install_checks_offer :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.installs, 1)
 	// The store is told the version that was on screen.
 	testing.expect_value(t, string(f.install_version[:f.install_version_n]), "1.0.0")
+
+	// The one complete hit is found first and last.
+	APP :: `{"name":"app","directory":"app","kind":"workflow","version":"1.0.0"}`
+	B :: `{"name":"b","directory":"b","kind":"workflow","version":"1.0.0"}`
+	for variant, i in ([2]string{`{"packages":[` + APP + `,` + B + `]}`, `{"packages":[` + B + `,` + APP + `]}`}) {
+		offer, shown := offer_again(t, r, &f)
+		if !shown {return}
+		f.listings[.Offered] = variant
+		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Done))
+		testing.expect_value(t, f.installs, 2 + i)
+		if _, settled := settle(t, r); !settled {return}
+	}
+
+	// A malformed row of another name refuses the whole listing.
+	tails := [?]string {
+		`{"name":""}`,
+		`7`,
+		`{"name":"zz","version":3}`,
+		`{"name":"zz","directory":[]}`,
+		`{"name":"zz","kind":true}`,
+		`{"name":"zz","title":1}`,
+		`{"name":"zz","description":{}}`,
+		`{"name":"zz","workflowIds":"x"}`,
+		`{"name":"zz","tags":["x",1]}`,
+	}
+	for tail in tails {
+		offer, shown := offer_again(t, r, &f)
+		if !shown {return}
+		bad := strings.concatenate({`{"packages":[`, APP, `,`, tail, `]}`}, context.temp_allocator)
+		f.listings[.Offered] = bad
+		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Failed))
+		after, settled := settle(t, r)
+		if !settled || !testing.expect(t, after != nil) {return}
+		testing.expect_value(t, after.result.text, CANNOT_READ_PACKAGES)
+		testing.expect_value(t, f.installs, 3)
+		// The full parse refuses the same listings.
+		_, _, parsed := parse_listing(bad, .Offered, context.temp_allocator, context.temp_allocator)
+		testing.expect(t, !parsed, tail)
+	}
+}
+
+// app is offered and read again; its offer as the reader has it.
+@(private = "file")
+offer_again :: proc(t: ^testing.T, r: ^Reader, f: ^Fake) -> (u64, bool) {
+	f.listings[.Offered] = OFFER_APP
+	f.stamps[.Offered] += 1
+	if _, settled := settle(t, r, full = true); !settled {return 0, false}
+	offer := merged_offer(r, "app")
+	return offer, testing.expect(t, offer != 0)
+}
+
+// Rechecking one offer allocates what parsing its listing does and nothing else:
+// no row, text or list is kept, joined or sorted.
+@(test)
+recheck_keeps_nothing :: proc(t: ^testing.T) {
+	TEXT :: `{"packages":[{"name":"b","directory":"b","kind":"workflow","version":"1.0.0","title":"B","description":"d","workflowIds":["x","y"],"tags":["q"]},{"name":"a","directory":"a","kind":"workflow","version":"1.0.0","title":"A","workflowIds":["z"]}]}`
+	counted :: proc(t: ^testing.T, how: int) -> i64 {
+		arena: virtual.Arena
+		if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return -1}
+		defer virtual.arena_destroy(&arena)
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, virtual.arena_allocator(&arena))
+		defer mem.tracking_allocator_destroy(&track)
+		a := mem.tracking_allocator(&track)
+		switch how {
+		case 0:
+			_, err := json.parse(transmute([]u8)string(TEXT), .JSON, true, a)
+			testing.expect(t, err == nil)
+		case 1:
+			same, ok := still_offered(TEXT, "a", "1.0.0", "a", a)
+			testing.expect(t, ok && same)
+		case 2:
+			rows, _, ok := parse_listing(TEXT, .Offered, a, a)
+			testing.expect(t, ok && len(rows) == 2)
+		}
+		return track.total_allocation_count
+	}
+	parsed, rechecked, listed_rows := counted(t, 0), counted(t, 1), counted(t, 2)
+	testing.expect(t, parsed > 0)
+	testing.expect_value(t, rechecked, parsed)
+	testing.expect(t, listed_rows > parsed)
+}
+
+// One refused command whose allocation number `refuse` fails: stdout, stderr,
+// then the reason. -1 refuses none. Nothing of it is left in track.
+@(private = "file")
+refused_listing :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, refuse: int) {
+	// lifetime: once is a local of this call; a borrows it until the streams and
+	// the reason are released below.
+	once := Once{mem.tracking_allocator(track), refuse, 0}
+	a := mem.Allocator{once_proc, &once}
+	text, problem: string
+	{
+		refused := pkgcli.Outcome{code = 1}
+		defer pkgcli.outcome_destroy(&refused, a)
+		serr, eerr: mem.Allocator_Error
+		refused.out, serr = strings.clone("partial", a)
+		testing.expect_value(t, serr != nil, refuse == 0)
+		if serr != nil {return}
+		refused.err, eerr = strings.clone("package: boom\n", a)
+		testing.expect_value(t, eerr != nil, refuse == 1)
+		if eerr != nil {return}
+		text, problem = listing_of(&refused, .Installed, a)
+	}
+	// Both streams are gone, so a live reason is the only allocation that can be.
+	testing.expect_value(t, once.seen, 3)
+	testing.expect_value(t, text, "")
+	testing.expect_value(t, problem, "The package command failed." if refuse == 2 else "boom")
+	owned := raw_data(problem) in track.allocation_map
+	testing.expect_value(t, owned, refuse != 2)
+	testing.expect_value(t, len(track.allocation_map), 1 if owned else 0)
+	// The static reason is not of a and must not be freed.
+	if owned {delete(problem, a)}
+}
+
+// A successful listing changes owner without a copy, stays readable until its
+// scratch is reset, and the rows kept from it stay after that.
+@(test)
+listing_output_moves_once :: proc(t: ^testing.T) {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	a := mem.tracking_allocator(&track)
+	kept, scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&kept) == nil) {return}
+	defer virtual.arena_destroy(&kept)
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+
+	result: pkgcli.Outcome
+	defer pkgcli.outcome_destroy(&result, a)
+	oerr: mem.Allocator_Error
+	result.out, oerr = strings.clone(OFFER_APP, a)
+	if !testing.expect(t, oerr == nil) {return}
+	out := result.out
+	before := track.total_allocation_count
+	text, problem := listing_of(&result, .Offered, a)
+	testing.expect_value(t, problem, "")
+	testing.expect(t, raw_data(text) == raw_data(out))
+	testing.expect_value(t, track.total_allocation_count, before)
+	testing.expect_value(t, result.out, "")
+	pkgcli.outcome_destroy(&result, a)
+	testing.expect_value(t, text, OFFER_APP)
+
+	rows, _, parsed := parse_listing(text, .Offered, virtual.arena_allocator(&kept), virtual.arena_allocator(&scratch))
+	delete(text, a)
+	virtual.arena_free_all(&scratch)
+	if !testing.expect(t, parsed && len(rows) == 1) {return}
+	testing.expect_value(t, rows[0].name, "app")
+	testing.expect_value(t, rows[0].directory, "app")
+	testing.expect_value(t, len(track.allocation_map), 0)
+
+	// A refusal keeps only its reason, and every refused allocation unwinds.
+	for refuse in -1 ..< 3 {
+		refused_listing(t, &track, refuse)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+
+	// No registry is an empty offer and no problem.
+	{
+		absent := pkgcli.Outcome{code = 1}
+		defer pkgcli.outcome_destroy(&absent, a)
+		nerr: mem.Allocator_Error
+		absent.err, nerr = strings.clone("package: no local registry roots found\n", a)
+		if !testing.expect(t, nerr == nil) {return}
+		text, problem = listing_of(&absent, .Offered, a)
+		testing.expect_value(t, text, EMPTY)
+		testing.expect_value(t, problem, "")
+	}
+	testing.expect_value(t, len(track.allocation_map), 0)
 }
 
 @(test)

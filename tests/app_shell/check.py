@@ -20,7 +20,8 @@ import time
 
 sys.path.append(str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
-from harness import PROCESS_LIMIT, ROOT, close_to, equal, require, run_parts  # noqa: E402
+from harness import PROCESS_LIMIT, ROOT, close_to, require, run_parts  # noqa: E402
+from harness import exact as equal  # noqa: E402
 from held import held_run, launches  # noqa: E402
 
 # The exit of a replay whose production code differs from a trace.
@@ -245,8 +246,7 @@ class Box:
         return r
 
     def driver(self, driver, mode):
-        out = self.run(driver, mode, str(self.base)).stdout
-        return [json.loads(line) for line in out.decode().splitlines()]
+        return harness.read_objects(self.run(driver, mode, str(self.base)).stdout)
 
 
 def pixels(driver, directory):
@@ -298,6 +298,13 @@ def row(number, name, state):
     return {"sessionId": str(number), "workflowId": name, "status": state}
 
 
+def require_cancelled_run(returncode, newest, number):
+    """The noko that held run `number` ended as a cancelled run does
+    (odin/runhost/report.odin) and the newest row says so."""
+    equal(returncode, 130, "the exit of the held noko")
+    equal(newest, row(number, "ask", "cancelled"), "the held run after the cancel")
+
+
 def runs(driver, noko, directory):
     box = Box(directory, "runs")
     for document in (AGENT, DAILY):
@@ -339,13 +346,39 @@ def runs(driver, noko, directory):
             # The screen cancels the held run, which ends the noko that holds it.
             got = box.driver(driver, "runs")
 
+    require_cancelled_run(held.returncode, listing(box, noko)[0], 2)
     equal(len(got), 5, f"driver lines {got}")
     ended = {"run": 1, "workflow": "daily", "state": "completed"}
     equal(got[:2], [ended, {"run": 2, "workflow": "ask", "state": "running"}], "shown")
-    require(got[2] in ({"code": 0}, {"code": 1}), f"cancel code: {got[2]}")  # Requested or Settled
+    require(any(harness.same(got[2], {"code": code}) for code in (0, 1)), f"cancel code: {got[2]}")  # Requested or Settled
     equal(got[3:], [ended, {"run": 2, "workflow": "ask", "state": "cancelled"}], "after the cancel")
     equal(listing(box, noko), [row(2, "ask", "cancelled"), row(1, "daily", "completed")], "noko session list")
     equal(content(finished), before, "the files of the finished run")
+
+
+# What the driver's records mode prints: quoted text in a synthetic row, then
+# follow on a session with fake effects with one line not written whole. Only the
+# lines before it are there, and no request that follows it is made.
+def steps_expected():
+    def row_line(number, workflow, state):
+        return {"run": number, "workflow": workflow, "state": state}
+
+    first = row_line(1, 'the "daily"\u2028plan', "completed")
+    held, cancelled = row_line(2, "ask", "running"), row_line(2, "ask", "cancelled")
+    code, cancel = {"code": 0}, ("cancel", 2)
+
+    def ended(name, exit_code, *asked):
+        return harness.trace(name, exit_code, asked, 10_000, False)
+
+    return [ended("first row cut", 1),
+            first, ended("second row unended", 1),
+            first, held, ended("code unended", 1, cancel),
+            first, held, code, first, ended("last row cut", 1, cancel),
+            first, held, code, first, cancelled, ended("short writes", 0, cancel)]
+
+
+def records(driver, directory):
+    equal(Box(directory, "records").driver(driver, "records"), steps_expected(), "steps under refused output")
 
 
 def entry(app, directory):
@@ -367,6 +400,7 @@ def run(driver, app, noko, directory):
         "status": lambda: status(driver, directory),
         "runs": lambda: runs(driver, noko, directory),
         "entry": lambda: entry(app, directory),
+        "records": lambda: records(driver, directory),
         "session": lambda: harness.require_sessions(
             harness.require_contained(driver, "runs", directory), [(10_000, False)]),
     }

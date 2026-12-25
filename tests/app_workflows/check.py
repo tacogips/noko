@@ -14,7 +14,6 @@ import os
 from pathlib import Path
 import subprocess
 import sys
-import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_LIMIT = 1800
@@ -22,7 +21,8 @@ FLOWS = ROOT / "odin/appscreens/flows"
 
 sys.path.append(str(ROOT / "tests/app_shell"))
 import harness  # noqa: E402
-from harness import close_to, equal, require, require_contained, require_sessions, run_parts, snapshot  # noqa: E402
+from harness import close_to, require, require_contained, require_sessions, run_parts, snapshot  # noqa: E402
+from harness import exact as equal  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("package_store_cli", ROOT / "tests/package_store/cli.py")
 store_cli = importlib.util.module_from_spec(SPEC)
@@ -81,8 +81,7 @@ class Box:
         return r
 
     def driver(self, home, driver, mode):
-        out = self.run(home, driver, mode, str(self.base)).stdout
-        return [json.loads(line) for line in out.decode().splitlines()]
+        return harness.read_objects(self.run(home, driver, mode, str(self.base)).stdout)
 
 
 def registries(home, registry, root=".noko"):
@@ -178,6 +177,21 @@ def browse_and_install(box, driver, noko):
     equal(locks[0], locks[1], "the lock entries of the CLI and the app")
 
 
+# The whole transcripts of the installs: the listing, the answer and the listing
+# after it, which a refused install leaves as it was.
+def transcript(before, code, text, after):
+    return [listing([], before), {"code": code, "text": text}, listing([], after)]
+
+
+WITHOUT_LIB = ["app Offered", "other Installed"]
+MISSING = transcript(WITHOUT_LIB, "Failed", "missing dependency: lib", WITHOUT_LIB)
+OFFERED = ["app Offered", "lib Offered", "other Installed"]
+DIFFERS = transcript(OFFERED, "Failed", "package version differs from the one offered", OFFERED)
+# The dependency keeps a version of its own, which the index does not list.
+MATCHING = transcript(OFFERED, "Done", "Installed app 1.0.0 and 1 package it needs.",
+                      ["app Installed", "lib Other_Version", "other Installed"])
+
+
 def missing_dependency(box, driver, noko):
     registry = box.base / "registry"
     make_registry(registry, ["app", "other"])
@@ -186,9 +200,7 @@ def missing_dependency(box, driver, noko):
     box.run(home, noko, "package", "install", "other", "--scope", "user")
     lock = (home / ".noko/noko-lock.json").read_bytes()
     stored = tree(home / ".noko/packages")
-    got = box.driver(home, driver, "real")
-    equal(got[0]["packages"], ["app Offered", "other Installed"], "before the refused install")
-    equal(got[1], {"code": "Failed", "text": "missing dependency: lib"}, "the refused install")
+    equal(box.driver(home, driver, "real"), MISSING, "the refused install")
     equal((home / ".noko/noko-lock.json").read_bytes(), lock, "the lockfile")
     after = tree(home / ".noko/packages")
     equal({k: v[3] for k, v in after.items()}, {k: v[3] for k, v in stored.items()}, "the store")
@@ -203,16 +215,13 @@ def other_version(box, driver, noko):
     box.run(home, noko, "package", "install", "other", "--scope", "user")
     lock = (home / ".noko/noko-lock.json").read_bytes()
     stored = {k: v[3] for k, v in tree(home / ".noko/packages").items()}
-    got = box.driver(home, driver, "real")
-    require("app Offered" in got[0]["packages"], f"before the refused install: {got[0]}")
-    equal(got[1], {"code": "Failed", "text": "package version differs from the one offered"}, "the refused install")
+    equal(box.driver(home, driver, "real"), DIFFERS, "the refused install")
     equal((home / ".noko/noko-lock.json").read_bytes(), lock, "the lockfile")
     equal({k: v[3] for k, v in tree(home / ".noko/packages").items()}, stored, "the store")
 
     # The offer matches again. The dependency keeps a version of its own.
     make_registry(registry, ["app", "lib", "other"], versions={"lib": "3.0.0"})
-    got = box.driver(home, driver, "real")
-    equal(got[1], {"code": "Done", "text": "Installed app 1.0.0 and 1 package it needs."}, "the matching offer")
+    equal(box.driver(home, driver, "real"), MATCHING, "the matching offer")
     out = box.run(home, noko, "package", "list", "--scope", "user").stdout
     equal(out, b"app\t1.0.0\nlib\t3.0.0\nother\t1.0.0\n", "noko package list")
 
@@ -254,7 +263,11 @@ def steps_expected():
 
     return [ended("listing array", 1), ended("second package text", 1), ended("listing line", 1),
             listed, ended("graph layers", 1, show), listed, ended("graph line", 1, show),
-            listed, graph, ended("nothing refused", 0, show, install)]
+            listed, graph, ended("nothing refused", 0, show, install),
+            # A line that is not written whole stops the steps before the request.
+            ended("listing cut", 1), ended("listing unended", 1), ended("listing stalled", 1),
+            listed, ended("graph cut", 1, show), listed, ended("graph unended", 1, show),
+            listed, graph, ended("short writes", 0, show, install)]
 
 
 def records(box, driver):
@@ -282,29 +295,31 @@ def damaged_neighbour(box, driver, noko):
     require_unsynced(box.run(home, noko, "package", "run", "app", "--scope", "user", code=None))
 
 
+LOCKED = "The workflow catalog is in use by another noko command."
+
+
+def follow_busy(child, unlock, limit=PROCESS_LIMIT):
+    """The busy driver says exactly the locked listing, asks to unlock and, once
+    unlock has released the lock, says the recovered one; then it exits 0."""
+    with harness.owned_child(child, "the busy driver"):
+        said = harness.ChildOutput(child, limit)
+        equal(said.record(), listing([], [], (LOCKED, "", "")), "while locked")
+        equal(said.record(), {"unlock": True}, "the driver asks to unlock")
+        said.require_quiet()  # the recovered listing must not precede the release
+        unlock()
+        equal(said.record(), listing(["daily"], []), "after the lock is gone")
+        said.finish()
+        equal(child.wait(harness.REAP_LIMIT), 0, "the driver: " + said.said())
+
+
 def busy(box, driver, noko):
     home = box.home("home")
     register(box, home, noko, DAILY)
     with open(home / ".noko/nokoapp/catalog/store/catalog.lock", "rb+") as guard:
         fcntl.flock(guard, fcntl.LOCK_EX)
-        process = subprocess.Popen([str(driver), "busy", str(box.base)], env=box.env(home), cwd=box.base,
-                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        watchdog = threading.Timer(PROCESS_LIMIT, process.kill)
-        watchdog.start()
-        try:
-            first = json.loads(process.stdout.readline())
-            equal((first["workflows"], first["problems"][0]),
-                  ([], "The workflow catalog is in use by another noko command."), "while locked")
-            equal(json.loads(process.stdout.readline()), {"unlock": True}, "the driver asks to unlock")
-            fcntl.flock(guard, fcntl.LOCK_UN)
-            then = json.loads(process.stdout.readline())
-            equal((then["workflows"], then["problems"][0]), (["daily"], ""), "after the lock is gone")
-            equal(process.wait(PROCESS_LIMIT), 0, "the driver: " + process.stderr.read().decode())
-        finally:
-            watchdog.cancel()
-            if process.poll() is None:
-                process.kill()
-                process.wait()
+        child = subprocess.Popen([str(driver), "busy", str(box.base)], env=box.env(home), cwd=box.base,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        follow_busy(child, lambda: fcntl.flock(guard, fcntl.LOCK_UN))
 
 
 def pixels(box, driver):

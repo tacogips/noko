@@ -141,6 +141,49 @@ def empty(driver, directory):
     equal(list(box.home.iterdir()), [], "HOME after looking")
 
 
+# What the driver's records mode prints: follow on a session with fake effects
+# over synthetic snapshots, one for each take. A snapshot that is not the awaited
+# one is passed over, another agent or topic gets no request, and a line that is
+# not written whole stops before the request that follows it.
+def steps_expected():
+    def topic(working):
+        return {"topic": "topic:side", "open": 1, "working": working}
+
+    def agent(state):
+        return {"agent": "claude-code", "state": state}
+
+    todo, task = {"header": "To do", "n": 1}, {"task": 'Write "the" guide'}
+    working = [topic(1), {"header": "Agents working", "n": 1}, agent("Running"), todo, task]
+    ended = [topic(0), todo, task, {"header": "Finished agent tasks", "n": 1}, agent("Cancelled")]
+    requested, done, paused = {"code": 1}, {"code": 0}, {"paused": True}
+    cancel, pause = ("cancel", 9), ("pause", 5)
+
+    def end(name, exit_code, *asked):
+        return harness.trace(name, exit_code, asked, 10_000, True)
+
+    return [*working, requested, *ended, done, paused, end("emptied between takes", 0, cancel, pause),
+            *working, requested, *ended, end("another agent ended", 1, cancel),
+            # A take with no snapshot expires the one before: nothing of it is printed.
+            *working, requested, end("another agent ended, then none", 1, cancel),
+            # What the last take returned is printed when the awaited one never comes.
+            *working, end("working on another topic", 1),
+            end("on another topic, then none", 1),
+            *working, end("working index past the end", 1),
+            *working, end("already cancelling", 1),
+            end("nothing", 1),
+            end("first line cut", 1),
+            *working[:4], end("line before cancel unended", 1),
+            *working, end("code unended", 1, cancel),
+            *working, requested, *ended[:4], end("line before pause cut", 1, cancel),
+            *working, requested, *ended, done, end("last record unended", 1, cancel, pause),
+            *working, requested, *ended, done, paused, end("short writes", 0, cancel, pause)]
+
+
+def records(driver, directory):
+    equal(Box(directory, "records").driver(driver, "records"), steps_expected(),
+          "steps under replaced snapshots and refused output")
+
+
 def entry(app, directory):
     box = Box(directory, "entry")
     r = box.run(app, "--help")
@@ -157,6 +200,7 @@ def run(driver, app, noko, directory):
         "topics": lambda: topics(driver, noko, directory),
         "empty": lambda: empty(driver, directory),
         "entry": lambda: entry(app, directory),
+        "records": lambda: records(driver, directory),
         "session": lambda: harness.require_sessions(
             harness.require_contained(driver, "empty", directory), [(10_000, True)]),
     }

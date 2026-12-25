@@ -5,7 +5,9 @@ process is a fake and every output is written by hand.
 usage: checks_test.py
 """
 import importlib.util
+import io
 import json
+import os
 from pathlib import Path
 import signal
 import subprocess
@@ -13,6 +15,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 for folder in ("tests/app_shell", "tests/app_topics"):
@@ -451,6 +454,315 @@ class Held(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "the driver failed.*killed") as caught:
             run(Child("on kill"), launch(7))
         self.assertIsInstance(caught.exception.__cause__, KeyError)
+
+
+class Records(unittest.TestCase):
+    def test_complete_records(self):
+        separator = "a\u2028b"
+        data = json.dumps({"a": separator}, ensure_ascii=False).encode() + b"\n" + b'{"run":1}\n'
+        self.assertEqual(harness.read_objects(data), [{"a": separator}, {"run": 1}])
+        self.assertEqual(harness.read_objects(b""), [])
+
+    def test_every_other_output_is_refused(self):
+        for what, data in (
+                ("no LF", b'{"a":1}'),
+                ("a cut last record", b'{"a":1}\n{"a"'),
+                ("a key twice", b'{"a":1,"a":1}\n'),
+                ("a nested key twice", b'{"a":[{"b":1,"b":2}]}\n'),
+                ("a blank line", b'{"a":1}\n\n'),
+                ("a scalar", b"1\n"),
+                ("an array", b"[1]\n"),
+                ("no number of JSON", b'{"a":NaN}\n'),
+                ("no UTF-8", b'{"a":"\xff"}\n')):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                harness.read_objects(data)
+
+    def test_types_count(self):
+        harness.exact({"run": 1, "code": 0}, {"run": 1, "code": 0}, "same")
+        for what, got in (("true for run 1", {"run": True, "code": 0}), ("false for code 0", {"run": 1, "code": False}),
+                          ("a float", {"run": 1.0, "code": 0})):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                harness.exact(got, {"run": 1, "code": 0}, what)
+        lines = [{"run": run, **({} if attempt is None else {"attempt": attempt})} for run, attempt in runs.ASKED]
+        lines[0]["run"] = True
+        with self.assertRaises(AssertionError):
+            runs.require_asked(lines)
+
+    def test_the_drivers_are_read_so(self):
+        box = SimpleNamespace(base=Path("/none"), run=lambda *args: done(0, b'{"a":1}'))
+        with self.assertRaisesRegex(AssertionError, "LF"):
+            gate.drive(box, "driver", "mode")
+        with self.assertRaisesRegex(AssertionError, "LF"):
+            shell.Box.driver(box, "driver", "mode")
+        with self.assertRaisesRegex(AssertionError, "LF"):
+            workflows.Box.driver(box, None, "driver", "mode")
+
+
+class CancelledRun(unittest.TestCase):
+    def test_only_the_cancelled_end(self):
+        row = shell.row(2, "ask", "cancelled")
+        shell.require_cancelled_run(130, row, 2)
+        for what, code, newest in (
+                ("a signal", -2, row), ("success", 0, row), ("a failure", 1, row),
+                ("another run", 130, shell.row(1, "ask", "cancelled")),
+                ("still running", 130, shell.row(2, "ask", "running"))):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                shell.require_cancelled_run(code, newest, 2)
+
+
+class Transcripts(unittest.TestCase):
+    def test_every_row_counts(self):
+        for want in (workflows.MISSING, workflows.DIFFERS, workflows.MATCHING):
+            for at in (0, 2):
+                rows = want[at]["packages"]
+                for what, packages in (("omitted", rows[:-1]), ("extra", rows + ["more Offered"]),
+                                       ("stale", ["app Installed" if rows[0] == "app Offered" else "app Offered",
+                                                  *rows[1:]])):
+                    got = json.loads(json.dumps(want))
+                    got[at]["packages"] = packages
+                    with self.subTest(what, at=at), self.assertRaises(AssertionError):
+                        workflows.equal(got, want, what)
+
+
+class Piped:
+    """A fake child with real pipes, so that they can be read and closed.
+    Nothing is started. refuses: its kill cannot be sent. stuck: no wait ever
+    collects it."""
+
+    def __init__(self, case, out=b"", err=b"", speaks=False, refuses=False, stuck=False, status=0):
+        self.refuses, self.stuck, self.status = refuses, stuck, status
+        self.returncode, self.kills, self.waits = None, 0, 0
+        self.stdin = io.BytesIO()
+        self.stdout, self.out = self.pipe(case)
+        self.stderr, self.err = self.pipe(case)
+        os.write(self.out.fileno(), out)
+        os.write(self.err.fileno(), err)
+        if not speaks:
+            self.close_writers()
+
+    def pipe(self, case):
+        read, write = os.pipe()
+        ends = os.fdopen(read, "rb", 0), os.fdopen(write, "wb", 0)
+        for end in ends:
+            case.addCleanup(end.close)
+        return ends
+
+    def close_writers(self):
+        self.out.close()
+        self.err.close()
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.kills += 1
+        if self.refuses:
+            raise PermissionError("kill refused")
+        self.status = -9
+
+    def wait(self, timeout):
+        self.waits += 1
+        if self.stuck:
+            raise subprocess.TimeoutExpired("child", timeout)
+        self.returncode = self.status
+        return self.returncode
+
+    def communicate(self, timeout):
+        self.wait(timeout)
+        return b"", b""
+
+
+def record(value):
+    return json.dumps(value).encode() + b"\n"
+
+
+LOCKED_ROW = record(workflows.listing([], [], (workflows.LOCKED, "", "")))
+UNLOCK = record({"unlock": True})
+DAILY_ROW = record(workflows.listing(["daily"], []))
+
+
+class BusyDriver(unittest.TestCase):
+    def follow(self, child, after=DAILY_ROW, limit=30):
+        released = []
+
+        def unlock():
+            released.append(True)
+            os.write(child.out.fileno(), after)
+            child.close_writers()
+
+        try:
+            workflows.follow_busy(child, unlock, limit)
+        except AssertionError as error:
+            return error, released
+        finally:
+            self.assertTrue(child.stdout.closed and child.stderr.closed)
+        return None, released
+
+    def test_three_records_around_the_release(self):
+        child = Piped(self, LOCKED_ROW + UNLOCK, speaks=True)
+        self.assertEqual(self.follow(child), (None, [True]))
+        self.assertEqual((child.waits, child.kills), (1, 0))
+
+    def test_every_other_output(self):
+        for what, out, after in (
+                ("a row too many", LOCKED_ROW + UNLOCK, DAILY_ROW + DAILY_ROW),
+                ("the request first", UNLOCK + LOCKED_ROW, DAILY_ROW),
+                ("no recovered row", LOCKED_ROW + UNLOCK, b""),
+                ("a cut recovered row", LOCKED_ROW + UNLOCK, DAILY_ROW[:-1])):
+            with self.subTest(what):
+                error, _ = self.follow(Piped(self, out, speaks=True), after)
+                self.assertIsNotNone(error)
+        error, _ = self.follow(Piped(self, LOCKED_ROW + UNLOCK, speaks=True, status=1))
+        self.assertIn("got 1, want 0", str(error))
+
+    def refused_before_the_release(self, child):
+        error, released = self.follow(child, after=b"")
+        self.assertIn("before its time", str(error))
+        self.assertEqual(released, [])
+        self.assertEqual((child.kills, child.waits), (1, 1))
+
+    def test_output_already_read_before_the_release(self):
+        # One read takes all that is queued, so the third row is in the buffer
+        # and the pipe is empty with its writer open.
+        for what, early in (("the whole row", DAILY_ROW), ("its first byte", DAILY_ROW[:1])):
+            with self.subTest(what):
+                child = Piped(self, LOCKED_ROW + UNLOCK + early, speaks=True)
+                error, released = self.follow(child, after=DAILY_ROW[len(early):])
+                self.assertIn("before its time", str(error))
+                self.assertEqual(released, [])
+                self.assertEqual((child.kills, child.waits), (1, 1))
+
+    def test_output_still_in_the_pipe_before_the_release(self):
+        child = Piped(self, LOCKED_ROW + UNLOCK + DAILY_ROW, speaks=True)
+        stdout, sizes = child.stdout.fileno(), [len(LOCKED_ROW + UNLOCK)]
+
+        def read(fd, size):
+            # The first read of stdout stops after the second record.
+            return os.read(fd, sizes.pop() if fd == stdout and sizes else size)
+
+        with mock.patch.object(harness, "os", SimpleNamespace(read=read)):
+            self.refused_before_the_release(child)
+        self.assertEqual(sizes, [])
+
+    def test_an_end_of_stream_before_the_release(self):
+        self.refused_before_the_release(Piped(self, LOCKED_ROW + UNLOCK))
+
+    def test_a_cut_first_line_and_a_refused_kill(self):
+        child = Piped(self, LOCKED_ROW[:-9], b"said why", refuses=True)
+        error, released = self.follow(child)
+        self.assertEqual(released, [])
+        self.assertIn("ended in a record", str(error))
+        self.assertIn("said why", str(error))
+        self.assertIn("could not be killed: kill refused", str(error))
+        self.assertIsInstance(error.__cause__, AssertionError)
+        self.assertEqual((child.kills, child.waits), (1, 1))
+
+    def test_a_stalled_stream(self):
+        child = Piped(self, speaks=True)
+        error, _ = self.follow(child, limit=0.05)
+        self.assertIn("did not speak in time", str(error))
+        self.assertNotIn("cleanup", str(error))
+        self.assertEqual((child.kills, child.waits), (1, 1))
+
+    def test_a_refused_kill_and_a_final_timeout(self):
+        child = Piped(self, speaks=True, refuses=True, stuck=True)
+        error, _ = self.follow(child, limit=0.05)
+        for part in ("did not speak in time", "could not be killed", "not reaped"):
+            self.assertIn(part, str(error))
+        self.assertIn("did not speak in time", str(error.__cause__))
+
+
+class Readiness(unittest.TestCase):
+    VALID = ((b"/graphql", b"http://127.0.0.1:8080/graphql\n", 8080), (b"", b"http://127.0.0.1:65535\n", 65535))
+
+    def port(self, path, parts, wait=lambda r, w, x, t: (r, [], [])):
+        left = list(parts)
+        process = SimpleNamespace(stdout=SimpleNamespace(fileno=lambda: 7))
+        return gate.ready_port(process, path, wait=wait, read=lambda fd, size: left.pop(0) if left else b"")
+
+    def test_split_at_every_byte(self):
+        for path, line, port in self.VALID:
+            for at in range(1, len(line)):
+                with self.subTest(line=line, at=at):
+                    self.assertEqual(self.port(path, [line[:at], line[at:]]), port)
+            self.assertEqual(self.port(path, [line[i:i + 1] for i in range(len(line))]), port)
+
+    def refused(self):
+        good = b"http://127.0.0.1:8080/graphql\n"
+        yield "early EOF", [good[:-1]]
+        yield "surplus", [good + b"x"]
+        yield "a second line", [good + good]
+        yield "another path", [good.replace(b"graphql", b"other")]
+        yield "another host", [good.replace(b"127.0.0.1", b"127.0.0.2")]
+        yield "too long", [b"h" * 300]
+        for port in (b"+80", b"-1", b"0", b"080", b"65536", b"999999", b""):
+            yield f"port {port!r}", [good.replace(b"8080", port)]
+
+    def test_refused_before_any_connection(self):
+        base = Path(tempfile.mkdtemp())
+        box = SimpleNamespace(env=dict, base=base)
+        cases = [(what, parts, lambda r, w, x, t: (r, [], [])) for what, parts in self.refused()]
+        cases.append(("a timeout", [], lambda r, w, x, t: ([], [], [])))
+        for what, parts, wait in cases:
+            child, connected = Piped(self), []
+            with self.subTest(what), self.assertRaises(AssertionError):
+                gate.set_environment(box, "noko", base, popen=lambda *a, **k: child,
+                                     connect=lambda *a, **k: connected.append(a),
+                                     ready=lambda process, path: self.port(path, parts, wait))
+            self.assertEqual(connected, [])
+            self.assertEqual((child.kills, child.waits), (1, 1))
+
+
+class Connection:
+    """fails: where the request breaks, at the answer or at its decoding."""
+
+    def __init__(self, fails):
+        self.fails, self.closed = fails, 0
+
+    def request(self, *args):
+        pass
+
+    def getresponse(self):
+        if self.fails == "answer":
+            raise ConnectionResetError("answer lost")
+        return SimpleNamespace(status=200, read=lambda: b"not JSON")
+
+    def close(self):
+        self.closed += 1
+
+
+class Servers(unittest.TestCase):
+    def test_a_broken_request_closes_and_collects(self):
+        base = Path(tempfile.mkdtemp())
+        box = SimpleNamespace(env=dict, base=base, home=base)
+        calls = {
+            "update": lambda **hooks: gate.set_environment(box, "noko", base, **hooks),
+            "serve": lambda **hooks: gate.serving(box, "noko", "driver", False, **hooks),
+        }
+        for what, call in calls.items():
+            for fails, error, refuses, stuck in (("answer", ConnectionResetError, False, False),
+                                                 ("answer", ConnectionResetError, True, False),
+                                                 ("answer", ConnectionResetError, True, True),
+                                                 ("decoding", ValueError, True, True)):
+                with self.subTest(what, fails=fails, refuses=refuses, stuck=stuck):
+                    child, connection = Piped(self, refuses=refuses, stuck=stuck), Connection(fails)
+                    with self.assertRaises(AssertionError if refuses or stuck else error) as caught:
+                        call(popen=lambda *a, **k: child, connect=lambda *a, **k: connection,
+                             ready=lambda process, path: 1)
+                    self.assertEqual(connection.closed, 1)
+                    self.assertEqual((child.kills, child.waits), (1, 1))
+                    self.assertTrue(child.stdout.closed and child.stderr.closed)
+                    if refuses or stuck:
+                        self.assertIsInstance(caught.exception.__cause__, error)
+                        self.assertIn(type(caught.exception.__cause__).__name__, str(caught.exception))
+                        self.assertIn("could not be killed", str(caught.exception))
+                    self.assertEqual("not reaped" in str(caught.exception), stuck)
+
+    def test_a_collected_server_is_not_signalled(self):
+        child = Piped(self)
+        child.returncode = 0
+        self.assertEqual(harness.end_child(child, "server"), [])
+        self.assertEqual((child.kills, child.waits), (0, 0))
 
 
 if __name__ == "__main__":

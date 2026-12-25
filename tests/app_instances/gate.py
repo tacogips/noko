@@ -8,15 +8,18 @@ Expected values are written by hand from the design. Every HOME is new and lies
 below <dir>. No window is shown, noko-app is only asked for its help, the plan
 makes no agent call and every server listens on loopback.
 """
+import contextlib
 import http.client
 import json
 import os
 from pathlib import Path
+import re
 import select
 import signal
 import socket
 import subprocess
 import sys
+import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
 import check  # noqa: E402
@@ -30,6 +33,8 @@ check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
 MARKER = "synthetic-private-value-7c1e"
 UPDATE = "mutation($i: JSON!) { updateWorkflowInstance(input: $i) }"
 READY_LIMIT = 60
+# The longest readiness record.
+READY_BYTES = 256
 
 
 def reposts_answered_key(states):
@@ -64,7 +69,7 @@ def model(replay, directory):
 def drive(box, driver, mode):
     """The driver's lines and everything it wrote."""
     done = box.run(driver, mode, str(box.base))
-    return [json.loads(line) for line in done.stdout.decode().splitlines()], done.stdout + done.stderr
+    return harness.read_objects(done.stdout), done.stdout + done.stderr
 
 
 def write_private(path, data):
@@ -102,43 +107,47 @@ def instances_box(directory, name, noko):
     return box, store, definition
 
 
-def set_environment(box, noko, store):
+def set_environment(box, noko, store, popen=subprocess.Popen, connect=http.client.HTTPConnection, ready=None):
     """One update through the loopback server of the instance commands."""
+    ready = ready or ready_port
     secret = os.urandom(32).hex()
-    server = subprocess.Popen(
+    server = popen(
         [str(noko), "instance", "serve", *store_args(store, "user"), "--once", "--allow", "write", "--historical"],
         env=box.env(), cwd=box.base, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
+    with harness.owned_child(server, "the instance server"):
         server.stdin.write(secret.encode() + b"\n")
         server.stdin.close()
         server.stdin = None
-        port = ready_port(server, b"/graphql")
+        port = ready(server, b"/graphql")
         body = {"query": UPDATE, "variables": {"i": {
             "identity": "nightly", "ifRevision": "1",
             "configuration": {"environmentVariables": {"GATE_NAME": MARKER}}}}}
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=READY_LIMIT)
-        connection.request("POST", "/graphql", json.dumps(body),
-                           {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
-        response = connection.getresponse()
-        reply = json.loads(response.read())
-        connection.close()
+        with contextlib.closing(connect("127.0.0.1", port, timeout=READY_LIMIT)) as connection:
+            connection.request("POST", "/graphql", json.dumps(body),
+                               {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
+            response = connection.getresponse()
+            reply = json.loads(response.read())
         require(response.status == 200 and not reply.get("errors"), f"update: {response.status} {reply}")
         server.communicate(timeout=READY_LIMIT)
         equal(server.returncode, 0, "the instance server")
-    finally:
-        if server.poll() is None:
-            server.kill()
-            server.wait(timeout=10)
 
 
-def ready_port(process, path):
-    """The port of the one readiness line http://127.0.0.1:PORT<path>."""
-    ready, _, _ = select.select([process.stdout], [], [], READY_LIMIT)
-    require(ready, "no readiness line")
-    line = os.read(process.stdout.fileno(), 256)
-    prefix, suffix = b"http://127.0.0.1:", path + b"\n"
-    require(line.startswith(prefix) and line.endswith(suffix), f"readiness line {line!r}")
-    return int(line[len(prefix):len(line) - len(suffix)])
+def ready_port(process, path, limit=READY_LIMIT, wait=select.select, read=os.read, clock=time.monotonic):
+    """The port of the one readiness record http://127.0.0.1:PORT<path>, read
+    through its LF against one deadline and at most READY_BYTES long."""
+    deadline = clock() + limit
+    fd = process.stdout.fileno()
+    line = b""
+    while b"\n" not in line:
+        left = deadline - clock()
+        require(left > 0 and wait([fd], [], [], left)[0], f"no readiness line: {line!r}")
+        part = read(fd, READY_BYTES + 1 - len(line))
+        require(part, f"the server ended in its readiness line: {line!r}")
+        line += part
+        require(len(line) <= READY_BYTES, f"the readiness line is too long: {line!r}")
+    found = re.fullmatch(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})" + re.escape(path) + rb"\n", line)
+    require(found is not None and int(found[1]) <= 65535, f"readiness line {line!r}")
+    return int(found[1])
 
 
 def row(scope, identity, name, revision):
@@ -221,20 +230,20 @@ def answer(action, code):
     return {"action": action, "code": code}
 
 
-def serving(box, noko, driver, write):
+def serving(box, noko, driver, write, popen=subprocess.Popen, connect=http.client.HTTPConnection, ready=None):
     """The workers mode against a `noko serve` of this box."""
     env = box.env()
     env["NOKO_WORKERS_PROFILE"] = "default"
     if write:
         env["NOKO_WORKERS_WRITE_PROFILE"] = "default"
-    server = subprocess.Popen([str(noko), "serve", "--port", "0"], env=env, cwd=box.base,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    try:
-        port = ready_port(server, b"")
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=READY_LIMIT)
-        connection.request("GET", "/api/v1/bootstrap")
-        token = json.loads(connection.getresponse().read())["csrfToken"]
-        connection.close()
+    ready = ready or ready_port
+    server = popen([str(noko), "serve", "--port", "0"], env=env, cwd=box.base,
+                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    with harness.owned_child(server, "noko serve"):
+        port = ready(server, b"")
+        with contextlib.closing(connect("127.0.0.1", port, timeout=READY_LIMIT)) as connection:
+            connection.request("GET", "/api/v1/bootstrap")
+            token = json.loads(connection.getresponse().read())["csrfToken"]
         probe = json.loads((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
         lines, raw = drive(box, driver, "workers")
         for secret in (token, probe):
@@ -242,10 +251,6 @@ def serving(box, noko, driver, write):
         server.send_signal(signal.SIGINT)
         server.communicate(timeout=READY_LIMIT)
         equal(server.returncode, 0, "noko serve")
-    finally:
-        if server.poll() is None:
-            server.kill()
-            server.wait(timeout=10)
     return lines
 
 
@@ -310,7 +315,13 @@ def steps_expected():
     return [ended("rows array", 1), ended("rows line", 1),
             rows, ended("runs array", 1, show), rows, ended("detail line", 1, show),
             rows, shown, ended("names array", 1, show, remove), rows, shown, ended("profiles line", 1, show, remove),
-            rows, shown, used, ended("nothing refused", 0, show, remove, use)]
+            rows, shown, used, ended("nothing refused", 0, show, remove, use),
+            # A line that is not written whole stops the steps before the request.
+            ended("rows cut", 1), ended("rows unended", 1),
+            rows, ended("detail cut", 1, show), rows, ended("detail unended", 1, show),
+            rows, shown, ended("profiles cut", 1, show, remove),
+            rows, shown, ended("profiles unended", 1, show, remove),
+            rows, shown, used, ended("short writes", 0, show, remove, use)]
 
 
 def records_part(directory, driver):

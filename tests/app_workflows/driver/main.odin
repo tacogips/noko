@@ -347,7 +347,7 @@ first_read :: proc(d: ^flows_screen.Data) -> bool {
 // wave.key is 0 when it is not. d is borrowed until the next model_take.
 show_wave :: proc(d: ^flows_screen.Data, memory: kit.Memory, act: kit.Act, ctx: rawptr) -> (wave: Wanted, ok: bool) {
 	line, built := listing_line(d, memory.build)
-	if !built || !kit.emit(line, memory.write) {return {}, false}
+	if !built || !kit.emit_step(line, memory) {return {}, false}
 	for w in d.workflows {
 		if w.id == "wave" {wave = {w.key, w.sequence}}
 	}
@@ -360,7 +360,7 @@ show_wave :: proc(d: ^flows_screen.Data, memory: kit.Memory, act: kit.Act, ctx: 
 install_app :: proc(d: ^flows_screen.Data, wave: Wanted, memory: kit.Memory, act: kit.Act, ctx: rawptr) -> (asked: bool, ok: bool) {
 	if wave.key != 0 {
 		line, built := graph_line(d, wave, memory.build)
-		if !built || !kit.emit(line, memory.write) {return false, false}
+		if !built || !kit.emit_step(line, memory) {return false, false}
 	}
 	app: u64
 	for p in d.packages {
@@ -410,12 +410,16 @@ real :: proc(home: string) -> int {
 	return session(home, follow)
 }
 
+Unlock_Line :: struct {
+	unlock: bool,
+}
+
 // The catalog is locked by check.py: the problem, then the rows after it goes.
 follow_busy :: proc(s: ^kit.Session, user: rawptr) -> int {
 	data, ok := wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.notes[.Workflows].problem != ""})
 	if !ok {return fail("no problem was reported")}
 	if !print_data(data) {return 1}
-	fmt.println(`{"unlock":true}`)
+	if !emit(Unlock_Line{true}) {return 1}
 	data, ok = wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.notes[.Workflows].problem == "" && len(d.workflows) > 0})
 	if !ok {return fail("the rows did not come back")}
 	return 0 if print_data(data) else 1
@@ -548,6 +552,33 @@ refusals_stop_the_steps :: proc() -> bool {
 			graph = kit.short_memory(&graph, c.graph_build, c.graph_write),
 			steps = &noted,
 		}
+		if !kit.traced(c.name, LIVE, follow_control, &control, &noted) {return false}
+	}
+	return output_faults_stop_the_steps(&data)
+}
+
+// A line that is not written whole, after a prefix or at its LF, stops the steps
+// before the request that depends on it. Short writes that go on do not.
+output_faults_stop_the_steps :: proc(data: ^flows_screen.Data) -> bool {
+	cut := kit.Faulty{prefix = 5, step = max(int)}
+	unended := kit.Faulty{prefix = kit.ALL, step = max(int)}
+	stalled := kit.Faulty{prefix = 5, step = max(int), stalls = true}
+	cases := [?]struct {
+		name:           string,
+		listing, graph: kit.Faulty,
+	}{
+		{"listing cut", cut, {whole = kit.ALL, step = max(int)}},
+		{"listing unended", unended, {whole = kit.ALL, step = max(int)}},
+		{"listing stalled", stalled, {whole = kit.ALL, step = max(int)}},
+		{"graph cut", {whole = kit.ALL, step = max(int)}, cut},
+		{"graph unended", {whole = kit.ALL, step = max(int)}, unended},
+		{"short writes", kit.short_writes(), kit.short_writes()},
+	}
+	for &c in cases {
+		noted: kit.Steps
+		control := Control{data = data, listing = kit.live_memory(), graph = kit.live_memory(), steps = &noted}
+		control.listing.out = kit.faulty(&c.listing)
+		control.graph.out = kit.faulty(&c.graph)
 		if !kit.traced(c.name, LIVE, follow_control, &control, &noted) {return false}
 	}
 	return true

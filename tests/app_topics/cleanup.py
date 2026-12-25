@@ -78,9 +78,18 @@ def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.slee
                 held.wait(REAP_LIMIT)
             except subprocess.TimeoutExpired:
                 forced = True
-                problems.append("the held noko did not end and was killed")
+                refused = None
                 # Our own child, not yet collected, so the number is still its own.
-                held.kill()
+                try:
+                    held.kill()
+                except OSError as error:
+                    refused = error
+                if refused is None:
+                    problems.append("the held noko did not end and was killed")
+                else:
+                    problems += ["the held noko did not end", f"the held noko could not be killed: {refused}"]
+                    # Its agent's end is what lets it end by itself.
+                    let_go()
                 held.wait(REAP_LIMIT)
     except (OSError, subprocess.TimeoutExpired) as error:
         forced = True

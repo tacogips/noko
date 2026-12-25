@@ -1,20 +1,26 @@
 """What the five app suites share: the job limit, the strict reader of a test
-run, the kept test binaries, the checked tree snapshot and the pixel rule.
-tests/app_shell/harness_test.py holds its controls.
+run, the kept test binaries, the checked tree snapshot, the pixel rule, the
+reader of driver records and the end of a child with pipes.
+tests/app_shell/harness_test.py and checks_test.py hold its controls.
 """
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
 import re
+import select
 import stat
 import subprocess
 import sys
+import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+from held import REAP_LIMIT, ending  # noqa: E402
 
+# The most that one child may say on stdout through ChildOutput.
+MOST_OUTPUT = 1 << 20
 PROCESS_LIMIT = 1800
 # The most jobs any app suite runs at once. MISE_JOBS may lower it.
 MOST_JOBS = 2
@@ -28,7 +34,7 @@ COUNTS = {
     "appscreens/runs": 23,
     "appscreens/topics": 31,
     "appscreens/flows/canvas": 10,
-    "appscreens/flows": 24,
+    "appscreens/flows": 26,
     "appscreens/fence": 6,
     "appscreens/instances": 24,
     "appscreens/settings": 20,
@@ -51,6 +57,144 @@ def require(ok, what):
 
 def equal(got, want, what):
     require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+def same(got, want):
+    """got == want with the type of every value: True is not 1 and 1.0 is not 1."""
+    if type(got) is not type(want):
+        return False
+    if type(got) is dict:
+        return got.keys() == want.keys() and all(same(got[key], want[key]) for key in got)
+    if type(got) in (list, tuple):
+        return len(got) == len(want) and all(map(same, got, want))
+    return got == want
+
+
+def exact(got, want, what):
+    """equal for what a driver said (same)."""
+    require(same(got, want), f"{what}: got {got!r}, want {want!r}")
+
+
+# Driver records (tests/app_shell/kit): one JSON object per line. The protocols of
+# the CLI and of a model are not read here.
+
+def _one_of_each(pairs):
+    out = {}
+    for key, value in pairs:
+        require(key not in out, f"a key twice: {key!r}")
+        out[key] = value
+    return out
+
+
+def _no_constant(name):
+    raise ValueError(f"not JSON: {name}")
+
+
+def read_object(line):
+    """One record: a JSON object in UTF-8 that ends in LF, with no key twice at
+    any depth."""
+    require(line.endswith(b"\n"), f"a record without its LF: {line[-200:]!r}")
+    try:
+        value = json.loads(line[:-1].decode("utf-8"), object_pairs_hook=_one_of_each, parse_constant=_no_constant)
+    except ValueError as error:
+        raise AssertionError(f"not a record: {error}: {line[:200]!r}") from error
+    require(type(value) is dict, f"a record that is no object: {line[:200]!r}")
+    return value
+
+
+def read_objects(data):
+    """The records of a whole output, split at LF only."""
+    lines = data.split(b"\n")
+    require(lines[-1] == b"", f"a record without its LF: {lines[-1][-200:]!r}")
+    return [read_object(line + b"\n") for line in lines[:-1]]
+
+
+# Children with pipes.
+
+def end_child(child, what, limit=REAP_LIMIT):
+    """Ends and collects a child this process started and closes its pipes, and
+    returns what could not be shown. A refused kill never skips the wait, and a
+    child that was collected is not signalled."""
+    problems = []
+    try:
+        running = child.poll() is None
+    except OSError as error:
+        running = True
+        problems.append(f"{what} cannot be asked for: {error}")
+    if running:
+        try:
+            child.kill()
+        except OSError as error:
+            problems.append(f"{what} could not be killed: {error}")
+        try:
+            child.wait(limit)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            problems.append(f"{what} was not reaped: {error}")
+    for stream in (child.stdin, child.stdout, child.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError as error:
+                problems.append(f"a pipe of {what} was not closed: {error}")
+    return problems
+
+
+def owned_child(child, what, limit=REAP_LIMIT):
+    """Around the use of one child, from its creation on (held.ending). The first
+    failure stays and the cleanup failures are told beside it."""
+    return ending(lambda passed, ready: end_child(child, what, limit))
+
+
+class ChildOutput:
+    """The two pipes of one child, read against one deadline: stdout by record
+    while stderr is drained, so that neither can block the child or the reader."""
+
+    def __init__(self, child, limit, clock=time.monotonic):
+        self.clock, self.deadline = clock, clock() + limit
+        self.out, self.err = bytearray(), bytearray()
+        self.stdout = child.stdout.fileno()
+        self.open = {self.stdout, child.stderr.fileno()}
+
+    def said(self):
+        return f"stdout {bytes(self.out[-500:])!r} stderr {self.err.decode(errors='replace')[-2000:]!r}"
+
+    def _more(self):
+        left = self.deadline - self.clock()
+        ready = select.select(list(self.open), [], [], left)[0] if left > 0 else []
+        require(ready, f"the child did not speak in time: {self.said()}")
+        for fd in ready:
+            data = os.read(fd, 65536)
+            if not data:
+                self.open.discard(fd)
+            elif fd == self.stdout:
+                self.out += data
+                require(len(self.out) <= MOST_OUTPUT, "the child said too much")
+            else:
+                self.err += data
+                del self.err[:-4096]
+
+    def record(self):
+        while b"\n" not in self.out:
+            require(self.stdout in self.open, f"the stream ended in a record: {self.said()}")
+            self._more()
+        end = self.out.index(b"\n") + 1
+        line = bytes(self.out[:end])
+        del self.out[:end]
+        return read_object(line)
+
+    def require_quiet(self):
+        """stdout holds nothing unread, neither here nor in its pipe, and has not
+        ended. For a step that the child's next record must come after. It looks
+        at this moment only and never waits."""
+        require(not self.out, f"output before its time: {self.said()}")
+        require(self.stdout in self.open and not select.select([self.stdout], [], [], 0)[0],
+                f"output or end of stream before its time: {self.said()}")
+
+    def finish(self):
+        """Both pipes to their end, with nothing after the last record."""
+        while self.open:
+            self._more()
+        require(not self.out, f"output after the last record: {self.said()}")
 
 
 # Jobs.
@@ -236,7 +380,7 @@ def trace(name, code, asked, grace, visible):
 
 
 def require_sessions(lines, configs):
-    equal(lines, session_lines(configs), "the session owner under refusals")
+    exact(lines, session_lines(configs), "the session owner under refusals")
 
 
 def home_cases(base):
@@ -288,4 +432,4 @@ def require_contained(driver, mode, directory, run=subprocess.run):
     equal(list(outside.iterdir()), [], "the folder outside the scratch folder")
     r = start("session", f"{scratch}/home")
     require(r.returncode == 0, f"a private HOME: exit {r.returncode} {(r.stdout + r.stderr)[-2000:]!r}")
-    return [json.loads(line) for line in r.stdout.decode().splitlines()]
+    return read_objects(r.stdout)

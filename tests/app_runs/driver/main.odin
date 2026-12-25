@@ -275,14 +275,14 @@ show_run :: proc(ask: Ask, ctx: rawptr, memory: kit.Memory, run: u64, open: bool
 	data, code, ok := ask(ctx, run, 0, open)
 	if !ok {return false}
 	line, made := run_line(data, code, memory.build)
-	return made && kit.emit(line, memory.write)
+	return made && kit.emit_step(line, memory)
 }
 
 show_output :: proc(ask: Ask, ctx: rawptr, memory: kit.Memory, run, attempt: u64) -> bool {
 	data, code, ok := ask(ctx, run, attempt, false)
 	if !ok {return false}
 	line := Output_Line{run = data.run, attempt = data.attempt, code = code, output = reflect.enum_string(data.output), lines = data.lines}
-	return kit.emit(line, memory.write)
+	return kit.emit_step(line, memory)
 }
 
 // Runs 1 and 2 have ended and run 3 is held by its agent; check.py made them.
@@ -353,7 +353,7 @@ report_damaged :: proc(data: ^timeline_screen.Data, health: ^appmodel.Health, co
 		}
 		out.problem = problem
 	}
-	return kit.emit(out, memory.write)
+	return kit.emit_step(out, memory)
 }
 
 // Attempt 2 of run 2 in a damaged copy.
@@ -402,7 +402,7 @@ log_line :: proc(data: ^operations_screen.Data, a: mem.Allocator) -> (Log_Line, 
 
 report_log :: proc(data: ^operations_screen.Data, memory: kit.Memory) -> bool {
 	line, made := log_line(data, memory.build)
-	return made && kit.emit(line, memory.write)
+	return made && kit.emit_step(line, memory)
 }
 
 read_log :: proc(app: ^kit.Session, user: rawptr) -> int {
@@ -578,6 +578,37 @@ refusals_stop_the_steps :: proc() -> bool {
 			health = &health,
 			log = &log,
 		}
+		if !kit.traced(c.name, LIVE, control_step, &control, &noted) {return false}
+	}
+	// A line that is not written whole, after a prefix or at its LF, stops the
+	// steps before the next request. whole: the lines before the faulted one.
+	faults := [?]struct {
+		name:          string,
+		mode:          Control_Mode,
+		whole, prefix: int,
+		step:          int,
+	}{
+		{"run cut", .Runs, 0, 5, max(int)},
+		{"run unended", .Runs, 0, kit.ALL, max(int)},
+		{"output unended", .Runs, 1, kit.ALL, max(int)},
+		{"damaged cut", .Damaged, 0, 5, max(int)},
+		{"damaged unended", .Damaged, 0, kit.ALL, max(int)},
+		{"log cut", .Log, 0, 5, max(int)},
+		{"log unended", .Log, 0, kit.ALL, max(int)},
+		{"short writes", .Log, kit.ALL, 0, 3},
+	}
+	for c in faults {
+		noted: kit.Steps
+		writer := kit.Faulty{whole = c.whole, prefix = c.prefix, step = c.step}
+		control := Control{
+			mode = c.mode,
+			memory = kit.live_memory(),
+			steps = &noted,
+			answer = &answer,
+			health = &health,
+			log = &log,
+		}
+		control.memory.out = kit.faulty(&writer)
 		if !kit.traced(c.name, LIVE, control_step, &control, &noted) {return false}
 	}
 	return true

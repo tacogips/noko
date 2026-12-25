@@ -185,6 +185,44 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(held.killed, 1)
         self.assertEqual(probed, [PID])
 
+    def test_a_refused_kill_is_still_collected(self):
+        class Refused(Held):
+            """Its kill is refused. ends: it ends by itself at the second wait."""
+
+            def __init__(self, ends):
+                super().__init__()
+                self.ends, self.waits = ends, 0
+
+            def wait(self, timeout):
+                self.waits += 1
+                if self.ends and self.waits == 2:
+                    self.ended = self.reaped = True
+                    return 0
+                raise subprocess.TimeoutExpired("noko", timeout)
+
+            def kill(self):
+                self.killed += 1
+                raise PermissionError("kill refused")
+
+        for ends, seeded in ((True, ValueError("seeded")), (False, ValueError("seeded")), (True, None)):
+            with self.subTest(ends=ends, seeded=seeded):
+                self.ready()
+                self.release.unlink(missing_ok=True)
+                held, probed = Refused(ends), []
+                raised = self.held(held, seeded, probe=lambda pid: probed.append(pid) or False)
+                self.assertIsInstance(raised, AssertionError)
+                self.assertIs(raised.__cause__, seeded)
+                told = str(raised)
+                self.assertIn("seeded" if seeded else "cleanup", told)
+                self.assertIn("did not end", told)
+                self.assertIn("could not be killed: kill refused", told)
+                self.assertNotIn("was killed", told)
+                self.assertEqual("not reaped" in told, not ends)
+                self.assertEqual((held.waits, held.killed), (2, 1))
+                self.assertEqual(probed, [PID])
+                self.assertTrue(self.release.exists())
+                self.assertEqual(self.sent, [])
+
     def test_readiness_needs_a_launch_record(self):
         def never(pid):
             self.fail(f"probed {pid!r}")

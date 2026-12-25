@@ -180,6 +180,13 @@ def steps_expected():
         ended("entries array", 1), ended("second entry text", 1), ended("log line", 1),
         {"entries": ["watch|started|", "feed|restarted|exit"], "skipped": 1, "absent": False},
         ended("log whole", 0),
+        # A line that is not written whole stops the steps before the next request.
+        ended("run cut", 1, 10), ended("run unended", 1, 10),
+        run(1, False), ended("output unended", 1, 10, 11),
+        ended("damaged cut", 1), ended("damaged unended", 1),
+        ended("log cut", 1), ended("log unended", 1),
+        {"entries": ["watch|started|", "feed|restarted|exit"], "skipped": 1, "absent": False},
+        ended("short writes", 0),
     ]
 
 
@@ -240,6 +247,7 @@ def runs(driver, noko, directory):
             held.send_signal(signal.SIGINT)
             held.wait(REAP_LIMIT)
 
+    shell.require_cancelled_run(held.returncode, shell.listing(box, noko)[0], 3)
     equal([shell.content(f) for f in folders], before, "the files of the finished runs")
     equal(len(got), 8, f"driver lines {got}")
     equal(got[0], {"first": 0}, "the first snapshot")
