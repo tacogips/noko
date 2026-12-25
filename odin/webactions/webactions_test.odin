@@ -1,3 +1,4 @@
+#+test
 package webactions
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package turnprofile
 
 import "core:testing"

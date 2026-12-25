@@ -1,3 +1,4 @@
+#+test
 package webdevice
 
 import "core:testing"

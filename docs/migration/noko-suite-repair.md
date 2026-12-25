@@ -2,6 +2,10 @@
 
 Design for slice `noko-suite-repair`, base ff61b650. This is maintenance: repair the checks of `[tasks.test]` that fail, each at its cause. Line numbers refer to the base.
 
+## Status
+
+The first attempt applied sections 3 and 5 and repairs W1 to W4, and was merged with `noko-custom-models` (Miko 8eaa64a). The second attempt added section 10. The full inventory has not been completed. The operator runs it, so this slice does not claim that every task of the suite passes. Exit codes are in `notes/noko-suite-repair/implementation.md`, section "Final state".
+
 The confirmed repairs exist as a patch in the slice notes, `notes/noko-suite-repair/candidate.patch` (32 files, SHA-256 `fe8defb4…e8112`). It passes `git apply --check` on the base. It was built and tested in a scratch copy. Sections 3 and 5 explain every hunk, so the patch can be reviewed or written again from this document.
 
 ## 1. Method, journey and rules
@@ -218,8 +222,33 @@ A keyword search of the task texts found no dependency that activates a visible 
 
 ## 9. Left open
 
-- **Untagged test files.** After P1, 542 test sources are still compiled into `odin/cmd/noko`. Tagging them all touches packages of the parallel slice. This needs its own slice.
+- **Untagged test files.** Closed by section 10.4.
+- **Stale replay programs.** `odin/workplan/replay`, `odin/workboard/treereplay` and `tests/workdeliverables/model` do not compile because a switch misses cases, and `tests/memory/harness` and `tests/memory_retention/harness` name `store.hook`, which does not exist in a default build. Some may need a define that a plain `odin check` does not pass. It was the same before this attempt. Not examined.
 - **Refused promotion.** After P3, the card on the second board and the intent stay, so the same title is refused there again. A real repair needs a hand-back key that includes the board, which changes a stored format.
 - **Unknown failures.** The inventory is not complete. Other harnesses may still keep private stores below the volume root.
+
+## 10. Repairs of the second attempt
+
+The merge with `noko-custom-models` ended the reservation in R6. Product behaviour in those packages is unchanged: only test sources got a build tag.
+
+### 10.1 `verify:local-cursor` (test wrong)
+
+The task pinned Miko 7d9eb47 as a literal, while the reviewed gitlink is 8eaa64a. It now compares the checked out revision with the gitlink recorded in the index, so a reviewed pin update needs no second edit and an unreviewed checkout still fails. Control, run on a throwaway repository with the exact line from `mise.toml`: recorded revision exit 0, another revision checked out exit 1, recorded pin moved to that revision exit 0.
+
+### 10.2 `verify:provider-transport` (test wrong, three causes)
+
+1. `deps/host-cmd` inspected `odin/cmd`, which holds only the entry packages `noko` and `noko-storage`. Both are now inspected. The rule that the transport must not depend on anything below `odin/cmd` is unchanged.
+2. `deps/replay-consumer` inspected the consumer without `-define:PROVIDER_TRANSPORT_TRACE=true`. The `Trace` names exist only under that define, by design (`trace_adapter.odin`). The step now passes it.
+3. Under the private `HOME`, a mise shim for `clang` refused the untrusted `mise.toml`. The gate sets `MISE_TRUSTED_CONFIG_PATHS` to the checkout for the fixture children only. This covers the launch acceptance, the loopback build (which passes `MISE_*` through) and the CLI checks. No other harness was found that starts a compiler under a private `HOME`.
+
+### 10.3 `verify:durable-window`
+
+The `vendor/raven` finding in the `runstate` boundary was P1 again (the replay test of `httpgrant` reached `runstate` through `flowrun`). Both package boundaries of the step pass. `odin/runstate/window_test.odin` was also untagged.
+
+### 10.4 Untagged test sources (product defect)
+
+564 sources under `odin/` named `*_test.odin` (with or without a target suffix) or importing `core:testing` had no `#+test`, so every build that imported their package compiled them. Each got `#+test` as its first line and nothing else changed. Comparing `odin check` of every package below `odin/` and `tests/`, with defines off and with them on, showed no new compile failure. All 243 literal `deps.py` commands of `mise.toml` pass.
+
+`scripts/check-test-tags.py` now enforces the rule and runs in `verify:packages`. It first runs its own control on a planted tree (untagged by name, by import, by a tag below the package clause, and two sources that must pass). Untagging `odin/runstate/window_test.odin` in a copy of the tree makes it fail and name that file.
 
 Gekko gaps: none. This slice has no window or Metal code.

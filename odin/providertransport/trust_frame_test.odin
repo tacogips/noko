@@ -1,3 +1,4 @@
+#+test
 package providertransport
 
 // Pure fixtures for the trust frames. No native call, descriptor or clock.

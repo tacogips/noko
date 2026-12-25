@@ -1,3 +1,4 @@
+#+test
 package runtimesession
 
 import "core:testing"

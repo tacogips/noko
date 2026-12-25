@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // Effect shell tests (design.md sections 6, 7 and 10): outcome mapping,

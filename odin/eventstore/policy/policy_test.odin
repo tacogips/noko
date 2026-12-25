@@ -1,3 +1,4 @@
+#+test
 package eventstore_policy
 
 import "core:testing"

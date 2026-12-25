@@ -1,3 +1,4 @@
+#+test
 package httpturns
 
 // Offline checks of the transport pieces and of the sealed run. No socket is

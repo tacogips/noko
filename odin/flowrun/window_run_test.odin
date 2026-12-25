@@ -1,3 +1,4 @@
+#+test
 package flowrun
 
 // Runner tests for tagged windows. The plan and set are built by hand so the

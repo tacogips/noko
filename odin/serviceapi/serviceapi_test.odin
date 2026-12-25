@@ -1,3 +1,4 @@
+#+test
 package serviceapi
 
 import sm "../servicemanifest"

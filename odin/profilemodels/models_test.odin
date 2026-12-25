@@ -1,3 +1,4 @@
+#+test
 package profilemodels
 
 import "core:strings"

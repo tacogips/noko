@@ -1,3 +1,4 @@
+#+test
 package workcontrol
 
 import "core:testing"

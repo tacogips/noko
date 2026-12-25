@@ -609,12 +609,16 @@ def case_hostile_model_tokens():
     f = c.write_wf(TWO)
     p = spawn(["workflow", "run", *c.base(41), *c.grant(), str(f)])
     check(wait_for(c.home / "launch-H"), "hostile-token case reaches the gated step")
-    hostile = ["", "-x", "--model", "a b", "a;b", "$(id)", "a`id`", "a\nb", "a/b", "../b", "é",
-               "." + BASE, "m" * 129]
+    # A token no driver can carry is a usage error. A well formed one, however
+    # hostile, parses and is then refused because it is not one of the two
+    # sealed names of this run (noko-custom-models.md, section 1).
+    malformed = ["", "-x", "--model", "a b", "a\nb", "é", "m" * 257]
+    ungranted = ["a;b", "$(id)", "a`id`", "a/b", "../b", "." + BASE, "m" * 129]
     before = c.hist_bytes(41)
-    for tok in hostile:
+    cases = [(tok, 2, "usage") for tok in malformed] + [(tok, 1, "unauthorized_model") for tok in ungranted]
+    for tok, code, why in cases:
         r = run(["workflow", "model", "set", *c.base(41), "--if-revision", "0", "--step", "b", "--model", tok])
-        check(r.returncode == 2 and r.stdout == "" and r.stderr == err("model set", "usage"),
+        check(r.returncode == code and r.stdout == "" and r.stderr == err("model set", why),
               f"set refuses hostile token {tok!r}: {r.returncode} {r.stderr!r}")
     check(c.hist_bytes(41) == before, "hostile tokens leave the history untouched")
     # A hostile alternate at run time creates no run and starts no child.

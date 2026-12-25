@@ -1,3 +1,4 @@
+#+test
 package taskcommand
 
 import "core:mem"

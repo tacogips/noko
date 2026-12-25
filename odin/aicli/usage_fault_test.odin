@@ -1,3 +1,4 @@
+#+test
 package aicli
 
 import "core:testing"

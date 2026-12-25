@@ -47,8 +47,10 @@ def run(label, command, expect=0):
     COUNTER[0] += 1
     log = RUN / f"{COUNTER[0]:02d}-{label}.log"
     command = [str(part) for part in command]
+    # An optimised build of noko can take over 900 s on a loaded machine.
+    limit = 1800 if "build" in command else 900
     done = subprocess.run(command, cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, timeout=900)
+                          stderr=subprocess.STDOUT, timeout=limit)
     log.write_bytes(("$ " + " ".join(command) + "\n").encode() + done.stdout + f"\n[exit {done.returncode}]\n".encode())
     text = done.stdout.decode("utf-8", "replace")
     print(f"{label}: exit {done.returncode} log {log}", flush=True)

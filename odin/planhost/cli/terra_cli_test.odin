@@ -1,3 +1,4 @@
+#+test
 package cli
 
 // Independent Terra failure-path tests for the effectful composition:

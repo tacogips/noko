@@ -1,3 +1,4 @@
+#+test
 package local
 
 import "core:fmt"

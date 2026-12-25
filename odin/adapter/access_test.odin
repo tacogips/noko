@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 import "core:testing"

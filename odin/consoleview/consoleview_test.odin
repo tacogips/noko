@@ -1,3 +1,4 @@
+#+test
 package consoleview
 
 import "core:strings"

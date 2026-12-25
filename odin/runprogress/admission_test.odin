@@ -1,3 +1,4 @@
+#+test
 package runprogress
 
 import "core:testing"

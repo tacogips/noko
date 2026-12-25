@@ -1,3 +1,4 @@
+#+test
 package decide
 
 import "core:testing"

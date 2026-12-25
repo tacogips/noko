@@ -1,3 +1,4 @@
+#+test
 package catalog
 
 import "core:strings"

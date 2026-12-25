@@ -1,3 +1,4 @@
+#+test
 package sessionreport
 
 import "core:testing"

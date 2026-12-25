@@ -1,3 +1,4 @@
+#+test
 package planhost
 
 import "core:crypto/sha2"

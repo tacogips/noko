@@ -1,3 +1,4 @@
+#+test
 package providertransport
 
 import "core:testing"

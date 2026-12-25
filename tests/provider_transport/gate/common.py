@@ -20,9 +20,10 @@ DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.p
 RAVEN = ROOT / ".raven" / "raven"
 
 # Host packages that must stay unaware of the transport (design, Gate and handoff).
-UNCHANGED_HOSTS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd", "odin/cliargs")
+# odin/cmd holds only entry packages, so each entry is checked on its own.
+UNCHANGED_HOSTS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd/noko", "odin/cmd/noko-storage", "odin/cliargs")
 # Dependencies the transport must never gain.
-FORBIDDEN_DEPS = UNCHANGED_HOSTS + ("vendor/miko",)
+FORBIDDEN_DEPS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd", "odin/cliargs", "vendor/miko")
 
 
 class Gate:

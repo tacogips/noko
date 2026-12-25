@@ -1,3 +1,4 @@
+#+test
 package webauth
 
 import "core:testing"

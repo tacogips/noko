@@ -1,3 +1,4 @@
+#+test
 package memory
 
 import "core:testing"

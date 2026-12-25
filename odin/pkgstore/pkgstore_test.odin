@@ -1,3 +1,4 @@
+#+test
 package pkgstore
 
 import "core:slice"

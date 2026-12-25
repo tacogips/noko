@@ -229,11 +229,11 @@ def differential():
         # Optimizing the full CLI can take longer than a single CLI probe.
         code, _, err = run_logged(
             f"build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", *flags, "-out:" + str(b)],
-            timeout=900,
+            timeout=1800,
         )
         ready = code == 0 and b.is_file() and os.access(b, os.X_OK)
         if err.endswith(b"\nTIMEOUT\n"):
-            reason = "timeout after 900s"
+            reason = "timeout after 1800s"
         elif code == 127 and err.startswith(b"launch failed:"):
             reason = err.decode(errors="replace").strip()
         else:

@@ -1,3 +1,4 @@
+#+test
 package main
 import catalog "../../catalog"
 import "core:testing"

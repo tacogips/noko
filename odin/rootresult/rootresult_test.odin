@@ -1,3 +1,4 @@
+#+test
 package rootresult
 
 import "core:testing"

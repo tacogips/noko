@@ -1,3 +1,4 @@
+#+test
 package agentquota
 
 import "core:os"

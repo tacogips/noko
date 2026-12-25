@@ -1,3 +1,4 @@
+#+test
 package aicli
 
 // Argv decisions, refusal rows and the effect shell of the five HTTP provider

@@ -1,3 +1,4 @@
+#+test
 package main
 
 // Edge cases for the durable catalog selection that the other catalog tests do

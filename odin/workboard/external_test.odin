@@ -1,3 +1,4 @@
+#+test
 package workboard
 
 import "core:mem"

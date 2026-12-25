@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // Shared fixtures for the adapter tests. Nothing here contacts a provider,

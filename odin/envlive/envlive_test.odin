@@ -1,3 +1,4 @@
+#+test
 package envlive
 
 import "core:mem"

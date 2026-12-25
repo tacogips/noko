@@ -1,3 +1,4 @@
+#+test
 package flowapi
 
 // Package tests: no socket, no file, no process, no environment. The real

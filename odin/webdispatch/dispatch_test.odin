@@ -1,3 +1,4 @@
+#+test
 package webdispatch
 
 import "core:mem"

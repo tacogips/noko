@@ -1,3 +1,4 @@
+#+test
 package runstore
 import "core:testing"
 import rs "../runstate"

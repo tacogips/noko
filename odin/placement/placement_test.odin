@@ -1,3 +1,4 @@
+#+test
 package placement
 
 import "core:testing"

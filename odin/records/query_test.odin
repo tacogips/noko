@@ -1,3 +1,4 @@
+#+test
 package records
 
 import "core:testing"

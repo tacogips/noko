@@ -1,3 +1,4 @@
+#+test
 package modelquery
 
 import "core:testing"

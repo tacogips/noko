@@ -1,3 +1,4 @@
+#+test
 package memoryrecords
 
 import "core:mem"

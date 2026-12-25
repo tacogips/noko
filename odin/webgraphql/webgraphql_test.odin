@@ -1,3 +1,4 @@
+#+test
 package webgraphql
 
 import "core:testing"

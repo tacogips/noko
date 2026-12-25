@@ -1,3 +1,4 @@
+#+test
 package rerunevidence
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package memoryhost
 
 // The public wire contract against a typed host. The first two tests port

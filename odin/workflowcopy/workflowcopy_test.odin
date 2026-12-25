@@ -1,3 +1,4 @@
+#+test
 package workflowcopy
 
 import "core:mem"

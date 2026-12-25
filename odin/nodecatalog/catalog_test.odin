@@ -1,3 +1,4 @@
+#+test
 package nodecatalog
 
 import "base:runtime"

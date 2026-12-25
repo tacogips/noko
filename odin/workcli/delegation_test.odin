@@ -1,3 +1,4 @@
+#+test
 package workcli
 
 import "core:testing"

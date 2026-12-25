@@ -1,3 +1,4 @@
+#+test
 package servicemanifest
 
 import "core:mem"

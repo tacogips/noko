@@ -1,3 +1,4 @@
+#+test
 package launchgate
 
 import "core:testing"

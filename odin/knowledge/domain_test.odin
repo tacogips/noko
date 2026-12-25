@@ -1,3 +1,4 @@
+#+test
 package knowledge
 
 import "core:testing"

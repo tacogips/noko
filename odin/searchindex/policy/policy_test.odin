@@ -1,3 +1,4 @@
+#+test
 package searchindex_policy
 
 import "core:testing"

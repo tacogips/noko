@@ -1,3 +1,4 @@
+#+test
 package flowgraph
 
 import "core:mem"

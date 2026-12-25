@@ -1,3 +1,4 @@
+#+test
 package callstep
 
 import "core:fmt"

@@ -1,3 +1,4 @@
+#+test
 package storage
 
 import "core:testing"

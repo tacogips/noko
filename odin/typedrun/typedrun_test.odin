@@ -1,3 +1,4 @@
+#+test
 package typedrun
 
 import "core:testing"

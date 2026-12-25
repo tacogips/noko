@@ -1,3 +1,4 @@
+#+test
 package pluginregistry
 
 import "base:runtime"

@@ -1,3 +1,4 @@
+#+test
 package flowapi
 
 import "core:mem"

@@ -1,3 +1,4 @@
+#+test
 package modelswitch
 
 import "core:testing"

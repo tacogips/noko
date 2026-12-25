@@ -1,3 +1,4 @@
+#+test
 package taskhandover
 
 import "core:strings"

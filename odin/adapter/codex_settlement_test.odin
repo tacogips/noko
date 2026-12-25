@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 import agent "../../vendor/miko/agent"

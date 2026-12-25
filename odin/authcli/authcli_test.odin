@@ -1,3 +1,4 @@
+#+test
 package authcli
 
 import au "../authusers"

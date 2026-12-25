@@ -1,3 +1,4 @@
+#+test
 package researchcli
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package managerpolicy
 
 import "core:testing"

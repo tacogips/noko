@@ -1,3 +1,4 @@
+#+test
 package cachecli
 
 import "core:testing"

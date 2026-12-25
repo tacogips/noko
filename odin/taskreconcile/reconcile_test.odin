@@ -1,3 +1,4 @@
+#+test
 package taskreconcile
 
 import "core:testing"

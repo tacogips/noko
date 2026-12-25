@@ -1,3 +1,4 @@
+#+test
 package configgraph
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package sessionmaintenance
 
 import "core:testing"

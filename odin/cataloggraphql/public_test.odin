@@ -1,3 +1,4 @@
+#+test
 package cataloggraphql
 
 import "core:testing"

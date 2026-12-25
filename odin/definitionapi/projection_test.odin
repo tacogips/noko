@@ -1,3 +1,4 @@
+#+test
 package definitionapi
 
 import "core:testing"

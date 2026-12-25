@@ -1,3 +1,4 @@
+#+test
 package workgraph
 
 import "core:testing"

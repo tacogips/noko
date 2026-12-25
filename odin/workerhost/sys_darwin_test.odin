@@ -1,3 +1,4 @@
+#+test
 package workerhost
 
 import "core:sys/posix"

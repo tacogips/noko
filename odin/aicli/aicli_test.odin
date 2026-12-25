@@ -1,3 +1,4 @@
+#+test
 package aicli
 
 // Package tests (design section 14). `execute` is driven through a scripted

@@ -1,3 +1,4 @@
+#+test
 package flowrun
 import "core:testing"
 

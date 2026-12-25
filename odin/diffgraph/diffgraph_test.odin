@@ -1,3 +1,4 @@
+#+test
 package diffgraph
 
 import "core:testing"

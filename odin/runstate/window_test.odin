@@ -1,3 +1,4 @@
+#+test
 package runstate
 
 import "core:testing"

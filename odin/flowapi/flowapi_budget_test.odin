@@ -1,3 +1,4 @@
+#+test
 package flowapi
 
 // A2 exact and one-over limits, A4 Host authority, and A5 budget and

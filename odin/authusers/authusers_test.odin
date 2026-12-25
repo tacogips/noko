@@ -1,3 +1,4 @@
+#+test
 package authusers
 
 import "core:strings"

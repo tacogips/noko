@@ -1,3 +1,4 @@
+#+test
 package storagecli
 
 // `storage compact` grammar. See docs/migration/noko-storage-compaction.md.
