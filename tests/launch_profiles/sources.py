@@ -74,7 +74,8 @@ def scratch_tree(dest, edits, extra=()):
 
 def build(package, out, *flags):
     """Build one package. A failed build is always fatal, never a rejection."""
-    done = subprocess.run(["odin", "build", str(package), "-vet", f"-out:{out}", *check_modes.plain(), *flags],
+    mode = [] if any(flag.startswith("-o:") for flag in flags) else check_modes.plain()  # the compiler refuses two
+    done = subprocess.run(["odin", "build", str(package), "-vet", f"-out:{out}", *mode, *flags],
                           capture_output=True, text=True, timeout=600)
     if done.returncode != 0:
         raise SystemExit(f"build of {package} failed:\n{done.stdout}{done.stderr}")
