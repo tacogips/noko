@@ -2142,7 +2142,7 @@ python -B tests/connector_base/mutants.py "$d/mutants"
 
 [tasks."verify:web-fetch"]
 description = "Verify noko web: package boundaries, the Lean proof of the public address rule with production vectors, page, feed and charset tests, bounded fuzzing, TLS loopback fetches, the real command and mutation controls"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-storage"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu

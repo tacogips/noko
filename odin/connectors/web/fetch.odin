@@ -51,6 +51,11 @@ inflate :: proc(data: []u8, cap: int, allocator := context.allocator) -> ([]u8, 
 		delete(out)
 		return nil, .Too_Large
 	}
+	if _, e := shrink(&out); e != nil {
+		delete(out)
+		return nil, .Memory
+	}
+	// safety: shrunk to its length, so the caller's delete passes the allocated size.
 	return out[:], .Ok
 }
 
