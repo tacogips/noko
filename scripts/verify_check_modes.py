@@ -53,6 +53,7 @@ def exempt(where, rules, reason):
 EXEMPTIONS = [
     *exempt("build:noko", "R1 R4", "the product build that users start"),
     *exempt("build:noko-storage", "R1 R4", "the product build that users start"),
+    *exempt("release:cli", "R1 R4", "the release build that users install"),
     *exempt("build:cli", "R3", "builds the Raven tool, not a check"),
     *exempt("noko:raven-bootstrap", "R3", "builds the Raven tool, not a check"),
     *exempt("scripts/check-modes.sh", "R1 R2 R4", "the shell helper itself decides the modes"),

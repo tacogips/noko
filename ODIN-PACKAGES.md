@@ -125,3 +125,12 @@ download as an injected service, so it links no TLS
 operator registry and its consumers do not carry the texts. A new top-level
 command adds a guide file, a table row and its words in
 `tests/help_guides/check.py`. Run `mise run verify:help-guides`.
+
+## Release packaging
+
+`odin/packaging` is the pure description of a release: unit catalog, version,
+Mach-O check, archive bytes and Homebrew formula text. `odin/cmd/noko-release`
+is the maintainer tool that reads and publishes the files and runs the version
+command; `noko` imports neither. `mise run release:cli` builds a release into
+`.raven/dist` and `mise run verify:cli-package` checks it with a fake brew
+(`docs/migration/noko-cli-package.md`).

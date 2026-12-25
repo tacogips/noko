@@ -1,0 +1,15 @@
+# Release catalog of the Odin build. Each unit is one archive. See docs/migration/noko-cli-package.md.
+release_url = "https://github.com/tacogips/noko/releases/download"
+
+[[units]]
+name = "noko"
+kind = "formula"
+binaries = ["noko"]
+companions = ["noko-storage"]
+formulas = ["noko"]
+targets = ["darwin-arm64"]
+version_command = "--version"
+version_line = "noko {version} (odin)"
+description = "Workflow orchestration and plugin runtime CLI"
+homepage = "https://github.com/tacogips/noko"
+license = "MIT"
