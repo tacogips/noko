@@ -40,6 +40,7 @@ PKGS = {
 CONTROLS = {
     "wrong_command": ("every_edit_dispatches_its_own_command", "cmd"),
     "stale_accept": ("stale_version_precedes_object_lookup", "kind"),
+    "swap_dependency": ("every_edit_dispatches_its_own_command", "cmd"),
 }
 
 
@@ -136,7 +137,9 @@ def static_stages(g):
                                             "--out-itf", str(g.evidence / "{test}.itf.json")])
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
     traces = sorted(g.evidence.glob("*_run*.itf.json"))
-    require(len(traces) >= 36, f"expected a trace per witness, found {len(traces)}")
+    declared = set(re.findall(r"(?m)^  run (\w+_run) =", model.read_text()))
+    require({path.name[: -len('.itf.json')] for path in traces} == declared and len(declared) >= 46,
+            f"witness traces differ from the model: {sorted(declared)}")
     for seed in range(1, SEEDS + 1):
         target = g.evidence / f"seed-{seed}.itf.json"
         g.run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",

@@ -241,6 +241,7 @@ def run_binary(binary):
 # ---- Durable boolean question readback (R2-F2 / RC2 over R6 events) ----------
 QPROMPT = "Publish result?"
 QOPS = se.OPS + ["park", "answer_true", "answer_false"]
+KEYED = ("dispatch", "progress", "complete", "park", "answer_true", "answer_false")
 FIXTURE = ROOT / "odin" / "flowrun" / "tests" / "claude_fixture.py"
 EVENT_OUT = []  # every `session events` byte for question runs
 QIDS = []  # every question id, which must never appear in a read answer
@@ -262,7 +263,7 @@ def decode_rows(store, rid):
     for i in range(frames):
         body = raw[se.HEADER + i * se.FRAME + 14: se.HEADER + i * se.FRAME + 1056]
         op = body[96]
-        keyed = op in (1, 2, 3)
+        keyed = QOPS[op] in KEYED
         rows.append({"revision": str(se.le(body[80:88])), "kind": QOPS[op],
                      "serial": str(se.le(body[177:181])) if keyed else None,
                      "attempt": str(se.le(body[193:201])) if keyed else None,

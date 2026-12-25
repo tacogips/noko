@@ -32,8 +32,10 @@ def plan_writer():
     return check.writer(OLD, OLD)
 
 
-def invoke(binary, args, crash=None):
-    env = dict(check.ENV, RH_CRASH_POINT=crash) if crash else check.ENV
+def invoke(binary, args, crash=None, extra=None):
+    env = dict(check.ENV, **(extra or {}))
+    if crash:
+        env["RH_CRASH_POINT"] = crash
     return subprocess.run([str(binary), *args], capture_output=True, text=True, timeout=60, env=env)
 
 

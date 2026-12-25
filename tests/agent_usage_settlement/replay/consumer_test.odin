@@ -81,12 +81,12 @@ binding_limits_and_refusals_preserve_state :: proc(t: ^testing.T) {
 	testing.expect_value(t, au.settle_success(l, key, one_input(7)), au.Status.Applied)
 	before^ = l^
 
-	foreign := key_for(.PiRpc, 2)
-	foreign.run = 2
+	other_run := key_for(.PiRpc, 2)
+	other_run.run = 2
 	swapped := key_for(.MuseAcp, 1)
 	testing.expect_value(t, au.settle_success(l, key, one_input(7)), au.Status.Duplicate)
 	testing.expect_value(t, au.settle_success(l, swapped, one_input(7)), au.Status.Wrong_Owner)
-	testing.expect_value(t, au.settle_success(l, foreign, one_input(7)), au.Status.Wrong_Run)
+	testing.expect_value(t, au.settle_success(l, other_run, one_input(7)), au.Status.Wrong_Run)
 	invalid := agent.Usage{present = {.Cost_USD}, cost_usd = -1}
 	testing.expect_value(t, au.settle_success(l, key_for(.Codex, 2), invalid), au.Status.Invalid_Usage)
 	rc := au.Receipt{sequence = 1, epoch = 1, disposition = .Success, mode = .Replace, usage = one_input(8)}

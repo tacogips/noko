@@ -208,3 +208,21 @@ format_is_redacted_fixed_order_json :: proc(t: ^testing.T) {
 		`{"revision":"3","kind":"complete","serial":"1","attempt":"1","outcome":"success","cause":"succeeded"}]}` + "\n"
 	testing.expect_value(t, string(storage[:b.n]), want)
 }
+
+// docs/migration/noko-session-events.md and noko-reconcile-reads.md name the
+// kinds that carry a ticket. The prompt kinds have no written rule yet.
+@(test)
+only_ticket_kinds_carry_serial_and_attempt :: proc(t: ^testing.T) {
+	keyed := [?]rs.Operation{.Dispatch, .Progress, .Complete, .Park, .Answer_True, .Answer_False, .Reconcile, .Loss}
+	bare := [?]rs.Operation{.Reserve, .Stop, .Poll, .Recover, .Replace_Reserve}
+	for op in keyed {
+		r := rec(9, op, 3, 4)
+		row := event_row_of(9, &r)
+		testing.expectf(t, row.has_key && row.serial == 3 && row.attempt == 4, "%v carries its ticket", op)
+	}
+	for op in bare {
+		r := rec(9, op, 3, 4)
+		row := event_row_of(9, &r)
+		testing.expectf(t, !row.has_key && row.serial == 0 && row.attempt == 0, "%v carries no ticket", op)
+	}
+}

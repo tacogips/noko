@@ -249,6 +249,8 @@ parse :: proc(input: []string) -> (req: Request, usage: Usage) {
 			if args[1] == entry.name {
 				req.cmd = entry.cmd
 				args = input[1:]
+				// args is re-based, so a second look would read past the name.
+				break
 			}
 		}
 	}

@@ -644,7 +644,17 @@ max_length_names_restore :: proc(t: ^testing.T) {
 	_, err := snapshot_capture(root, name, name, 1, name, soon(60), context.temp_allocator)
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, write(root, name, name, .Update, 1, "u1", "beta"), Error.None)
-	res, rerr := snapshot_restore(root, name, name, 2, name, context.temp_allocator)
+	// The capture already owns this operation delivery in the scope, so a restore
+	// under it is a changed tuple. It must change nothing.
+	_, reused := snapshot_restore(root, name, name, 2, name, context.temp_allocator)
+	testing.expect_value(t, reused, Error.Conflict)
+	testing.expect_value(t, read_value(t, root, name, name, 0), "beta")
+	testing.expect_value(t, epoch_of(t, root, name), u64(2))
+	other: [128]u8
+	for i in 0 ..< len(other) {
+		other[i] = 'y'
+	}
+	res, rerr := snapshot_restore(root, name, name, 2, string(other[:]), context.temp_allocator)
 	testing.expect_value(t, rerr, Error.None)
 	testing.expect_value(t, res.changed, u64(1))
 	testing.expect_value(t, read_value(t, root, name, name, 0), "alpha")

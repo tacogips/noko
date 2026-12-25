@@ -273,6 +273,9 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runhost --require odin/flowrun --forbid odin/cmd --forbid vendor/raven",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/workflowdescription --require odin/flowplan --forbid vendor --forbid-tests-under odin",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cmd/noko --require odin/runhost --forbid vendor/raven",
+  # These two packages are built by their own gate only. Compiling them here reports a broken replay early.
+  "python .agents/skills/odin-package-design/scripts/deps.py odin/workplan/replay --require odin/workplan --require vendor/raven/quint-odin --forbid odin/workboard/store",
+  "python .agents/skills/odin-package-design/scripts/deps.py tests/agent_usage_settlement/replay --require odin/agentusage --forbid odin/adapter --forbid odin/aicli --forbid odin/flowrun --forbid odin/flowusage",
   "python -B scripts/check-test-tags.py",
 ]
 
@@ -3246,7 +3249,7 @@ set -eu
 python -B tests/progress_cuts/gate.py
 work="$RAVEN_RUN_DIR"
 for mode in $check_modes; do
-  odin test odin/runhost -vet -o:"$mode" -thread-count:1 -define:RUNHOST_DRIVER=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES=runhost.cut_op_names_cover_every_operation,runhost.cut_clock_apply_handles_every_binding_state -out:"$work/pc-units-$mode"
+  odin test odin/runhost -vet -o:"$mode" -thread-count:1 -define:RUNHOST_DRIVER=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_NAMES=runhost.cut_op_names_cover_every_operation,runhost.cut_clock_apply_handles_every_binding_state,runhost.cut_origin_before_never_invents_a_start -out:"$work/pc-units-$mode"
 done
 for mode in $check_modes; do
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -o:"$mode" -out:"$work/pc-noko-$mode"

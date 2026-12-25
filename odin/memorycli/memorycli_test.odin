@@ -123,6 +123,11 @@ snapshot_forms_parse_and_reject_extras :: proc(t: ^testing.T) {
 	bads := [?][]string {
 		{"snapshot"},
 		{"snapshot", "other"},
+		{"snapshot", "capture"},
+		{"snapshot", "list"},
+		{"snapshot", "inspect"},
+		// One sub-command only. The second name is not an option.
+		{"snapshot", "capture", "list", "--store", "s", "--scope", "a"},
 		{"snapshot", "list", "--store", "s"},
 		{"snapshot", "list", "--store", "s", "--scope", "a", "--key", "k"},
 		{"snapshot", "list", "--store", "s", "--scope", "a", "--limit", "0"},
