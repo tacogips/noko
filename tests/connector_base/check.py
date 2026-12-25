@@ -11,7 +11,6 @@ a record. Nothing outside <dir> is written and nothing leaves the machine:
 every name is either mapped to loopback by a grant, answered by an injected
 resolver with a refused address, or is "localhost".
 """
-from concurrent.futures import ThreadPoolExecutor
 from email.utils import formatdate
 import hashlib
 import json
@@ -21,12 +20,12 @@ import re
 import subprocess
 import sys
 import time
-import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from evidence import arguments, credit, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -35,15 +34,6 @@ BEARER = "canary-access-1"
 REFRESH = "canary-refresh-1"
 NOW = 1_000_000_000
 PROCESS_LIMIT = 1800
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 class Run:
@@ -96,7 +86,7 @@ class Case:
         out, err = process.communicate(timeout=PROCESS_LIMIT)
         require(b"canary" not in out + err, "a secret reached the output")
         if code is not None:
-            require(process.returncode == code, f"driver exit {process.returncode}: {err.decode(errors='replace')[-800:]}")
+            exited(process.returncode, code, err)
         return out, err
 
     def drive(self, operation, secrets=None, **values):
@@ -147,7 +137,11 @@ def address_refused(c):
                ["8.8.8.8", "10.0.0.1"], ["10.0.0.1", "8.8.8.8"]]
     for addresses in refused:
         r = c.drive("fetch", resolve={API: addresses}, url=f"https://{API}/x")
-        equal((r["code"], r["delivery"], r["dialed"]), ("Address_Refused", "Not_Sent", []), str(addresses))
+        refusal = (r["code"], r["delivery"], r["dialed"])
+        if addresses == ["127.0.0.1"]:
+            credit(refusal == ("Address_Refused", "Not_Sent", []), {"address_refused/loopback/dialed": lambda:
+                   len(r["dialed"]) == 1 and "127.0.0.1" in str(r["dialed"][0])}, "loopback is not dialed")
+        equal(refusal, ("Address_Refused", "Not_Sent", []), str(addresses))
     r = c.drive("fetch", hosts=["localhost"], url="https://localhost/x")
     equal((r["code"], r["dialed"]), ("Address_Refused", []), "native localhost")
     with c.run.server(script=[reply(302, headers=[("Location", f"https://{OTHER}/y")])]) as api:
@@ -161,7 +155,9 @@ def redirect_credential(c):
             r = c.drive("fetch", grants=[grant(api), grant(other, OTHER)], redirects=3, **bearer())
             equal((r["code"], r["status"], r["hops"], r["body"]), ("None", 200, 1, "there"), "api to other")
             equal(api.header_values("authorization"), [["Bearer " + BEARER]], "api saw the bearer")
-            equal(other.header_values("authorization"), [[]], "other saw no bearer")
+            seen = other.header_values("authorization")
+            credit(seen == [[]], {"redirect_credential/other-host/bearer": lambda: seen == [["Bearer " + BEARER]]},
+                   "other saw no bearer")
     with c.run.server(script=[reply(302, headers=[("Location", f"https://{OTHER}/y")]), reply()]) as api:
         with c.run.server(OTHER, [reply(302, headers=[("Location", f"https://{API}/z")])]) as other:
             r = c.drive("fetch", grants=[grant(api), grant(other, OTHER)], redirects=3, headers=[["X-Trace", "1"], ["Accept", "a/b"]], **bearer())
@@ -322,7 +318,17 @@ def retry_table(c):
     for label, script, values, requests, waits, (code, status) in rows:
         with c.run.server(script=script) as api:
             r = c.drive("fetch", grants=[grant(api)], record_waits=True, **bearer(**values))
-            equal((len(api.requests), r["waits"], r["code"], r["status"]), (requests, waits, code, status), label)
+            got = (len(api.requests), r["waits"], r["code"], r["status"])
+            if label == "POST lost without key":
+                # A complete 503 returns before the retry decision; only a lost response reaches it.
+                wire = [(q["method"], q["path"], q["body"]) for q in api.requests]
+                keys = api.header_values("idempotency-key")
+                once = [("POST", "/x", b"b")]
+                credit(got == (requests, waits, code, status) and wire == once and keys == [[]],
+                       {"retry_table/post-lost-without-key/repeated":
+                        lambda: got == (2, [500], "None", 200) and wire == once * 2 and keys == [[], []]},
+                       "a lost POST is not repeated")
+            equal(got, (requests, waits, code, status), label)
             if label == "429 Retry-After 120":
                 equal(r["retry_after"], 120, label)
             if label == "POST lost without key":
@@ -368,7 +374,10 @@ def single_refresh(c):
     put(c)
     with c.run.server(script=[token_reply(2), token_reply(3)]) as tokens:
         results = acquire_six(c, tokens)
-        equal(len(tokens.requests), 1, "one token request")
+        bodies = [r["body"] for r in tokens.requests]
+        grant_body = ("grant_type=refresh&token=" + REFRESH).encode()
+        credit(len(bodies) == 1, {"single_refresh/six-clients/refreshed-again": lambda:
+               len(bodies) > 1 and set(bodies) == {grant_body}}, "one token request")
         equal({r["status_text"] for r in results}, {"ok"}, "six leases")
         equal(len({(r["access_sha"], r["generation"]) for r in results}), 1, "equal leases")
         equal(results[0]["generation"], 2, "generation")
@@ -426,7 +435,9 @@ def revoke(c):
         r = c.drive("revoke", **acquire_values(c, tokens, revoke_url=url))
         equal(r["status_text"], "ok", "revoke")
         c.finish(holder)
-        equal(inspect(c)["state"], "Revoked", "state after revoke")
+        state = inspect(c)["state"]
+        credit(state == "Revoked", {"revoke/during-refresh/overwritten": lambda:
+               state == "Active" and files_holding(c.dir / "store", b"canary") != []}, "state after revoke")
         equal(files_holding(c.dir / "store", b"canary"), [], "token bytes after revoke")
         equal(c.drive("acquire", **acquire_values(c, tokens))["status_text"], "revoked", "acquire after revoke")
     put(c, "failing")
@@ -499,7 +510,7 @@ def bad_records(c):
     put(c)
     record = c.dir / "store/gmail/work.cred"
     original = record.read_bytes()
-    for label, data, status in (("version 2", original.replace(b"noko-credential 1", b"noko-credential 2"), "record from a newer version"),
+    for label, data, status in (("version 3", original.replace(b"noko-credential 2", b"noko-credential 3"), "record from a newer version"),
                                 ("truncated", original[:-10], "corrupt record"),
                                 ("another account", original.replace(b"account work", b"account home"), "corrupt record")):
         record.write_bytes(data)
@@ -573,22 +584,11 @@ CASES = [get_bearer, tls_refused, address_refused, redirect_credential, redirect
 
 
 def run_cases(driver, noko, directory, names=None):
-    """Runs the cases with at most three at once; returns {name: error} of the failed ones."""
-    run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
-
-    def one(case):
-        start = time.monotonic()
-        try:
-            case(Case(run, case.__name__))
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
-
-    with ThreadPoolExecutor(3) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+    """Runs the chosen cases; returns {name: Failure} of the failed ones."""
+    def setup():
+        run = Run(driver, noko, directory)
+        return lambda name: Case(run, name)
+    return run_suite(CASES, names, setup)
 
 
 # Source rules.
@@ -665,17 +665,14 @@ def proofs(vectors, replay, directory):
 
 
 def main():
-    mode, *args = sys.argv[1:]
-    if mode == "proofs":
-        proofs(*args)
+    self_test()
+    if sys.argv[1:2] == ["proofs"]:
+        if len(sys.argv) != 5:
+            sys.exit(__doc__)
+        proofs(*sys.argv[2:])
         return
-    driver, noko, directory, *names = args
-    failed = run_cases(driver, noko, directory, names or None)
-    for name, error in failed.items():
-        print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    driver, noko, directory, names = arguments(sys.argv[1:], __doc__)
+    report(run_cases(driver, noko, directory, names), len(select(CASES, names)))
 
 
 if __name__ == "__main__":

@@ -130,14 +130,14 @@ entries :: proc(dir: i32) -> ([]string, Status) {
 
 // Replaces the record. Caller holds the lock (except under the seeded defect).
 @(private)
-store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: u64, state: State, g: ^Grant) -> Status {
+store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: u64, state: State, login: Login, g: ^Grant) -> Status {
 	buf, err := make([]u8, MAX_RECORD)
 	if err != nil {return .Memory}
 	defer {
 		mem.zero_explicit(raw_data(buf), len(buf))
 		delete(buf)
 	}
-	data, fits := encode(buf, service, account, generation, state, g)
+	data, fits := encode(buf, service, account, generation, state, login, g)
 	if !fits {return .Too_Large}
 	if !sweep(dir, account) {return .IO}
 	random: [8]u8
@@ -247,9 +247,11 @@ release :: proc(h: ^Held) {
 	h^ = {-1, -1}
 }
 
-// Creates or replaces a record. expect, when set, must equal the current
-// generation (0 when there is no record).
-put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil) -> (generation: u64, st: Status) {
+// Creates or replaces a record with a fresh login. expect, when set, must equal
+// the current generation (0 when there is no record). observed, when set, must be
+// same_sign_in as the record and equal its state and generation. Both are checked
+// under the lock.
+put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil, observed: Maybe(Observed) = nil) -> (generation: u64, st: Status) {
 	grant := g
 	if !valid_name(service) || !valid_name(account) || !grant_ok(&grant) || grant.access == nil {return 0, .Invalid}
 	h := hold(s, service, account, true) or_return
@@ -258,9 +260,19 @@ put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = 
 	defer record_destroy(&current)
 	if lst != .Ok && lst != .Absent {return 0, lst}
 	if want, has := expect.?; has && want != current.generation {return current.generation, .Conflict}
+	// A missing record is left as the zero record: .Absent, 0, no login.
+	if want, has := observed.?; has {
+		now := Observed{current.state, current.generation, current.login}
+		if !same_sign_in(want, now) || want.state != now.state || want.generation != now.generation {
+			return current.generation, .Conflict
+		}
+	}
 	if current.generation >= u64(max(i64)) {return 0, .Too_Large}
 	generation = current.generation + 1
-	st = store_record(s, h.dir, service, account, generation, .Active, &grant)
+	login: Login
+	// The zero login means unknown, so a new sign-in never has it.
+	for login == {} {crypto.rand_bytes(login[:])}
+	st = store_record(s, h.dir, service, account, generation, .Active, login, &grant)
 	return
 }
 
@@ -280,7 +292,7 @@ inspect :: proc(s: ^Store, service, account: string, allocator := context.alloca
 		delete(scopes, allocator)
 		return {}, .Memory
 	}
-	return {state = r.state, generation = r.generation, expires_at = r.grant.expires_at, subject = subject, scopes = scopes}, .Ok
+	return {state = r.state, generation = r.generation, login = r.login, expires_at = r.grant.expires_at, subject = subject, scopes = scopes}, .Ok
 }
 
 summary_destroy :: proc(s: ^Summary, allocator := context.allocator) {
@@ -343,8 +355,13 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 // Calls remote with the tokens first, so that a crash between the two steps
 // cannot leave a live token that nobody can revoke, then writes the revoked
 // state without any secret. With keep_on_failure a failed remote call leaves
-// the record unchanged, so that the revoke can be tried again.
-revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false) -> Status {
+// the record unchanged, so that the revoke can be tried again. observed, when
+// set, is what the caller decided from: a record that is not same_sign_in, or is
+// in another state, is .Conflict and untouched, without a call of remote or
+// rejected_notice. The generation may differ: a refresh of the same sign-in moves
+// it. rejected_notice, when set, is called with ctx, under the lock and before
+// the write, when the record to be revoked is .Rejected.
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false, observed: Maybe(Observed) = nil, rejected_notice: proc(ctx: rawptr) = nil) -> Status {
 	// The seeded defect revokes beside a running refresh, which then writes
 	// its tokens over the revoked record.
 	h, st := hold(s, service, account, false, MUTANT != "revoke_lost")
@@ -353,14 +370,18 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 	r, lst := load(h.dir, service, account, context.allocator)
 	defer record_destroy(&r)
 	if lst != .Ok {return lst}
+	if want, has := observed.?; has {
+		if !same_sign_in(want, {r.state, r.generation, r.login}) || want.state != r.state {return .Conflict}
+	}
 	failed := false
 	if remote != nil && (r.grant.access != nil || r.grant.refresh_key != nil) {
 		view := r.grant
 		failed = !remote(ctx, &view)
 	}
 	if failed && keep_on_failure {return .Remote_Revoke_Failed}
+	if r.state == .Rejected && rejected_notice != nil {rejected_notice(ctx)}
 	kept := Grant{subject = r.grant.subject, scopes = r.grant.scopes, client_id = r.grant.client_id}
-	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, &kept) or_return
+	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, r.login, &kept) or_return
 	return failed ? .Remote_Revoke_Failed : .Ok
 }
 
@@ -383,7 +404,16 @@ view_of :: proc(r: ^Record) -> View {
 lease_of :: proc(r: ^Record) -> (Lease, Status) {
 	access, ok := secret.make_secret(secret.expose(r.grant.access))
 	if !ok {return {}, .Memory}
-	return {access = access, generation = r.generation, expires_at = r.grant.expires_at}, .Ok
+	return {access = access, generation = r.generation, expires_at = r.grant.expires_at, login = r.login}, .Ok
+}
+
+// Whether the record that is about to be used or refreshed is one the caller
+// asked for.
+@(private)
+admit :: proc(a: Acquire, r: ^Record) -> Status {
+	if bound, has := a.bound.?; has && !same_login(bound, r.login) {return .Conflict}
+	if a.allows != nil && !a.allows(a.allows_ctx, r.grant.scopes) {return .Conflict}
+	return .Ok
 }
 
 // The status for a decision that needs neither the lock nor a refresh.
@@ -409,6 +439,9 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire) -> (next: Next, lease:
 	t.before, st = load(t.held.dir, a.service, a.account, context.allocator)
 	if st != .Ok {return .Absent, {}, st}
 	next = decide(view_of(&t.before), a.now(a.ctx), a.rejected, false)
+	if next == .Use || next == .Lock {
+		if st = admit(a, &t.before); st != .Ok {return next, {}, st}
+	}
 	switch next {
 	case .Use:
 		lease, st = lease_of(&t.before)
@@ -442,6 +475,9 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 		if st != .Ok {return {}, st}
 	}
 	next := decide(view_of(&current), a.now(a.ctx), a.rejected, true)
+	if next == .Use || next == .Refresh {
+		if ast := admit(a, &current); ast != .Ok {return {}, ast}
+	}
 	if next == .Use {return lease_of(&current)}
 	if next != .Refresh {return {}, terminal(next)}
 
@@ -465,7 +501,7 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 			client_id      = current.grant.client_id,
 			client_private = current.grant.client_private,
 		}
-		st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Rejected, &kept)
+		st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Rejected, current.login, &kept)
 		return {}, st == .Ok ? .Login_Required : st
 	case .Ok:
 	}
@@ -474,11 +510,11 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if out.refresh_key != nil {fresh.refresh_key = out.refresh_key}
 	fresh.expires_at = out.expires_at
 	if fresh.access == nil || !grant_ok(&fresh) {return {}, .Refresh_Failed}
-	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, &fresh)
+	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, current.login, &fresh)
 	if st != .Ok {return {}, st}
 	access, ok := secret.make_secret(secret.expose(fresh.access))
 	if !ok {return {}, .Memory}
-	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at}, .Ok
+	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at, login = current.login}, .Ok
 }
 
 // Releases everything the attempt holds. Safe at any step and twice.

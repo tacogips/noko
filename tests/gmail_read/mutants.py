@@ -9,16 +9,31 @@ import subprocess
 import sys
 
 import check
+import evidence
 
+# What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
-    "renew_never": ["budget", "lease_moves_in_check", "rejected_token", "rejected_twice", "renewal_during_list"],
-    "renew_forbidden": ["forbidden_kinds"],
-    "mailbox_unbound": ["mailbox_changes_in_page", "other_mailbox"],
-    "short_attachment_id": ["long_ids"],
-    "save_replaces": ["save_file"],
-    "lease_unchecked": ["lease_moves_in_check"],
-    "echo_passed": ["echoed_token", "folded_mailbox_echo", "folded_mime_echo"],
-    "depth_masked": ["mime_depth"],
+    "renew_never": {
+        "budget": "budget/refused-detail/renewal",
+        "lease_moves_in_check": "lease_moves_in_check/refused-list/renewal",
+        "rejected_token": "rejected_token/profile/renewal",
+        "rejected_twice": "rejected_twice/profile/requests",
+        "renewal_during_list": "renewal_during_list/refused-list/renewal",
+    },
+    "renew_forbidden": {"forbidden_kinds": "forbidden_kinds/accessNotConfigured/requests"},
+    "mailbox_unbound": {
+        "mailbox_changes_in_page": "mailbox_changes_in_page/second-page/stored",
+        "other_mailbox": "other_mailbox/next-run/mail-read",
+    },
+    "short_attachment_id": {"long_ids": "long_ids/long-attachment-id/refused"},
+    "save_replaces": {"save_file": "save_file/existing-target/replaced"},
+    "lease_unchecked": {"lease_moves_in_check": "lease_moves_in_check/unproved-page/used"},
+    "echo_passed": {
+        "echoed_token": "echoed_token/plain-snippet/printed",
+        "folded_mailbox_echo": "folded_mailbox_echo/address/stored",
+        "folded_mime_echo": "folded_mime_echo/type/stored",
+    },
+    "depth_masked": {"mime_depth": "mime_depth/seven-levels/shortened"},
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
@@ -33,6 +48,7 @@ def build(directory, name):
 
 
 def main():
+    evidence.self_test()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
@@ -43,15 +59,11 @@ def main():
         print(f"== {label}", flush=True)
         return check.run_cases(drivers[name], drivers[name], directory / label, CASES)
 
-    failed = run("", "clean-before")
-    check.require(not failed, f"clean run failed: {failed}")
-    for name, cases in MUTANTS.items():
-        failed = run(name, name)
-        check.require(sorted(failed) == cases,
-                      f"mutant {name} failed {sorted(failed)}, expected only {cases}: {failed}")
-        print(f"mutant {name} failed {cases} only", flush=True)
-    failed = run("", "clean-after")
-    check.require(not failed, f"clean run failed: {failed}")
+    evidence.expect("none, before", run("", "clean-before"), {})
+    for name, expected in MUTANTS.items():
+        evidence.expect(name, run(name, name), expected)
+        print(f"mutant {name} observed in {sorted(expected)} only", flush=True)
+    evidence.expect("none, after", run("", "clean-after"), {})
 
 
 if __name__ == "__main__":

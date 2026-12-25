@@ -21,13 +21,26 @@ echoed :: proc(data: []u8, token: string, allocator := context.allocator) -> (fo
 		if c == '\\' && i + 1 < len(data) {
 			i += 1
 			switch data[i] {
+			case '"', '\\', '/':
+				c = data[i]
 			case 'b', 'f', 'n', 'r', 't':
 				c = 0
 			case 'u':
 				value, good := hex4(data[i + 1:])
-				c = u8(value) if good && value < 0x80 else 0
-				if good {i += 4}
+				if good {
+					c = u8(value) if value < 0x80 else 0
+					i += 4
+				} else {
+					// Not an escape: both bytes stay, so nothing joins up.
+					plain[n] = '\\'
+					n += 1
+					c = 'u'
+				}
 			case:
+				// Not a JSON escape. A decoder never drops this backslash, and
+				// dropping it would refuse bytes that hold no token.
+				plain[n] = '\\'
+				n += 1
 				c = data[i]
 			}
 		}

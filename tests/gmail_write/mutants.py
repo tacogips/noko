@@ -9,13 +9,22 @@ import subprocess
 import sys
 
 import check
+import evidence
 
+# What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
-    "flag_ignored": ["needs_the_flag"],
-    "wide_scope": ["needs_the_send_scope"],
-    "repeat_unknown": ["lost_answer"],
-    "update_sends": ["draft_change", "drafts_never_send", "upload"],
-    "loss_forgotten": ["upload_lost"],
+    "flag_ignored": {"needs_the_flag": "needs_the_flag/send-message/sent"},
+    "wide_scope": {
+        "needs_the_send_scope": "needs_the_send_scope/modify-only/sent",
+        "send_scope_swapped_in_lock_wait": "send_scope_swapped_in_lock_wait/expired-replacement/refreshed",
+    },
+    "repeat_unknown": {"lost_answer": "lost_answer/send/repeated"},
+    "update_sends": {
+        "draft_change": "draft_change/update/target",
+        "drafts_never_send": "drafts_never_send/update/sent",
+        "upload": "upload/sending-session/piece-sent",
+    },
+    "loss_forgotten": {"upload_lost": "upload_lost/lost-piece/forgotten"},
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
@@ -30,6 +39,7 @@ def build(directory, name):
 
 
 def main():
+    evidence.self_test()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
@@ -40,15 +50,11 @@ def main():
         print(f"== {label}", flush=True)
         return check.run_cases(drivers[name], drivers[name], directory / label, CASES)
 
-    failed = run("", "clean-before")
-    check.require(not failed, f"clean run failed: {failed}")
-    for name, cases in MUTANTS.items():
-        failed = run(name, name)
-        check.require(sorted(failed) == cases,
-                      f"mutant {name} failed {sorted(failed)}, expected only {cases}: {failed}")
-        print(f"mutant {name} failed {cases} only", flush=True)
-    failed = run("", "clean-after")
-    check.require(not failed, f"clean run failed: {failed}")
+    evidence.expect("none, before", run("", "clean-before"), {})
+    for name, expected in MUTANTS.items():
+        evidence.expect(name, run(name, name), expected)
+        print(f"mutant {name} observed in {sorted(expected)} only", flush=True)
+    evidence.expect("none, after", run("", "clean-after"), {})
 
 
 if __name__ == "__main__":

@@ -286,13 +286,14 @@ unsent_status :: proc(code: transport.Code) -> Status {
 	return .Network
 }
 
-// Replaces a refused lease. The old secret is gone before the new one is asked
-// for, and the variable is empty between.
+// Replaces a refused lease with one of the same sign-in: a request must not be
+// sent again to another account. The old secret is gone before the new one is
+// asked for, and the variable is empty between.
 @(private)
 renew :: proc(env: ^Env, p: ^Plan, lease: ^auth.Lease) -> bool {
-	rejected := lease.generation
+	rejected, login := lease.generation, lease.login
 	auth.lease_destroy(lease)
-	fresh, st := google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected)
+	fresh, st := google.lease(env.google_env, p.account, {.Calendar, needed_access(p)}, rejected, login)
 	if st != .Ok {
 		auth.lease_destroy(&fresh)
 		env.sign_in = st

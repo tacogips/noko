@@ -1,8 +1,10 @@
 // Replays traces of odin/connectors/google/signin.qnt against a real store,
 // real loopback listeners and the production sign-in, refresh and revoke
 // procedures. Env.post answers for Google. After every step the record's state,
-// generation and scopes, the lock owner and both listeners must match the
-// model. docs/migration/noko-google-auth.md, section 7, gives the mapping.
+// generation, scopes and login, the lock owner and both listeners must match the
+// model. The model numbers the logins; the store draws them at random, so the
+// replay checks that equal numbers mean the same login and new numbers a new
+// one. docs/migration/noko-google-auth.md, section 7, gives the mapping.
 //
 // usage: replay <private scratch directory> <trace.itf.json>...
 package main
@@ -62,6 +64,7 @@ World :: struct {
 	refreshes: int,
 	revoker:   Player,
 	players:   [2]Player,
+	logins:    map[int]auth.Login, // the real login behind each number of the model
 }
 
 fail :: proc(where_: string, what: string, args: ..any) -> ! {
@@ -146,6 +149,31 @@ record_scopes :: proc(w: ^World) -> (auth.State, u64, string) {
 	if st == .Absent {return .Absent, 0, ""}
 	if st != .Ok {fail("record", "%v", st)}
 	return sum.state, sum.generation, sum.scopes
+}
+
+record_login :: proc(w: ^World) -> auth.Login {
+	sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT)
+	if st == .Absent {return {}}
+	if st != .Ok {fail("record", "%v", st)}
+	return sum.login
+}
+
+// The record's login changed exactly when the model's did.
+compare_login :: proc(w: ^World, number: int, where_: string) {
+	got := record_login(w)
+	if number == 0 {
+		if got != {} {fail(where_, "a login without a record")}
+		return
+	}
+	if want, known := w.logins[number]; known {
+		if got != want {fail(where_, "the login of %d changed", number)}
+		return
+	}
+	if got == {} {fail(where_, "no login for %d", number)}
+	for _, earlier in w.logins {
+		if got == earlier {fail(where_, "login %d reuses an earlier one", number)}
+	}
+	w.logins[number] = got
 }
 
 // The model's service names as the exact scope text that Google would name.
@@ -318,6 +346,8 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 		auth.lease_destroy(&lease)
 		abandon(p)
 		// A refresh writes a token that is fresh for the current clock.
+	case "logout":
+		expect(where_, google.logout(&w.revoker.env, ACCOUNT), .Ok)
 	case "revoke":
 		w.revoker.answer = arg
 		expect(where_, google.revoke(&w.revoker.env, ACCOUNT), arg == "gone" ? .Ok : .Revoke_Failed)
@@ -367,6 +397,7 @@ compare :: proc(w: ^World, state: json.Object, where_: string) {
 	if want := text_of(record["state"]); want != names[got_state] {fail(where_, "state %s, model %s", names[got_state], want)}
 	if want := integer(record["gen"]); u64(want) != generation {fail(where_, "generation %d, model %d", generation, want)}
 	if want := concrete(names_of(record["scopes"])); want != scopes {fail(where_, "scopes %q, model %q", scopes, want)}
+	compare_login(w, integer(record["login"]), where_)
 	if want := integer(state["refreshes"]); want != w.refreshes {fail(where_, "refreshes %d, model %d", w.refreshes, want)}
 	owner := integer(state["owner"])
 	if lock_is_free(w) != (owner == -1) {fail(where_, "lock does not match owner %d", owner)}

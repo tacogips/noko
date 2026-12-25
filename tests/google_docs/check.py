@@ -9,7 +9,6 @@ Every secret starts with "canary-"; none may reach output or a file other than
 the credential record. The TLS servers listen on 127.0.0.1 only. The shipped
 noko never gets a credential record, because it would then contact Google.
 """
-from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -17,12 +16,12 @@ from pathlib import Path
 import subprocess
 import sys
 import time
-import traceback
 from urllib.parse import parse_qsl
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from evidence import arguments, credit, ended, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -90,15 +89,6 @@ ROUTES = [
      V + "/files/f1/revisions/n1?alt=media"),
 ]
 MEDIA = {"files download", "files export", "revisions download"}
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 def error_of(err):
@@ -180,8 +170,9 @@ class Case:
     def finish(self, process, code=0):
         out, err = process.communicate(timeout=PROCESS_LIMIT)
         self.output += out + err
-        require(process.returncode == code,
-                f"exit {process.returncode}, want {code}: {(out + err).decode(errors='replace')[-800:]}")
+        self.code = ended(process.returncode, out + err, code)
+        if code is not None:
+            exited(process.returncode, code, out + err)
         return out, err
 
     def put(self, scopes=ALL_SCOPES, state="active", expires_at=None):
@@ -191,12 +182,21 @@ class Case:
     def gdocs(self, *args, code=0, **values):
         return self.finish(self.start("run", args=list(args), **values), code)
 
+    def observe(self, *args, **values):
+        """A run whose outcome the case judges itself; returns (exit, out, err)."""
+        out, err = self.gdocs(*args, code=None, **values)
+        return self.code, out, err
+
     def fails(self, args, code, name, text=None):
         """The command fails with this exit and error code and prints nothing."""
-        out, err = self.gdocs(*args, code=code)
+        return self.refusal(args, self.observe(*args), code, name, text)
+
+    def refusal(self, args, ran, code, name, text=None):
+        got, out, err = ran
+        exited(got, code, out + err)
         equal(out, b"", f"{args}: output of a failure")
         error = error_of(err)
-        equal(error["code"], name, f"{args}: {error}")
+        require(error["code"] == name, f"error code {error['code']}, want {name}", f"{args}: {error}")
         if text is not None:
             require(text in error["message"], f"{args}: {error}")
         return error
@@ -221,11 +221,41 @@ def bearers(server):
     return server.header_values("authorization")
 
 
+def another_sign_in(c, scopes=ALL_SCOPES):
+    """A new login of the same account with the same scopes and another token."""
+    c.finish(c.start("put", dict(SECRETS, access="canary-access-b"), scopes=" ".join(sorted(scopes)), state="active",
+                     expires_at=int(time.time()) + 3600))
+
+
+def switched_on_page_two(c):
+    """A second page is refused while another sign-in takes the account. No page
+    is asked for with it, and no part of the list is printed."""
+    c.put()
+
+    def script(request):
+        if "pageToken=" not in request["path"]:
+            return reply(body=b'{"nextPageToken":"n"}')
+        another_sign_in(c)
+        return reply(401)
+
+    c.api = script
+    c.fails(["files", "list", "--page-all"], 4, "AUTH_REQUIRED", "replaced")
+    equal(bearers(c.servers[DRIVE]), [["Bearer canary-access-0"]] * 2, "no request of the other sign-in")
+    equal(len(c.servers[OAUTH].requests), 0, "no refresh of the other sign-in")
+
+
 def routes(c):
     c.put()
     source = c.dir / "input.json"
     source.write_bytes(BODY)
     equal(len(ROUTES), 26, "routes")
+    # A range with a slash and nothing that a URL refuses: sent raw, it reaches
+    # the wire as one more path segment.
+    code, out, _ = c.observe("values", "get", "--spreadsheet-id", "s1", "--range", "A1/B2")
+    sent = [r["path"] for r in c.servers[SHEETS].requests]
+    credit(sent == [SHEET + "/values/A1%2FB2"],
+           {"routes/values-get-slash/path": lambda: sent == [SHEET + "/values/A1/B2"]}, "the encoded range")
+    equal((code, out), (0, b'{"ok":1}\n'), "a range with a slash")
     for words, options, host, method, target in ROUTES:
         before = {h: len(c.servers[h].requests) for h in APIS}
         args = words.split() + [str(source) if x == "INPUT" else x for x in options]
@@ -277,8 +307,12 @@ def pages(c):
     equal(sent(0), [V + "/files", V + "/files?pageToken=a%2B%2F%3D%26b", V + "/files?pageToken=c2"], "cursors")
 
     c.answer(reply(body=one), reply(body=two), reply(body=three))
-    out, _ = c.gdocs(*listing, "--max-pages", "2")
-    equal(out, b'{"nextPageToken":"c2","pages":[' + one + b"," + two + b"]}\n", "the page limit keeps the cursor")
+    code, out, _ = c.observe(*listing, "--max-pages", "2")
+    limited = b'"pages":[' + one + b"," + two + b"]}\n"
+    credit(out == b'{"nextPageToken":"c2",' + limited,
+           {"pages/page-limit/cursor": lambda: (code, out, len(sent(3))) == (0, b'{"nextPageToken":null,' + limited, 2)},
+           "the page limit keeps the cursor")
+    equal(code, 0, "exit of the page limit")
     equal(len(sent(3)), 2, "two requests")
 
     c.answer(reply(body=three))
@@ -378,8 +412,12 @@ def save(c):
 
     connections = c.connections()
     target.write_bytes(b"old")
-    c.fails([*DOWNLOAD, "--output", str(target)], 2, "OUTPUT_EXISTS", "--overwrite")
-    equal(target.read_bytes(), b"old", "the file stayed")
+    again = [*DOWNLOAD, "--output", str(target)]
+    ran = c.observe(*again)
+    credit(ran[0] == 2 and target.read_bytes() == b"old",
+           {"save/existing-target/replaced": lambda: ran[:2] == (0, b'{"bytes":3145728}\n')
+            and target.read_bytes() == data}, "the file stayed")
+    c.refusal(again, ran, 2, "OUTPUT_EXISTS", "--overwrite")
     link = c.dir / "link"
     link.symlink_to(c.dir / "elsewhere")
     folder = c.dir / "folder"
@@ -421,8 +459,11 @@ def show(c):
     c.answer(reply(body=text))
     out, _ = c.gdocs(*DOWNLOAD)
     equal(out, text, "exact text")
-    c.answer(reply(body=b"\xff\xfe" + os.urandom(64)))
-    c.fails(DOWNLOAD, 2, "OUTPUT_REQUIRED", "--output")
+    binary = b"\xff\xfe" + os.urandom(64)
+    c.answer(reply(body=binary))
+    ran = c.observe(*DOWNLOAD)
+    credit(ran[:2] == (2, b""), {"show/binary/printed": lambda: ran[:2] == (0, binary)}, "binary is not shown")
+    c.refusal(DOWNLOAD, ran, 2, "OUTPUT_REQUIRED", "--output")
 
 
 def sizes(c):
@@ -465,8 +506,11 @@ def renewed(c):
 
     c.answer(reply(401))
     sent, refreshed = len(drive.requests), len(token)
-    c.fails(about, 4, "AUTH_REQUIRED", LOGIN)
-    equal((len(drive.requests) - sent, len(token) - refreshed), (2, 1), "two requests and one refresh")
+    ran = c.observe(*about)
+    delta = (len(drive.requests) - sent, len(token) - refreshed)
+    credit(delta == (2, 1), {"renewed/always-refused/requests": lambda: ran[0] == 4 and delta == (3, 2)},
+           "two requests and one refresh")
+    c.refusal(about, ran, 4, "AUTH_REQUIRED", LOGIN)
 
 
 def due(c):
@@ -521,7 +565,11 @@ def echo(c):
     escaped = b'{"a":"canary\\u002daccess\\u002d0"}'
     for body in (b'{"a":"canary-access-0"}', escaped, b'{"canary\\u002daccess-0":1}'):
         c.answer(reply(body=body))
-        c.fails(["about", "get"], 2, "REDACTION_FAILURE")
+        ran = c.observe("about", "get")
+        if body == escaped:
+            credit(ran[:2] == (2, b""), {"echo/escaped-value/printed": lambda: ran[:2] == (0, escaped + b"\n")},
+                   "an escaped echo")
+        c.refusal(["about", "get"], ran, 2, "REDACTION_FAILURE")
     c.answer(reply(body=b'{"nextPageToken":"n"}'), reply(body=escaped))
     c.fails(["files", "list", "--page-all"], 2, "REDACTION_FAILURE")
     for body in (b"text canary-access-0 text", escaped):
@@ -591,43 +639,22 @@ def shipped(c):
     equal(list(home.iterdir()), [], "HOME stayed empty")
 
 
-CASES = [routes, document, pages, body, save, replace, show, sizes, renewed, due, statuses, echo, sign_in, cancel,
-         shipped]
+CASES = [routes, document, pages, body, save, replace, show, sizes, renewed, switched_on_page_two, due, statuses,
+         echo, sign_in, cancel, shipped]
 
 
 def run_cases(driver, noko, directory, names=None, cases=CASES):
-    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
-    run = Run(driver, noko, directory)
-    chosen = [f for f in cases if names is None or f.__name__ in names]
-
-    def one(case):
-        start = time.monotonic()
-        context = None
-        try:
-            context = Case(run, case.__name__)
-            case(context)
-            context.scan()
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-        finally:
-            if context:
-                context.close()
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
-
-    with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+    """Runs the chosen cases; returns {name: Failure} of the failed ones."""
+    def setup():
+        run = Run(driver, noko, directory)
+        return lambda name: Case(run, name)
+    return run_suite(cases, names, setup)
 
 
 def main():
-    _, driver, noko, directory, *names = sys.argv[1:]
-    failed = run_cases(driver, noko, directory, names or None)
-    for name, error in failed.items():
-        print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    self_test()
+    driver, noko, directory, names = arguments(sys.argv[1:], __doc__)
+    report(run_cases(driver, noko, directory, names), len(select(CASES, names)))
 
 
 if __name__ == "__main__":

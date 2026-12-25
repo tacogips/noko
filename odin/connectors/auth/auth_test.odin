@@ -59,11 +59,14 @@ names :: proc(t: ^testing.T) {
 records_round_trip_and_refuse_damage :: proc(t: ^testing.T) {
 	g := Grant{subject = "me@example.test", scopes = "a b", client_id = "cid", access = token(t, "acc"), refresh_key = token(t, "ref"), expires_at = 1766650000}
 	buf: [4096]u8
-	data, ok := encode(buf[:], "gmail", "work", 7, .Active, &g)
+	login := Login{0 = 0xab, 15 = 0x01}
+	data, ok := encode(buf[:], "gmail", "work", 7, .Active, login, &g)
 	testing.expect(t, ok)
+	testing.expect(t, strings.has_prefix(string(data), "noko-credential 2\ngeneration 7\nstate active\nlogin ab000000000000000000000000000001\nservice gmail\n"))
 	r, st := decode(data, "gmail", "work", context.temp_allocator)
 	testing.expect_value(t, st, Status.Ok)
 	testing.expect_value(t, r.generation, 7)
+	testing.expect_value(t, r.login, login)
 	testing.expect_value(t, r.grant.subject, "me@example.test")
 	testing.expect_value(t, secret.expose(r.grant.access), "acc")
 	testing.expect_value(t, secret.expose(r.grant.refresh_key), "ref")
@@ -78,8 +81,25 @@ records_round_trip_and_refuse_damage :: proc(t: ^testing.T) {
 	check(t, text, "gmail", "home", .Corrupt)
 	check(t, text, "other", "work", .Corrupt)
 	for cut in 1 ..< len(text) {check(t, text[:cut], "gmail", "work", .Corrupt)}
-	newer, _ := strings.replace(text, "noko-credential 1", "noko-credential 2", 1, context.temp_allocator)
+	newer, _ := strings.replace(text, "noko-credential 2", "noko-credential 3", 1, context.temp_allocator)
 	check(t, newer, "gmail", "work", .Too_New)
+	// The first format has no login line and is read with the zero login.
+	old, _ := strings.replace(text, "noko-credential 2", "noko-credential 1", 1, context.temp_allocator)
+	check(t, old, "gmail", "work", .Corrupt)
+	old, _ = strings.replace(old, "login ab000000000000000000000000000001\n", "", 1, context.temp_allocator)
+	legacy, lst := decode(transmute([]u8)old, "gmail", "work", context.temp_allocator)
+	testing.expect_value(t, lst, Status.Ok)
+	testing.expect_value(t, legacy.login, Login{})
+	record_destroy(&legacy, context.temp_allocator)
+	missing, _ := strings.replace(text, "login ab000000000000000000000000000001\n", "", 1, context.temp_allocator)
+	check(t, missing, "gmail", "work", .Corrupt)
+	for bad in ([]string{"ab00000000000000000000000000000", "AB000000000000000000000000000001", "gb000000000000000000000000000001"}) {
+		broken, _ := strings.replace(text, "ab000000000000000000000000000001", bad, 1, context.temp_allocator)
+		check(t, broken, "gmail", "work", .Corrupt)
+	}
+	// Two records without a login are never known to be the same sign-in.
+	testing.expect(t, !same_login({}, {}))
+	testing.expect(t, same_login(login, login) && !same_login(login, {}))
 	check(t, fmt.tprintf("%sx\n", text), "gmail", "work", .Corrupt)
 	swapped, _ := strings.replace(text, "access acc\nrefresh ref\n", "refresh ref\naccess acc\n", 1, context.temp_allocator)
 	check(t, swapped, "gmail", "work", .Corrupt)
@@ -88,7 +108,7 @@ records_round_trip_and_refuse_damage :: proc(t: ^testing.T) {
 	empty, _ := strings.replace(text, "access acc", "access ", 1, context.temp_allocator)
 	check(t, empty, "gmail", "work", .Corrupt)
 	small: [40]u8
-	_, fits := encode(small[:], "gmail", "work", 7, .Active, &g)
+	_, fits := encode(small[:], "gmail", "work", 7, .Active, login, &g)
 	testing.expect(t, !fits)
 }
 
@@ -197,6 +217,216 @@ store_lifecycle :: proc(t: ^testing.T) {
 	sum, ist = inspect(&s, "gmail", "work")
 	testing.expect_value(t, sum.state, State.Rejected)
 	summary_destroy(&sum)
+
+	a.account = "other"
+	logins_follow_the_sign_in(t, &s, a, &r)
+	a.account = "bound"
+	admitted_records_only(t, &s, a, &r)
+	revoke_only_what_was_seen(t, &s, &r)
+	records_without_a_login_match_nothing(t, &s, path)
+}
+
+// These run inside store_lifecycle, so that the test count of the gate stays.
+
+@(private = "file")
+observed :: proc(t: ^testing.T, s: ^Store, account: string) -> Observed {
+	sum, st := inspect(s, "gmail", account, context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
+	return {sum.state, sum.generation, sum.login}
+}
+
+@(private = "file")
+logins_follow_the_sign_in :: proc(t: ^testing.T, s: ^Store, base: Acquire, r: ^Refresher) {
+	g := Grant{access = token(t, "first-access"), refresh_key = token(t, "first-refresh"), expires_at = 10}
+	_, st := put(s, "gmail", "other", g, observed = Observed{})
+	testing.expect_value(t, st, Status.Ok)
+	first := observed(t, s, "other")
+	testing.expect(t, first.login != {})
+
+	// A refresh, a rejection and a revoke keep the login.
+	a := base
+	a.rejected = 0
+	r.result = .Ok
+	lease, ast := acquire(s, a)
+	testing.expect_value(t, ast, Status.Ok)
+	testing.expect_value(t, lease.login, first.login)
+	testing.expect_value(t, observed(t, s, "other").login, first.login)
+	a.rejected = lease.generation
+	lease_destroy(&lease)
+	r.result = .Rejected
+	_, ast = acquire(s, a)
+	testing.expect_value(t, ast, Status.Login_Required)
+	testing.expect_value(t, observed(t, s, "other").login, first.login)
+	testing.expect_value(t, revoke(s, "gmail", "other", nil, nil), Status.Ok)
+	testing.expect_value(t, observed(t, s, "other").login, first.login)
+
+	// A logout and a new login reuse generation 1. The login tells them apart.
+	testing.expect_value(t, delete_account(s, "gmail", "other"), Status.Ok)
+	gen, pst := put(s, "gmail", "other", g)
+	testing.expect_value(t, pst, Status.Ok)
+	testing.expect_value(t, gen, 1)
+	second := observed(t, s, "other")
+	testing.expect(t, second.login != first.login && second.login != {})
+	_, pst = put(s, "gmail", "other", g, observed = Observed{.Active, 1, first.login})
+	testing.expect_value(t, pst, Status.Conflict)
+	testing.expect_value(t, observed(t, s, "other"), second)
+	_, pst = put(s, "gmail", "other", g, observed = Observed{})
+	testing.expect_value(t, pst, Status.Conflict)
+	_, pst = put(s, "gmail", "other", g, observed = second)
+	testing.expect_value(t, pst, Status.Ok)
+	r.result = .Ok
+}
+
+@(private = "file")
+admitted_records_only :: proc(t: ^testing.T, s: ^Store, base: Acquire, r: ^Refresher) {
+	needed := "send"
+	allows :: proc(ctx: rawptr, scopes: string) -> bool {
+		return strings.contains(scopes, (^string)(ctx)^)
+	}
+	stale := Grant{scopes = "send", access = token(t, "bound-access"), refresh_key = token(t, "bound-refresh"), expires_at = 10}
+	_, st := put(s, "gmail", "bound", stale)
+	testing.expect_value(t, st, Status.Ok)
+	first := observed(t, s, "bound")
+	a := base
+	a.rejected = 0
+	a.allows, a.allows_ctx = allows, &needed
+	r.result = .Ok
+	calls := r.calls
+
+	// Another login with the same scopes, before the record is read and while the
+	// lock is awaited: nothing is refreshed.
+	_, st = put(s, "gmail", "bound", stale)
+	testing.expect_value(t, st, Status.Ok)
+	a.bound = first.login
+	_, ast := acquire(s, a)
+	testing.expect_value(t, ast, Status.Conflict)
+	a.bound = observed(t, s, "bound").login
+	attempt: Attempt
+	next, early, bst := attempt_begin(&attempt, s, a)
+	lease_destroy(&early)
+	testing.expect_value(t, bst, Status.Ok)
+	testing.expect_value(t, next, Next.Lock)
+	_, st = put(s, "gmail", "bound", stale)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, attempt_lock(&attempt), Status.Ok)
+	swapped, fst := attempt_finish(&attempt)
+	lease_destroy(&swapped)
+	testing.expect_value(t, fst, Status.Conflict)
+	attempt_abandon(&attempt)
+	a.bound = Login{}
+	_, ast = acquire(s, a)
+	testing.expect_value(t, ast, Status.Conflict)
+
+	// The scopes of the record that supplies the token decide, again after the lock.
+	a.bound = nil
+	next, early, bst = attempt_begin(&attempt, s, a)
+	lease_destroy(&early)
+	testing.expect_value(t, next, Next.Lock)
+	narrow := stale
+	narrow.scopes = "read"
+	_, st = put(s, "gmail", "bound", narrow)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect_value(t, attempt_lock(&attempt), Status.Ok)
+	swapped, fst = attempt_finish(&attempt)
+	lease_destroy(&swapped)
+	testing.expect_value(t, fst, Status.Conflict)
+	attempt_abandon(&attempt)
+	_, ast = acquire(s, a)
+	testing.expect_value(t, ast, Status.Conflict)
+	testing.expect_value(t, r.calls, calls)
+	narrow.expires_at = 0
+	_, st = put(s, "gmail", "bound", narrow)
+	_, ast = acquire(s, a)
+	testing.expect_value(t, ast, Status.Conflict)
+}
+
+// Two valid records of the first format with one account, state, generation and
+// scopes, told apart by their tokens only.
+@(private = "file")
+records_without_a_login_match_nothing :: proc(t: ^testing.T, s: ^Store, root: string) {
+	RECORD_A :: "noko-credential 1\ngeneration 1\nstate active\nservice gmail\naccount legacy\n" +
+		"subject \nscopes send\nclient-id cid\nclient-private \nexpires-at 0\naccess legacy-access-a\nrefresh legacy-refresh-a\nend\n"
+	path := fmt.tprintf("%s/gmail/legacy.cred", root)
+	install :: proc(t: ^testing.T, path, text: string) {
+		err := os.write_entire_file(path, text, os.Permissions{.Read_User, .Write_User})
+		testing.expect(t, err == nil)
+		testing.expect(t, os.change_mode(path, os.Permissions{.Read_User, .Write_User}) == nil)
+	}
+	b, _ := strings.replace_all(RECORD_A, "-a\n", "-b\n", context.temp_allocator)
+	testing.expect(t, b != RECORD_A)
+
+	install(t, path, RECORD_A)
+	seen := observed(t, s, "legacy")
+	testing.expect_value(t, seen, Observed{state = .Active, generation = 1})
+	install(t, path, b)
+	testing.expect_value(t, observed(t, s, "legacy"), seen)
+
+	g := Grant{scopes = "send", access = token(t, "consent-access")}
+	_, pst := put(s, "gmail", "legacy", g, observed = seen)
+	testing.expect_value(t, pst, Status.Conflict)
+	calls := 0
+	counting :: proc(ctx: rawptr, g: ^Grant) -> bool {
+		(^int)(ctx)^ += 1
+		return true
+	}
+	testing.expect_value(t, revoke(s, "gmail", "legacy", counting, &calls, true, seen), Status.Conflict)
+	testing.expect_value(t, calls, 0)
+	kept, rerr := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+	testing.expect_value(t, string(kept), b)
+
+	// Logout and a new sign-in is the way forward, and a caller that names no
+	// observation is unchanged.
+	testing.expect_value(t, delete_account(s, "gmail", "legacy"), Status.Ok)
+	_, pst = put(s, "gmail", "legacy", g, observed = Observed{})
+	testing.expect_value(t, pst, Status.Ok)
+	install(t, path, RECORD_A)
+	_, pst = put(s, "gmail", "legacy", g, 1)
+	testing.expect_value(t, pst, Status.Ok)
+}
+
+@(private = "file")
+revoke_only_what_was_seen :: proc(t: ^testing.T, s: ^Store, r: ^Refresher) {
+	counting :: proc(ctx: rawptr, g: ^Grant) -> bool {
+		(^int)(ctx)^ += 1
+		return true
+	}
+	calls := 0
+	g := Grant{access = token(t, "seen-access"), refresh_key = token(t, "seen-refresh"), expires_at = 10}
+	refused :: proc(t: ^testing.T, s: ^Store, want: Observed, calls: ^int, remote: Revoke_Proc, loc := #caller_location) {
+		now := observed(t, s, "seen")
+		testing.expect_value(t, revoke(s, "gmail", "seen", remote, calls, true, want), Status.Conflict, loc = loc)
+		testing.expect_value(t, calls^, 0, loc = loc)
+		testing.expect_value(t, observed(t, s, "seen"), now, loc = loc)
+	}
+	_, st := put(s, "gmail", "seen", g)
+	testing.expect_value(t, st, Status.Ok)
+	// A rejected sign-in that another login replaced, and an active one.
+	r.result = .Rejected
+	_, ast := acquire(s, {service = "gmail", account = "seen", now = clock, refresh = refresh_fixture, ctx = r})
+	testing.expect_value(t, ast, Status.Login_Required)
+	rejected := observed(t, s, "seen")
+	_, st = put(s, "gmail", "seen", g)
+	refused(t, s, rejected, &calls, nil)
+	active := observed(t, s, "seen")
+	_, st = put(s, "gmail", "seen", g)
+	refused(t, s, active, &calls, counting)
+	// The same generation after a logout.
+	testing.expect_value(t, delete_account(s, "gmail", "seen"), Status.Ok)
+	_, st = put(s, "gmail", "seen", g)
+	old := observed(t, s, "seen")
+	testing.expect_value(t, delete_account(s, "gmail", "seen"), Status.Ok)
+	_, st = put(s, "gmail", "seen", g)
+	testing.expect_value(t, observed(t, s, "seen").generation, old.generation)
+	refused(t, s, old, &calls, counting)
+	// A refresh of the same login moves the generation only: still revoked.
+	held := observed(t, s, "seen")
+	r.result = .Ok
+	lease, lst := acquire(s, {service = "gmail", account = "seen", now = clock, refresh = refresh_fixture, ctx = r})
+	testing.expect_value(t, lst, Status.Ok)
+	lease_destroy(&lease)
+	testing.expect_value(t, revoke(s, "gmail", "seen", counting, &calls, true, held), Status.Ok)
+	testing.expect_value(t, calls, 1)
 }
 
 @(test)

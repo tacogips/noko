@@ -21,6 +21,10 @@ an_echoed_token_is_found_as_written_or_escaped :: proc(t: ^testing.T) {
 		{`{"s":"ya29.a\/b_c"}`, false},
 		{`{"s":"ya29.a\u00e9b-c"}`, false},
 		{`{"s":"\u00"}`, false},
+		// A backslash before a byte that JSON does not escape is kept.
+		{`{"s":"ya29\.a/b-c"}`, false},
+		{`ya29.a/b\-c`, false},
+		{`ya29.a/b\u-c`, false},
 		{``, false},
 	}
 	for c in cases {

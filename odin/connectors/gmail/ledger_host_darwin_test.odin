@@ -6,11 +6,15 @@ package gmail
 // host ledger is empty after each one and the durable charges are exact. The
 // tests in ledger_darwin_test.odin call these.
 
+import "core:c"
 import "core:fmt"
 import "core:net"
 import "core:strings"
+import "core:sync"
+import "core:sys/posix"
 import "core:testing"
 import "core:thread"
+import "core:time"
 
 @(private)
 HOST_NOW :: 10
@@ -100,6 +104,14 @@ reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
 _Socket :: net.TCP_Socket
 @(private = "file")
 _Worker :: thread.Thread
+@(private = "file")
+_Lock :: sync.Mutex
+@(private = "file")
+_Span :: time.Duration
+@(private = "file")
+_Count :: c.int
+@(private = "file")
+_Fd :: posix.FD
 _ :: fmt
 
 when FIXTURE {
@@ -131,30 +143,84 @@ when FIXTURE {
 	@(private = "file")
 	FAILURE := `{}`
 
+	// A client that stalls this long loses its connection.
+	@(private = "file")
+	IO_LIMIT :: 30 * time.Second
+
+	// The bound of each wait of the test client and of the test itself: connect,
+	// the whole send, the whole receive and each state of the worker. Progress
+	// does not restart it.
+	@(private = "file")
+	CLIENT_LIMIT :: 10 * time.Second
+
+	// One worker answers loopback connections until provider_stop. Every socket
+	// is non-blocking and every wait looks at stop, so no state of a client can
+	// keep the worker. The thread that started the provider owns it.
 	@(private = "file")
 	Provider :: struct {
 		listener:  net.TCP_Socket,
+		listening: bool, // the listener is open; only the owner uses it
 		port:      int,
 		worker:    ^thread.Thread,
-		fail_from: string, // a target holding this text answers 500
+		joins:     int, // workers destroyed; only the owner uses it
+		stop:      bool, // atomic
+		hold:      bool, // atomic: leave connections queued
+		broken:    bool, // atomic: make the next accept fail
+		failed:    bool, // atomic: the worker gave up and serves nothing more
+		accepted:  int, // atomic
+		closed:    int, // atomic
+		consumed:  int, // atomic: bytes of request heads read
+		lock:      sync.Mutex, // guards the three fields below
+		fail_from: string, // a target holding this text answers 500; lifetime: a literal
 		requests:  int,
 		bytes:     int,
 	}
 
-	// Answers one connection. False ends the provider.
 	@(private = "file")
-	provider_answer :: proc(p: ^Provider, client: net.TCP_Socket) -> bool {
+	provider_fail :: proc(p: ^Provider, target: string) {
+		sync.guard(&p.lock)
+		p.fail_from = target
+	}
+
+	@(private = "file")
+	provider_totals :: proc(p: ^Provider) -> (requests, bytes: int) {
+		sync.guard(&p.lock)
+		return p.requests, p.bytes
+	}
+
+	@(private = "file")
+	provider_failing :: proc(p: ^Provider) -> bool {
+		sync.guard(&p.lock)
+		return len(p.fail_from) > 0
+	}
+
+	@(private = "file")
+	given_up :: proc(p: ^Provider, since: time.Tick) -> bool {
+		return sync.atomic_load(&p.stop) || time.tick_since(since) > IO_LIMIT
+	}
+
+	// Reads one request head and answers it. A head that never completes is not
+	// answered and not counted.
+	@(private = "file")
+	provider_answer :: proc(p: ^Provider, client: net.TCP_Socket) {
 		buf: [8192]u8
 		n := 0
+		start := time.tick_now()
 		for n < len(buf) && !strings.contains(string(buf[:n]), "\r\n\r\n") {
+			if given_up(p, start) {return}
 			got, rerr := net.recv_tcp(client, buf[n:])
-			if rerr != nil || got <= 0 {break}
+			if rerr == .Would_Block {
+				time.sleep(time.Millisecond)
+				continue
+			}
+			if rerr != nil || got <= 0 {return}
 			n += got
+			sync.atomic_add(&p.consumed, got)
 		}
 		head := string(buf[:n])
-		if strings.has_prefix(head, "GET /quit ") {return false}
 		line := head[:max(strings.index(head, " HTTP/"), 0)]
 		status, body := 200, FAILURE
+		sync.lock(&p.lock)
 		switch {
 		case len(p.fail_from) > 0 && strings.contains(line, p.fail_from):
 			status = 500
@@ -185,46 +251,289 @@ when FIXTURE {
 		// Counted before the reply, so the client reads settled totals.
 		p.requests += 1
 		p.bytes += len(body)
+		sync.unlock(&p.lock)
 		reply: [1024]u8
 		text := fmt.bprintf(reply[:], "HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", status, len(body), body)
-		net.send_tcp(client, transmute([]u8)text)
-		return true
-	}
-
-	@(private = "file")
-	provider_serve :: proc(p: ^Provider) {
-		for {
-			client, _, aerr := net.accept_tcp(p.listener)
-			if aerr != nil {return}
-			more := provider_answer(p, client)
-			net.close(client)
-			if !more {return}
+		data := transmute([]u8)text
+		sent := 0
+		for sent < len(data) {
+			if given_up(p, start) {return}
+			wrote, serr := net.send_tcp(client, data[sent:])
+			sent += wrote
+			if serr == .Would_Block {
+				time.sleep(time.Millisecond)
+				continue
+			}
+			if serr != nil {return}
 		}
 	}
 
 	@(private = "file")
+	provider_serve :: proc(p: ^Provider) {
+		for !sync.atomic_load(&p.stop) {
+			broken := sync.atomic_load(&p.broken)
+			if !broken && sync.atomic_load(&p.hold) {
+				time.sleep(time.Millisecond)
+				continue
+			}
+			client: net.TCP_Socket
+			if !broken {
+				aerr: net.Accept_Error
+				client, _, aerr = net.accept_tcp(p.listener)
+				if aerr == .Would_Block {
+					time.sleep(time.Millisecond)
+					continue
+				}
+				broken = aerr != nil
+			}
+			if broken {
+				sync.atomic_store(&p.failed, true)
+				return
+			}
+			sync.atomic_add(&p.accepted, 1)
+			if net.set_blocking(client, false) == nil {provider_answer(p, client)}
+			net.close(client)
+			sync.atomic_add(&p.closed, 1)
+		}
+	}
+
+	// A failed start leaves p as provider_stop accepts it.
+	@(private = "file")
 	provider_start :: proc(t: ^testing.T, p: ^Provider) {
 		listener, lerr := net.listen_tcp({address = net.IP4_Loopback, port = 0})
 		if lerr != nil {testing.fail_now(t, "cannot listen on loopback")}
+		p.listener, p.listening = listener, true
 		bound, berr := net.bound_endpoint(listener)
-		if berr != nil {testing.fail_now(t, "cannot read the loopback port")}
-		p.listener = listener
+		if berr != nil || net.set_blocking(listener, false) != nil {
+			provider_stop(p)
+			testing.fail_now(t, "cannot set up the loopback listener")
+		}
 		p.port = bound.port
 		// lifetime: p is the caller's, which joins the worker in provider_stop.
 		p.worker = thread.create_and_start_with_poly_data(p, provider_serve)
-		if p.worker == nil {testing.fail_now(t, "cannot start the provider")}
+		if p.worker == nil {
+			provider_stop(p)
+			testing.fail_now(t, "cannot start the provider")
+		}
+	}
+
+	// Ends the worker from any state, then closes the listener. Safe twice and on
+	// a provider that never started. It needs no connection of its own.
+	@(private = "file")
+	provider_stop :: proc(p: ^Provider) {
+		sync.atomic_store(&p.stop, true)
+		if p.worker != nil {
+			thread.destroy(p.worker) // joins
+			p.worker = nil
+			p.joins += 1
+		}
+		if p.listening {
+			net.close(p.listener)
+			p.listening = false
+		}
 	}
 
 	@(private = "file")
-	provider_stop :: proc(t: ^testing.T, p: ^Provider) {
-		client, derr := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = p.port})
-		if derr != nil {testing.fail_now(t, "cannot stop the provider")}
-		quit := "GET /quit HTTP/1.1\r\n\r\n"
-		net.send_tcp(client, transmute([]u8)quit)
-		thread.join(p.worker)
-		thread.destroy(p.worker)
-		net.close(client)
-		net.close(p.listener)
+	Client_Status :: enum {
+		Ok,
+		Closed, // the peer closed in order
+		Provider_Failed,
+		Timeout,
+		Broken,
+	}
+
+	// Waits until count reaches at least want, the worker gives up or the bound
+	// passes.
+	@(private = "file")
+	await_count :: proc(p: ^Provider, count: ^int, want: int) -> Client_Status {
+		start := time.tick_now()
+		for sync.atomic_load(count) < want {
+			if sync.atomic_load(&p.failed) {return .Provider_Failed}
+			if time.tick_since(start) > CLIENT_LIMIT {return .Timeout}
+			time.sleep(time.Millisecond)
+		}
+		return .Ok
+	}
+
+	// Waits until the client socket is ready, within the bound that began at start.
+	@(private = "file")
+	client_wait :: proc(p: ^Provider, client: net.TCP_Socket, events: posix.Poll_Event, start: time.Tick) -> Client_Status {
+		for {
+			if sync.atomic_load(&p.failed) {return .Provider_Failed}
+			if time.tick_since(start) > CLIENT_LIMIT {return .Timeout}
+			ready := posix.pollfd{fd = posix.FD(client), events = events}
+			n := posix.poll(&ready, 1, c.int(10))
+			if n > 0 {return .Ok}
+			if n < 0 && posix.errno() != .EINTR {return .Broken}
+		}
+	}
+
+	// A connected socket that never blocks. Only .Ok returns one to close.
+	@(private = "file")
+	client_connect :: proc(p: ^Provider) -> (net.TCP_Socket, Client_Status) {
+		any_socket, cerr := net.create_socket(.IP4, .TCP)
+		if cerr != nil {return {}, .Broken}
+		client := any_socket.(net.TCP_Socket)
+		if net.set_blocking(client, false) != nil {
+			net.close(client)
+			return {}, .Broken
+		}
+		address := posix.sockaddr_in {
+			sin_len    = size_of(posix.sockaddr_in),
+			sin_family = .INET,
+			sin_port   = u16be(p.port),
+			sin_addr   = transmute(posix.in_addr)[4]u8{127, 0, 0, 1},
+		}
+		start := time.tick_now()
+		status := Client_Status.Ok
+		if posix.connect(posix.FD(client), (^posix.sockaddr)(&address), posix.socklen_t(size_of(address))) != .OK {
+			if e := posix.errno(); e != .EINPROGRESS && e != .EINTR {
+				status = .Broken
+			} else if status = client_wait(p, client, {.OUT}, start); status == .Ok {
+				failure: c.int
+				length := posix.socklen_t(size_of(failure))
+				if posix.getsockopt(posix.FD(client), posix.SOL_SOCKET, .ERROR, &failure, &length) != .OK || failure != 0 {
+					status = .Broken
+				}
+			}
+		}
+		if status != .Ok {
+			net.close(client)
+			return {}, status
+		}
+		return client, .Ok
+	}
+
+	@(private = "file")
+	client_send :: proc(p: ^Provider, client: net.TCP_Socket, request: string) -> Client_Status {
+		data := transmute([]u8)request
+		start := time.tick_now()
+		sent := 0
+		for sent < len(data) {
+			if time.tick_since(start) > CLIENT_LIMIT {return .Timeout}
+			wrote, serr := net.send_tcp(client, data[sent:])
+			sent += wrote
+			if serr == .Would_Block || (serr == nil && wrote == 0) {
+				if status := client_wait(p, client, {.OUT}, start); status != .Ok {return status}
+				continue
+			}
+			if serr != nil {return .Broken}
+		}
+		return .Ok
+	}
+
+	// Reads until the peer closes. Only that is .Closed: a full buffer, a reset
+	// and every other error are not.
+	@(private = "file")
+	client_receive :: proc(p: ^Provider, client: net.TCP_Socket, buf: []u8) -> (n: int, status: Client_Status) {
+		start := time.tick_now()
+		for n < len(buf) {
+			if time.tick_since(start) > CLIENT_LIMIT {return n, .Timeout}
+			got, rerr := net.recv_tcp(client, buf[n:])
+			if rerr == .Would_Block {
+				if waited := client_wait(p, client, {.IN}, start); waited != .Ok {return n, waited}
+				continue
+			}
+			if rerr != nil {return n, .Broken}
+			if got == 0 {return n, .Closed}
+			n += got
+		}
+		return n, .Broken
+	}
+
+	// Stops a provider from one state of a client and checks what it accepted,
+	// charged and released. The socket is closed on every path, after the stop.
+	@(private = "file")
+	stops_from :: proc(t: ^testing.T, name, sent: string, connect: bool) {
+		p: Provider
+		provider_start(t, &p)
+		client: net.TCP_Socket
+		connected := false
+		defer {
+			provider_stop(&p)
+			if connected {net.close(client)}
+		}
+		if connect {
+			status: Client_Status
+			client, status = client_connect(&p)
+			connected = status == .Ok
+			if !testing.expectf(t, connected, "%s: connect %v", name, status) {return}
+			testing.expect_value(t, client_send(&p, client, sent), Client_Status.Ok)
+			testing.expect_value(t, await_count(&p, &p.accepted, 1), Client_Status.Ok)
+			// The head is partly consumed, not only queued.
+			testing.expect_value(t, await_count(&p, &p.consumed, len(sent)), Client_Status.Ok)
+		}
+		start := time.tick_now()
+		provider_stop(&p)
+		testing.expectf(t, time.tick_since(start) < 10 * time.Second, "%s: stop took too long", name)
+		testing.expectf(t, p.worker == nil && !p.listening && p.joins == 1, "%s: not released", name)
+		testing.expect_value(t, sync.atomic_load(&p.closed), sync.atomic_load(&p.accepted))
+		testing.expect_value(t, sync.atomic_load(&p.accepted), 1 if connect else 0)
+		requests, bytes := provider_totals(&p)
+		testing.expectf(t, requests == 0 && bytes == 0, "%s: charged %d %d", name, requests, bytes)
+		provider_stop(&p)
+		testing.expect_value(t, p.joins, 1)
+		if connected {
+			buf: [16]u8
+			got, status := client_receive(&p, client, buf[:])
+			testing.expectf(t, got == 0 && status == .Closed, "%s: %d bytes, %v", name, got, status)
+		}
+	}
+
+	// A client is queued and the accept then fails: the client hears of it instead
+	// of waiting for a reply.
+	@(private = "file")
+	a_failed_accept_reaches_the_client :: proc(t: ^testing.T) {
+		p := Provider{hold = true}
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		client, status := client_connect(&p)
+		if !testing.expect_value(t, status, Client_Status.Ok) {return}
+		defer net.close(client)
+		testing.expect_value(t, client_send(&p, client, "GET /gmail/v1/users/me/messages/mb?x HTTP/1.1\r\n\r\n"), Client_Status.Ok)
+		sync.atomic_store(&p.broken, true)
+		buf: [16]u8
+		got, received := client_receive(&p, client, buf[:])
+		testing.expect_value(t, got, 0)
+		testing.expect_value(t, received, Client_Status.Provider_Failed)
+		provider_stop(&p)
+		provider_stop(&p)
+		testing.expect_value(t, p.joins, 1)
+		testing.expect_value(t, sync.atomic_load(&p.accepted), 0)
+		requests, bytes := provider_totals(&p)
+		testing.expect(t, requests == 0 && bytes == 0)
+	}
+
+	// Stops an idle provider, one with a half sent head and one with a silent
+	// client, and one whose accept failed, then uses a new one. Each stop ends the
+	// worker once, closes what it accepted and charges nothing for a head that
+	// never completed.
+	@(private)
+	the_provider_stops_from_every_state :: proc(t: ^testing.T) {
+		never: Provider
+		provider_stop(&never)
+		provider_stop(&never)
+		testing.expect_value(t, never.joins, 0)
+
+		stops_from(t, "idle", "", false)
+		stops_from(t, "partial head", "GET /gmail/v1/users/me/messages/mb?", true)
+		stops_from(t, "silent client", "", true)
+		a_failed_accept_reaches_the_client(t)
+
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		client, status := client_connect(&p)
+		if !testing.expect_value(t, status, Client_Status.Ok) {return}
+		defer net.close(client)
+		testing.expect_value(t, client_send(&p, client, "GET /gmail/v1/users/me/messages/mb?x HTTP/1.1\r\n\r\n"), Client_Status.Ok)
+		reply: [1024]u8
+		n, received := client_receive(&p, client, reply[:])
+		testing.expect_value(t, received, Client_Status.Closed)
+		testing.expect(t, strings.has_suffix(string(reply[:n]), DETAIL_B))
+		requests, bytes := provider_totals(&p)
+		testing.expect_value(t, requests, 1)
+		testing.expect_value(t, bytes, len(DETAIL_B))
 	}
 
 	// One reused host and the totals its durable row must hold.
@@ -241,17 +550,19 @@ when FIXTURE {
 	// row of collection x as a fresh handle reads it, and that no lock remains.
 	@(private = "file")
 	step_run :: proc(t: ^testing.T, h: ^Host, command: string, want: Status, dispatches: int, output := "", pending := 0, loc := #caller_location) {
-		seen, sent, requests, now := h.provider.requests, h.provider.bytes, h.env.requests, h.env.ctx.now
+		seen, sent := provider_totals(&h.provider)
+		requests, now := h.env.requests, h.env.ctx.now
 		received := h.env.bytes
 		host_run(t, &h.env, command, "x", want, output, loc)
-		testing.expect_value(t, h.provider.requests - seen, dispatches, loc = loc)
+		after, body_bytes := provider_totals(&h.provider)
+		testing.expect_value(t, after - seen, dispatches, loc = loc)
 		testing.expect_value(t, h.env.requests - requests, dispatches, loc = loc)
 		testing.expect_value(t, h.env.ctx.now - now, i64(dispatches), loc = loc)
 		// The host counts only bodies that were both successful and settled.
-		if len(h.provider.fail_from) == 0 && pending == 0 {testing.expect_value(t, h.env.bytes - received, h.provider.bytes - sent, loc = loc)}
+		if !provider_failing(&h.provider) && pending == 0 {testing.expect_value(t, h.env.bytes - received, body_bytes - sent, loc = loc)}
 		if pending == 0 {
 			h.requests += u64(dispatches)
-			h.bytes += u64(h.provider.bytes - sent)
+			h.bytes += u64(body_bytes - sent)
 		}
 		path := db_path(h.env.store_root)
 		r, st := store_open(path, false)
@@ -276,7 +587,7 @@ when FIXTURE {
 		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
 		h := Host{env = {ctx = &ctx, token = "synthetic", store_root = root, step = 1}}
 		provider_start(t, &h.provider)
-		defer provider_stop(t, &h.provider)
+		defer provider_stop(&h.provider)
 		h.env.port = h.provider.port
 		s, st := store_open(path, true)
 		testing.expect_value(t, st, Status.Ok)
@@ -298,7 +609,8 @@ when FIXTURE {
 		reader := hold_reader(t, path)
 		host_run(t, &h.env, "resume", "x", .Storage)
 		release_reader(t, &reader)
-		testing.expect_value(t, h.provider.requests, 0)
+		sent_now, _ := provider_totals(&h.provider)
+		testing.expect_value(t, sent_now, 0)
 		testing.expect_value(t, h.env.requests, 0)
 		expect_usage(t, &s, key, 0, 0, 0, 0, 0)
 
@@ -317,9 +629,9 @@ when FIXTURE {
 		// Recovery charges the whole list reservation once. Then the provider fails.
 		h.requests += 1
 		h.bytes += MAX_LIST_BODY
-		h.provider.fail_from = "messages?"
+		provider_fail(&h.provider, "messages?")
 		step_run(t, &h, "resume", .Http, 1)
-		h.provider.fail_from = ""
+		provider_fail(&h.provider, "")
 
 		// The page cannot be written. Its four reads and two references stay charged.
 		testing.expect(t, exec(&s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END"))
@@ -336,10 +648,10 @@ when FIXTURE {
 		expect_state(t, &s, key, 1, 2, 1, 0, "p2")
 
 		// A later read fails and the committed prefix stays.
-		h.provider.fail_from = "/messages/mc?"
+		provider_fail(&h.provider, "/messages/mc?")
 		h.refs += 2
 		step_run(t, &h, "resume", .Http, 2)
-		h.provider.fail_from = ""
+		provider_fail(&h.provider, "")
 		expect_state(t, &s, key, 1, 2, 1, 0, "p2")
 
 		h.refs += 2
@@ -348,9 +660,10 @@ when FIXTURE {
 		step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`)
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
-		seen := h.provider.requests
+		seen, _ := provider_totals(&h.provider)
 		host_run(t, &h.env, "collect", "y", .Ok, `"pages":2,"messages":3,"complete":true`)
-		testing.expect_value(t, h.provider.requests - seen, 6)
+		after, _ := provider_totals(&h.provider)
+		testing.expect_value(t, after - seen, 6)
 	}
 
 	@(private = "file")
@@ -379,7 +692,7 @@ when FIXTURE {
 		grants := host_grants()
 		p: Provider
 		provider_start(t, &p)
-		defer provider_stop(t, &p)
+		defer provider_stop(&p)
 		cases := [?]struct {
 			q, message, page, detail: string,
 			metadata_first:           bool,

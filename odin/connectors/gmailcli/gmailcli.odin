@@ -87,7 +87,7 @@ status_of :: proc(st: google.Status) -> gmail.Status {
 	#partial switch st {
 	case .Ok:
 		return .Ok
-	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing:
+	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing, .Replaced:
 		return .Denied
 	case .Network, .Service_Failed, .Bad_Response, .Busy, .Timed_Out:
 		return .Transport
@@ -106,12 +106,14 @@ Session :: struct {
 	lease:   auth.Lease, // owned; destroyed at the end of run
 	signin:  google.Status, // last failure
 	need:    google.Need,
-	// A send: the stored scopes are checked before every new lease.
-	send_scope: bool,
+	// A scope that the stored sign-in must name itself, or "": a send must.
+	literal: string,
 }
 
 // gmail.Env.renew. env.bearer borrows from the lease of the session, so it is
-// replaced in the same step that releases the old lease.
+// replaced in the same step that releases the old lease. A renewal must find the
+// sign-in of the first lease: another one, even with the same scopes, gives no
+// token, and the old lease stays until run ends.
 @(private)
 renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 	s := (^Session)(env.user)
@@ -121,13 +123,9 @@ renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 		if expires == 0 || expires - auth.EXPIRY_MARGIN > g.now(g.ctx) {return .Ok}
 	}
 	held := rejected ? s.lease.generation : 0
-	if s.send_scope && gmailwrite.MUTANT != "wide_scope" {
-		if st := send_allowed(g, s.account); st != .Ok {
-			s.signin = st
-			return status_of(st)
-		}
-	}
-	lease, st := google.lease(g, s.account, s.need, held)
+	bound: Maybe(auth.Login)
+	if s.lease.access != nil {bound = s.lease.login}
+	lease, st := google.lease(g, s.account, s.need, held, bound, s.literal)
 	if st != .Ok {
 		auth.lease_destroy(&lease)
 		s.signin = st

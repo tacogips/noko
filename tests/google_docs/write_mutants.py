@@ -10,14 +10,15 @@ import sys
 import mutants
 import write_check
 
+# What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
-    "confirm_ignored": "guards",
-    "names_unchecked": "bodies",
-    "retry_write": "outcomes",
-    "unknown_as_failed": "outcomes",
-    "early_done": "upload_refused",
-    "stall_more": "upload_refused",
-    "last_as_part": "upload_refused",
+    "confirm_ignored": {"guards": "guards/wrong-confirmation/sent"},
+    "names_unchecked": {"bodies": "bodies/unknown-name/sent"},
+    "retry_write": {"outcomes": "outcomes/POST-503/requests"},
+    "unknown_as_failed": {"outcomes": "outcomes/POST-302/code"},
+    "early_done": {"upload_refused": "upload_refused/early-2xx/done"},
+    "stall_more": {"upload_refused": "upload_refused/fourth-stall/requests"},
+    "last_as_part": {"upload_refused": "upload_refused/last-500/code"},
 }
 
 

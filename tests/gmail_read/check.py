@@ -11,7 +11,6 @@ output or a file other than the credential record. Both TLS servers listen on
 127.0.0.1 only.
 """
 import base64
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -21,12 +20,12 @@ import subprocess
 import sys
 import threading
 import time
-import traceback
 from urllib.parse import parse_qsl, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from evidence import arguments, credit, ended, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -38,15 +37,6 @@ DOCS_SCOPE = P + "documents.readonly"
 BASE = "/gmail/v1/users/me/"
 QUERY = "from:ann"
 ANN, BOB = "Ann@Example.test", "bob@example.test"
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 def encoded(text):
@@ -186,6 +176,15 @@ class Run:
             self.pki[name] = Pki.generate(home, domain=name)
 
 
+def status_line(status):
+    return '{"ok":false,"status":"%s"}\n' % status
+
+
+def gather(verb="collect", q=None):
+    """The words of a collection of two pages."""
+    return [verb, "--q", QUERY if q is None else q, "--first", "2"]
+
+
 class Case:
     def __init__(self, run, name):
         self.run, self.name = run, name
@@ -263,8 +262,9 @@ class Case:
     def finish(self, process, code=0):
         out, err = process.communicate(timeout=PROCESS_LIMIT)
         self.output += out + err
-        require(process.returncode == code,
-                f"exit {process.returncode}, want {code}: {(out + err).decode(errors='replace')[-800:]}")
+        self.code = ended(process.returncode, out + err, code)
+        if code is not None:
+            exited(process.returncode, code, out + err)
         return out.decode(), err.decode()
 
     def put(self, account="google-personal", access="canary-access-0", scopes=GMAIL_SCOPE, state="active",
@@ -276,9 +276,18 @@ class Case:
     def noko(self, *args, code=0):
         return self.finish(self.start("gmail", args=list(args)), code)
 
+    def observe(self, *args):
+        """A run whose outcome the case judges itself; returns (exit, out, err)."""
+        out, err = self.noko(*args, code=None)
+        return self.code, out, err
+
     def ok(self, *args):
         """A successful run; returns the data of the one output line."""
-        out, err = self.noko(*args)
+        return self.answered(self.observe(*args))
+
+    def answered(self, ran):
+        code, out, err = ran
+        exited(code, 0, (out + err).encode())
         equal(err, "", "stderr of a success")
         require(out.endswith("\n") and out.count("\n") == 1, "one line: " + out)
         value = json.loads(out)
@@ -287,12 +296,16 @@ class Case:
 
     def fails(self, status, code, *args):
         """A failed run; returns stderr."""
-        out, err = self.noko(*args, code=code)
-        equal(out, '{"ok":false,"status":"%s"}\n' % status, "failure output")
+        return self.refusal(self.observe(*args), status, code)
+
+    def refusal(self, ran, status, code):
+        got, out, err = ran
+        exited(got, code, (out + err).encode())
+        equal(out, status_line(status), f"status line, want {status}")
         return err
 
     def collect(self, verb="collect", q=QUERY):
-        return self.ok(verb, "--q", q, "--first", "2")
+        return self.ok(*gather(verb, q))
 
     def paths(self, since=0):
         return [r["path"] for r in self.gmail.requests[since:]]
@@ -407,7 +420,10 @@ def rejected_token(c):
     c.put()
     answers = iter([json_reply({"error": {"code": 401}}, 401), json_reply({"messagesTotal": 1, "threadsTotal": 1})])
     c.script = lambda request: next(answers)
-    equal(c.ok("profile"), {"messagesTotal": 1, "threadsTotal": 1}, "profile")
+    ran = c.observe("profile")
+    credit(ran[0] == 0, {"rejected_token/profile/renewal": lambda: ran[:2] == (5, status_line("auth"))
+                         and c.paths() == [PROFILE_TARGET] and not c.google.requests}, "a renewal after the 401")
+    equal(c.answered(ran), {"messagesTotal": 1, "threadsTotal": 1}, "profile")
     equal([bearer(r) for r in c.gmail.requests], ["Bearer canary-access-0", "Bearer canary-access-1"], "bearers")
     equal(c.paths(), [PROFILE_TARGET] * 2, "the same read")
     equal(len(c.google.requests), 1, "one refresh")
@@ -421,8 +437,11 @@ def rejected_token(c):
 def rejected_twice(c):
     c.put()
     c.script = lambda request: reply(401)
-    err = c.fails("auth", 5, "profile")
-    equal((len(c.gmail.requests), len(c.google.requests)), (2, 1), "one renewal")
+    ran = c.observe("profile")
+    delta = (len(c.gmail.requests), len(c.google.requests))
+    credit(delta == (2, 1), {"rejected_twice/profile/requests": lambda: ran[:2] == (5, status_line("auth"))
+                             and delta == (1, 0)}, "one renewal")
+    err = c.refusal(ran, "auth", 5)
     require(err.startswith('noko gmail: Gmail refused the sign-in of "google-personal". '), err)
     require(login_line("google-personal") in err, err)
 
@@ -448,8 +467,13 @@ def forbidden_kinds(c):
         before = len(c.gmail.requests)
         c.script = lambda request, status=status, answer=answer: reply(status, answer)
         what = f"{status} {answer!r}"
-        equal(c.fails(name, 5, "profile"), line, what)
-        equal(len(c.gmail.requests), before + 1, "one request for " + what)
+        ran = c.observe("profile")
+        new = len(c.gmail.requests) - before
+        if b"accessNotConfigured" in answer:
+            credit(new == 1, {"forbidden_kinds/accessNotConfigured/requests": lambda: ran[0] == 5 and new == 2
+                              and len(c.google.requests) == 1}, "one request for a 403")
+        equal(c.refusal(ran, name, 5), line, what)
+        equal(new, 1, "one request for " + what)
     equal(len(c.google.requests), 0, "no refresh")
 
 
@@ -504,7 +528,10 @@ def budget(c):
             return reply(401, b"x" * 1000)
 
     c.mail.before = before
-    equal(c.collect(), {"pages": 2, "messages": 3, "complete": True}, "collection")
+    ran = c.observe(*gather())
+    credit(ran[0] == 0, {"budget/refused-detail/renewal": lambda: ran[:2] == (5, status_line("auth"))
+                         and c.paths() == FIRST_RUN[:4] and not c.google.requests}, "a renewal after the 401")
+    equal(c.answered(ran), {"pages": 2, "messages": 3, "complete": True}, "collection")
     equal(len(c.google.requests), 1, "one refresh")
     # The six reads, the refused one and the mailbox read after the renewal.
     equal(len(c.gmail.requests), 8, "requests")
@@ -517,7 +544,11 @@ def other_mailbox(c):
     rows = c.query("SELECT * FROM rows ORDER BY key,id")
     before = len(c.gmail.requests)
     c.mail.address["Bearer canary-access-0"] = BOB
-    err = c.fails("denied", 3, "collect", "--q", "from:bob", "--first", "2")
+    ran = c.observe(*gather(q="from:bob"))
+    credit(ran[0] == 3, {"other_mailbox/next-run/mail-read": lambda: ran[0] == 0
+                         and c.paths(before)[:2] == [PROFILE_TARGET, list_target("from:bob")]},
+           "no mail of another mailbox")
+    err = c.refusal(ran, "denied", 3)
     require(err.startswith('noko gmail: "google-personal" now signs in to another mailbox'), err)
     equal(c.paths(before), [PROFILE_TARGET], "no mail is read")
     equal(c.query("SELECT * FROM rows ORDER BY key,id"), rows, "rows unchanged")
@@ -535,7 +566,10 @@ def mailbox_changes_in_page(c):
             c.set_clock(start + 4000)
 
     c.mail.before = before
-    err = c.fails("denied", 3, "collect", "--q", QUERY, "--first", "2")
+    ran = c.observe(*gather())
+    credit(ran[0] == 3, {"mailbox_changes_in_page/second-page/stored": lambda: ran[0] == 0
+                         and c.rows() == ["m1", "m2", "m3"]}, "page two of another mailbox")
+    err = c.refusal(ran, "denied", 3)
     require("another mailbox" in err, err)
     equal(c.paths(), FIRST_RUN + [PROFILE_TARGET], "requests")
     equal(c.rows(), ["m1", "m2"], "page two is not stored")
@@ -547,7 +581,11 @@ def long_ids(c):
     key = "A" * 700
     c.mail.pages = {"": (["m1"], "")}
     c.mail.attach("m1", "1", key, b"hello")
-    equal(c.collect(), {"pages": 1, "messages": 1, "complete": True}, "collection")
+    ran = c.observe(*gather())
+    credit(ran[0] == 0, {"long_ids/long-attachment-id/refused": lambda: ran[0] == 5
+                         and c.paths() == [PROFILE_TARGET, list_target(QUERY), detail_target("m1")]},
+           "a long attachment id is collected")
+    equal(c.answered(ran), {"pages": 1, "messages": 1, "complete": True}, "collection")
     digest = c.ok("digest", "--q", QUERY, "--first", "2")
     equal([(a["attachmentId"], a["status"], a["preview"]) for a in digest["attachments"]],
           [(key, "extracted", "hello")], "digest")
@@ -579,9 +617,20 @@ def save_file(c):
     equal(c.ok(*args), {"messageId": "m1", "id": "ATT1", "size": 768, "path": str(path)}, "save")
     equal(path.read_bytes(), raw, "bytes")
     equal(path.stat().st_mode & 0o7777, 0o600, "mode")
+    # JSON has no such escape, so this is not the token and the bytes are saved as they are.
+    near = b"binary \\-\\x00 canary\\-access-0 \\"
+    c.script = lambda request: json_reply(data_of(near))
+    other = c.dir / "near.bin"
+    equal(c.ok("attachment", "get", "--message", "m1", "--id", "ATT1", "--save", str(other)),
+          {"messageId": "m1", "id": "ATT1", "size": len(near), "path": str(other)}, "save a near miss")
+    equal(other.read_bytes(), near, "near miss bytes")
     before = len(c.gmail.requests)
     c.script = lambda request: json_reply(data_of(b"other"))
-    err = c.fails("invalid", 2, *args)
+    ran = c.observe(*args)
+    credit(ran[0] == 2 and path.read_bytes() == raw,
+           {"save_file/existing-target/replaced": lambda: ran[0] == 0 and path.read_bytes() == b"other"
+            and len(c.gmail.requests) == before + 1}, "the file is left")
+    err = c.refusal(ran, "invalid", 2)
     equal(err, f"noko gmail: {json.dumps(str(path))} exists already. Nothing was changed.\n", "line")
     equal(len(c.gmail.requests), before, "nothing is downloaded")
     equal(path.read_bytes(), raw, "the file is left")
@@ -658,7 +707,13 @@ def lease_moves_in_check(c):
     c.put()
     only_first(c, lambda kind, request: (kind, bearer(request)) in (
         ("list", "Bearer canary-access-0"), ("profile", "Bearer canary-access-1")))
-    c.fails("stale", 5, "collect", "--q", QUERY, "--first", "2")
+    ran = c.observe(*gather())
+    credit(ran[:2] == (5, status_line("stale")), {
+        "lease_moves_in_check/refused-list/renewal": lambda: ran[:2] == (5, status_line("auth"))
+        and c.paths() == [PROFILE_TARGET, list_target(QUERY)] and not c.google.requests,
+        "lease_moves_in_check/unproved-page/used": lambda: ran[0] == 0 and c.rows() == ["m1", "m2", "m3"],
+    }, "the unproved page")
+    c.refusal(ran, "stale", 5)
     equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), list_target(QUERY), PROFILE_TARGET, PROFILE_TARGET],
           "requests")
     equal([bearer(r) for r in c.gmail.requests], [f"Bearer canary-access-{n}" for n in (0, 0, 1, 1, 2)], "bearers")
@@ -672,7 +727,10 @@ def lease_moves_in_check(c):
 def renewal_during_list(c):
     c.put()
     only_first(c, lambda kind, request: kind == "list" and bearer(request) == "Bearer canary-access-0")
-    equal(c.collect(), {"pages": 2, "messages": 3, "complete": True}, "collection")
+    ran = c.observe(*gather())
+    credit(ran[0] == 0, {"renewal_during_list/refused-list/renewal": lambda: ran[:2] == (5, status_line("auth"))
+                         and c.paths() == FIRST_RUN[:2] and not c.google.requests}, "a renewal after the 401")
+    equal(c.answered(ran), {"pages": 2, "messages": 3, "complete": True}, "collection")
     # The mailbox is read with the new token before the list is used.
     equal(c.paths(), FIRST_RUN[:2] + [list_target(QUERY), PROFILE_TARGET] + FIRST_RUN[2:], "requests")
     equal(c.query("SELECT requests,bytes,pend_requests,pend_bytes FROM budgets"), [(8, c.sent, 0, 0)], "budget")
@@ -684,7 +742,12 @@ def echoed_token(c):
     escaped = reply(200, b'{"id":"m1","threadId":"t1","snippet":"canary\\u002daccess\\u002d0"}')
     for answer in (plain, escaped):
         c.script = lambda request, answer=answer: answer
-        c.fails("bad_response", 5, "message", "get", "--id", "m1")
+        ran = c.observe("message", "get", "--id", "m1")
+        if answer is plain:
+            credit(ran[0] == 5, {"echoed_token/plain-snippet/printed": lambda: ran[0] == 0
+                                 and json.loads(ran[1])["data"]["snippet"] == "Bearer canary-access-0 back"},
+                   "an echo is refused")
+        c.refusal(ran, "bad_response", 5)
     near = {"id": "m1", "threadId": "t1", "snippet": "canary_access-0"}
     c.script = lambda request: json_reply(near)
     equal(c.ok("message", "get", "--id", "m1"), near, "a near miss is printed")
@@ -695,6 +758,11 @@ def echoed_token(c):
     path = c.dir / "out.bin"
     c.fails("bad_response", 5, "attachment", "get", "--message", "m1", "--id", "ATT1", "--save", str(path))
     require(not path.exists(), "the echo was saved")
+    # A JSON escape of one byte of the token is the token too.
+    c.mail.raw[("m1", "ATT1")] = b"Bearer canary\\u002daccess-0"
+    c.fails("bad_response", 5, "attachment", "get", "--message", "m1", "--id", "ATT1", "--save", str(path))
+    require(not path.exists(), "the escaped echo was saved")
+    c.mail.raw[("m1", "ATT1")] = b"Bearer canary-access-0"
     c.fails("bad_response", 5, "collect", "--q", QUERY, "--first", "2")
     equal(c.rows(), [], "no page with the echo")
     equal(c.query("SELECT gen,done FROM heads"), [(0, 0)], "head")
@@ -713,7 +781,11 @@ def folded_mailbox_echo(c):
     """An address that spells the token only once it is in lower case."""
     c.put()
     c.mail.address["Bearer canary-access-0"] = "CANARY-ACCESS-0@example.test"
-    err = c.fails("bad_response", 5, "collect", "--q", QUERY, "--first", "2")
+    ran = c.observe(*gather())
+    credit(ran[0] == 5, {"folded_mailbox_echo/address/stored": lambda: ran[0] == 0
+                         and c.query("SELECT address FROM mailboxes") == [("canary-access-0@example.test",)]},
+           "a folded echo is refused")
+    err = c.refusal(ran, "bad_response", 5)
     require("canary" not in err.lower(), "the echo reached stderr")
     equal(c.paths(), [PROFILE_TARGET], "no mail is read")
     stored_nothing(c, [])
@@ -731,7 +803,10 @@ def folded_mime_echo(c):
     c.mail.pages = {"": (["m1"], "")}
     c.mail.attach("m1", "1", "ATT1", b"hello")
     c.mail.attach("m1", "2", "ATT2", b"zz", name="b.bin", mime="application/CANARY-ACCESS-0")
-    err = c.fails("bad_response", 5, "collect", "--q", QUERY, "--first", "2")
+    ran = c.observe(*gather())
+    credit(ran[0] == 5, {"folded_mime_echo/type/stored": lambda: ran[0] == 0
+                         and c.query("SELECT count(*) FROM attachments") == [(2,)]}, "a folded echo is refused")
+    err = c.refusal(ran, "bad_response", 5)
     require("canary" not in err.lower(), "the echo reached stderr")
     equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), detail_target("m1")], "nothing is downloaded")
     stored_nothing(c, [("google-personal", "ann@example.test")])
@@ -763,7 +838,10 @@ def mime_depth(c):
     kind, _, body = c.mail.classify(detail_target("depth7", UNMARKED_MASK))
     equal(kind, "detail", "the unmarked target")
     require("ATTD" not in json.dumps(body), "the unmarked projection keeps the file")
-    err = c.fails("limit", 5, "collect", "--q", QUERY, "--first", "2")
+    ran = c.observe(*gather())
+    credit(ran[0] == 5, {"mime_depth/seven-levels/shortened": lambda: ran[0] == 0 and c.rows() == ["depth7"]
+                         and c.query("SELECT count(*) FROM attachments") == [(0,)]}, "seven levels are refused")
+    err = c.refusal(ran, "limit", 5)
     require("narrower --q" in err, err)
     equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), detail_target("depth7")], "nothing is downloaded")
     equal(c.rows(), [], "no rows")
@@ -785,40 +863,18 @@ CASES = [not_signed_in, reads, default_account, rejected_token, rejected_twice, 
 
 
 def run_cases(driver, noko, directory, names=None, cases=None, make=None):
-    """Runs the cases with at most two at once; returns {name: error} of the failed ones.
+    """Runs the chosen cases; returns {name: Failure} of the failed ones.
     Another gate passes its own cases and its own kind of Case as make."""
-    run = Run(driver, noko, directory)
-    chosen = [f for f in (cases or CASES) if names is None or f.__name__ in names]
-    make = make or Case
-
-    def one(case):
-        start = time.monotonic()
-        context = None
-        try:
-            context = make(run, case.__name__)
-            case(context)
-            context.scan()
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-        finally:
-            if context:
-                context.close()
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
-
-    with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+    def setup():
+        run = Run(driver, noko, directory)
+        return lambda name: (make or Case)(run, name)
+    return run_suite(cases or CASES, names, setup)
 
 
 def main():
-    if len(sys.argv) < 5 or sys.argv[1] not in ("run", "case"):
-        sys.exit(__doc__)
-    driver, noko, directory = sys.argv[2:5]
-    failed = run_cases(driver, noko, directory, sys.argv[5:] if sys.argv[1] == "case" else None)
-    for name, error in failed.items():
-        print(f"== {name}\n{error}")
-    sys.exit(1 if failed else 0)
+    self_test()
+    driver, noko, directory, names = arguments(sys.argv[1:], __doc__)
+    report(run_cases(driver, noko, directory, names), len(select(CASES, names)))
 
 
 if __name__ == "__main__":

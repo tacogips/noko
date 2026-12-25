@@ -9,12 +9,14 @@ import subprocess
 import sys
 
 import check
+import evidence
 
+# What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
-    "replay_unknown": "lost_answer",
-    "reader_writes": "reader_never_writes",
-    "token_shown": "token_echo",
-    "renew_forever": "renewed_once",
+    "replay_unknown": {"lost_answer": "lost_answer/create/repeated"},
+    "reader_writes": {"reader_never_writes": "reader_never_writes/create/sent"},
+    "token_shown": {"token_echo": "token_echo/value/shown"},
+    "renew_forever": {"renewed_once": "renewed_once/refused-twice/renews-on"},
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
@@ -29,6 +31,7 @@ def build(directory, name):
 
 
 def main():
+    evidence.self_test()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
@@ -39,15 +42,11 @@ def main():
         print(f"== {label}", flush=True)
         return check.run_cases(drivers[name], drivers[name], directory / label, CASES)
 
-    failed = run("", "clean-before")
-    check.require(not failed, f"clean run failed: {failed}")
-    for name, case in MUTANTS.items():
-        failed = run(name, name)
-        check.require(sorted(failed) == [case],
-                      f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
-        print(f"mutant {name} failed {case} only", flush=True)
-    failed = run("", "clean-after")
-    check.require(not failed, f"clean run failed: {failed}")
+    evidence.expect("none, before", run("", "clean-before"), {})
+    for name, expected in MUTANTS.items():
+        evidence.expect(name, run(name, name), expected)
+        print(f"mutant {name} observed in {sorted(expected)} only", flush=True)
+    evidence.expect("none, after", run("", "clean-after"), {})
 
 
 if __name__ == "__main__":

@@ -151,7 +151,7 @@ exit_of :: proc(st: Status) -> (int, string) {
 		return 1, "STORE"
 	case .No_Client, .Client_Unsafe, .Client_Invalid, .Client_Redirect, .Client_Refused, .Listen_Failed, .Browser_Failed:
 		return 3, "CONFIG"
-	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing, .Denied, .Consent_Failed, .Nothing_Granted, .Code_Refused:
+	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing, .Denied, .Consent_Failed, .Nothing_Granted, .Code_Refused, .Replaced:
 		return 4, "AUTH_REQUIRED"
 	case .Network, .Service_Failed, .Bad_Response, .Timed_Out, .Busy, .Too_Many_Answers, .Revoke_Failed:
 		return 5, "TEMPORARY"

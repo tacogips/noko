@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 import check
-from check import APIS, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, equal, error_of, reply, require
+from check import APIS, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, credit, equal, error_of, reply, require
 
 P = "https://www.googleapis.com/auth/"
 WRITER_SCOPES = [P + "documents", P + "spreadsheets", P + "drive.file"]
@@ -174,8 +174,15 @@ def guards(c):
         (["permissions", "update", *F1, *P1, "--role", "reader", "--expected-role", "writer"], 5,
          "COMMAND_UNAVAILABLE", "Nothing was changed."),
     ]
-    for args, code, name, text in rows:
-        c.fails(file_args(c, args), code, name, text)
+    for index, (args, code, name, text) in enumerate(rows):
+        args = file_args(c, args)
+        ran = c.observe(*args)
+        if index == 0:
+            sent = [(r["method"], r["path"]) for r in c.servers[SHEETS].requests]
+            credit(ran[0] == code and c.connections() == 0,
+                   {"guards/wrong-confirmation/sent": lambda: ran[:2] == (0, OK + b"\n")
+                    and sent == [("POST", S1 + ":batchUpdate")]}, "a wrong confirmation sends nothing")
+        c.refusal(args, ran, code, name, text)
     equal(c.connections(), 0, "nothing was sent")
 
 
@@ -204,7 +211,14 @@ def bodies(c):
             ("values", update, counted(16_383), "INVALID_ARGUMENT"),
             ("size", update, b'{"a":"' + b"x" * (8 * 1024 * 1024 - 7) + b'"}', "INPUT_TOO_LARGE")):
         source.write_bytes(data)
-        c.fails(args, 2, name)
+        before = len(c.servers[SHEETS].requests)
+        ran = c.observe(*args)
+        if label == "unknown name":
+            new = c.servers[SHEETS].requests[before:]
+            credit(ran[0] == 2 and not new,
+                   {"bodies/unknown-name/sent": lambda: ran[0] == 0 and [r["body"] for r in new] == [data]},
+                   "an unknown request name sends nothing")
+        c.refusal(args, ran, 2, name)
     link = c.dir / "link.json"
     link.symlink_to(source)
     pipe = c.dir / "pipe.json"
@@ -240,8 +254,19 @@ def outcomes(c):
         for label, answer in unclear:
             c.answer(answer)
             sent = len(c.requests())
-            c.fails(args, 5, "OUTCOME_UNKNOWN")
-            equal(len(c.requests()) - sent, 1, f"{method} {label}: one request")
+            ran = c.observe(*args)
+            new = c.requests()[sent:]
+            if (method, label) == ("POST", "503"):
+                credit(len(new) == 1, {"outcomes/POST-503/requests": lambda: ran[0] == 5
+                                       and [(r["method"], r["body"]) for r in new] == [("POST", FOLDER)] * 2},
+                       "one request")
+            if (method, label) == ("POST", "302"):
+                said = ran[0] == 5 and ran[1] == b""
+                credit(said and error_of(ran[2])["code"] == "OUTCOME_UNKNOWN",
+                       {"outcomes/POST-302/code": lambda: said and [r["method"] for r in new] == ["POST"]
+                        and error_of(ran[2])["code"] == "PROVIDER_ERROR"}, "a redirected change may be made")
+            c.refusal(args, ran, 5, "OUTCOME_UNKNOWN")
+            equal(len(new), 1, f"{method} {label}: one request")
         arrived = c.dir / f"arrived-{method}"
 
         def script(request, arrived=arrived):
@@ -291,6 +316,30 @@ def renewed(c):
     c.fails(args, 4, "AUTH_REQUIRED", LOGIN)
     equal((len(drive.requests) - sent, len(c.servers[check.OAUTH].requests) - refreshed), (2, 1),
           "two requests and one refresh")
+
+
+def switched_sign_in(c):
+    """A change that is refused while another sign-in takes the account is not
+    sent again with it: neither a POST nor the part of an upload."""
+    c.put(WRITER_SCOPES)
+    drive = c.servers[DRIVE]
+
+    def refused(request):
+        check.another_sign_in(c, WRITER_SCOPES)
+        return reply(401)
+
+    c.api = refused
+    c.fails(command(c, *METHODS["POST"]), 4, "AUTH_REQUIRED", "replaced")
+    equal(bearers(drive), [["Bearer canary-access-0"]], "one POST")
+
+    c.put(WRITER_SCOPES)
+    before = len(parts(c))
+    c.api = lambda request: opened() if request["method"] == "POST" else refused(request)
+    c.fails(upload_args(c, os.urandom(100)), 4, "AUTH_REQUIRED", "replaced")
+    sent = parts(c, before)
+    equal([r["method"] for _, r in sent], ["POST", "PUT"], "one part")
+    equal([header(r, "authorization") for _, r in sent], [["Bearer canary-access-0"]] * 2, "the first sign-in only")
+    equal(len(c.servers[check.OAUTH].requests), 0, "no refresh of the other sign-in")
 
 
 def session(host, number=1):
@@ -404,10 +453,31 @@ def upload_refused(c):
         ("500 in the last", small, [opened(), reply(500)], "OUTCOME_UNKNOWN", 2, UNKNOWN),
     ]
     for label, data, actions, name, requests, text in rows:
-        before = len(c.requests())
+        before, steps = len(c.requests()), len(parts(c))
         c.answer(*actions)
-        c.fails(upload_args(c, data), 5, name, text)
-        equal(len(c.requests()) - before, requests, label)
+        args = upload_args(c, data)
+        ran = c.observe(*args)
+        new = len(c.requests()) - before
+        # The start and each part, with the range that the part states.
+        sent = [(r["method"], *header(r, "content-range")) for _, r in parts(c, steps)]
+        said = ran[0] == 5 and ran[1] == b""
+        if label == "fourth stall":
+            whole = ("PUT", f"bytes 0-{len(data) - 1}/{len(data)}")
+            credit(new == requests, {"upload_refused/fourth-stall/requests": lambda:
+                                     said and sent == [("POST",), *[whole] * requests]},
+                   "stalls before giving up")
+        if label == "early 2xx":
+            first = ("PUT", f"bytes 0-{CHUNK - 1}/{len(data)}")
+            credit(said, {"upload_refused/early-2xx/done": lambda: ran[:2] == (0, b'{"id":"x"}\n')
+                          and sent == [("POST",), first]},
+                   "a 2xx before the last part")
+        if label == "500 in the last":
+            credit(said and error_of(ran[2])["code"] == name,
+                   {"upload_refused/last-500/code": lambda: said
+                    and sent == [("POST",), ("PUT", f"bytes 0-{len(data) - 1}/{len(data)}")]
+                    and error_of(ran[2])["code"] == "PROVIDER_ERROR"}, "a lost last part may be stored")
+        c.refusal(args, ran, 5, name, text)
+        equal(new, requests, label)
 
     arrived = c.dir / "arrived"
 
@@ -508,7 +578,7 @@ def shipped(c):
     equal(list(home.iterdir()), [], "HOME stayed empty")
 
 
-CASES = [changes, guards, bodies, outcomes, renewed, upload, upload_resumed, upload_refused, upload_input, sign_in,
+CASES = [changes, guards, bodies, outcomes, renewed, switched_sign_in, upload, upload_resumed, upload_refused, upload_input, sign_in,
          shipped, upload_address_echo]
 
 
@@ -532,17 +602,14 @@ def proofs(vectors, directory):
 
 
 def main():
-    mode, *rest = sys.argv[1:]
-    if mode == "proofs":
-        proofs(*rest)
+    check.self_test()
+    if sys.argv[1:2] == ["proofs"]:
+        if len(sys.argv) != 4:
+            sys.exit(__doc__)
+        proofs(*sys.argv[2:])
         return
-    driver, noko, directory, *names = rest
-    failed = check.run_cases(driver, noko, directory, names or None, CASES)
-    for name, error in failed.items():
-        print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    driver, noko, directory, names = check.arguments(sys.argv[1:], __doc__)
+    check.report(check.run_cases(driver, noko, directory, names, CASES), len(check.select(CASES, names)))
 
 
 if __name__ == "__main__":

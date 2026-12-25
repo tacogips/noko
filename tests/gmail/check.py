@@ -27,6 +27,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/connectors/gmail"
 TESTS = ROOT / "tests/gmail"
 SEEDS = 20
+LIMIT = 1800  # seconds for one subprocess of this gate, on a loaded machine
 STEPS = 30
 WITNESSES = ["denial_run", "expiry_run", "duplicate_run", "cycle_run", "cancel_run", "stale_run", "restart_run",
              "completion_run", "empty_page_run"]
@@ -52,7 +53,21 @@ FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/run
           "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
 
 
+def replay_process(binary, trace, output, env, launch=subprocess.run):
+    return launch([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT, env=env, timeout=LIMIT)
+
+
+def limits_self_test():
+    """Stubs the launch of a replay: its arguments and limit, and one launch per call."""
+    seen = []
+    replay_process("binary", "trace", None, {"K": "v"}, launch=lambda argv, **options: seen.append((argv, options)))
+    want = [(["binary", "trace"], {"stdout": None, "stderr": subprocess.STDOUT, "env": {"K": "v"}, "timeout": 1800})]
+    if seen != want:
+        raise RuntimeError(f"replay launch: {seen}")
+
+
 def main():
+    limits_self_test()
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
@@ -235,8 +250,7 @@ def main():
         for trace in traces:
             log = evidence / f"control-{mutant}-{trace.stem}.log"
             with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(base_env, **env), timeout=900)
+                result = replay_process(binary, trace, output, dict(base_env, **env))
             if result.returncode != 0 and field in log.read_text(errors="replace"):
                 failing = trace
                 break

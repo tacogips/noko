@@ -14,6 +14,7 @@ tests/gmail_read.
 """
 import base64
 from email import message_from_bytes, policy
+import fcntl
 import importlib.util
 import json
 from pathlib import Path
@@ -30,6 +31,7 @@ base = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(base)
 
 require, equal, reply, json_reply, bearer = base.require, base.equal, base.reply, base.json_reply, base.bearer
+credit, exited = base.credit, base.exited
 encoded, PROCESS_LIMIT, BASE, GMAIL = base.encoded, base.PROCESS_LIMIT, base.BASE, base.GMAIL
 
 P = "https://www.googleapis.com/auth/"
@@ -138,6 +140,13 @@ def nothing_asked(c):
     equal((len(c.google.requests), len(c.gmail.requests)), (0, 0), "no request")
 
 
+SEND_REQUEST = ("POST", BASE + "messages/send")
+
+
+def sends_of(c):
+    return [(r["method"], r["path"]) for r in c.gmail.requests]
+
+
 def script_of(c, *replies):
     """Answers in order; the last one repeats."""
     remaining = list(replies)
@@ -153,18 +162,31 @@ def send_lines(c, mail):
 
 def needs_the_flag(c):
     c.put(scopes=SENDER)
-    for args in send_lines(c, c.mail_file()):
-        equal(c.fails("denied", 3, *args), PERMISSION_LINE, " ".join(args[:2]))
+    for index, args in enumerate(send_lines(c, c.mail_file())):
+        ran = c.observe(*args)
+        if index == 0:
+            credit(ran[0] == 3 and not c.gmail.requests,
+                   {"needs_the_flag/send-message/sent": lambda: ran[0] == 5 and sends_of(c) == [SEND_REQUEST]},
+                   "nothing is sent without the flag")
+        equal(c.refusal(ran, "denied", 3), PERMISSION_LINE, " ".join(args[:2]))
     nothing_asked(c)
 
 
 def needs_the_send_scope(c):
     mail = c.mail_file()
-    signins = {"reader": READER, "drafter": DRAFTER, "modify": P + "gmail.modify", "box": "https://mail.google.com/"}
+    signins = {"reader": READER, "drafter": DRAFTER, "modify": P + "gmail.modify", "box": "https://mail.google.com/",
+               # The scope that must be named, without the role that sending needs.
+               "bare": P + "gmail.send"}
     for account, scopes in signins.items():
         c.put(account, scopes=scopes)
         for args in send_lines(c, mail):
-            err = c.fails("denied", 3, *args, "--allow-send", "--account", account)
+            ran = c.observe(*args, "--allow-send", "--account", account)
+            if account == "modify" and args[1] == "message":
+                # The first sign-in that is wide enough but lacks the scope.
+                credit(ran[0] == 3 and not c.gmail.requests,
+                       {"needs_the_send_scope/modify-only/sent": lambda: ran[0] == 5 and sends_of(c) == [SEND_REQUEST]},
+                       "a modify-only sign-in sends nothing")
+            err = c.refusal(ran, "denied", 3)
             equal(err, f'noko gmail: The Google account "{account}" has not allowed gmail:sender. Run: noko google '
                        f"auth login --account {account} --service gmail:sender\n", account)
     nothing_asked(c)
@@ -208,9 +230,12 @@ def draft_change(c):
     c.put(scopes=DRAFTER)
     mail = c.mail_file()
     c.script = lambda request: json_reply(DRAFT)
-    equal(c.ok("draft", "update", "--id", "d1", "--mail", mail), DRAFT, "update")
+    ran = c.observe("draft", "update", "--id", "d1", "--mail", mail)
+    target = [(r["method"], r["path"]) for r in c.gmail.requests]
+    credit(target == [("PUT", BASE + "drafts/d1")],
+           {"draft_change/update/target": lambda: target == [("POST", BASE + "drafts/send")]}, "update target")
+    equal(c.answered(ran), DRAFT, "update")
     request = c.gmail.requests[-1]
-    equal((request["method"], request["path"]), ("PUT", BASE + "drafts/d1"), "update target")
     equal(raw_of(request, True), (plain_message(), {}), "update body")
     c.script = lambda request: reply(204, unframed=True)
     equal(c.ok("draft", "delete", "--id", "d1"), None, "delete")
@@ -375,7 +400,8 @@ def drafts_never_send(c):
                  ["draft", "reply", "--message", "m1", "--mail", mail],
                  ["draft", "forward", "--message", "m1", "--mail", mail]):
         c.ok(*args)
-    require(not [p for p in c.paths() if p.split("?")[0].endswith("/send")], f"a draft command sent: {c.paths()}")
+    sent = [p for p in c.paths() if p.split("?")[0].endswith("/send")]
+    credit(not sent, {"drafts_never_send/update/sent": lambda: sent == [BASE + "drafts/send"]}, "a draft command sent")
 
 
 def bad_mail_sends_nothing(c):
@@ -449,8 +475,12 @@ def lost_answer(c):
         for answer in (reply(close=True), reply(503)):
             before = len(c.gmail.requests)
             c.script = lambda request, answer=answer: answer
-            equal(c.fails("outcome_unknown", 5, *args), line, args[0])
-            equal(len(c.gmail.requests), before + 1, "one request")
+            ran = c.observe(*args)
+            new = [(r["method"], r["path"], r["body"]) for r in c.gmail.requests[before:]]
+            credit(len(new) == 1,
+                   {"lost_answer/send/repeated": lambda: ran[0] == 5 and len(new) == 2 and new[0] == new[1]},
+                   "one request")
+            equal(c.refusal(ran, "outcome_unknown", 5), line, args[0])
 
 
 def accepted_unread(c):
@@ -500,8 +530,11 @@ def upload(c):
     # A draft whose session address would send gets no piece.
     before = len(c.gmail.requests)
     c.script = lambda request: opened(c, SESSION)
-    c.fails("denied", 3, "draft", "create", "--mail", path)
-    equal([r["method"] for r in c.gmail.requests[before:]], ["POST"], "no piece")
+    ran = c.observe("draft", "create", "--mail", path)
+    new = [(r["method"], r["path"]) for r in c.gmail.requests[before:]]
+    credit([m for m, _ in new] == ["POST"], {"upload/sending-session/piece-sent": lambda: new[1:2] == [
+        ("PUT", SESSION[len("https://gmail.googleapis.com"):])]}, "no piece")
+    c.refusal(ran, "denied", 3)
     # One byte less goes as JSON.
     mail, message = sized_mail(MAX_JSON_MIME)
     c.script = lambda request: json_reply(SENT)
@@ -529,8 +562,13 @@ def upload_lost(c):
     c.put(scopes=SENDER)
     mail, _ = sized_mail(MAX_JSON_MIME + 1)
     script_of(c, opened(c), reply(close=True), reply(404))
-    equal(c.fails("outcome_unknown", 5, "send", "message", "--mail", c.mail_file(mail), "--allow-send"), SENDING_LOST, "line")
-    equal([r["method"] for r in c.gmail.requests], ["POST", "PUT", "PUT"], "requests")
+    ran = c.observe("send", "message", "--mail", c.mail_file(mail), "--allow-send")
+    methods = [r["method"] for r in c.gmail.requests]
+    credit(ran[1] == '{"ok":false,"status":"outcome_unknown"}\n', {"upload_lost/lost-piece/forgotten": lambda:
+           ran[:2] == (5, '{"ok":false,"status":"http"}\n') and methods == ["POST", "PUT", "PUT"]},
+           "a lost piece may have sent the mail")
+    equal(c.refusal(ran, "outcome_unknown", 5), SENDING_LOST, "line")
+    equal(methods, ["POST", "PUT", "PUT"], "requests")
 
 
 def upload_address(c):
@@ -673,7 +711,113 @@ def echoed_forward(c):
             equal((read["path"], write["method"], write["path"]), (RAW_TARGET, "POST", path), "requests")
 
 
-CASES = [needs_the_flag, needs_the_send_scope, draft_create, draft_change, draft_reads, reply_and_forward, send_plain,
+def send_scope_swapped_in_lock_wait(c):
+    """The record that the sending command first reads may send. While it waits
+    for the lock to refresh, another sign-in that may only modify takes its
+    place: the record that would supply the token decides."""
+    c.put(scopes=SENDER, expires_at=int(time.time()) - 10)
+    record = c.store / "google" / "google-personal.cred"
+    lock = record.with_suffix(".lock")
+    mail = c.mail_file()
+    with open(lock, "rb+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        process = c.start("write", args=["send", "message", "--mail", mail, "--allow-send"])
+        wait_for_lock_of(process, lock)
+        lines = record.read_text().split("\n")
+        swapped = {"login": "f" * 32, "scopes": P + "gmail.modify"}
+        lines = [f"{line.split(' ')[0]} {swapped[line.split(' ')[0]]}" if line.split(" ")[0] in swapped else line
+                 for line in lines]
+        temporary = record.with_name("swapped.cred")
+        temporary.write_text("\n".join(lines))
+        temporary.chmod(0o600)
+        temporary.replace(record)
+    out, err = c.finish(process, None)
+    asked = [(r["method"], r["path"]) for r in c.google.requests]
+    credit(c.code == 3 and not asked, {"send_scope_swapped_in_lock_wait/expired-replacement/refreshed":
+                                       lambda: c.code == 5 and asked == [("POST", "/token")]},
+           "the replacement is not refreshed")
+    exited(c.code, 3, (out + err).encode())
+    equal(out, '{"ok":false,"status":"denied"}\n', "output")
+    require("has not allowed gmail:sender" in err, err)
+    nothing_asked(c)
+
+
+def wait_for_lock_of(process, lock):
+    """Returns once the process holds the lock file open: it has read the record
+    and waits for the lock that the caller holds."""
+    end = time.monotonic() + PROCESS_LIMIT
+    while True:
+        done = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(lock)], capture_output=True, text=True,
+                              timeout=PROCESS_LIMIT)
+        if str(process.pid) in done.stdout.split():
+            return
+        require(process.poll() is None and time.monotonic() < end, "the command never reached the lock")
+        time.sleep(0.02)
+
+
+REPLACED_LINE = ('noko gmail: Another sign-in of "google-personal" replaced the one this command started with, so it was '
+                 "left alone. Run the command again.\n")
+
+
+def another_sign_in(c, expires_at=None):
+    """A new login of the same account with the same scopes and another token."""
+    c.put(access="canary-access-b", scopes=SENDER, expires_at=expires_at)
+
+
+def only_the_first_login(c, count):
+    equal([bearer(r) for r in c.gmail.requests], ["Bearer canary-access-0"] * count, "bearers")
+    equal(len(c.google.requests), 0, "no refresh of the other sign-in")
+
+
+def switched_after_the_read(c):
+    """The reply is read with one sign-in and Gmail refuses its send, while
+    another takes the account. The mail does not leave with the other one."""
+    c.put(scopes=SENDER)
+    mail = c.mail_file({"from": "sender@example.test", "to": ["recipient@example.test"], "text": "Text"})
+
+    def answer(request):
+        if request["method"] == "GET":
+            return json_reply(ORIGINAL_HEADERS)
+        another_sign_in(c)
+        return reply(401)
+
+    c.script = answer
+    equal(c.fails("denied", 3, "send", "reply", "--message", "m1", "--mail", mail, "--allow-send"), REPLACED_LINE, "line")
+    only_the_first_login(c, 2)
+
+
+def switched_before_expiry(c):
+    """The token of the first sign-in expires between the read and the write."""
+    c.put(scopes=SENDER)
+    mail = c.mail_file({"from": "sender@example.test", "to": ["recipient@example.test"], "text": "Text"})
+
+    def answer(request):
+        another_sign_in(c, expires_at=int(time.time()) + 36000)
+        c.set_clock(int(time.time()) + 7200)
+        return json_reply(ORIGINAL_HEADERS)
+
+    c.script = answer
+    equal(c.fails("denied", 3, "send", "reply", "--message", "m1", "--mail", mail, "--allow-send"), REPLACED_LINE, "line")
+    only_the_first_login(c, 1)
+
+
+def switched_during_upload(c):
+    c.put(scopes=SENDER)
+    mail, _ = sized_mail(MAX_JSON_MIME + 1)
+
+    def answer(request):
+        if request["method"] == "POST":
+            return opened(c)
+        another_sign_in(c)
+        return reply(401)
+
+    c.script = answer
+    equal(c.fails("denied", 3, "send", "message", "--mail", c.mail_file(mail), "--allow-send"), REPLACED_LINE, "line")
+    only_the_first_login(c, 2)
+
+
+CASES = [needs_the_flag, needs_the_send_scope, send_scope_swapped_in_lock_wait, switched_after_the_read,
+         switched_before_expiry, switched_during_upload, draft_create, draft_change, draft_reads, reply_and_forward, send_plain,
          drafts_never_send, bad_mail_sends_nothing, rejected_token, refusals_are_certain, lost_answer, accepted_unread,
          upload, upload_resumes, upload_lost, upload_address, cancel, noko_cli, upload_contradicts,
          echoed_receipt, echoed_forward]
@@ -684,13 +828,9 @@ def run_cases(driver, noko, directory, names=None):
 
 
 def main():
-    if len(sys.argv) < 5 or sys.argv[1] not in ("run", "case"):
-        sys.exit(__doc__)
-    driver, noko, directory = sys.argv[2:5]
-    failed = run_cases(driver, noko, directory, sys.argv[5:] if sys.argv[1] == "case" else None)
-    for name, error in failed.items():
-        print(f"== {name}\n{error}")
-    sys.exit(1 if failed else 0)
+    base.self_test()
+    driver, noko, directory, names = base.arguments(sys.argv[1:], __doc__)
+    base.report(run_cases(driver, noko, directory, names), len(base.select(CASES, names)))
 
 
 if __name__ == "__main__":

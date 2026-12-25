@@ -23,25 +23,6 @@ write_need :: proc(op: gmailwrite.Operation) -> google.Need {
 	return {.Gmail, .Sender if gmailwrite.sends(op) else .Draft}
 }
 
-// The stored sign-in must name gmail.send itself. google.lease also accepts
-// wider scopes, which the user did not give for sending mail through noko. A
-// state that is not active is left to the lease, which says what is wrong.
-@(private)
-send_allowed :: proc(g: ^google.Env, account: string) -> google.Status {
-	if g.store == nil || !g.store.open {return .Not_Signed_In}
-	sum, st := auth.inspect(g.store, google.SERVICE, account)
-	defer auth.summary_destroy(&sum)
-	#partial switch st {
-	case .Ok:
-	case .Absent:
-		return .Not_Signed_In
-	case:
-		return .Store_Failed
-	}
-	if sum.state == .Active && !google.has_scope(sum.scopes, gmailwrite.SEND_SCOPE) {return .Scope_Missing}
-	return .Ok
-}
-
 // A command that prepare or the parser refused. Nothing was opened.
 write_refused :: proc(req: gmailwrite.Request, st: gmail.Status, t: gmailwrite.Trouble, out, err: ^strings.Builder) -> int {
 	code := gmail.write_failure(out, st)
@@ -53,12 +34,14 @@ write_refused :: proc(req: gmailwrite.Request, st: gmail.Status, t: gmailwrite.T
 // err at most one explaining line. Returns the exit code.
 run_write :: proc(h: ^Host, p: ^gmailwrite.Prepared, out, err: ^strings.Builder) -> int {
 	req := p.req
+	// The record that supplies the token must name gmail.send itself for a send:
+	// a wider scope is not something the user gave for sending mail through noko.
 	session := Session {
-		host       = h,
-		account    = req.account,
-		need       = write_need(req.op),
-		send_scope = gmailwrite.sends(req.op),
+		host    = h,
+		account = req.account,
+		need    = write_need(req.op),
 	}
+	if gmailwrite.sends(req.op) && gmailwrite.MUTANT != "wide_scope" {session.literal = gmailwrite.SEND_SCOPE}
 	defer auth.lease_destroy(&session.lease)
 	env := gmail.Env {
 		client     = h.client,
@@ -75,9 +58,10 @@ run_write :: proc(h: ^Host, p: ^gmailwrite.Prepared, out, err: ^strings.Builder)
 	if st := renew(&env, false); st != .Ok {
 		result.st = st
 	} else {
+		// The lease above was taken from a record that passed the check.
 		permit := gmailwrite.Permit {
 			asked   = req.allow_send || gmailwrite.MUTANT == "flag_ignored",
-			granted = session.send_scope,
+			granted = gmailwrite.sends(req.op),
 		}
 		result = gmailwrite.execute(&env, p, permit, &data)
 	}

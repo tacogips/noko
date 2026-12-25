@@ -68,6 +68,7 @@ Status :: enum u8 {
 	Revoke_Failed,
 	Partial,
 	Cancelled,
+	Replaced, // another sign-in took the account while a command ran
 }
 
 Post_Result :: struct {
@@ -239,7 +240,7 @@ read_seen :: proc(env: ^Env, account: string) -> (Seen, bool) {
 	if st == .Absent {return {}, true}
 	if st != .Ok {return {}, false}
 	delete(sum.subject)
-	return {state = sum.state, generation = sum.generation, scopes = sum.scopes}, true
+	return {state = sum.state, generation = sum.generation, login = sum.login, scopes = sum.scopes}, true
 }
 
 @(private)
@@ -455,19 +456,24 @@ signin_exchange :: proc(s: ^Sign_In) -> Status {
 	return .Ok
 }
 
+// True when the scopes of another need of by already hold those of need.
 @(private)
 covered :: proc(need: Need, by: []Need) -> bool {
+	wanted, ok := scopes_for(need)
+	if !ok {return false}
 	for other in by {
 		if other == need {continue}
-		wanted, _ := scopes_for(other)
-		joined := strings.join(wanted, " ", context.temp_allocator)
-		if allows(joined, need) {return true}
+		held, _ := scopes_for(other)
+		if all_held(held, wanted) {return true}
 	}
 	return false
 }
 
+// The whole result for granted, owned by the caller. On failure out is empty, so
+// no truncated list is ever reported.
 @(private)
-fill_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> Status {
+prepare_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> bool {
+	out^ = {}
 	refused: [len(ALL_NEEDS)]Need
 	count := 0
 	for n in ALL_NEEDS {
@@ -478,14 +484,24 @@ fill_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> Status {
 			}
 		}
 	}
-	missing: [dynamic]Need
+	wanted: [len(ALL_NEEDS)]Need
+	kept := 0
 	for n in refused[:count] {
-		if !covered(n, refused[:count]) {append(&missing, n)}
+		if !covered(n, refused[:count]) {
+			wanted[kept] = n
+			kept += 1
+		}
 	}
-	text, err := strings.clone(granted)
-	out^ = {granted = text, expires_at = s.expires_at, missing = missing[:]}
-	if err != nil {return .Memory}
-	return len(missing) > 0 ? .Partial : .Ok
+	missing, merr := make([]Need, kept)
+	if merr != nil {return false}
+	copy(missing, wanted[:kept])
+	text, terr := strings.clone(granted)
+	if terr != nil {
+		delete(missing)
+		return false
+	}
+	out^ = {granted = text, expires_at = s.expires_at, missing = missing}
+	return true
 }
 
 // Writes the record, unless another sign-in or a revoke changed it since
@@ -508,22 +524,30 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 		client_private = config.client_private,
 		expires_at     = s.expires_at,
 	}
-	expect := s.seen.generation
+	// Built before the record is written, so that a shortage of memory keeps the
+	// earlier sign-in and a saved sign-in is always reported whole.
+	prepared: Result
+	if !prepare_result(s, scopes, &prepared) {return .Memory}
+	published := false
+	defer if !published {result_destroy(&prepared)}
+	expect := auth.Observed{s.seen.state, s.seen.generation, s.seen.login}
 	for _ in 0 ..= STORE_RETRIES {
-		wanted: Maybe(u64) = expect
+		observed: Maybe(auth.Observed) = expect
 		when MUTANT == "store_blind" {
-			wanted = nil
+			observed = nil
 		}
-		_, st := auth.put(env.store, SERVICE, s.account, grant, wanted)
+		_, st := auth.put(env.store, SERVICE, s.account, grant, observed = observed)
 		#partial switch st {
 		case .Ok:
-			return fill_result(s, scopes, out)
+			out^ = prepared
+			published = true
+			return len(out.missing) > 0 ? .Partial : .Ok
 		case .Conflict:
 			now, read := read_seen(env, s.account)
 			if !read {return .Unsaved}
 			defer delete(now.scopes)
 			if !may_replace(s.seen, now) {return .Changed}
-			expect = now.generation
+			expect = {now.state, now.generation, now.login}
 		case:
 			return .Unsaved
 		}
@@ -662,14 +686,37 @@ usable :: proc(env: ^Env, account: string) -> (auth.Summary, Status) {
 	return sum, .Ok
 }
 
+// What the record that supplies a token must hold.
+@(private)
+Policy :: struct {
+	need:    Need,
+	literal: string, // a scope that must be named itself; "" for none
+	denied:  bool, // the record did not allow the need
+}
+
+@(private)
+policy_allows :: proc(ctx: rawptr, scopes: string) -> bool {
+	p := (^Policy)(ctx)
+	if allows(scopes, p.need) && (p.literal == "" || has_scope(scopes, p.literal)) {return true}
+	p.denied = true
+	return false
+}
+
 // A token that allows need, for a connector. The caller destroys the lease.
-lease :: proc(env: ^Env, account: string, need: Need, rejected: u64 = 0) -> (auth.Lease, Status) {
-	sum, st := usable(env, account)
-	defer auth.summary_destroy(&sum)
-	if st != .Ok {return {}, st}
-	if !allows(sum.scopes, need) {return {}, .Scope_Missing}
+// literal, when set, must be one of the stored scopes itself: a wider scope does
+// not stand in for it. A command that renews passes the login of its first lease
+// as bound: another sign-in is then .Replaced, and nothing of it is used or
+// refreshed. Both are checked on the record that supplies the token.
+lease :: proc(env: ^Env, account: string, need: Need, rejected: u64 = 0, bound: Maybe(auth.Login) = nil, literal := "") -> (auth.Lease, Status) {
+	if env.store == nil || !env.store.open {return {}, .Not_Signed_In}
 	env.detail, env.code = .Ok, .None
-	got, ast := auth.acquire(env.store, acquisition(env, account, rejected))
+	// lifetime: read by acquire only, which ends before this frame does.
+	policy := Policy{need = need, literal = literal}
+	a := acquisition(env, account, rejected)
+	a.bound, a.allows, a.allows_ctx = bound, policy_allows, &policy
+	got, ast := auth.acquire(env.store, a)
+	// Only the binding and the policy answer .Conflict here.
+	if ast == .Conflict {return got, policy.denied ? .Scope_Missing : .Replaced}
 	return got, status_of_acquire(env, ast)
 }
 
@@ -752,23 +799,48 @@ revoke_remote :: proc(ctx: rawptr, g: ^auth.Grant) -> bool {
 revoke :: proc(env: ^Env, account: string) -> Status {
 	sum, st := usable(env, account)
 	defer auth.summary_destroy(&sum)
+	return revoke_seen(env, account, {sum.state, sum.generation, sum.login}, st)
+}
+
+// Said by auth.revoke under the lock, after it accepted the rejected record and
+// before it rewrites it. ctx is the Revocation of revoke_seen.
+@(private)
+say_refused :: proc(ctx: rawptr) {
+	r := (^Revocation)(ctx)
+	tell(r.env, "Google already refuses the sign-in of \"", r.account, "\", so there is nothing to revoke there.")
+}
+
+// The rest of revoke, for the record as usable saw it. The store compares it
+// under the lock: a sign-in that replaced it is left alone, Google is not asked
+// about it and nothing is said about it.
+@(private)
+revoke_seen :: proc(env: ^Env, account: string, seen: auth.Observed, st: Status) -> Status {
+	// lifetime: env and account outlive this frame, and auth.revoke calls back
+	// only before it returns.
+	r := Revocation{env = env, account = account}
 	#partial switch st {
 	case .Ok:
 	case .Sign_In_Again:
-		tell(env, "Google already refuses the sign-in of \"", account, "\", so there is nothing to revoke there.")
-		marked := auth.revoke(env.store, SERVICE, account, nil, nil)
-		return marked == .Ok ? .Ok : marked == .Busy ? .Busy : .Store_Failed
+		#partial switch auth.revoke(env.store, SERVICE, account, nil, &r, observed = seen, rejected_notice = say_refused) {
+		case .Ok:
+			return .Ok
+		case .Busy:     return .Busy
+		case .Conflict: return .Replaced
+		case .Absent:   return .Not_Signed_In
+		}
+		return .Store_Failed
 	case:
 		return st
 	}
-	r := Revocation{env = env, account = account}
 	keep := true
 	when MUTANT == "revoke_forgets" {
 		keep = false
 	}
-	#partial switch auth.revoke(env.store, SERVICE, account, revoke_remote, &r, keep) {
+	#partial switch auth.revoke(env.store, SERVICE, account, revoke_remote, &r, keep, seen) {
 	case .Ok:
 		return .Ok
+	case .Conflict:
+		return .Replaced
 	case .Remote_Revoke_Failed:
 		return .Revoke_Failed
 	case .Busy:
@@ -891,5 +963,9 @@ message :: proc(b: ^strings.Builder, st: Status, account: string, needs: []Need)
 		login(b, account, needs)
 	case .Cancelled:
 		w(b, "Cancelled.")
+	case .Replaced:
+		w(b, "Another sign-in of ")
+		quoted(b, account)
+		w(b, " replaced the one this command started with, so it was left alone. Run the command again.")
 	}
 }

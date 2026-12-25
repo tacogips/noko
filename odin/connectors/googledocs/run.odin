@@ -38,6 +38,7 @@ Session :: struct {
 	env:   ^Env,
 	r:     ^Request,
 	lease: auth.Lease,
+	login: Maybe(auth.Login), // of the first lease; every later one must match
 }
 
 @(private)
@@ -47,16 +48,19 @@ session_destroy :: proc(s: ^Session) {
 
 // Takes a token, or a renewed one when rejected is the generation of the token
 // that Google refused. The old lease ends first; only .Ok publishes a new one.
+// The pages and writes of one command go to one sign-in: a renewal that finds
+// another one fails.
 @(private)
 session_lease :: proc(s: ^Session, rejected: u64) -> Outcome {
 	auth.lease_destroy(&s.lease)
-	lease, st := google.lease(s.env.google, s.r.values[.Account], COMMANDS[s.r.op].need, rejected)
+	lease, st := google.lease(s.env.google, s.r.values[.Account], COMMANDS[s.r.op].need, rejected, s.login)
 	if st != .Ok {
 		auth.lease_destroy(&lease)
 		if st == .Cancelled {return {status = .Cancelled}}
 		return {status = .Sign_In, sign_in = st}
 	}
 	s.lease = lease
+	s.login = lease.login
 	return {status = .Ok}
 }
 

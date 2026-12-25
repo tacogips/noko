@@ -533,6 +533,7 @@ settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: pr
 
 	reused_host_stays_empty_without_a_provider(t)
 	when FIXTURE {
+		the_provider_stops_from_every_state(t)
 		reused_host_stays_empty_with_a_provider(t)
 		no_staged_item_is_lost_without_memory(t)
 	}

@@ -3,6 +3,8 @@
 // docs/migration/noko-google-auth.md, never from the code under test.
 package connector_google
 
+import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:testing"
 import auth "../auth"
@@ -111,6 +113,68 @@ union_keeps_held_scopes :: proc(t: ^testing.T) {
 	defer delete(empty)
 	testing.expect(t, eok)
 	testing.expect_value(t, empty, "")
+	no_shortened_list(t)
+}
+
+@(private = "file")
+Failing :: struct {
+	backing:        mem.Allocator,
+	fail_at, calls: int,
+}
+
+@(private = "file")
+failing_allocator :: proc(f: ^Failing) -> mem.Allocator {
+	procedure :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		f := (^Failing)(data)
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+			f.calls += 1
+			if f.calls == f.fail_at {return nil, .Out_Of_Memory}
+		}
+		return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+	return {procedure = procedure, data = f}
+}
+
+// Every allocation of the request, the grant and the result, one at a time: the
+// scopes and the missing needs are whole or absent.
+@(private = "file")
+no_shortened_list :: proc(t: ^testing.T) {
+	backing := context.allocator
+	for n := 1; ; n += 1 {
+		f := Failing{backing = backing, fail_at = n}
+		got, ok := union_scopes("z a", {{.Docs, .Writer}}, failing_allocator(&f))
+		if f.calls < n {
+			testing.expect(t, ok)
+			testing.expect_value(t, got, "a " + P + "documents z")
+			delete(got, backing)
+			testing.expect(t, n > 2)
+			break
+		}
+		testing.expect(t, !ok && got == "")
+	}
+
+	s := Sign_In{expires_at = 5}
+	expect_need(&s, {.Gmail, .Reader})
+	expect_need(&s, {.Docs, .Reader})
+	for n := 1; ; n += 1 {
+		f := Failing{backing = backing, fail_at = n}
+		context.allocator = failing_allocator(&f)
+		out: Result
+		ok := prepare_result(&s, "x", &out)
+		if f.calls < n {
+			testing.expect(t, ok)
+			testing.expect_value(t, out.granted, "x")
+			testing.expect_value(t, out.expires_at, i64(5))
+			testing.expect_value(t, len(out.missing), 2)
+			testing.expect_value(t, n, 3)
+			result_destroy(&out)
+			context.allocator = backing
+			break
+		}
+		testing.expect(t, !ok && out.granted == "" && out.missing == nil)
+		context.allocator = backing
+	}
 }
 
 @(private = "file")
@@ -256,14 +320,254 @@ token_answers :: proc(t: ^testing.T) {
 @(test)
 replace_rule :: proc(t: ^testing.T) {
 	states := [?]auth.State{.Absent, .Active, .Rejected, .Revoked}
+	one, two := auth.Login{0 = 1}, auth.Login{0 = 2}
 	for before in states {
 		for after in states {
 			held := (before == .Active || before == .Rejected) && (after == .Active || after == .Rejected)
-			testing.expectf(t, may_replace({before, 3, "a"}, {after, 3, "b"}), "same generation %v %v", before, after)
-			testing.expectf(t, may_replace({before, 3, "a"}, {after, 4, "a"}) == held, "same scopes %v %v", before, after)
-			testing.expectf(t, !may_replace({before, 3, "a"}, {after, 4, "b"}), "other scopes %v %v", before, after)
+			same := before == after
+			rows := [?]struct {
+				name:      string,
+				seen, now: Seen,
+				want:      bool,
+			} {
+				// .Absent with a generation is not a record that exists.
+				{"unchanged", {before, 3, one, "a"}, {after, 3, one, "a"}, same && before != .Absent},
+				{"rewritten by its login", {before, 3, one, "a"}, {after, 4, one, "a"}, held},
+				{"other scopes", {before, 3, one, "a"}, {after, 4, one, "b"}, false},
+				{"another login, equal scopes", {before, 3, one, "a"}, {after, 4, two, "a"}, false},
+				{"another login, generation reused", {before, 1, one, "a"}, {after, 1, two, "a"}, false},
+				{"unchanged without a login", {before, 3, {}, "a"}, {after, 3, {}, "a"}, false},
+				{"rewritten without a login", {before, 3, {}, "a"}, {after, 4, {}, "a"}, false},
+			}
+			for row in rows {
+				testing.expectf(t, may_replace(row.seen, row.now) == row.want, "%s %v %v", row.name, before, after)
+			}
 		}
 	}
+	// Real absence, both times, is the only match without a login.
+	testing.expect(t, may_replace({.Absent, 0, {}, ""}, {.Absent, 0, {}, ""}))
+	a_fixture_stops_at_its_first_failure(t)
+	testing.expect(t, !may_replace({.Absent, 0, {}, ""}, {.Active, 1, {}, "a"}))
+	testing.expect(t, !may_replace({.Active, 1, {}, "a"}, {.Absent, 0, {}, ""}))
+	a_replacement_is_left_alone(t)
+}
+
+@(private = "file")
+Told :: struct {
+	lines, posts: int,
+}
+
+// The steps that give the fixture below its private store, so that a test can
+// make each of them fail.
+@(private = "file")
+Setup_Ops :: struct {
+	ctx:      rawptr,
+	create:   proc(ctx: rawptr) -> (string, bool),
+	resolve:  proc(ctx: rawptr, made: string) -> (string, bool),
+	same:     proc(ctx: rawptr, made, root: string) -> bool,
+	restrict: proc(ctx: rawptr, root: string) -> bool,
+	join:     proc(ctx: rawptr, root: string) -> (string, bool),
+	open:     proc(ctx: rawptr, path: string) -> (auth.Store, auth.Status),
+	close:    proc(ctx: rawptr, store: ^auth.Store),
+	remove:   proc(ctx: rawptr, root: string),
+}
+
+// root is set only once it is known to name the directory that was made here:
+// nothing else is ever changed or removed.
+@(private = "file")
+Fixture :: struct {
+	store: auth.Store,
+	root:  string, // temporary memory
+}
+
+// Stops at the first step that fails. fixture_end releases what was acquired.
+@(private = "file")
+fixture_begin :: proc(f: ^Fixture, ops: Setup_Ops) -> bool {
+	f^ = {store = {dir = -1}}
+	made, ok := ops.create(ops.ctx)
+	if !ok || made == "" {return false}
+	root, resolved := ops.resolve(ops.ctx, made)
+	if !resolved || root == "" || !ops.same(ops.ctx, made, root) {return false}
+	f.root = root
+	if !ops.restrict(ops.ctx, root) {return false}
+	path, joined := ops.join(ops.ctx, root)
+	if !joined || len(path) != len(root) + len("/store") || !strings.has_prefix(path, root) ||
+	   !strings.has_suffix(path, "/store") {
+		return false
+	}
+	store, st := ops.open(ops.ctx, path)
+	if st != .Ok || !store.open {return false}
+	f.store = store
+	return true
+}
+
+@(private = "file")
+fixture_end :: proc(f: ^Fixture, ops: Setup_Ops) {
+	if f.store.open {ops.close(ops.ctx, &f.store)}
+	if f.root != "" {ops.remove(ops.ctx, f.root)}
+	f^ = {}
+}
+
+@(private = "file")
+REAL_OPS :: Setup_Ops {
+	create = proc(_: rawptr) -> (string, bool) {
+		made, err := os.make_directory_temp("", "google-revoke-*", context.temp_allocator)
+		return made, err == nil
+	},
+	resolve = proc(_: rawptr, made: string) -> (string, bool) {
+		root, err := os.get_absolute_path(made, context.temp_allocator)
+		return root, err == nil
+	},
+	same = proc(_: rawptr, made, root: string) -> bool {
+		a, aerr := os.stat(made, context.temp_allocator)
+		b, berr := os.stat(root, context.temp_allocator)
+		return aerr == nil && berr == nil && os.same_file(a, b)
+	},
+	restrict = proc(_: rawptr, root: string) -> bool {
+		return os.change_mode(root, os.Permissions{.Read_User, .Write_User, .Execute_User}) == nil
+	},
+	join = proc(_: rawptr, root: string) -> (string, bool) {
+		path, err := strings.concatenate({root, "/store"}, context.temp_allocator)
+		return path, err == nil
+	},
+	open = proc(_: rawptr, path: string) -> (auth.Store, auth.Status) {return auth.open(path, true)},
+	close = proc(_: rawptr, store: ^auth.Store) {auth.close(store)},
+	remove = proc(_: rawptr, root: string) {os.remove_all(root)},
+}
+
+@(private = "file")
+Fault :: enum {
+	None, Create, Create_Empty, Resolve, Resolve_Empty, Another_Directory, Restrict, Join, Wrong_Child, Open, Closed_Handle,
+}
+
+// Counts the steps and fails one. No file is touched.
+@(private = "file")
+Faulty :: struct {
+	fault: Fault,
+	calls: strings.Builder,
+}
+
+@(private = "file")
+step :: proc(ctx: rawptr, name: string) -> Fault {
+	f := (^Faulty)(ctx)
+	strings.write_string(&f.calls, name)
+	strings.write_byte(&f.calls, ' ')
+	return f.fault
+}
+
+@(private = "file")
+a_fixture_stops_at_its_first_failure :: proc(t: ^testing.T) {
+	ops := Setup_Ops {
+		create = proc(ctx: rawptr) -> (string, bool) {
+			fault := step(ctx, "create")
+			return fault == .Create_Empty ? "" : "made", fault != .Create
+		},
+		resolve = proc(ctx: rawptr, made: string) -> (string, bool) {
+			fault := step(ctx, "resolve")
+			return fault == .Resolve_Empty ? "" : "/root", fault != .Resolve
+		},
+		same = proc(ctx: rawptr, made, root: string) -> bool {return step(ctx, "same") != .Another_Directory},
+		restrict = proc(ctx: rawptr, root: string) -> bool {return step(ctx, "restrict") != .Restrict},
+		join = proc(ctx: rawptr, root: string) -> (string, bool) {
+			fault := step(ctx, "join")
+			return fault == .Wrong_Child ? "/store" : "/root/store", fault != .Join
+		},
+		open = proc(ctx: rawptr, path: string) -> (auth.Store, auth.Status) {
+			fault := step(ctx, "open")
+			return {dir = -1, open = fault != .Closed_Handle}, fault == .Open ? .IO : .Ok
+		},
+		close = proc(ctx: rawptr, store: ^auth.Store) {step(ctx, "close")},
+		remove = proc(ctx: rawptr, root: string) {step(ctx, "remove")},
+	}
+	want := [Fault]string {
+		.None              = "create resolve same restrict join open close remove ",
+		.Create            = "create ",
+		.Create_Empty      = "create ",
+		.Resolve           = "create resolve ",
+		.Resolve_Empty     = "create resolve ",
+		.Another_Directory = "create resolve same ",
+		.Restrict          = "create resolve same restrict remove ",
+		.Join              = "create resolve same restrict join remove ",
+		.Wrong_Child       = "create resolve same restrict join remove ",
+		.Open              = "create resolve same restrict join open remove ",
+		.Closed_Handle     = "create resolve same restrict join open remove ",
+	}
+	for fault in Fault {
+		faulty := Faulty{fault = fault, calls = strings.builder_make(context.temp_allocator)}
+		ops.ctx = &faulty
+		fixture: Fixture
+		testing.expect_value(t, fixture_begin(&fixture, ops), fault == .None)
+		fixture_end(&fixture, ops)
+		testing.expectf(t, strings.to_string(faulty.calls) == want[fault], "%v: %s", fault, strings.to_string(faulty.calls))
+	}
+}
+
+// A sign-in that replaced the one that was observed is neither revoked nor
+// spoken of, and lends its token to no command that is bound to the earlier one.
+@(private = "file")
+a_replacement_is_left_alone :: proc(t: ^testing.T) {
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	store := &fixture.store
+
+	told: Told
+	env := Env {
+		store = store,
+		ctx = &told,
+		now = proc(ctx: rawptr) -> i64 {return 1000},
+		say = proc(ctx: rawptr, line: string) {(^Told)(ctx).lines += 1},
+		post = proc(env: ^Env, url: string, form: []u8) -> Post_Result {
+			(^Told)(env.ctx).posts += 1
+			return {status = 200}
+		},
+	}
+	access, aok := secret.make_secret("canary-access", context.temp_allocator)
+	key, kok := secret.make_secret("canary-refresh", context.temp_allocator)
+	if !testing.expect(t, aok && kok) {return}
+	grant := auth.Grant{scopes = P + "gmail.modify", access = access, refresh_key = key, expires_at = 0}
+	record :: proc(t: ^testing.T, env: ^Env) -> auth.Observed {
+		sum, st := usable(env, "work")
+		defer auth.summary_destroy(&sum)
+		testing.expect_value(t, st, Status.Ok)
+		return {sum.state, sum.generation, sum.login}
+	}
+
+	_, pst := auth.put(store, SERVICE, "work", grant)
+	if !testing.expect_value(t, pst, auth.Status.Ok) {return}
+	first := record(t, &env)
+	_, pst = auth.put(store, SERVICE, "work", grant)
+	if !testing.expect_value(t, pst, auth.Status.Ok) {return}
+	second := record(t, &env)
+	testing.expect_value(t, revoke_seen(&env, "work", first, .Ok), Status.Replaced)
+	rejected := first
+	rejected.state = .Rejected
+	testing.expect_value(t, revoke_seen(&env, "work", rejected, .Sign_In_Again), Status.Replaced)
+	testing.expect_value(t, told, Told{})
+	testing.expect_value(t, record(t, &env), second)
+
+	// Sending needs the role and the scope itself on the record that answers.
+	SEND :: P + "gmail.send"
+	lease_of, lst := lease(&env, "work", {.Gmail, .Sender}, literal = SEND)
+	auth.lease_destroy(&lease_of)
+	testing.expect_value(t, lst, Status.Scope_Missing)
+	lease_of, lst = lease(&env, "work", {.Gmail, .Sender})
+	testing.expect_value(t, lst, Status.Ok)
+	testing.expect_value(t, lease_of.login, second.login)
+	auth.lease_destroy(&lease_of)
+	lease_of, lst = lease(&env, "work", {.Gmail, .Sender}, bound = first.login)
+	auth.lease_destroy(&lease_of)
+	testing.expect_value(t, lst, Status.Replaced)
+	grant.scopes = SEND
+	_, pst = auth.put(store, SERVICE, "work", grant)
+	if !testing.expect_value(t, pst, auth.Status.Ok) {return}
+	lease_of, lst = lease(&env, "work", {.Gmail, .Sender}, literal = SEND)
+	auth.lease_destroy(&lease_of)
+	testing.expect_value(t, lst, Status.Scope_Missing)
+
+	testing.expect_value(t, revoke_seen(&env, "work", record(t, &env), .Ok), Status.Ok)
+	testing.expect_value(t, told, Told{lines = 1, posts = 1})
 }
 
 @(private = "file")
@@ -340,6 +644,7 @@ messages_name_the_command :: proc(t: ^testing.T) {
 		{.Scope_Missing, {{.Calendar, .Reader}}, `The Google account "work" has not allowed calendar:reader. Run: noko google auth login --account work --service calendar:reader`},
 		{.Sign_In_Again, nil, `Google no longer accepts the sign-in of "work". Run: noko google auth login --account work`},
 		{.Not_Signed_In, nil, `There is no Google sign-in for "work". Run: noko google auth login --account work`},
+		{.Replaced, nil, `Another sign-in of "work" replaced the one this command started with, so it was left alone. Run the command again.`},
 	}
 	for row in rows {
 		b := strings.builder_make()

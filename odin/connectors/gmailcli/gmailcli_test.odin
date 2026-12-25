@@ -41,6 +41,7 @@ every_sign_in_status_has_its_exit :: proc(t: ^testing.T) {
 		.Revoke_Failed     = .Storage,
 		.Partial           = .Storage,
 		.Cancelled         = .Cancelled,
+		.Replaced          = .Denied,
 	}
 	for expected, st in want {
 		testing.expectf(t, status_of(st) == expected, "%v gave %v, want %v", st, status_of(st), expected)

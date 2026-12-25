@@ -9,19 +9,113 @@ import subprocess
 import sys
 
 import check
+import evidence
 
 sys.path.append(str(check.ROOT / "scripts"))
 import check_modes  # noqa: E402
 
+# What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
-    "credential_follows": "redirect_credential",
-    "address_unchecked": "address_refused",
-    "no_reread": "single_refresh",
-    "retry_unsafe": "retry_table",
-    "revoke_lost": "revoke",
+    "credential_follows": {"redirect_credential": "redirect_credential/other-host/bearer"},
+    "address_unchecked": {"address_refused": "address_refused/loopback/dialed"},
+    "no_reread": {"single_refresh": "single_refresh/six-clients/refreshed-again"},
+    "retry_unsafe": {"retry_table": "retry_table/post-lost-without-key/repeated"},
+    "revoke_lost": {"revoke": "revoke/during-refresh/overwritten"},
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_gmail_denied"]
+
+
+def retry_stub():
+    """retry_table's own row checks against stubbed wires: only a repeat of the
+    lost, unkeyed POST may credit retry_unsafe. No process, file or socket."""
+    post = ("POST", "/x", b"b")
+    get = ("GET", "/x", b"")
+    keyed = (post, ["k-1"])
+    bare = (post, [])
+    read = (get, [])
+    # One per row of retry_table, in its order: wire, waits, code, status, other fields.
+    clean = [
+        ([read] * 3, [500, 1000], "None", 200, {}),
+        ([read] * 3, [500, 1000], "None", 503, {}),
+        ([read] * 2, [2000], "None", 200, {}),
+        ([read] * 2, [3000], "None", 200, {}),
+        ([read], [], "Rate_Limited", 429, {"retry_after": 120}),
+        ([bare], [], "None", 503, {}),
+        ([bare], [], "Io", 0, {"delivery": "Unknown"}),
+        ([keyed] * 2, [500], "None", 200, {}),
+        ([read], [], "None", 500, {}),
+        ([read], [], "None", 404, {}),
+        ([read], [], "Io", 200, {"stream_bytes": 10}),
+    ]
+    unkeyed_503, lost = 5, 6
+
+    class Api:
+        port = 1
+        header_values = check.Server.header_values
+
+        def __init__(self, wire):
+            self.requests = [{"method": method, "path": path, "body": body,
+                              "headers": [("Idempotency-Key", key) for key in keys]}
+                             for (method, path, body), keys in wire]
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    class Stub:
+        def __init__(self, rows):
+            self.rows, self.run = iter(rows), self
+
+        def server(self, script):
+            self.row = next(self.rows)
+            return Api(self.row[0])
+
+        def drive(self, operation, **values):
+            _, waits, code, status, other = self.row
+            return {"waits": waits, "code": code, "status": status, **other}
+
+    def observe(at=None, row=None):
+        rows = list(clean)
+        if at is not None:
+            rows[at] = row
+        return evidence.run([check.retry_table], lambda name: Stub(rows), lambda *_, **__: None)
+
+    def credited(failed):
+        try:
+            evidence.expect("retry_unsafe", failed, MUTANTS["retry_unsafe"])
+        except AssertionError:
+            return False
+        return True
+
+    def uncredited(what, at, row):
+        got = {name: (f.phase, f.observation) for name, f in observe(at, row).items()}
+        if got != {"retry_table": ("case", None)}:
+            raise RuntimeError(f"retry stub: {what} gave {got}")
+
+    passed = observe()
+    evidence.expect("retry stub, clean rows", passed, {})
+    if credited(passed):
+        raise RuntimeError("retry stub: a clean run passed as a mutant")
+    again = ([bare] * 2, [500], "None", 200, {})
+    if not credited(observe(lost, again)):
+        raise RuntimeError("retry stub: the repeated lost POST was not credited")
+    uncredited("the same repeat of the 503 row", unkeyed_503, again)
+    other = lambda method="POST", path="/x", body=b"b": [bare, ((method, path, body), [])]
+    for what, wire, waits, code, status in (
+            ("no second request", [bare], [500], "None", 200),
+            ("no requests", [], [500], "None", 200),
+            ("another method", other(method="PUT"), [500], "None", 200),
+            ("another path", other(path="/y"), [500], "None", 200),
+            ("another body", other(body=b""), [500], "None", 200),
+            ("a key on the first request", [keyed, bare], [500], "None", 200),
+            ("a key on the second request", [bare, keyed], [500], "None", 200),
+            ("another wait", [bare] * 2, [1000], "None", 200),
+            ("another code", [bare] * 2, [500], "Io", 200),
+            ("another status", [bare] * 2, [500], "None", 503)):
+        uncredited(what, lost, (wire, waits, code, status, {}))
 
 
 def build(directory, name):
@@ -33,6 +127,8 @@ def build(directory, name):
 
 
 def main():
+    evidence.self_test()
+    retry_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
@@ -43,15 +139,11 @@ def main():
         print(f"== {label}", flush=True)
         return check.run_cases(drivers[name], drivers[name], directory / label, CASES)
 
-    failed = run("", "clean-before")
-    check.require(not failed, f"clean run failed: {failed}")
-    for name, case in MUTANTS.items():
-        failed = run(name, name)
-        check.require(sorted(failed) == [case],
-                      f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
-        print(f"mutant {name} failed {case} only", flush=True)
-    failed = run("", "clean-after")
-    check.require(not failed, f"clean run failed: {failed}")
+    evidence.expect("none, before", run("", "clean-before"), {})
+    for name, expected in MUTANTS.items():
+        evidence.expect(name, run(name, name), expected)
+        print(f"mutant {name} observed in {sorted(expected)} only", flush=True)
+    evidence.expect("none, after", run("", "clean-after"), {})
 
 
 if __name__ == "__main__":

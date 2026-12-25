@@ -9,7 +9,6 @@ written by hand from the design, RFC 3986 and the wire tests of the Rust
 version. Every secret starts with "canary-"; none may reach output or a file
 other than the credential record. The TLS servers listen on 127.0.0.1 only.
 """
-from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
@@ -19,11 +18,11 @@ import ssl
 import subprocess
 import sys
 import time
-import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from evidence import arguments, credit, ended, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -39,15 +38,6 @@ EVENT = '{"summary":"synthetic","conferenceData":{"createRequest":{"requestId":"
 SENT_EVENT = '{"conferenceData":{"createRequest":{"requestId":"%s"}},"summary":"synthetic"}'
 UUID4 = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
 CREATE = ("create", "primary", '{"summary":"x"}')
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 def answer(value, status=200, headers=()):
@@ -74,6 +64,18 @@ class Api(Server):
             conn.unwrap()
         except (OSError, ssl.SSLError, ValueError):
             pass
+
+
+class Replacing(Api):
+    """Runs before() once, ahead of the next answer."""
+
+    before = None
+
+    def _answer(self, conn, request):
+        before, self.before = self.before, None
+        if before:
+            before()
+        return super()._answer(conn, request)
 
 
 class Run:
@@ -142,14 +144,15 @@ class Case:
         self.secrets = json.dumps(secrets).encode() if secrets else b""
         return process
 
-    def finish(self, process, code=0):
+    def finish(self, process, code=0, echo_checked=True):
         out, err = process.communicate(self.secrets, timeout=PROCESS_LIMIT)
         self.secrets = b""
         self.output += out + err
-        require(b"canary-" not in out + err, "a secret reached the output")
+        if echo_checked:
+            require(b"canary-" not in out + err, "a secret reached the output")
+        self.code = process.returncode
         if code is not None:
-            require(process.returncode == code,
-                    f"exit {process.returncode}, want {code}: {(out + err).decode(errors='replace')[-800:]}")
+            exited(process.returncode, code, out + err)
         return out.decode(), err.decode()
 
     def put(self, scopes=WRITER):
@@ -158,6 +161,12 @@ class Case:
     def noko(self, api, *args, code=0, **values):
         port = api if isinstance(api, int) else api.port
         return self.finish(self.start("run", port=port, args=list(args), **values), code)
+
+    def observe(self, api, *args, echo_checked=True, **values):
+        """A run whose outcome the case judges itself; returns (exit, out, err)."""
+        process = self.start("run", port=api.port, args=list(args), **values)
+        out, err = self.finish(process, None, echo_checked)
+        return ended(self.code, (out + err).encode()), out, err
 
     def pauses(self):
         return [int(x) for x in self.pause_file.read_text().split()] if self.pause_file.exists() else []
@@ -261,7 +270,12 @@ def reader_never_writes(c):
     c.put(READER)
     api = c.api()
     for args in (CREATE, ("update", "c", "e", "{}"), ("delete", "c", "e"), ("raw-api", "POST", "x", "write", "{}")):
-        _, err = c.noko(api, *args, code=4)
+        code, out, err = c.observe(api, *args)
+        if args == CREATE:
+            sent = [r["method"] for r in api.requests]
+            credit(code == 4 and not sent,
+                   {"reader_never_writes/create/sent": lambda: code == 0 and sent == ["POST"]}, "a reader sends nothing")
+        exited(code, 4, (out + err).encode())
         error = error_of(err)
         require(error["code"] == "AUTH_REQUIRED" and "--service calendar:writer" in error["message"], err)
     equal((api.connections, c.tokens.connections), (0, 0), "no connection")
@@ -295,9 +309,14 @@ def rate_limits(c):
 def lost_answer(c):
     c.put()
     api = c.api(reply(close=True), answer({}))
-    out, err = c.noko(api, *CREATE, code=7)
+    ran = c.observe(api, *CREATE)
+    new = [(r["method"], r["path"], r["body"]) for r in api.requests]
+    credit(len(new) == 1,
+           {"lost_answer/create/repeated": lambda: ran[0] == 0 and len(new) == 2 and new[0] == new[1]}, "one request")
+    code, out, err = ran
+    exited(code, 7, (out + err).encode())
     failure(err, "OUTCOME_UNKNOWN", UNKNOWN, "closed without an answer")
-    equal((out, len(api.requests)), ("", 1), "one request")
+    equal(out, "", "no output")
     arrived = c.dir / "arrived"
     api = c.api(reply(silent=True), arrived=arrived)
     _, err = c.noko(api, *CREATE, code=7, cancel_after=str(arrived))
@@ -346,6 +365,27 @@ def not_reached(c):
     equal((c.pauses(), api.requests), ([], []), "no retry and no request")
 
 
+def switched_sign_in(c):
+    """Another sign-in with the same role takes the account while the request is
+    refused. It is not sent again: the event would land in the other primary
+    calendar, and a list would be the other account's."""
+    for scopes, args in ((WRITER, CREATE), (READER, ("calendars",))):
+        c.put(scopes)
+        api = c.serve(API, [reply(401), answer({"id": "ok"})], cls=Replacing)
+
+        def replace(scopes=scopes):
+            c.finish(c.start("put", dict(SECRETS, access="canary-access-b"), scopes=" ".join(sorted(scopes)),
+                             expires_at=int(time.time()) + 3600))
+
+        api.before = replace
+        out, err = c.noko(api, *args, code=4)
+        error = error_of(err)
+        equal((out, error["code"]), ("", "AUTH_REQUIRED"), "sign-in failure")
+        require("replaced" in error["message"], f"why: {error}")
+        equal(api.header_values("authorization"), [[BEARER]], "one request, of the first sign-in")
+        equal(c.tokens.requests, [], "no refresh of the other sign-in")
+
+
 def renewed_once(c):
     c.put()
     api = c.api(reply(401), answer({"id": "ok"}))
@@ -358,7 +398,10 @@ def renewed_once(c):
     # Ends a command that renews without limit.
     c.token_limit = c.issued + 2
     api = c.api(reply(401))
-    _, err = c.noko(api, *CREATE, code=4)
+    code, out, err = c.observe(api, *CREATE)
+    credit(len(api.requests) == 2, {"renewed_once/refused-twice/renews-on": lambda: code == 5 and len(api.requests) == 3},
+           "two requests")
+    exited(code, 4, (out + err).encode())
     equal(error_of(err)["code"], "AUTH_REQUIRED", "refused twice")
     equal(len(api.requests), 2, "two requests")
 
@@ -380,8 +423,11 @@ def read_limits(c):
 
 def token_echo(c):
     c.put()
-    out, _ = c.noko(c.api(answer({"v": "x canary-access-0 y"})), "calendars")
-    equal(out, '{"v":"x [REDACTED] y"}\n', "value")
+    code, out, err = c.observe(c.api(answer({"v": "x canary-access-0 y"})), "calendars", echo_checked=False)
+    credit(out == '{"v":"x [REDACTED] y"}\n', {"token_echo/value/shown": lambda:
+           (code, out) == (0, '{"v":"x canary-access-0 y"}\n')}, "the value is redacted")
+    require("canary-" not in err, "a secret reached the output")
+    exited(code, 0, err.encode())
     out, err = c.noko(c.api(answer({"canary-access-0": 1})), "calendars", code=1)
     failure(err, "RESPONSE", "The answer could not be shown safely.", "key of a read")
     equal(out, "", "no output")
@@ -438,32 +484,15 @@ def noko_cli(c):
 
 
 CASES = [wire, reads, raw, invalid_sends_nothing, reader_never_writes, rate_limits, lost_answer, server_error,
-         answer_unread, not_reached, renewed_once, read_limits, token_echo, refusals, noko_cli]
+         answer_unread, not_reached, switched_sign_in, renewed_once, read_limits, token_echo, refusals, noko_cli]
 
 
 def run_cases(driver, noko, directory, names=None):
-    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
-    run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
-
-    def one(case):
-        start = time.monotonic()
-        context = None
-        try:
-            context = Case(run, case.__name__)
-            case(context)
-            context.scan()
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-        finally:
-            if context:
-                context.close()
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
-
-    with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+    """Runs the chosen cases; returns {name: Failure} of the failed ones."""
+    def setup():
+        run = Run(driver, noko, directory)
+        return lambda name: Case(run, name)
+    return run_suite(CASES, names, setup)
 
 
 def model(replay, directory):
@@ -503,17 +532,14 @@ def model(replay, directory):
 
 
 def main():
-    mode, *args = sys.argv[1:]
-    if mode == "model":
-        model(*args)
+    self_test()
+    if sys.argv[1:2] == ["model"]:
+        if len(sys.argv) != 4:
+            sys.exit(__doc__)
+        model(*sys.argv[2:])
         return
-    driver, noko, directory, *names = args
-    failed = run_cases(driver, noko, directory, names or None)
-    for name, error in failed.items():
-        print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    driver, noko, directory, names = arguments(sys.argv[1:], __doc__)
+    report(run_cases(driver, noko, directory, names), len(select(CASES, names)))
 
 
 if __name__ == "__main__":

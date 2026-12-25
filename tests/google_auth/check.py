@@ -12,7 +12,7 @@ a sign-in may appear only where the design allows the URL. The TLS servers
 listen on 127.0.0.1 only and no browser is started.
 """
 import base64
-from concurrent.futures import ThreadPoolExecutor
+import fcntl
 import hashlib
 import json
 import os
@@ -23,12 +23,12 @@ import socket
 import subprocess
 import sys
 import time
-import traceback
 from urllib.parse import parse_qsl, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from evidence import arguments, credit, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -45,15 +45,6 @@ SECRETS = {"access": "canary-access-0", "refresh": "canary-refresh-0", "client_p
 PAGE = (b'<!doctype html><meta charset="utf-8"><title>noko</title><p>noko received the answer. '
         b'Return to the terminal for the result.</p><script>history.replaceState(null,"","/")</script>')
 LOOPBACK_URL = re.compile(r"http://127\.0\.0\.1:(\d+)/")
-
-
-def require(ok, what):
-    if not ok:
-        raise AssertionError(what)
-
-
-def equal(got, want, what):
-    require(got == want, f"{what}: got {got!r}, want {want!r}")
 
 
 def joined(*scopes):
@@ -193,9 +184,9 @@ class Case:
     def finish(self, process, code=0):
         out, err = process.communicate(timeout=PROCESS_LIMIT)
         self.output += out + err
+        self.code = process.returncode
         if code is not None:
-            require(process.returncode == code,
-                    f"exit {process.returncode}, want {code}: {(out + err).decode(errors='replace')[-800:]}")
+            exited(process.returncode, code, out + err)
         return out.decode(), err.decode()
 
     def cli(self, *args, code=0, **values):
@@ -204,6 +195,11 @@ class Case:
     def put(self, scopes, account="google-personal", state="active", expires_at=None):
         self.finish(self.start("put", SECRETS, account=account, scopes=joined(*scopes), state=state,
                                expires_at=expires_at or int(time.time()) + 3600))
+
+    def run_logout(self, account="google-personal"):
+        """Removes the record if there is one, as logout does."""
+        if self.record_path(account).exists():
+            self.cli("logout", "--account", account, account=account)
 
     def lease(self, need, account="google-personal", **values):
         out, _ = self.finish(self.start("lease", need=need, account=account, **values))
@@ -341,7 +337,10 @@ def wrong_state(c):
     other = url.state[:-1] + ("A" if url.state[-1] != "A" else "B")
     for label, query in (("wrong", "state=" + "x" * 43 + "&code=" + CODE), ("missing", "code=" + CODE),
                          ("one byte", f"state={other}&code={CODE}")):
-        equal(visit(url.port, query)[0], 400, label + " state")
+        status = visit(url.port, query)[0]
+        if label == "wrong":
+            credit(status == 400, {"wrong_state/other-state/accepted": lambda: status == 200}, "a wrong state")
+        equal(status, 400, label + " state")
     equal(c.google.requests, [], "no POST")
     equal(url.answer()[0], 200, "the right answer still works")
     c.finish(process)
@@ -434,8 +433,13 @@ def partial_grant(c):
     for n, (label, held, args, granted, missing) in enumerate(rows):
         account = f"row{n}"
         c.put(held, account=account)
-        _, out, err = c.sign_in("--account", account, *args, grant=granted, code=6, account=account)
+        _, out, err = c.sign_in("--account", account, *args, grant=granted, code=None, account=account)
         result = json.loads(out)
+        if n == 0:
+            credit(c.code == 6, {"partial_grant/docs-refused/stored-as-asked": lambda: c.code == 0
+                   and (result["status"], result["missing"]) == ("ok", [])
+                   and c.summary(account) == ("active", 2, joined(*held, DOCS_SCOPE))}, label + ": partial")
+        exited(c.code, 6, (out + err).encode())
         equal((result["status"], result["missing"]), ("partial", missing), label)
         equal(c.summary(account), ("active", 2, joined(*granted)), label + ": record")
         require(f"noko google auth login --account {account} --service {missing[0]}" in err, label + ": " + err)
@@ -489,10 +493,19 @@ def crash_before_store(c):
     equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the next sign-in")
 
 
-def held_sign_in(c, service, name):
+def held_sign_in(c, service, name, tokens=None):
     hold = c.dir / name
     process, url = c.begin("--service", service, operation="hold", hold=str(hold))
     c.grants(url)
+    if tokens:
+        body = {"access_token": f"canary-access-{tokens}", "refresh_token": f"canary-refresh-{tokens}",
+                "expires_in": 3599, "scope": url.params["scope"], "token_type": "Bearer"}
+        records = c.token
+
+        def token(request):
+            records(request)  # keeps the verifier for the scan
+            return reply(body=json.dumps(body).encode())
+        c.token = token
     url.answer()
     wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
     return process, hold
@@ -506,9 +519,38 @@ def two_sign_ins(c):
     out, _ = c.finish(first)
     equal(json.loads(out)["status"], "Ok", "first")
     second_hold.write_text("")
-    out, _ = c.finish(second, 1)
-    equal(json.loads(out)["status"], "Changed", "second")
-    equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the first scopes stay")
+    out, _ = c.finish(second, None)
+    status, after = json.loads(out)["status"], c.summary()
+    credit((c.code, status) == (1, "Changed") and after == ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)),
+           {"two_sign_ins/second/overwrote": lambda: (c.code, status) == (0, "Ok")
+            and after == ("active", 3, joined(GMAIL_SCOPE, *CALENDAR_SCOPES))}, "the first scopes stay")
+
+
+def reverse_order_sign_ins(c):
+    both = joined(GMAIL_SCOPE, DOCS_SCOPE)
+    for label, between in (("another sign-in", False), ("logout, then generation 1 again", True)):
+        # Without a logout the second sign-in must not change the scopes, so that
+        # only the login tells the first one that it is late.
+        held = [GMAIL_SCOPE] if between else [GMAIL_SCOPE, DOCS_SCOPE]
+        c.run_logout()
+        c.put(held)
+        first, first_hold = held_sign_in(c, "docs", f"first-{between}", "a")
+        if between:
+            c.run_logout()
+            c.put(held)
+        else:
+            second, second_hold = held_sign_in(c, "docs", "second", "b")
+            second_hold.write_text("")
+            out, _ = c.finish(second)
+            equal(json.loads(out)["status"], "Ok", label + ": second")
+        winner = c.record_path().read_bytes()
+        first_hold.write_text("")
+        out, _ = c.finish(first, None)
+        status, kept = json.loads(out)["status"], c.record_path().read_bytes()
+        credit((c.code, status) == (1, "Changed") and kept == winner,
+               {"reverse_order_sign_ins/late-window/overwrote": lambda: (c.code, status) == (0, "Ok")
+                and kept != winner}, label + ": the winner stays")
+        equal(c.summary(), ("active", 1, joined(GMAIL_SCOPE)) if between else ("active", 2, both), label + ": record")
 
 
 def refresh_during_sign_in(c):
@@ -547,7 +589,11 @@ def refresh_outcomes(c):
             ("certificate", reply(), 5, "TEMPORARY", "Google was not reached", bad)]
     for label, answer, code, name, text, server in rows:
         c.token = lambda request, answer=answer: answer
-        _, err = c.cli("refresh", code=code, server=server)
+        out, err = c.cli("refresh", code=None, server=server)
+        if label == "closed":
+            credit(c.code == code, {"refresh_outcomes/closed/rejected": lambda: c.code == 4
+                   and c.summary()[0] == "rejected"}, label + ": not a refusal")
+        exited(c.code, code, (out + err).encode())
         error = error_of(err)
         require(error["code"] == name and text in error["message"], f"{label}: {error}")
         equal(c.record_path().read_bytes(), before, label + ": record")
@@ -610,6 +656,18 @@ def revoke_confirmed(c):
         require(b"canary" not in c.record_path(account).read_bytes(), "a secret stayed in the record")
         equal(dict(parse_qsl(c.google.requests[-1]["body"].decode())), {"token": "canary-refresh-0"}, "token")
         equal(c.google.requests[-1]["path"], "/revoke", "endpoint")
+    # A sign-in Google already refuses is only rewritten here, and said so before.
+    c.put([GMAIL_SCOPE], account="refused", state="rejected")
+    sent = len(c.google.requests)
+    said = c.dir / "said-refused"
+    out, err = c.cli("revoke", "--account", "refused", "--confirm-account", "refused", account="refused",
+                     say_file=str(said))
+    require('Google already refuses the sign-in of "refused"' in err, "refused: notice", err)
+    equal(said.read_text(), "Ok Rejected 2\n", "refused: stated before the change")
+    equal(json.loads(out), {"status": "ok", "account": "refused"}, "refused: result")
+    equal(c.summary("refused")[:2], ("revoked", 3), "refused: revoked")
+    require(b"canary" not in c.record_path("refused").read_bytes(), "refused: a secret stayed in the record")
+    equal(len(c.google.requests), sent, "refused: no request")
 
 
 def revoke_unreachable(c):
@@ -619,12 +677,128 @@ def revoke_unreachable(c):
         c.revoke = lambda request, answer=answer: answer
         _, err = c.cli("revoke", "--account", "work", "--confirm-account", "work", code=5, account="work")
         require("Google did not confirm." in err and "is kept" in error_of(err)["message"], label + ": " + err)
-        equal(c.record_path("work").read_bytes(), before, label + ": record")
+        kept = c.record_path("work").read_bytes()
+        if label == "503":
+            credit(kept == before, {"revoke_unreachable/503/revoked": lambda: c.summary("work")[0] == "revoked"},
+                   label + ": record")
+        equal(kept, before, label + ": record")
     sent = len(c.google.requests)
     out, err = c.cli("logout", "--account", "work", account="work")
     equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
     require("Google still lists noko" in err, err)
     equal((c.record("work"), len(c.google.requests)), (None, sent), "removed without a request")
+
+
+def complete_sign_in(c, account, generation):
+    """The text of another active, usable record of the account, made in a store
+    of its own so that no lock of the case's store is needed."""
+    other = c.dir / f"other-{account}"
+    secrets = {"access": f"canary-access-{account}-b", "refresh": f"canary-refresh-{account}-b",
+               "client_private": CLIENT_SECRET}
+    c.finish(c.start("put", secrets, account=account, root=str(other), scopes=GMAIL_SCOPE, state="active",
+                     expires_at=int(time.time()) + 3600))
+    path = other / "google" / f"{account}.cred"
+    text = re.sub(r"(?m)^generation \d+$", f"generation {generation}", path.read_text())
+    path.write_text(text)
+    # The production decoder accepts it and lends its token.
+    result = c.lease("gmail", account=account, root=str(other))
+    equal((result["status"], result["generation"], result["access_sha"]),
+          ("Ok", generation, hashlib.sha256(secrets["access"].encode()).hexdigest()), account + ": usable replacement")
+    return text
+
+
+def install(path, text):
+    """Puts text in place of the record in one step, private from the start."""
+    temporary = path.with_name(".replacement.tmp")
+    with open(os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w") as file:
+        file.write(text)
+    os.replace(temporary, path)
+
+
+def revoke_while_replaced(c, account, replacement, **values):
+    """Runs revoke, puts replacement in place while revoke waits for the lock,
+    and returns what it printed to standard error."""
+    path = c.record_path(account)
+    lock = path.with_suffix(".lock")
+    with open(lock, "rb+") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        process = c.start("cli", args=["auth", "revoke", "--account", account, "--confirm-account", account],
+                          account=account, **values)
+        wait_for_open(process, lock)
+        install(path, replacement)
+    _, err = c.finish(process, 4)
+    return err
+
+
+def replaced_before_revoke(c):
+    for account, state, generation in (("refused", "rejected", 2), ("live", "active", 1)):
+        c.put([GMAIL_SCOPE], account=account, state=state)
+        equal(c.summary(account)[:2], (state, generation), account + ": prepared")
+        # Another login takes the account, at the same generation, after revoke has
+        # read it and before revoke holds the lock.
+        replacement = complete_sign_in(c, account, generation)
+        require(c.record(account)["login"] not in replacement, account + ": another login")
+        said = c.dir / f"said-{account}"
+        err = revoke_while_replaced(c, account, replacement, say_file=str(said))
+        equal(error_of(err)["message"], f'Another sign-in of "{account}" replaced the one this command started with, '
+              "so it was left alone. Run the command again.", account + ": message")
+        require(not said.exists(), account + ": a notice about the other sign-in", err)
+        equal(c.record_path(account).read_text(), replacement, account + ": record")
+        equal(c.google.requests, [], account + ": no request")
+
+
+def first_format(text, tokens):
+    """The record as the first format wrote it: no login, and other tokens."""
+    old = re.sub(r"(?m)^login [0-9a-f]{32}\n", "", text).replace("noko-credential 2\n", "noko-credential 1\n", 1)
+    return old.replace("canary-access-0", f"canary-access-{tokens}").replace("canary-refresh-0", f"canary-refresh-{tokens}")
+
+
+def unidentified_records(c):
+    """Two records without a login, equal in account, state, generation and
+    scopes, are not known to be one sign-in."""
+    records = {}
+    c.put([GMAIL_SCOPE], account="old")
+    text = c.record_path("old").read_text()
+    for tokens in ("a", "b"):
+        records[tokens] = first_format(text, tokens)
+        install(c.record_path("old"), records[tokens])
+        result = c.lease("gmail", account="old")
+        equal((result["status"], result["access_sha"]),
+              ("Ok", hashlib.sha256(f"canary-access-{tokens}".encode()).hexdigest()), tokens + ": decodes")
+    require(records["a"] != records["b"], "two records")
+
+    install(c.record_path("old"), records["a"])
+    hold = c.dir / "hold"
+    process, url = c.begin("--account", "old", "--service", "gmail", operation="hold", hold=str(hold), account="old")
+    c.grants(url)
+    url.answer()
+    wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
+    sent = len(c.google.requests)
+    install(c.record_path("old"), records["b"])
+    hold.write_text("")
+    out, _ = c.finish(process, None)
+    status, kept = json.loads(out)["status"], c.record_path("old").read_text()
+    credit((c.code, status) == (1, "Changed") and kept == records["b"],
+           {"unidentified_records/consent/overwrote": lambda: (c.code, status) == (0, "Ok")
+            and kept != records["b"] and c.summary("old")[:2] == ("active", 2)}, "consent: record")
+
+    install(c.record_path("old"), records["a"])
+    said = c.dir / "said-old"
+    err = revoke_while_replaced(c, "old", records["b"], say_file=str(said))
+    require("replaced the one this command started with" in error_of(err)["message"], "revoke: message", err)
+    require(not said.exists(), "revoke: a notice", err)
+    equal(c.record_path("old").read_text(), records["b"], "revoke: record")
+    equal(len(c.google.requests), sent, "nothing sent after the exchange")
+
+
+def wait_for_open(process, path):
+    """Waits until the process has the file open, so that it is at the lock."""
+    def opened():
+        require(process.poll() is None, "the driver ended before the lock")
+        listed = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(path)], capture_output=True, text=True,
+                                timeout=PROCESS_LIMIT).stdout.split()
+        return str(process.pid) in listed
+    wait_for(opened, "the driver at the lock")
 
 
 def launcher(c):
@@ -750,33 +924,16 @@ def noko_cli(c):
 
 CASES = [sign_in, add_service, wrong_state, second_answer, loopback_only, timeout_and_cancel, slow_connections,
          denied, partial_grant, sign_in_again, nothing_granted, crash_before_store, two_sign_ins,
-         refresh_during_sign_in, one_refresh, refresh_outcomes, missing_scope, several_accounts, revoke_confirmed,
-         revoke_unreachable, launcher, gmail_consumer, noko_cli]
+         reverse_order_sign_ins, refresh_during_sign_in, one_refresh, refresh_outcomes, missing_scope, several_accounts, revoke_confirmed,
+         revoke_unreachable, replaced_before_revoke, unidentified_records, launcher, gmail_consumer, noko_cli]
 
 
 def run_cases(driver, noko, directory, names=None):
-    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
-    run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
-
-    def one(case):
-        start = time.monotonic()
-        context = None
-        try:
-            context = Case(run, case.__name__)
-            case(context)
-            context.scan()
-            error = None
-        except Exception:
-            error = traceback.format_exc()
-        finally:
-            if context:
-                context.close()
-        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, error
-
-    with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+    """Runs the chosen cases; returns {name: Failure} of the failed ones."""
+    def setup():
+        run = Run(driver, noko, directory)
+        return lambda name: Case(run, name)
+    return run_suite(CASES, names, setup)
 
 
 def model(replay, directory):
@@ -784,7 +941,7 @@ def model(replay, directory):
     directory.mkdir(parents=True, mode=0o700)
     source = ROOT / "odin/connectors/google/signin.qnt"
     witnesses = ["add_service_run", "cancel_run", "timeout_run", "crash_unsaved_run", "two_sign_ins_run",
-                 "refresh_between_run", "rejected_then_stored_run", "revoke_wins_run", "one_refresh_run",
+                 "reverse_order_run", "recreated_run", "refresh_between_run", "rejected_then_stored_run", "revoke_wins_run", "one_refresh_run",
                  "network_run", "partial_run"]
 
     def quint(*args, check=True):
@@ -820,17 +977,14 @@ def model(replay, directory):
 
 
 def main():
-    mode, *args = sys.argv[1:]
-    if mode == "model":
-        model(*args)
+    self_test()
+    if sys.argv[1:2] == ["model"]:
+        if len(sys.argv) != 4:
+            sys.exit(__doc__)
+        model(*sys.argv[2:])
         return
-    driver, noko, directory, *names = args
-    failed = run_cases(driver, noko, directory, names or None)
-    for name, error in failed.items():
-        print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    driver, noko, directory, names = arguments(sys.argv[1:], __doc__)
+    report(run_cases(driver, noko, directory, names), len(select(CASES, names)))
 
 
 if __name__ == "__main__":

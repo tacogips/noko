@@ -9,15 +9,19 @@ import subprocess
 import sys
 
 import check
+import evidence
 
+# What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
-    "raw_segment": "routes",
-    "retry_twice": "renewed",
-    "cursor_lost": "pages",
-    "raw_token_only": "echo",
-    "binary_shown": "show",
-    "always_replace": "save",
+    "raw_segment": {"routes": "routes/values-get-slash/path"},
+    "retry_twice": {"renewed": "renewed/always-refused/requests"},
+    "cursor_lost": {"pages": "pages/page-limit/cursor"},
+    "raw_token_only": {"echo": "echo/escaped-value/printed"},
+    "binary_shown": {"show": "show/binary/printed"},
+    "always_replace": {"save": "save/existing-target/replaced"},
 }
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:GDOCS_MUTANT={name}"] if name else []
@@ -27,7 +31,8 @@ def build(directory, name):
 
 
 def control(directory, table, cases):
-    """A clean run, each mutant of table failing exactly its case, a clean run."""
+    """A clean run, each mutant of table observed exactly as it states, a clean run."""
+    evidence.self_test()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *table]
     chosen = [f.__name__ for f in cases if f.__name__ != "shipped"]
@@ -38,15 +43,11 @@ def control(directory, table, cases):
         print(f"== {label}", flush=True)
         return check.run_cases(drivers[name], drivers[name], directory / label, chosen, cases)
 
-    failed = run("", "clean-before")
-    check.require(not failed, f"clean run failed: {failed}")
-    for name, case in table.items():
-        failed = run(name, name)
-        check.require(sorted(failed) == [case],
-                      f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
-        print(f"mutant {name} failed {case} only", flush=True)
-    failed = run("", "clean-after")
-    check.require(not failed, f"clean run failed: {failed}")
+    evidence.expect("none, before", run("", "clean-before"), {})
+    for name, expected in table.items():
+        evidence.expect(name, run(name, name), expected)
+        print(f"mutant {name} observed in {sorted(expected)} only", flush=True)
+    evidence.expect("none, after", run("", "clean-after"), {})
 
 
 def main():

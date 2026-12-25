@@ -1,7 +1,10 @@
 // The record format: one line per field in a fixed order and nothing else.
 //
-//   noko-credential 1, generation, state, service, account, subject, scopes,
-//   client-id, client-private, expires-at, access, refresh, end
+//   noko-credential 2, generation, state, login, service, account, subject,
+//   scopes, client-id, client-private, expires-at, access, refresh, end
+//
+// login is 32 lower case hex digits. A record of version 1 has no login line and
+// is read with the zero login.
 package connector_auth
 
 import "core:mem"
@@ -19,6 +22,7 @@ FORMAT :: "noko-credential "
 Record :: struct {
 	generation: u64,
 	state:      State,
+	login:      Login,
 	grant:      Grant, // strings and secrets owned by this record
 }
 
@@ -56,7 +60,7 @@ grant_ok :: proc(g: ^Grant) -> bool {
 
 // Writes the record into buf and returns the used part; false when too large.
 @(private)
-encode :: proc(buf: []u8, service, account: string, generation: u64, state: State, g: ^Grant) -> ([]u8, bool) {
+encode :: proc(buf: []u8, service, account: string, generation: u64, state: State, login: Login, g: ^Grant) -> ([]u8, bool) {
 	n := 0
 	ok := true
 	put :: proc(buf: []u8, n: ^int, ok: ^bool, parts: ..string) {
@@ -70,8 +74,13 @@ encode :: proc(buf: []u8, service, account: string, generation: u64, state: Stat
 	}
 	number, expiry: [24]u8
 	state_name := state == .Active ? "active" : state == .Rejected ? "rejected" : "revoked"
-	put(buf, &n, &ok, FORMAT, "1\ngeneration ", strconv.write_uint(number[:], generation, 10))
-	put(buf, &n, &ok, "\nstate ", state_name, "\nservice ", service, "\naccount ", account)
+	hex: [32]u8
+	digits := "0123456789abcdef"
+	for b, i in login {
+		hex[2 * i], hex[2 * i + 1] = digits[b >> 4], digits[b & 15]
+	}
+	put(buf, &n, &ok, FORMAT, "2\ngeneration ", strconv.write_uint(number[:], generation, 10))
+	put(buf, &n, &ok, "\nstate ", state_name, "\nlogin ", string(hex[:]), "\nservice ", service, "\naccount ", account)
 	put(buf, &n, &ok, "\nsubject ", g.subject, "\nscopes ", g.scopes, "\nclient-id ", g.client_id)
 	put(buf, &n, &ok, "\nclient-private ", secret.expose(g.client_private))
 	put(buf, &n, &ok, "\nexpires-at ", strconv.write_int(expiry[:], g.expires_at, 10))
@@ -110,20 +119,43 @@ take_secret :: proc(value: string, out: ^secret.Secret, allocator: mem.Allocator
 	return .Ok
 }
 
+@(private)
+login_of :: proc(text: string) -> (login: Login, ok: bool) {
+	if len(text) != 2 * len(login) {return {}, false}
+	for i in 0 ..< len(text) {
+		digit: u8
+		switch c := text[i]; c {
+		case '0' ..= '9': digit = c - '0'
+		case 'a' ..= 'f': digit = c - 'a' + 10
+		case:             return {}, false
+		}
+		login[i / 2] = login[i / 2] << 4 | digit
+	}
+	return login, true
+}
+
 // data must be a whole record for exactly this service and account.
 @(private)
 decode :: proc(data: []u8, service, account: string, allocator := context.allocator) -> (r: Record, st: Status) {
 	rest := string(data)
 	version, vok := line(&rest, "noko-credential")
 	if !vok {return {}, .Corrupt}
-	if version != "1" {
-		if v, ok := unsigned(version); ok && v > 1 {return {}, .Too_New}
+	if version != "1" && version != "2" {
+		if v, ok := unsigned(version); ok && v > 2 {return {}, .Too_New}
 		return {}, .Corrupt
 	}
 	keys := [?]string{"generation", "state", "service", "account", "subject", "scopes", "client-id", "client-private", "expires-at", "access", "refresh"}
 	values: [len(keys)]string
+	login: Login
 	for key, i in keys {
 		ok: bool
+		// The login line follows the state, from version 2 on.
+		if i == 2 && version == "2" {
+			text, found := line(&rest, "login")
+			if !found {return {}, .Corrupt}
+			login, ok = login_of(text)
+			if !ok {return {}, .Corrupt}
+		}
 		values[i], ok = line(&rest, key)
 		if !ok {return {}, .Corrupt}
 	}
@@ -143,6 +175,7 @@ decode :: proc(data: []u8, service, account: string, allocator := context.alloca
 		if !text_ok(text) {return {}, .Corrupt}
 	}
 	built.generation = generation
+	built.login = login
 	built.grant.expires_at = i64(expires)
 	published := false
 	defer if !published {record_destroy(&built, allocator)}
