@@ -123,6 +123,37 @@ theorem stale_finish_rejected_after_cancel (a : Attempt) (h : a.state = .running
   refine ⟨refused, ?_⟩
   simp [finishStep, refused]
 
+/-- A cancel is settled only while no dispatch has started. -/
+def settleAdmit (a : Attempt) : Bool :=
+  decide (a.state = .cancelRequested) && (decide (a.dispatch = none) || decide (a.dispatch = some .prepared))
+
+def settleStep (a : Attempt) : Attempt :=
+  if settleAdmit a then
+    { a with
+      state := .cancelled
+      version := a.version + 1
+      dispatch := if a.dispatch = some .prepared then some .completed else a.dispatch }
+  else a
+
+theorem settle_never_relaunches (a : Attempt) (h : settleAdmit a = true) :
+    launchAdmit (settleStep a) = false := by
+  have moved : settleStep a =
+      { a with
+        state := .cancelled
+        version := a.version + 1
+        dispatch := if a.dispatch = some .prepared then some .completed else a.dispatch } := by
+    simp [settleStep, h]
+  exact (congrArg launchAdmit moved).trans rfl
+
+theorem started_cancel_is_not_settled (a : Attempt) (h : launchAdmit a = true) :
+    settleStep (cancelAttempt (launchStep a)) = cancelAttempt (launchStep a) := by
+  have ran : launchStep a =
+      { state := .running, version := a.version + 1, dispatch := some .running, phase := .nodeStarted } := by
+    simp [launchStep, h]
+  rw [ran] <;> rfl
+
+#print axioms Specialist.settle_never_relaunches
+#print axioms Specialist.started_cancel_is_not_settled
 #print axioms Specialist.launch_consumes_eligibility
 #print axioms Specialist.stale_finish_rejected_after_cancel
 #print axioms Specialist.cancel_consumes_eligibility

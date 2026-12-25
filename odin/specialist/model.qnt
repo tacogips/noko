@@ -1,5 +1,7 @@
-// Specialist intake, launch, finish, cancel and reconciliation over two
-// independent jobs (docs/migration/noko-legacy-specialist-compatibility.md).
+// Specialist intake, preparation, launch, finish, cancel, cancel settlement and
+// reconciliation over two independent jobs
+// (docs/migration/noko-legacy-specialist-compatibility.md and
+// docs/migration/noko-specialist-serve.md).
 // The state keeps the inputs of the action that produced it, so a replay uses
 // inputs alone.
 module specialist_lifecycle {
@@ -69,6 +71,24 @@ module specialist_lifecycle {
       version: t.version + (if (t.owner == "") 2 else 1),
       dispatchState: "running", launchPhase: LAUNCHED_PHASE }) }
 
+  // A reservation that has not started yet.
+  pure def preparedState(x: State, j: int): State =
+    val base = began(x, "prepare", j, 0, 0)
+    val t = x.tasks.get(j)
+    if (not(t.present)) { ...base, outcome: "missing" }
+    else if (not(t.status == "queued" and t.dispatchState == "none")) { ...base, outcome: "refused" }
+    else { ...base, tasks: x.tasks.set(j, { ...t, dispatchState: "prepared" }) }
+
+  // A cancel is settled only while nothing has started.
+  pure def settled(x: State, j: int): State =
+    val base = began(x, "settle", j, 0, 0)
+    val t = x.tasks.get(j)
+    val started = t.recovery or (t.dispatchState != "none" and t.dispatchState != "prepared")
+    if (not(t.present)) { ...base, outcome: "missing" }
+    else if (not(t.status == "cancel_requested" and not(started))) { ...base, outcome: "refused" }
+    else { ...base, tasks: x.tasks.set(j, { ...t, status: "cancelled", version: t.version + 1,
+      dispatchState: if (t.dispatchState == "prepared") "completed" else t.dispatchState }) }
+
   pure def finished(x: State, j: int, v: int, succeeded: bool): State =
     val base = began(x, "finish", j, v, if (succeeded) 1 else 0)
     val t = x.tasks.get(j)
@@ -102,6 +122,10 @@ module specialist_lifecycle {
 
   action launchJob(j: int): bool = s' = launched(s, j)
 
+  action prepareJob(j: int): bool = s' = preparedState(s, j)
+
+  action settleJob(j: int): bool = s' = settled(s, j)
+
   action finishJob(j: int, v: int, succeeded: bool): bool = s' = finished(s, j, v, succeeded)
 
   // A run that lost its monitor. The launch itself is outside this action.
@@ -121,14 +145,18 @@ module specialist_lifecycle {
     nondet succeeded = Set(true, false).oneOf()
     any {
       submitRequest(j, request), cancelJob(j), interruptRun(j), reconcileJob(j, v, request),
-      launchJob(j), finishJob(j, v, succeeded)
+      launchJob(j), finishJob(j, v, succeeded), prepareJob(j), settleJob(j)
     }
   }
 
   val inv = and {
     s.effects == JOBS.filter(j => s.tasks.get(j).receipt).size(),
     JOBS.forall(j => s.tasks.get(j).receipt implies s.tasks.get(j).status != "running"),
-    JOBS.forall(j => s.tasks.get(j).recovery implies s.tasks.get(j).present)
+    JOBS.forall(j => s.tasks.get(j).recovery implies s.tasks.get(j).present),
+    // Settlement is reached only by work that never started.
+    JOBS.forall(j => s.tasks.get(j).status == "cancelled" implies and {
+      s.tasks.get(j).launchPhase == 0, not(s.tasks.get(j).recovery), not(s.tasks.get(j).receipt)
+    })
   }
 
   run intake_run =
@@ -159,4 +187,9 @@ module specialist_lifecycle {
   run cancel_race_run =
     init.then(submitRequest(1, 1)).then(launchJob(1)).then(cancelJob(1))
       .then(finishJob(1, 2, true)).then(finishJob(1, 3, true))
+
+  run settle_run =
+    init.then(submitRequest(1, 1)).then(submitRequest(2, 1)).then(prepareJob(1)).then(cancelJob(1))
+      .then(settleJob(1)).then(launchJob(1)).then(settleJob(1)).then(launchJob(2)).then(cancelJob(2))
+      .then(settleJob(2))
 }
