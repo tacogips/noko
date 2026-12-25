@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import types
+from urllib.parse import urlencode
 
 import check
 import evidence
@@ -71,6 +73,127 @@ def long_ids_stub():
             raise RuntimeError(f"long id stub: {what} gave {got}")
 
 
+class Anything:
+    """Equal to every value: a stubbed answer for what a case does not judge
+    before the comparison under test."""
+
+    def __eq__(self, other):
+        return True
+
+    __hash__ = None
+
+
+def request(token, path=None, body=b""):
+    path = Anything() if path is None else path
+    return {"method": "GET", "path": path, "body": body,
+            "headers": [("Authorization", f"Bearer {token}"), ("Host", check.GMAIL)]}
+
+
+class Wire:
+    """A stubbed signed-in case: the requests Gmail and Google saw and the
+    answers of the runs are what the test gives."""
+
+    refusal = check.Case.refusal
+
+    def __init__(self, tokens=(), answers=(), ran=(0, "", ""), form=None):
+        self.gmail = types.SimpleNamespace(requests=[])
+        self.google = types.SimpleNamespace(requests=[])
+        self.mail = check.Mail()
+        self.folder = types.SimpleNamespace(exists=lambda: False)
+        self.tokens, self.answers, self.ran = iter(tokens), iter(answers), ran
+        self.seen_paths, self.form = [], form
+
+    def put(self, *args, **values):
+        pass
+
+    def set_clock(self, value):
+        pass
+
+    def paths(self, since=0):
+        return self.seen_paths[since:]
+
+    def arrive(self, paths):
+        self.seen_paths = list(paths)
+        self.gmail.requests = [request(token, path) for token, path in zip(self.tokens, paths)]
+        if self.form is not None:
+            body = urlencode(self.form).encode()
+            self.google.requests = [{"method": "POST", "path": "/token", "body": body}]
+
+
+def secrecy_stub():
+    """Real cases whose bearers or refresh form differ fail uncredited with the
+    label alone; neither the trace nor the report shows either value. Equal
+    values pass. No process, file or socket is used."""
+    hidden = ("canary", "Bearer")
+
+    def fails(case, label, make):
+        evidence.private_failure(case, lambda name: make(), label, hidden)
+
+    def passes(case, make):
+        evidence.expect("equal values", evidence.run([case], lambda name: make(), lambda *_, **__: None), {})
+
+    class Default(Wire):
+        def ok(self, *args):
+            self.arrive([check.PROFILE_TARGET])
+
+    fails(check.default_account, "the default account", lambda: Default(["canary-access-z"]))
+    passes(check.default_account, lambda: Default(["canary-access-0"]))
+
+    class Rejected(Wire):
+        def observe(self, *args):
+            self.arrive([check.PROFILE_TARGET] * 2)
+            return 0, "", ""
+
+        def answered(self, ran):
+            return {"messagesTotal": 1, "threadsTotal": 1}
+
+    good = ["canary-access-0", "canary-access-1"]
+    other = {**check.REFRESH_FORM, "refresh_token": "canary-refresh-z"}
+    fails(check.rejected_token, "bearers",
+          lambda: Rejected(["canary-access-0", "canary-access-z"], form=check.REFRESH_FORM))
+    fails(check.rejected_token, "refresh form", lambda: Rejected(good, form=other))
+    passes(check.rejected_token, lambda: Rejected(good, form=check.REFRESH_FORM))
+
+    class Reads(Wire):
+        def ok(self, *args):
+            sent = request("canary-access-z")
+            sent["method"] = "GET"
+            self.gmail.requests.append(sent)
+            return Anything()
+
+    fails(check.reads, "bearer", Reads)
+
+    class Expiry(Wire):
+        def collect(self):
+            self.arrive(check.FIRST_RUN[:4] + [check.PROFILE_TARGET] + check.FIRST_RUN[4:])
+            self.google.requests = [{}]
+            return {"pages": 2, "messages": 3, "complete": True}
+
+    fails(check.expiry_in_collection, "bearers", lambda: Expiry(["canary-access-z"] * 7))
+
+    class Moves(Wire):
+        def observe(self, *args):
+            target = check.list_target(check.QUERY)
+            self.arrive([check.PROFILE_TARGET, target, target, check.PROFILE_TARGET, check.PROFILE_TARGET])
+            return 5, check.status_line("stale"), ""
+
+    fails(check.lease_moves_in_check, "bearers", lambda: Moves(["canary-access-z"] * 5))
+
+
+def lifecycle_stub():
+    """Case.start and close against stubbed children and servers."""
+    class Stub(check.Case):
+        def __init__(self, servers):
+            self.processes, self.servers = [], list(servers)
+            self.run = types.SimpleNamespace(driver="driver", pki={})
+            self.google = self.gmail = types.SimpleNamespace(port=1)
+            self.dir = self.store = self.folder = self.clock = evidence.NullDir()
+            self.calls = 0
+
+    evidence.lifecycle_stub(check, Stub, lambda c: c.start("gmail", {"access": "a"}))
+    evidence.serialization_stub(check, Stub, lambda c, secrets: c.start("gmail", secrets), servers=2)
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:GMAIL_MUTANT={name}"] if name else []
@@ -82,6 +205,8 @@ def build(directory, name):
 def main():
     evidence.self_test()
     long_ids_stub()
+    secrecy_stub()
+    lifecycle_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

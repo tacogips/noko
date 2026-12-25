@@ -142,6 +142,8 @@ when FIXTURE {
 	ENVELOPE := `{"size":3,"data":"YWJj"}`
 	@(private = "file")
 	FAILURE := `{}`
+	@(private = "file")
+	PROFILE := `{"emailAddress":"reader@example.test","messagesTotal":1,"threadsTotal":1,"historyId":"1"}`
 
 	// A client that stalls this long loses its connection.
 	@(private = "file")
@@ -170,8 +172,11 @@ when FIXTURE {
 		accepted:  int, // atomic
 		closed:    int, // atomic
 		consumed:  int, // atomic: bytes of request heads read
-		lock:      sync.Mutex, // guards the three fields below
+		lock:      sync.Mutex, // guards the fields below
 		fail_from: string, // a target holding this text answers 500; lifetime: a literal
+		status:    int, // not zero: every answer has this status and filler bytes
+		declared:  int, // the Content-Length of that answer
+		written:   int, // the bytes of it that are sent, at most 4096
 		requests:  int,
 		bytes:     int,
 	}
@@ -180,6 +185,12 @@ when FIXTURE {
 	provider_fail :: proc(p: ^Provider, target: string) {
 		sync.guard(&p.lock)
 		p.fail_from = target
+	}
+
+	@(private = "file")
+	provider_reply :: proc(p: ^Provider, status, declared, written: int) {
+		sync.guard(&p.lock)
+		p.status, p.declared, p.written = status, declared, written
 	}
 
 	@(private = "file")
@@ -220,8 +231,15 @@ when FIXTURE {
 		head := string(buf[:n])
 		line := head[:max(strings.index(head, " HTTP/"), 0)]
 		status, body := 200, FAILURE
+		filler: [4096]u8
+		for &b in filler {b = 'x'}
+		declared := -1
 		sync.lock(&p.lock)
 		switch {
+		case p.status != 0:
+			status, body, declared = p.status, string(filler[:p.written]), p.declared
+		case strings.contains(line, "/profile?"):
+			body = PROFILE
 		case len(p.fail_from) > 0 && strings.contains(line, p.fail_from):
 			status = 500
 		case strings.contains(line, "/attachments/a1"):
@@ -252,8 +270,8 @@ when FIXTURE {
 		p.requests += 1
 		p.bytes += len(body)
 		sync.unlock(&p.lock)
-		reply: [1024]u8
-		text := fmt.bprintf(reply[:], "HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", status, len(body), body)
+		reply: [8192]u8
+		text := fmt.bprintf(reply[:], "HTTP/1.1 %d X\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", status, len(body) if declared < 0 else declared, body)
 		data := transmute([]u8)text
 		sent := 0
 		for sent < len(data) {
@@ -658,6 +676,8 @@ when FIXTURE {
 		step_run(t, &h, "resume", .Ok, 2, `"pages":1,"messages":3,"complete":true`)
 		expect_state(t, &s, key, 2, 3, 1, 1, "")
 		step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`)
+		error_bodies_stay_inside_the_reservation(t)
+		nothing_leaves_after_the_deadline(t)
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
 		seen, _ := provider_totals(&h.provider)
@@ -666,9 +686,184 @@ when FIXTURE {
 		testing.expect_value(t, after - seen, 6)
 	}
 
+	// A refusal may carry no more bytes than the collection reserved, so what is
+	// charged covers what was received.
+	@(private = "file")
+	error_bodies_stay_inside_the_reservation :: proc(t: ^testing.T) {
+		ALLOWANCE :: 260
+		root := make_root(t)
+		defer drop_root(root)
+		path := db_path(root)
+		key := test_key()
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		s, sst := store_open(path, true)
+		testing.expect_value(t, sst, Status.Ok)
+		defer store_close(&s)
+		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		l: Ledger
+		testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+		env := Env{token = "synthetic", store_root = root, port = p.port}
+		cases := [?]struct {
+			status, declared, written: int,
+			want:                      Status,
+			charged:                   u64,
+		} {
+			{401, 4096, 4096, .Auth, ALLOWANCE},
+			{403, 200, 100, .Auth, ALLOWANCE},
+			{500, 20, 20, .Http, 20},
+		}
+		for cs, i in cases {
+			testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - ALLOWANCE)))
+			provider_reply(&p, cs.status, cs.declared, cs.written)
+			body, st := fetch(&env, profile_target(context.temp_allocator), MAX_LIST_BODY, context.temp_allocator, ledger = &l)
+			testing.expectf(t, st == cs.want && body == nil, "case %d: %v", i, st)
+			testing.expect_value(t, env.limits.body, u64(ALLOWANCE))
+			testing.expect_value(t, env.limits.error_body, u64(ALLOWANCE))
+			requests, _ := provider_totals(&p)
+			testing.expect_value(t, requests, i + 1)
+			fresh, ost := store_open(path, false)
+			testing.expect_value(t, ost, Status.Ok)
+			expect_usage(t, &fresh, key, 1, u64(MAX_RESPONSE_TOTAL - ALLOWANCE) + cs.charged, 0, 0, 0)
+			store_close(&fresh)
+		}
+	}
+
+	// The clock of one deadline test and what its procs need.
+	@(private = "file")
+	Expiry :: struct {
+		reader:    ^Store, // lifetime: the test's, which outlives the Env
+		successor: ^Store, // nil: nobody takes the collection over
+		taken:     Ledger, // the successor's, borrowing successor
+		begin:     Status,
+		reserve:   Status,
+		late:      bool,
+	}
+
+	@(private = "file")
+	DEADLINE :: time.Second
+
+	@(private = "file")
+	late_after_dispatch :: proc(env: ^Env) -> time.Duration {
+		return 2 * DEADLINE if env.requests > 0 else 0
+	}
+
+	@(private = "file")
+	late_on_rejection :: proc(env: ^Env) -> time.Duration {
+		return 2 * DEADLINE if (^Expiry)(env.user).late else 0
+	}
+
+	// Passes the deadline once a reservation is committed.
+	@(private = "file")
+	late_at_reservation :: proc(env: ^Env) -> time.Duration {
+		x := (^Expiry)(env.user)
+		u, _ := usage_read(x.reader, test_key())
+		if u.pend_requests == 0 {return 0}
+		if x.successor != nil && !x.late {
+			x.begin = ledger_begin(&x.taken, x.successor, test_key(), 0)
+			_, x.reserve = ledger_reserve(&x.taken, 100)
+		}
+		x.late = true
+		return 2 * DEADLINE
+	}
+
+	@(private = "file")
+	expire_on_rejection :: proc(env: ^Env, rejected: bool) -> Status {
+		if rejected {(^Expiry)(env.user).late = true}
+		return .Ok
+	}
+
+	@(private = "file")
+	keep_bearer :: proc(env: ^Env, rejected: bool) -> Status {
+		return .Ok
+	}
+
+	// The deadline of a collection holds between its reads, after a renewal and
+	// after a reservation commits.
+	@(private = "file")
+	nothing_leaves_after_the_deadline :: proc(t: ^testing.T) {
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		key := test_key()
+		grants := host_grants()
+
+		// The profile answers after the deadline: no list follows.
+		{
+			root := make_root(t)
+			defer drop_root(root)
+			s, sst := store_open(db_path(root), true)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			testing.expect_value(t, store_create(&s, key), Status.Ok)
+			ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, bind_mailbox = true, invocation = DEADLINE, clock = late_after_dispatch}
+			host_run(t, &env, "resume", "x", .Timeout)
+			requests, _ := provider_totals(&p)
+			testing.expect_value(t, requests, 1)
+			testing.expect_value(t, env.requests, 1)
+			expect_usage(t, &s, key, 1, u64(len(PROFILE)), 0, 0, 0)
+			expect_state(t, &s, key, 0, 0, 0, 0, "")
+		}
+
+		Row :: struct {
+			name:       string,
+			successor:  bool,
+			rejection:  bool, // the renewal after a 401 takes too long
+			in_time:    bool,
+		}
+		for row in ([]Row{{name = "renewal", rejection = true}, {name = "reservation"}, {name = "successor", successor = true}, {name = "in time", in_time = true}}) {
+			root := make_root(t)
+			defer drop_root(root)
+			path := db_path(root)
+			s, sst := store_open(path, true)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			testing.expect_value(t, store_create(&s, key), Status.Ok)
+			reader, rst := store_open(path, false)
+			testing.expect_value(t, rst, Status.Ok)
+			defer store_close(&reader)
+			other, ost := store_open(path, true)
+			testing.expect_value(t, ost, Status.Ok)
+			defer store_close(&other)
+			l: Ledger
+			testing.expect_value(t, ledger_begin(&l, &s, key, 0), Status.Ok)
+			x := Expiry{reader = &reader, successor = &other if row.successor else nil}
+			env := Env{token = "synthetic", store_root = root, port = p.port, user = &x}
+			status, sends := 401, 0
+			want := Status.Timeout
+			switch {
+			case row.rejection:
+				env.renew, env.clock, sends = expire_on_rejection, late_on_rejection, 1
+			case row.in_time:
+				env.renew, env.clock, sends, want = keep_bearer, late_on_rejection, 2, .Auth
+			case:
+				env.clock = late_at_reservation
+				if row.successor {want = .Stale}
+			}
+			provider_reply(&p, status, 0, 0)
+			before, _ := provider_totals(&p)
+			_, st := fetch(&env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = &l, deadline = DEADLINE)
+			testing.expectf(t, st == want, "%s: %v", row.name, st)
+			after, _ := provider_totals(&p)
+			testing.expectf(t, after - before == sends && env.requests == sends, "%s: %d sent", row.name, after - before)
+			if row.successor {
+				// The old holder was charged in full by the recovery, and its
+				// release left the new reservation alone.
+				testing.expect_value(t, x.begin, Status.Ok)
+				testing.expect_value(t, x.reserve, Status.Ok)
+				expect_usage(t, &s, key, 1, MAX_METADATA, 0, 1, 100)
+			} else {
+				expect_usage(t, &s, key, u64(sends), 0, 0, 0, 0)
+			}
+		}
+	}
+
 	@(private = "file")
 	Staging_Step :: enum u8 {
 		Cursor, // the copy of the live cursor
+		Target, // the list request
 		Lists, // the staged page
 		Text, // the preview and the category
 		Append, // the first growth of the staged attachments
@@ -705,6 +900,8 @@ when FIXTURE {
 			testing.expect_value(t, pst, Status.Ok)
 			key := collection_key("p1", req, context.temp_allocator)
 			clean_bytes := u64(len(cs.page) + len(cs.detail) + len(ENVELOPE))
+			list, lst := list_target(req.first, "p3", cs.q, true, context.temp_allocator)
+			testing.expect_value(t, lst, Status.Ok)
 			want := ""
 			hits: [Staging_Step]int
 			// Far more than one page allocates. The first run is clean and gives
@@ -726,7 +923,9 @@ when FIXTURE {
 				env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, staging = flaky_allocator(&f)}
 				out := strings.builder_make(context.allocator)
 				defer strings.builder_destroy(&out)
+				sent_before, _ := provider_totals(&p)
 				st := run_collect(&env, req, &out)
+				sent_after, _ := provider_totals(&p)
 				reached := n > 0 && f.calls >= n
 				testing.expectf(t, st == (.Storage if reached else .Ok), "%s allocation %d: %v", cs.q, n, st)
 				failed_requests, failed_bytes, failed_refs: u64
@@ -735,6 +934,7 @@ when FIXTURE {
 					step: Staging_Step
 					switch f.refused {
 					case len("p3"):              step = .Cursor
+					case len(list):              step = .Target
 					case size_of(Item):          step = .Lists
 					case 8 * size_of(Attachment): step = .Append
 					case:                        step = .Text
@@ -743,6 +943,8 @@ when FIXTURE {
 					// What was read before the refused allocation.
 					switch {
 					case step == .Cursor:
+					case step == .Target:
+						testing.expect_value(t, sent_after, sent_before)
 					case step == .Lists:
 						failed_requests, failed_bytes, failed_refs = 1, u64(len(cs.page)), 1
 					case step == .Append && cs.metadata_first:
@@ -777,6 +979,7 @@ when FIXTURE {
 				testing.expectf(t, count > 0, "%s never refused %v", cs.q, step)
 			}
 			testing.expect_value(t, hits[.Cursor], 1)
+			testing.expect_value(t, hits[.Target], 1)
 			testing.expect_value(t, hits[.Lists], 1)
 			testing.expect_value(t, hits[.Append], 1)
 		}

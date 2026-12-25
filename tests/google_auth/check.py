@@ -18,6 +18,7 @@ import json
 import os
 from pathlib import Path
 import re
+import select as select_ready
 import signal
 import socket
 import subprocess
@@ -28,7 +29,8 @@ from urllib.parse import parse_qsl, quote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import arguments, credit, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
+from evidence import (arguments, collect, credit, equal, exited, hand, report, require, run_suite, same,  # noqa: E402
+                      select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -51,13 +53,6 @@ EXCHANGED = ("canary-access-1", "canary-refresh-1", CLIENT_SECRET)
 PAGE = (b'<!doctype html><meta charset="utf-8"><title>noko</title><p>noko received the answer. '
         b'Return to the terminal for the result.</p><script>history.replaceState(null,"","/")</script>')
 LOOPBACK_URL = re.compile(r"http://127\.0\.0\.1:(\d+)/")
-
-
-def same(got, want, label):
-    """equal() for records, tokens and requests that carry secrets: a difference
-    names only the label, never a field or a value. Keep secret literals out of
-    the calling line, which a traceback shows."""
-    require(got == want, label)
 
 
 def left_alone(c, account, expected, label):
@@ -169,12 +164,7 @@ class Case:
         return (self.token if request["path"] == "/token" else self.revoke)(request)
 
     def close(self):
-        for process in self.processes:
-            if process.poll() is None:
-                process.kill()
-                process.wait(PROCESS_LIMIT)
-        for _, server in self.servers:
-            server.close()
+        teardown(self.processes, [server for _, server in self.servers], PROCESS_LIMIT)
 
     def environment(self, home=None):
         return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
@@ -190,17 +180,13 @@ class Case:
         base.update(values)
         path = self.dir / f"config-{self.calls}.json"
         path.write_text(json.dumps(base))
+        payload = json.dumps(secrets).encode() if secrets else None  # fails before there is a child
         process = subprocess.Popen([str(self.run.driver), operation, str(path)], cwd=self.dir, env=self.environment(),
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if secrets:
-            process.stdin.write(json.dumps(secrets).encode())
-        process.stdin.close()
-        process.stdin = None
-        self.processes.append(process)
-        return process
+        return hand(self.processes, process, payload)
 
     def finish(self, process, code=0):
-        out, err = process.communicate(timeout=PROCESS_LIMIT)
+        out, err = collect(self.processes, process, PROCESS_LIMIT)
         self.output += out + err
         self.code = process.returncode
         if code is not None:
@@ -910,6 +896,25 @@ def gmail_consumer(c):
 # The shipped noko. It never receives a valid code and never refreshes, checks
 # or revokes a record with tokens, because that would contact Google.
 
+def url_line(stream, limit):
+    """The first line of stream that is a URL. A child that stays silent, also in
+    the middle of a line, fails after limit. Reads the descriptor byte by byte,
+    so that nothing after the line is taken from the stream."""
+    end = time.monotonic() + limit
+    seen = line = b""
+    while True:
+        left = end - time.monotonic()
+        ready = left > 0 and select_ready.select([stream.fileno()], [], [], left)[0]
+        require(ready, "no URL in time: " + (seen + line).decode(errors="replace"))
+        byte = os.read(stream.fileno(), 1)
+        require(byte, "no URL: " + (seen + line).decode(errors="replace"))
+        line += byte
+        if byte == b"\n":
+            if line.startswith(b"https://"):
+                return line.decode().strip()
+            seen, line = seen + line, b""
+
+
 def noko_cli(c):
     home = c.dir / "home"
     home.mkdir(mode=0o700)
@@ -954,16 +959,10 @@ def noko_cli(c):
                                     str(c.client)], cwd=c.dir, env=c.environment(home), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         c.processes.append(process)
-        seen = b""
-        while True:
-            line = process.stderr.readline()
-            require(line, "no URL: " + seen.decode(errors="replace"))
-            if line.startswith(b"https://"):
-                return process, Url(line.decode().strip())
-            seen += line
+        return process, Url(url_line(process.stderr, PROCESS_LIMIT))
 
     def end(process, url, code):
-        out, err = process.communicate(timeout=PROCESS_LIMIT)
+        out, err = collect(c.processes, process, PROCESS_LIMIT)
         equal(process.returncode, code, err.decode(errors="replace")[-800:])
         require(url.state.encode() not in out + err, "the state was printed again")
         c.output += out + err
@@ -1025,6 +1024,12 @@ def model(replay, directory):
     equal(len(traces), len(witnesses) + 20, "traces")
     for name in witnesses:
         require((directory / f"{name}.itf.json").stat().st_size > 0, "missing witness " + name)
+    # The replay tracks what every trace holds. It proves that only for work that
+    # the traces do: an exchange that grants scopes, a refresh and a crash.
+    done = [state["lastAction"] for trace in traces for state in json.loads(Path(trace).read_text())["states"]]
+    require(any(a["name"] == "exchange" and a["arg"] in ("all", "part") for a in done), "no granting exchange")
+    for name in ("refresh", "crash"):
+        require(any(a["name"] == name for a in done), "no " + name)
     scratch = directory / "replay-store"
     scratch.mkdir(mode=0o700)
     subprocess.run([str(Path(replay).resolve()), str(scratch), *traces], check=True, timeout=PROCESS_LIMIT)

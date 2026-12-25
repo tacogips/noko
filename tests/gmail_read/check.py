@@ -25,7 +25,8 @@ from urllib.parse import parse_qsl, quote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import arguments, credit, ended, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
+from evidence import (arguments, collect, credit, ended, equal, exited, hand, report, require, run_suite,  # noqa: E402
+                      same, select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -232,12 +233,7 @@ class Case:
         temporary.replace(self.clock)
 
     def close(self):
-        for process in self.processes:
-            if process.poll() is None:
-                process.kill()
-                process.wait(PROCESS_LIMIT)
-        for server in self.servers:
-            server.close()
+        teardown(self.processes, self.servers, PROCESS_LIMIT)
 
     def environment(self, home=None):
         return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
@@ -250,17 +246,13 @@ class Case:
         base.update(values)
         path = self.dir / f"config-{self.calls}.json"
         path.write_text(json.dumps(base))
+        payload = json.dumps(secrets).encode() if secrets else None  # fails before there is a child
         process = subprocess.Popen([str(self.run.driver), operation, str(path)], cwd=self.dir, env=self.environment(),
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.processes.append(process)
-        if secrets:
-            process.stdin.write(json.dumps(secrets).encode())
-        process.stdin.close()
-        process.stdin = None
-        return process
+        return hand(self.processes, process, payload)
 
     def finish(self, process, code=0):
-        out, err = process.communicate(timeout=PROCESS_LIMIT)
+        out, err = collect(self.processes, process, PROCESS_LIMIT)
         self.output += out + err
         self.code = ended(process.returncode, out + err, code)
         if code is not None:
@@ -334,6 +326,21 @@ FIRST_RUN = [PROFILE_TARGET, list_target(QUERY), detail_target("m1"), detail_tar
 ITEMS = [{"id": m, "threadId": t, "snippet": "snip " + m} for m, t in (("m1", "t1"), ("m2", "t2"), ("m3", "t3"))]
 
 
+# Expected values that carry secrets. They are built here, so that no line that
+# compares them spells one.
+REFRESH_FORM = {"grant_type": "refresh_token", "refresh_token": "canary-refresh-0", "client_id": "fixture-client",
+                "client_secret": "canary-client-secret"}
+
+
+def bearers(*tokens):
+    """The Authorization values of the access tokens of these numbers or names."""
+    return [f"Bearer canary-access-{token}" for token in tokens]
+
+
+def seen_bearers(c):
+    return [bearer(r) for r in c.gmail.requests]
+
+
 def login_line(account):
     return f"noko google auth login --account {account}"
 
@@ -402,7 +409,7 @@ def reads(c):
             equal(len(c.gmail.requests), before + 1, "one request")
             request = c.gmail.requests[-1]
             equal((request["method"], request["path"]), ("GET", target), "target")
-            equal(bearer(request), "Bearer canary-access-w", "bearer")
+            same([bearer(request)], bearers("w"), "bearer")
             equal([v for k, v in request["headers"] if k.lower() == "host"], [GMAIL], "host")
     equal(len(c.google.requests), 0, "no refresh")
     require(not c.folder.exists(), "a read made a folder")
@@ -413,7 +420,7 @@ def default_account(c):
     c.put("work", access="canary-access-w")
     c.script = lambda request: json_reply({"messagesTotal": 1, "threadsTotal": 1})
     c.ok("profile")
-    equal([bearer(r) for r in c.gmail.requests], ["Bearer canary-access-0"], "the default account")
+    same(seen_bearers(c), bearers(0), "the default account")
 
 
 def rejected_token(c):
@@ -424,14 +431,12 @@ def rejected_token(c):
     credit(ran[0] == 0, {"rejected_token/profile/renewal": lambda: ran[:2] == (5, status_line("auth"))
                          and c.paths() == [PROFILE_TARGET] and not c.google.requests}, "a renewal after the 401")
     equal(c.answered(ran), {"messagesTotal": 1, "threadsTotal": 1}, "profile")
-    equal([bearer(r) for r in c.gmail.requests], ["Bearer canary-access-0", "Bearer canary-access-1"], "bearers")
+    same(seen_bearers(c), bearers(0, 1), "bearers")
     equal(c.paths(), [PROFILE_TARGET] * 2, "the same read")
     equal(len(c.google.requests), 1, "one refresh")
     request = c.google.requests[0]
     equal((request["method"], request["path"]), ("POST", "/token"), "token request")
-    equal(dict(parse_qsl(request["body"].decode(), strict_parsing=True)),
-          {"grant_type": "refresh_token", "refresh_token": "canary-refresh-0", "client_id": "fixture-client",
-           "client_secret": "canary-client-secret"}, "refresh form")
+    same(dict(parse_qsl(request["body"].decode(), strict_parsing=True)), REFRESH_FORM, "refresh form")
 
 
 def rejected_twice(c):
@@ -492,8 +497,7 @@ def expiry_in_collection(c):
     # The mailbox is read again with the new token before the page commits.
     want = FIRST_RUN[:4] + [PROFILE_TARGET] + FIRST_RUN[4:]
     equal(c.paths(), want, "requests")
-    equal([bearer(r) for r in c.gmail.requests],
-          ["Bearer canary-access-0"] * 3 + ["Bearer canary-access-1"] * 4, "bearers")
+    same(seen_bearers(c), bearers(0, 0, 0, 1, 1, 1, 1), "bearers")
 
 
 def renewal_fails(c):
@@ -717,7 +721,7 @@ def lease_moves_in_check(c):
     c.refusal(ran, "stale", 5)
     equal(c.paths(), [PROFILE_TARGET, list_target(QUERY), list_target(QUERY), PROFILE_TARGET, PROFILE_TARGET],
           "requests")
-    equal([bearer(r) for r in c.gmail.requests], [f"Bearer canary-access-{n}" for n in (0, 0, 1, 1, 2)], "bearers")
+    same(seen_bearers(c), bearers(0, 0, 1, 1, 2), "bearers")
     equal(len(c.google.requests), 2, "two refreshes")
     equal(c.rows(), [], "nothing of the unverified page is stored")
     equal(c.query("SELECT count(*) FROM attachments"), [(0,)], "attachments")
@@ -856,11 +860,63 @@ def mime_depth(c):
     equal([(a["partId"], a["preview"]) for a in digest["attachments"]], [("1.1.1.1.1.1", "hello")], "the leaf")
 
 
+def of_query(c, q, columns, table, order=""):
+    return c.query(f"SELECT {columns} FROM {table} WHERE key LIKE '%{q}%'{order}")
+
+
+def bad_cursors(c):
+    """A page token that could not be sent back is refused before anything is
+    stored."""
+    c.put()
+    for number, token in enumerate(("a\nb", "x" * 4097, 7)):
+        q = f"from:bad{number}"
+
+        def before(kind, name, request, token=token):
+            if kind == "list":
+                return json_reply({"messages": [{"id": "m1", "threadId": "t1"}], "nextPageToken": token})
+
+        c.mail.before = before
+        since = len(c.gmail.requests)
+        c.refusal(c.observe(*gather(q=q)), "bad_response", 5)
+        equal(c.paths(since)[1:], [list_target(q)], f"requests of token {number}")
+        equal(of_query(c, q, "gen,done,cursor", "heads"), [(0, 0, "")], f"head of token {number}")
+        equal(of_query(c, q, "id", "rows"), [], f"rows of token {number}")
+        equal(of_query(c, q, "tok", "cursors"), [], f"cursors of token {number}")
+
+
+def conflicting_threads(c):
+    """One message cannot be in two threads. An equal repeat is read once."""
+    c.put()
+    c.mail.attach("m1", "1", "ATT1", b"hello")
+    first = {"messages": [{"id": "m1", "threadId": "t1"}, {"id": "m1", "threadId": "t2"}]}
+    across = {"": {"messages": [{"id": "m1", "threadId": "t1"}], "nextPageToken": "p2"},
+              "p2": {"messages": [{"id": "m1", "threadId": "t2"}]}}
+    for q, lists, stored in (("from:one", {"": first}, 0), ("from:two", across, 1)):
+        def before(kind, name, request, lists=lists):
+            if kind == "list":
+                return json_reply(lists[name])
+
+        c.mail.before = before
+        since = len(c.gmail.requests)
+        c.refusal(c.observe(*gather(q=q)), "duplicate", 5)
+        equal(c.paths(since).count(detail_target("m1")), 1, f"{q}: one detail read")
+        equal(of_query(c, q, "gen,done", "heads"), [(stored, 0)], f"{q}: head")
+        equal(of_query(c, q, "id,thread", "rows"), [("m1", "t1")] * stored, f"{q}: rows")
+        equal(len(of_query(c, q, "att", "attachments")), stored, f"{q}: attachments")
+
+    c.mail.before = lambda kind, name, request: None
+    c.mail.pages = {"": (["m1", "m1"], "p2"), "p2": (["m1"], "")}
+    since = len(c.gmail.requests)
+    equal(c.collect(q="from:same"), {"pages": 2, "messages": 1, "complete": True}, "equal repeats")
+    equal(c.paths(since).count(detail_target("m1")), 1, "read once")
+    equal(of_query(c, "from:same", "refs", "budgets"), [(3,)], "every reference is counted")
+
+
 CASES = [not_signed_in, reads, default_account, rejected_token, rejected_twice, forbidden_kinds,
          expiry_in_collection, renewal_fails, budget, other_mailbox, mailbox_changes_in_page, long_ids,
          root_file, save_file, cancel, digest_offline, noko_cli, lease_moves_in_check, renewal_during_list,
          echoed_token, mime_depth, folded_mailbox_echo,
-         folded_mime_echo]
+         folded_mime_echo, bad_cursors, conflicting_threads]
 
 
 def run_cases(driver, noko, directory, names=None, cases=None, make=None):

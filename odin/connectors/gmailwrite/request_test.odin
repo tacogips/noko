@@ -1,6 +1,7 @@
 #+test
 package connector_gmailwrite
 
+import "core:mem"
 import "core:strings"
 import "core:testing"
 import gmail "../gmail"
@@ -51,6 +52,20 @@ routes_take_their_own_flags :: proc(t: ^testing.T) {
 	testing.expect_value(t, full.account, "google-personal")
 	plain, _ := parsed("drafts list")
 	testing.expect_value(t, plain.first, 25)
+	// The request of drafts list, also for a page token as it was printed.
+	mask := "&fields=drafts%28id%2Cmessage%28id%2CthreadId%29%29%2CnextPageToken%2CresultSizeEstimate"
+	target, tst := drafts_target(plain, context.temp_allocator)
+	testing.expect_value(t, tst, gmail.Status.Ok)
+	testing.expect_value(t, target, strings.concatenate({"/gmail/v1/users/me/drafts?maxResults=25", mask}, context.temp_allocator))
+	paged, pst := parse({"drafts", "list", "--account", "acct1", "--first", "3", "--after", "a b%c", "--q", "x&y"}, "google-personal")
+	testing.expect_value(t, pst, gmail.Status.Ok)
+	target, tst = drafts_target(paged, context.temp_allocator)
+	testing.expect_value(t, tst, gmail.Status.Ok)
+	testing.expect_value(t, target, strings.concatenate({"/gmail/v1/users/me/drafts?maxResults=3&pageToken=a%20b%25c&q=x%26y", mask}, context.temp_allocator))
+	// Without memory there is no target, never a shortened one.
+	none, nst := drafts_target(paged, mem.nil_allocator())
+	testing.expect_value(t, nst, gmail.Status.Storage)
+	testing.expect_value(t, none, "")
 	// Without --allow-send the command is read; prepare denies it.
 	unasked, st := parsed("send draft --id d1")
 	testing.expect_value(t, st, gmail.Status.Ok)

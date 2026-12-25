@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import check
 import evidence
@@ -91,6 +92,107 @@ def lost_answer_stub():
             raise RuntimeError(f"lost answer stub: {what} gave {got}")
 
 
+class Wire:
+    """A stubbed write case. script_of and the case set script, which no stub
+    calls; the requests are what the test gives."""
+
+    def __init__(self, requests=()):
+        self.gmail = types.SimpleNamespace(requests=[])
+        self.google = types.SimpleNamespace(requests=[])
+        self.coming, self.dir, self.script = list(requests), evidence.NullDir(), None
+
+    def put(self, *args, **values):
+        pass
+
+    def mail_file(self, *args):
+        return "mail.json"
+
+    def arrive(self):
+        self.gmail.requests = list(self.coming)
+
+
+def sent(token, method="POST", path="", body=b""):
+    return {"method": method, "path": path, "body": body,
+            "headers": [("Authorization", f"Bearer {token}")]}
+
+
+def secrecy_stub():
+    """Real cases whose bearers or upload targets differ fail uncredited with
+    the label alone; neither the trace nor the report shows either value. Equal
+    values pass. No process, file or socket is used."""
+    hidden = ("canary", "Bearer")
+
+    class Anything:
+        def __eq__(self, other):
+            return True
+
+        __hash__ = None
+
+    def fails(case, label, make):
+        evidence.private_failure(case, lambda name: make(), label, hidden)
+
+    def passes(case, make):
+        evidence.expect("equal values", evidence.run([case], lambda name: make(), lambda *_, **__: None), {})
+
+    class Create(Wire):
+        def ok(self, *args):
+            self.arrive()
+            return Anything()
+
+    fails(check.draft_create, "bearer",
+          lambda: Create([sent("canary-access-z", path=check.BASE + "drafts")]))
+
+    class Renewed(Wire):
+        def ok(self, *args):
+            self.arrive()
+            return Anything()
+
+    fails(check.rejected_token, "bearers", lambda: Renewed([sent("canary-access-0"), sent("canary-access-z")]))
+
+    def only_first(c):
+        check.only_the_first_login(c, 2)
+
+    def logins(second):
+        def make():
+            wire = Wire([sent("canary-access-0"), sent(second)])
+            wire.arrive()
+            return wire
+        return make
+
+    fails(only_first, "bearers", logins("canary-access-b"))
+    passes(only_first, logins("canary-access-0"))
+
+    message = b"message"
+
+    def piece(c):
+        check.check_piece(c.gmail.requests[0], message, 0)
+
+    def uploaded(session):
+        def make():
+            path = session[len("https://gmail.googleapis.com"):]
+            wire = Wire([sent("canary-access-0", "PUT", path, message)])
+            wire.coming[0]["headers"] += [("Content-Type", "message/rfc822"),
+                                          ("Content-Range", f"bytes 0-6/{len(message)}")]
+            wire.arrive()
+            return wire
+        return make
+
+    fails(piece, "session", uploaded(check.DRAFT_SESSION))
+    passes(piece, uploaded(check.SESSION))
+
+    def opening(c):
+        check.check_opening(c.gmail.requests[0], check.UPLOAD + "messages/send?uploadType=resumable", 7, b"{}")
+
+    def opened_at(path):
+        def make():
+            wire = Wire([sent("canary-access-0", path=path)])
+            wire.arrive()
+            return wire
+        return make
+
+    fails(opening, "opening", opened_at(check.DRAFT_SESSION[len("https://gmail.googleapis.com"):]))
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:GMAIL_WRITE_MUTANT={name}"] if name else []
@@ -102,6 +204,7 @@ def build(directory, name):
 def main():
     evidence.self_test()
     lost_answer_stub()
+    secrecy_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

@@ -54,23 +54,8 @@ thread_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, 
 	return strings.to_string(b), true
 }
 
-threads_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if first < 1 || first > MAX_FIRST || len(after) > MAX_TEXT || len(q) > MAX_TEXT {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "threads?maxResults=")
-	strings.write_int(&b, first)
-	if len(after) > 0 {
-		strings.write_string(&b, "&pageToken=")
-		encode_query_value(&b, after)
-	}
-	if has_q {
-		strings.write_string(&b, "&q=")
-		encode_query_value(&b, q)
-	}
-	strings.write_byte(&b, '&')
-	mask_target(&b, THREADS_MASK)
-	return strings.to_string(b), true
+threads_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, st: Status) {
+	return list_page_target("threads", first, after, q, has_q, THREADS_MASK, allocator)
 }
 
 attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
@@ -147,12 +132,13 @@ int_field :: proc(o: json.Object, name: string, max: int) -> (n: int, ok: bool) 
 }
 
 // next_token reads an optional continuation. It borrows from the parsed value.
-// A present but empty or oversized token is invalid.
+// Absent is the end. A present value must be one that --after accepts, so that
+// a published or stored token can always be given back.
 next_token :: proc(o: json.Object) -> (next: string, ok: bool) {
 	token, has := o["nextPageToken"]
 	if !has {return "", true}
 	t, is_str := token.(json.String)
-	if !is_str || len(t) == 0 || len(t) > MAX_TEXT {return "", false}
+	if !is_str || !valid_text(string(t)) {return "", false}
 	return string(t), true
 }
 

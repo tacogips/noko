@@ -569,6 +569,20 @@ ledger_settle :: proc(l: ^Ledger, received: int, failed: bool) -> Status {
 	return .Ok
 }
 
+// ledger_release drops the open reservation of a request that never left. No
+// request and no byte is charged. It only clears a reservation of the epoch of
+// this ledger: Stale means a recovery charged it, and whatever is pending now
+// belongs to another holder.
+ledger_release :: proc(l: ^Ledger) -> Status {
+	if !l.active {return .Ok}
+	if !l.open {return .Storage}
+	l.open = false
+	changes, ok := exec_bound(l.store, "UPDATE budgets SET pend_requests=0,pend_bytes=0 WHERE key=?1 AND epoch=?2 AND pend_requests=1", l.key, []u64{l.epoch})
+	if !ok {return .Storage}
+	if changes != 1 {return .Stale}
+	return .Ok
+}
+
 // ledger_refs charges references of one list response, repeats included, as
 // soon as the response is projected. The charge is kept even when it exceeds
 // the ceiling, and that case reports Limit.

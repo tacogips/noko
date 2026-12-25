@@ -25,7 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import arguments, credit, equal, exited, report, require, run_suite, select, self_test  # noqa: E402
+from evidence import (arguments, collect, credit, equal, exited, hand, report, require, run_suite, select,  # noqa: E402
+                      self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -61,42 +62,7 @@ class Case:
         self.processes = []  # started and not yet reaped
 
     def close(self):
-        """Kills and reaps every child that no finish() took, each of them also
-        when another one fails. A child stays listed until its exit is known; one
-        whose pipes cannot be drained is waited for without them."""
-        errors = []
-
-        def attempt(step):
-            try:
-                step()
-            except Exception as e:
-                errors.append(e)
-
-        def stop(process):
-            if process.poll() is None:
-                process.kill()
-
-        for process in list(self.processes):
-            if process.stdin:  # its input failed half way
-                try:
-                    process.stdin.close()
-                except OSError:
-                    pass  # the child closed its end
-                process.stdin = None
-            attempt(lambda: stop(process))
-            try:
-                process.communicate(timeout=PROCESS_LIMIT)
-            except Exception as e:
-                errors.append(e)
-                for pipe in (process.stdout, process.stderr):
-                    attempt(pipe.close)
-                attempt(lambda: stop(process))
-                if process.returncode is None:
-                    attempt(lambda: process.wait(timeout=PROCESS_LIMIT))
-            if process.returncode is not None:
-                self.processes.remove(process)
-        if errors:
-            raise errors[0]
+        teardown(self.processes, [], PROCESS_LIMIT)
 
     def config(self, **values):
         base = {"hosts": [API, OTHER], "roots": self.run.roots, "grants": [], "now": NOW, "expect": -1}
@@ -114,17 +80,13 @@ class Case:
 
     def start(self, operation, secrets=None, **values):
         config = self.config(**values)
+        payload = json.dumps(secrets or {"access": BEARER}).encode()  # fails before there is a child
         process = subprocess.Popen(self.command(operation, config), cwd=self.dir, env=self.environment(),
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.processes.append(process)
-        process.stdin.write(json.dumps(secrets or {"access": BEARER}).encode())
-        process.stdin.close()
-        process.stdin = None
-        return process
+        return hand(self.processes, process, payload)
 
     def finish(self, process, code=0):
-        out, err = process.communicate(timeout=PROCESS_LIMIT)
-        self.processes.remove(process)
+        out, err = collect(self.processes, process, PROCESS_LIMIT)
         require(b"canary" not in out + err, "a secret reached the output")
         if code is not None:
             exited(process.returncode, code, err)

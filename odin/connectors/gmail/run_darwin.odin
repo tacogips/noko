@@ -52,6 +52,10 @@ Env :: struct {
 	// Holds the staged page of a collection. Zero is context.temp_allocator; a
 	// test fails it to prove that nothing staged is lost silently.
 	staging:      mem.Allocator,
+	// The clock of the collection deadline. nil is the monotonic clock; a test
+	// advances its own.
+	clock:        proc(env: ^Env) -> time.Duration,
+	limits:       transport.Limits, // of the last request that left; tests read it
 }
 
 transport_present :: proc(env: ^Env) -> bool {
@@ -68,16 +72,33 @@ invocation_limit :: proc(env: ^Env) -> time.Duration {
 	return env.invocation if env.invocation != 0 else INVOCATION_LIMIT
 }
 
+// The time on the clock of a collection deadline.
+@(private)
+monotonic :: proc(env: ^Env) -> time.Duration {
+	if env.clock != nil {return env.clock(env)}
+	return time.tick_diff(time.Tick{}, time.tick_now())
+}
+
+// A deadline of 0 is none.
+@(private)
+expired :: proc(env: ^Env, deadline: time.Duration) -> bool {
+	return deadline != 0 && monotonic(env) > deadline
+}
+
 // One read. A host with a sign-in renews the token when it is due, and once
 // more after a 401. A 403 never renews and never repeats. Each attempt is one
 // request with its own reservation.
-fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact := false, ledger: ^Ledger = nil) -> (body: []u8, st: Status) {
+// After deadline, on the clock of monotonic, nothing is renewed or sent.
+fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact := false, ledger: ^Ledger = nil, deadline: time.Duration = 0) -> (body: []u8, st: Status) {
 	if !transport_present(env) {return nil, .Unimplemented}
 	for attempt in 0 ..< 2 {
+		if expired(env, deadline) {return nil, .Timeout}
 		if env.renew != nil {
 			if rst := env.renew(env, attempt == 1); rst != .Ok {return nil, rst}
+			// A renewal is a request of its own and can take any time.
+			if expired(env, deadline) {return nil, .Timeout}
 		}
-		body, st = fetch_once(env, target, cap, allocator, exact, ledger)
+		body, st = fetch_once(env, target, cap, allocator, exact, ledger, deadline)
 		when MUTANT == "renew_never" {
 			return
 		}
@@ -96,7 +117,7 @@ fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exa
 // any request leaves, so a part is never read under a cap that could cut it.
 // Only a collection passes a ledger. Other reads have no durable budget.
 @(private)
-fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact: bool, ledger: ^Ledger) -> (body: []u8, st: Status) {
+fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact: bool, ledger: ^Ledger, deadline: time.Duration) -> (body: []u8, st: Status) {
 	env.http = 0
 	env.reason = .None
 	if is_cancelled(env) {return nil, .Cancelled}
@@ -141,6 +162,12 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 	// The durable reservation commits before the request leaves.
 	granted, rst := ledger_reserve(budget, limit, exact)
 	if rst != .Ok {return nil, rst}
+	// The commit of the reservation takes time too. Nothing has left yet, so
+	// the reservation is cleared without counting a request.
+	if expired(env, deadline) {
+		if cst := ledger_release(budget); cst != .Ok {return nil, cst}
+		return nil, .Timeout
+	}
 	limit = granted
 	env.requests += 1
 	if env.ctx != nil {env.ctx.now += env.step}
@@ -148,7 +175,8 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 	limits := transport.default_limits()
 	limits.body = u64(limit)
 	// Read so that the reason of a refusal is known. It is never printed.
-	limits.error_body = MAX_ERROR_BODY
+	// A collection may not receive more than it reserved, whatever the status.
+	limits.error_body = u64(min(MAX_ERROR_BODY, granted)) if budget.active else MAX_ERROR_BODY
 	limits.connect, limits.head, limits.idle = wait, wait, wait
 	req := transport.Request {
 		method     = .GET,
@@ -157,6 +185,7 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 		cancel     = env.cancel,
 		credential = transport.Credential{host = authority, header = "Authorization", prefix = "Bearer ", value = bearer},
 	}
+	env.limits = limits
 	resp, fail := transport.perform(client, req)
 	defer transport.response_destroy(&resp)
 	if fail.code != .None {
@@ -275,7 +304,9 @@ run_route :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	case .Thread_Get:
 		target, ok = thread_target(req.id, context.temp_allocator)
 	case .Threads_List:
-		target, ok = threads_target(req.first, req.after, req.q, req.has_q, context.temp_allocator)
+		tst: Status
+		target, tst = threads_target(req.first, req.after, req.q, req.has_q, context.temp_allocator)
+		if tst != .Ok {return tst}
 	case .Attachment_Get:
 		target, ok = attachment_target(req.message, req.id, context.temp_allocator)
 		cap = MAX_ENVELOPE
@@ -356,8 +387,8 @@ run_message_get :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Statu
 
 @(private)
 run_list :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
-	target, ok := list_target(req.first, req.after, req.q, req.has_q, context.temp_allocator)
-	if !ok {return .Invalid}
+	target, tst := list_target(req.first, req.after, req.q, req.has_q, context.temp_allocator)
+	if tst != .Ok {return tst}
 	body, st := fetch(env, target, MAX_LIST_BODY, context.temp_allocator)
 	if st != .Ok {return st}
 	refs, next, pst := project_refs(body, req.first, context.temp_allocator)
@@ -436,7 +467,7 @@ Run_State :: struct {
 	store:  ^Store,
 	ledger: ^Ledger,
 	req:    Request,
-	start:  time.Tick,
+	deadline: time.Duration, // of every read, on the clock of monotonic
 	bound:   int, // env.renewals of the lease proved to read the bound mailbox
 	staging: mem.Allocator, // the staged page, released with the invocation
 }
@@ -447,7 +478,7 @@ Run_State :: struct {
 // profile is not checked again, so there is no recursion.
 @(private)
 fetch_bound :: proc(rs: ^Run_State, target: string, cap: int, allocator: mem.Allocator, exact := false) -> (body: []u8, st: Status) {
-	body, st = fetch(rs.env, target, cap, allocator, exact, rs.ledger)
+	body, st = fetch(rs.env, target, cap, allocator, exact, rs.ledger, rs.deadline)
 	if st != .Ok {return}
 	lease := rs.env.renewals
 	st = bind_current(rs)
@@ -476,7 +507,7 @@ stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]A
 	if !tok {return .Bad_Response}
 	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
 	if cancelled_at(env, committed) {return .Cancelled}
-	if time.tick_since(rs.start) > invocation_limit(env) {return .Timeout}
+	if expired(env, rs.deadline) {return .Timeout}
 	body, fst := fetch_bound(rs, target, envelope_cap(p.size), context.allocator, true)
 	if fst != .Ok {return fst}
 	return stage_body(rs, message, p, body, staged)
@@ -508,8 +539,8 @@ bind_current :: proc(rs: ^Run_State) -> Status {
 	env := rs.env
 	if !env.bind_mailbox || rs.bound == env.renewals {return .Ok}
 	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
-	if time.tick_since(rs.start) > invocation_limit(env) {return .Timeout}
-	body, fst := fetch(env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = rs.ledger)
+	if expired(env, rs.deadline) {return .Timeout}
+	body, fst := fetch(env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = rs.ledger, deadline = rs.deadline)
 	if fst != .Ok {return fst}
 	value, o, ok := parse_object(body, MAX_METADATA, context.temp_allocator)
 	if !ok {return .Bad_Response}
@@ -557,21 +588,20 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	if bst := ledger_begin(&ledger, &store, key, c.gen); bst != .Ok {return bst}
 	defer ledger = {}
 	staging := env.staging if env.staging.procedure != nil else context.temp_allocator
-	rs := Run_State{env = env, store = &store, ledger = &ledger, req = req, start = time.tick_now(), bound = -1, staging = staging}
-	start := rs.start
+	rs := Run_State{env = env, store = &store, ledger = &ledger, req = req, deadline = monotonic(env) + invocation_limit(env), bound = -1, staging = staging}
 	committed := 0
 	for !c.done {
 		// Committed pages of the whole collection, so a restart cannot reset it.
 		if c.gen >= MAX_PAGES {return .Limit}
-		if time.tick_since(start) > invocation_limit(env) {return .Timeout}
+		if expired(env, rs.deadline) {return .Timeout}
 		if st := page_admit(&c, authority_of(env.ctx, req), cancelled_at(env, committed)); st != .Ok {return st}
 		if mst := bind_current(&rs); mst != .Ok {return mst}
 		before := c.gen
 		// The page borrows this copy, because the commit replaces c.cursor.
 		cursor, cerr := strings.clone(c.cursor, staging)
 		if cerr != nil {return .Storage}
-		target, tok := list_target(req.first, cursor, req.q, true, context.temp_allocator)
-		if !tok {return .Invalid}
+		target, tst := list_target(req.first, cursor, req.q, true, staging)
+		if tst != .Ok {return tst}
 		// Authority and the deadline are rechecked before each request.
 		if authority_of(env.ctx, req) != .Granted {return .Denied}
 		body, st := fetch_bound(&rs, target, MAX_LIST_BODY, context.temp_allocator)
@@ -584,16 +614,23 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 		staged_att, aerr := make([dynamic]Attachment, 0, 0, staging)
 		if serr != nil || aerr != nil {return .Storage}
 		for r in refs {
-			if _, have := find_row(&c, r.id); have {continue}
+			// A message keeps its first projection and is read once. The same id
+			// in another thread refuses the page: the two cannot both be true.
+			if at, have := find_row(&c, r.id); have {
+				if c.rows[at].thread != r.thread {return .Duplicate}
+				continue
+			}
 			dup := false
 			for s in staged {
-				if s.id == r.id {dup = true}
+				if s.id != r.id {continue}
+				if s.thread != r.thread {return .Duplicate}
+				dup = true
 			}
 			if dup {continue}
-			mt, tst := detail_target(r.id, context.temp_allocator)
-			if tst != .Ok {return tst}
+			mt, dst := detail_target(r.id, context.temp_allocator)
+			if dst != .Ok {return dst}
 			if authority_of(env.ctx, req) != .Granted {return .Denied}
-			if time.tick_since(start) > invocation_limit(env) {return .Timeout}
+			if expired(env, rs.deadline) {return .Timeout}
 			mbody, mst := fetch_bound(&rs, mt, MAX_DETAIL, context.temp_allocator)
 			if mst != .Ok {return mst}
 			m, parts, mpst := project_detail(mbody, r.id, context.temp_allocator)

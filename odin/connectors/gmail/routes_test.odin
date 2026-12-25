@@ -64,11 +64,11 @@ route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
 	thread, thread_ok := thread_target("thread-1", context.temp_allocator)
 	testing.expect(t, thread_ok)
 	testing.expect_value(t, thread, "/gmail/v1/users/me/threads/thread-1?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29")
-	plain, plain_ok := threads_target(25, "", "", false, context.temp_allocator)
-	testing.expect(t, plain_ok)
+	plain, plain_st := threads_target(25, "", "", false, context.temp_allocator)
+	testing.expect_value(t, plain_st, Status.Ok)
 	testing.expect_value(t, plain, "/gmail/v1/users/me/threads?maxResults=25&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
-	paged, paged_ok := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
-	testing.expect(t, paged_ok)
+	paged, paged_st := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
+	testing.expect_value(t, paged_st, Status.Ok)
 	testing.expect_value(t, paged, "/gmail/v1/users/me/threads?maxResults=2&pageToken=tok%20en&q=a%26b&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
 	attachment, attachment_ok := attachment_target("m1", "a-1", context.temp_allocator)
 	testing.expect(t, attachment_ok)
@@ -83,18 +83,23 @@ route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
 		testing.expectf(t, !ok_id, "attachment id %q", bad)
 	}
 	_, zero := threads_target(0, "", "", false, context.temp_allocator)
-	testing.expect(t, !zero)
+	testing.expect_value(t, zero, Status.Invalid)
 	_, over := threads_target(MAX_FIRST + 1, "", "", false, context.temp_allocator)
-	testing.expect(t, !over)
+	testing.expect_value(t, over, Status.Invalid)
 	_, exact := threads_target(MAX_FIRST, "", "", false, context.temp_allocator)
-	testing.expect(t, exact)
+	testing.expect_value(t, exact, Status.Ok)
 	long := strings.repeat("a", MAX_TEXT + 1, context.temp_allocator)
 	_, long_after := threads_target(1, long, "", false, context.temp_allocator)
-	testing.expect(t, !long_after)
+	testing.expect_value(t, long_after, Status.Invalid)
 	_, long_query := threads_target(1, "", long, true, context.temp_allocator)
-	testing.expect(t, !long_query)
+	testing.expect_value(t, long_query, Status.Invalid)
 	_, exact_after := threads_target(1, strings.repeat("a", MAX_TEXT, context.temp_allocator), "", false, context.temp_allocator)
-	testing.expect(t, exact_after)
+	testing.expect_value(t, exact_after, Status.Ok)
+	// Without memory there is no target, never a shortened one.
+	f := Flaky{backing = context.temp_allocator, fail_at = 1}
+	none, nst := threads_target(2, "tok en", "a&b", true, flaky_allocator(&f))
+	testing.expect_value(t, nst, Status.Storage)
+	testing.expect_value(t, none, "")
 }
 
 @(test)
@@ -289,6 +294,17 @@ threads_projection_checks_pages_tokens_and_repeats :: proc(t: ^testing.T) {
 	strings.builder_reset(&out)
 	too_long := strings.concatenate({`{"nextPageToken":"`, strings.repeat("k", MAX_TEXT + 1, context.temp_allocator), `"}`}, context.temp_allocator)
 	check_refused(t, "token above the cap", project_threads(as_bytes(too_long), 25, &out), .Bad_Response, &out)
+	// A token that is printed can be given back as --after.
+	testing.expect_value(t, project_threads(as_bytes(`{"nextPageToken":"a b%c"}`), 25, &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), `{"threads":[],"nextPageToken":"a b%c"}`)
+	req, pst := parse({"threads", "list", "--account", "acct1", "--after", "a b%c"})
+	testing.expect_value(t, pst, Status.Ok)
+	testing.expect_value(t, req.after, "a b%c")
+	strings.builder_reset(&out)
+	// One that could not be given back is a bad response.
+	for body in ([]string{`{"nextPageToken":"a\nb"}`, `{"nextPageToken":"a` + JSON_U + `0000b"}`, `{"nextPageToken":"a` + JSON_U + `007fb"}`}) {
+		check_refused(t, "token with a control byte", project_threads(as_bytes(body), 25, &out), .Bad_Response, &out)
+	}
 	cases := [?]struct {
 		label: string,
 		body:  string,

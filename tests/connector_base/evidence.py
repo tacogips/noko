@@ -9,10 +9,13 @@ output), a timeout, a crash, a scan finding or a broken harness fails the run bu
 proves nothing about a seeded defect.
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 from dataclasses import dataclass
+import io
 import subprocess
 import time
 import traceback
+import types
 
 WORKERS = 2
 
@@ -62,6 +65,74 @@ def require(ok, observation, detail=""):
 def equal(got, want, observation):
     if got != want:
         raise Mismatch(observation, f"got {got!r}, want {want!r}")
+
+
+def same(got, want, label):
+    """equal() for records, tokens and requests that carry secrets: a difference
+    names only the label, never a field or a value. Keep secret literals out of
+    the calling line, which a traceback shows."""
+    require(got == want, label)
+
+
+def hand(processes, process, payload=None):
+    """Lists a started child before its input is written, so that teardown owns
+    it whatever fails next, then writes the input and closes it."""
+    processes.append(process)
+    if payload is not None:
+        process.stdin.write(payload)
+    process.stdin.close()
+    process.stdin = None
+    return process
+
+
+def collect(processes, process, limit):
+    """The output of a child that ends within limit. It stays listed when it
+    does not, for teardown."""
+    out, err = process.communicate(timeout=limit)
+    processes.remove(process)
+    return out, err
+
+
+def teardown(processes, servers, limit):
+    """Kills and reaps every listed child and closes every server, each of them
+    also when another one fails, then raises the first error. A child stays
+    listed until its exit is known; one whose pipes cannot be drained is waited
+    for without them. Every drain and wait ends after limit."""
+    errors = []
+
+    def attempt(step):
+        try:
+            step()
+        except Exception as e:
+            errors.append(e)
+
+    def stop(process):
+        if process.poll() is None:
+            process.kill()
+
+    for process in list(processes):
+        if process.stdin:  # its input failed half way
+            try:
+                process.stdin.close()
+            except OSError:
+                pass  # the child closed its end
+            process.stdin = None
+        attempt(lambda: stop(process))
+        try:
+            process.communicate(timeout=limit)
+        except Exception as e:
+            errors.append(e)
+            for pipe in (process.stdout, process.stderr):
+                attempt(pipe.close)
+            attempt(lambda: stop(process))
+            if process.returncode is None:
+                attempt(lambda: process.wait(timeout=limit))
+        if process.returncode is not None:
+            processes.remove(process)
+    for server in servers:
+        attempt(server.close)
+    if errors:
+        raise errors[0]
 
 
 def ended(got, output, want=None):
@@ -163,6 +234,181 @@ def run_suite(cases, names, setup, say=print):
     """Selects before setup() makes anything, then runs. setup() returns make."""
     chosen = select(cases, names)
     return run(chosen, setup(), say)
+
+
+def private_failure(case, make, label, hidden, reporter=None):
+    """Runs one case that has to fail at label, without credit for a mutation
+    control, and prints it through the report: exit 1 and the label, and none of
+    the hidden strings in the trace or the printed report. reporter replaces the
+    report in the controls of this check."""
+    failed = run([case], make, lambda *_, **__: None)
+    failure = failed.get(case.__name__)
+    last = f"Mismatch: {label}"
+    if (not failure or (failure.phase, failure.observation) != ("case", None)
+            or not failure.trace.rstrip().endswith(last)):
+        raise RuntimeError(f"private failure: {case.__name__} did not fail at {label}")
+    printed, status = io.StringIO(), None
+    try:
+        with contextlib.redirect_stdout(printed):
+            (reporter or report)(failed, 1)
+    except SystemExit as e:
+        status = e.code
+    if status != 1:
+        raise RuntimeError(f"private failure: the report of {case.__name__} ended with {status}, want 1")
+    if last + "\n" not in printed.getvalue():
+        raise RuntimeError(f"private failure: the report of {case.__name__} lacks {label}")
+    for part in hidden:
+        if part in failure.trace or part in printed.getvalue():
+            raise RuntimeError(f"private failure: {case.__name__} shows a secret value")
+
+
+class NullDir:
+    """A directory for a stubbed case. Nothing is made or written."""
+
+    def __truediv__(self, name):
+        return self
+
+    def write_text(self, text):
+        pass
+
+    def write_bytes(self, data):
+        pass
+
+
+def lifecycle_stub(module, make, start):
+    """Child ownership of one gate's Case against stubbed children and servers.
+    module.subprocess is replaced while it runs. make(servers) returns a case
+    with those stub servers and no child; start(case) starts one child through
+    it. Whatever fails, every started child is reaped once, every server is
+    closed, the first error stays in the trace and no observation is credited.
+    No process, file or socket is used."""
+    class Child:
+        def __init__(self, fault):
+            self.fault, self.reaped, self.returncode = fault, 0, None
+            self.stdin = self
+            self.stdout = self.stderr = types.SimpleNamespace(close=lambda: None)
+
+        def write(self, data):
+            if self.fault == "pipe":
+                raise BrokenPipeError("input")
+
+        def close(self):
+            if self.fault == "pipe":
+                raise BrokenPipeError("input")
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            if self.fault == "kill":
+                raise OSError("kill")
+
+        def reap(self):
+            self.reaped += 1
+            self.returncode = 0
+
+        def communicate(self, timeout):
+            if self.fault == "drain":
+                raise OSError("drain")
+            self.reap()
+            return b"", b""
+
+        def wait(self, timeout):
+            self.reap()
+
+    class Server:
+        def __init__(self, fault):
+            self.fault, self.closes = fault, 0
+
+        def close(self):
+            self.closes += 1
+            if self.fault:
+                raise OSError("server")
+
+    # name, child faults, server faults, what the trace of a teardown failure keeps
+    rows = (("broken input", (None, "pipe", None), (None, None), "BrokenPipeError: input"),
+            ("a failed drain", ("drain", None, None), (None, None), "OSError: drain"),
+            ("a failed kill", ("kill", None, None), (None, None), "OSError: kill"),
+            ("a failed server close", (None, None), ("close", None), "OSError: server"))
+    for what, faults, server_faults, kept in rows:
+        children, plan = [], iter(faults)
+        servers = [Server(fault) for fault in server_faults]
+
+        def launch(*args, **values):
+            children.append(Child(next(plan)))
+            return children[-1]
+
+        def body(c):
+            for _ in faults:
+                start(c)
+            raise Defect("wire")
+
+        real = module.subprocess
+        module.subprocess = types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE,
+                                                  TimeoutExpired=subprocess.TimeoutExpired)
+        try:
+            failed = run([body], lambda name: make(servers), lambda *_, **__: None)
+        finally:
+            module.subprocess = real
+        reaped = [child.reaped for child in children]
+        closes = [server.closes for server in servers]
+        if reaped != [1] * len(children) or closes != [1] * len(servers) or not children:
+            raise RuntimeError(f"lifecycle stub: {what} reaped {reaped}, closed {closes}")
+        failure = failed["body"]
+        if what == "broken input":
+            # The case fails at its second start; its own teardown is clean.
+            if (failure.phase, failure.observation, len(children)) != ("abnormal", None, 2) or kept not in failure.trace:
+                raise RuntimeError(f"lifecycle stub: {what} gave {failure.phase} {len(children)}")
+        elif (failure.phase, failure.observation) != ("teardown", None) or any(
+                text not in failure.trace for text in ("Defect: wire", kept)):
+            raise RuntimeError(f"lifecycle stub: {what} gave {failure.phase}")
+
+
+def serialization_stub(module, make, start, servers):
+    """Secrets that cannot be encoded fail one gate's Case.start before a child
+    exists. module.subprocess is replaced while it runs. make(stubbed) returns a
+    case that holds those servers and no child; start(case, secrets) is its real
+    start. No launch is attempted, the registry stays empty, every server is
+    closed once, the encoding error stays in the trace and nothing is credited."""
+    class Server:
+        closes = 0
+
+        def close(self):
+            self.closes += 1
+
+    stubbed = [Server() for _ in range(servers)]
+    launches, cases = [], []
+
+    def launch(*args, **values):
+        launches.append(1)  # counted before it can raise
+        raise OSError("launch")
+
+    def context(name):
+        cases.append(make(stubbed))
+        return cases[-1]
+
+    def body(c):
+        start(c, {"access": object()})
+
+    real = module.subprocess
+    module.subprocess = types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE,
+                                              TimeoutExpired=subprocess.TimeoutExpired)
+    try:
+        failed = run([body], context, lambda *_, **__: None)
+    finally:
+        module.subprocess = real
+    closes = [server.closes for server in stubbed]
+    if launches or [c.processes for c in cases] != [[]] or closes != [1] * servers:
+        raise RuntimeError(f"serialization stub: {len(launches)} launches, closed {closes}")
+    failure = failed.get("body")
+    if (not failure or (failure.phase, failure.observation) != ("abnormal", None)
+            or "TypeError: Object of type object is not JSON serializable" not in failure.trace):
+        raise RuntimeError("serialization stub: the case did not fail at the encoding")
+    try:
+        expect("serialization stub", failed, {"body": "wire"})
+    except AssertionError:
+        return
+    raise RuntimeError("serialization stub: an encoding failure was credited")
 
 
 def report(failed, total):

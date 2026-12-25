@@ -246,6 +246,9 @@ def reap_stub():
         if text not in failed["body"].trace:
             raise RuntimeError("reap stub: the trace lost " + text)
     refused(failed)
+    # This gate's case closes no server of its own.
+    evidence.serialization_stub(check, lambda servers: Stub(), lambda c, secrets: c.start("acquire", secrets),
+                                servers=0)
 
 
 def build(directory, name):

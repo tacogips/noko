@@ -97,17 +97,16 @@ clone_checked :: proc(s: string, allocator: mem.Allocator) -> (string, bool) {
 
 // Copies every field or none. A partial copy is released once on failure.
 attachment_clone :: proc(a: Attachment, allocator: mem.Allocator) -> (cp: Attachment, ok: bool) {
-	cp.size = a.size
-	cp.status = a.status
-	defer if !ok {attachment_free(&cp, allocator)}
-	cp.message = clone_checked(a.message, allocator) or_return
-	cp.key = clone_checked(a.key, allocator) or_return
-	cp.part = clone_checked(a.part, allocator) or_return
-	cp.filename = clone_checked(a.filename, allocator) or_return
-	cp.mime = clone_checked(a.mime, allocator) or_return
-	cp.category = clone_checked(a.category, allocator) or_return
-	cp.summary = clone_checked(a.summary, allocator) or_return
-	return cp, true
+	built := Attachment{size = a.size, status = a.status}
+	defer if !ok {attachment_free(&built, allocator)}
+	built.message = clone_checked(a.message, allocator) or_return
+	built.key = clone_checked(a.key, allocator) or_return
+	built.part = clone_checked(a.part, allocator) or_return
+	built.filename = clone_checked(a.filename, allocator) or_return
+	built.mime = clone_checked(a.mime, allocator) or_return
+	built.category = clone_checked(a.category, allocator) or_return
+	built.summary = clone_checked(a.summary, allocator) or_return
+	return built, true
 }
 
 // Index of the attachment or its insertion point. Order is message, then key.

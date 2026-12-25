@@ -224,7 +224,31 @@ refused :: proc(t: ^testing.T, c: ^Collection, before, label: string, atts: []At
 	testing.expectf(t, snapshot(c) == before, "%s changed the collection", label)
 	_, leaked := find_row(c, "D")
 	testing.expectf(t, !leaked, "%s left its message behind", label)
+
+	// A clone that runs out of memory at any of its seven fields gives nothing
+	// back and holds nothing.
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	source := att_of("m1", "a1", "1")
+	for n in 1 ..= 7 {
+		f := Flaky{backing = mem.tracking_allocator(&track), fail_at = n}
+		cp, cloned := attachment_clone(source, flaky_allocator(&f))
+		testing.expectf(t, !cloned && cp == Attachment{}, "field %d", n)
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "field %d holds memory", n)
+		attachment_free(&cp, flaky_allocator(&f))
+	}
+	// A whole clone is independent of its source and released once.
+	f := Flaky{backing = mem.tracking_allocator(&track)}
+	cp, cloned := attachment_clone(source, flaky_allocator(&f))
+	testing.expect(t, cloned && cp == source)
+	testing.expect(t, raw_data(cp.summary) != raw_data(source.summary))
+	testing.expect_value(t, len(track.allocation_map), 7)
+	attachment_free(&cp, mem.tracking_allocator(&track))
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }
+
 
 @(test)
 refused_pages_keep_attachments_head_and_history :: proc(t: ^testing.T) {

@@ -283,11 +283,16 @@ targets_are_exact_and_encoded_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, target, "/gmail/v1/users/me/messages/fixture-1?format=metadata&fields=id%2CthreadId%2Csnippet")
 	_, bad := message_target("../other", context.temp_allocator)
 	testing.expect(t, !bad)
-	list, lok := list_target(25, "tok en", "a&b=c", true, context.temp_allocator)
-	testing.expect(t, lok)
+	list, lst := list_target(25, "tok en", "a&b=c", true, context.temp_allocator)
+	testing.expect_value(t, lst, Status.Ok)
 	testing.expect_value(t, list, "/gmail/v1/users/me/messages?maxResults=25&pageToken=tok%20en&q=a%26b%3Dc&fields=messages%28id%2CthreadId%29%2CnextPageToken")
 	_, big := list_target(101, "", "", false, context.temp_allocator)
-	testing.expect(t, !big)
+	testing.expect_value(t, big, Status.Invalid)
+	// Without memory there is no target, never a shortened one.
+	f := Flaky{backing = context.temp_allocator, fail_at = 1}
+	none, nst := list_target(25, "tok en", "a&b=c", true, flaky_allocator(&f))
+	testing.expect_value(t, nst, Status.Storage)
+	testing.expect_value(t, none, "")
 }
 
 @(test)
@@ -338,6 +343,25 @@ list_projection_checks_tokens_and_counts :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, Status.Ok)
 	testing.expect_value(t, len(refs), 0)
 	testing.expect_value(t, next, "")
+	// A token that is taken can be given back as --after, byte for byte.
+	longest := strings.repeat("a", MAX_TEXT, context.temp_allocator)
+	for token in ([]string{"a b%c", longest}) {
+		page := strings.concatenate({`{"nextPageToken":"`, token, `"}`}, context.temp_allocator)
+		_, got, gst := project_refs(transmute([]u8)page, 25, context.temp_allocator)
+		testing.expectf(t, gst == .Ok && got == token, "token of %d bytes: %v", len(token), gst)
+		req, pst := parse({"messages", "list", "--account", "acct1", "--after", got})
+		testing.expect_value(t, pst, Status.Ok)
+		testing.expect_value(t, req.after, token)
+		_, tst := list_target(req.first, req.after, req.q, req.has_q, context.temp_allocator)
+		testing.expect_value(t, tst, Status.Ok)
+	}
+	// One that could not be given back is a bad response.
+	over := strings.concatenate({`"`, longest, `a"`}, context.temp_allocator)
+	for value in ([]string{`"a\nb"`, `"a` + JSON_U + `0000b"`, `"a` + JSON_U + `007fb"`, over, `7`}) {
+		page := strings.concatenate({`{"nextPageToken":`, value, `}`}, context.temp_allocator)
+		_, got, bst := project_refs(transmute([]u8)page, 25, context.temp_allocator)
+		testing.expectf(t, bst == .Bad_Response && got == "", "token %d bytes: %v", len(value), bst)
+	}
 }
 
 @(private)

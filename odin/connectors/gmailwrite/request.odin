@@ -3,6 +3,7 @@
 // pure.
 package connector_gmailwrite
 
+import "core:mem"
 import "core:unicode/utf8"
 import gmail "../gmail"
 
@@ -223,4 +224,10 @@ parse :: proc(args: []string, default_account: string) -> (Request, gmail.Status
 	}
 	if seen & row.required != row.required {return {}, .Invalid}
 	return req, .Ok
+}
+
+// The target of drafts list, with the field mask of what it prints.
+@(private)
+drafts_target :: proc(req: Request, allocator: mem.Allocator) -> (target: string, st: gmail.Status) {
+	return gmail.list_page_target("drafts", req.first, req.after, req.q, req.has_q, "drafts(id,message(id,threadId)),nextPageToken,resultSizeEstimate", allocator)
 }

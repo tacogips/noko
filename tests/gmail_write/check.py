@@ -32,6 +32,7 @@ _spec.loader.exec_module(base)
 
 require, equal, reply, json_reply, bearer = base.require, base.equal, base.reply, base.json_reply, base.bearer
 credit, exited, status_line = base.credit, base.exited, base.status_line
+same, bearers, seen_bearers = base.same, base.bearers, base.seen_bearers
 encoded, PROCESS_LIMIT, BASE, GMAIL = base.encoded, base.PROCESS_LIMIT, base.BASE, base.GMAIL
 
 P = "https://www.googleapis.com/auth/"
@@ -206,7 +207,7 @@ def draft_create(c):
     equal(len(c.gmail.requests), 1, "one request")
     request = c.gmail.requests[0]
     equal((request["method"], request["path"]), ("POST", BASE + "drafts"), "target")
-    equal(bearer(request), "Bearer canary-access-0", "bearer")
+    same([bearer(request)], bearers(0), "bearer")
     data, rest = raw_of(request, True)
     equal(rest, {"threadId": "t1"}, "thread")
     message = parsed(data)
@@ -265,7 +266,7 @@ def update_receipts(c, mail):
                 equal(c.refusal(ran, "bad_response", 5), UNREAD_LINE, "line")
             new = c.gmail.requests[before:]
             equal([r["method"] for r in new], ["PUT"] * (len(opening) + 1), "no extra write")
-            equal(new[0]["path"], target, "target")
+            same(new[0]["path"], target, "target")
 
 
 def draft_reads(c):
@@ -469,7 +470,7 @@ def rejected_token(c):
     first, second = c.gmail.requests
     equal((first["method"], first["path"], first["body"]), (second["method"], second["path"], second["body"]),
           "the same write")
-    equal([bearer(r) for r in c.gmail.requests], ["Bearer canary-access-0", "Bearer canary-access-1"], "bearers")
+    same(seen_bearers(c), bearers(0, 1), "bearers")
     equal(len(c.google.requests), 1, "one refresh")
     c.script = lambda request: reply(401)
     err = c.fails("auth", 5, "send", "message", "--mail", mail, "--allow-send", "--account", "work")
@@ -533,7 +534,7 @@ def opened(c, location=SESSION):
 
 
 def check_opening(request, target, size, body):
-    equal((request["method"], request["path"]), ("POST", target), "opening")
+    same((request["method"], request["path"]), ("POST", target), "opening")
     equal(request["body"], body, "metadata")
     equal((header(request, "content-type"), header(request, "x-upload-content-type"),
            header(request, "x-upload-content-length")),
@@ -542,7 +543,7 @@ def check_opening(request, target, size, body):
 
 def check_piece(request, message, start, session=SESSION):
     size = len(message)
-    equal((request["method"], "https://gmail.googleapis.com" + request["path"]), ("PUT", session), "session")
+    same((request["method"], "https://gmail.googleapis.com" + request["path"]), ("PUT", session), "session")
     equal((header(request, "content-type"), header(request, "content-range")),
           ("message/rfc822", f"bytes {start}-{size - 1}/{size}"), "piece headers")
     require(request["body"] == message[start:], "the piece differs from the message")
@@ -802,7 +803,7 @@ def another_sign_in(c, expires_at=None):
 
 
 def only_the_first_login(c, count):
-    equal([bearer(r) for r in c.gmail.requests], ["Bearer canary-access-0"] * count, "bearers")
+    same(seen_bearers(c), bearers(*[0] * count), "bearers")
     equal(len(c.google.requests), 0, "no refresh of the other sign-in")
 
 

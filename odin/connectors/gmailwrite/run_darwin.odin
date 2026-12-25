@@ -521,31 +521,14 @@ encoded_mask :: proc(mask: string) -> string {
 	return strings.to_string(b)
 }
 
-@(private)
-drafts_target :: proc(req: Request) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, gmail.API_PREFIX)
-	strings.write_string(&b, "drafts?maxResults=")
-	strings.write_int(&b, req.first)
-	if req.after != "" {
-		strings.write_string(&b, "&pageToken=")
-		gmail.encode_query_value(&b, req.after)
-	}
-	if req.has_q {
-		strings.write_string(&b, "&q=")
-		gmail.encode_query_value(&b, req.q)
-	}
-	strings.write_string(&b, "&fields=")
-	gmail.encode_query_value(&b, "drafts(id,message(id,threadId)),nextPageToken,resultSizeEstimate")
-	return strings.to_string(b)
-}
-
 // drafts list and draft get.
 @(private)
 run_read :: proc(env: ^gmail.Env, req: Request, out: ^strings.Builder) -> Result {
 	target: string
 	if req.op == .Drafts_List {
-		target = drafts_target(req)
+		tst: gmail.Status
+		target, tst = drafts_target(req, context.temp_allocator)
+		if tst != .Ok {return {st = tst}}
 	} else {
 		target = strings.concatenate(
 			{gmail.API_PREFIX, "drafts/", req.id, "?format=metadata&fields=", encoded_mask("id,message(id,threadId,labelIds,snippet,payload(headers))")},

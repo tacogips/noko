@@ -4,13 +4,13 @@ exactly its named case fail; a clean run comes before and after.
 usage: mutants.py <dir>
 """
 from concurrent.futures import ThreadPoolExecutor
-import contextlib
 import hashlib
-import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
+import types
 from urllib.parse import urlencode
 
 import check
@@ -95,22 +95,22 @@ def secrecy_stub():
     def passes(case, **values):
         evidence.expect("equal values", evidence.run([case], lambda name: Stub(**values), lambda *_, **__: None), {})
 
-    def fails(case, label, **values):
-        failed = evidence.run([case], lambda name: Stub(**values), lambda *_, **__: None)
-        failure = failed.get(case.__name__)
-        if (not failure or (failure.phase, failure.observation) != ("case", None)
-                or not failure.trace.rstrip().endswith("Mismatch: " + label)):
-            raise RuntimeError(f"secrecy stub: {case.__name__} did not fail at {label}")
-        printed = io.StringIO()
-        try:
-            with contextlib.redirect_stdout(printed):
-                evidence.report(failed, 1)
-        except SystemExit as e:
-            if e.code != 1:
-                raise RuntimeError(f"secrecy stub: the report ended with {e.code}")
-        for part in hidden:
-            if part in failure.trace or part in printed.getvalue():
-                raise RuntimeError(f"secrecy stub: {case.__name__} shows a secret value")
+    def fails(case, label, reporter=None, **values):
+        evidence.private_failure(case, lambda name: Stub(**values), label, hidden, reporter)
+
+    def silent(failed, total):
+        raise SystemExit(1)
+
+    def mislabelled(failed, total):
+        print("Mismatch: another label")
+        raise SystemExit(1)
+
+    def passing(failed, total):
+        print(next(iter(failed.values())).trace)
+        raise SystemExit(0)
+
+    def returning(failed, total):
+        print(next(iter(failed.values())).trace)
 
     real, check.revoke_while_replaced = check.revoke_while_replaced, refused
     try:
@@ -121,10 +121,48 @@ def secrecy_stub():
             fails(case, "revoke: record", kept=record[:-1].encode() + b"\r")
         passes(token_site)
         fails(token_site, "token", token="canary-refresh-1")
+        for bad in (returning, silent, mislabelled, passing):
+            try:
+                fails(token_site, "token", bad, token="canary-refresh-1")
+            except RuntimeError:
+                continue
+            raise RuntimeError("secrecy stub: accepted the report that is " + bad.__name__)
         passes(refresh_site, digests=[digest] * 6)
         fails(refresh_site, "one token", digests=[digest] * 5 + [other])
     finally:
         check.revoke_while_replaced = real
+
+
+def lifecycle_stub():
+    """Case.start and close against stubbed children and servers."""
+    class Stub(check.Case):
+        def __init__(self, servers):
+            self.processes, self.servers = [], [("host", server) for server in servers]
+            self.run = types.SimpleNamespace(driver="driver", pki={})
+            self.google = types.SimpleNamespace(port=1)
+            self.dir = self.store = self.client = evidence.NullDir()
+            self.calls = 0
+
+    evidence.lifecycle_stub(check, Stub, lambda c: c.start("lease", {"access": "a"}))
+    evidence.serialization_stub(check, Stub, lambda c, secrets: c.start("lease", secrets), servers=2)
+
+
+def url_stub():
+    """The wait for the URL of the CLI child ends for a child that stops in the
+    middle of a line. A pipe stands for its standard error; no process."""
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as stream, os.fdopen(write, "wb", 0) as child:
+        child.write(b"Open this address\nhttps://accounts.google.com/x\nrest")
+        if check.url_line(stream, check.PROCESS_LIMIT) != "https://accounts.google.com/x":
+            raise RuntimeError("url stub: another line")
+        if os.read(stream.fileno(), 4) != b"rest":
+            raise RuntimeError("url stub: what follows the URL was taken")
+        child.write(b"https://accounts.google.com/half")
+        try:
+            check.url_line(stream, 0.2)
+        except evidence.Mismatch:
+            return
+        raise RuntimeError("url stub: half a line was taken for a URL")
 
 
 def build(directory, name):
@@ -138,6 +176,8 @@ def build(directory, name):
 def main():
     evidence.self_test()
     secrecy_stub()
+    lifecycle_stub()
+    url_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

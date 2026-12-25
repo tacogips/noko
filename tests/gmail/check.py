@@ -45,11 +45,18 @@ THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_re
 # Exact native test counts. The fixture configuration adds the OAuth test.
 # By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 4,
 # routes_test 9, attach_test 9, collect_test 6, ledger_darwin_test 8,
-# real_mail_test 8, echo_test 2, ledger_host_darwin_test 0 (helpers that the
-# ledger tests call).
+# real_mail_test 8, echo_test 1, echo_darwin_test 1, ledger_host_darwin_test 0
+# (helpers that the ledger tests call).
 UNIT_COUNT = {"shipping": 62, "fixture": 63}
 TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 4, "routes_test.odin": 9, "attach_test.odin": 9,
-              "collect_test.odin": 6, "ledger_darwin_test.odin": 8, "ledger_host_darwin_test.odin": 0, "real_mail_test.odin": 8, "echo_test.odin": 2}
+              "collect_test.odin": 6, "ledger_darwin_test.odin": 8, "ledger_host_darwin_test.odin": 0, "real_mail_test.odin": 8, "echo_test.odin": 1,
+              "echo_darwin_test.odin": 1}
+# Tests of pure code, which every target discovers, and tests of the Darwin
+# routes, which only that target does. By package below odin/connectors.
+PORTABLE_TESTS = {"gmail": ("an_echoed_token_is_found_as_written_or_escaped",),
+                  "gmailwrite": ("one_loss_then_done", "requests_end", "a_cancel_keeps_an_unknown_verdict")}
+DARWIN_TESTS = {"gmail": ("refused_attachment_bytes_are_wiped",),
+                "gmailwrite": ("the_session_address_is_wiped_when_released",)}
 FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/runhost", "odin/runstore", "odin/planhost",
           "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
 
@@ -96,6 +103,52 @@ def revision_self_test():
         raise RuntimeError("revision: accepted " + what)
 
 
+def discovered(sources, darwin):
+    """The names of the tests that a target compiles. sources is {file name:
+    text}; a build line or a file name suffix restricts a file."""
+    found = set()
+    for name, text in sources.items():
+        tags = re.findall(r"^#\+build (.+)$", text, re.M)
+        suffixed = re.search(r"_(darwin|linux|windows)(_test)?\.odin$", name)
+        only_darwin = tags == ["darwin"] or (not tags and suffixed is not None and suffixed[1] == "darwin")
+        anywhere = not tags and suffixed is None
+        if anywhere or (darwin and only_darwin):
+            found.update(re.findall(r"^@\(test\)\n(\w+) :: proc", text, re.M))
+    return found
+
+
+def require_discovery(package, sources):
+    """RuntimeError unless each listed test of the package is compiled by
+    exactly the targets that its list says."""
+    everywhere, on_darwin = discovered(sources, False), discovered(sources, True)
+    for name in PORTABLE_TESTS[package]:
+        if name not in everywhere or name not in on_darwin:
+            raise RuntimeError(f"{package}: {name} is not discovered on every target")
+    for name in DARWIN_TESTS[package]:
+        if name not in on_darwin or name in everywhere:
+            raise RuntimeError(f"{package}: {name} is not a Darwin test")
+
+
+def discovery_self_test():
+    """Stub sources: a build line or a suffix that hides a portable test, or
+    shows a Darwin one, is refused."""
+    def source(name, tag=""):
+        return f"#+test\n{tag}package gmail\n\n@(test)\n{name} :: proc(t: ^testing.T) {{}}\n"
+
+    pure, wipe = PORTABLE_TESTS["gmail"][0], DARWIN_TESTS["gmail"][0]
+    good = {"a_test.odin": source(pure), "a_darwin_test.odin": source(wipe, "#+build darwin\n")}
+    require_discovery("gmail", good)
+    for what, change in (("a tagged portable test", {"a_test.odin": source(pure, "#+build darwin\n")}),
+                         ("an untagged Darwin test", {"a_darwin_test.odin": None, "b_test.odin": source(wipe)}),
+                         ("a missing test", {"a_test.odin": None})):
+        broken = {name: text for name, text in {**good, **change}.items() if text is not None}
+        try:
+            require_discovery("gmail", broken)
+        except RuntimeError:
+            continue
+        raise RuntimeError("discovery: accepted " + what)
+
+
 def limits_self_test():
     """Stubs the launch of a replay: its arguments and limit, and one launch per call."""
     seen = []
@@ -104,6 +157,7 @@ def limits_self_test():
     if seen != want:
         raise RuntimeError(f"replay launch: {seen}")
     revision_self_test()
+    discovery_self_test()
 
 
 def main():
@@ -190,6 +244,9 @@ def main():
     require(declared == TEST_FILES, f"declared native tests {declared} differ from {TEST_FILES}")
     require(sum(declared.values()) == UNIT_COUNT["fixture"] == UNIT_COUNT["shipping"] + 1,
             "the fixture configuration must add exactly the OAuth test")
+    for package in PORTABLE_TESTS:
+        folder = ROOT / "odin/connectors" / package
+        require_discovery(package, {source.name: source.read_text() for source in folder.glob("*_test.odin")})
     # The one shipping route in noko stays a single exact branch.
     main_source = (ROOT / "odin/cmd/noko/main.odin").read_text()
     require(len(re.findall(r'args\[1\] == "gmail"', main_source)) == 1, "exactly one exact gmail route")

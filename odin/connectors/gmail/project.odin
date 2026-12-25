@@ -5,6 +5,7 @@ package gmail
 
 import "core:encoding/json"
 import "core:mem"
+import "core:strconv"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -40,11 +41,15 @@ Ref :: struct {
 @(private)
 hex_digit := [16]u8{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F'}
 
+@(private)
+unreserved_byte :: proc "contextless" (c: u8) -> bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
+}
+
 // Percent-encode once. Only unreserved bytes pass through.
 encode_query_value :: proc(b: ^strings.Builder, s: string) {
 	for c in transmute([]u8)s {
-		keep := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.' || c == '_' || c == '~'
-		if keep {
+		if unreserved_byte(c) {
 			strings.write_byte(b, c)
 		} else {
 			strings.write_byte(b, '%')
@@ -52,6 +57,15 @@ encode_query_value :: proc(b: ^strings.Builder, s: string) {
 			strings.write_byte(b, hex_digit[c & 15])
 		}
 	}
+}
+
+// The bytes that encode_query_value writes for s.
+@(private)
+encoded_size :: proc "contextless" (s: string) -> (n: int) {
+	for i in 0 ..< len(s) {
+		n += 1 if unreserved_byte(s[i]) else 3
+	}
+	return
 }
 
 // Exact target for one metadata read. The id has been validated.
@@ -66,14 +80,25 @@ message_target :: proc(id: string, allocator: mem.Allocator) -> (target: string,
 	return strings.to_string(b), true
 }
 
-// Exact target for one list page. first, after and q map to maxResults,
-// pageToken and q. Absent values are omitted.
-list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if first < 1 || first > MAX_FIRST || len(after) > MAX_TEXT || len(q) > MAX_TEXT {return "", false}
-	b := strings.builder_make(allocator)
+// The target of one list page: maxResults, pageToken, q and the field mask of
+// the route, each encoded once. Absent values are omitted. The exact size is
+// allocated before anything is written, so a target is whole or absent: a
+// shorter query could otherwise be sent for the collection of the longer one.
+list_page_target :: proc(resource: string, first: int, after, q: string, has_q: bool, mask: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if first < 1 || first > MAX_FIRST || len(after) > MAX_TEXT || len(q) > MAX_TEXT {return "", .Invalid}
+	digits: [8]u8
+	number := strconv.write_int(digits[:], i64(first), 10)
+	size := len(API_PREFIX) + len(resource) + len("?maxResults=") + len(number) + len("&fields=") + encoded_size(mask)
+	if len(after) > 0 {size += len("&pageToken=") + encoded_size(after)}
+	if has_q {size += len("&q=") + encoded_size(q)}
+	made, err := make([]u8, size, allocator)
+	if err != nil {return "", .Storage}
+	// The builder cannot grow, so a wrong size shows in its length.
+	b := strings.builder_from_bytes(made)
 	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages?maxResults=")
-	strings.write_int(&b, first)
+	strings.write_string(&b, resource)
+	strings.write_string(&b, "?maxResults=")
+	strings.write_string(&b, number)
 	if len(after) > 0 {
 		strings.write_string(&b, "&pageToken=")
 		encode_query_value(&b, after)
@@ -83,8 +108,18 @@ list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Al
 		encode_query_value(&b, q)
 	}
 	strings.write_string(&b, "&fields=")
-	encode_query_value(&b, "messages(id,threadId),nextPageToken")
-	return strings.to_string(b), true
+	encode_query_value(&b, mask)
+	if strings.builder_len(b) != size {
+		delete(made, allocator)
+		return "", .Storage
+	}
+	return string(made), .Ok
+}
+
+// Exact target for one list page of messages. first, after and q map to
+// maxResults, pageToken and q.
+list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, st: Status) {
+	return list_page_target("messages", first, after, q, has_q, "messages(id,threadId),nextPageToken", allocator)
 }
 
 @(private)
@@ -183,7 +218,7 @@ message_destroy :: proc(m: ^Message, allocator: mem.Allocator) {
 }
 
 // project_refs reads one list page. next is empty when the scan ends. A
-// present but empty token is invalid. Duplicate ids inside one page are kept
+// token that next_token refuses is invalid. Duplicate ids inside one page are kept
 // out by the caller through page_commit.
 project_refs :: proc(body: []u8, max_items: int, allocator: mem.Allocator) -> (refs: [dynamic]Ref, next: string, st: Status) {
 	tmp := context.temp_allocator
@@ -193,18 +228,16 @@ project_refs :: proc(body: []u8, max_items: int, allocator: mem.Allocator) -> (r
 	made, merr := make([dynamic]Ref, 0, 0, allocator)
 	if merr != nil {return nil, "", .Storage}
 	refs = made
-	if token, has := o["nextPageToken"]; has {
-		t, is_str := token.(json.String)
-		if !is_str || len(t) == 0 || len(t) > MAX_TEXT {
-			delete(refs)
-			return nil, "", .Bad_Response
-		}
-		nx, nok := clone_checked(string(t), allocator)
-		if !nok {
-			delete(refs)
-			return nil, "", .Storage
-		}
-		next = nx
+	token, token_ok := next_token(o)
+	if !token_ok {
+		delete(refs)
+		return nil, "", .Bad_Response
+	}
+	// The token borrows from the parsed value, which ends with this procedure.
+	cloned: bool
+	if next, cloned = clone_checked(token, allocator); !cloned {
+		delete(refs)
+		return nil, "", .Storage
 	}
 	fail :: proc(refs: ^[dynamic]Ref, next: string, allocator: mem.Allocator) {
 		for r in refs {
