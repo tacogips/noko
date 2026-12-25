@@ -1,0 +1,612 @@
+"""Gate for `noko gdocs` (docs/migration/noko-gdocs-read.md, section 9).
+
+usage: check.py run <driver> <noko> <dir>
+       check.py case <driver> <noko> <dir> <name>...
+
+Python plays Google and is the authority for what was sent. Expected values are
+written by hand from section 5 of the design and the Rust reference at 3c7ee38.
+Every secret starts with "canary-"; none may reach output or a file other than
+the credential record. The TLS servers listen on 127.0.0.1 only. The shipped
+noko never gets a credential record, because it would then contact Google.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import time
+import traceback
+from urllib.parse import parse_qsl
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/connector_base"))
+sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from pki import Pki  # noqa: E402
+from server import Server, reply  # noqa: E402
+
+OAUTH, DOCS, SHEETS, DRIVE = "oauth2.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com", "www.googleapis.com"
+APIS = (DOCS, SHEETS, DRIVE)
+PROCESS_LIMIT = 1800
+P = "https://www.googleapis.com/auth/"
+DOCS_SCOPE = P + "documents.readonly"
+ALL_SCOPES = [DOCS_SCOPE, P + "spreadsheets.readonly", P + "drive.readonly"]
+SECRETS = {"access": "canary-access-0", "refresh": "canary-refresh-0", "client_private": "canary-client-secret"}
+LOGIN = "Run: noko google auth login --account google-personal"
+
+# The range of the route table: a space, "!", ":", "/", "?", "=" and "&".
+RANGE, RANGE_ENCODED = "A 1!B2:C/3?x=1&y", "A%201%21B2%3AC%2F3%3Fx%3D1%26y"
+TOKEN, TOKEN_ENCODED = "t+/=", "t%2B%2F%3D"
+PAGING = ["--page-size", "5", "--page-token", TOKEN, "--page-all", "--max-pages", "2"]
+PAGED = f"pageSize=5&pageToken={TOKEN_ENCODED}"
+SHARED = "supportsAllDrives=true"
+BODY = b'{"dataFilters":[{"a1Range":"A1"}]}\n'
+SHEET = "/v4/spreadsheets/s1"
+V = "/drive/v3"
+
+# (words, options, host, method, target); INPUT stands for the input file.
+ROUTES = [
+    ("document get", ["--document-id", "d1", "--include-tabs-content", "true", "--suggestions-view-mode",
+                      "SUGGESTIONS_INLINE"], DOCS, "GET",
+     "/v1/documents/d1?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE"),
+    ("spreadsheet get", ["--spreadsheet-id", "s1"], SHEETS, "GET", SHEET),
+    ("spreadsheet get-by-data-filter", ["--spreadsheet-id", "s1", "--input-file", "INPUT"], SHEETS, "POST",
+     SHEET + ":getByDataFilter"),
+    ("values get", ["--spreadsheet-id", "s1", "--range", RANGE], SHEETS, "GET", f"{SHEET}/values/{RANGE_ENCODED}"),
+    ("values batch-get", ["--spreadsheet-id", "s1", "--range", RANGE], SHEETS, "GET",
+     f"{SHEET}/values:batchGet?ranges={RANGE_ENCODED}"),
+    ("values batch-get-by-data-filter", ["--spreadsheet-id", "s1", "--input-file", "INPUT"], SHEETS, "POST",
+     SHEET + "/values:batchGetByDataFilter"),
+    ("developer-metadata get", ["--spreadsheet-id", "s1", "--metadata-id", "m1"], SHEETS, "GET",
+     SHEET + "/developerMetadata/m1"),
+    ("developer-metadata search", ["--spreadsheet-id", "s1", "--input-file", "INPUT"], SHEETS, "POST",
+     SHEET + "/developerMetadata:search"),
+    ("about get", [], DRIVE, "GET", V + "/about?fields=%2A"),
+    ("changes start-token", ["--drive-id", "v1"], DRIVE, "GET", f"{V}/changes/startPageToken?driveId=v1&{SHARED}"),
+    ("changes list", ["--drive-id", "v1", *PAGING], DRIVE, "GET",
+     f"{V}/changes?driveId=v1&{PAGED}&{SHARED}&includeItemsFromAllDrives=true"),
+    ("shared-drives list", ["--query", "a b&c", *PAGING], DRIVE, "GET", f"{V}/drives?q=a%20b%26c&{PAGED}"),
+    ("shared-drives get", ["--drive-id", "v1"], DRIVE, "GET", V + "/drives/v1"),
+    ("files list", ["--drive-id", "v1", "--query", "a b&c", *PAGING], DRIVE, "GET",
+     f"{V}/files?driveId=v1&q=a%20b%26c&{PAGED}&corpora=drive&{SHARED}&includeItemsFromAllDrives=true"),
+    ("files get", ["--file-id", "f1"], DRIVE, "GET", f"{V}/files/f1?{SHARED}"),
+    ("files download", ["--file-id", "f1"], DRIVE, "GET", f"{V}/files/f1?{SHARED}&alt=media"),
+    ("files export", ["--file-id", "f1", "--mime-type", "application/pdf"], DRIVE, "GET",
+     V + "/files/f1/export?mimeType=application%2Fpdf"),
+    ("permissions list", ["--file-id", "f1", *PAGING], DRIVE, "GET", f"{V}/files/f1/permissions?{PAGED}&{SHARED}"),
+    ("permissions get", ["--file-id", "f1", "--permission-id", "p1"], DRIVE, "GET",
+     f"{V}/files/f1/permissions/p1?{SHARED}"),
+    ("comments list", ["--file-id", "f1", *PAGING], DRIVE, "GET", f"{V}/files/f1/comments?{PAGED}&fields=%2A"),
+    ("comments get", ["--file-id", "f1", "--comment-id", "c1"], DRIVE, "GET", V + "/files/f1/comments/c1?fields=%2A"),
+    ("replies list", ["--file-id", "f1", "--comment-id", "c1", *PAGING], DRIVE, "GET",
+     f"{V}/files/f1/comments/c1/replies?{PAGED}&fields=%2A"),
+    ("replies get", ["--file-id", "f1", "--comment-id", "c1", "--reply-id", "r1"], DRIVE, "GET",
+     V + "/files/f1/comments/c1/replies/r1?fields=%2A"),
+    ("revisions list", ["--file-id", "f1", *PAGING], DRIVE, "GET", f"{V}/files/f1/revisions?{PAGED}"),
+    ("revisions get", ["--file-id", "f1", "--revision-id", "n1"], DRIVE, "GET", V + "/files/f1/revisions/n1"),
+    ("revisions download", ["--file-id", "f1", "--revision-id", "n1"], DRIVE, "GET",
+     V + "/files/f1/revisions/n1?alt=media"),
+]
+MEDIA = {"files download", "files export", "revisions download"}
+
+
+def require(ok, what):
+    if not ok:
+        raise AssertionError(what)
+
+
+def equal(got, want, what):
+    require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+def error_of(err):
+    line = [x for x in err.decode().splitlines() if x.startswith('{"error"')]
+    require(len(line) == 1, f"one error line: {err!r}")
+    return json.loads(line[0])["error"]
+
+
+class Run:
+    def __init__(self, driver, noko, directory):
+        self.driver, self.noko = Path(driver).resolve(), Path(noko).resolve()
+        self.dir = Path(directory).resolve()
+        self.dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+        self.pki = {}
+        for name in (OAUTH, *APIS):
+            home = self.dir / ("pki-" + name)
+            home.mkdir(mode=0o700)
+            self.pki[name] = Pki.generate(home, domain=name)
+
+
+class Case:
+    def __init__(self, run, name):
+        self.run = run
+        self.dir = run.dir / name
+        self.dir.mkdir(mode=0o700)
+        self.store = self.dir / "store"
+        self.calls = 0
+        self.output = b""
+        self.processes = []
+        # What the fake Google answers; a case replaces these.
+        self.api = lambda request: reply(body=b'{"ok":1}')
+        self.tokens = 0
+        self.servers = {}
+        self.servers[OAUTH] = self.serve(OAUTH, self.answer_token)
+        for host in APIS:
+            self.servers[host] = self.serve(host, lambda request: self.api(request))
+
+    def serve(self, host, script):
+        return Server(*self.run.pki[host].leaves["good"], script=script)
+
+    def answer_token(self, request):
+        self.tokens += 1
+        return reply(body=json.dumps({"access_token": f"canary-access-{self.tokens}", "expires_in": 3600}).encode())
+
+    def close(self):
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(PROCESS_LIMIT)
+        for server in self.servers.values():
+            server.close()
+
+    def requests(self):
+        return [r for host in APIS for r in self.servers[host].requests]
+
+    def connections(self):
+        return sum(s.connections for s in self.servers.values())
+
+    def environment(self, home=None):
+        return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
+
+    def start(self, operation, secrets=None, **values):
+        self.calls += 1
+        base = {"root": str(self.store), "roots": [str(p.ca_pem) for p in self.run.pki.values()],
+                "grants": [{"host": host, "port": s.port} for host, s in self.servers.items()],
+                "account": "google-personal"}
+        base.update(values)
+        path = self.dir / f"config-{self.calls}.json"
+        path.write_text(json.dumps(base))
+        process = subprocess.Popen([str(self.run.driver), operation, str(path)], cwd=self.dir, env=self.environment(),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if secrets:
+            process.stdin.write(json.dumps(secrets).encode())
+        process.stdin.close()
+        process.stdin = None
+        self.processes.append(process)
+        return process
+
+    def finish(self, process, code=0):
+        out, err = process.communicate(timeout=PROCESS_LIMIT)
+        self.output += out + err
+        require(process.returncode == code,
+                f"exit {process.returncode}, want {code}: {(out + err).decode(errors='replace')[-800:]}")
+        return out, err
+
+    def put(self, scopes=ALL_SCOPES, state="active", expires_at=None):
+        self.finish(self.start("put", SECRETS, scopes=" ".join(sorted(scopes)), state=state,
+                               expires_at=expires_at or int(time.time()) + 3600))
+
+    def gdocs(self, *args, code=0, **values):
+        return self.finish(self.start("run", args=list(args), **values), code)
+
+    def fails(self, args, code, name, text=None):
+        """The command fails with this exit and error code and prints nothing."""
+        out, err = self.gdocs(*args, code=code)
+        equal(out, b"", f"{args}: output of a failure")
+        error = error_of(err)
+        equal(error["code"], name, f"{args}: {error}")
+        if text is not None:
+            require(text in error["message"], f"{args}: {error}")
+        return error
+
+    def answer(self, *actions):
+        """The API answers with these replies in order; the last one repeats."""
+        queue = list(actions)
+        self.api = lambda request: queue.pop(0) if len(queue) > 1 else queue[0]
+
+    def scan(self):
+        everything = self.output
+        for path in self.dir.rglob("*"):
+            if path.is_file() and path.suffix != ".cred":
+                everything += path.read_bytes()
+        require(b"canary-" not in everything, "a secret or a server detail reached output or a file")
+
+    def parts(self):
+        return [p.name for p in self.dir.rglob("*.part")]
+
+
+def bearers(server):
+    return server.header_values("authorization")
+
+
+def routes(c):
+    c.put()
+    source = c.dir / "input.json"
+    source.write_bytes(BODY)
+    equal(len(ROUTES), 26, "routes")
+    for words, options, host, method, target in ROUTES:
+        before = {h: len(c.servers[h].requests) for h in APIS}
+        args = words.split() + [str(source) if x == "INPUT" else x for x in options]
+        out, _ = c.gdocs(*args)
+        if "--page-all" in options:
+            equal(out, b'{"nextPageToken":null,"pages":[{"ok":1}]}\n', words)
+        elif words in MEDIA:
+            equal(out, b'{"ok":1}', words)
+        else:
+            equal(out, b'{"ok":1}\n', words)
+        equal({h: len(c.servers[h].requests) - before[h] for h in APIS}, {h: int(h == host) for h in APIS},
+              words + ": the one host")
+        request = c.servers[host].requests[-1]
+        equal((request["method"], request["path"]), (method, target), words)
+        headers = [(k.lower(), v) for k, v in request["headers"]]
+        equal([v for k, v in headers if k == "authorization"], ["Bearer canary-access-0"], words + ": bearer")
+        equal([v for k, v in headers if k == "accept"], ["*/*" if words in MEDIA else "application/json"],
+              words + ": accept")
+        equal(request["body"], BODY if method == "POST" else b"", words + ": body")
+    equal(c.servers[OAUTH].connections, 0, "no refresh")
+
+
+def document(c):
+    c.put()
+    get = ["document", "get", "--document-id", "d1"]
+    fixture = '{\n  "title": "D\u00e9",\n  "nextPageToken": "n",\n  "x": [1]\n}'.encode()
+    c.answer(reply(body=fixture + b"\n\n"))
+    out, err = c.gdocs(*get)
+    equal((out, err), (fixture + b"\n", b""), "the document as sent")
+    for label, body in (("html", b"<!doctype html><title>x</title>"), ("array", b"[1]"), ("half", fixture[:20]),
+                        ("trailing", b'{"a":1}{'), ("nul", b'{"a":1}\x00x')):
+        c.answer(reply(body=body))
+        c.fails(get, 5, "PROVIDER_RESPONSE_INVALID")
+
+
+def pages(c):
+    c.put()
+    one = b'{"nextPageToken":"a+/=&b","n":1}'
+    two = b'{"nextPageToken":"c2","n":2}'
+    three = b'{"n":3}'
+    listing = ["files", "list", "--page-all"]
+
+    def sent(start):
+        return [r["path"] for r in c.servers[DRIVE].requests[start:]]
+
+    c.answer(reply(body=one), reply(body=two + b"\n"), reply(body=three))
+    out, _ = c.gdocs(*listing)
+    equal(out, b'{"nextPageToken":null,"pages":[' + one + b"," + two + b"," + three + b"]}\n", "three pages")
+    equal(sent(0), [V + "/files", V + "/files?pageToken=a%2B%2F%3D%26b", V + "/files?pageToken=c2"], "cursors")
+
+    c.answer(reply(body=one), reply(body=two), reply(body=three))
+    out, _ = c.gdocs(*listing, "--max-pages", "2")
+    equal(out, b'{"nextPageToken":"c2","pages":[' + one + b"," + two + b"]}\n", "the page limit keeps the cursor")
+    equal(len(sent(3)), 2, "two requests")
+
+    c.answer(reply(body=three))
+    c.gdocs(*listing, "--page-token", "first")
+    equal(sent(5), [V + "/files?pageToken=first"], "the first cursor")
+
+    c.answer(reply(body=b'{"nextPageToken":"same"}'))
+    c.fails(listing, 5, "PROVIDER_RESPONSE_INVALID")
+    equal(len(sent(6)), 2, "a repeated cursor ends after two requests")
+
+    c.answer(reply(body=b'{"nextPageToken":7}'))
+    c.fails(listing, 5, "PROVIDER_RESPONSE_INVALID")
+    c.answer(reply(body=one), reply(500))
+    c.fails(listing, 5, "PROVIDER_ERROR", "500")
+
+
+def body(c):
+    c.put()
+    c.fails(["files", "list", "--query", "q" * 8192], 2, "INPUT_TOO_LARGE")
+    equal(c.connections(), 0, "a URL that is too long is not sent")
+    source = c.dir / "input.json"
+    filtered = ["values", "batch-get-by-data-filter", "--spreadsheet-id", "s1", "--input-file"]
+    for words in (["spreadsheet", "get-by-data-filter"], ["values", "batch-get-by-data-filter"],
+                  ["developer-metadata", "search"]):
+        text = b'{ "dataFilters" : [ { "a1Range" : "' + words[-1].encode() + b'" } ] }\n'
+        source.write_bytes(text)
+        c.gdocs(*words, "--spreadsheet-id", "s1", "--input-file", str(source))
+        request = c.servers[SHEETS].requests[-1]
+        equal((request["method"], request["body"]), ("POST", text), "the bytes of the file")
+        equal([v for k, v in request["headers"] if k.lower() == "content-type"], ["application/json"], "type")
+
+    def nested(arrays):
+        return b'{"a":' + b"[" * arrays + b"]" * arrays + b"}"
+
+    def counted(items):
+        # The object, the array and each item are values; the key is not.
+        return b'{"a":[' + b",".join([b"0"] * items) + b"]}"
+
+    for text in (nested(127), counted(16_382)):
+        source.write_bytes(text)
+        c.gdocs(*filtered, str(source))
+        equal(c.servers[SHEETS].requests[-1]["body"], text, "at the limit")
+
+    connections = c.connections()
+    for label, text, name in (("depth", nested(128), "INVALID_ARGUMENT"), ("nodes", counted(16_383), "INVALID_ARGUMENT"),
+                              ("array", b"[1]", "INVALID_ARGUMENT"), ("empty", b"", "INVALID_ARGUMENT"),
+                              ("not json", b"a=1", "INVALID_ARGUMENT"),
+                              ("size", b'{"a":"' + b"x" * (8 * 1024 * 1024 - 7) + b'"}', "INPUT_TOO_LARGE")):
+        source.write_bytes(text)
+        c.fails([*filtered, str(source)], 2, name)
+    source.write_bytes(BODY)
+    link = c.dir / "link.json"
+    link.symlink_to(source)
+    pipe = c.dir / "pipe.json"
+    os.mkfifo(pipe, 0o600)
+    for path in (link, c.dir / "absent.json", c.dir):
+        c.fails([*filtered, str(path)], 2, "INVALID_ARGUMENT")
+    # Opening a pipe for reading must not wait for a writer.
+    c.fails([*filtered, str(pipe)], 2, "INVALID_ARGUMENT")
+    pipe.unlink()
+    equal(c.connections(), connections, "nothing was sent for a refused file")
+
+
+DOWNLOAD = ["files", "download", "--file-id", "f1"]
+
+
+def save(c):
+    c.put()
+    data = os.urandom(3 * 1024 * 1024)
+    c.answer(reply(body=data))
+    target = c.dir / "photo.bin"
+    out, _ = c.gdocs(*DOWNLOAD, "--output", str(target))
+    equal(out, b'{"bytes":3145728}\n', "answer")
+    equal(hashlib.sha256(target.read_bytes()).hexdigest(), hashlib.sha256(data).hexdigest(), "the bytes")
+    equal(target.stat().st_mode & 0o7777, 0o600, "mode")
+
+    connections = c.connections()
+    target.write_bytes(b"old")
+    c.fails([*DOWNLOAD, "--output", str(target)], 2, "OUTPUT_EXISTS", "--overwrite")
+    equal(target.read_bytes(), b"old", "the file stayed")
+    link = c.dir / "link"
+    link.symlink_to(c.dir / "elsewhere")
+    folder = c.dir / "folder"
+    folder.mkdir()
+    for path in (link, folder):
+        c.fails([*DOWNLOAD, "--output", str(path)], 2, "INVALID_ARGUMENT")
+        c.fails([*DOWNLOAD, "--output", str(path), "--overwrite"], 2, "INVALID_ARGUMENT")
+    require(link.is_symlink() and not (c.dir / "elsewhere").exists(), "the link was followed")
+    equal(c.connections(), connections, "nothing was sent")
+    equal(c.parts(), [], "part files")
+
+
+def replace(c):
+    c.put()
+    target = c.dir / "file.bin"
+    target.write_bytes(b"old")
+    target.chmod(0o644)
+    args = [*DOWNLOAD, "--output", str(target), "--overwrite"]
+    c.answer(reply(body=b"new\x00\xff"))
+    out, _ = c.gdocs(*args)
+    equal((out, target.read_bytes()), (b'{"bytes":5}\n', b"new\x00\xff"), "replaced")
+    equal(target.stat().st_mode & 0o7777, 0o600, "mode")
+
+    target.write_bytes(b"old")
+    for answer, extra, code, name in (
+            (reply(body=b"x" * 100, cut_after=40), [], 5, "TRANSPORT_FAILURE"),
+            (reply(404), [], 5, "NOT_FOUND"),
+            (reply(body=b"x" * 11), ["--max-bytes", "10"], 5, "RESPONSE_LIMIT_EXCEEDED"),
+            (reply(206, b"part"), [], 5, "PROVIDER_ERROR")):
+        c.answer(answer)
+        c.fails([*args, *extra], code, name)
+        equal(target.read_bytes(), b"old", name + ": the old bytes")
+        equal(c.parts(), [], name + ": part files")
+
+
+def show(c):
+    c.put()
+    text = "h\u00e9llo\n\n".encode()
+    c.answer(reply(body=text))
+    out, _ = c.gdocs(*DOWNLOAD)
+    equal(out, text, "exact text")
+    c.answer(reply(body=b"\xff\xfe" + os.urandom(64)))
+    c.fails(DOWNLOAD, 2, "OUTPUT_REQUIRED", "--output")
+
+
+def sizes(c):
+    c.put()
+    ten, eleven = b"0123456789", b"0123456789a"
+    limit = [*DOWNLOAD, "--max-bytes", "10"]
+    c.answer(reply(body=ten))
+    equal(c.gdocs(*limit)[0], ten, "ten bytes")
+    out, _ = c.gdocs(*limit, "--output", str(c.dir / "ten"))
+    equal((out, (c.dir / "ten").read_bytes()), (b'{"bytes":10}\n', ten), "ten bytes saved")
+    c.answer(reply(body=eleven))
+    c.fails(limit, 5, "RESPONSE_LIMIT_EXCEEDED", "--max-bytes")
+    c.fails([*limit, "--output", str(c.dir / "eleven")], 5, "RESPONSE_LIMIT_EXCEEDED", "--max-bytes")
+    require(not (c.dir / "eleven").exists(), "a partial file")
+    equal(c.parts(), [], "part files")
+
+
+def renewed(c):
+    c.put()
+    ok = reply(body=b'{"ok":1}')
+    about = ["about", "get"]
+    drive = c.servers[DRIVE]
+    c.answer(reply(401), ok)
+    equal(c.gdocs(*about)[0], b'{"ok":1}\n', "after one 401")
+    equal(bearers(drive), [["Bearer canary-access-0"], ["Bearer canary-access-1"]], "the renewed token")
+    token = c.servers[OAUTH].requests
+    equal([(r["method"], r["path"]) for r in token], [("POST", "/token")], "one refresh")
+    equal(dict(parse_qsl(token[0]["body"].decode()))["refresh_token"], "canary-refresh-0", "grant")
+
+    c.answer(reply(body=b'{"nextPageToken":"n"}'), reply(401), reply(body=b"{}"))
+    out, _ = c.gdocs("files", "list", "--page-all")
+    equal(out, b'{"nextPageToken":null,"pages":[{"nextPageToken":"n"},{}]}\n', "a 401 on page 2")
+    equal(bearers(drive)[2:], [["Bearer canary-access-1"], ["Bearer canary-access-1"], ["Bearer canary-access-2"]],
+          "bearers of the list")
+
+    c.answer(reply(401), reply(body=b"data"))
+    target = c.dir / "out"
+    c.gdocs(*DOWNLOAD, "--output", str(target))
+    equal(target.read_bytes(), b"data", "a 401 before a download")
+
+    c.answer(reply(401))
+    sent, refreshed = len(drive.requests), len(token)
+    c.fails(about, 4, "AUTH_REQUIRED", LOGIN)
+    equal((len(drive.requests) - sent, len(token) - refreshed), (2, 1), "two requests and one refresh")
+
+
+def due(c):
+    c.put(expires_at=int(time.time()) - 10)
+    c.gdocs("about", "get")
+    equal(len(c.servers[OAUTH].requests), 1, "one refresh")
+    equal(bearers(c.servers[DRIVE]), [["Bearer canary-access-1"]], "renewed before the first request")
+
+
+def statuses(c):
+    c.put()
+
+    def google_error(status, reason):
+        return reply(status, json.dumps({"error": {"code": status, "message": "canary-detail",
+                                                   "errors": [{"reason": reason}]}}).encode())
+
+    def detail(status):
+        return reply(status, b'{"error":{"message":"canary-detail"}}')
+
+    rows = [(detail(400), 5, "PROVIDER_ERROR", "400"),
+            (google_error(403, "insufficientPermissions"), 4, "SCOPE_MISMATCH", LOGIN + " --service drive:reader"),
+            (google_error(403, "ACCESS_TOKEN_SCOPE_INSUFFICIENT"), 4, "SCOPE_MISMATCH", "drive:reader"),
+            (google_error(403, "accessNotConfigured"), 4, "API_DISABLED", "Google Drive"),
+            (google_error(403, "SERVICE_DISABLED"), 4, "API_DISABLED", "Google Drive"),
+            (google_error(403, "fileNotDownloadable"), 2, "UNSUPPORTED_DOCUMENT", "files export --mime-type"),
+            (google_error(403, "exportSizeLimitExceeded"), 5, "RESPONSE_LIMIT_EXCEEDED", None),
+            (google_error(403, "rateLimitExceeded"), 5, "RATE_LIMITED", None),
+            (google_error(403, "userRateLimitExceeded"), 5, "RATE_LIMITED", None),
+            (google_error(403, "dailyLimitExceeded"), 5, "RATE_LIMITED", None),
+            (google_error(403, "RATE_LIMIT_EXCEEDED"), 5, "RATE_LIMITED", None),
+            (google_error(403, "forbidden"), 4, "ACCESS_DENIED", None),
+            (reply(403, b"canary-detail"), 4, "ACCESS_DENIED", None),
+            (reply(403, b"x" * (64 * 1024 + 1)), 4, "ACCESS_DENIED", None),
+            (detail(404), 5, "NOT_FOUND", None),
+            (detail(409), 3, "STALE_REMOTE_STATE", None),
+            (detail(412), 3, "STALE_REMOTE_STATE", None),
+            (detail(429), 5, "RATE_LIMITED", None),
+            (detail(500), 5, "PROVIDER_ERROR", "500"),
+            (reply(204), 5, "PROVIDER_ERROR", "204"),
+            (reply(307, headers=[("Location", f"https://{DRIVE}/drive/v3/other")]), 5, "PROVIDER_ERROR", "307")]
+    for answer, code, name, text in rows:
+        c.answer(answer)
+        sent = len(c.requests())
+        c.fails(["files", "get", "--file-id", "f1"], code, name, text)
+        equal(len(c.requests()) - sent, 1, name + ": one request")
+    c.answer(reply(200, b'{"a":"' + b"x" * (8 * 1024 * 1024) + b'"}'))
+    c.fails(["about", "get"], 5, "RESPONSE_LIMIT_EXCEEDED")
+
+
+def echo(c):
+    c.put()
+    escaped = b'{"a":"canary\\u002daccess\\u002d0"}'
+    for body in (b'{"a":"canary-access-0"}', escaped, b'{"canary\\u002daccess-0":1}'):
+        c.answer(reply(body=body))
+        c.fails(["about", "get"], 2, "REDACTION_FAILURE")
+    c.answer(reply(body=b'{"nextPageToken":"n"}'), reply(body=escaped))
+    c.fails(["files", "list", "--page-all"], 2, "REDACTION_FAILURE")
+    for body in (b"text canary-access-0 text", escaped):
+        c.answer(reply(body=body))
+        c.fails(DOWNLOAD, 2, "REDACTION_FAILURE")
+
+
+def sign_in(c):
+    files = ["files", "list"]
+    c.fails(files, 4, "AUTH_REQUIRED", LOGIN + " --service drive:reader")
+    c.put([DOCS_SCOPE])
+    error = c.fails(files, 4, "AUTH_REQUIRED", LOGIN + " --service drive:reader")
+    equal(error["message"], f'The Google account "google-personal" has not allowed drive:reader. {LOGIN} '
+          "--service drive:reader", "missing scope")
+    c.put(state="revoked")
+    c.fails(files, 4, "AUTH_REQUIRED", "was revoked")
+    equal(c.connections(), 0, "nothing was sent")
+
+
+def cancel(c):
+    c.put()
+    target = c.dir / "download"
+    for name, args, answer in (
+            ("json", ["about", "get"], reply(silent=True)),
+            ("download", [*DOWNLOAD, "--output", str(target)], reply(body=b"x" * 100, trickle=0.5))):
+        arrived = c.dir / f"arrived-{name}"
+        seen = []
+
+        def script(request, answer=answer, arrived=arrived, seen=seen):
+            seen.append(time.monotonic())
+            arrived.touch()
+            return answer
+        c.api = script
+        out, err = c.gdocs(*args, code=130, cancel_file=str(arrived))
+        require(time.monotonic() - seen[0] <= 2, "cancel duration")
+        equal((out, error_of(err)["code"]), (b"", "CANCELLED"), name)
+    require(not target.exists(), "a cancelled download left the target")
+    equal(c.parts(), [], "part files")
+
+
+def shipped(c):
+    home = c.dir / "home"
+    home.mkdir(mode=0o700)
+    source = c.dir / "input.json"
+    source.write_bytes(BODY)
+
+    def noko(*args, code=0):
+        result = subprocess.run([str(c.run.noko), "gdocs", *args], cwd=c.dir, env=c.environment(home),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+        c.output += result.stdout + result.stderr
+        equal(result.returncode, code, f"noko gdocs {args}: {result.stderr.decode(errors='replace')[-800:]}")
+        return result.stdout, result.stderr
+
+    for args in ([], ["--help"], ["-h"], ["help"]):
+        require(b"noko gdocs document get --document-id ID" in noko(*args)[0], "help")
+    out, err = noko("files", "delete", "--file-id", "f1", code=2)
+    equal((out, error_of(err)["code"]), (b"", "FORBIDDEN_COMMAND"), "a write command")
+    equal(error_of(noko("files", "get", code=2)[1])["code"], "INVALID_ARGUMENT", "usage")
+    for words, options, _, _, _ in ROUTES:
+        args = words.split() + [str(source) if x == "INPUT" else x for x in options]
+        out, err = noko(*args, "--dry-run")
+        equal((out, err), (f'{{"command":"{words}","dryRun":true}}\n'.encode(), b""), words)
+    out, err = noko("about", "get", code=4)
+    error = error_of(err)
+    equal((out, error["code"]), (b"", "AUTH_REQUIRED"), "no sign-in")
+    require(LOGIN + " --service drive:reader" in error["message"], f"the command: {error}")
+    equal(list(home.iterdir()), [], "HOME stayed empty")
+
+
+CASES = [routes, document, pages, body, save, replace, show, sizes, renewed, due, statuses, echo, sign_in, cancel,
+         shipped]
+
+
+def run_cases(driver, noko, directory, names=None):
+    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    run = Run(driver, noko, directory)
+    chosen = [f for f in CASES if names is None or f.__name__ in names]
+
+    def one(case):
+        start = time.monotonic()
+        context = None
+        try:
+            context = Case(run, case.__name__)
+            case(context)
+            context.scan()
+            error = None
+        except Exception:
+            error = traceback.format_exc()
+        finally:
+            if context:
+                context.close()
+        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
+        return case.__name__, error
+
+    with ThreadPoolExecutor(2) as pool:
+        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+
+
+def main():
+    _, driver, noko, directory, *names = sys.argv[1:]
+    failed = run_cases(driver, noko, directory, names or None)
+    for name, error in failed.items():
+        print(f"--- {name}\n{error}")
+    total = len(names) if names else len(CASES)
+    print(f"{total - len(failed)} of {total} cases passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

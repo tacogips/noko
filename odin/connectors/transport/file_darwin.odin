@@ -1,6 +1,6 @@
 #+build darwin
 // A download goes to a private part file beside the target and is renamed into
-// place only when complete. An existing target is never replaced.
+// place only when complete. An existing target is replaced only on request.
 package connector_transport
 
 import "core:crypto"
@@ -25,11 +25,12 @@ Part :: struct {
 	leaf:     [PART_NAME_MAX + 1]u8,
 	name:     [PART_NAME_MAX + 1]u8,
 	present:  bool,
+	replace:  bool, // an existing regular file may be renamed over
 }
 
 @(private)
-part_create :: proc(p: ^Part, path: string) -> bool {
-	p^ = {dir = -1, fd = -1}
+part_create :: proc(p: ^Part, path: string, replace := false) -> bool {
+	p^ = {dir = -1, fd = -1, replace = replace}
 	slash := -1
 	for i in 0 ..< len(path) {
 		if path[i] == 0 {return false}
@@ -46,7 +47,13 @@ part_create :: proc(p: ^Part, path: string) -> bool {
 	if p.dir < 0 {return false}
 	copy(p.leaf[:], leaf)
 	s: posix.stat_t
-	if posix.fstatat(posix.FD(p.dir), cstring(&p.leaf[0]), &s, {.SYMLINK_NOFOLLOW}) == .OK || posix.errno() != .ENOENT {
+	usable: bool
+	if posix.fstatat(posix.FD(p.dir), cstring(&p.leaf[0]), &s, {.SYMLINK_NOFOLLOW}) == .OK {
+		usable = replace && posix.S_ISREG(s.st_mode)
+	} else {
+		usable = posix.errno() == .ENOENT
+	}
+	if !usable {
 		part_abort(p)
 		return false
 	}
@@ -82,7 +89,9 @@ part_reset :: proc(fd: i32) -> bool {
 @(private)
 part_commit :: proc(p: ^Part) -> bool {
 	if !p.present || posix.fsync(posix.FD(p.fd)) != .OK {return false}
-	if part_renameatx(p.dir, cstring(&p.name[0]), p.dir, cstring(&p.leaf[0]), RENAME_EXCL) != 0 {return false}
+	// Without replace the rename fails when a target appeared in the meantime.
+	flags: u32 = p.replace ? 0 : RENAME_EXCL
+	if part_renameatx(p.dir, cstring(&p.name[0]), p.dir, cstring(&p.leaf[0]), flags) != 0 {return false}
 	p.present = false
 	return posix.fsync(posix.FD(p.dir)) == .OK
 }
