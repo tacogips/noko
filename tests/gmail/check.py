@@ -221,7 +221,11 @@ def main():
     # Replay through the production decisions: clean first, then each seeded defect, clean last.
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
-    run("replay-clean", [clean, *traces], env=env)
+    # The runner accepts a trace with no step, so the gate requires the steps and their exact number.
+    steps = sum(len(json.loads(t.read_text())["states"]) - 1 for t in traces)
+    require(steps > 0, "the traces hold no step")
+    replayed = f"gmail replay runs={len(traces)} steps={steps}"
+    require(replayed in run("replay-clean", [clean, *traces], env=env).splitlines(), f"clean replay did not report {replayed}")
     for mutant, (_, field) in MUTANTS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
@@ -242,7 +246,8 @@ def main():
         run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
         summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
-    run("replay-clean-final", [clean, *traces], env=env)
+    require(replayed in run("replay-clean-final", [clean, *traces], env=env).splitlines(),
+            f"final clean replay did not report {replayed}")
     summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS + 1, "steps_per_seed": STEPS}
 
     # Real processes. The shipping noko and the fixture driver in checked and speed builds.

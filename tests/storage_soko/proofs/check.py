@@ -25,6 +25,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
 import check_modes  # noqa: E402
+from holes import find_hole  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -112,8 +113,7 @@ for source in sorted(PKG.glob("*.odin")):
 # 2. Lean. No holes, no extra axioms, and three negative controls that fail for their theorem.
 proof_path = PKG / "proofs" / "Storage.lean"
 proof = proof_path.read_text()
-require(re.search(r"\bsorry\b|\baxiom\b|\bnative_decide\b|\bunsafe\b|(?m)^\s*admit\s*$", proof) is None,
-        "the proof uses a hole, an axiom or native_decide")
+require(find_hole(proof) is None, "the proof uses a hole, an axiom or native_decide")
 run("lean", [".raven/raven", "lean", "prove", "odin/storage/proofs/Storage.lean"])
 controls = RUN / "lean-controls"
 controls.mkdir()

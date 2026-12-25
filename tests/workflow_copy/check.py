@@ -1,8 +1,9 @@
 """Real `noko workflow checkout|create` processes over private synthetic catalogs.
 
-usage: check.py NOKO [NOKO ...]
+usage: check.py [--only GROUP ...] NOKO [NOKO ...]
 
-Each binary runs the same cases in its own directory under TMPDIR. The catalog
+Each binary runs the same cases in its own private directory (see
+tests/private_scratch.py), below TMPDIR when that is private. The catalog
 is initialized and filled through `workflow catalog`. Every copy is compared
 with an independent `catalog export` in a new process.
 """
@@ -10,15 +11,19 @@ from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
-import shutil
 import sqlite3
 import stat
 import subprocess
 import sys
-import tempfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'odin' / 'catalog'))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from private_scratch import private_scratch  # noqa: E402
+
+# The whole refusal for an unsafe parent or ancestor.
+UNSAFE = ('invalid destination: the parent must be an owned mode 0700 directory without links, '
+          'and every directory above it must belong to you or root and not be writable by others')
 
 
 def definition(identifier, text):
@@ -246,6 +251,25 @@ def lifecycle(f):
     assert f.process('workflow', 'catalog', '--help').returncode == 0
 
 
+def ancestor(f):
+    """A private parent is not enough: others must not be able to write above it."""
+    one = definition('one', 'first')
+    f.catalog('init')
+    f.change('import', 'one', f.source('one.json', one))
+    shared = f.work / 'shared'
+    shared.mkdir(mode=0o700)
+    (shared / 'parent').mkdir(mode=0o700)
+    os.chmod(shared / 'parent', 0o700)
+    os.chmod(shared, 0o777)
+    before = tree(f.work)
+    result = f.copy('checkout', 'one', '--destination', 'shared/parent/out')
+    assert result.returncode == 1 and result.stdout == b'', (result.returncode, result.stdout, result.stderr)
+    assert result.stderr == UNSAFE.encode() + b'\n', result.stderr
+    assert tree(f.work) == before and f.remnants() == []
+    os.chmod(shared, 0o755)
+    f.published('checkout', ['one', '--destination', 'shared/parent/out'], shared / 'parent' / 'out', one)
+
+
 def gaps(f):
     """States without durable support are refused at registration. Not ports."""
     f.catalog('init')
@@ -278,19 +302,26 @@ def corrupt(f):
 
 
 def main():
-    assert len(sys.argv) > 1, 'no executables'
-    for binary in sys.argv[1:]:
+    groups = {g.__name__: g for g in (usage, lifecycle, ancestor, gaps, corrupt)}
+    args = sys.argv[1:]
+    only = []
+    while args[:1] == ['--only']:
+        assert len(args) >= 2 and args[1] in groups, f'unknown group, known: {" ".join(groups)}'
+        only.append(args[1])
+        args = args[2:]
+    assert args, 'no executables'
+    # Removed at exit by the helper.
+    scratch = private_scratch(os.environ['TMPDIR'])
+    for index, binary in enumerate(args):
         binary = str(Path(binary).resolve(strict=True))
-        base = Path(tempfile.mkdtemp(prefix='wfc-cli-', dir=os.environ['TMPDIR'])).resolve()
-        try:
-            with ExitStack() as descriptors:
-                for group in (usage, lifecycle, gaps, corrupt):
-                    job = base / group.__name__
-                    job.mkdir(mode=0o700)
-                    group(Fixture(binary, job, descriptors))
-                    print(f'ok: {group.__name__} {binary}', flush=True)
-        finally:
-            shutil.rmtree(base)
+        base = scratch / f'bin{index}'
+        base.mkdir(mode=0o700)
+        with ExitStack() as descriptors:
+            for name in only or groups:
+                job = base / name
+                job.mkdir(mode=0o700)
+                groups[name](Fixture(binary, job, descriptors))
+                print(f'ok: {name} {binary}', flush=True)
 
 
 main()
