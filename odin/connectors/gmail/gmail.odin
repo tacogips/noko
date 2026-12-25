@@ -224,7 +224,6 @@ valid_account :: proc(s: string) -> bool {
 }
 
 // Bounded printable ASCII or valid UTF-8 text without control bytes.
-@(private)
 valid_text :: proc(s: string) -> bool {
 	if len(s) < 1 || len(s) > MAX_TEXT {return false}
 	for c in transmute([]u8)s {
@@ -233,7 +232,6 @@ valid_text :: proc(s: string) -> bool {
 	return true
 }
 
-@(private)
 parse_first :: proc(s: string) -> (n: int, ok: bool) {
 	if len(s) < 1 || len(s) > 3 {return 0, false}
 	for c in transmute([]u8)s {

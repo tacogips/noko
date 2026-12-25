@@ -1,0 +1,137 @@
+#+test
+package connector_gmailwrite
+
+import "core:strings"
+import "core:testing"
+import gmail "../gmail"
+import registry "../registry"
+
+@(private = "file")
+split :: proc(line: string) -> []string {
+	return strings.split(line, " ", context.temp_allocator)
+}
+
+@(private = "file")
+parsed :: proc(line: string) -> (Request, gmail.Status) {
+	return parse(split(line), "google-personal")
+}
+
+@(test)
+routes_take_their_own_flags :: proc(t: ^testing.T) {
+	Case :: struct {
+		line:  string,
+		op:    Operation,
+		wrong: string, // a flag of another command
+	}
+	cases := [?]Case {
+		{"drafts list --first 3 --after n --q x --account work", .Drafts_List, "--id d1"},
+		{"draft get --id d1", .Draft_Get, "--mail m.json"},
+		{"draft create --mail m.json --thread t1 --attach a --attach b", .Draft_Create, "--allow-send"},
+		{"draft update --id d1 --mail m.json --thread t1 --attach a", .Draft_Update, "--as-attachment"},
+		{"draft delete --id d1", .Draft_Delete, "--thread t1"},
+		{"draft reply --message m1 --mail m.json --attach a", .Draft_Reply, "--thread t1"},
+		{"draft forward --message m1 --mail m.json --as-attachment --attach a", .Draft_Forward, "--id d1"},
+		{"send message --mail m.json --thread t1 --attach a --allow-send", .Send_Message, "--message m1"},
+		{"send reply --message m1 --mail m.json --attach a --allow-send", .Send_Reply, "--thread t1"},
+		{"send forward --message m1 --mail m.json --as-attachment --attach a --allow-send", .Send_Forward, "--id d1"},
+		{"send draft --id d1 --allow-send", .Send_Draft, "--mail m.json"},
+	}
+	for c in cases {
+		req, st := parsed(c.line)
+		testing.expectf(t, st == .Ok && req.op == c.op, "%s: %v %v", c.line, st, req.op)
+		_, bad := parsed(strings.concatenate({c.line, " ", c.wrong}, context.temp_allocator))
+		testing.expectf(t, bad == .Invalid, "%s with %s: %v", c.line, c.wrong, bad)
+	}
+	full, _ := parsed("send forward --message m1 --mail m.json --as-attachment --attach a --attach b --allow-send")
+	testing.expect_value(t, full.message, "m1")
+	testing.expect_value(t, full.mail, "m.json")
+	testing.expect(t, full.as_attachment && full.allow_send)
+	testing.expect_value(t, full.attach_n, 2)
+	testing.expect_value(t, full.attach[1], "b")
+	testing.expect_value(t, full.account, "google-personal")
+	plain, _ := parsed("drafts list")
+	testing.expect_value(t, plain.first, 25)
+	// Without --allow-send the command is read; prepare denies it.
+	unasked, st := parsed("send draft --id d1")
+	testing.expect_value(t, st, gmail.Status.Ok)
+	testing.expect(t, !unasked.allow_send)
+	for line in ([]string{"draft", "send", "drafts", "draft publish", "send all", "drafts get", "profile"}) {
+		_, got := parsed(line)
+		testing.expectf(t, got == .Missing, "%s: %v", line, got)
+	}
+	for line in ([]string{"draft get", "draft update --mail m.json", "draft create", "draft reply --mail m.json", "send draft --allow-send"}) {
+		_, got := parsed(line)
+		testing.expectf(t, got == .Invalid, "%s: %v", line, got)
+	}
+}
+
+@(test)
+repeats_and_bad_ids_are_refused :: proc(t: ^testing.T) {
+	repeats := [?]string {
+		"drafts list --account a --account a",
+		"draft get --id d1 --id d1",
+		"draft reply --message m1 --message m1 --mail m",
+		"draft create --thread t1 --thread t1 --mail m",
+		"draft create --mail m --mail m",
+		"drafts list --q x --q x",
+		"drafts list --after x --after x",
+		"drafts list --first 2 --first 2",
+		"draft forward --message m1 --mail m --as-attachment --as-attachment",
+		"send draft --id d1 --allow-send --allow-send",
+	}
+	for line in repeats {
+		_, st := parsed(line)
+		testing.expectf(t, st == .Invalid, "%s: %v", line, st)
+	}
+	ids := [?]string{"", "a/b", "..", "a?b", "a#b", "a%b", "send"}
+	for id in ids {
+		for args in ([][]string{{"draft", "get", "--id", id}, {"draft", "reply", "--mail", "m", "--message", id}, {"draft", "create", "--mail", "m", "--thread", id}}) {
+			_, st := parse(args, "a")
+			testing.expectf(t, st == .Invalid, "%q in %v: %v", id, args, st)
+		}
+	}
+	for path in ([]string{"", "a\nb", "a\x7f"}) {
+		_, st := parse({"draft", "create", "--mail", path}, "a")
+		testing.expectf(t, st == .Invalid, "%q: %v", path, st)
+	}
+	line := make([dynamic]string, context.temp_allocator)
+	append(&line, "draft", "create", "--mail", "-")
+	for _ in 0 ..< MAX_ATTACH_ARGS {append(&line, "--attach", "f")}
+	req, st := parse(line[:], "a")
+	testing.expect_value(t, st, gmail.Status.Ok)
+	testing.expect_value(t, req.attach_n, 20)
+	append(&line, "--attach", "f")
+	_, st = parse(line[:], "a")
+	testing.expect_value(t, st, gmail.Status.Invalid)
+}
+
+@(test)
+only_four_operations_send :: proc(t: ^testing.T) {
+	count := 0
+	for op in Operation {
+		if sends(op) {count += 1}
+	}
+	testing.expect_value(t, count, 4)
+	for op in ([]Operation{.Send_Message, .Send_Reply, .Send_Forward, .Send_Draft}) {
+		testing.expect(t, sends(op))
+	}
+}
+
+@(test)
+operations_match_the_registry :: proc(t: ^testing.T) {
+	family, found := registry.find("gmail-write")
+	testing.expect(t, found)
+	if !found {return}
+	testing.expect_value(t, len(family.operations), 11)
+	for op in Operation {
+		if op == .None {continue}
+		rows := 0
+		for row in family.operations {
+			if row.id != operation_id(op) {continue}
+			rows += 1
+			testing.expectf(t, (row.effect == .Send) == sends(op), "%v", op)
+			testing.expectf(t, (row.scope == SEND_SCOPE) == sends(op), "%v", op)
+		}
+		testing.expectf(t, rows == 1, "%v has %d rows", op, rows)
+	}
+}

@@ -625,16 +625,18 @@ CASES = [not_signed_in, reads, default_account, rejected_token, rejected_twice, 
          root_file, save_file, cancel, digest_offline, noko_cli]
 
 
-def run_cases(driver, noko, directory, names=None):
-    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+def run_cases(driver, noko, directory, names=None, cases=None, make=None):
+    """Runs the cases with at most two at once; returns {name: error} of the failed ones.
+    Another gate passes its own cases and its own kind of Case as make."""
     run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
+    chosen = [f for f in (cases or CASES) if names is None or f.__name__ in names]
+    make = make or Case
 
     def one(case):
         start = time.monotonic()
         context = None
         try:
-            context = Case(run, case.__name__)
+            context = make(run, case.__name__)
             case(context)
             context.scan()
             error = None

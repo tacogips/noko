@@ -167,7 +167,6 @@ need_text :: proc(n: Need, buf: []u8) -> string {
 	return string(buf[:at])
 }
 
-@(private)
 has_scope :: proc(granted, scope: string) -> bool {
 	rest := granted
 	for rest != "" {
