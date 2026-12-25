@@ -97,6 +97,32 @@ Below :: enum {
 	Chmod,
 }
 
+// When another writer touches the staging area.
+@(private = "file")
+At :: enum {
+	Never,
+	Write, // the first write
+	Close, // the close of the target
+	Rename, // the publishing rename
+	Stage_Sync, // the sync of a split stage
+}
+
+@(private = "file")
+Tamper :: enum {
+	Replace, // another entry takes the target's name
+	Extra, // `member` is added to the stage
+	Grow, // the target gets one byte longer
+	Link, // the target gets a second name
+}
+
+// One entry, told apart by its index plus one, whatever its name becomes.
+@(private = "file")
+Fake_Node :: struct {
+	dir:   bool,
+	size:  int,
+	links: u32,
+}
+
 @(private = "file")
 Fake :: struct {
 	pdf:          []u8,
@@ -122,11 +148,30 @@ Fake :: struct {
 	collisions:   int,
 	effects:      int, // calls to anything but the result and diagnostic streams
 	counter:      u8,
+	// EEXIST or another errno of the failed directory open, EIO when 0. With
+	// `below_once` only the first creation goes through the failing calls.
+	open_errno:   c.int,
+	below_once:   bool,
+	below_calls:  int,
+	// Another writer. `member` is "" for the stage itself.
+	at:           At,
+	tamper:       Tamper,
+	member:       string,
+	stage_name:   string,
+	original:     int, // the node the target named before
+	planted:      int, // the node put there
+	// Failing lookups.
+	stat_fails:   bool,
+	stats_ok:     int, // descriptor lookups that succeed first
+	stat_at_fails: bool,
+	entries_fails: bool,
+	pages:        [dynamic]int, // of each output judged
 	// lifetime: names and log lines are in the temporary allocator
 	names:        [dynamic]string,
 	ids:          [dynamic]int, // ids[i] tells the entry at names[i] from any other
-	last_id:      int,
+	nodes:        [dynamic]Fake_Node,
 	fds:          [dynamic]string, // descriptor 100 + i names fds[i]; "." is the parent
+	fd_ids:       [dynamic]int, // and holds this node, whatever its name becomes
 	log:          [dynamic]string,
 	out, err:     [dynamic]u8,
 }
@@ -135,7 +180,10 @@ Fake :: struct {
 fake_destroy :: proc(s: ^Fake) {
 	delete(s.names)
 	delete(s.ids)
+	delete(s.nodes)
 	delete(s.fds)
+	delete(s.fd_ids)
+	delete(s.pages)
 	delete(s.log)
 	delete(s.out)
 	delete(s.err)
@@ -144,6 +192,7 @@ fake_destroy :: proc(s: ^Fake) {
 @(private = "file")
 fake_open :: proc(s: ^Fake, name: string) -> i32 {
 	append(&s.fds, name)
+	append(&s.fd_ids, fake_id(s, name))
 	return i32(100 + len(s.fds) - 1)
 }
 
@@ -169,11 +218,63 @@ fake_remove :: proc(s: ^Fake, name: string) -> bool {
 }
 
 @(private = "file")
-fake_insert :: proc(s: ^Fake, name: string) -> int {
-	s.last_id += 1
+fake_insert :: proc(s: ^Fake, name: string, dir := false) -> int {
+	append(&s.nodes, Fake_Node{dir = dir, links = 1})
 	append(&s.names, name)
-	append(&s.ids, s.last_id)
-	return s.last_id
+	append(&s.ids, len(s.nodes))
+	return len(s.nodes)
+}
+
+// Renames an entry and what is beneath it. Open descriptors keep their node.
+@(private = "file")
+fake_move :: proc(s: ^Fake, from, to: string) {
+	moved :: proc(name, from, to: string) -> string {
+		if name == from {
+			return strings.clone(to, context.temp_allocator)
+		}
+		if len(name) > len(from) && name[len(from)] == '/' && name[:len(from)] == from {
+			return fmt.tprintf("%s%s", to, name[len(from):])
+		}
+		return name
+	}
+	for &n in s.names {
+		n = moved(n, from, to)
+	}
+	for &n in s.fds {
+		n = moved(n, from, to)
+	}
+}
+
+@(private = "file")
+fake_target :: proc(s: ^Fake) -> string {
+	return s.stage_name if s.member == "" else fmt.tprintf("%s/%s", s.stage_name, s.member)
+}
+
+// The other writer, once.
+@(private = "file")
+fake_tamper :: proc(s: ^Fake) {
+	s.at = .Never
+	target := fake_target(s)
+	if s.tamper == .Extra {
+		s.planted = fake_insert(s, target)
+		return
+	}
+	s.original = fake_id(s, target)
+	if s.original == 0 {
+		return
+	}
+	node := s.nodes[s.original - 1]
+	switch s.tamper {
+	case .Replace:
+		fake_move(s, target, "moved-aside")
+		s.planted = fake_insert(s, target, node.dir)
+		s.nodes[s.planted - 1].size = node.size
+	case .Grow:
+		s.nodes[s.original - 1].size += 1
+	case .Link:
+		s.nodes[s.original - 1].links = 2
+	case .Extra:
+	}
 }
 
 // 0: no entry of that name.
@@ -201,7 +302,10 @@ fake_add :: proc(s: ^Fake, what: string, dir: i32, name: string) -> (i32, pdfins
 		s.creates_ok -= 1
 	}
 	full := fake_name(s, dir, name)
-	fake_insert(s, full)
+	fake_insert(s, full, what == "mkdir")
+	if s.fds[dir - 100] == "." {
+		s.stage_name = full
+	}
 	append(&s.log, fmt.tprintf("%s %s", what, full))
 	return fake_open(s, full), .None, false
 }
@@ -217,7 +321,7 @@ fake_calls :: proc(s: ^Fake) -> pdfinspect.Make_Calls {
 			return 17
 		}
 		s.made_name = fake_name(s, i32(dir), strings.clone_from_cstring(name, context.temp_allocator))
-		s.made_id = fake_insert(s, s.made_name)
+		s.made_id = fake_insert(s, s.made_name, true)
 		return 0
 	}
 	open :: proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> (c.int, c.int) {
@@ -234,13 +338,13 @@ fake_calls :: proc(s: ^Fake) -> pdfinspect.Make_Calls {
 				for &n in s.names {
 					if n == full {
 						n = "moved-aside"
-						fake_insert(s, full)
+						fake_insert(s, full, true)
 						s.swapped = true
 						break
 					}
 				}
 			}
-			return -1, 5
+			return -1, s.open_errno if s.open_errno != 0 else 5
 		}
 		return c.int(fake_open(s, full)), 0
 	}
@@ -286,8 +390,9 @@ f_create :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err
 @(private = "file")
 f_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err, bool) {
 	s := (^Fake)(ctx)
-	if s.below != .None {
+	if s.below != .None && !(s.below_once && s.below_calls > 0) {
 		if s.below_after == 0 {
+			s.below_calls += 1
 			return pdfinspect.make_dir_with(fake_calls(s), dir, name)
 		}
 		s.below_after -= 1
@@ -299,15 +404,22 @@ f_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err,
 f_write :: proc(ctx: rawptr, fd: i32, data: []u8) -> (int, pdfinspect.Fs_Err) {
 	s := (^Fake)(ctx)
 	s.effects += 1
+	if s.at == .Write {
+		fake_tamper(s)
+	}
+	n := len(data)
 	#partial switch s.fail {
 	case .Write_Short:
-		return max(len(data) / 2, 1), .None
+		n = max(len(data) / 2, 1)
 	case .Write_Zero:
 		return 0, .None
 	case .Write_Error:
 		return 0, .Io
 	}
-	return len(data), .None
+	if id := s.fd_ids[fd - 100]; id != 0 {
+		s.nodes[id - 1].size += n
+	}
+	return n, .None
 }
 
 @(private = "file")
@@ -317,6 +429,9 @@ f_close :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
 	s.closed += 1
 	name := s.fds[fd - 100]
 	append(&s.log, fmt.tprintf("close %s", name))
+	if s.at == .Close && name == fake_target(s) {
+		fake_tamper(s)
+	}
 	if s.fail == .Close && name != "." {
 		return .Io
 	}
@@ -328,16 +443,13 @@ f_rename :: proc(ctx: rawptr, dir: i32, from, to: string) -> pdfinspect.Fs_Err {
 	s := (^Fake)(ctx)
 	s.effects += 1
 	append(&s.log, fmt.tprintf("rename %s", to))
+	if s.at == .Rename {
+		fake_tamper(s)
+	}
 	if s.fail == .Rename {
 		return .Exists
 	}
-	for &n in s.names {
-		if n == from {
-			n = strings.clone(to, context.temp_allocator)
-		} else if len(n) > len(from) && n[len(from)] == '/' && n[:len(from)] == from {
-			n = fmt.tprintf("%s%s", to, n[len(from):])
-		}
-	}
+	fake_move(s, from, to)
 	return .None
 }
 
@@ -348,6 +460,85 @@ f_unlink :: proc(ctx: rawptr, dir: i32, name: string) -> pdfinspect.Fs_Err {
 	s.outer += 1
 	if s.unlink_fails || !fake_remove(s, fake_name(s, dir, name)) {
 		return .Io
+	}
+	return .None
+}
+
+// A directory with entries stays.
+@(private = "file")
+f_rmdir :: proc(ctx: rawptr, dir: i32, name: string) -> pdfinspect.Fs_Err {
+	s := (^Fake)(ctx)
+	prefix := fmt.tprintf("%s/", fake_name(s, dir, name))
+	for n in s.names {
+		if strings.has_prefix(n, prefix) {
+			return .Io
+		}
+	}
+	return f_unlink(ctx, dir, name)
+}
+
+@(private = "file")
+fake_info :: proc(s: ^Fake, id: int) -> pdfinspect.Stat_Info {
+	node := s.nodes[id - 1]
+	return pdfinspect.Stat_Info {
+		kind = .Dir if node.dir else .Regular,
+		dev = 1,
+		ino = u64(id),
+		size = u64(node.size),
+		nlink = node.links,
+		uid = 501,
+		mode = 0o700 if node.dir else 0o600,
+	}
+}
+
+@(private = "file")
+f_stat :: proc(ctx: rawptr, fd: i32) -> (pdfinspect.Stat_Info, pdfinspect.Fs_Err) {
+	s := (^Fake)(ctx)
+	id := s.fd_ids[fd - 100]
+	if s.stat_fails {
+		if s.stats_ok == 0 {
+			return {}, .Io
+		}
+		s.stats_ok -= 1
+	}
+	if id == 0 {
+		return {}, .Io
+	}
+	return fake_info(s, id), .None
+}
+
+@(private = "file")
+f_stat_at :: proc(ctx: rawptr, dir: i32, name: string) -> (pdfinspect.Stat_Info, pdfinspect.Fs_Err) {
+	s := (^Fake)(ctx)
+	if s.stat_at_fails {
+		return {}, .Io
+	}
+	id := fake_id(s, fake_name(s, dir, name))
+	if id == 0 {
+		return {}, .Missing
+	}
+	return fake_info(s, id), .None
+}
+
+@(private = "file")
+f_euid :: proc(ctx: rawptr) -> u32 {
+	return 501
+}
+
+@(private = "file")
+f_entries :: proc(ctx: rawptr, dir: i32, visit: pdfinspect.Visit, user: rawptr) -> pdfinspect.Fs_Err {
+	s := (^Fake)(ctx)
+	if s.entries_fails {
+		return .Io
+	}
+	prefix := fmt.tprintf("%s/", s.fds[dir - 100])
+	if !visit(user, ".") || !visit(user, "..") {
+		return .Io
+	}
+	for n in s.names {
+		if strings.has_prefix(n, prefix) && !visit(user, n[len(prefix):]) {
+			return .Io
+		}
 	}
 	return .None
 }
@@ -367,6 +558,9 @@ f_sync :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
 	s := (^Fake)(ctx)
 	s.effects += 1
 	parent := s.fds[fd - 100] == "."
+	if s.at == .Stage_Sync && s.fds[fd - 100] == s.stage_name {
+		fake_tamper(s)
+	}
 	if s.fail == .Sync && !parent || s.fail == .Parent_Sync && parent {
 		return .Io
 	}
@@ -388,6 +582,7 @@ f_secret :: proc(ctx: rawptr, path: string, dst: []u8) -> (int, Secret_Status) {
 f_agree :: proc(ctx: rawptr, bytes: []u8, pages: int, encrypted: bool) -> bool {
 	s := (^Fake)(ctx)
 	s.effects += 1
+	append(&s.pages, pages)
 	return s.fail != .Agree
 }
 
@@ -439,7 +634,11 @@ run_fake :: proc(s: ^Fake, args: []string) -> int {
 			close = f_close,
 			rename_excl = f_rename,
 			unlink = f_unlink,
-			rmdir = f_unlink,
+			rmdir = f_rmdir,
+			stat = f_stat,
+			stat_at = f_stat_at,
+			euid = f_euid,
+			entries = f_entries,
 		},
 		open_dir = f_open_dir,
 		sync = f_sync,
@@ -593,7 +792,7 @@ test_write_partial_creation_is_reported :: proc(t: ^testing.T) {
 		{.Chmod, 0, true, true, LEFT, 1, false},
 		// The stage and the first part are made; the second part is stuck.
 		{.Chmod, 2, false, true, CLEAN, 0, false},
-		{.Chmod, 2, true, true, LEFT, 1, false},
+		{.Chmod, 2, true, true, LEFT, 2, false},
 	}) {
 		s := Fake{pdf = paged_pdf(3), below = c.below, below_after = c.after, below_unlink = c.stuck, swap = c.swap}
 		defer fake_destroy(&s)
@@ -603,6 +802,11 @@ test_write_partial_creation_is_reported :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(s.out), 0)
 		testing.expectf(t, len(s.names) == c.remain, "case %d left %v", k, s.names[:])
 		testing.expectf(t, s.closed == len(s.fds), "case %d closed %d of %d", k, s.closed, len(s.fds))
+		// The stuck second part keeps the stage; the first part is still removed.
+		if c.below == .Chmod && c.after == 2 && c.stuck && c.split {
+			expect_names(t, &s, {".noko-pdf-0102030405060708", ".noko-pdf-0102030405060708/part-2.pdf"})
+			testing.expect_value(t, fake_id(&s, ".noko-pdf-0102030405060708/part-1.pdf"), 0)
+		}
 		if c.below != .Open {
 			continue
 		}
@@ -643,6 +847,180 @@ test_write_stage_name_is_retried :: proc(t: ^testing.T) {
 	defer fake_destroy(&always)
 	testing.expect_value(t, run_fake(&always, {"optimize", "a.pdf", "--output", "out.pdf"}), 7)
 	expect_names(t, &always, nil)
+}
+
+// An injected interface case: the split stage is made and its open reports
+// EEXIST. A retry would succeed and hide the directory left behind.
+@(test)
+test_write_stops_after_a_partial_collision :: proc(t: ^testing.T) {
+	s := Fake{pdf = paged_pdf(3), below = .Open, below_once = true, open_errno = 17}
+	defer fake_destroy(&s)
+	testing.expect_value(t, run_fake(&s, {"split", "a.pdf", "--each-page", "--output-dir", "parts"}), 7)
+	testing.expect_value(t, string(s.err[:]), "noko: error: writing the output failed, a private staging file may remain\n")
+	testing.expect_value(t, s.below_calls, 1)
+	testing.expect_value(t, len(s.out), 0)
+	testing.expect_value(t, s.removals + s.outer, 0)
+	testing.expect_value(t, len(s.names), 1)
+	testing.expect(t, fake_id(&s, s.made_name) == s.made_id)
+	testing.expect_value(t, s.closed, len(s.fds))
+	for line in s.log {
+		testing.expect(t, !strings.has_prefix(line, "rename ") && !strings.has_prefix(line, "mkdir "), line)
+	}
+}
+
+// Another writer changes the staging area before Seal or before the rollback.
+// Nothing foreign is published or removed.
+@(test)
+test_write_publishes_and_removes_only_what_it_made :: proc(t: ^testing.T) {
+	REFUSED :: "noko: error: writing the output failed\n"
+	LEFT :: "noko: error: writing the output failed, a private staging file may remain\n"
+	EXISTS :: "noko: error: the output already exists, a private staging file may remain\n"
+	Case :: struct {
+		split:  bool,
+		at:     At,
+		tamper: Tamper,
+		member: string,
+		fail:   Fail,
+		code:   int,
+		err:    string,
+		remain: int,
+	}
+	for c, k in ([]Case {
+		// A closed file, then one swapped before a rollback.
+		{false, .Close, .Replace, "", .None, 7, LEFT, 2},
+		{false, .Write, .Replace, "", .Write_Error, 7, LEFT, 2},
+		{false, .Rename, .Replace, "", .Rename, 3, EXISTS, 2},
+		// A part: the other parts go, the foreign one keeps the stage.
+		{true, .Stage_Sync, .Replace, "part-2.pdf", .None, 7, LEFT, 3},
+		// The directory: its parts go through the held descriptor.
+		{true, .Stage_Sync, .Replace, "", .None, 7, LEFT, 2},
+		{true, .Write, .Replace, "", .Write_Error, 7, LEFT, 2},
+		{true, .Rename, .Replace, "", .Rename, 3, EXISTS, 2},
+		// An extra entry in the stage.
+		{true, .Stage_Sync, .Extra, "extra", .None, 7, LEFT, 2},
+		{true, .Stage_Sync, .Extra, "part-4.pdf", .None, 7, LEFT, 2},
+		// Still the created entries, but not as written: they are removed.
+		{false, .Close, .Grow, "", .None, 7, REFUSED, 0},
+		{false, .Close, .Link, "", .None, 7, REFUSED, 0},
+		{true, .Stage_Sync, .Grow, "part-1.pdf", .None, 7, REFUSED, 0},
+	}) {
+		s := Fake{pdf = paged_pdf(3), at = c.at, tamper = c.tamper, member = c.member, fail = c.fail}
+		defer fake_destroy(&s)
+		args := []string{"split", "a.pdf", "--each-page", "--output-dir", "parts"} if c.split else []string{"optimize", "a.pdf", "--output", "out.pdf"}
+		code := run_fake(&s, args)
+		testing.expectf(t, code == c.code, "case %d: exit %d", k, code)
+		testing.expectf(t, string(s.err[:]) == c.err, "case %d: %s", k, string(s.err[:]))
+		testing.expectf(t, s.at == .Never, "case %d: the writer acted", k)
+		testing.expect_value(t, len(s.out), 0)
+		testing.expectf(t, len(s.names) == c.remain, "case %d left %v", k, s.names[:])
+		testing.expectf(t, s.closed == len(s.fds), "case %d closed %d of %d", k, s.closed, len(s.fds))
+		renames := 0
+		for line in s.log {
+			renames += int(strings.has_prefix(line, "rename "))
+		}
+		testing.expectf(t, renames == (1 if c.at == .Rename else 0), "case %d: %d renames", k, renames)
+		if c.tamper == .Replace || c.tamper == .Extra {
+			testing.expectf(t, s.planted != 0 && fake_id(&s, fake_target(&s)) == s.planted, "case %d: the foreign entry survives", k)
+		}
+		if c.tamper == .Replace {
+			testing.expectf(t, fake_id(&s, "moved-aside") == s.original, "case %d: the moved one is not chased", k)
+		}
+	}
+}
+
+// A lookup that fails refuses the publication, and what cannot be told stays.
+@(test)
+test_write_failed_lookups_publish_nothing :: proc(t: ^testing.T) {
+	REFUSED :: "noko: error: writing the output failed\n"
+	LEFT :: "noko: error: writing the output failed, a private staging file may remain\n"
+	Case :: struct {
+		split, stat, stat_at, entries: bool,
+		stats_ok:                      int,
+		err:                           string,
+		remain:                        int,
+	}
+	for c, k in ([]Case {
+		{false, false, true, false, 0, LEFT, 1},
+		{true, false, true, false, 0, LEFT, 4},
+		{true, false, false, true, 0, REFUSED, 0},
+		// The stage, then the first part, has no identity.
+		{false, true, false, false, 0, LEFT, 1},
+		{true, true, false, false, 0, LEFT, 1},
+		{true, true, false, false, 1, LEFT, 2},
+	}) {
+		s := Fake{pdf = paged_pdf(3), stat_fails = c.stat, stats_ok = c.stats_ok, stat_at_fails = c.stat_at, entries_fails = c.entries}
+		defer fake_destroy(&s)
+		args := []string{"split", "a.pdf", "--each-page", "--output-dir", "parts"} if c.split else []string{"optimize", "a.pdf", "--output", "out.pdf"}
+		testing.expectf(t, run_fake(&s, args) == 7, "case %d", k)
+		testing.expectf(t, string(s.err[:]) == c.err, "case %d: %s", k, string(s.err[:]))
+		testing.expect_value(t, len(s.out), 0)
+		testing.expectf(t, len(s.names) == c.remain, "case %d left %v", k, s.names[:])
+		testing.expectf(t, s.closed == len(s.fds), "case %d closed %d of %d", k, s.closed, len(s.fds))
+		for line in s.log {
+			testing.expectf(t, !strings.has_prefix(line, "rename "), "case %d: %s", k, line)
+		}
+	}
+}
+
+// Plans without emitting: what the planner holds for 1 and for 1,000 copies of
+// a range that selects all 10,000 pages.
+@(test)
+test_write_split_plan_holds_one_part :: proc(t: ^testing.T) {
+	pdf := paged_pdf(10_000)
+	budget: pdfwrite.Budget
+	sources: [1]pdfwrite.Source
+	defer pdfwrite.source_close(&sources[0])
+	if f := pdfwrite.source_open(&sources[0], pdf, false, nil, &budget, context.allocator); f != nil {
+		testing.expectf(t, false, "open: %v", f)
+		return
+	}
+	for copies in ([2]int{1, 1000}) {
+		ranges := strings.repeat("1-;", copies, context.temp_allocator)
+		d := write_decide({"split", "a.pdf", "--ranges", ranges[:len(ranges) - 1], "--output-dir", "d"})
+		testing.expect_value(t, d.stop, Write_Stop.None)
+		parts: Write_Parts
+		defer {
+			delete(parts.picks)
+			delete(parts.ends)
+			delete(parts.list)
+		}
+		testing.expect_value(t, write_plan_parts(d, sources[:], &parts).code, 0)
+		testing.expect_value(t, len(parts.ends), copies)
+		testing.expect_value(t, len(parts.picks), 0)
+		testing.expect_value(t, cap(parts.picks), 10_000)
+		testing.expect(t, cap(parts.list) <= 2 * 10_000 + 16)
+		testing.expect(t, cap(parts.ends) <= 2 * copies + 8)
+		for i in ([2]int{0, copies - 1}) {
+			testing.expect_value(t, write_fill_part(d, &parts, i, 10_000).code, 0)
+			testing.expect_value(t, len(parts.picks), 10_000)
+			testing.expect_value(t, cap(parts.picks), 10_000)
+			testing.expect_value(t, parts.picks[9_999].page, u32(9_999))
+		}
+	}
+}
+
+@(test)
+test_write_split_ranges_keep_their_parts :: proc(t: ^testing.T) {
+	s := Fake{pdf = paged_pdf(3)}
+	defer fake_destroy(&s)
+	testing.expect_value(t, run_fake(&s, {"split", "a.pdf", "--ranges", "2-3;1;1-", "--output-dir", "parts"}), 0)
+	testing.expect_value(t, len(s.pages), 3)
+	if len(s.pages) == 3 {
+		testing.expect_value(t, s.pages[0], 2)
+		testing.expect_value(t, s.pages[1], 1)
+		testing.expect_value(t, s.pages[2], 3)
+	}
+	expect_names(t, &s, {"parts", "parts/part-1.pdf", "parts/part-2.pdf", "parts/part-3.pdf"})
+
+	// A bad last range and a page named twice in one range: nothing is staged.
+	for c in ([][2]string{{"1;2;9", "noko: error: a page is beyond the last page\n"}, {"1;2,2", "noko: error: a page is named more than once\n"}}) {
+		bad := Fake{pdf = paged_pdf(3)}
+		defer fake_destroy(&bad)
+		testing.expect_value(t, run_fake(&bad, {"split", "a.pdf", "--ranges", c[0], "--output-dir", "parts"}), 2)
+		testing.expect_value(t, string(bad.err[:]), c[1])
+		testing.expect_value(t, len(bad.log), 0)
+		expect_names(t, &bad, nil)
+	}
 }
 
 @(test)

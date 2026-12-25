@@ -202,7 +202,7 @@ key_bytes :: proc(token: []u8, out: ^[dynamic]u8) -> bool {
 	if token[0] != '/' {
 		return decode_string(token, out)
 	}
-	if err := reserve(out, len(out) + len(token)); err != nil {
+	if !reserve_more(out, len(token)) {
 		return false
 	}
 	pos := 1

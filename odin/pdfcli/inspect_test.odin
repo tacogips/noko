@@ -86,6 +86,10 @@ Script :: struct {
 	// Failures below `Fs`.
 	remove_fails:             bool,
 	mkdir_errno:              c.int,
+	// The first new directory fails to open with this errno; a later one, if
+	// asked for, is made by the real operation.
+	open_errno_once:          c.int,
+	attempts:                 int, // directories asked for
 	removals:                 int, // tried below `Fs` or through it
 	// Before the new directory fails to open, another takes its name.
 	swap, swapped:            bool,
@@ -155,48 +159,138 @@ run_script :: proc(s: ^Script, args: []string) -> int {
 
 // One page, no resources. Offsets are computed from the text itself.
 @(private = "file")
-tiny_pdf :: proc(catalog := "") -> []u8 {
+tiny_pdf :: proc(catalog := "", a := context.allocator) -> []u8 {
 	return pdf_of({
 		fmt.tprintf("<< /Type /Catalog /Pages 2 0 R %s >>", catalog),
 		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
 		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
-	})
+	}, a)
 }
 
 // The same page with one embedded file holding "hello".
 @(private = "file")
-attached_pdf :: proc() -> []u8 {
+attached_pdf :: proc(a := context.allocator) -> []u8 {
 	return pdf_of({
 		"<< /Type /Catalog /Pages 2 0 R /Names << /EmbeddedFiles << /Names [(k) 4 0 R] >> >> >>",
 		"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
 		"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 10 10] >>",
 		"<< /Type /Filespec /F (a.txt) /EF << /F 5 0 R >> >>",
 		"<< /Type /EmbeddedFile /Length 5 >>\nstream\nhello\nendstream",
-	})
+	}, a)
 }
 
-// Numbers the objects from 1.
+// Numbers the objects from 1. The result is one exact allocation of `a`, which
+// the caller deletes; nil when an allocation is refused.
 @(private = "file")
-pdf_of :: proc(objects: []string) -> []u8 {
-	b := make([dynamic]u8, context.allocator)
-	head := "%PDF-1.7\n"
-	append(&b, ..transmute([]u8)head)
+pdf_of :: proc(objects: []string, a: mem.Allocator) -> []u8 {
+	put :: proc(b: ^[dynamic]u8, s: string) -> bool {
+		_, err := append(b, s)
+		return err == nil
+	}
+	b, berr := make([dynamic]u8, 0, 0, a)
+	if berr != nil {
+		return nil
+	}
+	defer delete(b)
 	offs := make([]int, len(objects), context.temp_allocator)
+	ok := put(&b, "%PDF-1.7\n")
 	for object, k in objects {
 		offs[k] = len(b)
-		text := fmt.tprintf("%d 0 obj\n%s\nendobj\n", k + 1, object)
-		append(&b, ..transmute([]u8)text)
+		ok = ok && put(&b, fmt.tprintf("%d 0 obj\n%s\nendobj\n", k + 1, object))
 	}
 	xref := len(b)
-	table := fmt.tprintf("xref\n0 %d\n0000000000 65535 f \n", len(objects) + 1)
-	append(&b, ..transmute([]u8)table)
+	ok = ok && put(&b, fmt.tprintf("xref\n0 %d\n0000000000 65535 f \n", len(objects) + 1))
 	for off in offs {
-		entry := fmt.tprintf("%010d 00000 n \n", off)
-		append(&b, ..transmute([]u8)entry)
+		ok = ok && put(&b, fmt.tprintf("%010d 00000 n \n", off))
 	}
-	tail := fmt.tprintf("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects) + 1, xref)
-	append(&b, ..transmute([]u8)tail)
-	return b[:]
+	ok = ok && put(&b, fmt.tprintf("trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(objects) + 1, xref))
+	if !ok {
+		return nil
+	}
+	out, oerr := make([]u8, len(b), a)
+	if oerr != nil {
+		return nil
+	}
+	copy(out, b[:])
+	return out
+}
+
+// Refuses a release or resize that does not name a live block with its exact
+// size, and fails the chosen request.
+@(private = "file")
+Strict :: struct {
+	inner:           mem.Allocator,
+	live:            map[rawptr]int, // in `inner`
+	n, fail_at, bad: int,
+}
+
+@(private = "file")
+strict_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> (
+	[]byte,
+	mem.Allocator_Error,
+) {
+	s := (^Strict)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed, .Free:
+		if mode != .Free {
+			s.n += 1
+			if s.n == s.fail_at {
+				return nil, .Out_Of_Memory
+			}
+		}
+		if old_memory != nil {
+			held, known := s.live[old_memory]
+			if !known || held != old_size {
+				s.bad += 1
+				return nil, .Invalid_Argument
+			}
+		}
+		out, err := s.inner.procedure(s.inner.data, mode, size, alignment, old_memory, old_size, loc)
+		if err == nil {
+			if old_memory != nil {
+				delete_key(&s.live, old_memory)
+			}
+			if mode != .Free && out != nil {
+				s.live[raw_data(out)] = size
+			}
+		}
+		return out, err
+	}
+	return s.inner.procedure(s.inner.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+test_the_pdf_fixtures_own_exactly_what_they_return :: proc(t: ^testing.T) {
+	for attached in ([2]bool{false, true}) {
+		build :: proc(attached: bool, a: mem.Allocator) -> []u8 {
+			return attached_pdf(a) if attached else tiny_pdf("", a)
+		}
+		requests := 0
+		for fail_at := 0; fail_at <= requests; fail_at += 1 {
+			s := Strict{inner = context.allocator, fail_at = fail_at}
+			s.live = make(map[rawptr]int, context.allocator)
+			defer delete(s.live)
+			a := mem.Allocator{procedure = strict_proc, data = &s}
+			pdf := build(attached, a)
+			if fail_at == 0 {
+				requests = s.n
+				testing.expect(t, len(pdf) > 0 && strings.has_suffix(string(pdf), "%%EOF\n"))
+				testing.expect(t, requests > 1) // the builder and the copy
+			} else {
+				testing.expectf(t, pdf == nil, "request %d published bytes", fail_at)
+			}
+			delete(pdf, a)
+			testing.expectf(t, s.bad == 0, "request %d: %d short releases", fail_at, s.bad)
+			testing.expectf(t, len(s.live) == 0, "request %d: %d blocks left", fail_at, len(s.live))
+		}
+	}
 }
 
 // Counts requests, fails the chosen one or the next one once armed.
@@ -458,7 +552,7 @@ below_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_
 				posix.mkdirat(at, name, {.IRUSR, .IWUSR, .IXUSR}) == .OK &&
 				posix.fstatat(at, name, &s.put, {.SYMLINK_NOFOLLOW}) == .OK
 		}
-		return -1, 5 // EIO
+		return -1, s.open_errno_once if s.open_errno_once != 0 else 5 // EIO
 	}
 	chmod :: proc(user: rawptr, fd: c.int, mode: u16) -> c.int {
 		return 0
@@ -476,6 +570,12 @@ below_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_
 		return 0 if posix.unlinkat(posix.FD(dir), name, {.REMOVEDIR}) == .OK else 5
 	}
 	close :: proc(user: rawptr, fd: c.int) {
+	}
+	s := (^Script)(ctx)
+	s.attempts += 1
+	if s.open_errno_once != 0 && s.attempts > 1 {
+		fs := pdfinspect.real_fs()
+		return fs.mkdir(nil, dir, name)
 	}
 	// lifetime: the script outlives the call.
 	return pdfinspect.make_dir_with({user = ctx, mkdir = mkdir, open = open, chmod = chmod, named = named, unlink = unlink, close = close}, dir, name)
@@ -577,6 +677,29 @@ test_extraction_warns_about_a_partial_stage :: proc(t: ^testing.T) {
 			testing.expect(t, !present(root, ".pdfinspect-stage-00"))
 		}
 	}
+}
+
+// An injected interface case: the directory is made and its open reports
+// EEXIST. A retry would succeed and hide the directory left behind.
+@(test)
+test_extraction_stops_after_a_partial_collision :: proc(t: ^testing.T) {
+	pdf := attached_pdf()
+	defer delete(pdf)
+	s := extract_script(pdf)
+	defer script_destroy(&s)
+	s.fs = counted_fs(&s)
+	s.open_errno_once = 17
+	root := grant_dir(t)
+	testing.expect_value(t, run_extraction(&s, root), 7)
+	testing.expect_value(t, string(s.err[:]), "noko: error: writing the output failed (filesystem), private staging files may remain\n")
+	testing.expect_value(t, s.attempts, 1)
+	testing.expect_value(t, len(s.out), 0)
+	testing.expect_value(t, s.opens, 1)
+	testing.expect_value(t, s.closes, 1)
+	testing.expect_value(t, s.renames, 0)
+	testing.expect_value(t, s.removals, 0)
+	testing.expect(t, same_dir(root, ".pdfinspect-stage-00", s.made))
+	testing.expect(t, !present(root, ".pdfinspect-stage-01") && !present(root, "attachments"))
 }
 
 // Fails the request after the stage exists: the first decode.

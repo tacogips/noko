@@ -283,6 +283,10 @@ Rotate is resolved, must be an integer accepted by `turn`, and the new value is 
 **Reference rule.** Tree node: `null`. Page in the picks: its number. Other page: `null`. Dropped object (below): omitted from an array under the keys `Kids`, `Fields`, `CO`, `Annots`, `AF`, otherwise `null`. Anything else: its number.
 The rule applies in all modes; in Full mode nothing is dropped.
 
+An object is written once. An array that both a listed key and another key reach, also through a chain of objects that are only references, has two forms only when one of its entries is dropped; then the part is refused as unsupported (`shared-array`), whatever the order of the keys. Otherwise it stays shared.
+
+**Plan checks.** `emitter_write` refuses a Full plan that does not name every page of its source once (`page-coverage`, `page-duplicate`) and a `delta` other than 0, 90, 180, 270 or -90 (`rotate-delta`). In Full mode it drops page labels when the picks are out of order, whatever `reordered` says.
+
 **Streams.** Payload is copied as stored. `/Length` is replaced by the direct new length. With `compress`, a payload of 64 bytes or more without `/Filter` and `/F` is compressed with `deflate.compress_zlib` and used only if smaller; then `/Filter /FlateDecode` is written and `/DecodeParms` omitted.
 
 **Catalog and Info by mode.**
@@ -342,14 +346,16 @@ The encryption dictionary is its own object and is not encrypted. `/Contents` of
 4. `source_open` each; build picks. Only `decrypt` passes a password. `decrypt` of a plain file is accepted and copies it, as Rust.
 5. Split the output path into parent and leaf, `open_dir(parent)`; no slash means `.`. The parent may contain symbolic links, as for any shell command; from here on all work is relative to its descriptor.
    `fs.exists(leaf)` true: exit 3 before any work is staged.
-6. Create the stage `.noko-pdf-<16 hex from host.random>` in the parent: a file, or for split a directory. On `Exists` try again, at most 8 times.
+6. Create the stage `.noko-pdf-<16 hex from host.random>` in the parent: a file, or for split a directory. On `Exists` try again, at most 8 times. A collision reported after something may have been made ends the command with the residue warning instead. The identity of the stage, and of each split part, is read from its descriptor (`fs.stat`) before it is closed.
 7. For each part: `emitter_write`, `agree`, write all bytes, `sync`, `close`, `output_destroy`. Only one part is in memory.
-8. Split: `sync` the stage directory.
+8. Split: `sync` the stage directory. Then, before Seal, look at the names again without following links: the stage must still be the created entry; a file must be regular, mode 0600, owned by this user, under one name and of the written length; a split stage must be a private directory holding exactly its parts (`fs.entries`), each such a file. A difference or a failed lookup is exit 7 and nothing is renamed.
 9. `rename_excl(stage, leaf)`. `Exists` is exit 3.
 10. `sync` the parent. A failure here is exit 7 with "the output was published but could not be confirmed on disk"; the output stays.
 11. Write the line. A failure is exit 1 with "the output was published but the result could not be written".
 
-A failure from 6 to 9 removes exactly the names this call created: its parts, then the stage. If that fails the message ends with ", a private staging file may remain".
+A failure from 6 to 9 removes the parts, then the stage, but only a name that still is the entry this call created. A replaced or unidentifiable entry is left alone. If anything may remain the message ends with ", a private staging file may remain".
+
+The check of step 8 and the rename of step 9 are separate calls. Another writer in the output directory can replace a name between them, and between a check and a removal; the directory is assumed to be the caller's own.
 
 `agree` runs CoreGraphics on the finished bytes, stderr silenced by the existing `quiet_begin`: plain output must open with the expected page count; encrypted output must report `Encrypted`. A disagreement is exit 1, `Internal`, and nothing is published.
 

@@ -121,6 +121,61 @@ test_xref_stream_and_object_stream :: proc(t: ^testing.T) {
 	testing.expect(t, !has(out.buf[:], "BASE-CONTENT"))
 }
 
+// A newer in-use entry at offset 0 is damage in both encodings; it must not
+// fall through to the older object.
+@(test)
+test_zero_offset_in_use_is_refused :: proc(t: ^testing.T) {
+	refused :: proc(t: ^testing.T, input: []u8, loc := #caller_location) {
+		s: Session
+		defer session_close(&s)
+		f := session_open(&s, {input})
+		testing.expect_value(t, status_of(f), Status.Damaged, loc = loc)
+		testing.expect_value(t, code_of(f), "xref-offset", loc = loc)
+	}
+	b := strings.builder_make(context.temp_allocator)
+	first := compressed_file(&b)
+	fmt.sbprintf(&b, "startxref\n%d\n%%%%EOF\n", first)
+	base := strings.clone(strings.to_string(b), context.temp_allocator)
+
+	// A classic table replaces object 5.
+	table := len(base)
+	refused(t, transmute([]u8)fmt.tprintf("%sxref\n5 1\n0000000000 00000 n \ntrailer\n<< /Size 7 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", base, first, table))
+
+	// The same with an xref stream, object 7.
+	row: [dynamic]u8
+	row.allocator = context.temp_allocator
+	entry(&row, 1, 0, 0)
+	s := strings.builder_make(context.temp_allocator)
+	strings.write_string(&s, base)
+	stream := strings.builder_len(s)
+	fmt.sbprintf(&s, "7 0 obj\n<< /Type /XRef /Size 8 /Index [5 1] /W [1 4 2] /Root 1 0 R /Prev %d /Length %d >>\nstream\n", first, len(row))
+	strings.write_bytes(&s, row[:])
+	fmt.sbprintf(&s, "\nendstream\nendobj\nstartxref\n%d\n%%%%EOF\n", stream)
+	refused(t, s.buf[:])
+
+	// An older zero entry that a newer revision replaces is never read.
+	old := strings.builder_make(context.temp_allocator)
+	strings.write_string(&old, "%PDF-1.7\n")
+	bodies := []string{CATALOG, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>", "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>"}
+	offsets: [3]int
+	for body, i in bodies {
+		offsets[i] = strings.builder_len(old)
+		fmt.sbprintf(&old, "%d 0 obj\n%s\nendobj\n", i + 1, body)
+	}
+	xref := strings.builder_len(old)
+	fmt.sbprintf(&old, "xref\n0 5\n0000000000 65535 f \n%010d 00000 n \n%010d 00000 n \n%010d 00000 n \n0000000000 00000 n \n", offsets[0], offsets[1], offsets[2])
+	fmt.sbprintf(&old, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xref)
+	refused(t, transmute([]u8)strings.clone(strings.to_string(old), context.temp_allocator))
+	body := strings.builder_len(old)
+	fmt.sbprintf(&old, "4 0 obj\n%s\nendobj\n", stream_object("VALID-CONTENT"))
+	newer := strings.builder_len(old)
+	fmt.sbprintf(&old, "xref\n4 1\n%010d 00000 n \ntrailer\n<< /Size 5 /Root 1 0 R /Prev %d >>\nstartxref\n%d\n%%%%EOF\n", body, xref, newer)
+	out, got := rewritten(t, old.buf[:])
+	defer output_destroy(&out)
+	testing.expect_value(t, got.pages, 1)
+	testing.expect(t, has(out.buf[:], "VALID-CONTENT"))
+}
+
 @(test)
 test_hybrid_file :: proc(t: ^testing.T) {
 	b := strings.builder_make(context.temp_allocator)

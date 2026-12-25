@@ -36,6 +36,7 @@ Basic :: struct {
 	len_delta:     int,
 	catalog_extra: string,
 	content_data:  string, // "q Q" when empty
+	page_contents: string, // object 3's /Contents, "5 0 R" when empty
 }
 
 basic_default :: proc() -> Basic {
@@ -98,7 +99,8 @@ build_basic :: proc(o: Basic) -> Fx {
 	if len(o.annot) > 0 {
 		annots = " /Annots [8 0 R]"
 	}
-	fx_obj(&fx, 3, fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents 5 0 R%s%s >>", res, annots))
+	contents := o.page_contents if o.page_contents != "" else "5 0 R"
+	fx_obj(&fx, 3, fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents %s%s%s >>", contents, res, annots))
 	if o.with_image {
 		img := fmt.tprintf("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray%s", o.image_extra)
 		fx_stream(&fx, 4, img, transmute([]u8)o.image_data)

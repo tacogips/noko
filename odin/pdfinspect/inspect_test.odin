@@ -3,6 +3,7 @@ package pdfinspect
 
 import "core:fmt"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 
 // --- counters ---------------------------------------------------------------------------
@@ -420,11 +421,24 @@ test_every_parsed_reference_is_checked :: proc(t: ^testing.T) {
 		expect_refusal(t, page, .Damaged, .Missing_Reference)
 	}
 
+	// The same on the page that /Kids reaches, not only on an unused one.
+	for target in ([]string{"7 0 R", "99 0 R", "5 1 R"}) {
+		reached := basic_default()
+		reached.page_contents = target
+		built := build_basic(reached)
+		defer delete(built.buf)
+		text := string(built.buf[:])
+		testing.expect(t, strings.contains(text, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+		testing.expect(t, strings.contains(text, fmt.tprintf("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Contents %s >>\nendobj", target)))
+		expect_refusal(t, reached, .Damaged, .Missing_Reference)
+	}
+
 	// Valid forward references, and text that only looks like a reference.
 	ok := basic_default()
 	ok.catalog_extra = "/Lang 5 0 R"
 	ok.info_body = "[ (99 0 R) <393920302052> [ 2 0 R ] ]"
 	ok.content_data = "99 0 R"
+	ok.page_contents = "5 0 R"
 	fx := build_basic(ok)
 	defer delete(fx.buf)
 	b: Budget

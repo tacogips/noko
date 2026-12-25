@@ -145,7 +145,8 @@ if unavailable. Never use a check followed by ordinary replacing rename.
 Before commit, failure leaves no published batch. Remove a staging entry only
 while its name still is the recorded one. Leave anything else and report it.
 A creation that fails after making an entry reports whether it may remain;
-an existing name is never removed. A new directory that cannot be opened is
+an existing name is never removed, and only
+a collision that made nothing is tried again under another name. A new directory that cannot be opened is
 left in place, whatever the error: without a descriptor its name proves
 nothing. Admit the per-file tables before the
 staging directory exists. Report cleanup failure and possible private residue.

@@ -674,6 +674,78 @@ test_name_tree_shared_kids_hit_the_production_limit :: proc(t: ^testing.T) {
  testing.expect_value(t, len(out.buf), 0)
 }
 
+// Page 1 reaches object 5 through `keys`; object 7 is a dictionary queued
+// behind it, object 8 only a reference to it. Object 6 is a widget that no page
+// lists, placed on page 2.
+@(private = "file")
+shared_array_pdf :: proc(keys, array, later: string) -> []u8 {
+	return build_pdf(
+		{
+			CATALOG,
+			PAGES_TWO,
+			fmt.tprintf("<< /Type /Page /Parent 2 0 R %s >>", keys),
+			"<< /Type /Page /Parent 2 0 R >>",
+			array,
+			"<< /Type /Annot /Subtype /Widget /P 4 0 R >>",
+			later,
+			"5 0 R",
+			"<< /Kept true >>",
+		},
+	)
+}
+
+@(test)
+test_an_array_needing_two_forms_is_refused_in_any_order :: proc(t: ^testing.T) {
+	Case :: struct {
+		keys, later: string,
+	}
+	for c, k in ([]Case {
+		{"/Custom 5 0 R /CO 5 0 R", "null"},
+		{"/CO 5 0 R /Custom 5 0 R", "null"},
+		// The second use comes after the array was written.
+		{"/CO 5 0 R /D 7 0 R", "<< /Custom 5 0 R >>"},
+		{"/Custom 5 0 R /D 7 0 R", "<< /CO 5 0 R >>"},
+		// Through an object that is only a reference.
+		{"/Custom 8 0 R /CO 8 0 R", "null"},
+		{"/Custom 8 0 R /D 7 0 R", "<< /CO 8 0 R >>"},
+		{"/CO 8 0 R /D 7 0 R", "<< /Custom 8 0 R >>"},
+	}) {
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {shared_array_pdf(c.keys, "[6 0 R]", c.later)}) == nil)
+		out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+		defer output_destroy(&out)
+		testing.expectf(t, status_of(f) == .Unsupported && code_of(f) == "shared-array", "case %d: %v", k, f)
+		testing.expect_value(t, len(out.buf), 0)
+		// With both pages nothing is dropped, and nothing is left over.
+		both, g := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0, 1)})
+		defer output_destroy(&both)
+		testing.expectf(t, g == nil, "case %d: %v", k, g)
+	}
+}
+
+@(test)
+test_an_array_with_one_form_stays_shared :: proc(t: ^testing.T) {
+	Case :: struct {
+		keys, array, want: string,
+	}
+	for c, k in ([]Case {
+		{"/Custom 5 0 R", "[6 0 R]", "[null]"},
+		{"/CO 5 0 R", "[6 0 R]", "[]"},
+		// Nothing is dropped: a kept object, and a removed page, which is null
+		// under every key.
+		{"/Custom 5 0 R /CO 5 0 R", "[9 0 R]", "[5 0 R]"},
+		{"/Custom 5 0 R /CO 5 0 R", "[4 0 R]", "[null]"},
+	}) {
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {shared_array_pdf(c.keys, c.array, "null")}) == nil)
+		out := part(t, &s, 0)
+		defer output_destroy(&out)
+		testing.expectf(t, object_text(out.buf[:], 4) == c.want, "case %d: %q", k, object_text(out.buf[:], 4))
+	}
+}
+
 // Writes one subset part and says whether it succeeded.
 @(private = "file")
 part :: proc(t: ^testing.T, s: ^Session, page: u32, loc := #caller_location) -> Output {

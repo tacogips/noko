@@ -120,14 +120,31 @@ push :: proc(list: ^[dynamic]$T, v: T) -> bool {
 	return err == nil
 }
 
+// Makes room for `more` elements after the current ones. Capacity grows by
+// doubling, so many small appends copy a linear total whatever the allocator
+// does with a resize. False when the sum would overflow or memory is refused;
+// the list is then unchanged.
+@(private)
+reserve_more :: proc(list: ^[dynamic]$T, more: int) -> bool {
+	if more < 0 || more > max(int) - len(list) {
+		return false
+	}
+	need := len(list) + more
+	if need <= cap(list) {
+		return true
+	}
+	doubled := 2 * cap(list) if cap(list) <= max(int) / 2 else need
+	return reserve(list, max(need, doubled)) == nil
+}
+
 @(private)
 push_bytes :: proc(list: ^[dynamic]u8, data: []u8) -> bool {
 	if len(data) == 0 {
 		return true
 	}
-	if err := reserve(list, len(list) + len(data)); err != nil {
+	if !reserve_more(list, len(data)) {
 		return false
 	}
-	_, err := append(list, ..data)
-	return err == nil
+	n, err := append(list, ..data)
+	return err == nil && n == len(data)
 }

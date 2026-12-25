@@ -165,20 +165,25 @@ same_identity :: proc "contextless" (x, y: Stat_Info) -> bool {
 	return same_entry(x, y) && x.mode == y.mode
 }
 
-// The created file, still private, alone under one name and complete.
-@(private)
-file_intact :: proc "contextless" (info: Stat_Info, file: Staged, euid: u32) -> bool {
-	return file.known && same_entry(info, file.id) && info.kind == .Regular && info.nlink == 1 && info.uid == euid && info.mode == 0o600 && info.size == u64(len(file.payload))
+// Whether `info` still is the file this call created as `id`: private, alone
+// under one name and of `size` bytes. Shared with the writer of odin/pdfcli.
+file_intact :: proc "contextless" (info, id: Stat_Info, known: bool, size: u64, euid: u32) -> bool {
+	return known && same_entry(info, id) && info.kind == .Regular && info.nlink == 1 && info.uid == euid && info.mode == 0o600 && info.size == size
 }
 
-@(private)
+// The same for a private directory this call created.
+dir_intact :: proc "contextless" (info, id: Stat_Info, known: bool, euid: u32) -> bool {
+	return known && same_entry(info, id) && info.kind == .Dir && info.uid == euid && info.mode == 0o700
+}
+
 Held :: enum u8 {
 	Gone,
 	Ours,
 	Unverified, // another entry, or one that cannot be told: it is left alone
 }
 
-@(private)
+// What the name holds now, a link not followed, compared with what this call
+// created. Only `Ours` may be removed or renamed.
 held_entry :: proc(fs: Fs, dir: i32, name: string, id: Stat_Info, known: bool) -> Held {
 	now, err := fs.stat_at(fs.ctx, dir, name)
 	if err == .Missing {
@@ -258,7 +263,7 @@ compare_file :: proc(fs: Fs, fd: i32, file: Staged, euid: u32, a: mem.Allocator)
 	if serr != .None {
 		return false, serr, false
 	}
-	if !file_intact(info, file, euid) {
+	if !file_intact(info, file.id, file.known, u64(len(file.payload)), euid) {
 		return false, .None, false
 	}
 	payload := file.payload
@@ -393,7 +398,8 @@ extract :: proc(
 			stage = fd
 			break
 		}
-		if merr != .Exists {
+		// Only a collision that made nothing is tried again under another name.
+		if merr != .Exists || partial {
 			break
 		}
 	}
@@ -515,7 +521,7 @@ extract :: proc(
 			break
 		}
 		info, e := fs.stat_at(fs.ctx, stage, leaf_name(leaf[:], images, k))
-		if e != .None || !file_intact(info, files[k], euid) {
+		if e != .None || !file_intact(info, files[k].id, files[k].known, u64(len(files[k].payload)), euid) {
 			out.err = .Io
 		}
 	}
