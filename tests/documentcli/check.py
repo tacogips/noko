@@ -20,6 +20,8 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests/parallel"))
+import pool  # noqa: E402
 CATALOG = ROOT / "odin/connectors/catalog"
 CLI = ROOT / "odin/documentcli"
 OPERATOR = ROOT / "odin/operator"
@@ -47,6 +49,49 @@ CLI_CONTROLS = {
 }
 
 
+def noko_builds(work):
+    """The four builds of the shipped command, in summary order: (step name, argument vector)."""
+    builds = []
+    for label, mode, extra in check_modes.select((("none", "none", ["-debug"]), ("speed", "speed", []))):
+        builds.append(("noko-build-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", *extra, f"-out:{work / ('noko-' + label)}"]))
+    for define in CLI_CONTROLS:
+        slug = define.split("=")[1]
+        builds.append(("noko-build-" + slug, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:{define}", f"-out:{work / ('noko-' + slug)}"]))
+    return builds
+
+
+def build_together(builds, run, logs, summary):
+    """Run the builds at most NOKO_CHECK_WORKERS at a time. Summary steps keep plan order."""
+    first = len(summary["steps"])
+
+    errors = []
+
+    def job(name, argv):
+        def body():
+            try:
+                run(name, argv)
+            except (RuntimeError, ValueError) as error:
+                errors.append(error)
+                return 1
+            return 0
+
+        return pool.Job(name, body)
+
+    with pool.Control() as control:
+        result = pool.run_jobs(
+            [job(name, argv) for name, argv in builds],
+            pool.worker_count(), control, logs=logs, emit=pool.line,
+        )
+        if control.received:
+            sys.exit(128 + control.received[0])
+    order = {name: at for at, (name, _) in enumerate(builds)}
+    summary["steps"][first:] = sorted(summary["steps"][first:], key=lambda step: order[step["name"]])
+    if errors:
+        raise errors[0]
+    if result.status:
+        raise RuntimeError(f"builds did not pass: {result.outcomes}")
+
+
 def main():
     os.chdir(ROOT)
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
@@ -65,9 +110,8 @@ def main():
         merged = dict(os.environ, **(env or {}))
         with log.open("x") as output:
             try:
-                result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
-                                        timeout=timeout, env=merged, cwd=ROOT)
-                code = result.returncode
+                code = pool.call([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                                 timeout=timeout, env=merged, cwd=ROOT)
             except subprocess.TimeoutExpired:
                 code = None
         text = log.read_text(errors="replace")
@@ -76,7 +120,7 @@ def main():
         ok = (code != 0) if expect_fail else (code == 0)
         summary["steps"].append({"name": name, "exit": code, "expected_failure": expect_fail,
                                  "log": str(log.relative_to(ROOT))})
-        print(name, "exit", code, "(expected failure)" if expect_fail else "", flush=True)
+        pool.say(f"{name} exit {code} {'(expected failure)' if expect_fail else ''}")
         if not ok:
             raise RuntimeError(name + " failed:\n" + text[-2500:])
         return text
@@ -251,11 +295,9 @@ def main():
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # ---- the shipped command, from an isolated cwd and HOME: three binaries ----------------------------------------------------------------
-    binaries = {}
-    for label, mode, extra in check_modes.select((("none", "none", ["-debug"]), ("speed", "speed", []))):
-        binary = work / ("noko-" + label)
-        run("noko-build-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", *extra, f"-out:{binary}"])
-        binaries[label] = binary
+    build_logs = fresh_dir("build-logs")
+    build_together(noko_builds(work), run, build_logs, summary)
+    binaries = {label: work / ("noko-" + label) for label in check_modes.select(("none", "speed"))}
     shipped = check_modes.noko()
     require(shipped.exists(), f"build:noko-check has not produced {shipped.relative_to(ROOT)}")
     binaries["shipped"] = shipped
@@ -272,7 +314,6 @@ def main():
     for define, (sections, needle) in CLI_CONTROLS.items():
         slug = define.split("=")[1]
         binary = work / ("noko-" + slug)
-        run("noko-build-" + slug, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:{define}", f"-out:{binary}"])
         with (evidence / f"cli-control-{slug}.log").open("x") as log:
             fails = cli_oracle.suite(binary, work, "ctl-" + slug, only=sections, log=log)
         require(fails and any(needle in f for f in fails), f"control {define} did not fail with {needle!r}: {fails[:3]}")

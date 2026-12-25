@@ -61,6 +61,7 @@ EXEMPTIONS = [
     *exempt("scripts/noko_artifact.py", "R1 R2", "it parses the flag of the command it receives"),
     *exempt("tests/noko_artifact/check.py", "R1", "fake compiler: -o:speed is test data"),
     *exempt("tests/cli_verification/check.py", "R1 R2", "it tests command lists and compiles nothing"),
+    *exempt("tests/parallel/check.py", "R1 R2", "it tests command lists and compiles nothing"),
     *exempt("tests/cli_verification/matrix.py", "R2", "a plan of names; the modes come from the helper"),
     *exempt("tests/window_verification/check.py", "R1 R2", "it tests command lists and compiles nothing"),
     *exempt("tests/window_verification/plan.py", "R1 R2", "builds a plan for the modes it is given"),

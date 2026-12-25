@@ -1,9 +1,10 @@
-"""Run one CLI verification task, or all seven serially with shared root builds.
+"""Run one CLI verification task, or all seven with shared root builds.
 
 See docs/migration/noko-cli-build-reuse.md. The selected root binaries are placed
 in this invocation before the first script. Scripts copy them from $1. They are
 built fresh, except that an owned artifact session may deliver the production
-speed build.
+speed build. Builds and then scripts run at most NOKO_CHECK_WORKERS at a time,
+see docs/migration/noko-parallel-checks.md.
 """
 
 import os
@@ -11,14 +12,16 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests/parallel"))
 import noko_artifact  # noqa: E402
-sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+import pool  # noqa: E402
 
 SCRIPTS = Path("tests/cli_verification")
 MODES = check_modes.select(("none", "speed"))
@@ -85,11 +88,16 @@ def build_command(variant, mode, out, env):
 
 
 def run_build(argv, cwd, env):
-    return subprocess.run(argv, cwd=cwd, env=env).returncode
+    return pool.call(argv, cwd=cwd, env=env)
 
 
-def exit_status(code):
-    return 128 - code if code < 0 else code
+def launch_task(argv, cwd, env, stdout, stderr):
+    """Run one Raven launch. Its private temporary directory identifies its processes."""
+    code = pool.call(argv, cwd=cwd, env=env, stdout=stdout, stderr=stderr, tokens=(env["TMPDIR"],))
+    return subprocess.CompletedProcess(argv, code)
+
+
+exit_status = pool.exit_status
 
 
 def launch_status(error):
@@ -142,36 +150,47 @@ def snapshot(masters):
         return None
 
 
-def prebuild(tasks, root, masters, env, builder, report):
-    """Build each selected variant and mode once. Return the first failure status."""
-    pairs = dict.fromkeys(
-        (variant, mode) for _, _, sequence in tasks for mode, variant, _ in sequence
-    )
-    for variant, mode in pairs:
-        master = masters / f"{variant}-{mode}"
-        if os.path.lexists(master):
-            return failure(report, "foreign-product")
-        start = time.monotonic()
-        label, status = "build", 1
-        try:
-            status = exit_status(builder(build_command(variant, mode, master, env), root, env))
-        except OSError as error:
-            label, status = "build-launch", launch_status(error)
-        finally:
-            report(
-                f"cli-matrix: build {variant} -o:{mode} status={status} "
-                f"seconds={time.monotonic() - start:.1f}"
-            )
-        if status:
-            return failure(report, label, status)
-        if not usable(master):
-            return failure(report, "product")
-        master.chmod(0o555)
-    masters.chmod(0o500)
+def build_one(variant, mode, root, masters, env, builder, report):
+    """Build one variant and mode. Return its failure status."""
+    master = masters / f"{variant}-{mode}"
+    if os.path.lexists(master):
+        return failure(report, "foreign-product")
+    start = time.monotonic()
+    label, status = "build", 1
+    try:
+        status = exit_status(builder(build_command(variant, mode, master, env), root, env))
+    except OSError as error:
+        label, status = "build-launch", launch_status(error)
+    finally:
+        report(
+            f"cli-matrix: build {variant} -o:{mode} status={status} "
+            f"seconds={time.monotonic() - start:.1f}"
+        )
+    if status:
+        return failure(report, label, status)
+    if not usable(master):
+        return failure(report, "product")
+    master.chmod(0o555)
     return 0
 
 
-def run_task(script, root, masters, sealed, env, output, report, launcher):
+def build_jobs(tasks, root, masters, env, builder, report):
+    """One job per selected variant and mode, in first-use order."""
+    pairs = dict.fromkeys(
+        (variant, mode) for _, _, sequence in tasks for mode, variant, _ in sequence
+    )
+    return [
+        pool.Job(
+            f"build {variant} -o:{mode}",
+            lambda variant=variant, mode=mode: build_one(
+                variant, mode, root, masters, env, builder, report
+            ),
+        )
+        for variant, mode in pairs
+    ]
+
+
+def run_task(script, root, masters, sealed, env, output, report, launcher, after=None):
     """Run one script in its own Raven run. Raven owns that run directory."""
     raven = str(root / ".raven/raven")
     argv = [raven, "builds", "run", "--", "sh", "-e", str(script), str(masters)]
@@ -181,30 +200,30 @@ def run_task(script, root, masters, sealed, env, output, report, launcher):
         )
     except OSError as error:
         return failure(report, "task-launch", launch_status(error))
-    if status == 0 and snapshot(masters) != sealed:
-        return failure(report, "master-changed")
+    if snapshot(masters) != sealed:
+        if status == 0:
+            return failure(report, "master-changed")
+        if after:
+            after()
     return status
 
 
-def run_serial(tasks, root, base, builder, report, output, launcher):
-    """Build the masters, then run each script. Return the first failure status."""
-    masters = base / "m"
-    build_temp = base / "tb"
-    masters.mkdir(mode=0o700)
-    build_temp.mkdir(mode=0o700)
-    status = prebuild(tasks, root, masters, scratch_env(root, build_temp), builder, report)
-    if status:
-        return status
-    sealed = snapshot(masters)
-    if sealed is None:
-        # Two failed reads compare equal, so an unreadable seal cannot prove anything.
-        return failure(report, "master-unreadable")
-    for number, (name, script, _) in enumerate(tasks, 1):
+def task_job(number, task, root, base, masters, sealed, output, report, launcher, running, journal):
+    name, script, _ = task
+
+    def action():
         temp = base / f"t{number}"
         temp.mkdir(mode=0o700)
         env = scratch_env(root, temp)
         start = time.monotonic()
         status = 1
+
+        def changed():
+            if journal:
+                others = ", ".join(sorted(running - {name})) or "none"
+                journal(f"masters changed after {name}, also running: {others}")
+
+        running.add(name)
         try:
             status = run_task(
                 root / SCRIPTS / script,
@@ -215,15 +234,68 @@ def run_serial(tasks, root, base, builder, report, output, launcher):
                 output,
                 report,
                 launcher,
+                changed,
             )
         finally:
+            running.discard(name)
             report(
                 f"cli-matrix: task {name} status={status} "
                 f"seconds={time.monotonic() - start:.1f}"
             )
-        if status:
-            return status
-    return 0
+        return status
+
+    return pool.Job(name, action)
+
+
+def run_pool(tasks, root, base, builder, report, output, launcher, workers, journal, control):
+    """Build the masters, then run the scripts. Return the first failure status."""
+    masters = base / "m"
+    build_temp = base / "tb"
+    masters.mkdir(mode=0o700)
+    build_temp.mkdir(mode=0o700)
+    logs = None
+    if journal:
+        logs = base / "log"
+        logs.mkdir(mode=0o700)
+
+    def run(jobs, folder):
+        if logs is None:
+            return pool.run_jobs(jobs, workers, control)
+        (logs / folder).mkdir(mode=0o700)
+        return pool.run_jobs(jobs, workers, control, logs=logs / folder, emit=journal)
+
+    def not_run():
+        if journal:
+            for name, _, _ in tasks:
+                journal(f"result {name} {pool.NOT_RUN}")
+
+    builds = build_jobs(tasks, root, masters, scratch_env(root, build_temp), builder, report)
+    status = run(builds, "build").status
+    if status:
+        not_run()
+        return status
+    masters.chmod(0o500)
+    sealed = snapshot(masters)
+    if sealed is None:
+        # Two failed reads compare equal, so an unreadable seal cannot prove anything.
+        not_run()
+        return failure(report, "master-unreadable")
+    running = set()
+    jobs = [
+        task_job(number, task, root, base, masters, sealed, output, report, launcher, running, journal)
+        for number, task in enumerate(tasks, 1)
+    ]
+    unchanged = True
+    try:
+        status = run(jobs, "task").status
+    finally:
+        # On every path, after the last task has ended.
+        unchanged = snapshot(masters) == sealed
+        if journal:
+            journal("masters unchanged" if unchanged else "masters changed")
+    if not status and not unchanged:
+        return failure(report, "master-changed")
+    return status
 
 
 def release(masters, report):
@@ -240,20 +312,54 @@ def execute(
     tasks,
     root,
     run_dir,
-    builder=run_build,
+    builder=None,
     report=None,
     output=None,
-    launcher=subprocess.run,
+    launcher=None,
+    workers=None,
+    journal=None,
 ):
-    """Run tasks serially with staging in a new private directory. Stop at the first failure."""
-    report = report or (lambda line: print(line, flush=True))
+    """Run tasks with staging in a new private directory. Stop at the first failure.
+
+    A caller that supplies the builder or launcher gets one worker and no journal.
+    """
+    own = builder is None and launcher is None
+    closed = threading.Event()
+
+    def emit(line):
+        pool.line(line)
+
+    report = report or emit
+    if own:
+        if workers is None:
+            workers = pool.worker_count()
+        if journal is None:
+            journal = lambda line: report(f"cli-matrix: {line}")
+    workers = workers or 1
+    builder = builder or run_build
+    launcher = launcher or launch_task
     root = Path(os.path.realpath(root))
     base = Path(tempfile.mkdtemp(prefix="cm.", dir=os.path.realpath(run_dir)))
-    try:
-        status = run_serial(tasks, root, base, builder, report, output, launcher)
-    finally:
-        # Runs on exceptions too. It never replaces an exception or an earlier status.
-        cleanup = release(base / "m", report)
+    with pool.Control() as control:
+        direct = report
+
+        def safe_report(line):
+            # A closed output must not turn a stop into a failure.
+            try:
+                direct(line)
+            except OSError:
+                if not control.stopping.is_set():
+                    raise
+                closed.set()
+                pool.discard_output()
+
+        try:
+            status = run_pool(
+                tasks, root, base, builder, safe_report, output, launcher, workers, journal, control
+            )
+        finally:
+            # Runs on exceptions too. It never replaces an exception or an earlier status.
+            cleanup = release(base / "m", safe_report)
     return status or cleanup
 
 

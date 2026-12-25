@@ -65,6 +65,10 @@ selections use the same extracted scripts, prebuild all selected masters before
 the first script, run scripts serially in plan order and run modes in original
 order, `none` then `speed`.
 
+Scheduling is superseded by [noko-parallel-checks.md](noko-parallel-checks.md):
+builds and scripts run at most `NOKO_CHECK_WORKERS` (1 to 4) at a time, and 1
+keeps the order described here.
+
 ## Outer staging
 
 Require the physical checkout root as cwd and an existing absolute Raven run
