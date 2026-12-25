@@ -11,6 +11,7 @@ import rh "../../runhost"
 import "core:c"
 import "core:fmt"
 import "core:os"
+import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -121,6 +122,9 @@ Exec_Probe :: struct {
 	wrong:       string,
 	cancelled:   string,
 	cancel_code: int,
+	// Journal reads of the one listing, by path.
+	reads:       int,
+	observes:    int,
 }
 
 @(private = "file")
@@ -350,17 +354,62 @@ exec_write :: proc(t: ^testing.T, f: Exec_Fixture, w: ^Exec_Write) {
 }
 
 @(private = "file")
-exec_image :: proc(t: ^testing.T, f: Exec_Fixture) -> string {
-	data, err := os.read_entire_file(fmt.tprintf("%s/instances.img", f.target.root), context.temp_allocator)
-	testing.expect(t, err == nil)
-	return string(data)
+exec_image_path :: proc(f: Exec_Fixture) -> string {
+	return fmt.tprintf("%s/instances.img", f.target.root)
+}
+
+// The whole store image, owned by the caller. ok is false, with nothing to
+// release, when it could not be read.
+@(private = "file")
+exec_snapshot :: proc(path: string) -> (data: []u8, ok: bool) {
+	read, err := os.read_entire_file(path, context.allocator)
+	// A failed read leaves nothing allocated.
+	if err != nil { return nil, false }
+	return read, true
+}
+
+// Compare the image on disk with want. A failed read compares nothing.
+@(private = "file")
+exec_compare :: proc(path: string, want: []u8, comparisons: ^int) -> (same, read: bool) {
+	now := exec_snapshot(path) or_return
+	defer delete(now)
+	comparisons^ += 1
+	return slice.equal(now, want), true
+}
+
+@(private = "file")
+exec_expect_image :: proc(t: ^testing.T, f: Exec_Fixture, want: []u8, equal: bool, loc := #caller_location) {
+	comparisons := 0
+	same, read := exec_compare(exec_image_path(f), want, &comparisons)
+	if !testing.expect(t, read, "the image was not read", loc = loc) { return }
+	testing.expect(t, same == equal, "the image comparison differs", loc = loc)
+}
+
+// A read that fails reaches no comparison, and one changed byte of an image of
+// the same length is seen.
+@(private = "file")
+exec_comparison_is_real :: proc(t: ^testing.T, f: Exec_Fixture, image: []u8) {
+	comparisons := 0
+	_, read := exec_compare(fmt.tprintf("%s.absent", exec_image_path(f)), image, &comparisons)
+	testing.expect(t, !read)
+	testing.expect_value(t, comparisons, 0)
+	if !testing.expect(t, len(image) > 0) { return }
+	changed, err := slice.clone(image)
+	if !testing.expect(t, err == nil) { return }
+	defer delete(changed)
+	changed[len(changed) - 1] ~= 1
+	same, again := exec_compare(exec_image_path(f), changed, &comparisons)
+	testing.expect(t, again && !same)
+	testing.expect_value(t, comparisons, 1)
 }
 
 @(private = "file")
 exec_newest_while_active :: proc(ctx: rawptr) {
 	p := (^Exec_Probe)(ctx)
 	p.calls += 1
+	listing_reads, listing_observes = 0, 0
 	_, _, p.active = exec_history(p.f, "1")
+	p.reads, p.observes = listing_reads, listing_observes
 }
 
 @(test)
@@ -376,13 +425,19 @@ instance_executions_skip_a_reservation_without_a_journal :: proc(t: ^testing.T) 
 	testing.expect_value(t, code, 0)
 	testing.expect_value(t, probe.calls, 1)
 	testing.expect_value(t, probe.active, `[{"sessionId":"2","status":"running","exitCode":null,"reason":null}]` + "\n")
+	// A healthy active row costs one journal read, not an observation and a read.
+	testing.expect_value(t, probe.reads, 1)
+	testing.expect_value(t, probe.observes, 0)
 	prior = `[{"sessionId":"2","status":"completed","exitCode":0,"reason":null}]` + "\n"
 
 	// Reserved, then started, with no journal: the prior run is still shown.
 	w := Exec_Write{effect = .Reserve, phase = .Starting}
 	exec_write(t, f, &w)
 	testing.expect_value(t, w.session, u64(3))
-	before := strings.clone(exec_image(t, f), context.temp_allocator)
+	reserved, took := exec_snapshot(exec_image_path(f))
+	if !testing.expect(t, took, "the reserved image was not read") { return }
+	defer delete(reserved)
+	exec_comparison_is_real(t, f, reserved)
 	rows: string
 	_, failure, rows = exec_history(f, "1")
 	testing.expect(t, failure == "" && rows == prior, rows)
@@ -396,13 +451,15 @@ instance_executions_skip_a_reservation_without_a_journal :: proc(t: ^testing.T) 
 	// A cancellation was accepted only with a journal: its loss is reported.
 	w.phase = .Cancelling
 	exec_write(t, f, &w)
-	lost := strings.clone(exec_image(t, f), context.temp_allocator)
+	lost, kept := exec_snapshot(exec_image_path(f))
+	if !testing.expect(t, kept, "the cancelling image was not read") { return }
+	defer delete(lost)
 	code, failure, _ = exec_history(f, "1")
 	testing.expect_value(t, code, 1)
 	testing.expect_value(t, failure, "Corrupt")
 	_, busy, _ = exec_run(f)
 	testing.expect_value(t, busy, "Busy")
-	testing.expect_value(t, exec_image(t, f), lost)
+	exec_expect_image(t, f, lost, true)
 
 	// A settled row without its run is a failure.
 	w.phase = .Completed
@@ -411,8 +468,10 @@ instance_executions_skip_a_reservation_without_a_journal :: proc(t: ^testing.T) 
 	testing.expect_value(t, failure, "Corrupt")
 	w.phase = .Running
 	exec_write(t, f, &w)
-	testing.expect(t, exec_image(t, f) != before, "the started row was not stored")
-	before = strings.clone(exec_image(t, f), context.temp_allocator)
+	exec_expect_image(t, f, reserved, false)
+	started, stored := exec_snapshot(exec_image_path(f))
+	if !testing.expect(t, stored, "the started image was not read") { return }
+	defer delete(started)
 
 	// The journal of another plan cannot confirm the reservation.
 	root := fmt.tprintf("%s/run-3", f.target.root)
@@ -425,5 +484,5 @@ instance_executions_skip_a_reservation_without_a_journal :: proc(t: ^testing.T) 
 	_, failure, _ = exec_history(f, "1")
 	testing.expect_value(t, failure, "Corrupt")
 	// Listing wrote, repaired and released nothing.
-	testing.expect_value(t, exec_image(t, f), before)
+	exec_expect_image(t, f, started, true)
 }

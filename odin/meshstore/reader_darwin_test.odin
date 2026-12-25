@@ -1,0 +1,215 @@
+#+test
+#+build darwin
+package meshstore
+
+// What a refused open leaves behind and how the peer read counts dead letters.
+// The fixtures are those of store_darwin_test.odin.
+
+import "core:fmt"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
+import "core:testing"
+
+@(private = "file")
+reset_handle_counts :: proc() {
+	dirs_held, dirs_closed, dbs_held, dbs_closed = 0, 0, 0, 0
+	held_dir = -1
+}
+
+// A failed open is inert and released exactly what it took: nothing in it names
+// a handle. The number its directory had now belongs to a sentinel, which two
+// closes of the refused value must leave alone.
+@(private = "file")
+refused_open_is_inert :: proc(t: ^testing.T, root: string, mode: Mode, want: Error, dirs, dbs: int) {
+	reset_handle_counts()
+	c, present, err := open_conn(root, mode)
+	testing.expect_value(t, err, want)
+	testing.expect(t, !present)
+	testing.expect(t, c.db == nil)
+	testing.expect_value(t, c.dir, posix.FD(-1))
+	testing.expect(t, !c.in_txn)
+	testing.expect_value(t, dirs_held, dirs)
+	testing.expect_value(t, dirs_closed, dirs)
+	testing.expect_value(t, dbs_held, dbs)
+	testing.expect_value(t, dbs_closed, dbs)
+	if dirs == 0 {
+		close_conn(&c)
+		return
+	}
+	held := held_dir
+	testing.expect_value(t, posix.fcntl(held, .GETFD), -1)
+	null := posix.open("/dev/null", {.WRONLY})
+	if !testing.expect(t, null >= 0) {return}
+	if null != held {
+		testing.expect_value(t, posix.dup2(null, held), held)
+		posix.close(null)
+	}
+	close_conn(&c)
+	close_conn(&c)
+	one: [1]u8
+	testing.expect_value(t, posix.write(held, raw_data(one[:]), 1), 1)
+	// Negative control: a value that still named the directory would close the
+	// sentinel. It holds no database, so nothing is closed twice.
+	stale := Conn{dir = held}
+	close_conn(&stale)
+	testing.expect_value(t, posix.write(held, raw_data(one[:]), 1), -1)
+}
+
+@(test)
+a_failed_open_returns_an_inert_value :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
+	fixture: Fixture
+	make_fixture(t, &fixture)
+	defer drop_fixture(t, &fixture)
+	root := fixture.root
+
+	// Absence creates nothing: no directory, then a directory and no database.
+	refused_open_is_inert(t, root, .Read, .None, 0, 0)
+	refused_open_is_inert(t, root, .Write, .None, 0, 0)
+	testing.expect(t, posix.mkdir(cpath(root, "/mesh"), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	refused_open_is_inert(t, root, .Read, .None, 1, 0)
+	st: posix.stat_t
+	testing.expect(t, posix.lstat(cpath(root, "/mesh/mesh.sqlite"), &st) != .OK)
+
+	populate(t, root)
+	// After the directory was taken and before SQLite: a mode nothing may use.
+	testing.expect(t, posix.chmod(cpath(root, "/mesh/mesh.sqlite"), {.IRUSR, .IWUSR, .IRGRP}) == .OK)
+	refused_open_is_inert(t, root, .Read, .Unsafe, 1, 0)
+	testing.expect(t, posix.chmod(cpath(root, "/mesh/mesh.sqlite"), {.IRUSR, .IWUSR}) == .OK)
+
+	// After BEGIN: the schema read inside the transaction refuses the version.
+	damage(t, root, "PRAGMA user_version=2")
+	refused_open_is_inert(t, root, .Read, .Unsupported, 1, 1)
+	refused_open_is_inert(t, root, .Write, .Unsupported, 1, 1)
+	damage(t, root, "PRAGMA user_version=1")
+
+	// The same root opens normally afterwards, and no lock was left.
+	testing.expect_value(t, counts(t, root), POPULATED)
+	testing.expect_value(t, peer_remove(root, "remote"), Error.None)
+}
+
+// Zero, repeated and unmatched targets around and between the peers, and a
+// failure at every statement step, the two final ones included.
+@(test)
+a_peer_read_merges_grouped_dead_letters :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
+	fixture: Fixture
+	make_fixture(t, &fixture)
+	defer drop_fixture(t, &fixture)
+	root := fixture.root
+	_, ierr := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, ierr, Error.None)
+	// Added out of order.
+	peers := [?][2]string{{"c-peer", "nodekey:c"}, {"a-peer", "nodekey:a"}, {"b-peer", "nodekey:b"}}
+	for peer in peers {
+		refusal, err := peer_add(root, peer[0], peer[1], .Sub, false, "")
+		testing.expect(t, err == .None && refusal == .None)
+	}
+	targets := [?]string{"aaaa", "a-peer", "a-peer", "bz", "c-peer", "c-peer", "c-peer", "zz"}
+	for target, i in targets {
+		seed(t, root, "INSERT INTO dead_letters VALUES(?1,?2,x'00')", fmt.tprintf("k%d", i), target)
+	}
+	// The bytes of a-peer as a blob are no environment name.
+	seed(t, root, "INSERT INTO dead_letters VALUES('blob',x'612d70656572',x'00')")
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	defer peer_fault = 0
+	failures := 0
+	for point in 1 ..< 32 {
+		peer_fault = point
+		list, err := read_peers(root, mem.tracking_allocator(&track))
+		peer_fault = 0
+		if err != .None {
+			failures += 1
+			testing.expect_value(t, err, Error.IO)
+			testing.expect_value(t, len(list.rows), 0)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			continue
+		}
+		if testing.expect_value(t, len(list.rows), 3) {
+			names := [3]string{"a-peer", "b-peer", "c-peer"}
+			letters := [3]i64{2, 0, 3}
+			for row, i in list.rows {
+				testing.expect_value(t, row.env_id, names[i])
+				testing.expect_value(t, row.dead_letters, letters[i])
+			}
+		}
+		peers_destroy(&list)
+		break
+	}
+	// Five groups and their end, three peers and their end.
+	testing.expect_value(t, failures, 10)
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// Virtual machine steps of one statement, which must read no row per peer.
+@(private = "file")
+uncorrelated_steps :: proc(t: ^testing.T, db: rawptr, sql: cstring) -> int {
+	explain, perr := prepare(db, fmt.ctprintf("EXPLAIN QUERY PLAN %s", sql), nil)
+	if !testing.expect_value(t, perr, Error.None) {return 0}
+	lines := 0
+	for {
+		more, err := next_row(explain)
+		if !testing.expect_value(t, err, Error.None) || !more {break}
+		detail, verr := col_view(explain, 3)
+		testing.expect_value(t, verr, Error.None)
+		testing.expectf(t, !strings.contains(detail, "CORRELATED"), "%s", detail)
+		lines += 1
+	}
+	_ = sqlite3_finalize(explain)
+	testing.expect(t, lines > 0)
+
+	stmt, err := prepare(db, sql, nil)
+	if !testing.expect_value(t, err, Error.None) {return 0}
+	defer sqlite3_finalize(stmt)
+	for {
+		more, step_err := next_row(stmt)
+		if !testing.expect_value(t, step_err, Error.None) || !more {break}
+	}
+	// SQLITE_STMTSTATUS_VM_STEP
+	return int(sqlite3_stmt_status(stmt, 4, 0))
+}
+
+@(test)
+grouped_dead_letters_cost_one_pass :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	steps, measured: [2]int
+	for size, round in ([]int{200, 400}) {
+		fixture: Fixture
+		make_fixture(t, &fixture)
+		defer drop_fixture(t, &fixture)
+		root := fixture.root
+		_, ierr := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, ierr, Error.None)
+		// As many peers as dead letters, one for each.
+		seed(t, root, fmt.ctprintf("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d) INSERT INTO peers SELECT printf('p%%05d',i), printf('nodekey:%%05d',i), 'sub' FROM n", size))
+		seed(t, root, fmt.ctprintf("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d) INSERT INTO dead_letters SELECT printf('d%%05d',i), printf('p%%05d',i), x'00' FROM n", size))
+
+		{
+			c, present, err := open_conn(root, .Read)
+			if !testing.expect(t, present && err == .None) {return}
+			defer close_conn(&c)
+			testing.expect_value(t, exec(c.db, "PRAGMA automatic_index=OFF"), Error.None)
+			measured[round] = uncorrelated_steps(t, c.db, PEER_ROWS) + uncorrelated_steps(t, c.db, DEAD_COUNTS)
+		}
+
+		peer_steps = 0
+		list, err := read_peers(root)
+		steps[round] = peer_steps
+		testing.expect_value(t, err, Error.None)
+		if testing.expect_value(t, len(list.rows), size) {
+			for row, i in list.rows {
+				testing.expect_value(t, row.env_id, fmt.tprintf("p%05d", i + 1))
+				testing.expect_value(t, row.dead_letters, i64(1))
+			}
+		}
+		peers_destroy(&list)
+	}
+	// Twice the rows: about twice the work, where a scan per peer takes four.
+	testing.expectf(t, steps[0] > 0 && steps[1] < 3 * steps[0], "%v", steps)
+	testing.expectf(t, measured[0] > 0 && measured[1] < 3 * measured[0], "%v", measured)
+}

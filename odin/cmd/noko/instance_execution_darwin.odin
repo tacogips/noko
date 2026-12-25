@@ -453,21 +453,38 @@ run_instance :: proc(call: ^Call, hooks: Instance_Hooks, b: ^strings.Builder) ->
 	return 0 if phase == .Completed else 1
 }
 
+when ODIN_TEST {
+	// The journal reads of this thread's listings, by path: confirmed reads of
+	// an active row and observations. No product build has these.
+	@(private, thread_local)
+	listing_reads, listing_observes: int
+}
+
+@(private = "file")
+observe_row :: proc(root: string, record: x.Record) -> rh.Pinned_End {
+	when ODIN_TEST { listing_observes += 1 }
+	return rh.pinned_observe(root, record.session, record.selected.revision, record.selected.instance)
+}
+
 // What the saved run of a listed row says, read without the image lock. A
-// reservation that is starting or running and whose journal certainly does not
-// exist yet is not listed. A cancellation needs that journal, so a cancelling
-// row without one is missing evidence. Every other row must be confirmed by its
-// run, else ok is false.
+// settled row must be confirmed by its run. An active row is confirmed by one
+// read of its journal against Plan_1, the revision and the instance. When that
+// read fails, a starting or running reservation whose journal certainly does
+// not exist yet is not listed. A cancellation needs that journal, so a
+// cancelling row without one is missing evidence. Anything else is ok = false.
 @(private = "file")
 run_evidence :: proc(root: string, record: x.Record) -> (shown, ok: bool) {
-	end := rh.pinned_observe(root, record.session, record.selected.revision, record.selected.instance)
 	if !x.active(record.phase) {
-		phase, confirmed := end_phase(end)
+		phase, confirmed := end_phase(observe_row(root, record))
 		return true, confirmed && phase == record.phase
 	}
-	if end == .Unstarted { return false, record.phase == .Starting || record.phase == .Running }
+	when ODIN_TEST { listing_reads += 1 }
 	receipt, reason := rh.session_read(root, record.session)
-	if reason != .None { return false, false }
+	if reason != .None {
+		// Only a definite absence hides it. An uncertain journal is not absent.
+		unstarted := observe_row(root, record) == .Unstarted
+		return false, unstarted && (record.phase == .Starting || record.phase == .Running)
+	}
 	info, decoded := rh.decode_binding_info(receipt.binding[:])
 	return true, decoded && info.version == .Plan_1 && info.header.identity.definition == record.selected.revision &&
 		rh.binding_policy_ok(info, record.selected.instance)

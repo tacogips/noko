@@ -810,62 +810,131 @@ a_missing_and_a_duplicate_original_key_are_refused_in_both_formats :: proc(t: ^t
 	}
 }
 
+// What the probes below acquired, released and read from a statement.
+@(private = "file")
+Probe :: struct {
+	prepared, finished, reads: int,
+}
+
+// The first row of a one-row query, read only when there is one. A failed
+// prepare has nothing to finalize, and no column or counter is read after a
+// failed step.
+@(private = "file")
+probe_row :: proc(db: rawptr, sql: cstring, probe: ^Probe) -> (value: i64, steps: i32, ok: bool) {
+	stmt, err := sql_prepare(db, sql)
+	if err != .None {return}
+	probe.prepared += 1
+	defer {
+		_ = sql_finish(stmt)
+		probe.finished += 1
+	}
+	if sqlite3_step(stmt) != SQLITE_ROW {return}
+	probe.reads += 2
+	// SQLITE_STMTSTATUS_VM_STEP
+	return sqlite3_column_int64(stmt, 0), sqlite3_stmt_status(stmt, 4, 0), true
+}
+
+// One text column of every row, accepted only when the statement ends with DONE.
+// The strings are in the temporary allocator.
+@(private = "file")
+probe_column :: proc(db: rawptr, sql: cstring, column: i32, probe: ^Probe) -> (lines: []string, ok: bool) {
+	stmt, err := sql_prepare(db, sql)
+	if err != .None {return}
+	probe.prepared += 1
+	defer {
+		_ = sql_finish(stmt)
+		probe.finished += 1
+	}
+	out := make([dynamic]string, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE {return out[:], true}
+		if rc != SQLITE_ROW {return nil, false}
+		probe.reads += 1
+		text, cerr := strings.clone(string(cstring(sqlite3_column_text(stmt, column))), context.temp_allocator)
+		if cerr != nil {return nil, false}
+		if _, aerr := append(&out, text); aerr != nil {return nil, false}
+	}
+}
+
 // Virtual machine steps of the original key check over its current rows.
 @(private = "file")
-original_key_steps :: proc(t: ^testing.T, db: rawptr, want: i64) -> i32 {
-	stmt, err := sql_prepare(db, ORIGINAL_KEY_INVARIANT)
-	testing.expect_value(t, err, Error.None)
-	defer _ = sql_finish(stmt)
-	testing.expect_value(t, sqlite3_step(stmt), i32(SQLITE_ROW))
-	testing.expect_value(t, sqlite3_column_int64(stmt, 0), want)
-	// SQLITE_STMTSTATUS_VM_STEP
-	return sqlite3_stmt_status(stmt, 4, 0)
+original_key_steps :: proc(t: ^testing.T, db: rawptr, want: i64) -> (steps: i32, ok: bool) {
+	probe: Probe
+	value, taken, read := probe_row(db, ORIGINAL_KEY_INVARIANT, &probe)
+	testing.expect_value(t, probe.finished, probe.prepared)
+	if !testing.expect(t, read, "the original key check did not return a row") {return}
+	if !testing.expect_value(t, value, want) {return}
+	return taken, true
 }
 
 // Adds the dead intake rows first..last of one source with one original each.
 @(private = "file")
-add_intakes :: proc(t: ^testing.T, db: rawptr, first, last: i64) {
+add_intakes :: proc(t: ^testing.T, db: rawptr, first, last: i64) -> bool {
 	for sql in ([]cstring{
 		"WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2) INSERT INTO hook_intake SELECT i,'s','push',1,zeroblob(32),0,printf('%064d',i),NULL FROM n",
 		"WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2) INSERT INTO hook_keys SELECT 's',printf('k%d',i),0,i FROM n",
 	}) {
-		testing.expect_value(t, sql_write(db, sql, []Arg{first, last}, i32(last - first + 1)), Error.None)
+		if !testing.expect_value(t, sql_write(db, sql, []Arg{first, last}, i32(last - first + 1)), Error.None) {return false}
 	}
+	return true
+}
+
+// A probe that cannot run reads nothing from a statement and accepts nothing,
+// and every statement it did prepare is finalized.
+@(private = "file")
+probes_fail_closed :: proc(t: ^testing.T, db: rawptr) {
+	probe: Probe
+	_, _, invalid := probe_row(db, "SELEC 1", &probe)
+	testing.expect(t, !invalid)
+	_, _, empty := probe_row(db, "SELECT 1 WHERE 0", &probe)
+	testing.expect(t, !empty)
+	testing.expect_value(t, probe.prepared, 1)
+	testing.expect_value(t, probe.finished, 1)
+	testing.expect_value(t, probe.reads, 0)
+
+	// One good row, then an overflow: the plan read so far is not returned.
+	lines, complete := probe_column(db, "SELECT 'first' UNION ALL SELECT abs(-9223372036854775807 - 1)", 0, &probe)
+	testing.expect(t, !complete)
+	testing.expect_value(t, len(lines), 0)
+	testing.expect_value(t, probe.reads, 1)
+	testing.expect_value(t, probe.finished, probe.prepared)
 }
 
 @(test)
 the_original_key_check_reads_each_table_once :: proc(t: ^testing.T) {
 	db: rawptr
-	if !testing.expect_value(t, sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | 0x4, nil), i32(SQLITE_OK)) {return}
+	opened := sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | 0x4, nil)
+	// A failed open may still give a handle, and closing nil is harmless.
 	defer _ = sqlite3_close(db)
-	testing.expect_value(t, sql_execute(db, "PRAGMA automatic_index=OFF"), Error.None)
-	testing.expect_value(t, sql_execute(db, "PRAGMA foreign_keys=OFF"), Error.None)
+	if !testing.expect_value(t, opened, i32(SQLITE_OK)) {return}
+	if !testing.expect_value(t, sql_execute(db, "PRAGMA automatic_index=OFF"), Error.None) {return}
+	if !testing.expect_value(t, sql_execute(db, "PRAGMA foreign_keys=OFF"), Error.None) {return}
 	for statement in HOOK_SCHEMA {
-		testing.expect_value(t, sql_execute(db, statement), Error.None)
+		if !testing.expect_value(t, sql_execute(db, statement), Error.None) {return}
 	}
+	probes_fail_closed(t, db)
 
-	plan, err := sql_prepare(db, "EXPLAIN QUERY PLAN " + ORIGINAL_KEY_INVARIANT)
-	testing.expect_value(t, err, Error.None)
-	lines := 0
-	for sqlite3_step(plan) == SQLITE_ROW {
-		lines += 1
-		detail := string(cstring(sqlite3_column_text(plan, 3)))
+	probe: Probe
+	plan, complete := probe_column(db, "EXPLAIN QUERY PLAN " + ORIGINAL_KEY_INVARIANT, 3, &probe)
+	testing.expect_value(t, probe.finished, probe.prepared)
+	if !testing.expect(t, complete && len(plan) > 0, "the plan was not read to its end") {return}
+	for detail in plan {
 		testing.expectf(t, !strings.contains(detail, "CORRELATED"), "%s", detail)
 	}
-	testing.expect(t, lines > 0)
-	_ = sql_finish(plan)
 
-	add_intakes(t, db, 1, 1000)
-	small := original_key_steps(t, db, 0)
-	add_intakes(t, db, 1001, 2000)
-	large := original_key_steps(t, db, 0)
+	if !add_intakes(t, db, 1, 1000) {return}
+	small, small_ok := original_key_steps(t, db, 0)
+	if !small_ok || !add_intakes(t, db, 1001, 2000) {return}
+	large, large_ok := original_key_steps(t, db, 0)
+	if !large_ok {return}
 	// Twice the rows: about twice the work, where a scan per row takes four.
 	testing.expectf(t, small > 0 && large < 3 * small, "%d rows took %d steps, twice that took %d", 1000, small, large)
 
 	// One missing and one duplicate original leave the totals equal.
-	testing.expect_value(t, sql_execute(db, "UPDATE hook_keys SET role=1 WHERE seq=7"), Error.None)
-	testing.expect_value(t, sql_execute(db, "INSERT INTO hook_keys VALUES('s','second',0,9)"), Error.None)
-	_ = original_key_steps(t, db, 2)
+	if !testing.expect_value(t, sql_execute(db, "UPDATE hook_keys SET role=1 WHERE seq=7"), Error.None) {return}
+	if !testing.expect_value(t, sql_execute(db, "INSERT INTO hook_keys VALUES('s','second',0,9)"), Error.None) {return}
+	_, _ = original_key_steps(t, db, 2)
 }
 
 @(test)

@@ -112,6 +112,8 @@ Database schema in `<root>/device_auth.sqlite`
 
 Active capacity queries count only rows with `status IN (Pending, Authorized) AND expires_at_sec > now`. Terminal `Cancelled` and `Consumed` rows remain durable for audit and replay prevention without consuming active capacity.
 
+The indexes `devices_by_status(status, expires_at_sec)` and the partial `devices_used(created_at_sec DESC, device_id)` over unrevoked used rows with a name are the only ones. A start and `noko auth devices` name them, so ended rows are not visited. A store made without them gains both in one transaction on open or attach. Both first require the pin: one metadata row whose origin is TEXT of 1 to 256 bytes, which open also compares with its own origin. A missing or damaged pin refuses the store unchanged. Any other object, another definition or only one of the two refuses the store. The stored version stays 1.
+
 The narrow approval seam exports `approve_device(store, device_id, user_name, now)` (and optional `revoke_device(store, device_id, now)` for revocation tests) so local fixtures and future `accounts48` login ceremonies can authorize a pending device without any HTTP approval shortcut in product code.
 
 ### Route adapter `odin/localweb/device_routes.odin`

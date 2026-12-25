@@ -257,8 +257,54 @@ read_peer :: proc(stmt: rawptr, p: ^Peer, allocator: mem.Allocator) -> Error {
 		p.active_drones = snapshot.active_drones
 		p.has_telemetry = true
 	}
-	p.dead_letters = col_int(stmt, 6) or_return
 	return .None
+}
+
+// The peers, then every dead letter target counted once, both in binary order so
+// that one merge pairs them. Only a text target can name a peer.
+@(private)
+PEER_ROWS :: "SELECT p.env_id,p.peer_id,p.role,a.addr,t.received_at,t.snapshot FROM peers p LEFT JOIN mesh_peer_addrs a ON a.env_id=p.env_id LEFT JOIN telemetry_cache t ON t.env=p.env_id ORDER BY p.env_id COLLATE BINARY"
+@(private)
+DEAD_COUNTS :: "SELECT target_env,count(*) FROM dead_letters WHERE typeof(target_env)='text' GROUP BY target_env ORDER BY target_env COLLATE BINARY"
+
+when ODIN_TEST {
+	// A test fails the nth statement step of the next peer read, zero disables,
+	// and sums the virtual machine steps of its statements.
+	@(private, thread_local)
+	peer_fault, peer_steps: int
+}
+
+@(private)
+peer_next :: proc(stmt: rawptr) -> (more: bool, err: Error) {
+	when ODIN_TEST {
+		if peer_fault > 0 {
+			peer_fault -= 1
+			if peer_fault == 0 {return false, .IO}
+		}
+	}
+	return next_row(stmt)
+}
+
+@(private)
+peer_finish :: proc(stmt: rawptr) {
+	// SQLITE_STMTSTATUS_VM_STEP
+	when ODIN_TEST {peer_steps += int(sqlite3_stmt_status(stmt, 4, 0))}
+	_ = sqlite3_finalize(stmt)
+}
+
+// The count of one environment, zero without a group. counts stands on a row
+// while more is true, and environments are asked in increasing order, so the
+// groups passed over name no peer.
+@(private)
+dead_count :: proc(counts: rawptr, more: ^bool, env: string) -> (n: i64, err: Error) {
+	for more^ {
+		// Borrowed until counts steps.
+		target := col_view(counts, 0) or_return
+		if target > env {break}
+		if target == env {n = col_int(counts, 1) or_return}
+		more^ = peer_next(counts) or_return
+	}
+	return n, .None
 }
 
 // Every peer in binary environment order, with its cache and dead letter count.
@@ -278,15 +324,21 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 		return built, .None
 	}
 	defer close_conn(&c)
-	stmt := prepare(c.db, "SELECT p.env_id,p.peer_id,p.role,a.addr,t.received_at,t.snapshot,(SELECT count(*) FROM dead_letters d WHERE d.target_env=p.env_id) FROM peers p LEFT JOIN mesh_peer_addrs a ON a.env_id=p.env_id LEFT JOIN telemetry_cache t ON t.env=p.env_id ORDER BY p.env_id COLLATE BINARY", nil) or_return
-	defer sqlite3_finalize(stmt)
+	stmt := prepare(c.db, PEER_ROWS, nil) or_return
+	defer peer_finish(stmt)
+	// The same transaction: the counts and the peers are one snapshot.
+	counts := prepare(c.db, DEAD_COUNTS, nil) or_return
+	defer peer_finish(counts)
+	counting := peer_next(counts) or_return
 	for {
-		more := next_row(stmt) or_return
+		more := peer_next(stmt) or_return
 		if !more {
 			break
 		}
 		peer: Peer
-		if failed := read_peer(stmt, &peer, allocator); failed != .None {
+		failed := read_peer(stmt, &peer, allocator)
+		if failed == .None {peer.dead_letters, failed = dead_count(counts, &counting, peer.env_id)}
+		if failed != .None {
 			peer_free(peer, allocator)
 			return {}, failed
 		}
@@ -294,6 +346,10 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 			peer_free(peer, allocator)
 			return {}, .Out_Of_Memory
 		}
+	}
+	// A failure in the groups after the last peer still fails the read.
+	for counting {
+		counting = peer_next(counts) or_return
 	}
 	published = true
 	return built, .None

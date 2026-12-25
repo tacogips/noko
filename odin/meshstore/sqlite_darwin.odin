@@ -28,6 +28,13 @@ foreign sqlite {
 	sqlite3_get_autocommit :: proc "c" (db: rawptr) -> i32 ---
 }
 
+when ODIN_TEST {
+	foreign sqlite {
+		@(private)
+		sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+	}
+}
+
 @(private)
 SQLITE_OK :: 0
 @(private)

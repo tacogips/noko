@@ -135,13 +135,22 @@ put_run :: proc(db: rawptr, task_id, drone_id, status, reason, digest: string, b
 	return run(db, "INSERT OR REPLACE INTO sub_runs VALUES(?1, 1, ?2, NULLIF(?3, ''), ?4, ?5, ?6, ?7, ?8)", task_id, drone_id, status, reason, bytes, total, digest, now)
 }
 
+// The live term is implied by status = 'pending' and lets SQLite use the live
+// index, whose order is (status, created_at, rowid).
+@(private)
+CLAIM_OLDEST :: "SELECT task_id, topic, payload FROM sub_tasks WHERE status <> 'terminal' AND status = 'pending' ORDER BY created_at, rowid LIMIT 1"
+
+// The same live term, then the two claimed phases, oldest first.
+@(private)
+UNSETTLED :: "SELECT t.task_id, COALESCE(r.drone_id, ''), t.status FROM sub_tasks t LEFT JOIN sub_runs r ON r.task_id = t.task_id WHERE t.status <> 'terminal' AND t.status IN ('running', 'cancelling') ORDER BY t.created_at, t.rowid"
+
 // Claim the oldest pending task for a new drone, in one transaction.
 @(private)
 claim_oldest :: proc(root, drone_id: string, now: i64) -> (task: Sub_Task, found: bool, err: store.Error) {
 	db := open_db(root) or_return
 	defer close_db(db)
 	{
-		stmt := prepare(db, "SELECT task_id, topic, payload FROM sub_tasks WHERE status = 'pending' ORDER BY created_at, rowid LIMIT 1", nil) or_return
+		stmt := prepare(db, CLAIM_OLDEST, nil) or_return
 		defer sqlite3_finalize(stmt)
 		rc := sqlite3_step(stmt)
 		if rc == 101 {return {}, false, .None}
@@ -181,7 +190,7 @@ claim_row :: proc(db: rawptr, task_id, drone_id: string, now: i64) -> store.Erro
 unsettled :: proc(root: string) -> (tasks: []Unsettled, err: store.Error) {
 	db := open_db(root) or_return
 	defer close_db(db)
-	stmt := prepare(db, "SELECT t.task_id, COALESCE(r.drone_id, ''), t.status FROM sub_tasks t LEFT JOIN sub_runs r ON r.task_id = t.task_id WHERE t.status IN ('running', 'cancelling') ORDER BY t.created_at, t.rowid", nil) or_return
+	stmt := prepare(db, UNSETTLED, nil) or_return
 	defer sqlite3_finalize(stmt)
 	out := make([dynamic]Unsettled, context.temp_allocator)
 	for {
@@ -205,7 +214,7 @@ unsettled :: proc(root: string) -> (tasks: []Unsettled, err: store.Error) {
 open_count :: proc(root: string) -> (n: i64, err: store.Error) {
 	db := open_read(root) or_return
 	defer close_db(db)
-	return number(db, "SELECT count(*) FROM sub_tasks WHERE status <> 'terminal'")
+	return number(db, LIVE_COUNT)
 }
 
 @(private)

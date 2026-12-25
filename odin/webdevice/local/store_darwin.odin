@@ -36,6 +36,22 @@ SCHEMA_DEVICES :: "CREATE TABLE devices (device_id TEXT PRIMARY KEY, secret_sha2
 @(private)
 SCHEMA_STARTS :: "CREATE TABLE device_starts (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at_sec INTEGER NOT NULL)"
 
+// The only indexes of the store. Every start and listing names them, so a
+// store without them answers nothing. Ended devices stay in the table and are
+// never visited: live rows are found by status and expiry, recently used ones in
+// listing order.
+@(private)
+INDEX_STATUS :: "CREATE INDEX devices_by_status ON devices(status, expires_at_sec)"
+@(private)
+INDEX_USED :: "CREATE INDEX devices_used ON devices(created_at_sec DESC, device_id) WHERE status = 2 AND revoked = 0 AND user_name IS NOT NULL"
+
+// The two device statements of a new request: forget the expired open ones,
+// then count the live open ones.
+@(private)
+START_EXPIRE :: "DELETE FROM devices INDEXED BY devices_by_status WHERE status IN (?1, ?2) AND expires_at_sec <= ?3"
+@(private)
+START_ACTIVE :: "SELECT count(*) FROM devices INDEXED BY devices_by_status WHERE status IN (?1, ?2) AND expires_at_sec > ?3"
+
 // One open store. Fields are private.
 Store :: struct {
 	db:        rawptr,
@@ -98,9 +114,12 @@ close :: proc(s: ^Store) {
 }
 
 when ODIN_TEST {
-	// A test changes the name around the SQLite open. No product build has these.
+	// A test changes the name around the SQLite open, and stops an upgrade
+	// between its two indexes. No product build has these.
 	@(private, thread_local)
 	before_open, after_open: proc()
+	@(private, thread_local)
+	fail_upgrade: bool
 }
 
 // The private directory held open across one SQLite open, and the database leaf
@@ -197,7 +216,22 @@ harden :: proc(db: rawptr) -> bool {
 	return exec(db, "PRAGMA trusted_schema=OFF") && exec(db, "PRAGMA synchronous=FULL") && exec(db, "PRAGMA fullfsync=ON")
 }
 
-// Create the schema in an empty database or check the exact existing one.
+// The one metadata row must hold a TEXT origin of 1 to ORIGIN_MAX bytes, equal
+// to origin when the caller expects one. Nothing is written.
+@(private)
+pinned :: proc(db: rawptr, origin: string) -> bool {
+	stmt := prepare(db, "SELECT origin FROM device_meta WHERE id=1", nil) or_return
+	defer finish(stmt)
+	if sqlite3_step(stmt) != SQLITE_ROW {return false}
+	stored: [ORIGIN_MAX]u8
+	length := column_copy(stmt, 0, SQLITE_TEXT, stored[:]) or_return
+	if length == 0 || sqlite3_step(stmt) != SQLITE_DONE {return false}
+	return origin == "" || string(stored[:length]) == origin
+}
+
+// Create the schema in an empty database or check the exact existing one. A
+// pinned store made before the indexes gains both in the same transaction; a
+// missing or damaged pin, any other object, definition or partial set refuses it.
 @(private)
 prepare_schema :: proc(db: rawptr, origin: string, create: bool) -> (ok: bool) {
 	exec(db, "BEGIN IMMEDIATE") or_return
@@ -220,11 +254,19 @@ prepare_schema :: proc(db: rawptr, origin: string, create: bool) -> (ok: bool) {
 	if application != APPLICATION_ID || version != SCHEMA_VERSION {return false}
 	exact := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND sql IN (?1, ?2, ?3)",
 		string(SCHEMA_META), string(SCHEMA_DEVICES), string(SCHEMA_STARTS)) or_return
-	others := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='index' AND sql IS NOT NULL) OR (type='table' AND name NOT IN ('device_meta','devices','device_starts','sqlite_sequence'))") or_return
+	others := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='index' AND sql IS NOT NULL AND sql NOT IN (?1, ?2)) OR (type='table' AND name NOT IN ('device_meta','devices','device_starts','sqlite_sequence'))",
+		string(INDEX_STATUS), string(INDEX_USED)) or_return
 	if exact != 3 || others != 0 {return false}
-	if origin != "" {
-		matching := scalar(db, "SELECT count(*) FROM device_meta WHERE id=1 AND origin=?1", origin) or_return
-		if matching != 1 {return false}
+	pinned(db, origin) or_return
+	indexed := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND sql IN (?1, ?2)", string(INDEX_STATUS), string(INDEX_USED)) or_return
+	switch indexed {
+	case 0:
+		exec(db, INDEX_STATUS) or_return
+		when ODIN_TEST {if fail_upgrade {return false}}
+		exec(db, INDEX_USED) or_return
+	case 2:
+	case:
+		return false
 	}
 	exec(db, "COMMIT") or_return
 	return true
@@ -375,11 +417,11 @@ start :: proc(s: ^Store, now: i64) -> (started: Started, err: wd.Error) {
 	at, begun := begin(s, now)
 	if !begun {return {}, .Store_Unavailable}
 	p := s.policy
-	if !exec(s.db, "DELETE FROM devices WHERE status IN (?1, ?2) AND expires_at_sec <= ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), at) ||
+	if !exec(s.db, START_EXPIRE, i64(wd.Status.Pending), i64(wd.Status.Authorized), at) ||
 	   !exec(s.db, "DELETE FROM device_starts WHERE started_at_sec <= ?1", at - p.rate_window_seconds) {
 		return {}, abort(s)
 	}
-	active, counted := scalar(s.db, "SELECT count(*) FROM devices WHERE status IN (?1, ?2) AND expires_at_sec > ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), at)
+	active, counted := scalar(s.db, START_ACTIVE, i64(wd.Status.Pending), i64(wd.Status.Authorized), at)
 	recent, rated := scalar(s.db, "SELECT count(*) FROM device_starts")
 	if !counted || !rated {return {}, abort(s)}
 	decided := wd.decide_start(p, int(active), int(recent), at)

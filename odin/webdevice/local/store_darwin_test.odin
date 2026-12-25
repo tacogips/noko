@@ -331,3 +331,288 @@ a_listener_never_sleeps_on_another_writer :: proc(t: ^testing.T) {
 	testing.expect_value(t, again, wd.Error.Expired)
 	testing.expect_value(t, issued.calls, 1)
 }
+
+// One integer read through a raw connection, which upgrades nothing.
+@(private = "file")
+raw_count :: proc(t: ^testing.T, root: string, sql: cstring) -> i64 {
+	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, DATABASE_NAME), context.temp_allocator)
+	db: rawptr
+	opened := sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+	defer _ = sqlite3_close(db)
+	if !testing.expect_value(t, opened, i32(SQLITE_OK)) {return -1}
+	value, ok := scalar(db, sql)
+	testing.expect(t, ok)
+	return value
+}
+
+@(private = "file")
+raw_change :: proc(t: ^testing.T, root: string, statements: ..cstring) -> bool {
+	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, DATABASE_NAME), context.temp_allocator)
+	db: rawptr
+	opened := sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+	defer _ = sqlite3_close(db)
+	if !testing.expect_value(t, opened, i32(SQLITE_OK)) {return false}
+	for sql in statements {
+		if !testing.expect(t, exec(db, sql)) {return false}
+	}
+	return true
+}
+
+// The schema, the pin with its type and watermark, and every device and start
+// row, read through a raw connection.
+@(private = "file")
+STORE_IMAGE :: "SELECT (SELECT group_concat(quote(type)||quote(name)||quote(sql), ';') FROM sqlite_master)" +
+	" || '#' || coalesce((SELECT group_concat(id||typeof(origin)||quote(origin)||quote(last_now_sec), ';') FROM device_meta), 'none')" +
+	" || '#' || (SELECT group_concat(quote(device_id)||quote(secret_sha256)||quote(code)||quote(created_at_sec)||quote(expires_at_sec)||quote(status)||quote(user_name)||quote(revoked), ';') FROM devices)" +
+	" || '#' || (SELECT group_concat(quote(id)||quote(started_at_sec), ';') FROM device_starts)"
+
+@(private = "file")
+raw_image :: proc(t: ^testing.T, root: string) -> (image: string, ok: bool) {
+	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, DATABASE_NAME), context.temp_allocator)
+	db: rawptr
+	rc := sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+	defer _ = sqlite3_close(db)
+	if !testing.expect_value(t, rc, i32(SQLITE_OK)) {return "", false}
+	stmt, prepared := prepare(db, STORE_IMAGE, nil)
+	if !testing.expect(t, prepared) {return "", false}
+	defer finish(stmt)
+	if !testing.expect_value(t, sqlite3_step(stmt), i32(SQLITE_ROW)) {return "", false}
+	out: [8192]u8
+	n, read := column_copy(stmt, 0, SQLITE_TEXT, out[:])
+	if !testing.expect(t, read && n > 0) {return "", false}
+	copied, err := strings.clone(string(out[:n]), context.temp_allocator)
+	return copied, testing.expect(t, err == nil)
+}
+
+@(private = "file")
+OWN_INDEXES :: "SELECT count(*) FROM sqlite_master WHERE name IN ('devices_by_status','devices_used') AND type='index'"
+
+@(test)
+an_older_store_gains_both_indexes_or_nothing :: proc(t: ^testing.T) {
+	root := fresh_root(t, "upgrade") or_else ""
+	if root == "" {return}
+	s, ok := opened(t, root)
+	if !ok {return}
+	started, err := start(s, 100)
+	testing.expect_value(t, err, wd.Error.None)
+	id, secret := string(started.id[:]), string(started.secret[:])
+	close(s)
+	testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 2)
+	drop_both := [?]cstring{"DROP INDEX devices_by_status", "DROP INDEX devices_used"}
+
+	// The approval seam upgrades an existing store and creates none.
+	if !raw_change(t, root, ..drop_both[:]) {return}
+	seam, seam_err := attach(root)
+	testing.expect_value(t, seam_err, wd.Error.None)
+	close(seam)
+	testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 2)
+
+	// Another origin changes nothing.
+	if !raw_change(t, root, ..drop_both[:]) {return}
+	_, foreign_origin := open(root, "http://127.0.0.1:40002")
+	testing.expect_value(t, foreign_origin, wd.Error.Store_Unavailable)
+	testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 0)
+
+	// A failure between the two indexes rolls the first one back.
+	fail_upgrade = true
+	defer fail_upgrade = false
+	_, interrupted := open(root, ORIGIN)
+	testing.expect_value(t, interrupted, wd.Error.Store_Unavailable)
+	testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 0)
+	fail_upgrade = false
+
+	// A missing or damaged pin refuses both entries before any index is built.
+	// The watermark stays usable, so only the pin check can refuse.
+	unpinned := [?]cstring{
+		"DELETE FROM device_meta",
+		"UPDATE device_meta SET origin=''",
+		"UPDATE device_meta SET origin=x'68'",
+		// 258 bytes of text, above ORIGIN_MAX.
+		"UPDATE device_meta SET origin=hex(zeroblob(129))",
+	}
+	restore := fmt.ctprintf("INSERT OR REPLACE INTO device_meta(id, origin, last_now_sec) VALUES(1, '%s', 100)", ORIGIN)
+	for damage in unpinned {
+		if !raw_change(t, root, damage) {return}
+		before := raw_image(t, root) or_else ""
+		if before == "" {return}
+		seam, seam_err = attach(root)
+		testing.expect(t, seam == nil && seam_err == .Store_Unavailable, string(damage))
+		close(seam)
+		server, server_err := open(root, ORIGIN)
+		testing.expect(t, server == nil && server_err == .Store_Unavailable, string(damage))
+		close(server)
+		testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 0)
+		testing.expect_value(t, raw_image(t, root) or_else "", before)
+		if !raw_change(t, root, restore) {return}
+	}
+	// The restored pin upgrades and keeps the pending request.
+	seam, seam_err = attach(root)
+	testing.expect_value(t, seam_err, wd.Error.None)
+	close(seam)
+	testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 2)
+	restored, restored_ok := opened(t, root)
+	if !restored_ok {return}
+	waiting, waiting_err := poll(restored, id, secret, 101)
+	testing.expect(t, waiting_err == .None && waiting.state == .Pending)
+	close(restored)
+	if !raw_change(t, root, ..drop_both[:]) {return}
+
+	// Extra, wrong or partial objects refuse both entries and are left alone.
+	Damage :: struct {
+		make, remove: cstring,
+	}
+	damage := [?]Damage{
+		{"CREATE INDEX devices_extra ON devices(code)", "DROP INDEX devices_extra"},
+		{"CREATE INDEX devices_used ON devices(device_id)", "DROP INDEX devices_used"},
+		{INDEX_STATUS, "DROP INDEX devices_by_status"},
+		{"CREATE TABLE stray (a INTEGER)", "DROP TABLE stray"},
+		{"CREATE TRIGGER stray AFTER INSERT ON device_starts BEGIN SELECT 1; END", "DROP TRIGGER stray"},
+	}
+	for row in damage {
+		if !raw_change(t, root, row.make) {return}
+		objects := raw_count(t, root, "SELECT count(*) FROM sqlite_master")
+		_, refused := open(root, ORIGIN)
+		testing.expect_value(t, refused, wd.Error.Store_Unavailable)
+		_, unattached := attach(root)
+		testing.expect_value(t, unattached, wd.Error.Store_Unavailable)
+		testing.expect_value(t, raw_count(t, root, "SELECT count(*) FROM sqlite_master"), objects)
+		if !raw_change(t, root, row.remove) {return}
+	}
+
+	// The upgraded store keeps its pending request.
+	s, ok = opened(t, root)
+	if !ok {return}
+	defer close(s)
+	pending, poll_err := poll(s, id, secret, 101)
+	testing.expect(t, poll_err == .None && pending.state == .Pending)
+	testing.expect_value(t, raw_count(t, root, OWN_INDEXES), 2)
+}
+
+// One row under an id of 43 copies of letter.
+@(private = "file")
+put_device :: proc(t: ^testing.T, s: ^Store, letter: string, created, expires: i64, status: wd.Status, user: string, revoked := false) -> string {
+	id := strings.repeat(letter, wd.TOKEN_LEN, context.temp_allocator)
+	testing.expect(t, exec(s.db, "INSERT INTO devices VALUES(?1, zeroblob(32), 'ABCDEFGH', ?2, ?3, ?4, NULLIF(?5, ''), ?6)",
+		id, created, expires, i64(status), user, i64(revoked)))
+	return id
+}
+
+@(private = "file")
+is_listed :: proc(list: ^Device_List, id: string) -> bool {
+	for &row in listed(list) {
+		if string(row.id[:]) == id {return true}
+	}
+	return false
+}
+
+// The ids of a listing, by their first letter.
+@(private = "file")
+initials :: proc(list: ^Device_List) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for &row in listed(list) {strings.write_byte(&b, row.id[0])}
+	return strings.to_string(b)
+}
+
+@(private = "file")
+planned :: proc(t: ^testing.T, s: ^Store, sql: cstring) -> string {
+	explain := strings.clone_to_cstring(fmt.tprintf("EXPLAIN QUERY PLAN %s", sql), context.temp_allocator)
+	stmt, ok := prepare(s.db, explain, nil)
+	if !testing.expect(t, ok) {return ""}
+	defer finish(stmt)
+	b := strings.builder_make(context.temp_allocator)
+	for sqlite3_step(stmt) == SQLITE_ROW {
+		line: [256]u8
+		n, read := column_copy(stmt, 3, SQLITE_TEXT, line[:])
+		testing.expect(t, read)
+		strings.write_string(&b, string(line[:n]))
+		strings.write_byte(&b, '\n')
+	}
+	return strings.to_string(b)
+}
+
+// With the same eligible rows, twice the ended history costs a start and a
+// listing the same steps, and each listed boundary is exact.
+@(test)
+ended_devices_are_never_visited :: proc(t: ^testing.T) {
+	now := i64(100000)
+	steps: [2][2]int
+	for history, round in ([]i64{200, 400}) {
+		root := fresh_root(t, fmt.tprintf("history-%d", history)) or_else ""
+		if root == "" {return}
+		s, ok := opened(t, root)
+		if !ok {return}
+		defer close(s)
+		for sql in ([]cstring{
+			"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO devices SELECT printf('c%042d',i), zeroblob(32), 'ABCDEFGH', 1, 301, 3, NULL, 0 FROM n",
+			"WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<?1) INSERT INTO devices SELECT printf('u%042d',i), zeroblob(32), 'ABCDEFGH', 1, 301, 2, 'old', 0 FROM n",
+		}) {
+			if !testing.expect(t, exec(s.db, sql, history)) {return}
+		}
+		put_device(t, s, "Q", now - 100, now + 100, .Pending, "")
+		put_device(t, s, "P", now - 100, now + 1, .Pending, "")
+		put_device(t, s, "A", now - 100, now + 100, .Authorized, "al")
+		used := put_device(t, s, "U", now - 1000, now - 700, .Consumed, "bo")
+		put_device(t, s, "V", now - 20000, now - 19700, .Consumed, "cy")
+		put_device(t, s, "E", now - USED_LIST_SECONDS + 1, now - 1, .Consumed, "di")
+		put_device(t, s, "X", now - USED_LIST_SECONDS, now - 1, .Consumed, "ed")
+		put_device(t, s, "R", now - 500, now - 200, .Consumed, "fa", true)
+		put_device(t, s, "N", now - 500, now - 200, .Consumed, "")
+		expired := put_device(t, s, "Z", now - 100, now, .Pending, "")
+
+		plan := planned(t, s, LIST_DEVICES)
+		testing.expect(t, strings.contains(plan, "devices_by_status") && strings.contains(plan, "devices_used"), plan)
+		testing.expect(t, !strings.contains(plan, "SCAN devices"), plan)
+		for sql in ([]cstring{START_EXPIRE, START_ACTIVE}) {
+			start_plan := planned(t, s, sql)
+			testing.expect(t, strings.contains(start_plan, "devices_by_status") && !strings.contains(start_plan, "SCAN devices"), start_plan)
+		}
+
+		vm_steps = 0
+		all, err := devices(s, now)
+		steps[round][0] = vm_steps
+		testing.expect_value(t, err, wd.Error.None)
+		testing.expect_value(t, initials(&all), "APQUVE")
+		testing.expect(t, !all.truncated)
+		release_devices(&all)
+		two, cut := devices(s, now, 2)
+		testing.expect_value(t, cut, wd.Error.None)
+		testing.expect_value(t, initials(&two), "AP")
+		testing.expect(t, two.truncated)
+		release_devices(&two)
+
+		vm_steps = 0
+		_, started := start(s, now)
+		steps[round][1] = vm_steps
+		testing.expect_value(t, started, wd.Error.None)
+		gone, counted := scalar(s.db, "SELECT count(*) FROM devices WHERE device_id=?1", expired)
+		testing.expect(t, counted && gone == 0)
+		ended, kept := scalar(s.db, "SELECT count(*) FROM devices WHERE expires_at_sec=301")
+		testing.expect(t, kept && ended == 2 * history)
+
+		// The start above drew a random id, which may begin with any letter, so
+		// ids are compared whole. This second used device shares its first letter.
+		sibling := fmt.tprintf("U%s", strings.repeat("V", wd.TOKEN_LEN - 1, context.temp_allocator))
+		testing.expect(t, exec(s.db, "INSERT INTO devices VALUES(?1, zeroblob(32), 'ABCDEFGH', ?2, ?3, 2, 'gu', 0)", sibling, now - 900, now - 600))
+
+		// A late withdrawal of a used device drops it and signs it out.
+		next, withdrawn := withdraw_device(s, used, now)
+		testing.expect(t, withdrawn == .None && next == .Consumed)
+		after, again := devices(s, now)
+		testing.expect_value(t, again, wd.Error.None)
+		testing.expect(t, !is_listed(&after, used))
+		testing.expect(t, is_listed(&after, sibling))
+		release_devices(&after)
+		active, answered := signed_in(s, used)
+		testing.expect(t, answered && !active)
+
+		// Without its index neither statement runs at all.
+		testing.expect(t, exec(s.db, "DROP INDEX devices_used"))
+		_, unlisted := devices(s, now)
+		testing.expect_value(t, unlisted, wd.Error.Store_Unavailable)
+		testing.expect(t, exec(s.db, "DROP INDEX devices_by_status"))
+		_, unstarted := start(s, now)
+		testing.expect_value(t, unstarted, wd.Error.Store_Unavailable)
+	}
+	testing.expect_value(t, steps[1], steps[0])
+	testing.expect(t, steps[0][0] > 0 && steps[0][1] > 0)
+}

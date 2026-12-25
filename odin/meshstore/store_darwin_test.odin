@@ -16,12 +16,12 @@ import "core:testing"
 
 SNAPSHOT :: `{"node_id":"remote","role":"sub","cpu_utilization":0.1,"memory_free_mib":256,"disk_free_mib":1024,"active_drones":0,"max_drones":1,"delegatable_tags":["rust"],"capability_tags":["auth:cursor"],"toolchains":[],"ai_quotas":[],"workflow_catalog_digest":"d\u0041","active_tasks":[],"epoch":18446744073709551615}`
 
-@(private = "file")
+@(private)
 cpath :: proc(root: string, rest: string) -> cstring {
 	return strings.clone_to_cstring(fmt.tprintf("%s%s", root, rest), context.temp_allocator)
 }
 
-@(private = "file")
+@(private)
 make_root :: proc(t: ^testing.T) -> string {
 	base := posix.getenv("TMPDIR")
 	if base == nil {
@@ -47,13 +47,13 @@ drop_root :: proc(root: string) {
 
 // A root whose path is also kept outside the temporary allocator, so cleanup is
 // checked even when that allocator no longer holds root.
-@(private = "file")
+@(private)
 Fixture :: struct {
 	root:  string, // temporary allocator
 	saved: [700]u8, // the same path, NUL terminated
 }
 
-@(private = "file")
+@(private)
 make_fixture :: proc(t: ^testing.T, f: ^Fixture) {
 	f.root = make_root(t)
 	n := copy(f.saved[:len(f.saved) - 1], f.root)
@@ -62,7 +62,7 @@ make_fixture :: proc(t: ^testing.T, f: ^Fixture) {
 	testing.expect(t, posix.lstat(cstring(&f.saved[0]), &st) == .OK)
 }
 
-@(private = "file")
+@(private)
 drop_fixture :: proc(t: ^testing.T, f: ^Fixture) {
 	drop_root(f.root)
 	st: posix.stat_t
@@ -70,7 +70,7 @@ drop_fixture :: proc(t: ^testing.T, f: ^Fixture) {
 	testing.expect(t, gone, "the fixture directory was left behind")
 }
 
-@(private = "file")
+@(private)
 config :: proc(env: string, role: rules.Role) -> Config_Input {
 	return Config_Input {
 		env_id = env,
@@ -81,7 +81,7 @@ config :: proc(env: string, role: rules.Role) -> Config_Input {
 	}
 }
 
-@(private = "file")
+@(private)
 seed :: proc(t: ^testing.T, root: string, sql: cstring, args: ..Arg) {
 	c, present, err := open_conn(root, .Write)
 	testing.expect_value(t, err, Error.None)
@@ -94,7 +94,7 @@ seed :: proc(t: ^testing.T, root: string, sql: cstring, args: ..Arg) {
 }
 
 // A raw connection without any admission, for damaging a fixture.
-@(private = "file")
+@(private)
 damage :: proc(t: ^testing.T, root: string, sql: cstring) {
 	db: rawptr
 	rc := sqlite3_open_v2(cpath(root, "/mesh/mesh.sqlite"), &db, SQLITE_OPEN_READWRITE, nil)
@@ -104,7 +104,7 @@ damage :: proc(t: ^testing.T, root: string, sql: cstring) {
 }
 
 // Row counts of every relation, read through the store's own admission.
-@(private = "file")
+@(private)
 counts :: proc(t: ^testing.T, root: string) -> (out: [8]i64) {
 	c, present, err := open_conn(root, .Read)
 	testing.expect_value(t, err, Error.None)
@@ -132,7 +132,7 @@ counts :: proc(t: ^testing.T, root: string) -> (out: [8]i64) {
 
 // One peer with a binding, policy, cache and both queue kinds, plus rows of
 // another environment that no scoped operation may touch.
-@(private = "file")
+@(private)
 populate :: proc(t: ^testing.T, root: string) {
 	_, e1 := initialize(root, config("local", .Main), false)
 	testing.expect_value(t, e1, Error.None)
@@ -560,6 +560,20 @@ table_rows :: proc(t: ^testing.T, root, table: string) -> i64 {
 	return rows
 }
 
+// The indexes of the live-work name on one table, whatever their definition.
+@(private = "file")
+live_index_count :: proc(t: ^testing.T, root, table: string) -> i64 {
+	c, present, err := open_conn(root, .Read)
+	testing.expect_value(t, err, Error.None)
+	if !present {
+		testing.fail_now(t, "no store to read")
+	}
+	defer close_conn(&c)
+	n, serr := scalar(c.db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1 AND tbl_name=?2", SUB_TASKS_LIVE_INDEX, table)
+	testing.expect_value(t, serr, Error.None)
+	return n
+}
+
 @(private = "file")
 TASKS_DDL :: "CREATE TABLE sub_tasks (task_id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)"
 
@@ -594,6 +608,8 @@ a_reset_retires_tasks_of_old_and_extended_layouts :: proc(t: ^testing.T) {
 	seed(t, root, "CREATE TABLE sub_runs (task_id TEXT PRIMARY KEY REFERENCES sub_tasks(task_id), note TEXT)")
 	seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','terminal',3,'kept')")
 	seed(t, root, "INSERT INTO sub_runs VALUES('t1','kept')")
+	// An object of the live index name that is not ours moves with its table.
+	seed(t, root, "CREATE INDEX sub_tasks_live ON sub_tasks(task_id)")
 	again, aerr := initialize(root, config("other", .Sub), true)
 	testing.expect(t, aerr == .None && again == .None)
 	testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(-1))
@@ -601,6 +617,7 @@ a_reset_retires_tasks_of_old_and_extended_layouts :: proc(t: ^testing.T) {
 	testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(2))
 	testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_2"), i64(1))
 	testing.expect_value(t, table_rows(t, root, "sub_runs_reset_2"), i64(1))
+	testing.expect_value(t, live_index_count(t, root, "sub_tasks_reset_2"), i64(1))
 	testing.expect_value(t, table_rows(t, root, "unrelated"), i64(1))
 }
 
@@ -738,6 +755,36 @@ when FAULTS {
 		}
 		// Seven deletes, two renames and the configuration.
 		testing.expect_value(t, completed, 11)
+		testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(1))
+	}
+
+	// The drop of the live index is one more write, and each interrupted
+	// attempt keeps it on the current table.
+	@(test)
+	an_interrupted_reset_keeps_the_live_index :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		populate(t, root)
+		seed(t, root, TASKS_DDL)
+		seed(t, root, RUNS_DDL)
+		seed(t, root, SUB_TASKS_LIVE_DDL)
+		seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','pending',1)")
+		completed := 0
+		for point in 1 ..< 20 {
+			fail_after_writes = point
+			_, err := initialize(root, config("local", .Sub), true)
+			fail_after_writes = 0
+			if err == .None {
+				completed = point
+				break
+			}
+			testing.expect_value(t, err, Error.IO)
+			testing.expect_value(t, live_index_count(t, root, "sub_tasks"), i64(1))
+			testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(1))
+		}
+		testing.expect_value(t, completed, 12)
+		testing.expect_value(t, live_index_count(t, root, "sub_tasks"), i64(0))
+		testing.expect_value(t, live_index_count(t, root, "sub_tasks_reset_1"), i64(0))
 		testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(1))
 	}
 }

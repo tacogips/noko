@@ -26,9 +26,9 @@ WITNESSES = ["initRefusalTest", "missingStoreTest", "conflictTest", "sameEnvTest
              "thresholdTest", "faultTest", "resetTest", "isolationTest"]
 SEEDS = range(1, 21)
 STEPS = 40
-# Test procedure counts. The store adds two tests when faults are compiled in.
-UNIT = {"meshrules": 6, "meshstore": 12}
-FAULT_TESTS = 3
+# Test procedure counts. The store adds FAULT_TESTS when faults are compiled in.
+UNIT = {"meshrules": 6, "meshstore": 15}
+FAULT_TESTS = 4
 # name: (source, old text, new text, witness that must diverge)
 MUTANTS = {
     "reset-bypass": ("odin/meshrules/meshrules.odin",

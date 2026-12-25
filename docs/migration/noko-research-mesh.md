@@ -280,6 +280,12 @@ the reply is 500 `sub task output is unavailable`, never an empty answer.
 Column `sub_tasks.status` holds the phase: `pending`, `running`, `cancelling`,
 `terminal`. These are Rust's phases with `pending` for `queued`.
 
+The partial index `sub_tasks_live` on `(status, created_at)` holds the rows that
+are not `terminal`, unknown states included. The admission count, the idle count,
+the claim and reconciliation read it, so ended history is not visited.
+`prepare_sub_tasks` adds it to a store made without it and refuses another object
+of that name. A reset drops the owned index before it renames `sub_tasks`.
+
 ```odin
 // odin/meshserve/run.odin, pure and portable
 Phase     :: enum u8 {Pending, Running, Cancelling, Terminal}

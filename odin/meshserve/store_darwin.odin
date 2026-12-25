@@ -53,6 +53,11 @@ SUB_TASKS :: "CREATE TABLE IF NOT EXISTS sub_tasks (task_id TEXT PRIMARY KEY, to
 @(private)
 SUB_RUNS :: "CREATE TABLE IF NOT EXISTS sub_runs (task_id TEXT PRIMARY KEY, attempt_id INTEGER NOT NULL, drone_id TEXT NOT NULL, terminal_status TEXT, reason TEXT NOT NULL, output_bytes INTEGER NOT NULL, output_total INTEGER NOT NULL, output_sha256 TEXT NOT NULL, updated_at INTEGER NOT NULL)"
 
+// The nonterminal predicate, unknown states included. It matches the WHERE
+// clause of the live index term for term, so SQLite reads live rows only.
+@(private)
+LIVE_COUNT :: "SELECT count(*) FROM sub_tasks WHERE status <> 'terminal'"
+
 @(private)
 Value :: union {
 	string,
@@ -128,8 +133,8 @@ number :: proc(db: rawptr, sql: cstring, args: ..Value) -> (n: i64, err: store.E
 	stmt := prepare(db, sql, args) or_return
 	defer sqlite3_finalize(stmt)
 	rc := sqlite3_step(stmt)
-	// SQLITE_STMTSTATUS_FULLSCAN_STEP
-	when ODIN_TEST {scan_steps += int(sqlite3_stmt_status(stmt, 1, 0))}
+	// SQLITE_STMTSTATUS_VM_STEP
+	when ODIN_TEST {vm_steps += int(sqlite3_stmt_status(stmt, 4, 0))}
 	if rc != 100 {
 		return 0, rc == 101 ? .Corrupt : rc_error(rc)
 	}
@@ -150,9 +155,10 @@ when ODIN_TEST {
 		@(private)
 		sqlite3_stmt_status :: proc(stmt: rawptr, op, reset: i32) -> i32 ---
 	}
-	// Rows this thread's counting statements stepped through in full scans.
+	// VM steps of this thread's counting statements: what they visit, whether
+	// by table scan or by index.
 	@(private, thread_local)
-	scan_steps: int
+	vm_steps: int
 
 	// A test changes the name around the SQLite open and counts the opens and
 	// writer attempts of this thread. No product build has these.
@@ -279,12 +285,20 @@ start_txn :: proc(db: rawptr) -> store.Error {
 	return check_identity(db)
 }
 
-// Create the sub task tables of an admitted store.
+// Create the sub task tables of an admitted store and the live-work index, on a
+// new store and on one made before the index existed. A foreign object that
+// holds the index name is refused, never replaced.
 prepare_sub_tasks :: proc(root: string) -> store.Error {
 	db := open_db(root) or_return
 	defer close_db(db)
 	run(db, SUB_TASKS) or_return
 	run(db, SUB_RUNS) or_return
+	if (number(db, "SELECT count(*) FROM sqlite_master WHERE name = ?1", store.SUB_TASKS_LIVE_INDEX) or_return) == 0 {
+		run(db, store.SUB_TASKS_LIVE_DDL) or_return
+	}
+	if (number(db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = ?1 AND tbl_name = 'sub_tasks' AND sql = ?2", store.SUB_TASKS_LIVE_INDEX, store.SUB_TASKS_LIVE_DDL) or_return) != 1 {
+		return .Unsupported
+	}
 	return run(db, "COMMIT")
 }
 
@@ -306,7 +320,7 @@ admit_task :: proc(root: string, task: Sub_Task, target: string, now_sec: i64, m
 		return .Duplicate, .None
 	}
 	if max_drones > 0 {
-		busy := number(db, "SELECT count(*) FROM sub_tasks WHERE status <> 'terminal'") or_return
+		busy := number(db, LIVE_COUNT) or_return
 		if !has_room(busy, max_drones) {
 			return .Full, .None
 		}

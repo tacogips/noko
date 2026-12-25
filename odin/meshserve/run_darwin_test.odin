@@ -339,6 +339,174 @@ capacity_refuses_without_a_row :: proc(t: ^testing.T) {
 	fake.view, fake.state, fake.live, fake.finished = .Settled, "Completed", 0, true
 	testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
 	testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+
+	// A state nothing knows is not ended, so it still takes the only slot, and
+	// a repeated id is reported before a full node.
+	db, err := open_db(f.root)
+	if !testing.expect_value(t, err, store.Error.None) {return}
+	testing.expect_value(t, run(db, "UPDATE sub_tasks SET status = 'mystery' WHERE task_id = 't-2'"), store.Error.None)
+	testing.expect_value(t, run(db, "COMMIT"), store.Error.None)
+	close_db(db)
+	testing.expect_value(t, post(&s, "/sub/task", `{"task_id":"t-3","topic":"topic:a","payload":"go"}`).status, 503)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 409)
+	free_all(context.temp_allocator)
+}
+
+// The rows of one query as text joined by ",", with the VM steps it took.
+@(private = "file")
+visit :: proc(t: ^testing.T, db: rawptr, sql: cstring, column_index: i32) -> (rows: string, steps: int) {
+	stmt, err := prepare(db, sql, nil)
+	if !testing.expect_value(t, err, store.Error.None) {return}
+	defer sqlite3_finalize(stmt)
+	parts := make([dynamic]string, context.temp_allocator)
+	for {
+		rc := sqlite3_step(stmt)
+		if rc != 100 {
+			testing.expect_value(t, rc, i32(101))
+			break
+		}
+		text, copied := column(stmt, column_index)
+		if !testing.expect(t, copied) {break}
+		append(&parts, text)
+	}
+	// SQLITE_STMTSTATUS_VM_STEP
+	steps = int(sqlite3_stmt_status(stmt, 4, 0))
+	return strings.join(parts[:], ",", context.temp_allocator), steps
+}
+
+// The plan of the query names the live index.
+@(private = "file")
+uses_live_index :: proc(t: ^testing.T, db: rawptr, sql: cstring) -> bool {
+	explain := strings.clone_to_cstring(fmt.tprintf("EXPLAIN QUERY PLAN %s", sql), context.temp_allocator)
+	details, _ := visit(t, db, explain, 3)
+	return strings.contains(details, store.SUB_TASKS_LIVE_INDEX)
+}
+
+@(private = "file")
+live_index_rows :: proc(t: ^testing.T, db: rawptr, table: string) -> i64 {
+	n, err := number(db, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'sub_tasks_live' AND tbl_name = ?1", table)
+	testing.expect_value(t, err, store.Error.None)
+	return n
+}
+
+@(private = "file")
+change_rows :: proc(t: ^testing.T, root: string, statements: ..cstring) -> bool {
+	db, err := open_db(root)
+	if !testing.expect_value(t, err, store.Error.None) {return false}
+	defer close_db(db)
+	for sql in statements {
+		if !testing.expect_value(t, run(db, sql), store.Error.None) {return false}
+	}
+	return testing.expect_value(t, run(db, "COMMIT"), store.Error.None)
+}
+
+// With the same live tasks, twice the ended history costs the same. The counts
+// keep every state that is not terminal and the claim keeps (created_at, rowid).
+@(test)
+live_work_queries_visit_no_history :: proc(t: ^testing.T) {
+	steps: [2][3]int
+	for history, i in ([]int{64, 128}) {
+		f: Mesh_Fixture
+		mesh_fixture(t, &f)
+		defer mesh_done(&f)
+		seeding, err := open_db(f.root)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		for n in 0 ..< history {
+			testing.expect_value(t, run(seeding, "INSERT INTO sub_tasks(task_id, topic, payload, status, created_at) VALUES(?1, 'topic:a', 'go', 'terminal', 1)", fmt.tprintf("old-%d", n)), store.Error.None)
+		}
+		testing.expect_value(t, run(seeding, "COMMIT"), store.Error.None)
+		close_db(seeding)
+		// "b" is inserted before "a" at one time: insertion order breaks the tie.
+		if !change_rows(t, f.root,
+			"INSERT INTO sub_tasks VALUES('late','topic:a','go','pending',9)",
+			"INSERT INTO sub_tasks VALUES('b','topic:a','go','pending',5)",
+			"INSERT INTO sub_tasks VALUES('a','topic:a','go','pending',5)",
+			"INSERT INTO sub_tasks VALUES('run','topic:a','go','running',3)",
+			"INSERT INTO sub_tasks VALUES('stop','topic:a','go','cancelling',2)",
+			"INSERT INTO sub_tasks VALUES('odd','topic:a','go','mystery',1)",
+		) {return}
+
+		db, oerr := open_db(f.root)
+		if !testing.expect_value(t, oerr, store.Error.None) {return}
+		defer close_db(db)
+		testing.expect(t, uses_live_index(t, db, LIVE_COUNT), "the count reads the table")
+		testing.expect(t, uses_live_index(t, db, CLAIM_OLDEST), "the claim reads the table")
+		testing.expect(t, uses_live_index(t, db, UNSETTLED), "reconciling reads the table")
+
+		count_rows, claim_rows, open_rows: string
+		vm_steps = 0
+		live, cerr := number(db, LIVE_COUNT)
+		steps[i][0] = vm_steps
+		testing.expect_value(t, cerr, store.Error.None)
+		testing.expect_value(t, live, 6)
+		claim_rows, steps[i][1] = visit(t, db, CLAIM_OLDEST, 0)
+		testing.expect_value(t, claim_rows, "b")
+		open_rows, steps[i][2] = visit(t, db, UNSETTLED, 0)
+		testing.expect_value(t, open_rows, "stop,run")
+		count_rows, _ = visit(t, db, "SELECT task_id FROM sub_tasks WHERE status <> 'terminal' AND status = 'pending' ORDER BY created_at, rowid", 0)
+		testing.expect_value(t, count_rows, "b,a,late")
+
+		// Without the index the same count walks the history, which the step
+		// measure sees. close_db rolls the drop back.
+		testing.expect_value(t, run(db, "DROP INDEX sub_tasks_live"), store.Error.None)
+		testing.expect(t, !uses_live_index(t, db, LIVE_COUNT))
+		vm_steps = 0
+		_, serr := number(db, LIVE_COUNT)
+		testing.expect_value(t, serr, store.Error.None)
+		testing.expectf(t, vm_steps > history, "%d rows took %d steps with no index", history, vm_steps)
+	}
+	testing.expect_value(t, steps[1], steps[0])
+	free_all(context.temp_allocator)
+}
+
+// A store made before the index gains it with every row kept. An object of its
+// name that is not ours is refused and left alone, and each reset moves the old
+// tasks aside so the index always belongs to the current table.
+@(test)
+the_live_index_is_upgraded_owned_and_retired_with_its_table :: proc(t: ^testing.T) {
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	if !change_rows(t, f.root, "DROP INDEX sub_tasks_live", "INSERT INTO sub_tasks VALUES('kept','topic:a','go','pending',1)") {return}
+
+	foreign_objects := [?]cstring{
+		"CREATE TABLE sub_tasks_live (x TEXT)",
+		"CREATE INDEX sub_tasks_live ON sub_tasks(task_id)",
+	}
+	removals := [?]cstring{"DROP TABLE sub_tasks_live", "DROP INDEX sub_tasks_live"}
+	for object, i in foreign_objects {
+		if !change_rows(t, f.root, object) {return}
+		testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.Unsupported)
+		db, err := open_db(f.root)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		kept, kerr := number(db, "SELECT count(*) FROM sqlite_master WHERE sql = ?1", string(object))
+		testing.expect_value(t, kerr, store.Error.None)
+		testing.expect_value(t, kept, 1)
+		close_db(db)
+		if !change_rows(t, f.root, removals[i]) {return}
+	}
+	testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.None)
+	testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.None)
+
+	environments := [?]string{"sub-2", "sub-3"}
+	for env, round in environments {
+		db, err := open_db(f.root)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		testing.expect_value(t, live_index_rows(t, db, "sub_tasks"), 1)
+		close_db(db)
+		refusal, ierr := store.initialize(f.root, {env_id = env, role = .Sub, has_listen = true, listen = "100.64.0.1:4000", socket = "/tmp/ts.sock"}, true)
+		if !testing.expect(t, refusal == .None && ierr == .None) {return}
+		testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.None)
+
+		after, aerr := open_db(f.root)
+		if !testing.expect_value(t, aerr, store.Error.None) {return}
+		defer close_db(after)
+		testing.expect_value(t, live_index_rows(t, after, "sub_tasks"), 1)
+		testing.expect_value(t, live_index_rows(t, after, fmt.tprintf("sub_tasks_reset_%d", round + 1)), 0)
+		old, oerr := number(after, "SELECT count(*) FROM sub_tasks_reset_1 WHERE task_id = 'kept' AND status = 'pending'")
+		testing.expect_value(t, oerr, store.Error.None)
+		testing.expect_value(t, old, 1)
+	}
 	free_all(context.temp_allocator)
 }
 
@@ -370,7 +538,8 @@ a_reset_leaves_no_task_of_the_old_environment :: proc(t: ^testing.T) {
 
 @(test)
 an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
-	for rows in ([]int{64, 128}) {
+	steps: [2]int
+	for rows, round in ([]int{64, 128}) {
 		f: Mesh_Fixture
 		mesh_fixture(t, &f)
 		defer mesh_done(&f)
@@ -399,15 +568,16 @@ an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
 		close_db(reader)
 		testing.expect_value(t, terr, store.Error.None)
 		testing.expect_value(t, trusted, 0)
-		db_opens, writer_begins, scan_steps = 0, 0, 0
+		db_opens, writer_begins, vm_steps = 0, 0, 0
 		idle := agent_pass(&s, false, true)
 		testing.expect(t, idle.due)
 		testing.expect_value(t, idle.err, store.Error.None)
 		testing.expect_value(t, idle.open, 0)
 		testing.expect_value(t, db_opens, 1)
 		testing.expect_value(t, writer_begins, 0)
-		// One walk of the history, not two.
-		testing.expectf(t, scan_steps >= rows - 1 && scan_steps <= rows, "%d rows took %d scan steps", rows, scan_steps)
+		// No row of the ended history is visited.
+		steps[round] = vm_steps
+		testing.expectf(t, vm_steps < rows, "%d ended rows took %d steps", rows, vm_steps)
 		close_db(holder)
 
 		// Work admitted after an empty decision is launched once by a later pass.
@@ -416,6 +586,7 @@ an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
 		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
 		testing.expect_value(t, fake.starts, 1)
 	}
+	testing.expect_value(t, steps[1], steps[0])
 
 	// A read that fails is not an empty store, however long it keeps failing.
 	intrinsics.atomic_store(&stop_flag, false)

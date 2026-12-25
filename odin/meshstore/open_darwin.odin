@@ -230,8 +230,21 @@ same_identity :: proc(root: string, dir: posix.FD, file: Identity) -> bool {
 	return held_ok && found_ok && held == found && file == Identity{i32(st.st_dev), u64(st.st_ino)}
 }
 
+when ODIN_TEST {
+	// The handles this thread's connections took and released, and the number
+	// of the last directory descriptor. No product build has these.
+	@(private, thread_local)
+	dirs_held, dirs_closed, dbs_held, dbs_closed: int
+	@(private, thread_local)
+	held_dir: posix.FD
+}
+
 @(private)
 close_conn :: proc(c: ^Conn) {
+	when ODIN_TEST {
+		if c.db != nil {dbs_closed += 1}
+		if c.dir >= 0 {dirs_closed += 1}
+	}
 	if c.db != nil {
 		if c.in_txn {
 			_ = exec(c.db, "ROLLBACK")
@@ -268,6 +281,10 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Err
 		return
 	}
 	own.dir = dir
+	when ODIN_TEST {
+		dirs_held += 1
+		held_dir = dir
+	}
 	file, has_file := check_file(own.dir, mode == .Init) or_return
 	if !has_file {
 		return
@@ -283,7 +300,10 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Err
 	}
 	when ODIN_TEST {if before_open != nil {before_open()}}
 	rc := sqlite3_open_v2(name, &own.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, sqlitefile.VFS)
-	when ODIN_TEST {if after_open != nil {after_open()}}
+	when ODIN_TEST {
+		if own.db != nil {dbs_held += 1}
+		if after_open != nil {after_open()}
+	}
 	if rc != SQLITE_OK {
 		return c, false, rc_error(rc)
 	}
