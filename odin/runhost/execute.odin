@@ -145,6 +145,15 @@ validate_request :: proc(req: Request) -> bool {
 	} else if len(req.command_dir) != 0 {
 		return false
 	}
+	if req.git.on {
+		if (req.op != .Run && req.op != .Resume) || req.pause_uncertain || req.profile_mode || req.progress.enabled ||
+		   req.has_snapshot || has_inputs || req.durable_window || req.prompt != {} || len(req.allow_model) != 0 ||
+		   !root_spelling_ok(req.git.repo) || !git_paths_apart(req.git.repo, req.root) {
+			return false
+		}
+	} else if req.git.push || len(req.git.repo) != 0 {
+		return false
+	}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
@@ -548,8 +557,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		return
 	}
 	// Commands need their own grant, and a grant needs commands.
-	if (plan.commands > 0) != req.commands || typed && req.commands {
+	if (plan.commands > 0) != req.commands || typed && (req.commands || req.git.on) {
 		report_error(out, "denied")
+		return
+	}
+	if code := git_grant_code(plan, req.git); code != "" {
+		report_error(out, code)
 		return
 	}
 	// Typed HTTP inputs never mix with a local grant, a model switch, a profile
@@ -633,6 +646,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// no run behind.
 	s.command.granted = req.commands
 	if req.commands && !command_secrets(s, out) {
+		return
+	}
+	if req.git.on && !git_preflight(s, out) {
 		return
 	}
 	// Walk the root and arm signals before creating anything durable.
@@ -727,6 +743,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// zero stall input and the binding field commits grant, policy and bound.
 	if req.commands {
 		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
+	}
+	if req.git.on {
+		fp = git_fingerprint(fp, req.git.repo, req.git.push)
 	}
 	stall_ms: u64
 	progress_pol: rc.Policy
@@ -1407,12 +1426,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			report_error(out, "denied")
 			return
 		}
-		if plan.commands > 0 {
-			// One fingerprint seals the directory and the agent grant together.
-			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
-				(!req.has_grant || fr.grant_valid(&req.grant)) &&
-				(plan.agents == 0 || req.has_grant) &&
-				command_fingerprint(req.command_dir, req.has_grant, req.grant) == fp
+		// Checked only when git options were given, so that a resume without any
+		// can still do safety recovery.
+		if req.git.on {
+			if code := git_grant_code(plan, req.git); code != "" {
+				report_error(out, code)
+				return
+			}
+		}
+		if plan.commands > 0 || plan.gits > 0 {
+			// One fingerprint seals the directories and the agent grant together.
+			grant_matches = step_grants_match(&s.req, plan, fp)
 		} else if s.profile_on {
 			// Fresh authority: the complete original profile grant must
 			// reproduce the sealed catalog, default and every launch
@@ -1448,7 +1472,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// A live pending wait with no winning stop is only redisplayed: no
 		// grant is needed and nothing is committed.
 		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
-			if (supplied || req.commands) && !grant_matches {
+			if (supplied || req.commands || req.git.on) && !grant_matches {
 				report_error(out, "denied")
 				return
 			}
@@ -1459,12 +1483,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
-		launches := plan.agents > 0 || plan.commands > 0
+		launches := plan.agents > 0 || plan.commands > 0 || plan.gits > 0
 		if launches && !safety && !grant_matches {
 			report_error(out, "denied")
 			return
 		}
-		if launches && (supplied || req.commands) && !grant_matches {
+		if launches && (supplied || req.commands || req.git.on) && !grant_matches {
 			// An explicitly supplied mismatched (or invalid) grant is
 			// denied even when safety-only recovery is available:
 			// grant-free safety-only recovery is the only exception,
@@ -1490,6 +1514,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			}
 			s.command.granted = plan.commands > 0 && !safety
 			if s.command.granted && !command_secrets(s, out) {
+				return
+			}
+			if plan.gits > 0 && !safety && !git_preflight(s, out) {
 				return
 			}
 		}

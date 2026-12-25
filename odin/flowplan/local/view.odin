@@ -85,6 +85,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			p.nodes[i].repeatable = c.repeatable
 		case .Sleep: p.nodes[i].kind = .Sleep
 		case .Data: p.nodes[i].kind = .Data
+		case .Git: p.nodes[i].kind, p.nodes[i].repeatable = .Git, true
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -151,6 +152,10 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	}
 	for row in p.steps[:p.n_steps] {
 		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
+		if p.nodes[row.node].kind == .Git {
+			p.gits += 1
+			if g, known := fp.git(source, fp.Node_Index(row.node)); known && g.op == .Push {p.pushes += 1}
+		}
 	}
 	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None

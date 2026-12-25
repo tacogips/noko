@@ -129,6 +129,8 @@ Request :: struct {
 	// Run and resume only. The route selector of command steps.
 	commands:      bool,
 	command_dir:   string, // borrows argv
+	// Run and resume only. The permission of git steps.
+	git:           Git_Request,
 	// Run only: select the version two contract at creation. Never read on reopen.
 	pause_uncertain: bool,
 	// Reconcile only. Every field is parsed from canonical argv text.

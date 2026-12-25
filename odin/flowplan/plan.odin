@@ -42,6 +42,7 @@ Backing :: struct {
 	mode: Plan_Mode,
 	sleeps: [128]u32, // sleep nodes: durationMs
 	datas: [128]Data_Record, // data nodes only
+	gits: [128]Git_Record, // git nodes only
 }
 
 #assert(size_of(Backing) <= 2*1024*1024)
@@ -131,7 +132,8 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		if err.has_related {d.related = locate(s,err.related)}
 		return d
 	}
-	return check_data(p,b)
+	if d := check_data(p,b); d.code != .None {return d}
+	return check_git(p,b)
 }
 
 // The effective level of the final record of one agent node. A derived layer

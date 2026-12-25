@@ -120,3 +120,13 @@ job_clock_is_the_pool_clock :: proc(t: ^testing.T) {
 	_, known := job_now_ms(nil)
 	testing.expect(t, !known)
 }
+
+@(test)
+git_traits_and_limit :: proc(t: ^testing.T) {
+	step := kind_traits(.Git)
+	testing.expect(t, step.input && step.recorded && step.evidence && step.versioned)
+	// Declared: it has outside effects and repeats only because it reconciles.
+	testing.expect(t, step.repeat == .Declared && step.limit == 65536)
+	testing.expect_value(t, result_limit(.Git, 0), 65536)
+	testing.expect_value(t, result_limit(.Git, 1), 4096)
+}

@@ -30,6 +30,8 @@ Node_Kind :: enum u8 {
 	Command = 4,
 	Sleep   = 5,
 	Data    = 6,
+	// 7 to 10 are reserved
+	Git     = 11,
 }
 
 Succ_Kind :: enum u8 {
@@ -83,6 +85,7 @@ Plan :: struct {
 	agents:   int, // number of agent steps
 	commands: int, // number of command steps
 	versioned: int, // number of steps whose kind needs version 4 records
+	gits, pushes: int, // number of git steps, and of those the push steps
 	admitted: bool,
 	a:        mem.Allocator,
 }

@@ -220,6 +220,25 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	// Git options go first: strip_commands counts the tokens that remain.
+	git_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, g, gok := strip_git(rest, &git_buf)
+		if !gok {
+			return {}, .Usage
+		}
+		if g.on {
+			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
+			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
+				return {}, .Usage
+			}
+			for token in stripped {
+				if token == "--allow-model" {return {}, .Usage}
+			}
+			req.git = g
+		}
+		rest = stripped
+	}
 	command_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, dir, found, cok := strip_commands(rest, &command_buf)

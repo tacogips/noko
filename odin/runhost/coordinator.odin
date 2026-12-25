@@ -1147,6 +1147,9 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	if kind == .Command {
 		has_auth = s.command.granted
 	}
+	if kind == .Git {
+		has_auth = git_authority(s, key.ticket.step)
+	}
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&
@@ -1241,7 +1244,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		job, started = fr.effect_pool_begin_turn(s.pool, eff, s.http, bind)
 	} else if fr.kind_traits(kind).recorded && kind != .Agent {
 		// The slot keeps the request stable until the job is joined.
-		if w, ready := step_worker(s, slot_idx, kind, key.ticket); ready {
+		if w, ready := step_worker(s, slot_idx, kind, key); ready {
 			job, started = fr.effect_pool_begin_command(s.pool, eff, w)
 		}
 	} else {

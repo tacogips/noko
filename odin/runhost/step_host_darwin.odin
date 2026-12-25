@@ -8,6 +8,7 @@ package runhost
 import "core:mem"
 import cr "../commandrun"
 import fr "../flowrun"
+import rs "../runstate"
 
 // The slots of the step kinds other than command, one per effect pool slot.
 // lifetime: owned by the Session, released after the pool is destroyed.
@@ -15,22 +16,26 @@ import fr "../flowrun"
 Step_Hosts :: struct {
 	sleeps: [fr.MAX_CONCURRENCY]^Sleep_Slot,
 	datas:  [fr.MAX_CONCURRENCY]^Data_Slot,
+	git:    Git_Host,
 }
 
 // ok is false when the step cannot start. The coordinator then completes it as
 // Internal. The worker borrows its slot until the job is joined.
 @(private)
-step_worker :: proc(s: ^Session, slot: int, kind: fr.Node_Kind, ticket: fr.Ticket) -> (w: fr.Command_Worker, ok: bool) {
+step_worker :: proc(s: ^Session, slot: int, kind: fr.Node_Kind, key: rs.Key) -> (w: fr.Command_Worker, ok: bool) {
 	#partial switch kind {
 	case .Command:
-		if !command_prepare(s, slot, ticket.step) {return {}, false}
+		if !command_prepare(s, slot, key.ticket.step) {return {}, false}
 		return {ctx = s.command.slots[slot], run = command_work}, true
 	case .Sleep:
-		if !sleep_prepare(s, slot, ticket.step) {return {}, false}
+		if !sleep_prepare(s, slot, key.ticket.step) {return {}, false}
 		return {ctx = s.steps.sleeps[slot], run = sleep_work}, true
 	case .Data:
-		if !data_prepare(s, slot, ticket) {return {}, false}
+		if !data_prepare(s, slot, key.ticket) {return {}, false}
 		return {ctx = s.steps.datas[slot], run = data_work}, true
+	case .Git:
+		if !git_prepare(s, slot, key) {return {}, false}
+		return {ctx = s.steps.git.slots[slot], run = git_work}, true
 	}
 	return {}, false
 }
@@ -46,6 +51,7 @@ step_hosts_release :: proc(s: ^Session) {
 			free(slot, s.a)
 		}
 	}
+	git_release(s)
 	s.steps = {}
 }
 
@@ -60,8 +66,8 @@ step_failure_text :: proc(kind: fr.Node_Kind, evidence: []u8, dst: []u8) -> (n: 
 		n = copy(dst, prefix)
 		dst[n] = '}'
 		return n + 1, true
-	case .Data:
-		// Fixed words only (datastep.render_failure), so it is shown whole.
+	case .Data, .Git:
+		// Fixed words only (datastep and gitstep render_failure), so it is shown whole.
 		if len(evidence) == 0 || len(evidence) > len(dst) || evidence[0] != '{' {return 0, false}
 		return copy(dst, evidence), true
 	}

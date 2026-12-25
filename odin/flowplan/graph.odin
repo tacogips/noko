@@ -13,6 +13,8 @@ Node_Kind :: enum u8 {
 	Command = 4,
 	Sleep   = 5,
 	Data    = 6,
+	// 7 to 10 are reserved
+	Git     = 11,
 }
 Step_Role :: enum u8 {Ordinary, Worker, Join}
 Route_Kind :: enum u8 {Finish, Local, Branch, Fanout}
@@ -125,6 +127,7 @@ node_kind :: proc(s: ^Schema, token: u32) -> Node_Kind {
 	case "command": return .Command
 	case "sleep": return .Sleep
 	case "data": return .Data
+	case "git": return .Git
 	}
 	unreachable()
 }
