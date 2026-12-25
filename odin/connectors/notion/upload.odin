@@ -109,23 +109,13 @@ uploaded_answer :: proc(s: ^Session, body: []u8, id: ^Id, keep: bool, answer: ^S
 
 // body compact and with every sent token replaced. Compacting turns an escaped
 // spelling of a token into the token itself, so the replacement comes after it.
-// The compact copy still holds the tokens: it is reserved once, so that growth
-// leaves no copy behind, and wiped before it is released.
+// The compact copy still holds the tokens: append_answer reserves it once, so that
+// growth leaves no copy behind, and it is wiped before it is released.
 @(private)
 clean_answer :: proc(s: ^Session, body: []u8, answer: ^Sink) -> Status {
-	// Only these bytes can be written longer than they are, by at most 5 each.
-	widened := 0
-	for c in body {
-		if c >= 0x7f {widened += 1}
-	}
 	scratch: Sink
 	scratch.b.buf.allocator = answer.b.buf.allocator
-	defer {
-		mem.zero_explicit(raw_data(scratch.b.buf), cap(scratch.b.buf))
-		sink_destroy(&scratch)
-	}
-	if reserve(&scratch.b.buf, len(body) + 5 * widened) != nil {return .Memory}
-	// Its own reservation is made while scratch is still empty.
+	defer sink_wipe(&scratch)
 	if a := append_answer(&scratch, body); a.status != .Ok {return a.status}
 	list: [MAX_TOKENS]string
 	return redacted(answer, sink_text(&scratch), held_tokens(s, &list)) ? .Ok : .Memory

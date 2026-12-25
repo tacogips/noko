@@ -383,6 +383,127 @@ class StepTimeout(unittest.TestCase):
             self.assertIn("could not run: FileNotFoundError", gate.results[0][3].read_text())
 
 
+def refused_io(refused_mode=None, refused_read=False):
+    """Patches that refuse one kind of evidence operation of the runner."""
+    def opened(path, mode="r", *args, **kwargs):
+        if mode == refused_mode:
+            raise PermissionError("raw detail")
+        return open(path, mode, *args, **kwargs)
+
+    def unreadable(*_, **__):
+        raise PermissionError("raw detail")
+
+    patches = [mock.patch.object(common, "open", opened, create=True)]
+    if refused_read:
+        patches.append(mock.patch.object(pathlib.Path, "read_text", unreadable))
+    return patches
+
+
+class EvidenceIo(unittest.TestCase):
+    def run_step(self, script, patches, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            made, checked, printed = [], [], io.StringIO()
+            gate = common.Gate(pathlib.Path(tmp), {}, spawn=scripted_step(script, made), killpg=lambda *_: None)
+            with contextlib.ExitStack() as stack, contextlib.redirect_stdout(printed):
+                for patch in patches:
+                    stack.enter_context(patch)
+                ok, text = gate.run("io/step", ["never-run"], check=lambda _: checked.append(1) or "", **kwargs)
+                finished = gate.finish()
+            log = pathlib.Path(tmp) / "io_step.log"
+            self.assertFalse(ok)
+            self.assertEqual(finished, 1)
+            self.assertEqual(len(gate.results), 1)
+            self.assertNotIn("raw detail", printed.getvalue())
+            return gate.results[0], text, log.read_bytes() if log.exists() else None, checked, printed.getvalue()
+
+    def test_an_unreadable_log_is_not_judged(self):
+        for code, expect_fail in ((0, None), (-9, ["SENTINEL"])):
+            result, text, bytes_, checked, said = self.run_step(
+                [code], refused_io(refused_read=True), expect_fail=expect_fail)
+            self.assertEqual(result[1:3], (False, code))
+            self.assertEqual((text, checked), ("", []))
+            self.assertEqual(bytes_, b"SENTINEL before the limit\n")
+            self.assertIn("evidence not read: PermissionError", said)
+
+    def test_a_mismatch_that_cannot_be_appended_still_fails_once(self):
+        result, text, bytes_, _, said = self.run_step([0], refused_io("a"), expect_fail=["absent"])
+        self.assertEqual(result[1:3], (False, 0))
+        self.assertEqual(bytes_, b"SENTINEL before the limit\n")
+        self.assertEqual(text, bytes_.decode())
+        self.assertIn("evidence not appended: PermissionError", said)
+
+    def test_an_unstarted_step_whose_note_cannot_be_written_is_recorded(self):
+        def unwritable(*_, **__):
+            raise PermissionError("raw detail")
+
+        def refused(*_, **__):
+            raise FileNotFoundError("raw detail")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            printed = io.StringIO()
+            gate = common.Gate(pathlib.Path(tmp), {}, spawn=refused)
+            with mock.patch.object(pathlib.Path, "write_text", unwritable), contextlib.redirect_stdout(printed):
+                ok, text = gate.run("io/step", ["never-run"])
+                self.assertFalse(gate.ok("io/note", "kept"))
+                self.assertEqual(gate.finish(), 1)
+            self.assertEqual((ok, text), (False, ""))
+            self.assertEqual([(r[0], r[1], r[2]) for r in gate.results],
+                             [("io/step", False, "unstarted"), ("io/note", False, "check")])
+            self.assertNotIn("raw detail", printed.getvalue())
+
+
+def axiom_log(names, body="depends on axioms: [propext,\n Classical.choice, Quot.sound]"):
+    return "".join(f"'ProviderTransport.{name}' {body}\n" for name in names)
+
+
+class AxiomReports(unittest.TestCase):
+    def test_the_pinned_theorems_are_those_the_proof_prints(self):
+        source = (common.PT / "Session.lean").read_text()
+        printed = tuple(line.split()[-1] for line in source.splitlines() if line.startswith("#print axioms "))
+        self.assertEqual(printed, evidence.THEOREMS)
+
+    def test_a_complete_log_passes_in_any_order(self):
+        self.assertEqual(evidence.lean_problems(axiom_log(reversed(evidence.THEOREMS))), [])
+        free = axiom_log(evidence.THEOREMS[:1], "does not depend on any axioms")
+        self.assertEqual(evidence.lean_problems(free + axiom_log(evidence.THEOREMS[1:])), [])
+        whole = axiom_log(evidence.THEOREMS)
+        wrapped = axiom_log(evidence.THEOREMS, "depends on axioms: [propext,\n Classical.choice,\n Quot.sound]")
+        # One prefix per report: a report's own lines are not framed again.
+        framed = "".join(
+            "info: Session.lean:1:0: " + axiom_log([name]).removesuffix("\n") + " \t\r\n"
+            for name in evidence.THEOREMS
+        )
+        for row, text in (("wrapped", wrapped), ("framed", framed), ("no final newline", whole.rstrip("\n"))):
+            with self.subTest(row=row):
+                self.assertEqual(evidence.lean_problems(text), [])
+
+    def test_every_damaged_log_fails(self):
+        names = list(evidence.THEOREMS)
+        damaged = [("empty log", "")]
+        for at, name in enumerate(names):
+            damaged.append((f"without {name}", axiom_log(names[:at] + names[at + 1:])))
+        damaged += [
+            ("substituted by a duplicate", axiom_log(names[:-1] + names[:1])),
+            ("an extra duplicate", axiom_log(names + names[:1])),
+            ("an extra theorem", axiom_log(names + ["other"])),
+            ("wrong namespace", axiom_log(names[1:]) +
+             f"'Other.{names[0]}' does not depend on any axioms\n"),
+            ("anonymous", "depends on axioms: [propext]\n" * len(names)),
+            ("unclosed list", axiom_log(names[1:]) + axiom_log(names[:1], "depends on axioms: [propext")),
+        ]
+        for body in ("[]", "[propext, ]", "[, propext]", "[propext, Extra.axiom]", "[sorryAx]"):
+            damaged.append((body, axiom_log(names[1:]) + axiom_log(names[:1], f"depends on axioms: {body}")))
+        # One report of nine does not end where its line does.
+        for row, form in (("a second list end", "depends on axioms: [propext], Extra.axiom]"),
+                          ("text after the free form", "does not depend on any axioms, Extra.axiom"),
+                          ("an extra bracket", "depends on axioms: [propext]]")):
+            damaged.append((row, axiom_log(names[1:]) + axiom_log(names[:1], form)))
+        damaged.append(("placeholder", axiom_log(names) + "declaration uses sorry\n"))
+        for row, text in damaged:
+            with self.subTest(row=row):
+                self.assertNotEqual(evidence.lean_problems(text), [])
+
+
 class GateReplay(unittest.TestCase):
     def test_failed_report_fails_closed_without_controls(self):
         report = failed_baseline_report()

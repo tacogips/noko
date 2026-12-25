@@ -175,6 +175,7 @@ class Case:
         self.calls = 0
         self.output = b""
         self.popen = subprocess.Popen
+        self.open = open
 
     def server(self, answer):
         return Server(*self.run.pki.leaves["good"], script=answer)
@@ -186,16 +187,22 @@ class Case:
                                     "ca": str(self.run.pki.ca_pem), "root": str(self.root), "routing": routing,
                                     "position": position, "mode": mode}))
         errors = self.dir / f"stderr-{self.calls}"
-        with open(errors, "wb") as sink:
-            process = self.popen([str(self.run.driver), str(path)], cwd=self.dir,
-                                 env={"HOME": str(self.dir), "TMPDIR": str(base.FIXTURES),
-                                      "PATH": "/usr/bin:/bin"},
-                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sink)
+        process = None
         try:
+            # Owned from the spawn on: the close of the parent's handle can fail.
+            with self.open(errors, "wb") as sink:
+                process = self.popen([str(self.run.driver), str(path)], cwd=self.dir,
+                                     env={"HOME": str(self.dir), "TMPDIR": str(base.FIXTURES),
+                                          "PATH": "/usr/bin:/bin"},
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sink)
             process.stdin.write(TOKEN.encode())
             process.stdin.close()
         except BaseException:
-            stop(process)
+            if process is not None:
+                try:
+                    stop(process)
+                except (OSError, subprocess.TimeoutExpired) as error:
+                    print(f"driver not confirmed reaped: {type(error).__name__}", flush=True)
             raise
         process.stdin = None
         return process, errors
@@ -216,6 +223,8 @@ class Case:
         finally:
             stop(process)
         text = errors.read_bytes()
+        # Before anything parses or formats a stream.
+        require(TOKEN.encode() not in out and TOKEN.encode() not in text, "a driver stream held the token")
         self.output += out + text
         require(process.returncode == code,
                 f"driver exit {process.returncode}: {text.decode(errors='replace')[-1500:]}")
@@ -511,11 +520,12 @@ CASES = (first_start, message_to_job, control, redeliver, malformed_page, unauth
 
 class Pipe:
     def __init__(self, broken=False):
-        self.broken = broken
+        self.broken, self.written = broken, []
 
     def write(self, data):
         if self.broken:
             raise BrokenPipeError("injected")
+        self.written.append(data)
 
     def close(self):
         pass
@@ -530,6 +540,7 @@ class Double:
         self.deaf, self.hangs = deaf, hangs
         self.returncode = self.dying = None
         self.log = []
+        self.code, self.out = 0, b'{"accepted":[],"continuations":[],"delivered":[]}'
 
     def poll(self):
         return self.returncode
@@ -557,8 +568,8 @@ class Double:
         self.log.append("communicate")
         if self.hangs:
             raise subprocess.TimeoutExpired("double", timeout)
-        self.returncode = 0
-        return b'{"accepted":[],"continuations":[],"delivered":[]}', None
+        self.returncode = self.code
+        return self.out, None
 
 
 class NoServer:
@@ -610,6 +621,75 @@ def driver_ownership(run):
     equal(double.log, ["communicate"], "a finished driver is not shut down again")
 
 
+@contextlib.contextmanager
+def closes_then_raises(path, mode):
+    with open(path, mode) as file:
+        yield file
+    raise OSError("injected close")
+
+
+def refused_sink_ownership(run):
+    """A driver whose parent handle cannot close is reaped and never gets the token."""
+    for number, (deaf, want) in enumerate(((False, ["terminate", "wait"]),
+                                           (True, ["terminate", "wait", "kill", "wait"]))):
+        double = Double(deaf=deaf)
+        c = doubled(run, f"own-sink-{number}", double)
+        c.open = closes_then_raises
+        try:
+            c.start(NoServer(), "once-intake")
+        except OSError as error:
+            equal(str(error), "injected close", "the cause")
+        else:
+            raise AssertionError("the close failure was swallowed")
+        equal(double.stdin.written, [], "no token was written")
+        equal(double.log, want, f"sink deaf={deaf}")
+        require(double.returncode is not None, f"sink deaf={deaf}: not reaped")
+
+
+def safe_report(error):
+    """The traceback of a failed case, or only its places when it holds the token."""
+    report = "".join(traceback.format_exception(error))
+    if TOKEN not in report:
+        return report
+    places = " > ".join(f"{frame.name}:{frame.lineno}" for frame in traceback.extract_tb(error.__traceback__))
+    return f"{type(error).__name__} at {places}: the report held the token and is withheld\n"
+
+
+def attempt(run, name, case):
+    """None for a passing case, else its report."""
+    try:
+        case(Case(run, name))
+    except Exception as error:  # every case is reported before the run fails
+        return safe_report(error)
+    return None
+
+
+def finishes(out, stderr, code):
+    def case(c):
+        double = Double()
+        double.out, double.code = out, code
+        errors = c.dir / "stderr"
+        errors.write_bytes(stderr)
+        c.finish((double, errors))
+    return case
+
+
+def diagnostics_are_clean(run):
+    """No failing case shows the token, whatever carried it."""
+    good = b'{"accepted":[],"continuations":[],"delivered":[]}'
+    leak = TOKEN.encode()
+    failing = [lambda c: equal([["Bearer " + TOKEN]], [["Bearer other"]], "bearer"),
+               lambda c: require(False, f"{SYNC}?since={TOKEN}")]
+    for code in (0, 1):
+        failing += [finishes(b'{"leaked":"' + leak + b'"}', b"", code), finishes(leak, b"", code),
+                    finishes(good, leak, code)]
+    for number, case in enumerate(failing):
+        report = attempt(run, f"clean-report-{number}", case)
+        require(report is not None, f"report row {number} passed")
+        require(TOKEN not in report, f"report row {number} shows the token")
+    require(attempt(run, "clean-report-delivery", finishes(good, b"", 0)) is None, "a clean delivery failed")
+
+
 class Run:
     def __init__(self, driver, noko):
         self.driver, self.noko = driver, noko
@@ -624,14 +704,16 @@ def cases(driver, noko, directory):
     failed = []
 
     def one(case):
-        try:
-            case(Case(run, case.__name__))
+        report = attempt(run, case.__name__, case)
+        if report is None:
             print(f"ok   {case.__name__}", flush=True)
-        except Exception:  # every case is reported before the run fails
+        else:
             failed.append(case.__name__)
-            print(f"FAIL {case.__name__}\n{traceback.format_exc()}", flush=True)
+            print(f"FAIL {case.__name__}\n{report}", flush=True)
 
     driver_ownership(run)
+    refused_sink_ownership(run)
+    diagnostics_are_clean(run)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         list(pool.map(one, CASES))
     require(not failed, f"failed cases: {failed}")

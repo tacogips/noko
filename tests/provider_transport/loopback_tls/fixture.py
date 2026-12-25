@@ -328,7 +328,7 @@ def evaluate_connection(d, expect, scenario, port):
 class Fixture:
     """One scenario served on 127.0.0.1. Use as a context manager or start/stop."""
 
-    def __init__(self, pki, scenario, *, port=0, expect=None, timing=None, reply_chunks=None, lifetime_s=DEFAULT_LIFETIME_S, deny_sni=None):
+    def __init__(self, pki, scenario, *, port=0, expect=None, timing=None, reply_chunks=None, lifetime_s=DEFAULT_LIFETIME_S, deny_sni=None, thread=threading.Thread):
         if scenario not in SCENARIOS:
             raise FixtureError("unknown_scenario")
         if isinstance(port, bool) or not isinstance(port, int) or not 0 <= port <= 65535:
@@ -339,6 +339,7 @@ class Fixture:
             raise FixtureError("bad_deny_sni")
         self.scenario = scenario
         self.deny_sni = deny_sni
+        self._new_thread = thread  # replaced by the self check
         self.pki = pki
         self.expect = expect if expect is not None else Expect()
         self.timing = timing if timing is not None else Timing()
@@ -429,8 +430,15 @@ class Fixture:
         self._listener = listener
         self.port = port
         self._deadline = time.monotonic() + self._lifetime_s
-        self._acceptor = threading.Thread(target=self._accept_loop, name="fixture-accept", daemon=True)
-        self._acceptor.start()
+        try:
+            acceptor = self._new_thread(target=self._accept_loop, name="fixture-accept", daemon=True)
+            acceptor.start()
+        except BaseException:
+            self._listener = None
+            listener.close()
+            self._record_error("acceptor_not_started")
+            raise
+        self._acceptor = acceptor  # only a started thread is ever joined
         return self
 
     def __enter__(self):
@@ -665,11 +673,18 @@ class Fixture:
                 rec.done.set()
             return
         conn = _Conn(raw)
-        thread = threading.Thread(target=self._worker, args=(conn, raw, rec), name=f"fixture-conn-{index}", daemon=True)
-        with self._lock:
-            self._conns.append(conn)
-            self._threads.append(thread)
-        thread.start()
+        try:
+            thread = self._new_thread(target=self._worker, args=(conn, raw, rec), name=f"fixture-conn-{index}", daemon=True)
+            # Started and published under one lock: stop() sees joinable threads only.
+            with self._lock:
+                thread.start()
+                self._conns.append(conn)
+                self._threads.append(thread)
+        except Exception as exc:  # fail closed
+            conn.close()
+            self._record_error(f"conn{index}:thread_not_started")
+            rec.set(internal_error=type(exc).__name__, close_kind="dropped", done_ns=time.monotonic_ns())
+            rec.done.set()
 
     def _worker(self, conn, raw, rec):
         self._local.rec = rec

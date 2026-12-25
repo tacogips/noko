@@ -14,6 +14,8 @@ the network beyond 127.0.0.1, the system trust store, user files or live DNS.
 
 from __future__ import annotations
 
+import collections
+import contextlib
 import json
 import os
 import pathlib
@@ -25,11 +27,12 @@ import sys
 import tempfile
 import threading
 import time
+import types
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fixture import (  # noqa: E402
-    BODY_LIMIT, LOOPBACK, MAX_CONNECTIONS, MAX_TIMING_S, MAX_TRICKLE_BYTES, OVERFLOW_SAMPLES, Expect, Fixture, FixtureError,
+    BODY_LIMIT, JOIN_S, LOOPBACK, MAX_CONNECTIONS, MAX_TIMING_S, MAX_TRICKLE_BYTES, OVERFLOW_SAMPLES, Expect, Fixture, FixtureError,
     OK_HEAD, ObservationError, Timing, encode_chunk,
 )
 from pki import DOMAIN, REDIRECT_DOMAIN, WRONG_DOMAIN, Pki  # noqa: E402
@@ -784,6 +787,135 @@ def case_internal_fault(c):
         raise Fail("internal fault did not fail closed")
 
 
+class CountedThread(threading.Thread):
+    """A handle that records every join's bound, and can refuse to start."""
+
+    def __init__(self, refuse, **kwargs):
+        super().__init__(**kwargs)
+        self.refuse, self.joins = refuse, []
+
+    def start(self):
+        if self.refuse:
+            raise RuntimeError("no thread")
+        super().start()
+
+    def join(self, timeout=None):
+        self.joins.append(timeout)
+        super().join(timeout)
+
+
+def joined_within_bounds(handle):
+    return bool(handle.joins) and all(t is not None and 0 <= t <= JOIN_S for t in handle.joins)
+
+
+class CountedArrival:
+    def __init__(self):
+        self.closes = 0
+
+    def close(self):
+        self.closes += 1
+
+
+@contextlib.contextmanager
+def counted_endpoints():
+    """Counts the closes that reach the fixture's listener and its accepted
+    sockets, raw or after they moved to TLS. Yields the counts and the TLS class
+    a started fixture's context must use."""
+    module, closes = sys.modules[Fixture.__module__], collections.Counter()
+
+    class Accepted(socket.socket):
+        def close(self):
+            closes["accepted"] += 1
+            super().close()
+
+    class Secured(ssl.SSLSocket):
+        def close(self):
+            closes["accepted"] += 1
+            super().close()
+
+    class Listener(socket.socket):
+        def close(self):
+            closes["listener"] += 1
+            super().close()
+
+        def accept(self):
+            raw, peer = super().accept()
+            return Accepted(raw.family, raw.type, raw.proto, fileno=raw.detach()), peer
+
+    real = module.socket
+    module.socket = types.SimpleNamespace(**{**vars(real), "socket": Listener})
+    try:
+        yield closes, Secured
+    finally:
+        module.socket = real
+
+
+def no_evidence(fx, wanted):
+    try:
+        fx.observations()
+    except ObservationError as exc:
+        check(wanted in str(exc), "the refusal was not recorded")
+    else:
+        raise Fail("evidence readable after a refused start")
+
+
+def case_refused_acceptor(c):
+    handles = []
+
+    def refused(**kwargs):
+        handles.append(CountedThread(True, **kwargs))
+        return handles[-1]
+
+    with counted_endpoints() as (closes, _):
+        fx = Fixture(c.pki, "ok_stream", thread=refused)
+        try:
+            fx.start()
+        except RuntimeError:
+            pass
+        else:
+            raise Fail("a refused acceptor was not raised")
+        check(closes["listener"] == 1 and fx._listener is None, "the listener was not closed once")
+        check(fx._acceptor is None and not fx._threads, "an unstarted thread was published")
+        fx.stop()  # joining an unstarted thread would raise
+        check(closes["listener"] == 1, "the listener was closed again")
+    check(len(handles) == 1 and handles[0].joins == [], "the refused handle was joined")
+    no_evidence(fx, "acceptor_not_started")
+
+
+def case_refused_worker(c):
+    refusing, handles = threading.Event(), []
+
+    def thread(**kwargs):
+        handles.append(CountedThread(refusing.is_set(), **kwargs))
+        return handles[-1]
+
+    with counted_endpoints() as (closes, secured):
+        fx = Fixture(c.pki, "ok_stream", expect=Expect.for_body(BODY), thread=thread)
+        fx.start()
+        arrival = CountedArrival()
+        try:
+            fx._ctx.sslsocket_class = secured
+            tls = connect(fx)
+            send_request(tls, fx)
+            read_head(tls, timeout=WAIT_S)
+            tls.close()
+            check(fx.wait_connection(1, WAIT_S), "the earlier connection is served")
+            refusing.set()
+            fx._on_accept(arrival, (LOOPBACK, 40000))
+            check(arrival.closes == 1, "the refused connection was not closed once")
+            check(fx.wait_connection(2, 0), "the refused connection is not finished")
+            check(len(fx._threads) == 1 and len(fx._conns) == 1, "an unstarted worker was published")
+        finally:
+            fx.stop()
+        check(arrival.closes == 1, "stop closed the refused connection again")
+        check((closes["listener"], closes["accepted"]) == (1, 1), "an owned endpoint was not closed once")
+    acceptor, served, rejected = handles
+    check(rejected.joins == [], "the refused handle was joined")
+    check(joined_within_bounds(acceptor) and joined_within_bounds(served), "a started thread was not joined")
+    check(not any(t.is_alive() for t in handles), "a thread survived")
+    no_evidence(fx, "conn2:thread_not_started")
+
+
 CASES = (
     case_ok_stream,
     case_sni_detector,
@@ -808,6 +940,8 @@ CASES = (
     case_timing_units,
     case_safe_diagnostic,
     case_cancellation_mark_order,
+    case_refused_acceptor,
+    case_refused_worker,
 )
 
 

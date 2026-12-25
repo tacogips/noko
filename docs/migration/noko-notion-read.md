@@ -196,7 +196,7 @@ plan_open  :: proc(p: ^Plan, op: Operation, input: string, allocator := context.
 plan_close :: proc(p: ^Plan) // safe twice
 
 // client.odin
-run_operation :: proc(env: ^Env, account: string, p: ^Plan, out: ^Sink) -> Fault // appends the value only
+run_operation :: proc(env: ^Env, account: string, p: ^Plan, out: ^Sink) -> Fault // appends the value only, tokens replaced; nothing on failure
 
 // resolve.odin
 trusted_file_url :: proc(url: string) -> bool
@@ -303,7 +303,7 @@ credential {API_HOST, "Authorization", "Bearer ", lease.access}
 | `Invalid_Request` | `Invalid_Argument` with no name (an address that does not fit) |
 | all others | `Network` |
 
-For an ordinary 429 or 503 response, `retry_after` comes from `transport.header(&resp, "Retry-After")` and `transport.parse_retry_after(value, now)`. Values above 86,400 count as absent, as in Rust. From an error body take `code` (at most 64 bytes of `[a-z0-9_]`, else nothing) and `message` (cut to 512 bytes).
+For an ordinary 429 or 503 response, `retry_after` comes from `transport.header(&resp, "Retry-After")` and `transport.parse_retry_after(value, now)`. Values above 86,400 count as absent, as in Rust. From an error body take `code` (at most 64 bytes of `[a-z0-9_]` that contain no sent token, else nothing) and `message` (cut to 512 bytes).
 
 ### Lease and 401, `call`
 

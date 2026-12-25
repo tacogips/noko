@@ -249,6 +249,10 @@ provider_error :: proc(f: ^Fault, body: []u8, tokens: []string) {
 			c := code[i]
 			if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') {plain = false}
 		}
+		// A provider may put a sent token where a code belongs: then there is no code.
+		for token in tokens {
+			if token != "" && strings.contains(code, token) {plain = false}
+		}
 		if plain {f.code_n = copy(f.code[:], code)}
 	}
 	message_text, ok := object["message"].(json.String)
@@ -445,7 +449,11 @@ append_answer :: proc(out: ^Sink, body: []u8) -> Fault {
 	text := string(body)
 	// An object starts with a brace, after white space only.
 	if !strings.has_prefix(strings.trim_left(text, " \t\r\n"), "{") {return fault_of(.Bad_Response)}
-	if err := reserve(&out.b.buf, len(out.b.buf) + len(body) + len(body) / 8 + 1024); err != nil {return fault_of(.Memory)}
+	// The text may hold a token: all of it is reserved before the first byte, so
+	// that growth leaves no copy behind.
+	need, fits := compact_capacity(len(out.b.buf), body)
+	if !fits {return fault_of(.Memory)}
+	if err := reserve(&out.b.buf, need); err != nil {return fault_of(.Memory)}
 	if !compact(out, text) {return fault_of(.Bad_Response)}
 	return fault_of(out.failed ? .Memory : .Ok)
 }
@@ -464,4 +472,34 @@ run_with :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
 		return download_block(s, p, out)
 	}
 	return fault_of(.Usage)
+}
+
+// Writes one value and appends it to out with every held token replaced. out is
+// left as it was unless the result is Ok. The unredacted value is private to
+// this call and wiped.
+@(private)
+publish :: proc(s: ^Session, p: ^Plan, out: ^Sink, produce: proc(s: ^Session, p: ^Plan, value: ^Sink) -> Fault) -> Fault {
+	if out.failed {return fault_of(.Memory)}
+	value: Sink
+	defer sink_wipe(&value)
+	f := produce(s, p, &value)
+	if f.status != .Ok {return f}
+	if value.failed {return fault_of(.Memory)}
+	list: [MAX_TOKENS]string
+	before := len(out.b.buf)
+	if !redacted(out, sink_text(&value), held_tokens(s, &list)) {
+		// A refused growth keeps what fitted.
+		resize(&out.b.buf, before)
+		out.failed = false
+		return fault_of(.Memory)
+	}
+	return f
+}
+
+// Runs one planned read and appends its value only: no envelope, and every token
+// that was sent is replaced. p is borrowed.
+run_operation :: proc(env: ^Env, account: string, p: ^Plan, out: ^Sink) -> Fault {
+	session := Session{env = env, account = account}
+	defer session_destroy(&session)
+	return publish(&session, p, out, run_with)
 }

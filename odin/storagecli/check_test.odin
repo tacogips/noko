@@ -121,6 +121,8 @@ check_list_pages_follow_cursor_prefix_order_and_final_marker :: proc(t: ^testing
 
 @(test)
 check_replies_must_agree_with_the_request :: proc(t: ^testing.T) {
+	check_success_needs_the_whole_start(t)
+
 	gf := ct_grant()
 	body := [?]u8{1, 2, 3}
 	put := storage.Request_Frame {
@@ -174,6 +176,18 @@ check_replies_must_agree_with_the_request :: proc(t: ^testing.T) {
 	testing.expect(t, !reply_ok(gf, lreq, storage.Reply{entries = bad[:]}))
 	lreq.cursor = "garbage"
 	testing.expect(t, !reply_ok(gf, lreq, storage.Reply{entries = rows[:]}))
+}
+
+@(private = "file")
+check_success_needs_the_whole_start :: proc(t: ^testing.T) {
+	testing.expect(t, success_ok(9, 9, true, true, true))
+	for written in ([?]int{0, 1, 8}) {
+		testing.expectf(t, !success_ok(written, 9, true, true, true), "%d of 9 bytes", written)
+	}
+	testing.expect(t, !success_ok(0, 0, true, true, true), "no start frame")
+	testing.expect(t, !success_ok(9, 9, false, true, true), "exit")
+	testing.expect(t, !success_ok(9, 9, true, false, true), "stderr")
+	testing.expect(t, !success_ok(9, 9, true, true, false), "reply")
 }
 
 @(test)

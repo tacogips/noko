@@ -65,7 +65,10 @@ class Gate:
                 timed_out, errors = self.wait(proc)
         except OSError as exc:
             if proc is None:
-                log.write_text(f"could not run: {type(exc).__name__}\n")
+                try:
+                    log.write_text(f"could not run: {type(exc).__name__}\n")
+                except OSError as refused:
+                    self.lost(name, "written", refused)
                 return self.record(name, False, "unstarted", log), ""
             interrupt = exc.__context__
             if interrupt is not None and not isinstance(interrupt, Exception):
@@ -79,18 +82,19 @@ class Gate:
             what = f"timed out after {STEP_TIMEOUT} s" if timed_out else "failed after its start"
             seen = f", errors: {', '.join(errors)}" if errors else ""
             text = ""
-            try:
-                with open(log, "a") as out:
-                    out.write(f"\ngate: {what}{seen}, final status {final}\n")
-            except OSError as exc:
-                print(f"FAIL {name}: evidence not appended: {type(exc).__name__}", flush=True)
+            self.append(name, log, f"\ngate: {what}{seen}, final status {final}\n")
             try:
                 text = log.read_text(errors="replace")
             except OSError as exc:
-                print(f"FAIL {name}: evidence not read: {type(exc).__name__}", flush=True)
+                self.lost(name, "read", exc)
             kind = "timeout" if timed_out else "error"
             return self.record(name, False, f"{kind}({final})", log), text
-        text = log.read_text(errors="replace")
+        try:
+            text = log.read_text(errors="replace")
+        except OSError as exc:
+            # Missing evidence is not judged: the status stands and the step fails.
+            self.lost(name, "read", exc)
+            return self.record(name, False, status, log), ""
         problem = ""
         if expect_fail is not None:
             if status == 0:
@@ -102,9 +106,19 @@ class Gate:
         if not problem and check is not None:
             problem = check(text)
         if problem:
-            with open(log, "a") as out:
-                out.write(f"\ngate: {problem}\n")
+            self.append(name, log, f"\ngate: {problem}\n")
         return self.record(name, not problem, status, log), text
+
+    def lost(self, name, what, exc):
+        """Only the operation and the exception type: no path content or detail."""
+        print(f"FAIL {name}: evidence not {what}: {type(exc).__name__}", flush=True)
+
+    def append(self, name, log, text):
+        try:
+            with open(log, "a") as out:
+                out.write(text)
+        except OSError as exc:
+            self.lost(name, "appended", exc)
 
     def wait(self, proc):
         """(timed out, types of the errors met). proc.returncode is the only
@@ -141,12 +155,20 @@ class Gate:
 
     def fail(self, name, why):
         log = self.logs / (name.replace("/", "_") + ".log")
-        log.write_text(why + "\n")
+        try:
+            log.write_text(why + "\n")
+        except OSError as exc:
+            self.lost(name, "written", exc)
         return self.record(name, False, "check", log)
 
     def ok(self, name, note):
         log = self.logs / (name.replace("/", "_") + ".log")
-        log.write_text(note + "\n")
+        try:
+            log.write_text(note + "\n")
+        except OSError as exc:
+            # A pass without its evidence is no pass.
+            self.lost(name, "written", exc)
+            return self.record(name, False, "check", log)
         return self.record(name, True, 0, log)
 
     def finish(self):

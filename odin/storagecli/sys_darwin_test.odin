@@ -78,9 +78,214 @@ unconfirmed_silence_closes_authority :: proc(t: ^testing.T) {
 	spent := Channel{poll = script_poll, read = script_read, ctx = &script}
 	testing.expect(t, !channel_quiet(spent, deadline_after(0)), "no time left")
 
+	the_one_argument_probe_is_the_checked_one(t)
+	delivery_is_bounded_and_restores_flags(t)
 	refused_setup_leaks_nothing(t)
 	no_start_without_confirmed_silence(t)
 	no_result_without_confirmed_silence(t)
+}
+
+// The call without a deadline, on real descriptors.
+@(private = "file")
+the_one_argument_probe_is_the_checked_one :: proc(t: ^testing.T) {
+	ends: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&ends) == .OK, "pipe") {
+		return
+	}
+	defer posix.close(ends[0])
+	testing.expect(t, channel_quiet(ends[0]), "a silent open channel")
+	byte := [1]u8{'x'}
+	testing.expect(t, posix.write(ends[1], &byte[0], 1) == 1, "write")
+	testing.expect(t, !channel_quiet(ends[0]), "a control byte")
+	// The byte was consumed by the probe; only the end of the stream is left.
+	posix.close(ends[1])
+	testing.expect(t, !channel_quiet(ends[0]), "end of stream")
+	testing.expect(t, !channel_quiet(posix.FD(-1)), "no descriptor")
+}
+
+// The scripted calls of one delivery. A positive step accepts that many bytes, zero
+// and negative ones are the answer of write; the last step repeats.
+@(private = "file")
+Delivering :: struct {
+	steps:        []Answer,
+	at, waits, n: int,
+	stopped_from: int, // the number of writes after which a stop is seen, -1 never
+	got:          [64]u8,
+	// The answers of the flag restoration in order, then .NONE, which really
+	// restores; restores counts the calls.
+	restore_errs:        []posix.Errno,
+	restores:            int,
+	// The disposition calls, 1 based; the refused one fails without effect.
+	sig_calls, sig_refused: int,
+	sig_log:             [8]c.int,
+}
+
+@(private = "file")
+delivering_ops :: proc(d: ^Delivering) -> Delivery_Ops {
+	// lifetime: d is the caller's and outlives the call that takes these.
+	return {
+		ctx = d,
+		write = proc(ctx: rawptr, _: posix.FD, data: []u8) -> (int, posix.Errno) {
+			d := (^Delivering)(ctx)
+			step := d.steps[min(d.at, len(d.steps) - 1)]
+			d.at += 1
+			if step.n <= 0 {
+				return step.n, step.err
+			}
+			k := copy(d.got[d.n:], data[:min(step.n, len(data))])
+			d.n += k
+			return k, .NONE
+		},
+		wait = proc(ctx: rawptr, _: posix.FD, _: int) {
+			(^Delivering)(ctx).waits += 1
+			time.sleep(time.Millisecond)
+		},
+		stopped = proc(ctx: rawptr) -> bool {
+			d := (^Delivering)(ctx)
+			return d.stopped_from >= 0 && d.at >= d.stopped_from
+		},
+		restore = proc(ctx: rawptr, fd: posix.FD, flags: c.int) -> posix.Errno {
+			d := (^Delivering)(ctx)
+			d.restores += 1
+			if d.restores <= len(d.restore_errs) && d.restore_errs[d.restores - 1] != .NONE {
+				return d.restore_errs[d.restores - 1]
+			}
+			return posix.fcntl(fd, .SETFL, flags) < 0 ? posix.errno() : .NONE
+		},
+		sigaction = proc(ctx: rawptr, sig: c.int, act, old: ^Sigaction) -> c.int {
+			d := (^Delivering)(ctx)
+			if d.sig_calls < len(d.sig_log) {
+				d.sig_log[d.sig_calls] = sig
+			}
+			d.sig_calls += 1
+			if d.sig_calls == d.sig_refused {
+				return -1
+			}
+			return c_sigaction(sig, act, old)
+		},
+	}
+}
+
+// The disposition of one signal, read without changing it.
+@(private = "file")
+disposition :: proc(sig: posix.Signal) -> uintptr {
+	old: Sigaction
+	_ = c_sigaction(c.int(sig), nil, &old)
+	return old.handler
+}
+
+@(private = "file")
+delivery_is_bounded_and_restores_flags :: proc(t: ^testing.T) {
+	ends: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&ends) == .OK, "pipe") {
+		return
+	}
+	defer posix.close(ends[0])
+	defer posix.close(ends[1])
+	flags := posix.fcntl(ends[1], .GETFL)
+	text := "hello, world"
+	data := transmute([]u8)text
+
+	Row :: struct {
+		name:         string,
+		steps:        []Answer,
+		cancellable:  bool,
+		stopped_from: int,
+		budget:       time.Duration,
+		want:         Io,
+		got:          string,
+		waits:        int, // -1 for any positive number
+	}
+	for row in ([]Row {
+		{"short, interrupted and full", {{2, .NONE}, {-1, .EINTR}, {-1, .EAGAIN}, {3, .NONE}, {100, .NONE}}, true, -1, time.Minute, .Ok, text, 1},
+		{"broken after a part", {{2, .NONE}, {-1, .EPIPE}}, true, -1, time.Minute, .Failed, "he", 0},
+		{"nothing accepted", {{0, .NONE}}, true, -1, time.Minute, .Failed, "", 0},
+		{"no progress", {{-1, .EAGAIN}}, false, -1, 20 * time.Millisecond, .Timeout, "", -1},
+		{"stopped result", {{2, .NONE}}, true, 1, time.Minute, .Cancelled, "he", 0},
+		{"diagnostic after a stop", {{5, .NONE}, {100, .NONE}}, false, 0, time.Minute, .Ok, text, 0},
+		{"blocked diagnostic after a stop", {{-1, .EAGAIN}}, false, 0, time.Minute, .Cancelled, "", 0},
+	}) {
+		d := Delivering{steps = row.steps, stopped_from = row.stopped_from}
+		got := deliver(ends[1], data, deadline_after(row.budget), row.cancellable, delivering_ops(&d))
+		testing.expectf(t, got == row.want, "%s: %v", row.name, got)
+		testing.expectf(t, string(d.got[:d.n]) == row.got, "%s: wrote %q", row.name, string(d.got[:d.n]))
+		testing.expectf(t, row.waits < 0 ? d.waits > 0 : d.waits == row.waits, "%s: %d waits", row.name, d.waits)
+		testing.expectf(t, posix.fcntl(ends[1], .GETFL) == flags, "%s: flags changed", row.name)
+	}
+
+	restoration_and_protection_are_checked(t, ends[1], data)
+
+	// A real pipe that is full and never read.
+	if !testing.expect(t, set_nonblock(ends[1]), "nonblock") {
+		return
+	}
+	filler: [4096]u8
+	for posix.write(ends[1], &filler[0], len(filler)) > 0 {}
+	for posix.write(ends[1], &filler[0], 1) > 0 {}
+	testing.expect(t, posix.fcntl(ends[1], .SETFL, flags) >= 0, "blocking again")
+	testing.expect_value(t, deliver(ends[1], data, deadline_after(50 * time.Millisecond), false), Io.Timeout)
+	testing.expect(t, posix.fcntl(ends[1], .GETFL) == flags, "flags after a timeout")
+}
+
+// An interrupted restoration is repeated a bounded number of times, a failed one
+// is never a success, and without signal protection nothing changes.
+@(private = "file")
+restoration_and_protection_are_checked :: proc(t: ^testing.T, fd: posix.FD, data: []u8) {
+	before := posix.fcntl(fd, .GETFL)
+	handlers := [3]uintptr{disposition(.SIGPIPE), disposition(.SIGINT), disposition(.SIGTERM)}
+	interrupted := [RESTORE_TRIES]posix.Errno{}
+	for &e in interrupted {
+		e = .EINTR
+	}
+
+	Row :: struct {
+		name:     string,
+		steps:    []Answer,
+		errs:     []posix.Errno,
+		stopped:  int,
+		want:     Io,
+		restores: int,
+		restored: bool,
+	}
+	all := []Answer{{100, .NONE}}
+	for nonblocking in ([]bool{false, true}) {
+		flags := nonblocking ? before | O_NONBLOCK : before
+		for row in ([]Row {
+			{"clean", all, nil, -1, .Ok, 1, true},
+			{"interrupted twice", all, {.EINTR, .EINTR}, -1, .Ok, 3, true},
+			{"always interrupted", all, interrupted[:], -1, .Failed, RESTORE_TRIES, false},
+			{"failed after a whole write", all, {.EBADF}, -1, .Failed, 1, false},
+			{"failed after a broken write", {{-1, .EPIPE}}, {.EBADF}, -1, .Failed, 1, false},
+			{"failed after a stop", {{2, .NONE}}, {.EBADF}, 1, .Cancelled, 1, false},
+			{"restored after an error", {{-1, .EPIPE}}, nil, -1, .Failed, 1, true},
+			{"restored after a stop", {{2, .NONE}}, nil, 1, .Cancelled, 1, true},
+		}) {
+			if !testing.expect(t, posix.fcntl(fd, .SETFL, flags) >= 0, "row setup") {
+				return
+			}
+			d := Delivering{steps = row.steps, stopped_from = row.stopped, restore_errs = row.errs}
+			got := deliver(fd, data, deadline_after(time.Minute), true, delivering_ops(&d))
+			testing.expectf(t, got == row.want, "%s: %v", row.name, got)
+			testing.expectf(t, d.restores == row.restores, "%s: %d restores", row.name, d.restores)
+			testing.expectf(t, (posix.fcntl(fd, .GETFL) == (row.restored ? flags : flags | O_NONBLOCK)), "%s: flags", row.name)
+			testing.expectf(t, d.sig_calls == 6, "%s: %d disposition calls", row.name, d.sig_calls)
+		}
+	}
+	testing.expect(t, posix.fcntl(fd, .SETFL, before) >= 0, "flags of the fixture")
+
+	// The nth protection is refused: what was replaced is put back and nothing else happens.
+	for refused in 1 ..= 3 {
+		d := Delivering{steps = {{100, .NONE}}, stopped_from = -1, sig_refused = refused}
+		testing.expect_value(t, deliver(fd, data, deadline_after(time.Minute), true, delivering_ops(&d)), Io.Failed)
+		testing.expectf(t, d.at == 0 && d.restores == 0, "refusal %d: wrote or changed flags", refused)
+		testing.expectf(t, d.sig_calls == refused + (refused - 1), "refusal %d: %d calls", refused, d.sig_calls)
+		for i in 0 ..< refused - 1 {
+			testing.expect_value(t, d.sig_log[refused + i], d.sig_log[refused - 2 - i])
+		}
+	}
+	testing.expect(t, posix.fcntl(fd, .GETFL) == before, "flags after refusals")
+	after := [3]uintptr{disposition(.SIGPIPE), disposition(.SIGINT), disposition(.SIGTERM)}
+	testing.expect_value(t, after, handlers)
 }
 
 // The system calls of a row's setup, so that each can be refused.

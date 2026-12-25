@@ -30,7 +30,6 @@ GRANT_LIFETIME_MAX :: 10 * time.Minute
 GRANT_FRAME_MAX :: 4096
 ERR_MAX :: 64
 CHUNK :: 16384
-POLL_STEP_MS :: 100
 
 S_IFMT :: u32(0o170000)
 S_IFIFO :: u32(0o010000)
@@ -315,6 +314,8 @@ exchange :: proc(
 	verb := rf.req.verb
 	// The start frame may reach a mutating worker from this flag on.
 	started := false
+	// Bytes of it that were accepted. Only the whole frame tells a worker to start.
+	start_written := 0
 	why := storage.Status.Ok
 	reply: [dynamic]u8
 	defer delete(reply)
@@ -350,7 +351,9 @@ exchange :: proc(
 			close_fd(&ch.in_fd)
 			in_open = false
 			started = true
-			if n, failed := write_some(ch.chan_fd, start); failed || n != len(start) {
+			n, failed := write_some(ch.chan_fd, start)
+			start_written = n
+			if failed || n != len(start) {
 				why = .Unavailable
 				break
 			}
@@ -474,11 +477,12 @@ exchange :: proc(
 		}
 		return Failure{rep.status, rep.cause}
 	}
-	// A success is a clean exit, a silent stderr and a reply that matches the request.
-	if !exited_with(wait_status, 0) || slug_n != 0 || !reply_ok(gf, rf, rep) {
+	// A success is a sent start, a clean exit, a silent stderr and a reply that matches
+	// the request.
+	if !success_ok(start_written, len(start), exited_with(wait_status, 0), slug_n == 0, reply_ok(gf, rf, rep)) {
 		return lost(verb, started, .Protocol)
 	}
-	return emit(s, verb, rep)
+	return emit(s, verb, rep, dl)
 }
 
 // Joins the child and wraps a failed join around the primary failure.
@@ -490,22 +494,26 @@ settle :: proc(ch: ^Child, f: Failure) -> Failure {
 	return Failure{.Cleanup_Failed, f.status}
 }
 
-// Writes the validated result. Get writes the exact bytes and nothing else.
+// Writes the validated result under what is left of the grant. Get writes the exact
+// bytes and nothing else.
 @(private)
-emit :: proc(s: Streams, verb: storage.Verb, rep: storage.Reply) -> Failure {
+emit :: proc(s: Streams, verb: storage.Verb, rep: storage.Reply, dl: Deadline) -> Failure {
 	// A finished mutation whose result cannot be written is reported as unknown so the
 	// caller reconciles by head or get.
 	if verb == .Get {
-		if !write_all(s.out_fd, rep.data) {
-			return lost(verb, true, .Unavailable)
+		if io := deliver(posix.FD(s.out_fd), rep.data, dl, true); io != .Ok {
+			return lost(verb, true, io_status(io))
 		}
 		return Failure{}
 	}
 	o: Out
 	defer out_destroy(&o)
 	render_reply(&o, verb, rep)
-	if o.bad || !write_all(s.out_fd, o.buf[:]) {
+	if o.bad {
 		return lost(verb, true, .Unavailable)
+	}
+	if io := deliver(posix.FD(s.out_fd), o.buf[:], dl, true); io != .Ok {
+		return lost(verb, true, io_status(io))
 	}
 	return Failure{}
 }

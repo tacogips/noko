@@ -54,6 +54,7 @@ BUILD_TIMEOUT = 3600
 STEP_TIMEOUT = 1800
 CASE_TIMEOUT = 1800
 CLOSE_SECONDS = 10  # every thread of one server, together
+REAP_SECONDS = 60  # a killed noko
 WITNESSES = ("both_run", "stop_wait_run", "stop_free_run", "dial_fail_run", "retained_run", "late_release_run",
              "unreserve_miss_run")
 DEFECTS = ("NO_GATE", "RELEASE_UNCHECKED", "KEEP_ON_LEAVE", "EARLY_LEAVE", "TRY_AFTER_STOP")
@@ -701,6 +702,136 @@ def wait_for_close(conn):
         pass
 
 
+class KeyShown(Exception):
+    pass
+
+
+def settle(proc, trouble, report):
+    """Kills a live child, waits for it within a bound and closes its streams.
+    Returns the confirmed exit status, None and a report without one."""
+    try:
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError as exc:
+                trouble.append(exc)
+            proc.wait(timeout=REAP_SECONDS)
+    except (subprocess.TimeoutExpired, OSError):
+        pass  # the missing status says so
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        try:
+            if stream is not None:
+                stream.close()
+        except BrokenPipeError:
+            pass
+        except OSError as exc:
+            trouble.append(exc)
+    if proc.returncode is None:
+        report("a noko process has no confirmed exit")
+    return proc.returncode
+
+
+class DoubleStream:
+    closed = 0
+
+    def close(self):
+        self.closed += 1
+
+
+class DoubleChild:
+    """A child that only records. `stalled` never ends, so every wait times out."""
+
+    def __init__(self, code=0, out=b"", err=b"", stalled=False):
+        self.code, self.out, self.err, self.stalled = code, out, err, stalled
+        self.returncode, self.calls = None, []
+        self.stdin, self.stdout, self.stderr = DoubleStream(), DoubleStream(), DoubleStream()
+
+    def communicate(self, stdin=None, timeout=None):
+        self.calls.append(("communicate", timeout))
+        if self.stalled:
+            raise subprocess.TimeoutExpired("noko", timeout)
+        self.returncode = self.code
+        return self.out, self.err
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.calls.append(("kill", None))
+
+    def wait(self, timeout=None):
+        self.calls.append(("wait", timeout))
+        raise subprocess.TimeoutExpired("noko", timeout)
+
+
+def process_controls(env):
+    """Env.process over doubles: what it owns is closed once on every path, its
+    waits are bounded and a key on a stream is refused without being shown."""
+    def drive(child, key=KEY, write=os.write, spawn=None, failing_close=False):
+        made, closed, reports = [], [], []
+
+        def pipe():
+            made.extend(os.pipe())
+            return made[-2], made[-1]
+
+        def close(fd):
+            closed.append(fd)
+            os.close(fd)
+            if failing_close and len(closed) == 1:
+                raise OSError("injected close")
+
+        raised = None
+        try:
+            env.process("/nonexistent/noko", ["ai", "run"], key=key, pipe=pipe, write=write, close=close,
+                        spawn=spawn or (lambda argv, **_: child), report=reports.append)
+        except (OSError, subprocess.TimeoutExpired, KeyShown) as exc:
+            raised = exc
+        expect(len(made) == 2 and sorted(closed) == sorted(made), f"process control: made {made}, closed {closed}")
+        if child is not None and child.calls:
+            expect(all(timeout is not None for what, timeout in child.calls if what != "kill"),
+                   f"process control: an unbounded wait {child.calls}")
+            expect(child.stdin.closed and child.stdout.closed and child.stderr.closed, "process control: an open stream")
+        return raised, reports
+
+    def refused(*_, **__):
+        raise FileNotFoundError("injected spawn")
+
+    def broken_write(*_):
+        raise OSError("injected write")
+
+    for name, kwargs, want in [("short write", dict(write=lambda fd, data: len(data) - 1), "whole"),
+                               ("failed write", dict(write=broken_write), "injected write"),
+                               ("refused spawn", dict(spawn=refused), "injected spawn"),
+                               ("failed close", dict(failing_close=True), "injected close")]:
+        raised, reports = drive(DoubleChild(), **kwargs)
+        expect(raised is not None and want in str(raised) and not reports, f"process control {name}: {raised!r} {reports}")
+    raised, reports = drive(DoubleChild(stalled=True))
+    expect(isinstance(raised, subprocess.TimeoutExpired) and len(reports) == 1,
+           f"process control stalled reap: {raised!r} {reports}")
+    raised, reports = drive(DoubleChild(), key="")
+    expect(raised is None and not reports, f"process control empty key: {raised!r}")
+    for supplied in (KEY, "sk-part"):
+        for secret in (KEY, supplied):
+            raw = secret.encode()
+            for form in (raw, base64.b64encode(raw), base64.b64encode(raw + b":")):
+                for streams in (dict(out=b"a " + form), dict(err=b"a " + form)):
+                    raised, _ = drive(DoubleChild(code=130, **streams), key=supplied)
+                    expect(isinstance(raised, KeyShown) and form.decode() not in str(raised),
+                           "process control: a key on a stream was not refused safely")
+                for cut in (1, len(form) // 2, len(form) - 1):
+                    raised, _ = drive(DoubleChild(code=130, out=b"a " + form[:cut], err=form[cut:] + b" z"),
+                                      key=supplied)
+                    expect(isinstance(raised, KeyShown) and form.decode() not in str(raised),
+                           f"process control: a key split at {cut} was not refused safely")
+    for code, left, passes in ((2, KEY.encode(), True), (0, KEY.encode(), False), (2, b"x" * len(KEY), False)):
+        done = subprocess.CompletedProcess([], code, b"", b"")
+        done.left, failures = left, []
+        expect_unread_key(done, "unread control", lambda ok, message: ok or failures.append(message))
+        expect(len(failures) == (0 if passes else 1)
+               and all(f"exit {code}, {len(left)} unread bytes" in m and KEY not in m for m in failures),
+               f"process control: the unread key report, exit {code}")
+
+
 class Env:
     """One private directory: HOME, TMPDIR, the case certificates and the anchor."""
 
@@ -732,48 +863,63 @@ class Env:
             env["NOKO_HM_PORT"] = str(port)
         return env
 
-    def process(self, binary, args, *, key=KEY, port=None, stdin=b"", revoke=None, on_start=None, hold_key=False, on_held=None):
+    def process(self, binary, args, *, key=KEY, port=None, stdin=b"", revoke=None, on_start=None, hold_key=False,
+                on_held=None, spawn=subprocess.Popen, pipe=os.pipe, write=os.write, close=os.close, report=fail):
         """Runs noko once. The key goes into a private pipe, `{fd}` and `{revoke}`
         in args name the descriptors. Returns a CompletedProcess with `.left`, the
         bytes nobody read from the key pipe. `hold_key` keeps the key writer open
-        until noko ended, and `on_held(proc, key_reader)` then acts on it."""
-        rd, wr = os.pipe()
-        os.write(wr, key.encode())
-        if not hold_key:
-            os.close(wr)
-            wr = -1
-        keep = [rd]
-        revoke_fds = revoke or ()
-        if revoke_fds:
-            keep.append(revoke_fds[0])
-        argv = [str(binary)] + [a.replace("{fd}", str(rd)).replace("{revoke}", str(revoke_fds[0]) if revoke_fds else "") for a in args]
+        until noko ended, and `on_held(proc, key_reader)` then acts on it. The
+        revoke descriptors stay the caller's. The last five arguments are replaced
+        by the controls."""
+        ends, trouble = [], []  # pipe ends still to close, failures of cleanup
+
+        def drop(fd):
+            ends.remove(fd)  # detached first: a failed close is not repeated
+            try:
+                close(fd)
+            except OSError as exc:
+                trouble.append(exc)
+
         proc = None
         try:
+            rd, wr = pipe()
+            ends += [rd, wr]
+            data = key.encode()
+            if write(wr, data) != len(data):
+                raise OSError("the key was not written whole")
+            if not hold_key:
+                drop(wr)
+            keep = [rd]
+            revoke_fds = revoke or ()
+            if revoke_fds:
+                keep.append(revoke_fds[0])
+            argv = [str(binary)] + [a.replace("{fd}", str(rd)).replace("{revoke}", str(revoke_fds[0]) if revoke_fds else "") for a in args]
             with RECORD.command(argv) as entry:
-                proc = subprocess.Popen(argv, cwd=self.root, env=self.environment(port), stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=keep)
-                if on_start:
-                    on_start(proc)
-                if on_held:
-                    on_held(proc, rd)
-                out, err = proc.communicate(stdin, timeout=CASE_TIMEOUT)
-                entry["exit"] = proc.returncode
+                try:
+                    proc = spawn(argv, cwd=self.root, env=self.environment(port), stdin=subprocess.PIPE,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=keep)
+                    if on_start:
+                        on_start(proc)
+                    if on_held:
+                        on_held(proc, rd)
+                    out, err = proc.communicate(stdin, timeout=CASE_TIMEOUT)
+                finally:
+                    if proc is not None:
+                        entry["exit"] = settle(proc, trouble, report)
             os.set_blocking(rd, False)
             try:
-                left = os.read(rd, len(key) + 1) if key else b""
+                left = os.read(rd, len(data) + 1) if data else b""
             except BlockingIOError:  # a held writer and nothing unread
                 left = b""
         finally:
-            if proc is not None and proc.poll() is None:
-                proc.kill()
-                proc.wait()
-            os.close(rd)
-            if wr >= 0:
-                os.close(wr)
+            for fd in list(ends):
+                drop(fd)
+        if trouble:  # only reached when nothing else failed
+            raise trouble[0]
         done = subprocess.CompletedProcess(argv, proc.returncode, out, err)
         done.left = left
+        self.no_key(args, done, key)  # before anything may show a stream
         self.no_leftovers(binary)
-        self.no_key(args, done)
         return done
 
     @staticmethod
@@ -789,9 +935,20 @@ class Env:
         expect(not orphans, f"a child process was left behind: {orphans}")
 
     @staticmethod
-    def no_key(args, done):
-        for secret in (KEY, base64.b64encode(KEY.encode()).decode(), base64.b64encode((KEY + ":").encode()).decode()):
-            expect(secret.encode() not in done.stdout + done.stderr, f"the key appears in the output of {args[:6]}")
+    def no_key(args, done, supplied=""):
+        """Raises, so that no later diagnostic shows a stream that holds a key."""
+        patterns = set()
+        for key in (KEY, supplied):
+            if key:
+                raw = key.encode()
+                patterns |= {raw, base64.b64encode(raw), base64.b64encode(raw + b":")}
+        # Each stream alone, and the bytes around the end of stdout and the start
+        # of stderr, long enough for a key split between the two.
+        overlap = max(map(len, patterns), default=0) - 1
+        seam = done.stdout[-overlap:] + done.stderr[:overlap] if overlap > 0 else b""
+        for stream in (done.stdout, done.stderr, seam):
+            if any(pattern in stream for pattern in patterns):
+                raise KeyShown(f"the key appears in the output of {args[:6]}")
 
     def ai_args(self, provider, extra=()):
         base = f"https://{PROVIDERS[provider][0]}{PROVIDERS[provider][1]}"
@@ -1008,6 +1165,13 @@ def check_key_revoke(binary, env, by_eof):
     expect(took < 120, f"{name}: {took:.1f} s")
 
 
+def expect_unread_key(done, what, report=expect):
+    """Refused before the key was read: exit 2, no output and the whole key still
+    in its pipe. The report holds no byte of it."""
+    report(done.returncode == 2 and done.stdout == b"" and done.left == KEY.encode(),
+           f"{what}: exit {done.returncode}, {len(done.left)} unread bytes")
+
+
 def check_ordinary(binary, env):
     """Commands that end before a dial, on the binary without any replacement."""
     base = "https://api.openai.com/v1"
@@ -1016,7 +1180,7 @@ def check_ordinary(binary, env):
     wrong = list(args)
     wrong[wrong.index("--grant-model") + 1] = "other"
     done = env.process(binary, wrong, stdin=b"x")
-    expect(done.returncode == 2 and done.stdout == b"" and done.left == KEY.encode(), f"ordinary grant: exit {done.returncode} left {done.left!r}")
+    expect_unread_key(done, "ordinary grant")
 
     unknown = args[:-1] + ["--nope", "--prompt-stdin"]
     done = env.process(binary, unknown, stdin=b"x")
@@ -1049,6 +1213,8 @@ def e2e(work):
     binary = staged_noko(work)
     with RECORD.job("server-controls"):
         server_controls(Env(work / "server-controls"))
+    with RECORD.job("process-controls"):
+        process_controls(Env(work / "process-controls"))
 
     cases = []
     for provider in PROVIDERS:

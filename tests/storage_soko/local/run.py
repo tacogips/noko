@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import shlex
 import shutil
 import signal
@@ -181,16 +182,18 @@ def write_all(fd, data, write=os.write):
 
 
 def reap(proc, wait_s=10):
-    """Ends a live child, waits for it within a bound and closes its three streams."""
+    """Ends a live child, waits for it within a bound and closes the streams still
+    open, so a second call releases nothing twice and signals no exited child."""
     try:
         if proc.poll() is None:
-            proc.kill()
+            with contextlib.suppress(OSError):  # the bounded wait still runs
+                proc.kill()
         proc.wait(timeout=wait_s)
     finally:
         failed = None
         for stream in (proc.stdin, proc.stdout, proc.stderr):
             try:
-                if stream is not None:
+                if stream is not None and not stream.closed:
                     stream.close()
             except BrokenPipeError:
                 pass
@@ -198,6 +201,74 @@ def reap(proc, wait_s=10):
                 failed = failed or error
         if failed is not None:
             raise failed
+
+
+DRAIN_S = 10  # what a killed child gets to close its streams and be reaped
+
+
+def also(failure, error):
+    """Records a later error of a cleanup on the failure that stays."""
+    failure.secondary = getattr(failure, "secondary", []) + [error]
+
+
+@contextlib.contextmanager
+def releasing(*steps):
+    """Runs the body, then every step, each even after an earlier one failed. The
+    first failure is raised; later ones are recorded on it."""
+    first = None
+    try:
+        yield
+    except BaseException as error:
+        first = error
+    for step in steps:
+        try:
+            step()
+        except Exception as error:
+            if first is None:
+                first = error
+            else:
+                also(first, error)
+    if first is not None:
+        raise first
+
+
+class HarnessTimeout(Exception):
+    """The harness's own limit passed, which fails the case whatever the child
+    said: no result of such a run is used. An application reply named timeout is
+    ordinary output and never raises this."""
+
+    def __init__(self, proc, secondary=()):
+        super().__init__("the harness timed out")
+        self.proc, self.secondary = proc, list(secondary)
+
+    @property
+    def code(self):
+        """The confirmed exit status, or None while the exit is unconfirmed."""
+        return self.proc.returncode
+
+    def __str__(self):
+        code = "unconfirmed" if self.code is None else str(self.code)
+        return "the harness timed out: exit %s, cleanup errors %r" % (code, self.secondary)
+
+
+def finish_host(proc, data, timeout):
+    """communicate under a limit. After a timeout a live child is killed and
+    drained within DRAIN_S, an exited one is not signalled, and HarnessTimeout is
+    raised. The final reap and the streams stay with the owner of the child."""
+    try:
+        return proc.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired as first:
+        secondary = []
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError as error:
+                secondary.append(error)
+        try:
+            proc.communicate(timeout=DRAIN_S)
+        except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+            secondary.append(error)
+        raise HarnessTimeout(proc, secondary) from first
 
 
 class DirectWorker:
@@ -221,7 +292,12 @@ def direct_worker(tree, argv, sys_=None):
     Leaving the block closes the writer and ends, reaps and drains the child."""
     sys_ = sys_ or Sys()
     owned, proc = Owned(sys_), None
-    try:
+
+    def end():
+        if proc is not None:
+            reap(proc)
+
+    with releasing(owned.close_all, end):
         reader, writer = owned.pipe()
         # Both ends leave the low numbers before either slot is mapped.
         reader, writer = owned.lift(reader), owned.lift(writer)
@@ -233,12 +309,6 @@ def direct_worker(tree, argv, sys_=None):
         for fd in (3, 4, reader, directory):
             owned.close(fd)
         yield DirectWorker(proc, owned, writer)
-    finally:
-        try:
-            owned.close_all()
-        finally:
-            if proc is not None:
-                reap(proc)
 
 
 class Recording(Sys):
@@ -317,8 +387,8 @@ def fl(slug, cause=None):
 
 
 class R:
-    def __init__(self, code, out, err, timed_out=False):
-        self.code, self.out, self.err, self.timed_out = code, out, err, timed_out
+    def __init__(self, code, out, err):
+        self.code, self.out, self.err = code, out, err
 
     def triple(self):
         return (self.code, self.out, self.err)
@@ -488,11 +558,11 @@ class Host:
     def __init__(self, tree, verb, g=None, *, noko=None, stdin=b"", key=None, prefix=None, limit=None,
                  cursor=None, owner=OWNER, gen=GEN, bucket=BUCKET, attempt=1, grant_bytes=None,
                  grant_tail=b"", close_grant=False, raw=None, env=None, grant_file=None, dirfd=None,
-                 launcher=None, sys_=None):
+                 launcher=None, sys_=None, stdout=None):
         g = g or G()
         self.sys = sys_ or Sys()
-        self.stdin, self.timed_out, self.w, self.proc = stdin, False, None, None
-        self.thread, self.res = None, None
+        self.stdin, self.w, self.proc = stdin, None, None
+        self.thread, self.res, self.failure = None, None, None
         gb = (g.frame(tree) if grant_bytes is None else grant_bytes) + grant_tail
         owned, writer = Owned(self.sys), None
         try:
@@ -522,7 +592,8 @@ class Host:
             # in front, which must end by exec of this command.
             if launcher is not None:
                 argv = launcher(dfd, gfd, argv, env)
-            self.proc = self.sys.popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            self.proc = self.sys.popen(argv, stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE if stdout is None else stdout,
                                        stderr=subprocess.PIPE, pass_fds=(dfd, gfd), env=env, close_fds=True)
             owned.close(gfd)
             if dirfd is None:
@@ -533,19 +604,14 @@ class Host:
                 if close_grant:
                     self.shut()
         except BaseException:
-            try:
-                owned.close_all()
-            finally:
-                if self.proc is not None:
-                    self.abort()
-            raise
+            steps = [owned.close_all] + ([self.abort] if self.proc is not None else [])
+            with releasing(*steps):
+                raise
 
     def abort(self):
         """Closes the grant writer and finishes the host, whatever state it is in."""
-        try:
+        with releasing(lambda: reap(self.proc)):
             self.shut()
-        finally:
-            reap(self.proc)
 
     def shut(self):
         if self.w is not None:
@@ -556,26 +622,40 @@ class Host:
         os.write(self.w, b"x")
 
     def run(self, timeout=60):
-        try:
-            out, err = self.proc.communicate(self.stdin, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            out, err = self.proc.communicate()
-            self.timed_out = True
-        finally:
-            self.shut()
-        return R(self.proc.returncode, out, err, self.timed_out)
+        """The result of a run that ended inside the limit; see HarnessTimeout.
+        The grant end is released and the host reaped on every path."""
+        with releasing(self.shut, lambda: reap(self.proc)):
+            out, err = finish_host(self.proc, self.stdin, timeout)
+        return R(self.proc.returncode, out, err)
 
-    def run_async(self):
-        self.thread = threading.Thread(target=lambda: setattr(self, "res", self.run()))
+    def run_async(self, timeout=60):
+        def work():
+            try:
+                self.res = self.run(timeout)
+            except BaseException as error:  # raised again by join
+                self.failure = error
+
+        self.thread = threading.Thread(target=work, daemon=True)
         self.thread.start()
 
     def join(self, timeout=20):
+        """The result of run_async, or its failure. Both waits are bounded."""
         self.thread.join(timeout)
         if self.thread.is_alive():
-            self.proc.kill()
-            self.thread.join()
-            self.res.timed_out = True
+            secondary = []
+            if self.proc.poll() is None:
+                try:
+                    self.proc.kill()
+                except OSError as error:
+                    secondary.append(error)
+            self.thread.join(DRAIN_S)
+            if self.thread.is_alive():
+                secondary.append(AssertionError("the runner thread did not end"))
+            if self.failure is not None:
+                secondary.append(self.failure)
+            raise HarnessTimeout(self.proc, secondary)
+        if self.failure is not None:
+            raise self.failure
         return self.res
 
 
@@ -598,18 +678,12 @@ def run_plain(args, noko=None, env=None, sys_=None):
 def run_worker(tree, grant_b, req_b, start_b=b"", *, close_chan=False, chan_tail=b"", argv=(),
                stdin_tail=b"", timeout=60, sys_=None):
     """Runs the real worker directly with the contract descriptors 0 to 4."""
-    timed = False
     with direct_worker(tree, [WORKER] + list(argv), sys_) as child:
         child.send(grant_b + start_b + chan_tail)
         if close_chan:
             child.shut()
-        try:
-            out, err = child.proc.communicate(req_b + stdin_tail, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            child.proc.kill()
-            out, err = child.proc.communicate()
-            timed = True
-    return R(child.proc.returncode, out, err, timed)
+        out, err = finish_host(child.proc, req_b + stdin_tail, timeout)
+    return R(child.proc.returncode, out, err)
 
 
 class Fixture:
@@ -672,39 +746,91 @@ def fixture_run(c, cfg, verb="get", g=None, body=None, **kw):
 # ------------------------------------------------------------------------------ cases
 
 class Stalled:
-    """A plain host whose communicate times out. It starts nothing and records the cleanup."""
+    """A child that starts nothing and records every call made to end it, in order.
+    `outcomes` answers communicate one call at a time, the last one repeating:
+    "timeout", or (out, err)."""
 
     class Stream:
-        closed = False
+        def __init__(self, name, calls):
+            self.name, self.calls, self.closes = name, calls, 0
+
+        @property
+        def closed(self):
+            return self.closes > 0
 
         def close(self):
-            self.closed = True
+            self.closes += 1
+            self.calls.append(("close", self.name))
 
-    def __init__(self, returncode):
-        self.returncode, self.calls = returncode, []
-        self.stdin, self.stdout, self.stderr = None, self.Stream(), self.Stream()
+    def __init__(self, returncode, kill_fails=False, outcomes=("timeout",), dies=True, gate=None):
+        self.returncode, self.calls, self.kill_fails = returncode, [], kill_fails
+        self.outcomes, self.dies, self.gate = list(outcomes), dies, gate
+        self.entered = threading.Event()
+        self.stdin = None
+        self.stdout, self.stderr = self.Stream("stdout", self.calls), self.Stream("stderr", self.calls)
 
-    def communicate(self, timeout=None):
+    def communicate(self, data=None, timeout=None):
+        if timeout is None:
+            raise AssertionError("an unbounded communicate")
         self.calls.append(("communicate", timeout))
-        raise subprocess.TimeoutExpired("noko", timeout)
+        self.entered.set()
+        if self.gate is not None and not self.gate.wait(DRAIN_S):
+            raise AssertionError("the blocked communicate was never released")
+        outcome = self.outcomes.pop(0) if len(self.outcomes) > 1 else self.outcomes[0]
+        if outcome == "timeout":
+            raise subprocess.TimeoutExpired("noko", timeout)
+        return outcome
 
     def poll(self):
         return self.returncode
 
     def kill(self):
         self.calls.append(("kill", None))
-        self.returncode = -signal.SIGKILL
+        if self.kill_fails:
+            raise PermissionError("injected kill")
+        if self.dies:
+            self.returncode = -signal.SIGKILL
+        if self.gate is not None:
+            self.gate.set()
 
     def wait(self, timeout=None):
+        if timeout is None:
+            raise AssertionError("an unbounded wait")
         self.calls.append(("wait", timeout))
+        if self.returncode is None:
+            raise subprocess.TimeoutExpired("noko", timeout)
         return self.returncode
+
+
+def stalled_host(proc, close_fails=False):
+    """A Host over a Stalled child whose grant end records its one release."""
+
+    class Grant(Sys):
+        def close(self, fd):
+            proc.calls.append(("grant", fd))
+            if close_fails:
+                raise OSError(errno.EIO, "injected grant close")
+
+    host = object.__new__(Host)
+    host.proc, host.stdin, host.w, host.sys = proc, b"", 99, Grant()
+    host.thread, host.res, host.failure = None, None, None
+    return host
+
+
+def outcome_of(action):
+    """(result, None) or (None, the exception raised)."""
+    try:
+        return action(), None
+    except Exception as error:  # noqa: BLE001
+        return None, error
 
 
 def plain_host_timeout_is_reaped(c):
     """A live host is killed, an exited one is not, and the timeout stays a failure."""
+    closes = [("close", "stdout"), ("close", "stderr")]
     for what, code, want in [
-        ("live", None, [("communicate", 60), ("kill", None), ("wait", 10)]),
-        ("exited", 2, [("communicate", 60), ("wait", 10)]),
+        ("live", None, [("communicate", 60), ("kill", None), ("wait", 10)] + closes),
+        ("exited", 2, [("communicate", 60), ("wait", 10)] + closes),
     ]:
         proc = Stalled(code)
 
@@ -720,6 +846,90 @@ def plain_host_timeout_is_reaped(c):
             c.ok(False, what + ": the timeout was not reported")
         c.eq(proc.calls, want, what + ": cleanup calls")
         c.ok(proc.stdout.closed and proc.stderr.closed, what + ": a stream stayed open")
+
+
+@case
+def host_and_worker_timeouts_are_bounded(c):
+    """Every harness timeout fails, even after a late drain and an exit 0: each wait
+    has a bound, each end is released once and the whole call sequence is fixed."""
+    said, drain, wait = ("communicate", 5), ("communicate", DRAIN_S), ("wait", 10)
+    kill, grant = ("kill", None), ("grant", 99)
+    out, err = ("close", "stdout"), ("close", "stderr")
+    late = ("timeout", (b"", b""))
+    TE, KE, OE = subprocess.TimeoutExpired, PermissionError, OSError
+    # name, child, grant close fails, confirmed status, events, secondary errors
+    rows = [
+        ("exit 0, two timeouts", dict(returncode=0), False, 0,
+         [said, drain, grant, wait, out, err], [TE]),
+        ("late drain", dict(returncode=None, outcomes=late), False, -signal.SIGKILL,
+         [said, kill, drain, grant, wait, out, err], []),
+        ("refused kill", dict(returncode=None, kill_fails=True), False, None,
+         [said, kill, drain, grant, kill, wait, out, err], [KE, TE, TE]),
+        ("missing exit", dict(returncode=None, dies=False), False, None,
+         [said, kill, drain, grant, kill, wait, out, err], [TE, TE]),
+        ("grant close fails", dict(returncode=2, outcomes=late), True, 2,
+         [said, drain, grant, wait, out, err], [OE]),
+    ]
+    for what, child, close_fails, code, events, secondary in rows:
+        proc = Stalled(**child)
+        host = stalled_host(proc, close_fails)
+        r, failure = outcome_of(lambda: host.run(timeout=5))
+        c.ok(r is None and isinstance(failure, HarnessTimeout), what + ": no harness failure")
+        if isinstance(failure, HarnessTimeout):
+            c.eq(failure.code, code, what + ": status")
+            c.eq([type(e) for e in failure.secondary], secondary, what + ": secondary errors")
+            c.ok(isinstance(failure.__cause__, TE), what + ": the first timeout was lost")
+        c.eq(proc.calls, events, what + ": host events")
+        if code is not None:
+            # A later abort signals nothing and releases nothing again.
+            host.abort()
+            c.eq(proc.calls, events + [wait], what + ": events after abort")
+
+        proc = Stalled(**child)
+
+        class Starts(Sys):
+            def popen(self, argv, **kw):
+                return proc
+
+            def write(self, fd, data):
+                return len(data)
+
+        tree = c.tree()
+        r, failure = outcome_of(lambda: run_worker(tree, b"g", b"r", timeout=5, sys_=Starts()))
+        c.ok(r is None and isinstance(failure, HarnessTimeout), what + ": no worker harness failure")
+        if isinstance(failure, HarnessTimeout):
+            c.eq(failure.code, code, what + ": worker status")
+        c.eq(proc.calls, [e for e in events if e != grant], what + ": worker events")
+        c.ok(not fd_open(3) and not fd_open(4), what + ": a slot stayed open")
+
+    # An empty success inside the limit is an ordinary result.
+    proc = Stalled(0, outcomes=[(b"", b"")])
+    r, failure = outcome_of(lambda: stalled_host(proc).run(timeout=5))
+    c.ok(failure is None and r is not None and r.triple() == (0, b"", b""), "clean run: %r" % (failure,))
+    c.eq(proc.calls, [said, grant, wait, out, err], "clean run events")
+
+    # Cancellation: an abort of a live host that never ran.
+    proc = Stalled(None)
+    stalled_host(proc).abort()
+    c.eq(proc.calls, [grant, kill, wait, out, err], "cancellation events")
+
+    # The thread's failure reaches join.
+    proc = Stalled(0)
+    host = stalled_host(proc)
+    host.run_async(timeout=5)
+    r, failure = outcome_of(lambda: host.join(DRAIN_S))
+    c.ok(r is None and isinstance(failure, HarnessTimeout) and failure.code == 0, "join: %r %r" % (r, failure))
+    c.eq(proc.calls, [said, drain, grant, wait, out, err], "join events")
+
+    # A runner still blocked at the join limit: killed, joined within a bound, failed.
+    proc = Stalled(None, outcomes=[(b"", b"")], gate=threading.Event())
+    host = stalled_host(proc)
+    host.run_async(timeout=5)
+    c.ok(proc.entered.wait(DRAIN_S), "late join: the runner never started")
+    r, failure = outcome_of(lambda: host.join(0.2))
+    c.ok(r is None and isinstance(failure, HarnessTimeout), "late join: %r %r" % (r, failure))
+    c.ok(not host.thread.is_alive(), "late join: the runner is still alive")
+    c.eq(proc.calls, [said, kill, grant, wait, out, err], "late join events")
 
 
 @case
@@ -1296,7 +1506,7 @@ def revoke_cancel_and_expiry_after_start(c):
             else:
                 h.proc.send_signal(signal.SIGTERM)
             r = h.join(20)
-            c.ok(not r.timed_out and time.monotonic() - t0 < 10, "%s %s: host did not stop" % (verb, how))
+            c.ok(time.monotonic() - t0 < 10, "%s %s: host did not stop" % (verb, how))
             c.eq(r.triple(), (1, b"", after_start_failure(verb, "cancelled")), "%s %s" % (verb, how))
             c.ok(fx.spawned() and pid_dead(fx.pid()), "%s %s: worker was not reaped" % (verb, how))
             c.eq(snapshot(t.path), {}, "%s %s: fixture touched the directory" % (verb, how))
@@ -1344,16 +1554,23 @@ def revocation_and_cancellation_before_start(c):
             pass
         fed.set()
 
-    threading.Thread(target=feed).start()
-    c.ok(fed.wait(20), "host never drained the body, so it never reached the read loop")
-    h.proc.send_signal(signal.SIGTERM)
-    try:
-        out, err = h.proc.communicate(timeout=20)
-    except subprocess.TimeoutExpired:
-        h.proc.kill()
-        out, err = h.proc.communicate()
-        c.ok(False, "host ignored the cancellation")
-    h.shut()
+    feeder = threading.Thread(target=feed, daemon=True)
+
+    def join_feeder():
+        if feeder.ident is not None:
+            feeder.join(DRAIN_S)
+            c.ok(not feeder.is_alive(), "the feeder is still writing")
+
+    with releasing(h.abort, join_feeder):
+        feeder.start()
+        drained = fed.wait(20)
+        c.ok(drained, "host never drained the body, so it never reached the read loop")
+        if drained:
+            h.proc.send_signal(signal.SIGTERM)
+        else:
+            h.proc.kill()  # releases the blocked writer
+        feeder.join(DRAIN_S)
+        out, err = finish_host(h.proc, None, 20)
     c.eq((h.proc.returncode, out, err), (1, b"", fl("cancelled")), "cancel during body read")
     c.ok(not fx.spawned(), "cancel during body read launched the worker")
     c.eq(snapshot(t.path), {}, "cancel during body read changed the tree")
@@ -1432,6 +1649,175 @@ def worker_replies_must_bind_and_match(c):
     # Oversized reply stream.
     fx, t, h = fixture_run(c, {"mode": "flood"}, "get")
     c.eq(h.run().triple(), (1, b"", fl("protocol")), "reply over the frame cap")
+
+
+@case
+def success_without_a_start_is_refused(c):
+    """A worker that stops reading the body was never told to start, whatever it answers."""
+    fx, t, h = fixture_run(c, {"mode": "early_success"}, "put", body=blob(1 << 19))
+    r = h.run()
+    c.eq(r.triple(), (1, b"", fl("protocol")), "a success before any start")
+    c.ok(not os.path.exists(fx.path("start_seen")), "a start was sent")
+    c.ok(fx.spawned() and pid_dead(fx.pid()), "worker not reaped")
+
+
+def full_pipe(owned):
+    """A pipe that takes nothing more; owned releases both ends."""
+    reader, writer = owned.pipe()
+    os.set_blocking(writer, False)
+    for chunk in (b"\0" * 4096, b"\0"):
+        try:
+            while True:
+                os.write(writer, chunk)
+        except BlockingIOError:
+            pass
+    os.set_blocking(writer, True)
+    return reader, writer
+
+
+def read_to_end(reader, limit, wait_s):
+    """(bytes, ended): at most `limit` bytes up to the end of the stream, within a
+    monotonic deadline."""
+    os.set_blocking(reader, False)
+    end, got = time.monotonic() + wait_s, b""
+    while len(got) < limit:
+        left = end - time.monotonic()
+        if left <= 0:
+            break
+        if not select.select([reader], [], [], left)[0]:
+            continue
+        try:
+            chunk = os.read(reader, limit - len(got))
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return got, True
+        got += chunk
+    return got, False
+
+
+def delivered(reader, want, wait_s):
+    """Exactly `want` and then the end of the stream."""
+    return read_to_end(reader, len(want) + 1, wait_s) == (want, True)
+
+
+def delivery_reader_controls(c):
+    """Only the exact bytes followed by end of stream pass."""
+    # name, first bytes, later bytes, a second writer stays open, passes
+    for what, first, later, held, passes in [
+        ("silent exit", b"", b"", False, False),
+        ("no end of stream", b"hi", b"", True, False),
+        ("short", b"h", b"", False, False),
+        ("extra", b"hi!", b"", False, False),
+        ("split", b"h", b"i", False, True),
+    ]:
+        owned = Owned(Sys())
+        try:
+            reader, writer = owned.pipe()
+            if held:
+                owned.dup_high(writer)
+            write_all(writer, first)
+
+            def finish():
+                if later:
+                    write_all(writer, later)
+                owned.close(writer)
+
+            timer = threading.Timer(0.1, finish)
+            timer.start()
+            try:
+                c.eq(delivered(reader, b"hi", 1.0), passes, "delivery reader: " + what)
+            finally:
+                timer.join(DRAIN_S)
+        finally:
+            owned.close_all()
+    for code in (0, 1):
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import sys; sys.exit(%d)" % code],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        with releasing(lambda: reap(child)):
+            c.ok(not delivered(child.stdout.fileno(), b"hi", 30), "silent exit %d passed" % code)
+            c.eq(child.wait(timeout=30), code, "silent exit status")
+
+
+def flag_seen(fd, flag, wait_s):
+    end = time.monotonic() + wait_s
+    while time.monotonic() < end:
+        if fcntl.fcntl(fd, fcntl.F_GETFL) & flag:
+            return True
+        time.sleep(0.002)
+    return False
+
+
+def interrupted_output(c, args, stream, sig, code, what):
+    """A signal while a help or usage text waits on a full caller stream: a bounded
+    failure that leaves the stream's flags as they were and no child."""
+    owned, proc = Owned(Sys()), None
+
+    def end():
+        if proc is not None:
+            reap(proc)
+
+    with releasing(end, owned.close_all):
+        _, writer = full_pipe(owned)
+        flags = fcntl.fcntl(writer, fcntl.F_GETFL)
+        streams = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE, stream: writer}
+        proc = subprocess.Popen([NOKO, "storage"] + args, stdin=subprocess.DEVNULL, env=host_env(),
+                                close_fds=True, **streams)
+        c.ok(flag_seen(writer, os.O_NONBLOCK, 8), what + ": never delivering")
+        proc.send_signal(sig)
+        # Well inside the delivery's own ten second bound, so the signal ended it.
+        finish_host(proc, None, 5)
+        c.eq(proc.returncode, code, what + ": status")
+        c.eq(fcntl.fcntl(writer, fcntl.F_GETFL), flags, what + ": flags not restored")
+
+
+@case
+def undeliverable_results_end_in_time(c):
+    """A caller that never reads costs at most the grant, or a signal."""
+    delivery_reader_controls(c)
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        name = signal.Signals(sig).name
+        interrupted_output(c, ["--help"], "stdout", sig, 1, "help, " + name)
+        interrupted_output(c, ["frobnicate"], "stderr", sig, 2, "usage, " + name)
+    for verb, how, want in [("get", "expiry", fl("timeout")),
+                            ("put", "signal", fl("unknown-mutation", "cancelled"))]:
+        owned, h = Owned(Sys()), None
+
+        def end():
+            if h is not None:
+                h.abort()
+
+        with releasing(end, owned.close_all):
+            _, writer = full_pipe(owned)
+            flags = fcntl.fcntl(writer, fcntl.F_GETFL)
+            cfg = {"mode": "reply", "size": "request", "data": "6869", "etag": "e1", "late": 0.0}
+            fx, t, h = fixture_run(c, cfg, verb, G(ttl=5.0 if how == "expiry" else 60.0), stdout=writer)
+            h.proc.stdin.write(h.stdin)
+            h.proc.stdin.close()
+            h.proc.stdin = None
+            c.ok(wait_marker(fx.path("replied")), "%s: no reply sent" % verb)
+            # Gone only once the host reaped it, so the host is delivering.
+            c.ok(pid_dead(fx.pid()), "%s: worker not reaped" % verb)
+            if how == "signal":
+                c.ok(flag_seen(writer, os.O_NONBLOCK, 8), verb + ": never delivering")
+                h.proc.send_signal(signal.SIGTERM)
+            _, err = finish_host(h.proc, None, 30)
+            c.eq((h.proc.returncode, err), (1, want), "%s stdout full, %s" % (verb, how))
+            c.eq(fcntl.fcntl(writer, fcntl.F_GETFL), flags, verb + ": flags not restored")
+    # The same result reaches a caller that does read: exactly, then end of stream.
+    owned, h = Owned(Sys()), None
+
+    def end():
+        if h is not None:
+            h.abort()
+
+    with releasing(end, owned.close_all):
+        reader, writer = owned.pipe()
+        fx, t, h = fixture_run(c, {"mode": "reply", "data": "6869"}, "get", stdout=writer)
+        owned.close(writer)
+        _, err = finish_host(h.proc, None, 30)
+        c.eq((h.proc.returncode, err), (0, b""), "clean delivery")
+        c.ok(delivered(reader, b"hi", DRAIN_S), "clean delivery bytes")
 
 
 @case
@@ -1558,7 +1944,7 @@ def worker_inherits_only_its_five_descriptors(c):
             c.ok(not os.path.exists(fx.path("timeout")), verb + ": the worker gave up waiting")
             c.ok(os.path.exists(fx.path("eof")), verb + ": the request never ended")
             c.ok(os.path.exists(fx.path("started")), verb + ": the start frame was not read")
-            c.eq((r.code, r.err, r.timed_out), (0, b"", False), verb + " with filled descriptors")
+            c.eq((r.code, r.err), (0, b""), verb + " with filled descriptors")
             found = None
             if os.path.exists(fx.path("fds")):
                 with open(fx.path("fds")) as f:
@@ -1796,7 +2182,6 @@ def real_worker_framing_start_and_authority_faults(c):
         before = snapshot(t.path)
         r = run_worker(t, gb, kw.get("req", req), kw.get("start", st), close_chan=kw.get("close_chan", False),
                        chan_tail=kw.get("chan_tail", b""), stdin_tail=kw.get("stdin_tail", b""))
-        c.ok(not r.timed_out, why + " hung")
         c.eq((r.code, r.err), (1, slug), why)
         if not has_reply:
             c.eq(r.out, b"", why + " wrote a reply")

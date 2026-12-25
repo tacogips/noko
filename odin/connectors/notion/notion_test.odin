@@ -254,6 +254,8 @@ faults :: proc(t: ^testing.T) {
 	testing.expect_value(t, classify(.Rate_Limited, 429, 86400, "", nil, nil, 0).retry_after, i64(86400))
 	testing.expect_value(t, classify(.Rate_Limited, 429, 86401, "", nil, nil, 0).retry_after, i64(-1))
 
+	a_code_that_holds_a_token_is_dropped(t)
+
 	f := answered(404, "", `{"object":"error","code":"object_not_found","message":"gone"}`)
 	testing.expect_value(t, string(f.code[:f.code_n]), "object_not_found")
 	testing.expect_value(t, string(f.message[:f.message_n]), "gone")
@@ -413,6 +415,9 @@ countdown_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: 
 
 @(test)
 memory_fails :: proc(t: ^testing.T) {
+	a_published_value_is_whole_and_clean_or_absent(t)
+	released_blocks_hold_no_token(t)
+
 	op, _ := operation_find("queryDataSource")
 	input := `{"id":"` + ID + `","filter":{"a":["b",{"c":"d\u0041"}]},"startCursor":"c","pageSize":3}`
 	finished := false
@@ -528,4 +533,156 @@ a_label_that_filters_to_nothing_takes_the_cleaned_id :: proc(t: ^testing.T) {
 		testing.expect(t, ok)
 		testing.expect_value(t, label, row.want)
 	}
+}
+
+// A read that sends a token and writes a value that echoes it in two parts.
+@(private = "file")
+echoing :: proc(s: ^Session, p: ^Plan, value: ^Sink) -> Fault {
+	if hold_token(s, "ntn_canary_publish_0123456789") != .Ok {return fault_of(.Memory)}
+	put(value, `{"a":"ntn_canary_publish_0123456789","b":"`, strings.repeat("x", 4096, context.temp_allocator), `"}`)
+	return fault_of(value.failed ? .Memory : .Ok)
+}
+
+// Every allocation of a published value is refused in turn: no part of it
+// reaches the caller's sink, and nothing leaks (the test runner tracks that).
+@(private = "file")
+a_published_value_is_whole_and_clean_or_absent :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	want := strings.concatenate({`kept:{"a":"[redacted]","b":"`, strings.repeat("x", 4096, context.temp_allocator), `"}`}, context.temp_allocator)
+	finished := false
+	for n in 0 ..< 64 {
+		countdown := Countdown{backing = context.allocator, remaining = 1_000}
+		// lifetime: countdown outlives the sink, the session and the value.
+		allocator := mem.Allocator{countdown_proc, &countdown}
+		out: Sink
+		out.b.buf.allocator = allocator
+		defer sink_destroy(&out)
+		put(&out, "kept:")
+		testing.expect(t, !out.failed)
+		f: Fault
+		{
+			context.allocator = allocator
+			countdown.remaining = n
+			s: Session
+			defer session_destroy(&s)
+			p: Plan
+			f = publish(&s, &p, &out, echoing)
+		}
+		testing.expect(t, !out.failed)
+		if f.status == .Ok {
+			testing.expect(t, sink_text(&out) == want, "the published value is wrong")
+			finished = true
+			break
+		}
+		testing.expect_value(t, f.status, Status.Memory)
+		testing.expect_value(t, sink_text(&out), "kept:")
+	}
+	testing.expect(t, finished, "no allocation budget was enough")
+}
+
+// The provider echoes a sent token, of this or an earlier generation, where its
+// error code belongs. No assertion here prints the code.
+@(private = "file")
+a_code_that_holds_a_token_is_dropped :: proc(t: ^testing.T) {
+	OLDER :: "ntn_canary_older_0123456789"
+	NEWER :: "ntn_canary_newer_0123456789"
+	for held in ([]string{OLDER, NEWER}) {
+		for code, i in ([]string {
+			held,
+			strings.concatenate({`\u006e`, held[1:]}, context.temp_allocator),
+			strings.concatenate({"x_", held, "_y"}, context.temp_allocator),
+		}) {
+			body := strings.concatenate({`{"code":"`, code, `","message":"m `, held, `"}`}, context.temp_allocator)
+			f := classify(.None, 400, -1, "", mem.byte_slice(raw_data(body), len(body)), {OLDER, NEWER}, 1000)
+			testing.expect_value(t, f.status, Status.Refused)
+			testing.expect_value(t, f.http_status, 400)
+			testing.expectf(t, f.code_n == 0 && f.code == [MAX_PROVIDER_CODE]u8{}, "row %d keeps a code", i)
+			testing.expectf(t, string(f.message[:f.message_n]) == "m " + REDACTED, "row %d: the message", i)
+		}
+	}
+	body := `{"code":"validation_error","message":"no"}`
+	f := classify(.None, 400, -1, "", mem.byte_slice(raw_data(body), len(body)), {OLDER, ""}, 1000)
+	testing.expect_value(t, string(f.code[:f.code_n]), "validation_error")
+}
+
+// An allocator that always moves a resized block and looks for the marker in
+// every block it releases. It refuses after `remaining` allocations.
+@(private = "file")
+Moving :: struct {
+	backing:   mem.Allocator,
+	marker:    string,
+	remaining: int,
+	seen:      bool,
+}
+
+@(private = "file")
+moving_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	m := (^Moving)(data) // lifetime: the Moving of the test, which outlives its blocks
+	#partial switch mode {
+	case .Free, .Resize, .Resize_Non_Zeroed:
+		if old_memory != nil && strings.contains(string(([^]u8)(old_memory)[:old_size]), m.marker) {m.seen = true}
+	}
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if m.remaining <= 0 {return nil, .Out_Of_Memory}
+		m.remaining -= 1
+	}
+	if mode != .Resize && mode != .Resize_Non_Zeroed {
+		return m.backing.procedure(m.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+	block, err := m.backing.procedure(m.backing.data, .Alloc, size, alignment, nil, 0, loc)
+	if err != nil {return nil, err}
+	if old_memory != nil {
+		mem.copy(raw_data(block), old_memory, min(old_size, size))
+		_, _ = m.backing.procedure(m.backing.data, .Free, 0, alignment, old_memory, old_size, loc)
+	}
+	return block, nil
+}
+
+@(private = "file")
+MOVED_TOKEN :: "ntn_canary_moving_0123456789"
+
+@(private = "file")
+answering :: proc(s: ^Session, p: ^Plan, value: ^Sink) -> Fault {
+	if hold_token(s, MOVED_TOKEN) != .Ok {return fault_of(.Memory)}
+	return append_answer(value, mem.byte_slice(raw_data(p.body), len(p.body)))
+}
+
+// A leading token followed by bytes that widen sixfold: no block released on
+// success, on a refused reservation or on a failed publication holds the token.
+@(private = "file")
+released_blocks_hold_no_token :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	DELS :: 4000
+	body := strings.concatenate({`{"a":"`, MOVED_TOKEN, `","b":"`, strings.repeat("\x7f", DELS, context.temp_allocator), `"}`}, context.temp_allocator)
+	want := strings.concatenate({`kept:{"a":"[redacted]","b":"`, strings.repeat(`\u007f`, DELS, context.temp_allocator), `"}`}, context.temp_allocator)
+	finished := false
+	for n in 0 ..< 64 {
+		moving := Moving{backing = context.allocator, marker = MOVED_TOKEN, remaining = 1_000}
+		// lifetime: moving outlives the sink, the session and the value.
+		allocator := mem.Allocator{moving_proc, &moving}
+		out: Sink
+		out.b.buf.allocator = allocator
+		defer sink_destroy(&out)
+		put(&out, "kept:")
+		testing.expect(t, !out.failed)
+		f: Fault
+		{
+			context.allocator = allocator
+			moving.remaining = n
+			s: Session
+			defer session_destroy(&s)
+			p := Plan{body = body}
+			f = publish(&s, &p, &out, answering)
+		}
+		testing.expectf(t, !moving.seen, "budget %d released a block with the token", n)
+		if f.status == .Ok {
+			testing.expect(t, sink_text(&out) == want, "the published value is wrong")
+			finished = true
+			break
+		}
+		testing.expect_value(t, f.status, Status.Memory)
+		testing.expect(t, sink_text(&out) == "kept:", "a partial value")
+	}
+	testing.expect(t, finished, "no allocation budget was enough")
 }

@@ -442,6 +442,57 @@ def redaction(c):
     require(NEWER.encode() not in r.out + r.err, "the new token is not printed")
 
 
+def operation_read(c):
+    """The exported read: the value only, after what the caller already held,
+    with the refused token and its replacement both replaced."""
+    c.put()
+    escaped = "".join("\\u%04x" % ord(ch) for ch in NEWER)
+    body = ('{"old":"a %s b","new":"%s","escaped":"%s"}' % (TOKEN, NEWER, escaped)).encode()
+    denied = answer({"object": "error", "code": "unauthorized", "message": "no"}, 401)
+
+    def renewed(request):
+        if len(server.requests) == 1:
+            c.put(token=NEWER)
+            return denied
+        return answer(body)
+
+    def operation(server):
+        return c.process([str(c.run.driver), str(c.config({API: server})), "operation", "default", "page",
+                          arguments(id=ID)])
+
+    with c.server() as server:
+        server.script = renewed
+        done = operation(server)
+        equal(server.header_values("authorization"), [[f"Bearer {TOKEN}"], [f"Bearer {NEWER}"]], "old, then new")
+    equal(done.returncode, 0, "exit")
+    equal(done.stdout, b'prefix:{"old":"a [redacted] b","new":"[redacted]","escaped":"[redacted]"}', "value only")
+    with c.server(script=[answer({"code": "validation_error", "message": "no"}, 400)]) as server:
+        done = operation(server)
+    equal((done.returncode, done.stdout), (1, b"prefix:"), "a failed read appends nothing")
+    equal(done.stderr, b"fault Refused status=400 code=kept message=no\n", "an ordinary code stays")
+    # Each generation echoed as the error code: raw, escaped and inside a longer one.
+    for token in (TOKEN, NEWER):
+        escaped_token = "".join("\\u%04x" % ord(ch) for ch in token)
+        for code in (token, escaped_token, "x_" + token + "_y"):
+            c.put()
+            echo = answer(('{"code":"%s","message":"m %s"}' % (code, token)).encode(), 400)
+            calls = []
+
+            def renewing(request):
+                calls.append(request)
+                if len(calls) == 1:
+                    c.put(token=NEWER)
+                    return denied
+                return echo
+
+            with c.server() as server:
+                server.script = renewing
+                done = operation(server)
+                equal(len(server.requests), 2, "renewed once")
+            equal((done.returncode, done.stdout), (1, b"prefix:"), "a failed read appends nothing")
+            equal(done.stderr, b"fault Refused status=400 code=none message=m [redacted]\n", "the code is dropped")
+
+
 def sizes(c):
     c.put()
     body = lambda n: b'{"a":"' + b"x" * (n - 8) + b'"}'
@@ -637,7 +688,7 @@ def label_fallback(c):
 
 
 CASES = [search, reads, fidelity, errors, unauthorized, rate_limits, find_child, download, download_refused,
-         redaction, sizes, cancel, sign_in, accounts, label_fallback, shipped]
+         redaction, operation_read, sizes, cancel, sign_in, accounts, label_fallback, shipped]
 
 
 def no_token(c):

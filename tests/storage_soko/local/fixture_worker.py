@@ -11,7 +11,9 @@ directory give the test deterministic synchronisation points:
   fds      with "scan", the open descriptors from 5 up to that number
   eof      written after the request reached end of stream
   timeout  written when "deadline_s" passed while a read was still waiting
-Mode "early" writes its slug and exits without reading anything.
+Mode "early" writes its slug and exits without reading anything. Mode "early_success" reads
+only the request metadata of a put, closes the request before its body is drained and
+answers a matching success; start_seen is written if a start frame arrives anyway.
 """
 import fcntl
 import json
@@ -83,6 +85,16 @@ def write_all(fd, data):
         data = data[n:]
 
 
+def read_metadata(fd):
+    """The request up to its payload, which stays unread."""
+    head = read_exact(fd, 4 + 2 + 8 + 8 + 8 + 1 + 4 + 4)
+    attempt, generation = (int.from_bytes(head[at:at + 8], "big") for at in (6, 22))
+    verb = w.VERBS[head[30]]
+    length = int.from_bytes(head[31:35], "big")
+    texts = [read_exact(fd, int.from_bytes(read_exact(fd, 2), "big")).decode() for _ in range(3)]
+    return {"attempt": attempt, "generation": generation, "verb": verb, "length": length, "name": texts[1]}
+
+
 def open_descriptors(limit):
     """Every open descriptor above the five slots."""
     found = []
@@ -110,6 +122,16 @@ def main():
     if CFG["mode"] == "early":
         os.write(2, CFG["text"].encode())
         return 1
+    if CFG["mode"] == "early_success":
+        read_frame(4)
+        req = read_metadata(0)
+        os.close(0)
+        # A start cannot be due: the host still holds most of the body.
+        if select.select([4], [], [], 0.5)[0] and os.read(4, 1):
+            mark("start_seen")
+        write_all(1, w.reply(req["attempt"], req["generation"], req["verb"], req["name"],
+                             size=req["length"], etag="e1"))
+        return 0
     try:
         read_frame(4)
         mark("granted")
