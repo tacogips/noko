@@ -96,6 +96,8 @@ Candidate :: struct {
 	bytes:      u64,
 	protection: Reason,
 	selected:   bool,
+	// Position of the caller's item. `plan` reorders, so this names it.
+	index:      int,
 }
 
 Plan :: struct {
@@ -153,10 +155,48 @@ Entry_Kind :: enum u8 {
 }
 
 Log_Entry :: struct {
-	name:     string, // borrowed
-	kind:     Entry_Kind,
-	size:     u64,
-	mtime_ns: i128,
+	name:               string, // borrowed
+	kind:               Entry_Kind,
+	size:               u64,
+	mtime_ns:           i128,
+	// Observed identity. Zero means "not observed", which only the planner
+	// accepts. `commit` compares real values.
+	dev, ino:           u64,
+	ctime_ns:           i128,
+	owner, permissions: u32,
+	links:              u64,
+}
+
+// The candidates of one log directory and the counts of the entries that can
+// never be selected. `candidates` needs one slot for each entry.
+@(private)
+log_candidates :: proc(entries: []Log_Entry, now_ns: i128, candidates: []Candidate) -> (count: int, excluded: Counts) {
+	for e, i in entries {
+		why := Reason.None
+		switch e.kind {
+		case .Link:
+			why = .Symlink
+		case .Directory, .Special:
+			why = .Not_Regular_File
+		case .Regular:
+			if len(e.name) > 0 && e.name[0] == '.' {why = .Hidden} else if e.links > 1 {why = .Not_Regular_File}
+		}
+		if why != .None {
+			excluded[why] += 1
+			continue
+		}
+		age := now_ns - e.mtime_ns
+		candidates[count] = Candidate {
+			name       = e.name,
+			order_ns   = e.mtime_ns,
+			age_ns     = age,
+			bytes      = e.size,
+			protection = .Within_Grace_Window if age < LOG_GRACE_NANOS else .None,
+			index      = i,
+		}
+		count += 1
+	}
+	return
 }
 
 // Log selection. Without verified authority every entry that the age or cap
@@ -172,32 +212,7 @@ plan_logs :: proc(
 	candidates, err := make([]Candidate, len(entries), allocator)
 	if err != nil {return {}, false}
 	defer delete(candidates, allocator)
-	excluded: Counts
-	count := 0
-	for e in entries {
-		why := Reason.None
-		switch e.kind {
-		case .Link:
-			why = .Symlink
-		case .Directory, .Special:
-			why = .Not_Regular_File
-		case .Regular:
-			if len(e.name) > 0 && e.name[0] == '.' {why = .Hidden}
-		}
-		if why != .None {
-			excluded[why] += 1
-			continue
-		}
-		age := now_ns - e.mtime_ns
-		candidates[count] = Candidate {
-			name       = e.name,
-			order_ns   = e.mtime_ns,
-			age_ns     = age,
-			bytes      = e.size,
-			protection = .Within_Grace_Window if age < LOG_GRACE_NANOS else .None,
-		}
-		count += 1
-	}
+	count, excluded := log_candidates(entries, now_ns, candidates)
 	result = plan(candidates[:count], limits, work_limit if verified else max(int)) or_return
 	for n, reason in excluded {result.protected[reason] += n}
 	if !verified {
@@ -208,6 +223,33 @@ plan_logs :: proc(
 		result.work_limit_reached = false
 	}
 	return result, true
+}
+
+// The selected positions in `entries`, oldest first, under the rules of
+// `plan_logs`. The caller owns `selected`, allocated with `allocator`.
+select_logs :: proc(
+	entries: []Log_Entry,
+	limits: Limits,
+	now_ns: i128,
+	work_limit: int,
+	allocator := context.allocator,
+) -> (selected: []int, result: Plan, ok: bool) {
+	candidates, err := make([]Candidate, len(entries), allocator)
+	if err != nil {return nil, {}, false}
+	defer delete(candidates, allocator)
+	count, excluded := log_candidates(entries, now_ns, candidates)
+	planned, planned_ok := plan(candidates[:count], limits, work_limit)
+	if !planned_ok {return nil, {}, false}
+	for n, reason in excluded {planned.protected[reason] += n}
+	out, out_err := make([]int, planned.selected_count, allocator)
+	if out_err != nil {return nil, {}, false}
+	at := 0
+	for c in candidates[:count] {
+		if !c.selected {continue}
+		out[at] = c.index
+		at += 1
+	}
+	return out, planned, true
 }
 
 // A node of a generated tree is aged only when strictly older than the cutoff.
@@ -226,13 +268,14 @@ Kind :: enum u8 {
 	Project,
 }
 
+// The zero value is the harmless one.
 Mode :: enum u8 {
-	Apply,
 	Preview,
+	Apply,
 }
 
-// What a producer would have to prove before anything may be removed. The
-// production adapter never builds one, so its authority is always nil.
+// What a producer has to prove before anything may be removed. Only the log
+// remover of odin/gcsweep/remove builds one, after it holds the file lock.
 Verified :: struct {
 	store, dev, ino, generation: u64,
 	closed, exclusion_held:      bool,
@@ -337,143 +380,4 @@ Hazard :: enum u8 {
 	Pinned,
 	Live_Reference,
 	Busy_Lock,
-}
-
-Member :: struct {
-	id, parent:                string, // borrowed. A root has an empty parent.
-	status:                    Status,
-	has_time:                  bool,
-	updated_ns:                i128,
-	header, payload, artifact: u64,
-	hazards:                   bit_set[Hazard],
-}
-
-Byte_Kind :: enum u8 {
-	Results,
-	Messages,
-}
-
-@(private)
-index_of :: proc(members: []Member, id: string) -> (int, int) {
-	found, count := -1, 0
-	for m, i in members {
-		if m.id == id {
-			found = i
-			count += 1
-		}
-	}
-	return found, count
-}
-
-// The root of one member. `resolved` is false for a missing parent, a cycle or
-// a repeated identity. The returned name then still groups the member.
-@(private)
-root_of :: proc(members: []Member, at: int) -> (root: string, resolved: bool) {
-	current := at
-	for _ in 0 ..= len(members) {
-		m := members[current]
-		if _, n := index_of(members, m.id); n != 1 {return m.id, false}
-		if m.parent == "" {return m.id, true}
-		next, n := index_of(members, m.parent)
-		if n != 1 {return m.parent, false}
-		current = next
-	}
-	// A cycle. Name it by its smallest member so the group is stable.
-	smallest := members[current].id
-	walk := current
-	for _ in 0 ..= len(members) {
-		walk, _ = index_of(members, members[walk].parent)
-		if members[walk].id < smallest {smallest = members[walk].id}
-	}
-	return smallest, false
-}
-
-@(private)
-member_bytes :: proc(m: Member, kind: Byte_Kind) -> (u64, bool) {
-	first := m.header if kind == .Results else m.artifact
-	if first > MAX_FAMILY_BYTES || m.payload > MAX_FAMILY_BYTES - first {return 0, false}
-	return first + m.payload, true
-}
-
-// The protection of one member in report precedence order.
-@(private)
-member_reason :: proc(m: Member, resolved: bool, now_ns: i128) -> Reason {
-	if .Kept_Workflow in m.hazards {return .Kept_Workflow}
-	if !resolved {return .Unresolved_Lineage}
-	if m.status == .Running || m.status == .Paused || m.status == .Conflicting {
-		return .Nonterminal_Or_Conflicting_Status
-	}
-	if !m.has_time || m.updated_ns > now_ns {return .Unknown_Or_Future_Timestamp}
-	if .Concurrency_Lease in m.hazards {return .Concurrency_Lease}
-	if .Active_Task in m.hazards {return .External_Runtime_Ownership}
-	if .Pending_Handover in m.hazards {return .Pending_Handover}
-	if .Pinned in m.hazards || .Live_Reference in m.hazards {return .Pinned}
-	if .Busy_Lock in m.hazards {return .Execution_Locked}
-	return .None
-}
-
-@(private)
-REASON_RANK := [Reason]u8 {
-	.Kept_Workflow                     = 1,
-	.Unresolved_Lineage                = 2,
-	.Nonterminal_Or_Conflicting_Status = 3,
-	.Unknown_Or_Future_Timestamp       = 4,
-	.Concurrency_Lease                 = 5,
-	.External_Runtime_Ownership        = 6,
-	.Pending_Handover                  = 7,
-	.Pinned                            = 8,
-	.Execution_Locked                  = 9,
-	.None                              = 255,
-	.Changed_During_Admission          = 255,
-	.Hidden                            = 255,
-	.Not_Regular_File                  = 255,
-	.Ownership_Unverified              = 255,
-	.Symlink                           = 255,
-	.Within_Grace_Window               = 255,
-}
-
-// Group sessions into whole families. One hazard protects the whole family.
-// Zero byte message families are skipped. The caller owns the result.
-family_candidates :: proc(
-	members: []Member,
-	kind: Byte_Kind,
-	now_ns: i128,
-	allocator := context.allocator,
-) -> (result: [dynamic]Candidate, ok: bool) {
-	result.allocator = allocator
-	defer if !ok {
-		delete(result)
-		result = {}
-	}
-	for m, at in members {
-		root, resolved := root_of(members, at)
-		bytes := member_bytes(m, kind) or_return
-		reason := member_reason(m, resolved, now_ns)
-		updated := m.updated_ns if m.has_time else now_ns
-		found := -1
-		for c, i in result {
-			if c.name == root {found = i}
-		}
-		if found < 0 {
-			_, err := append(&result, Candidate{root, updated, now_ns - updated, bytes, reason, false})
-			if err != nil {return}
-			continue
-		}
-		c := &result[found]
-		if bytes > MAX_FAMILY_BYTES - c.bytes {return}
-		c.bytes += bytes
-		c.order_ns = max(c.order_ns, updated)
-		c.age_ns = now_ns - c.order_ns
-		if REASON_RANK[reason] < REASON_RANK[c.protection] {c.protection = reason}
-	}
-	if kind == .Messages {
-		kept := 0
-		for c in result {
-			if c.bytes == 0 {continue}
-			result[kept] = c
-			kept += 1
-		}
-		resize(&result, kept)
-	}
-	return result, true
 }

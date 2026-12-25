@@ -1,27 +1,31 @@
 #+build darwin
 package main
 
-// `noko gc`: argument admission, environment selection, rendering and exit
-// mapping. odin/gcsweep decides and odin/gcsweep/local reads. The command
-// removes nothing in any mode. Exit 0 when every target completed, 2 for usage
-// or invalid policy and 1 for a failed target, runtime or output.
+// `noko gc`: argument admission, environment selection and exit mapping.
+// odin/gcsweep decides, odin/gcsweep/local reads and odin/gcsweep/remove
+// deletes. The report is the default: deletion needs `--yes`, and `--dry-run`
+// wins over it. Exit 0 when every target completed, 2 for usage or invalid
+// policy and 1 for a failed target, runtime or output.
 
+import ct "../../configtoml"
 import flowrun "../../flowrun"
 import gs "../../gcsweep"
 import gsl "../../gcsweep/local"
+import gsr "../../gcsweep/remove"
+import tr "../../taskreconcile"
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
 
-GC_USAGE :: "noko gc [--scope user|project|all] [--working-dir PATH] [--dry-run] [--output text|json]\n" +
+GC_USAGE :: "noko gc [--scope user|project|all] [--working-dir PATH] [--yes] [--dry-run] [--output text|json]\n" +
 	"       [--results-max-age-days N] [--results-max-total-bytes N]\n" +
 	"       [--messages-max-age-days N] [--messages-max-total-bytes N]\n" +
 	"       [--logs-max-age-days N] [--logs-max-total-bytes N]"
 
-@(private = "file")
-DATABASE_PARTS := [?]string{".noko", "nokoapp", "sessions", "runtime-message-log.sqlite"}
+// Fault control for the gate only: deletion without `--yes`.
+GC_DEFAULT_APPLY :: #config(GC_MUTANT_DEFAULT_APPLY, false)
 
 @(private = "file")
 Gc_Options :: struct {
@@ -50,14 +54,19 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 	}
 	values: [Flag]string
 	given: bit_set[Flag]
+	yes, dry := GC_DEFAULT_APPLY, false
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if arg == "--help" || arg == "-h" {
 			opts.help = true
 			continue
 		}
+		if arg == "--yes" {
+			yes = true
+			continue
+		}
 		if arg == "--dry-run" {
-			opts.mode = .Preview
+			dry = true
 			continue
 		}
 		name, value := arg, ""
@@ -78,6 +87,7 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 		values[flag] = value
 		given += {flag}
 	}
+	opts.mode = .Apply if yes && !dry else .Preview
 	if opts.help {return opts, true}
 	if .Scope in given {
 		switch values[.Scope] {
@@ -114,6 +124,15 @@ gc_parse :: proc(args: []string) -> (opts: Gc_Options, ok: bool) {
 	return opts, true
 }
 
+// False only when the entry is provably missing.
+@(private = "file")
+gc_exists :: proc(path: string, allocator: mem.Allocator) -> bool {
+	name, err := strings.clone_to_cstring(path, allocator)
+	if err != nil {return true}
+	s: posix.stat_t
+	return posix.lstat(name, &s) == .OK || posix.errno() != .ENOENT
+}
+
 @(private = "file")
 gc_env :: proc(name: cstring) -> (string, bool) {
 	value := posix.getenv(name)
@@ -139,7 +158,12 @@ gc_within :: proc(path, base: string) -> bool {
 // A linked `.noko` is never read. It is admitted only when its own target is
 // selected, which then reports the unsafe root and fails.
 @(private = "file")
-gc_config :: proc(base: string, root_selected: bool, allocator: mem.Allocator) -> (config: gs.Config, ok: bool) {
+gc_config :: proc(
+	base: string,
+	root_selected: bool,
+	kept: ^[dynamic]string,
+	allocator: mem.Allocator,
+) -> (config: gs.Config, ok: bool) {
 	data, state := gsl.read_config(base, allocator)
 	defer delete(data, allocator)
 	switch state {
@@ -148,248 +172,10 @@ gc_config :: proc(base: string, root_selected: bool, allocator: mem.Allocator) -
 	case .Unreadable: return {}, false
 	case .Read:
 	}
-	return gs.decode_file(data, allocator)
-}
-
-// Rendering. Object keys are written in bytewise order.
-
-@(private = "file")
-gc_text :: proc(b: ^strings.Builder, s: string) {
-	strings.write_byte(b, '"')
-	for i in 0 ..< len(s) {
-		c := s[i]
-		switch {
-		case c == '"': strings.write_string(b, "\\\"")
-		case c == '\\': strings.write_string(b, "\\\\")
-		case c == '\n': strings.write_string(b, "\\n")
-		case c == '\r': strings.write_string(b, "\\r")
-		case c == '\t': strings.write_string(b, "\\t")
-		case c < 0x20:
-			digits := "0123456789abcdef"
-			strings.write_string(b, "\\u00")
-			strings.write_byte(b, digits[c >> 4])
-			strings.write_byte(b, digits[c & 15])
-		case: strings.write_byte(b, c)
-		}
-	}
-	strings.write_byte(b, '"')
-}
-
-@(private = "file")
-gc_number :: proc(b: ^strings.Builder, v: u64) {
-	strings.write_u64(b, v)
-}
-
-@(private = "file")
-gc_flag :: proc(b: ^strings.Builder, v: bool) {
-	strings.write_string(b, "true" if v else "false")
-}
-
-@(private = "file")
-gc_key :: proc(b: ^strings.Builder, key: string, first := false) {
-	if !first {strings.write_byte(b, ',')}
-	gc_text(b, key)
-	strings.write_byte(b, ':')
-}
-
-@(private = "file")
-gc_strings :: proc(b: ^strings.Builder, items: []string) {
-	strings.write_byte(b, '[')
-	for item, i in items {
-		if i > 0 {strings.write_byte(b, ',')}
-		gc_text(b, item)
-	}
-	strings.write_byte(b, ']')
-}
-
-@(private = "file")
-gc_state_name :: proc(state: gs.State, inactive: string) -> string {
-	switch state {
-	case .Active: return "active"
-	case .Keep_Forever: return "keepForever"
-	case .Not_Configured:
-	}
-	return inactive
-}
-
-@(private = "file")
-gc_category :: proc(b: ^strings.Builder, c: gs.Category_Report) {
-	strings.write_byte(b, '{')
-	gc_key(b, "beforeBytes", true)
-	gc_number(b, c.before)
-	if c.has_cap {
-		gc_key(b, "capAchieved")
-		gc_flag(b, c.cap_achieved)
-	}
-	gc_key(b, "orphanSessionCount")
-	gc_number(b, 0)
-	gc_key(b, "pendingCleanupCount")
-	gc_number(b, 0)
-	if c.has_policy {
-		gc_key(b, "policy")
-		strings.write_byte(b, '{')
-		if c.limits.has_age {
-			gc_key(b, "maxAgeDays", true)
-			gc_number(b, u64(c.limits.age_days))
-		}
-		if c.limits.has_bytes {
-			gc_key(b, "maxTotalBytes", !c.limits.has_age)
-			gc_number(b, c.limits.bytes)
-		}
-		strings.write_byte(b, '}')
-	}
-	if c.has_source {
-		gc_key(b, "policySource")
-		gc_text(b, gs.SOURCE_NAMES[c.source])
-	}
-	gc_key(b, "protected")
-	strings.write_byte(b, '{')
-	first := true
-	for n, reason in c.protected {
-		if n == 0 {continue}
-		gc_key(b, gs.REASON_CODES[reason], first)
-		gc_number(b, n)
-		first = false
-	}
-	strings.write_byte(b, '}')
-	gc_key(b, "protectedFamilies")
-	strings.write_string(b, "[]")
-	gc_key(b, "remainingBytes")
-	gc_number(b, c.remaining)
-	gc_key(b, "removedBytes")
-	gc_number(b, 0)
-	gc_key(b, "removedCount")
-	gc_number(b, 0)
-	gc_key(b, "selectedBytes")
-	gc_number(b, 0)
-	gc_key(b, "selectedCount")
-	gc_number(b, 0)
-	gc_key(b, "state")
-	gc_text(b, gc_state_name(c.state, "notConfigured"))
-	gc_key(b, "workLimitReached")
-	gc_flag(b, c.work_limit_reached)
-	strings.write_byte(b, '}')
-}
-
-@(private = "file")
-gc_target :: proc(b: ^strings.Builder, t: gs.Target_Report) {
-	strings.write_byte(b, '{')
-	gc_key(b, "generated", true)
-	strings.write_string(b, `{"removedBytes":0,"removedEntryCount":0}`)
-	gc_key(b, "kind")
-	gc_text(b, "user" if t.kind == .User else "project")
-	gc_key(b, "logs")
-	gc_category(b, t.logs)
-	gc_key(b, "messages")
-	gc_category(b, t.messages)
-	if t.has_orphans {
-		gc_key(b, "orphanLocks")
-		strings.write_string(b, `{"removedCount":0,"selectedCount":0,"skippedBusy":0}`)
-	}
-	gc_key(b, "reclamation")
-	strings.write_byte(b, '[')
-	if t.reclaimed_database != "" {
-		strings.write_string(b, `{"action":"none","autoVacuum":"unknown","database":`)
-		gc_text(b, t.reclaimed_database)
-		strings.write_string(b, `,"fileBytesAfter":0,"fileBytesBefore":0,"reclaimedBytes":0,"reusableFreeBytes":0}`)
-	}
-	strings.write_byte(b, ']')
-	gc_key(b, "results")
-	gc_category(b, t.results)
-	gc_key(b, "root")
-	gc_text(b, t.root)
-	gc_key(b, "status")
-	gc_text(b, "failed" if t.warnings != {} else "completed")
-	gc_key(b, "warnings")
-	strings.write_byte(b, '[')
-	first := true
-	for w in gs.Warning {
-		if w not_in t.warnings {continue}
-		if !first {strings.write_byte(b, ',')}
-		gc_text(b, gs.WARNING_CODES[w])
-		first = false
-	}
-	strings.write_string(b, "]}")
-}
-
-@(private = "file")
-gc_family_summary :: proc(b: ^strings.Builder, s: gs.Summary) {
-	strings.write_string(b, `{"beforeBytes":0,"capAchieved":`)
-	gc_flag(b, s.cap_achieved)
-	strings.write_string(b, `,"deletedFamilies":0,"protectedFamilies":0,"remainingBytes":0,"selectedFamilies":0,"state":`)
-	gc_text(b, "followsResults" if s.follows else gc_state_name(s.state, "inactive"))
-	strings.write_byte(b, '}')
-}
-
-@(private = "file")
-gc_json :: proc(b: ^strings.Builder, r: ^gs.Report) {
-	dry := r.mode == .Preview
-	strings.write_byte(b, '{')
-	gc_key(b, "dryRun", true)
-	gc_flag(b, dry)
-	gc_key(b, "dry_run")
-	gc_flag(b, dry)
-	gc_key(b, "logs")
-	strings.write_string(b, `{"beforeBytes":`)
-	gc_number(b, r.log_before)
-	gc_key(b, "capAchieved")
-	gc_flag(b, r.logs.cap_achieved)
-	gc_key(b, "remainingBytes")
-	gc_number(b, r.log_remaining)
-	strings.write_string(b, `,"removed":0,"selected":0,"state":`)
-	gc_text(b, gc_state_name(r.logs.state, "inactive"))
-	strings.write_byte(b, '}')
-	gc_key(b, "messages")
-	gc_family_summary(b, r.messages)
-	gc_key(b, "removed")
-	strings.write_string(b, "[]")
-	gc_key(b, "results")
-	gc_family_summary(b, r.results)
-	gc_key(b, "skipped")
-	gc_strings(b, r.skipped[:])
-	gc_key(b, "targets")
-	strings.write_byte(b, '[')
-	for t, i in r.targets[:r.count] {
-		if i > 0 {strings.write_byte(b, ',')}
-		gc_target(b, t)
-	}
-	strings.write_byte(b, ']')
-	gc_key(b, "trigger")
-	gc_text(b, "manual")
-	gc_key(b, "would_delete")
-	strings.write_string(b, "[]}\n")
-}
-
-@(private = "file")
-gc_summary_text :: proc(b: ^strings.Builder, r: ^gs.Report) {
-	strings.write_string(b, "gc (dry run)\n" if r.mode == .Preview else "gc complete\n")
-	strings.write_string(b, "  removed: 0\n  would delete: 0\n  skipped: ")
-	gc_number(b, u64(len(r.skipped)))
-	strings.write_byte(b, '\n')
-	names := [2]string{"results", "messages"}
-	for s, i in ([2]gs.Summary{r.results, r.messages}) {
-		strings.write_string(b, "  ")
-		strings.write_string(b, names[i])
-		strings.write_string(b, ": state=")
-		strings.write_string(b, "followsResults" if s.follows else gc_state_name(s.state, "inactive"))
-		strings.write_string(b, " selectedFamilies=0 deletedFamilies=0 protectedFamilies=0 beforeBytes=0 remainingBytes=0 capAchieved=")
-		gc_flag(b, s.cap_achieved)
-		strings.write_byte(b, '\n')
-	}
-	strings.write_string(b, "  logs: state=")
-	strings.write_string(b, gc_state_name(r.logs.state, "inactive"))
-	strings.write_string(b, " selected=0 removed=0 beforeBytes=")
-	gc_number(b, r.log_before)
-	strings.write_string(b, " remainingBytes=")
-	gc_number(b, r.log_remaining)
-	strings.write_string(b, " capAchieved=")
-	gc_flag(b, r.logs.cap_achieved)
-	strings.write_byte(b, '\n')
-	for t in r.targets[:r.count] {
-		strings.write_string(b, "  target: ")
-		strings.write_string(b, t.root)
-		strings.write_byte(b, '\n')
-	}
+	config = gs.decode_file(data, allocator) or_return
+	// Kept workflows of every source protect the shared store.
+	if !gs.collect_kept(data, true, kept, allocator) {return {}, false}
+	return config, true
 }
 
 gc_main :: proc(args: []string) -> int {
@@ -431,15 +217,17 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 	}
 
 	INVALID :: "invalid retention configuration"
-	home_config, home_read := gc_config(home, opts.scope != .Project, allocator)
+	kept := make([dynamic]string, allocator)
+	home_config, home_read := gc_config(home, opts.scope != .Project, &kept, allocator)
 	// A project equal to HOME is represented by the user target only.
 	excluding := gs.Scope.Project if project == home else gs.Scope.User
-	project_config, project_read := gc_config(project, opts.scope != excluding, allocator)
+	project_config, project_read := gc_config(project, opts.scope != excluding, &kept, allocator)
 	if !home_read || !project_read {return gc_fail(2, INVALID)}
 	env_config: gs.Config
 	if text, _ := gc_env("NOKO_RETENTION"); text != "" {
 		decoded, ok := gs.decode_env(transmute([]u8)text, allocator)
 		if !ok {return gc_fail(2, INVALID)}
+		if !gs.collect_kept(transmute([]u8)text, false, &kept, allocator) {return gc_fail(2, INVALID)}
 		env_config = decoded
 	}
 	if text, _ := gc_env("NOKO_RETENTION_AUTOMATIC"); text != "" {
@@ -457,13 +245,20 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 	full_policy, full_ok := gs.resolve(full_config)
 	if !full_ok {return gc_fail(2, INVALID)}
 
-	// The shared session store binding. No configuration byte is read here.
-	config_base := xdg
-	if config_base == "" {
-		config_base = strings.concatenate({home, "/.config"}, allocator)
+	// The shared session store binding, resolved once. An invalid runtime
+	// configuration deletes nothing anywhere. Its text is never printed.
+	bound := false
+	mode := opts.mode
+	paths: ct.Runtime_Paths
+	location, located := ct.resolve_config_path(xdg, home, allocator)
+	if located == .None {
+		admission := ct.admit_config(location, home, allocator)
+		if admission.state != .Invalid {
+			bound, paths = true, admission.config.paths
+		}
 	}
-	bound := gsl.config_entry_absent(config_base)
-	database_present := bound && gsl.entry_present(home, DATABASE_PARTS[:])
+	if !bound {mode = .Preview}
+	database_present := bound && gc_exists(paths.database, allocator)
 
 	Selected :: struct {
 		kind:        gs.Kind,
@@ -515,6 +310,8 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 
 	now := i128(time.to_unix_nanoseconds(time.now()))
 	observations: [gs.MAX_TARGETS]gsl.Observation
+	log_parts: [gs.MAX_TARGETS][3]string
+	log_depth: [gs.MAX_TARGETS]int
 	for s, i in selected[:count] {
 		o := &observations[i]
 		gsl.observation_init(o, allocator)
@@ -525,6 +322,7 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 			parts = {".noko", "logs", ""}
 			depth = 1
 		}
+		log_parts[i], log_depth[i] = parts, depth + 1
 		if gsl.directory_state(s.base, parts[:1]) == .Unsafe {
 			input.unsafe_root = true
 			continue
@@ -537,12 +335,45 @@ gc_run :: proc(opts: Gc_Options, allocator: mem.Allocator) -> int {
 		input.aged = o.aged[:]
 	}
 
-	store := gs.Store{bound = bound, database = .Present_Or_Unknown if database_present else .Absent}
-	if bound {
-		relative := strings.join(DATABASE_PARTS[:], "/", allocator)
-		store.database_path = strings.concatenate({home, "/", relative}, allocator)
+	store := gs.Store{bound = bound}
+	if bound {store.database_path = paths.database}
+	if count > 0 && !inputs[0].unsafe_root && bound && gs.pruning_requested(inputs[:count]) {
+		policy := inputs[0].policy
+		defaults := ct.default_runtime_paths(home, allocator)
+		request := gsr.Store_Request {
+			database       = paths.database,
+			artifact_root  = paths.artifact_root,
+			default_layout = paths.database == defaults.database && paths.artifact_root == defaults.artifact_root,
+			mode           = mode,
+			results        = policy.limits[.Results],
+			messages       = policy.limits[.Messages],
+			independent    = policy.independent,
+			kept           = kept[:],
+			now            = tr.from_unix_nanos(i64(now)),
+		}
+		store.run = gsr.run_store(request, allocator)
 	}
-	report, built := gs.build(opts.mode, inputs[:count], store, summary, now, allocator)
+	if mode == .Apply {
+		for s, i in selected[:count] {
+			input := &inputs[i]
+			if input.logs != .Listed {continue}
+			parts := log_parts[i]
+			removal, removed := gsr.remove_logs(
+				{
+					base = s.base,
+					parts = parts[:log_depth[i]],
+					kind = s.kind,
+					entries = input.entries,
+					limits = input.policy.limits[.Logs],
+					now_ns = now,
+					mode = mode,
+				},
+				allocator,
+			)
+			input.removal, input.removal_failed = removal, !removed
+		}
+	}
+	report, built := gs.build(mode, inputs[:count], store, summary, now, allocator)
 	if !built {return gc_fail(1, "the report exceeds its bounds")}
 
 	out := strings.builder_make(allocator)

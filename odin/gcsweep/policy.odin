@@ -4,6 +4,7 @@ package gcsweep
 
 import "core:encoding/json"
 import "core:mem"
+import "core:strings"
 
 MIN_AGE_DAYS :: u64(1)
 MAX_AGE_DAYS :: u64(36_500)
@@ -209,6 +210,44 @@ decode_file :: proc(data: []u8, allocator := context.allocator) -> (Config, bool
 // The bare retention object of `NOKO_RETENTION`.
 decode_env :: proc(data: []u8, allocator := context.allocator) -> (Config, bool) {
 	return decode(data, false, allocator)
+}
+
+// Every `results.keepWorkflowIds` entry of one source, cloned with `allocator`
+// and appended to `into`. The document must already have been admitted by
+// `decode_file` (`file`) or `decode_env`. The caller owns the appended ids. On
+// failure the ids appended so far stay in `into`.
+collect_kept :: proc(data: []u8, file: bool, into: ^[dynamic]string, allocator := context.allocator) -> bool {
+	if len(data) > MAX_CONFIG_BYTES || !tokens_admitted(data) {return false}
+	context.allocator = allocator
+	p := json.make_parser_from_bytes(data, .JSON, true, allocator)
+	value, err := json.parse_value(&p)
+	defer json.destroy_value(value, allocator)
+	if err != .None || p.curr_token.kind != .EOF {return false}
+	object, is_object := value.(json.Object)
+	if !is_object {return file}
+	retention := object
+	if file {
+		entry, present := object["retention"]
+		if !present {return true}
+		inner, inner_object := entry.(json.Object)
+		if !inner_object {return false}
+		retention = inner
+	}
+	results, has_results := retention["results"].(json.Object)
+	if !has_results {return true}
+	ids, has_ids := results["keepWorkflowIds"].(json.Array)
+	if !has_ids {return true}
+	for id in ids {
+		text, is_text := id.(json.String)
+		if !is_text {return false}
+		copied, copy_err := strings.clone(string(text), allocator)
+		if copy_err != nil {return false}
+		if _, append_err := append(into, copied); append_err != nil {
+			delete(copied, allocator)
+			return false
+		}
+	}
+	return true
 }
 
 // A supplied category replaces the whole earlier category.

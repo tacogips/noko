@@ -82,6 +82,14 @@ logs_are_listed_without_following_links_or_changing_them :: proc(t: ^testing.T) 
 		testing.expect_value(t, e.name, names[i])
 		testing.expect_value(t, e.kind, kinds[i])
 	}
+	// The identity of a leaf is what lstat reports for it.
+	seen: posix.stat_t
+	assert(posix.lstat(path(root, ".noko/logs/a.log"), &seen) == .OK)
+	if len(o.entries) == len(names) {
+		testing.expect_value(t, o.entries[1].links, u64(1))
+		testing.expect_value(t, o.entries[1].ino, u64(seen.st_ino))
+		testing.expect_value(t, o.entries[1].owner, u32(posix.geteuid()))
+	}
 	after_m, after_c := times(root, ".noko/logs")
 	testing.expect(t, before_m == after_m && before_c == after_c)
 	testing.expect_value(t, observe_logs(&o, root, {".noko", "absent"}), gs.Logs_State.Missing)
@@ -107,12 +115,6 @@ unsafe_roots_links_and_modes_are_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, observe_logs(&o, root, {".noko", "logs"}), gs.Logs_State.Unavailable)
 	assert(posix.chmod(path(root, ".noko/logs"), mode(0o700)) == .OK)
 	testing.expect_value(t, observe_logs(&o, root, {".noko", "logs"}), gs.Logs_State.Listed)
-
-	testing.expect(t, config_entry_absent(fmt.tprintf("%s/config", root)))
-	dirs(root, "config/noko")
-	testing.expect(t, config_entry_absent(fmt.tprintf("%s/config", root)))
-	assert(posix.symlink("missing", path(root, "config/noko/config.toml")) == .OK)
-	testing.expect(t, !config_entry_absent(fmt.tprintf("%s/config", root)))
 
 	data, state := read_config(root, context.temp_allocator)
 	testing.expect_value(t, state, Config_Read.Absent)

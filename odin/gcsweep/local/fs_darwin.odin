@@ -1,6 +1,7 @@
 #+build darwin
 // Read-only descriptor observation behind `noko gc`. Nothing here creates,
 // writes, renames or removes anything, and no database or log is opened.
+// odin/gcsweep/remove reuses the descriptor helpers that are not private.
 package gcsweep_local
 
 import gs ".."
@@ -58,17 +59,16 @@ fault :: proc(point: Fault_Point, name: string) {
 	}
 }
 
-@(private)
 Stat :: struct {
 	dev, ino, size:       u64,
 	uid, mode:            u32,
+	links:                u64,
 	mtime_ns, ctime_ns:   i128,
 }
 
 @(private)
 S_IFMT :: u32(0o170000)
 
-@(private)
 kind_of :: proc(s: Stat) -> gs.Entry_Kind {
 	switch s.mode & S_IFMT {
 	case 0o040000: return .Directory
@@ -86,17 +86,16 @@ stat_of :: proc(s: posix.stat_t) -> Stat {
 		size = u64(max(s.st_size, 0)),
 		uid = u32(s.st_uid),
 		mode = u32(transmute(posix._mode_t)s.st_mode),
+		links = u64(s.st_nlink),
 		mtime_ns = i128(s.st_mtim.tv_sec) * gs.NANOS_PER_SECOND + i128(s.st_mtim.tv_nsec),
 		ctime_ns = i128(s.st_ctim.tv_sec) * gs.NANOS_PER_SECOND + i128(s.st_ctim.tv_nsec),
 	}
 }
 
-@(private)
 Cname :: struct {
 	buf: [MAX_PATH]u8,
 }
 
-@(private)
 cname :: proc(c: ^Cname, name: string) -> (cstring, bool) {
 	if len(name) == 0 || len(name) >= len(c.buf) || strings.index_byte(name, 0) >= 0 {return nil, false}
 	n := copy(c.buf[:], name)
@@ -105,7 +104,6 @@ cname :: proc(c: ^Cname, name: string) -> (cstring, bool) {
 }
 
 // code is zero on success. Links are never followed.
-@(private)
 stat_at :: proc(dir: i32, name: string) -> (result: Stat, code: i32) {
 	c: Cname
 	path, ok := cname(&c, name)
@@ -119,20 +117,17 @@ stat_at :: proc(dir: i32, name: string) -> (result: Stat, code: i32) {
 	return {}, code
 }
 
-@(private)
 stat_fd :: proc(fd: i32) -> (Stat, bool) {
 	s: posix.stat_t
 	if posix.fstat(posix.FD(fd), &s) != .OK {return {}, false}
 	return stat_of(s), true
 }
 
-@(private)
 close_fd :: proc(fd: i32) {
 	if fd >= 0 {posix.close(posix.FD(fd))}
 }
 
 // Open one child directory and confirm it is the entry that was examined.
-@(private)
 open_checked :: proc(parent: i32, name: string, seen: Stat) -> i32 {
 	c: Cname
 	path, ok := cname(&c, name)
@@ -161,7 +156,6 @@ open_base :: proc(path: string) -> (fd: i32, s: Stat, ok: bool) {
 }
 
 // No granting ACL on the descriptor. ENOENT is the only proof of absence.
-@(private)
 acl_free_of_grants :: proc(fd: i32) -> bool {
 	for _ in 0 ..< EINTR_RETRIES {
 		acl := gs_acl_get(fd, ACL_TYPE_EXTENDED)
@@ -182,7 +176,6 @@ Dir_State :: enum u8 {
 
 // Walk private directories below a trusted base. Each component must be an
 // owned 0700 directory without ACL entries on the device of the base.
-@(private)
 open_private :: proc(base: string, parts: []string) -> (fd: i32, device: u64, state: Dir_State) {
 	current, base_stat, ok := open_base(base)
 	if !ok {return -1, 0, .Unsafe}
@@ -226,16 +219,6 @@ entry_present :: proc(base: string, parts: []string) -> bool {
 		current = next
 	}
 	return true
-}
-
-// A base that does not exist holds no configuration entry.
-config_entry_absent :: proc(config_base: string) -> bool {
-	c: Cname
-	name, ok := cname(&c, config_base)
-	if !ok {return false}
-	s: posix.stat_t
-	if posix.stat(name, &s) != .OK {return gs_errno()^ == ENOENT}
-	return !entry_present(config_base, {"noko", "config.toml"})
 }
 
 Config_Read :: enum u8 {
@@ -340,7 +323,6 @@ keep :: proc(o: ^Observation, parts: []string) -> (string, bool) {
 	return s, true
 }
 
-@(private)
 free_names :: proc(names: ^[dynamic]string, allocator: mem.Allocator) {
 	for n in names {delete(n, allocator)}
 	delete(names^)
@@ -348,7 +330,6 @@ free_names :: proc(names: ^[dynamic]string, allocator: mem.Allocator) {
 
 // Complete names of one directory in byte order. A partial listing, an exceeded
 // bound or a change during the read fails.
-@(private)
 list_names :: proc(fd: i32, label: string, budget: ^int, allocator: mem.Allocator) -> (names: [dynamic]string, ok: bool) {
 	names.allocator = allocator
 	before := stat_fd(fd) or_return
@@ -407,7 +388,18 @@ observe_logs :: proc(o: ^Observation, base: string, parts: []string) -> gs.Logs_
 		if code != 0 {return .Unavailable}
 		kept, copied := keep(o, {name})
 		if !copied {return .Unavailable}
-		entry := gs.Log_Entry{name = kept, kind = kind_of(s), size = s.size, mtime_ns = s.mtime_ns}
+		entry := gs.Log_Entry {
+			name        = kept,
+			kind        = kind_of(s),
+			size        = s.size,
+			mtime_ns    = s.mtime_ns,
+			dev         = s.dev,
+			ino         = s.ino,
+			ctime_ns    = s.ctime_ns,
+			owner       = s.uid,
+			permissions = s.mode & 0o7777,
+			links       = s.links,
+		}
 		if _, err := append(&o.entries, entry); err != nil {return .Unavailable}
 	}
 	// The directory must be unchanged once every leaf has been examined.

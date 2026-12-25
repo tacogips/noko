@@ -47,6 +47,21 @@ log_selection_applies_age_or_cap_after_grace :: proc(t: ^testing.T) {
 	testing.expect_value(t, result.selected_count, 2)
 	testing.expect_value(t, result.remaining, u64(90))
 
+	// Positions in the input, oldest first.
+	selected, _, selected_ok := select_logs(entries[:], aged(30), NOW, LOG_WORK_LIMIT)
+	defer delete(selected)
+	testing.expect(t, selected_ok)
+	testing.expect_value(t, len(selected), 1)
+	if len(selected) == 1 {testing.expect_value(t, selected[0], 0)}
+	// A file with a second name is never selected.
+	linked := log_entry("hard", 1, 99 * DAY_NANOS)
+	linked.links = 2
+	hard := [?]Log_Entry{linked}
+	result, ok = plan_logs(hard[:], aged(30), NOW, true, LOG_WORK_LIMIT)
+	testing.expect(t, ok)
+	testing.expect_value(t, result.selected_count, 0)
+	testing.expect_value(t, result.protected[.Not_Regular_File], u64(1))
+
 	// A cap that already fits selects nothing.
 	result, ok = plan_logs(entries[:], capped(108), NOW, true, LOG_WORK_LIMIT)
 	testing.expect(t, ok)
@@ -174,61 +189,6 @@ commit_is_refused_after_the_identity_was_admitted :: proc(t: ^testing.T) {
 }
 
 @(test)
-families_group_and_protect_as_a_whole :: proc(t: ^testing.T) {
-	old := NOW - 40 * DAY_NANOS
-	members := [?]Member {
-		{id = "done", status = .Completed, has_time = true, updated_ns = old, header = 2, payload = 3, artifact = 5},
-		{id = "child", parent = "done", status = .Failed, has_time = true, updated_ns = old + 1, header = 1, payload = 1},
-		{id = "run", status = .Completed, has_time = true, updated_ns = old, header = 1},
-		{id = "live", parent = "run", status = .Running, has_time = true, updated_ns = old, header = 1},
-		{id = "orphan", parent = "gone", status = .Completed, has_time = true, updated_ns = old, header = 1},
-		{id = "kept", status = .Running, has_time = true, updated_ns = old, header = 1, hazards = {.Kept_Workflow}},
-		{id = "future", status = .Completed, has_time = true, updated_ns = NOW + 1, header = 1},
-		{id = "empty", status = .Completed, has_time = true, updated_ns = old, header = 4},
-	}
-	results, ok := family_candidates(members[:], .Results, NOW)
-	defer delete(results)
-	testing.expect(t, ok)
-	Expect :: struct {
-		name:   string,
-		bytes:  u64,
-		reason: Reason,
-	}
-	expected := [?]Expect {
-		{"done", 7, .None},
-		{"run", 2, .Nonterminal_Or_Conflicting_Status},
-		{"gone", 1, .Unresolved_Lineage},
-		{"kept", 1, .Kept_Workflow},
-		{"future", 1, .Unknown_Or_Future_Timestamp},
-		{"empty", 4, .None},
-	}
-	testing.expect_value(t, len(results), len(expected))
-	for want, i in expected {
-		if i >= len(results) {break}
-		testing.expect_value(t, results[i].name, want.name)
-		testing.expect_value(t, results[i].bytes, want.bytes)
-		testing.expect_value(t, results[i].protection, want.reason)
-	}
-	// Messages follow payload and artifact lengths and skip empty families.
-	messages, messages_ok := family_candidates(members[:], .Messages, NOW)
-	defer delete(messages)
-	testing.expect(t, messages_ok)
-	testing.expect_value(t, len(messages), 1)
-	testing.expect_value(t, messages[0].bytes, u64(9))
-
-	cycle := [?]Member{{id = "b", parent = "a"}, {id = "a", parent = "b"}}
-	looped, looped_ok := family_candidates(cycle[:], .Results, NOW)
-	defer delete(looped)
-	testing.expect(t, looped_ok)
-	testing.expect_value(t, len(looped), 1)
-	testing.expect_value(t, looped[0].protection, Reason.Unresolved_Lineage)
-
-	huge := [?]Member{{id = "x", header = MAX_FAMILY_BYTES, payload = 1}}
-	_, huge_ok := family_candidates(huge[:], .Results, NOW)
-	testing.expect(t, !huge_ok)
-}
-
-@(test)
 policy_decoding_is_strict_and_replaces_whole_categories :: proc(t: ^testing.T) {
 	decode_text :: proc(text: string) -> (Config, bool) {
 		return decode_env(transmute([]u8)text)
@@ -269,6 +229,21 @@ policy_decoding_is_strict_and_replaces_whole_categories :: proc(t: ^testing.T) {
 		_, valid := resolve(config)
 		testing.expectf(t, !valid, "resolved %s", text)
 	}
+	ids := make([dynamic]string)
+	defer {
+		for id in ids {delete(id)}
+		delete(ids)
+	}
+	listed := `{"results":{"keepWorkflowIds":["a","b"]}}`
+	testing.expect(t, collect_kept(transmute([]u8)listed, false, &ids))
+	wrapped := `{"retention":{"results":{"keepWorkflowIds":["c"]}},"other":1}`
+	testing.expect(t, collect_kept(transmute([]u8)wrapped, true, &ids))
+	want := [?]string{"a", "b", "c"}
+	testing.expect_value(t, len(ids), len(want))
+	for id, i in ids {
+		if i < len(want) {testing.expect_value(t, id, want[i])}
+	}
+
 	file := `{"gc":{},"retention":{}}`
 	_, removed := decode_file(transmute([]u8)file)
 	testing.expect(t, !removed)
@@ -297,28 +272,69 @@ report_maps_store_and_target_states :: proc(t: ^testing.T) {
 		{kind = .User, root = "u", policy = policy, logs = .Missing},
 		{kind = .Project, root = "p", policy = policy, logs = .Missing},
 	}
-	for store in ([?]Store {
-		{bound = true, database = .Present_Or_Unknown, database_path = "db"},
-		{bound = false},
-		{bound = true, database = .Absent, database_path = "db"},
+	examined := Category_Run {
+		examined = true,
+		totals = {before = 9, remaining = 2, selected_bytes = 7, selected_count = 1},
+		removed_count = 1,
+		removed_bytes = 7,
+		remaining = 2,
+		protected_families = 2,
+		locked = 1,
+	}
+	Case :: struct {
+		store:    Store,
+		warning:  bit_set[Warning],
+		cap:      bool,
+		orphans:  bool,
+		database: string,
+	}
+	for c in ([?]Case {
+		{{bound = true, database_path = "db", run = {state = .Unsupported}}, {.Session_Store_Unsupported}, false, false, ""},
+		{{bound = true, database_path = "db", run = {state = .Busy}}, {.Session_Store_Busy}, false, false, ""},
+		{{bound = false}, {.Configuration_Unsupported}, false, false, ""},
+		{{bound = true, database_path = "db", run = {state = .Absent}}, {}, true, true, "db"},
+		{{bound = true, database_path = "db", run = {state = .Done, results = examined, followed_bytes = 4}}, {}, true, true, ""},
+		{{bound = true, database_path = "db", run = {state = .Failed, results = examined}}, {.Session_Store_Failed}, false, true, ""},
 	}) {
-		report, ok := build(.Apply, inputs[:], store, policy, NOW)
+		report, ok := build(.Apply, inputs[:], c.store, policy, NOW)
 		defer report_destroy(&report)
 		testing.expect(t, ok)
-		absent := store.bound && store.database == .Absent
-		testing.expect_value(t, report_failed(&report), !absent)
-		testing.expect_value(t, report.results.cap_achieved, absent)
-		testing.expect_value(t, report.targets[0].has_orphans, absent)
-		testing.expect_value(t, report.targets[0].reclaimed_database, "db" if absent else "")
+		testing.expect_value(t, report.targets[0].warnings, c.warning)
+		testing.expect_value(t, report_failed(&report), c.warning != {})
+		testing.expect_value(t, report.results.cap_achieved, c.cap)
+		testing.expect_value(t, report.targets[0].has_orphans, c.orphans)
+		testing.expect_value(t, report.targets[0].reclaimed_database, c.database)
 		// Only the owner evaluates the shared store.
 		testing.expect_value(t, report.targets[1].warnings, bit_set[Warning]{})
 		testing.expect(t, !report.targets[1].results.has_policy)
 		testing.expect(t, report.messages.follows)
+		if c.store.run.results.examined {
+			testing.expect_value(t, report.results.deleted, u64(1))
+			testing.expect_value(t, report.results.protected, u64(3))
+			testing.expect_value(t, report.results.before, u64(9))
+			testing.expect_value(t, report.targets[0].results.removed_bytes, u64(7))
+			testing.expect_value(t, report.targets[0].results.protected[.Execution_Locked], u64(1))
+			testing.expect_value(t, report.targets[0].messages.removed_count, u64(1))
+			testing.expect_value(t, report.targets[0].messages.removed_bytes, c.store.run.followed_bytes)
+		} else {
+			testing.expect(t, !report.results.examined)
+		}
 	}
-	preview, ok := build(.Preview, inputs[:1], {bound = true, database_path = "db"}, policy, NOW)
+	preview, ok := build(.Preview, inputs[:1], {bound = true, database_path = "db", run = {state = .Absent}}, policy, NOW)
 	defer report_destroy(&preview)
 	testing.expect(t, ok)
 	testing.expect_value(t, preview.targets[0].reclaimed_database, "")
+	// Removal counts survive a stopped remover.
+	entries := [?]Log_Entry{log_entry("a", 3, 40 * DAY_NANOS), log_entry("b", 4, 40 * DAY_NANOS)}
+	stopped := [?]Target_Input {
+		{kind = .User, root = "u", policy = policy, logs = .Listed, entries = entries[:], removal = {count = 1, bytes = 3}, removal_failed = true},
+	}
+	partial, partial_ok := build(.Apply, stopped[:], {bound = true}, policy, NOW)
+	defer report_destroy(&partial)
+	testing.expect(t, partial_ok)
+	testing.expect_value(t, partial.targets[0].warnings, bit_set[Warning]{.Logs_Unavailable})
+	testing.expect_value(t, partial.log_removed, u64(1))
+	testing.expect_value(t, partial.log_remaining, u64(4))
 }
 
 @(test)
@@ -335,7 +351,7 @@ overflow_and_unsafe_inputs_never_claim_success :: proc(t: ^testing.T) {
 	testing.expect(t, !report.logs.cap_achieved)
 
 	inputs[0] = {kind = .User, root = "u", policy = policy, unsafe_root = true}
-	unsafe, unsafe_built := build(.Preview, inputs[:], {bound = true, database = .Present_Or_Unknown}, policy, NOW)
+	unsafe, unsafe_built := build(.Preview, inputs[:], {bound = true, run = {state = .Unsupported}}, policy, NOW)
 	defer report_destroy(&unsafe)
 	testing.expect(t, unsafe_built)
 	testing.expect_value(t, unsafe.targets[0].warnings, bit_set[Warning]{.Store_Root_Unsafe})
