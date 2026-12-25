@@ -91,10 +91,10 @@ class Box:
         return [json.loads(line) for line in out.decode().splitlines()]
 
 
-def registries(home, registry):
-    """The user's registry file, naming one local folder."""
-    private(home / ".noko")
-    folder = private(home / ".noko" / "workflow-packages")
+def registries(home, registry, root=".noko"):
+    """A registry file of the user below root, naming one local folder."""
+    private(home / root)
+    folder = private(home / root / "workflow-packages")
     row = {"id": "one", "url": "https://github.com/owner/repo", "defaultBranch": "main", "localPath": str(registry)}
     path = folder / "registries.json"
     path.write_text(compact({"registries": [row]}))
@@ -142,6 +142,21 @@ def empty_home(box, driver):
     got = box.driver(home, driver, "real")
     equal(got, [listing([], [])], "a HOME without .noko")
     equal(list(home.iterdir()), [], "the HOME after reading")
+
+
+def legacy_registries(box, driver):
+    """~/.riela names registries while no ~/.noko file does; a ~/.noko file wins.
+    The offers are not "app", which the driver would install."""
+    old, new = box.base / "old", box.base / "new"
+    make_registry(old, ["other"])
+    make_registry(new, ["modern"])
+    home = box.home("home")
+    registries(home, old, ".riela")
+    before = tree(home)
+    equal(box.driver(home, driver, "real"), [listing([], ["other Offered"])], "only ~/.riela names a registry")
+    equal(tree(home), before, "the HOME after reading")
+    registries(home, new)
+    equal(box.driver(home, driver, "real"), [listing([], ["modern Offered"])], "~/.noko takes precedence")
 
 
 def browse_and_install(box, driver, noko):
@@ -301,6 +316,7 @@ def run(driver, app, noko, directory):
     parts = {
         "pixels": lambda: pixels(Box(directory, "pixels"), driver),
         "empty": lambda: empty_home(Box(directory, "empty"), driver),
+        "legacy": lambda: legacy_registries(Box(directory, "legacy"), driver),
         "browse": lambda: browse_and_install(Box(directory, "browse"), driver, noko),
         "missing": lambda: missing_dependency(Box(directory, "missing"), driver, noko),
         "version": lambda: other_version(Box(directory, "version"), driver, noko),

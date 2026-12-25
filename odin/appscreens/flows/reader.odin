@@ -46,6 +46,9 @@ Part_State :: struct {
 @(private)
 OFFER_SERIALS :: u64(1) << 32 - 1
 
+@(private)
+CHANGED_UNDER :: "The workflow changed while it was read. Noko reads it again."
+
 Reader :: struct {
 	store:       Store,
 	allocator:   mem.Allocator,
@@ -57,8 +60,11 @@ Reader :: struct {
 	merged:      ^Bundle, // packages of both listings
 	graph:       ^Bundle,
 	wanted:      u64, // the workflow to draw; 0 none
+	wanted_at:   int, // its row in the workflow bundle
+	visits:      int, // workflow rows looked at, counted in tests
 	graph_stale: bool,
-	graph_retry: int, // after no memory for a graph
+	graph_retry: int, // reads until a refused or mismatched graph is read again
+	graph_starved: bool, // no memory for the graph of wanted
 	serial:      u64,
 	result_key:  u64,
 	result_code: Act_Code,
@@ -160,14 +166,42 @@ part_succeeded :: proc(p: ^Part_State, same_rows: bool) -> bool {
 	return changed
 }
 
+// The end of a list read whose rows are good: failed is what the switch of the
+// drawn workflow said, "" for nothing. A failure that repeats is no change.
 @(private)
-workflow_of :: proc(r: ^Reader, key: u64) -> ^Workflow {
+part_read :: proc(p: ^Part_State, same_rows: bool, failed: string) -> bool {
+	if failed == "" {return part_succeeded(p, same_rows)}
+	changed := !same_rows || !p.ready
+	p.ready = true
+	return part_failed(p, failed) || changed
+}
+
+@(private)
+touch_row :: proc(r: ^Reader) {
+	when ODIN_TEST {r.visits += 1}
+}
+
+// The row of a workflow, -1 none. A search: for a click and for new rows only.
+@(private)
+index_of :: proc(r: ^Reader, key: u64) -> int {
 	b := r.parts[.Workflows].bundle
-	if b == nil || key == 0 {return nil}
-	for &row in b.workflows {
-		if row.key == key {return &row}
+	if b == nil || key == 0 {return -1}
+	for row, i in b.workflows {
+		touch_row(r)
+		if row.key == key {return i}
 	}
-	return nil
+	return -1
+}
+
+// The row of the wanted workflow, without a search. Borrowed until the workflow
+// bundle is replaced.
+@(private)
+wanted_row :: proc(r: ^Reader) -> ^Workflow {
+	b := r.parts[.Workflows].bundle
+	if b == nil || r.wanted == 0 || r.wanted_at < 0 || r.wanted_at >= len(b.workflows) {return nil}
+	touch_row(r)
+	row := &b.workflows[r.wanted_at]
+	return row if row.key == r.wanted else nil
 }
 
 @(private)
@@ -210,21 +244,52 @@ read_workflows :: proc(r: ^Reader) -> bool {
 	}
 	b.workflows = rows
 	same := p.bundle != nil && same_workflows(p.bundle.workflows, rows)
-	changed := part_succeeded(p, same)
+	removed := false
 	if same {
 		bundle_free(r, b)
-		return changed
+	} else {
+		bundle_free(r, p.bundle)
+		p.bundle = b
+		if r.wanted != 0 {
+			r.wanted_at = index_of(r, r.wanted)
+			// A wanted workflow that left the list takes its graph along.
+			if r.wanted_at < 0 {
+				r.wanted, r.graph_starved = 0, false
+				bundle_free(r, r.graph)
+				r.graph = nil
+				removed = true
+			}
+		}
 	}
-	bundle_free(r, p.bundle)
-	p.bundle = b
-	// A wanted workflow that left the list takes its graph along.
-	if r.wanted != 0 && workflow_of(r, r.wanted) == nil {
-		r.wanted = 0
-		bundle_free(r, r.graph)
-		r.graph = nil
-		changed = true
+	// The catalog changed, and a switch changes no version.
+	switched, failed := refresh_active(r)
+	return part_read(p, same, failed) || switched || removed
+}
+
+// The list rows do not say whether a workflow is on, so it is asked for the
+// drawn graph alone, and only after the list was read again (I1). The bit moves
+// no step: nothing is read or laid out anew. changed is true when the graph
+// shows something else; failed is the problem of the list, to be tried again.
+@(private)
+refresh_active :: proc(r: ^Reader) -> (changed: bool, failed: string) {
+	if r.wanted == 0 || r.graph == nil || r.graph_stale {return}
+	g := &r.graph.graph
+	row := wanted_row(r)
+	if row == nil || g.key != r.wanted || g.problem != "" || g.row_sequence != row.sequence {return}
+	now, problem := r.store.activation(r.store.user, row.id, virtual.arena_allocator(&r.scratch))
+	if problem != "" {return false, problem}
+	if !now.known {return}
+	if now.sequence != g.row_sequence {
+		// The switch of another version says nothing about these steps. The
+		// list and the graph are read again after a wait.
+		changed = !g.unsure
+		g.unsure = true
+		r.graph_stale, r.graph_retry = true, RETRY_READS
+		return changed, CHANGED_UNDER
 	}
-	return changed
+	if now.active == g.active {return}
+	g.active = now.active
+	return true, ""
 }
 
 @(private)
@@ -331,14 +396,14 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 @(private)
 graph_due :: proc(r: ^Reader) -> bool {
 	if r.wanted == 0 || r.graph_retry > 0 {return false}
-	row := workflow_of(r, r.wanted)
+	row := wanted_row(r)
 	if row == nil {return false}
 	return r.graph_stale || r.graph == nil || r.graph.graph.key != r.wanted || row.sequence != r.graph.graph.row_sequence
 }
 
 @(private)
 same_graph :: proc(a, b: ^Graph) -> bool {
-	if a.key != b.key || a.row_sequence != b.row_sequence || a.sequence != b.sequence || a.active != b.active {return false}
+	if a.key != b.key || a.row_sequence != b.row_sequence || a.sequence != b.sequence || a.active != b.active || a.unsure != b.unsure {return false}
 	if a.problem != b.problem || a.entry != b.entry || a.world != b.world {return false}
 	if len(a.steps) != len(b.steps) || len(a.edges) != len(b.edges) {return false}
 	for s, i in a.steps {
@@ -350,32 +415,50 @@ same_graph :: proc(a, b: ^Graph) -> bool {
 	return true
 }
 
+// Reads the graph of the wanted workflow. True when what is shown changed.
 @(private)
 read_graph :: proc(r: ^Reader) -> bool {
-	r.graph_stale = false
-	row := workflow_of(r, r.wanted)
-	if row == nil {return false}
+	row := wanted_row(r)
+	if row == nil {
+		r.graph_stale = false
+		return false
+	}
 	scratch := virtual.arena_allocator(&r.scratch)
 	// row.id lives in the workflow bundle, which this call does not replace.
 	def, problem := r.store.definition(r.store.user, row.id, scratch)
+	// A catalog that refused to close is closed by the next call that opens it,
+	// so a read is due even though this one is answered.
+	held := r.store.held(r.store.user)
 	b, ok := bundle_new(r)
 	if !ok {
-		r.graph_retry = RETRY_READS
-		return false
+		// The request stays: it is due again when the wait is over.
+		r.graph_stale, r.graph_retry = true, RETRY_READS
+		first := !r.graph_starved
+		r.graph_starved = true
+		return first
 	}
+	changed := r.graph_starved
+	r.graph_stale, r.graph_starved = false, false
 	a := virtual.arena_allocator(&b.arena)
 	g := &b.graph
 	g.key, g.row_sequence = r.wanted, row.sequence
 	if problem != "" {
 		text, err := strings.clone(problem, a)
 		g.problem = text if err == nil else NO_MEMORY
+	} else if def.sequence != row.sequence {
+		// The steps of another version are not the ones of this row. The list
+		// and the graph are read again after a wait.
+		g.problem = CHANGED_UNDER
+		r.graph_stale, r.graph_retry = true, RETRY_READS
+		r.parts[.Workflows].retry_in = RETRY_READS
 	} else {
 		g.sequence, g.active = def.sequence, def.active
 		if !graph_build(g, def.bytes, a, scratch) {g.problem = STEPS_UNREADABLE}
 	}
+	if held {r.graph_stale, r.graph_retry = true, RETRY_READS}
 	if r.graph != nil && same_graph(&r.graph.graph, g) {
 		bundle_free(r, b)
-		return false
+		return changed
 	}
 	bundle_free(r, r.graph)
 	r.graph = b
@@ -414,6 +497,9 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 			out.description = keep(row.description, a) or_return
 			out.offered = keep(row.offered, a) or_return
 			out.installed = keep(row.installed, a) or_return
+			// The totals are counted here, so that no frame visits the rows.
+			if row.installed != "" {data.installed += 1}
+			if row.offers > 0 {data.offered += 1}
 			out.directory = keep(row.directory, a) or_return
 			out.kind = keep(row.kind, a) or_return
 			out.workflows = keep(row.workflows, a) or_return
@@ -423,6 +509,8 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 		}
 		data.packages, data.more_packages = rows, m.more
 	}
+	data.wanted = r.wanted
+	data.starved = r.wanted if r.graph_starved else 0
 	if r.wanted != 0 && r.graph != nil {
 		g := r.graph.graph
 		out := g
@@ -558,9 +646,14 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 	free_all(virtual.arena_allocator(&r.scratch))
 	switch action.verb {
 	case VERB_SHOW:
-		if workflow_of(r, action.key) == nil {return u8(Act_Code.Gone)}
-		r.wanted = action.key
-		r.graph_retry = 0
+		at := index_of(r, action.key)
+		if at < 0 {return u8(Act_Code.Gone)}
+		if r.wanted != action.key {
+			// Published even when the graph cannot be read yet, so that the screen
+			// sees what the reader wants.
+			r.wanted, r.graph_starved, r.dirty = action.key, false, true
+		}
+		r.wanted_at, r.graph_retry = at, 0
 		// A click on a row that failed reads it again.
 		if r.graph != nil && r.graph.graph.key == action.key && r.graph.graph.problem != "" {r.graph_stale = true}
 		return u8(Act_Code.Done)

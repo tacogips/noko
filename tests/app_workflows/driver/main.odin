@@ -110,6 +110,8 @@ publish :: proc(hub: ^appmodel.Hub, spec: Spec, tall: bool) -> bool {
 		s = {name = fmt.aprintf("step%02d", i, allocator = a), kind = .Agent, place = places[i]}
 	}
 	data.workflows, data.packages = rows, packages
+	data.offered = spec.packages // every one is offered, none installed
+	data.wanted = 1 // the workflow of the graph below
 	data.notes[.Workflows].ready = true
 	data.notes[.Installed].ready = true
 	data.notes[.Offered].ready = true

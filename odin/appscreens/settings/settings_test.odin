@@ -753,8 +753,8 @@ run_queued :: proc(t: ^testing.T, r: ^Rig) -> Code {
 }
 
 @(private = "file")
-draw :: proc(t: ^testing.T, r: ^Rig) {
-	pixels, err := appshell.shell_capture(r.sh, 1380, 840, 1)
+draw :: proc(t: ^testing.T, r: ^Rig, width: f64 = 1380) {
+	pixels, err := appshell.shell_capture(r.sh, width, 840, 1)
 	testing.expect_value(t, err, paint.Error.None)
 	paint.release(&pixels)
 }
@@ -908,6 +908,152 @@ visible_rows_only :: proc(t: ^testing.T) {
 		if command.kind == .Target && u64(command.id) >> 56 == 1 {rows += 1}
 	}
 	testing.expect_value(t, rows, 15)
+
+	// Without ~/.riela the header says nothing about it; with it, both lines are
+	// drawn whole, which a label that does not fit would not be. The view of a
+	// window 1380 wide starts at x = 200; beside the title the lines start at
+	// 200 + 1180 - 344 = 1036. In 580 and 568 they stand below the profile.
+	header_drawn(t, &r, 1380, false, false)
+	header_drawn(t, &r, 580, false, false)
+	header_drawn(t, &r, 568, false, false)
+	f.legacy_present = true
+	feed(t, &r)
+	header_drawn(t, &r, 580, true, true)
+	header_drawn(t, &r, 568, true, true)
+	header_drawn(t, &r, 1380, true, false)
+	rows = 0
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.kind == .Target && u64(command.id) >> 56 == 1 {rows += 1}
+	}
+	testing.expect_value(t, rows, 15)
+
+	// A refused folder has its problem below both lines and above the controls.
+	f.state = .Refused
+	feed(t, &r)
+	draw(t, &r, 568)
+	text_at(t, &r, "Registry lookup can still use ~/.riela.", 224, 90)
+	text_at(t, &r, "The profiles folder cannot be read.", 224, 125)
+	text_at(t, &r, "Web console colors", 224, 163)
+
+	colors_stay_reachable(t)
+}
+
+// The list is 840 - 64 - 80 - 168 - 56 = 472 points high stacked without
+// ~/.riela (13.1 rows of 36, so 14), and 432 under its two lines (exactly 12).
+// Stacked, the buttons are at x = 224, 328 and 432 and 40 below the section;
+// wide, at 424, 528 and 632 and 6 below it.
+@(private = "file")
+colors_stay_reachable :: proc(t: ^testing.T) {
+	names: [64]string
+	for i in 0 ..< 64 {
+		names[i] = fmt.tprintf("p%03d", i)
+	}
+	Case :: struct {
+		width:  f64,
+		legacy: bool,
+		x, y:   f64, // of the System button
+		list:   f64, // the top of the list
+		rows:   int,
+	}
+	cases := [?]Case {
+		{1380, false, 424, 70, 276, 15},
+		{1380, true, 424, 70, 276, 15},
+		{580, false, 224, 104, 312, 14},
+		{580, true, 224, 144, 352, 12},
+		{568, false, 224, 104, 312, 14},
+		{568, true, 224, 144, 352, 12},
+	}
+	titles := [3]string{"System", "Light", "Dark"}
+	colors := [3]lc.Color{.System, .Light, .Dark}
+	for c in cases {
+		for title, i in titles {
+			// A fresh fixture for each click: one write is open at a time.
+			f, built := fake_make(names[:], "p000")
+			if !testing.expect(t, built) {return}
+			defer fake_done(&f)
+			f.legacy_present = c.legacy
+			r: Rig
+			if !testing.expect(t, rig_open(&r, &f)) {return}
+			defer rig_close(&r)
+			feed(t, &r)
+			draw(t, &r, c.width)
+
+			x := c.x + f64(i) * 104
+			testing.expectf(t, drawn(&r, title), "%s is cut at %f", title, c.width)
+			whole := 0
+			rows := 0
+			first_row: f32
+			for command in ui.window_commands(&r.sh.scene) {
+				if command.kind != .Target {continue}
+				kind := u64(command.id) >> 56
+				// KIND_ROW is 1, KIND_COLOR 2.
+				if kind == 1 {
+					if rows == 0 {first_row = command.rect.top}
+					rows += 1
+				}
+				if kind != 2 || f64(command.rect.left) != x || f64(command.rect.top) != c.y {continue}
+				clip := command.clip.b
+				if command.rect.width == 96 && command.rect.height == 32 && !command.clip.empty &&
+				   f64(clip.x0) <= x && f64(clip.x1) >= x + 96 && x + 96 <= c.width &&
+				   f64(clip.y0) <= c.y && f64(clip.y1) >= c.y + 32 {
+					whole += 1
+				}
+			}
+			testing.expect_value(t, whole, 1)
+			testing.expect_value(t, rows, c.rows)
+			testing.expect_value(t, f64(first_row), c.list)
+
+			press(&r, x + 48, c.y + 16)
+			testing.expect_value(t, r.hub.queued, 1)
+			action, ok := appmodel.hub_begin_action(r.hub)
+			if !testing.expect(t, ok) {return}
+			testing.expect_value(t, action.verb, VERB_COLOR)
+			testing.expect_value(t, action.key, screenfence.key_make(r.reader.stamp, int(colors[i])))
+			appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
+			testing.expect_value(t, f.color_calls, 1)
+			testing.expect_value(t, f.color_change.color, colors[i])
+
+			// Down scrolls the shifted list only as far as the new row needs.
+			for _ in 0 ..= c.rows {appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_DOWN})}
+			draw(t, &r, c.width)
+			chosen := state_of(&r).index
+			testing.expect_value(t, chosen, c.rows)
+			height := f64(840 - 56) - c.list
+			testing.expect_value(t, f64(state_of(&r).list.offset) / f64(decide.UNIT), f64(chosen + 1) * 36 - height)
+		}
+	}
+}
+
+// The whole text is drawn once right of the sidebar, with its pen at x, y.
+@(private = "file")
+text_at :: proc(t: ^testing.T, r: ^Rig, text: string, x, y: f64, loc := #caller_location) {
+	found := 0
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		// The sidebar names the screen too.
+		if label.text != text || label.baseline.x < 200 {continue}
+		found += 1
+		testing.expect_value(t, label.baseline.x, x, loc = loc)
+		testing.expect_value(t, label.baseline.y, y, loc = loc)
+	}
+	testing.expectf(t, found == 1, "%q drawn %d times", text, found, loc = loc)
+}
+
+// The header of the profile p000 in a window of this width. The colors, the
+// first control, come below it: 64 + 27, and 40 more under stacked lines.
+@(private = "file")
+header_drawn :: proc(t: ^testing.T, r: ^Rig, width: f64, legacy, stacked: bool, loc := #caller_location) {
+	draw(t, r, width)
+	text_at(t, r, "Settings", 224, 30, loc = loc)
+	text_at(t, r, "Profile p000, revision 7", 224, 50, loc = loc)
+	text_at(t, r, "Web console colors", 224, 131 if stacked else 91, loc = loc)
+	if !legacy {
+		testing.expect(t, !drawn(r, LEGACY_SETTINGS) && !drawn(r, LEGACY_REGISTRIES), loc = loc)
+		return
+	}
+	x, y := f64(224), f64(70)
+	if !stacked {x, y = 1036, 30}
+	text_at(t, r, "~/.riela: its profile settings are ignored.", x, y, loc = loc)
+	text_at(t, r, "Registry lookup can still use ~/.riela.", x, y + 20, loc = loc)
 }
 
 // ---- health and writes -------------------------------------------------------
@@ -1247,22 +1393,47 @@ settings_bytes :: proc(loc: ^lc.Locator, buf: ^[lc.MAX_SETTINGS_BYTES + 1]u8) ->
 	return n, ended && closed && n >= 1 && n <= lc.MAX_SETTINGS_BYTES
 }
 
-// The real path, since localconfig refuses linked spellings.
+// A new private folder below TMPDIR, by its real path since localconfig refuses
+// linked spellings. made false: there is no path, and none may be built from it.
 @(private = "file")
-new_home :: proc(t: ^testing.T) -> string {
+make_home :: proc(a: mem.Allocator) -> (home: string, made: bool) {
 	base := posix.getenv("TMPDIR")
-	if base == nil {testing.fail_now(t, "TMPDIR is required")}
-	resolved: [1024]u8
-	if posix.realpath(base, raw_data(resolved[:])) == nil {testing.fail_now(t, "TMPDIR is unresolved")}
-	buf: [1100]u8
-	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/set.XXXXXX", string(cstring(raw_data(resolved[:])))))
-	if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create the private directory")}
-	return strings.clone(string(buf[:n]), context.temp_allocator)
+	resolved: [posix.PATH_MAX]u8
+	if base == nil || posix.realpath(base, raw_data(resolved[:])) == nil {return "", false}
+	buf: [posix.PATH_MAX]u8
+	spelled := fmt.bprintf(buf[:len(buf) - 1], "%s/set.XXXXXX", string(cstring(raw_data(resolved[:]))))
+	// A spelling that fills the buffer may be cut.
+	if len(spelled) >= len(buf) - 1 || posix.mkdtemp(raw_data(buf[:])) == nil {return "", false}
+	copied, err := strings.clone(string(cstring(raw_data(buf[:]))), a)
+	if err != nil || copied == "" {return "", false}
+	return copied, true
+}
+
+// Runs with a new home, or not at all.
+@(private = "file")
+with_home :: proc(a: mem.Allocator, user: rawptr, run: proc(user: rawptr, home: string)) -> bool {
+	home, made := make_home(a)
+	if !made {return false}
+	run(user, home)
+	return true
 }
 
 @(test)
 native_profiles :: proc(t: ^testing.T) {
-	home := new_home(t)
+	// A home whose copy fails starts nothing.
+	calls := 0
+	count :: proc(user: rawptr, home: string) {(^int)(user)^ += 1}
+	testing.expect(t, !with_home(mem.Allocator{procedure = no_memory}, &calls, count))
+	testing.expect_value(t, calls, 0)
+	testing.expect(t, with_home(context.temp_allocator, &calls, count))
+	testing.expect_value(t, calls, 1)
+
+	testing.expect(t, with_home(context.temp_allocator, t, native_case), "no private home")
+}
+
+@(private = "file")
+native_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
 	observed, observed_err := new(screenprofiles.Observed)
 	if !testing.expect(t, observed_err == nil) {return}
 	defer free(observed)

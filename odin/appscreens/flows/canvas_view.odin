@@ -220,7 +220,7 @@ draw_workflow :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, d
 	theme := v.theme
 	x := a.detail.left + 16
 	width := max(a.detail.width - 32, 0)
-	index, found := workflow_index(data, s.selected[.Workflows])
+	index, found := selected_index(s, data, .Workflows)
 	if !found {
 		appshell.frame_label(f, "Select a workflow to see its steps.", .Body, x, a.detail.top + 27, width, theme.ink_secondary)
 		return
@@ -234,17 +234,25 @@ draw_workflow :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, d
 		n := len(g.steps)
 		text = fmt.bprintf(facts[:], "Version %d, %d %s", row.sequence, n, "step" if n == 1 else "steps")
 	}
+	starved := data.starved == row.key
+	// A graph read earlier stays drawn while a newer read waits for memory.
+	noted: [128]u8
+	if starved && usable {text = fmt.bprintf(noted[:], "%s. %s", text, NO_MEMORY)}
 	appshell.frame_label(f, text, .Small, x, v.area.top + 104, width, theme.ink_secondary)
 	if !usable {
 		if s.full {
 			appshell.frame_label(f, "Too many requests are waiting. Try again.", .Body, x, a.canvas.top + 27, width, theme.coral)
-		} else if data.graph.key == row.key && data.graph.problem != "" {
+		} else if starved {
+			appshell.frame_label(f, NO_MEMORY, .Body, x, a.canvas.top + 27, width, theme.coral)
+		} else if data.graph.key == row.key && data.graph.row_sequence == row.sequence && data.graph.problem != "" {
 			appshell.frame_label(f, data.graph.problem, .Body, x, a.canvas.top + 27, width, theme.coral)
 		} else {
 			appshell.frame_label(f, "Loading…", .Body, x, a.canvas.top + 27, width, theme.ink_secondary)
 		}
 		return
 	}
+	// A resize brings no data: the view is fitted before it is drawn.
+	fit_view(s, v, g)
 	draw_controls(s, v, f, a)
 
 	visible_steps := 0
@@ -271,6 +279,8 @@ draw_workflow :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, d
 		}
 		appshell.frame_label(f, line, .Small, at_x, at_y, max(a.overview.left - at_x - 16, 200) if !s.hide_map else 200, theme.coral)
 	}
+	// No advice while the switch is known only for another version.
+	if data.graph.unsure {return}
 	foot: [256]u8
 	command := ""
 	if data.graph.active {

@@ -33,17 +33,40 @@ PAGES :: 41 // 41 * 100 >= the catalog's limit of 4096
 @(private = "file")
 PAGE :: 100 // the largest page of catalog.read
 
+// An open catalog: the two folders and the owner over them.
+@(private)
+Catalog :: struct {
+	config, store: i32, // descriptors, -1 when closed
+	owner:         catalog.Owner,
+	open:          bool,
+}
+
+// What became of a catalog whose owner refused to close.
+@(private)
+Held :: enum u8 {
+	None,
+	Refused, // busy: its connection is as before, so closing is tried again
+	Terminal, // kept until the process ends; nothing of it is closed again
+}
+
 // home is borrowed from Env, which outlives the hub; real and db are owned.
 Native :: struct {
-	home:      string, // lifetime: borrowed from Env
-	real:      string, // realpath of HOME, "" when it cannot be resolved
-	db:        string, // the package database path
-	allocator: mem.Allocator,
+	home:        string, // lifetime: borrowed from Env
+	real:        string, // realpath of HOME, "" when it cannot be resolved
+	db:          string, // the package database path
+	allocator:   mem.Allocator,
+	// The one catalog that could not be closed. No other is opened while held is
+	// not None. It is kept here, not in the reader's scratch, which is reset.
+	kept:        Catalog,
+	held:        Held,
+	close_owner: proc(o: ^catalog.Owner) -> catalog.Error, // catalog.close
+	close_folder: proc(fd: i32) -> bool, // once for each folder of a catalog
+	opens:       int, // catalogs opened
 }
 
 @(private)
 native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
-	n^ = {home = home, allocator = a}
+	n^ = {home = home, allocator = a, close_owner = catalog.close, close_folder = close_descriptor}
 	if !strings.has_prefix(home, "/") {return true}
 	buf: [posix.PATH_MAX]u8
 	typed: [posix.PATH_MAX]u8
@@ -64,9 +87,21 @@ native_open :: proc(n: ^Native, home: string, a: mem.Allocator) -> bool {
 
 @(private)
 native_close :: proc(n: ^Native) {
+	// A last try. A source close returns nothing, so what failed goes to stderr.
+	switch release_kept(n) {
+	case "":
+	case FOLDERS_UNCLOSED: fmt.eprintln(FOLDERS_UNCLOSED)
+	case: fmt.eprintln("A workflow catalog stays open until the process ends.")
+	}
 	delete(n.real, n.allocator)
 	delete(n.db, n.allocator)
 	n.real, n.db = "", ""
+}
+
+// Read-only folders: a failed close is not repeated, the number may be gone.
+@(private = "file")
+close_descriptor :: proc(fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
 }
 
 // The CLI's rule: NOKO_DB_PATH wins when it is absolute, with its existing
@@ -135,13 +170,6 @@ stamp :: proc(user: rawptr, part: Part) -> (out: Stamp) {
 // ---- the catalog -------------------------------------------------------------
 
 @(private = "file")
-Catalog :: struct {
-	config, store: i32, // descriptors, -1 when closed
-	owner:         catalog.Owner,
-	open:          bool,
-}
-
-@(private = "file")
 refusal_text :: proc(why: approot.Refusal, a: mem.Allocator) -> string {
 	text := fmt.aprintf("The workflow catalog cannot be used: %s %s.", why.part, approot.cause_text(why.cause), allocator = a)
 	return text if text != "" else NO_MEMORY
@@ -176,26 +204,25 @@ open_text :: proc(e: catalog.Error) -> string {
 // Reading creates nothing. exists is false when there is no catalog, which is no
 // problem. Never waits for a busy catalog.
 @(private = "file")
-catalog_open :: proc(c: ^Catalog, home: string, a: mem.Allocator) -> (exists: bool, problem: string) {
+catalog_open :: proc(n: ^Native, c: ^Catalog, a: mem.Allocator) -> (exists: bool, problem: string) {
 	c^ = {config = -1, store = -1}
+	if kept := release_kept(n); kept != "" {return false, kept}
+	home := n.home
 	absent: bool
 	c.config, absent, problem = area_open(home, .Catalog_Config, a)
 	if problem != "" || absent {return false, problem}
 	c.store, absent, problem = area_open(home, .Catalog_Store, a)
 	if problem != "" || absent {
-		catalog_close(c)
-		return false, problem
+		unclosed := close_folders(n, c)
+		return false, unclosed if unclosed != "" else problem
 	}
 	authority := present(c.config, "catalog.authority")
 	database := present(c.store, "catalog.sqlite")
-	if !authority && !database {
-		catalog_close(c)
-		return false, ""
-	}
+	if !authority && !database {return false, close_folders(n, c)}
 	cs, ds: posix.stat_t
 	if posix.fstat(posix.FD(c.config), &cs) != .OK || posix.fstat(posix.FD(c.store), &ds) != .OK {
-		catalog_close(c)
-		return false, "The workflow catalog cannot be read."
+		unclosed := close_folders(n, c)
+		return false, unclosed if unclosed != "" else "The workflow catalog cannot be read."
 	}
 	root := catalog.Verified_Root {
 		store_fd = c.store, config_fd = c.config, device = u64(ds.st_dev), inode = u64(ds.st_ino),
@@ -203,23 +230,68 @@ catalog_open :: proc(c: ^Catalog, home: string, a: mem.Allocator) -> (exists: bo
 	}
 	owner, err := catalog.open(root, .Existing, a)
 	if err != .None {
-		catalog_close(c)
-		return false, open_text(err)
+		unclosed := close_folders(n, c)
+		return false, unclosed if unclosed != "" else open_text(err)
 	}
 	c.owner, c.open = owner, true
+	n.opens += 1
 	return true, ""
 }
 
-// The owner is closed first. A failed close keeps its descriptors, and ours.
+// Each folder is tried once, the second also after the first failed. A number
+// whose close failed may be gone, so both are forgotten.
 @(private = "file")
-catalog_close :: proc(c: ^Catalog) -> (problem: string) {
+close_folders :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
+	if c.store >= 0 && !n.close_folder(c.store) {problem = FOLDERS_UNCLOSED}
+	if c.config >= 0 && !n.close_folder(c.config) {problem = FOLDERS_UNCLOSED}
+	c.config, c.store = -1, -1
+	return
+}
+
+@(private)
+CLOSE_REFUSED :: "The workflow catalog could not be closed. Noko tries again."
+
+@(private)
+CLOSE_FAILED :: "The workflow catalog could not be closed. Restart Noko."
+
+// Nothing is held after it: the owner is closed.
+@(private)
+FOLDERS_UNCLOSED :: "A workflow catalog folder could not be closed."
+
+// Closes the owner, then the folders under it. A refused owner keeps everything
+// and moves into n. Only Busy, which leaves the connection open, is tried
+// again: after any other failure a descriptor may already be gone, so nothing is
+// closed a second time.
+@(private = "file")
+catalog_close :: proc(n: ^Native, c: ^Catalog) -> (problem: string) {
 	if c.open {
-		if catalog.close(&c.owner) != .None {return "The workflow catalog cannot be read."}
+		if err := n.close_owner(&c.owner); err != .None {
+			// At most one is held: catalog_open refuses while one is.
+			n.kept, n.held = c^, .Refused if err == .Busy else .Terminal
+			c^ = {config = -1, store = -1}
+			return CLOSE_REFUSED if n.held == .Refused else CLOSE_FAILED
+		}
 		c.open = false
 	}
-	if c.store >= 0 {_ = posix.close(posix.FD(c.store))}
-	if c.config >= 0 {_ = posix.close(posix.FD(c.config))}
-	c.config, c.store = -1, -1
+	return close_folders(n, c)
+}
+
+// "" when no catalog is held any more and its folders closed.
+@(private)
+release_kept :: proc(n: ^Native) -> (problem: string) {
+	switch n.held {
+	case .None:
+	case .Terminal: return CLOSE_FAILED
+	case .Refused:
+		if err := n.close_owner(&n.kept.owner); err != .None {
+			if err == .Busy {return CLOSE_REFUSED}
+			n.held = .Terminal
+			return CLOSE_FAILED
+		}
+		n.kept.open = false
+		n.held = .None
+		return close_folders(n, &n.kept)
+	}
 	return ""
 }
 
@@ -257,12 +329,12 @@ workflows :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, problem := catalog_open(&c, n.home, a)
+	exists, problem := catalog_open(n, &c, a)
 	if problem != "" || !exists {return nil, problem}
 	found, failed := list_pages(&c, a)
-	closed := catalog_close(&c)
+	// A catalog that stays open is reported even after a failed read.
+	if closed := catalog_close(n, &c); closed != "" {return nil, closed}
 	if failed != "" {return nil, failed}
-	if closed != "" {return nil, closed}
 	return found, ""
 }
 
@@ -271,13 +343,13 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 	n := (^Native)(user)
 	context.allocator = a
 	c: Catalog
-	exists, problem := catalog_open(&c, n.home, a)
+	exists, problem := catalog_open(n, &c, a)
 	if problem != "" {return {}, problem}
 	if !exists {return {}, "This workflow is no longer registered."}
 	caller := CALLER
 	caller.source = true
 	detail, e := catalog.detail_inputs(&c.owner, caller, id, {}, true, {}, a)
-	closed := catalog_close(&c)
+	if closed := catalog_close(n, &c); closed != "" {return {}, closed}
 	#partial switch e {
 	case .None:
 	case .Missing: return {}, "This workflow is no longer registered."
@@ -286,8 +358,31 @@ definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, s
 		return {}, text if text != "" else NO_MEMORY
 	case: return {}, "The steps of this workflow cannot be read."
 	}
-	if closed != "" {return {}, closed}
 	return Definition{bytes = detail.bytes, sequence = detail.sequence, active = detail.active}, ""
+}
+
+// The head alone: no source is read and no plan compiled. Only a workflow of the
+// user that is in the catalog has a switch.
+@(private = "file")
+activation :: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activation, problem: string) {
+	n := (^Native)(user)
+	context.allocator = a
+	c: Catalog
+	exists, opened := catalog_open(n, &c, a)
+	if opened != "" {return {}, opened}
+	if !exists {return {}, ""}
+	found, e := catalog.registry_detail(&c.owner, CALLER, id, false, a)
+	if closed := catalog_close(n, &c); closed != "" {return {}, closed}
+	#partial switch e {
+	case .None: return {active = found.head.active, known = true, sequence = found.head.sequence}, ""
+	case .Missing: return {}, ""
+	}
+	return {}, "The workflow catalog cannot be read."
+}
+
+@(private = "file")
+owner_waits :: proc(user: rawptr) -> bool {
+	return (^Native)(user).held == .Refused
 }
 
 // ---- the package store -------------------------------------------------------
@@ -397,7 +492,7 @@ install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -
 }
 
 native_store :: proc(n: ^Native) -> Store {
-	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, packages = packages, install = install_package}
+	return Store{user = n, stamp = stamp, workflows = workflows, definition = definition, activation = activation, held = owner_waits, packages = packages, install = install_package}
 }
 
 // ---- the source --------------------------------------------------------------

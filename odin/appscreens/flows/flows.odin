@@ -77,11 +77,14 @@ Step :: struct {
 	place: flowcanvas.Place,
 }
 
+// The graph belongs to the version row_sequence of the workflow key: it is shown
+// under no other row.
 Graph :: struct {
 	key:          u64, // of the workflow; 0: none asked for
 	row_sequence: i64, // the row's sequence when this was read
 	sequence:     i64,
 	active:       bool,
+	unsure:       bool, // the switch is now read for another version: no advice
 	problem:      string, // no steps when set
 	entry:        int,
 	world:        flowcanvas.Size,
@@ -112,6 +115,10 @@ Data :: struct {
 	workflows:     []Workflow, // by id
 	packages:      []Package, // by name
 	more_packages: bool, // over MAX_PACKAGES
+	installed:     int, // packages with an installed version
+	offered:       int, // packages a registry names
+	wanted:        u64, // the workflow the reader reads the graph of; 0 none
+	starved:       u64, // the workflow whose graph waits for memory; 0 none
 	graph:         Graph,
 	result:        Result, // of the last install
 }
@@ -158,6 +165,13 @@ Definition :: struct {
 	active:   bool,
 }
 
+// The switch of one workflow. known false: it has no switch or is gone, so what
+// was read stays. sequence is the version the answer is of.
+Activation :: struct {
+	active, known: bool,
+	sequence:      i64,
+}
+
 Listing :: enum u8 {
 	Installed,
 	Offered,
@@ -175,6 +189,11 @@ Store :: struct {
 	stamp:      proc(user: rawptr, part: Part) -> Stamp,
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
+	// Whether one workflow is switched on now.
+	activation: proc(user: rawptr, id: string, a: mem.Allocator) -> (now: Activation, problem: string),
+	// True while a catalog that refused to close waits to be closed again. The
+	// next call that opens the catalog closes it first.
+	held:       proc(user: rawptr) -> bool,
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
 	// version is the one the offer showed, "" when it showed none: a package of
 	// that name with another version is refused.

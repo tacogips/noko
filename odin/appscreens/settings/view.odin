@@ -20,6 +20,10 @@ PROBLEM_HEIGHT :: f32(32)
 @(private)
 COLORS :: f32(44)
 @(private)
+COLORS_STACKED :: f32(80) // the color buttons below their label
+@(private)
+COLORS_WIDTH :: f32(552) // 24, the label up to 200, three buttons (304) and 24
+@(private)
 FOLDERS :: f32(56)
 @(private)
 WORKERS :: f32(76)
@@ -31,6 +35,19 @@ BAR :: appshell.BAR_HEIGHT
 ROW :: f32(36)
 @(private)
 BUTTON :: f32(140)
+@(private)
+NOTICES :: f32(40) // the ~/.riela lines below the profile, without room beside it
+@(private)
+NOTICE_WIDTH :: f32(320)
+@(private)
+PROFILE_WIDTH :: f32(240) // the least left for the profile line beside them
+
+// Profile settings are read from ~/.noko alone. The package commands still read
+// the registry file of ~/.riela while ~/.noko has none.
+@(private)
+LEGACY_SETTINGS :: "~/.riela: its profile settings are ignored."
+@(private)
+LEGACY_REGISTRIES :: "Registry lookup can still use ~/.riela."
 
 @(private)
 KIND_ROW :: u8(1)
@@ -195,9 +212,36 @@ workers_key :: proc "contextless" (enabled: bool, count: u8) -> u64 {
 	return u64(count) | (8 if enabled else 0)
 }
 
+// The ~/.riela lines stand beside the title while the profile line keeps room:
+// 24 margin, the profile, 20 between, the lines and 24 margin.
+@(private)
+notices_beside :: proc "contextless" (area: ui.Rect) -> bool {
+	return area.width >= PROFILE_WIDTH + NOTICE_WIDTH + 68
+}
+
+// The color buttons stand beside their label while all three fit.
+@(private)
+colors_beside :: proc "contextless" (area: ui.Rect) -> bool {
+	return area.width >= COLORS_WIDTH
+}
+
+// Only a section with buttons needs the second line.
+@(private)
+colors_height :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	if has && data.profiles.has_settings && !colors_beside(v.area) {return COLORS_STACKED}
+	return COLORS
+}
+
+// The title, the profile line and, when they do not fit beside, the two lines.
+@(private)
+header_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	if has && data.profiles.legacy && !notices_beside(v.area) {return HEADER + NOTICES}
+	return HEADER
+}
+
 @(private)
 top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
-	top := v.area.top + HEADER
+	top := v.area.top + header_of(v, data, has)
 	if has && data.profiles.state == .Refused {
 		top += PROBLEM_HEIGHT
 	} else if appshell.view_problem(v) != "" {
@@ -209,7 +253,7 @@ top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
 @(private)
 list_area :: proc(v: ^appshell.View) -> ui.Rect {
 	data, ok := data_of(v)
-	top := top_of(v, data, ok) + COLORS + FOLDERS + WORKERS + TITLE
+	top := top_of(v, data, ok) + colors_height(v, data, ok) + FOLDERS + WORKERS + TITLE
 	return {v.area.left, top, v.area.width, max(v.area.top + v.area.height - BAR - top, 0)}
 }
 
@@ -234,8 +278,10 @@ draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32
 		title: string,
 	}
 	choices := [3]Choice{{.System, "System"}, {.Light, "Light"}, {.Dark, "Dark"}}
+	at := [2]f32{x + 200, top + 6}
+	if !colors_beside(v.area) {at = {x, top + 40}}
 	for choice, i in choices {
-		r := ui.Rect{x + 200 + f32(i) * 104, top + 6, 96, 32}
+		r := ui.Rect{at.x + f32(i) * 104, at.y, 96, 32}
 		chosen := stored == choice.color
 		key := screenfence.key_make(data.stamp, int(choice.color))
 		button(f, r, {KIND_COLOR, key}, choice.title, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
@@ -354,24 +400,35 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 		return
 	}
 	part := &data.profiles
+	beside := notices_beside(area)
 	if part.state != .Refused {
 		text: [128]u8
 		name := lc.name_string(&part.names[part.active])
 		sub := fmt.bprintf(text[:], "Profile %s, revision %d", name, part.settings_revision)
 		if !part.has_settings {sub = fmt.bprintf(text[:], "Profile %s", name)}
-		appshell.frame_label(f, sub, .Small, x, area.top + 50, width - 340, theme.ink_secondary)
+		room := width - NOTICE_WIDTH - 20 if part.legacy && beside else width
+		appshell.frame_label(f, sub, .Small, x, area.top + 50, room, theme.ink_secondary)
 	}
 	if part.legacy {
-		appshell.frame_label(f, "~/.riela is present. Noko does not read it.", .Small, area.left + area.width - 344, area.top + 50, 320, theme.ink_secondary)
+		// Beside the title, else below the profile line.
+		at := [2]f32{x, area.top + 70}
+		room := width
+		if beside {
+			at = {area.left + area.width - NOTICE_WIDTH - 24, area.top + 30}
+			room = NOTICE_WIDTH
+		}
+		appshell.frame_label(f, LEGACY_SETTINGS, .Small, at.x, at.y, room, theme.ink_secondary)
+		appshell.frame_label(f, LEGACY_REGISTRIES, .Small, at.x, at.y + 20, room, theme.ink_secondary)
 	}
+	header := header_of(v, data, ok)
 	if part.state == .Refused {
-		appshell.frame_label(f, string(part.problem.text[:part.problem.n]), .Body, x, area.top + HEADER + 21, width, theme.coral)
+		appshell.frame_label(f, string(part.problem.text[:part.problem.n]), .Body, x, area.top + header + 21, width, theme.coral)
 	} else if problem != "" {
-		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 21, width, theme.coral)
+		appshell.frame_label(f, problem, .Body, x, area.top + header + 21, width, theme.coral)
 	}
 	top := top_of(v, data, ok)
 	draw_colors(v, f, data, top)
-	top += COLORS
+	top += colors_height(v, data, ok)
 	draw_folders(v, f, data, top)
 	top += FOLDERS
 	draw_workers(s, v, f, &data.workers, top)

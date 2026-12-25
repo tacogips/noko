@@ -4,13 +4,18 @@ package flows_screen
 
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import approot "../../approot"
+import catalog "../../catalog"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
+import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
 
 // ---- the fake store ----------------------------------------------------------
@@ -40,10 +45,23 @@ Fake :: struct {
 	stamps:                    [Part]u64,
 	calls:                     [Part]int,
 	definitions, installs:     int,
+	definition_sequence:       i64, // of the steps returned; 0: the listed one
+	off:                       bool, // the workflows are switched off
+	activations:               int,
+	activation_sequence:       i64, // the version the switch is read for; 0: the listed one
+	deny_list, deny_definition: bool, // that copy gets no memory
 	report, warning, refusal:  string,
 	installs_change_installed: bool,
 	install_version:           [32]u8, // of the last install
 	install_version_n:         int,
+}
+
+@(private = "file")
+FAKE_NO_MEMORY :: "fake: no memory"
+
+@(private = "file")
+no_memory :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
 }
 
 @(private = "file")
@@ -56,7 +74,9 @@ fake_workflows :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
 	f := (^Fake)(user)
 	f.calls[.Workflows] += 1
 	if f.problems[.Workflows] != "" {return nil, f.problems[.Workflows]}
-	out := make([]Found, len(f.ids), a)
+	memory := mem.Allocator{procedure = no_memory} if f.deny_list else a
+	out, err := make([]Found, len(f.ids), memory)
+	if err != nil {return nil, FAKE_NO_MEMORY}
 	copy(out, f.ids[:])
 	return out, ""
 }
@@ -66,9 +86,35 @@ fake_definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definiti
 	f := (^Fake)(user)
 	f.definitions += 1
 	if f.definition_problem != "" {return {}, f.definition_problem}
-	bytes := make([]u8, len(f.source), a)
+	memory := mem.Allocator{procedure = no_memory} if f.deny_definition else a
+	bytes, err := make([]u8, len(f.source), memory)
+	if err != nil {return {}, FAKE_NO_MEMORY}
 	copy(bytes, f.source)
-	return {bytes = bytes, sequence = 1, active = true}, ""
+	sequence := f.definition_sequence
+	if sequence == 0 {
+		for row in f.ids {
+			if row.id == id {sequence = row.sequence}
+		}
+	}
+	return {bytes = bytes, sequence = sequence, active = !f.off}, ""
+}
+
+@(private = "file")
+fake_activation :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Activation, string) {
+	f := (^Fake)(user)
+	f.activations += 1
+	sequence := f.activation_sequence
+	if sequence == 0 {
+		for row in f.ids {
+			if row.id == id {sequence = row.sequence}
+		}
+	}
+	return {active = !f.off, known = true, sequence = sequence}, ""
+}
+
+@(private = "file")
+fake_held :: proc(user: rawptr) -> bool {
+	return false
 }
 
 @(private = "file")
@@ -96,7 +142,7 @@ fake_install :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (
 
 @(private = "file")
 store_of :: proc(f: ^Fake) -> Store {
-	return {user = f, stamp = fake_stamp, workflows = fake_workflows, definition = fake_definition, packages = fake_packages, install = fake_install}
+	return {user = f, stamp = fake_stamp, workflows = fake_workflows, definition = fake_definition, activation = fake_activation, held = fake_held, packages = fake_packages, install = fake_install}
 }
 
 @(private = "file")
@@ -104,11 +150,27 @@ fake_done :: proc(f: ^Fake) {
 	delete(f.ids)
 }
 
+// Adds rows to the fake. False, and a failed test, when one did not fit.
 @(private = "file")
-opened :: proc(t: ^testing.T, f: ^Fake) -> ^Reader {
-	r, ok := reader_open(store_of(f), context.allocator)
-	testing.expect(t, ok)
-	return r
+seed :: proc(t: ^testing.T, f: ^Fake, rows: ..Found, loc := #caller_location) -> bool {
+	for row in rows {
+		n, err := append(&f.ids, row)
+		if !testing.expect(t, err == nil && n == 1, "the fixture row was not added", loc = loc) {return false}
+	}
+	return true
+}
+
+// A reader over the fake, or ok false and nothing kept.
+@(private = "file")
+open_fake :: proc(f: ^Fake, a := context.allocator) -> (^Reader, bool) {
+	return reader_open(store_of(f), a)
+}
+
+@(private = "file")
+opened :: proc(t: ^testing.T, f: ^Fake, a := context.allocator, loc := #caller_location) -> (^Reader, bool) {
+	r, ok := open_fake(f, a)
+	testing.expect(t, ok, "the reader did not open", loc = loc)
+	return r, ok
 }
 
 // One read with its data, which is nil unless something was published.
@@ -121,9 +183,11 @@ read :: proc(r: ^Reader, full := false) -> (status: appmodel.Read_Status, data: 
 	return
 }
 
-// Reads until nothing is left to read; the last published data, or nil.
+// Reads until nothing is left to read: the last published data, or nil when
+// nothing was. ok false, and a failed test, when a read failed or More never
+// ended.
 @(private = "file")
-settle :: proc(r: ^Reader, full := false) -> (data: ^Data) {
+settle :: proc(t: ^testing.T, r: ^Reader, full := false, loc := #caller_location) -> (data: ^Data, ok: bool) {
 	status, first := read(r, full)
 	data = first
 	for _ in 0 ..< 20 {
@@ -132,6 +196,7 @@ settle :: proc(r: ^Reader, full := false) -> (data: ^Data) {
 		status, next = read(r)
 		if next != nil {data = next}
 	}
+	ok = testing.expectf(t, status == .Published || status == .Unchanged, "the reads ended %v", status, loc = loc)
 	return
 }
 
@@ -157,6 +222,7 @@ offer_named :: proc(data: ^Data, name: string) -> u64 {
 // The offer of a name in the reader's own rows.
 @(private = "file")
 merged_offer :: proc(r: ^Reader, name: string) -> u64 {
+	if r.merged == nil {return 0}
 	for row in r.merged.packages {
 		if row.name == name {return row.offer}
 	}
@@ -275,17 +341,21 @@ act :: proc(r: ^Reader, verb: u8, key: u64) -> u8 {
 first_read_in_parts :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Installed = INSTALLED_APP, .Offered = OFFER_APP}}
 	defer fake_done(&f)
-	append(&f.ids, Found{"daily", 1})
-	r := opened(t, &f)
+	if !seed(t, &f, Found{"daily", 1}) {return}
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	status, data := read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.More)
+	if !testing.expect(t, data != nil) {return}
 	testing.expect(t, data.notes[.Workflows].ready && !data.notes[.Installed].ready && !data.notes[.Offered].ready)
 	status, data = read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.More)
+	if !testing.expect(t, data != nil) {return}
 	testing.expect(t, data.notes[.Installed].ready && !data.notes[.Offered].ready)
 	status, data = read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, data != nil) {return}
 	testing.expect(t, data.notes[.Offered].ready)
 	testing.expect_value(t, f.calls, [Part]int{.Workflows = 1, .Installed = 1, .Offered = 1})
 }
@@ -294,24 +364,111 @@ first_read_in_parts :: proc(t: ^testing.T) {
 unchanged_costs_nothing :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Installed = INSTALLED_APP, .Offered = OFFER_APP}}
 	defer fake_done(&f)
-	append(&f.ids, Found{"daily", 1})
-	r := opened(t, &f)
+	if !seed(t, &f, Found{"daily", 1}) {return}
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	settle(r)
+	if _, ok := settle(t, r); !ok {return}
 	for _ in 0 ..< 10 {
 		status, _ := read(r)
 		testing.expect_value(t, status, appmodel.Read_Status.Unchanged)
 	}
 	testing.expect_value(t, f.calls, [Part]int{.Workflows = 1, .Installed = 1, .Offered = 1})
+
+	// An idle read finds the selection without a search, first and last alike.
+	for count in ([2]int{100, 4096}) {
+		if !idle_selection(t, count) {return}
+	}
+}
+
+// Reads with nothing new: at most one workflow row is looked at, and the store
+// is asked for nothing.
+@(private = "file")
+idle_is_bounded :: proc(t: ^testing.T, f: ^Fake, r: ^Reader, loc := #caller_location) -> bool {
+	calls, definitions, activations := f.calls, f.definitions, f.activations
+	for _ in 0 ..< 3 {
+		r.visits = 0
+		status, _ := read(r)
+		testing.expect_value(t, status, appmodel.Read_Status.Unchanged, loc = loc)
+		if !testing.expectf(t, r.visits == 1, "an idle read looked at %d rows", r.visits, loc = loc) {return false}
+	}
+	testing.expect_value(t, f.calls, calls, loc = loc)
+	testing.expect_value(t, f.definitions, definitions, loc = loc)
+	testing.expect_value(t, f.activations, activations, loc = loc)
+	return true
+}
+
+// Selects the row named id and reads its graph. 0: it failed.
+@(private = "file")
+select_named :: proc(t: ^testing.T, r: ^Reader, data: ^Data, id: string, loc := #caller_location) -> u64 {
+	key := key_named(data, id)
+	if !testing.expect(t, key != 0, loc = loc) {return 0}
+	testing.expect_value(t, act(r, VERB_SHOW, key), u8(Act_Code.Done), loc = loc)
+	shown, ok := settle(t, r, loc = loc)
+	if !ok || !testing.expect(t, shown != nil && shown.graph.key == key, loc = loc) {return 0}
+	return key
+}
+
+@(private = "file")
+idle_selection :: proc(t: ^testing.T, count: int) -> bool {
+	f := Fake{source = DAILY}
+	defer fake_done(&f)
+	// Named w0000 up, so that the order of the rows is the order here.
+	for i in 0 ..< count {
+		if !seed(t, &f, Found{fmt.tprintf("w%04d", i), 1}) {return false}
+	}
+	r, ready := opened(t, &f)
+	if !ready {return false}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == count) {return false}
+	last := fmt.tprintf("w%04d", count - 1)
+	for id in ([2]string{"w0000", last}) {
+		data, ok = settle(t, r, full = true)
+		if !ok {return false}
+		// A full read that found nothing new publishes nothing.
+		key: u64
+		for row in r.parts[.Workflows].bundle.workflows {
+			if row.id == id {key = row.key}
+		}
+		if !testing.expect(t, key != 0 && act(r, VERB_SHOW, key) == u8(Act_Code.Done)) {return false}
+		if _, shown := settle(t, r); !shown {return false}
+		if !testing.expect(t, r.graph != nil && r.graph.graph.key == key) {return false}
+		if !idle_is_bounded(t, &f, r) {return false}
+	}
+	// Moved: without the first row the selected last one is one place up. (One
+	// more row would pass the limit of 4096.)
+	ordered_remove(&f.ids, 0)
+	f.stamps[.Workflows] += 1
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == count - 1) {return false}
+	key := key_named(data, last)
+	testing.expect_value(t, data.wanted, key)
+	testing.expect_value(t, data.graph.key, key)
+	if !idle_is_bounded(t, &f, r) {return false}
+	// Removed: nothing is wanted. Back: a click finds the row again.
+	ordered_remove(&f.ids, len(f.ids) - 1)
+	f.stamps[.Workflows] += 1
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == count - 2) {return false}
+	testing.expect_value(t, data.wanted, u64(0))
+	testing.expect_value(t, data.graph.key, u64(0))
+	if !seed(t, &f, Found{last, 1}) {return false}
+	f.stamps[.Workflows] += 1
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return false}
+	if !testing.expect_value(t, select_named(t, r, data, last), key) {return false}
+	return idle_is_bounded(t, &f, r)
 }
 
 @(test)
 stamp_reads_one_part :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Installed = INSTALLED_APP, .Offered = OFFER_APP}}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	settle(r)
+	if _, ok := settle(t, r); !ok {return}
 	f.stamps[.Installed] += 1
 	status, _ := read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.Unchanged)
@@ -322,13 +479,15 @@ stamp_reads_one_part :: proc(t: ^testing.T) {
 failure_keeps_rows :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Installed = INSTALLED_APP}}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	settle(r) // one installed row
+	if _, ok := settle(t, r); !ok {return} // one installed row
 	f.problems[.Installed] = "boom"
 	f.stamps[.Installed] += 1
 	status, data := read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, data.notes[.Installed].problem, "boom")
 	testing.expect_value(t, len(data.packages), 1)
 	testing.expect_value(t, f.calls[.Installed], 2)
@@ -346,6 +505,7 @@ failure_keeps_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.calls[.Installed], 3)
 	status, data = read(r)
 	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, data.notes[.Installed].problem, "")
 	testing.expect_value(t, f.calls[.Installed], 4)
 }
@@ -354,32 +514,36 @@ failure_keeps_rows :: proc(t: ^testing.T) {
 keys_survive :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
-	append(&f.ids, Found{"b", 1}, Found{"d", 1})
-	r := opened(t, &f)
+	if !seed(t, &f, Found{"b", 1}, Found{"d", 1}) {return}
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	data := settle(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	b, d := key_named(data, "b"), key_named(data, "d")
 	testing.expect(t, b != 0 && d != 0 && b != d)
 
 	clear(&f.ids)
-	append(&f.ids, Found{"a", 1}, Found{"b", 1}, Found{"c", 1}, Found{"d", 1})
+	if !seed(t, &f, Found{"a", 1}, Found{"b", 1}, Found{"c", 1}, Found{"d", 1}) {return}
 	f.stamps[.Workflows] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	a, c := key_named(data, "a"), key_named(data, "c")
 	testing.expect_value(t, key_named(data, "b"), b)
 	testing.expect_value(t, key_named(data, "d"), d)
 	testing.expect(t, a != 0 && c != 0 && a != c && a != b && a != d && c != b && c != d)
 
 	clear(&f.ids)
-	append(&f.ids, Found{"d", 1})
+	if !seed(t, &f, Found{"d", 1}) {return}
 	f.stamps[.Workflows] += 1
-	data = settle(r)
-	testing.expect_value(t, len(data.workflows), 1)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == 1) {return}
 	testing.expect_value(t, key_named(data, "d"), d)
 
-	append(&f.ids, Found{"b", 1})
+	if !seed(t, &f, Found{"b", 1}) {return}
 	f.stamps[.Workflows] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == 2) {return}
 	testing.expect_value(t, key_named(data, "b"), b)
 	testing.expect_value(t, data.workflows[0].id, "b") // sorted by id
 }
@@ -391,12 +555,14 @@ merge_states :: proc(t: ^testing.T) {
 		.Offered = `{"packages":[{"name":"a","directory":"a","kind":"workflow","version":"1.0.0"},{"name":"b","directory":"b","kind":"workflow","version":"2.0.0"},{"name":"c","directory":"c","kind":"workflow","version":"1.0.0","title":"Cee","description":"does c","workflowIds":["one","two"],"tags":["t"]},{"name":"d","directory":"d","kind":"workflow"},{"name":"d","directory":"e","kind":"workflow"},{"name":"f","directory":"f","kind":"workflow","version":"2.0.0"},{"name":"f","directory":"g","kind":"workflow","version":"3.0.0"},{"name":"g","directory":"g","kind":"plugin"}]}`,
 	}}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	data := settle(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	names := [?]string{"a", "b", "c", "d", "e", "f", "g"}
 	states := [?]Package_State{.Installed, .Other_Version, .Offered, .Ambiguous, .Installed, .Installed, .Unsupported}
-	testing.expect_value(t, len(data.packages), len(names))
+	if !testing.expect_value(t, len(data.packages), len(names)) {return}
 	for row, i in data.packages {
 		testing.expect_value(t, row.name, names[i])
 		testing.expectf(t, row.state == states[i], "%s: %v", row.name, row.state)
@@ -409,11 +575,15 @@ merge_states :: proc(t: ^testing.T) {
 	testing.expect_value(t, data.packages[2].workflows, "one, two")
 	testing.expect_value(t, data.packages[2].tags, "t")
 	testing.expect(t, !data.more_packages)
+	// a, b, e and f are installed; a, b, c, d, f and g are offered.
+	testing.expect_value(t, data.installed, 4)
+	testing.expect_value(t, data.offered, 6)
 
 	// A listing of the wrong shape keeps the rows and says so.
 	f.listings[.Offered] = `{"packages":[{"name":1}]}`
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, data.notes[.Offered].problem, "The package list cannot be read.")
 	testing.expect_value(t, len(data.packages), len(names))
 
@@ -427,7 +597,8 @@ merge_states :: proc(t: ^testing.T) {
 	f.listings[.Offered] = cut_listing
 	f.stamps[.Installed] += 1
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, len(data.packages), 2047)
 	testing.expect_value(t, key_named(data, "z"), u64(0))
 	testing.expect(t, offer_named(data, "y") != 0)
@@ -437,13 +608,15 @@ merge_states :: proc(t: ^testing.T) {
 	// One hit fewer: the same rows, and nothing is missing any more.
 	f.listings[.Offered] = full_listing
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, len(data.packages), 2047)
 	testing.expect(t, !data.more_packages)
 	// A complete answer offers z.
 	f.listings[.Offered] = complete_listing
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, len(data.packages), 2048)
 	testing.expect(t, offer_named(data, "z") != 0)
 
@@ -460,7 +633,8 @@ merge_states :: proc(t: ^testing.T) {
 	if !testing.expect(t, strings.contains(one_name, `"directory":"z-2048"`)) {return}
 	f.listings[.Offered] = one_name
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, len(data.packages), 0)
 	testing.expect(t, data.more_packages)
 	testing.expect_value(t, count_text(text[:], data, .Packages), "Showing 0 packages. The list is incomplete.")
@@ -469,7 +643,8 @@ merge_states :: proc(t: ^testing.T) {
 	// An empty answer is an empty registry.
 	f.listings[.Offered] = EMPTY
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, len(data.packages), 0)
 	testing.expect(t, !data.more_packages)
 	testing.expect_value(t, no_packages_text(data), "No packages. Add a registry with: noko package registry add")
@@ -479,18 +654,21 @@ merge_states :: proc(t: ^testing.T) {
 graph_of_selected :: proc(t: ^testing.T) {
 	f := Fake{source = WAVE}
 	defer fake_done(&f)
-	append(&f.ids, Found{"wave", 1})
-	r := opened(t, &f)
+	if !seed(t, &f, Found{"wave", 1}) {return}
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	data := settle(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	key := key_named(data, "wave")
 	testing.expect_value(t, act(r, VERB_SHOW, key), u8(Act_Code.Done))
 	testing.expect_value(t, act(r, VERB_SHOW, 999), u8(Act_Code.Gone))
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	g := data.graph
 	testing.expect_value(t, g.key, key)
 	testing.expect_value(t, g.problem, "")
-	testing.expect_value(t, len(g.steps), 3)
+	if !testing.expect_value(t, len(g.steps), 3) {return}
 	names := [?]string{"start", "each", "end"}
 	parts := [?]Step_Part{.Plain, .Worker, .Join}
 	kinds := [?]Step_Kind{.Text, .Pass, .Pass}
@@ -500,24 +678,57 @@ graph_of_selected :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.kind, kinds[i])
 		testing.expect_value(t, s.place.layer, u16(i))
 	}
-	testing.expect_value(t, len(g.edges), 2)
+	if !testing.expect_value(t, len(g.edges), 2) {return}
 	testing.expect(t, g.edges[0] == {from = 0, to = 1} && g.edges[1] == {from = 1, to = 2})
 	testing.expect_value(t, f.definitions, 1)
 	read(r)
 	testing.expect_value(t, f.definitions, 1)
 	// The same version again is not read again; a new one is.
 	f.stamps[.Workflows] += 1
-	settle(r)
+	if _, settled := settle(t, r); !settled {return}
 	testing.expect_value(t, f.definitions, 1)
 	f.ids[0].sequence = 2
 	f.stamps[.Workflows] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, f.definitions, 2)
 	testing.expect_value(t, data.graph.row_sequence, i64(2))
+
+	// The new list is published before its graph, which is still of version 2.
+	f.ids[0].sequence = 3
+	f.stamps[.Workflows] += 1
+	f.definition_sequence = 2 // and the steps read next are the old ones
+	status, next := read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.More)
+	if !testing.expect(t, next != nil) {return}
+	if !testing.expect_value(t, len(next.workflows), 1) {return}
+	testing.expect_value(t, next.workflows[0].sequence, i64(3))
+	testing.expect_value(t, next.graph.row_sequence, i64(2))
+	_, next = read(r)
+	if !testing.expect(t, next != nil) {return}
+	testing.expect_value(t, next.graph.row_sequence, i64(3))
+	testing.expect_value(t, next.graph.problem, CHANGED_UNDER)
+	testing.expect_value(t, len(next.graph.steps), 0)
+	testing.expect_value(t, f.definitions, 3)
+	// Read again after the wait, not before.
+	f.definition_sequence = 0
+	f.source = DAILY
+	for _ in 0 ..< 4 {
+		status, _ = read(r)
+		testing.expect_value(t, status, appmodel.Read_Status.Unchanged)
+	}
+	testing.expect_value(t, f.definitions, 3)
+	_, next = read(r)
+	if !testing.expect(t, next != nil) {return}
+	testing.expect_value(t, f.definitions, 4)
+	testing.expect_value(t, next.graph.problem, "")
+	if !testing.expect_value(t, len(next.graph.steps), 1) {return}
+	testing.expect_value(t, next.graph.steps[0].name, "a")
 	// A workflow that leaves the list takes its graph along.
 	clear(&f.ids)
 	f.stamps[.Workflows] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, data.graph.key, u64(0))
 }
 
@@ -525,25 +736,30 @@ graph_of_selected :: proc(t: ^testing.T) {
 graph_refused :: proc(t: ^testing.T) {
 	f := Fake{definition_problem = "nope"}
 	defer fake_done(&f)
-	append(&f.ids, Found{"w", 1})
-	r := opened(t, &f)
+	if !seed(t, &f, Found{"w", 1}) {return}
+	left, failed := max(int), false
+	memory := Failing{context.allocator, &left, &failed}
+	r, ready := opened(t, &f, mem.Allocator{failing_proc, &memory})
+	if !ready {return}
 	defer reader_close(r)
-	data := settle(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	key := key_named(data, "w")
 	act(r, VERB_SHOW, key)
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, data.graph.key, key)
 	testing.expect_value(t, data.graph.problem, "nope")
 	testing.expect_value(t, len(data.graph.steps), 0)
 	read(r)
 	f.stamps[.Workflows] += 1
-	settle(r)
+	if _, settled := settle(t, r); !settled {return}
 	testing.expect_value(t, f.definitions, 1)
-	settle(r, full = true)
+	if _, settled := settle(t, r, full = true); !settled {return}
 	testing.expect_value(t, f.definitions, 2)
 	f.ids[0].sequence = 2
 	f.stamps[.Workflows] += 1
-	settle(r)
+	if _, settled := settle(t, r); !settled {return}
 	testing.expect_value(t, f.definitions, 3)
 
 	// A definition that does not compile has its own text.
@@ -551,9 +767,52 @@ graph_refused :: proc(t: ^testing.T) {
 	f.source = "{}"
 	f.ids[0].sequence = 3
 	f.stamps[.Workflows] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, data.graph.problem, "The steps of this workflow cannot be read.")
 	testing.expect_value(t, len(data.graph.steps), 0)
+
+	// The source is right again at the same version, and the graph of the retry
+	// click gets no memory: the request is kept and said so.
+	f.source = DAILY
+	act(r, VERB_SHOW, key)
+	calls := f.definitions
+	left = 0
+	_, data = read(r)
+	left = max(int)
+	if !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, data.starved, key)
+	testing.expect_value(t, f.definitions, calls + 1)
+	for _ in 0 ..< 4 {
+		status, _ := read(r)
+		testing.expect_value(t, status, appmodel.Read_Status.Unchanged)
+	}
+	testing.expect_value(t, f.definitions, calls + 1)
+	_, data = read(r)
+	if !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, f.definitions, calls + 2)
+	testing.expect_value(t, data.starved, u64(0))
+	testing.expect_value(t, data.graph.problem, "")
+	testing.expect_value(t, len(data.graph.steps), 1)
+
+	// A full refresh with no memory at all keeps the rows and the graph, settles,
+	// and does not spin.
+	left = 0
+	data, ok = settle(t, r, full = true)
+	if !ok || !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, data.starved, key)
+	testing.expect_value(t, len(data.workflows), 1)
+	testing.expect_value(t, len(data.graph.steps), 1)
+	testing.expect_value(t, data.notes[.Workflows].problem, NO_MEMORY)
+	for _ in 0 ..< 12 {
+		status, _ := read(r)
+		testing.expect(t, status != .More)
+	}
+	left = max(int)
+	data, ok = settle(t, r, full = true)
+	if !ok || !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, data.starved, u64(0))
+	testing.expect_value(t, data.notes[.Workflows].problem, "")
 }
 
 @(private = "file")
@@ -567,9 +826,11 @@ REPORT_THREE :: `{"command":"install","dryRun":false,"packages":[{"name":"lib","
 install_outcomes :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Offered = OFFER_APP}}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
-	data := settle(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	key := key_named(data, "app")
 	offer := offer_named(data, "app")
 	testing.expect_value(t, offer >> 32, key)
@@ -590,7 +851,8 @@ install_outcomes :: proc(t: ^testing.T) {
 		f.report, f.warning, f.refusal = c.report, c.warning, c.refusal
 		listed := f.calls[.Installed]
 		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(c.code))
-		data = settle(r)
+		data, ok = settle(t, r)
+		if !ok || !testing.expect(t, data != nil) {return}
 		testing.expect_value(t, data.result.text, c.text)
 		testing.expect_value(t, data.result.code, c.code)
 		testing.expect_value(t, data.result.key, key)
@@ -604,7 +866,8 @@ install_outcomes :: proc(t: ^testing.T) {
 install_checks_offer :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Offered = OFFER_APP, .Installed = `{"packages":[{"name":"old","version":"1.0.0"}]}`}, report = REPORT_ONE}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	variants := [?]string {
 		`{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"}]}`,
@@ -616,15 +879,13 @@ install_checks_offer :: proc(t: ^testing.T) {
 	for variant in variants {
 		f.listings[.Offered] = OFFER_APP
 		f.stamps[.Offered] += 1
-		settle(r, full = true)
-		offer: u64
-		for row in r.merged.packages {
-			if row.name == "app" {offer = row.offer}
-		}
+		if _, settled := settle(t, r, full = true); !settled {return}
+		offer := merged_offer(r, "app")
 		testing.expect(t, offer != 0)
 		f.listings[.Offered] = variant
 		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Changed))
-		data := settle(r)
+		data, ok := settle(t, r)
+		if !ok || !testing.expect(t, data != nil) {return}
 		testing.expect_value(t, data.result.text, "The registry changed. Look at it again before you install.")
 	}
 	testing.expect_value(t, f.installs, 0)
@@ -632,8 +893,9 @@ install_checks_offer :: proc(t: ^testing.T) {
 	// A row that is not offered, and a key that is none.
 	f.listings[.Offered] = OFFER_APP
 	f.stamps[.Offered] += 1
-	settle(r)
+	if _, settled := settle(t, r); !settled {return}
 	old: u64
+	if !testing.expect(t, r.merged != nil) {return}
 	for row in r.merged.packages {
 		if row.name == "old" {old = row.key}
 	}
@@ -644,16 +906,16 @@ install_checks_offer :: proc(t: ^testing.T) {
 	// An offer of an earlier version is refused even when nothing else changed.
 	f.listings[.Offered] = OFFER_APP
 	f.stamps[.Offered] += 1
-	settle(r) // the rows may be the same as before, and then nothing is published
+	if _, settled := settle(t, r); !settled {return} // the rows may be the same as before, and then nothing is published
 	first := merged_offer(r, "app")
 	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"}]}`
 	f.stamps[.Offered] += 1
-	settle(r)
+	if _, settled := settle(t, r); !settled {return}
 	second := merged_offer(r, "app")
 	testing.expect(t, first != 0 && second != 0 && first != second)
 	testing.expect_value(t, act(r, VERB_INSTALL, first), u8(Act_Code.Changed))
 	testing.expect_value(t, f.installs, 0)
-	settle(r)
+	if _, settled := settle(t, r); !settled {return}
 
 	// z was unique in a complete answer; a cut one cannot show that any more.
 	if !short_listing_reported(t) {return}
@@ -664,14 +926,16 @@ install_checks_offer :: proc(t: ^testing.T) {
 	f.listings[.Offered] = complete_listing
 	f.stamps[.Installed] += 1
 	f.stamps[.Offered] += 1
-	data := settle(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	z := offer_named(data, "z")
 	testing.expect(t, z != 0)
 	f.listings[.Offered] = cut_listing
 	testing.expect_value(t, act(r, VERB_INSTALL, z), u8(Act_Code.Changed))
 	testing.expect_value(t, f.installs, 0)
 	f.stamps[.Offered] += 1
-	data = settle(r)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
 	testing.expect_value(t, offer_named(data, "z"), u64(0))
 	testing.expect(t, data.more_packages)
 	// A complete earlier name is still installed.
@@ -699,19 +963,34 @@ Rig :: struct {
 	sh:     ^appshell.Shell,
 }
 
+// The hub, shell and reader of one screen, or ok false with nothing kept.
 @(private = "file")
-rig_open :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) {
+rig_try :: proc(r: ^Rig, f: ^Fake, a := context.allocator) -> bool {
 	// No worker runs, so the source is never opened; feed does its work.
-	hub, made := appmodel.hub_create({}, []appmodel.Source{SCREEN.source}, context.allocator)
-	testing.expect(t, made)
+	hub, made := appmodel.hub_create({}, []appmodel.Source{SCREEN.source}, a)
+	if !made {return false}
 	desk := appshell.Desk {
 		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
 		config = {title = "Noko", width = 1380, height = 840},
 	}
-	sh, ok := appshell.shell_create([]appshell.Screen{SCREEN}, hub, desk, context.allocator)
-	testing.expect(t, ok)
-	r.hub, r.sh = hub, sh
-	r.reader = opened(t, f)
+	sh, ok := appshell.shell_create([]appshell.Screen{SCREEN}, hub, desk, a)
+	if !ok {
+		appmodel.hub_destroy(hub)
+		return false
+	}
+	reader, open := open_fake(f, a)
+	if !open {
+		appshell.shell_destroy(sh)
+		appmodel.hub_destroy(hub)
+		return false
+	}
+	r^ = {hub = hub, reader = reader, sh = sh}
+	return true
+}
+
+@(private = "file")
+rig_open :: proc(t: ^testing.T, r: ^Rig, f: ^Fake, loc := #caller_location) -> bool {
+	return testing.expect(t, rig_try(r, f), "the rig did not open", loc = loc)
 }
 
 @(private = "file")
@@ -726,38 +1005,78 @@ turn :: proc(r: ^Rig) {
 	_ = appshell.shell_turn({phase = .Live}, r.sh)
 }
 
+// One read of the worker, finished the way the worker finishes it, so that the
+// health and the served ticket of the section are its own. broken: the draft
+// gets no memory. acquired false: there was no snapshot, so nothing was read or
+// completed. No turn of the main thread follows.
+@(private = "file")
+try_complete :: proc(r: ^Rig, broken := false) -> (status: appmodel.Read_Status, acquired: bool) {
+	snapshot, draft, made := appmodel.snapshot_begin(r.hub)
+	if !made {return .Failed, false}
+	if broken {draft.allocator = {procedure = no_memory}}
+	problem: appmodel.Problem
+	status = reader_read(r.reader, false, nil, &draft, &problem)
+	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
+	return status, true
+}
+
+@(private = "file")
+complete :: proc(t: ^testing.T, r: ^Rig, broken := false) -> (status: appmodel.Read_Status, ok: bool) {
+	status, ok = try_complete(r, broken)
+	testing.expect(t, ok, "no snapshot")
+	return
+}
+
+// How the reads of one feed ended.
+@(private = "file")
+Fed :: enum {
+	Settled,
+	No_Snapshot, // nothing was read
+	Failed,
+	Unsettled, // More never ended
+}
+
 // What the worker and the turns of the main thread do until nothing is left.
 @(private = "file")
-feed :: proc(t: ^testing.T, r: ^Rig) {
+try_feed :: proc(r: ^Rig, broken := false) -> Fed {
 	for _ in 0 ..< 20 {
-		snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
-		testing.expect(t, ok)
-		problem: appmodel.Problem
-		status := reader_read(r.reader, false, nil, &draft, &problem)
-		if status == .Published || status == .More {
-			appmodel.hub_publish(r.hub, 0, snapshot, draft)
-		} else {
-			appmodel.snapshot_free(snapshot, r.hub.allocator)
-		}
+		status, acquired := try_complete(r, broken)
+		if !acquired {return .No_Snapshot}
 		turn(r)
-		if status != .More {break}
+		#partial switch status {
+		case .More:
+		case .Failed: return .Failed
+		case: return .Settled
+		}
 	}
+	return .Unsettled
 }
 
-// The worker runs the oldest queued action.
 @(private = "file")
-work :: proc(t: ^testing.T, r: ^Rig) {
+feed :: proc(t: ^testing.T, r: ^Rig, loc := #caller_location) -> bool {
+	fed := try_feed(r)
+	return testing.expectf(t, fed == .Settled, "the reads ended %v", fed, loc = loc)
+}
+
+// The worker runs the oldest queued action. False when there is none: nothing is
+// run or finished.
+@(private = "file")
+try_work :: proc(r: ^Rig) -> bool {
 	action, ok := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, ok)
+	if !ok {return false}
 	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
 	turn(r)
+	return true
 }
 
 @(private = "file")
-draw :: proc(t: ^testing.T, r: ^Rig) {
-	pixels, err := appshell.shell_capture(r.sh, 1380, 840, 1)
-	testing.expect_value(t, err, paint.Error.None)
-	paint.release(&pixels)
+work :: proc(t: ^testing.T, r: ^Rig, loc := #caller_location) -> bool {
+	return testing.expect(t, try_work(r), "no action is queued", loc = loc)
+}
+
+@(private = "file")
+draw :: proc(t: ^testing.T, r: ^Rig) -> bool {
+	return draw_at(t, r, 1380, 840)
 }
 
 @(private = "file")
@@ -797,29 +1116,93 @@ CONTROL_Y :: 132.0
 one_show_at_a_time :: proc(t: ^testing.T) {
 	f := Fake{source = DAILY}
 	defer fake_done(&f)
-	append(&f.ids, Found{"a", 1}, Found{"b", 1}, Found{"c", 1})
+	if !seed(t, &f, Found{"a", 1}, Found{"b", 1}, Found{"c", 1}) {return}
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	feed(t, &r)
-	draw(t, &r)
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
+	rows := r.reader.parts[.Workflows].bundle
+	if !testing.expect(t, rows != nil && len(rows.workflows) == 3) {return}
+	third := rows.workflows[2].key
 	press(&r, LIST_X, 86)
 	press(&r, LIST_X, 130)
 	press(&r, LIST_X, 174)
 	testing.expect_value(t, r.hub.queued, 1)
 	first, ok := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, ok && first.verb == VERB_SHOW)
+	if !testing.expect(t, ok) {return}
 	appmodel.hub_finish_action(r.hub, first, reader_act(r.reader, first))
+	testing.expect_value(t, first.verb, VERB_SHOW)
 	turn(&r)
 	testing.expect_value(t, r.hub.queued, 1)
 	second, got := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, got && second.verb == VERB_SHOW)
-	testing.expect_value(t, second.key, r.reader.parts[.Workflows].bundle.workflows[2].key)
-	testing.expect(t, first.key != second.key)
+	if !testing.expect(t, got) {return}
 	appmodel.hub_finish_action(r.hub, second, reader_act(r.reader, second))
+	testing.expect_value(t, second.verb, VERB_SHOW)
+	testing.expect_value(t, second.key, third)
+	testing.expect(t, first.key != second.key)
 	turn(&r)
-	feed(t, &r)
+	if !feed(t, &r) {return}
 	testing.expect_value(t, r.hub.queued, 0)
+
+	// The shown workflow leaves and comes back: it is asked for once more.
+	shown :: proc(t: ^testing.T, r: ^Rig, key: u64) {
+		data, ok := appmodel.model_data(&r.sh.model, ID, Data)
+		if testing.expect(t, ok) {testing.expect_value(t, data.graph.key, key)}
+	}
+	relist :: proc(t: ^testing.T, f: ^Fake, ids: ..string) -> bool {
+		clear(&f.ids)
+		for id in ids {
+			if !seed(t, f, Found{id, 1}) {return false}
+		}
+		f.stamps[.Workflows] += 1
+		return true
+	}
+	c := second.key
+	if !relist(t, &f, "a", "b") {return}
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 0)
+	if !relist(t, &f, "a", "b", "c") {return}
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 1)
+	if !work(t, &r) {return}
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 0)
+	shown(t, &r, c)
+
+	// It leaves while its show is on the way: the Gone answer posts nothing for
+	// the rows on screen, and the return posts once.
+	if !draw(t, &r) {return}
+	press(&r, LIST_X, 130)
+	testing.expect_value(t, r.hub.queued, 1)
+	b := state_of(&r).selected[.Workflows]
+	if !relist(t, &f, "a", "c") {return}
+	if !feed(t, &r) {return}
+	if !work(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 0)
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 0)
+	if !relist(t, &f, "a", "b", "c") {return}
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 1)
+	if !work(t, &r) {return}
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 0)
+	shown(t, &r, b)
+
+	// Removal and return are both published before one turn.
+	if !relist(t, &f, "a", "c") {return}
+	removal, first_done := complete(t, &r)
+	if !first_done || !testing.expect_value(t, removal, appmodel.Read_Status.Published) {return}
+	if !relist(t, &f, "a", "b", "c") {return}
+	back, second_done := complete(t, &r)
+	if !second_done || !testing.expect_value(t, back, appmodel.Read_Status.Published) {return}
+	turn(&r)
+	testing.expect_value(t, r.hub.queued, 1)
+	if !work(t, &r) {return}
+	if !feed(t, &r) {return}
+	testing.expect_value(t, r.hub.queued, 0)
+	shown(t, &r, b)
 }
 
 @(test)
@@ -827,40 +1210,40 @@ install_by_click :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE, installs_change_installed = true}
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	feed(t, &r)
-	draw(t, &r)
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
 	press(&r, 1304, 32) // Packages
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	press(&r, LIST_X, 86)
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "Install"))
 
 	// The reader moves to 2.0.0 and its draft is dropped: the screen still shows
 	// 1.0.0, and a click there installs nothing.
 	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"}]}`
 	f.stamps[.Offered] += 1
-	_ = settle(r.reader)
+	if _, settled := settle(t, r.reader); !settled {return}
 	press(&r, 600, 144)
 	testing.expect_value(t, r.hub.queued, 1)
-	work(t, &r)
-	feed(t, &r)
-	draw(t, &r)
+	if !work(t, &r) {return}
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "The registry changed. Look at it again before you install."))
 	testing.expect_value(t, f.installs, 0)
 	// The offer moves while the button is held: the release is no click.
 	appshell.shell_pointer(r.sh, {kind = .Down, x = 600, y = 144})
 	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"moved","kind":"workflow","version":"2.0.0"}]}`
 	f.stamps[.Offered] += 1
-	feed(t, &r)
-	draw(t, &r)
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
 	appshell.shell_pointer(r.sh, {kind = .Up, x = 600, y = 144})
 	testing.expect_value(t, r.hub.queued, 0)
 	f.listings[.Offered] = OFFER_APP
 	f.stamps[.Offered] += 1
-	feed(t, &r)
-	draw(t, &r)
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
 
 	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
 	testing.expect_value(t, r.hub.queued, 0)
@@ -868,57 +1251,123 @@ install_by_click :: proc(t: ^testing.T) {
 	press(&r, 600, 144)
 	press(&r, 600, 144)
 	testing.expect_value(t, r.hub.queued, 1)
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "Installing app…"))
-	work(t, &r)
-	draw(t, &r)
+	if !work(t, &r) {return}
+	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "Installing app…")) // the result is not published yet
-	feed(t, &r)
-	draw(t, &r)
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "Installed app 1.0.0."))
 	testing.expect(t, drawn(&r, "Run it with: noko package run app --scope user"))
 	testing.expect(t, !drawn(&r, "Installing app…"))
 	testing.expect_value(t, f.installs, 1)
 }
 
-// Publishes a workflow "demo" with this graph, as the worker would.
+// Publishes a workflow "demo" with this graph, as the worker would. graph_row is
+// the version the graph was read for.
 @(private = "file")
-publish_graph :: proc(t: ^testing.T, r: ^Rig, steps: int, pairs: [][2]u16) {
+publish_graph :: proc(t: ^testing.T, r: ^Rig, steps: int, pairs: [][2]u16, sequence := i64(1), graph_row := i64(1), problem := "") -> bool {
 	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
-	testing.expect(t, ok)
+	if !testing.expect(t, ok, "no snapshot") {return false}
 	data, made := appmodel.draft_new(&draft, Data)
-	testing.expect(t, made)
 	a := draft.allocator
-	edges := make([]flowcanvas.Edge, len(pairs), a)
-	for p, i in pairs {edges[i] = {from = p.x, to = p.y}}
-	places := make([]flowcanvas.Place, steps, a)
-	world, laid := flowcanvas.layout(steps, 0, edges, places)
-	testing.expect(t, laid)
-	list := make([]Step, steps, a)
-	for &s, i in list {
-		s = {name = fmt.aprintf("s%02d", i, allocator = a), kind = .Agent, place = places[i]}
+	edges, eerr := make([]flowcanvas.Edge, len(pairs), a)
+	places, perr := make([]flowcanvas.Place, steps, a)
+	list, lerr := make([]Step, steps, a)
+	rows, rerr := make([]Workflow, 1, a)
+	if !testing.expect(t, made && eerr == nil && perr == nil && lerr == nil && rerr == nil, "no memory for the fixture") {
+		appmodel.snapshot_free(snapshot, r.hub.allocator)
+		return false
 	}
-	rows := make([]Workflow, 1, a)
-	rows[0] = {key = 1, id = "demo", sequence = 1}
+	for p, i in pairs {edges[i] = {from = p.x, to = p.y}}
+	world, laid := flowcanvas.layout(steps, 0, edges, places)
+	named := true
+	if laid {
+		for &s, i in list {
+			s = {name = fmt.aprintf("s%02d", i, allocator = a), kind = .Agent, place = places[i]}
+			named &&= s.name != ""
+		}
+	}
+	if !testing.expect(t, laid && named, "the fixture was not built") {
+		appmodel.snapshot_free(snapshot, r.hub.allocator)
+		return false
+	}
+	rows[0] = {key = 1, id = "demo", sequence = sequence}
 	data.workflows = rows
 	data.notes[.Workflows].ready = true
-	data.graph = {key = 1, row_sequence = 1, sequence = 1, active = true, entry = 0, world = world, steps = list, edges = edges}
+	data.wanted = 1
+	data.graph = {key = 1, row_sequence = graph_row, sequence = graph_row, active = true, entry = 0, problem = problem, world = world, steps = list, edges = edges}
 	appmodel.hub_publish(r.hub, 0, snapshot, draft)
 	turn(r)
+	return true
 }
+
+// Publishes these workflows, key k named flow%04d of k, and packages 1 to
+// packages, all offered.
+@(private = "file")
+publish_rows :: proc(t: ^testing.T, r: ^Rig, keys: []u64, packages: int) -> bool {
+	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
+	if !testing.expect(t, ok, "no snapshot") {return false}
+	data, made := appmodel.draft_new(&draft, Data)
+	a := draft.allocator
+	rows, rerr := make([]Workflow, len(keys), a)
+	offers, perr := make([]Package, packages, a)
+	if !testing.expect(t, made && rerr == nil && perr == nil, "no memory for the fixture") {
+		appmodel.snapshot_free(snapshot, r.hub.allocator)
+		return false
+	}
+	named := true
+	for key, i in keys {
+		rows[i] = {key = key, id = fmt.aprintf("flow%04d", key, allocator = a), sequence = 1}
+		named &&= rows[i].id != ""
+	}
+	for &p, i in offers {
+		p = {key = u64(i + 1), offer = u64(i + 1) << 32 | 1, name = fmt.aprintf("pkg%04d", i, allocator = a), offered = "1.0.0", offers = 1, state = .Offered}
+		named &&= p.name != ""
+	}
+	if !testing.expect(t, named, "the fixture was not named") {
+		appmodel.snapshot_free(snapshot, r.hub.allocator)
+		return false
+	}
+	data.workflows, data.packages, data.offered = rows, offers, packages
+	for &note in data.notes {note.ready = true}
+	appmodel.hub_publish(r.hub, 0, snapshot, draft)
+	turn(r)
+	return true
+}
+
+// A rectangle drawn in the last frame.
+@(private = "file")
+has_rect :: proc(r: ^Rig, want: ui.Rect) -> bool {
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.rect == want {return true}
+	}
+	return false
+}
+
+@(private = "file")
+draw_at :: proc(t: ^testing.T, r: ^Rig, width, height: f64) -> bool {
+	pixels, err := appshell.shell_capture(r.sh, width, height, 1)
+	paint.release(&pixels)
+	return testing.expect_value(t, err, paint.Error.None)
+}
+
+@(private = "file")
+DEMO := [][2]u16{{0, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 5}, {3, 5}, {4, 5}, {5, 6}}
 
 @(test)
 canvas_controls :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	publish_graph(t, &r, 7, {{0, 1}, {1, 2}, {1, 3}, {1, 4}, {2, 5}, {3, 5}, {4, 5}, {5, 6}})
-	draw(t, &r)
+	if !publish_graph(t, &r, 7, DEMO) {return}
+	if !draw(t, &r) {return}
 	press(&r, LIST_X, 86)
 	testing.expect_value(t, r.hub.queued, 0) // the graph is there already
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	testing.expect(t, drawn(&r, "Version 1, 7 steps"))
 	testing.expect(t, drawn(&r, "Run it with: noko run demo"))
 	testing.expect_value(t, state_of(&r).view, flowcanvas.Viewport{pan = {0, 0}, zoom = 100})
@@ -932,14 +1381,55 @@ canvas_controls :: proc(t: ^testing.T) {
 	press(&r, 841, CONTROL_Y)
 	testing.expect_value(t, state_of(&r).view, flowcanvas.Viewport{pan = {0, 0}, zoom = 100})
 	// The middle of the map, x 1168 to 1364 and y 690 to 804: world (672, 176).
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	press(&r, 1266, 747)
 	testing.expect_value(t, state_of(&r).view.pan, [2]i64{243, 0})
 	press(&r, 921, CONTROL_Y)
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	testing.expect(t, state_of(&r).hide_map)
 	testing.expect(t, drawn(&r, "Show map"))
 	testing.expect_value(t, canvas_height(&r), f32(660))
+
+	// A resize brings no data. A pan that is still valid stays.
+	press(&r, 921, CONTROL_Y)
+	press(&r, 841, CONTROL_Y)
+	press(&r, 661, CONTROL_Y)
+	if !draw_at(t, &r, 1500, 840) {return}
+	testing.expect_value(t, state_of(&r).view.pan.x, i64(120))
+	if !draw(t, &r) {return}
+	for _ in 0 ..< 4 {press(&r, 661, CONTROL_Y)}
+	testing.expect_value(t, state_of(&r).view, flowcanvas.Viewport{pan = {485, 0}, zoom = 100})
+	// A canvas of 1344 points shows the whole world, 485 + 859: no pan is left.
+	if !draw_at(t, &r, 1865, 840) {return}
+	testing.expect_value(t, state_of(&r).view, flowcanvas.Viewport{pan = {0, 0}, zoom = 100})
+	testing.expect(t, drawn(&r, "s00"))
+	// The map frame covers the whole map, which is 212 from the right.
+	testing.expect(t, has_rect(&r, {1653, 690, 196, 2}))
+	testing.expect(t, !state_of(&r).hide_map)
+
+	// The row is version 2 and the graph is version 1: nothing of the graph and
+	// none of its controls or errors are shown.
+	for problem in ([2]string{"", "stale problem"}) {
+		if !publish_graph(t, &r, 7, DEMO, 2, 1, problem) {return}
+		if !draw(t, &r) {return}
+		testing.expect(t, !drawn(&r, "s00") && !drawn(&r, "Reset") && !drawn(&r, "Version 2, 7 steps"))
+		testing.expect(t, !drawn(&r, "stale problem"))
+		testing.expect(t, drawn(&r, "Loading…"))
+	}
+
+	// A canvas without any size homes nothing; the first one with a size does.
+	small: Rig
+	if !rig_open(t, &small, &f) {return}
+	defer rig_close(&small)
+	if !draw_at(t, &small, 1380, 300) {return}
+	if !publish_graph(t, &small, 7, DEMO) {return}
+	if !draw_at(t, &small, 1380, 300) {return}
+	press(&small, LIST_X, 86)
+	if !draw_at(t, &small, 1380, 300) {return}
+	testing.expect_value(t, state_of(&small).selected[.Workflows], u64(1))
+	testing.expect_value(t, state_of(&small).view_key, u64(0))
+	if !draw(t, &small) {return}
+	testing.expect_value(t, state_of(&small).view_key, u64(1))
 }
 
 @(test)
@@ -947,7 +1437,7 @@ edge_budget :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
 	// 5 layers of 9 steps with every edge between neighbouring layers.
 	pairs: [324][2]u16
@@ -960,13 +1450,13 @@ edge_budget :: proc(t: ^testing.T) {
 			}
 		}
 	}
-	publish_graph(t, &r, 45, pairs[:])
-	draw(t, &r)
+	if !publish_graph(t, &r, 45, pairs[:]) {return}
+	if !draw(t, &r) {return}
 	press(&r, LIST_X, 86)
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	for _ in 0 ..< 3 {press(&r, 697, CONTROL_Y)}
 	testing.expect_value(t, state_of(&r).view.zoom, i64(65))
-	draw(t, &r)
+	if !draw(t, &r) {return}
 	testing.expect(t, r.sh.frame.quads <= appshell.MAX_QUADS)
 	testing.expect_value(t, r.sh.frame.dropped, 0)
 	noted := false
@@ -1015,7 +1505,7 @@ allocation_failures :: proc(t: ^testing.T) {
 		reader_memory := Failing{context.allocator, &left, &failed}
 		draft_memory := Failing{context.temp_allocator, &left, &failed}
 		f := Fake{source = WAVE, listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE}
-		append(&f.ids, Found{"wave", 1})
+		if !seed(t, &f, Found{"wave", 1}) {return}
 		defer fake_done(&f)
 		r, ok := reader_open(store_of(&f), mem.Allocator{failing_proc, &reader_memory})
 		if ok {
@@ -1038,10 +1528,10 @@ allocation_failures :: proc(t: ^testing.T) {
 			}
 			// With memory again a later read succeeds.
 			left = 1 << 30
-			data := settle(r, full = true)
+			data, _ := settle(t, r, full = true) // a failed read fails the test there
 			if data != nil {testing.expect_value(t, len(data.workflows), 1)}
 			testing.expectf(t, r.parts[.Workflows].bundle != nil && r.merged != nil, "limit %d", limit)
-			if r.parts[.Workflows].bundle != nil && r.merged != nil {
+			if r.parts[.Workflows].bundle != nil && len(r.parts[.Workflows].bundle.workflows) > 0 && r.merged != nil && len(r.merged.packages) > 0 {
 				testing.expectf(t, r.parts[.Workflows].bundle.workflows[0].key != 0 && r.merged.packages[0].key != 0, "limit %d: a row has no key", limit)
 			}
 			testing.expect(t, !r.dirty)
@@ -1054,4 +1544,830 @@ allocation_failures :: proc(t: ^testing.T) {
 		free_all(context.temp_allocator)
 	}
 	testing.expect(t, passed)
+}
+
+// ---- fixtures ----------------------------------------------------------------
+
+// A fixture that cannot be built says so before anything is judged by it.
+@(test)
+fixtures_fail_loudly :: proc(t: ^testing.T) {
+	f := Fake{source = DAILY}
+	defer fake_done(&f)
+	if !seed(t, &f, Found{"a", 1}) {return}
+	_, open := open_fake(&f, mem.Allocator{procedure = no_memory})
+	testing.expect(t, !open)
+
+	// Each allocation of a rig refused from there on: it says so and keeps nothing.
+	built := false
+	for limit in 0 ..< 256 {
+		left, failed := limit, false
+		memory := Failing{context.allocator, &left, &failed}
+		rig: Rig
+		if rig_try(&rig, &f, mem.Allocator{failing_proc, &memory}) {
+			rig_close(&rig)
+			if !failed {
+				built = true
+				break
+			}
+		}
+	}
+	testing.expect(t, built)
+
+	if !refused_snapshot(t) {return}
+
+	r, ready := opened(t, &f)
+	if !ready {return}
+	defer reader_close(r)
+	f.deny_list = true
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
+	testing.expect(t, !data.notes[.Workflows].ready)
+	testing.expect_value(t, data.notes[.Workflows].problem, FAKE_NO_MEMORY)
+	testing.expect_value(t, len(data.workflows), 0)
+
+	f.deny_list, f.deny_definition = false, true
+	f.stamps[.Workflows] += 1
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
+	if !testing.expect(t, data != nil && len(data.workflows) == 1) {return}
+	act(r, VERB_SHOW, data.workflows[0].key)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
+	testing.expect_value(t, data.graph.problem, FAKE_NO_MEMORY)
+
+	// The control: with memory the same calls give rows and steps.
+	f.deny_definition = false
+	act(r, VERB_SHOW, data.workflows[0].key)
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
+	testing.expect(t, data.notes[.Workflows].ready)
+	testing.expect_value(t, data.graph.problem, "")
+	testing.expect_value(t, len(data.graph.steps), 1)
+}
+
+// A rig whose memory runs out after setup gets no snapshot: nothing is read,
+// published, posted or finished.
+@(private = "file")
+refused_snapshot :: proc(t: ^testing.T) -> bool {
+	f := Fake{source = DAILY}
+	defer fake_done(&f)
+	if !seed(t, &f, Found{"a", 1}) {return false}
+	left, failed := max(int), false
+	memory := Failing{context.allocator, &left, &failed}
+	r: Rig
+	if !testing.expect(t, rig_try(&r, &f, mem.Allocator{failing_proc, &memory})) {return false}
+	defer rig_close(&r)
+	left = 0
+	testing.expect_value(t, try_feed(&r), Fed.No_Snapshot)
+	testing.expect(t, failed)
+	testing.expect(t, !try_work(&r))
+	testing.expect_value(t, f.calls, [Part]int{})
+	testing.expect_value(t, f.definitions + f.activations + f.installs, 0)
+	testing.expect(t, r.hub.pending[0] == nil)
+	testing.expect_value(t, r.hub.queued + r.hub.running + r.hub.outcome_count, 0)
+	left = max(int)
+
+	// A snapshot that was got and cannot be published is a failed read.
+	testing.expect_value(t, try_feed(&r, broken = true), Fed.Failed)
+	testing.expect_value(t, f.calls[.Workflows], 1)
+
+	// The control.
+	if !feed(t, &r) {return false}
+	data, has := appmodel.model_data(&r.sh.model, ID, Data)
+	return testing.expect(t, has && len(data.workflows) == 1)
+}
+
+// ---- the health of reads -----------------------------------------------------
+
+@(test)
+feed_keeps_diagnosis :: proc(t: ^testing.T) {
+	f := Fake{listings = #partial {.Installed = INSTALLED_APP}}
+	f.problems[.Offered] = "offered broke"
+	defer fake_done(&f)
+	if !seed(t, &f, Found{"a", 1}) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	rows :: proc(r: ^Rig) -> (^Data, bool) {
+		return appmodel.model_data(&r.sh.model, ID, Data)
+	}
+	shown :: proc(r: ^Rig) -> string {
+		health := &r.sh.model.health[0]
+		return appmodel.problem_text(&health.problem) if health.failed else ""
+	}
+
+	// The first read cannot publish.
+	status, ok := complete(t, &r, broken = true)
+	if !ok {return}
+	turn(&r)
+	testing.expect_value(t, status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, shown(&r), NO_MEMORY)
+	_, has := rows(&r)
+	testing.expect(t, !has)
+
+	if !feed(t, &r) {return}
+	data, got := rows(&r)
+	if !testing.expect(t, got && len(data.workflows) == 1 && len(data.packages) == 1) {return}
+	testing.expect_value(t, shown(&r), "")
+	testing.expect_value(t, data.notes[.Installed].problem, "")
+	testing.expect_value(t, data.notes[.Offered].problem, "offered broke")
+	key := data.packages[0].key
+
+	// A failed read keeps the rows and their parts.
+	f.problems[.Installed] = "installed broke"
+	f.stamps[.Installed] += 1
+	status, ok = complete(t, &r, broken = true)
+	if !ok {return}
+	turn(&r)
+	testing.expect_value(t, status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, shown(&r), NO_MEMORY)
+	data, got = rows(&r)
+	if !testing.expect(t, got && len(data.packages) == 1) {return}
+	testing.expect_value(t, data.packages[0].key, key)
+	testing.expect_value(t, data.notes[.Installed].problem, "")
+
+	// The change is still to be published, so a read that finds nothing new is
+	// given directly: it clears the health and touches no row.
+	snapshot, draft, made := appmodel.snapshot_begin(r.hub)
+	if !testing.expect(t, made) {return}
+	appmodel.read_complete(r.hub, 0, snapshot, draft, .Unchanged, {})
+	turn(&r)
+	testing.expect_value(t, shown(&r), "")
+	data, got = rows(&r)
+	if !testing.expect(t, got && len(data.packages) == 1) {return}
+	testing.expect_value(t, data.packages[0].key, key)
+
+	if !feed(t, &r) {return}
+	data, got = rows(&r)
+	if !testing.expect(t, got && len(data.packages) == 1) {return}
+	testing.expect_value(t, data.packages[0].key, key)
+	testing.expect_value(t, data.notes[.Installed].problem, "installed broke")
+	testing.expect_value(t, data.notes[.Offered].problem, "offered broke")
+
+	f.problems[.Installed] = ""
+	f.stamps[.Installed] += 1
+	if !feed(t, &r) {return}
+	data, got = rows(&r)
+	if !testing.expect(t, got) {return}
+	testing.expect_value(t, data.notes[.Installed].problem, "")
+}
+
+// ---- activation --------------------------------------------------------------
+
+@(test)
+activation_follows_catalog :: proc(t: ^testing.T) {
+	RUN :: "Run it with: noko run a"
+	OFF :: "Switched off. Switch it on with: noko workflow activate a"
+	f := Fake{source = DAILY}
+	defer fake_done(&f)
+	if !seed(t, &f, Found{"a", 1}) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
+	press(&r, LIST_X, 86)
+	if !work(t, &r) {return}
+	if !feed(t, &r) {return}
+	if !draw(t, &r) {return}
+	testing.expect(t, drawn(&r, RUN))
+	testing.expect_value(t, f.definitions, 1)
+	testing.expect_value(t, f.activations, 0)
+	view, world := state_of(&r).view, state_of(&r).view_world
+
+	// Switched off and on again at the same version.
+	for off, i in ([2]bool{true, false}) {
+		f.off = off
+		f.stamps[.Workflows] += 1
+		if !feed(t, &r) {return}
+		if !draw(t, &r) {return}
+		testing.expect(t, drawn(&r, OFF if off else RUN) && !drawn(&r, RUN if off else OFF))
+		testing.expect_value(t, f.activations, i + 1)
+		status, ok := complete(t, &r)
+		testing.expect(t, ok && status == .Unchanged)
+		testing.expect_value(t, f.activations, i + 1)
+	}
+	testing.expect_value(t, f.definitions, 1)
+	testing.expect_value(t, state_of(&r).view, view)
+	testing.expect_value(t, state_of(&r).view_world, world)
+
+	// The catalog moves to version 2 between the list and the switch. With the
+	// switch off, the bit of version 2 differs from the drawn one.
+	f.off = true
+	f.stamps[.Workflows] += 1
+	if !feed(t, &r) {return}
+	f.off, f.activation_sequence = false, 2
+	f.stamps[.Workflows] += 1
+	if !switch_withheld(t, &r) {return}
+	// The list and the steps of version 2 are read after the wait, with no new
+	// stamp.
+	f.ids[0].sequence, f.activation_sequence, f.source = 2, 0, WAVE
+	if !reread_on_fifth(t, &r, 2, 3) {return}
+
+	// The same when the bit is the drawn one.
+	f.activation_sequence = 3
+	f.stamps[.Workflows] += 1
+	if !switch_withheld(t, &r) {return}
+	f.activation_sequence = 0
+	if !reread_on_fifth(t, &r, 2, 3) {return}
+}
+
+// One read in which the switch is of another version than the drawn steps: no
+// advice of either kind, and the list says why.
+@(private = "file")
+switch_withheld :: proc(t: ^testing.T, r: ^Rig, loc := #caller_location) -> bool {
+	status, ok := complete(t, r)
+	if !ok {return false}
+	turn(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published, loc = loc)
+	if !draw(t, r) {return false}
+	data, has := appmodel.model_data(&r.sh.model, ID, Data)
+	if !testing.expect(t, has, loc = loc) {return false}
+	testing.expect_value(t, data.notes[.Workflows].problem, CHANGED_UNDER, loc = loc)
+	testing.expect(t, !drawn(r, "Run it with: noko run a") && !drawn(r, "Switched off. Switch it on with: noko workflow activate a"), loc = loc)
+	return true
+}
+
+// Four quiet polls, then the list and the graph again. No advice is drawn until
+// both are of version sequence.
+@(private = "file")
+reread_on_fifth :: proc(t: ^testing.T, r: ^Rig, sequence: i64, steps: int, loc := #caller_location) -> bool {
+	RUN :: "Run it with: noko run a"
+	for _ in 0 ..< 4 {
+		status, ok := complete(t, r)
+		if !ok {return false}
+		turn(r)
+		if !testing.expect_value(t, status, appmodel.Read_Status.Unchanged, loc = loc) {return false}
+	}
+	status, ok := complete(t, r)
+	if !ok {return false}
+	turn(r)
+	if !testing.expect_value(t, status, appmodel.Read_Status.More, loc = loc) {return false}
+	if !draw(t, r) {return false}
+	testing.expect(t, !drawn(r, RUN), loc = loc)
+	if !feed(t, r, loc = loc) || !draw(t, r) {return false}
+	data, has := appmodel.model_data(&r.sh.model, ID, Data)
+	if !testing.expect(t, has && len(data.workflows) == 1, loc = loc) {return false}
+	testing.expect_value(t, data.notes[.Workflows].problem, "", loc = loc)
+	testing.expect_value(t, data.workflows[0].sequence, sequence, loc = loc)
+	testing.expect_value(t, data.graph.row_sequence, sequence, loc = loc)
+	testing.expect_value(t, len(data.graph.steps), steps, loc = loc)
+	testing.expect(t, drawn(r, RUN), loc = loc)
+	return true
+}
+
+// ---- cost --------------------------------------------------------------------
+
+// At most 19 rows meet the list, and a few lookups of the selection come with
+// them: nothing here may grow with the number of rows.
+@(private = "file")
+COST :: 28
+
+@(private = "file")
+within_cost :: proc(t: ^testing.T, r: ^Rig, what: string, count: int, loc := #caller_location) {
+	visits := state_of(r).visits
+	testing.expectf(t, visits > 0 && visits <= COST, "%s of %d rows visited %d", what, count, visits, loc = loc)
+}
+
+@(test)
+cost_is_visible_rows :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	keys, err := make([]u64, 4096)
+	if !testing.expect(t, err == nil) {return}
+	defer delete(keys)
+	for &key, i in keys {key = u64(i + 1)}
+	list := ui.Rect{200, 64, 320, 776}
+	for size in ([2][2]int{{100, 100}, {4096, 2048}}) {
+		r: Rig
+		if !rig_open(t, &r, &f) {return}
+		defer rig_close(&r)
+		if !publish_rows(t, &r, keys[:size[0]], size[1]) {return}
+		if !draw(t, &r) {return}
+		for tab in Tab {
+			if tab == .Packages {press(&r, 1304, 32)}
+			if !draw(t, &r) {return}
+			count := size[0] if tab == .Workflows else size[1]
+			for index in ([2]int{1, count - 3}) {
+				s := state_of(&r)
+				appshell.list_reveal(&s.lists[tab], list, count, ROW, index)
+				r.sh.dirty = true
+				if !draw(t, &r) {return}
+				row := appshell.list_row(&s.lists[tab], list, ROW, index)
+				press(&r, LIST_X, f64(row.top) + 10)
+				testing.expect_value(t, s.selected[tab], u64(index + 1))
+				if !draw(t, &r) {return}
+
+				s.visits = 0
+				r.sh.dirty = true
+				if !draw(t, &r) {return}
+				within_cost(t, &r, "a redraw", count)
+
+				s.visits = 0
+				appshell.shell_scroll(r.sh, {x = LIST_X, y = 400, dy = -20, precise = true})
+				r.sh.dirty = true
+				if !draw(t, &r) {return}
+				within_cost(t, &r, "a scroll", count)
+
+				s.visits = 0
+				appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_DOWN})
+				testing.expect_value(t, s.selected[tab], u64(index + 2))
+				if !draw(t, &r) {return}
+				within_cost(t, &r, "an arrow", count)
+			}
+		}
+	}
+}
+
+@(test)
+index_follows_rows :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !publish_rows(t, &r, {1, 2, 3}, 0) {return}
+	if !draw(t, &r) {return}
+	press(&r, LIST_X, 130)
+	s := state_of(&r)
+	testing.expect_value(t, s.selected[.Workflows], u64(2))
+	testing.expect_value(t, s.at[.Workflows], 1)
+	// Reordered, removed and back: the key stays and the index follows it.
+	if !publish_rows(t, &r, {3, 1, 2}, 0) {return}
+	testing.expect_value(t, s.at[.Workflows], 2)
+	if !publish_rows(t, &r, {3, 1}, 0) {return}
+	testing.expect_value(t, s.at[.Workflows], -1)
+	testing.expect_value(t, s.selected[.Workflows], u64(2))
+	if !draw(t, &r) {return}
+	testing.expect(t, drawn(&r, "Select a workflow to see its steps."))
+	if !publish_rows(t, &r, {2, 3, 1}, 0) {return}
+	testing.expect_value(t, s.at[.Workflows], 0)
+	// Down stops on the last row, and Up leaves it.
+	for _ in 0 ..< 4 {appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_DOWN})}
+	testing.expect_value(t, s.selected[.Workflows], u64(1))
+	testing.expect_value(t, s.at[.Workflows], 2)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_UP})
+	testing.expect_value(t, s.selected[.Workflows], u64(3))
+	testing.expect_value(t, s.at[.Workflows], 1)
+}
+
+// ---- a catalog that does not close -------------------------------------------
+
+@(private = "file")
+refusal: catalog.Error
+@(private = "file")
+close_calls: int
+@(private = "file")
+closed_without_folders: int // owner closes that found a folder gone
+
+// Each folder that was released, with the catalogs opened by then and whether
+// it was still open.
+@(private = "file")
+Released :: struct {
+	fd:    i32,
+	opens: int,
+	live:  bool,
+}
+
+@(private = "file")
+releases: [64]Released
+@(private = "file")
+release_n: int
+@(private = "file")
+watched: ^Native
+// The folder release, counted from 0, that reports a failure; -1 none. The
+// descriptor is closed all the same.
+@(private = "file")
+fail_release: int
+@(private = "file")
+release_errors: int // closes that really failed
+// The folders of the last owner that was closed.
+@(private = "file")
+owner_folders: [2]i32 // store, config
+@(private = "file")
+list_stamp: u64
+
+@(private = "file")
+is_folder :: proc(fd: i32) -> bool {
+	st: posix.stat_t
+	return posix.fstat(posix.FD(fd), &st) == .OK && posix.S_ISDIR(st.st_mode)
+}
+
+@(private = "file")
+refusing_close :: proc(o: ^catalog.Owner) -> catalog.Error {
+	close_calls += 1
+	owner_folders = {o.root.store_fd, o.root.config_fd}
+	// The owner is closed while the folders under it are still open.
+	if !is_folder(o.root.store_fd) || !is_folder(o.root.config_fd) {closed_without_folders += 1}
+	if refusal != .None {return refusal}
+	return catalog.close(o)
+}
+
+@(private = "file")
+counting_release :: proc(fd: i32) -> bool {
+	if release_n < len(releases) {releases[release_n] = {fd, watched.opens, is_folder(fd)}}
+	failed := release_n == fail_release
+	release_n += 1
+	if posix.close(posix.FD(fd)) != .OK {
+		release_errors += 1
+		return false
+	}
+	return !failed
+}
+
+// Both folders of the catalog opened as number opens were released exactly once
+// since from, each while it was open. A later catalog may reuse the numbers.
+@(private = "file")
+released_once :: proc(from: int, fds: [2]i32, opens: int) -> bool {
+	count: [2]int
+	for c in releases[from:min(release_n, len(releases))] {
+		if c.opens != opens {continue}
+		for fd, i in fds {
+			if c.fd == fd {
+				if !c.live {return false}
+				count[i] += 1
+			}
+		}
+	}
+	return count == {1, 1}
+}
+
+@(private = "file")
+watched_open :: proc(t: ^testing.T, n: ^Native, home: string) -> bool {
+	if !testing.expect(t, native_open(n, home, context.allocator)) {return false}
+	n.close_owner, n.close_folder = refusing_close, counting_release
+	watched = n
+	return true
+}
+
+// A new private folder under TMPDIR.
+@(private = "file")
+private_home :: proc(t: ^testing.T) -> (string, bool) {
+	base := posix.getenv("TMPDIR")
+	resolved: [posix.PATH_MAX]u8
+	if !testing.expect(t, base != nil && posix.realpath(base, raw_data(resolved[:])) != nil, "TMPDIR is unusable") {return "", false}
+	buf: [posix.PATH_MAX]u8
+	spelled := fmt.bprintf(buf[:len(buf) - 1], "%s/flows.XXXXXX", string(cstring(raw_data(resolved[:]))))
+	if !testing.expect(t, len(spelled) < len(buf) - 1 && posix.mkdtemp(raw_data(buf[:])) != nil, "no private folder") {return "", false}
+	home, err := strings.clone(string(cstring(raw_data(buf[:]))), context.temp_allocator)
+	if !testing.expect(t, err == nil && home != "") {return "", false}
+	return home, true
+}
+
+// A new private home with an empty catalog.
+@(private = "file")
+catalog_home :: proc(t: ^testing.T) -> (string, bool) {
+	home, made := private_home(t)
+	if !made {return "", false}
+	// An owner that refuses to close keeps both folders.
+	owned := false
+	config, config_status := approot.open(home, .Catalog_Config, true)
+	if !testing.expect(t, config_status == .Ready, "no config folder") {return "", false}
+	defer if !owned {testing.expect(t, posix.close(posix.FD(config)) == .OK)}
+	store, store_status := approot.open(home, .Catalog_Store, true)
+	if !testing.expect(t, store_status == .Ready, "no store folder") {return "", false}
+	defer if !owned {testing.expect(t, posix.close(posix.FD(store)) == .OK)}
+	cs, ds: posix.stat_t
+	if !testing.expect(t, posix.fstat(posix.FD(config), &cs) == .OK && posix.fstat(posix.FD(store), &ds) == .OK) {return "", false}
+	owner, err_open := catalog.open({store_fd = store, config_fd = config, device = u64(ds.st_dev), inode = u64(ds.st_ino), config_device = u64(cs.st_dev), config_inode = u64(cs.st_ino)}, .Init, context.allocator)
+	if !testing.expect_value(t, err_open, catalog.Error.None) {return "", false}
+	closed := catalog.close(&owner)
+	owned = closed != .None
+	return home, testing.expect_value(t, closed, catalog.Error.None)
+}
+
+// The parts of a store over the empty catalog that stay out of the way: one row
+// the catalog does not have, a stamp the test moves and no package.
+@(private = "file")
+one_row :: proc(user: rawptr, a: mem.Allocator) -> ([]Found, string) {
+	rows, err := make([]Found, 1, a)
+	if err != nil {return nil, FAKE_NO_MEMORY}
+	rows[0] = {"missing", 1}
+	return rows, ""
+}
+
+@(private = "file")
+moved_stamp :: proc(user: rawptr, part: Part) -> Stamp {
+	return {{inode = list_stamp if part == .Workflows else 0}, {}}
+}
+
+@(private = "file")
+no_listed_packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (string, string) {
+	return EMPTY, ""
+}
+
+@(private = "file")
+daily_definition :: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string) {
+	bytes, err := make([]u8, len(DAILY), a)
+	if err != nil {return {}, FAKE_NO_MEMORY}
+	copy(bytes, DAILY)
+	return {bytes = bytes, sequence = 1, active = true}, ""
+}
+
+// The native store, so that its catalog closes, under a settled reader with the
+// one row selected.
+@(private = "file")
+quiet_store :: proc(n: ^Native) -> Store {
+	store := native_store(n)
+	store.stamp, store.workflows, store.packages = moved_stamp, one_row, no_listed_packages
+	return store
+}
+
+// count polls that bring nothing and leave the catalog alone.
+@(private = "file")
+quiet :: proc(t: ^testing.T, n: ^Native, r: ^Reader, count: int, loc := #caller_location) -> bool {
+	closes, released, opens := close_calls, release_n, n.opens
+	for _ in 0 ..< count {
+		status, _ := read(r)
+		if !testing.expect_value(t, status, appmodel.Read_Status.Unchanged, loc = loc) {return false}
+	}
+	same := close_calls == closes && release_n == released && n.opens == opens
+	return testing.expect(t, same, "a quiet poll used the catalog", loc = loc)
+}
+
+// The fifth poll after a refusal tries the held owner again. While it refuses,
+// nothing is opened and nothing new is shown.
+@(private = "file")
+refused_again :: proc(t: ^testing.T, n: ^Native, r: ^Reader, loc := #caller_location) -> bool {
+	if !quiet(t, n, r, 4, loc) {return false}
+	closes, released, opens := close_calls, release_n, n.opens
+	status, _ := read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Unchanged, loc = loc)
+	testing.expect_value(t, close_calls, closes + 1, loc = loc)
+	testing.expect_value(t, release_n, released, loc = loc)
+	testing.expect_value(t, n.opens, opens, loc = loc)
+	return testing.expect_value(t, n.held, Held.Refused, loc = loc)
+}
+
+// Four quiet polls, and on the fifth the owner closes, then its folders, then a
+// new catalog opens. The published data of that poll, or nil.
+@(private = "file")
+closed_on_fifth :: proc(t: ^testing.T, n: ^Native, r: ^Reader, loc := #caller_location) -> (^Data, bool) {
+	if !quiet(t, n, r, 4, loc) {return nil, false}
+	released, opens := release_n, n.opens
+	fds := [2]i32{n.kept.store, n.kept.config}
+	refusal = .None
+	status, data := read(r)
+	ok := testing.expect_value(t, status, appmodel.Read_Status.Published, loc = loc)
+	ok &&= testing.expect_value(t, n.held, Held.None, loc = loc)
+	ok &&= testing.expect_value(t, n.opens, opens + 1, loc = loc)
+	ok &&= testing.expect(t, released_once(released, fds, opens), "the folders were not released once", loc = loc)
+	ok &&= testing.expect(t, data != nil, loc = loc)
+	return data, ok
+}
+
+// A refused close after the steps were read, with nothing else due.
+@(private = "file")
+detail_close_refused :: proc(t: ^testing.T, home: string) -> bool {
+	n: Native
+	if !watched_open(t, &n, home) {return false}
+	defer native_close(&n)
+	defer refusal = .None
+	r, ready := reader_open(quiet_store(&n), context.allocator)
+	if !testing.expect(t, ready) {return false}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == 1) {return false}
+	testing.expect_value(t, act(r, VERB_SHOW, data.workflows[0].key), u8(Act_Code.Done))
+	refusal = .Busy
+	status, shown := read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, shown != nil) {return false}
+	testing.expect_value(t, shown.graph.problem, CLOSE_REFUSED)
+	if !testing.expect_value(t, n.held, Held.Refused) {return false}
+	if !refused_again(t, &n, r) {return false}
+	cleared, closed := closed_on_fifth(t, &n, r)
+	if !closed {return false}
+	testing.expect_value(t, cleared.graph.problem, "This workflow is no longer registered.")
+	return quiet(t, &n, r, 12)
+}
+
+// A refused close after the switch was asked: the list says so until it closes,
+// and the same failure is not cleared and shown again.
+@(private = "file")
+activation_close_refused :: proc(t: ^testing.T, home: string) -> bool {
+	n: Native
+	if !watched_open(t, &n, home) {return false}
+	defer native_close(&n)
+	defer refusal = .None
+	store := quiet_store(&n)
+	store.definition = daily_definition
+	r, ready := reader_open(store, context.allocator)
+	if !testing.expect(t, ready) {return false}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.workflows) == 1) {return false}
+	testing.expect_value(t, act(r, VERB_SHOW, data.workflows[0].key), u8(Act_Code.Done))
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil && len(data.graph.steps) == 1) {return false}
+	refusal = .Busy
+	list_stamp += 1
+	status, shown := read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, shown != nil) {return false}
+	testing.expect_value(t, shown.notes[.Workflows].problem, CLOSE_REFUSED)
+	testing.expect_value(t, len(shown.workflows), 1)
+	testing.expect_value(t, len(shown.graph.steps), 1)
+	if !testing.expect_value(t, n.held, Held.Refused) {return false}
+	if !refused_again(t, &n, r) {return false}
+	cleared, closed := closed_on_fifth(t, &n, r)
+	if !closed {return false}
+	testing.expect_value(t, cleared.notes[.Workflows].problem, "")
+	return quiet(t, &n, r, 12)
+}
+
+// Shutting down closes a held owner and then its folders.
+@(private = "file")
+shutdown_closes_held :: proc(t: ^testing.T, home: string) -> bool {
+	n: Native
+	if !watched_open(t, &n, home) {return false}
+	defer native_close(&n)
+	defer refusal = .None
+	store := native_store(&n)
+	refusal = .Busy
+	_, problem := store.workflows(store.user, context.temp_allocator)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	if !testing.expect_value(t, n.held, Held.Refused) {return false}
+	released, opens := release_n, n.opens
+	fds := [2]i32{n.kept.store, n.kept.config}
+	refusal = .None
+	native_close(&n)
+	testing.expect_value(t, n.held, Held.None)
+	return testing.expect(t, released_once(released, fds, opens), "the folders were not released once")
+}
+
+// The releases since from are the two folders of the last owner, each open when
+// it was released and released once.
+@(private = "file")
+both_released :: proc(t: ^testing.T, from: int, loc := #caller_location) -> bool {
+	if !testing.expect_value(t, release_n, from + 2, loc = loc) {return false}
+	store, config := releases[from], releases[from + 1]
+	same := store.fd == owner_folders[0] && config.fd == owner_folders[1] && store.live && config.live
+	return testing.expect(t, same, "the folders were not released once", loc = loc)
+}
+
+// Nothing is closed or released again, by a later release or at shutdown.
+@(private = "file")
+nothing_again :: proc(t: ^testing.T, n: ^Native, loc := #caller_location) -> bool {
+	closes, released := close_calls, release_n
+	testing.expect_value(t, release_kept(n), "", loc = loc)
+	native_close(n)
+	testing.expect_value(t, release_n, released, loc = loc)
+	return testing.expect_value(t, close_calls, closes, loc = loc)
+}
+
+// A folder that fails to close, the store's or the config's, is reported after
+// both were tried, and no number is tried twice.
+@(private = "file")
+folder_close_reported :: proc(t: ^testing.T, home: string) -> bool {
+	defer fail_release, refusal = -1, .None
+	// The control, then each folder.
+	for failing in -1 ..< 2 {
+		n: Native
+		if !watched_open(t, &n, home) {return false}
+		defer native_close(&n)
+		store := native_store(&n)
+		release_n, refusal = 0, .None
+		fail_release = failing
+		_, problem := store.workflows(store.user, context.temp_allocator)
+		testing.expect_value(t, problem, "" if failing < 0 else FOLDERS_UNCLOSED)
+		testing.expect_value(t, n.held, Held.None)
+		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+	}
+	// The same when a held owner closes: by itself, and before the next open.
+	for failing in 0 ..< 2 {
+		n: Native
+		if !watched_open(t, &n, home) {return false}
+		defer native_close(&n)
+		store := native_store(&n)
+		release_n, refusal, fail_release = 0, .Busy, -1
+		_, problem := store.workflows(store.user, context.temp_allocator)
+		testing.expect_value(t, problem, CLOSE_REFUSED)
+		testing.expect_value(t, release_n, 0)
+		refusal, fail_release = .None, failing
+		if failing == 0 {
+			problem = release_kept(&n)
+		} else {
+			_, problem = store.workflows(store.user, context.temp_allocator)
+		}
+		testing.expect_value(t, problem, FOLDERS_UNCLOSED)
+		testing.expect_value(t, n.held, Held.None)
+		testing.expect_value(t, n.opens, 1)
+		testing.expect_value(t, [2]i32{n.kept.store, n.kept.config}, [2]i32{-1, -1})
+		if !both_released(t, 0) || !nothing_again(t, &n) {return false}
+	}
+	return testing.expect_value(t, release_errors, 0)
+}
+
+// The exits of an open that found no catalog: the config folder alone, then
+// both folders without a catalog in them.
+@(private = "file")
+partial_open_reported :: proc(t: ^testing.T) -> bool {
+	home, made := private_home(t)
+	if !made {return false}
+	defer fail_release = -1
+	areas := [2]approot.Area{.Catalog_Config, .Catalog_Store}
+	for area, i in areas {
+		fd, status := approot.open(home, area, true)
+		if !testing.expect(t, status == .Ready, "no folder") {return false}
+		if !testing.expect(t, posix.close(posix.FD(fd)) == .OK) {return false}
+		folders := i + 1
+		// The control, then each folder that was opened.
+		for failing in -1 ..< folders {
+			n: Native
+			if !watched_open(t, &n, home) {return false}
+			defer native_close(&n)
+			store := native_store(&n)
+			release_n, fail_release = 0, failing
+			closes := close_calls
+			found, problem := store.workflows(store.user, context.temp_allocator)
+			testing.expect_value(t, problem, "" if failing < 0 else FOLDERS_UNCLOSED)
+			testing.expect_value(t, len(found), 0)
+			testing.expect_value(t, n.opens, 0)
+			testing.expect_value(t, close_calls, closes)
+			if !testing.expect_value(t, release_n, folders) {return false}
+			for released in releases[:folders] {testing.expect(t, released.live)}
+			if folders == 2 {testing.expect(t, releases[0].fd != releases[1].fd)}
+			if !nothing_again(t, &n) {return false}
+		}
+	}
+	return testing.expect_value(t, release_errors, 0)
+}
+
+@(test)
+catalog_close_is_held :: proc(t: ^testing.T) {
+	home, made := catalog_home(t)
+	if !made {return}
+	refusal, close_calls, closed_without_folders, release_n = .None, 0, 0, 0
+	fail_release, release_errors = -1, 0
+	if !detail_close_refused(t, home) || !activation_close_refused(t, home) || !shutdown_closes_held(t, home) {return}
+	if !folder_close_reported(t, home) || !partial_open_reported(t) {return}
+
+	n: Native
+	if !watched_open(t, &n, home) {return}
+	defer native_close(&n)
+	store := native_store(&n)
+	scratch: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&scratch) == nil) {return}
+	defer virtual.arena_destroy(&scratch)
+	a := virtual.arena_allocator(&scratch)
+	refusal = .Busy
+	calls := close_calls
+
+	_, problem := store.workflows(store.user, a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	testing.expect_value(t, n.held, Held.Refused)
+	testing.expect_value(t, n.opens, 1)
+	testing.expect(t, is_folder(n.kept.store) && is_folder(n.kept.config))
+	// The scratch arena is the reader's to reset; the kept catalog is not in it.
+	free_all(a)
+	_, problem = store.workflows(store.user, a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	_, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	_, problem = store.activation(store.user, "missing", a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	testing.expect_value(t, n.opens, 1)
+	testing.expect_value(t, close_calls, calls + 4)
+
+	// Once it closes, the next read opens a new one.
+	refusal = .None
+	found, after := store.workflows(store.user, a)
+	testing.expect_value(t, after, "")
+	testing.expect_value(t, len(found), 0)
+	testing.expect_value(t, n.held, Held.None)
+	testing.expect_value(t, n.opens, 2)
+
+	// The refusal is reported even though the read failed too.
+	refusal = .Busy
+	_, problem = store.definition(store.user, "missing", a)
+	testing.expect_value(t, problem, CLOSE_REFUSED)
+	testing.expect_value(t, n.opens, 3)
+	refusal = .None
+	testing.expect_value(t, release_kept(&n), "")
+	testing.expect_value(t, n.held, Held.None)
+
+	// Any other failure keeps it for good: nothing is closed or opened again,
+	// not at shutdown either.
+	refusal = .Write_Failed
+	_, problem = store.workflows(store.user, a)
+	testing.expect_value(t, problem, CLOSE_FAILED)
+	testing.expect_value(t, n.held, Held.Terminal)
+	testing.expect(t, !store.held(store.user))
+	calls = close_calls
+	released := release_n
+	_, problem = store.workflows(store.user, a)
+	testing.expect_value(t, problem, CLOSE_FAILED)
+	testing.expect_value(t, release_kept(&n), CLOSE_FAILED)
+	native_close(&n)
+	testing.expect_value(t, close_calls, calls)
+	testing.expect_value(t, release_n, released)
+	testing.expect_value(t, n.opens, 4)
+	testing.expect_value(t, n.held, Held.Terminal)
+	testing.expect_value(t, closed_without_folders, 0)
+	// The test gives back what the process would keep.
+	testing.expect_value(t, catalog.close(&n.kept.owner), catalog.Error.None)
+	testing.expect(t, posix.close(posix.FD(n.kept.store)) == .OK)
+	testing.expect(t, posix.close(posix.FD(n.kept.config)) == .OK)
+	n.held = .None
 }
