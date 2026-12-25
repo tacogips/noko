@@ -23,19 +23,21 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 from urllib.parse import parse_qsl, quote, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import (arguments, collect, credit, equal, exited, hand, report, require, run_suite, same,  # noqa: E402
-                      select, self_test, teardown)
+from evidence import (Mismatch, arguments, collect, credit, equal, exited, form_pairs, hand, report, require,  # noqa: E402
+                      run_suite, same, select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
 GOOGLE, GMAIL = "oauth2.googleapis.com", "gmail.googleapis.com"
 PROCESS_LIMIT = 1800
+URL_LIMIT = 32 * 1024  # odin/connectors/google, the longest URL it builds
 P = "https://www.googleapis.com/auth/"
 GMAIL_SCOPE = P + "gmail.readonly"
 DOCS_SCOPE = P + "documents.readonly"
@@ -45,7 +47,7 @@ CLIENT_ID = "fixture-id.apps.googleusercontent.test"
 CODE = "canary-code-1"
 SECRETS = {"access": "canary-access-0", "refresh": "canary-refresh-0", "client_private": CLIENT_SECRET}
 BEARER = "Bearer " + SECRETS["access"]
-REVOKE_FORM = {"token": SECRETS["refresh"]}
+REVOKE_FORM = [("token", SECRETS["refresh"])]
 REFRESH_FORM = [("grant_type", "refresh_token"), ("refresh_token", SECRETS["refresh"]), ("client_id", "fixture-client"),
                 ("client_secret", CLIENT_SECRET)]
 # What the exchange of grants() stores: access, refresh and client secret.
@@ -139,6 +141,8 @@ class Case:
         self.calls = 0
         self.output = b""
         self.states, self.verifiers = set(), set()
+        # Set by a server thread that refused a token request, for the case thread.
+        self.refused_form = threading.Event()
         self.exempt = {self.client}
         self.processes = []
         self.servers = []
@@ -189,9 +193,26 @@ class Case:
         out, err = collect(self.processes, process, PROCESS_LIMIT)
         self.output += out + err
         self.code = process.returncode
+        self.require_forms()
         if code is not None:
             exited(process.returncode, code, out + err)
         return out.decode(), err.decode()
+
+    def require_forms(self):
+        require(not self.refused_form.is_set(), "token form")
+
+    def marker(self, hold):
+        return Path(str(hold) + ".exchanged")
+
+    def exchanged(self, hold):
+        """Waits for the driver to hold exchanged tokens. A refused grant never
+        gets there, so it ends the wait."""
+        marker = self.marker(hold)
+
+        def done():
+            self.require_forms()
+            return marker.exists()
+        wait_for(done, "the exchange")
 
     def cli(self, *args, code=0, **values):
         return self.finish(self.start("cli", args=["auth", *args], **values), code)
@@ -245,8 +266,15 @@ class Case:
         granted = " ".join(scopes) if scopes else url.params["scope"]
 
         def token(request):
-            form = dict(parse_qsl(request["body"].decode(), strict_parsing=True))
-            self.verifiers.add(form.get("code_verifier", ""))
+            try:
+                sent = form_pairs(request["body"], "token form")
+            except Mismatch:
+                # No token. The case thread raises the label; the error, the
+                # request and its fields go no further.
+                self.refused_form.set()
+                return reply(400)
+            # Every verifier, also a repeated one, for the scan.
+            self.verifiers.update(value for key, value in sent if key == "code_verifier")
             return reply(body=json.dumps({"access_token": "canary-access-1", "refresh_token": "canary-refresh-1",
                                           "expires_in": 3599, "scope": granted, "token_type": "Bearer"}).encode())
         self.token = token
@@ -278,6 +306,16 @@ def error_of(err):
 
 # Cases.
 
+def code_form(body, redirect):
+    """Compares the body of the code exchange and returns its verifier, which
+    only the client knows."""
+    form = form_pairs(body, "form")
+    verifier = dict(form).get("code_verifier", "")
+    same(form, [("grant_type", "authorization_code"), ("code", CODE), ("client_id", CLIENT_ID),
+                ("client_secret", CLIENT_SECRET), ("redirect_uri", redirect), ("code_verifier", verifier)], "form")
+    return verifier
+
+
 def sign_in(c):
     process, url = c.begin()
     equal(url.base, "https://accounts.google.com/o/oauth2/v2/auth", "authorization endpoint")
@@ -308,11 +346,7 @@ def sign_in(c):
     equal(c.google.header_values("content-type"), [["application/x-www-form-urlencoded"]], "content type")
     equal(c.google.header_values("accept"), [["application/json"]], "accept")
     same(c.google.header_values("authorization"), [[]], "no header credential")
-    form = parse_qsl(request["body"].decode(), strict_parsing=True)
-    verifier = dict(form)["code_verifier"]
-    same(form, [("grant_type", "authorization_code"), ("code", CODE), ("client_id", CLIENT_ID),
-                ("client_secret", CLIENT_SECRET), ("redirect_uri", url.params["redirect_uri"]),
-                ("code_verifier", verifier)], "form")
+    verifier = code_form(request["body"], url.params["redirect_uri"])
     require(re.fullmatch(r"[A-Za-z0-9_-]{43}", verifier) and verifier != url.state, "verifier shape")
     computed = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     equal(url.params["code_challenge"], computed, "challenge")
@@ -489,7 +523,7 @@ def crash_before_store(c):
     process, url = c.begin("--service", "docs", operation="hold", hold=str(hold))
     c.grants(url)
     url.answer()
-    wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
+    c.exchanged(hold)
     process.kill()
     c.finish(process, None)
     same(c.record_path().read_bytes(), before, "killed before the store")
@@ -507,11 +541,13 @@ def held_sign_in(c, service, name, tokens=None):
         records = c.token
 
         def token(request):
-            records(request)  # keeps the verifier for the scan
+            answer = records(request)  # compares the form and keeps the verifier
+            if answer["status"] != 200:
+                return answer
             return reply(body=json.dumps(body).encode())
         c.token = token
     url.answer()
-    wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
+    c.exchanged(hold)
     return process, hold
 
 
@@ -579,7 +615,7 @@ def one_refresh(c):
     wanted = hashlib.sha256(b"canary-access-2").hexdigest()
     same({r["access_sha"] for r in results}, {wanted}, "one token")
     equal(len(c.google.requests), 1, "one POST")
-    same(parse_qsl(c.google.requests[0]["body"].decode(), strict_parsing=True), REFRESH_FORM, "form")
+    same(form_pairs(c.google.requests[0]["body"], "form"), REFRESH_FORM, "form")
 
 
 def refresh_outcomes(c):
@@ -745,7 +781,7 @@ def revoke_leaves(c, account, replacement, label):
 
 
 def revoked_token(c):
-    same(dict(parse_qsl(c.google.requests[-1]["body"].decode())), REVOKE_FORM, "token")
+    same(form_pairs(c.google.requests[-1]["body"], "token"), REVOKE_FORM, "token")
 
 
 def advised(message, service=""):
@@ -817,7 +853,7 @@ def unidentified_records(c):
     process, url = c.begin("--account", "old", "--service", "gmail", operation="hold", hold=str(hold), account="old")
     c.grants(url)
     url.answer()
-    wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
+    c.exchanged(hold)
     sent = len(c.google.requests)
     install(c.record_path("old"), records["b"])
     hold.write_text("")
@@ -896,23 +932,41 @@ def gmail_consumer(c):
 # The shipped noko. It never receives a valid code and never refreshes, checks
 # or revokes a record with tokens, because that would contact Google.
 
+def url_text(line):
+    """The one decoding of the URL line, strict, without its ending. A line that
+    is no text fails at a fixed label: the decoder's error would quote it."""
+    try:
+        return line.decode("utf-8").strip()
+    except UnicodeDecodeError:
+        raise Mismatch("URL is not text") from None
+
+
 def url_line(stream, limit):
-    """The first line of stream that is a URL. A child that stays silent, also in
-    the middle of a line, fails after limit. Reads the descriptor byte by byte,
-    so that nothing after the line is taken from the stream."""
+    """The first line of stream that is a URL. Only the current line is kept, at
+    most URL_LIMIT bytes and its ending; earlier lines are dropped undecoded. A
+    child that stays silent, also in the middle of a line, fails after limit. The
+    labels are fixed, because a line can hold the state of the sign-in. Reads the
+    descriptor byte by byte, so that nothing after the line is taken from the
+    stream."""
     end = time.monotonic() + limit
-    seen = line = b""
+    line, overlong = bytearray(), False
     while True:
         left = end - time.monotonic()
         ready = left > 0 and select_ready.select([stream.fileno()], [], [], left)[0]
-        require(ready, "no URL in time: " + (seen + line).decode(errors="replace"))
+        require(ready, "no URL in time")
         byte = os.read(stream.fileno(), 1)
-        require(byte, "no URL: " + (seen + line).decode(errors="replace"))
-        line += byte
+        require(byte, "no URL before the output ended")
         if byte == b"\n":
-            if line.startswith(b"https://"):
-                return line.decode().strip()
-            seen, line = seen + line, b""
+            if not overlong and line.startswith(b"https://"):
+                require(len(line.removesuffix(b"\r")) <= URL_LIMIT, "URL too long")
+                return url_text(line)
+            line.clear()
+            overlong = False
+        elif len(line) <= URL_LIMIT:
+            line += byte
+        else:  # one byte more than the URL and the CR of its ending
+            require(not line.startswith(b"https://"), "URL too long")
+            overlong = True
 
 
 def noko_cli(c):

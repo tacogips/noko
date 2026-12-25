@@ -393,38 +393,44 @@ plain_string :: proc(b: []u8, i: ^int) -> (s: string, ok: bool) {
 	return s, true
 }
 
-// The data string. Some services write the padding "=" as a unicode escape, so
-// up to two such escapes right before the closing quote are dropped. Every
-// other escape is refused. s borrows from b.
+// The data string. Some services write the padding "=" as a unicode escape.
+// s is what stands before the padding and borrows from b; pad counts the "="
+// after it, literal and escaped alike in either order. Nothing may follow the
+// padding, and every other escape is refused.
 @(private)
-data_string :: proc(b: []u8, i: ^int) -> (s: string, ok: bool) {
-	if i^ >= len(b) || b[i^] != '"' {return "", false}
+data_string :: proc(b: []u8, i: ^int) -> (s: string, pad: int, ok: bool) {
+	if i^ >= len(b) || b[i^] != '"' {return "", 0, false}
 	i^ += 1
 	start := i^
-	for i^ < len(b) && b[i^] != '"' && b[i^] != '\\' {
-		if b[i^] < 0x20 {return "", false}
+	for i^ < len(b) && b[i^] != '"' && b[i^] != '\\' && b[i^] != '=' {
+		if b[i^] < 0x20 {return "", 0, false}
 		i^ += 1
 	}
 	end := i^
-	for escapes := 0; escapes < 2 && len(b) - i^ >= 6; escapes += 1 {
-		e := string(b[i^:i^ + 6])
-		if e != "\\u003d" && e != "\\u003D" {break}
-		i^ += 6
+	for i^ < len(b) && pad <= 2 {
+		if b[i^] == '=' {
+			i^ += 1
+		} else if len(b) - i^ >= 6 && (string(b[i^:i^ + 6]) == "\\u003d" || string(b[i^:i^ + 6]) == "\\u003D") {
+			i^ += 6
+		} else {
+			break
+		}
+		pad += 1
 	}
-	if i^ >= len(b) || b[i^] != '"' {return "", false}
+	if pad > 2 || i^ >= len(b) || b[i^] != '"' {return "", 0, false}
 	s = transmute(string)b[start:end]
 	i^ += 1
-	return s, true
+	return s, pad, true
 }
 
 // scan_envelope reads the two selected fields without building a value tree,
 // so the encoded data is never copied. Unknown or repeated keys are refused. A
-// missing field means an empty attachment.
+// missing field means an empty attachment. data and pad are of data_string.
 @(private)
-scan_envelope :: proc(b: []u8) -> (size: int, data: string, ok: bool) {
+scan_envelope :: proc(b: []u8) -> (size: int, data: string, pad: int, ok: bool) {
 	i := 0
 	ws_skip(b, &i)
-	if i >= len(b) || b[i] != '{' {return 0, "", false}
+	if i >= len(b) || b[i] != '{' {return 0, "", 0, false}
 	i += 1
 	seen_size, seen_data := false, false
 	ws_skip(b, &i)
@@ -434,30 +440,30 @@ scan_envelope :: proc(b: []u8) -> (size: int, data: string, ok: bool) {
 		for {
 			ws_skip(b, &i)
 			key, kok := plain_string(b, &i)
-			if !kok {return 0, "", false}
+			if !kok {return 0, "", 0, false}
 			ws_skip(b, &i)
-			if i >= len(b) || b[i] != ':' {return 0, "", false}
+			if i >= len(b) || b[i] != ':' {return 0, "", 0, false}
 			i += 1
 			ws_skip(b, &i)
 			switch key {
 			case "size":
-				if seen_size {return 0, "", false}
+				if seen_size {return 0, "", 0, false}
 				seen_size = true
 				start := i
 				for i < len(b) && b[i] >= '0' && b[i] <= '9' {
 					size = size * 10 + int(b[i] - '0')
 					i += 1
-					if i - start > 10 {return 0, "", false}
+					if i - start > 10 {return 0, "", 0, false}
 				}
-				if i == start || (b[start] == '0' && i - start > 1) || size > MAX_COUNT {return 0, "", false}
+				if i == start || (b[start] == '0' && i - start > 1) || size > MAX_COUNT {return 0, "", 0, false}
 			case "data":
-				if seen_data {return 0, "", false}
+				if seen_data {return 0, "", 0, false}
 				seen_data = true
-				s, sok := data_string(b, &i)
-				if !sok {return 0, "", false}
-				data = s
+				s, p, sok := data_string(b, &i)
+				if !sok {return 0, "", 0, false}
+				data, pad = s, p
 			case:
-				return 0, "", false
+				return 0, "", 0, false
 			}
 			ws_skip(b, &i)
 			if i < len(b) && b[i] == ',' {
@@ -468,11 +474,11 @@ scan_envelope :: proc(b: []u8) -> (size: int, data: string, ok: bool) {
 				i += 1
 				break
 			}
-			return 0, "", false
+			return 0, "", 0, false
 		}
 	}
 	ws_skip(b, &i)
-	return size, data, i == len(b)
+	return size, data, pad, i == len(b)
 }
 
 @(private)
@@ -498,11 +504,11 @@ b64_value :: proc(c: u8) -> u32 {
 // excess or shortfall fails the whole part. The caller owns prefix.
 decode_envelope :: proc(body: []u8, want_size: int, allocator: mem.Allocator, keep_limit := MAX_TEXT_PREFIX) -> (prefix: []u8, st: Status) {
 	if len(body) > MAX_ENVELOPE {return nil, .Limit}
-	size, data, ok := scan_envelope(body)
+	size, data, pad, ok := scan_envelope(body)
 	if !ok {return nil, .Bad_Response}
 	if size > MAX_ATTACHMENT || want_size > MAX_ATTACHMENT {return nil, .Limit}
 	if want_size >= 0 && size != want_size {return nil, .Bad_Response}
-	declared, ok_b64 := base64url_decoded_len(data)
+	declared, ok_b64 := base64url_length(data, pad)
 	if !ok_b64 || declared != size {return nil, .Bad_Response}
 	// The capacity is exactly the final length, so buf[:] frees it in full.
 	keep := min(size, keep_limit)
@@ -512,7 +518,6 @@ decode_envelope :: proc(body: []u8, want_size: int, allocator: mem.Allocator, ke
 	acc: u32
 	bits: uint
 	for c in transmute([]u8)data {
-		if c == '=' {break}
 		acc = (acc << 6) | b64_value(c)
 		bits += 6
 		if bits >= 8 {

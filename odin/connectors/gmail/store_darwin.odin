@@ -10,6 +10,8 @@ package gmail
 import "core:mem"
 import "core:strconv"
 import "core:strings"
+import "core:sys/posix"
+import "core:time"
 
 foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
 foreign sqlite {
@@ -55,6 +57,9 @@ OPEN_READWRITE :: 0x2
 OPEN_CREATE :: 0x4
 @(private)
 SCHEMA_VERSION :: 1
+// The longest wait for a lock that another holder has.
+@(private)
+BUSY_WAIT :: 2 * time.Second
 @(private)
 EMPTY: [1]u8
 
@@ -64,6 +69,16 @@ Store :: struct {
 	// lifetime: owned by the test for as long as it uses the store.
 	after_rows:      proc(data: rawptr),
 	after_rows_data: rawptr,
+}
+
+// Whether anything stands at path. known is false when that could not be
+// learned: only present false with known true says that nothing is there.
+store_present :: proc(path: string) -> (present, known: bool) {
+	cpath, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if err != nil || cpath == nil {return false, false}
+	info: posix.stat_t
+	if posix.stat(cpath, &info) == .OK {return true, true}
+	return false, posix.errno() == .ENOENT
 }
 
 // Open the database file. Read-only opens never create or repair anything.
@@ -78,7 +93,7 @@ store_open :: proc(path: string, write: bool) -> (s: Store, st: Status) {
 		if s.db != nil {sqlite3_close(s.db)}
 		return {}, .Storage
 	}
-	sqlite3_busy_timeout(s.db, 2000)
+	sqlite3_busy_timeout(s.db, i32(BUSY_WAIT / time.Millisecond))
 	if write && !exec(&s, SCHEMA) {
 		store_close(&s)
 		return {}, .Storage
@@ -356,8 +371,16 @@ store_commit :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Coll
 // uncertain. Uncertain means a failed COMMIT or a failed ROLLBACK, so the page
 // may or may not be durable. The caller must reopen and reconcile before any
 // further work and must never infer a rollback from the failure alone.
-store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Collection) -> (status: Status, uncertain: bool) {
-	if !command(s, "BEGIN IMMEDIATE") {return .Storage, false}
+// With env, the page is committed only before deadline on the clock of
+// monotonic, and no wait for a lock lasts past it. A late page is rolled back
+// as Timeout. A deadline of 0 is none.
+store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Collection, env: ^Env = nil, deadline: time.Duration = 0) -> (status: Status, uncertain: bool) {
+	// The handle serves the ledger again afterwards.
+	defer sqlite3_busy_timeout(s.db, i32(BUSY_WAIT / time.Millisecond))
+	if commit_wait(s, env, deadline) {return .Timeout, false}
+	if !command(s, "BEGIN IMMEDIATE") {
+		return .Timeout if env != nil && expired(env, deadline) else .Storage, false
+	}
 	fail :: proc(s: ^Store, st: Status) -> (Status, bool) {
 		return st, !command(s, "ROLLBACK")
 	}
@@ -392,11 +415,27 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 		}
 		sqlite3_finalize(t.h)
 	}
+	// The writes above and the wait to begin take time too.
+	if commit_wait(s, env, deadline) {return fail(s, .Timeout)}
 	if !command(s, "COMMIT") {
 		command(s, "ROLLBACK")
 		return .Storage, true
 	}
 	return .Ok, false
+}
+
+// Lets SQLite wait for another holder no longer than what is left of the run,
+// by one reading of the clock. late: the deadline has passed.
+@(private)
+commit_wait :: proc(s: ^Store, env: ^Env, deadline: time.Duration) -> (late: bool) {
+	wait := BUSY_WAIT
+	if env != nil && deadline != 0 {
+		left := deadline - monotonic(env)
+		if left < 0 {return true}
+		wait = min(left, BUSY_WAIT)
+	}
+	sqlite3_busy_timeout(s.db, i32(wait / time.Millisecond))
+	return false
 }
 
 // store_reconcile decides what an uncertain commit did. It runs on a freshly
@@ -408,11 +447,20 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 // repeats the read. Anything else is Stale. An unreadable or absent head is
 // Storage and infers nothing.
 store_reconcile :: proc(s: ^Store, key: string, before: u64, after: ^Collection) -> Status {
+	st, _ := reconcile_head(s, key, before, after)
+	return st
+}
+
+// store_reconcile, and whether the same snapshot proved the head to be still at
+// before. A head that could not be read proves nothing.
+@(private)
+reconcile_head :: proc(s: ^Store, key: string, before: u64, after: ^Collection) -> (status: Status, unchanged: bool) {
 	durable, found, st := store_load(s, key, context.allocator)
-	if st != .Ok || !found {return .Storage}
+	if st != .Ok || !found {return .Storage, false}
 	defer collection_destroy(&durable)
-	if durable.gen == before {return .Storage}
-	return .Ok if durable.gen > before && durable.gen - before == 1 && same_collection(&durable, after) else .Stale
+	if durable.gen == before {return .Storage, true}
+	if durable.gen > before && durable.gen - before == 1 && same_collection(&durable, after) {return .Ok, false}
+	return .Stale, false
 }
 
 // Durable request and byte budgets of one collection. They live beside the

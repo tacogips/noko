@@ -84,7 +84,7 @@ answers_are_projected :: proc(t: ^testing.T) {
 		testing.expect_value(t, strings.to_string(out), c.want)
 	}
 	// A page token that could not be given back as --after is a bad response.
-	for body in ([]string{`{"nextPageToken":""}`, `{"nextPageToken":"a\nb"}`, `{"nextPageToken":"a` + "\\" + `u007fb"}`, `{"nextPageToken":7}`}) {
+	for body in ([]string{`{"nextPageToken":""}`, `{"nextPageToken":"a\nb"}`, `{"nextPageToken":"a` + "\\" + `u007fb"}`, `{"nextPageToken":"a` + "\\" + `u0000b"}`, `{"nextPageToken":7}`}) {
 		out := strings.builder_make(context.temp_allocator)
 		testing.expectf(t, project(.Drafts, body, &out) == .Bad_Response && strings.builder_len(out) == 0, "%s", body)
 	}

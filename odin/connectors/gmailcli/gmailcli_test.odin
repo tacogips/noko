@@ -63,6 +63,14 @@ the_default_account_never_overrides_a_given_one :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, gmail.Status.Ok)
 	testing.expect_value(t, req.q, "--account")
 	testing.expect_value(t, req.account, "google-personal")
+	// An ignored query is refused also when the account is the default one.
+	for c in ([][]string{{"profile"}, {"labels"}, {"message", "get", "--id", "m1"}, {"thread", "get", "--id", "t1"}, {"attachment", "get", "--message", "m1", "--id", "a1"}}) {
+		line := make([dynamic]string, context.temp_allocator)
+		append(&line, ..c)
+		append(&line, "--q", "x")
+		_, got := request_of(line[:])
+		testing.expectf(t, got == .Invalid, "%v: %v", c, got)
+	}
 	// The credential store refuses upper case, so the parser's answer is not enough.
 	_, st = request_of({"profile", "--account", "Work"})
 	testing.expect_value(t, st, gmail.Status.Invalid)
@@ -120,4 +128,25 @@ each_failure_has_at_most_one_line :: proc(t: ^testing.T) {
 		testing.expectf(t, got == c.want, "%v %v %v: got %q, want %q", c.st, c.signin, c.reason, got, c.want)
 		testing.expect(t, strings.count(got, "\n") <= 1)
 	}
+	// A C1 control of a valid save path is shown, never sent to the terminal.
+	// Quotes, backslashes and other text of several bytes stay readable.
+	parsed, st := request_of({"attachment", "get", "--message", "m1", "--id", "a1", "--save", "a\u009bb\"c\\d\u00e9\u5c71"})
+	testing.expect_value(t, st, gmail.Status.Ok)
+	saves := [?]struct {
+		reason: gmail.Reason,
+		want:   string,
+	} {
+		{.File_Exists, `noko gmail: "a\u009bb\"c\\dé山" exists already. Nothing was changed.`},
+		{.File_Failed, `noko gmail: "a\u009bb\"c\\dé山" could not be written.`},
+		{.File_Unsynced, `noko gmail: "a\u009bb\"c\\dé山" was written, but its folder could not be synced to disk.`},
+	}
+	for row in saves {
+		got := line(.Invalid, .Ok, parsed, 0, row.reason)
+		testing.expectf(t, got == strings.concatenate({row.want, "\n"}, context.temp_allocator), "%v: %q", row.reason, got)
+		testing.expect(t, strings.count(got, "\n") == 1 && !strings.contains_rune(got, 0x9b))
+	}
+	// The argument parser refuses DEL, so it is checked at the renderer.
+	shown := strings.builder_make(context.temp_allocator)
+	write_quoted(&shown, "a\x7fb")
+	testing.expect_value(t, strings.to_string(shown), `"a\u007fb"`)
 }

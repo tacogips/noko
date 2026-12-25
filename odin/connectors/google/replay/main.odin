@@ -214,6 +214,35 @@ self_test :: proc() {
 	if got := login_trouble(&unkept, 1, first); got != "the login could not be kept" {fail("self test", "insertion fault: %q", got)}
 }
 
+// The status that the exchange has to report when Google answers answer. held is
+// what the record had before the sign-in. It is worked out apart from the grant
+// that granted_text fakes. Without a whole split there is an error and no status.
+// The lists belong to allocator, which is scratch of the step.
+exchange_status :: proc(asked, held, answer: string, allocator: mem.Allocator) -> (want: google.Status, err: mem.Allocator_Error) {
+	switch answer {
+	case "refused": return .Code_Refused, nil
+	case "network": return .Network, nil
+	}
+	wanted := strings.fields(asked, allocator) or_return
+	had: []string
+	if answer == "part" {had = strings.fields(held, allocator) or_return}
+	for scope in wanted {
+		if answer == "all" || slice.contains(had, scope) {return .Ok, nil}
+	}
+	return .Nothing_Granted, nil
+}
+
+// What storing reports: a scope that was asked for and not granted must be told.
+// As exchange_status for errors and allocator.
+store_status :: proc(asked, granted: string, allocator: mem.Allocator) -> (want: google.Status, err: mem.Allocator_Error) {
+	wanted := strings.fields(asked, allocator) or_return
+	got := strings.fields(granted, allocator) or_return
+	for scope in wanted {
+		if !slice.contains(got, scope) {return .Partial, nil}
+	}
+	return .Ok, nil
+}
+
 // The scopes that Google grants, in the order asked for: all of them, or those
 // held before. Empty with an error when the text could not be built whole. The
 // text and the lists belong to allocator, which is scratch of the step.
@@ -246,24 +275,81 @@ concrete :: proc(names: []string, allocator: mem.Allocator) -> (text: string, er
 	return strings.join(out[:], " ", allocator)
 }
 
+// Passes to backing until the allocation numbered refuse_at, which it refuses.
+Refusing :: struct {
+	backing:   mem.Allocator,
+	count:     int,
+	refuse_at: int,
+}
+
+refusing :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refusing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		r.count += 1
+		if r.count == r.refuse_at {return nil, .Out_Of_Memory}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Both status predictions must report every split that was refused, split the
+// held scopes once however many were asked, and leave no scratch behind.
+status_test :: proc() {
+	THREE :: P + "calendar.freebusy " + P + "documents.readonly " + P + "gmail.readonly"
+	TWO :: P + "gmail.readonly " + P + "calendar.freebusy"
+	Row :: struct {
+		store:       bool, // store_status, else exchange_status
+		asked, held: string, // held is the grant for store_status
+		answer:      string,
+		want:        google.Status,
+		allocations: int, // one per non-empty text that is split
+	}
+	rows := [?]Row {
+		{asked = THREE, held = TWO, answer = "refused", want = .Code_Refused},
+		{asked = THREE, held = TWO, answer = "network", want = .Network},
+		{asked = THREE, held = "", answer = "part", want = .Nothing_Granted, allocations = 1},
+		{asked = THREE, held = P + "other", answer = "part", want = .Nothing_Granted, allocations = 2},
+		// Three asked, one of them held last: one split of each.
+		{asked = THREE, held = P + "gmail.readonly", answer = "part", want = .Ok, allocations = 2},
+		{asked = THREE, held = THREE, answer = "part", want = .Ok, allocations = 2},
+		{asked = THREE, held = "", answer = "all", want = .Ok, allocations = 1},
+		{asked = "", held = "", answer = "all", want = .Nothing_Granted},
+		{store = true, asked = THREE, held = "", want = .Partial, allocations = 1},
+		{store = true, asked = THREE, held = TWO, want = .Partial, allocations = 2},
+		{store = true, asked = TWO, held = THREE, want = .Ok, allocations = 2},
+		{store = true, asked = "", held = "", want = .Ok},
+	}
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {fail("self test", "no arena")}
+	defer virtual.arena_destroy(&arena)
+	// Nothing may come from anywhere but the scratch that is passed in.
+	context.allocator = mem.panic_allocator()
+	context.temp_allocator = mem.panic_allocator()
+	for row, i in rows {
+		for refuse_at in 0 ..= row.allocations {
+			r := Refusing{backing = virtual.arena_allocator(&arena), refuse_at = refuse_at}
+			allocator := mem.Allocator{procedure = refusing, data = &r}
+			want: google.Status
+			err: mem.Allocator_Error
+			if row.store {
+				want, err = store_status(row.asked, row.held, allocator)
+			} else {
+				want, err = exchange_status(row.asked, row.held, row.answer, allocator)
+			}
+			if refuse_at == 0 {
+				if err != nil || want != row.want || r.count != row.allocations {fail("self test", "status %d: %v, %v, %d allocations", i, want, err, r.count)}
+			} else if err != .Out_Of_Memory || r.count != refuse_at {
+				fail("self test", "status %d refused at %d: %v, %d allocations", i, refuse_at, err, r.count)
+			}
+			virtual.arena_free_all(&arena)
+			if held := virtual.arena_total_used(&arena); held != 0 {fail("self test", "status %d: %d bytes held", i, held)}
+		}
+	}
+}
+
 // Both scope texts must report a refused allocation and publish nothing, and
 // keep the empty grant, the sorted expectation and the order of a grant.
 scope_text_test :: proc() {
-	// Passes to the heap until the allocation numbered refuse_at.
-	Refusing :: struct {
-		backing:   mem.Allocator,
-		count:     int,
-		refuse_at: int,
-	}
-	refusing :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
-		r := (^Refusing)(data)
-		#partial switch mode {
-		case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
-			r.count += 1
-			if r.count == r.refuse_at {return nil, .Out_Of_Memory}
-		}
-		return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
-	}
 	ASKED :: P + "calendar.freebusy " + P + "documents.readonly " + P + "gmail.readonly"
 	HELD :: P + "gmail.readonly " + P + "calendar.freebusy"
 	Row :: struct {
@@ -417,28 +503,21 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 		finish_sign_in(p)
 	case "exchange":
 		p.answer = arg
-		kept := 0
-		for scope in strings.fields(parameter(p.url, "scope"), context.temp_allocator) {
-			if arg == "all" || (arg == "part" && slice.contains(strings.fields(p.before, context.temp_allocator), scope)) {kept += 1}
-		}
-		want: google.Status = arg == "refused" ? .Code_Refused : arg == "network" ? .Network : kept == 0 ? .Nothing_Granted : .Ok
+		want, split_error := exchange_status(parameter(p.url, "scope"), p.before, arg, context.temp_allocator)
+		if split_error != nil {fail(where_, "out of memory for the scopes: %v", split_error)}
 		got := google.signin_exchange(&p.sign)
 		expect(where_, got, want)
 		if got == .Ok {p.phase = .Exchanged} else {finish_sign_in(p)}
 	case "store":
 		before_generation := record_generation(w)
-		asked := strings.fields(parameter(p.url, "scope"), context.temp_allocator)
+		asked := parameter(p.url, "scope")
 		result: google.Result
 		st := google.signin_store(&p.sign, &result)
 		after_generation := record_generation(w)
 		if after_generation != before_generation {
-			// A scope that was asked for and not granted must be reported.
-			granted := strings.fields(result.granted, context.temp_allocator)
-			left_out := false
-			for scope in asked {
-				if !slice.contains(granted, scope) {left_out = true}
-			}
-			expect(where_, st, left_out ? .Partial : .Ok)
+			want, split_error := store_status(asked, result.granted, context.temp_allocator)
+			if split_error != nil {fail(where_, "out of memory for the scopes: %v", split_error)}
+			expect(where_, st, want)
 			// The new tokens are fresh for the clock of this world.
 			w.now = result.expires_at - LIFETIME
 		} else {
@@ -612,6 +691,7 @@ main :: proc() {
 	if len(os.args) < 3 {fail("usage", "replay <directory> <trace>...")}
 	self_test()
 	scope_text_test()
+	status_test()
 	// Both trackers and the arena take their own memory from the process heap,
 	// and live until the last trace ends.
 	general, records: mem.Tracking_Allocator

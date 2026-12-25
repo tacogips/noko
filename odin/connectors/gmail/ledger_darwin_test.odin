@@ -11,6 +11,7 @@ package gmail
 import "core:fmt"
 import "core:strings"
 import "core:testing"
+import "core:time"
 
 @(private)
 test_key :: proc() -> string {
@@ -631,6 +632,12 @@ failed_begin_publishes_nothing :: proc(t: ^testing.T) {
 	expect_usage(t, &s, key, 1, 500, 0, 0, 0)
 }
 
+// A clock that is past every deadline of these tests.
+@(private = "file")
+long_past :: proc(env: ^Env) -> time.Duration {
+	return time.Hour
+}
+
 // reconcile_commit detaches the borrow and returns it only for a proven page.
 @(private = "file")
 reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T) {
@@ -652,6 +659,16 @@ reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T) {
 	// The page never landed.
 	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll), Status.Storage)
 	testing.expect_value(t, l, Ledger{})
+	// Past the deadline it is the late commit. A head that is not there proves
+	// nothing, and stays a storage failure.
+	env.clock = long_past
+	l = published
+	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Timeout)
+	testing.expect_value(t, l, Ledger{})
+	l = published
+	testing.expect_value(t, reconcile_commit(&env, &s, &l, "no-such-key", 0, &staged.coll, time.Second), Status.Storage)
+	testing.expect_value(t, l, Ledger{})
+	env.clock = nil
 	l = published
 	wrote, _ := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
 	testing.expect_value(t, wrote, Status.Ok)
@@ -663,6 +680,14 @@ reconcile_returns_the_borrow_only_when_proven :: proc(t: ^testing.T) {
 	other.cursor = "zzz"
 	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &other), Status.Stale)
 	testing.expect_value(t, l, Ledger{})
+	// A deadline that has passed changes neither a proven nor a competing result.
+	env.clock = long_past
+	l = published
+	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &staged.coll, time.Second), Status.Ok)
+	testing.expect_value(t, l, published)
+	testing.expect_value(t, reconcile_commit(&env, &s, &l, key, staged.before, &other, time.Second), Status.Stale)
+	testing.expect_value(t, l, Ledger{})
+	env.clock = nil
 	// The reopen fails under a missing directory.
 	l = published
 	env.store_root = fmt.tprintf("%s/missing", root)

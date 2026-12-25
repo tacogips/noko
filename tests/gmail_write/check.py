@@ -399,7 +399,24 @@ def send_plain(c):
     request = c.gmail.requests[-1]
     equal((request["method"], request["path"], request["body"]), ("POST", BASE + "drafts/send", b'{"id":"d1"}'),
           "send draft")
-    equal(len(c.gmail.requests), 3, "one request each")
+    # A quoted comma is part of one name and leaves as it was written.
+    named = '"Doe, John" <recipient@example.test>'
+    mail = c.mail_file(dict(MAIL, to=[named]), "quoted.json")
+    equal(c.ok("send", "message", "--mail", mail, "--allow-send"), SENT, "quoted comma")
+    expected = plain_message().replace(b"To: recipient@example.test", b"To: " + named.encode())
+    equal(raw_of(c.gmail.requests[-1], False), (expected, {}), "quoted comma body")
+    equal(len(c.gmail.requests), 4, "one request each")
+    # The colons of a domain literal name no group, in either list.
+    literal = '"Doe, Jane" <j@[IPv6:2001:db8::1]>'
+    for field, to, cc, lines in (("to", [literal], [], b"To: " + literal.encode()),
+                                 ("cc", MAIL["to"], [literal],
+                                  b"To: recipient@example.test\r\nCc: " + literal.encode())):
+        mail = c.mail_file(dict(MAIL, to=to, cc=cc), f"literal-{field}.json")
+        before = len(c.gmail.requests)
+        equal(c.ok("send", "message", "--mail", mail, "--allow-send"), SENT, "literal in " + field)
+        expected = plain_message().replace(b"To: recipient@example.test", lines)
+        equal(raw_of(c.gmail.requests[-1], False), (expected, {}), "literal body in " + field)
+        equal(len(c.gmail.requests), before + 1, "one request for a literal in " + field)
 
 
 def drafts_never_send(c):
@@ -449,6 +466,23 @@ def bad_mail_sends_nothing(c):
         (["--mail", c.mail_file(b"not json", "bad.json")], "noko gmail: The mail file is not one JSON object.\n"),
         (["--mail", c.mail_file(), "--attach", str(huge)], "noko gmail: The mail is larger than 25 MiB.\n"),
     ]
+    # Each element of to and cc is one mailbox, so the limit of 500 counts what
+    # would be sent.
+    def refused_field(field):
+        return f'noko gmail: The mail field "{field}" is missing, unknown or not usable.\n'
+
+    one = "r@example.test"
+    pair = "a@example.test, b@example.test"
+    for name, field, to, cc in (("hidden-pair", "cc", [one] * 499, [pair]), ("empty-mailbox", "to", [" "], []),
+                                ("over-limit", "cc", [one] * 251, [one] * 250)):
+        table.append((["--mail", c.mail_file(dict(MAIL, to=to, cc=cc), name + ".json")], refused_field(field)))
+    # A quoted string is no domain, and brackets neither stay open nor hide a
+    # second mailbox.
+    for n, bad in enumerate(('j@""', "j@[]", "j@[192.0.2.1", "j@x.test]", "j@[192.0.2.1] b@example.test",
+                             "j@[192.0.2.1], b@example.test")):
+        for field, to, cc in (("to", [bad], []), ("cc", [one], [bad])):
+            path = c.mail_file(dict(MAIL, to=to, cc=cc), f"literal-{field}-{n}.json")
+            table.append((["--mail", path], refused_field(field)))
     # Once without any credential store and once with a sign-in.
     for signed_in in (False, True):
         if signed_in:

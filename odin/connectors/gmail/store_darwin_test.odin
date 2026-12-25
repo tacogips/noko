@@ -161,9 +161,67 @@ check_refused_copies :: proc(t: ^testing.T) {
 	sqlite3_finalize(absent.h)
 }
 
+// A digest says "not collected" only for a folder, file or key that is not
+// there; a store that cannot be opened is a storage failure. Nothing is made.
+@(private = "file")
+check_digest_absence :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := fmt.tprintf("%s/gmail.db", root)
+	cpath := strings.clone_to_cstring(path, context.temp_allocator)
+	collected, _ := parse({"digest", "--account", "acct1", "--q", "x"})
+	other, _ := parse({"digest", "--account", "acct1", "--q", "y"})
+	ctx := Context{principal = "p1"}
+
+	run :: proc(t: ^testing.T, ctx: ^Context, folder: string, req: Request, want: Status, reason: Reason, output := "", loc := #caller_location) {
+		env := Env{ctx = ctx, store_root = folder}
+		out := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out)
+		testing.expect_value(t, run_digest(&env, req, &out), want, loc = loc)
+		testing.expect_value(t, env.reason, reason, loc = loc)
+		testing.expect_value(t, env.requests, 0, loc = loc)
+		testing.expect_value(t, strings.to_string(out), output, loc = loc)
+	}
+	info: posix.stat_t
+	nowhere := fmt.tprintf("%s/none", root)
+	run(t, &ctx, nowhere, collected, .Invalid, .Not_Collected)
+	testing.expect(t, posix.lstat(strings.clone_to_cstring(nowhere, context.temp_allocator), &info) != .OK)
+	run(t, &ctx, root, collected, .Invalid, .Not_Collected)
+	testing.expect(t, posix.lstat(cpath, &info) != .OK)
+
+	testing.expect(t, posix.mkdir(cpath, transmute(posix.mode_t)u16(0o700)) == .OK)
+	run(t, &ctx, root, collected, .Storage, .None)
+	testing.expect(t, posix.rmdir(cpath) == .OK)
+
+	// Without the path of the database there is no answer about it.
+	short := refusing(len(path))
+	{
+		context.temp_allocator = flaky_allocator(&short)
+		run(t, &ctx, root, collected, .Storage, .None)
+	}
+	testing.expect_value(t, short.refused, len(path))
+
+	want: string
+	{
+		s, st := store_open(path, true)
+		testing.expect_value(t, st, Status.Ok)
+		defer store_close(&s)
+		key := collection_key("p1", collected, context.temp_allocator)
+		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		c, found, lst := store_load(&s, key, context.allocator)
+		testing.expect(t, found && lst == .Ok)
+		defer collection_destroy(&c)
+		testing.expect_value(t, publish(&s, key, &c, {"A"}, ""), Status.Ok)
+		want = strings.concatenate({`{"ok":true,"data":`, digest(&c, context.temp_allocator), "}"}, context.temp_allocator)
+	}
+	run(t, &ctx, root, other, .Invalid, .Not_Collected)
+	run(t, &ctx, root, collected, .Ok, .None, want)
+}
+
 @(test)
 store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	check_refused_copies(t)
+	check_digest_absence(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)

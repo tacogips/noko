@@ -116,7 +116,7 @@ class Wire:
         self.seen_paths = list(paths)
         self.gmail.requests = [request(token, path) for token, path in zip(self.tokens, paths)]
         if self.form is not None:
-            body = urlencode(self.form).encode()
+            body = self.form if isinstance(self.form, bytes) else urlencode(self.form).encode()
             self.google.requests = [{"method": "POST", "path": "/token", "body": body}]
 
 
@@ -148,11 +148,14 @@ def secrecy_stub():
             return {"messagesTotal": 1, "threadsTotal": 1}
 
     good = ["canary-access-0", "canary-access-1"]
-    other = {**check.REFRESH_FORM, "refresh_token": "canary-refresh-z"}
+    other = [(key, "canary-refresh-z" if key == "refresh_token" else value) for key, value in check.REFRESH_FORM]
     fails(check.rejected_token, "bearers",
           lambda: Rejected(["canary-access-0", "canary-access-z"], form=check.REFRESH_FORM))
     fails(check.rejected_token, "refresh form", lambda: Rejected(good, form=other))
     passes(check.rejected_token, lambda: Rejected(good, form=check.REFRESH_FORM))
+    # Raw bodies that a dictionary or a lenient parser would take for the form.
+    for body in evidence.form_bodies(check.REFRESH_FORM):
+        fails(check.rejected_token, "refresh form", lambda body=body: Rejected(good, form=body))
 
     class Reads(Wire):
         def ok(self, *args):

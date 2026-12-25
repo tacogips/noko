@@ -339,7 +339,9 @@ def main():
     steps = sum(len(json.loads(t.read_text())["states"]) - 1 for t in traces)
     require(steps > 0, "the traces hold no step")
     replayed = f"gmail replay runs={len(traces)} steps={steps}"
-    require(replayed in run("replay-clean", [clean, *traces], env=env).splitlines(), f"clean replay did not report {replayed}")
+    lines = run("replay-clean", [clean, *traces], env=env).splitlines()
+    require("gmail replay ownership ok" in lines, "the replay did not check the ownership of its observations")
+    require(replayed in lines, f"clean replay did not report {replayed}")
     for mutant, (_, field) in MUTANTS.items():
         binary = work / ("replay-" + mutant)
         run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),

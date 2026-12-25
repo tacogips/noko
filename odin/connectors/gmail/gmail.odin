@@ -332,10 +332,14 @@ parse :: proc(args: []string) -> (req: Request, st: Status) {
 	if seen[6] && req.op != .Attachment_Get {return {}, .Invalid}
 	// Paging flags only belong to list shaped reads.
 	if seen[4] && (req.op == .Profile || req.op == .Labels || req.op == .Thread_Get || req.op == .Attachment_Get) {return {}, .Invalid}
+	// A query is required where there is nothing to read without one, optional
+	// on the two lists and refused everywhere else, not ignored.
 	switch req.op {
 	case .Messages_Search, .Collect, .Resume, .Digest:
 		if !req.has_q {return {}, .Invalid}
-	case .Message_Get, .Messages_List, .Thread_Get, .Threads_List, .Attachment_Get, .Profile, .Labels, .None:
+	case .Messages_List, .Threads_List:
+	case .Message_Get, .Thread_Get, .Attachment_Get, .Profile, .Labels, .None:
+		if req.has_q {return {}, .Invalid}
 	}
 	// Continuations only belong to list shaped reads.
 	if seen[3] && req.op != .Messages_List && req.op != .Messages_Search && req.op != .Threads_List {return {}, .Invalid}

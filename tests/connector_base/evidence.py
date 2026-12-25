@@ -16,6 +16,7 @@ import subprocess
 import time
 import traceback
 import types
+from urllib.parse import parse_qsl, quote
 
 WORKERS = 2
 
@@ -72,6 +73,34 @@ def same(got, want, label):
     names only the label, never a field or a value. Keep secret literals out of
     the calling line, which a traceback shows."""
     require(got == want, label)
+
+
+def form_pairs(body, label):
+    """The pairs of a form body in their order, blank values kept, so that a
+    repeated or an extra field stays visible to the comparison. A body that is
+    not a strict form fails at label, which is all that is told: the decoder's
+    own error would quote the field."""
+    try:
+        return parse_qsl(body.decode("ascii"), keep_blank_values=True, strict_parsing=True, errors="strict")
+    except ValueError:  # UnicodeDecodeError is one
+        raise Mismatch(label) from None
+
+
+def form_bodies(good):
+    """Raw bodies that a comparison with the pairs good has to refuse: a wrong
+    value before the correct one, another order, a further blank field, a field
+    without a value and bytes that are no text. Each carries a canary."""
+    fields = [f"{key}={quote(value, safe='')}" for key, value in good]
+    name = good[-1][0]
+    exact = "&".join(fields)
+    reordered = ["&".join(fields[::-1])] if len(fields) > 1 else []  # one field has one order
+    return [body.encode("latin-1") for body in (
+        "&".join([f"{name}=canary-shadowed", *fields]),
+        *reordered,
+        exact + "&canary-extra=",
+        exact + "&canary-bare",
+        exact + "&canary-bytes=\xff",
+        exact + "&canary-percent=%ff")]
 
 
 def hand(processes, process, payload=None):

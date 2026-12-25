@@ -1,6 +1,7 @@
 #+test
 package gmail
 
+import "core:encoding/json"
 import "core:strings"
 import "core:testing"
 
@@ -301,6 +302,33 @@ threads_projection_checks_pages_tokens_and_repeats :: proc(t: ^testing.T) {
 	testing.expect_value(t, pst, Status.Ok)
 	testing.expect_value(t, req.after, "a b%c")
 	strings.builder_reset(&out)
+	// What is printed, read back and given as --after reaches the request whole.
+	// The expected bytes are spelled here, not taken from the encoder.
+	Token :: struct {
+		token, sent: string,
+	}
+	most := strings.repeat("k", MAX_TEXT, context.temp_allocator)
+	tokens := [?]Token {
+		{"a b%c", "a%20b%25c"},
+		{" % ", "%20%25%20"},
+		{most, most},
+		{strings.repeat(" %", MAX_TEXT / 2, context.temp_allocator), strings.repeat("%20%25", MAX_TEXT / 2, context.temp_allocator)},
+	}
+	for row, i in tokens {
+		body := strings.concatenate({`{"nextPageToken":"`, row.token, `"}`}, context.temp_allocator)
+		testing.expect_value(t, project_threads(as_bytes(body), 25, &out), Status.Ok)
+		value, perr := json.parse(as_bytes(strings.to_string(out)), .JSON, true, context.temp_allocator)
+		testing.expect_value(t, perr, json.Error.None)
+		object, _ := value.(json.Object)
+		printed, _ := object["nextPageToken"].(json.String)
+		again, ast := parse({"threads", "list", "--account", "acct1", "--after", string(printed)})
+		testing.expect_value(t, ast, Status.Ok)
+		target, tst := threads_target(again.first, again.after, again.q, again.has_q, context.temp_allocator)
+		testing.expect_value(t, tst, Status.Ok)
+		want := strings.concatenate({"/gmail/v1/users/me/threads?maxResults=25&pageToken=", row.sent, "&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate"}, context.temp_allocator)
+		testing.expectf(t, target == want, "token %d: %d bytes, want %d", i, len(target), len(want))
+		strings.builder_reset(&out)
+	}
 	// One that could not be given back is a bad response.
 	for body in ([]string{`{"nextPageToken":"a\nb"}`, `{"nextPageToken":"a` + JSON_U + `0000b"}`, `{"nextPageToken":"a` + JSON_U + `007fb"}`}) {
 		check_refused(t, "token with a control byte", project_threads(as_bytes(body), 25, &out), .Bad_Response, &out)
@@ -394,6 +422,19 @@ base64url_length_is_exact_for_every_remainder :: proc(t: ^testing.T) {
 	for text in ([]string{"Y", "YQ=", "YQ===", "Y Q", "Y+Q", "Y/Q", "YWJjZ", "====", "=", "YWI==", "YW\x00"}) {
 		_, ok := base64url_decoded_len(text)
 		testing.expectf(t, !ok, "%q must be refused", text)
+	}
+	// The metadata read takes the same padding, however it is spelled, as the
+	// streaming decoder of save and collection.
+	out := fresh()
+	for data in ([]string{"YQ==", "YQ=" + JSON_U + "003d", "YQ" + JSON_U + "003D="}) {
+		body := strings.concatenate({`{"size":1,"data":"`, data, `"}`}, context.temp_allocator)
+		testing.expectf(t, project_attachment(as_bytes(body), "m1", "a1", &out) == .Ok, "%s", data)
+		testing.expect_value(t, strings.to_string(out), `{"messageId":"m1","id":"a1","size":1}`)
+		strings.builder_reset(&out)
+	}
+	for data in ([]string{"YWJj" + JSON_U + "003d", "YQ" + JSON_U + "003dAA", "YQ==" + JSON_U + "003d"}) {
+		body := strings.concatenate({`{"size":3,"data":"`, data, `"}`}, context.temp_allocator)
+		check_refused(t, data, project_attachment(as_bytes(body), "m1", "a1", &out), .Bad_Response, &out)
 	}
 }
 

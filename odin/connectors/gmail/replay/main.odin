@@ -5,9 +5,9 @@
 // with the model. Run with RAVEN_RUN_DIR naming the private scratch directory.
 package main
 
-import "base:runtime"
 import "core:fmt"
 import "core:mem"
+import "core:mem/virtual"
 import "core:os"
 import "core:slice"
 import "core:strings"
@@ -18,13 +18,15 @@ import gm ".."
 Action :: struct {
 	op:                        string,
 	auth, cancel, pgen, pcur:  u64,
-	ids:                       [dynamic]u64,
+	ids:                       []u64, // in the arena of the step
 	next:                      u64,
 }
 
+// The lists of a decoded Obs are in the arena of the step. Those of an observed
+// one belong to Replay_State, from its allocator.
 Obs :: struct {
-	rows:                  [dynamic]u64,
-	hist:                  [dynamic]u64,
+	rows:                  []u64,
+	hist:                  []u64,
 	gen, head, done, calls: u64,
 }
 
@@ -45,14 +47,10 @@ Replay_State :: struct {
 	cur:    Obs,
 	durable: Obs,
 	prev:   Obs,
+	alloc:  mem.Allocator, // owns cur, durable and prev
 }
 
-runs, steps: int
-
-push :: proc(d: ^[dynamic]u64, v: ..u64) {
-	if d.allocator.procedure == nil {d.allocator = runtime.heap_allocator()}
-	append(d, ..v)
-}
+runs, steps, directories: int
 
 bad :: proc(detail: string) -> q.Decode_Error {
 	return q.Decode_Fault{.Type_Mismatch, detail, 0}
@@ -62,10 +60,14 @@ num :: proc(r: q.Record, field: string) -> (u64, q.Decode_Error) {
 	return q.expect_int(q.field_value(r, field), u64)
 }
 
-int_list :: proc(r: q.Record, field: string) -> (out: [dynamic]u64, err: q.Decode_Error) {
+// Decodes into a, the arena of the step. A list that does not decode whole
+// gives nothing.
+int_list :: proc(r: q.Record, field: string, a: mem.Allocator) -> (out: []u64, err: q.Decode_Error) {
 	l := q.expect_list(q.field_value(r, field)) or_return
-	for x in l {push(&out, q.expect_int(x, u64) or_return)}
-	return out, nil
+	made, merr := make([]u64, len(l), a)
+	if merr != nil {return nil, bad("no memory for a list")}
+	for x, i in l {made[i] = q.expect_int(x, u64) or_return}
+	return made, nil
 }
 
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
@@ -78,7 +80,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 	v.pgen = num(r, "pgen") or_return
 	v.pcur = num(r, "pcur") or_return
 	v.next = num(r, "next") or_return
-	v.ids = int_list(r, "ids") or_return
+	v.ids = int_list(r, "ids", a) or_return
 	if v.auth > 3 || v.cancel > 2 || v.pcur > 4 || v.next > 4 {return {}, bad("input outside model")}
 	for id in v.ids {
 		if id < 1 || id > 4 {return {}, bad("message outside model")}
@@ -86,11 +88,11 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 	return v, nil
 }
 
-decode_obs :: proc(row: q.Record, name: string) -> (m: Obs, err: q.Decode_Error) {
+decode_obs :: proc(row: q.Record, name: string, a: mem.Allocator) -> (m: Obs, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, name)) or_return
 	q.require_exact_fields(r, {"rows", "gen", "head", "done", "hist", "calls"}) or_return
-	m.rows = int_list(r, "rows") or_return
-	m.hist = int_list(r, "hist") or_return
+	m.rows = int_list(r, "rows", a) or_return
+	m.hist = int_list(r, "hist", a) or_return
 	m.gen = num(r, "gen") or_return
 	m.head = num(r, "head") or_return
 	done := q.expect_bool(q.field_value(r, "done")) or_return
@@ -100,8 +102,8 @@ decode_obs :: proc(row: q.Record, name: string) -> (m: Obs, err: q.Decode_Error)
 }
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
-	e.cur = decode_obs(row, "cur") or_return
-	e.prev = decode_obs(row, "prev") or_return
+	e.cur = decode_obs(row, "cur", a) or_return
+	e.prev = decode_obs(row, "prev", a) or_return
 	e.status = q.expect_string(q.field_value(row, "status")) or_return
 	return e, nil
 }
@@ -132,30 +134,56 @@ status_text :: proc(st: gm.Status) -> string {
 	return "Other"
 }
 
-observe :: proc(c: ^gm.Collection) -> (m: Obs) {
-	for r in c.rows {push(&m.rows, index_of(r.id))}
-	for t in c.cursors {push(&m.hist, index_of(t))}
-	slice.sort(m.hist[:])
+obs_destroy :: proc(o: ^Obs, a: mem.Allocator) {
+	delete(o.rows, a)
+	delete(o.hist, a)
+	o^ = {}
+}
+
+// Takes over next and releases what dst held.
+obs_replace :: proc(dst: ^Obs, next: Obs, a: mem.Allocator) {
+	obs_destroy(dst, a)
+	dst^ = next
+}
+
+// Both lists or, without memory, nothing.
+observe :: proc(c: ^gm.Collection, a: mem.Allocator) -> (m: Obs, ok: bool) {
+	rows, rerr := make([]u64, len(c.rows), a)
+	if rerr != nil {return {}, false}
+	hist, herr := make([]u64, len(c.cursors), a)
+	if herr != nil {
+		delete(rows, a)
+		return {}, false
+	}
+	for r, i in c.rows {rows[i] = index_of(r.id)}
+	for t, i in c.cursors {hist[i] = index_of(t)}
+	slice.sort(hist)
+	m.rows, m.hist = rows, hist
 	m.gen = c.gen
 	m.head = index_of(c.cursor)
 	m.done = u64(1) if c.done else u64(0)
 	m.calls = c.calls
-	return
+	return m, true
 }
 
-clone_obs :: proc(o: Obs) -> (c: Obs) {
+clone_obs :: proc(o: Obs, a: mem.Allocator) -> (c: Obs, ok: bool) {
+	rows, rerr := slice.clone(o.rows, a)
+	if rerr != nil {return {}, false}
+	hist, herr := slice.clone(o.hist, a)
+	if herr != nil {
+		delete(rows, a)
+		return {}, false
+	}
 	c = o
-	c.rows = nil
-	c.hist = nil
-	push(&c.rows, ..o.rows[:])
-	push(&c.hist, ..o.hist[:])
-	return
+	c.rows, c.hist = rows, hist
+	return c, true
 }
 
 scratch :: proc(s: ^Replay_State) -> bool {
 	base := posix.getenv("RAVEN_RUN_DIR")
 	if base == nil || len(string(base)) == 0 {return false}
-	s.root = strings.clone(fmt.tprintf("%s/gm-replay.%d.%d", string(base), posix.getpid(), runs))
+	directories += 1
+	s.root = strings.clone(fmt.tprintf("%s/gm-replay.%d.%d", string(base), posix.getpid(), directories))
 	if posix.mkdir(strings.clone_to_cstring(s.root, context.temp_allocator), transmute(posix.mode_t)u16(0o700)) != .OK {return false}
 	s.path = strings.clone(fmt.tprintf("%s/gmail.db", s.root))
 	return true
@@ -175,6 +203,7 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 	runs += 1
 	cleanup(s)
 	s^ = {}
+	s.alloc = context.allocator
 	if !scratch(s) {return false}
 	req, pst := gm.parse({"collect", "--account", "acct1", "--q", "x"})
 	if pst != .Ok {return false}
@@ -185,15 +214,16 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 	if gm.store_create(&s.store, s.key) != .Ok {return false}
 	if !reload(s) {return false}
 	s.status = "Ok"
-	s.cur = observe(&s.c)
-	s.durable = clone_obs(s.cur)
-	s.prev = clone_obs(s.cur)
+	s.cur = observe(&s.c, s.alloc) or_return
+	s.durable = clone_obs(s.cur, s.alloc) or_return
+	s.prev = clone_obs(s.cur, s.alloc) or_return
 	return true
 }
 
 apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	steps += 1
-	s.prev = clone_obs(s.cur)
+	prev := clone_obs(s.cur, s.alloc) or_return
+	obs_replace(&s.prev, prev, s.alloc)
 	if a.op == "restart" {
 		calls := s.c.calls
 		gm.store_close(&s.store)
@@ -232,11 +262,14 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	} else {
 		return false
 	}
-	s.cur = observe(&s.c)
+	cur := observe(&s.c, s.alloc) or_return
+	obs_replace(&s.cur, cur, s.alloc)
 	d, found, st := gm.store_load(&s.store, s.key, context.allocator)
 	if !found || st != .Ok {return false}
-	s.durable = observe(&d)
+	durable, seen := observe(&d, s.alloc)
 	gm.collection_destroy(&d)
+	if !seen {return false}
+	obs_replace(&s.durable, durable, s.alloc)
 	return true
 }
 
@@ -262,6 +295,9 @@ compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) ->
 action_name :: proc(a: Action) -> string {return a.op}
 
 cleanup :: proc(s: ^Replay_State) {
+	obs_destroy(&s.cur, s.alloc)
+	obs_destroy(&s.durable, s.alloc)
+	obs_destroy(&s.prev, s.alloc)
 	if s.loaded {gm.collection_destroy(&s.c)}
 	if s.open {gm.store_close(&s.store)}
 	delete(s.root)
@@ -271,7 +307,74 @@ cleanup :: proc(s: ^Replay_State) {
 	s.root, s.path, s.key = "", "", ""
 }
 
+// Every non-empty list of the three observations is its own live block of track.
+owned :: proc(track: ^mem.Tracking_Allocator, s: ^Replay_State) -> bool {
+	lists := [?][]u64{s.cur.rows, s.cur.hist, s.prev.rows, s.prev.hist, s.durable.rows, s.durable.hist}
+	for list, i in lists {
+		if len(list) == 0 {continue}
+		if rawptr(raw_data(list)) not_in track.allocation_map {return false}
+		for other in lists[:i] {
+			if raw_data(other) == raw_data(list) {return false}
+		}
+	}
+	return true
+}
+
+// A list is decoded whole into the given allocator or not at all.
+decoder_test :: proc() -> bool {
+	refuse :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		return nil, .Out_Of_Memory
+	}
+	whole := []q.Value{q.Big_Int("1"), q.Big_Int("2")}
+	broken := []q.Value{q.Big_Int("1"), string("two")}
+	row := q.Record([]q.Record_Field{{"whole", q.List(whole)}, {"broken", q.List(broken)}, {"other", string("text")}})
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {return false}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	good, gerr := int_list(row, "whole", a)
+	if gerr != nil || len(good) != 2 || good[0] != 1 || good[1] != 2 {return false}
+	for field in ([]string{"broken", "other", "absent"}) {
+		out, err := int_list(row, field, a)
+		if err == nil || out != nil {return false}
+	}
+	out, err := int_list(row, "whole", mem.Allocator{procedure = refuse})
+	return err != nil && out == nil
+}
+
+// Drives two traces with restarts through the production steps, whatever the
+// seeded defect, and looks only at who owns the observations.
+ownership_test :: proc() -> bool {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	context.allocator = mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	first, second := [?]u64{1, 2}, [?]u64{3}
+	initial := Action{op = "init"}
+	restart := Action{op = "restart"}
+	page_one := Action{op = "page", ids = first[:], next = 1}
+	page_two := Action{op = "page", pgen = 1, pcur = 1, ids = second[:]}
+	s: Replay_State
+	ok := true
+	for trace in 0 ..< 2 {
+		ok = ok && apply_init(&s, initial) && owned(&track, &s)
+		ok = ok && apply_step(&s, page_one) && owned(&track, &s) && len(s.cur.rows) == 2 && len(s.durable.rows) == 2
+		ok = ok && apply_step(&s, restart) && owned(&track, &s) && len(s.prev.rows) == 2
+		if trace == 0 {ok = ok && apply_step(&s, page_two) && owned(&track, &s) && len(s.cur.rows) == 3}
+	}
+	cleanup(&s)
+	return ok && len(track.allocation_map) == 0 && len(track.bad_free_array) == 0
+}
+
 main :: proc() {
+	if !decoder_test() || !ownership_test() {
+		fmt.eprintln("gmail replay: the ownership check failed (it needs RAVEN_RUN_DIR)")
+		os.exit(1)
+	}
+	// The counts below are of the traces alone.
+	runs, steps = 0, 0
+	fmt.println("gmail replay ownership ok")
 	driver := q.Driver(Replay_State, Expected, Action){
 		name = "gmail", decode_action = decode_action, decode_expected = decode_expected,
 		apply_init = apply_init, apply_step = apply_step, compare = compare,

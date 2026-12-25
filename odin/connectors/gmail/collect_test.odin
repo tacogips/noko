@@ -189,20 +189,34 @@ attachments_deduplicate_by_message_and_key_and_keep_the_first_projection :: proc
 	// Refused pages. Each leaves rows, attachments, head and history alone.
 	before := snapshot(&c)
 	twice :=[?]Attachment{att_of("D", "x", "1"), att_of("D", "x", "2")}
-	refused(t, &c, before, "one pair twice", twice[:], .Duplicate)
 	unnamed := [?]Attachment{att_of("Z", "x", "1")}
-	refused(t, &c, before, "unnamed message", unnamed[:], .Bad_Response)
 	no_key := [?]Attachment{att_of("D", "", "1")}
-	refused(t, &c, before, "empty key", no_key[:], .Bad_Response)
 	negative := att_of("D", "x", "1")
 	negative.size = -1
 	negative_list := [?]Attachment{negative}
-	refused(t, &c, before, "negative size", negative_list[:], .Bad_Response)
 	bad_message := [?]Attachment{att_of("D d", "x", "1")}
-	refused(t, &c, before, "unsafe message id", bad_message[:], .Bad_Response)
 	over := make([]Attachment, MAX_PAGE_ATTACHMENTS + 1, context.temp_allocator)
 	for i in 0 ..< len(over) {over[i] = att_of("D", fmt.tprintf("k%d", i), "1")}
-	refused(t, &c, before, "one attachment over the page cap", over, .Limit)
+	Refusal :: struct {
+		label: string,
+		atts:  []Attachment,
+		want:  Status,
+	}
+	refusals := [?]Refusal {
+		{"one pair twice", twice[:], .Duplicate},
+		{"unnamed message", unnamed[:], .Bad_Response},
+		{"empty key", no_key[:], .Bad_Response},
+		{"negative size", negative_list[:], .Bad_Response},
+		{"unsafe message id", bad_message[:], .Bad_Response},
+		{"one attachment over the page cap", over, .Limit},
+	}
+	#assert(len(refusals) == 6)
+	for r in refusals {refused(t, &c, before, r.label, r.atts, r.want)}
+	// The clone behind a staged attachment, once for the whole test: seven
+	// refusals and one success.
+	attempts := 0
+	clone_sweep(t, &attempts)
+	testing.expect_value(t, attempts, 8)
 	// Exactly the page cap is accepted.
 	testing.expect_value(t, commit_only(&c, {item_of("D", "t3")}, "p4", over[:MAX_PAGE_ATTACHMENTS]), Status.Ok)
 	testing.expect_value(t, len(c.attachments), 4 + MAX_PAGE_ATTACHMENTS)
@@ -224,9 +238,13 @@ refused :: proc(t: ^testing.T, c: ^Collection, before, label: string, atts: []At
 	testing.expectf(t, snapshot(c) == before, "%s changed the collection", label)
 	_, leaked := find_row(c, "D")
 	testing.expectf(t, !leaked, "%s left its message behind", label)
+}
 
-	// A clone that runs out of memory at any of its seven fields gives nothing
-	// back and holds nothing.
+// A clone that runs out of memory at any of its seven fields gives nothing back
+// and holds nothing; a whole clone is independent of its source and released
+// once. attempts counts the clones made.
+@(private = "file")
+clone_sweep :: proc(t: ^testing.T, attempts: ^int) {
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
@@ -234,13 +252,14 @@ refused :: proc(t: ^testing.T, c: ^Collection, before, label: string, atts: []At
 	for n in 1 ..= 7 {
 		f := Flaky{backing = mem.tracking_allocator(&track), fail_at = n}
 		cp, cloned := attachment_clone(source, flaky_allocator(&f))
+		attempts^ += 1
 		testing.expectf(t, !cloned && cp == Attachment{}, "field %d", n)
 		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "field %d holds memory", n)
 		attachment_free(&cp, flaky_allocator(&f))
 	}
-	// A whole clone is independent of its source and released once.
 	f := Flaky{backing = mem.tracking_allocator(&track)}
 	cp, cloned := attachment_clone(source, flaky_allocator(&f))
+	attempts^ += 1
 	testing.expect(t, cloned && cp == source)
 	testing.expect(t, raw_data(cp.summary) != raw_data(source.summary))
 	testing.expect_value(t, len(track.allocation_map), 7)

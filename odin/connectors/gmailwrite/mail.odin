@@ -79,6 +79,102 @@ valid_mail_address :: proc(s: string) -> bool {
 	return ok
 }
 
+// The words and "@" signs of one stretch of an address outside quoted strings
+// and comments, and whether something stands on both sides of the "@". closed:
+// a domain literal ended it.
+@(private)
+Spelling :: struct {
+	words, signs:          int,
+	local, domain, closed: bool,
+}
+
+// A byte inside a domain literal. What separates or encloses addresses is none,
+// so that brackets hide no further recipient.
+@(private)
+is_literal_byte :: proc(c: u8) -> bool {
+	switch c {
+	case '[', ']', '\\', '"', '(', ')', '<', '>', '@', ',', ';':
+		return false
+	}
+	return c > 0x20 && c < 0x7f
+}
+
+// Whether s is exactly one mailbox: an address, or a name followed by one
+// address in angle brackets. Quoted strings and comments are passed over whole,
+// and a domain may be a literal in square brackets but never a quoted string.
+// A comma, colon or semicolon outside these would name a list or a group, and
+// every recipient of it would leave as one of the counted ones.
+@(private)
+one_mailbox :: proc(s: string) -> bool {
+	outer, inner: Spelling
+	part := &outer
+	quoted, gap := false, true
+	depth, angle := 0, 0 // angle: 0 before "<", 1 inside, 2 after ">"
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if quoted || depth > 0 {
+			switch {
+			case c == '\\':           i += 1
+			case quoted && c == '"':  quoted = false
+			case !quoted && c == '(': depth += 1
+			case !quoted && c == ')': depth -= 1
+			}
+			continue
+		}
+		switch c {
+		case '(':
+			depth, gap = 1, true
+		case ' ', '\t':
+			gap = true
+		case '<':
+			if angle != 0 {return false}
+			angle, part, gap = 1, &inner, true
+		case '>':
+			if angle != 1 {return false}
+			angle, part, gap = 2, &outer, true
+		case ',', ':', ';', ')', ']':
+			return false
+		case '[':
+			// The whole domain, right after the one "@" of an address.
+			if gap || part.signs != 1 || !part.local || part.domain {return false}
+			end := i + 1
+			for end < len(s) && is_literal_byte(s[end]) {end += 1}
+			if end == i + 1 || end == len(s) || s[end] != ']' {return false}
+			i = end
+			part.domain, part.closed = true, true
+		case:
+			if angle == 2 || part.closed {return false}
+			// A quoted string is no domain.
+			if c == '"' && part.signs != 0 {return false}
+			if gap {part.words, gap = part.words + 1, false}
+			if c == '@' {
+				part.signs += 1
+			} else if part.signs == 0 {
+				part.local = true
+			} else {
+				part.domain = true
+			}
+			quoted = c == '"'
+		}
+	}
+	if quoted || depth > 0 || angle == 1 {return false}
+	// With brackets the outer text is a name, which holds no address of its own.
+	if angle == 2 && outer.signs != 0 {return false}
+	address := inner if angle == 2 else outer
+	return address.words == 1 && address.signs == 1 && address.local && address.domain
+}
+
+// An element of to or cc: one mailbox, so that the limit of recipients counts
+// what is sent. A name outside ASCII is written as encoded words, whatever it
+// holds; only its address has to be checked.
+@(private)
+valid_recipient :: proc(s: string) -> bool {
+	if !valid_mail_address(s) {return false}
+	if is_ascii(s) {return one_mailbox(s)}
+	_, address, ok := split_named(s)
+	return ok && one_mailbox(address)
+}
+
 // A message id as it is written into a header.
 @(private)
 valid_message_id :: proc(s: string) -> bool {
@@ -247,11 +343,11 @@ mail_parse :: proc(data: []u8, needs_subject: bool, a: mem.Allocator) -> (Mail, 
 	to_value, has_to := o["to"]
 	if !has_to {return {}, bad_field("to")}
 	trouble: Trouble
-	m.to, trouble = string_list(to_value, "to", valid_mail_address, a)
+	m.to, trouble = string_list(to_value, "to", valid_recipient, a)
 	if trouble.problem != .None {return {}, trouble}
 	if len(m.to) == 0 || len(m.to) > MAX_RECIPIENTS {return {}, bad_field("to")}
 	if value, has := o["cc"]; has {
-		m.cc, trouble = string_list(value, "cc", valid_mail_address, a)
+		m.cc, trouble = string_list(value, "cc", valid_recipient, a)
 		if trouble.problem != .None {return {}, trouble}
 		if len(m.to) + len(m.cc) > MAX_RECIPIENTS {return {}, bad_field("cc")}
 	}

@@ -77,6 +77,39 @@ parse_refuses_malformed_arguments :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, Status.Invalid)
 	_, st = parse({"message", "get", "--account", "acct1", "--id", strings.repeat("a", MAX_ID, context.temp_allocator)})
 	testing.expect_value(t, st, Status.Ok)
+	// A query is refused on the reads that have no use for it, and stays
+	// optional on the lists. The same words without it are taken.
+	unqueried := [?][]string {
+		{"profile", "--account", "acct1"},
+		{"labels", "--account", "acct1"},
+		{"message", "get", "--account", "acct1", "--id", "m1"},
+		{"thread", "get", "--account", "acct1", "--id", "t1"},
+		{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1"},
+	}
+	for c in unqueried {
+		_, plain := parse(c)
+		testing.expectf(t, plain == .Ok, "%v: %v", c, plain)
+		queried := make([dynamic]string, context.temp_allocator)
+		append(&queried, ..c)
+		append(&queried, "--q", "x")
+		_, got := parse(queried[:])
+		testing.expectf(t, got == .Invalid, "%v: %v", queried[:], got)
+	}
+	for words in ([]string{"messages", "threads"}) {
+		_, without := parse({words, "list", "--account", "acct1"})
+		req, with := parse({words, "list", "--account", "acct1", "--q", "x"})
+		testing.expect(t, without == .Ok && with == .Ok && req.has_q)
+	}
+	for words in ([][]string{{"messages", "search"}, {"collect"}, {"resume"}, {"digest"}}) {
+		line := make([dynamic]string, context.temp_allocator)
+		append(&line, ..words)
+		append(&line, "--account", "acct1")
+		_, without := parse(line[:])
+		append(&line, "--q", "x")
+		_, with := parse(line[:])
+		testing.expectf(t, without == .Invalid && with == .Ok, "%v: %v %v", words, without, with)
+	}
+
 	big := strings.repeat("q", MAX_TEXT + 1, context.temp_allocator)
 	_, st = parse({"messages", "search", "--account", "acct1", "--q", big})
 	testing.expect_value(t, st, Status.Invalid)

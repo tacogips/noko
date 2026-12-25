@@ -25,8 +25,8 @@ from urllib.parse import parse_qsl, quote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import (arguments, collect, credit, ended, equal, exited, hand, report, require, run_suite,  # noqa: E402
-                      same, select, self_test, teardown)
+from evidence import (arguments, collect, credit, ended, equal, exited, form_pairs, hand, report,  # noqa: E402
+                      require, run_suite, same, select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -328,8 +328,8 @@ ITEMS = [{"id": m, "threadId": t, "snippet": "snip " + m} for m, t in (("m1", "t
 
 # Expected values that carry secrets. They are built here, so that no line that
 # compares them spells one.
-REFRESH_FORM = {"grant_type": "refresh_token", "refresh_token": "canary-refresh-0", "client_id": "fixture-client",
-                "client_secret": "canary-client-secret"}
+REFRESH_FORM = [("grant_type", "refresh_token"), ("refresh_token", "canary-refresh-0"), ("client_id", "fixture-client"),
+                ("client_secret", "canary-client-secret")]
 
 
 def bearers(*tokens):
@@ -354,6 +354,13 @@ def not_signed_in(c):
         require(login_line(account) in err, "login command: " + err)
         c.fails("denied", 3, "collect", "--account", account, "--q", QUERY)
 
+    # A query that a read would ignore is refused before anything is looked at.
+    for words in (["profile"], ["labels"], ["message", "get", "--id", "m1"], ["thread", "get", "--id", "t1"],
+                  ["attachment", "get", "--message", "m1", "--id", "ATT1"]):
+        c.fails("invalid", 2, *words, "--q", QUERY)
+        c.fails("invalid", 2, *words, "--account", "google-personal", "--q", QUERY)
+    equal((len(c.google.requests), len(c.gmail.requests)), (0, 0), "no request")
+    require(not c.store.exists() and not c.folder.exists(), "something was made")
     refused("google-personal")  # no credential store at all
     c.put("docs", scopes=DOCS_SCOPE)
     c.put("rejected", state="rejected")
@@ -436,7 +443,7 @@ def rejected_token(c):
     equal(len(c.google.requests), 1, "one refresh")
     request = c.google.requests[0]
     equal((request["method"], request["path"]), ("POST", "/token"), "token request")
-    same(dict(parse_qsl(request["body"].decode(), strict_parsing=True)), REFRESH_FORM, "refresh form")
+    same(form_pairs(request["body"], "refresh form"), REFRESH_FORM, "refresh form")
 
 
 def rejected_twice(c):
@@ -641,6 +648,48 @@ def save_file(c):
     equal(path.read_bytes(), raw, "the file is left")
 
 
+def padded_data(c):
+    """Escaped and literal padding count alike on all three paths that decode
+    attachment data; a refusal leaves no file and stores no page."""
+    c.put()
+
+    def envelope(data, size):
+        return reply(200, ('{"size":%d,"data":"%s"}' % (size, data)).encode())
+
+    get = ["attachment", "get", "--message", "m1", "--id", "ATT1"]
+    rows = [(data, 1, True) for data in ("YQ==", "YQ=\\u003d", "YQ\\u003D=")]
+    rows += [("YWJj\\u003d", 3, False), ("YQ\\u003dAA", 3, False), ("YQ==\\u003d", 1, False),
+             ("YWJjZ\\u003d\\u003d", 3, False)]
+    for number, (data, size, good) in enumerate(rows):
+        c.script = lambda request, data=data, size=size: envelope(data, size)
+        path = c.dir / f"padded-{number}.bin"
+        saved = c.observe(*get, "--save", str(path))
+        if good:
+            equal(c.ok(*get), {"messageId": "m1", "id": "ATT1", "size": size}, f"metadata {data}")
+            equal(c.answered(saved), {"messageId": "m1", "id": "ATT1", "size": size, "path": str(path)}, f"save {data}")
+            equal(path.read_bytes(), b"a", f"bytes {data}")
+        else:
+            c.refusal(c.observe(*get), "bad_response", 5)
+            c.refusal(saved, "bad_response", 5)
+            require(not path.exists(), f"a file for {data}")
+
+        c.script = c.mail.answer
+        c.mail.pages = {"": (["m1"], "")}
+        c.mail.payloads["m1"] = {"partId": "", "filename": "", "mimeType": "text/plain", "body": {"size": 1}}
+        c.mail.attach("m1", "1", "ATT1", b"a" * size)
+        c.mail.before = lambda kind, name, request, data=data, size=size: (
+            envelope(data, size) if kind == "attachment" else None)
+        q = f"from:pad{number}"
+        collected = c.observe(*gather(q=q))
+        if good:
+            equal(c.answered(collected), {"pages": 1, "messages": 1, "complete": True}, f"collect {data}")
+            equal(of_query(c, q, "summary", "attachments"), [("a",)], f"preview {data}")
+        else:
+            c.refusal(collected, "bad_response", 5)
+            equal(of_query(c, q, "gen,done", "heads"), [(0, 0)], f"head {data}")
+            equal(of_query(c, q, "id", "rows"), [], f"rows {data}")
+
+
 def cancel(c):
     c.put()
     arrived = threading.Event()
@@ -672,6 +721,19 @@ def digest_offline(c):
     c.store.rename(c.dir / "gone")
     equal(c.ok("digest", "--q", QUERY, "--first", "2"),
           {"threads": 3, "messages": 3, "complete": True, "items": ITEMS}, "digest")
+    sent = len(c.gmail.requests)
+    database = c.folder / "gmail.db"
+    kept = c.folder / "kept.db"
+    database.rename(kept)
+    err = c.refusal(c.observe("digest", "--q", QUERY, "--first", "2"), "invalid", 2)
+    require("was not collected" in err, err)
+    require(not database.exists(), "a digest made a database")
+    database.mkdir()
+    err = c.refusal(c.observe("digest", "--q", QUERY, "--first", "2"), "storage", 5)
+    require("collect" not in err.lower(), err)
+    database.rmdir()
+    kept.rename(database)
+    equal(len(c.gmail.requests), sent, "no request")
 
 
 def noko_cli(c):
@@ -916,7 +978,7 @@ CASES = [not_signed_in, reads, default_account, rejected_token, rejected_twice, 
          expiry_in_collection, renewal_fails, budget, other_mailbox, mailbox_changes_in_page, long_ids,
          root_file, save_file, cancel, digest_offline, noko_cli, lease_moves_in_check, renewal_during_list,
          echoed_token, mime_depth, folded_mailbox_echo,
-         folded_mime_echo, bad_cursors, conflicting_threads]
+         folded_mime_echo, bad_cursors, conflicting_threads, padded_data]
 
 
 def run_cases(driver, noko, directory, names=None, cases=None, make=None):

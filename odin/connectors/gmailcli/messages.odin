@@ -3,7 +3,7 @@ package connector_gmailcli
 
 // The one line on stderr that helps after a failure. It names the account and
 // the command, and never a token or anything the provider sent. A path is
-// written as a JSON string so control bytes cannot reach the terminal.
+// written with write_quoted, so that no control of it reaches the terminal.
 
 import "core:strings"
 import gmail "../gmail"
@@ -45,13 +45,13 @@ explain :: proc(b: ^strings.Builder, st: gmail.Status, signin: google.Status, re
 	case reason == .Not_Collected:
 		strings.write_string(&text, "This search was not collected yet. Use collect.")
 	case reason == .File_Exists:
-		gmail.write_json_string(&text, req.save)
+		write_quoted(&text, req.save)
 		strings.write_string(&text, " exists already. Nothing was changed.")
 	case reason == .File_Failed:
-		gmail.write_json_string(&text, req.save)
+		write_quoted(&text, req.save)
 		strings.write_string(&text, " could not be written.")
 	case reason == .File_Unsynced:
-		gmail.write_json_string(&text, req.save)
+		write_quoted(&text, req.save)
 		strings.write_string(&text, " was written, but its folder could not be synced to disk.")
 	case st == .Auth && http == 401:
 		strings.write_string(&text, "Gmail refused the sign-in of ")

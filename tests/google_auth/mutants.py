@@ -8,8 +8,10 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
+import threading
 import types
 from urllib.parse import urlencode
 
@@ -59,9 +61,10 @@ def secrecy_stub():
             return False
 
     class Stub:
-        def __init__(self, kept=b"", token="canary-refresh-0", digests=()):
+        def __init__(self, kept=b"", token="canary-refresh-0", digests=(), body=None):
             self.kept, self.digests, self.dir = kept, digests, Absent()
-            body = urlencode(check.REFRESH_FORM if digests else {"token": token}).encode()
+            if body is None:
+                body = urlencode(check.REFRESH_FORM if digests else [("token", token)]).encode()
             self.google = type("Wire", (), {"requests": [{"body": body}]})()
 
         def record_path(self, account):
@@ -129,8 +132,88 @@ def secrecy_stub():
             raise RuntimeError("secrecy stub: accepted the report that is " + bad.__name__)
         passes(refresh_site, digests=[digest] * 6)
         fails(refresh_site, "one token", digests=[digest] * 5 + [other])
+        # Raw bodies that a dictionary or a lenient parser would take for the
+        # form, through each of the three comparisons.
+        redirect = "http://127.0.0.1:1/"
+        exchange = [("grant_type", "authorization_code"), ("code", check.CODE), ("client_id", check.CLIENT_ID),
+                    ("client_secret", check.CLIENT_SECRET), ("redirect_uri", redirect),
+                    ("code_verifier", "canary-verifier")]
+
+        def exchange_site(c):
+            check.code_form(c.google.requests[0]["body"], redirect)
+
+        passes(exchange_site, body=urlencode(exchange).encode())
+        for site, label, good, values in ((token_site, "token", check.REVOKE_FORM, {}),
+                                          (refresh_site, "form", check.REFRESH_FORM, {"digests": [digest] * 6}),
+                                          (exchange_site, "form", exchange, {})):
+            for body in evidence.form_bodies(good):
+                fails(site, label, body=body, **values)
     finally:
         check.revoke_while_replaced = real
+
+
+def grant_stub():
+    """A token request that is no strict form gets no token, from the answer of
+    grants() and from the one held_sign_in() puts in its place, and the case
+    thread fails at a fixed label. No process, file or socket is used."""
+    exact = urlencode([("grant_type", "authorization_code"), ("code_verifier", "canary-first"),
+                       ("code_verifier", "canary-second")]).encode()
+    bad = (exact + b"&canary-bare", exact + b"&canary-bytes=\xff", exact + b"&canary-percent=%ff")
+    url = types.SimpleNamespace(params={"scope": "s"})
+
+    class Stub(check.Case):
+        def __init__(self, body):
+            self.body, self.replies, self.verifiers = body, [], set()
+            self.refused_form = threading.Event()
+            self.processes, self.servers, self.output = [], [], b""
+            self.dir = evidence.NullDir()
+
+        def begin(self, *args, **values):
+            return None, types.SimpleNamespace(params=url.params, answer=self.post)
+
+        def post(self):
+            self.replies.append(self.answer_google({"path": "/token", "body": self.body}))
+
+        def marker(self, hold):
+            # The driver makes it only after an exchange that gave it tokens.
+            return types.SimpleNamespace(exists=lambda: self.replies[-1]["status"] == 200)
+
+    def plain(c):
+        c.grants(url)
+        c.post()
+        c.exchanged("hold")
+
+    def replaced(c):
+        check.held_sign_in(c, "docs", "held", "a")
+
+    def finished(c):
+        c.grants(url)
+        c.post()
+        c.grants(url)  # a later grant keeps the refusal
+        process = types.SimpleNamespace(communicate=lambda timeout: (b"", b""), returncode=1)
+        c.processes.append(process)
+        c.finish(process)
+
+    for case, access in ((plain, "canary-access-1"), (replaced, "canary-access-a")):
+        c = Stub(exact)
+        case(c)
+        c.require_forms()
+        answer = c.replies[0]
+        if len(c.replies) != 1 or answer["status"] != 200 or json.loads(answer["body"])["access_token"] != access:
+            raise RuntimeError("grant stub: a valid exchange by " + case.__name__)
+        if c.verifiers != {"canary-first", "canary-second"}:
+            raise RuntimeError("grant stub: a repeated verifier by " + case.__name__)
+    for body in bad:
+        for case in (plain, replaced, finished):
+            made = []
+
+            def make(name):
+                made.append(Stub(body))
+                return made[-1]
+
+            evidence.private_failure(case, make, "token form", ("canary",))
+            if made[0].replies != [check.reply(400)] or made[0].verifiers:
+                raise RuntimeError("grant stub: a refused form got an answer from " + case.__name__)
 
 
 def lifecycle_stub():
@@ -148,21 +231,88 @@ def lifecycle_stub():
 
 
 def url_stub():
-    """The wait for the URL of the CLI child ends for a child that stops in the
-    middle of a line. A pipe stands for its standard error; no process."""
-    read, write = os.pipe()
-    with os.fdopen(read, "rb") as stream, os.fdopen(write, "wb", 0) as child:
-        child.write(b"Open this address\nhttps://accounts.google.com/x\nrest")
-        if check.url_line(stream, check.PROCESS_LIMIT) != "https://accounts.google.com/x":
-            raise RuntimeError("url stub: another line")
-        if os.read(stream.fileno(), 4) != b"rest":
-            raise RuntimeError("url stub: what follows the URL was taken")
-        child.write(b"https://accounts.google.com/half")
-        try:
-            check.url_line(stream, 0.2)
-        except evidence.Mismatch:
-            return
-        raise RuntimeError("url stub: half a line was taken for a URL")
+    """The wait for the URL of the CLI child: bounded, without the state in a
+    failure, decoding once and leaving what follows the URL. A pipe stands for
+    the child's standard error; no process."""
+    head = b"https://accounts.google.com/"
+    longest = head + b"x" * (check.URL_LIMIT - len(head))
+    decodes, reads = [], []
+    real_text, real_os = check.url_text, check.os
+
+    def text(line):
+        decodes.append(len(line))
+        return real_text(line)
+
+    def read(fd, count):
+        got = real_os.read(fd, count)
+        reads.append(len(got))
+        return got
+
+    def piped(data, use, close=False):
+        """use(stream) while another thread writes data, which can be more than
+        the pipe holds."""
+        fd_read, fd_write = os.pipe()
+        with os.fdopen(fd_read, "rb", 0) as stream, os.fdopen(fd_write, "wb", 0) as child:
+            def write():
+                view = memoryview(data)
+                while view:
+                    view = view[child.write(view):]
+                if close:
+                    child.close()
+
+            writer = threading.Thread(target=write)
+            writer.start()
+            try:
+                return use(stream)
+            finally:
+                # Lets a writer that is still blocked finish.
+                while writer.is_alive():
+                    if select.select([stream], [], [], 0.01)[0]:
+                        real_os.read(stream.fileno(), 65536)
+                writer.join()
+
+    def taken(stream, limit=check.PROCESS_LIMIT):
+        return check.url_line(stream, limit), real_os.read(stream.fileno(), 4)
+
+    def fails(data, label, limit=check.PROCESS_LIMIT, close=False):
+        def use(stream):
+            def url_wait(context):
+                check.url_line(stream, limit)
+
+            evidence.private_failure(url_wait, lambda name: None, label,
+                                     ("canary", "codec can't decode", "UnicodeDecodeError"))
+
+        piped(data, use, close)
+
+    check.url_text = text
+    check.os = types.SimpleNamespace(read=read)
+    try:
+        # Preamble, then the URL and what follows: a short one with a bare line
+        # ending, and the longest one after a line beyond the bound.
+        short = b"https://accounts.google.com/x"
+        long_preamble = b"Open this address\n" + b"p" * (2 * check.URL_LIMIT) + b"\n"
+        for preamble, url, ending in ((b"Open this address\n", short, b"\n"), (long_preamble, longest, b"\r\n")):
+            reads.clear()
+            decodes.clear()
+            data = preamble + url + ending + b"rest"
+            # The writer closes, so a read past the line cannot block the check.
+            if piped(data, taken, close=True) != (url.decode(), b"rest"):
+                raise RuntimeError(f"url stub: the URL of {len(url)} bytes or what follows it")
+            # One read per byte and one decoding, of the URL line alone.
+            line = len(url) + len(ending) - 1
+            if sum(reads) != len(data) - 4 or len(reads) != sum(reads) or decodes != [line]:
+                raise RuntimeError(f"url stub: {len(reads)} reads, decoded {decodes}")
+        partial = head + b"?state=canary-state"
+        fails(partial, "no URL in time", limit=0.2)
+        fails(partial, "no URL before the output ended", close=True)
+        state = head + b"?state=canary-state&x="
+        fails(state + b"x" * (check.URL_LIMIT + 1 - len(state)) + b"\n", "URL too long")
+        fails(state + b"x" * (check.URL_LIMIT + 2 - len(state)), "URL too long")
+        # A complete line that is no text, though its query would parse.
+        redirect = urlencode({"redirect_uri": "http://127.0.0.1:1/", "state": "canary-state"}).encode()
+        fails(head + b"\xff?" + redirect + b"\n", "URL is not text", close=True)
+    finally:
+        check.url_text, check.os = real_text, real_os
 
 
 def build(directory, name):
@@ -176,6 +326,7 @@ def build(directory, name):
 def main():
     evidence.self_test()
     secrecy_stub()
+    grant_stub()
     lifecycle_stub()
     url_stub()
     directory = Path(sys.argv[1]).resolve()

@@ -350,6 +350,14 @@ envelope_decoding_requires_the_stated_size_and_a_clean_encoding :: proc(t: ^test
 		{"empty with data", `{"size":0,"data":""}`, 0, ""},
 		{"data before size", `{"data":"YWJj","size":3}`, 3, "abc"},
 		{"url alphabet", `{"size":2,"data":"-_8"}`, 2, "\xfb\xff"},
+		// Padding counts the same however it is spelled, in either order.
+		{"literal padding", `{"size":1,"data":"YQ=="}`, 1, "a"},
+		{"literal then escaped", `{"size":1,"data":"YQ=` + JSON_U + `003d"}`, 1, "a"},
+		{"escaped then literal", `{"size":1,"data":"YQ` + JSON_U + `003D="}`, 1, "a"},
+		{"two escapes", `{"size":1,"data":"YQ` + JSON_U + `003d` + JSON_U + `003D"}`, 1, "a"},
+		{"one escape", `{"size":2,"data":"YWI` + JSON_U + `003d"}`, 2, "ab"},
+		{"unpadded remainder two", `{"size":1,"data":"YQ"}`, 1, "a"},
+		{"unpadded remainder three", `{"size":2,"data":"YWI"}`, 2, "ab"},
 	}
 	for c in ok_cases {
 		prefix, st := decode_envelope(as_bytes(c.body), c.size, context.temp_allocator)
@@ -368,6 +376,12 @@ envelope_decoding_requires_the_stated_size_and_a_clean_encoding :: proc(t: ^test
 		{"standard alphabet", `{"size":3,"data":"YW+j"}`, 3, .Bad_Response},
 		{"single trailing sextet", `{"size":3,"data":"YWJjZ"}`, 3, .Bad_Response},
 		{"bad padding", `{"size":2,"data":"YWI=="}`, 2, .Bad_Response},
+		{"escaped padding after a whole group", `{"size":3,"data":"YWJj` + JSON_U + `003d"}`, 3, .Bad_Response},
+		{"interior escaped padding", `{"size":3,"data":"YQ` + JSON_U + `003dAA"}`, 3, .Bad_Response},
+		{"interior literal padding", `{"size":3,"data":"YQ=AA"}`, 3, .Bad_Response},
+		{"surplus mixed padding", `{"size":1,"data":"YQ==` + JSON_U + `003d"}`, 1, .Bad_Response},
+		{"too little padding", `{"size":1,"data":"YQ` + JSON_U + `003d"}`, 1, .Bad_Response},
+		{"padding of an impossible length", `{"size":3,"data":"YWJjZ` + JSON_U + `003d` + JSON_U + `003d"}`, 3, .Bad_Response},
 		{"unknown key", `{"size":3,"data":"YWJj","extra":1}`, 3, .Bad_Response},
 		{"repeated size", `{"size":3,"size":3,"data":"YWJj"}`, 3, .Bad_Response},
 		{"repeated data", `{"size":3,"data":"YWJj","data":"YWJj"}`, 3, .Bad_Response},

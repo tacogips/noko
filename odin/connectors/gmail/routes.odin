@@ -502,8 +502,16 @@ base64url_decoded_len :: proc(s: string) -> (n: int, ok: bool) {
 		l -= 1
 		pad += 1
 	}
-	if pad > 0 && (l + pad) % 4 != 0 {return 0, false}
-	for c in transmute([]u8)s[:l] {
+	return base64url_length(s[:l], pad)
+}
+
+// The one length rule of base64url: text followed by pad "=" signs. Padding is
+// optional; where there is any it completes the last group of four.
+@(private)
+base64url_length :: proc(text: string, pad: int) -> (n: int, ok: bool) {
+	l := len(text)
+	if pad < 0 || pad > 2 || (pad > 0 && (l + pad) % 4 != 0) {return 0, false}
+	for c in transmute([]u8)text {
 		ok_c := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
 		if !ok_c {return 0, false}
 	}

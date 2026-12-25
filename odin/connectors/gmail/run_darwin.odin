@@ -243,9 +243,11 @@ refuse_echo :: proc(env: ^Env, data: []u8) -> Status {
 	return .Bad_Response if found && MUTANT != "echo_passed" else .Ok
 }
 
+// Empty without memory, which no store operation takes for a name.
 @(private)
 store_path :: proc(env: ^Env) -> string {
-	return fmt.tprintf("%s/gmail.db", env.store_root)
+	path, err := strings.concatenate({env.store_root, "/gmail.db"}, context.temp_allocator)
+	return path if err == nil else ""
 }
 
 // execute runs one request. out receives the JSON result of a success.
@@ -413,11 +415,17 @@ run_list :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 
 @(private)
 run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
-	store, st := store_open(store_path(env), false)
-	if st != .Ok {
+	// Only a store that is not there means that nothing was collected. One that
+	// cannot be looked at or opened is a failure, and no advice to collect.
+	path := store_path(env)
+	present, known := store_present(path)
+	if path == "" || !known {return .Storage}
+	if !present {
 		env.reason = .Not_Collected
 		return .Invalid
 	}
+	store, st := store_open(path, false)
+	if st != .Ok {return st}
 	defer store_close(&store)
 	key := collection_key(env.ctx.principal, req, context.temp_allocator)
 	if key == "" {return .Storage}
@@ -443,19 +451,22 @@ cancelled_at :: proc(env: ^Env, committed: int) -> bool {
 
 // reconcile_commit closes the handle, opens a fresh one in place and asks the
 // store whether the uncertain page landed. Only a proven commit returns Ok. A
-// head that never moved returns Storage and any other state returns Stale. Both
-// stop the run and a resume starts from the durable head. The ledger borrow is
-// detached while the handle is closed and returns, epoch intact, only with Ok.
+// head that was read and never moved returns Storage, or Timeout once deadline
+// has passed: the late commit. A head that cannot be read is Storage, and any
+// other state is Stale. All of them stop the run and a resume starts from the
+// durable head. The ledger borrow is detached while the handle is closed and
+// returns, epoch intact, only with Ok. A deadline of 0 is none.
 @(private)
-reconcile_commit :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, after: ^Collection) -> Status {
+reconcile_commit :: proc(env: ^Env, store: ^Store, ledger: ^Ledger, key: string, before: u64, after: ^Collection, deadline: time.Duration = 0) -> Status {
 	borrow := ledger^
 	ledger^ = {}
 	store_close(store)
 	fresh, ost := store_open(store_path(env), true)
 	if ost != .Ok {return .Storage}
 	store^ = fresh
-	st := store_reconcile(store, key, before, after)
+	st, unchanged := reconcile_head(store, key, before, after)
 	if st == .Ok {ledger^ = borrow}
+	if unchanged && expired(env, deadline) {return .Timeout}
 	return st
 }
 
@@ -650,11 +661,13 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 			}
 		}
 		pg := Page{gen = before, cursor = cursor, items = staged[:], next = next, attachments = staged_att[:]}
+		// The last reply can arrive after the deadline. Its page is not applied.
+		if expired(env, rs.deadline) {return .Timeout}
 		if cst := page_commit(&c, pg, authority_of(env.ctx, req), cancelled_at(env, committed)); cst != .Ok {return cst}
-		if wst, uncertain := store_commit_page(&store, key, before, pg, &c); wst != .Ok {
+		if wst, uncertain := store_commit_page(&store, key, before, pg, &c, env, rs.deadline); wst != .Ok {
 			if !uncertain {return wst}
 			// The reply was lost. Reopen and read the head before anything else.
-			if rst := reconcile_commit(env, &store, &ledger, key, before, &c); rst != .Ok {return rst}
+			if rst := reconcile_commit(env, &store, &ledger, key, before, &c, rs.deadline); rst != .Ok {return rst}
 		}
 		ledger.gen = c.gen
 		committed += 1

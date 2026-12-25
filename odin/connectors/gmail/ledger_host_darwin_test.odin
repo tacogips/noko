@@ -139,11 +139,21 @@ when FIXTURE {
 	@(private = "file")
 	DETAIL_D := `{"id":"md","threadId":"t3","snippet":"d","payload":{"partId":"","mimeType":"multipart/mixed","filename":"","body":{"size":0},"parts":[{"partId":"1","mimeType":"text/plain","filename":"n.txt","body":{"attachmentId":"a1","size":3}},{"partId":"2","mimeType":"application/pdf","filename":"d.pdf","body":{"attachmentId":"a2","size":9}}]}}`
 	@(private = "file")
+	PAGE_EMPTY := `{}`
+	@(private = "file")
 	ENVELOPE := `{"size":3,"data":"YWJj"}`
 	@(private = "file")
 	FAILURE := `{}`
 	@(private = "file")
 	PROFILE := `{"emailAddress":"reader@example.test","messagesTotal":1,"threadsTotal":1,"historyId":"1"}`
+
+	// The live cursor of a seeded collection. It has bytes that only an escaped
+	// request carries whole, and a length that no other staged copy has.
+	@(private = "file")
+	CURSOR := "p 3% the live cursor of page three"
+	// CURSOR as a request has to spell it, written out and not computed.
+	@(private = "file")
+	LIVE_PAGE := "pageToken=p%203%25%20the%20live%20cursor%20of%20page%20three"
 
 	// A client that stalls this long loses its connection.
 	@(private = "file")
@@ -179,6 +189,8 @@ when FIXTURE {
 		written:   int, // the bytes of it that are sent, at most 4096
 		requests:  int,
 		bytes:     int,
+		listed:    [512]u8, // the request line of the last message list
+		listed_n:  int,
 	}
 
 	@(private = "file")
@@ -235,6 +247,7 @@ when FIXTURE {
 		for &b in filler {b = 'x'}
 		declared := -1
 		sync.lock(&p.lock)
+		if strings.contains(line, "/messages?") {p.listed_n = copy(p.listed[:], line)}
 		switch {
 		case p.status != 0:
 			status, body, declared = p.status, string(filler[:p.written]), p.declared
@@ -254,10 +267,12 @@ when FIXTURE {
 			body = DETAIL_D
 		case strings.contains(line, "/messages/me?"):
 			body = DETAIL_E
+		case strings.contains(line, "q=emptylast") && strings.contains(line, LIVE_PAGE):
+			body = PAGE_EMPTY
 		// Only the live cursor of the seeded collection gets the final page.
-		case strings.contains(line, "q=textfirst") && strings.contains(line, "pageToken=p3"):
+		case strings.contains(line, "q=textfirst") && strings.contains(line, LIVE_PAGE):
 			body = PAGE_FINAL
-		case strings.contains(line, "q=metafirst") && strings.contains(line, "pageToken=p3"):
+		case strings.contains(line, "q=metafirst") && strings.contains(line, LIVE_PAGE):
 			body = PAGE_SWAPPED
 		case strings.contains(line, "q=textfirst") || strings.contains(line, "q=metafirst"):
 			status = 500
@@ -678,6 +693,7 @@ when FIXTURE {
 		step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`)
 		error_bodies_stay_inside_the_reservation(t)
 		nothing_leaves_after_the_deadline(t)
+		no_page_is_committed_after_the_deadline(t)
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
 		seen, _ := provider_totals(&h.provider)
@@ -861,6 +877,112 @@ when FIXTURE {
 	}
 
 	@(private = "file")
+	Commit_Clock :: struct {
+		probe:  ^Store, // lifetime: the test's, which outlives the Env
+		holder: ^Store, // lifetime: the same; holds a read lock once late, nil: nobody
+		missing: string, // lifetime: the test's temporary arena; once late, the store root, "": unchanged
+		late:   bool, // a writer's transaction was seen
+		held:   time.Tick,
+	}
+
+	// In time until a writer's transaction is open, which is where the page is
+	// committed: no ledger transaction reads the clock. With a holder, that one
+	// look still shows a little time left, so that COMMIT has to wait.
+	@(private = "file")
+	late_in_commit :: proc(env: ^Env) -> time.Duration {
+		x := (^Commit_Clock)(env.user)
+		if x.late {return 2 * DEADLINE}
+		if exec(x.probe, "BEGIN IMMEDIATE") {
+			exec(x.probe, "ROLLBACK")
+			return 0
+		}
+		x.late = true
+		if x.holder == nil {return 2 * DEADLINE}
+		exec(x.holder, "BEGIN; SELECT count(*) FROM heads")
+		x.held = time.tick_now()
+		// The run keeps its open handle. Only the reopen after COMMIT fails.
+		if x.missing != "" {env.store_root = x.missing}
+		return DEADLINE - 10 * time.Millisecond
+	}
+
+	@(private = "file")
+	Commit_Case :: enum u8 {
+		Last_Reply, // the empty last list arrives late
+		Transaction, // the deadline passes while the page is written
+		Lock_Wait, // and while COMMIT waits for a reader
+		Lost_Head, // as Lock_Wait, and the store cannot be opened again
+	}
+
+	// A page that is late is neither applied nor committed, its reads stay
+	// charged and the next run in time completes it once.
+	@(private = "file")
+	no_page_is_committed_after_the_deadline :: proc(t: ^testing.T) {
+		grants := host_grants()
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		for late in Commit_Case {
+			q := "emptylast" if late == .Last_Reply else "textfirst"
+			req, pst := parse({"resume", "--account", "acct1", "--q", q})
+			testing.expect_value(t, pst, Status.Ok)
+			key := collection_key("p1", req, context.temp_allocator)
+			reads, bytes, refs, rows := u64(1), u64(len(PAGE_EMPTY)), u64(0), 2
+			if late != .Last_Reply {
+				reads, bytes, refs, rows = 3, u64(len(PAGE_FINAL) + len(DETAIL_D) + len(ENVELOPE)), 1, 3
+			}
+			root := make_root(t)
+			defer drop_root(root)
+			path := db_path(root)
+			s, sst := store_open(path, true)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			seed_two_pages(t, &s, key)
+			seed := loaded(t, &s, key)
+			defer collection_destroy(&seed)
+			probe, ost := store_open(path, true)
+			testing.expect_value(t, ost, Status.Ok)
+			defer store_close(&probe)
+			sqlite3_busy_timeout(probe.db, 0)
+			holder, hst := store_open(path, true)
+			testing.expect_value(t, hst, Status.Ok)
+			defer store_close(&holder)
+
+			ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+			waits := late == .Lock_Wait || late == .Lost_Head
+			x := Commit_Clock{probe = &probe, holder = &holder if waits else nil}
+			if late == .Lost_Head {x.missing = fmt.tprintf("%s/missing", root)}
+			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, invocation = DEADLINE, user = &x}
+			env.clock = late_after_dispatch if late == .Last_Reply else late_in_commit
+			before, _ := provider_totals(&p)
+			// An unread head proves no late commit.
+			host_run(t, &env, "resume", q, .Storage if late == .Lost_Head else .Timeout)
+			env.store_root = root
+			after, _ := provider_totals(&p)
+			testing.expectf(t, u64(after - before) == reads, "%v: %d sent", late, after - before)
+			testing.expectf(t, x.late == (late != .Last_Reply), "%v: transaction seen %v", late, x.late)
+			if waits {
+				// The wait for the reader ended with the deadline, not with the
+				// longest wait for a lock.
+				testing.expect(t, time.tick_since(x.held) < BUSY_WAIT * 3 / 4)
+				testing.expect(t, exec(&holder, "ROLLBACK"))
+			}
+			{
+				fresh, fst := store_open(path, false)
+				testing.expect_value(t, fst, Status.Ok)
+				defer store_close(&fresh)
+				now := loaded(t, &fresh, key)
+				defer collection_destroy(&now)
+				testing.expectf(t, same_collection(&seed, &now) && !now.done, "%v moved the collection", late)
+				expect_usage(t, &fresh, key, reads, bytes, refs, 0, 0)
+			}
+			env.clock = nil
+			host_run(t, &env, "resume", q, .Ok, `"pages":1`)
+			expect_usage(t, &s, key, 2 * reads, 2 * bytes, 2 * refs, 0, 0)
+			expect_state(t, &s, key, 3, rows, 1 if late == .Last_Reply else 3, 2, "")
+		}
+	}
+
+	@(private = "file")
 	Staging_Step :: enum u8 {
 		Cursor, // the copy of the live cursor
 		Target, // the list request
@@ -869,14 +991,14 @@ when FIXTURE {
 		Append, // the first growth of the staged attachments
 	}
 
-	// Two committed pages that end at the live cursor p3.
+	// Two committed pages that end at the live cursor.
 	@(private = "file")
 	seed_two_pages :: proc(t: ^testing.T, s: ^Store, key: string) {
 		testing.expect_value(t, store_create(s, key), Status.Ok)
 		first := [?]Attachment{att_of("A", "att1", "1")}
 		wrote, _ := stage_commit(t, s, key, {item_of("A", "t1")}, "p2", first[:])
 		testing.expect_value(t, wrote, Status.Ok)
-		wrote, _ = stage_commit(t, s, key, {item_of("B", "t1")}, "p3", nil)
+		wrote, _ = stage_commit(t, s, key, {item_of("B", "t1")}, CURSOR, nil)
 		testing.expect_value(t, wrote, Status.Ok)
 	}
 
@@ -890,17 +1012,18 @@ when FIXTURE {
 		defer provider_stop(&p)
 		cases := [?]struct {
 			q, message, page, detail: string,
+			sent:                     string, // the list request of the live cursor
 			metadata_first:           bool,
 		} {
-			{"textfirst", "md", PAGE_FINAL, DETAIL_D, false},
-			{"metafirst", "me", PAGE_SWAPPED, DETAIL_E, true},
+			{"textfirst &%", "md", PAGE_FINAL, DETAIL_D, "GET /gmail/v1/users/me/messages?maxResults=25&pageToken=p%203%25%20the%20live%20cursor%20of%20page%20three&q=textfirst%20%26%25&fields=messages%28id%2CthreadId%29%2CnextPageToken", false},
+			{"metafirst &%", "me", PAGE_SWAPPED, DETAIL_E, "GET /gmail/v1/users/me/messages?maxResults=25&pageToken=p%203%25%20the%20live%20cursor%20of%20page%20three&q=metafirst%20%26%25&fields=messages%28id%2CthreadId%29%2CnextPageToken", true},
 		}
 		for cs in cases {
 			req, pst := parse({"resume", "--account", "acct1", "--q", cs.q})
 			testing.expect_value(t, pst, Status.Ok)
 			key := collection_key("p1", req, context.temp_allocator)
 			clean_bytes := u64(len(cs.page) + len(cs.detail) + len(ENVELOPE))
-			list, lst := list_target(req.first, "p3", cs.q, true, context.temp_allocator)
+			list, lst := list_target(req.first, CURSOR, cs.q, true, context.temp_allocator)
 			testing.expect_value(t, lst, Status.Ok)
 			want := ""
 			hits: [Staging_Step]int
@@ -927,13 +1050,18 @@ when FIXTURE {
 				st := run_collect(&env, req, &out)
 				sent_after, _ := provider_totals(&p)
 				reached := n > 0 && f.calls >= n
+				if n == 0 {
+					sync.lock(&p.lock)
+					testing.expect_value(t, string(p.listed[:p.listed_n]), cs.sent)
+					sync.unlock(&p.lock)
+				}
 				testing.expectf(t, st == (.Storage if reached else .Ok), "%s allocation %d: %v", cs.q, n, st)
 				failed_requests, failed_bytes, failed_refs: u64
 				if reached {
 					testing.expect_value(t, strings.builder_len(out), 0)
 					step: Staging_Step
 					switch f.refused {
-					case len("p3"):              step = .Cursor
+					case len(CURSOR):            step = .Cursor
 					case len(list):              step = .Target
 					case size_of(Item):          step = .Lists
 					case 8 * size_of(Attachment): step = .Append
@@ -965,7 +1093,7 @@ when FIXTURE {
 				defer collection_destroy(&c)
 				testing.expect(t, c.done)
 				_, consumed := find_row(&c, cs.message)
-				testing.expect(t, consumed && cursor_seen(&c, "p3"))
+				testing.expect(t, consumed && cursor_seen(&c, CURSOR))
 				text, has_text := find_attachment(&c, cs.message, "a1")
 				testing.expect(t, has_text && c.attachments[text].summary == "abc" && c.attachments[text].status == .Extracted)
 				_, has_pdf := find_attachment(&c, cs.message, "a2")
