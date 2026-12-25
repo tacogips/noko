@@ -88,6 +88,60 @@ editor_options_need_an_explicit_root_and_profile :: proc(t: ^testing.T) {
 		_, refused := parse(args)
 		testing.expectf(t, refused != "", "accepted %v", args)
 	}
+	check_editor_agent_options(t)
+}
+
+// The draft agent options (docs/migration/noko-workflow-draft.md, section 3).
+@(private = "file")
+check_editor_agent_options :: proc(t: ^testing.T) {
+	base := []string{"--profile", "team", "--editor-root", "/p", "--editor-write"}
+	with :: proc(base: []string, more: ..string) -> []string {
+		out := make([]string, len(base) + len(more), context.temp_allocator)
+		copy(out, base)
+		copy(out[len(base):], more)
+		return out
+	}
+	granted, message := parse(with(base, "--editor-agent", "claude-code", "--editor-agent-executable=/x/claude",
+		"--editor-agent-home", "/h", "--editor-agent-model=m-1", "--editor-agent-access", "read-only"))
+	testing.expect_value(t, message, "")
+	testing.expect_value(t, granted.draft.agent, "claude-code")
+	testing.expect_value(t, granted.draft.executable, "/x/claude")
+	testing.expect_value(t, granted.draft.home, "/h")
+	testing.expect_value(t, granted.draft.model, "m-1")
+	testing.expect_value(t, granted.draft.access, "read-only")
+	testing.expect_value(t, granted.draft.deadline_ms, u64(600_000))
+	short := with(base, "--editor-agent=codex", "--editor-agent-executable", "/x/codex")
+	plain, none := parse(short)
+	testing.expect(t, none == "" && plain.draft.agent == "codex" && plain.draft.access == "" && plain.draft.model == "")
+	bare, quiet := parse(base)
+	testing.expect(t, quiet == "" && bare.draft == {})
+	for value in ([]u64{1_000, 86_399_000}) {
+		text := "1000" if value == 1_000 else "86399000"
+		timed, refused := parse(with(short, "--editor-agent-deadline-ms", text))
+		testing.expect(t, refused == "" && timed.draft.deadline_ms == value)
+	}
+	cases := [][]string {
+		with(short, "--editor-agent-deadline-ms", "999"),
+		with(short, "--editor-agent-deadline-ms=86399001"),
+		with(short, "--editor-agent-deadline-ms", "0"),
+		with(short, "--editor-agent-deadline-ms", "1000", "--editor-agent-deadline-ms", "1000"),
+		with(short, "--editor-agent", "codex"),
+		with(short, "--editor-agent-executable", "/x/codex"),
+		with(short, "--editor-agent-home", "/h", "--editor-agent-home", "/h"),
+		with(short, "--editor-agent-model", "m", "--editor-agent-model", "m"),
+		with(short, "--editor-agent-access", "read-only", "--editor-agent-access", "read-only"),
+		with(base, "--editor-agent", "codex"),
+		with(base, "--editor-agent-executable", "/x/codex"),
+		with(base, "--editor-agent-home", "/h"),
+		with(base, "--editor-agent-model", "m"),
+		with(base, "--editor-agent-access", "read-only"),
+		with(base, "--editor-agent-deadline-ms", "1000"),
+		{"--profile", "team", "--editor-root", "/p", "--editor-agent", "codex", "--editor-agent-executable", "/x/codex"},
+	}
+	for args in cases {
+		_, refused := parse(args)
+		testing.expectf(t, refused != "", "accepted %v", args)
+	}
 }
 
 // The public options select the profile and grant nothing. Some gates list the
