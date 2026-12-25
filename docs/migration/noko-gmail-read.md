@@ -199,7 +199,7 @@ Grants are built per request in a fixed array: the requested operation, plus `Me
 
 ### 6.2 `fetch`
 
-The present body becomes `fetch_once`. `fetch` keeps its signature:
+The present body becomes `fetch_once`. `fetch` keeps its signature and is `fetch_with` with a consumer that copies the body. `fetch_with` gives the body of a 200 to its consumer while the response is alive, without a copy; `draft forward` and `send forward` project the raw original that way, parsing it in an arena of its own that is gone before the message is built. The hosts of a family are looked up once per `Env`, that is once per command (`endpoint`); a missing family or one without a host for the token sends nothing and is not remembered. The loop:
 
 ```odin
 for attempt in 0 ..< 2 {

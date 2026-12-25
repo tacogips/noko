@@ -70,6 +70,33 @@ Env :: struct {
 	// test fails one of them.
 	full_scratch:  mem.Allocator,
 	lower_scratch: mem.Allocator,
+	// The hosts of the families this command has used, filled by endpoint.
+	endpoints:     [Side]Endpoint,
+	// Finds a family by its id. nil is registry.find; a test counts or refuses.
+	find_family:   proc(id: string) -> (^registry.Family, bool),
+}
+
+// The two registry families of Gmail: reads, and drafts and sending.
+Side :: enum u8 {
+	Read,
+	Write,
+}
+
+// The first host of a family and the host that may receive the token.
+Endpoint :: struct {
+	host, authority: string, // of the static rows of the registry
+}
+
+// The checked hosts of one family, looked up at most once per Env, which lives
+// for one command: the lookup validates the whole table. false, and nothing is
+// kept, for a family that is missing or names no host for the token.
+endpoint :: proc(env: ^Env, side: Side) -> (Endpoint, bool) {
+	if env.endpoints[side].host != "" {return env.endpoints[side], true}
+	find := env.find_family if env.find_family != nil else registry.find
+	family, found := find("gmail" if side == .Read else "gmail-write")
+	if !found || len(family.hosts) == 0 || len(family.credential_hosts) == 0 {return {}, false}
+	env.endpoints[side] = {family.hosts[0], family.credential_hosts[0]}
+	return env.endpoints[side], true
 }
 
 transport_present :: proc(env: ^Env) -> bool {
@@ -99,20 +126,43 @@ expired :: proc(env: ^Env, deadline: time.Duration) -> bool {
 	return deadline != 0 && monotonic(env) > deadline
 }
 
-// One read. A host with a sign-in renews the token when it is due, and once
-// more after a 401. A 403 never renews and never repeats. Each attempt is one
-// request with its own reservation.
-// After deadline, on the clock of monotonic, nothing is renewed or sent.
+// Reads the body of a 200 while its response is alive. body and every slice of
+// it end with the call.
+Take :: #type proc(env: ^Env, data: rawptr, body: []u8) -> Status
+
+// One read, its body copied into allocator. See fetch_with.
 fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact := false, ledger: ^Ledger = nil, deadline: time.Duration = 0) -> (body: []u8, st: Status) {
-	if !transport_present(env) {return nil, .Unimplemented}
+	Copy :: struct {
+		allocator: mem.Allocator,
+		body:      []u8,
+	}
+	take :: proc(env: ^Env, data: rawptr, body: []u8) -> Status {
+		c := (^Copy)(data)
+		copied := make([]u8, len(body), c.allocator)
+		if copied == nil && len(body) > 0 {return .Storage}
+		copy(copied, body)
+		c.body = copied
+		return .Ok
+	}
+	into := Copy{allocator = allocator}
+	st = fetch_with(env, target, cap, &into, take, exact, ledger, deadline)
+	return into.body, st
+}
+
+// One read, its body given to take once, without a copy. A host with a sign-in
+// renews the token when it is due, and once more after a 401. A 403 never renews
+// and never repeats. Each attempt is one request with its own reservation.
+// After deadline, on the clock of monotonic, nothing is renewed or sent.
+fetch_with :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take, exact := false, ledger: ^Ledger = nil, deadline: time.Duration = 0) -> (st: Status) {
+	if !transport_present(env) {return .Unimplemented}
 	for attempt in 0 ..< 2 {
-		if expired(env, deadline) {return nil, .Timeout}
+		if expired(env, deadline) {return .Timeout}
 		if env.renew != nil {
-			if rst := env.renew(env, attempt == 1); rst != .Ok {return nil, rst}
+			if rst := env.renew(env, attempt == 1); rst != .Ok {return rst}
 			// A renewal is a request of its own and can take any time.
-			if expired(env, deadline) {return nil, .Timeout}
+			if expired(env, deadline) {return .Timeout}
 		}
-		body, st = fetch_once(env, target, cap, allocator, exact, ledger, deadline)
+		st = fetch_once(env, target, cap, data, take, exact, ledger, deadline)
 		when MUTANT == "renew_never" {
 			return
 		}
@@ -131,19 +181,19 @@ fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exa
 // any request leaves, so a part is never read under a cap that could cut it.
 // Only a collection passes a ledger. Other reads have no durable budget.
 @(private)
-fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact: bool, ledger: ^Ledger, deadline: time.Duration) -> (body: []u8, st: Status) {
+fetch_once :: proc(env: ^Env, target: string, cap: int, data: rawptr, take: Take, exact: bool, ledger: ^Ledger, deadline: time.Duration) -> Status {
 	env.http = 0
 	env.reason = .None
-	if is_cancelled(env) {return nil, .Cancelled}
+	if is_cancelled(env) {return .Cancelled}
 	client := env.client
 	// Read here and nowhere else, after any renewal.
 	bearer := env.bearer
 	base, authority: string
 	if client != nil {
-		family, found := registry.find("gmail")
-		if !found {return nil, .Unimplemented}
-		authority = family.credential_hosts[0]
-		base = fmt.tprintf("https://%s", family.hosts[0])
+		read, found := endpoint(env, .Read)
+		if !found {return .Unimplemented}
+		authority = read.authority
+		base = fmt.tprintf("https://%s", read.host)
 	}
 	// The fixture client lives only for this request.
 	local: transport.Client
@@ -157,8 +207,8 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 		setup := transport.Test_Setup{grants = grants[:]}
 		hosts := [1]string{"127.0.0.1"}
 		if client == nil {
-			if env.port > int(max(u16)) {return nil, .Unimplemented}
-			if transport.client_open(&local, {hosts = hosts[:], test = &setup}) != .None {return nil, .Transport}
+			if env.port > int(max(u16)) {return .Unimplemented}
+			if transport.client_open(&local, {hosts = hosts[:], test = &setup}) != .None {return .Transport}
 			client = &local
 			authority = fmt.tprintf("127.0.0.1:%d", env.port)
 			base = fmt.tprintf("http://%s", authority)
@@ -166,21 +216,21 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 			bearer = local_bearer
 		}
 	}
-	if env.requests >= MAX_REQUESTS {return nil, .Limit}
+	if env.requests >= MAX_REQUESTS {return .Limit}
 	// The total budget bounds every body while it is read.
 	remaining := MAX_RESPONSE_TOTAL - env.bytes
-	if remaining <= 0 || (exact && cap > remaining) {return nil, .Limit}
+	if remaining <= 0 || (exact && cap > remaining) {return .Limit}
 	limit := min(cap, remaining)
 	idle: Ledger
 	budget := ledger if ledger != nil else &idle
 	// The durable reservation commits before the request leaves.
 	granted, rst := ledger_reserve(budget, limit, exact)
-	if rst != .Ok {return nil, rst}
+	if rst != .Ok {return rst}
 	// The commit of the reservation takes time too. Nothing has left yet, so
 	// the reservation is cleared without counting a request.
 	if expired(env, deadline) {
-		if cst := ledger_release(budget); cst != .Ok {return nil, cst}
-		return nil, .Timeout
+		if cst := ledger_release(budget); cst != .Ok {return cst}
+		return .Timeout
 	}
 	limit = granted
 	env.requests += 1
@@ -205,47 +255,44 @@ fetch_once :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator
 	if fail.code != .None {
 		env.http = fail.status
 		// Bytes seen are unknown, so the whole reservation is charged.
-		if sst := ledger_settle(budget, 0, true); sst != .Ok {return nil, sst}
+		if sst := ledger_settle(budget, 0, true); sst != .Ok {return sst}
 		if fail.code == .Rate_Limited || fail.status == 429 {env.reason = .Rate}
 		switch {
 		case fail.code == .Cancelled:
-			return nil, .Cancelled
+			return .Cancelled
 		case fail.code == .Timeout:
-			return nil, .Timeout
+			return .Timeout
 		case fail.status == 401 || fail.status == 403:
-			return nil, .Auth
+			return .Auth
 		case fail.status >= 400:
-			return nil, .Http
+			return .Http
 		case fail.code == .Too_Large:
-			return nil, .Limit
+			return .Limit
 		case fail.code == .Encoding:
-			return nil, .Bad_Response
+			return .Bad_Response
 		}
-		return nil, .Transport
+		return .Transport
 	}
 	env.http = resp.status
-	if sst := ledger_settle(budget, len(resp.body), false); sst != .Ok {return nil, sst}
+	if sst := ledger_settle(budget, len(resp.body), false); sst != .Ok {return sst}
 	if resp.status != 200 {
 		env.reason = reason_of_body(resp.status, resp.body)
 		switch resp.status {
 		case 401:
-			return nil, .Auth
+			return .Auth
 		case 403:
 			// A rate limit is not a matter of signing in again.
-			return nil, .Http if env.reason == .Rate else .Auth
+			return .Http if env.reason == .Rate else .Auth
 		}
-		return nil, .Http
+		return .Http
 	}
 	// Charged whether or not the bytes may be used.
 	env.bytes += len(resp.body)
 	// Checked here, while the bearer of this attempt is still alive.
 	found, scanned := echoed(resp.body, secret.expose(bearer))
-	if !scanned {return nil, .Storage}
-	if found && MUTANT != "echo_passed" {return nil, .Bad_Response}
-	copied := make([]u8, len(resp.body), allocator)
-	if copied == nil && len(resp.body) > 0 {return nil, .Storage}
-	copy(copied, resp.body)
-	return copied, .Ok
+	if !scanned {return .Storage}
+	if found && MUTANT != "echo_passed" {return .Bad_Response}
+	return take(env, data, resp.body)
 }
 
 // The check of fetch for text that is derived from an answer, such as a decoded

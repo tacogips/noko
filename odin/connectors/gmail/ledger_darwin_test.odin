@@ -256,8 +256,27 @@ busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^te
 	expect_state(t, &b, key, 1, 1, 0, 0, "p2")
 }
 
-@(test)
-lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^testing.T) {
+// The ordinary setup commit that a run of the scenario blocks.
+@(private = "file")
+Block :: enum {
+	None,
+	Landed,
+	Moved,
+}
+
+// Writes a staged page. The scenario may go on only on true.
+@(private = "file")
+setup_commit :: proc(t: ^testing.T, s: ^Store, key: string, staged: ^Staged, blocked: bool, loc := #caller_location) -> bool {
+	wrote, uncertain := store_commit_page(s, key, staged.before, staged.page, &staged.coll)
+	testing.expect_value(t, wrote, blocked ? Status.Storage : Status.Ok, loc = loc)
+	testing.expect(t, !uncertain, "the outcome of the commit is unknown", loc = loc)
+	return may_continue(wrote, uncertain, .Ok)
+}
+
+// Returns how many of the two setup commits landed. It stops after the first
+// that does not, with the durable head checked on a fresh handle.
+@(private = "file")
+lost_commit :: proc(t: ^testing.T, block: Block) -> (landed_commits: int) {
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)
@@ -265,18 +284,29 @@ lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^te
 	s, st := store_open(path, true)
 	testing.expect_value(t, st, Status.Ok)
 	defer store_close(&s)
-	testing.expect_value(t, store_create(&s, key), Status.Ok)
-	// Staged pages borrow these rows until the end of the test.
+	if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+	// Staged pages borrow these rows until the end of the scenario.
 	rows_a := [?]Item{item_of("A", "t1")}
 	rows_b := [?]Item{item_of("B", "t1")}
 	rows_lost := [?]Item{item_of("lost", "t1")}
+	if block != .None {
+		sql := block == .Landed \
+			? "CREATE TRIGGER block_setup BEFORE INSERT ON rows WHEN NEW.id='A' BEGIN SELECT RAISE(ABORT,'injected'); END" \
+			: "CREATE TRIGGER block_setup BEFORE INSERT ON rows WHEN NEW.id='B' BEGIN SELECT RAISE(ABORT,'injected'); END"
+		if !testing.expect(t, exec(&s, sql), "block") {return}
+	}
 
 	// The page landed and its reply was lost. A reopened handle proves it.
 	landed := stage(t, &s, key, rows_a[:], "p2", nil)
 	defer collection_destroy(&landed.coll)
-	wrote, uncertain := store_commit_page(&s, key, landed.before, landed.page, &landed.coll)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !setup_commit(t, &s, key, &landed, block == .Landed) {
+		r, rst := store_open(path, false)
+		testing.expect_value(t, rst, Status.Ok)
+		defer store_close(&r)
+		expect_state(t, &r, key, 0, 0, 0, 0, "")
+		return
+	}
+	landed_commits = 1
 	f1, f1st := store_open(path, true)
 	testing.expect_value(t, f1st, Status.Ok)
 	defer store_close(&f1)
@@ -296,9 +326,11 @@ lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^te
 	testing.expect_value(t, store_reconcile(&f1, key, never.before, &never.coll), Status.Storage)
 	expect_state(t, &f1, key, 1, 1, 0, 0, "p2")
 	// The head moved past the page. Another writer got further.
-	wrote, uncertain = store_commit_page(&s, key, never.before, never.page, &never.coll)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !setup_commit(t, &s, key, &never, block == .Moved) {
+		expect_state(t, &f1, key, 1, 1, 0, 0, "p2")
+		return
+	}
+	landed_commits = 2
 	testing.expect_value(t, store_reconcile(&f1, key, landed.before, &landed.coll), Status.Stale)
 	// A page the head does not know at all.
 	testing.expect_value(t, store_reconcile(&f1, "no-such-key", 0, &landed.coll), Status.Storage)
@@ -307,30 +339,47 @@ lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^te
 	// A real failed COMMIT. A deferred foreign key is violated at the end of the
 	// transaction, so every statement succeeds and only COMMIT fails. The store
 	// must report the outcome as uncertain and leave the head where it was.
-	testing.expect(t, exec(&s, "PRAGMA foreign_keys=ON"))
-	testing.expect(t, exec(&s, "CREATE TABLE nowhere(id INTEGER PRIMARY KEY)"))
-	testing.expect(t, exec(&s, "CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)"))
-	testing.expect(t, exec(&s, "CREATE TRIGGER lose_commit AFTER INSERT ON rows WHEN NEW.id='lost' BEGIN INSERT INTO pin(id) VALUES(1); END"))
+	for sql in ([]string {
+		"PRAGMA foreign_keys=ON",
+		"CREATE TABLE nowhere(id INTEGER PRIMARY KEY)",
+		"CREATE TABLE pin(id INTEGER PRIMARY KEY REFERENCES nowhere(id) DEFERRABLE INITIALLY DEFERRED)",
+		"CREATE TRIGGER lose_commit AFTER INSERT ON rows WHEN NEW.id='lost' BEGIN INSERT INTO pin(id) VALUES(1); END",
+	}) {
+		if !testing.expectf(t, exec(&s, sql), "setup %s", sql) {return}
+	}
 	doomed := stage(t, &s, key, rows_lost[:], "p4", nil)
 	defer collection_destroy(&doomed.coll)
-	wrote, uncertain = store_commit_page(&s, key, doomed.before, doomed.page, &doomed.coll)
+	wrote, uncertain := store_commit_page(&s, key, doomed.before, doomed.page, &doomed.coll)
 	testing.expect_value(t, wrote, Status.Storage)
 	testing.expect(t, uncertain)
+	if wrote != .Storage || !uncertain {return}
+	// The writer of an unknown outcome is retired.
+	store_close(&s)
 	f2, f2st := store_open(path, true)
 	testing.expect_value(t, f2st, Status.Ok)
 	defer store_close(&f2)
 	testing.expect_value(t, store_reconcile(&f2, key, doomed.before, &doomed.coll), Status.Storage)
 	expect_state(t, &f2, key, 2, 2, 0, 1, "p3")
-	// With the fault removed the same page commits and reconciles as landed.
-	testing.expect(t, exec(&s, "DROP TRIGGER lose_commit"))
-	testing.expect(t, exec(&s, "PRAGMA foreign_keys=OFF"))
-	retry := stage(t, &s, key, rows_lost[:], "p4", nil)
+
+	// With the fault removed a fresh writer commits the same page once. Foreign
+	// keys are off on a new connection.
+	w, wst := store_open(path, true)
+	testing.expect_value(t, wst, Status.Ok)
+	defer store_close(&w)
+	if !testing.expect(t, exec(&w, "DROP TRIGGER lose_commit"), "drop") {return}
+	retry := stage(t, &w, key, rows_lost[:], "p4", nil)
 	defer collection_destroy(&retry.coll)
-	wrote, uncertain = store_commit_page(&s, key, retry.before, retry.page, &retry.coll)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !setup_commit(t, &w, key, &retry, false) {return}
 	testing.expect_value(t, store_reconcile(&f2, key, retry.before, &retry.coll), Status.Ok)
 	expect_state(t, &f2, key, 3, 3, 0, 2, "p4")
+	return
+}
+
+@(test)
+lost_commit_is_reconciled_from_the_durable_head_on_a_fresh_handle :: proc(t: ^testing.T) {
+	testing.expect_value(t, lost_commit(t, .Landed), 0)
+	testing.expect_value(t, lost_commit(t, .Moved), 1)
+	testing.expect_value(t, lost_commit(t, .None), 2)
 
 	reconcile_returns_the_borrow_only_when_proven(t)
 	reconcile_refuses_the_page_of_another_writer(t)

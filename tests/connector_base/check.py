@@ -29,6 +29,7 @@ from evidence import (arguments, collect, credit, equal, exited, hand, report, r
                       self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
+from source import altered, procedure_lines  # noqa: E402
 
 API, OTHER, GMAIL = "api.connector.test", "other.connector.test", "gmail.googleapis.com"
 BEARER = "canary-access-1"
@@ -405,7 +406,23 @@ def single_refresh(c):
         equal((len(tokens.requests), {r["status_text"] for r in results}), (1, {"login required"}), "invalid_grant")
 
 
+def cancelled_atomically(driver_text):
+    """The cancellation callback of an acquisition reads the flag, which the
+    watcher thread writes, with an atomic load."""
+    body = procedure_lines(driver_text, "acquisition")
+    reads = [line for line in body if "cancel.flag" in line]
+    return len(reads) == 1 and "sync.atomic_load(&cancel.flag)" in reads[0]
+
+
+def atomic_control():
+    text = (HERE / "driver/main.odin").read_text()
+    require(cancelled_atomically(text), "the acquisition callback reads the cancellation flag plainly")
+    plain = altered(text, "return sync.atomic_load(&cancel.flag) != 0", "return cancel.flag != 0")
+    require(not cancelled_atomically(plain), "accepted a plain read of the cancellation flag")
+
+
 def lock_wait(c):
+    atomic_control()
     put(c)
     with c.run.server(script=[token_reply(2, 3)]) as tokens:
         holder = c.start("acquire", **acquire_values(c, tokens))

@@ -15,7 +15,6 @@ import "core:sync"
 import "core:sys/posix"
 import "core:time"
 import gmail "../gmail"
-import registry "../registry"
 import secret "../secret"
 import transport "../transport"
 
@@ -324,7 +323,7 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 			if rst := env.renew(env, rejected); rst != .Ok {return {}, .Refused, rst, true}
 		}
 		if is_cancelled(env) {return {}, .Refused, .Cancelled, true}
-		family, found := registry.find("gmail-write")
+		write, found := gmail.endpoint(env, .Write)
 		if !found {return {}, .Refused, .Unimplemented, true}
 		// A minute, and a second for each started 64 KiB of the body.
 		limit := 60 * time.Second + time.Duration((len(c.body) + 65535) / 65536) * time.Second
@@ -339,7 +338,7 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 			headers    = c.headers,
 			limits     = limits,
 			cancel     = env.cancel,
-			credential = transport.Credential{host = family.credential_hosts[0], header = "Authorization", prefix = "Bearer ", value = env.bearer},
+			credential = transport.Credential{host = write.authority, header = "Authorization", prefix = "Bearer ", value = env.bearer},
 		}
 		switch c.verb {
 		case .Post:   req.method = .POST
@@ -642,20 +641,34 @@ apply_original_headers :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) 
 	return id, {st = .Ok}
 }
 
-// The original of a forward, as Gmail holds it.
+// The original of a forward, as Gmail holds it. The answer can be 32 MiB, so
+// it is projected while the response holds it: nothing copies it.
 @(private)
 apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> Result {
 	target, err := strings.concatenate({gmail.API_PREFIX, "messages/", p.req.message, "?format=raw&fields=id%2Craw"}, context.temp_allocator)
 	if err != nil {return result_of(out_of_memory())}
-	body, st := gmail.fetch(env, target, MAX_RAW_ANSWER, a)
-	if st != .Ok {return {st = st}}
-	_, o, ok := gmail.parse_object(body, MAX_RAW_ANSWER, a)
-	if !ok {return result_of({.Original_Raw, ""})}
-	if !original_id_matches(o, p.req.message) {return {st = .Bad_Response}}
-	encoded, has_raw := gmail.string_field(o, "raw")
-	if !has_raw {return result_of({.Original_Raw, ""})}
-	raw, decoded := decode_base64(encoded, false, a)
-	if !decoded {return result_of({.Original_Raw, ""})}
+	// lifetime: of this call, which fetch_with does not outlive.
+	Original :: struct {
+		p:      ^Prepared,
+		a:      mem.Allocator,
+		result: Result,
+	}
+	original := Original{p = p, a = a}
+	take :: proc(env: ^gmail.Env, data: rawptr, body: []u8) -> gmail.Status {
+		o := (^Original)(data)
+		o.result = project_original(env, o.p, body, o.a)
+		return .Ok
+	}
+	if st := gmail.fetch_with(env, target, MAX_RAW_ANSWER, &original, take); st != .Ok {return {st = st}}
+	return original.result
+}
+
+// Puts the forward of the answer body into p.mail. Only what the mail keeps is
+// made in a; body is borrowed for the call.
+@(private)
+project_original :: proc(env: ^gmail.Env, p: ^Prepared, body: []u8, a: mem.Allocator) -> Result {
+	raw, r := original_raw(env, p.req.message, body, a)
+	if r.st != .Ok {return r}
 	// The raw mail goes out again, so the token must not be inside it.
 	if est := gmail.refuse_echo(env, raw); est != .Ok {return {st = est}}
 	trouble := forward_apply(&p.mail, raw, p.req.as_attachment, a)
@@ -666,6 +679,27 @@ apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> R
 		if est := gmail.refuse_echo(env, transmute([]u8)p.mail.text); est != .Ok {return {st = est}}
 	}
 	return {st = .Ok}
+}
+
+// The decoded mail of the answer, in a. The parsed answer and the key sets of
+// its preflight live in an arena of their own and are gone at the return.
+@(private)
+original_raw :: proc(env: ^gmail.Env, message: string, body: []u8, a: mem.Allocator) -> (raw: []u8, r: Result) {
+	scratch: mem.Dynamic_Arena
+	backing := env.scratch if env.scratch.procedure != nil else context.allocator
+	mem.dynamic_arena_init(&scratch, backing, backing)
+	defer mem.dynamic_arena_destroy(&scratch)
+	// parse_object records the keys in the temporary allocator, so the caller's
+	// is replaced for this scope and keeps nothing of the answer.
+	context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
+	_, o, ok := gmail.parse_object(body, MAX_RAW_ANSWER, context.temp_allocator)
+	if !ok {return nil, result_of({.Original_Raw, ""})}
+	if !original_id_matches(o, message) {return nil, {st = .Bad_Response}}
+	encoded, has_raw := gmail.string_field(o, "raw")
+	if !has_raw {return nil, result_of({.Original_Raw, ""})}
+	decoded, fine := decode_base64(encoded, false, a)
+	if !fine {return nil, result_of({.Original_Raw, ""})}
+	return decoded, {st = .Ok}
 }
 
 // Writes the answer of an accepted write, whole or not at all. A failure here

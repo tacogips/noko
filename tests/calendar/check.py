@@ -39,6 +39,8 @@ CANARY = "canary-"
 BEARER1 = "Bearer canary-access-1"
 OTHER_ACCESS = "canary-access-b"
 ECHOED = '{"v":"x canary-access-0 y"}\n'
+PERCENT = "canary-%25Z"
+MEMBERS = 262_144  # MAX_RESPONSE_MEMBERS
 ECHO_VALUE, ECHO_KEY = {"v": "x canary-access-0 y"}, {"canary-access-0": 1}
 BASE = "/calendar/v3/"
 EVENT = '{"summary":"synthetic","conferenceData":{"createRequest":{"requestId":"discard-me"}}}'
@@ -155,8 +157,8 @@ class Case:
             private_exited(process.returncode, code, out + err)
         return out.decode(), err.decode()
 
-    def put(self, scopes=WRITER):
-        self.finish(self.start("put", SECRETS, scopes=" ".join(sorted(scopes)), expires_at=int(time.time()) + 3600))
+    def put(self, scopes=WRITER, secrets=SECRETS):
+        self.finish(self.start("put", secrets, scopes=" ".join(sorted(scopes)), expires_at=int(time.time()) + 3600))
 
     def noko(self, api, *args, code=0, **values):
         port = api if isinstance(api, int) else api.port
@@ -436,6 +438,13 @@ def read_limits(c):
     out, err = c.noko(api, "calendars", code=1)
     failure(err, "RESPONSE", "The answer is larger than noko accepts.", "one byte more")
     same(out, "", "no output")
+    most = b"[" + b"0," * (MEMBERS - 1) + b"0]"
+    out, _ = c.noko(c.api(reply(body=most)), "calendars")
+    require(out == most.decode() + "\n", "the most members")
+    over = b"[0," + most[1:]
+    out, err = c.noko(c.api(reply(body=over)), "calendars", code=1)
+    failure(err, "RESPONSE", "The answer is larger than noko accepts.", "one member more")
+    same(out, "", "no output")
     api = c.api(answer({}, 503), answer({}))
     _, err = c.noko(api, "calendars", code=5)
     failure(err, "TEMPORARY", "Google answered HTTP 503.", "503 to a read")
@@ -455,6 +464,29 @@ def token_echo(c):
     out, err = c.noko(c.api(answer(ECHO_KEY)), *CREATE, code=7)
     failure(err, "CHANGED", UNREAD, "key of a change")
     same(out, "", "no output")
+
+    # A token with a literal '%': it and %25 both stand for it, and both readings
+    # are followed.
+    c.put(secrets={**SECRETS, "access": PERCENT})
+    for form, echo in enumerate((PERCENT, "canary-%25%5A", "canary-%2525Z")):
+        api = c.api(answer({"v": f"x {echo} y"}))
+        out, _ = c.noko(api, "calendars")
+        same(out, '{"v":"x [REDACTED] y"}\n', f"percent form {form}")
+        same(api.header_values("Authorization"), [[f"Bearer {PERCENT}"]], "the bearer")
+        api = c.api(answer({echo: 1}))
+        out, err = c.noko(api, "calendars", code=1)
+        failure(err, "RESPONSE", "The answer could not be shown safely.", "percent key of a read")
+        same(out, "", "no output")
+        api = c.api(answer({echo: 1}), answer({}))
+        out, err = c.noko(api, *CREATE, code=7)
+        failure(err, "CHANGED", UNREAD, "percent key of a change")
+        same((out, len(api.requests)), ("", 1), "sent once")
+    escaped = b'{"v":"canary-\\u002525Z"}'
+    out, _ = c.noko(c.api(reply(body=escaped)), "calendars")
+    same(out, '{"v":"[REDACTED]"}\n', "JSON escape")
+    near = '{"v":"canary_%25Y"}'
+    out, _ = c.noko(c.api(reply(body=near.encode())), "calendars")
+    same(out, near + "\n", "a near miss")
 
 
 def refusals(c):

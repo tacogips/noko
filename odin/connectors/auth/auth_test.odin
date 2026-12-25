@@ -310,9 +310,9 @@ store_lifecycle :: proc(t: ^testing.T) {
 	testing.expect_value(t, st, Status.Ok)
 	accounts, lst := list(s, "gmail")
 	testing.expect_value(t, lst, Status.Ok)
-	testing.expect_value(t, len(accounts), 2)
-	testing.expect_value(t, accounts[0], "home")
+	if testing.expect_value(t, len(accounts), 2) {testing.expect_value(t, accounts[0], "home")}
 	accounts_destroy(accounts)
+	failed_scans_change_nothing(t, s, path, g)
 	for bad in ([]string{"Work", "../x", ""}) {
 		_, pst := put(s, "gmail", bad, g)
 		testing.expect_value(t, pst, Status.Invalid)
@@ -383,6 +383,84 @@ store_lifecycle :: proc(t: ^testing.T) {
 }
 
 // These run inside store_lifecycle, so that the test count of the gate stays.
+
+// What the replaced directory calls of one scan did.
+@(private = "file", thread_local)
+scan_names, scan_closes: int
+
+// Gives one name and then fails.
+@(private = "file")
+read_one_then_fail :: proc "c" (stream: posix.DIR) -> ^posix.dirent {
+	if scan_names == 1 {
+		posix.set_errno(.EIO)
+		return nil
+	}
+	entry := posix.readdir(stream)
+	if entry != nil {
+		name := string(cstring(&entry.d_name[0]))
+		if name != "." && name != ".." {scan_names += 1}
+	}
+	return entry
+}
+
+// Leaves an error behind after every name; the clean end must not be read as one.
+@(private = "file")
+read_leaving_errno :: proc "c" (stream: posix.DIR) -> ^posix.dirent {
+	entry := posix.readdir(stream)
+	if entry != nil {posix.set_errno(.EIO)}
+	return entry
+}
+
+@(private = "file")
+close_then_fail :: proc "c" (stream: posix.DIR) -> posix.result {
+	scan_closes += 1
+	posix.closedir(stream)
+	posix.set_errno(.EIO)
+	return .FAIL
+}
+
+@(private = "file")
+close_counted :: proc "c" (stream: posix.DIR) -> posix.result {
+	scan_closes += 1
+	return posix.closedir(stream)
+}
+
+@(private = "file")
+failed_scans_change_nothing :: proc(t: ^testing.T, s: ^Store, root: string, g: Grant) {
+	// What a dead writer left: a sweep after a whole scan removes it.
+	left := fmt.tprintf("%s/gmail/.work.0000000000000000.tmp", root)
+	testing.expect(t, os.write_entire_file(left, "left") == nil)
+	record := fmt.tprintf("%s/gmail/work.cred", root)
+	before, rerr := os.read_entire_file(record, context.temp_allocator)
+	testing.expect(t, rerr == nil)
+
+	for calls in ([]Dir_Calls{{read_one_then_fail, close_counted}, {nil, close_then_fail}}) {
+		dir_calls = calls
+		scan_names, scan_closes = 0, 0
+		accounts, lst := list(s, "gmail")
+		testing.expect_value(t, lst, Status.IO)
+		testing.expect(t, accounts == nil)
+		testing.expect_value(t, scan_closes, 1)
+		scan_names = 0
+		_, pst := put(s, "gmail", "work", g)
+		testing.expect_value(t, pst, Status.IO)
+		scan_names = 0
+		testing.expect_value(t, delete_account(s, "gmail", "work"), Status.IO)
+		testing.expect_value(t, scan_closes, 3)
+		dir_calls = {}
+		testing.expect(t, os.exists(left))
+		after, aerr := os.read_entire_file(record, context.temp_allocator)
+		testing.expect(t, aerr == nil && string(after) == string(before))
+	}
+
+	dir_calls = {read_leaving_errno, nil}
+	accounts, lst := list(s, "gmail")
+	dir_calls = {}
+	testing.expect_value(t, lst, Status.Ok)
+	testing.expect_value(t, len(accounts), 2)
+	accounts_destroy(accounts)
+	testing.expect(t, os.remove(left) == nil)
+}
 
 @(private = "file")
 observed :: proc(t: ^testing.T, s: ^Store, account: string) -> Observed {

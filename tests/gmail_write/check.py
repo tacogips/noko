@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("gmail_read_check", ROOT / "tests/gmail_read/check.py")
 base = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(base)
+# The other gate put tests/connector_base on the path.
+from source import altered, calls, procedure_lines  # noqa: E402
 
 require, equal, reply, json_reply, bearer = base.require, base.equal, base.reply, base.json_reply, base.bearer
 credit, exited, status_line = base.credit, base.exited, base.status_line
@@ -330,6 +332,15 @@ def reply_and_forward(c):
                 require(b'filename="forwarded.eml"\r\nContent-Transfer-Encoding: 7bit\r\n\r\n' + ORIGINAL + b"\r\n--"
                         in data, "the original is not attached as it is")
 
+
+    # A refused bearer on the read of the original is renewed once; the original
+    # is read again and projected from that answer.
+    before, renewed = len(c.gmail.requests), len(c.google.requests)
+    script_of(c, reply(401), json_reply(raw), json_reply(DRAFT))
+    equal(c.ok("draft", "forward", "--message", "m1", "--mail", mail), DRAFT, "forward after a 401")
+    equal([(r["method"], r["path"]) for r in c.gmail.requests[before:]],
+          [("GET", RAW_TARGET), ("GET", RAW_TARGET), ("POST", BASE + "drafts")], "read again")
+    equal(len(c.google.requests) - renewed, 1, "one renewal")
 
     # The answer is chosen by format, independently of the exact target assertion.
     for kind in ("draft", "send"):
@@ -1123,8 +1134,32 @@ def run_cases(driver, noko, directory, names=None):
     return base.run_cases(driver, noko, directory, names, cases=CASES, make=Case)
 
 
+def original_rules(write, read):
+    """The answer of a forward's original is 32 MiB and is projected in the
+    response that holds it. A unit test cannot see a copy made by the fetch."""
+    lines = procedure_lines(write, "apply_original_raw")
+    require("gmail.fetch_with" in calls(lines) and "gmail.fetch" not in calls(lines), "the forward copies the answer")
+    require("o.result = project_original(env, o.p, body, o.a)" in lines, "take does not project the borrowed body")
+    require(procedure_lines(read, "fetch_once")[-1] == "return take(env, data, resp.body)",
+            "fetch_once does not hand over the response body")
+
+
+def source_rules():
+    write = (ROOT / "odin/connectors/gmailwrite/run_darwin.odin").read_text()
+    read = (ROOT / "odin/connectors/gmail/run_darwin.odin").read_text()
+    original_rules(write, read)
+    copying = altered(write, "if st := gmail.fetch_with(env, target, MAX_RAW_ANSWER, &original, take); st != .Ok {return {st = st}}",
+                      "body, st := gmail.fetch(env, target, MAX_RAW_ANSWER, a)")
+    try:
+        original_rules(copying, read)
+    except AssertionError:
+        return
+    require(False, "a copying fetch of the original is accepted")
+
+
 def main():
     base.self_test()
+    source_rules()
     driver, noko, directory, names = base.arguments(sys.argv[1:], __doc__)
     base.report(run_cases(driver, noko, directory, names), len(base.select(CASES, names)))
 

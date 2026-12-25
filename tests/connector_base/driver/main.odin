@@ -11,9 +11,9 @@ import "core:net"
 import "core:os"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 import "core:time"
 import auth "../../../odin/connectors/auth"
+import canceller "../canceller"
 import gmail "../../../odin/connectors/gmail"
 import registry "../../../odin/connectors/registry"
 import secret "../../../odin/connectors/secret"
@@ -107,6 +107,7 @@ config: Config
 secrets: Secrets
 result: Result
 cancel: transport.Cancel
+watcher: canceller.Watcher
 cancelled_at: i64 // atomic; nanoseconds of the monotonic clock, 0 before the cancellation
 roots: cert_store.Store
 setup: transport.Test_Setup
@@ -232,21 +233,17 @@ peak_rss :: proc() -> i64 {
 	return u.max_rss
 }
 
+// The caller ends the watcher with canceller.stop once the operation is over.
 start_cancel :: proc() {
 	if config.cancel_ms == 0 {return}
-	// Reads globals only and frees its own handle, so nobody joins it.
-	th := thread.create_and_start(proc() {
-		if config.cancel_after != "" {
-			for !os.exists(config.cancel_after) {
-				free_all(context.temp_allocator)
-				time.sleep(time.Millisecond)
-			}
-		}
-		time.sleep(time.Duration(config.cancel_ms) * time.Millisecond)
-		sync.atomic_store(&cancelled_at, time.tick_now()._nsec)
-		transport.cancel(&cancel)
-	}, self_cleanup = true)
-	if th == nil {die("no thread for the cancellation")}
+	job := canceller.Job {
+		marker = config.cancel_after,
+		delay = time.Duration(config.cancel_ms) * time.Millisecond,
+		wait = canceller.MARKER_WAIT,
+		cancel = &cancel,
+		cancelled_at = &cancelled_at,
+	}
+	if !canceller.start(&watcher, job) {die("no thread for the cancellation")}
 }
 
 record_elapsed :: proc(start: time.Tick) {
@@ -274,6 +271,7 @@ fetch :: proc() {
 		transport.response_destroy(&resp)
 	}
 	record_elapsed(start)
+	canceller.stop(&watcher)
 	result.rss_growth = peak_rss() - before
 }
 
@@ -347,7 +345,7 @@ acquisition :: proc() -> auth.Acquire {
 		account = config.account,
 		now = proc(_: rawptr) -> i64 {return config.now},
 		refresh = refresh,
-		cancelled = proc(_: rawptr) -> bool {return cancel.flag != 0},
+		cancelled = proc(_: rawptr) -> bool {return sync.atomic_load(&cancel.flag) != 0},
 		rejected = config.rejected,
 		wait = i64(config.wait_ms) * i64(time.Millisecond),
 	}
@@ -397,6 +395,7 @@ store_command :: proc(op: string) {
 		lease: auth.Lease
 		lease, st = auth.acquire(&s, acquisition())
 		record_elapsed(start)
+		canceller.stop(&watcher)
 		if st == .Ok {
 			result.generation, result.expires_at = lease.generation, lease.expires_at
 			result.access_sha = sha(secret.expose(lease.access))

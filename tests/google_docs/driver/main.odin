@@ -11,9 +11,9 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
-import "core:thread"
 import "core:time"
 import auth "../../../odin/connectors/auth"
+import canceller "../../connector_base/canceller"
 import google "../../../odin/connectors/google"
 import googledocs "../../../odin/connectors/googledocs"
 import registry "../../../odin/connectors/registry"
@@ -45,6 +45,7 @@ Secrets :: struct {
 config: Config
 secrets: Secrets
 cancel: transport.Cancel
+watcher: canceller.Watcher
 store: auth.Store
 token_client, api_client: transport.Client
 roots: cert_store.Store
@@ -79,14 +80,11 @@ open_clients :: proc() {
 	}
 }
 
+// The caller ends the watcher with canceller.stop once the command is over.
 start_cancel :: proc() {
 	if config.cancel_file == "" {return}
-	// Reads globals only and frees its own handle, so nobody joins it.
-	th := thread.create_and_start(proc() {
-		for !os.exists(config.cancel_file) {time.sleep(10 * time.Millisecond)}
-		transport.cancel(&cancel)
-	}, self_cleanup = true)
-	if th == nil {die("no thread for the cancellation")}
+	job := canceller.Job{marker = config.cancel_file, wait = canceller.MARKER_WAIT, cancel = &cancel}
+	if !canceller.start(&watcher, job) {die("no thread for the cancellation")}
 }
 
 write_all :: proc(file: ^os.File, text: string) {
@@ -125,6 +123,7 @@ run_command :: proc() -> int {
 		}
 		start_cancel()
 		code = googledocs.run(&env, &request, &out, &err)
+		canceller.stop(&watcher)
 	}
 	write_all(os.stdout, strings.to_string(out))
 	write_all(os.stderr, strings.to_string(err))

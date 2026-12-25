@@ -269,6 +269,64 @@ json_canonical :: proc(t: ^testing.T) {
 		text, _ := strings.concatenate({open, close}, a)
 		testing.expect_value(t, canonical(a, text), depth == 128 ? text : "refused")
 	}
+	check_member_budget(t)
+}
+
+// "[0,0,...]" with n elements.
+@(private = "file")
+zeros :: proc(a: mem.Allocator, n: int) -> []u8 {
+	b := strings.builder_make(a)
+	strings.write_byte(&b, '[')
+	for i in 0 ..< n {
+		if i > 0 {strings.write_byte(&b, ',')}
+		strings.write_byte(&b, '0')
+	}
+	strings.write_byte(&b, ']')
+	return transmute([]u8)strings.to_string(b)
+}
+
+@(private = "file")
+check_member_budget :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	a := open_arena(t, &arena)
+	defer virtual.arena_destroy(&arena)
+	// Five members and elements: a, 1, 2, b and c.
+	for c in ([]struct{text: string, members: int}{{`[0,0,0]`, 3}, {`{"a":[1,2],"b":{"c":3}}`, 5}}) {
+		_, exact := json_parse(transmute([]u8)c.text, a, c.members)
+		testing.expect_value(t, exact, Json_Error.None)
+		_, over := json_parse(transmute([]u8)c.text, a, c.members - 1)
+		testing.expect_value(t, over, Json_Error.Limit)
+	}
+	f := Failing{backing = a, fail_at = 1}
+	_, refused := json_parse(transmute([]u8)string(`[0]`), mem.Allocator{failing_proc, &f}, 1)
+	testing.expect_value(t, refused, Json_Error.Memory)
+
+	// The tree of N members takes at most 4 N * size_of(Member) bytes, in one
+	// dense array and in many small ones: 3333 * [0,0] is 9999 members.
+	N :: 10_000
+	siblings := strings.builder_make(a)
+	strings.write_byte(&siblings, '[')
+	for i in 0 ..< 3333 {
+		if i > 0 {strings.write_byte(&siblings, ',')}
+		strings.write_string(&siblings, "[0,0]")
+	}
+	strings.write_byte(&siblings, ']')
+	for body in ([][]u8{zeros(a, N), transmute([]u8)strings.to_string(siblings)}) {
+		tree: virtual.Arena
+		ta := open_arena(t, &tree)
+		_, e := json_parse(body, ta, N)
+		testing.expect_value(t, e, Json_Error.None)
+		testing.expectf(t, tree.total_used <= 4 * N * size_of(Member) + 4096, "tree of %d bytes", tree.total_used)
+		virtual.arena_destroy(&tree)
+	}
+
+	for over in 0 ..= 1 {
+		out := make([dynamic]u8, a)
+		body := zeros(a, MAX_RESPONSE_MEMBERS + over)
+		st := render(body, "synthetic", false, a, &out)
+		testing.expect_value(t, st, over == 0 ? Status.Ok : Status.Too_Large)
+		testing.expect_value(t, len(out), over == 0 ? len(body) + 1 : 0)
+	}
 }
 
 @(test)
@@ -285,6 +343,92 @@ token_hidden :: proc(t: ^testing.T) {
 	testing.expect_value(t, canonical(a, `12`, "12"), "unsafe")
 	testing.expect_value(t, canonical(a, `"RED"`, "RED"), "unsafe")
 	testing.expect_value(t, canonical(a, `"abc"`, ""), `"abc"`)
+
+	// A '%' of the token may be written as %25 or as itself, and both readings
+	// must be followed.
+	T :: "canary-%25Z"
+	for text in ([]string{`"canary-%25Z"`, `"canary-%25%5A"`, `"canary-%2525Z"`, `"canary-%\u0032\u0035Z"`, `"\u0063anary-%2525Z"`, `"%63anary-%25Z"`}) {
+		testing.expectf(t, canonical(a, text, T) == `"[REDACTED]"`, "%s: %s", text, canonical(a, text, T))
+	}
+	testing.expect_value(t, canonical(a, `"x canary-%25%5A y canary-%25Z"`, T), `"x [REDACTED] y [REDACTED]"`)
+	for text in ([]string{`"canary-%25Y"`, `"canary-%24Z"`, `"canary-%2524Z"`, `"canary-%2"`}) {
+		testing.expect_value(t, canonical(a, text, T), text)
+	}
+	for text in ([]string{`{"canary-%25Z":1}`, `{"canary-%25%5A":1}`, `{"canary-%2525Z":1}`}) {
+		testing.expect_value(t, canonical(a, text, T), "unsafe")
+	}
+	// Of two readings from one start the longer one is taken, so that no digit of a
+	// written %25 is left behind. An encoding may also start before the literal
+	// byte that completes first.
+	for c in ([]struct{token, text, want: string}{
+		{"canary-%25", `"canary-%2525"`, `"[REDACTED]"`},
+		{"canary-%", `"canary-%25"`, `"[REDACTED]"`},
+		{"canary-%25", `"canary-%25"`, `"[REDACTED]"`},
+		{"3", `"%33"`, `"[REDACTED]"`},
+		{"3", `"x%33y"`, `"x[REDACTED]y"`},
+		{"canary-%25", `"x canary-%2525canary-%2525 y"`, `"x [REDACTED][REDACTED] y"`},
+		{"canary-%25", `"canary-%25canary-%2525."`, `"[REDACTED][REDACTED]."`},
+	}) {
+		testing.expectf(t, canonical(a, c.text, c.token) == c.want, "%s: %s", c.text, canonical(a, c.text, c.token))
+	}
+	// A failed search table publishes nothing.
+	v, e := json_parse(transmute([]u8)string(`["a","canary-%25Z"]`), a)
+	testing.expect_value(t, e, Json_Error.None)
+	for n in 1 ..= 2 {
+		f := Failing{backing = a, fail_at = n}
+		out := make([dynamic]u8, a)
+		testing.expect_value(t, json_line(&out, v, T, mem.Allocator{failing_proc, &f}), Write_Error.Memory)
+		testing.expect_value(t, len(out), 0)
+	}
+	check_token_work(t)
+}
+
+// The work of one search, counted by the matcher.
+@(private = "file")
+search :: proc(t: ^testing.T, a: mem.Allocator, token, text: string) -> (steps, start, end: int, found: bool) {
+	m: Matcher
+	testing.expect(t, matcher_init(&m, token, a), "memory")
+	defer matcher_destroy(&m)
+	start, end, found = matcher_find(&m, text, 0)
+	return m.steps, start, end, found
+}
+
+@(private = "file")
+check_token_work :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	a := open_arena(t, &arena)
+	defer virtual.arena_destroy(&arena)
+	// T = 1000 bytes, 16 words. The text is a near match at every byte.
+	run, _ := strings.repeat("a", 999, a)
+	token, _ := strings.concatenate({run, "b"}, a)
+	for b in ([]int{20_000, 40_000}) {
+		near, _ := strings.repeat("a", b, a)
+		steps, _, _, found := search(t, a, token, near)
+		testing.expect(t, !found, "no occurrence")
+		testing.expectf(t, steps >= b && steps <= 2 * b, "%d bytes took %d comparisons", b, steps)
+
+		matched, _ := strings.concatenate({near, "b"}, a)
+		_, start, end, hit := search(t, a, token, matched)
+		testing.expect(t, hit && start == b - 999 && end == b + 1, "the occurrence at the end")
+
+		// With a '%' every state is followed: at most one word step per byte and word.
+		mixed, _ := strings.concatenate({"%", near}, a)
+		slow, _, _, none := search(t, a, token, mixed)
+		testing.expect(t, !none, "no occurrence after a '%'")
+		testing.expectf(t, slow <= 16 * len(mixed), "%d bytes took %d word steps", len(mixed), slow)
+
+		// An occurrence after a '%' also costs 8 T + 1 positions for its bounds.
+		ended, _ := strings.concatenate({mixed, "b"}, a)
+		bounded, first, last, seen := search(t, a, token, ended)
+		testing.expect(t, seen && first == len(ended) - 1000 && last == len(ended), "the occurrence after a '%'")
+		testing.expectf(t, bounded <= 16 * (len(ended) + 8 * 1000 + 1), "%d bytes took %d word steps", len(ended), bounded)
+
+		// Text without states costs one word per byte.
+		other, _ := strings.repeat("x", b, a)
+		plain, _ := strings.concatenate({"%", other}, a)
+		cheap, _, _, _ := search(t, a, token, plain)
+		testing.expect_value(t, cheap, len(plain))
+	}
 }
 
 @(test)

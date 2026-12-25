@@ -30,6 +30,8 @@ foreign sqlite {
 	@(private)
 	sqlite3_finalize :: proc "c" (stmt: rawptr) -> i32 ---
 	@(private)
+	sqlite3_reset :: proc "c" (stmt: rawptr) -> i32 ---
+	@(private)
 	sqlite3_bind_int64 :: proc "c" (stmt: rawptr, index: i32, value: i64) -> i32 ---
 	@(private)
 	sqlite3_bind_text :: proc "c" (stmt: rawptr, index: i32, value: rawptr, n: i32, destructor: rawptr) -> i32 ---
@@ -137,8 +139,16 @@ Stmt :: struct {
 	h: rawptr,
 }
 
+// Statements prepared and page attachments read by insert_page, on this thread.
+// Tests read them.
+@(private, thread_local)
+statements_prepared: int
+@(private, thread_local)
+attachments_visited: int
+
 @(private)
 prepare :: proc(s: ^Store, sql: string) -> (st: Stmt, ok: bool) {
+	when ODIN_TEST {statements_prepared += 1}
 	c, err := strings.clone_to_cstring(sql, context.temp_allocator)
 	if err != nil || c == nil {return {}, false}
 	// SQL without a statement is accepted and leaves no handle.
@@ -332,31 +342,67 @@ load_attachments :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.
 	}
 }
 
-// insert_attachments writes the attachments of one newly inserted message in
-// the open transaction. It returns false on any failure and the caller rolls
-// back.
+// insert_page writes the rows of one page and the attachments of the rows it
+// added, in one pass over both in the order of the message id. by_id is
+// item_order and by_message is attachment_order of the page. Each INSERT is
+// prepared once, when first used, and finalized before the return. It returns
+// false on any failure and the caller rolls back.
 @(private)
-insert_attachments :: proc(s: ^Store, key: string, pg: Page, message: string) -> bool {
-	for a in pg.attachments {
-		if a.message != message {continue}
-		r, ok := prepare(s, "INSERT OR IGNORE INTO attachments(key,message,att,part,filename,mime,size,status,category,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")
-		if !ok {return false}
-		good :=
-			bind_text(r, 1, key) &&
-			bind_text(r, 2, a.message) &&
-			bind_text(r, 3, a.key) &&
-			bind_text(r, 4, a.part) &&
-			bind_text(r, 5, a.filename) &&
-			bind_text(r, 6, a.mime) &&
-			bind_int(r, 7, u64(a.size)) &&
-			bind_text(r, 8, part_status_name(a.status)) &&
-			bind_text(r, 9, a.category) &&
-			bind_text(r, 10, a.summary)
-		done := good && sqlite3_step(r.h) == SQLITE_DONE
-		sqlite3_finalize(r.h)
-		if !done {return false}
+insert_page :: proc(s: ^Store, key: string, pg: Page, by_id, by_message: []int) -> bool {
+	row, part: Stmt
+	// A nil statement is finalized as a no-op.
+	defer sqlite3_finalize(row.h)
+	defer sqlite3_finalize(part.h)
+	next := 0
+	for i in by_id {
+		it := pg.items[i]
+		if row.h == nil {
+			made: bool
+			row, made = prepare(s, "INSERT OR IGNORE INTO rows(key,id,thread,snippet) VALUES(?1,?2,?3,?4)")
+			if !made {return false}
+		}
+		if !(bind_text(row, 1, key) && bind_text(row, 2, it.id) && bind_text(row, 3, it.thread) && bind_text(row, 4, it.snippet)) ||
+		   sqlite3_step(row.h) != SQLITE_DONE {
+			return false
+		}
+		// One change means this page added the row, so its attachments belong
+		// to the same transaction. An older row keeps its first projection.
+		inserted := sqlite3_changes(s.db) == 1
+		if sqlite3_reset(row.h) != SQLITE_OK {return false}
+		if !inserted {continue}
+		for next < len(by_message) && pg.attachments[by_message[next]].message < it.id {
+			when ODIN_TEST {attachments_visited += 1}
+			next += 1
+		}
+		for next < len(by_message) && pg.attachments[by_message[next]].message == it.id {
+			when ODIN_TEST {attachments_visited += 1}
+			if part.h == nil {
+				made: bool
+				part, made = prepare(s, "INSERT OR IGNORE INTO attachments(key,message,att,part,filename,mime,size,status,category,summary) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)")
+				if !made {return false}
+			}
+			if !insert_attachment(s, part, key, pg.attachments[by_message[next]]) {return false}
+			next += 1
+		}
 	}
 	return true
+}
+
+// Every field is bound again, so nothing of the row before remains.
+@(private = "file")
+insert_attachment :: proc(s: ^Store, r: Stmt, key: string, a: Attachment) -> bool {
+	bound :=
+		bind_text(r, 1, key) &&
+		bind_text(r, 2, a.message) &&
+		bind_text(r, 3, a.key) &&
+		bind_text(r, 4, a.part) &&
+		bind_text(r, 5, a.filename) &&
+		bind_text(r, 6, a.mime) &&
+		bind_int(r, 7, u64(a.size)) &&
+		bind_text(r, 8, part_status_name(a.status)) &&
+		bind_text(r, 9, a.category) &&
+		bind_text(r, 10, a.summary)
+	return bound && sqlite3_step(r.h) == SQLITE_DONE && sqlite3_reset(r.h) == SQLITE_OK
 }
 
 // store_commit_page publishes one page in one immediate transaction. before is
@@ -370,6 +416,10 @@ insert_attachments :: proc(s: ^Store, key: string, pg: Page, message: string) ->
 // monotonic, and no wait for a lock lasts past it. A late page is rolled back
 // as Timeout. A deadline of 0 is none.
 store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Collection, env: ^Env = nil, deadline: time.Duration = 0) -> (status: Status, uncertain: bool) {
+	// Ordered before the lock is taken. The page stays borrowed and unchanged.
+	by_id, ids_sorted := item_order(pg.items)
+	by_message, parts_sorted := attachment_order(pg.attachments)
+	if !ids_sorted || !parts_sorted {return .Storage, false}
 	// The handle serves the ledger again afterwards.
 	defer sqlite3_busy_timeout(s.db, i32(BUSY_WAIT / time.Millisecond))
 	if commit_wait(s, env, deadline) {return .Timeout, false}
@@ -388,19 +438,7 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 	}
 	sqlite3_finalize(h.h)
 	if sqlite3_changes(s.db) != 1 {return fail(s, .Stale)}
-	for it in pg.items {
-		r, rok := prepare(s, "INSERT OR IGNORE INTO rows(key,id,thread,snippet) VALUES(?1,?2,?3,?4)")
-		if !rok {return fail(s, .Storage)}
-		if !(bind_text(r, 1, key) && bind_text(r, 2, it.id) && bind_text(r, 3, it.thread) && bind_text(r, 4, it.snippet)) || sqlite3_step(r.h) != SQLITE_DONE {
-			sqlite3_finalize(r.h)
-			return fail(s, .Storage)
-		}
-		// One change means this page added the row, so its attachments belong to
-		// the same transaction. An older row keeps its first projection.
-		inserted := sqlite3_changes(s.db) == 1
-		sqlite3_finalize(r.h)
-		if inserted && !insert_attachments(s, key, pg, it.id) {return fail(s, .Storage)}
-	}
+	if !insert_page(s, key, pg, by_id, by_message) {return fail(s, .Storage)}
 	if len(pg.cursor) > 0 {
 		t, tok := prepare(s, "INSERT OR IGNORE INTO cursors(key,tok) VALUES(?1,?2)")
 		if !tok {return fail(s, .Storage)}

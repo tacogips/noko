@@ -10,9 +10,9 @@ import "core:encoding/json"
 import "core:fmt"
 import "core:os"
 import "core:strings"
-import "core:thread"
 import "core:time"
 import auth "../../../odin/connectors/auth"
+import canceller "../../connector_base/canceller"
 import gmail "../../../odin/connectors/gmail"
 import google "../../../odin/connectors/google"
 import registry "../../../odin/connectors/registry"
@@ -52,13 +52,17 @@ Secrets :: struct {
 config: Config
 secrets: Secrets
 cancel: transport.Cancel
+watcher: canceller.Watcher
 store: auth.Store
 client: transport.Client
 roots: cert_store.Store
 setup: transport.Test_Setup
 grants: [dynamic]transport.Test_Grant
 
+// A callback can end the driver with the watcher running; stop does nothing
+// when there is none.
 die :: proc(what: string) -> ! {
+	canceller.stop(&watcher)
 	fmt.eprintln("driver:", what)
 	os.exit(2)
 }
@@ -116,14 +120,11 @@ client_config :: proc(out: ^google.Client_Config) {
 	if err != nil || google.client_parse(data, out) != .None {die("client file")}
 }
 
+// The caller ends the watcher with canceller.stop once the command is over.
 start_cancel :: proc() {
 	if config.cancel_ms == 0 {return}
-	// Reads globals only and frees its own handle, so nobody joins it.
-	th := thread.create_and_start(proc() {
-		time.sleep(time.Duration(config.cancel_ms) * time.Millisecond)
-		transport.cancel(&cancel)
-	}, self_cleanup = true)
-	if th == nil {die("no thread for the cancellation")}
+	job := canceller.Job{delay = time.Duration(config.cancel_ms) * time.Millisecond, cancel = &cancel}
+	if !canceller.start(&watcher, job) {die("no thread for the cancellation")}
 }
 
 request_of :: proc() -> google.Request {
@@ -140,6 +141,7 @@ run_cli :: proc() -> int {
 	start_cancel()
 	out, err := strings.builder_make(), strings.builder_make()
 	code := google.cli_run(&env, &r, &client_data, &out, &err)
+	canceller.stop(&watcher)
 	os.write_string(os.stdout, strings.to_string(out))
 	os.write_string(os.stderr, strings.to_string(err))
 	return code

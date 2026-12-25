@@ -2165,6 +2165,11 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
 done
+# The cancellation watcher that the connector drivers share.
+fixture=$(mktemp -d "$d/canceller-fixture.XXXXXXXX")
+out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/tests/connector_base/canceller" -vet $check_plain -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/canceller-tests" 2>&1) || { echo "$out"; exit 1; }
+echo "$out"
+echo "$out" | grep -Eq "Finished 1 tests?"
 .raven/raven lean prove odin/connectors/transport/proofs/Hop.lean
 .raven/raven quint check odin/connectors/auth/refresh.qnt
 odin build tests/connector_base/vectors $check_plain -vet -out:"$d/vectors"

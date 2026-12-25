@@ -400,6 +400,19 @@ page_commit :: proc(c: ^Collection, pg: Page, auth: Authority, cancelled: bool) 
 	return .Ok
 }
 
+// The attachment indices of one page by message, key, then their place in the
+// page.
+@(private)
+attachment_order :: proc(attachments: []Attachment) -> (order: []int, ok: bool) {
+	source := attachments
+	less :: proc(data: rawptr, x, y: int) -> bool {
+		atts := (^[]Attachment)(data)^
+		if atts[x].message != atts[y].message {return atts[x].message < atts[y].message}
+		return atts[x].key < atts[y].key
+	}
+	return sorted_indices(len(source), &source, less)
+}
+
 // attachments_valid checks identities before any row changes. Every attachment
 // names a page item, carries a key, and no pair repeats. The first fault in the
 // order of the page decides. order, from context.temp_allocator, holds the
@@ -408,12 +421,7 @@ page_commit :: proc(c: ^Collection, pg: Page, auth: Authority, cancelled: bool) 
 attachments_valid :: proc(pg: Page, by_id: []int) -> (order: []int, st: Status) {
 	if len(pg.attachments) > MAX_PAGE_ATTACHMENTS {return nil, .Limit}
 	source := pg.attachments
-	less :: proc(data: rawptr, x, y: int) -> bool {
-		atts := (^[]Attachment)(data)^
-		if atts[x].message != atts[y].message {return atts[x].message < atts[y].message}
-		return atts[x].key < atts[y].key
-	}
-	by_pair, sorted := sorted_indices(len(source), &source, less)
+	by_pair, sorted := attachment_order(source)
 	repeated, err := make([]bool, len(source), context.temp_allocator)
 	if !sorted || err != nil {return nil, .Storage}
 	for k in 1 ..< len(by_pair) {

@@ -104,7 +104,18 @@ sweep :: proc(dir: i32, account: string) -> bool {
 	return true
 }
 
-// The names live in temporary memory.
+// The directory calls that a test can replace; nil calls the system.
+@(private)
+Dir_Calls :: struct {
+	read:  proc "c" (stream: posix.DIR) -> ^posix.dirent,
+	close: proc "c" (stream: posix.DIR) -> posix.result,
+}
+
+@(private, thread_local)
+dir_calls: Dir_Calls
+
+// The names live in temporary memory. A scan that did not reach its end, or
+// could not be closed, gives no names: nobody acts on a part of a directory.
 @(private)
 entries :: proc(dir: i32) -> ([]string, Status) {
 	again := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
@@ -114,11 +125,24 @@ entries :: proc(dir: i32) -> ([]string, Status) {
 		posix.close(again)
 		return nil, .IO
 	}
-	defer posix.closedir(stream)
+	names, st := read_names(stream)
+	closed := dir_calls.close != nil ? dir_calls.close(stream) : posix.closedir(stream)
+	if st == .Ok && closed != .OK {st = .IO}
+	if st != .Ok {return nil, st}
+	return names, .Ok
+}
+
+@(private = "file")
+read_names :: proc(stream: posix.DIR) -> ([]string, Status) {
 	out := make([dynamic]string, context.temp_allocator)
 	for {
-		entry := posix.readdir(stream)
-		if entry == nil {break}
+		// readdir answers nil both at the end and on an error: only errno tells.
+		posix.set_errno(.NONE)
+		entry := dir_calls.read != nil ? dir_calls.read(stream) : posix.readdir(stream)
+		if entry == nil {
+			if posix.errno() != .NONE {return nil, .IO}
+			break
+		}
 		text := string(cstring(&entry.d_name[0]))
 		if text == "." || text == ".." {continue}
 		copied, err := strings.clone(text, context.temp_allocator)

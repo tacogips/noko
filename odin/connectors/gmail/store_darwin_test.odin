@@ -6,6 +6,8 @@ import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
+import registry "../registry"
+import transport "../transport"
 
 // A private directory under the isolated TMPDIR of the test run. Callers join
 // paths onto it and remove them, so the test stops here unless it is confirmed.
@@ -357,8 +359,94 @@ check_uncertain_commit :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(durable.rows), 0)
 }
 
+// A page of count messages and ten attachments each, both in reverse order.
+@(private = "file")
+reversed_page :: proc(count: int) -> Page {
+	rows := make([]Item, count, context.temp_allocator)
+	atts := make([]Attachment, 10 * count, context.temp_allocator)
+	for i in 0 ..< count {rows[i] = item_of(fmt.tprintf("m%04d", count - 1 - i), "t1")}
+	for i in 0 ..< len(atts) {
+		n := len(atts) - 1 - i
+		atts[i] = att_of(fmt.tprintf("m%04d", n / 10), fmt.tprintf("k%d", n % 10), "1")
+	}
+	return Page{items = rows, next = "p2", attachments = atts}
+}
+
+// The commit prepares each statement once and reads each attachment once,
+// whatever the order and number of the page.
+@(private = "file")
+check_insert_work :: proc(t: ^testing.T) {
+	for count in ([]int{50, 100}) {
+		root := make_root(t)
+		defer drop_root(root)
+		path := fmt.tprintf("%s/gmail.db", root)
+		req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
+		key := collection_key("p1", req, context.temp_allocator)
+		s, st := store_open(path, true)
+		testing.expect_value(t, st, Status.Ok)
+		defer store_close(&s)
+		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		pg := reversed_page(count)
+		if !testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok) {return}
+
+		// The part of the last message fails after every other one was written.
+		testing.expect(t, exec(&s, "CREATE TRIGGER late BEFORE INSERT ON attachments WHEN NEW.message='m0049' AND NEW.att='k9' BEGIN SELECT RAISE(ABORT,'injected'); END"))
+		if count == 50 {
+			failed, unsure := store_commit_page(&s, key, 0, pg, &c)
+			testing.expect_value(t, failed, Status.Storage)
+			testing.expect(t, !unsure)
+			if !may_continue(failed, unsure, .Storage) {return}
+			none, found, lst := store_load(&s, key, context.allocator)
+			testing.expect(t, found && lst == .Ok && none.gen == 0 && len(none.rows) == 0 && len(none.attachments) == 0)
+			collection_destroy(&none)
+		}
+		testing.expect(t, exec(&s, "DROP TRIGGER late"))
+
+		statements_prepared, attachments_visited = 0, 0
+		wrote, uncertain := store_commit_page(&s, key, 0, pg, &c)
+		testing.expect_value(t, wrote, Status.Ok)
+		if !may_continue(wrote, uncertain, .Ok) {return}
+		// The head, the rows and the attachments; a first page has no cursor.
+		testing.expect_value(t, statements_prepared, 3)
+		testing.expect_value(t, attachments_visited, 10 * count)
+
+		// An old message keeps its first projection, and a repeated new one is
+		// written once.
+		second := Page {
+			gen = c.gen,
+			cursor = "p2",
+			items = {item_of("n1", "t1"), item_of("m0000", "t1"), item_of("n1", "t1")},
+			attachments = {att_of("n1", "k", "1"), att_of("m0000", "zz", "1")},
+		}
+		if !testing.expect_value(t, page_commit(&c, second, .Granted, false), Status.Ok) {return}
+		statements_prepared, attachments_visited = 0, 0
+		wrote, uncertain = store_commit_page(&s, key, 1, second, &c)
+		testing.expect_value(t, wrote, Status.Ok)
+		if !may_continue(wrote, uncertain, .Ok) {return}
+		testing.expect_value(t, statements_prepared, 4)
+		testing.expect_value(t, attachments_visited, 2)
+
+		// A writer behind the head prepares only the head.
+		statements_prepared = 0
+		late, unsure := store_commit_page(&s, key, 0, pg, &c)
+		testing.expect_value(t, late, Status.Stale)
+		testing.expect(t, !unsure)
+		testing.expect_value(t, statements_prepared, 1)
+
+		d, found, lst := store_load(&s, key, context.allocator)
+		testing.expect(t, found && lst == .Ok)
+		defer collection_destroy(&d)
+		testing.expect(t, same_collection(&c, &d))
+		testing.expect_value(t, len(d.rows), count + 1)
+		testing.expect_value(t, len(d.attachments), 10 * count + 1)
+	}
+}
+
 @(test)
 store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
+	check_insert_work(t)
 	check_uncertain_commit(t)
 	check_refused_copies(t)
 	check_digest_absence(t)
@@ -429,8 +517,60 @@ store_refuses_stale_generation_without_writing :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.gen, u64(1))
 }
 
+@(private = "file", thread_local)
+family_lookups: int
+
+@(private = "file")
+tokenless: registry.Family = {id = "gmail", hosts = {"gmail.googleapis.com"}}
+
+// A family is looked up once per command and side, however many requests follow.
+// A missing family, or one that names no host for the token, sends nothing and
+// is not remembered. The client was never opened, so nothing is dialed.
+@(private = "file")
+check_family_lookups :: proc(t: ^testing.T) {
+	counting :: proc(id: string) -> (^registry.Family, bool) {
+		family_lookups += 1
+		return registry.find(id)
+	}
+	client: transport.Client
+	env := Env{client = &client, find_family = counting}
+	family_lookups = 0
+	for _ in 0 ..< 5 {
+		_, st := fetch(&env, API_PREFIX + "profile", 64, context.temp_allocator)
+		testing.expect_value(t, st, Status.Transport)
+	}
+	testing.expect_value(t, env.requests, 5)
+	testing.expect_value(t, family_lookups, 1)
+	for _ in 0 ..< 3 {
+		write, found := endpoint(&env, .Write)
+		testing.expect(t, found && write.authority == "gmail.googleapis.com")
+	}
+	testing.expect_value(t, family_lookups, 2)
+
+	for find in ([]proc(id: string) -> (^registry.Family, bool) {
+		proc(id: string) -> (^registry.Family, bool) {
+			family_lookups += 1
+			return nil, false
+		},
+		proc(id: string) -> (^registry.Family, bool) {
+			family_lookups += 1
+			return &tokenless, true
+		},
+	}) {
+		refused := Env{client = &client, find_family = find}
+		family_lookups = 0
+		for _ in 0 ..< 2 {
+			_, st := fetch(&refused, API_PREFIX + "profile", 64, context.temp_allocator)
+			testing.expect_value(t, st, Status.Unimplemented)
+		}
+		testing.expect_value(t, refused.requests, 0)
+		testing.expect_value(t, family_lookups, 2)
+	}
+}
+
 @(test)
 store_rejects_a_foreign_or_corrupt_head :: proc(t: ^testing.T) {
+	check_family_lookups(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)
