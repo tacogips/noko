@@ -62,6 +62,7 @@ safe_field :: proc(key: string) -> string {
 		"fanoutDecl","items","concurrency","window","question","item","prompt","response","required",
 		"agentSandbox","command","argv","cwd","env","timeoutMs","output","accept","repeatable","secret",
 		"sleep","durationMs","data","op","config","inputAs",
+		"container","profile","runtime","image","workspace","mode","mountPath","resources","cpuMax","memoryMaxMb","pidsMax","networkPolicy",
 	}) {
 		if name == key {return name}
 	}

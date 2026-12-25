@@ -25,6 +25,7 @@ Session :: struct {
 	// The record generation of this run. The zero value runs locked.
 	rule:        Access_Rule,
 	command:     Command_Session,
+	container:   Container_Session,
 	steps:       Step_Hosts, // slots of the other recorded step kinds
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
@@ -134,6 +135,9 @@ validate_request :: proc(req: Request) -> bool {
 		return false
 	}
 	if req.verb != operation_name(req.op) {
+		return false
+	}
+	if req.containers && !container_request_ok(req) {
 		return false
 	}
 	if req.commands {
@@ -329,6 +333,7 @@ cleanup_session :: proc(s: ^Session) {
 	}
 	// The command and step slots are only borrowed by joined workers.
 	command_release(s)
+	container_release(s)
 	step_hosts_release(s)
 	// Release progress state only after the pool has joined every worker.
 	progress_release(s)
@@ -513,7 +518,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// Sleep, data and command steps need version 4 records, which the other run
 	// modes do not write. Refused before anything durable exists.
 	if fr.plan_versioned(plan) && !versioned_request_ok(req, s.typed != nil) {
-		report_error(out, "denied" if plan.commands > 0 else "unsupported")
+		report_error(out, "denied" if plan.commands > 0 || plan.containers > 0 else "unsupported")
 		return
 	}
 	if req.prompt != {} {
@@ -549,6 +554,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	// Commands need their own grant, and a grant needs commands.
 	if (plan.commands > 0) != req.commands || typed && req.commands {
+		report_error(out, "denied")
+		return
+	}
+	// Containers need their own flag, and the flag needs containers.
+	if (plan.containers > 0) != req.containers || typed && req.containers {
 		report_error(out, "denied")
 		return
 	}
@@ -634,6 +644,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.command.granted = req.commands
 	if req.commands && !command_secrets(s, out) {
 		return
+	}
+	// The engine, the image and the secrets of every container step are
+	// checked before anything durable exists.
+	if req.containers {
+		if !container_endpoint(s, out) || !container_preflight(s, out, true) {return}
+		s.container.granted = true
 	}
 	// Walk the root and arm signals before creating anything durable.
 	root_fd, device, inode, wreason := walk_root(req.root)
@@ -727,6 +743,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// zero stall input and the binding field commits grant, policy and bound.
 	if req.commands {
 		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
+	}
+	if req.containers {
+		fp = container_fingerprint(s.container.endpoint, req.command_dir, req.commands, req.has_grant, req.grant)
 	}
 	stall_ms: u64
 	progress_pol: rc.Policy
@@ -1403,11 +1422,16 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		supplied := req.has_grant || req.profile_mode
 		// --commands on a run without command steps is refused like any other
 		// foreign authority.
-		if req.commands && plan.commands == 0 {
+		if req.commands && plan.commands == 0 || req.containers && plan.containers == 0 {
 			report_error(out, "denied")
 			return
 		}
-		if plan.commands > 0 {
+		if req.containers && !container_endpoint(s, out) {
+			return
+		}
+		if plan.containers > 0 {
+			grant_matches = container_grant_matches(s, plan, fp)
+		} else if plan.commands > 0 {
 			// One fingerprint seals the directory and the agent grant together.
 			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
 				(!req.has_grant || fr.grant_valid(&req.grant)) &&
@@ -1448,7 +1472,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// A live pending wait with no winning stop is only redisplayed: no
 		// grant is needed and nothing is committed.
 		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
-			if (supplied || req.commands) && !grant_matches {
+			if (supplied || req.commands || req.containers) && !grant_matches {
 				report_error(out, "denied")
 				return
 			}
@@ -1459,12 +1483,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
-		launches := plan.agents > 0 || plan.commands > 0
+		launches := plan.agents > 0 || plan.commands > 0 || plan.containers > 0
 		if launches && !safety && !grant_matches {
 			report_error(out, "denied")
 			return
 		}
-		if launches && (supplied || req.commands) && !grant_matches {
+		if launches && (supplied || req.commands || req.containers) && !grant_matches {
 			// An explicitly supplied mismatched (or invalid) grant is
 			// denied even when safety-only recovery is available:
 			// grant-free safety-only recovery is the only exception,
@@ -1491,6 +1515,13 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			s.command.granted = plan.commands > 0 && !safety
 			if s.command.granted && !command_secrets(s, out) {
 				return
+			}
+			// Leftovers are removed before any recovery write, so a repeat
+			// follows a confirmed absence. A safety resume checks only what the
+			// removal needs.
+			if plan.containers > 0 {
+				if !container_preflight(s, out, !safety) || !container_sweep(s, out) {return}
+				s.container.granted = !safety
 			}
 		}
 	}

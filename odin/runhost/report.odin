@@ -429,6 +429,15 @@ write_error_line :: proc(out: ^Report, platform: Platform) -> bool {
 		bput(&b, " name=")
 		bput(&b, string(out.command.name[:out.command.name_len]))
 	}
+	if out.container.set {
+		// An engine endpoint is refused before any node is looked at.
+		if out.container.node_len > 0 {
+			bput(&b, " node=")
+			bput(&b, string(out.container.node[:out.container.node_len]))
+		}
+		bput(&b, " reason=")
+		bput(&b, out.container.reason)
+	}
 	if out.has_unknown {
 		bput(&b, " id=")
 		bput_u64(&b, out.unknown_id)

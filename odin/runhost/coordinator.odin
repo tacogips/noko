@@ -1147,6 +1147,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	if kind == .Command {
 		has_auth = s.command.granted
 	}
+	if kind == .Container {has_auth = s.container.granted}
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&

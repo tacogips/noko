@@ -17,6 +17,7 @@ write_step_kinds :: proc(out: ^strings.Builder, plan: ^fp.Plan, nodes: u32) -> b
 		kind, op := "", ""
 		#partial switch n.kind {
 		case .Sleep: kind = "sleep"
+		case .Container: kind = "container"
 		case .Data:
 			view, known := fp.data(plan, fp.Node_Index(i))
 			if !known {return false}
