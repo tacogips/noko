@@ -14,15 +14,14 @@ and existing help bytes, untouched. Compare the borrowed tail literally.
 `process_main` ignores `SIGPIPE` on macOS (matching `pdfcli` and `aicli`) so
 a closed stdout pipe produces a write error rather than signal termination.
 
-- `noko workflow --help` writes the help below to stdout, empty stderr, exit 0.
+- `noko workflow --help` and `noko workflow -h` write `HELP_TEXT` of `help.odin` to stdout,
+  empty stderr, exit 0. It names every action of the command with its syntax
+  (docs/migration/noko-help.md).
 - `noko workflow inspect FILE` takes one nonempty path without NUL or leading
   dash (use ./ for dash-prefixed names). No stdin, options or terminator.
 - Every other workflow tail fails with `usage`. Help and usage never open input.
 
-The exact help includes a final LF.
-
-    usage: noko workflow inspect FILE
-    Inspect local JSON topology only. Does not validate executability.
+The help includes a final LF.
 
 Success writes one compact JSON object plus LF to stdout, empty stderr,
 exit 0. Fixed key order below. Counts are materialized steps and authored

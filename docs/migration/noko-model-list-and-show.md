@@ -352,7 +352,9 @@ The inventory lists four options for `Cli.model.list`. `--provider` and
 fields and exit 2. No command count or discovery bound changes. Cross-host
 listing, manifest models, reported models, custom model labels and options, disable
 flags and expiry remain unsupported. Attached `--name=value` forms are
-accepted as in the pinned scanner. `noko model --help` is not implemented.
+accepted as in the pinned scanner. `noko model --help` and the help of each
+verb are described in [command help and agent guides](noko-help.md). That slice
+is written but not yet built or tested.
 
 The process tests trap PATH executables and proxy connections and check the
 synthetic HOME for writes. They do not trace file opens, environment reads or

@@ -513,14 +513,31 @@ run_fake :: proc(f: ^Fake, tail: []string) -> int {
 @(test)
 test_command_surface :: proc(t: ^testing.T) {
 	f: Fake
-	testing.expect_value(t, run_fake(&f, {"--help"}), 0)
-	testing.expect_value(t, strings.to_string(f.out), "usage: noko workflow inspect FILE\nInspect local JSON topology only. Does not validate executability.\n")
-	testing.expect_value(t, strings.to_string(f.err), "")
-	testing.expect_value(t, f.snapshots, 0)
+	for flag in ([]string{"--help", "-h"}) {
+		f = {}
+		testing.expect_value(t, run_fake(&f, {flag}), 0)
+		testing.expect_value(t, strings.to_string(f.out), HELP_TEXT)
+		testing.expect_value(t, strings.to_string(f.err), "")
+		testing.expect_value(t, f.snapshots, 0)
+	}
+	testing.expect(t, strings.has_prefix(HELP_TEXT, "usage: noko workflow ACTION"))
+	// Authored here, not derived from the text: every action of the command.
+	actions := [?]string {
+		"list", "show", "register", "import", "export", "update", "delete", "activate", "deactivate",
+		"checkout", "create", "consolidate", "self-improve", "catalog", "versions", "version", "restore",
+		"definition", "inspect", "usage", "validate", "manifest", "package", "run", "review-run",
+		"status", "cancel", "resume", "continue", "reconcile", "rerun", "run-child", "resume-child",
+		"cancel-child", "model", "manager", "git-finalize", "serve",
+	}
+	testing.expect_value(t, len(actions), 38)
+	for name in actions {
+		line := strings.concatenate({"\n  ", name, " "}, context.temp_allocator)
+		testing.expectf(t, strings.contains(HELP_TEXT, line), "help lacks %s", name)
+	}
 
 	// Every other tail is usage, exit 2, never opens input, never echoes argv.
 	bad := [][]string{
-		{}, {"-h"}, {"--help", "x"}, {"inspect"}, {"inspect", ""}, {"inspect", "-x"},
+		{}, {"-h", "x"}, {"--help", "x"}, {"inspect"}, {"inspect", ""}, {"inspect", "-x"},
 		{"inspect", "--", "x"}, {"inspect", "a", "b"}, {"inspect", "a\x00b"}, {"validate", "a"},
 		{"inspect", SECRET, "--bogus"}, {SECRET},
 	}

@@ -40,8 +40,13 @@ ENV = {
     "TMP": str(RUN_DIR),
     "TEMP": str(RUN_DIR),
 }
-HELP = ("usage: noko workflow inspect FILE\n"
-        "Inspect local JSON topology only. Does not validate executability.\n")
+HELP_HEAD = "usage: noko workflow ACTION [ARGUMENTS]\n"
+# Authored here: every action of the command.
+ACTIONS = ["list", "show", "register", "import", "export", "update", "delete", "activate", "deactivate",
+           "checkout", "create", "consolidate", "self-improve", "catalog", "versions", "version", "restore",
+           "definition", "inspect", "usage", "validate", "manifest", "package", "run", "review-run",
+           "status", "cancel", "resume", "continue", "reconcile", "rerun", "run-child", "resume-child",
+           "cancel-child", "model", "manager", "git-finalize", "serve"]
 failures = []
 checked = 0
 
@@ -95,8 +100,15 @@ def edge(a, b):
 
 try:
     # Help and usage.
-    expect("help", run(["workflow", "--help"]), 0, HELP, "")
-    for i, tail in enumerate([[], ["-h"], ["--help", "x"], ["inspect"], ["inspect", ""], ["inspect", "-x"],
+    result = run(["workflow", "--help"])
+    help_text = result.stdout.decode("latin-1")
+    expect("help", result, 0, help_text, "")
+    expect("help-short", run(["workflow", "-h"]), 0, help_text, "")
+    checked += 1
+    missing = [n for n in ACTIONS if f"\n  {n} " not in help_text]
+    if not help_text.startswith(HELP_HEAD) or missing:
+        failures.append(f"help text: missing {missing!r}")
+    for i, tail in enumerate([[], ["-h", "x"], ["--help", "x"], ["inspect"], ["inspect", ""], ["inspect", "-x"],
                               ["inspect", "--", "x"], ["inspect", "a", "b"], ["validate", "a"],
                               ["inspect", MARKER, "--bogus"], [MARKER]]):
         expect(f"usage{i}", run(["workflow", *tail]), 2, "", "noko: workflow: usage\n")

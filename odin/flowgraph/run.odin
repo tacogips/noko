@@ -53,7 +53,7 @@ Route :: enum u8 {
 route_ex :: proc(tail: []string) -> (r: Route, path: string, check_agent: bool) {
 	switch len(tail) {
 	case 1:
-		if tail[0] == "--help" { return .Help, "", false }
+		if tail[0] == "--help" || tail[0] == "-h" { return .Help, "", false }
 	case 2:
 		if tail[0] == "inspect" && valid_path_arg(tail[1]) { return .Inspect, tail[1], false }
 		if tail[0] == "validate" && tail[1] == "--help" { return .Validate_Help, "", false }
