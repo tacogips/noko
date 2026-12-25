@@ -69,65 +69,179 @@ Sent :: struct {
 	failure:  transport.Failure,
 }
 
-// input is the body of a POST; path selects a download into that file.
 @(private)
-send_once :: proc(s: ^Session, url: string, input: []u8, path: string) -> (sent: Sent) {
+Kind :: enum u8 {
+	Read,
+	Write, // a change in one request
+	Start, // opens an upload session; creates no file
+	Part, // a part of an upload that is not the last one
+	Last, // the part with the last byte
+}
+
+@(private)
+Call :: struct {
+	kind:        Kind,
+	url, host:   string, // lifetime: the caller of fetch
+	body:        []u8, // lifetime: the caller of fetch
+	path:        string, // download target of a Read
+	from, total: u64, // Start: total only. Part and Last: the position of body
+}
+
+@(private)
+send_once :: proc(s: ^Session, call: Call) -> (sent: Sent) {
 	c := &COMMANDS[s.r.op]
-	media := .Media in c.traits
+	media := call.kind == .Read && .Media in c.traits
 	limits := transport.default_limits()
 	limits.body = media ? s.r.max_bytes : JSON_LIMIT
-	limits.total = media ? 120 * time.Second : 30 * time.Second
+	switch call.kind {
+	case .Read:        limits.total = media ? 120 * time.Second : 30 * time.Second
+	case .Write:       limits.total, limits.head = 120 * time.Second, 120 * time.Second
+	case .Start:       limits.total, limits.head = 30 * time.Second, 30 * time.Second
+	case .Part, .Last: limits.total, limits.head = 300 * time.Second, 300 * time.Second
+	}
 	credential := transport.Credential {
-		host   = c.host,
+		host   = call.host,
 		header = "Authorization",
 		prefix = "Bearer ",
 		value  = s.lease.access, // lifetime: the session, which outlives the call
 	}
-	if .Post in c.traits {
+	switch call.kind {
+	case .Write:
+		request := transport.Request {
+			method     = .POST,
+			url        = call.url,
+			headers    = {{"Accept", "application/json"}, {"Content-Type", "application/json"}},
+			body       = call.body,
+			credential = credential,
+			limits     = limits,
+			cancel     = s.env.cancel,
+		}
+		#partial switch c.change {
+		case .Put:
+			request.method = .PUT
+		case .Patch:
+			request.method = .PATCH
+		case .Delete:
+			// Neither a body nor its type.
+			request.method, request.body, request.headers = .DELETE, nil, request.headers[:1]
+		}
+		sent.response, sent.failure = transport.perform(s.env.client, request)
+	case .Start:
+		number: [24]u8
+		length := strconv.write_uint(number[:], call.total, 10)
 		sent.response, sent.failure = transport.perform(
 			s.env.client,
 			{
 				method = .POST,
-				url = url,
-				headers = {{"Accept", "application/json"}, {"Content-Type", "application/json"}},
-				body = input,
+				url = call.url,
+				headers = {
+					{"Accept", "application/json"},
+					{"Content-Type", "application/json; charset=UTF-8"},
+					{"X-Upload-Content-Length", length},
+					{"X-Upload-Content-Type", "application/octet-stream"},
+				},
+				body = call.body,
 				credential = credential,
 				limits = limits,
 				cancel = s.env.cancel,
 			},
 		)
-	} else if path != "" {
-		replace := .Overwrite in s.r.seen
-		when MUTANT == "always_replace" {
-			replace = true
-		}
-		sent.bytes, sent.status, sent.failure = transport.download(
-			s.env.client,
-			{method = .GET, url = url, headers = {{"Accept", "*/*"}}, credential = credential, limits = limits, cancel = s.env.cancel},
-			path,
-			replace,
-		)
-	} else {
-		accept := media ? "*/*" : "application/json"
+	case .Part, .Last:
+		buffer: [80]u8
+		number: [24]u8
+		w := google.Writer{buffer = buffer[:]}
+		google.put(&w, "bytes ")
+		google.put(&w, strconv.write_uint(number[:], call.from, 10))
+		google.put(&w, "-")
+		google.put(&w, strconv.write_uint(number[:], call.from + u64(len(call.body)) - 1, 10))
+		google.put(&w, "/")
+		google.put(&w, strconv.write_uint(number[:], call.total, 10))
 		sent.response, sent.failure = transport.perform(
 			s.env.client,
-			{method = .GET, url = url, headers = {{"Accept", accept}}, credential = credential, limits = limits, cancel = s.env.cancel},
+			{
+				method = .PUT,
+				url = call.url,
+				headers = {{"Accept", "application/json"}, {"Content-Range", string(buffer[:w.n])}},
+				body = call.body,
+				credential = credential,
+				limits = limits,
+				cancel = s.env.cancel,
+			},
 		)
+	case .Read:
+		if .Post in c.traits {
+			sent.response, sent.failure = transport.perform(
+				s.env.client,
+				{
+					method = .POST,
+					url = call.url,
+					headers = {{"Accept", "application/json"}, {"Content-Type", "application/json"}},
+					body = call.body,
+					credential = credential,
+					limits = limits,
+					cancel = s.env.cancel,
+				},
+			)
+		} else if call.path != "" {
+			replace := .Overwrite in s.r.seen
+			when MUTANT == "always_replace" {
+				replace = true
+			}
+			sent.bytes, sent.status, sent.failure = transport.download(
+				s.env.client,
+				{method = .GET, url = call.url, headers = {{"Accept", "*/*"}}, credential = credential, limits = limits, cancel = s.env.cancel},
+				call.path,
+				replace,
+			)
+		} else {
+			accept := media ? "*/*" : "application/json"
+			sent.response, sent.failure = transport.perform(
+				s.env.client,
+				{method = .GET, url = call.url, headers = {{"Accept", accept}}, credential = credential, limits = limits, cancel = s.env.cancel},
+			)
+		}
 	}
 	if sent.failure.code != .None {
 		sent.status = sent.failure.status
-	} else if path == "" {
+	} else if call.path == "" {
 		sent.status = sent.response.status
 	}
 	return
 }
 
 @(private)
-outcome_of :: proc(sent: ^Sent) -> Outcome {
+accepts :: proc(kind: Kind, status: int) -> bool {
+	switch kind {
+	case .Read:          return status == 200
+	case .Write, .Start: return status >= 200 && status < 300
+	case .Part, .Last:   return (status >= 200 && status < 300) || status == 308
+	}
+	return false
+}
+
+// What one exchange means. For a request that may change something, only a
+// refusal or a request that never left rules out the change.
+@(private)
+outcome_of :: proc(kind: Kind, sent: ^Sent) -> Outcome {
 	f := sent.failure
+	changes := kind == .Write || kind == .Last
+	when MUTANT == "unknown_as_failed" {
+		if kind == .Write {changes = false}
+	}
+	when MUTANT == "last_as_part" {
+		if kind == .Last {changes = false}
+	}
+	if changes {
+		if f.code == .None && accepts(kind, sent.status) {return {status = .Ok}}
+		if sent.status >= 400 && sent.status < 500 {
+			body := f.code == .None ? sent.response.body : nil
+			return {status = status_of_http(sent.status, body), http = sent.status}
+		}
+		if f.code == .None || f.delivery != .Not_Sent {return {status = .Outcome_Unknown}}
+	}
 	#partial switch f.code {
 	case .None:
-		if sent.status == 200 {return {status = .Ok}}
+		if accepts(kind, sent.status) {return {status = .Ok}}
 		return {status = status_of_http(sent.status, sent.response.body), http = sent.status}
 	case .Cancelled, .Stopped:
 		return {status = .Cancelled}
@@ -156,17 +270,24 @@ outcome_of :: proc(sent: ^Sent) -> Outcome {
 // Sends, and once more with a renewed token after a 401. The caller destroys
 // the response of a successful result; a failure returns none.
 @(private)
-fetch :: proc(s: ^Session, url: string, input: []u8, path: string) -> (Sent, Outcome) {
+fetch :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
 	renewed := 0
 	for {
-		sent := send_once(s, url, input, path)
+		sent := send_once(s, call)
 		if sent.status == 401 && renewed < RENEWALS {
 			renewed += 1
 			transport.response_destroy(&sent.response)
 			if o := session_lease(s, s.lease.generation); o.status != .Ok {return {}, o}
 			continue
 		}
-		o := outcome_of(&sent)
+		when MUTANT == "retry_write" {
+			if call.kind == .Write && sent.status == 503 && renewed < RENEWALS {
+				renewed += 1
+				transport.response_destroy(&sent.response)
+				continue
+			}
+		}
+		o := outcome_of(call.kind, &sent)
 		if o.status != .Ok {
 			transport.response_destroy(&sent.response)
 			return {}, o
@@ -196,7 +317,7 @@ check_reply :: proc(page: Reply) -> Status {
 
 @(private)
 read_one :: proc(s: ^Session, url: string, input: []u8, out: ^strings.Builder) -> Outcome {
-	sent, o := fetch(s, url, input, "")
+	sent, o := fetch(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, body = input})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
 	body := sent.response.body
@@ -223,7 +344,7 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 	loop: for {
 		url, fits := build_url(s.r, cursor, buffer)
 		if !fits {return {status = .Input_Too_Large}}
-		sent, o := fetch(s, url, nil, "")
+		sent, o := fetch(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host})
 		if o.status != .Ok {return o}
 		defer transport.response_destroy(&sent.response)
 		body := sent.response.body
@@ -276,7 +397,7 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 @(private)
 read_media :: proc(s: ^Session, url: string, out: ^strings.Builder) -> Outcome {
 	path := s.r.values[.Output]
-	sent, o := fetch(s, url, nil, path)
+	sent, o := fetch(s, {kind = .Read, url = url, host = COMMANDS[s.r.op].host, path = path})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
 	if path != "" {
@@ -307,7 +428,7 @@ read_media :: proc(s: ^Session, url: string, out: ^strings.Builder) -> Outcome {
 @(private)
 load_input :: proc(path: string) -> ([]u8, Outcome) {
 	bad := Outcome{status = .Invalid_Argument, detail = "The --input-file must be a regular file of at most 8 MiB that holds a JSON object."}
-	data, st := read_input(path)
+	data, st := read_input(path, INPUT_LIMIT)
 	if st != .Ok {return nil, st == .Invalid_Argument ? bad : Outcome{status = st}}
 	found, err := scan(data, "")
 	delete(found.next)
@@ -322,9 +443,69 @@ load_input :: proc(path: string) -> ([]u8, Outcome) {
 	return data, {status = .Ok}
 }
 
+// The answer to an accepted change. Once here the change happened, so no
+// failure says that nothing did.
+@(private)
+finish_change :: proc(s: ^Session, sent: ^Sent, out: ^strings.Builder) -> Outcome {
+	body := sent.response.body
+	unusable := Outcome{status = .Outcome_Unknown, detail = UNUSABLE_TEXT}
+	if len(trimmed(body)) == 0 {
+		return emit(out, "{}\n") ? Outcome{status = .Ok} : unusable
+	}
+	reply, err := scan(body, secret.expose(s.lease.access))
+	defer delete(reply.next)
+	if err != nil {return unusable}
+	#partial switch check_reply(reply) {
+	case .Ok:
+	case .Redaction_Failure:
+		return {status = .Redaction_Failure, detail = LEAKED_TEXT}
+	case:
+		return unusable
+	}
+	if !emit(out, trimmed(body)) || !emit(out, "\n") {return unusable}
+	return {status = .Ok}
+}
+
+@(private)
+run_change :: proc(s: ^Session, url: string, body: []u8, out: ^strings.Builder) -> Outcome {
+	sent, o := fetch(s, {kind = .Write, url = url, host = COMMANDS[s.r.op].host, body = body})
+	if o.status != .Ok {return o}
+	defer transport.response_destroy(&sent.response)
+	return finish_change(s, &sent, out)
+}
+
+// The file of an upload, owned by the caller.
+@(private)
+load_upload :: proc(r: ^Request) -> ([]u8, Outcome) {
+	bad := Outcome{status = .Invalid_Argument, detail = "The --input must be a regular file of at least one byte."}
+	data, st := read_input(r.values[.Input], r.max_bytes)
+	if st != .Ok {return nil, st == .Invalid_Argument ? bad : Outcome{status = st}}
+	if len(data) == 0 {
+		delete(data)
+		return nil, bad
+	}
+	return data, {status = .Ok}
+}
+
 @(private)
 execute :: proc(env: ^Env, r: ^Request, out: ^strings.Builder) -> Outcome {
 	c := &COMMANDS[r.op]
+	body: strings.Builder
+	defer strings.builder_destroy(&body)
+	file: []u8
+	defer delete(file)
+	if c.change != .None {
+		if problem := write_problem(r); problem != "" {return {status = .Invalid_Argument, detail = problem}}
+		if r.seen & {.Expected_Modified, .Expected_Role} != {} {
+			return {status = .Command_Unavailable, detail = EXPECTED_TEXT}
+		}
+		if o := build_body(r, &body); o.status != .Ok {return o}
+	}
+	if .Upload in c.traits {
+		data, o := load_upload(r)
+		if o.status != .Ok {return o}
+		file = data
+	}
 	input: []u8
 	defer delete(input)
 	if .Post in c.traits {
@@ -364,6 +545,8 @@ execute :: proc(env: ^Env, r: ^Request, out: ^strings.Builder) -> Outcome {
 	s := Session{env = env, r = r} // lifetime: env and r belong to the caller of run
 	defer session_destroy(&s)
 	if o := session_lease(&s, 0); o.status != .Ok {return o}
+	if .Upload in c.traits {return run_upload(&s, url, body.buf[:], file, out)}
+	if c.change != .None {return run_change(&s, url, body.buf[:], out)}
 	if .Media in c.traits {return read_media(&s, url, out)}
 	if .Page_All in r.seen {return read_pages(&s, buffer, out)}
 	return read_one(&s, url, input, out)

@@ -117,8 +117,8 @@ class Server:
         status, body = action["status"], action["body"]
         lines = [f"HTTP/1.1 {status} Reply"] + [f"{k}: {v}" for k, v in action["headers"]]
         chunked = action.get("chunked", False)
-        # A 204 carries no framing header, and the client refuses one that does.
-        if not action.get("unframed"):
+        # RFC 9110, 8.6: 1xx and 204 have neither framing field, and the client refuses one that does.
+        if status >= 200 and status != 204 and not action.get("unframed"):
             lines.append("Transfer-Encoding: chunked" if chunked else f"Content-Length: {len(body)}")
         lines.append("Connection: close")
         conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))

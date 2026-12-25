@@ -12,7 +12,7 @@ Found while implementing, and now part of the text below:
 
 ## 1. Outcome
 
-`noko gdocs` reads Google Docs, Sheets and Drive with the account of `noko google auth`. It has the 26 read commands of the three Rust readers. It never writes to Google; N37 adds that.
+`noko gdocs` reads Google Docs, Sheets and Drive with the account of `noko google auth`. It has the 26 read commands of the three Rust readers. The write commands are the next slice, [noko-gdocs-write.md](noko-gdocs-write.md) (N37).
 
 ### User journeys
 
@@ -166,7 +166,7 @@ Id `googledocs`, title `Google Docs, Sheets and Drive`, `hosts` and `credential_
 - Each value is valid UTF-8 without NUL and at most 8 KiB.
 - `--include-tabs-content` is `true` or `false`. `--suggestions-view-mode` is `DEFAULT_FOR_CURRENT_ACCESS`, `SUGGESTIONS_INLINE`, `PREVIEW_SUGGESTIONS_ACCEPTED` or `PREVIEW_WITHOUT_SUGGESTIONS`.
 - Numbers are ASCII digits only and are checked for overflow before each step. `--page-size` 1 to 1000, `--max-pages` 1 to 100, `--max-bytes` 1 up to the largest `u64`, then capped at 64 MiB.
-- An unknown pair of words, including every write command such as `files delete`, is `Unknown_Command`.
+- An unknown pair of words is `Unknown_Command`. The write commands were unknown here until [noko-gdocs-write.md](noko-gdocs-write.md) added them.
 
 ### Routes
 
@@ -312,7 +312,7 @@ repeat: build the URL with the cursor, fetch, scan, append the page
 | Cause | Code | Exit | Message |
 | --- | --- | --- | --- |
 | Bad argument, input file or target | `INVALID_ARGUMENT` | 2 | what is wrong, without the value |
-| Unknown command | `FORBIDDEN_COMMAND` | 2 | `noko gdocs has no such read command. Run: noko gdocs --help` |
+| Unknown command | `FORBIDDEN_COMMAND` | 2 | `noko gdocs has no such command. Run: noko gdocs --help` |
 | Input or URL too long | `INPUT_TOO_LARGE` | 2 | |
 | Target exists | `OUTPUT_EXISTS` | 2 | `The output file exists. Add --overwrite to replace it.` |
 | Binary data without `--output` | `OUTPUT_REQUIRED` | 2 | `This file is not text. Add --output PATH.` |
@@ -389,7 +389,7 @@ Expected values are written by hand from section 5 and the Rust sources. The Pyt
 1. `routes`: for each of the 26 commands the full URL as a literal, with every option set. Range `A 1!B2:C/3?x=1&y` gives `A%201%21B2%3AC%2F3%3Fx%3D1%26y`. The same commands without optional options.
 2. `arguments`: both option forms, repeats, foreign options, missing and empty values, `--base-url`, a positional word, ids with `/`, `.`, `%`, a space and 1,025 bytes, range `.` and `..`, invalid UTF-8.
 3. `numbers`: page size 0, 1, 1000, 1001, `+5`; pages 0, 1, 100, 101; bytes 0, 1, 67108864, 67108865 (capped), 18446744073709551615 (capped), 18446744073709551616 (refused).
-4. `write_commands_are_unknown`: all 31 write commands of `catalog.rs`, written out.
+4. `unknown_commands`: words that neither version has, and the refused `files replace-content` (until N37 it checked that all 31 write commands were unknown).
 5. `family_matches_the_commands`: 26 ids equal `operation_id`, all `.Read`, hosts equal `HOSTS`, and the scope per product.
 6. `scan_values`: an object that holds 127 nested arrays passes, 128 are refused; a top-level array; empty data; a NUL at the end; the node count of `{"a":[1,{"b":null}]}` is 5; a cursor that is absent, null, empty, a number, escaped, repeated, or only nested.
 7. `scan_finds_the_token`: raw, with `\u002d`, with `\/`, as a key; one byte different is not found.

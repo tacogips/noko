@@ -143,6 +143,6 @@ There is no Docs or Calendar connector (N36, N38). Linux and Windows report
 Only Google has a sign-in and commands to list and revoke accounts. The shipped
 `noko gmail` still refuses every read because it does not call `google.lease`
 yet (N34). `noko gdocs` reads Docs, Sheets and Drive (N36,
-`noko-gdocs-read.md`), but is not yet built or tried with a real account, and
-it cannot write them (N37). There is no Calendar connector (N38). Linux and
-Windows report `Unsupported`.
+`noko-gdocs-read.md`) and changes them (N37, `noko-gdocs-write.md`), but is not
+yet built or tried with a real account. There is no Calendar connector (N38).
+Linux and Windows report `Unsupported`.

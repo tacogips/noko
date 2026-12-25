@@ -1,0 +1,522 @@
+"""Gate for the changes of `noko gdocs` (docs/migration/noko-gdocs-write.md,
+section 9).
+
+usage: write_check.py run <driver> <noko> <dir>
+       write_check.py case <driver> <noko> <dir> <name>...
+       write_check.py proofs <vectors> <dir>
+
+Python plays Google and is the authority for what was sent. Expected values are
+written by hand from section 5 of the design and the Rust reference at 3c7ee38.
+`proofs` compares the table of upload_next with the one of the Lean model.
+The harness is the one of the read slice (check.py).
+"""
+import hashlib
+import os
+from pathlib import Path
+import socket
+import subprocess
+import sys
+
+import check
+from check import APIS, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, equal, error_of, reply, require
+
+P = "https://www.googleapis.com/auth/"
+WRITER_SCOPES = [P + "documents", P + "spreadsheets", P + "drive.file"]
+SAD = "?supportsAllDrives=true"
+V = "/drive/v3"
+S1 = "/v4/spreadsheets/s1"
+RANGE, RANGE_ENCODED = "A 1!B2:C/3?x=1&y", "A%201%21B2%3AC%2F3%3Fx%3D1%26y"
+FOLDER = b'{"name":"Box","parents":["root"],"mimeType":"application/vnd.google-apps.folder"}'
+OK = b'{"ok":1}'
+UNKNOWN = "Google may have made the change."
+NOT_CREATED = "The file was not created."
+UPLOAD_TARGET = "/upload/drive/v3/files?supportsAllDrives=true&uploadType=resumable"
+CHUNK = 4 * 1024 * 1024
+
+# The files that the routes name, by their placeholder.
+FILES = {
+    "F_DOC": b'{"title":"x"}',
+    "F_SHEETS": b'{\n  "requests" : [ { "addSheet" : {} } ]\n}',
+    "F_VALUES": b'{"values":[[2]]}',
+    "F_DATA": b'{"data":[]}',
+    "F_RANGES": b'{"ranges":["A1"]}',
+    "F_FILTERS": b'{"dataFilters":[]}',
+}
+
+SHEETS_REQUESTS = FILES["F_SHEETS"]  # sent with its white space inside, trimmed outside
+
+
+F1 = ["--file-id", "f1"]
+CF1 = ["--confirm-file-id", "f1"]
+P1 = ["--permission-id", "p1", "--confirm-permission-id", "p1"]
+C1 = ["--comment-id", "c1"]
+R1 = ["--reply-id", "r1", "--confirm-reply-id", "r1"]
+SS = ["--spreadsheet-id", "s1"]
+RAW = ["--value-input-option", "RAW"]
+
+# (words, options, host, method, target, body): all commands but the upload.
+ROUTES = [
+    ("document create", ["--title", "My"], DOCS, "POST", "/v1/documents", b'{"title":"My"}'),
+    ("document batch-update", ["--document-id", "d1", "--text", "Hi"], DOCS, "POST", "/v1/documents/d1:batchUpdate",
+     b'{"requests":[{"insertText":{"text":"Hi","endOfSegmentLocation":{}}}]}'),
+    ("spreadsheet create", ["--title", "Q"], SHEETS, "POST", "/v4/spreadsheets", b'{"properties":{"title":"Q"}}'),
+    ("spreadsheet batch-update", [*SS, "--confirm-spreadsheet-id", "s1", "--input-file", "F_SHEETS"], SHEETS, "POST",
+     S1 + ":batchUpdate", SHEETS_REQUESTS),
+    ("sheet copy-to", [*SS, "--sheet-id", "7", "--destination-spreadsheet-id", "s2"], SHEETS, "POST",
+     S1 + "/sheets/7:copyTo", b'{"destinationSpreadsheetId":"s2"}'),
+    ("values append", [*SS, "--range", RANGE, "--value-input-option", "USER_ENTERED", "--values", '[["a",1]]'], SHEETS,
+     "POST", f"{S1}/values/{RANGE_ENCODED}:append?valueInputOption=USER_ENTERED",
+     b'{"majorDimension":"ROWS","values":[["a",1]]}'),
+    ("values update", [*SS, "--range", "A1", *RAW, "--input-file", "F_VALUES"], SHEETS, "PUT",
+     S1 + "/values/A1?valueInputOption=RAW", b'{"values":[[2]]}'),
+    ("values clear", [*SS, "--range", "A1", "--confirm-range", "A1"], SHEETS, "POST", S1 + "/values/A1:clear", b"{}"),
+    ("values batch-update", [*SS, "--input-file", "F_DATA", *RAW], SHEETS, "POST", S1 + "/values:batchUpdate",
+     b'{"valueInputOption":"RAW","data":[]}'),
+    ("values batch-clear", [*SS, "--input-file", "F_RANGES", "--confirm-clear"], SHEETS, "POST",
+     S1 + "/values:batchClear", b'{"ranges":["A1"]}'),
+    ("values batch-clear-by-data-filter", [*SS, "--input-file", "F_FILTERS", "--confirm-clear"], SHEETS, "POST",
+     S1 + "/values:batchClearByDataFilter", b'{"dataFilters":[]}'),
+    ("values batch-update-by-data-filter", [*SS, "--input-file", "F_DATA", *RAW], SHEETS, "POST",
+     S1 + "/values:batchUpdateByDataFilter", b'{"valueInputOption":"RAW","data":[]}'),
+    ("folders create", ["--name", "Box", "--parent-id", "root"], DRIVE, "POST", V + "/files" + SAD, FOLDER),
+    ("files copy", [*F1, *CF1, "--name", "n", "--parent-id", "p"], DRIVE, "POST", V + "/files/f1/copy" + SAD,
+     b'{"name":"n","parents":["p"]}'),
+    ("files rename", [*F1, *CF1, "--name", "n"], DRIVE, "PATCH", V + "/files/f1" + SAD, b'{"name":"n"}'),
+    ("files move", [*F1, *CF1, "--add-parents", "a,b", "--remove-parents", "c"], DRIVE, "PATCH",
+     V + "/files/f1?addParents=a%2Cb&removeParents=c&supportsAllDrives=true", b"{}"),
+    ("files trash", [*F1, *CF1], DRIVE, "PATCH", V + "/files/f1" + SAD, b'{"trashed":true}'),
+    ("files untrash", [*F1, *CF1], DRIVE, "PATCH", V + "/files/f1" + SAD, b'{"trashed":false}'),
+    ("files delete", [*F1, *CF1, "--acknowledge-permanent-delete"], DRIVE, "DELETE", V + "/files/f1" + SAD, b""),
+    ("permissions create", [*F1, "--type", "user", "--role", "writer", "--email", "a@b.test"], DRIVE, "POST",
+     V + "/files/f1/permissions" + SAD, b'{"type":"user","role":"writer","emailAddress":"a@b.test"}'),
+    ("permissions update", [*F1, *P1, "--role", "reader"], DRIVE, "PATCH", V + "/files/f1/permissions/p1" + SAD,
+     b'{"role":"reader"}'),
+    ("permissions delete", [*F1, *P1], DRIVE, "DELETE", V + "/files/f1/permissions/p1" + SAD, b""),
+    ("comments create", [*F1, "--content", "C"], DRIVE, "POST", V + "/files/f1/comments?fields=%2A",
+     b'{"content":"C"}'),
+    ("comments update", [*F1, *C1, "--confirm-comment-id", "c1", "--content", "C"], DRIVE, "PATCH",
+     V + "/files/f1/comments/c1?fields=%2A", b'{"content":"C"}'),
+    ("comments delete", [*F1, *C1, "--confirm-comment-id", "c1"], DRIVE, "DELETE", V + "/files/f1/comments/c1", b""),
+    ("replies create", [*F1, *C1, "--content", "ok", "--action", "resolve"], DRIVE, "POST",
+     V + "/files/f1/comments/c1/replies?fields=%2A", b'{"content":"ok","action":"resolve"}'),
+    ("replies update", [*F1, *C1, *R1, "--content", "C"], DRIVE, "PATCH",
+     V + "/files/f1/comments/c1/replies/r1?fields=%2A", b'{"content":"C"}'),
+    ("replies delete", [*F1, *C1, *R1], DRIVE, "DELETE", V + "/files/f1/comments/c1/replies/r1", b""),
+    ("revisions update", [*F1, "--revision-id", "n1", "--confirm-revision-id", "n1", "--keep-forever", "--publish"],
+     DRIVE, "PATCH", V + "/files/f1/revisions/n1", b'{"keepForever":true,"published":true}'),
+]
+
+
+def file_args(c, args):
+    """args with each placeholder of FILES replaced by the path of its file."""
+    out = []
+    for word in args:
+        if word in FILES:
+            (c.dir / word).write_bytes(FILES[word])
+            word = str(c.dir / word)
+        out.append(word)
+    return out
+
+
+def command(c, words, options):
+    return file_args(c, words.split() + options)
+
+
+def header(request, name):
+    return [v for k, v in request["headers"] if k.lower() == name]
+
+
+def changes(c):
+    c.put(WRITER_SCOPES)
+    equal(len(ROUTES), 29, "routes")
+    for words, options, host, method, target, body in ROUTES:
+        before = {h: len(c.servers[h].requests) for h in APIS}
+        out, err = c.gdocs(*command(c, words, options))
+        equal((out, err), (OK + b"\n", b""), words)
+        equal({h: len(c.servers[h].requests) - before[h] for h in APIS}, {h: int(h == host) for h in APIS},
+              words + ": the one host")
+        request = c.servers[host].requests[-1]
+        equal((request["method"], request["path"]), (method, target), words)
+        equal(request["body"], body.strip(), words + ": body")
+        equal(header(request, "authorization"), ["Bearer canary-access-0"], words + ": bearer")
+        equal(header(request, "content-type"), [] if method == "DELETE" else ["application/json"], words + ": type")
+        equal(header(request, "accept"), ["application/json"], words + ": accept")
+    c.answer(reply(204))
+    out, _ = c.gdocs(*command(c, "files delete", [*F1, *CF1, "--acknowledge-permanent-delete"]))
+    equal(out, b"{}\n", "an empty answer")
+
+
+def guards(c):
+    c.put(WRITER_SCOPES)
+    confirm = "A --confirm option must repeat the value that it confirms."
+    rows = [
+        (["spreadsheet", "batch-update", *SS, "--confirm-spreadsheet-id", "s2", "--input-file", "F_SHEETS"], 2,
+         "INVALID_ARGUMENT", confirm),
+        (["values", "clear", *SS, "--range", "A1", "--confirm-range", "A2"], 2, "INVALID_ARGUMENT", confirm),
+        (["files", "trash", *F1, "--confirm-file-id", "f2"], 2, "INVALID_ARGUMENT", confirm),
+        (["permissions", "delete", *F1, "--permission-id", "p1", "--confirm-permission-id", "p2"], 2,
+         "INVALID_ARGUMENT", confirm),
+        (["comments", "delete", *F1, *C1, "--confirm-comment-id", "c2"], 2, "INVALID_ARGUMENT", confirm),
+        (["replies", "delete", *F1, *C1, "--reply-id", "r1", "--confirm-reply-id", "r2"], 2, "INVALID_ARGUMENT",
+         confirm),
+        (["revisions", "update", *F1, "--revision-id", "n1", "--confirm-revision-id", "n2", "--publish"], 2,
+         "INVALID_ARGUMENT", confirm),
+        (["files", "delete", *F1, *CF1], 2, "INVALID_ARGUMENT", "Bad arguments."),
+        (["values", "batch-clear", *SS, "--input-file", "F_RANGES"], 2, "INVALID_ARGUMENT", "Bad arguments."),
+        (["permissions", "create", *F1, "--type", "anyone", "--role", "reader"], 2, "INVALID_ARGUMENT",
+         "needs --acknowledge-broad-access"),
+        (["permissions", "create", *F1, "--type", "user", "--role", "owner", "--email", "a@b.test"], 2,
+         "INVALID_ARGUMENT", "Bad arguments."),
+        (["files", "replace-content", *F1], 5, "COMMAND_UNAVAILABLE", "replaces the content"),
+        (["files", "rename", *F1, *CF1, "--name", "n", "--expected-modified-time", "t"], 5, "COMMAND_UNAVAILABLE",
+         "Nothing was changed."),
+        (["permissions", "update", *F1, *P1, "--role", "reader", "--expected-role", "writer"], 5,
+         "COMMAND_UNAVAILABLE", "Nothing was changed."),
+    ]
+    for args, code, name, text in rows:
+        c.fails(file_args(c, args), code, name, text)
+    equal(c.connections(), 0, "nothing was sent")
+
+
+def bodies(c):
+    c.put(WRITER_SCOPES)
+    source = c.dir / "input.json"
+    sheets = ["spreadsheet", "batch-update", *SS, "--confirm-spreadsheet-id", "s1", "--input-file", str(source)]
+    update = ["values", "update", *SS, "--range", "A1", *RAW, "--input-file", str(source)]
+    text = b'{ "requests" : [ { "addSheet" : { "properties" : { "title" : "\\u00e9" } } } ] }'
+    source.write_bytes(b"\n" + text + b"\n")
+    c.gdocs(*sheets)
+    equal(c.servers[SHEETS].requests[-1]["body"], text, "the bytes of the file")
+
+    def counted(items):
+        # The object, the list and each item are values; the key is not.
+        return b'{"a":[' + b",".join([b"0"] * items) + b"]}"
+
+    source.write_bytes(counted(16_382))
+    c.gdocs(*update)
+    equal(c.servers[SHEETS].requests[-1]["body"], counted(16_382), "at the limit")
+
+    connections = c.connections()
+    for label, args, data, name in (
+            ("unknown name", sheets, b'{"requests":[{"insertText":{}}]}', "INVALID_ARGUMENT"),
+            ("two names", sheets, b'{"requests":[{"addSheet":{},"addChart":{}}]}', "INVALID_ARGUMENT"),
+            ("values", update, counted(16_383), "INVALID_ARGUMENT"),
+            ("size", update, b'{"a":"' + b"x" * (8 * 1024 * 1024 - 7) + b'"}', "INPUT_TOO_LARGE")):
+        source.write_bytes(data)
+        c.fails(args, 2, name)
+    link = c.dir / "link.json"
+    link.symlink_to(source)
+    pipe = c.dir / "pipe.json"
+    os.mkfifo(pipe, 0o600)
+    for path in (link, c.dir / "absent.json", c.dir, pipe):
+        c.fails([*update[:-1], str(path)], 2, "INVALID_ARGUMENT")
+    pipe.unlink()
+    equal(c.connections(), connections, "nothing was sent for a refused file")
+
+
+# One command of each method.
+METHODS = {
+    "POST": ("folders create", ["--name", "Box", "--parent-id", "root"]),
+    "PUT": ("values update", ["--spreadsheet-id", "s1", "--range", "A1", "--value-input-option", "RAW", "--json-values",
+                              "[[1]]"]),
+    "PATCH": ("files trash", ["--file-id", "f1", "--confirm-file-id", "f1"]),
+    "DELETE": ("files delete", ["--file-id", "f1", "--confirm-file-id", "f1", "--acknowledge-permanent-delete"]),
+}
+
+
+def outcomes(c):
+    c.put(WRITER_SCOPES)
+    for method, (words, options) in METHODS.items():
+        args = command(c, words, options)
+        unclear = [
+            ("302", reply(302, headers=[("Location", f"https://{DRIVE}/drive/v3/other")])),
+            ("500", reply(500, b'{"error":{}}')),
+            ("503", reply(503)),
+            ("cut", reply(body=OK, cut_after=3)),
+            ("closed", reply(close=True)),
+            ("html", reply(body=b"<!doctype html>")),
+        ]
+        for label, answer in unclear:
+            c.answer(answer)
+            sent = len(c.requests())
+            c.fails(args, 5, "OUTCOME_UNKNOWN")
+            equal(len(c.requests()) - sent, 1, f"{method} {label}: one request")
+        arrived = c.dir / f"arrived-{method}"
+
+        def script(request, arrived=arrived):
+            arrived.touch()
+            return reply(silent=True)
+        c.api = script
+        sent = len(c.requests())
+        out, err = c.gdocs(*args, code=5, cancel_file=str(arrived))
+        error = error_of(err)
+        equal((out, error["code"]), (b"", "OUTCOME_UNKNOWN"), method + ": cancelled")
+        equal(len(c.requests()) - sent, 1, method + ": one request after a cancel")
+
+    args = command(c, *METHODS["PATCH"])
+    for status, code, name in ((400, 5, "PROVIDER_ERROR"), (403, 4, "ACCESS_DENIED"), (404, 5, "NOT_FOUND"),
+                               (409, 3, "STALE_REMOTE_STATE"), (412, 3, "STALE_REMOTE_STATE"),
+                               (429, 5, "RATE_LIMITED")):
+        c.answer(reply(status, b'{"error":{"message":"canary-detail"}}'))
+        sent = len(c.requests())
+        c.fails(args, code, name)
+        equal(len(c.requests()) - sent, 1, f"{status}: one request")
+
+    closed = socket.socket()
+    closed.bind(("127.0.0.1", 0))
+    port = closed.getsockname()[1]
+    closed.close()
+    grants = [{"host": DRIVE, "port": port}]
+    out, err = c.gdocs(*args, code=5, grants=grants)
+    equal((out, error_of(err)["code"]), (b"", "TRANSPORT_FAILURE"), "a closed port")
+
+    for body in (b'{"a":"canary-access-0"}', b'{"a":"canary\\u002daccess\\u002d0"}'):
+        c.answer(reply(body=body))
+        c.fails(args, 2, "REDACTION_FAILURE", "Google made the change.")
+
+
+def renewed(c):
+    c.put(WRITER_SCOPES)
+    args = command(c, *METHODS["POST"])
+    drive = c.servers[DRIVE]
+    c.answer(reply(401), reply(body=OK))
+    equal(c.gdocs(*args)[0], OK + b"\n", "after one 401")
+    equal([r["body"] for r in drive.requests], [FOLDER, FOLDER], "the same bytes again")
+    equal(bearers(drive), [["Bearer canary-access-0"], ["Bearer canary-access-1"]], "the renewed token")
+    equal(len(c.servers[check.OAUTH].requests), 1, "one refresh")
+
+    c.answer(reply(401))
+    sent, refreshed = len(drive.requests), len(c.servers[check.OAUTH].requests)
+    c.fails(args, 4, "AUTH_REQUIRED", LOGIN)
+    equal((len(drive.requests) - sent, len(c.servers[check.OAUTH].requests) - refreshed), (2, 1),
+          "two requests and one refresh")
+
+
+def session(host, number=1):
+    return f"https://{host}/upload/session?id=canary-session-{number}"
+
+
+def opened(host=DRIVE, number=1):
+    return reply(200, headers=[("Location", session(host, number))])
+
+
+def resume(last=None, headers=()):
+    given = [] if last is None else [("Range", f"bytes=0-{last}")]
+    return reply(308, headers=[*given, *headers])
+
+
+def upload_args(c, data, extra=()):
+    path = c.dir / "up.bin"
+    path.write_bytes(data)
+    return ["files", "upload", "--input", str(path), "--name", "r.pdf", "--parent-id", "root", "--mime-type",
+            "application/pdf", *extra]
+
+
+def parts(c, start=0):
+    found = []
+    for host in (DRIVE, UPLOAD):
+        found += [(r["time"], host, r) for r in c.servers[host].requests]
+    return [(host, r) for _, host, r in sorted(found, key=lambda x: x[0])][start:]
+
+
+def part_ranges(c, sent):
+    return [header(r, "content-range") for _, r in sent[1:]]
+
+
+def upload(c):
+    c.put(WRITER_SCOPES)
+    data = os.urandom(9 * 1024 * 1024)
+    total = len(data)
+    c.answer(opened(), resume(CHUNK - 1), resume(2 * CHUNK - 1), reply(body=b'{"id":"new"}'))
+    out, err = c.gdocs(*upload_args(c, data, ["--max-bytes", str(total)]))
+    equal((out, err), (b'{"id":"new"}\n', b""), "the answer")
+    sent = parts(c)
+    equal(len(sent), 4, "start and three parts")
+    start = sent[0][1]
+    equal((start["method"], start["path"], start["body"]),
+          ("POST", UPLOAD_TARGET, b'{"mimeType":"application/pdf","name":"r.pdf","parents":["root"]}'), "start")
+    equal(header(start, "x-upload-content-length"), [str(total)], "length")
+    equal(header(start, "x-upload-content-type"), ["application/octet-stream"], "content type")
+    equal(header(start, "content-type"), ["application/json; charset=UTF-8"], "metadata type")
+    equal(part_ranges(c, sent), [[f"bytes 0-{CHUNK - 1}/{total}"], [f"bytes {CHUNK}-{2 * CHUNK - 1}/{total}"],
+                                 [f"bytes {2 * CHUNK}-{total - 1}/{total}"]], "ranges")
+    for host, r in sent[1:]:
+        equal((host, r["method"], r["path"]), (DRIVE, "PUT", "/upload/session?id=canary-session-1"), "part")
+        equal(header(r, "content-type"), [], "a part has no type")
+        equal(header(r, "authorization"), ["Bearer canary-access-0"], "bearer")
+    equal(hashlib.sha256(b"".join(r["body"] for _, r in sent[1:])).hexdigest(), hashlib.sha256(data).hexdigest(),
+          "the joined parts")
+
+    for size, host in ((1, UPLOAD), (CHUNK, DRIVE)):
+        before = len(parts(c))
+        data = os.urandom(size)
+        c.answer(opened(host), reply(body=b'{"id":"one"}'))
+        equal(c.gdocs(*upload_args(c, data))[0], b'{"id":"one"}\n', f"{size} bytes")
+        sent = parts(c, before)
+        equal(len(sent), 2, "one part")
+        equal(sent[1][0], host, "the host of the session")
+        equal(header(sent[1][1], "content-range"), [f"bytes 0-{size - 1}/{size}"], "range")
+        equal(sent[1][1]["body"], data, "bytes")
+
+
+def upload_resumed(c):
+    c.put(WRITER_SCOPES)
+    data = os.urandom(100)
+    moved = [("Location", session(UPLOAD, 2))]
+    c.answer(opened(), resume(), resume(), resume(), resume(39), resume(39, moved), reply(401), reply(body=b'{"id":"r"}'))
+    out, _ = c.gdocs(*upload_args(c, data))
+    equal(out, b'{"id":"r"}\n', "the answer")
+    sent = parts(c)
+    whole, rest = "bytes 0-99/100", "bytes 40-99/100"
+    equal(part_ranges(c, sent), [[whole]] * 4 + [[rest]] * 3, "ranges")
+    equal([host for host, _ in sent[1:]], [DRIVE] * 5 + [UPLOAD] * 2, "the moved session")
+    equal([r["body"] for _, r in sent[1:]], [data] * 4 + [data[40:]] * 3, "bytes")
+    equal(header(sent[-2][1], "authorization"), ["Bearer canary-access-0"], "before the 401")
+    equal(header(sent[-1][1], "authorization"), ["Bearer canary-access-1"], "after the 401")
+
+
+def upload_refused(c):
+    c.put(WRITER_SCOPES)
+    small = os.urandom(100)
+    large = os.urandom(CHUNK + 100)
+    bad_range = resume(headers=[("Range", "bytes=0-x")])
+    twice = resume(headers=[("Range", "bytes=0-1"), ("Range", "bytes=0-1")])
+    evil = resume(headers=[("Location", "https://evil.example/x")])
+    two = resume(headers=[("Location", session(DRIVE, 2)), ("Location", session(DRIVE, 3))])
+    invalid = "PROVIDER_RESPONSE_INVALID"
+    rows = [
+        ("fourth stall", small, [opened(), resume()], invalid, 5, NOT_CREATED),
+        ("step back", small, [opened(), resume(49), resume(9)], invalid, 3, NOT_CREATED),
+        ("too many", small, [opened(), resume(100)], invalid, 2, NOT_CREATED),
+        ("bad range", small, [opened(), bad_range], invalid, 2, NOT_CREATED),
+        ("two ranges", small, [opened(), twice], invalid, 2, NOT_CREATED),
+        ("bad location", small, [opened(), evil], invalid, 2, NOT_CREATED),
+        ("two locations", small, [opened(), two], invalid, 2, NOT_CREATED),
+        ("no location", small, [reply(200)], invalid, 1, NOT_CREATED),
+        ("plain location", small, [reply(200, headers=[("Location", f"http://{DRIVE}/x")])], invalid, 1, NOT_CREATED),
+        ("early 2xx", large, [opened(), reply(body=b'{"id":"x"}')], "OUTCOME_UNKNOWN", 2, UNKNOWN),
+        ("all bytes", small, [opened(), resume(99)], "OUTCOME_UNKNOWN", 2, UNKNOWN),
+        ("500 at start", small, [reply(500)], "PROVIDER_ERROR", 1, NOT_CREATED),
+        ("500 in part 1", large, [opened(), reply(500)], "PROVIDER_ERROR", 2, NOT_CREATED),
+        ("500 in the last", small, [opened(), reply(500)], "OUTCOME_UNKNOWN", 2, UNKNOWN),
+    ]
+    for label, data, actions, name, requests, text in rows:
+        before = len(c.requests())
+        c.answer(*actions)
+        c.fails(upload_args(c, data), 5, name, text)
+        equal(len(c.requests()) - before, requests, label)
+
+    arrived = c.dir / "arrived"
+
+    def script(request):
+        if request["method"] == "POST":
+            return opened()
+        arrived.touch()
+        return reply(silent=True)
+    c.api = script
+    out, err = c.gdocs(*upload_args(c, large), code=130, cancel_file=str(arrived))
+    error = error_of(err)
+    equal((out, error["code"]), (b"", "CANCELLED"), "cancelled in part 1")
+    require(NOT_CREATED in error["message"], f"{error}")
+
+
+def upload_input(c):
+    c.put(WRITER_SCOPES)
+    target = c.dir / "up.bin"
+    target.write_bytes(b"x")
+    link = c.dir / "link"
+    link.symlink_to(target)
+    folder = c.dir / "folder"
+    folder.mkdir()
+    pipe = c.dir / "pipe"
+    os.mkfifo(pipe, 0o600)
+    empty = c.dir / "empty"
+    empty.write_bytes(b"")
+    base = ["files", "upload", "--name", "n", "--parent-id", "root", "--mime-type", "text/plain", "--input"]
+    for path in (empty, c.dir / "absent", link, folder, pipe):
+        c.fails([*base, str(path)], 2, "INVALID_ARGUMENT")
+    pipe.unlink()
+    big = c.dir / "big"
+    big.write_bytes(b"x" * 11)
+    c.fails([*base, str(big), "--max-bytes", "10"], 2, "INPUT_TOO_LARGE", "--max-bytes")
+    equal(c.connections(), 0, "nothing was sent")
+
+
+def sign_in(c):
+    c.put(check.ALL_SCOPES)
+    for args, access in ((["document", "create", "--title", "t"], "docs:writer"),
+                         (["spreadsheet", "create", "--title", "t"], "sheets:writer"),
+                         (["files", "trash", *F1, *CF1], "drive:writer")):
+        c.fails(args, 4, "AUTH_REQUIRED", f"{LOGIN} --service {access}")
+    equal(c.connections(), 0, "nothing was sent")
+
+
+def shipped(c):
+    home = c.dir / "home"
+    home.mkdir(mode=0o700)
+    data = c.dir / "up.bin"
+    data.write_bytes(b"x")
+
+    def noko(*args, code=0):
+        result = subprocess.run([str(c.run.noko), "gdocs", *args], cwd=c.dir, env=c.environment(home),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+        c.output += result.stdout + result.stderr
+        equal(result.returncode, code, f"noko gdocs {args}: {result.stderr.decode(errors='replace')[-800:]}")
+        return result.stdout, result.stderr
+
+    commands = [(words, command(c, words, options)) for words, options, *_ in ROUTES]
+    commands.append(("files upload", ["files", "upload", "--input", str(data), "--name", "n", "--parent-id", "root",
+                                      "--mime-type", "text/plain"]))
+    equal(len(commands), 30, "commands")
+    for words, args in commands:
+        out, err = noko(*args, "--dry-run")
+        equal((out, err), (f'{{"command":"{words}","dryRun":true}}\n'.encode(), b""), words)
+    error = error_of(noko("files", "trash", "--file-id", "f1", "--confirm-file-id", "f2", code=2)[1])
+    equal(error["code"], "INVALID_ARGUMENT", "a mismatch")
+    equal(error_of(noko("files", "replace-content", code=5)[1])["code"], "COMMAND_UNAVAILABLE", "replace-content")
+    out, err = noko("files", "trash", "--file-id", "f1", "--confirm-file-id", "f1", code=4)
+    error = error_of(err)
+    equal((out, error["code"]), (b"", "AUTH_REQUIRED"), "no sign-in")
+    require(LOGIN + " --service drive:writer" in error["message"], f"the command: {error}")
+    equal(list(home.iterdir()), [], "HOME stayed empty")
+
+
+CASES = [changes, guards, bodies, outcomes, renewed, upload, upload_resumed, upload_refused, upload_input, sign_in,
+         shipped]
+
+
+def proofs(vectors, directory):
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    source = ROOT / "odin/connectors/googledocs/proofs/Upload.lean"
+    text = source.read_text()
+    for theorem in ("done_is_whole", "again_in_order", "again_counts", "parts_bounded", "no_gap"):
+        require(f"theorem {theorem}" in text, f"the theorem {theorem} is missing")
+    model = subprocess.run(["lean", "--run", str(source)], cwd=directory, check=True, capture_output=True,
+                           timeout=PROCESS_LIMIT).stdout
+    real = subprocess.run([str(Path(vectors).resolve())], cwd=directory, check=True, capture_output=True,
+                          timeout=PROCESS_LIMIT).stdout
+    equal(len(model.splitlines()), 360, "rows of the model")
+    equal(len(real.splitlines()), 360, "rows of the program")
+    for row, (want, got) in enumerate(zip(model.splitlines(), real.splitlines())):
+        equal(got, want, f"row {row}")
+    equal(real, model, "the tables")
+    print("360 vectors agree")
+
+
+def main():
+    mode, *rest = sys.argv[1:]
+    if mode == "proofs":
+        proofs(*rest)
+        return
+    driver, noko, directory, *names = rest
+    failed = check.run_cases(driver, noko, directory, names or None, CASES)
+    for name, error in failed.items():
+        print(f"--- {name}\n{error}")
+    total = len(names) if names else len(CASES)
+    print(f"{total - len(failed)} of {total} cases passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

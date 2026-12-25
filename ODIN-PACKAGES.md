@@ -60,10 +60,11 @@ authorization code flow with PKCE and a loopback callback, refresh, revoke and
 host opens the store and the client. `mise run verify:google-auth` checks it
 (`docs/migration/noko-google-auth.md`).
 
-`connectors/googledocs` is `noko gdocs`: the 26 read commands for Docs, Sheets
-and Drive with the sign-in of `connectors/google`. It never writes to Google.
-The host opens the store and the two clients. `mise run verify:gdocs-read`
-checks it (`docs/migration/noko-gdocs-read.md`).
+`connectors/googledocs` is `noko gdocs`: the 26 read and 30 write commands for
+Docs, Sheets and Drive with the sign-in of `connectors/google`. A change needs
+the writer access of its product. The host opens the store and the two clients.
+`mise run verify:gdocs-read` and `verify:gdocs-write` check it
+(`docs/migration/noko-gdocs-read.md`, `noko-gdocs-write.md`).
 
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential

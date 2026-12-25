@@ -19,6 +19,9 @@ QUERY_NAMES := #partial [Option]string {
 	.Page_Size    = "pageSize",
 	.Page_Token   = "pageToken",
 	.Mime_Type    = "mimeType",
+	.Value_Input    = "valueInputOption",
+	.Add_Parents    = "addParents",
+	.Remove_Parents = "removeParents",
 }
 
 @(private)
@@ -73,7 +76,7 @@ build_url :: proc(r: ^Request, cursor: string, buffer: []u8) -> (string, bool) {
 
 	first := true
 	for name, o in QUERY_NAMES {
-		if name == "" || o == .Page_Token || o not_in r.seen || in_path(c, o) {continue}
+		if name == "" || o == .Page_Token || o not_in r.seen || o in c.fields || in_path(c, o) {continue}
 		query_field(&w, &first, name, r.values[o])
 	}
 	if .Paged in c.traits {
