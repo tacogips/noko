@@ -51,6 +51,7 @@ Wrapped :: struct {
 Exchange :: struct {
 	mode:           Mode,
 	route:          adapter.Route,
+	model:          string, // the granted model, borrowed for the turn
 	base:           string, // the approved base, owned by the sealed grant
 	authority:      string, // authority of base, a slice of it
 	credential:     string, // borrowed; the fixed fixture token in loopback mode
@@ -486,8 +487,8 @@ send_proc :: proc(ctx: rawptr, req: httpturn.Request, control: httpturn.Control,
 		set_latch(ex, .Other)
 		return httpturn.Send_Result{end = .Failure}
 	}
-	// Public transport is not implemented: refuse before any credential use.
-	if ex.mode != .Loopback {
+	// No installed public transport: refuse before any credential use.
+	if ex.mode != .Loopback && !public_installed() {
 		set_latch(ex, .Other)
 		return httpturn.Send_Result{end = .Failure}
 	}
@@ -534,6 +535,9 @@ send_proc :: proc(ctx: rawptr, req: httpturn.Request, control: httpturn.Control,
 	hreq.limits = limits
 	hreq.decide = decide_proc
 	hreq.user = ex
+	if ex.mode == .Public {
+		return finish(ex, send_public(ex, hreq))
+	}
 	resp, fail := http.perform_with(hreq, http.Dialer{user = ex, dial = dial_proc}, ex.alloc)
 	if fail.err == .None {
 		http.response_destroy(&resp)

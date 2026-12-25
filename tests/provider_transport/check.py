@@ -53,7 +53,8 @@ def main():
     if not any("odin-http-client" in i for f in PKG.glob("*.odin") for i in imports.findall(f.read_text())):
         problems.append("package does not import the pinned HTTP client")
     for d in (ROOT / "odin").iterdir():
-        if d.name == "providertransport" or not d.is_dir():
+        # odin/publicturns is the one production package that imports the transport.
+        if d.name in ("providertransport", "publicturns") or not d.is_dir():
             continue
         for f in d.rglob("*.odin"):
             if "providertransport" in f.read_text():

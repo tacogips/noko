@@ -30,7 +30,7 @@ expect :: proc(ok: bool, what: string) {
 }
 
 main :: proc() {
-	expect(!pt.ADAPTER_READY, "ADAPTER_READY stays false")
+	expect(pt.ADAPTER_READY, "ADAPTER_READY is set where native support exists")
 
 	clk := Probe_Clock{now = 1_000}
 	ctl := pt.Control{ctx = &clk, cancelled = probe_cancelled, revoked = probe_revoked, now_ms = probe_now, end_ms = 61_000}

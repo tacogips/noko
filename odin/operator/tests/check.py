@@ -90,7 +90,7 @@ ROWS = [
      "reads FILE, never launches", "none", "itself; noko workflow validate --help"),
     ("local workflows", "noko.workflow.run", "run a workflow once, bounded",
      "noko workflow run [GRANT] [--file] FILE", ['noko workflow run GRANT "$FILE"'],
-     "reads FILE, launches agent steps", "GRANT for agent steps",
+     "reads FILE, launches agent steps", "GRANT for agent steps; HTTP providers: noko workflow run --http --help",
      'noko workflow validate --file "$FILE"; noko workflow run --help'),
     ("local workflows", "noko.workflow.review-run", "run a review workflow through a driver",
      "noko workflow review-run --verify V --review R --repair P --accept A --authorize-launch --review-driver ABS --workdir ABS --home ABS [--max-steps N] [--deadline-ms MS] [--param K=V ...] [--allow-dependency ID ...] FILE",
@@ -159,7 +159,7 @@ ROWS = [
      "GRANT with absolute paths; PROFILE is pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp"
      " with its own launcher and model grant; PROVIDER is cursor-api, openai, anthropic, gemini or openrouter"
      " with its own exact provider, model and endpoint grant and a private credential pipe"
-     " (public sends stay blocked in this build); trust conditions in noko ai run --help", "noko ai run --help"),
+     " (a public base sends over the internet); trust conditions in noko ai run --help", "noko ai run --help"),
     ("local PDF files", "noko.pdf.info", "read PDF metadata",
      "noko pdf info FILE", ['noko pdf info "$FILE"'], "reads FILE", "none", "itself"),
     ("local PDF files", "noko.pdf.pages", "read PDF page geometry",
@@ -2002,7 +2002,7 @@ check(b"cursor-api, openai, anthropic, gemini or openrouter" in narrow.stdout, "
 check(EXPECTED.count(HTTP_ALT.encode()) == 1, "index must carry the HTTP usage once")
 for provider in ("cursor-api", "openai", "anthropic", "gemini", "openrouter"):
     check(HTTP_ROW[6].count(provider) == 1, f"index auth line does not list provider {provider} once")
-check(b"(public sends stay blocked in this build)" in EXPECTED, "index must say public HTTP sends stay blocked")
+check(b"(a public base sends over the internet)" in EXPECTED, "index must say public HTTP sends use the internet")
 
 # --------------------------------------------------------------------------
 # 14. Event and hook help render the same blocks as the index. The events family

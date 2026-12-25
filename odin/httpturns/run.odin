@@ -85,6 +85,7 @@ run :: proc(in_: Run_Input, sink: agent.Event_Sink, cancel: agent.Cancel, a: mem
 	ex := Exchange {
 		mode         = in_.mode,
 		route        = in_.route,
+		model        = in_.model,
 		base         = auth.http.base,
 		authority    = authority_of(auth.http.base),
 		credential   = in_.credential,

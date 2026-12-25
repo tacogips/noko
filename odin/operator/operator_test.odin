@@ -1490,7 +1490,7 @@ ai_run_lists_every_http_provider_and_the_complete_http_usage :: proc(t: ^testing
 	for provider in ([]string{"cursor-api", "openai", "anthropic", "gemini", "openrouter"}) {
 		testing.expectf(t, strings.count(e.condition, provider) == 1, "%s listed %d times", provider, strings.count(e.condition, provider))
 	}
-	testing.expect(t, strings.contains(e.condition, "PROVIDER is cursor-api, openai, anthropic, gemini or openrouter with its own exact provider, model and endpoint grant and a private credential pipe (public sends stay blocked in this build)"))
+	testing.expect(t, strings.contains(e.condition, "PROVIDER is cursor-api, openai, anthropic, gemini or openrouter with its own exact provider, model and endpoint grant and a private credential pipe (a public base sends over the internet)"))
 	testing.expect(t, strings.contains(e.effect_in, "for --http, sends one request to the one granted endpoint"))
 	buf: [ROOT_BUF_CAP]u8
 	out, rok := render_root(buf[:])

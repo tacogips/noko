@@ -176,8 +176,8 @@ def source_hooks(root):
     if re.search(r"TRACE_ENABLED\s*::\s*#config\(PROVIDER_TRANSPORT_TRACE,\s*false\)", adapter) is None:
         bad.append("trace adapter does not default to false")
     status = (pkg / "status.odin").read_text()
-    if re.search(r"^ADAPTER_READY\s*::\s*false\b", status, re.M) is None:
-        bad.append("ADAPTER_READY is not false")
+    if re.search(r"^ADAPTER_READY\s*::\s*NATIVE_SUPPORTED\b", status, re.M) is None:
+        bad.append("ADAPTER_READY is not tied to native support")
     policy = (root / "odin" / "httpturns" / "policy.odin").read_text()
     if re.search(r"^PUBLIC_TRANSPORT_READY\s*::\s*false\b", policy, re.M) is None:
         bad.append("PUBLIC_TRANSPORT_READY is not false")

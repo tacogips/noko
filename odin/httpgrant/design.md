@@ -24,7 +24,7 @@ Bridge package of [workflow HTTP grants](../../docs/migration/noko-workflow-http
 ## Remaining prerequisites
 
 1. `httpturns` and `adapter` must retain actual attempt count, primary and close kinds, stop class and uncertainty in their facts. This package derives them from `Step_Outcome` counts and reasons, which is conservative. Replace the derivation once the facts exist.
-2. A reviewed public transport must set `httpturns.PUBLIC_TRANSPORT_READY`. Until then the positive path is only covered by the private seam.
+2. A reviewed public transport must set `httpturns.PUBLIC_TRANSPORT_READY`. Until then the positive path is only covered by the private seam. N07 (`docs/migration/noko-http-models.md`, not yet verified) instead installs a transport with `httpturns.install_public` and leaves the constant false.
 3. `flowrun.run_with_turns` and `runhost.execute_with_turns` must supply the stable owner, the borrowed offer, the broker, the probe and the clock identity, and must call `issue` only after the durable Dispatch commit that yields `dispatch_revision`.
 4. `runhost` owns `BINDING_MAGIC_V4`, the manifest hash and the commit through `st.append`. On reopen it must call `ledger_fence` for every Dispatch without conclusive settlement before any issue.
 5. The worker receipt match, usage handoff through `flowrun.job_usage_copy` and the uncertain commit reconciliation stay in the hosts.

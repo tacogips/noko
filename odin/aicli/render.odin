@@ -10,7 +10,7 @@ import "../agentusage"
 import "../cliargs"
 import agent "../../vendor/miko/agent"
 
-HELP_TEXT :: `noko ai run: one noninteractive, tool-free, local provider turn.
+HELP_TEXT :: `noko ai run: one noninteractive, tool-free provider turn.
 
 usage:
   noko ai run --authorize-launch (--claude PATH | --codex PATH) --workdir DIR --home DIR
@@ -80,9 +80,10 @@ input. The grant attests a reviewed offline launcher with no tools, hooks, netwo
 spending. Path checks cannot confine arbitrary code. The child gets only HOME and TMPDIR. A dispatched
 turn adds one "noko cursor status" line on standard error.
 HTTP routes (one grant, one prompt, one POST to one exact base, no redirect, retry, proxy or fallback):
-the key never appears in an argument, a body or a diagnostic. This build sends nothing to a public
-endpoint yet, so a public base exits 3 before any key is read or any connection is made. The
-supported synthetic mode is --test-loopback. A turn adds one "noko http status" line on standard error.
+the key never appears in an argument, a body or a diagnostic. A public base sends the
+prompt over the internet to that provider, which may charge for it. A build without the transport
+exits 3 before any key is read. The synthetic mode is --test-loopback. A turn adds one
+"noko http status" line on standard error.
 The answer is printed only after a verified completion, followed by one newline.
 For files and devices, an in-flight stdout or stderr write may outlast the budget.
 

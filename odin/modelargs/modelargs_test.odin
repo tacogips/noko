@@ -53,6 +53,12 @@ each_table_row_inserts_after_the_selector :: proc(t: ^testing.T) {
 		head := strings.concatenate({verb, " --authorize-launch --claude /c"}, context.temp_allocator)
 		expect(t, strings.concatenate({head, " f"}, context.temp_allocator), strings.concatenate({head, " --model fake-claude-code f"}, context.temp_allocator))
 	}
+	for p in ([]string{"openai", "anthropic", "gemini", "openrouter", "cursor-api"}) {
+		head := strings.concatenate({"workflow run --authorize-launch --http ", p}, context.temp_allocator)
+		expect(t, strings.concatenate({head, " f"}, context.temp_allocator), strings.concatenate({head, " --model fake-", p, " --grant-model fake-", p, " f"}, context.temp_allocator))
+	}
+	unchanged(t, "workflow run --authorize-launch --http openai --model mine f")
+	unchanged(t, "workflow run --authorize-launch --http openai --grant-model mine f")
 	expect(t, "workflow run --authorize-launch --antigravity /a f", "workflow run --authorize-launch --antigravity /a --model fake-antigravity f")
 	expect(t, "run f --authorize-launch --codex /c", "run f --authorize-launch --codex /c --model fake-codex")
 }

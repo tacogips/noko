@@ -1,0 +1,65 @@
+#+build darwin
+package providertransport
+
+// TEST-ONLY. Staged by tests/http_models/check.py into a private copy of this
+// package, never into the repository. Every name resolves to the one public
+// address 1.1.1.1 and every connection of that pin goes to 127.0.0.1 at the
+// port of NOKO_HM_PORT. Selection, peer check, TLS and trust stay production.
+
+import "core:c"
+import "core:os"
+import "core:strconv"
+
+@(private)
+harness_port :: proc() -> u16 {
+	buf: [16]u8
+	v := os.get_env_buf(buf[:], "NOKO_HM_PORT")
+	n, ok := strconv.parse_int(v, 10)
+	return u16(n) if ok && n > 0 && n < 65536 else 0
+}
+
+@(private)
+harness_pin :: proc() -> Addr {
+	a := Addr{family = .V4}
+	for i in 0 ..< 4 { a.b[i] = 1 }
+	return a
+}
+
+@(private)
+harness_native_resolve :: proc(st: ^State, host: string) -> (n: int, op: Op) {
+	r := &st.native.res
+	pin := harness_pin()
+	sa4 := Sockaddr_In{len = size_of(Sockaddr_In), family = AF_INET}
+	for i in 0 ..< 4 { sa4.addr[i] = pin.b[i] }
+	found := Addrinfo{socktype = SOCK_STREAM, family = AF_INET, addrlen = size_of(Sockaddr_In), addr = &sa4}
+	for i in 0 ..< 2 {
+		if op = check(st); op != .Ok {
+			resolver_cancel(st)
+			return 0, op
+		}
+		r.ctx[i] = Resolver_Ctx{st = st, idx = i}
+		r.fam[i] = .Pending
+		r.live[i] = true
+		classify_delivery(r, i, 0 if i == 0 else EAI_NONAME, &found if i == 0 else nil)
+	}
+	return resolver_finish(st)
+}
+
+@(private)
+harness_map_connect :: proc(st: ^State, pin: Addr) -> (ss: Sockaddr_Storage, n: c.uint, op: Op) {
+	port := harness_port()
+	if port == 0 || pin != harness_pin() { return {}, 0, .Failed }
+	target := Addr{family = .V4}
+	target.b[0], target.b[3] = 127, 1
+	ss, n = sockaddr_of(target, port)
+	return ss, n, .Ok
+}
+
+@(private)
+native_peer :: proc(st: ^State) -> (a: Addr, port: u16, ok: bool) {
+	pa, pp, pok := native_peer_physical(st)
+	want := Addr{family = .V4}
+	want.b[0], want.b[3] = 127, 1
+	if !pok || pa != want || pp != harness_port() { return {}, 0, false }
+	return harness_pin(), PUBLIC_PORT, true
+}

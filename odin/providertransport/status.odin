@@ -1,7 +1,7 @@
 package providertransport
 
-// The Darwin adapter (native asynchronous resolution, numeric connect with
-// getpeername verification and interruptible OS TLS) is not implemented in
-// this increment. Gate A stays open until it is reviewed. Callers must treat
-// the transport as unavailable.
-ADAPTER_READY :: false
+// True where the reviewed native adapter exists: asynchronous resolution,
+// numeric connect with peer verification, interruptible OS TLS and the private
+// trust helper. A host must also call host_entry first in main, otherwise every
+// reservation fails closed.
+ADAPTER_READY :: NATIVE_SUPPORTED
