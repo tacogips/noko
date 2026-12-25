@@ -661,4 +661,5 @@ def main():
     print(f"terminal control PTY cases passed: {len(passed)}")
 
 
-main()
+if __name__ == "__main__":
+    main()

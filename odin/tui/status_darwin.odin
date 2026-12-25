@@ -6,9 +6,13 @@ import tty "../../vendor/neko/tty"
 import host "../runhost"
 import input "../terminalinput"
 
-HELP :: "noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel."
+HELP :: "noko tui\n  Lists your runs. Up/Down or j/k move   Enter open   b back   r refresh   / find   q quit\nnoko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel."
 
 PROMPT :: "Find> "
+
+// Footer hints of the one-run status view.
+@(private)
+BROWSE_HINTS :: "j/k move   r refresh   q quit   / find"
 
 // Decimal digits of the widest printed number.
 @(private)
@@ -69,10 +73,10 @@ paint :: proc(s: ^ui.Screen, list: ^ui.List, v: ^host.View, state: ^input.State 
 
 // The prompt is clipped first. The draft keeps its newest whole clusters.
 @(private)
-paint_footer :: proc(s: ^ui.Screen, footer: ui.Rect, state: ^input.State) {
-	note := notice_text(state.notice)
+paint_footer :: proc(s: ^ui.Screen, footer: ui.Rect, state: ^input.State, hints := BROWSE_HINTS, replaced := "") {
+	note := replaced if replaced != "" else notice_text(state.notice)
 	if state.focus == .Browse {
-		ui.line(s, footer, note if note != "" else "j/k move   r refresh   q quit   / find", .Muted)
+		ui.line(s, footer, note if note != "" else hints, .Muted)
 		return
 	}
 	prompt, field := ui.split(footer, .Horizontal, len(PROMPT))
