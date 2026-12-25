@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
 
@@ -78,9 +79,7 @@ CONTROLS = [
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = claim_work(sys.argv[1])
 
     def control(item):
         index, (name, path, old, new, check, reason) = item

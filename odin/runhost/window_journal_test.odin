@@ -464,6 +464,117 @@ window_journal_rejects_forged_foreign_and_stale_records :: proc(t: ^testing.T) {
 	testing.expect(t, rs.window_cache_verify(fx.s.head, cache))
 }
 
+// The exact receipt bytes on disk.
+@(private = "file")
+wj_receipt_bytes :: proc(fx: ^Wj_Fix) -> (buf: [RECEIPT_BYTES]u8, ok: bool) {
+	n, reason := read_private_file(fx.s.host_fd, "receipt", buf[:], RECEIPT_BYTES, fx.s.device)
+	return buf, reason == .None && n == RECEIPT_BYTES
+}
+
+@(private = "file")
+wj_put_receipt :: proc(t: ^testing.T, fx: ^Wj_Fix, bytes: []u8) -> bool {
+	removed := posix.unlinkat(posix.FD(fx.s.host_fd), "receipt", {})
+	return testing.expect_value(t, removed, posix.result.OK) &&
+		testing.expect_value(t, write_immutable(fx.s.host_fd, "receipt", bytes, fx.s.device), st.Reason.None)
+}
+
+// Flips one byte of the first journal frame in place. Size and inode stay.
+@(private = "file")
+wj_damage_journal :: proc(t: ^testing.T, fx: ^Wj_Fix) -> bool {
+	idname := id_hex(WJ_RUN)
+	dname: [17]u8
+	copy(dname[:16], idname[:])
+	dir := posix.openat(posix.FD(fx.s.root_fd), cstring(&dname[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, dir >= 0) {return false}
+	defer posix.close(dir)
+	fd := posix.openat(dir, "journal", {.RDWR, .NOFOLLOW, .CLOEXEC})
+	if !testing.expect(t, fd >= 0) {return false}
+	defer posix.close(fd)
+	at := posix.off_t(st.HEADER_BYTES + 16)
+	one: [1]u8
+	if !testing.expect(t, posix.lseek(fd, at, .SET) == at && posix.read(fd, &one[0], 1) == 1) {return false}
+	one[0] ~= 1
+	return testing.expect(t, posix.lseek(fd, at, .SET) == at && posix.write(fd, &one[0], 1) == 1)
+}
+
+// A receipt still naming the replaced stamp is proven by one head inspection.
+// The inspection carries that stamp as its checkpoint, so a claim the journal
+// does not hold, or an image damaged in place, publishes nothing.
+@(private = "file")
+wj_predecessor_cases :: proc(t: ^testing.T) {
+	fx := wj_make(t, `"a","b","c"`, 2, false)
+	if fx == nil {return}
+	defer wj_free(fx)
+	if !wj_source(t, fx) {return}
+	s := fx.s
+
+	older, older_ok := wj_receipt_bytes(fx)
+	before := s.receipt_inspects
+	_, ok := wj_reserve(t, fx)
+	if !ok || !testing.expect(t, older_ok) {return}
+	testing.expect_value(t, s.receipt_inspects - before, u64(1))
+
+	prev := s.stamp
+	prev_bytes, prev_ok := wj_receipt_bytes(fx)
+	before = s.receipt_inspects
+	_, ok = wj_reserve(t, fx)
+	if !ok || !testing.expect(t, prev_ok) {return}
+	testing.expect_value(t, s.receipt_inspects - before, u64(1))
+
+	// Exact current bytes need no query at all.
+	before = s.receipt_inspects
+	testing.expect_value(t, publish_receipt(s, prev), st.Reason.None)
+	testing.expect_value(t, s.receipt_inspects - before, u64(0))
+
+	// Without a live predecessor the same prefix takes both queries.
+	if !wj_put_receipt(t, fx, prev_bytes[:]) {return}
+	before = s.receipt_inspects
+	testing.expect_value(t, publish_receipt(s), st.Reason.None)
+	testing.expect_value(t, s.receipt_inspects - before, u64(2))
+
+	// A prefix two records old is not the predecessor. It takes the full path.
+	if !wj_put_receipt(t, fx, older[:]) {return}
+	before = s.receipt_inspects
+	testing.expect_value(t, publish_receipt(s, prev), st.Reason.None)
+	testing.expect_value(t, s.receipt_inspects - before, u64(2))
+
+	// A forged chain under a matching claimed predecessor reaches the final
+	// inspection, which refuses the checkpoint and keeps the bytes.
+	data, decoded := decode_receipt(prev_bytes[:])
+	if !testing.expect(t, decoded) {return}
+	data.chain[0] ~= 1
+	forged, encoded := encode_receipt(data)
+	if !testing.expect(t, encoded) || !wj_put_receipt(t, fx, forged[:]) {return}
+	claimed := prev
+	claimed.digest = data.chain
+	testing.expect_value(t, publish_receipt(s, claimed), st.Reason.Policy)
+	kept, kept_ok := wj_receipt_bytes(fx)
+	testing.expect(t, kept_ok && kept == forged)
+	// The same forgery against the true predecessor is refused by ancestry.
+	testing.expect_value(t, publish_receipt(s, prev), st.Reason.Policy)
+
+	// Damage of an old frame that keeps size and inode is found before the swap.
+	if !wj_put_receipt(t, fx, prev_bytes[:]) || !wj_damage_journal(t, fx) {return}
+	testing.expect_value(t, publish_receipt(s, prev), st.Reason.Policy)
+	kept, kept_ok = wj_receipt_bytes(fx)
+	testing.expect(t, kept_ok && kept == prev_bytes)
+}
+
+@(test)
+window_journal_receipt_predecessor_claim_is_exact :: proc(t: ^testing.T) {
+	head := st.Stamp{revision = 9, digest = {0 = 2}}
+	prev := st.Stamp{revision = 8, digest = {0 = 1}}
+	testing.expect(t, receipt_is_predecessor(8, prev.digest, prev, head))
+	testing.expect(t, !receipt_is_predecessor(8, head.digest, prev, head), "another chain value")
+	testing.expect(t, !receipt_is_predecessor(7, prev.digest, prev, head), "a stale prefix")
+	older := st.Stamp{revision = 7, digest = prev.digest}
+	testing.expect(t, !receipt_is_predecessor(7, older.digest, older, head), "not the direct predecessor")
+	testing.expect(t, !receipt_is_predecessor(8, prev.digest, {}, head), "no live append")
+	other := prev
+	other.identity.run_id = 1
+	testing.expect(t, !receipt_is_predecessor(8, prev.digest, other, head), "another identity")
+}
+
 @(test)
 window_journal_receipt_error_stops_then_reopen_and_repair_continue :: proc(t: ^testing.T) {
 	fx := wj_make(t, `"a"`, 1, false)
@@ -497,6 +608,8 @@ window_journal_receipt_error_stops_then_reopen_and_repair_continue :: proc(t: ^t
 	testing.expect_value(t, window_journal_recover(&fx.j, rs.Sample{now_ms = fx.now}, false), Adv.Committed)
 	rc, rok = wj_receipt(fx)
 	testing.expect(t, rok && rc.revision == fx.s.head.revision)
+
+	wj_predecessor_cases(t)
 }
 
 @(test)

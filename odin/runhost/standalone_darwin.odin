@@ -24,6 +24,10 @@ Standalone_Report :: struct {
 	confirmed:  bool,   // the saved receipt was read back and matches
 	revision:   u64,
 	cause:      string, // static CLI cause name of the confirmed terminal
+	// The receipt that was read back, meaningful only when confirmed. The export
+	// and the last read must find this very one.
+	receipt:    Receipt_Data,
+	// same_revision covers the chain digest of that revision.
 	same_run, same_definition, same_revision, same_terminal: bool,
 	out_of_memory: bool,
 }
@@ -94,12 +98,13 @@ standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx:
 	if reason != .None { return }
 	header, _, _, decoded := decode_binding(receipt.binding[:])
 	status := session_status(receipt)
+	report.receipt = receipt
 	report.confirmed = decoded && status.terminal
 	report.revision = receipt.revision
 	report.cause = status.cause
 	report.same_run = receipt.run_id == intent.req.run_id && status.session_id == intent.req.run_id
 	report.same_definition = decoded && header.identity.definition == intent.digest && out.view.identity.definition == intent.digest
-	report.same_revision = receipt.revision == out.view.revision
+	report.same_revision = receipt.revision == out.view.revision && receipt.chain == out.view.digest
 	report.same_terminal = receipt.terminal == out.view.terminal
 	return
 }

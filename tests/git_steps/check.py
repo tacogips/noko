@@ -610,10 +610,10 @@ def case_crash_then_switch(driver, scratch):
 
 # ---------------------------------------------------------------- pauses
 
-def paused_run(h, repo, plan, point, push, act):
+def paused_run(h, repo, plan, point, push, act, verb="run"):
     """Runs until the process stops itself at `point`, calls act, continues."""
     env = h.env({"RH_CUT_PAUSE": point})
-    child = subprocess.Popen(h.argv("run", [*grant(repo, push), plan]), env=env, cwd=h.root,
+    child = subprocess.Popen(h.argv(verb, [*grant(repo, push), *([plan] if plan else [])]), env=env, cwd=h.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
         deadline = time.monotonic() + TIMEOUT
@@ -647,6 +647,178 @@ def case_race(driver, scratch):
                       lambda: theirs.append(repo.foreign_commit("refs/heads/main")))
     step_refused(done, "moved", "race")
     expect(repo.tip() == theirs[0] and not repo.tokens(), "race: the foreign commit stays")
+
+
+def index_refused(done, repo, what, commit=None):
+    """The commit exists and only the index step is refused, naming it. `commit`
+    is its hash when main has moved on."""
+    rows = view(done).get("stepFailures") or [{}]
+    expect(done.returncode == 1 and cause(done) == "failed" and
+           rows[0].get("result") == {"status": "failed", "op": COMMIT_OP, "reason": "index_not_updated",
+                                     "commitHash": commit or repo.tip("main")},
+           what + " reports the commit and leaves the index " + describe(done))
+
+
+def case_index_stage(driver, scratch):
+    """A stage that comes after the comparison has to wait for the lock."""
+    h = cs.Home(driver, scratch, "index_stage")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    competing = []
+
+    def stage():
+        put(repo.path, "a.txt", b"three\n")
+        competing.append(repo.git("add", "a.txt", check=False).returncode)
+
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_index_compared", False, stage)
+    succeeded(done, "index_stage")
+    expect(competing and competing[0] != 0, "index_stage: the competing stage is refused %r" % competing)
+    expect(repo.out("diff", "--cached", "--name-only") == "", "index_stage: the index is in step")
+    repo.git("add", "a.txt")
+    expect(repo.out("diff", "--cached", "--name-only") == "a.txt", "index_stage: the lock is gone afterwards")
+    leftover = [p.name for p in (repo.path / ".git").iterdir() if p.name.startswith("noko-")]
+    expect(not leftover and len(repo.tokens()) == 1, "index_stage: one commit, no private file %r" % leftover)
+
+
+def case_index_foreign_lock(driver, scratch):
+    h = cs.Home(driver, scratch, "index_lock")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    lock = repo.path / ".git" / "index.lock"
+    before = repo.index()
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_after_update", False,
+                      lambda: lock.write_bytes(b"theirs"))
+    index_refused(done, repo, "index_lock")
+    expect(lock.read_bytes() == b"theirs", "index_lock: the foreign lock stays")
+    expect(repo.index() == before and len(repo.tokens()) == 1, "index_lock: the index is untouched")
+
+
+def case_index_switch(driver, scratch):
+    """A live switch after the update: the other branch's checkout stays as it is,
+    although its listed entries equal those the step started from."""
+    h = cs.Home(driver, scratch, "index_switch")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    parent, seen = repo.tip(), []
+
+    def switch():
+        repo.git("branch", "other", parent)
+        repo.git("symbolic-ref", "HEAD", "refs/heads/other")
+        seen.append((repo.index(), repo.worktree(), repo.out("symbolic-ref", "HEAD")))
+
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_after_update", False, switch)
+    index_refused(done, repo, "index_switch")
+    expect(seen and (repo.index(), repo.worktree(), repo.out("symbolic-ref", "HEAD")) == seen[0],
+           "index_switch: the other checkout is untouched")
+    expect(repo.tip("other") == parent and len(repo.tokens()) == 1, "index_switch: the commit is on main only")
+
+
+def switch_to_parent(repo, parent, seen):
+    """Another branch at `parent` is checked out, without touching index or files."""
+    repo.git("branch", "other", parent)
+    repo.git("symbolic-ref", "HEAD", "refs/heads/other")
+    seen.append((repo.index(), repo.worktree(), repo.out("symbolic-ref", "HEAD")))
+
+
+def case_index_switch_compared(driver, scratch):
+    """A switch after the private snapshot and before the refs are locked."""
+    h = cs.Home(driver, scratch, "switch_compared")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    parent, seen = repo.tip(), []
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_index_compared", False,
+                      lambda: switch_to_parent(repo, parent, seen))
+    index_refused(done, repo, "switch_compared")
+    expect(seen and (repo.index(), repo.worktree(), repo.out("symbolic-ref", "HEAD")) == seen[0],
+           "switch_compared: the other checkout is untouched")
+    expect(repo.tip("other") == parent and len(repo.tokens()) == 1, "switch_compared: one commit, on main")
+
+
+def case_index_moved_tip(driver, scratch):
+    h = cs.Home(driver, scratch, "moved_tip")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    seen = []
+
+    def move():
+        ours = repo.tip("main")
+        theirs = repo.foreign_commit("refs/heads/main")
+        seen.append((ours, theirs, repo.index(), repo.worktree()))
+
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_index_compared", False, move)
+    expect(bool(seen), "moved_tip: the pause is reached")
+    ours, theirs, index, worktree = seen[0]
+    index_refused(done, repo, "moved_tip", commit=ours)
+    expect(repo.tip("main") == theirs and (repo.index(), repo.worktree()) == (index, worktree),
+           "moved_tip: the competing tip, index and files stay")
+    expect(len(repo.tokens()) == 1, "moved_tip: one commit of this ticket")
+
+
+def case_index_switch_resume(driver, scratch):
+    """The later sync of a resume is bound to the branch in the same way."""
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", "switch_resume")
+    ours, seen = repo.tip(), []
+    done = paused_run(h, repo, None, "git_index_compared", False,
+                      lambda: switch_to_parent(repo, parent, seen), verb="resume")
+    index_refused(done, repo, "switch_resume")
+    expect(seen and (repo.index(), repo.worktree(), repo.out("symbolic-ref", "HEAD")) == seen[0],
+           "switch_resume: the other checkout is untouched")
+    expect(repo.tip("main") == ours and repo.tip("other") == parent, "switch_resume: no second commit")
+
+
+def case_index_refs_held(driver, scratch):
+    """While the index is installed no writer moves HEAD or the branch."""
+    h = cs.Home(driver, scratch, "refs_held")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    parent, competing = repo.tip(), []
+    # HEAD.lock alone already stops an update from this worktree. A linked worktree
+    # has its own HEAD, so only the branch lock stops one from there.
+    side = h.root / "side"
+    repo.git("branch", "other", parent)
+    repo.git("worktree", "add", "-q", str(side), "other")
+
+    def write():
+        competing.append(repo.git("symbolic-ref", "HEAD", "refs/heads/other", check=False).returncode)
+        competing.append(repo.git("update-ref", "refs/heads/main", parent, cwd=side, check=False).returncode)
+
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_refs_held", False, write)
+    succeeded(done, "refs_held")
+    expect(len(competing) == 2 and 0 not in competing, "refs_held: the competing writers are refused %r" % competing)
+    expect(repo.out("symbolic-ref", "HEAD") == "refs/heads/main" and repo.tip("main") != parent,
+           "refs_held: the branch stays")
+    locks = [p for p in (repo.path / ".git" / "HEAD.lock", repo.path / ".git" / "refs" / "heads" / "main.lock")
+             if p.exists()]
+    expect(not locks and repo.out("diff", "--cached", "--name-only") == "", "refs_held: no lock stays %r" % locks)
+
+
+def case_index_ref_lock(driver, scratch):
+    """A foreign branch lock refuses after HEAD was locked; only ours is removed."""
+    h = cs.Home(driver, scratch, "ref_lock")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    before = repo.index()
+    lock = repo.path / ".git" / "refs" / "heads" / "main.lock"
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_index_compared", False,
+                      lambda: lock.write_bytes(b"theirs"))
+    index_refused(done, repo, "ref_lock")
+    expect(lock.read_bytes() == b"theirs" and repo.index() == before, "ref_lock: foreign lock and index stay")
+    left = [p.name for p in (repo.path / ".git").iterdir() if p.name in ("HEAD.lock", "index.lock")]
+    expect(not left, "ref_lock: our locks are gone %r" % left)
+
+
+def case_crash_under_lock(driver, scratch):
+    """A kill inside the transaction leaves git's lock. The next attempt keeps it,
+    reports the commit and makes no second one."""
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_index_compared", "under_lock")
+    ours = exact_commit(repo, after, parent, "m", started, "crash_under_lock")
+    lock, index = repo.path / ".git" / "index.lock", repo.index()
+    expect(lock.exists(), "crash_under_lock: the lock stays behind")
+    held = lock.read_bytes()
+    done = h.call("resume", *grant(repo))
+    index_refused(done, repo, "crash_under_lock")
+    expect(repo.tip() == ours and len(repo.tokens()) == 1, "crash_under_lock: no second commit")
+    expect(lock.read_bytes() == held and repo.index() == index, "crash_under_lock: lock and index stay")
 
 
 def case_cancel(driver, scratch):
@@ -790,6 +962,9 @@ def process(binary, scratch):
                   (case_crash_commit, "git_after_update", "crash_after_update", True),
                   (case_crash_commit, "git_after_sync", "crash_after_sync", True),
                   (case_crash_at_limit,), (case_crash_then_user_commit,), (case_crash_then_switch,), (case_race,),
+                  (case_index_stage,), (case_index_foreign_lock,), (case_index_switch,), (case_crash_under_lock,),
+                  (case_index_switch_compared,), (case_index_moved_tip,), (case_index_switch_resume,),
+                  (case_index_refs_held,), (case_index_ref_lock,),
                   (case_cancel,), (case_grants_resume,), (case_grants_safety,), (case_push,), (case_push_already,),
                   (case_push_diverged,), (case_push_rejected,), (case_push_wrong_hash,),
                   (case_crash_send, "git_before_send", False), (case_crash_send, "git_after_send", True),
@@ -928,6 +1103,9 @@ def one_case(name, binary, scratch):
         "commit_refusals_staged": (case_refusal, "staged"),
         "push_diverged": (case_push_diverged,),
         "crash_at_limit": (case_crash_at_limit,),
+        "index_stage": (case_index_stage,),
+        "index_switch": (case_index_switch,),
+        "index_refs_held": (case_index_refs_held,),
     }
     case = table[name]
     case[0](binary, scratch, *case[1:])

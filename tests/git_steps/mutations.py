@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
 MODEL = "odin/gitstep/git_step.qnt"
@@ -93,15 +94,21 @@ CONTROLS = [
      "sleep_and_data_operations_become_a_two_step_plan"),
     ("M10 the size check uses the shorter status", "odin/gitstep/local/commit_darwin.odin",
      [("c.in_.files, true); !fits", "c.in_.files, false); !fits")], case("crash_at_limit"), "crash_at_limit"),
+    ("M11 the index lock is given up before the edit", "odin/gitstep/local/commit_darwin.odin",
+     [("defer index_lock_release(&held)", "index_lock_release(&held)")], case("index_stage"), "index_stage"),
+    ("M12 the branch is not checked under the lock", "odin/gitstep/local/commit_darwin.odin",
+     [("if h.kind != .Go || branch != c.branch || tip != commit {", "if h.kind != .Go || tip == {} {")],
+     case("index_switch"), "index_switch"),
+    ("M13 the branch is not locked through the install", "odin/gitstep/local/commit_darwin.odin",
+     [("ref_lock_take(c.repo.common_dir, ref_lock)", "ref_lock_take(c.repo.common_dir, next_lock)")],
+     case("index_refs_held"), "refs_held: the competing writers are refused"),
 ]
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = claim_work(sys.argv[1])
 
     def control(item):
         index, (name, path, edits, check, reason) = item

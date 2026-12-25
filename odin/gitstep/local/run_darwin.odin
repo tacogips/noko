@@ -11,7 +11,7 @@ import "core:time"
 import cr "../../commandrun"
 import gs ".."
 
-Cut      :: enum u8 {Before_Update, After_Update, After_Sync, Before_Send, After_Send}
+Cut      :: enum u8 {Before_Update, After_Update, Index_Compared, Refs_Held, After_Sync, Before_Send, After_Send}
 // nil in production. The check driver stops or pauses the process here.
 Cut_Hook :: #type proc "contextless" (at: Cut)
 Env      :: struct {home, path, ssh_auth_sock, xdg_config_home, gh_config_dir: string}

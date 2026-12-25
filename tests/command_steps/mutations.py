@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
 
@@ -114,15 +115,17 @@ CONTROLS = [
      "rec.event.outcome != .Failed || !ref_present", "rec.event.outcome != .Failed || rec.closed_count != 1 || !ref_present",
      unit("sessiondiff", "a_failed_command_closes_its_sibling_in_the_same_record"),
      "a_failed_command_closes_its_sibling"),
+    ("M12 a failed flag change is ignored", "odin/commandrun/guard_darwin.odin",
+     "return flags >= 0 && guard_fcntl(g, fd, F_SETFL, flags | O_NONBLOCK) != -1",
+     "_ = guard_fcntl(g, fd, F_SETFL, flags | O_NONBLOCK)\n\treturn flags >= 0",
+     unit("commandrun", "spawn_checks_every_flag_before_the_fork"), "spawn_checks_every_flag_before_the_fork"),
 ]
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = claim_work(sys.argv[1])
 
     def control(item):
         index, (name, path, old, new, check, reason) = item

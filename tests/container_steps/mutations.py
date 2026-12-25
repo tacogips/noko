@@ -97,9 +97,7 @@ CONTROLS = [
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = cm.claim_work(sys.argv[1])
 
     def control(item):
         index, (name, path, old, new, check, reason) = item

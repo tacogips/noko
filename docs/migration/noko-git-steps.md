@@ -238,10 +238,13 @@ step, wave and item (u32le each). The attempt number is left out on purpose: eve
 14. **Update.** `update-ref --create-reflog -m noko-git-step:TOKEN --stdin -z` with `start`, `option no-deref`,
     `update BRANCH C P`, `prepare`, `commit`. From here on calls ignore cancel and each has its own 10 s limit.
 15. Read branch and reflog again. `after_update` decides.
-16. **Sync the real index.** In the attempt that made the commit: the listed entries must still be what step 6 saw,
-    then the same `--index-info` goes to the real index. In a later attempt HEAD is already C,
-    so the old tree is C's parent, not P of step 2: `read-tree -m -i C^1 C`. A failure is
-    `index_not_updated`, and its evidence holds the commit hash, because the commit exists.
+16. **Sync the real index**, as one transaction. Create `index.lock` exclusively and copy the index to a private
+    file. In the attempt that made the commit the listed entries of the copy must still be what step 6 saw, then the
+    same `--index-info` goes to the copy. In a later attempt HEAD is already C, so the old tree is C's parent, not P of
+    step 2: `read-tree -m -i C^1 C` on the copy. Then take `GIT_DIR/HEAD.lock` and `COMMON_DIR/BRANCH.lock` as git
+    does, require HEAD to name BRANCH at C while they are held, and rename the copy over the index. No lock is waited
+    for, none of another writer is touched and no ref is written. A failure is `index_not_updated`, and its evidence
+    holds the commit hash, because the commit exists.
 17. Remove the private index on every path.
 
 The worktree is never written.
@@ -870,8 +873,9 @@ Left open on purpose:
 1. `noko/git-publish-branch`: needs a catalog transport permission that does not exist here.
 2. `--allow-git-commit` and `--allow-git-push` of `directrun` stay refused.
 3. Linux. `gitstep/local` is darwin only, like `commandrun`.
-4. After SIGKILL git may leave its own `index.lock` or ref lock. The step reports `locked` or `ref_update` (Lost when
-   repeated) and never removes them. The user must.
+4. After SIGKILL git may leave its own `index.lock` or ref lock, and a kill inside step 16 leaves the `index.lock`,
+   `HEAD.lock` or branch lock of noko. The step reports `locked`, `ref_update` (Lost when repeated) or
+   `index_not_updated` and never removes them. The user must.
 5. Git syncs refs, not reflogs. After a power loss the entry can be missing although the ref moved. The repeated attempt
    then finds the files unchanged and ends `ambiguous`; if the user changed the same files meanwhile, it makes a second
    commit.

@@ -69,6 +69,8 @@ Session :: struct {
 	review:      ^rs.Review_Workspace,
 	stamp:       st.Stamp,
 	summary:     st.Summary,
+	// receipt_inspect calls of this session. Each one scans the image twice.
+	receipt_inspects: u64,
 	pool:        ^fr.Effect_Pool,
 	clock_ctx:   Clock_Ctx,
 	slots:       [fr.MAX_CONCURRENCY]Slot_State,

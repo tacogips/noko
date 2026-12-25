@@ -7,7 +7,6 @@ package runhost
 // stable request of one live step, its worker and its failure view.
 
 import "core:mem"
-import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import cr "../commandrun"
@@ -190,34 +189,10 @@ container_secrets :: proc(s: ^Session, out: ^Report) -> bool {
 			}
 			if !entry.is_secret {continue}
 			if _, seen := container_secret(s, entry.secret); seen {continue}
-			value, found := os.lookup_env_alloc(entry.secret, s.a)
-			code := ""
-			if !found {
-				code = "secret_missing"
-			} else if len(value) < SECRET_MIN || len(value) > cr.MAX_SECRET {
-				code = "secret_invalid"
+			if fault := secret_take(&s.container.secrets, entry.secret, s.a); fault != .None {
+				report_secret_fault(out, handle, index, entry.secret, fault)
+				return false
 			}
-			name := ""
-			if code == "" {
-				owned, err := strings.clone(entry.secret, s.a)
-				if err == nil {
-					name = owned
-					if _, append_err := append(&s.container.secrets, Secret{name, value}); append_err == nil {continue}
-				}
-				code = "out_of_memory"
-			}
-			// The value was not handed to the session.
-			if len(value) > 0 {mem.zero_explicit(raw_data(value), len(value))}
-			delete(value, s.a)
-			delete(name, s.a)
-			report_error(out, code)
-			if code != "out_of_memory" {
-				node, _ := fpl.node(handle, index)
-				out.command.set = true
-				out.command.node_len = copy(out.command.node[:], node.id)
-				out.command.name_len = copy(out.command.name[:], entry.secret)
-			}
-			return false
 		}
 	}
 	return true

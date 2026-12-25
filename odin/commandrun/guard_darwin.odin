@@ -209,20 +209,35 @@ exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]c
 	g_exit(127)
 }
 
+// The two calls a test may replace. A nil Guard.calls uses the system ones.
 @(private)
-open_pipe :: proc "contextless" () -> (rd, wr: c.int, ok: bool) {
-	fds: [2]c.int
-	if g_pipe(&fds) != 0 {return -1, -1, false}
-	if g_fcntl(fds[0], F_SETFD, c.int(1)) != 0 || g_fcntl(fds[1], F_SETFD, c.int(1)) != 0 {
-		return -1, -1, false
-	}
-	return fds[0], fds[1], true
+Guard_Calls :: struct {
+	ctx:   rawptr,
+	fcntl: proc(ctx: rawptr, fd, cmd, arg: c.int) -> c.int,
+	fork:  proc(ctx: rawptr) -> c.int,
 }
 
 @(private)
-nonblocking :: proc "contextless" (fd: c.int) {
-	flags := g_fcntl(fd, F_GETFL)
-	if flags >= 0 {g_fcntl(fd, F_SETFL, c.int(flags | O_NONBLOCK))}
+guard_fcntl :: proc(g: ^Guard, fd, cmd, arg: c.int) -> c.int {
+	if g.calls != nil {return g.calls.fcntl(g.calls.ctx, fd, cmd, arg)}
+	return g_fcntl(fd, cmd, arg)
+}
+
+// Both ends close on exec. On failure the ends that were made stay in `ends`
+// for the caller to close, and errno names the failing call.
+@(private)
+open_pipe :: proc(g: ^Guard, ends: ^[2]c.int) -> bool {
+	if g_pipe(ends) != 0 {
+		ends^ = {-1, -1}
+		return false
+	}
+	return guard_fcntl(g, ends[0], F_SETFD, 1) != -1 && guard_fcntl(g, ends[1], F_SETFD, 1) != -1
+}
+
+@(private)
+nonblocking :: proc(g: ^Guard, fd: c.int) -> bool {
+	flags := guard_fcntl(g, fd, F_GETFL, 0)
+	return flags >= 0 && guard_fcntl(g, fd, F_SETFL, flags | O_NONBLOCK) != -1
 }
 
 @(private)
@@ -236,6 +251,8 @@ Guard :: struct {
 	failed_start:         bool,
 	stop_since:           u64,
 	end:                  End,
+	// lifetime: borrowed from a test for the length of spawn; nil in the guard.
+	calls:                ^Guard_Calls,
 }
 
 @(private)
@@ -274,35 +291,45 @@ act :: proc(g: ^Guard, event: Guard_Event) -> bool {
 	return false
 }
 
+// Every descriptor is prepared before the fork, so a failure starts nothing and
+// leaves nothing open. The child ends stay blocking.
 @(private)
 spawn :: proc(g: ^Guard, cwd: cstring, argv, envp: [^]cstring, has_input: bool) -> bool {
-	fail :: proc(g: ^Guard, stage: Spawn_Stage, code: c.int) -> bool {
-		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(code)}
+	Fds :: struct {
+		stdin, stdout, status: [2]c.int,
+		null:                  c.int,
+	}
+	// errno is read before any close can change it.
+	fail :: proc(g: ^Guard, fds: ^Fds, stage: Spawn_Stage) -> bool {
+		g.end = {kind = .Spawn_Failed, stage = stage, code = i32(g_errno()^)}
+		for pair in ([?]^[2]c.int{&fds.stdin, &fds.stdout, &fds.status}) {
+			close_fd(&pair[0])
+			close_fd(&pair[1])
+		}
+		close_fd(&fds.null)
 		return false
 	}
-	in_rd, in_wr, ok1 := open_pipe()
-	if !ok1 {return fail(g, .Pipe, g_errno()^)}
-	out_rd, out_wr, ok2 := open_pipe()
-	if !ok2 {return fail(g, .Pipe, g_errno()^)}
-	st_rd, st_wr, ok3 := open_pipe()
-	if !ok3 {return fail(g, .Pipe, g_errno()^)}
-	null := g_open("/dev/null", c.int(O_WRONLY))
-	if null < 0 {return fail(g, .Pipe, g_errno()^)}
-	if g_fcntl(null, F_SETFD, c.int(1)) != 0 {return fail(g, .Pipe, g_errno()^)}
-	pid := g_fork()
-	if pid < 0 {return fail(g, .Fork, g_errno()^)}
+	fds := Fds{stdin = {-1, -1}, stdout = {-1, -1}, status = {-1, -1}, null = -1}
+	if !open_pipe(g, &fds.stdin) || !open_pipe(g, &fds.stdout) || !open_pipe(g, &fds.status) {
+		return fail(g, &fds, .Pipe)
+	}
+	fds.null = g_open("/dev/null", c.int(O_WRONLY))
+	if fds.null < 0 || guard_fcntl(g, fds.null, F_SETFD, 1) == -1 {return fail(g, &fds, .Pipe)}
+	// The parent ends: a full or empty pipe must never stop supervise.
+	if !nonblocking(g, fds.stdin[1]) || !nonblocking(g, fds.stdout[0]) || !nonblocking(g, fds.status[0]) {
+		return fail(g, &fds, .Pipe)
+	}
+	pid := g.calls.fork(g.calls.ctx) if g.calls != nil else g_fork()
+	if pid < 0 {return fail(g, &fds, .Fork)}
 	if pid == 0 {
-		exec_child({stdin = in_rd, stdout = out_wr, status = st_wr, null = null}, cwd, argv, envp)
+		exec_child({stdin = fds.stdin[0], stdout = fds.stdout[1], status = fds.status[1], null = fds.null}, cwd, argv, envp)
 	}
 	g.pid = pid
-	g.child_in, g.child_out, g.status_rd = in_wr, out_rd, st_rd
-	g_close(in_rd)
-	g_close(out_wr)
-	g_close(st_wr)
-	g_close(null)
-	nonblocking(g.child_in)
-	nonblocking(g.child_out)
-	nonblocking(g.status_rd)
+	g.child_in, g.child_out, g.status_rd = fds.stdin[1], fds.stdout[0], fds.status[0]
+	g_close(fds.stdin[0])
+	g_close(fds.stdout[1])
+	g_close(fds.status[1])
+	g_close(fds.null)
 	if !has_input {close_fd(&g.child_in)}
 	return true
 }

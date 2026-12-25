@@ -75,15 +75,22 @@ CONTROLS = [
     ("M9 the consent for calls is not set on a create", "odin/runhost/execute.odin",
      "s.calls.granted = plan.calls > 0\n", "s.calls.granted = false\n",
      case("values"), "a call with a text parameter succeeds"),
+    ("M10 a damaged reservation hides its published child", "odin/workflowcall/decide.odin",
+     "return .Published if record == .Valid else .Uncertain", "return .Published if record == .Valid else .Debris",
+     case("damaged"), "a damaged reservation starts nothing"),
+    ("M11 a rebuilt head counts without its receipt", "odin/runhost/call_host_darwin.odin",
+     "wc.consumed_end(end, call_view_acknowledged(s))", "wc.consumed_end(end, true)",
+     case("unacknowledged"), "an unacknowledged child end authorizes nothing"),
+    ("M12 an absent try hides later evidence", "odin/workflowcall/decide.odin",
+     "if action != .Create {return}", "if true {return}",
+     case("gap"), "a lost earlier reservation starts nothing"),
 ]
 
 
 def main():
     if len(sys.argv) != 2:
         sys.exit(__doc__)
-    work = Path(sys.argv[1]).resolve()
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+    work = cm.claim_work(sys.argv[1])
 
     def control(item):
         index, (name, path, old, new, check, reason) = item

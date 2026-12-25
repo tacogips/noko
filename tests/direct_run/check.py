@@ -37,6 +37,8 @@ HOST_TESTS = [
     "main.direct_variables_keep_precedence",
     "main.direct_variables_refuse_non_text",
     "main.direct_routes_precede_the_agent_fallback",
+    "main.direct_allocation_failures_refuse_before_any_effect",
+    "main.session_allocation_failures_refuse_before_any_effect",
 ]
 RUNS = ["standalone", "catalog", "success", "unsupported", "grant", "caller", "stale", "authority", "self", "reuse",
         "cancel", "expiry"]

@@ -205,8 +205,25 @@ write_private :: proc(path: string, data: []u8) -> bool {
 	return good
 }
 
+// Appends every byte of source, from its current offset, to target.
+@(private)
+copy_fd :: proc(source, target: posix.FD) -> bool {
+	chunk: [32768]u8
+	for {
+		got := posix.read(source, raw_data(chunk[:]), len(chunk))
+		if got == 0 {return true}
+		if got < 0 {
+			if posix.errno() == .EINTR {continue}
+			return false
+		}
+		if !write_all(target, chunk[:got]) {return false}
+	}
+}
+
 // Copies the index into a new private file. A missing index counts as an empty
-// one, which git spells as a missing file.
+// one, which git spells as a missing file. The copy keeps the modification time:
+// git takes the time of an index as the point from which its entries are racily
+// clean, and a later time would let it trust a changed file by its stat data.
 @(private)
 copy_index :: proc(from, to: string) -> bool {
 	remove_file(to)
@@ -217,20 +234,106 @@ copy_index :: proc(from, to: string) -> bool {
 	source := posix.open(source_path, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if source < 0 {return posix.errno() == .ENOENT}
 	defer posix.close(source)
+	st: posix.stat_t
+	if posix.fstat(source, &st) != .OK {return false}
 	target := posix.open(target_path, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if target < 0 {return false}
-	good := true
-	chunk: [32768]u8
-	for good {
-		got := posix.read(source, raw_data(chunk[:]), len(chunk))
-		if got == 0 {break}
-		if got < 0 {
-			good = posix.errno() == .EINTR
-			continue
-		}
-		good = write_all(target, chunk[:got])
-	}
+	good := copy_fd(source, target)
+	times := [2]posix.timespec{{tv_nsec = posix.UTIME_OMIT}, st.st_mtim}
+	if good && posix.futimens(target, &times) != .OK {good = false}
 	if posix.close(target) != .OK {good = false}
 	if !good {remove_file(to)}
 	return good
+}
+
+// The real index held by git's own lock file, so no git writer can change it
+// between a comparison and the install of its successor. lock and index are
+// borrowed until the release.
+@(private)
+Index_Lock :: struct {
+	fd:          posix.FD, // the lock file, -1 once closed
+	dev, ino:    u64,
+	held:        bool, // the lock name is ours to remove
+	lock, index: string,
+}
+
+// Creates the lock file exclusively. False when it exists or cannot be made. A
+// lock of another writer is never touched.
+@(private)
+index_lock_take :: proc(index, lock: string) -> (l: Index_Lock, ok: bool) {
+	buf: [2100]u8
+	cpath := c_name(buf[:], lock) or_return
+	fd := posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	if fd < 0 {return}
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK {
+		posix.unlink(cpath)
+		posix.close(fd)
+		return
+	}
+	seen := seen_of(st)
+	return {fd = fd, dev = seen.dev, ino = seen.ino, held = true, lock = lock, index = index}, true
+}
+
+// The lock git takes before it writes a ref or HEAD, as an Index_Lock that
+// installs nothing. A packed ref can have no directory for its loose form, so
+// the ones below common_dir are made. One attempt; a lock that exists refuses.
+@(private)
+ref_lock_take :: proc(common_dir, lock: string) -> (l: Index_Lock, ok: bool) {
+	for i in len(common_dir) + 1 ..< len(lock) {
+		if lock[i] != '/' {continue}
+		buf: [2100]u8
+		dir := c_name(buf[:], lock[:i]) or_return
+		every := posix.mode_t{.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP, .IROTH, .IWOTH, .IXOTH}
+		if posix.mkdir(dir, every) != .OK && posix.errno() != .EEXIST {return}
+	}
+	return index_lock_take("", lock)
+}
+
+// The lock name still refers to the file this process created.
+@(private)
+index_lock_owned :: proc(l: ^Index_Lock) -> bool {
+	if !l.held {return false}
+	buf: [2100]u8
+	cpath, ok := c_name(buf[:], l.lock)
+	st: posix.stat_t
+	if !ok || posix.lstat(cpath, &st) != .OK {return false}
+	seen := seen_of(st)
+	return seen.dev == l.dev && seen.ino == l.ino
+}
+
+// Writes the successor into the lock file and renames it over the index, which
+// keeps its permission bits. On false the index is unchanged.
+@(private)
+index_lock_install :: proc(l: ^Index_Lock, successor: string) -> bool {
+	if l.fd < 0 || !index_lock_owned(l) {return false}
+	source_buf, lock_buf, index_buf: [2100]u8
+	source_path, ok1 := c_name(source_buf[:], successor)
+	lock_path, ok2 := c_name(lock_buf[:], l.lock)
+	index_path, ok3 := c_name(index_buf[:], l.index)
+	if !ok1 || !ok2 || !ok3 {return false}
+	source := posix.open(source_path, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if source < 0 {return false}
+	defer posix.close(source)
+	if !copy_fd(source, l.fd) {return false}
+	st: posix.stat_t
+	if posix.lstat(index_path, &st) == .OK {
+		bits := transmute(posix._mode_t)st.st_mode & 0o777
+		if posix.fchmod(l.fd, transmute(posix.mode_t)bits) != .OK {return false}
+	}
+	if posix.fsync(l.fd) != .OK {return false}
+	closed := posix.close(l.fd)
+	l.fd = -1
+	if closed != .OK || !index_lock_owned(l) {return false}
+	if posix.renameat(posix.AT_FDCWD, lock_path, posix.AT_FDCWD, index_path) != .OK {return false}
+	l.held = false
+	return true
+}
+
+// Removes the lock if it is still ours. Safe after an install.
+@(private)
+index_lock_release :: proc(l: ^Index_Lock) {
+	if index_lock_owned(l) {remove_file(l.lock)}
+	if l.fd >= 0 {posix.close(l.fd)}
+	l^ = {fd = -1}
 }

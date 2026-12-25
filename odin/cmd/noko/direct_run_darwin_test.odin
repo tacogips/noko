@@ -6,7 +6,115 @@ package main
 // refused or decoded before any file, catalog, store or process is opened.
 
 import directrun "../../directrun"
+import runhome "../../runhome"
+import runhost "../../runhost"
+import "base:runtime"
+import "core:fmt"
+import "core:mem"
+import "core:os"
+import "core:sys/posix"
 import "core:testing"
+
+// Refuses the allocations of one size and counts them.
+@(private = "file")
+Refusal :: struct {
+	size, refused: int,
+}
+
+@(private = "file")
+refuse_size :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	r := (^Refusal)(data)
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == r.size {
+		r.refused += 1
+		return nil, .Out_Of_Memory
+	}
+	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A new private folder below the temporary directory, links resolved.
+@(private = "file")
+private_folder :: proc(t: ^testing.T, buf: ^[posix.PATH_MAX + 1]u8) -> (string, bool) {
+	made, err := os.make_directory_temp("", "noko-b039-*", context.temp_allocator)
+	if !testing.expect(t, err == nil) {return "", false}
+	source: [posix.PATH_MAX + 1]u8
+	copy(source[:posix.PATH_MAX], made)
+	resolved := posix.realpath(cstring(raw_data(source[:])), raw_data(buf[:]))
+	if !testing.expect(t, resolved != nil) {return "", false}
+	return string(resolved), true
+}
+
+@(private = "file")
+entries :: proc(t: ^testing.T, path: string) -> int {
+	found, err := os.read_all_directory_by_path(path, context.allocator)
+	if !testing.expect(t, err == nil) {return -1}
+	defer os.file_info_slice_delete(found, context.allocator)
+	return len(found)
+}
+
+@(test)
+direct_allocation_failures_refuse_before_any_effect :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	store, made := private_folder(t, &buf)
+	if !made {return}
+	// Both refusals precede the home folder and every catalog and store.
+	routes := [?][]string{
+		{"b039-absent-workflow"},
+		{"--store", store, "--run-id", "1", "--catalog-snapshot", "0123456789abcdef0123456789abcdef/w/1"},
+	}
+	for args in routes {
+		refusal := Refusal{size = size_of(Direct_Variables)}
+		previous := context.allocator
+		context.allocator = {procedure = refuse_size, data = &refusal}
+		code := direct_run_main(args)
+		context.allocator = previous
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, refusal.refused, 1)
+		testing.expect_value(t, entries(t, store), 0)
+	}
+}
+
+@(test)
+session_allocation_failures_refuse_before_any_effect :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	home, made := private_folder(t, &buf)
+	if !made {return}
+	n, failure := runhome.reserve(home)
+	if !testing.expect(t, failure.reason == .None && n == 1) {return}
+	// An empty private journal is enough for resume to reach its request.
+	path_buf: [runhome.MAX_NAME + posix.PATH_MAX]u8
+	run_path, rooted := runhome.root(home, n, path_buf[:])
+	if !testing.expect(t, rooted) {return}
+	// The store folder of run 1 is its number in sixteen hex digits.
+	store := fmt.tprintf("%s/%s", run_path, "0000000000000001")
+	if !testing.expect(t, os.make_directory(store, {.Read_User, .Write_User, .Execute_User}) == nil) {return}
+	journal := fmt.tprintf("%s/journal", store)
+	if !testing.expect(t, os.write_entire_file(journal, []u8{}, {.Read_User, .Write_User}) == nil) {return}
+	facts, inspected := runhome.inspect(home, n)
+	if !testing.expect(t, inspected.reason == .None && facts.private && facts.journal) {return}
+
+	Site :: struct {args: []string, size: int}
+	sites := [?]Site{
+		{{"list"}, size_of(runhost.Report)},
+		{{"latest"}, size_of(runhost.Report)},
+		{{"show", "1"}, size_of(runhost.Report)},
+		{{"resume", "1"}, 4 * size_of(string)},
+	}
+	for site in sites {
+		refusal := Refusal{size = site.size}
+		previous := context.allocator
+		context.allocator = {procedure = refuse_size, data = &refusal}
+		code := default_session_at(home, site.args)
+		context.allocator = previous
+		testing.expect_value(t, code, 1)
+		testing.expect_value(t, refusal.refused, 1)
+		testing.expect_value(t, entries(t, store), 1)
+		info, err := os.stat(journal, context.temp_allocator)
+		testing.expect(t, err == nil && info.size == 0)
+	}
+}
 
 @(private = "file")
 merged_value :: proc(v: ^Direct_Variables, name: string) -> string {

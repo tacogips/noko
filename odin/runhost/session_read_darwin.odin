@@ -278,7 +278,8 @@ session_read_observed :: proc(root: string, id: u64, observe: st.Observer, obser
   if !session_stream_matches(selected, summary, header, receipt, contract) {return {}, session_mismatch_reason(selected, summary, header, receipt, typed)}
   return receipt, .None
  }
- tracker := new(Read_Fold)
+ tracker, tracker_err := new(Read_Fold)
+ if tracker_err != nil {return {}, .IO}
  defer free(tracker)
  policy := sd.Policy{kind = binding_kind(&binding), fingerprint = fingerprint, limit = header.limit, deadline_ms = header.deadline_ms, stall_ms = header.stall_ms}
  if !sd.fold_init_contract(&tracker.fold, header, policy, contract == .V2, check.value.base_used) {return {}, .Bad_Result}

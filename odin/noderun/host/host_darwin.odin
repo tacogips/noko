@@ -385,12 +385,12 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 	}
 	verified := false
 	if cause == .Succeeded {
-		exported := runhost.root_result_export(state, id, capture_write, capture, r.a)
+		exported := runhost.root_result_export_confirmed(state, id, report.receipt, capture_write, capture, r.a)
 		verified = exported == .Written && capture.ok
 	}
 	// The receipt must still say the same after the output was captured.
 	again, reason := runhost.session_read(state, id)
-	stable := reason == .None && again.revision == report.revision && runhost.session_status(again).cause == report.cause
+	stable := reason == .None && again == report.receipt
 	outcome, has_output := nr.project({
 		confirmed = report.confirmed && stable,
 		same_run = report.same_run,

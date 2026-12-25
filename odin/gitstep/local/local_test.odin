@@ -88,6 +88,139 @@ files_are_reached_without_following_links :: proc(t: ^testing.T) {
 }
 
 @(test)
+the_index_lock_is_exclusive_and_installs_only_while_ours :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	index, lock, next := path_in(dir, "index"), path_in(dir, "index.lock"), path_in(dir, "next")
+	defer {
+		for name in ([?]string{"index", "index.lock", "next"}) {remove_file(path_in(dir, name))}
+		posix.rmdir(cpath(dir))
+	}
+	read :: proc(path: string) -> string {
+		data, found := read_bounded(path, 100, context.temp_allocator)
+		return string(data) if found == .Found else "-"
+	}
+	testing.expect(t, write_private(index, transmute([]u8)string("old")))
+	testing.expect(t, write_private(next, transmute([]u8)string("new")))
+
+	// A foreign lock refuses and stays as it is.
+	testing.expect(t, write_private(lock, transmute([]u8)string("theirs")))
+	_, taken := index_lock_take(index, lock)
+	testing.expect(t, !taken)
+	testing.expect_value(t, read(lock), "theirs")
+	remove_file(lock)
+
+	// A released lock leaves the index alone.
+	held, ok := index_lock_take(index, lock)
+	testing.expect(t, ok && exists(lock))
+	index_lock_release(&held)
+	testing.expect(t, !exists(lock))
+	testing.expect_value(t, read(index), "old")
+
+	// Ownership lost: nothing is installed and the new holder's lock stays.
+	held, ok = index_lock_take(index, lock)
+	testing.expect(t, ok)
+	remove_file(lock)
+	testing.expect(t, write_private(lock, transmute([]u8)string("theirs")))
+	testing.expect(t, !index_lock_install(&held, next))
+	index_lock_release(&held)
+	testing.expect_value(t, read(lock), "theirs")
+	testing.expect_value(t, read(index), "old")
+	remove_file(lock)
+
+	held, ok = index_lock_take(index, lock)
+	testing.expect(t, ok && index_lock_install(&held, next))
+	index_lock_release(&held)
+	testing.expect(t, !exists(lock))
+	testing.expect_value(t, read(index), "new")
+}
+
+@(private = "file")
+refuse_memory :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Free, .Free_All: return nil, nil
+	}
+	(^int)(data)^ += 1
+	return nil, .Out_Of_Memory
+}
+
+// The commit is published and no allocation succeeds from the sync on. The
+// evidence must still name exactly that commit, and the index stays.
+@(test)
+the_published_hash_survives_an_exhausted_allocator :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	index := path_in(dir, "index")
+	defer {
+		for name in ([?]string{"index", "index.lock", "HEAD.lock"}) {remove_file(path_in(dir, name))}
+		posix.rmdir(cpath(dir))
+	}
+	testing.expect(t, write_private(index, transmute([]u8)string("old")))
+	HEX :: "1234567890abcdef1234567890abcdef12345678"
+	oid, good := gs.oid_parse(HEX)
+	if !testing.expect(t, good) {return}
+	repo := Repo{git_dir = dir, common_dir = dir}
+	for later in ([2]bool{false, true}) {
+		asked := 0
+		r := Run{a = mem.Allocator{refuse_memory, &asked}}
+		c := Commit_Run{r = &r, at = {token = "0123"}, repo = &repo, branch = "refs/heads/main", updating = true}
+		p := sync_index(&c, oid, later, nil, nil)
+		testing.expect(t, asked > 0, "the allocator was never reached")
+		testing.expect_value(t, p, refuse(.Index_Not_Updated))
+		out: [512]u8
+		n, outcome := conclude(&c, 0, p, out[:])
+		testing.expect_value(t, outcome, Outcome.Refused)
+		text := string(out[:n])
+		testing.expectf(t, strings.contains(text, `"reason":"index_not_updated"`), "%s", text)
+		testing.expectf(t, strings.contains(text, `"commitHash":"1234567890abcdef1234567890abcdef12345678"`), "%s", text)
+		testing.expect(t, !exists(path_in(dir, "index.lock")) && !exists(path_in(dir, "HEAD.lock")))
+		data, found := read_bounded(index, 100, context.temp_allocator)
+		testing.expect(t, found == .Found && string(data) == "old")
+	}
+}
+
+@(test)
+a_ref_lock_is_exclusive_and_leaves_foreign_locks :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	head_lock := path_in(dir, "HEAD.lock")
+	// Neither directory exists yet, as for a ref that is only packed.
+	ref_lock := path_in(dir, "refs/heads/main.lock")
+	defer {
+		remove_file(head_lock)
+		remove_file(ref_lock)
+		for name in ([?]string{"refs/heads", "refs"}) {posix.rmdir(cpath(path_in(dir, name)))}
+		posix.rmdir(cpath(dir))
+	}
+	head_held, head_ok := ref_lock_take(dir, head_lock)
+	testing.expect(t, head_ok && exists(head_lock))
+	first, ok := ref_lock_take(dir, ref_lock)
+	testing.expect(t, ok && exists(ref_lock))
+	_, again := ref_lock_take(dir, ref_lock)
+	testing.expect(t, !again && index_lock_owned(&first))
+	index_lock_release(&first)
+	testing.expect(t, !exists(ref_lock))
+
+	// Half a pair: the foreign branch lock stays and ours is given up.
+	testing.expect(t, write_private(ref_lock, transmute([]u8)string("theirs")))
+	_, second := ref_lock_take(dir, ref_lock)
+	testing.expect(t, !second)
+	index_lock_release(&head_held)
+	testing.expect(t, !exists(head_lock))
+	data, found := read_bounded(ref_lock, 100, context.temp_allocator)
+	testing.expect(t, found == .Found && string(data) == "theirs")
+}
+
+@(test)
 a_repeated_attempt_reports_no_unknown_failure :: proc(t: ^testing.T) {
 	out: [256]u8
 	try :: proc(out: []u8, repeated, started, known, updating: bool, p: Problem) -> Outcome {

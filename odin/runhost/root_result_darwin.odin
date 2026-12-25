@@ -63,9 +63,12 @@ wipe_staged :: proc(s: ^Staged_Result, a: mem.Allocator) {
 	s^ = {}
 }
 
-// Collect evidence and stage the root bytes. Any failure returns no bytes.
+// Collect evidence and stage the root bytes. Any failure returns no bytes. With
+// `expected` the stored receipt must be that one in binding, run, chain,
+// revision and terminal, and every later check is made against the files of
+// this read.
 @(private)
-root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: Staged_Result, reason: st.Reason) {
+root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Receipt_Data = nil) -> (staged: Staged_Result, reason: st.Reason) {
 	if id == 0 {return {}, .Invalid}
 	root_fd, device, _, rr_reason := walk_root(root)
 	if rr_reason != .None {return {}, rr_reason}
@@ -93,6 +96,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 	receipt, info, pair_reason := session_pair_verified(host, device, &check, id)
 	if pair_reason != .None {return {}, pair_reason}
 	defer session_check_release(&check)
+	if expected != nil && receipt != expected^ {return {}, .Stale}
 	header := info.header
 	value := check.value
 	contract := check.contract
@@ -235,7 +239,20 @@ Result_Outcome :: enum u8 {Written, Empty, Unavailable, Write_Failed}
 // Stage, decide and emit. The writer is called at most once with the whole
 // verified slice. Denials call no writer and leak no data.
 root_result_export :: proc(root: string, id: u64, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
-	staged, reason := root_result_stage(root, id, a)
+	return root_result_emit(root, id, nil, write, wctx, a)
+}
+
+// The export for a caller that already confirmed one receipt of this run. Any
+// other stored receipt, also a valid one with the same id, revision and cause,
+// is refused before the writer is called.
+root_result_export_confirmed :: proc(root: string, id: u64, expected: Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
+	expected := expected
+	return root_result_emit(root, id, &expected, write, wctx, a)
+}
+
+@(private)
+root_result_emit :: proc(root: string, id: u64, expected: ^Receipt_Data, write: rr.Writer, wctx: rawptr, a: mem.Allocator) -> Result_Outcome {
+	staged, reason := root_result_stage(root, id, a, expected)
 	if reason != .None {return .Unavailable}
 	defer wipe_staged(&staged, a)
 	emitted, _ := rr.emit(staged.evidence, staged.data, write, wctx)

@@ -259,6 +259,27 @@ def guard_cases(consumer, work):
         expect(end["status"] == want and (want != "Ended" or end["kind"] == "Timed_Out"), name + " %r" % end)
         leader = [int(x) for x in wait_file(pids).split()]
         expect(group_gone(leader[:2]), name + " leaves no process of the group")
+    # A program that reads nothing keeps the input pipe full. Stop and the loss of
+    # the owner must both still end the guard and its group.
+    full = ["/bin/sh", "-c", 'echo "$$" > "$1"; exec /bin/sleep 100', "x"]
+    pids, flag = work / "full-stop.pids", work / "full-stop.flag"
+    threading.Thread(target=lambda: (wait_file(pids), flag.write_text(""))).start()
+    end, _ = run("full-stop", full + [str(pids)], stdin=b"q" * 190000, cancel=flag)
+    expect(end["status"] == "Cancelled", "stop with a full input pipe %r" % end)
+    expect(group_gone([int(wait_file(pids))]), "stop with a full input pipe leaves no process")
+    pids = work / "full-loss.pids"
+    (work / "full-loss.in").write_bytes(b"q" * 190000)
+    (work / "full-loss.json").write_text(json.dumps(
+        {"argv": full + [str(pids)], "cwd": str(work), "env": [], "stdin_file": str(work / "full-loss.in"),
+         "out_file": "", "timeout_ms": 90000, "grace_ms": 500, "cancel_file": ""}))
+    owner = subprocess.Popen([consumer, "run", str(work / "full-loss.json")],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        leader = int(wait_file(pids))
+    finally:
+        owner.kill()
+        owner.wait(timeout=TIMEOUT)
+    expect(group_gone([leader]), "owner loss with a full input pipe leaves no process")
 
 
 # ---------------------------------------------------------------- runs

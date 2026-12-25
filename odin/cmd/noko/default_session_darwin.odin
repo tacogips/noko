@@ -61,6 +61,12 @@ session_usage :: proc() -> int {
 }
 
 @(private = "file")
+session_memory :: proc() -> int {
+	default_say(SESSION_PREFIX, "error: out of memory")
+	return 1
+}
+
+@(private = "file")
 session_parse_state :: proc "contextless" (text: string) -> (runhome.State, bool) {
 	for state in runhome.State {
 		if runhome.state_name(state) == text {return state, true}
@@ -225,7 +231,8 @@ session_listing :: proc(home, verb: string, o: ^Session_Options) -> int {
 	if failure.reason != .None {return default_runs_failure(SESSION_PREFIX, failure)}
 	latest := verb == "latest"
 	limit := 1 if latest else o.limit
-	report := new(runhost.Report)
+	report, report_err := new(runhost.Report)
+	if report_err != nil {return session_memory()}
 	defer free(report)
 	b := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&b)
@@ -283,7 +290,8 @@ session_entry :: proc(home: string, n: u64, text: string) -> (facts: runhome.Fac
 session_show :: proc(home: string, n: u64, text: string, o: ^Session_Options) -> int {
 	_, code := session_entry(home, n, text)
 	if code != 0 {return code}
-	report := new(runhost.Report)
+	report, report_err := new(runhost.Report)
+	if report_err != nil {return session_memory()}
 	defer free(report)
 	row, present := session_row(home, n, report)
 	if !present {
@@ -348,7 +356,8 @@ session_resume :: proc(home: string, n: u64, args: []string) -> int {
 		default_say(SESSION_PREFIX, "the run folder path is too long")
 		return 1
 	}
-	request := make([]string, len(args) + 2, context.allocator)
+	request, request_err := make([]string, len(args) + 2, context.allocator)
+	if request_err != nil {return session_memory()}
 	defer delete(request)
 	request[0], request[1], request[2], request[3] = "--store", path, "--run-id", args[1]
 	copy(request[4:], args[2:])
@@ -362,6 +371,11 @@ default_session_main :: proc(args: []string) -> int {
 		default_no_home_say(SESSION_PREFIX)
 		return 2
 	}
+	return default_session_at(home, args)
+}
+
+// The same over a named home folder, which the tests make private.
+default_session_at :: proc(home: string, args: []string) -> int {
 	verb := args[0]
 	if verb == "resume" {
 		n, ok := runhome.number_of(args[1])
