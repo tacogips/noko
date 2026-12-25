@@ -290,11 +290,11 @@ window_complete :: proc(s: ^Workspace, c: ^Window_Cache, env: Window_Env, shape:
 
 	text: string
 	if outcome == .Success {
-		switch fr.plan_node_kind(plan, t.step) {
+		#partial switch fr.plan_node_kind(plan, t.step) {
 		case .Agent:
 			if fr.text_valid(data) {text = string(data)}
 			else {outcome = .Failed}
-		case .Command: return false // no window run holds a command
+		case: return false // no window run holds a command or gated step
 		case .Fail: outcome = .Failed
 		case .Literal: text = fr.plan_literal(plan, t.step)
 		case .Pass:

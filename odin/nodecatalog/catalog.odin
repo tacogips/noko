@@ -86,6 +86,8 @@ kind_id :: proc(kind: fp.Node_Kind) -> string {
 	case .Fail:    return "fail"
 	case .Agent:   return "agent"
 	case .Command: return "command"
+	case .Sleep:   return "sleep"
+	case .Data:    return "data"
 	}
 	return ""
 }
@@ -254,11 +256,11 @@ add_package :: proc(c: ^Collector, registry, name, directory: string, ids: []str
 // Executable built-in kinds of this version.
 add_builtins :: proc(c: ^Collector) -> bool {
 	for kind in fp.Node_Kind {
-		// A command step runs only inside a durable run, so it is not a node
-		// that can be run on its own.
-		if kind == .Command {continue}
-		if !add(c, kind_id(kind), .Builtin) {
-			return false
+		// Only these are listed. Command, sleep and data steps belong to a
+		// durable run, and `node run` takes operation ids, not their kinds.
+		#partial switch kind {
+		case .Literal, .Pass, .Fail, .Agent:
+			if !add(c, kind_id(kind), .Builtin) {return false}
 		}
 	}
 	return c.phase == .Collecting

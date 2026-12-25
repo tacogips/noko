@@ -517,12 +517,13 @@ workflow_call_main :: proc(args: []string) -> int {
 	defer _ = posix.close(posix.FD(store))
 
 	route: decide.Route
-	switch node.kind {
+	#partial switch node.kind {
 	case .Literal: route = .Literal
 	case .Pass: route = .Pass
 	case .Fail: route = .Fail
 	case .Agent: route = .Agent
 	case .Command: return fail_direct(1, CALL_COMMAND, "command steps need a durable run")
+	case: return fail_direct(1, CALL_COMMAND, "this step kind needs a durable run")
 	}
 	if summary.agents > 0 {route = .Agent}
 

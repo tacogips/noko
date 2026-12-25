@@ -31,7 +31,7 @@ result_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int,
 	if c == nil || c.host_fd < 0 {
 		return fail(dst, .Missing_Result)
 	}
-	if key.identity != c.identity || ref.size == 0 || ref.size > fr.MAX_TEXT_BYTES ||
+	if key.identity != c.identity || ref.size == 0 || ref.size > fr.MAX_RESULT_BYTES ||
 	   int(ref.size) > len(dst) || ref.hash == ([32]u8{}) {
 		return fail(dst, .Bad_Result)
 	}
@@ -51,7 +51,7 @@ result_reader :: proc(ctx: rawptr, key: rs.Key, ref: rs.Ref, dst: []u8) -> (int,
 	case:
 		return fail(dst, .Bad_Result)
 	}
-	if n != int(ref.size) || sha256(dst[:n]) != ref.hash || !fr.text_valid(dst[:n]) {
+	if n != int(ref.size) || sha256(dst[:n]) != ref.hash || !fr.text_ok(dst[:n], fr.MAX_RESULT_BYTES) {
 		return fail(dst, .Bad_Result)
 	}
 	return n, .None
@@ -65,7 +65,7 @@ stage_result :: proc(ctx: ^Result_Ctx, key: rs.Key, ref: rs.Ref, data: []u8) -> 
 	if ctx == nil || ctx.host_fd < 0 {
 		return .IO
 	}
-	if ref_of(data) != ref || !fr.text_valid(data) {
+	if ref_of(data) != ref || !fr.text_ok(data, fr.MAX_RESULT_BYTES) {
 		return .Bad_Result
 	}
 	name_arr := result_name(key, ref)
@@ -73,7 +73,7 @@ stage_result :: proc(ctx: ^Result_Ctx, key: rs.Key, ref: rs.Ref, data: []u8) -> 
 	reason := write_immutable(ctx.host_fd, name, data, ctx.device)
 	if reason == .Stale {
 		// Exclusive creation collided: accept only identical staged bytes.
-		buf: [fr.MAX_TEXT_BYTES]u8
+		buf: [fr.MAX_RESULT_BYTES]u8
 		n, rerr := read_private_file(ctx.host_fd, name, buf[:], int(ref.size), ctx.device)
 		if rerr == .None && n == len(data) {
 			same := true

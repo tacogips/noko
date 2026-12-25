@@ -37,7 +37,7 @@ def copy_tree(dst):
     """Copy only the replayed package and its local imports. No links."""
     if dst.exists():
         shutil.rmtree(dst)
-    for name in ("noderun", "flowplan", "agentaccess"):
+    for name in ("noderun", "flowplan", "agentaccess", "datastep"):
         shutil.copytree(ROOT / "odin" / name, dst / "odin" / name)
 
 

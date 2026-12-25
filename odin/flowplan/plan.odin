@@ -12,6 +12,7 @@ Capabilities :: struct {
 	dependencies: []string,
 	agent: bool,
 	command: bool,
+	kinds: bit_set[Node_Kind; u16], // gated kinds the caller can run; empty refuses them
 }
 
 @(private)
@@ -39,6 +40,8 @@ Backing :: struct {
 	envs: [MAX_PLAN_COMMAND_ENV]Command_Env_Span,
 	n_args, n_env: u32,
 	mode: Plan_Mode,
+	sleeps: [128]u32, // sleep nodes: durationMs
+	datas: [128]Data_Record, // data nodes only
 }
 
 #assert(size_of(Backing) <= 2*1024*1024)
@@ -114,6 +117,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 			b.access[i] = node_access(p,row)
 			if d := lower_command(p,b,i,obj); d.code != .None {return d}
 		}
+		if d := lower_kind(p,b,i,obj); d.code != .None {return d}
 		if d := add_requirements(p,b,obj); d.code != .None {return d}
 	}
 	for row,i in m.steps.rows[:m.steps.count] {
@@ -127,7 +131,7 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		if err.has_related {d.related = locate(s,err.related)}
 		return d
 	}
-	return {}
+	return check_data(p,b)
 }
 
 // The effective level of the final record of one agent node. A derived layer
@@ -233,6 +237,12 @@ admit :: proc(p: ^Plan, caps: Capabilities) -> Diagnostic {
 	if !caps.command {
 		for st,i in b.graph.steps[:b.graph.n_steps] {
 			if b.graph.nodes[st.node].kind == .Command {return {code=.Denied,denial=.Command,phase=.Admission,at=b.steps[i].at}}
+		}
+	}
+	for st,i in b.graph.steps[:b.graph.n_steps] {
+		kind := b.graph.nodes[st.node].kind
+		if kind_rules(kind).gated && kind not_in caps.kinds {
+			return {code=.Denied,denial=.Kind,phase=.Admission,at=b.steps[i].at}
 		}
 	}
 	return {}

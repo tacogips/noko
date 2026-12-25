@@ -260,7 +260,7 @@ View :: struct {
 	// "agentAccess" of the applied plan, empty for a plan without agents.
 	agent_access:    [ACCESS_JSON_MAX]u8,
 	agent_access_n:  int,
-	// The report of a failed command, without its output.
+	// The report of a failed command or data step, without its output.
 	failures:        [fr.MAX_CONCURRENCY]Command_Failure,
 	failure_count:   int,
 	v2:              bool,
@@ -273,7 +273,8 @@ COMMAND_METADATA_BYTES :: 192
 
 Command_Failure :: struct {
 	key:  rs.Key,
-	text: [COMMAND_METADATA_BYTES]u8,
+	kind: fr.Node_Kind,
+	text: [COMMAND_METADATA_BYTES + 1]u8, // room for the closing brace
 	n:    int,
 }
 

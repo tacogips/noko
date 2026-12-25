@@ -69,13 +69,16 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 	outcome := r.event.outcome
 	text: string
 	if outcome == .Success {
-		switch fr.plan_node_kind(plan, t.step) {
-		case .Agent, .Command:
-			if fr.text_valid(data) {text = string(data)}
+		kind := fr.plan_node_kind(plan, t.step)
+		if fr.kind_traits(kind).recorded {
+			if fr.result_valid(kind, t.wave, data) {text = string(data)}
 			else {outcome = .Failed}
-		case .Fail: outcome = .Failed
-		case .Literal: text = fr.plan_literal(plan, t.step)
-		case .Pass: text = input_for(s, plan, t)
+		} else {
+			#partial switch kind {
+			case .Fail: outcome = .Failed
+			case .Literal: text = fr.plan_literal(plan, t.step)
+			case .Pass: text = input_for(s, plan, t)
+			}
 		}
 		r.event.outcome = outcome
 	}
@@ -94,10 +97,10 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 		case .Lost, .Success, .None: return false
 		}
 		if !fr.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
-		// A failed command keeps its report as evidence. It is neither an input
-		// nor a sink.
+		// A failed command or data step keeps its report as evidence. It is neither
+		// an input nor a sink.
 		evidence: Ref
-		if r.event.outcome == .Failed && fr.plan_node_kind(plan, t.step) == .Command && len(data) > 0 && fr.text_valid(data) {
+		if r.event.outcome == .Failed && fr.kind_traits(fr.plan_node_kind(plan, t.step)).evidence && len(data) > 0 && fr.text_valid(data) {
 			evidence = result_ref(data)
 			if evidence.hash == ([32]u8{}) {return false}
 		}
@@ -183,8 +186,9 @@ check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -
 		if c.op == .Complete && c.outcome == .Success && fr.plan_node_kind(plan, c.key.ticket.step) == .Fail {return 0, .Invalid}
 		if len(c.payload) != 0 {
 			kind := fr.plan_node_kind(plan, c.key.ticket.step)
-			evidence := c.outcome == .Failed && kind == .Command && fr.text_valid(c.payload)
-			if !evidence && (c.outcome != .Success || kind != .Agent && kind != .Command) {return 0, .Invalid}
+			traits := fr.kind_traits(kind)
+			evidence := c.outcome == .Failed && traits.evidence && fr.text_valid(c.payload)
+			if !evidence && (c.outcome != .Success || !traits.recorded) {return 0, .Invalid}
 		}
 		return i, .Prepared
 	}

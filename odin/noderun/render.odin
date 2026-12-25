@@ -1,9 +1,10 @@
 package noderun
 
+import ds "../datastep"
 import fpl "../flowplan"
 import "core:mem"
 
-MAX_OUTPUT_BYTES :: 32 << 10
+MAX_OUTPUT_BYTES :: 128 << 10 // a data result is up to 64 KiB
 
 @(private)
 status_name :: proc "contextless" (o: Outcome) -> string {
@@ -34,7 +35,7 @@ put_u64 :: proc(o: ^Out, v: u64) {
 
 // Project a confirmed outcome into `dst`. `bytes` is the verified sink output
 // and is read only for a completed run. A literal is always a JSON string.
-// A pass must parse as an object. The result is all or nothing.
+// Pass, sleep and data must parse as an object. The result is all or nothing.
 render :: proc(
 	outcome: Outcome, kind: fpl.Node_Kind, id: u64, json_mode: bool, bytes: []u8,
 	dst: []u8, a: mem.Allocator,
@@ -44,9 +45,11 @@ render :: proc(
 	}
 	doc: Doc
 	defer json_destroy(&doc)
-	has_object := outcome == .Completed && kind == .Pass
+	has_object := outcome == .Completed && (kind == .Pass || kind == .Sleep || kind == .Data)
 	if has_object {
-		switch json_parse(&doc, bytes, a) {
+		// A data result nests deeper than an input may: templates embed values.
+		depth := ds.MAX_VALUE_DEPTH if kind == .Data else MAX_DEPTH
+		switch json_parse(&doc, bytes, a, depth) {
 		case .None:
 		case .Invalid, .Limit: return 0, .Execution
 		case .Out_Of_Memory: return 0, .Out_Of_Memory

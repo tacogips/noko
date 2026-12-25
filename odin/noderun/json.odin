@@ -45,6 +45,7 @@ Reader :: struct {
 	src: []u8,
 	at:  int,
 	doc: ^Doc,
+	max_depth: int,
 }
 
 @(private)
@@ -61,7 +62,7 @@ json_destroy :: proc(doc: ^Doc) {
 
 // Node 0 is the root. On any error the document is released.
 @(private)
-json_parse :: proc(doc: ^Doc, src: []u8, a: mem.Allocator) -> Json_Error {
+json_parse :: proc(doc: ^Doc, src: []u8, a: mem.Allocator, max_depth := MAX_DEPTH) -> Json_Error {
 	doc^ = {a = a}
 	if len(src) == 0 || !utf8.valid_string(string(src)) {
 		return .Invalid
@@ -77,7 +78,7 @@ json_parse :: proc(doc: ^Doc, src: []u8, a: mem.Allocator) -> Json_Error {
 		return .Out_Of_Memory
 	}
 	doc.nodes = nodes
-	r := Reader{src = src, doc = doc}
+	r := Reader{src = src, doc = doc, max_depth = max_depth}
 	_, err := read_value(&r, 0)
 	if err == .None {
 		skip_space(&r)
@@ -287,7 +288,7 @@ read_string :: proc(r: ^Reader) -> (string, Json_Error) {
 
 @(private)
 read_container :: proc(r: ^Reader, depth: int, kind: Kind) -> (index: int, err: Json_Error) {
-	if depth > MAX_DEPTH {
+	if depth > r.max_depth {
 		return 0, .Limit
 	}
 	r.at += 1

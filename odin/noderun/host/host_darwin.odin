@@ -39,7 +39,7 @@ Run :: struct {
 
 @(private)
 Capture :: struct {
-	buf: [nr.MAX_LITERAL_BYTES]u8,
+	buf: [fr.MAX_RESULT_BYTES]u8,
 	n:   int,
 	ok:  bool,
 }
@@ -374,11 +374,18 @@ execute_prepared :: proc(r: ^Run, req: ^nr.Request, prepared: ^nr.Prepared) -> i
 	}
 
 	cause := cause_of(report.cause)
-	capture: Capture
-	defer mem.zero_explicit(&capture, size_of(Capture))
+	// Too large for the stack.
+	capture, cerr := new(Capture, r.a)
+	if cerr != nil {
+		return fail(r, .Out_Of_Memory, "")
+	}
+	defer {
+		mem.zero_explicit(capture, size_of(Capture))
+		free(capture, r.a)
+	}
 	verified := false
 	if cause == .Succeeded {
-		exported := runhost.root_result_export(state, id, capture_write, &capture, r.a)
+		exported := runhost.root_result_export(state, id, capture_write, capture, r.a)
 		verified = exported == .Written && capture.ok
 	}
 	// The receipt must still say the same after the output was captured.

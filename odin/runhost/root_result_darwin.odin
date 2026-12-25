@@ -186,7 +186,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator) -> (staged: S
 root_result_recheck :: proc(check: ^Session_Read_Check, host: i32, device: u64, header: rs.Header, source: []u8, trace: ^Result_Trace) -> bool {
 	sn, sreason := read_private_file(host, "source", source, 0, device)
 	if sreason != .None || sha256(source[:sn]) != header.identity.definition {return false}
-	buf: [fr.MAX_TEXT_BYTES]u8
+	buf: [fr.MAX_RESULT_BYTES]u8
 	defer mem.zero_explicit(raw_data(buf[:]), len(buf))
 	for i in 0 ..< trace.n {
 		n, reason := result_reader(&trace.inner, trace.keys[i], trace.refs[i], buf[:])

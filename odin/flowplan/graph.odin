@@ -3,7 +3,17 @@ package flowplan
 Node_Index :: distinct u32
 Step_Index :: distinct u32
 Edge_Index :: distinct u32
-Node_Kind :: enum u8 {Literal, Pass, Fail, Agent, Command}
+// Tags are fixed: a tag is never renumbered or reused. Sibling slices take the
+// reserved numbers of docs/migration/noko-data-steps.md section 4.1.
+Node_Kind :: enum u8 {
+	Literal = 0,
+	Pass    = 1,
+	Fail    = 2,
+	Agent   = 3,
+	Command = 4,
+	Sleep   = 5,
+	Data    = 6,
+}
 Step_Role :: enum u8 {Ordinary, Worker, Join}
 Route_Kind :: enum u8 {Finish, Local, Branch, Fanout}
 Projection :: enum u8 {Incoming, Prefix, Constant}
@@ -113,6 +123,8 @@ node_kind :: proc(s: ^Schema, token: u32) -> Node_Kind {
 	case "agent": return .Agent
 	case "fail": return .Fail
 	case "command": return .Command
+	case "sleep": return .Sleep
+	case "data": return .Data
 	}
 	unreachable()
 }
@@ -295,11 +307,11 @@ check_policy :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 			if st.route != .Local && st.route != .Branch {continue}
 			node := g.nodes[st.node]
 			bound: u32
-			switch node.kind {
+			#partial switch node.kind {
 			case .Literal: bound = node.text.size
 			case .Pass: bound = st.incoming
-			case .Agent, .Command: bound = 4096
 			case .Fail: continue
+			case: bound = kind_rules(node.kind).bound
 			}
 			for j in 0..<(2 if st.route == .Branch else 1) {
 				dest := g.edges[st.first+Edge_Index(j)].destination
@@ -383,7 +395,7 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 		}
 		kind := g.nodes[st.node].kind
 		if st.role == .Worker && st.route != .Finish ||
-		   st.role == .Join && kind != .Pass && kind != .Agent && kind != .Command {
+		   st.role == .Join && !kind_rules(kind).join {
 			return graph_fault(s,.Role_Conflict,row.decl.token,steps[st.owner].decl.token)
 		}
 	}
@@ -395,7 +407,7 @@ resolve_graph :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 	for row,i in steps {
 		st := &g.steps[i]
 		if input := lookup_member(s,row.decl.token,"input"); input != 0 {
-			if k := g.nodes[st.node].kind; k != .Agent && k != .Command {return graph_fault(s,.Unsupported,input)}
+			if !kind_rules(g.nodes[st.node].kind).input {return graph_fault(s,.Unsupported,input)}
 			tag := decoded(s,lookup_member(s,input,"kind"))
 			if tag != "incoming" {
 				st.projection = .Prefix if tag == "prefix" else .Constant

@@ -9,6 +9,7 @@ import fr "../../flowrun"
 #assert(fr.MAX_NODES == 128 && fr.MAX_STEPS == 128 && fr.MAX_ITEMS == 8 &&
 	fr.MAX_CONCURRENCY == 2 && fr.MAX_BUDGET == 256 &&
 	fr.MAX_JOINED_BYTES == 196633 && fr.MAX_TEXT_BYTES == 4096)
+#assert(fp.MAX_SLEEP_MS == fr.MAX_DEADLINE_MS && fr.MAX_RESULT_BYTES == 65536)
 
 @(private)
 POOL_LIMIT :: 2 * 128 * 128 + (128 + 256 + 256 * 8) * 4096 + fp.QUESTION_MAX_PROMPT
@@ -82,6 +83,8 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			c, known := fp.command(source, fp.Node_Index(i))
 			if !known {release_view(&v); return v, .Internal}
 			p.nodes[i].repeatable = c.repeatable
+		case .Sleep: p.nodes[i].kind = .Sleep
+		case .Data: p.nodes[i].kind = .Data
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -145,6 +148,9 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			case .Finish: unreachable()
 			}
 		}
+	}
+	for row in p.steps[:p.n_steps] {
+		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
 	}
 	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None

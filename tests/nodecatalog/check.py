@@ -362,11 +362,17 @@ def boundaries():
     core = (ROOT / "odin/nodecatalog/catalog.odin").read_text()
     spelled = sorted(re.findall(r'case \.\w+:\s+return "(\w+)"', core))
     grammar = (ROOT / "odin/flowplan/graph.odin").read_text()
-    admitted = sorted(re.findall(r'case "(\w+)": return \.(?:Literal|Pass|Fail|Agent)', grammar))
+    admitted = sorted(word for word, name in re.findall(r'case "(\w+)": return \.(\w+)', grammar) if word == name.lower())
     runner = re.search(r"Node_Kind :: enum u8 \{(.*?)\}", (ROOT / "odin/flowrun/plan.odin").read_text(), re.S)
     executed = sorted(name.lower() for name in re.findall(r"^\s*(\w+)", re.sub(r"//.*", "", runner[1]).replace(",", "\n"), re.M))
-    require(spelled == admitted == BUILTINS, ("kind spellings", spelled, admitted))
-    require(executed == BUILTINS, ("flowrun kinds", executed))
+    require(spelled == admitted == executed, ("kind spellings", spelled, admitted, executed))
+    # The kinds add_builtins lists are the built-in ids.
+    body = core[core.index("add_builtins ::"):]
+    listed = re.search(r"case ([^:]+):\n\s+if !add\(", body)
+    require(listed is not None, "add_builtins case list")
+    added = sorted(name.strip().lstrip(".").lower() for name in listed[1].split(","))
+    require(added == BUILTINS, ("built-in kinds", added))
+    require(set(BUILTINS) <= set(executed), ("flowrun kinds", executed))
     main = (ROOT / "odin/cmd/noko/main.odin").read_text().splitlines()
     require(sum("node_catalog_main(" in line for line in main) == 1, "exactly one dispatch hook")
     # Near misses reach the agent fallback, so the guard is checked here and

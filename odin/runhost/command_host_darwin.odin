@@ -202,25 +202,27 @@ command_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	}
 }
 
-// The report of a failed command, without its output, for every view.
+// The report of a failed step, without its output, for every view.
 @(private)
 fill_command_failures :: proc(s: ^Session, v: ^View) {
-	if !s.header.commands {return}
+	if !s.header.commands || s.plan == nil {return}
 	for i in 0 ..< v.receipt_count {
 		r := v.receipts[i]
 		if r.disposition != .Failure || r.output.size == 0 || r.output.size > fr.MAX_TEXT_BYTES ||
-		   v.failure_count >= len(v.failures) {
+		   v.failure_count >= len(v.failures) || int(r.ticket.step) >= s.plan.n_steps {
 			continue
 		}
 		key := rs.Key{identity = v.identity, ticket = r.ticket, attempt = r.attempt}
 		buf: [fr.MAX_TEXT_BYTES]u8
 		n, reason := result_reader(&s.result_ctx, key, r.output, buf[:])
 		if reason != .None || n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {continue}
-		prefix, ok := cr.report_metadata(buf[:n])
-		if !ok || len(prefix) > len(v.failures[0].text) {continue}
 		row := &v.failures[v.failure_count]
+		kind := fr.plan_node_kind(s.plan, r.ticket.step)
+		m, ok := step_failure_text(kind, buf[:n], row.text[:])
+		if !ok {continue}
 		row.key = key
-		row.n = copy(row.text[:], prefix)
+		row.kind = kind
+		row.n = m
 		v.failure_count += 1
 	}
 }

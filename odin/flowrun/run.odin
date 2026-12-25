@@ -109,7 +109,7 @@ Job :: struct {
 	usage:  Usage_Snapshot, // written by the worker before job_complete, read after join
 	nonlaunch: bool, // set only when no child was created; a proven nonlaunch is never a loss
 	recovery: bool, // set only by a successful recovery substitution
-	out:    [MAX_TEXT_BYTES]u8,
+	out:    [MAX_RESULT_BYTES]u8,
 	handle: rawptr, // host owned (thread record)
 	command: Command_Worker, // set only by effect_pool_begin_command
 	command_failed: bool, // the text is the failure report of a command
@@ -408,11 +408,11 @@ Runner :: struct {
 }
 
 // Worker side: copy the outcome into the job and publish it. A result larger
-// than one text is never published.
+// than the limit of its kind and wave is never published.
 job_complete :: proc(job: ^Job, status: Status, data: []u8) {
 	st := status
 	n := len(data)
-	if n > MAX_TEXT_BYTES {
+	if n > job_result_limit(job) {
 		st, n = .Failed, 0
 	}
 	if n > 0 {
@@ -427,7 +427,7 @@ job_complete :: proc(job: ^Job, status: Status, data: []u8) {
 // Verified adapter evidence: the worker published Ok within bounds. Callers
 // must still check text validity before treating bytes as successful text.
 job_verified :: proc(job: ^Job) -> bool {
-	return job != nil && job.verified && job.status == .Ok && job.n >= 0 && job.n <= MAX_TEXT_BYTES
+	return job != nil && job.verified && job.status == .Ok && job.n >= 0 && job.n <= job_result_limit(job)
 }
 
 // Full caller-authority validation used by every host before any effect.
@@ -663,15 +663,15 @@ dispatch :: proc(rn: ^Runner, t: Ticket) {
 	} else {
 		input = plan_item(p, rn.wave_src, t.item)
 	}
-	switch kind {
+	#partial switch kind {
 	case .Literal:
 		_ = settle(rn, Completion{ticket = t, status = .Ok, data = bytes_of(plan_literal(p, t.step))})
 	case .Pass:
 		_ = settle(rn, Completion{ticket = t, status = .Ok, data = bytes_of(input)})
 	case .Fail:
 		_ = settle(rn, Completion{ticket = t, status = .Failed})
-	case .Command:
-		// Admission refuses a command plan for every standalone run.
+	case:
+		// Admission refuses a command or gated step for every standalone run.
 		_ = settle(rn, Completion{ticket = t, status = .Internal})
 	case .Agent:
 		job := free_job(rn)

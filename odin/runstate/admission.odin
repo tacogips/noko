@@ -20,8 +20,10 @@ Header :: struct {
 	// The explicit one-repair opt-in of a monitored run. It admits Prompt_Reject
 	// and Prompt_Retry and refuses Replace_Reserve.
 	prompt_retry: bool,
-	// A run whose plan has a command step (journal header version 4). It never
-	// combines with the monitored, prompt repair or stall modes.
+	// A run whose plan has a versioned step kind: command, sleep or data (journal
+	// header version 4; see flowrun.plan_versioned). The name is kept so that
+	// sibling slices do not conflict. It never combines with the monitored,
+	// prompt repair or stall modes.
 	commands: bool,
 }
 

@@ -32,7 +32,7 @@ Schema :: struct {
 
 @(private)
 Fields :: struct {
-	values: [11]u32,
+	values: [24]u32,
 }
 
 @(private)
@@ -136,16 +136,26 @@ dependencies :: proc(s: ^Schema, i: u32) -> bool {
 
 @(private)
 schema_node :: proc(s: ^Schema, i: u32, row: ^Declaration) -> bool {
-	names := []string{"id","kind","text",agentaccess.KEY,"placement","role","requires","command"}
+	// The common members, then one member per kind from "command" on.
+	names: [24]string
+	names[0], names[1], names[2], names[3] = "id", "kind", "text", agentaccess.KEY
+	names[4], names[5], names[6] = "placement", "role", "requires"
+	used := 7
+	for name in KIND_NAMES[LEGACY_KINDS:] {
+		names[used] = name
+		used += 1
+	}
 	f: Fields
-	if !fields(s,i,names[:8 if s.commands else 7 if s.extended else 4],2,&f) {return false}
+	if !fields(s,i,names[:used if s.commands else 7 if s.extended else 4],2,&f) {return false}
 	id, kind, text, sandbox := f.values[0], f.values[1], f.values[2], f.values[3]
-	placement, role, deps, command := f.values[4], f.values[5], f.values[6], f.values[7]
-	kinds := []string{"literal","pass","fail","agent","command"}
-	if !id_field(s,id) || !choice(s,kind,kinds[:5 if s.commands else 4]) {return false}
-	if decoded(s,kind) == "command" {
-		if !required(s,i,command,"command") || !schema_command(s,command) {return false}
-	} else if command != 0 {return reject(s,command-1,.Unsupported)}
+	placement, role, deps := f.values[4], f.values[5], f.values[6]
+	if !id_field(s,id) || !choice(s,kind,KIND_NAMES[:len(KIND_NAMES) if s.commands else LEGACY_KINDS]) {return false}
+	for name, k in KIND_NAMES[LEGACY_KINDS:] {
+		value := f.values[7+k]
+		if decoded(s,kind) == name {
+			if !required(s,i,value,name) || !schema_kind_member(s,name,value) {return false}
+		} else if value != 0 {return reject(s,value-1,.Unsupported)}
+	}
 	if decoded(s,kind) == "literal" {
 		if !required(s,i,text,"text") || !schema_operand(s,text) {return false}
 	} else if text != 0 {return reject(s,text-1,.Unsupported)}
