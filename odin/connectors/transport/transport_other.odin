@@ -19,7 +19,7 @@ dialer_for :: proc(ctx: ^Hop_Ctx) -> http.Dialer {
 }
 
 @(private)
-part_create :: proc(p: ^Part, path: string) -> bool {
+part_create :: proc(p: ^Part, path: string, replace := false) -> bool {
 	return false
 }
 

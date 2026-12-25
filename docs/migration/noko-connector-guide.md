@@ -89,7 +89,7 @@ The refresh callback gets the stored `Grant`, posts to the token endpoint throug
 ## Paging, downloading, sending
 
 - **Pages:** `pager_open(&p, max_pages, max_bytes)`, then after each page `pager_advance(&p, next_cursor, u64(len(resp.body)))`. Go on only for `.More`. `.Cycle` and `.Limit` are errors, not the end.
-- **Download:** `transport.download(&client, request, path)` streams into a new `0600` file and renames it into place. The target must not exist. Success is `f.code == .None && status == 200`; any other status leaves no file.
+- **Download:** `transport.download(&client, request, path)` streams into a new `0600` file and renames it into place. The target must not exist, unless the last argument `replace` is true and the target is a regular file, which then stays whole until the new body is complete. Success is `f.code == .None && status == 200`; any other status leaves no file.
 - **Idempotent send:** set `Request.idempotency_key` to a value you stored before the first attempt, and `limits.attempts` above 1. Without a key, a POST is sent once.
 - **Redirects** are off by default. Turn them on only for reads that need them. The credential never follows to another authority.
 
@@ -140,3 +140,9 @@ It also creates drafts and, with `--allow-send`, sends (N35,
 `verify:gmail-write` has not been run.
 There is no Docs or Calendar connector (N36, N38). Linux and Windows report
 `Unsupported`.
+Only Google has a sign-in and commands to list and revoke accounts. The shipped
+`noko gmail` still refuses every read because it does not call `google.lease`
+yet (N34). `noko gdocs` reads Docs, Sheets and Drive (N36,
+`noko-gdocs-read.md`), but is not yet built or tried with a real account, and
+it cannot write them (N37). There is no Calendar connector (N38). Linux and
+Windows report `Unsupported`.

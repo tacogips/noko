@@ -215,13 +215,14 @@ perform :: proc(c: ^Client, r: Request) -> (Response, Failure) {
 }
 
 // Streams a 200 body into a new file at path (mode 0600). The target must not
-// exist. Any other status is returned with code None and leaves no file; any
-// other 2xx is Protocol.
-download :: proc(c: ^Client, r: Request, path: string) -> (bytes: u64, status: int, f: Failure) {
+// exist, unless replace is set and it is a regular file; it then stays whole
+// until the body is complete. Any other status is returned with code None and
+// leaves no file; any other 2xx is Protocol.
+download :: proc(c: ^Client, r: Request, path: string, replace := false) -> (bytes: u64, status: int, f: Failure) {
 	if !c.ready {return 0, 0, {code = .Invalid_Request}}
 	if r.stream != nil {return 0, 0, {code = .Invalid_Request}}
 	part: Part
-	if !part_create(&part, path) {return 0, 0, {code = .File}}
+	if !part_create(&part, path, replace) {return 0, 0, {code = .File}}
 	defer part_abort(&part)
 	resp, failure := run(c, r, part.fd)
 	defer response_destroy(&resp)

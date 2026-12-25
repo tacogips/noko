@@ -65,14 +65,12 @@ unreserved :: proc "contextless" (c: u8) -> bool {
 }
 
 // A bounded writer: a form or URL that does not fit fails as a whole.
-@(private)
 Writer :: struct {
 	buffer: []u8,
 	n:      int,
 	full:   bool,
 }
 
-@(private)
 put :: proc(w: ^Writer, text: string) {
 	if w.full || len(text) > len(w.buffer) - w.n {
 		w.full = true
@@ -82,7 +80,6 @@ put :: proc(w: ^Writer, text: string) {
 }
 
 // Percent encoding of RFC 3986.
-@(private)
 put_encoded :: proc(w: ^Writer, text: string) {
 	digits := "0123456789ABCDEF"
 	for i in 0 ..< len(text) {
@@ -97,7 +94,6 @@ put_encoded :: proc(w: ^Writer, text: string) {
 }
 
 // name=value, with "&" before it unless it is first.
-@(private)
 put_field :: proc(w: ^Writer, name, value: string, first := false) {
 	if !first {put(w, "&")}
 	put(w, name)
