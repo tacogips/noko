@@ -15,6 +15,9 @@ import select
 import sqlite3
 import subprocess
 from contextlib import ExitStack
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -33,7 +36,7 @@ def boundaries():
                                    "odin/definitionretention", "--forbid", "odin/cmd"])
     run("deps-retention-replay", ["python", "-B", edits.DEPS, "tests/definition_retention/replay", "--require",
                                   "odin/definitionretention", "--forbid", "odin/catalog", "--forbid", "odin/cmd"])
-    out = run("probe-retention-private", ["odin", "build", "tests/definition_retention/probe_private",
+    out = run("probe-retention-private", ["odin", "build", "tests/definition_retention/probe_private", *check_modes.plain(),
                                           "-max-error-count:20", f"-out:{RUN}/probe-retention"], expect=(1,))
     for name in PRIVATE:
         require(f"'{name}' is not exported by 'catalog'" in out, f"private name {name} was not refused")
@@ -51,7 +54,7 @@ def unit():
                   "retention_keep_bounds_hold_past_nine_versions",
                   "retention_respects_selections_and_current_grants",
                   "retention_damaged_history_fails_closed")), 9))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, count in suites:
             label = f"retention-unit-{Path(package).name}-{mode}"
             cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, f"-out:{RUN}/{label}"]
@@ -75,10 +78,10 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the retention witness traces are not exactly the named set")
     replay = RUN / "retention-replay"
-    run("retention-replay-build", ["odin", "build", "tests/definition_retention/replay", "-vet", f"-out:{replay}"])
+    run("retention-replay-build", ["odin", "build", "tests/definition_retention/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("retention-replay", [replay, *named])
     mutant = RUN / "retention-mutant"
-    run("retention-mutant-build", ["odin", "build", "tests/definition_retention/replay",
+    run("retention-mutant-build", ["odin", "build", "tests/definition_retention/replay", *check_modes.plain(),
                                    "-define:DEFINITION_RETENTION_MUTANT=unprotected_cursor", f"-out:{mutant}"])
     out = run("retention-mutant", [mutant, traces / "redo_removal_run.itf.json"], expect=(1,))
     require("step=4 field=removed" in out, "the cursor mutant did not diverge at step 4 on the removal")
@@ -266,7 +269,7 @@ def interrupted(probe, binary, consumer, stack):
 
 def processes():
     consumer = RUN / "retention-consumer"
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"retention-noko-{mode}"
         run(f"retention-build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                              "-vet-packages:main,definitionretention", *flags, f"-out:{binary}"])
@@ -276,10 +279,10 @@ def processes():
             scenario(str(binary), f"{consumer}-{mode}", stack)
         print(f"retention scenario {mode}: ok", flush=True)
     probe = RUN / "retention-noko-durability"
-    run("retention-build-probe", ["odin", "build", "odin/cmd/noko", "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
+    run("retention-build-probe", ["odin", "build", "odin/cmd/noko", *check_modes.plain(), "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
                                   f"-out:{probe}"])
     with ExitStack() as stack:
-        interrupted(str(probe), str(RUN / "retention-noko-speed"), f"{consumer}-speed", stack)
+        interrupted(str(probe), str(RUN / f"retention-noko-{check_modes.last('debug')}"), f"{consumer}-{check_modes.last('debug')}", stack)
     print("interrupted cleanup: ok", flush=True)
 
 

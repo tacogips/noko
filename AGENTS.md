@@ -9,8 +9,15 @@ trace under tests when it becomes a regression test.
 Use the homebrew-release skill for Odin CLI archives, GitHub Releases for
 Homebrew, tap formula updates and installation checks.
 
+Threads, `defer` cleanup, allocations and foreign callbacks follow the memory
+safety rules of the odin-coding skill, with details in `.agents/odin-safety/GUIDE.md`.
+Run `mise run verify:safety` after changing Odin code.
+
 For Odin package boundaries and dependency checks, use the
 [odin-package-design skill](.agents/skills/odin-package-design/SKILL.md).
+
+Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
+Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
 
 ## Temporary files
 

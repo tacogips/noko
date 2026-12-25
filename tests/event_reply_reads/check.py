@@ -15,10 +15,18 @@ import sqlite3
 import subprocess
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes
+
 os.umask(0o077)
 SCRATCH = Path(sys.argv[1]).resolve()
-BINARIES = [Path(a).resolve() for a in sys.argv[2:4]]
-CONSUMERS = [Path(a).resolve() for a in sys.argv[4:6]]
+if len(sys.argv) != 6:
+    raise SystemExit(__doc__)
+# An empty position is a mode that was not built; Path("") would be the working directory.
+BINARIES = [Path(a).resolve() for a in check_modes.given(tuple(sys.argv[2:4]))]
+CONSUMERS = [Path(a).resolve() for a in check_modes.given(tuple(sys.argv[4:6]))]
+if len(BINARIES) != len(CONSUMERS):
+    raise SystemExit("the executables and consumers were built in different modes")
 SECRET = "SECRET-SENTINEL"
 HELP_START = b"Usage: noko events {list|replies} [options]\n"
 INVALID = "the receipt log contains an invalid record"

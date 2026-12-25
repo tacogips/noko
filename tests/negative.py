@@ -6,6 +6,9 @@ import shutil
 from pathlib import Path
 
 from _port_base_common import Harness, TestFailure, eprint, load_states, main, raven, sed_first
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts"))
+import check_modes  # noqa: E402
 
 TRACE = (
     '{"states":[{"op":"init","value":0,"amount":0},{"op":"add","amount":{"#bigint":"5"},"value":5},'
@@ -18,7 +21,7 @@ def run() -> None:
     with Harness("test") as h:
         # The original relies on a Stage 1 .raven/replay; build an isolated copy instead.
         replay = h.path("replay")
-        h.run(["odin", "build", "replay", f"-out:{replay}"])
+        h.run(["odin", "build", "replay", *check_modes.plain(), f"-out:{replay}"])
         runner_env = {"RAVEN_RUNNER_BIN": replay}
 
         trace = h.path("fixture.itf.json")

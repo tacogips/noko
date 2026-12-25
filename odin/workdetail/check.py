@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "workdetail"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -105,7 +107,7 @@ for name, theorem in (("Guard", "control_guard"), ("End", "control_end")):
     require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes with an exact count.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/workdetail", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -113,7 +115,7 @@ for mode in ("none", "speed"):
             f"unit-{mode} did not run exactly {UNIT_TESTS} tests")
 
 # 4. The independent external consumer of the public decisions.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe = RUN / f"consumer-{mode}"
     built, _ = run(f"consumer-build-{mode}", ["odin", "build", "odin/workdetail/consumer", "-vet", f"-o:{mode}",
                                                 f"-out:{exe}"])
@@ -151,7 +153,7 @@ run("replay-deps", ["python", "-B", DEPS, "odin/workdetail/replay", "--require",
                     "--forbid", "odin/cmd", "--forbid", "odin/workcli", "--forbid", "odin/operator",
                     "--forbid", "odin/runhost"])
 exe = RUN / "replay"
-built, _ = run("build-replay", ["odin", "build", "odin/workdetail/replay", "-vet", "-vet-packages:main,workdetail,runtimesession",
+built, _ = run("build-replay", ["odin", "build", "odin/workdetail/replay", *check_modes.plain(), "-vet", "-vet-packages:main,workdetail,runtimesession",
                                 ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
@@ -232,7 +234,7 @@ if built:
     # named field of its named witness.
     for mutant, (witness, field) in MUTANTS.items():
         mexe = RUN / f"mutant-{mutant}"
-        built, _ = run(f"build-mutant-{mutant}", ["odin", "build", "odin/workdetail/replay", "-vet",
+        built, _ = run(f"build-mutant-{mutant}", ["odin", "build", "odin/workdetail/replay", *check_modes.plain(), "-vet",
                                                   "-vet-packages:main,workdetail,runtimesession", ATTR,
                                                   f"-define:WD_MUTANT={mutant}", f"-out:{mexe}"])
         if not built:

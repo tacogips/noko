@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/agenthook"
@@ -93,7 +95,7 @@ def main():
              forbid=["odin/hookcli", *effects])
 
     # Public import boundary.
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", "-vet", "-max-error-count:40",
+    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:40",
                                   f"-out:{work}/probe-private"], expect_fail=True)
     for package, names in PRIVATE_NAMES.items():
         for name in names:
@@ -123,7 +125,7 @@ def main():
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
     # Unit tests in checked and speed modes, bad memory fatal, exact counts.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         fixtures = work / f"fixtures-{mode}"
         fixtures.mkdir(mode=0o700)
         for package, count in UNIT_COUNTS.items():
@@ -136,7 +138,7 @@ def main():
             require(re.search(rf"Finished {count} tests\b", text), f"{package} test count changed")
 
     # The independent consumer of the public APIs.
-    run("consumer-build", ["odin", "build", TESTS / "consumer", "-vet", f"-out:{work}/consumer"])
+    run("consumer-build", ["odin", "build", TESTS / "consumer", *check_modes.plain(), "-vet", f"-out:{work}/consumer"])
     run("consumer", [work / "consumer"])
 
     # Quint: typecheck, deterministic witnesses, invariant and seeded traces.
@@ -163,7 +165,7 @@ def main():
 
     def build_replay(label, mutant=None):
         binary = work / ("replay-" + label)
-        argv = ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{binary}"]
+        argv = ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{binary}"]
         if mutant:
             argv.append(f"-define:AGENTHOOK_MUTANT={mutant}")
         run("replay-build-" + label, argv)
@@ -185,7 +187,7 @@ def main():
 
     # Real executables, debug and optimized, over private synthetic roots.
     binaries = []
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         noko = work / f"noko-{mode}"
         run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,hookcli,agenthook",
                                    f"-o:{mode}", *extra, f"-out:{noko}"])

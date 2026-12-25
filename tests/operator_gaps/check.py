@@ -21,6 +21,8 @@ import stat
 import subprocess
 import sys
 from contextlib import ExitStack
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -51,7 +53,7 @@ def unit():
         "import_batch_mixes_new_and_overwritten_atomically",
         "import_batch_refusals_write_nothing",
         "import_batch_allocation_failure_writes_nothing"))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, count in (("tests/operator_gaps/unit", "", 5), ("odin/catalog", catalog, 3)):
             label = f"unit-{Path(package).name}-{mode}"
             cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, f"-out:{RUN}/{label}"]
@@ -73,7 +75,7 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
     replay = RUN / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *named])
     return named
 
@@ -96,7 +98,7 @@ def mutants(named):
         require(text.count(clean) == 1, f"mutant {name} does not select exactly one site")
         target.write_text(text.replace(clean, broken))
         exe = RUN / f"replay-{name}"
-        run(f"build-{name}", ["odin", "build", copy / REPLAY, f"-out:{exe}"])
+        run(f"build-{name}", ["odin", "build", copy / REPLAY, *check_modes.plain(), f"-out:{exe}"])
         out = run(f"mutant-{name}", [exe, named[WITNESSES.index(witness)]], expect=(1,))
         require("STATE_MISMATCH" in out, f"mutant {name} did not diverge")
 
@@ -498,7 +500,7 @@ def processes(speed):
         run(f"build-{binary.name}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--",
                                      "odin", "build", "odin/cmd/noko", "-o:none", "-vet",
                                      "-vet-packages:main,workflowcli", *extra, f"-out:{binary}"])
-    for mode, binary in (("debug", str(debug)), ("speed", speed)):
+    for mode, binary in check_modes.select((("debug", str(debug)), ("speed", speed))):
         with ExitStack() as stack:
             for case in (export_case, round_trip, sources, overwrite, refusals, path_safety, export_failure):
                 case(binary, stack)

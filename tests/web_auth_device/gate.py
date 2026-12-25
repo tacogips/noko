@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = "tests/web_auth_device"
@@ -22,7 +24,7 @@ PACKAGE = "odin/webdevice"
 STORE = "odin/webdevice/local"
 MODEL = "odin/webdevice/model.qnt"
 PROOF = "odin/webdevice/proofs/DeviceAuth.lean"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 # package directory -> counted tests
 COUNTS = {PACKAGE: 7, STORE: 5, f"{TESTS}/routes": 3}
 RUNS = ["lifecycle", "wrongSecret", "doublePoll", "cancelled", "expiry", "approvedInfo", "rollback",
@@ -85,7 +87,7 @@ def main():
     if links != [f'foreign import sqlite "{HAKO}"']:
         sys.exit(f"the store links something else: {links}")
 
-    refused = run("private-probe", ["odin", "build", f"{TESTS}/probe_private", "-vet", "-max-error-count:20",
+    refused = run("private-probe", ["odin", "build", f"{TESTS}/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
                                     f"-out:{work}/probe-private"], fails=True)
     for name in PRIVATE:
         if f"'{name}' is not exported by" not in refused:
@@ -135,7 +137,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", f"{TESTS}/replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", f"{TESTS}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
     for name, (old, new, witness, row) in MUTANTS.items():
@@ -152,14 +154,14 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         source.write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", tree / TESTS / "replay", f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / TESTS / "replay", *check_modes.plain(), f"-out:{exe}"])
         trace = traces / f"{witness}_run.itf.json"
         output = run(f"mutant-{name}", [exe, trace], fails=True)
         if f"MISMATCH {trace} row {row} field " not in output:
             sys.exit(f"mutant {name} did not diverge at row {row}")
 
     approve = work / "approve"
-    run("approve-build", ["odin", "build", f"{TESTS}/approve", "-vet", f"-out:{approve}"])
+    run("approve-build", ["odin", "build", f"{TESTS}/approve", *check_modes.plain(), "-vet", f"-out:{approve}"])
     binaries = []
     for mode, option in MODES.items():
         (work / mode).mkdir()
@@ -167,6 +169,8 @@ def main():
                              "-vet-packages:main,webcli,webhost,localweb,webdevice,devicelocal", option,
                              f"-out:{work}/{mode}/noko"])
         binaries.append(work / mode / "noko")
+    if len(binaries) != len(MODES):
+        sys.exit("every selected build is required")
     fixtures = work / "http"
     fixtures.mkdir(mode=0o700)
     print(run("loopback", ["python", "-B", f"{TESTS}/check.py", fixtures, approve, *binaries]), end="")

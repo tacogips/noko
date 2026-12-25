@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -101,7 +103,7 @@ ok, out = run("lean", [".raven/raven", "lean", "prove", "odin/loopops/proofs/Loo
 require(ok and "warning:" not in out, "the proof has warnings")
 
 # 3. Unit tests with exact counts in checked and optimized modes.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     memory = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-o:{mode}"]
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/loopops", "-vet", *memory, f"-out:{RUN}/unit-{mode}"])
     require(ok and re.search(rf"Finished {UNIT_TESTS} tests", out) is not None,
@@ -128,7 +130,7 @@ if ok:
     except (ValueError, OSError) as exc:
         require(False, f"simulation validation: {exc}")
 
-replay = build("replay", "tests/loop_ops/replay", "-vet-packages:main,loopops")
+replay = build("replay", "tests/loop_ops/replay", "-vet-packages:main,loopops", *check_modes.plain())
 named = [traces / f"{n}_run.itf.json" for n in NAMED]
 require(all(p.is_file() for p in named) and len(list(traces.glob("*_run.itf.json"))) == len(NAMED),
         f"expected exactly {len(NAMED)} witness traces")
@@ -163,14 +165,15 @@ for name, (replacement, witness) in MUTANTS.items():
     if not require(hits == 1, f"mutant {name} matched {hits} lines"):
         continue
     exe = RUN / f"replay-{name}"
-    built, _ = run(f"build-mutant-{name}", ["odin", "build", base / "tests/loop_ops/replay", f"-out:{exe}"])
+    built, _ = run(f"build-mutant-{name}", ["odin", "build", base / "tests/loop_ops/replay", *check_modes.plain(), f"-out:{exe}"])
     if built:
         ok, out = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], expect=(1,))
         require(ok and "STATE_MISMATCH" in out, f"mutant {name} was not detected at {witness}")
 
 # 6. Real debug and speed executables over synthetic private stores.
-binaries = [build("noko-debug", "odin/cmd/noko", "-vet-packages:main,loopops", "-debug"),
-            build("noko-speed", "odin/cmd/noko", "-vet-packages:main,loopops", "-o:speed")]
+binaries = [build("noko-debug", "odin/cmd/noko", "-vet-packages:main,loopops", "-debug")]
+if check_modes.release():
+    binaries.append(build("noko-speed", "odin/cmd/noko", "-vet-packages:main,loopops", "-o:speed"))
 if all(binaries):
     scratch = Path(tempfile.mkdtemp(prefix="run.", dir=build_dir(ROOT)))
     try:

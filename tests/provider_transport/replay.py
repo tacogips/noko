@@ -30,6 +30,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 sys.dont_write_bytecode = True
 
@@ -48,7 +50,7 @@ WITNESS_SEED = 12345
 DEFAULT_SEEDS = (12345, 5162887)
 DEFAULT_TRACES = 120
 DEFAULT_STEPS = 40
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 
 QUINT_TIMEOUT = 1800
 BUILD_TIMEOUT = 1200
@@ -784,7 +786,7 @@ def check_work(arg):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--work", help="subdirectory of the checkout's .raven (new or existing)")
-    ap.add_argument("--mode", choices=("none", "speed", "both"), default="both")
+    ap.add_argument("--mode", choices=(*MODES, "both"), default="both")
     ap.add_argument("--baseline-only", action="store_true", help="skip mutants and the restored baseline")
     ap.add_argument("--seeds", default=",".join(map(str, DEFAULT_SEEDS)))
     ap.add_argument("--traces", type=int, default=DEFAULT_TRACES)

@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "managerpolicy"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -76,7 +78,7 @@ rel = os.path.relpath(PKG, consumer)
 (consumer / "main.odin").write_text(
     f'package main\nimport mp "{rel}"\n'
     'main :: proc() {\n\td := mp.decide({}, {})\n\tif d.fresh || mp.due(.Failed, 1, 1, false, false) { panic("policy") }\n}\n')
-run("consumer", ["odin", "run", consumer, "-vet", f"-out:{RUN}/consumer-bin"])
+run("consumer", ["odin", "run", consumer, *check_modes.plain(), "-vet", f"-out:{RUN}/consumer-bin"])
 private = RUN / "private-consumer"
 private.mkdir()
 (private / "main.odin").write_text(
@@ -86,7 +88,7 @@ require("Writer" in out, "the private writer refusal did not name the type")
 
 run("lean", [".raven/raven", "lean", "prove", "odin/managerpolicy/proofs/Ledger.lean"])
 
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/managerpolicy", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -112,7 +114,7 @@ if ok:
         require(False, f"simulation validation: {exc}")
 
 exe = RUN / "replay"
-build = ["odin", "build", "odin/managerpolicy/replay", "-vet", "-vet-packages:main,managerpolicy", ATTR]
+build = ["odin", "build", "odin/managerpolicy/replay", *check_modes.plain(), "-vet", "-vet-packages:main,managerpolicy", ATTR]
 built, _ = run("replay-build", [*build, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]

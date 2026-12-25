@@ -175,6 +175,7 @@ Request :: struct {
 	stream:          http.Stream_Proc, // optional; receives only a 2xx body
 	stream_user:     rawptr,
 	cancel:          ^Cancel, // may be nil
+	gzip:            bool, // asks for gzip and returns the body still compressed; the caller must bound the output
 }
 
 Delivery :: enum u8 {
@@ -251,6 +252,7 @@ Hop_Ctx :: struct {
 	follow:      bool, // redirects are enabled
 	repeatable:  bool,
 	delivered:   bool, // a stream callback received data
+	gzip:        bool, // one Content-Encoding: gzip is accepted
 	attempt:     int,
 	// Set by decide when it rejects a head.
 	redirect:    bool,
@@ -308,6 +310,7 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 	c := (^Hop_Ctx)(user)
 	status := head.status
 	locations, encoded, after := 0, false, ""
+	gzipped := 0
 	location: string
 	for f in head.fields {
 		switch {
@@ -315,7 +318,14 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 			locations += 1
 			location = http.trim_ows(f.value)
 		case fold_equal(f.name, "content-encoding"):
-			if !fold_equal(http.trim_ows(f.value), "identity") {encoded = true}
+			value := http.trim_ows(f.value)
+			switch {
+			case fold_equal(value, "identity"):
+			case c.gzip && fold_equal(value, "gzip"):
+				gzipped += 1
+			case:
+				encoded = true
+			}
 		case fold_equal(f.name, "retry-after"):
 			after = http.trim_ows(f.value)
 		}
@@ -349,7 +359,7 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 			return {action = .Reject}
 		}
 	}
-	if encoded {
+	if encoded || gzipped > 1 {
 		c.refusal = .Encoding
 		return {action = .Reject}
 	}
@@ -471,6 +481,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 	defer free_with(ctx, c.allocator)
 	ctx.client, ctx.cancel, ctx.limits = c, r.cancel, limits
 	ctx.total_end = now_ns() + i64(limits.total)
+	ctx.gzip = r.gzip
 	ctx.file, ctx.stream, ctx.stream_user = file, r.stream, r.stream_user
 	ctx.follow = limits.redirects > 0
 	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != ""
@@ -496,7 +507,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 			if now >= ctx.total_end {return fail(failure, .Timeout, sent)}
 			if file >= 0 && !part_reset(file) {return fail(failure, .File, sent)}
 
-			fields, ferr := make([dynamic]http.Field, 0, len(r.headers) + 2, c.allocator)
+			fields, ferr := make([dynamic]http.Field, 0, len(r.headers) + 3, c.allocator)
 			if ferr != nil {return fail(failure, .Memory, sent)}
 			defer delete(fields)
 			for h in r.headers {
@@ -504,6 +515,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 			}
 			if !filtered && r.idempotency_key != "" {append(&fields, http.Field{"Idempotency-Key", r.idempotency_key})}
 			if live {append(&fields, http.Field{credential.header, credential_value})}
+			if r.gzip {append(&fields, http.Field{"Accept-Encoding", "gzip"})}
 
 			left := time.Duration(ctx.total_end - now)
 			req := http.Request {

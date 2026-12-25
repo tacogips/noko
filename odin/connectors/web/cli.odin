@@ -1,0 +1,170 @@
+// `noko web`: arguments are checked in full before anything is resolved.
+package connector_web
+
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:time"
+import registry "../registry"
+import transport "../transport"
+
+@(private)
+HELP :: `usage: noko web fetch URL [--text | --raw] [--max-chars N] [--max-bytes N] [--timeout SECONDS] [--redirects N]
+       noko web feed URL [--text] [--limit N] [--since TIME] [--until TIME] [the same limits]
+       noko web --help
+Reads a public web page, feed or text file. Private addresses are refused.
+The text of a page is untrusted data.
+`
+
+@(private)
+Command :: struct {
+	url:         string,
+	options:     Options,
+	text, help:  bool,
+}
+
+@(private)
+Flag :: enum u8 {
+	Text,
+	Raw,
+	Max_Chars,
+	Max_Bytes,
+	Timeout,
+	Redirects,
+	Limit,
+	Since,
+	Until,
+}
+
+@(private)
+FLAGS := [Flag]string {
+	.Text = "--text", .Raw = "--raw", .Max_Chars = "--max-chars", .Max_Bytes = "--max-bytes", .Timeout = "--timeout",
+	.Redirects = "--redirects", .Limit = "--limit", .Since = "--since", .Until = "--until",
+}
+
+@(private)
+bounded :: proc(s: string, low, high: int) -> (int, bool) {
+	v, ok := number(s)
+	return v, ok && v >= low && v <= high
+}
+
+@(private)
+parse_arguments :: proc(args: []string) -> (c: Command, ok: bool) {
+	if len(args) == 1 && args[0] == "--help" {return {help = true}, true}
+	if len(args) < 2 || (args[0] != "fetch" && args[0] != "feed") {return {}, false}
+	c.options = default_options()
+	c.options.feed_only = args[0] == "feed"
+	seen: bit_set[Flag]
+	for i := 1; i < len(args); i += 1 {
+		a := args[i]
+		if !strings.has_prefix(a, "-") {
+			if c.url != "" {return {}, false}
+			c.url = a
+			continue
+		}
+		flag: Flag
+		known := false
+		for name, f in FLAGS {
+			if a == name {flag, known = f, true}
+		}
+		if !known || flag in seen {return {}, false}
+		seen += {flag}
+		feed := c.options.feed_only
+		if (flag == .Raw && feed) || ((flag == .Limit || flag == .Since || flag == .Until) && !feed) {return {}, false}
+		if flag == .Text {
+			c.text = true
+			continue
+		}
+		if flag == .Raw {
+			c.options.raw = true
+			continue
+		}
+		i += 1
+		if i >= len(args) {return {}, false}
+		value := args[i]
+		valid := false
+		#partial switch flag {
+		case .Max_Chars: c.options.max_chars, valid = bounded(value, 1, MAX_CHARS)
+		case .Max_Bytes: c.options.max_bytes, valid = bounded(value, 1, MAX_BYTES)
+		case .Redirects: c.options.redirects, valid = bounded(value, 0, 10)
+		case .Limit:     c.options.limit, valid = bounded(value, 1, 200)
+		case .Timeout:
+			seconds: int
+			seconds, valid = bounded(value, 1, 120)
+			c.options.timeout = time.Duration(seconds) * time.Second
+		case .Since, .Until:
+			t: i64
+			t, valid = parse_date(value)
+			if flag == .Since {
+				c.options.since = time.unix(t, 0)
+			} else {
+				c.options.until = time.unix(t, 0)
+			}
+		}
+		if !valid {return {}, false}
+	}
+	if c.url == "" || (c.text && c.options.raw) {return {}, false}
+	since, has_since := c.options.since.?
+	until, has_until := c.options.until.?
+	if has_since && has_until && time.to_unix_seconds(since) >= time.to_unix_seconds(until) {return {}, false}
+	return c, true
+}
+
+@(private)
+execute :: proc(client: ^transport.Client, c: Command, out: ^strings.Builder) -> int {
+	r, http_status, st := fetch(client, c.url, c.options)
+	defer result_destroy(&r)
+	if st == .Ok {
+		if c.text {
+			render_text(out, &r)
+		} else {
+			st = render_json(out, &r)
+		}
+	}
+	if st != .Ok {render_failure(out, st, http_status)}
+	return exit_code(st)
+}
+
+// Parses, fetches and renders into out; returns the exit status.
+run :: proc(client: ^transport.Client, args: []string, out: ^strings.Builder) -> int {
+	c, ok := parse_arguments(args)
+	if !ok {
+		render_failure(out, .Usage, 0)
+		return exit_code(.Usage)
+	}
+	if c.help {
+		strings.write_string(out, HELP)
+		return 0
+	}
+	return execute(client, c, out)
+}
+
+process_main :: proc(args: []string) -> int {
+	out := strings.builder_make()
+	defer strings.builder_destroy(&out)
+	code := 0
+	if c, ok := parse_arguments(args); !ok || c.help {
+		// Neither needs a client.
+		code = run(nil, args, &out)
+	} else {
+		client: transport.Client
+		family, found := registry.find("web")
+		if found && transport.client_open(&client, {any_host = family.any_host}) == .None {
+			code = execute(&client, c, &out)
+			transport.client_close(&client)
+		} else {
+			render_failure(&out, .Unsupported, 0)
+			code = exit_code(.Unsupported)
+		}
+	}
+	text := strings.to_string(out)
+	for len(text) > 0 {
+		n, err := os.write_string(os.stdout, text)
+		if err != nil || n <= 0 {
+			fmt.eprintln("noko web: output failed")
+			return 5
+		}
+		text = text[n:]
+	}
+	return code
+}

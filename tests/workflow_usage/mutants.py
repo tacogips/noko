@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: mutants.py ABSOLUTE_SCRATCH_DIR ITF_LIST_FILE FIXTURE_DIR")
@@ -49,7 +51,7 @@ def copy_tree(dst):
 
 def run_native(tree, tag):
     env = {**os.environ, "WFU_ITF_LIST": str(ITF_LIST), "WFU_FIXTURE": str(FIXTURE)}
-    cmd = ["odin", "test", str(tree / "tests/workflow_usage/native"), "-vet",
+    cmd = ["odin", "test", str(tree / "tests/workflow_usage/native"), *check_modes.plain(), "-vet",
            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
            f"-out:{SCRATCH}/mutant-{tag}"]
     return subprocess.run(cmd, env=env, capture_output=True, text=True, cwd=tree)

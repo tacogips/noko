@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "odin/connectors/catalog"
@@ -170,7 +172,7 @@ def main():
     require("error" in text.lower(), "a broken proof was accepted")
 
     # ---- unit tests, both modes, bad memory fatal; seeded defects must fail the named test -----------------------------
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for label, package in (("catalog", CATALOG), ("cli", CLI)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
                                          "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -183,7 +185,7 @@ def main():
         require(test in text, f"control {mutant} did not fail {test}")
 
     # ---- independent consumer, checked and optimized, plus private-symbol compile controls ---------------------------------
-    for label, extra, mode in (("none", ["-debug"], "none"), ("speed", [], "speed")):
+    for label, extra, mode in check_modes.select((("none", ["-debug"], "none"), ("speed", [], "speed"))):
         binary = work / ("consumer-" + label)
         run("consumer-build-" + label, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,catalog",
                                         f"-o:{mode}", *extra, f"-out:{binary}"])
@@ -222,12 +224,12 @@ def main():
 
     # ---- replay through production resolve, execute and advance; every control fails on its field ------------------------------------
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", CLI / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", CLI / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for define, field in REPLAY_CONTROLS.items():
         slug = define.split("=")[1]
         binary = work / ("replay-" + slug)
-        run("replay-build-" + slug, ["odin", "build", CLI / "replay", "-vet", "-o:speed", f"-define:{define}", f"-out:{binary}"])
+        run("replay-build-" + slug, ["odin", "build", CLI / "replay", "-vet", check_modes.tool(), f"-define:{define}", f"-out:{binary}"])
         failing = None
         for trace in traces[:witness_count]:
             log = evidence / f"control-{slug}-{trace.stem}.log"
@@ -250,16 +252,16 @@ def main():
 
     # ---- the shipped command, from an isolated cwd and HOME: three binaries ----------------------------------------------------------------
     binaries = {}
-    for label, mode, extra in (("none", "none", ["-debug"]), ("speed", "speed", [])):
+    for label, mode, extra in check_modes.select((("none", "none", ["-debug"]), ("speed", "speed", []))):
         binary = work / ("noko-" + label)
         run("noko-build-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", *extra, f"-out:{binary}"])
         binaries[label] = binary
-    shipped = ROOT / ".raven/bin/noko"
-    require(shipped.exists(), "build:noko has not produced .raven/bin/noko")
+    shipped = check_modes.noko()
+    require(shipped.exists(), f"build:noko-check has not produced {shipped.relative_to(ROOT)}")
     binaries["shipped"] = shipped
     for label, binary in binaries.items():
-        # The cancellation run writes about 190 MB of synthetic input: once, on the optimized build.
-        sections = None if label == "speed" else tuple(s for s in cli_oracle.SECTIONS if s != "cancel")
+        # The cancellation run writes about 190 MB of synthetic input: once, on the last built mode.
+        sections = None if label == check_modes.last() else tuple(s for s in cli_oracle.SECTIONS if s != "cancel")
         with (evidence / f"cli-{label}.log").open("x") as log:
             fails = cli_oracle.suite(binary, work, label, only=sections, log=log)
         summary["cli"][label] = fails
@@ -270,7 +272,7 @@ def main():
     for define, (sections, needle) in CLI_CONTROLS.items():
         slug = define.split("=")[1]
         binary = work / ("noko-" + slug)
-        run("noko-build-" + slug, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, "-o:speed", f"-define:{define}", f"-out:{binary}"])
+        run("noko-build-" + slug, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:{define}", f"-out:{binary}"])
         with (evidence / f"cli-control-{slug}.log").open("x") as log:
             fails = cli_oracle.suite(binary, work, "ctl-" + slug, only=sections, log=log)
         require(fails and any(needle in f for f in fails), f"control {define} did not fail with {needle!r}: {fails[:3]}")
@@ -284,7 +286,7 @@ def main():
     shutil.copytree(shadow, cli_oracle.ANYDOC / "golden")
     shutil.copy(original / "cases.txt", cli_oracle.ANYDOC / "cases.txt")
     try:
-        fails = cli_oracle.suite(binaries["speed"], work, "ctl-golden", only=("convert",))
+        fails = cli_oracle.suite(binaries[check_modes.last()], work, "ctl-golden", only=("convert",))
     finally:
         cli_oracle.ANYDOC = original
     require(fails and any("basic.csv" in f or "convert basic" in f for f in fails), f"changed golden was not rejected: {fails[:3]}")
@@ -292,10 +294,10 @@ def main():
     # ---- pristine reruns after every control ------------------------------------------------------------------------------------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
     for label, package in (("catalog", CATALOG), ("cli", CLI)):
-        run(f"unit-{label}-final", ["odin", "test", package, "-vet", "-o:speed", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+        run(f"unit-{label}-final", ["odin", "test", package, "-vet", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                     "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-final"])
     with (evidence / "cli-final.log").open("x") as log:
-        fails = cli_oracle.suite(binaries["speed"], work, "final", only=("help", "refusals", "convert", "policy", "kib"), log=log)
+        fails = cli_oracle.suite(binaries[check_modes.last()], work, "final", only=("help", "refusals", "convert", "policy", "kib"), log=log)
     require(not fails, "pristine CLI rerun failed:\n" + "\n".join(fails[:12]))
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))

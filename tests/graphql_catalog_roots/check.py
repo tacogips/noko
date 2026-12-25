@@ -209,7 +209,7 @@ def scenario(job):
 
 
 def main():
-    assert len(sys.argv) == 3, __doc__
+    assert len(sys.argv) in (2, 3), __doc__
     for binary in sys.argv[1:]:
         with ExitStack() as stack:
             scenario(Job(stack, str(Path(binary).resolve(strict=True))))

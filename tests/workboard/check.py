@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
@@ -82,7 +84,7 @@ def main():
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
     # Unit tests of the pure package, checked and speed modes, bad memory fatal.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mode}"])
@@ -94,7 +96,7 @@ def main():
         require(test in text, f"control {mutant} did not fail {test}")
 
     # Typed consumer on real private directories, both modes.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet",
                                        "-vet-packages:main,workboard,store", f"-o:{mode}", *extra,
@@ -131,11 +133,11 @@ def main():
 
     # Replay against the real implementation; clean first, then each control.
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:

@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/terminal_control"
@@ -121,7 +123,7 @@ def main():
     text = run("lean-false", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
     require("decide" in text, f"the false bound failed for another reason\n{text}")
 
-    for mode in ("-debug", "-o:speed"):
+    for mode in check_modes.select(("-debug", "-o:speed")):
         label = mode.replace(":", "-")
         for name, package, count in (("consumer", HERE / "consumer", CONSUMER_TESTS),
                                      ("adapter", ROOT / "odin/tui", ADAPTER_TESTS)):
@@ -147,7 +149,7 @@ def main():
 
     vet = "-vet-packages:main,tui,tuicontrol,terminalinput"
     clean = work / "replay-clean"
-    run("replay-build", ["odin", "build", HERE / "replay", "-vet", "-vet-packages:main,tuicontrol", "-o:speed",
+    run("replay-build", ["odin", "build", HERE / "replay", "-vet", "-vet-packages:main,tuicontrol", check_modes.tool(),
                          f"-out:{clean}"])
     text = run("replay-clean", [clean, *witnesses, *seeded])
     require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
@@ -163,7 +165,7 @@ def main():
         require(production.count(old) == 1, f"mutant {name} must match one place")
         source.write_text(production.replace(old, new))
         binary = work / ("replay-" + name)
-        run("mutant-build-" + name, ["odin", "build", tree / "tests/terminal_control/replay", "-o:speed",
+        run("mutant-build-" + name, ["odin", "build", tree / "tests/terminal_control/replay", check_modes.tool(),
                                      f"-out:{binary}"], cwd=tree)
         trace = [p for p in witnesses if p.name.startswith(witness)]
         require(len(trace) == 1, f"witness {witness} is missing")
@@ -171,7 +173,7 @@ def main():
         require(f"step {step} action {action} kind STATE_MISMATCH" in text and f"field {field}:" in text,
                 f"mutant {name} must first differ at step {step} in {field}\n{text}")
 
-    for mode in ("-debug", "-o:speed"):
+    for mode in check_modes.select(("-debug", "-o:speed")):
         label = mode.replace(":", "-")
         binary, faulty = work / ("noko" + label), work / ("noko-faults" + label)
         run("cli-build" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", vet, mode, f"-out:{binary}"])

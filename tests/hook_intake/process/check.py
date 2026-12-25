@@ -55,6 +55,8 @@ import threading
 import time
 import urllib.parse
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 HOST = "127.0.0.1"
@@ -1591,7 +1593,7 @@ def fault_injection(binary, label):
 def parse_args(argv):
     ap = argparse.ArgumentParser(prog="check.py", description="Process harness for noko hook intake --once.")
     ap.add_argument("--debug", help="absolute path of the debug noko binary")
-    ap.add_argument("--speed", help="absolute path of the -o:speed noko binary")
+    ap.add_argument("--speed", help="absolute path of the optimized noko binary")
     ap.add_argument("--fault", help="absolute path of the EVENTSTORE_FAULTS noko binary")
     ap.add_argument("--only", action="append", default=[], help="run cases whose name contains this text")
     ap.add_argument("--keep-going", action="store_true", help="do not stop at the first failed case")
@@ -1600,10 +1602,9 @@ def parse_args(argv):
     if a.list:
         return a
     if not (a.debug or a.speed):
-        ap.error("give --debug and/or --speed")
-    for name in ("debug", "speed", "fault"):
-        p = getattr(a, name)
-        if p is not None and (not os.path.isabs(p) or not os.access(p, os.X_OK) or not os.path.isfile(p)):
+        ap.error("give --debug, or the optimized binary")
+    for name, p in check_modes.given((("debug", a.debug or ""), ("speed", a.speed or ""), ("fault", a.fault or ""))):
+        if (not os.path.isabs(p) or not os.access(p, os.X_OK) or not os.path.isfile(p)):
             ap.error(f"--{name} must be an absolute executable file")
     return a
 
@@ -1623,7 +1624,7 @@ def main():
                 "TEMP": str(PRIVATE)}
     os.environ.update(TMPDIR=str(PRIVATE), TMP=str(PRIVATE), TEMP=str(PRIVATE))
     atexit.register(cleanup)
-    binaries = [(label, p) for label, p in (("debug", args.debug), ("speed", args.speed)) if p]
+    binaries = list(check_modes.given((("debug", args.debug or ""), ("speed", args.speed or ""))))
     ran = 0
     try:
         for name, kind, fn in CASES:

@@ -14,6 +14,9 @@ import unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import evidence  # noqa: E402
 import run  # noqa: E402
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 CONTROLS = (
     "control/replay-report-mutant-mixed-set-accepted",
@@ -91,17 +94,17 @@ class DamagedReports(unittest.TestCase):
         report = failed_baseline_report()
         problems = evidence.replay_report(report)
         self.assertIn("none restored missing", problems)
-        self.assertIn("speed mutant mixed-set-accepted is None", problems)
+        self.assertIn(f"{check_modes.last()} mutant mixed-set-accepted is None", problems)
         with self.assertRaisesRegex(ValueError, "none restored missing"):
             evidence.damaged_reports(report)
         self.assertNotIn("mutants", report["modes"]["none"])
 
     def test_missing_mode_or_baseline_is_a_value_error(self):
         no_mode = failed_baseline_report()
-        del no_mode["modes"]["speed"]
+        del no_mode["modes"][check_modes.last()]
         no_baseline = passing_report()
-        del no_baseline["modes"]["speed"]["baseline"]
-        for report, wanted in ((no_mode, "modes"), (no_baseline, "speed baseline missing")):
+        del no_baseline["modes"][check_modes.last()]["baseline"]
+        for report, wanted in ((no_mode, "modes"), (no_baseline, f"{check_modes.last()} baseline missing")):
             self.assertTrue(any(wanted in p for p in evidence.replay_report(report)), wanted)
             with self.assertRaisesRegex(ValueError, wanted):
                 evidence.damaged_reports(report)

@@ -5,6 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 from _port_base_common import Harness, TestFailure, eprint, main, read_text, sed_first
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[1] / "scripts"))
+import check_modes  # noqa: E402
 
 REJECTS = [
     ("tests/itf/bad_dup_key.json", "Duplicate_Key"),
@@ -19,10 +22,10 @@ REJECTS = [
 
 def run() -> None:
     with Harness("stage2") as h:
-        h.run(["odin", "test", "quint-odin", f"-out:{h.path('itf_test')}"])
+        h.run(["odin", "test", "quint-odin", *check_modes.plain(), f"-out:{h.path('itf_test')}"])
 
         check = h.path("itf_check")
-        h.run(["odin", "build", "tests/itf", f"-out:{check}"])
+        h.run(["odin", "build", "tests/itf", *check_modes.plain(), f"-out:{check}"])
         h.run(
             [
                 "quint", "run", "specs/itf_showcase.qnt", "--backend", "rust",

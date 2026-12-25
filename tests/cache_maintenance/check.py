@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PURE = ROOT / "odin/cachepolicy"
@@ -126,19 +128,19 @@ def main():
     lean_log = run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
     require("warning:" not in lean_log, "proof has warnings")
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for label, (package, count) in UNIT_TESTS.items():
             text = run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
                                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                                 "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"])
             require(re.search(rf"Finished {count} tests\b", text), f"{label} did not run {count} tests")
     for mutant, (test, _) in CONTROLS.items():
-        text = run("unit-control-" + mutant, ["odin", "test", PURE, f"-define:CACHE_MUTANT={mutant}",
+        text = run("unit-control-" + mutant, ["odin", "test", PURE, *check_modes.plain(), f"-define:CACHE_MUTANT={mutant}",
                                               "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"],
                    expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
 
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"consumer-executable-{mode}"
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet",
                                        "-vet-packages:main,cache,cachepolicy,workflowcache",
@@ -171,11 +173,11 @@ def main():
 
     clean = work / "replay-clean"
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
-    run("replay-build-clean", ["odin", "build", PURE / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PURE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PURE / "replay", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PURE / "replay", check_modes.tool(),
                                        f"-define:CACHE_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -195,10 +197,10 @@ def main():
     run("replay-clean-final", [clean, *traces], env=env)
 
     harness = work / "harness"
-    run("harness-build", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main",
+    run("harness-build", ["odin", "build", TESTS / "consumer", *check_modes.plain(), "-vet", "-vet-packages:main",
                           "-define:CACHE_FAULTS=true", f"-out:{harness}"])
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,cachecli,cache,cachepolicy"
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                    f"-o:{mode}", *extra, f"-out:{binary}"])

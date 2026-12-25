@@ -15,6 +15,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "odin/planhost/tests"))
 from review_persist_fixture import plan  # noqa: E402
 from review_persist_prod import FINDING, Prod  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 DB = "loop-baseline.sqlite"
 PLAN_LIMIT = 60
@@ -431,9 +433,10 @@ def matrix(noko, work):
 
 def run(noko_debug, noko_speed, work):
     results = []
-    for name, noko in (("debug", noko_debug), ("speed", noko_speed)):
+    for name, noko in check_modes.given((("debug", noko_debug), ("speed", noko_speed))):
         folder = work / f"cli-{name}"
         folder.mkdir(mode=0o700)
         results.append(matrix(noko, folder))
         print(f"loop baseline CLI: {name} {len(results[-1])} checked invocations", flush=True)
-    assert results[0] == results[1], "debug and speed must print identical results"
+    if len(results) > 1:
+        assert results[0] == results[1], "debug and speed must print identical results"

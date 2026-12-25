@@ -44,6 +44,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from noko_simulation import run_dir  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -203,7 +205,7 @@ for alias, name in PRIVATE_NAMES:
 run("proofs", ["python", "-B", "tests/hook_intake/proofs/check.py"])
 
 # 4. Native tests, checked and optimized.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     native(f"policy-{mode}", POLICY_TESTS, "odin/hookintake/policy", f"-o:{mode}")
     native(f"hookintake-{mode}", HOOKINTAKE_TESTS, "odin/hookintake", f"-o:{mode}")
     store_root = PRIVATE / f"store-{mode}"
@@ -222,8 +224,8 @@ for mode in ("none", "speed"):
 
 # 5. Real executables. Only the fault build sets the test-only flag.
 builds = {}
-for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]),
-                    ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"])):
+for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]),
+                    ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"]))):
     out = RUN / f"noko-{name}"
     ok, _, _ = run(f"build-noko-{name}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator,eventstore,hookintake",
                                           *flags, ATTR, f"-out:{out}"])
@@ -236,9 +238,12 @@ for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]),
             require(False, f"link-{name}: {exc}")
 
 # 6. Real process verification. All three binaries are required, so no fault case is skipped.
-if len(builds) == 3:
+if len(builds) == len(check_modes.select(("debug", "speed", "fault"))):
+    optimized = []
+    if check_modes.release():
+        optimized = ["--speed", builds["speed"].resolve()]
     ok, text, _ = run("process", ["python", "-B", "tests/hook_intake/process/check.py", "--debug", builds["debug"].resolve(),
-                                  "--speed", builds["speed"].resolve(), "--fault", builds["fault"].resolve()])
+                                  *optimized, "--fault", builds["fault"].resolve()])
     require("SKIP" not in text, "process check skipped a case")
 else:
     require(False, "a noko build failed, so the process check did not run")

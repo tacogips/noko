@@ -5,6 +5,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -71,7 +74,7 @@ def verify():
     for p in HERE.glob("*.odin"):
         shutil.copyfile(p, stage/p.name)
     shutil.copytree(HERE/"replay", stage/"replay")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         def build(source, name):
             exe = out/(mode+"-"+name)
             run(exe.name+"-build", "odin", "build", source, "-vet", "-o:"+mode, "-out:"+str(exe))

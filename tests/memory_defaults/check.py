@@ -15,6 +15,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memoryrecords"
@@ -90,7 +92,7 @@ def main():
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out = run(f"unit-{mode}", ["odin", "test", CLI, "-vet", f"-o:{mode}",
                                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                    f"-out:{work}/unit-{mode}"])
@@ -119,11 +121,11 @@ def main():
     replay_env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     replay = TESTS / "replay"
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", replay, "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", replay, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces.values(), *seeded], env=replay_env)
     for mutant, (witness, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", replay, "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", replay, check_modes.tool(),
                                        f"-define:LEGACY_MEMORY_MUTANT={mutant}", f"-out:{binary}"])
         out = run("control-" + mutant, [binary, traces[witness]], env=replay_env, expect_fail=True)
         require("field " + field in out, f"control {mutant} did not differ in {field}")
@@ -133,7 +135,7 @@ def main():
         run("minimized-" + mutant + "-fails", [binary, minimized], env=replay_env, expect_fail=True)
         run("minimized-" + mutant + "-clean", [clean, minimized], env=replay_env)
 
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                    "-vet-packages:main,memorycli,memoryrecords,memoryrecordstore,memoryrecordcli",

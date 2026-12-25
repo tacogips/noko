@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PURE = ROOT / "odin/pluginpolicy"
@@ -721,7 +723,7 @@ def main():
     run("lean-false", [raven, "lean", "prove", false_copy], expect_fail=True)
 
     # Native tests with exact counts.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         suites = (("pure", PURE, [], 10), ("store", STORE, [], 8),
                   ("store-faults", STORE, ["-define:PLUGINPOLICY_FAULTS=true"], 10), ("cli", CLI, [], 2))
         for label, package, defines, count in suites:
@@ -768,11 +770,11 @@ def main():
         return run(name, [binary, *inputs], expect_fail=expect_fail, cwd=fixture)
 
     clean = work / "replay-clean"
-    run("replay-build", ["odin", "build", TESTS / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     require("leaks=0 bad_frees=0" in replay_at("replay", clean, traces), "replay did not report clean memory")
     for mutant, (witness, field) in MUTANTS.items():
         binary = work / f"replay-{mutant}"
-        run(f"replay-build-{mutant}", ["odin", "build", TESTS / "replay", "-vet", "-o:speed",
+        run(f"replay-build-{mutant}", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                        f"-define:PLUGINPOLICY_MUTANT={mutant}", f"-out:{binary}"])
         text = replay_at(f"replay-control-{mutant}", binary, [witnesses[witness]], expect_fail=True)
         require(f"field {field}" in text, f"mutant {mutant} did not fail on {field}")
@@ -796,19 +798,19 @@ def main():
                                      "--seed", str(seed), "--out-itf", target])
         consent_traces.append(target)
     consent_clean = work / "consent-clean"
-    run("consent-build", ["odin", "build", TESTS / "replay_consent", "-vet", "-o:speed", f"-out:{consent_clean}"])
+    run("consent-build", ["odin", "build", TESTS / "replay_consent", "-vet", check_modes.tool(), f"-out:{consent_clean}"])
     require("leaks=0 bad_frees=0" in replay_at("consent-replay", consent_clean, consent_traces),
             "consent replay did not report clean memory")
     for mutant, (witness, field) in CONSENT_MUTANTS.items():
         binary = work / f"consent-{mutant}"
-        run(f"consent-build-{mutant}", ["odin", "build", TESTS / "replay_consent", "-vet", "-o:speed",
+        run(f"consent-build-{mutant}", ["odin", "build", TESTS / "replay_consent", "-vet", check_modes.tool(),
                                         f"-define:PLUGINPOLICY_MUTANT={mutant}", f"-out:{binary}"])
         text = replay_at(f"consent-control-{mutant}", binary, [consent[witness]], expect_fail=True)
         require(f"field {field}" in text, f"mutant {mutant} did not fail on {field}")
     replay_at("consent-final", consent_clean, consent_traces)
 
     # The linked command in both modes.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / f"noko-{mode}"
         run(f"noko-build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet",
                                    "-vet-packages:main,plugincli,pluginpolicy,pluginpolicy_local,"

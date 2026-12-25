@@ -11,6 +11,8 @@ import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
 ORIGINAL = "return authority == .Verified && host_name == .Absent && run_name == .Absent"
 DECISION = {
     "ignore_host": ("singletonHostTest",
@@ -41,7 +43,7 @@ def stage(folder):
 
 def build(folder, output, *defines):
     subprocess.run(["odin", "build", str(folder / "tests/run_identity/replay"), "-vet",
-                    f"-out:{output}", *defines], check=True, timeout=600)
+                    f"-out:{output}", *check_modes.plain(), *defines], check=True, timeout=600)
 
 
 def replay(binary, trace):

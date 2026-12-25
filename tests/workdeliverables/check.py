@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workdeliverables"
@@ -70,13 +72,13 @@ def main():
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package in ("odin/workdeliverables", "odin/workcli", "odin/workplan", "odin/operator"):
             run("test-" + package.split("/")[1] + "-" + mode,
                 ["odin", "test", package, "-vet", f"-o:{mode}",
                  "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{work}/t-{package.split('/')[1]}-{mode}"])
 
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet",
                                        "-vet-packages:main,workboard,store,workdeliverables,workdeliverables_store",

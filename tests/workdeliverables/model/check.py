@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin/workdeliverables"
@@ -177,7 +179,7 @@ def main():
         summary.setdefault("model_mutants", {})[name] = {"seed": hit}
 
     binaries = {}
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("replay-" + mode)
         run("replay-build-" + mode, ["odin", "build", REPLAY, "-vet", "-vet-packages:main", f"-o:{mode}", *extra,
                                       f"-out:{binary}"])

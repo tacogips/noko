@@ -118,10 +118,12 @@ client_config :: proc(out: ^google.Client_Config) {
 
 start_cancel :: proc() {
 	if config.cancel_ms == 0 {return}
-	thread.create_and_start(proc() {
+	// Reads globals only and frees its own handle, so nobody joins it.
+	th := thread.create_and_start(proc() {
 		time.sleep(time.Duration(config.cancel_ms) * time.Millisecond)
 		transport.cancel(&cancel)
-	})
+	}, self_cleanup = true)
+	if th == nil {die("no thread for the cancellation")}
 }
 
 request_of :: proc() -> google.Request {

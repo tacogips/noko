@@ -28,8 +28,10 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
-if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not (sys.argv[1] and sys.argv[3]):
     sys.exit("usage: check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO ABS_FAULT_NOKO")
 DEBUG, SPEED, FAULT = sys.argv[1:]
 ROOT = Path(__file__).resolve().parents[2]
@@ -458,7 +460,7 @@ def inert_fault_variable():
 
 
 def main():
-    for label, binary in (("debug", DEBUG), ("speed", SPEED)):
+    for label, binary in check_modes.given((("debug", DEBUG), ("speed", SPEED))):
         discovery_and_usage(binary, label)
         preview_and_accept(binary, label)
         policy_layers(binary, label)

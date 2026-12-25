@@ -25,6 +25,8 @@ import re
 import subprocess
 import sys
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 RAVEN_RUN = os.environ.get("RAVEN_RUN_DIR")
@@ -36,7 +38,7 @@ RUN.mkdir(parents=True, exist_ok=True)
 
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 
 # Each name must appear in one package and be counted by `odin test`.
 RUNHOST_REQUIRED = (

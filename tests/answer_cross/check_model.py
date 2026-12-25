@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "tests" / "answer_cross"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -127,7 +129,7 @@ def replay(name, binary, traces):
 
 
 def stage_replay(traces):
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out = WORK / f"replay-{mode}"
         ok, _ = run(f"replay-build-{mode}", build(ROOT, out, mode))
         if ok:
@@ -195,7 +197,7 @@ def stage_mutants(directed):
         target.write_text(text)
         binary = WORK / f"mutant-{label}"
         # A mutant that does not compile proves nothing.
-        built, _ = run(f"mutant-build-{label}", ["odin", "build", tree / "tests" / "answer_cross" / "replay",
+        built, _ = run(f"mutant-build-{label}", ["odin", "build", tree / "tests" / "answer_cross" / "replay", *check_modes.plain(),
                                                  f"-out:{binary}"])
         if built:
             _, log = run(f"mutant-replay-{label}", [binary, directed[witness]], fail=True)

@@ -10,6 +10,7 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
+import "core:sync"
 import "core:thread"
 import "core:time"
 import auth "../../../odin/connectors/auth"
@@ -48,6 +49,7 @@ Config :: struct {
 	wall:            i64,
 	record_waits:    bool,
 	cancel_ms:       int,
+	cancel_after:    string, // count cancel_ms from the moment this file exists
 	method:          string,
 	url:             string,
 	headers:         [][]string,
@@ -89,6 +91,7 @@ Result :: struct {
 	body:                                 string,
 	body_len, stream_bytes, bytes:        u64,
 	elapsed_ms:                           i64,
+	cancel_lag_ms:                        i64, // from the cancellation to the result; -1 without one
 	rss_growth:                           i64,
 	waits:                                [dynamic]i64,
 	dialed:                               [dynamic]string,
@@ -104,6 +107,7 @@ config: Config
 secrets: Secrets
 result: Result
 cancel: transport.Cancel
+cancelled_at: i64 // atomic; nanoseconds of the monotonic clock, 0 before the cancellation
 roots: cert_store.Store
 setup: transport.Test_Setup
 grants: [dynamic]transport.Test_Grant
@@ -230,10 +234,25 @@ peak_rss :: proc() -> i64 {
 
 start_cancel :: proc() {
 	if config.cancel_ms == 0 {return}
-	thread.create_and_start(proc() {
+	// Reads globals only and frees its own handle, so nobody joins it.
+	th := thread.create_and_start(proc() {
+		if config.cancel_after != "" {
+			for !os.exists(config.cancel_after) {
+				free_all(context.temp_allocator)
+				time.sleep(time.Millisecond)
+			}
+		}
 		time.sleep(time.Duration(config.cancel_ms) * time.Millisecond)
+		sync.atomic_store(&cancelled_at, time.tick_now()._nsec)
 		transport.cancel(&cancel)
-	})
+	}, self_cleanup = true)
+	if th == nil {die("no thread for the cancellation")}
+}
+
+record_elapsed :: proc(start: time.Tick) {
+	result.elapsed_ms = i64(time.tick_since(start) / time.Millisecond)
+	at := sync.atomic_load(&cancelled_at)
+	result.cancel_lag_ms = at == 0 ? -1 : i64(time.tick_since(time.Tick{at}) / time.Millisecond)
 }
 
 fetch :: proc() {
@@ -254,7 +273,7 @@ fetch :: proc() {
 		result.body = strings.clone(string(resp.body[:min(len(resp.body), 200)]))
 		transport.response_destroy(&resp)
 	}
-	result.elapsed_ms = i64(time.tick_since(start) / time.Millisecond)
+	record_elapsed(start)
 	result.rss_growth = peak_rss() - before
 }
 
@@ -377,7 +396,7 @@ store_command :: proc(op: string) {
 		start := time.tick_now()
 		lease: auth.Lease
 		lease, st = auth.acquire(&s, acquisition())
-		result.elapsed_ms = i64(time.tick_since(start) / time.Millisecond)
+		record_elapsed(start)
 		if st == .Ok {
 			result.generation, result.expires_at = lease.generation, lease.expires_at
 			result.access_sha = sha(secret.expose(lease.access))

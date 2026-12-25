@@ -20,6 +20,8 @@ sys.path.insert(0, str(ROOT / "odin/rerunevidence"))
 sys.path.insert(0, str(ROOT / "scripts"))
 from model_check import make_gate  # noqa: E402
 from noko_simulation import simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SCRATCH, run, require, FAILURES = make_gate(ROOT, "rerun-blocker")
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -31,7 +33,7 @@ NAMED = ["shadow", "sibling", "hidden", "repair", "reuse"]
 MUTANTS = [("stale_fallback", "shadow", "admit"), ("swapped_item", "sibling", "blk"),
            ("erased_reason", "shadow", "reason"), ("ignored_authority", "hidden", "reason")]
 TEST = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
-MODES = {"none": ["-debug", "-o:none"], "speed": ["-o:speed"]}
+MODES = check_modes.select({"none": ["-debug", "-o:none"], "speed": ["-o:speed"]})
 RUNHOST_TESTS = ("rerun_blocked_line_is_bounded_and_fixed", "rerun_blocked_disclosure_needs_every_visibility_check",
                  "native_blocked_agent_wave_fixture", "rerun_blocked_allocation_failures_release_no_stale_detail",
                  "selection_fold_lets_a_newer_failed_attempt_shadow_an_older_success",
@@ -49,7 +51,7 @@ def boundaries():
     run("deps-runhost", ["python", "-B", DEPS, "odin/runhost", "--require", "odin/rerunevidence", "--forbid", "odin/cmd"])
     run("deps-replay", ["python", "-B", DEPS, "tests/rerun_blocker/replay", "--require", "odin/rerunevidence",
                         "--require", "vendor/raven/quint-odin", "--forbid", "odin/runhost"])
-    ok, out = run("probe-private", ["odin", "build", "tests/rerun_blocker/probe_private", "-vet", "-max-error-count:20",
+    ok, out = run("probe-private", ["odin", "build", "tests/rerun_blocker/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
                                     f"-out:{SCRATCH}/probe-private"], expect=(1,))
     if ok:
         for name in ("blocked_line", "BLOCKED_LINE_BYTES", "select_disclose", "select_blocker_admitted",
@@ -107,7 +109,7 @@ def model():
     run("quint-invariant", ["quint", "run", SPEC, "--invariant=safe", "--max-samples=1000", "--max-steps=30",
                             f"--seed={SEED}", "--backend", "rust", "--verbosity=1"])
     ok, text = run("quint-simulate", [".raven/raven", "quint", "simulate", SPEC, "safe", "100", "30", SEED])
-    replay = ["odin", "build", "tests/rerun_blocker/replay", "-vet", "-vet-packages:main,rerunevidence", ATTR]
+    replay = ["odin", "build", "tests/rerun_blocker/replay", *check_modes.plain(), "-vet", "-vet-packages:main,rerunevidence", ATTR]
     exe = SCRATCH / "replay"
     built, _ = run("replay-build", [*replay, f"-out:{exe}"])
     named = {n: traces / f"{n}_run.itf.json" for n in NAMED}

@@ -29,6 +29,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review_persist_cli import KEYS, legacy_refused  # noqa: E402
 from review_persist_fixture import Case, gone  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 FINDING = "finding approved src/a.txt high rejection-text-says-approved"
 ROUTE = [0, 1, 2, 0, 1, 3]
@@ -281,19 +283,20 @@ def matrix(mode):
 
 def main(noko_debug, noko_speed, scratch):
     results = {}
-    for name, noko in (("debug", noko_debug), ("speed", noko_speed)):
+    for name, noko in check_modes.given((("debug", noko_debug), ("speed", noko_speed))):
         results[name] = matrix(Mode(name, noko, scratch))
         print(f"review-persist prod: {name} {len(results[name])} observations")
-    assert results["debug"].keys() == results["speed"].keys()
-    for key, value in results["debug"].items():
-        assert value == results["speed"][key], (key, value, results["speed"][key])
-    print(f"review-persist prod: both modes agree on {len(results['debug'])} observations")
+    if len(results) > 1:
+        assert results["debug"].keys() == results["speed"].keys()
+        for key, value in results["debug"].items():
+            assert value == results["speed"][key], (key, value, results["speed"][key])
+    print(f"review-persist prod: {check_modes.describe(results)} agree on {len(results['debug'])} observations")
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions are required")
-    paths = [Path(p).resolve(strict=True) for p in sys.argv[1:3]]
+    paths = [Path(p).resolve(strict=True) if p else "" for p in sys.argv[1:3]]
     assert len(paths) == 2, __doc__
     Path(".raven").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".raven").resolve(), prefix="review-persist-prod.") as td:

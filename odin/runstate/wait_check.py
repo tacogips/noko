@@ -29,6 +29,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runstate"
 sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 from scratch import active_run
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SEED = 12345
 MODEL = PKG / "wait.qnt"
@@ -165,7 +167,7 @@ def stage_replay():
     if not directed or not random:
         return note("replay", False, "traces required")
     ok = True
-    for mode, label in (("none", "debug"), ("speed", "speed")):
+    for mode, label in check_modes.select((("none", "debug"), ("speed", "speed"))):
         out = WORK / f"wait-replay-{label}"
         if not stage(f"replay-build-{label}", build_replay(ROOT, out, mode)):
             ok = False

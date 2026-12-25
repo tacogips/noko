@@ -29,6 +29,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -151,7 +153,7 @@ for banned in ("sorry", "axiom", "native_decide", "admit"):
 # 4. Native tests in both optimization modes. The pure package allocates
 # nothing, and the store tests run over private store directories. Bad memory
 # fails the run, so a leak or a bad free is a failure.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-occurrence-{mode}", ["odin", "test", "odin/occurrence", "-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
                                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{RUN}/unit-occurrence-{mode}"])
     store_root = PRIVATE / f"store-{mode}"
@@ -184,14 +186,14 @@ NAMED = ["happy", "conflict", "overlap", "gap", "rollback", "overlap_policy", "d
 MUTANTS = ["inclusive_upper", "reset_queue_cap", "split_source_per_tick", "accepted_rollback", "duplicate_insert", "early_cursor_advance"]
 VET = ["-vet", "-vet-packages:main,occurrence", ATTR]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/occurrence/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/occurrence/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for m in MUTANTS:
             mexe = RUN / f"replay-{m}"
-            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/occurrence/replay", *VET, f"-define:OCCURRENCE_MUTANT={m}", f"-out:{mexe}"])
+            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/occurrence/replay", *check_modes.plain(), *VET, f"-define:OCCURRENCE_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
         # The restored production build passes the same traces again.
@@ -203,7 +205,7 @@ if built:
 
 # 7. Real executables, link check and CLI process fixtures.
 builds = {}
-for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]), ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"])):
+for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]), ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"]))):
     out = RUN / f"noko-{name}"
     ok, _ = run(f"build-noko-{name}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator,eventstore,occurrence",
                                        *flags, ATTR, f"-out:{out}"])
@@ -214,15 +216,15 @@ for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]), ("fault", [
             print(f"ok   link-{name}: pinned SQLite, no system library", flush=True)
         except AssertionError as exc:
             require(False, f"link-{name}: {exc}")
-if len(builds) == 3:
-    run("cli-fixtures", ["python", "-B", "tests/event_occurrence/check.py", builds["debug"], builds["speed"], builds["fault"]])
+if len(builds) == len(check_modes.select(("debug", "speed", "fault"))):
+    run("cli-fixtures", ["python", "-B", "tests/event_occurrence/check.py", builds["debug"], check_modes.path(builds, "speed"), builds["fault"]])
 else:
     require(False, "a noko build failed, so the CLI fixtures did not run")
 
 # 8. Public consumer.
 run("deps-consumer", ["python", "-B", DEPS, "tests/occurrence_consumer", "--require", "odin/occurrence", "--require", "odin/eventstore",
                       "--forbid", "odin/runhost", "--forbid", "odin/runstore"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe_c = RUN / f"consumer-{mode}"
     ok, _ = run(f"consumer-{mode}", ["odin", "build", "tests/occurrence_consumer", "-vet", "-vet-packages:main", f"-o:{mode}", f"-out:{exe_c}"])
     if ok:

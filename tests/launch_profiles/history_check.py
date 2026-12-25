@@ -19,6 +19,9 @@ import time
 import check
 import history_fixtures as hf
 import sources
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ensure = check.check
 BIN = check.BIN
@@ -319,7 +322,7 @@ if __name__ == "__main__":
         sys.exit("usage: history_check.py ABSOLUTE_PATH_TO_NOKO ABSOLUTE_PATH_TO_DRIVER_NOKO")
     BIN_DRIVER = check.DRIVER
     legacy = hf.legacy_writer(check.WORK)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         public = sources.build(sources.ROOT / "tests/launch_profiles/history_control",
                                check.WORK / f"history-control-{mode}", f"-o:{mode}")
         for case in (case_public_and_guarded_entries, case_allocation_failure):

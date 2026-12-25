@@ -45,6 +45,8 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 INSTANCE = "local"
@@ -98,7 +100,7 @@ def build_binaries():
     if shutil.which("odin") is None:
         sys.exit("odin is not on PATH; run through mise or pass three prebuilt absolute paths")
     out = {}
-    for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]), ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"])):
+    for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]), ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"]))):
         target = WORK / f"noko-{name}"
         cmd = ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator,eventstore", *flags, ATTR, f"-out:{target}"]
         log = WORK / f"build-{name}.log"
@@ -115,10 +117,10 @@ def build_binaries():
 def resolve_binaries():
     if len(sys.argv) == 1:
         built = build_binaries()
-        return built["debug"], built["speed"], built["fault"]
-    if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+        return built["debug"], check_modes.path(built, "speed"), built["fault"]
+    if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not (sys.argv[1] and sys.argv[3]):
         sys.exit("usage: check.py [ABS_DEBUG_NOKO ABS_SPEED_NOKO ABS_FAULT_NOKO]")
-    for path in sys.argv[1:]:
+    for path in filter(None, sys.argv[1:]):
         if not os.access(path, os.X_OK):
             sys.exit(f"not an executable: {path}")
     return sys.argv[1], sys.argv[2], sys.argv[3]
@@ -1122,7 +1124,7 @@ def main():
     global DEBUG, SPEED, FAULT
     DEBUG, SPEED, FAULT = resolve_binaries()
     cases = []
-    for label, binary in (("debug", DEBUG), ("speed", SPEED)):
+    for label, binary in check_modes.given((("debug", DEBUG), ("speed", SPEED))):
         cases += [
             (usage_cases, binary), (init_cases, binary), (legacy_cases, binary), (cycle_cases, binary, label), (policy_cases, binary),
             (permission_cases, binary), (corruption_cases, binary), (overflow_cases, binary), (inert_controls, binary, label),

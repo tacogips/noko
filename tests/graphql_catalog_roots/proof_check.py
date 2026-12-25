@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / 'tests' / 'graphql_catalog_roots' / 'model.qnt'
@@ -68,7 +71,7 @@ def main():
         require(status == 0 and binary.exists(), f'{name} builds', text)
         return binary
 
-    for mode in ('none', 'speed'):
+    for mode in check_modes.select(('none', 'speed')):
         binary = build(f'replay-{mode}', f'-o:{mode}')
         for name in sorted(WANT):
             status, text = run([binary, found[name]])

@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
@@ -111,7 +113,7 @@ def main():
     if states(traces_dir / "link_run.itf.json") != states(REGRESSION):
         raise ValueError("the link regression trace differs from the model")
     traces.append(REGRESSION)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         exe = build(out, "replay-" + mode, PKG / "prompt_replay", mode)
         replay(out, "replayed-" + mode, exe, traces)
 

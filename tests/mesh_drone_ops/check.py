@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/mesh_drone_ops"
@@ -97,7 +99,7 @@ def main():
         require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem " + theorem)
     run("lean", [raven, "lean", "prove", PROOF])
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for directory, (package, tests) in UNIT.items():
             name = f"unit-{directory.replace('/', '-')}-{mode}"
             names = ",".join(f"{package}.{test}" for test in tests)
@@ -129,7 +131,7 @@ def main():
         return binary
 
     clean = f"Replayed {len(traces)} traces (meshserve) leaks=0 bad_frees=0"
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = replay(f"replay-{mode}", TESTS / "replay", flags)
         require(clean in run(f"replay-{mode}", [binary, *traces]).splitlines(), "incomplete replay")
 
@@ -142,21 +144,21 @@ def main():
                 shutil.copyfile(source, stage / relative / source.name)
     (stage / "vendor/hako/.raven").mkdir(parents=True)
     shutil.copyfile(archive, stage / "vendor/hako/.raven/libhako_sqlite.a")
-    baseline = replay("stage-baseline", stage / "tests/mesh_drone_ops/replay", [])
+    baseline = replay("stage-baseline", stage / "tests/mesh_drone_ops/replay", check_modes.plain())
     run("stage-baseline", [baseline, *traces])
     for name, (source, old, new, witness) in MUTANTS.items():
         path = stage / source
         original = path.read_text()
         require(original.count(old) == 1, f"mutant {name} does not apply exactly once")
         path.write_text(original.replace(old, new))
-        binary = replay("mutant-" + name, stage / "tests/mesh_drone_ops/replay", [])
+        binary = replay("mutant-" + name, stage / "tests/mesh_drone_ops/replay", check_modes.plain())
         path.write_text(original)
         text = run("mutant-" + name, [binary, witnesses[witness]], expect_fail=True)
         require("kind STATE_MISMATCH" in text, f"mutant {name} failed for the wrong reason")
-    restored = replay("stage-restored", stage / "tests/mesh_drone_ops/replay", [])
+    restored = replay("stage-restored", stage / "tests/mesh_drone_ops/replay", check_modes.plain())
     require(clean in run("stage-restored", [restored, *traces]).splitlines(), "restored copy did not replay")
 
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         noko = work / f"noko-{mode}"
         run(f"build-noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                                    "-vet-packages:main,workcli,meshcli,meshserve,meshstore,meshrules", *flags,

@@ -46,10 +46,13 @@ sys.path.insert(0, str(HERE))
 import fixture  # noqa: E402
 from pki import Pki, PkiError  # noqa: E402
 from selfcheck import BLOCKED_SNDBUF_BYTES  # noqa: E402
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 # ---- named bounds and names ------------------------------------------------
 
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 SRC_REL = "odin/providertransport"
 VENDOR_REL = "vendor/odin-http-client/odin/http"
 VENDOR_COLLECTION_REL = "vendor/odin-http-client/odin"

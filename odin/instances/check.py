@@ -17,6 +17,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -94,7 +96,7 @@ run("deps-service", ["python", "-B", DEPS, "odin/instances", "--require", "odin/
                      "--forbid", "odin/runhost", "--forbid", "vendor/miko", "--forbid", "vendor/odin-graphql"])
 run("deps-decision", ["python", "-B", DEPS, "odin/instances/decision", "--forbid", "odin/flowplan",
                       "--forbid", "odin/cmd", "--forbid", "vendor"])
-run("consumer", ["odin", "run", "tests/instances/consumer", "-vet", "-vet-packages:main", f"-out:{RUN}/consumer"])
+run("consumer", ["odin", "run", "tests/instances/consumer", *check_modes.plain(), "-vet", "-vet-packages:main", f"-out:{RUN}/consumer"])
 ok, out = run("private-symbol", ["odin", "check", "tests/instances/negative"], expect=(1,))
 require(ok and "publish" in out, "the private symbol control did not fail on publish")
 
@@ -105,7 +107,7 @@ run("lean", [".raven/raven", "lean", "prove", "odin/instances/proofs/Instances.l
 
 # 3. Native tests in both modes with exact names and counts, then the binaries.
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     for label, package, prefix, names, vet in (
             ("decision", "odin/instances/decision", "instancedecision", DECISION_TESTS, "instancedecision"),
             ("service", "odin/instances", "instances", SERVICE_TESTS, "instances,instancedecision"),
@@ -143,7 +145,7 @@ def build(label, *defines):
     exe = RUN / label
     ok, _ = run(f"build-{label}", ["odin", "build", "odin/instances/replay", "-vet",
                                    "-vet-packages:main,instancedecision",
-                                   "-custom-attribute:raven_checked,raven_wrap", *defines, f"-out:{exe}"])
+                                   "-custom-attribute:raven_checked,raven_wrap", *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if ok else None
 
 
@@ -164,7 +166,7 @@ if exe:
             require(ok and "STATE_MISMATCH" in out, f"mutant {mutant} was not rejected at {witness}")
 
 # 6. Real executables over private stores and loopback.
-if require(len(binaries) == 2, "both executables are required"):
+if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):
     run("acceptance", ["python", "-B", "tests/instances/check.py", *binaries])
 
 if FAILURES:

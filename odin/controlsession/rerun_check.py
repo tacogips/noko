@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "controlsession"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -117,7 +119,7 @@ for line in re.findall(r"depends on axioms: \[([^\]]*)\]", out):
 run("lean-control", [".raven/raven", "lean", "prove", "odin/controlsession/proofs/Control.lean"])
 
 # 3. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/controlsession", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -156,7 +158,7 @@ NAMED = ["success", "foreign_parent", "wrong_entry", "stale_revision", "grant_mi
          "duplicate", "retirement", "ambiguous_commit", "failed_reopen", "late_success"]
 REPLAY = "odin/controlsession/replay_rerun"
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", REPLAY, "-vet", "-vet-packages:main,controlsession", ATTR, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", "-vet-packages:main,controlsession", ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     require(all(p.is_file() for p in named), "a named witness trace is missing")
@@ -199,7 +201,7 @@ if built:
                         ("step", "wrong_entry"), ("grant", "grant_mismatch"), ("twice", "duplicate"),
                         ("uncertain", "ambiguous_commit")):
         mutant_exe = RUN / f"replay-mutant-{name}"
-        mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", REPLAY, "-vet", "-vet-packages:main,controlsession",
+        mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", "-vet-packages:main,controlsession",
                                                     ATTR, f"-define:RR_MUTANT={name}", f"-out:{mutant_exe}"])
         if mb:
             ok, out = run(f"replay-mutant-diverges-{name}", [mutant_exe, traces / f"{trace}_run.itf.json"], expect=(1,))

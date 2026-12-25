@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "workgraph"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -96,7 +98,7 @@ for name, theorem in (("Identity", "control_identity"), ("Bound", "control_bound
     require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes with an exact count.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/workgraph", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -124,7 +126,7 @@ if ok:
 def build(label, *defines):
     exe = RUN / label
     built, _ = run(f"build-{label}", ["odin", "build", "odin/workgraph/replay", "-vet", "-vet-packages:main,workgraph",
-                                      ATTR, *defines, f"-out:{exe}"])
+                                      ATTR, *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if built else None
 
 

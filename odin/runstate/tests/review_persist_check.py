@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import time
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin" / "runstate"
@@ -245,7 +247,7 @@ def replay(label, exe, paths, expect=(0,)):
 
 
 exes = {}
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exes[mode] = build(f"replay-{mode}", "odin/runstate/review_replay", f"-o:{mode}")
     if exes[mode]:
         replay(f"replay-{mode}-all", exes[mode], files)

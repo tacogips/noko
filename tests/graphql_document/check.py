@@ -27,6 +27,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -144,7 +146,7 @@ def proof():
             check(used <= {"propext", "Classical.choice", "Quot.sound"}, f"{name} uses {sorted(used)}")
 
 
-MODES = {"debug": ["-debug"], "speed": ["-o:speed"]}
+MODES = check_modes.select({"debug": ["-debug"], "speed": ["-o:speed"]})
 TEST_DEFINES = ["-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
 CMD_TESTS = [
     "graphql_parse_accepts_actions_sources_and_grants", "graphql_parse_refuses_ambiguous_forms",
@@ -234,7 +236,7 @@ def model():
     fixture.write_text(json.dumps(WORKFLOW))
     env = dict(TOOL_ENV, GRAPHDOC_FIXTURE=str(fixture))
     replay = BUILD / "replay"
-    build = ["odin", "build", "odin/graphdoc/replay", "-vet", "-vet-packages:main,graphdoc"]
+    build = ["odin", "build", "odin/graphdoc/replay", *check_modes.plain(), "-vet", "-vet-packages:main,graphdoc"]
     run("replay-build", [*build, f"-out:{replay}"])
     require_stage()
     named = [TRACES / f"{name}_run.itf.json" for name in NAMED]
@@ -674,7 +676,7 @@ def main():
         require_stage()
         # The unchanged runtime route acceptance over the moved schema.
         run("graphql-runtime-regression", [sys.executable, "-B", "tests/graphql_runtime/check.py",
-                                           products["debug"][0], products["speed"][0]])
+                                           *check_modes.given([product[0] for product in products.values()])])
     finally:
         shutil.rmtree(SCRATCH, ignore_errors=True)
         print(f"checked={CHECKED[0]} failures={len(FAILURES)} logs={LOGS}", flush=True)

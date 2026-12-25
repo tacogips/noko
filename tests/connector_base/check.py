@@ -214,22 +214,31 @@ def invalid_request(c):
 
 
 def cancel_time(c):
-    with c.run.server(script=[reply(silent=True)]) as api:
-        r = c.drive("fetch", grants=[grant(api)], cancel_ms=300, head_ms=10_000, **bearer())
+    # The clock of a cancellation starts when the request or connection has arrived, so that a
+    # busy machine cannot cancel earlier than the state under test.
+    def cancelled(r, what):
+        require(r["elapsed_ms"] >= 300 and 0 <= r["cancel_lag_ms"] <= 700, f"{what}: {r['elapsed_ms']} ms, "
+                f"{r['cancel_lag_ms']} ms after the cancellation")
+
+    at = c.dir / "request"
+    with c.run.server(script=[reply(silent=True)], arrived=at) as api:
+        r = c.drive("fetch", grants=[grant(api)], cancel_ms=300, cancel_after=str(at), head_ms=10_000, **bearer())
         equal((r["code"], r["delivery"]), ("Cancelled", "Unknown"), "silent after the request")
-        require(300 <= r["elapsed_ms"] <= 1000, f"cancel after {r['elapsed_ms']} ms")
-    with c.run.server(silent_handshake=True) as api:
-        r = c.drive("fetch", grants=[grant(api)], cancel_ms=300, head_ms=10_000, **bearer())
+        cancelled(r, "silent after the request")
+    at = c.dir / "connection"
+    with c.run.server(silent_handshake=True, arrived=at) as api:
+        r = c.drive("fetch", grants=[grant(api)], cancel_ms=300, cancel_after=str(at), head_ms=10_000, **bearer())
         equal((r["code"], r["delivery"]), ("Cancelled", "Not_Sent"), "silent handshake")
-        require(300 <= r["elapsed_ms"] <= 1000, f"cancel after {r['elapsed_ms']} ms")
+        cancelled(r, "silent handshake")
     with c.run.server(script=[reply(body=b"x" * 100, trickle=0.1)]) as api:
         r = c.drive("fetch", grants=[grant(api)], total_ms=1000, **bearer())
         equal(r["code"], "Timeout", "trickle")
         require(1000 <= r["elapsed_ms"] <= 2000, f"timeout after {r['elapsed_ms']} ms")
-    with c.run.server(script=[reply(503, headers=[("Retry-After", "20")])]) as api:
-        r = c.drive("fetch", grants=[grant(api)], cancel_ms=300, attempts=3, **bearer())
+    at = c.dir / "retry"
+    with c.run.server(script=[reply(503, headers=[("Retry-After", "20")])], arrived=at) as api:
+        r = c.drive("fetch", grants=[grant(api)], cancel_ms=300, cancel_after=str(at), attempts=3, **bearer())
         equal((r["code"], len(api.requests)), ("Cancelled", 1), "cancel in a retry wait")
-        require(300 <= r["elapsed_ms"] <= 1000, f"cancel after {r['elapsed_ms']} ms")
+        cancelled(r, "cancel in a retry wait")
 
 
 def limits(c):
@@ -393,7 +402,7 @@ def lock_wait(c):
         equal(busy["status_text"], "busy", "slower than the wait")
         cancelled = c.drive("acquire", **acquire_values(c, tokens, cancel_ms=200))
         equal(cancelled["status_text"], "cancelled", "cancel while waiting")
-        require(cancelled["elapsed_ms"] < 700, f"cancel took {cancelled['elapsed_ms']} ms")
+        require(0 <= cancelled["cancel_lag_ms"] < 500, f"cancel took {cancelled['cancel_lag_ms']} ms")
         equal(json.loads(c.finish(holder)[0])["status_text"], "ok", "holder")
         equal(len(tokens.requests), 1, "one request")
 

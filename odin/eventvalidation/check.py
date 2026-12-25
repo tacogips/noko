@@ -25,6 +25,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -143,7 +145,7 @@ def declared(package, names=None):
     return found
 
 
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     for label, package in (("decisions", "odin/eventvalidation"), ("host", "odin/eventvalidationcli"), ("catalog", "odin/catalog")):
         flags = []
         names = declared(ROOT / package)
@@ -178,14 +180,14 @@ NAMED = ["success", "empty", "mixed_misses", "denied_scope", "bad_config", "fail
 MUTANTS = ["inverted_authority", "early_lookup", "skipped_last_rule", "miss_as_live", "failure_as_miss", "ignored_close",
            "stale_diagnostics"]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/eventvalidation/replay", "-vet", ATTR, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/eventvalidation/replay", *check_modes.plain(), "-vet", ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for mutant in MUTANTS:
             bad = RUN / f"replay-{mutant}"
-            ok, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/eventvalidation/replay", "-vet", ATTR,
+            ok, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/eventvalidation/replay", *check_modes.plain(), "-vet", ATTR,
                                                    f"-define:EVENTVALIDATION_MUTANT={mutant}", f"-out:{bad}"])
             if ok:
                 run(f"mutant-rejected-{mutant}", [bad, *named], expect=(1,))
@@ -197,7 +199,7 @@ if built:
 
 # 7. Independent consumers.
 for name in ("event_validation_consumer", "event_validation_provider"):
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out_path = RUN / f"{name}-{mode}"
         ok, _ = run(f"build-{name}-{mode}", ["odin", "build", f"tests/{name}", "-vet", f"-o:{mode}", f"-out:{out_path}"])
         if ok:
@@ -205,7 +207,7 @@ for name in ("event_validation_consumer", "event_validation_provider"):
 
 # 8. Real executables, link check and CLI fixtures.
 builds = {}
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     (RUN / mode).mkdir()
     out_path = RUN / mode / "noko"
     ok, _ = run(f"build-noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", f"-o:{mode}", ATTR, f"-out:{out_path}"])
@@ -216,8 +218,8 @@ for mode in ("none", "speed"):
             print(f"ok   link-{mode}: pinned SQLite, no system library", flush=True)
         except AssertionError as exc:
             require(False, f"link-{mode}: {exc}")
-if len(builds) == 2:
-    run("cli-fixtures", ["python", "-B", "tests/event_validation/check.py", builds["none"], builds["speed"]])
+if len(builds) == len(check_modes.select(("none", "speed"))):
+    run("cli-fixtures", ["python", "-B", "tests/event_validation/check.py", builds["none"], check_modes.path(builds, "speed")])
 else:
     require(False, "a noko build failed, so the CLI fixtures did not run")
 

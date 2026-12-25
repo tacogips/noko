@@ -253,6 +253,7 @@ start_slot :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, r: dstore.Record, l: 
 		failure = "launch_paths_refused"
 	}
 	if failure == "" {
+		// lifetime: slots is a fixed array; tick_slot joins the worker before it frees the turn.
 		slot.worker = thread.create_and_start_with_poly_data(&slot.turn, work_turn)
 		if slot.worker == nil {failure = "thread_unavailable"}
 	}

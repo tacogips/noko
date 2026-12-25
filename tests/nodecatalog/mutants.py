@@ -20,6 +20,8 @@ import re
 import shutil
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -62,7 +64,7 @@ def tree(work, name, mutation):
             raise SystemExit(f"mutant {name} no longer matches exactly once")
         path.write_text(text.replace(original, replacement))
     binary = base / "replay-bin"
-    subprocess.run(["odin", "build", str(base / "odin/nodecatalog/replay"), "-o:speed", f"-out:{binary}"],
+    subprocess.run(["odin", "build", str(base / "odin/nodecatalog/replay"), check_modes.tool(), f"-out:{binary}"],
                    check=True, timeout=900)
     return binary
 

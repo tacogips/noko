@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "directrun"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -160,7 +162,7 @@ for hole in ("sorry", "axiom", "native_decide", "unsafe", "implemented_by", "ext
     require(not re.search(rf"\b{hole}\b", source), f"proof mentions {hole}")
 
 # 4. Native tests and the consumer, both modes, bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     flags = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
     ok, text = run(f"unit-directrun-{mode}", ["odin", "test", "odin/directrun", *flags, f"-out:{RUN}/directrun-{mode}"])
     require(ok and re.search(rf"Finished {PACKAGE_TESTS} tests", text), f"directrun {mode}: expected {PACKAGE_TESTS} tests")
@@ -203,7 +205,7 @@ def build_replay(label, mode, mutant=None):
 
 named = [traces / f"{n}_run.itf.json" for n in RUNS]
 if require(all(p.is_file() for p in named), "a named trace is missing"):
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         exe = build_replay(f"production-{mode}", mode)
         if not exe:
             continue
@@ -221,8 +223,9 @@ if require(all(p.is_file() for p in named), "a named trace is missing"):
 
 # 7. Real executables, checked and optimized, then the command acceptance.
 SCRATCH = private_scratch()
-binaries = []
-for mode in ("none", "speed"):
+modes = check_modes.select(("none", "speed"))
+binaries = {}
+for mode in modes:
     exe = RUN / f"noko-{mode}"
     cmd = ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,directrun,callstep,decide", f"-o:{mode}",
            f"-out:{exe}"]
@@ -230,11 +233,12 @@ for mode in ("none", "speed"):
         cmd.append("-debug")
     ok, _ = run(f"cli-build-{mode}", cmd)
     if ok:
-        binaries.append(exe)
+        binaries[mode] = exe
         ok, text = run(f"cli-linkage-{mode}", ["otool", "-L", exe])
         require("libsqlite3" not in text and "turso" not in text.lower(), f"{mode} links a foreign SQLite")
-if len(binaries) == 2:
-    run("cli-acceptance", [sys.executable, "-B", "tests/direct_run/acceptance.py", SCRATCH, *binaries])
+if require(len(binaries) == len(modes), "a noko build failed, so the CLI acceptance did not run"):
+    run("cli-acceptance", [sys.executable, "-B", "tests/direct_run/acceptance.py", SCRATCH, binaries["none"],
+                           check_modes.path(binaries, "speed")])
 
 print(f"checked {COUNTER[0]} stages, logs in {RUN}", flush=True)
 if FAILURES:

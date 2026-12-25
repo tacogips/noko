@@ -59,3 +59,7 @@ authorization code flow with PKCE and a loopback callback, refresh, revoke and
 `google.lease` for connectors. It uses `auth`, `transport` and `secret`; the
 host opens the store and the client. `mise run verify:google-auth` checks it
 (`docs/migration/noko-google-auth.md`).
+
+`odin/connectors/web` is `noko web`: public pages and feeds as readable,
+untrusted text over that transport, with no credential
+(`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).

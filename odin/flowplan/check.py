@@ -17,6 +17,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir
 sys.path.insert(0, str(Path(__file__).resolve().parent / "tests"))
 from boundaries import CONSUMER_SYSTEM, linked
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 PKG = Path("odin/flowplan")
 MODEL = PKG / "model.qnt"
@@ -58,7 +60,7 @@ def verify(work):
                 or len(trace["states"]) < 2 or trace["states"][0]["op"] != "init"):
             raise ValueError(f"invalid witness {path}")
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         flags = ["-vet", "-o:" + mode]
         output = run("package-" + mode, "odin", "test", PKG, *flags,
                      "-define:ODIN_TEST_TRACK_MEMORY=true", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",

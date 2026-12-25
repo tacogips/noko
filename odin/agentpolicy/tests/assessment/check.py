@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[4] / "scripts"))
+import check_modes  # noqa: E402
 
 PACKAGE = Path("odin/agentpolicy")
 HERE = PACKAGE / "tests/assessment"
@@ -40,7 +42,7 @@ def check(directory):
     run("compile.log", ["lean", "-R", proofs, "-o", directory / "Agentpolicy.olean",
                         proofs / "Agentpolicy.lean"])
     expected = read_rows(run("lean.txt", ["lean", "--run", HERE / "Vectors.lean"]))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         actual = read_rows(run(mode + ".txt", ["odin", "run", HERE, "-vet", "-o:" + mode,
                                                "-out:" + str(directory / mode)]))
         for index, (left, right) in enumerate(zip(expected, actual)):

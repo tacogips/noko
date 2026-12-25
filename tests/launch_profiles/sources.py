@@ -8,9 +8,12 @@ only read.
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
 EARLIER = "claude-sonnet-5-5"
 # Production spells no model name. The harness passes this one with --grant-model.
 CURRENT = "claude-sonnet-5-6"
@@ -71,7 +74,7 @@ def scratch_tree(dest, edits, extra=()):
 
 def build(package, out, *flags):
     """Build one package. A failed build is always fatal, never a rejection."""
-    done = subprocess.run(["odin", "build", str(package), "-vet", f"-out:{out}", *flags],
+    done = subprocess.run(["odin", "build", str(package), "-vet", f"-out:{out}", *check_modes.plain(), *flags],
                           capture_output=True, text=True, timeout=600)
     if done.returncode != 0:
         raise SystemExit(f"build of {package} failed:\n{done.stdout}{done.stderr}")

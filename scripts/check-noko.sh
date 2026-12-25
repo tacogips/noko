@@ -8,6 +8,7 @@ esac
 if test -z "${RAVEN_RUN_DIR-}"; then
   exec .raven/raven builds run -- sh scripts/check-noko.sh "$@"
 fi
+. scripts/check-modes.sh
 run=$(mise exec -- python -B scripts/noko_simulation.py run)
 pkg=odin/$1
 sh scripts/verify-design.sh "$1"
@@ -15,7 +16,7 @@ spec=$pkg/$1.qnt
 work=$(mktemp -d "$run/noko-$1.XXXXXXXX")
 echo "Noko $1 artifacts $work"
 odin check "$pkg" -no-entry-point -vet -vet-packages:"$1"
-odin build "$pkg/replay" -vet -vet-packages:"main,$1" -out:"$work/replay"
+odin build "$pkg/replay" $check_plain -vet -vet-packages:"main,$1" -out:"$work/replay"
 .raven/raven quint check "$spec"
 quint test "$spec" --match '_run$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 set -- "$work"/*_run.itf.json
@@ -25,7 +26,7 @@ python scripts/check-replay-mutation.py "$pkg" "$work"
 # The ACP worker model is replayed against the same production transitions in
 # its own runner and output directory, so its traces never reach the legacy one.
 if test "$pkg" = odin/adapter; then
-  odin build odin/adapter/acpreplay -vet -vet-packages:main -out:"$work/acpreplay"
+  odin build odin/adapter/acpreplay $check_plain -vet -vet-packages:main -out:"$work/acpreplay"
   .raven/raven quint check odin/adapter/acp.qnt
   mkdir "$work/acp-traces"
   quint test odin/adapter/acp.qnt --match '_run$' --backend rust --seed=12345 \
@@ -73,20 +74,20 @@ quint run "$spec" --invariant=safe --max-samples=1000 --max-steps=60 --seed=1234
 set --
 if test "$pkg" = odin/adapter; then
   mkdir "$work/ok"
-  odin build vendor/miko/claude/tests/fixture -vet -out:"$work/fixture"
+  odin build vendor/miko/claude/tests/fixture $check_plain -vet -out:"$work/fixture"
   # Offline ACP peers, both named agy: Miko's own fixture and the local fake that
   # observes argv, environment and selection order. cases/ holds one working
   # directory per scenario and scratch/ is the host's private scratch root.
   mkdir -p "$work/acp/miko" "$work/acp/local" "$work/acp/cases" "$work/acp/scratch"
-  odin build vendor/miko/acp/tests/fixture -out:"$work/acp/miko/agy"
-  odin build odin/adapter/tests/agy -out:"$work/acp/local/agy"
+  odin build vendor/miko/acp/tests/fixture $check_plain -out:"$work/acp/miko/agy"
+  odin build odin/adapter/tests/agy $check_plain -out:"$work/acp/local/agy"
   # The pinned offline Pi peer, and the witnesses of entry authority and client
   # deadlines that entry_test.odin replays through the production decisions.
   mkdir -p "$work/pi/cases" "$work/pi/scratch" "$work/entry-traces"
-  odin build vendor/miko/pi_rpc/tests/fixture -out:"$work/pi/fixture"
+  odin build vendor/miko/pi_rpc/tests/fixture $check_plain -out:"$work/pi/fixture"
   # The offline Cursor launcher and the three directories of its grant.
   mkdir -p "$work/cursor/bin" "$work/cursor/work" "$work/cursor/home" "$work/cursor/tmp"
-  odin build tests/local_cursor/child -vet -vet-packages:main -out:"$work/cursor/bin/launcher"
+  odin build tests/local_cursor/child $check_plain -vet -vet-packages:main -out:"$work/cursor/bin/launcher"
   .raven/raven quint check odin/adapter/entry.qnt
   quint test odin/adapter/entry.qnt --match '_run$' --backend rust --seed=12345 \
     --out-itf "$work/entry-traces/{test}.itf.json"
@@ -96,7 +97,7 @@ if test "$pkg" = odin/adapter; then
     "-define:NOKO_PI_ROOT=$work/pi" "-define:NOKO_CURSOR_ROOT=$work/cursor" \
     "-define:NOKO_ENTRY_TRACES=$work/entry-traces"
 fi
-for mode in -debug -o:speed; do
+for mode in $check_flags; do
   odin test "$pkg" -vet "$mode" "$@" -define:ODIN_TEST_THREADS=1 \
     -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/tests"
   if test "$pkg" = odin/aicli; then

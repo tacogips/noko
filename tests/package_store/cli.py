@@ -412,7 +412,7 @@ def commit_without_sync(host):
 
 
 def main():
-    if len(sys.argv) != 3 or not os.environ.get("RAVEN_RUN_DIR"):
+    if len(sys.argv) not in (2, 3) or not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("usage: cli.py DEBUG SPEED through .raven/raven builds run")
     run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve()
     for binary in (str(Path(p).resolve()) for p in sys.argv[1:]):

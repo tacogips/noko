@@ -4,6 +4,8 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 PACKAGE = Path(__file__).resolve().parent
 ROOT = PACKAGE.parents[1]
@@ -34,7 +36,7 @@ def main():
     }:
         raise ValueError("incomplete Lean admission matrix")
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         def build(name, src):
             binary = evidence / f"{name}-{mode}"
             run(f"build-{name}-{mode}", "odin", "build", src, "-vet", f"-o:{mode}", f"-out:{binary}")

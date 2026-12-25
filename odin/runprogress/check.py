@@ -25,6 +25,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'runprogress'
@@ -97,7 +99,7 @@ def main():
                                               '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true',
                                               '-define:ODIN_TEST_THREADS=1', '-out:' + str(out)])
 
-        for mode in ('none', 'speed'):
+        for mode in check_modes.select(('none', 'speed')):
             r = test('pkg', PKG, mode)
             note(r.returncode == 0 and 'were successful' in r.stdout, f'package tests {mode}')
 
@@ -189,7 +191,7 @@ def main():
         # Replay on the production decisions through the external consumer.
         replay_dir = PKG / 'replay'
         names = [str(traces[n]) for n in DIRECTED if n in traces]
-        for mode, extra in (('debug', []), ('speed', ['-o:speed'])):
+        for mode, extra in check_modes.select((('debug', check_modes.plain()), ('speed', ['-o:speed']))):
             binary = work / f'replay-{mode}'
             built = run(f'replay-build-{mode}', ['odin', 'build', str(replay_dir), '-vet', *extra, '-out:' + str(binary)])
             note(built.returncode == 0, f'replay build {mode}')
@@ -225,7 +227,7 @@ def main():
 
         def replay_tree(label, tree, trace):
             binary = scratch / f'replay-{label}'
-            built = run(f'control-{label}-build', ['odin', 'build', str(tree / 'odin' / 'runprogress' / 'replay'),
+            built = run(f'control-{label}-build', ['odin', 'build', str(tree / 'odin' / 'runprogress' / 'replay'), *check_modes.plain(),
                                                    '-vet', '-out:' + str(binary)])
             if built.returncode != 0 or trace not in traces:
                 return None

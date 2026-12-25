@@ -10,11 +10,14 @@ import os
 import pathlib
 import subprocess
 import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 PT = ROOT / "tests" / "provider_transport"
 PKG = ROOT / "odin" / "providertransport"
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 STEP_TIMEOUT = 3600
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 RAVEN = ROOT / ".raven" / "raven"

@@ -14,6 +14,9 @@ import shutil
 import sqlite3
 import subprocess
 from contextlib import ExitStack
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -52,7 +55,7 @@ def unit():
                   "workflow_cli_maps_errors_to_distinct_refusals",
                   "definition_cli_dispatch_claims_only_its_words",
                   "definition_cli_paths_collapse_and_refuse_parents")), 6, ["-vet-packages:main,workflowcli"]))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, count, extra in suites:
             label = f"unit-{Path(package).name}-{mode}"
             cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *extra, *edits.MEMORY, f"-out:{RUN}/{label}"]
@@ -75,7 +78,7 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
     replay = RUN / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *named])
     return named
 
@@ -101,7 +104,7 @@ def mutants(named):
         require(text.count(clean) == 1, f"mutant {name} does not select exactly one site")
         target.write_text(text.replace(clean, broken))
         exe = RUN / f"replay-{name}"
-        run(f"build-{name}", ["odin", "build", copy / REPLAY, f"-out:{exe}"])
+        run(f"build-{name}", ["odin", "build", copy / REPLAY, *check_modes.plain(), f"-out:{exe}"])
         out = run(f"mutant-{name}", [exe, named[WITNESSES.index(witness)]], expect=(1,))
         require(f"step={step} field={field}" in out, f"mutant {name} did not diverge at step {step} on {field}")
 
@@ -273,7 +276,7 @@ def removed_flags(binary, suffix=""):
 
 
 def processes():
-    for mode, flags in (("debug", ["-o:none", "-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-o:none", "-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-{mode}"
         consumer = RUN / f"consumer-{mode}"
         run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--",
@@ -287,7 +290,7 @@ def processes():
         print(f"process scenario {mode}: ok", flush=True)
     # The design refuses the attached =value spelling with the same message.
     # Checked after both scenarios so it cannot hide their results.
-    for mode in ("debug", "speed"):
+    for mode in check_modes.select(("debug", "speed")):
         removed_flags(str(RUN / f"noko-{mode}"), "=x")
 
 

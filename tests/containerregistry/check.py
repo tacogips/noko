@@ -13,6 +13,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin" / "containerregistry"
@@ -69,7 +72,7 @@ def boundaries():
     for path in PACKAGE.glob("*.odin"):
         if not path.name.endswith("_test.odin"):
             check(not re.search(r'import[^\n]*"core:(os|sys|c)\b', path.read_text()), f"IO import in {path.name}")
-    _, log = run("odin", "build", "tests/containerregistry/probe_private", "-vet", "-max-error-count:20",
+    _, log = run("odin", "build", "tests/containerregistry/probe_private", "-vet", *check_modes.plain(), "-max-error-count:20",
                  f"-out:{WORK / 'probe-private'}", expect=1)
     for name in ["publish", "lock_registry", "open_root", "parse_document", "render_document"]:
         check(f"'{name}' is not exported by 'containerregistry_store'" in log, f"private name {name}:\n{log}")
@@ -92,7 +95,7 @@ def native():
     suites = [("odin/containerregistry", 6, []), ("odin/containerregistry/store", 6, [FAULTS]),
               ("odin/containercli", 5, [])]
     binaries = {}
-    for mode in ["-debug", "-o:speed"]:
+    for mode in check_modes.select(["-debug", "-o:speed"]):
         tag = mode.lstrip("-").replace(":", "-")
         for index, (package, count, extra) in enumerate(suites):
             _, log = run("odin", "test", package, "-vet", mode, *extra, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
@@ -129,7 +132,7 @@ def replay(binary, trace):
 
 
 def build_replay(tree, out):
-    run("odin", "build", tree / "odin" / "containerregistry" / "replay", "-vet", FAULTS, f"-out:{out}")
+    run("odin", "build", tree / "odin" / "containerregistry" / "replay", "-vet", *check_modes.plain(), FAULTS, f"-out:{out}")
 
 
 def model():

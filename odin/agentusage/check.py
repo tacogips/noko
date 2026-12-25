@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'agentusage'
 sys.path.insert(0, str(ROOT / 'scripts'))
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 APPROVED = {
     'odin/agentusage/design.md': 'c75a3a70cce9c46b7f6bb362f54f0b062d1af35c293ef1f01ef1739fc87d5084',
@@ -189,7 +191,7 @@ def main():
         note(anchored(expected), 'vector Lean behavioral anchors')
 
         baseline_ok = True
-        for mode, flags in (('debug', []), ('speed', ['-o:speed'])):
+        for mode, flags in check_modes.select((('debug', check_modes.plain()), ('speed', ['-o:speed']))):
             binary = work / ('vectors-' + mode)
             build = run('vectors-build-' + mode, ['mise', 'exec', '--', 'odin', 'build',
                         str(vectors), '-vet', *flags, '-out:' + str(binary)])
@@ -224,13 +226,13 @@ def main():
             source.write_text(original.replace(anchor, replacement))
             mutant = work / 'vectors-mutant'
             built = run('vectors-mutant-build', ['mise', 'exec', '--', 'odin', 'build',
-                        str(tree / 'odin/agentusage/vectors'), '-vet', '-out:' + str(mutant)])
+                        str(tree / 'odin/agentusage/vectors'), *check_modes.plain(), '-vet', '-out:' + str(mutant)])
             bad = run('vectors-mutant-run', [str(mutant), str(inputs)]) if built.returncode == 0 else None
             mutated = records(bad)
             source.write_text(original)
             restored = work / 'vectors-restored'
             rebuilt = run('vectors-restored-build', ['mise', 'exec', '--', 'odin', 'build',
-                          str(tree / 'odin/agentusage/vectors'), '-vet', '-out:' + str(restored)])
+                          str(tree / 'odin/agentusage/vectors'), *check_modes.plain(), '-vet', '-out:' + str(restored)])
             clean = run('vectors-restored-run', [str(restored), str(inputs)]) if rebuilt.returncode == 0 else None
             control_ok = wrong_result_control(
                 baseline_ok, built.returncode == 0 and rebuilt.returncode == 0,
@@ -280,7 +282,7 @@ def main():
 
         # Replay builds (debug + speed) and directed replay.
         replay_bins = {}
-        for mode, extra in (('debug', []), ('speed', ['-o:speed'])):
+        for mode, extra in check_modes.select((('debug', check_modes.plain()), ('speed', ['-o:speed']))):
             binary = work / f'replay-{mode}'
             built = run(f'replay-build-{mode}', ['odin', 'build', 'odin/agentusage/replay',
                                                  '-vet', *extra, '-out:' + str(binary)])
@@ -350,7 +352,7 @@ def main():
         # Odin check + native suites in both modes.
         note(run('odin-check', ['odin', 'check', 'odin/agentusage', '-no-entry-point',
                                 '-vet']).returncode == 0, 'odin check')
-        for mode in ('none', 'speed'):
+        for mode in check_modes.select(('none', 'speed')):
             result = run(f'native-{mode}', [
                 'mise', 'exec', '--', 'odin', 'test', 'odin/agentusage', '-vet', '-o:' + mode,
                 '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true',
@@ -438,7 +440,7 @@ def main():
             def scratch_replay(label):
                 out_bin = work / (label + '-replay')
                 built = run(label + '-build', ['odin', 'build',
-                                               str(copy_root / 'odin/agentusage/replay'), '-vet',
+                                               str(copy_root / 'odin/agentusage/replay'), *check_modes.plain(), '-vet',
                                                '-out:' + str(out_bin)])
                 return built, out_bin
 
@@ -448,7 +450,7 @@ def main():
                     return
                 pristine_bin = work / (label + '-pristine-replay')
                 built_p = run(label + '-pristine-build', ['odin', 'build',
-                                                          str(copy_root / 'odin/agentusage/replay'), '-vet',
+                                                          str(copy_root / 'odin/agentusage/replay'), *check_modes.plain(), '-vet',
                                                           '-out:' + str(pristine_bin)])
                 trace = traces[trace_name]
                 pre = run(label + '-pristine', [str(pristine_bin), str(trace)])
@@ -492,7 +494,7 @@ def main():
             claude, codex = 'label = "claude"', 'label = "codex"'
             labels = originals[provider_src]
             if labels.count(claude) == 1 and labels.count(codex) == 1:
-                test_args = ['odin', 'test', str(copy_root / 'odin/agentusage'), '-vet', '-o:speed',
+                test_args = ['odin', 'test', str(copy_root / 'odin/agentusage'), '-vet', check_modes.tool(),
                              '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-define:ODIN_TEST_THREADS=1',
                              '-define:ODIN_TEST_NAMES=agentusage.render_exact_and_short_buffer']
                 pre = run('render-pristine-test', ['mise', 'exec', '--', *test_args])

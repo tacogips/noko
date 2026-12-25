@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: mutants.py ABSOLUTE_SCRATCH_DIR ITF_LIST_FILE")
@@ -55,7 +57,7 @@ def copy_tree(dst):
 
 def run_replay(tree, tag):
     env = {**os.environ, "RR_ITF_LIST": str(ITF_LIST)}
-    cmd = ["odin", "test", str(tree / "tests/root_result/native"), "-vet",
+    cmd = ["odin", "test", str(tree / "tests/root_result/native"), *check_modes.plain(), "-vet",
            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
            "-define:ODIN_TEST_NAMES=root_result_native.itf_traces_replay_production",
            f"-out:{SCRATCH}/mutant-{tag}"]

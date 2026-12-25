@@ -12,6 +12,8 @@ import re
 import shutil
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_attempts/Attempt.qnt"
@@ -88,7 +90,7 @@ def main():
     weak.write_text(text.replace(guard, guard.replace("f.now < f.expiry", "f.now ≤ f.expiry")))
     run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names in UNIT.items():
             label = f"unit-{package.replace('/', '-')}-{mode}"
             out = run(label, ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
@@ -152,7 +154,7 @@ def main():
         return ""
 
     replay = work / "replay-bin"
-    run("replay-build", ["odin", "build", "tests/task_attempts/replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", "tests/task_attempts/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     for path in directed + seeded:
         bad = diverges(replay, path, path.name)
         need(not bad, bad)
@@ -167,11 +169,11 @@ def main():
         need(old in body, f"mutant {name} no longer matches the source")
         source.write_text(body.replace(old, new))
         binary = tree / "replay-bin"
-        run(f"mutant-build-{name}", ["odin", "build", tree / "tests/task_attempts/replay", f"-out:{binary}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / "tests/task_attempts/replay", *check_modes.plain(), f"-out:{binary}"])
         need(any(diverges(binary, p, p.name) for p in directed), f"mutant {name} survived the witnesses")
 
     binaries = []
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / f"noko-{mode}"
         run(f"build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,taskattempt,workboard,store,workcli", f"-o:{mode}", f"-out:{binary}"])

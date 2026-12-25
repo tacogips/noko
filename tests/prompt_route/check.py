@@ -21,6 +21,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import corpus  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 MODEL = HERE / "route.qnt"
 SEED, SAMPLES, MAX_STEPS = 12345, 100, 24
@@ -348,7 +350,7 @@ def cli_routes(out, mode, exe):
 def canary_scan(out):
     canaries = (corpus.PARENT_CANARY, corpus.REPLACEMENT_CANARY)
     stores = [out / "work"]
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         stores += sorted((out / f"cli-{mode}").glob("*/store"))
     files = [p for s in stores for p in s.rglob("*") if p.is_file() and p.name != "source"]
     blobs = [p.read_bytes() for p in files] + list(corpus.oracle.outputs)
@@ -377,7 +379,7 @@ def main():
 
 
 def stages(out):
-    exes = {m: build(out, "replay-" + m, HERE / "replay", m) for m in ("none", "speed")}
+    exes = {m: build(out, "replay-" + m, HERE / "replay", m) for m in check_modes.select(("none", "speed"))}
     check_corpus(out, exes["none"])
     directed = generate(out)
     manifest, paths = regressions(out, directed)

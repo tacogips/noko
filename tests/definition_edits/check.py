@@ -23,6 +23,8 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:definition-edits")
@@ -64,7 +66,7 @@ def boundaries():
                          "vendor/odin-graphql"])
     run("deps-api", ["python", "-B", DEPS, "odin/definitionapi", "--require", "odin/catalog", "--forbid", "odin/cmd"])
     run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/definitionapi"])
-    out = run("probe-private", ["odin", "build", "tests/definition_edits/probe_private", "-max-error-count:20",
+    out = run("probe-private", ["odin", "build", "tests/definition_edits/probe_private", *check_modes.plain(), "-max-error-count:20",
                                 f"-out:{RUN}/probe-private"], expect=(1,))
     for name in ("publish_prepared", "commit_publication", "load_branch", "plan_definition", "record_definition"):
         require(f"'{name}' is not exported by 'catalog'" in out, f"private name {name} was not refused")
@@ -111,7 +113,7 @@ def unit():
                   "definition_histories_and_request_keys_stay_independent",
                   "definition_damaged_history_fails_closed",
                   "definition_allocation_failure_writes_nothing")), 7))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, count in suites:
             label = f"unit-{Path(package).name}-{mode}"
             cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *MEMORY, f"-out:{RUN}/{label}"]
@@ -135,7 +137,7 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
     replay = RUN / "replay"
-    run("replay-build", ["odin", "build", "tests/definition_edits/replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", "tests/definition_edits/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *named])
     mutants = (("DEFINITION_MUTANT", "off_by_one", "both_directions", 2, "version"),
                ("DEFINITION_MUTANT", "missing_revision_check", "stale_aba", 3, "status"),
@@ -144,7 +146,7 @@ def model():
                ("REPLAY_MUTANT", "double_publication", "both_directions", 1, "revision"))
     for key, mutant, witness, step, field in mutants:
         exe = RUN / f"replay-{mutant}"
-        run(f"build-{mutant}", ["odin", "build", "tests/definition_edits/replay", f"-define:{key}={mutant}",
+        run(f"build-{mutant}", ["odin", "build", "tests/definition_edits/replay", *check_modes.plain(), f"-define:{key}={mutant}",
                                 f"-out:{exe}"])
         out = run(f"mutant-{mutant}", [exe, traces / f"{witness}_run.itf.json"], expect=(1,))
         require(f"step={step} field={field}" in out, f"mutant {mutant} did not diverge at step {step} on {field}")
@@ -482,7 +484,7 @@ def interrupted(probe, binary, consumer, stack):
 
 def processes():
     consumer = RUN / "consumer"
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-{mode}"
         run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,definitionapi,definitionedit",
                                    *flags, f"-out:{binary}"])
@@ -492,10 +494,10 @@ def processes():
             scenario(str(binary), f"{consumer}-{mode}", stack)
         print(f"process scenario {mode}: ok", flush=True)
     probe = RUN / "noko-durability"
-    run("build-probe", ["odin", "build", "odin/cmd/noko", "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
+    run("build-probe", ["odin", "build", "odin/cmd/noko", *check_modes.plain(), "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
                         f"-out:{probe}"])
     with ExitStack() as stack:
-        interrupted(str(probe), str(RUN / "noko-speed"), f"{consumer}-speed", stack)
+        interrupted(str(probe), str(RUN / f"noko-{check_modes.last('debug')}"), f"{consumer}-{check_modes.last('debug')}", stack)
     print("interrupted publication: ok", flush=True)
 
 

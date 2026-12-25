@@ -31,6 +31,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin" / "records"
@@ -266,7 +268,7 @@ def check(work):
         seeded.append(out)
 
     # Production builds: one clean and one per targeted fault.
-    build = ["odin", "build", str(REPLAY), "-vet", "-vet-packages:main,records"]
+    build = ["odin", "build", str(REPLAY), *check_modes.plain(), "-vet", "-vet-packages:main,records"]
     must_pass(work, "replay-build", build + [f"-out:{work / 'records-replay'}"])
     for mutant, _, _ in MUTANTS:
         must_pass(work, f"replay-build-{mutant}", build + [

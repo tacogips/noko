@@ -22,6 +22,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'recovery'
@@ -122,7 +124,7 @@ def stage_quint(g):
 
 def stage_replay(g):
     """Replay on the genuine decision engine, checked and speed builds."""
-    for mode, extra in (('debug', []), ('speed', ['-o:speed'])):
+    for mode, extra in check_modes.select((('debug', check_modes.plain()), ('speed', ['-o:speed']))):
         binary = g.work / f'replay-{mode}'
         built = g.run(f'replay-build-{mode}', [*MISE, 'odin', 'build', str(PKG / 'replay'), '-vet', *extra,
                                                '-out:' + str(binary)])
@@ -141,7 +143,7 @@ def stage_replay(g):
 
 def replay_with(g, label, target, trace):
     binary = g.scratch / f'replay-{label}'
-    built = g.run(f'control-{label}-build', [*MISE, 'odin', 'build', str(target / 'replay'), '-vet',
+    built = g.run(f'control-{label}-build', [*MISE, 'odin', 'build', str(target / 'replay'), *check_modes.plain(), '-vet',
                                              '-out:' + str(binary)])
     if built.returncode != 0 or trace not in g.traces:
         return None
@@ -226,7 +228,7 @@ def stage_native_and_consumer(g):
     """Native suites and the independent consumer, checked and speed builds."""
     g.note(g.run('odin-check', [*MISE, 'odin', 'check', str(PKG), '-no-entry-point', '-vet']).returncode == 0,
            'odin check')
-    for mode in ('none', 'speed'):
+    for mode in check_modes.select(('none', 'speed')):
         result = g.run(f'native-{mode}', [
             *MISE, 'odin', 'test', str(PKG), '-vet', '-o:' + mode,
             '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-define:ODIN_TEST_THREADS=1',

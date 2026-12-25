@@ -18,6 +18,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -94,7 +96,7 @@ for source in production:
         require(fixture not in text, f"{source.name} holds the fixture value {fixture}")
 
 # 2. Private helpers stay inaccessible.
-ok, out = run("private-probe", ["odin", "build", "tests/workflow_copy/probe_private", "-vet", "-max-error-count:20",
+ok, out = run("private-probe", ["odin", "build", "tests/workflow_copy/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
                                 f"-out:{RUN}/probe-private"], expect=(1,))
 for name in ("walk", "retire", "restore", "remove_empty", "write_file", "Job"):
     require(f"'{name}' is not exported" in out, f"the private probe did not refuse {name}")
@@ -107,7 +109,7 @@ for banned in ("sorry ", "admit", "native_decide", "\naxiom "):
 
 # 4. Native tests with an exact count in both modes, and the vetted publisher.
 run("vet-local", ["odin", "check", "odin/workflowcopy/local", "-vet", "-no-entry-point"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/workflowcopy", "-vet", f"-o:{mode}", *TEST_FLAGS,
                                    f"-out:{RUN}/unit-{mode}"])
     require("Finished 7 tests" in out, f"unit-{mode} did not finish exactly 7 tests")
@@ -133,7 +135,7 @@ if ok:
         require(False, f"simulation validation: {exc}")
 
 replay = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/workflowcopy/replay", "-vet", "-vet-packages:main,workflowcopy",
+built, _ = run("replay-build", ["odin", "build", "odin/workflowcopy/replay", *check_modes.plain(), "-vet", "-vet-packages:main,workflowcopy",
                                 f"-out:{replay}"])
 named = [traces / f"{n}_run.itf.json" for n in NAMED]
 if built and require(all(p.is_file() for p in named), "a named trace is missing"):
@@ -161,7 +163,7 @@ if built and require(all(p.is_file() for p in named), "a named trace is missing"
     for mutant, trace in (("sequence", "stale_select"), ("scope", "user_scope"), ("nested", "create_rename"),
                           ("extra", "extra"), ("race", "race"), ("rollback", "rollback_exchange")):
         exe = RUN / f"replay-mutant-{mutant}"
-        mb, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/workflowcopy/replay",
+        mb, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/workflowcopy/replay", *check_modes.plain(),
                                                f"-define:WFC_MUTANT={mutant}", f"-out:{exe}"])
         if mb:
             ok, out = run(f"mutant-diverges-{mutant}", [exe, traces / f"{trace}_run.itf.json"], expect=(1,))
@@ -171,7 +173,7 @@ if built and require(all(p.is_file() for p in named), "a named trace is missing"
 # 6. Publisher faults, races and interruption through an independent consumer,
 #    then the real CLI, both without any probe in the shipped sources.
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     consumer = RUN / f"consumer-{mode}"
     ok, _ = run(f"consumer-build-{mode}", ["odin", "build", "tests/workflow_copy/consumer", "-vet",
                                            "-vet-packages:main", f"-o:{mode}", f"-out:{consumer}"])
@@ -182,7 +184,7 @@ for mode in ("none", "speed"):
                                        "-vet-packages:main,workflowcopy,cliargs", f"-o:{mode}", f"-out:{noko}"])
     if ok:
         binaries.append(noko)
-if require(len(binaries) == 2, "both CLI builds are required"):
+if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):
     run("cli", ["python", "-B", "tests/workflow_copy/check.py", *binaries])
 
 if FAILURES:
