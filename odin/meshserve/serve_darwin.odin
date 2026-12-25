@@ -269,7 +269,7 @@ serve_one :: proc(s: ^Server, client: net.TCP_Socket, buf: []u8) {
 
 @(private)
 serve_loop :: proc(s: ^Server, address: rules.Address, limit: int, out_fd, err_fd: i32) -> int {
-	stop_flag = false
+	intrinsics.atomic_store(&stop_flag, false)
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
 	posix.signal(.SIGINT, on_stop)

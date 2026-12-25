@@ -5,8 +5,10 @@ package configtoml
 import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 
 @(private = "file")
 Fixture :: struct {
@@ -262,4 +264,149 @@ set_edits_one_key_and_validates_before_writing :: proc(t: ^testing.T) {
 	put_file(t, &f, path, "broken =")
 	r = set_config_key(f.location, f.home, "paths.database", "/tmp/x/noko.sqlite", a)
 	testing.expect_value(t, r.status, Set_Status.Corrupt_Existing)
+
+	stale_edit_keeps_the_other_key(t, present = true)
+	stale_edit_keeps_the_other_key(t, present = false)
+	guard_covers_publication_and_sync(t, init = false)
+	guard_covers_publication_and_sync(t, init = true)
+	refusals_create_nothing(t)
+}
+
+// A second writer with its own opens and allocator, run while the first is held.
+@(private = "file")
+Rival :: struct {
+	t:      ^testing.T, // lifetime: the running test
+	f:      ^Fixture, // lifetime: the fixture of the running test
+	status: Set_Status,
+}
+
+@(private = "file")
+rival_publishes :: proc(data: rawptr, stage: Write_Stage) {
+	if stage != .Admitted {return}
+	rival := cast(^Rival)data
+	arena: virtual.Arena
+	if !testing.expect(rival.t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	rival.status = set_config_key(rival.f.location, rival.f.home, "tools.voice_helper_path", "/usr/bin/say", a).status
+}
+
+// The first writer admits, the second publishes another key, the first resumes.
+@(private = "file")
+stale_edit_keeps_the_other_key :: proc(t: ^testing.T, present: bool) {
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	if present {
+		testing.expect_value(t, write_config_atomic(f.location, "[media.tools]\nkeep = 'yes'\n", false, a), Write_Error.None)
+	}
+	rival := Rival{t = t, f = &f, status = .Write_Failed}
+	r := set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", {&rival, rival_publishes}, a)
+	testing.expect_value(t, rival.status, Set_Status.Updated)
+	testing.expect_value(t, r.status, Set_Status.Updated)
+	after := admit_config(f.location, f.home, a)
+	testing.expectf(t, strings.contains(after.text, "git_executable = \"/usr/bin/git\""), "first key lost: %q", after.text)
+	testing.expectf(t, strings.contains(after.text, "voice_helper_path = \"/usr/bin/say\""), "second key lost: %q", after.text)
+	testing.expect_value(t, strings.contains(after.text, "keep = \"yes\""), present)
+	// The published configuration is the one that holds both keys.
+	testing.expect(t, r.config.paths.voice_helper_path != nil && r.config.paths.git_executable != nil)
+}
+
+// Writes from another thread while the first writer holds the guard.
+@(private = "file")
+Contender :: struct {
+	t:         ^testing.T, // lifetime: the running test, which joins the thread
+	f:         ^Fixture, // lifetime: the fixture of the running test, which joins the thread
+	init:      bool,
+	thread:    ^thread.Thread, // owned: joined and destroyed by the test
+	progress:  sync.Sema, // posted when the second writer is blocked, or is done
+	contended: bool, // written before a post, read after the wait or the join
+	status:    Set_Status,
+	error:     Write_Error,
+	held:      int, // stages at which an independent open found the guard taken
+}
+
+@(private = "file")
+contender_hook :: proc(data: rawptr, stage: Write_Stage) {
+	if stage != .Contended {return}
+	c := cast(^Contender)data
+	c.contended = true
+	sync.sema_post(&c.progress)
+}
+
+@(private = "file")
+contender_run :: proc(c: ^Contender) {
+	defer sync.sema_post(&c.progress)
+	arena: virtual.Arena
+	if !testing.expect(c.t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	hook := Write_Hook{c, contender_hook}
+	if c.init {
+		c.error = write_config_atomic_hooked(c.f.location, "[tools]\nvoice_helper_path = '/usr/bin/say'\n", false, hook, a)
+	} else {
+		c.status = set_config_key_hooked(c.f.location, c.f.home, "tools.voice_helper_path", "/usr/bin/say", hook, a).status
+	}
+}
+
+// Is the guard of the parent directory taken, as seen by an independent open?
+@(private = "file")
+guard_taken :: proc(f: ^Fixture) -> bool {
+	fd := posix.open(cstr(f, f.home, "/.config/noko"), {.DIRECTORY, .CLOEXEC})
+	if fd < 0 {return false}
+	defer posix.close(fd) // releases the probe's own lock
+	return ct_flock(i32(fd), LOCK_EXCLUSIVE | LOCK_NONBLOCK) != 0 && ct_errno()^ == EWOULDBLOCK
+}
+
+@(private = "file")
+holder_hook :: proc(data: rawptr, stage: Write_Stage) {
+	c := cast(^Contender)data
+	if stage != .Locked && stage != .Renamed {return}
+	if guard_taken(c.f) {c.held += 1}
+	if stage != .Locked {return}
+	c.thread = thread.create_and_start_with_poly_data(c, contender_run, context)
+	if !testing.expect(c.t, c.thread != nil) {return}
+	// Returns when the second writer meets the guard, or ends without meeting it.
+	sync.sema_wait(&c.progress)
+}
+
+@(private = "file")
+guard_covers_publication_and_sync :: proc(t: ^testing.T, init: bool) {
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	c := Contender{t = t, f = &f, init = init, status = .Write_Failed, error = .Io}
+	hook := Write_Hook{&c, holder_hook}
+	if init {
+		testing.expect_value(t, write_config_atomic_hooked(f.location, "[tools]\ngit_executable = '/usr/bin/git'\n", false, hook, a), Write_Error.None)
+	} else {
+		testing.expect_value(t, set_config_key_hooked(f.location, f.home, "tools.git_executable", "/usr/bin/git", hook, a).status, Set_Status.Updated)
+	}
+	if c.thread != nil {thread.destroy(c.thread)}
+	testing.expect(t, c.contended)
+	testing.expect_value(t, c.held, 2)
+	text := admit_config(f.location, f.home, a).text
+	testing.expect(t, strings.contains(text, "git_executable"))
+	if init {
+		testing.expect_value(t, c.error, Write_Error.Already_Exists)
+		testing.expect(t, !strings.contains(text, "voice_helper_path"))
+	} else {
+		testing.expect_value(t, c.status, Set_Status.Updated)
+		testing.expect(t, strings.contains(text, "voice_helper_path"))
+	}
+}
+
+@(private = "file")
+refusals_create_nothing :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture_open(t, &f) {return}
+	defer fixture_close(&f)
+	a := f.allocator
+	parent := strings.concatenate({f.home, "/.config"}, a)
+	for bad in ([][2]string{{"paths.database", ""}, {"paths.database", "relative"}, {"plugin.catalog.url", "http://example.com"}, {"paths.unknown", "/x"}}) {
+		testing.expect_value(t, set_config_key(f.location, f.home, bad[0], bad[1], a).status, Set_Status.Usage)
+		testing.expect(t, !path_exists(parent, a))
+	}
 }

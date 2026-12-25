@@ -167,6 +167,7 @@ definition_history_orders_movement_and_resets :: proc(t: ^testing.T) {
  cancelled: u32 = 1
  stopped, stop_error := definition_history(s.root, HISTORY_READER, "demo", 100, context.allocator, &cancelled)
  testing.expect_value(t, stop_error, Error.Cancelled)
+ testing.expect(t, stopped.entries == nil && stopped.allocator == mem.Allocator{})
  release_definition_history(&stopped)
 
  // Redo membership covers the whole branch, not only the cursor.
@@ -276,7 +277,8 @@ definition_history_allocation_failure_returns_nothing :: proc(t: ^testing.T) {
    break
   }
   testing.expect_value(t, err, Error.Out_Of_Memory)
-  testing.expect_value(t, len(history.entries), 0)
+  testing.expect(t, history.entries == nil && history.allocator == mem.Allocator{})
+  release_definition_history(&history)
  }
  testing.expect(t, succeeded)
 }
@@ -338,6 +340,92 @@ expect_timestamps :: proc(t: ^testing.T, s: ^History_Store, id: string, legacy: 
    testing.expect_value(t, entry.created_at, "", loc = loc)
   }
  }
+}
+
+@(private = "file")
+refuse_history_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
+
+@(private = "file")
+history_install_rollback_fault :: proc(o: ^Owner, data: rawptr) {
+ _ = sqlite3_set_authorizer(o.db, refuse_history_rollback, data)
+}
+
+@(test)
+definition_history_reader_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s: History_Store
+ if !history_open(t, &s) { return }
+ defer _ = test_close(s.fd)
+ history_edit(t, &s, .Update, 1, 1, "b")
+ history_shut(t, &s)
+ hits := 0
+ result, why := definition_history_with_hook(s.root, HISTORY_READER, "demo", 100, context.allocator, nil, history_install_rollback_fault, &hits)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, result.entries == nil && result.allocator == mem.Allocator{})
+ release_definition_history(&result)
+}
+
+@(private = "file")
+history_hold_reader_statement :: proc(o: ^Owner, data: rawptr) {
+ stmt, err := sql_prepare_checked(o.db, "SELECT id FROM heads")
+ if err == .None {
+  _ = sqlite3_step(stmt)
+  (^rawptr)(data)^ = stmt
+ }
+}
+
+@(test)
+definition_history_reader_busy_close_retains_fences :: proc(t: ^testing.T) {
+ s: History_Store
+ if !history_open(t, &s) { return }
+ defer _ = test_close(s.fd)
+ history_edit(t, &s, .Update, 1, 1, "b")
+ history_shut(t, &s)
+ held: rawptr
+ result, why := definition_history_with_hook(s.root, HISTORY_READER, "demo", 100, context.allocator, nil, history_hold_reader_statement, &held)
+ testing.expect(t, held != nil)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, result.entries == nil && result.allocator == mem.Allocator{})
+ release_definition_history(&result)
+ writer, writer_error := open(s.root, .Existing, context.allocator)
+ testing.expect_value(t, writer_error, Error.Busy)
+ if writer_error == .None { _ = close(&writer) }
+ if held != nil { testing.expect_value(t, sql_finish(held), Error.None) }
+ history, retry_error := definition_history(s.root, HISTORY_READER, "demo", 100, context.allocator)
+ testing.expect_value(t, retry_error, Error.None)
+ testing.expect_value(t, len(history.entries), 1)
+ if len(history.entries) == 1 {
+  testing.expect(t, history.entries[0].actor == "test" && history.entries[0].reason == "edit")
+ }
+ release_definition_history(&history)
+ writer, writer_error = open(s.root, .Existing, context.allocator)
+ testing.expect_value(t, writer_error, Error.None)
+ if writer_error == .None { _ = close(&writer) }
+}
+
+@(test)
+definition_publication_replay_rollback_failure_returns_empty :: proc(t: ^testing.T) {
+ s: History_Store
+ if !history_open(t, &s) { return }
+ defer _ = test_close(s.fd)
+ defer _ = close(&s.owner)
+ history_edit(t, &s, .Update, 1, 1, "b")
+ patch := Definition_Publication{kind = .Patch, id = "demo", version = 2, revision = 2, request = history_next_key(&s), document = transmute([]u8)history_demo_with("c"), reason = "patch", actor = "graphql"}
+ history_publication(t, &s, patch, 3)
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, refuse_history_rollback, &hits), i32(0))
+ result, why := publish_definition(&s.owner, HISTORY_WRITER, patch, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, why, Error.Unknown)
+ testing.expect(t, s.owner.quarantined && result.document == nil && result.version == 0 && result.revision == 0 && !result.replayed && result.allocator == mem.Allocator{})
+ release_definition_result(&result)
+ _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
 }
 
 @(test)
@@ -418,6 +506,254 @@ definition_history_audit_upgrade_keeps_rows_and_fails_closed :: proc(t: ^testing
    history, err := definition_history(s.root, HISTORY_READER, "demo", 100, context.allocator)
    testing.expectf(t, err != .None && len(history.entries) == 0, "accepted %s", damage)
    release_definition_history(&history)
+  }
+ }
+}
+
+foreign import history_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+foreign history_sqlite {
+ sqlite3_trace_v2 :: proc "c" (db: rawptr, mask: u32, callback: proc "c" (u32, rawptr, rawptr, rawptr) -> i32, arg: rawptr) -> i32 ---
+}
+
+@(private = "file")
+History_Teardown :: struct {
+ deny_begin, deny_rollback, hold: bool,
+ begins, rollbacks, closes: int,
+ statement: rawptr, // owned by the test, which finalizes it
+}
+
+@(private = "file")
+watch_history_transaction :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action != 22 || first == nil { return 0 }
+ watch := cast(^History_Teardown)arg
+ switch string(first) {
+ case "BEGIN":
+  watch.begins += 1
+  if watch.deny_begin { return 1 }
+ case "ROLLBACK":
+  watch.rollbacks += 1
+  if watch.deny_rollback { return 1 }
+ }
+ return 0
+}
+
+// SQLite reports every close attempt, including one that answers busy.
+@(private = "file")
+count_history_close :: proc "c" (mask: u32, arg, db, unused: rawptr) -> i32 {
+ (^History_Teardown)(arg).closes += 1
+ return 0
+}
+
+@(private = "file")
+history_watch_reader :: proc(o: ^Owner, data: rawptr) {
+ watch := cast(^History_Teardown)data
+ _ = sqlite3_trace_v2(o.db, 0x08, count_history_close, data)
+ _ = sqlite3_set_authorizer(o.db, watch_history_transaction, data)
+ if watch.hold { history_hold_reader_statement(o, &watch.statement) }
+}
+
+@(test)
+definition_history_reader_teardown_matrix :: proc(t: ^testing.T) {
+ Case :: struct { deny_begin, deny_rollback, hold: bool, want: Error, rollbacks: int }
+ cases := [?]Case{
+  {false, false, false, .None, 1},
+  {true, false, false, .Write_Failed, 0},
+  {true, false, true, .Unknown, 0},
+  {false, true, false, .Unknown, 1},
+  {false, false, true, .Unknown, 1},
+  {false, true, true, .Unknown, 1},
+ }
+ s: History_Store
+ if !history_open(t, &s) { return }
+ defer _ = test_close(s.fd)
+ history_edit(t, &s, .Update, 1, 1, "b")
+ history_shut(t, &s)
+ for c, index in cases {
+  // Outlives the retained reader: it is closed by the public read below.
+  watch := History_Teardown{deny_begin = c.deny_begin, deny_rollback = c.deny_rollback, hold = c.hold}
+  result, why := definition_history_with_hook(s.root, HISTORY_READER, "demo", 100, context.allocator, nil, history_watch_reader, &watch)
+  testing.expectf(t, why == c.want, "case %d gave %v", index, why)
+  testing.expect_value(t, watch.begins, 1)
+  testing.expect_value(t, watch.rollbacks, c.rollbacks)
+  testing.expect_value(t, watch.closes, 1)
+  if c.want == .None {
+   testing.expect_value(t, len(result.entries), 1)
+  } else {
+   testing.expect(t, result.entries == nil && result.allocator == mem.Allocator{})
+  }
+  release_definition_history(&result)
+  if c.hold {
+   testing.expect(t, watch.statement != nil)
+   writer, busy := open(s.root, .Existing, context.allocator)
+   testing.expect_value(t, busy, Error.Busy)
+   if busy == .None { _ = close(&writer) }
+   if watch.statement != nil { testing.expect_value(t, sql_finish(watch.statement), Error.None) }
+  }
+  history, retry := definition_history(s.root, HISTORY_READER, "demo", 100, context.allocator)
+  testing.expect_value(t, retry, Error.None)
+  testing.expect(t, len(history.entries) == 1 && history.entries[0].actor == "test" && history.entries[0].reason == "edit")
+  release_definition_history(&history)
+  testing.expect_value(t, watch.closes, 2 if c.hold else 1)
+  writer, writer_error := open(s.root, .Existing, context.allocator)
+  testing.expect_value(t, writer_error, Error.None)
+  if writer_error == .None { _ = close(&writer) }
+ }
+}
+
+// Cancellation and every allocation failure keep their own error when the
+// teardown is clean, and the reader still rolls back and closes once.
+@(test)
+definition_history_reader_failures_end_cleanly :: proc(t: ^testing.T) {
+ s: History_Store
+ if !history_moved(t, &s) { return }
+ defer _ = test_close(s.fd)
+ history_shut(t, &s)
+ cancelled: u32 = 1
+ watch: History_Teardown
+ stopped, stop_error := definition_history_with_hook(s.root, HISTORY_READER, "demo", 100, context.allocator, &cancelled, history_watch_reader, &watch)
+ testing.expect_value(t, stop_error, Error.Cancelled)
+ testing.expect(t, stopped.entries == nil && stopped.allocator == mem.Allocator{})
+ testing.expect(t, watch.begins == 1 && watch.rollbacks == 1 && watch.closes == 1)
+ release_definition_history(&stopped)
+ failures := 0
+ for allowed in 0 ..< 256 {
+  budget := History_Budget{context.allocator, allowed}
+  counted: History_Teardown
+  history, err := definition_history_with_hook(s.root, HISTORY_READER, "demo", 100, mem.Allocator{history_budget_proc, &budget}, nil, history_watch_reader, &counted)
+  testing.expect(t, counted.begins == 1 && counted.rollbacks == 1 && counted.closes == 1)
+  if err == .None {
+   testing.expect_value(t, len(history.entries), 4)
+   release_definition_history(&history)
+   break
+  }
+  failures += 1
+  testing.expect_value(t, err, Error.Out_Of_Memory)
+  testing.expect(t, history.entries == nil && history.allocator == mem.Allocator{})
+  release_definition_history(&history)
+ }
+ // Four entries own labels, so several failures strike a partly labelled list.
+ testing.expectf(t, failures > 8, "only %d allocation failures", failures)
+}
+
+// Follows the copied document from allocation to its wiped release.
+@(private = "file")
+Wipe_Watch :: struct {
+ backing: mem.Allocator,
+ size: int, // length of the published document
+ last, document: rawptr, // identities only, never read after release
+ releases, unwiped: int,
+ deny_insert, deny_commit, deny_rollback: bool,
+ inserts, commits, rollbacks: int,
+}
+
+@(private = "file")
+wipe_watch_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+ watch := cast(^Wipe_Watch)data
+ if mode == .Free && old_memory != nil && old_memory == watch.document {
+  watch.releases += 1
+  for value in mem.byte_slice(old_memory, old_size) { if value != 0 { watch.unwiped += 1; break } }
+ }
+ bytes, err := watch.backing.procedure(watch.backing.data, mode, size, alignment, old_memory, old_size, loc)
+ if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && size == watch.size && err == nil { watch.last = raw_data(bytes) }
+ return bytes, err
+}
+
+@(private = "file")
+watch_late_failure :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if first == nil { return 0 }
+ watch := cast(^Wipe_Watch)arg
+ // The event insert is prepared after the document copy.
+ if action == 18 && string(first) == "definition_events" {
+  watch.inserts += 1
+  watch.document = watch.last
+  if watch.deny_insert { return 1 }
+ }
+ if action == 22 && string(first) == "COMMIT" {
+  watch.commits += 1
+  if watch.deny_commit { return 1 }
+ }
+ if action == 22 && string(first) == "ROLLBACK" {
+  watch.rollbacks += 1
+  if watch.deny_rollback { return 1 }
+ }
+ return 0
+}
+
+// History rows, events, receipts and the demo head.
+@(private = "file")
+history_counts :: proc(t: ^testing.T, o: ^Owner) -> (counts: [4]i64) {
+ testing.expect_value(t, sql_row(o.db, "SELECT (SELECT count(*) FROM history),(SELECT count(*) FROM definition_events),(SELECT count(*) FROM receipts),(SELECT seq FROM heads WHERE id='demo')", counts[:]), Error.None)
+ return
+}
+
+@(private = "file")
+history_write :: proc(o: ^Owner, patch: bool, key: Request_ID, a: mem.Allocator) -> (Definition_Result, Error) {
+ if patch {
+  return publish_definition(o, HISTORY_WRITER, {kind = .Patch, id = "demo", version = 3, revision = 3, request = key, document = transmute([]u8)history_demo_with("wiped-document-text"), reason = "patch", actor = "graphql"}, a)
+ }
+ return edit_definition(o, HISTORY_WRITER, {action = .Update, id = "demo", version = 3, revision = 3, request = key, text = "wiped-document-text", reason = "edit", actor = "test"}, a)
+}
+
+// A store whose audit layout already exists, so only the event row is new.
+@(private = "file")
+history_audited :: proc(t: ^testing.T, s: ^History_Store) -> bool {
+ if !history_open(t, s) { return false }
+ history_edit(t, s, .Update, 1, 1, "b")
+ history_publication(t, s, {kind = .Patch, id = "demo", version = 2, revision = 2, request = history_next_key(s), document = transmute([]u8)history_demo_with("c"), reason = "patch", actor = "graphql"}, 3)
+ return true
+}
+
+@(test)
+definition_writes_failing_late_return_nothing :: proc(t: ^testing.T) {
+ for patch in ([2]bool{false, true}) {
+  control: History_Store
+  if !history_audited(t, &control) { return }
+  published, control_error := history_write(&control.owner, patch, history_next_key(&control), context.allocator)
+  testing.expect_value(t, control_error, Error.None)
+  size := len(published.document)
+  release_definition_result(&published)
+  history_shut(t, &control)
+  _ = test_close(control.fd)
+  if !testing.expect(t, size > 0) { return }
+
+  for commit in ([2]bool{false, true}) {
+   for deny_rollback in ([2]bool{false, true}) {
+    s: History_Store
+    if !history_audited(t, &s) { return }
+    before := history_counts(t, &s.owner)
+    key := history_next_key(&s)
+    watch := Wipe_Watch{backing = context.allocator, size = size, deny_insert = !commit, deny_commit = commit, deny_rollback = deny_rollback}
+    testing.expect_value(t, sqlite3_set_authorizer(s.owner.db, watch_late_failure, &watch), i32(0))
+    result, why := history_write(&s.owner, patch, key, mem.Allocator{wipe_watch_proc, &watch})
+    unknown := commit || deny_rollback
+    // A refused prepare is the body's own error, which the clean unwind keeps.
+    testing.expectf(t, why == (Error.Unknown if unknown else Error.Corrupt), "patch=%v commit=%v denied=%v gave %v", patch, commit, deny_rollback, why)
+    testing.expect_value(t, s.owner.quarantined, unknown)
+    testing.expect_value(t, watch.inserts, 1)
+    testing.expect_value(t, watch.commits, 1 if commit else 0)
+    testing.expect_value(t, watch.rollbacks, 1)
+    testing.expect(t, watch.document != nil && watch.releases == 1 && watch.unwiped == 0)
+    testing.expect(t, result.document == nil && result.version == 0 && result.revision == 0 && !result.replayed && result.allocator == mem.Allocator{})
+    release_definition_result(&result)
+    _ = sqlite3_set_authorizer(s.owner.db, nil, nil)
+    history_shut(t, &s)
+    if history_reopen(t, &s) {
+     testing.expect_value(t, history_counts(t, &s.owner), before)
+     applied, apply_error := history_write(&s.owner, patch, key, context.allocator)
+     testing.expect_value(t, apply_error, Error.None)
+     testing.expect(t, !applied.replayed && applied.version == 4 && applied.revision == 4 && strings.contains(string(applied.document), "wiped-document-text"))
+     release_definition_result(&applied)
+     after := history_counts(t, &s.owner)
+     testing.expect_value(t, after, [4]i64{before[0] + 1, before[1] + 1, before[2] + 1, 4})
+     replay, replay_error := history_write(&s.owner, patch, key, context.allocator)
+     testing.expect_value(t, replay_error, Error.None)
+     testing.expect(t, replay.replayed && replay.version == 4 && replay.revision == 4)
+     release_definition_result(&replay)
+     testing.expect_value(t, history_counts(t, &s.owner), after)
+     history_shut(t, &s)
+    }
+    _ = test_close(s.fd)
+   }
   }
  }
 }

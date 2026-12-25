@@ -56,6 +56,29 @@ lock_entries_keep_fields_and_normalize_the_fingerprint :: proc(t: ^testing.T) {
 	journal_publication_failures(t)
 	store_path_confirmation(t)
 	store_path_confirmation_failures(t)
+	rollback_journal_cleanup_outcomes(t)
+}
+
+@(private = "file")
+rollback_journal_cleanup_outcomes :: proc(t: ^testing.T) {
+	for unlink_failure in ([]bool{true, false}) {
+		w := Work{}
+		root, made := new_stage(&w)
+		testing.expect(t, made)
+		if !made {return}
+		paths := Paths{scope = SCOPE_PROJECT, store_root = join(root, "store"), lock_root = join(root, "lock")}
+		seam := Atomic_Test_Seam{fail_lock_rename = true, fail_undo_journal_unlink = unlink_failure, fail_undo_journal_sync = !unlink_failure}
+		problem := commit(&w, paths, Plan{}, &seam)
+		testing.expect(t, seam.saw_lock_rename && seam.saw_undo_journal_unlink)
+		if unlink_failure {
+			testing.expect_value(t, problem, "package store recovery required")
+			testing.expect(t, !seam.saw_undo_journal_sync && journal_pending(paths))
+		} else {
+			testing.expect_value(t, problem, "package store recovery confirmation is uncertain")
+			testing.expect(t, seam.saw_undo_journal_sync && !journal_pending(paths))
+		}
+		work_destroy(&w)
+	}
 }
 
 @(private = "file")
@@ -237,6 +260,7 @@ lock_commit_visible_sync_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, commit(&w, paths, Plan{upserts = []Upsert{first}}), "")
 	before, problem := read_lockfile(paths.lock_root)
 	testing.expect_value(t, problem, "")
+	expected_b := lock_bytes([]Entry{entry_b})
 	second := Upsert{candidate = Candidate{digest = entry_b.digest, tree = b}, entry = entry_b}
 	seam := Atomic_Test_Seam{fail_lock_sync = true}
 	problem = commit(&w, paths, Plan{before = before, upserts = []Upsert{second}}, &seam)
@@ -245,6 +269,7 @@ lock_commit_visible_sync_failure :: proc(t: ^testing.T) {
 	after, read_problem := read_lockfile(paths.lock_root)
 	testing.expect_value(t, read_problem, "")
 	testing.expect(t, len(after.entries) == 1 && after.entries[0].digest == entry_b.digest)
+	testing.expect_value(t, string(after.bytes), string(expected_b))
 	payload, found := read_path(join(join(paths.store_root, "b"), "payload"))
 	testing.expect(t, found == .Found && string(payload) == entry_b.digest)
 	testing.expect(t, journal_pending(paths))
@@ -256,7 +281,7 @@ lock_commit_visible_sync_failure :: proc(t: ^testing.T) {
 	// Reopen all selected objects after the refused writer as well.
 	again, again_problem := read_lockfile(paths.lock_root)
 	testing.expect_value(t, again_problem, "")
-	testing.expect_value(t, string(again.bytes), string(after.bytes))
+	testing.expect_value(t, string(again.bytes), string(expected_b))
 	again_payload, again_found := read_path(join(join(paths.store_root, "b"), "payload"))
 	testing.expect(t, again_found == .Found && string(again_payload) == entry_b.digest)
 	again_receipt, again_receipt_found := read_path(join(join(paths.store_root, ADMISSIONS_NAME), "b.json"))
@@ -379,6 +404,14 @@ lock_commit_rename_control :: proc(t: ^testing.T) {
 	testing.expect_value(t, commit(&w, paths, Plan{upserts = []Upsert{first}}), "")
 	before, problem := read_lockfile(paths.lock_root)
 	testing.expect_value(t, problem, "")
+	store, store_state := open_dir(paths.store_root)
+	testing.expect(t, store_state == .Found)
+	if store_state != .Found {return}
+	original_tree, tree_state := stat_at(store, "b")
+	close_fd(store)
+	testing.expect(t, tree_state == .Found)
+	original_receipt, original_receipt_state := read_path(join(join(paths.store_root, ADMISSIONS_NAME), "b.json"))
+	testing.expect(t, original_receipt_state == .Found)
 	second := Upsert{candidate = Candidate{digest = entry_b.digest, tree = b}, entry = entry_b}
 	seam := Atomic_Test_Seam{fail_lock_rename = true}
 	problem = commit(&w, paths, Plan{before = before, upserts = []Upsert{second}}, &seam)
@@ -387,11 +420,20 @@ lock_commit_rename_control :: proc(t: ^testing.T) {
 	after, read_problem := read_lockfile(paths.lock_root)
 	testing.expect_value(t, read_problem, "")
 	testing.expect(t, len(after.entries) == 1 && after.entries[0].digest == entry_a.digest)
+	testing.expect_value(t, string(after.bytes), string(before.bytes))
+	store, store_state = open_dir(paths.store_root)
+	testing.expect(t, store_state == .Found)
+	if store_state != .Found {return}
+	restored_tree, restored_state := stat_at(store, "b")
+	_, backup_state := stat_at(store, ".old-b")
+	close_fd(store)
+	testing.expect(t, restored_state == .Found && restored_tree.device == original_tree.device && restored_tree.inode == original_tree.inode && backup_state == .Absent)
 	testing.expect(t, !journal_pending(paths))
 	payload, found := read_path(join(join(paths.store_root, "b"), "payload"))
 	testing.expect(t, found == .Found && string(payload) == entry_a.digest)
 	receipt, receipt_found := read_path(join(join(paths.store_root, ADMISSIONS_NAME), "b.json"))
 	testing.expect(t, receipt_found == .Found && string(receipt) == string(receipt_bytes(paths, entry_a, nil)))
+	testing.expect_value(t, string(receipt), string(original_receipt))
 }
 
 @(private = "file")

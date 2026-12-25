@@ -69,7 +69,22 @@ MAX_STAGE_ATTEMPTS :: 16
 @(private)
 RENAME_EXCL :: u32(4)
 
+// Object install steps that a test can act on or fail.
+@(private)
+Object_Step :: enum u8 {
+	Before_Install, // the stage is synced, the exclusive rename comes next
+	Sync_Objects, // the objects directory is about to be synced
+}
+
+@(private)
+Object_Probe :: struct {
+	data: rawptr, // lifetime: owned by whoever installs the probe, which outlives the store handle
+	// False makes the step fail; only the directory sync can fail this way.
+	call: proc(data: rawptr, step: Object_Step, objfd: i32) -> bool,
+}
+
 Store :: struct {
+	probe:        Object_Probe, // test control, zero in production
 	allocator:    mem.Allocator,
 	dir:          i32,
 	device:       u64,
@@ -443,6 +458,27 @@ object_verify :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64,
 	return .None
 }
 
+@(private)
+probed :: proc(s: ^Store, step: Object_Step, objfd: i32) -> bool {
+	return s.probe.call == nil || s.probe.call(s.probe.data, step, objfd)
+}
+
+@(private)
+sync_objects :: proc(s: ^Store, objfd: i32) -> kn.Reason {
+	if !probed(s, .Sync_Objects, objfd) || posix.fsync(posix.FD(objfd)) != .OK {return .IO}
+	return .None
+}
+
+// An object already under the digest must match exactly. Whoever installed it
+// may have stopped before the directory sync, so sync before it is referenced.
+@(private)
+confirm_reused :: proc(s: ^Store, objfd: i32, digest: kn.Content_ID, length: u64, a: mem.Allocator) -> kn.Reason {
+	r := object_verify(s, objfd, digest, length, a)
+	if r == .Object_Corrupt {return .Object_Conflict}
+	if r != .None {return r}
+	return sync_objects(s, objfd)
+}
+
 // Install bytes under their digest. An existing object must match exactly and
 // is reused; anything else under that name is a conflict that is never
 // overwritten. New objects are staged, synced and installed without
@@ -457,11 +493,7 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	final := object_name(&buf, digest)
 	_, found, mok := named_meta(objfd, final)
 	if !mok {return .IO}
-	if found {
-		r := object_verify(s, objfd, digest, u64(len(data)), a)
-		if r == .Object_Corrupt {return .Object_Conflict}
-		return r
-	}
+	if found {return confirm_reused(s, objfd, digest, u64(len(data)), a)}
 	name_buf: [128]u8
 	fd: i32 = -1
 	stage: cstring
@@ -489,18 +521,17 @@ object_install :: proc(s: ^Store, digest: kn.Content_ID, data: []u8, a: mem.Allo
 	if posix.fsync(posix.FD(fd)) != .OK {return abandon(objfd, stage, .IO)}
 	if r := fullsync(fd); r != .None {return abandon(objfd, stage, r)}
 	if cut_here(s) {return abandon(objfd, stage, .IO)}
+	probed(s, .Before_Install, objfd)
 	if sys_rename_excl(objfd, stage, objfd, final, RENAME_EXCL) != 0 {
 		if sys_errno()^ == EEXIST {
 			// Another writer installed it first: it must match exactly.
 			posix.unlinkat(posix.FD(objfd), stage, {})
-			r := object_verify(s, objfd, digest, u64(len(data)), a)
-			if r == .Object_Corrupt {return .Object_Conflict}
-			return r
+			return confirm_reused(s, objfd, digest, u64(len(data)), a)
 		}
 		return abandon(objfd, stage, .IO)
 	}
 	if cut_here(s) {return .IO}
-	if posix.fsync(posix.FD(objfd)) != .OK {return .IO}
+	if r := sync_objects(s, objfd); r != .None {return r}
 	if cut_here(s) {return .IO}
 	return .None
 }

@@ -441,19 +441,29 @@ edit_definition :: proc(o: ^Owner, caller: Caller, req: Definition_Request, a: m
  if !valid || identity != o.identity { return {}, .Corrupt }
  sql_execute(o.db, "BEGIN IMMEDIATE") or_return
  active := true
- success := false
- defer if !success { release_definition_result(&result) }
- defer if active { if sql_rollback(o.db) != .None { o.quarantined = true } }
+ prepared := [1]Prepared_Revision{{fence = -1, allocator = a}}
+ candidate, failure := edit_definition_in_transaction(o, caller, req, a, fingerprint, &guard, &active, prepared[:])
+ completion := Error.None
+ if active { completion = sql_rollback(o.db) }
+ release_prepared(prepared[:])
+ if completion != .None {
+  o.quarantined = true
+  release_definition_result(&candidate)
+  return {}, .Unknown
+ }
+ if failure != .None { release_definition_result(&candidate); return {}, failure }
+ return candidate, .None
+}
+
+@(private)
+edit_definition_in_transaction :: proc(o: ^Owner, caller: Caller, req: Definition_Request, a: mem.Allocator, fingerprint: Digest, guard: ^Operation_Guard, active: ^bool, prepared: []Prepared_Revision) -> (result: Definition_Result, err: Error) {
  sql_check_authority(o.db, o.root.authority) or_return
  check_layout(o.db, o.root.authority) or_return
  replay, found := replay_definition(o, caller, req, fingerprint, a) or_return
  if found {
   result = replay
-  success = true
   return result, .None
  }
- prepared := [1]Prepared_Revision{{fence = -1, allocator = a}}
- defer release_prepared(prepared[:])
  decision, head, upgraded := plan_definition(o, req, &prepared[0], a) or_return
  limits := load_limits(o.db, 1, 0) or_return
  // A store with another extension needs the joint layout for its first edit.
@@ -480,9 +490,8 @@ edit_definition :: proc(o: ^Owner, caller: Caller, req: Definition_Request, a: m
  publish_prepared(o, caller, change, fingerprint, prepared[:], receipt, limits.high_water) or_return
  record_definition(o, caller, req, receipt.commit, decision, upgraded) or_return
  if joint { check_layout(o.db, o.root.authority) or_return }
- commit_publication(o, &guard, &active) or_return
+ commit_publication(o, guard, active) or_return
  if joint { o.activation = true }
- success = true
  return result, .None
 }
 
@@ -493,10 +502,22 @@ preview_definition :: proc(o: ^Owner, caller: Caller, req: Definition_Request, a
  if o == nil || o.db == nil || o.quarantined { return {}, .Invalid_Input }
  check_definition_request(caller, req, false) or_return
  sql_execute(o.db, "BEGIN") or_return
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_definition_result(&result); err = .Unknown }
- sql_check_authority(o.db, o.root.authority) or_return
  prepared := [1]Prepared_Revision{{fence = -1, allocator = a}}
- defer release_prepared(prepared[:])
+ candidate, failure := preview_definition_in_transaction(o, caller, req, a, prepared[:])
+ completion := sql_rollback(o.db)
+ release_prepared(prepared[:])
+ if completion != .None {
+  o.quarantined = true
+  release_definition_result(&candidate)
+  return {}, .Unknown
+ }
+ if failure != .None { release_definition_result(&candidate); return {}, failure }
+ return candidate, .None
+}
+
+@(private)
+preview_definition_in_transaction :: proc(o: ^Owner, caller: Caller, req: Definition_Request, a: mem.Allocator, prepared: []Prepared_Revision) -> (result: Definition_Result, err: Error) {
+ sql_check_authority(o.db, o.root.authority) or_return
  decision, _, _ := plan_definition(o, req, &prepared[0], a) or_return
  _ = load_limits(o.db, 1, 0) or_return
  result.version, result.revision = decision.version, decision.revision
@@ -509,7 +530,18 @@ current_definition :: proc(o: ^Owner, caller: Caller, id: string, a: mem.Allocat
  if !valid_principal(caller.principal) || !caller.read { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined || !valid_id(id) { return {}, .Invalid_Input }
  sql_execute(o.db, "BEGIN") or_return
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_definition_result(&result); err = .Unknown }
+ local, failure := current_definition_in_transaction(o, caller, id, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_definition_result(&local)
+  return {}, .Unknown
+ }
+ if failure != .None { release_definition_result(&local); return {}, failure }
+ return local, .None
+}
+
+@(private)
+current_definition_in_transaction :: proc(o: ^Owner, caller: Caller, id: string, a: mem.Allocator) -> (result: Definition_Result, err: Error) {
  sql_check_authority(o.db, o.root.authority) or_return
  head, exists := query_head(o, id) or_return
  if !exists || !head.live { return {}, .Missing }

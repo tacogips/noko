@@ -103,11 +103,18 @@ read :: proc(o: ^Owner, caller: Caller, q: Query, a: mem.Allocator) -> (result: 
  if o == nil || o.db == nil || o.quarantined { return {}, .Invalid_Input }
  if q.kind != .Lookup && (q.limit < 1 || q.limit > MAX_PAGE_LIMIT) { return {}, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
- defer if sql_rollback(o.db) != .None {
+ local, failure := read_in_transaction(o, caller, q, a)
+ if sql_rollback(o.db) != .None {
   o.quarantined = true
-  release_reply(&result)
-  err = .Unknown
+  release_reply(&local)
+  return {}, .Unknown
  }
+ if failure != .None { release_reply(&local); return {}, failure }
+ return local, .None
+}
+
+@(private)
+read_in_transaction :: proc(o: ^Owner, caller: Caller, q: Query, a: mem.Allocator) -> (result: Reply, err: Error) {
  if e := sql_check_authority(o.db, o.root.authority); e != .None { return {}, e }
  switch q.kind {
  case .List:

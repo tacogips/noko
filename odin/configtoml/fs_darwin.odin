@@ -17,6 +17,8 @@ foreign configtoml_libc {
 	ct_errno :: proc() -> ^i32 ---
 	@(private, link_name = "renameatx_np")
 	ct_renameatx :: proc(from_fd: i32, from: cstring, to_fd: i32, to: cstring, flags: u32) -> i32 ---
+	@(private, link_name = "flock")
+	ct_flock :: proc(fd: i32, operation: i32) -> i32 ---
 }
 
 @(private)
@@ -25,6 +27,12 @@ EINTR :: 4
 ENOENT :: 2
 @(private)
 EEXIST :: 17
+@(private)
+EWOULDBLOCK :: 35
+@(private)
+LOCK_EXCLUSIVE :: 2
+@(private)
+LOCK_NONBLOCK :: 4
 @(private)
 ENOTDIR :: 20
 @(private)
@@ -194,18 +202,24 @@ parse_and_validate_toml :: proc(text, home: string, allocator: mem.Allocator) ->
 	return config, parsed, {}
 }
 
+@(private)
+refused_admission :: proc(kind: Admission_Kind, message: string) -> Admission {
+	return {state = .Invalid, error = {kind, message}, present = true}
+}
+
+@(private)
+absent_admission :: proc(home: string, allocator: mem.Allocator) -> Admission {
+	if !is_valid_abs_path(home) {
+		return {state = .Invalid, error = {.Invalid_Path, "missing or invalid home directory"}}
+	}
+	return {state = .Absent_Defaults, config = {paths = default_runtime_paths(home, allocator)}}
+}
+
 // Stage B admission of the located file. Nothing is created.
 admit_config :: proc(location: Location, home: string, allocator: mem.Allocator) -> Admission {
-	refuse :: proc(kind: Admission_Kind, message: string) -> Admission {
-		return {state = .Invalid, error = {kind, message}, present = true}
-	}
+	refuse := refused_admission
 	named, lerr := lstat_path(location.path, allocator)
-	if lerr == ENOENT || lerr == ENOTDIR {
-		if !is_valid_abs_path(home) {
-			return {state = .Invalid, error = {.Invalid_Path, "missing or invalid home directory"}}
-		}
-		return {state = .Absent_Defaults, config = {paths = default_runtime_paths(home, allocator)}}
-	}
+	if lerr == ENOENT || lerr == ENOTDIR {return absent_admission(home, allocator)}
 	if lerr != 0 {
 		return {state = .Invalid, error = {.Unreadable, "configuration path cannot be inspected"}}
 	}
@@ -216,8 +230,15 @@ admit_config :: proc(location: Location, home: string, allocator: mem.Allocator)
 	if werr == .Symlink {return refuse(.Symlink_Or_Hardlink, "a parent directory is a symbolic link")}
 	if werr != .None {return refuse(.Unreadable, "parent directory cannot be opened")}
 	defer close_fd(dir)
+	return admit_leaf(dir, leaf, home, allocator)
+}
+
+// Admit the file named leaf below an already opened parent directory.
+@(private)
+admit_leaf :: proc(dir: i32, leaf: cstring, home: string, allocator: mem.Allocator) -> Admission {
 	fd := i32(posix.openat(posix.FD(dir), leaf, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
-	if fd < 0 {return refuse(.Unreadable, "configuration file cannot be opened")}
+	if fd < 0 {return refused_admission(.Unreadable, "configuration file cannot be opened")}
+	refuse := refused_admission
 	defer close_fd(fd)
 	s: posix.stat_t
 	if posix.fstat(posix.FD(fd), &s) != .OK {return refuse(.Unreadable, "configuration file cannot be inspected")}
@@ -257,14 +278,46 @@ write_all_fd :: proc(fd: i32, data: []u8) -> bool {
 // Replace the file through a private sibling and rename. Links, special files,
 // hard links, foreign owners and unsafe parents are refused even with force.
 write_config_atomic :: proc(location: Location, content: string, force: bool, allocator: mem.Allocator) -> Write_Error {
-	dir, leaf, werr := open_parent(location.path, true, allocator)
-	if werr != .None {return .Inadmissible_Target}
-	defer close_fd(dir)
-	ds: posix.stat_t
-	if posix.fstat(posix.FD(dir), &ds) != .OK {return .Inadmissible_Target}
-	dm := meta_of(ds)
-	if dm.uid != u32(posix.geteuid()) || dm.mode & 0o777 != 0o700 {return .Inadmissible_Target}
+	return write_config_atomic_hooked(location, content, force, {}, allocator)
+}
 
+@(private)
+write_config_atomic_hooked :: proc(location: Location, content: string, force: bool, hook: Write_Hook, allocator: mem.Allocator) -> Write_Error {
+	dir, leaf, error := open_guarded_parent(location.path, hook, allocator)
+	if error != .None {return error}
+	defer close_fd(dir) // releases the guard
+	reach(hook, .Locked)
+	return publish_guarded(dir, leaf, content, force, hook, allocator)
+}
+
+// Open, creating as needed, the private parent directory and hold its exclusive
+// guard. Every writer takes it, so admission through parent sync cannot
+// interleave between cooperating writers. Closing dir releases the guard. The
+// guard is on the directory because the file itself is replaced by a rename.
+@(private)
+open_guarded_parent :: proc(path: string, hook: Write_Hook, allocator: mem.Allocator) -> (dir: i32, leaf: cstring, error: Write_Error) {
+	fd, name, werr := open_parent(path, true, allocator)
+	if werr != .None {return -1, nil, .Inadmissible_Target}
+	keep := false
+	defer if !keep {close_fd(fd)}
+	ds: posix.stat_t
+	if posix.fstat(posix.FD(fd), &ds) != .OK {return -1, nil, .Inadmissible_Target}
+	dm := meta_of(ds)
+	if dm.uid != u32(posix.geteuid()) || dm.mode & 0o777 != 0o700 {return -1, nil, .Inadmissible_Target}
+	if ct_flock(fd, LOCK_EXCLUSIVE | LOCK_NONBLOCK) != 0 {
+		if err := ct_errno()^; err != EWOULDBLOCK && err != EINTR {return -1, nil, .Io}
+		reach(hook, .Contended)
+		for ct_flock(fd, LOCK_EXCLUSIVE) != 0 {
+			if ct_errno()^ != EINTR {return -1, nil, .Io}
+		}
+	}
+	keep = true
+	return fd, name, .None
+}
+
+// The caller holds the guard of dir.
+@(private)
+publish_guarded :: proc(dir: i32, leaf: cstring, content: string, force: bool, hook: Write_Hook, allocator: mem.Allocator) -> Write_Error {
 	exists := false
 	s: posix.stat_t
 	if posix.fstatat(posix.FD(dir), leaf, &s, {.SYMLINK_NOFOLLOW}) == .OK {
@@ -303,18 +356,78 @@ write_config_atomic :: proc(location: Location, content: string, force: bool, al
 		return .Io
 	}
 	published = true
+	reach(hook, .Renamed)
 	if posix.fsync(posix.FD(dir)) != .OK {return .Io}
 	return .None
 }
 
+// Points where a test can hold one writer while another acts.
+@(private)
+Write_Stage :: enum u8 {
+	Admitted, // the edit passed preflight, nothing is locked or created
+	Contended, // another writer holds the parent guard
+	Locked, // the guard is held, the target is not yet replaced
+	Renamed, // the target is replaced, the parent is not yet synced
+}
+
+@(private)
+Write_Hook :: struct {
+	data: rawptr, // lifetime: owned by the caller of the hooked write, which outlives the call
+	call: proc(data: rawptr, stage: Write_Stage),
+}
+
+@(private)
+reach :: proc(hook: Write_Hook, stage: Write_Stage) {
+	if hook.call != nil {hook.call(hook.data, stage)}
+}
+
 // Set one allowlisted key. The edited document is validated before any write.
 set_config_key :: proc(location: Location, home, key, value: string, allocator: mem.Allocator) -> Set_Result {
+	return set_config_key_hooked(location, home, key, value, {}, allocator)
+}
+
+@(private)
+set_config_key_hooked :: proc(location: Location, home, key, value: string, hook: Write_Hook, allocator: mem.Allocator) -> Set_Result {
 	found_key, known := find_set_key(key)
 	if !known {return {status = .Usage, message = allowed_keys_message(allocator)}}
 	if !is_valid_abs_path(home) {return {status = .Usage, message = "missing or invalid home directory"}}
-	admission := admit_config(location, home, allocator)
+	// Preflight: a refused request creates nothing.
+	_, preflight := render_edit(admit_config(location, home, allocator), location, home, found_key, value, allocator)
+	if preflight.status != .Updated {return preflight}
+	reach(hook, .Admitted)
+
+	dir, leaf, error := open_guarded_parent(location.path, hook, allocator)
+	if error != .None {return {status = .Write_Failed, message = write_error_message(error)}}
+	defer close_fd(dir) // releases the guard
+	// Another writer may have published since the preflight: edit what is there now.
+	current: Admission
+	named: posix.stat_t
+	if posix.fstatat(posix.FD(dir), leaf, &named, {.SYMLINK_NOFOLLOW}) == .OK {
+		if meta_of(named).mode & TYPE_MASK == TYPE_LINK {
+			current = refused_admission(.Symlink_Or_Hardlink, "configuration path must not be a symbolic link")
+		} else {
+			current = admit_leaf(dir, leaf, home, allocator)
+		}
+	} else if ct_errno()^ == ENOENT {
+		current = absent_admission(home, allocator)
+	} else {
+		current = refused_admission(.Unreadable, "configuration path cannot be inspected")
+	}
+	rendered, result := render_edit(current, location, home, found_key, value, allocator)
+	if result.status != .Updated {return result}
+	reach(hook, .Locked)
+	if e := publish_guarded(dir, leaf, rendered, true, hook, allocator); e != .None {
+		return {status = .Write_Failed, message = write_error_message(e)}
+	}
+	return result
+}
+
+// Apply one edit to an admitted document and validate the outcome. Nothing is
+// written. The status is Updated when rendered may be published.
+@(private)
+render_edit :: proc(admission: Admission, location: Location, home: string, found_key: Set_Key, value: string, allocator: mem.Allocator) -> (rendered: string, result: Set_Result) {
 	if admission.state == .Invalid {
-		return {status = .Corrupt_Existing, message = strings.concatenate({
+		return "", {status = .Corrupt_Existing, message = strings.concatenate({
 			"refusing to mutate invalid configuration (invalid configuration at ", location.path, ": ", admission.error.message,
 			"); run `noko config validate` or `noko config init --force`",
 		}, allocator)}
@@ -322,23 +435,20 @@ set_config_key :: proc(location: Location, home, key, value: string, allocator: 
 	root := admission.state == .Valid ? admission.root : table_new(.Header, allocator)
 	clear := value == ""
 	if clear && !key_clearable(found_key.rule) {
-		return {status = .Usage, message = strings.concatenate({"'", found_key.name, "' requires a valid absolute path and cannot be cleared with an empty value"}, allocator)}
+		return "", {status = .Usage, message = strings.concatenate({"'", found_key.name, "' requires a valid absolute path and cannot be cleared with an empty value"}, allocator)}
 	}
 	is_path := found_key.rule == .Required_Path || found_key.rule == .Optional_Path
 	if !utf8.valid_string(value) || (!clear && is_path && !is_valid_abs_path(value)) {
-		return {status = .Usage, message = strings.concatenate({"invalid value for '", found_key.name, "'"}, allocator)}
+		return "", {status = .Usage, message = strings.concatenate({"invalid value for '", found_key.name, "'"}, allocator)}
 	}
 	edit: Maybe(string)
 	if !clear {edit = value}
 	if !apply_dotted_key(root, found_key.name, edit, allocator) {
-		return {status = .Usage, message = "a parent of the key is not a TOML table"}
+		return "", {status = .Usage, message = "a parent of the key is not a TOML table"}
 	}
-	rendered := render_toml(root, allocator)
-	if len(rendered) > MAX_CONFIG_BYTES {return {status = .Usage, message = "configuration would exceed 1 MiB"}}
+	rendered = render_toml(root, allocator)
+	if len(rendered) > MAX_CONFIG_BYTES {return "", {status = .Usage, message = "configuration would exceed 1 MiB"}}
 	config, _, error := parse_and_validate_toml(rendered, home, allocator)
-	if error.kind != .None {return {status = .Usage, message = error.message}}
-	if e := write_config_atomic(location, rendered, true, allocator); e != .None {
-		return {status = .Write_Failed, message = write_error_message(e)}
-	}
-	return {status = .Updated, config = config}
+	if error.kind != .None {return "", {status = .Usage, message = error.message}}
+	return rendered, {status = .Updated, config = config}
 }

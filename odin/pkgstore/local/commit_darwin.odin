@@ -194,9 +194,15 @@ commit :: proc(w: ^Work, paths: Paths, plan: Plan, seam: ^Atomic_Test_Seam = nil
 	apply_problem, selected := apply_plan(guard.store, admissions, lock_fd, paths, plan, stages, &undo, seam)
 	if !selected {
 		if !roll_back(guard.store, admissions, undo[:], seam) {return "package store recovery required"}
-		if posix.unlinkat(posix.FD(guard.store), JOURNAL_NAME, {}) != .OK || posix.fsync(posix.FD(guard.store)) != .OK {
-			return "package store recovery confirmation failed"
+		if seam != nil {seam.saw_undo_journal_unlink = true}
+		unlink_ok := (seam == nil || !seam.fail_undo_journal_unlink) && posix.unlinkat(posix.FD(guard.store), JOURNAL_NAME, {}) == .OK
+		sync_ok := false
+		if unlink_ok {
+			if seam != nil {seam.saw_undo_journal_sync = true}
+			sync_ok = (seam == nil || !seam.fail_undo_journal_sync) && posix.fsync(posix.FD(guard.store)) == .OK
 		}
+		if !unlink_ok {return "package store recovery required"}
+		if !sync_ok {return "package store recovery confirmation is uncertain"}
 		return apply_problem
 	}
 	if apply_problem != "" {return apply_problem}

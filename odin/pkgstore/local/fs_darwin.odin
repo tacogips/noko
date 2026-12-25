@@ -239,6 +239,8 @@ Atomic_Test_Seam :: struct {
 	fail_lock_rename, saw_lock_rename: bool,
 	fail_backup_restore, saw_backup_restore: bool,
 	fail_receipt_restore, saw_receipt_restore: bool,
+	fail_undo_journal_unlink, saw_undo_journal_unlink: bool,
+	fail_undo_journal_sync, saw_undo_journal_sync: bool,
 	events: [dynamic]string,
 }
 
