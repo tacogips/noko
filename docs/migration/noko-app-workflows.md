@@ -432,7 +432,9 @@ window draws less and never fails.
 | Foot | baseline 831: how to run it |
 
 * Subtitles: "N workflows"; "N installed, M offered. Cmd-R looks for new
-  packages." With `more_packages`: "Showing the first 2048 packages."
+  packages." With `more_packages`: "Showing N packages. The list is incomplete."
+  and, with no row, "The list is incomplete: a registry offers more than one
+  search returns."
 * Facts: "Version 3, 7 steps". Foot: "Run it with: noko run ID", or for an
   inactive one "Switched off. Switch it on with: noko workflow activate ID".
 * Empty lists: "No workflows yet. Add one with: noko workflow register FILE" and

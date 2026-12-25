@@ -67,14 +67,34 @@ def undrawn_replay(directory):
     source = ROOT / check.MODELS["confirm"][0]
     check.quint(traces, "test", str(source), "--match", "double_click_run$", "--backend", "rust", "--seed=12345",
                 "--out-itf", str(traces / "{test}.itf.json"))
-    trace = traces / "double_click_run.itf.json"
-    for label, define, ok in (("clean", [], True), ("mutant", ["-define:APPDECIDE_MUTANT=confirm_undrawn"], False)):
+    replay_control(traces, "odin/appshell/decide/replay", "APPDECIDE_MUTANT=confirm_undrawn",
+                   "double_click_run", 2, "phase")
+
+
+def skewed_replay(directory):
+    """A published revision that is wrong while its payload is right."""
+    traces = directory / "skewed"
+    traces.mkdir(mode=0o700)
+    source = ROOT / check.MODELS["feed"][0]
+    check.quint(traces, "test", str(source), "--match", "replace_pending_run$", "--backend", "rust", "--seed=12345",
+                "--out-itf", str(traces / "{test}.itf.json"))
+    replay_control(traces, "odin/appmodel/replay", "APPMODEL_MUTANT=revision_skew",
+                   "replace_pending_run", 2, "pendingRevision")
+
+
+def replay_control(traces, program, define, witness, step, field):
+    """The clean replay accepts the witness; the seeded one differs where expected."""
+    trace = traces / f"{witness}.itf.json"
+    for label, defines in (("clean", []), ("mutant", [f"-define:{define}"])):
         replay = traces / f"replay-{label}"
-        subprocess.run(["odin", "build", str(ROOT / "odin/appshell/decide/replay"), "-vet", check_modes.tool(),
-                        f"-out:{replay}", *define], cwd=ROOT, check=True, timeout=check.PROCESS_LIMIT)
+        subprocess.run(["odin", "build", str(ROOT / program), "-vet", check_modes.tool(), f"-out:{replay}", *defines],
+                       cwd=ROOT, check=True, timeout=check.PROCESS_LIMIT)
         r = subprocess.run([str(replay), str(trace)], capture_output=True, timeout=check.PROCESS_LIMIT)
-        check.require((r.returncode == 0) == ok, f"{label} replay of double_click_run: exit {r.returncode} {r.stderr!r}")
-    print("mutant confirm_undrawn fails the replay of double_click_run", flush=True)
+        if label == "clean":
+            check.require(r.returncode == 0, f"clean replay of {witness}: exit {r.returncode} {r.stderr!r}")
+        else:
+            check.require_mismatch(r.returncode, r.stderr, witness, step, field)
+    print(f"mutant {define} fails the replay of {witness}", flush=True)
 
 
 def main():
@@ -84,6 +104,7 @@ def main():
     with ThreadPoolExecutor(2) as pool:
         list(pool.map(lambda entry: mutant(directory, entry), MUTANTS))
     undrawn_replay(directory)
+    skewed_replay(directory)
     clean(directory, "after")
 
 

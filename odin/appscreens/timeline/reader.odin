@@ -44,6 +44,8 @@ Output_Key :: struct {
 	valid, found, closed: bool,
 	run, attempt:         u64,
 	phase:                runtrace.Phase,
+	result_key:           rs.Key,
+	output:               rs.Ref,
 }
 
 Reader :: struct {
@@ -160,6 +162,10 @@ now_of :: proc(r: ^Reader, slot: ^Slot) -> u64 {
 
 @(private)
 publish_missing :: proc(r: ^Reader, run, attempt: u64, full: bool, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	// A journal can return with the same stamp but different contents.
+	r.has = false
+	r.output_key = {}
+	if r.damaged_run == run {r.damaged_run = 0}
 	if !full && r.published.valid && !r.published.recorded && r.published.run == run {return .Unchanged}
 	data, ok := appmodel.draft_new(draft, Data)
 	if !ok {return no_memory(problem)}
@@ -272,7 +278,8 @@ refresh_output :: proc(r: ^Reader, run, attempt: u64, full: bool) {
 			}
 		}
 	}
-	want := Output_Key{valid = true, found = found, closed = entry.closed, run = run, attempt = attempt, phase = entry.phase}
+	want := Output_Key{valid = true, found = found, closed = entry.closed, run = run, attempt = attempt, phase = entry.phase,
+		result_key = {identity = slot.header.identity, ticket = entry.ticket, attempt = entry.attempt}, output = entry.output}
 	if !full && r.output_key == want {return}
 	r.output_n = 0
 	r.output_state = load_output(r, run, slot.header, entry) if found else .None

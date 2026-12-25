@@ -32,6 +32,8 @@ Hub :: struct {
 	refresh:      Sections,
 	visible:      bool,
 	room:         int, // MAX_ACTIONS; a replay may narrow it
+	stopped:      bool, // no action is accepted or started again
+	abandoned:    int, // queued actions that hub_stop settled unrun
 
 	fresh:        bool, // atomic: the model has something to take
 }
@@ -107,6 +109,9 @@ hub_publish :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft) {
 	sync.mutex_lock(&h.mutex)
 	h.revision += 1
 	snapshot.revision = h.revision
+	when MUTANT == "revision_skew" {
+		snapshot.revision = h.revision + 1
+	}
 	old := h.pending[section]
 	h.pending[section] = snapshot
 	sync.atomic_store_explicit(&h.fresh, true, .Release)
@@ -124,12 +129,49 @@ set_health :: proc(h: ^Hub, section: int, health: Health) {
 	sync.atomic_store_explicit(&h.fresh, true, .Release)
 }
 
-// False when there is no room: an accepted action always gets one outcome.
+// Ends the admission and start of actions. Each queued action gets one outcome
+// with CODE_STOPPED instead of running; a running one still finishes. Returns
+// how many were settled that way, the same on every later call.
+hub_stop :: proc(h: ^Hub) -> (abandoned: int) {
+	sync.mutex_lock(&h.mutex)
+	if !h.stopped {
+		h.stopped = true
+		// hub_post keeps room for the outcome of every accepted action.
+		for h.queued > 0 && h.outcome_count < MAX_ACTIONS {
+			action := h.queue[h.queue_first]
+			h.queue_first = (h.queue_first + 1) % MAX_ACTIONS
+			h.queued -= 1
+			push_outcome(h, action, CODE_STOPPED)
+			h.abandoned += 1
+		}
+	}
+	abandoned = h.abandoned
+	sync.mutex_unlock(&h.mutex)
+	appservice.signal_notify(&h.signal)
+	return
+}
+
+// The caller holds h.mutex and has room for the outcome.
+@(private)
+push_outcome :: proc(h: ^Hub, action: Action, code: u8) {
+	h.outcomes[(h.outcome_first + h.outcome_count) % MAX_ACTIONS] = {
+		ticket  = action.ticket,
+		section = action.section,
+		code    = code,
+		key     = action.key,
+	}
+	h.outcome_count += 1
+	sync.atomic_store_explicit(&h.fresh, true, .Release)
+}
+
+// False when there is no room or after hub_stop: an accepted action always gets
+// one outcome.
 hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
 	if section < 0 || section >= h.count {return 0, false}
 	{
 		sync.mutex_lock(&h.mutex)
 		defer sync.mutex_unlock(&h.mutex)
+		if h.stopped {return 0, false}
 		used := h.queued + h.running + h.outcome_count
 		when MUTANT == "queue_room" {
 			used = h.queued
@@ -148,7 +190,7 @@ hub_post :: proc(h: ^Hub, section: int, verb: u8, key: u64) -> (ticket: u64, ok:
 hub_begin_action :: proc(h: ^Hub) -> (action: Action, ok: bool) {
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
-	if h.queued == 0 {return {}, false}
+	if h.stopped || h.queued == 0 {return {}, false}
 	action = h.queue[h.queue_first]
 	h.queue_first = (h.queue_first + 1) % MAX_ACTIONS
 	h.queued -= 1
@@ -162,14 +204,7 @@ hub_finish_action :: proc(h: ^Hub, action: Action, code: u8) {
 	h.running -= 1
 	// hub_post keeps room for this; the test only matters for a broken caller.
 	if h.outcome_count >= MAX_ACTIONS {return}
-	h.outcomes[(h.outcome_first + h.outcome_count) % MAX_ACTIONS] = {
-		ticket  = action.ticket,
-		section = action.section,
-		code    = code,
-		key     = action.key,
-	}
-	h.outcome_count += 1
-	sync.atomic_store_explicit(&h.fresh, true, .Release)
+	push_outcome(h, action, code)
 }
 
 // The next read of every section is full.

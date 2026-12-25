@@ -265,6 +265,38 @@ stop_closes_sources :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.opened, 2)
 	testing.expect_value(t, f.closed, 2)
 	hub_destroy(h)
+
+	// An action still queued at the stop is settled once and never run.
+	queued := Fake{script = .Block_First}
+	fake = &queued
+	h, ok = hub_create({}, []Source{source("a")}, context.allocator)
+	testing.expect(t, ok)
+	s, sok = appservice.open(-1, {1, 4}, context.allocator)
+	testing.expect(t, sok)
+	testing.expect_value(t, appservice.spawn(s, hub_service(h)), appservice.Spawn_Error.None)
+	wait_started(t, &queued) // read 1 blocks
+	_, accepted := hub_post(h, 0, 1, 5)
+	testing.expect(t, accepted)
+	testing.expect_value(t, hub_stop(h), 1)
+	testing.expect_value(t, hub_stop(h), 1)
+	_, accepted = hub_post(h, 0, 1, 6)
+	testing.expect(t, !accepted, "accepted after the stop, with room to spare")
+	_, begun := hub_begin_action(h)
+	testing.expect(t, !begun)
+	sync.sema_post(&queued.gate)
+	testing.expect(t, appservice.shutdown(s, 10_000))
+	testing.expect_value(t, hub_stop(h), 1)
+	for c in queued.order[:queued.order_n] {
+		testing.expect(t, c != 'a', "the stopped action ran")
+	}
+	testing.expect_value(t, queued.closed, queued.opened)
+	m := Model{hub = h}
+	outcome, got := model_outcome(&m)
+	testing.expect(t, got && outcome.code == CODE_STOPPED && outcome.ticket == 1 && outcome.key == 5)
+	_, got = model_outcome(&m)
+	testing.expect(t, !got, "the action was settled twice")
+	model_destroy(&m)
+	hub_destroy(h)
 }
 
 @(test)

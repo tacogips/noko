@@ -17,7 +17,7 @@ HEADER :: f32(64)
 @(private)
 PROBLEM_HEIGHT :: f32(32)
 @(private)
-BAR :: f32(56)
+BAR :: appshell.BAR_HEIGHT
 @(private)
 TOPIC_WIDTH :: f32(300)
 @(private)
@@ -237,20 +237,21 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 @(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
-	bar := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR, 0), v.area.width, BAR}
+	bar := appshell.bar_area(v.area)
 	appshell.frame_rect(f, bar, theme.surface)
 	right := ui.Rect{bar.left + bar.width - 16 - BUTTON, bar.top + 12, BUTTON, 32}
-	left := ui.Rect{right.left - 8 - BUTTON, right.top, BUTTON, 32}
 	x := bar.left + 24
 	baseline := bar.top + 33
 	if armed(s) {
-		before := f.label_count
-		appshell.frame_label(f, string(s.prompt[:s.prompt_n]), .Strong, x, baseline, left.left - x - 16, theme.ink)
-		asked := f.label_count > before
-		yes := button(f, left, {KIND_YES, s.confirm.run}, "Yes, cancel", theme.coral, theme.ink_inverse)
-		// Exactly where "Cancel task" was, so a second click keeps the task.
-		keep := button(f, right, {KIND_KEEP, s.confirm.run}, "Keep running", theme.subtle, theme.ink)
-		if asked && yes && keep {s.prompt_drawn = s.confirm.run}
+		prompt := appshell.Prompt {
+			question = string(s.prompt[:s.prompt_n]),
+			yes = "Yes, cancel",
+			// Exactly where "Cancel task" was, so a second click keeps the task.
+			keep = "Keep running",
+			yes_to = {KIND_YES, s.confirm.run},
+			keep_to = {KIND_KEEP, s.confirm.run},
+		}
+		if appshell.frame_confirm(f, theme, bar, prompt) {s.prompt_drawn = s.confirm.run}
 		return
 	}
 	data, ok := data_of(v)
@@ -285,9 +286,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 }
 
 @(private)
-screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
-	s := (^Screen_State)(state)
-	s.prompt_drawn = 0
+draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	area := v.area
 	x := area.left + 24
@@ -337,6 +336,16 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 		if row, selected := selected_row(s, data); selected {
 			draw_detail(s, v, f, data, row)
 		}
+	}
+}
+
+@(private)
+screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
+	s := (^Screen_State)(state)
+	s.prompt_drawn = 0
+	if appshell.frame_push_above_bar(f, v.area) {
+		draw_body(s, v, f)
+		appshell.frame_pop_clip(f)
 	}
 	draw_bar(s, v, f)
 }

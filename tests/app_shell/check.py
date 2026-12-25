@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import stat
 import subprocess
@@ -20,6 +21,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 PROCESS_LIMIT = 1800
+# The exit of a replay whose production code differs from a trace.
+MISMATCH_EXIT = 3
+MISMATCH_LINE = re.compile(rb"mismatch step=(\d+) field=(\w+) trace=(.+)\n")
 # The offline agent echoes this name. It is test data, never a product default.
 FIXTURE_MODEL = "claude-sonnet-5-6"
 APP = ".noko/nokoapp"
@@ -27,7 +31,8 @@ APP = ".noko/nokoapp"
 MODELS = {
     "confirm": ("odin/appshell/decide/confirm.qnt",
                 ["cancel_run", "double_click_run", "gone_run", "refused_run", "old_ticket_run", "rearm_run"]),
-    "feed": ("odin/appmodel/feed.qnt", ["replace_pending_run", "full_run", "stop_with_work_run"]),
+    "feed": ("odin/appmodel/feed.qnt",
+             ["replace_pending_run", "full_run", "stop_with_work_run", "queued_stop_run", "late_post_run"]),
 }
 
 DAILY = {"format": "noko-plan-1", "id": "daily", "entryStepId": "a",
@@ -47,6 +52,74 @@ def require(ok, what):
 
 def equal(got, want, what):
     require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+def require_mismatch(returncode, stderr, witness, step, field):
+    """Only the expected semantic mismatch counts as a caught defect."""
+    found = MISMATCH_LINE.fullmatch(stderr)
+    require(returncode == MISMATCH_EXIT and found is not None,
+            f"{witness}: no mismatch, exit {returncode} {stderr!r}")
+    got = (Path(os.fsdecode(found[3])).name, int(found[1]), found[2].decode())
+    equal(got, (f"{witness}.itf.json", step, field), witness + " mismatch")
+
+
+def mismatch_selftest():
+    """The checker itself refuses every other way a replay can end."""
+    good = b"mismatch step=2 field=phase trace=/a b/double_click_run.itf.json\n"
+    require_mismatch(MISMATCH_EXIT, good, "double_click_run", 2, "phase")
+    for what, code, stderr in (
+            ("a clean run", 0, b""),
+            ("a signal", -9, good),
+            ("bad input", 1, b"replay x: cannot read the trace\n"),
+            ("a wrong witness", MISMATCH_EXIT, good.replace(b"double_click_run", b"cancel_run")),
+            ("a wrong step", MISMATCH_EXIT, good.replace(b"step=2", b"step=3")),
+            ("a wrong field", MISMATCH_EXIT, good.replace(b"field=phase", b"field=sent"))):
+        try:
+            require_mismatch(code, stderr, "double_click_run", 2, "phase")
+        except AssertionError:
+            continue
+        raise AssertionError(what + " passed as a caught defect")
+
+
+# witness, step, state variable, value put there: each alone must be refused.
+FEED_CORRUPTIONS = [
+    ("replace_pending_run", 5, "previous", {"#bigint": "1"}),
+    ("replace_pending_run", 1, "nextRevision", {"#bigint": "9"}),
+    ("replace_pending_run", 1, "nextTicket", {"#bigint": "9"}),
+    ("late_post_run", 2, "stopped", False),
+]
+
+
+def corrupted_feed(replay, traces, directory):
+    directory.mkdir(mode=0o700)
+    for index, (witness, step, variable, value) in enumerate(FEED_CORRUPTIONS):
+        trace = json.loads((traces / f"{witness}.itf.json").read_text())
+        require(trace["states"][step][variable] != value, f"{witness}: nothing to corrupt in {variable}")
+        trace["states"][step][variable] = value
+        folder = private(directory / str(index))
+        copy = folder / f"{witness}.itf.json"
+        copy.write_text(json.dumps(trace))
+        r = subprocess.run([str(Path(replay).resolve()), str(copy)], capture_output=True, timeout=PROCESS_LIMIT)
+        require_mismatch(r.returncode, r.stderr, witness, step, variable)
+
+
+# More than the allocations of the replay's lists over the witness below.
+MOST_ALLOCATIONS = 500
+
+
+def scarce_feed(replay, traces):
+    """A replay short of memory fails as such and reports no mismatch. Every
+    allocation of the witness with two stopped deliveries is failed once."""
+    trace = str(traces / "queued_stop_run.itf.json")
+    for count in range(MOST_ALLOCATIONS):
+        r = subprocess.run([str(Path(replay).resolve()), f"-fail-after={count}", trace], capture_output=True,
+                           timeout=PROCESS_LIMIT)
+        if r.returncode == 0:
+            require(count > 0, "no allocation was failed")
+            return
+        require(r.returncode == 1 and r.stderr.endswith(b": out of memory\n") and b"mismatch" not in r.stderr,
+                f"allocation {count}: exit {r.returncode} {r.stderr!r}")
+    raise AssertionError("the replay never had enough allocations")
 
 
 def quint(directory, *args, check=True):
@@ -76,9 +149,12 @@ def traces_of(name, directory):
 def model(confirm_replay, feed_replay, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
+    mismatch_selftest()
     for name, replay in (("confirm", confirm_replay), ("feed", feed_replay)):
         traces = traces_of(name, directory / name)
         subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=PROCESS_LIMIT)
+    corrupted_feed(feed_replay, directory / "feed", directory / "corrupted")
+    scarce_feed(feed_replay, directory / "feed")
 
     # A confirmation that also works before the prompt was drawn must be caught.
     text = (ROOT / MODELS["confirm"][0]).read_text()

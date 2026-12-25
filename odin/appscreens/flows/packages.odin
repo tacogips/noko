@@ -75,51 +75,59 @@ by_name :: proc(a, b: Listed) -> bool {
 }
 
 // Rows sorted by name, at most MAX_ROWS_PER_LISTING. Parsed values live in
-// scratch; every kept string is cloned into a. False: the listing cannot be
-// read.
+// scratch; every kept string is cloned into a. Version, kind and directory
+// identify an offer and are never cut. A search that returned as many hits as
+// it was asked for may have dropped hits of its last name, so an offered listing
+// then omits that name and sets cut_off. ok false: the listing cannot be read.
 @(private)
-parse_listing :: proc(text: string, listing: Listing, a, scratch: mem.Allocator) -> (rows: []Listed, ok: bool) {
-	if len(text) > MAX_JSON {return nil, false}
+parse_listing :: proc(text: string, listing: Listing, a, scratch: mem.Allocator) -> (rows: []Listed, cut_off, ok: bool) {
+	if len(text) > MAX_JSON {return}
 	parsed, err := json.parse(transmute([]u8)text, .JSON, true, scratch)
-	if err != nil {return nil, false}
+	if err != nil {return}
 	root, is_object := parsed.(json.Object)
-	if !is_object {return nil, false}
+	if !is_object {return}
 	list, is_list := root["packages"].(json.Array)
-	if !is_list {return nil, false}
+	if !is_list {return}
 	out, aerr := make([dynamic]Listed, 0, min(len(list), MAX_ROWS_PER_LISTING), a)
-	if aerr != nil {return nil, false}
+	if aerr != nil {return}
 	for item in list {
 		row, good := item.(json.Object)
-		if !good {return nil, false}
+		if !good {return}
 		name, is_text := row["name"].(json.String)
-		if !is_text || name == "" {return nil, false}
+		if !is_text || name == "" {return}
 		r: Listed
 		kept: bool
 		r.name, kept = keep(string(name), a)
-		if !kept {return nil, false}
-		r.version = text_of(row, "version", MAX_JOINED, a) or_return
+		if !kept {return}
+		r.version = text_of(row, "version", max(int), a) or_return
 		if listing == .Installed {
 			r.needs = joined_of(row, "dependencies", a, scratch) or_return
 		} else {
 			r.directory = text_of(row, "directory", max(int), a) or_return
-			r.kind = text_of(row, "kind", MAX_JOINED, a) or_return
+			r.kind = text_of(row, "kind", max(int), a) or_return
 			r.title = text_of(row, "title", MAX_JOINED, a) or_return
 			r.description = text_of(row, "description", MAX_JOINED, a) or_return
 			r.workflows = joined_of(row, "workflowIds", a, scratch) or_return
 			r.tags = joined_of(row, "tags", a, scratch) or_return
 		}
-		if _, e := append(&out, r); e != nil {return nil, false}
+		if _, e := append(&out, r); e != nil {return}
 	}
 	slice.stable_sort_by(out[:], by_name)
 	n := min(len(out), MAX_ROWS_PER_LISTING)
+	if listing == .Offered && len(list) >= MAX_ROWS_PER_LISTING {
+		cut_off = true
+		last := out[n - 1].name
+		for n > 0 && out[n - 1].name == last {n -= 1}
+	}
 	// safety: the rows live in the arena of the bundle and are never deleted.
-	return out[:n], true
+	return out[:n], cut_off, true
 }
 
 // Merges the two listings, each sorted by name. Strings are cloned into a. key
-// is left 0 for the caller to set. False: no memory.
+// and offer are left 0 for the caller to set. cut_off: offered misses hits.
+// False: no memory.
 @(private)
-merge_listings :: proc(installed, offered: []Listed, a: mem.Allocator) -> (out: []Package, more: bool, ok: bool) {
+merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Allocator) -> (out: []Package, more: bool, ok: bool) {
 	rows, err := make([dynamic]Package, 0, min(len(installed) + len(offered), MAX_PACKAGES), a)
 	if err != nil {return nil, false, false}
 	i, j := 0, 0
@@ -168,7 +176,7 @@ merge_listings :: proc(installed, offered: []Listed, a: mem.Allocator) -> (out: 
 		}
 		j += offers
 	}
-	if len(offered) >= MAX_ROWS_PER_LISTING {more = true}
+	if cut_off {more = true}
 	// safety: allocated in the arena of the bundle, which is destroyed as a whole.
 	return rows[:], more, true
 }

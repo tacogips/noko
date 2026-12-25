@@ -17,6 +17,7 @@ import "core:testing"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import tp "../../topics"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
@@ -89,6 +90,41 @@ draw :: proc(t: ^testing.T, r: ^Rig) {
 	pixels, err := appshell.shell_capture(r.sh, 1380, 840, 1)
 	testing.expect_value(t, err, paint.Error.None)
 	paint.release(&pixels)
+}
+
+// 580 points wide: 36 points are left for a question beside the two buttons.
+// Keep then covers x 424 to 564 and Yes would cover 276 to 416.
+@(private = "file")
+NARROW_RIGHT_X :: 494.0
+@(private = "file")
+NARROW_LEFT_X :: 346.0
+
+@(private = "file")
+draw_narrow :: proc(t: ^testing.T, r: ^Rig) {
+	pixels, err := appshell.shell_capture(r.sh, 580, 840, 1)
+	testing.expect_value(t, err, paint.Error.None)
+	paint.release(&pixels)
+}
+
+// With the confirmation Ready: nothing is posted while the question is not on
+// screen whole, by Return or by a Yes left over from the earlier frame.
+@(private = "file")
+refuses_hidden_prompt :: proc(t: ^testing.T, r: ^Rig, yes: string) {
+	// A frame that was not replaced yet: the old Yes is still in the scene.
+	r.sh.dirty = true
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	draw_narrow(t, r)
+	testing.expect(t, drawn(r, "Widen the window to confirm."))
+	testing.expect(t, !drawn(r, yes))
+	press(r, NARROW_LEFT_X, BAR_Y)
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, state_of(r).confirm.phase, decide.Confirm_Phase.Ready)
+	draw(t, r)
+	testing.expect(t, drawn(r, yes))
 }
 
 @(private = "file")
@@ -176,6 +212,8 @@ select_and_draw :: proc(t: ^testing.T) {
 cancel_flow :: proc(t: ^testing.T) {
 	f: Fake
 	defer fake_done(&f)
+	// Listed, so that the detail header has its Pause button.
+	append(&f.topics, Topic_In{id = "topic:side", life = .Active})
 	append(&f.agents, Agent_In{id = "agent-1", topic = "topic:side", agent = .Codex, state = .Running})
 	append(&f.board, Task_In{id = 3, topic = "topic:side", title = "Write", kind = .Task, status = .Todo})
 	r: Rig
@@ -183,9 +221,23 @@ cancel_flow :: proc(t: ^testing.T) {
 	defer rig_close(&r)
 	feed(t, &r)
 	draw(t, &r)
+	testing.expect(t, drawn(&r, "Pause topic"))
 	press(&r, LINE_X, line_y(1)) // line 0 is the header
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Cancel task"))
+	// The question must be on screen whole; Keep works either way.
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Cancel the codex task of side?"))
+	refuses_hidden_prompt(t, &r, "Yes, cancel")
+	// A low window must not print the screen's other text across the question,
+	// nor leave the Pause button in the bar.
+	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Cancel the codex task of side?", "Yes, cancel", "Keep running", {KIND_YES, KIND_KEEP}), "")
+	draw_narrow(t, &r)
+	press(&r, NARROW_RIGHT_X, BAR_Y)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
 	Case :: struct {
 		code: Act_Code,
 		text: string,

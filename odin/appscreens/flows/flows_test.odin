@@ -144,6 +144,47 @@ key_named :: proc(data: ^Data, name: string) -> u64 {
 }
 
 @(private = "file")
+offer_named :: proc(data: ^Data, name: string) -> u64 {
+	for row in data.packages {
+		if row.name == name {return row.offer}
+	}
+	return 0
+}
+
+// The offer of a name in the reader's own rows.
+@(private = "file")
+merged_offer :: proc(r: ^Reader, name: string) -> u64 {
+	for row in r.merged.packages {
+		if row.name == name {return row.offer}
+	}
+	return 0
+}
+
+// A search answer of p0000 to p2045, then y, then z zs times: the first `hits`
+// hits of that. p0000 is listed twice when twice.
+@(private = "file")
+search :: proc(twice: bool, zs, hits: int) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"packages":[`)
+	written := 0
+	add :: proc(b: ^strings.Builder, written: ^int, hits: int, name: string) {
+		if written^ >= hits {return}
+		if written^ > 0 {strings.write_byte(b, ',')}
+		fmt.sbprintf(b, `{{"name":"%s","directory":"%s","kind":"workflow","version":"1.0.0"}}`, name, name)
+		written^ += 1
+	}
+	for i in 0 ..< 2046 {
+		name := fmt.tprintf("p%04d", i)
+		add(&b, &written, hits, name)
+		if twice && i == 0 {add(&b, &written, hits, name)}
+	}
+	add(&b, &written, hits, "y")
+	for _ in 0 ..< zs {add(&b, &written, hits, "z")}
+	strings.write_string(&b, `]}`)
+	return strings.to_string(b)
+}
+
+@(private = "file")
 act :: proc(r: ^Reader, verb: u8, key: u64) -> u8 {
 	return reader_act(r, {ticket = 1, verb = verb, key = key})
 }
@@ -295,6 +336,56 @@ merge_states :: proc(t: ^testing.T) {
 	data = settle(r)
 	testing.expect_value(t, data.notes[.Offered].problem, "The package list cannot be read.")
 	testing.expect_value(t, len(data.packages), len(names))
+
+	// 2049 hits are all that was asked for: z may have more, so it is left out.
+	f.listings[.Installed] = EMPTY
+	f.listings[.Offered] = search(true, 2, 2049)
+	f.stamps[.Installed] += 1
+	f.stamps[.Offered] += 1
+	data = settle(r)
+	testing.expect_value(t, len(data.packages), 2047)
+	testing.expect_value(t, key_named(data, "z"), u64(0))
+	testing.expect(t, offer_named(data, "y") != 0)
+	testing.expect(t, data.more_packages)
+	text: [96]u8
+	testing.expect_value(t, count_text(text[:], data, .Packages), "Showing 2047 packages. The list is incomplete.")
+	// One hit fewer: the same rows, and nothing is missing any more.
+	f.listings[.Offered] = search(true, 2, 2048)
+	f.stamps[.Offered] += 1
+	data = settle(r)
+	testing.expect_value(t, len(data.packages), 2047)
+	testing.expect(t, !data.more_packages)
+	// A complete answer offers z.
+	f.listings[.Offered] = search(false, 1, 2049)
+	f.stamps[.Offered] += 1
+	data = settle(r)
+	testing.expect_value(t, len(data.packages), 2048)
+	testing.expect(t, offer_named(data, "z") != 0)
+
+	// One name fills the whole search: no row is kept, and the list is not
+	// called empty.
+	b := strings.builder_make(context.temp_allocator)
+	strings.write_string(&b, `{"packages":[`)
+	for i in 0 ..< 2049 {
+		if i > 0 {strings.write_byte(&b, ',')}
+		strings.write_string(&b, `{"name":"z","directory":"z","kind":"workflow","version":"1.0.0"}`)
+	}
+	strings.write_string(&b, `]}`)
+	f.listings[.Offered] = strings.to_string(b)
+	f.stamps[.Offered] += 1
+	data = settle(r)
+	testing.expect_value(t, len(data.packages), 0)
+	testing.expect(t, data.more_packages)
+	testing.expect_value(t, count_text(text[:], data, .Packages), "Showing 0 packages. The list is incomplete.")
+	testing.expect_value(t, no_packages_text(data), "The list is incomplete: a registry offers more than one search returns.")
+
+	// An empty answer is an empty registry.
+	f.listings[.Offered] = EMPTY
+	f.stamps[.Offered] += 1
+	data = settle(r)
+	testing.expect_value(t, len(data.packages), 0)
+	testing.expect(t, !data.more_packages)
+	testing.expect_value(t, no_packages_text(data), "No packages. Add a registry with: noko package registry add")
 }
 
 @(test)
@@ -393,6 +484,8 @@ install_outcomes :: proc(t: ^testing.T) {
 	defer reader_close(r)
 	data := settle(r)
 	key := key_named(data, "app")
+	offer := offer_named(data, "app")
+	testing.expect_value(t, offer >> 32, key)
 	Case :: struct {
 		report, warning, refusal: string,
 		code:                     Act_Code,
@@ -409,7 +502,7 @@ install_outcomes :: proc(t: ^testing.T) {
 	for c in cases {
 		f.report, f.warning, f.refusal = c.report, c.warning, c.refusal
 		listed := f.calls[.Installed]
-		testing.expect_value(t, act(r, VERB_INSTALL, key), u8(c.code))
+		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(c.code))
 		data = settle(r)
 		testing.expect_value(t, data.result.text, c.text)
 		testing.expect_value(t, data.result.code, c.code)
@@ -437,12 +530,13 @@ install_checks_offer :: proc(t: ^testing.T) {
 		f.listings[.Offered] = OFFER_APP
 		f.stamps[.Offered] += 1
 		settle(r, full = true)
-		key: u64
+		offer: u64
 		for row in r.merged.packages {
-			if row.name == "app" {key = row.key}
+			if row.name == "app" {offer = row.offer}
 		}
+		testing.expect(t, offer != 0)
 		f.listings[.Offered] = variant
-		testing.expect_value(t, act(r, VERB_INSTALL, key), u8(Act_Code.Changed))
+		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Changed))
 		data := settle(r)
 		testing.expect_value(t, data.result.text, "The registry changed. Look at it again before you install.")
 	}
@@ -456,9 +550,42 @@ install_checks_offer :: proc(t: ^testing.T) {
 	for row in r.merged.packages {
 		if row.name == "old" {old = row.key}
 	}
-	testing.expect_value(t, act(r, VERB_INSTALL, old), u8(Act_Code.Gone))
+	testing.expect_value(t, act(r, VERB_INSTALL, old << 32 | 1), u8(Act_Code.Gone))
 	testing.expect_value(t, act(r, VERB_INSTALL, 9999), u8(Act_Code.Gone))
 	testing.expect_value(t, f.installs, 0)
+
+	// An offer of an earlier version is refused even when nothing else changed.
+	f.listings[.Offered] = OFFER_APP
+	f.stamps[.Offered] += 1
+	settle(r) // the rows may be the same as before, and then nothing is published
+	first := merged_offer(r, "app")
+	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"}]}`
+	f.stamps[.Offered] += 1
+	settle(r)
+	second := merged_offer(r, "app")
+	testing.expect(t, first != 0 && second != 0 && first != second)
+	testing.expect_value(t, act(r, VERB_INSTALL, first), u8(Act_Code.Changed))
+	testing.expect_value(t, f.installs, 0)
+	settle(r)
+
+	// z was unique in a complete answer; a cut one cannot show that any more.
+	f.listings[.Installed] = EMPTY
+	f.listings[.Offered] = search(false, 1, 2049)
+	f.stamps[.Installed] += 1
+	f.stamps[.Offered] += 1
+	data := settle(r)
+	z := offer_named(data, "z")
+	testing.expect(t, z != 0)
+	f.listings[.Offered] = search(true, 2, 2049)
+	testing.expect_value(t, act(r, VERB_INSTALL, z), u8(Act_Code.Changed))
+	testing.expect_value(t, f.installs, 0)
+	f.stamps[.Offered] += 1
+	data = settle(r)
+	testing.expect_value(t, offer_named(data, "z"), u64(0))
+	testing.expect(t, data.more_packages)
+	// A complete earlier name is still installed.
+	testing.expect_value(t, act(r, VERB_INSTALL, offer_named(data, "y")), u8(Act_Code.Done))
+	testing.expect_value(t, f.installs, 1)
 }
 
 // ---- the screen in a shell ---------------------------------------------------
@@ -607,6 +734,32 @@ install_by_click :: proc(t: ^testing.T) {
 	press(&r, LIST_X, 86)
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Install"))
+
+	// The reader moves to 2.0.0 and its draft is dropped: the screen still shows
+	// 1.0.0, and a click there installs nothing.
+	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"app","kind":"workflow","version":"2.0.0"}]}`
+	f.stamps[.Offered] += 1
+	_ = settle(r.reader)
+	press(&r, 600, 144)
+	testing.expect_value(t, r.hub.queued, 1)
+	work(t, &r)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "The registry changed. Look at it again before you install."))
+	testing.expect_value(t, f.installs, 0)
+	// The offer moves while the button is held: the release is no click.
+	appshell.shell_pointer(r.sh, {kind = .Down, x = 600, y = 144})
+	f.listings[.Offered] = `{"packages":[{"name":"app","directory":"moved","kind":"workflow","version":"2.0.0"}]}`
+	f.stamps[.Offered] += 1
+	feed(t, &r)
+	draw(t, &r)
+	appshell.shell_pointer(r.sh, {kind = .Up, x = 600, y = 144})
+	testing.expect_value(t, r.hub.queued, 0)
+	f.listings[.Offered] = OFFER_APP
+	f.stamps[.Offered] += 1
+	feed(t, &r)
+	draw(t, &r)
+
 	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
 	testing.expect_value(t, r.hub.queued, 0)
 	// Name at baseline 86, versions at 110; the button covers y 128 to 160.
@@ -778,7 +931,7 @@ allocation_failures :: proc(t: ^testing.T) {
 				read_all(r, &draft_memory)
 			}
 			if r.merged != nil && len(r.merged.packages) == 1 {
-				reader_act(r, {verb = VERB_INSTALL, key = r.merged.packages[0].key})
+				reader_act(r, {verb = VERB_INSTALL, key = r.merged.packages[0].offer})
 				read_all(r, &draft_memory)
 			}
 			// With memory again a later read succeeds.

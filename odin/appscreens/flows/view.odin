@@ -274,14 +274,16 @@ settle_install :: proc(s: ^Screen_State, v: ^appshell.View) {
 }
 
 @(private)
-post_install :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
+post_install :: proc(s: ^Screen_State, v: ^appshell.View, offer: u64) -> bool {
 	data, ok := data_of(v)
-	if !ok || installing(s) || key != s.selected[.Packages] {return false}
-	index, found := package_index(data, key)
-	if !found || data.packages[index].state != .Offered {return false}
-	ticket, posted := appshell.view_post(v, VERB_INSTALL, key)
+	if !ok || installing(s) || offer == 0 {return false}
+	index, found := package_index(data, s.selected[.Packages])
+	if !found {return false}
+	row := &data.packages[index]
+	if row.offer != offer || row.state != .Offered {return false}
+	ticket, posted := appshell.view_post(v, VERB_INSTALL, offer)
 	s.full = !posted
-	if posted {s.install = {ticket = ticket, key = key, serial = data.result.serial}}
+	if posted {s.install = {ticket = ticket, key = row.key, serial = data.result.serial}}
 	return true
 }
 
@@ -291,7 +293,8 @@ count_text :: proc(out: []u8, data: ^Data, tab: Tab) -> string {
 		n := len(data.workflows)
 		return fmt.bprintf(out, "%d %s", n, "workflow" if n == 1 else "workflows")
 	}
-	if data.more_packages {return fmt.bprintf(out, "Showing the first %d packages.", MAX_PACKAGES)}
+	// A search cut short keeps fewer rows than the maximum, and may keep none.
+	if data.more_packages {return fmt.bprintf(out, "Showing %d packages. The list is incomplete.", len(data.packages))}
 	installed, offered := 0, 0
 	for &p in data.packages {
 		if p.installed != "" {installed += 1}
@@ -360,8 +363,17 @@ empty_text :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data, have: bool)
 		return "" if problem != "" else "Loading…"
 	}
 	if len(data.packages) > 0 {return ""}
-	if data.notes[.Installed].ready && data.notes[.Offered].ready {return "No packages. Add a registry with: noko package registry add"}
+	if text := no_packages_text(data); text != "" {return text}
 	return "" if problem != "" else "Loading…"
+}
+
+// What a list without any package says, "" while the listings are not read. A
+// list left empty by a cut search is not an empty registry.
+@(private)
+no_packages_text :: proc(data: ^Data) -> string {
+	if data.more_packages {return "The list is incomplete: a registry offers more than one search returns."}
+	if data.notes[.Installed].ready && data.notes[.Offered].ready {return "No packages. Add a registry with: noko package registry add"}
+	return ""
 }
 
 @(private)
@@ -400,9 +412,12 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	switch {
 	case installing(s) && s.install.key == p.key:
 		sentence = fmt.bprintf(text[:], "Installing %s…", p.name)
-	case p.state == .Offered:
-		button(f, {x, y - 14, 140, 32}, {KIND_INSTALL, p.key}, "Install", theme.pill, theme.ink_inverse)
+	case p.state == .Offered && p.offer != 0:
+		button(f, {x, y - 14, 140, 32}, {KIND_INSTALL, p.offer}, "Install", theme.pill, theme.ink_inverse)
 		y += 32
+	case p.state == .Offered:
+		sentence = "Install is not available. Restart Noko."
+
 	case p.state == .Installed:
 		sentence = fmt.bprintf(text[:], "Run it with: noko package run %s --scope user", p.name)
 	case p.state == .Other_Version:

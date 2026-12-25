@@ -23,6 +23,7 @@ Bundle :: struct {
 	arena:     virtual.Arena,
 	workflows: []Workflow,
 	listed:    []Listed, // one listing, sorted by name
+	cut_off:   bool, // the listing misses hits
 	packages:  []Package, // the merge
 	more:      bool,
 	graph:     Graph,
@@ -40,12 +41,18 @@ Part_State :: struct {
 	problem_n: int,
 }
 
+// An offer identity is a row key, at most MAX_KEYS, above a serial of 32 bits,
+// so it stays below appshell.MAX_TARGET_KEY.
+@(private)
+OFFER_SERIALS :: u64(1) << 32 - 1
+
 Reader :: struct {
 	store:       Store,
 	allocator:   mem.Allocator,
 	scratch:     virtual.Arena, // reset at the start of each call
 	keys:        map[string]u64, // owns its keys, "w:" or "p:" in front
 	next_key:    u64,
+	offer_serial: u64, // of the last offer identity, at most OFFER_SERIALS
 	parts:       [Part]Part_State,
 	merged:      ^Bundle, // packages of both listings
 	graph:       ^Bundle,
@@ -234,6 +241,34 @@ same_listed :: proc(a, b: []Listed) -> bool {
 	return true
 }
 
+// The identity of what row offers: the one of the row before while version, kind
+// and directory are the same, else a new one. 0 when nothing can be installed or
+// the serials are used up.
+@(private)
+offer_of :: proc(r: ^Reader, row: ^Package, before: ^Package) -> u64 {
+	if row.key == 0 || row.state != .Offered {return 0}
+	if before != nil && before.offer != 0 && before.key == row.key && before.offered == row.offered &&
+	   before.kind == row.kind && before.directory == row.directory {
+		return before.offer
+	}
+	if r.offer_serial >= OFFER_SERIALS {return 0}
+	r.offer_serial += 1
+	return row.key << 32 | r.offer_serial
+}
+
+// Keys and offer identities of a new merge. Both merges are sorted by name.
+@(private)
+identify :: proc(r: ^Reader, rows: []Package) {
+	old: []Package
+	if r.merged != nil {old = r.merged.packages}
+	j := 0
+	for &row in rows {
+		row.key = key_of(r, 'p', row.name)
+		for j < len(old) && old[j].name < row.name {j += 1}
+		row.offer = offer_of(r, &row, &old[j] if j < len(old) && old[j].name == row.name else nil)
+	}
+}
+
 // Rows that got no key without memory get one now. True when one did.
 @(private)
 key_missing :: proc(r: ^Reader) -> (keyed: bool) {
@@ -241,6 +276,7 @@ key_missing :: proc(r: ^Reader) -> (keyed: bool) {
 	for &row in r.merged.packages {
 		if row.key != 0 {continue}
 		row.key = key_of(r, 'p', row.name)
+		row.offer = offer_of(r, &row, nil)
 		if row.key != 0 {keyed = true}
 	}
 	return
@@ -257,12 +293,12 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 	if !ok {return part_failed(p, NO_MEMORY)}
 	a := virtual.arena_allocator(&b.arena)
 	parsed: bool
-	b.listed, parsed = parse_listing(text, listing, a, scratch)
+	b.listed, b.cut_off, parsed = parse_listing(text, listing, a, scratch)
 	if !parsed {
 		bundle_free(r, b)
 		return part_failed(p, CANNOT_READ_PACKAGES)
 	}
-	if p.bundle != nil && same_listed(p.bundle.listed, b.listed) {
+	if p.bundle != nil && p.bundle.cut_off == b.cut_off && same_listed(p.bundle.listed, b.listed) {
 		bundle_free(r, b)
 		keyed := key_missing(r)
 		return part_succeeded(p, true) || keyed
@@ -275,14 +311,15 @@ read_listing :: proc(r: ^Reader, part: Part) -> bool {
 	}
 	installed := b.listed if part == .Installed else listed_of(&r.parts[.Installed])
 	offered := b.listed if part == .Offered else listed_of(&r.parts[.Offered])
+	last_offered := b if part == .Offered else r.parts[.Offered].bundle
 	merged: bool
-	m.packages, m.more, merged = merge_listings(installed, offered, virtual.arena_allocator(&m.arena))
+	m.packages, m.more, merged = merge_listings(installed, offered, last_offered != nil && last_offered.cut_off, virtual.arena_allocator(&m.arena))
 	if !merged {
 		bundle_free(r, b)
 		bundle_free(r, m)
 		return part_failed(p, NO_MEMORY)
 	}
-	for &row in m.packages {row.key = key_of(r, 'p', row.name)}
+	identify(r, m.packages)
 	bundle_free(r, p.bundle)
 	p.bundle = b
 	bundle_free(r, r.merged)
@@ -482,19 +519,23 @@ finish_install :: proc(r: ^Reader, key: u64, code: Act_Code, text: string) -> u8
 }
 
 @(private)
-install :: proc(r: ^Reader, key: u64) -> u8 {
+install :: proc(r: ^Reader, offer: u64) -> u8 {
 	scratch := virtual.arena_allocator(&r.scratch)
+	key := offer >> 32
 	// The row lives in the merged bundle, which only a read replaces.
 	row := package_of(r, key)
 	if row == nil || row.state != .Offered {
 		return finish_install(r, key, .Gone, "This package is not offered any more.")
 	}
+	CHANGED :: "The registry changed. Look at it again before you install."
+	// The click was on an earlier offer of this name.
+	if row.offer != offer {return finish_install(r, key, .Changed, CHANGED)}
 	// Install only what was shown (I3). The name is checked against the registry
 	// again, never taken as a path (I4).
 	when MUTANT != "blind_install" {
 		text, problem := r.store.packages(r.store.user, .Offered, scratch)
 		if problem != "" {return finish_install(r, key, .Failed, problem)}
-		offered, parsed := parse_listing(text, .Offered, scratch, scratch)
+		offered, _, parsed := parse_listing(text, .Offered, scratch, scratch)
 		if !parsed {return finish_install(r, key, .Failed, CANNOT_READ_PACKAGES)}
 		count := 0
 		same := false
@@ -504,7 +545,7 @@ install :: proc(r: ^Reader, key: u64) -> u8 {
 			same = o.kind == "workflow" && o.version == row.offered && o.directory == row.directory
 		}
 		if count != 1 || !same {
-			return finish_install(r, key, .Changed, "The registry changed. Look at it again before you install.")
+			return finish_install(r, key, .Changed, CHANGED)
 		}
 	}
 	report, warning, failure := r.store.install(r.store.user, row.name, scratch)

@@ -42,6 +42,9 @@ Package_State :: enum u8 {
 
 Package :: struct {
 	key:                                             u64,
+	// What VERB_INSTALL names: key << 32 | a serial that changes whenever the
+	// offered version, kind or directory does. 0: cannot be installed.
+	offer:                                           u64,
 	name, title, description:                        string,
 	offered, installed:                              string, // versions, "" when none
 	directory, kind, workflows, needs, tags:         string, // lists are joined with ", "
@@ -114,7 +117,7 @@ Data :: struct {
 }
 
 VERB_SHOW :: u8(1)
-VERB_INSTALL :: u8(2)
+VERB_INSTALL :: u8(2) // key: Package.offer
 
 Act_Code :: enum u8 {
 	Done,

@@ -62,6 +62,11 @@ run :: proc(args: []string) -> int {
 		return undo(supervisor, shell, hub, home, "the reader could not start")
 	}
 	result := appshell.shell_run(shell)
+	// Nothing queued starts from here on; a running action may still finish.
+	abandoned := appmodel.hub_stop(hub)
+	if abandoned > 0 {
+		fmt.eprintfln("noko-app: %d requested actions were not run", abandoned)
+	}
 	if !appservice.shutdown(supervisor, STOP_MS) {
 		// The worker may still use the hub and HOME: free nothing.
 		fmt.eprintln("noko-app: a service did not stop")
@@ -74,7 +79,7 @@ run :: proc(args: []string) -> int {
 		fmt.eprintfln("noko-app: the window stopped: %v", result.failure)
 		return 1
 	}
-	return 0
+	return 1 if abandoned > 0 else 0
 }
 
 // Creation stopped half way. No worker runs, so there is nothing to join.

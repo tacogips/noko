@@ -38,6 +38,13 @@ View :: struct {
 	theme:   ^Theme,
 }
 
+// What the screen last built is on screen: no rebuild, resize or failed build
+// is pending. A confirmation is answered only then.
+view_presented :: proc(v: ^View) -> bool {
+	sh := v.shell
+	return sh.content_valid && !sh.dirty && !sh.shown_pending
+}
+
 // Borrowed until the next model update.
 view_data :: proc(v: ^View, id: string, $T: typeid) -> (^T, bool) {
 	return appmodel.model_data(&v.shell.model, id, T)

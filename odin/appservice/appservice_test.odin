@@ -328,6 +328,55 @@ run_one :: proc(t: ^testing.T, dir: string) -> (failures: u64) {
 	return
 }
 
+// A log whose opens fail once with `error`, or whose name is replaced by a
+// healthy file at the chosen call.
+@(private = "file")
+Faults :: struct {
+	opens, stats:  int,
+	fail_open:     int, // from 1; 0 none
+	error:         posix.Errno,
+	always:        bool, // every open from fail_open on
+	swap_on_open:  int, // after this open returned
+	swap_on_stat:  int, // before this status is read
+	path, healthy: string,
+}
+
+@(private = "file")
+fault_open :: proc(user: rawptr, dir: posix.FD, name: cstring, flags: posix.O_Flags, mode: posix.mode_t) -> posix.FD {
+	f := (^Faults)(user)
+	f.opens += 1
+	if f.fail_open != 0 && (f.opens == f.fail_open || (f.always && f.opens > f.fail_open)) {
+		posix.set_errno(f.error)
+		return -1
+	}
+	fd := posix.openat(dir, name, flags, mode)
+	if f.opens == f.swap_on_open {_ = posix.rename(cstr(f.healthy), cstr(f.path))}
+	return fd
+}
+
+@(private = "file")
+fault_status :: proc(user: rawptr, dir: posix.FD, name: cstring, out: ^posix.stat_t) -> posix.result {
+	f := (^Faults)(user)
+	f.stats += 1
+	if f.stats == f.swap_on_stat {_ = posix.rename(cstr(f.healthy), cstr(f.path))}
+	return posix.fstatat(dir, name, out, {.SYMLINK_NOFOLLOW})
+}
+
+// One line written into dir with these faults.
+@(private = "file")
+write_faulty :: proc(t: ^testing.T, dir: string, f: ^Faults) -> bool {
+	logs := log_fd(t, dir)
+	defer posix.close(logs)
+	line := "line\n"
+	return write_line(logs, transmute([]u8)line, {user = f, open = fault_open, status = fault_status})
+}
+
+@(private = "file")
+exists :: proc(path: string) -> bool {
+	st: posix.stat_t
+	return posix.lstat(cstr(path), &st) == .OK
+}
+
 @(test)
 rotation :: proc(t: ^testing.T) {
 	dir := folder(t, "rotate")
@@ -341,6 +390,38 @@ rotation :: proc(t: ^testing.T) {
 	testing.expect_value(t, i64(st.st_size), i64(MAX_LOG_BYTES + 1))
 	testing.expect(t, strings.has_prefix(text_of(old), "keep\n"))
 	testing.expect_value(t, events_of(t, dir), "started exited")
+
+	// A healthy log is not moved because an open failed for another reason.
+	healthy := folder(t, "healthy")
+	defer erase(healthy)
+	log := fmt.tprintf("%s/supervisor.jsonl", healthy)
+	backup := fmt.tprintf("%s/supervisor.jsonl.1", healthy)
+	write_file(t, log, "old\n", 0o600)
+	full := Faults{fail_open = 2, error = .EMFILE} // the open after "it exists"
+	testing.expect(t, !write_faulty(t, healthy, &full))
+	testing.expect_value(t, text_of(log), "old\n")
+	testing.expect(t, !exists(backup))
+
+	interrupted := Faults{fail_open = 1, error = .EINTR}
+	testing.expect(t, write_faulty(t, healthy, &interrupted))
+	testing.expect_value(t, text_of(log), "old\nline\n")
+	testing.expect(t, !exists(backup))
+
+	stuck := Faults{fail_open = 1, error = .EINTR, always = true}
+	testing.expect(t, !write_faulty(t, healthy, &stuck))
+	testing.expect_value(t, stuck.opens, EINTR_LIMIT)
+
+	// An oversized log that becomes a healthy one before the rename stays.
+	swapped := folder(t, "swapped")
+	defer erase(swapped)
+	big := fmt.tprintf("%s/supervisor.jsonl", swapped)
+	spare := fmt.tprintf("%s/target", swapped)
+	write_file(t, big, "big\n", 0o600, MAX_LOG_BYTES + 1)
+	write_file(t, spare, "new\n", 0o600)
+	replaced := Faults{swap_on_stat = 1, path = big, healthy = spare}
+	testing.expect(t, !write_faulty(t, swapped, &replaced))
+	testing.expect_value(t, text_of(big), "new\n")
+	testing.expect(t, !exists(fmt.tprintf("%s/supervisor.jsonl.1", swapped)))
 }
 
 @(test)
@@ -363,6 +444,26 @@ insecure_and_link :: proc(t: ^testing.T) {
 	testing.expect(t, run_one(t, other) > 0)
 	testing.expect_value(t, text_of(target), "target\n")
 	testing.expect_value(t, file_mode(link) & 0o170000, u32(0o120000))
+
+	// A file that its own mode keeps from being written is moved aside.
+	locked := folder(t, "readonly")
+	defer erase(locked)
+	readonly := fmt.tprintf("%s/supervisor.jsonl", locked)
+	write_file(t, readonly, "ro\n", 0o400)
+	testing.expect_value(t, run_one(t, locked), u64(0))
+	testing.expect_value(t, text_of(fmt.tprintf("%s/supervisor.jsonl.1", locked)), "ro\n")
+
+	// The opened file lost its name: nothing is written there or renamed.
+	gone := folder(t, "detached")
+	defer erase(gone)
+	log := fmt.tprintf("%s/supervisor.jsonl", gone)
+	spare := fmt.tprintf("%s/target", gone)
+	write_file(t, log, "old\n", 0o600)
+	write_file(t, spare, "new\n", 0o600)
+	detached := Faults{swap_on_open = 2, path = log, healthy = spare}
+	testing.expect(t, !write_faulty(t, gone, &detached))
+	testing.expect_value(t, text_of(log), "new\n")
+	testing.expect(t, !exists(fmt.tprintf("%s/supervisor.jsonl.1", gone)))
 }
 
 @(test)

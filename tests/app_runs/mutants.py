@@ -6,6 +6,7 @@ usage: mutants.py <dir>
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import importlib.util
+import json
 import re
 import subprocess
 import sys
@@ -36,10 +37,16 @@ MUTANTS = [
     ("RUNDECIDE_MUTANT", "bar_overflow", DECIDE, ["bar_limits", "bar_scan", "bar_values"]),
     ("RUNTRACE_MUTANT", "keep_old_open", TRACE, ["repeated_command", "replaced_bound"]),
     ("TIMELINE_SCREEN_MUTANT", "reread", SCREEN, ["live_clock", "reads_on_change"]),
-    ("TIMELINE_SCREEN_MUTANT", "trust_output", SCREEN, ["output_checked"]),
+    ("TIMELINE_SCREEN_MUTANT", "trust_output", SCREEN, ["output_checked", "texts"]),
 ]
-# value of RUNDECIDE_MUTANT -> the witness whose replay must also fail
-REPLAYS = [("second_request", "latest_wins_run"), ("post_unopened", "opening_run")]
+# value of RUNDECIDE_MUTANT, the witness whose replay must also fail, the step and
+# the field that differs first, and whether the trace is cut after that step.
+REPLAYS = [
+    ("second_request", "latest_wins_run", 4, "due", False),
+    ("post_unopened", "opening_run", 1, "due", False),
+    ("wrong_key", "latest_wins_run", 3, "key", False),  # the first due step
+    ("wrong_pending", "latest_wins_run", 4, "pending", True),  # ends at the post
+]
 
 
 def failed_tests(directory, label, package, define):
@@ -77,19 +84,27 @@ def mutant(directory, entry):
     print(f"mutant {value} failed {', '.join(expected)} only", flush=True)
 
 
-def replay_fails(directory, value, witness):
+def replay_fails(directory, value, witness, step, field, cut):
     """The same defect must also be caught by the replay of the witness."""
     folder = directory / f"replay-{value}"
     folder.mkdir(mode=0o700)
     shell.quint(folder, "test", str(ROOT / check.FOLLOW), "--match", f"{witness}$", "--backend", "rust",
                 "--seed=12345", "--out-itf", str(folder / "{test}.itf.json"))
     trace = folder / f"{witness}.itf.json"
-    for label, define, ok in (("clean", [], True), ("mutant", [f"-define:RUNDECIDE_MUTANT={value}"], False)):
+    if cut:
+        whole = json.loads(trace.read_text())
+        whole["states"] = whole["states"][:step + 1]
+        shell.equal(whole["states"][-1]["lastAction"], "post", f"{witness}: the last step")
+        trace.write_text(json.dumps(whole))
+    for label, define in (("clean", []), ("mutant", [f"-define:RUNDECIDE_MUTANT={value}"])):
         replay = folder / label
         subprocess.run(["odin", "build", str(ROOT / "odin" / DECIDE / "replay"), "-vet", check_modes.tool(),
                         f"-out:{replay}", *define], cwd=ROOT, check=True, timeout=shell.PROCESS_LIMIT)
         r = subprocess.run([str(replay), str(trace)], capture_output=True, timeout=shell.PROCESS_LIMIT)
-        shell.require((r.returncode == 0) == ok, f"{label} replay of {witness}: exit {r.returncode} {r.stderr!r}")
+        if label == "clean":
+            shell.require(r.returncode == 0, f"clean replay of {witness}: exit {r.returncode} {r.stderr!r}")
+        else:
+            shell.require_mismatch(r.returncode, r.stderr, witness, step, field)
     print(f"mutant {value} fails the replay of {witness}", flush=True)
 
 

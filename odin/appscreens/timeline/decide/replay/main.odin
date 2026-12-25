@@ -2,6 +2,9 @@
 // follow procedures and compares the state after every step.
 //
 // usage: replay <trace.itf.json>...
+//
+// Exit 3 with "mismatch step=N field=NAME trace=PATH" when production differs
+// from a trace; exit 1 when a trace cannot be replayed.
 package main
 
 import "core:encoding/json"
@@ -15,6 +18,14 @@ fail :: proc(where_: string, what: string, args: ..any) -> ! {
 	fmt.eprintf("replay %s: ", where_)
 	fmt.eprintfln(what, ..args)
 	os.exit(1)
+}
+
+MISMATCH :: 3
+
+// Production differs from the trace; a trace that cannot be read is fail's.
+mismatch :: proc(path: string, step: int, field: string) -> ! {
+	fmt.eprintfln("mismatch step=%d field=%s trace=%s", step, field, path)
+	os.exit(MISMATCH)
 }
 
 integer :: proc(where_: string, value: json.Value) -> u64 {
@@ -39,6 +50,7 @@ flag :: proc(where_: string, value: json.Value) -> bool {
 play :: proc(path: string, states: json.Array) -> int {
 	f := rundecide.follow_start()
 	next := u64(1) // the next ticket
+	posted := u64(0) // the ticket of the last post
 	steps := 0
 	for item, n in states {
 		state, _ := item.(json.Object)
@@ -49,17 +61,19 @@ play :: proc(path: string, states: json.Array) -> int {
 			switch name {
 			case "want":
 				rundecide.follow_want(&f, argument)
-			case "post":
-				_, due := rundecide.follow_due(&f)
-				if !due {fail(where_, "nothing is due")}
-				rundecide.follow_posted(&f, next)
-				next += 1
-			case "refuse":
-				_, due := rundecide.follow_due(&f)
-				if !due {fail(where_, "nothing is due")}
+			case "post", "refuse":
+				// Neither changes wanted, so this is the key the model sends.
+				key, due := rundecide.follow_due(&f)
+				if !due {mismatch(path, n, "due")}
+				if key != integer(where_, state["wanted"]) {mismatch(path, n, "key")}
+				if name == "post" {
+					rundecide.follow_posted(&f, next)
+					posted = next
+					next += 1
+				}
 			case "work", "openSource":
 			case "deliver":
-				rundecide.follow_outcome(&f, f.ticket, argument == 1)
+				rundecide.follow_outcome(&f, posted, argument == 1)
 			case "data":
 				rundecide.follow_data(&f, true)
 			case "notice":
@@ -76,11 +90,16 @@ play :: proc(path: string, states: json.Array) -> int {
 		held := flag(where_, state["held"])
 		ready := flag(where_, state["ready"])
 		want_due := ready && ticket == 0 && !held && (!known || wanted != sent)
-		_, due := rundecide.follow_due(&f)
-		if f.wanted != wanted || (known && f.sent != sent) || f.known != known || f.ticket != ticket ||
-		   f.held != held || f.ready != ready || due != want_due {
-			fail(where_, "state %v due %v differs", f, due)
-		}
+		key, due := rundecide.follow_due(&f)
+		if f.wanted != wanted {mismatch(path, n, "wanted")}
+		if known && f.sent != sent {mismatch(path, n, "sent")}
+		if f.known != known {mismatch(path, n, "known")}
+		if f.ticket != ticket {mismatch(path, n, "ticket")}
+		if f.held != held {mismatch(path, n, "held")}
+		if f.ready != ready {mismatch(path, n, "ready")}
+		if due != want_due {mismatch(path, n, "due")}
+		if key != wanted {mismatch(path, n, "key")}
+		if f.pending != integer(where_, state["asked"]) {mismatch(path, n, "pending")}
 		free_all(context.temp_allocator)
 	}
 	return steps

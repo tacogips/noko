@@ -82,6 +82,7 @@ Source :: struct {
 }
 
 CODE_UNSUPPORTED :: u8(255) // act is nil or the source is not open
+CODE_STOPPED :: u8(254) // the app stopped before the action started
 
 Health :: struct {
 	failed:  bool,

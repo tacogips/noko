@@ -26,7 +26,7 @@ WORKERS :: f32(76)
 @(private)
 TITLE :: f32(36)
 @(private)
-BAR :: f32(56)
+BAR :: appshell.BAR_HEIGHT
 @(private)
 ROW :: f32(36)
 @(private)
@@ -283,7 +283,7 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 @(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
-	bar := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR, 0), v.area.width, BAR}
+	bar := appshell.bar_area(v.area)
 	appshell.frame_rect(f, bar, theme.surface)
 	right := ui.Rect{bar.left + bar.width - 16 - BUTTON, bar.top + 12, BUTTON, 32}
 	left := ui.Rect{right.left - 8 - BUTTON, right.top, BUTTON, 32}
@@ -292,14 +292,15 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	text: [160]u8
 	if armed(s) {
 		key := s.confirm.run
-		before := f.label_count
-		prompt := fmt.bprintf(text[:], "Remove profile %s? Its settings are no longer reachable.", lc.name_string(&s.subject))
-		appshell.frame_label(f, prompt, .Strong, x, baseline, left.left - x - 16, theme.ink)
-		asked := f.label_count > before
-		yes := button(f, left, {KIND_YES, key}, "Yes, remove", theme.coral, theme.ink_inverse)
-		// Exactly where "Remove" was, so a second click keeps the profile.
-		keep := button(f, right, {KIND_KEEP, key}, "Keep", theme.subtle, theme.ink)
-		if asked && yes && keep {s.prompt_drawn = key}
+		prompt := appshell.Prompt {
+			question = fmt.bprintf(text[:], "Remove profile %s? Its settings are no longer reachable.", lc.name_string(&s.subject)),
+			yes = "Yes, remove",
+			// Exactly where "Remove" was, so a second click keeps the profile.
+			keep = "Keep",
+			yes_to = {KIND_YES, key},
+			keep_to = {KIND_KEEP, key},
+		}
+		if appshell.frame_confirm(f, theme, bar, prompt) {s.prompt_drawn = key}
 		return
 	}
 	line := string(s.note[:s.note_n])
@@ -328,9 +329,7 @@ draw_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: 
 }
 
 @(private)
-screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
-	s := (^Screen_State)(state)
-	s.prompt_drawn = 0
+draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	area := v.area
 	x := area.left + 24
@@ -341,7 +340,6 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	if !ok {
 		if problem == "" {problem = "Loading settings…"}
 		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 27, width, theme.ink_secondary)
-		draw_bar(s, v, f)
 		return
 	}
 	part := &data.profiles
@@ -360,24 +358,30 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	} else if problem != "" {
 		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 21, width, theme.coral)
 	}
-	// A low window cuts the parts above the list at the bar.
-	if appshell.frame_push_clip(f, {area.left, area.top, area.width, max(area.height - BAR, 0)}) {
-		top := top_of(v, data, ok)
-		draw_colors(v, f, data, top)
-		top += COLORS
-		draw_folders(v, f, data, top)
-		top += FOLDERS
-		draw_workers(s, v, f, &data.workers, top)
-		top += WORKERS
-		appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
-		list := list_area(v)
-		if part.state != .Refused && appshell.frame_push_clip(f, list) {
-			first, end := appshell.list_range(&s.list, list, part.count, ROW)
-			for i in first ..< end {
-				draw_row(s, v, f, list, data, i)
-			}
-			appshell.frame_pop_clip(f)
+	top := top_of(v, data, ok)
+	draw_colors(v, f, data, top)
+	top += COLORS
+	draw_folders(v, f, data, top)
+	top += FOLDERS
+	draw_workers(s, v, f, &data.workers, top)
+	top += WORKERS
+	appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
+	list := list_area(v)
+	if part.state != .Refused && appshell.frame_push_clip(f, list) {
+		first, end := appshell.list_range(&s.list, list, part.count, ROW)
+		for i in first ..< end {
+			draw_row(s, v, f, list, data, i)
 		}
+		appshell.frame_pop_clip(f)
+	}
+}
+
+@(private)
+screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
+	s := (^Screen_State)(state)
+	s.prompt_drawn = 0
+	if appshell.frame_push_above_bar(f, v.area) {
+		draw_body(s, v, f)
 		appshell.frame_pop_clip(f)
 	}
 	draw_bar(s, v, f)
@@ -419,6 +423,8 @@ post_workers :: proc(s: ^Screen_State, v: ^appshell.View, verb: u8, key: u64) ->
 
 @(private)
 confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	// Only the prompt that is on screen now may be answered.
+	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	key := s.confirm.run
 	changed, send := step(s, {kind = .Confirm, live = is_live(v, key)})
 	if send {

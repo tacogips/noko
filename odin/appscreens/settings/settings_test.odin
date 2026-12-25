@@ -10,6 +10,7 @@ import "core:testing"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import approot "../../approot"
 import lc "../../localconfig"
@@ -18,6 +19,7 @@ import ww "../../webworkers"
 import screenfence "../fence"
 import screenprofiles "../profiles"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
+import window "../../../vendor/emaki/odin/gekko/window"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 
 @(private = "file")
@@ -475,6 +477,41 @@ draw :: proc(t: ^testing.T, r: ^Rig) {
 	paint.release(&pixels)
 }
 
+// 580 points wide: 36 points are left for a question beside the two buttons.
+// Keep then covers x 424 to 564 and Yes would cover 276 to 416.
+@(private = "file")
+NARROW_RIGHT_X :: 494.0
+@(private = "file")
+NARROW_LEFT_X :: 346.0
+
+@(private = "file")
+draw_narrow :: proc(t: ^testing.T, r: ^Rig) {
+	pixels, err := appshell.shell_capture(r.sh, 580, 840, 1)
+	testing.expect_value(t, err, paint.Error.None)
+	paint.release(&pixels)
+}
+
+// With the confirmation Ready: nothing is posted while the question is not on
+// screen whole, by Return or by a Yes left over from the earlier frame.
+@(private = "file")
+refuses_hidden_prompt :: proc(t: ^testing.T, r: ^Rig, yes: string) {
+	// A frame that was not replaced yet: the old Yes is still in the scene.
+	r.sh.dirty = true
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	draw_narrow(t, r)
+	testing.expect(t, drawn(r, "Widen the window to confirm."))
+	testing.expect(t, !drawn(r, yes))
+	press(r, NARROW_LEFT_X, BAR_Y)
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, state_of(r).confirm.phase, decide.Confirm_Phase.Ready)
+	draw(t, r)
+	testing.expect(t, drawn(r, yes))
+}
+
 @(private = "file")
 press :: proc(r: ^Rig, x, y: f64) {
 	appshell.shell_pointer(r.sh, {kind = .Down, x = x, y = y})
@@ -525,17 +562,57 @@ remove_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Remove profile work? Its settings are no longer reachable."))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
+	refuses_hidden_prompt(t, &r, "Yes, remove")
+	// A low window must not print the screen's other text across the question.
+	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Remove profile work? Its settings are no longer reachable.", "Yes, remove", "Keep", {KIND_YES, KIND_KEEP}), "")
+	testing.expect_value(t, f.change_calls, 0)
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
 	action, ok := appmodel.hub_begin_action(r.hub)
 	testing.expect(t, ok && action.verb == VERB_REMOVE)
-	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
-	turn(&r)
-	draw(t, &r)
-	testing.expect_value(t, f.change_calls, 1)
-	testing.expect(t, drawn(&r, "Removed profile work."))
+	// Yes again while that ticket is out, on the same scene.
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 0)
+	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
+	// The read publishes the list without the profile.
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, f.change_calls, 1)
+	testing.expect_value(t, lc.name_string(&f.op_name), "work")
+	testing.expect(t, drawn(&r, "Removed profile work."))
+	testing.expect(t, !drawn(&r, "work"))
+	testing.expect(t, !drawn(&r, "Use this profile"))
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+}
+
+// Two profiles whose names share a long prefix: narrow, neither can be told
+// apart, so neither can be confirmed.
+@(test)
+narrow_prompt_keeps :: proc(t: ^testing.T) {
+	f := fake_make({"default", "work-team-alpha", "work-team-beta"})
+	defer fake_done(&f)
+	r: Rig
+	rig_open(t, &r, &f)
+	defer rig_close(&r)
+	select_second(t, &r)
+	draw_narrow(t, &r)
+	press(&r, NARROW_RIGHT_X, BAR_Y)
+	draw_narrow(t, &r)
+	testing.expect(t, drawn(&r, "Widen the window to confirm."))
+	testing.expect(t, !drawn(&r, "Yes, remove"))
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Armed)
+	press(&r, NARROW_LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Remove profile work-team-alpha? Its settings are no longer reachable."))
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
+	draw_narrow(t, &r)
+	press(&r, NARROW_RIGHT_X, BAR_Y)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, f.change_calls, 0)
 }
 
 @(test)

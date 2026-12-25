@@ -126,6 +126,8 @@ hub_run :: proc(data: rawptr, signal: ^appservice.Signal) -> string {
 		// hub_run owns this reset.
 		free_all(context.temp_allocator)
 	}
+	// A stop by signal alone also settles what was accepted.
+	_ = hub_stop(h)
 	for i in 0 ..< h.count {
 		if i in w.open {
 			h.sources[i].close(w.states[i])

@@ -360,6 +360,49 @@ output_checked :: proc(t: ^testing.T) {
 		testing.expectf(t, state == .Damaged, "%s: %v", bytes, state)
 		testing.expect_value(t, len(lines), 0)
 	}
+	// The same attempt and phase can acquire a different final receipt.
+	reader := fake_opened(t, &f)
+	defer reader_close(reader)
+	fake_show(t, reader, 1, 2)
+	fake_put(&f, string(name[:]), transmute([]u8)string("answer"))
+	first := fake_read(reader)
+	testing.expect_value(t, first.data.output, Output_State.Shown)
+	ref_b := rs.Ref{size = 6, hash = digest_of(transmute([]u8)string("second"))}
+	run.records[len(run.records)-1].closed[0].output = ref_b
+	run.stamp += 1
+	missing := fake_read(reader)
+	testing.expect_value(t, missing.data.output, Output_State.Not_Stored)
+	testing.expect_value(t, len(missing.data.lines), 0)
+	name_b := runhost.result_name(fake_key(1, 2, 2), ref_b)
+	fake_put(&f, string(name_b[:]), transmute([]u8)string("second"))
+	loaded := fake_read(reader, full = true)
+	testing.expect_value(t, loaded.data.output, Output_State.Shown)
+	if len(loaded.data.lines) == 1 {testing.expect_value(t, loaded.data.lines[0], "second")}
+	testing.expect_value(t, len(loaded.data.lines), 1)
+	run.missing = true
+	_ = fake_read(reader)
+	run.missing = false
+	reads_before_return := f.reads
+	returned := fake_read(reader)
+	testing.expect_value(t, f.reads, reads_before_return + 1)
+	testing.expect_value(t, returned.status, appmodel.Read_Status.Published)
+	if returned.data != nil {
+		testing.expect_value(t, returned.data.output, Output_State.Shown)
+		if len(returned.data.lines) == 1 {testing.expect_value(t, returned.data.lines[0], "second")}
+		testing.expect_value(t, len(returned.data.lines), 1)
+	}
+	// A replacement that is already stored is shown by an ordinary read.
+	ref_c := rs.Ref{size = 5, hash = digest_of(transmute([]u8)string("third"))}
+	name_c := runhost.result_name(fake_key(1, 2, 2), ref_c)
+	fake_put(&f, string(name_c[:]), transmute([]u8)string("third"))
+	run.records[len(run.records)-1].closed[0].output = ref_c
+	run.stamp += 1
+	direct := fake_read(reader)
+	testing.expect_value(t, direct.status, appmodel.Read_Status.Published)
+	if direct.data != nil {
+		testing.expect_value(t, len(direct.data.lines), 1)
+		if len(direct.data.lines) == 1 {testing.expect_value(t, direct.data.lines[0], "third")}
+	}
 	// Literal steps store no output.
 	state, _ = shown(t, &f, 1)
 	testing.expect_value(t, state, Output_State.Not_Stored)

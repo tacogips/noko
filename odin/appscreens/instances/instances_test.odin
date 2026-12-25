@@ -12,6 +12,7 @@ import "core:testing"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import execution "../../instanceexecution"
 import instances "../../instances"
@@ -19,6 +20,7 @@ import lc "../../localconfig"
 import screenfence "../fence"
 import screenprofiles "../profiles"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
+import window "../../../vendor/emaki/odin/gekko/window"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 
 @(private = "file")
@@ -681,6 +683,41 @@ draw :: proc(t: ^testing.T, r: ^Rig) {
 	paint.release(&pixels)
 }
 
+// 580 points wide: 36 points are left for a question beside the two buttons.
+// Keep then covers x 424 to 564 and Yes would cover 276 to 416.
+@(private = "file")
+NARROW_RIGHT_X :: 494.0
+@(private = "file")
+NARROW_LEFT_X :: 346.0
+
+@(private = "file")
+draw_narrow :: proc(t: ^testing.T, r: ^Rig) {
+	pixels, err := appshell.shell_capture(r.sh, 580, 840, 1)
+	testing.expect_value(t, err, paint.Error.None)
+	paint.release(&pixels)
+}
+
+// With the confirmation Ready: nothing is posted while the question is not on
+// screen whole, by Return or by a Yes left over from the earlier frame.
+@(private = "file")
+refuses_hidden_prompt :: proc(t: ^testing.T, r: ^Rig, yes: string) {
+	// A frame that was not replaced yet: the old Yes is still in the scene.
+	r.sh.dirty = true
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	draw_narrow(t, r)
+	testing.expect(t, drawn(r, "Widen the window to confirm."))
+	testing.expect(t, !drawn(r, yes))
+	press(r, NARROW_LEFT_X, BAR_Y)
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, state_of(r).confirm.phase, decide.Confirm_Phase.Ready)
+	draw(t, r)
+	testing.expect(t, drawn(r, yes))
+}
+
 @(private = "file")
 press :: proc(r: ^Rig, x, y: f64) {
 	appshell.shell_pointer(r.sh, {kind = .Down, x = x, y = y})
@@ -734,6 +771,16 @@ remove_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Remove instance nightly?"))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
+	refuses_hidden_prompt(t, &r, "Yes, remove")
+	// A low window must not print the screen's other text across the question.
+	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Remove instance nightly?", "Yes, remove", "Keep", {KIND_YES, KIND_KEEP}), "")
+	testing.expect_value(t, f.remove_calls, 0)
+	draw_narrow(t, &r)
+	press(&r, NARROW_RIGHT_X, BAR_Y)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	draw(t, &r)
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
 	action, ok := appmodel.hub_begin_action(r.hub)
@@ -745,6 +792,36 @@ remove_flow :: proc(t: ^testing.T) {
 	testing.expect(t, drawn(&r, "Removed nightly."))
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 0)
+}
+
+// A stop asks about a session, tagged so that no row key can pass for it.
+@(test)
+stop_needs_whole_prompt :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	f.stop_code = .Done
+	add(&f, "nightly")
+	// The run of the panel is the first thing a short window puts under the bar.
+	_, appended := append(&f.history, Run{session = 3, revision = 1, phase = .Running})
+	if !testing.expect(t, appended == nil) {return}
+	r: Rig
+	rig_open(t, &r, &f)
+	defer rig_close(&r)
+	select_first(t, &r)
+	testing.expect(t, drawn(&r, "Stop run"))
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Stop run 3 of nightly?"))
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
+	refuses_hidden_prompt(t, &r, "Yes, stop")
+	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Stop run 3 of nightly?", "Yes, stop", "Keep", {KIND_YES, KIND_KEEP}), "")
+	testing.expect_value(t, f.stop_calls, 0)
+	press(&r, LEFT_X, BAR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	action, ok := appmodel.hub_begin_action(r.hub)
+	testing.expect(t, ok && action.verb == VERB_STOP && action.key == 3)
+	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
+	testing.expect_value(t, f.stop_calls, 1)
 }
 
 @(test)

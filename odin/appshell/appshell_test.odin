@@ -346,6 +346,77 @@ ellipsis :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.labels[1].text, "ab")
 }
 
+// ---- the confirmation --------------------------------------------------------
+
+// True, the labels, the number of targets and the kind of the first one, for one
+// question in a bar of this width, after filling the frame with `filled` labels
+// and cutting it at cut. The lines are copies; on an allocation failure the test
+// fails and they are empty.
+@(private = "file")
+confirm_case :: proc(t: ^testing.T, question: string, bar_width: f32, cut: f32 = 600, filled := 0) -> (whole: bool, lines: [2]string, targets: int, first: u8) {
+	b: Bare
+	bare_open(t, &b, 800, 600)
+	defer bare_close(&b)
+	f := b.frame
+	for _ in 0 ..< filled {
+		frame_label(f, "x", .Body, 0, 20, 100, {1, 1, 1, 1})
+	}
+	theme := theme_for(false)
+	pushed := frame_push_clip(f, {0, 0, 800, cut})
+	testing.expect(t, pushed)
+	whole = frame_confirm(f, &theme, {0, 500, bar_width, 56}, {question = question, yes = "Yes", keep = "Keep", yes_to = {1, 7}, keep_to = {2, 7}})
+	frame_pop_clip(f)
+	for i in 0 ..< min(f.label_count - filled, len(lines)) {
+		// Borrowed from the frame that closes here.
+		copied, err := strings.clone(f.labels[filled + i].text, context.temp_allocator)
+		if !testing.expect(t, err == nil, "cannot copy a line") {return false, {}, 0, 0}
+		lines[i] = copied
+	}
+	if f.target_count > 0 {first = target_of(f.targets[0]).kind}
+	return whole, lines, f.target_count, first
+}
+
+@(test)
+confirm_only_whole :: proc(t: ^testing.T) {
+	short :: "Remove profile work-alpha?"
+	whole, lines, targets, _ := confirm_case(t, short, 800)
+	testing.expect(t, whole)
+	testing.expect_value(t, lines[0], short)
+	testing.expect_value(t, targets, 2)
+	// Beside two buttons only 56 points are left: no Yes, only Keep.
+	whole, lines, targets, _ = confirm_case(t, short, 400)
+	testing.expect(t, !whole)
+	testing.expect_value(t, lines[1], PROMPT_REVEAL)
+	testing.expect_value(t, targets, 1)
+	// A longer question takes two lines and stays complete.
+	words, words_err := strings.repeat("word ", 16, context.temp_allocator)
+	if !testing.expect(t, words_err == nil) {return}
+	two, two_err := strings.concatenate({words, "end?"}, context.temp_allocator)
+	if !testing.expect(t, two_err == nil) {return}
+	whole, lines, targets, _ = confirm_case(t, two, 800)
+	testing.expect(t, whole)
+	testing.expect(t, lines[0] != "" && lines[1] != "")
+	joined, joined_err := strings.concatenate({lines[0], " ", lines[1]}, context.temp_allocator)
+	if !testing.expect(t, joined_err == nil) {return}
+	testing.expect_value(t, joined, two)
+	// More than two lines hold is never confirmable.
+	long, long_err := strings.repeat("word ", 80, context.temp_allocator)
+	if !testing.expect(t, long_err == nil) {return}
+	whole, _, targets, _ = confirm_case(t, long, 800)
+	testing.expect(t, !whole)
+	testing.expect_value(t, targets, 1)
+	// A button cut by the clip.
+	whole, _, _, _ = confirm_case(t, short, 800, cut = 530)
+	testing.expect(t, !whole)
+	// Labels left for the question and Keep only: Yes gets no target without
+	// its title.
+	kind: u8
+	whole, _, targets, kind = confirm_case(t, short, 800, filled = MAX_LABELS - 2)
+	testing.expect(t, !whole)
+	testing.expect_value(t, targets, 1)
+	testing.expect_value(t, kind, u8(2)) // Keep
+}
+
 // ---- input ------------------------------------------------------------------
 
 @(test)
@@ -364,14 +435,15 @@ click_needs_same_target :: proc(t: ^testing.T) {
 	// The sidebar is the shell's own: the screen hears nothing of it.
 	press_release(r.sh, 100, 60, 100, 60)
 	testing.expect_value(t, count_kind(&r.probe, .Click), 1)
-	cross_section_cases(t)
+	testing.expect_value(t, cross_section_cases(t), 1)
 }
 
 
 // A captured content target belongs to the committed section, even across
 // failed frames and a return to the original section.
 @(private = "file")
-cross_section_cases :: proc(t: ^testing.T) {
+cross_section_cases :: proc(t: ^testing.T) -> int {
+	gap_cases := 0
 	for scenario in 0 ..< 5 {
 		r: Rig
 		rig_open(t, &r, 2)
@@ -383,8 +455,21 @@ cross_section_cases :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.sh.pressed, ui.NO_ID)
 		shell_shown(r.sh)
 		testing.expect_value(t, count_kind(&r.probe, .Shown), 0)
+		if scenario == 3 {
+			// A press in the gap, before the next section is committed, must not
+			// capture the old content target.
+			testing.expect(t, !r.sh.content_valid)
+			shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
+			shell_build(r.sh, 1380, 840)
+			testing.expect(t, r.sh.content_valid && !r.sh.dirty)
+			shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
+			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+			gap_cases += 1
+			rig_close(&r)
+			continue
+		}
 		if scenario == 1 {shell_build(r.sh, 1380, 840)}
-		if scenario == 2 || scenario == 3 {
+		if scenario == 2 {
 			r.probe.break_build = true
 			shell_build(r.sh, 1380, 840)
 		}
@@ -393,7 +478,7 @@ cross_section_cases :: proc(t: ^testing.T) {
 		}
 		shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
 		testing.expect_value(t, count_kind(&r.probe, .Click), 0)
-		if scenario == 2 || scenario == 3 {
+		if scenario == 2 {
 			press_release(r.sh, 260, 115, 260, 115)
 			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
 			shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
@@ -416,6 +501,7 @@ cross_section_cases :: proc(t: ^testing.T) {
 		}
 		rig_close(&r)
 	}
+	return gap_cases
 }
 
 @(test)
@@ -609,4 +695,19 @@ build_failure_keeps_scene :: proc(t: ^testing.T) {
 	shell_build(r.sh, 1380, 840)
 	testing.expect(t, !r.sh.dirty)
 	testing.expect_value(t, r.sh.generation, generation + 1)
+	// The frame before a failed replacement is never reported as shown.
+	view := view_of(r.sh, 0)
+	testing.expect(t, !view_presented(&view))
+	shown := count_kind(&r.probe, .Shown)
+	r.probe.break_build = true
+	r.sh.dirty = true
+	shell_build(r.sh, 1380, 840)
+	shell_shown(r.sh)
+	testing.expect_value(t, count_kind(&r.probe, .Shown), shown)
+	testing.expect(t, !view_presented(&view))
+	r.probe.break_build = false
+	shell_build(r.sh, 1380, 840)
+	testing.expect(t, !view_presented(&view))
+	shell_shown(r.sh)
+	testing.expect(t, view_presented(&view))
 }

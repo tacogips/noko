@@ -212,6 +212,8 @@ REFUSED_POST :: "Too many requests are waiting. Try again."
 
 @(private)
 confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	// Only the prompt that is on screen now may be answered.
+	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	run := s.confirm.run
 	changed, send := step(s, {kind = .Confirm, live = is_live(v, run)})
 	if send {

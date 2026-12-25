@@ -112,6 +112,9 @@ Rules for every screen:
   proportion to the visible rows, never to the length of the data.
 * **Labels lie above every rectangle** (`scene_paint` draws all quads, then all
   text). Never place a panel over text; give it its own area.
+  A screen with an action bar draws everything else inside
+  `appshell.frame_push_above_bar`, so that a short window leaves its
+  confirmation alone in the bar; `appshell/barcheck` is how tests ask.
 * **Long text** (logs, transcripts) uses Emaki's `document_view` or `stream`, not
   one label per line. The single-line labels of this slice use `scene_paint`.
   List selection uses Emaki's `list_nav`.

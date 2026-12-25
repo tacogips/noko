@@ -21,7 +21,7 @@ PROBLEM_HEIGHT :: f32(32)
 @(private)
 PANEL :: f32(176)
 @(private)
-BAR :: f32(56)
+BAR :: appshell.BAR_HEIGHT
 @(private)
 ROW :: f32(44)
 @(private)
@@ -243,29 +243,31 @@ button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string,
 @(private)
 draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
-	bar := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR, 0), v.area.width, BAR}
+	bar := appshell.bar_area(v.area)
 	appshell.frame_rect(f, bar, theme.surface)
 	right := ui.Rect{bar.left + bar.width - 16 - BUTTON, bar.top + 12, BUTTON, 32}
-	left := ui.Rect{right.left - 8 - BUTTON, right.top, BUTTON, 32}
 	x := bar.left + 24
 	baseline := bar.top + 33
 	text: [320]u8
 	if armed(s) {
 		stopping := s.confirm.run & STOP_SUBJECT != 0
 		key := s.confirm.run & appshell.MAX_TARGET_KEY
-		before := f.label_count
-		prompt: string
+		question: string
 		if stopping {
-			prompt = fmt.bprintf(text[:], "Stop run %d of %s?", s.session, instances.text_string(&s.name))
+			question = fmt.bprintf(text[:], "Stop run %d of %s?", s.session, instances.text_string(&s.name))
 		} else {
-			prompt = fmt.bprintf(text[:], "Remove instance %s?", instances.text_string(&s.name))
+			question = fmt.bprintf(text[:], "Remove instance %s?", instances.text_string(&s.name))
 		}
-		appshell.frame_label(f, prompt, .Strong, x, baseline, left.left - x - 16, theme.ink)
-		asked := f.label_count > before
-		yes := button(f, left, {KIND_YES, key}, "Yes, stop" if stopping else "Yes, remove", theme.coral, theme.ink_inverse)
-		// Exactly where the first button was, so a second click keeps.
-		keep := button(f, right, {KIND_KEEP, key}, "Keep", theme.subtle, theme.ink)
-		if asked && yes && keep {s.prompt_drawn = s.confirm.run}
+		prompt := appshell.Prompt {
+			question = question,
+			yes = "Yes, stop" if stopping else "Yes, remove",
+			// Exactly where the first button was, so a second click keeps.
+			keep = "Keep",
+			yes_to = {KIND_YES, key},
+			keep_to = {KIND_KEEP, key},
+		}
+		// The whole subject, with the stop tag the target key leaves out.
+		if appshell.frame_confirm(f, theme, bar, prompt) {s.prompt_drawn = s.confirm.run}
 		return
 	}
 	data, ok := data_of(v)
@@ -288,9 +290,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 }
 
 @(private)
-screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
-	s := (^Screen_State)(state)
-	s.prompt_drawn = 0
+draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	theme := v.theme
 	area := v.area
 	x := area.left + 24
@@ -327,6 +327,16 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 	} else if problem == "" {
 		appshell.frame_label(f, "Loading instances…", .Body, x, list.top + 27, width, theme.ink_secondary)
 	}
+}
+
+@(private)
+screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
+	s := (^Screen_State)(state)
+	s.prompt_drawn = 0
+	if appshell.frame_push_above_bar(f, v.area) {
+		draw_body(s, v, f)
+		appshell.frame_pop_clip(f)
+	}
 	draw_bar(s, v, f)
 }
 
@@ -360,6 +370,8 @@ arm :: proc(s: ^Screen_State, data: ^Data, v: ^appshell.View, subject: u64, sess
 
 @(private)
 confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	// Only the prompt that is on screen now may be answered.
+	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	subject := s.confirm.run
 	changed, send := step(s, {kind = .Confirm, live = is_live(v, subject)})
 	if send {

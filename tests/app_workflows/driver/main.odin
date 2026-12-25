@@ -81,7 +81,7 @@ publish :: proc(hub: ^appmodel.Hub, spec: Spec, tall: bool) -> bool {
 		row = {key = u64(i + 1), id = fmt.aprintf("flow%04d", i, allocator = a), sequence = 1}
 	}
 	for &p, i in packages {
-		p = {key = u64(i + 1), name = fmt.aprintf("pkg%04d", i, allocator = a), offered = "1.0.0", offers = 1, state = .Offered}
+		p = {key = u64(i + 1), offer = u64(i + 1) << 32 | 1, name = fmt.aprintf("pkg%04d", i, allocator = a), offered = "1.0.0", offers = 1, state = .Offered}
 	}
 	pairs: [][2]u16
 	steps := 7
@@ -332,7 +332,7 @@ follow :: proc(s: ^Session) -> int {
 	app: u64
 	if current, have := data_of(s); have {
 		for p in current.packages {
-			if p.name == "app" && p.state == .Offered {app = p.key}
+			if p.name == "app" && p.state == .Offered {app = p.offer}
 		}
 	}
 	if app == 0 {return 0}

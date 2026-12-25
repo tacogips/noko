@@ -200,6 +200,8 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	viewport := ui.Rect{0, 0, f32(width), f32(height)}
 	if ui.begin_frame(&sh.scene, viewport) != .None {
 		sh.frame.label_count = 0
+		// The earlier frame is no longer what the screens last built.
+		sh.shown_pending = false
 		return
 	}
 	frame_reset(&sh.frame, &sh.scene, viewport)
@@ -212,6 +214,7 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	effects, err := ui.commit_frame(&sh.scene)
 	if err != .None {
 		sh.frame.label_count = 0
+		sh.shown_pending = false
 		return
 	}
 	ui.deliver(&sh.scene, effects, effect_sink, sh)

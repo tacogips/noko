@@ -7,6 +7,7 @@ import "core:testing"
 
 import appmodel "../../appmodel"
 import appshell "../../appshell"
+import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
 import runhome "../../runhome"
 import runhost "../../runhost"
@@ -382,6 +383,41 @@ draw :: proc(t: ^testing.T, r: ^Rig) {
 	paint.release(&pixels)
 }
 
+// 580 points wide: 36 points are left for a question beside the two buttons.
+// Keep then covers x 424 to 564 and Yes would cover 276 to 416.
+@(private = "file")
+NARROW_RIGHT_X :: 494.0
+@(private = "file")
+NARROW_LEFT_X :: 346.0
+
+@(private = "file")
+draw_narrow :: proc(t: ^testing.T, r: ^Rig) {
+	pixels, err := appshell.shell_capture(r.sh, 580, 840, 1)
+	testing.expect_value(t, err, paint.Error.None)
+	paint.release(&pixels)
+}
+
+// With the confirmation Ready: nothing is posted while the question is not on
+// screen whole, by Return or by a Yes left over from the earlier frame.
+@(private = "file")
+refuses_hidden_prompt :: proc(t: ^testing.T, r: ^Rig, yes: string) {
+	// A frame that was not replaced yet: the old Yes is still in the scene.
+	r.sh.dirty = true
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	draw_narrow(t, r)
+	testing.expect(t, drawn(r, "Widen the window to confirm."))
+	testing.expect(t, !drawn(r, yes))
+	press(r, NARROW_LEFT_X, BAR_Y)
+	press(r, LEFT_X, BAR_Y)
+	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, state_of(r).confirm.phase, decide.Confirm_Phase.Ready)
+	draw(t, r)
+	testing.expect(t, drawn(r, yes))
+}
+
 @(private = "file")
 press :: proc(r: ^Rig, x, y: f64) {
 	appshell.shell_pointer(r.sh, {kind = .Down, x = x, y = y})
@@ -449,6 +485,19 @@ cancel_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Cancel run 5?"))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
+	refuses_hidden_prompt(t, &r, "Yes, cancel")
+	// A low window must not print the screen's other text across the question.
+	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Cancel run 5?", "Yes, cancel", "Keep running", {KIND_YES, KIND_KEEP}), "")
+	testing.expect_value(t, f.cancel_calls, 0)
+	// Keep still works while the question is hidden.
+	draw_narrow(t, &r)
+	press(&r, NARROW_RIGHT_X, BAR_Y)
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
+	testing.expect_value(t, f.cancel_calls, 0)
+	draw(t, &r)
+	press(&r, RIGHT_X, BAR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Cancel run 5?"))
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
 	action, ok := appmodel.hub_begin_action(r.hub)
