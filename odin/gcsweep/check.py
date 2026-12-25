@@ -27,7 +27,7 @@ SPEC = "odin/gcsweep/model.qnt"
 PROOF = "odin/gcsweep/proofs/GcSweep.lean"
 NAMED = ["boundary", "stale", "busy", "pinned", "grace", "preview", "retry", "unverified", "cap",
          "limit", "survey"]
-PURE_TESTS, READER_TESTS = 9, 4
+PURE_TESTS, READER_TESTS = 13, 4
 RESERVED_TESTS = ["service_reserved_keeps_the_gc_command",
                   "service_serve_reserved_names_have_no_repeats"]
 SEED = "12345"
@@ -63,7 +63,7 @@ run("deps-replay", ["python", "-B", DEPS, "odin/gcsweep/replay", "--require", "o
 run("deps-command", ["python", "-B", DEPS, "odin/cmd/noko", "--require", "odin/gcsweep/local"])
 for source in sorted((ROOT / "odin/gcsweep").glob("*.odin")):
     for name in re.findall(r'^import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M):
-        allowed = {"core:slice", "core:mem", "core:encoding/json"}
+        allowed = {"core:slice", "core:mem", "core:encoding/json", "core:strings"}
         if source.name.endswith("_test.odin"):
             allowed.add("core:testing")
         if name not in allowed:

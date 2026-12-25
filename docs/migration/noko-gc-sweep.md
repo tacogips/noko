@@ -2,6 +2,8 @@
 
 Design for `Cli.gc.sweep` on `8560d038`, approved by Neon design review. `odin/gcsweep` and `noko gc` implement it. Verification is owned by `verify:gc-sweep` and is not claimed here.
 
+Deletion with `--yes` was added later and changes the command described below: the default is now the report. See [noko-gc.md](noko-gc.md).
+
 One rule was added during implementation and needs final review. A linked or non-directory `.noko` is never read for configuration. It is admitted only when its own target is selected, which then fails with `storeRootUnsafe`. Otherwise the policy is invalid and the command exits 2.
 
 The reference is `a5e62e1a`, especially `src/commands/maintenance/gc.rs`, its targets, runtime and adapter modules, `crates/core/noko-retention` and the retention, ownership and envelope tests under `tests/integration/cli_gc_*`. Preserve their observable rules wherever the local store supplies the required evidence. The safety restrictions below take precedence over historical path-based removal.
