@@ -18,7 +18,7 @@ Destination :: enum u8 {
 }
 
 PUBLIC_PORT :: 443
-MAX_MODEL_BYTES :: 128
+MAX_MODEL_BYTES :: 256
 MAX_ANSWER_RECORDS :: 64
 
 Denial :: enum u8 {
@@ -51,15 +51,31 @@ host_of :: proc "contextless" (d: Destination) -> string {
 GEMINI_PREFIX :: "/v1beta/models/"
 GEMINI_SUFFIX :: ":streamGenerateContent?alt=sse"
 
-// Gemini model names admit letters, digits, dot, dash and underscore only.
+// The Segment rule of profilemodels, repeated because this package builds alone.
 model_valid :: proc "contextless" (model: string) -> bool {
-	if len(model) == 0 || len(model) > MAX_MODEL_BYTES { return false }
+	if len(model) == 0 || len(model) > MAX_MODEL_BYTES || model[0] == '-' || model == "." || model == ".." { return false }
 	for i in 0 ..< len(model) {
-		c := model[i]
-		ok := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_'
-		if !ok { return false }
+		if model[i] < 0x21 || model[i] > 0x7e { return false }
 	}
 	return true
+}
+
+// True when `path` is exactly the percent-encoded form of `model`: RFC 3986
+// unreserved bytes stay, every other byte is %XX in upper case.
+segment_is :: proc "contextless" (path, model: string) -> bool {
+	hex := "0123456789ABCDEF"
+	at := 0
+	for i in 0 ..< len(model) {
+		c := model[i]
+		if (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' || c == '-' || c == '_' || c == '~' {
+			if at >= len(path) || path[at] != c { return false }
+			at += 1
+			continue
+		}
+		if len(path) - at < 3 || path[at] != '%' || path[at + 1] != hex[c >> 4] || path[at + 2] != hex[c & 15] { return false }
+		at += 3
+	}
+	return at == len(path)
 }
 
 // Byte-exact origin check. Only Gemini substitutes the admitted model.
@@ -71,10 +87,10 @@ origin_allowed :: proc "contextless" (d: Destination, origin, model: string) -> 
 	case .Cursor_Api: return origin == "/v0/agents"
 	case .Gemini:
 		if !model_valid(model) { return false }
-		n := len(GEMINI_PREFIX) + len(model) + len(GEMINI_SUFFIX)
-		if len(origin) != n { return false }
-		mid := len(GEMINI_PREFIX) + len(model)
-		return origin[:len(GEMINI_PREFIX)] == GEMINI_PREFIX && origin[len(GEMINI_PREFIX):mid] == model && origin[mid:] == GEMINI_SUFFIX
+		if len(origin) < len(GEMINI_PREFIX) + len(GEMINI_SUFFIX) { return false }
+		mid := len(origin) - len(GEMINI_SUFFIX)
+		return origin[:len(GEMINI_PREFIX)] == GEMINI_PREFIX && origin[mid:] == GEMINI_SUFFIX &&
+		       segment_is(origin[len(GEMINI_PREFIX):mid], model)
 	}
 	return false
 }

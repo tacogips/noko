@@ -355,10 +355,18 @@ def check_success(label, case, done, stderr=b""):
     no_leftovers(case, label)
 
 
-def check_refused(label, case, done, code, line):
+def model_line(route):
+    """The refusal of a name the route cannot carry: route and rule, no value."""
+    shape = ", as PROVIDER/MODEL" if route == "pi-rpc" else ""
+    return (f"noko: error: model: {route}: the model must be 1 to 256 visible ASCII bytes without spaces, "
+            f"not starting with '-'{shape}\n")
+
+
+def check_refused(label, case, done, code, line, message=None):
     expect(done.returncode == code, f"{label}: exit {done.returncode} != {code}, stderr={done.stderr[-200:]!r}")
     expect(done.stdout == b"", f"{label}: stdout not empty")
-    expect(done.stderr == f"noko: workflow run: {line}\n".encode(), f"{label}: stderr {done.stderr[-200:]!r}")
+    want = message or f"noko: workflow run: {line}\n"
+    expect(done.stderr == want.encode(), f"{label}: stderr {done.stderr[-200:]!r}")
     expect(case.launches() == [], f"{label}: the launcher ran for a refused request")
     for secret in (b"secret-canary", str(case.exe).encode(), str(case.work).encode()):
         expect(secret not in done.stderr, f"{label}: diagnostic echoed an input")
@@ -394,7 +402,7 @@ def usage_cases(case):
     if r in PROTOCOLS:
         other = "muse-acp" if r != "muse-acp" else "pi-rpc"
         # Only these routes have a default sentinel or a shape that refuses it.
-        default = {"pi-rpc": "pi", "opencode-acp": "opencode", "muse-acp": "muse"}.get(r)
+        default = {"pi-rpc": "pi", "opencode-acp": "open code", "muse-acp": "mu se"}.get(r)
         cases["unknown profile"] = dict(replace={"--protocol": "pi"})
         cases["wrong launcher"] = dict(replace={"--grant-launcher": other})
         cases["missing launcher"] = dict(drop=("--grant-launcher",))
@@ -444,7 +452,8 @@ def negative(binary, root, label):
     for route in ROUTES:
         for name in usage_cases(Case(root, route)):
             case = Case(root, route)
-            check_refused(f"{label} {route} {name}", case, run(case, binary, root, **usage_cases(case)[name]), 2, "usage")
+            message = model_line(route) if name == "default model" else None
+            check_refused(f"{label} {route} {name}", case, run(case, binary, root, **usage_cases(case)[name]), 2, "usage", message)
         if route == "claude":
             continue
         # Binding failures are decided after compile and before any launch.

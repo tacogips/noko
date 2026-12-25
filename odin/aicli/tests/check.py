@@ -366,7 +366,7 @@ check(case.calls() == [], "blank prompt: no launch")
 
 case = Case("ok")
 proc = run(case.base("--model", "bad model!", "--", "p"))
-expect(proc, 2, b"", "model is invalid", case.secrets("bad model"), "invalid model")
+expect(proc, 2, b"", "model: claude-code: the model must be 1 to 256", case.secrets("bad model"), "invalid model")
 check(case.calls() == [], "invalid model: no launch")
 
 # stdin on a terminal is refused without reading.

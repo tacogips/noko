@@ -5,7 +5,8 @@ package providers
 // Snapshot owns everything it names and never aliases caller memory.
 
 MAX_ID :: 64
-MAX_MODEL :: 128
+MAX_MODEL :: 256
+MAX_LABEL :: 128
 MAX_ENV :: 64
 MAX_CUSTOM :: 32
 MAX_REGISTRATIONS :: 32
@@ -18,13 +19,13 @@ MAX_REVISION :: u64(max(i64))
 // Bounded text. Unused bytes stay zero so values compare with ==.
 Text :: struct {
 	buf: [MAX_MODEL]u8,
-	n:   u8,
+	n:   u16,
 }
 
 text_make :: proc "contextless" (s: string) -> (t: Text, ok: bool) {
 	if len(s) > MAX_MODEL {return {}, false}
 	copy(t.buf[:], s)
-	t.n = u8(len(s))
+	t.n = u16(len(s))
 	return t, true
 }
 

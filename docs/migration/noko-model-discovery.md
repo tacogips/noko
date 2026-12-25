@@ -140,7 +140,8 @@ Routes appear once, in enum order, and only when they hold something. `user`,
 `model` lines. `previous` is the fetched default that was replaced. It changes
 only when the fetched default changes. Models keep source order without duplicates.
 
-Bounds: 1024 models per route, 128 bytes per model, 2 MiB per file, revision
+Bounds: 1024 models per route, 256 bytes per model, 4 MiB per file (raised by
+`noko-custom-models.md`), revision
 from 1 to 2^63-1. The parser accepts only the bytes that the renderer
 produces. Unknown keys, versions, order or trailing data are `corrupt`. A
 corrupt file is never repaired, replaced or treated as empty.
@@ -233,6 +234,9 @@ HTTP name one exact model. Plain Claude and Codex omit the argument.
 
 `odin/profilemodels` keeps its file and changes its content. It becomes the
 one owner of model syntax. It has no imports and no names.
+
+**Superseded.** The rules, the limit and the route table below describe the
+earlier pin. `noko-custom-models.md` sections 4 and 5 are current.
 
 ```odin
 package profilemodels

@@ -504,6 +504,25 @@ def script(path, text):
     return path
 
 
+def peer_model(route, observed):
+    """The model a protocol peer was given, "" for none, read from its observations."""
+    seen = set()
+    for row in (json.loads(line) for line in observed.read_text().splitlines()):
+        if row.get("name") == "session/set_model":
+            seen.add(row["model"])
+        if row.get("model_arg"):
+            seen.add(row["model_arg"])
+        if row.get("name") == "set_model":
+            check(row["provider"] == "openrouter", f"{route}: provider {row['provider']}")
+            seen.add(row["model"])
+        if row.get("kind") == "start" and "--model" in row["argv"]:
+            seen.add(row["argv"][row["argv"].index("--model") + 1])
+        if row.get("kind") == "opencode_config":
+            seen.add(json.loads(row["config"]).get("model", ""))
+    check(len(seen) <= 1, f"{route}: two models {seen}")
+    return seen.pop() if seen else ""
+
+
 class Route:
     """One launch of one route in a private tree, and the model it delivered."""
 
@@ -569,22 +588,7 @@ class Route:
             observed = pathlib.Path(f"{exe}.obs")
             if not observed.exists():
                 return None, done
-            rows = [json.loads(row) for row in observed.read_text().splitlines()]
-            seen = set()
-            for row in rows:
-                if row.get("name") == "session/set_model":
-                    seen.add(row["model"])
-                if row.get("model_arg"):
-                    seen.add(row["model_arg"])
-                if row.get("name") == "set_model":
-                    check(row["provider"] == "openrouter", f"{route}: provider {row['provider']}")
-                    seen.add(row["model"])
-                if row.get("kind") == "start" and "--model" in row["argv"]:
-                    seen.add(row["argv"][row["argv"].index("--model") + 1])
-                if row.get("kind") == "opencode_config":
-                    seen.add(json.loads(row["config"]).get("model", explicit))
-            check(len(seen) <= 1, f"{route}: two models {seen}")
-            return (seen.pop() if seen else ""), done
+            return peer_model(route, observed), done
         server = Server(reply(b"{}", "500 Internal Server Error"))
         try:
             url = f"http://127.0.0.1:{server.port}{HTTP_BASE[route]}"

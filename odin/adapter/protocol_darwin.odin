@@ -79,6 +79,7 @@ run_protocol_step :: proc(
 		reap_ms      = PROTOCOL_REAP_MS,
 		model_grant  = auth.protocol.model,
 		scratch_root = auth.protocol.scratch_root,
+		literal_model = true,
 	}
 	driver: agent.Driver
 	configure: proc(rawptr, u64)

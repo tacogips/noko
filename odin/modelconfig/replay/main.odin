@@ -144,14 +144,14 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 }
 
 route_of :: proc(r: i64) -> mc.Route {
-	return .Codex if r == 1 else .OpenAI
+	return .Gemini if r == 1 else .OpenAI
 }
 
 model_name :: proc(code: i64) -> string {
 	switch code {
 	case 1: return "fake-a"
 	case 2: return "fake-b"
-	case 3: return "vend/fake"
+	case 3: return ".."
 	case 4: return "fake-z"
 	}
 	return ""
@@ -202,8 +202,7 @@ apply_step :: proc(s: ^State, act: Action) -> bool {
 		for i in 0 ..< p.list.n {
 			names[i] = model_name(codes_in.v[i])
 		}
-		source := mc.Source.Codex_App_Server if act.r == 1 else mc.Source.Models_Dev
-		next, why := mc.apply_listing(&s.config, route_of(act.r), {source = source, at = 1, declared = model_name(p.dcl), models = names})
+		next, why := mc.apply_listing(&s.config, route_of(act.r), {source = .Models_Dev, at = 1, declared = model_name(p.dcl), models = names})
 		s.config = next
 		s.reason = reason_name(why)
 		s.pending[act.r] = {}
@@ -255,7 +254,7 @@ observe_entry :: proc(e: mc.Entry) -> (out: Entry) {
 compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	rev := MAXREV if s.config.revision == mc.MAX_REVISION else i64(s.config.revision)
 	ok := q.check_field(diffs, "rev", e.rev, rev)
-	ok = q.check_field(diffs, "a", e.a, observe_entry(s.config.routes[.Codex])) && ok
+	ok = q.check_field(diffs, "a", e.a, observe_entry(s.config.routes[.Gemini])) && ok
 	ok = q.check_field(diffs, "b", e.b, observe_entry(s.config.routes[.OpenAI])) && ok
 	ok = q.check_field(diffs, "reason", e.reason, s.reason) && ok
 	ok = q.check_field(diffs, "origin", e.origin, s.origin) && ok

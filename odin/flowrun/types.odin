@@ -1,5 +1,7 @@
 package flowrun
 
+import pm "../profilemodels"
+
 // Local finite workflow runner (design.md). This file holds only constants and
 // failure codes. No file, stream, environment or process effect lives in
 // types.odin, plan.odin, machine.odin, run.odin or decide.odin; the effects are
@@ -21,7 +23,7 @@ DEFAULT_DEADLINE_MS :: 300_000
 MAX_PATH_BYTES   :: 4096
 MAX_WORKDIR_BYTES :: 1023
 MAX_HOME_BYTES   :: 4096
-MAX_MODEL_BYTES  :: 128
+MAX_MODEL_BYTES  :: pm.MAX_BYTES
 POLL_MS          :: 20
 FORMAT           :: "noko-local-v1"
 

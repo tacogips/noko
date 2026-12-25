@@ -122,7 +122,7 @@ Tt :: struct {
 	// What the last settle call saw.
 	seen_prompt:                          [64]u8,
 	seen_prompt_len:                      int,
-	seen_model:                           [128]u8,
+	seen_model:                           [256]u8,
 	seen_model_len:                       int,
 	seen_endpoint_exact, seen_attempt_ok: bool,
 	seen_model_private:                   bool,
@@ -458,15 +458,22 @@ turns_slash_model_is_exact_and_gemini_refuses_it :: proc(t: ^testing.T) {
 		other := [1]Turn_Request{tt_turn("ag", vendor)}
 		other[0].request.model, other[0].authority.request.model, other[0].launcher.model = m, m, m
 		got := tt_run(&g, TT_ONE, other[:], tt_ctx(&g, 1))
-		if vendor == "gemini" {
-			testing.expectf(t, got.code == .Denied, "%s must refuse a slash model", vendor)
-			tt_expect_quiet(t, &g, vendor)
-		} else {
-			tt_expect_success(t, &got, vendor)
-			testing.expectf(t, string(g.seen_model[:g.seen_model_len]) == m, "%s model changed", vendor)
-		}
+		tt_expect_success(t, &got, vendor)
+		testing.expectf(t, string(g.seen_model[:g.seen_model_len]) == m, "%s model changed", vendor)
 		run_result_release(&got)
 	}
+
+	// A dot segment cannot be a Gemini path segment.
+	dots: Tt
+	tt_init(&dots, "gemini")
+	dots.model = ".."
+	tt_arm(&dots)
+	refused := [1]Turn_Request{tt_turn("ag", "gemini")}
+	refused[0].request.model, refused[0].authority.request.model, refused[0].launcher.model = "..", "..", ".."
+	denied := tt_run(&dots, TT_ONE, refused[:], tt_ctx(&dots, 1))
+	testing.expect(t, denied.code == .Denied, "gemini must refuse a dot segment")
+	tt_expect_quiet(t, &dots, "gemini")
+	run_result_release(&denied)
 }
 
 // ---------------------------------------------------------------------------

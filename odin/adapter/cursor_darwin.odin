@@ -51,6 +51,7 @@ run_cursor_step :: proc(
 		working_dir = auth.cursor.working_dir,
 		home        = auth.cursor.home,
 		tmp_dir     = auth.cursor.tmp_dir,
+		effort_form = .Exact,
 		timeout_ms  = CURSOR_MAX_TURN_MS, // replaced by configure_cursor_budget after admission
 	}
 	driver := cursor.driver(&opts)

@@ -142,6 +142,10 @@ research_model :: proc() -> (model: string, exit: int) {
 // The config is read only when the command leaves a model unnamed. The values
 // live as long as the process.
 model_args_apply :: proc(args: []string) -> (out: []string, exit: int) {
+	if route, bad := modelargs.refused(args); bad {
+		model_refused(route)
+		return args, 2
+	}
 	p := modelargs.plan(args)
 	if p.count == 0 {return args, 0}
 	m := new(Models_Config)
@@ -168,4 +172,11 @@ model_args_apply :: proc(args: []string) -> (out: []string, exit: int) {
 		_ = pdfcli.write_all(.Err, " (user default); repeat --model on resume\n" if r.origin == .User else " (fetched default); repeat --model on resume\n")
 	}
 	return filled, 0
+}
+
+// The route and its rule. The refused value is never repeated.
+model_refused :: proc(route: mc.Route) {
+	for part in ([]string{"noko: error: model: ", mc.route_name(route), ": the model must be ", mc.model_rule_text(route), "\n"}) {
+		_ = pdfcli.write_all(.Err, part)
+	}
 }

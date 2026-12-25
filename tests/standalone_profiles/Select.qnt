@@ -45,13 +45,13 @@ module Select {
 
   // The finite model domain. Codex and Antigravity take any model their driver
   // syntax allows, so no list exists. A protocol model follows the same kind of
-  // rule: Pi needs provider/model, an ACP route takes visible text, and a route's
-  // own default sentinel never qualifies.
+  // rule: Pi needs provider/model and an ACP route takes visible text, its own
+  // word included.
   pure def model_ok(r: str, m: str): bool =
-    if (r == "codex") Set("fake-codex-1", "fake-codex-2", "openai/gpt-4o").contains(m) and m != "openai/gpt-4o"
+    if (r == "codex") Set("fake-codex-1", "fake-codex-2", "fake/codex", "openai/gpt-4o").contains(m)
     else if (r == "agy") Set("vend/fake@1:free[x]", "openai/gpt-4o").contains(m)
     else if (r == "pi-rpc") Set("openai/gpt-4o", "anthropic/claude-x").contains(m)
-    else Set("openai/gpt-4o", "anthropic/claude-x", "gpt-4o", "a/b/c").contains(m)
+    else Set("openai/gpt-4o", "anthropic/claude-x", "gpt-4o", "a/b/c", "muse", "opencode").contains(m)
 
   pure def good_model(r: str): str =
     if (r == "codex") "fake-codex-1"
@@ -61,15 +61,13 @@ module Select {
 
   // A model the route's own syntax refuses.
   pure def other_model(r: str): str =
-    if (r == "codex") "fake/codex"
+    if (r == "codex") "fake codex"
     else if (r == "agy") "fake agy"
     else if (r == "pi-rpc") "gpt-4o"
     else "a b"
 
   pure def default_sentinel(r: str): str =
     if (r == "pi-rpc") "pi"
-    else if (r == "muse-acp") "muse"
-    else if (r == "opencode-acp") "opencode"
     else "bad model"
 
   pure def other_valid_model(r: str): str = if (r == "pi-rpc") "anthropic/claude-x" else "openai/gpt-4o"

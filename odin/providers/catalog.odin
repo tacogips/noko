@@ -99,12 +99,17 @@ valid_id :: proc "contextless" (s: string) -> bool {
 }
 
 valid_model :: proc(s: string) -> bool {
-	return s != "default" && valid_label(s)
+	return s != "default" && text_ok(s, MAX_MODEL)
 }
 
 // Nonblank bounded UTF-8 without controls.
 valid_label :: proc(s: string) -> bool {
-	if len(s) == 0 || len(s) > MAX_MODEL || !utf8.valid_string(s) {return false}
+	return text_ok(s, MAX_LABEL)
+}
+
+@(private)
+text_ok :: proc(s: string, limit: int) -> bool {
+	if len(s) == 0 || len(s) > limit || !utf8.valid_string(s) {return false}
 	blank := true
 	for r in s {
 		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {return false}

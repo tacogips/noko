@@ -414,7 +414,7 @@ acp_mutate :: proc(i: int, step: ^Step, auth: ^Authorization, launch: ^Launch, l
 	case 15: auth.model_grant = "other-model"; return .Authorization_Mismatch, true
 	case 16: step.model = "bad model"; auth.model_grant = "bad model"; return .Invalid_Model, true
 	case 17:
-		long := strings.repeat("a", 129, context.temp_allocator)
+		long := strings.repeat("a", 257, context.temp_allocator)
 		step.model = long
 		auth.model_grant = long
 		return .Invalid_Model, true

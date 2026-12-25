@@ -281,7 +281,7 @@ prompt_turns_paths_and_model_are_bounded :: proc(t: ^testing.T) {
 		g.home = home
 		testing.expect(t, !prompt_grant_ok(g), home)
 	}
-	for model in ([3]string{"-m", "a b", "a/b"}) {
+	for model in ([3]string{"-m", "a b", "a\x7fb"}) {
 		g = base
 		g.model = model
 		testing.expect(t, !prompt_grant_ok(g), model)

@@ -72,7 +72,7 @@ within :: proc(x, ceiling: Limits) -> bool {
 }
 @(private)
 valid_model :: proc(s: string) -> bool {
- return pm.valid(s, .Restricted)
+ return pm.valid(s, .Open)
 }
 @(private)
 valid_path :: proc(s: string) -> bool {
@@ -124,7 +124,7 @@ resolve :: proc(r: Request, p: Policy, l: Launcher, w: Workspace, limits: Limits
  // supplied independently, so a hostile equal-length value must not force an
  // unbounded comparison even when it will eventually be rejected.
  if len(p.request.vendor) != len(r.vendor) || len(p.request.model) != len(r.model) || len(p.request.prompt) != len(r.prompt) || len(l.vendor) != len(r.vendor) || len(l.model) != len(r.model) || len(p.executable) != len(l.executable) || len(p.cwd) != len(w.cwd) || len(p.home) != len(w.home) || len(p.codex_home) != len(w.codex_home) { return {}, .Denied }
- if len(r.model) > 128 || len(r.prompt) > 65536 || len(l.executable) > 1023 || len(w.cwd) > 1023 || len(w.home) > 1023 || len(w.codex_home) > 1023 { return {}, .Invalid_Input }
+ if len(r.model) > pm.MAX_BYTES || len(r.prompt) > 65536 || len(l.executable) > 1023 || len(w.cwd) > 1023 || len(w.home) > 1023 || len(w.codex_home) > 1023 { return {}, .Invalid_Input }
  // Authority masks are closed sets, including when the requested bit is set.
  valid_ops := Operations{.Turn, .Subscription_Fetch, .Decision}
  valid_outputs := Outputs{.Text, .Approved}

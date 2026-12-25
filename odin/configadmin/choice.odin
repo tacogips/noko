@@ -12,7 +12,7 @@ VENDOR_GOOGLE :: "google"
 CUSTOM_VENDOR_PREFIX :: "instance/"
 // The registration ID and model bounds of the provider metadata grammar.
 MAX_INSTANCE_ID :: 64
-MAX_CHOICE_MODEL :: 128
+MAX_CHOICE_MODEL :: 256
 RESERVED_MODEL :: "default"
 
 // One selectable pair. Strings borrow the snapshot that produced it.

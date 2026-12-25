@@ -178,7 +178,7 @@ test_admission_model :: proc(t: ^testing.T) {
 	expect_reason(t, &r, .None, "plain model")
 	r.step.model = "opus:4.5_x-1"
 	expect_reason(t, &r, .None, "model with allowed punctuation")
-	bad := [?]string{"-x", ".x", "a b", "a/b", "a\x00", "é", "a;b"}
+	bad := [?]string{"-x", "a b", "a\tb", "a\x7f", "a\x00", "é"}
 	for m in bad {
 		r.step.model = m
 		expect_reason(t, &r, .Invalid_Model, "bad model")
@@ -198,7 +198,7 @@ test_codex_model_required :: proc(t: ^testing.T) {
 	testing.expect(t, model_valid(""))
 	testing.expect(t, !codex_model_valid(""))
 	testing.expect(t, codex_model_valid("gpt-test-1"))
-	testing.expect(t, !codex_model_valid("bad/model"))
+	testing.expect(t, !codex_model_valid("bad model"))
 	name := filled(MAX_MODEL_BYTES + 1, 'm')
 	defer delete(name)
 	testing.expect(t, codex_model_valid(string(name[:MAX_MODEL_BYTES])))

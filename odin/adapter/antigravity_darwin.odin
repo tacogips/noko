@@ -45,6 +45,7 @@ run_antigravity_step :: proc(
 		reap_ms      = ACP_REAP_MS,
 		model_grant  = auth.model_grant,
 		scratch_root = launch.scratch_root,
+		literal_model = true,
 	}
 	// Every Miko allocation, including its output table, comes from `a` and is
 	// released by Miko or by free_step_outcome. The context is left untouched.

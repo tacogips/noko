@@ -502,6 +502,13 @@ for name, args in (
     ("claude relative", ["--authorize-launch", "--claude", "./claude", "--workdir", str(case.wd), "--home", str(case.home)]),
 ):
     proc = run(["workflow", "run", *args, str(case.file)])
+    if name == "bad model":
+        # A name no transport carries is refused first, naming route and rule.
+        line = (b"noko: error: model: claude-code: the model must be 1 to 256 visible ASCII bytes "
+                b"without spaces, not starting with '-'\n")
+        check(proc.returncode == 2 and proc.stdout == b"" and proc.stderr == line,
+              f"usage: {name}: {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
+        continue
     expect_run(proc, case, "usage", b"", f"usage: {name}")
 proc = run(["workflow", "run", str(case.file), str(case.file)])
 expect_run(proc, case, "usage", b"", "usage: extra operand")

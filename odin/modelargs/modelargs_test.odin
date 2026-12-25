@@ -142,3 +142,56 @@ three_profiles_with_mixed_presence :: proc(t: ^testing.T) {
 	_, missing, ok := fill(args, &p, &c, context.temp_allocator)
 	testing.expect(t, !ok && missing == .Pi_Rpc)
 }
+
+@(test)
+refused_names_the_route_or_stays_silent :: proc(t: ^testing.T) {
+	Case :: struct {
+		line:  string,
+		bad:   bool,
+		route: mc.Route,
+	}
+	// "~" stands for a byte no transport carries.
+	for c in ([]Case{
+		{"ai run --claude /c --model a~b", true, .Claude_Code},
+		{"ai run --codex /c --model=a~b", true, .Codex},
+		{"ai run --cursor /c --model a --grant-model a~b", true, .Cursor},
+		{"ai run --protocol pi-rpc --model noslash", true, .Pi_Rpc},
+		{"ai run --http gemini --model ..", true, .Gemini},
+		{"ai run --http openai --model=-x", true, .OpenAI},
+		{"ai run --claude /c --allow-model a~b", true, .Claude_Code},
+		{"workflow run --antigravity /a --grant-model a~b f", true, .Antigravity},
+		{"run f --codex /c --model a~b", true, .Codex},
+		{"package run --claude /c --model a~b f", true, .Claude_Code},
+		{"package temp-run --claude /c --model a~b f", true, .Claude_Code},
+		{"workflow package run --claude /c --model a~b f", true, .Claude_Code},
+		{"workflow resume --claude /c --model a~b", true, .Claude_Code},
+		{"workflow continue --protocol muse-acp --grant-model a~b", true, .Muse_Acp},
+		{"workflow run --profile claude /c /r --grant-model ok --profile codex /d /s --grant-model a~b f", true, .Codex},
+		{"workflow resume --profile agy /c /r --grant-model a~b", true, .Antigravity},
+		// Silent: the parser owns the report.
+		{"ai run --claude /c --model a/b@1[1m]", false, .Claude_Code},
+		{"ai run --claude /c --model -x", false, .Claude_Code},
+		{"ai run --claude /c --model", false, .Claude_Code},
+		{"ai run --claude /c --model= a~b", false, .Claude_Code},
+		{"ai run --model a~b", false, .Claude_Code},
+		{"ai run --claude /c --codex /d --model a~b", false, .Claude_Code},
+		{"ai run --protocol nope --model a~b", false, .Claude_Code},
+		{"ai run --claude /c -- --model a~b", false, .Claude_Code},
+		{"workflow run --claude /c --model --x f", false, .Claude_Code},
+		{"workflow run --claude /c --profile codex /d /r --grant-model a~b f", false, .Claude_Code},
+		{"workflow run --profile nope /c /r --grant-model a~b f", false, .Claude_Code},
+		{"package install --claude /c --model a~b", false, .Claude_Code},
+		{"doctor --model a~b", false, .Claude_Code},
+	}) {
+		args := strings.fields(strings.concatenate({"noko ", c.line}, context.temp_allocator), context.temp_allocator)
+		for &a in args {
+			a, _ = strings.replace_all(a, "~", " ", context.temp_allocator)
+		}
+		route, bad := refused(args)
+		testing.expectf(t, bad == c.bad && (!bad || route == c.route), "%q: %v %v", c.line, route, bad)
+	}
+	over := strings.concatenate({"v/", strings.repeat("m", 255, context.temp_allocator)}, context.temp_allocator)
+	_, ok_bad := refused({"noko", "ai", "run", "--claude", "/c", "--model", over[:256]})
+	_, over_bad := refused({"noko", "ai", "run", "--claude", "/c", "--model", over})
+	testing.expect(t, !ok_bad && over_bad)
+}

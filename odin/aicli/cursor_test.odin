@@ -70,7 +70,7 @@ cursor_refusal_rows :: proc(t: ^testing.T) {
 		a := [?]string{"ai", "run", "--authorize-launch", "--cursor", "/x/launcher", "--trusted-profile", "--workdir", "/x/work", "--home", "/x/home", "--tmp-dir", "/x/tmp", "--model", "m", "--grant-model", "n", "--", "p"}
 		refuse_with(t, a[:], .Cursor_Model_Invalid)
 	}
-	for bad in ([?]string{"a:b", "a/b", "a b", "é", ""}) {
+	for bad in ([?]string{"a b", "a\tb", "a\x7f", "é", ""}) {
 		a := [?]string{"ai", "run", "--authorize-launch", "--cursor", "/x/launcher", "--trusted-profile", "--workdir", "/x/work", "--home", "/x/home", "--tmp-dir", "/x/tmp", "--model", bad, "--grant-model", bad, "--", "p"}
 		refuse_with(t, a[:], .Cursor_Model_Invalid)
 	}

@@ -27,7 +27,7 @@ Profile_Manifest :: struct {
 	catalog:    ms.Catalog,
 	fps:        [ms.MAX_PROFILES][32]u8, // aligned with catalog.ids
 	// The sealed model of every slot, owned bytes with lengths.
-	model_lens: [ms.MAX_PROFILES]u8,
+	model_lens: [ms.MAX_PROFILES]u16,
 	models:     [ms.MAX_PROFILES][fr.MAX_MODEL_BYTES]u8,
 }
 
@@ -103,7 +103,7 @@ profile_manifest_make_models :: proc(
 		if !mok {
 			return {}, false
 		}
-		m.model_lens[i] = u8(len(model))
+		m.model_lens[i] = u16(len(model))
 		copy(m.models[i][:], model)
 	}
 	return m, true
@@ -231,7 +231,7 @@ profile_manifest_parse :: proc(data: []u8, allow_historical: bool) -> (out: Prof
 		if _, mok := profile_model_resolve(id, string(data[n:n + ml])); !mok {
 			return {}, false
 		}
-		m.model_lens[i] = u8(ml)
+		m.model_lens[i] = u16(ml)
 		copy(m.models[i][:], data[n:n + ml])
 		if m.version == 1 && id == .Claude && historical_claude_model(data[n:n + ml]) {
 			if !allow_historical {

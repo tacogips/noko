@@ -618,7 +618,7 @@ def case_hostile_model_tokens():
               f"set refuses hostile token {tok!r}: {r.returncode} {r.stderr!r}")
     check(c.hist_bytes(41) == before, "hostile tokens leave the history untouched")
     # A hostile alternate at run time creates no run and starts no child.
-    for tok in ("a b", "a;b", "$(id)", "x/y", "m" * 129):
+    for tok in ("a b", "a\tb", "a\x7fb", "é", "m" * 257):
         d = Case()
         d.script(REPLIES)
         g = d.write_wf(TWO)

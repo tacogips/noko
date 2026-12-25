@@ -157,11 +157,11 @@ test_http_decisions_refuse_before_any_effect :: proc(t: ^testing.T) {
 		d := decide_http_args(row.args)
 		testing.expectf(t, d.kind == .Usage && d.stop == row.want, "row %d: %v %v want %v", i, d.kind, d.stop, row.want)
 	}
-	// Gemini puts the model in the request path, so only it refuses a slash.
+	// Gemini puts the model in the request path, so only it refuses a dot segment.
 	for provider in PROVIDERS {
 		args := []string{
 			"ai", "run", "--authorize-launch", "--http", provider, "--grant-provider", provider,
-			"--model", "a/b", "--grant-model", "a/b", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p",
+			"--model", "..", "--grant-model", "..", "--endpoint", "e", "--grant-endpoint", "e", "--test-loopback", "--", "p",
 		}
 		d := decide_http_args(args)
 		testing.expectf(t, (d.kind == .Run) == (provider != "gemini"), "%s: %v %v", provider, d.kind, d.stop)

@@ -1,23 +1,21 @@
 package profilemodels
 
-// The one owner of model syntax. This leaf has no imports and no model names:
-// it says which bytes may reach an argument vector or a wire, never which
-// models exist. See docs/migration/noko-model-discovery.md section 7.
+// The one owner of the model rule. This leaf has no imports and no model names.
+// It says which bytes a transport can carry unchanged, never which models
+// exist. See docs/migration/noko-custom-models.md.
 
-MAX_BYTES :: 128
+// Equals vendor/miko/agent MODEL_LIMIT. adapter asserts it at compile time.
+MAX_BYTES :: 256
 
 Rule :: enum u8 {
-	Open,       // visible ASCII, no leading '-'
-	Restricted, // pinned Claude and Codex drivers: [A-Za-z0-9][A-Za-z0-9._:-]*
-	Cursor,     // pinned Cursor driver: [A-Za-z0-9][A-Za-z0-9._-]*
-	Pi,         // pinned Pi driver: provider/model, one slash, [A-Za-z0-9._:-], no leading '-'
-	Segment,    // Gemini request path: [A-Za-z0-9._-]+, not "." or ".."
+	Open,    // 1 to MAX_BYTES bytes of visible ASCII, no leading '-'
+	Pi,      // Open, and text on both sides of the first '/'
+	Segment, // Open, and not "." or "..": the request path is percent-encoded
 }
 
-// Every rule needs 1 to MAX_BYTES bytes in 0x21 to 0x7e, which keeps NUL,
-// controls and spaces out. Nothing is trimmed or normalized.
+// Nothing is trimmed, normalized or shortened.
 valid :: proc "contextless" (s: string, rule: Rule) -> bool {
-	if len(s) < 1 || len(s) > MAX_BYTES {
+	if len(s) < 1 || len(s) > MAX_BYTES || s[0] == '-' {
 		return false
 	}
 	for i in 0 ..< len(s) {
@@ -27,47 +25,26 @@ valid :: proc "contextless" (s: string, rule: Rule) -> bool {
 	}
 	switch rule {
 	case .Open:
-		return s[0] != '-'
-	case .Restricted:
-		return alnum(s[0]) && all_of(s[1:], "._:-")
-	case .Cursor:
-		return alnum(s[0]) && all_of(s[1:], "._-")
+		return true
 	case .Pi:
-		slash := -1
 		for i in 0 ..< len(s) {
 			if s[i] == '/' {
-				slash = i
-				break
+				return i > 0 && i < len(s) - 1
 			}
 		}
-		if s[0] == '-' || slash <= 0 || slash == len(s) - 1 {
-			return false
-		}
-		return all_of(s[:slash], "._:-") && all_of(s[slash + 1:], "._:-")
+		return false
 	case .Segment:
-		return s != "." && s != ".." && all_of(s, "._-")
+		return s != "." && s != ".."
 	}
 	return false
 }
 
-@(private)
-alnum :: proc "contextless" (c: u8) -> bool {
-	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-}
-
-@(private)
-all_of :: proc "contextless" (s: string, punct: string) -> bool {
-	for i in 0 ..< len(s) {
-		if alnum(s[i]) {
-			continue
-		}
-		found := false
-		for j in 0 ..< len(punct) {
-			found = found || s[i] == punct[j]
-		}
-		if !found {
-			return false
-		}
+// The rule in words, for a refusal. Never contains the refused value.
+rule_text :: proc "contextless" (rule: Rule) -> string {
+	switch rule {
+	case .Open:    return "1 to 256 visible ASCII bytes without spaces, not starting with '-'"
+	case .Pi:      return "1 to 256 visible ASCII bytes without spaces, not starting with '-', as PROVIDER/MODEL"
+	case .Segment: return "1 to 256 visible ASCII bytes without spaces, not starting with '-', and not . or .."
 	}
-	return true
+	return ""
 }

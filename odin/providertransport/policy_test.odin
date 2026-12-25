@@ -84,11 +84,15 @@ hostile_targets_rejected :: proc(t: ^testing.T) {
 @(test)
 gemini_model_rules :: proc(t: ^testing.T) {
 	x := tgt(host_of(.Gemini), "/v1beta/models/a/b:streamGenerateContent?alt=sse")
-	testing.expect_value(t, target_check(.Gemini, &x, "a/b"), Denial.Model)
+	testing.expect_value(t, target_check(.Gemini, &x, "a/b"), Denial.Origin) // raw, not encoded
+	testing.expect_value(t, target_check(.Gemini, &x, ".."), Denial.Model)
+	x = tgt(host_of(.Gemini), "/v1beta/models/a%2Fb:streamGenerateContent?alt=sse")
+	testing.expect_value(t, target_check(.Gemini, &x, "a/b"), Denial.None)
 	x = tgt(host_of(.Gemini), "/v1beta/models/a:streamGenerateContent?alt=sse")
 	testing.expect_value(t, target_check(.Gemini, &x, "b"), Denial.Origin)
 	testing.expect(t, !model_valid(""))
-	testing.expect(t, !model_valid("a?b"))
+	testing.expect(t, !model_valid("a b"))
+	testing.expect(t, model_valid("a?b"))
 }
 
 @(test)

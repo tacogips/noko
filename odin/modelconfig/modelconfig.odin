@@ -13,7 +13,7 @@ import pm "../profilemodels"
 
 FORMAT :: "noko-models-1"
 MAX_MODELS :: 1024
-MAX_FILE_BYTES :: 2 * 1024 * 1024
+MAX_FILE_BYTES :: 4 * 1024 * 1024
 MAX_REVISION :: u64(max(i64))
 
 Route :: enum u8 {
@@ -182,23 +182,24 @@ source_allowed :: proc "contextless" (r: Route, s: Source) -> bool {
 	return false
 }
 
-// The syntax the route's driver takes. Nothing here checks that a model exists.
-model_ok :: proc "contextless" (r: Route, s: string) -> bool {
+// The rule of the route's transport. Nothing here checks that a model exists.
+model_rule :: proc "contextless" (r: Route) -> pm.Rule {
 	#partial switch r {
-	case .Claude_Code, .Codex:
-		return pm.valid(s, .Restricted)
-	case .Cursor:
-		return pm.valid(s, .Cursor)
 	case .Pi_Rpc:
-		return pm.valid(s, .Pi)
+		return .Pi
 	case .Gemini:
-		return pm.valid(s, .Segment)
-	case .OpenCode_Acp:
-		return s != "opencode" && pm.valid(s, .Open)
-	case .Muse_Acp:
-		return s != "muse" && pm.valid(s, .Open)
+		return .Segment
 	}
-	return pm.valid(s, .Open)
+	return .Open
+}
+
+model_ok :: proc "contextless" (r: Route, s: string) -> bool {
+	return pm.valid(s, model_rule(r))
+}
+
+// The rule in words, for a refusal that names the route.
+model_rule_text :: proc "contextless" (r: Route) -> string {
+	return pm.rule_text(model_rule(r))
 }
 
 @(private)

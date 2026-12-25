@@ -1,11 +1,11 @@
 module modelconfig {
-  // Two routes of odin/modelconfig: codex (route 1, Restricted syntax) and
-  // openai (route 2, Open syntax). A refresh is split into the fetch, which
+  // Two routes of odin/modelconfig: gemini (route 1, Segment rule) and
+  // openai (route 2, Open rule). A refresh is split into the fetch, which
   // holds a listing, and the commit, which reads the config again, so a user set
   // or clear can happen between them. A failed fetch never commits. Restart
   // renders the config and parses it back.
   //
-  // Model codes: 0 absent, 1 "fake-a", 2 "fake-b", 3 "vend/fake" (codex syntax
+  // Model codes: 0 absent, 1 "fake-a", 2 "fake-b", 3 ".." (the gemini rule
   // refuses it), 4 "fake-z" (in no list). Revision MAXREV stands for the largest
   // production revision.
   type Entry = { user: int, fetched: int, previous: int, src: bool, list: List[int] }

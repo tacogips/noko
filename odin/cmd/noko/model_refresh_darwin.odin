@@ -442,6 +442,7 @@ model_default_main :: proc(args: []string) -> int {
 	name := mc.route_name(route)
 	if written != .Ready {
 		complain("default ", verb, " ", name, ": ", update_reason(written, refused))
+		if refused == .Bad_Model {model_refused(route)}
 		return 1
 	}
 	revision: [24]u8

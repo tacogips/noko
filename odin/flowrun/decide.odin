@@ -74,7 +74,7 @@ grant_model_ok :: proc(g: ^Grant) -> bool {
 
 @(private)
 model_ok :: proc(s: string) -> bool {
-	return pm.valid(s, .Restricted)
+	return pm.valid(s, .Open)
 }
 
 // `args` is argv after `workflow run`. Strict entry: Claude grant only.

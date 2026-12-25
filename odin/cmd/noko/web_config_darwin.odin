@@ -21,6 +21,8 @@ import "../../webdispatch"
 import "../../webhost"
 import gql "../../../vendor/odin-graphql/graphql"
 
+#assert(ca.MAX_CHOICE_MODEL == pv.MAX_MODEL)
+
 // Filesystem identity of one directory.
 Web_Identity :: struct {
 	device, inode: u64,
