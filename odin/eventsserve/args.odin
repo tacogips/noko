@@ -26,6 +26,15 @@ Scope :: enum u8 {
 	User,
 }
 
+// The launch grant of agent runs. Strings are borrowed from argv.
+Grant_Options :: struct {
+	authorized:                   bool,
+	claude, workdir, home, model: string,
+	limit:                        Agent_Access, // Danger_Full_Access when absent
+	max_steps:                    u32, // 256 when absent
+	deadline_ms:                  u64, // 300000 when absent
+}
+
 Options :: struct {
 	verb:          Verb,
 	help:          bool,
@@ -39,6 +48,7 @@ Options :: struct {
 	has_channel:   bool,
 	limit:         int, // zero when absent
 	source:        string, // emit operand
+	grant:         Grant_Options,
 }
 
 // reason is static. name is the offending option without its dashes.
@@ -57,7 +67,17 @@ Value_Option :: enum u8 {
 	Status,
 	Limit,
 	Channel,
+	Claude,
+	Workdir,
+	Home,
+	Model,
+	Max_Agent_Sandbox,
+	Max_Steps,
+	Deadline_Ms,
 }
+
+@(private)
+GRANT_VALUES :: bit_set[Value_Option]{.Claude, .Workdir, .Home, .Model, .Max_Agent_Sandbox, .Max_Steps, .Deadline_Ms}
 
 @(private)
 VALUE_NAMES := [Value_Option]string {
@@ -69,17 +89,27 @@ VALUE_NAMES := [Value_Option]string {
 	.Status        = "status",
 	.Limit         = "limit",
 	.Channel       = "runtime-environment-channel",
+	.Claude            = "claude",
+	.Workdir           = "workdir",
+	.Home              = "home",
+	.Model             = "model",
+	.Max_Agent_Sandbox = "max-agent-sandbox",
+	.Max_Steps         = "max-steps",
+	.Deadline_Ms       = "deadline-ms",
 }
 
 @(private)
 is_flag :: proc(arg: string) -> bool {
-	return arg == "--help" || arg == "--read-only" || arg == "--dry-run"
+	return arg == "--help" || arg == "--read-only" || arg == "--dry-run" || arg == "--authorize-launch"
 }
 
 // True when the first operand of an events tail is emit or serve. Option
 // values are consumed first, so another verb whose argument says emit is not
 // claimed.
 claims :: proc(args: []string) -> bool {
+	if len(args) == 1 && args[0] == CHILD_VERB {
+		return true
+	}
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		if strings.has_prefix(arg, "--") {
@@ -112,6 +142,27 @@ parse_limit :: proc(text: string) -> (int, bool) {
 		}
 	}
 	return n, n >= MIN_LIMIT
+}
+
+// Unsigned decimal from 1 to high. The check precedes the multiply.
+@(private)
+parse_bounded :: proc "contextless" (text: string, high: u64) -> (u64, bool) {
+	if len(text) == 0 {
+		return 0, false
+	}
+	n: u64
+	for i in 0 ..< len(text) {
+		c := text[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		digit := u64(c - '0')
+		if n > (high - digit) / 10 {
+			return 0, false
+		}
+		n = n * 10 + digit
+	}
+	return n, n >= 1
 }
 
 @(private)
@@ -152,6 +203,32 @@ apply_value :: proc(out: ^Options, option: Value_Option, value: string) -> strin
 	case .Channel:
 		// The serve host validates the channel before it binds.
 		out.channel, out.has_channel = value, true
+	case .Claude:
+		out.grant.claude = value
+	case .Workdir:
+		out.grant.workdir = value
+	case .Home:
+		out.grant.home = value
+	case .Model:
+		out.grant.model = value
+	case .Max_Agent_Sandbox:
+		level, ok := agent_level_parse(value)
+		if !ok {
+			return "invalid agent sandbox level"
+		}
+		out.grant.limit = level
+	case .Max_Steps:
+		n, ok := parse_bounded(value, MAX_AGENT_STEPS)
+		if !ok {
+			return "--max-steps must be between 1 and 256"
+		}
+		out.grant.max_steps = u32(n)
+	case .Deadline_Ms:
+		n, ok := parse_bounded(value, MAX_AGENT_DEADLINE_MS)
+		if !ok {
+			return "--deadline-ms must be between 1 and 86399000"
+		}
+		out.grant.deadline_ms = n
 	}
 	return ""
 }
@@ -161,6 +238,7 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 	seen: bit_set[Value_Option]
 	operands: [2]string
 	count := 0
+	out.grant = {limit = .Danger_Full_Access, max_steps = MAX_AGENT_STEPS, deadline_ms = DEFAULT_AGENT_DEADLINE_MS}
 	for i := 0; i < len(args); i += 1 {
 		arg := args[i]
 		switch arg {
@@ -169,6 +247,12 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 			continue
 		case "--read-only", "--dry-run":
 			out.read_only = true
+			continue
+		case "--authorize-launch":
+			if out.grant.authorized {
+				return out, {reason = "duplicate option", name = "authorize-launch"}
+			}
+			out.grant.authorized = true
 			continue
 		}
 		if len(arg) < 2 || arg[0] != '-' {
@@ -228,6 +312,15 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 	}
 	if out.verb == .Emit {
 		out.source = operands[1]
+	}
+	// A grant is whole or absent. Part of one never runs anything.
+	needed := bit_set[Value_Option]{.Claude, .Workdir, .Home}
+	if out.grant.authorized {
+		if seen & needed != needed {
+			return out, {reason = "incomplete launch grant"}
+		}
+	} else if seen & GRANT_VALUES != {} {
+		return out, {reason = "incomplete launch grant"}
 	}
 	return out, {}
 }

@@ -1,5 +1,7 @@
 # Event source manual emit and bounded local event listener serve
 
+Agent workflows: dispatch, the launch grant and the receipt field are specified in [noko-events-agents.md](noko-events-agents.md), which replaces what this document says about agent steps.
+
 Design revision. Both operations remain open. Require explicit approval from an independent Neon design reviewer before implementation. Reviewers record findings and verdict only.
 
 ## Scope and historical anchors

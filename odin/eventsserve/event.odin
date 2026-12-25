@@ -197,11 +197,19 @@ Plan :: struct {
 
 // The one decision for a rule and an event. A serve listener in read only mode
 // writes no receipt. A manual emit keeps the historical skipped receipt.
+// The state of a key is its last receipt, so a correction replaces the first.
 match_and_deduplicate :: proc(prior: []Key, key: Key, mode: Mode, read_only: bool) -> Plan {
+	found := -1
 	for each, i in prior {
 		if each == key {
-			return {step = .Duplicate, existing = i}
+			found = i
+			when MUTANT == "first_receipt" {
+				break
+			}
 		}
+	}
+	if found >= 0 {
+		return {step = .Duplicate, existing = found}
 	}
 	step := Step.Suppressed if read_only else Step.Dispatch
 	return {step = step, existing = -1, append = mode == .Emit || !read_only}
@@ -225,6 +233,7 @@ Receipt :: struct {
 	envelope:                                 string,
 	outcome:                                  Outcome,
 	detail:                                   string,
+	agent_access:                             Agent_Access,
 }
 
 receipt_destroy :: proc(r: ^Receipt, allocator: runtime.Allocator) {
@@ -244,6 +253,12 @@ receipt_key :: proc(r: Receipt) -> Key {
 // duplicate is written only for command output, never for the log.
 render_receipt :: proc(out: ^[dynamic]u8, r: Receipt, duplicate: Maybe(bool) = nil) {
 	put(out, "{")
+	// Keys stay sorted. A receipt from before this member renders unchanged.
+	if r.agent_access != .Unstated {
+		put(out, `"agent_access":`)
+		put_quoted(out, agent_access_name(r.agent_access))
+		put(out, ",")
+	}
 	if flag, shown := duplicate.?; shown {
 		put(out, `"duplicate":`)
 		put(out, "true," if flag else "false,")
@@ -289,6 +304,12 @@ parse_receipt :: proc(line: []u8, allocator: runtime.Allocator) -> (r: Receipt, 
 		return {}, false
 	}
 	detail := member_of_kind(&d, outcome, "session_id" if r.outcome == .Dispatched else "reason", .String) or_return
+	if level, present := member(&d, 0, "agent_access"); present {
+		if d.nodes[level].kind != .String {
+			return {}, false
+		}
+		r.agent_access = agent_access_parse(d.nodes[level].text) or_return
+	}
 	rendered := make([dynamic]u8, allocator)
 	render(&d, envelope, &rendered)
 	r.envelope = string(rendered[:])

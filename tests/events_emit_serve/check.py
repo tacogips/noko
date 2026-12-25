@@ -492,7 +492,7 @@ def declared(path):
     return TESTS.findall(path.read_text())
 
 
-pure_names = declared(PKG / "eventsserve_test.odin")
+pure_names = [name for path in sorted(PKG.glob("*_test.odin")) for name in declared(path)]
 host_names = (declared(ROOT / "odin/cmd/noko/events_darwin_test.odin")
               + declared(ROOT / "odin/cmd/noko/events_emit_serve_darwin_test.odin"))
 for mode in check_modes.select(("none", "speed")):

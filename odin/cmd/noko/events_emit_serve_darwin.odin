@@ -3,12 +3,14 @@ package main
 
 // Host of `noko events emit` and `noko events serve`. Decisions live in
 // odin/eventsserve. This file owns private file access, the receipt log lock,
-// the loopback listener and the local workflow dispatch through the existing
-// catalog and flowplan interfaces. Agent steps are never admitted here, so no
-// provider is started and Miko is not bypassed.
+// and the loopback listener. Dispatch is in events_dispatch_darwin.odin. Agent
+// steps run only under a launch grant given in argv, each workflow in its own
+// child process (events_agents_darwin.odin).
 //
 // Exit 0 for success and clean stop, 2 for usage before any storage or socket
-// access and 1 for refusal or failure. Failures leave stdout empty.
+// access, 1 for refusal or failure and 130 for an emit that was stopped.
+// Failures leave stdout empty, except that an emit stopped by busy agent slots
+// or by a stop request prints the receipts it settled.
 
 import "core:c"
 import "core:crypto"
@@ -19,36 +21,27 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
-import catalog "../../catalog"
-import ev "../../eventvalidation"
 import eventvalidationcli "../../eventvalidationcli"
 import sch "../../eventschedules"
 import esf "../../eventschedulefile"
 import evs "../../eventsserve"
-import local "../../flowplan/local"
-import fr "../../flowrun"
 import hookintake "../../hookintake"
 import pdfcli "../../pdfcli"
-import ph "../../planhost"
 import gql "../../../vendor/odin-graphql/graphql"
 
-foreign import ees_system "system:System"
-foreign ees_system {
-	@(private = "file", link_name = "flock")
-	ees_flock :: proc(fd: i32, operation: i32) -> i32 ---
-}
-
+@(private = "file")
+EES_USAGE_GRANT :: "  [--authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]\n" +
+	"    [--max-agent-sandbox read-only|workspace-write|danger-full-access]\n" +
+	"    [--max-steps N] [--deadline-ms N]]\n" +
+	"Event text reaches the agent. With danger-full-access, anyone who can post an event can direct\n" +
+	"an agent that runs commands as you.\n"
 @(private = "file")
 EES_USAGE_EMIT :: "Usage: noko events emit <source_id> --event-file PATH [--file PATH] [--mock-scenario PATH]\n" +
-	"  [--scope project|user|all|auto] [--output json|jsonl|text|table] [--dry-run|--read-only]\n"
+	"  [--scope project|user|all|auto] [--output json|jsonl|text|table] [--dry-run|--read-only]\n" + EES_USAGE_GRANT
 @(private = "file")
 EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only] [--mock-scenario PATH]\n" +
-	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n"
+	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" + EES_USAGE_GRANT
 
-@(private = "file")
-EES_LOG_NAME :: "receipts.jsonl"
-@(private = "file")
-EES_MAX_LOG :: 64 * 1024 * 1024
 @(private = "file")
 EES_MAX_CONFIG :: 1 << 20
 @(private = "file")
@@ -57,10 +50,6 @@ EES_EXCHANGE_MS :: 5000
 EES_DRAIN_BYTES :: 2 * 1024 * 1024
 @(private = "file")
 EES_POLL_MS :: 50
-// About six minutes, past the longest local run that may hold the lock.
-@(private = "file")
-EES_LOCK_TRIES :: 72000
-
 @(private = "file")
 EES_KIND_NAMES := [sch.Kind]string {
 	.Cron            = "cron",
@@ -77,19 +66,16 @@ EES_KIND_NAMES := [sch.Kind]string {
 	.Custom          = "custom",
 }
 
-@(private = "file")
 Ees_Source :: struct {
 	id, kind: string,
 }
 
-@(private = "file")
 Ees_Rule :: struct {
 	id, source, workflow: string,
 	template:             int, // node of the rule input_template
 }
 
 // Everything is allocated from one arena that outlives the command.
-@(private = "file")
 Ees_Config :: struct {
 	root:      string,
 	directory: string, // the personal configuration directory
@@ -99,15 +85,14 @@ Ees_Config :: struct {
 	rules:     [dynamic]Ees_Rule,
 }
 
-@(private = "file")
 Ees_Run :: struct {
 	config: ^Ees_Config,
 	opts:   evs.Options,
 	mock:   bool,
 	mode:   evs.Mode,
+	agents: Ees_Agents,
 }
 
-@(private = "file")
 ees_write :: proc(stream: pdfcli.Stream, text: string) -> bool {
 	return pdfcli.write_all(stream, text)
 }
@@ -122,20 +107,17 @@ ees_fail :: proc(verb: evs.Verb, reason: string, code := 1) -> int {
 	return code
 }
 
-@(private = "file")
 ees_join :: proc(parts: []string, allocator: mem.Allocator) -> string {
 	text, err := strings.concatenate(parts, allocator)
 	return "" if err != nil else text
 }
 
-@(private = "file")
 ees_env :: proc(key: string) -> string {
 	value, _ := os.lookup_env_alloc(key, context.temp_allocator)
 	return value
 }
 
 // Absolute, without parent components or NUL bytes.
-@(private = "file")
 ees_absolute :: proc(path: string) -> bool {
 	if len(path) == 0 || len(path) > 1024 || path[0] != '/' || strings.index_byte(path, 0) >= 0 {
 		return false
@@ -149,14 +131,12 @@ ees_absolute :: proc(path: string) -> bool {
 	return true
 }
 
-@(private = "file")
 Ees_Found :: enum u8 {
 	Ok,
 	Absent,
 	Unsafe,
 }
 
-@(private = "file")
 ees_meta :: proc(st: posix.stat_t) -> sch.File_Meta {
 	return sch.File_Meta {
 		is_dir = posix.S_ISDIR(st.st_mode),
@@ -170,7 +150,6 @@ ees_meta :: proc(st: posix.stat_t) -> sch.File_Meta {
 
 // Walks without following links. Every component belongs to the caller or to
 // root and is not writable by others. The caller closes the descriptor.
-@(private = "file")
 ees_open_directory :: proc(path: string) -> (i32, Ees_Found) {
 	if !ees_absolute(path) {
 		return -1, .Unsafe
@@ -209,7 +188,6 @@ ees_open_directory :: proc(path: string) -> (i32, Ees_Found) {
 }
 
 // Reads one whole regular file of at most limit bytes and closes fd.
-@(private = "file")
 ees_read_fd :: proc(fd: i32, limit: int, private_only: bool, allocator: mem.Allocator) -> (data: []u8, ok: bool) {
 	if fd < 0 {
 		return nil, false
@@ -405,342 +383,6 @@ ees_mock_valid :: proc(path: string, allocator: mem.Allocator) -> bool {
 	return evs.scenario_valid(&doc)
 }
 
-// ---------------------------------------------------------------------------
-// Local dispatch
-// ---------------------------------------------------------------------------
-
-@(private = "file")
-ees_identity :: proc(fd: i32) -> (device, inode: u64, ok: bool) {
-	st: posix.stat_t
-	if fd < 0 || posix.fstat(posix.FD(fd), &st) != .OK {
-		return 0, 0, false
-	}
-	return u64(st.st_dev), u64(st.st_ino), true
-}
-
-// The requested scope against the catalog authority, as events validate does.
-@(private = "file")
-ees_scope_admitted :: proc(scope: evs.Scope, root: catalog.Verified_Root, directory: string) -> bool {
-	wanted := ev.Scope.Auto
-	switch scope {
-	case .Auto:
-		return ev.scope_admitted(.Auto, false, false)
-	case .Project:
-		wanted = .Project
-	case .User:
-		wanted = .User
-	}
-	is_personal, is_project := false, false
-	personal, found := ees_open_directory(directory)
-	if found == .Ok {
-		device, inode, ok := ees_identity(personal)
-		is_personal = ok && device == root.config_device && inode == root.config_inode
-		_ = posix.close(posix.FD(personal))
-	}
-	local_dir := i32(posix.open(".noko", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-	if local_dir >= 0 {
-		device, inode, ok := ees_identity(local_dir)
-		is_project = ok && device == root.config_device && inode == root.config_inode
-		_ = posix.close(posix.FD(local_dir))
-	}
-	// A host project variable that names another directory is ambiguous.
-	if named := ees_env("NOKO_CATALOG_PROJECT"); is_project && named != "" {
-		here := i32(posix.open(".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
-		other, other_found := ees_open_directory(named)
-		d1, i1, ok1 := ees_identity(here)
-		d2, i2, ok2 := ees_identity(other)
-		is_project = other_found == .Ok && ok1 && ok2 && d1 == d2 && i1 == i2
-		if here >= 0 {
-			_ = posix.close(posix.FD(here))
-		}
-		if other >= 0 {
-			_ = posix.close(posix.FD(other))
-		}
-	}
-	return ev.scope_admitted(wanted, is_project, is_personal)
-}
-
-@(private = "file")
-ees_cancelled :: proc(_: rawptr) -> bool {
-	return hookintake.stop_requested()
-}
-
-// Renders the template, selects the live head, admits it under the runtime
-// profile and runs it in this process. The detail of a failure is static.
-@(private = "file")
-ees_dispatch :: proc(
-	run: ^Ees_Run,
-	rule: Ees_Rule,
-	events: ^evs.Doc,
-	envelope: evs.Envelope,
-	receipt_id: string,
-	allocator: mem.Allocator,
-) -> (
-	evs.Outcome,
-	string,
-) {
-	pairs, rendered := evs.render_template(&run.config.doc, rule.template, events, envelope, allocator)
-	if !rendered {
-		return .Failed, "invalid input template"
-	}
-	set := new(ph.Input_Set, allocator)
-	for pair in pairs {
-		if ph.input_add_binding(set, pair.name, pair.value) != .None {
-			return .Failed, "invalid input template"
-		}
-	}
-	inputs := ph.input_view(set)
-
-	root, opened := catalog_read_root()
-	if !opened {
-		return .Failed, "workflow admission failed"
-	}
-	defer catalog_close_root(root)
-	if !ees_scope_admitted(run.opts.scope, root, run.config.directory) {
-		return .Failed, "scope not admitted"
-	}
-	owner, open_error := catalog.open(root, .Existing, context.allocator)
-	if open_error != .None {
-		return .Failed, "workflow admission failed"
-	}
-	owner_open := true
-	defer if owner_open {
-		_ = catalog.close(&owner)
-	}
-	caller := catalog.Caller{principal = "local", read = true}
-	detail, detail_error := catalog.detail_inputs(&owner, caller, rule.workflow, {}, false, inputs, context.allocator)
-	if detail_error == .Missing {
-		return .Failed, "workflow not found"
-	}
-	if detail_error != .None {
-		return .Failed, "workflow admission failed"
-	}
-	defer catalog.release_detail(&detail)
-	if !detail.current || !detail.active {
-		return .Failed, "workflow deactivated"
-	}
-	head := catalog.Snapshot{authority = detail.authority, id = rule.workflow, sequence = detail.sequence}
-	selection, select_error := catalog.select_head_plan_inputs(&owner, caller, head, inputs, context.allocator)
-	owner_open = false
-	close_error := catalog.close(&owner)
-	if select_error != .None {
-		return .Failed, "workflow admission failed"
-	}
-	defer _ = catalog.finish(&selection)
-	if close_error != .None {
-		return .Failed, "workflow admission failed"
-	}
-	runtime_profile := ph.runtime_caps(false, inputs)
-	if d := catalog.admit_selection(&selection, inputs, runtime_profile); d.code != .None {
-		if run.mock && d.code == .Denied {
-			return .Failed, "mock agent execution unavailable"
-		}
-		return .Failed, "workflow admission failed"
-	}
-	config := fr.Run_Config{run_id = 1, max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
-	// No agent step is admitted above, so the driver needs no worker callbacks.
-	driver := local.Driver{wait = fr.darwin_wait, now_ms = fr.darwin_now_ms, cancelled = ees_cancelled}
-	observations: local.Observations
-	result, diagnostic := local.execute(&selection.plan, runtime_profile, config, driver, &observations, context.allocator)
-	defer fr.run_result_release(&result)
-	if diagnostic.code != .None {
-		return .Failed, "workflow admission failed"
-	}
-	if result.code != .None {
-		return .Failed, "workflow cancelled" if result.code == .Cancelled else "workflow execution failed"
-	}
-	// The run lives only in this process. The identifier names it in the receipt.
-	return .Dispatched, ees_join({"local-", receipt_id[len(evs.RECEIPT_PREFIX):]}, allocator)
-}
-
-// ---------------------------------------------------------------------------
-// Receipt log
-// ---------------------------------------------------------------------------
-
-@(private = "file")
-Ees_Log :: struct {
-	fd:       i32, // negative when a read only command found no log
-	needs_lf: bool,
-	receipts: [dynamic]evs.Receipt,
-	keys:     [dynamic]evs.Key,
-}
-
-@(private = "file")
-ees_log_close :: proc(log: ^Ees_Log) {
-	if log.fd >= 0 {
-		_ = posix.close(posix.FD(log.fd)) // releases the lock
-		log.fd = -1
-	}
-}
-
-// A writer holds the exclusive lock from the duplicate check to the append, so
-// two processes cannot dispatch the same event.
-@(private = "file")
-ees_log_open :: proc(log: ^Ees_Log, root_fd: i32, writer: bool, allocator: mem.Allocator) -> bool {
-	log.fd = -1
-	log.receipts = make([dynamic]evs.Receipt, allocator)
-	log.keys = make([dynamic]evs.Key, allocator)
-	flags := posix.O_Flags{.NOFOLLOW, .NONBLOCK, .CLOEXEC, .NOCTTY}
-	if writer {
-		flags += {.RDWR, .CREAT, .APPEND}
-	}
-	fd := i32(posix.openat(posix.FD(root_fd), EES_LOG_NAME, flags, transmute(posix.mode_t)u16(0o600)))
-	if fd < 0 {
-		return !writer && posix.errno() == .ENOENT
-	}
-	log.fd = fd
-	operation := i32(2 | 4) if writer else i32(1 | 4) // LOCK_EX or LOCK_SH with LOCK_NB
-	locked := false
-	for _ in 0 ..< EES_LOCK_TRIES {
-		if ees_flock(fd, operation) == 0 {
-			locked = true
-			break
-		}
-		if hookintake.stop_requested() {
-			break
-		}
-		fr.darwin_wait(nil, 5)
-	}
-	st: posix.stat_t
-	if !locked || posix.fstat(posix.FD(fd), &st) != .OK || !sch.file_admitted(ees_meta(st)) {
-		return false
-	}
-	size := i64(st.st_size)
-	if size < 0 || size > EES_MAX_LOG {
-		return false
-	}
-	data, err := make([]u8, int(size), allocator)
-	if err != nil {
-		return false
-	}
-	done := 0
-	for done < len(data) {
-		remaining: int = len(data) - done // positive by the loop condition
-		n := posix.read(posix.FD(fd), raw_data(data[done:]), c.size_t(remaining))
-		if n <= 0 {
-			return false
-		}
-		done += int(n)
-	}
-	log.needs_lf = len(data) > 0 && data[len(data) - 1] != '\n'
-	receipts := evs.parse_log(data, allocator) or_return
-	log.receipts = receipts
-	for r in log.receipts {
-		append(&log.keys, evs.receipt_key(r))
-	}
-	return true
-}
-
-@(private = "file")
-ees_log_append :: proc(log: ^Ees_Log, r: evs.Receipt, allocator: mem.Allocator) -> bool {
-	line := make([dynamic]u8, allocator)
-	if log.needs_lf {
-		evs.put(&line, "\n")
-	}
-	evs.render_receipt(&line, r)
-	evs.put(&line, "\n")
-	done := 0
-	for done < len(line) {
-		remaining: int = len(line) - done // positive by the loop condition
-		n := posix.write(posix.FD(log.fd), raw_data(line[done:]), c.size_t(remaining))
-		if n <= 0 {
-			return false
-		}
-		done += int(n)
-	}
-	log.needs_lf = false
-	return posix.fsync(posix.FD(log.fd)) == .OK
-}
-
-@(private = "file")
-Ees_Item :: struct {
-	receipt:   evs.Receipt,
-	duplicate: bool,
-}
-
-// Applies every matching rule to one admitted envelope. Strings of the items
-// borrow from allocator.
-@(private = "file")
-ees_process :: proc(
-	run: ^Ees_Run,
-	events: ^evs.Doc,
-	envelope: evs.Envelope,
-	rendered: string,
-	allocator: mem.Allocator,
-) -> (
-	items: [dynamic]Ees_Item,
-	suppressed: bool,
-	ok: bool,
-) {
-	items = make([dynamic]Ees_Item, allocator)
-	suppressed = true
-	matching := false
-	for rule in run.config.rules {
-		matching ||= rule.source == envelope.source_id
-	}
-	if !matching {
-		return items, suppressed, true
-	}
-	log: Ees_Log
-	writer := run.mode == .Emit || !run.opts.read_only
-	opened := ees_log_open(&log, run.config.root_fd, writer, allocator)
-	defer ees_log_close(&log)
-	if !opened {
-		return items, suppressed, false
-	}
-	for rule in run.config.rules {
-		if rule.source != envelope.source_id {
-			continue
-		}
-		key := evs.Key{envelope.source_id, envelope.event_id, rule.id}
-		plan := evs.match_and_deduplicate(log.keys[:], key, run.mode, run.opts.read_only)
-		if plan.step == .Duplicate {
-			append(&items, Ees_Item{log.receipts[plan.existing], true})
-			continue
-		}
-		id := evs.receipt_id(key.source, key.event, key.rule)
-		receipt := evs.Receipt {
-			receipt_id = strings.clone(string(id[:]), allocator),
-			event_id   = strings.clone(key.event, allocator),
-			rule_id    = rule.id,
-			source_id  = strings.clone(key.source, allocator),
-			envelope   = rendered,
-			outcome    = .Skipped,
-			detail     = evs.READ_ONLY_REASON,
-		}
-		if plan.step == .Dispatch {
-			suppressed = false
-			receipt.outcome, receipt.detail = ees_dispatch(run, rule, events, envelope, receipt.receipt_id, allocator)
-		}
-		if plan.append && !ees_log_append(&log, receipt, allocator) {
-			return items, suppressed, false
-		}
-		append(&log.receipts, receipt)
-		append(&log.keys, evs.receipt_key(receipt))
-		append(&items, Ees_Item{receipt, false})
-	}
-	return items, suppressed, true
-}
-
-@(private = "file")
-ees_render_items :: proc(out: ^[dynamic]u8, items: []Ees_Item, lines: bool) {
-	if !lines {
-		evs.put(out, "[")
-	}
-	for item, i in items {
-		if i != 0 && !lines {
-			evs.put(out, ",")
-		}
-		evs.render_receipt(out, item.receipt, item.duplicate)
-		if lines {
-			evs.put(out, "\n")
-		}
-	}
-	if !lines {
-		evs.put(out, "]")
-	}
-}
-
 @(private = "file")
 ees_fallback_id :: proc(allocator: mem.Allocator) -> (id: string, seconds: i64) {
 	nanos := time.to_unix_nanoseconds(time.now())
@@ -789,8 +431,17 @@ ees_emit :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 		return ees_fail(.Emit, evs.ADMIT_MESSAGES[admit])
 	}
 	run := Ees_Run{config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Emit}
-	items, _, ok := ees_process(&run, &events, envelope, string(rendered[:]), allocator)
-	if !ok {
+	if reason, exit := ees_agents_prepare(&run.agents, opts, allocator); exit != 0 {
+		return ees_fail(.Emit, reason, exit) if reason != "" else exit
+	}
+	if run.agents.granted {
+		posix.signal(.SIGINT, ees_on_signal)
+		posix.signal(.SIGTERM, ees_on_signal)
+	}
+	// Every path from here waits for the runs that were started.
+	defer ees_agents_finish(&run.agents, false)
+	items, _, done := ees_process(&run, &events, envelope, string(rendered[:]), allocator)
+	if done == .Log_Failed {
 		return ees_fail(.Emit, "receipt log unavailable")
 	}
 	out := make([dynamic]u8, allocator)
@@ -802,95 +453,22 @@ ees_emit :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	if len(out) > 0 && !ees_write(.Out, string(out[:])) {
 		return ees_fail(.Emit, "writing the result failed")
 	}
-	return 0
+	if done == .Busy {
+		ees_agents_finish(&run.agents, false)
+		return ees_fail(.Emit, "all agent runs are in use; run the same command again to start the rest")
+	}
+	if done == .Stopped {
+		ees_agents_finish(&run.agents, false)
+		return ees_fail(.Emit, "stopped; run the same command again to start the rest", 130)
+	}
+	// A stop during the wait cancels the runs, so this is not a success.
+	ees_agents_finish(&run.agents, false)
+	return 130 if hookintake.stop_requested() else 0
 }
 
 // ---------------------------------------------------------------------------
 // Serve
 // ---------------------------------------------------------------------------
-
-@(private = "file")
-Ees_Schema :: struct {
-	status_fields: [5]gql.Field_Def,
-	source_fields: [2]gql.Field_Def,
-	types:         [2]gql.Type_Def,
-	queries:       [2]gql.Root,
-	schema:        gql.Schema,
-}
-
-@(private = "file")
-Ees_Server :: struct {
-	run:       Ees_Run,
-	tracker:   evs.Limit_Tracker,
-	schema:    Ees_Schema,
-	principal: u8, // its address is the one principal of this host
-}
-
-@(private = "file")
-ees_authorize :: proc(host, principal: rawptr, kind: gql.Op_Kind, field: string, _: gql.Value) -> gql.Decision {
-	server := (^Ees_Server)(host)
-	if server == nil || principal != rawptr(&server.principal) || kind != .Query {
-		return .Deny
-	}
-	return .Allow if field == "eventsServeStatus" || field == "eventSources" else .Deny
-}
-
-@(private = "file")
-ees_resolve :: proc(
-	host, principal: rawptr,
-	kind: gql.Op_Kind,
-	field: string,
-	_: gql.Value,
-	arena: mem.Allocator,
-) -> (
-	gql.Value,
-	gql.Resolver_Error,
-) {
-	server := (^Ees_Server)(host)
-	if server == nil || principal != rawptr(&server.principal) || kind != .Query {
-		return {}, .Failed
-	}
-	config := server.run.config
-	if field == "eventSources" {
-		items := make([]gql.Value, len(config.sources), arena)
-		for source, i in config.sources {
-			fields := make([]gql.Field_Value, 2, arena)
-			fields[0] = {"id", gql.v_str(source.id)}
-			fields[1] = {"kind", gql.v_str(source.kind)}
-			items[i] = gql.v_obj(fields)
-		}
-		return gql.v_list(items), .None
-	}
-	fields := make([]gql.Field_Value, 5, arena)
-	fields[0] = {"readOnly", gql.v_bool(server.run.opts.read_only)}
-	remaining := gql.v_int(i64(server.tracker.remaining)) if server.tracker.enabled else gql.v_null()
-	fields[1] = {"limitRemaining", remaining}
-	fields[2] = {"processedCount", gql.v_int(i64(server.tracker.processed))}
-	fields[3] = {"sourceCount", gql.v_int(i64(len(config.sources)))}
-	fields[4] = {"ruleCount", gql.v_int(i64(len(config.rules)))}
-	return gql.v_obj(fields), .None
-}
-
-@(private = "file")
-ees_schema_init :: proc(s: ^Ees_Schema) {
-	s.status_fields = {
-		{name = "readOnly", type = gql.ty_nn("Boolean")},
-		{name = "limitRemaining", type = gql.ty("Int")},
-		{name = "processedCount", type = gql.ty_nn("Int")},
-		{name = "sourceCount", type = gql.ty_nn("Int")},
-		{name = "ruleCount", type = gql.ty_nn("Int")},
-	}
-	s.source_fields = {{name = "id", type = gql.ty_nn("String")}, {name = "kind", type = gql.ty_nn("String")}}
-	s.types = {
-		{name = "EventsServeStatus", kind = .Object, fields = s.status_fields[:]},
-		{name = "EventSource", kind = .Object, fields = s.source_fields[:]},
-	}
-	s.queries = {
-		{name = "eventsServeStatus", result = gql.ty_nn("EventsServeStatus"), resolve = ees_resolve},
-		{name = "eventSources", result = gql.ty_nn_list_nn_items("EventSource"), resolve = ees_resolve},
-	}
-	s.schema = {types = s.types[:], queries = s.queries[:]}
-}
 
 @(private = "file")
 Ees_Reply :: struct {
@@ -933,12 +511,24 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, allocator: mem.Allocator) ->
 	if server.tracker.stopped || hookintake.stop_requested() {
 		return ees_error_reply(503, "stopped", allocator)
 	}
-	items, suppressed, ok := ees_process(&server.run, &events, envelope, string(rendered[:]), allocator)
-	if !ok {
+	items, suppressed, done := ees_process(&server.run, &events, envelope, string(rendered[:]), allocator)
+	if done == .Log_Failed {
 		return ees_error_reply(500, "receipt_log_unavailable", allocator)
 	}
-	_ = evs.limit_step(&server.tracker)
+	// Does not count against --limit; the sender repeats the event.
+	if done == .Stopped {
+		return ees_error_reply(503, "stopped", allocator)
+	}
 	out := make([dynamic]u8, allocator)
+	// The sender repeats the same event, and the settled rules answer as
+	// duplicates. The event does not count against --limit.
+	if done == .Busy {
+		evs.put(&out, `{"error":"busy","receipts":`)
+		ees_render_items(&out, items[:], false)
+		evs.put(&out, "}")
+		return {status = 503, body = string(out[:])}
+	}
+	_ = evs.limit_step(&server.tracker)
 	evs.put(&out, `{"receipts":`)
 	ees_render_items(&out, items[:], false)
 	evs.put(&out, `,"remaining":`)
@@ -1037,6 +627,8 @@ ees_reason :: proc(status: int) -> string {
 	return "Internal Server Error"
 }
 
+// Sends nothing once a stop is requested, so the sender sees a closed
+// connection and repeats the event.
 @(private = "file")
 ees_send :: proc(sock: net.TCP_Socket, reply: Ees_Reply, allocator: mem.Allocator) {
 	out := make([dynamic]u8, allocator)
@@ -1201,6 +793,7 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 	defer delete(line)
 	input := Ees_Stdin{active = has_stdin, line = line}
 	for !server.tracker.stopped && !hookintake.stop_requested() {
+		ees_agents_reap(&server.run.agents)
 		// poll ignores a negative descriptor.
 		standard_input := posix.FD(0) if input.active else posix.FD(-1)
 		pfd := [2]posix.pollfd {
@@ -1283,14 +876,22 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	}
 	token := string(hex[:])
 
+	server := new(Ees_Server, allocator)
+	server.run = {config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
+	// The grant is checked before anything is bound.
+	if reason, exit := ees_agents_prepare(&server.run.agents, opts, allocator); exit != 0 {
+		return ees_fail(.Serve, reason, exit) if reason != "" else exit
+	}
+
 	listener, listening := hookintake.listen(0)
 	if !listening {
 		return ees_fail(.Serve, "cannot bind the loopback listener")
 	}
-	defer hookintake.listener_close(&listener)
+	listening_open := true
+	defer if listening_open {
+		hookintake.listener_close(&listener)
+	}
 
-	server := new(Ees_Server, allocator)
-	server.run = {config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
 	server.tracker = evs.limit_init(opts.limit)
 	ees_schema_init(&server.schema)
 	if _, err := gql.mount(server.schema.schema, ees_authorize, rawptr(server), gql.default_limits()); err != .None {
@@ -1310,7 +911,13 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 		return 1
 	}
 
-	if !ees_loop(server, &listener, token, opts.has_channel) {
+	loop_ok := ees_loop(server, &listener, token, opts.has_channel)
+	// No new event is accepted while the runs end. Reaching --limit lets them
+	// finish; a stop request or a failure cancels them.
+	listening_open = false
+	hookintake.listener_close(&listener)
+	ees_agents_finish(&server.run.agents, hookintake.stop_requested() || !loop_ok)
+	if !loop_ok {
 		return ees_fail(.Serve, "invalid runtime environment frame or listener failure")
 	}
 	if !ees_write(.Out, "{\"stopped\":true}\n") {
@@ -1323,6 +930,9 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 events_emit_serve_main :: proc(args: []string) -> int {
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
+	if len(args) == 1 && args[0] == evs.CHILD_VERB {
+		return events_agent_child_main()
+	}
 	opts, fault := evs.parse_args(args)
 	if fault.reason != "" {
 		_ = ees_write(.Err, "noko: error: events: ")
