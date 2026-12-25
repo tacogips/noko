@@ -45,6 +45,41 @@ strip_state_accepts_one_directory :: proc(t: ^testing.T) {
 	testing.expect(t, good && g.n == 8)
 	nine := slice.concatenate([][]string{eight, {"--state-allow", "kv:9"}}, context.temp_allocator)
 	testing.expect(t, refused(nine))
+
+	// A typed caller gets the answer argv gets, before anything is sealed or
+	// opened.
+	req, kind := parse_request("resume", {"--store", "/tmp/store-s", "--run-id", "5", "--state", "/st"})
+	if !testing.expect(t, kind == .Ok && state_request_ok(req)) {return}
+	long := strings.repeat("m", 129, context.temp_allocator)
+	Row :: struct {text: string, entry: statestep.Allowance, ok: bool}
+	for row in ([]Row{
+		{"memory:notes", {.Memory, "notes"}, true},
+		{"memory:two words", {.Memory, "two words"}, false},
+		{strings.concatenate({"memory:", long[:128]}, context.temp_allocator), {.Memory, long[:128]}, true},
+		{strings.concatenate({"memory:", long}, context.temp_allocator), {.Memory, long}, false},
+		{"kv:a\tb", {.Kv, "a\tb"}, false},
+		{"kv:a\x7fb", {.Kv, "a\x7fb"}, false},
+		{"kv:a\xffb", {.Kv, "a\xffb"}, false},
+		{"kv:", {.Kv, ""}, false},
+	}) {
+		parsed := !refused({"--state", "/st", "--state-allow", row.text})
+		typed := req
+		typed.state_grant.allow[0], typed.state_grant.n = row.entry, 1
+		testing.expectf(t, parsed == row.ok && state_request_ok(typed) == row.ok, "%q: argv %v", row.text, parsed)
+	}
+	// One name may be granted once for each kind.
+	twice := req
+	twice.state_grant.allow[0], twice.state_grant.allow[1], twice.state_grant.n = {.Kv, "a"}, {.Kv, "a"}, 2
+	testing.expect(t, !state_request_ok(twice))
+	twice.state_grant.allow[1] = {.Cache, "a"}
+	testing.expect(t, state_request_ok(twice))
+	testing.expect(t, !refused({"--state", "/st", "--state-allow", "kv:a", "--state-allow", "cache:a"}))
+	// Eight entries fit and a count of nine is refused.
+	full := req
+	full.state_grant = g
+	testing.expect(t, g.n == 8 && state_request_ok(full))
+	full.state_grant.n = 9
+	testing.expect(t, !state_request_ok(full))
 }
 
 @(test)
@@ -52,7 +87,7 @@ state_options_fit_with_every_other_option :: proc(t: ^testing.T) {
 	state := []string{"--state", "/tmp/st",
 		"--state-allow", "kv:1", "--state-allow", "kv:2", "--state-allow", "cache:3", "--state-allow", "cache:4",
 		"--state-allow", "memory:m5", "--state-allow", "memory:m6", "--state-allow", "maintain:c7", "--state-allow", "maintain:c8"}
-	grant := []string{"--commands", "/tmp/w", "--authorize-launch", "--claude", "/bin/claude", "--workdir", "/tmp", "--home", "/tmp", "--model", "opus"}
+	grant := []string{"--commands", "/tmp/w", "--authorize-launch", "--claude", "/bin/claude", "--workdir", "/tmp", "--home", "/tmp", "--model", "synthetic-model"}
 	head := []string{"--store", "/tmp/store-s", "--run-id", "5"}
 	run := slice.concatenate([][]string{head, state, grant, {"--max-steps", "3", "--deadline-ms", "60000", "/tmp/flow.json"}}, context.temp_allocator)
 	testing.expect_value(t, len(run) - len(head), 34)

@@ -59,6 +59,9 @@ POLLOUT :: 0x0004
 CHECK_SLICE_MS :: 20
 @(private)
 DRAIN_LIMIT :: 1 << 20
+// Interrupted reads of the output in a row before the capture counts as lost.
+@(private)
+EINTR_LIMIT :: 16
 
 @(private)
 Poll_Fd :: struct {
@@ -209,12 +212,15 @@ exec_child :: proc "contextless" (fds: Child_Fds, cwd: cstring, argv, envp: [^]c
 	g_exit(127)
 }
 
-// The two calls a test may replace. A nil Guard.calls uses the system ones.
+// The calls a test may replace. A nil Guard.calls uses the system ones, and so
+// does a nil read or send. read reports a failure in errno, like read(2).
 @(private)
 Guard_Calls :: struct {
 	ctx:   rawptr,
 	fcntl: proc(ctx: rawptr, fd, cmd, arg: c.int) -> c.int,
 	fork:  proc(ctx: rawptr) -> c.int,
+	read:  proc(ctx: rawptr, fd: c.int, buf: []u8) -> int,
+	send:  proc(ctx: rawptr, data: []u8) -> bool,
 }
 
 @(private)
@@ -345,18 +351,60 @@ drain_status :: proc "contextless" (g: ^Guard) {
 	if n == size_of(note) || n == 0 {close_fd(&g.status_rd)}
 }
 
-// One read of the program's output, forwarded as one frame. The second result
-// is false when the pipe had nothing more.
+// What one read of the program's output found. Lost: bytes may be missing, so
+// the run has no trustworthy result.
 @(private)
-forward_output :: proc(g: ^Guard) -> (moved: int, more: bool, owner: bool) {
-	if g.child_out < 0 {return 0, false, true}
+Output_Read :: enum u8 {Moved, Empty, Closed, Lost, Owner_Gone}
+
+// One read of the program's output, forwarded as one frame. Empty means the
+// pipe would block and Closed that it ended. An interrupted read is tried again
+// at most EINTR_LIMIT times; that and any other failure lose the capture.
+@(private)
+forward_output :: proc(g: ^Guard) -> (moved: int, found: Output_Read) {
+	if g.child_out < 0 {return 0, .Closed}
 	buf: [FRAME_MAX]u8
-	n := g_read(g.child_out, &buf[0], len(buf))
-	if n > 0 {
-		return n, true, send_frame('O', buf[:n])
+	for _ in 0 ..= EINTR_LIMIT {
+		n: int
+		if g.calls != nil && g.calls.read != nil {
+			n = g.calls.read(g.calls.ctx, g.child_out, buf[:])
+		} else {
+			n = g_read(g.child_out, &buf[0], len(buf))
+		}
+		if n > 0 {
+			sent: bool
+			if g.calls != nil && g.calls.send != nil {
+				sent = g.calls.send(g.calls.ctx, buf[:n])
+			} else {
+				sent = send_frame('O', buf[:n])
+			}
+			return n, .Moved if sent else .Owner_Gone
+		}
+		if n == 0 {
+			close_fd(&g.child_out)
+			return 0, .Closed
+		}
+		error := g_errno()^
+		if error == EAGAIN {return 0, .Empty}
+		if error != EINTR {break}
 	}
-	if n == 0 || g_errno()^ != EAGAIN && g_errno()^ != EINTR {close_fd(&g.child_out)}
-	return 0, false, true
+	close_fd(&g.child_out)
+	return 0, .Lost
+}
+
+// Forwards what the ended program left in the pipe, up to DRAIN_LIMIT bytes.
+// false: the capture or the owner is lost and no end may be reported.
+@(private)
+drain_output :: proc(g: ^Guard) -> bool {
+	drained := 0
+	for drained < DRAIN_LIMIT {
+		moved, found := forward_output(g)
+		#partial switch found {
+		case .Lost, .Owner_Gone: return false
+		case .Empty, .Closed: return true
+		}
+		drained += moved
+	}
+	return true
 }
 
 // Every decision comes from guard_step.
@@ -414,8 +462,10 @@ supervise :: proc(g: ^Guard, stdin: []u8) {
 			}
 			if g.written >= len(stdin) {close_fd(&g.child_in)}
 		}
+		// A lost capture ends like a lost owner: the group dies and no end frame
+		// is sent, so the attempt is Lost.
 		if out_at >= 0 && fds[out_at].revents != 0 {
-			if _, _, owner := forward_output(g); !owner {
+			if _, found := forward_output(g); found == .Lost || found == .Owner_Gone {
 				_ = act(g, .Owner_Gone)
 				return
 			}
@@ -423,15 +473,9 @@ supervise :: proc(g: ^Guard, stdin: []u8) {
 		status: c.int
 		if g_waitpid(g.pid, &status, WNOHANG) == g.pid {
 			drain_status(g)
-			drained := 0
-			for drained < DRAIN_LIMIT {
-				moved, more, owner := forward_output(g)
-				if !owner {
-					_ = act(g, .Owner_Gone)
-					return
-				}
-				if !more {break}
-				drained += moved
+			if !drain_output(g) {
+				_ = act(g, .Owner_Gone)
+				return
 			}
 			signal := status & 0x7f
 			if g.failed_start {

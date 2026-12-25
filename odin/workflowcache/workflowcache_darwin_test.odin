@@ -4,27 +4,18 @@ package workflowcache
 
 import cache "../cache"
 import policy "../cachepolicy"
+import testdir "../testdir"
 import "core:mem"
 import "core:os"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 
-@(private = "file")
-USER_TEMP_DIR :: 65537
-
-// A private store root below the canonical user temporary directory.
+// A private store root in the temporary allocator.
 @(private = "file")
 store_dir :: proc(t: ^testing.T) -> (string, bool) {
-	base, resolved: [1024]u8
-	length := posix.confstr(posix.CS(USER_TEMP_DIR), raw_data(base[:]), len(base))
-	if !testing.expect(t, length > 1 && length <= len(base)) {return "", false}
-	real := posix.realpath(cstring(raw_data(base[:])), raw_data(resolved[:]))
-	if !testing.expect(t, real != nil) {return "", false}
-	template := strings.concatenate({string(real), "/workflow-cache.XXXXXXXX\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(transmute([]u8)template))
-	testing.expect(t, made != nil)
-	return string(made), made != nil
+	dir, made := testdir.make_private("workflow-cache", context.temp_allocator)
+	testing.expectf(t, made == .Ok, "store directory: %v", made)
+	return dir, made == .Ok
 }
 
 // The caller's allocator. Once armed it refuses.

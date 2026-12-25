@@ -34,6 +34,18 @@ spelled :: proc(fd: posix.FD, want: string) -> bool {
 	return n < len(path) && string(path[:n]) == want
 }
 
+// Copies every part behind the first n bytes of buf and returns the new length.
+// False when the result would not leave room for a NUL; nothing is cut short.
+@(private)
+join_into :: proc(buf: []u8, n: int, parts: ..string) -> (int, bool) {
+	at := n
+	for part in parts {
+		if len(part) >= len(buf) - at {return 0, false}
+		at += copy(buf[at:], part)
+	}
+	return at, true
+}
+
 // Copies s with a final NUL into buf.
 @(private)
 c_name :: proc(buf: []u8, s: string) -> (cstring, bool) {
@@ -139,10 +151,11 @@ exists :: proc(path: string) -> bool {
 
 // Where a file operation stands, for the test probe.
 @(private)
-File_Point :: enum u8 {Sampled, Chunk, Metadata, Chmod}
+File_Point :: enum u8 {Sampled, Chunk, Metadata, Chmod, Stale}
 
 // Returning false makes the step at the point fail. fd is the file being read
-// at Sampled and the file being written otherwise.
+// at Sampled, the lock that is held at Stale and the file being written
+// otherwise.
 @(private)
 File_Probe :: #type proc(ctx: rawptr, point: File_Point, fd: posix.FD) -> bool
 
@@ -258,6 +271,39 @@ write_fully :: proc(fd: posix.FD, data: []u8, c: ^Copy_Control) -> Copy_Result {
 remove_file :: proc(path: string) {
 	buf: [2100]u8
 	if cpath, ok := c_name(buf[:], path); ok {posix.unlink(cpath)}
+}
+
+// Removes the private index a killed attempt of this ticket left. Call it only
+// after the reflog showed the ticket's own commit in the admitted repository:
+// the name carries the ticket's token, so no other ticket writes it. lock is the
+// name git locks while it writes that index. It is taken here without waiting
+// and held until the file is gone, so no git writer can put a replacement in
+// place between the look and the removal. A lock that exists means a writer may
+// still be at work, or someone else made it; both files then stay, and so does
+// anything that is not a plain file of ours.
+@(private)
+remove_stale_private :: proc(private, lock: string, probe: File_Probe = nil, probe_ctx: rawptr = nil) {
+	// lifetime: held borrows lock until the release below.
+	held, taken := index_lock_take("", lock)
+	if !taken {return}
+	defer index_lock_release(&held)
+	buf: [2100]u8
+	cpath, ok := c_name(buf[:], private)
+	found, again: posix.stat_t
+	if !ok || posix.lstat(cpath, &found) != .OK || !plain_own_file(found) {return}
+	if !passes(probe, probe_ctx, .Stale, held.fd) {return}
+	if posix.lstat(cpath, &again) != .OK || !plain_own_file(again) ||
+	   again.st_dev != found.st_dev || again.st_ino != found.st_ino {
+		return
+	}
+	// Last: a lock that is no longer ours excludes nobody.
+	if index_lock_owned(&held) {posix.unlink(cpath)}
+}
+
+@(private)
+plain_own_file :: proc(st: posix.stat_t) -> bool {
+	mode := u32(transmute(posix._mode_t)st.st_mode)
+	return mode & MODE_TYPE == MODE_REGULAR && st.st_nlink == 1 && st.st_uid == posix.geteuid()
 }
 
 // A new private file with the given bytes. A file of the same name left by the
@@ -377,7 +423,8 @@ Index_Lock :: struct {
 }
 
 // Creates the lock file exclusively. False when it exists or cannot be made. A
-// lock of another writer is never touched.
+// lock of another writer is never touched. Without the identity of the new file
+// nothing shows that the name is still ours, so it stays.
 @(private)
 index_lock_take :: proc(index, lock: string) -> (l: Index_Lock, ok: bool) {
 	buf: [2100]u8
@@ -386,7 +433,6 @@ index_lock_take :: proc(index, lock: string) -> (l: Index_Lock, ok: bool) {
 	if fd < 0 {return}
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK {
-		posix.unlink(cpath)
 		posix.close(fd)
 		return
 	}

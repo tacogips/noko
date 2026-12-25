@@ -425,6 +425,21 @@ update_request :: proc(c: ^Commit_Run, commit: ^gs.Oid) -> (u: Update_Request, o
 	return {message, transaction, revision}, true
 }
 
+// A later attempt that found the ticket's commit makes no private index, so it
+// clears the one a kill left, before a sync that may refuse or expire. The names
+// are built without memory and a cleanup that cannot proceed changes nothing, so
+// it never replaces the outcome of the step.
+@(private)
+clear_private_index :: proc(c: ^Commit_Run) {
+	// lifetime: both names borrow buf until remove_stale_private returns.
+	buf: [2100]u8
+	n, named := join_into(buf[:], 0, c.repo.git_dir, "/noko-index-", c.at.token)
+	if !named {return}
+	m, locked := join_into(buf[:], n, ".lock")
+	if !locked {return}
+	remove_stale_private(string(buf[:n]), string(buf[:m]), c.r.probe, c.r.probe_ctx)
+}
+
 // Steps 4 to 17 once reconciliation said that no commit of this ticket exists.
 @(private)
 prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
@@ -553,6 +568,12 @@ commit_steps :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	if found.ok {
 		if q := relate(c, &found, tip, .Normal); q.kind != .Go {return 0, q}
 	}
+	return act_on(c, &found)
+}
+
+// What before_commit says to do with what scan and relate showed.
+@(private)
+act_on :: proc(c: ^Commit_Run, found: ^Scan) -> (n: int, p: Problem) {
 	decision := gs.before_commit({
 		scan_ok = found.ok, elsewhere = found.elsewhere, entry = found.entry, contained = found.contained,
 		at_tip = found.at_tip, tip_is_parent = found.tip_is_parent, repeated = c.at.repeated,
@@ -563,13 +584,14 @@ commit_steps :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	case .Prepare:
 		c.known = true
 		return prepare_and_update(c)
-	case .Sync:
+	case .Sync, .Done:
+		// The ticket's commit exists.
 		c.known = true
-		if q := sync_index(c, found.chosen, true, nil, nil); q.kind != .Go {return 0, q}
-		at_cut(r, .After_Sync)
-		return render(c, found.chosen, true)
-	case .Done:
-		c.known = true
+		clear_private_index(c)
+		if decision == .Sync {
+			if q := sync_index(c, found.chosen, true, nil, nil); q.kind != .Go {return 0, q}
+			at_cut(c.r, .After_Sync)
+		}
 		return render(c, found.chosen, true)
 	}
 	return 0, {kind = .Lost}

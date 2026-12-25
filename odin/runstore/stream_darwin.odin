@@ -62,3 +62,39 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  if second != nil && second_revision >= 1 && second_revision <= revision {second^ = second_value}
  return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode, contract = contract}, .None
 }
+
+// The same pinned image once more, after a barrier. Every byte is read again and
+// the chain recomputed, but no record body is decoded: the sealed final digest
+// commits to every byte of every frame, so a match proves that the frames are the
+// ones `first` was decoded from, and only then do those facts stand. The observer
+// sees every verified frame with a nil record.
+@(private)
+recheck_stream :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, header: rs.Header, first: Summary, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil) -> Reason {
+ if cancel != nil && cancel(cancel_ctx) {return .Cancelled}
+ if size < HEADER_BYTES+SEAL_BYTES || size > MAX_IMAGE_BYTES {return .Corrupt}
+ hbytes: [HEADER_BYTES]u8
+ if _, r := transfer_all_checked(fd, hbytes[:], 0, false, transfer); r != .None {return r}
+ h, contract, mode, valid := decode_header_row(hbytes[:])
+ if !valid || h != header || contract != first.contract || mode != first.mode {return .Corrupt}
+ seal: [SEAL_BYTES]u8
+ if _, r := transfer_all_checked(fd, seal[:], size-SEAL_BYTES, false, transfer); r != .None {return r}
+ revision, sealed, valid_seal := decode_seal(seal[:], size, contract)
+ if !valid_seal || revision != first.revision || sealed != first.digest || checkpoint_revision > revision {return .Corrupt}
+ digest: Digest
+ copy(digest[:], hbytes[112:144])
+ if checkpoint_revision == 1 && digest != checkpoint {return .Corrupt}
+ block: Frame_Block
+ for rev in u64(2)..=revision {
+  if cancel != nil && cancel(cancel_ctx) {return .Cancelled}
+  frame, r := block_frame(&block, fd, rev, revision, transfer)
+  if r != .None {return r}
+  next, good := verify_mode_frame(frame, digest, contract, mode)
+  if !good {return .Corrupt}
+  digest = next
+  if observe != nil {observe(observe_ctx, rev, digest, nil)}
+  if checkpoint_revision == rev && digest != checkpoint {return .Corrupt}
+ }
+ if cancel != nil && cancel(cancel_ctx) {return .Cancelled}
+ if digest != first.digest {return .Corrupt}
+ return .None
+}

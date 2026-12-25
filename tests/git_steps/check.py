@@ -25,7 +25,6 @@ import tarfile
 import tempfile
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote
 
 HERE = Path(__file__).resolve().parent
@@ -543,13 +542,28 @@ def crashed_commit(driver, scratch, point, name=None):
     return h, repo, after, parent, started
 
 
+def private_indexes(repo):
+    """The private index copies of commit attempts that are on disk."""
+    return sorted(p for p in (repo.path / ".git").iterdir()
+                  if p.name.startswith("noko-index-") and not p.name.endswith(".lock"))
+
+
+def killed_index(repo, what):
+    """The one private index that a killed attempt left."""
+    found = private_indexes(repo)
+    expect(len(found) == 1, "%s: the kill leaves the private index %r" % (what, found))
+    return found[0]
+
+
 def case_crash_commit(driver, scratch, point, label, already):
     h, repo, after, parent, started = crashed_commit(driver, scratch, point, label)
+    killed_index(repo, label)
     done = h.call("resume", *grant(repo))
     succeeded(done, label)
     committed_once(h, repo, after, parent, "m", CHANGE, started, label, already=already)
     expect(repo.out("diff", "--cached", "--name-only") == "", label + " the index is in step")
     expect(repo.out("diff", "--name-only") == "other.txt", label + " other changes stay")
+    expect(not private_indexes(repo), label + " no private index stays %r" % private_indexes(repo))
 
 
 def case_crash_at_limit(driver, scratch):
@@ -591,8 +605,10 @@ def case_crash_then_user_commit(driver, scratch):
     ours = exact_commit(repo, after, parent, "m", started, "crash_then_user_commit")
     theirs = repo.foreign_commit("refs/heads/main")
     index = repo.index()
+    killed_index(repo, "crash_then_user_commit")
     done = h.call("resume", *grant(repo))
     succeeded(done, "crash_then_user_commit")
+    expect(not private_indexes(repo), "crash_then_user_commit: the contained commit clears the private index")
     expect(repo.tip() == theirs and len(repo.tokens()) == 1, "crash_then_user_commit: no second commit")
     expect(stored(h, commit_output(ours, "m", CHANGE, already=True)), "crash_then_user_commit reports the commit")
     expect(repo.index() == index, "crash_then_user_commit: the index is untouched")
@@ -606,6 +622,37 @@ def case_crash_then_switch(driver, scratch):
     done = h.call("resume", *grant(repo))
     expect(done.returncode == 1 and cause(done) == "ambiguous", "crash_then_switch is ambiguous " + describe(done))
     expect(repo.tip("main") == ours and repo.tip("other") == parent, "crash_then_switch: no commit on either branch")
+
+
+def case_crash_foreign_file(driver, scratch):
+    """Only the ticket's own plain file is cleared: another name and a link at
+    the ticket's name stay."""
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", "foreign_file")
+    own = killed_index(repo, "foreign_file")
+    other = own.with_name("noko-index-" + "0" * 32)
+    expect(other != own, "foreign_file: the unrelated name differs")
+    other.write_bytes(b"unrelated")
+    target = h.root / "target"
+    target.write_bytes(b"theirs")
+    own.unlink()
+    own.symlink_to(target)
+    done = h.call("resume", *grant(repo))
+    succeeded(done, "foreign_file")
+    expect(other.read_bytes() == b"unrelated", "foreign_file: the unrelated name stays")
+    expect(own.is_symlink() and target.read_bytes() == b"theirs", "foreign_file: the link and its target stay")
+
+
+def case_crash_live_writer(driver, scratch):
+    """While the private index is locked its writer may live: both files stay."""
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", "live_writer")
+    own = killed_index(repo, "live_writer")
+    held = own.read_bytes()
+    lock = own.with_name(own.name + ".lock")
+    lock.write_bytes(b"writer")
+    done = h.call("resume", *grant(repo))
+    succeeded(done, "live_writer")
+    expect(own.read_bytes() == held and lock.read_bytes() == b"writer", "live_writer: copy and lock stay")
+    expect(len(repo.tokens()) == 1, "live_writer: one commit")
 
 
 # ---------------------------------------------------------------- pauses
@@ -632,9 +679,8 @@ def paused_run(h, repo, plan, point, push, act, verb="run", env=None):
         os.kill(child.pid, signal.SIGCONT)
         out, err = child.communicate(timeout=TIMEOUT)
     finally:
-        if child.returncode is None:
-            child.kill()
-            child.communicate()
+        if not cs.reap(child):
+            expect(False, "the paused run at %s is not reaped" % point)
     return subprocess.CompletedProcess([], child.returncode, out, err)
 
 
@@ -886,6 +932,7 @@ def case_write_expired(driver, scratch, resume):
     what = "write_expired_resume" if resume else "write_expired"
     if resume:
         h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", what)
+        killed_index(repo, what)
     else:
         h = cs.Home(driver, scratch, what)
         repo = Repo(h)
@@ -1040,7 +1087,8 @@ def process(binary, scratch):
         cases += [(case_crash_commit, "git_before_update", "crash_before_update", False),
                   (case_crash_commit, "git_after_update", "crash_after_update", True),
                   (case_crash_commit, "git_after_sync", "crash_after_sync", True),
-                  (case_crash_at_limit,), (case_crash_then_user_commit,), (case_crash_then_switch,), (case_race,),
+                  (case_crash_at_limit,), (case_crash_then_user_commit,), (case_crash_foreign_file,),
+                  (case_crash_live_writer,), (case_crash_then_switch,), (case_race,),
                   (case_index_stage,), (case_index_foreign_lock,), (case_index_switch,), (case_crash_under_lock,),
                   (case_index_switch_compared,), (case_index_moved_tip,), (case_index_switch_resume,),
                   (case_index_refs_held,), (case_index_ref_lock,), (case_chained_compared,), (case_chained_resume,),
@@ -1058,8 +1106,7 @@ def process(binary, scratch):
         except Exception:
             expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.run_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records

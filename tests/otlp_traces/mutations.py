@@ -28,6 +28,9 @@ def stage(work, name):
     copy.mkdir(parents=True)
     shutil.copytree(ROOT / "odin", copy / "odin")
     shutil.copytree(ROOT / "tests" / "otlp_traces", copy / "tests" / "otlp_traces")
+    # check.py takes its job budget from the command harness.
+    (copy / "tests" / "command_steps").mkdir()
+    shutil.copy(ROOT / "tests" / "command_steps" / "children.py", copy / "tests" / "command_steps" / "children.py")
     (copy / "vendor").symlink_to(ROOT / "vendor")
     return copy
 

@@ -6,6 +6,7 @@ package main
 // refused or decoded before any file, catalog, store or process is opened.
 
 import directrun "../../directrun"
+import nl "../../nodecatalog/local"
 import pdfcli "../../pdfcli"
 import runhome "../../runhome"
 import runhost "../../runhost"
@@ -202,6 +203,59 @@ a_session_report_is_sent_whole_or_not_at_all :: proc(t: ^testing.T) {
 	r := Report_Record{broken_sink = true}
 	context.user_ptr = &r
 	testing.expect_value(t, default_session_at(home, {"list"}, {sink = record_sink}), 1)
+}
+
+// A node report is sent once and whole, or not at all. The private folder has no
+// sources of its own, so the rows are the built-in kinds.
+@(test)
+a_node_report_is_sent_whole_or_not_at_all :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	home, made := private_folder(t, &buf)
+	if !made {return}
+	roots := nl.Roots{cwd = home, home = home}
+
+	table := "ACTION ID" + "                               " + " TYPE\n" +
+		"agent" + "                                   " + " action\n" +
+		"fail" + "                                    " + " action\n" +
+		"literal" + "                                 " + " action\n" +
+		"pass" + "                                    " + " action\n"
+	Case :: struct {action: string, tail: []string, want: string}
+	cases := [?]Case {
+		{"list", {}, "agent\nfail\nliteral\npass\n"},
+		{"list", {"--output", "table"}, table},
+		{"list", {"--output", "json"}, `{"nodes":["agent","fail","literal","pass"]}` + "\n"},
+		{"search", {"a"}, "agent\nfail\nliteral\npass\n"},
+		{"search", {"ss", "--output", "table"}, "ACTION ID" + "                               " + " TYPE\n" +
+			"pass" + "                                    " + " action\n"},
+		{"search", {"a", "--output", "json"}, `{"nodes":["agent","fail","literal","pass"]}` + "\n"},
+		{"search", {"zzz", "--output", "json"}, `{"nodes":[]}` + "\n"},
+	}
+	for c in cases {
+		grown := 0
+		for fail in 1 ..= 32 {
+			r := Report_Record{fail = fail}
+			context.user_ptr = &r
+			code := node_catalog_at(c.action, c.tail, roots, {builder = {refuse_nth, &r}, sink = record_sink})
+			if r.refused {
+				testing.expectf(t, code != 0 && r.sends == 0, "%s %v allocation %d: exit %d, %d sends", c.action, c.tail, fail, code, r.sends)
+				grown = fail
+				continue
+			}
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, r.sends, 1)
+			testing.expect_value(t, string(r.text[:r.n]), c.want)
+			break
+		}
+		// The first allocation and at least one later growth were refused.
+		testing.expectf(t, grown >= 2, "%s %v: only %d allocations", c.action, c.tail, grown)
+	}
+	// An empty text report is a success that sends nothing.
+	r: Report_Record
+	context.user_ptr = &r
+	testing.expect_value(t, node_catalog_at("search", {"zzz"}, roots, {sink = record_sink}), 0)
+	testing.expect_value(t, r.sends, 0)
+	r = {broken_sink = true}
+	testing.expect_value(t, node_catalog_at("list", {}, roots, {sink = record_sink}), 1)
 }
 
 @(private = "file")

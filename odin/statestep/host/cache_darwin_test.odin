@@ -4,11 +4,11 @@ package statestephost
 
 import cache "../../cache"
 import policy "../../cachepolicy"
+import testdir "../../testdir"
 import workflowcache "../../workflowcache"
 import "core:mem"
 import "core:os"
 import "core:strings"
-import "core:sys/posix"
 import "core:testing"
 
 @(private = "file")
@@ -37,15 +37,8 @@ refuse_armed :: proc(
 @(test)
 a_cache_write_without_memory_for_its_answer_is_not_definite :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
-	base, resolved: [1024]u8
-	length := posix.confstr(posix.CS(65537), raw_data(base[:]), len(base))
-	if !testing.expect(t, length > 1 && length <= len(base)) {return}
-	real := posix.realpath(cstring(raw_data(base[:])), raw_data(resolved[:]))
-	if !testing.expect(t, real != nil) {return}
-	template := strings.concatenate({string(real), "/state-cache.XXXXXXXX\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(transmute([]u8)template))
-	if !testing.expect(t, made != nil) {return}
-	dir := string(made)
+	dir, made := testdir.make_private("state-cache", context.temp_allocator)
+	if !testing.expect_value(t, made, testdir.Made.Ok) {return}
 	defer os.remove_all(dir)
 
 	short: Short

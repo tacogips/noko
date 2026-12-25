@@ -94,3 +94,83 @@ spawn_checks_every_flag_before_the_fork :: proc(t: ^testing.T) {
 	close_fd(&g.status_rd)
 	testing.expect_value(t, open_descriptors(), before)
 }
+
+// One scripted read: the bytes, or the errno of a failure. Empty bytes and no
+// errno are the end of the output.
+@(private = "file")
+Scripted :: struct {data: string, error: c.int}
+
+@(private = "file")
+Script :: struct {
+	steps:     []Scripted,
+	at:        int,
+	got:       [64]u8,
+	n:         int,
+}
+
+@(private = "file")
+script_read :: proc(ctx: rawptr, fd: c.int, buf: []u8) -> int {
+	s := (^Script)(ctx)
+	// The last step repeats, so a script of interruptions never ends by itself.
+	step := s.steps[min(s.at, len(s.steps) - 1)]
+	s.at += 1
+	if step.error != 0 {
+		g_errno()^ = step.error
+		return -1
+	}
+	return copy(buf, step.data)
+}
+
+@(private = "file")
+script_send :: proc(ctx: rawptr, data: []u8) -> bool {
+	s := (^Script)(ctx)
+	s.n += copy(s.got[s.n:], data)
+	return true
+}
+
+@(private = "file")
+EIO :: 5
+
+// An interrupted read is not the end of the output, and a failed one never
+// passes for it: nothing here may report a prefix as the whole.
+@(test)
+output_loss_is_never_an_end :: proc(t: ^testing.T) {
+	Row :: struct {name: string, steps: []Scripted, whole: bool, reads: int, got: string}
+	rows := [?]Row{
+		{"end", {{"pre", 0}, {"fix", 0}, {}}, true, 3, "prefix"},
+		{"interrupted between", {{"pre", 0}, {error = EINTR}, {"fix", 0}, {}}, true, 4, "prefix"},
+		{"would block", {{"pre", 0}, {error = EAGAIN}}, true, 2, "pre"},
+		{"hard failure", {{"pre", 0}, {error = EIO}, {"fix", 0}, {}}, false, 2, "pre"},
+		{"failure at once", {{error = EIO}}, false, 1, ""},
+		{"interrupted for ever", {{"pre", 0}, {error = EINTR}}, false, 1 + EINTR_LIMIT + 1, "pre"},
+	}
+	for row in rows {
+		// The pipe descriptor is only a name for the script, except that it is
+		// closed at the end of the output, so it is a real one.
+		ends: [2]c.int
+		if !testing.expect(t, g_pipe(&ends) == 0) {return}
+		g_close(ends[1])
+		script := Script{steps = row.steps}
+		calls := Guard_Calls{ctx = &script, read = script_read, send = script_send}
+		g := Guard{child_in = -1, child_out = ends[0], status_rd = -1, calls = &calls}
+		// After the exit: the drain.
+		testing.expectf(t, drain_output(&g) == row.whole, "%s: drain", row.name)
+		testing.expectf(t, script.at == row.reads, "%s: %d reads", row.name, script.at)
+		testing.expectf(t, string(script.got[:script.n]) == row.got, "%s: %q", row.name, script.got[:script.n])
+		close_fd(&g.child_out)
+
+		// Before the exit: one forward at a time, as the poll loop calls it.
+		if !testing.expect(t, g_pipe(&ends) == 0) {return}
+		g_close(ends[1])
+		script = {steps = row.steps}
+		g.child_out = ends[0]
+		found: Output_Read
+		for _ in 0 ..< 8 {
+			_, found = forward_output(&g)
+			if found != .Moved {break}
+		}
+		testing.expectf(t, (found != .Lost) == row.whole, "%s: before the exit %v", row.name, found)
+		testing.expectf(t, string(script.got[:script.n]) == row.got, "%s: before the exit %q", row.name, script.got[:script.n])
+		close_fd(&g.child_out)
+	}
+}

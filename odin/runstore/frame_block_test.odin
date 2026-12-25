@@ -2,6 +2,7 @@
 package runstore
 
 import rs "../runstate"
+import "core:mem"
 import "core:testing"
 
 // Frame counts around one block and past several.
@@ -89,9 +90,31 @@ stage :: proc(summary: Summary, size: int, cancel: Cancel_Check = nil, ctx: rawp
 	return stage_append(0, 1, u64(size), summary, record, disk_transfer, cancel, ctx)
 }
 
+// The expected image of one run. false leaves nothing to release.
+@(private = "file")
+image_buffer :: proc(a: mem.Allocator) -> (^[IMAGE]u8, bool) {
+	image, err := new([IMAGE]u8, a)
+	return image, err == nil
+}
+
+@(private = "file")
+no_memory :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(test)
+a_refused_image_buffer_is_reported :: proc(t: ^testing.T) {
+	image, made := image_buffer(mem.Allocator{no_memory, nil})
+	testing.expect(t, !made && image == nil)
+}
+
 @(test)
 both_loops_move_a_block_of_frames_per_call :: proc(t: ^testing.T) {
-	want := new([IMAGE]u8)
+	want, made := image_buffer(context.allocator)
+	if !testing.expect(t, made) {return}
 	defer free(want)
 	for frames in ([?]int{0, 1, FRAME_BLOCK-1, FRAME_BLOCK, FRAME_BLOCK+1, MOST}) {
 		blocks := (frames+FRAME_BLOCK-1)/FRAME_BLOCK

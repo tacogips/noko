@@ -189,6 +189,125 @@ the_published_hash_survives_an_exhausted_allocator :: proc(t: ^testing.T) {
 	}
 }
 
+// A repeated ticket whose commit the branch holds: act_on is the production
+// branch behind scan and relate. From there no allocation succeeds. The stale
+// private index goes, and the outcome still names exactly that commit.
+@(test)
+a_resume_without_memory_keeps_the_confirmed_commit :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	index, private := path_in(dir, "index"), path_in(dir, "noko-index-0123")
+	defer {
+		for name in ([?]string{"index", "index.lock", "noko-index-0123", "noko-index-0123.lock"}) {
+			remove_file(path_in(dir, name))
+		}
+		posix.rmdir(cpath(dir))
+	}
+	testing.expect(t, write_private(index, transmute([]u8)string("old")))
+	HEX :: "1234567890abcdef1234567890abcdef12345678"
+	oid, good := gs.oid_parse(HEX)
+	if !testing.expect(t, good) {return}
+	repo := Repo{git_dir = dir, common_dir = dir}
+	for at_tip in ([2]bool{true, false}) {
+		testing.expect(t, write_private(private, transmute([]u8)string("stale")))
+		asked := 0
+		r := Run{a = mem.Allocator{refuse_memory, &asked}}
+		out: [512]u8
+		c := Commit_Run{
+			r = &r, at = {token = "0123", repeated = true}, repo = &repo, branch = "refs/heads/main",
+			in_ = {message = "m", files = {"a.txt"}}, out = out[:],
+		}
+		found := Scan{ok = true, entry = true, contained = true, at_tip = at_tip, chosen = oid}
+		size, p := act_on(&c, &found)
+		n, outcome := conclude(&c, size, p, out[:])
+		text := string(out[:n])
+		testing.expectf(t, strings.contains(text, `"commitHash":"` + HEX + `"`), "%s", text)
+		if at_tip {
+			testing.expect(t, asked > 0, "the sync was never reached")
+			testing.expect_value(t, outcome, Outcome.Refused)
+			testing.expectf(t, strings.contains(text, `"reason":"index_not_updated"`), "%s", text)
+		} else {
+			testing.expect_value(t, asked, 0)
+			testing.expect_value(t, outcome, Outcome.Done)
+			testing.expectf(t, strings.contains(text, `"status":"already-committed"`), "%s", text)
+		}
+		testing.expect(t, !exists(private), "the stale private index stayed")
+		testing.expect(t, !exists(path_in(dir, "noko-index-0123.lock")) && !exists(path_in(dir, "index.lock")))
+		data, read := read_bounded(index, 100, context.temp_allocator)
+		testing.expect(t, read == .Found && string(data) == "old")
+	}
+}
+
+@(private = "file")
+Rival :: struct {
+	lock:     cstring, // lifetime: temporary memory of the test
+	replace:  bool, // put a sentinel in place of the held lock
+	replaced: bool,
+	ran:      int,
+	entered:  bool, // the competing exclusive create succeeded
+}
+
+@(private = "file")
+rival :: proc(ctx: rawptr, point: File_Point, _: posix.FD) -> bool {
+	v := (^Rival)(ctx)
+	if point != .Stale {return true}
+	v.ran += 1
+	if v.replace {
+		if posix.unlink(v.lock) != .OK {return true}
+		fd := posix.open(v.lock, {.WRONLY, .CREAT, .EXCL, .CLOEXEC}, {.IRUSR, .IWUSR})
+		if fd >= 0 {
+			v.replaced = posix.write(fd, raw_data(string("theirs")), 6) == 6
+			posix.close(fd)
+		}
+		return true
+	}
+	fd := posix.open(v.lock, {.WRONLY, .CREAT, .EXCL, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd >= 0 {
+		v.entered = true
+		posix.close(fd)
+	}
+	return true
+}
+
+@(test)
+stale_removal_excludes_a_writer_and_needs_its_own_lock :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	private, lock := path_in(dir, "noko-index-0123"), path_in(dir, "noko-index-0123.lock")
+	defer {
+		remove_file(private)
+		remove_file(lock)
+		posix.rmdir(cpath(dir))
+	}
+	testing.expect(t, write_private(private, transmute([]u8)string("stale")))
+	v := Rival{lock = cpath(lock)}
+	remove_stale_private(private, lock, rival, &v)
+	testing.expect_value(t, v.ran, 1)
+	testing.expect(t, !v.entered, "a writer got in between the look and the removal")
+	testing.expect(t, !exists(private) && !exists(lock))
+	// The name is free again afterwards.
+	later, free := index_lock_take("", lock)
+	testing.expect(t, free)
+	index_lock_release(&later)
+
+	testing.expect(t, write_private(private, transmute([]u8)string("stale")))
+	before, after: posix.stat_t
+	testing.expect_value(t, posix.lstat(cpath(private), &before), posix.result.OK)
+	v = {lock = cpath(lock), replace = true}
+	remove_stale_private(private, lock, rival, &v)
+	testing.expect(t, v.ran == 1 && v.replaced)
+	testing.expect_value(t, posix.lstat(cpath(private), &after), posix.result.OK)
+	testing.expect(t, after.st_ino == before.st_ino && after.st_dev == before.st_dev)
+	data, found := read_bounded(private, 100, context.temp_allocator)
+	testing.expect(t, found == .Found && string(data) == "stale")
+	data, found = read_bounded(lock, 100, context.temp_allocator)
+	testing.expect(t, found == .Found && string(data) == "theirs")
+}
+
 @(test)
 a_ref_lock_is_exclusive_and_leaves_foreign_locks :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -374,6 +493,30 @@ drift_stopped :: proc(ctx: rawptr) -> bool {
 	return (^Drift)(ctx).stopped
 }
 
+// size bytes of a fixed pattern. false leaves nothing: an empty source would
+// let every copy of it pass.
+@(private = "file")
+patterned :: proc(size: int, a: mem.Allocator) -> ([]u8, bool) {
+	body, err := make([]u8, size, a)
+	if err != nil {return nil, false}
+	for &b, i in body {b = u8(i % 251)}
+	return body, true
+}
+
+@(private = "file")
+no_body :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(test)
+a_refused_copy_source_is_reported :: proc(t: ^testing.T) {
+	body, filled := patterned(3 * 32768 + 100, mem.Allocator{no_body, nil})
+	testing.expect(t, !filled && body == nil)
+}
+
 @(test)
 an_index_copy_is_bound_to_the_sampled_file :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
@@ -387,8 +530,8 @@ an_index_copy_is_bound_to_the_sampled_file :: proc(t: ^testing.T) {
 	}
 	// Three chunks of 32768 bytes and a rest.
 	SIZE :: 3 * 32768 + 100
-	body := make([]u8, SIZE, context.temp_allocator)
-	for &b, i in body {b = u8(i % 251)}
+	body, filled := patterned(SIZE, context.temp_allocator)
+	if !testing.expect(t, filled) {return}
 	for change in Change {
 		testing.expect(t, write_private(from, body))
 		testing.expect(t, write_private(other, body))

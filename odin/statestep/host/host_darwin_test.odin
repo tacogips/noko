@@ -3,6 +3,7 @@
 package statestephost
 
 import statestep ".."
+import testdir "../../testdir"
 import "base:intrinsics"
 import "core:mem"
 import "core:os"
@@ -10,24 +11,14 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-// A private state directory below the canonical user temporary directory. A
-// failure to make it fails the test.
+// A private state directory, in the temporary allocator. A failure to make it
+// fails the test.
 @(private = "file")
 state_dir :: proc(t: ^testing.T) -> (string, bool) {
-	base: [1024]u8
-	length := posix.confstr(posix.CS(USER_TEMP_DIR), raw_data(base[:]), len(base))
-	if !testing.expect(t, length > 1 && length <= len(base)) {return "", false}
-	resolved: [1024]u8
-	real := posix.realpath(cstring(raw_data(base[:])), raw_data(resolved[:]))
-	if !testing.expect(t, real != nil) {return "", false}
-	template := strings.concatenate({string(real), "/state-host.XXXXXXXX\x00"}, context.temp_allocator)
-	made := posix.mkdtemp(raw_data(transmute([]u8)template))
-	testing.expect(t, made != nil)
-	return string(made), made != nil
+	dir, made := testdir.make_private("state-host", context.temp_allocator)
+	testing.expectf(t, made == .Ok, "state directory: %v", made)
+	return dir, made == .Ok
 }
-
-@(private = "file")
-USER_TEMP_DIR :: 65537
 
 @(private = "file")
 Run :: struct {
@@ -37,17 +28,21 @@ Run :: struct {
 }
 
 @(private = "file")
-step :: proc(dir: string, op: statestep.Op, config: string, input := "", allow: []statestep.Allowance = nil, limit := 65_536, stop := Stop{}, a := context.allocator) -> Run {
+step :: proc(dir: string, op: statestep.Op, config: string, input := "", allow: []statestep.Allowance = nil, limit := 65_536, stop := Stop{}, a := context.allocator, now: ^i64 = nil) -> Run {
 	r := Request {
 		op = op, config = config, input = input, dir = dir, workflow = "flow", node = "n", step = "s",
 		allow = allow, limit = limit, stop = stop,
 	}
+	if now != nil {r.now_ms, r.now_data = read_clock, now}
 	digits := "0123456789abcdef"
 	for &c, i in r.request_id {c = digits[i % 16]}
 	out := make([]u8, max(limit, MIN_OUT), context.temp_allocator)
 	n, o := execute(r, out, a)
 	return {n, o, string(out[:n])}
 }
+
+@(private = "file")
+read_clock :: proc(data: rawptr) -> i64 {return (^i64)(data)^}
 
 @(private = "file")
 refused :: proc(op, reason: string) -> string {
@@ -163,7 +158,17 @@ cache_and_memory_writes_and_reads :: proc(t: ^testing.T) {
 	if !ok {return}
 	defer os.remove_all(dir)
 	put_config := `{"cacheId":"c","key":"k","fetchedAt":"2026-01-01T00:00:00Z","payload":{"a":1}}`
-	testing.expect_value(t, step(dir, .Cache_Put, put_config).o, Outcome.Done)
+	// fetchedAt is 1_767_225_600 s, and the default time to live is 86_400 s.
+	now := i64(1_767_225_600_000 + 86_399_000)
+	testing.expect_value(t, step(dir, .Cache_Put, put_config, now = &now).o, Outcome.Done)
+	hit := step(dir, .Cache_Get, `{"cacheId":"c","key":"k"}`, now = &now)
+	testing.expect_value(t, hit.o, Outcome.Done)
+	testing.expectf(t, strings.contains(hit.text, `"status":"hit"`), "just inside the time to live: %s", hit.text)
+	// At the cutoff the same put is expired and refused.
+	now += 1_000
+	late := step(dir, .Cache_Put, put_config, now = &now)
+	testing.expect_value(t, late.o, Outcome.Failed)
+	testing.expect_value(t, late.text, refused("noko/cache-put", "config"))
 	testing.expect_value(t, step(dir, .Cache_Maintain, `{"cacheIds":["c"]}`).text, refused("noko/cache-maintain", "denied"))
 	saved := step(dir, .Memory_Save, `{"payload":{"text":"remember-this"}}`)
 	testing.expect_value(t, saved.o, Outcome.Done)

@@ -247,7 +247,12 @@ step, wave and item (u32le each). The attempt number is left out on purpose: eve
     does, require HEAD to name BRANCH at C while they are held, and rename the copy over the index. No lock is waited
     for, none of another writer is touched and no ref is written. A failure is `index_not_updated`, and its evidence
     holds the commit hash, because the commit exists.
-17. Remove the private index on every path.
+17. Remove the private index on every path. A kill skips this, so a later attempt that finds the ticket's commit (steps
+    3 and 16) removes `noko-index-TOKEN` before it syncs. It first creates `noko-index-TOKEN.lock` exclusively, without
+    waiting, and holds it until the file is gone, so no git writer can replace the file in between. It leaves the file
+    when that lock exists (a git writer may still be at work), when the lock is no longer the one it made, and when the
+    name is not a regular file of this user with one link. This cleanup needs no memory and never changes the outcome
+    of the step. A kill while the lock is held leaves the lock, and every later attempt then leaves both files.
 
 The worktree is never written.
 

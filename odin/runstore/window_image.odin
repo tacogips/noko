@@ -100,13 +100,7 @@ window_key_ok :: proc "contextless" (key: rs.Key, pin: Window_Pin) -> bool {
 @(private)
 scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u64, contract: Contract, mode: Image_Mode, pin: ^Window_Pin) -> (next: Digest, record: rs.Record, ok: bool) {
 	if !format_valid(contract, mode, header.monitored, header.commands) {return {}, {}, false}
-	digest: Digest
-	good: bool
-	if mode == .Window {
-		digest, good = verify_frame_version(frame, previous, IMAGE_VERSION_WINDOW)
-	} else {
-		digest, good = verify_frame_envelope(frame, previous, contract)
-	}
+	digest, good := verify_mode_frame(frame, previous, contract, mode)
 	if !good {return {}, {}, false}
 	body, decoded := read_record_body(frame[14:1056], contract)
 	if !decoded || body.identity != header.identity || body.expected != revision-1 || body.revision != revision {return {}, {}, false}
@@ -115,6 +109,13 @@ scan_frame :: proc(frame: []u8, previous: Digest, header: rs.Header, revision: u
 	if body.terminal.cause != .None && !canonical_terminal(body.terminal, header, revision, moved) {return {}, {}, false}
 	pin^ = moved
 	return digest, body, true
+}
+
+// The envelope and chain digest of one frame of an image of this mode.
+@(private)
+verify_mode_frame :: proc(frame: []u8, previous: Digest, contract: Contract, mode: Image_Mode) -> (digest: Digest, ok: bool) {
+	if mode == .Window {return verify_frame_version(frame, previous, IMAGE_VERSION_WINDOW)}
+	return verify_frame_envelope(frame, previous, contract)
 }
 
 // The decisive closure of a canonical window overflow, or false. A successful

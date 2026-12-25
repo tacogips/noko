@@ -15,6 +15,7 @@ import json
 import os
 from pathlib import Path
 import re
+import selectors
 import signal
 import socket
 import subprocess
@@ -23,10 +24,12 @@ import tempfile
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from collections import namedtuple
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests" / "command_steps"))
+from children import run_jobs  # noqa: E402
 TIMEOUT = 1800
 SECRET = "canary-secret-value-6f1d0c9a"
 CANARY = b"canary"
@@ -47,6 +50,74 @@ def expect(condition, what):
 
 def describe(done):
     return "rc=%s out=%s err=%s" % (done.returncode, done.stdout[-400:], done.stderr[-400:])
+
+
+# ---------------------------------------------------------------- children
+
+Drained = namedtuple("Drained", "out err first running stalled")
+
+
+def drain(child, deadline):
+    """Reads both pipes of `child` together until they close and the child ends,
+    under one monotonic deadline that the caller sets at the launch. `first` is
+    when the first whole line of stdout had arrived, or None, and `running`
+    whether the child had not ended then. At the deadline only this child is
+    killed and `stalled` is set. The child is reaped on every return."""
+    got = {child.stdout: bytearray(), child.stderr: bytearray()}
+    first, running, stalled = None, False, True
+    try:
+        with selectors.DefaultSelector() as ready:
+            for pipe in got:
+                ready.register(pipe.fileno(), selectors.EVENT_READ, pipe)
+            while ready.get_map() and time.monotonic() < deadline:
+                for key, _ in ready.select(max(0, deadline - time.monotonic())):
+                    data = os.read(key.fd, 65536)
+                    if not data:
+                        ready.unregister(key.fd)
+                        continue
+                    got[key.data] += data
+                    if first is None and key.data is child.stdout and b"\n" in data:
+                        first, running = time.monotonic(), child.poll() is None
+            if not ready.get_map():
+                try:
+                    child.wait(timeout=max(0, deadline - time.monotonic()))
+                    stalled = False
+                except subprocess.TimeoutExpired:
+                    pass
+    finally:
+        if child.poll() is None:
+            child.kill()
+        child.wait(timeout=30)
+        for pipe in got:
+            pipe.close()
+    out, err = (bytes(got[pipe]).decode("utf-8", "replace") for pipe in got)
+    return Drained(out, err, first, running, stalled)
+
+
+def drain_controls():
+    """The reader of the collector fault case against children that misbehave."""
+    def run(program, limit):
+        started = time.monotonic()
+        child = subprocess.Popen([sys.executable, "-B", "-c", program], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        got = drain(child, started + limit)
+        ended = time.monotonic()
+        expect(child.returncode is not None, "drain control leaves no child")
+        return got, child.returncode, ended - started, (ended - got.first if got.first else None)
+
+    for what, program in (("a partial line", "import sys, time; sys.stdout.write('half'); sys.stdout.flush(); "
+                                             "time.sleep(100)"),
+                          ("silence", "import time; time.sleep(100)")):
+        got, code, spent, _ = run(program, 3)
+        expect(got.stalled and got.first is None and code == -signal.SIGKILL and spent < 20,
+               "drain control: %s is a bounded failure %r %r %.1f" % (what, got.stalled, code, spent))
+    size = 4 * 1024 * 1024
+    got, code, _, _ = run("import sys; sys.stderr.write('e' * %d); sys.stderr.flush(); print('line')" % size, 300)
+    expect(not got.stalled and code == 0 and got.out == "line\n" and len(got.err) == size,
+           "drain control: a full stderr does not hold stdout back %r %r" % (got.stalled, len(got.err)))
+    got, code, _, after = run("import time; print('line', flush=True); time.sleep(3)", 300)
+    expect(not got.stalled and code == 0 and got.out == "line\n" and got.running and after is not None and after >= 2,
+           "drain control: the first line is timed before the exit %r %r" % (got.running, after))
 
 
 # ---------------------------------------------------------------- receiver
@@ -362,20 +433,17 @@ def case_collector_faults(binary, scratch):
                 h = Home(binary, scratch, "fault_" + name)
                 url = r.url() if mode else "http://127.0.0.1:%d" % closed_port()
                 argv = h.argv("run", [*h.grant(), h.plan(shell("exit 0"))])
-                child = subprocess.Popen(argv, env=h.env({"NOKO_OTEL_ENDPOINT": url}), cwd=h.root, text=True,
+                started = time.monotonic()
+                child = subprocess.Popen(argv, env=h.env({"NOKO_OTEL_ENDPOINT": url}), cwd=h.root,
                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-                try:
-                    # The result is complete before anything waits for the collector.
-                    first = child.stdout.readline()
-                    printed = time.monotonic()
-                    running = child.poll() is None
-                    out, err = child.communicate(timeout=TIMEOUT)
-                finally:
-                    if child.poll() is None:
-                        child.kill()
-                        child.wait()
-                waited = time.monotonic() - printed
-                done = subprocess.CompletedProcess(argv, child.returncode, first + out, err)
+                got = drain(child, started + TIMEOUT)
+                ended = time.monotonic()
+                expect(not got.stalled and got.first is not None, "fault %s ends with a result" % name)
+                # The result is complete before anything waits for the collector.
+                running = got.running
+                waited = ended - got.first if got.first else 0
+                err = got.err
+                done = subprocess.CompletedProcess(argv, child.returncode, got.out, err)
                 expect(done.returncode == 0 and cause(done) == "succeeded", "fault %s run %s" % (name, describe(done)))
                 expect(err == LOSS % (3, 3, reason), "fault %s line %r" % (name, err))
                 if name == "never":
@@ -556,6 +624,7 @@ def case_by_name(noko, scratch):
 # ---------------------------------------------------------------- source
 
 def source():
+    drain_controls()
     hooked = {}
     variables = {}
     for path in sorted((ROOT / "odin").rglob("*.odin")):
@@ -599,8 +668,7 @@ def run_cases(binary, scratch, names):
         except Exception:
             expect(False, "case %s raised %s" % (name, traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, names))
+    run_jobs(one, names)
 
 
 def main():

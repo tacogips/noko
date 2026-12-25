@@ -47,6 +47,9 @@ Request :: struct {
 	limit:                          int,
 	stop:                           Stop,
 	link:                           Route_Link,
+	// The cache's clock, borrowed for the call. nil in production: the system clock.
+	now_ms:                         proc(data: rawptr) -> i64,
+	now_data:                       rawptr, // lifetime: the caller's, for one execute
 }
 
 Outcome :: enum u8 {Done, Failed, Lost, Stopped, No_Memory}

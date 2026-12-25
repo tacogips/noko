@@ -64,8 +64,12 @@ state_request_ok :: proc(req: Request) -> bool {
 	if !step_modes_ok(req) || !root_spelling_ok(g.dir) || g.n < 0 || g.n > len(g.allow) {
 		return false
 	}
+	// The rules parse_allow and strip_state apply to argv.
 	for k in 0 ..< g.n {
-		if g.allow[k].name == "" {return false}
+		entry := g.allow[k]
+		if !statestep.allow_name_valid(entry.kind, entry.name) || statestep.allowed(g.allow[:k], entry.kind, entry.name) {
+			return false
+		}
 	}
 	return true
 }

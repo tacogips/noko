@@ -14,6 +14,7 @@ Everything runs below SCRATCH with its own HOME. No provider, network or user
 file is touched."""
 import base64
 import codecs
+import contextlib
 import hashlib
 import io
 import json
@@ -28,7 +29,6 @@ import tempfile
 import threading
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -36,6 +36,8 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(HERE))
+from children import reap, run_jobs  # noqa: E402
 FIXTURES = HERE / "fixtures"
 RECORDER = str(HERE / "recorder.py")
 PYTHON = sys.executable
@@ -43,6 +45,8 @@ BASE_COMMIT = "87ed07e355545334e789edacbd412ef755b715f1"
 TIMEOUT = 1800
 SECRET = "canary-6f1d0c9a-secret"
 KEEP, ESCAPED_ROOM, CAPTURE = 4097, 3936, 4097 + 4096
+# Seconds a case waits for the marker of the program it started.
+MARKER_SECONDS = 60
 
 LOCK = threading.Lock()
 checks = 0
@@ -182,8 +186,7 @@ def pure(consumer, scratch):
         if secrets:
             expect(SECRET[:6].encode() not in got.stdout and b"abcdefgh" not in got.stdout, name + " leaks")
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, enumerate(cases)))
+    run_jobs(one, enumerate(cases))
     guard_cases(consumer, work)
 
 
@@ -280,6 +283,57 @@ def guard_cases(consumer, work):
         owner.kill()
         owner.wait(timeout=TIMEOUT)
     expect(group_gone([leader]), "owner loss with a full input pipe leaves no process")
+
+
+def recorded_pids(log):
+    """The PID of the first complete record of a recorder log, as a list; empty
+    when there is none. The log is created before its line is written."""
+    try:
+        line, newline, _ = log.read_text().partition("\n")
+        pid = json.loads(line)["pid"] if newline else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
+    return [pid] if type(pid) is int and pid > 1 else []
+
+
+def marked_pids(marker):
+    """The two tracked PIDs of a complete stubborn marker; empty otherwise."""
+    try:
+        words = marker.read_text().split()
+    except (OSError, ValueError):
+        return []
+    if len(words) != 3 or not all(w.isascii() and w.isdigit() and int(w) > 1 for w in words):
+        return []
+    return [int(words[0]), int(words[1])]
+
+
+def wait_pids(read, path):
+    end = time.monotonic() + MARKER_SECONDS
+    while True:
+        found = read(path)
+        if found:
+            return found
+        if time.monotonic() > end:
+            raise RuntimeError("no " + str(path))
+        time.sleep(0.02)
+
+
+@contextlib.contextmanager
+def owned_driver(child, known, recorded, what):
+    """Owns a driver from its launch. `known` takes the PIDs of its programs as
+    the case learns them; recorded() names those of complete private records.
+    On every path the driver is reaped first and then every known process must
+    be gone. A failure of this cleanup is reported and replaces nothing."""
+    try:
+        yield
+    finally:
+        try:
+            expect(reap(child), what + ": the driver is reaped")
+            known.extend(pid for pid in recorded() if pid not in known)
+            if known:
+                expect(group_gone(known), what)
+        except Exception:
+            expect(False, "%s: cleanup raised %s" % (what, traceback.format_exc()[-800:]))
 
 
 # ---------------------------------------------------------------- runs
@@ -511,8 +565,10 @@ def case_stopping(binary, scratch, how):
     flags = ["--deadline-ms", "30000"] if how == "run_deadline" else []
     child = subprocess.Popen(h.argv("run", [*h.grant(), *flags, plan]), env=h.env(None), cwd=h.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    try:
-        group = [int(x) for x in wait_file(pids).split()]
+    group = []
+    with owned_driver(child, group, lambda: marked_pids(pids) + recorded_pids(h.log),
+                      how + " ends the whole process group"):
+        group.extend(wait_pids(marked_pids, pids))
         if how == "cancel":
             expect(h.call("cancel").returncode in (0, 1), "cancel is accepted")
         elif how == "sigint":
@@ -520,11 +576,7 @@ def case_stopping(binary, scratch, how):
         elif how == "sigkill":
             child.send_signal(signal.SIGKILL)
         out, err = child.communicate(timeout=TIMEOUT)
-    finally:
-        if child.poll() is None:
-            child.kill()
     done = subprocess.CompletedProcess([], child.returncode, out, err)
-    expect(group_gone(group[:2]), how + " ends the whole process group")
     if how == "step_timeout":
         result = (view(done).get("commandFailures") or [{}])[0].get("result", {})
         expect(cause(done) == "failed" and result.get("status") == "timed_out", how + " " + describe(done))
@@ -584,11 +636,11 @@ def case_crash_running(binary, scratch, repeatable):
     plan = h.plan(h.recorder("sleep", 15, "say", "done", output="stdout", repeatable=repeatable))
     child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(None), cwd=h.root,
                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wait_file(h.log)
-    child.kill()
-    child.wait(timeout=TIMEOUT)
-    pid = h.starts()[0]["pid"]
-    expect(group_gone([pid]), "the command dies with its owner")
+    group = []
+    with owned_driver(child, group, lambda: recorded_pids(h.log), "the command dies with its owner"):
+        group.extend(wait_pids(recorded_pids, h.log))
+        child.kill()
+        child.wait(timeout=TIMEOUT)
     done = h.call("resume", *h.grant())
     if repeatable:
         expect(cause(done) == "succeeded" and len(h.starts()) == 2, "a repeatable command repeats " + describe(done))
@@ -666,13 +718,14 @@ def case_secret(binary, scratch, killed):
     if killed:
         child = subprocess.Popen(h.argv("run", [*h.grant(), plan]), env=h.env(env), cwd=h.root,
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        wait_file(h.log)
-        listing = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT).stdout
-        child.kill()
-        out, err = child.communicate(timeout=TIMEOUT)
+        group = []
+        with owned_driver(child, group, lambda: recorded_pids(h.log), "the killed secret run leaves nothing"):
+            group.extend(wait_pids(recorded_pids, h.log))
+            listing = subprocess.run(["/bin/ps", "-axo", "command="], capture_output=True, timeout=TIMEOUT).stdout
+            child.kill()
+            out, err = child.communicate(timeout=TIMEOUT)
         after = h.call("resume", *h.grant(), env=env)
         output = out + err + (after.stdout + after.stderr).encode() + listing
-        expect(group_gone([h.starts()[0]["pid"]]), "the killed secret run leaves nothing")
     else:
         done = h.run(plan, env=env)
         status = h.call("status")
@@ -704,8 +757,7 @@ def process(binary, scratch):
         except Exception:
             expect(False, "%s%r raised %s" % (case[0].__name__, case[1:], traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    run_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- surfaces

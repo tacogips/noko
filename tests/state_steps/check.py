@@ -29,7 +29,6 @@ import subprocess
 import sys
 import tempfile
 import traceback
-from concurrent.futures import ThreadPoolExecutor
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -202,8 +201,7 @@ def pure(consumer, scratch):
         expect(got.returncode == 0 and seen == want,
                "sequence %d: rc=%d got %r want %r" % (index, got.returncode, seen[:3], want[:3]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, enumerate(sequences)))
+    cs.run_jobs(one, enumerate(sequences))
 
 
 # ---------------------------------------------------------------- process
@@ -453,8 +451,7 @@ def process(binary, scratch):
         except Exception:
             expect(False, "%s raised %s" % (case.__name__, traceback.format_exc()[-800:]))
 
-    with ThreadPoolExecutor(3) as pool:
-        list(pool.map(one, cases))
+    cs.run_jobs(one, cases)
 
 
 # ---------------------------------------------------------------- records

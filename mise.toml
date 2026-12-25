@@ -6538,7 +6538,7 @@ python -B "$deps" odin/runhost --require odin/telemetry/export --forbid odin/cmd
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for row in telemetry:7 telemetry/export:4 runhost:3; do
+  for row in telemetry:7 telemetry/export:5 runhost:3; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$work/$mode/$label.XXXXXXXX")
     mkdir "$fixture/.raven"
@@ -6720,7 +6720,7 @@ python -B "$deps" odin/runhost --require odin/stepgrant --require odin/statestep
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for suite in cachepolicy statestep statestep/host workflowcache flowplan flowplan/local runstate; do
+  for suite in cachepolicy statestep statestep/host testdir workflowcache flowplan flowplan/local runstate; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
   for row in flowrun:1 runhost:6; do
