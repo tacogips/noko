@@ -146,7 +146,7 @@ detail_projection_refuses_hostile_parts_and_bad_identities :: proc(t: ^testing.T
 		want:  Status,
 	} {
 		{"another message", `{"id":"m2","threadId":"t1","snippet":"s"}`, .Bad_Response},
-		{"missing snippet", `{"id":"m1","threadId":"t1"}`, .Bad_Response},
+		{"snippet is not text", `{"id":"m1","threadId":"t1","snippet":7}`, .Bad_Response},
 		{"empty thread", `{"id":"m1","threadId":"","snippet":"s"}`, .Bad_Response},
 		{"payload is not an object", `{"id":"m1","threadId":"t1","snippet":"s","payload":7}`, .Bad_Response},
 		{"one part id twice", with_parts(strings.concatenate({one_part("1", `"filename":"a"`), ",", one_part("1", `"filename":"b"`)}, context.temp_allocator)), .Bad_Response},
@@ -164,11 +164,7 @@ detail_projection_refuses_hostile_parts_and_bad_identities :: proc(t: ^testing.T
 		{"size above the count ceiling", with_parts(one_part("1", `"filename":"a","body":{"size":2147483648}`)), .Bad_Response},
 		{"body is not an object", with_parts(one_part("1", `"filename":"a","body":7`)), .Bad_Response},
 		{"filename is not text", with_parts(one_part("1", `"filename":7`)), .Bad_Response},
-		{"filename with a NUL", with_parts(one_part("1", `"filename":"a\u0000b"`)), .Bad_Response},
 		{"filename with invalid encoding", with_parts(one_part("1", "\"filename\":\"\xff\"")), .Bad_Response},
-		{"filename above the cap", with_parts(one_part("1", strings.concatenate({`"filename":"`, strings.repeat("f", MAX_FILENAME + 1, context.temp_allocator), `"`}, context.temp_allocator))), .Bad_Response},
-		{"mime with a space", with_parts(one_part("1", `"filename":"a","mimeType":"text/ plain"`)), .Bad_Response},
-		{"mime above the cap", with_parts(one_part("1", strings.concatenate({`"filename":"a","mimeType":"`, strings.repeat("m", MAX_MIME + 1, context.temp_allocator), `"`}, context.temp_allocator))), .Bad_Response},
 		{"mime is not text", with_parts(one_part("1", `"filename":"a","mimeType":7`)), .Bad_Response},
 		{"part without an id", with_parts(`{"filename":"a"}`), .Bad_Response},
 		{"parts is not an array", with_parts(one_part("1", `"filename":"a","parts":{}`)), .Bad_Response},
@@ -192,6 +188,22 @@ detail_projection_refuses_hostile_parts_and_bad_identities :: proc(t: ^testing.T
 	huge := make([]u8, MAX_DETAIL + 1, context.temp_allocator)
 	_, _, limit := project_detail(huge, "m1", context.temp_allocator)
 	testing.expect_value(t, limit, Status.Limit)
+	// What real mail carries is shortened or dropped instead of refused.
+	bare, _, bare_st := project_detail(as_bytes(`{"id":"m1","threadId":"t1"}`), "m1", context.temp_allocator)
+	testing.expect(t, bare_st == .Ok && bare.snippet == "")
+	kept := [?]struct {
+		rest, name, mime: string,
+	} {
+		{`"filename":"a\u0000b"`, "a", ""},
+		{strings.concatenate({`"filename":"`, strings.repeat("f", MAX_FILENAME + 1, context.temp_allocator), `"`}, context.temp_allocator), strings.repeat("f", MAX_FILENAME, context.temp_allocator), ""},
+		{`"filename":"a","mimeType":"text/ plain"`, "a", ""},
+		{strings.concatenate({`"filename":"a","mimeType":"`, strings.repeat("m", MAX_MIME + 1, context.temp_allocator), `"`}, context.temp_allocator), "a", ""},
+	}
+	for c in kept {
+		_, parts, st := project_detail(as_bytes(with_parts(one_part("1", c.rest))), "m1", context.temp_allocator)
+		testing.expectf(t, st == .Ok && len(parts) == 1, "%s: got %v", c.rest, st)
+		if len(parts) == 1 {testing.expectf(t, parts[0].filename == c.name && parts[0].mime == c.mime, "%s: got %q %q", c.rest, parts[0].filename, parts[0].mime)}
+	}
 	// The limits themselves are accepted, and so is the ordinary part that the
 	// escaped key case above spells with an escape.
 	for body in ([]string{nested_body(MAX_PART_DEPTH), sibling_body(MAX_PARTS - 1), with_parts(`{"filename":"a","partId":"1"}`)}) {

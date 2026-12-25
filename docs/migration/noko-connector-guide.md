@@ -132,7 +132,8 @@ once more with `rejected = lease.generation`. The store is
 
 ## Not there yet
 
-Only Google has a sign-in and commands to list and revoke accounts. The shipped
-`noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
-and there is no Docs or Calendar connector (N36, N38). Linux and Windows report
+Only Google has a sign-in and commands to list and revoke accounts. `noko gmail`
+reads and collects mail with it on macOS (N34, `noko-gmail-read.md`); its gate
+`verify:gmail-read` has not been run yet and nothing was checked against Google.
+There is no Docs or Calendar connector (N36, N38). Linux and Windows report
 `Unsupported`.

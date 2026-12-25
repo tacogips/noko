@@ -59,17 +59,17 @@ thread_body :: proc(n: int) -> string {
 
 @(test)
 route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
-	testing.expect_value(t, profile_target(context.temp_allocator), "/gmail/v1/users/me/profile?fields=messagesTotal%2CthreadsTotal")
-	testing.expect_value(t, labels_target(context.temp_allocator), "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%29")
+	testing.expect_value(t, profile_target(context.temp_allocator), "/gmail/v1/users/me/profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId")
+	testing.expect_value(t, labels_target(context.temp_allocator), "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29")
 	thread, thread_ok := thread_target("thread-1", context.temp_allocator)
 	testing.expect(t, thread_ok)
-	testing.expect_value(t, thread, "/gmail/v1/users/me/threads/thread-1?format=minimal&fields=id%2Cmessages%28id%2CthreadId%29")
+	testing.expect_value(t, thread, "/gmail/v1/users/me/threads/thread-1?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29")
 	plain, plain_ok := threads_target(25, "", "", false, context.temp_allocator)
 	testing.expect(t, plain_ok)
-	testing.expect_value(t, plain, "/gmail/v1/users/me/threads?maxResults=25&fields=threads%28id%29%2CnextPageToken")
+	testing.expect_value(t, plain, "/gmail/v1/users/me/threads?maxResults=25&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
 	paged, paged_ok := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
 	testing.expect(t, paged_ok)
-	testing.expect_value(t, paged, "/gmail/v1/users/me/threads?maxResults=2&pageToken=tok%20en&q=a%26b&fields=threads%28id%29%2CnextPageToken")
+	testing.expect_value(t, paged, "/gmail/v1/users/me/threads?maxResults=2&pageToken=tok%20en&q=a%26b&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
 	attachment, attachment_ok := attachment_target("m1", "a-1", context.temp_allocator)
 	testing.expect(t, attachment_ok)
 	testing.expect_value(t, attachment, "/gmail/v1/users/me/messages/m1/attachments/a-1?fields=size%2Cdata")
@@ -143,11 +143,11 @@ duplicate_keys_escapes_and_depth_are_refused_before_decoding :: proc(t: ^testing
 }
 
 @(test)
-profile_projection_keeps_two_counts_and_nothing_else :: proc(t: ^testing.T) {
+profile_projection_keeps_the_four_selected_fields :: proc(t: ^testing.T) {
 	out := fresh()
-	good := `{"messagesTotal":10,"threadsTotal":4,"emailAddress":"person@example.invalid","historyId":"9"}`
+	good := `{"messagesTotal":10,"threadsTotal":4,"emailAddress":"person@example.invalid","historyId":"9","other":1}`
 	testing.expect_value(t, project_profile(as_bytes(good), &out), Status.Ok)
-	testing.expect_value(t, strings.to_string(out), `{"messagesTotal":10,"threadsTotal":4}`)
+	testing.expect_value(t, strings.to_string(out), `{"emailAddress":"person@example.invalid","messagesTotal":10,"threadsTotal":4,"historyId":"9"}`)
 	strings.builder_reset(&out)
 	edge := `{"messagesTotal":2147483647,"threadsTotal":0}`
 	testing.expect_value(t, project_profile(as_bytes(edge), &out), Status.Ok)
@@ -164,6 +164,13 @@ profile_projection_keeps_two_counts_and_nothing_else :: proc(t: ^testing.T) {
 		{"missing count", `{"messagesTotal":1}`},
 		{"duplicate key", `{"messagesTotal":1,"messagesTotal":2,"threadsTotal":1}`},
 		{"not an object", `[]`},
+		{"address without an at", `{"messagesTotal":1,"threadsTotal":1,"emailAddress":"abc"}`},
+		{"address with two", `{"messagesTotal":1,"threadsTotal":1,"emailAddress":"a@b@c"}`},
+		{"address with a space", `{"messagesTotal":1,"threadsTotal":1,"emailAddress":"a @c"}`},
+		{"numeric address", `{"messagesTotal":1,"threadsTotal":1,"emailAddress":7}`},
+		{"history with a letter", `{"messagesTotal":1,"threadsTotal":1,"historyId":"9a"}`},
+		{"history of 21 digits", `{"messagesTotal":1,"threadsTotal":1,"historyId":"123456789012345678901"}`},
+		{"numeric history", `{"messagesTotal":1,"threadsTotal":1,"historyId":9}`},
 	}
 	for c in cases {
 		check_refused(t, c.label, project_profile(as_bytes(c.body), &out), .Bad_Response, &out)
@@ -177,7 +184,11 @@ labels_projection_keeps_ids_and_names_only :: proc(t: ^testing.T) {
 	out := fresh()
 	good := `{"labels":[{"id":"INBOX","name":"Inbox","type":"system"},{"id":"Label_1","name":"Work é","color":{"x":1}}]}`
 	testing.expect_value(t, project_labels(as_bytes(good), &out), Status.Ok)
-	testing.expect_value(t, strings.to_string(out), `{"labels":[{"id":"INBOX","name":"Inbox"},{"id":"Label_1","name":"Work é"}]}`)
+	testing.expect_value(t, strings.to_string(out), `{"labels":[{"id":"INBOX","name":"Inbox","type":"system"},{"id":"Label_1","name":"Work é"}]}`)
+	strings.builder_reset(&out)
+	full := `{"labels":[{"id":"a","name":"x","type":"user","messageListVisibility":"show","labelListVisibility":"labelShow","color":{"textColor":"#000000","backgroundColor":"#A1b2C3"}}]}`
+	testing.expect_value(t, project_labels(as_bytes(full), &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), full)
 	strings.builder_reset(&out)
 	testing.expect_value(t, project_labels(as_bytes(`{}`), &out), Status.Ok)
 	testing.expect_value(t, strings.to_string(out), `{"labels":[]}`)
@@ -207,6 +218,10 @@ labels_projection_keeps_ids_and_names_only :: proc(t: ^testing.T) {
 		{"duplicate key in an item", `{"labels":[{"id":"a","id":"b","name":"x"}]}`},
 		{"escaped key", `{"labels":[{"` + JSON_U + `0069d":"a","name":"x"}]}`},
 		{"escaped key for name", `{"labels":[{"id":"a","na` + JSON_U + `006de":"x"}]}`},
+		{"type with a digit", `{"labels":[{"id":"a","name":"x","type":"a1"}]}`},
+		{"numeric visibility", `{"labels":[{"id":"a","name":"x","labelListVisibility":1}]}`},
+		{"short colour", `{"labels":[{"id":"a","name":"x","color":{"textColor":"#000"}}]}`},
+		{"colour is not an object", `{"labels":[{"id":"a","name":"x","color":"#000000"}]}`},
 	}
 	for c in cases {
 		check_refused(t, c.label, project_labels(as_bytes(c.body), &out), .Bad_Response, &out)
@@ -225,7 +240,11 @@ thread_projection_binds_every_message_to_the_thread :: proc(t: ^testing.T) {
 	// Different message ids in one thread are all kept, in provider order.
 	good := `{"id":"t1","historyId":"1","messages":[{"id":"m1","threadId":"t1","labelIds":["INBOX"]},{"id":"m2","threadId":"t1"}]}`
 	testing.expect_value(t, project_thread(as_bytes(good), "t1", &out), Status.Ok)
-	testing.expect_value(t, strings.to_string(out), `{"id":"t1","messages":[{"id":"m1","threadId":"t1"},{"id":"m2","threadId":"t1"}]}`)
+	testing.expect_value(t, strings.to_string(out), `{"id":"t1","historyId":"1","messages":[{"id":"m1","threadId":"t1"},{"id":"m2","threadId":"t1"}]}`)
+	strings.builder_reset(&out)
+	with_text := `{"id":"t1","snippet":"s","messages":[{"id":"m1","threadId":"t1","snippet":"one"}]}`
+	testing.expect_value(t, project_thread(as_bytes(with_text), "t1", &out), Status.Ok)
+	testing.expect_value(t, strings.to_string(out), with_text)
 	strings.builder_reset(&out)
 	cases := [?]struct {
 		label: string,
@@ -239,6 +258,8 @@ thread_projection_binds_every_message_to_the_thread :: proc(t: ^testing.T) {
 		{"empty messages", `{"id":"t1","messages":[]}`},
 		{"messages is not an array", `{"id":"t1","messages":{"id":"m1"}}`},
 		{"unsafe message id", `{"id":"t1","messages":[{"id":"m 1","threadId":"t1"}]}`},
+		{"numeric thread history", `{"id":"t1","historyId":1,"messages":[{"id":"m1","threadId":"t1"}]}`},
+		{"numeric message snippet", `{"id":"t1","messages":[{"id":"m1","threadId":"t1","snippet":1}]}`},
 		{"duplicate key", `{"id":"t1","id":"t1","messages":[{"id":"m1","threadId":"t1"}]}`},
 	}
 	for c in cases {
@@ -252,9 +273,9 @@ thread_projection_binds_every_message_to_the_thread :: proc(t: ^testing.T) {
 @(test)
 threads_projection_checks_pages_tokens_and_repeats :: proc(t: ^testing.T) {
 	out := fresh()
-	good := `{"threads":[{"id":"t1","snippet":"drop"},{"id":"t2"}],"nextPageToken":"n1","resultSizeEstimate":5}`
+	good := `{"threads":[{"id":"t1","snippet":"kept","historyId":"12","other":1},{"id":"t2"}],"nextPageToken":"n1","resultSizeEstimate":5}`
 	testing.expect_value(t, project_threads(as_bytes(good), 25, &out), Status.Ok)
-	testing.expect_value(t, strings.to_string(out), `{"threads":[{"id":"t1"},{"id":"t2"}],"nextPageToken":"n1"}`)
+	testing.expect_value(t, strings.to_string(out), `{"threads":[{"id":"t1","snippet":"kept","historyId":"12"},{"id":"t2"}],"nextPageToken":"n1","resultSizeEstimate":5}`)
 	strings.builder_reset(&out)
 	testing.expect_value(t, project_threads(as_bytes(`{}`), 25, &out), Status.Ok)
 	testing.expect_value(t, strings.to_string(out), `{"threads":[]}`)
@@ -279,6 +300,9 @@ threads_projection_checks_pages_tokens_and_repeats :: proc(t: ^testing.T) {
 		{"item is not an object", `{"threads":["t1"]}`},
 		{"list is not an array", `{"threads":{"id":"t1"}}`},
 		{"duplicate continuation key", `{"nextPageToken":"a","nextPageToken":"b"}`},
+		{"negative estimate", `{"resultSizeEstimate":-1}`},
+		{"numeric snippet", `{"threads":[{"id":"t1","snippet":1}]}`},
+		{"history with a letter", `{"threads":[{"id":"t1","historyId":"x"}]}`},
 	}
 	for c in cases {
 		check_refused(t, c.label, project_threads(as_bytes(c.body), 25, &out), .Bad_Response, &out)

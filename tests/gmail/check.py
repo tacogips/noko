@@ -42,10 +42,11 @@ THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_re
             "commit_rows_exact", "commit_gen_once", "commit_not_cycle", "step_inv", "run_inv", "run_gen_mono", "run_rows_mono"]
 # Exact native test counts. The fixture configuration adds the OAuth test.
 # By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 3,
-# routes_test 9, attach_test 9, collect_test 5, ledger_darwin_test 8.
-UNIT_COUNT = {"shipping": 50, "fixture": 51}
+# routes_test 9, attach_test 9, collect_test 5, ledger_darwin_test 8,
+# real_mail_test 6.
+UNIT_COUNT = {"shipping": 56, "fixture": 57}
 TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 3, "routes_test.odin": 9, "attach_test.odin": 9,
-              "collect_test.odin": 5, "ledger_darwin_test.odin": 8}
+              "collect_test.odin": 5, "ledger_darwin_test.odin": 8, "real_mail_test.odin": 6}
 FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/runhost", "odin/runstore", "odin/planhost",
           "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
 
@@ -135,9 +136,9 @@ def main():
     # The one shipping route in noko stays a single exact branch.
     main_source = (ROOT / "odin/cmd/noko/main.odin").read_text()
     require(len(re.findall(r'args\[1\] == "gmail"', main_source)) == 1, "exactly one exact gmail route")
-    require("gmail.process_main(args[2:])" in main_source, "the route calls the shipping entry")
-    require(sum(1 for line in main_source.splitlines() if "gmail" in line and "//" not in line.split("gmail")[0]) == 3,
-            "only the import, the route test and the call name the connector")
+    require(main_source.count("gmail_main(args[2:])") == 1, "the route calls the shipping entry")
+    require(sum(1 for line in main_source.splitlines() if "gmail" in line and "//" not in line.split("gmail")[0]) == 1,
+            "only the route names the connector")
     # Fixture code lives only behind the switch.
     fixture = (PKG / "fixture.odin").read_text()
     require(re.search(r"^when FIXTURE \{", fixture, re.M) is not None, "fixture.odin is not behind the switch")

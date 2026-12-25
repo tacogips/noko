@@ -134,6 +134,17 @@ string_field :: proc(o: json.Object, name: string) -> (s: string, ok: bool) {
 	return string(str), true
 }
 
+// An absent field reads as "" with found false. A present value that is not a
+// string is refused.
+@(private)
+optional_string :: proc(o: json.Object, name: string) -> (s: string, found, ok: bool) {
+	v, has := o[name]
+	if !has {return "", false, true}
+	str, is_str := v.(json.String)
+	if !is_str {return "", true, false}
+	return string(str), true, true
+}
+
 // project_message accepts one metadata response for the requested id. It drops
 // every unselected field and returns copies owned by the allocator.
 project_message :: proc(body: []u8, want_id: string, allocator: mem.Allocator) -> (m: Message, st: Status) {
@@ -150,7 +161,8 @@ project_message :: proc(body: []u8, want_id: string, allocator: mem.Allocator) -
 message_fields :: proc(o: json.Object, want_id: string, allocator: mem.Allocator) -> (m: Message, st: Status) {
 	id, ok_id := string_field(o, "id")
 	thread, ok_thread := string_field(o, "threadId")
-	snippet, ok_snippet := string_field(o, "snippet")
+	// The provider may leave out an empty snippet.
+	snippet, _, ok_snippet := optional_string(o, "snippet")
 	if !ok_id || !ok_thread || !ok_snippet {return {}, .Bad_Response}
 	if id != want_id || !valid_id(thread) || len(snippet) > MAX_METADATA || !utf8.valid_string(snippet) {return {}, .Bad_Response}
 	ok: bool

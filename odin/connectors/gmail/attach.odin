@@ -10,6 +10,7 @@ import "core:encoding/json"
 import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
+import secret "../secret"
 
 MAX_DETAIL :: MAX_LIST_BODY
 MAX_PART_DEPTH :: 6
@@ -190,7 +191,7 @@ collect_parts :: proc(o: json.Object, list: ^[dynamic]Part, allocator: mem.Alloc
 		cur := stack[n]
 		visited += 1
 		if visited > MAX_PARTS {return .Limit}
-		if st := read_part(cur.o, list, allocator); st != .Ok {return st}
+		if st := read_part(cur.o, cur.depth == 0, list, allocator); st != .Ok {return st}
 		v, has_parts := cur.o["parts"]
 		if !has_parts {continue}
 		arr, is_arr := v.(json.Array)
@@ -207,15 +208,30 @@ collect_parts :: proc(o: json.Object, list: ^[dynamic]Part, allocator: mem.Alloc
 	return .Ok
 }
 
-// read_part keeps a part only when it names a file or an attachment id. Body
-// parts without either are not attachments and are dropped.
+// A file name up to the first NUL and at most MAX_FILENAME bytes, cut between
+// code points. It borrows from s and never allocates.
 @(private)
-read_part :: proc(o: json.Object, list: ^[dynamic]Part, allocator: mem.Allocator) -> Status {
+clean_name :: proc(s: string) -> string {
+	name := s
+	if at := strings.index_byte(name, 0); at >= 0 {name = name[:at]}
+	if len(name) > MAX_FILENAME {
+		n := MAX_FILENAME
+		for n > 0 && (name[n] & 0xc0) == 0x80 {n -= 1}
+		name = name[:n]
+	}
+	return name
+}
+
+// read_part keeps a part only when it names a file or an attachment id. Body
+// parts without either are not attachments and are dropped. The root part of a
+// mail that consists of one file has no part id.
+@(private)
+read_part :: proc(o: json.Object, root: bool, list: ^[dynamic]Part, allocator: mem.Allocator) -> Status {
 	filename := ""
 	if v, has := o["filename"]; has {
 		s, is_str := v.(json.String)
-		if !is_str {return .Bad_Response}
-		filename = string(s)
+		if !is_str || !utf8.valid_string(string(s)) {return .Bad_Response}
+		filename = clean_name(string(s))
 	}
 	att_id := ""
 	size := 0
@@ -224,7 +240,7 @@ read_part :: proc(o: json.Object, list: ^[dynamic]Part, allocator: mem.Allocator
 		if !is_obj {return .Bad_Response}
 		if iv, has_id := bo["attachmentId"]; has_id {
 			s, is_str := iv.(json.String)
-			if !is_str || !valid_id(string(s)) {return .Bad_Response}
+			if !is_str || !valid_attachment_id(string(s)) {return .Bad_Response}
 			att_id = string(s)
 		}
 		if _, has_size := bo["size"]; has_size {
@@ -234,17 +250,17 @@ read_part :: proc(o: json.Object, list: ^[dynamic]Part, allocator: mem.Allocator
 		}
 	}
 	if len(filename) == 0 && len(att_id) == 0 {return .Ok}
-	if len(filename) > MAX_FILENAME || !utf8.valid_string(filename) || strings.contains_rune(filename, 0) {return .Bad_Response}
-	part_id, ok_part := string_field(o, "partId")
-	if !ok_part || !valid_part_id(part_id) {return .Bad_Response}
+	part_id, found_part, ok_part := optional_string(o, "partId")
+	if !ok_part {return .Bad_Response}
+	if !(root && part_id == "") {
+		if !found_part || !valid_part_id(part_id) {return .Bad_Response}
+	}
 	mime := ""
 	if v, has := o["mimeType"]; has {
 		s, is_str := v.(json.String)
-		if !is_str || len(s) > MAX_MIME {return .Bad_Response}
-		for c in transmute([]u8)string(s) {
-			if c < 0x21 || c > 0x7e {return .Bad_Response}
-		}
-		mime = string(s)
+		if !is_str {return .Bad_Response}
+		// An odd type is dropped, so the part is recorded and not downloaded.
+		if len(s) <= MAX_MIME && secret.visible(string(s)) {mime = string(s)}
 	}
 	for p in list {
 		if p.part == part_id {return .Bad_Response}
@@ -366,6 +382,30 @@ plain_string :: proc(b: []u8, i: ^int) -> (s: string, ok: bool) {
 	return s, true
 }
 
+// The data string. Some services write the padding "=" as a unicode escape, so
+// up to two such escapes right before the closing quote are dropped. Every
+// other escape is refused. s borrows from b.
+@(private)
+data_string :: proc(b: []u8, i: ^int) -> (s: string, ok: bool) {
+	if i^ >= len(b) || b[i^] != '"' {return "", false}
+	i^ += 1
+	start := i^
+	for i^ < len(b) && b[i^] != '"' && b[i^] != '\\' {
+		if b[i^] < 0x20 {return "", false}
+		i^ += 1
+	}
+	end := i^
+	for escapes := 0; escapes < 2 && len(b) - i^ >= 6; escapes += 1 {
+		e := string(b[i^:i^ + 6])
+		if e != "\\u003d" && e != "\\u003D" {break}
+		i^ += 6
+	}
+	if i^ >= len(b) || b[i^] != '"' {return "", false}
+	s = transmute(string)b[start:end]
+	i^ += 1
+	return s, true
+}
+
 // scan_envelope reads the two selected fields without building a value tree,
 // so the encoded data is never copied. Unknown or repeated keys are refused. A
 // missing field means an empty attachment.
@@ -402,7 +442,7 @@ scan_envelope :: proc(b: []u8) -> (size: int, data: string, ok: bool) {
 			case "data":
 				if seen_data {return 0, "", false}
 				seen_data = true
-				s, sok := plain_string(b, &i)
+				s, sok := data_string(b, &i)
 				if !sok {return 0, "", false}
 				data = s
 			case:
@@ -440,20 +480,23 @@ b64_value :: proc(c: u8) -> u32 {
 }
 
 // decode_envelope streams the base64url data of one attachment envelope. The
-// decoded bytes are counted as they appear and only the first 256000 are kept,
-// so the full part is never held. The stated size from the message detail, the
-// size in the envelope and the decoded count must all agree and stay under the
-// inspection cap. Any excess or shortfall fails the whole part.
-decode_envelope :: proc(body: []u8, want_size: int, allocator: mem.Allocator) -> (prefix: []u8, st: Status) {
+// decoded bytes are counted as they appear and only the first keep bytes are
+// kept, so a collection never holds a full part. The stated size from the
+// message detail (want_size, -1 when there is none), the size in the envelope
+// and the decoded count must all agree and stay under the inspection cap. Any
+// excess or shortfall fails the whole part. The caller owns prefix.
+decode_envelope :: proc(body: []u8, want_size: int, allocator: mem.Allocator, keep_limit := MAX_TEXT_PREFIX) -> (prefix: []u8, st: Status) {
 	if len(body) > MAX_ENVELOPE {return nil, .Limit}
 	size, data, ok := scan_envelope(body)
 	if !ok {return nil, .Bad_Response}
 	if size > MAX_ATTACHMENT || want_size > MAX_ATTACHMENT {return nil, .Limit}
-	if size != want_size {return nil, .Bad_Response}
+	if want_size >= 0 && size != want_size {return nil, .Bad_Response}
 	declared, ok_b64 := base64url_decoded_len(data)
 	if !ok_b64 || declared != size {return nil, .Bad_Response}
-	keep := min(size, MAX_TEXT_PREFIX)
-	buf := make([dynamic]u8, 0, keep, allocator)
+	// The capacity is exactly the final length, so buf[:] frees it in full.
+	keep := min(size, keep_limit)
+	buf, berr := make([dynamic]u8, 0, keep, allocator)
+	if berr != nil {return nil, .Storage}
 	total := 0
 	acc: u32
 	bits: uint

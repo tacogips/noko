@@ -91,6 +91,7 @@ CREATE TABLE IF NOT EXISTS rows(key TEXT NOT NULL, id TEXT NOT NULL, thread TEXT
 CREATE TABLE IF NOT EXISTS attachments(key TEXT NOT NULL, message TEXT NOT NULL, att TEXT NOT NULL, part TEXT NOT NULL, filename TEXT NOT NULL, mime TEXT NOT NULL, size INTEGER NOT NULL, status TEXT NOT NULL, category TEXT NOT NULL, summary TEXT NOT NULL, PRIMARY KEY(key, message, att));
 CREATE TABLE IF NOT EXISTS cursors(key TEXT NOT NULL, tok TEXT NOT NULL, PRIMARY KEY(key, tok));
 CREATE TABLE IF NOT EXISTS budgets(key TEXT PRIMARY KEY, requests INTEGER NOT NULL, bytes INTEGER NOT NULL, refs INTEGER NOT NULL, epoch INTEGER NOT NULL, pend_requests INTEGER NOT NULL, pend_bytes INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS mailboxes(account TEXT PRIMARY KEY, address TEXT NOT NULL);
 `
 
 @(private)
@@ -143,6 +144,29 @@ collection_key :: proc(principal: string, req: Request, allocator: mem.Allocator
 	strings.write_string(&b, "\x1f")
 	strings.write_int(&b, req.first)
 	return strings.to_string(b)
+}
+
+// store_bind_mailbox binds an account name to the mailbox address that was seen
+// first and compares every later one with it, so mail of two users never mixes.
+// The first writer wins, also between two processes. Denied means another
+// address. The address is compared and stored in lower case.
+store_bind_mailbox :: proc(s: ^Store, account, address: string) -> Status {
+	lower, lerr := strings.to_lower(address, context.temp_allocator)
+	if lerr != nil {return .Storage}
+	w, wok := prepare(s, "INSERT OR IGNORE INTO mailboxes(account,address) VALUES(?1,?2)")
+	if !wok {return .Storage}
+	written := bind_text(w, 1, account) && bind_text(w, 2, lower) && sqlite3_step(w.h) == SQLITE_DONE
+	sqlite3_finalize(w.h)
+	if !written {return .Storage}
+	r, rok := prepare(s, "SELECT address FROM mailboxes WHERE account=?1")
+	if !rok {return .Storage}
+	defer sqlite3_finalize(r.h)
+	if !bind_text(r, 1, account) || sqlite3_step(r.h) != SQLITE_ROW {return .Storage}
+	same := col_text(r, 0, context.temp_allocator) == lower
+	when MUTANT == "mailbox_unbound" {
+		same = true
+	}
+	return .Ok if same else .Denied
 }
 
 // store_create makes a fresh head. Returns Invalid when one already exists.

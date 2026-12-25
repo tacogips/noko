@@ -1,0 +1,195 @@
+#+build darwin
+// `noko gmail` for a signed-in account: it holds the Google sign-in, renews the
+// token, builds the grants and runs one request of odin/connectors/gmail. The
+// gmail package may not import auth and google may not import gmail, so this is
+// the one place that joins them. It reads no environment; the host passes the
+// store, the clients, the clock and the folder
+// (docs/migration/noko-gmail-read.md).
+package connector_gmailcli
+
+import "core:os"
+import "core:strings"
+import "core:time"
+import auth "../auth"
+import gmail "../gmail"
+import google "../google"
+import transport "../transport"
+
+NEED :: google.Need{.Gmail, .Reader}
+PRINCIPAL :: "google"
+
+USAGE ::
+	"usage: noko gmail profile | labels [--account NAME]\n" +
+	"       noko gmail message get --id ID\n" +
+	"       noko gmail messages list | search --q QUERY [--first N] [--after TOKEN]\n" +
+	"       noko gmail thread get --id ID\n" +
+	"       noko gmail threads list [--q QUERY] [--first N] [--after TOKEN]\n" +
+	"       noko gmail attachment get --message ID --id ID [--save PATH]\n" +
+	"       noko gmail collect | resume --q QUERY [--first N]\n" +
+	"       noko gmail digest --q QUERY [--first N]\n" +
+	"\n" +
+	"--account defaults to google-personal. Nothing is ever sent, changed or deleted.\n" +
+	"Sign in first: noko google auth login --account NAME --service gmail:reader\n"
+
+Host :: struct {
+	// lifetime: owned by the caller of run, with its store, client and cancel.
+	// The client of google reaches oauth2.googleapis.com.
+	google:     ^google.Env,
+	// lifetime: owned by the caller of run; reaches gmail.googleapis.com
+	client:     ^transport.Client,
+	// The private folder of gmail.db. path must outlive run and must not come
+	// from the temporary allocator, which a request frees.
+	folder:     proc(ctx: rawptr, create: bool) -> (path: string, found, ok: bool),
+	ctx:        rawptr,
+	invocation: time.Duration, // 10 min in the shipped host
+	request:    time.Duration, // 30 s
+}
+
+// True for the words that only print USAGE.
+is_help :: proc(args: []string) -> bool {
+	return len(args) == 1 && (args[0] == "--help" || args[0] == "-h" || args[0] == "help")
+}
+
+// Parses the words after `gmail` and adds the default account when none was
+// given. An --account that is present makes the second attempt a duplicate, so
+// it is never overridden. The strings borrow from args.
+request_of :: proc(args: []string) -> (req: gmail.Request, st: gmail.Status) {
+	req, st = gmail.parse(args)
+	if st == .Invalid {
+		with := make([]string, len(args) + 2, context.temp_allocator)
+		if with == nil {return {}, .Storage}
+		copy(with, args)
+		with[len(args)] = "--account"
+		with[len(args) + 1] = google.DEFAULT_ACCOUNT
+		if again, ast := gmail.parse(with); ast == .Ok {req, st = again, ast}
+	}
+	if st == .Ok && !auth.valid_name(req.account) {return {}, .Invalid}
+	return
+}
+
+status_of :: proc(st: google.Status) -> gmail.Status {
+	#partial switch st {
+	case .Ok:
+		return .Ok
+	case .Not_Signed_In, .Sign_In_Again, .Revoked, .Scope_Missing:
+		return .Denied
+	case .Network, .Service_Failed, .Bad_Response, .Busy, .Timed_Out:
+		return .Transport
+	case .Client_Refused:
+		return .Auth
+	case .Cancelled:
+		return .Cancelled
+	}
+	return .Storage
+}
+
+@(private)
+Session :: struct {
+	host:    ^Host, // lifetime: borrowed from run's caller
+	account: string, // lifetime: borrowed from the arguments
+	lease:   auth.Lease, // owned; destroyed at the end of run
+	signin:  google.Status, // last failure
+}
+
+// gmail.Env.renew. env.bearer borrows from the lease of the session, so it is
+// replaced in the same step that releases the old lease.
+@(private)
+renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
+	s := (^Session)(env.user)
+	g := s.host.google
+	if !rejected && s.lease.access != nil {
+		expires := s.lease.expires_at
+		if expires == 0 || expires - auth.EXPIRY_MARGIN > g.now(g.ctx) {return .Ok}
+	}
+	held := rejected ? s.lease.generation : 0
+	lease, st := google.lease(g, s.account, NEED, held)
+	if st != .Ok {
+		auth.lease_destroy(&lease)
+		s.signin = st
+		return status_of(st)
+	}
+	auth.lease_destroy(&s.lease)
+	s.lease = lease
+	env.bearer = s.lease.access
+	env.renewals += 1
+	return .Ok
+}
+
+// The grants of one request: the operation and, for a collection, the reads it
+// nests. The expiry of the token is handled by renew, so none expires here.
+@(private)
+grants_of :: proc(req: gmail.Request, out: ^[3]gmail.Grant) -> []gmail.Grant {
+	grant :: proc(account: string, op: gmail.Operation) -> gmail.Grant {
+		return {account = account, op = op, readonly = true, expires = max(i64), store_read = op == .Digest, store_write = gmail.writes_store(op)}
+	}
+	out[0] = grant(req.account, req.op)
+	if !gmail.writes_store(req.op) {return out[:1]}
+	out[1] = grant(req.account, .Messages_List)
+	out[2] = grant(req.account, .Message_Get)
+	return out[:]
+}
+
+// Runs one parsed request. out receives one JSON line, also for a failure, and
+// err at most one explaining line. Returns the exit code.
+run :: proc(h: ^Host, req: gmail.Request, out, err: ^strings.Builder) -> int {
+	session := Session{host = h, account = req.account}
+	defer auth.lease_destroy(&session.lease)
+	storage: [3]gmail.Grant
+	ctx := gmail.Context{principal = PRINCIPAL, grants = grants_of(req, &storage), now = h.google.now(h.google.ctx)}
+	env := gmail.Env {
+		ctx          = &ctx,
+		client       = h.client,
+		renew        = renew,
+		user         = &session,
+		cancel       = h.google.cancel,
+		invocation   = h.invocation,
+		request      = h.request,
+		bind_mailbox = true,
+	}
+	st := gmail.Status.Ok
+	folder_failed := false
+	if req.op == .Digest {
+		// Offline: neither the credential store nor a connection.
+		path, found, ok := h.folder(h.ctx, false)
+		switch {
+		case !ok:
+			st, folder_failed = .Storage, true
+		case !found:
+			st, env.reason = .Invalid, .Not_Collected
+		case:
+			env.store_root = path
+		}
+	} else {
+		// The sign-in is checked before any folder or database is made.
+		st = renew(&env, false)
+		if st == .Ok && gmail.writes_store(req.op) {
+			path, found, ok := h.folder(h.ctx, true)
+			if !ok || !found {
+				st, folder_failed = .Storage, true
+			} else {
+				env.store_root = path
+			}
+		}
+	}
+	data := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&data)
+	if st == .Ok {st = gmail.execute(&env, req, &data)}
+	if st == .Ok {
+		strings.write_string(out, strings.to_string(data))
+		strings.write_byte(out, '\n')
+		return 0
+	}
+	code := gmail.write_failure(out, st)
+	if folder_failed {
+		strings.write_string(err, "noko gmail: The private folder nokoapp/gmail under HOME is not usable.\n")
+	} else {
+		explain(err, st, session.signin, req, env.http, env.reason)
+	}
+	return code
+}
+
+// The standard streams of the shipped command.
+print :: proc(out, err: ^strings.Builder) {
+	os.write_string(os.stdout, strings.to_string(out^))
+	os.write_string(os.stderr, strings.to_string(err^))
+}
