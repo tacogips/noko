@@ -1,4 +1,4 @@
-// Calendar, Reminders, Notes and Mail on this Mac (odin/connectors/apple). No
+// Calendar, Reminders, Notes, Mail and Clock on this Mac (odin/connectors/apple). No
 // host and no credential: macOS asks the user for each permission.
 package connector_registry
 
@@ -19,6 +19,28 @@ apple_operations := [?]Operation {
 	{"mail_mailboxes", .Read, "mail"},
 	{"mail_messages", .Read, "mail"},
 	{"mail_get", .Read, "mail"},
+	{"calendar_create", .Write, "calendar"},
+	{"calendar_update", .Write, "calendar"},
+	{"calendar_delete", .Delete, "calendar"},
+	{"reminders_create", .Write, "reminders"},
+	{"reminders_update", .Write, "reminders"},
+	{"reminders_delete", .Delete, "reminders"},
+	{"notes_create", .Write, "notes"},
+	{"notes_replace", .Write, "notes"},
+	{"notes_move", .Write, "notes"},
+	{"notes_delete", .Delete, "notes"},
+	{"notes_create_folder", .Write, "notes"},
+	{"notes_delete_folder", .Delete, "notes"},
+	{"mail_set_read", .Write, "mail"},
+	{"mail_set_flagged", .Write, "mail"},
+	{"mail_move", .Write, "mail"},
+	{"mail_delete", .Delete, "mail"},
+	{"notifications_post", .Write, "notifications"},
+	{"alarms_list", .Read, "clock"},
+	{"alarms_create", .Write, "clock"},
+	{"alarms_update", .Write, "clock"},
+	{"alarms_toggle", .Write, "clock"},
+	{"alarms_delete", .Delete, "clock"},
 }
 
 @(private = "file")

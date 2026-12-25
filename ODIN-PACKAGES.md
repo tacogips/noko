@@ -93,3 +93,10 @@ user names. The host opens the store and the client
 this Mac, read only, through `osascript` behind an injected interface. It uses
 `connectors/registry` only and gets the text decoder from its host
 (`docs/migration/noko-apple-read.md`, `mise run verify:apple-read`).
+
+`odin/connectors/apple` is `noko apple`: Calendar, Reminders, Notes, Mail,
+notifications and Clock alarms on this Mac, read and changed through `osascript`
+behind an injected interface. It uses `connectors/registry` only and gets the
+text decoder from its host (`docs/migration/noko-apple-read.md`,
+`mise run verify:apple-read`; changes: `docs/migration/noko-apple-write.md`,
+`mise run verify:apple-write`).

@@ -72,13 +72,15 @@ class Case:
         path = self.dir / "records.jsonl"
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
-    def apple(self, *args, world=None, mode=None, limit=0, program=None):
+    def apple(self, *args, world=None, mode=None, limit=0, program=None, data=None):
         (self.dir / "mode.json").write_text(json.dumps(mode or {"kind": "world", "world": world or {}}))
         log = self.dir / "events.log"
         log.unlink(missing_ok=True)
+        # With data the command reads those bytes from standard input, else none.
+        source = {"stdin": subprocess.DEVNULL} if data is None else {"input": data}
         done = subprocess.run(
             [str(self.run.driver), str(program or self.program), str(self.home), str(NOW), str(limit), *args],
-            cwd=self.dir, env=self.environment(), stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+            cwd=self.dir, env=self.environment(), capture_output=True, timeout=PROCESS_LIMIT, **source)
         result = Result(done, log.read_text(errors="replace") if log.exists() else "")
         require(result.code != 70 and result.code >= 0, f"driver exit {result.code}: {done.stderr[-800:]!r}")
         return result
@@ -357,10 +359,10 @@ class Run:
         self.dir.mkdir(parents=True, mode=0o700, exist_ok=False)
 
 
-def run_cases(driver, noko, directory, names=None):
+def run_cases(driver, noko, directory, names=None, cases=None):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
     run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
+    chosen = [f for f in cases or CASES if names is None or f.__name__ in names]
 
     def one(case):
         start = time.monotonic()

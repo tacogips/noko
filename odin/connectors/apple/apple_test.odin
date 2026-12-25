@@ -22,6 +22,17 @@ Fake :: struct {
 	reply:  string,
 	status: Run_Status,
 	access: Access,
+	body:        string, // what load appends
+	load_status: Run_Status,
+	loads:       int,
+}
+
+@(private)
+fake_load :: proc(ctx: rawptr, path: string, limit: int, out: ^[dynamic]u8) -> Run_Status {
+	f := (^Fake)(ctx)
+	f.loads += 1
+	if _, err := append(out, f.body); err != nil {return .Memory}
+	return f.load_status
 }
 
 @(private)
@@ -62,16 +73,16 @@ fake_decode :: proc(body: []u8, content_type: string, allocator: mem.Allocator) 
 
 @(private)
 fake_system :: proc(f: ^Fake, now := NOW) -> System {
-	return {run = fake_run, probe = fake_probe, ctx = f, decode = fake_decode, now = now}
+	return {run = fake_run, probe = fake_probe, load = fake_load, ctx = f, decode = fake_decode, now = now}
 }
 
-@(private = "file")
+@(private)
 ok_fake :: proc(value: string) -> Fake {
 	reply := strings.concatenate({`{"ok":true,"value":`, value, "}"}, context.temp_allocator)
 	return {reply = reply, status = .Ok}
 }
 
-@(private = "file")
+@(private)
 call :: proc(f: ^Fake, args: []string, now := NOW) -> (code: int, line: string) {
 	system := fake_system(f, now)
 	out := strings.builder_make(context.temp_allocator)
@@ -79,7 +90,7 @@ call :: proc(f: ^Fake, args: []string, now := NOW) -> (code: int, line: string) 
 	return code, strings.to_string(out)
 }
 
-@(private = "file")
+@(private)
 parse :: proc(args: ..string) -> (Request, string) {
 	return parse_arguments(args, NOW, context.temp_allocator)
 }
@@ -485,17 +496,17 @@ registry_row :: proc(t: ^testing.T) {
 	for op in Operation {
 		row := family.operations[int(op)]
 		testing.expect_value(t, row.id, COMMANDS[op].id)
-		testing.expect_value(t, row.effect == .Read, op != .Permissions_Request)
+		testing.expect_value(t, row.effect, COMMANDS[op].effect)
 	}
 }
 
-@(private = "file")
+@(private)
 Flaky :: struct {
 	backing:        mem.Allocator,
 	calls, fail_at: int,
 }
 
-@(private = "file")
+@(private)
 flaky_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	f := (^Flaky)(data)
 	#partial switch mode {

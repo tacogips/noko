@@ -5,6 +5,7 @@ import "core:mem"
 import "core:strings"
 import "core:time"
 import "core:unicode/utf8"
+import registry "../registry"
 
 @(private)
 Flag :: enum u8 {
@@ -19,13 +20,28 @@ Flag :: enum u8 {
 	Id,
 	Query,
 	Mailbox,
+	Title,
+	Occurrence,
+	Completed,
+	Name,
+	Body,
+	Body_File,
+	To,
+	Read,
+	Flagged,
+	Label,
+	New_Label,
+	Time,
+	Enabled,
 }
 
 @(private, rodata)
 FLAG_NAMES := [Flag]string {
 	.Domain = "--domain", .Source = "--source", .Start = "--start", .End = "--end", .First = "--first",
 	.After = "--after", .Account = "--account", .Folder = "--folder", .Id = "--id", .Query = "--query",
-	.Mailbox = "--mailbox",
+	.Mailbox = "--mailbox", .Title = "--title", .Occurrence = "--occurrence", .Completed = "--completed",
+	.Name = "--name", .Body = "--body", .Body_File = "--body-file", .To = "--to", .Read = "--read",
+	.Flagged = "--flagged", .Label = "--label", .New_Label = "--new-label", .Time = "--time", .Enabled = "--enabled",
 }
 
 @(private)
@@ -34,30 +50,54 @@ Command_Row :: struct {
 	allowed, required: bit_set[Flag],
 	timeout:           time.Duration,
 	output:            int,
+	effect:            registry.Effect,
 }
 
 // id is the registry identifier, in the order of Operation.
 @(private, rodata)
 COMMANDS := [Operation]Command_Row {
-	.Permissions_Status = {"permissions", "status", "permissions_status", {}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Permissions_Request = {"permissions", "request", "permissions_request", {.Domain}, {.Domain}, REQUEST_TIMEOUT, MAX_OUTPUT},
-	.Calendar_Sources = {"calendar", "sources", "calendar_sources", {}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Calendar_List = {"calendar", "list", "calendar_list", {}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Calendar_Events = {"calendar", "events", "calendar_events", {.Source, .Start, .End, .First, .After}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Reminders_List = {"reminders", "list", "reminders_list", {.Source, .Start, .End, .First, .After}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Notes_Accounts = {"notes", "accounts", "notes_accounts", {}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Notes_Folders = {"notes", "folders", "notes_folders", {.Account}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Notes_List = {"notes", "list", "notes_list", {.Folder, .First, .After}, {.Folder}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Notes_Get = {"notes", "get", "notes_get", {.Id}, {.Id}, LIST_TIMEOUT, MAX_CONTENT_OUTPUT},
-	.Notes_Search = {"notes", "search", "notes_search", {.Query, .First, .After}, {.Query}, SEARCH_TIMEOUT, MAX_OUTPUT},
-	.Mail_Accounts = {"mail", "accounts", "mail_accounts", {}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Mail_Mailboxes = {"mail", "mailboxes", "mail_mailboxes", {.Account}, {}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Mail_Messages = {"mail", "messages", "mail_messages", {.Mailbox, .First, .After}, {.Mailbox}, LIST_TIMEOUT, MAX_OUTPUT},
-	.Mail_Get = {"mail", "get", "mail_get", {.Id}, {.Id}, SEARCH_TIMEOUT, MAX_CONTENT_OUTPUT},
+	.Permissions_Status = {"permissions", "status", "permissions_status", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Permissions_Request = {"permissions", "request", "permissions_request", {.Domain}, {.Domain}, REQUEST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Calendar_Sources = {"calendar", "sources", "calendar_sources", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Calendar_List = {"calendar", "list", "calendar_list", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Calendar_Events = {"calendar", "events", "calendar_events", {.Source, .Start, .End, .First, .After}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Reminders_List = {"reminders", "list", "reminders_list", {.Source, .Start, .End, .First, .After}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Notes_Accounts = {"notes", "accounts", "notes_accounts", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Notes_Folders = {"notes", "folders", "notes_folders", {.Account}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Notes_List = {"notes", "list", "notes_list", {.Folder, .First, .After}, {.Folder}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Notes_Get = {"notes", "get", "notes_get", {.Id}, {.Id}, LIST_TIMEOUT, MAX_CONTENT_OUTPUT, .Read},
+	.Notes_Search = {"notes", "search", "notes_search", {.Query, .First, .After}, {.Query}, SEARCH_TIMEOUT, MAX_OUTPUT, .Read},
+	.Mail_Accounts = {"mail", "accounts", "mail_accounts", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Mail_Mailboxes = {"mail", "mailboxes", "mail_mailboxes", {.Account}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Mail_Messages = {"mail", "messages", "mail_messages", {.Mailbox, .First, .After}, {.Mailbox}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Mail_Get = {"mail", "get", "mail_get", {.Id}, {.Id}, SEARCH_TIMEOUT, MAX_CONTENT_OUTPUT, .Read},
+	.Calendar_Create = {"calendar", "create", "calendar_create", {.Title, .Start, .End}, {.Title, .Start, .End}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Calendar_Update = {"calendar", "update", "calendar_update", {.Id, .Occurrence, .Title, .Start, .End}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Calendar_Delete = {"calendar", "delete", "calendar_delete", {.Id, .Occurrence}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Reminders_Create = {"reminders", "create", "reminders_create", {.Title, .Completed}, {.Title}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Reminders_Update = {"reminders", "update", "reminders_update", {.Id, .Title, .Completed}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Reminders_Delete = {"reminders", "delete", "reminders_delete", {.Id}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Notes_Create = {"notes", "create", "notes_create", {.Folder, .Name, .Body, .Body_File}, {.Folder, .Name}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Notes_Replace = {"notes", "replace", "notes_replace", {.Id, .Body, .Body_File}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Notes_Move = {"notes", "move", "notes_move", {.Id, .Folder}, {.Id, .Folder}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Notes_Delete = {"notes", "delete", "notes_delete", {.Id}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Notes_Create_Folder = {"notes", "create-folder", "notes_create_folder", {.Account, .Name}, {.Account, .Name}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Notes_Delete_Folder = {"notes", "delete-folder", "notes_delete_folder", {.Id}, {.Id}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Mail_Set_Read = {"mail", "set-read", "mail_set_read", {.Mailbox, .Id, .Read}, {.Mailbox, .Id, .Read}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Mail_Set_Flagged = {"mail", "set-flagged", "mail_set_flagged", {.Mailbox, .Id, .Flagged}, {.Mailbox, .Id, .Flagged}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Mail_Move = {"mail", "move", "mail_move", {.Mailbox, .Id, .To}, {.Mailbox, .Id, .To}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Mail_Delete = {"mail", "delete", "mail_delete", {.Mailbox, .Id}, {.Mailbox, .Id}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
+	.Notifications_Post = {"notifications", "post", "notifications_post", {.Title, .Body}, {.Title, .Body}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Alarms_List = {"alarms", "list", "alarms_list", {}, {}, LIST_TIMEOUT, MAX_OUTPUT, .Read},
+	.Alarms_Create = {"alarms", "create", "alarms_create", {.Label, .Time}, {.Label, .Time}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Alarms_Update = {"alarms", "update", "alarms_update", {.Label, .New_Label, .Time}, {.Label, .New_Label, .Time}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Alarms_Toggle = {"alarms", "toggle", "alarms_toggle", {.Label, .Enabled}, {.Label, .Enabled}, LIST_TIMEOUT, MAX_OUTPUT, .Write},
+	.Alarms_Delete = {"alarms", "delete", "alarms_delete", {.Label}, {.Label}, LIST_TIMEOUT, MAX_OUTPUT, .Delete},
 }
 
-// Strings borrow from the arguments, except account and mail_path of a mailbox
-// identifier, which parse_arguments allocates.
+// Strings borrow from the arguments, except account, mail_path, to_account and
+// to_path of a mailbox identifier, which parse_arguments allocates, and a body
+// that load_body read from a file.
 @(private)
 Request :: struct {
 	op:                                   Operation,
@@ -66,6 +106,12 @@ Request :: struct {
 	source, start, end:                   Maybe(string), // as typed
 	account, folder, id, query, mailbox:  Maybe(string),
 	mail_path:                            []string,
+	title, name, body, body_file, to:     Maybe(string),
+	label, new_label, alarm_time:         Maybe(string),
+	to_account:                           Maybe(string),
+	to_path:                              []string,
+	value:                                Maybe(bool), // --completed, --read, --flagged or --enabled
+	occurrence:                           Maybe(i64), // milliseconds
 	window:                               [2]Maybe(i64), // milliseconds
 	first:                                int, // 1 to MAX_ITEMS
 	offset:                               int,
@@ -170,8 +216,8 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 		}
 		switch flag {
 		case .Domain:
-			if value != "calendar" && value != "reminders" && value != "notes" && value != "mail" {
-				return r, "Choose the domain calendar, reminders, notes or mail."
+			if value != "calendar" && value != "reminders" && value != "notes" && value != "mail" && value != "accessibility" {
+				return r, "Choose the domain calendar, reminders, notes, mail or accessibility."
 			}
 			r.domain = value
 		case .Source: r.source = value
@@ -187,13 +233,40 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 		case .Id: r.id = value
 		case .Query: r.query = value
 		case .Mailbox: r.mailbox = value
+		case .Title: r.title = value
+		case .Name: r.name = value
+		case .Body: r.body = value
+		case .Body_File: r.body_file = value
+		case .To: r.to = value
+		case .Label: r.label = value
+		case .New_Label: r.new_label = value
+		case .Time: r.alarm_time = value
+		case .Occurrence:
+			ms, valid := parse_time(value)
+			if !valid {return r, "--occurrence is not an RFC 3339 time with an offset."}
+			r.occurrence = ms
+		case .Completed, .Read, .Flagged, .Enabled:
+			switch value {
+			case "true": r.value = true
+			case "false": r.value = false
+			case: return r, "Completed, read, flagged and enabled take true or false."
+			}
 		}
 	}
 	if seen & row.required != row.required {return r, "A required flag is missing. See: noko apple --help"}
-	if r.op == .Mail_Get {
+	#partial switch r.op {
+	case .Notes_Create, .Notes_Replace:
+		if (.Body in seen) == (.Body_File in seen) {return r, "Give either --body or --body-file."}
+	case .Calendar_Update:
+		if (.Start in seen) != (.End in seen) {return r, "Give --start and --end together."}
+		if .Title not_in seen && .Start not_in seen {return r, "Nothing to change. Give --title or --start and --end."}
+	case .Reminders_Update:
+		if .Title not_in seen && .Completed not_in seen {return r, "Nothing to change. Give --title or --completed."}
+	}
+	if row.area == "mail" && .Id in seen {
 		if _, ok := decimal(r.id.?, 15); !ok {return r, "A mail identifier is 1 to 15 digits."}
 	}
-	if r.op == .Calendar_Events || r.op == .Reminders_List {
+	if .Start in row.allowed {
 		if text, ok := r.start.?; ok {
 			ms, valid := parse_time(text)
 			if !valid {return r, "--start is not an RFC 3339 time with an offset."}
@@ -215,11 +288,17 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 		if r.op == .Calendar_Events && high - low > MAX_RANGE_MS {return r, "Choose at most 1460 days."}
 	}
 	if .After in seen && !cursor_apply(&r, after) {return r, "The cursor does not belong to this list."}
-	if r.op == .Mail_Messages {
+	if .Mailbox in seen {
 		account, path, st := mailbox_parse(r.mailbox.?, allocator)
 		if st == .Memory {return r, MEMORY_PROBLEM}
 		if st != .Ok {return r, "That is not a mailbox identifier. See: noko apple mail mailboxes"}
 		r.account, r.mail_path = account, path
+	}
+	if .To in seen {
+		account, path, st := mailbox_parse(r.to.?, allocator)
+		if st == .Memory {return r, MEMORY_PROBLEM}
+		if st != .Ok {return r, "--to is not a mailbox identifier. See: noko apple mail mailboxes"}
+		r.to_account, r.to_path = account, path
 	}
 	return
 }
@@ -294,7 +373,12 @@ write_input :: proc(b: ^strings.Builder, r: ^Request) -> bool {
 			o.ok = put(o.b, "null") && o.ok
 		}
 	}
-	// digits: s is 1 to 15 digits, written as a number.
+	boolean :: proc(o: ^Object, name: string, value: Maybe(bool)) {
+		key(o, name)
+		v, ok := value.?
+		o.ok = put(o.b, "null" if !ok else "true" if v else "false") && o.ok
+	}
+	// s is 1 to 15 digits, written as a number.
 	digits :: proc(o: ^Object, name, s: string) {
 		key(o, name)
 		trimmed := s
@@ -336,7 +420,7 @@ write_input :: proc(b: ^strings.Builder, r: ^Request) -> bool {
 
 	o := Object{b, true, put(b, "const input = {")}
 	switch r.op {
-	case .Permissions_Status, .Calendar_Sources, .Calendar_List, .Notes_Accounts, .Mail_Accounts:
+	case .Permissions_Status, .Calendar_Sources, .Calendar_List, .Notes_Accounts, .Mail_Accounts, .Alarms_List:
 	case .Permissions_Request:
 		switch r.domain {
 		case "calendar": number(&o, "type", 0)
@@ -363,6 +447,61 @@ write_input :: proc(b: ^strings.Builder, r: ^Request) -> bool {
 	case .Mail_Get:
 		digits(&o, "id", r.id.?)
 		number(&o, "limit", MAX_CONTENT)
+	case .Calendar_Create, .Calendar_Update, .Calendar_Delete:
+		if r.op != .Calendar_Create {
+			text(&o, "id", r.id)
+			number(&o, "occurrence", r.occurrence)
+		}
+		if r.op != .Calendar_Delete {
+			text(&o, "title", r.title)
+			number(&o, "start", r.window[0])
+			number(&o, "end", r.window[1])
+		}
+	case .Reminders_Create, .Reminders_Update:
+		if r.op == .Reminders_Update {text(&o, "id", r.id)}
+		text(&o, "title", r.title)
+		boolean(&o, "completed", r.value)
+	case .Reminders_Delete, .Notes_Delete, .Notes_Delete_Folder:
+		text(&o, "id", r.id)
+	case .Notes_Create:
+		text(&o, "folder", r.folder)
+		text(&o, "name", r.name)
+		text(&o, "body", r.body)
+	case .Notes_Replace:
+		text(&o, "id", r.id)
+		text(&o, "body", r.body)
+	case .Notes_Move:
+		text(&o, "id", r.id)
+		text(&o, "folder", r.folder)
+	case .Notes_Create_Folder:
+		text(&o, "account", r.account)
+		text(&o, "name", r.name)
+	case .Mail_Set_Read, .Mail_Set_Flagged, .Mail_Move, .Mail_Delete:
+		text(&o, "account", r.account)
+		list(&o, "path", r.mail_path)
+		digits(&o, "id", r.id.?)
+		#partial switch r.op {
+		case .Mail_Set_Read, .Mail_Set_Flagged:
+			boolean(&o, "value", r.value)
+		case .Mail_Move:
+			text(&o, "to_account", r.to_account)
+			list(&o, "to_path", r.to_path)
+		}
+	case .Notifications_Post:
+		text(&o, "title", r.title)
+		text(&o, "body", r.body)
+	case .Alarms_Create:
+		text(&o, "label", r.label)
+		text(&o, "time", r.alarm_time)
+	case .Alarms_Update:
+		text(&o, "old", r.label)
+		text(&o, "label", r.new_label)
+		text(&o, "time", r.alarm_time)
+	case .Alarms_Toggle:
+		text(&o, "label", r.label)
+		boolean(&o, "value", r.value)
+	case .Alarms_Delete:
+		text(&o, "label", r.label)
 	}
 	#partial switch r.op {
 	case .Calendar_Events, .Reminders_List, .Notes_List, .Notes_Search, .Mail_Messages:
