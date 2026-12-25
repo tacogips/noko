@@ -31,7 +31,7 @@ MUTANTS = {
                    "user_scope_run", "start", "sides"),
     "filter_leak": ("if !matches(id, c.request.query) {", 'if !matches(id, "") {',
                     "query_run", "builtin", "ids"),
-    "skipped_error": ("return .Store_Unsupported", "return .None",
+    "skipped_error": ("return .Invalid_Store", "return .None",
                       "store_refusal_run", "store", "phase"),
     "refresh_fallback": ("return .Refresh_Unsupported", "return .None",
                          "refresh_run", "start", "phase"),

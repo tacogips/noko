@@ -1,5 +1,5 @@
 #+build darwin
-// Loopback-only catalog transport and the bounded ustar archive reader.
+// The loopback HTTP client and the bounded ustar archive reader.
 package pluginexec_local
 
 import "core:strings"
@@ -14,7 +14,7 @@ TAR_BLOCK :: 512
 
 // Plain HTTP to a loopback address. No redirect, retry or other host.
 @(private)
-fetch :: proc(url: string, limit: int) -> (body: []u8, ok: bool) {
+fetch_loopback :: proc(url: string, limit: int) -> (body: []u8, ok: bool) {
 	target, err := http.parse_uri(url, true)
 	if err != .None || target.tls || !target.loopback {return}
 	request := http.new_request(.GET, url)

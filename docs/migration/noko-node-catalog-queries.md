@@ -1,3 +1,5 @@
+> Installed stores, unpacked registries and HTTPS catalogs: see `noko-plugin-catalog.md`, which replaces the limits below.
+
 # Offline node list and search
 
 First design. Implementation waits for explicit approval from read-only design review. This plan covers only `Cli.node.list` and `Cli.node.search`. All checks below are pending.

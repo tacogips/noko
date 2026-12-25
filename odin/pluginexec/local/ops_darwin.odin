@@ -170,6 +170,8 @@ Offer :: struct {
 	index:    []u8,
 	release:  px.Release,
 	manifest: px.Manifest,
+	archive:  string, // where the archive is fetched from
+	route:    Route,
 }
 
 @(private)
@@ -189,18 +191,29 @@ offer_of :: proc(index: []u8, id: string, catalog: Catalog) -> (offer: Offer, pr
 		px.destroy_release(&release)
 		return offer, "plugin release manifest identity mismatch"
 	}
-	return Offer{index, release, manifest}, ""
+	// A refused address is reported before anything is offered, dry runs too.
+	archive, route := archive_address(catalog.url, release.archive_url)
+	if route == .Refused {
+		px.destroy_manifest(&manifest)
+		px.destroy_release(&release)
+		return offer, "invalid release archive address"
+	}
+	return Offer{index, release, manifest, archive, route}, ""
 }
 
 // Download, verify and install one offered release.
 @(private)
 materialize :: proc(s: ^Session, offer: ^Offer, target_root, home_root: string) -> int {
-	archive, fetched := fetch(offer.release.archive_url, MAX_ARCHIVE_BYTES)
-	if !fetched {return fail(s, "plugin archive request failed")}
-	if hex_of(archive) != offer.release.archive_sha256 {
+	archive, problem := fetch_archive(s, offer)
+	if problem != "" {return fail(s, problem)}
+	matches := hex_of(archive) == offer.release.archive_sha256
+	when LOCAL_MUTANT == "skip_archive_digest" {
+		matches = true
+	}
+	if !matches {
 		return fail(s, px.release_error_text(.Archive_Mismatch))
 	}
-	files, extracted := read_tar(archive)
+	files, extracted := read_archive(archive)
 	if !extracted {return fail(s, "plugin archive is invalid")}
 	pinned := false
 	for file in files {
@@ -219,8 +232,8 @@ acquire :: proc(
 	target_root, home_root: string,
 	dry_run: bool,
 ) -> int {
-	index, fetched := fetch(catalog.url, px.MAX_INDEX_BYTES)
-	if !fetched {return fail(s, "plugin catalog request failed")}
+	index, unfetched := fetch_index(s, catalog)
+	if unfetched != "" {return fail(s, unfetched)}
 	offer, problem := offer_of(index, id, catalog)
 	if problem != "" {return fail(s, problem)}
 	defer destroy_offer(&offer)
@@ -370,8 +383,8 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 	if !registered(stores, r.plugin) {
 		catalog, allowed := may_acquire(config, r.offline)
 		if !allowed {return usage(s, "plugin action not found")}
-		index, fetched := fetch(catalog.url, px.MAX_INDEX_BYTES)
-		if !fetched {return fail(s, "plugin catalog request failed")}
+		index, unfetched := fetch_index(s, catalog)
+		if unfetched != "" {return fail(s, unfetched)}
 		offer, problem := offer_of(index, r.plugin, catalog)
 		if problem != "" {return fail(s, problem)}
 		defer destroy_offer(&offer)
@@ -486,8 +499,8 @@ auto_install_command :: proc(
 	signed: px.Command,
 	code: int,
 ) {
-	index, fetched := fetch(catalog.url, px.MAX_INDEX_BYTES)
-	if !fetched {return signed, fail(s, "plugin catalog request failed")}
+	index, unfetched := fetch_index(s, catalog)
+	if unfetched != "" {return signed, fail(s, unfetched)}
 	names, listed := px.release_names(index)
 	if !listed {return signed, fail(s, px.release_error_text(.Invalid))}
 	chosen: Offer

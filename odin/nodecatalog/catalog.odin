@@ -28,13 +28,13 @@ Error :: enum u8 {
 	Unsafe_Path,
 	Io,
 	Invalid_Workflow,
-	Store_Unsupported,
+	Invalid_Store,
 	Invalid_Record,
 	Refresh_Unsupported,
 	Invalid_Registry_Config,
 	Unknown_Registry,
 	Registry_Unavailable,
-	Registry_Unsupported,
+	Invalid_Package,
 	Invalid_Registry_Index,
 }
 
@@ -129,16 +129,16 @@ admit :: proc(request: Request) -> Error {
 	return .None
 }
 
-// Installed plugin stores matter to list only. A detected store has no
-// compatible reader yet, so it is refused.
-store_decision :: proc(action: Action, detected: bool) -> Error {
-	if action == .List && detected {
-		return .Store_Unsupported
+// Installed plugin stores matter to list only. An unsafe or malformed store
+// fails the list.
+store_decision :: proc(action: Action, unreadable: bool) -> Error {
+	if action == .List && unreadable {
+		return .Invalid_Store
 	}
 	return .None
 }
 
-// Typed decision for one installed record, for a future store reader.
+// Typed decision for one installed record.
 record_decision :: proc(decoded, stale, enabled, admitted: bool) -> (contribute: bool, err: Error) {
 	if !decoded || stale {
 		return false, .Invalid_Record

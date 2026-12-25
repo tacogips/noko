@@ -119,7 +119,7 @@ test_package_bound_and_invalid_package_id :: proc(t: ^testing.T) {
 
 @(test)
 test_store_and_record_decisions :: proc(t: ^testing.T) {
-	testing.expect_value(t, store_decision(.List, true), Error.Store_Unsupported)
+	testing.expect_value(t, store_decision(.List, true), Error.Invalid_Store)
 	testing.expect_value(t, store_decision(.List, false), Error.None)
 	testing.expect_value(t, store_decision(.Search, true), Error.None)
 	check :: proc(t: ^testing.T, decoded, stale, enabled, admitted, contribute: bool, err: Error) {

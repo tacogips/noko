@@ -242,8 +242,11 @@ load_registry :: proc(c: ^nc.Collector, wanted: string, roots: Roots, total: ^in
 		}
 		st, has_packages := stat_name(dir, "packages") or_return
 		if has_packages {
-			// An unpacked layout needs a reader that does not exist yet.
-			return posix.S_ISDIR(st.st_mode) ? nc.Error.Registry_Unsupported : nc.Error.Invalid_Registry_Index
+			if !posix.S_ISDIR(st.st_mode) {
+				return .Invalid_Registry_Index
+			}
+			load_unpacked(c, registry.id, dir, total) or_return
+			sources += 1
 		}
 	}
 	if sources == 0 {
