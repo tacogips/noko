@@ -17,7 +17,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import verdicts  # noqa: E402
+verdicts.refuse_optimized()
 WORK = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
 CHECK = ROOT / "tests" / "research_mesh" / "check.py"
@@ -83,38 +86,35 @@ def one(mutant):
     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
     (tree / "vendor").symlink_to(ROOT / "vendor")
     for file, anchor, replacement in edits:
-        path = tree / file
-        text = path.read_text()
-        assert text.count(anchor) == 1, f"{name}: anchor occurs {text.count(anchor)} times in {file}"
-        path.write_text(text.replace(anchor, replacement))
+        verdicts.replace_once(tree / file, anchor, replacement, name)
     binary = None
     for i, control in enumerate(controls):
         if control[0] == "unit":
             code, output = run(test_argv(control[1], control[2], base / f"test-{i}"), tree)
             # "Finished" proves that the mutant compiled and the test ran.
-            assert code != 0 and "Finished 1 test" in output and control[2] in output, \
-                f"{name} survived or did not compile ({code}):\n{output[-3000:]}"
+            verdicts.killed(name, code, output, "Finished 1 test", control[2])
         else:
             if binary is None:
                 binary = base / "noko"
                 code, output = run(["odin", "build", "odin/cmd/noko", *check_modes.plain(), f"-out:{binary}"], tree)
-                assert code == 0, f"{name} does not compile:\n{output[-3000:]}"
+                verdicts.succeeded(f"{name} build", code, output)
             code, output = run([sys.executable, "-B", str(CHECK), str(base / f"cli-{i}"), str(SEED), str(binary)],
                                ROOT, {"NOKO_RESEARCH_MESH_CASES": control[1]})
-            assert code != 0 and f"FAIL: {control[1]}" in output, f"{name} survived ({code}):\n{output[-3000:]}"
+            verdicts.killed(name, code, output, f"FAIL: {control[1]}")
     print(f"killed {name}", flush=True)
 
 
 def main():
     WORK.mkdir(parents=True, exist_ok=True)
-    assert not any(WORK.iterdir()), f"scratch is not empty: {WORK}"
+    if any(WORK.iterdir()):
+        sys.exit(f"scratch is not empty: {WORK}")
     # The unmutated tests pass first; the unmutated CLI cases ran in check.py.
     for _, _, controls in MUTANTS:
         for control in controls:
             if control[0] != "unit":
                 continue
             code, output = run(test_argv(control[1], control[2], WORK / "control"), ROOT)
-            assert code == 0 and "Finished 1 test" in output, f"unmutated {control[2]} fails:\n{output[-3000:]}"
+            verdicts.succeeded(f"unmutated {control[2]}", code, output, "Finished 1 test")
     (WORK / "control").unlink(missing_ok=True)
     with ThreadPoolExecutor(max_workers=2) as pool:
         list(pool.map(one, MUTANTS))

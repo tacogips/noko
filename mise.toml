@@ -5307,7 +5307,7 @@ python -B tests/specialist_lifecycle/check.py
 
 [tasks."verify:specialist-serve"]
 description = "Verify noko specialist serve without --once and the settlement of unstarted cancels: package boundaries, Lean, two Quint models with production replay and mutants, native store tests, source mutation controls and the real noko CLI over private stores"
-depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:noko-check"]
+depends = ["noko:raven", "verify:packages", "build:hako-sqlite", "build:http-tls", "build:noko-check"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
@@ -5318,6 +5318,24 @@ python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cm
 .raven/raven lean prove odin/specialist/proofs/Specialist.lean
 .raven/raven quint check odin/specialist/model.qnt
 .raven/raven quint check odin/specialist/service.qnt
+python -B tests/verdicts_test.py
+# Only the tests fill the seams of a preflight and a run.
+python -B tests/specialist_serve/seam_guard.py odin/cmd/noko
+preflight=main.specialist_preflight_never_drops_a_prepared_plan,main.specialist_preflight_skips_only_a_refused_job
+pass=main.specialist_pass_stops_once_on_lost_authority,main.specialist_pass_stops_on_an_unknown_state,main.specialist_pass_delivers_after_a_failed_job_only,main.specialist_preflight_skips_a_refused_middle_job,main.specialist_preflight_stops_when_a_plan_does_not_fit,main.specialist_pass_fixture_closes_what_it_opened,main.specialist_pass_fixture_leaves_no_state
+for mode in $check_modes; do
+  # One binary for each mode; the tests are selected when it runs.
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$RAVEN_RUN_DIR/cmd-tests-$mode"
+  for row in "2:$preflight" "7:$pass"; do
+    count="${row%%:*}"; names="${row#*:}"
+    # The pass tests open a job store, whose root may not lie below a directory that others can write.
+    fixture=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)noko-pass.XXXXXXXX")
+    out=$(TMPDIR="$fixture" "$RAVEN_RUN_DIR/cmd-tests-$mode" -tests:"$names" 2>&1) || { echo "$out"; exit 1; }
+    echo "$out"
+    echo "$out" | grep -Eq "Finished $count tests"
+    rm -rf "$fixture"
+  done
+done
 python -B tests/specialist_serve/check.py "$check_noko"
 python -B tests/specialist_serve/mutations.py "$RAVEN_RUN_DIR/specialist-mutations"
 '''
@@ -5347,7 +5365,7 @@ odin build odin/specialist/matrix_replay -vet $check_plain -define:SPECIALIST_MU
 python -B tests/matrix/check.py model "$d/replay" "$d/replay-mutant" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in specialist:20 specialisthost:15 specialistcli:9 connectors/matrix:7 connectors/registry:2; do
+  for row in specialist:20 specialisthost:25 specialistcli:9 connectors/matrix:7 connectors/registry:2; do
     package="${row%:*}"; count="${row#*:}"; name=$(basename "$package")
     fixture=$(mktemp -d "$d/$mode/$name-fixture.XXXXXXXX")
     # open_store refuses a root below a directory that others can write.
@@ -5994,6 +6012,7 @@ odin build odin/cmd/noko -vet -vet-packages:$packages -debug -out:"$d/noko-debug
 if [ -n "$check_release" ]; then
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:$packages -o:speed -out:"$d/noko-speed"
 fi
+unset NOKO_RESEARCH_MESH_CASES
 python -B "$suite/check.py" "$d/cli" "$d/seed" "$d/noko-debug" "${check_release:+$d/noko-speed}"
 python -B "$suite/mutations.py" "$d/mutations" "$d/seed"
 '''
@@ -6688,6 +6707,7 @@ for mode in $check_modes; do
   done
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,instances,instanceexecution,instancepatch -o:"$mode" -out:"$d/$mode/noko"
   mkdir "$scratch/cli-$mode"
+  unset NOKO_INSTANCE_CASES
   python -B "$suite/check.py" "$scratch/cli-$mode" "$d/$mode/noko"
 done
 python -B "$suite/mutations.py" "$scratch/mutations"

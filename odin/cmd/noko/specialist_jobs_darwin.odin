@@ -11,6 +11,7 @@ import cli "../../specialistcli"
 import host "../../specialisthost"
 import "core:encoding/hex"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -106,31 +107,45 @@ Job_Message :: struct {
 	refused: bool,
 }
 
-// Admits one active user owned head through the public catalog API and releases
-// every catalog lock before returning. A plan is compiled from the verified
-// bytes only when asked, and the caller releases it. A busy catalog is tried
-// again: it waits up to two seconds in total, besides the attempts themselves.
-// Every other refusal is final at once.
+// How one admission ended. The zero value is a plain refusal. Out_Of_Memory is
+// not a verdict on the job: the caller must not skip it and continue.
 @(private)
-job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil, message: ^Job_Message = nil) -> (binding: host.Binding, ok: bool) {
-	for attempt in 1 ..= ADMIT_ATTEMPTS {
-		admitted, done, busy := job_admit_once(config_root, store_root, workflow, plan, message)
-		if !busy || attempt == ADMIT_ATTEMPTS {return admitted, done}
-		time.sleep(ADMIT_WAIT)
-	}
-	return {}, false
+Job_Admission :: enum u8 {
+	Refused,
+	Admitted,
+	Out_Of_Memory,
 }
 
 @(private = "file")
-job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan, message: ^Job_Message) -> (binding: host.Binding, ok: bool, busy: bool) {
+job_refusal :: proc(failed: catalog.Error) -> Job_Admission {
+	return .Out_Of_Memory if failed == .Out_Of_Memory else .Refused
+}
+
+// Admits one active user owned head through the public catalog API and releases
+// every catalog lock before returning. A plan is compiled from the verified
+// bytes only when asked, with plans, and the caller releases it. A busy catalog is tried
+// again: it waits up to two seconds in total, besides the attempts themselves.
+// Every other refusal is final at once.
+@(private)
+job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil, message: ^Job_Message = nil, plans := context.allocator) -> (binding: host.Binding, result: Job_Admission) {
+	for attempt in 1 ..= ADMIT_ATTEMPTS {
+		admitted, done, busy := job_admit_once(config_root, store_root, workflow, plan, message, plans)
+		if !busy || attempt == ADMIT_ATTEMPTS {return admitted, done}
+		time.sleep(ADMIT_WAIT)
+	}
+	return {}, .Refused
+}
+
+@(private = "file")
+job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan, message: ^Job_Message, plans: mem.Allocator) -> (binding: host.Binding, result: Job_Admission, busy: bool) {
 	config_fd := catalog_directory(config_root)
-	if config_fd < 0 {return {}, false, false}
+	if config_fd < 0 {return {}, .Refused, false}
 	defer _ = posix.close(posix.FD(config_fd))
 	store_fd := catalog_directory(store_root)
-	if store_fd < 0 {return {}, false, false}
+	if store_fd < 0 {return {}, .Refused, false}
 	defer _ = posix.close(posix.FD(store_fd))
 	config_stat, store_stat: posix.stat_t
-	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, false, false}
+	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, .Refused, false}
 	root := catalog.Verified_Root {
 		store_fd      = store_fd,
 		config_fd     = config_fd,
@@ -144,10 +159,10 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 	authority: [16]u8
 	{
 		reader, opened := catalog.open_reader(root)
-		if opened != .None {return {}, false, opened == .Busy}
+		if opened != .None {return {}, job_refusal(opened), opened == .Busy}
 		defer _ = catalog.close(&reader)
 		set, listed := catalog.enumerate_active(&reader, caller, context.allocator)
-		if listed != .None {return {}, false, listed == .Busy}
+		if listed != .None {return {}, job_refusal(listed), listed == .Busy}
 		defer catalog.release_published(&set)
 		authority = set.authority
 		found := false
@@ -156,22 +171,22 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 				sequence, found = entry.sequence, true
 			}
 		}
-		if !found {return {}, false, false}
+		if !found {return {}, .Refused, false}
 	}
 	owner, opened := catalog.open(root, .Existing, context.allocator)
-	if opened != .None {return {}, false, opened == .Busy}
+	if opened != .None {return {}, job_refusal(opened), opened == .Busy}
 	expected := catalog.Snapshot{authority = authority, id = workflow, sequence = sequence}
 	selection, selected := catalog.select_durable(&owner, caller, expected, nil, {}, context.allocator)
 	if selected != .None {
 		_ = catalog.close(&owner)
-		return {}, false, selected == .Busy
+		return {}, job_refusal(selected), selected == .Busy
 	}
 	checked := catalog.durable_check(&selection)
 	revision := selection.revision
 	instance := selection.instance
 	compiled: ^flowrun.Plan
 	code := flowrun.Code.None
-	if plan != nil && checked == .None {compiled, code = flowrun.plan_compile(selection.bytes, context.allocator)}
+	if plan != nil && checked == .None {compiled, code = flowrun.plan_compile(selection.bytes, plans)}
 	// The message goes into the verified bytes after they compiled unchanged, and
 	// the result is compiled again. It is never cut.
 	if message != nil && checked == .None && code == .None && plan != nil {
@@ -179,15 +194,20 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 		filled, understood := cli.fill_message(string(selection.bytes), message.text, &text)
 		if filled || !understood {
 			flowrun.plan_release(&compiled)
-			if filled {compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), context.allocator)}
-			message.refused = !understood || code != .None
+			if filled {compiled, code = flowrun.plan_compile(transmute([]u8)strings.to_string(text), plans)}
+			message.refused = !understood || (code != .None && code != .Out_Of_Memory)
 		}
 	}
 	released := catalog.durable_release(&selection)
+	// Lack of memory comes before every other verdict and is never retried.
+	if code == .Out_Of_Memory || checked == .Out_Of_Memory || released == .Out_Of_Memory {
+		flowrun.plan_release(&compiled)
+		return {}, .Out_Of_Memory, false
+	}
 	refused := message != nil && message.refused
 	if checked != .None || released != .None || code != .None || refused {
 		flowrun.plan_release(&compiled)
-		return {}, false, checked == .Busy
+		return {}, .Refused, checked == .Busy
 	}
 	if plan != nil {plan^ = compiled}
 	authority_hex := hex.encode(authority[:], context.temp_allocator)
@@ -202,7 +222,7 @@ job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowru
 			revision = string(revision_hex),
 			instance = string(instance_hex),
 		},
-		true,
+		.Admitted,
 		false
 }
 
@@ -226,7 +246,8 @@ job_submit :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	source := command.values[.Variables] if .Variables in command.present else "{}"
 	if !cli.canonical(source, &variables) {return job_error("invalid variables JSON")}
 	binding, admitted := job_admit_workflow(config_root, store_root, command.values[.Workflow])
-	if !admitted {return job_error("workflow selection failed")}
+	if admitted == .Out_Of_Memory {return job_error("out of memory")}
+	if admitted != .Admitted {return job_error("workflow selection failed")}
 	body := strings.builder_make(context.temp_allocator)
 	cli.payload(&body, command.values[.Workflow], config, strings.to_string(variables))
 	store, status := host.open_store(job_root, .Create, catalog_directory)

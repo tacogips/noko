@@ -57,7 +57,9 @@ import time
 import urllib.parse
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+sys.path.append(str(Path(__file__).resolve().parents[2]))
 import check_modes  # noqa: E402
+import verdicts  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 HOST = "127.0.0.1"
@@ -1700,6 +1702,12 @@ def parse_args(argv):
     for name, p in check_modes.given((("debug", a.debug or ""), ("speed", a.speed or ""), ("fault", a.fault or ""))):
         if (not os.path.isabs(p) or not os.access(p, os.X_OK) or not os.path.isfile(p)):
             ap.error(f"--{name} must be an absolute executable file")
+    try:
+        chosen = verdicts.substring_selection(a.only, [(name, kind) for name, kind, _ in CASES], "--only")
+    except verdicts.Rejected as error:
+        ap.error(str(error))
+    if not any(kind != "fault" or a.fault for _, kind in chosen):
+        ap.error("every selected case needs a --fault binary")
     return a
 
 
@@ -1747,7 +1755,7 @@ def main():
     finally:
         cleanup()
     print(f"{ran} case runs, {checked} checks, {len(failures)} failures", flush=True)
-    return 1 if failures else 0
+    return 1 if failures or ran == 0 else 0
 
 
 if __name__ == "__main__":

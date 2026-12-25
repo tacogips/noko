@@ -9,7 +9,6 @@ Usage: mutations.py <new scratch directory>
 import atexit
 import os
 from pathlib import Path
-import re
 import shutil
 import stat
 import subprocess
@@ -18,7 +17,9 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import verdicts  # noqa: E402
 
 LIMIT = 1800
 MUTANTS = (
@@ -68,6 +69,7 @@ def run_tests(tree, tmp, package, label, name=None):
 
 
 def main():
+    verdicts.refuse_optimized()
     if len(sys.argv) != 2:
         sys.exit("usage: mutations.py <new scratch directory>")
     tree = Path(sys.argv[1]).resolve()
@@ -79,19 +81,17 @@ def main():
 
     for package in ("specialist", "specialisthost"):
         code, out = run_tests(tree, tmp, package, f"clean-{package}")
-        assert code == 0 and "successful" in out, out[-6000:]
+        verdicts.succeeded(f"clean {package}", code, out, "successful")
         print(f"ok   clean {package}", flush=True)
 
     for label, package, leaf, original, changed, test in MUTANTS:
         path = tree / "odin" / package / leaf
-        source = path.read_text()
-        assert source.count(original) == 1, (label, source.count(original))
-        path.write_text(source.replace(original, changed))
+        source = verdicts.replace_once(path, original, changed, label)
         try:
             code, out = run_tests(tree, tmp, package, label, test)
         finally:
             path.write_text(source)
-        assert code != 0 and re.search(r"Finished 1 test\b", out), (label, code, out[-6000:])
+        verdicts.killed(label, code, out, "Finished 1 test", test)
         print(f"ok   mutant {label} rejected by {test}", flush=True)
 
 

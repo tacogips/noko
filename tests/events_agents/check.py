@@ -11,7 +11,7 @@ no provider and no user data. The Lean proof, the Quint check and the model run
 are in the mise task.
 
 Run through `.raven/raven builds run` so RAVEN_RUN_DIR names private scratch.
-At most three jobs run at once.
+At most two jobs run at once.
 """
 import atexit
 from concurrent.futures import ThreadPoolExecutor
@@ -34,7 +34,9 @@ import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import verdicts  # noqa: E402
 
 PKG = ROOT / "odin/eventsserve"
 PROOF = PKG / "proofs/EventsAgents.lean"
@@ -42,7 +44,8 @@ SPEC = PKG / "agents.qnt"
 THEOREMS = ["launch_needs_grant", "launch_within_limit", "no_agents_in_process", "last_wins"]
 NAMED = ["launch", "ungranted", "ceiling", "mock", "spawn_failed", "absent", "crash_before_spawn",
          "crash_after_spawn", "redelivery"]
-REPLAY_MUTANTS = {"ignore_grant": "ungranted", "ignore_limit": "ceiling"}
+# mutant: (named run, the field that must differ)
+REPLAY_MUTANTS = {"ignore_grant": ("ungranted", "verdict"), "ignore_limit": ("ceiling", "verdict")}
 UNIT_MUTANTS = {"ignore_grant": "verdict_table", "ignore_limit": "verdict_never_exceeds_the_limit",
                 "spawn_unrecorded": "launch_steps", "first_receipt": "the_last_receipt_wins"}
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
@@ -558,15 +561,18 @@ def main():
     cases = private_scratch()
     print("evidence", evidence.relative_to(ROOT), flush=True)
 
-    def run(name, argv, expect_fail=False):
+    def run(name, argv, expect_fail=False, replay=None):
         log = evidence / (name + ".log")
         with log.open("x") as output:
             result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT, env=env,
                                     cwd=ROOT, stdin=subprocess.DEVNULL, timeout=LIMIT)
         with PRINT:
             print(name, "exit", result.returncode, "log", log.relative_to(ROOT),
-                  "(expected failure)" if expect_fail else "", flush=True)
+                  "(expected failure)" if expect_fail or replay else "", flush=True)
         text = log.read_text(errors="replace")
+        if replay:
+            verdicts.replay_rejected(result.returncode, text, *replay)
+            return text
         require((result.returncode != 0) == expect_fail, name, "exit", result.returncode, text[-2500:])
         return text
 
@@ -600,12 +606,12 @@ def main():
         run("replay-build", ["odin", "build", "odin/eventsserve/agents_replay", check_modes.tool(), "-vet", ATTR,
                              f"-out:{replay}"])
         run("replay-named", [replay, *named.values()])
-        for mutant, rejected in REPLAY_MUTANTS.items():
+        for mutant, (rejected, field) in REPLAY_MUTANTS.items():
             bad = work / ("replay-" + mutant)
             run("replay-build-" + mutant,
                 ["odin", "build", "odin/eventsserve/agents_replay", check_modes.tool(), "-vet", ATTR,
                  f"-define:EVENTS_AGENTS_MUTANT={mutant}", f"-out:{bad}"])
-            run("replay-rejects-" + mutant, [bad, named[rejected]], expect_fail=True)
+            run("replay-rejects-" + mutant, [bad, named[rejected]], replay=(named[rejected], field))
 
     def units():
         pure = sum(len(declared(path)) for path in sorted(PKG.glob("*_test.odin")))
@@ -648,7 +654,7 @@ def main():
         else:
             require(False, "P10 did not reject first_receipt")
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         for future in [pool.submit(job) for job in (proofs_and_replay, units, processes)]:
             future.result()
     print("events agents check passed", evidence.relative_to(ROOT))

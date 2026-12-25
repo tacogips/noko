@@ -44,14 +44,17 @@ import socket
 import subprocess
 import sys
 import tempfile
-import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(ROOT / "tests"))
 import refusal  # noqa: E402
+import owned  # noqa: E402
+import race_verdict  # noqa: E402
+from race_verdict import parse  # noqa: E402
 
 DOCUMENT = ("mutation Work($operation:String!,$expected:String!,$revision:String!,$request:String!,$signature:String!)"
             "{workHandover(operation:$operation,expected:$expected,revision:$revision,request:$request,signature:$signature)"
@@ -258,8 +261,18 @@ class Host:
 
     def __init__(self, binary, args, tok):
         self.token = tok
+        # Unbuffered, so that reading the URL line takes nothing from the drain.
         self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
+                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN, bufsize=0)
+        try:
+            self.announce(tok)
+        except BaseException as error:
+            [left] = owned.reap([self.proc], grace=0.0)
+            LEAKS.append((tok, (left.out + left.err).decode("utf-8", "replace")))
+            error.add_note(f"host exit {left.code}, cleanup {left.errors}")
+            raise
+
+    def announce(self, tok):
         self.proc.stdin.write(tok.encode() + b"\n")
         self.proc.stdin.close()
         self.port = None
@@ -300,24 +313,14 @@ class Host:
         return self.raw(b"\r\n".join(lines) + b"\r\n\r\n" + body)
 
     def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        """(exit code, rest of stdout, stderr). The code is None for a host that
+        had to be killed."""
+        ended = owned.settle(self.proc, timeout)
+        rest = ended.out.decode("utf-8", "replace")
+        err = ended.err.decode("utf-8", "replace")
         LEAKS.append((self.token, self.line + rest + err))
-        return code, rest, err
-
-
-def parse(response):
-    head, _, body = (response or b"").partition(b"\r\n\r\n")
-    m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-    return (int(m.group(1)) if m else None), body.decode("utf-8", "replace")
+        check(not ended.errors, f"host cleanup: {ended.errors}")
+        return None if ended.timed_out else ended.code, rest, err
 
 
 def mutation_body(operation, version, revision, req, sig, document=DOCUMENT, variables=None):
@@ -380,22 +383,19 @@ def journey(binary, label):
             return host.post(mutation_body(f"noko.work.{action}", version, revision, req, sig))
 
         reply, code = serve(binary, b, launch_args(b, action, task, key(seed), version, revision, entry), send, f"{label} {action}", ok_codes=(0,))
-        status, body = parse(reply)
-        if not check(status == 200, f"{label} {action}: HTTP {status} {body[:200]!r}"):
-            return None
-        j = json.loads(body)
-        wh = (j.get("data") or {}).get("workHandover")
-        if not check(wh is not None and "errors" not in j, f"{label} {action}: no confirmation {body[:300]!r}"):
-            return None
-        check(list(wh) == ["storeVersion", "revision", "generation", "attempt", "phase", "entry"], f"{label} {action}: field order {list(wh)}")
         after = b.show(task)
         m = after["managed"]
-        check(wh["storeVersion"] == str(version + 1) and after["store_version"] == version + 1, f"{label} {action}: board version {wh} {after['store_version']}")
-        check(wh["revision"] == str(revision + 1) and int(after["revision"]) == revision + 1, f"{label} {action}: task revision {wh} {after['revision']}")
-        check(wh["phase"] == PHASE[action] == m["phase"], f"{label} {action}: phase {wh['phase']} vs {m['phase']}")
-        check(wh["generation"] == str(m["generation"]) and wh["attempt"] == str(m["attempt"]), f"{label} {action}: fences {wh} vs {m}")
-        check(wh["entry"] == entry == m["head"], f"{label} {action}: entry {wh['entry']} vs {m['head']} vs {entry}")
-        check(all(isinstance(v, str) for v in wh.values()), f"{label} {action}: every field is a string")
+        if not check(m is not None, f"{label} {action}: the task is not managed after the write"):
+            return None
+        want = race_verdict.expected(version + 1, revision + 1, m["generation"], m["attempt"], PHASE[action], entry)
+        why = race_verdict.confirmation(reply, want)
+        if not check(why is None, f"{label} {action}: {why}: {(reply or b'')[:300]!r}"):
+            return None
+        wh = json.loads(parse(reply)[1])["data"]["workHandover"]
+        check(after["store_version"] == version + 1, f"{label} {action}: board version {after['store_version']}")
+        check(int(after["revision"]) == revision + 1, f"{label} {action}: task revision {after['revision']}")
+        check(m["phase"] == PHASE[action], f"{label} {action}: board phase {m['phase']}")
+        check(m["head"] == entry, f"{label} {action}: board head {m['head']} vs {entry}")
         check(code == 0, f"{label} {action}: exit {code}")
         return {"req": req, "sig": sig, "entry": entry, "version": version, "revision": revision, "wh": wh}
 
@@ -605,28 +605,37 @@ def race(binary, label):
     second = b.sign("assign", OWNER, t1, worker=OTHER, reviewer=SPARE, state=state)
     V, R = first[2], first[3]
     hosts = []
-    for req, sig, *_ in (first, second):
-        hosts.append((Host(binary, launch_args(b, "assign", t1, owner, V, R, entry_of(req, sig)), token()), req, sig))
-    check(all(h.port is not None for h, _, _ in hosts), f"{label}: race hosts did not start")
-    replies = [None, None]
-    gate = threading.Barrier(2)
+    codes = []
+    replies = []
+    try:
+        for req, sig, *_ in (first, second):
+            hosts.append((Host(binary, launch_args(b, "assign", t1, owner, V, R, entry_of(req, sig)), token()), req, sig))
+        check(all(h.port is not None for h, _, _ in hosts), f"{label}: race hosts did not start")
 
-    def go(i):
-        h, req, sig = hosts[i]
-        gate.wait()
-        replies[i] = h.post(mutation_body("noko.work.assign", V, R, req, sig))
+        def post(i):
+            h, req, sig = hosts[i]
+            return h.post(mutation_body("noko.work.assign", V, R, req, sig))
 
-    threads = [threading.Thread(target=go, args=(i,)) for i in range(2)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join(60)
-    codes = [h.finish() for h, _, _ in hosts]
-    wins = ['"workHandover"' in parse(r)[1] and "errors" not in parse(r)[1] for r in replies]
-    check(sum(wins) == 1, f"{label}: expected one winner, got {wins}")
-    check(all(c[0] in (0, 1) for c in codes), f"{label}: race exits {[c[0] for c in codes]}")
+        replies = owned.race_threads([lambda i=i: post(i) for i in range(2)],
+                                     unblock=[h.proc.kill for h, _, _ in hosts])
+    finally:
+        for (h, _, _), (value, error, left) in zip(hosts, owned.finish_hosts([h for h, _, _ in hosts])):
+            codes.append(value)
+            if left is not None:
+                LEAKS.append((h.token, h.line + (left.out + left.err).decode("utf-8", "replace")))
+            check(error is None, f"{label}: race cleanup {error}")
+    for (h, _, _), reply in zip(hosts, replies):
+        LEAKS.append((h.token, (reply or b"").decode("utf-8", "replace")))
+    # A fresh board: the winner starts generation 1 with attempt 1.
+    wants = [race_verdict.expected(V + 1, R + 1, 1, 1, PHASE["assign"], entry_of(req, sig)) for req, sig, *_ in (first, second)]
+    winner_index, why = race_verdict.judge(replies, wants)
+    check(why is None, f"{label}: {why}")
+    exits = [None if value is None else value[0] for value in codes]
+    check(all(code in (0, 1) for code in exits), f"{label}: race exits {exits}")
+    if winner_index is None:
+        return
     m = b.show(t1)["managed"]
-    winner = first if wins[0] else second
+    winner = (first, second)[winner_index]
     check(m is not None and m["head"] == entry_of(winner[0], winner[1]) and int(m["generation"]) == 1, f"{label}: board does not hold the winner")
     check(b.show(t1)["store_version"] == V + 1, f"{label}: the loser committed")
 

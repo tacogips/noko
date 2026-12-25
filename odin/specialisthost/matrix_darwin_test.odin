@@ -7,6 +7,7 @@ package specialisthost
 // texts come from docs/migration/noko-matrix.md.
 
 import sp "../specialist"
+import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -499,4 +500,76 @@ answer_is_posted_once :: proc(t: ^testing.T) {
 		settle(t, store, send, .Sent, .Delivered)
 	}
 	expect_idle(t, store, SCOPE)
+}
+
+@(test)
+report_room_is_reserved_before_the_commit :: proc(t: ^testing.T) {
+	f, ok := matrix_open(t)
+	if !ok {return}
+	defer matrix_close(&f)
+	store := &f.store
+	events := []Matrix_Event{message_event("$one", "first"), message_event("$two", "second")}
+	page := Matrix_Page{"key", "", false, "n", events}
+	routing := `{"body":"","workflow":"w"}`
+	// The list is empty, or holds one earlier id and has no room for more.
+	for prior in 0 ..= 1 {
+		failing := Failing_Allocator{backing = context.temp_allocator}
+		accepted := make([dynamic]string, 0, prior, failing_allocator(&failing))
+		if prior == 1 {append(&accepted, "$earlier")}
+		failing.fail_at = failing.calls + 1
+		testing.expect_value(t, matrix_accept(store, SCOPE, page, &accepted), Status.Store_Failed)
+		testing.expect_value(t, len(accepted), prior)
+		if prior == 1 {testing.expect_value(t, accepted[0], "$earlier")}
+		testing.expect_value(t, number(t, store, "SELECT count(*) FROM specialist_tasks"), i64(0))
+		testing.expect_value(t, number(t, store, "SELECT count(*) FROM specialist_provider_cursors"), i64(0))
+		delete(accepted)
+	}
+	accepted := make([dynamic]string, context.temp_allocator)
+	testing.expect_value(t, matrix_accept(store, SCOPE, page, &accepted), Status.Ok)
+	testing.expect_value(t, len(accepted), 2)
+	routed, status := matrix_route_waiting(store, SCOPE, routing)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, len(routed), 2)
+	// An empty page after it: nothing is accepted or routed a second time.
+	testing.expect_value(t, matrix_accept(store, SCOPE, {"key", "n", true, "nn", nil}, &accepted), Status.Ok)
+	testing.expect_value(t, len(accepted), 2)
+	again, repeated := matrix_route_waiting(store, SCOPE, routing)
+	testing.expect_value(t, repeated, Status.Ok)
+	testing.expect_value(t, len(again), 0)
+}
+
+@(test)
+a_failed_row_copy_routes_nothing :: proc(t: ^testing.T) {
+	f, ok := matrix_open(t)
+	if !ok {return}
+	defer matrix_close(&f)
+	store := &f.store
+	events: [MATRIX_ROUTE_BATCH]Matrix_Event
+	for &event, i in events {
+		event = message_event(fmt.tprintf("$e%03d", i), "work")
+	}
+	testing.expect_value(t, len(accept(t, store, SCOPE, "key", events[:])), MATRIX_ROUTE_BATCH)
+	routing := `{"body":"","workflow":"w"}`
+	routed_count := cstring("SELECT count(*) FROM specialist_continuations WHERE json_extract(payload,'$.workflow')='w'")
+
+	saved := context.temp_allocator
+	dry := Failing_Allocator{backing = saved}
+	context.temp_allocator = failing_allocator(&dry)
+	ids, listed := query_texts(store.db, "SELECT id FROM specialist_continuations ORDER BY id")
+	context.temp_allocator = saved
+	testing.expect(t, listed && len(ids) == MATRIX_ROUTE_BATCH)
+	testing.expect(t, dry.calls > MATRIX_ROUTE_BATCH)
+
+	for position in 1 ..= dry.calls {
+		failing := Failing_Allocator{backing = saved, fail_at = position}
+		context.temp_allocator = failing_allocator(&failing)
+		none, status := matrix_route_waiting(store, SCOPE, routing)
+		context.temp_allocator = saved
+		testing.expect_value(t, status, Status.Store_Failed)
+		testing.expect_value(t, len(none), 0)
+	}
+	testing.expect_value(t, number(t, store, routed_count), i64(0))
+	routed, status := matrix_route_waiting(store, SCOPE, routing)
+	testing.expect_value(t, status, Status.Ok)
+	testing.expect_value(t, len(routed), MATRIX_ROUTE_BATCH)
 }

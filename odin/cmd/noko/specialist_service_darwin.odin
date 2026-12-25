@@ -73,8 +73,8 @@ spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease,
 		cursor = moved
 		key := host.request_hash("held", job.dispatch_id)
 		if sp.holds_skip(&holds, key, service.pass, service.retrying) {continue}
-		reason, broken := spec_service_job(ctx, store, lease, job.dispatch_id)
-		if broken {return BROKEN_REASON}
+		reason, stop := spec_service_job(ctx, store, lease, job.dispatch_id)
+		if stop != "" {return stop}
 		if reason == "" {continue}
 		switch sp.holds_put(&holds, key, hash.fnv64a(transmute([]u8)reason), service.pass) {
 		case .New:
@@ -89,32 +89,34 @@ spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease,
 	}
 }
 
-// Preflights and runs one job. A returned reason means that it was not started.
+// Preflights and runs one job. held means that it was not started. A non-empty
+// stop ends the service and is static text.
 @(private = "file")
-spec_service_job :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string) -> (held: string, broken: bool) {
+spec_service_job :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string) -> (held, stop: string) {
 	preview, read := host.dispatch_preview(store, dispatch_id)
-	if read == .Store_Failed {return "", true}
-	if read != .Ok {return job_status_text(read), false}
-	prepared, reason := spec_prepare(ctx, &preview, "")
-	if reason != "" {return reason, false}
+	if read == .Store_Failed {return "", BROKEN_REASON}
+	if read != .Ok {return job_status_text(read), ""}
+	prepared, reason, fatal := spec_prepare(ctx, &preview, "")
+	if fatal {return "", OUT_OF_MEMORY}
+	if reason != "" {return reason, ""}
 	defer flowrun.plan_release(&prepared.plan)
 	// A signal during the preflight leaves the job queued.
-	if flowrun.darwin_cancelled(nil) {return "", false}
+	if flowrun.darwin_cancelled(nil) {return "", ""}
 	// The preflight may have outlasted the lease. Start nothing for a lost one.
-	if !spec_lease_renew(lease, true) {return "", true}
+	if !spec_lease_renew(lease, true) {return "", BROKEN_REASON}
 	_, end, why := spec_run(ctx, store, lease, dispatch_id, &prepared)
 	switch end {
 	case .Broken:
-		return "", true
+		return "", BROKEN_REASON
 	case .Refused:
-		return why, false
+		return why, ""
 	case .Failed:
 		spec_service_note(dispatch_id, "failed", why)
 	case .Cancelled:
 		spec_service_note(dispatch_id, "cancelled", "")
 	case .Completed:
 	}
-	return "", false
+	return "", ""
 }
 
 // One line on stderr. The id is a JSON string, so it cannot forge a line. A

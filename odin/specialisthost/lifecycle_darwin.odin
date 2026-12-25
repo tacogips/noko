@@ -51,27 +51,72 @@ child_session_id :: proc(dispatch_id: string) -> string {
 // drops the lock when the process dies, which is the only proof of an orphan.
 Run_Lock :: struct {
 	fd:   posix.FD,
-	path: cstring,
+	path: cstring, // temporary allocator
 }
 
-hold_run :: proc(root, dispatch_id: string) -> (Run_Lock, bool) {
-	name := strings.concatenate({root, "/run-", deterministic_id({dispatch_id}), ".lock"}, context.temp_allocator)
-	path := strings.clone_to_cstring(name, context.temp_allocator)
-	fd := posix.open(path, {.WRONLY, .CREAT, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
-	if fd < 0 {return {}, false}
-	opened, linked: posix.stat_t
-	// The second look refuses a file that its last holder removed meanwhile.
-	if run_flock(i32(fd), LOCK_EX | LOCK_NB) != 0 || posix.fstat(fd, &opened) != .OK ||
-	   posix.stat(path, &linked) != .OK || opened.st_ino != linked.st_ino || opened.st_dev != linked.st_dev {
+// The zero value is the refusal: it is no evidence about a run.
+Run_Hold :: enum {
+	Unusable, // the leaf is not a private regular file of this user
+	Live, // another holder has it
+	Held,
+}
+
+// Runs after the exclusive lock was taken and before the path is checked
+// against it. nil in every command; tests replace the leaf here.
+Lock_Seam :: proc(path: cstring)
+
+// The path still names the file that is open.
+@(private)
+same_file :: proc(path: cstring, opened: ^posix.stat_t) -> bool {
+	linked: posix.stat_t
+	return posix.lstat(path, &linked) == .OK && linked.st_ino == opened.st_ino && linked.st_dev == opened.st_dev
+}
+
+@(private)
+run_lock_path :: proc(root, dispatch_id: string) -> (path: cstring, ok: bool) {
+	digest := deterministic_id({dispatch_id})
+	if len(digest) != 2 * sha2.DIGEST_SIZE_256 {return nil, false}
+	name, failed := strings.concatenate({root, "/run-", digest, ".lock"}, context.temp_allocator)
+	if failed != nil {return nil, false}
+	cloned, clone_failed := strings.clone_to_cstring(name, context.temp_allocator)
+	return cloned, clone_failed == nil
+}
+
+hold_run :: proc(root, dispatch_id: string, seam: Lock_Seam = nil) -> (Run_Lock, Run_Hold) {
+	path, named := run_lock_path(root, dispatch_id)
+	if !named {return {}, .Unusable}
+	// NONBLOCK: a FIFO at this leaf fails at once instead of waiting for a reader.
+	fd := posix.open(path, {.WRONLY, .CREAT, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, {.IRUSR, .IWUSR})
+	if fd < 0 {return {}, .Unusable}
+	opened: posix.stat_t
+	if posix.fstat(fd, &opened) != .OK || !posix.S_ISREG(opened.st_mode) || opened.st_uid != posix.geteuid() {
 		_ = posix.close(fd)
-		return {}, false
+		return {}, .Unusable
 	}
-	return Run_Lock{fd, path}, true
+	if run_flock(i32(fd), LOCK_EX | LOCK_NB) != 0 {
+		held := posix.errno() == .EAGAIN
+		_ = posix.close(fd)
+		return {}, .Live if held else .Unusable
+	}
+	if seam != nil {seam(path)}
+	// The second look refuses a leaf that was removed or replaced meanwhile.
+	// Winning the lock proves that no holder has this file, so a mismatch is not
+	// evidence of a live run.
+	if !same_file(path, &opened) {
+		_ = posix.close(fd)
+		return {}, .Unusable
+	}
+	return Run_Lock{fd, path}, .Held
 }
 
+// Removes the leaf if it is still the locked file when it is looked at. The
+// look and the unlink are two calls, so this is no atomic compare-and-unlink:
+// participants cooperate in a private directory and do not swap a held leaf
+// while it is released.
 release_run :: proc(lock: ^Run_Lock) {
 	if lock.path == nil {return}
-	_ = posix.unlink(lock.path)
+	opened: posix.stat_t
+	if posix.fstat(lock.fd, &opened) == .OK && same_file(lock.path, &opened) {_ = posix.unlink(lock.path)}
 	_ = posix.close(lock.fd)
 	lock^ = {}
 }
@@ -190,10 +235,24 @@ start_locked :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start, Sta
 	return row.start, .Ok
 }
 
-// Reserves, claims and starts one dispatch in a single transaction.
-start_dispatch :: proc(store: ^Store, dispatch_id: string) -> (Dispatch_Start, Status) {
+// The service lease that a claim depends on. The zero value claims without a
+// lease, which is the explicit execute of one dispatch.
+Lease_Claim :: struct {
+	name, holder: string,
+	generation:   i64,
+}
+
+// Reserves, claims and starts one dispatch in a single transaction. A leased
+// claim reads the lease in that transaction, so a superseded service that was
+// paused after its last renewal takes nothing.
+start_dispatch :: proc(store: ^Store, dispatch_id: string, lease := Lease_Claim{}) -> (Dispatch_Start, Status) {
 	db := store.db
 	if !begin(db) {return {}, .Store_Failed}
+	if lease.name != "" {
+		if held := lease_held_by(db, lease.name, lease.holder, lease.generation); held != .Ok {
+			return {}, finish(db, held)
+		}
+	}
 	started, status := start_locked(store, dispatch_id)
 	status = finish(db, status)
 	if status != .Ok {return {}, status}
@@ -325,20 +384,22 @@ select_mock_dispatchable :: proc(store: ^Store, task_id, principal, event_id: st
 // other unfinished state blocks the rows behind it.
 deliver_mock_outbox :: proc(store: ^Store, task_id: string) -> (delivered: [dynamic]string, status: Status) {
 	db := store.db
-	delivered = make([dynamic]string, context.temp_allocator)
-	if !begin(db) {return delivered, .Store_Failed}
+	sent, unmade := make([dynamic]string, context.temp_allocator)
+	if unmade != nil || !begin(db) {return nil, .Store_Failed}
 	for {
 		head, ok := query(db,
 			"SELECT o.seq,o.state,COALESCE(o.event_id,'outbox-' || o.seq) FROM specialist_outbox o JOIN specialist_tasks t ON t.task_id=o.task_id AND t.principal=o.destination WHERE o.task_id=?1 AND o.state NOT IN ('delivered','permanent_failure') ORDER BY o.seq LIMIT 1",
 			3, task_id)
-		if !ok {return delivered, finish(db, .Store_Failed)}
+		if !ok {return nil, finish(db, .Store_Failed)}
 		if !head.found || head.texts[1] != "pending" {break}
 		n, done := execute(db, "UPDATE specialist_outbox SET state='delivered',generation=generation+1,event_id=?2 WHERE seq=?1 AND state='pending'",
 			head.integers[0], head.texts[2])
-		if !done || n != 1 {return delivered, finish(db, .Store_Failed)}
-		append(&delivered, head.texts[2])
+		if !done || n != 1 {return nil, finish(db, .Store_Failed)}
+		if _, failed := append(&sent, head.texts[2]); failed != nil {return nil, finish(db, .Store_Failed)}
 	}
-	return delivered, finish(db, .Ok)
+	status = finish(db, .Ok)
+	if status != .Ok {return nil, status}
+	return sent, .Ok
 }
 
 Lease :: struct {
@@ -394,19 +455,22 @@ release_lease :: proc(store: ^Store, name, holder: string, generation: i64) -> S
 }
 
 // Moves running dispatches without a live owner process to recovery. A held
-// run lock proves a live owner, whatever its age.
-recover_orphans :: proc(store: ^Store, root: string) -> (recovered: i64, status: Status) {
+// run lock proves a live owner, whatever its age. An unusable lock proves
+// nothing: its dispatch is left alone and the result is .Unsafe_Path.
+recover_orphans :: proc(store: ^Store, root: string, seam: Lock_Seam = nil) -> (recovered: i64, status: Status) {
 	db := store.db
 	running, ok := query_texts(db, "SELECT dispatch_id FROM specialist_dispatches WHERE state=?1 ORDER BY dispatch_id", sp.dispatch_state_name(.Running))
 	if !ok {return 0, .Store_Failed}
+	unusable := false
 	for id in running {
-		lock, orphan := hold_run(root, id)
-		if !orphan {continue}
+		lock, held := hold_run(root, id, seam)
+		if held == .Unusable {unusable = true}
+		if held != .Held {continue}
 		n, done := execute(db, "UPDATE specialist_dispatches SET state=?2 WHERE dispatch_id=?1 AND state=?3",
 			id, sp.dispatch_state_name(.Recovery_Required), sp.dispatch_state_name(.Running))
 		release_run(&lock)
 		if !done {return recovered, .Store_Failed}
 		recovered += i64(n)
 	}
-	return recovered, .Ok
+	return recovered, .Unsafe_Path if unusable else .Ok
 }

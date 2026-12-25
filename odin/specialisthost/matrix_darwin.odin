@@ -137,7 +137,8 @@ accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event) ->
 
 // Messages and position are one transaction. .Conflict means that the position
 // moved since the request; nothing is written then. The ids of new events are
-// appended to accepted after the commit (temporary allocator texts).
+// appended to accepted after the commit (temporary allocator texts). Room for
+// them is reserved before the commit: a committed job is always reported.
 matrix_accept :: proc(store: ^Store, scope: Matrix_Scope, page: Matrix_Page, accepted: ^[dynamic]string) -> Status {
 	db := store.db
 	if !begin(db) {return .Store_Failed}
@@ -154,6 +155,7 @@ matrix_accept :: proc(store: ^Store, scope: Matrix_Scope, page: Matrix_Page, acc
 	saved, saved_ok := execute(db, "INSERT INTO specialist_provider_cursors(provider,cursor) VALUES(?1,?2) ON CONFLICT(provider) DO UPDATE SET cursor=excluded.cursor",
 		page.key, page.next)
 	if !saved_ok || saved != 1 {return finish(db, .Store_Failed)}
+	if reserve(accepted, len(accepted) + len(fresh)) != nil {return finish(db, .Store_Failed)}
 	status := finish(db, .Ok)
 	if status == .Ok {append(accepted, ..fresh[:])}
 	return status
@@ -165,19 +167,18 @@ matrix_accept :: proc(store: ^Store, scope: Matrix_Scope, page: Matrix_Page, acc
 // order.
 matrix_route_waiting :: proc(store: ^Store, scope: Matrix_Scope, routing: string) -> ([dynamic]string, Status) {
 	db := store.db
-	none := make([dynamic]string, context.temp_allocator)
-	if !begin(db) {return none, .Store_Failed}
+	if !begin(db) {return nil, .Store_Failed}
 	ids, ok := query_texts(db,
 		"SELECT c.id FROM specialist_continuations c JOIN specialist_tasks t ON t.task_id=c.task_id JOIN specialist_intake_metadata m ON m.task_id=t.task_id WHERE t.state='queued' AND m.route='work' AND m.account_id=?1 AND m.room_id=?2 AND CASE WHEN json_valid(c.payload) THEN COALESCE(json_extract(c.payload,'$.route')='work',0) ELSE 0 END ORDER BY c.id LIMIT 200",
 		scope.account, scope.room)
-	if !ok {return none, finish(db, .Store_Failed)}
+	if !ok {return nil, finish(db, .Store_Failed)}
 	for id in ids {
 		changed, done := execute(db, "UPDATE specialist_continuations SET payload=json_set(?2,'$.body',json_extract(payload,'$.body')) WHERE id=?1",
 			id, routing)
-		if !done || changed != 1 {return none, finish(db, .Store_Failed)}
+		if !done || changed != 1 {return nil, finish(db, .Store_Failed)}
 	}
 	status := finish(db, .Ok)
-	if status != .Ok {return none, status}
+	if status != .Ok {return nil, status}
 	return ids, .Ok
 }
 

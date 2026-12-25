@@ -24,10 +24,12 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests"))
+import verdicts  # noqa: E402
 RUN = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
 BINARIES = [Path(p).resolve() for p in sys.argv[3:] if p]  # the optimized build is empty outside a release check
-ONLY = [c for c in os.environ.get("NOKO_RESEARCH_MESH_CASES", "").split(",") if c]
+ONLY = os.environ.get("NOKO_RESEARCH_MESH_CASES", "")
 TOKEN = "0123456789abcdef0123456789abcdef"
 FINDINGS = "The cache entry was never invalidated."
 PLAN = "Inspect the cache log"
@@ -482,8 +484,8 @@ RESEARCH = {"R1": r1, "R2": r2, "R3": r3, "R4": r4, "R5": r5}
 MESH = {"M1": m1, "M2": m2, "M3": m3, "M4": m4, "M5": m5, "M6": m6, "M7": m7, "M8": m8, "M9": m9}
 
 
-def selected(cases):
-    return {name: case for name, case in cases.items() if not ONLY or name in ONLY}
+def selected(cases, names):
+    return {name: case for name, case in cases.items() if name in names}
 
 
 def guarded(label, function, *args):
@@ -494,12 +496,18 @@ def guarded(label, function, *args):
 
 
 def main():
+    try:
+        names = verdicts.selection(ONLY, [*RESEARCH, *MESH], "NOKO_RESEARCH_MESH_CASES")
+    except verdicts.Rejected as error:
+        sys.exit(str(error))
+    if not BINARIES:
+        sys.exit("research_mesh: no binary was given, so no case can run")
     os.umask(0o077)
     RUN.mkdir(mode=0o700, parents=True, exist_ok=True)
     assert not any(RUN.iterdir()), f"scratch is not empty: {RUN}"
     for index, binary in enumerate(BINARIES):
         label = f"b{index}"
-        research = selected(RESEARCH)
+        research = selected(RESEARCH, names)
         module = research_module(binary, label) if research else None
         for name, case in research.items():
             guarded(f"{name} {label}", case, module, binary, label)
@@ -516,9 +524,9 @@ def main():
                 if node:
                     node.close()
 
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            list(pool.map(mesh, selected(MESH).items()))
-    if failures or not BINARIES:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(mesh, selected(MESH, names).items()))
+    if failures:
         print(f"research_mesh: {len(failures)} failures", flush=True)
         sys.exit(1)
     print("research_mesh CLI checks passed")

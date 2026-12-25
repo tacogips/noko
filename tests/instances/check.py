@@ -20,6 +20,9 @@ import subprocess
 import sys
 import tempfile
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import owned  # noqa: E402
+
 MARKER = "SYNTHETIC-DEFINITION-MARKER"
 ROOT_MARKER = "CANARYROOT"
 FIELDS = "identity profile scope workflowId workflowScope displayName workflowRevision planInstance revision"
@@ -115,12 +118,18 @@ class Host:
         rest = ["--once", "--allow", mode] + (["--definition", definition] if definition else [])
         self.token = hashlib.sha256(os.urandom(32)).hexdigest()
         TOKENS.append(self.token)
+        # Unbuffered, so that reading the URL line takes nothing from the drain.
         self.proc = subprocess.Popen(world.argv("serve", rest, profile, scope), stdin=subprocess.PIPE,
-                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=world.base)
-        self.proc.stdin.write(stdin if stdin is not None else self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
+                                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=world.base,
+                                     bufsize=0)
+        try:
+            self.proc.stdin.write(stdin if stdin is not None else self.token.encode() + b"\n")
+            self.proc.stdin.close()
+            ready = select.select([self.proc.stdout], [], [], 20)[0]
+            self.line = self.proc.stdout.readline().decode() if ready else ""
+        except BaseException:
+            owned.reap([self.proc], grace=0.0)
+            raise
         m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
         self.port = int(m.group(1)) if m else None
 
@@ -155,19 +164,11 @@ class Host:
         return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
 
     def finish(self):
-        try:
-            code = self.proc.wait(timeout=30)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        out = self.proc.stdout.read().decode()
-        err = self.proc.stderr.read().decode()
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        STREAMS.append(out + err)
-        check(code is not None, "a one-shot host never exited")
-        return code
+        ended = owned.settle(self.proc, 30)
+        STREAMS.append((ended.out + ended.err).decode("utf-8", "replace"))
+        check(not ended.errors, f"host cleanup: {ended.errors}")
+        check(not ended.timed_out, "a one-shot host never exited")
+        return None if ended.timed_out else ended.code
 
 
 def exchange(world, mode, send, definition=None, **where):
@@ -411,13 +412,13 @@ def races(w):
     revision = 1
     for round_ in range(6):
         stale = revision - 1 if round_ % 2 else revision
-        procs = [subprocess.Popen(w.argv("update", ["--identity", "race", "--display-name", f"writer {n}",
-                                                    "--if-revision", expected]),
-                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=w.base)
-                 for n, expected in enumerate((revision, stale))]
-        results = [(p.communicate(timeout=60), p.returncode) for p in procs]
-        winners = [n for n, (_, code) in enumerate(results) if code == 0]
-        losers = [err for (_, err), code in results if code != 0]
+        def writer(n, expected):
+            argv = w.argv("update", ["--identity", "race", "--display-name", f"writer {n}", "--if-revision", expected])
+            return lambda: subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=w.base)
+
+        results = owned.race_processes([writer(n, expected) for n, expected in enumerate((revision, stale))])
+        winners = [n for n, (_, _, code) in enumerate(results) if code == 0]
+        losers = [err for _, err, code in results if code != 0]
         check(len(winners) == 1 and losers == [b"noko: instance: Stale\n"], f"race {round_}: {results}")
         if round_ % 2:
             check(winners == [0], f"the stale writer won race {round_}")
