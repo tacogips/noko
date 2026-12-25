@@ -102,7 +102,7 @@ for mode in $check_flags; do
     -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$work/tests"
   if test "$pkg" = odin/aicli; then
     odin build "$pkg/cmd" -vet -vet-packages:main,aicli "$mode" -out:"$work/noko"
-    python "$pkg/tests/check.py" "$work/noko"
+    python "$pkg/tests/check.py" "$work/noko" --package-command
   elif test "$pkg" = odin/pdfcli; then
     odin build odin/cmd/noko -vet -vet-packages:main,pdfcli,aicli "$mode" -out:"$work/noko"
     python "$pkg/tests/check.py" "$work/noko"

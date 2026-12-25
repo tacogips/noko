@@ -1,6 +1,8 @@
 """Offline executable tests for `noko ai run` (design.md section 14).
 
-Usage: python check.py ABSOLUTE_PATH_TO_NOKO
+Usage: python check.py ABSOLUTE_PATH_TO_NOKO [--package-command]
+
+--package-command: the binary is odin/aicli/cmd, not the shipped noko.
 
 The real binary, the real adapter and the real Miko driver run against
 tests/provider.py, copied under .raven/noko-aicli/ with an absolute interpreter
@@ -20,8 +22,9 @@ import threading
 import time
 from pathlib import Path
 
-if len(sys.argv) != 2 or not os.path.isabs(sys.argv[1]) or not os.access(sys.argv[1], os.X_OK):
-    sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO")
+SHIPPED = sys.argv[2:] != ["--package-command"]
+if (SHIPPED and len(sys.argv) != 2) or not os.path.isabs(sys.argv[1]) or not os.access(sys.argv[1], os.X_OK):
+    sys.exit("usage: check.py ABSOLUTE_PATH_TO_NOKO [--package-command]")
 BIN = sys.argv[1]
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -366,8 +369,9 @@ check(case.calls() == [], "blank prompt: no launch")
 
 case = Case("ok")
 proc = run(case.base("--model", "bad model!", "--", "p"))
-# The package's own command names the option, noko names the route: both state the whole rule.
-expect(proc, 2, b"", "must be 1 to 256 visible ASCII bytes without spaces, not starting with '-'", case.secrets("bad model"), "invalid model")
+# noko refuses in the command and names the route; the package's own command refuses in the adapter.
+expect(proc, 2, b"", "model: claude-code: the model must be 1 to 256" if SHIPPED else "error: model is invalid",
+       case.secrets("bad model"), "invalid model")
 check(case.calls() == [], "invalid model: no launch")
 
 # stdin on a terminal is refused without reading.
