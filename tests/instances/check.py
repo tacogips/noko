@@ -366,7 +366,7 @@ def definitions(w):
     args = lambda: ["--identity", "next", "--workflow", "report", "--definition", w.definition,
                     "--display-name", "N", "--if-revision", "0"]
     for text, reason in (("{", "InvalidDefinition"), ("", "InvalidDefinition"), (plan("other"), "WorkflowMismatch"),
-                         (plan(node={"id": "n", "kind": "agent"}), "DefinitionDenied"),
+                         (plan(node={"id": "n", "kind": "agent"}), "InvalidDefinition"),
                          (json.dumps({**json.loads(plan()), "grants": []}), "InvalidDefinition")):
         write(w.definition, text)
         w.refuse("create", args(), reason)

@@ -484,7 +484,8 @@ admission_refusals_leave_the_image_unchanged :: proc(t: ^testing.T) {
 	} {
 		{"", .Invalid_Definition},
 		{"{", .Invalid_Definition},
-		{`{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`, .Definition_Denied},
+		// An agent cannot be the entry step, so compilation fails before admission.
+		{`{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`, .Invalid_Definition},
 		{`{"format":"noko-plan-1","id":"report","requires":["local"],"entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`, .Definition_Denied},
 		{`{"format":"noko-plan-1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":{"param":"p"}}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[],"parameters":[{"name":"p","type":"text"}]}`, .Invalid_Definition},
 		{`{"format":"noko-local-v1","id":"report","grants":["write"],"entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`, .Invalid_Definition},
@@ -1075,4 +1076,50 @@ execution_allocation_failures_publish_nothing :: proc(t: ^testing.T) {
 		testing.expect(t, image_of(f) == before)
 	}
 	testing.expect(t, succeeded)
+}
+
+@(private = "file")
+AGENT_PLAN :: `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"},{"id":"a","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}`
+
+@(test)
+agent_definitions_are_admitted_without_dependencies :: proc(t: ^testing.T) {
+	f := fixture(t)
+	to := target(f)
+	put_file(t, f.definition, AGENT_PLAN)
+	expect(t, to, create_op(f, "agent"), .None, 1)
+	reviewer := `{"format":"noko-plan-1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"x"},{"id":"a","kind":"agent","role":"reviewer"}],"steps":[{"id":"s","nodeId":"n"},{"id":"t","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}`
+	put_file(t, f.definition, reviewer)
+	expect(t, to, create_op(f, "reviewer"), .Definition_Denied)
+}
+
+@(private = "file")
+Seen_Configuration :: struct {
+	text: [512]u8,
+	n:    int,
+	live: bool,
+}
+
+@(private = "file")
+see_configuration :: proc(ctx: rawptr, p: ^Key_View) -> Change {
+	seen := (^Seen_Configuration)(ctx)
+	seen.live = p.live
+	seen.n = copy(seen.text[:], p.configuration)
+	return {}
+}
+
+@(test)
+key_view_carries_the_configuration :: proc(t: ^testing.T) {
+	f := fixture(t)
+	to := target(f)
+	allowed := "report"
+	expect(t, to, {verb = .Create, identity = "alpha", workflow = "report", keep_name = true,
+		expectation = .Implicit, admit = admit_named, admit_ctx = &allowed}, .None, 1)
+	seen: Seen_Configuration
+	testing.expect_value(t, execution_transact(to, "alpha", false, nil, &seen, see_configuration), Error.None)
+	// A version 2 image has no documents.
+	testing.expect(t, seen.live && seen.n == 0)
+	expect(t, to, {verb = .Update, identity = "alpha", keep_name = true, expectation = .Implicit,
+		admit = admit_named, admit_ctx = &allowed, configuration = patch_of(t, `{"nodePatches":{"a":{"model":"m"}}}`)}, .None, 2)
+	testing.expect_value(t, execution_transact(to, "alpha", false, nil, &seen, see_configuration), Error.None)
+	testing.expect_value(t, string(seen.text[:seen.n]), `{"nodePatches":{"a":{"model":"m"}}}`)
 }

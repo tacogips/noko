@@ -35,10 +35,12 @@ PACKAGE = "odin/instanceexecution"
 FAILURES = []
 COUNTER = [0]
 
-NAMED = ["reload", "duplicate", "denial", "stale_completion", "wrong_session", "cancel_race", "settlement", "reopen"]
+NAMED = ["reload", "duplicate", "denial", "stale_completion", "wrong_session", "cancel_race", "settlement", "reopen",
+         "patched_selection"]
 DECISION_TESTS = ["execution_first_selection_must_match_birth", "execution_one_reservation_per_key",
                   "execution_denials_have_no_effect", "execution_cancel_is_bound_to_its_session",
-                  "execution_completion_wins_and_settled_is_final", "execution_start_and_abandon_recheck"]
+                  "execution_completion_wins_and_settled_is_final", "execution_start_and_abandon_recheck",
+                  "execution_selection_stores_the_applied_digests"]
 HOST_TESTS = ["instance_execution_runs_the_saved_selection", "instance_execution_cancels_the_active_run_only",
               "instance_execution_isolates_edits_and_recreation", "instance_execution_rejects_unsupported_input",
               "instance_execution_refuses_unsafe_and_foreign_targets",
@@ -46,6 +48,8 @@ HOST_TESTS = ["instance_execution_runs_the_saved_selection", "instance_execution
 MARKER = "SYNTHETIC-EXECUTION-MARKER"
 # The minimized wrong-session witness, replayed even when the model changes.
 RETAINED = ROOT / "tests/instance_execution/traces/wrong_session.itf.json"
+# The applied digests differ from the authored file.
+PATCHED = ROOT / "tests/instance_agents/traces/patched_selection.itf.json"
 
 
 def run(label, cmd, expect=(0,), timeout=1800):
@@ -167,7 +171,7 @@ def journey(binary, profile, scope, identity):
     refuse("cancel", ["--if-revision", "1", "--session", "999"], "NotFound")
     refuse("run", ["--if-revision", "0"], "Stale")
     write(plan({"id": "n", "kind": "agent"}))
-    refuse("reload", select, "DefinitionDenied")
+    refuse("reload", select, "InvalidDefinition")
     for verb, rest in (("run", ["--if-revision", "1", "--server", "x"]), ("executions", ["--limit", "101"]),
                        ("cancel", ["--if-revision", "1", "--session", "01"]),
                        ("reload", [*select, "--token-file", "x"])):
@@ -237,7 +241,7 @@ if exe:
     named = [TRACES / f"{n}_run.itf.json" for n in NAMED]
     require(all(p.is_file() for p in named), "a named witness trace is missing")
     require(len(list(TRACES.glob("*_run.itf.json"))) == len(NAMED), f"the witness count is not exactly {len(NAMED)}")
-    run("replay-named", [exe, *named, RETAINED])
+    run("replay-named", [exe, *named, RETAINED, PATCHED])
     if simulated:
         files = sorted(simulated.glob("*.itf.json"))
         require(len(files) == 100, f"expected 100 simulated traces, found {len(files)}")

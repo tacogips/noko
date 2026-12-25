@@ -3,6 +3,14 @@
 First design against 8560d038. Neon approval is required before implementation.
 All proof, replay and native checks below are pending.
 
+Later change: [agent workflows and node settings](noko-instance-agents.md)
+replaces the statements below that Create, reload and run admit compute plans
+only and reject agents and every configuration. Assistant agent steps are
+admitted, the stored node settings are applied or refused by name, and a run
+with agents needs an explicit launch grant. Questions, dependencies, reviewers,
+environment settings, per-node models, overlap and background runs stay
+refused or open. That change has not been built or tested.
+
 ## Evidence and limits
 
 At a5e62e1a, `src/commands/services/instance.rs` routes these four commands

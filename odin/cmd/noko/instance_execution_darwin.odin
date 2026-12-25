@@ -11,22 +11,32 @@ import x "../../instanceexecution"
 import pdfcli "../../pdfcli"
 import rh "../../runhost"
 import "core:fmt"
+import "core:mem"
 import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 
 INSTANCE_HELP_RELOAD :: `usage: noko instance reload --store ROOT --profile P --scope user|project --identity I --if-revision R --definition FILE
 Select the definition run will execute. FILE is an absolute private file with the
-instance workflow id. Only literal plans without agents, questions, dependencies
-or environment variables are accepted. The first reload must match the
-definition given to create.
+instance workflow id. Literal and assistant agent steps are accepted; questions,
+advisory steps, dependencies and reviewers are not. The stored node settings are
+applied or the reload is refused by name. Applied: agentSandbox per agent node;
+model, executionBackend and effort medium when one grant satisfies every agent
+node; workingDirectory when it equals the grant workdir. Refused: environment
+variables, file and resolution, default variables, nodePatches.sandbox and other
+efforts. The first reload must match the definition given to create.
 example: noko instance reload --store /private/store --profile local --scope user --identity nightly --if-revision 1 --definition /private/report.json
 `
 
-INSTANCE_HELP_RUN :: `usage: noko instance run --store ROOT --profile P --scope user|project --identity I --if-revision R [--wait]
+INSTANCE_HELP_RUN :: `usage: noko instance run --store ROOT --profile P --scope user|project --identity I --if-revision R [--wait] [[--max-steps N] [--deadline-ms N] GRANT]
 Run the selected definition in the foreground and print its confirmed session.
 The command waits with or without --wait. It exits 0 for completed and 1 for
-failed or cancelled.
+failed or cancelled. A definition with agent nodes needs a GRANT and one without
+refuses it. An agent node has full access unless the workflow or a node setting
+states a level.
+GRANT: the grant of noko workflow run --store
+  --authorize-launch --claude EXE --workdir WD --home H [--model M]
+  --authorize-launch --workdir WD --default-profile ID (--profile ID EXE PRIVATE_ROOT --grant-model M){1,3}
 example: noko instance run --store /private/store --profile local --scope user --identity nightly --if-revision 1 --wait
 `
 
@@ -59,6 +69,8 @@ Instance_Execution_Request :: struct {
 	expected:         u64,
 	session:          u64,
 	limit:            int,
+	launch:           rh.Request, // Run only, strings borrow argv
+	has_launch:       bool,
 }
 
 // Test boundary of the real run. It observes and never selects an outcome.
@@ -99,7 +111,12 @@ instance_execution_parse :: proc(verb: Instance_Execution_Verb, operands: []stri
 		revision := take(&rest, "--if-revision") or_return
 		r.expected = ins.parse_revision(revision) or_return
 		// A foreground run always waits.
-		if len(rest) == 1 && rest[0] == "--wait" { rest = rest[1:] }
+		if len(rest) >= 1 && rest[0] == "--wait" { rest = rest[1:] }
+		if len(rest) > 0 {
+			r.launch = instance_launch_parse(rest) or_return
+			r.has_launch = true
+			rest = rest[len(rest):]
+		}
 	case .Executions:
 		if len(rest) > 0 {
 			text := take(&rest, "--limit") or_return
@@ -162,6 +179,8 @@ Call :: struct {
 	revision:  u64,
 	workflow:  ins.Text,
 	source:    []u8, // owned copy (Run) or borrowed candidate (Reload)
+	applied:   []u8, // Reload: the patched source, freed by reload_instance
+	launch_model: string, // Run: owned copy of the chosen model, freed by run_instance
 	rows:      [INSTANCE_EXECUTION_LIMIT]ins.Execution,
 	count:     int,
 	requested: bool,
@@ -208,36 +227,49 @@ visit_row :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 @(private = "file")
 visit_reload :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	call := (^Call)(ctx)
-	// The environment of an instance cannot be applied to a local run.
-	if p.live && p.row.env.count > 0 {
-		call.refusal = "Unsupported"
-		return {}
-	}
 	if p.live && p.row.binding.workflow != call.workflow {
 		call.refusal = refusal_names[.Stale]
 		return {}
 	}
+	// NotFound and Stale come from the decision before any settings are read.
+	if p.live && p.row.revision == call.req.expected {
+		applied, refusal := instance_apply_settings(call.source, p.configuration, p.row.env.count > 0, context.allocator)
+		if refusal != "" {
+			call.refusal = refusal
+			return {}
+		}
+		call.applied = applied.source
+		call.request.candidate, call.request.applied = applied.authored, applied.applied
+	}
 	decision, ok := decide(call, decision_context(p, 0))
 	if !ok { return {} }
 	call.revision = decision.selection.revision
-	return {effect = decision.effect, selection = decision.selection, source = call.source}
+	return {effect = decision.effect, selection = decision.selection, source = call.applied}
 }
 
 @(private = "file")
 visit_run :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	call := (^Call)(ctx)
-	if p.live && p.row.env.count > 0 {
-		call.refusal = "Unsupported"
-		return {}
-	}
 	decision, ok := decide(call, decision_context(p, 0))
 	if !ok { return {} }
-	// Recompile the saved bytes and verify both digests before reserving.
-	revision, instance, admitted := rh.pinned_digests(p.source, context.allocator)
-	if !admitted || revision != decision.record.selected.revision || instance != decision.record.selected.instance {
+	// Re-apply the settings to the saved bytes before reserving. The authored
+	// digests must be the selected ones and the bytes must not change, so a
+	// selection made without the settings does not run.
+	applied, refusal := instance_apply_settings(p.source, p.configuration, p.row.env.count > 0, context.allocator)
+	defer delete(applied.source)
+	switch {
+	case refusal != "":
+		call.refusal = refusal
+	case applied.authored != decision.record.selected:
 		call.refusal = "Corrupt"
-		return {}
+	case string(applied.source) != string(p.source):
+		call.refusal = refusal_names[.Unselected]
+	case applied.agents == 0 && call.req.has_launch:
+		call.refusal = "LaunchNotNeeded"
+	case applied.agents > 0:
+		call.refusal = instance_run_fit(call, p)
 	}
+	if call.refusal != "" { return {} }
 	buffer, err := make([]u8, len(p.source))
 	if err != nil {
 		call.refusal = "Resource"
@@ -246,6 +278,27 @@ visit_run :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 	copy(buffer, p.source)
 	call.source, call.record = buffer, decision.record
 	return {effect = decision.effect, record = decision.record}
+}
+
+// Fit the grant of this command to the saved plan. A chosen model is copied out
+// of the settings arena before it is wiped.
+@(private = "file")
+instance_run_fit :: proc(call: ^Call, p: ^ins.Key_View) -> string {
+	workspace, err := make([]u8, INSTANCE_SETTINGS_ARENA)
+	if err != nil { return "Resource" }
+	defer {
+		mem.zero_explicit(raw_data(workspace), len(workspace))
+		delete(workspace)
+	}
+	arena: mem.Arena
+	mem.arena_init(&arena, workspace)
+	refusal := instance_launch_fit(p.source, p.configuration, &call.req.launch, call.req.has_launch, mem.arena_allocator(&arena))
+	if refusal != "" || call.req.launch.profile_mode { return refusal }
+	model, clone_err := strings.clone(call.req.launch.grant.model)
+	if clone_err != nil { return "Resource" }
+	call.launch_model = model
+	call.req.launch.grant.model = model
+	return ""
 }
 
 // Start, Settle and Abandon of the reservation this process owns.
@@ -323,28 +376,24 @@ write_uint :: proc(b: ^strings.Builder, value: u64) {
 reload_instance :: proc(call: ^Call, b: ^strings.Builder) -> int {
 	pin: ins.Root_Pin
 	if !transact(call, &pin, false, visit_row) { return 1 }
-	source, binding, why := ins.read_selection(call.req.definition, ins.text_string(&call.workflow))
+	source, _, why := ins.read_selection(call.req.definition, ins.text_string(&call.workflow))
 	if why != .None {
 		call.refusal = ins.error_names[why]
 		return 1
 	}
 	defer delete(source)
-	revision, instance, admitted := rh.pinned_digests(source, context.allocator)
-	if !admitted || revision != binding.revision || instance != binding.instance {
-		call.refusal = ins.error_names[.Definition_Denied]
-		return 1
-	}
 	call.source = source
-	call.request = {op = .Reload, expected = call.req.expected, candidate = {revision, instance}}
+	call.request = {op = .Reload, expected = call.req.expected}
 	ok := transact(call, &pin, true, visit_reload)
 	call.source = nil
+	defer delete(call.applied)
 	if !ok { return 1 }
 	strings.write_string(b, `{"identity":"`)
 	strings.write_string(b, call.req.identity)
 	strings.write_string(b, `","reloaded":true,"revision":"`)
 	write_uint(b, call.revision)
 	strings.write_string(b, `","planInstance":"`)
-	instance_hex(b, instance)
+	instance_hex(b, call.request.applied.instance)
 	strings.write_string(b, "\"}\n")
 	return 0
 }
@@ -362,6 +411,7 @@ run_instance :: proc(call: ^Call, hooks: Instance_Hooks, b: ^strings.Builder) ->
 	pin: ins.Root_Pin
 	call.request = {op = .Run, expected = call.req.expected}
 	defer delete(call.source)
+	defer delete(call.launch_model)
 	if !transact(call, &pin, true, visit_run) { return 1 }
 	session := call.record.session
 	root := session_root(call.target, session)
@@ -370,12 +420,18 @@ run_instance :: proc(call: ^Call, hooks: Instance_Hooks, b: ^strings.Builder) ->
 	call.request = {op = .Start, session = session}
 	if !transact(call, &pin, true, visit_owned) { return abandon(call, &pin, call.refusal) }
 	// The image lock is released while the engine runs.
-	end := rh.pinned_execute({
-		root = root, run_id = session, source = call.source,
-		revision = call.record.selected.revision, instance = call.record.selected.instance,
-		ctx = hooks.ctx, journaled = hooks.journaled,
-	}, context.allocator)
-	if end == .Unstarted { return abandon(call, &pin, ins.error_names[.IO]) }
+	end: rh.Pinned_End
+	why := ins.error_names[.IO]
+	if call.req.has_launch {
+		end, why = instance_launch_execute(call.target.root, root, session, call.source, call.record.selected, call.req.launch)
+	} else {
+		end = rh.pinned_execute({
+			root = root, run_id = session, source = call.source,
+			revision = call.record.selected.revision, instance = call.record.selected.instance,
+			ctx = hooks.ctx, journaled = hooks.journaled,
+		}, context.allocator)
+	}
+	if end == .Unstarted { return abandon(call, &pin, why) }
 	phase, confirmed := end_phase(end)
 	if !confirmed {
 		// The reservation stays until reconciliation against this journal.

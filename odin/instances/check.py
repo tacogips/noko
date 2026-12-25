@@ -56,7 +56,8 @@ SERVICE_TESTS = ["lifecycle_binds_the_admitted_plan", "partitions_are_independen
                  "configuration_publication_faults_keep_a_complete_image",
                  "configuration_enforces_historical_nested_rules",
                  "configuration_refuses_corrupt_stored_documents",
-                 "rebind_refuses_active_execution_and_keeps_history"]
+                 "rebind_refuses_active_execution_and_keeps_history",
+                 "agent_definitions_are_admitted_without_dependencies", "key_view_carries_the_configuration"]
 
 
 def run(label, cmd, expect=(0,), timeout=1800):

@@ -74,7 +74,8 @@ Request :: struct {
 	op:        Op,
 	expected:  u64,
 	session:   u64,
-	candidate: Digests, // Reload
+	candidate: Digests, // Reload: the authored file, compared with birth
+	applied:   Digests, // Reload: what the selection stores
 	outcome:   Phase, // Settle
 	journaled: bool, // Cancel and Abandon: the matching journal exists
 }
@@ -125,7 +126,7 @@ decide :: proc "contextless" (c: Context, r: Request) -> Decision {
 		if r.expected != c.row { return refuse(.Stale) }
 		if c.held.session != 0 { return refuse(.Busy) }
 		if !c.selection.present && r.candidate != c.birth { return refuse(.Mismatch) }
-		next := Selection{present = true, revision = c.row, digests = r.candidate}
+		next := Selection{present = true, revision = c.row, digests = r.applied}
 		if next == c.selection { return {selection = next} }
 		return {effect = .Select, selection = next}
 	case .Run:
