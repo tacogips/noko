@@ -1,15 +1,19 @@
-"""Serial fail-fast executor of the window gates.
+"""Fail-fast executor of the window gates.
 
 usage: python -B tests/window_verification/run.py durable|fanout|windows|quick
 
 Run from the checkout root inside `raven builds run`. Binaries are taken only
-from this process and this run directory, never from an earlier run.
+from this process and this run directory, never from an earlier run. Steps run
+at most NOKO_CHECK_WORKERS at a time, each after what it needs, see
+docs/migration/noko-parallel-checks.md. With 1 worker they run in plan order.
 """
 from collections import Counter
+import copy
 from hashlib import sha256
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -18,6 +22,11 @@ import time
 from plan import FOCUSED, PlanError, plan
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests/parallel"))
+import pool  # noqa: E402
+
+# The long builds that the longest suites wait for.
+FIRST = ("compile noko speed", "compile noko driver-speed")
 FORBIDDEN = re.compile(r"\b(sorry|admit|axiom|native_decide)\b")
 AUDIT = re.compile(r"axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theorems?, "
                    r"only propext/Classical.choice/Quot.sound\)")
@@ -28,14 +37,23 @@ QUICK_UNIT = tuple(f"unit_check ok odin/{package} none {count} tests" for packag
 
 
 class Failure(Exception):
-    pass
+    status = 1
+
+
+class Interrupted(Failure):
+    def __init__(self, status):
+        super().__init__(f"interrupted, status {status}")
+        self.status = status
 
 
 def launch(argv, cwd, capture):
     """Runs one foreground command. Output is streamed unless it is captured."""
-    pipe = {"stdout": subprocess.PIPE, "stderr": subprocess.STDOUT} if capture else {}
-    result = subprocess.run(argv, cwd=cwd, **pipe)
-    return result.returncode, result.stdout.decode("utf-8", "replace") if capture else ""
+    if not capture:
+        return pool.call(argv, cwd=cwd), ""
+    with tempfile.TemporaryFile() as out:
+        code = pool.call(argv, cwd=cwd, stdout=out, stderr=subprocess.STDOUT)
+        out.seek(0)
+        return code, out.read().decode("utf-8", "replace")
 
 
 def sources(root):
@@ -66,7 +84,8 @@ def require_selected(path):
 
 
 class Executor:
-    def __init__(self, root, work, runner=launch, snapshot=sources):
+    def __init__(self, root, work, runner=launch, snapshot=sources, workers=1):
+        self.workers = workers
         self.root, self.work = Path(root), str(work)
         self.runner, self.snapshot = runner, snapshot
         self.built = set()
@@ -83,7 +102,7 @@ class Executor:
             (cwd / ".raven").mkdir()
         status, out = self.runner(self.expand(step.argv), cwd, capture)
         if capture:
-            print(out, end="", flush=True)
+            pool.say(out, end="")
         if status != 0:
             raise Failure(f"exit status {status}")
         return out
@@ -143,25 +162,71 @@ class Executor:
         log = Path(self.work, "window-lean.log")
         status, out = self.runner(self.expand(step.argv), self.root, True)
         log.write_text(out)
-        print(out, end="", flush=True)
+        pool.say(out, end="")
         if status != 0:
             raise Failure(f"exit status {status}")
         if not AUDIT.search(out):
             raise Failure("no successful axiom audit line")
 
     def execute(self, steps):
+        if self.workers > 1:
+            return self.execute_pool(steps)
         for step in steps:
-            print(f"window-verify: start {step.phase}", flush=True)
-            started, outcome = time.monotonic(), "FAIL"
-            try:
-                self.step(step)
-                outcome = "ok"
-            except OSError as error:
-                raise Failure(f"{step.phase}: {error.__class__.__name__}: {error.strerror}") from error
-            except Failure as error:
-                raise Failure(f"{step.phase}: {error}") from error
-            finally:
-                print(f"window-verify: {time.monotonic() - started:9.1f}s {outcome} {step.phase}", flush=True)
+            self.perform(step)
+
+    def perform(self, step):
+        pool.say(f"window-verify: start {step.phase}")
+        started, outcome = time.monotonic(), "FAIL"
+        try:
+            self.step(step)
+            outcome = "ok"
+        except OSError as error:
+            raise Failure(f"{step.phase}: {error.__class__.__name__}: {error.strerror}") from error
+        except Failure as error:
+            raise Failure(f"{step.phase}: {error}") from error
+        finally:
+            pool.say(f"window-verify: {time.monotonic() - started:9.1f}s {outcome} {step.phase}")
+
+    def jobs(self, steps, logs, failures):
+        """One job per step, after the producers of its binaries and of what it reuses."""
+        producers = {s.output: s.phase for s in steps if s.output and s.kind != "reuse"}
+        shared = {s.share: s.phase for s in steps if s.share and s.kind != "reuse"}
+        jobs = []
+        for number, step in enumerate(steps, 1):  # number names the temporary directory
+            needs = [producers[needed] for needed in step.needs if needed in producers]
+            if step.kind == "reuse" and step.share in shared:
+                needs.append(shared[step.share])
+            # Beside the caller's own temporary files, removed only after a pass.
+            temp = tempfile.mkdtemp(prefix=f"window-{number}.")
+
+            def action(step=step, temp=temp):
+                try:
+                    # A missing producer is refused by the step itself.
+                    copy.copy(self).perform(step)
+                except Failure as error:
+                    failures.append(str(error))
+                    pool.say(f"window-verify: {error}")
+                    return 1
+                shutil.rmtree(temp, ignore_errors=True)
+                return 0
+
+            jobs.append(pool.Job(step.phase, action, needs=tuple(dict.fromkeys(needs)),
+                                 first=step.phase in FIRST, temp=temp))
+        return jobs
+
+    def execute_pool(self, steps):
+        logs = Path(tempfile.mkdtemp(prefix="pool.", dir=self.work))
+        failures = []
+        with pool.Control() as control:
+            result = pool.run_jobs(
+                self.jobs(steps, logs, failures), self.workers, control, logs=logs,
+                emit=lambda text: pool.line(f"window-verify: {text}"),
+            )
+            if control.received:
+                raise Interrupted(128 + control.received[0])
+        if result.status:
+            unfinished = [name for name, outcome in result.outcomes.items() if outcome != pool.PASSED]
+            raise Failure(failures[0] if failures else f"not passed: {unfinished}")
 
 
 def main(argv):
@@ -174,10 +239,10 @@ def main(argv):
         return 2
     started = time.monotonic()
     try:
-        Executor(ROOT, work).execute(plan(argv[0]))
+        Executor(ROOT, work, workers=pool.worker_count()).execute(plan(argv[0]))
     except (Failure, PlanError) as error:
         print(f"window-verify: FAILED {error}", file=sys.stderr)
-        return 1
+        return getattr(error, "status", 1)
     print(f"window-verify: {time.monotonic() - started:9.1f}s ok total {argv[0]}")
     return 0
 

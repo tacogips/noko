@@ -19,17 +19,28 @@ import json
 import os
 import re
 import struct
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
 sys.path.insert(0, str(PKG))
 from scratch import active_run, fixture_cwd
+sys.path.append(str(ROOT / "tests/parallel"))
+import pool  # noqa: E402
 
 results = []
+# The rows of the stage group that runs in this thread, joined in plan order later.
+group = threading.local()
+
+
+def rows():
+    return getattr(group, "rows", results)
+
 SEED = 12345
 SPEC = PKG / "model.qnt"
 state = {}
@@ -37,23 +48,24 @@ state = {}
 
 def stage(name, argv, log_name=None, env=None):
     log = WORK / f"{log_name or name}.log"
-    print(f"== {name}: {' '.join(str(a) for a in argv)}", flush=True)
+    pool.say(f"== {name}: {' '.join(str(a) for a in argv)}")
     cwd = fixture_cwd() if name in {"alloc-failure", "runstore-native", "native-debug", "native-speed",
                                     "repair-native-build"} or name.startswith("repair-native-run") else None
     with log.open("w") as fh:
-        r = subprocess.run([str(a) for a in argv], stdout=fh,
-                           stderr=subprocess.STDOUT, env={**ENV, **(env or {})}, cwd=cwd or ROOT)
-    ok = r.returncode == 0
-    results.append((name, ok, r.returncode, str(log)))
-    print(f"   exit={r.returncode} log={log} {'ok' if ok else 'FAILED'}", flush=True)
+        code = pool.call([str(a) for a in argv], stdout=fh,
+                         stderr=subprocess.STDOUT, env={**ENV, **(env or {})}, cwd=cwd or ROOT)
+    ok = code == 0
+    rows().append((name, ok, code, str(log)))
+    pool.say(f"   exit={code} log={log} {'ok' if ok else 'FAILED'}")
     return ok
 
 
 def note(stage_name, ok, what):
-    log = WORK / f"{stage_name}.note-{len(results):03d}.log"
+    number = len(results) if rows() is results else len(results) + len(rows())
+    log = WORK / f"{stage_name}.note-{number:03d}.log"
     log.write_text(what + "\n")
-    results.append((stage_name, ok, 0 if ok else 1, str(log)))
-    print(f"   {'ok' if ok else 'FAILED'}: {what}", flush=True)
+    rows().append((stage_name, ok, 0 if ok else 1, str(log)))
+    pool.say(f"   {'ok' if ok else 'FAILED'}: {what}")
     return ok
 
 
@@ -681,6 +693,98 @@ def stage_repair_replay():
     return ok
 
 
+def odin_test(name, package, mode, *extra):
+    stage(name, ["odin", "test", package, "-vet", f"-o:{mode}",
+                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                 "-define:ODIN_TEST_THREADS=1", *extra,
+                 f"-out:{DISPOSABLE}/{name}"])
+
+
+def build_and_test_stages():
+    """The stages whose parts are independent, at most NOKO_CHECK_WORKERS at a time."""
+    built = {}
+
+    def build(key, name, argv):
+        built[key] = stage(name, argv)
+
+    def stores():
+        odin_test("runstore-native", ROOT / "odin/runstore", "none")
+        odin_test("flowrun-native", ROOT / "odin/flowrun", "none",
+                  "-custom-attribute:raven_checked,raven_wrap")
+
+    def debug():
+        build("debug", "build-debug", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                       "-o:none", f"-out:{DISPOSABLE}/noko-debug"])
+        build("driver-debug", "driver-debug-build",
+              ["odin", "build", PKG / "tests/driver", "-vet", "-o:none",
+               "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-debug"])
+        if built["debug"] and built["driver-debug"]:
+            stage("cli-debug", [sys.executable, "-B", PKG / "tests/check.py",
+                                str(DISPOSABLE / "noko-debug"), str(DISPOSABLE / "driver-debug")])
+            stage("flowrun-cli-debug", [sys.executable, "-B",
+                                        ROOT / "odin/flowrun/tests/check.py",
+                                        str(DISPOSABLE / "noko-debug")])
+
+    def speed_build():
+        build("speed", "build-speed", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                       "-o:speed", f"-out:{DISPOSABLE}/noko-speed"])
+
+    def speed_driver():
+        build("driver-speed", "driver-speed-build",
+              ["odin", "build", PKG / "tests/driver", "-vet", "-o:speed",
+               "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-speed"])
+
+    def cli_speed():
+        if built.get("speed") and built.get("driver-speed"):
+            stage("cli-speed", [sys.executable, "-B", PKG / "tests/check.py",
+                                str(DISPOSABLE / "noko-speed"), str(DISPOSABLE / "driver-speed")])
+
+    plan = (
+        ("alloc", stage_alloc_failure, (), False),
+        ("stores", stores, (), False),
+        ("native-debug", lambda: odin_test("native-debug", PKG, "none"), (), False),
+        ("native-speed", lambda: odin_test("native-speed", PKG, "speed"), (), False),
+        ("debug", debug, (), False),
+        ("speed-build", speed_build, (), True),
+        ("speed-driver", speed_driver, (), False),
+        ("cli-speed", cli_speed, ("speed-build", "speed-driver"), False),
+    )
+    run_groups(plan)
+
+
+def run_groups(plan):
+    """Run every group and keep going after a failure. The summary keeps plan order."""
+    collected = {name: [] for name, *_ in plan}
+    jobs = []
+    for name, body, needs, first in plan:
+        temp = tempfile.mkdtemp(prefix=f"runhost-{name}.")
+
+        def action(name=name, body=body, temp=temp):
+            group.rows = collected[name]
+            try:
+                body()
+            finally:
+                del group.rows
+            passed = all(row[1] for row in collected[name])
+            if passed:
+                shutil.rmtree(temp, ignore_errors=True)
+            return 0 if passed else 1
+
+        jobs.append(pool.Job(name, action, needs=needs, first=first, temp=temp))
+    logs = Path(tempfile.mkdtemp(prefix="groups-", dir=WORK))
+    with pool.Control() as control:
+        result = pool.run_jobs(jobs, pool.worker_count(), control, logs=logs, emit=pool.line,
+                               keep_going=True)
+        for name, *_ in plan:
+            results.extend(collected[name])
+        if control.received:
+            raise SystemExit(128 + control.received[0])
+    broken = [name for name, outcome in result.outcomes.items()
+              if outcome != pool.PASSED and all(row[1] for row in collected[name])]
+    if broken:
+        raise RuntimeError(f"stage groups did not complete: {broken}")
+
+
 def main():
     global WORK, ENV, DISPOSABLE
     (ROOT / ".raven" / "runhost").mkdir(parents=True, exist_ok=True)
@@ -749,43 +853,7 @@ def main():
         note("replay", False, "replay build failed; replay stages cannot run")
         note("replay-negative", False, "replay build failed; negative controls cannot run")
     stage_differential()
-    stage_alloc_failure()
-    stage("runstore-native", ["odin", "test", ROOT / "odin/runstore", "-vet", "-o:none",
-                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                              "-define:ODIN_TEST_THREADS=1",
-                              f"-out:{DISPOSABLE}/runstore-native"])
-    stage("flowrun-native", ["odin", "test", ROOT / "odin/flowrun", "-vet", "-o:none",
-                             "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                             "-define:ODIN_TEST_THREADS=1",
-                             "-custom-attribute:raven_checked,raven_wrap",
-                             f"-out:{DISPOSABLE}/flowrun-native"])
-    stage("native-debug", ["odin", "test", PKG, "-vet", "-o:none",
-                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                           "-define:ODIN_TEST_THREADS=1",
-                           f"-out:{DISPOSABLE}/native-debug"])
-    stage("native-speed", ["odin", "test", PKG, "-vet", "-o:speed",
-                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                           "-define:ODIN_TEST_THREADS=1",
-                           f"-out:{DISPOSABLE}/native-speed"])
-    ok_debug = stage("build-debug", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
-                                     "-o:none", f"-out:{DISPOSABLE}/noko-debug"])
-    ok_speed = stage("build-speed", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
-                                     "-o:speed", f"-out:{DISPOSABLE}/noko-speed"])
-    ok_driver_debug = stage("driver-debug-build",
-                            ["odin", "build", PKG / "tests/driver", "-vet", "-o:none",
-                             "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-debug"])
-    ok_driver_speed = stage("driver-speed-build",
-                            ["odin", "build", PKG / "tests/driver", "-vet", "-o:speed",
-                             "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-speed"])
-    if ok_debug and ok_driver_debug:
-        stage("cli-debug", [sys.executable, "-B", PKG / "tests/check.py",
-                            str(DISPOSABLE / "noko-debug"), str(DISPOSABLE / "driver-debug")])
-        stage("flowrun-cli-debug", [sys.executable, "-B",
-                                    ROOT / "odin/flowrun/tests/check.py",
-                                    str(DISPOSABLE / "noko-debug")])
-    if ok_speed and ok_driver_speed:
-        stage("cli-speed", [sys.executable, "-B", PKG / "tests/check.py",
-                            str(DISPOSABLE / "noko-speed"), str(DISPOSABLE / "driver-speed")])
+    build_and_test_stages()
     failed = [r for r in results if not r[1]]
     summary = WORK / "summary.log"
     with summary.open("w") as fh:

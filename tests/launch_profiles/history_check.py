@@ -232,12 +232,12 @@ def case_safety_only_earlier_run(writer):
     for n in range(1, 6):
         c = check.Case()
         c.expect_claude(hf.OLD)
-        r = hf.invoke(writer, ["workflow", "run", *c.base(rid), "--deadline-ms", "1500", *c.grant(models=dict(check.MODELS, claude=hf.OLD)), str(c.wf)],
+        r = hf.invoke(writer, ["workflow", "run", *c.base(rid), "--deadline-ms", "10000", *c.grant(models=dict(check.MODELS, claude=hf.OLD)), str(c.wf)],
                       crash=f"after_receipt_commit:{n}")
         if r.returncode != 42 or len(c.launches()) >= 1:
             break
     ensure(r.returncode == 42 and len(c.launches()) == 1, f"safety cut: {r.returncode} {r.stderr!r}")
-    time.sleep(2.0)
+    time.sleep(10.5)
     refused(c, hf.resume_args(c, rid, grant=False), "expired earlier run")
     refused(c, hf.resume_args(c, rid), "expired earlier run")
 
