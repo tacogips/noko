@@ -19,10 +19,12 @@ Fields :: struct {
 	items: [dynamic]Value,
 }
 
+// keys[i] and items[i] stay paired when an append fails. The member is then
+// missing, which the caller's latch reports.
 @(private)
 field :: proc(f: ^Fields, key: string, value: Value) {
-	append(&f.keys, key)
-	append(&f.items, value)
+	if _, failed := append(&f.keys, key); failed != nil {return}
+	if _, failed := append(&f.items, value); failed != nil {pop(&f.keys)}
 }
 
 @(private)
@@ -47,10 +49,19 @@ row_value :: proc(r: reg.Row) -> Value {
 	return ordered(f)
 }
 
+// Callers latch their allocator: a lost list here or a lost member in field
+// refuses the whole document.
+@(private)
+row_values :: proc(rows: []reg.Row) -> []Value {
+	items, failed := make([]Value, len(rows))
+	if failed != nil || len(items) != len(rows) {return nil}
+	for r, i in rows {items[i] = row_value(r)}
+	return items
+}
+
 @(private)
 config_value :: proc(rows: []reg.Row) -> Value {
-	items := make([]Value, len(rows))
-	for r, i in rows {items[i] = row_value(r)}
+	items := row_values(rows)
 	f: Fields
 	field(&f, "registries", array(items))
 	return ordered(f)
@@ -108,6 +119,10 @@ run_registry_add :: proc(c: Command, cwd: string) -> (int, string, string) {
 		if len(c.operands) < 2 {return failure("expected registry URL")}
 		url = c.operands[1]
 	}
+	// lifetime: latch is this frame; every container using it dies with the call.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	base, problem := config_base(c, cwd)
 	if problem != "" {return failure(problem)}
 	now := timestamp()
@@ -115,8 +130,9 @@ run_registry_add :: proc(c: Command, cwd: string) -> (int, string, string) {
 	rows, stamp, err := read_stamped(base)
 	if err != "" {return failure(err)}
 	content, rejected := proposed(rows, id, url, now)
-	if rejected != "" {return failure(rejected)}
 	path := join(join(base, CONFIG_FOLDER), CONFIG_FILE)
+	if latch.failed {return memory_failure()}
+	if rejected != "" {return failure(rejected)}
 	target, unsafe := open_target(path, !c.check)
 	defer close_fd(target.parent)
 	if unsafe != "" {return failure(unsafe)}
@@ -125,6 +141,7 @@ run_registry_add :: proc(c: Command, cwd: string) -> (int, string, string) {
 		rows, stamp, err = read_stamped(base)
 		if err != "" {return failure(err)}
 		content, rejected = proposed(rows, id, url, now)
+		if latch.failed {return memory_failure()}
 		if rejected != "" {return failure(rejected)}
 	}
 	refused := commit_write(
@@ -156,14 +173,19 @@ run_registry_remove :: proc(c: Command, cwd: string) -> (int, string, string) {
 		if len(c.operands) < 1 {return failure("expected registry ID")}
 		id = c.operands[0]
 	}
+	// lifetime: latch is this frame; every container using it dies with the call.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	base, problem := config_base(c, cwd)
 	if problem != "" {return failure(problem)}
 	// A missing row is refused before any folder is created.
 	rows, stamp, err := read_stamped(base)
 	if err != "" {return failure(err)}
 	content, rejected := reduced(rows, c, id)
-	if rejected != "" {return failure(rejected)}
 	path := join(join(base, CONFIG_FOLDER), CONFIG_FILE)
+	if latch.failed {return memory_failure()}
+	if rejected != "" {return failure(rejected)}
 	target, unsafe := open_target(path, !c.check)
 	defer close_fd(target.parent)
 	if unsafe != "" {return failure(unsafe)}
@@ -172,6 +194,7 @@ run_registry_remove :: proc(c: Command, cwd: string) -> (int, string, string) {
 		rows, stamp, err = read_stamped(base)
 		if err != "" {return failure(err)}
 		content, rejected = reduced(rows, c, id)
+		if latch.failed {return memory_failure()}
 		if rejected != "" {return failure(rejected)}
 	}
 	refused := commit_write(
@@ -185,20 +208,28 @@ run_registry_remove :: proc(c: Command, cwd: string) -> (int, string, string) {
 @(private)
 run_registry_list :: proc(c: Command, cwd: string) -> (int, string, string) {
 	if len(c.operands) != 0 {return failure("unexpected package argument")}
+	// lifetime: latch is this frame; every container using it dies with the call.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	base, problem := config_base(c, cwd)
 	if problem != "" {return failure(problem)}
 	rows, stamp, err := read_stamped(base)
 	if err != "" {return failure(err)}
 	interrupt_point("read")
-	if config_current(&base) != stamp {return failure("package evidence changed while reading")}
+	changed := config_current(&base) != stamp
+	if latch.failed {return memory_failure()}
+	if changed {return failure("package evidence changed while reading")}
 	kept := reg.filter(rows, c.registry, c.has_registry, c.registry_url, c.has_url)
+	out: string
 	if c.json {
-		items := make([]Value, len(kept))
-		for r, i in kept {items[i] = row_value(r)}
-		v := object({"registries"}, {array(items)})
-		return 0, strings.concatenate({encode_json(v), "\n"}), ""
+		v := object({"registries"}, {array(row_values(kept))})
+		out = strings.concatenate({encode_json(v), "\n"})
+	} else {
+		b := strings.builder_make()
+		for r in kept {fmt.sbprintf(&b, "%s %s\n", r.id, r.url)}
+		out = strings.to_string(b)
 	}
-	b := strings.builder_make()
-	for r in kept {fmt.sbprintf(&b, "%s %s\n", r.id, r.url)}
-	return 0, strings.to_string(b), ""
+	if latch.failed {return memory_failure()}
+	return 0, out, ""
 }

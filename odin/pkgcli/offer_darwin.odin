@@ -3,6 +3,7 @@
 // The identity it reports is what a guarded install compares. It grants nothing.
 package pkgcli
 
+import "core:mem"
 import vmem "core:mem/virtual"
 import "core:strings"
 
@@ -103,16 +104,22 @@ offer_copy :: proc(from: Offer, allocator := context.allocator) -> (out: Offer, 
 // Read the configured roots twice and report the single identity that matches. The
 // offer is non-empty only on .Found and is released with offer_destroy.
 find_offer :: proc(query: Offer_Query, cwd, home: string, allocator := context.allocator) -> (offer: Offer, status: Offer_Status) {
-	if query.name == "" {return {}, .Missing}
-	if home == "" {return {}, .Unreadable}
 	arena: vmem.Arena
 	if vmem.arena_init_growing(&arena) != nil {return {}, .Memory}
 	defer vmem.arena_destroy(&arena)
-	// lifetime: latch and the arena outlive every scratch container of this call.
-	latch := Latch{backing = vmem.arena_allocator(&arena)}
+	return read_offer(query, cwd, home, vmem.arena_allocator(&arena), allocator)
+}
+
+// find_offer over scratch, which holds both samples and is released as a whole by
+// the caller.
+@(private)
+read_offer :: proc(query: Offer_Query, cwd, home: string, scratch, allocator: mem.Allocator) -> (offer: Offer, status: Offer_Status) {
+	if query.name == "" {return {}, .Missing}
+	if home == "" {return {}, .Unreadable}
+	// lifetime: latch and scratch outlive every scratch container of this call.
+	latch := Latch{backing = scratch}
 	context.allocator = latch_allocator(&latch)
 	context.temp_allocator = context.allocator
-
 	first, evidence, read := offer_sample(query, cwd, home)
 	again, same: bool
 	if read {

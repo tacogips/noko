@@ -98,7 +98,8 @@ shaped :: proc(x: Value, shape: Shape) -> (out: Value, ok: bool) {
 		return x, a && b && algorithm.kind == .String && value.kind == .String
 	case .Plugin_List:
 		if x.kind != .Array {return {}, false}
-		items := make([]Value, len(x.items))
+		items, failed := make([]Value, len(x.items))
+		if failed != nil || len(items) != len(x.items) {return {}, false}
 		for item, i in x.items {
 			items[i] = plugin_row(item) or_return
 		}
@@ -166,7 +167,8 @@ inferred_id :: proc(directory: string) -> string {
 @(private)
 text_list :: proc(v: Value, key: string) -> []string {
 	items := list_of(v, key)
-	out := make([]string, len(items))
+	out, failed := make([]string, len(items))
+	if failed != nil || len(out) != len(items) {return nil}
 	for x, i in items {out[i] = x.s}
 	return out
 }
@@ -180,14 +182,17 @@ Hits :: struct {
 	watch:   ^Offer_Watch,
 }
 
+// rows and matches grow together, so every match.ref names its row. false means
+// nothing was added for want of memory.
 @(private)
-add_hit :: proc(h: ^Hits, row: Value, registry, root: string) {
+add_hit :: proc(h: ^Hits, row: Value, registry, root: string) -> bool {
 	typed := row
 	ids := text_list(typed, "workflowIds")
 	if len(ids) == 0 {
 		workflow, _ := get(typed, "workflow")
 		if id := inferred_id(text_of(workflow, "directory")); id != "" {
-			one := make([]Value, 1)
+			one, failed := make([]Value, 1)
+			if failed != nil || len(one) != 1 {return false}
 			one[0] = str(id)
 			typed = replace_member(typed, "workflowIds", array(one))
 			ids = text_list(typed, "workflowIds")
@@ -201,7 +206,8 @@ add_hit :: proc(h: ^Hits, row: Value, registry, root: string) {
 			if kind := text_of(execution, "kind"); kind != "" {append(&terms, kind)}
 		}
 	}
-	append(
+	if _, failed := append(&h.rows, typed); failed != nil {return false}
+	_, unmatched := append(
 		&h.matches,
 		idx.Match {
 			name = text_of(typed, "name"),
@@ -214,10 +220,14 @@ add_hit :: proc(h: ^Hits, row: Value, registry, root: string) {
 			terms = terms[:],
 			registry = registry,
 			root = root,
-			ref = len(h.rows),
+			ref = len(h.rows) - 1,
 		},
 	)
-	append(&h.rows, typed)
+	if unmatched != nil {
+		pop(&h.rows)
+		return false
+	}
+	return true
 }
 
 @(private)
@@ -264,7 +274,8 @@ search_roots :: proc(config_root, home, wanted: string, h: ^Hits, stamp: ^string
 				if !ok || !has || list.kind != .Array || len(list.items) > INDEX_ROWS || !index_header(v) {
 					return false, "invalid registry index"
 				}
-				typed := make([]Value, len(list.items))
+				typed, failed := make([]Value, len(list.items))
+				if failed != nil || len(typed) != len(list.items) {return false, "out of memory"}
 				for x, i in list.items {
 					row, good := typed_row(x)
 					if !good {return false, "invalid registry index record"}
@@ -286,7 +297,7 @@ search_roots :: proc(config_root, home, wanted: string, h: ^Hits, stamp: ^string
 				if key in seen {continue}
 				seen[key] = true
 				if len(h.rows) >= INDEX_ROWS {return false, "too many registry rows"}
-				add_hit(h, row, r.id, path)
+				if !add_hit(h, row, r.id, path) {return false, "out of memory"}
 			}
 		}
 	}
@@ -311,18 +322,22 @@ search_once :: proc(c: Command, cwd, home: string, limit: u64) -> (output, stamp
 		second.read = first.read
 		_, failed := search_roots(other, home, wanted, &second, &evidence)
 		if failed != "" {return "", "", failed}
+		base := len(rows)
+		append(&rows, ..second.rows[:])
+		// Every shifted ref below needs its row.
+		if len(rows) != base + len(second.rows) {return "", "", "out of memory"}
 		combined := make([dynamic]idx.Match)
 		append(&combined, ..selected)
 		for m in idx.select_matches(second.matches[:], {}, max(u64)) {
 			shifted := m
-			shifted.ref += len(rows)
+			shifted.ref += base
 			append(&combined, shifted)
 		}
-		append(&rows, ..second.rows[:])
 		selected = idx.dedupe_identity(idx.select_matches(combined[:], filter, limit))
 	}
 	if c.json {
-		items := make([]Value, len(selected))
+		items, failed := make([]Value, len(selected))
+		if failed != nil || len(items) != len(selected) {return "", "", "out of memory"}
 		for m, i in selected {items[i] = rows[m.ref]}
 		v := object({"packages"}, {array(items)})
 		output = strings.concatenate({encode_json(v), "\n"})
@@ -349,10 +364,24 @@ run_search :: proc(c: Command, cwd, home: string) -> (int, string, string) {
 		}
 	}
 	if home == "" {return failure("home directory is unavailable")}
+
+	// Lists and builders lose data silently when an allocation fails, so neither
+	// sample is compared or printed once one did.
+	backing := context.allocator
+	// lifetime: latch and backing outlive both samples; only strings leave.
+	latch := Latch{backing = backing}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
+	again, problem: string
 	output, first, err := search_once(c, cwd, home, limit)
+	if err == "" && !latch.failed {
+		interrupt_point("read")
+		_, again, problem = search_once(c, cwd, home, limit)
+	}
+	context.allocator = backing
+	context.temp_allocator = backing
+	if latch.failed {return failure("out of memory")}
 	if err != "" {return failure(err)}
-	interrupt_point("read")
-	_, again, problem := search_once(c, cwd, home, limit)
 	if problem != "" {return failure(problem)}
 	if first != again {return failure("package evidence changed while reading")}
 	return 0, output, ""

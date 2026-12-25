@@ -192,9 +192,9 @@ package_row :: proc(manifest: Value, p: Package, directory, archive_url, archive
 
 	by_file := slice.clone(p.definitions)
 	slice.sort_by(by_file, proc(a, b: Definition) -> bool {return a.path < b.path})
-	ids := make([]Value, len(by_file))
-	for d, i in by_file {ids[i] = str(d.id)}
-	field(&f, "workflowIds", array(ids))
+	ids := make([dynamic]Value)
+	for d in by_file {append(&ids, str(d.id))}
+	field(&f, "workflowIds", array(ids[:]))
 
 	environment := make([dynamic]Value)
 	for x in list_of(manifest, "environmentVariables") {
@@ -267,10 +267,17 @@ Indexing :: struct {
 	explicit:      bool,
 }
 
+// Any refused allocation of the walk or the encoding refuses the whole index:
+// a shortened row or list would otherwise be written as the registry's index.
 @(private)
 generate_index :: proc(x: ^Indexing) -> (content, evidence, err: string) {
+	// lifetime: latch is this frame; every container using it dies with the call.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
 	stamp := strings.builder_make()
 	rows, problem := gather_packages(x.root, x.release, &stamp)
+	if latch.failed {return "", "", SNAPSHOT_MEMORY}
 	if problem != "" {return "", "", problem}
 	registry: Fields
 	field(&registry, "id", str(x.id))
@@ -281,8 +288,9 @@ generate_index :: proc(x: ^Indexing) -> (content, evidence, err: string) {
 	field(&top, "packages", array(rows))
 	// The default file sorts every key. An explicit file keeps typed order.
 	content = strings.concatenate({encode_json(ordered(top), true, x.explicit), "\n"})
-	if u64(len(content)) > MANIFEST_LIMIT {return "", "", "registry index exceeds its output limit"}
 	evidence = strings.concatenate({strings.to_string(stamp), content})
+	if latch.failed {return "", "", SNAPSHOT_MEMORY}
+	if u64(len(content)) > MANIFEST_LIMIT {return "", "", "registry index exceeds its output limit"}
 	return
 }
 

@@ -180,6 +180,8 @@ the_boundary_owns_its_result :: proc(t: ^testing.T) {
 	testing.expect_value(t, starved.out, "")
 	snapshot_cases(t)
 	offer_cases(t)
+	registry_write_cases(t)
+	registry_text_cases(t)
 }
 
 // A definition replaced after it was framed, under the same id.
@@ -447,6 +449,79 @@ write_index :: proc(t: ^testing.T, root, version, kind: string) -> bool {
 	return testing.expect(t, wrote)
 }
 
+// Refuses the ordinal-th allocation made by one procedure.
+@(private = "file")
+Procedure_Refusal :: struct {
+	backing:       mem.Allocator,
+	procedure:     string,
+	ordinal, seen: int,
+}
+
+@(private = "file")
+refuse_in_procedure :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Procedure_Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && loc.procedure == s.procedure {
+			s.seen += 1
+			if s.seen == s.ordinal {return nil, .Out_Of_Memory}
+		}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// A list, row or paired member that cannot be held refuses the offer and the
+// search in either sample: no crash, no offer and no partial output.
+@(private = "file")
+refused_sample_cases :: proc(t: ^testing.T, cwd, home, root: string, wanted: Offer) {
+	// A plugin list to shape and a workflow directory to infer an ID from.
+	if !write_index(t, root, "1.0.0", `,"workflow":{"directory":"flows/demo"},"plugins":[{"name":"p1"}]`) {return}
+	query := Offer_Query{name = "fixture"}
+	command, usage := parse_command({"search", "fixture", "--output", "json"})
+	if !testing.expect_value(t, usage, "") {return}
+	healthy_code, healthy, _ := run_search(command, cwd, home)
+	testing.expect_value(t, healthy_code, 0)
+	testing.expect(t, strings.contains(healthy, `"workflowIds":["demo"]`), healthy)
+
+	// The last site holds the printed rows, which an offer lookup does not build.
+	sites := []string{"search_roots", "shaped", "add_hit", "text_list", "field", "search_once"}
+	for site, index in sites {
+		refused := 0
+		for ordinal in 1 ..< 10_000 {
+			if site == "search_once" {break}
+			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+			offer, status := read_offer(query, cwd, home, mem.Allocator{refuse_in_procedure, &state}, context.allocator)
+			if state.seen < ordinal {
+				testing.expect_value(t, status, Offer_Status.Found)
+				testing.expect_value(t, offer, wanted)
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, status == .Memory && offer == {}, "%s %d: %v", site, ordinal, status) {break}
+		}
+		testing.expectf(t, refused > 0 || index == len(sites) - 1, "%s never refused an offer", site)
+
+		refused = 0
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+			code: int
+			out: string
+			{
+				context.allocator = mem.Allocator{refuse_in_procedure, &state}
+				code, out, _ = run_search(command, cwd, home)
+			}
+			if state.seen < ordinal {
+				testing.expect_value(t, code, 0)
+				testing.expect_value(t, out, healthy)
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, code != 0 && out == "", "%s %d: %d %q", site, ordinal, code, out) {break}
+		}
+		testing.expectf(t, refused > 0, "%s never refused a search", site)
+	}
+}
+
 // The offer lookup reports the same identity every time, never picks between two
 // roots, also past the display limit, owns its texts and leaves search alone.
 @(private = "file")
@@ -492,6 +567,9 @@ offer_cases :: proc(t: ^testing.T) {
 	_, status = find_offer({name = "absent"}, cwd, home, context.allocator)
 	testing.expect_value(t, status, Offer_Status.Missing)
 
+	refused_sample_cases(t, cwd, home, first_root, wanted)
+	if !write_index(t, first_root, "1.0.0", "") {return}
+
 	// Every refused copy refuses the whole offer.
 	for k in 1 ..= 7 {
 		state := Nth_Refusal{backing = context.allocator, refuse_at = k}
@@ -526,4 +604,208 @@ offer_cases :: proc(t: ^testing.T) {
 	offer, found := find_offer({name = "fixture", version = "2.0.0"}, cwd, home, context.allocator)
 	testing.expect_value(t, found, Offer_Status.Found)
 	testing.expect_value(t, offer, Offer{"r", second_root, "packages/fixture", "plugin", "fixture", "2.0.0"})
+}
+
+@(private = "file")
+Disk_Identity :: struct {
+	bytes:    string,
+	dev, ino: u64,
+}
+
+@(private = "file")
+disk_identity :: proc(t: ^testing.T, folder, name: string) -> (id: Disk_Identity) {
+	dir, found := open_dir(folder)
+	if !testing.expect(t, found == .Found) {return}
+	defer close_fd(dir)
+	data, _, result := read_at(dir, name, CONFIG_LIMIT)
+	if !testing.expect(t, result == .Found) {return}
+	m, at := stat_at(dir, name)
+	if !testing.expect(t, at == .Found) {return}
+	return {string(data), u64(m.dev), u64(m.ino)}
+}
+
+// Runs one registry command with the writer's own allocator refused at the
+// ordinal-th allocation made by field.
+@(private = "file")
+refused_write :: proc(c: Command, cwd: string, ordinal: int) -> (code: int, out: string, seen: int) {
+	state := Procedure_Refusal{backing = context.allocator, procedure = "field", ordinal = ordinal}
+	context.allocator = mem.Allocator{refuse_in_procedure, &state}
+	context.temp_allocator = context.allocator
+	if c.verb == .Registry_Add {
+		code, out, _ = run_registry_add(c, cwd)
+	} else {
+		code, out, _ = run_registry_remove(c, cwd)
+	}
+	return code, out, state.seen
+}
+
+// The last member list of the locked proposal cannot be held: the proposal
+// would be an empty object, and nothing may reach the destination.
+@(private = "file")
+registry_write_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	folder, _, made := initialized_package(t)
+	if !made {return}
+	defer remove_package(folder)
+	config := join(folder, ".noko")
+	packages := join(config, "workflow-packages")
+	for directory in ([]string{config, packages}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	dir, opened := open_dir(packages)
+	if !testing.expect(t, opened == .Found) {return}
+	_, wrote := create_file(dir, "registries.json", `{"registries":[{"id":"one","url":"https://github.com/o/one","defaultBranch":"main"}]}`)
+	close_fd(dir)
+	if !testing.expect(t, wrote) {return}
+
+	add, add_usage := parse_command({"registry", "add", "two", "https://github.com/o/two"})
+	checked_add, checked_usage := parse_command({"registry", "add", "two", "https://github.com/o/two", "--check"})
+	remove, remove_usage := parse_command({"registry", "remove", "two"})
+	checked_remove, checked_remove_usage := parse_command({"registry", "remove", "two", "--check"})
+	if !testing.expect(t, add_usage == "" && checked_usage == "" && remove_usage == "" && checked_remove_usage == "") {return}
+
+	// A checked run proposes once: two rows and the outer object, each with a
+	// key list and an item list.
+	code, _, seen := refused_write(checked_add, folder, 0)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, seen, 6)
+
+	// The first proposal is whole; the last list of the second one is refused.
+	before := disk_identity(t, packages, "registries.json")
+	out: string
+	code, out, seen = refused_write(add, folder, 12)
+	testing.expect_value(t, seen, 12)
+	testing.expect(t, code != 0 && out == "")
+	testing.expect_value(t, disk_identity(t, packages, "registries.json"), before)
+
+	code, _, _ = refused_write(add, folder, 0)
+	testing.expect_value(t, code, 0)
+	added := disk_identity(t, packages, "registries.json")
+	v, parsed := parse_json(transmute([]u8)added.bytes)
+	list, has := get(v, "registries")
+	if !testing.expect(t, parsed && has && len(list.items) == 2) {return}
+	now := text_of(list.items[1], "registeredAt")
+	testing.expect_value(t, len(now), len("2006-01-02T15:04:05Z"))
+	expected := strings.concatenate({
+		"{\n  \"registries\": [\n    {\n      \"id\": \"one\",\n      \"url\": \"https://github.com/o/one\",\n      \"defaultBranch\": \"main\"\n    },\n",
+		"    {\n      \"id\": \"two\",\n      \"url\": \"https://github.com/o/two\",\n      \"defaultBranch\": \"main\",\n",
+		"      \"registeredAt\": \"", now, "\",\n      \"updatedAt\": \"", now, "\"\n    }\n  ]\n}",
+	})
+	testing.expect_value(t, added.bytes, expected)
+
+	// Removal keeps one row: its two lists and the outer two, per proposal.
+	code, _, seen = refused_write(checked_remove, folder, 0)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, seen, 4)
+	code, out, seen = refused_write(remove, folder, 8)
+	testing.expect_value(t, seen, 8)
+	testing.expect(t, code != 0 && out == "")
+	testing.expect_value(t, disk_identity(t, packages, "registries.json"), added)
+
+	code, _, _ = refused_write(remove, folder, 0)
+	testing.expect_value(t, code, 0)
+	testing.expect_value(
+		t,
+		disk_identity(t, packages, "registries.json").bytes,
+		"{\n  \"registries\": [\n    {\n      \"id\": \"one\",\n      \"url\": \"https://github.com/o/one\",\n      \"defaultBranch\": \"main\"\n    }\n  ]\n}",
+	)
+}
+
+// The list output, the generated index and the record texts are whole or
+// refused at every allocation that builds their rows and members.
+@(private = "file")
+registry_text_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	folder, _, made := initialized_package(t)
+	if !made {return}
+	defer remove_package(folder)
+	config := join(folder, ".noko")
+	packages := join(config, "workflow-packages")
+	indexed := join(folder, "packages")
+	for directory in ([]string{config, packages, indexed}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	dir, opened := open_dir(packages)
+	if !testing.expect(t, opened == .Found) {return}
+	_, wrote := create_file(dir, "registries.json", `{"registries":[{"id":"one","url":"https://github.com/o/one"},{"id":"two","url":"https://github.com/o/two"}]}`)
+	close_fd(dir)
+	if !testing.expect(t, wrote) {return}
+	initialized := run({"init", join(indexed, "pkg")}, folder, "", context.allocator)
+	if !testing.expect_value(t, initialized.code, 0) {return}
+
+	list, usage := parse_command({"registry", "list", "--output", "json"})
+	if !testing.expect_value(t, usage, "") {return}
+	healthy_code, healthy, _ := run_registry_list(list, folder)
+	testing.expect_value(t, healthy_code, 0)
+	testing.expect_value(
+		t,
+		healthy,
+		"{\"registries\":[{\"defaultBranch\":\"main\",\"id\":\"one\",\"url\":\"https://github.com/o/one\"},{\"defaultBranch\":\"main\",\"id\":\"two\",\"url\":\"https://github.com/o/two\"}]}\n",
+	)
+	for ordinal in 1 ..< 10_000 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = ordinal}
+		code: int
+		out: string
+		{
+			context.allocator = mem.Allocator{refuse_nth, &state}
+			context.temp_allocator = context.allocator
+			code, out, _ = run_registry_list(list, folder)
+		}
+		if state.calls < ordinal {
+			testing.expect_value(t, out, healthy)
+			break
+		}
+		if !testing.expectf(t, code != 0 && out == "", "list %d: %d %q", ordinal, code, out) {break}
+	}
+
+	indexing := Indexing{root = folder, id = "local"}
+	content, _, problem := generate_index(&indexing)
+	if !testing.expect_value(t, problem, "") {return}
+	testing.expect(t, strings.contains(content, `"directory": "packages/pkg"`), content)
+	for site in ([]string{"field", "package_row", "gather_packages", "find_candidates"}) {
+		refused := 0
+		for ordinal in 1 ..< 10_000 {
+			state := Procedure_Refusal{backing = context.allocator, procedure = site, ordinal = ordinal}
+			shortened, evidence, failed: string
+			{
+				context.allocator = mem.Allocator{refuse_in_procedure, &state}
+				context.temp_allocator = context.allocator
+				shortened, evidence, failed = generate_index(&indexing)
+			}
+			if state.seen < ordinal {
+				testing.expect_value(t, shortened, content)
+				break
+			}
+			refused += 1
+			if !testing.expectf(t, failed == "out of memory" && shortened == "" && evidence == "", "%s %d: %q", site, ordinal, failed) {break}
+		}
+		testing.expectf(t, refused > 0, "%s never refused an index", site)
+	}
+
+	// The record has one key list and one item list.
+	DIGEST :: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+	_, compact, staged, prepared := prepare_record("demo", "local", DIGEST)
+	testing.expect(t, prepared)
+	testing.expect_value(t, compact, "{\"packageName\":\"demo\",\"registryId\":\"local\",\"sourcePath\":\"packages/demo\",\"checksum\":\"" + DIGEST + "\"}\n")
+	testing.expect_value(t, staged, "{\n  \"packageName\": \"demo\",\n  \"registryId\": \"local\",\n  \"sourcePath\": \"packages/demo\",\n  \"checksum\": \"" + DIGEST + "\"\n}\n")
+	for ordinal in 1 ..= 2 {
+		state := Procedure_Refusal{backing = context.allocator, procedure = "field", ordinal = ordinal}
+		short_compact, short_staged: string
+		whole: bool
+		{
+			context.allocator = mem.Allocator{refuse_in_procedure, &state}
+			context.temp_allocator = context.allocator
+			_, short_compact, short_staged, whole = prepare_record("demo", "local", DIGEST)
+		}
+		testing.expect_value(t, state.seen >= ordinal, true)
+		testing.expect(t, !whole && short_compact == "" && short_staged == "")
+	}
 }

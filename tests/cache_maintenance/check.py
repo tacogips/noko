@@ -39,7 +39,7 @@ CONTROLS = {
     "accept_stale": ("revision_checks", "status"),
     "partial_commit": ("revision_checks", "cur"),
 }
-UNIT_TESTS = {"policy": (PURE, 7), "cli": (CLI, 4)}
+UNIT_TESTS = {"policy": (PURE, 7), "cli": (CLI, 8)}
 FORBIDDEN_SHARED = ["odin/memory", "odin/memorycli", "odin/knowledge", "odin/knowledgecli", "odin/topics",
                     "odin/adapter", "odin/cmd", "odin/aicli", "odin/flowapi", "odin/runhost", "odin/runstore",
                     "odin/runstate", "odin/planhost", "odin/operator", "vendor/miko"]

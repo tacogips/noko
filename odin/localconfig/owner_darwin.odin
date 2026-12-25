@@ -287,16 +287,7 @@ owner_create :: proc(txn: ^Owner_Txn, name: string) -> Owner_Outcome {
 // Stage, sync and rename one ROOT file while the lock is held.
 @(private)
 owner_publish :: proc(txn: ^Owner_Txn, name: string, data: []u8) -> Owner_Outcome {
-	raw: [96]u8
-	pid, seq: [20]u8
-	staging_seq += 1
-	i := copy(raw[:], name)
-	i += copy(raw[i:], ".stage.")
-	i += copy(raw[i:], format_u64(&pid, u64(posix.getpid())))
-	raw[i] = '.'
-	i += 1
-	i += copy(raw[i:], format_u64(&seq, u64(staging_seq)))
-	stage := cname(string(raw[:i]))
+	stage := stage_name(name, ".stage.", staging_ticket())
 	target := cname(name)
 	if !stage.ok || !target.ok {return .Io}
 	fd := i32(posix.openat(posix.FD(txn.fd), cptr(&stage), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))

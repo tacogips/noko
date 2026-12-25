@@ -10,6 +10,22 @@ import publocal "../pkgpublish/local"
 import reg "../pkgregistry"
 import view "../pkgview"
 
+// The record of one publication with both its texts, built before any side
+// effect. ok is false when a part could not be held whole.
+@(private)
+prepare_record :: proc(name, registry_id, digest: string) -> (record: publish.Publication_Record, compact, staged: string, ok: bool) {
+	// lifetime: latch is this frame; every container using it dies with the call.
+	latch := Latch{backing = context.allocator}
+	context.allocator = latch_allocator(&latch)
+	context.temp_allocator = context.allocator
+	record = publish.make_record(name, registry_id, digest)
+	v := record_value(record)
+	compact = strings.concatenate({encode_json(v, false, true), "\n"})
+	staged = strings.concatenate({encode_json(v, true, true), "\n"})
+	if latch.failed {return {}, "", "", false}
+	return record, compact, staged, true
+}
+
 @(private)
 record_value :: proc(r: publish.Publication_Record) -> Value {
 	f: Fields
@@ -18,11 +34,6 @@ record_value :: proc(r: publish.Publication_Record) -> Value {
 	field(&f, "sourcePath", str(r.source_path))
 	field(&f, "checksum", str(r.checksum))
 	return ordered(f)
-}
-
-@(private)
-record_output :: proc(r: publish.Publication_Record) -> (int, string, string) {
-	return 0, strings.concatenate({encode_json(record_value(r), false, true), "\n"}), ""
 }
 
 @(private)
@@ -46,6 +57,7 @@ disjoint :: proc(source, registry: string) -> bool {
 @(private)
 Publication_Plan :: struct {
 	record:       publish.Publication_Record,
+	staged:       string, // the record text placed beside the package
 	source, root: string,
 	branch:       string,
 	url:          string,
@@ -70,8 +82,7 @@ publish_locked :: proc(r: ^publocal.Registry, p: Publication_Plan, attempt: publ
 	if stage_problem != "" {return stage_problem}
 	staged_package, invalid_staged := validate_package(staged)
 	a.staged = invalid_staged == "" && staged_package.digest == a.captured_digest
-	content := strings.concatenate({encode_json(record_value(p.record), true, true), "\n"})
-	problem = publocal.stage_record(r, content)
+	problem = publocal.stage_record(r, p.staged)
 	if problem != "" {return problem}
 	a.flushed = true
 	interrupt_point("publish")
@@ -134,14 +145,17 @@ run_publish :: proc(c: Command, cwd: string) -> (int, string, string) {
 	root, root_problem := typed_path(cwd, local)
 	if root_problem != "" {return failure(root_problem)}
 
+	record, output, staged, prepared := prepare_record(captured.manifest.name, id, captured.digest)
+	if !prepared {return memory_failure()}
 	plan := Publication_Plan {
-		record = publish.make_record(captured.manifest.name, id, captured.digest),
+		record = record,
+		staged = staged,
 		source = source,
 		root   = root,
 		branch = publish.effective_branch(options),
 		url    = row.url if found else "",
 	}
-	if publish.decide_commit(attempt) == .Dry_Run {return record_output(plan.record)}
+	if publish.decide_commit(attempt) == .Dry_Run {return 0, output, ""}
 
 	registry, open_problem := publocal.open(root)
 	defer publocal.close(&registry)
@@ -153,5 +167,5 @@ run_publish :: proc(c: Command, cwd: string) -> (int, string, string) {
 		return failure(refused)
 	}
 	if push_problem := publocal.push(&registry, plan.url); push_problem != "" {return failure(push_problem)}
-	return record_output(plan.record)
+	return 0, output, ""
 }

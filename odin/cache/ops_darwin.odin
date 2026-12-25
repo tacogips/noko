@@ -171,31 +171,51 @@ bounded :: proc(result: Result, limit: i64) -> Error {
 
 // Nonempty unless allowed, at most 1024 and unique after composition.
 @(private)
-valid_batch :: proc(scope: string, keys: []string, allow_empty: bool) -> bool {
+check_batch :: proc(scope: string, keys: []string, allow_empty: bool) -> Error {
 	if !policy.valid_name(scope, 512) || len(keys) > policy.MAX_BATCH || (!allow_empty && len(keys) == 0) {
-		return false
+		return .Invalid
 	}
 	seen: map[string]bool
 	for key in keys {
 		if !policy.valid_name(key, 1024) {
-			return false
+			return .Invalid
 		}
-		composed := nfc(key)
+		composed, converted := nfc(key)
+		if !converted {
+			return .Io
+		}
 		if composed in seen {
-			return false
+			return .Invalid
 		}
 		seen[composed] = true
 	}
-	return true
+	return .None
 }
 
+// The arena of one operation and the latched allocator that fills it.
 @(private)
-start :: proc(allocator: mem.Allocator) -> (^Arena, mem.Allocator) {
+start :: proc(store: Store, allocator: mem.Allocator) -> (^Arena, mem.Allocator) {
 	arena := arena_make(allocator)
 	if arena == nil {
 		return nil, mem.nil_allocator()
 	}
-	return arena, arena_allocator(arena)
+	backing := arena_allocator(arena)
+	when CACHE_FAULTS {
+		if store.probe != nil {
+			store.probe.inner = backing
+			backing = {probe_proc, store.probe}
+		}
+	}
+	// lifetime: the latch lives in the arena, so it outlives every allocation.
+	arena.latch = {backing = backing}
+	return arena, policy.latch_allocator(&arena.latch)
+}
+
+// Any failed allocation may have shortened a parsed document, a key or a result,
+// so it decides over whatever the operation concluded from them.
+@(private)
+settled :: proc(arena: ^Arena, err: Error) -> Error {
+	return .Io if arena.latch.failed else err
 }
 
 // One per-operation scratch array, checked before it is indexed. The arrays share
@@ -234,7 +254,10 @@ collect_references :: proc(text, scope: string) -> (refs: References, err: Error
 	if !ok || (snapshot.kind != .Object && snapshot.kind != .Array) {
 		return refs, .Invalid
 	}
-	wanted := nfc(scope)
+	wanted, wanted_ok := nfc(scope)
+	if !wanted_ok {
+		return refs, .Io
+	}
 	stack: [dynamic]Node
 	append(&stack, Node{snapshot, 0})
 	order: [dynamic]string
@@ -257,13 +280,22 @@ collect_references :: proc(text, scope: string) -> (refs: References, err: Error
 				continue
 			}
 			other, has_scope := policy.member(value, "scope")
-			if has_scope && other.kind == .String && nfc(other.text) != wanted {
-				continue
+			if has_scope && other.kind == .String {
+				theirs, converted := nfc(other.text)
+				if !converted {
+					return refs, .Io
+				}
+				if theirs != wanted {
+					continue
+				}
 			}
 			if key.kind != .String || revision.kind != .String || !policy.valid_name(key.text, 1024) || !policy.valid_revision(revision.text) {
 				return refs, .Invalid
 			}
-			composed := nfc(key.text)
+			composed, converted := nfc(key.text)
+			if !converted {
+				return refs, .Io
+			}
 			if old, found := refs.revision[composed]; found {
 				if old != revision.text {
 					return refs, .Revision_Conflict
@@ -313,7 +345,11 @@ reconcile_rows :: proc(db: rawptr, scope: string, refs: References, out: ^[dynam
 		}
 	}
 	for row in rows {
-		desired := nfc(row.key) in refs.revision
+		composed, converted := nfc(row.key)
+		if !converted {
+			return .Io
+		}
+		desired := composed in refs.revision
 		if desired != row.protect {
 			_ = execute(db, "UPDATE cache_entries SET protected=?3" + MATCH, scope, row.key, flag_value(desired)) or_return
 			append(out, Lookup{key = row.key, status = "protected" if desired else "released"})
@@ -349,20 +385,21 @@ apply_policy :: proc(db: rawptr, change: Maybe(Policy), now_ms: i64, out: ^Resul
 run_policy :: proc(store: Store, id: string, change: Maybe(Policy), now_ms: i64, out: ^Result) -> Error {
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_policy(conn.db, change, now_ms, out))
+	return publish(store, &conn, out.arena, apply_policy(conn.db, change, now_ms, out))
 }
 
 configure :: proc(store: Store, id: string, limits: Policy, now_ms: i64, allocator := context.allocator) -> (result: Result, err: Error) {
 	if !policy.policy_valid(limits) || !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_policy(store, id, limits, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -373,13 +410,14 @@ prune :: proc(store: Store, id: string, now_ms: i64, allocator := context.alloca
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_policy(store, id, nil, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -433,6 +471,19 @@ write_row :: proc(db: rawptr, scope: string, p: Prepared, revision: string, seq:
 	return .None
 }
 
+// The two lists a batch grows, each appended in one procedure so that a fault
+// build can refuse the growth of one. A lost element latches the arena, so
+// nothing of the batch is committed.
+@(private)
+accept_row :: proc(accepted: ^[dynamic]Prepared, p: Prepared) {
+	append(accepted, p)
+}
+
+@(private)
+report_stored :: proc(results: ^[dynamic]Lookup, row: Lookup) {
+	append(results, row)
+}
+
 @(private)
 apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, refs: Maybe(References), skip_newer: bool, out: ^Result) -> Error {
 	limits := read_policy(db) or_return
@@ -466,7 +517,7 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 		strings.write_string(&b, p.payload)
 		strings.write_byte(&b, '}')
 		p.revision = policy.content_revision(scope, strings.to_string(b))
-		append(&accepted, p)
+		accept_row(&accepted, p)
 	}
 	expired_count := expire(db, limits, now_ms) or_return
 	if retained, ok := refs.?; ok {
@@ -482,7 +533,7 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 		if row.protect {
 			protected_batch += row.bytes
 		}
-		append(&results, Lookup{key = strings.clone(p.source.key), status = "stored", has_entry = true, entry = entry_of(scope, p.source.key, row, limits)})
+		report_stored(&results, Lookup{key = strings.clone(p.source.key), status = "stored", has_entry = true, entry = entry_of(scope, p.source.key, row, limits)})
 	}
 	protected_total := query_int(db, "SELECT coalesce(sum(byte_count),0) FROM cache_entries WHERE protected=1") or_return
 	if !policy.protected_fits(protected_total, protected_batch, total, limits.max_bytes) {
@@ -503,9 +554,7 @@ run_put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, re
 	for entry, i in entries {
 		names[i] = entry.key
 	}
-	if !valid_batch(scope, names, false) {
-		return .Invalid
-	}
+	check_batch(scope, names, false) or_return
 	refs: Maybe(References)
 	if text, ok := references.?; ok {
 		refs = collect_references(text, scope) or_return
@@ -517,9 +566,13 @@ run_put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, re
 	for entry, i in entries {
 		prepared[i] = prepare_put(entry) or_return
 	}
+	// An incomplete snapshot or payload never reaches the store.
+	if out.arena.latch.failed {
+		return .Io
+	}
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_put(conn.db, scope, prepared, now_ms, refs, skip_newer, out))
+	return publish(store, &conn, out.arena, apply_put(conn.db, scope, prepared, now_ms, refs, skip_newer, out))
 }
 
 // Insert a batch atomically. references is an optional snapshot document.
@@ -527,13 +580,14 @@ put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, refere
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_put(store, id, scope, entries, now_ms, references, skip_newer, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -565,7 +619,7 @@ apply_keys :: proc(db: rawptr, scope: string, limit: int, out: ^Keys) -> Error {
 run_keys :: proc(store: Store, id, scope: string, limit: int, out: ^Keys) -> Error {
 	conn := open_conn(store, id, policy.reserved_name(id), nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_keys(conn.db, scope, limit, out))
+	return publish(store, &conn, out.arena, apply_keys(conn.db, scope, limit, out))
 }
 
 // Enumerate keys without changing access order or expiring rows.
@@ -573,13 +627,14 @@ keys :: proc(store: Store, id, scope: string, limit := 1000, allocator := contex
 	if !policy.valid_id(id, true) || !policy.valid_name(scope, 512) || limit < 1 || limit > 1000 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_keys(store, id, scope, limit, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_keys(&result)
 	}
@@ -624,12 +679,10 @@ apply_get :: proc(db: rawptr, scope: string, wanted: []string, now_ms, max_bytes
 
 @(private)
 run_get :: proc(store: Store, id, scope: string, wanted: []string, now_ms, max_bytes: i64, touch: bool, out: ^Result) -> Error {
-	if !valid_batch(scope, wanted, true) {
-		return .Invalid
-	}
+	check_batch(scope, wanted, true) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_get(conn.db, scope, wanted, now_ms, max_bytes, touch, out))
+	return publish(store, &conn, out.arena, apply_get(conn.db, scope, wanted, now_ms, max_bytes, touch, out))
 }
 
 // Read a batch in request order. touch updates eviction order, never TTL.
@@ -637,13 +690,14 @@ get :: proc(store: Store, id, scope: string, wanted: []string, now_ms: i64, max_
 	if !policy.valid_id(id, false) || now_ms < 0 || max_bytes < 1 || max_bytes > MAXIMUM_FRAME_BYTES {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_get(store, id, scope, wanted, now_ms, max_bytes, touch, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -672,16 +726,14 @@ apply_delete :: proc(db: rawptr, scope: string, entries: []Reference, now_ms: i6
 }
 
 @(private)
-valid_revisions :: proc(scope: string, names, revisions: []string) -> bool {
-	if !valid_batch(scope, names, false) {
-		return false
-	}
+check_revisions :: proc(scope: string, names, revisions: []string) -> Error {
+	check_batch(scope, names, false) or_return
 	for revision in revisions {
 		if !policy.valid_revision(revision) {
-			return false
+			return .Invalid
 		}
 	}
-	return true
+	return .None
 }
 
 @(private)
@@ -695,12 +747,10 @@ run_delete :: proc(store: Store, id, scope: string, entries: []Reference, now_ms
 		names[i] = entry.key
 		revisions[i] = entry.revision
 	}
-	if !valid_revisions(scope, names, revisions) {
-		return .Invalid
-	}
+	check_revisions(scope, names, revisions) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_delete(conn.db, scope, entries, now_ms, out))
+	return publish(store, &conn, out.arena, apply_delete(conn.db, scope, entries, now_ms, out))
 }
 
 // Delete existing rows only if every live revision matches.
@@ -708,13 +758,14 @@ delete_entries :: proc(store: Store, id, scope: string, entries: []Reference, no
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_delete(store, id, scope, entries, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -756,25 +807,24 @@ run_protect :: proc(store: Store, id, scope: string, entries: []Protection, now_
 		names[i] = entry.key
 		revisions[i] = entry.revision
 	}
-	if !valid_revisions(scope, names, revisions) {
-		return .Invalid
-	}
+	check_revisions(scope, names, revisions) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_protect(conn.db, scope, entries, now_ms, out))
+	return publish(store, &conn, out.arena, apply_protect(conn.db, scope, entries, now_ms, out))
 }
 
 protect :: proc(store: Store, id, scope: string, entries: []Protection, now_ms: i64, allocator := context.allocator) -> (result: Result, err: Error) {
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_protect(store, id, scope, entries, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -798,9 +848,12 @@ run_reconcile :: proc(store: Store, id, scope, snapshot: string, now_ms: i64, ou
 		return .Invalid
 	}
 	refs := collect_references(snapshot, scope) or_return
+	if out.arena.latch.failed {
+		return .Io
+	}
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_reconcile(conn.db, scope, refs, now_ms, out))
+	return publish(store, &conn, out.arena, apply_reconcile(conn.db, scope, refs, now_ms, out))
 }
 
 // Protect exactly the rows a committed snapshot document retains.
@@ -808,13 +861,14 @@ reconcile :: proc(store: Store, id, scope, snapshot: string, now_ms: i64, alloca
 	if !policy.valid_id(id, false) || now_ms < 0 {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_reconcile(store, id, scope, snapshot, now_ms, &result)
+	err = settled(arena, err)
 	if err != .None {
 		destroy_result(&result)
 	}
@@ -859,18 +913,16 @@ apply_exchange :: proc(db: rawptr, scope: string, item: Prepared, expected: Mayb
 }
 
 @(private)
-run_exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(string), now_ms, max_output: i64, out: ^policy.Revision) -> Error {
+run_exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(string), now_ms, max_output: i64, arena: ^Arena, out: ^policy.Revision) -> Error {
 	keys := [1]string{entry.key}
-	if !valid_batch(scope, keys[:], false) {
-		return .Invalid
-	}
+	check_batch(scope, keys[:], false) or_return
 	if want, ok := expected.?; ok && !policy.valid_revision(want) {
 		return .Invalid
 	}
 	item := prepare_put(entry) or_return
 	conn := open_conn(store, id, false, nil) or_return
 	defer close_conn(&conn)
-	return publish(store, &conn, apply_exchange(conn.db, scope, item, expected, now_ms, max_output, out))
+	return publish(store, &conn, arena, apply_exchange(conn.db, scope, item, expected, now_ms, max_output, out))
 }
 
 // Replace one live row only when its revision matches. No expected revision
@@ -879,13 +931,14 @@ exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(st
 	if !policy.valid_id(id, false) || now_ms < 0 || max_output < 1 || max_output > MAXIMUM_FRAME_BYTES {
 		return {}, .Invalid
 	}
-	arena, scratch := start(allocator)
+	arena, scratch := start(store, allocator)
 	if arena == nil {
 		return {}, .Io
 	}
 	defer arena_destroy(arena)
 	context.allocator = scratch
-	err = run_exchange(store, id, scope, entry, expected, now_ms, max_output, &revision)
+	err = run_exchange(store, id, scope, entry, expected, now_ms, max_output, arena, &revision)
+	err = settled(arena, err)
 	if err != .None {
 		revision = {}
 	}

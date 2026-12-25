@@ -315,15 +315,7 @@ publish_index :: proc(s: ^Root_Store, next: ^Catalog) -> Catalog_Reason {
 	stage: Cname
 	fd: i32 = -1
 	for _ in 0 ..< 8 {
-		staging_seq += 1
-		raw: [96]u8
-		pid, seq: [20]u8
-		i := copy(raw[:], CATALOG_NAME + ".")
-		i += copy(raw[i:], format_u64(&pid, u64(posix.getpid())))
-		raw[i] = '.'
-		i += 1
-		i += copy(raw[i:], format_u64(&seq, u64(staging_seq)))
-		stage = cname(string(raw[:i]))
+		stage = stage_name(CATALOG_NAME, ".", staging_ticket())
 		if !stage.ok || catalog_fault_hit(.Stage) {return .IO}
 		fd = i32(posix.openat(posix.FD(s.fd), cptr(&stage), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600)))
 		if fd >= 0 {break}

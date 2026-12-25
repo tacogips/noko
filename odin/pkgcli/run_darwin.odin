@@ -73,6 +73,12 @@ failure :: proc(message: string) -> (int, string, string) {
 	return 1, "", fmt.aprintf("package: %s\n", text)
 }
 
+// The refusal of a command whose texts could not be held. It allocates nothing.
+@(private)
+memory_failure :: proc() -> (int, string, string) {
+	return 1, "", "package: out of memory\n"
+}
+
 @(private)
 run_validate :: proc(c: Command, cwd: string) -> (int, string, string) {
 	if len(c.operands) != 1 {return failure("expected one package argument")}

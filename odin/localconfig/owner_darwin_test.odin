@@ -4,8 +4,12 @@ package localconfig
 
 // Shared owner regressions over real private stores under .raven.
 
+import "base:intrinsics"
+import "core:fmt"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import ca "../configadmin"
 
 @(private = "file")
@@ -170,4 +174,178 @@ owner_lock_excludes_a_competing_transaction :: proc(t: ^testing.T) {
 	owner_end(&first)
 	testing.expect_value(t, owner_begin(root, &second), Owner_Outcome.Admit)
 	owner_end(&second)
+
+	staging_name_collisions_are_kept(t)
+	concurrent_publishers_stay_intact(t)
+}
+
+// Creates a file where the next staging sibling of one publisher would go.
+@(private = "file")
+next_stage_sentinel :: proc(t: ^testing.T, root, folder, name, infix: string, buf: ^[posix.PATH_MAX + 1]u8) -> (path: cstring) {
+	stage := stage_name(name, infix, intrinsics.atomic_load(&staging_seq) + 1)
+	rest := fmt.tprintf("%s/%s", folder, cptr(&stage))
+	path = path_in(buf, root, rest)
+	testing.expect(t, stage.ok && write_raw(path, "sentinel", 0o600))
+	return
+}
+
+@(private = "file")
+file_text :: proc(path: cstring, dst: []u8) -> string {
+	fd := posix.open(path, {})
+	if fd < 0 {return ""}
+	defer posix.close(fd)
+	n := posix.read(fd, raw_data(dst), uint(len(dst)))
+	return string(dst[:max(n, 0)])
+}
+
+// A second reservation before the first is formatted leaves both names their
+// own, and no publisher replaces a file that already has its staging name.
+// The tests run on one thread, so the next ticket is predictable here.
+@(private = "file")
+staging_name_collisions_are_kept :: proc(t: ^testing.T) {
+	first := staging_ticket()
+	second := staging_ticket()
+	a := stage_name(".settings.", "", first)
+	b := stage_name(".settings.", "", second)
+	testing.expect_value(t, second, first + 1)
+	testing.expect_value(t, string(cptr(&a)), fmt.tprintf(".settings.%d.%d", posix.getpid(), first))
+	testing.expect_value(t, string(cptr(&b)), fmt.tprintf(".settings.%d.%d", posix.getpid(), second))
+
+	buf, path: [posix.PATH_MAX + 1]u8
+	root := owner_root(t, &buf)
+	loc := must_loc(t, root, "default")
+	scratch: [64]u8
+
+	// The settings writer retries past the taken name.
+	taken := next_stage_sentinel(t, root, "/default", ".settings.", "", &path)
+	_, r := set(&loc, .Run_Store, "one", 1)
+	testing.expect_value(t, r, Reason.None)
+	testing.expect_value(t, file_text(taken, scratch[:]), "sentinel")
+
+	// So does the unadopted index writer. A switch publishes the index alone, so
+	// two tickets mean the first one met the file.
+	out: Catalog
+	testing.expect_value(t, catalog_change(root, {op = .Create, expected_revision = 0, expected_profile = "default", name = "plain"}, &out), Catalog_Reason.None)
+	taken = next_stage_sentinel(t, root, "", CATALOG_NAME, ".", &path)
+	held := intrinsics.atomic_load(&staging_seq)
+	testing.expect_value(t, catalog_change(root, {op = .Switch, expected_revision = 1, expected_profile = "default", name = "plain"}, &out), Catalog_Reason.None)
+	testing.expect_value(t, intrinsics.atomic_load(&staging_seq), held + 2)
+	testing.expect_value(t, file_text(taken, scratch[:]), "sentinel")
+
+	// The owner publishes once: it refuses and the next attempt succeeds.
+	testing.expect_value(t, owner_add(t, root, "adopting"), Owner_Outcome.Admit)
+	image, again: [4096]u8
+	before := owner_bytes(root, "/" + CATALOG_NAME, image[:])
+	txn: Owner_Txn
+	testing.expect_value(t, owner_begin(root, &txn), Owner_Outcome.Admit)
+	taken = next_stage_sentinel(t, root, "", CATALOG_NAME, ".stage.", &path)
+	testing.expect_value(t, owner_commit(&txn), Owner_Outcome.Io)
+	owner_end(&txn)
+	testing.expect_value(t, file_text(taken, scratch[:]), "sentinel")
+	testing.expect_value(t, owner_bytes(root, "/" + CATALOG_NAME, again[:]), before)
+	testing.expect_value(t, owner_begin(root, &txn), Owner_Outcome.Admit)
+	testing.expect_value(t, owner_commit(&txn), Owner_Outcome.Admit)
+	owner_end(&txn)
+}
+
+@(private = "file")
+PUBLISHERS :: 4
+@(private = "file")
+ROUNDS :: 16
+
+// The parent's one decision for all publishers: publish together, or leave.
+@(private = "file")
+Start_Gate :: struct {
+	ready, release: sync.Sema,
+	cancelled:      bool, // atomic; set before release is posted
+}
+
+@(private = "file")
+Publisher :: struct {
+	// lifetime: root, gate and failed belong to publish_together and its caller,
+	// which join this worker before any of them ends.
+	root:   string,
+	gate:   ^Start_Gate,
+	failed: ^int, // atomic
+}
+
+@(private = "file")
+publish_rounds :: proc(job: Publisher) {
+	loc, r := resolve(job.root, "default")
+	sync.sema_post(&job.gate.ready)
+	sync.sema_wait(&job.gate.release)
+	if intrinsics.atomic_load(&job.gate.cancelled) {return}
+	if r != .None {
+		intrinsics.atomic_add(job.failed, 1)
+		return
+	}
+	for round in 0 ..< ROUNDS {
+		value := "odd" if round % 2 == 1 else "even"
+		if _, reason := set(&loc, .Run_Store, value, u64(round + 1)); reason != .None {
+			intrinsics.atomic_add(job.failed, 1)
+		}
+	}
+}
+
+// Starts one publisher per root and releases them together once all are ready.
+// The start of publisher fail_at is refused, as if no thread could be made; no
+// later one is tried and the started ones leave without publishing. No worker
+// waits for another, so every started one can always be joined.
+@(private = "file")
+publish_together :: proc(roots: ^[PUBLISHERS]string, fail_at: int, failed: ^int) -> (started, joined: int) {
+	// lifetime: gate is this frame's and every worker is joined below.
+	gate: Start_Gate
+	workers: [PUBLISHERS]^thread.Thread
+	for i in 0 ..< PUBLISHERS {
+		worker: ^thread.Thread
+		if i != fail_at {
+			// lifetime: destroyed, which joins, before this returns.
+			worker = thread.create_and_start_with_poly_data(Publisher{roots[i], &gate, failed}, publish_rounds)
+		}
+		if worker == nil {break}
+		workers[i] = worker
+		started += 1
+	}
+	if started == PUBLISHERS {
+		for _ in 0 ..< PUBLISHERS {sync.sema_wait(&gate.ready)}
+	} else {
+		intrinsics.atomic_store(&gate.cancelled, true)
+	}
+	sync.sema_post(&gate.release, started)
+	for i in 0 ..< started {
+		thread.destroy(workers[i])
+		joined += 1
+	}
+	return
+}
+
+// Publishers under different root locks share only the ticket. Each root ends
+// with its own complete image and no staging file of another. A partly started
+// group writes nothing and is joined whole.
+@(private = "file")
+concurrent_publishers_stay_intact :: proc(t: ^testing.T) {
+	buffers: [PUBLISHERS][posix.PATH_MAX + 1]u8
+	roots: [PUBLISHERS]string
+	for i in 0 ..< PUBLISHERS {
+		roots[i] = owner_root(t, &buffers[i])
+	}
+	failed := 0
+	for fail_at in ([]int{2, 3}) {
+		started, joined := publish_together(&roots, fail_at, &failed)
+		testing.expect_value(t, started, fail_at)
+		testing.expect_value(t, joined, fail_at)
+		testing.expect_value(t, failed, 0)
+		for root in roots {
+			scratch: [1024]u8
+			testing.expect_value(t, owner_bytes(root, "/default/settings", scratch[:]), "format=1\nrevision=1\n")
+		}
+	}
+	started, joined := publish_together(&roots, PUBLISHERS, &failed)
+	testing.expect_value(t, started, PUBLISHERS)
+	testing.expect_value(t, joined, PUBLISHERS)
+	testing.expect_value(t, failed, 0)
+	for root in roots {
+		scratch: [1024]u8
+		testing.expect_value(t, owner_bytes(root, "/default/settings", scratch[:]), "format=1\nrevision=17\nrun_store=odd\n")
+	}
 }

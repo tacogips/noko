@@ -493,4 +493,82 @@ lost_success_frames :: proc(t: ^testing.T) {
 	testing.expect_value(t, err, storage.Wire_Error.None)
 	testing.expect_value(t, got.status, storage.Status.Ok)
 	expect_stored_keys(t, path, {"p/one"})
+	refused_list_rows(t, path)
+}
+
+// Refuses every make of effect_list, which is the page's row list and nothing else.
+Refusing_Rows :: struct {
+	backing: runtime.Allocator,
+	refused: int,
+}
+
+refusing_rows_proc :: proc(
+	data: rawptr,
+	mode: runtime.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	s := cast(^Refusing_Rows)data
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && loc.procedure == "effect_list" {
+		s.refused += 1
+		return nil, .Out_Of_Memory
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A row list that cannot be held is a bound storage failure, never a short page.
+// The caller holds the descriptor lock and `path` stores exactly "p/one".
+refused_list_rows :: proc(t: ^testing.T, path: string) {
+	grant := lost_grant({.List}, 3)
+	mutations := 0
+	filled := lost_request(.List, "p/", 3)
+	filled.limit = 10
+	empty := lost_request(.List, "p/none/", 3)
+	empty.limit = 10
+
+	refusing := Refusing_Rows{backing = context.allocator}
+	refused, healthy, nothing: Effect_Run
+	ran: bool
+	{
+		context.allocator = {refusing_rows_proc, &refusing}
+		refused, ran = run_one_effect(t, path, grant, 70, filled, nil, 0, &mutations)
+	}
+	if !ran {
+		return
+	}
+	testing.expect_value(t, refused.starts, 1)
+	testing.expect_value(t, refusing.refused, 1)
+	testing.expect_value(t, refused.code, 1)
+	expect_failure_frame(t, &refused, 70, filled, .Storage, .Ok)
+
+	healthy, ran = run_one_effect(t, path, grant, 71, filled, nil, 0, &mutations)
+	if !ran {
+		return
+	}
+	got, err := storage.decode_reply(healthy.out[:healthy.out_n], expect_of(71, filled))
+	defer delete(got.entries)
+	testing.expect_value(t, healthy.starts, 1)
+	testing.expect_value(t, healthy.code, 0)
+	testing.expect_value(t, err, storage.Wire_Error.None)
+	testing.expect_value(t, got.status, storage.Status.Ok)
+	if testing.expect_value(t, len(got.entries), 1) {
+		testing.expect_value(t, got.entries[0].key, "p/one")
+		testing.expect_value(t, got.entries[0].size, 3)
+	}
+
+	nothing, ran = run_one_effect(t, path, grant, 72, empty, nil, 0, &mutations)
+	if !ran {
+		return
+	}
+	none, none_err := storage.decode_reply(nothing.out[:nothing.out_n], expect_of(72, empty))
+	defer delete(none.entries)
+	testing.expect_value(t, nothing.starts, 1)
+	testing.expect_value(t, nothing.code, 0)
+	testing.expect_value(t, none_err, storage.Wire_Error.None)
+	testing.expect_value(t, none.status, storage.Status.Ok)
+	testing.expect_value(t, len(none.entries), 0)
+	testing.expect_value(t, none.next, "")
+	testing.expect_value(t, mutations, 0)
 }

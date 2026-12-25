@@ -345,7 +345,10 @@ effect_list :: proc(c: ^Ctx) -> int {
 		return fail(c, map_error(lerr))
 	}
 	defer objectfs.list_page_destroy(&page, context.allocator)
-	entries := make([]storage.Entry, len(page.entries))
+	entries, unheld := make([]storage.Entry, len(page.entries))
+	if unheld != nil || len(entries) != len(page.entries) {
+		return fail(c, .Storage)
+	}
 	defer delete(entries)
 	for e, i in page.entries {
 		entries[i] = storage.Entry {

@@ -1,7 +1,8 @@
 // Independent public consumer of odin/cache and odin/workflowcache over real
 // private files. "scenarios ROOT" asserts the contracts. The other modes need a
 // CACHE_FAULTS build: "fault-publish ROOT" and "fault-commit ROOT" exit 86 inside
-// a write, "fault-refusals ROOT" refuses each scratch array in turn.
+// a write, "fault-refusals ROOT" refuses each scratch array, then every allocation
+// and SQL conversion of reconcile, put and get in turn.
 package main
 
 import "core:fmt"
@@ -435,6 +436,222 @@ decoder_refusals :: proc() {
 	check(protections_ok && len(protections) == 1 && protections[0] == cache.Protection{"a", "r", true}, "protections decoded")
 }
 
+// Composed and decomposed spellings of one key.
+COMPOSED :: "\u00e9"
+DECOMPOSED :: "e\u0301"
+
+// Revisions of the seeded rows.
+Seeded :: struct {
+	accented, plain, other: string,
+}
+
+seed_rows :: proc(store: cache.Store) -> Seeded {
+	result, err := cache.put(store, "c", "s", {entry(COMPOSED, 1, true), entry("b"), entry("c", 1, true)}, NOW)
+	defer cache.destroy_result(&result)
+	if err != .None || len(result.results) != 3 {
+		check(false, "seed rows")
+		return {}
+	}
+	return {
+		strings.clone(result.results[0].entry.revision, context.temp_allocator),
+		strings.clone(result.results[1].entry.revision, context.temp_allocator),
+		strings.clone(result.results[2].entry.revision, context.temp_allocator),
+	}
+}
+
+// Every stored payload, revision and protection flag, and the totals.
+contents :: proc(store: cache.Store) -> string {
+	result, err := cache.get(store, "c", "s", {COMPOSED, "b", "c", "d"}, NOW, touch = false)
+	if err != .None {
+		return fmt.tprintf("error %v", err)
+	}
+	defer cache.destroy_result(&result)
+	b := strings.builder_make(context.temp_allocator)
+	for item in result.results {
+		fmt.sbprintf(&b, "%s:%s:%s:%s:%v;", item.key, item.status, item.entry.payload, item.entry.revision, item.entry.protect)
+	}
+	fmt.sbprintf(&b, "%d/%d/%d", result.stats.entry_count, result.stats.byte_count, result.stats.protected_byte_count)
+	return strings.to_string(b)
+}
+
+// Key, status and payload-free entry of each result, in order.
+summary :: proc(result: cache.Result) -> string {
+	b := strings.builder_make(context.temp_allocator)
+	for item in result.results {
+		fmt.sbprintf(&b, "%s:%s:%s ", item.key, item.status, item.entry.revision)
+	}
+	fmt.sbprintf(&b, "%d/%d/%d", result.stats.entry_count, result.stats.byte_count, result.stats.protected_byte_count)
+	return strings.to_string(b)
+}
+
+// The durable sequence, as the next exchange revision shows it.
+sequence_mark :: proc(store: cache.Store) -> string {
+	revision, err := cache.exchange(store, "c", "s", entry("mark"), nil, NOW)
+	check(err == .None, "sequence mark")
+	return strings.clone(string(revision[:]), context.temp_allocator)
+}
+
+Operation :: proc(store: cache.Store, seeded: Seeded) -> (cache.Result, cache.Error)
+
+reconcile_operation :: proc(store: cache.Store, seeded: Seeded) -> (cache.Result, cache.Error) {
+	zero := strings.repeat("0", 64, context.temp_allocator)
+	// The decomposed reference retains the composed row. The filler grows the
+	// walk and the reference order past their first allocation.
+	b := strings.builder_make(context.temp_allocator)
+	fmt.sbprintf(&b, `{{"kept":[{{"key":"%s","revision":"%s"}},{{"key":"b","revision":"%s","scope":"s"}}],"more":[`, DECOMPOSED, seeded.accented, seeded.plain)
+	for i in 0 ..< 12 {
+		fmt.sbprintf(&b, `%s{{"key":"gone%02d","revision":"%s"}}`, "," if i > 0 else "", i, zero)
+	}
+	strings.write_string(&b, `]}`)
+	return cache.reconcile(store, "c", "s", strings.to_string(b), NOW)
+}
+
+// Skips one entry, replaces one under its decomposed spelling and adds one,
+// while the references release the other protected rows.
+put_operation :: proc(store: cache.Store, seeded: Seeded) -> (cache.Result, cache.Error) {
+	older := entry("b", 9)
+	older.fetched_at = "2023-11-14T22:13:19.000Z"
+	references := fmt.tprintf(`[{{"key":"b","revision":"%s"}}]`, seeded.plain)
+	return cache.put(store, "c", "s", {older, entry(DECOMPOSED, 2), entry("d", 3)}, NOW, references, true)
+}
+
+get_operation :: proc(store: cache.Store, seeded: Seeded) -> (cache.Result, cache.Error) {
+	return cache.get(store, "c", "s", {DECOMPOSED, "b", "none"}, NOW)
+}
+
+// Refuses the first, second and every later allocation, or SQL conversion, of one
+// operation on fresh seeded rows. Each refused run reports .Io, has nothing to
+// release and changes no row. The first run that never reaches the ordinal is the
+// healthy control and must equal the same operation on an unfaulted twin.
+refusal_sweep :: proc(root, name: string, operation: Operation, conversions: bool) {
+	store := subdir(root, name)
+	twin := subdir(root, strings.concatenate({name, "-twin"}, context.temp_allocator))
+	seeded := seed_rows(store)
+	check(seeded == seed_rows(twin), "twin rows")
+	before := contents(store)
+	expected, expected_err := operation(twin, seeded)
+	defer cache.destroy_result(&expected)
+	check(expected_err == .None, "unfaulted operation")
+
+	for ordinal in 1 ..< 100_000 {
+		probe: cache.Probe
+		if conversions {
+			probe.refuse_conversion = ordinal
+		} else {
+			probe.refuse_allocation = ordinal
+		}
+		faulty := store
+		faulty.probe = &probe
+		result, err := operation(faulty, seeded)
+		defer cache.destroy_result(&result)
+		fired := (probe.conversions if conversions else probe.allocations) >= ordinal
+		if !fired {
+			check(ordinal > 1, "no fault fired")
+			check(err == .None && summary(result) == summary(expected), name)
+			check(contents(store) == contents(twin), "healthy rows")
+			check(sequence_mark(store) == sequence_mark(twin), "healthy sequence")
+			return
+		}
+		if err != .Io || result.arena != nil || result.results != nil || contents(store) != before {
+			check(false, fmt.tprintf("%s refusal %d conversions=%v: %v", name, ordinal, conversions, err))
+			return
+		}
+	}
+	check(false, "the sweep never ran out of faults")
+}
+
+// Nine puts are one more than the first capacity of a dynamic array.
+GROWN :: 9
+
+// The revision the sequence-th write of a store would take in an exchange.
+sequence_revision :: proc(digit: string) -> string {
+	return strings.concatenate({strings.repeat("0", 47, context.temp_allocator), digit, strings.repeat("0", 16, context.temp_allocator)}, context.temp_allocator)
+}
+
+// The accepted rows and then the stored reports fail to grow past a prefix that
+// is already held, for the reports one that is already written. Each batch is
+// refused whole and leaves rows, totals and sequence as they were.
+growth_refusals :: proc(root: string) {
+	rows: [GROWN]cache.Put
+	keys: [GROWN]string
+	for &row, n in rows {
+		keys[n] = fmt.tprintf("n%d", n)
+		row = entry(keys[n], n)
+	}
+	absent := "miss miss miss miss miss miss miss miss miss"
+	for site in ([]string{"accept_row", "report_stored"}) {
+		store := subdir(root, strings.concatenate({"growth-", site}, context.temp_allocator))
+		_ = seed_rows(store)
+		before := contents(store)
+		probe := cache.Probe{refuse_in = site, refuse_nth = 2}
+		faulty := store
+		faulty.probe = &probe
+		result, err := cache.put(faulty, "c", "s", rows[:], NOW)
+		defer cache.destroy_result(&result)
+		// The second request of the site doubles what the first one holds.
+		check(probe.matched == 2 && probe.refused_old_size > 0 && probe.refused_size == 2 * probe.refused_old_size, site)
+		check(err == .Io && result.arena == nil && result.results == nil, site)
+		check(contents(store) == before, site)
+		check(statuses(store, "c", "s", keys[:]) == absent, site)
+		// The seeds took 1 to 3, so the next write takes 4.
+		check(sequence_mark(store) == sequence_revision("4"), site)
+	}
+
+	// Healthy control on its own store: the mark writes a row.
+	store := subdir(root, "growth-healthy")
+	_ = seed_rows(store)
+	result, err := cache.put(store, "c", "s", rows[:], NOW)
+	defer cache.destroy_result(&result)
+	check(err == .None && len(result.results) == GROWN, "grown batch")
+	for item, n in result.results {
+		check(item.key == keys[n] && item.status == "stored", "grown batch status")
+	}
+	saved, get_err := cache.get(store, "c", "s", keys[:], NOW, touch = false)
+	defer cache.destroy_result(&saved)
+	check(get_err == .None && len(saved.results) == GROWN, "grown rows")
+	for item, n in saved.results {
+		check(item.entry.payload == fmt.tprintf(`{{"value":%d}}`, n), "grown payload")
+	}
+	// Nine puts took 4 to 12, so the next write takes 13.
+	check(sequence_mark(store) == sequence_revision("d"), "grown sequence")
+}
+
+allocation_refusals :: proc(root: string) {
+	growth_refusals(root)
+	for conversions in ([]bool{false, true}) {
+		suffix := "-sql" if conversions else "-memory"
+		refusal_sweep(root, strings.concatenate({"reconcile", suffix}, context.temp_allocator), reconcile_operation, conversions)
+		refusal_sweep(root, strings.concatenate({"put", suffix}, context.temp_allocator), put_operation, conversions)
+		refusal_sweep(root, strings.concatenate({"get", suffix}, context.temp_allocator), get_operation, conversions)
+	}
+
+	// The statuses themselves, independent of the sweep's twin comparison.
+	store := subdir(root, "statuses")
+	seeded := seed_rows(store)
+	mixed, put_err := put_operation(store, seeded)
+	defer cache.destroy_result(&mixed)
+	check(put_err == .None && len(mixed.results) == 3, "mixed batch")
+	if len(mixed.results) == 3 {
+		check(mixed.results[0].key == "b" && mixed.results[0].status == "skipped", "older entry skipped")
+		check(mixed.results[1].key == DECOMPOSED && mixed.results[1].status == "stored" && !mixed.results[1].entry.protect, "replaced row released")
+		check(mixed.results[2].key == "d" && mixed.results[2].status == "stored", "new row stored")
+	}
+	saved, get_err := cache.get(store, "c", "s", {COMPOSED, "b", "c"}, NOW, touch = false)
+	defer cache.destroy_result(&saved)
+	check(get_err == .None && len(saved.results) == 3, "rows after the batch")
+	if len(saved.results) == 3 {
+		check(saved.results[0].entry.payload == `{"value":2}` && saved.results[1].entry.payload == `{"value":1}`, "exact payloads")
+		check(saved.results[1].entry.revision == seeded.plain && !saved.results[2].entry.protect, "retained and released rows")
+	}
+
+	// A genuine empty list still releases every protected row.
+	emptied := subdir(root, "emptied")
+	_ = seed_rows(emptied)
+	released, release_err := cache.reconcile(emptied, "c", "s", `[]`, NOW)
+	defer cache.destroy_result(&released)
+	check(release_err == .None && released.stats.protected_byte_count == 0 && len(released.results) == 2, "empty references release")
+}
+
 // The CLI checks read these stores under the real clock, so fault rows use it.
 current :: proc(key: string) -> (row: cache.Put, now: i64) {
 	now = time.to_unix_nanoseconds(time.now()) / 1_000_000
@@ -483,6 +700,7 @@ main :: proc() {
 	context.allocator = mem.tracking_allocator(&track)
 	if refusals {
 		array_refusals(root)
+		allocation_refusals(root)
 	} else {
 		golden(root)
 		rollback(root)

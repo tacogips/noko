@@ -65,13 +65,56 @@ text_of :: proc(dir, name: string, a: mem.Allocator) -> string {
 	return err == nil ? string(data) : ""
 }
 
-// How the fixture helpers change the disk, so that a test can record what they
+// How the fixture helpers touch the disk, so that a test can record what they
 // attempt. A nil procedure means the real one.
 @(private = "file")
 Disk :: struct {
 	data:           rawptr,
 	make_directory: proc(data: rawptr, path: string) -> bool,
 	create:         proc(data: rawptr, path: string, content: []u8) -> bool,
+	rename:         proc(data: rawptr, from, to: string) -> bool,
+	remove:         proc(data: rawptr, path: string) -> bool,
+	load:           proc(data: rawptr, path: string) -> ([]u8, bool),
+	identify:       proc(data: rawptr, path: string) -> ([2]u128, bool), // device and inode
+}
+
+@(private = "file")
+disk_make_directory :: proc(disk: Disk, path: string, permissions := os.Permissions{.Read_User, .Write_User, .Execute_User}) -> bool {
+	if disk.make_directory != nil {return disk.make_directory(disk.data, path)}
+	return os.make_directory(path, permissions) == nil
+}
+
+@(private = "file")
+disk_create :: proc(disk: Disk, path: string, content: []u8) -> bool {
+	if disk.create != nil {return disk.create(disk.data, path, content)}
+	return write_new(path, content, {.Read_User, .Write_User, .Execute_User})
+}
+
+@(private = "file")
+disk_rename :: proc(disk: Disk, from, to: string) -> bool {
+	if disk.rename != nil {return disk.rename(disk.data, from, to)}
+	return os.rename(from, to) == nil
+}
+
+@(private = "file")
+disk_remove :: proc(disk: Disk, path: string) -> bool {
+	if disk.remove != nil {return disk.remove(disk.data, path)}
+	return os.remove(path) == nil
+}
+
+@(private = "file")
+disk_load :: proc(disk: Disk, path: string, a: mem.Allocator) -> ([]u8, bool) {
+	if disk.load != nil {return disk.load(disk.data, path)}
+	data, err := os.read_entire_file(path, a)
+	return data, err == nil
+}
+
+@(private = "file")
+disk_identify :: proc(disk: Disk, path: string, a: mem.Allocator) -> ([2]u128, bool) {
+	if disk.identify != nil {return disk.identify(disk.data, path)}
+	info, err := os.lstat(path, a)
+	if err != nil {return {}, false}
+	return {u128(info.device), u128(info.inode)}, true
 }
 
 // parent/name, refused when either part is empty or the join fails, so that no
@@ -88,8 +131,7 @@ child_path :: proc(parent, name: string, a: mem.Allocator) -> (string, bool) {
 private_child :: proc(parent, name: string, a: mem.Allocator, disk := Disk{}) -> (string, bool) {
 	path, joined := child_path(parent, name, a)
 	if !joined {return "", false}
-	made := disk.make_directory(disk.data, path) if disk.make_directory != nil else os.make_directory(path, {.Read_User, .Write_User, .Execute_User}) == nil
-	if !made {return "", false}
+	if !disk_make_directory(disk, path) {return "", false}
 	return path, true
 }
 
@@ -123,34 +165,37 @@ publish_new_and_same :: proc(t: ^testing.T) {
 	fixture_helpers_stop_at_the_first_failure(t, dir, a)
 }
 
-// Records every change the fixture helpers attempt and lets it fail on demand.
+// Records every step the fixture helpers attempt and refuses the chosen one.
 @(private = "file")
 Recorded :: struct {
-	prefix:              string,
-	makes, creates:      int,
-	outside:             int, // attempts on a path not below prefix
-	fail_make, fail_create: bool,
+	prefix:  string,
+	steps:   int,
+	refuse:  int, // 1-based step, 0 none
+	outside: int, // changes of a path not below prefix
 }
 
 @(private = "file")
-record_path :: proc(r: ^Recorded, path: string) {
-	if !strings.has_prefix(path, r.prefix) {r.outside += 1}
-}
-
-@(private = "file")
-record_make :: proc(data: rawptr, path: string) -> bool {
+record :: proc(data: rawptr, changed: ..string) -> bool {
 	r := (^Recorded)(data)
-	r.makes += 1
-	record_path(r, path)
-	return !r.fail_make
+	r.steps += 1
+	for path in changed {
+		if !strings.has_prefix(path, r.prefix) {r.outside += 1}
+	}
+	return r.steps != r.refuse
 }
 
 @(private = "file")
-record_create :: proc(data: rawptr, path: string, content: []u8) -> bool {
-	r := (^Recorded)(data)
-	r.creates += 1
-	record_path(r, path)
-	return !r.fail_create
+recording_disk :: proc(r: ^Recorded) -> Disk {
+	return {
+		data = r,
+		make_directory = proc(data: rawptr, path: string) -> bool {return record(data, path)},
+		create = proc(data: rawptr, path: string, content: []u8) -> bool {return record(data, path)},
+		rename = proc(data: rawptr, from, to: string) -> bool {return record(data, from, to)},
+		remove = proc(data: rawptr, path: string) -> bool {return record(data, path)},
+		// Reading a fixture changes nothing, so its path is not checked.
+		load = proc(data: rawptr, path: string) -> ([]u8, bool) {return nil, record(data)},
+		identify = proc(data: rawptr, path: string) -> ([2]u128, bool) {return {1, 1}, record(data, path)},
+	}
 }
 
 @(private = "file")
@@ -161,10 +206,28 @@ refuse_join :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int
 	return nil, .Out_Of_Memory
 }
 
+// Refuses the refuse-th allocation and passes every other one on.
+@(private = "file")
+Nth :: struct {
+	backing:      mem.Allocator,
+	seen, refuse: int,
+}
+
+@(private = "file")
+nth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	self := (^Nth)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		self.seen += 1
+		if self.seen == self.refuse {return nil, .Out_Of_Memory}
+	}
+	return self.backing.procedure(self.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
 @(private = "file")
 fixture_helpers_stop_at_the_first_failure :: proc(t: ^testing.T, dir: string, a: mem.Allocator) {
 	r := Recorded{prefix = strings.concatenate({dir, "/"}, a) or_else "?"}
-	disk := Disk{&r, record_make, record_create}
+	disk := recording_disk(&r)
 	starved := mem.Allocator{refuse_join, nil}
 
 	// A refused join and an empty parent attempt nothing.
@@ -172,14 +235,52 @@ fixture_helpers_stop_at_the_first_failure :: proc(t: ^testing.T, dir: string, a:
 	testing.expect(t, !joined && !place_programs(dir, "0.1.0", starved, disk))
 	_, rooted := private_child("", "child", a, disk)
 	testing.expect(t, !rooted && !place_programs("", "0.1.0", a, disk))
-	testing.expect(t, r.makes == 0 && r.creates == 0)
+	testing.expect_value(t, r.steps, 0)
 
 	// A refused directory yields no path, and placing into it places nothing.
-	r.fail_make = true
+	r.refuse = 1
 	path, made := private_child(dir, "child", a, disk)
 	testing.expect(t, !made && path == "")
 	testing.expect(t, !place_programs(path, "0.1.0", a, disk))
-	testing.expect(t, r.makes == 1 && r.creates == 0 && r.outside == 0)
+	testing.expect(t, r.steps == 1 && r.outside == 0)
+
+	stage, staged := child_path(dir, "stage", a)
+	if !testing.expect(t, staged) {return}
+	Substitution :: struct {
+		name: string,
+		run:  proc(x: ^Interference, stage: string) -> bool,
+	}
+	for item in ([]Substitution{{"take the stage name", take_stage_name}, {"replace a member", replace_member}, {"add a child", add_child}}) {
+		healthy := Recorded{prefix = r.prefix}
+		x := Interference{t = t, a = a, disk = recording_disk(&healthy)}
+		testing.expectf(t, item.run(&x, stage), "%s: healthy", item.name)
+		testing.expectf(t, healthy.steps > 0 && healthy.outside == 0, "%s: healthy steps", item.name)
+
+		// Each step refused in turn is the last one attempted.
+		for step in 1 ..= healthy.steps {
+			refused := Recorded{prefix = r.prefix, refuse = step}
+			y := Interference{t = t, a = a, disk = recording_disk(&refused)}
+			testing.expectf(t, !item.run(&y, stage), "%s: step %d ignored", item.name, step)
+			testing.expectf(t, refused.steps == step && refused.outside == 0 && y.kept == "", "%s: step %d, %d attempted", item.name, step, refused.steps)
+		}
+
+		// Each clone and join refused in turn: nothing outside, nothing further.
+		for ordinal in 1 ..< 100 {
+			starving := Recorded{prefix = r.prefix}
+			nth := Nth{backing = a, refuse = ordinal}
+			z := Interference{t = t, a = mem.Allocator{nth_proc, &nth}, disk = recording_disk(&starving)}
+			done := item.run(&z, stage)
+			if nth.seen < ordinal {
+				testing.expectf(t, done && ordinal > 1, "%s: no allocation was refused", item.name)
+				break
+			}
+			testing.expectf(t, !done && z.kept == "" && starving.outside == 0 && starving.steps < healthy.steps, "%s: allocation %d", item.name, ordinal)
+			// The first allocation holds the stage: nothing may follow its loss.
+			if ordinal == 1 {
+				testing.expectf(t, starving.steps == 0, "%s: acted without the stage", item.name)
+			}
+		}
+	}
 }
 
 @(test)
@@ -240,11 +341,9 @@ place_programs :: proc(bin, variant: string, a: mem.Allocator, disk := Disk{}) -
 		target, joined := child_path(bin, program, a)
 		if !joined {return false}
 		source, source_err := strings.concatenate({FIXTURES, "/", variant, "/", program}, a)
-		if source_err != nil {return false}
-		data, err := os.read_entire_file(source, a)
-		if err != nil {return false}
-		placed := disk.create(disk.data, target, data) if disk.create != nil else write_new(target, data, {.Read_User, .Write_User, .Execute_User})
-		if !placed {return false}
+		if source_err != nil || len(source) != len(FIXTURES) + len(variant) + len(program) + 2 {return false}
+		data := disk_load(disk, source, a) or_return
+		disk_create(disk, target, data) or_return
 	}
 	return true
 }
@@ -255,8 +354,9 @@ swap_inputs :: proc(data: rawptr) {
 	swap := (^Swap)(data)
 	swap.called += 1
 	for program in ([]string{"noko", "noko-storage"}) {
-		buffer: [2048]u8
-		target := fmt.bprintf(buffer[:], "%s/%s", swap.bin, program)
+		// An empty directory would name a program at the filesystem root.
+		target, joined := child_path(swap.bin, program, context.temp_allocator)
+		if !joined {return}
 		os.remove(target)
 		if swap.remove {
 			continue
@@ -368,34 +468,65 @@ Interference :: struct {
 	hits, launches:             int,
 	stage, moved, kept:         string, // kept is the file that must survive
 	inode, device:              u128,
+	disk:                       Disk,
 }
 
+// Writes the file that must survive. Each helper below stops at its first
+// failure and reports it.
 @(private = "file")
-keep_sentinel :: proc(x: ^Interference, path, content: string) {
-	testing.expect(x.t, write_new(path, transmute([]u8)content, {.Read_User, .Write_User, .Execute_User}))
-	info, err := os.lstat(path, x.a)
-	testing.expectf(x.t, err == nil, "stat: %v", err)
+keep_sentinel :: proc(x: ^Interference, path: string) -> bool {
+	disk_create(x.disk, path, transmute([]u8)string(SENTINEL)) or_return
+	identity := disk_identify(x.disk, path, x.a) or_return
 	x.kept = path
-	x.inode, x.device = u128(info.inode), u128(info.device)
+	x.device, x.inode = identity[0], identity[1]
+	return true
+}
+
+// A copy of stage that outlives the hook, and the path of one child of it.
+@(private = "file")
+stage_child :: proc(x: ^Interference, stage, name: string) -> (held, child: string, ok: bool) {
+	copied, err := strings.clone(stage, x.a)
+	if stage == "" || err != nil || len(copied) != len(stage) {return}
+	joined := child_path(copied, name, x.a) or_return
+	return copied, joined, true
 }
 
 // Moves the stage aside and puts a directory of another owner at its name,
 // holding programs that answer with the wanted version.
 @(private = "file")
-take_stage_name :: proc(x: ^Interference, stage: string) {
+take_stage_name :: proc(x: ^Interference, stage: string) -> bool {
 	x.hits += 1
-	x.stage = strings.clone(stage, x.a)
-	x.moved = strings.concatenate({stage, ".moved"}, x.a)
-	testing.expect(x.t, os.rename(stage, x.moved) == nil)
-	testing.expect(x.t, os.make_directory(x.stage) == nil)
-	testing.expect(x.t, place_programs(x.stage, "0.1.0", x.a))
-	keep_sentinel(x, strings.concatenate({x.stage, "/sentinel"}, x.a), SENTINEL)
+	held, sentinel := stage_child(x, stage, "sentinel") or_return
+	moved, err := strings.concatenate({held, ".moved"}, x.a)
+	if err != nil || len(moved) != len(held) + len(".moved") {return false}
+	disk_rename(x.disk, held, moved) or_return
+	x.stage, x.moved = held, moved
+	disk_make_directory(x.disk, held) or_return
+	place_programs(held, "0.1.0", x.a, x.disk) or_return
+	return keep_sentinel(x, sentinel)
+}
+
+@(private = "file")
+replace_member :: proc(x: ^Interference, stage: string) -> bool {
+	x.hits += 1
+	held, member := stage_child(x, stage, "noko") or_return
+	x.stage = held
+	disk_remove(x.disk, member) or_return
+	return keep_sentinel(x, member)
+}
+
+@(private = "file")
+add_child :: proc(x: ^Interference, stage: string) -> bool {
+	x.hits += 1
+	held, extra := stage_child(x, stage, "unexpected") or_return
+	x.stage = held
+	return keep_sentinel(x, extra)
 }
 
 @(private = "file")
 on_writing :: proc(data: rawptr, stage, name: string) {
 	x := (^Interference)(data)
-	if x.what == .Stage_During_Partial_Write && x.hits == 0 {take_stage_name(x, stage)}
+	if x.what == .Stage_During_Partial_Write && x.hits == 0 {testing.expect(x.t, take_stage_name(x, stage))}
 }
 
 @(private = "file")
@@ -403,17 +534,11 @@ on_staged :: proc(data: rawptr, stage: string) {
 	x := (^Interference)(data)
 	#partial switch x.what {
 	case .Stage_Before_Launch:
-		take_stage_name(x, stage)
+		testing.expect(x.t, take_stage_name(x, stage))
 	case .Member_Replaced:
-		x.hits += 1
-		x.stage = strings.clone(stage, x.a)
-		member := strings.concatenate({stage, "/noko"}, x.a)
-		testing.expect(x.t, os.remove(member) == nil)
-		keep_sentinel(x, member, SENTINEL)
+		testing.expect(x.t, replace_member(x, stage))
 	case .Unexpected_Child:
-		x.hits += 1
-		x.stage = strings.clone(stage, x.a)
-		keep_sentinel(x, strings.concatenate({stage, "/unexpected"}, x.a), SENTINEL)
+		testing.expect(x.t, add_child(x, stage))
 	}
 }
 
@@ -421,7 +546,7 @@ on_staged :: proc(data: rawptr, stage: string) {
 on_launched :: proc(data: rawptr, stage: string) {
 	x := (^Interference)(data)
 	x.launches += 1
-	if x.what == .Stage_During_Probe && x.hits == 0 {take_stage_name(x, stage)}
+	if x.what == .Stage_During_Probe && x.hits == 0 {testing.expect(x.t, take_stage_name(x, stage))}
 }
 
 // A stage name, member or child that changed refuses the archive, and nothing

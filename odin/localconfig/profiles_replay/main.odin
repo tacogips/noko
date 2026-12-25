@@ -12,7 +12,7 @@ import q "../../../vendor/raven/quint-odin"
 import lc ".."
 
 STATE_VARS := [?]string{"s", "inp"}
-S_FIELDS := [?]string{"rev", "active", "members", "status"}
+S_FIELDS := [?]string{"rev", "active", "members", "dgen", "status"}
 INP_FIELDS := [?]string{"op", "ex", "ea", "name", "gen", "rev", "count"}
 
 Action :: struct {
@@ -22,6 +22,7 @@ Action :: struct {
 
 Expected :: struct {
 	rev, active: i64,
+	dgen:        i64, // generation of "default", 0 while absent
 	members:     [lc.CATALOG_MAX_PROFILES]i64,
 	count:       int,
 	status:      string,
@@ -76,6 +77,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 		e.members[i] = ranged(member, 1, 999, "member outside the model alphabet") or_return
 	}
 	e.count = len(members)
+	e.dgen = ranged(q.field_value(st, "dgen"), 0, 999, "dgen outside the model alphabet") or_return
 	e.status = q.expect_string(q.field_value(st, "status")) or_return
 	return
 }
@@ -166,6 +168,11 @@ compare :: proc(s: ^State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "rev", e.rev, s.catalog.revision) && ok
 	ok = q.check_field(diffs, "active", e.active, id_of(&s.catalog.active)) && ok
 	ok = q.check_field(diffs, "count", i64(e.count), i64(s.catalog.count)) && ok
+	default_generation: u64
+	for i in 0 ..< s.catalog.count {
+		if id_of(&s.catalog.members[i].name) == 1 {default_generation = s.catalog.members[i].generation}
+	}
+	ok = q.check_field(diffs, "dgen", e.dgen, i64(default_generation)) && ok
 	for i in 0 ..< min(e.count, s.catalog.count) {
 		have := id_of(&s.catalog.members[i].name)
 		if have != e.members[i] {
