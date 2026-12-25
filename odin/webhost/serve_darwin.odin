@@ -728,7 +728,7 @@ serve_loop :: proc(host: ^Host, listener: net.TCP_Socket, control: ^Control, all
 // store are borrowed for the whole call. The port is closed and only this
 // publication and control socket are removed on every exit. With a store,
 // enabled workers or enabled settings the control socket is required. Otherwise serving continues
-// if it is taken. writes and editor are borrowed for the whole call. Owned
+// if it is taken. writes, editor and drafter are borrowed for the whole call. Owned
 // executions, editor jobs and workers end before that ownership is released.
 serve :: proc(
 	home, profile: string,
@@ -745,6 +745,7 @@ serve :: proc(
 	auth := Auth_Config{},
 	settings := Settings{},
 	device_root := "", // borrowed for the whole call, empty without a mount
+	drafter := Drafter{}, // borrowed for the whole call, zero without an agent
 ) -> (result: Serve_Error) {
 	// serve owns an opened GraphQL context from here on, on every return.
 	mounted_graphql := graphql
@@ -827,7 +828,7 @@ serve :: proc(
 		generation: u64
 		for b in seed[:16] {generation = generation << 4 | u64(b - '0' if b <= '9' else b - 'a' + 10)}
 		mounted: bool
-		host.editor, mounted = editor_open(editor, profile, generation, allocator)
+		host.editor, mounted = editor_open(editor, profile, generation, allocator, drafter)
 		if !mounted {return .State}
 	}
 	// Deferred after control_close, so both run before it on early returns.

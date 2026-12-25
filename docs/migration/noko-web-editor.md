@@ -3,6 +3,8 @@
 Design for Noko `8560d038`, approved by the independent design review.
 Acceptance checks remain open until the verification run records them.
 
+The draft routes, which write a new source from a description, are in [workflow drafts](noko-workflow-draft.md).
+
 ## Implementation limits
 
 * The workflow `id` must equal its `sourceId`. Workflow, step and node IDs

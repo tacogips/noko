@@ -1,0 +1,183 @@
+package main
+
+// ITF replay of odin/webeditor/drafts.qnt on the public draft store.
+// Usage: replay TRACE... Each step is performed from `op`, `inSlot`, `inRev`
+// and `inGood` alone. After every step `out` and the state, live flag and
+// revision of both slots are compared. A model revision maps to the production
+// revision seen when it first appeared, and two model revisions never share
+// one. The first divergence prints "MISMATCH <trace> row <n> field <name>" and
+// exits 1. Bad input exits 2.
+
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+
+import we "../../../odin/webeditor"
+
+SLOTS :: 2
+TURNS :: 1
+// Model revisions are small: one per step of a witness at most.
+REVISIONS :: 64
+
+bad :: proc(path, what: string) -> ! {
+	fmt.printfln("DECODE %s %s", path, what)
+	os.exit(2)
+}
+
+mismatch :: proc(path: string, row: int, field: string) -> ! {
+	fmt.printfln("MISMATCH %s row %d field %s", path, row, field)
+	os.exit(1)
+}
+
+member :: proc(path: string, object: json.Object, key: string) -> json.Value {
+	value, ok := object[key]
+	if !ok {bad(path, key)}
+	return value
+}
+
+text :: proc(path: string, object: json.Object, key: string) -> string {
+	value, ok := member(path, object, key).(json.String)
+	if !ok {bad(path, key)}
+	return value
+}
+
+flag :: proc(path: string, object: json.Object, key: string) -> bool {
+	value, ok := member(path, object, key).(json.Boolean)
+	if !ok {bad(path, key)}
+	return bool(value)
+}
+
+number :: proc(path: string, object: json.Object, key: string) -> int {
+	wrapped, ok := member(path, object, key).(json.Object)
+	if !ok {bad(path, key)}
+	digits, is_text := wrapped["#bigint"].(json.String)
+	if !is_text {bad(path, key)}
+	parsed, parsed_ok := strconv.parse_i64(digits, 10)
+	if !parsed_ok || parsed < -REVISIONS || parsed >= REVISIONS {bad(path, key)}
+	return int(parsed)
+}
+
+status_text :: proc(s: we.Status) -> string {
+	#partial switch s {
+	case .Ok: return "ok"
+	case .Conflict: return "conflict"
+	case .Unsupported: return "unsupported"
+	case .Unavailable: return "unavailable"
+	}
+	return "other"
+}
+
+// A judged result with a document that no other step uses.
+judged :: proc(path: string, good: bool, counter: ^int) -> we.Checked {
+	counter^ += 1
+	document := fmt.aprintf(`{{"doc":%d}}`, counter^)
+	if document == "" {bad(path, "memory")}
+	return {state = .Ready if good else .Rejected, document = transmute([]u8)document}
+}
+
+replay :: proc(path: string) {
+	data, read_err := os.read_entire_file(path, context.allocator)
+	if read_err != nil {bad(path, "read")}
+	defer delete(data)
+	document, parse_err := json.parse(data)
+	if parse_err != .None {bad(path, "json")}
+	defer json.destroy_value(document)
+	object, is_object := document.(json.Object)
+	if !is_object {bad(path, "root")}
+	states, is_array := object["states"].(json.Array)
+	if !is_array || len(states) < 2 {bad(path, "states")}
+
+	store: we.Draft_Store
+	we.draft_store_init(&store, "team", SLOTS, TURNS, context.allocator)
+	defer we.draft_store_destroy(&store)
+	seen: [REVISIONS]we.Revision
+	known: [REVISIONS]bool
+	documents, drafts := 0, 0
+
+	for value, row in states {
+		state, ok := value.(json.Object)
+		if !ok {bad(path, "state")}
+		op := text(path, state, "op")
+		if (row == 0) != (op == "init") {bad(path, "op order")}
+		if row > 0 {
+			slot := number(path, state, "inSlot")
+			expected := "stale"
+			wanted := number(path, state, "inRev")
+			if wanted > 0 && known[wanted] {expected = strings.clone(string(seen[wanted][:]), context.temp_allocator)}
+			result := ""
+			switch op {
+			case "begin":
+				got, room := we.draft_room(&store)
+				result = status_text(room)
+				if room == .Ok {
+					drafts += 1
+					id: we.Token
+					name := fmt.tprintf("%032d", drafts)
+					copy(id[:], name)
+					we.draft_begin(&store, got, id, "report")
+				}
+				if got != slot && (room == .Ok || slot != -1) {mismatch(path, row, "slot")}
+			case "answer", "fail":
+				if slot < 0 || slot >= SLOTS {bad(path, "inSlot")}
+				checked := we.Checked{state = .Failed, reason = "agent_failed"}
+				if op == "answer" {checked = judged(path, flag(path, state, "inGood"), &documents)}
+				taken := we.draft_finish(&store, slot, checked)
+				if !taken {delete(checked.document)}
+				result = "taken" if taken else "ignored"
+			case "edit":
+				if slot < 0 || slot >= SLOTS {bad(path, "inSlot")}
+				checked := judged(path, flag(path, state, "inGood"), &documents)
+				status := we.draft_edit(&store, slot, expected, checked)
+				if status != .Ok {delete(checked.document)}
+				result = status_text(status)
+			case "save":
+				if slot < 0 || slot >= SLOTS {bad(path, "inSlot")}
+				status := we.draft_save_check(&store, slot, expected)
+				if status == .Ok {we.draft_saved(&store, slot)}
+				result = status_text(status)
+			case "discard":
+				if slot < 0 || slot >= SLOTS {bad(path, "inSlot")}
+				cancel, status := we.draft_discard(&store, slot)
+				result = status_text(status)
+				if status == .Ok && cancel {result = "cancel"}
+			case:
+				bad(path, "op")
+			}
+			if result != text(path, state, "out") {mismatch(path, row, "out")}
+		}
+		list, is_list := member(path, state, "slots").(json.Array)
+		if !is_list || len(list) != SLOTS {bad(path, "slots")}
+		for entry, i in list {
+			model, is_slot := entry.(json.Object)
+			if !is_slot {bad(path, "slot")}
+			d := &store.drafts[i]
+			if we.draft_state_text(d.state) != text(path, model, "state") {mismatch(path, row, "state")}
+			if d.live != flag(path, model, "live") {mismatch(path, row, "live")}
+			rev := number(path, model, "rev")
+			if rev == 0 {
+				if d.revision != {} {mismatch(path, row, "rev")}
+				continue
+			}
+			if rev < 0 {bad(path, "rev")}
+			if !known[rev] {
+				for other in 0 ..< REVISIONS {
+					if known[other] && seen[other] == d.revision {mismatch(path, row, "rev")}
+				}
+				if d.revision == {} {mismatch(path, row, "rev")}
+				seen[rev], known[rev] = d.revision, true
+			}
+			if seen[rev] != d.revision {mismatch(path, row, "rev")}
+		}
+	}
+}
+
+main :: proc() {
+	if len(os.args) < 2 {
+		fmt.println("usage: replay TRACE...")
+		os.exit(2)
+	}
+	for path in os.args[1:] {replay(path)}
+	fmt.printfln("replayed %d traces", len(os.args) - 1)
+}

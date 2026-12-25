@@ -9,6 +9,11 @@ Op :: enum u8 {
 	Launch_Status,
 	Run_Evidence,
 	Step_Evidence,
+	Draft_Start,
+	Draft_Status,
+	Draft_Edit,
+	Draft_Save,
+	Draft_Discard,
 }
 
 Route :: struct {
@@ -19,6 +24,7 @@ Route :: struct {
 op_is_post :: proc(op: Op) -> bool {
 	#partial switch op {
 	case .Definition, .Editable_Copy, .Node_Settings, .Launch_Start: return true
+	case .Draft_Start, .Draft_Edit, .Draft_Save, .Draft_Discard: return true
 	}
 	return false
 }
@@ -34,6 +40,7 @@ strip :: proc(s, prefix: string) -> (rest: string, ok: bool) {
 match :: proc(method, target: string) -> (route: Route) {
 	rest, ok := strip(target, "/api/v1/")
 	if !ok {return}
+	if tail, drafts := strip(rest, "workflow-editor/drafts"); drafts {return match_draft(method, tail)}
 	if method == "POST" {
 		switch rest {
 		case "workflow-editor/definition": route.op = .Definition
@@ -68,4 +75,38 @@ match :: proc(method, target: string) -> (route: Route) {
 		route.op, route.a, route.b = .Step_Evidence, small(tail[:cut]), small(step)
 	}
 	return
+}
+
+// tail follows workflow-editor/drafts.
+@(private)
+match_draft :: proc(method, tail: string) -> (route: Route) {
+	if tail == "" {
+		if method == "POST" {route.op = .Draft_Start}
+		return
+	}
+	id, ok := strip(tail, "/")
+	if !ok {return}
+	op := Op.Draft_Status
+	if method == "POST" {
+		cut := 0
+		for cut < len(id) && id[cut] != '/' {cut += 1}
+		switch id[cut:] {
+		case "/edit": op = .Draft_Edit
+		case "/save": op = .Draft_Save
+		case "/discard": op = .Draft_Discard
+		case: return
+		}
+		id = id[:cut]
+	} else if method != "GET" {
+		return
+	}
+	if public_id(id) {route.op, route.a = op, small(id)}
+	return
+}
+
+op_is_draft :: proc(op: Op) -> bool {
+	#partial switch op {
+	case .Draft_Start, .Draft_Status, .Draft_Edit, .Draft_Save, .Draft_Discard: return true
+	}
+	return false
 }

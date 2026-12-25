@@ -22,6 +22,7 @@ Status :: enum u8 {
 	Unavailable,
 	Uncertain,
 	Corrupt,
+	No_Agent,
 }
 
 status_http :: proc(s: Status) -> (status: int, code: string) {
@@ -37,6 +38,7 @@ status_http :: proc(s: Status) -> (status: int, code: string) {
 	case .Unavailable: return 503, "unavailable"
 	case .Uncertain: return 503, "publication_uncertain"
 	case .Corrupt: return 500, "corrupt_storage"
+	case .No_Agent: return 503, "agent_unavailable"
 	}
 	return 500, "internal"
 }

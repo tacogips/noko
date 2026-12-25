@@ -3,7 +3,8 @@ package webhost
 
 // The editor mount: one pinned private project, guarded copy publication and a
 // process-owned executor over literal, pass and fail nodes. Production
-// decisions are in ../webeditor. Nothing here starts a process or a provider.
+// decisions are in ../webeditor. Nothing here starts a process or a provider:
+// the agent that writes workflow drafts is behind Drafter (drafts_darwin.odin).
 
 import "core:mem"
 import "core:strings"
@@ -42,6 +43,7 @@ Editor :: struct {
 	registry:      ^we.Registry,
 	runs:          [we.SESSIONS]Run,
 	fault:         Fault,
+	drafts:        Drafts,
 	allocator:     mem.Allocator,
 }
 
@@ -81,7 +83,7 @@ open_project :: proc(root, profile: string) -> i32 {
 }
 
 @(private)
-editor_open :: proc(grant: Editor_Grant, profile: string, generation: u64, allocator: mem.Allocator) -> (^Editor, bool) {
+editor_open :: proc(grant: Editor_Grant, profile: string, generation: u64, allocator: mem.Allocator, drafter := Drafter{}) -> (^Editor, bool) {
 	if !we.public_id(profile) {return nil, false}
 	fd := open_project(grant.root, profile)
 	if fd < 0 {return nil, false}
@@ -99,12 +101,15 @@ editor_open :: proc(grant: Editor_Grant, profile: string, generation: u64, alloc
 	e.grant = {profile, grant.writable}
 	e.root, e.device, e.inode = grant.root, device, inode
 	e.registry, e.allocator = registry, allocator
+	e.drafts.agent = drafter
+	we.draft_store_init(&e.drafts.store, profile, we.DRAFTS, we.DRAFT_TURNS, allocator)
 	return e, true
 }
 
 @(private)
 editor_close :: proc(e: ^Editor) {
 	if e == nil {return}
+	drafts_stop(e)
 	we.drain(e.registry)
 	for &run in e.runs {
 		fr.plan_release(&run.plan)
@@ -491,6 +496,7 @@ op_launch :: proc(e: ^Editor, project: i32, request: ^we.Request, out: ^strings.
 @(private)
 editor_advance :: proc(e: ^Editor) -> (busy: bool) {
 	if e == nil {return false}
+	drafts_advance(e)
 	for &run, slot in e.runs {
 		if run.plan == nil {continue}
 		session := &e.registry.sessions[slot]
@@ -558,6 +564,7 @@ editor_handle :: proc(e: ^Editor, route: ^we.Route, profile: string, body: []u8,
 
 @(private)
 editor_operate :: proc(e: ^Editor, route: ^we.Route, profile: string, body: []u8, out: ^strings.Builder) -> we.Status {
+	if we.op_is_draft(route.op) {return drafts_operate(e, route, profile, body, out)}
 	request: we.Request
 	change: we.Change
 	ok := true
@@ -580,6 +587,7 @@ editor_operate :: proc(e: ^Editor, route: ^we.Route, profile: string, body: []u8
 		request, ok = we.decode_request(body, {.Source_Id, .Expected_Revision}, {.Source_Id, .Expected_Revision})
 		writes = true
 	case .Launch_Status, .Run_Evidence, .Step_Evidence:
+	case .Draft_Start, .Draft_Status, .Draft_Edit, .Draft_Save, .Draft_Discard: return .Missing // handled above
 	}
 	if !ok || (.Source_Id in request.present && !we.public_id(we.text(&request.source))) {return .Invalid}
 	if .Node_Id in request.present && !we.public_id(we.text(&request.node)) {return .Invalid}
@@ -610,6 +618,7 @@ editor_operate :: proc(e: ^Editor, route: ^we.Route, profile: string, body: []u8
 		if !has {return .Missing}
 		we.execution_body(out, s, index)
 		return .Ok
+	case .Draft_Start, .Draft_Status, .Draft_Edit, .Draft_Save, .Draft_Discard:
 	}
 	return .Missing
 }

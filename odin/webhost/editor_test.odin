@@ -136,6 +136,8 @@ editor_publication_failures_keep_source_and_recover :: proc(t: ^testing.T) {
 	testing.expect(t, len(revision_of(t, e, "copy")) == we.REVISION_LEN)
 	_ = call(t, e, "POST", COPY_PATH, body, 409)
 	source_unchanged(t, e)
+	// Gates list the webhost tests by exact name, so the draft checks run here.
+	check_drafts(t)
 }
 
 @(test)

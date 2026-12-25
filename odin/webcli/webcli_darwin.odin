@@ -4,6 +4,7 @@
 // never echo arguments, paths or tokens.
 package webcli
 
+import "core:mem"
 import "core:sys/posix"
 import lw "../localweb"
 import "../webhost"
@@ -36,6 +37,10 @@ HELP :: `Usage: noko serve [--profile NAME] [--host 127.0.0.1] [--port PORT]
                   [--profile-dir ROOT [--graphql-config FIELD [OPERANDS]]...
                   [--graphql-provider OP [--actor ACTOR] [--expected-revision N]]...]
        noko serve --auth-root ROOT --auth-origin ORIGIN [--port PORT]
+       noko serve --profile NAME --editor-root ROOT [--editor-write]
+                  [--editor-agent AGENT --editor-agent-executable EXE
+                   [--editor-agent-home DIR] [--editor-agent-model MODEL]
+                   [--editor-agent-access LEVEL] [--editor-agent-deadline-ms N]]
        noko serve {status|health|overview|graphql}
 
 Serve the loopback bootstrap, health, overview and /graphql endpoints.
@@ -50,6 +55,10 @@ private run root to instance ID (up to 16) and need a source and --store.
 --profile-dir reports the desired port and enabled flag of the adopted
 configuration ROOT whose active profile is NAME. It is read only and never
 moves the listener.
+--editor-root mounts one private project for the workflow editor and needs one
+--profile. --editor-write allows copies, launches and drafts. --editor-agent
+lets that agent write workflow drafts from a description. It runs with full
+access unless --editor-agent-access says otherwise.
 --graphql-public answers /graphql with the composite JSON schema instead of the
 single typed root. It grants nothing by itself. --graphql-runs grants one
 separate private session store to the session queries. --graphql-write allows
@@ -80,6 +89,28 @@ graphql_install :: proc "contextless" (adapter: webhost.Graphql) {
 	graphql_adapter = adapter
 }
 
+// The agent that writes workflow drafts. Every string borrows argv.
+Draft_Config :: struct {
+	agent, executable, home, model, access: string,
+	deadline_ms: u64,
+}
+
+// open validates the whole grant, writes its own error and returns the exit
+// status. close runs after serve returned.
+Draft_Adapter :: struct {
+	open:  proc(config: Draft_Config, allocator: mem.Allocator) -> (drafter: webhost.Drafter, exit: int),
+	close: proc(drafter: ^webhost.Drafter),
+}
+
+@(private)
+draft_adapter: Draft_Adapter
+
+draft_install :: proc "contextless" (adapter: Draft_Adapter) {
+	draft_adapter = adapter
+}
+
+DRAFT_DEADLINE_MS :: 600_000
+
 Command :: enum u8 {
 	Host,
 	Help,
@@ -95,6 +126,7 @@ Request :: struct {
 	store:   webhost.Store, // root borrows argv; empty when not selected
 	console: webhost.Console_Config, // borrows argv
 	editor:  webhost.Editor_Grant, // root borrows argv; empty without a mount
+	draft:   Draft_Config, // agent is empty without one
 	profile_dir: string, // borrows argv; empty without a configuration grant
 	graphql_public: bool,
 	graphql_write:  bool,
@@ -235,6 +267,7 @@ parse :: proc(tail: []string) -> (request: Request, message: string) {
 		case "--graphql-config", "--graphql-provider":
 		case "--profile", "--host", "--port", "--store", "--scope", "--editor-root", "--profile-dir", "--graphql-runs", "--graphql-catalog", "--graphql-catalog-config":
 		case "--auth-root", "--auth-origin":
+		case "--editor-agent", "--editor-agent-executable", "--editor-agent-home", "--editor-agent-model", "--editor-agent-access", "--editor-agent-deadline-ms":
 		case "--graphql-catalog-project", "--graphql-catalog-project-config", "--graphql-catalog-local-root":
 		case "--graphql-catalog-bundle", "--graphql-catalog-consolidate-min", "--graphql-catalog-consolidate-max":
 		case "--console-source", "--console-runs":
@@ -331,6 +364,22 @@ parse :: proc(tail: []string) -> (request: Request, message: string) {
 			if request.editor.root != "" {return request, "duplicate --editor-root"}
 			if !ins.path_ok(value) {return request, "--editor-root needs an absolute directory"}
 			request.editor.root = value
+		case "--editor-agent", "--editor-agent-executable", "--editor-agent-home", "--editor-agent-model", "--editor-agent-access":
+			target: ^string
+			switch flag {
+			case "--editor-agent": target = &request.draft.agent
+			case "--editor-agent-executable": target = &request.draft.executable
+			case "--editor-agent-home": target = &request.draft.home
+			case "--editor-agent-model": target = &request.draft.model
+			case: target = &request.draft.access
+			}
+			if target^ != "" {return request, "duplicate editor agent option"}
+			target^ = value
+		case "--editor-agent-deadline-ms":
+			if request.draft.deadline_ms != 0 {return request, "duplicate editor agent option"}
+			number, number_ok := parse_run_number(value)
+			if !number_ok || number < 1_000 || number > 86_399_000 {return request, "--editor-agent-deadline-ms is 1000 to 86399000"}
+			request.draft.deadline_ms = number
 		case "--host":
 			if value != lw.LOOPBACK_HOST {return request, "only --host 127.0.0.1 is supported"}
 		case "--port":
@@ -360,6 +409,13 @@ parse :: proc(tail: []string) -> (request: Request, message: string) {
 		// The mounted scope is one explicit profile.
 		if profiles != 1 {return request, "--editor-root needs exactly one --profile"}
 		if !we.public_id(request.profile) {return request, "invalid profile"}
+	}
+	if request.draft.agent == "" {
+		if request.draft != {} {return request, "the editor agent options need --editor-agent"}
+	} else {
+		if !request.editor.writable {return request, "--editor-agent needs --editor-write"}
+		if request.draft.executable == "" {return request, "--editor-agent needs --editor-agent-executable"}
+		if request.draft.deadline_ms == 0 {request.draft.deadline_ms = DRAFT_DEADLINE_MS}
 	}
 	console := &request.console
 	if (console.runs_root != "") != (console.run_count > 0) {return request, "--console-runs and --console-run are used together"}
@@ -539,6 +595,14 @@ run_host :: proc(home: string, request: Request) -> int {
 	if request.graphql_console && !console_roots_ok(request, writer) {
 		return report("the GraphQL console grants are unsafe or overlap another grant", 1)
 	}
+	drafter: webhost.Drafter
+	if request.draft.agent != "" {
+		if draft_adapter.open == nil {return report("no draft agent is available", 1)}
+		exit: int
+		drafter, exit = draft_adapter.open(request.draft, context.allocator)
+		if exit != 0 {return exit}
+	}
+	defer if drafter.user != nil {draft_adapter.close(&drafter)}
 	adapter := graphql_adapter
 	adapter.config = {
 		profile = request.profile,
@@ -586,6 +650,7 @@ run_host :: proc(home: string, request: Request) -> int {
 		request.auth,
 		settings,
 		device_root,
+		drafter,
 	) {
 	case .None: return 0
 	case .State: return report("private server state is unavailable", 1)

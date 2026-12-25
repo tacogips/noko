@@ -31,6 +31,12 @@ parallel control servers and the separate web view shell.
 | shell | control, lifecycle | Activate from the macOS menu, inspect and cancel a real run, close and reopen the window, then quit. Verify focus, Japanese input, display changes and drained resources. |
 | bundle | all preceding journeys | Install on a clean Mac, exercise CLI, menu and optional browser independently, then restore a previous build against an isolated profile. Verify launch without developer tools. |
 
+The authoring journey stays open.
+[Workflow drafts](noko-workflow-draft.md) adds describe, check, edit and save
+over HTTP, refuses an existing source before any launch and lets a request name
+a model. A model catalog in the client, saving a revision of an existing source
+and evidence from an installed client are missing. Its checks have not run yet.
+
 Riela's design-instance-reload-run-cli.md and design-instance-cancel.md
 separate instance discovery from selection of a running execution. Keep
 that distinction. A profile selects a service, an instance selects a
