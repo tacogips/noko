@@ -42,3 +42,14 @@ workflows or start Miko agents.
 Run `mise run test:flowapi` to verify Lean contracts, replay Quint traces
 with the Rust evaluator, and exercise the CLI with local clients. The
 loopback checks need a local listener and use synthetic inputs.
+
+## Connector base
+
+Service connectors share four packages under `odin/connectors`. `secret` holds a
+value that does not print. `transport` is the only HTTPS client for connectors
+and reuses the pinned client's TLS and HTTP. `auth` is the private credential
+store. `registry` lists one `family_<name>.odin` per family without linking TLS.
+`transport` and `auth` do not import each other; a family package joins them.
+`connectors/catalog` stays the closed table of local document handlers. See
+`docs/migration/noko-connector-guide.md`; `mise run verify:connector-base`
+checks these boundaries.

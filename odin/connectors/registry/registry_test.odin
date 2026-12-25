@@ -1,0 +1,74 @@
+#+test
+package connector_registry
+
+import "core:testing"
+
+@(test)
+shipped_table_is_valid :: proc(t: ^testing.T) {
+	testing.expect_value(t, validate(), Registry_Error.None)
+	f, ok := find("gmail")
+	testing.expect(t, ok)
+	testing.expect_value(t, f.hosts[0], "gmail.googleapis.com")
+	testing.expect_value(t, len(f.operations), 11)
+	_, none := find("absent")
+	testing.expect(t, !none)
+	out: [MAX_FAMILIES]^Family
+	n := all(out[:])
+	for i in 1 ..< n {testing.expect(t, out[i - 1].id < out[i].id)}
+	testing.expect(t, n >= 1)
+}
+
+@(private = "file")
+row :: proc(id: string) -> Family {
+	@(static) hosts := [?]string{"api.example.test"}
+	@(static) operations := [?]Operation{{"get", .Read, "s"}}
+	return {id = id, title = "T", hosts = hosts[:], operations = operations[:]}
+}
+
+@(test)
+bad_tables_grant_nothing :: proc(t: ^testing.T) {
+	good, other := row("b"), row("a")
+	table: Table
+	table_add(&table, &good)
+	table_add(&table, &other)
+	testing.expect_value(t, table_validate(&table), Registry_Error.None)
+	out: [4]^Family
+	testing.expect_value(t, table_all(&table, out[:]), 2)
+	testing.expect_value(t, out[0].id, "a")
+
+	duplicate := row("a")
+	table_add(&table, &duplicate)
+	testing.expect_value(t, table_validate(&table), Registry_Error.Duplicate)
+	_, ok := table_find(&table, "b")
+	testing.expect(t, !ok)
+	testing.expect_value(t, table_all(&table, out[:]), 0)
+
+	bad_id := row("A")
+	bad_host := row("h")
+	loose := [?]string{"127.0.0.1"}
+	bad_host.hosts = loose[:]
+	outside := row("o")
+	elsewhere := [?]string{"other.example.test"}
+	outside.credential_hosts = elsewhere[:]
+	outside.credential_header = "Authorization"
+	no_ops := row("n")
+	no_ops.operations = nil
+	for c in ([]struct {
+		f:    ^Family,
+		want: Registry_Error,
+	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}}) {
+		one: Table
+		table_add(&one, c.f)
+		testing.expect_value(t, table_validate(&one), c.want)
+	}
+
+	full: Table
+	rows: [MAX_FAMILIES + 1]Family
+	ids: [MAX_FAMILIES + 1][3]u8
+	for i in 0 ..= MAX_FAMILIES {
+		ids[i] = {'f', u8('a' + i / 26), u8('a' + i % 26)}
+		rows[i] = row(string(ids[i][:]))
+		table_add(&full, &rows[i])
+	}
+	testing.expect_value(t, table_validate(&full), Registry_Error.Too_Many)
+}

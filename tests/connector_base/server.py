@@ -1,0 +1,137 @@
+"""Scripted TLS server on 127.0.0.1 for the connector base cases.
+
+It records every plaintext request, every accepted connection and their times,
+and is the authority for what was sent. A script is a list of actions, one per
+request (the last one repeats), or a function of the recorded request.
+"""
+import socket
+import ssl
+import threading
+import time
+
+
+def reply(status=200, body=b"", headers=(), **extra):
+    return {"status": status, "body": body, "headers": list(headers), **extra}
+
+
+class Server:
+    def __init__(self, cert, key, script=None, silent_handshake=False):
+        self.script = script if script is not None else [reply()]
+        self.silent_handshake = silent_handshake
+        self.requests = []
+        self.connections = 0
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.context.load_cert_chain(str(cert), str(key))
+        self.context.set_alpn_protocols(["http/1.1"])
+        self.listener = socket.socket()
+        self.listener.bind(("127.0.0.1", 0))
+        self.listener.listen(64)
+        self.listener.settimeout(0.1)
+        self.port = self.listener.getsockname()[1]
+        self.threads = []
+        self.acceptor = threading.Thread(target=self._accept, daemon=True)
+        self.acceptor.start()
+
+    def close(self):
+        self.stop.set()
+        self.acceptor.join(10)
+        self.listener.close()
+        for thread in self.threads:
+            thread.join(10)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.close()
+
+    def _accept(self):
+        while not self.stop.is_set():
+            try:
+                raw, _ = self.listener.accept()
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError:
+                return
+            with self.lock:
+                self.connections += 1
+            thread = threading.Thread(target=self._serve, args=(raw,), daemon=True)
+            self.threads.append(thread)
+            thread.start()
+
+    def _serve(self, raw):
+        try:
+            raw.settimeout(20)
+            if self.silent_handshake:
+                self.stop.wait(15)
+                return
+            with self.context.wrap_socket(raw, server_side=True) as conn:
+                request = self._read(conn)
+                if request is not None:
+                    self._answer(conn, request)
+        except (OSError, ssl.SSLError, ValueError):
+            pass
+        finally:
+            raw.close()
+
+    def _read(self, conn):
+        data = b""
+        while b"\r\n\r\n" not in data:
+            got = conn.recv(65536)
+            if not got:
+                return None
+            data += got
+        head, _, body = data.partition(b"\r\n\r\n")
+        lines = head.decode("latin-1").split("\r\n")
+        method, path, _ = lines[0].split(" ", 2)
+        headers = [tuple(part.strip() for part in line.split(":", 1)) for line in lines[1:]]
+        length = next((int(v) for k, v in headers if k.lower() == "content-length"), 0)
+        while len(body) < length:
+            got = conn.recv(65536)
+            if not got:
+                break
+            body += got
+        return {"method": method, "path": path, "headers": headers, "body": body, "time": time.monotonic()}
+
+    def _answer(self, conn, request):
+        with self.lock:
+            index = len(self.requests)
+            self.requests.append(request)
+        action = self.script(request) if callable(self.script) else self.script[min(index, len(self.script) - 1)]
+        if action.get("delay"):
+            self.stop.wait(action["delay"])
+        if action.get("silent"):
+            self.stop.wait(15)
+            return
+        if action.get("close"):
+            return
+        status, body = action["status"], action["body"]
+        lines = [f"HTTP/1.1 {status} Reply"] + [f"{k}: {v}" for k, v in action["headers"]]
+        chunked = action.get("chunked", False)
+        lines.append("Transfer-Encoding: chunked" if chunked else f"Content-Length: {len(body)}")
+        lines.append("Connection: close")
+        conn.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("latin-1"))
+        if "cut_after" in action:
+            conn.sendall(body[: action["cut_after"]])
+            return
+        if action.get("trickle"):
+            for byte in body:
+                if self.stop.wait(action["trickle"]):
+                    return
+                conn.sendall(bytes([byte]))
+        elif chunked:
+            for at in range(0, len(body), 4096):
+                piece = body[at : at + 4096]
+                conn.sendall(f"{len(piece):x}\r\n".encode() + piece + b"\r\n")
+            conn.sendall(b"0\r\n\r\n")
+        else:
+            conn.sendall(body)
+        try:
+            conn.unwrap()
+        except (OSError, ssl.SSLError, ValueError):
+            pass
+
+    def header_values(self, name):
+        return [[v for k, v in r["headers"] if k.lower() == name.lower()] for r in self.requests]
