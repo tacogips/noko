@@ -42,7 +42,7 @@ Mutation: createRoutine setRoutineStatus setRoutineOverlapPolicy
 `
 
 ROUTINE_QUERY_PLACEHOLDER :: "routineUnavailable"
-ROUTINE_DIAGNOSTIC :: "Recorded locally. Nothing is scheduled or launched."
+ROUTINE_DIAGNOSTIC :: "Recorded locally. It fires only while noko events serve runs with this routine store."
 ROUTINE_CREDENTIAL_HEADER :: "noko-routine-credential-v1\n"
 ROUTINE_CREDENTIAL_MAX :: 512
 

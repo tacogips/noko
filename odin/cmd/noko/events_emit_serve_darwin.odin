@@ -26,6 +26,7 @@ import sch "../../eventschedules"
 import esf "../../eventschedulefile"
 import evs "../../eventsserve"
 import hookintake "../../hookintake"
+import oc "../../occurrence"
 import pdfcli "../../pdfcli"
 import gql "../../../vendor/odin-graphql/graphql"
 
@@ -40,7 +41,9 @@ EES_USAGE_EMIT :: "Usage: noko events emit <source_id> --event-file PATH [--file
 	"  [--scope project|user|all|auto] [--output json|jsonl|text|table] [--dry-run|--read-only]\n" + EES_USAGE_GRANT
 @(private = "file")
 EES_USAGE_SERVE :: "Usage: noko events serve [--limit N] [--dry-run|--read-only] [--mock-scenario PATH]\n" +
-	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" + EES_USAGE_GRANT
+	"  [--scope project|user|all|auto] [--runtime-environment-channel stdin]\n" +
+	"  [--routine-store ROOT]\n" + EES_USAGE_GRANT +
+	"Cron sources fire while the server runs. With --routine-store the active routines of ROOT fire too.\n"
 
 @(private = "file")
 EES_MAX_CONFIG :: 1 << 20
@@ -68,11 +71,17 @@ EES_KIND_NAMES := [sch.Kind]string {
 
 Ees_Source :: struct {
 	id, kind: string,
+	schedule: oc.Schedule, // cron only, as are the next two
+	overlap:  sch.Overlap,
+	fires:    bool, // cron and not paused
 }
 
 Ees_Rule :: struct {
 	id, source, workflow: string,
-	template:             int, // node of the rule input_template
+	template:             int, // node of the rule input_template, unused for a routine
+	routine:              bool, // the payload members are offered as inputs
+	authority:            [16]u8, // routine only: the approved snapshot
+	sequence:             i64,
 }
 
 // Everything is allocated from one arena that outlives the command.
@@ -303,7 +312,16 @@ ees_collect :: proc(decoded: ^sch.Config, user: rawptr) {
 	}
 	a := visit.allocator
 	for source in decoded.sources {
-		append(&config.sources, Ees_Source{strings.clone(source.id, a), EES_KIND_NAMES[source.kind]})
+		entry := Ees_Source{id = strings.clone(source.id, a), kind = EES_KIND_NAMES[source.kind]}
+		if source.kind == .Cron {
+			parsed: bool
+			entry.schedule, parsed = sch.parse(source.schedule)
+			entry.overlap, entry.fires = source.overlap, !source.paused
+			if !parsed {
+				visit.diagnostics += 1
+			}
+		}
+		append(&config.sources, entry)
 	}
 	for rule in decoded.rules {
 		append(&config.rules, Ees_Rule{
@@ -440,7 +458,7 @@ ees_emit :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	}
 	// Every path from here waits for the runs that were started.
 	defer ees_agents_finish(&run.agents, false)
-	items, _, done := ees_process(&run, &events, envelope, string(rendered[:]), allocator)
+	items, _, done := ees_process(&run, config.rules[:], &events, envelope, string(rendered[:]), allocator)
 	if done == .Log_Failed {
 		return ees_fail(.Emit, "receipt log unavailable")
 	}
@@ -511,7 +529,7 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, allocator: mem.Allocator) ->
 	if server.tracker.stopped || hookintake.stop_requested() {
 		return ees_error_reply(503, "stopped", allocator)
 	}
-	items, suppressed, done := ees_process(&server.run, &events, envelope, string(rendered[:]), allocator)
+	items, suppressed, done := ees_process(&server.run, server.run.config.rules[:], &events, envelope, string(rendered[:]), allocator)
 	if done == .Log_Failed {
 		return ees_error_reply(500, "receipt_log_unavailable", allocator)
 	}
@@ -794,6 +812,11 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 	input := Ees_Stdin{active = has_stdin, line = line}
 	for !server.tracker.stopped && !hookintake.stop_requested() {
 		ees_agents_reap(&server.run.agents)
+		virtual.arena_free_all(&request)
+		ees_schedules_pass(server, allocator)
+		if server.tracker.stopped || hookintake.stop_requested() {
+			break
+		}
 		// poll ignores a negative descriptor.
 		standard_input := posix.FD(0) if input.active else posix.FD(-1)
 		pfd := [2]posix.pollfd {
@@ -810,7 +833,6 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 		if r == 0 {
 			continue
 		}
-		virtual.arena_free_all(&request)
 		if input.active && pfd[1].revents != {} && !ees_read_stdin(&input, allocator) {
 			return false
 		}
@@ -880,6 +902,11 @@ ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	server.run = {config = &config, opts = opts, mock = opts.mock_scenario != "", mode = .Serve}
 	// The grant is checked before anything is bound.
 	if reason, exit := ees_agents_prepare(&server.run.agents, opts, allocator); exit != 0 {
+		return ees_fail(.Serve, reason, exit) if reason != "" else exit
+	}
+	server.schedules.store_fd = -1
+	defer ees_schedules_close(&server.schedules)
+	if reason, exit := ees_schedules_open(server); exit != 0 {
 		return ees_fail(.Serve, reason, exit) if reason != "" else exit
 	}
 

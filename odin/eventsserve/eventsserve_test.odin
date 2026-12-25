@@ -206,3 +206,17 @@ requests_are_refused_before_a_body :: proc(t: ^testing.T) {
 	_, ok = parse_head("GET /healthz HTTP/1.1\r\nHost: a\r\nHost: a")
 	testing.expect(t, !ok)
 }
+
+@(test)
+routine_store_belongs_to_serve :: proc(t: ^testing.T) {
+	out, fault := parse_args({"serve", "--routine-store", "/r"})
+	testing.expect_value(t, fault.reason, "")
+	testing.expect_value(t, out.routine_store, "/r")
+	_, fault = parse_args({"emit", "hook", "--routine-store", "/r"})
+	testing.expect_value(t, fault.reason, "--routine-store belongs to events serve")
+	_, fault = parse_args({"serve", "--routine-store", "/r", "--routine-store", "/r"})
+	testing.expect_value(t, fault.reason, "duplicate option")
+	testing.expect_value(t, fault.name, "routine-store")
+	_, fault = parse_args({"serve", "--routine-store"})
+	testing.expect_value(t, fault.reason, "option requires a value")
+}

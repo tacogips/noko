@@ -2,14 +2,19 @@
 package main
 
 // `noko routine`: the local routine registry CLI. It records intent and reports
-// simulated eligibility only. Nothing is scheduled, launched or sent. Parsing
-// rejects a bad tail before any store or catalog access.
+// simulated eligibility. It launches nothing: active routines fire only while
+// noko events serve runs with their store. Parsing rejects a bad tail before any
+// store or catalog access.
 
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:time"
 import catalog "../../catalog"
+import evs "../../eventsserve"
+import fp "../../flowplan"
 import pdfcli "../../pdfcli"
+import ph "../../planhost"
 import routine "../../routine"
 import routinestore "../../routine/store"
 
@@ -25,8 +30,8 @@ ROUTINE_HELP :: `usage: noko routine create --routine-store ROOT --name NAME --t
        noko routine delete ID --routine-store ROOT --request-id R --expected-revision N
        noko routine serve --routine-store ROOT --once --read
        noko routine serve --routine-store ROOT --once --mutate ACTION GRANTS
-A local registry only. Active means eligible for simulation. No schedule or
-service is registered and no workflow is launched. ROOT is an absolute private
+A local registry. Active routines fire while noko events serve runs with
+--routine-store ROOT. No other command starts them. ROOT is an absolute private
 (0700) directory. R is 32 lowercase hex and repeats an exact retry. N is a
 divisor of 60. P is skip, cancelRunning, queue or concurrent. SNAPSHOT is the
 AUTHORITY/ID/N token of the live catalog definition of ID. Completion is
@@ -355,31 +360,98 @@ Routine_Admission :: struct {
 	root:      catalog.Verified_Root,
 	owner:     catalog.Owner,
 	selection: catalog.Selection,
-	link:      routine.Link,
-	has_root:  bool,
-	has_owner: bool,
-	admitted:  bool,
+	link:          routine.Link,
+	has_root:      bool,
+	has_owner:     bool,
+	has_selection: bool, // only the first way of admission takes one
+	admitted:      bool,
+}
+
+// The optional members of a routine payload that are present and not blank.
+Routine_Offer :: struct {
+	criteria, instruction: bool,
+}
+
+routine_offer :: proc(criteria, instruction: string) -> Routine_Offer {
+	return {
+		criteria = routine.text_valid(criteria, routine.TEXT_MAX, true),
+		instruction = routine.text_valid(instruction, routine.TEXT_MAX, true),
+	}
+}
+
+// The value every offered name has during admission, so that the link is the
+// same for create and for a later set-status active.
+@(private = "file")
+ROUTINE_FIXED_VALUE :: "routine"
+
+// The names a routine offers, in the order of its payload, each with one fixed
+// value. The caller deletes the array. A failed allocation gives an empty one.
+routine_offered_names :: proc(offer: Routine_Offer, allocator: mem.Allocator) -> [dynamic]evs.Pair {
+	out, err := make([dynamic]evs.Pair, 0, ph.MAX_INPUT_BINDINGS, allocator)
+	if err != nil {
+		return out
+	}
+	names := [?]string{
+		"routineId", "routineName", "task", "completionCriteria", "instruction", "scheduledAt",
+		"scheduledLocalTime", "previousScheduledAt", "previousScheduledLocalTime", "firedAt", "timezone",
+	}
+	for name in names {
+		if (name == "completionCriteria" && !offer.criteria) || (name == "instruction" && !offer.instruction) {
+			continue
+		}
+		append(&out, evs.Pair{name, ROUTINE_FIXED_VALUE}) // within the reserved capacity
+	}
+	return out
+}
+
+// A workflow with parameters cannot be selected with empty inputs. It is
+// admitted when the routine offers every value that it requires.
+@(private = "file")
+routine_admit_offered :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, workflow: string, sequence: i64, offer: Routine_Offer) {
+	caller := catalog.Caller{principal = actor, read = true, source = true}
+	detail, failure := catalog.registry_detail(&a.owner, caller, workflow, true, context.allocator)
+	if failure != .None { return }
+	defer {
+		mem.zero_explicit(raw_data(detail.bytes), len(detail.bytes))
+		delete(detail.bytes)
+		delete(detail.head.id)
+	}
+	if authority != a.owner.root.authority || !detail.head.active || detail.head.sequence != sequence { return }
+	offered := routine_offered_names(offer, context.allocator)
+	defer delete(offered)
+	plan, diagnostic := ees_open_offered(detail.bytes, &offered, ph.definition_caps())
+	if diagnostic.code != .None { return }
+	defer fp.release(&plan)
+	summary, known := fp.summary(&plan)
+	if !known { return }
+	a.link = routine.Link{authority = authority, sequence = sequence, revision = summary.revision, instance = summary.instance}
+	a.admitted = true
 }
 
 // Select the live head at exactly the given snapshot. Any failure leaves the
 // admission unadmitted. No run right is granted.
-routine_admit :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, workflow: string, sequence: i64) {
+routine_admit :: proc(a: ^Routine_Admission, actor: string, authority: [16]u8, workflow: string, sequence: i64, offer: Routine_Offer) {
 	a^ = {}
-	a.root, a.has_root = catalog_read_root()
-	if !a.has_root { return }
-	owner, err := catalog.open(a.root, .Existing, context.allocator)
+	access, found := catalog_cli_root(.Read, "noko: routine: ")
+	if found != .Ready { return }
+	a.root, a.has_root = access.root, true
+	owner, err := catalog_cli_open(access, .Read, "noko: routine: ")
 	if err != .None { return }
 	a.owner, a.has_owner = owner, true
 	snapshot := catalog.Snapshot{authority = authority, id = workflow, sequence = sequence}
 	selection, serr := catalog.select_head_plan_inputs(&a.owner, catalog.Caller{principal = actor, read = true}, snapshot, {}, context.allocator)
-	if serr != .None { return }
-	a.selection = selection
-	a.link = routine.Link{authority = authority, sequence = sequence, revision = selection.revision, instance = selection.instance}
-	a.admitted = true
+	#partial switch serr {
+	case .None:
+		a.selection, a.has_selection = selection, true
+		a.link = routine.Link{authority = authority, sequence = sequence, revision = selection.revision, instance = selection.instance}
+		a.admitted = true
+	case .Invalid_Input, .Conflict:
+		routine_admit_offered(a, actor, authority, workflow, sequence, offer)
+	}
 }
 
 routine_admission_close :: proc(a: ^Routine_Admission) {
-	if a.admitted { _ = catalog.finish(&a.selection) }
+	if a.has_selection { _ = catalog.finish(&a.selection) }
 	if a.has_owner { _ = catalog.close(&a.owner) }
 	if a.has_root { catalog_close_root(a.root) }
 	a^ = {}
@@ -403,12 +475,14 @@ routine_write :: proc(root, actor, request: string, command: routine.Command, al
 	defer routine_admission_close(&admission)
 	#partial switch command.action {
 	case .Create:
-		routine_admit(&admission, actor, command.authority, command.workflow, command.sequence)
+		routine_admit(&admission, actor, command.authority, command.workflow, command.sequence,
+			routine_offer(command.criteria, command.instruction))
 	case .Set_Status:
 		if command.status == .Active {
 			prior, perr := routinestore.get(root, actor, command.target, allocator, admin)
 			if perr == .None {
-				routine_admit(&admission, actor, prior.record.link.authority, prior.record.workflow, prior.record.link.sequence)
+				routine_admit(&admission, actor, prior.record.link.authority, prior.record.workflow, prior.record.link.sequence,
+					routine_offer(prior.record.criteria, prior.record.instruction))
 				routinestore.destroy(&prior)
 			}
 		}
@@ -426,7 +500,7 @@ routine_simulate :: proc(r: routine.Record, counts: routine.Counts, actor := ROU
 	if verdict == .Ineligible { return verdict, next }
 	admission: Routine_Admission
 	defer routine_admission_close(&admission)
-	routine_admit(&admission, actor, r.link.authority, r.workflow, r.link.sequence)
+	routine_admit(&admission, actor, r.link.authority, r.workflow, r.link.sequence, routine_offer(r.criteria, r.instruction))
 	approved := admission.admitted && admission.link == r.link
 	return routine.project(r, now, approved, counts)
 }

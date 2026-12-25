@@ -55,8 +55,11 @@ EES_KILL_LIMIT :: 60 * time.Second
 EES_POLL_WAIT_MS :: 20
 
 Ees_Slot :: struct {
-	pid:    i32, // zero when free
-	run_id: u64,
+	pid:        i32, // zero when free
+	run_id:     u64,
+	tag:        u32, // the schedule that started it, zero for any other event
+	cancelling: bool,
+	since:      time.Tick, // of the cancel
 }
 
 // Holds process ids, so it is never copied after ees_agents_prepare.
@@ -70,6 +73,7 @@ Ees_Agents :: struct {
 	home:        string, // the process HOME, command arena
 	executable:  [1100]u8, // this program, NUL terminated
 	slots:       [evs.MAX_AGENT_RUNS]Ees_Slot,
+	tag:         u32, // given to the next spawn
 }
 
 // A file that only its owner can change and that its owner can run.
@@ -169,6 +173,29 @@ ees_agents_active :: proc(a: ^Ees_Agents) -> int {
 	return n
 }
 
+// Running runs of one schedule. Tag zero is no schedule.
+ees_agents_tagged :: proc(a: ^Ees_Agents, tag: u32) -> u32 {
+	n: u32
+	for slot in a.slots {
+		if tag != 0 && slot.pid != 0 && slot.tag == tag {
+			n += 1
+		}
+	}
+	return n
+}
+
+// Asks the running runs of one schedule to stop, once each, and never waits.
+// ees_agents_reap kills a run that does not end in time.
+ees_agents_cancel :: proc(a: ^Ees_Agents, tag: u32) {
+	for &slot in a.slots {
+		if tag == 0 || slot.pid == 0 || slot.tag != tag || slot.cancelling {
+			continue
+		}
+		slot.cancelling, slot.since = true, time.tick_now()
+		_ = posix.kill(posix.pid_t(slot.pid), .SIGTERM)
+	}
+}
+
 @(private = "file")
 ees_write_all :: proc(fd: posix.FD, data: []u8) -> bool {
 	done := 0
@@ -250,7 +277,7 @@ ees_agents_spawn :: proc(a: ^Ees_Agents, slot: int, root_fd: i32, r: evs.Agent_R
 	if ees_posix_spawn(&pid, path, &actions, &attr, raw_data(argv[:]), posix.environ) != 0 || pid <= 0 {
 		return false
 	}
-	a.slots[slot] = {pid = i32(pid), run_id = r.run_id}
+	a.slots[slot] = {pid = i32(pid), run_id = r.run_id, tag = a.tag}
 	return true
 }
 
@@ -401,6 +428,9 @@ ees_agents_reap :: proc(a: ^Ees_Agents) {
 		case .Lost:
 			a.slots[i] = {}
 		case .Running:
+			if a.slots[i].cancelling && time.tick_since(a.slots[i].since) >= EES_KILL_LIMIT {
+				ees_agents_kill(a, i)
+			}
 		}
 	}
 }
@@ -419,7 +449,7 @@ ees_agents_finish :: proc(a: ^Ees_Agents, cancel: bool) {
 			cancelling = true
 			since = time.tick_now()
 			for slot in a.slots {
-				if slot.pid != 0 {
+				if slot.pid != 0 && !slot.cancelling {
 					_ = posix.kill(posix.pid_t(slot.pid), .SIGTERM)
 				}
 			}

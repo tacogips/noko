@@ -896,7 +896,7 @@ ROWS += [
      "private INDEX whose generation matches the requested sources and the current grant", INDEX_OFFLINE),
 ]
 
-ROUTINE_GROUP = "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)"
+ROUTINE_GROUP = "local routine registry (records intent; active routines fire only under noko events serve --routine-store)"
 ROUTINE_OFFLINE = "noko routine --help"
 ROWS += [
     (ROUTINE_GROUP, "noko.routine.create", "record a routine for an approved workflow",
@@ -2070,8 +2070,8 @@ ROUTINE_HELP = b"""usage: noko routine create --routine-store ROOT --name NAME -
        noko routine delete ID --routine-store ROOT --request-id R --expected-revision N
        noko routine serve --routine-store ROOT --once --read
        noko routine serve --routine-store ROOT --once --mutate ACTION GRANTS
-A local registry only. Active means eligible for simulation. No schedule or
-service is registered and no workflow is launched. ROOT is an absolute private
+A local registry. Active routines fire while noko events serve runs with
+--routine-store ROOT. No other command starts them. ROOT is an absolute private
 (0700) directory. R is 32 lowercase hex and repeats an exact retry. N is a
 divisor of 60. P is skip, cancelRunning, queue or concurrent. SNAPSHOT is the
 AUTHORITY/ID/N token of the live catalog definition of ID. Completion is

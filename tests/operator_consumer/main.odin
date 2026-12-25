@@ -443,7 +443,7 @@ main :: proc() {
 		re, rok := operator.at(ROUTINE_ORDINAL + i)
 		expect(rok && re.group == .Routine && re.limit == limit && .Launches not_in re.effect, "routine entry %d", i)
 	}
-	expect(operator.group_title(.Routine) == "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)", "routine group title")
+	expect(operator.group_title(.Routine) == "local routine registry (records intent; active routines fire only under noko events serve --routine-store)", "routine group title")
 	storage_verbs := [STORAGE_COUNT]string{"put", "get", "head", "list", "delete"}
 	for verb, i in storage_verbs {
 		se, sok := operator.at(STORAGE_ORDINAL + i)

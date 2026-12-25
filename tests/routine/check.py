@@ -418,7 +418,7 @@ FIELDS = ("routineId name instruction task schedule timezone workflowName comple
           "updatedAt completedAt completionNote lastRunAt runCount sourceId bindingId deactivateWorkflowOnCompletion "
           "overlapPolicy maxQueuedRuns maxConcurrentRuns botId revision deleted every")
 ERRORS = "errors { code message }"
-DIAGNOSTICS = ["Recorded locally. Nothing is scheduled or launched."]
+DIAGNOSTICS = ["Recorded locally. It fires only while noko events serve runs with this routine store."]
 INPUTS = {
     "createRoutine": "CreateRoutineInput", "setRoutineStatus": "SetRoutineStatusInput",
     "setRoutineOverlapPolicy": "SetRoutineOverlapPolicyInput", "completeRoutine": "CompleteRoutineInput",

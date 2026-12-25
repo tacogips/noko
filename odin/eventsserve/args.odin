@@ -48,6 +48,7 @@ Options :: struct {
 	has_channel:   bool,
 	limit:         int, // zero when absent
 	source:        string, // emit operand
+	routine_store: string, // serve only, borrowed from argv
 	grant:         Grant_Options,
 }
 
@@ -74,6 +75,7 @@ Value_Option :: enum u8 {
 	Max_Agent_Sandbox,
 	Max_Steps,
 	Deadline_Ms,
+	Routine_Store,
 }
 
 @(private)
@@ -96,6 +98,7 @@ VALUE_NAMES := [Value_Option]string {
 	.Max_Agent_Sandbox = "max-agent-sandbox",
 	.Max_Steps         = "max-steps",
 	.Deadline_Ms       = "deadline-ms",
+	.Routine_Store     = "routine-store",
 }
 
 @(private)
@@ -229,6 +232,9 @@ apply_value :: proc(out: ^Options, option: Value_Option, value: string) -> strin
 			return "--deadline-ms must be between 1 and 86399000"
 		}
 		out.grant.deadline_ms = n
+	case .Routine_Store:
+		// The serve host checks that the path is absolute.
+		out.routine_store = value
 	}
 	return ""
 }
@@ -305,6 +311,9 @@ parse_args :: proc(args: []string) -> (out: Options, fault: Fault) {
 	out.verb = .Emit if operands[0] == VERB_NAMES[.Emit] else .Serve
 	if out.help {
 		return out, {}
+	}
+	if out.verb == .Emit && .Routine_Store in seen {
+		return out, {reason = "--routine-store belongs to events serve"}
 	}
 	wanted := 2 if out.verb == .Emit else 1
 	if count != wanted {

@@ -47,7 +47,7 @@ ees_child_begin :: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.
 		}
 	case .Missing:
 		status = .Missing
-	case .Inactive:
+	case .Inactive, .Changed:
 		status = .Conflict
 	case .Refused:
 		status = .Denied
