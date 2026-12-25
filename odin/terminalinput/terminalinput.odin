@@ -50,6 +50,7 @@ State :: struct {
 	end_used:                  int, // matched prefix of the end marker
 	consumed:                  int, // bytes since the opening marker
 	since_ms:                  i64, // first byte of the unfinished frame or scalar
+	skip:                      Skip, // only nav_step and nav_tick use it
 }
 
 // Rows lends one formatted row at a time. The result is read before the next
@@ -168,6 +169,89 @@ control_step :: proc(s: ^State, b: u8, now_ms: i64) -> (effect: Effect, key: Con
 		key = .Back
 	}
 	return
+}
+
+// Keys of the run list. Open is Enter. Back is b or a lone escape.
+Nav_Key :: enum u8 {Other, Open, Back}
+
+// A lone escape byte is a key after this time.
+ESCAPE_MS :: i64(500)
+
+// An escape sequence whose rest is consumed without effect.
+Skip :: enum u8 {None, Csi, Ss3}
+
+// tick for nav_step. Call it on every read and idle poll, with the clock of the
+// nav_step calls that follow. After ESCAPE_MS a lone escape is a key, and any other
+// unfinished sequence or character is dropped. Only a paste can time out.
+nav_tick :: proc(s: ^State, now_ms: i64) -> (effect: Effect, key: Nav_Key) {
+	if s.fault == .None && !s.pasting && now_ms - s.since_ms >= ESCAPE_MS {
+		used := s.marker_used
+		s.skip, s.marker_used = .None, 0
+		if used == 1 {
+			if s.focus == .Browse {return .None, .Back}
+			s.focus, s.used, s.notice = .Browse, 0, .None
+			return .Redraw, .Other
+		}
+		if s.scalar_need > 0 {
+			s.scalar_need = 0
+			return refuse(s), .Other
+		}
+	}
+	return tick(s, now_ms), .Other
+}
+
+// step for a screen without dangerous keys. Arrows move, other escape sequences
+// are consumed whole. Paste framing is that of step.
+nav_step :: proc(s: ^State, b: u8, now_ms: i64) -> (effect: Effect, key: Nav_Key) {
+	if s.fault != .None || s.pasting {return step(s, b, now_ms), .Other}
+	if s.skip != .None || s.marker_used > 0 {return sequence_byte(s, b, now_ms), .Other}
+	browse := s.focus == .Browse && s.scalar_need == 0
+	effect = step(s, b, now_ms)
+	if browse && effect == .None {
+		switch b {
+		case '\r', '\n':
+			key = .Open
+		case 'b':
+			key = .Back
+		}
+	}
+	return
+}
+
+@(private)
+sequence_byte :: proc(s: ^State, b: u8, now_ms: i64) -> Effect {
+	if b == 0x1b {
+		s.skip, s.marker_used, s.since_ms = .None, 1, now_ms
+		return .None
+	}
+	switch s.skip {
+	case .Ss3:
+		s.skip = .None
+		return arrow(s, b)
+	case .Csi:
+		if b < 0x20 || b >= 0x40 {s.skip = .None}
+		return .None
+	case .None:
+	}
+	if b == START[s.marker_used] {return step(s, b, now_ms)}
+	used := s.marker_used
+	s.marker_used = 0
+	switch {
+	case used == 1:
+		if b == 'O' {s.skip, s.since_ms = .Ss3, now_ms}
+	case b >= 0x20 && b < 0x40:
+		s.skip, s.since_ms = .Csi, now_ms
+	case used == 2:
+		return arrow(s, b)
+	}
+	return .None
+}
+
+@(private)
+arrow :: proc(s: ^State, b: u8) -> Effect {
+	if s.focus != .Browse || (b != 'A' && b != 'B') {return .None}
+	s.notice = .None
+	return .Up if b == 'A' else .Down
 }
 
 @(private)

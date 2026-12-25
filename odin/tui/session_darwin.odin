@@ -26,6 +26,8 @@ Host :: struct {
 	close:   proc(user: rawptr) -> bool,
 	// Optional. Sees the final input and list state once.
 	observe: proc(user: rawptr, state: ^input.State, list: ui.List),
+	// Whether read would return bytes at once. Only the run list needs it.
+	waiting: proc(user: rawptr) -> bool,
 }
 
 // Runs one session. After a successful open the paste mode is disabled and the

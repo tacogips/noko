@@ -1256,7 +1256,7 @@ check(run(["pdf", "-h"]).stdout == pdf.stdout, "pdf -h")
 
 tui_help = run(["tui", "--help"])
 check(tui_help.returncode == 0 and tui_help.stderr == b"" and
-      tui_help.stdout == b"noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel.\n",
+      tui_help.stdout == b"noko tui\n  Lists your runs. Up/Down or j/k move   Enter open   b back   r refresh   / find   q quit\nnoko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel.\n",
       "tui --help")
 
 # Dedicated help for routes that provide it (sole --help only, never -h).

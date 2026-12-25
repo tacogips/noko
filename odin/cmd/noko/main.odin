@@ -437,6 +437,7 @@ main :: proc() {
 		os.exit(workerhost.process_main(args[2:]))
 	}
 	if len(args) >= 2 && args[1] == "tui" {
+		if len(args) == 2 { os.exit(tui_runs_main()) }
 		os.exit(tui.process_main(args[2:]))
 	}
 	// Local profile commands (config, environment, doctor, version).

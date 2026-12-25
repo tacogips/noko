@@ -151,7 +151,13 @@ Use `raven quint` and `raven lean` as aliases, or `raven verify` to run both.
 
 ## Inspect a saved workflow in the terminal
 
-Run `mise run build:noko`, then `.raven/bin/noko tui --store ROOT --run-id 1`
+Run `mise run build:noko`, then `.raven/bin/noko tui`. It lists the runs that
+`noko run WORKFLOW` recorded below your HOME, newest first. Up and Down or j and
+k move, Enter opens a run, b or Esc goes back, r refreshes, / finds and q or
+Ctrl-C quits. A running run shows its details when it pauses or ends. Nothing is
+started or changed, and redirected output is a plain list of the newest 64 runs.
+
+To view one run in an explicit store, run `.raven/bin/noko tui --store ROOT --run-id 1`
 with an existing private store and the decimal ID of a saved run.
 Use j and k to select receipts, r to refresh, and q or Ctrl-C to quit.
 Redirect stdout for a plain snapshot. This view reads workflow status and

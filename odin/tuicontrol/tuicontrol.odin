@@ -1,7 +1,8 @@
 // Package tuicontrol decides what `noko tui --control` may do. It is a pure
 // value transition: it owns no handle, reads no clock and performs no effect.
 // The caller feeds decoded events with a monotonic millisecond clock and runs
-// the returned Effect.
+// the returned Effect. It also decides what the run list of `noko tui` reads
+// next (runs.odin).
 //
 // Contract: docs/migration/noko-terminal-control.md
 package tuicontrol

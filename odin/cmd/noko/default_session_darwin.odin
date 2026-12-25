@@ -25,7 +25,6 @@ Session_Options :: struct {
 	json, table: bool,
 }
 
-@(private = "file")
 Session_Row :: struct {
 	n:            u64,
 	state:        runhome.State,
@@ -124,7 +123,6 @@ row_workflow :: proc(row: ^Session_Row, bytes: []u8) {
 
 // One run folder. present is false for an entry that vanished. report is large
 // and is reused zeroed for each row.
-@(private = "file")
 session_row :: proc(home: string, n: u64, report: ^runhost.Report) -> (row: Session_Row, present: bool) {
 	row.n = n
 	facts, failure := runhome.inspect(home, n)
