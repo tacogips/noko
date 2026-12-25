@@ -1,0 +1,102 @@
+#+build darwin
+// The Settings screen of the Noko app: the profiles, the settings of the active
+// one and the workers of the running noko serve.
+// docs/migration/noko-app-instances.md, section 6.5.
+package settings_screen
+
+import appmodel "../../appmodel"
+import appshell "../../appshell"
+import lc "../../localconfig"
+import lw "../../localweb"
+import webhost "../../webhost"
+import ww "../../webworkers"
+import screenprofiles "../profiles"
+
+MUTANT :: #config(SETTINGS_SCREEN_MUTANT, "") // test only
+
+@(private)
+ID :: "settings"
+
+Folder_View :: struct {
+	leaf:     lc.Leaf,
+	standard: bool, // the documented default name
+	status:   lc.Check_Status,
+}
+
+// Everything a click can change. Large: passed by pointer only.
+Profile_Part :: struct {
+	state:             screenprofiles.State, // never Busy
+	problem:           appmodel.Problem,
+	catalog_revision:  i64,
+	active:            int,
+	count:             int,
+	names:             [lc.CATALOG_MAX_PROFILES]lc.Profile_Name,
+	has_settings:      bool,
+	settings_revision: u64,
+	color:             lc.Color,
+	runs, artifacts:   Folder_View,
+	legacy:            bool, // ~/.riela is a folder
+}
+
+Workers_Part :: struct {
+	fault:     webhost.Workers_Fault,
+	profile:   [lw.PROFILE_MAX]u8, // the profile noko serve runs with
+	profile_n: int,
+	writable:  bool,
+	view:      ww.Snapshot, // fault None only
+}
+
+Data :: struct {
+	stamp:    u64, // changes exactly when profiles changes; from 1
+	profiles: Profile_Part,
+	workers:  Workers_Part,
+}
+
+VERB_USE :: u8(1) // key: screenfence key of a profile
+VERB_REMOVE :: u8(2) // key: screenfence key of a profile
+VERB_COLOR :: u8(3) // key: key_make(stamp, int(color)), Light, Dark or System
+VERB_WORKERS :: u8(4) // key: enabled << 3 | count, count 1 to 4
+VERB_START :: u8(5) // key 0
+VERB_STOP :: u8(6) // key 0
+
+Code :: enum u8 {
+	Done,
+	Stale,
+	Busy,
+	Refused,
+	Uncertain,
+	Failed,
+	Not_Running,
+	Not_Allowed,
+	Conflict,
+}
+
+// The effects of the reader. Production binds screenprofiles, localconfig and
+// webhost.
+Store :: struct {
+	user:     rawptr,
+	observe:  proc(user: rawptr, home: string, out: ^screenprofiles.Observed),
+	diagnose: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, bool),
+	legacy:   proc(user: rawptr, home: string) -> bool,
+	change:   proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalog_Reason,
+	color:    proc(user: rawptr, home, profile: string, change: lc.Appearance_Change) -> lc.Reason,
+	workers:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.Snapshot, webhost.Workers_Fault),
+	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault,
+}
+
+SCREEN :: appshell.Screen {
+	title = "Settings",
+	source = {
+		id         = ID,
+		open       = source_open,
+		read       = source_read,
+		act        = source_act,
+		close      = source_close,
+		visible_ms = 2000,
+		hidden_ms  = 3_600_000,
+	},
+	create = screen_create,
+	destroy = screen_destroy,
+	build = screen_build,
+	event = screen_event,
+}

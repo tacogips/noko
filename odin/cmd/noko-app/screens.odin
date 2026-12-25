@@ -2,8 +2,10 @@
 package main
 
 import operations_screen "../../appscreens/operations"
+import instances_screen "../../appscreens/instances"
 import runs_screen "../../appscreens/runs"
 import timeline_screen "../../appscreens/timeline"
+import settings_screen "../../appscreens/settings"
 import appshell "../../appshell"
 
 // The registration list, in sidebar order. A new screen adds one line here and
@@ -12,4 +14,6 @@ SCREENS := [?]appshell.Screen {
 	runs_screen.SCREEN,
 	timeline_screen.SCREEN,
 	operations_screen.SCREEN,
+	instances_screen.SCREEN,
+	settings_screen.SCREEN,
 }

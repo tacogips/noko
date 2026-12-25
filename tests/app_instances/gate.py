@@ -1,0 +1,298 @@
+"""Gate for the Instances and Settings screens of the Noko app
+(docs/migration/noko-app-instances.md, section 10).
+
+usage: gate.py model <ask-replay> <dir>
+       gate.py run <driver> <noko-app> <noko> <dir>
+
+Expected values are written by hand from the design. Every HOME is new and lies
+below <dir>. No window is shown, noko-app is only asked for its help, the plan
+makes no agent call and every server listens on loopback.
+"""
+from concurrent.futures import ThreadPoolExecutor
+import http.client
+import json
+import os
+from pathlib import Path
+import select
+import signal
+import socket
+import subprocess
+import sys
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
+import check  # noqa: E402
+from check import Box, equal, private, quint, require  # noqa: E402
+
+check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
+                       ["detail_run", "answered_waits_run", "stale_run", "back_and_forth_run", "full_hub_run"])
+
+# The value of the instance's variable. It may never reach the app's data.
+MARKER = "synthetic-private-value-7c1e"
+UPDATE = "mutation($i: JSON!) { updateWorkflowInstance(input: $i) }"
+READY_LIMIT = 60
+
+
+def model(replay, directory):
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    traces = check.traces_of("ask", directory / "ask")
+    subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=check.PROCESS_LIMIT)
+
+    # A screen that asks again for the key it has asked for must be caught.
+    text = (check.ROOT / check.MODELS["ask"][0]).read_text()
+    rule = "not(e.shown) and x.asked != e.key }"
+    equal(text.count(rule), 1, "the rule to replace")
+    mutant = directory / "ask.qnt"
+    mutant.write_text(text.replace(rule, "not(e.shown) }"))
+    broken = quint(directory, "run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30",
+                   "--seed=12345", "--backend", "rust", "--verbosity=1", check=False)
+    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
+            "a repeated request was not found")
+    print("model: traces replayed and the repeated request violates safe", flush=True)
+
+
+def drive(box, driver, mode):
+    """The driver's lines and everything it wrote."""
+    done = box.run(driver, mode, str(box.base))
+    return [json.loads(line) for line in done.stdout.decode().splitlines()], done.stdout + done.stderr
+
+
+def write_private(path, data):
+    path.write_bytes(data)
+    os.chmod(path, 0o600)
+    return path
+
+
+def app_root(box):
+    return private(private(box.home / ".noko") / "nokoapp")
+
+
+def store_args(store, scope):
+    return ["--store", str(store), "--profile", "default", "--scope", scope]
+
+
+def instance(box, noko, verb, store, scope, *rest, code=0):
+    return box.run(noko, "instance", verb, *store_args(store, scope), *rest, code=code)
+
+
+def make_instance(box, noko, store, scope, identity, name, definition):
+    instance(box, noko, "create", store, scope, "--identity", identity, "--workflow", "daily",
+             "--definition", str(definition), "--display-name", name, "--if-revision", "0")
+
+
+def instances_box(directory, name, noko):
+    """A box with nightly, which has run once."""
+    box = Box(directory, name)
+    store = private(app_root(box) / "instances")
+    definition = write_private(box.base / "daily.json", json.dumps(check.DAILY).encode())
+    make_instance(box, noko, store, "user", "nightly", "Nightly", definition)
+    instance(box, noko, "reload", store, "user", "--identity", "nightly", "--if-revision", "1",
+             "--definition", str(definition))
+    instance(box, noko, "run", store, "user", "--identity", "nightly", "--if-revision", "1")
+    return box, store, definition
+
+
+def set_environment(box, noko, store):
+    """One update through the loopback server of the instance commands."""
+    secret = os.urandom(32).hex()
+    server = subprocess.Popen(
+        [str(noko), "instance", "serve", *store_args(store, "user"), "--once", "--allow", "write", "--historical"],
+        env=box.env(), cwd=box.base, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        server.stdin.write(secret.encode() + b"\n")
+        server.stdin.close()
+        server.stdin = None
+        port = ready_port(server, b"/graphql")
+        body = {"query": UPDATE, "variables": {"i": {
+            "identity": "nightly", "ifRevision": "1",
+            "configuration": {"environmentVariables": {"GATE_NAME": MARKER}}}}}
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=READY_LIMIT)
+        connection.request("POST", "/graphql", json.dumps(body),
+                           {"Content-Type": "application/json", "Authorization": "Bearer " + secret})
+        response = connection.getresponse()
+        reply = json.loads(response.read())
+        connection.close()
+        require(response.status == 200 and not reply.get("errors"), f"update: {response.status} {reply}")
+        server.communicate(timeout=READY_LIMIT)
+        equal(server.returncode, 0, "the instance server")
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=10)
+
+
+def ready_port(process, path):
+    """The port of the one readiness line http://127.0.0.1:PORT<path>."""
+    ready, _, _ = select.select([process.stdout], [], [], READY_LIMIT)
+    require(ready, "no readiness line")
+    line = os.read(process.stdout.fileno(), 256)
+    prefix, suffix = b"http://127.0.0.1:", path + b"\n"
+    require(line.startswith(prefix) and line.endswith(suffix), f"readiness line {line!r}")
+    return int(line[len(prefix):len(line) - len(suffix)])
+
+
+def row(scope, identity, name, revision):
+    return {"scope": scope, "identity": identity, "name": name, "workflow": "daily", "revision": revision}
+
+
+def detail(environment, runs, total):
+    return {"identity": "nightly", "environment": environment, "variables": "", "nodes": "",
+            "runs": [{"session": session, "phase": phase} for session, phase in runs], "total": total}
+
+
+def instances_part(directory, driver, noko):
+    box, store, definition = instances_box(directory, "instances", noko)
+    make_instance(box, noko, store, "project", "team", "Team", definition)
+    set_environment(box, noko, store)
+    before = instance(box, noko, "show", store, "user", "--identity", "nightly").stdout
+    lines, raw = drive(box, driver, "instances")
+    nightly, team = row("user", "nightly", "Nightly", 2), row("project", "team", "Team", 1)
+    equal(lines, [
+        {"profile": "default", "folder": "Ready", "rows": [nightly, team]},
+        {"action": "show", "code": "Done"},
+        detail("GATE_NAME", [(1, "completed")], 1),
+        {"action": "remove", "code": "Done"},
+        {"profile": "default", "folder": "Ready", "rows": [nightly]},
+    ], "instances")
+    require(b"GATE_NAME" in raw and MARKER.encode() not in raw, "a value of the environment was shown")
+    gone = instance(box, noko, "show", store, "project", "--identity", "team", code=None)
+    require(gone.returncode != 0 and b"NotFound" in gone.stdout + gone.stderr, f"team: {gone.stderr!r}")
+    after = instance(box, noko, "show", store, "user", "--identity", "nightly").stdout
+    equal(after, before, "nightly")
+    print("instances: listed, shown and removed", flush=True)
+
+
+def stop_part(directory, driver, noko):
+    box, store, _ = instances_box(directory, "stop", noko)
+    lines, _ = drive(box, driver, "stop")
+    equal(lines, [
+        {"action": "show", "code": "Done"},
+        detail("", [(2, "running"), (1, "completed")], 2),
+        {"action": "stop", "code": "Settled"},
+        detail("", [(2, "completed"), (1, "completed")], 2),
+    ], "stop")
+    out = instance(box, noko, "executions", store, "user", "--identity", "nightly").stdout
+    equal([(r["sessionId"], r["status"]) for r in json.loads(out)], [("2", "completed"), ("1", "completed")],
+          "executions")
+    print("stop: a run that had ended was settled", flush=True)
+
+
+def profiles_part(directory, driver, noko):
+    box = Box(directory, "profiles")
+    profiles = private(app_root(box) / "profiles")
+    box.run(noko, "config", "init", "--profile-dir", str(profiles), "--profile", "default")
+    lines, _ = drive(box, driver, "profiles")
+
+    def step(name, active, names, color):
+        return {"step": name, "state": "Ready", "active": active, "names": names, "has_settings": True,
+                "color": color}
+
+    def done(action):
+        return {"action": action, "code": "Done"}
+
+    both = ["default", "work"]
+    equal(lines, [
+        step("first", "default", ["default"], "Unset"),
+        step("created", "default", both, "Unset"),
+        done("use"), step("used", "work", both, "Unset"),
+        done("color"), step("dark", "work", both, "Dark"),
+        done("use"), step("back", "default", both, "Unset"),
+        done("remove"), step("removed", "default", ["default"], "Unset"),
+    ], "profiles")
+    print("profiles: made, used, colored and removed", flush=True)
+
+
+def workers(fault="None", writable=False, enabled=False, count=1, phase="Stopped", live=0, result=0):
+    return {"fault": fault, "writable": writable, "enabled": enabled, "count": count, "phase": phase,
+            "live": live, "result": result}
+
+
+def answer(action, code):
+    return {"action": action, "code": code}
+
+
+def serving(box, noko, driver, write):
+    """The workers mode against a `noko serve` of this box."""
+    env = box.env()
+    env["NOKO_WORKERS_PROFILE"] = "default"
+    if write:
+        env["NOKO_WORKERS_WRITE_PROFILE"] = "default"
+    server = subprocess.Popen([str(noko), "serve", "--port", "0"], env=env, cwd=box.base,
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        port = ready_port(server, b"")
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=READY_LIMIT)
+        connection.request("GET", "/api/v1/bootstrap")
+        token = json.loads(connection.getresponse().read())["csrfToken"]
+        connection.close()
+        probe = json.loads((box.home / ".noko/serve-web.json").read_bytes())["probe_token"]
+        lines, raw = drive(box, driver, "workers")
+        for secret in (token, probe):
+            require(secret.encode() not in raw, "a token was shown")
+        server.send_signal(signal.SIGINT)
+        server.communicate(timeout=READY_LIMIT)
+        equal(server.returncode, 0, "noko serve")
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=10)
+    return lines
+
+
+def workers_part(directory, driver, noko):
+    stopped = {"shutdown": True}
+    lines = serving(Box(directory, "workers"), noko, driver, True)
+    equal(lines, [
+        workers(writable=True),
+        answer("write", "Done"), workers(writable=True, enabled=True, count=3),
+        answer("start", "Done"), workers(writable=True, enabled=True, count=3, phase="Running", live=3, result=6),
+        answer("stop", "Done"), workers(writable=True, enabled=True, count=3, result=6),
+        stopped,
+    ], "workers")
+    lines = serving(Box(directory, "read-only"), noko, driver, False)
+    equal(lines, [workers(), answer("write", "Not_Allowed"), stopped], "workers without the write grant")
+
+    lines, _ = drive(Box(directory, "no-server"), driver, "workers")
+    equal(lines, [workers("Not_Running", count=0), answer("write", "Not_Running"), stopped],
+          "workers without a server")
+
+    # Accepted by the system and never answered.
+    box = Box(directory, "silent")
+    state = private(box.home / ".noko")
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(64)
+        record = json.dumps({"host": "127.0.0.1", "port": listener.getsockname()[1]}).encode()
+        write_private(state / "serve-web.json", record)
+        lines, _ = drive(box, driver, "workers")
+    equal(lines, [workers("Timeout", count=0), answer("write", "Uncertain"), stopped],
+          "workers of a silent server")
+    print("workers: changed, started and stopped; read only, absent and silent servers", flush=True)
+
+
+def entry_part(directory, noko_app):
+    box = Box(directory, "entry")
+    out = box.run(noko_app, "--help").stdout
+    require(out.startswith(b"usage: noko-app"), f"help {out!r}")
+    equal(sorted(box.home.rglob("*")), [], "the home after --help")
+    print("entry: help changes nothing", flush=True)
+
+
+def run(driver, noko_app, noko, directory):
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    driver, noko_app, noko = (Path(p).resolve() for p in (driver, noko_app, noko))
+    parts = [
+        lambda: instances_part(directory, driver, noko),
+        lambda: stop_part(directory, driver, noko),
+        lambda: profiles_part(directory, driver, noko),
+        lambda: workers_part(directory, driver, noko),
+        lambda: entry_part(directory, noko_app),
+    ]
+    with ThreadPoolExecutor(3) as pool:
+        list(pool.map(lambda part: part(), parts))
+
+
+if __name__ == "__main__":
+    command, *arguments = sys.argv[1:]
+    {"model": model, "run": run}[command](*arguments)
