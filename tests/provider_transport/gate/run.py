@@ -60,8 +60,28 @@ def deps(g, name, entry, *rules, expect=None, defines=()):
     g.run(name, argv, expect_fail=expect)
 
 
+def required_results():
+    """What every selected mode must have recorded. A step that was skipped because
+    an earlier one failed then fails under its own name."""
+    names = ["control/trace-build", "control/trace-marker-seen"]
+    for mode in MODES:
+        names += [f"consumer/public-build-{mode}", f"consumer/public-run-{mode}", f"cli/build-{mode}",
+                  f"native/linkage-noko-{mode}", f"native/linkage-public-{mode}"]
+    return names
+
+
+def executable(path):
+    return pathlib.Path(path).is_file() and os.access(path, os.X_OK)
+
+
+def artifact_problem(path):
+    """The check of a positive build step: a zero exit must leave an executable."""
+    return lambda _: "" if executable(path) else f"no executable at {path}"
+
+
 def static_steps(g):
     g.run("static/boundary", [sys.executable, "-B", PT / "check.py"])
+    g.run("static/evidence-controls", [sys.executable, "-B", PT / "gate" / "evidence_test.py"])
     problems = evidence.source_hooks(ROOT)
     problems += evidence.replay_defaults((PT / "replay.py").read_text())
     for path in evidence.loopback_files():
@@ -219,8 +239,9 @@ def launch(g, work, fixture_env):
 
 def build(g, name, src, mode, out, *flags):
     argv = ["odin", "build", src, VET, "-vet-packages:main", f"-o:{mode}", f"-out:{out}", *flags]
-    ok, _ = g.run(name, argv)
-    return ok and pathlib.Path(out).is_file()
+    pathlib.Path(out).unlink(missing_ok=True)  # an earlier run's binary is not evidence
+    ok, _ = g.run(name, argv, check=artifact_problem(out))
+    return ok
 
 
 def consumer_steps(g, work):
@@ -245,8 +266,10 @@ def noko_steps(g, work, public, fixture_env):
     for mode in MODES:
         out = work / mode / "noko"
         (work / mode).mkdir(exist_ok=True)
-        ok, _ = g.run(f"cli/build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", VET, NOKO_VET, f"-o:{mode}", f"-out:{out}"])
-        if ok and out.is_file():
+        out.unlink(missing_ok=True)
+        ok, _ = g.run(f"cli/build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", VET, NOKO_VET, f"-o:{mode}", f"-out:{out}"],
+                      check=artifact_problem(out))
+        if ok:
             bins[mode] = out
     # Native linkage and test hook absence over every normal build.
     for label, path in [(f"noko-{m}", p) for m, p in bins.items()] + [(f"public-{m}", p) for m, p in public.items()]:
@@ -306,6 +329,7 @@ def main():
     fixture_env = dict(env, HOME=str(scratch / "home"), MISE_TRUSTED_CONFIG_PATHS=trusted)
     print(f"scratch {scratch}\nwork {work}", flush=True)
     g = Gate(logs, env)
+    g.require(*required_results())
     try:
         static_steps(g)
         dependency_steps(g)

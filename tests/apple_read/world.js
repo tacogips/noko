@@ -111,16 +111,31 @@
     get: (_, p) => p === 'exists' ? () => false : absent(),
   });
   // Called, a collection returns its elements; a property returns their values.
-  const collection = (items, push) => new Proxy(() => items, {
-    get: (_, p) => {
-      if (p === 'push' && push) return push;
-      if (p === 'length') return items.length;
-      if (p === 'at') return i => items[i] || missing();
-      if (p === 'byId') return id => items.find(x => x.id() === id) || missing();
-      if (p === 'byName') return name => items.find(x => x.name() === name) || missing();
-      return () => items.map(x => x[p]());
-    },
-  });
+  // world.swap reorders the first two notes after id() has answered, as far as
+  // the other bulk properties show it: 'moved' for all of them, 'once' for the
+  // next one only. byId always finds the note itself.
+  const collection = (items, push) => {
+    let reordered = false;
+    return new Proxy(() => items, {
+      get: (_, p) => {
+        if (p === 'push' && push) return push;
+        if (p === 'length') return items.length;
+        if (p === 'at') return i => items[i] || missing();
+        if (p === 'byId') return id => items.find(x => x.id() === id) || missing();
+        if (p === 'byName') return name => items.find(x => x.name() === name) || missing();
+        return () => {
+          const values = items.map(x => x[p]());
+          if (!world.swap || items.length < 2 || items[0].kind !== 'note') return values;
+          if (p === 'id') reordered = true;
+          else if (reordered) {
+            [values[0], values[1]] = [values[1], values[0]];
+            if (world.swap === 'once') reordered = false;
+          }
+          return values;
+        };
+      },
+    });
+  };
 
   const noteOf = n => ({
     kind: 'note', id: () => n.id, name: () => n.name,

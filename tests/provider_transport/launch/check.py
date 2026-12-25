@@ -36,6 +36,7 @@ CLEANUP_NS = 100_000_000  # kill to reap budget
 POLL_NS = 20_000_000  # one wait slice
 SLACK_NS = 5_000_000  # measurement slack of one 1 ms poll plus scheduling
 RUN_TIMEOUT = 60
+STARTUP_TRIES = 8  # a helper that was ready before the stall took hold
 BUILD_TIMEOUT = 600
 
 OPEN_EVIDENCE = (
@@ -174,23 +175,85 @@ def show(mode, name, d):
         log(f"  {mode}/{name} detection after end: {(base - t['end_ns']) / 1e6:.2f} ms")
 
 
-def bounds(mode, name, d, deadline_stop, missed_worker):
-    """Asserts every sample against the end, polling and 100 ms limits."""
+def bound_problems(d, deadline_stop, missed_worker):
+    """What one sample misses of the end, polling and 100 ms limits."""
     t = timing(d)
-    if not expect(t["detect_ns"] > 0, f"{mode}/{name}: no detection recorded"):
-        return
-    show(mode, name, d)
+    if t["detect_ns"] <= 0:
+        return ["no detection recorded"]
+    bad = []
     if deadline_stop:
         late = t["detect_ns"] - t["end_ns"]
-        expect(late <= POLL_NS + SLACK_NS, f"{mode}/{name}: detected {late / 1e6:.2f} ms after the end")
-        expect(late >= -SLACK_NS, f"{mode}/{name}: detected before the end")
+        if late > POLL_NS + SLACK_NS:
+            bad.append(f"detected {late / 1e6:.2f} ms after the end")
+        if late < -SLACK_NS:
+            bad.append("detected before the end")
     if t["reap_ns"]:
-        expect(t["kill_ns"] >= t["detect_ns"], f"{mode}/{name}: kill before detection")
-        expect(t["reap_ns"] - t["detect_ns"] <= CLEANUP_NS, f"{mode}/{name}: reap took {(t['reap_ns'] - t['detect_ns']) / 1e6:.2f} ms")
+        if t["kill_ns"] < t["detect_ns"]:
+            bad.append("kill before detection")
+        if t["reap_ns"] - t["detect_ns"] > CLEANUP_NS:
+            bad.append(f"reap took {(t['reap_ns'] - t['detect_ns']) / 1e6:.2f} ms")
     span = t["return_ns"] - t["detect_ns"]
-    expect(span <= CLEANUP_NS + SLACK_NS, f"{mode}/{name}: owner returned after {span / 1e6:.2f} ms")
-    if missed_worker:
-        expect(span >= CLEANUP_NS, f"{mode}/{name}: a blocked worker must be reported as a missed bound, owner returned after {span / 1e6:.2f} ms")
+    if span > CLEANUP_NS + SLACK_NS:
+        bad.append(f"owner returned after {span / 1e6:.2f} ms")
+    if missed_worker and span < CLEANUP_NS:
+        bad.append(f"a blocked worker must be reported as a missed bound, owner returned after {span / 1e6:.2f} ms")
+    return bad
+
+
+def bounds(mode, name, d, deadline_stop, missed_worker):
+    """Asserts every sample against the end, polling and 100 ms limits."""
+    if timing(d)["detect_ns"] > 0:
+        show(mode, name, d)
+    for problem in bound_problems(d, deadline_stop, missed_worker):
+        fail(f"{mode}/{name}: {problem}")
+
+
+def startup_problems(d):
+    """A startup stall sample: a timeout with a confirmed stall, the child reaped in order."""
+    if d.get("status") != "Timeout":
+        return [f"status {d.get('status')}"]
+    if d.get("stalled") != "true":
+        return ["timed out without a confirmed stall"]
+    t = timing(d)
+    bad = bound_problems(d, True, False)
+    order = ("admit_ns", "detect_ns", "kill_ns", "reap_ns")
+    if not all(0 < t[a] <= t[b] for a, b in zip(order, order[1:])):
+        bad.append("admission, detection, kill and reap are out of order or missing")
+    if t["invalidate_ns"] < t["detect_ns"] or t["return_ns"] < t["detect_ns"]:
+        bad.append("invalidation or return before detection")
+    return bad
+
+
+def startup_stall(sample):
+    """Takes samples until one stalled the startup. Returns (that sample, problems).
+    Only an Ok status is a scheduling miss; anything else ends the case."""
+    for _ in range(STARTUP_TRIES):
+        d = sample()
+        if d.get("status") != "Ok":
+            return d, startup_problems(d)
+    return None, [f"no startup stall sample in {STARTUP_TRIES} attempts"]
+
+
+def startup_controls():
+    """The judge of the startup stall against records that prove nothing."""
+    ms = 1_000_000
+    good = {"status": "Timeout", "stalled": "true", "admit_ns": 1 * ms, "end_ns": 600 * ms, "detect_ns": 601 * ms,
+            "invalidate_ns": 601 * ms, "kill_ns": 602 * ms, "reap_ns": 603 * ms, "return_ns": 604 * ms}
+    good = {k: str(v) for k, v in good.items()}
+    refused = {
+        "missing status": {k: v for k, v in good.items() if k != "status"},
+        "allocation": dict(good, status="Allocation"),
+        "launch failed": dict(good, status="Launch_Failed"),
+        "unstalled timeout": dict(good, stalled="false"),
+        "unreaped child": dict(good, reap_ns="0"),
+        "repeated early success": dict(good, status="Ok"),
+    }
+    for name, record in refused.items():
+        _, problems = startup_stall(lambda: record)
+        expect(bool(problems), f"startup stall control: {name} was accepted")
+    records = iter([dict(good, status="Ok"), good])
+    found, problems = startup_stall(lambda: next(records))
+    expect(found == good and not problems, f"startup stall control: a measured sample was refused {problems}")
 
 
 def scenario(mode, host, scratch, env, name, timeout=RUN_TIMEOUT, watch=False):
@@ -231,11 +294,11 @@ def native_scenarios(mode, host, scratch, env):
         expect(int(d.get("reap_ns", "0")) > 0, f"{mode}/{name}: the stalled helper was not reaped")
         bounds(mode, name, d, True, False)
 
-    r, d = scenario(mode, host, scratch, env, "stall_startup")
-    if d.get("status") == "Timeout":
-        bounds(mode, "stall_startup", d, True, False)
-    else:
-        log(f"{mode}/stall_startup: the helper started before the stall took hold (status {d.get('status')}), no bound sampled")
+    d, problems = startup_stall(lambda: scenario(mode, host, scratch, env, "stall_startup")[1])
+    if d is not None and timing(d)["detect_ns"] > 0:
+        show(mode, "stall_startup", d)
+    for problem in problems:
+        fail(f"{mode}/stall_startup: {problem}")
 
     expiry(mode, host, scratch, env)
 
@@ -356,6 +419,7 @@ def main():
         if k.endswith(("_API_KEY", "_TOKEN", "_SECRET")):
             del env[k]
     log(f"scratch {scratch}")
+    startup_controls()
     if sys.platform != "darwin":
         fail("the Darwin trust launch can only be accepted on Darwin")
     else:

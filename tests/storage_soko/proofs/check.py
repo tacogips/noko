@@ -61,6 +61,51 @@ LEAN_CONTROLS = {
               "simpa [admitNoBound] using h"),
 }
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
+# One `#print axioms` message. Lean wraps a long list over several lines.
+AXIOM_REPORT = re.compile(r"'([\w.'?!]+)'\s+(?:depends\s+on\s+axioms:\s*\[([^\[\]]*)\]|does\s+not\s+depend\s+on\s+any\s+axioms)")
+AXIOM_PHRASE = re.compile(r"depends\s+on\s+axioms|does\s+not\s+depend\s+on\s+any\s+axioms")
+
+
+def axiom_problems(text, theorems):
+    """Requires exactly one recognized report per theorem, then applies the allowlist."""
+    # The list is None in the axiom-free form, so an empty "[]" is told apart from it.
+    found = [(match[1], match[2]) for match in AXIOM_REPORT.finditer(text)]
+    bad = [] if len(found) == len(AXIOM_PHRASE.findall(text)) else ["a malformed axiom report"]
+    names = [name for name, _ in found]
+    wanted = [f"Storage.{t}" for t in theorems]
+    bad += [f"{names.count(w)} axiom reports for {w}" for w in wanted if names.count(w) != 1]
+    bad += [f"a report for the unknown name {n}" for n in sorted(set(names) - set(wanted))]
+    lists = [[a.strip() for a in group.split(",")] for _, group in found if group is not None]
+    if not all(all(entries) for entries in lists):
+        bad.append("an empty axiom entry")
+    listed = {a for entries in lists for a in entries if a}
+    if listed - STANDARD_AXIOMS or "sorryAx" in text:
+        bad.append(f"unexpected axioms: {sorted(listed - STANDARD_AXIOMS)}")
+    return bad
+
+
+def axiom_controls():
+    """The report parser against saved messages, without a proof build."""
+    theorems = ["first", "second", "third"]
+    clean = "'Storage.third' does not depend on any axioms\n"
+    wrapped = "'Storage.first' depends on axioms: [propext,\n Classical.choice,\n Quot.sound]\n"
+    listed = "info: x.lean:3:0: 'Storage.second' depends on axioms: [propext]\n"
+    complete = clean + wrapped + listed
+    require(axiom_problems(complete, theorems) == [], "axiom control: a complete reordered report was refused")
+    refused = {
+        "empty": "",
+        "missing": clean + wrapped,
+        "duplicate": complete + listed,
+        "malformed": clean + wrapped + "'Storage.second' depends on axioms: [propext\n",
+        "substituted": clean + wrapped + listed.replace("Storage.second", "Storage.other"),
+        "foreign axiom": complete.replace("[propext]", "[propext, Lean.ofReduceBool]"),
+        "doubled separator": complete.replace("[propext]", "[propext,,Quot.sound]"),
+        "leading separator": complete.replace("[propext]", "[,propext]"),
+        "trailing separator": complete.replace("[propext]", "[propext,]"),
+        "empty list": complete.replace("[propext]", "[]"),
+    }
+    for name, text in refused.items():
+        require(axiom_problems(text, theorems) != [], f"axiom control: the {name} report was accepted")
 
 
 def run(label, cmd, expect=(0,), timeout=1800):
@@ -118,15 +163,16 @@ run("lean", [".raven/raven", "lean", "prove", "odin/storage/proofs/Storage.lean"
 controls = RUN / "lean-controls"
 controls.mkdir()
 base = proof.replace("end Storage\n", "")
-theorems = re.findall(r"^theorem (\w+)", proof, re.M)
+theorems = re.findall(r"^theorem ([\w']+)", proof, re.M)
 require({"admit_sound", "stop_blocks", "second_start_blocked", "start_sound", "stopped_stays", "owns_spec"}
         <= set(theorems), "a required theorem is missing")
 prints = "".join(f"#print axioms Storage.{t}\n" for t in theorems)
 (controls / "Axioms.lean").write_text(base + "end Storage\n" + prints)
 ok, out = run("lean-axioms", [".raven/raven", "lean", "prove", controls / "Axioms.lean"])
 if ok:
-    names = set(re.findall(r"[A-Za-z_][\w.]*", " ".join(re.findall(r"depends on axioms: \[([^\]]*)\]", out))))
-    require("sorryAx" not in out and names <= STANDARD_AXIOMS, f"unexpected axioms: {sorted(names - STANDARD_AXIOMS)}")
+    problems = axiom_problems(out, theorems)
+    require(not problems, "; ".join(problems))
+axiom_controls()
 for name, (theorem, stmt, tactic) in LEAN_CONTROLS.items():
     (controls / f"{name}.lean").write_text(base + f"theorem {theorem} {stmt} := by\n  {tactic}\nend Storage\n")
     ok, out = run(f"lean-control-{name.lower()}", [".raven/raven", "lean", "prove", controls / f"{name}.lean"],

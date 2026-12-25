@@ -66,6 +66,10 @@ Side :: struct {
 	// A dial may wait for the other turn to have tried the gate.
 	other:        ^Side,
 	in_dial:      u32, // atomic
+	left_dial:    u32, // atomic: the wait in the dial is over
+	meet_steps:   int, // bound of that wait in milliseconds
+	met:          bool, // the other turn tried the gate during this dial
+	blocked:      bool, // and failed to claim it
 	opens, reserves, dials, releases: u32, // atomic
 	refused_slot: u32, // atomic: reserve found the slot busy
 	writes:       int,
@@ -93,7 +97,7 @@ note :: proc(s: ^Side, c: u8) {
 
 @(private = "file")
 side_new :: proc(id: u32) -> Side {
-	return Side{id = id, now = 1000, deadline = 100_000, open_status = .Ok, reserve_status = .Ok}
+	return Side{id = id, now = 1000, deadline = 100_000, open_status = .Ok, reserve_status = .Ok, meet_steps = WAIT_STEPS}
 }
 
 @(private = "file")
@@ -186,14 +190,19 @@ f_dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, htt
 	note(s, 'd')
 	sync.atomic_store(&s.in_dial, 1)
 	if o := s.other; o != nil {
-		// Until the other turn polled the gate three times, or got past a
-		// missing gate and was refused by the busy slot.
-		for _ in 0 ..< WAIT_STEPS {
-			if sync.atomic_load(&o.polls) >= 3 || sync.atomic_load(&o.refused_slot) > 0 {
+		// Until the other turn failed to claim the gate, which its second poll
+		// proves, or got past a missing gate and was refused by the busy slot.
+		for _ in 0 ..< s.meet_steps {
+			polled := sync.atomic_load(&o.polls) >= 2
+			refused := sync.atomic_load(&o.refused_slot) > 0
+			if polled || refused {
+				s.met = true
+				s.blocked = !refused
 				break
 			}
 			time.sleep(time.Millisecond)
 		}
+		sync.atomic_store(&s.left_dial, 1)
 	}
 	if s.dial_error != .None {
 		return {}, s.dial_error, .Dial
@@ -375,24 +384,39 @@ a_failed_dial_keeps_the_gate_until_release_and_supervise :: proc(t: ^testing.T) 
 }
 
 // Also the two-thread case: A holds the gate while B asks, and A's dial only
-// returns after B polled. B may reserve only after A released and supervised.
+// returns after B failed to claim it. B may reserve only after A released and
+// supervised.
 @(private = "file")
 Job :: struct {
-	g: ^Gate,
-	s: ^Side,
+	g:     ^Gate,
+	s:     ^Side,
+	after: ^u32, // atomic, nil to ask at once
 }
 
 @(private = "file")
 job_run :: proc(j: Job) {
+	if j.after != nil {
+		for _ in 0 ..< WAIT_STEPS {
+			if sync.atomic_load(j.after) != 0 {
+				break
+			}
+			time.sleep(time.Millisecond)
+		}
+	}
 	turn(j.g, j.s)
 }
 
+// Runs A, then B once A is in its dial, or with late only after A's wait there is
+// over. Every started thread is joined. False when a turn did not start or the
+// two never met, which is a failure of the setup and says nothing of the gate.
 @(private = "file")
-two_turns :: proc(t: ^testing.T, a, b: ^Side, g: ^Gate) {
+two_turns :: proc(a, b: ^Side, g: ^Gate, late := false) -> bool {
 	a.other = b
-	first := thread.create_and_start_with_poly_data(Job{g, a}, job_run)
-	if !testing.expect(t, first != nil) {
-		return
+	// lifetime: g, a and b are the caller's and both threads are joined before
+	// this returns, so a.left_dial outlives B's wait.
+	first := thread.create_and_start_with_poly_data(Job{g = g, s = a}, job_run)
+	if first == nil {
+		return false
 	}
 	for _ in 0 ..< WAIT_STEPS {
 		if sync.atomic_load(&a.in_dial) != 0 {
@@ -400,12 +424,13 @@ two_turns :: proc(t: ^testing.T, a, b: ^Side, g: ^Gate) {
 		}
 		time.sleep(time.Millisecond)
 	}
-	second := thread.create_and_start_with_poly_data(Job{g, b}, job_run)
+	// lifetime: as for first, after points into the caller's a.
+	second := thread.create_and_start_with_poly_data(Job{g = g, s = b, after = &a.left_dial if late else nil}, job_run)
 	if second != nil {
 		thread.destroy(second) // joins
 	}
 	thread.destroy(first)
-	testing.expect(t, second != nil)
+	return second != nil && a.met
 }
 
 @(test)
@@ -415,7 +440,10 @@ a_waiting_turn_reserves_only_after_a_failed_turn_released :: proc(t: ^testing.T)
 	a, b := side_new(1), side_new(2)
 	a.dial_error = .Connect
 	a.result.fault = .Connect
-	two_turns(t, &a, &b, &g)
+	if !testing.expect(t, two_turns(&a, &b, &g), "setup: the two turns never met") {
+		return
+	}
+	testing.expect(t, a.blocked, "B was not made to wait for the gate")
 	testing.expect_value(t, b.refused_slot, u32(0))
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect(t, b.reserve_order > a.release_order)
@@ -428,11 +456,27 @@ two_turns_never_share_the_trust_slot :: proc(t: ^testing.T) {
 	g: Gate
 	rig_reset(&g)
 	a, b := side_new(1), side_new(2)
-	two_turns(t, &a, &b, &g)
+	if !testing.expect(t, two_turns(&a, &b, &g), "setup: the two turns never met") {
+		return
+	}
+	testing.expect(t, a.blocked, "B was not made to wait for the gate")
 	testing.expect_value(t, a.refused_slot + b.refused_slot, u32(0))
 	testing.expect_value(t, a.fail.err, http.Error.None)
 	testing.expect_value(t, b.fail.err, http.Error.None)
 	testing.expect_value(t, a.dials + b.dials, u32(2))
+	free_gate(t, &g)
+}
+
+// The control of the setup: B asks only after A stopped waiting for it.
+@(test)
+a_late_second_turn_fails_the_setup :: proc(t: ^testing.T) {
+	g: Gate
+	rig_reset(&g)
+	a, b := side_new(1), side_new(2)
+	a.meet_steps = 20
+	testing.expect(t, !two_turns(&a, &b, &g, late = true), "turns that never met were accepted")
+	testing.expect(t, !a.blocked)
+	testing.expect_value(t, b.refused_slot, u32(0))
 	free_gate(t, &g)
 }
 

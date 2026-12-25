@@ -32,6 +32,8 @@ sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import case_selection  # noqa: E402
 
 API = "api.notion.com"
 FILES = "prod-files-secure.s3.us-west-2.amazonaws.com"
@@ -683,8 +685,8 @@ def diagnostics_are_clean(run, case_class):
 
 def run_cases(driver, noko, directory, names=None, cases=None, case_class=Case):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    chosen = case_selection.select(CASES if cases is None else cases, names)
     run = Run(driver, noko, directory)
-    chosen = [f for f in (CASES if cases is None else cases) if names is None or f.__name__ in names]
 
     diagnostics_are_clean(run, case_class)
 
@@ -704,17 +706,26 @@ def run_cases(driver, noko, directory, names=None, cases=None, case_class=Case):
         return case.__name__, error
 
     with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+        results = list(pool.map(one, chosen))
+    failed = {name: error for name, error in results if error is not None}
+    return {**failed, **case_selection.completion(chosen, [name for name, _ in results])}
+
+
+def parse(argv):
+    return case_selection.command(argv, CASES, case_selection.MODES)
 
 
 def main():
-    _, driver, noko, directory, *names = sys.argv[1:]
-    failed = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    case_selection.runner_control(parse, "search", "reads")
+    try:
+        driver, noko, directory, names, chosen = parse(sys.argv[1:])
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failed = run_cases(driver, noko, directory, names)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    sys.exit(case_selection.verdict(chosen, failed))
 
 
 if __name__ == "__main__":

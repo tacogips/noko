@@ -21,6 +21,8 @@ import traceback
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
+sys.path.append(str(ROOT / "tests"))
+import case_selection  # noqa: E402
 PROCESS_LIMIT = 1800
 NOW = 1767323045  # 2026-01-02T03:04:05Z
 
@@ -199,6 +201,18 @@ def search(c):
     c.apple("notes", "search", "--query", "needle", world={**world, "short": True}).failed("CONFLICT", 2)
 
 
+def reordered_notes(c):
+    """A reorder between two events never pairs one note's identifier with another's values."""
+    dates = ["2026-01-01T00:00:00Z", "2026-02-02T00:00:00Z"]
+    for swap in ("moved", "once"):
+        world = notes_world(note("A", "nothing", dates[0]), note("B", "a needle", dates[1]), swap=swap)
+        c.apple("notes", "search", "--query", "needle", world=world).failed("CONFLICT", 2)
+        listed = c.apple("notes", "list", "--folder", "F", world=world).data()["items"]
+        equal(listed, [{"id": "A", "name": "n-A", "modificationDate": "2026-01-01T00:00:00.000Z"},
+                       {"id": "B", "name": "n-B", "modificationDate": "2026-02-02T00:00:00.000Z"}],
+              "a list after a reorder, " + swap)
+
+
 def box(name, subject=None, mailboxes=(), messages=None):
     if messages is None:
         messages = [] if subject is None else [{"id": 1, "subject": subject, "source": "\n"}]
@@ -348,8 +362,8 @@ def shipped(c):
     equal(sorted(os.listdir(c.home)), [], "HOME stays empty")
 
 
-CASES = [transport, calendar, calendar_denied, reminders, notes, search, mail_tree, mail_body, paging, injection,
-         permissions, deadline, output_limit, child_failure, shipped]
+CASES = [transport, calendar, calendar_denied, reminders, notes, search, reordered_notes, mail_tree, mail_body,
+         paging, injection, permissions, deadline, output_limit, child_failure, shipped]
 
 
 class Run:
@@ -361,8 +375,8 @@ class Run:
 
 def run_cases(driver, noko, directory, names=None, cases=None):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    chosen = case_selection.select(cases or CASES, names)
     run = Run(driver, noko, directory)
-    chosen = [f for f in cases or CASES if names is None or f.__name__ in names]
 
     def one(case):
         start = time.monotonic()
@@ -375,18 +389,21 @@ def run_cases(driver, noko, directory, names=None, cases=None):
         return case.__name__, error
 
     with ThreadPoolExecutor(2) as pool:
-        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+        results = list(pool.map(one, chosen))
+    failed = {name: error for name, error in results if error is not None}
+    return {**failed, **case_selection.completion(chosen, [name for name, _ in results])}
 
 
 def main():
-    mode, driver, noko, directory, *names = sys.argv[1:]
-    require(mode == "run", "usage: check.py run <driver> <noko> <dir> [<case>...]")
-    failed = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    try:
+        driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False})
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failed = run_cases(driver, noko, directory, names)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
-    total = len([f for f in CASES if not names or f.__name__ in names])
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed or total == 0 else 0)
+    sys.exit(case_selection.verdict(chosen, failed))
 
 
 if __name__ == "__main__":

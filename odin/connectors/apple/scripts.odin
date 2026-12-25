@@ -126,14 +126,28 @@ const accounts = input.account === null ? app.accounts() : [app.accounts.byId(in
 return accounts.flatMap(a => a.folders().map(x => ({id: str(x.id()), name: str(x.name())})));
 `
 
+// Two events are not one snapshot: the notes can be reordered between them. Only
+// the identifiers are read together for what is returned, and every other value
+// of a row is read from the note of that identifier. A note that left meanwhile
+// is a change.
+@(private)
+NOTE_OF :: `
+const own = read => {
+  try { return read(); } catch (e) {
+    if (e && e.errorNumber === -1728) refuse('changed');
+    throw e;
+  }
+};
+`
+
 // input: folder, offset, first.
 @(private)
-NOTES_LIST :: `
+NOTES_LIST :: NOTE_OF + `
 const notes = Application('Notes').folders.byId(input.folder).notes;
-const ids = notes.id(), names = notes.name(), dates = notes.modificationDate();
-same(ids, names, dates);
-return page(ids.map((_, i) => i), i => ({id: str(ids[i]), name: str(names[i]),
-  modificationDate: dates[i] ? dates[i].toISOString() : null}));
+return page(notes.id(), id => own(() => {
+  const note = notes.byId(id), date = note.modificationDate();
+  return {id: str(id), name: str(note.name()), modificationDate: date ? date.toISOString() : null};
+}));
 `
 
 // input: id, limit.
@@ -145,19 +159,21 @@ if (body.length > input.limit) refuse('too_large');
 return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
-// input: query, offset, first. One event per property instead of one per note.
+// input: query, offset, first. One event reads every body, so no note costs an
+// event unless it is a hit of the page. The position of a body only proposes an
+// identifier: the hit is read again from that note.
 @(private)
-NOTES_SEARCH :: `
+NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
-const ids = notes.id(), names = notes.name(), bodies = notes.body();
-same(ids, names, bodies);
-const hits = [];
-bodies.forEach((body, i) => {
-  const at = typeof body === 'string' ? body.indexOf(input.query) : -1;
-  if (at >= 0) hits.push({i: i, at: at});
-});
-return page(hits, h => ({id: str(ids[h.i]), name: str(names[h.i]),
-  snippet: bodies[h.i].slice(Math.max(0, h.at - 40), h.at + input.query.length + 40)}));
+const ids = notes.id(), bodies = notes.body();
+same(ids, bodies);
+const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
+return page(ids.filter((_, i) => found(bodies[i]) >= 0), id => own(() => {
+  const note = notes.byId(id), body = note.body(), at = found(body);
+  if (at < 0) refuse('changed');
+  return {id: str(id), name: str(note.name()),
+    snippet: body.slice(Math.max(0, at - 40), at + input.query.length + 40)};
+}));
 `
 
 @(private)

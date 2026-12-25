@@ -20,6 +20,7 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("apple_read_check", ROOT / "tests" / "apple_read" / "check.py")
 read = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(read)
+case_selection = read.case_selection
 
 require, equal, iso, NOW = read.require, read.equal, read.iso, read.NOW
 PROCESS_LIMIT = read.PROCESS_LIMIT
@@ -351,14 +352,15 @@ def run_cases(driver, noko, directory, names=None):
 
 
 def main():
-    mode, driver, noko, directory, *names = sys.argv[1:]
-    require(mode == "run", "usage: check.py run <driver> <noko> <dir> [<case>...]")
-    failed = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    try:
+        driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False})
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failed = run_cases(driver, noko, directory, names)
     for name, error in failed.items():
         print(f"--- {name}\n{error}")
-    total = len([f for f in CASES if not names or f.__name__ in names])
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed or total == 0 else 0)
+    sys.exit(case_selection.verdict(chosen, failed))
 
 
 if __name__ == "__main__":

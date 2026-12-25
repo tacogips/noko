@@ -12,6 +12,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import common  # noqa: E402
 import evidence  # noqa: E402
 import run  # noqa: E402
 from pathlib import Path
@@ -22,6 +23,11 @@ CONTROLS = (
     "control/replay-report-mutant-mixed-set-accepted",
     "control/replay-report-modes",
     "control/replay-report-baseline-traces",
+    "control/replay-report-adapter_control-missing",
+    "control/replay-report-baseline-rows",
+    "control/replay-report-steps-below",
+    "control/replay-report-duplicate-witness",
+    "control/replay-report-failing",
 )
 
 
@@ -31,9 +37,10 @@ def passing_report():
     traces = evidence.WITNESSES + len(evidence.SEEDS) * evidence.TRACES
 
     def entry():
-        summary = {"traces": traces, "unexplained": 0, "steps": 1, "failing": []}
+        summary = {"traces": traces, "unexplained": 0, "steps": 4000, "rows": 4000, "failing": []}
         return {
             "baseline": dict(summary),
+            "adapter_control": dict(summary),
             "restored": dict(summary),
             "mutants": {name: {"status": "DETECTED"} for name in evidence.MUTANTS},
         }
@@ -45,7 +52,7 @@ def failed_baseline_report():
     """What replay.py writes when a baseline disagrees: no mutants, no restored."""
     report = passing_report()
     for entry in report["modes"].values():
-        del entry["mutants"], entry["restored"]
+        del entry["mutants"], entry["adapter_control"], entry["restored"]
         entry["baseline"]["unexplained"] = 2
     return report
 
@@ -81,11 +88,13 @@ def gate_replay(report):
 
 
 class DamagedReports(unittest.TestCase):
-    def test_passing_report_yields_three_rejected_copies(self):
+    def test_passing_report_yields_every_rejected_copy(self):
         report = passing_report()
         self.assertEqual(evidence.replay_report(report), [])
         damaged = evidence.damaged_reports(report)
-        self.assertEqual([text for _, text in damaged], ["mutant mixed-set-accepted", "modes", "baseline traces"])
+        self.assertEqual([text for _, text in damaged],
+                         ["mutant mixed-set-accepted", "modes", "baseline traces", "adapter_control missing",
+                          "baseline rows", "steps below", "duplicate witness", "failing"])
         for copy, text in damaged:
             self.assertTrue(any(text in p for p in evidence.replay_report(copy)), text)
         self.assertEqual(evidence.replay_report(report), [])
@@ -108,6 +117,45 @@ class DamagedReports(unittest.TestCase):
             self.assertTrue(any(wanted in p for p in evidence.replay_report(report)), wanted)
             with self.assertRaisesRegex(ValueError, wanted):
                 evidence.damaged_reports(report)
+
+
+class Publishes(common.Gate):
+    """The real gate around a command that exits zero and publishes what the control says."""
+
+    def __init__(self, logs, mode):
+        super().__init__(logs, {})
+        self.mode = mode
+
+    def run(self, name, argv, **kw):
+        out = next((pathlib.Path(str(a)[5:]) for a in argv if str(a).startswith("-out:")), None)
+        if out is not None and self.mode is not None:
+            out.write_text("#!/bin/sh\n")
+            out.chmod(self.mode)
+        return super().run(name, [sys.executable, "-c", "pass"], **kw)
+
+
+class MissingExecutable(unittest.TestCase):
+    def test_a_zero_exit_without_an_executable_fails_the_build_step(self):
+        for name in ("consumer/public-build-none", "control/trace-build"):
+            for mode, ok in ((None, False), (0o600, False), (0o700, True)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    gate = Publishes(pathlib.Path(tmp), mode)
+                    out = pathlib.Path(tmp) / "probe"
+                    out.write_text("stale")
+                    out.chmod(0o700)
+                    self.assertIs(run.build(gate, name, "src", "none", out), ok, (name, mode))
+                    self.assertEqual([(r[0], r[1]) for r in gate.results], [(name, ok)])
+                    self.assertEqual(gate.finish(), 0 if ok else 1, (name, mode))
+
+    def test_an_absent_result_fails_the_verdict_by_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = common.Gate(pathlib.Path(tmp), {})
+            wanted = run.required_results()
+            gate.require(*wanted)
+            for name in wanted[1:]:
+                gate.ok(name, "recorded")
+            self.assertEqual(gate.finish(), 1)
+            self.assertEqual([r[0] for r in gate.results if not r[1]], [wanted[0]])
 
 
 class GateReplay(unittest.TestCase):

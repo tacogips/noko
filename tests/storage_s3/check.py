@@ -33,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
 sys.path.append(str(ROOT / "tests"))
+import case_selection  # noqa: E402
 import job_record  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server  # noqa: E402
@@ -784,11 +785,11 @@ EXCLUSIVE = (destination_drift,)
 def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
     """Runs the cases with at most two commands at once; returns {name: error} of
     the failed ones."""
+    chosen = case_selection.select(CASES, names)
     if record is None:
         with job_record.recording("s3-cases", Path(directory) / "jobs.json") as record:
             return run_cases(driver, noko, directory, names, record, label)
     run = Run(driver, noko, directory, record)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
 
     def one(case, slots=1):
         start = time.monotonic()
@@ -814,7 +815,8 @@ def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
         results = list(pool.map(one, [f for f in chosen if f not in EXCLUSIVE]))
     # These keep one command paused while others run, so each takes both slots.
     results += [one(f, job_record.LIMIT) for f in chosen if f in EXCLUSIVE]
-    return {name: fault for name, fault in results if fault is not None}
+    failed = {name: fault for name, fault in results if fault is not None}
+    return {**failed, **case_selection.completion(chosen, [name for name, _ in results])}
 
 
 # Source rules.
@@ -836,18 +838,24 @@ def source_rules():
     print("source rules hold", flush=True)
 
 
+def parse(argv):
+    return case_selection.command(argv, CASES, case_selection.MODES)
+
+
 def main():
-    mode, *args = sys.argv[1:]
-    if mode == "source":
+    if sys.argv[1:2] == ["source"]:
         source_rules()
         return
-    driver, noko, directory, *names = args
-    failed = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    case_selection.runner_control(parse, "pages", "ranges")
+    try:
+        driver, noko, directory, names, chosen = parse(sys.argv[1:])
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failed = run_cases(driver, noko, directory, names)
     for name, fault in failed.items():
         print(f"--- {name}\n{fault}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failed)} of {total} cases passed")
-    sys.exit(1 if failed else 0)
+    sys.exit(case_selection.verdict(chosen, failed))
 
 
 if __name__ == "__main__":

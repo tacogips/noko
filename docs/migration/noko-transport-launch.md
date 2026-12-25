@@ -208,6 +208,11 @@ both controllers without clamping, artificial delay or weakening the oracle:
   preserving the worker's original `detect_ns`. Claimed reservations exit
   `launch_guard` on `JOB_CLAIMED` without draining, leaving `trust_teardown` as
   the sole timing writer for claimed exchanges.
+* **Expiry at the transfer:** `launch_claim` compares the shorter atomic expiry
+  after it wins `JOB_READY -> JOB_CLAIMED`, and equality has expired. A guard
+  that has not run yet, or a pause across the claim, therefore cannot hand out
+  an expired child. The refused child stays in the slot, the reservation stays
+  untransferred, and `reservation_drop` is its one teardown. Nothing is resolved.
 * **Atomic `Launch_Job.expire_ns`:** Treat `Launch_Job.expire_ns` as atomic to
   eliminate the test-triggered data race between worker reads and test expiry
   updates. Use `sync.atomic_store(&j.expire_ns, 0)` in `job_reset_locked`,
@@ -291,6 +296,10 @@ external network, provider, real trust evaluation or system changes.
   child exit never aborts cleanup or skips `wait()` and exit-code/empty-reply
   assertions. No release fixture branch. Separate injected failures from native
   evidence.
+* The startup stall case needs a measured sample: a `Timeout` with a stall that
+  took hold while `reserve` had not returned, the ordered timings, the bounds
+  and a reaped child. Only an `Ok` status is a scheduling miss and is retried, a
+  fixed number of times. No sample, or any other status, fails.
 * Exercise each allocation and native failure, blocked launch before and
   after PID acquisition, late completion, unused expiry, simultaneous
   reservations, reentry, double claim/release, generation exhaustion,

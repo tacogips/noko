@@ -18,6 +18,10 @@ SEEDS = (12345, 5162887)
 TRACES = 120
 STEPS = 40
 WITNESSES = 44
+# Every trace starts with its initial state, and a witness takes a transition.
+CORPUS = WITNESSES + len(SEEDS) * TRACES
+MIN_STEPS = CORPUS + WITNESSES
+PARTS = ("baseline", "adapter_control", "restored")
 REQUIRED_WITNESSES = ("early_seal_family_failedTest", "stalled_dial_write_reentryTest", "successTest")
 MUTANTS = (
     "mixed-set-accepted", "peer-ignored", "trust-result-ignored", "expiry-after-equality",
@@ -60,26 +64,36 @@ def replay_report(report):
     for name in REQUIRED_WITNESSES:
         if name not in names:
             bad.append(f"witness {name} missing")
+    if len(set(names)) != len(names):
+        bad.append("duplicate witness")
     modes = report.get("modes") or {}
     if tuple(sorted(modes)) != tuple(sorted(MODES)):
         bad.append(f"modes {sorted(modes)}")
-    expected_traces = WITNESSES + len(SEEDS) * TRACES
+    totals = set()  # every part replays the one corpus
     for mode in MODES:
         entry = modes.get(mode) or {}
-        for part in ("baseline", "restored"):
+        for part in PARTS:
             s = entry.get(part)
             if not s:
                 bad.append(f"{mode} {part} missing")
-            elif s.get("unexplained") != 0 or s.get("traces") != expected_traces or not s.get("steps"):
+                continue
+            if s.get("unexplained") != 0 or s.get("traces") != CORPUS:
                 bad.append(f"{mode} {part} traces {s.get('traces')} unexplained {s.get('unexplained')}")
-        base, restored = entry.get("baseline") or {}, entry.get("restored") or {}
-        if base.get("failing") != restored.get("failing"):
-            bad.append(f"{mode} restored verdict differs from the first baseline")
+            steps, rows = s.get("steps"), s.get("rows")
+            totals.add(steps)
+            if not isinstance(steps, int) or steps < MIN_STEPS:
+                bad.append(f"{mode} {part} steps below {MIN_STEPS}: {steps}")
+            if rows != steps:
+                bad.append(f"{mode} {part} rows {rows} of {steps} steps")
+            if s.get("failing") != []:
+                bad.append(f"{mode} {part} failing {s.get('failing')}")
         mutants = entry.get("mutants") or {}
         for name in MUTANTS:
             status = (mutants.get(name) or {}).get("status")
             if status != "DETECTED":
                 bad.append(f"{mode} mutant {name} is {status}")
+    if len(totals) > 1:
+        bad.append(f"step totals differ {sorted(map(str, totals))}")
     return bad
 
 
@@ -110,6 +124,26 @@ def damaged_reports(report):
     cut = copy.deepcopy(report)
     cut["modes"][check_modes.last()]["baseline"]["traces"] -= 1
     out.append((cut, "baseline traces"))
+    uncontrolled = copy.deepcopy(report)
+    del uncontrolled["modes"][check_modes.last()]["adapter_control"]
+    out.append((uncontrolled, "adapter_control missing"))
+    unanswered = copy.deepcopy(report)
+    unanswered["modes"][check_modes.last()]["baseline"]["rows"] -= 1
+    out.append((unanswered, "baseline rows"))
+    stub = copy.deepcopy(report)
+    for entry in stub["modes"].values():
+        for part in PARTS:
+            entry[part].update(steps=1, rows=1)
+    out.append((stub, "steps below"))
+    twice = copy.deepcopy(report)
+    spare = [i for i, n in enumerate(twice["witnesses"]) if n not in REQUIRED_WITNESSES]
+    twice["witnesses"][spare[0]] = twice["witnesses"][spare[1]]
+    out.append((twice, "duplicate witness"))
+    agreed = copy.deepcopy(report)
+    for entry in agreed["modes"].values():
+        for part in PARTS:
+            entry[part]["failing"] = ["successTest"]
+    out.append((agreed, "failing"))
     return out
 
 

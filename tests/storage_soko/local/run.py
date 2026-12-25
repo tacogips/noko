@@ -583,11 +583,15 @@ def cli(tree, verb, g=None, **kw):
     return Host(tree, verb, g, **kw).run()
 
 
-def run_plain(args, noko=None, env=None):
-    p = subprocess.Popen([noko or NOKO, "storage"] + args, stdin=subprocess.DEVNULL,
-                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or host_env(),
-                         close_fds=True)
-    out, err = p.communicate(timeout=60)
+def run_plain(args, noko=None, env=None, sys_=None):
+    sys_ = sys_ or Sys()
+    p = sys_.popen([noko or NOKO, "storage"] + args, stdin=subprocess.DEVNULL,
+                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env or host_env(),
+                   close_fds=True)
+    try:
+        out, err = p.communicate(timeout=60)
+    finally:
+        reap(p)
     return R(p.returncode, out, err)
 
 
@@ -667,8 +671,60 @@ def fixture_run(c, cfg, verb="get", g=None, body=None, **kw):
 
 # ------------------------------------------------------------------------------ cases
 
+class Stalled:
+    """A plain host whose communicate times out. It starts nothing and records the cleanup."""
+
+    class Stream:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    def __init__(self, returncode):
+        self.returncode, self.calls = returncode, []
+        self.stdin, self.stdout, self.stderr = None, self.Stream(), self.Stream()
+
+    def communicate(self, timeout=None):
+        self.calls.append(("communicate", timeout))
+        raise subprocess.TimeoutExpired("noko", timeout)
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.calls.append(("kill", None))
+        self.returncode = -signal.SIGKILL
+
+    def wait(self, timeout=None):
+        self.calls.append(("wait", timeout))
+        return self.returncode
+
+
+def plain_host_timeout_is_reaped(c):
+    """A live host is killed, an exited one is not, and the timeout stays a failure."""
+    for what, code, want in [
+        ("live", None, [("communicate", 60), ("kill", None), ("wait", 10)]),
+        ("exited", 2, [("communicate", 60), ("wait", 10)]),
+    ]:
+        proc = Stalled(code)
+
+        class Starts(Sys):
+            def popen(self, argv, **kw):
+                return proc
+
+        try:
+            run_plain([], noko="stalled", env={}, sys_=Starts())
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            c.ok(False, what + ": the timeout was not reported")
+        c.eq(proc.calls, want, what + ": cleanup calls")
+        c.ok(proc.stdout.closed and proc.stderr.closed, what + ": a stream stayed open")
+
+
 @case
 def usage_help_and_override_flags_start_nothing(c):
+    plain_host_timeout_is_reaped(c)
     for args, why in [
         ([], "no arguments"), (["frobnicate"], "unknown verb"), (["PUT"], "case"),
         (["put"], "no flags"), (["get", "--key", "a/x"], "missing flags"),

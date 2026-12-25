@@ -34,6 +34,10 @@ class Gate:
         self.logs = logs
         self.env = env
         self.results = []  # (name, ok, status, log)
+        self.required = []  # step names that finish must find recorded
+
+    def require(self, *names):
+        self.required.extend(names)
 
     def record(self, name, ok, status, log):
         self.results.append((name, ok, status, log))
@@ -83,6 +87,10 @@ class Gate:
         return self.record(name, True, 0, log)
 
     def finish(self):
+        recorded = {r[0] for r in self.results}
+        for name in self.required:
+            if name not in recorded:
+                self.fail(name, "required evidence was not produced")
         bad = [r for r in self.results if not r[1]]
         print(f"provider-transport gate: {len(self.results) - len(bad)} of {len(self.results)} steps passed", flush=True)
         for name, _, status, log in bad:

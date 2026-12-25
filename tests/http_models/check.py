@@ -330,8 +330,12 @@ def kill(work, name, package, file, old, new, tests, traces):
     edit(tree / "odin" / package / file, old, new)
     # A mutant that does not compile is a failure of the control, not a kill.
     edited = test_binary(tree, package, base / "edited", *defines)
-    code, out, ran = run_tests(edited, tests)
-    expect(code != 0 and ran == len(tests), f"{name}: survived (exit {code}, {ran} tests)\n{out[-2000:]}")
+    # Each named test must fail by itself, so that one cannot stand in for another.
+    # A timeout raises, and a test whose setup failed proves nothing.
+    for test in tests:
+        code, out, ran = run_tests(edited, [test])
+        expect(code != 0 and ran == 1, f"{name}: survived {test} (exit {code}, {ran} tests)\n{out[-2000:]}")
+        expect("setup:" not in out, f"{name}: {test} failed in its setup\n{out[-2000:]}")
 
 
 def no_enter(work):

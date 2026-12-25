@@ -22,6 +22,8 @@ import threading
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/notion_read"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.append(str(ROOT / "tests"))
+import case_selection  # noqa: E402
 import check as base  # noqa: E402
 from check import API, ID, NOTICE, OTHER_ID, TOKEN, NEWER, PNG, PROCESS_LIMIT, VERSION, answer, arguments, equal, require  # noqa: E402
 from fake_notion import Fake  # noqa: E402
@@ -814,13 +816,15 @@ def main():
     if sys.argv[1] == "proofs":
         proofs(sys.argv[2])
         return
-    _, driver, noko, directory, *names = sys.argv[1:]
-    failures = run_cases(driver, noko, directory, names or None)
+    case_selection.self_test()
+    try:
+        driver, noko, directory, names, chosen = case_selection.command(sys.argv[1:], CASES, {"run": False, "case": True})
+    except case_selection.Refused as refusal:
+        sys.exit(f"selection refused: {refusal}")
+    failures = run_cases(driver, noko, directory, names)
     for name, error in failures.items():
         print(f"--- {name}\n{error}")
-    total = len(names) if names else len(CASES)
-    print(f"{total - len(failures)} of {total} cases passed")
-    sys.exit(1 if failures else 0)
+    sys.exit(case_selection.verdict(chosen, failures))
 
 
 if __name__ == "__main__":
