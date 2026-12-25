@@ -63,3 +63,8 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+`odin/connectors/notion` is `noko notion`: reading Notion pages, blocks, files,
+databases and comments over `transport`, with an integration token in the
+`auth` store. It never writes to Notion. The host opens the store and the client
+(`docs/migration/noko-notion-read.md`, `mise run verify:notion-read`).

@@ -176,6 +176,7 @@ Request :: struct {
 	stream_user:     rawptr,
 	cancel:          ^Cancel, // may be nil
 	gzip:            bool, // asks for gzip and returns the body still compressed; the caller must bound the output
+	repeatable:      bool, // a POST that only reads and may be sent again, as a GET may
 }
 
 Delivery :: enum u8 {
@@ -484,7 +485,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 	ctx.gzip = r.gzip
 	ctx.file, ctx.stream, ctx.stream_user = file, r.stream, r.stream_user
 	ctx.follow = limits.redirects > 0
-	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != ""
+	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != "" || r.repeatable
 
 	failure: Failure
 	sent := false

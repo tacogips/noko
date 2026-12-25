@@ -1,0 +1,223 @@
+// The two reads that need more than one request: a child page by its title and
+// the bytes of a Notion-hosted file block.
+package connector_notion
+
+import "core:crypto/hash"
+import "core:encoding/base64"
+import "core:encoding/json"
+import "core:mem"
+import "core:strconv"
+import "core:strings"
+import transport "../transport"
+
+@(private)
+MAX_RESULTS :: 100
+
+// The next cursor of one page of children. out gets the answer when the search
+// ends here; done says so.
+@(private)
+scan_children :: proc(p: ^Plan, body: []u8, out: ^Sink) -> (next: string, done: bool, st: Status) {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	page, parsed := parse_answer(body, mem.dynamic_arena_allocator(&arena))
+	if parsed != .Ok {return "", false, parsed}
+	results, is_array := page["results"].(json.Array)
+	more, is_bool := page["has_more"].(json.Boolean)
+	if !is_array || !is_bool || len(results) > MAX_RESULTS {return "", false, .Bad_Response}
+	for item in results {
+		block, is_block := item.(json.Object)
+		if !is_block {continue}
+		kind, _ := block["type"].(json.String)
+		archived, _ := block["archived"].(json.Boolean)
+		trashed, _ := block["in_trash"].(json.Boolean)
+		child, _ := block["child_page"].(json.Object)
+		title, titled := child["title"].(json.String)
+		if kind != "child_page" || bool(archived) || bool(trashed) || !titled || title != p.title {continue}
+		id, has_id := block["id"].(json.String)
+		if !has_id || !uuid_ok(id) {return "", false, .Bad_Response}
+		put(out, `{"found":true,"id":`)
+		quote(out, id)
+		put(out, "}")
+		return "", true, .Ok
+	}
+	if !bool(more) {
+		put(out, `{"found":false,"id":null}`)
+		return "", true, .Ok
+	}
+	cursor, has_cursor := page["next_cursor"].(json.String)
+	if !has_cursor || cursor == "" {return "", false, .Bad_Response}
+	// The arena ends with this procedure.
+	copied, err := strings.clone(cursor)
+	if err != nil {return "", false, .Memory}
+	return copied, false, .Ok
+}
+
+@(private)
+find_child :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
+	pager: transport.Pager
+	transport.pager_open(&pager, MAX_PAGES, u64(MAX_PAGES) * MAX_BODY)
+	defer transport.pager_close(&pager)
+	cursor: string // owned
+	defer delete(cursor)
+	for {
+		if stopped(s.env) {return fault_of(.Cancelled)}
+		path: Sink
+		defer sink_destroy(&path)
+		put(&path, "blocks/", p.id, "/children?page_size=100")
+		when MUTANT != "cursor_dropped" {
+			if cursor != "" {
+				put(&path, "&start_cursor=")
+				encode_query(&path, cursor)
+			}
+		}
+		if path.failed {return fault_of(.Memory)}
+		resp, f := call(s, false, sink_text(&path), "")
+		defer transport.response_destroy(&resp)
+		if f.status != .Ok {return f}
+		next, done, st := scan_children(p, resp.body, out)
+		if st != .Ok {return fault_of(st)}
+		if done {return fault_of(out.failed ? .Memory : .Ok)}
+		delete(cursor)
+		cursor = next
+		switch transport.pager_advance(&pager, cursor, u64(len(resp.body))) {
+		case .More:
+		case .Limit:  return fault_of(.Scan_Limit)
+		case .Memory: return fault_of(.Memory)
+		case .Cycle, .Done:
+			return fault_of(.Bad_Response)
+		}
+	}
+}
+
+// Only a Notion-hosted file address: https, one of two buckets, no user, no
+// fragment and no path that another reader could take apart differently.
+trusted_file_url :: proc(url: string) -> bool {
+	if !strings.has_prefix(url, "https://") {return false}
+	for i in 0 ..< len(url) {
+		c := url[i]
+		if c < 0x21 || c > 0x7e || c == '#' || c == '\\' {return false}
+	}
+	rest := url[len("https://"):]
+	slash := strings.index_byte(rest, '/')
+	if slash < 0 {return false}
+	authority := strings.trim_suffix(rest[:slash], ":443")
+	shared := authority == "s3.us-west-2.amazonaws.com"
+	if !shared && authority != "prod-files-secure.s3.us-west-2.amazonaws.com" {return false}
+	path := rest[slash:]
+	if query := strings.index_byte(path, '?'); query >= 0 {path = path[:query]}
+	if strings.contains(path, "..") {return false}
+	for i in 0 ..< len(path) - 2 {
+		if path[i] != '%' {continue}
+		high, low := path[i + 1], path[i + 2] | 0x20
+		if (high == '2' && (low == 'f' || low == 'e')) || (high == '5' && low == 'c') {return false}
+	}
+	return !shared || strings.has_prefix(path, "/secure.notion-static.com/")
+}
+
+// The type of an image by its first bytes, "" when unknown.
+image_type :: proc(data: []u8) -> string {
+	text := string(data)
+	switch {
+	case strings.has_prefix(text, "\x89PNG\r\n\x1a\n"):
+		return "image/png"
+	case strings.has_prefix(text, "\xff\xd8\xff"):
+		return "image/jpeg"
+	case strings.has_prefix(text, "GIF87a"), strings.has_prefix(text, "GIF89a"):
+		return "image/gif"
+	case len(text) >= 12 && text[:4] == "RIFF" && text[8:12] == "WEBP":
+		return "image/webp"
+	}
+	return ""
+}
+
+// The address of the file of exactly the requested block. Borrowed from arena.
+@(private)
+file_address :: proc(p: ^Plan, body: []u8, allocator: mem.Allocator) -> (string, Status) {
+	block, st := parse_answer(body, allocator)
+	if st != .Ok {return "", st}
+	object, _ := block["object"].(json.String)
+	kind, _ := block["type"].(json.String)
+	id, _ := block["id"].(json.String)
+	wanted := p.op.kind == .Download_Image ? "image" : "file"
+	same := uuid_same(id, p.id)
+	when MUTANT == "block_unchecked" {
+		same = true
+	}
+	if object != "block" || kind != wanted || !same {return "", .Not_A_File}
+	node, _ := block[wanted].(json.Object)
+	source, _ := node["type"].(json.String)
+	if source != "file" {return "", .External_File}
+	file, _ := node["file"].(json.Object)
+	url, has_url := file["url"].(json.String)
+	if !has_url || !trusted_file_url(url) {return "", .Download_Failed}
+	return url, .Ok
+}
+
+// The file request carries no credential.
+@(private)
+fetch_file :: proc(env: ^Env, url: string) -> (transport.Response, Fault) {
+	resp, failure := transport.perform(env.client, {
+		method = .GET,
+		url = url,
+		headers = {{"User-Agent", USER_AGENT}},
+		limits = read_limits(MAX_FILE),
+		cancel = env.cancel,
+	})
+	f := fault_of(.Ok)
+	if failure.code != .None {
+		f = classify(failure.code, failure.status, failure.retry_after, "", nil, "", 0)
+		// The address came from Notion, so a refused one is no mistake of the user.
+		if f.status == .Invalid_Argument {f = fault_of(.Download_Failed)}
+		// An answer that was not a 2xx is a failed download, whatever it was.
+		if failure.status != 0 && (failure.status < 200 || failure.status >= 300) && f.status != .Cancelled && f.status != .Memory {
+			f = fault_of(.Download_Failed)
+			f.http_status = failure.status
+		}
+	} else if resp.status < 200 || resp.status >= 300 || len(resp.body) == 0 {
+		f = fault_of(.Download_Failed)
+		f.http_status = resp.status
+	}
+	return resp, f
+}
+
+@(private)
+download_block :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	url: string // borrowed from arena
+	{
+		resp, f := call(s, false, p.path, "")
+		defer transport.response_destroy(&resp)
+		if f.status != .Ok {return f}
+		st: Status
+		url, st = file_address(p, resp.body, mem.dynamic_arena_allocator(&arena))
+		if st != .Ok {return fault_of(st)}
+	}
+	file, f := fetch_file(s.env, url)
+	defer transport.response_destroy(&file)
+	if f.status != .Ok {return f}
+	content := ""
+	if p.op.kind == .Download_Image {
+		content = image_type(file.body)
+		if content == "" {return fault_of(.Not_A_File)}
+	}
+	encoded, err := base64.encode(file.body)
+	if err != nil {return fault_of(.Memory)}
+	defer delete(encoded)
+	digest: [32]u8
+	hash.hash_bytes_to_buffer(.SHA256, file.body, digest[:])
+	hex: [64]u8
+	for b, i in digest {
+		hex[2 * i], hex[2 * i + 1] = HEX_LOWER[b >> 4], HEX_LOWER[b & 15]
+	}
+	if aerr := reserve(&out.b.buf, len(out.b.buf) + len(encoded) + 1024); aerr != nil {return fault_of(.Memory)}
+	number: [24]u8
+	put(out, `{"blockId":`)
+	quote(out, p.id)
+	put(out, `,"byteCount":`, strconv.write_int(number[:], i64(len(file.body)), 10))
+	if content != "" {put(out, `,"contentType":"`, content, `"`)}
+	put(out, `,"dataBase64":"`, encoded, `","sha256":"`, string(hex[:]), `"}`)
+	return fault_of(out.failed ? .Memory : .Ok)
+}

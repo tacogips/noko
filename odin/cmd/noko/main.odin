@@ -670,6 +670,7 @@ main :: proc() {
 		os.exit(gmail.process_main(args[2:]))
 	}
 	if len(args) >= 2 && args[1] == "google" {os.exit(google_main(args[2:]))}
+	if len(args) >= 2 && args[1] == "notion" {os.exit(notion_main(args[2:]))}
 	// Public web pages and feeds: public addresses only, no credential, untrusted text.
 	if len(args) >= 2 && args[1] == "web" {
 		os.exit(web.process_main(args[2:]))
