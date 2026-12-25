@@ -257,10 +257,12 @@ def limits(case):
 
 
 def stores(case):
-    message = "installed plugin stores are not supported yet"
+    message = "the installed plugin store is unsafe or invalid"
     for scope, root in (("user", case.home), ("project", case.cwd)):
         plugins = root / ".noko/plugins"
         plugins.mkdir(parents=True)
+        # A store directory that others may read is refused whatever it holds.
+        plugins.chmod(0o755)
         require(case.ids("--scope", scope) == BUILTINS, "an empty directory is no store")
         other = "project" if scope == "user" else "user"
         for name, data in ((".registry.lock", ""), ("registry.json", '{"records":[{"enabled":false}]}')):
@@ -339,7 +341,8 @@ def registry(case):
     require("managed/mail" in case.ids(*pick), "a valid empty index succeeds")
     first.unlink()
     (case.cwd / "reg/packages").mkdir()
-    case.refused("unpacked package registries are not supported yet", *pick)
+    # An empty unpacked registry adds nothing and hides no later source.
+    require(case.ids(*pick) == sorted(BUILTINS + ["later/mail", "managed/mail"]), ("unpacked", case.ids(*pick)))
     (case.cwd / "reg/packages").rmdir()
     first.write_text(saved)
     require(case.ids(*pick) == every, "restore")

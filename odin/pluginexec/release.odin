@@ -18,6 +18,30 @@ SIGNING_DOMAIN :: "noko-plugin-release-v1\n"
 
 ANY_TARGET :: "any"
 
+@(private)
+MAX_VERSION_BYTES :: 64
+
+// Official plugin IDs. Only the registry `default` may publish them.
+@(private, rodata)
+RESERVED_IDS := [?]string {
+	"anydoc", "gmail", "google-analytics", "google-calendar", "google-document-ocr", "google-documents",
+	"google-marketing", "google-service", "instagram", "meta-marketing", "notion", "pdf", "resend", "s3",
+	"thread", "tiktok-business", "web", "webhooky", "wrike", "x", "youtube",
+}
+
+// The registry that trusts only the built-in publisher keys. The built-in list
+// is empty, as in the Rust version, so no release of it is accepted yet.
+@(private)
+OFFICIAL_REGISTRY :: "default"
+
+@(private)
+reserved_id :: proc(id: string) -> bool {
+	for name in RESERVED_IDS {
+		if name == id {return true}
+	}
+	return false
+}
+
 // Strings are owned by arena. Release with destroy_release.
 Release :: struct {
 	registry_id:      string,
@@ -207,6 +231,8 @@ read_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8, ou
 	if !has_serial || serial < 0 || !has_manifest || !has_signatures {return .Invalid}
 	if len(manifest) > MAX_RELEASE_MANIFEST || out.plugin_id != plugin || !reg.valid_id(plugin) {return .Invalid}
 	if out.registry_id != registry_id {return .Registry_Mismatch}
+	if registry_id != OFFICIAL_REGISTRY && reserved_id(plugin) {return .Registry_Mismatch}
+	if len(out.version) > MAX_VERSION_BYTES {return .Invalid}
 	when ODIN_ARCH == .arm64 {
 		host :: "macos-aarch64"
 	} else {
@@ -225,7 +251,9 @@ read_release :: proc(data: []u8, plugin, registry_id: string, keys: [][32]u8, ou
 	manifest_pin := strings.concatenate({"sha256:", out.manifest_sha256}, allocator)
 	archive_pin := strings.concatenate({"sha256:", out.archive_sha256}, allocator)
 	message := signing_message(out.registry_id, out.plugin_id, out.version, out.target, manifest_pin, archive_pin, out.catalog_serial, allocator)
-	if !verified_signature(signatures, keys, message, &out.signature_sha256) {return .Untrusted}
+	// Enrolled keys never speak for the official registry.
+	trusted := registry_id == OFFICIAL_REGISTRY ? nil : keys
+	if !verified_signature(signatures, trusted, message, &out.signature_sha256) {return .Untrusted}
 	return .None
 }
 

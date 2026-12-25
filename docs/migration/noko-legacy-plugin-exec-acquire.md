@@ -1,3 +1,5 @@
+> Installed stores, unpacked registries and HTTPS catalogs: see `noko-plugin-catalog.md`, which replaces the limits below.
+
 # Legacy plugin acquisition, node install, action and command execution
 
 Revision against historical Rust `a5e62e1a` and independent base `87cbcbec`.

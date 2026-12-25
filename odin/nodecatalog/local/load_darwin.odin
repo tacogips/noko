@@ -61,8 +61,7 @@ load_side :: proc(c: ^nc.Collector, side: nc.Side, base: string, total: ^int) ->
 	}
 	defer posix.close(root)
 	if c.request.action == .List {
-		detected := detect_store(root) or_return
-		nc.store_decision(c.request.action, detected) or_return
+		load_installed(c, root, base, total) or_return
 	}
 	source: nc.Source = side == .User ? .User_Workflow : .Project_Workflow
 	for owner in ([]string{".noko", ".riela"}) {
@@ -79,21 +78,22 @@ load_side :: proc(c: ^nc.Collector, side: nc.Side, base: string, total: ^int) ->
 	return .None
 }
 
-// Either store file signals an installed store.
+// Either store file signals an installed store. A directory with neither is
+// not one.
 @(private)
-detect_store :: proc(root: posix.FD) -> (detected: bool, err: nc.Error) {
+load_installed :: proc(c: ^nc.Collector, root: posix.FD, base: string, total: ^int) -> nc.Error {
 	dir, found := open_chain(root, {".noko", "plugins"}) or_return
 	if !found {
-		return false, .None
+		return .None
 	}
 	defer posix.close(dir)
 	for name in ([]string{".registry.lock", "registry.json"}) {
 		_, present := stat_name_mode(dir, name) or_return
 		if present {
-			return true, .None
+			return load_store(c, dir, base, total)
 		}
 	}
-	return false, .None
+	return .None
 }
 
 @(private)

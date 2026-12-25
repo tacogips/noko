@@ -3,6 +3,7 @@
 package pluginexec_local
 
 import "base:runtime"
+import transport "../../connectors/transport"
 
 EXIT_OK :: 0
 EXIT_FAILURE :: 1
@@ -14,6 +15,7 @@ Env :: struct {
 	xdg_config_home: string,
 	cwd:             string,
 	executable:      string, // path of the running noko binary
+	transport:       ^transport.Test_Setup, // Test only. No command fills it; the gate checks this.
 }
 
 // out and diagnostic are owned. Release with destroy_result.

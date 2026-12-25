@@ -135,15 +135,15 @@ tiers_and_protected_directories :: proc(t: ^testing.T) {
 	testing.expect(t, !protected_cwd("/p/work", "/h", "/h/.noko/plugins", "", "/opt/noko"))
 }
 
-@(test)
-release_needs_the_enrolled_signature :: proc(t: ^testing.T) {
+// One signed release of `plugin` in `registry` and the key that signed it.
+@(private = "file")
+signed_index :: proc(t: ^testing.T, registry, plugin: string, keys: ^[1][32]u8) -> []u8 {
 	seed: [32]u8
 	for &b, i in seed {b = u8(i + 1)}
 	private: ed25519.Private_Key
 	testing.expect(t, ed25519.private_key_set_bytes(&private, seed[:]))
 	public: ed25519.Public_Key
 	ed25519.public_key_set_priv(&public, &private)
-	keys := [1][32]u8{}
 	ed25519.public_key_bytes(&public, keys[0][:])
 
 	manifest := "id = \"demo\"\n"
@@ -153,33 +153,56 @@ release_needs_the_enrolled_signature :: proc(t: ^testing.T) {
 	archive := strings.repeat("a", 64, context.temp_allocator)
 	pinned_manifest := strings.concatenate({"sha256:", digest}, context.temp_allocator)
 	pinned_archive := strings.concatenate({"sha256:", archive}, context.temp_allocator)
-	message := signing_message("local", "demo", "1.0.0", "any", pinned_manifest, pinned_archive, 5, context.temp_allocator)
+	message := signing_message(registry, plugin, "1.0.0", "any", pinned_manifest, pinned_archive, 5, context.temp_allocator)
 	signature: [64]u8
 	ed25519.sign(&private, transmute([]u8)message, signature[:])
 	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"registry":{"id":"local"},"packages":[{"name":"demo","archiveURL":"http://127.0.0.1:1/a","archiveSHA256":"`)
-	strings.write_string(&b, pinned_archive)
-	strings.write_string(&b, `","pluginRelease":{"registryId":"local","pluginId":"demo","version":"1.0.0","target":"any","manifestSHA256":"`)
-	strings.write_string(&b, pinned_manifest)
-	strings.write_string(&b, `","archiveSHA256":"`)
-	strings.write_string(&b, pinned_archive)
-	strings.write_string(&b, `","catalogSerial":5,"manifest":"id = \"demo\"\n","signatures":[{"keyId":"`)
-	strings.write_string(&b, key_id)
-	strings.write_string(&b, `","algorithm":"ed25519","signature":"`)
+	for part in ([]string {
+		`{"registry":{"id":"`, registry, `"},"packages":[{"name":"`, plugin,
+		`","archiveURL":"http://127.0.0.1:1/a","archiveSHA256":"`, pinned_archive,
+		`","pluginRelease":{"registryId":"`, registry, `","pluginId":"`, plugin,
+		`","version":"1.0.0","target":"any","manifestSHA256":"`, pinned_manifest,
+		`","archiveSHA256":"`, pinned_archive,
+		`","catalogSerial":5,"manifest":"id = \"demo\"\n","signatures":[{"keyId":"`, key_id,
+		`","algorithm":"ed25519","signature":"`,
+	}) {
+		strings.write_string(&b, part)
+	}
 	digits := "0123456789abcdef"
 	for byte in signature {
 		strings.write_byte(&b, digits[byte >> 4])
 		strings.write_byte(&b, digits[byte & 15])
 	}
 	strings.write_string(&b, `"}]}}]}`)
-	index := transmute([]u8)strings.to_string(b)
+	return transmute([]u8)strings.to_string(b)
+}
 
+@(test)
+release_needs_the_enrolled_signature :: proc(t: ^testing.T) {
+	keys: [1][32]u8
+	index := signed_index(t, "local", "demo", &keys)
 	release, status := verify_release(index, "demo", "local", keys[:])
 	testing.expect_value(t, status, Release_Error.None)
 	testing.expect_value(t, release.catalog_serial, u64(5))
 	destroy_release(&release)
 	other := [1][32]u8{}
 	refused, untrusted := verify_release(index, "demo", "local", other[:])
+	destroy_release(&refused)
+	testing.expect_value(t, untrusted, Release_Error.Untrusted)
+}
+
+@(test)
+official_names_are_reserved :: proc(t: ^testing.T) {
+	keys: [1][32]u8
+	// Correctly signed by the enrolled key, so only the name rule can refuse it.
+	mail := signed_index(t, "local", "gmail", &keys)
+	reserved, mismatch := verify_release(mail, "gmail", "local", keys[:])
+	destroy_release(&reserved)
+	testing.expect_value(t, mismatch, Release_Error.Registry_Mismatch)
+
+	// The enrolled key does not speak for the registry `default`.
+	official := signed_index(t, "default", "gmail", &keys)
+	refused, untrusted := verify_release(official, "gmail", "default", keys[:])
 	destroy_release(&refused)
 	testing.expect_value(t, untrusted, Release_Error.Untrusted)
 }
