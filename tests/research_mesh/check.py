@@ -25,6 +25,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests"))
+import owned  # noqa: E402
 import verdicts  # noqa: E402
 RUN = Path(sys.argv[1]).resolve()
 SEED = Path(sys.argv[2]).resolve()
@@ -33,7 +34,8 @@ ONLY = os.environ.get("NOKO_RESEARCH_MESH_CASES", "")
 TOKEN = "0123456789abcdef0123456789abcdef"
 FINDINGS = "The cache entry was never invalidated."
 PLAN = "Inspect the cache log"
-FIXTURE = (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text(encoding="utf-8")
+# The fixture ends by the files of its own HOME (owned.FIXTURE_PRELUDE).
+FIXTURE = owned.FIXTURE_PRELUDE + (ROOT / "odin/flowrun/tests/claude_fixture.py").read_text(encoding="utf-8")
 LIMIT = 120.0
 
 failures = []
@@ -91,12 +93,13 @@ def drone_rows(store):
         con.close()
 
 
-def kill_fixtures(home):
-    for launch in launches_of(home):
-        try:
-            os.kill(launch["pid"], signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+def close_fixtures(home):
+    """Ends the fixtures of one HOME for good. No PID of the log is signalled."""
+    try:
+        (home / "closed").touch()
+        owned.wait_unlocked(home)
+    except (OSError, owned.RaceFailed) as error:
+        check(False, "fixture cleanup", repr(error))
 
 
 # --- Research --------------------------------------------------------------
@@ -129,6 +132,8 @@ class Research:
         self.env = module.Env(name)
         self.binary = binary
         self.agent_home = self.env.root / "agenthome"
+        # The environment's fixture, with the owned end of its processes.
+        self.env.agent.write_text(f"{interpreter_head()}\n{FIXTURE}", encoding="utf-8")
         self.store = self.env.root / "home" / ".noko" / "nokoapp" / "drones"
 
     def script(self, rules, default):
@@ -223,10 +228,8 @@ def r4(module, binary, label):
         check(len(drone) == 1 and gone(drone[0]["pid"]), f"R4 the agent is gone {label}")
         check(r.threads() == [], f"R4 no thread {label}")
     finally:
-        if child.poll() is None:
-            child.kill()
-            child.wait()
-        kill_fixtures(r.agent_home)
+        owned.reap([child], grace=0.0)
+        close_fixtures(r.agent_home)
 
 
 def r5(module, binary, label):
@@ -306,18 +309,22 @@ class Node:
     def close(self):
         for server in self.servers:
             server.kill()
-        kill_fixtures(self.agent_home)
+        close_fixtures(self.agent_home)
 
 
 class Server:
     def __init__(self, binary, args, env, cwd):
         self.process = subprocess.Popen([str(binary), *args], env=env, cwd=cwd, stdin=subprocess.DEVNULL,
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        line = self.process.stdout.readline().strip()
-        if not line.startswith("listening 127.0.0.1:"):
-            self.kill()
-            raise AssertionError(f"server did not listen: {line!r} {self.process.stderr.read()[:1500]}")
-        self.port = int(line.rsplit(":", 1)[1])
+        owned.reap_at_exit(self.process)
+
+        def ready(process):
+            line = owned.read_line(process.stdout, LIMIT).decode().strip()
+            if not line.startswith("listening 127.0.0.1:"):
+                raise AssertionError(f"server did not listen: {line!r}")
+            self.port = int(line.rsplit(":", 1)[1])
+
+        owned.started(self.process, ready)
 
     def raw(self, data):
         with socket.create_connection(("127.0.0.1", self.port), timeout=30) as sock:
@@ -357,9 +364,11 @@ class Server:
             return None
 
     def kill(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+        owned.reap([self.process], grace=0.0)
+
+    def crash(self):
+        """SIGKILL with no chance to cancel or settle anything."""
+        owned.crash(self.process)
 
 
 def m1(node, label):
@@ -397,7 +406,7 @@ def m3(node, label):
     first = node.serve()
     first.submit("t-1", "Wait")
     check(wait(lambda: (node.agent_home / "launch-wait").exists()), f"M3 the agent started {label}")
-    first.kill()
+    first.crash()
     second = node.serve()
     value = second.terminal("t-1")
     check(value.get("terminal_status") == "Unknown" and value.get("reason") == "owner_lost",

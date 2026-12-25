@@ -8,11 +8,14 @@ user data is used.
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -22,6 +25,7 @@ sys.path.append(str(HERE / "specialist_serve"))
 import owned  # noqa: E402
 import race_verdict  # noqa: E402
 import seam_guard  # noqa: E402
+import services_agent  # noqa: E402
 import verdicts  # noqa: E402
 from verdicts import Rejected  # noqa: E402
 
@@ -175,6 +179,17 @@ class Race(unittest.TestCase):
                 winner, why = race_verdict.judge(replies, WANTS)
                 self.assertIsNone(winner, replies)
                 self.assertIn("nor a refusal", why, replies)
+
+    def test_a_transfer_coding_beside_the_length_is_refused(self):
+        for coding in (b"Transfer-Encoding: chunked", b"tRaNsFeR-EnCoDiNg: identity"):
+            winner, loser = (r.replace(b"\r\n\r\n", b"\r\n" + coding + b"\r\n\r\n", 1) for r in (FIRST, STALE))
+            for replies, wants in (([winner, STALE], WANTS), ([STALE, winner], WANTS[::-1]),
+                                   ([FIRST, loser], WANTS), ([loser, FIRST], WANTS[::-1])):
+                with self.subTest(coding=coding, replies=replies):
+                    index, why = race_verdict.judge(replies, wants)
+                    self.assertIsNone(index)
+                    self.assertIn("Transfer-Encoding", why)
+            self.assertEqual(race_verdict.judge([FIRST, STALE], WANTS), (0, None))
 
     def test_a_missing_or_unreadable_reply_is_not_the_losing_write(self):
         for loser in (None, b"", b"not http", reply("<garbage>"), STALE[:-1], reply(b"\xff"),
@@ -452,6 +467,346 @@ def fixture(marker):
 
 class Injected(Exception):
     pass
+
+
+def writes(keep, out, then="time.sleep(300)"):
+    """A child that writes out to stdout and then runs then."""
+    return child(keep, f"import sys, time; sys.stdout.write({out!r}); sys.stdout.flush(); {then}",
+                 stdin=subprocess.DEVNULL)
+
+
+class Readiness(unittest.TestCase):
+    """The capped line reader and the ownership of a child that starts."""
+
+    def assert_reaped(self, process):
+        self.assertIsNotNone(process.returncode)
+        self.assertTrue(process.stdout.closed and process.stderr.closed)
+
+    def refused(self, out, why, read, then="time.sleep(300)", seconds=60.0):
+        with Fallback() as keep:
+            process = writes(keep, out, then)
+            with self.assertRaisesRegex(owned.NotReady, why) as caught:
+                owned.started(process, lambda p: owned.read_line(p.stdout, seconds, limit=4096))
+            self.assertEqual(caught.exception.read, read)
+            self.assert_reaped(process)
+
+    def test_a_stall_an_oversized_line_and_an_early_end_are_bounded(self):
+        # The stall has one byte and no end of line.
+        self.refused("x", "no line", b"x", seconds=20.0)
+        self.refused("a" * 5000, "longer than 4096", b"a" * 4096)
+        self.refused("ab", "end of output", b"ab", then="sys.exit(0)")
+
+    def test_a_line_that_cannot_be_judged_leaves_no_child(self):
+        def port(process):
+            return json.loads(owned.read_line(process.stdout, 60.0))["port"]
+
+        for out, error in (("not json\n", ValueError), ('{"ready":true}\n', KeyError)):
+            with self.subTest(out=out), Fallback() as keep:
+                process = writes(keep, out)
+                with self.assertRaises(error):
+                    owned.started(process, port)
+                self.assert_reaped(process)
+
+    def test_the_output_behind_the_line_is_not_taken(self):
+        with Fallback() as keep:
+            process = writes(keep, "ready\nrest one\nrest two\n", "sys.exit(0)")
+            self.assertEqual(owned.started(process, lambda p: owned.read_line(p.stdout, 60.0)), b"ready\n")
+            self.assertEqual(owned.settle(process).out, b"rest one\nrest two\n")
+
+    def host(self, keep, out, then="time.sleep(300)"):
+        """A synthetic one-shot host: it takes its secret, writes out and runs then."""
+        return child(keep, f"import sys, time; sys.stdin.read(); sys.stdout.write({out!r}); sys.stdout.flush(); {then}",
+                     stdin=subprocess.PIPE)
+
+    def test_a_host_that_cannot_be_used_is_reaped_before_the_caller_goes_on(self):
+        url = "http://127.0.0.1:{}/graphql\n"
+        for out, then, why in (
+                ("h", "time.sleep(300)", "no line"),
+                ("a" * 5000, "time.sleep(300)", "longer than 4096"),
+                ("http://127.0.0.1:8", "sys.exit(0)", "end of output"),
+                ("listening\n", "time.sleep(300)", "not a loopback URL"),
+                (url.format(0), "time.sleep(300)", "not a loopback URL"),
+                (url.format(70000), "time.sleep(300)", "not a loopback URL")):
+            for refusable in (False, True):
+                with self.subTest(out=out[:20], refusable=refusable), Fallback() as keep:
+                    process = self.host(keep, out, then)
+                    got = owned.announce(process, b"secret\n", refusable, seconds=20.0)
+                    self.assertIsNone(got.port)
+                    self.assertIn(why, got.failure)
+                    self.assertEqual(got.line, out[:4096])
+                    self.assertIsNotNone(got.left.code)
+                    self.assert_reaped(process)
+
+    def test_only_a_refusable_host_may_end_without_an_announcement(self):
+        for refusable in (True, False):
+            with self.subTest(refusable=refusable), Fallback() as keep:
+                process = self.host(keep, "", "sys.stderr.write('refused'); sys.exit(1)")
+                got = owned.announce(process, b"secret\n", refusable, seconds=60.0)
+                self.assertIsNone(got.port)
+                if refusable:
+                    self.assertIsNone(got.failure)
+                    left = owned.settle(process)
+                    self.assertEqual((left.code, left.out, left.err), (1, b"", b"refused"))
+                else:
+                    self.assertIn("end of output", got.failure)
+                    self.assertEqual(got.left.err, b"refused")
+                    self.assert_reaped(process)
+
+    def test_an_announced_host_keeps_what_follows_and_a_failed_exchange_reaps_it(self):
+        with Fallback() as keep:
+            process = self.host(keep, "http://127.0.0.1:65535/graphql\ntail\n", "sys.exit(0)")
+            got = owned.announce(process, b"secret\n", seconds=60.0)
+            self.assertEqual((got.line, got.port, got.failure), ("http://127.0.0.1:65535/graphql\n", 65535, None))
+            self.assertEqual(owned.settle(process).out, b"tail\n")
+        with Fallback() as keep:
+            process = self.host(keep, "http://127.0.0.1:1/graphql\n")
+            self.assertEqual(owned.announce(process, b"secret\n", seconds=60.0).port, 1)
+            with self.assertRaises(Injected) as caught:
+                with owned.exchanging(process):
+                    raise Injected()
+            self.assertIsNotNone(caught.exception.left.code)
+            self.assert_reaped(process)
+
+    def test_a_ready_line_in_a_log_follows_notices_or_fails_in_time(self):
+        ready = b'{"ready":true}'
+        schedules = b'{"ready"'
+        with tempfile.TemporaryDirectory() as scratch, Fallback() as keep:
+            log = Path(scratch) / "log"
+            process = child(keep, SLEEP)
+            tail = b"d" * 9000 + b"\n"
+            log.write_bytes(b"notice\n" * 2000 + ready + b"\n" + tail)
+            before = log.read_bytes()
+            seen = Reads(log)
+            self.assertEqual(owned.wait_line(seen, process, schedules, 60.0), ready)
+            self.assertEqual(log.read_bytes(), before)
+            # Bounded reads, one after another, and none behind the ready line.
+            self.assertLessEqual(max(seen.sizes), 4096)
+            self.assertLessEqual(sum(seen.got), len(before) - len(tail) + 4096)
+            # Without a prefix the first line is the answer.
+            self.assertEqual(owned.wait_line(log, process, seconds=60.0), b"notice")
+            exact = b'{"ready"' + b"x" * (4096 - 9)
+            log.write_bytes(exact + b"\n")
+            self.assertEqual(owned.wait_line(log, process, schedules, 60.0), exact)
+            for over in (exact + b"x\n", b"a" * 4096, b"a" * 5000 + b"\n" + ready + b"\n"):
+                log.write_bytes(over)
+                with self.assertRaisesRegex(owned.NotReady, "longer than"):
+                    owned.wait_line(log, process, schedules, 60.0)
+            log.write_bytes(b'{"rea')
+            with self.assertRaisesRegex(owned.NotReady, "no ready line"):
+                owned.wait_line(log, process, schedules, 0.2)
+
+            def finish():
+                time.sleep(0.3)
+                with log.open("ab") as out:
+                    out.write(b'dy":true}\n')
+
+            writer = threading.Thread(target=finish)
+            log.write_bytes(b'{"rea')
+            writer.start()
+            try:
+                self.assertEqual(owned.wait_line(log, process, schedules, 60.0), ready)
+            finally:
+                writer.join(60)
+            log.write_bytes(b"notice\n")
+            process.kill()
+            process.wait(timeout=60)
+            with self.assertRaisesRegex(owned.NotReady, "exited"):
+                owned.wait_line(log, process, schedules, 60.0)
+
+
+    def test_a_server_that_has_ended_is_not_ready_however_complete_its_line(self):
+        ready = b'{"ready":true,"port":12345,"probe_token":"fixture"}'
+
+        # What the schedules harness does with a new server.
+        def prepare(log):
+            def judge(process):
+                info = json.loads(owned.wait_line(log, process, b'{"ready"', 60.0, live=True))
+                return info["ready"], info["port"], info["probe_token"]
+
+            return judge
+
+        with tempfile.TemporaryDirectory() as scratch:
+            log = Path(scratch) / "log"
+            log.write_bytes(b"notice\n" + ready + b"\ntail\n")
+            with Fallback() as keep:
+                process = writes(keep, '{"stopped":true}\n', "sys.exit(0)")
+                process.wait(timeout=60)
+                with self.assertRaisesRegex(owned.NotReady, "exited 0") as caught:
+                    owned.started(process, prepare(log))
+                self.assertEqual(caught.exception.left.code, 0)
+                self.assert_reaped(process)
+            with Fallback() as keep:
+                process = child(keep, SLEEP)
+                self.assertEqual(owned.started(process, prepare(log)), (True, 12345, "fixture"))
+                self.assertIsNone(process.returncode)
+                self.assertEqual(log.read_bytes(), b"notice\n" + ready + b"\ntail\n")
+
+
+class Reads:
+    """A log that only allows bounded reads in order, and records them."""
+
+    def __init__(self, path):
+        self.path, self.sizes, self.got = path, [], []
+
+    def open(self, mode, buffering):
+        owner, stream = self, self.path.open(mode, buffering=buffering)
+
+        class Handle:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_):
+                stream.close()
+
+            def read(self, size):
+                assert 0 < size, size
+                owner.sizes.append(size)
+                chunk = stream.read(size)
+                owner.got.append(len(chunk))
+                return chunk
+
+        return Handle()
+
+
+class Crash(unittest.TestCase):
+    """owned.crash, the deliberate end of a server."""
+
+    def test_it_sends_kill_and_nothing_before_it(self):
+        with Fallback() as keep:
+            process = child(keep, SLEEP)
+            with mock.patch.object(process, "send_signal", wraps=process.send_signal) as sent:
+                self.assertEqual(owned.crash(process).code, -signal.SIGKILL)
+                self.assertEqual(sent.call_args_list, [mock.call(signal.SIGKILL)])
+            self.assertTrue(process.stdout.closed and process.stderr.closed)
+
+    def test_an_early_exit_and_a_late_drain_are_failures(self):
+        with Fallback() as keep:
+            process = child(keep, "pass")
+            process.wait(timeout=60)
+            with self.assertRaisesRegex(owned.RaceFailed, "ended before the crash"):
+                owned.crash(process)
+        with Fallback() as keep:
+            process = child(keep, SLEEP)
+            late = [subprocess.TimeoutExpired("drain", 1.0), (b"", b"")]
+            with mock.patch.object(process, "communicate", side_effect=late):
+                with self.assertRaisesRegex(owned.RaceFailed, "not a clean crash"):
+                    owned.crash(process)
+
+
+class Services_Agent(unittest.TestCase):
+    """The offline agent of the events and schedules gates."""
+
+    def box(self, scratch):
+        folder = Path(scratch) / "box.one"
+        record = folder / "record"
+        record.mkdir(parents=True)
+        return folder, record
+
+    def start(self, keep, folder, record, *argv):
+        claude = services_agent.install(folder, record)
+        keep.homes.append(record)
+        asked = folder / "prompt"
+        asked.write_text('{"message":{"content":[{"text":"synthetic"}]}}\n')
+        with asked.open("rb") as stdin:
+            return keep.register(subprocess.Popen([str(claude), *argv], stdin=stdin, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.PIPE))
+
+    def test_it_reports_the_model_it_was_given_and_no_other(self):
+        self.assertIn("\nuser=fixture-model\n", services_agent.settings())
+        for model in ("fixture-model", "another-fixture"):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as scratch, Fallback() as keep:
+                folder, record = self.box(scratch)
+                left = owned.settle(self.start(keep, folder, record, "--model", model))
+                self.assertEqual(left.code, 0, left)
+                frames = [json.loads(line) for line in left.out.splitlines()]
+                self.assertEqual(frames[0]["model"], model)
+                self.assertEqual(list(frames[-1]["modelUsage"]), [model])
+        with tempfile.TemporaryDirectory() as scratch, Fallback() as keep:
+            folder, record = self.box(scratch)
+            left = owned.settle(self.start(keep, folder, record))
+            self.assertEqual((left.code, left.out), (96, b""))
+
+    def test_a_held_fixture_ends_by_its_folder_and_no_pid_is_signalled(self):
+        with tempfile.TemporaryDirectory() as scratch, Fallback() as keep:
+            folder, record = self.box(scratch)
+            (record / "mode").write_text("hold")
+            # A PID of an earlier start that may belong to anything by now.
+            (record / "ledger").write_text(json.dumps({"prompt": "old", "argv": [], "pid": os.getpid()}) + "\n")
+            ledger = record / "ledger"
+            first = ledger.read_text()
+            held = self.start(keep, folder, record, "--model", "fixture-model")
+            deadline = time.monotonic() + 60
+            while ledger.read_text() == first and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertIsNone(held.poll())
+            with mock.patch.object(os, "kill") as kill:
+                services_agent.close_below(Path(scratch))
+                self.assertEqual(kill.call_args_list, [])
+            self.assertEqual(held.wait(timeout=60), 143)
+            owned.wait_unlocked(record, limit=5.0)
+            # A start after the end does nothing: no second launch is recorded.
+            after = ledger.read_text()
+            late = owned.settle(self.start(keep, folder, record, "--model", "fixture-model"))
+            self.assertEqual((late.code, ledger.read_text()), (143, after))
+
+    def test_a_woken_fixture_replies_and_a_transient_end_allows_the_next(self):
+        with tempfile.TemporaryDirectory() as scratch, Fallback() as keep:
+            folder, record = self.box(scratch)
+            (record / "mode").write_text("hold")
+            held = self.start(keep, folder, record, "--model", "fixture-model")
+            owned.wait_marker(record / "ledger", held, limit=60.0)
+            services_agent.wake(record, held.pid)
+            left = owned.settle(held)
+            self.assertEqual(left.code, 0, left)
+            self.assertEqual(json.loads(left.out.splitlines()[-1])["result"], "answer")
+            services_agent.end(record)
+            (record / "mode").unlink()
+            self.assertEqual(owned.settle(self.start(keep, folder, record, "--model", "fixture-model")).code, 0)
+
+
+class Private_Fixture(unittest.TestCase):
+    """scripts/private_fixture.py with a stub in the place of a test binary."""
+
+    STUB = ("import os, pathlib, sys, time; print(os.environ['TMPDIR']); "
+            "assert os.environ['TMPDIR'] == os.environ['TMP'] == os.environ['TEMP'] == os.getcwd(); "
+            "print(sys.argv[1], flush=True); time.sleep(float(sys.argv[3])); sys.exit(int(sys.argv[2]))")
+
+    def test_an_exit_a_timeout_and_a_count_mismatch_are_told_apart(self):
+        user = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, capture_output=True,
+                              timeout=30).stdout.decode().strip()
+        script = HERE.parent / "scripts" / "private_fixture.py"
+        # said, exit of the stub, pause, expected count, wrapper exit, child status, timed out, reason
+        cases = (("Finished 7 tests", "0", "0", 7, 0, "0", "false", "command exit 0, 7 tests"),
+                 ("Finished 7 tests", "7", "0", 7, 7, "7", "false", "command exit 7"),
+                 ("Finished 2 tests", "0", "0", 7, 3, "0", "false", "the output does not report 7 finished tests"),
+                 ("Finished 2 tests", "0", "300", 2, 124, "-9", "true", "ran longer than 20 seconds"))
+        # Below the user temporary directory, whose ancestors pass the check.
+        with tempfile.TemporaryDirectory(dir=os.path.realpath(user)) as scratch:
+            base = Path(scratch).resolve()
+            for number, (said, code, pause, tests, want, child_status, timed_out, reason) in enumerate(cases):
+                with self.subTest(number=number):
+                    log = base / f"{number}.log"
+                    done = python(script, "--log", log, "--tests", tests, "--chdir", "--root", base / "root",
+                                  "--timeout", "20", "--", sys.executable, "-B", "-c", self.STUB, said, code, pause)
+                    text = log.read_text()
+                    self.assertEqual(done.returncode, want, (done.stdout, done.stderr))
+                    self.assertEqual(text.splitlines()[-1],
+                                     f"private_fixture: child={child_status} timeout={timed_out} exit={want} "
+                                     f"reason={reason}")
+                    fixture = Path(text.splitlines()[0].removeprefix("fixture "))
+                    self.assertTrue(fixture.is_relative_to(base / "root"), fixture)
+                    self.assertIn(f"\n{fixture}\n{said}\n", text)
+            log = base / "absent.log"
+            done = python(script, "--log", log, "--tests", "1", "--root", base / "root", "--", base / "absent")
+            self.assertEqual(done.returncode, 127, done.stdout)
+            self.assertIn("child=none timeout=false exit=127 reason=command not started", log.read_text())
+            open_root = base / "open"
+            open_root.mkdir()
+            open_root.chmod(0o777)
+            done = python(script, "--log", base / "open.log", "--tests", "1", "--root", open_root / "root", "--",
+                          sys.executable, "-B", "-c", "print('Finished 1 test')")
+            self.assertEqual(done.returncode, 2, done.stdout)
+            self.assertIn(b"others can write", done.stderr)
 
 
 class Launched(unittest.TestCase):

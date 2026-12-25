@@ -1,6 +1,7 @@
 """Verdict of the replies to work control writes.
 
-A confirmation is one completely framed HTTP 200 reply whose body is strict
+A confirmation is one completely framed HTTP 200 reply of one Content-Length
+and no transfer coding, whose body is strict
 UTF-8 JSON with unique keys, no errors and the six string fields of the
 confirmed handover, in the order of the selection and with the expected values.
 Of two competing writes exactly one is confirmed and the other is the
@@ -40,6 +41,9 @@ def framed(response):
         name, colon, value = line.partition(b":")
         if not colon:
             return None, "a header without a colon"
+        # A fixed length reply has no transfer coding: the two framings conflict.
+        if name.strip().lower() == b"transfer-encoding":
+            return None, "a Transfer-Encoding header"
         if name.lower() == b"content-length":
             lengths.append(value.strip())
     if len(lengths) != 1 or not re.fullmatch(rb"[0-9]{1,9}", lengths[0]):

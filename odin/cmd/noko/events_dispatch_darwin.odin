@@ -280,7 +280,8 @@ ees_dispatch :: proc(
 		}
 	} else {
 		rendered: bool
-		pairs, rendered = evs.render_template(&run.config.doc, rule.template, events, envelope, allocator)
+		limits := evs.Template_Limits{bindings = ph.MAX_INPUT_BINDINGS, bytes = ph.MAX_INPUT_BYTES}
+		pairs, rendered = evs.render_template(&run.config.doc, rule.template, events, envelope, limits, allocator)
 		if !rendered {
 			return ees_refused("invalid input template")
 		}
@@ -381,6 +382,12 @@ ees_dispatch :: proc(
 		return ees_refused(evs.agent_verdict_reason(verdict))
 	}
 
+	// The run lives only in this process. The identifier names it in the
+	// receipt, and is made before anything runs.
+	local_id := ees_join({"local-", receipt_id[len(evs.RECEIPT_PREFIX):]}, allocator)
+	if local_id == "" {
+		return ees_refused("workflow admission failed")
+	}
 	runtime_profile := ph.runtime_caps(false, inputs)
 	config := fr.Run_Config{run_id = 1, max_steps = fr.MAX_BUDGET, deadline_ms = fr.DEFAULT_DEADLINE_MS}
 	// This plan has no agent step, so the driver needs no worker callbacks.
@@ -394,10 +401,5 @@ ees_dispatch :: proc(
 	if result.code != .None {
 		return ees_refused("workflow cancelled" if result.code == .Cancelled else "workflow execution failed")
 	}
-	// The run lives only in this process. The identifier names it in the receipt.
-	return {
-		outcome = .Dispatched,
-		detail = ees_join({"local-", receipt_id[len(evs.RECEIPT_PREFIX):]}, allocator),
-		access = .None,
-	}
+	return {outcome = .Dispatched, detail = local_id, access = .None}
 }

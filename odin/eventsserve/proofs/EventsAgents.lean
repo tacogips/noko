@@ -93,6 +93,17 @@ theorem last_wins (log : List (Nat × Kind)) (key : Nat) :
   · simp [state, List.filter_append]
   · simp
 
+/-- A log takes `length` more bytes only up to the size a reader accepts.
+Mirrors `log_fits`. -/
+def fits (size length limit : Nat) : Bool :=
+  decide (size ≤ limit) && decide (length ≤ limit - size)
+
+theorem accepted_append_fits (size length limit : Nat) (h : fits size length limit = true) :
+    size + length ≤ limit := by
+  simp [fits] at h
+  omega
+
+#print axioms accepted_append_fits
 #print axioms launch_needs_grant
 #print axioms launch_within_limit
 #print axioms no_agents_in_process

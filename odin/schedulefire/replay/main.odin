@@ -29,6 +29,7 @@ Op :: enum u8 {
 	Pass,
 	Settle_Ok,
 	Settle_Busy,
+	Settle_Locked,
 	Run_Ends,
 }
 
@@ -38,6 +39,7 @@ OPS := [Op]string {
 	.Pass        = "pass",
 	.Settle_Ok   = "settleOk",
 	.Settle_Busy = "settleBusy",
+	.Settle_Locked = "settleLocked",
 	.Run_Ends    = "runEnds",
 }
 
@@ -191,6 +193,10 @@ apply_step :: proc(r: ^Run, a: Action) -> bool {
 	case .Settle_Busy:
 		r.now = a.now
 		sf.settle(&r.state, &r.spec, BASE + a.now, true)
+		r.act, r.second = .None, 0
+	case .Settle_Locked:
+		// The host makes no production call; the next pass shows what was kept.
+		r.now = a.now
 		r.act, r.second = .None, 0
 	case .Run_Ends:
 		if r.active == 0 {return false}

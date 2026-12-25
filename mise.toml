@@ -5328,12 +5328,8 @@ for mode in $check_modes; do
   odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$RAVEN_RUN_DIR/cmd-tests-$mode"
   for row in "2:$preflight" "7:$pass"; do
     count="${row%%:*}"; names="${row#*:}"
-    # The pass tests open a job store, whose root may not lie below a directory that others can write.
-    fixture=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)noko-pass.XXXXXXXX")
-    out=$(TMPDIR="$fixture" "$RAVEN_RUN_DIR/cmd-tests-$mode" -tests:"$names" 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
-    rm -rf "$fixture"
+    # The pass tests open a job store, so each selection gets a private fixture.
+    python -B scripts/private_fixture.py --log "$RAVEN_RUN_DIR/cmd-tests-$mode-$count.log" --tests "$count" -- "$RAVEN_RUN_DIR/cmd-tests-$mode" -tests:"$names"
   done
 done
 python -B tests/specialist_serve/check.py "$check_noko"
@@ -5367,13 +5363,8 @@ for mode in $check_modes; do
   mkdir "$d/$mode"
   for row in specialist:20 specialisthost:25 specialistcli:9 connectors/matrix:7 connectors/registry:2; do
     package="${row%:*}"; count="${row#*:}"; name=$(basename "$package")
-    fixture=$(mktemp -d "$d/$mode/$name-fixture.XXXXXXXX")
     # open_store refuses a root below a directory that others can write.
-    if [ "$package" = specialisthost ]; then fixture=$(mktemp -d "$(getconf DARWIN_USER_TEMP_DIR)noko-matrix.XXXXXXXX"); fi
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
-    if [ "$package" = specialisthost ]; then rm -rf "$fixture"; fi
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    python -B scripts/private_fixture.py --log "$d/$mode/$name-tests.log" --tests "$count" --chdir -- odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$name-tests"
   done
   odin build tests/matrix/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   python -B tests/matrix/check.py run "$d/$mode/driver" "$check_noko" "$d/$mode/run"

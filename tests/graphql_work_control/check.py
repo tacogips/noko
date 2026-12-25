@@ -39,7 +39,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import socket
 import subprocess
 import sys
@@ -264,23 +263,11 @@ class Host:
         # Unbuffered, so that reading the URL line takes nothing from the drain.
         self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=subprocess.PIPE, env=ENV, cwd=RUN, bufsize=0)
-        try:
-            self.announce(tok)
-        except BaseException as error:
-            [left] = owned.reap([self.proc], grace=0.0)
-            LEAKS.append((tok, (left.out + left.err).decode("utf-8", "replace")))
-            error.add_note(f"host exit {left.code}, cleanup {left.errors}")
-            raise
-
-    def announce(self, tok):
-        self.proc.stdin.write(tok.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+        owned.reap_at_exit(self.proc)
+        self.line, self.port, failure, self.left = owned.announce(self.proc, tok.encode() + b"\n")
+        if failure:
+            LEAKS.append((tok, (self.left.out + self.left.err).decode("utf-8", "replace")))
+            check(False, f"host start: {failure}")
 
     def raw(self, data, timeout=15, read=True):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
@@ -315,7 +302,7 @@ class Host:
     def finish(self, timeout=30):
         """(exit code, rest of stdout, stderr). The code is None for a host that
         had to be killed."""
-        ended = owned.settle(self.proc, timeout)
+        ended = self.left or owned.settle(self.proc, timeout)
         rest = ended.out.decode("utf-8", "replace")
         err = ended.err.decode("utf-8", "replace")
         LEAKS.append((self.token, self.line + rest + err))
@@ -335,7 +322,12 @@ def serve(binary, board, args, send, label, ok_codes=(0, 1)):
     if not check(host.port is not None, f"{label}: no announced URL: {host.line!r}"):
         host.finish(5)
         return None, None
-    reply = send(host)
+    try:
+        with owned.exchanging(host.proc):
+            reply = send(host)
+    except BaseException as error:
+        LEAKS.append((host.token, host.line + (error.left.out + error.left.err).decode("utf-8", "replace")))
+        raise
     code, out, err = host.finish()
     gone = False
     try:
@@ -596,6 +588,21 @@ def expiry(binary, label):
     check(b.show(t1)["managed"] is None, f"{label}: an expired grant enrolled the task")
 
 
+def conflicting_framing(replies, wants, winner_index, label):
+    """The real pair is judged again with a transfer coding beside the length of
+    one reply, the winner's and then the loser's, in both writer orders."""
+    for who, changed in (("winner", winner_index), ("loser", 1 - winner_index)):
+        head, end, body = replies[changed].partition(b"\r\n\r\n")
+        pair = list(replies)
+        pair[changed] = head + b"\r\ntRaNsFeR-EnCoDiNg: Chunked" + end + body
+        for order in ((0, 1), (1, 0)):
+            original = race_verdict.judge([replies[i] for i in order], [wants[i] for i in order])
+            check(original == (order.index(winner_index), None), f"{label}: the real pair in order {order}: {original}")
+            index, why = race_verdict.judge([pair[i] for i in order], [wants[i] for i in order])
+            check(index is None and why is not None,
+                  f"{label}: conflicting framing of the {who} passed in order {order}")
+
+
 def race(binary, label):
     b = Board(binary, f"race-{label}")
     t1, _ = b.task("race task")
@@ -634,6 +641,7 @@ def race(binary, label):
     check(all(code in (0, 1) for code in exits), f"{label}: race exits {exits}")
     if winner_index is None:
         return
+    conflicting_framing(replies, wants, winner_index, label)
     m = b.show(t1)["managed"]
     winner = (first, second)[winner_index]
     check(m is not None and m["head"] == entry_of(winner[0], winner[1]) and int(m["generation"]) == 1, f"{label}: board does not hold the winner")

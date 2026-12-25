@@ -63,10 +63,17 @@ Ees_Schedules :: struct {
 	lock_tried:          time.Tick,
 	refreshed:           time.Tick,
 	said:                bit_set[Ees_Notice], // each line is printed once until its cause ends
+	// Only tests set these: a fixed clock.
+	// lifetime: clock_user is owned by the test and outlives the schedules.
+	clock:               proc(user: rawptr) -> i64,
+	clock_user:          rawptr,
 }
 
 @(private = "file")
-ees_now_second :: proc() -> i64 {
+ees_now_second :: proc(s: ^Ees_Schedules) -> i64 {
+	if s.clock != nil {
+		return s.clock(s.clock_user)
+	}
 	return time.to_unix_nanoseconds(time.now()) / 1_000_000_000
 }
 
@@ -375,7 +382,7 @@ ees_schedules_open :: proc(server: ^Ees_Server) -> (reason: string, exit: int) {
 	s := &server.schedules
 	opts := server.run.opts
 	s.rows = make([dynamic]Ees_Schedule, context.allocator)
-	now := ees_now_second()
+	now := ees_now_second(s)
 	s.watched = now - 1
 	if opts.routine_store != "" && !ees_absolute(opts.routine_store) {
 		return "--routine-store must be an absolute path", 2
@@ -418,9 +425,9 @@ ees_schedules_close :: proc(s: ^Ees_Schedules) {
 
 // The members of a routine payload, in the order a workflow is offered them.
 @(private = "file")
-ees_routine_payload :: proc(row: ^Ees_Schedule, second, fired_at: i64, out: ^[dynamic]u8) {
+ees_routine_payload :: proc(row: ^Ees_Schedule, second, fired_at: i64, out: ^evs.Writer) {
 	r := row.routine.record
-	member :: proc(out: ^[dynamic]u8, name, value: string) {
+	member :: proc(out: ^evs.Writer, name, value: string) {
 		evs.put(out, `,"`)
 		evs.put(out, name)
 		evs.put(out, `":`)
@@ -467,7 +474,7 @@ ees_offer_event :: proc(
 ) {
 	config := server.run.config
 	rules := config.rules[:]
-	payload := make([dynamic]u8, allocator)
+	payload := evs.writer(allocator)
 	if row.source >= 0 {
 		source_id = config.sources[row.source].id
 		evs.put(&payload, "{}")
@@ -490,7 +497,7 @@ ees_offer_event :: proc(
 			return
 		}
 		rules = rule
-		ees_routine_payload(row, second, ees_now_second(), &payload)
+		ees_routine_payload(row, second, ees_now_second(&server.schedules), &payload)
 	}
 	key: [32]u8
 	text, keyed := oc.event_key(second, key[:])
@@ -498,19 +505,19 @@ ees_offer_event :: proc(
 		return
 	}
 	event_id = strings.clone(text, allocator)
-	events, parsed := evs.parse(payload[:], allocator)
-	if !parsed || event_id == "" {
+	events, parsed := evs.parse(payload.bytes[:], allocator)
+	if payload.failed || !parsed || event_id == "" {
 		return
 	}
 	envelope := evs.Envelope{source_id = source_id, event_id = event_id, occurred_at = second, payload = 0}
-	rendered := make([dynamic]u8, allocator)
+	rendered := evs.writer(allocator)
 	evs.render_envelope(&events, envelope, &rendered)
-	if evs.admit_envelope(envelope, source_id, len(rendered)) != .Ok {
+	if rendered.failed || evs.admit_envelope(envelope, source_id, len(rendered.bytes)) != .Ok {
 		return
 	}
 	// Runs started while this is set belong to the schedule.
 	server.run.agents.tag = row.tag
-	items, _, result := ees_process(&server.run, rules, &events, envelope, string(rendered[:]), allocator)
+	items, _, result := ees_process(&server.run, rules, &events, envelope, string(rendered.bytes[:]), allocator)
 	server.run.agents.tag = 0
 	for item in items {
 		fresh ||= !item.duplicate
@@ -523,7 +530,7 @@ ees_hand_over :: proc(server: ^Ees_Server, at: int, second: i64, allocator: mem.
 	// rows do not move until the next refresh.
 	row := &server.schedules.rows[at]
 	done, fresh, source_id, event_id, ok := ees_offer_event(server, row, second, allocator)
-	now := ees_now_second()
+	now := ees_now_second(&server.schedules)
 	if !ok {
 		ees_schedule_say("a scheduled occurrence could not be built and was dropped")
 		sf.settle(&row.state, &row.spec, now, false)
@@ -538,6 +545,9 @@ ees_hand_over :: proc(server: ^Ees_Server, at: int, second: i64, allocator: mem.
 		}
 	case .Busy:
 		sf.settle(&row.state, &row.spec, now, true)
+	case .Contended:
+	// Another writer held the log. The occurrence stays current without waiting
+	// for a slot, and a later pass offers it again.
 	case .Stopped:
 	// No receipt was written and the loop ends.
 	case .Log_Failed:
@@ -581,7 +591,7 @@ ees_schedules_pass :: proc(server: ^Ees_Server, allocator: mem.Allocator) {
 	if server.tracker.stopped || hookintake.stop_requested() || (len(s.rows) == 0 && s.store == "") {
 		return
 	}
-	now := ees_now_second()
+	now := ees_now_second(s)
 	if time.tick_since(s.lock_tried) >= EES_REFRESH {
 		ees_locks(server, now, allocator)
 	}

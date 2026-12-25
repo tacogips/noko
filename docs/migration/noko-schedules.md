@@ -418,6 +418,7 @@ ees_schedules_close :: proc(s: ^Ees_Schedules)
 |---|---|
 | `Ok` | `settle(busy = false)`. If any item is not a duplicate: `fired += 1` and `evs.limit_step` |
 | `Busy` | `settle(busy = true)`. The same event id is offered again when a slot is free; settled rules answer as duplicates |
+| `Contended` | no `settle`: another writer held the receipt log. The occurrence stays current, without waiting for a slot, and a later pass offers it again under the overlap rule. `fired` and `--limit` are unchanged |
 | `Stopped` | leave the state; the loop ends. No receipt was written |
 | `Log_Failed` | `settle(busy = false)` and one line with source and event id. It is not repeated, because an agentless run may already have finished |
 

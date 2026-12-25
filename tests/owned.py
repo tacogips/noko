@@ -6,13 +6,24 @@ never depends on the cleanup of another, and it raises nothing: what went wrong
 is returned, so that the primary failure is kept. No PID that was read from a
 file is signalled. tests/verdicts_test.py is its own control.
 """
+import atexit
 import collections
+import contextlib
 import fcntl
+import os
+import re
+import select
+import signal
 import subprocess
 import threading
 import time
 
 LIMIT = 60.0
+# The longest line a child announces itself with, its LF included.
+LINE_LIMIT = 4096
+# One read of a growing log.
+READ_BYTES = 4096
+URL_LINE = re.compile(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})/graphql\n")
 
 # code is None only if the child could not be reaped.
 Ended = collections.namedtuple("Ended", "out err code timed_out errors")
@@ -20,6 +31,153 @@ Ended = collections.namedtuple("Ended", "out err code timed_out errors")
 
 class RaceFailed(Exception):
     """A racing writer or a launched fixture did not start, finish or return."""
+
+
+class NotReady(RaceFailed):
+    """A child did not announce itself with one complete line in time. read is
+    what was taken from its pipe or log, so that no output is lost. ended means
+    that the output ended."""
+
+    def __init__(self, why, read=b"", ended=False):
+        super().__init__(f"{why}, read {read[:200]!r}")
+        self.read = read
+        self.ended = ended
+
+
+def read_line(stream, seconds=20.0, limit=LINE_LIMIT):
+    """One line of a child's pipe, LF included, under one deadline. It reads a
+    byte at a time, so what follows the line stays in the pipe. The stream must
+    not have been read through its own buffer before."""
+    descriptor = stream.fileno()
+    deadline = time.monotonic() + seconds
+    line = bytearray()
+    while len(line) < limit:
+        left = deadline - time.monotonic()
+        if left <= 0 or not select.select([descriptor], [], [], left)[0]:
+            raise NotReady(f"no line in {seconds} seconds", bytes(line))
+        byte = os.read(descriptor, 1)
+        if not byte:
+            raise NotReady("end of output before a line", bytes(line), ended=True)
+        line += byte
+        if byte == b"\n":
+            return bytes(line)
+    raise NotReady(f"a line longer than {limit} bytes", bytes(line))
+
+
+def wait_line(path, process, prefix=None, seconds=60.0, limit=LINE_LIMIT, live=False):
+    """The first complete line of the growing log of a running process, or with
+    prefix the first one that starts with it, without its LF. Each byte is read
+    once, and nothing behind the selected line is judged. The log stays as it is.
+    With live the process must still run when the line is selected: an exit, also
+    with status zero, is a failure however complete the line is."""
+    deadline = time.monotonic() + seconds
+    line = bytearray()
+    with path.open("rb", buffering=0) as log:
+        while True:
+            # Before the read, so that what was written before the exit is seen.
+            ended = process.poll() is not None
+            chunk = log.read(READ_BYTES)
+            start = 0
+            while start < len(chunk):
+                end = chunk.find(b"\n", start)
+                stop = len(chunk) if end < 0 else end + 1
+                line += chunk[start:stop]
+                start = stop
+                # Without its LF a line of limit bytes cannot fit any more.
+                if len(line) > limit or (end < 0 and len(line) == limit):
+                    raise NotReady(f"a line longer than {limit} bytes", bytes(line[:limit]))
+                if end < 0:
+                    break
+                if prefix is None or line.startswith(prefix):
+                    # Asked now, so that an exit during a read is seen too.
+                    if live and process.poll() is not None:
+                        raise NotReady(f"process exited {process.returncode} before it was ready", bytes(line))
+                    return bytes(line[:-1])
+                line.clear()
+            if time.monotonic() >= deadline:
+                raise NotReady(f"no ready line in {seconds} seconds", bytes(line))
+            if not chunk:
+                if ended:
+                    raise NotReady(f"process exited {process.returncode} before it was ready", bytes(line))
+                time.sleep(0.02)
+
+
+def started(process, prepare):
+    """Returns prepare(process), which feeds a new child and judges what it
+    announces. A child whose start fails is ended, reaped and its pipes closed
+    before the failure goes on; the failure carries what it left as left."""
+    try:
+        return prepare(process)
+    except BaseException as error:
+        [left] = reap([process], grace=0.0)
+        error.add_note(evidence("start", left))
+        error.left = left
+        raise
+
+
+# failure is None for a usable host and for an allowed refusal; left is the
+# Ended of a host that was already reaped.
+Announced = collections.namedtuple("Announced", "line port failure left")
+
+
+def announce(process, secret, refusable=False, seconds=20.0):
+    """Feeds a new one-shot host its secret and reads the loopback URL that it
+    announces. A host that stalls, ends inside the line, writes too much or
+    names no usable URL is ended, reaped and closed before this returns. With
+    refusable, an end of output without a byte is no failure: the port is None
+    and the caller judges the exit and both streams."""
+    def read(child):
+        child.stdin.write(secret)
+        child.stdin.close()
+        try:
+            line = read_line(child.stdout, seconds)
+        except NotReady as error:
+            if refusable and error.ended and not error.read:
+                return "", None
+            raise
+        found = URL_LINE.fullmatch(line)
+        if found is None or int(found.group(1)) > 65535:
+            raise NotReady("not a loopback URL", line)
+        return line.decode(), int(found.group(1))
+
+    try:
+        line, port = started(process, read)
+    except NotReady as error:
+        return Announced(error.read.decode("utf-8", "replace"), None, str(error), error.left)
+    return Announced(line, port, None, None)
+
+
+@contextlib.contextmanager
+def exchanging(process):
+    """Ends, reaps and closes the child if what is done with it raises. The
+    failure goes on and carries what the child left."""
+    try:
+        yield
+    except BaseException as error:
+        [left] = reap([process], grace=0.0)
+        error.add_note(evidence("exchange", left))
+        error.left = left
+        raise
+
+
+def crash(process, limit=LIMIT):
+    """Ends a running child as a crash does: SIGKILL with nothing before it,
+    then drain, reap and close. Raises if it had ended before, did not die of
+    that signal or could not be cleaned up."""
+    if process.poll() is not None:
+        [left] = reap([process], grace=0.0)
+        raise RaceFailed("ended before the crash: " + evidence("child", left))
+    process.kill()
+    ended = settle(process, limit)
+    if ended.timed_out or ended.errors or ended.code != -signal.SIGKILL:
+        raise RaceFailed("not a clean crash: " + evidence("child", ended))
+    return ended
+
+
+def reap_at_exit(process):
+    """Owns a child until the harness ends, however it ends. A child that was
+    already collected is left alone."""
+    atexit.register(reap, [process], 0.0)
 
 
 def guarded(errors, what, action):

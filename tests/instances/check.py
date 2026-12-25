@@ -14,7 +14,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import socket
 import subprocess
 import sys
@@ -122,16 +121,13 @@ class Host:
         self.proc = subprocess.Popen(world.argv("serve", rest, profile, scope), stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=ENV, cwd=world.base,
                                      bufsize=0)
-        try:
-            self.proc.stdin.write(stdin if stdin is not None else self.token.encode() + b"\n")
-            self.proc.stdin.close()
-            ready = select.select([self.proc.stdout], [], [], 20)[0]
-            self.line = self.proc.stdout.readline().decode() if ready else ""
-        except BaseException:
-            owned.reap([self.proc], grace=0.0)
-            raise
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
+        owned.reap_at_exit(self.proc)
+
+        secret = stdin if stdin is not None else self.token.encode() + b"\n"
+        # Given stdin, the frame is wrong and the host is expected to refuse it.
+        self.line, self.port, failure, self.left = owned.announce(self.proc, secret, refusable=stdin is not None)
+        if failure:
+            check(False, f"host start: {failure}")
 
     def send(self, raw, read=True):
         s = socket.create_connection(("127.0.0.1", self.port), timeout=15)
@@ -164,7 +160,7 @@ class Host:
         return "\r\n".join(lines).encode() + b"\r\n\r\n" + body
 
     def finish(self):
-        ended = owned.settle(self.proc, 30)
+        ended = self.left or owned.settle(self.proc, 30)
         STREAMS.append((ended.out + ended.err).decode("utf-8", "replace"))
         check(not ended.errors, f"host cleanup: {ended.errors}")
         check(not ended.timed_out, "a one-shot host never exited")
@@ -176,7 +172,12 @@ def exchange(world, mode, send, definition=None, **where):
     if not check(host.port is not None, f"no announced URL: {host.line!r}"):
         host.finish()
         return None, {}
-    reply = send(host)
+    try:
+        with owned.exchanging(host.proc):
+            reply = send(host)
+    except BaseException as error:
+        STREAMS.append((error.left.out + error.left.err).decode("utf-8", "replace"))
+        raise
     host.finish()
     try:
         socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
@@ -476,7 +477,8 @@ def lost_replies(w):
     body = {"query": 'mutation { updateWorkflowInstance(identity: "lost", displayName: "Sent", ifRevision: "1") { revision } }'}
     host = Host(w, "write")
     if check(host.port is not None, "no URL for the disconnect"):
-        host.send(host.raw(body), read=False)
+        with owned.exchanging(host.proc):
+            host.send(host.raw(body), read=False)
     host.finish()
     revision = w.show("lost").get("revision")
     check(revision in ("1", "2"), f"a disconnect left revision {revision}")

@@ -13,7 +13,7 @@ Pair :: struct {
 }
 
 @(private)
-reference_value :: proc(events: ^Doc, e: Envelope, key: string, out: ^[dynamic]u8) -> bool {
+reference_value :: proc(events: ^Doc, e: Envelope, key: string, out: ^Writer) -> bool {
 	switch key {
 	case "event.id":
 		put(out, e.event_id)
@@ -38,30 +38,44 @@ reference_value :: proc(events: ^Doc, e: Envelope, key: string, out: ^[dynamic]u
 	return true
 }
 
+// What the host accepts of one template. bytes covers the names and the values
+// together.
+Template_Limits :: struct {
+	bindings, bytes: int,
+}
+
 // Each top level entry of the template object is a string. Every reference must
-// resolve. The pairs borrow names from the template and own values through
-// allocator, which is expected to be an arena.
+// resolve, and every name, literal and referenced value is charged against
+// limits before the value grows, so a refusal costs no more than the limit. The
+// pairs borrow names from the template and own values through allocator, which
+// is expected to be an arena. A failure returns no pair.
 render_template :: proc(
 	config: ^Doc,
 	node: int,
 	events: ^Doc,
 	e: Envelope,
+	limits: Template_Limits,
 	allocator: runtime.Allocator,
 ) -> (
 	pairs: [dynamic]Pair,
 	ok: bool,
 ) {
-	pairs = make([dynamic]Pair, allocator)
-	if config.nodes[node].kind != .Object {
-		return pairs, false
+	if config.nodes[node].kind != .Object || config.nodes[node].count > limits.bindings {
+		return nil, false
 	}
+	list, err := make([dynamic]Pair, 0, config.nodes[node].count, allocator)
+	if err != nil {
+		return nil, false
+	}
+	left := limits.bytes
 	for i := config.nodes[node].first; i != 0; i = config.nodes[i].sibling {
-		if config.nodes[i].kind != .String {
-			return pairs, false
+		if config.nodes[i].kind != .String || len(config.nodes[i].key) > left {
+			return nil, false
 		}
-		value := make([dynamic]u8, allocator)
+		left -= len(config.nodes[i].key)
+		value := writer(allocator, left)
 		rest := config.nodes[i].text
-		for {
+		for !value.failed {
 			start := strings.index(rest, "{{")
 			if start < 0 {
 				put(&value, rest)
@@ -71,14 +85,19 @@ render_template :: proc(
 			rest = rest[start + 2:]
 			end := strings.index(rest, "}}")
 			if end < 0 {
-				return pairs, false
+				return nil, false
 			}
 			reference_value(events, e, strings.trim_space(rest[:end]), &value) or_return
 			rest = rest[end + 2:]
 		}
-		append(&pairs, Pair{config.nodes[i].key, string(value[:])})
+		if value.failed {
+			return nil, false
+		}
+		left -= len(value.bytes)
+		// The capacity is the entry count.
+		append(&list, Pair{config.nodes[i].key, string(value.bytes[:])})
 	}
-	return pairs, true
+	return list, true
 }
 
 // {"mode":"strict"|"lenient","nodes":{id:[{"output":...}]}}

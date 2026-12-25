@@ -97,6 +97,17 @@ module agents {
     spawned' = spawned, journaled' = journaled
   }
 
+  // A stop arrives after the run number was taken and before the first line.
+  // Nothing is written, so the event is offered again.
+  action stopBeforeRecord = all {
+    st.verdict == "launch",
+    st.phase == "idle",
+    st.recordFirst,
+    inp' = { ...noInp, op: "stop", event: st.event },
+    st' = { ...st, verdict: "stopped" },
+    log' = log, spawned' = spawned, journaled' = journaled
+  }
+
   action spawn = all {
     st.verdict == "launch",
     if (st.recordFirst) st.phase == "recorded" else st.phase == "idle",
@@ -166,6 +177,7 @@ module agents {
       configure(true, false, "danger-full-access"),
       offer(event, level),
       record,
+      stopBeforeRecord,
       spawn,
       spawnFailed,
       confirm,
@@ -228,6 +240,12 @@ module agents {
     init.then(configure(true, false, "read-only")).then(offer("e1", "read-only")).then(record).then(spawn)
       .then(crash(true)).then(configure(true, false, "read-only")).then(offer("e1", "read-only"))
       .expect(and { st.verdict == "duplicate", spawned.length() == 1, journaled.length() == 1 })
+
+  run stop_before_record_run =
+    init.then(configure(true, false, "read-only")).then(offer("e1", "read-only")).then(stopBeforeRecord)
+      .expect(and { st.verdict == "stopped", log.length() == 0, spawned.length() == 0 })
+      .then(offer("e1", "read-only")).then(record).then(spawn).then(confirm)
+      .expect(and { st.phase == "kept", spawned.length() == 1, log.length() == 1 })
 
   run redelivery_run =
     init.then(configure(true, false, "read-only")).then(offer("e1", "read-only")).then(record).then(spawn)
