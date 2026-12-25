@@ -111,9 +111,15 @@ Data :: struct {
 	tasks:        []Task_Row,
 	agents:       []Agent_Row, // newest first
 	working:      []i32, // indexes of agents that work, newest first
+	// The newest working agents that the status menu can show, at most one menu.
+	menu:         [appshell.MAX_MENU_ROWS]i32, // indexes of agents
+	menu_n:       int,
 	more_agents:  bool,
 	open:         int, // over all kept tasks
 	loading:      bool, // a part was never read and has no problem yet
+	// The parts that were read at least once. A count or an absence that rests on
+	// another part is not known.
+	known:        bit_set[Part],
 	problems:     [Part]string, // "" when the part is current
 }
 

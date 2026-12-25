@@ -16,6 +16,7 @@ import "core:mem/virtual"
 import "core:testing"
 
 import appmodel "../../appmodel"
+import appservice "../../appservice"
 import appshell "../../appshell"
 import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
@@ -42,18 +43,40 @@ Rig :: struct {
 	sh:     ^appshell.Shell,
 }
 
+// A second section that only adds two items to the badge.
+@(private = "file")
+OTHER :: appshell.Screen {
+	title = "Other",
+	source = {
+		id = "other",
+		open = proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {return nil, true},
+		read = proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {return .Unchanged},
+		close = proc(state: rawptr) {},
+		visible_ms = 1000,
+		hidden_ms = 1000,
+	},
+	create = proc(a: mem.Allocator) -> (rawptr, bool) {return nil, true},
+	destroy = proc(state: rawptr, a: mem.Allocator) {},
+	build = proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {},
+	event = proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {return false},
+	menu = proc(state: rawptr, v: ^appshell.View, m: ^appshell.Menu) {m.badge += 2},
+}
+
 // False without memory, with nothing left to close. The fake must outlive the rig.
 @(private = "file")
-rig_open :: proc(r: ^Rig, f: ^Fake, a := context.allocator) -> bool {
+rig_open :: proc(r: ^Rig, f: ^Fake, a := context.allocator, second := false) -> bool {
 	r^ = {}
-	// No worker runs, so the source is never opened; feed does its work.
-	hub, made := appmodel.hub_create({}, []appmodel.Source{SCREEN.source}, a)
+	screens := [2]appshell.Screen{SCREEN, OTHER}
+	sources := [2]appmodel.Source{SCREEN.source, OTHER.source}
+	count := 2 if second else 1
+	// No worker runs, so no source is opened; feed does its work.
+	hub, made := appmodel.hub_create({}, sources[:count], a)
 	if !made {return false}
 	desk := appshell.Desk {
 		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
 		config = {title = "Noko", width = 1380, height = 840},
 	}
-	sh, ok := appshell.shell_create([]appshell.Screen{SCREEN}, hub, desk, a)
+	sh, ok := appshell.shell_create(screens[:count], hub, desk, a)
 	if !ok {
 		appmodel.hub_destroy(hub)
 		return false
@@ -81,25 +104,49 @@ turn :: proc(r: ^Rig) {
 }
 
 // What the worker and one turn of the main thread do. broken: the snapshot
-// cannot be filled.
+// cannot be filled. begun false: no snapshot, so nothing was read or completed.
 @(private = "file")
-feed :: proc(t: ^testing.T, r: ^Rig, full := false, broken := false) {
+feed :: proc(r: ^Rig, full := false, broken := false) -> (status: appmodel.Read_Status, begun: bool) {
 	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
-	if !testing.expect(t, ok) {return}
+	if !ok {return .Unchanged, false}
 	failing := Failing{backing = context.allocator}
 	if broken {draft.allocator = {procedure = failing_proc, data = &failing}}
 	problem: appmodel.Problem
-	status := reader_read(r.reader, full, nil, &draft, &problem)
+	status = reader_read(r.reader, full, nil, &draft, &problem)
 	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
 	turn(r)
+	return status, true
 }
 
-// Appends a fixture whole, or says that it could not.
+// True when the main thread holds a publication newer than before. The data is
+// borrowed until the next turn, so it is asked for again each time.
 @(private = "file")
-added :: proc(list: ^[dynamic]$T, items: ..T) -> bool {
-	before := len(list^)
-	n, err := append(list, ..items)
-	return err == nil && n == len(items) && len(list^) == before + len(items)
+published :: proc(r: ^Rig, before: u64, status: appmodel.Read_Status, begun: bool) -> bool {
+	if !begun || status != .Published {return false}
+	after := appmodel.model_revision(&r.sh.model, ID)
+	if after == 0 || after == before {return false}
+	data, ok := appmodel.model_data(&r.sh.model, ID, Data)
+	return ok && data != nil
+}
+
+// A read that must reach the screen, before anything that depends on it.
+@(private = "file")
+fed :: proc(t: ^testing.T, r: ^Rig, full := false, loc := #caller_location) -> bool {
+	before := appmodel.model_revision(&r.sh.model, ID)
+	status, begun := feed(r, full)
+	return testing.expect(t, published(r, before, status, begun), "the read was not published", loc = loc)
+}
+
+// A read whose snapshot cannot be filled: it fails and publishes nothing.
+@(private = "file")
+refused :: proc(t: ^testing.T, r: ^Rig, loc := #caller_location) -> bool {
+	before := appmodel.model_revision(&r.sh.model, ID)
+	status, begun := feed(r, full = true, broken = true)
+	if !testing.expect(t, begun && status == .Failed, "the read was not refused", loc = loc) {return false}
+	testing.expect(t, !published(r, before, status, begun), loc = loc)
+	testing.expect_value(t, appmodel.model_revision(&r.sh.model, ID), before, loc = loc)
+	health, found := appmodel.model_health(&r.sh.model, ID)
+	return testing.expect(t, found && health.failed, "the failure is not told", loc = loc)
 }
 
 @(private = "file")
@@ -145,14 +192,21 @@ line_y :: proc(line: int) -> f64 {
 	return 120 + 32 * f64(line) + 16
 }
 
-// The oldest queued action, finished with code.
+// The oldest queued action, finished with code. False and nothing finished when
+// none is queued.
 @(private = "file")
-answer :: proc(t: ^testing.T, r: ^Rig, code: Act_Code) -> appmodel.Action {
+answer :: proc(r: ^Rig, code: Act_Code) -> (appmodel.Action, bool) {
 	action, ok := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, ok)
+	if !ok {return {}, false}
 	appmodel.hub_finish_action(r.hub, action, u8(code))
 	turn(r)
-	return action
+	return action, true
+}
+
+@(private = "file")
+answered :: proc(t: ^testing.T, r: ^Rig, code: Act_Code, loc := #caller_location) -> (appmodel.Action, bool) {
+	action, ok := answer(r, code)
+	return action, testing.expect(t, ok, "no queued action", loc = loc)
 }
 
 @(test)
@@ -171,7 +225,7 @@ select_and_draw :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	testing.expect_value(t, state_of(&r).topic, key_of("topic:a"))
 	testing.expect(t, drawn(&r, "in a") && !drawn(&r, "in b"))
@@ -179,15 +233,16 @@ select_and_draw :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect_value(t, state_of(&r).topic, key_of("topic:b"))
 	testing.expect(t, drawn(&r, "in b") && !drawn(&r, "in a"))
-	inject_at(&f.topics, 0, Topic_In{id = "topic:new"})
-	feed(t, &r, full = true)
+	_, injected := inject_at(&f.topics, 0, Topic_In{id = "topic:new"})
+	if !testing.expect(t, injected == nil && len(f.topics) == 3) {return}
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect_value(t, state_of(&r).topic, key_of("topic:b"))
 	testing.expect_value(t, state_of(&r).topic_index, 2)
 	testing.expect(t, drawn(&r, "in b"))
 	pop(&f.topics) // topic:b
 	pop(&f.board)
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect_value(t, state_of(&r).topic, key_of("topic:new"))
 	testing.expect_value(t, state_of(&r).topic_index, 0)
@@ -222,7 +277,7 @@ cancel_flow :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Pause topic"))
 	press(&r, LINE_X, line_y(1)) // line 0 is the header
@@ -250,7 +305,8 @@ cancel_flow :: proc(t: ^testing.T) {
 	testing.expect_value(t, barcheck.hidden(r.sh, r.hub, &state_of(&r).confirm.phase, "Yes, cancel"), "")
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
-	second := answer(t, &r, .Done)
+	second, second_ok := answered(t, &r, .Done)
+	if !second_ok {return}
 	testing.expect_value(t, second.key, key_of("agent-2"))
 	testing.expect_value(t, r.hub.queued, 0)
 	draw(t, &r)
@@ -274,7 +330,8 @@ cancel_flow :: proc(t: ^testing.T) {
 			press(&r, elsewhere.x, elsewhere.y)
 			draw(t, &r)
 			testing.expect(t, !drawn(&r, "Cancelling…"))
-			action := answer(t, &r, code)
+			action, action_ok := answered(t, &r, code)
+			if !action_ok {return}
 			testing.expect_value(t, action.key, key_of("agent-1"))
 			draw(t, &r)
 			testing.expect_value(t, state_of(&r).note_n, 0)
@@ -306,7 +363,8 @@ cancel_flow :: proc(t: ^testing.T) {
 		testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
 		press(&r, LEFT_X, BAR_Y)
 		testing.expect_value(t, r.hub.queued, 1)
-		action := answer(t, &r, c.code)
+		action, action_ok := answered(t, &r, c.code)
+		if !action_ok {return}
 		testing.expect_value(t, action.verb, VERB_CANCEL)
 		testing.expect_value(t, action.key, key_of("agent-1"))
 		draw(t, &r)
@@ -317,13 +375,13 @@ cancel_flow :: proc(t: ^testing.T) {
 	press(&r, RIGHT_X, BAR_Y)
 	draw(t, &r)
 	f.agents[0].state = .Completed
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
 	testing.expect(t, !drawn(&r, ASK_ONE))
 	testing.expect(t, !drawn(&r, "Cancel task"))
 	f.agents[0].state = .Running
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	// Another row is picked: lines are header, agent, header, task.
 	press(&r, RIGHT_X, BAR_Y)
@@ -353,23 +411,25 @@ pause_flow :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	// Capture each verb, refresh to its opposite, then release with and
 	// without a redraw. Neither old target may post the new action.
 	for redraw in ([]bool{false, true}) {
 		for initial in ([]tp.Lifecycle{.Active, .Paused}) {
 			f.topics[0].life = initial
-			feed(t, &r, full = true)
+			if !fed(t, &r, full = true) {return}
 			draw(t, &r)
 			before := ui.window_pick(&r.sh.scene, {f32(RIGHT_X), f32(EDIT_Y)}).id
 			appshell.shell_pointer(r.sh, {kind = .Down, x = RIGHT_X, y = EDIT_Y})
 			f.topics[0].life = .Paused if initial == .Active else .Active
-			feed(t, &r, full = true)
+			if !fed(t, &r, full = true) {return}
 			view := appshell.View{shell = r.sh, section = 0}
 			data, valid := data_of(&view)
-			testing.expect(t, valid)
-			if valid {testing.expect_value(t, data.topics[state_of(&r).topic_index].life, f.topics[0].life)}
+			if !testing.expect(t, valid) {return}
+			at := state_of(&r).topic_index
+			if !testing.expect(t, at >= 0 && at < len(data.topics)) {return}
+			testing.expect_value(t, data.topics[at].life, f.topics[0].life)
 			if redraw {
 				draw(t, &r)
 				after := ui.window_pick(&r.sh.scene, {f32(RIGHT_X), f32(EDIT_Y)}).id
@@ -380,28 +440,30 @@ pause_flow :: proc(t: ^testing.T) {
 			testing.expect_value(t, state_of(&r).edit_ticket, u64(0))
 			draw(t, &r)
 			press(&r, RIGHT_X, EDIT_Y)
-			action := answer(t, &r, .Done)
+			action, action_ok := answered(t, &r, .Done)
+			if !action_ok {return}
 			wanted := VERB_RESUME if initial == .Active else VERB_PAUSE
 			testing.expect_value(t, action.verb, wanted)
 			testing.expect_value(t, action.key, key_of("topic:side"))
 		}
 	}
 	f.topics[0].life = .Snoozed
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	press(&r, RIGHT_X, EDIT_Y)
-	snoozed := answer(t, &r, .Not_Due)
+	snoozed, snoozed_ok := answered(t, &r, .Not_Due)
+	if !snoozed_ok {return}
 	testing.expect_value(t, snoozed.verb, VERB_RESUME)
 	f.topics[0].life = .Active
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	appshell.shell_pointer(r.sh, {kind = .Down, x = RIGHT_X, y = EDIT_Y})
 	f.topics[0].life = .Settled
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	appshell.shell_pointer(r.sh, {kind = .Up, x = RIGHT_X, y = EDIT_Y})
 	testing.expect_value(t, r.hub.queued, 0)
 	f.topics[0].life = .Active
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Pause topic"))
 	press(&r, RIGHT_X, EDIT_Y)
@@ -409,7 +471,7 @@ pause_flow :: proc(t: ^testing.T) {
 	press(&r, RIGHT_X, EDIT_Y)
 	testing.expect_value(t, r.hub.queued, 1)
 	action, ok := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) {return}
 	testing.expect_value(t, action.verb, VERB_PAUSE)
 	testing.expect_value(t, action.key, key_of("topic:side"))
 	// An outcome with another ticket does not allow the next edit.
@@ -422,18 +484,19 @@ pause_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "The topic is paused."))
 	f.topics[0].life = .Paused
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Resume topic") && !drawn(&r, "Pause topic"))
 	press(&r, RIGHT_X, EDIT_Y)
-	resumed := answer(t, &r, .Done)
+	resumed, resumed_ok := answered(t, &r, .Done)
+	if !resumed_ok {return}
 	testing.expect_value(t, resumed.verb, VERB_RESUME)
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "The topic is active."))
 
 	for life in ([]tp.Lifecycle{.Settled, .Archived}) {
 		f.topics[0].life = life
-		feed(t, &r, full = true)
+		if !fed(t, &r, full = true) {return}
 		draw(t, &r)
 		testing.expect(t, !drawn(&r, "Pause topic") && !drawn(&r, "Resume topic"))
 		press(&r, RIGHT_X, EDIT_Y)
@@ -442,7 +505,7 @@ pause_flow :: proc(t: ^testing.T) {
 	// Seen only on the board, so not in the topic store.
 	pop(&f.topics)
 	if !testing.expect(t, added(&f.board, Task_In{id = 1, topic = "topic:side", title = "t", kind = .Task, status = .Todo})) {return}
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect(t, !drawn(&r, "Pause topic") && !drawn(&r, "Resume topic"))
 	press(&r, RIGHT_X, EDIT_Y)
@@ -459,7 +522,7 @@ late_edit :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	for code in ([]Act_Code{.Done, .Busy}) {
 		press(&r, 300, 64 + 22)
@@ -468,7 +531,8 @@ late_edit :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.hub.queued, 1)
 		press(&r, 300, 64 + 44 + 22)
 		draw(t, &r)
-		action := answer(t, &r, code)
+		action, action_ok := answered(t, &r, code)
+		if !action_ok {return}
 		testing.expect_value(t, action.key, key_of("topic:side"))
 		draw(t, &r)
 		testing.expect_value(t, state_of(&r).note_n, 0)
@@ -476,13 +540,14 @@ late_edit :: proc(t: ^testing.T) {
 	}
 	// A fresh edit on the other topic works and is reported there.
 	press(&r, RIGHT_X, EDIT_Y)
-	action := answer(t, &r, .Done)
+	action, action_ok := answered(t, &r, .Done)
+	if !action_ok {return}
 	testing.expect_value(t, action.key, key_of("topic:zeta"))
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "The topic is paused."))
 	// The topic goes away and another is selected: its note goes with it.
 	pop(&f.topics)
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect_value(t, state_of(&r).topic, key_of("topic:side"))
 	testing.expect(t, !drawn(&r, "The topic is paused."))
@@ -496,27 +561,29 @@ health_keeps_rows :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "first") && !drawn(&r, "Not enough memory."))
 	f.board[0].title = "second"
-	feed(t, &r, full = true, broken = true)
+	if !refused(t, &r) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Not enough memory.") && drawn(&r, "first"))
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect(t, !drawn(&r, "Not enough memory.") && drawn(&r, "second"))
 	f.board[0].title = "third"
-	feed(t, &r, full = true, broken = true)
+	if !refused(t, &r) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Not enough memory.") && drawn(&r, "second"))
 	// A read with nothing new ends the problem and brings no rows.
+	held := appmodel.model_revision(&r.sh.model, ID)
 	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
 	if !testing.expect(t, ok) {return}
 	appmodel.read_complete(r.hub, 0, snapshot, draft, .Unchanged, {})
 	turn(&r)
 	draw(t, &r)
 	testing.expect(t, !drawn(&r, "Not enough memory.") && drawn(&r, "second"))
+	testing.expect_value(t, appmodel.model_revision(&r.sh.model, ID), held)
 }
 
 @(test)
@@ -542,7 +609,7 @@ double_click_is_safe :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	press(&r, LINE_X, line_y(1))
 	draw(t, &r)
@@ -600,7 +667,7 @@ visible_only :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	testing.expect_value(t, targets(&r, KIND_TOPIC), 17)
 	testing.expect_value(t, targets(&r, KIND_TASK), 20) // 21 lines, one is the header
@@ -633,7 +700,7 @@ visible_only :: proc(t: ^testing.T) {
 		}
 	}
 	if !testing.expect(t, fill_large(&f, 100, 100, a)) {return}
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	testing.expect_value(t, targets(&r, KIND_TOPIC), 17)
 	testing.expect_value(t, targets(&r, KIND_TASK), 20)
@@ -644,7 +711,7 @@ visible_only :: proc(t: ^testing.T) {
 	// back looks at one line a key, and at the header once each way. The first
 	// publication is not steady work and is not counted.
 	if !testing.expect(t, fill_large(&f, 1, 1000, a)) {return}
-	feed(t, &r, full = true)
+	if !fed(t, &r, full = true) {return}
 	draw(t, &r)
 	s := state_of(&r)
 	key(&r, window.KEY_TAB)
@@ -672,7 +739,7 @@ keys :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	draw(t, &r)
 	s := state_of(&r)
 	key(&r, window.KEY_TAB)
@@ -696,8 +763,11 @@ keys :: proc(t: ^testing.T) {
 		// The line stood on is the one a search would find.
 		view := appshell.View{shell = r.sh, section = 0}
 		data, ok := data_of(&view)
-		if !testing.expect(t, ok) {return}
-		testing.expect_value(t, line_key(data, data.topics[s.topic_index].lines[s.picked_line]), s.picked.key)
+		if !testing.expect(t, ok && data != nil) {return}
+		if !testing.expect(t, s.topic_index >= 0 && s.topic_index < len(data.topics)) {return}
+		lines := data.topics[s.topic_index].lines
+		if !testing.expect(t, s.picked_line >= 0 && s.picked_line < len(lines)) {return}
+		testing.expect_value(t, line_key(data, lines[s.picked_line]), s.picked.key)
 	}
 	key(&r, window.KEY_DOWN, {.Function, .Numeric_Pad})
 	testing.expect_value(t, s.picked_line, 3)
@@ -727,7 +797,7 @@ menu_rows :: proc(t: ^testing.T) {
 	r: Rig
 	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !fed(t, &r) {return}
 	testing.expect_value(t, r.sh.candidate.badge, 7)
 	testing.expect_value(t, r.sh.candidate.count, 5)
 	first := &r.sh.candidate.rows[0]
@@ -745,14 +815,14 @@ menu_rows :: proc(t: ^testing.T) {
 	testing.expect_value(t, s.picked_line, 6) // after the header and five agents
 }
 
-@(private = "file")
+@(private)
 Failing :: struct {
 	backing: mem.Allocator,
 	left:    int, // allocations that still succeed
 	failed:  bool,
 }
 
-@(private = "file")
+@(private)
 failing_proc :: proc(
 	data: rawptr,
 	mode: mem.Allocator_Mode,
@@ -817,7 +887,8 @@ allocation_failures :: proc(t: ^testing.T) {
 			testing.expect_value(t, appmodel.problem_text(&problem), "Not enough memory.")
 			continue
 		}
-		testing.expect_value(t, status, appmodel.Read_Status.Published)
+		if !testing.expect_value(t, status, appmodel.Read_Status.Published) {return}
+		if !testing.expect(t, draft.data != nil && draft.type == typeid_of(Data)) {return}
 		data := (^Data)(draft.data)
 		complete(t, data, 0)
 		testing.expect_value(t, data.problems[.Board], "Task board: the data is damaged.")
@@ -842,4 +913,395 @@ allocation_failures :: proc(t: ^testing.T) {
 		testing.expect(t, failing.failed)
 	}
 	testing.expect(t, false, "the allocations never all succeeded")
+}
+
+// Refused setup makes no dependent call, publishes nothing and finishes no
+// action; a real ticket is finished once.
+@(test)
+refused_setup_does_nothing :: proc(t: ^testing.T) {
+	// A seed that cannot grow, at its first list and after it.
+	for allowed in 0 ..< 2 {
+		// lifetime: short outlives the fixture, which the defer releases.
+		short := Failing{backing = context.allocator, left = allowed}
+		a := mem.Allocator{procedure = failing_proc, data = &short}
+		f: Fake
+		defer fake_done(&f)
+		f.topics = make([dynamic]Topic_In, a)
+		f.board = make([dynamic]Task_In, a)
+		f.agents = make([dynamic]Agent_In, a)
+		testing.expect(t, !seed_fake(&f))
+		testing.expect(t, short.failed)
+		testing.expect_value(t, len(f.agents), 0)
+		testing.expect_value(t, f.calls, [Part]int{})
+	}
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, seed_fake(&f)) {return}
+	// An open that fails.
+	none := Failing{backing = context.allocator}
+	closed: Rig
+	testing.expect(t, !rig_open(&closed, &f, mem.Allocator{procedure = failing_proc, data = &none}))
+	testing.expect(t, none.failed && closed.hub == nil && closed.reader == nil)
+	testing.expect_value(t, f.calls, [Part]int{})
+
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	// A first snapshot that cannot be begun reads and publishes nothing.
+	held := r.hub.allocator
+	refusing := Failing{backing = context.allocator}
+	r.hub.allocator = {procedure = failing_proc, data = &refusing}
+	status, begun := feed(&r)
+	r.hub.allocator = held
+	testing.expect(t, !begun && refusing.failed)
+	testing.expect(t, !published(&r, 0, status, begun))
+	testing.expect_value(t, appmodel.model_revision(&r.sh.model, ID), u64(0))
+	testing.expect_value(t, f.calls, [Part]int{})
+	testing.expect(t, r.hub.pending[0] == nil && r.sh.model.current[0] == nil)
+	// Nothing was published, so the place of "Pause topic" posts nothing.
+	draw(t, &r)
+	press(&r, RIGHT_X, EDIT_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+	// A read that begins and cannot fill its draft: refused by the same rule.
+	if !refused(t, &r) {return}
+	testing.expect(t, r.sh.model.current[0] == nil)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Not enough memory.") && !drawn(&r, "Write"))
+	press(&r, RIGHT_X, EDIT_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+
+	// Nothing queued: nothing is finished.
+	_, got := answer(&r, .Done)
+	testing.expect(t, !got)
+	testing.expect_value(t, r.hub.running, 0)
+	testing.expect_value(t, r.hub.outcome_count, 0)
+
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	press(&r, RIGHT_X, EDIT_Y)
+	if !testing.expect_value(t, r.hub.queued, 1) {return}
+	action, ok := answered(t, &r, .Done)
+	if !ok {return}
+	testing.expect_value(t, action.verb, VERB_PAUSE)
+	_, again := answer(&r, .Done)
+	testing.expect(t, !again)
+	testing.expect_value(t, r.hub.running, 0)
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, state_of(&r).edit_ticket, u64(0))
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "The topic is paused."))
+}
+
+@(private = "file")
+NO_TOPICS :: "No topics yet. Create one with: noko topic create <slug>"
+@(private = "file")
+NO_TASKS :: "No tasks yet. Add one with: noko board create --topic <slug> --title <title>"
+
+@(private = "file")
+partial_badge :: proc(r: ^Rig) -> (partial: bool, title: string) {
+	return r.sh.candidate.partial, string(r.sh.candidate.title[:r.sh.candidate.title_n])
+}
+
+// A listed topic while the board was never read: no empty hint and no count of
+// tasks until it was.
+@(test)
+unread_board_claims_no_tasks :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, added(&f.topics, Topic_In{id = "topic:a", life = .Active})) {return}
+	f.results[.Board] = .Busy
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Loading tasks…") && !drawn(&r, NO_TASKS))
+	testing.expect(t, drawn(&r, "1+ topics, 0 agents working"))
+	testing.expect(t, drawn(&r, "Tasks not read yet") && !drawn(&r, "No open tasks"))
+
+	f.results[.Board] = .Read
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, NO_TASKS) && !drawn(&r, "Loading tasks…"))
+	testing.expect(t, drawn(&r, "1 topic, 0 open tasks, 0 agents working"))
+	testing.expect(t, drawn(&r, "No open tasks"))
+}
+
+// No topic so far and a part that failed: no claim that there is none.
+@(test)
+failed_parts_claim_no_emptiness :: proc(t: ^testing.T) {
+	Case :: struct {
+		failed: bit_set[Part],
+		totals: string,
+		badge:  string,
+	}
+	cases := [?]Case {
+		{{.Agents}, "0 open tasks", "Noko 0+"},
+		{{.Board}, "0 agents working", "Noko"},
+		{{.Topics, .Board}, "0 agents working", "Noko"},
+		{{.Topics, .Board, .Agents}, "", "Noko 0+"},
+	}
+	for c in cases {
+		f: Fake
+		defer fake_done(&f)
+		for part in c.failed {f.results[part] = .Failed}
+		f.why = "the data is damaged."
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		if !fed(t, &r) {return}
+		draw(t, &r)
+		testing.expect(t, !drawn(&r, NO_TOPICS) && !drawn(&r, "Loading topics…"))
+		testing.expect(t, !drawn(&r, "0 topics, 0 open tasks, 0 agents working"))
+		if c.totals != "" {testing.expect(t, drawn(&r, c.totals), c.totals)}
+		partial, title := partial_badge(&r)
+		testing.expect_value(t, partial, .Agents in c.failed)
+		testing.expect_value(t, title, c.badge)
+
+		// Recovered to empty: now it is said.
+		f.results = {}
+		if !fed(t, &r) {return}
+		draw(t, &r)
+		testing.expect(t, drawn(&r, NO_TOPICS))
+		testing.expect(t, drawn(&r, "0 topics, 0 open tasks, 0 agents working"))
+		partial, title = partial_badge(&r)
+		testing.expect(t, !partial)
+		testing.expect_value(t, title, "Noko")
+	}
+}
+
+// Before its first data the screen's share of the badge is unknown, whatever
+// another screen adds.
+@(test)
+absent_snapshot_is_partial :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f, second = true)) {return}
+	defer rig_close(&r)
+	if !refused(t, &r) {return}
+	_, has_data := appmodel.model_data(&r.sh.model, ID, Data)
+	testing.expect(t, !has_data)
+	testing.expect_value(t, r.sh.candidate.badge, 2)
+	partial, title := partial_badge(&r)
+	testing.expect(t, partial)
+	testing.expect_value(t, title, "Noko 2+")
+
+	if !fed(t, &r) {return}
+	health, found := appmodel.model_health(&r.sh.model, ID)
+	testing.expect(t, found && !health.failed)
+	testing.expect_value(t, r.sh.candidate.badge, 2)
+	partial, title = partial_badge(&r)
+	testing.expect(t, !partial)
+	testing.expect_value(t, title, "Noko 2")
+}
+
+// A refresh that fails keeps what was read before. An empty list kept that way
+// invites nobody to create what may be there by now.
+@(test)
+stale_parts_invite_nothing :: proc(t: ^testing.T) {
+	problems := [Part]string {
+		.Topics = "Topics: the data is damaged.",
+		.Board  = "Task board: the data is damaged.",
+		.Agents = "Agent tasks: the data is damaged.",
+	}
+	for text, part in problems {
+		// No topic at all, then one listed topic without a line.
+		for listed in ([]bool{false, true}) {
+			f: Fake
+			defer fake_done(&f)
+			f.why = "the data is damaged."
+			if listed {
+				if !testing.expect(t, added(&f.topics, Topic_In{id = "topic:side", title = "Side", life = .Active})) {return}
+			}
+			hint := NO_TASKS if listed else NO_TOPICS
+			r: Rig
+			if !testing.expect(t, rig_open(&r, &f)) {return}
+			defer rig_close(&r)
+			if !fed(t, &r) {return}
+			draw(t, &r)
+			testing.expect(t, drawn(&r, hint), text)
+
+			f.results[part] = .Failed
+			if !fed(t, &r, full = true) {return}
+			draw(t, &r)
+			testing.expect(t, drawn(&r, text), text)
+			// The task hint rests on the board and the agent tasks alone.
+			testing.expect_value(t, drawn(&r, hint), listed && part == .Topics)
+			testing.expect(t, !listed || drawn(&r, "Side"), text)
+
+			f.results = {}
+			if !fed(t, &r, full = true) {return}
+			draw(t, &r)
+			testing.expect(t, drawn(&r, hint) && !drawn(&r, text), text)
+		}
+	}
+}
+
+// The only topic is on the board: it appears once the board is read, and a row
+// whose topic store was not read does not say it is missing from it.
+@(test)
+unlisted_topic_after_failures :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, added(&f.board, Task_In{id = 1, topic = "topic:u", title = "t", kind = .Task, status = .Todo})) {return}
+	f.results[.Board], f.why = .Failed, "the data is damaged."
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	testing.expect(t, !drawn(&r, NO_TOPICS) && !drawn(&r, "t"))
+
+	f.results = {}
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "topic:u, not in the topic store") && drawn(&r, "t"))
+
+	f.results[.Topics] = .Failed
+	cold: Rig
+	if !testing.expect(t, rig_open(&cold, &f)) {return}
+	defer rig_close(&cold)
+	if !fed(t, &cold) {return}
+	draw(t, &cold)
+	testing.expect(t, drawn(&cold, "topic:u, topic store not read") && drawn(&cold, "t"))
+
+	// A failed refresh of a read part keeps its rows and its totals.
+	f.results = {}
+	if !fed(t, &cold, full = true) {return}
+	f.results[.Board] = .Failed
+	touch(&f, .Board)
+	if !fed(t, &cold) {return}
+	draw(t, &cold)
+	testing.expect(t, drawn(&cold, "t") && drawn(&cold, "1 topic, 1 open task, 0 agents working"))
+	testing.expect(t, drawn(&cold, "Task board: the data is damaged."))
+}
+
+// Agents past the topic cap take no menu place from one that can be shown.
+@(test)
+menu_offers_what_it_can_show :: proc(t: ^testing.T) {
+	names: virtual.Arena
+	if virtual.arena_init_growing(&names) != nil {testing.fail_now(t, "no arena")}
+	defer virtual.arena_destroy(&names)
+	hidden := [5]string{"topic:x0", "topic:x1", "topic:x2", "topic:x3", "topic:x4"}
+	ids := [5]string{"h0", "h1", "h2", "h3", "h4"}
+	for seen in ([]bool{true, false}) {
+		f: Fake
+		defer fake_done(&f)
+		if !testing.expect(t, fill_large(&f, 256, 0, virtual.arena_allocator(&names))) {return}
+		for id, i in ids {
+			if !testing.expect(t, added(&f.agents, Agent_In{id = id, topic = hidden[i], state = .Running})) {return}
+		}
+		if seen {
+			if !testing.expect(t, added(&f.agents, Agent_In{id = "seen", topic = "topic:t0", state = .Running})) {return}
+		}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		if !fed(t, &r) {return}
+		testing.expect_value(t, r.sh.candidate.badge, 6 if seen else 5)
+		if !testing.expect_value(t, r.sh.candidate.count, 1 if seen else 0) {continue}
+		if !seen {continue}
+		testing.expect_value(t, r.sh.candidate.rows[0].key, key_of("seen"))
+		s := state_of(&r)
+		send(&r, {kind = .Open_Key, open = key_of("h0")})
+		testing.expect_value(t, s.picked.key, u64(0))
+		send(&r, {kind = .Open_Key, open = r.sh.candidate.rows[0].key})
+		testing.expect_value(t, s.topic, key_of("topic:t0"))
+		testing.expect_value(t, s.picked, Picked{.Agent, key_of("seen")})
+		testing.expect_value(t, s.focus, Focus.Lines)
+		testing.expect_value(t, s.picked_line, 1)
+	}
+	// The second of two entries with one ID has no key and no menu place.
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, added(&f.agents, Agent_In{id = "twin", topic = "topic:side", state = .Running}, Agent_In{id = "twin", topic = "topic:side", state = .Running})) {return}
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	if !fed(t, &r) {return}
+	testing.expect_value(t, r.sh.candidate.badge, 2)
+	testing.expect_value(t, r.sh.candidate.count, 1)
+}
+
+@(private = "file")
+SAMPLES :: 7
+
+// Rows read by each forced build: still, after a scroll step each way, after an
+// arrow each way in the lines and in the topics. last starts at the end of both
+// lists. The topic list is 720 points high and 44 a row, the lines 664 and 32:
+// 17 and 21 rows at either end, one more of each at most in between.
+@(private = "file")
+work_of :: proc(t: ^testing.T, topics, tasks: int, last: bool) -> (out: [SAMPLES]int, ok: bool) {
+	names: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&names) == nil) {return}
+	defer virtual.arena_destroy(&names)
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, fill_large(&f, topics, tasks, virtual.arena_allocator(&names))) {return}
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	if !fed(t, &r) {return}
+	draw(t, &r)
+	s := state_of(&r)
+	away, back: u16 = window.KEY_DOWN, window.KEY_UP
+	if last {away, back = back, away}
+	key(&r, window.KEY_TAB)
+	if last {s.lines.offset, s.topics.offset = 1 << 40, 1 << 40}
+	// Picks the first line, or with nothing picked and Up the last one.
+	key(&r, window.KEY_UP if last else window.KEY_DOWN)
+	draw(t, &r)
+
+	sample :: proc(t: ^testing.T, r: ^Rig, out: ^[SAMPLES]int, at: int) {
+		r.sh.dirty = true
+		draw(t, r)
+		s := state_of(r)
+		out[at], s.draws = s.draws, 0
+	}
+	s.draws = 0
+	sample(t, &r, &out, 0)
+	for dy, i in ([]f64{-90, 90}) {
+		appshell.shell_scroll(r.sh, {x = 300, y = 300, dy = dy, precise = true})
+		appshell.shell_scroll(r.sh, {x = 700, y = 300, dy = dy, precise = true})
+		sample(t, &r, &out, 1 + i)
+	}
+	key(&r, away)
+	sample(t, &r, &out, 3)
+	key(&r, back)
+	sample(t, &r, &out, 4)
+
+	key(&r, window.KEY_TAB)
+	if last {
+		s.topics.offset = 1 << 40
+		draw(t, &r)
+		press(&r, 300, 762) // the bottom row: the last topic
+		draw(t, &r)
+		testing.expect_value(t, s.topic, key_of(fmt.tprintf("topic:t%d", topics - 1)))
+	} else {
+		s.topics.offset = 0
+		draw(t, &r)
+	}
+	s.draws = 0
+	for code, i in ([]u16{away, back}) {
+		s.visits = 0
+		key(&r, code)
+		testing.expect(t, s.visits <= 1)
+		sample(t, &r, &out, 5 + i)
+	}
+	return out, true
+}
+
+// A build, a scroll step and an arrow cost the rows on screen, not the topics or
+// the tasks.
+@(test)
+work_follows_view :: proc(t: ^testing.T) {
+	for last in ([]bool{false, true}) {
+		small, small_ok := work_of(t, 100, 100, last)
+		large, large_ok := work_of(t, 256, 4096, last)
+		if !testing.expect(t, small_ok && large_ok) {return}
+		testing.expect_value(t, large, small)
+		testing.expect_value(t, large[0], 17 + 21)
+		for reads in large {testing.expect(t, reads <= 18 + 22)}
+	}
 }

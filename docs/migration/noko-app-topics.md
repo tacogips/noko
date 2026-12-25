@@ -477,6 +477,17 @@ With no problem line the topic list is 720 high and shows 17 rows; the lines are
 * Empty texts: no data, "Loading topics…"; no topics,
   "No topics yet. Create one with: noko topic create <slug>"; a topic without
   lines, "No tasks yet. Add one with: noko board create --topic <slug> --title <title>".
+* `Data.known` names the parts that were read at least once. "No topics yet"
+  needs all three, "No tasks yet" the board and the agents ("Loading tasks…"
+  while one of them is on its first read; with a problem the problem line
+  speaks). A total is left out when its part is unknown, the number of topics
+  carries "+" while any is, a row says "Tasks not read yet" instead of "No open
+  tasks", an unlisted topic says "topic store not read" while the topic store is
+  unknown, and the status item marks its badge "+" while the agents are, or
+  while there is no data at all.
+* A part that was read and whose refresh failed keeps its rows and totals, and
+  no empty list kept that way invites creation: "No topics yet" needs no
+  current problem, "No tasks yet" none of the screen, the board or the agents.
 
 ```odin
 Focus :: enum u8 {Topics, Lines}
@@ -541,11 +552,12 @@ the first topic that can be selected and clears `picked`.
 
   "Not produced" pairs use the Failed text. A refused post says "Too many
   requests are waiting. Try again."
-* **Menu.** Runs about 20 times a second, so it reads only `data.working`:
-  `badge += len(data.working)`, then one row for each until `menu_add` refuses:
-  "codex  side  Running", with the agent's key. `Open_Key` selects the agent's
-  topic, picks the agent, focuses the lines and reveals it. An agent with topic -1
-  or an unknown key changes nothing.
+* **Menu.** Runs after a publication. `badge += len(data.working)`, then one row
+  for each agent of `data.menu`: "codex  side  Running", with the agent's key.
+  `assemble` puts there the newest working agents, at most a menu's five, that
+  have a key and a shown topic with a key, so every row opens something.
+  `Open_Key` selects the agent's topic, picks the agent, focuses the lines and
+  reveals it. An agent with topic -1 or an unknown key changes nothing.
 
 ## 7. Ownership and failure paths
 
@@ -684,6 +696,12 @@ not contain the words that `tests/app_shell/check.py source` forbids, so use
     `odin/appmodel/appmodel_test.odin:311`, limits 0 to 63 on open, read and
     `assemble` leak nothing and never publish a partial `Data`.
 
+Later additions: `refused_setup_does_nothing`, `unread_board_claims_no_tasks`,
+`failed_parts_claim_no_emptiness`, `unlisted_topic_after_failures`,
+`menu_offers_what_it_can_show`, `work_follows_view` (the rows a build reads in
+both lists, still, scrolled and after arrows, at both ends of 100 and 100 and of
+256 and 4,096) and, in `reader_test.odin`, `refused_folder_runs_nothing`.
+
 ### Mutation controls
 
 `tests/app_topics/mutants.py`: a clean run, then each mutant must fail exactly the
@@ -696,6 +714,8 @@ named tests, then a clean run. Import `failed_tests` from
 | `header_count` | Header counts are one too high (T4) | `lines_match_filter`, `lines_values` |
 | `lost_is_working` | A dead owner is ignored (T5) | `lost_agent`, `native_store` |
 | `any_key` | A cancel takes the first agent (T6) | `act_resolves` |
+| `rescan` | An arrow searches its line again (T8) | `visible_only` |
+| `prefix_scan` | A build reads the rows above the view (T8) | `work_follows_view` |
 
 So that the lists are exact, no other test may assert board call counts after the
 first read, header counts, lost agents, or a cancel of an agent that is not the

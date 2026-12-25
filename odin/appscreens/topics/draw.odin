@@ -80,9 +80,61 @@ life_name :: proc "contextless" (life: tp.Lifecycle) -> string {
 	return ""
 }
 
-// "3 open, 2 working, paused"; zero counts and "active" are left out.
 @(private)
-topic_small :: proc(buffer: []u8, row: ^Topic_Row) -> string {
+ALL_PARTS :: bit_set[Part]{.Topics, .Board, .Agents}
+
+// A part that is still being read for the first time, so that its absence of
+// rows says nothing yet.
+@(private)
+pending :: proc(data: ^Data, parts: bit_set[Part]) -> bool {
+	for part in parts {
+		if part not_in data.known && data.problems[part] == "" {return true}
+	}
+	return false
+}
+
+// The rows a build reads go through these two, so that a test sees every one.
+@(private)
+topic_at :: proc(s: ^Screen_State, data: ^Data, index: int) -> ^Topic_Row {
+	when ODIN_TEST {s.draws += 1}
+	return &data.topics[index]
+}
+
+@(private)
+line_at :: proc(s: ^Screen_State, row: ^Topic_Row, index: int) -> Line {
+	when ODIN_TEST {s.draws += 1}
+	return row.lines[index]
+}
+
+// "3 topics, 1 open task, 2 agents working". A count that rests on a part which
+// was never read is left out, and the number of topics is marked with "+".
+@(private)
+totals_text :: proc(buffer: []u8, data: ^Data) -> string {
+	b := strings.builder_from_bytes(buffer)
+	all := data.known == ALL_PARTS
+	more := "" if all else "+"
+	if data.total_topics > MAX_TOPIC_ROWS {
+		fmt.sbprintf(&b, "Showing %d of %d%s topics", MAX_TOPIC_ROWS, data.total_topics, more)
+		return strings.to_string(b)
+	}
+	if all || data.total_topics > 0 {
+		fmt.sbprintf(&b, "%d%s %s", data.total_topics, more, plural(data.total_topics, "topic", "topics") if all else "topics")
+	}
+	if .Board in data.known {
+		if strings.builder_len(b) > 0 {strings.write_string(&b, ", ")}
+		fmt.sbprintf(&b, "%d open %s", data.open, plural(data.open, "task", "tasks"))
+	}
+	if .Agents in data.known {
+		if strings.builder_len(b) > 0 {strings.write_string(&b, ", ")}
+		fmt.sbprintf(&b, "%d %s working", len(data.working), plural(len(data.working), "agent", "agents"))
+	}
+	return strings.to_string(b)
+}
+
+// "3 open, 2 working, paused"; zero counts and "active" are left out. Only a
+// board that was read can say that there is no open task.
+@(private)
+topic_small :: proc(buffer: []u8, row: ^Topic_Row, known: bit_set[Part]) -> string {
 	b := strings.builder_from_bytes(buffer)
 	if row.pinned {strings.write_string(&b, "Pinned, ")}
 	start := strings.builder_len(b)
@@ -96,7 +148,11 @@ topic_small :: proc(buffer: []u8, row: ^Topic_Row) -> string {
 		strings.write_string(&b, life_name(row.life))
 	}
 	if strings.builder_len(b) == start {
-		strings.write_string(&b, "no open tasks" if row.pinned else "No open tasks")
+		if .Board in known {
+			strings.write_string(&b, "no open tasks" if row.pinned else "No open tasks")
+		} else {
+			strings.write_string(&b, "tasks not read yet" if row.pinned else "Tasks not read yet")
+		}
 	}
 	return strings.to_string(b)
 }
@@ -139,7 +195,7 @@ button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string,
 }
 
 @(private)
-draw_topic :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: ui.Rect, row: ^Topic_Row, index: int) {
+draw_topic :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: ui.Rect, row: ^Topic_Row, index: int, known: bit_set[Part]) {
 	r := appshell.list_row(&s.topics, area, TOPIC_ROW, index)
 	theme := v.theme
 	color := theme.subtle if row.key != 0 && row.key == s.topic else ui.Color{}
@@ -148,7 +204,7 @@ draw_topic :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area
 	}
 	appshell.frame_label(f, row.title, .Strong, r.left + 16, r.top + 19, r.width - 24, theme.ink)
 	text: [128]u8
-	appshell.frame_label(f, topic_small(text[:], row), .Small, r.left + 16, r.top + 36, r.width - 24, theme.ink_secondary)
+	appshell.frame_label(f, topic_small(text[:], row, known), .Small, r.left + 16, r.top + 36, r.width - 24, theme.ink_secondary)
 }
 
 @(private)
@@ -192,7 +248,10 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 	appshell.frame_label(f, row.title, .Strong, head.left + 24, head.top + 24, room, theme.ink)
 	text: [200]u8
 	older := ", older agent tasks are not shown" if data.more_agents else ""
-	state := life_name(row.life) if row.listed else "not in the topic store"
+	state := life_name(row.life)
+	if !row.listed {
+		state = "not in the topic store" if .Topics in data.known else "topic store not read"
+	}
 	appshell.frame_label(
 		f,
 		fmt.bprintf(text[:], "%s, %s%s", row.id, state, older),
@@ -214,21 +273,28 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 	}
 	list := lines_area(v)
 	if len(row.lines) == 0 {
-		appshell.frame_label(
-			f,
-			"No tasks yet. Add one with: noko board create --topic <slug> --title <title>",
-			.Body,
-			list.left + 24,
-			list.top + 21,
-			list.width - 48,
-			theme.ink_secondary,
-		)
+		// Lines come from the board and the agent tasks. Unless both were read
+		// and are current there is nothing to claim; a problem has its line.
+		hint := ""
+		current := appshell.view_problem(v) == "" && data.problems[.Board] == "" && data.problems[.Agents] == ""
+		if data.known >= {.Board, .Agents} && current {
+			hint = "No tasks yet. Add one with: noko board create --topic <slug> --title <title>"
+		} else if pending(data, {.Board, .Agents}) {
+			hint = "Loading tasks…"
+		}
+		if hint != "" {
+			appshell.frame_label(f, hint, .Body, list.left + 24, list.top + 21, list.width - 48, theme.ink_secondary)
+		}
 		return
 	}
 	if appshell.frame_push_clip(f, list) {
 		first, end := appshell.list_range(&s.lines, list, len(row.lines), LINE_ROW)
+		when MUTANT == "prefix_scan" {
+			// The same picture at a cost that grows with the scroll position.
+			for i in 0 ..< first {_ = line_at(s, row, i)}
+		}
 		for i in first ..< end {
-			draw_line(s, v, f, list, data, row.lines[i], i)
+			draw_line(s, v, f, list, data, line_at(s, row, i), i)
 		}
 		appshell.frame_pop_clip(f)
 	}
@@ -296,22 +362,9 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	problem := problem_of(v)
 	if ok {
 		sub: [128]u8
-		text: string
-		if data.total_topics > MAX_TOPIC_ROWS {
-			text = fmt.bprintf(sub[:], "Showing %d of %d topics", MAX_TOPIC_ROWS, data.total_topics)
-		} else {
-			text = fmt.bprintf(
-				sub[:],
-				"%d %s, %d open %s, %d %s working",
-				data.total_topics,
-				plural(data.total_topics, "topic", "topics"),
-				data.open,
-				plural(data.open, "task", "tasks"),
-				len(data.working),
-				plural(len(data.working), "agent", "agents"),
-			)
+		if text := totals_text(sub[:], data); text != "" {
+			appshell.frame_label(f, text, .Small, x, area.top + 50, width, theme.ink_secondary)
 		}
-		appshell.frame_label(f, text, .Small, x, area.top + 50, width, theme.ink_secondary)
 	}
 	if problem != "" {
 		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 21, width, theme.coral)
@@ -321,15 +374,18 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 		if ok || problem == "" {
 			appshell.frame_label(f, "Loading topics…", .Body, x, list.top + 27, width, theme.ink_secondary)
 		}
-	} else if len(data.topics) == 0 && data.problems[.Topics] != "" {
-		// The problem line says why; "no topics" would be a guess.
+	} else if len(data.topics) == 0 && (data.known != ALL_PARTS || problem != "") {
+		// Unread, or kept from before a failure: "no topics" would be a guess.
 	} else if len(data.topics) == 0 {
 		appshell.frame_label(f, "No topics yet. Create one with: noko topic create <slug>", .Body, x, list.top + 27, width, theme.ink_secondary)
 	} else {
 		if appshell.frame_push_clip(f, list) {
 			first, end := appshell.list_range(&s.topics, list, len(data.topics), TOPIC_ROW)
+			when MUTANT == "prefix_scan" {
+				for i in 0 ..< first {_ = topic_at(s, data, i)}
+			}
 			for i in first ..< end {
-				draw_topic(s, v, f, list, &data.topics[i], i)
+				draw_topic(s, v, f, list, topic_at(s, data, i), i, data.known)
 			}
 			appshell.frame_pop_clip(f)
 		}

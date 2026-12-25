@@ -39,16 +39,22 @@ Fake :: struct {
 	status_calls: int,
 	cancel_calls: int,
 	cancelled:    u64,
+	numbers_calls: int,
+	stamp_calls:  int,
+	touch:        u64, // the journal of this run changes while it is read
 }
 
 @(private = "file")
 fake_numbers :: proc(user: rawptr, home: string, a: mem.Allocator) -> ([]u64, runhome.Failure) {
 	f := (^Fake)(user)
+	f.numbers_calls += 1
 	if f.failure.reason != .None {return nil, f.failure}
-	out, err := make([]u64, len(f.numbers), a)
+	// Capacity beyond the length, as a listing grown by appending has it.
+	out, err := make([dynamic]u64, len(f.numbers), 2 * len(f.numbers) + 8, a)
 	if err != nil {return nil, {reason = .IO}}
-	copy(out, f.numbers[:])
-	return out, {}
+	copy(out[:], f.numbers[:])
+	// safety: a is the reader's arena, released as a whole; the slice is never deleted.
+	return out[:], {}
 }
 
 @(private = "file")
@@ -67,13 +73,19 @@ fake_inspect :: proc(user: rawptr, home: string, n: u64) -> (facts: runhome.Fact
 
 @(private = "file")
 fake_stamp :: proc(user: rawptr, home: string, n: u64) -> Stamp {
-	return {inode = n, size = (^Fake)(user).stamps[n]}
+	f := (^Fake)(user)
+	f.stamp_calls += 1
+	return {inode = n, size = f.stamps[n]}
 }
 
 @(private = "file")
 fake_status :: proc(user: rawptr, home: string, n: u64, report: ^runhost.Report) {
 	f := (^Fake)(user)
 	f.status_calls += 1
+	if f.touch == n {
+		f.stamps[n] += 1
+		f.touch = 0
+	}
 	kind := f.kinds[n]
 	#partial switch kind {
 	case .Running:
@@ -350,6 +362,243 @@ problems :: proc(t: ^testing.T) {
 		testing.expect_value(t, got.status, appmodel.Read_Status.Failed)
 		testing.expect_value(t, appmodel.problem_text(&got.problem), c.text)
 	}
+}
+
+// Records the size of every live allocation and counts a release or a resize
+// that names another size or an unknown block.
+@(private = "file")
+Sized :: struct {
+	backing: mem.Allocator,
+	blocks:  [32]struct {
+		at:   rawptr,
+		size: int,
+	},
+	live:    int,
+	bad:     int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+	s := (^Sized)(data)
+	releases := old_memory != nil && (mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed)
+	held := -1
+	if releases {
+		for block, i in s.blocks {
+			if block.at == old_memory {held = i}
+		}
+		// A plain free names no size.
+		if held < 0 || (old_size != 0 && old_size != s.blocks[held].size) {s.bad += 1}
+	}
+	out, err := s.backing.procedure(s.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if err != nil {return out, err}
+	if held >= 0 {
+		s.blocks[held] = {}
+		s.live -= 1
+	}
+	if raw_data(out) != nil && (mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed) {
+		free := -1
+		for block, i in s.blocks {
+			if block.at == nil {free = i}
+		}
+		if free < 0 {
+			s.bad += 1
+		} else {
+			s.blocks[free] = {raw_data(out), size}
+			s.live += 1
+		}
+	}
+	return out, err
+}
+
+// Reads until the round is complete, at most 16 calls.
+@(private = "file")
+complete_round :: proc(r: ^Reader, full := false) -> (got: Read, calls: int) {
+	got = read(r, full)
+	calls = 1
+	for got.status == .More && calls < 16 {
+		got = read(r)
+		calls += 1
+	}
+	return
+}
+
+@(private = "file")
+kept_numbers :: proc(t: ^testing.T, r: ^Reader, count: int, loc := #caller_location) -> bool {
+	if !testing.expect_value(t, len(r.kept), count, loc = loc) {return false}
+	for k, i in r.kept {
+		if !testing.expect_value(t, k.row.number, u64(count - i), loc = loc) {return false}
+	}
+	return testing.expect_value(t, r.total, count, loc = loc)
+}
+
+// The listing lives in the scratch arena and is never released on its own, so
+// no release can name a size that is not the block's.
+@(test)
+listing_is_released_with_its_arena :: proc(t: ^testing.T) {
+	for count in ([?]int{1, 3, 33}) {
+		f: Fake
+		defer fake_done(&f)
+		for n in 1 ..= count {
+			if !testing.expect(t, add(&f, u64(n), .Completed)) {return}
+		}
+		// lifetime: memory outlives the reader, which closes with the block below.
+		memory := Sized{backing = context.allocator}
+		{
+			r, ok := reader_open(store_of(&f), "/home", {sized_proc, &memory})
+			if !testing.expect(t, ok) {return}
+			defer reader_close(r)
+			got, _ := complete_round(r)
+			testing.expect_value(t, got.status, appmodel.Read_Status.Published)
+			if !kept_numbers(t, r, count) {return}
+
+			f.failure = {reason = .IO}
+			failed := read(r, full = true)
+			testing.expect_value(t, failed.status, appmodel.Read_Status.Failed)
+			testing.expect(t, failed.data == nil)
+			if !kept_numbers(t, r, count) {return}
+			f.failure = {}
+
+			stop: appservice.Signal
+			appservice.signal_stop(&stop)
+			draft := appmodel.Draft{allocator = context.temp_allocator}
+			problem: appmodel.Problem
+			testing.expect_value(t, reader_read(r, true, &stop, &draft, &problem), appmodel.Read_Status.Unchanged)
+			if !kept_numbers(t, r, count) {return}
+
+			got, _ = complete_round(r)
+			testing.expect(t, got.status == .Published || got.status == .Unchanged)
+			if !kept_numbers(t, r, count) {return}
+		}
+		testing.expect_value(t, memory.bad, 0)
+		testing.expect_value(t, memory.live, 0)
+	}
+}
+
+@(test)
+round_lists_once :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	for n in u64(1) ..= MAX_RUNS {
+		if !testing.expect(t, add(&f, n, .Completed)) {return}
+	}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	got, calls := complete_round(r)
+	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
+	testing.expect_value(t, calls, 8)
+	testing.expect_value(t, f.numbers_calls, 1)
+	testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
+	testing.expect_value(t, f.numbers_calls, 2)
+}
+
+// An entry that vanished between the listing and the read is dealt with once
+// and never shown.
+@(test)
+vanished_names_do_not_stall :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, 1, .Completed)) {return}
+	for n in u64(2) ..= 33 {
+		if !testing.expect(t, add(&f, n, .Vanished)) {return}
+	}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	_, first := must_read(t, r, .More, 0)
+	if !first {return}
+	got, listed := must_read(t, r, .Published, 1)
+	if !listed {return}
+	testing.expect_value(t, got.rows[0].number, u64(1))
+	testing.expect_value(t, f.numbers_calls, 1)
+}
+
+@(test)
+round_keeps_its_listing :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	for n in u64(1) ..= 40 {
+		if !testing.expect(t, add(&f, n, .Completed)) {return}
+	}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	_, first := must_read(t, r, .More, 32)
+	if !first {return}
+	// A run added in the middle of a round is seen by the next one.
+	if !testing.expect(t, add(&f, 41, .Completed)) {return}
+	_, rest := must_read(t, r, .Published, 40)
+	if !rest {return}
+	testing.expect_value(t, f.numbers_calls, 1)
+	added, listed := must_read(t, r, .Published, 41)
+	if !listed {return}
+	testing.expect_value(t, added.rows[0].number, u64(41))
+	testing.expect_value(t, f.numbers_calls, 2)
+	// A full refresh lists again, also in the middle of a round.
+	testing.expect_value(t, read(r, full = true).status, appmodel.Read_Status.More)
+	testing.expect_value(t, read(r, full = true).status, appmodel.Read_Status.More)
+	testing.expect_value(t, f.numbers_calls, 4)
+	got, _ := complete_round(r)
+	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
+	testing.expect_value(t, f.numbers_calls, 4)
+	// A round whose listing failed is listed again.
+	f.failure = {reason = .IO}
+	testing.expect_value(t, read(r).status, appmodel.Read_Status.Failed)
+	f.failure = {}
+	testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
+	testing.expect_value(t, f.numbers_calls, 6)
+}
+
+// One journal probe per row and round, also when the rows wait for a later
+// batch. A cancelled run is read again in the round that had it already.
+@(test)
+changed_journals_probed_once :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	for n in u64(1) ..= MAX_RUNS {
+		if !testing.expect(t, add(&f, n, .Waiting)) {return}
+	}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	warm, _ := complete_round(r)
+	if !testing.expect_value(t, warm.status, appmodel.Read_Status.Published) {return}
+	for n in u64(1) ..= MAX_RUNS {f.stamps[n] = 1}
+	f.status_calls, f.stamp_calls = 0, 0
+	got, calls := complete_round(r)
+	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
+	testing.expect_value(t, calls, 8)
+	testing.expect_value(t, f.stamp_calls, MAX_RUNS)
+	testing.expect_value(t, f.status_calls, MAX_RUNS)
+
+	for n in u64(1) ..= MAX_RUNS {f.stamps[n] = 2}
+	f.status_calls, f.stamp_calls = 0, 0
+	testing.expect_value(t, read(r).status, appmodel.Read_Status.More)
+	testing.expect_value(t, reader_act(r, {verb = VERB_CANCEL, key = MAX_RUNS}), u8(Cancel_Code.Requested))
+	got, calls = complete_round(r)
+	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
+	testing.expect_value(t, calls, 8)
+	testing.expect_value(t, f.stamp_calls, MAX_RUNS + 1)
+	testing.expect_value(t, f.status_calls, MAX_RUNS + 1)
+}
+
+@(test)
+change_during_read_is_seen :: proc(t: ^testing.T) {
+	f: Fake
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, 1, .Waiting)) {return}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	read(r)
+	f.stamps[1] = 1
+	f.touch = 1
+	read(r)
+	testing.expect_value(t, f.status_calls, 2)
+	read(r)
+	testing.expect_value(t, f.status_calls, 3)
+	read(r)
+	testing.expect_value(t, f.status_calls, 3)
 }
 
 // ---- the screen in a shell ---------------------------------------------------
@@ -675,6 +924,8 @@ title_of :: proc(r: ^Rig) -> string {
 }
 
 // The only live run is the oldest of 33, so the first batch does not have it.
+// While rows are being read again the count includes what was retained, so it
+// can also fall when the round completes.
 @(test)
 partial_counts_are_marked :: proc(t: ^testing.T) {
 	f: Fake
@@ -699,13 +950,17 @@ partial_counts_are_marked :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.sh.candidate.count, 1)
 	testing.expect_value(t, r.sh.candidate.rows[0].key, u64(1))
 
-	// A refresh keeps the rows and counts them as incomplete.
+	// A refresh keeps the rows and counts them as incomplete. Run 1 has ended
+	// by now, which the first batch does not know yet.
+	f.kinds[1] = .Completed
 	if !fed(t, &r, .More, full = true) {return}
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "1+ active, 33 in total, still reading"))
 	testing.expect_value(t, title_of(&r), "Noko 3+")
 	if !fed(t, &r, .Published) {return}
-	testing.expect_value(t, title_of(&r), "Noko 3")
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "0 active, 33 in total"))
+	testing.expect_value(t, title_of(&r), "Noko 2")
 }
 
 @(private = "file")

@@ -75,6 +75,8 @@ publish :: proc(hub: ^appmodel.Hub, topics, tasks: int) -> bool {
 		appmodel.snapshot_free(snapshot, hub.allocator)
 		return false
 	}
+	// Every part is given here, as after a first read of all three.
+	data.known = {.Topics, .Board, .Agents}
 	appmodel.hub_publish(hub, 0, snapshot, draft)
 	return true
 }

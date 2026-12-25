@@ -11,9 +11,9 @@ built or run: no test, proof, model, replay, mutation control or driver mode.
 Differences from the text below, as implemented:
 
 * A service that is disabled during its back-off delay also logs `disabled`.
-* The reader marks the rows it read in the current round of batches and reuses
-  them until the round ends, so that more than 32 running runs cannot keep older
-  rows from being read.
+* The reader marks the listed entries it dealt with in the current round of
+  batches and leaves them until the round ends, so that more than 32 running runs
+  cannot keep older rows from being read.
 * Switching to another screen sends `Hidden` to the screen left, which closes an
   open confirmation.
 * While a cancel is on its way the bar says "Cancelling run N…"; a waiting run
@@ -217,7 +217,9 @@ index}, service_main)`. The loop is that of the Rust `spawn`:
 
 A failure code that breaks the grammar is logged as `invalid_failure`. The last
 act of a service thread is to set `finished` under the supervisor mutex and
-signal `done`. `shutdown` stops all signals, waits on `done` until the deadline
+signal `done`. A `disable` that nobody has logged yet is taken over in the same
+critical section, logged outside the lock and only then is `finished` set, so a
+`disable` cannot fall between the two. `shutdown` stops all signals, waits on `done` until the deadline
 and joins only when all are finished. When it returns false it writes `aborted`
 once for each unfinished name, waiting at most `ABORT_LOCK_MS` for the log.
 
@@ -611,17 +613,21 @@ reader_close :: proc(r: ^Reader)
 **Read.** The reader keeps the last rows, their stamps, a reused
 `runhost.Report` and a scratch arena.
 
-1. `numbers`, newest first. A failure gives a problem and `Failed`. Keep the
-   first 256; `total` counts all.
+1. At the start of a round, which is a `full` call or the first after a complete
+   round, list with `numbers`, newest first, into the scratch arena. A failure
+   gives a problem and `Failed`. Copy the first 256 and the count of all out of
+   the arena and release it. The later batches of the round use this copy.
 2. `full` marks every kept row as old.
-3. Walk the numbers and the kept rows together, both descending. A kept row that
-   is not old is reused if it ended (Completed, Cancelled, Failed). One that is
-   `Waiting` or `Nonterminal` is reused if its stamp is unchanged. All others are
-   read. The stamp is taken before the read, so a change during it is seen next
-   time.
-4. After 32 reads stop: the rows so far are published with `loading`, and the
-   status is `More`. Kept rows behind that point stay in the reader and are
-   published too, unless they are gone.
+3. Walk the listing and the kept rows together, both descending. An entry already
+   dealt with in this round keeps what it gave. A kept row that is not old is
+   reused if it ended (Completed, Cancelled, Failed). Every other entry can be
+   dealt with only while fewer than 32 rows were read; its stamp is then taken
+   once. A `Waiting` or `Nonterminal` row whose stamp is unchanged is reused. All
+   others are read. The stamp is taken before the read, so a change during it is
+   seen next time.
+4. Entries left after 32 reads make the status `More`: the rows so far are
+   published with `loading`. Kept rows behind that point stay in the reader and
+   are published too, unless they are gone.
 5. Between two rows look at `stop`; when set return `Unchanged`.
 6. If rows, total and loading equal the last publication return `Unchanged` (or
    continue at once while loading).
@@ -634,7 +640,8 @@ because that path was written for a process that ends. `cause` comes from
 `view.pending_prompt`, workflow and version from the snapshot token.
 
 **Cancel.** `reader_act` refuses a run that is not private or has no journal
-(`Unavailable`), else calls `runhost.pinned_cancel` and marks the row old. This
+(`Unavailable`), else calls `runhost.pinned_cancel`, marks the row old and lets a
+round in progress read it again. This
 takes about a second for a live run, on the worker.
 
 **Drawing**, inside the area: header 64 high with "Runs" and
@@ -797,7 +804,7 @@ with a limit of 10 s and never for a fixed time.
 7. `confirm_undrawn`: Arm, Confirm, Confirm sends nothing.
 8. `turn_table`: all 32 combinations as literals.
 
-**`appservice`, 11 tests**: `never_runs_once`; `on_failure_restarts_only_failure`;
+**`appservice`, 17 tests**: `never_runs_once`; `on_failure_restarts_only_failure`;
 `always_restarts`; `delays` (1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000);
 `duplicate_and_full`; `disable_order` (`started`, `disabled`, `exited`, no
 `restarted`); `shutdown_is_bounded` (a service held by a semaphore: false and one
@@ -807,6 +814,17 @@ file moves to `.1` unchanged); `insecure_and_link` (0644 file moved with its tex
 symlink target unchanged and failures above 0); `two_writers` (two supervisors, 16
 services each on one folder: 64 whole lines, no failure). `log_contention` is
 part of the last one: with the lock held, `disable` returns and `shutdown` ends.
+`disable_at_the_end_is_logged_once` holds a thread just before it finishes, under
+`Never` and after a back-off, and disables on both sides of its end.
+`occupied_folder_is_refused` leaves a folder it did not make alone.
+
+The threads borrow probes and gates from the test's stack, so each supervisor
+ends through one fixture procedure: a bounded shutdown that joins every thread,
+or a report and `_exit(1)` before any owner is unwound or erased.
+`held_thread_is_joined_before_cleanup`, `refused_spawn_waits_for_nothing` and
+`refused_contention_releases_the_lock` check it. `terminal_timeout_exits` does
+nothing in a normal run; `verify:app-shell` runs it alone with
+`NOKO_APPSERVICE_STUCK` set and requires exit 1, the report and no cleanup line.
 
 **`appmodel`, 9 tests**: `take_moves_once`; `newer_replaces_pending`;
 `typed_access` (another type gives false); `failed_keeps_data`; `room` (16 posts
@@ -815,7 +833,7 @@ after one outcome is taken); `actions_first`; `stop_closes_sources` (each
 `open` has one `close`); `create_refuses`; `allocation_failures` (fail at every
 allocation of create, publish and take; no leak).
 
-**`appshell`, 16 tests** with a fake desk and a fake screen:
+**`appshell`, 17 tests** with a fake desk and a fake screen:
 `frame_text` (`"a\nb"`, U+2028, byte 0xFF, a 2000 byte Japanese text: every label
 passes `text.validate_line_text`); `frame_limits` (2000 labels: 512 kept, 1488
 counted, capture succeeds); `label_clip`; `ellipsis` (the kept text fits by
@@ -824,9 +842,10 @@ counted, capture succeeds); `label_clip`; `ellipsis` (the kept text fits by
 `turn_reopens` (open, Ended, open: new painter each time); `failure_does_not_loop`;
 `build_failure_keeps_scene`; `menu_is_built_on_change` (provider calls, a refused
 update, ids of the last accepted menu); `pump_failure_is_reported`;
-`painter_failure_is_reported`; `confirm_only_whole`; `refused_setup_stops`.
+`painter_failure_is_reported`; `confirm_only_whole`; `refused_setup_stops`;
+`refused_history_is_reported`.
 
-**`runs_screen`, 17 tests** with a fake store that counts calls:
+**`runs_screen`, 23 tests** with a fake store that counts calls:
 `states` (each `Evidence` row of `noko-run-defaults.md` section 5.2);
 `ended_read_once` (10 reads: 1 status call); `running_probed_each_time`
 (10 reads: 10); `idle_read_on_change` (10 reads: 1, new stamp: 2);
@@ -837,7 +856,10 @@ call for the shown run after clicks on both buttons); `double_click_is_safe` (tw
 clicks at the place of Cancel run: 0 calls, prompt closed); `problems`;
 `failed_reads_are_told` (health and retained rows); `refused_setup_stops`;
 `partial_counts_are_marked` (33 runs, header and badge); `index_follows_rows`;
-`work_follows_view` (17 rows visited for 100 and 256 runs, at both ends).
+`work_follows_view` (17 rows visited for 100 and 256 runs, at both ends);
+`listing_is_released_with_its_arena`; `round_lists_once`;
+`vanished_names_do_not_stall`; `round_keeps_its_listing`;
+`changed_journals_probed_once`; `change_during_read_is_seen`.
 
 **`tests/app_shell/check.py`**
 
@@ -1004,7 +1026,7 @@ Read `.agents/odin-safety/GUIDE.md` first. Check each package with
 `odin check <package> -vet -no-entry-point` when it is written. Do not build or
 run anything in this phase.
 
-1. `odin/appservice`: signal, decisions, supervisor, log, then its 11 tests.
+1. `odin/appservice`: signal, decisions, supervisor, log, then its 17 tests.
    Put a `// lifetime:` comment on `Start.s`, `Service.data` and
    `Service.signal`. Check the thread handle; if it is nil, clear the slot and
    return `.Thread`. Declare `flock` as `odin/connectors/auth/fs_darwin.odin`

@@ -4,6 +4,7 @@ package appservice
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sync"
@@ -48,39 +49,45 @@ service :: proc(p: ^Probe, name: string, policy: Policy) -> Service {
 }
 
 @(private = "file")
-ran :: proc(t: ^testing.T, p: ^Probe, times: int) {
+ran :: proc(t: ^testing.T, p: ^Probe, times: int) -> bool {
 	for _ in 0 ..< times {
-		testing.expect(t, sync.sema_wait_with_timeout(&p.ran, LIMIT), "the service did not run")
+		if !testing.expect(t, sync.sema_wait_with_timeout(&p.ran, LIMIT), "the service did not run") {return false}
 	}
+	return true
 }
 
+// False when the thread of the slot did not finish within LIMIT.
 @(private = "file")
-await_finished :: proc(t: ^testing.T, s: ^Supervisor, index: int) {
+finished_in_time :: proc(s: ^Supervisor, index: int) -> bool {
 	start := time.tick_now()
 	sync.mutex_lock(&s.mutex)
 	defer sync.mutex_unlock(&s.mutex)
 	for !s.slots[index].finished {
 		left := LIMIT - time.tick_since(start)
-		if left <= 0 {
-			testing.fail_now(t, "the service did not finish")
-		}
+		if left <= 0 {return false}
 		sync.cond_wait_with_timeout(&s.done, &s.mutex, left)
 	}
+	return true
 }
 
 @(private = "file")
 cstr :: proc(text: string) -> cstring {return strings.clone_to_cstring(text, context.temp_allocator)}
 
+// A private folder made by this call. False, with nothing for the caller to
+// remove, when TMPDIR cannot be resolved or the folder is already there.
 @(private = "file")
-folder :: proc(t: ^testing.T, label: string) -> string {
+folder :: proc(label: string) -> (string, bool) {
 	base := os.get_env("TMPDIR", context.temp_allocator)
 	if base == "" {base = "."}
-	resolved: [4096]u8
-	real := posix.realpath(cstr(base), raw_data(resolved[:]))
-	testing.expect(t, real != nil)
+	spelled, serr := strings.clone_to_cstring(base, context.temp_allocator)
+	if serr != nil {return "", false}
+	resolved: [posix.PATH_MAX]u8
+	real := posix.realpath(spelled, raw_data(resolved[:]))
+	if real == nil {return "", false}
 	dir := fmt.aprintf("%s/appservice-%s-%d", string(real), label, posix.getpid(), allocator = context.temp_allocator)
-	testing.expect(t, posix.mkdir(cstr(dir), transmute(posix.mode_t)u16(0o700)) == .OK)
-	return dir
+	made, derr := strings.clone_to_cstring(dir, context.temp_allocator)
+	if derr != nil || posix.mkdir(made, transmute(posix.mode_t)u16(0o700)) != .OK {return "", false}
+	return dir, true
 }
 
 // The test removes the few files a supervisor can leave.
@@ -92,61 +99,248 @@ erase :: proc(dir: string) {
 	posix.rmdir(cstr(dir))
 }
 
+// The caller owns the descriptor until it gives it to open, which consumes it
+// also when it fails.
 @(private = "file")
-log_fd :: proc(t: ^testing.T, dir: string) -> posix.FD {
+log_fd :: proc(dir: string) -> (posix.FD, bool) {
 	fd := posix.open(cstr(dir), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	testing.expect(t, fd >= 0)
-	return fd
+	return fd, fd >= 0
+}
+
+// A supervisor that logs into dir; false with no descriptor left open.
+@(private = "file")
+logging :: proc(dir: string, timing: Timing) -> (^Supervisor, bool) {
+	fd, ok := log_fd(dir)
+	if !ok {return nil, false}
+	return open(fd, timing, context.allocator)
+}
+
+// How much of a file or log was observed. Only .Whole carries a result; .Absent
+// is a file that was never made.
+@(private = "file")
+Seen :: enum u8 {
+	Whole,
+	Absent,
+	Unread,
+	Malformed,
+	Refused,
 }
 
 @(private = "file")
-text_of :: proc(path: string) -> string {
+read_text :: proc(path: string) -> (string, Seen) {
 	data, err := os.read_entire_file(path, context.temp_allocator)
-	if err != nil {return ""}
-	return string(data)
+	if err == os.General_Error.Not_Exist {return "", .Absent}
+	if err != nil {return "", .Unread}
+	return string(data), .Whole
 }
+
+// The text of a file that must be there and readable.
+@(private = "file")
+text_of :: proc(t: ^testing.T, path: string, loc := #caller_location) -> string {
+	text, seen := read_text(path)
+	testing.expect_value(t, seen, Seen.Whole, loc = loc)
+	return text
+}
+
+@(private = "file")
+log_path :: proc(dir: string) -> string {return fmt.tprintf("%s/supervisor.jsonl", dir)}
 
 @(private = "file")
 Line :: struct {
 	event, detail, name: string, // detail "" stands for null
 }
 
+// Holds a service thread just before it finishes.
 @(private = "file")
-lines_of :: proc(t: ^testing.T, dir: string) -> []Line {
-	out := make([dynamic]Line, context.temp_allocator)
-	text := text_of(fmt.tprintf("%s/supervisor.jsonl", dir))
-	for raw in strings.split_lines_iterator(&text) {
+Gate :: struct {
+	reached, release: sync.Sema,
+	expired:          bool, // atomic: the thread went on without a release
+}
+
+@(private = "file")
+gate_wait :: proc(data: rawptr) {
+	g := (^Gate)(data)
+	sync.sema_post(&g.reached)
+	if !sync.sema_wait_with_timeout(&g.release, LIMIT) {sync.atomic_store(&g.expired, true)}
+}
+
+@(private = "file")
+STUCK_REPORT :: "appservice fixture: a service thread did not stop, exiting before its owners end"
+
+// One supervisor of a test with what its threads borrow. Every test defers
+// settle in the scope that owns the probes and the gate, after erase.
+@(private = "file")
+Rig :: struct {
+	s:        ^Supervisor, // nil once a shutdown returned true, which freed it
+	gate:     ^Gate, // lifetime: nil, or borrowed by the threads until settle joined them
+	deaf:     ^Probe, // lifetime: as gate
+	started:  int,
+	released: bool,
+	waits:    int, // waits for a slot to finish
+	joined:   int, // shutdowns that returned true
+	// For the controls.
+	refuse_at: int, // the spawn with this number, from 1, is refused; 0 none
+	grace_ms:  int, // of settle; 0 is LIMIT
+	stuck:     bool, // settle releases nothing
+}
+
+// Opens the supervisor, logging into dir or without a log for "". False leaves
+// nothing open.
+@(private = "file")
+rigged :: proc(t: ^testing.T, r: ^Rig, dir: string, timing: Timing = {1, 4}) -> bool {
+	ok: bool
+	if dir == "" {
+		r.s, ok = open(-1, timing, context.allocator)
+	} else {
+		r.s, ok = logging(dir, timing)
+	}
+	return testing.expect(t, ok)
+}
+
+// An injected refusal answers as spawn does when no thread can be made: nothing
+// is started and nothing may be waited for.
+@(private = "file")
+start_in :: proc(t: ^testing.T, r: ^Rig, service: Service) -> bool {
+	if r.refuse_at == r.started + 1 {return false}
+	if !testing.expect_value(t, spawn(r.s, service), Spawn_Error.None) {return false}
+	r.started += 1
+	return true
+}
+
+@(private = "file")
+await_slot :: proc(t: ^testing.T, r: ^Rig, index: int) -> bool {
+	r.waits += 1
+	return testing.expect(t, finished_in_time(r.s, index), "the service did not finish")
+}
+
+// Lets a held thread go on. One permit, also for a thread that arrives later.
+@(private = "file")
+release_held :: proc(r: ^Rig) {
+	if r.released || r.started == 0 || r.stuck {return}
+	r.released = true
+	if r.gate != nil {sync.sema_post(&r.gate.release)}
+	if r.deaf != nil {sync.sema_post(&r.deaf.gate)}
+}
+
+// The only way a supervisor ends. One bounded shutdown joins every thread. When
+// it fails a thread still borrows the caller's stack, so the process exits
+// before anything unwinds or is erased.
+@(private = "file")
+settle :: proc(r: ^Rig) {
+	if r.s == nil {return}
+	release_held(r)
+	grace := r.grace_ms
+	if grace == 0 {grace = int(LIMIT / time.Millisecond)}
+	if !shutdown(r.s, grace) {
+		fmt.eprintln(STUCK_REPORT)
+		posix._exit(1)
+	}
+	r.s = nil
+	r.joined += 1
+}
+
+// A shutdown that must give up because a thread is held. An unexpected true
+// freed the supervisor, which is recorded so that nothing touches it again.
+@(private = "file")
+gives_up :: proc(t: ^testing.T, r: ^Rig) -> bool {
+	if !shutdown(r.s, 20) {return true}
+	r.s = nil
+	r.joined += 1
+	return testing.expect(t, false, "the shutdown did not wait for the held thread")
+}
+
+// The records of a log. Every record ends with a newline, so a cut tail is
+// refused, as is any record the supervisor would not write. Nothing is returned
+// unless all of it was taken. a is an arena of the caller.
+@(private = "file")
+parse_lines :: proc(text: string, a: mem.Allocator) -> ([dynamic]Line, Seen) {
+	if text != "" && !strings.has_suffix(text, "\n") {return nil, .Malformed}
+	out, made := make([dynamic]Line, a)
+	if made != nil {return nil, .Refused}
+	rest := text
+	for raw in strings.split_lines_iterator(&rest) {
+		if !json.is_valid(transmute([]u8)raw) {return nil, .Malformed}
 		value, err := json.parse(transmute([]u8)raw, .JSON, true, context.temp_allocator)
-		testing.expectf(t, err == .None, "not a whole line: %q", raw)
-		object, ok := value.(json.Object)
-		testing.expect(t, ok && len(object) == 3, raw)
+		object, is_object := value.(json.Object)
+		if err != .None || !is_object || len(object) != 3 {return nil, .Malformed}
 		line: Line
-		line.event, _ = object["event"].(json.String)
-		line.name, _ = object["name"].(json.String)
+		has_event, has_name: bool
+		line.event, has_event = object["event"].(json.String)
+		line.name, has_name = object["name"].(json.String)
+		if !has_event || !has_name {return nil, .Malformed}
 		#partial switch v in object["detail"] {
 		case json.String:
 			line.detail = v
 		case json.Null:
 		case:
-			testing.expect(t, false, raw)
+			return nil, .Malformed
 		}
-		append(&out, line)
+		added, grew := append(&out, line)
+		if grew != nil || added != 1 {return nil, .Refused}
 	}
-	return out[:]
+	return out, .Whole
 }
 
 @(private = "file")
-events_of :: proc(t: ^testing.T, dir: string) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	for line in lines_of(t, dir) {
-		if strings.builder_len(b) > 0 {strings.write_byte(&b, ' ')}
-		strings.write_string(&b, line.event)
-		if line.detail != "" {
-			strings.write_byte(&b, ':')
-			strings.write_string(&b, line.detail)
+lines_of :: proc(dir: string) -> ([dynamic]Line, Seen) {
+	text, seen := read_text(log_path(dir))
+	if seen != .Whole {return nil, seen}
+	return parse_lines(text, context.temp_allocator)
+}
+
+// "event" or "event:detail" for each record, in order. a is an arena of the
+// caller; a short write gives no text.
+@(private = "file")
+render :: proc(lines: []Line, a: mem.Allocator) -> (string, Seen) {
+	b, made := strings.builder_make(a)
+	if made != nil {return "", .Refused}
+	for line, i in lines {
+		parts := [?]string{" " if i > 0 else "", line.event, ":" if line.detail != "" else "", line.detail}
+		for part in parts {
+			if strings.write_string(&b, part) != len(part) {return "", .Refused}
 		}
 	}
-	return strings.to_string(b)
+	return strings.to_string(b), .Whole
+}
+
+@(private = "file")
+events_of :: proc(dir: string) -> (string, Seen) {
+	lines, seen := lines_of(dir)
+	if seen != .Whole {return "", seen}
+	return render(lines[:], context.temp_allocator)
+}
+
+// Fails unless the whole log was read and holds exactly these events.
+@(private = "file")
+expect_events :: proc(t: ^testing.T, dir, want: string, loc := #caller_location) {
+	got, seen := events_of(dir)
+	testing.expect_value(t, seen, Seen.Whole, loc = loc)
+	testing.expect_value(t, got, want, loc = loc)
+}
+
+// Grants `left` requests for memory and refuses every later one.
+@(private = "file")
+Budget :: struct {
+	left:    int,
+	backing: mem.Allocator, // lifetime: outlives the budget's users
+}
+
+@(private = "file")
+budget_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	b := (^Budget)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if b.left <= 0 {return nil, .Out_Of_Memory}
+		b.left -= 1
+	}
+	return b.backing.procedure(b.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
 @(private = "file")
@@ -158,50 +352,54 @@ file_mode :: proc(path: string) -> u32 {
 
 @(test)
 never_runs_once :: proc(t: ^testing.T) {
-	dir := folder(t, "never")
+	dir, made := folder("never")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
 	p := Probe{results = {"boom"}, hold_from = -1}
-	testing.expect_value(t, spawn(s, service(&p, "one", .Never)), Spawn_Error.None)
-	await_finished(t, s, 0)
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the thread that borrows p
+	if !start_in(t, &r, service(&p, "one", .Never)) {return}
+	if !await_slot(t, &r, 0) {return}
 	testing.expect_value(t, sync.atomic_load(&p.runs), 1)
-	testing.expect_value(t, events_of(t, dir), "started exited:boom")
-	testing.expect(t, shutdown(s, 10_000))
+	expect_events(t, dir, "started exited:boom")
 }
 
 @(test)
 on_failure_restarts_only_failure :: proc(t: ^testing.T) {
-	dir := folder(t, "onfail")
+	dir, made := folder("onfail")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
 	p := Probe{results = {"boom", "Bad Code", ""}, hold_from = -1}
-	testing.expect_value(t, spawn(s, service(&p, "one", .On_Failure)), Spawn_Error.None)
-	await_finished(t, s, 0)
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the thread that borrows p
+	if !start_in(t, &r, service(&p, "one", .On_Failure)) {return}
+	if !await_slot(t, &r, 0) {return}
 	testing.expect_value(t, sync.atomic_load(&p.runs), 3)
-	testing.expect_value(
+	expect_events(
 		t,
-		events_of(t, dir),
+		dir,
 		"started exited:boom restarted started exited:invalid_failure restarted started exited",
 	)
-	testing.expect(t, shutdown(s, 10_000))
 }
 
 @(test)
 always_restarts :: proc(t: ^testing.T) {
-	dir := folder(t, "always")
+	dir, made := folder("always")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
 	p := Probe{hold_from = 3}
-	testing.expect_value(t, spawn(s, service(&p, "one", .Always)), Spawn_Error.None)
-	ran(t, &p, 4)
-	testing.expect(t, shutdown(s, 10_000))
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the thread that borrows p
+	if !start_in(t, &r, service(&p, "one", .Always)) {return}
+	if !ran(t, &p, 4) {return}
+	settle(&r)
 	testing.expect_value(t, sync.atomic_load(&p.runs), 4)
-	testing.expect_value(
+	expect_events(
 		t,
-		events_of(t, dir),
+		dir,
 		"started exited restarted started exited restarted started exited restarted started exited",
 	)
 }
@@ -220,78 +418,242 @@ delays :: proc(t: ^testing.T) {
 	testing.expect(t, !wants_restart(.Never, true) && !wants_restart(.Never, false))
 }
 
+@(private = "file")
+NAMES := [MAX_SERVICES]string {
+	"s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07",
+	"s08", "s09", "s10", "s11", "s12", "s13", "s14", "s15",
+}
+
+// One Never service per name. False at the first refusal.
+@(private = "file")
+start_all :: proc(t: ^testing.T, r: ^Rig, probes: []Probe) -> bool {
+	for name, i in NAMES {
+		if !start_in(t, r, service(&probes[i], name, .Never)) {return false}
+	}
+	return true
+}
+
 @(test)
 duplicate_and_full :: proc(t: ^testing.T) {
-	s, ok := open(-1, {1, 4}, context.allocator)
-	testing.expect(t, ok)
-	names := [?]string {
-		"s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07",
-		"s08", "s09", "s10", "s11", "s12", "s13", "s14", "s15",
-	}
 	probes: [MAX_SERVICES + 1]Probe
 	for &p in probes {p.hold_from = 0}
-	for name, i in names {
-		testing.expect_value(t, spawn(s, service(&probes[i], name, .Never)), Spawn_Error.None)
-	}
+	r: Rig
+	if !rigged(t, &r, "") {return}
+	defer settle(&r) // lifetime: joins the threads that borrow probes
+	if !start_all(t, &r, probes[:]) {return}
+	s := r.s
 	last := &probes[MAX_SERVICES]
 	testing.expect_value(t, spawn(s, service(last, "s03", .Never)), Spawn_Error.Duplicate)
 	testing.expect_value(t, spawn(s, service(last, "s16", .Never)), Spawn_Error.Full)
 	testing.expect_value(t, spawn(s, service(last, "Bad Name", .Never)), Spawn_Error.Bad_Service)
 	testing.expect_value(t, spawn(s, service(last, "", .Never)), Spawn_Error.Bad_Service)
 	testing.expect_value(t, spawn(s, Service{name = "norun", signal = &last.signal}), Spawn_Error.Bad_Service)
-	for i in 0 ..< MAX_SERVICES {ran(t, &probes[i], 1)}
+	for i in 0 ..< MAX_SERVICES {
+		if !ran(t, &probes[i], 1) {return}
+	}
 	testing.expect(t, log_failures(s) > 0) // no log: every event is counted
-	testing.expect(t, shutdown(s, 10_000))
+	settle(&r)
 	testing.expect_value(t, sync.atomic_load(&last.runs), 0)
 }
 
 @(test)
 disable_order :: proc(t: ^testing.T) {
-	dir := folder(t, "disable")
+	dir, made := folder("disable")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
 	p := Probe{hold_from = 0}
-	testing.expect_value(t, spawn(s, service(&p, "one", .Always)), Spawn_Error.None)
-	ran(t, &p, 1)
-	testing.expect(t, !disable(s, "two"))
-	testing.expect(t, disable(s, "one"))
-	await_finished(t, s, 0)
-	testing.expect(t, disable(s, "one")) // logged once only
-	testing.expect_value(t, events_of(t, dir), "started disabled exited")
-	testing.expect(t, shutdown(s, 10_000))
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the thread that borrows p
+	if !start_in(t, &r, service(&p, "one", .Always)) {return}
+	if !ran(t, &p, 1) {return}
+	testing.expect(t, !disable(r.s, "two"))
+	testing.expect(t, disable(r.s, "one"))
+	if !await_slot(t, &r, 0) {return}
+	testing.expect(t, disable(r.s, "one")) // logged once only
+	expect_events(t, dir, "started disabled exited")
+}
+
+@(private = "file")
+await_exit :: proc(dir: string) -> bool {
+	start := time.tick_now()
+	for time.tick_since(start) < LIMIT {
+		text, seen := read_text(log_path(dir))
+		if seen == .Unread {return false}
+		if strings.contains(text, "exited") {return true}
+		time.sleep(time.Millisecond)
+	}
+	return false
+}
+
+// A service that ends by itself, or leaves its back-off, is disabled on either
+// side of its end: the event is logged once each time. Every result is read
+// before disable is asked again, which would log a lost event itself.
+@(test)
+disable_at_the_end_is_logged_once :: proc(t: ^testing.T) {
+	Case :: struct {
+		policy: Policy,
+		after:  bool,
+	}
+	cases := [?]Case{{.Never, false}, {.Never, true}, {.On_Failure, false}, {.On_Failure, true}}
+	for c, i in cases {
+		dir, made := folder(fmt.tprintf("end%d", i))
+		if !testing.expect(t, made) {return}
+		defer erase(dir)
+		gate: Gate
+		p := Probe{results = {"boom"}, hold_from = -1}
+		r: Rig
+		if !rigged(t, &r, dir, {60_000, 60_000}) {return}
+		// lifetime: the thread borrows gate and p until this settle joined it,
+		// which is before erase and before the next case.
+		defer settle(&r)
+		r.gate = &gate
+		r.s.gate, r.s.gate_data = gate_wait, &gate
+		if !start_in(t, &r, service(&p, "one", c.policy)) {return}
+		if c.policy == .On_Failure {
+			// The delay is a minute: the stop finds the thread in it, or on the way.
+			testing.expect(t, await_exit(dir))
+			signal_stop(&p.signal)
+		}
+		if !testing.expect(t, sync.sema_wait_with_timeout(&gate.reached, LIMIT), "the thread did not reach its end") {
+			return
+		}
+		if !c.after {testing.expect(t, disable(r.s, "one"))}
+		release_held(&r)
+		if !await_slot(t, &r, 0) {return}
+		if c.after {
+			expect_events(t, dir, "started exited:boom")
+			testing.expect(t, disable(r.s, "one"))
+		}
+		expect_events(t, dir, "started exited:boom disabled")
+		testing.expect_value(t, log_failures(r.s), u64(0))
+		testing.expect(t, disable(r.s, "one"))
+		expect_events(t, dir, "started exited:boom disabled")
+		testing.expect_value(t, log_failures(r.s), u64(0))
+		testing.expect(t, !sync.atomic_load(&gate.expired), "the gate gave up before its release")
+	}
+	// Without a log every event counts: started, exited and disabled.
+	gate: Gate
+	p := Probe{hold_from = -1}
+	r: Rig
+	if !rigged(t, &r, "") {return}
+	defer settle(&r) // lifetime: joins the thread that borrows gate and p
+	r.gate = &gate
+	r.s.gate, r.s.gate_data = gate_wait, &gate
+	if !start_in(t, &r, service(&p, "one", .Never)) {return}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&gate.reached, LIMIT), "the thread did not reach its end") {
+		return
+	}
+	testing.expect(t, disable(r.s, "one"))
+	release_held(&r)
+	if !await_slot(t, &r, 0) {return}
+	testing.expect_value(t, log_failures(r.s), u64(3))
+	testing.expect(t, disable(r.s, "one"))
+	testing.expect_value(t, log_failures(r.s), u64(3))
+	testing.expect(t, !sync.atomic_load(&gate.expired), "the gate gave up before its release")
+}
+
+// A thread held across a shutdown's grace keeps every owner; the release and
+// the final join come before anything of this scope ends.
+@(test)
+held_thread_is_joined_before_cleanup :: proc(t: ^testing.T) {
+	dir, made := folder("held-end")
+	if !testing.expect(t, made) {return}
+	defer erase(dir)
+	gate: Gate
+	p := Probe{hold_from = -1}
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the thread that borrows gate and p
+	r.gate = &gate
+	r.s.gate, r.s.gate_data = gate_wait, &gate
+	if !start_in(t, &r, service(&p, "one", .Never)) {return}
+	if !testing.expect(t, sync.sema_wait_with_timeout(&gate.reached, LIMIT), "the thread did not reach its end") {
+		return
+	}
+	if !gives_up(t, &r) {return}
+	testing.expect_value(t, r.joined, 0)
+	testing.expect(t, !r.released)
+	settle(&r)
+	testing.expect_value(t, r.joined, 1)
+	testing.expect(t, r.released && r.s == nil)
+	testing.expect(t, !sync.atomic_load(&gate.expired), "the gate gave up before its release")
+	expect_events(t, dir, "started exited aborted")
+}
+
+// The negative control of settle. It does nothing in a normal run: verify:
+// app-shell runs it alone with NOKO_APPSERVICE_STUCK set and requires exit 1,
+// the report and no line from the deferred cleanup.
+@(test)
+terminal_timeout_exits :: proc(t: ^testing.T) {
+	if os.get_env("NOKO_APPSERVICE_STUCK", context.temp_allocator) == "" {return}
+	gate: Gate
+	p := Probe{hold_from = -1}
+	r := Rig{grace_ms = 20, stuck = true}
+	if !rigged(t, &r, "") {return}
+	defer fmt.eprintln("cleanup ran after a failed join")
+	defer settle(&r) // lifetime: exits the process while gate and p are still borrowed
+	r.gate = &gate
+	r.s.gate, r.s.gate_data = gate_wait, &gate
+	if !start_in(t, &r, service(&p, "one", .Never)) {return}
+	testing.expect(t, sync.sema_wait_with_timeout(&gate.reached, LIMIT), "the thread did not reach its end")
+}
+
+// A folder that is already there belongs to someone else: the fixture refuses
+// it and leaves it alone.
+@(test)
+occupied_folder_is_refused :: proc(t: ^testing.T) {
+	first, made := folder("occupied")
+	if !testing.expect(t, made) {return}
+	defer erase(first)
+	// erase removes "target", so the sentinel goes with the folder that owns it.
+	sentinel := fmt.tprintf("%s/target", first)
+	write_file(t, sentinel, "theirs\n", 0o600)
+	second, again := folder("occupied")
+	testing.expect(t, !again)
+	testing.expect_value(t, second, "")
+	testing.expect_value(t, text_of(t, sentinel), "theirs\n")
+	fresh, ok := folder("occupied-after")
+	if !testing.expect(t, ok) {return}
+	defer erase(fresh)
+	expect_clean_run(t, fresh)
 }
 
 @(test)
 shutdown_is_bounded :: proc(t: ^testing.T) {
-	dir := folder(t, "bounded")
+	dir, made := folder("bounded")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
 	p := Probe{deaf = true, hold_from = -1}
-	testing.expect_value(t, spawn(s, service(&p, "one", .Never)), Spawn_Error.None)
-	ran(t, &p, 1)
-	testing.expect(t, !shutdown(s, 20))
-	testing.expect(t, !shutdown(s, 20))
-	testing.expect_value(t, events_of(t, dir), "started aborted") // once
-	testing.expect_value(t, spawn(s, service(&p, "two", .Never)), Spawn_Error.Closing)
-	sync.sema_post(&p.gate)
-	testing.expect(t, shutdown(s, 10_000))
-	testing.expect_value(t, events_of(t, dir), "started aborted exited")
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: releases and joins the thread that borrows p
+	r.deaf = &p
+	if !start_in(t, &r, service(&p, "one", .Never)) {return}
+	if !ran(t, &p, 1) {return}
+	if !gives_up(t, &r) {return}
+	if !gives_up(t, &r) {return}
+	expect_events(t, dir, "started aborted") // once
+	testing.expect_value(t, spawn(r.s, service(&p, "two", .Never)), Spawn_Error.Closing)
+	settle(&r)
+	expect_events(t, dir, "started aborted exited")
 }
 
 @(test)
 log_lines :: proc(t: ^testing.T) {
-	dir := folder(t, "lines")
+	dir, made := folder("lines")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
 	p := Probe{results = {"boom"}, hold_from = -1}
-	testing.expect_value(t, spawn(s, service(&p, "one", .Never)), Spawn_Error.None)
-	await_finished(t, s, 0)
-	testing.expect_value(t, log_failures(s), u64(0))
-	testing.expect(t, shutdown(s, 10_000))
-	got := lines_of(t, dir)
+	r: Rig
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the thread that borrows p
+	if !start_in(t, &r, service(&p, "one", .Never)) {return}
+	if !await_slot(t, &r, 0) {return}
+	testing.expect_value(t, log_failures(r.s), u64(0))
+	settle(&r)
+	got, seen := lines_of(dir)
+	testing.expect_value(t, seen, Seen.Whole)
 	testing.expect_value(t, len(got), 2)
 	if len(got) == 2 {
 		testing.expect_value(t, got[0], Line{event = "started", name = "one"})
@@ -299,10 +661,54 @@ log_lines :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(
 		t,
-		text_of(fmt.tprintf("%s/supervisor.jsonl", dir)),
+		text_of(t, log_path(dir)),
 		"{\"detail\":null,\"event\":\"started\",\"name\":\"one\"}\n{\"detail\":\"boom\",\"event\":\"exited\",\"name\":\"one\"}\n",
 	)
 	testing.expect_value(t, file_mode(fmt.tprintf("%s/supervisor.jsonl", dir)), u32(0o100600))
+	refused_observations(t)
+}
+
+// An observation that is not whole gives nothing to compare.
+@(private = "file")
+refused_observations :: proc(t: ^testing.T) {
+	record := "{\"detail\":null,\"event\":\"started\",\"name\":\"one\"}\n"
+	bad := [?]string {
+		record[:len(record) - 1], // no newline
+		strings.concatenate({record[:len(record) - 3], "\n"}, context.temp_allocator),
+		"not json\n",
+		"\n",
+		"[]\n",
+		"{\"event\":\"started\",\"name\":\"one\"}\n",
+		"{\"detail\":1,\"event\":\"started\",\"name\":\"one\"}\n",
+		"{\"detail\":null,\"event\":1,\"name\":\"one\"}\n",
+		"{\"detail\":null,\"event\":\"started\",\"name\":null}\n",
+	}
+	for text in bad {
+		for input in ([]string{text, strings.concatenate({record, text}, context.temp_allocator)}) {
+			lines, seen := parse_lines(input, context.temp_allocator)
+			testing.expectf(t, seen == .Malformed && lines == nil, "accepted %q", input)
+		}
+	}
+	// Nine records: the second growth of the list is for the last one.
+	nine := strings.repeat(record, 9, context.temp_allocator)
+	budget := Budget{1, context.temp_allocator}
+	lines, seen := parse_lines(nine, mem.Allocator{budget_proc, &budget})
+	testing.expect_value(t, seen, Seen.Refused)
+	testing.expect(t, lines == nil)
+	whole, all := parse_lines(nine, context.temp_allocator)
+	testing.expect_value(t, all, Seen.Whole)
+	testing.expect_value(t, len(whole), 9)
+	// No room at all, then room for the first event only.
+	two := [?]Line{{event = "started"}, {event = "exited", detail = "boom"}}
+	for grants in 0 ..< 2 {
+		short := Budget{grants, context.temp_allocator}
+		text, rendered := render(two[:], mem.Allocator{budget_proc, &short})
+		testing.expect_value(t, rendered, Seen.Refused)
+		testing.expect_value(t, text, "")
+	}
+	text, rendered := render(two[:], context.temp_allocator)
+	testing.expect_value(t, rendered, Seen.Whole)
+	testing.expect_value(t, text, "started exited:boom")
 }
 
 @(private = "file")
@@ -316,16 +722,65 @@ write_file :: proc(t: ^testing.T, path, text: string, mode: u16, size: i64 = -1)
 	posix.close(fd)
 }
 
+// One service run by the rig's own supervisor, which is joined before the
+// return. False when it could not be set up: failures then says nothing.
 @(private = "file")
-run_one :: proc(t: ^testing.T, dir: string) -> (failures: u64) {
-	s, ok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, ok)
+run_one :: proc(t: ^testing.T, r: ^Rig, dir: string) -> (failures: u64, done: bool) {
 	p := Probe{hold_from = -1}
-	testing.expect_value(t, spawn(s, service(&p, "one", .Never)), Spawn_Error.None)
-	await_finished(t, s, 0)
-	failures = log_failures(s)
-	testing.expect(t, shutdown(s, 10_000))
-	return
+	if !rigged(t, r, dir) {return 0, false}
+	defer settle(r) // lifetime: joins the thread that borrows p
+	if !start_in(t, r, service(&p, "one", .Never)) {return 0, false}
+	if !await_slot(t, r, 0) {return 0, false}
+	return log_failures(r.s), true
+}
+
+// A run that logs without a failure.
+@(private = "file")
+expect_clean_run :: proc(t: ^testing.T, dir: string) {
+	r: Rig
+	failures, done := run_one(t, &r, dir)
+	if testing.expect(t, done) {testing.expect_value(t, failures, u64(0))}
+}
+
+// No thread for the first service, or for the third: nothing is waited for, and
+// the supervisor and its descriptor are released once after the started threads.
+@(test)
+refused_spawn_waits_for_nothing :: proc(t: ^testing.T) {
+	dir, made := folder("refused")
+	if !testing.expect(t, made) {return}
+	defer erase(dir)
+	first := Rig{refuse_at = 1}
+	_, done := run_one(t, &first, dir)
+	testing.expect(t, !done)
+	testing.expect_value(t, first.started, 0)
+	testing.expect_value(t, first.waits, 0)
+	testing.expect_value(t, first.joined, 1)
+	_, seen := events_of(dir)
+	testing.expect_value(t, seen, Seen.Absent)
+	// A log that cannot be read is not an empty one: a link to itself.
+	path := cstr(log_path(dir))
+	if !testing.expect(t, posix.symlink(path, path) == .OK) {return}
+	unread, failed := events_of(dir)
+	testing.expect_value(t, failed, Seen.Unread)
+	testing.expect_value(t, unread, "")
+	if !testing.expect(t, posix.unlink(path) == .OK) {return}
+
+	probes: [MAX_SERVICES]Probe
+	for &p in probes {p.hold_from = 0}
+	r := Rig{refuse_at = 3}
+	if !rigged(t, &r, dir) {return}
+	defer settle(&r) // lifetime: joins the threads that borrow probes
+	logs := r.s.logs
+	testing.expect(t, !start_all(t, &r, probes[:]))
+	testing.expect_value(t, r.started, 2)
+	for i in 0 ..< r.started {
+		if !ran(t, &probes[i], 1) {return}
+	}
+	settle(&r)
+	testing.expect_value(t, r.waits, 0)
+	testing.expect_value(t, r.joined, 1)
+	testing.expect_value(t, posix.fcntl(logs, .GETFD), -1)
+	testing.expect_value(t, sync.atomic_load(&probes[2].runs), 0)
 }
 
 // A log whose opens fail once with `error`, or whose name is replaced by a
@@ -365,7 +820,8 @@ fault_status :: proc(user: rawptr, dir: posix.FD, name: cstring, out: ^posix.sta
 // One line written into dir with these faults.
 @(private = "file")
 write_faulty :: proc(t: ^testing.T, dir: string, f: ^Faults) -> bool {
-	logs := log_fd(t, dir)
+	logs, ok := log_fd(dir)
+	if !testing.expect(t, ok) {return false}
 	defer posix.close(logs)
 	line := "line\n"
 	return write_line(logs, transmute([]u8)line, {user = f, open = fault_open, status = fault_status})
@@ -379,32 +835,34 @@ exists :: proc(path: string) -> bool {
 
 @(test)
 rotation :: proc(t: ^testing.T) {
-	dir := folder(t, "rotate")
+	dir, made := folder("rotate")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
 	path := fmt.tprintf("%s/supervisor.jsonl", dir)
 	write_file(t, path, "keep\n", 0o600, MAX_LOG_BYTES + 1)
-	testing.expect_value(t, run_one(t, dir), u64(0))
+	expect_clean_run(t, dir)
 	old := fmt.tprintf("%s/supervisor.jsonl.1", dir)
 	st: posix.stat_t
 	testing.expect(t, posix.lstat(cstr(old), &st) == .OK)
 	testing.expect_value(t, i64(st.st_size), i64(MAX_LOG_BYTES + 1))
-	testing.expect(t, strings.has_prefix(text_of(old), "keep\n"))
-	testing.expect_value(t, events_of(t, dir), "started exited")
+	testing.expect(t, strings.has_prefix(text_of(t, old), "keep\n"))
+	expect_events(t, dir, "started exited")
 
 	// A healthy log is not moved because an open failed for another reason.
-	healthy := folder(t, "healthy")
+	healthy, healthy_made := folder("healthy")
+	if !testing.expect(t, healthy_made) {return}
 	defer erase(healthy)
 	log := fmt.tprintf("%s/supervisor.jsonl", healthy)
 	backup := fmt.tprintf("%s/supervisor.jsonl.1", healthy)
 	write_file(t, log, "old\n", 0o600)
 	full := Faults{fail_open = 2, error = .EMFILE} // the open after "it exists"
 	testing.expect(t, !write_faulty(t, healthy, &full))
-	testing.expect_value(t, text_of(log), "old\n")
+	testing.expect_value(t, text_of(t, log), "old\n")
 	testing.expect(t, !exists(backup))
 
 	interrupted := Faults{fail_open = 1, error = .EINTR}
 	testing.expect(t, write_faulty(t, healthy, &interrupted))
-	testing.expect_value(t, text_of(log), "old\nline\n")
+	testing.expect_value(t, text_of(t, log), "old\nline\n")
 	testing.expect(t, !exists(backup))
 
 	stuck := Faults{fail_open = 1, error = .EINTR, always = true}
@@ -412,7 +870,8 @@ rotation :: proc(t: ^testing.T) {
 	testing.expect_value(t, stuck.opens, EINTR_LIMIT)
 
 	// An oversized log that becomes a healthy one before the rename stays.
-	swapped := folder(t, "swapped")
+	swapped, swapped_made := folder("swapped")
+	if !testing.expect(t, swapped_made) {return}
 	defer erase(swapped)
 	big := fmt.tprintf("%s/supervisor.jsonl", swapped)
 	spare := fmt.tprintf("%s/target", swapped)
@@ -420,41 +879,47 @@ rotation :: proc(t: ^testing.T) {
 	write_file(t, spare, "new\n", 0o600)
 	replaced := Faults{swap_on_stat = 1, path = big, healthy = spare}
 	testing.expect(t, !write_faulty(t, swapped, &replaced))
-	testing.expect_value(t, text_of(big), "new\n")
+	testing.expect_value(t, text_of(t, big), "new\n")
 	testing.expect(t, !exists(fmt.tprintf("%s/supervisor.jsonl.1", swapped)))
 }
 
 @(test)
 insecure_and_link :: proc(t: ^testing.T) {
-	dir := folder(t, "insecure")
+	dir, made := folder("insecure")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
 	path := fmt.tprintf("%s/supervisor.jsonl", dir)
 	write_file(t, path, "old\n", 0o644)
-	testing.expect_value(t, run_one(t, dir), u64(0))
-	testing.expect_value(t, text_of(fmt.tprintf("%s/supervisor.jsonl.1", dir)), "old\n")
+	expect_clean_run(t, dir)
+	testing.expect_value(t, text_of(t, fmt.tprintf("%s/supervisor.jsonl.1", dir)), "old\n")
 	testing.expect_value(t, file_mode(path), u32(0o100600))
-	testing.expect_value(t, events_of(t, dir), "started exited")
+	expect_events(t, dir, "started exited")
 
-	other := folder(t, "link")
+	other, other_made := folder("link")
+	if !testing.expect(t, other_made) {return}
 	defer erase(other)
 	target := fmt.tprintf("%s/target", other)
 	write_file(t, target, "target\n", 0o600)
 	link := fmt.tprintf("%s/supervisor.jsonl", other)
 	testing.expect(t, posix.symlink(cstr(target), cstr(link)) == .OK)
-	testing.expect(t, run_one(t, other) > 0)
-	testing.expect_value(t, text_of(target), "target\n")
+	linked: Rig
+	failures, done := run_one(t, &linked, other)
+	testing.expect(t, done && failures > 0)
+	testing.expect_value(t, text_of(t, target), "target\n")
 	testing.expect_value(t, file_mode(link) & 0o170000, u32(0o120000))
 
 	// A file that its own mode keeps from being written is moved aside.
-	locked := folder(t, "readonly")
+	locked, locked_made := folder("readonly")
+	if !testing.expect(t, locked_made) {return}
 	defer erase(locked)
 	readonly := fmt.tprintf("%s/supervisor.jsonl", locked)
 	write_file(t, readonly, "ro\n", 0o400)
-	testing.expect_value(t, run_one(t, locked), u64(0))
-	testing.expect_value(t, text_of(fmt.tprintf("%s/supervisor.jsonl.1", locked)), "ro\n")
+	expect_clean_run(t, locked)
+	testing.expect_value(t, text_of(t, fmt.tprintf("%s/supervisor.jsonl.1", locked)), "ro\n")
 
 	// The opened file lost its name: nothing is written there or renamed.
-	gone := folder(t, "detached")
+	gone, gone_made := folder("detached")
+	if !testing.expect(t, gone_made) {return}
 	defer erase(gone)
 	log := fmt.tprintf("%s/supervisor.jsonl", gone)
 	spare := fmt.tprintf("%s/target", gone)
@@ -462,50 +927,111 @@ insecure_and_link :: proc(t: ^testing.T) {
 	write_file(t, spare, "new\n", 0o600)
 	detached := Faults{swap_on_open = 2, path = log, healthy = spare}
 	testing.expect(t, !write_faulty(t, gone, &detached))
-	testing.expect_value(t, text_of(log), "new\n")
+	testing.expect_value(t, text_of(t, log), "new\n")
 	testing.expect(t, !exists(fmt.tprintf("%s/supervisor.jsonl.1", gone)))
+}
+
+// Who released what of a contended lock, and what was refused on the way.
+@(private = "file")
+Contention :: struct {
+	refuse_open, refuse_lock, refuse_logging: bool,
+	released:                                 [4]string,
+	count:                                    int,
+	rig:                                      Rig,
+}
+
+@(private = "file")
+note_release :: proc(c: ^Contention, what: string) {
+	if c.count < len(c.released) {c.released[c.count] = what}
+	c.count += 1
+}
+
+// Holds the lock of the log in dir while a supervisor tries to write: the lock
+// of another writer bounds every wait. The thread is joined before the unlock.
+@(private = "file")
+contend :: proc(t: ^testing.T, dir: string, c: ^Contention) {
+	lock: posix.FD = -1
+	if !c.refuse_open {
+		lock = posix.open(cstr(fmt.tprintf("%s/supervisor.lock", dir)), {.RDWR, .CLOEXEC})
+		testing.expect(t, lock >= 0)
+	}
+	if lock < 0 {return}
+	defer {
+		testing.expect(t, posix.close(lock) == .OK)
+		note_release(c, "close")
+	}
+	if c.refuse_lock {return}
+	// Nonblocking: a lock that somebody kept fails the test instead of hanging it.
+	if !testing.expect_value(t, log_flock(i32(lock), LOCK_EX | LOCK_NB), 0) {return}
+	defer {
+		testing.expect_value(t, log_flock(i32(lock), LOCK_UN), 0)
+		note_release(c, "unlock")
+	}
+	if c.refuse_logging {return}
+	held := Probe{hold_from = 0}
+	if !rigged(t, &c.rig, dir) {return}
+	defer settle(&c.rig) // lifetime: joins the thread that borrows held
+	if !start_in(t, &c.rig, service(&held, "held", .Never)) {return}
+	if !ran(t, &held, 1) {return}
+	testing.expect(t, disable(c.rig.s, "held"))
+	if !await_slot(t, &c.rig, 0) {return}
+	testing.expect(t, log_failures(c.rig.s) > 0)
+}
+
+@(test)
+refused_contention_releases_the_lock :: proc(t: ^testing.T) {
+	Case :: struct {
+		seam:     Contention,
+		released: [4]string,
+		count:    int,
+	}
+	cases := [?]Case {
+		{seam = {refuse_open = true}},
+		{seam = {refuse_lock = true}, released = {"close", "", "", ""}, count = 1},
+		{seam = {refuse_logging = true}, released = {"unlock", "close", "", ""}, count = 2},
+	}
+	dir, made := folder("contention")
+	if !testing.expect(t, made) {return}
+	defer erase(dir)
+	write_file(t, fmt.tprintf("%s/supervisor.lock", dir), "", 0o600)
+	for &c in cases {
+		contend(t, dir, &c.seam)
+		testing.expect_value(t, c.seam.count, c.count)
+		testing.expect_value(t, c.seam.released, c.released)
+		testing.expect_value(t, c.seam.rig.started, 0)
+	}
 }
 
 @(test)
 two_writers :: proc(t: ^testing.T) {
-	dir := folder(t, "two")
+	dir, made := folder("two")
+	if !testing.expect(t, made) {return}
 	defer erase(dir)
-	a, aok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	b, bok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, aok && bok)
-	names := [?]string {
-		"s00", "s01", "s02", "s03", "s04", "s05", "s06", "s07",
-		"s08", "s09", "s10", "s11", "s12", "s13", "s14", "s15",
-	}
 	probes: [2 * MAX_SERVICES]Probe
 	for &p in probes {p.hold_from = -1}
-	for name, i in names {
-		testing.expect_value(t, spawn(a, service(&probes[i], name, .Never)), Spawn_Error.None)
-		testing.expect_value(t, spawn(b, service(&probes[MAX_SERVICES + i], name, .Never)), Spawn_Error.None)
-	}
+	a, b: Rig
+	if !rigged(t, &a, dir) {return}
+	defer settle(&a) // lifetime: joins the threads that borrow probes
+	if !rigged(t, &b, dir) {return}
+	defer settle(&b) // lifetime: as above
+	if !start_all(t, &a, probes[:MAX_SERVICES]) {return}
+	if !start_all(t, &b, probes[MAX_SERVICES:]) {return}
 	for i in 0 ..< MAX_SERVICES {
-		await_finished(t, a, i)
-		await_finished(t, b, i)
+		if !await_slot(t, &a, i) {return}
+		if !await_slot(t, &b, i) {return}
 	}
-	testing.expect_value(t, log_failures(a) + log_failures(b), u64(0))
-	testing.expect(t, shutdown(a, 10_000))
-	testing.expect(t, shutdown(b, 10_000))
-	testing.expect_value(t, len(lines_of(t, dir)), 4 * MAX_SERVICES)
+	testing.expect_value(t, log_failures(a.s) + log_failures(b.s), u64(0))
+	settle(&a)
+	settle(&b)
+	written, seen := lines_of(dir)
+	testing.expect_value(t, seen, Seen.Whole)
+	testing.expect_value(t, len(written), 4 * MAX_SERVICES)
 
-	// Contention: the lock of another writer bounds every wait.
-	lock := posix.open(cstr(fmt.tprintf("%s/supervisor.lock", dir)), {.RDWR, .CLOEXEC})
-	testing.expect(t, lock >= 0)
-	testing.expect_value(t, log_flock(i32(lock), LOCK_EX), 0)
-	c, cok := open(log_fd(t, dir), {1, 4}, context.allocator)
-	testing.expect(t, cok)
-	held := Probe{hold_from = 0}
-	testing.expect_value(t, spawn(c, service(&held, "held", .Never)), Spawn_Error.None)
-	ran(t, &held, 1)
-	testing.expect(t, disable(c, "held"))
-	await_finished(t, c, 0)
-	testing.expect(t, log_failures(c) > 0)
-	testing.expect(t, shutdown(c, 10_000))
-	log_flock(i32(lock), LOCK_UN)
-	posix.close(lock)
-	testing.expect_value(t, len(lines_of(t, dir)), 4 * MAX_SERVICES)
+	contention: Contention
+	contend(t, dir, &contention)
+	testing.expect_value(t, contention.rig.joined, 1)
+	testing.expect_value(t, contention.count, 2)
+	after, again := lines_of(dir)
+	testing.expect_value(t, again, Seen.Whole)
+	testing.expect_value(t, len(after), 4 * MAX_SERVICES)
 }

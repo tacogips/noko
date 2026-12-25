@@ -6361,12 +6361,25 @@ python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:11 appmodel:10 appshell/decide:8 appshell:16 appscreens/runs:17; do
+  for row in appservice:17 appmodel:10 appshell/decide:8 appshell:17 appscreens/runs:23; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
-    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
+    # appservice runs its binary a second time below; odin test removes it otherwise.
+    keep=
+    if [ "$package" = appservice ]; then keep=-keep-executable; fi
+    out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" $keep 2>&1) || { echo "$out"; exit 1; }
     echo "$out"
     echo "$out" | grep -Eq "Finished $count tests"
+    if [ "$package" = appservice ]; then
+      # A join that fails ends the process before any owner is unwound or erased.
+      fixture=$(mktemp -d "$d/$mode/stuck.XXXXXXXX")
+      status=0
+      out=$(cd "$fixture" && TMPDIR="$fixture" NOKO_APPSERVICE_STUCK=1 "$d/$mode/$label-tests" -tests:terminal_timeout_exits 2>&1) || status=$?
+      echo "$out"
+      [ "$status" -eq 1 ]
+      echo "$out" | grep -q "a service thread did not stop"
+      if echo "$out" | grep -q "cleanup ran after a failed join"; then exit 1; fi
+    fi
   done
   odin build tests/app_shell/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,appservice,appmodel,appdecide,appshell,runs_screen,rundecide,runtrace,timeline_screen,operations_screen -o:"$mode" -out:"$d/$mode/noko-app"
@@ -6393,7 +6406,7 @@ for mode in $check_modes; do
   fixture=$(mktemp -d "$d/$mode/topics.XXXXXXXX")
   out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/appscreens/topics" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/topics-tests" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 22 tests"
+  echo "$out" | grep -Eq "Finished 31 tests"
   odin build tests/app_topics/driver -vet -o:"$mode" -out:"$d/$mode/driver"
   odin build odin/cmd/noko-app -vet -vet-packages:main,topics_screen,delegatestore -o:"$mode" -out:"$d/$mode/noko-app"
   python -B tests/app_topics/check.py run "$d/$mode/driver" "$d/$mode/noko-app" "$check_noko" "$d/$mode/run"
@@ -6459,7 +6472,7 @@ python -B tests/app_shell/check.py source
 client=webhost.workers_client_requests,webhost.workers_client_bootstrap,webhost.workers_client_snapshot,webhost.workers_client_faults
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6: appscreens/instances:22: appscreens/settings:20: "webhost:4:$client"; do
+  for row in appscreens/fence:6: appscreens/instances:23: appscreens/settings:20: "webhost:4:$client"; do
     package="${row%%:*}"; rest="${row#*:}"; count="${rest%%:*}"; names="${rest#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" ${names:+-define:ODIN_TEST_NAMES=$names} -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }

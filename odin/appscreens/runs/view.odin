@@ -244,7 +244,9 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	problem := appshell.view_problem(v)
 	if ok {
 		sub: [96]u8
-		// Counts of a list that is still being read are only a lower bound.
+		// While the list is being read the active count covers the rows
+		// retained so far, read or not yet read again. It is provisional and may
+		// rise or fall; the plus sign and the text mark it.
 		more := "+" if data.loading else ""
 		reading := ", still reading" if data.loading else ""
 		text := fmt.bprintf(sub[:], "%d%s active, %d in total%s", data.active, more, data.total, reading)

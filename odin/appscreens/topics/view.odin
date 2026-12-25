@@ -60,7 +60,8 @@ Screen_State :: struct {
 	prompt_n:      int,
 	agent_id:      [64]u8,
 	agent_id_n:    int,
-	visits:        int, // lines examined, counted only in tests
+	visits:        int, // rows examined to find or step to one, counted only in tests
+	draws:         int, // rows read by a build, counted only in tests
 }
 
 @(private)
@@ -349,7 +350,7 @@ move :: proc(s: ^Screen_State, v: ^appshell.View, key: u16, modified: bool) -> b
 	next, moved := appshell.list_step(current, count, key, modified)
 	if !moved {return false}
 	for {
-		when ODIN_TEST {if !topics {s.visits += 1}}
+		when ODIN_TEST {s.visits += 1}
 		selectable := data.topics[next].key != 0 if topics else line_key(data, row.lines[next]) != 0
 		if selectable {break}
 		further, stepped := appshell.list_step(next, count, key, modified)
@@ -476,17 +477,22 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	return false
 }
 
-// Runs about 20 times a second, so it reads only data.working.
+// Runs after a publication. It reads the few agents that assemble chose and the
+// count of the working ones, whose number is the badge also for those the menu
+// cannot show. Without data nothing is counted yet, so the badge is partial.
 @(private)
 screen_menu :: proc(state: rawptr, v: ^appshell.View, m: ^appshell.Menu) {
 	data, ok := data_of(v)
-	if !ok {return}
+	if !ok {
+		m.partial = true
+		return
+	}
 	m.badge += len(data.working)
+	if .Agents not_in data.known {m.partial = true}
 	text: [200]u8
-	for i in data.working {
+	for i in data.menu[:data.menu_n] {
 		agent := &data.agents[i]
-		topic := "-"
-		if agent.topic >= 0 {topic = data.topics[agent.topic].title}
+		topic := data.topics[agent.topic].title
 		line := fmt.bprintf(
 			text[:],
 			"%s  %s  %s",

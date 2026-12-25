@@ -29,6 +29,7 @@ Seen :: struct {
 @(private = "file")
 Probe :: struct {
 	seen:        [dynamic]Seen,
+	lost:        bool, // an event could not be recorded; the history is incomplete
 	hide_first:  bool,
 	break_build: bool,
 	menu_rows:   int,
@@ -64,7 +65,8 @@ probe_build :: proc(state: rawptr, v: ^View, f: ^Frame) {
 @(private = "file")
 probe_event :: proc(state: rawptr, v: ^View, e: Event) -> bool {
 	p := (^Probe)(state)
-	append(&p.seen, Seen{section = v.section, kind = e.kind, target = e.target, key = e.key, open = e.open})
+	n, err := append(&p.seen, Seen{section = v.section, kind = e.kind, target = e.target, key = e.key, open = e.open})
+	if err != nil || n != 1 {p.lost = true}
 	return false
 }
 
@@ -254,12 +256,48 @@ press_release :: proc(sh: ^Shell, down_x, down_y, up_x, up_y: f64) {
 	shell_pointer(sh, {kind = .Up, x = up_x, y = up_y})
 }
 
+// Every read of the history goes through these. An incomplete history answers
+// nothing, so neither a presence nor an absence can be read from it.
 @(private = "file")
-count_kind :: proc(p: ^Probe, kind: Event_Kind) -> (n: int) {
+count_kind :: proc(p: ^Probe, kind: Event_Kind) -> (n: int, ok: bool) {
+	if p.lost {return 0, false}
 	for s in p.seen {
 		if s.kind == kind {n += 1}
 	}
-	return
+	return n, true
+}
+
+@(private = "file")
+seen_at :: proc(p: ^Probe, i: int) -> (Seen, bool) {
+	if p.lost || i < 0 || i >= len(p.seen) {return {}, false}
+	return p.seen[i], true
+}
+
+@(private = "file")
+seen_count :: proc(p: ^Probe) -> (int, bool) {
+	if p.lost {return 0, false}
+	return len(p.seen), true
+}
+
+@(private = "file")
+HISTORY_LOST :: "the probe history is incomplete"
+
+@(private = "file")
+expect_count :: proc(t: ^testing.T, p: ^Probe, kind: Event_Kind, want: int, loc := #caller_location) -> bool {
+	n, ok := count_kind(p, kind)
+	if !testing.expect(t, ok, HISTORY_LOST, loc = loc) {return false}
+	return testing.expect_value(t, n, want, loc = loc)
+}
+
+@(private = "file")
+expect_seen :: proc(t: ^testing.T, p: ^Probe, i: int, loc := #caller_location) -> (Seen, bool) {
+	s, ok := seen_at(p, i)
+	return s, testing.expect(t, ok, "no such observation in a complete history", loc = loc)
+}
+
+@(private = "file")
+expect_last :: proc(t: ^testing.T, p: ^Probe, loc := #caller_location) -> (Seen, bool) {
+	return expect_seen(t, p, len(p.seen) - 1, loc)
 }
 
 // Fails every allocation after the first `left` ones.
@@ -300,6 +338,54 @@ refused_setup_stops :: proc(t: ^testing.T) {
 	// The hub and the shell are two allocations at the least; the loop reached a
 	// rig that opens.
 	testing.expect(t, refused >= 2 && refused < 64)
+}
+
+// A refused history allocation, at the first event and at a later growth after a
+// valid prefix, leaves a history that answers nothing, and stays that way.
+@(test)
+refused_history_is_reported :: proc(t: ^testing.T) {
+	up := window.Key{kind = .Down, key_code = window.KEY_UP}
+	for allowed in 0 ..< 2 {
+		// lifetime: short outlives the rig, whose history frees through it.
+		short := Short{backing = context.allocator, left = allowed}
+		r: Rig
+		if !rig_open(t, &r, 2) {return}
+		defer rig_close(&r)
+		r.probe.seen.allocator = {procedure = short_proc, data = &short}
+		shell_build(r.sh, 1380, 840)
+		if allowed == 0 {
+			shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
+			testing.expect_value(t, r.sh.active, 1) // the shell itself went on
+			testing.expect_value(t, len(r.probe.seen), 0)
+		} else {
+			for _ in 0 ..< 64 {
+				shell_key(r.sh, up)
+				if r.probe.lost {break}
+			}
+			testing.expect(t, len(r.probe.seen) > 0)
+		}
+		if !testing.expect(t, r.probe.lost, "the refusal was not recorded") {continue}
+		held := len(r.probe.seen)
+		short.left = max(int)
+		shell_key(r.sh, up)
+		testing.expect(t, r.probe.lost)
+		testing.expect(t, len(r.probe.seen) >= held)
+		_, counted := count_kind(&r.probe, .Click)
+		_, first := seen_at(&r.probe, 0)
+		_, last := seen_at(&r.probe, len(r.probe.seen) - 1)
+		_, sized := seen_count(&r.probe)
+		testing.expect(t, !counted && !first && !last && !sized)
+	}
+	// A fresh rig records again.
+	r: Rig
+	if !rig_open(t, &r, 2) {return}
+	defer rig_close(&r)
+	shell_build(r.sh, 1380, 840)
+	shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
+	if !expect_count(t, &r.probe, .Hidden, 1) {return}
+	hidden, ok := expect_seen(t, &r.probe, 0)
+	if !ok {return}
+	testing.expect_value(t, hidden.section, 0)
 }
 
 // ---- the frame on its own -----------------------------------------------------
@@ -542,15 +628,17 @@ click_needs_same_target :: proc(t: ^testing.T) {
 	defer rig_close(&r)
 	shell_build(r.sh, 1380, 840)
 	press_release(r.sh, 260, 115, 260, 215)
-	testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+	if !expect_count(t, &r.probe, .Click, 0) {return}
 	press_release(r.sh, 260, 115, 600, 600)
-	testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+	if !expect_count(t, &r.probe, .Click, 0) {return}
 	press_release(r.sh, 260, 215, 262, 217)
-	testing.expect_value(t, count_kind(&r.probe, .Click), 1)
-	testing.expect_value(t, r.probe.seen[len(r.probe.seen) - 1].target, Target{1, 2})
+	if !expect_count(t, &r.probe, .Click, 1) {return}
+	clicked, got := expect_last(t, &r.probe)
+	if !got {return}
+	testing.expect_value(t, clicked.target, Target{1, 2})
 	// The sidebar is the shell's own: the screen hears nothing of it.
 	press_release(r.sh, 100, 60, 100, 60)
-	testing.expect_value(t, count_kind(&r.probe, .Click), 1)
+	if !expect_count(t, &r.probe, .Click, 1) {return}
 	testing.expect_value(t, cross_section_cases(t), 1)
 }
 
@@ -563,14 +651,17 @@ cross_section_cases :: proc(t: ^testing.T) -> int {
 	for scenario in 0 ..< 5 {
 		r: Rig
 		if !rig_open(t, &r, 2) {return gap_cases}
+		defer rig_close(&r)
 		shell_build(r.sh, 1380, 840)
 		shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
 		shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
-		testing.expect_value(t, count_kind(&r.probe, .Hidden), 1)
-		testing.expect_value(t, r.probe.seen[0].section, 0)
+		if !expect_count(t, &r.probe, .Hidden, 1) {return gap_cases}
+		hidden, got := expect_seen(t, &r.probe, 0)
+		if !got {return gap_cases}
+		testing.expect_value(t, hidden.section, 0)
 		testing.expect_value(t, r.sh.pressed, ui.NO_ID)
 		shell_shown(r.sh)
-		testing.expect_value(t, count_kind(&r.probe, .Shown), 0)
+		if !expect_count(t, &r.probe, .Shown, 0) {return gap_cases}
 		if scenario == 3 {
 			// A press in the gap, before the next section is committed, must not
 			// capture the old content target.
@@ -579,9 +670,8 @@ cross_section_cases :: proc(t: ^testing.T) -> int {
 			shell_build(r.sh, 1380, 840)
 			testing.expect(t, r.sh.content_valid && !r.sh.dirty)
 			shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
-			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+			if !expect_count(t, &r.probe, .Click, 0) {return gap_cases}
 			gap_cases += 1
-			rig_close(&r)
 			continue
 		}
 		if scenario == 1 {shell_build(r.sh, 1380, 840)}
@@ -593,29 +683,30 @@ cross_section_cases :: proc(t: ^testing.T) -> int {
 			shell_key(r.sh, {kind = .Down, key_code = window.KEY_1, modifiers = {.Command}})
 		}
 		shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
-		testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+		if !expect_count(t, &r.probe, .Click, 0) {return gap_cases}
 		if scenario == 2 {
 			press_release(r.sh, 260, 115, 260, 115)
-			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+			if !expect_count(t, &r.probe, .Click, 0) {return gap_cases}
 			shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
 			r.probe.break_build = false
 			shell_build(r.sh, 1380, 840)
 			shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
-			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+			if !expect_count(t, &r.probe, .Click, 0) {return gap_cases}
 		}
 		if scenario == 1 {
 			press_release(r.sh, 260, 115, 260, 115)
-			testing.expect_value(t, count_kind(&r.probe, .Click), 1)
-			testing.expect_value(t, r.probe.seen[len(r.probe.seen)-1].section, 1)
+			if !expect_count(t, &r.probe, .Click, 1) {return gap_cases}
+			clicked, has := expect_last(t, &r.probe)
+			if !has {return gap_cases}
+			testing.expect_value(t, clicked.section, 1)
 			shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
 			r.sh.dirty = true
 			shell_build(r.sh, 1380, 840)
 			shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
-			testing.expect_value(t, count_kind(&r.probe, .Click), 2)
+			if !expect_count(t, &r.probe, .Click, 2) {return gap_cases}
 			press_release(r.sh, 100, 60, 100, 60)
 			testing.expect_value(t, r.sh.active, 0)
 		}
-		rig_close(&r)
 	}
 	return gap_cases
 }
@@ -636,7 +727,7 @@ target_gone_while_pressed :: proc(t: ^testing.T) {
 	r.sh.dirty = true
 	shell_build(r.sh, 1380, 840)
 	shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
-	testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+	if !expect_count(t, &r.probe, .Click, 0) {return}
 }
 
 @(test)
@@ -650,8 +741,10 @@ keys :: proc(t: ^testing.T) {
 	testing.expect(t, shell_key(r.sh, key(window.KEY_2, true)))
 	testing.expect_value(t, r.sh.active, 1)
 	// Leaving a screen hides it.
-	testing.expect_value(t, count_kind(&r.probe, .Hidden), 1)
-	testing.expect_value(t, r.probe.seen[0].section, 0)
+	if !expect_count(t, &r.probe, .Hidden, 1) {return}
+	hidden, got := expect_seen(t, &r.probe, 0)
+	if !got {return}
+	testing.expect_value(t, hidden.section, 0)
 	testing.expect(t, shell_key(r.sh, key(window.KEY_1, true)))
 	testing.expect_value(t, r.sh.active, 0)
 	testing.expect(t, shell_key(r.sh, key(window.KEY_R, true)))
@@ -659,15 +752,22 @@ keys :: proc(t: ^testing.T) {
 	testing.expect(t, shell_key(r.sh, key(window.KEY_W, true)))
 	testing.expect(t, shell_key(r.sh, key(window.KEY_Q, true)))
 	testing.expect(t, r.sh.intents.quit)
-	before := len(r.probe.seen)
+	before, counted := seen_count(&r.probe)
+	if !testing.expect(t, counted, HISTORY_LOST) {return}
 	testing.expect(t, !shell_key(r.sh, key(window.KEY_UP, false, .Up)))
-	testing.expect_value(t, len(r.probe.seen), before)
+	after, still := seen_count(&r.probe)
+	if !testing.expect(t, still, HISTORY_LOST) {return}
+	testing.expect_value(t, after, before)
 	shell_key(r.sh, key(window.KEY_UP, false))
-	testing.expect_value(t, r.probe.seen[len(r.probe.seen) - 1].kind, Event_Kind.Key)
-	testing.expect_value(t, r.probe.seen[len(r.probe.seen) - 1].key, u16(window.KEY_UP))
+	up, has_up := expect_last(t, &r.probe)
+	if !has_up {return}
+	testing.expect_value(t, up.kind, Event_Kind.Key)
+	testing.expect_value(t, up.key, u16(window.KEY_UP))
 	// Command and a digit without a screen reaches the screen.
 	shell_key(r.sh, key(window.KEY_3, true))
-	testing.expect_value(t, r.probe.seen[len(r.probe.seen) - 1].key, u16(window.KEY_3))
+	digit, has_digit := expect_last(t, &r.probe)
+	if !has_digit {return}
+	testing.expect_value(t, digit.key, u16(window.KEY_3))
 }
 
 // ---- menu and turns -----------------------------------------------------------
@@ -707,15 +807,19 @@ menu_rows :: proc(t: ^testing.T) {
 		if !queue(t, f, 102) {return}
 		_ = shell_turn({phase = .Live}, sh)
 		testing.expect_value(t, sh.active, 1)
-		last := probe.seen[len(probe.seen) - 1]
+		last, got := expect_last(t, probe)
+		if !got {return}
 		testing.expect_value(t, last.kind, Event_Kind.Open_Key)
 		testing.expect_value(t, last.open, u64(20))
 		testing.expect_value(t, last.section, 1)
 		// An id outside the published rows does nothing.
-		seen := len(probe.seen)
+		seen, counted := seen_count(probe)
+		if !testing.expect(t, counted, HISTORY_LOST) {return}
 		if !queue(t, f, 140) {return}
 		_ = shell_turn({phase = .Live}, sh)
-		testing.expect_value(t, len(probe.seen), seen)
+		after, still := seen_count(probe)
+		if !testing.expect(t, still, HISTORY_LOST) {return}
+		testing.expect_value(t, after, seen)
 	}
 	result := shell_run(r.sh)
 	testing.expect_value(t, result.failure, window.Failure.None)
@@ -788,6 +892,7 @@ menu_is_built_on_change :: proc(t: ^testing.T) {
 		if !queue(t, f, 100) {return}
 		_ = shell_turn({phase = .Live}, sh)
 		opened := false
+		if !testing.expect(t, !probe.lost, HISTORY_LOST) {return}
 		for seen in probe.seen {
 			if seen.kind == .Open_Key {opened = seen.open == 10}
 		}
@@ -959,12 +1064,13 @@ build_failure_keeps_scene :: proc(t: ^testing.T) {
 	// The frame before a failed replacement is never reported as shown.
 	view := view_of(r.sh, 0)
 	testing.expect(t, !view_presented(&view))
-	shown := count_kind(&r.probe, .Shown)
+	shown, counted := count_kind(&r.probe, .Shown)
+	if !testing.expect(t, counted, HISTORY_LOST) {return}
 	r.probe.break_build = true
 	r.sh.dirty = true
 	shell_build(r.sh, 1380, 840)
 	shell_shown(r.sh)
-	testing.expect_value(t, count_kind(&r.probe, .Shown), shown)
+	if !expect_count(t, &r.probe, .Shown, shown) {return}
 	testing.expect(t, !view_presented(&view))
 	r.probe.break_build = false
 	shell_build(r.sh, 1380, 840)

@@ -23,6 +23,7 @@ MUTANTS = [
     ("lost_is_working", ["lost_agent", "native_store"]),
     ("any_key", ["act_resolves"]),
     ("rescan", ["visible_only"]),
+    ("prefix_scan", ["work_follows_view"]),
 ]
 
 

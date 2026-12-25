@@ -624,19 +624,136 @@ step_visit :: proc(ctx: rawptr, p: ^instances.Key_View) -> instances.Change {
 }
 
 @(private = "file")
-read_image_file :: proc(path: string) -> string {
-	fd := posix.open(cpath(path), {})
-	if fd < 0 {return ""}
-	defer posix.close(fd)
-	data := make([]u8, 1024 * 1024, context.temp_allocator)
+IMAGE_LIMIT :: 1024 * 1024
+@(private = "file")
+IMAGE_INTERRUPTS :: 16
+
+// The file being compared. The native form and the faults of the control below
+// share read_whole.
+@(private = "file")
+Image_Source :: struct {
+	user:  rawptr, // lifetime: the caller's, for the length of read_whole
+	read:  proc(user: rawptr, into: []u8) -> (n: int, interrupted: bool),
+	close: proc(user: rawptr) -> bool,
+}
+
+// The whole file of at most limit bytes, or nothing. A short read is continued,
+// an interrupted one retried at most IMAGE_INTERRUPTS times in a row, and one
+// byte past the limit is asked for, so a cut file is never taken for a whole one.
+// The source is closed on every path. a is an arena: nothing is freed here.
+@(private = "file")
+read_whole :: proc(src: Image_Source, limit: int, a: mem.Allocator) -> (string, bool) {
+	data, err := make([]u8, limit + 1, a)
 	used := 0
-	for used < len(data) {
-		rest := data[used:]
-		n := posix.read(fd, raw_data(rest), c.size_t(len(rest)))
-		if n <= 0 {break}
-		used += int(n)
+	ended := false
+	interrupts := 0
+	for err == nil && used < len(data) {
+		n, interrupted := src.read(src.user, data[used:])
+		if interrupted {
+			interrupts += 1
+			if interrupts > IMAGE_INTERRUPTS {break}
+			continue
+		}
+		if n < 0 || n > len(data) - used {break}
+		if n == 0 {
+			ended = true
+			break
+		}
+		interrupts = 0
+		used += n
 	}
-	return string(data[:used])
+	closed := src.close(src.user)
+	if !closed || !ended || used == 0 || used > limit {return "", false}
+	return string(data[:used]), true
+}
+
+@(private = "file")
+read_image_file :: proc(path: string) -> (string, bool) {
+	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if err != nil {return "", false}
+	fd := posix.open(spelled, {})
+	if fd < 0 {return "", false}
+	held := fd
+	return read_whole({
+		user = &held,
+		read = proc(user: rawptr, into: []u8) -> (int, bool) {
+			n := posix.read((^posix.FD)(user)^, raw_data(into), c.size_t(len(into)))
+			if n < 0 {return -1, posix.errno() == .EINTR}
+			return int(n), false
+		},
+		close = proc(user: rawptr) -> bool {return posix.close((^posix.FD)(user)^) == .OK},
+	}, IMAGE_LIMIT, context.temp_allocator)
+}
+
+// A file of size bytes, all 'a' but the last, served chunk bytes at a time.
+@(private = "file")
+Fake_Image :: struct {
+	size, chunk: int,
+	last:        u8,
+	fail_at:     int, // a read from this offset on fails; negative: never
+	interrupts:  int, // reads interrupted before the first one served
+	close_fails: bool,
+	offset:      int,
+	closes:      int,
+}
+
+@(private = "file")
+read_fake_image :: proc(f: ^Fake_Image, limit: int) -> (string, bool) {
+	return read_whole({
+		user = f,
+		read = proc(user: rawptr, into: []u8) -> (int, bool) {
+			f := (^Fake_Image)(user)
+			if f.interrupts > 0 {
+				f.interrupts -= 1
+				return -1, true
+			}
+			if f.fail_at >= 0 && f.offset >= f.fail_at {return -1, false}
+			n := min(len(into), f.size - f.offset, f.chunk)
+			for i in 0 ..< n {into[i] = 'a'}
+			f.offset += n
+			if n > 0 && f.offset == f.size {into[n - 1] = f.last}
+			return n, false
+		},
+		close = proc(user: rawptr) -> bool {
+			f := (^Fake_Image)(user)
+			f.closes += 1
+			return !f.close_fails
+		},
+	}, limit, context.temp_allocator)
+}
+
+@(test)
+only_whole_images_compare :: proc(t: ^testing.T) {
+	whole := Fake_Image{size = 10, chunk = 4, last = 'z', fail_at = -1}
+	refused := [?]Fake_Image {
+		{size = 10, chunk = 4, last = 'z', fail_at = 4}, // a prefix, then an error
+		{size = 10, chunk = 4, last = 'z', fail_at = -1, interrupts = IMAGE_INTERRUPTS + 1},
+		{size = 10, chunk = 4, last = 'z', fail_at = -1, close_fails = true},
+		{size = 0, chunk = 4, fail_at = -1},
+		{size = IMAGE_LIMIT + 1, chunk = IMAGE_LIMIT + 1, last = 'z', fail_at = -1},
+	}
+	for &image in refused {
+		data, ok := read_fake_image(&image, IMAGE_LIMIT)
+		testing.expect(t, !ok && data == "")
+		testing.expect_value(t, image.closes, 1)
+	}
+	short := whole
+	first, ok := read_fake_image(&short, IMAGE_LIMIT)
+	if !testing.expect(t, ok) {return}
+	testing.expect_value(t, first, "aaaaaaaaaz")
+	testing.expect_value(t, short.closes, 1)
+	retried := whole
+	retried.interrupts = IMAGE_INTERRUPTS
+	again, again_ok := read_fake_image(&retried, IMAGE_LIMIT)
+	testing.expect(t, again_ok && again == first)
+	changed := whole
+	changed.last = 'y'
+	other, other_ok := read_fake_image(&changed, IMAGE_LIMIT)
+	testing.expect(t, other_ok && other != first)
+	// Exactly the capacity, then the end.
+	full := Fake_Image{size = IMAGE_LIMIT, chunk = IMAGE_LIMIT, last = 'z', fail_at = -1}
+	all, all_ok := read_fake_image(&full, IMAGE_LIMIT)
+	testing.expect(t, all_ok && len(all) == IMAGE_LIMIT && all[IMAGE_LIMIT - 1] == 'z')
 }
 
 @(test)
@@ -688,8 +805,8 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	testing.expect_value(t, call.reason, execution.Reason.None)
 
 	image := fmt.tprintf("%s/instances.img", root)
-	before := read_image_file(image)
-	testing.expect(t, len(before) > 0)
+	before, whole := read_image_file(image)
+	if !testing.expect(t, whole, "cannot read the whole image") {return}
 	who := Who{profile = "default", scope = .User, identity = "nightly"}
 	place, _ = store.place(store.user, home, &problem)
 	testing.expect_value(t, place, Place.Ready)
@@ -704,10 +821,12 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	nobody := Who{profile = "default", scope = .User, identity = "nobody"}
 	other: Detail
 	testing.expect_value(t, store.runs(store.user, home, nobody, &other, context.allocator), instances.Error.Not_Found)
-	testing.expect_value(t, read_image_file(image), before)
+	read_back, again := read_image_file(image)
+	if !testing.expect(t, again, "cannot read the whole image") {return}
+	testing.expect_value(t, read_back, before)
 
 	arena: virtual.Arena
-	testing.expect(t, virtual.arena_init_growing(&arena) == nil)
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
 	defer virtual.arena_destroy(&arena)
 	code := store.stop(store.user, home, who, detail.runs[0], virtual.arena_allocator(&arena))
 	testing.expect_value(t, code, Code.Unreachable)
@@ -715,7 +834,9 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	testing.expect_value(t, store.runs(store.user, home, who, &after, context.allocator), instances.Error.None)
 	if !testing.expect_value(t, after.run_count, 1) {return}
 	testing.expect_value(t, after.runs[0].phase, execution.Phase.Running)
-	testing.expect_value(t, read_image_file(image), before)
+	left, last := read_image_file(image)
+	if !testing.expect(t, last, "cannot read the whole image") {return}
+	testing.expect_value(t, left, before)
 }
 
 // ---- the screen in a shell ---------------------------------------------------

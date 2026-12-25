@@ -61,6 +61,10 @@ Supervisor :: struct {
 	failures:  u64, // atomic
 	timing:    Timing,
 	allocator: mem.Allocator,
+	// Test builds only: called by a service thread before it finishes. Set
+	// before spawn. lifetime: gate_data outlives the thread.
+	gate:      proc(data: rawptr),
+	gate_data: rawptr,
 }
 
 Spawn_Error :: enum u8 {
@@ -229,12 +233,32 @@ service_main :: proc(start: Start) {
 		log_event(s, service.name, "restarted", "", LOG_LOCK_MS)
 		delay = next_delay_ms(delay, s.timing.last_ms)
 	}
-	note_disabled(s, start.index)
-	// The last access to the supervisor by this thread.
-	sync.mutex_lock(&s.mutex)
-	s.slots[start.index].finished = true
-	sync.cond_broadcast(&s.done)
-	sync.mutex_unlock(&s.mutex)
+	when ODIN_TEST {if s.gate != nil {s.gate(s.gate_data)}}
+	finish(s, start.index)
+}
+
+// Ends a service thread. Under one lock it either takes over a "disabled" that
+// nobody logged or marks the slot finished, so that disable, which logs only for
+// a finished slot, cannot fall between the two. The log call is made outside the
+// lock and the slot finishes after it, so shutdown waits for it within its grace.
+// The unlock that follows "finished" is the last access to the supervisor.
+@(private)
+finish :: proc(s: ^Supervisor, index: int) {
+	for {
+		sync.mutex_lock(&s.mutex)
+		slot := &s.slots[index]
+		name := slot.service.name
+		note := slot.disabled && !slot.disabled_noted
+		if note {
+			slot.disabled_noted = true
+		} else {
+			slot.finished = true
+			sync.cond_broadcast(&s.done)
+		}
+		sync.mutex_unlock(&s.mutex)
+		if !note {return}
+		log_event(s, name, "disabled", "", LOG_LOCK_MS)
+	}
 }
 
 // Caller holds s.mutex.
