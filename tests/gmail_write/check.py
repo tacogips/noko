@@ -53,13 +53,13 @@ SENDING_LOST = ("noko gmail: The answer of Gmail was lost, so the mail may have 
 DRAFT_LOST = ("noko gmail: The answer of Gmail was lost, so the draft may have been changed. Look in Drafts before "
               "you try again.\n")
 UNREAD_LINE = "noko gmail: Gmail accepted the request, but its answer could not be read. Do not repeat it.\n"
-ORIGINAL_HEADERS = {"threadId": "t9", "payload": {"headers": [
+ORIGINAL_HEADERS = {"id": "m1", "threadId": "t9", "payload": {"headers": [
     {"name": "Message-Id", "value": "<new@example.test>"},
     {"name": "References", "value": "<old@example.test>"},
     {"name": "Subject", "value": "Topic"}]}}
 HEADERS_TARGET = (BASE + "messages/m1?format=metadata&metadataHeaders=Message-ID&metadataHeaders=References"
-                  "&metadataHeaders=Subject&fields=" + encoded("threadId,payload(headers)"))
-RAW_TARGET = BASE + "messages/m1?format=raw&fields=raw"
+                  "&metadataHeaders=Subject&fields=" + encoded("id,threadId,payload(headers)"))
+RAW_TARGET = BASE + "messages/m1?format=raw&fields=" + encoded("id,raw")
 SESSION = "https://gmail.googleapis.com" + UPLOAD + "messages/send?uploadType=resumable&upload_id=canary-session"
 DRAFT_SESSION = "https://gmail.googleapis.com" + UPLOAD + "drafts?uploadType=resumable&upload_id=canary-draft"
 
@@ -70,7 +70,7 @@ class Case(base.Case):
     def noko(self, *args, code=0):
         return self.finish(self.start("write", args=list(args)), code)
 
-    def mail(self, value=MAIL, name="mail.json"):
+    def mail_file(self, value=MAIL, name="mail.json"):
         path = self.dir / name
         path.write_bytes(value if isinstance(value, bytes) else json.dumps(value).encode())
         return str(path)
@@ -153,13 +153,13 @@ def send_lines(c, mail):
 
 def needs_the_flag(c):
     c.put(scopes=SENDER)
-    for args in send_lines(c, c.mail()):
+    for args in send_lines(c, c.mail_file()):
         equal(c.fails("denied", 3, *args), PERMISSION_LINE, " ".join(args[:2]))
     nothing_asked(c)
 
 
 def needs_the_send_scope(c):
-    mail = c.mail()
+    mail = c.mail_file()
     signins = {"reader": READER, "drafter": DRAFTER, "modify": P + "gmail.modify", "box": "https://mail.google.com/"}
     for account, scopes in signins.items():
         c.put(account, scopes=scopes)
@@ -175,7 +175,7 @@ def draft_create(c):
     binary = bytes(range(256))
     pdf = b"%PDF-1.4\x00\x01binary\r\n"
     (c.dir / "report.pdf").write_bytes(pdf)
-    mail = c.mail(dict(MAIL, attachments=[{"filename": "from-json.bin", "contentType": "application/octet-stream",
+    mail = c.mail_file(dict(MAIL, attachments=[{"filename": "from-json.bin", "contentType": "application/octet-stream",
                                            "data": base64.b64encode(binary).decode()}]))
     c.script = lambda request: json_reply(DRAFT)
     equal(c.ok("draft", "create", "--mail", mail, "--thread", "t1", "--attach", str(c.dir / "report.pdf")), DRAFT,
@@ -206,7 +206,7 @@ def draft_create(c):
 
 def draft_change(c):
     c.put(scopes=DRAFTER)
-    mail = c.mail()
+    mail = c.mail_file()
     c.script = lambda request: json_reply(DRAFT)
     equal(c.ok("draft", "update", "--id", "d1", "--mail", mail), DRAFT, "update")
     request = c.gmail.requests[-1]
@@ -247,12 +247,12 @@ def draft_reads(c):
 
 def reply_and_forward(c):
     c.put(scopes=SENDER)
-    mail = c.mail({"from": "sender@example.test", "to": ["recipient@example.test"], "text": "Text"})
-    raw = {"raw": base64.urlsafe_b64encode(ORIGINAL).decode()}
+    mail = c.mail_file({"from": "sender@example.test", "to": ["recipient@example.test"], "text": "Text"})
+    raw = {"id": "m1", "raw": base64.urlsafe_b64encode(ORIGINAL).decode()}
 
     def answer(request):
         if request["method"] == "GET":
-            return json_reply(raw if request["path"] == RAW_TARGET else ORIGINAL_HEADERS)
+            return json_reply(raw if "format=raw" in request["path"] else ORIGINAL_HEADERS)
         return json_reply(SENT if request["path"].endswith("/send") else DRAFT)
 
     c.script = answer
@@ -281,9 +281,64 @@ def reply_and_forward(c):
                         in data, "the original is not attached as it is")
 
 
+    # The answer is chosen by format, independently of the exact target assertion.
+    for kind in ("draft", "send"):
+        flags = ["--allow-send"] if kind == "send" else []
+        for verb, extra in (("reply", []), ("forward", []), ("forward", ["--as-attachment"])):
+            for identity in (None, "m2", 42, "bad/id"):
+                source = ORIGINAL_HEADERS if verb == "reply" else raw
+                body = dict(source)
+                if identity is None:
+                    body.pop("id")
+                else:
+                    body["id"] = identity
+                c.script = lambda request, body=body: json_reply(body)
+                before = len(c.gmail.requests)
+                err = c.fails("bad_response", 5, kind, verb, "--message", "m1", "--mail", mail, *extra, *flags)
+                equal(err, "", "identity diagnostics")
+                requests = c.gmail.requests[before:]
+                equal([(r["method"], r["path"]) for r in requests],
+                      [("GET", HEADERS_TARGET if verb == "reply" else RAW_TARGET)], "identity refusal")
+
+    nested = (b"From: author@example.test\r\nDate: Thu, 1 Jan 1970 00:00:00 +0000\r\nSubject: Topic\r\n"
+              b"Content-Type: multipart/mixed; boundary=b\r\n\r\n"
+              b"--b\r\nContent-Type: multipart/alternative; boundary=a\r\n"
+              b"Content-Disposition: AtTaChMeNt;\r\n filename=x\r\n\r\n"
+              b"--a\r\nContent-Type: text/plain\r\n\r\nPRIVATE-PART\r\n--a--\r\n")
+    sibling = b"--b\r\nContent-Type: text/plain\r\n\r\nBODY\r\n--b--\r\n"
+    end = b"--b--\r\n"
+    for original, attachment, expected in ((nested + sibling, False, "BODY"),
+                                            (nested + end, False, None),
+                                            (nested.replace(b"Content-Disposition: AtTaChMeNt;\r\n filename=x\r\n", b"") + sibling, False, "PRIVATE-PART"),
+                                            (nested + sibling, True, None)):
+        response = {"id": "m1", "raw": base64.urlsafe_b64encode(original).decode()}
+        c.script = lambda request, response=response: json_reply(response) if request["method"] == "GET" else json_reply(DRAFT)
+        before = len(c.gmail.requests)
+        args = ["draft", "forward", "--message", "m1", "--mail", mail] + (["--as-attachment"] if attachment else [])
+        if expected is None and not attachment:
+            c.fails("invalid", 2, *args)
+            equal([(r["method"], r["path"]) for r in c.gmail.requests[before:]], [("GET", RAW_TARGET)], "no text, no write")
+            continue
+        c.ok(*args)
+        read, write = c.gmail.requests[before:]
+        equal((read["method"], read["path"], write["method"], write["path"]),
+              ("GET", RAW_TARGET, "POST", BASE + "drafts"), "nested forward")
+        data, _ = raw_of(write, True)
+        message = parsed(data)
+        if attachment:
+            require(b'filename="forwarded.eml"\r\nContent-Transfer-Encoding: 7bit\r\n\r\n' + original + b"\r\n--" in data,
+                    "the nested original is attached byte for byte")
+        else:
+            text = message.get_payload(decode=True).decode()
+            equal(text, "Text\n\n---------- Forwarded message ----------\nFrom: author@example.test\n"
+                  "Date: Thu, 1 Jan 1970 00:00:00 +0000\nSubject: Topic\n\n> " + expected + "\n", "nested quote")
+            if expected == "BODY":
+                require("PRIVATE-PART" not in text, "quoted attached content")
+
+
 def send_plain(c):
     c.put(scopes=SENDER)
-    mail = c.mail()
+    mail = c.mail_file()
     c.script = lambda request: json_reply(SENT)
     for extra, rest in [([], {}), (["--thread", "t1"], {"threadId": "t1"})]:
         equal(c.ok("send", "message", "--mail", mail, *extra, "--allow-send"), SENT, "send message")
@@ -299,7 +354,7 @@ def send_plain(c):
 
 def drafts_never_send(c):
     c.put(scopes=SENDER)
-    mail = c.mail()
+    mail = c.mail_file()
 
     def answer(request):
         if request["method"] == "DELETE":
@@ -307,7 +362,7 @@ def drafts_never_send(c):
         if request["method"] != "GET":
             return json_reply(DRAFT)
         if "format=raw" in request["path"]:
-            return json_reply({"raw": base64.urlsafe_b64encode(ORIGINAL).decode()})
+            return json_reply({"id": "m1", "raw": base64.urlsafe_b64encode(ORIGINAL).decode()})
         if "/messages/" in request["path"]:
             return json_reply(ORIGINAL_HEADERS)
         if "/drafts/" in request["path"]:
@@ -334,12 +389,12 @@ def bad_mail_sends_nothing(c):
         return f"noko gmail: {json.dumps(path)} could not be read.\n"
 
     table = [
-        (["--mail", c.mail(dict(MAIL, bcc=["x@example.test"]), "bcc.json")],
+        (["--mail", c.mail_file(dict(MAIL, bcc=["x@example.test"]), "bcc.json")],
          'noko gmail: The mail field "bcc" is missing, unknown or not usable.\n'),
         (["--mail", missing], unread(missing)),
         (["--mail", folder], unread(folder)),
-        (["--mail", c.mail(b"not json", "bad.json")], "noko gmail: The mail file is not one JSON object.\n"),
-        (["--mail", c.mail(), "--attach", str(huge)], "noko gmail: The mail is larger than 25 MiB.\n"),
+        (["--mail", c.mail_file(b"not json", "bad.json")], "noko gmail: The mail file is not one JSON object.\n"),
+        (["--mail", c.mail_file(), "--attach", str(huge)], "noko gmail: The mail is larger than 25 MiB.\n"),
     ]
     # Once without any credential store and once with a sign-in.
     for signed_in in (False, True):
@@ -356,7 +411,7 @@ def bad_mail_sends_nothing(c):
 def rejected_token(c):
     c.put(scopes=SENDER)
     c.put("work", access="canary-access-w", scopes=SENDER)
-    mail = c.mail()
+    mail = c.mail_file()
     script_of(c, json_reply({"error": {"code": 401}}, 401), json_reply(SENT))
     equal(c.ok("send", "message", "--mail", mail, "--allow-send"), SENT, "sent")
     first, second = c.gmail.requests
@@ -373,7 +428,7 @@ def rejected_token(c):
 
 def refusals_are_certain(c):
     c.put(scopes=SENDER)
-    mail = c.mail()
+    mail = c.mail_file()
     limited = json.dumps({"error": {"errors": [{"reason": "rateLimitExceeded"}]}}).encode()
     for status, body, line in [(400, b"", ""), (403, limited, RATE_LINE), (429, b"", RATE_LINE)]:
         before = len(c.gmail.requests)
@@ -387,7 +442,7 @@ def refusals_are_certain(c):
 
 def lost_answer(c):
     c.put(scopes=SENDER)
-    mail = c.mail()
+    mail = c.mail_file()
     send = ["send", "message", "--mail", mail, "--allow-send"]
     create = ["draft", "create", "--mail", mail]
     for args, line in [(send, SENDING_LOST), (create, DRAFT_LOST)]:
@@ -401,7 +456,7 @@ def lost_answer(c):
 def accepted_unread(c):
     c.put(scopes=SENDER)
     c.script = lambda request: reply(200, b"not json")
-    equal(c.fails("bad_response", 5, "send", "message", "--mail", c.mail(), "--allow-send"), UNREAD_LINE, "line")
+    equal(c.fails("bad_response", 5, "send", "message", "--mail", c.mail_file(), "--allow-send"), UNREAD_LINE, "line")
     equal(len(c.gmail.requests), 1, "one request")
 
 
@@ -429,7 +484,7 @@ def check_piece(request, message, start, session=SESSION):
 def upload(c):
     c.put(scopes=SENDER)
     mail, message = sized_mail(MAX_JSON_MIME + 1)
-    path = c.mail(mail, "big.json")
+    path = c.mail_file(mail, "big.json")
     for args, target, session, metadata, want in [
         (["send", "message", "--mail", path, "--allow-send"], UPLOAD + "messages/send?uploadType=resumable", SESSION,
          b"{}", SENT),
@@ -451,7 +506,7 @@ def upload(c):
     mail, message = sized_mail(MAX_JSON_MIME)
     c.script = lambda request: json_reply(SENT)
     before = len(c.gmail.requests)
-    equal(c.ok("send", "message", "--mail", c.mail(mail, "edge.json"), "--allow-send"), SENT, "edge")
+    equal(c.ok("send", "message", "--mail", c.mail_file(mail, "edge.json"), "--allow-send"), SENT, "edge")
     (request,) = c.gmail.requests[before:]
     equal((request["method"], request["path"]), ("POST", BASE + "messages/send"), "target")
     require(raw_of(request, False) == (message, {}), "the message differs")
@@ -461,7 +516,7 @@ def upload_resumes(c):
     c.put(scopes=SENDER)
     mail, message = sized_mail(MAX_JSON_MIME + 1)
     script_of(c, opened(c), reply(close=True), reply(308, headers=[("Range", "bytes=0-99999")]), json_reply(SENT))
-    equal(c.ok("send", "message", "--mail", c.mail(mail), "--allow-send"), SENT, "sent")
+    equal(c.ok("send", "message", "--mail", c.mail_file(mail), "--allow-send"), SENT, "sent")
     opening, cut, question, rest = c.gmail.requests
     check_piece(cut, message, 0)
     equal((question["method"], header(question, "content-range"), question["body"]),
@@ -474,14 +529,14 @@ def upload_lost(c):
     c.put(scopes=SENDER)
     mail, _ = sized_mail(MAX_JSON_MIME + 1)
     script_of(c, opened(c), reply(close=True), reply(404))
-    equal(c.fails("outcome_unknown", 5, "send", "message", "--mail", c.mail(mail), "--allow-send"), SENDING_LOST, "line")
+    equal(c.fails("outcome_unknown", 5, "send", "message", "--mail", c.mail_file(mail), "--allow-send"), SENDING_LOST, "line")
     equal([r["method"] for r in c.gmail.requests], ["POST", "PUT", "PUT"], "requests")
 
 
 def upload_address(c):
     c.put(scopes=SENDER)
     mail, _ = sized_mail(MAX_JSON_MIME + 1)
-    path = c.mail(mail)
+    path = c.mail_file(mail)
     for location in ("http://gmail.googleapis.com/upload/x", "https://example.test/upload/x",
                      "https://gmail.googleapis.com.evil.test/upload/x", None):
         before = len(c.gmail.requests)
@@ -499,7 +554,7 @@ def cancel(c):
         return reply(200, delay=60)
 
     c.script = held
-    process = c.start("write", args=["send", "message", "--mail", c.mail(), "--allow-send"])
+    process = c.start("write", args=["send", "message", "--mail", c.mail_file(), "--allow-send"])
     require(arrived.wait(PROCESS_LIMIT), "the send did not arrive")
     start = time.monotonic()
     process.send_signal(signal.SIGINT)
@@ -513,7 +568,7 @@ def cancel(c):
 def noko_cli(c):
     home = c.dir / "home"
     home.mkdir(mode=0o700)
-    mail = c.mail()
+    mail = c.mail_file()
 
     def noko(code, *args):
         done = subprocess.run([str(c.run.noko), "gmail", *args], cwd=c.dir, env=c.environment(home),

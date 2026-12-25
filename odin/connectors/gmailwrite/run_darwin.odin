@@ -552,21 +552,28 @@ run_read :: proc(env: ^gmail.Env, req: Request, out: ^strings.Builder) -> Result
 	return {st = .Ok}
 }
 
+// The parsed object owns the borrowed ID for the duration of this comparison.
+@(private)
+original_id_matches :: proc(o: json.Object, requested: string) -> bool {
+	id, has := gmail.string_field(o, "id")
+	return has && gmail.valid_id(id) && id == requested
+}
+
 // The original of a reply: its headers. Sets the mail and returns the thread.
 @(private)
 apply_original_headers :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> (thread: string, r: Result) {
-	target := strings.concatenate(
+	target, err := strings.concatenate(
 		{
 			gmail.API_PREFIX, "messages/", p.req.message,
-			"?format=metadata&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=Subject&fields=",
-			encoded_mask("threadId,payload(headers)"),
+			"?format=metadata&metadataHeaders=Message-ID&metadataHeaders=References&metadataHeaders=Subject&fields=id%2CthreadId%2Cpayload%28headers%29",
 		},
 		context.temp_allocator,
 	)
+	if err != nil {return "", result_of(out_of_memory())}
 	body, st := gmail.fetch(env, target, MAX_HEADERS, a)
 	if st != .Ok {return "", {st = st}}
 	_, o, ok := gmail.parse_object(body, MAX_HEADERS, a)
-	if !ok {return "", {st = .Bad_Response}}
+	if !ok || !original_id_matches(o, p.req.message) {return "", {st = .Bad_Response}}
 	id, has_thread := gmail.string_field(o, "threadId")
 	if !has_thread || !gmail.valid_id(id) {return "", {st = .Bad_Response}}
 	values: [3]string // Message-ID, References, Subject
@@ -600,11 +607,13 @@ apply_original_headers :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) 
 // The original of a forward, as Gmail holds it.
 @(private)
 apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> Result {
-	target := strings.concatenate({gmail.API_PREFIX, "messages/", p.req.message, "?format=raw&fields=raw"}, context.temp_allocator)
+	target, err := strings.concatenate({gmail.API_PREFIX, "messages/", p.req.message, "?format=raw&fields=id%2Craw"}, context.temp_allocator)
+	if err != nil {return result_of(out_of_memory())}
 	body, st := gmail.fetch(env, target, MAX_RAW_ANSWER, a)
 	if st != .Ok {return {st = st}}
 	_, o, ok := gmail.parse_object(body, MAX_RAW_ANSWER, a)
 	if !ok {return result_of({.Original_Raw, ""})}
+	if !original_id_matches(o, p.req.message) {return {st = .Bad_Response}}
 	encoded, has_raw := gmail.string_field(o, "raw")
 	if !has_raw {return result_of({.Original_Raw, ""})}
 	raw, decoded := decode_base64(encoded, false, a)

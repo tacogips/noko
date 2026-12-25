@@ -141,13 +141,10 @@ decode_quoted_printable :: proc(s: string, a: mem.Allocator) -> (data: []u8, ok:
 
 // The decoded text of a part that is not multipart, when it may be quoted.
 @(private)
-leaf_text :: proc(head, kind, body: string, a: mem.Allocator) -> (string, bool) {
+leaf_text :: proc(head, kind, content_type, body: string, a: mem.Allocator) -> (string, bool) {
 	if kind != "" && !strings.equal_fold(kind, "text/plain") {return "", false}
-	disposition, dok := header_value(head, "Content-Disposition", a)
-	content_type, tok := header_value(head, "Content-Type", a)
 	encoding, eok := header_value(head, "Content-Transfer-Encoding", a)
-	if !dok || !tok || !eok {return "", false}
-	if len(disposition) >= 10 && strings.equal_fold(disposition[:10], "attachment") {return "", false}
+	if !eok {return "", false}
 	if charset, has := param(content_type, "charset"); has {
 		if !strings.equal_fold(charset, "utf-8") && !strings.equal_fold(charset, "us-ascii") {return "", false}
 	}
@@ -192,13 +189,16 @@ find_text :: proc(part: string, depth: int, parts: ^int, a: mem.Allocator) -> (s
 	if depth > MAX_PART_DEPTH || parts^ > MAX_PARTS {return "", false}
 	head, body, ok := split_head(part)
 	if !ok {return "", false}
+	disposition, dok := header_value(head, "Content-Disposition", a)
+	if !dok {return "", false}
+	if len(disposition) >= 10 && strings.equal_fold(disposition[:10], "attachment") {return "", false}
 	content_type, tok := header_value(head, "Content-Type", a)
 	if !tok {return "", false}
 	kind := content_type
 	if at := strings.index_byte(kind, ';'); at >= 0 {kind = kind[:at]}
 	kind = strings.trim(kind, " \t")
 	if len(kind) < 10 || !strings.equal_fold(kind[:10], "multipart/") {
-		return leaf_text(head, kind, body, a)
+		return leaf_text(head, kind, content_type, body, a)
 	}
 	boundary, has := param(content_type, "boundary")
 	if !has || len(boundary) < 1 || len(boundary) > MAX_BOUNDARY {return "", false}

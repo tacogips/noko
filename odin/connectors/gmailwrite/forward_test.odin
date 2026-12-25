@@ -74,6 +74,21 @@ quoted_forward :: proc(t: ^testing.T) {
 		testing.expect_value(t, whole.attachments[0].content_type, "message/rfc822")
 		testing.expect_value(t, string(whole.attachments[0].bytes), ORIGINAL)
 	}
+	nested_prefix :: "From: author@example.test\r\nDate: today\r\nSubject: Topic\r\n" +
+		"Content-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: multipart/alternative; boundary=a\r\n" +
+		"Content-Disposition: AtTaChMeNt;\r\n filename=x\r\n\r\n" +
+		"--a\r\n\r\nPRIVATE-PART\r\n--a--\r\n"
+	nested := nested_prefix + "--b\r\n\r\nBODY\r\n--b--\r\n"
+	quoted := sample()
+	result := forward_apply(&quoted, transmute([]u8)nested, false, a)
+	testing.expect_value(t, result.problem, Problem.None)
+	testing.expect_value(t, quoted.text, "Text\n\n---------- Forwarded message ----------\n" +
+		"From: author@example.test\nDate: today\nSubject: Topic\n\n> BODY\n")
+	attachment_only := nested_prefix + "--b--\r\n"
+	empty := sample()
+	no_text := forward_apply(&empty, transmute([]u8)attachment_only, false, a)
+	testing.expect_value(t, no_text.problem, Problem.Original_Text)
 	no_body := "Subject: x"
 	refused := forward_apply(&whole, transmute([]u8)no_body, false, a)
 	testing.expect_value(t, refused.problem, Problem.Original_Raw)
@@ -93,6 +108,11 @@ text_part_is_found :: proc(t: ^testing.T) {
 	attached := "Content-Type: multipart/mixed; boundary=b\r\n\r\n" +
 		"--b\r\nContent-Type: text/plain\r\nContent-Disposition: attachment; filename=a.txt\r\n\r\nfile\r\n" +
 		"--b\r\n\r\nbody\r\n--b--\r\n"
+	attached_tree :: "Content-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		"--b\r\nContent-Type: multipart/alternative; boundary=a\r\n" +
+		"Content-Disposition: AtTaChMeNt;\r\n filename=x\r\n\r\n" +
+		"--a\r\nContent-Type: text/plain\r\n\r\nPRIVATE-PART\r\n--a--\r\n"
+	sibling :: "--b\r\nContent-Type: text/plain\r\n\r\nBODY\r\n--b--\r\n"
 	printed := "Content-Type: text/plain; charset=\"US-ASCII\"\r\nContent-Transfer-Encoding: Quoted-Printable\r\n\r\na long=\r\n line=21"
 	Case :: struct {
 		message, want: string,
@@ -101,6 +121,11 @@ text_part_is_found :: proc(t: ^testing.T) {
 	cases := [?]Case {
 		{nested, "found --ab in the middle", true},
 		{attached, "body", true},
+		{attached_tree + sibling, "BODY", true},
+		{attached_tree + "--b--\r\n", "", false},
+		{"Content-Type: multipart/mixed; boundary=b\r\n\r\n" +
+		 "--b\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n" +
+		 "--a\r\nContent-Type: text/plain\r\n\r\nPRIVATE-PART\r\n--a--\r\n" + sibling, "PRIVATE-PART", true},
 		{printed, "a long line!", true},
 		{"Content-Type: text/html\r\n\r\n<p>x</p>", "", false},
 		{"Content-Type: text/plain; charset=ISO-2022-JP\r\n\r\nx", "", false},
