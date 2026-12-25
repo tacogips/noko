@@ -1143,10 +1143,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	sample2, lost2 := current_sample(s)
 	_, rem_ok := fr.remaining_ms(s.head.header.start_ms, sample2.now_ms, s.head.header.deadline_ms)
 	rem_ok = rem_ok && sample2.now_ms >= s.head.last_ms
-	has_auth := kind != .Agent || (s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
-	if kind == .Command {
-		has_auth = s.command.granted
-	}
+	has_auth := step_authority(s, kind, s.has_grant && fr.grant_valid(&s.grant) && grant_ok)
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&

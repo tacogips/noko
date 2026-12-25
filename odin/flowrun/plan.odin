@@ -30,6 +30,7 @@ Node_Kind :: enum u8 {
 	Command = 4,
 	Sleep   = 5,
 	Data    = 6,
+	Plugin  = 8,
 }
 
 Succ_Kind :: enum u8 {
@@ -50,7 +51,7 @@ Node :: struct {
 	kind: Node_Kind,
 	text: Span,
 	access: agentaccess.Access, // agent and command nodes; zero elsewhere
-	repeatable: bool, // command nodes that may run again after a lost attempt
+	repeatable: bool, // command and plugin nodes that may run again after a lost attempt
 }
 
 Step :: struct {
@@ -82,6 +83,7 @@ Plan :: struct {
 	entry:    u32,
 	agents:   int, // number of agent steps
 	commands: int, // number of command steps
+	plugins:  int, // number of plugin steps
 	versioned: int, // number of steps whose kind needs version 4 records
 	admitted: bool,
 	a:        mem.Allocator,

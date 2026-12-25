@@ -3,6 +3,7 @@ package main
 import tui "../../tui"
 import catalog "../../catalog"
 import commandrun "../../commandrun"
+import "../../pluginrun"
 import clispec "../../catalog/clispec"
 import containercli "../../containercli"
 import sandboxcli "../../sandbox/cli"
@@ -264,6 +265,7 @@ rerun_mode_mixed :: proc(tail: []string) -> bool {
 main :: proc() {
 	args := os.args
 	if len(args) == 2 && args[1] == commandrun.GUARD_VERB {os.exit(commandrun.guard_main())}
+	if len(args) == 2 && args[1] == pluginrun.GUARD_VERB {os.exit(pluginrun.guard_main())}
 	// Private records owner child. Only its own parser accepts a tail.
 	if len(args) >= 2 && args[1] == RECORDS_OWNER_MODE {
 		os.exit(records_owner_main(args[2:]))

@@ -220,6 +220,26 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	// Before the command selector: it decides who keeps --authorize-launch.
+	plugin_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, dir, found, pok := strip_plugins(rest, &plugin_buf)
+		if !pok {
+			return {}, .Usage
+		}
+		if found {
+			// Plugins run only in the ordinary durable run.
+			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
+			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
+				return {}, .Usage
+			}
+			for token in stripped {
+				if token == "--allow-model" {return {}, .Usage}
+			}
+			req.plugins, req.plugin_dir = true, dir
+		}
+		rest = stripped
+	}
 	command_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, dir, found, cok := strip_commands(rest, &command_buf)

@@ -21,6 +21,11 @@ write_step_kinds :: proc(out: ^strings.Builder, plan: ^fp.Plan, nodes: u32) -> b
 			view, known := fp.data(plan, fp.Node_Index(i))
 			if !known {return false}
 			kind, op = "data", ds.op_id(view.op)
+		case .Plugin:
+			// The id is checked by the schema to need no JSON escaping.
+			view, known := fp.plugin(plan, fp.Node_Index(i))
+			if !known {return false}
+			kind, op = "plugin", view.id
 		}
 		if kind == "" {continue}
 		strings.write_string(out, ",\"stepKinds\":[" if !found else ",")

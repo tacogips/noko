@@ -25,6 +25,7 @@ Session :: struct {
 	// The record generation of this run. The zero value runs locked.
 	rule:        Access_Rule,
 	command:     Command_Session,
+	plugin:      Plugin_Session,
 	steps:       Step_Hosts, // slots of the other recorded step kinds
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
@@ -143,6 +144,9 @@ validate_request :: proc(req: Request) -> bool {
 			return false
 		}
 	} else if len(req.command_dir) != 0 {
+		return false
+	}
+	if !plugin_request_ok(req) {
 		return false
 	}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
@@ -330,6 +334,7 @@ cleanup_session :: proc(s: ^Session) {
 	// The command and step slots are only borrowed by joined workers.
 	command_release(s)
 	step_hosts_release(s)
+	plugin_release(s)
 	// Release progress state only after the pool has joined every worker.
 	progress_release(s)
 	prompt_release(s)
@@ -513,7 +518,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// Sleep, data and command steps need version 4 records, which the other run
 	// modes do not write. Refused before anything durable exists.
 	if fr.plan_versioned(plan) && !versioned_request_ok(req, s.typed != nil) {
-		report_error(out, "denied" if plan.commands > 0 else "unsupported")
+		report_error(out, "denied" if plan.commands > 0 || plan.plugins > 0 else "unsupported")
 		return
 	}
 	if req.prompt != {} {
@@ -549,6 +554,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	// Commands need their own grant, and a grant needs commands.
 	if (plan.commands > 0) != req.commands || typed && req.commands {
+		report_error(out, "denied")
+		return
+	}
+	if (plan.plugins > 0) != req.plugins || typed && req.plugins {
 		report_error(out, "denied")
 		return
 	}
@@ -633,6 +642,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// no run behind.
 	s.command.granted = req.commands
 	if req.commands && !command_secrets(s, out) {
+		return
+	}
+	s.plugin.granted = req.plugins
+	if req.plugins && !plugin_resolve(s, out) {
 		return
 	}
 	// Walk the root and arm signals before creating anything durable.
@@ -727,6 +740,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// zero stall input and the binding field commits grant, policy and bound.
 	if req.commands {
 		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
+	}
+	if req.plugins {
+		fp = plugin_grant_fingerprint(s, fp)
 	}
 	stall_ms: u64
 	progress_pol: rc.Policy
@@ -1403,16 +1419,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		supplied := req.has_grant || req.profile_mode
 		// --commands on a run without command steps is refused like any other
 		// foreign authority.
-		if req.commands && plan.commands == 0 {
+		if req.commands && plan.commands == 0 || req.plugins && plan.plugins == 0 {
 			report_error(out, "denied")
 			return
 		}
-		if plan.commands > 0 {
-			// One fingerprint seals the directory and the agent grant together.
-			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
-				(!req.has_grant || fr.grant_valid(&req.grant)) &&
-				(plan.agents == 0 || req.has_grant) &&
-				command_fingerprint(req.command_dir, req.has_grant, req.grant) == fp
+		if plan.commands > 0 || plan.plugins > 0 {
+			// One fingerprint seals the directories, the targets and the agent grant.
+			reported: bool
+			grant_matches, reported = launch_grant_matches(s, out, fp)
+			if reported {
+				return
+			}
 		} else if s.profile_on {
 			// Fresh authority: the complete original profile grant must
 			// reproduce the sealed catalog, default and every launch
@@ -1448,7 +1465,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// A live pending wait with no winning stop is only redisplayed: no
 		// grant is needed and nothing is committed.
 		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
-			if (supplied || req.commands) && !grant_matches {
+			if (supplied || req.commands || req.plugins) && !grant_matches {
 				report_error(out, "denied")
 				return
 			}
@@ -1459,12 +1476,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
-		launches := plan.agents > 0 || plan.commands > 0
+		launches := plan.agents > 0 || plan.commands > 0 || plan.plugins > 0
 		if launches && !safety && !grant_matches {
 			report_error(out, "denied")
 			return
 		}
-		if launches && (supplied || req.commands) && !grant_matches {
+		if launches && (supplied || req.commands || req.plugins) && !grant_matches {
 			// An explicitly supplied mismatched (or invalid) grant is
 			// denied even when safety-only recovery is available:
 			// grant-free safety-only recovery is the only exception,
@@ -1492,6 +1509,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			if s.command.granted && !command_secrets(s, out) {
 				return
 			}
+			s.plugin.granted = plan.plugins > 0 && !safety
 		}
 	}
 	if s.guard != nil && !control_admit(s) {
