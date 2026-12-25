@@ -345,6 +345,8 @@ Host :: struct {
 	// Sleep at most ms. May be nil.
 	wait:      proc(ctx: rawptr, ms: u64),
 	now_ms:    proc(ctx: rawptr) -> u64, // monotonic
+	// now_ms with whether the read succeeded. May be nil: now_ms never fails then.
+	sample:    proc(ctx: rawptr) -> (u64, bool),
 	cancelled: proc(ctx: rawptr) -> bool, // external cancellation
 }
 

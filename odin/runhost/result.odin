@@ -96,30 +96,16 @@ stage_result :: proc(ctx: ^Result_Ctx, key: rs.Key, ref: rs.Ref, data: []u8) -> 
 // Monotonic busy-cancel marker: one empty exclusive 0600 file named cancel
 // under h-IDHEX. An existing identical valid marker is accepted; an invalid
 // marker blocks launches (sampled as cancellation).
+// One sample is one lookup. Only a name observed absent lets a launch go on:
+// any entry counts, a valid marker being a cancellation request and an invalid
+// one blocking launches, and so does a lookup that cannot answer. Metadata
+// validity is judged at placement time, not here.
 @(private)
-marker_present :: proc(host_fd: i32, device: u64) -> bool {
+marker_present :: proc(host_fd: i32, device: u64, probe: Name_Probe = nil, ctx: rawptr = nil) -> bool {
 	if host_fd < 0 {
 		return false
 	}
-	nbuf, ok := name_buffer("cancel")
-	cname := cname_of(&nbuf)
-	if !ok {
-		return true
-	}
-	_, _, _, _, _, _, _, found := named_meta(host_fd, cname)
-	if !found {
-		// Absent is the common case; distinguish it from uncertainty.
-		exists, uncertain := entry_exists(host_fd, "cancel")
-		if !exists && !uncertain {
-			return false
-		}
-		return exists || uncertain
-	}
-	// Any existing cancel entry counts: a valid marker is a cancellation
-	// request, and an invalid one blocks launches. Metadata validity is
-	// judged at placement time, not here.
-	_ = device
-	return true
+	return observe_name(host_fd, "cancel", probe, ctx) != .Absent
 }
 
 // Place the cancel marker under a verified h-IDHEX. Idempotent for an

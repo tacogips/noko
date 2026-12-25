@@ -44,9 +44,7 @@ native_now :: proc(ctx: rawptr) -> (u64, bool) {
 	when RUNHOST_DRIVER {
 		return driver_now_ms(ctx)
 	} else {
-		uuid, ok := fr.native_boot_uuid()
-		_ = uuid
-		return fr.native_now_ms(), ok
+		return cli_sample({}, fr.native_boot_uuid)
 	}
 }
 

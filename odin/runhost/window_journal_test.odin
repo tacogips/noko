@@ -283,6 +283,9 @@ window_journal_pure_run_commits_swaps_and_publishes_receipts :: proc(t: ^testing
 	testing.expect_value(t, wj_store_revision(fx), fx.s.head.revision)
 	rc, rok := wj_receipt(fx)
 	testing.expect(t, rok && rc.revision == fx.s.head.revision && rc.terminal == fx.s.head.terminal)
+	// Every append after the create, the terminal one included, was proven by the
+	// successor inspection.
+	testing.expect_value(t, fx.s.receipt_successor_inspects, fx.s.head.revision - 1)
 
 	// Reopen from the staged bytes. The fold restores caches and slots.
 	revision, terminal := fx.s.head.revision, fx.s.head.terminal
@@ -517,9 +520,11 @@ wj_predecessor_cases :: proc(t: ^testing.T) {
 	prev := s.stamp
 	prev_bytes, prev_ok := wj_receipt_bytes(fx)
 	before = s.receipt_inspects
+	appended := s.receipt_successor_inspects
 	_, ok = wj_reserve(t, fx)
 	if !ok || !testing.expect(t, prev_ok) {return}
 	testing.expect_value(t, s.receipt_inspects - before, u64(1))
+	testing.expect_value(t, s.receipt_successor_inspects - appended, u64(1))
 
 	// Exact current bytes need no query at all.
 	before = s.receipt_inspects
@@ -529,6 +534,7 @@ wj_predecessor_cases :: proc(t: ^testing.T) {
 	// Without a live predecessor the same prefix takes both queries.
 	if !wj_put_receipt(t, fx, prev_bytes[:]) {return}
 	before = s.receipt_inspects
+	appended = s.receipt_successor_inspects
 	testing.expect_value(t, publish_receipt(s), st.Reason.None)
 	testing.expect_value(t, s.receipt_inspects - before, u64(2))
 
@@ -537,6 +543,8 @@ wj_predecessor_cases :: proc(t: ^testing.T) {
 	before = s.receipt_inspects
 	testing.expect_value(t, publish_receipt(s, prev), st.Reason.None)
 	testing.expect_value(t, s.receipt_inspects - before, u64(2))
+	// Neither the unclaimed nor the older receipt takes the successor path.
+	testing.expect_value(t, s.receipt_successor_inspects - appended, u64(0))
 
 	// A forged chain under a matching claimed predecessor reaches the final
 	// inspection, which refuses the checkpoint and keeps the bytes.

@@ -2,9 +2,11 @@
 #+test
 package runhost
 
+import "core:fmt"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
+import fr "../flowrun"
 
 // The reap of the finalization child. A shell stands in for git.
 
@@ -186,4 +188,142 @@ an_inconclusive_git_wait_keeps_the_child :: proc(t: ^testing.T) {
 	if !shell(t, c, "exit 0", &p, 5000) {return}
 	testing.expect(t, !gf_child_finish(c), "a lost child counted as success")
 	finished(t, c, &p, 0, "no child")
+}
+
+// Waits fail until the owner has been through several bounded phases; only then
+// is the child collected. Both owners that free a record are driven through
+// their own exit.
+@(test)
+a_git_owner_never_frees_a_live_child :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	// Git fails in a repository that is not there, so both exits are early ones.
+	REPO :: "/var/empty/no-repository"
+	failures := [?]int{1 + GF_WAIT_FAILURES, 3 * GF_WAIT_FAILURES + 5}
+	for count in failures {
+		p := Reap_Probe{failures = count, failure = .EINVAL}
+		a := Gf_Args{repo = REPO, child_seams = {wait = probe_wait, kill = probe_kill, ctx = &p}}
+		for &b in a.req.p {b = '1'}
+		for &b in a.req.c {b = '2'}
+		testing.expectf(t, gf_git_lineage(&a) == .Lineage, "lineage, %d", count)
+		testing.expectf(t, p.failures == 0 && p.reaps == 1, "lineage, %d: %d left, %d reaps", count, p.failures, p.reaps)
+		testing.expectf(t, p.kills >= count / GF_WAIT_FAILURES, "lineage, %d: %d kills", count, p.kills)
+
+		p = {failures = count, failure = .EINVAL}
+		ref := "refs/heads/main"
+		copy(a.req.ref[:], ref)
+		a.req.ref_len = len(ref)
+		s, serr := new(Session)
+		if !testing.expect(t, serr == nil) {return}
+		defer free(s)
+		s.a = context.allocator
+		f := Gf_Final{args = &a}
+		reason, sent := gf_publish(s, &f)
+		testing.expectf(t, reason == .Unknown && !sent, "publish, %d: %v %v", count, reason, sent)
+		testing.expectf(t, p.failures == 0 && p.reaps == 1, "publish, %d: %d left, %d reaps", count, p.failures, p.reaps)
+	}
+}
+
+// After the commit line the answer is Unknown and sent, the line went out once
+// and the release still reaps.
+@(test)
+a_failed_commit_is_unknown_and_sent_once :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	p := Reap_Probe{}
+	argv: Gf_Argv
+	// Answers the commit, repeats every further line as an error and fails.
+	script := "read a; printf 'commit: ok\\n'; while read b; do printf again; done; exit 3"
+	pushed := gf_argv_push(&argv, "/bin/sh") && gf_argv_push(&argv, "-c") && gf_argv_push(&argv, script)
+	if !testing.expect(t, pushed && gf_spawn(c, &argv, true)) {
+		free(c)
+		return
+	}
+	c.wait, c.kill, c.ctx = probe_wait, probe_kill, &p
+	p.failures, p.failure = 1 + GF_WAIT_FAILURES, .EINVAL
+	reason, sent := gf_commit(c)
+	testing.expect(t, reason == .Unknown && sent)
+	testing.expectf(t, string(c.buf[:c.n]) == "commit: ok\n", "output %q", string(c.buf[:c.n]))
+	testing.expect(t, c.live && c.in_fd == -1 && c.out_fd == -1)
+	gf_child_release(c)
+	testing.expect(t, !c.live && p.reaps == 1 && p.failures == 0)
+	free(c)
+}
+
+// What an isolated fixture process reports through its exit status.
+@(private = "file")
+SETUP_EXACT :: 40
+@(private = "file")
+SETUP_REFUSED :: 41
+
+// Runs one command in a forked fixture that first closes the given standard
+// slots, so the runner's own descriptors are never touched. No allocation
+// happens in the fixture.
+@(private = "file")
+fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, want_stdin: bool, refuse: Gf_Setup, closed: bit_set[0 ..< 3], want: string) -> int {
+	pid := posix.fork()
+	if pid < 0 {return -1}
+	if pid == 0 {
+		for slot in 0 ..< 3 {
+			if slot in closed {posix.close(posix.FD(slot))}
+		}
+		c.refuse = refuse
+		if !gf_spawn(c, argv, want_stdin) {posix._exit(1)}
+		if want_stdin {
+			// The child may already have refused; only the result below counts.
+			_ = gf_send(c, "in\n")
+		}
+		ok := gf_child_finish(c)
+		if !ok {posix._exit(SETUP_REFUSED)}
+		posix._exit(SETUP_EXACT if string(c.buf[:c.n]) == want else 2)
+	}
+	status: i32
+	for {
+		got := posix.waitpid(pid, &status, {})
+		if got == pid {break}
+		if got < 0 && posix.errno() != .EINTR {return -1}
+	}
+	return int(posix.WEXITSTATUS(status)) if posix.WIFEXITED(status) else -1
+}
+
+@(test)
+a_git_child_execs_only_with_its_streams_mapped :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	defer free(c)
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-gf-setup-XXXXXX")
+	witness: [posix.PATH_MAX + 8]u8
+	n := copy(witness[:], root)
+	copy(witness[n:], "/ran")
+	path := cstring(&witness[0])
+	defer {
+		posix.unlink(path)
+		posix.rmdir(cstring(&tmpl[0]))
+	}
+	// The witness shows the exec. stderr must take a write and keep it away from
+	// the captured stream.
+	script_buf: [posix.PATH_MAX + 128]u8
+	script := fmt.bprintf(script_buf[:], ": >'%s'; read x || x=eof; echo lost >&2 && printf 'out:%%s' \"$x\"", path)
+	argv: Gf_Argv
+	pushed := gf_argv_push(&argv, "/bin/sh") && gf_argv_push(&argv, "-c") && gf_argv_push(&argv, script)
+	if !testing.expect(t, pushed) {return}
+	for want_stdin in ([2]bool{false, true}) {
+		want := "out:in" if want_stdin else "out:eof"
+		closed_rows := [?]bit_set[0 ..< 3]{{}, {0}, {1}, {2}, {0, 1}, {0, 1, 2}}
+		for closed in closed_rows {
+			posix.unlink(path)
+			code := fixture(c, &argv, want_stdin, .None, closed, want)
+			testing.expectf(t, code == SETUP_EXACT, "stdin %v closed %v: %d", want_stdin, closed, code)
+			testing.expectf(t, posix.access(path, {}) == .OK, "stdin %v closed %v: no exec", want_stdin, closed)
+		}
+		for refuse in Gf_Setup {
+			if refuse == .None {continue}
+			posix.unlink(path)
+			code := fixture(c, &argv, want_stdin, refuse, {}, want)
+			testing.expectf(t, code == SETUP_REFUSED, "stdin %v refused %v: %d", want_stdin, refuse, code)
+			testing.expectf(t, posix.access(path, {}) != .OK, "stdin %v refused %v: exec ran", want_stdin, refuse)
+		}
+	}
 }

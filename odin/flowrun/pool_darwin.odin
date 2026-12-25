@@ -109,10 +109,13 @@ Effect_Pool :: struct {
 }
 
 // Allocate the stable backing Runner. now_fn/now_ctx optionally supply the
-// shared clock (nil means the native monotonic clock).
+// shared clock (nil means the native monotonic clock). now_checked is the same
+// clock reporting whether the read succeeded, for step workers; without it every
+// now_fn reading counts.
 effect_pool_create :: proc(
 	pool: ^Effect_Pool, a: mem.Allocator, run_id: u64, start_ms: u64, budget_ms: u64,
 	now_fn: proc(ctx: rawptr) -> u64 = nil, now_ctx: rawptr = nil,
+	now_checked: proc(ctx: rawptr) -> (u64, bool) = nil,
 ) -> bool {
 	if pool == nil || run_id == 0 || budget_ms < 1 || budget_ms > MAX_DEADLINE_MS {
 		return false
@@ -124,13 +127,14 @@ effect_pool_create :: proc(
 	pool^ = {}
 	pool.rn = rn
 	pool.a = a
-	pool.rc = Real_Ctx{a = a, now_fn = now_fn, now_ctx = now_ctx}
+	pool.rc = Real_Ctx{a = a, now_fn = now_fn, now_checked = now_checked, now_ctx = now_ctx}
 	rn.host = Host {
 		ctx       = &pool.rc,
 		start     = host_start,
 		join      = host_join,
 		wait      = host_wait,
 		now_ms    = pool_now,
+		sample    = pool_sample,
 		cancelled = host_cancelled,
 	}
 	rn.run_id = run_id

@@ -87,21 +87,34 @@ named_meta :: proc(dir: i32, name: cstring) -> (device: u64, inode: u64, links: 
 	return 0, 0, 0, 0, 0, 0, false, false
 }
 
-// One no-follow lookup decides a reservation name. Only ENOENT means absent.
-// Any entry, even a dangling link, means occupied. A hard error is never
-// retried into absence.
+// One lookup of a name: found, or the errno. A test replaces the native one to
+// count and to fail.
 @(private)
-observe_name :: proc(dir: i32, name: string) -> Name_State {
+Name_Probe :: #type proc(ctx: rawptr, dir: i32, name: cstring) -> (found: bool, err: i32)
+
+@(private = "file")
+native_name_probe :: proc(ctx: rawptr, dir: i32, name: cstring) -> (found: bool, err: i32) {
+	s: posix.stat_t
+	if sys_lstatat(posix.FD(dir), name, &s) == .OK {return true, 0}
+	return false, i32(rh_errno()^)
+}
+
+// One no-follow lookup decides a name, a reservation or the cancel marker. Only
+// ENOENT means absent. Any entry, even a dangling link, means occupied. A hard
+// error is never retried into absence.
+@(private)
+observe_name :: proc(dir: i32, name: string, probe: Name_Probe = nil, ctx: rawptr = nil) -> Name_State {
 	nbuf, ok := name_buffer(name)
 	if !ok || dir < 0 {
 		return .Unknown
 	}
 	for _ in 0 ..= 16 {
-		s: posix.stat_t
-		if sys_lstatat(posix.FD(dir), cname_of(&nbuf), &s) == .OK {
+		look: Name_Probe = native_name_probe
+		if probe != nil {look = probe}
+		found, err := look(ctx, dir, cname_of(&nbuf))
+		if found {
 			return .Occupied
 		}
-		err := rh_errno()^
 		if err == ENOENT {
 			return .Absent
 		}

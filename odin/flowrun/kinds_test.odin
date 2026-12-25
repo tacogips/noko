@@ -119,6 +119,26 @@ job_clock_is_the_pool_clock :: proc(t: ^testing.T) {
 	testing.expect(t, clock.ok && clock.seen == 1234)
 	_, known := job_now_ms(nil)
 	testing.expect(t, !known)
+
+	// A checked clock decides validity: a lost read is not time zero, and a
+	// real zero is a time. now_fn stays the run's clock.
+	for valid in ([2]bool{false, true}) {
+		reading := Clock{ok = valid}
+		lost := new(Effect_Pool, a)
+		defer free(lost, a)
+		defer effect_pool_destroy(lost)
+		if !testing.expect(t, effect_pool_create(lost, a, 9, 1000, 60000, fixed_now, &reading, checked_now)) {return}
+		clock = {seen = 7, ok = !valid}
+		job, started = effect_pool_begin_command(lost, {kind = .Sleep}, {ctx = &clock, run = clock_work})
+		if !testing.expect(t, started) {return}
+		effect_pool_join(lost, job)
+		testing.expectf(t, clock.ok == valid && clock.seen == 0, "valid %v: %v %d", valid, clock.ok, clock.seen)
+	}
+}
+
+@(private = "file")
+checked_now :: proc(ctx: rawptr) -> (u64, bool) {
+	return 0, (^Clock)(ctx).ok
 }
 
 @(test)

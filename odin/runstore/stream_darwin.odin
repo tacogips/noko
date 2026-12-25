@@ -68,9 +68,10 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
 // the chain recomputed, but no record body is decoded: the sealed final digest
 // commits to every byte of every frame, so a match proves that the frames are the
 // ones `first` was decoded from, and only then do those facts stand. The observer
-// sees every verified frame with a nil record.
+// sees every verified frame with a nil record. `last` receives the verified final
+// frame of an image that holds at least one.
 @(private)
-recheck_stream :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, header: rs.Header, first: Summary, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil) -> Reason {
+recheck_stream :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, header: rs.Header, first: Summary, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil, last: ^[FRAME_BYTES]u8 = nil) -> Reason {
  if cancel != nil && cancel(cancel_ctx) {return .Cancelled}
  if size < HEADER_BYTES+SEAL_BYTES || size > MAX_IMAGE_BYTES {return .Corrupt}
  hbytes: [HEADER_BYTES]u8
@@ -92,6 +93,7 @@ recheck_stream :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint:
   next, good := verify_mode_frame(frame, digest, contract, mode)
   if !good {return .Corrupt}
   digest = next
+  if last != nil && rev == revision {copy(last[:], frame)}
   if observe != nil {observe(observe_ctx, rev, digest, nil)}
   if checkpoint_revision == rev && digest != checkpoint {return .Corrupt}
  }

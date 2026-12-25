@@ -346,3 +346,193 @@ inspect_rejects_fifo_journal_without_revoking_owner :: proc(t: ^testing.T) {
  testing.expect(t, retained && same_inode(before, after))
  testing.expect(t, !owner.poisoned && validate_owner_binding(&owner, token) == .None)
 }
+
+// A window journal of `old` frames and one appended frame, with the successor
+// cursor installed. The last record carries a terminal.
+@(private = "file")
+Appended :: struct {
+ path:        [18]u8,
+ root, file:  posix.FD,
+ dir:         i32,
+ owner:       Owner,
+ token:       u64,
+ head:        ^rs.Workspace,
+ predecessor, successor: Stamp,
+ terminal:    rs.Terminal,
+ frames:      int,
+}
+
+@(private = "file")
+appended_open :: proc(t: ^testing.T, fx: ^Appended, old: int) -> bool {
+ fx.path = [18]u8{'.','r','a','v','e','n','/','i','s','u','-','X','X','X','X','X','X',0}
+ fx.root, fx.file, fx.dir = -1, -1, -1
+ if !testing.expect(t, posix.mkdtemp(&fx.path[0]) != nil) {return false}
+ fx.root = posix.open(cstring(&fx.path[0]), {.DIRECTORY})
+ if !testing.expect(t, fx.root >= 0) {return false}
+ meta, ok := fd_metadata(i32(fx.root))
+ if !testing.expect(t, ok) {return false}
+ token, status := acquire(&fx.owner, i32(fx.root), meta.device, meta.inode)
+ if !testing.expect(t, status.reason == .None) {return false}
+ fx.token = token
+ dir, reserved := reserve_directory(&fx.owner, token, 7)
+ if !testing.expect(t, reserved.reason == .None) {return false}
+ fx.dir = i32(dir)
+ fx.file = posix.openat(posix.FD(dir), "journal", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
+ if !testing.expect(t, fx.file >= 0) {return false}
+ h := rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 1, deadline_ms = 10}
+ bytes, valid := encode_window_header(h)
+ if !testing.expect(t, valid) {return false}
+ _, ok = transfer_all(i32(fx.file), bytes[:], 0, true, native_transfer)
+ if !testing.expect(t, ok) {return false}
+ digest: Digest
+ copy(digest[:], bytes[112:144])
+ fx.frames = old+1
+ before: Digest
+ for i in 0..<fx.frames {
+  revision := u64(i+2)
+  record := rs.Record{identity = h.identity, expected = revision-1, revision = revision}
+  if i == old {
+   before = digest
+   fx.terminal = {identity = h.identity, revision = revision, cause = .Failed}
+   record.terminal = fx.terminal
+  }
+  body := write_record_body(record)
+  frame, next, encoded := encode_frame_version(body[:], digest, IMAGE_VERSION_WINDOW)
+  if !testing.expect(t, encoded) {return false}
+  _, ok = transfer_all(i32(fx.file), frame[:], u64(HEADER_BYTES+i*FRAME_BYTES), true, native_transfer)
+  if !testing.expect(t, ok) {return false}
+  digest = next
+ }
+ if !appended_seal(t, fx, digest) {return false}
+ fx.head = new(rs.Workspace)
+ if !testing.expect(t, fx.head != nil) {return false}
+ last := u64(fx.frames+1)
+ fx.head.header, fx.head.revision = h, last
+ stamp, reason := install_cursor(&fx.owner, token, i32(posix.getpid()), fx.head, {identity = h.identity, revision = last, digest = digest})
+ if !testing.expect(t, reason == .None) {return false}
+ fx.successor = stamp
+ fx.predecessor = stamp
+ fx.predecessor.cursor -= 1
+ fx.predecessor.revision = last-1
+ fx.predecessor.digest = before
+ return true
+}
+
+@(private = "file")
+appended_seal :: proc(t: ^testing.T, fx: ^Appended, digest: Digest) -> bool {
+ seal, sealed := encode_seal(u64(fx.frames+1), digest)
+ if !testing.expect(t, sealed) {return false}
+ _, ok := transfer_all(i32(fx.file), seal[:], u64(HEADER_BYTES+fx.frames*FRAME_BYTES), true, native_transfer)
+ return testing.expect(t, ok)
+}
+
+@(private = "file")
+appended_close :: proc(fx: ^Appended) {
+ free(fx.head)
+ if fx.file >= 0 {
+  posix.close(fx.file)
+  posix.unlinkat(posix.FD(fx.dir), "journal", {})
+ }
+ if fx.dir >= 0 {posix.close(posix.FD(fx.dir))}
+ if fx.token != 0 {close(&fx.owner, fx.token)}
+ if fx.root >= 0 {
+  posix.unlinkat(fx.root, "0000000000000007", {.REMOVEDIR})
+  posix.unlinkat(fx.root, "owner.lock", {})
+  posix.close(fx.root)
+ }
+ posix.rmdir(cstring(&fx.path[0]))
+}
+
+// Rewrites the journal with one interior record changed and every later digest
+// and the seal recomputed, so it is internally consistent.
+@(private = "file")
+appended_reseal :: proc(t: ^testing.T, fx: ^Appended) -> bool {
+ digest: Digest
+ head: [HEADER_BYTES]u8
+ _, ok := transfer_all(i32(fx.file), head[:], 0, false, native_transfer)
+ if !testing.expect(t, ok) {return false}
+ copy(digest[:], head[112:144])
+ for i in 0..<fx.frames {
+  frame: [FRAME_BYTES]u8
+  at := u64(HEADER_BYTES+i*FRAME_BYTES)
+  _, ok = transfer_all(i32(fx.file), frame[:], at, false, native_transfer)
+  if !testing.expect(t, ok) {return false}
+  body: [1042]u8
+  copy(body[:], frame[14:1056])
+  if i == 0 {body[88] ~= 1} // now_ms of the first record
+  changed, next, encoded := encode_frame_version(body[:], digest, IMAGE_VERSION_WINDOW)
+  if !testing.expect(t, encoded) {return false}
+  _, ok = transfer_all(i32(fx.file), changed[:], at, true, native_transfer)
+  if !testing.expect(t, ok) {return false}
+  digest = next
+ }
+ return appended_seal(t, fx, digest)
+}
+
+@(private = "file")
+refused_barrier :: proc "contextless" (file, directory: i32) -> Reason {
+ return .IO
+}
+
+// One decode and both wire passes, whatever the prefix length.
+@(test)
+a_successor_inspection_decodes_only_the_final_record :: proc(t: ^testing.T) {
+ for old in ([4]int{0, 1, 16, 17}) {
+  fx: Appended
+  defer appended_close(&fx)
+  if !appended_open(t, &fx, old) {return}
+  record_decodes, frame_checks = 0, 0
+  summary, status := inspect_successor(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head)
+  testing.expectf(t, status.reason == .None, "%d: %v", old, status.reason)
+  testing.expect_value(t, record_decodes, 1)
+  testing.expect_value(t, frame_checks, 2*(old+1))
+  testing.expect(t, summary.revision == fx.successor.revision && summary.digest == fx.successor.digest && summary.mode == .Window)
+  testing.expect(t, summary.terminal == fx.terminal && summary.identity == fx.successor.identity)
+ }
+}
+
+@(test)
+a_successor_inspection_refuses_what_the_append_did_not_install :: proc(t: ^testing.T) {
+ fx: Appended
+ defer appended_close(&fx)
+ if !appended_open(t, &fx, 3) {return}
+ refused :: proc(t: ^testing.T, summary: Summary, status: Status, want: Reason, name: string) {
+  testing.expectf(t, status.reason == want && summary == (Summary{}), "%s: %v", name, status.reason)
+ }
+
+ stale := fx.successor
+ stale.cursor -= 1
+ summary, status := inspect_successor(&fx.owner, fx.token, fx.predecessor, stale, fx.head)
+ refused(t, summary, status, .Stale, "stale cursor")
+ two_back := fx.predecessor
+ two_back.revision -= 1
+ summary, status = inspect_successor(&fx.owner, fx.token, two_back, fx.successor, fx.head)
+ refused(t, summary, status, .Stale, "not the direct predecessor")
+ false_claim := fx.predecessor
+ false_claim.digest[0] ~= 1
+ summary, status = inspect_successor(&fx.owner, fx.token, false_claim, fx.successor, fx.head)
+ refused(t, summary, status, .Corrupt, "false checkpoint")
+ summary, status = inspect_successor_through(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head, refused_barrier)
+ refused(t, summary, status, .IO, "barrier failure")
+ // None of these cost the owner its cursor.
+ testing.expect(t, !fx.owner.poisoned && fx.owner.workspace == fx.head && fx.owner.active_stamp == fx.successor)
+
+ // One byte of an old frame changes in place.
+ at := u64(HEADER_BYTES+20)
+ one: [1]u8
+ _, ok := transfer_all(i32(fx.file), one[:], at, false, native_transfer)
+ if !testing.expect(t, ok) {return}
+ one[0] ~= 1
+ _, ok = transfer_all(i32(fx.file), one[:], at, true, native_transfer)
+ if !testing.expect(t, ok) {return}
+ summary, status = inspect_successor(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head)
+ refused(t, summary, status, .Corrupt, "interior edit")
+ one[0] ~= 1
+ _, ok = transfer_all(i32(fx.file), one[:], at, true, native_transfer)
+ if !testing.expect(t, ok) {return}
+
+ // A consistent replacement differs from the successor digest.
+ if !appended_reseal(t, &fx) {return}
+ summary, status = inspect_successor(&fx.owner, fx.token, fx.predecessor, fx.successor, fx.head)
+ refused(t, summary, status, .Corrupt, "resealed replacement")
+}

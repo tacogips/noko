@@ -1228,6 +1228,8 @@ Stall :: struct {
 	clock_fails:               bool,
 	pause_breaks_clock:        bool,
 	pause_fails:               bool,
+	readings:                  []u64, // when set, the clock readings in order
+	reads:                     int,
 }
 
 @(private = "file")
@@ -1246,6 +1248,12 @@ stall_write :: proc(ctx: rawptr, src: []u8) -> (int, int) {
 @(private = "file")
 stall_now :: proc(ctx: rawptr) -> (u64, bool) {
 	s := (^Stall)(ctx)
+	if s.readings != nil {
+		if s.reads >= len(s.readings) {return 0, false}
+		at := s.readings[s.reads]
+		s.reads += 1
+		return at, true
+	}
 	return s.clock, !s.clock_fails
 }
 
@@ -1308,6 +1316,16 @@ a_write_that_makes_no_progress_expires :: proc(t: ^testing.T) {
 	s = {clock = 1000, err = EAGAIN, rewind_ms = 1, accept_after = 1}
 	testing.expect(t, !run(&s, data), "a backward clock ends it")
 	testing.expect_value(t, s.calls, 1)
+
+	// Refused at 1000, retried at 1090, then a reading of 1050: still after the
+	// start, but 40 ms of the spent time would come back.
+	rewound := [?]u64{1000, 1000, 1090, 1050, 1060, 1060, 1060, 1060}
+	s = {err = EAGAIN, accept_after = 2, readings = rewound[:]}
+	testing.expect(t, !run(&s, data), "a clock that goes back between two refusals ends it")
+	testing.expect_value(t, s.calls, 2)
+	testing.expect_value(t, s.pauses, 1)
+	testing.expect_value(t, s.accepted, 0)
+	testing.expect_value(t, s.reads, 4)
 
 	// Each accepted byte starts the wait again. Three refusals take 90 ms
 	// before each of the four bytes: 360 ms in all, never 100 without one.

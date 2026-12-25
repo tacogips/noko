@@ -386,7 +386,8 @@ window_journal_repair_receipt :: proc(j: ^Window_Journal) -> bool {
 // `predecessor` is the stamp a live append replaced, so a receipt that still
 // names it costs one head inspection. Recovery passes nothing and keeps the
 // full ancestry query. For r earlier frames a live append visits 2r in the
-// append, r+1 in its candidate and 2(r+1) here.
+// append, r+1 in its candidate and 2(r+1) here, where only the last frame is
+// decoded.
 @(private)
 journal_install :: proc(j: ^Window_Journal, successor: st.Stamp, op: rs.Operation, predecessor: st.Stamp = {}) -> Adv {
 	s := j.s

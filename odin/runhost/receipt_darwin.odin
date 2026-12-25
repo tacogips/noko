@@ -102,6 +102,15 @@ receipt_recheck_binding :: proc(s: ^Session) -> bool {
 	return sreason == .None && sha256(source[:sn]) == s.identity.definition
 }
 
+// The head facts for a receipt whose only older claim is the direct predecessor
+// of a definite live window append. Everything else is receipt_inspect.
+@(private)
+receipt_inspect_appended :: proc(s: ^Session, predecessor: st.Stamp) -> (summary: st.Summary, status: st.Status) {
+	s.receipt_inspects += 1
+	s.receipt_successor_inspects += 1
+	return st.inspect_successor(&s.owner, s.token, predecessor, s.stamp, s.head)
+}
+
 // Inspect the selected journal and confirm an earlier chain value when given.
 @(private)
 receipt_inspect :: proc(s: ^Session, revision: u64, chain: st.Digest) -> (summary: st.Summary, status: st.Status) {
@@ -146,8 +155,15 @@ revalidate_receipt :: proc(s: ^Session, hold: ^Receipt_Hold) -> bool {
 	if !s.owner_live {return false}
 	_, terminal, viewed := receipt_view(s)
 	if !viewed {return false}
-	// A zero checkpoint revision asks for the head alone.
-	summary, status := receipt_inspect(s, hold.checkpoint.revision, hold.checkpoint.digest)
+	// A zero checkpoint revision asks for the head alone. A set one is the claim
+	// classify_receipt made for a live append, which only a window makes.
+	summary: st.Summary
+	status: st.Status
+	if hold.checkpoint.revision != 0 && s.review == nil && binding_is_window(s.binding_bytes[:]) {
+		summary, status = receipt_inspect_appended(s, hold.checkpoint)
+	} else {
+		summary, status = receipt_inspect(s, hold.checkpoint.revision, hold.checkpoint.digest)
+	}
 	if status.reason != .None || summary.identity != s.identity || summary.revision != s.stamp.revision ||
 		summary.digest != s.stamp.digest || summary.terminal != terminal {return false}
 	dev, ino, _, _, uid, mode, root_ok := fd_meta(s.root_fd)

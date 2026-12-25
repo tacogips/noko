@@ -294,6 +294,8 @@ host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
 Real_Ctx :: struct {
 	a: mem.Allocator, // must be thread safe: at most two workers use it
 	now_fn: proc(ctx: rawptr) -> u64, // nil = native clock; set by Effect_Pool
+	// The same clock with its validity, for a caller whose clock can be lost.
+	now_checked: proc(ctx: rawptr) -> (u64, bool),
 	now_ctx: rawptr,
 }
 
@@ -307,6 +309,21 @@ pool_now :: proc(ctx: rawptr) -> u64 {
 		return rc.now_fn(rc.now_ctx)
 	}
 	return host_now_ms(nil)
+}
+
+// pool_now with its validity. Zero from a checked clock is a time; zero from
+// the native clock is a failed read.
+@(private)
+pool_sample :: proc(ctx: rawptr) -> (u64, bool) {
+	rc := (^Real_Ctx)(ctx)
+	if rc != nil && rc.now_checked != nil {
+		return rc.now_checked(rc.now_ctx)
+	}
+	if rc != nil && rc.now_fn != nil {
+		return rc.now_fn(rc.now_ctx), true
+	}
+	ms := host_now_ms(nil)
+	return ms, ms != 0
 }
 
 @(private)
@@ -421,9 +438,10 @@ agent_job :: proc(job: ^Job, a: mem.Allocator) {
 	adapter.free_step_outcome(&outcome, a)
 }
 
+// lifetime: the job's slot, its owner and everything the job borrows belong to
+// the caller of host_start and outlive host_join, which joins this thread.
 @(private)
-worker_main :: proc(t: ^thread.Thread) {
-	job := (^Job)(t.data)
+worker_main :: proc(job: ^Job) {
 	if job.command.run != nil {
 		job.command.run(job.command.ctx, job)
 		return
@@ -445,13 +463,13 @@ host_start :: proc(ctx: rawptr, job: ^Job) -> bool {
 	if job.turn != nil && !turn_effect_ok(job) {
 		return false
 	}
-	t := thread.create(worker_main)
+	// lifetime: job stays with the caller until host_join. The worker may finish
+	// before the handle is stored; only this thread and the join read it.
+	t := thread.create_and_start_with_poly_data(job, worker_main)
 	if t == nil {
 		return false
 	}
-	t.data = job
 	job.handle = t
-	thread.start(t)
 	return true
 }
 
@@ -460,9 +478,7 @@ host_join :: proc(ctx: rawptr, job: ^Job) {
 	if job.handle == nil {
 		return
 	}
-	t := (^thread.Thread)(job.handle)
-	thread.join(t)
-	thread.destroy(t)
+	thread.destroy((^thread.Thread)(job.handle)) // joins first
 	job.handle = nil
 }
 
@@ -563,9 +579,10 @@ agent_job_run :: proc(rec: ^Agent_Rec) {
 	adapter.free_step_outcome(&outcome, rec.a)
 }
 
+// lifetime: the record and everything it borrows stay with the caller of
+// start_agent_worker until join_agent_worker, which joins this thread.
 @(private)
-agent_worker_main :: proc(t: ^thread.Thread) {
-	rec := (^Agent_Rec)(t.data)
+agent_worker_main :: proc(rec: ^Agent_Rec) {
 	agent_job_run(rec)
 }
 
@@ -575,11 +592,11 @@ start_agent_worker :: proc(rec: ^Agent_Rec) -> bool {
 	if rec == nil { return false }
 	// A refused start owes no join. A standalone grant starts only its node.
 	if rec.grant != nil && !standalone_effect_ok(rec.grant, rec.effect) { return false }
-	t := thread.create(agent_worker_main)
+	// lifetime: rec stays with the caller until join_agent_worker. The worker may
+	// finish before the handle is stored; only this thread and the join read it.
+	t := thread.create_and_start_with_poly_data(rec, agent_worker_main)
 	if t == nil { return false }
-	t.data = rec
 	rec.handle = t
-	thread.start(t)
 	return true
 }
 
@@ -587,9 +604,7 @@ start_agent_worker :: proc(rec: ^Agent_Rec) -> bool {
 // worker is running.
 join_agent_worker :: proc(rec: ^Agent_Rec) {
 	if rec == nil || rec.handle == nil { return }
-	t := (^thread.Thread)(rec.handle)
-	thread.join(t)
-	thread.destroy(t)
+	thread.destroy((^thread.Thread)(rec.handle)) // joins first
 	rec.handle = nil
 }
 

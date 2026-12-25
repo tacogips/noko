@@ -402,6 +402,9 @@ Platform :: struct {
 	signalled:  proc(ctx: rawptr) -> bool,
 	wait_ms:    proc(ctx: rawptr, ms: u64),
 	now_ms:     proc(ctx: rawptr) -> (ms: u64, ok: bool),
+	// The raw monotonic reading behind a nil now_ms and behind the CLI sample,
+	// zero when it failed. Nil reads the native clock; a test scripts it.
+	raw_now:    proc(ctx: rawptr) -> u64,
 	boot_uuid:  proc(ctx: rawptr) -> (uuid: [16]u8, ok: bool),
 	barrier:    proc(ctx: rawptr, point: Barrier_Point),
 	// Launch-only final decision (nil for every CLI path). Called once under the

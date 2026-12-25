@@ -47,6 +47,8 @@ Call_Tree :: struct {
 	// them, on worker threads. calls_release does not free them.
 	endpoint: string,
 	targets:  [][32]u8,
+	// Test seam of the report's listing; nil is call_entries.
+	entries:  proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr, leaf: string)) -> bool,
 }
 
 @(private)

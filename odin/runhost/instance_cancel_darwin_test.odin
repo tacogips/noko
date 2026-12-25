@@ -47,6 +47,10 @@ pin_fixture :: proc(
 	if !testing.expect_value(t, source.status, fr.Snapshot_Status.Ok) {return}
 	f.revision, f.instance, ok = pinned_digests(source.bytes, context.temp_allocator)
 	if !testing.expect(t, ok) {return}
+	held := pe_names()
+	defer pe_names_release(&held)
+	receipt, named := pin_receipt_name(&held, f.root)
+	if !testing.expect(t, named) {return f, false}
 	// Receipt_Failure_Ctx starts with the Bar_Ctx that bar_write and bar_hit read.
 	c := Receipt_Failure_Ctx{root = f.root}
 	platform := Platform{
@@ -62,8 +66,7 @@ pin_fixture :: proc(
 		ok = testing.expect(t, code == 0 && out.view.has_terminal && out.view.terminal.cause == .Succeeded)
 		return
 	}
-	receipt := strings.concatenate({f.root, PIN_HOST, "/receipt"}, context.temp_allocator)
-	ok = testing.expect(t, c.obstructed && posix.rmdir(strings.clone_to_cstring(receipt, context.temp_allocator)) == .OK)
+	ok = testing.expect(t, c.obstructed && posix.rmdir(receipt) == .OK)
 	return
 }
 
@@ -98,10 +101,11 @@ a_checked_cancel_leaves_another_plan_untouched :: proc(t: ^testing.T) {
 	right := Plan_Pin{f.revision, f.instance}
 
 	// No owner: nothing at all is written.
-	before := pe_tree(f.root)
+	before, snapped := pe_tree(f.root)
+	if !testing.expect(t, snapped) {return}
 	for pin in other_pins(f) {
 		testing.expect_value(t, pin_cancel(f, pin, pin_quiet()), Pinned_Cancel.Failed)
-		testing.expect_value(t, pe_tree(f.root), before)
+		pe_expect_tree(t, before, f.root)
 	}
 
 	root_fd, device, inode, reason := walk_root(f.root)
@@ -127,10 +131,10 @@ a_checked_cancel_leaves_another_plan_untouched :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, status.reason, st.Reason.None) {return}
 	for pin in other_pins(f) {
 		testing.expect_value(t, pin_cancel(f, pin, pin_quiet()), Pinned_Cancel.Failed)
-		testing.expect(t, !marker_present(host, device), "a marker for another plan")
+		testing.expect(t, pe_lookup(posix.FD(host), "cancel") == .Absent, "a marker for another plan")
 	}
 	testing.expect_value(t, pin_cancel(f, right, pin_quiet()), Pinned_Cancel.Requested)
-	testing.expect(t, marker_present(host, device))
+	testing.expect_value(t, pe_lookup(posix.FD(host), "cancel"), Pe_Lookup.Present)
 	testing.expect_value(t, st.close(&owner, token).reason, st.Reason.None)
 
 	// No owner: the selected plan is cancelled.
@@ -144,30 +148,83 @@ a_checked_cancel_after_completion_is_settled :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
 	f, ok := pin_fixture(t, &buf, "/rh-cancel-done-XXXXXX", false)
 	if !ok {return}
-	before := pe_tree(f.root)
+	before, snapped := pe_tree(f.root)
+	if !testing.expect(t, snapped) {return}
 	for pin in other_pins(f) {testing.expect_value(t, pin_cancel(f, pin, pin_quiet()), Pinned_Cancel.Failed)}
 	testing.expect_value(t, pin_cancel(f, {f.revision, f.instance}, pin_quiet()), Pinned_Cancel.Settled)
 	testing.expect_value(t, pinned_observe(f.root, PIN_RUN, f.revision, f.instance), Pinned_End.Completed)
-	testing.expect_value(t, pe_tree(f.root), before)
+	pe_expect_tree(t, before, f.root)
+}
+
+// Each fixture takes all of its names before it moves, inspects or installs
+// anything. They are borrowed from n.
+@(private = "file")
+pin_receipt_name :: proc(n: ^Pe_Names, root: string) -> (cstring, bool) {
+	out := pe_cname(n, pe_name(n, root, PIN_HOST, "/receipt"))
+	return out if n.ok else nil, n.ok
 }
 
 @(private = "file")
-pin_join :: proc(parts: ..string) -> string {return strings.concatenate(parts, context.temp_allocator)}
+Pin_Lock :: struct {
+	lock, aside: cstring,
+	journal:     string,
+}
 
 @(private = "file")
-pin_c :: proc(path: string) -> cstring {return strings.clone_to_cstring(path, context.temp_allocator)}
+pin_lock_names :: proc(n: ^Pe_Names, root: string) -> (Pin_Lock, bool) {
+	out := Pin_Lock{
+		lock = pe_cname(n, pe_name(n, root, "/owner.lock")),
+		aside = pe_cname(n, pe_name(n, root, "/owner.aside")),
+		journal = pe_name(n, root, PIN_JOURNAL),
+	}
+	return out if n.ok else Pin_Lock{}, n.ok
+}
 
 @(private = "file")
-pin_absent :: proc(path: cstring) -> bool {
-	info: posix.stat_t
-	return posix.lstat(path, &info) != .OK && posix.errno() == .ENOENT
+Pin_Moves :: struct {
+	here, there, journal, other_journal: string,
+	moves:                               [4][2]cstring,
+	marker:                              cstring, // of the original host once moved
+}
+
+// Host and journal of root move aside and those of other take their names.
+@(private = "file")
+pin_move_names :: proc(n: ^Pe_Names, root, other: string) -> (Pin_Moves, bool) {
+	out := Pin_Moves{
+		here = pe_name(n, root, PIN_HOST),
+		there = pe_name(n, other, PIN_HOST),
+		journal = pe_name(n, root, PIN_JOURNAL),
+		other_journal = pe_name(n, other, PIN_JOURNAL),
+	}
+	out.moves = {
+		{pe_cname(n, out.here), pe_cname(n, pe_name(n, root, "/h-aside"))},
+		{pe_cname(n, out.there), pe_cname(n, out.here)},
+		{pe_cname(n, out.journal), pe_cname(n, pe_name(n, root, "/j-aside"))},
+		{pe_cname(n, out.other_journal), pe_cname(n, out.journal)},
+	}
+	out.marker = pe_cname(n, pe_name(n, root, "/h-aside/cancel"))
+	return out if n.ok else Pin_Moves{}, n.ok
+}
+
+@(private = "file")
+Pin_Head :: struct {head, journal, aside: cstring}
+
+@(private = "file")
+pin_head_names :: proc(n: ^Pe_Names, root: string) -> (Pin_Head, bool) {
+	journal := pe_name(n, root, PIN_JOURNAL)
+	out := Pin_Head{
+		head = pe_cname(n, pe_name(n, journal, "/journal")),
+		journal = pe_cname(n, journal),
+		aside = pe_cname(n, pe_name(n, root, "/aside")),
+	}
+	return out if n.ok else Pin_Head{}, n.ok
 }
 
 @(private = "file")
 Pin_Swap :: struct {
 	owner:        ^st.Owner, // lifetime: the test's local
 	token:        u64,
-	moves:        [4][2]cstring, // lifetime: temporary memory of the test
+	moves:        [4][2]cstring, // lifetime: the test's Pe_Names, past the last wait
 	count:        int,
 	done, moved:  bool,
 	closed:       bool,
@@ -192,18 +249,23 @@ a_checked_cancel_never_creates_the_lock :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
 	f, ok := pin_fixture(t, &buf, "/rh-cancel-nolock-XXXXXX", true)
 	if !ok {return}
-	lock := pin_c(pin_join(f.root, "/owner.lock"))
-	if !testing.expect_value(t, posix.rename(lock, pin_c(pin_join(f.root, "/owner.aside"))), 0) {return}
+	held := pe_names()
+	defer pe_names_release(&held)
+	names, named := pin_lock_names(&held, f.root)
+	if !testing.expect(t, named) {return}
+	lock := names.lock
+	if !testing.expect_value(t, posix.rename(lock, names.aside), 0) {return}
 
 	// A foreign pin and the selected one: neither may leave anything behind,
 	// neither a lock, a marker, a recovery record nor a receipt.
 	pins := [3]Plan_Pin{other_pins(f)[0], other_pins(f)[1], {f.revision, f.instance}}
-	before := pe_tree(f.root)
+	before, snapped := pe_tree(f.root)
+	if !testing.expect(t, snapped) {return}
 	for pin in pins {
-		testing.expect(t, pin_absent(lock), "the lock exists before the cancel")
+		testing.expect(t, pe_lookup(posix.AT_FDCWD, lock) == .Absent, "the lock exists before the cancel")
 		testing.expect_value(t, pin_cancel(f, pin, pin_quiet()), Pinned_Cancel.Failed)
-		testing.expect(t, pin_absent(lock), "the cancel created the lock")
-		testing.expect_value(t, pe_tree(f.root), before)
+		testing.expect(t, pe_lookup(posix.AT_FDCWD, lock) == .Absent, "the cancel created the lock")
+		pe_expect_tree(t, before, f.root)
 	}
 }
 
@@ -213,7 +275,11 @@ a_checked_cancel_retry_never_creates_the_lock :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
 	f, ok := pin_fixture(t, &buf, "/rh-cancel-retry-XXXXXX", true)
 	if !ok {return}
-	lock := pin_c(pin_join(f.root, "/owner.lock"))
+	held := pe_names()
+	defer pe_names_release(&held)
+	names, named := pin_lock_names(&held, f.root)
+	if !testing.expect(t, named) {return}
+	lock := names.lock
 	root_fd, device, inode, reason := walk_root(f.root)
 	if !testing.expect_value(t, reason, st.Reason.None) {return}
 	defer close_fd(root_fd)
@@ -221,15 +287,16 @@ a_checked_cancel_retry_never_creates_the_lock :: proc(t: ^testing.T) {
 	token, status := st.acquire(&owner, root_fd, device, inode)
 	if !testing.expect_value(t, status.reason, st.Reason.None) {return}
 	swap := Pin_Swap{owner = &owner, token = token, count = 1}
-	swap.moves[0] = {lock, pin_c(pin_join(f.root, "/owner.aside"))}
+	swap.moves[0] = {lock, names.aside}
 	defer if !swap.done {_ = st.close(&owner, token)}
 
-	journal_before := pe_tree(pin_join(f.root, PIN_JOURNAL))
+	journal_before, snapped := pe_tree(names.journal)
+	if !testing.expect(t, snapped) {return}
 	got := pin_cancel(f, {f.revision, f.instance}, pin_quiet(&swap, swap_on_wait))
 	if !testing.expect(t, swap.done && swap.moved && swap.closed, "the handoff was not reached") {return}
 	testing.expect_value(t, got, Pinned_Cancel.Failed)
-	testing.expect(t, pin_absent(lock), "the retry created the lock")
-	testing.expect_value(t, pe_tree(pin_join(f.root, PIN_JOURNAL)), journal_before)
+	testing.expect(t, pe_lookup(posix.AT_FDCWD, lock) == .Absent, "the retry created the lock")
+	pe_expect_tree(t, journal_before, names.journal)
 }
 
 @(test)
@@ -241,8 +308,12 @@ a_run_swapped_in_during_the_handoff_is_untouched :: proc(t: ^testing.T) {
 	replacement, made := pin_fixture(t, &other_buf, "/rh-swapped-XXXXXX", true, other_snapshot)
 	if !made {return}
 	if !testing.expect(t, replacement.revision != f.revision) {return}
-	here, there := pin_join(f.root, PIN_HOST), pin_join(replacement.root, PIN_HOST)
-	journal, other_journal := pin_join(f.root, PIN_JOURNAL), pin_join(replacement.root, PIN_JOURNAL)
+	held := pe_names()
+	defer pe_names_release(&held)
+	names, named := pin_move_names(&held, f.root, replacement.root)
+	if !testing.expect(t, named) {return}
+	here, there := names.here, names.there
+	journal, other_journal := names.journal, names.other_journal
 
 	root_fd, device, inode, reason := walk_root(f.root)
 	if !testing.expect_value(t, reason, st.Reason.None) {return}
@@ -252,32 +323,29 @@ a_run_swapped_in_during_the_handoff_is_untouched :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, status.reason, st.Reason.None) {return}
 	// Host and journal move together, so the replacement is coherent and only
 	// the pins can refuse it.
-	swap := Pin_Swap{owner = &owner, token = token, count = 4}
-	swap.moves = {
-		{pin_c(here), pin_c(pin_join(f.root, "/h-aside"))},
-		{pin_c(there), pin_c(here)},
-		{pin_c(journal), pin_c(pin_join(f.root, "/j-aside"))},
-		{pin_c(other_journal), pin_c(journal)},
-	}
+	swap := Pin_Swap{owner = &owner, token = token, count = 4, moves = names.moves}
 	// Closing twice is harmless: the second close finds a spent token.
 	defer if !swap.done {_ = st.close(&owner, token)}
 
-	host_before := pe_tree(there)
-	journal_before := pe_tree(other_journal)
+	host_before, host_snapped := pe_tree(there)
+	journal_before, journal_snapped := pe_tree(other_journal)
+	if !testing.expect(t, host_snapped && journal_snapped) {return}
 	got := pin_cancel(f, {f.revision, f.instance}, pin_quiet(&swap, swap_on_wait))
 	if !testing.expect(t, swap.done && swap.moved && swap.closed, "the handoff was not reached") {return}
 	testing.expect_value(t, got, Pinned_Cancel.Failed)
 	// The marker of the matching busy request stays with the original host.
-	testing.expect(t, !pin_absent(pin_c(pin_join(f.root, "/h-aside/cancel"))), "the original host was not marked")
-	after_host, _ := strings.replace_all(pe_tree(here), here, there, context.temp_allocator)
-	testing.expect_value(t, after_host, host_before)
-	after_journal, _ := strings.replace_all(pe_tree(journal), journal, other_journal, context.temp_allocator)
-	testing.expect_value(t, after_journal, journal_before)
+	testing.expect(t, pe_lookup(posix.AT_FDCWD, names.marker) == .Present, "the original host was not marked")
+	// The swapped-in run sits at the original names now and is unchanged there.
+	host_now, host_read := pe_tree(here)
+	journal_now, journal_read := pe_tree(journal)
+	if !testing.expect(t, host_read && journal_read) {return}
+	testing.expect_value(t, pe_compare_rebased(host_before, host_now, here, there, context.temp_allocator), Pe_Compare.Same)
+	testing.expect_value(t, pe_compare_rebased(journal_before, journal_now, journal, other_journal, context.temp_allocator), Pe_Compare.Same)
 }
 
 @(private = "file")
 Head_Change :: struct {
-	path:          cstring, // lifetime: temporary memory of the test
+	path:          cstring, // lifetime: the test's Pe_Names, past the last walk
 	calls:         int,
 	changed:       bool,
 }
@@ -301,6 +369,10 @@ terminal_facts_come_from_one_confirmed_walk :: proc(t: ^testing.T) {
 	buf: [posix.PATH_MAX + 1]u8
 	f, ok := pin_fixture(t, &buf, "/rh-terminal-XXXXXX", false)
 	if !ok {return}
+	held := pe_names()
+	defer pe_names_release(&held)
+	names, named := pin_head_names(&held, f.root)
+	if !testing.expect(t, named) {return}
 	receipt, reason := session_read(f.root, PIN_RUN)
 	if !testing.expect_value(t, reason, st.Reason.None) {return}
 
@@ -313,15 +385,14 @@ terminal_facts_come_from_one_confirmed_walk :: proc(t: ^testing.T) {
 		testing.expect_value(t, pinned_terminal(f.root, PIN_RUN, pin.revision, pin.instance), Pinned_Terminal{end = .Unconfirmed})
 	}
 
-	journal := pin_join(f.root, PIN_JOURNAL)
 	// The head moves during validation: nothing read before it is confirmed.
-	change := Head_Change{path = pin_c(pin_join(journal, "/journal"))}
+	change := Head_Change{path = names.head}
 	changed := pinned_confirm(f.root, PIN_RUN, {f.revision, f.instance}, grow_head, &change)
 	testing.expect(t, change.changed && change.calls > 0, "the walk was not reached")
 	testing.expect_value(t, changed, Pinned_Terminal{end = .Unconfirmed})
 
 	// No journal, no walk and no facts.
-	if !testing.expect_value(t, posix.rename(pin_c(journal), pin_c(pin_join(f.root, "/aside"))), 0) {return}
+	if !testing.expect_value(t, posix.rename(names.journal, names.aside), 0) {return}
 	session_stream_walks = 0
 	testing.expect_value(t, pinned_terminal(f.root, PIN_RUN, f.revision, f.instance), Pinned_Terminal{end = .Unstarted})
 	testing.expect_value(t, session_stream_walks, 0)
@@ -337,6 +408,35 @@ terminal_facts_of_an_interrupted_run_appear_when_it_settles :: proc(t: ^testing.
 	testing.expect_value(t, pin_cancel(f, {f.revision, f.instance}, pin_quiet()), Pinned_Cancel.Settled)
 	got := pinned_terminal(f.root, PIN_RUN, f.revision, f.instance)
 	testing.expect(t, got.end == .Cancelled && got.cause == .Cancelled && got.revision > 0 && got.chain != {})
+}
+
+@(test)
+a_cancel_fixture_has_every_name_or_none :: proc(t: ^testing.T) {
+	pe_expect_all_or_nothing(t, proc(n: ^Pe_Names) -> (cstring, bool) {return pin_receipt_name(n, "/r")})
+	pe_expect_all_or_nothing(t, proc(n: ^Pe_Names) -> (Pin_Lock, bool) {return pin_lock_names(n, "/r")})
+	pe_expect_all_or_nothing(t, proc(n: ^Pe_Names) -> (Pin_Moves, bool) {return pin_move_names(n, "/r", "/o")})
+	pe_expect_all_or_nothing(t, proc(n: ^Pe_Names) -> (Pin_Head, bool) {return pin_head_names(n, "/r")})
+}
+
+// Presence needs a successful lookup and absence needs ENOENT.
+@(test)
+a_hard_lookup_error_is_neither_present_nor_absent :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &buf, "/rh-lookup-XXXXXX")
+	defer posix.rmdir(cstring(&buf[0]))
+	held := pe_names()
+	defer pe_names_release(&held)
+	file := pe_cname(&held, pe_name(&held, root, "/file"))
+	below := pe_cname(&held, pe_name(&held, root, "/file/cancel"))
+	if !testing.expect(t, held.ok) {return}
+	testing.expect_value(t, pe_lookup(posix.AT_FDCWD, file), Pe_Lookup.Absent)
+	fd := posix.open(file, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+	if !testing.expect(t, fd >= 0) {return}
+	posix.close(fd)
+	defer posix.unlink(file)
+	testing.expect_value(t, pe_lookup(posix.AT_FDCWD, file), Pe_Lookup.Present)
+	// ENOTDIR: a file stands where a directory is named.
+	testing.expect_value(t, pe_lookup(posix.AT_FDCWD, below), Pe_Lookup.Unknown)
 }
 
 @(test)

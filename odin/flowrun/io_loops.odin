@@ -58,12 +58,13 @@ write_all_bytes :: proc(
 ) -> bool {
 	off := 0
 	stalled := false
-	since: u64
+	since: u64 // the first refusal of this stall, which fixes its deadline
+	last: u64 // the newest reading of this stall
 	for off < len(data) {
 		// The time of the pause, or of the interrupted write, counts before the
 		// next write may accept anything.
 		if stalled {
-			if _, within := idle_left(ctx, now, since, idle_ms); !within {
+			if _, within := idle_left(ctx, now, since, &last, idle_ms); !within {
 				return false
 			}
 		}
@@ -81,9 +82,9 @@ write_all_bytes :: proc(
 			if !read {
 				return false
 			}
-			stalled, since = true, at
+			stalled, since, last = true, at, at
 		}
-		left, within := idle_left(ctx, now, since, idle_ms)
+		left, within := idle_left(ctx, now, since, &last, idle_ms)
 		if !within {
 			return false
 		}
@@ -94,12 +95,15 @@ write_all_bytes :: proc(
 	return true
 }
 
-// What remains of the idle time, checked before the subtraction.
+// What remains of the idle time, checked before the subtraction. since <= last^,
+// so a reading that went back is refused even when it is still after since and
+// would give spent time back.
 @(private = "file")
-idle_left :: proc(ctx: rawptr, now: Now_Fn, since, idle_ms: u64) -> (u64, bool) {
+idle_left :: proc(ctx: rawptr, now: Now_Fn, since: u64, last: ^u64, idle_ms: u64) -> (u64, bool) {
 	at, read := now(ctx)
-	if !read || at < since || at - since >= idle_ms {
+	if !read || at < last^ || at - since >= idle_ms {
 		return 0, false
 	}
+	last^ = at
 	return idle_ms - (at - since), true
 }

@@ -310,3 +310,119 @@ printf '{"type":"result","subtype":"success","is_error":false,"session_id":"sess
 	testing.expect(t, jc.status == .Ok && jc.eff.ticket.serial == 2)
 	pool_expect_result(t, jc, "beta", "second prompt")
 }
+
+@(private = "file")
+refuse_thread :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(private = "file")
+Entry_Probe :: struct {
+	runs: int, // written by one worker at a time, read after its join
+	wait: bool, // stay until the attempt is told to stop
+}
+
+@(private = "file")
+entry_work :: proc(ctx: rawptr, job: ^Job) {
+	p := (^Entry_Probe)(ctx)
+	p.runs += 1
+	for p.wait && !job_cancelled(job) {native_wait_ms(1)}
+	if p.wait {
+		job_command_stopped(job)
+		return
+	}
+	job_command_done(job, nil, false)
+}
+
+// The pool's entry: a refused start owes no join, a worker may publish before
+// its handle is stored, and a joined slot starts again.
+@(test)
+a_pool_worker_is_started_and_joined_once :: proc(t: ^testing.T) {
+	owner, job := new(Runner), new(Job)
+	if !testing.expect(t, owner != nil && job != nil) {return}
+	defer {
+		free(owner)
+		free(job)
+	}
+	owner.host.now_ms = pool_test_clock
+	probe: Entry_Probe
+	rc := Real_Ctx{a = context.allocator}
+	ready := Job{owner = owner, used = true, eff = {kind = .Command}, command = {ctx = &probe, run = entry_work}}
+
+	job^ = ready
+	started: bool
+	{
+		context.allocator = mem.Allocator{procedure = refuse_thread}
+		started = host_start(&rc, job)
+	}
+	testing.expect(t, !started && job.handle == nil && probe.runs == 0)
+	host_join(&rc, job)
+
+	for round in 1 ..= 3 {
+		job^ = ready
+		if !testing.expect(t, host_start(&rc, job)) {return}
+		host_join(&rc, job)
+		testing.expect(t, job.handle == nil && job.done == 1 && probe.runs == round)
+		host_join(&rc, job) // nothing left to join
+	}
+
+	probe.wait = true
+	job^ = ready
+	if !testing.expect(t, host_start(&rc, job)) {return}
+	signal_stop(owner)
+	host_join(&rc, job)
+	testing.expect(t, job.handle == nil && job.status == .Cancelled && probe.runs == 4)
+}
+
+@(private = "file")
+Entry_Count :: struct {
+	calls:  int, // written by the worker, read after its join
+	status: Status,
+}
+
+@(private = "file")
+entry_complete :: proc(ctx: rawptr, status: Status, data: []u8) {
+	c := (^Entry_Count)(ctx)
+	c.calls += 1
+	c.status = status
+}
+
+// The bridge's entry, over paths that never launch a process.
+@(test)
+an_agent_worker_is_started_and_joined_once :: proc(t: ^testing.T) {
+	owner, job := new(Runner), new(Job)
+	if !testing.expect(t, owner != nil && job != nil) {return}
+	defer {
+		free(owner)
+		free(job)
+	}
+	grant := Grant{executable = "/bin/false", working_dir = "/tmp", home = "/tmp", model = "model"}
+	seen: Entry_Count
+	job^ = Job{owner = owner}
+	rec := Agent_Rec{job = job, grant = &grant, a = context.allocator, complete = entry_complete, ctx = &seen}
+
+	started: bool
+	{
+		context.allocator = mem.Allocator{procedure = refuse_thread}
+		started = start_agent_worker(&rec)
+	}
+	testing.expect(t, !started && rec.handle == nil && seen.calls == 0)
+	join_agent_worker(&rec)
+
+	// Without a clock the worker ends at once; with a stopped owner it is
+	// cancelled. Each start publishes once, and nothing arrives after the join.
+	for round in 1 ..= 3 {
+		if !testing.expect(t, start_agent_worker(&rec)) {return}
+		join_agent_worker(&rec)
+		testing.expect(t, rec.handle == nil && seen.calls == round && seen.status == .Internal)
+		join_agent_worker(&rec)
+	}
+	owner.host.now_ms = pool_test_clock
+	signal_stop(owner)
+	if !testing.expect(t, start_agent_worker(&rec)) {return}
+	join_agent_worker(&rec)
+	testing.expect(t, rec.handle == nil && seen.calls == 4 && seen.status == .Cancelled)
+}

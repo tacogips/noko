@@ -196,3 +196,72 @@ a_registry_without_memory_contributes_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.error, nc.Error.Invalid_Registry_Config)
 	testing.expect_value(t, len(c.rows), 0)
 }
+
+// A registry checkout without an index: every growth of the unpacked discovery
+// is refused in turn, after a row and, for the second package, after a valid one.
+@(test)
+an_unpacked_checkout_without_memory_contributes_nothing :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	home, made := testdir.make_private("node-catalog-unpacked", context.temp_allocator)
+	if !testing.expect_value(t, made, testdir.Made.Ok) {return}
+	defer os.remove_all(home)
+	CONFIG :: "work/.noko/workflow-packages/registries.json"
+	ONE :: `{"id":"zz-reg","url":"https://github.com/o/r","localPath":"reg"}`
+	if !put_file(t, home, CONFIG, `{"registries":[` + ONE + `]}`) {return}
+	if !put_file(t, home, ".noko/workflows/a/workflow.json", `{"nodes":[{"id":"zz-a"}]}`) {return}
+	// The first package names two nested directories, one of them twice. The
+	// second has no selection and takes its directory's definition.
+	if !put_file(t, home, "work/reg/packages/p1/noko-package.json", `{"name":"zz","version":"1","workflowDirectory":"flows/set","workflows":["one/workflow.json","two/deep","one"]}`) {return}
+	if !put_file(t, home, "work/reg/packages/p1/flows/set/one/workflow.json", `{"id":"zz-one"}`) {return}
+	if !put_file(t, home, "work/reg/packages/p1/flows/set/two/deep/workflow.json", `{"workflowId":"zz-two"}`) {return}
+	if !put_file(t, home, "work/reg/packages/p2/noko-package.json", `{"name":"zz","version":"1"}`) {return}
+	if !put_file(t, home, "work/reg/packages/p2/workflow.json", `{"id":"zz-zed"}`) {return}
+	// A third one declares a native plugin beside a riela manifest, so its ID is
+	// inferred from the workflow directory.
+	if !put_file(t, home, "work/reg/packages/p3/riela-package.json", `{"name":"zz","version":"1","workflowDirectory":"kit/zz-kit","plugins":[{"execution":{"kind":"native-bundle"}}]}`) {return}
+	if !put_file(t, home, "work/reg/packages/p3/kit/zz-kit/workflow.json", `{"id":"zz-hidden"}`) {return}
+	cwd, err := strings.concatenate({home, "/work"}, context.temp_allocator)
+	if !testing.expect(t, err == nil) {return}
+	roots := Roots{home = home, cwd = cwd}
+	free_before, counted := next_descriptor()
+	if !testing.expect(t, counted) {return}
+
+	want := [?]string{"zz-a", "zz-kit", "zz-one", "zz-two", "zz-zed"}
+	for action in ([?]nc.Action{.List, .Search}) {
+		request := nc.Request{action = action, scope = .User, query = "zz", registry = "zz-reg", has_registry = true}
+		for target in ([?]string{"selections", "definition_id", "load_package"}) {
+			faults := 0
+			for k in 1 ..= 64 {
+				c: nc.Collector
+				defer nc.destroy(&c)
+				f := Fault{c = &c, target = target, k = k}
+				ok := load_through(&c, request, roots, context.allocator, {ctx = &f, wrap = fault_wrap})
+				if !f.reached {
+					testing.expect(t, ok)
+					break
+				}
+				faults += 1
+				testing.expectf(t, !ok && c.error == .Out_Of_Memory && len(c.rows) == 0,
+					"%v %s %d: %v %v %d rows", action, target, k, ok, c.error, len(c.rows))
+				after, still := next_descriptor()
+				testing.expect(t, still && after == free_before, "a descriptor stayed open")
+				testing.expectf(t, k < 64, "%v %s never completed", action, target)
+			}
+			testing.expectf(t, faults >= 2, "%v %s: only %d faults", action, target, faults)
+		}
+
+		c: nc.Collector
+		defer nc.destroy(&c)
+		testing.expect(t, load(&c, request, roots))
+		if testing.expect_value(t, len(c.rows), len(want)) {
+			for id, i in want {testing.expect_value(t, c.rows[i].id, id)}
+		}
+	}
+
+	if !put_file(t, home, "work/reg/packages/p1/flows/set/two/deep/workflow.json", `{"id":"zz-one"}`) {return}
+	c: nc.Collector
+	defer nc.destroy(&c)
+	testing.expect(t, !load(&c, {scope = .User, query = "zz", registry = "zz-reg", has_registry = true}, roots))
+	testing.expect_value(t, c.error, nc.Error.Invalid_Package)
+	testing.expect_value(t, len(c.rows), 0)
+}

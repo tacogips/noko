@@ -32,3 +32,63 @@ inspect :: proc(owner: ^Owner, token: u64, identity: rs.Identity, checkpoint_rev
  status.revision = result.revision
  return
 }
+
+// The reopen barrier of sync_selected; a test fails or interleaves it.
+@(private)
+Barrier :: proc "contextless" (file, directory: i32) -> Reason
+
+// inspect for one case only: `successor` is the cursor a definite window append
+// installed on `head` over `predecessor`. The append read its candidate back and
+// decoded every record of it, and the successor digest commits to those bytes,
+// so both passes here recompute the chain without decoding the prefix again.
+// Both are bound to the successor digest and to the predecessor's as checkpoint.
+// Only the final record is decoded, from the first pass, for the terminal facts.
+// Every other query, and every cold one, is inspect.
+inspect_successor :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
+ return inspect_successor_through(owner, token, predecessor, successor, head, sync_selected, cancel, cancel_ctx)
+}
+
+@(private)
+inspect_successor_through :: proc(owner: ^Owner, token: u64, predecessor, successor: Stamp, head: ^rs.Workspace, barrier: Barrier, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (summary: Summary, status: Status) {
+ status.phase = .Read
+ if !cursor_valid(owner, token, i32(posix.getpid()), successor, head) || predecessor.identity != successor.identity ||
+    predecessor.revision < 1 || predecessor.revision >= successor.revision || successor.revision-predecessor.revision != 1 {
+  status.reason = .Stale
+  return
+ }
+ dir, opened := open_run_directory(owner, token, successor.identity.run_id)
+ if opened.reason != .None {return {}, opened}
+ defer if status.reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
+ defer posix.close(posix.FD(dir))
+ fd, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
+ if reason != .None {status.reason = reason; return}
+ defer posix.close(posix.FD(fd))
+ status.phase = .Validate
+ if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
+ before, ok := fd_metadata(fd)
+ if !ok {status.reason = .IO; return}
+ expected := Summary{identity = successor.identity, revision = successor.revision, digest = successor.digest, mode = .Window, contract = .V1}
+ tail: [FRAME_BYTES]u8
+ if r := recheck_stream(fd, before.size, predecessor.revision, predecessor.digest, head.header, expected, native_transfer, cancel, cancel_ctx, last = &tail); r != .None {status.reason = r; return}
+ record, decoded := read_record_body(tail[14:1056], expected.contract)
+ if !decoded || record.identity != head.header.identity || record.expected != successor.revision-1 || record.revision != successor.revision {status.reason = .Corrupt; return}
+ expected.terminal = record.terminal
+ if r := barrier(fd, dir); r != .None {status.reason = r; return}
+ if !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {status.reason = .Ownership_Lost; return}
+ after, found := fd_metadata(fd)
+ if !found || !same_inode(before, after) || before.size != after.size {status.reason = .Ownership_Lost; return}
+ if r := recheck_stream(fd, after.size, predecessor.revision, predecessor.digest, head.header, expected, native_transfer, cancel, cancel_ctx); r != .None {status.reason = r; return}
+ if reason = validate_owner_binding(owner, token); reason != .None {status.reason = reason; return}
+ name, _ := run_name(successor.identity.run_id)
+ raw: [17]u8
+ copy(raw[:16], name[:])
+ if !private_named_binding(owner.root_fd, dir, cstring(&raw[0]), .Directory, owner.root_device, owner.root_uid) ||
+    !private_named_binding(dir, fd, "journal", .Image, owner.root_device, owner.root_uid) {
+  status.reason = .Ownership_Lost
+  return
+ }
+ if cancel != nil && cancel(cancel_ctx) {status.reason = .Cancelled; return}
+ summary = expected
+ status.revision = expected.revision
+ return
+}

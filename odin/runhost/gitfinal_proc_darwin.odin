@@ -4,9 +4,10 @@ package runhost
 // Bounded native Git child for the finalization operation. Fixed argv, a
 // clean fixed environment, no shell, no inherited descriptors, bounded
 // output and a monotonic deadline per command. The caller owns the child
-// until gf_child_finish returns. Raw output is never echoed.
+// record until gf_child_release returns. Raw output is never echoed.
 
 import libc "core:c"
+import "core:mem"
 import "core:sys/posix"
 import "core:time"
 
@@ -80,11 +81,31 @@ Gf_Child :: struct {
 	started: time.Tick,
 	budget_ms: int, // of one command, from the spawn to the reap
 	live:    bool, // the pid is still ours to kill and reap
-	// Test seams; nil is waitpid and kill(SIGKILL). ctx is the test's and
-	// outlives the child.
-	wait:    Gf_Wait,
-	kill:    Gf_Kill,
-	ctx:     rawptr,
+	using seams: Gf_Seams,
+}
+
+// Test seams; the zero value is waitpid, kill(SIGKILL) and every child setup
+// call made for real. gf_spawn keeps them. ctx is the test's and outlives the
+// child.
+@(private)
+Gf_Seams :: struct {
+	wait:   Gf_Wait,
+	kill:   Gf_Kill,
+	ctx:    rawptr,
+	refuse: Gf_Setup,
+}
+
+// The calls that map the child's standard streams before exec.
+@(private)
+Gf_Setup :: enum u8 {
+	None,
+	Open_Null,
+	Move_In,
+	Move_Out,
+	Move_Null,
+	Dup_In,
+	Dup_Out,
+	Dup_Err,
 }
 
 // One waitpid: the pid that was reaped, zero when `poll` found it running, or
@@ -101,11 +122,37 @@ gf_remaining_ms :: proc(c: ^Gf_Child) -> int {
 	return c.budget_ms - spent
 }
 
+// Child side of the fork, so only async-signal-safe calls. A pipe end or
+// /dev/null can sit in slot 0, 1 or 2 when the parent had one closed, so all
+// three sources move above 2 before any of them is mapped. A refused call ends
+// the child without an exec.
+@(private)
+gf_map_streams :: proc(refuse: Gf_Setup, in_read, out_write: posix.FD, want_stdin: bool) {
+	null := posix.FD(-1) if refuse == .Open_Null else posix.open("/dev/null", {.RDWR})
+	if null < 0 {posix._exit(126)}
+	sources := [3]posix.FD{in_read if want_stdin else null, out_write, null}
+	moves := [3]Gf_Setup{.Move_In, .Move_Out, .Move_Null}
+	moved: [3]posix.FD
+	for source, i in sources {
+		moved[i] = -1 if refuse == moves[i] else posix.FD(posix.fcntl(source, .DUPFD, libc.int(3)))
+		if moved[i] < 0 {posix._exit(126)}
+	}
+	dups := [3]Gf_Setup{.Dup_In, .Dup_Out, .Dup_Err}
+	for source, i in moved {
+		mapped := posix.FD(-1) if refuse == dups[i] else posix.dup2(source, posix.FD(i))
+		if mapped < 0 {posix._exit(126)}
+	}
+}
+
 // Start one child. stdin is a pipe when want_stdin, else /dev/null.
-// Child stderr is /dev/null. Descriptors above 2 close in the child.
+// Child stderr is /dev/null. Descriptors above 2 close in the child. A child
+// that is still ours is never overwritten.
 @(private)
 gf_spawn :: proc(c: ^Gf_Child, a: ^Gf_Argv, want_stdin: bool) -> bool {
+	if c.live {return false}
+	seams := c.seams
 	c^ = {}
+	c.seams = seams
 	c.in_fd, c.out_fd = -1, -1
 	inp, outp: [2]posix.FD
 	if posix.pipe(&outp) != .OK {return false}
@@ -145,14 +192,7 @@ gf_spawn :: proc(c: ^Gf_Child, a: ^Gf_Argv, want_stdin: bool) -> bool {
 		return false
 	}
 	if pid == 0 {
-		null := posix.open("/dev/null", {.RDWR})
-		if want_stdin {
-			_ = posix.dup2(inp[0], 0)
-		} else {
-			_ = posix.dup2(null, 0)
-		}
-		_ = posix.dup2(outp[1], 1)
-		_ = posix.dup2(null, 2)
+		gf_map_streams(seams.refuse, inp[0], outp[1], want_stdin)
 		for fd in 3 ..< 256 {
 			posix.close(posix.FD(fd))
 		}
@@ -190,10 +230,15 @@ Gf_Waited :: enum u8 {
 	Failed, // nothing is known about the child, it stays ours
 }
 
-// Blocking waits after a kill that may fail without an interrupt before the
-// reap is given up, so a broken wait cannot spin.
+// One reap phase after a kill ends after this many failed waits or this long,
+// so neither a broken wait nor a failed kill can block or spin it.
 @(private)
 GF_WAIT_FAILURES :: 16
+@(private)
+GF_REAP_MS :: 1000
+// Between two phases of the owner that still holds a child.
+@(private)
+GF_REAP_PAUSE :: 100 * time.Millisecond
 
 @(private)
 gf_wait_once :: proc(c: ^Gf_Child, status: ^i32, poll: bool) -> Gf_Waited {
@@ -220,9 +265,9 @@ gf_wait_once :: proc(c: ^Gf_Child, status: ^i32, poll: bool) -> Gf_Waited {
 	return .Failed
 }
 
-// Kills a child that is still ours and reaps it, past any interrupt. True when
-// this call reaped it or nothing was left to reap. False leaves the child ours,
-// unless the wait showed that it was gone.
+// One phase: kills a child that is still ours and polls for its reap, past any
+// interrupt. True when this call reaped it or nothing was left to reap. False
+// leaves the child ours, unless the wait showed that it was gone.
 @(private)
 gf_kill_wait :: proc(c: ^Gf_Child) -> bool {
 	if !c.live {return true}
@@ -233,9 +278,9 @@ gf_kill_wait :: proc(c: ^Gf_Child) -> bool {
 	}
 	gf_close_pipes(c)
 	status: i32
-	// A killed child ends, so the blocking wait does.
-	for failures := 0; failures < GF_WAIT_FAILURES; {
-		switch gf_wait_once(c, &status, false) {
+	start := time.tick_now()
+	for failures := 0; failures < GF_WAIT_FAILURES && time.duration_milliseconds(time.tick_since(start)) < GF_REAP_MS; {
+		switch gf_wait_once(c, &status, true) {
 		case .Reaped:
 			return true
 		case .Gone:
@@ -243,9 +288,32 @@ gf_kill_wait :: proc(c: ^Gf_Child) -> bool {
 		case .Failed:
 			failures += 1
 		case .Running, .Interrupted:
+			time.sleep(time.Millisecond)
 		}
 	}
 	return false
+}
+
+// The one cleanup of an owner that is about to give up its record. The record
+// holds the pid until the child is reaped or known to be gone, so this repeats
+// the bounded phase, with a pause, for as long as the child is still ours.
+// There is no other reaper. A child that was never spawned is left alone.
+@(private)
+gf_child_release :: proc(c: ^Gf_Child) {
+	for c.live {
+		if gf_kill_wait(c) || !c.live {return}
+		time.sleep(GF_REAP_PAUSE)
+	}
+}
+
+// Releases a child and then its record. The pointer is cleared.
+@(private)
+gf_child_free :: proc(c: ^^Gf_Child, allocator: mem.Allocator) {
+	if c^ == nil {return}
+	gf_child_release(c^)
+	mem.zero_explicit(c^, size_of(Gf_Child))
+	free(c^, allocator)
+	c^ = nil
 }
 
 // Read more stdout bytes within the deadline. false on timeout, overflow or error.

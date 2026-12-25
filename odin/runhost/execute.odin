@@ -69,8 +69,10 @@ Session :: struct {
 	review:      ^rs.Review_Workspace,
 	stamp:       st.Stamp,
 	summary:     st.Summary,
-	// receipt_inspect calls of this session. Each one scans the image twice.
+	// Head inspections of receipt publication. Each one scans the image twice.
+	// The successor ones are those that decode the final record only.
 	receipt_inspects: u64,
+	receipt_successor_inspects: u64,
 	pool:        ^fr.Effect_Pool,
 	clock_ctx:   Clock_Ctx,
 	slots:       [fr.MAX_CONCURRENCY]Slot_State,
@@ -472,7 +474,7 @@ make_pool :: proc(s: ^Session, start_ms: u64, budget_ms: u64) -> bool {
 		return false
 	}
 	s.pool = pool
-	if !fr.effect_pool_create(pool, s.a, s.identity.run_id, start_ms, budget_ms, session_clock_now, &s.clock_ctx) {
+	if !fr.effect_pool_create(pool, s.a, s.identity.run_id, start_ms, budget_ms, session_clock_now, &s.clock_ctx, session_clock_sample) {
 		return false
 	}
 	return true
@@ -1027,9 +1029,24 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 @(private)
 now_of :: proc(platform: Platform) -> (u64, bool) {
 	if platform.now_ms == nil {
-		return fr.native_now_ms(), true
+		return native_sample(platform)
 	}
 	return platform.now_ms(platform.ctx)
+}
+
+// One native clock sample: a single read, and zero is a failed one.
+@(private)
+native_sample :: proc(platform: Platform) -> (u64, bool) {
+	ms := platform.raw_now(platform.ctx) if platform.raw_now != nil else fr.native_now_ms()
+	return ms, ms != 0
+}
+
+// The CLI sample: the native one, valid only with a readable boot session.
+@(private)
+cli_sample :: proc(platform: Platform, boot: proc() -> ([16]u8, bool)) -> (u64, bool) {
+	_, booted := boot()
+	ms, read := native_sample(platform)
+	return ms, booted && read
 }
 
 @(private)

@@ -4,6 +4,11 @@ package runhost
 
 import fr "../flowrun"
 import sg "../stepgrant"
+import rs "../runstate"
+import wc "../workflowcall"
+import "core:mem"
+import "core:strings"
+import "core:sys/posix"
 import "core:testing"
 
 @(test)
@@ -107,4 +112,87 @@ the_child_deadline_is_not_before_the_parents :: proc(t: ^testing.T) {
 	testing.expect(t, !at_end && !after)
 	longest, ok := child_deadline_ms(max(u64), 1)
 	testing.expect(t, ok && longest == u64(fr.MAX_DEADLINE_MS))
+}
+
+@(private = "file")
+refuse_all :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+// Lists one record and then fails, as a directory read can.
+@(private = "file")
+one_row_then_failure :: proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr, leaf: string)) -> bool {
+	name, _ := wc.call_name({}, 1, 0)
+	leaf: [34]u8
+	visit(ctx, wc.entry_name('r', name, &leaf))
+	return false
+}
+
+@(test)
+a_call_report_is_whole_or_an_error :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-callview-XXXXXX")
+	root_fd, device, _, walked := walk_root(root)
+	if !testing.expect_value(t, walked, st_none()) {return}
+	defer close_fd(root_fd)
+	calls, made := make_host_dir(root_fd, "calls")
+	if !testing.expect_value(t, made, st_none()) {return}
+	defer close_fd(calls)
+
+	s, tree, head, out := new(Session), new(Call_Tree), new(rs.Workspace), new(Report)
+	defer {
+		free(s)
+		free(tree)
+		free(head)
+		free(out)
+	}
+	s.a = context.allocator
+	s.head = head
+	tree.calls_fd, tree.device = calls, device
+	tree.callees.n = 1
+	tree.callees.rows[0].id = "child"
+
+	// A plan without calls has no member at all.
+	fill_view(s, out)
+	testing.expect(t, out.kind == .View_Report && out.view.calls_n == 0)
+	// A root that has tried no call shows a zero total.
+	s.calls.tree = tree
+	out^ = {}
+	fill_view(s, out)
+	testing.expect_value(t, out.kind, Report_Kind.View_Report)
+	testing.expect_value(t, string(out.view.calls[:out.view.calls_n]), `{"total":"0","shown":[]}`)
+
+	name, run_id := wc.call_name({}, 1, 0)
+	record := wc.Record{run_id = run_id, serial = 1, depth = 1, step_n = 1}
+	record.step[0] = 'w'
+	data := wc.record_encode(name, record)
+	leaf: [34]u8
+	if !testing.expect_value(t, write_immutable(calls, wc.entry_name('r', name, &leaf), data[:], device), st_none()) {return}
+	before, snapped := pe_tree(root)
+	if !testing.expect(t, snapped) {return}
+
+	s.a = mem.Allocator{procedure = refuse_all}
+	out^ = {}
+	fill_view(s, out)
+	testing.expect(t, out.kind == .Error && out.view.calls_n == 0)
+	testing.expect_value(t, report_code(out), "out_of_memory")
+
+	s.a = context.allocator
+	tree.entries = one_row_then_failure
+	out^ = {}
+	fill_view(s, out)
+	testing.expect(t, out.kind == .Error && out.view.calls_n == 0, "a partial call list was reported")
+	testing.expect_value(t, report_code(out), "io_read")
+
+	tree.entries = nil
+	out^ = {}
+	fill_view(s, out)
+	testing.expect_value(t, out.kind, Report_Kind.View_Report)
+	text := string(out.view.calls[:out.view.calls_n])
+	testing.expect(t, strings.has_prefix(text, `{"total":"1","shown":[{"call":"c-`) && strings.contains(text, `"status":"not_started"`), text)
+	// Reporting changed nothing.
+	pe_expect_tree(t, before, root)
 }

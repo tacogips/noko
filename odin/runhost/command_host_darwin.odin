@@ -11,6 +11,7 @@ import cr "../commandrun"
 import fpl "../flowplan"
 import fr "../flowrun"
 import rs "../runstate"
+import st "../runstore"
 
 @(private)
 SECRET_MIN :: 8
@@ -238,20 +239,26 @@ command_work :: proc(ctx: rawptr, job: ^fr.Job) {
 	}
 }
 
-// The report of a failed step, without its output, for every view.
+// The report of a failed step, without its output, for every view. In a run with
+// commands every failure that names evidence has it stored, so evidence that
+// cannot be read or shown is a reason, never a shorter list. A failure without
+// evidence has no row.
 @(private)
-fill_command_failures :: proc(s: ^Session, v: ^View) {
-	if !s.header.commands || s.plan == nil {return}
+fill_command_failures :: proc(s: ^Session, v: ^View) -> st.Reason {
+	if !s.header.commands || s.plan == nil {return .None}
 	for i in 0 ..< v.receipt_count {
 		r := v.receipts[i]
-		if r.disposition != .Failure || r.output.size == 0 || r.output.size > fr.MAX_TEXT_BYTES ||
-		   v.failure_count >= len(v.failures) || int(r.ticket.step) >= s.plan.n_steps {
+		if r.disposition != .Failure || r.output.size == 0 || v.failure_count >= len(v.failures) {
 			continue
+		}
+		if r.output.size > fr.MAX_TEXT_BYTES || int(r.ticket.step) >= s.plan.n_steps {
+			return .Bad_Result
 		}
 		key := rs.Key{identity = v.identity, ticket = r.ticket, attempt = r.attempt}
 		buf: [fr.MAX_TEXT_BYTES]u8
 		n, reason := result_reader(&s.result_ctx, key, r.output, buf[:])
-		if reason != .None || n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {continue}
+		if reason != .None {return reason}
+		if n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {return .Bad_Result}
 		row := &v.failures[v.failure_count]
 		kind := fr.plan_node_kind(s.plan, r.ticket.step)
 		// A fan-out refusal is one of seven constants and is shown whole.
@@ -264,11 +271,12 @@ fill_command_failures :: proc(s: ^Session, v: ^View) {
 		} else {
 			m, ok = step_failure_text(kind, buf[:n], row.text[:])
 		}
-		if !ok {continue}
+		if !ok {return .Bad_Result}
 		row.fanout = fanout
 		row.key = key
 		row.kind = kind
 		row.n = m
 		v.failure_count += 1
 	}
+	return .None
 }
