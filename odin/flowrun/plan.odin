@@ -22,12 +22,14 @@ Span :: struct {
 }
 
 Node_Kind :: enum u8 {
-	Literal,
-	Pass,
-	Fail,
-	Agent,
+	Literal = 0,
+	Pass    = 1,
+	Fail    = 2,
+	Agent   = 3,
 	// noko-plan-2 only, lowered by flowplan/local. Settled by the durable host.
-	Command,
+	Command = 4,
+	Sleep   = 5,
+	Data    = 6,
 }
 
 Succ_Kind :: enum u8 {
@@ -80,6 +82,7 @@ Plan :: struct {
 	entry:    u32,
 	agents:   int, // number of agent steps
 	commands: int, // number of command steps
+	versioned: int, // number of steps whose kind needs version 4 records
 	admitted: bool,
 	a:        mem.Allocator,
 }
@@ -115,10 +118,16 @@ plan_node_kind :: proc(p: ^Plan, step: u32) -> Node_Kind {
 	return p.nodes[p.steps[step].node].kind
 }
 
-// The one repeat rule of the engine: only a command node that says so.
+// The one repeat rule of the engine: the kind's trait, and for a command only
+// a node that says so.
 plan_repeatable :: proc(p: ^Plan, step: u32) -> bool {
 	n := &p.nodes[p.steps[step].node]
-	return n.kind == .Command && n.repeatable
+	switch kind_traits(n.kind).repeat {
+	case .Never: return false
+	case .Declared: return n.repeatable
+	case .Always: return true
+	}
+	return false
 }
 
 // The effective level of the step's node; Locked for a non-agent node.
@@ -166,7 +175,12 @@ plan_route :: proc(p: ^Plan, step: u32, text: []u8) -> Route {
 
 // Text rule: 1..4096 bytes, valid UTF-8, no NUL, not blank.
 text_valid :: proc(t: []u8) -> bool {
-	if len(t) == 0 || len(t) > MAX_TEXT_BYTES {
+	return text_ok(t, MAX_TEXT_BYTES)
+}
+
+// The text rule with the byte limit of one result kind.
+text_ok :: proc(t: []u8, limit: int) -> bool {
+	if len(t) == 0 || len(t) > limit {
 		return false
 	}
 	for b in t {

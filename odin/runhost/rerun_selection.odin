@@ -428,11 +428,11 @@ carry_of :: proc(f: ^Select_Fold, serial: u32, c: ^Resolution) -> Select_Status 
 			c.expected, c.has_expected = t.out, true
 		}
 		if !add_slot(c, instance_of(t)) {return refuse(.Corrupt)}
-		switch fr.plan_node_kind(f.plan, t.step) {
+		#partial switch fr.plan_node_kind(f.plan, t.step) {
 		case .Agent:
 			c.form, c.n_origins = .Single, 1
 			return {}
-		case .Literal, .Command:
+		case:
 			return refuse(.Unsupported_Carry)
 		case .Fail:
 			return refuse(.Corrupt)

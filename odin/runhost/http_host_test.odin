@@ -861,3 +861,23 @@ http_typed_entry_refuses_a_command_grant :: proc(t: ^testing.T) {
 	code := hx_status_plain(&f, root, "63", &status)
 	testing.expectf(t, code == 1 && report_code(&status) == "missing_read", "rc=%d code=%s", code, report_code(&status))
 }
+
+// Data and sleep steps have no typed route either.
+@(test)
+http_typed_entry_refuses_a_data_step :: proc(t: ^testing.T) {
+	source := `{"format":"noko-plan-2","id":"hx","entryStepId":"seed","nodes":[{"id":"lit","kind":"literal","text":"go"},{"id":"ag","kind":"agent"},{"id":"dat","kind":"data","data":{"op":"noko/json-compose","config":{"payload":{}}}}],"steps":[{"id":"seed","nodeId":"lit"},{"id":"work","nodeId":"ag"},{"id":"after","nodeId":"dat"}],"transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"work"}},{"fromStepId":"work","target":{"kind":"local","toStepId":"after"}}]}`
+	f: Hx
+	hx_init(&f, source)
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-http-data-XXXXXX")
+	req, kind := parse_request("run", {"--store", root, "--run-id", "64", "wf.json"})
+	testing.expect(t, kind == .Ok)
+	turns := []fr.Turn_Request{hx_turn("ag", f.vendor)}
+	out: Report
+	rc := execute_with_turns(req, hx_platform(&f), turns, hx_ctx(&f), nil, context.allocator, &out)
+	testing.expectf(t, rc == 1 && report_code(&out) == "unsupported", "rc=%d code=%s", rc, report_code(&out))
+	testing.expect(t, f.leases == 0 && f.settles == 0 && f.redeems == 0)
+	status: Report
+	code := hx_status_plain(&f, root, "64", &status)
+	testing.expectf(t, code == 1 && report_code(&status) == "missing_read", "rc=%d code=%s", code, report_code(&status))
+}

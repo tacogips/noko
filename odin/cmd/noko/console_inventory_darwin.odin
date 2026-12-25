@@ -299,11 +299,11 @@ console_graph :: proc(slot: ^Console_Slot, i: int, key: Console_Key_Read, source
 	for &node, at in nodes {
 		view := fp.node(&plan, fp.Node_Index(at)) or_return
 		node.id = console_clone(arena, view.id) or_return
-		switch view.kind {
+		#partial switch view.kind {
 		case .Literal: node.kind = "literal"
 		case .Pass: node.kind = "pass"
 		case .Fail: node.kind = "fail"
-		case .Agent, .Command: return
+		case: return
 		}
 		switch view.role {
 		case .Compute: node.role = "compute"

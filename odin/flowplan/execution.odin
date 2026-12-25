@@ -38,7 +38,7 @@ project :: proc(p: ^Plan, i: Step_Index, incoming: string) -> (Projected_Input, 
 	if b == nil {return {}, {code=.Internal, phase=.Execution, at=invalid_plan_location()}}
 	if u32(i) >= b.graph.n_steps {return {}, {code=.Internal, phase=.Execution}}
 	st := &b.graph.steps[i]
-	if k := b.graph.nodes[st.node].kind; k != .Agent && k != .Command {return {}, {code=.Usage, phase=.Execution, at=b.steps[i].at}}
+	if !kind_rules(b.graph.nodes[st.node].kind).input {return {}, {code=.Usage, phase=.Execution, at=b.steps[i].at}}
 	if len(incoming) > MAX_PROMPT {return {}, {code=.Projection_Limit, phase=.Execution, at=b.steps[i].at}}
 	value := material(b.pool,st.value)
 	switch st.projection {

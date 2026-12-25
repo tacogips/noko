@@ -20,7 +20,7 @@ Replay_Image_Ctx :: struct {
 	reader: Result_Reader,
 	rctx: rawptr,
 	reason: Reason,
-	buffer: [fr.MAX_TEXT_BYTES]u8,
+	buffer: [fr.MAX_RESULT_BYTES]u8,
 }
 
 @(private)
@@ -44,7 +44,7 @@ replay_image_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, sta
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
 		if n < 0 || n != int(ref.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
 		payload = c.buffer[:n]
-		if !fr.text_valid(payload) || hash_bytes(payload) != ref.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
+		if !replay_text_ok(c.plan, rec, payload) || hash_bytes(payload) != ref.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
 	return rec, payload, .Next
 }
@@ -83,4 +83,12 @@ replay_image :: proc(data: []u8, expected: rs.Header, plan: ^fr.Plan, checkpoint
  other := b if candidate == a else a
  mem.zero_explicit(other, size_of(rs.Workspace))
  return candidate, info, .None
+}
+
+// A success text obeys the limit of its kind and wave; failure evidence is one text.
+@(private)
+replay_text_ok :: proc(plan: ^fr.Plan, record: rs.Record, payload: []u8) -> bool {
+	if record.event.outcome != .Success {return fr.text_valid(payload)}
+	ticket := record.event.key.ticket
+	return fr.result_valid(fr.plan_node_kind(plan, ticket.step), ticket.wave, payload)
 }

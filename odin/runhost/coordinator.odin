@@ -370,7 +370,7 @@ deliver :: proc(s: ^Session, env: Envelope, outcome: rs.Outcome, data: []u8) -> 
 		sample, lost := current_sample(s)
 		cmd := rs.Command{event = {op = .Complete, key = env.key, outcome = outcome}}
 		// A failed command also hands over its report.
-		if outcome == .Success || outcome == .Failed && fr.plan_node_kind(s.plan, env.key.ticket.step) == .Command {
+		if outcome == .Success || outcome == .Failed && fr.kind_traits(fr.plan_node_kind(s.plan, env.key.ticket.step)).evidence {
 			cmd.payload = data
 		}
 		return advance(s, sample, cmd, lost)
@@ -578,9 +578,9 @@ lose_and_pause :: proc(s: ^Session, first: rs.Key, out: ^Report) {
 		fr.effect_pool_join(s.pool, job)
 		data: []u8
 		verified := false
-		if job != nil && job.n >= 0 && job.n <= fr.MAX_TEXT_BYTES {
+		if job != nil && job.n >= 0 && job.n <= fr.result_limit(job.eff.kind, job.eff.ticket.wave) {
 			data = job.out[:job.n]
-			verified = fr.job_verified(job) && fr.text_valid(data)
+			verified = fr.job_verified(job) && fr.result_valid(job.eff.kind, job.eff.ticket.wave, data)
 		}
 		sibling := Adv.Stale
 		if !is_terminal(s) {
@@ -766,9 +766,9 @@ drive :: proc(s: ^Session, out: ^Report) {
 			fr.effect_pool_join(s.pool, job)
 			data: []u8
 			verified := false
-			if job.n >= 0 && job.n <= fr.MAX_TEXT_BYTES {
+			if job.n >= 0 && job.n <= fr.result_limit(job.eff.kind, job.eff.ticket.wave) {
 				data = job.out[:job.n]
-				verified = fr.job_verified(job) && fr.text_valid(data)
+				verified = fr.job_verified(job) && fr.result_valid(job.eff.kind, job.eff.ticket.wave, data)
 			}
 			if !verified && s.contract == .V2 && !job.nonlaunch {
 				// Version two never freezes a lost effect as Ambiguous. An
@@ -788,7 +788,7 @@ drive :: proc(s: ^Session, out: ^Report) {
 				outcome = .Success
 				payload = data
 			}
-			if job.eff.kind == .Command {
+			if fr.kind_traits(job.eff.kind).recorded && job.eff.kind != .Agent {
 				switch {
 				case job.status == .Cancelled:
 					outcome = .Cancelled // the coordinator's cancel sample decides
@@ -944,8 +944,8 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	// failure aborts before Dispatch is proposed, so nothing launches.
 	input_n := 0
 	// A prompt repair reopen holds no projection: the repair replaces the input.
-	// A command takes the same projection as its standard input.
-	if (kind == .Agent || kind == .Command) && s.qplan == nil && (s.prompt == nil || s.admitted.has) {
+	// Commands and data steps take the same projection as their input.
+	if fr.kind_traits(kind).input && s.qplan == nil && (s.prompt == nil || s.admitted.has) {
 		pn, pok := project_into(&s.admitted.handle, fpl.Step_Index(key.ticket.step), input, s.input_copy[:])
 		if !pok {
 			report_error(out, "internal")
@@ -1191,7 +1191,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 		}
 		return true
 	}
-	if kind != .Agent && kind != .Command {
+	if !fr.kind_traits(kind).recorded {
 		outcome := rs.Outcome.Success
 		if kind == .Fail {
 			outcome = .Failed
@@ -1239,10 +1239,10 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 			revoke            = {ctx = &s.http_clock, revoked = http_clock_revoked},
 		}
 		job, started = fr.effect_pool_begin_turn(s.pool, eff, s.http, bind)
-	} else if kind == .Command {
+	} else if fr.kind_traits(kind).recorded && kind != .Agent {
 		// The slot keeps the request stable until the job is joined.
-		if command_prepare(s, slot_idx, key.ticket.step) {
-			job, started = fr.effect_pool_begin_command(s.pool, eff, {ctx = s.command.slots[slot_idx], run = command_work})
+		if w, ready := step_worker(s, slot_idx, kind, key.ticket); ready {
+			job, started = fr.effect_pool_begin_command(s.pool, eff, w)
 		}
 	} else {
 		job, started = fr.effect_pool_begin(s.pool, eff, grantp)

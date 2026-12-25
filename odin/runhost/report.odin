@@ -288,20 +288,27 @@ render_view_json :: proc(b: ^Builder, v: View) {
 		access := v.agent_access // a parameter is not addressable
 		bput(b, string(access[:v.agent_access_n]))
 	}
-	if v.failure_count > 0 {
-		bput(b, ",\"commandFailures\":[")
-		for i in 0 ..< v.failure_count {
-			if i > 0 {bput(b, ",")}
-			row := v.failures[i] // a parameter is not addressable
-			bput(b, "{\"key\":")
-			bput_key(b, row.key)
-			bput(b, ",\"result\":")
-			bput(b, string(row.text[:row.n]))
-			bput(b, "}}")
-		}
-		bput(b, "]")
-	}
+	// Commands keep their own member; every other kind shares "stepFailures".
+	render_failures(b, v, ",\"commandFailures\":[", true)
+	render_failures(b, v, ",\"stepFailures\":[", false)
 	bput(b, "}\n")
+}
+
+@(private)
+render_failures :: proc(b: ^Builder, v: View, member: string, commands: bool) {
+	count := 0
+	for i in 0 ..< v.failure_count {
+		row := v.failures[i] // a parameter is not addressable
+		if (row.kind == .Command) != commands {continue}
+		bput(b, member if count == 0 else ",")
+		count += 1
+		bput(b, "{\"key\":")
+		bput_key(b, row.key)
+		bput(b, ",\"result\":")
+		bput(b, string(row.text[:row.n]))
+		bput(b, "}")
+	}
+	if count > 0 {bput(b, "]")}
 }
 
 // Version two only, appended after the version one fields. The head revision

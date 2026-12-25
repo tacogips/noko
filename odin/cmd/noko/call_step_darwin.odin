@@ -229,12 +229,13 @@ call_step_main :: proc(args: []string) -> int {
 	defer _ = posix.close(posix.FD(store))
 
 	route: decide.Route
-	switch node.kind {
+	#partial switch node.kind {
 	case .Literal: route = .Literal
 	case .Pass: route = .Pass
 	case .Fail: route = .Fail
 	case .Agent: route = .Agent
 	case .Command: return fail_call(1, "command steps need a durable run")
+	case: return fail_call(1, "this step kind needs a durable run")
 	}
 	binding := decide.Binding {
 		authority = key.authority,

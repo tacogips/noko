@@ -401,6 +401,9 @@ select_run :: proc(w: ^Select_Work, out: ^Selection, req: Select_Request, a: mem
 	if acode != "" {return select_store(.Bad_Result)}
 	defer admitted_release(&ad)
 	if plan_has_question(admitted_plan(&ad)) {return refuse(.Unsupported_Carry)}
+	// A derived child writes no version 4 records, so a plan that needs them is
+	// refused here, before anything durable exists.
+	if fr.plan_versioned(admitted_plan(&ad)) {return refuse(.Unsupported_Carry)}
 	if ad.revision != p.header.identity.definition {return select_store(.Corrupt)}
 	pin: Maybe([32]u8)
 	if p.check.has_pin {pin = p.check.pin_bytes}

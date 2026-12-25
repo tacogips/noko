@@ -1,8 +1,10 @@
 package noderun
 
 // Input decoding, admission of the closed built-in subset and generation of
-// the noko-local-v1 plan. User data is only ever JSON-encoded into the plan.
+// the plan (noko-local-v1, or noko-plan-2 for the kinds in data.odin). User data
+// is only ever JSON-encoded into the plan.
 
+import ds "../datastep"
 import fpl "../flowplan"
 import "core:mem"
 import "core:strings"
@@ -36,6 +38,7 @@ Prepared :: struct {
 	kind:   fpl.Node_Kind,
 	source: []u8, // owned exact plan bytes
 	steps:  u32,  // issue budget
+	op:     Maybe(ds.Op), // set for a data operation
 	a:      mem.Allocator,
 }
 
@@ -130,18 +133,36 @@ kind_name :: proc "contextless" (k: fpl.Node_Kind) -> string {
 	case .Fail: return "fail"
 	case .Agent: return "agent"
 	case .Command: return "command"
+	case .Sleep: return "sleep"
+	case .Data: return "data"
 	}
 	return ""
 }
 
-// Only grant-free native operations are supported.
+// Only grant-free native operations are supported. A data operation is named by
+// its operation id, not by the kind. Gather needs a fan-out, so it is refused.
 builtin_of :: proc "contextless" (id: string) -> (fpl.Node_Kind, bool) {
+	if op, found := ds.op_of(id); found {
+		return .Data, op != .Gather
+	}
 	for k in fpl.Node_Kind {
-		if k != .Agent && k != .Command && kind_name(k) == id {
+		if k != .Agent && k != .Command && k != .Data && kind_name(k) == id {
 			return k, true
 		}
 	}
 	return .Agent, false
+}
+
+// The options that only an agent or a sandbox would use.
+@(private)
+host_options_unused :: proc(req: ^Request, in_: ^Inputs) -> bool {
+	if !object_empty(in_, .Env) || .Mock_Scenario in req.present {
+		return false
+	}
+	if .Sandbox in req.present && req.values[.Sandbox] != "auto" {
+		return false
+	}
+	return !in_.has_timeout
 }
 
 @(private)
@@ -159,6 +180,9 @@ prepare :: proc(req: ^Request, in_: ^Inputs, a: mem.Allocator) -> (p: Prepared, 
 	kind, known := builtin_of(req.id)
 	if !known {
 		return {}, .Unsupported
+	}
+	if kind == .Sleep || kind == .Data {
+		return prepare_step(req, in_, kind, a)
 	}
 	literal := ""
 	if kind == .Literal {
@@ -182,13 +206,7 @@ prepare :: proc(req: ^Request, in_: ^Inputs, a: mem.Allocator) -> (p: Prepared, 
 	if kind != .Pass && !object_empty(in_, .Variables) {
 		return {}, .Unsupported
 	}
-	if !object_empty(in_, .Env) || .Mock_Scenario in req.present {
-		return {}, .Unsupported
-	}
-	if .Sandbox in req.present && req.values[.Sandbox] != "auto" {
-		return {}, .Unsupported
-	}
-	if in_.has_timeout {
+	if !host_options_unused(req, in_) {
 		return {}, .Unsupported
 	}
 
@@ -223,7 +241,7 @@ prepare :: proc(req: ^Request, in_: ^Inputs, a: mem.Allocator) -> (p: Prepared, 
 	put_text(&o, `","entryStepId":"`)
 	put_text(&o, "input" if kind == .Pass else "node")
 	put_text(&o, `","nodes":[`)
-	switch kind {
+	#partial switch kind {
 	case .Literal:
 		put_text(&o, `{"id":"node","kind":"literal","text":`)
 		put_string(&o, literal)
@@ -235,7 +253,7 @@ prepare :: proc(req: ^Request, in_: ^Inputs, a: mem.Allocator) -> (p: Prepared, 
 		put_text(&o, `"transitions":[{"fromStepId":"input","target":{"kind":"local","toStepId":"node"}}]}`)
 	case .Fail:
 		put_text(&o, `{"id":"node","kind":"fail"}],"steps":[{"id":"node","nodeId":"node"}],"transitions":[]}`)
-	case .Agent, .Command:
+	case:
 		return {}, .Unsupported
 	}
 	if !o.ok || o.n > MAX_SOURCE_BYTES {

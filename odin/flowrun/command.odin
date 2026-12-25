@@ -1,7 +1,7 @@
 #+build darwin
 package flowrun
 
-// The command effect seam of the durable effect pool
+// The effect seam of the durable effect pool
 // (docs/migration/noko-command-steps.md section 6.3). The host injects the
 // worker, so this package never runs a program itself. A later effect kind
 // supplies another worker and keeps the pool, stop and completion handling.
@@ -14,7 +14,7 @@ Command_Worker :: struct {
 }
 
 effect_pool_begin_command :: proc(pool: ^Effect_Pool, eff: Effect, w: Command_Worker) -> (^Job, bool) {
-	if pool == nil || pool.rn == nil || w.run == nil || eff.kind != .Command ||
+	if pool == nil || pool.rn == nil || w.run == nil || !kind_traits(eff.kind).recorded || eff.kind == .Agent ||
 	   pool.last_token == max(u64) || len(eff.input) > MAX_JOINED_BYTES {
 		return nil, false
 	}

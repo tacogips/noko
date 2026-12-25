@@ -275,3 +275,51 @@ every_allocation_failure_is_reported_and_released :: proc(t: ^testing.T) {
 	}
 	testing.expect(t, false, "allocation failure sweep did not finish")
 }
+
+@(private = "file")
+prepared_for :: proc(id, config, variables: string) -> (Prepared, Failure) {
+	req := new(Request)
+	defer free(req)
+	req.id, req.has_id = id, true
+	inputs: Inputs
+	defer inputs_destroy(&inputs)
+	if config != "" {
+		if f := decode_field(&inputs, .Config, transmute([]u8)config, context.allocator); f != .None {return {}, f}
+	}
+	if variables != "" {
+		if f := decode_field(&inputs, .Variables, transmute([]u8)variables, context.allocator); f != .None {return {}, f}
+	}
+	return prepare(req, &inputs, context.allocator)
+}
+
+@(test)
+sleep_and_data_operations_become_a_two_step_plan :: proc(t: ^testing.T) {
+	for id in ([?]string{"noko/json-compose", "noko/json-transform", "noko/array-select", "noko/array-batch"}) {
+		kind, ok := builtin_of(id)
+		testing.expect(t, ok && kind == .Data)
+	}
+	kind, ok := builtin_of("sleep")
+	testing.expect(t, ok && kind == .Sleep)
+	for id in ([?]string{"noko/array-gather", "data", "command", "agent", "noko/json-route"}) {
+		_, known := builtin_of(id)
+		testing.expectf(t, !known, "accepted: %s", id)
+	}
+
+	p, f := prepared_for("noko/json-compose", `{"payload":{"a":"{{x}}"}}`, `{"x":1}`)
+	testing.expect_value(t, f, Failure.None)
+	defer prepared_destroy(&p)
+	testing.expect_value(t, p.steps, u32(2))
+	testing.expect_value(t, string(p.source), `{"format":"noko-plan-2","id":"noko-node-data","entryStepId":"input","nodes":[{"id":"input","kind":"literal","text":"{\"x\":1}"},{"id":"node","kind":"data","data":{"op":"noko/json-compose","config":{"payload":{"a":"{{x}}"}}}}],"steps":[{"id":"input","nodeId":"input"},{"id":"node","nodeId":"node"}],"transitions":[{"fromStepId":"input","target":{"kind":"local","toStepId":"node"}}]}`)
+
+	s, sf := prepared_for("sleep", `{"durationMs":5}`, "")
+	testing.expect_value(t, sf, Failure.None)
+	prepared_destroy(&s)
+	for bad in ([?]string{`{"durationMs":0}`, `{"durationMs":86399001}`, `{"durationMs":1.5}`, `{}`, `{"durationMs":1,"x":1}`, ""}) {
+		_, got := prepared_for("sleep", bad, "")
+		testing.expectf(t, got == .Invalid_Config, "%q gave %v", bad, got)
+	}
+	_, vars := prepared_for("sleep", `{"durationMs":5}`, `{"a":1}`)
+	testing.expect_value(t, vars, Failure.Unsupported)
+	_, misspelled := prepared_for("noko/json-compose", `{"paylod":{}}`, "")
+	testing.expect_value(t, misspelled, Failure.Invalid_Config)
+}

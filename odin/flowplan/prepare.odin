@@ -101,6 +101,8 @@ bind_parameters :: proc(p: ^Preparation, bindings: []Binding, used: u32) -> Prep
 			if s.tape[i].kind != .Key {i += 1; continue}
 			key := decoded(s,i)
 			if key == "bases" {i = s.tape[i+1].next; continue}
+			// A data config is literal: {"param":…} has no meaning inside.
+			if key == "config" {i = s.tape[i+1].next; continue}
 			if key == "param" {
 				// Schema enforces a single-key object, so i-1 is its open.
 				ref := decoded(s,i+1)

@@ -64,11 +64,12 @@ def main(directory):
     base = work / "odin/flowplan"
     (base / "replay").mkdir(parents=True)
     (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
-    # flowplan's one local import, staged outside `originals`.
-    (work / "odin/agentaccess").mkdir(parents=True)
-    for source in (ROOT / "odin/agentaccess").glob("*.odin"):
-        if not source.name.endswith("_test.odin"):
-            (work / "odin/agentaccess" / source.name).write_bytes(source.read_bytes())
+    # flowplan's local imports, staged outside `originals`.
+    for package in ("odin/agentaccess", "odin/datastep"):
+        (work / package).mkdir(parents=True)
+        for source in (ROOT / package).glob("*.odin"):
+            if not source.name.endswith("_test.odin"):
+                (work / package / source.name).write_bytes(source.read_bytes())
     files = [*SOURCE.glob("*.odin"), *SOURCE.glob("replay/*.odin")]
     originals = {p.relative_to(SOURCE): p.read_bytes() for p in files if not p.name.endswith("_test.odin")}
     for rel, payload in originals.items():

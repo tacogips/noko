@@ -25,6 +25,7 @@ Session :: struct {
 	// The record generation of this run. The zero value runs locked.
 	rule:        Access_Rule,
 	command:     Command_Session,
+	steps:       Step_Hosts, // slots of the other recorded step kinds
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
@@ -326,8 +327,9 @@ cleanup_session :: proc(s: ^Session) {
 		free(s.pool, a)
 		s.pool = nil
 	}
-	// The command slots are only borrowed by joined workers.
+	// The command and step slots are only borrowed by joined workers.
 	command_release(s)
+	step_hosts_release(s)
 	// Release progress state only after the pool has joined every worker.
 	progress_release(s)
 	prompt_release(s)
@@ -508,6 +510,12 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	s.plan = plan
 	s.rule = ACCESS_CREATE_RULE
 	apply_access_rule(plan, s.rule)
+	// Sleep, data and command steps need version 4 records, which the other run
+	// modes do not write. Refused before anything durable exists.
+	if fr.plan_versioned(plan) && !versioned_request_ok(req, s.typed != nil) {
+		report_error(out, "denied" if plan.commands > 0 else "unsupported")
+		return
+	}
 	if req.prompt != {} {
 		// The prompt path has no typed manifest check, so typed input stops here.
 		if typed {
@@ -780,7 +788,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		deadline_ms = req.deadline_ms,
 		stall_ms = stall_ms,
 		monitored = req.progress.enabled,
-		commands = req.commands,
+		commands = fr.plan_versioned(plan),
 	}
 	s.header = header
 	if !rs.header_valid(header) {
@@ -803,7 +811,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		binding_bytes, bok = build_binding_catalog(kind, header, boot, fp)
 	} else if req.progress.enabled {
 		binding_bytes, bok = build_binding_v4(header, boot, fp)
-	} else if req.commands {
+	} else if header.commands {
 		binding_bytes, bok = build_binding_command(header, boot, fp)
 	} else if !legacy {
 		binding_bytes, bok = build_binding_plan(kind, header, boot, fp)
@@ -1276,7 +1284,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
-	if header.commands != (plan.commands > 0) {
+	if header.commands != fr.plan_versioned(plan) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
@@ -1395,11 +1403,11 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		supplied := req.has_grant || req.profile_mode
 		// --commands on a run without command steps is refused like any other
 		// foreign authority.
-		if req.commands && !header.commands {
+		if req.commands && plan.commands == 0 {
 			report_error(out, "denied")
 			return
 		}
-		if header.commands {
+		if plan.commands > 0 {
 			// One fingerprint seals the directory and the agent grant together.
 			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
 				(!req.has_grant || fr.grant_valid(&req.grant)) &&

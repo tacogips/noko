@@ -25,15 +25,18 @@ record_payload :: proc(plan: ^fr.Plan, h: Header, r: Record) -> (ref: Ref, neede
 	e := r.event
 	if plan == nil || e.op != .Complete {return {}, false, true}
 	kind := fr.plan_node_kind(plan, e.key.ticket.step)
-	command := kind == .Command && h.commands
+	traits := fr.kind_traits(kind)
+	// An agent result exists in every journal; other recorded kinds only in version 4.
+	recorded := traits.recorded && (kind == .Agent || h.commands)
+	evidence := traits.evidence && h.commands
 	single := r.closed_count == 1 && r.closed[0].ticket == e.key.ticket && r.closed[0].attempt == e.key.attempt
-	if e.outcome == .Success && (kind == .Agent || command) {
+	if e.outcome == .Success && recorded {
 		if !single || r.closed[0].disposition != .Success {return {}, false, false}
 		ref = r.closed[0].output
 		if ref.size == 0 || ref.hash == ([32]u8{}) {return {}, false, false}
 		return ref, true, true
 	}
-	if e.outcome == .Failed && command {
+	if e.outcome == .Failed && evidence {
 		found := 0
 		for i in 0 ..< int(min(r.closed_count, len(r.closed))) {
 			c := r.closed[i]

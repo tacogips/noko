@@ -25,7 +25,7 @@ Replay_Stream_Ctx :: struct {
 	cancel: Cancel_Check,
 	cancel_ctx: rawptr,
 	reason: Reason,
-	buffer: [fr.MAX_TEXT_BYTES]u8,
+	buffer: [fr.MAX_RESULT_BYTES]u8,
 }
 
 @(private)
@@ -64,7 +64,8 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
 		if n < 0 || n != int(evidence.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
 		payload = c.buffer[:n]
-		if !fr.text_valid(payload) || hash_bytes(payload) != evidence.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
+		text_good := fr.text_valid(payload) if overflow else replay_text_ok(c.plan, rec, payload)
+		if !text_good || hash_bytes(payload) != evidence.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
 	return rec, payload, .Next
 }

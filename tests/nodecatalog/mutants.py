@@ -49,7 +49,7 @@ MUTANTS = {
 
 def tree(work, name, mutation):
     base = work / name
-    for directory in ("odin/nodecatalog", "odin/nodecatalog/replay", "odin/flowplan", "odin/agentaccess",
+    for directory in ("odin/nodecatalog", "odin/nodecatalog/replay", "odin/flowplan", "odin/agentaccess", "odin/datastep",
                       "vendor/raven/quint-odin"):
         target = base / directory
         target.mkdir(parents=True)

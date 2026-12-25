@@ -311,7 +311,7 @@ class Check:
         # non-test sources only, preserving directory shape.
         originals = {}
         for sub in ("planhost", "flowplan", "flowrun", "flowgraph", "adapter", "profilemodels", "agentaccess",
-                    "agentpolicy", "httpgrant", "httpturns", "turnprofile"):
+                    "agentpolicy", "httpgrant", "httpturns", "turnprofile", "datastep"):
             for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
                 if path.name.endswith("_test.odin"):
                     continue

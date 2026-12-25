@@ -369,6 +369,7 @@ validate_body :: proc(h: Host, tail: []string, a: mem.Allocator, windows: bool) 
 			strings.write_string(&access, "true}" if view.repeatable else "false}")
 		}
 		if commands { strings.write_string(&access, "]") }
+		sok = sok && write_step_kinds(&access, &plan, s.nodes)
 	}
 	fp.release(&plan)
 	if !sok { return workflow_line(h, "internal", 1) }
