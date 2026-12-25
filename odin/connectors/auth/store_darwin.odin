@@ -330,9 +330,10 @@ delete_account :: proc(s: ^Store, service, account: string) -> Status {
 }
 
 // Calls remote with the tokens first, so that a crash between the two steps
-// cannot leave a live token that nobody can revoke, then always writes the
-// revoked state without any secret.
-revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr) -> Status {
+// cannot leave a live token that nobody can revoke, then writes the revoked
+// state without any secret. With keep_on_failure a failed remote call leaves
+// the record unchanged, so that the revoke can be tried again.
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr, keep_on_failure := false) -> Status {
 	// The seeded defect revokes beside a running refresh, which then writes
 	// its tokens over the revoked record.
 	h, st := hold(s, service, account, false, MUTANT != "revoke_lost")
@@ -346,6 +347,7 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 		view := r.grant
 		failed = !remote(ctx, &view)
 	}
+	if failed && keep_on_failure {return .Remote_Revoke_Failed}
 	kept := Grant{subject = r.grant.subject, scopes = r.grant.scopes, client_id = r.grant.client_id}
 	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, &kept) or_return
 	return failed ? .Remote_Revoke_Failed : .Ok

@@ -1,0 +1,837 @@
+"""Gate for Google sign-in (docs/migration/noko-google-auth.md, section 9).
+
+usage: check.py model <replay> <dir>
+       check.py run <driver> <noko> <dir>
+       check.py case <driver> <noko> <dir> <name>...
+
+Python plays the browser and Google and is the authority for what was sent.
+Expected values are written by hand from the design, RFC 6749 and RFC 7636.
+Every secret starts with "canary-"; none may reach output or a file other than
+the credential record and the user's own client file. The state and verifier of
+a sign-in may appear only where the design allows the URL. The TLS servers
+listen on 127.0.0.1 only and no browser is started.
+"""
+import base64
+from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+import traceback
+from urllib.parse import parse_qsl, quote, urlsplit
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/connector_base"))
+sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+from pki import Pki  # noqa: E402
+from server import Server, reply  # noqa: E402
+
+GOOGLE, GMAIL = "oauth2.googleapis.com", "gmail.googleapis.com"
+PROCESS_LIMIT = 1800
+P = "https://www.googleapis.com/auth/"
+GMAIL_SCOPE = P + "gmail.readonly"
+DOCS_SCOPE = P + "documents.readonly"
+CALENDAR_SCOPES = [P + "calendar.events.readonly", P + "calendar.calendarlist.readonly", P + "calendar.freebusy"]
+CLIENT_SECRET = "canary-client-secret"
+CLIENT_ID = "fixture-id.apps.googleusercontent.test"
+CODE = "canary-code-1"
+SECRETS = {"access": "canary-access-0", "refresh": "canary-refresh-0", "client_private": CLIENT_SECRET}
+PAGE = (b'<!doctype html><meta charset="utf-8"><title>noko</title><p>noko received the answer. '
+        b'Return to the terminal for the result.</p><script>history.replaceState(null,"","/")</script>')
+LOOPBACK_URL = re.compile(r"http://127\.0\.0\.1:(\d+)/")
+
+
+def require(ok, what):
+    if not ok:
+        raise AssertionError(what)
+
+
+def equal(got, want, what):
+    require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+def joined(*scopes):
+    """The stored and requested form: sorted, separated by spaces."""
+    return " ".join(sorted(set(scopes)))
+
+
+def wait_for(check, what, limit=120):
+    end = time.monotonic() + limit
+    while not check():
+        require(time.monotonic() < end, "timed out waiting for " + what)
+        time.sleep(0.01)
+
+
+def refused(port, address="127.0.0.1"):
+    try:
+        with socket.create_connection((address, port), timeout=5):
+            return False
+    except ConnectionRefusedError:
+        return True
+
+
+def visit(port, query, path="/", method="GET"):
+    """One browser request; returns (status, headers, body)."""
+    target = path + ("?" + query if query is not None else "")
+    with socket.create_connection(("127.0.0.1", port), timeout=60) as conn:
+        conn.sendall(f"{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n".encode())
+        data = b""
+        while True:
+            got = conn.recv(65536)
+            if not got:
+                break
+            data += got
+    head, _, body = data.partition(b"\r\n\r\n")
+    lines = head.decode("latin-1").split("\r\n")
+    headers = dict(line.split(": ", 1) for line in lines[1:])
+    return int(lines[0].split()[1]), headers, body
+
+
+class Url:
+    def __init__(self, text):
+        self.text = text
+        parts = urlsplit(text)
+        self.base = f"{parts.scheme}://{parts.netloc}{parts.path}"
+        self.pairs = parse_qsl(parts.query, strict_parsing=True)
+        self.params = dict(self.pairs)
+        redirect = urlsplit(self.params["redirect_uri"])
+        self.port, self.path = redirect.port, redirect.path
+        self.state = self.params["state"]
+
+    def answer(self, code=CODE, state=None, **extra):
+        query = f"state={state or self.state}&code={code}"
+        return visit(self.port, query, self.path)
+
+    def scopes(self):
+        return self.params["scope"].split(" ")
+
+
+class Run:
+    def __init__(self, driver, noko, directory):
+        self.driver, self.noko = Path(driver).resolve(), Path(noko).resolve()
+        self.dir = Path(directory).resolve()
+        self.dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+        self.pki = {}
+        for name in (GOOGLE, GMAIL):
+            home = self.dir / ("pki-" + name)
+            home.mkdir(mode=0o700)
+            self.pki[name] = Pki.generate(home, domain=name)
+
+
+class Case:
+    def __init__(self, run, name):
+        self.run, self.name = run, name
+        self.dir = run.dir / name
+        self.dir.mkdir(mode=0o700)
+        self.store = self.dir / "store"
+        self.client = self.dir / "client.json"
+        self.write_client(self.client)
+        self.calls = 0
+        self.output = b""
+        self.states, self.verifiers = set(), set()
+        self.exempt = {self.client}
+        self.processes = []
+        self.servers = []
+        # What the fake Google answers to /token and /revoke.
+        self.token = lambda request: reply(500)
+        self.revoke = lambda request: reply(500)
+        self.google = self.serve(GOOGLE, self.answer_google)
+
+    def write_client(self, path, mode=0o600):
+        path.write_text(json.dumps({"installed": {
+            "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+            "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "redirect_uris": ["http://localhost"]}}))
+        path.chmod(mode)
+
+    def serve(self, host, script, leaf="good"):
+        server = Server(*self.run.pki[host].leaves[leaf], script=script)
+        self.servers.append((host, server))
+        return server
+
+    def answer_google(self, request):
+        return (self.token if request["path"] == "/token" else self.revoke)(request)
+
+    def close(self):
+        for process in self.processes:
+            if process.poll() is None:
+                process.kill()
+                process.wait(PROCESS_LIMIT)
+        for _, server in self.servers:
+            server.close()
+
+    def environment(self, home=None):
+        return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
+
+    def start(self, operation, secrets=None, gmail=None, server=None, **values):
+        self.calls += 1
+        api = server or self.google
+        grants = [{"host": GOOGLE, "port": api.port}]
+        if gmail:
+            grants.append({"host": GMAIL, "port": gmail.port})
+        base = {"root": str(self.store), "roots": [str(p.ca_pem) for p in self.run.pki.values()], "grants": grants,
+                "account": "google-personal", "client_file": str(self.client)}
+        base.update(values)
+        path = self.dir / f"config-{self.calls}.json"
+        path.write_text(json.dumps(base))
+        process = subprocess.Popen([str(self.run.driver), operation, str(path)], cwd=self.dir, env=self.environment(),
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if secrets:
+            process.stdin.write(json.dumps(secrets).encode())
+        process.stdin.close()
+        process.stdin = None
+        self.processes.append(process)
+        return process
+
+    def finish(self, process, code=0):
+        out, err = process.communicate(timeout=PROCESS_LIMIT)
+        self.output += out + err
+        if code is not None:
+            require(process.returncode == code,
+                    f"exit {process.returncode}, want {code}: {(out + err).decode(errors='replace')[-800:]}")
+        return out.decode(), err.decode()
+
+    def cli(self, *args, code=0, **values):
+        return self.finish(self.start("cli", args=["auth", *args], **values), code)
+
+    def put(self, scopes, account="google-personal", state="active", expires_at=None):
+        self.finish(self.start("put", SECRETS, account=account, scopes=joined(*scopes), state=state,
+                               expires_at=expires_at or int(time.time()) + 3600))
+
+    def lease(self, need, account="google-personal", **values):
+        out, _ = self.finish(self.start("lease", need=need, account=account, **values))
+        return json.loads(out)
+
+    def record_path(self, account="google-personal"):
+        return self.store / "google" / f"{account}.cred"
+
+    def record(self, account="google-personal"):
+        path = self.record_path(account)
+        if not path.exists():
+            return None
+        lines = path.read_text().split("\n")
+        return dict(line.split(" ", 1) for line in lines if " " in line)
+
+    def summary(self, account="google-personal"):
+        r = self.record(account)
+        return r and (r["state"], int(r["generation"]), r["scopes"])
+
+    def url(self, path, process):
+        def ready():
+            require(process.poll() is None or path.exists(), "the driver ended without a URL: " +
+                    str(process.poll()))
+            return path.exists()
+        wait_for(ready, "the URL")
+        url = Url(path.read_text())
+        self.states.add(url.state)
+        self.exempt.add(path)
+        return url
+
+    def begin(self, *args, operation="cli", **values):
+        """Starts a sign-in and returns (process, URL)."""
+        path = self.dir / f"url-{self.calls + 1}"
+        process = self.start(operation, args=["auth", "login", *args], url_file=str(path), **values)
+        return process, self.url(path, process)
+
+    def grants(self, url, *scopes):
+        """Sets the token answer; without scopes Google grants what was asked."""
+        granted = " ".join(scopes) if scopes else url.params["scope"]
+
+        def token(request):
+            form = dict(parse_qsl(request["body"].decode(), strict_parsing=True))
+            self.verifiers.add(form.get("code_verifier", ""))
+            return reply(body=json.dumps({"access_token": "canary-access-1", "refresh_token": "canary-refresh-1",
+                                          "expires_in": 3599, "scope": granted, "token_type": "Bearer"}).encode())
+        self.token = token
+
+    def sign_in(self, *args, grant=(), code=0, **values):
+        process, url = self.begin(*args, **values)
+        self.grants(url, *grant)
+        url.answer()
+        out, err = self.finish(process, code)
+        return url, out, err
+
+    def scan(self):
+        needles = [b"canary-"]
+        everything = self.output
+        for path in self.dir.rglob("*"):
+            if path.is_file() and path.suffix != ".cred" and path not in self.exempt:
+                everything += path.read_bytes()
+        for needle in needles + [v.encode() for v in self.verifiers if v]:
+            require(needle not in everything, "a secret reached output or a file")
+        for state in self.states:
+            require(state.encode() not in everything, "the state reached output or a file")
+
+
+def error_of(err):
+    line = [x for x in err.splitlines() if x.startswith('{"error"')]
+    require(len(line) == 1, "one error line: " + err)
+    return json.loads(line[0])["error"]
+
+
+# Cases.
+
+def sign_in(c):
+    process, url = c.begin()
+    equal(url.base, "https://accounts.google.com/o/oauth2/v2/auth", "authorization endpoint")
+    equal([k for k, _ in url.pairs], ["client_id", "redirect_uri", "response_type", "scope", "access_type", "prompt",
+                                      "state", "code_challenge", "code_challenge_method"], "parameters")
+    equal(url.params["client_id"], CLIENT_ID, "client id")
+    equal(url.params["redirect_uri"], f"http://127.0.0.1:{url.port}/", "redirect")
+    equal((url.params["response_type"], url.params["access_type"], url.params["prompt"],
+           url.params["code_challenge_method"]), ("code", "offline", "consent select_account", "S256"), "fixed values")
+    wanted = joined(GMAIL_SCOPE, DOCS_SCOPE, *CALENDAR_SCOPES)
+    equal(url.params["scope"], wanted, "default scopes")
+    require("+" not in urlsplit(url.text).query, "a space is %20")
+    require(re.fullmatch(r"[A-Za-z0-9_-]{43}", url.state) and re.fullmatch(r"[A-Za-z0-9_-]{43}", url.params["code_challenge"]),
+            "state and challenge shape")
+    c.grants(url)
+    status, headers, body = url.answer()
+    equal((status, body), (200, PAGE), "page")
+    script = re.search(rb"<script>(.*)</script>", PAGE).group(1)
+    digest = base64.b64encode(hashlib.sha256(script).digest()).decode()
+    equal(headers, {"Content-Type": "text/html; charset=utf-8", "Content-Length": str(len(PAGE)),
+                    "Connection": "close", "Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                    "Content-Security-Policy": f"default-src 'none'; script-src 'sha256-{digest}'"}, "headers")
+    before = int(time.time())
+    out, err = c.finish(process)
+    equal(len(c.google.requests), 1, "one POST")
+    request = c.google.requests[0]
+    equal((request["method"], request["path"]), ("POST", "/token"), "token request")
+    equal(c.google.header_values("content-type"), [["application/x-www-form-urlencoded"]], "content type")
+    equal(c.google.header_values("accept"), [["application/json"]], "accept")
+    equal(c.google.header_values("authorization"), [[]], "no header credential")
+    form = parse_qsl(request["body"].decode(), strict_parsing=True)
+    verifier = dict(form)["code_verifier"]
+    equal(form, [("grant_type", "authorization_code"), ("code", CODE), ("client_id", CLIENT_ID),
+                 ("client_secret", CLIENT_SECRET), ("redirect_uri", url.params["redirect_uri"]),
+                 ("code_verifier", verifier)], "form")
+    require(re.fullmatch(r"[A-Za-z0-9_-]{43}", verifier) and verifier != url.state, "verifier shape")
+    computed = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
+    equal(url.params["code_challenge"], computed, "challenge")
+    result = json.loads(out)
+    require(before + 3500 <= result.pop("expiresAt") <= before + 3700, "expiry")
+    equal(result, {"status": "ok", "account": "google-personal",
+                   "services": ["calendar:reader", "docs:reader", "gmail:reader"], "missing": []}, "result")
+    equal(c.record_path().stat().st_mode & 0o7777, 0o600, "record mode")
+    equal(c.summary(), ("active", 1, wanted), "record")
+    r = c.record()
+    equal((r["access"], r["refresh"], r["client-private"]), ("canary-access-1", "canary-refresh-1", CLIENT_SECRET), "tokens")
+
+
+def add_service(c):
+    c.sign_in("--account", "work", "--service", "gmail", account="work")
+    url, out, _ = c.sign_in("--account", "work", "--service", "docs", account="work")
+    equal(url.params["scope"], joined(GMAIL_SCOPE, DOCS_SCOPE), "union")
+    equal(json.loads(out)["services"], ["docs:reader", "gmail:reader"], "services")
+    equal(c.summary("work"), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "record")
+    equal(sorted(p.name for p in (c.store / "google").glob("*.cred")), ["work.cred"], "one record")
+
+
+def wrong_state(c):
+    process, url = c.begin()
+    c.grants(url)
+    other = url.state[:-1] + ("A" if url.state[-1] != "A" else "B")
+    for label, query in (("wrong", "state=" + "x" * 43 + "&code=" + CODE), ("missing", "code=" + CODE),
+                         ("one byte", f"state={other}&code={CODE}")):
+        equal(visit(url.port, query)[0], 400, label + " state")
+    equal(c.google.requests, [], "no POST")
+    equal(url.answer()[0], 200, "the right answer still works")
+    c.finish(process)
+    equal(len(c.google.requests), 1, "one POST")
+
+
+def second_answer(c):
+    process, url = c.begin()
+    c.grants(url)
+    slow = c.token
+    c.token = lambda request: {**slow(request), "delay": 2}
+    equal(url.answer()[0], 200, "first")
+    wait_for(lambda: c.google.requests, "the exchange")
+    require(refused(url.port), "a second answer found a listener")
+    c.finish(process)
+    equal(len(c.google.requests), 1, "one POST")
+
+
+def loopback_only(c):
+    process, url = c.begin()
+    listed = subprocess.run(["/usr/sbin/lsof", "-nP", "-a", "-p", str(process.pid), "-iTCP", "-sTCP:LISTEN", "-Fn"],
+                            capture_output=True, text=True, timeout=PROCESS_LIMIT).stdout
+    equal([x for x in listed.splitlines() if x.startswith("n")], [f"n127.0.0.1:{url.port}"], "listeners")
+    # A connected datagram socket sends nothing and names the outward address.
+    address = None
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect(("10.255.255.255", 1))
+            address = probe.getsockname()[0]
+        except OSError:
+            pass
+    if address and not address.startswith("127."):
+        require(refused(url.port, address), "reachable from " + address)
+    else:
+        print("skipped: no address other than loopback", flush=True)
+    process.kill()
+    c.finish(process, None)
+
+
+def timeout_and_cancel(c):
+    started = time.monotonic()
+    process, url = c.begin("--timeout", "1")
+    seen = time.monotonic()
+    _, err = c.finish(process, 5)
+    require(time.monotonic() - started >= 1 and time.monotonic() - seen <= 5, "timeout duration")
+    equal(error_of(err)["message"], "No answer arrived from the browser in time.", "timeout")
+    require(refused(url.port), "listener after a timeout")
+
+    process, url = c.begin(cancel_ms=500)
+    seen = time.monotonic()
+    _, err = c.finish(process, 130)
+    require(time.monotonic() - seen <= 2.5, "cancel duration")
+    equal(error_of(err)["code"], "CANCELLED", "cancel")
+    require(refused(url.port), "listener after a cancel")
+    equal((c.google.requests, c.record()), ([], None), "no POST, no record")
+
+
+def slow_connections(c):
+    process, url = c.begin()
+    c.grants(url)
+    idle = [socket.create_connection(("127.0.0.1", url.port), timeout=60) for _ in range(20)]
+    equal(url.answer()[0], 200, "answer beside 20 idle connections")
+    c.finish(process)
+    for conn in idle:
+        conn.close()
+    process, url = c.begin()
+    for n in range(32):
+        equal(visit(url.port, None, url.path)[0], 400, f"bad answer {n}")
+    _, err = c.finish(process, 5)
+    require("Too many wrong answers" in error_of(err)["message"], "too many")
+    require(refused(url.port), "listener after 32 bad answers")
+
+
+def denied(c):
+    c.put([GMAIL_SCOPE])
+    before = c.record_path().read_bytes()
+    process, url = c.begin()
+    status, _, body = visit(url.port, f"state={url.state}&error=access_denied", url.path)
+    equal((status, body), (200, PAGE), "the same page")
+    _, err = c.finish(process, 4)
+    equal(error_of(err), {"code": "AUTH_REQUIRED", "message": "The sign-in was refused in the browser."}, "denied")
+    equal((c.google.requests, c.record_path().read_bytes()), ([], before), "no POST, record unchanged")
+
+
+def partial_grant(c):
+    gmail, docs = [GMAIL_SCOPE], [DOCS_SCOPE]
+    rows = [("docs, Gmail only", gmail, ["--service", "docs"], gmail, ["docs:reader"]),
+            ("docs, Docs only", gmail, ["--service", "docs"], docs, ["gmail:reader"]),
+            ("no service, Gmail only", gmail + docs, [], gmail, ["docs:reader"])]
+    for n, (label, held, args, granted, missing) in enumerate(rows):
+        account = f"row{n}"
+        c.put(held, account=account)
+        _, out, err = c.sign_in("--account", account, *args, grant=granted, code=6, account=account)
+        result = json.loads(out)
+        equal((result["status"], result["missing"]), ("partial", missing), label)
+        equal(c.summary(account), ("active", 2, joined(*granted)), label + ": record")
+        require(f"noko google auth login --account {account} --service {missing[0]}" in err, label + ": " + err)
+    _, out, _ = c.sign_in("--account", "first", grant=gmail, code=6, account="first")
+    equal(json.loads(out)["missing"], ["calendar:reader", "docs:reader"], "first sign-in")
+    equal(c.summary("first"), ("active", 1, joined(*gmail)), "first sign-in: record")
+
+
+def sign_in_again(c):
+    held = joined(GMAIL_SCOPE, DOCS_SCOPE)
+    for account, state, generation in (("live", "active", 1), ("gone", "rejected", 2)):
+        c.put(held.split(), account=account, state=state)
+        equal(c.summary(account), (state, generation, held), "prepared")
+        url, out, _ = c.sign_in("--account", account, account=account)
+        equal(url.params["scope"], held, state + ": exactly the stored scopes")
+        equal(json.loads(out)["missing"], [], state)
+        equal(c.summary(account), ("active", generation + 1, held), state + ": record")
+
+
+def nothing_granted(c):
+    c.put([GMAIL_SCOPE])
+    before = c.record_path().read_bytes()
+    for label, granted in (("empty", [""]), ("unrequested", ["openid"])):
+        _, _, err = c.sign_in("--service", "docs", grant=granted, code=4)
+        equal(error_of(err)["message"], "Google granted none of the requested services. Nothing was changed.", label)
+        equal(c.record_path().read_bytes(), before, label + ": record")
+
+
+def crash_before_store(c):
+    c.put([GMAIL_SCOPE])
+    before = c.record_path().read_bytes()
+    process, url = c.begin("--service", "docs")
+    c.grants(url)
+    slow = c.token
+    c.token = lambda request: {**slow(request), "delay": 5}
+    url.answer()
+    wait_for(lambda: c.google.requests, "the exchange")
+    process.kill()
+    c.finish(process, None)
+    equal(c.record_path().read_bytes(), before, "killed during the exchange")
+
+    hold = c.dir / "hold"
+    process, url = c.begin("--service", "docs", operation="hold", hold=str(hold))
+    c.grants(url)
+    url.answer()
+    wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
+    process.kill()
+    c.finish(process, None)
+    equal(c.record_path().read_bytes(), before, "killed before the store")
+    c.sign_in("--service", "docs")
+    equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the next sign-in")
+
+
+def held_sign_in(c, service, name):
+    hold = c.dir / name
+    process, url = c.begin("--service", service, operation="hold", hold=str(hold))
+    c.grants(url)
+    url.answer()
+    wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
+    return process, hold
+
+
+def two_sign_ins(c):
+    c.put([GMAIL_SCOPE])
+    first, first_hold = held_sign_in(c, "docs", "first")
+    second, second_hold = held_sign_in(c, "calendar", "second")
+    first_hold.write_text("")
+    out, _ = c.finish(first)
+    equal(json.loads(out)["status"], "Ok", "first")
+    second_hold.write_text("")
+    out, _ = c.finish(second, 1)
+    equal(json.loads(out)["status"], "Changed", "second")
+    equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the first scopes stay")
+
+
+def refresh_during_sign_in(c):
+    c.put([GMAIL_SCOPE])
+    process, hold = held_sign_in(c, "docs", "hold")
+    c.token = lambda request: reply(body=json.dumps({"access_token": "canary-access-2", "expires_in": 3600}).encode())
+    c.cli("refresh")
+    equal(c.summary(), ("active", 2, GMAIL_SCOPE), "refreshed")
+    hold.write_text("")
+    out, _ = c.finish(process)
+    equal(json.loads(out)["status"], "Ok", "saved")
+    equal(c.summary(), ("active", 3, joined(GMAIL_SCOPE, DOCS_SCOPE)), "record")
+
+
+def one_refresh(c):
+    c.put([GMAIL_SCOPE], expires_at=int(time.time()) - 10)
+    c.token = lambda request: reply(body=json.dumps(
+        {"access_token": "canary-access-2", "expires_in": 3600}).encode(), delay=1)
+    processes = [c.start("lease", need="gmail") for _ in range(6)]
+    results = [json.loads(c.finish(p)[0]) for p in processes]
+    equal({r["status"] for r in results}, {"Ok"}, "all")
+    equal({r["access_sha"] for r in results}, {hashlib.sha256(b"canary-access-2").hexdigest()}, "one token")
+    equal(len(c.google.requests), 1, "one POST")
+    equal(parse_qsl(c.google.requests[0]["body"].decode(), strict_parsing=True),
+          [("grant_type", "refresh_token"), ("refresh_token", "canary-refresh-0"), ("client_id", "fixture-client"),
+           ("client_secret", CLIENT_SECRET)], "form")
+
+
+def refresh_outcomes(c):
+    c.put([GMAIL_SCOPE])
+    before = c.record_path().read_bytes()
+    bad = c.serve(GOOGLE, c.answer_google, leaf="wrong_san")
+    rows = [("503", reply(503), 5, "TEMPORARY", "Google could not answer", None),
+            ("invalid_client", reply(401, b'{"error":"invalid_client"}'), 3, "CONFIG", "refused the OAuth client", None),
+            ("closed", reply(close=True), 5, "TEMPORARY", "Google was not reached", None),
+            ("certificate", reply(), 5, "TEMPORARY", "Google was not reached", bad)]
+    for label, answer, code, name, text, server in rows:
+        c.token = lambda request, answer=answer: answer
+        _, err = c.cli("refresh", code=code, server=server)
+        error = error_of(err)
+        require(error["code"] == name and text in error["message"], f"{label}: {error}")
+        equal(c.record_path().read_bytes(), before, label + ": record")
+    equal(bad.requests, [], "no plaintext to a wrong certificate")
+    c.token = lambda request: reply(400, b'{"error":"invalid_grant","error_description":"expired"}')
+    sent = len(c.google.requests)
+    for label in ("invalid_grant", "again"):
+        _, err = c.cli("refresh", code=4)
+        equal(error_of(err)["message"], 'Google no longer accepts the sign-in of "google-personal". '
+              "Run: noko google auth login --account google-personal", label)
+    equal(len(c.google.requests), sent + 1, "the second call sends nothing")
+    equal(c.summary()[0], "rejected", "state")
+
+
+def missing_scope(c):
+    c.put([GMAIL_SCOPE], account="work", expires_at=1)
+    result = c.lease("calendar", account="work")
+    equal((result["status"], result["message"]), (
+        "Scope_Missing", 'The Google account "work" has not allowed calendar:reader. '
+        "Run: noko google auth login --account work --service calendar:reader"), "lease")
+    equal(c.lease("gmail", account="nobody")["status"], "Not_Signed_In", "absent")
+    equal(c.google.requests, [], "nothing sent")
+
+
+def several_accounts(c):
+    c.put([GMAIL_SCOPE], account="beta", state="rejected")
+    c.put([DOCS_SCOPE], account="alpha", expires_at=4_000_000_000)
+    damaged = c.record_path("gamma")
+    damaged.write_text("nonsense\n")
+    damaged.chmod(0o600)
+    out, _ = c.cli("accounts")
+    rows = json.loads(out)["accounts"]
+    equal([(r["account"], r["state"], r["services"]) for r in rows], [
+        ("alpha", "ready", ["docs:reader"]), ("beta", "sign_in_again", ["gmail:reader"]), ("gamma", "unreadable", [])],
+        "accounts")
+    equal(rows[0]["expiresAt"], 4_000_000_000, "expiry")
+    equal(c.google.requests, [], "nothing sent")
+
+
+def revoke_confirmed(c):
+    for account, answer, text in (
+            ("work", reply(body=b"{}"), 'Google confirmed: the access of "work" ended.'),
+            ("old", reply(400, b'{"error":"invalid_token"}'), "Google no longer knew this sign-in.")):
+        c.put([GMAIL_SCOPE], account=account)
+        before = c.record_path(account).read_bytes()
+        at_request = []
+
+        def revoke(request, account=account, answer=answer, at_request=at_request):
+            at_request.append(c.record_path(account).read_bytes())
+            return answer
+        c.revoke = revoke
+        said = c.dir / f"said-{account}"
+        out, err = c.cli("revoke", "--account", account, "--confirm-account", account, account=account,
+                         say_file=str(said))
+        equal(at_request, [before], "unchanged while Google is asked")
+        require(text in err, err)
+        equal(said.read_text(), "Ok Active 1\n", "stated before the change")
+        equal(json.loads(out), {"status": "ok", "account": account}, "result")
+        equal(c.summary(account)[:2], ("revoked", 2), "revoked")
+        require(b"canary" not in c.record_path(account).read_bytes(), "a secret stayed in the record")
+        equal(dict(parse_qsl(c.google.requests[-1]["body"].decode())), {"token": "canary-refresh-0"}, "token")
+        equal(c.google.requests[-1]["path"], "/revoke", "endpoint")
+
+
+def revoke_unreachable(c):
+    c.put([GMAIL_SCOPE], account="work")
+    before = c.record_path("work").read_bytes()
+    for label, answer in (("503", reply(503)), ("closed", reply(close=True))):
+        c.revoke = lambda request, answer=answer: answer
+        _, err = c.cli("revoke", "--account", "work", "--confirm-account", "work", code=5, account="work")
+        require("Google did not confirm." in err and "is kept" in error_of(err)["message"], label + ": " + err)
+        equal(c.record_path("work").read_bytes(), before, label + ": record")
+    sent = len(c.google.requests)
+    out, err = c.cli("logout", "--account", "work", account="work")
+    equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
+    require("Google still lists noko" in err, err)
+    equal((c.record("work"), len(c.google.requests)), (None, sent), "removed without a request")
+
+
+def launcher(c):
+    args, taken, pid = c.dir / "args", c.dir / "input", c.dir / "pid"
+    fake = c.dir / "fake"
+    fake.write_text(f"#!/bin/sh\nprintf '%s\\n' \"$@\" > '{args}'\n/bin/cat > '{taken}'\n")
+    fake.chmod(0o700)
+    url = "https://accounts.google.com/o/oauth2/v2/auth?client_id=a.b&scope=x%20y&state=s_1-~"
+    c.exempt.update({args, taken})
+
+    def launch(program, address, **values):
+        process = c.start("launch", program=str(program), url=address, **values)
+        return c.finish(process)[0].strip()
+    equal(launch(fake, url), "true", "launch")
+    equal(args.read_text(), "-\n", "arguments")
+    equal(taken.read_text(), f'open location "{url}"\n', "input")
+    args.unlink()
+    equal(launch(fake, 'https://x/?a="b'), "false", "a quote")
+    require(not args.exists(), "the program ran for a refused URL")
+    hang = c.dir / "hang"
+    hang.write_text(f"#!/bin/sh\necho $$ > '{pid}'\nexec /bin/sleep 600\n")
+    hang.chmod(0o700)
+    started = time.monotonic()
+    equal(launch(hang, url), "false", "hang")
+    require(10 <= time.monotonic() - started <= 60, "killed after 10 s")
+    try:
+        os.kill(int(pid.read_text()), 0)
+    except ProcessLookupError:
+        return
+    raise AssertionError("the program is still running")
+
+
+def gmail_consumer(c):
+    c.put([GMAIL_SCOPE])
+    mail = c.serve(GMAIL, [reply(body=b'{"messagesTotal":3,"threadsTotal":2}')])
+    out, _ = c.finish(c.start("gmail", gmail=mail))
+    equal(json.loads(out), {"ok": True, "data": {"messagesTotal": 3, "threadsTotal": 2}}, "profile")
+    require(mail.requests[0]["path"].startswith("/gmail/v1/users/me/profile"), mail.requests[0]["path"])
+    equal(mail.header_values("authorization"), [["Bearer canary-access-0"]], "bearer once")
+    equal(c.google.requests, [], "no refresh")
+
+
+# The shipped noko. It never receives a valid code and never refreshes, checks
+# or revokes a record with tokens, because that would contact Google.
+
+def noko_cli(c):
+    home = c.dir / "home"
+    home.mkdir(mode=0o700)
+    app = home / ".noko/nokoapp"
+
+    def noko(*args, code=0, env=None):
+        result = subprocess.run([str(c.run.noko), "google", *args], cwd=c.dir, env=env or c.environment(home),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+        c.output += result.stdout + result.stderr
+        equal(result.returncode, code, f"noko google {args}: {result.stderr.decode(errors='replace')[-800:]}")
+        return result.stdout.decode(), result.stderr.decode()
+
+    for args in (["--help"], ["auth"], ["auth", "--help"]):
+        require("noko google auth login" in noko(*args)[0], "help")
+    for args in (["auth", "login", "--timeout", "0"], ["auth", "nothing"], ["auth", "revoke", "--account", "a"]):
+        equal(error_of(noko(*args, code=2)[1])["code"], "USAGE", "usage")
+    require(not (home / ".noko").exists(), "help and usage touched HOME")
+    equal(json.loads(noko("auth", "accounts")[0]), {"accounts": []}, "no folder")
+    require(not (home / ".noko").exists(), "accounts created a folder")
+
+    error = error_of(noko("auth", "login", "--no-browser", code=3)[1])
+    require(error["code"] == "CONFIG" and str(app / "google-client.json") in error["message"]
+            and "Desktop app" in error["message"], f"missing client: {error}")
+    default = app / "google-client.json"
+    c.write_client(default, mode=0o644)
+    c.exempt.add(default)
+    require("chmod 600" in error_of(noko("auth", "login", "--no-browser", code=3)[1])["message"], "mode")
+    default.unlink()
+    default.symlink_to(c.client)
+    require("chmod 600" in error_of(noko("auth", "login", "--no-browser", code=3)[1])["message"], "link")
+    default.unlink()
+
+    env = {**c.environment(home), "NOKO_GOOGLE_SERVICE_OAUTH_CLIENT_PATH": str(c.client)}
+    _, err = noko("auth", "login", "--no-browser", "--timeout", "1", code=5, env=env)
+    require("in time" in error_of(err)["message"], err)
+    printed = [x for x in err.splitlines() if x.startswith("https://accounts.google.com/")]
+    equal(len(printed), 1, "one URL")
+    require(refused(Url(printed[0]).port), "listener after a timeout")
+
+    def start():
+        process = subprocess.Popen([str(c.run.noko), "google", "auth", "login", "--no-browser", "--client-file",
+                                    str(c.client)], cwd=c.dir, env=c.environment(home), stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        c.processes.append(process)
+        seen = b""
+        while True:
+            line = process.stderr.readline()
+            require(line, "no URL: " + seen.decode(errors="replace"))
+            if line.startswith(b"https://"):
+                return process, Url(line.decode().strip())
+            seen += line
+
+    def end(process, url, code):
+        out, err = process.communicate(timeout=PROCESS_LIMIT)
+        equal(process.returncode, code, err.decode(errors="replace")[-800:])
+        require(url.state.encode() not in out + err, "the state was printed again")
+        c.output += out + err
+        require(refused(url.port), "listener after the end")
+        return err.decode()
+
+    process, url = start()
+    process.send_signal(signal.SIGINT)
+    equal(error_of(end(process, url, 130))["code"], "CANCELLED", "SIGINT")
+    process, url = start()
+    equal(visit(url.port, "state=" + "x" * 43 + "&code=junk", url.path)[0], 400, "wrong state")
+    equal(visit(url.port, f"state={url.state}&error=access_denied", url.path)[0], 200, "denied")
+    equal(error_of(end(process, url, 4))["code"], "AUTH_REQUIRED", "denied")
+
+    c.store = app / "credentials"
+    c.put([GMAIL_SCOPE], account="work")
+    out, _ = noko("auth", "accounts")
+    equal([(r["account"], r["state"]) for r in json.loads(out)["accounts"]], [("work", "ready")], "accounts")
+    out, err = noko("auth", "logout", "--account", "work")
+    equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
+    equal(c.record("work"), None, "record removed")
+    equal(error_of(noko("auth", "logout", "--account", "work", code=4)[1])["code"], "AUTH_REQUIRED", "again")
+
+
+CASES = [sign_in, add_service, wrong_state, second_answer, loopback_only, timeout_and_cancel, slow_connections,
+         denied, partial_grant, sign_in_again, nothing_granted, crash_before_store, two_sign_ins,
+         refresh_during_sign_in, one_refresh, refresh_outcomes, missing_scope, several_accounts, revoke_confirmed,
+         revoke_unreachable, launcher, gmail_consumer, noko_cli]
+
+
+def run_cases(driver, noko, directory, names=None):
+    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    run = Run(driver, noko, directory)
+    chosen = [f for f in CASES if names is None or f.__name__ in names]
+
+    def one(case):
+        start = time.monotonic()
+        context = None
+        try:
+            context = Case(run, case.__name__)
+            case(context)
+            context.scan()
+            error = None
+        except Exception:
+            error = traceback.format_exc()
+        finally:
+            if context:
+                context.close()
+        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
+        return case.__name__, error
+
+    with ThreadPoolExecutor(2) as pool:
+        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+
+
+def model(replay, directory):
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, mode=0o700)
+    source = ROOT / "odin/connectors/google/signin.qnt"
+    witnesses = ["add_service_run", "cancel_run", "timeout_run", "crash_unsaved_run", "two_sign_ins_run",
+                 "refresh_between_run", "rejected_then_stored_run", "revoke_wins_run", "one_refresh_run",
+                 "network_run", "partial_run"]
+
+    def quint(*args, check=True):
+        return subprocess.run(["quint", *args], cwd=directory, timeout=PROCESS_LIMIT, check=check,
+                              capture_output=not check)
+
+    quint("test", str(source), "--match", "_run$", "--backend", "rust", "--seed=12345",
+          "--out-itf", str(directory / "{test}.itf.json"))
+    quint("run", str(source), "--invariant=safe", "--max-samples=2000", "--max-steps=30", "--seed=12345",
+          "--backend", "rust", "--verbosity=1")
+    for seed in range(20):
+        quint("run", str(source), "--max-samples=1", "--max-steps=30", f"--seed={seed + 1}", "--backend", "rust",
+              "--mbt", "--verbosity=1", "--out-itf", str(directory / f"seed-{seed}.itf.json"))
+    traces = sorted(str(p) for p in directory.glob("*.itf.json"))
+    equal(len(traces), len(witnesses) + 20, "traces")
+    for name in witnesses:
+        require((directory / f"{name}.itf.json").stat().st_size > 0, "missing witness " + name)
+    scratch = directory / "replay-store"
+    scratch.mkdir(mode=0o700)
+    subprocess.run([str(Path(replay).resolve()), str(scratch), *traces], check=True, timeout=PROCESS_LIMIT)
+
+    # A store that always writes must be caught by the checker.
+    text = source.read_text()
+    rule = "val write = mayReplace(s.seen, record)"
+    equal(text.count(rule), 1, "the rule to replace")
+    mutant = directory / "signin.qnt"
+    mutant.write_text(text.replace(rule, "val write = true"))
+    broken = quint("run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30", "--seed=12345",
+                   "--backend", "rust", "--verbosity=1", check=False)
+    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
+            "a store that always writes was not found")
+    print("model: traces replayed and the blind store violates safe", flush=True)
+
+
+def main():
+    mode, *args = sys.argv[1:]
+    if mode == "model":
+        model(*args)
+        return
+    driver, noko, directory, *names = args
+    failed = run_cases(driver, noko, directory, names or None)
+    for name, error in failed.items():
+        print(f"--- {name}\n{error}")
+    total = len(names) if names else len(CASES)
+    print(f"{total - len(failed)} of {total} cases passed")
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == "__main__":
+    main()

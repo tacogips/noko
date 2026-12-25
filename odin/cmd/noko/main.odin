@@ -668,6 +668,7 @@ main :: proc() {
 	if len(args) >= 2 && args[1] == "gmail" {
 		os.exit(gmail.process_main(args[2:]))
 	}
+	if len(args) >= 2 && args[1] == "google" {os.exit(google_main(args[2:]))}
 	// Local document detection and conversion; parsing and admission precede any path.
 	if len(args) >= 2 && args[1] == "document" {
 		os.exit(documentcli.process_main(args[2:]))

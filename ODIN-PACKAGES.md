@@ -53,3 +53,9 @@ store. `registry` lists one `family_<name>.odin` per family without linking TLS.
 `connectors/catalog` stays the closed table of local document handlers. See
 `docs/migration/noko-connector-guide.md`; `mise run verify:connector-base`
 checks these boundaries.
+
+`connectors/google` is the Google sign-in behind `noko google auth`: the
+authorization code flow with PKCE and a loopback callback, refresh, revoke and
+`google.lease` for connectors. It uses `auth`, `transport` and `secret`; the
+host opens the store and the client. `mise run verify:google-auth` checks it
+(`docs/migration/noko-google-auth.md`).

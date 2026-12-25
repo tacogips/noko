@@ -101,6 +101,29 @@ The refresh callback gets the stored `Grant`, posts to the token endpoint throug
 - Tests fill `Options.test` (`Test_Setup`) and talk to `127.0.0.1` only; see `tests/connector_base`. No command fills it.
 - Add your own gate and leave `verify:connector-base` as it is.
 
+## Google accounts
+
+A Gmail, Docs or Calendar connector does not sign in and does not refresh. It
+asks `odin/connectors/google` for a lease (`noko-google-auth.md`):
+
+```odin
+env := google.Env{store = &store, client = &google_client, cancel = &cancel, now = now_seconds, ctx = &state}
+lease, st := google.lease(&env, account, {.Gmail, .Reader})
+if st != .Ok {
+	// google.message(&text, st, account, needs) names the command to run.
+}
+defer auth.lease_destroy(&lease)
+```
+
+`google_client` is opened with the hosts of `registry.find("google")`; the
+connector's own client keeps its own family's hosts. On 401 call `google.lease`
+once more with `rejected = lease.generation`. The store is
+`HOME/.noko/nokoapp/credentials`, the accounts are those of
+`noko google auth accounts`.
+
 ## Not there yet
 
-There is no sign-in, no default store location and no command to list or revoke accounts (N33). Linux and Windows report `Unsupported`.
+Only Google has a sign-in and commands to list and revoke accounts. The shipped
+`noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
+and there is no Docs or Calendar connector (N36, N38). Linux and Windows report
+`Unsupported`.
