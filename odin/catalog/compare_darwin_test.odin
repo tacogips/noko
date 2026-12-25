@@ -2,8 +2,18 @@
 package catalog
 
 import "core:testing"
+import "core:mem"
 import fp "../flowplan"
 import host "../planhost"
+
+@(private = "file")
+refuse_compare_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
 
 @(test)
 compare_database_roundtrip :: proc(t: ^testing.T) {
@@ -38,4 +48,16 @@ compare_database_roundtrip :: proc(t: ^testing.T) {
  caller.source = false
  _, denied := compare_snapshots(&owner, caller, left, right, context.allocator)
  testing.expect(t, denied == .Unauthorized)
+ caller.source = true
+ hits := 0
+ testing.expect_value(t, sqlite3_set_authorizer(db, refuse_compare_rollback, &hits), i32(0))
+ failed, failure := compare_snapshots(&owner, caller, left, right, context.allocator)
+ testing.expect_value(t, hits, 1)
+ testing.expect_value(t, failure, Error.Unknown)
+ testing.expect(t, owner.quarantined && failed.id_len == 0 && failed.left_sequence == 0 && failed.right_sequence == 0)
+ testing.expect(t, failed.left_bytes == nil && failed.right_bytes == nil && failed.removed == nil && failed.inserted == nil)
+ testing.expect(t, failed.left_revision == Digest{} && failed.right_revision == Digest{} && failed.left_instance == Digest{} && failed.right_instance == Digest{})
+ testing.expect(t, failed.prefix == 0 && failed.suffix == 0 && failed.allocator == (mem.Allocator{}))
+ release_comparison(&failed)
+ _ = sqlite3_set_authorizer(db, nil, nil)
 }

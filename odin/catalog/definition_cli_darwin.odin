@@ -152,8 +152,19 @@ definition_cli_history :: proc(o: ^Owner, caller: Caller, id: string, a: mem.All
  if !valid_principal(caller.principal) || !caller.read { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined { return {}, .Invalid_Input }
  if !valid_id(id) { return {}, .Missing }
- sql_execute(o.db, "BEGIN") or_return
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_definition_cli_history(&result); err = .Unknown }
+ if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
+ local, failure := definition_cli_history_in_transaction(o, id, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_definition_cli_history(&local)
+  return {}, .Unknown
+ }
+ if failure != .None { release_definition_cli_history(&local); return {}, failure }
+ return local, .None
+}
+
+@(private)
+definition_cli_history_in_transaction :: proc(o: ^Owner, id: string, a: mem.Allocator) -> (result: Definition_CLI_History, err: Error) {
  sql_check_authority(o.db, o.root.authority) or_return
  check_layout(o.db, o.root.authority) or_return
  head, exists := query_head(o, id) or_return
@@ -165,18 +176,24 @@ definition_cli_history :: proc(o: ^Owner, caller: Caller, id: string, a: mem.All
 definition_content :: proc(o: ^Owner, caller: Caller, id: string, sequence: i64, a: mem.Allocator) -> (bytes: []u8, digest: Digest, err: Error) {
  if !valid_principal(caller.principal) || !caller.read || !caller.source { return nil, {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined || !valid_id(id) { return nil, {}, .Invalid_Input }
- sql_execute(o.db, "BEGIN") or_return
- defer if sql_rollback(o.db) != .None {
+ if e := sql_execute(o.db, "BEGIN"); e != .None { return nil, {}, e }
+ loaded, failure := definition_content_in_transaction(o, id, sequence, a)
+ if sql_rollback(o.db) != .None {
   o.quarantined = true
-  if bytes != nil { delete(bytes, a); bytes = nil }
-  err = .Unknown
+  release_snapshot(&loaded)
+  return nil, {}, .Unknown
  }
- sql_check_authority(o.db, o.root.authority) or_return
- loaded := load_member(o, id, sequence, {}, a) or_return
+ if failure != .None { release_snapshot(&loaded); return nil, {}, failure }
  defer release_snapshot(&loaded)
  bytes = loaded.bytes
  loaded.bytes = nil
  return bytes, loaded.revision, .None
+}
+
+@(private)
+definition_content_in_transaction :: proc(o: ^Owner, id: string, sequence: i64, a: mem.Allocator) -> (Loaded_Snapshot, Error) {
+ if e := sql_check_authority(o.db, o.root.authority); e != .None { return {}, e }
+ return load_member(o, id, sequence, {}, a)
 }
 
 @(private)
