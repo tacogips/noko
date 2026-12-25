@@ -218,10 +218,14 @@ hook_load_facts :: proc(h: ^Handle, req: ^Hook_Request, f: ^Hook_Facts, replay_k
 	return stored_keys, stored_outcomes, .None
 }
 
+// Compile-time seeded defect for a negative control. Empty in production.
+@(private)
+HOOK_MUTANT :: #config(EVENTSTORE_HOOK_MUTANT, "")
+
 @(private)
 HOOK_REPLAY_SQL :: "SELECT i.seq, i.kind, i.recorded, i.digest, i.outcome, e.position FROM hook_keys k JOIN hook_intake i ON i.seq=k.seq LEFT JOIN events e ON e.row_id=i.row_id WHERE k.source=?1 AND k.replay_key=?2"
 @(private)
-HOOK_RELAY_SQL :: "SELECT i.seq, i.kind, i.recorded, i.digest, i.outcome, e.position FROM hook_intake i LEFT JOIN events e ON e.row_id=i.row_id WHERE i.source=?1 AND i.relay_id=?2"
+HOOK_RELAY_SQL :: "SELECT i.seq, i.kind, i.recorded, i.digest, i.outcome, e.position FROM hook_intake i LEFT JOIN events e ON e.row_id=i.row_id WHERE i.relay_id=?2" when HOOK_MUTANT == "relay_any_source" else "SELECT i.seq, i.kind, i.recorded, i.digest, i.outcome, e.position FROM hook_intake i LEFT JOIN events e ON e.row_id=i.row_id WHERE i.source=?1 AND i.relay_id=?2"
 
 // The store's own constraints on a decision. A hostile procedure cannot make
 // the store skip the checked next position, exceed a quota, touch an unrelated

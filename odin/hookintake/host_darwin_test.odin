@@ -14,6 +14,8 @@ import "core:testing"
 import "core:time"
 
 HOST_STORE :: "/nonexistent-hook-store"
+// The longest a test client waits for a server that has already returned.
+HOST_WAIT :: 5 * time.Second
 
 host_cfg :: proc() -> Serve_Config {
 	return {store = HOST_STORE, body_limit = 4096, skew = 300, deadline_ms = 400, key_quota = 8, outcome_quota = 8}
@@ -38,6 +40,7 @@ host_request :: proc(l: ^Listener, route, body, stamp, sig: string) -> string {
 host_connect :: proc(t: ^testing.T, l: ^Listener) -> net.TCP_Socket {
 	sock, err := net.dial_tcp(net.Endpoint{address = net.IP4_Loopback, port = l.port})
 	testing.expect(t, err == nil)
+	testing.expect(t, net.set_option(sock, .Receive_Timeout, HOST_WAIT) == nil)
 	return sock
 }
 
@@ -55,10 +58,19 @@ host_send :: proc(t: ^testing.T, sock: net.TCP_Socket, raw: string) {
 }
 
 // Reads until the server closes. Returns the status, or zero without a reply.
-host_status :: proc(sock: net.TCP_Socket) -> (status: int, bytes: int) {
+// Reaching the receive limit is a failure and never counts as closed. Darwin
+// reports an expired limit as Would_Block.
+host_status :: proc(t: ^testing.T, sock: net.TCP_Socket, loc := #caller_location) -> (status: int, bytes: int) {
 	buf: [256]u8
 	for bytes < len(buf) {
 		n, err := net.recv_tcp(sock, buf[bytes:])
+		if err == .Interrupted {
+			continue
+		}
+		if err == .Would_Block || err == .Timeout {
+			testing.expect(t, false, "the server left the client waiting", loc = loc)
+			break
+		}
 		if err != nil || n <= 0 {
 			break
 		}
@@ -117,6 +129,8 @@ bad_config_refuses_before_accept :: proc(t: ^testing.T) {
 		ex := serve_once(&l, &reg, cfg)
 		testing.expect_value(t, ex.slug, "bad_config")
 		testing.expect(t, !ex.replied && !ex.success && ex.status == 0)
+		// The host never started to wait, so the listener is untouched.
+		testing.expect(t, l.open)
 	}
 	free_all(context.temp_allocator)
 }
@@ -132,6 +146,7 @@ no_peer_expires_without_a_reply :: proc(t: ^testing.T) {
 	ex := serve_once(&l, &reg, cfg)
 	testing.expect(t, ex.expired && !ex.replied && !ex.success)
 	testing.expect_value(t, ex.slug, "timeout")
+	testing.expect(t, !l.open)
 	free_all(context.temp_allocator)
 }
 
@@ -148,7 +163,7 @@ stalled_peer_gets_a_timeout_reply :: proc(t: ^testing.T) {
 	cfg.deadline_ms = 150
 	ex := serve_once(&l, &reg, cfg)
 	testing.expect(t, ex.expired && !ex.success)
-	status, _ := host_status(client)
+	status, _ := host_status(t, client)
 	testing.expect_value(t, status, 408)
 	free_all(context.temp_allocator)
 }
@@ -159,14 +174,20 @@ cancellation_closes_without_a_reply :: proc(t: ^testing.T) {
 	defer listener_close(&l)
 	reg := make_reg(t, PROFILE_SVIX)
 	defer registration_wipe(&reg)
+	// Both clients stay in the listen queue: the host stops before it accepts.
 	client := host_connect(t, &l)
 	defer net.close(client)
+	second := host_connect(t, &l)
+	defer net.close(second)
 	stop_request()
 	ex := serve_once(&l, &reg, host_cfg())
 	stop_clear()
 	testing.expect(t, ex.cancelled && !ex.replied && !ex.success && !ex.committed)
-	status, bytes := host_status(client)
-	testing.expect(t, status == 0 && bytes == 0)
+	testing.expect(t, !l.open)
+	for queued in ([]net.TCP_Socket{client, second}) {
+		status, bytes := host_status(t, queued)
+		testing.expect(t, status == 0 && bytes == 0)
+	}
 	free_all(context.temp_allocator)
 }
 
@@ -184,7 +205,7 @@ wrong_route_and_oversized_declaration_are_refused :: proc(t: ^testing.T) {
 	client := host_connect(t, &l)
 	host_send(t, client, host_request(&l, "/hooks/v2", body, stamp, sig))
 	ex := serve_once(&l, &reg, host_cfg())
-	status, _ := host_status(client)
+	status, _ := host_status(t, client)
 	net.close(client)
 	testing.expect_value(t, status, 400)
 	testing.expect(t, ex.replied && !ex.success && !ex.committed)
@@ -193,7 +214,7 @@ wrong_route_and_oversized_declaration_are_refused :: proc(t: ^testing.T) {
 	big := "POST /hooks/v1 HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 40000\r\nHook-Timestamp: 1\r\nHook-Signature: v1,AAAA\r\n\r\n"
 	host_send(t, client, fmt.tprintf(big, listener_authority(&l)))
 	ex = serve_once(&l, &reg, host_cfg())
-	status, _ = host_status(client)
+	status, _ = host_status(t, client)
 	net.close(client)
 	testing.expect_value(t, status, 413)
 	testing.expect(t, ex.replied && !ex.success)
@@ -216,7 +237,7 @@ truncated_and_surplus_requests_are_refused :: proc(t: ^testing.T) {
 	host_send(t, client, raw[:len(raw) - 3])
 	_ = net.shutdown(client, .Send)
 	ex := serve_once(&l, &reg, host_cfg())
-	status, _ := host_status(client)
+	status, _ := host_status(t, client)
 	net.close(client)
 	testing.expect_value(t, status, 400)
 	testing.expect_value(t, ex.slug, "truncated")
@@ -224,7 +245,7 @@ truncated_and_surplus_requests_are_refused :: proc(t: ^testing.T) {
 	client = host_connect(t, &l)
 	host_send(t, client, fmt.tprintf("%sGET / HTTP/1.1\r\n\r\n", raw))
 	ex = serve_once(&l, &reg, host_cfg())
-	status, _ = host_status(client)
+	status, _ = host_status(t, client)
 	net.close(client)
 	testing.expect_value(t, status, 400)
 	testing.expect(t, !ex.success && !ex.committed)
@@ -246,7 +267,7 @@ bad_signature_is_unauthorized_and_never_touches_the_store :: proc(t: ^testing.T)
 	client := host_connect(t, &l)
 	host_send(t, client, raw)
 	ex := serve_once(&l, &reg, host_cfg())
-	status, _ := host_status(client)
+	status, _ := host_status(t, client)
 	net.close(client)
 	testing.expect_value(t, status, 401)
 	testing.expect(t, ex.replied && !ex.success && !ex.committed && !ex.has_relay)
@@ -266,7 +287,7 @@ fetched_records_are_dropped_without_a_write :: proc(t: ^testing.T) {
 	client := host_connect(t, &l)
 	host_send(t, client, host_request(&l, "/hooks/v1", body, stamp, sig))
 	ex := serve_once(&l, &reg, host_cfg())
-	status, _ := host_status(client)
+	status, _ := host_status(t, client)
 	net.close(client)
 	testing.expect_value(t, status, 204)
 	testing.expect(t, ex.dropped && ex.success && !ex.committed && !ex.has_relay)

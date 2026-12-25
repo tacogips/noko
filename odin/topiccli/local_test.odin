@@ -19,6 +19,7 @@ repository_grammar_selects_local_defaults_from_one_slug :: proc(t: ^testing.T) {
 		testing.expect_value(t, req.sync, tp.Sync_Request.Omitted)
 		testing.expect_value(t, int(req.policy.tags.n), 1)
 		testing.expect_value(t, req.store, "")
+		testing.expect_value(t, req.bot, tp.MainBot_ID(1))
 	}
 	req, u := parse({"create", "--sync-mode", "presynced", "--repo", "child", "work"})
 	testing.expect_value(t, u, Usage.None)
@@ -30,10 +31,20 @@ repository_grammar_selects_local_defaults_from_one_slug :: proc(t: ^testing.T) {
 	req, u = parse({"set-policy", "work", "--sync-mode", "bundle"})
 	testing.expect_value(t, u, Usage.None)
 	testing.expect_value(t, req.sync, tp.Sync_Request.Bundle)
+	testing.expect_value(t, req.bot, tp.MainBot_ID(1))
+	testing.expect_value(t, req.store, "")
 	req, u = parse({"show", "work"})
 	testing.expect(t, u == .None && req.local)
-	req, u = parse({"list", "--output", "json"})
-	testing.expect(t, u == .None && req.local && req.json)
+	testing.expect_value(t, req.bot, tp.MainBot_ID(1))
+	testing.expect_value(t, req.store, "")
+	for output in ([]string{"json", "text"}) {
+		req, u = parse({"list", "--output", output})
+		testing.expect(t, u == .None && req.local && !req.positional)
+		testing.expect_value(t, req.action, Action.List)
+		testing.expect_value(t, req.json, output == "json")
+		testing.expect_value(t, req.bot, tp.MainBot_ID(1))
+		testing.expect_value(t, req.store, "")
+	}
 }
 
 @(test)

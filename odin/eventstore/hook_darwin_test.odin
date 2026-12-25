@@ -419,6 +419,10 @@ independent_sources_do_not_block_or_move_each_other :: proc(t: ^testing.T) {
 	testing.expect(t, !res.applied && res.code == CODE_BLOCKED && res.receipt == 0)
 	b1 := admit_ok(t, root, spec("feedb", "scopeb", "k1", 2, 2), &c, true, CODE_NEW)
 	testing.expect(t, b1.position == 1 && b1.receipt == 2)
+	// A relay identity of source b never resolves under source a: source a is
+	// still blocked, where resolving to b would answer with receipt 2.
+	other := admit_ok(t, root, spec("feeda", "scopea", "k2", 2, 1), &c, false, CODE_BLOCKED)
+	testing.expect_value(t, other.receipt, 0)
 	settle(t, root, a1, 1)
 	testing.expect_value(t, hscalar(root, "SELECT cursor FROM sources WHERE source='feeda'"), 1)
 	testing.expect_value(t, hscalar(root, "SELECT cursor FROM sources WHERE source='feedb'"), 0)
@@ -426,9 +430,22 @@ independent_sources_do_not_block_or_move_each_other :: proc(t: ^testing.T) {
 	// The blocked event is admitted after the ack, still at the next position.
 	a2 := admit_ok(t, root, spec("feeda", "scopea", "k2", 2, 1), &c, true, CODE_NEW)
 	testing.expect(t, a2.position == 2 && a2.receipt == 3)
-	// A relay identity of source b never resolves under source a.
-	cross := admit_ok(t, root, spec("feeda", "scopea", "k5", 2, 1), &c, false, CODE_DUP)
-	testing.expect_value(t, cross.receipt, 3)
+	// The same content under a new key is an alias of the event of source a. It
+	// commits one key and nothing else.
+	before := tally(root, "feeda")
+	alias := admit_ok(t, root, spec("feeda", "scopea", "k5", 2, 1), &c, true, CODE_DUP)
+	testing.expect(t, alias.receipt == 3 && alias.position == 2 && !alias.dead)
+	expected := before
+	expected.keys += 1
+	testing.expect_value(t, tally(root, "feeda"), expected)
+	testing.expect(t, expected.intake == 3 && expected.keys == 4 && expected.checkpoint == 3 && expected.events == 3 && expected.cursor == 1)
+	testing.expect_value(t, hscalar(root, "SELECT seq FROM hook_keys WHERE source='feeda' AND replay_key='k5'"), 3)
+	// Both keys of the content now resolve and write nothing.
+	for key in ([?]string{"k5", "k2"}) {
+		again := admit_ok(t, root, spec("feeda", "scopea", key, 2, 1), &c, false, CODE_DUP)
+		testing.expect(t, again.receipt == 3 && again.position == 2)
+	}
+	testing.expect_value(t, tally(root, "feeda"), expected)
 }
 
 @(test)

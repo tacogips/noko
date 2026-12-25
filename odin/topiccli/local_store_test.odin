@@ -47,18 +47,29 @@ expect_output :: proc(t: ^testing.T, host: Host, args: []string, want: string, l
 	testing.expect_value(t, posix.read(err[0], raw_data(diagnostics[:]), len(diagnostics)), 0, loc = loc)
 }
 
-@(test)
-local_commands_succeed_on_a_private_store_without_leaks :: proc(t: ^testing.T) {
+// Creates one private directory below TMPDIR. The caller owns the scratch buffer;
+// the path is cloned into temporary memory, so the result borrows nothing from it.
+@(private = "file")
+fixture_make :: proc(t: ^testing.T, buf: []u8) -> Fixture_Store {
 	base := posix.getenv("TMPDIR")
 	if base == nil {testing.fail_now(t, "TMPDIR is not set")}
-	buf: [1024]u8
 	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/topic-local.XXXXXX", string(base)))
-	if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create the private store directory")}
-	fixture := Fixture_Store{strings.clone_to_cstring(string(buf[:n]), context.temp_allocator)}
-	defer {
-		posix.unlink(fmt.ctprintf("%s/%s", fixture.path, store.IMAGE_NAME))
-		posix.rmdir(fixture.path)
-	}
+	buf[n] = 0
+	if posix.mkdtemp(raw_data(buf)) == nil {testing.fail_now(t, "cannot create the private store directory")}
+	return Fixture_Store{strings.clone_to_cstring(string(buf[:n]), context.temp_allocator)}
+}
+
+@(private = "file")
+fixture_drop :: proc(f: Fixture_Store) {
+	posix.unlink(fmt.ctprintf("%s/%s", f.path, store.IMAGE_NAME))
+	posix.rmdir(f.path)
+}
+
+@(test)
+local_commands_succeed_on_a_private_store_without_leaks :: proc(t: ^testing.T) {
+	buf: [1024]u8
+	fixture := fixture_make(t, buf[:])
+	defer fixture_drop(fixture)
 	host := Host{data = &fixture, open_default = fixture_open, repository_root = fixture_root}
 
 	// Joined, not formatted: braces are directives to the format procedures.
@@ -69,4 +80,12 @@ local_commands_succeed_on_a_private_store_without_leaks :: proc(t: ^testing.T) {
 	expect_output(t, host, {"set-policy", "work", "--sync-mode", "presynced"}, "")
 	expect_output(t, host, {"show", "topic:work"}, HEAD_TEXT + "PreSyncedCheckout" + TAIL_TEXT)
 	expect_output(t, host, {"list", "--output", "text"}, "topic:general\ntopic:work\n")
+
+	// A new store is seeded by the list command itself, with the local main bot.
+	fresh_buf: [1024]u8
+	fresh := fixture_make(t, fresh_buf[:])
+	defer fixture_drop(fresh)
+	fresh_host := Host{data = &fresh, open_default = fixture_open, repository_root = fixture_root}
+	expect_output(t, fresh_host, {"list", "--output", "text"}, "topic:general\n")
+	expect_output(t, fresh_host, {"list", "--output", "text"}, "topic:general\n")
 }

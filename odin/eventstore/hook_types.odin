@@ -110,6 +110,8 @@ Hook_Decision :: struct {
 Hook_Decide :: #type proc(ctx: rawptr, req: Hook_Request, facts: Hook_Facts) -> Hook_Decision
 
 // receipt is the intake sequence of the new or existing outcome, or zero.
+// applied is true exactly when the call committed a mutation. An alias commits
+// one key and no event.
 Hook_Result :: struct {
 	applied:  bool,
 	code:     u8,

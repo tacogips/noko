@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Acceptance for `noko work serve --write-once ...` (docs/migration/noko-graphql-work-control.md).
 
-    .raven/raven builds run -- python -B tests/graphql_work_control/check.py SIGNER BINARY [BINARY ...]
+    .raven/raven builds run -- python -B tests/graphql_work_control/check.py [--refusals] SIGNER BINARY [BINARY ...]
+
+With --refusals only the refusal checks run for each binary.
 
 SIGNER is the ephemeral offline signing helper built from
 tests/workhandover/processes/signer. Each BINARY is a freshly built `noko` (the
@@ -48,6 +50,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import refusal  # noqa: E402
 
 DOCUMENT = ("mutation Work($operation:String!,$expected:String!,$revision:String!,$request:String!,$signature:String!)"
             "{workHandover(operation:$operation,expected:$expected,revision:$revision,request:$request,signature:$signature)"
@@ -95,8 +99,11 @@ PHASE = {"assign": "active", "deliver": "pending", "reject": "returned", "retry"
          "accept": "accepted", "reopen": "active"}
 PAYLOAD = b"CANARY-work-control-payload-5e21 report v1"
 
+REFUSALS_ONLY = sys.argv[1:2] == ["--refusals"]
+if REFUSALS_ONLY:
+    del sys.argv[1]
 if len(sys.argv) < 3:
-    sys.exit("usage: check.py SIGNER BINARY [BINARY ...]")
+    sys.exit("usage: check.py [--refusals] SIGNER BINARY [BINARY ...]")
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
 SIGNER = Path(sys.argv[1]).resolve()
@@ -344,8 +351,12 @@ def refused(binary, board, label, action, task, caller, version, revision, entry
     reply, code = serve(binary, board, launch_args(board, action, task, caller, version, revision, entry, **launch),
                         lambda h: h.post(body_of(h)), label)
     status, body = parse(reply)
-    data_ok = '"workHandover"' not in body and "storeVersion" not in body
-    check(data_ok, f"{label}: a refused request returned data: {body[:200]!r}")
+    # A large refused upload can lose its reply to a reset. No other refusal may.
+    if body:
+        why = refusal.problem(body)
+        check(why is None and "storeVersion" not in body, f"{label}: not a plain refusal ({why}): {body[:200]!r}")
+    else:
+        check(label.endswith(" oversized body"), f"{label}: a refused request got no reply")
     if expect_unchanged:
         check(tree(board.path) == before, f"{label}: the refusal changed the board")
     return status, body
@@ -657,6 +668,9 @@ def main():
     for binary in BINARIES:
         label = binary.parent.name
         print(f"== {label}: {binary}", flush=True)
+        if REFUSALS_ONLY:
+            refusals(binary, label)
+            continue
         usage_and_help(binary, label)
         journey(binary, label)
         refusals(binary, label)

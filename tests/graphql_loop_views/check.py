@@ -483,7 +483,7 @@ def refused(got, text, label):
 
 def other_reads(noko, store, rid):
     """The loop readers that never print tuple text."""
-    grant = f"{rid}@{revision(store.path, rid)}:{store.definition}"
+    grant = f"{rid}:{revision(store.path, rid)}:{store.definition}"
     seen = {}
     for verb in ("gates", "list", "stats"):
         operand = [str(rid)] if verb == "gates" else []
@@ -537,6 +537,9 @@ def finding_reads(producer, noko, label):
     for rid, _ in runs:
         for verb, (code, out, err) in other_reads(noko, store, rid).items():
             check(code == 0 and err == "" and out != "", f"loop {verb} {rid}: {code} {err!r}")
+    for rid in (20, 21):
+        code, out, err = other_reads(noko, store, rid)["gates"]
+        check(code == 0 and err == "" and out != "" and json.loads(out) == TWICE, f"loop gates {rid}: {code} {out!r} {err!r}")
     got = data(noko, store, (20, 21), "{ loopSessions { sessionId gates { decision stepId executionId } }"
                " loopWorkflowStats { sessions gates }"
                ' loopEvidenceDiff(sessionId: "21", baselineSessionId: "20") { path } }')
@@ -642,8 +645,8 @@ def damage(noko, store, label):
         status, text = ask(noko, copy, (rid,), '{ loopEvidence(sessionId: "%d") { sessionId } }' % rid, grants=grants)
         check(status == 200 and text == UNAVAILABLE, f"{name} GraphQL: {status} {text}")
         code, out, err = run([noko, "loop", "gates", str(rid), "--root", copy.path, "--run",
-                              f"{grants[0]}:{copy.definition}"])
-        check(code != 0 and out == "", f"{name} loop gates: {code} {out!r} {err!r}")
+                              f"{grants[0].replace('@', ':', 1)}:{copy.definition}"])
+        check((code, out, err) == (1, "", "noko loop: read unavailable\n"), f"{name} loop gates: {code} {out!r} {err!r}")
         code, out, err = run(loop_argv(noko, copy, ["baseline", "set", "--session", str(rid)], grants))
         check(code == 1 and out == "", f"{name} baseline: {code} {out!r} {err!r}")
         check(tree(copy.path) == after, f"{name}: a refused read changed the store")
@@ -673,13 +676,20 @@ def suite(producer, noko, deadline):
 
 def main():
     args = sys.argv[1:]
+    findings_only = args[:1] == ["--findings"]
+    if findings_only:
+        del args[0]
     if not args or len(args) % 2:
-        sys.exit("usage: check.py PRODUCER NOKO [PRODUCER NOKO ...]")
+        sys.exit("usage: check.py [--findings] PRODUCER NOKO [PRODUCER NOKO ...]")
     for binary in args:
         if not os.access(binary, os.X_OK):
             sys.exit(f"missing executable {binary}")
     for i in range(0, len(args), 2):
-        suite(Path(args[i]).resolve(), Path(args[i + 1]).resolve(), deadline=(i == 0))
+        producer, noko = Path(args[i]).resolve(), Path(args[i + 1]).resolve()
+        if findings_only:
+            finding_reads(producer, noko, noko.parent.name)
+        else:
+            suite(producer, noko, deadline=(i == 0))
     for text in STREAMS:
         for secret in SENTINELS + TOKENS + [str(RUN), str(ROOT)]:
             check(secret not in text, f"a reply or stream carries {secret[:24]!r}")

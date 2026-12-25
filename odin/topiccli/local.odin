@@ -91,12 +91,13 @@ push_args :: proc(l: ^Arg_List, values: ..string) -> bool {
 @(private)
 parse_repository :: proc(a: Action, rest: []string) -> (req: Request, usage: Usage) {
 	if a == .List {
-		req.action, req.local = .List, true
-		switch rest[1] {
-		case "json": req.json = true
-		case "text": req.json = false
-		case: return {}, .Bad
-		}
+		// The local defaults complete the explicit form, as for the other commands.
+		full := [?]string{ACTION_NAMES[.List], FLAG_NAMES[.Store], LOCAL_SCOPE, FLAG_NAMES[.Bot], LOCAL_BOT, FLAG_NAMES[.Output], rest[1]}
+		req, usage = parse_explicit(full[:])
+		if usage != .None {return {}, .Bad}
+		when MUTANT == "local_list_unbound" {req.bot = 0}
+		// The store placeholder is never opened.
+		req.store, req.local = "", true
 		return req, .None
 	}
 	others: Arg_List
