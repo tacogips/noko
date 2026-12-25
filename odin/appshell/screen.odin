@@ -1,0 +1,87 @@
+#+build darwin
+// The window shell of the Noko app: status item, sidebar, input and the frame
+// builder. Screens are packages that export a Screen.
+// docs/migration/noko-app-shell.md, sections 4 and 6.4.
+//
+// Gekko is reached only through vendor/emaki/odin/gekko: the same package by
+// another path would be a second copy with its own classes.
+package appshell
+
+import "core:mem"
+
+import appmodel "../appmodel"
+import ui "../../vendor/emaki/odin/gekko/ui"
+import window "../../vendor/emaki/odin/gekko/window"
+
+MAX_SCREENS :: 9
+
+MUTANT :: #config(APPSHELL_MUTANT, "")
+
+// One entry of the registration list. All strings are static. create, destroy,
+// build, event and menu run on the main thread and must not open a file, wait or
+// start a process.
+Screen :: struct {
+	title:   string,
+	source:  appmodel.Source, // source.id names the screen
+	create:  proc(a: mem.Allocator) -> (state: rawptr, ok: bool),
+	destroy: proc(state: rawptr, a: mem.Allocator),
+	build:   proc(state: rawptr, v: ^View, f: ^Frame),
+	event:   proc(state: rawptr, v: ^View, e: Event) -> (redraw: bool),
+	menu:    proc(state: rawptr, v: ^View, m: ^Menu), // may be nil
+}
+
+// Valid for one call.
+View :: struct {
+	shell:   ^Shell,
+	section: int,
+	area:    ui.Rect,
+	theme:   ^Theme,
+}
+
+// Borrowed until the next model update.
+view_data :: proc(v: ^View, id: string, $T: typeid) -> (^T, bool) {
+	return appmodel.model_data(&v.shell.model, id, T)
+}
+
+// "" when the last read worked. Borrowed for this call.
+view_problem :: proc(v: ^View) -> string {
+	health := &v.shell.model.health[v.section]
+	if !health.failed {return ""}
+	return appmodel.problem_text(&health.problem)
+}
+
+view_post :: proc(v: ^View, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
+	return appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
+}
+
+Event_Kind :: enum u8 {
+	Click,
+	Scroll,
+	Key,
+	Data,
+	Outcome,
+	Shown,
+	Hidden,
+	Open_Key,
+}
+
+Event :: struct {
+	kind:      Event_Kind,
+	target:    Target, // Click
+	point:     [2]f32, // Click, Scroll
+	dy:        f64, // Scroll
+	precise:   bool,
+	key:       u16, // Key: window.KEY_*
+	modifiers: window.Modifiers,
+	repeat:    bool,
+	outcome:   appmodel.Outcome, // Outcome
+	open:      u64, // Open_Key: chosen in the status menu
+}
+
+// kind 1 to 0xEF for screens, the shell uses the rest. key must be below 1<<56.
+Target :: struct {
+	kind: u8,
+	key:  u64,
+}
+
+MAX_TARGET_KEY :: u64(1) << 56 - 1
