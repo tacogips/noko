@@ -4,8 +4,9 @@ package pdfcli
 // The real Host and `process_main` (design sections 7.1 and 2.1). macOS only.
 //
 // libc is declared directly, as aicli/host_darwin.odin does, instead of through
-// core:sys/posix. The process reads argv and one file: never stdin or the
-// environment, never writes a file, never starts a process or thread.
+// core:sys/posix. The read commands read argv and one file: never stdin or the
+// environment, never write a file, never start a process or thread. The write
+// commands (write_host_darwin.odin) additionally create new files.
 //
 // File snapshot: `open` with O_NONBLOCK (a FIFO returns at once), O_NOFOLLOW (a
 // symlink leaf gives ELOOP, reported as Not_Regular), O_NOCTTY and O_CLOEXEC;
@@ -363,6 +364,9 @@ process_main :: proc(tail: []string) -> int {
 	_ = c_sigaction(SIGPIPE, &ignore, nil)
 	if len(tail) > 0 && inspect_verb_of(tail[0]) != .None {
 		return execute_inspect(tail, real_inspect_host(), context.allocator)
+	}
+	if len(tail) > 0 && write_verb_of(tail[0]) != .None {
+		return execute_write(tail, real_write_host(), context.allocator)
 	}
 	return execute(tail, real_host(), context.allocator)
 }
