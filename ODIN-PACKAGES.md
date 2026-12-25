@@ -53,3 +53,7 @@ store. `registry` lists one `family_<name>.odin` per family without linking TLS.
 `connectors/catalog` stays the closed table of local document handlers. See
 `docs/migration/noko-connector-guide.md`; `mise run verify:connector-base`
 checks these boundaries.
+
+`odin/connectors/web` is `noko web`: public pages and feeds as readable,
+untrusted text over that transport, with no credential
+(`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).

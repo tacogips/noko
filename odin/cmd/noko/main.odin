@@ -15,6 +15,7 @@ import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import flowrun "../../flowrun"
 import gmail "../../connectors/gmail"
+import web "../../connectors/web"
 import hookcli "../../hookcli"
 import knowledgecli "../../knowledgecli"
 import loopcli "../../loopcli"
@@ -667,6 +668,10 @@ main :: proc() {
 	// transport, so every route refuses before any effect.
 	if len(args) >= 2 && args[1] == "gmail" {
 		os.exit(gmail.process_main(args[2:]))
+	}
+	// Public web pages and feeds: public addresses only, no credential, untrusted text.
+	if len(args) >= 2 && args[1] == "web" {
+		os.exit(web.process_main(args[2:]))
 	}
 	// Local document detection and conversion; parsing and admission precede any path.
 	if len(args) >= 2 && args[1] == "document" {

@@ -93,6 +93,15 @@ The refresh callback gets the stored `Grant`, posts to the token endpoint throug
 - **Idempotent send:** set `Request.idempotency_key` to a value you stored before the first attempt, and `limits.attempts` above 1. Without a key, a POST is sent once.
 - **Redirects** are off by default. Turn them on only for reads that need them. The credential never follows to another authority.
 
+## Public pages
+
+A reader of the public web registers a family with `any_host = true` and no
+hosts or credential, and opens the client with `any_host`. `Request.gzip` asks
+for one gzip coding and returns the body compressed, so the caller bounds the
+inflated size. `noko web` (`odin/connectors/web`,
+[noko-web-fetch.md](noko-web-fetch.md)) is that reader; reuse it rather than
+write a second one.
+
 ## Checklist
 
 - No secret in a URL, argument, environment variable, log line or error.

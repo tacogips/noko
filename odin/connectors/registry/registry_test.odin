@@ -53,10 +53,19 @@ bad_tables_grant_nothing :: proc(t: ^testing.T) {
 	outside.credential_header = "Authorization"
 	no_ops := row("n")
 	no_ops.operations = nil
+	open_hosts := row("w")
+	open_hosts.any_host = true
+	open_credential := row("c")
+	open_credential.any_host, open_credential.hosts, open_credential.credential_header = true, nil, "Authorization"
+	open := row("p")
+	open.any_host, open.hosts = true, nil
+	single: Table
+	table_add(&single, &open)
+	testing.expect_value(t, table_validate(&single), Registry_Error.None)
 	for c in ([]struct {
 		f:    ^Family,
 		want: Registry_Error,
-	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}}) {
+	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}, {&open_hosts, .Bad_Host}, {&open_credential, .Bad_Host}}) {
 		one: Table
 		table_add(&one, c.f)
 		testing.expect_value(t, table_validate(&one), c.want)
