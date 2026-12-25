@@ -407,7 +407,7 @@ TABLE := #partial [Operation]Entry {
 	.Workflow_Run = {
 		op = .Workflow_Run, id = "noko.workflow.run", group = .Workflow, label = "run a workflow once, bounded",
 		syntax = "noko workflow run [GRANT] [--file] FILE", example = `noko workflow run GRANT "$FILE"`,
-		effect = {.Reads_Local, .Launches}, effect_in = "reads FILE, launches agent steps", grant = .Launch, condition = "GRANT for agent steps",
+		effect = {.Reads_Local, .Launches}, effect_in = "reads FILE, launches agent steps", grant = .Launch, condition = "GRANT for agent steps; HTTP providers: noko workflow run --http --help",
 		offline = `noko workflow validate --file "$FILE"; noko workflow run --help`, limit = "bounded steps and deadline", result = .Report,
 	},
 	.Workflow_Review_Run = {
@@ -482,7 +482,7 @@ TABLE := #partial [Operation]Entry {
 		syntax = "noko ai run --authorize-launch --claude ABS --workdir ABS --home ABS [--model NAME] --prompt-stdin | noko ai run --authorize-launch --protocol PROFILE --grant-launcher PROFILE --executable ABS --workdir ABS --scratch-root ABS --model ID --grant-model ID --prompt-stdin | noko ai run --authorize-launch --http PROVIDER --grant-provider PROVIDER --model ID --grant-model ID --endpoint BASE --grant-endpoint BASE --credential-fd FD [--revoke-fd FD] --prompt-stdin",
 		example = `noko ai run --authorize-launch --claude "$CLAUDE" --workdir "$WORK" --home "$HOME_DIR" --prompt-stdin < "$PROMPT"`,
 		example2 = `noko ai run --authorize-launch --codex "$CODEX" --workdir "$WORK" --home "$WORK/empty-home" --model "$MODEL" --trusted-profile --prompt-stdin < "$PROMPT"`,
-		effect = {.Launches, .Network}, effect_in = "launches one agent turn or, for --http, sends one request to the one granted endpoint; reads the prompt on stdin", grant = .Launch, condition = "GRANT with absolute paths; PROFILE is pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp with its own launcher and model grant; PROVIDER is cursor-api, openai, anthropic, gemini or openrouter with its own exact provider, model and endpoint grant and a private credential pipe (public sends stay blocked in this build); trust conditions in noko ai run --help",
+		effect = {.Launches, .Network}, effect_in = "launches one agent turn or, for --http, sends one request to the one granted endpoint; reads the prompt on stdin", grant = .Launch, condition = "GRANT with absolute paths; PROFILE is pi-rpc, cursor-acp, kiro-acp, opencode-acp or muse-acp with its own launcher and model grant; PROVIDER is cursor-api, openai, anthropic, gemini or openrouter with its own exact provider, model and endpoint grant and a private credential pipe (a public base sends over the internet); trust conditions in noko ai run --help",
 		offline = "noko ai run --help", limit = "one prompt on stdin", result = .Text,
 	},
 	.Pdf_Info = {

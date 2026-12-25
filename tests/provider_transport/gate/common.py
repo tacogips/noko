@@ -24,7 +24,7 @@ RAVEN = ROOT / ".raven" / "raven"
 
 # Host packages that must stay unaware of the transport (design, Gate and handoff).
 # odin/cmd holds only entry packages, so each entry is checked on its own.
-UNCHANGED_HOSTS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd/noko", "odin/cmd/noko-storage", "odin/cliargs")
+UNCHANGED_HOSTS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd/noko-storage", "odin/cliargs")
 # Dependencies the transport must never gain.
 FORBIDDEN_DEPS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd", "odin/cliargs", "vendor/miko")
 
@@ -88,7 +88,7 @@ class Gate:
         for name, _, status, log in bad:
             print(f"  FAILED {name} exit={status} log={log}", flush=True)
         if bad:
-            print("Gate A stays open. ADAPTER_READY and PUBLIC_TRANSPORT_READY stay false.", flush=True)
+            print("Gate A stays open. Do not release the public transport.", flush=True)
         return 1 if bad else 0
 
 

@@ -881,15 +881,14 @@ startup_frames_reject_oversize_and_unrelated_bytes :: proc(t: ^testing.T) {
 }
 
 @(test)
-public_reserve_is_refused_without_the_acceptance_build :: proc(t: ^testing.T) {
+public_reserve_is_open_in_a_product_build :: proc(t: ^testing.T) {
 	slot: Trust_Slot
 	fx: Fx
 	ctl: Ctl
 	h, _ := open_slot(t, &ctl, &slot, &fx)
-	defer release(&h)
-	when !LAUNCH_ACCEPTANCE {
-		testing.expect_value(t, reserve(h, LIM), Reserve_Status.Not_Activated)
-		testing.expect_value(t, sync.atomic_load(&fx.launches), 0)
-		testing.expect_value(t, slot.busy, u32(0))
-	}
+	testing.expect_value(t, reserve(h, LIM), Reserve_Status.Ok)
+	testing.expect_value(t, sync.atomic_load(&fx.launches), 1)
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(1))
+	release(&h)
+	testing.expect(t, supervise_until_free(&slot, 1000))
 }

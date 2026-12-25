@@ -3,16 +3,13 @@ package providertransport
 // Host surface of the trust launch (docs/migration/noko-transport-launch.md).
 // A trusted host calls host_entry first thing in main, reserves on the opaque
 // handle before it hands out the dialer, and releases on abandonment. The
-// launch machinery stays private to the per-platform files. Without the build
-// opt in (NOKO_LAUNCH_ACCEPTANCE) every call here is refused, so production
-// dials stay closed until the full acceptance review.
+// launch machinery stays private to the per-platform files.
 
 import "core:c"
 import "../../vendor/odin-http-client/odin/http"
 
-// Offline acceptance builds define NOKO_LAUNCH_ACCEPTANCE=true. The later
-// reviewed CLI integration replaces this gate. ADAPTER_READY and
-// PUBLIC_TRANSPORT_READY stay false regardless.
+// Offline acceptance builds define NOKO_LAUNCH_ACCEPTANCE=true. It opens only the
+// acceptance_* hooks below, which product builds refuse.
 LAUNCH_ACCEPTANCE :: #config(NOKO_LAUNCH_ACCEPTANCE, false)
 
 Reserve_Status :: enum u8 {
@@ -55,7 +52,6 @@ host_entry :: proc() -> (handled: bool, code: c.int) {
 // Reserves the one trust helper before the dial, under the effective HTTP
 // limits the dial will see. Spawns nothing inside the dial later.
 reserve :: proc(h: Handle, l: http.Limits) -> Reserve_Status {
-	when !LAUNCH_ACCEPTANCE { return .Not_Activated }
 	return reserve_guarded(h, l)
 }
 

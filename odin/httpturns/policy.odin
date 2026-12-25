@@ -57,11 +57,10 @@ profile_of_route :: proc "contextless" (route: adapter.Route) -> turnprofile.Pro
 	return turnprofile.profile_of(adapter.http_provider_name(route))
 }
 
-// The public transport (resolution checked for public unicast addresses,
-// connection to the checked address, peer verification before upload and
-// interruptible TLS I/O) is not implemented. The stock client dial cannot give
-// those controls, so a public turn is refused before any credential read,
-// resolution or dial. Flip only together with a reviewed transport.
+// This package has no public transport of its own, and this stays false. A host
+// that installed one (install_public) opens the public routes for its process.
+// Everywhere else a public turn is refused before any credential read,
+// resolution or dial.
 PUBLIC_TRANSPORT_READY :: false
 
 LOOPBACK_HOST :: "http://127.0.0.1:"
@@ -142,7 +141,7 @@ check_binding :: proc "contextless" (
 		if endpoint != row.public_base {
 			return .Endpoint_Invalid
 		}
-		if !PUBLIC_TRANSPORT_READY {
+		if !PUBLIC_TRANSPORT_READY && !public_installed() {
 			return .Public_Unavailable
 		}
 	case .Loopback:

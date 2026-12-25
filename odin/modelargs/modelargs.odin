@@ -87,7 +87,7 @@ selector_of :: proc "contextless" (form: Form, name: string) -> Selector {
 	case "cursor": return .Cursor if form == .Ai_Run else .None
 	case "antigravity": return .Antigravity if form == .Workflow_Run || form == .Run else .None
 	case "protocol": return .Protocol if form != .Package else .None
-	case "http": return .Http if form == .Ai_Run else .None
+	case "http": return .Http if form == .Ai_Run || form == .Workflow_Run else .None
 	}
 	return .None
 }

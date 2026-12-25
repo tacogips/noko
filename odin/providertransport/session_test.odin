@@ -115,8 +115,8 @@ possible_write_survives_later_faults :: proc(t: ^testing.T) {
 }
 
 @(test)
-adapter_is_not_ready :: proc(t: ^testing.T) {
-	testing.expect(t, !ADAPTER_READY)
+adapter_is_ready_where_native_support_exists :: proc(t: ^testing.T) {
+	testing.expect_value(t, ADAPTER_READY, NATIVE_SUPPORTED)
 }
 
 @(test)

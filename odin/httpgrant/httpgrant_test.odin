@@ -864,3 +864,39 @@ facts_require_complete_adapter_evidence :: proc(t: ^testing.T) {
 	facts, _ = facts_of(&bad, {}, 4096)
 	testing.expect(t, !facts.usage_valid)
 }
+
+// A broker whose handle names a node sees the identity and is asked through
+// attest, never through lease.
+@(private = "file")
+attest_proc :: proc(ctx: rawptr, _: Handle, id: Identity) -> (Lease, bool) {
+	f := (^Fixture)(ctx)
+	lease := f.lease
+	lease.identity = id
+	if f.redeem_fail {
+		lease.identity.run += 1
+	}
+	return lease, true
+}
+
+@(private = "file")
+refusing_lease :: proc(ctx: rawptr, _: Handle) -> (Lease, bool) {
+	assert(false, "lease called although attest is set")
+	return {}, false
+}
+
+@(test)
+attest_answers_instead_of_lease :: proc(t: ^testing.T) {
+	f: Fixture
+	o, a := setup(&f, "openai")
+	a.broker.lease = refusing_lease
+	a.broker.attest = attest_proc
+	_, result, _ := issue(&f.l, o, a)
+	testing.expect_value(t, result, Result.Ok)
+
+	g: Fixture
+	p, b := setup(&g, "openai")
+	g.redeem_fail = true // only makes the fixture attest another run here
+	b.broker.lease = refusing_lease
+	b.broker.attest = attest_proc
+	expect_denied(t, &g, p, b, .Stale, "attested lease of another run")
+}

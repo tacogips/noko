@@ -55,7 +55,11 @@ check_authority :: proc(l: ^Ledger, id: Identity, req: policy.Request, a: Author
 		}
 		return 0, {}, .Revoked
 	}
-	lease, ok = a.broker.lease(a.broker.ctx, a.handle)
+	if a.broker.attest != nil {
+		lease, ok = a.broker.attest(a.broker.ctx, a.handle, id)
+	} else {
+		lease, ok = a.broker.lease(a.broker.ctx, a.handle)
+	}
 	if !ok {
 		return 0, {}, .Missing_Authority
 	}

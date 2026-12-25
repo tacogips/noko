@@ -55,14 +55,18 @@ Lease :: struct {
 Redeem_Use :: #type proc(user: rawptr, credential: string)
 
 // The trusted broker. `lease` must not read or return a credential. `redeem`
-// consumes the handle once and calls `use` exactly once on success. It must
-// wipe its scratch before returning. A broker that cannot do so returns false
-// without calling `use`.
+// calls `use` exactly once on success and must wipe its scratch before it
+// returns. A broker that cannot do so returns false without calling `use`. The
+// ledger redeems one attempt once. A handle may name one attempt or, with
+// `attest`, one node of one run whose steps can repeat.
 Broker :: struct {
 	ctx:    rawptr,
 	issuer: u64,
 	lease:  proc(ctx: rawptr, handle: Handle) -> (lease: Lease, ok: bool),
 	redeem: proc(ctx: rawptr, handle: Handle, use: Redeem_Use, user: rawptr) -> bool,
+	// Optional. When set it answers instead of `lease` and sees the full identity
+	// of the attempt, for a broker whose handle names a node, not one attempt.
+	attest: proc(ctx: rawptr, handle: Handle, id: Identity) -> (lease: Lease, ok: bool),
 }
 
 // Bounded progress metadata. The callback must not retain its arguments.

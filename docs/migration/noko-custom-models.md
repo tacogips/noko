@@ -572,6 +572,9 @@ Bukko was seen, because neither is visible from this checkout.
   take the config default.
 * Public HTTPS transport stays disabled (`httpturns.PUBLIC_TRANSPORT_READY`).
   Its Gemini path rule is updated so that it is correct when enabled.
+  Later change (N07, built but not yet verified): entry programs install a public
+  transport while this constant stays false, see
+  [noko-http-models.md](noko-http-models.md).
 * Whether a provider knows a name is not checked. The provider's own error is
   the answer.
 

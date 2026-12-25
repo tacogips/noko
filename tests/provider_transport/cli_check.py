@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Gate A CLI nonactivation check for the provider HTTPS dialer.
+"""CLI refusal check of the public HTTP routes, offline.
 
 usage: cli_check.py --binary NOKO --work DIR [--binary NOKO ...]
 
-Runs the real compiled `noko ai run` offline and asserts that, while
-PUBLIC_TRANSPORT_READY is false, public HTTP routes never activate:
+Runs the real compiled `noko ai run` offline and asserts that public HTTP
+routes end before any connection:
 
 * help documents the HTTP route and the older routes,
-* each of the five public destinations with a valid binding is refused with
-  exit 3 (policy block) before the credential pipe is read, with empty stdout,
+* each of the five public destinations with a valid binding gets a key pipe
+  whose write end is closed without any byte, and ends with exit 2, empty
+  stdout and no dial. A key is never written for a valid public row, because
+  the installed transport would open the network with it,
 * every grant mismatch and malformed public endpoint is refused with exit 2
   before the credential pipe is read, with empty stdout,
 * the existing explicit --test-loopback regressions of tests/http_turns/check.py
@@ -16,8 +18,9 @@ PUBLIC_TRANSPORT_READY is false, public HTTP routes never activate:
 
 Credentials are a synthetic token on a private pipe. Nothing here uses a real
 provider, a real credential, DNS, the public network, a user workspace or HOME.
-The check proves nonactivation only. It does not exercise the public dialer,
-TLS, DNS or any provider, and says nothing about live compatibility.
+The check proves refusals only. It does not exercise the public dialer, TLS,
+DNS or any provider, and says nothing about live compatibility
+(tests/http_models covers the transport over loopback).
 Missing binaries, a work directory outside .raven, or any failed assertion
 fails the check. Nothing is skipped.
 """
@@ -38,7 +41,6 @@ SYNTHETIC_CREDENTIAL = b"synthetic-not-a-credential-0123456789"
 MODEL = "m-1"
 TIMEOUT_SECONDS = 30
 EXIT_USAGE = 2
-EXIT_POLICY_BLOCKED = 3
 MAX_STDERR_BYTES = 4096
 MIN_CREDENTIAL_FD = 3
 
@@ -133,6 +135,21 @@ def refused(binary, env, cwd, tag, args_for_fd, want_exit):
     return done
 
 
+def empty_key(binary, env, cwd, tag, args_for_fd):
+    """A valid public row with a key pipe that closes without one byte."""
+    rd, wr = os.pipe()
+    try:
+        os.close(wr)
+        os.set_inheritable(rd, True)
+        done = run_noko(binary, args_for_fd(rd), env, cwd, pass_fds=(rd,))
+    finally:
+        os.close(rd)
+    expect(done.returncode == EXIT_USAGE, f"{tag}: exit {done.returncode}, want {EXIT_USAGE}, stderr {done.stderr[-200:]!r}")
+    expect(done.stdout == b"", f"{tag}: stdout {done.stdout!r}")
+    expect(len(done.stderr) <= MAX_STDERR_BYTES, f"{tag}: stderr unbounded ({len(done.stderr)} bytes)")
+    expect(b"noko http status" not in done.stderr or b"sends=0 dials=0 writes=0 " in done.stderr, f"{tag}: a turn was sent")
+
+
 def help_cases(binary, label, env, cwd):
     done = run_noko(binary, ["ai", "run", "--help"], env, cwd)
     text = done.stdout.decode(errors="replace")
@@ -149,10 +166,9 @@ def public_cases(binary, label, env, cwd):
     for provider, base in PUBLIC_BASES.items():
         expect(f'"{base}"' in policy, f"{provider}: public base {base} not in policy.odin")
 
-    # Valid public binding for every row: policy block before any credential read.
+    # Valid public binding for every row, without a key: nothing can be sent.
     for provider in PUBLIC_BASES:
-        refused(binary, env, cwd, f"{label} {provider} valid public",
-                lambda fd, p=provider: http_args(p, fd=fd), EXIT_POLICY_BLOCKED)
+        empty_key(binary, env, cwd, f"{label} {provider} valid public", lambda fd, p=provider: http_args(p, fd=fd))
 
     # Grant mismatches and malformed public endpoints: usage refusal, nothing consumed.
     for provider, base in PUBLIC_BASES.items():
@@ -249,7 +265,7 @@ def main():
 
     if FAILURES:
         raise SystemExit(f"{len(FAILURES)} provider transport CLI checks failed")
-    print(f"provider transport CLI nonactivation checks passed for {len(binaries)} builds")
+    print(f"provider transport CLI refusal checks passed for {len(binaries)} builds")
 
 
 if __name__ == "__main__":

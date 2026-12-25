@@ -30,6 +30,7 @@ import pluginlocal "../../pluginregistry/local"
 import pdfcli "../../pdfcli"
 import plugincli "../../plugincli"
 import pkgcli "../../pkgcli"
+import publicturns "../../publicturns"
 import quotacli "../../quotacli"
 import runhost "../../runhost"
 import topiccli "../../topiccli"
@@ -49,6 +50,7 @@ import sendcli "../../sendcli"
 import storagecli "../../storagecli"
 import specialistcli "../../specialistcli"
 import workflowcli "../../workflowcli"
+import workflowhttp "../../workflowhttp"
 
 // Root discovery is exactly one argument equal to --help or -h. It renders
 // the operator registry into a stack buffer and performs no other effect.
@@ -261,6 +263,8 @@ rerun_mode_mixed :: proc(tail: []string) -> bool {
 }
 
 main :: proc() {
+	// The private trust helper of the public HTTP transport, then its install.
+	if handled, code := publicturns.enter(); handled { os.exit(code) }
 	args := os.args
 	if len(args) == 2 && args[1] == commandrun.GUARD_VERB {os.exit(commandrun.guard_main())}
 	// Private records owner child. Only its own parser accepts a tail.
@@ -570,6 +574,10 @@ main :: proc() {
 	}
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "review-run" {
 		os.exit(phcli.review_main(args[3:]))
+	}
+	// Standalone runs whose agent steps are HTTP provider turns: exact `--http`.
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" && workflowhttp.claims(args[3:]) {
+		os.exit(workflowhttp.process_main(args[3:]))
 	}
 	// Standalone runs use the same planhost admission as validate.
 	if len(args) >= 3 && args[1] == "workflow" && args[2] == "run" {

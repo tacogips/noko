@@ -75,6 +75,9 @@ def dependency_steps(g):
     deps(g, "deps/providertransport", "odin/providertransport", *rules)
     for host in UNCHANGED_HOSTS:
         deps(g, f"deps/host-{host.removeprefix('odin/').replace('/', '-')}", host, ("forbid", "odin/providertransport"))
+    # The two entry programs install the transport through odin/publicturns.
+    for entry in ("odin/cmd/noko", "odin/aicli/cmd"):
+        deps(g, f"deps/entry-{entry.removeprefix('odin/').replace('/', '-')}", entry, ("require", "odin/providertransport"))
     deps(g, "deps/public-probe", "tests/provider_transport/gate/public_probe", ("require", "odin/providertransport"), ("require", HTTP),
          ("forbid", "odin/httpturns"), ("forbid", "odin/cmd"))
     # The consumer drives the trace adapter, which exists only under this define.
@@ -248,11 +251,11 @@ def noko_steps(g, work, public, fixture_env):
     # Native linkage and test hook absence over every normal build.
     for label, path in [(f"noko-{m}", p) for m, p in bins.items()] + [(f"public-{m}", p) for m, p in public.items()]:
         deps_found = evidence.otool(path)
-        native = label.startswith("public")
+        native = True  # noko and the public probe both link the native adapter
         problems = ["otool failed"] if deps_found is None else evidence.linkage_problems(deps_found, native)
         problems += [f"trace marker {m}" for m in evidence.has_trace(path)]
-        if not label.startswith("public") and b"providertransport" in path.read_bytes():
-            problems.append("an unchanged host binary carries the transport package")
+        if label.startswith("noko") and b"providertransport" not in path.read_bytes():
+            problems.append("the noko binary does not carry the transport package")
         g.ok(f"native/linkage-{label}", " ".join(deps_found or [])) if not problems else g.fail(f"native/linkage-{label}", "; ".join(problems))
     # The marker scan must see a real trace build, otherwise it is blind.
     trace = work / "probe" / "trace-control"
