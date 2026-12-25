@@ -1,0 +1,438 @@
+// The one private SQLite file of the drones, and their locks
+// (docs/migration/noko-delegate-agents.md, section 7). Every state change asks
+// odin/delegate.step and is a conditional update. Returned data lives in the
+// temporary allocator.
+package delegatestore
+
+import delegate "../"
+import "../../agentaccess"
+import "core:strings"
+import "core:sys/posix"
+
+DATABASE :: "drones.db"
+APPLICATION_ID :: 1313752132
+SCHEMA_VERSION :: 1
+
+Status :: enum u8 {
+	Ok,
+	Absent,
+	Unsafe,
+	Foreign,
+	Busy,
+	Io,
+	Not_Found,
+	Stale,
+}
+
+Access :: enum u8 {
+	Read,
+	Write,
+	Create,
+}
+
+Record :: delegate.Record
+
+// Read only by the process that owns the drone.
+Launch :: struct {
+	text, executable, home: string,
+}
+
+Store :: struct {
+	db: rawptr,
+}
+
+@(private)
+NOW :: "strftime('%Y-%m-%dT%H:%M:%fZ','now')"
+
+@(private)
+SCHEMA :: `CREATE TABLE drones(id TEXT PRIMARY KEY, topic TEXT NOT NULL, working_dir TEXT NOT NULL,
+ model TEXT NOT NULL, reason TEXT NOT NULL, detail TEXT NOT NULL, usage TEXT NOT NULL,
+ created_at TEXT NOT NULL, updated_at TEXT NOT NULL, agent INTEGER NOT NULL, access_level INTEGER NOT NULL,
+ access_source INTEGER NOT NULL, state INTEGER NOT NULL, cancel_requested INTEGER NOT NULL,
+ events INTEGER NOT NULL, elapsed_ms INTEGER NOT NULL, answer_total INTEGER NOT NULL,
+ started_ms INTEGER NOT NULL, deadline_ms INTEGER NOT NULL, text TEXT NOT NULL, executable TEXT NOT NULL,
+ home TEXT NOT NULL, answer BLOB NOT NULL) STRICT`
+
+@(private)
+COLUMNS :: `id,topic,working_dir,model,reason,detail,usage,created_at,updated_at,agent,access_level,
+ access_source,state,cancel_requested,events,elapsed_ms,answer_total,started_ms,deadline_ms,length(answer)`
+
+// Regular, ours, one link and closed to group and others.
+@(private)
+leaf_status :: proc(dir_fd: i32) -> Status {
+	st: posix.stat_t
+	if posix.fstatat(posix.FD(dir_fd), DATABASE, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+		return posix.errno() == .ENOENT ? .Absent : .Unsafe
+	}
+	mode := u32(transmute(posix._mode_t)st.st_mode)
+	if mode & 0o170000 != 0o100000 || st.st_uid != posix.geteuid() || st.st_nlink != 1 || mode & 0o077 != 0 {
+		return .Unsafe
+	}
+	return .Ok
+}
+
+@(private)
+scalar :: proc(db: rawptr, sql: cstring) -> (value: i64, status: Status) {
+	stmt := prepare(db, sql, nil) or_return
+	defer _ = sqlite3_finalize(stmt)
+	status = next_row(stmt)
+	if status == .Ok {value = sqlite3_column_int64(stmt, 0)}
+	return
+}
+
+// A database with no table and no identity is a new one.
+@(private)
+identity :: proc(db: rawptr) -> (fresh: bool, status: Status) {
+	application := scalar(db, "PRAGMA application_id") or_return
+	version := scalar(db, "PRAGMA user_version") or_return
+	tables := scalar(db, "SELECT count(*) FROM sqlite_schema") or_return
+	if application == 0 && version == 0 && tables == 0 {return true, .Ok}
+	if application != APPLICATION_ID || version != SCHEMA_VERSION {return false, .Foreign}
+	return false, .Ok
+}
+
+@(private)
+create_schema :: proc(db: rawptr) -> Status {
+	execute(db, "BEGIN IMMEDIATE") or_return
+	// Another process may have created it while this one waited.
+	fresh, status := identity(db)
+	if status == .Ok && fresh {
+		for sql in ([]cstring{SCHEMA, "PRAGMA application_id=1313752132", "PRAGMA user_version=1"}) {
+			if _, status = execute(db, sql); status != .Ok {break}
+		}
+	}
+	if status == .Ok {
+		_, status = execute(db, "COMMIT")
+	}
+	if status != .Ok {_, _ = execute(db, "ROLLBACK")}
+	return status
+}
+
+// .Absent when there is no database and access does not create one. Never
+// repairs a database that is not ours.
+open :: proc(dir_fd: i32, dir_path: string, access: Access) -> (s: Store, status: Status) {
+	status = leaf_status(dir_fd)
+	if status == .Absent {
+		if access != .Create {return {}, .Absent}
+		fd, e := open_retry(dir_fd, DATABASE, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC})
+		if fd >= 0 {
+			_ = posix.close(fd)
+		} else if e != .EEXIST {
+			return {}, .Io
+		}
+		status = leaf_status(dir_fd)
+	}
+	if status != .Ok {return {}, status}
+	path := strings.clone_to_cstring(strings.concatenate({dir_path, "/", DATABASE}, context.temp_allocator), context.temp_allocator)
+	db: rawptr
+	// Reading may have to roll back a journal that a killed writer left.
+	if sqlite3_open_v2(path, &db, OPEN_READWRITE | OPEN_FULLMUTEX | OPEN_NOFOLLOW, nil) != SQLITE_OK {
+		_ = sqlite3_close(db)
+		return {}, .Io
+	}
+	_ = sqlite3_busy_timeout(db, 2000)
+	fresh, identified := identity(db)
+	if identified == .Ok && fresh {
+		identified = access == .Read ? .Absent : create_schema(db)
+	}
+	if identified != .Ok {
+		_ = sqlite3_close(db)
+		return {}, identified
+	}
+	return Store{db}, .Ok
+}
+
+close :: proc(s: ^Store) {
+	if s.db != nil {_ = sqlite3_close(s.db)}
+	s^ = {}
+}
+
+@(private)
+read_record :: proc(stmt: rawptr) -> (r: Record) {
+	r.id = text_at(stmt, 0)
+	r.topic = text_at(stmt, 1)
+	r.working_dir = text_at(stmt, 2)
+	r.model = text_at(stmt, 3)
+	r.reason = text_at(stmt, 4)
+	r.detail = text_at(stmt, 5)
+	r.usage = text_at(stmt, 6)
+	r.created_at = text_at(stmt, 7)
+	r.updated_at = text_at(stmt, 8)
+	r.agent = delegate.Agent(clamp(sqlite3_column_int64(stmt, 9), 0, i64(max(delegate.Agent))))
+	r.access.level = agentaccess.Level(clamp(sqlite3_column_int64(stmt, 10), 0, i64(max(agentaccess.Level))))
+	r.access.source = agentaccess.Source(clamp(sqlite3_column_int64(stmt, 11), 0, i64(max(agentaccess.Source))))
+	// An unknown state is read as Unknown, which is terminal.
+	state := sqlite3_column_int64(stmt, 12)
+	r.state = state >= 0 && state <= i64(max(delegate.State)) ? delegate.State(state) : .Unknown
+	r.cancel_requested = sqlite3_column_int64(stmt, 13) != 0
+	r.events = sqlite3_column_int64(stmt, 14)
+	r.elapsed_ms = sqlite3_column_int64(stmt, 15)
+	r.answer_total = sqlite3_column_int64(stmt, 16)
+	r.started_ms = sqlite3_column_int64(stmt, 17)
+	r.deadline_ms = sqlite3_column_int64(stmt, 18)
+	r.answer_bytes = sqlite3_column_int64(stmt, 19)
+	return
+}
+
+get :: proc(s: ^Store, id: string) -> (r: Record, status: Status) {
+	stmt := prepare(s.db, "SELECT " + COLUMNS + " FROM drones WHERE id=?", {id}) or_return
+	defer _ = sqlite3_finalize(stmt)
+	status = next_row(stmt)
+	if status == .Ok {r = read_record(stmt)}
+	return
+}
+
+answer :: proc(s: ^Store, id: string) -> (text: string, status: Status) {
+	stmt := prepare(s.db, "SELECT answer FROM drones WHERE id=?", {id}) or_return
+	defer _ = sqlite3_finalize(stmt)
+	status = next_row(stmt)
+	if status == .Ok {text = blob_at(stmt, 0)}
+	return
+}
+
+// Oldest first. An empty topic lists all.
+list :: proc(s: ^Store, topic: string) -> (records: []Record, status: Status) {
+	stmt := prepare(s.db, "SELECT " + COLUMNS + " FROM drones WHERE ?1='' OR topic=?1 ORDER BY id", {topic}) or_return
+	defer _ = sqlite3_finalize(stmt)
+	out := make([dynamic]Record, context.temp_allocator)
+	for {
+		status = next_row(stmt)
+		if status == .Not_Found {return out[:], .Ok}
+		if status != .Ok {return nil, status}
+		append(&out, read_record(stmt))
+	}
+}
+
+@(private)
+ids :: proc(s: ^Store, sql: cstring) -> (out: []string, status: Status) {
+	stmt := prepare(s.db, sql, nil) or_return
+	defer _ = sqlite3_finalize(stmt)
+	found := make([dynamic]string, context.temp_allocator)
+	for {
+		status = next_row(stmt)
+		if status == .Not_Found {return found[:], .Ok}
+		if status != .Ok {return nil, status}
+		append(&found, text_at(stmt, 0))
+	}
+}
+
+// Drones that are Starting or Running (state values 1 and 2).
+active :: proc(s: ^Store) -> ([]string, Status) {
+	return ids(s, "SELECT id FROM drones WHERE state IN (1,2) ORDER BY id")
+}
+
+// The oldest queued drones, oldest first. .Not_Found when none is queued.
+oldest_queued :: proc(s: ^Store) -> (id: string, status: Status) {
+	found := ids(s, "SELECT id FROM drones WHERE state=0 ORDER BY id LIMIT 1") or_return
+	if len(found) == 0 {return "", .Not_Found}
+	return found[0], .Ok
+}
+
+@(private)
+begin :: proc(s: ^Store) -> Status {
+	_, status := execute(s.db, "BEGIN IMMEDIATE")
+	return status
+}
+
+// Commits when the work succeeded, else rolls back and keeps the failure.
+@(private)
+finish :: proc(s: ^Store, status: Status) -> Status {
+	result := status
+	if result == .Ok {
+		_, result = execute(s.db, "COMMIT")
+	}
+	if result != .Ok {_, _ = execute(s.db, "ROLLBACK")}
+	return result
+}
+
+// Records the drone before anything is launched. `shared` names the other
+// drones that may write to an overlapping folder.
+insert :: proc(s: ^Store, r: Record, l: Launch, state: delegate.State) -> (shared: []string, status: Status) {
+	begin(s) or_return
+	shared, status = overlapping(s, r)
+	if status == .Ok {
+		_, status = execute(
+			s.db,
+			"INSERT INTO drones VALUES(?,?,?,?,'','',''," + NOW + "," + NOW + ",?,?,?,?,0,0,0,0,?,?,?,?,?,x'')",
+			r.id,
+			r.topic,
+			r.working_dir,
+			r.model,
+			i64(r.agent),
+			i64(r.access.level),
+			i64(r.access.source),
+			i64(state),
+			r.started_ms,
+			r.deadline_ms,
+			l.text,
+			l.executable,
+			l.home,
+		)
+	}
+	status = finish(s, status)
+	if status != .Ok {shared = nil}
+	return
+}
+
+// Other drones that can write, still may run, and share the folder.
+@(private)
+overlapping :: proc(s: ^Store, r: Record) -> (shared: []string, status: Status) {
+	if r.access.level == .Read_Only {return nil, .Ok}
+	// State 7 is Unknown: a lost owner's agent may still run until its deadline.
+	stmt := prepare(
+		s.db,
+		"SELECT id,working_dir FROM drones WHERE access_level<>? AND (state IN (0,1,2) OR " +
+		"(state=7 AND reason='owner_lost' AND started_ms+deadline_ms>?)) ORDER BY id",
+		{i64(agentaccess.Level.Read_Only), r.started_ms},
+	) or_return
+	defer _ = sqlite3_finalize(stmt)
+	out := make([dynamic]string, context.temp_allocator)
+	for {
+		status = next_row(stmt)
+		if status == .Not_Found {return out[:], .Ok}
+		if status != .Ok {return nil, status}
+		if delegate.overlaps(text_at(stmt, 1), r.working_dir) {append(&out, text_at(stmt, 0))}
+	}
+}
+
+// One event applied to the current state, conditional on that state.
+@(private)
+apply :: proc(s: ^Store, id: string, event: delegate.Event, result: delegate.State, sql: cstring, args: []Value) -> Status {
+	r, status := get(s, id)
+	if status != .Ok {return status}
+	next, ok := delegate.step(r.state, event, result)
+	if !ok {return .Stale}
+	all := make([dynamic]Value, context.temp_allocator)
+	append(&all, i64(next))
+	append(&all, ..args)
+	append(&all, id, i64(r.state))
+	changed, ran := execute(s.db, sql, ..all[:])
+	if ran != .Ok {return ran}
+	return changed == 1 ? .Ok : .Stale
+}
+
+// Queued to Starting, for the one process that will launch.
+claim :: proc(s: ^Store, id: string, now_ms: i64) -> (r: Record, l: Launch, status: Status) {
+	begin(s) or_return
+	status = apply(
+		s,
+		id,
+		.Claim,
+		.Starting,
+		"UPDATE drones SET state=?,started_ms=?,updated_at=" + NOW + " WHERE id=? AND state=?",
+		{now_ms},
+	)
+	if status == .Ok {
+		r, status = get(s, id)
+	}
+	if status == .Ok {
+		stmt, prepared := prepare(s.db, "SELECT text,executable,home FROM drones WHERE id=?", {id})
+		status = prepared
+		if status == .Ok {
+			status = next_row(stmt)
+			if status == .Ok {l = {text_at(stmt, 0), text_at(stmt, 1), text_at(stmt, 2)}}
+			_ = sqlite3_finalize(stmt)
+		}
+	}
+	status = finish(s, status)
+	return
+}
+
+// Stores the counters of a running drone. The first event makes it Running.
+progress :: proc(s: ^Store, id: string, events, elapsed_ms: i64) -> Status {
+	begin(s) or_return
+	r, status := get(s, id)
+	if status == .Ok && r.state == .Starting && events > 0 {
+		status = apply(s, id, .First_Event, .Running, "UPDATE drones SET state=? WHERE id=? AND state=?", nil)
+	}
+	if status == .Ok {
+		changed: int
+		changed, status = execute(
+			s.db,
+			"UPDATE drones SET events=?,elapsed_ms=?,updated_at=" + NOW + " WHERE id=? AND state IN (1,2)",
+			events,
+			elapsed_ms,
+			id,
+		)
+		if status == .Ok && changed != 1 {status = .Stale}
+	}
+	return finish(s, status)
+}
+
+// Everything of a finished turn, written once in one transaction.
+settle :: proc(
+	s: ^Store,
+	id: string,
+	result: delegate.State,
+	reason, detail, usage, answer: string,
+	total: i64,
+) -> Status {
+	begin(s) or_return
+	status := apply(
+		s,
+		id,
+		.Settle,
+		result,
+		"UPDATE drones SET state=?,reason=?,detail=?,usage=?,answer=?,answer_total=?,updated_at=" + NOW +
+		" WHERE id=? AND state=?",
+		{reason, detail, usage, transmute([]u8)answer, total},
+	)
+	return finish(s, status)
+}
+
+// The owner of an active drone is gone. Nothing launches it again.
+lost :: proc(s: ^Store, id: string) -> Status {
+	begin(s) or_return
+	status := apply(
+		s,
+		id,
+		.Owner_Lost,
+		.Unknown,
+		"UPDATE drones SET state=?,reason='owner_lost',updated_at=" + NOW + " WHERE id=? AND state=?",
+		nil,
+	)
+	return finish(s, status)
+}
+
+// A queued drone ends without ever having been launched.
+withdraw :: proc(s: ^Store, id, reason: string) -> Status {
+	begin(s) or_return
+	status := apply(
+		s,
+		id,
+		.Withdraw,
+		.Cancelled,
+		"UPDATE drones SET state=?,reason=?,updated_at=" + NOW + " WHERE id=? AND state=?",
+		{reason},
+	)
+	return finish(s, status)
+}
+
+// A queued drone is cancelled at once; an active one gets the request flag.
+// Returns the state after the call.
+request_cancel :: proc(s: ^Store, id: string) -> (state: delegate.State, status: Status) {
+	begin(s) or_return
+	r: Record
+	r, status = get(s, id)
+	state = r.state
+	if status == .Ok {
+		switch r.state {
+		case .Queued:
+			status = apply(
+				s,
+				id,
+				.Withdraw,
+				.Cancelled,
+				"UPDATE drones SET state=?,reason='cancelled',cancel_requested=1,updated_at=" + NOW +
+				" WHERE id=? AND state=?",
+				nil,
+			)
+			state = .Cancelled
+		case .Starting, .Running:
+			_, status = execute(s.db, "UPDATE drones SET cancel_requested=1,updated_at=" + NOW + " WHERE id=?", id)
+		case .Completed, .Truncated, .Failed_Error, .Cancelled, .Unknown:
+		}
+	}
+	status = finish(s, status)
+	return
+}

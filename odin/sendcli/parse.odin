@@ -54,6 +54,14 @@ HELP :: `noko send: hand one owner authorized instruction to a private local hos
   noko send --status ID --host DIR [--output text|json|jsonl]
 The host directory holds offline enrollment records. No signing key is read.
 Remote nodes and workflows other than delegated are not supported.
+Without --host, send gives TEXT to a real local agent and prints its answer:
+  noko send TEXT --authorize-launch --agent PROFILE --executable EXE [--home DIR]
+      [--model MODEL] [--access LEVEL] [--working-dir DIR] [--topic SLUG]
+      [--deadline-ms N] [--local] [--detach] [--output text|json|jsonl]
+  noko send --serve [--once]
+PROFILE is claude-code, codex, antigravity, cursor, pi-rpc, cursor-acp, kiro-acp,
+opencode-acp or muse-acp. LEVEL is read-only, workspace-write or the default
+danger-full-access. --detach needs a running "noko send --serve".
 `
 
 path_ok :: proc(path: string) -> bool {

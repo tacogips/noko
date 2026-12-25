@@ -303,5 +303,13 @@ delegation_help :: proc(b: ^Buffer, group, action: string) {
 	put(b, group)
 	put(b, ".ACTION --write --expected VERSION --request HEX --signature HEX\n")
 	put(b, "The request is a canonical NKWHREQ2 envelope signed offline. No private key is read.\n")
+	if group == "drone" && action == "" {
+		put(b, "Without --store and --topics, drones started by noko send:\n")
+		put(b, "  noko drone list [--topic SLUG] [--status STATUS] [--output text|json]\n")
+		put(b, "  noko drone status ID [--follow] [--output text|json]\n")
+		put(b, "  noko drone cancel ID [--output text|json]\n")
+		put(b, "Remote workers and serving tickets are not supported; the signed forms take no provider or model.\n")
+		return
+	}
 	put(b, "Remote workers, providers, models and serving tickets are not supported.\n")
 }

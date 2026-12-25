@@ -21,6 +21,9 @@ noko send --resume ID --host DIR [--output text|json|jsonl]
 noko send --status ID --host DIR [--output text|json|jsonl]
 ```
 
+Without `--host`, `--resume` or `--status`, `noko send` gives the text to a real
+agent instead (`noko-delegate-agents.md`).
+
 * Add one exact `send` branch in `odin/cmd/noko/main.odin` before fallback.
   Preserve every previous route line in order. Keep help and bad arguments
   local. Reject missing or extra words, flag-shaped instructions, invalid
