@@ -38,6 +38,7 @@ socket is tracked and released on every exit path.
 import argparse
 import atexit
 import base64
+import fcntl
 import hashlib
 import hmac
 import json
@@ -1449,6 +1450,99 @@ def cancellation(binary, label):
         check(fx.snapshot() == before, f"{profile}: cancellation before admission never touches the store")
         expect(fx.run(sp), f"{profile} retry after cancellation", 202, "accepted", committed=True,
                event=event_id(1700000000, f'{{"m":"{MARK}-1"}}'), receipt=1, dead=False)
+
+
+def fill_pipe(write_end):
+    """Fill a pipe to the last byte with newlines. The file status flags belong to
+    the shared open file, so they are restored before any client connects."""
+    flags = fcntl.fcntl(write_end, fcntl.F_GETFL)
+    fcntl.fcntl(write_end, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    try:
+        for block in (b"\n" * 512, b"\n"):
+            try:
+                while True:
+                    os.write(write_end, block)
+            except BlockingIOError:
+                pass
+    finally:
+        fcntl.fcntl(write_end, fcntl.F_SETFL, flags)
+
+
+def read_until(fd, what, done, limit=20.0):
+    """Read a descriptor until done(buffer) or end of stream, within the limit."""
+    end = time.monotonic() + limit
+    buf = b""
+    while not done(buf):
+        left = end - time.monotonic()
+        if left <= 0:
+            raise Abort(f"{what}: not complete within {limit}s")
+        ready, _, _ = select.select([fd], [], [], left)
+        if not ready:
+            continue
+        d = os.read(fd, 65536)
+        if not d:
+            break
+        buf += d
+    return buf
+
+
+@case("queued-peer-release")
+def queued_peer_release(binary, label):
+    """A client still queued is released while the report blocks on a full pipe."""
+    fx = Fixture(binary, f"qp-{label}", SVIX).init()
+    before = fx.snapshot()
+    it = Intake(fx, binary)
+    read_end, write_end = os.pipe()
+    clients = []
+    try:
+        p = subprocess.Popen(it.argv(), env=dict(BASE_ENV), cwd=str(fx.dir), stdin=subprocess.PIPE,
+                             stdout=write_end, stderr=subprocess.PIPE)
+        LIVE.append(p)
+        p.stdin.write(fx.reg_bytes())
+        p.stdin.close()
+        p.stdin = None
+        announce = read_until(read_end, "announce line", lambda buf: b"\n" in buf)
+        m = re.match(rb'\{"ok":true,"op":"intake","listening":"127\.0\.0\.1:([0-9]+)"\}\n', announce)
+        if not m:
+            raise Abort(f"expected a listening line, got {announce!r}")
+        port = int(m.group(1))
+        fill_pipe(write_end)
+        clients.append(open_client(port))
+        clients.append(open_client(port))
+        first, second = clients
+        first.sendall(b"GET / HTTP/1.1\r\n\r\n")
+        check(read_all(first, 10) == reply_bytes(400), "queued peer: the first client gets the 400 reply")
+        second.settimeout(5)
+        try:
+            data = second.recv(1)
+            check(data == b"", f"queued peer: the queued client received {data!r}")
+        except ConnectionResetError:
+            check(True, "queued peer: released")
+        except socket.timeout:
+            check(False, "queued peer: a queued client waits for the reader of the report")
+        check(p.poll() is None, "queued peer: the process is still blocked on its report")
+        os.close(write_end)
+        write_end = None
+        out = read_until(read_end, "report", lambda buf: False)
+        try:
+            _, err = p.communicate(timeout=20)
+        except subprocess.TimeoutExpired:
+            raise Abort("intake process did not exit within the bound")
+        check(p.returncode == 1, f"queued peer: exit {p.returncode}, stderr {err!r}")
+        lines = out.split(b"\n")
+        last = lines[-2] if len(lines) >= 2 else b""
+        try:
+            report = json.loads(last)
+        except ValueError:
+            report = {}
+        check(report.get("status") == 400 and report.get("committed") is False, f"queued peer: report {last!r}")
+        check(fx.snapshot() == before, "queued peer: the store is untouched")
+    finally:
+        os.close(read_end)
+        if write_end is not None:
+            os.close(write_end)
+        for s in clients:
+            s.close()
 
 
 # ---------------------------------------------------------------- races

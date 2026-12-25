@@ -194,6 +194,7 @@ store_create_reopen_contention_and_unsafe_heads :: proc(t: ^testing.T) {
 	}
 }
 
+// lifetime: store and input point into the buffers of this value. Never copy or return it.
 Lab :: struct {
 	store, input: string,
 	store_buf, input_buf: [posix.PATH_MAX + 1]u8,

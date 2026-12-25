@@ -16,10 +16,10 @@ when FAULTS {
 	@(private = "file")
 	Test_T :: testing.T
 
+	// The caller owns lab: its strings point into its own buffers.
 	@(private = "file")
-	install_with_fault :: proc(t: ^testing.T, f: Fault) -> (Lab, Reason, Mode) {
-		lab: Lab
-		lab_make(t, &lab)
+	install_with_fault :: proc(t: ^testing.T, lab: ^Lab, f: Fault) -> (Reason, Mode) {
+		lab_make(t, lab)
 		fk := new_fake()
 		env := fake_env(&fk, context.allocator)
 		pin, _ := verified_pin(route_id(1), 2)
@@ -29,13 +29,14 @@ when FAULTS {
 		_, why := op_change(&s, .Install, 1, Args{store_id = lab.id, pin = pin, release = 2}, env)
 		mode := s.mode
 		store_close(&s)
-		return lab, why, mode
+		return why, mode
 	}
 
 	@(test)
 	cuts_before_the_rename_keep_the_old_head :: proc(t: ^testing.T) {
 		for f in ([]Fault{.Create, .Write, .File_Sync, .Rename}) {
-			lab, why, mode := install_with_fault(t, f)
+			lab: Lab
+			why, mode := install_with_fault(t, &lab, f)
 			testing.expectf(t, why == .IO, "%v: %v", f, why)
 			testing.expect_value(t, mode, Mode.Ready)
 			fk := new_fake()
@@ -53,7 +54,8 @@ when FAULTS {
 	@(test)
 	cuts_after_the_rename_are_unknown_and_never_replayed :: proc(t: ^testing.T) {
 		for f in ([]Fault{.Rename_Ack, .Dir_Sync, .Readback}) {
-			lab, why, _ := install_with_fault(t, f)
+			lab: Lab
+			why, _ := install_with_fault(t, &lab, f)
 			testing.expectf(t, why == .Unknown_Write, "%v: %v", f, why)
 			fk := new_fake()
 			env := fake_env(&fk, context.allocator)

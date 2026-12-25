@@ -13,7 +13,9 @@ package hookintake
 //
 // Ownership. The request buffer lives on the stack and is wiped on every exit.
 // The client socket is closed on every exit. The caller owns the listener and
-// the registration, and wipes the registration key.
+// the registration, and wipes the registration key. serve_once closes the
+// listener when it ends without a peer, so queued peers do not wait for the
+// caller; the caller's listener_close is then a no-op.
 
 import "base:intrinsics"
 import "core:c"
@@ -30,6 +32,10 @@ REQUEST_BUF_CAP :: policy.MAX_HEADER_BYTES + policy.MAX_BODY_LIMIT + 1
 
 @(private)
 stop_flag: u32
+
+// Compile-time seeded defect for a negative control. Empty in production.
+@(private)
+MUTANT :: #config(HOOKINTAKE_MUTANT, "")
 
 // Async-signal safe. Raises the host stop flag and the store cancellation.
 stop_request :: proc "c" () {
@@ -368,6 +374,9 @@ serve_once :: proc(l: ^Listener, reg: ^Registration, cfg: Serve_Config, allocato
 
 	client, accepted := accept_one(l, start, limit_ns, &ex)
 	if !accepted {
+		// This host serves one request. Closing the listener resets peers that are
+		// still queued, so none of them waits for the caller.
+		when MUTANT != "keep_listener" {listener_close(l)}
 		return
 	}
 	defer net.close(client)

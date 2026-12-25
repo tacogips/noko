@@ -380,6 +380,7 @@ work_control_refused_documents_perform_no_dispatch :: proc(t: ^testing.T) {
 		wc_rig(t, &fresh)
 		text, outcome := wc_run(&fresh, wc_body(&fresh, variant.op, variant.expected, variant.revision))
 		testing.expect(t, outcome != .Data, text)
+		testing.expect(t, strings.has_prefix(text, `{"data":null,"errors":[`), text)
 		testing.expect_value(t, fresh.server.probe_calls, 0)
 		testing.expect_value(t, fresh.fake.calls, 0)
 		testing.expect_value(t, fresh.server.dispatches, 0)
@@ -398,6 +399,8 @@ work_control_refused_documents_perform_no_dispatch :: proc(t: ^testing.T) {
 		}
 		text, outcome := wc_run(&fresh, body)
 		testing.expect(t, outcome != .Data, text)
+		// The oversized body is refused by a limit, before the data envelope exists.
+		if shape != 0 {testing.expect(t, strings.has_prefix(text, `{"data":null,"errors":[`), text)}
 		testing.expect_value(t, fresh.fake.calls, 0)
 		testing.expect_value(t, fresh.server.dispatches, 0)
 		testing.expect_value(t, fresh.server.applies, 0)

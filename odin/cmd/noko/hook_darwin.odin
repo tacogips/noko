@@ -327,5 +327,7 @@ hk_run :: proc(opts: Hk_Options) -> int {
 		return hk_fail("announce")
 	}
 	ex := hi.serve_once(&l, &reg, opts.config)
+	// A report that blocks on a full pipe must not hold queued clients.
+	hi.listener_close(&l)
 	return hk_report(&ex)
 }
