@@ -6,6 +6,7 @@ package providertransport
 // the pinned client normalization, the real dial entry and a counting
 // launcher. No resolution, connect, TLS or write is ever started.
 
+import "core:mem"
 import "core:sys/posix"
 import "core:testing"
 import "core:time"
@@ -49,14 +50,44 @@ p_launch :: proc(ctx: rawptr, child_fd, parent_fd: i32) -> (i32, bool) {
 local_slot: Trust_Slot
 
 @(private = "file")
-open_with :: proc(t: ^testing.T, p: ^Probes, turn_ms: i64) -> (Handle, ^State) {
-	h, status := open(.OpenAi, "", Control{ctx = p, cancelled = p_cancelled, revoked = p_revoked, now_ms = p_now, end_ms = turn_ms})
-	testing.expect_value(t, status, Open_Status.Ok)
-	st := state_of(rawptr(h))
+open_checked :: proc(p: ^Probes, turn_ms: i64, allocator: mem.Allocator) -> (Handle, ^State, bool) {
+	// lifetime: the calling test owns p and keeps it alive until release.
+	h, status := open(.OpenAi, "", Control{ctx = p, cancelled = p_cancelled, revoked = p_revoked, now_ms = p_now, end_ms = turn_ms}, allocator)
+	valid := status == .Ok && h != nil
+	st := state_of(rawptr(h)) if valid else nil
+	valid = valid && st != nil
+	if !valid {
+		if h != nil { release(&h) }
+		return nil, nil, false
+	}
 	st.native.slot = &local_slot
 	st.native.launch = p_launch
 	st.native.launch_ctx = p
+	return h, st, true
+}
+
+@(private = "file")
+open_with :: proc(t: ^testing.T, p: ^Probes, turn_ms: i64) -> (Handle, ^State) {
+	h, st, ok := open_checked(p, turn_ms, context.allocator)
+	testing.expect(t, ok)
 	return h, st
+}
+
+@(private = "file")
+fail_session_allocation :: proc(data: rawptr, mode: mem.Allocator_Mode, size, align: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	if mode == .Alloc { (^int)(data)^ += 1 }
+	return nil, .Out_Of_Memory
+}
+
+@(test)
+checked_open_refuses_allocation_failure :: proc(t: ^testing.T) {
+	p: Probes
+	attempts := 0
+	// lifetime: attempts belongs to this test and outlives open_checked.
+	h, st, ok := open_checked(&p, 90_000, mem.Allocator{procedure = fail_session_allocation, data = &attempts})
+	testing.expect(t, !ok && h == nil && st == nil)
+	testing.expect_value(t, attempts, 1)
+	testing.expect_value(t, p.launches + p.cancelled + p.revoked, 0)
 }
 
 @(private = "file")
@@ -106,6 +137,7 @@ perform_with_rejects_negative_limits_before_any_dial :: proc(t: ^testing.T) {
 	for l in ([?]http.Limits{{connect = -1}, {request = -1}, {idle = -1}}) {
 		p: Probes
 		h, _ := open_with(t, &p, 120_000)
+		if h == nil { return }
 		req := http.new_request(.GET, "https://api.openai.com/v1/responses")
 		req.limits = l
 		_, fail := http.perform_with(req, dialer(h))
@@ -122,6 +154,7 @@ perform_with_rejects_negative_limits_before_any_dial :: proc(t: ^testing.T) {
 perform_with_unsafe_normalized_limit_spends_one_dial_and_starts_nothing :: proc(t: ^testing.T) {
 	p: Probes
 	h, _ := open_with(t, &p, 120_000)
+	if h == nil { return }
 	defer release(&h)
 	req := http.new_request(.GET, "https://api.openai.com/v1/responses")
 	req.limits = {request = 60 * S + 1}
@@ -137,6 +170,7 @@ perform_with_unsafe_normalized_limit_spends_one_dial_and_starts_nothing :: proc(
 failed_preparation_leaves_a_terminal_session_with_a_fault :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 120_000)
+	if h == nil { return }
 	defer release(&h)
 	tg := target()
 	_, err, _ := dial_proc(st, &tg, {connect = 10 * S, request = 60 * S, idle = 60 * S})
@@ -170,6 +204,7 @@ caps_are_inclusive_and_one_nanosecond_more_is_unsafe :: proc(t: ^testing.T) {
 unsafe_limit_spends_one_dial_and_starts_nothing :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 120_000)
+	if h == nil { return }
 	defer release(&h)
 	first := target()
 	_, err, phase := dial_proc(st, &first, {connect = 10 * S + 1, request = 60 * S, idle = 60 * S})
@@ -190,6 +225,7 @@ unsafe_limit_spends_one_dial_and_starts_nothing :: proc(t: ^testing.T) {
 dial_without_a_reservation_never_launches_or_probes :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 120_000)
+	if h == nil { return }
 	defer release(&h)
 	tg := target()
 	// Nothing was reserved, so the dial fails closed at the claim and the
@@ -208,6 +244,7 @@ dial_without_a_reservation_never_launches_or_probes :: proc(t: ^testing.T) {
 production_without_launcher_fails_closed :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 120_000)
+	if h == nil { return }
 	defer release(&h)
 	st.native.launch = nil
 	tg := target()
@@ -222,6 +259,7 @@ production_without_launcher_fails_closed :: proc(t: ^testing.T) {
 dial_and_head_ends_follow_the_tighter_limit_and_turn :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 40_000) // turn of 40 s
+	if h == nil { return }
 	defer release(&h)
 	s := st.start_ns
 	e, ok := dial_end(st, {connect = 2 * S, request = 30 * S, idle = 30 * S})
@@ -243,6 +281,7 @@ dial_and_head_ends_follow_the_tighter_limit_and_turn :: proc(t: ^testing.T) {
 set_deadline_uses_the_supplied_end_clipped_to_the_turn :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 90_000)
+	if h == nil { return }
 	defer release(&h)
 	s := st.start_ns
 	head := s + 60 * SN
@@ -271,6 +310,7 @@ set_deadline_uses_the_supplied_end_clipped_to_the_turn :: proc(t: ^testing.T) {
 set_deadline_clamps_to_session_origin_and_turn_end :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 90_000)
+	if h == nil { return }
 	s := st.start_ns
 	turn := st.turn_end
 	testing.expect(t, s > 0)
@@ -298,6 +338,7 @@ set_deadline_clamps_to_session_origin_and_turn_end :: proc(t: ^testing.T) {
 		for probe in Probe {
 			q: Probes
 			sh, ss := open_secure(t, &q)
+			if sh == nil { return }
 			conn_set_deadline(ss, deadline)
 			testing.expect_value(t, ss.phase_end, ss.start_ns)
 			switch probe {
@@ -314,6 +355,7 @@ set_deadline_clamps_to_session_origin_and_turn_end :: proc(t: ^testing.T) {
 	for probe in Probe {
 		q: Probes
 		sh, ss := open_secure(t, &q)
+		if sh == nil { return }
 		ss.start_ns = tick_ns() + 30 * SN
 		ss.prev_ns = ss.start_ns
 		conn_set_deadline(ss, -5)
@@ -334,6 +376,7 @@ set_deadline_clamps_to_session_origin_and_turn_end :: proc(t: ^testing.T) {
 equality_expires_and_latches_fired :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 90_000)
+	if h == nil { return }
 	defer release(&h)
 	conn_set_deadline(st, tick_ns() + 30 * SN)
 	testing.expect_value(t, check(st), Op.Ok) // just before
@@ -349,6 +392,7 @@ equality_expires_and_latches_fired :: proc(t: ^testing.T) {
 next_operation_timeout_only_shortens :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 90_000)
+	if h == nil { return }
 	defer release(&h)
 	now := tick_ns()
 	conn_set_deadline(st, now + 5 * SN)
@@ -370,6 +414,7 @@ callback_delay_counts_and_slices_round_down :: proc(t: ^testing.T) {
 
 	p := Probes{delay_ms = 15}
 	h, st := open_with(t, &p, 90_000)
+	if h == nil { return }
 	defer release(&h)
 	conn_set_deadline(st, tick_ns() + 5 * MS_TO_NS) // the callback outlasts the phase
 	testing.expect_value(t, check(st), Op.Timeout)
@@ -380,6 +425,7 @@ callback_delay_counts_and_slices_round_down :: proc(t: ^testing.T) {
 @(private = "file")
 open_secure :: proc(t: ^testing.T, p: ^Probes) -> (Handle, ^State) {
 	h, st := open_with(t, p, 90_000)
+	if st == nil { return nil, nil }
 	st.sess.stage = .Secure
 	return h, st
 }
@@ -396,6 +442,7 @@ expect_latched :: proc(t: ^testing.T, h: Handle, fault: Fault, fired: bool, loc 
 passing_now_returns_the_checked_reading :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_secure(t, &p)
+	if h == nil { return }
 	defer release(&h)
 	now := conn_now(st)
 	testing.expect_value(t, now, st.prev_ns)
@@ -412,6 +459,7 @@ now_and_fired_latch_phase_expiry :: proc(t: ^testing.T) {
 	for use_now in ([?]bool{false, true}) {
 		p: Probes
 		h, st := open_secure(t, &p)
+		if h == nil { return }
 		conn_set_deadline(st, st.prev_ns)
 		if use_now {
 			testing.expect(t, conn_now(st) >= st.phase_end)
@@ -428,6 +476,7 @@ now_and_fired_latch_turn_expiry :: proc(t: ^testing.T) {
 	for use_now in ([?]bool{false, true}) {
 		p: Probes
 		h, st := open_secure(t, &p)
+		if h == nil { return }
 		st.turn_end = st.prev_ns
 		if use_now {
 			testing.expect(t, conn_now(st) >= st.turn_end)
@@ -445,6 +494,7 @@ now_and_fired_latch_operation_expiry :: proc(t: ^testing.T) {
 	for use_now in ([?]bool{false, true}) {
 		p: Probes
 		h, st := open_secure(t, &p)
+		if h == nil { return }
 		testing.expect_value(t, check(st), Op.Ok)
 		st.op_end = st.prev_ns
 		if use_now {
@@ -464,6 +514,7 @@ now_and_fired_latch_a_clock_fault :: proc(t: ^testing.T) {
 	for use_now in ([?]bool{false, true}) {
 		p: Probes
 		h, st := open_secure(t, &p)
+		if h == nil { return }
 		ahead := tick_ns() + 30 * SN
 		st.prev_ns = ahead
 		if use_now {
@@ -482,6 +533,7 @@ now_and_fired_latch_a_clock_fault :: proc(t: ^testing.T) {
 now_and_fired_only_observe_before_secure :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_with(t, &p, 90_000)
+	if h == nil { return }
 	defer release(&h)
 	before := st.sess.stage
 	testing.expect(t, before != .Secure)
@@ -511,6 +563,7 @@ now_and_fired_keep_the_stop_precedence :: proc(t: ^testing.T) {
 		for use_now in ([?]bool{false, true}) {
 			p := Probes{cancel_from = 1 if row.cancel else 0, revoke_from = 1 if row.revoke else 0}
 			h, st := open_secure(t, &p)
+			if h == nil { return }
 			st.phase_end = st.prev_ns
 			if row.turn { st.turn_end = st.prev_ns }
 			if use_now {
@@ -535,6 +588,7 @@ reentrant_now_and_fired_never_probe :: proc(t: ^testing.T) {
 	for use_now in ([?]bool{false, true}) {
 		p: Probes
 		h, st := open_secure(t, &p)
+		if h == nil { return }
 		st.phase_end = st.prev_ns
 		st.busy = true
 		if use_now {
@@ -554,6 +608,7 @@ reentrant_now_and_fired_never_probe :: proc(t: ^testing.T) {
 close_before_expiry_stays_secure_and_is_only_observed :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_secure(t, &p)
+	if h == nil { return }
 	defer release(&h)
 	conn_close(st)
 	st.phase_end = st.prev_ns // passes only after the close
@@ -569,11 +624,20 @@ close_before_expiry_stays_secure_and_is_only_observed :: proc(t: ^testing.T) {
 @(private = "file")
 open_reader :: proc(t: ^testing.T, p: ^Probes) -> (Handle, ^State) {
 	h, st := open_secure(t, p)
+	if st == nil { return nil, nil }
 	tls := &st.native.tls
 	tls.ctx = SSLCreateContext(nil, SSL_CLIENT_SIDE, SSL_STREAM_TYPE)
-	testing.expect(t, tls.ctx != nil)
-	testing.expect_value(t, SSLSetIOFuncs(tls.ctx, tls_io_read, tls_io_write), i32(0))
-	testing.expect_value(t, SSLSetConnection(tls.ctx, st), i32(0))
+	if tls.ctx == nil {
+		testing.expect(t, false)
+		release(&h)
+		return nil, nil
+	}
+	io_ok := SSLSetIOFuncs(tls.ctx, tls_io_read, tls_io_write) == 0
+	testing.expect(t, io_ok)
+	if !io_ok { release(&h); return nil, nil }
+	connection_ok := SSLSetConnection(tls.ctx, st) == 0
+	testing.expect(t, connection_ok)
+	if !connection_ok { release(&h); return nil, nil }
 	return h, st
 }
 
@@ -590,6 +654,7 @@ read_nothing :: proc(t: ^testing.T, st: ^State, want := http.Io_Status.Error, lo
 failed_native_read_without_a_stop_is_an_io_fault :: proc(t: ^testing.T) {
 	p: Probes
 	h, st := open_reader(t, &p)
+	if h == nil { return }
 	defer release(&h)
 	read_nothing(t, st)
 	expect_latched(t, h, .Policy, false)
@@ -612,6 +677,7 @@ stop_seen_after_native_read_wins_over_its_result :: proc(t: ^testing.T) {
 	for row in rows {
 		p := row.probes
 		h, st := open_reader(t, &p)
+		if h == nil { return }
 		if row.expires { conn_set_deadline(st, tick_ns() + 200 * MS_TO_NS) }
 		read_nothing(t, st, .Timeout if row.expires else .Error)
 		testing.expect_value(t, p.cancelled, 2)
@@ -665,38 +731,123 @@ p_write :: proc "c" (ctx: rawptr, data: rawptr, n: uint, processed: ^uint) -> i3
 	return s.steps[i].rc
 }
 
+// The write operation returns the errno captured immediately after a failed write.
+@(private = "file")
+Fill_Write :: proc(ctx: rawptr, fd: i32, data: rawptr, size: int) -> (int, i32)
+
+@(private = "file")
+native_fill_write :: proc(ctx: rawptr, fd: i32, data: rawptr, size: int) -> (int, i32) {
+	n := posix.write(posix.FD(fd), ([^]u8)(data), uint(size))
+	if n < 0 { return int(n), c_errno_loc()^ }
+	return int(n), 0
+}
+
+@(private = "file")
+fill_pipe :: proc(fd: i32, ctx: rawptr, write: Fill_Write) -> bool {
+	fill: [4096]u8
+	budget := 65536
+	for size := len(fill); size > 0 && budget > 0; size /= 2 {
+		for budget > 0 {
+			budget -= 1
+			n, err := write(ctx, fd, raw_data(fill[:]), size)
+			if n > 0 { continue }
+			if n == 0 { return false }
+			if err == EINTR { continue }
+			if err == EAGAIN {
+				if size == 1 { return true }
+				break
+			}
+			return false
+		}
+	}
+	return false
+}
+
+@(private = "file")
+Fill_Record :: struct { calls: int, mode: int, bad: bool, sizes: [14]int }
+
+@(private = "file")
+record_fill :: proc(ctx: rawptr, fd: i32, data: rawptr, size: int) -> (int, i32) {
+	r := (^Fill_Record)(ctx)
+	r.calls += 1
+	if r.calls > 65536 { r.bad = true; return -1, 0 }
+	if fd != 7 || data == nil || size < 1 || size > 4096 { r.bad = true; return -1, 0 }
+	if r.calls <= len(r.sizes) { r.sizes[r.calls - 1] = size }
+	switch r.mode {
+	case 0: // One short write, then would-block at every size.
+		if r.calls == 1 { return 1, 0 }
+		return -1, EAGAIN
+	case 1: return 0, 0
+	case 2: return -1, 0
+	case 3: return -1, EINTR
+	case 4: return 1, 0
+	}
+	return -1, 0
+}
+
+@(test)
+pipe_fill_requires_smallest_would_block_and_a_finite_budget :: proc(t: ^testing.T) {
+	for mode in 0 ..= 4 {
+		r := Fill_Record{mode = mode}
+		// lifetime: this test owns r for the synchronous fill operation.
+		ok := fill_pipe(7, &r, record_fill)
+		want_calls := 14 if mode == 0 else 1
+		if mode >= 3 { want_calls = 65536 }
+		testing.expect(t, ok == (mode == 0) && r.calls == want_calls && !r.bad)
+		if mode == 0 {
+			want := [?]int{4096, 4096, 2048, 1024, 512, 256, 128, 64, 32, 16, 8, 4, 2, 1}
+			for size, i in want { testing.expect_value(t, r.sizes[i], size) }
+		}
+	}
+}
+
 // A session that passes the write guard, with the write end of a nonblocking
 // pipe as its descriptor. The script replaces the context and the launcher
 // context, which the loop only hands through.
 @(private = "file")
-open_writer :: proc(t: ^testing.T, p: ^Probes, s: ^Write_Script, full: bool) -> (h: Handle, st: ^State, peer: i32) {
-	h, st = open_secure(t, p)
+open_writer :: proc(t: ^testing.T, p: ^Probes, s: ^Write_Script, full: bool) -> (Handle, ^State, i32, bool) {
+	// lifetime: p and s belong to the calling test and outlive close_writer.
+	h, st := open_with(t, p, 90_000)
+	if st == nil { return {}, nil, -1, false }
+	fds := [2]posix.FD{-1, -1}
+	if posix.pipe(&fds) != .OK { release(&h); return {}, nil, -1, false }
+	peer, writer := i32(fds[0]), i32(fds[1])
+	flags := c_fcntl(writer, F_GETFL, 0)
+	configured := flags >= 0 && c_fcntl(writer, F_SETFL, flags | O_NONBLOCK) >= 0
+	confirmed := c_fcntl(writer, F_GETFL, 0) if configured else -1
+	if !configured || confirmed < 0 || (confirmed & O_NONBLOCK) == 0 {
+		peer_closed := c_close(peer) == 0
+		writer_closed := c_close(writer) == 0
+		testing.expect(t, peer_closed && writer_closed)
+		release(&h)
+		return {}, nil, -1, false
+	}
+	if full && !fill_pipe(writer, nil, native_fill_write) {
+		peer_closed := c_close(peer) == 0
+		writer_closed := c_close(writer) == 0
+		testing.expect(t, peer_closed && writer_closed)
+		release(&h)
+		return {}, nil, -1, false
+	}
+	st.sess.stage = .Secure
 	st.sess.pin_set = true
 	st.sess.dials = 1
 	st.sess.connects = 1
-	fds: [2]posix.FD
-	testing.expect(t, posix.pipe(&fds) == .OK)
-	peer = i32(fds[0])
-	st.native.fd = i32(fds[1])
-	testing.expect(t, c_fcntl(st.native.fd, F_SETFL, O_NONBLOCK) >= 0)
-	if full {
-		fill: [4096]u8
-		for size := len(fill); size > 0; size /= 2 {
-			for posix.write(fds[1], raw_data(fill[:]), uint(size)) > 0 {}
-		}
-	}
+	st.native.fd = writer
 	st.native.launch_ctx = s
 	st.native.tls.ctx = st
-	return
+	return h, st, peer, true
 }
 
 // The context is not a CF object, so it is cleared before release.
 @(private = "file")
-close_writer :: proc(h: ^Handle, st: ^State, peer: i32) {
+close_writer :: proc(t: ^testing.T, h: ^Handle, st: ^State, peer: i32) {
 	st.native.tls.ctx = nil
 	st.native.launch_ctx = nil
+	conn_close(st)
+	testing.expect(t, !st.facts.cleanup_failed)
 	release(h)
-	c_close(peer)
+	testing.expect(t, c_close(peer) == 0)
 }
 
 @(private = "file")
@@ -706,8 +857,10 @@ write_buf: [TLS_WRITE_CHUNK + 512]u8
 tls_write_hands_over_at_most_one_record :: proc(t: ^testing.T) {
 	p: Probes
 	s := Write_Script{steps = {0 = {0, TLS_WRITE_CHUNK}}}
-	h, st, peer := open_writer(t, &p, &s, false)
-	defer close_writer(&h, st, peer)
+	h, st, peer, ok := open_writer(t, &p, &s, false)
+	testing.expect(t, ok)
+	if !ok { return }
+	defer close_writer(t, &h, st, peer)
 	n, op := tls_write_loop(st, write_buf[:], p_write)
 	testing.expect_value(t, n, TLS_WRITE_CHUNK)
 	testing.expect_value(t, op, Op.Ok)
@@ -723,7 +876,9 @@ tls_write_flushes_accepted_bytes_without_resending_them :: proc(t: ^testing.T) {
 	for accepted in ([?]uint{TLS_WRITE_CHUNK, 100}) {
 		p: Probes
 		s := Write_Script{steps = {0 = {ERR_WOULD_BLOCK, accepted}, 1 = {ERR_WOULD_BLOCK, 0}, 2 = {0, 0}}}
-		h, st, peer := open_writer(t, &p, &s, false)
+		h, st, peer, ok := open_writer(t, &p, &s, false)
+		testing.expect(t, ok)
+		if !ok { return }
 		n, op := tls_write_loop(st, write_buf[:], p_write)
 		testing.expect_value(t, n, int(accepted))
 		testing.expect_value(t, op, Op.Ok)
@@ -737,7 +892,7 @@ tls_write_flushes_accepted_bytes_without_resending_them :: proc(t: ^testing.T) {
 		// Three attempts and two waits, each wait checking before and after.
 		testing.expect_value(t, p.cancelled, 7)
 		testing.expect_value(t, p.revoked, 7)
-		close_writer(&h, st, peer)
+		close_writer(t, &h, st, peer)
 	}
 }
 
@@ -745,8 +900,10 @@ tls_write_flushes_accepted_bytes_without_resending_them :: proc(t: ^testing.T) {
 tls_write_retries_the_same_bytes_when_none_were_accepted :: proc(t: ^testing.T) {
 	p: Probes
 	s := Write_Script{steps = {0 = {ERR_WOULD_BLOCK, 0}, 1 = {0, TLS_WRITE_CHUNK}}}
-	h, st, peer := open_writer(t, &p, &s, false)
-	defer close_writer(&h, st, peer)
+	h, st, peer, ok := open_writer(t, &p, &s, false)
+	testing.expect(t, ok)
+	if !ok { return }
+	defer close_writer(t, &h, st, peer)
 	n, op := tls_write_loop(st, write_buf[:], p_write)
 	testing.expect_value(t, n, TLS_WRITE_CHUNK)
 	testing.expect_value(t, op, Op.Ok)
@@ -767,7 +924,9 @@ tls_write_reports_first_call_progress_without_a_flush :: proc(t: ^testing.T) {
 	for row in rows {
 		p: Probes
 		s := Write_Script{steps = {0 = {0, row.accepted}}}
-		h, st, peer := open_writer(t, &p, &s, false)
+		h, st, peer, ok := open_writer(t, &p, &s, false)
+		testing.expect(t, ok)
+		if !ok { return }
 		n, op := tls_write_loop(st, write_buf[:row.offered], p_write)
 		testing.expect_value(t, n, int(row.accepted))
 		testing.expect_value(t, op, Op.Ok)
@@ -776,7 +935,7 @@ tls_write_reports_first_call_progress_without_a_flush :: proc(t: ^testing.T) {
 		testing.expect(t, s.data[0] == rawptr(&write_buf[0]))
 		testing.expect_value(t, st.sess.writes, u32(1))
 		testing.expect(t, st.sess.stage == .Secure && st.sess.fault == .None)
-		close_writer(&h, st, peer)
+		close_writer(t, &h, st, peer)
 	}
 }
 
@@ -808,7 +967,9 @@ tls_write_stop_during_flush_wins_and_is_terminal :: proc(t: ^testing.T) {
 	for row in rows {
 		p := row.probes
 		s := Write_Script{steps = {0 = {ERR_WOULD_BLOCK, 100}, 1 = {ERR_WOULD_BLOCK, 0}, 2 = {ERR_WOULD_BLOCK, 0}, 3 = {ERR_WOULD_BLOCK, 0}}}
-		h, st, peer := open_writer(t, &p, &s, row.full)
+		h, st, peer, ok := open_writer(t, &p, &s, row.full)
+		testing.expect(t, ok)
+		if !ok { return }
 		end := tick_ns() + 100 * MS_TO_NS
 		switch row.expiry {
 		case .None:
@@ -832,7 +993,7 @@ tls_write_stop_during_flush_wins_and_is_terminal :: proc(t: ^testing.T) {
 		rn, rs := conn_read(st, write_buf[:])
 		testing.expect(t, rn == 0 && rs == .Error)
 		testing.expect_value(t, s.calls, calls)
-		close_writer(&h, st, peer)
+		close_writer(t, &h, st, peer)
 	}
 }
 
@@ -840,8 +1001,10 @@ tls_write_stop_during_flush_wins_and_is_terminal :: proc(t: ^testing.T) {
 tls_write_guard_runs_before_every_flush :: proc(t: ^testing.T) {
 	p: Probes
 	s := Write_Script{steps = {0 = {ERR_WOULD_BLOCK, 100}, 1 = {0, 0}}, drop_pin = true}
-	h, st, peer := open_writer(t, &p, &s, false)
-	defer close_writer(&h, st, peer)
+	h, st, peer, ok := open_writer(t, &p, &s, false)
+	testing.expect(t, ok)
+	if !ok { return }
+	defer close_writer(t, &h, st, peer)
 	n, op := tls_write_loop(st, write_buf[:], p_write)
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, op, Op.Failed)
@@ -867,18 +1030,22 @@ tls_write_contract_violations_fail_closed :: proc(t: ^testing.T) {
 	for row in rows {
 		p: Probes
 		s := Write_Script{steps = {0 = row.first, 1 = row.second}}
-		h, st, peer := open_writer(t, &p, &s, false)
+		h, st, peer, ok := open_writer(t, &p, &s, false)
+		testing.expect(t, ok)
+		if !ok { return }
 		n, op := tls_write_loop(st, write_buf[:], p_write)
 		testing.expect_value(t, n, 0)
 		testing.expect_value(t, op, Op.Failed)
 		testing.expect_value(t, s.calls, row.calls)
-		close_writer(&h, st, peer)
+		close_writer(t, &h, st, peer)
 	}
 
 	p: Probes
 	s: Write_Script
-	h, st, peer := open_writer(t, &p, &s, false)
-	defer close_writer(&h, st, peer)
+	h, st, peer, ok := open_writer(t, &p, &s, false)
+	testing.expect(t, ok)
+	if !ok { return }
+	defer close_writer(t, &h, st, peer)
 	_, op := tls_write_loop(st, write_buf[:0], p_write)
 	testing.expect_value(t, op, Op.Failed)
 	_, op = tls_write_loop(st, write_buf[:], nil)
@@ -891,8 +1058,10 @@ tls_write_contract_violations_fail_closed :: proc(t: ^testing.T) {
 tls_write_stop_wins_over_a_fatal_result :: proc(t: ^testing.T) {
 	p := Probes{cancel_from = 2}
 	s := Write_Script{steps = {0 = {ERR_CLOSED_ABORT, 0}}}
-	h, st, peer := open_writer(t, &p, &s, false)
-	defer close_writer(&h, st, peer)
+	h, st, peer, ok := open_writer(t, &p, &s, false)
+	testing.expect(t, ok)
+	if !ok { return }
+	defer close_writer(t, &h, st, peer)
 	n, op := tls_write_loop(st, write_buf[:], p_write)
 	testing.expect_value(t, n, 0)
 	testing.expect_value(t, op, Op.Cancelled)
