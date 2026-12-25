@@ -102,6 +102,17 @@ inflated size. `noko web` (`odin/connectors/web`,
 [noko-web-fetch.md](noko-web-fetch.md)) is that reader; reuse it rather than
 write a second one.
 
+## An address the user typed
+
+`Options.endpoint` opens a client for one authority that the user named, such as
+a trace collector (`noko-otlp-traces.md`). Make it with
+`transport.endpoint_of(url)`. The client reaches that authority and nothing
+else: private addresses and any port are allowed, plain `http` only to a
+loopback literal, and a redirect to another authority is refused. It takes no
+credential and excludes `hosts` and `any_host`. The zero `Endpoint` reaches
+nothing. Never fill it from anything but the user's own input: a service or a
+page must not choose the address.
+
 ## Checklist
 
 - No secret in a URL, argument, environment variable, log line or error.

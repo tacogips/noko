@@ -11,6 +11,7 @@ import ms "../modelswitch"
 import ph "../planhost"
 import rs "../runstate"
 import st "../runstore"
+import tm "../telemetry"
 import "core:mem"
 
 Operation :: enum u8 {
@@ -367,6 +368,9 @@ Platform :: struct {
 	before_create: proc(ctx: rawptr, device, inode: u64) -> bool,
 	// Launch-only: called once right after the host directory was created.
 	after_create:  proc(ctx: rawptr),
+	// Coordinator thread only; the clock callback's copy of this struct never
+	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
+	trace: ^tm.Recorder,
 }
 
 report_error :: proc "contextless" (out: ^Report, code: string) {

@@ -117,12 +117,15 @@ process_main :: proc(verb: string, tail: []string) -> int {
 		return 2
 	case .Ok:
 	}
+	trace: Trace
+	trace_open(&trace, req, &platform)
 	out: Report
 	when RUNHOST_DRIVER {driver_evidence_begin()}
 	// Only this entry may observe a historical profile run.
 	_ = execute_with(req, platform, context.allocator, &out, nil, true)
 	code := render_report(&out, platform, context.allocator)
 	when RUNHOST_DRIVER {driver_evidence_end()}
+	trace_close(&trace, &out, platform)
 	return code
 }
 
@@ -133,9 +136,13 @@ process_main :: proc(verb: string, tail: []string) -> int {
 catalog_main :: proc(req: Request, host: ^Catalog_Host) -> int {
 	fr.native_ignore_sigpipe()
 	platform := native_platform()
+	trace: Trace
+	trace_open(&trace, req, &platform)
 	out: Report
 	_ = execute_catalog(req, host, platform, context.allocator, &out)
-	return render_report(&out, platform, context.allocator)
+	code := render_report(&out, platform, context.allocator)
+	trace_close(&trace, &out, platform)
+	return code
 }
 
 // `noko workflow model inspect|set ...`: tail is argv after `model`. Sole

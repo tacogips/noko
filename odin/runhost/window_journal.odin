@@ -415,6 +415,7 @@ window_journal_append :: proc(j: ^Window_Journal, record: rs.Record) -> Adv {
 	prev := s.stamp
 	result, successor := st.window_append(&s.owner, s.token, s.stamp, s.head, s.binding, record.event, record, journal_validate, j, s.scratch)
 	if result.status.reason == .None {
+		trace_record(s, record)
 		return journal_install(j, successor, record.event.op)
 	}
 	rs.window_cache_clear(sc)

@@ -214,6 +214,7 @@ do_append :: proc(
 		s.head = s.scratch
 		s.scratch = old_head
 		s.stamp = successor
+		trace_record(s, record)
 		when RUNHOST_DRIVER {
 			cut_point("cut_after_append", cut.op, cut.attempt, cut.revision)
 		}

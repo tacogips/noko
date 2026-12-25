@@ -56,8 +56,9 @@ resolve :: proc(ctx: ^Hop_Ctx, host: string, l: ^Lookup, deadline: i64) -> Code 
 	if l.n > MAX_ADDRESSES {return .Address_Refused}
 	if l.n == 0 {return .Resolution}
 	when MUTANT != "address_unchecked" {
+		// The user typed the address of an endpoint client; private is normal there.
 		for i in 0 ..< l.n {
-			if !address_public(l.out[i]) {return .Address_Refused}
+			if ctx.client.options.endpoint == nil && !address_public(l.out[i]) {return .Address_Refused}
 		}
 	}
 	return .None
@@ -150,6 +151,9 @@ dial :: proc(user: rawptr, t: ^http.Target, l: http.Limits) -> (http.Conn, http.
 		lookup.out[0] = ipv4(grant.address[0], grant.address[1], grant.address[2], grant.address[3])
 		lookup.n = 1
 		port = grant.port
+	case ctx.client.options.endpoint != nil && t.kind != .Dns:
+		lookup.out[0] = literal_address(t)
+		lookup.n = 1
 	case !t.tls:
 		return refuse(ctx, .Host_Refused, .Policy_Denied)
 	case:

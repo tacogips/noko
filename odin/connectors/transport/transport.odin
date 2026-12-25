@@ -53,6 +53,7 @@ Options :: struct {
 	hosts:    []string, // lower-case names the client may contact, borrowed
 	any_host: bool, // public web reader; credentials are then refused
 	test:     ^Test_Setup,
+	endpoint: ^Endpoint, // borrowed until client_close; excludes hosts and any_host
 }
 
 @(private)
@@ -91,6 +92,7 @@ wipe_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, 
 client_open :: proc(c: ^Client, o: Options, allocator := context.allocator) -> Code {
 	c^ = {}
 	if !SUPPORTED {return .Unsupported}
+	if o.endpoint != nil && (len(o.hosts) != 0 || o.any_host) {return .Invalid_Request}
 	for h in o.hosts {
 		if len(h) == 0 || len(h) > MAX_HOST {return .Invalid_Request}
 		for i in 0 ..< len(h) {
@@ -408,6 +410,7 @@ grant_match :: proc(c: ^Client, a: ^Authority) -> ^Test_Grant {
 
 @(private)
 host_allowed :: proc(c: ^Client, a: ^Authority, kind: http.Host_Kind) -> bool {
+	if e := c.options.endpoint; e != nil {return same_authority(a, &e.authority)}
 	listed := c.options.any_host
 	for h in c.options.hosts {
 		if h == authority_host(a) {listed = true}
@@ -455,7 +458,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 		if reserved_header(h.name, credential_header) {return {}, {code = .Invalid_Request}}
 	}
 	if has_credential {
-		if c.options.any_host || !http.is_token(credential.header) || !valid_value(credential.prefix) ||
+		if c.options.any_host || c.options.endpoint != nil || !http.is_token(credential.header) || !valid_value(credential.prefix) ||
 		   !secret.visible(secret.expose(credential.value)) || credential.value == nil ||
 		   !authority_named(credential.host, &stated) {
 			return {}, {code = .Invalid_Request}

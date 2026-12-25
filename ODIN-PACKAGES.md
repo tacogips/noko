@@ -63,3 +63,12 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+## Run traces
+
+`odin/telemetry` judges the trace variables, records bounded spans and encodes
+OTLP/HTTP JSON; it does no IO. `telemetry/export` sends them to the one address
+the user typed through `connectors/transport`. `runhost` maps each committed
+record to a span (`trace.odin`) and sends once after the result was printed.
+See `docs/migration/noko-otlp-traces.md`; `mise run verify:otlp-traces` is the
+gate.
