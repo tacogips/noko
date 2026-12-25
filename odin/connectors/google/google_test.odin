@@ -546,6 +546,7 @@ a_replacement_is_left_alone :: proc(t: ^testing.T) {
 	testing.expect_value(t, revoke_seen(&env, "work", rejected, .Sign_In_Again), Status.Replaced)
 	testing.expect_value(t, told, Told{})
 	testing.expect_value(t, record(t, &env), second)
+	testing.expect(t, !env.unidentified) // a known replacement, so running again helps
 
 	// Sending needs the role and the scope itself on the record that answers.
 	SEND :: P + "gmail.send"
@@ -568,6 +569,113 @@ a_replacement_is_left_alone :: proc(t: ^testing.T) {
 
 	testing.expect_value(t, revoke_seen(&env, "work", record(t, &env), .Ok), Status.Ok)
 	testing.expect_value(t, told, Told{lines = 1, posts = 1})
+}
+
+// A sign-in that has its tokens and has not stored them: new tokens for
+// gmail.readonly, asked for Gmail and Docs, so that Docs is missing.
+@(private = "file")
+exchanged :: proc(s: ^Sign_In, env: ^Env, config: ^Client_Config) -> bool {
+	s^ = {env = env, account = "work", config = config, phase = .Exchanged, expires_at = 500}
+	read, aok, kok: bool
+	s.seen, read = read_seen(env, "work")
+	expect_need(s, {.Gmail, .Reader})
+	expect_need(s, {.Docs, .Reader})
+	s.tokens.access, aok = secret.make_secret("canary-new-access")
+	s.tokens.refresh_key, kok = secret.make_secret("canary-new-refresh")
+	scopes, err := strings.clone(P + "gmail.readonly")
+	s.tokens.scopes = scopes
+	return read && aok && kok && err == nil
+}
+
+// A shortage of memory while the result is prepared leaves the earlier sign-in
+// byte for byte, and the retry publishes one whole partial result. A record
+// without a login is left alone and marked for the advice that helps.
+@(test)
+consent_keeps_the_record_until_it_can_report :: proc(t: ^testing.T) {
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	store := &fixture.store
+	told: Told
+	env := Env {
+		store = store,
+		ctx = &told,
+		say = proc(ctx: rawptr, line: string) {(^Told)(ctx).lines += 1},
+		post = proc(env: ^Env, url: string, form: []u8) -> Post_Result {
+			(^Told)(env.ctx).posts += 1
+			return {status = 200}
+		},
+	}
+	config := Client_Config{client_id = "new-client", path = "/"}
+	access, aok := secret.make_secret("canary-old-access", context.temp_allocator)
+	key, kok := secret.make_secret("canary-old-refresh", context.temp_allocator)
+	if !testing.expect(t, aok && kok) {return}
+	old := auth.Grant{scopes = P + "gmail.modify", client_id = "old-client", access = access, refresh_key = key, expires_at = 100}
+	_, pst := auth.put(store, SERVICE, "work", old)
+	if !testing.expect_value(t, pst, auth.Status.Ok) {return}
+	path := strings.concatenate({fixture.root, "/store/google/work.cred"}, context.temp_allocator)
+	stored :: proc(path: string) -> string {
+		data, err := os.read_entire_file(path, context.temp_allocator)
+		return err == nil ? string(data) : ""
+	}
+	before := stored(path)
+	if !testing.expect(t, before != "") {return}
+	first, ist := auth.inspect(store, SERVICE, "work", context.temp_allocator)
+	testing.expect_value(t, ist, auth.Status.Ok)
+
+	// The missing list, then the granted text.
+	for fail_at in 1 ..= 2 {
+		s: Sign_In
+		defer signin_end(&s)
+		if !testing.expect(t, exchanged(&s, &env, &config)) {return}
+		f := Failing{backing = context.allocator, fail_at = fail_at}
+		out: Result
+		context.allocator = failing_allocator(&f)
+		st := signin_store(&s, &out)
+		context.allocator = f.backing
+		testing.expect_value(t, st, Status.Memory)
+		testing.expect_value(t, f.calls, fail_at)
+		testing.expect(t, out.granted == "" && out.missing == nil && out.expires_at == 0)
+		testing.expect(t, stored(path) == before)
+	}
+
+	retry: Sign_In
+	defer signin_end(&retry)
+	if !testing.expect(t, exchanged(&retry, &env, &config)) {return}
+	out: Result
+	defer result_destroy(&out)
+	testing.expect_value(t, signin_store(&retry, &out), Status.Partial)
+	testing.expect_value(t, out.granted, P + "gmail.readonly")
+	testing.expect_value(t, out.expires_at, i64(500))
+	if testing.expect_value(t, len(out.missing), 1) {
+		testing.expect_value(t, out.missing[0], Need{.Docs, .Reader})
+	}
+	after, ast := auth.inspect(store, SERVICE, "work", context.temp_allocator)
+	testing.expect_value(t, ast, auth.Status.Ok)
+	testing.expect_value(t, after.generation, first.generation + 1)
+	testing.expect_value(t, after.scopes, P + "gmail.readonly")
+
+	// The same record in the first format, which names no login.
+	current := stored(path)
+	line := strings.index(current, "\nlogin ")
+	if !testing.expect(t, line > 0 && strings.has_prefix(current, "noko-credential 2\n")) {return}
+	rest := current[line + 1:]
+	unnamed := strings.concatenate({"noko-credential 1\n", current[len("noko-credential 2\n"):line + 1], rest[strings.index_byte(rest, '\n') + 1:]}, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file(path, transmute([]u8)unnamed) == nil) {return}
+
+	guarded: Sign_In
+	defer signin_end(&guarded)
+	if !testing.expect(t, exchanged(&guarded, &env, &config)) {return}
+	none: Result
+	testing.expect_value(t, signin_store(&guarded, &none), Status.Changed)
+	testing.expect(t, env.unidentified)
+	testing.expect(t, stored(path) == unnamed)
+	env.unidentified = false
+	testing.expect_value(t, revoke_seen(&env, "work", {.Active, after.generation, {}}, .Ok), Status.Replaced)
+	testing.expect(t, env.unidentified)
+	testing.expect_value(t, told, Told{})
+	testing.expect(t, stored(path) == unnamed)
 }
 
 @(private = "file")
@@ -652,4 +760,8 @@ messages_name_the_command :: proc(t: ^testing.T) {
 		message(&b, row.status, "work", row.needs)
 		testing.expect_value(t, strings.to_string(b), row.want)
 	}
+	b := strings.builder_make()
+	defer strings.builder_destroy(&b)
+	unidentified_message(&b, "work", {{.Gmail, .Reader}})
+	testing.expect_value(t, strings.to_string(b), `The saved sign-in of "work" has no login identity, because an earlier noko wrote it, so noko cannot tell whether it is the one this command started with. It was left unchanged, and another try gives the same answer. Check the account: noko google auth accounts. Then remove the local copy: noko google auth logout --account work. Then sign in again: noko google auth login --account work --service gmail:reader. Logout does not end the access that Google granted: noko stays listed at https://myaccount.google.com/permissions`)
 }

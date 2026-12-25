@@ -31,7 +31,7 @@ base = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(base)
 
 require, equal, reply, json_reply, bearer = base.require, base.equal, base.reply, base.json_reply, base.bearer
-credit, exited = base.credit, base.exited
+credit, exited, status_line = base.credit, base.exited, base.status_line
 encoded, PROCESS_LIMIT, BASE, GMAIL = base.encoded, base.PROCESS_LIMIT, base.BASE, base.GMAIL
 
 P = "https://www.googleapis.com/auth/"
@@ -46,6 +46,7 @@ ORIGINAL = (b"From: author@example.test\r\nDate: Thu, 1 Jan 1970 00:00:00 +0000\
 QUOTED = ("Text\n\n---------- Forwarded message ----------\nFrom: author@example.test\n"
           "Date: Thu, 1 Jan 1970 00:00:00 +0000\nSubject: Topic\n\n> Quoted original\n")
 DRAFT = {"id": "r1", "message": {"id": "m9", "threadId": "t9", "labelIds": ["DRAFT"]}}
+UPDATED = {**DRAFT, "id": "d1"}
 SENT = {"id": "m9", "threadId": "t9", "labelIds": ["SENT"]}
 PERMISSION_LINE = ("noko gmail: Sending needs your permission. Add --allow-send, or make a draft with: "
                    "noko gmail draft create.\n")
@@ -229,12 +230,12 @@ def draft_create(c):
 def draft_change(c):
     c.put(scopes=DRAFTER)
     mail = c.mail_file()
-    c.script = lambda request: json_reply(DRAFT)
+    c.script = lambda request: json_reply(UPDATED)
     ran = c.observe("draft", "update", "--id", "d1", "--mail", mail)
     target = [(r["method"], r["path"]) for r in c.gmail.requests]
     credit(target == [("PUT", BASE + "drafts/d1")],
            {"draft_change/update/target": lambda: target == [("POST", BASE + "drafts/send")]}, "update target")
-    equal(c.answered(ran), DRAFT, "update")
+    equal(c.answered(ran), UPDATED, "update")
     request = c.gmail.requests[-1]
     equal(raw_of(request, True), (plain_message(), {}), "update body")
     c.script = lambda request: reply(204, unframed=True)
@@ -242,6 +243,29 @@ def draft_change(c):
     request = c.gmail.requests[-1]
     equal((request["method"], request["path"], request["body"]), ("DELETE", BASE + "drafts/d1", b""), "delete")
     equal(len(c.gmail.requests), 2, "one request each")
+    update_receipts(c, mail)
+
+
+def update_receipts(c, mail):
+    """Only a receipt for the draft that was named is printed, after a JSON
+    write and after an upload. Nothing is written twice."""
+    big, _ = sized_mail(MAX_JSON_MIME + 1)
+    session = "https://gmail.googleapis.com" + UPLOAD + "drafts/d1?uploadType=resumable&upload_id=canary-update"
+    nameless = {key: value for key, value in DRAFT.items() if key != "id"}
+    for path, opening, target in (
+            (mail, [], BASE + "drafts/d1"),
+            (c.mail_file(big, "big.json"), [opened(c, session)], UPLOAD + "drafts/d1?uploadType=resumable")):
+        for answer in (UPDATED, nameless, DRAFT):
+            before = len(c.gmail.requests)
+            script_of(c, *opening, json_reply(answer))
+            ran = c.observe("draft", "update", "--id", "d1", "--mail", path)
+            if answer is UPDATED:
+                equal(c.answered(ran), UPDATED, "the named draft")
+            else:
+                equal(c.refusal(ran, "bad_response", 5), UNREAD_LINE, "line")
+            new = c.gmail.requests[before:]
+            equal([r["method"] for r in new], ["PUT"] * (len(opening) + 1), "no extra write")
+            equal(new[0]["path"], target, "target")
 
 
 def draft_reads(c):
@@ -385,7 +409,9 @@ def drafts_never_send(c):
         if request["method"] == "DELETE":
             return reply(204, unframed=True)
         if request["method"] != "GET":
-            return json_reply(DRAFT)
+            # An update, also the seeded one that sends, is answered for its draft.
+            updates = request["path"] in (BASE + "drafts/d1", BASE + "drafts/send")
+            return json_reply(UPDATED if updates else DRAFT)
         if "format=raw" in request["path"]:
             return json_reply({"id": "m1", "raw": base64.urlsafe_b64encode(ORIGINAL).decode()})
         if "/messages/" in request["path"]:
@@ -472,15 +498,26 @@ def lost_answer(c):
     send = ["send", "message", "--mail", mail, "--allow-send"]
     create = ["draft", "create", "--mail", mail]
     for args, line in [(send, SENDING_LOST), (create, DRAFT_LOST)]:
-        for answer in (reply(close=True), reply(503)):
+        for lost, answer in ((True, reply(close=True)), (False, reply(503))):
             before = len(c.gmail.requests)
             c.script = lambda request, answer=answer: answer
             ran = c.observe(*args)
-            new = [(r["method"], r["path"], r["body"]) for r in c.gmail.requests[before:]]
-            credit(len(new) == 1,
-                   {"lost_answer/send/repeated": lambda: ran[0] == 5 and len(new) == 2 and new[0] == new[1]},
-                   "one request")
+            new = c.gmail.requests[before:]
+            # Only a repeat of the lost send is the defect: the same mail twice, then the same doubt.
+            defects = {"lost_answer/send/repeated": lambda: sent_twice(new) and ran == (
+                5, status_line("outcome_unknown"), SENDING_LOST)} if args is send and lost else {}
+            credit(len(new) == 1, defects, "one request")
             equal(c.refusal(ran, "outcome_unknown", 5), line, args[0])
+
+
+def sent_twice(requests):
+    """Two sends, each with exactly the mail of MAIL."""
+    body = {"raw": base64.urlsafe_b64encode(plain_message()).decode().rstrip("=")}
+    try:
+        return ([(r["method"], r["path"]) for r in requests] == [SEND_REQUEST] * 2
+                and requests[0]["body"] == requests[1]["body"] and json.loads(requests[0]["body"]) == body)
+    except ValueError:
+        return False
 
 
 def accepted_unread(c):

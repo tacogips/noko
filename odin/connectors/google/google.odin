@@ -91,6 +91,9 @@ Env :: struct {
 	ctx:    rawptr,
 	detail: Token_Result, // why the last refresh failed
 	code:   transport.Code, // the transport failure of the last refresh
+	// The last refused store or revoke met a record without a login, which no
+	// later try can match either (unidentified_message).
+	unidentified: bool,
 }
 
 Sign_In_Options :: struct {
@@ -504,6 +507,12 @@ prepare_result :: proc(s: ^Sign_In, granted: string, out: ^Result) -> bool {
 	return true
 }
 
+// A record that is there and names no login, so that it matches no observation.
+@(private)
+nameless :: proc(seen: Seen) -> bool {
+	return seen.state != .Absent && seen.login == {}
+}
+
 // Writes the record, unless another sign-in or a revoke changed it since
 // signin_begin.
 signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
@@ -511,6 +520,7 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 	if s.phase != .Exchanged {return .Cancelled}
 	s.phase = .Idle
 	env := s.env
+	env.unidentified = false
 	config := s.config
 	scopes := s.tokens.scopes
 	when MUTANT == "scopes_requested" {
@@ -546,7 +556,10 @@ signin_store :: proc(s: ^Sign_In, out: ^Result) -> Status {
 			now, read := read_seen(env, s.account)
 			if !read {return .Unsaved}
 			defer delete(now.scopes)
-			if !may_replace(s.seen, now) {return .Changed}
+			if !may_replace(s.seen, now) {
+				env.unidentified = nameless(now)
+				return .Changed
+			}
 			expect = {now.state, now.generation, now.login}
 		case:
 			return .Unsaved
@@ -818,6 +831,14 @@ revoke_seen :: proc(env: ^Env, account: string, seen: auth.Observed, st: Status)
 	// lifetime: env and account outlive this frame, and auth.revoke calls back
 	// only before it returns.
 	r := Revocation{env = env, account = account}
+	env.unidentified = false
+	// The store left the record alone; why decides what the user can do.
+	left :: proc(env: ^Env, account: string) -> Status {
+		now, read := read_seen(env, account)
+		defer delete(now.scopes)
+		env.unidentified = read && nameless(now)
+		return .Replaced
+	}
 	#partial switch st {
 	case .Ok:
 	case .Sign_In_Again:
@@ -825,7 +846,7 @@ revoke_seen :: proc(env: ^Env, account: string, seen: auth.Observed, st: Status)
 		case .Ok:
 			return .Ok
 		case .Busy:     return .Busy
-		case .Conflict: return .Replaced
+		case .Conflict: return left(env, account)
 		case .Absent:   return .Not_Signed_In
 		}
 		return .Store_Failed
@@ -840,7 +861,7 @@ revoke_seen :: proc(env: ^Env, account: string, seen: auth.Observed, st: Status)
 	case .Ok:
 		return .Ok
 	case .Conflict:
-		return .Replaced
+		return left(env, account)
 	case .Remote_Revoke_Failed:
 		return .Revoke_Failed
 	case .Busy:
@@ -861,6 +882,21 @@ write_needs :: proc(b: ^strings.Builder, needs: []Need) {
 		strings.write_string(b, " --service ")
 		strings.write_string(b, need_text(n, buf[:]))
 	}
+}
+
+// For a .Changed or .Replaced that Env.unidentified marks. Running the command
+// again meets the same record, so the user removes the local copy and signs in
+// anew. Nothing is removed for them.
+unidentified_message :: proc(b: ^strings.Builder, account: string, needs: []Need) {
+	w :: strings.write_string
+	w(b, "The saved sign-in of \"")
+	w(b, account)
+	w(b, "\" has no login identity, because an earlier noko wrote it, so noko cannot tell whether it is the one this command started with. It was left unchanged, and another try gives the same answer. Check the account: noko google auth accounts. Then remove the local copy: noko google auth logout --account ")
+	w(b, account)
+	w(b, ". Then sign in again: noko google auth login --account ")
+	w(b, account)
+	write_needs(b, needs)
+	w(b, ". Logout does not end the access that Google granted: noko stays listed at https://myaccount.google.com/permissions")
 }
 
 // The text for a failure, naming the command that helps.

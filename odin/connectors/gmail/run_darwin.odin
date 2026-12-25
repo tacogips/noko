@@ -305,14 +305,24 @@ run_route :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	return .Ok
 }
 
+// The one release of decoded attachment bytes. Bytes that the echo scan refused,
+// or could not clear, may hold the token and are zeroed first.
+@(private)
+release_decoded :: proc(data: []u8, cleared: bool, allocator: mem.Allocator) {
+	if !cleared {mem.zero_explicit(raw_data(data), len(data))}
+	delete(data, allocator)
+}
+
 // Decodes the whole attachment and writes it to the new file of --save.
 @(private)
 save_attachment :: proc(env: ^Env, req: Request, body: []u8, out: ^strings.Builder) -> Status {
 	// There is no message detail here to state a size.
 	data, dst := decode_envelope(body, -1, context.allocator, MAX_ATTACHMENT)
 	if dst != .Ok {return dst}
-	defer delete(data, context.allocator)
+	cleared := false
+	defer release_decoded(data, cleared, context.allocator)
 	if est := refuse_echo(env, data); est != .Ok {return est}
+	cleared = true
 	st, reason := save_new(req.save, data)
 	if st != .Ok {
 		env.reason = reason
@@ -469,12 +479,21 @@ stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]A
 	if time.tick_since(rs.start) > invocation_limit(env) {return .Timeout}
 	body, fst := fetch_bound(rs, target, envelope_cap(p.size), context.allocator, true)
 	if fst != .Ok {return fst}
+	return stage_body(rs, message, p, body, staged)
+}
+
+// Stages the projection of one downloaded envelope. Takes body, which comes from
+// context.allocator. The lease is unchanged since the bytes arrived, so the scan
+// is for their bearer.
+@(private)
+stage_body :: proc(rs: ^Run_State, message: string, p: Part, body: []u8, staged: ^[dynamic]Attachment) -> Status {
 	prefix, dst := decode_envelope(body, p.size, context.allocator)
 	delete(body, context.allocator)
 	if dst != .Ok {return dst}
-	defer delete(prefix, context.allocator)
-	// The lease is unchanged since the bytes arrived, so this is their bearer.
-	if st := refuse_echo(env, prefix); st != .Ok {return st}
+	cleared := false
+	defer release_decoded(prefix, cleared, context.allocator)
+	if st := refuse_echo(rs.env, prefix); st != .Ok {return st}
+	cleared = true
 	extract, extracted := attachment_extract(message, p, prefix, rs.staging)
 	if !extracted {return .Storage}
 	if _, err := append(staged, extract); err != nil {return .Storage}

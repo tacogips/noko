@@ -234,8 +234,9 @@ project_draft :: proc(body: []u8, want_id: string, out: ^strings.Builder) -> gma
 	return .Ok
 }
 
-// The answer of an accepted write: a draft, or the sent message.
-project_change :: proc(body: []u8, draft: bool, out: ^strings.Builder) -> gmail.Status {
+// The answer of an accepted write: a draft, or the sent message. want_id, when
+// set, is the draft that was changed: a receipt for another one is refused.
+project_change :: proc(body: []u8, draft: bool, out: ^strings.Builder, want_id := "") -> gmail.Status {
 	if len(body) > MAX_ANSWER {return .Limit}
 	value, o, ok := gmail.parse_object(body, MAX_ANSWER, context.temp_allocator)
 	if !ok {return .Bad_Response}
@@ -247,7 +248,7 @@ project_change :: proc(body: []u8, draft: bool, out: ^strings.Builder) -> gmail.
 		return .Ok
 	}
 	id, m, has_message, fine := draft_fields(o)
-	if !fine {return .Bad_Response}
+	if !fine || (want_id != "" && id != want_id) {return .Bad_Response}
 	strings.write_byte(out, '{')
 	write_member(out, "id", id, false)
 	if has_message {

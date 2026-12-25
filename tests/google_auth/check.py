@@ -42,9 +42,27 @@ CLIENT_SECRET = "canary-client-secret"
 CLIENT_ID = "fixture-id.apps.googleusercontent.test"
 CODE = "canary-code-1"
 SECRETS = {"access": "canary-access-0", "refresh": "canary-refresh-0", "client_private": CLIENT_SECRET}
+BEARER = "Bearer " + SECRETS["access"]
+REVOKE_FORM = {"token": SECRETS["refresh"]}
+REFRESH_FORM = [("grant_type", "refresh_token"), ("refresh_token", SECRETS["refresh"]), ("client_id", "fixture-client"),
+                ("client_secret", CLIENT_SECRET)]
+# What the exchange of grants() stores: access, refresh and client secret.
+EXCHANGED = ("canary-access-1", "canary-refresh-1", CLIENT_SECRET)
 PAGE = (b'<!doctype html><meta charset="utf-8"><title>noko</title><p>noko received the answer. '
         b'Return to the terminal for the result.</p><script>history.replaceState(null,"","/")</script>')
 LOOPBACK_URL = re.compile(r"http://127\.0\.0\.1:(\d+)/")
+
+
+def same(got, want, label):
+    """equal() for records, tokens and requests that carry secrets: a difference
+    names only the label, never a field or a value. Keep secret literals out of
+    the calling line, which a traceback shows."""
+    require(got == want, label)
+
+
+def left_alone(c, account, expected, label):
+    """The record of the account is byte for byte what it was."""
+    same(c.record_path(account).read_bytes(), expected.encode(), label)
 
 
 def joined(*scopes):
@@ -303,12 +321,12 @@ def sign_in(c):
     equal((request["method"], request["path"]), ("POST", "/token"), "token request")
     equal(c.google.header_values("content-type"), [["application/x-www-form-urlencoded"]], "content type")
     equal(c.google.header_values("accept"), [["application/json"]], "accept")
-    equal(c.google.header_values("authorization"), [[]], "no header credential")
+    same(c.google.header_values("authorization"), [[]], "no header credential")
     form = parse_qsl(request["body"].decode(), strict_parsing=True)
     verifier = dict(form)["code_verifier"]
-    equal(form, [("grant_type", "authorization_code"), ("code", CODE), ("client_id", CLIENT_ID),
-                 ("client_secret", CLIENT_SECRET), ("redirect_uri", url.params["redirect_uri"]),
-                 ("code_verifier", verifier)], "form")
+    same(form, [("grant_type", "authorization_code"), ("code", CODE), ("client_id", CLIENT_ID),
+                ("client_secret", CLIENT_SECRET), ("redirect_uri", url.params["redirect_uri"]),
+                ("code_verifier", verifier)], "form")
     require(re.fullmatch(r"[A-Za-z0-9_-]{43}", verifier) and verifier != url.state, "verifier shape")
     computed = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).rstrip(b"=").decode()
     equal(url.params["code_challenge"], computed, "challenge")
@@ -319,7 +337,7 @@ def sign_in(c):
     equal(c.record_path().stat().st_mode & 0o7777, 0o600, "record mode")
     equal(c.summary(), ("active", 1, wanted), "record")
     r = c.record()
-    equal((r["access"], r["refresh"], r["client-private"]), ("canary-access-1", "canary-refresh-1", CLIENT_SECRET), "tokens")
+    same((r["access"], r["refresh"], r["client-private"]), EXCHANGED, "tokens")
 
 
 def add_service(c):
@@ -341,7 +359,7 @@ def wrong_state(c):
         if label == "wrong":
             credit(status == 400, {"wrong_state/other-state/accepted": lambda: status == 200}, "a wrong state")
         equal(status, 400, label + " state")
-    equal(c.google.requests, [], "no POST")
+    same(c.google.requests, [], "no POST")
     equal(url.answer()[0], 200, "the right answer still works")
     c.finish(process)
     equal(len(c.google.requests), 1, "one POST")
@@ -395,7 +413,7 @@ def timeout_and_cancel(c):
     require(time.monotonic() - seen <= 2.5, "cancel duration")
     equal(error_of(err)["code"], "CANCELLED", "cancel")
     require(refused(url.port), "listener after a cancel")
-    equal((c.google.requests, c.record()), ([], None), "no POST, no record")
+    same((c.google.requests, c.record()), ([], None), "no POST, no record")
 
 
 def slow_connections(c):
@@ -422,7 +440,7 @@ def denied(c):
     equal((status, body), (200, PAGE), "the same page")
     _, err = c.finish(process, 4)
     equal(error_of(err), {"code": "AUTH_REQUIRED", "message": "The sign-in was refused in the browser."}, "denied")
-    equal((c.google.requests, c.record_path().read_bytes()), ([], before), "no POST, record unchanged")
+    same((c.google.requests, c.record_path().read_bytes()), ([], before), "no POST, record unchanged")
 
 
 def partial_grant(c):
@@ -465,7 +483,7 @@ def nothing_granted(c):
     for label, granted in (("empty", [""]), ("unrequested", ["openid"])):
         _, _, err = c.sign_in("--service", "docs", grant=granted, code=4)
         equal(error_of(err)["message"], "Google granted none of the requested services. Nothing was changed.", label)
-        equal(c.record_path().read_bytes(), before, label + ": record")
+        same(c.record_path().read_bytes(), before, label + ": record")
 
 
 def crash_before_store(c):
@@ -479,7 +497,7 @@ def crash_before_store(c):
     wait_for(lambda: c.google.requests, "the exchange")
     process.kill()
     c.finish(process, None)
-    equal(c.record_path().read_bytes(), before, "killed during the exchange")
+    same(c.record_path().read_bytes(), before, "killed during the exchange")
 
     hold = c.dir / "hold"
     process, url = c.begin("--service", "docs", operation="hold", hold=str(hold))
@@ -488,7 +506,7 @@ def crash_before_store(c):
     wait_for(Path(str(hold) + ".exchanged").exists, "the exchange")
     process.kill()
     c.finish(process, None)
-    equal(c.record_path().read_bytes(), before, "killed before the store")
+    same(c.record_path().read_bytes(), before, "killed before the store")
     c.sign_in("--service", "docs")
     equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the next sign-in")
 
@@ -572,11 +590,10 @@ def one_refresh(c):
     processes = [c.start("lease", need="gmail") for _ in range(6)]
     results = [json.loads(c.finish(p)[0]) for p in processes]
     equal({r["status"] for r in results}, {"Ok"}, "all")
-    equal({r["access_sha"] for r in results}, {hashlib.sha256(b"canary-access-2").hexdigest()}, "one token")
+    wanted = hashlib.sha256(b"canary-access-2").hexdigest()
+    same({r["access_sha"] for r in results}, {wanted}, "one token")
     equal(len(c.google.requests), 1, "one POST")
-    equal(parse_qsl(c.google.requests[0]["body"].decode(), strict_parsing=True),
-          [("grant_type", "refresh_token"), ("refresh_token", "canary-refresh-0"), ("client_id", "fixture-client"),
-           ("client_secret", CLIENT_SECRET)], "form")
+    same(parse_qsl(c.google.requests[0]["body"].decode(), strict_parsing=True), REFRESH_FORM, "form")
 
 
 def refresh_outcomes(c):
@@ -596,8 +613,8 @@ def refresh_outcomes(c):
         exited(c.code, code, (out + err).encode())
         error = error_of(err)
         require(error["code"] == name and text in error["message"], f"{label}: {error}")
-        equal(c.record_path().read_bytes(), before, label + ": record")
-    equal(bad.requests, [], "no plaintext to a wrong certificate")
+        same(c.record_path().read_bytes(), before, label + ": record")
+    same(bad.requests, [], "no plaintext to a wrong certificate")
     c.token = lambda request: reply(400, b'{"error":"invalid_grant","error_description":"expired"}')
     sent = len(c.google.requests)
     for label in ("invalid_grant", "again"):
@@ -615,7 +632,7 @@ def missing_scope(c):
         "Scope_Missing", 'The Google account "work" has not allowed calendar:reader. '
         "Run: noko google auth login --account work --service calendar:reader"), "lease")
     equal(c.lease("gmail", account="nobody")["status"], "Not_Signed_In", "absent")
-    equal(c.google.requests, [], "nothing sent")
+    same(c.google.requests, [], "nothing sent")
 
 
 def several_accounts(c):
@@ -630,7 +647,7 @@ def several_accounts(c):
         ("alpha", "ready", ["docs:reader"]), ("beta", "sign_in_again", ["gmail:reader"]), ("gamma", "unreadable", [])],
         "accounts")
     equal(rows[0]["expiresAt"], 4_000_000_000, "expiry")
-    equal(c.google.requests, [], "nothing sent")
+    same(c.google.requests, [], "nothing sent")
 
 
 def revoke_confirmed(c):
@@ -648,13 +665,13 @@ def revoke_confirmed(c):
         said = c.dir / f"said-{account}"
         out, err = c.cli("revoke", "--account", account, "--confirm-account", account, account=account,
                          say_file=str(said))
-        equal(at_request, [before], "unchanged while Google is asked")
+        same(at_request, [before], "unchanged while Google is asked")
         require(text in err, err)
         equal(said.read_text(), "Ok Active 1\n", "stated before the change")
         equal(json.loads(out), {"status": "ok", "account": account}, "result")
         equal(c.summary(account)[:2], ("revoked", 2), "revoked")
         require(b"canary" not in c.record_path(account).read_bytes(), "a secret stayed in the record")
-        equal(dict(parse_qsl(c.google.requests[-1]["body"].decode())), {"token": "canary-refresh-0"}, "token")
+        revoked_token(c)
         equal(c.google.requests[-1]["path"], "/revoke", "endpoint")
     # A sign-in Google already refuses is only rewritten here, and said so before.
     c.put([GMAIL_SCOPE], account="refused", state="rejected")
@@ -681,12 +698,12 @@ def revoke_unreachable(c):
         if label == "503":
             credit(kept == before, {"revoke_unreachable/503/revoked": lambda: c.summary("work")[0] == "revoked"},
                    label + ": record")
-        equal(kept, before, label + ": record")
+        same(kept, before, label + ": record")
     sent = len(c.google.requests)
     out, err = c.cli("logout", "--account", "work", account="work")
     equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
     require("Google still lists noko" in err, err)
-    equal((c.record("work"), len(c.google.requests)), (None, sent), "removed without a request")
+    same((c.record("work"), len(c.google.requests)), (None, sent), "removed without a request")
 
 
 def complete_sign_in(c, account, generation):
@@ -702,8 +719,9 @@ def complete_sign_in(c, account, generation):
     path.write_text(text)
     # The production decoder accepts it and lends its token.
     result = c.lease("gmail", account=account, root=str(other))
-    equal((result["status"], result["generation"], result["access_sha"]),
-          ("Ok", generation, hashlib.sha256(secrets["access"].encode()).hexdigest()), account + ": usable replacement")
+    wanted = hashlib.sha256(secrets["access"].encode()).hexdigest()
+    same((result["status"], result["generation"], result["access_sha"]), ("Ok", generation, wanted),
+         account + ": usable replacement")
     return text
 
 
@@ -730,6 +748,50 @@ def revoke_while_replaced(c, account, replacement, **values):
     return err
 
 
+def revoke_leaves(c, account, replacement, label):
+    """Revokes while replacement takes the account's place. Nothing is said or
+    written. Returns the message of the refusal."""
+    said = c.dir / f"said-{account}"
+    err = revoke_while_replaced(c, account, replacement, say_file=str(said))
+    require(not said.exists(), label + ": a notice about the other sign-in", err)
+    left_alone(c, account, replacement, label + ": record")
+    return error_of(err)["message"]
+
+
+def revoked_token(c):
+    same(dict(parse_qsl(c.google.requests[-1]["body"].decode())), REVOKE_FORM, "token")
+
+
+def advised(message, service=""):
+    """The advice for a record without a login: check, remove locally, sign in."""
+    for words in ('"old" has no login identity', "noko google auth accounts",
+                  "noko google auth logout --account old.", "noko google auth login --account old" + service + ".",
+                  "Logout does not end the access", "https://myaccount.google.com/permissions"):
+        require(words in message, "advice: " + words, message)
+    require("Run the command again" not in message, "a retry cannot help", message)
+
+
+def guarded(c, label, record):
+    """A sign-in and a revoke of an unchanged unidentified record are refused
+    with advice; the record stays and Google is not asked to revoke."""
+    install(c.record_path("old"), record)
+    sent = len(c.google.requests)
+    process, url = c.begin("--account", "old", "--service", "gmail", account="old")
+    c.grants(url)
+    url.answer()
+    _, err = c.finish(process, 1)
+    equal(error_of(err)["code"], "STORE", label + ": login class")
+    advised(error_of(err)["message"], " --service gmail:reader")
+    left_alone(c, "old", record, label + ": login record")
+    said = c.dir / f"said-guarded-{label}"
+    out, err = c.cli("revoke", "--account", "old", "--confirm-account", "old", code=4, account="old",
+                     say_file=str(said))
+    advised(error_of(err)["message"])
+    require(not said.exists() and out == "", label + ": a notice or a success", err)
+    left_alone(c, "old", record, label + ": revoke record")
+    equal([r["path"] for r in c.google.requests[sent:]], ["/token"], label + ": only the exchange")
+
+
 def replaced_before_revoke(c):
     for account, state, generation in (("refused", "rejected", 2), ("live", "active", 1)):
         c.put([GMAIL_SCOPE], account=account, state=state)
@@ -738,13 +800,10 @@ def replaced_before_revoke(c):
         # read it and before revoke holds the lock.
         replacement = complete_sign_in(c, account, generation)
         require(c.record(account)["login"] not in replacement, account + ": another login")
-        said = c.dir / f"said-{account}"
-        err = revoke_while_replaced(c, account, replacement, say_file=str(said))
-        equal(error_of(err)["message"], f'Another sign-in of "{account}" replaced the one this command started with, '
+        message = revoke_leaves(c, account, replacement, account)
+        equal(message, f'Another sign-in of "{account}" replaced the one this command started with, '
               "so it was left alone. Run the command again.", account + ": message")
-        require(not said.exists(), account + ": a notice about the other sign-in", err)
-        equal(c.record_path(account).read_text(), replacement, account + ": record")
-        equal(c.google.requests, [], account + ": no request")
+        same(c.google.requests, [], account + ": no request")
 
 
 def first_format(text, tokens):
@@ -763,8 +822,8 @@ def unidentified_records(c):
         records[tokens] = first_format(text, tokens)
         install(c.record_path("old"), records[tokens])
         result = c.lease("gmail", account="old")
-        equal((result["status"], result["access_sha"]),
-              ("Ok", hashlib.sha256(f"canary-access-{tokens}".encode()).hexdigest()), tokens + ": decodes")
+        wanted = hashlib.sha256(f"canary-access-{tokens}".encode()).hexdigest()
+        same((result["status"], result["access_sha"]), ("Ok", wanted), tokens + ": decodes")
     require(records["a"] != records["b"], "two records")
 
     install(c.record_path("old"), records["a"])
@@ -777,18 +836,25 @@ def unidentified_records(c):
     install(c.record_path("old"), records["b"])
     hold.write_text("")
     out, _ = c.finish(process, None)
-    status, kept = json.loads(out)["status"], c.record_path("old").read_text()
-    credit((c.code, status) == (1, "Changed") and kept == records["b"],
+    status, kept = json.loads(out)["status"], c.record_path("old").read_bytes()
+    replacement = records["b"].encode()
+    credit((c.code, status) == (1, "Changed") and kept == replacement,
            {"unidentified_records/consent/overwrote": lambda: (c.code, status) == (0, "Ok")
-            and kept != records["b"] and c.summary("old")[:2] == ("active", 2)}, "consent: record")
+            and kept != replacement and c.summary("old")[:2] == ("active", 2)}, "consent: record")
 
     install(c.record_path("old"), records["a"])
-    said = c.dir / "said-old"
-    err = revoke_while_replaced(c, "old", records["b"], say_file=str(said))
-    require("replaced the one this command started with" in error_of(err)["message"], "revoke: message", err)
-    require(not said.exists(), "revoke: a notice", err)
-    equal(c.record_path("old").read_text(), records["b"], "revoke: record")
+    advised(revoke_leaves(c, "old", records["b"], "revoke"))
     equal(len(c.google.requests), sent, "nothing sent after the exchange")
+
+    guarded(c, "unchanged", records["a"])
+    # A refresh rewrites the first format as the second one, still without a login.
+    install(c.record_path("old"), records["a"])
+    c.token = lambda request: reply(body=json.dumps({"access_token": "canary-access-2", "expires_in": 3600}).encode())
+    c.cli("refresh", "--account", "old", account="old")
+    refreshed = c.record_path("old").read_text()
+    require(refreshed.startswith("noko-credential 2\n") and "\nlogin " + "0" * 32 + "\n" in refreshed,
+            "refreshed: the second format without a login")
+    guarded(c, "refreshed", refreshed)
 
 
 def wait_for_open(process, path):
@@ -837,8 +903,8 @@ def gmail_consumer(c):
     out, _ = c.finish(c.start("gmail", gmail=mail))
     equal(json.loads(out), {"ok": True, "data": {"messagesTotal": 3, "threadsTotal": 2}}, "profile")
     require(mail.requests[0]["path"].startswith("/gmail/v1/users/me/profile"), mail.requests[0]["path"])
-    equal(mail.header_values("authorization"), [["Bearer canary-access-0"]], "bearer once")
-    equal(c.google.requests, [], "no refresh")
+    same(mail.header_values("authorization"), [[BEARER]], "bearer once")
+    same(c.google.requests, [], "no refresh")
 
 
 # The shipped noko. It never receives a valid code and never refreshes, checks
@@ -918,7 +984,7 @@ def noko_cli(c):
     equal([(r["account"], r["state"]) for r in json.loads(out)["accounts"]], [("work", "ready")], "accounts")
     out, err = noko("auth", "logout", "--account", "work")
     equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
-    equal(c.record("work"), None, "record removed")
+    same(c.record("work"), None, "record removed")
     equal(error_of(noko("auth", "logout", "--account", "work", code=4)[1])["code"], "AUTH_REQUIRED", "again")
 
 

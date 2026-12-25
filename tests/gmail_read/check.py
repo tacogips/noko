@@ -582,7 +582,8 @@ def long_ids(c):
     c.mail.pages = {"": (["m1"], "")}
     c.mail.attach("m1", "1", key, b"hello")
     ran = c.observe(*gather())
-    credit(ran[0] == 0, {"long_ids/long-attachment-id/refused": lambda: ran[0] == 5
+    # Exit 5 and the three reads also end a lost detail; only the refusal of the answer is the defect.
+    credit(ran[0] == 0, {"long_ids/long-attachment-id/refused": lambda: ran[:2] == (5, status_line("bad_response"))
                          and c.paths() == [PROFILE_TARGET, list_target(QUERY), detail_target("m1")]},
            "a long attachment id is collected")
     equal(c.answered(ran), {"pages": 1, "messages": 1, "complete": True}, "collection")

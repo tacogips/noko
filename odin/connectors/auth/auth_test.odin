@@ -16,15 +16,169 @@ token :: proc(t: ^testing.T, value: string) -> secret.Secret {
 	return s
 }
 
-// A private directory with a canonical spelling, removed by the caller.
+// The steps that give a test its private store, so that each can be made to fail.
 @(private = "file")
-private_root :: proc(t: ^testing.T) -> string {
-	dir, err := os.make_directory_temp("", "connector-auth-*", context.temp_allocator)
-	testing.expect(t, err == nil)
-	full, aerr := os.get_absolute_path(dir, context.temp_allocator)
-	testing.expect(t, aerr == nil)
-	testing.expect(t, os.change_mode(full, os.Permissions{.Read_User, .Write_User, .Execute_User}) == nil)
-	return full
+Setup_Ops :: struct {
+	ctx:      rawptr,
+	create:   proc(ctx: rawptr) -> (string, bool),
+	resolve:  proc(ctx: rawptr, made: string) -> (string, bool),
+	same:     proc(ctx: rawptr, made, root: string) -> bool,
+	restrict: proc(ctx: rawptr, root: string) -> bool,
+	join:     proc(ctx: rawptr, root: string) -> (string, bool),
+	open:     proc(ctx: rawptr, path: string, create: bool) -> (Store, Status),
+	close:    proc(ctx: rawptr, store: ^Store),
+	remove:   proc(ctx: rawptr, root: string),
+}
+
+// root is set only once it is known to name the directory that was made here:
+// nothing else is ever changed or removed.
+@(private = "file")
+Fixture :: struct {
+	store:      Store,
+	root, path: string, // temporary memory
+}
+
+// Stops at the first step that fails. fixture_end releases what was acquired.
+@(private = "file")
+fixture_begin :: proc(f: ^Fixture, ops: Setup_Ops) -> bool {
+	f^ = {store = {dir = -1}}
+	made, ok := ops.create(ops.ctx)
+	if !ok || made == "" {return false}
+	root, resolved := ops.resolve(ops.ctx, made)
+	if !resolved || root == "" || !ops.same(ops.ctx, made, root) {return false}
+	f.root = root
+	if !ops.restrict(ops.ctx, root) {return false}
+	path, joined := ops.join(ops.ctx, root)
+	if !joined || len(path) != len(root) + len("/store") || !strings.has_prefix(path, root) ||
+	   !strings.has_suffix(path, "/store") {
+		return false
+	}
+	f.path = path
+	// A store that is not asked to be created is not there yet.
+	probe, missing := ops.open(ops.ctx, path, false)
+	if probe.open {ops.close(ops.ctx, &probe)}
+	if missing != .Absent {return false}
+	store, st := ops.open(ops.ctx, path, true)
+	if store.open {f.store = store}
+	return st == .Ok && store.open
+}
+
+@(private = "file")
+fixture_end :: proc(f: ^Fixture, ops: Setup_Ops) {
+	if f.store.open {ops.close(ops.ctx, &f.store)}
+	if f.root != "" {ops.remove(ops.ctx, f.root)}
+	f^ = {}
+}
+
+@(private = "file")
+REAL_OPS :: Setup_Ops {
+	create = proc(_: rawptr) -> (string, bool) {
+		made, err := os.make_directory_temp("", "connector-auth-*", context.temp_allocator)
+		return made, err == nil
+	},
+	resolve = proc(_: rawptr, made: string) -> (string, bool) {
+		root, err := os.get_absolute_path(made, context.temp_allocator)
+		return root, err == nil
+	},
+	same = proc(_: rawptr, made, root: string) -> bool {
+		a, aerr := os.stat(made, context.temp_allocator)
+		b, berr := os.stat(root, context.temp_allocator)
+		return aerr == nil && berr == nil && os.same_file(a, b)
+	},
+	restrict = proc(_: rawptr, root: string) -> bool {
+		return os.change_mode(root, os.Permissions{.Read_User, .Write_User, .Execute_User}) == nil
+	},
+	join = proc(_: rawptr, root: string) -> (string, bool) {
+		path, err := strings.concatenate({root, "/store"}, context.temp_allocator)
+		return path, err == nil
+	},
+	open = proc(_: rawptr, path: string, create: bool) -> (Store, Status) {return open(path, create)},
+	close = proc(_: rawptr, store: ^Store) {close(store)},
+	remove = proc(_: rawptr, root: string) {os.remove_all(root)},
+}
+
+@(private = "file")
+Fault :: enum {
+	None, Create, Create_Empty, Resolve, Resolve_Empty, Another_Directory, Restrict, Join, Wrong_Child,
+	Probe_Opens, Probe_Fails, Open, Closed_Handle, Open_Fails_With_Handle,
+}
+
+// Records the steps and fails one. No file is touched.
+@(private = "file")
+Faulty :: struct {
+	fault: Fault,
+	calls: strings.Builder,
+}
+
+@(private = "file")
+step :: proc(ctx: rawptr, name: string) -> Fault {
+	f := (^Faulty)(ctx)
+	strings.write_string(&f.calls, name)
+	strings.write_byte(&f.calls, ' ')
+	return f.fault
+}
+
+@(private = "file")
+a_fixture_stops_at_its_first_failure :: proc(t: ^testing.T) {
+	ops := Setup_Ops {
+		create = proc(ctx: rawptr) -> (string, bool) {
+			fault := step(ctx, "create")
+			return fault == .Create_Empty ? "" : "made", fault != .Create
+		},
+		resolve = proc(ctx: rawptr, made: string) -> (string, bool) {
+			fault := step(ctx, "resolve")
+			return fault == .Resolve_Empty ? "" : "/root", fault != .Resolve
+		},
+		same = proc(ctx: rawptr, made, root: string) -> bool {return step(ctx, "same") != .Another_Directory},
+		restrict = proc(ctx: rawptr, root: string) -> bool {return step(ctx, "restrict") != .Restrict},
+		join = proc(ctx: rawptr, root: string) -> (string, bool) {
+			fault := step(ctx, "join")
+			return fault == .Wrong_Child ? "/store" : "/root/store", fault != .Join
+		},
+		open = proc(ctx: rawptr, path: string, create: bool) -> (Store, Status) {
+			fault := step(ctx, create ? "open" : "probe")
+			if !create {
+				if fault == .Probe_Opens {return {dir = -1, open = true}, .Ok}
+				return {dir = -1}, fault == .Probe_Fails ? .IO : .Absent
+			}
+			#partial switch fault {
+			case .Open:                   return {dir = -1}, .IO
+			case .Closed_Handle:          return {dir = -1}, .Ok
+			case .Open_Fails_With_Handle: return {dir = -1, open = true}, .IO
+			}
+			return {dir = -1, open = true}, .Ok
+		},
+		close = proc(ctx: rawptr, store: ^Store) {
+			step(ctx, "close")
+			store.open = false
+		},
+		remove = proc(ctx: rawptr, root: string) {step(ctx, "remove")},
+	}
+	begun :: "create resolve same restrict join probe "
+	want := [Fault]string {
+		.None                   = begun + "open close remove ",
+		.Create                 = "create ",
+		.Create_Empty           = "create ",
+		.Resolve                = "create resolve ",
+		.Resolve_Empty          = "create resolve ",
+		.Another_Directory      = "create resolve same ",
+		.Restrict               = "create resolve same restrict remove ",
+		.Join                   = "create resolve same restrict join remove ",
+		.Wrong_Child            = "create resolve same restrict join remove ",
+		.Probe_Opens            = begun + "close remove ",
+		.Probe_Fails            = begun + "remove ",
+		.Open                   = begun + "open remove ",
+		.Closed_Handle          = begun + "open remove ",
+		.Open_Fails_With_Handle = begun + "open close remove ",
+	}
+	for fault in Fault {
+		faulty := Faulty{fault = fault, calls = strings.builder_make(context.temp_allocator)}
+		ops.ctx = &faulty
+		fixture: Fixture
+		testing.expect_value(t, fixture_begin(&fixture, ops), fault == .None)
+		fixture_end(&fixture, ops)
+		testing.expectf(t, strings.to_string(faulty.calls) == want[fault], "%v: %s", fault, strings.to_string(faulty.calls))
+	}
 }
 
 @(test)
@@ -135,95 +289,94 @@ clock :: proc(ctx: rawptr) -> i64 {
 
 @(test)
 store_lifecycle :: proc(t: ^testing.T) {
-	root := private_root(t)
-	defer os.remove_all(root)
-	path := fmt.tprintf("%s/store", root)
-	_, missing := open(path, false)
-	testing.expect_value(t, missing, Status.Absent)
-	s, ost := open(path, true)
-	testing.expect_value(t, ost, Status.Ok)
-	defer close(&s)
+	a_fixture_stops_at_its_first_failure(t)
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	path := fixture.path
+	s := &fixture.store
 
 	g := Grant{subject = "me", access = token(t, "old-access"), refresh_key = token(t, "old-refresh"), expires_at = 10}
-	gen, st := put(&s, "gmail", "work", g)
+	gen, st := put(s, "gmail", "work", g)
 	testing.expect_value(t, st, Status.Ok)
 	testing.expect_value(t, gen, 1)
-	_, conflict := put(&s, "gmail", "work", g, 0)
+	_, conflict := put(s, "gmail", "work", g, 0)
 	testing.expect_value(t, conflict, Status.Conflict)
-	gen, st = put(&s, "gmail", "work", g, 1)
+	gen, st = put(s, "gmail", "work", g, 1)
 	testing.expect_value(t, gen, 2)
-	_, st = put(&s, "gmail", "home", g)
+	_, st = put(s, "gmail", "home", g)
 	testing.expect_value(t, st, Status.Ok)
-	accounts, lst := list(&s, "gmail")
+	accounts, lst := list(s, "gmail")
 	testing.expect_value(t, lst, Status.Ok)
 	testing.expect_value(t, len(accounts), 2)
 	testing.expect_value(t, accounts[0], "home")
 	accounts_destroy(accounts)
 	for bad in ([]string{"Work", "../x", ""}) {
-		_, pst := put(&s, "gmail", bad, g)
+		_, pst := put(s, "gmail", bad, g)
 		testing.expect_value(t, pst, Status.Invalid)
 	}
 
 	r := Refresher{}
 	a := Acquire{service = "gmail", account = "work", now = clock, refresh = refresh_fixture, ctx = &r}
-	lease, ast := acquire(&s, a)
+	lease, ast := acquire(s, a)
 	testing.expect_value(t, ast, Status.Ok)
 	testing.expect_value(t, lease.generation, 3)
 	testing.expect_value(t, secret.expose(lease.access), "next-access")
 	lease_destroy(&lease)
-	lease, ast = acquire(&s, a)
+	lease, ast = acquire(s, a)
 	testing.expect_value(t, r.calls, 1)
 	lease_destroy(&lease)
 	a.rejected = 3
-	lease, ast = acquire(&s, a)
+	lease, ast = acquire(s, a)
 	testing.expect_value(t, lease.generation, 4)
 	testing.expect_value(t, r.calls, 2)
 	lease_destroy(&lease)
 
 	r.result = .Failed
 	a.rejected = 4
-	_, ast = acquire(&s, a)
+	_, ast = acquire(s, a)
 	testing.expect_value(t, ast, Status.Refresh_Failed)
 	r.result = .Cancelled
-	_, ast = acquire(&s, a)
+	_, ast = acquire(s, a)
 	testing.expect_value(t, ast, Status.Cancelled)
 	r.result = .Rejected
-	_, ast = acquire(&s, a)
+	_, ast = acquire(s, a)
 	testing.expect_value(t, ast, Status.Login_Required)
-	_, ast = acquire(&s, a)
+	_, ast = acquire(s, a)
 	testing.expect_value(t, ast, Status.Login_Required)
 	testing.expect_value(t, r.calls, 5)
 
-	testing.expect_value(t, revoke(&s, "gmail", "home", proc(ctx: rawptr, g: ^Grant) -> bool {return false}, nil), Status.Remote_Revoke_Failed)
-	sum, ist := inspect(&s, "gmail", "home")
+	testing.expect_value(t, revoke(s, "gmail", "home", proc(ctx: rawptr, g: ^Grant) -> bool {return false}, nil), Status.Remote_Revoke_Failed)
+	sum, ist := inspect(s, "gmail", "home")
 	testing.expect_value(t, ist, Status.Ok)
 	testing.expect_value(t, sum.state, State.Revoked)
 	testing.expect_value(t, sum.generation, 2)
 	summary_destroy(&sum)
 	a.account = "home"
-	_, ast = acquire(&s, a)
+	_, ast = acquire(s, a)
 	testing.expect_value(t, ast, Status.Revoked)
 	data, rerr := os.read_entire_file(fmt.tprintf("%s/gmail/home.cred", path), context.temp_allocator)
 	testing.expect(t, rerr == nil)
 	testing.expect(t, !strings.contains(string(data), "old-access") && !strings.contains(string(data), "old-refresh"))
-	gen, st = put(&s, "gmail", "home", g)
+	gen, st = put(s, "gmail", "home", g)
 	testing.expect_value(t, gen, 3)
 
-	testing.expect_value(t, delete_account(&s, "gmail", "home"), Status.Ok)
-	testing.expect_value(t, delete_account(&s, "gmail", "home"), Status.Absent)
+	testing.expect_value(t, delete_account(s, "gmail", "home"), Status.Ok)
+	testing.expect_value(t, delete_account(s, "gmail", "home"), Status.Absent)
 	testing.expect(t, os.exists(fmt.tprintf("%s/gmail/home.lock", path)))
-	_, ist = inspect(&s, "gmail", "home")
+	_, ist = inspect(s, "gmail", "home")
 	testing.expect_value(t, ist, Status.Absent)
-	sum, ist = inspect(&s, "gmail", "work")
+	sum, ist = inspect(s, "gmail", "work")
 	testing.expect_value(t, sum.state, State.Rejected)
 	summary_destroy(&sum)
 
 	a.account = "other"
-	logins_follow_the_sign_in(t, &s, a, &r)
+	logins_follow_the_sign_in(t, s, a, &r)
 	a.account = "bound"
-	admitted_records_only(t, &s, a, &r)
-	revoke_only_what_was_seen(t, &s, &r)
-	records_without_a_login_match_nothing(t, &s, path)
+	admitted_records_only(t, s, a, &r)
+	revoke_only_what_was_seen(t, s, &r)
+	records_without_a_login_match_nothing(t, s, path)
 }
 
 // These run inside store_lifecycle, so that the test count of the gate stays.
@@ -431,13 +584,14 @@ revoke_only_what_was_seen :: proc(t: ^testing.T, s: ^Store, r: ^Refresher) {
 
 @(test)
 unsafe_files_are_refused_not_repaired :: proc(t: ^testing.T) {
-	root := private_root(t)
-	defer os.remove_all(root)
-	path := fmt.tprintf("%s/store", root)
-	s, _ := open(path, true)
-	defer close(&s)
+	fixture: Fixture
+	ready := fixture_begin(&fixture, REAL_OPS)
+	defer fixture_end(&fixture, REAL_OPS)
+	if !testing.expect(t, ready) {return}
+	path := fixture.path
+	s := &fixture.store
 	g := Grant{access = token(t, "a")}
-	_, st := put(&s, "gmail", "work", g)
+	_, st := put(s, "gmail", "work", g)
 	testing.expect_value(t, st, Status.Ok)
 	cred := fmt.ctprintf("%s/gmail/work.cred", path)
 	expect :: proc(t: ^testing.T, s: ^Store, g: Grant, want: Status, loc := #caller_location) {
@@ -447,27 +601,27 @@ unsafe_files_are_refused_not_repaired :: proc(t: ^testing.T) {
 		testing.expect_value(t, pst, want, loc = loc)
 	}
 	testing.expect(t, posix.chmod(cred, {.IRUSR, .IWUSR, .IRGRP, .IROTH}) == .OK)
-	expect(t, &s, g, .Unsafe)
+	expect(t, s, g, .Unsafe)
 	info: posix.stat_t
 	testing.expect(t, posix.stat(cred, &info) == .OK)
 	testing.expect_value(t, u32(transmute(posix._mode_t)info.st_mode) & 0o777, 0o644)
 	testing.expect(t, posix.chmod(cred, {.IRUSR, .IWUSR}) == .OK)
 	second := fmt.ctprintf("%s/second", path)
 	testing.expect(t, posix.link(cred, second) == .OK)
-	expect(t, &s, g, .Unsafe)
+	expect(t, s, g, .Unsafe)
 	testing.expect(t, posix.unlink(second) == .OK)
 	moved := fmt.ctprintf("%s/moved", path)
 	testing.expect(t, posix.rename(cred, moved) == 0)
 	testing.expect(t, posix.symlink(moved, cred) == .OK)
-	expect(t, &s, g, .Unsafe)
+	expect(t, s, g, .Unsafe)
 	testing.expect(t, posix.unlink(cred) == .OK)
 	testing.expect(t, posix.rename(moved, cred) == 0)
-	expect_ok, ist := inspect(&s, "gmail", "work", context.temp_allocator)
+	expect_ok, ist := inspect(s, "gmail", "work", context.temp_allocator)
 	testing.expect_value(t, ist, Status.Ok)
 	_ = expect_ok
 	dir := fmt.ctprintf("%s/gmail", path)
 	testing.expect(t, posix.chmod(dir, {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP}) == .OK)
-	expect(t, &s, g, .Unsafe)
+	expect(t, s, g, .Unsafe)
 	testing.expect(t, posix.chmod(dir, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
 }
 

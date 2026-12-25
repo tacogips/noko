@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import types
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -44,17 +45,55 @@ THEOREMS = ["stale_refused", "denied_refused", "cancelled_refused", "complete_re
 # Exact native test counts. The fixture configuration adds the OAuth test.
 # By file: gmail_test 17 (one is the fixture OAuth test), store_darwin_test 4,
 # routes_test 9, attach_test 9, collect_test 6, ledger_darwin_test 8,
-# real_mail_test 8, echo_test 1, ledger_host_darwin_test 0 (helpers that the
+# real_mail_test 8, echo_test 2, ledger_host_darwin_test 0 (helpers that the
 # ledger tests call).
-UNIT_COUNT = {"shipping": 61, "fixture": 62}
+UNIT_COUNT = {"shipping": 62, "fixture": 63}
 TEST_FILES = {"gmail_test.odin": 17, "store_darwin_test.odin": 4, "routes_test.odin": 9, "attach_test.odin": 9,
-              "collect_test.odin": 6, "ledger_darwin_test.odin": 8, "ledger_host_darwin_test.odin": 0, "real_mail_test.odin": 8, "echo_test.odin": 1}
+              "collect_test.odin": 6, "ledger_darwin_test.odin": 8, "ledger_host_darwin_test.odin": 0, "real_mail_test.odin": 8, "echo_test.odin": 2}
 FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/runhost", "odin/runstore", "odin/planhost",
           "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
 
 
 def replay_process(binary, trace, output, env, launch=subprocess.run):
     return launch([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT, env=env, timeout=LIMIT)
+
+
+def revision(launch=subprocess.run):
+    """The commit that the evidence is of. RuntimeError when git does not name one."""
+    try:
+        done = launch(["git", "rev-parse", "HEAD"], capture_output=True, text=True, cwd=ROOT, timeout=LIMIT)
+    except subprocess.TimeoutExpired:
+        raise RuntimeError(f"git rev-parse did not answer in {LIMIT} s") from None
+    found = done.stdout.strip()
+    if done.returncode != 0 or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", found):
+        raise RuntimeError(f"git rev-parse named no revision (exit {done.returncode})")
+    return found
+
+
+def revision_self_test():
+    """Stubs the lookup: its arguments and limit, the revision it returns and its failures."""
+    seen = []
+
+    def answering(code, out):
+        def launch(argv, **options):
+            seen.append((argv, options))
+            if code is None:
+                raise subprocess.TimeoutExpired(argv, options["timeout"])
+            return types.SimpleNamespace(returncode=code, stdout=out)
+        return launch
+
+    name = "0123456789abcdef" * 2 + "01234567"
+    if revision(answering(0, name + "\n")) != name:
+        raise RuntimeError("revision: another name than git gave")
+    if seen != [(["git", "rev-parse", "HEAD"], {"capture_output": True, "text": True, "cwd": ROOT, "timeout": 1800})]:
+        raise RuntimeError(f"revision launch: {seen}")
+    for what, code, out in (("a timeout", None, ""), ("a failed git", 128, name + "\n"), ("no output", 0, ""),
+                            ("another output", 0, "HEAD\n")):
+        try:
+            revision(answering(code, out))
+        except RuntimeError:
+            continue
+        raise RuntimeError("revision: accepted " + what)
 
 
 def limits_self_test():
@@ -64,6 +103,7 @@ def limits_self_test():
     want = [(["binary", "trace"], {"stdout": None, "stderr": subprocess.STDOUT, "env": {"K": "v"}, "timeout": 1800})]
     if seen != want:
         raise RuntimeError(f"replay launch: {seen}")
+    revision_self_test()
 
 
 def main():
@@ -78,6 +118,7 @@ def main():
     for prerequisite in (raven, archive):
         if not prerequisite.exists():
             sys.exit(f"missing prerequisite {prerequisite.relative_to(ROOT)}, run its mise task first")
+    found = revision()
     (ROOT / ".raven").mkdir(exist_ok=True)
     evidence = Path(tempfile.mkdtemp(prefix="gmail-check.", dir=ROOT / ".raven"))
     work = Path(tempfile.mkdtemp(prefix="gmail-bin.", dir=scratch_root))
@@ -85,7 +126,7 @@ def main():
     tmp.mkdir(mode=0o700)
     base_env = dict(os.environ, TMPDIR=str(tmp), TMP=str(tmp), TEMP=str(tmp))
     print("evidence", evidence.relative_to(ROOT), flush=True)
-    summary = {"revision": git("rev-parse", "HEAD"), "steps": []}
+    summary = {"revision": found, "steps": []}
 
     def run(name, argv, env=None, expect_fail=False, cwd=None):
         log = evidence / (name + ".log")
@@ -285,10 +326,6 @@ def main():
 
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))
     print("gmail check passed", (evidence / "summary.json").relative_to(ROOT))
-
-
-def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True, cwd=ROOT).stdout.strip()
 
 
 if __name__ == "__main__":

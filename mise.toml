@@ -2201,7 +2201,7 @@ odin build odin/connectors/google/replay -vet -o:none -out:"$d/replay"
 python -B tests/google_auth/check.py model "$d/replay" "$d/model"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in google:10 registry:2 auth:6; do
+  for row in google:11 registry:2 auth:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2605,7 +2605,7 @@ python -B "$deps" odin/connectors/gmail --forbid odin/connectors/auth --forbid o
 python -B "$deps" odin/cmd/noko --require odin/connectors/gmailcli
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in gmail:61 gmailcli:7; do
+  for row in gmail:62 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2646,7 +2646,7 @@ for mode in $check_modes; do
   "$d/$mode/vectors" >"$d/$mode/odin.txt"
   test "$(wc -l <"$d/$mode/odin.txt")" -eq 324
   cmp "$d/lean.txt" "$d/$mode/odin.txt"
-  for row in gmailwrite:26 gmailcli:7; do
+  for row in gmailwrite:27 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }

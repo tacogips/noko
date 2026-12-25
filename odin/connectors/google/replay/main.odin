@@ -4,13 +4,15 @@
 // generation, scopes and login, the lock owner and both listeners must match the
 // model. The model numbers the logins; the store draws them at random, so the
 // replay checks that equal numbers mean the same login and new numbers a new
-// one. docs/migration/noko-google-auth.md, section 7, gives the mapping.
+// one. Each comparison reads the record once, and after each trace no summary
+// and no login may still be held. docs/migration/noko-google-auth.md, section 7, gives the mapping.
 //
 // usage: replay <private scratch directory> <trace.itf.json>...
 package main
 
 import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:net"
 import "core:os"
 import "core:slice"
@@ -51,7 +53,7 @@ Player :: struct {
 	phase:   Phase,
 	answer:  string, // what Google says next
 	url:     string,
-	before:  string, // the record's scopes at begin
+	before:  string, // the record's scopes at begin; owned, World.records
 	body:    string,
 	port:    u16,
 }
@@ -65,6 +67,9 @@ World :: struct {
 	revoker:   Player,
 	players:   [2]Player,
 	logins:    map[int]auth.Login, // the real login behind each number of the model
+	// Holds every summary, Player.before and the logins; empty after a trace.
+	records:  mem.Allocator,
+	inspects: int,
 }
 
 fail :: proc(where_: string, what: string, args: ..any) -> ! {
@@ -144,36 +149,68 @@ player_open :: proc(w: ^World, p: ^Player) {
 	p.env = {store = &w.store, cancel = &p.cancel, now = clock, open = opened, say = heard, post = post, ctx = p}
 }
 
-record_scopes :: proc(w: ^World) -> (auth.State, u64, string) {
-	sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT)
-	if st == .Absent {return .Absent, 0, ""}
-	if st != .Ok {fail("record", "%v", st)}
-	return sum.state, sum.generation, sum.scopes
+// The one read of the record. No record is the zero summary. The caller
+// releases it with record_release.
+record :: proc(w: ^World) -> auth.Summary {
+	w.inspects += 1
+	sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT, w.records)
+	if st != .Ok && st != .Absent {fail("record", "%v", st)}
+	return sum
 }
 
-record_login :: proc(w: ^World) -> auth.Login {
-	sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT)
-	if st == .Absent {return {}}
-	if st != .Ok {fail("record", "%v", st)}
-	return sum.login
+record_release :: proc(w: ^World, sum: ^auth.Summary) {
+	auth.summary_destroy(sum, w.records)
 }
 
-// The record's login changed exactly when the model's did.
-compare_login :: proc(w: ^World, number: int, where_: string) {
-	got := record_login(w)
-	if number == 0 {
-		if got != {} {fail(where_, "a login without a record")}
-		return
+record_generation :: proc(w: ^World) -> u64 {
+	sum := record(w)
+	defer record_release(w, &sum)
+	return sum.generation
+}
+
+// What is wrong with the login that the record shows for the model's number, or
+// "". The record's login changes exactly when the model's does. A new number is
+// remembered.
+login_trouble :: proc(logins: ^map[int]auth.Login, number: int, got: auth.Login) -> string {
+	if number == 0 {return got == {} ? "" : "a login without a record"}
+	if want, known := logins[number]; known {return got == want ? "" : "the login changed"}
+	if got == {} {return "no login"}
+	for _, earlier in logins {
+		if got == earlier {return "a login reuses an earlier one"}
 	}
-	if want, known := w.logins[number]; known {
-		if got != want {fail(where_, "the login of %d changed", number)}
-		return
+	if _, err := map_insert(logins, number, got); err != nil {return "the login could not be kept"}
+	return ""
+}
+
+// login_trouble must refuse a reused and a changed login, and must not pass a
+// login that it could not remember.
+self_test :: proc() {
+	refuse :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		return nil, .Out_Of_Memory
 	}
-	if got == {} {fail(where_, "no login for %d", number)}
-	for _, earlier in w.logins {
-		if got == earlier {fail(where_, "login %d reuses an earlier one", number)}
+	first, second := auth.Login{0 = 1}, auth.Login{0 = 2}
+	logins := make(map[int]auth.Login)
+	defer delete(logins)
+	rows := [?]struct {
+		number: int,
+		got:    auth.Login,
+		want:   string,
+	} {
+		{0, {}, ""},
+		{0, first, "a login without a record"},
+		{1, {}, "no login"},
+		{1, first, ""},
+		{1, first, ""},
+		{1, second, "the login changed"},
+		{2, first, "a login reuses an earlier one"},
+		{2, second, ""},
 	}
-	w.logins[number] = got
+	for row, i in rows {
+		if got := login_trouble(&logins, row.number, row.got); got != row.want {fail("self test", "row %d: %q", i, got)}
+	}
+	unkept := make(map[int]auth.Login, mem.Allocator{procedure = refuse})
+	defer delete(unkept)
+	if got := login_trouble(&unkept, 1, first); got != "the login could not be kept" {fail("self test", "insertion fault: %q", got)}
 }
 
 // The model's service names as the exact scope text that Google would name.
@@ -237,6 +274,8 @@ answer_browser :: proc(p: ^Player, kind: string, where_: string) -> (bool, googl
 
 finish_sign_in :: proc(p: ^Player) {
 	google.signin_end(&p.sign)
+	delete(p.before, p.world.records)
+	p.before = ""
 	p.phase = .Idle
 }
 
@@ -253,7 +292,10 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 	switch name {
 	case "begin":
 		p.cancel = {}
-		_, _, before := record_scopes(w)
+		sum := record(w)
+		defer record_release(w, &sum)
+		before, cerr := strings.clone(sum.scopes, w.records)
+		if cerr != nil {fail(where_, "out of memory")}
 		p.before = before
 		needs := [1]google.Need{need_of(arg)}
 		expect(where_, google.signin_begin(&p.sign, &p.env, {account = ACCOUNT, needs = needs[:], config = &w.config}), .Ok)
@@ -302,11 +344,11 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 		expect(where_, got, want)
 		if got == .Ok {p.phase = .Exchanged} else {finish_sign_in(p)}
 	case "store":
-		_, before_generation, _ := record_scopes(w)
+		before_generation := record_generation(w)
 		asked := strings.fields(parameter(p.url, "scope"), context.temp_allocator)
 		result: google.Result
 		st := google.signin_store(&p.sign, &result)
-		_, after_generation, _ := record_scopes(w)
+		after_generation := record_generation(w)
 		if after_generation != before_generation {
 			// A scope that was asked for and not granted must be reported.
 			granted := strings.fields(result.granted, context.temp_allocator)
@@ -329,8 +371,9 @@ step :: proc(w: ^World, name: string, n: int, arg: string, where_: string) {
 			finish_sign_in(p)
 		}
 	case "expire":
-		sum, st := auth.inspect(&w.store, google.SERVICE, ACCOUNT)
-		if st != .Ok {fail(where_, "inspect %v", st)}
+		sum := record(w)
+		defer record_release(w, &sum)
+		if sum.state == .Absent {fail(where_, "no record to expire")}
 		w.now = sum.expires_at
 	case "ask":
 		next, lease, _ := auth.attempt_begin(&p.attempt, &w.store, google.acquisition(&p.env, ACCOUNT, 0))
@@ -390,14 +433,18 @@ lock_is_free :: proc(w: ^World) -> bool {
 }
 
 compare :: proc(w: ^World, state: json.Object, where_: string) {
-	record, rok := state["record"].(json.Object)
+	model_record, rok := state["record"].(json.Object)
 	if !rok {fail(where_, "no record")}
-	got_state, generation, scopes := record_scopes(w)
+	inspected := w.inspects
+	got := record(w)
+	defer record_release(w, &got)
 	names := [auth.State]string{.Absent = "absent", .Active = "active", .Rejected = "rejected", .Revoked = "revoked"}
-	if want := text_of(record["state"]); want != names[got_state] {fail(where_, "state %s, model %s", names[got_state], want)}
-	if want := integer(record["gen"]); u64(want) != generation {fail(where_, "generation %d, model %d", generation, want)}
-	if want := concrete(names_of(record["scopes"])); want != scopes {fail(where_, "scopes %q, model %q", scopes, want)}
-	compare_login(w, integer(record["login"]), where_)
+	if want := text_of(model_record["state"]); want != names[got.state] {fail(where_, "state %s, model %s", names[got.state], want)}
+	if want := integer(model_record["gen"]); u64(want) != got.generation {fail(where_, "generation %d, model %d", got.generation, want)}
+	if want := concrete(names_of(model_record["scopes"])); want != got.scopes {fail(where_, "scopes %q, model %q", got.scopes, want)}
+	number := integer(model_record["login"])
+	if trouble := login_trouble(&w.logins, number, got.login); trouble != "" {fail(where_, "login %d: %s", number, trouble)}
+	if w.inspects != inspected + 1 {fail(where_, "a comparison reads the record once")}
 	if want := integer(state["refreshes"]); want != w.refreshes {fail(where_, "refreshes %d, model %d", w.refreshes, want)}
 	owner := integer(state["owner"])
 	if lock_is_free(w) != (owner == -1) {fail(where_, "lock does not match owner %d", owner)}
@@ -421,6 +468,7 @@ compare :: proc(w: ^World, state: json.Object, where_: string) {
 
 main :: proc() {
 	if len(os.args) < 3 {fail("usage", "replay <directory> <trace>...")}
+	self_test()
 	steps := 0
 	for path, index in os.args[2:] {
 		data, err := os.read_entire_file(path, context.allocator)
@@ -432,6 +480,10 @@ main :: proc() {
 		w: World
 		w.now = 1_000_000
 		w.config = {client_id = "replay-client", path = "/"}
+		tracking: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&tracking, context.allocator)
+		w.records = mem.tracking_allocator(&tracking)
+		w.logins = make(map[int]auth.Login, w.records)
 		dir := fmt.aprintf("%s/trace-%d", os.args[1], index)
 		st: auth.Status
 		w.store, st = auth.open(dir, true)
@@ -457,6 +509,9 @@ main :: proc() {
 			abandon(&p)
 		}
 		auth.close(&w.store)
+		delete(w.logins)
+		if held := len(tracking.allocation_map); held != 0 {fail(path, "%d summaries or logins still held", held)}
+		mem.tracking_allocator_destroy(&tracking)
 	}
 	fmt.printfln("replayed %d traces, %d steps", len(os.args) - 2, steps)
 }

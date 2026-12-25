@@ -83,6 +83,13 @@ answers_are_projected :: proc(t: ^testing.T) {
 		testing.expectf(t, st == .Ok, "%s: %v", c.body, st)
 		testing.expect_value(t, strings.to_string(out), c.want)
 	}
+	// An update is answered for the draft that it named, or not at all.
+	for body, row in ([]string{`{"id":"d1"}`, `{"id":"r1"}`, `{"message":{"id":"m1"}}`}) {
+		out := strings.builder_make(context.temp_allocator)
+		st := project_change(transmute([]u8)body, true, &out, "d1")
+		testing.expectf(t, st == (row == 0 ? gmail.Status.Ok : gmail.Status.Bad_Response), "%s: %v", body, st)
+		testing.expect_value(t, strings.to_string(out), row == 0 ? `{"id":"d1"}` : "")
+	}
 }
 
 @(test)

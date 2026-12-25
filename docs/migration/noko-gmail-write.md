@@ -337,7 +337,7 @@ The status of a refusal: `Cancelled`, `Timeout` or `Transport` when nothing was 
 
 1. `POST` (or `PUT` for an update) to `/upload/gmail/v1/users/me/messages/send`, `.../drafts` or `.../drafts/D`, each with `?uploadType=resumable`. Body: the payload without `raw`, so `{}`, `{"threadId":"T"}`, or `{"message":{"threadId":"T"}}`. Headers: `Content-Type: application/json; charset=UTF-8`, `X-Upload-Content-Type: message/rfc822`, `X-Upload-Content-Length: N`.
 2. This opens a session and sends no mail. If its outcome is `Unknown` or its answer has no usable `Location`, the result is a refusal with `Transport` or `Bad_Response`, not an unknown outcome.
-3. `Location` must start with `https://gmail.googleapis.com/`, have at most 4,096 bytes of 0x21 to 0x7e and no `#`. Copy it before the response is destroyed.
+3. `Location` must start with `https://gmail.googleapis.com/`, have at most 4,096 bytes of 0x21 to 0x7e and no `#`. Copy it before the response is destroyed. The copy is a `secret.Secret`, so that it is zeroed when released.
 4. Run the machine below, starting with `{total = N, requests = 1}` and the step `Send`.
 
 `Send` is a `PUT` of `mime[offset:]` with `Content-Type: message/rfc822` and `Content-Range: bytes OFFSET-(N-1)/N`. `Ask` waits one second, in slices of 50 ms that check the cancel flag, then sends an empty `PUT` with `Content-Range: bytes */N`.
@@ -393,7 +393,7 @@ stdout is one JSON line. Fields that Gmail left out are left out.
 
 - Masks: `drafts(id,message(id,threadId)),nextPageToken,resultSizeEstimate` and, with `format=metadata`, `id,message(id,threadId,labelIds,snippet,payload(headers))`. Writes carry no mask.
 - `draft get` prints the headers From, To, Cc, Bcc, Subject, Date, In-Reply-To and References, in the order Gmail sent them.
-- `id` is required everywhere and must be valid; a label is a valid id. If a write was accepted and its answer does not fit, the status is `bad_response` with `Accepted_Unread`.
+- `id` is required everywhere and must be valid; a label is a valid id. A `draft update` is accepted only with a receipt for the draft it named. If a write was accepted and its answer does not fit, the status is `bad_response` with `Accepted_Unread`.
 - An unknown outcome prints `{"ok":false,"status":"outcome_unknown"}`, exit 5. All other statuses and exit codes are those of the reads.
 
 stderr has one line that starts with `noko gmail: `. Refusals of the parser print none, as today.
@@ -503,7 +503,7 @@ The upload machine decides whether the user is told "not sent" or "may have been
 
 Expected values below were computed by hand or with Python, not with the code under test.
 
-### Unit tests, `gmailwrite`: exactly 24
+### Unit tests, `gmailwrite`: exactly 27
 
 | File | Tests and expectations |
 | --- | --- |
@@ -511,7 +511,8 @@ Expected values below were computed by hand or with Python, not with the code un
 | `mail_test` (4) | `fields_are_strict`: `bcc`, `html`, a missing `from`, `to: []`, `cc: "x"`, a duplicate key. `controls_never_reach_a_header`: `hello\r\nBcc: attacker`, U+0085, in each of from, to, cc, subject, inReplyTo, references, filename, contentType. `both_base64_alphabets`: `-_8` and `+/8=` give FB FF; `A`, `A===`, `AA=A` refused. `names_in_other_scripts`: `山田太郎 <y@example.jp>` gives `=?UTF-8?B?5bGx55Sw5aSq6YOO?= <y@example.jp>`; `山田` alone is refused |
 | `mime_test` (6) | `plain_mail_is_exact`: from `sender@example.test`, to `recipient@example.test`, `Hello`, `Text` gives the 168 header bytes of 6.4 and `VGV4dA==\r\n`. `multipart_is_exact`: one attachment, fixed boundary, whole text. `size_limit_is_exact`: the same headers with a text of 19,156,554 bytes give exactly 26,214,400; one byte more is `Too_Large` (26,214,404). `subjects_wrap`: `郵便` 20 times gives three words of 60, 60 and 40 base64 characters. `long_headers_fold`: 60 recipients and 100 references, no line above 998. `file_names`: `請求書.pdf` gives `filename="___.pdf";`, a fold, and `filename*=UTF-8''%E8%AB%8B%E6%B1%82%E6%9B%B8.pdf` |
 | `forward_test` (5) | `reply_headers`: the Rust case with `<old@example.test>` and `<new@example.test>`; an id already last is not repeated; `re: x` stays; no id is `Original_Id`. `quoted_forward`: the Rust `ORIGINAL`, whole text compared. `text_part_is_found`: nested multipart, boundary `ab` inside `abc`, `--ab` in mid-line, attached text skipped, HTML only refused, ISO-2022-JP refused, quoted-printable with a soft line break. `forwarded_file`: clean CRLF gives `7bit`, a byte above 0x7f `8bit`, a lone LF base64. `encoded_words_in_quotes`: `=?UTF-8?B?5bGx55Sw?= =?utf-8?Q?_x?=` gives `山田 x`; `=?ISO-2022-JP?B?...?=` stays |
-| `upload_test` (2) | `one_loss_then_done`: Lost, Incomplete 2, Done. `requests_end`: from `requests = 1`, 15 Lost all ask again and the 16th gives `Unknown`; 15 Unsent all send again and the 16th gives `Refused` |
+| `upload_test` (4) | `one_loss_then_done`: Lost, Incomplete 2, Done. `requests_end`: from `requests = 1`, 15 Lost all ask again and the 16th gives `Unknown`; 15 Unsent all send again and the 16th gives `Refused`. `a_cancel_keeps_an_unknown_verdict`. `the_session_address_is_wiped_when_released`: accepted, refused, both cancels and no memory, with an allocator that records the release |
+| `read_darwin_test` (1) | `an_early_end_is_not_a_whole_attachment` |
 | `answer_test` (3) | `outcomes`: every row of the table in 6.5. `answers_are_projected`: full and smallest answers of each command. `bad_answers_are_refused`: wrong id, duplicate key, label with a slash |
 
 `gmailcli/write_test.odin`, exactly 4: the need of each operation; the default account and `Work` refused; one line per row of 6.7, with a newline in the path; `is_help` for the three words. With the 3 existing tests this makes 7.
@@ -525,7 +526,7 @@ Expected values below were computed by hand or with Python, not with the code un
 | `needs_the_flag` | Each send without `--allow-send`, sign-in for sender: `denied`, 3, the line of 6.7, 0 requests |
 | `needs_the_send_scope` | Sends with the flag and the scopes of `gmail:reader`, `gmail:draft`, `gmail.modify` alone, `mail.google.com` alone: `denied`, 3, `--service gmail:sender` in the line, 0 requests to either server |
 | `draft_create` | Exact method, path, bearer and body keys; decoded headers and text; `--thread`; one attachment from JSON and one from `--attach` arrive byte for byte |
-| `draft_change` | `update` is `PUT drafts/d1`, `delete` is `DELETE drafts/d1` with an empty body and prints `null` for an empty 204 |
+| `draft_change` | `update` is `PUT drafts/d1`, `delete` is `DELETE drafts/d1` with an empty body and prints `null` for an empty 204. After a JSON write and after an upload, only a receipt for `d1` is printed; a receipt without an id or for `r1` is `bad_response` with the no-repeat line |
 | `draft_reads` | Exact targets and output for `drafts list` and `draft get`, full and smallest answers |
 | `reply_and_forward` | For `draft` and `send`: one GET, one POST; thread, subject and references; quoted and attached original |
 | `send_plain` | `send message` and `send draft`: exact path and body, one request each |

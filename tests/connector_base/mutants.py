@@ -4,9 +4,11 @@ makes exactly its named case fail; a clean run comes before and after.
 usage: mutants.py <dir>
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import check
 import evidence
@@ -118,6 +120,134 @@ def retry_stub():
         uncredited(what, lost, (wire, waits, code, status, {}))
 
 
+def reap_stub():
+    """Case.start, finish and close against stubbed children: whatever fails,
+    every started child is reaped exactly once, and a failed cleanup credits no
+    mutation control. No process, file or socket is used."""
+    class Pipe:
+        closed = False
+
+        def close(self):
+            self.closed = True
+
+    class Child:
+        def __init__(self, fault):
+            self.fault, self.reaped, self.returncode, self.killed = fault, 0, None, False
+            self.stdin = self
+            self.stdout, self.stderr = Pipe(), Pipe()
+            self.drained, self.waits = False, []
+
+        def write(self, data):
+            if self.fault == "pipe":
+                raise BrokenPipeError
+
+        def close(self):
+            if self.fault == "pipe":
+                raise BrokenPipeError
+
+        def poll(self):
+            return self.returncode
+
+        def kill(self):
+            if self.fault == "kill":
+                raise OSError("kill")
+            self.killed = True
+
+        def communicate(self, timeout):
+            if timeout != check.PROCESS_LIMIT:
+                raise RuntimeError(f"reap stub: deadline {timeout}")
+            if self.fault == "timeout" and not self.killed:
+                raise subprocess.TimeoutExpired("driver", timeout)
+            if self.fault == "drain":
+                self.drained = True
+                raise OSError("drain")
+            self.reaped += 1
+            self.returncode = 0
+            return (b"not json" if self.fault == "invalid" else b"{}"), b""
+
+        def wait(self, timeout):
+            self.waits.append(timeout)
+            self.reaped += 1
+            self.returncode = 0
+
+    class Stub(check.Case):
+        def __init__(self):
+            self.processes = []
+
+        def config(self, **values):
+            return None
+
+        def command(self, operation, config):
+            return []
+
+        def environment(self):
+            return {}
+
+        dir = None
+
+    def observe(faults, raised=None, children=None):
+        children, plan = [] if children is None else children, iter(faults)
+
+        def launch(*args, **values):
+            fault = next(plan)
+            if fault == "launch":
+                raise OSError("launch")
+            children.append(Child(fault))
+            return children[-1]
+
+        def body(c):
+            processes = [c.start("acquire") for _ in faults]
+            for process in processes:
+                json.loads(c.finish(process)[0])
+                if raised:
+                    raise raised
+
+        real, check.subprocess = check.subprocess, types.SimpleNamespace(Popen=launch, PIPE=subprocess.PIPE)
+        try:
+            failed = evidence.run([body], lambda name: Stub(), lambda *_, **__: None)
+        finally:
+            check.subprocess = real
+        if [child.reaped for child in children] != [1] * len(children):
+            raise RuntimeError(f"reap stub: {faults} reaped {[child.reaped for child in children]}")
+        return failed
+
+    for faults, phase in (([None, None, None], None), ([None, "launch", None], "abnormal"),
+                          ([None, "pipe", None], "abnormal"), ([None, "timeout", None], "abnormal"),
+                          ([None, "invalid", None], "abnormal"), ([None, "invalid", "kill"], "teardown")):
+        got = {name: (f.phase, f.observation) for name, f in observe(faults).items()}
+        want = {"body": (phase, None)} if phase else {}
+        if got != want:
+            raise RuntimeError(f"reap stub: {faults} gave {got}")
+    # The original error stays in the report, and a child that could not be
+    # killed takes the credit of an observation away.
+    failed = observe([None, "kill"], evidence.Defect("wire"))
+    if "Defect: wire" not in failed["body"].trace:
+        raise RuntimeError("reap stub: the first error was lost")
+
+    def refused(failed):
+        try:
+            evidence.expect("stub", failed, {"body": "wire"})
+        except AssertionError:
+            return
+        raise RuntimeError("reap stub: a failed cleanup was credited")
+
+    refused(failed)
+    # The pipes of the second child cannot be drained: only the wait reaps it.
+    children = []
+    failed = observe([None, "drain", None], evidence.Defect("wire"), children)
+    lost = children[1]
+    got = (len(children), lost.drained, lost.stdout.closed, lost.stderr.closed,
+           [child.waits for child in children])
+    if got != (3, True, True, True, [[], [check.PROCESS_LIMIT], []]):
+        raise RuntimeError(f"reap stub: an undrained child gave {got}")
+    if (failed["body"].phase, failed["body"].observation) != ("teardown", None):
+        raise RuntimeError("reap stub: an undrained child is not a teardown failure")
+    for text in ("Defect: wire", "OSError: drain"):
+        if text not in failed["body"].trace:
+            raise RuntimeError("reap stub: the trace lost " + text)
+    refused(failed)
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:CONNECTOR_MUTANT={name}"] if name else []
@@ -129,6 +259,7 @@ def build(directory, name):
 def main():
     evidence.self_test()
     retry_stub()
+    reap_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

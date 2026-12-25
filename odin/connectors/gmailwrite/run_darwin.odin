@@ -17,6 +17,7 @@ import "core:sys/posix"
 import "core:time"
 import gmail "../gmail"
 import registry "../registry"
+import secret "../secret"
 import transport "../transport"
 
 // Both must be true before anything is sent.
@@ -420,11 +421,23 @@ upload_run :: proc(env: ^gmail.Env, permit: Permit, verb: Verb, url: string, met
 		transport.response_destroy(&answer)
 		return {}, .Bad_Response, false
 	}
-	// lifetime: this copy is owned here, because location points into answer.
-	address, cerr := strings.clone(location, context.allocator)
-	transport.response_destroy(&answer)
-	if cerr != nil {return {}, .Storage, false}
-	defer delete(address, context.allocator)
+	return upload_session(env, permit, &answer, location, mime, sending, mutate, context.allocator)
+}
+
+// How one piece or question of an upload leaves: mutate, or a fixture of it.
+@(private)
+Piece_Send :: #type proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Response, o: Outcome, st: gmail.Status, unsent: bool)
+
+// The pieces of one open session. opened is the answer that named it, which
+// location points into and which is released here.
+@(private)
+upload_session :: proc(env: ^gmail.Env, permit: Permit, opened: ^transport.Response, location: string, mime: []u8, sending: bool, send: Piece_Send, allocator: mem.Allocator) -> (resp: transport.Response, st: gmail.Status, unknown: bool) {
+	// The address alone continues the upload, so the copy is zeroed when it is
+	// released. lifetime: owned here and borrowed by send only while it runs.
+	address, kept := secret.make_secret(location, allocator)
+	transport.response_destroy(opened)
+	if !kept {return {}, .Storage, false}
+	defer secret.destroy(&address)
 
 	u := Upload{total = len(mime), requests = 1}
 	step := Upload_Step.Send
@@ -450,7 +463,7 @@ upload_run :: proc(env: ^gmail.Env, permit: Permit, verb: Verb, url: string, met
 			return {}, .Cancelled, u.unsure || last_unknown
 		}
 		headers := [?]Field{{"Content-Type", "message/rfc822"}, {"Content-Range", content_range}}
-		piece, outcome, pst, unsent := mutate(env, permit, {verb = .Put, url = address, body = body, headers = headers[:], sending = sending, upload = true})
+		piece, outcome, pst, unsent := send(env, permit, {verb = .Put, url = secret.expose(address), body = body, headers = headers[:], sending = sending, upload = true})
 		event := Upload_Event{kind = .Refused}
 		switch {
 		case outcome == .Accepted:
@@ -631,8 +644,9 @@ apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> R
 }
 
 // Writes the answer of an accepted write. A failure here does not undo it.
+// changed is the draft that an update named, "" for every other write.
 @(private)
-finish_write :: proc(env: ^gmail.Env, op: Operation, resp: ^transport.Response, out: ^strings.Builder) -> Result {
+finish_write :: proc(env: ^gmail.Env, op: Operation, changed: string, resp: ^transport.Response, out: ^strings.Builder) -> Result {
 	if op == .Draft_Delete {
 		strings.write_string(out, "{\"ok\":true,\"data\":null}")
 		return {st = .Ok}
@@ -642,7 +656,7 @@ finish_write :: proc(env: ^gmail.Env, op: Operation, resp: ^transport.Response, 
 	data := strings.builder_make(context.allocator)
 	defer strings.builder_destroy(&data)
 	strings.write_string(&data, "{\"ok\":true,\"data\":")
-	if project_change(resp.body, !sends(op), &data) != .Ok {
+	if project_change(resp.body, !sends(op), &data, changed) != .Ok {
 		return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
 	}
 	strings.write_byte(&data, '}')
@@ -657,12 +671,12 @@ finish_write :: proc(env: ^gmail.Env, op: Operation, resp: ^transport.Response, 
 
 // A write that carries no message: delete and send draft.
 @(private)
-plain_write :: proc(env: ^gmail.Env, permit: Permit, op: Operation, call: Call, out: ^strings.Builder) -> Result {
+plain_write :: proc(env: ^gmail.Env, permit: Permit, op: Operation, call: Call, out: ^strings.Builder, changed := "") -> Result {
 	resp, o, st, _ := mutate(env, permit, call)
 	defer transport.response_destroy(&resp)
 	switch o {
 	case .Accepted:
-		return finish_write(env, op, &resp, out)
+		return finish_write(env, op, changed, &resp, out)
 	case .Refused:
 		return {st = st}
 	case .Unknown:
@@ -690,6 +704,8 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 	defer if mime_owned {delete(mime, context.allocator)}
 
 	draft := !sends(req.op)
+	// An update is answered for the draft that it named; a create gets a new id.
+	changed := req.id if req.op == .Draft_Update else ""
 	verb := Verb.Post
 	tail: string
 	switch req.op {
@@ -716,7 +732,7 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 		resp, st, unknown := upload_run(env, permit, verb, url, metadata, mime, sends(req.op))
 		defer transport.response_destroy(&resp)
 		if st != .Ok || unknown {return {st = st, unknown = unknown}}
-		return finish_write(env, req.op, &resp, out)
+		return finish_write(env, req.op, changed, &resp, out)
 	}
 	payload, perr := payload_build(mime, thread, draft, context.allocator)
 	if perr.problem != .None {return result_of(perr)}
@@ -725,7 +741,7 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 	mime_owned = false
 	url := strings.concatenate({PREFIX, tail}, context.temp_allocator)
 	headers := [?]Field{{"Content-Type", "application/json; charset=UTF-8"}}
-	return plain_write(env, permit, req.op, {verb = verb, url = url, body = payload, headers = headers[:], sending = sends(req.op)}, out)
+	return plain_write(env, permit, req.op, {verb = verb, url = url, body = payload, headers = headers[:], sending = sends(req.op)}, out, changed)
 }
 
 // Runs one prepared command. out receives the JSON line, without its newline,

@@ -195,10 +195,14 @@ write_error :: proc(err: ^strings.Builder, code, text: string) {
 }
 
 @(private)
-report :: proc(err: ^strings.Builder, st: Status, account: string, needs: []Need) -> int {
+report :: proc(err: ^strings.Builder, st: Status, account: string, needs: []Need, unidentified := false) -> int {
 	code, name := exit_of(st)
 	text := strings.builder_make(context.temp_allocator)
-	message(&text, st, account, needs)
+	if unidentified && (st == .Changed || st == .Replaced) {
+		unidentified_message(&text, account, needs)
+	} else {
+		message(&text, st, account, needs)
+	}
 	write_error(err, name, strings.to_string(text))
 	return code
 }
@@ -300,7 +304,7 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		result: Result
 		defer result_destroy(&result)
 		st := sign_in(env, {account = r.account, needs = needs, config = config, no_browser = r.no_browser, timeout = time.Duration(r.timeout) * time.Second}, &result)
-		if st != .Ok && st != .Partial {return report(err, st, r.account, needs)}
+		if st != .Ok && st != .Partial {return report(err, st, r.account, needs, env.unidentified)}
 		write_account(out, st == .Ok ? "ok" : "partial", r.account, result.granted, result.missing, result.expires_at)
 		if st == .Partial {
 			text := strings.builder_make(context.temp_allocator)
@@ -327,7 +331,7 @@ cli_run :: proc(env: ^Env, r: ^Request, config: ^Client_Config, out, err: ^strin
 		return 0
 	case .Revoke:
 		st := revoke(env, r.account)
-		if st != .Ok {return report(err, st, r.account, nil)}
+		if st != .Ok {return report(err, st, r.account, nil, env.unidentified)}
 		strings.write_string(out, `{"status":"ok","account":`)
 		write_json_string(out, r.account)
 		strings.write_string(out, "}\n")

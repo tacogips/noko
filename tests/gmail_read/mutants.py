@@ -39,6 +39,38 @@ MUTANTS = {
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
 
 
+def long_ids_stub():
+    """long_ids against stubbed runs: only the refusal of the long id credits
+    short_attachment_id. No process, file or socket."""
+    paths = [check.PROFILE_TARGET, check.list_target(check.QUERY), check.detail_target("m1")]
+
+    class Stub:
+        def __init__(self, status, code, asked):
+            self.ran, self.asked, self.mail = (code, check.status_line(status), ""), asked, check.Mail()
+
+        def put(self):
+            pass
+
+        def observe(self, *args):
+            return self.ran
+
+        def paths(self):
+            return self.asked
+
+    def observed(status, code=5, asked=paths):
+        return evidence.run([check.long_ids], lambda name: Stub(status, code, asked), lambda *_, **__: None)
+
+    evidence.expect("short_attachment_id", observed("bad_response"), MUTANTS["short_attachment_id"])
+    for what, status, code, asked in (
+            ("a lost detail", "transport", 5, paths), ("a slow detail", "timeout", 5, paths),
+            ("another exit", "bad_response", 3, paths), ("no detail request", "bad_response", 5, paths[:2]),
+            ("a further request", "bad_response", 5, paths + [check.PROFILE_TARGET]),
+            ("another order", "bad_response", 5, paths[::-1])):
+        got = {name: (f.phase, f.observation) for name, f in observed(status, code, asked).items()}
+        if got != {"long_ids": ("case", None)}:
+            raise RuntimeError(f"long id stub: {what} gave {got}")
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:GMAIL_MUTANT={name}"] if name else []
@@ -49,6 +81,7 @@ def build(directory, name):
 
 def main():
     evidence.self_test()
+    long_ids_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]
