@@ -40,7 +40,7 @@ Source :: struct {
 	name, file: string,
 }
 
-@(private = "file")
+@(private)
 current_directory :: proc(a: mem.Allocator) -> (string, bool) {
 	buffer: [CATALOG_PATH_MAX]u8
 	if posix.getcwd(raw_data(buffer[:]), len(buffer)) == nil {
@@ -66,7 +66,7 @@ cannot_inspect :: proc(path: string, a: mem.Allocator) -> string {
 
 // The directory that holds the leaf of an absolute path, opened from the root
 // one component at a time without following links.
-@(private = "file")
+@(private)
 open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstring, ok: bool) {
 	slash := strings.last_index_byte(path, '/')
 	fd = i32(posix.open("/", {.DIRECTORY, .CLOEXEC}, {}))
@@ -89,7 +89,7 @@ open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstr
 }
 
 // Entry names of an open directory in byte order. fd stays open.
-@(private = "file")
+@(private)
 entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
 	copy_fd := posix.openat(posix.FD(fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
 	if copy_fd < 0 {
@@ -152,7 +152,7 @@ check_bundle :: proc(fd: i32, path: string, names: []string, a: mem.Allocator) -
 }
 
 // The mode of one entry below fd without following it. A missing entry is zero.
-@(private = "file")
+@(private)
 entry_mode :: proc(fd: i32, name: cstring) -> (mode: posix.mode_t, ok: bool) {
 	st: posix.stat_t
 	if posix.fstatat(posix.FD(fd), name, &st, {.SYMLINK_NOFOLLOW}) != .OK {

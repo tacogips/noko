@@ -10,7 +10,6 @@ import "core:unicode/utf8"
 @(private)
 MAX_DEPTH :: 128
 
-@(private)
 Kind :: enum u8 {
 	Scalar,
 	String,
@@ -20,7 +19,6 @@ Kind :: enum u8 {
 
 // key is the decoded member name. text is the raw scalar token, or the decoded
 // string value.
-@(private)
 Node :: struct {
 	kind:     Kind,
 	key:      string,
@@ -243,7 +241,6 @@ read_value :: proc(r: ^Reader, depth: int) -> (node: Node, ok: bool) {
 }
 
 // a should be an arena. The tree borrows text.
-@(private)
 read_document :: proc(text: string, a: mem.Allocator) -> (node: Node, ok: bool) {
 	if !utf8.valid_string(text) {
 		return {}, false
@@ -254,7 +251,6 @@ read_document :: proc(text: string, a: mem.Allocator) -> (node: Node, ok: bool) 
 	return node, r.at == len(r.text)
 }
 
-@(private)
 write_string :: proc(out: ^strings.Builder, text: string) {
 	hex := "0123456789abcdef"
 	strings.write_byte(out, '"')
@@ -296,7 +292,7 @@ indent :: proc(out: ^strings.Builder, depth: int) {
 	}
 }
 
-@(private)
+// It sorts object members in place. A caller that still needs author order passes a copy.
 write_value :: proc(out: ^strings.Builder, node: Node, pretty: bool, depth: int) {
 	switch node.kind {
 	case .Scalar:
