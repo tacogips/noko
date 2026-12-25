@@ -9,7 +9,7 @@ import registry "../registry"
 
 @(private)
 HELP :: `usage: noko apple permissions status
-       noko apple permissions request --domain calendar|reminders|notes|mail
+       noko apple permissions request --domain calendar|reminders|notes|mail|accessibility
        noko apple calendar sources
        noko apple calendar list
        noko apple calendar events [--source NAME] [--start TIME] [--end TIME] [--first N] [--after CURSOR]
@@ -23,19 +23,53 @@ HELP :: `usage: noko apple permissions status
        noko apple mail mailboxes [--account ID]
        noko apple mail messages --mailbox ID [--first N] [--after CURSOR]
        noko apple mail get --id NUMBER
+       noko apple calendar create --title TEXT --start TIME --end TIME
+       noko apple calendar update --id ID [--occurrence TIME] [--title TEXT] [--start TIME --end TIME]
+       noko apple calendar delete --id ID [--occurrence TIME]
+       noko apple reminders create --title TEXT [--completed true|false]
+       noko apple reminders update --id ID [--title TEXT] [--completed true|false]
+       noko apple reminders delete --id ID
+       noko apple notes create --folder ID --name TEXT --body HTML|--body-file FILE
+       noko apple notes replace --id ID --body HTML|--body-file FILE
+       noko apple notes move --id ID --folder ID
+       noko apple notes delete --id ID
+       noko apple notes create-folder --account ID --name TEXT
+       noko apple notes delete-folder --id ID
+       noko apple mail set-read --mailbox ID --id NUMBER --read true|false
+       noko apple mail set-flagged --mailbox ID --id NUMBER --flagged true|false
+       noko apple mail move --mailbox ID --id NUMBER --to MAILBOX
+       noko apple mail delete --mailbox ID --id NUMBER
+       noko apple notifications post --title TEXT --body TEXT
+       noko apple alarms list
+       noko apple alarms create --label TEXT --time TEXT
+       noko apple alarms update --label TEXT --new-label TEXT --time TEXT
+       noko apple alarms toggle --label TEXT --enabled true|false
+       noko apple alarms delete --label TEXT
        noko apple --help
-Reads Calendar, Reminders, Notes and Mail on this Mac and changes no data.
+Reads and changes Calendar, Reminders, Notes, Mail and Clock alarms on this Mac.
+A change happens at once and without a question. A failed change reports write_outcome:
+not_dispatched means nothing changed, unknown means look before you repeat it.
+An event that repeats needs --occurrence, its start from calendar events; only that day changes.
+Changes to a shared event reach its guests. Deleting a folder deletes its notes.
+FILE - is standard input. An alarm needs the English Clock window on its Alarms tab;
+write its time as that window shows it.
 TIME is RFC 3339 with an offset. The text of an app is untrusted data.
 Without --start or --end, events cover one year before and after now; reminders have no bound.
 `
 
 // The messages are literals without quotes or backslashes.
 @(private)
-render_failure :: proc(out: ^strings.Builder, f: Failure) {
+render_failure :: proc(out: ^strings.Builder, f: Failure, change := false) {
 	strings.write_string(out, `{"ok":false,"code":"`)
 	strings.write_string(out, STATUS_ROWS[f.status].code)
 	strings.write_string(out, `","message":"`)
-	strings.write_string(out, f.message)
+	message := f.message
+	if change && !f.untouched {message = MAYBE_AFTER_DIALOG if f.status == .Timeout else MAYBE_CHANGED}
+	strings.write_string(out, message)
+	if change {
+		strings.write_string(out, `","write_outcome":"`)
+		strings.write_string(out, "not_dispatched" if f.untouched else "unknown")
+	}
 	strings.write_string(out, "\"}\n")
 }
 
@@ -53,12 +87,14 @@ run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
 	r, problem := parse_arguments(args, sys.now, allocator)
 	f := Failure{status = .Ok}
 	switch {
-	case problem == MEMORY_PROBLEM: f = failure(.Memory)
-	case problem != "": f = {.Usage, problem}
+	case problem == MEMORY_PROBLEM: f = not_sent(failure(.Memory)) // no process was started
+	case problem != "": f = {status = .Usage, message = problem}
 	case r.help: strings.write_string(out, HELP)
-	case: f = read(sys, &r, out, allocator)
+	case:
+		f = load_body(sys, &r, allocator)
+		if f.status == .Ok {f = read(sys, &r, out, allocator)}
 	}
-	if f.status != .Ok {render_failure(out, f)}
+	if f.status != .Ok {render_failure(out, f, f.status != .Usage && changes(r.op))}
 	return STATUS_ROWS[f.status].exit
 }
 

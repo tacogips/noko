@@ -1,6 +1,7 @@
 // The JavaScript for Automation programs. They are constants: user text reaches
 // them only as the JSON object `input` (input.odin). Each body returns its value
-// or throws {noko: reason, number: n}. No body writes to an app.
+// or throws {noko: reason, number: n}. No body in this file writes to an app; those
+// in change_scripts.odin call will() directly before they do.
 package connector_apple
 
 // Script text: "const input = {...};\n" + SCRIPT_HEAD + body + SCRIPT_TAIL.
@@ -8,6 +9,8 @@ package connector_apple
 @(private)
 SCRIPT_HEAD :: `const result = (function () {
   const refuse = (reason, number) => { throw {noko: reason, number: number || 0}; };
+  let touched = false;
+  const will = () => { touched = true; };
   const str = x => (x === null || x === undefined) ? '' : String(x);
   const page = (rows, make) => {
     if (input.offset > 0 && input.offset >= rows.length) refuse('changed');
@@ -23,9 +26,9 @@ SCRIPT_HEAD :: `const result = (function () {
 SCRIPT_TAIL :: `
     })()};
   } catch (e) {
-    if (e && e.noko) return {ok: false, reason: e.noko, number: e.number};
+    if (e && e.noko) return {ok: false, untouched: !touched, reason: e.noko, number: e.number};
     const quoted = /\((-\d+)\)/.exec(String(e));
-    return {ok: false, reason: 'event', number: Number(e && e.errorNumber) || (quoted ? Number(quoted[1]) : 0)};
+    return {ok: false, untouched: !touched, reason: 'event', number: Number(e && e.errorNumber) || (quoted ? Number(quoted[1]) : 0)};
   }
 })();
 JSON.stringify(result).replace(/[\u007f-\uffff]/g, c => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4));

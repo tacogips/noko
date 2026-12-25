@@ -129,6 +129,34 @@ native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynam
 	return status
 }
 
+// Reads a regular file, or standard input for "-". A pipe or device by name is
+// refused, because opening one can wait for ever.
+@(private)
+native_load :: proc(ctx: rawptr, path: string, limit: int, out: ^[dynamic]u8) -> Run_Status {
+	fd := posix.FD(posix.STDIN_FILENO)
+	named := path != "-"
+	if named {
+		cpath, err := strings.clone_to_cstring(path, context.temp_allocator)
+		if err != nil {return .Memory}
+		fd = posix.open(cpath, {.CLOEXEC, .NONBLOCK})
+		if fd < 0 {return .Failed}
+	}
+	defer if named {posix.close(fd)}
+	info: posix.stat_t
+	if named && (posix.fstat(fd, &info) != .OK || !posix.S_ISREG(info.st_mode)) {return .Failed}
+	buf: [32768]u8
+	for {
+		got := posix.read(fd, raw_data(buf[:]), len(buf))
+		if got == 0 {return .Ok}
+		if got < 0 {
+			if posix.errno() == .EINTR {continue}
+			return .Failed
+		}
+		if len(out) + int(got) > limit {return .Too_Large}
+		if count, err := append(out, ..buf[:got]); err != nil || count != int(got) {return .Memory}
+	}
+}
+
 // Opens a file that only full disk access can read. It never asks and reads nothing.
 @(private)
 native_probe :: proc(ctx: rawptr) -> Access {

@@ -8,10 +8,11 @@ import "core:strings"
 
 @(private)
 Reply :: struct($T: typeid) {
-	ok:     bool,
-	reason: string,
-	number: i64,
-	value:  T,
+	ok:        bool,
+	untouched: bool, // the script had not begun to change anything
+	reason:    string,
+	number:    i64,
+	value:     T,
 }
 
 @(private)
@@ -126,7 +127,23 @@ permission_failure :: proc(op: Operation, state: i64) -> Failure {
 		case 4: f.message = "Only adding is allowed. Run: noko apple permissions request --domain reminders"
 		case: f.message = "Allow full access in System Settings, Privacy & Security, Reminders."
 		}
-	case .Mail_Accounts, .Mail_Mailboxes, .Mail_Messages, .Mail_Get:
+	case .Calendar_Create, .Calendar_Update, .Calendar_Delete:
+		switch state {
+		case 0: f.message = "noko may not change this yet. Run: noko apple permissions request --domain calendar"
+		case 4: f.message = "Only adding is allowed. Run: noko apple permissions request --domain calendar"
+		case: f.message = "Allow full access in System Settings, Privacy & Security, Calendars."
+		}
+	case .Reminders_Create, .Reminders_Update, .Reminders_Delete:
+		switch state {
+		case 0: f.message = "noko may not change this yet. Run: noko apple permissions request --domain reminders"
+		case: f.message = "Allow full access in System Settings, Privacy & Security, Reminders."
+		}
+	case .Alarms_List, .Alarms_Create, .Alarms_Update, .Alarms_Toggle, .Alarms_Delete:
+		f.message = "Allow control of System Events in System Settings, Privacy & Security, Automation."
+		if state == 0 {f.message = "noko may not use the Clock window yet. Run: noko apple permissions request --domain accessibility"}
+	case .Notifications_Post:
+		f.message = "Allow notifications in System Settings, Notifications."
+	case .Mail_Accounts, .Mail_Mailboxes, .Mail_Messages, .Mail_Get, .Mail_Set_Read, .Mail_Set_Flagged, .Mail_Move, .Mail_Delete:
 		f.message = "Allow control of Mail in System Settings, Privacy & Security, Automation."
 	case:
 		f.message = "Allow control of Notes in System Settings, Privacy & Security, Automation."
@@ -154,17 +171,17 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	for part in ([3]string{SCRIPT_HEAD, body, SCRIPT_TAIL}) {
 		whole = strings.write_string(&script, part) == len(part) && whole
 	}
-	if !whole {return value, failure(.Memory)}
+	if !whole {return value, not_sent(failure(.Memory))}
 	output := make([dynamic]u8, allocator)
 	row := COMMANDS[r.op]
 	switch sys.run(sys.ctx, strings.to_string(script), {row.timeout, row.output}, &output) {
 	case .Ok:
 	case .Failed: return value, failure(.Native)
-	case .Launch: return value, failure(.App)
+	case .Launch: return value, not_sent(failure(.App))
 	case .Timeout: return value, failure(.Timeout)
 	case .Too_Large: return value, failure(.Too_Large)
 	case .Memory: return value, failure(.Memory)
-	case .Unsupported: return value, failure(.Platform)
+	case .Unsupported: return value, not_sent(failure(.Platform))
 	}
 	reply: Reply(T)
 	if err := json.unmarshal(output[:], &reply, allocator = allocator); err != nil {
@@ -172,17 +189,34 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 		return value, failure(.Memory if is_syntax && code == .Out_Of_Memory else .Native)
 	}
 	if reply.ok {return reply.value, {status = .Ok}}
-	switch reply.reason {
-	case "permission":
-		when MUTANT == "denied_as_empty" {return value, {status = .Ok}}
-		return value, permission_failure(r.op, reply.number)
-	case "changed": return value, failure(.Changed)
-	case "too_large": return value, failure(.Too_Large)
-	case "not_found": return value, failure(.Not_Found)
-	case "timeout": return value, failure(.Timeout)
-	case "event": return value, event_failure(r.op, reply.number)
+	f = refusal(r.op, reply.reason, reply.number)
+	when MUTANT == "denied_as_empty" {
+		if reply.reason == "permission" {return value, {status = .Ok}}
 	}
-	return value, failure(.Native)
+	f.untouched = reply.untouched
+	when MUTANT == "unknown_as_clean" {f.untouched = true}
+	return value, f
+}
+
+// Why a script stopped.
+@(private = "file")
+refusal :: proc(op: Operation, reason: string, number: i64) -> Failure {
+	switch reason {
+	case "permission": return permission_failure(op, number)
+	case "changed": return failure(.Changed)
+	case "too_large": return failure(.Too_Large)
+	case "not_found": return failure(.Not_Found)
+	case "timeout": return failure(.Timeout)
+	case "event": return event_failure(op, number)
+	case "recurring": return {status = .Ambiguous, message = "The event repeats. Name one with --occurrence and its start from calendar events."}
+	case "ambiguous": return {status = .Ambiguous, message = "More than one alarm has this label."}
+	case "exists": return {status = .Changed, message = "An alarm with this label exists."}
+	case "read_only": return {status = .Unsupported, message = "This calendar or list cannot be changed."}
+	case "attachments": return {status = .Unsupported, message = "The note has attachments. Replacing its text would delete them."}
+	case "no_default": return {status = .Unsupported, message = "There is no default calendar or list. Choose one in the settings of the app."}
+	case "clock": return {status = .App, message = "Open the Clock app on its Alarms tab and run the command again. Only its English window is supported."}
+	}
+	return failure(.Native)
 }
 
 @(private = "file")
@@ -195,7 +229,7 @@ encode :: proc(value: $T, allocator: mem.Allocator) -> ([]u8, Failure) {
 	return data, {status = .Ok}
 }
 
-@(private = "file")
+@(private)
 plain :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator: mem.Allocator) -> ([]u8, Failure) {
 	value, f := exchange(sys, r, body, T, allocator)
 	if f.status != .Ok {return nil, f}
@@ -257,8 +291,12 @@ permission_status :: proc(sys: ^System, r: ^Request, allocator: mem.Allocator) -
 
 @(private = "file")
 permission_request :: proc(sys: ^System, r: ^Request, allocator: mem.Allocator) -> ([]u8, Failure) {
-	eventkit := r.domain == "calendar" || r.domain == "reminders"
-	code, f := exchange(sys, r, REQUEST_EVENTKIT if eventkit else REQUEST_AUTOMATION, i64, allocator)
+	script := REQUEST_AUTOMATION
+	switch r.domain {
+	case "calendar", "reminders": script = REQUEST_EVENTKIT
+	case "accessibility": script = REQUEST_ACCESSIBILITY
+	}
+	code, f := exchange(sys, r, script, i64, allocator)
 	// A refused Apple Event is the answer to the question, not a failure.
 	if f.status == .Permission {
 		code, f = 2, {status = .Ok}
@@ -294,6 +332,7 @@ dispatch :: proc(sys: ^System, r: ^Request, allocator: mem.Allocator) -> ([]u8, 
 		body, st := mail_body(raw.source, sys.decode, allocator)
 		if st != .Ok {return nil, failure(st)}
 		return encode(Message{raw.id, raw.subject, body}, allocator)
+	case .Calendar_Create ..= .Alarms_Delete: return change(sys, r, allocator)
 	}
 	return nil, failure(.Native)
 }
@@ -305,9 +344,13 @@ dispatch :: proc(sys: ^System, r: ^Request, allocator: mem.Allocator) -> ([]u8, 
 read :: proc(sys: ^System, r: ^Request, out: ^strings.Builder, allocator: mem.Allocator) -> Failure {
 	watched := Watched{backing = allocator}
 	data, f := dispatch(sys, r, {watched_proc, &watched})
-	if watched.failed {return failure(.Memory)}
+	if watched.failed {
+		short := failure(.Memory)
+		short.untouched = f.status != .Ok && f.untouched
+		return short
+	}
 	if f.status != .Ok {return f}
-	private := r.op != .Permissions_Status && r.op != .Permissions_Request
+	private := r.op not_in NO_APP_TEXT
 	head := `{"ok":true,"untrusted":true,"notice":"` + NOTICE + `","data":` if private else `{"ok":true,"data":`
 	tail := "}\n"
 	if reserve(&out.buf, len(out.buf) + len(head) + len(data) + len(tail)) != nil {return failure(.Memory)}

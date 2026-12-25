@@ -108,7 +108,9 @@ A family that reads data on this Mac registers `local = true` and no host,
 credential host or credential header; `local` and `any_host` together are
 refused. It opens no client and stores no credential: macOS asks the user for
 each permission. `noko apple` (`odin/connectors/apple`,
-[noko-apple-read.md](noko-apple-read.md)) is the first such family.
+[noko-apple-read.md](noko-apple-read.md)) is the first such family. A failed
+change of local data reports `write_outcome`, `not_dispatched` or `unknown`
+([noko-apple-write.md](noko-apple-write.md)).
 
 ## Checklist
 
