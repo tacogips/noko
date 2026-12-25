@@ -40,6 +40,46 @@ Screen_State :: struct {
 	prompt_drawn: u64, // the run whose prompt the last build drew
 	note:         [160]u8,
 	note_n:       int,
+	place:        Place, // of a run number in the rows
+	visits:       int, // rows drawn or compared, counted in tests
+}
+
+// Where a run or an attempt was last found in one publication. Never an
+// address: the arena of a snapshot is gone with the next one.
+Place :: struct {
+	revision, key: u64, // revision 0: nothing yet
+	at:            int, // -1: not in that publication
+}
+
+// The row of the run in rows, -1 none. One publication is searched once for a
+// number; in the next one the old row is tried first. p remembers the answer and
+// visits counts compared rows in tests. rescan is the caller's mutation control:
+// search from the first row every time.
+row_place :: proc(p: ^Place, revision, number: u64, rows: []Row, visits: ^int, rescan := false) -> int {
+	if number == 0 {return -1}
+	old := p^
+	p^ = {revision, number, -1}
+	if !rescan {
+		if old.revision == revision && old.key == number {
+			p^ = old
+			return old.at
+		}
+		if old.at >= 0 && old.at < len(rows) {
+			when ODIN_TEST {visits^ += 1}
+			if rows[old.at].number == number {
+				p.at = old.at
+				return old.at
+			}
+		}
+	}
+	for row, i in rows {
+		when ODIN_TEST {visits^ += 1}
+		if row.number == number {
+			p.at = i
+			break
+		}
+	}
+	return p.at
 }
 
 @(private)
@@ -53,25 +93,28 @@ screen_destroy :: proc(state: rawptr, a: mem.Allocator) {
 	free((^Screen_State)(state), a)
 }
 
-@(private)
+// The Runs data, borrowed until the next model update.
 data_of :: proc(v: ^appshell.View) -> (^Data, bool) {
 	return appshell.view_data(v, ID, Data)
 }
 
+// "" when the last read of the runs worked. Borrowed like the data.
+problem_of :: proc(v: ^appshell.View) -> string {
+	return appshell.view_problem_of(v, ID)
+}
+
 @(private)
-index_of :: proc(data: ^Data, number: u64) -> (int, bool) {
-	for row, i in data.rows {
-		if row.number == number {return i, true}
-	}
-	return 0, false
+row_at :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data, number: u64) -> (int, bool) {
+	at := row_place(&s.place, appshell.view_revision(v, ID), number, data.rows, &s.visits, MUTANT == "prefix_scan")
+	return at, at >= 0
 }
 
 // The latest data shows the run as not ended.
 @(private)
-is_live :: proc(v: ^appshell.View, number: u64) -> bool {
+is_live :: proc(s: ^Screen_State, v: ^appshell.View, number: u64) -> bool {
 	data, ok := data_of(v)
 	if !ok {return false}
-	i, found := index_of(data, number)
+	i, found := row_at(s, v, data, number)
 	return found && live(data.rows[i].state)
 }
 
@@ -111,6 +154,7 @@ state_color :: proc(theme: ^appshell.Theme, s: runhome.State) -> ui.Color {
 
 @(private)
 draw_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: ui.Rect, row: ^Row, index: int) {
+	when ODIN_TEST {s.visits += 1}
 	r := appshell.list_row(&s.list, area, ROW, index)
 	theme := v.theme
 	color := theme.subtle if row.number == s.selected else ui.Color{}
@@ -169,7 +213,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	}
 	data, ok := data_of(v)
 	index, found := 0, false
-	if ok {index, found = index_of(data, s.selected)}
+	if ok {index, found = row_at(s, v, data, s.selected)}
 	line := string(s.note[:s.note_n])
 	if s.note_n == 0 {
 		if s.confirm.phase == .Sent {
@@ -200,9 +244,12 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	problem := appshell.view_problem(v)
 	if ok {
 		sub: [96]u8
-		text := fmt.bprintf(sub[:], "%d active, %d in total", data.active, data.total)
+		// Counts of a list that is still being read are only a lower bound.
+		more := "+" if data.loading else ""
+		reading := ", still reading" if data.loading else ""
+		text := fmt.bprintf(sub[:], "%d%s active, %d in total%s", data.active, more, data.total, reading)
 		if data.total > MAX_RUNS {
-			text = fmt.bprintf(sub[:], "Showing the newest %d of %d", MAX_RUNS, data.total)
+			text = fmt.bprintf(sub[:], "Showing the newest %d of %d%s", MAX_RUNS, data.total, reading)
 		}
 		appshell.frame_label(f, text, .Small, x, area.top + 50, width, theme.ink_secondary)
 	}
@@ -265,7 +312,7 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 	// Only the prompt that is on screen now may be answered.
 	if s.prompt_drawn != s.confirm.run || !appshell.view_presented(v) {return false}
 	run := s.confirm.run
-	changed, send := step(s, {kind = .Confirm, live = is_live(v, run)})
+	changed, send := step(s, {kind = .Confirm, live = is_live(s, v, run)})
 	if send {
 		ticket, ok := appshell.view_post(v, VERB_CANCEL, run)
 		if ok {
@@ -282,7 +329,7 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 reveal :: proc(s: ^Screen_State, v: ^appshell.View, number: u64) {
 	data, ok := data_of(v)
 	if !ok {return}
-	if i, found := index_of(data, number); found {
+	if i, found := row_at(s, v, data, number); found {
 		appshell.list_reveal(&s.list, list_area(v), len(data.rows), ROW, i)
 	}
 }
@@ -293,7 +340,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_ROW:
 		return select(s, t.key)
 	case KIND_CANCEL:
-		if t.key != s.selected || !is_live(v, t.key) {return false}
+		if t.key != s.selected || !is_live(s, v, t.key) {return false}
 		changed, _ := step(s, {kind = .Arm, run = t.key, live = true})
 		if changed {s.note_n = 0}
 		return changed
@@ -314,13 +361,15 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		data, ok := data_of(v)
 		if !ok {return false}
 		selected: Maybe(int)
-		if i, found := index_of(data, s.selected); found {selected = i}
+		if i, found := row_at(s, v, data, s.selected); found {selected = i}
 		// Arrow keys carry the Function and Numeric_Pad flags.
 		modified := e.modifiers & {.Shift, .Control, .Option, .Command} != {}
 		next, moved := appshell.list_step(selected, len(data.rows), e.key, modified)
 		if !moved {return false}
 		changed := select(s, data.rows[next].number)
-		reveal(s, v, data.rows[next].number)
+		// The destination is known: nothing is searched for it.
+		s.place = {appshell.view_revision(v, ID), s.selected, next}
+		appshell.list_reveal(&s.list, list_area(v), len(data.rows), ROW, next)
 		return changed
 	case window.KEY_ESCAPE:
 		changed, _ := step(s, {kind = .Back})
@@ -345,7 +394,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Key:
 		return key_down(s, v, e)
 	case .Data:
-		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		if armed(s) && !is_live(s, v, s.confirm.run) {step(s, {kind = .Data})}
 		return true
 	case .Outcome:
 		run := s.confirm.run
@@ -372,6 +421,7 @@ screen_menu :: proc(state: rawptr, v: ^appshell.View, m: ^appshell.Menu) {
 	data, ok := data_of(v)
 	if !ok {return}
 	m.badge += data.active
+	if data.loading {m.partial = true}
 	text: [200]u8
 	for &row in data.rows {
 		if !live(row.state) {continue}

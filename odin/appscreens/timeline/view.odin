@@ -61,19 +61,11 @@ Focus :: enum u8 {
 	Rows,
 }
 
-// Where a run or an attempt was last found in one publication. Never an
-// address: the arena of a snapshot is gone with the next one.
-@(private)
-Place :: struct {
-	revision, key: u64, // revision 0: nothing yet
-	at:            int, // -1: not in that publication
-}
-
 @(private)
 Screen_State :: struct {
 	runs, steps, events, output: appshell.List,
-	run_place:                   Place, // of a run number in the Runs rows
-	attempt_place:               Place, // of an attempt in the steps
+	run_place:                   runs_screen.Place, // of a run number in the Runs rows
+	attempt_place:               runs_screen.Place, // of an attempt in the steps
 	visits:                      int, // rows drawn or compared, counted in tests
 	run, attempt:                u64, // 0: none
 	tab:                         Tab,
@@ -100,19 +92,8 @@ timeline_of :: proc(v: ^appshell.View) -> (^Data, bool) {
 }
 
 @(private)
-runs_of :: proc(v: ^appshell.View) -> (^runs_screen.Data, bool) {
-	return appshell.view_data(v, RUNS_ID, runs_screen.Data)
-}
-
-@(private)
 visit :: proc(s: ^Screen_State) {
 	when ODIN_TEST {s.visits += 1}
-}
-
-@(private)
-is_run :: proc(s: ^Screen_State, data: ^runs_screen.Data, index: int, number: u64) -> bool {
-	visit(s)
-	return data.rows[index].number == number
 }
 
 @(private)
@@ -121,30 +102,11 @@ is_attempt :: proc(s: ^Screen_State, data: ^Data, index: int, attempt: u64) -> b
 	return data.attempts[index].attempt == attempt
 }
 
-// The row of the run in the Runs data, -1 none. One publication is searched once
-// for a key; in the next one the old row is tried first.
+// The row of the run in the Runs data, -1 none.
 @(private)
 run_at :: proc(s: ^Screen_State, v: ^appshell.View, data: ^runs_screen.Data, number: u64) -> int {
-	revision := appshell.view_revision(v, RUNS_ID)
-	old := s.run_place
-	s.run_place = {revision, number, -1}
-	when MUTANT != "prefix_scan" {
-		if old.revision == revision && old.key == number {
-			s.run_place = old
-			return old.at
-		}
-		if old.at >= 0 && old.at < len(data.rows) && is_run(s, data, old.at, number) {
-			s.run_place.at = old.at
-			return old.at
-		}
-	}
-	for i in 0 ..< len(data.rows) {
-		if is_run(s, data, i, number) {
-			s.run_place.at = i
-			break
-		}
-	}
-	return s.run_place.at
+	revision := appshell.view_revision(v, runs_screen.ID)
+	return runs_screen.row_place(&s.run_place, revision, number, data.rows, &s.visits, MUTANT == "prefix_scan")
 }
 
 // The same for an attempt of the Timeline data.
@@ -275,7 +237,7 @@ Shown_Time :: struct {
 
 @(private)
 shown_time :: proc(s: ^Screen_State, v: ^appshell.View, data: ^Data) -> Shown_Time {
-	runs, ok := runs_of(v)
+	runs, ok := runs_screen.data_of(v)
 	if ok {
 		if i := run_at(s, v, runs, data.run); i >= 0 {
 			state := runs.rows[i].state
@@ -312,16 +274,39 @@ draw_run_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, ar
 	appshell.frame_label(f, runhome.state_title(row.state), .Small, r.left + 160, baseline, 72, state_color(theme, row.state))
 }
 
+// The detail of the selected run stays when the rows go: the space right of the
+// run column is its own then.
+@(private)
+detail_remains :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	if s.run == 0 || s.run > MAX_RUN {return false}
+	data, ok := timeline_of(v)
+	return ok && data.run == s.run && data.recorded
+}
+
 @(private)
 draw_runs :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
-	data, ok := runs_of(v)
+	data, ok := runs_screen.data_of(v)
 	list := runs_area(v)
 	appshell.frame_rect(f, {list.left + list.width - 1, list.top, 1, list.height}, v.theme.hairline)
+	// A failed read of the runs keeps the last rows: say that they may be old.
+	problem := runs_screen.problem_of(v)
 	if !ok || len(data.rows) == 0 {
 		text := "Loading runs…"
-		if ok && !data.loading {text = "No runs yet. Start one with: noko run <workflow>"}
-		appshell.frame_label(f, text, .Body, v.area.left + 256, list.top + 27, v.area.width - 272, v.theme.ink_secondary)
+		color := v.theme.ink_secondary
+		if problem != "" {
+			text, color = problem, v.theme.coral
+		} else if ok && !data.loading {
+			text = "No runs yet. Start one with: noko run <workflow>"
+		}
+		x, width := v.area.left + 256, v.area.width - 272
+		if detail_remains(s, v) {x, width = v.area.left + 24, RUNS_WIDTH - 32}
+		appshell.frame_label(f, text, .Body, x, list.top + 27, width, color)
 		return
+	}
+	if problem != "" {
+		stale: [200]u8
+		text := fmt.bprintf(stale[:], "Out of date. %s", problem)
+		appshell.frame_label(f, text, .Small, v.area.left + 24, v.area.top + 50, RUNS_WIDTH - 32, v.theme.coral)
 	}
 	if appshell.frame_push_clip(f, list) {
 		first, end := appshell.list_range(&s.runs, list, len(data.rows), RUN_ROW)
@@ -340,7 +325,7 @@ draw_head :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data:
 	title: [256]u8
 	workflow: [160]u8
 	text := fmt.bprintf(title[:], "Run %d", data.run)
-	if runs, ok := runs_of(v); ok {
+	if runs, ok := runs_screen.data_of(v); ok {
 		if i := run_at(s, v, runs, data.run); i >= 0 {
 			row := &runs.rows[i]
 			name := ""
@@ -600,14 +585,14 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 
 @(private)
 move_run :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event, modified: bool) -> bool {
-	data, ok := runs_of(v)
+	data, ok := runs_screen.data_of(v)
 	if !ok {return false}
 	selected: Maybe(int)
 	if i := run_at(s, v, data, s.run); i >= 0 {selected = i}
 	next, moved := appshell.list_step(selected, len(data.rows), e.key, modified)
 	if !moved {return false}
 	changed := select_run(s, data.rows[next].number)
-	s.run_place = {appshell.view_revision(v, RUNS_ID), s.run, next}
+	s.run_place = {appshell.view_revision(v, runs_screen.ID), s.run, next}
 	appshell.list_reveal(&s.runs, runs_area(v), len(data.rows), RUN_ROW, next)
 	follow_selection(s, v)
 	return changed
@@ -657,7 +642,7 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 
 @(private)
 scrolled :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool {
-	if runs, ok := runs_of(v); ok && ui.rect_contains(runs_area(v), e.point) {
+	if runs, ok := runs_screen.data_of(v); ok && ui.rect_contains(runs_area(v), e.point) {
 		return appshell.list_scroll(&s.runs, runs_area(v), len(runs.rows), RUN_ROW, e)
 	}
 	data, ok := timeline_of(v)
@@ -694,7 +679,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Shown:
 		changed := false
 		if s.run == 0 {
-			if data, ok := runs_of(v); ok && len(data.rows) > 0 {
+			if data, ok := runs_screen.data_of(v); ok && len(data.rows) > 0 {
 				changed = select_run(s, data.rows[0].number)
 			}
 		}

@@ -6361,7 +6361,7 @@ python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:11 appmodel:10 appshell/decide:8 appshell:12 appscreens/runs:12; do
+  for row in appservice:11 appmodel:10 appshell/decide:8 appshell:16 appscreens/runs:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -6498,7 +6498,7 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:22 appscreens/operations:9; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:24 appscreens/operations:16; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }

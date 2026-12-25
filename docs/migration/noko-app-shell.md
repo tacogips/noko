@@ -471,6 +471,7 @@ Desk :: struct {
 	pump:   proc(user: rawptr, wait_ms: int) -> bool, // wait_ms is at least 1
 	run:    proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr) -> window.Result,
 	config: window.Config, // title, size and activation; copied for each open
+	pump_error: proc(user: rawptr) -> status_item.Result, // why pump was false; may be nil
 }
 native_desk :: proc() -> Desk // desk_darwin.odin: the only production binding
 
@@ -524,12 +525,19 @@ Losing focus calls `ui.deactivate`, getting it `ui.activate`.
    active screen and `Open_Key`.
 3. `model_take` and all `model_outcome`: send `Data` to the screens whose
    section changed and `Outcome` to its section; mark dirty.
-4. Rebuild the menu text. Call `update` only if it differs from what is
-   published.
+4. Build the menu again only when a section with a menu provider changed, the
+   window failure changed or a screen called `view_menu_changed`. Call `update`
+   only if the values differ from what is published; a refused update is sent
+   again without a build. A menu that a screen left incomplete (`Menu.partial`)
+   is titled `Noko N+`, also when N is 0.
 5. If dirty and Live, `window.request_display`.
 6. `decide_turn`. Focus calls `window.request_focus`.
 
-A pump that fails is an intent to quit. `shell_run` sets the intent open, attaches
+A pump that fails is an intent to quit and a painter that cannot be prepared
+leaves no window. When no window failed, `shell_run` returns either as a failure
+(`Loop_Exited`; `Allocation` or `Renderer`) with the operation and error in
+`diag`, so the command exits nonzero; a later open that works clears the painter
+failure. `shell_run` sets the intent open, attaches
 the status item, runs the desk and detaches. A failed attach returns
 `Result{failure = .Init_Rejected}` before any window opens.
 
@@ -630,13 +638,15 @@ because that path was written for a process that ends. `cause` comes from
 takes about a second for a live run, on the worker.
 
 **Drawing**, inside the area: header 64 high with "Runs" and
-"N active, M in total" (or "Showing the newest 256 of M"); a 32 high problem line
+"N active, M in total" (or "Showing the newest 256 of M"), with "N+" and ", still
+reading" until every batch of the round is read; a 32 high problem line
 only when there is one; the list, 44 per row; a bar 56 high at the bottom. Row
 columns: number, workflow and version, state in its colour, cause or steps. A
 number of 1<<56 or more is drawn without a click target; the arrow keys reach it.
 
 The selection is a run number, not an index, so new rows do not move it. Up and
-Down step it and reveal it. The bar shows the selected run and, when it is live,
+Down step it and reveal it. Its row is remembered per publication
+(`row_place`), so a frame, a scroll step or an arrow searches no hidden row. The bar shows the selected run and, when it is live,
 **Cancel run** at the right edge. While armed, the bar shows "Cancel run N?" with
 **Keep running** exactly where **Cancel run** was and **Yes, cancel** to its left.
 Selecting another run, Escape and hiding the window are `Back`. Return confirms
@@ -805,16 +815,18 @@ after one outcome is taken); `actions_first`; `stop_closes_sources` (each
 `open` has one `close`); `create_refuses`; `allocation_failures` (fail at every
 allocation of create, publish and take; no leak).
 
-**`appshell`, 11 tests** with a fake desk and a fake screen:
+**`appshell`, 16 tests** with a fake desk and a fake screen:
 `frame_text` (`"a\nb"`, U+2028, byte 0xFF, a 2000 byte Japanese text: every label
 passes `text.validate_line_text`); `frame_limits` (2000 labels: 512 kept, 1488
 counted, capture succeeds); `label_clip`; `ellipsis` (the kept text fits by
 `text.font_measure`); `click_needs_same_target`; `target_gone_while_pressed`;
 `keys`; `menu_rows` (ids, titles, badge sum, `update` not called when equal);
 `turn_reopens` (open, Ended, open: new painter each time); `failure_does_not_loop`;
-`build_failure_keeps_scene`.
+`build_failure_keeps_scene`; `menu_is_built_on_change` (provider calls, a refused
+update, ids of the last accepted menu); `pump_failure_is_reported`;
+`painter_failure_is_reported`; `confirm_only_whole`; `refused_setup_stops`.
 
-**`runs_screen`, 12 tests** with a fake store that counts calls:
+**`runs_screen`, 17 tests** with a fake store that counts calls:
 `states` (each `Evidence` row of `noko-run-defaults.md` section 5.2);
 `ended_read_once` (10 reads: 1 status call); `running_probed_each_time`
 (10 reads: 10); `idle_read_on_change` (10 reads: 1, new stamp: 2);
@@ -822,7 +834,10 @@ counted, capture succeeds); `label_clip`; `ellipsis` (the kept text fits by
 true, true, true, false); `limit` (300 runs: 256 rows, total 300);
 `unchanged_not_published`; `selection_follows_run`; `cancel_flow` (one `cancel`
 call for the shown run after clicks on both buttons); `double_click_is_safe` (two
-clicks at the place of Cancel run: 0 calls, prompt closed); `problems`.
+clicks at the place of Cancel run: 0 calls, prompt closed); `problems`;
+`failed_reads_are_told` (health and retained rows); `refused_setup_stops`;
+`partial_counts_are_marked` (33 runs, header and badge); `index_follows_rows`;
+`work_follows_view` (17 rows visited for 100 and 256 runs, at both ends).
 
 **`tests/app_shell/check.py`**
 
@@ -863,6 +878,7 @@ a clean run before and after.
 | `APPDECIDE_MUTANT=confirm_undrawn` | Confirm is accepted in Armed | `confirm_table`, `confirm_undrawn`, and the replay of `double_click_run` |
 | `APPMODEL_MUTANT=queue_room` | room counts only queued actions | `room` |
 | `RUNS_SCREEN_MUTANT=poll_idle` | the stamp is ignored | `idle_read_on_change` |
+| `RUNS_SCREEN_MUTANT=prefix_scan` | no row is remembered | `work_follows_view` |
 | `APPSHELL_MUTANT=label_unclipped` | labels ignore the clip stack | `label_clip` |
 
 A copy of `confirm.qnt` in which Confirm also works in Armed must violate `safe`.
@@ -912,7 +928,7 @@ python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appservice:11 appmodel:9 appshell/decide:8 appshell:11 appscreens/runs:12; do
+  for row in appservice:11 appmodel:10 appshell/decide:8 appshell:16 appscreens/runs:17; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }

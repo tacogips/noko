@@ -15,8 +15,6 @@ MUTANT :: #config(TIMELINE_SCREEN_MUTANT, "")
 
 @(private)
 ID :: "timeline"
-@(private)
-RUNS_ID :: "runs" // the source of the Runs screen
 
 SCREEN :: appshell.Screen {
 	title = "Timeline",

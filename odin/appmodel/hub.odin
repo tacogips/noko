@@ -306,6 +306,15 @@ model_data :: proc(m: ^Model, id: string, $T: typeid) -> (^T, bool) {
 	return (^T)(snapshot.data), true
 }
 
+// The health of the source with this id, borrowed until the next model_take.
+// False: there is no such source.
+model_health :: proc(m: ^Model, id: string) -> (^Health, bool) {
+	for i in 0 ..< m.hub.count {
+		if m.hub.sources[i].id == id {return &m.health[i], true}
+	}
+	return nil, false
+}
+
 // The publication number of the data of this source, 0 none. No two
 // publications share one, which their addresses may.
 model_revision :: proc(m: ^Model, id: string) -> u64 {

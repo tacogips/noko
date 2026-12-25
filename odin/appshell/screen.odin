@@ -57,9 +57,26 @@ view_revision :: proc(v: ^View, id: string) -> u64 {
 
 // "" when the last read worked. Borrowed for this call.
 view_problem :: proc(v: ^View) -> string {
-	health := &v.shell.model.health[v.section]
+	return problem_of(&v.shell.model.health[v.section])
+}
+
+// The same for the source with this id, "" also when there is none. Borrowed
+// until the next model update.
+view_problem_of :: proc(v: ^View, id: string) -> string {
+	health, ok := appmodel.model_health(&v.shell.model, id)
+	return problem_of(health) if ok else ""
+}
+
+@(private)
+problem_of :: proc(health: ^appmodel.Health) -> string {
 	if !health.failed {return ""}
 	return appmodel.problem_text(&health.problem)
+}
+
+// A menu provider reads something that no publication changes: build the menu
+// again on the next turn.
+view_menu_changed :: proc(v: ^View) {
+	v.shell.menu_stale = true
 }
 
 // The newest ticket of this screen's actions that the data and problem now held

@@ -3,6 +3,7 @@
 package timeline_screen
 
 import runhost "../../runhost"
+import "core:strings"
 import "core:testing"
 
 import appmodel "../../appmodel"
@@ -10,6 +11,7 @@ import appshell "../../appshell"
 import runhome "../../runhome"
 import runs_screen "../runs"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
+import txt "../../../vendor/emaki/odin/gekko/text"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
 
@@ -103,7 +105,7 @@ publication_begin :: proc(r: ^Rig, limit: ^Short, out: ^Publication) -> bool {
 // The hub owns the snapshot from here.
 @(private = "file")
 publication_send :: proc(r: ^Rig, section: int, p: Publication) {
-	appmodel.hub_publish(r.hub, section, p.snapshot, p.draft)
+	appmodel.read_complete(r.hub, section, p.snapshot, p.draft, .Published, {})
 	turn(r)
 }
 
@@ -789,4 +791,135 @@ work_follows_view :: proc(t: ^testing.T) {
 			testing.expectf(t, n <= 52, "%d rows visited, last %v", n, last)
 		}
 	}
+}
+
+// A read of the runs that published nothing: Failed with this text, or
+// Unchanged.
+@(private = "file")
+runs_read :: proc(r: ^Rig, status: appmodel.Read_Status, text := "") -> bool {
+	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
+	if !ok {return false}
+	problem: appmodel.Problem
+	appmodel.problem_set(&problem, text)
+	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
+	turn(r)
+	return true
+}
+
+// The warning in the run column is cut to its width.
+@(private = "file")
+flagged_stale :: proc(r: ^Rig) -> bool {
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if strings.has_prefix(label.text, "Out of date.") {return true}
+	}
+	return false
+}
+
+@(test)
+runs_failure_is_flagged :: proc(t: ^testing.T) {
+	BROKEN :: "The runs folder cannot be read."
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+
+	// Before any rows: a failure, neither loading nor empty.
+	if !testing.expect(t, runs_read(&r, .Failed, BROKEN)) {return}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, BROKEN) && !drawn(&r, "Loading runs…"))
+
+	if !testing.expect(t, publish_runs(&r, .Completed, 2, 1)) {return}
+	draw(t, &r)
+	testing.expect(t, !drawn(&r, BROKEN) && !flagged_stale(&r))
+	press(&r, 300, 130) // run 1
+	s := state_of(&r)
+	testing.expect_value(t, s.run, u64(1))
+	revision := appmodel.model_revision(&r.sh.model, runs_screen.ID)
+	draw(t, &r)
+
+	if !testing.expect(t, runs_read(&r, .Failed, BROKEN)) {return}
+	testing.expect(t, r.sh.dirty) // health alone redraws this screen
+	draw(t, &r)
+	testing.expect(t, flagged_stale(&r))
+	testing.expect_value(t, run_targets(&r), 2) // the rows stay
+	testing.expect_value(t, s.run, u64(1))
+
+	if !testing.expect(t, runs_read(&r, .Unchanged)) {return}
+	testing.expect(t, r.sh.dirty)
+	draw(t, &r)
+	testing.expect(t, !flagged_stale(&r))
+	testing.expect_value(t, run_targets(&r), 2)
+	testing.expect_value(t, s.run, u64(1))
+	testing.expect_value(t, appmodel.model_revision(&r.sh.model, runs_screen.ID), revision)
+}
+
+// The notice that starts with this is drawn, and its measured box meets neither
+// of the two tab targets.
+@(private = "file")
+notice_clears_tabs :: proc(t: ^testing.T, r: ^Rig, prefix: string, loc := #caller_location) {
+	found, tabs := 0, 0
+	for label in r.sh.frame.labels[:r.sh.frame.label_count] {
+		if !strings.has_prefix(label.text, prefix) {continue}
+		found += 1
+		metrics, err := txt.font_measure(&r.sh.frame.fonts[.Body], label.text)
+		testing.expect_value(t, err, txt.Error.None, loc = loc)
+		left, right := f32(label.baseline.x), f32(label.baseline.x) + f32(metrics.advance)
+		top, bottom := f32(label.baseline.y - label.size_pt), f32(label.baseline.y + 0.4 * label.size_pt)
+		for c in ui.window_commands(&r.sh.scene) {
+			kind := u8(u64(c.id) >> 56)
+			if c.kind != .Target || (kind != KIND_STEPS_TAB && kind != KIND_EVENTS_TAB) {continue}
+			tabs += 1
+			apart := right <= c.rect.left || c.rect.left + c.rect.width <= left || bottom <= c.rect.top || c.rect.top + c.rect.height <= top
+			testing.expect(t, apart, loc = loc)
+		}
+	}
+	testing.expect_value(t, found, 1, loc = loc)
+	testing.expect_value(t, tabs, 2, loc = loc)
+}
+
+// The rows go while the detail of the chosen run stays: the notice of the run
+// list keeps to its column. The tabs cover x = 456 to 648, y = 64 to 100.
+@(test)
+runs_notice_clears_the_tabs :: proc(t: ^testing.T) {
+	BROKEN :: "The runs folder cannot be read."
+	f: Fake
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !testing.expect(t, publish_runs(&r, .Completed, 1)) {return}
+	draw(t, &r)
+	press(&r, 300, 86) // run 1
+	s := state_of(&r)
+	testing.expect_value(t, s.run, u64(1))
+	if !testing.expect(t, publish_omitted(&r, 1, 12)) {return}
+	draw(t, &r)
+
+	if !testing.expect(t, publish_runs(&r, .Completed)) {return}
+	draw(t, &r)
+	notice_clears_tabs(t, &r, "No runs yet")
+
+	if !testing.expect(t, runs_read(&r, .Failed, BROKEN)) {return}
+	draw(t, &r)
+	notice_clears_tabs(t, &r, "The runs")
+	testing.expect(t, !r.sh.model.health[1].failed)
+	press(&r, 562, 82) // Events
+	testing.expect_value(t, s.tab, Tab.Events)
+	draw(t, &r)
+	press(&r, 466, 82) // Steps
+	testing.expect_value(t, s.tab, Tab.Steps)
+	draw(t, &r)
+	testing.expect_value(t, s.run, u64(1))
+	testing.expect(t, drawn(&r, "12 replaced attempts are not shown."))
+
+	if !testing.expect(t, runs_read(&r, .Unchanged)) {return}
+	draw(t, &r)
+	notice_clears_tabs(t, &r, "No runs yet")
+
+	if !testing.expect(t, publish_runs(&r, .Completed, 1)) {return}
+	draw(t, &r)
+	testing.expect_value(t, run_targets(&r), 1)
+	testing.expect_value(t, s.run, u64(1))
+	testing.expect(t, drawn(&r, "12 replaced attempts are not shown."))
 }

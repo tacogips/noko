@@ -240,18 +240,62 @@ Read :: struct {
 }
 
 @(private = "file")
-read :: proc(r: ^Reader, full := false) -> (out: Read) {
-	draft := appmodel.Draft{allocator = context.temp_allocator}
+read :: proc(r: ^Reader, full := false, drafts := context.temp_allocator) -> (out: Read) {
+	draft := appmodel.Draft{allocator = drafts}
 	out.status = reader_read(r, full, nil, &draft, &out.problem)
 	if out.status == .Published {out.data = (^Data)(draft.data)}
 	return
 }
 
+// False with nothing to close.
 @(private = "file")
-opened :: proc(t: ^testing.T, f: ^Fake) -> ^Reader {
+opened :: proc(t: ^testing.T, f: ^Fake) -> (^Reader, bool) {
 	r, ok := reader_open(store_of(f), "/home", context.allocator)
-	testing.expect(t, ok)
-	return r
+	return r, testing.expect(t, ok && r != nil)
+}
+
+// The data of a read that must publish this many rows. Nothing of a snapshot
+// may be touched before it.
+@(private = "file")
+must_publish :: proc(t: ^testing.T, r: ^Reader, rows: int, loc := #caller_location) -> (^Data, bool) {
+	got := read(r)
+	if !testing.expect_value(t, got.status, appmodel.Read_Status.Published, loc = loc) {return nil, false}
+	if !testing.expect(t, got.data != nil, loc = loc) {return nil, false}
+	if !testing.expect_value(t, len(got.data.rows), rows, loc = loc) {return nil, false}
+	return got.data, true
+}
+
+// Where the listing of both scopes stopped.
+@(private = "file")
+Listing :: enum u8 {
+	Ok,
+	No_Reader,
+	Not_Published,
+	Wrong_Rows,
+}
+
+// Opens a reader, reads once and checks the rows of both scopes. Asserts nothing
+// when it cannot open or publish, so that a refusal can be expected.
+@(private = "file")
+both_scopes :: proc(t: ^testing.T, f: ^Fake, memory, drafts: mem.Allocator) -> Listing {
+	r, ok := reader_open(store_of(f), "/home", memory)
+	if !ok {return .No_Reader}
+	defer reader_close(r)
+	got := read(r, drafts = drafts)
+	if got.status != .Published || got.data == nil {return .Not_Published}
+	if !testing.expect_value(t, len(got.data.rows), 3) {return .Wrong_Rows}
+	testing.expect_value(t, got.data.stamp, u64(1))
+	testing.expect_value(t, string_of(&got.data.profile), "default")
+	want := [3]string{"alpha", "beta", "team"}
+	revisions := [3]u64{2, 3, 7}
+	for &row, i in got.data.rows {
+		testing.expect_value(t, string_of(&row.identity), want[i])
+		testing.expect_value(t, string_of(&row.name), want[i])
+		testing.expect_value(t, string_of(&row.workflow), "daily")
+		testing.expect_value(t, row.revision, revisions[i])
+		testing.expect_value(t, row.scope, instances.Scope.Project if i == 2 else instances.Scope.User)
+	}
+	return .Ok
 }
 
 @(private = "file")
@@ -271,22 +315,28 @@ lists_both_scopes :: proc(t: ^testing.T) {
 	if !testing.expect(t, add(&f, "alpha", .User, 2)) {return}
 	if !testing.expect(t, add(&f, "team", .Project, 7)) {return}
 	if !testing.expect(t, add(&f, "beta", .User, 3)) {return}
-	r := opened(t, &f)
-	defer reader_close(r)
-	got := read(r)
-	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
-	testing.expect_value(t, got.data.stamp, u64(1))
-	testing.expect_value(t, string_of(&got.data.profile), "default")
-	testing.expect_value(t, len(got.data.rows), 3)
-	want := [3]string{"alpha", "beta", "team"}
-	revisions := [3]u64{2, 3, 7}
-	for &row, i in got.data.rows {
-		testing.expect_value(t, string_of(&row.identity), want[i])
-		testing.expect_value(t, string_of(&row.name), want[i])
-		testing.expect_value(t, string_of(&row.workflow), "daily")
-		testing.expect_value(t, row.revision, revisions[i])
-		testing.expect_value(t, row.scope, instances.Scope.Project if i == 2 else instances.Scope.User)
-	}
+	tracking: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&tracking, context.allocator)
+	defer mem.tracking_allocator_destroy(&tracking)
+	// lifetime: the budgets and allocators outlive both_scopes, their only user.
+	none, plenty := Budget{}, Budget{left = max(int)}
+	refused := Failing{budget = &none, backing = mem.tracking_allocator(&tracking)}
+	memory := Failing{budget = &plenty, backing = mem.tracking_allocator(&tracking)}
+
+	// A refused reader: nothing is read.
+	testing.expect_value(t, both_scopes(t, &f, {failing_proc, &refused}, context.temp_allocator), Listing.No_Reader)
+	testing.expect_value(t, f.list_calls, 0)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
+
+	// A refused first snapshot: the lists are read, and nothing depends on them.
+	testing.expect_value(t, both_scopes(t, &f, {failing_proc, &memory}, {failing_proc, &refused}), Listing.Not_Published)
+	testing.expect_value(t, f.list_calls, 2)
+	testing.expect_value(t, f.show_calls + f.remove_calls + f.stop_calls, 0)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
+
+	testing.expect_value(t, both_scopes(t, &f, {failing_proc, &memory}, context.temp_allocator), Listing.Ok)
+	testing.expect_value(t, f.list_calls, 4)
+	testing.expect_value(t, len(tracking.allocation_map), 0)
 }
 
 @(test)
@@ -294,9 +344,11 @@ image_read_on_change :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	for _ in 0 ..< 10 {read(r)}
+	if _, listed := must_publish(t, r, 1); !listed {return}
+	for _ in 0 ..< 9 {testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)}
 	testing.expect_value(t, f.list_calls, 2) // one per scope
 	f.image.size += 1
 	read(r)
@@ -308,12 +360,12 @@ absent_and_refused :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	f.place = .Absent
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	got := read(r)
-	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
-	testing.expect_value(t, len(got.data.rows), 0)
-	testing.expect_value(t, got.data.folder, Folder.Absent)
+	got, listed := must_publish(t, r, 0)
+	if !listed {return}
+	testing.expect_value(t, got.folder, Folder.Absent)
 	testing.expect_value(t, f.list_calls, 0)
 	f.place = .Refused
 	refused := read(r)
@@ -321,9 +373,8 @@ absent_and_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, appmodel.problem_text(&refused.problem), "The instances folder must be private (mode 0700).")
 	f.place = .Ready
 	if !testing.expect(t, add(&f, "alpha")) {return}
-	again := read(r)
-	testing.expect_value(t, again.status, appmodel.Read_Status.Published)
-	testing.expect_value(t, len(again.data.rows), 1)
+	_, again := must_publish(t, r, 1)
+	testing.expect(t, again)
 }
 
 @(test)
@@ -332,17 +383,18 @@ profile_change_reloads :: proc(t: ^testing.T) {
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
 	if !testing.expect(t, add(&f, "other", profile = "work")) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	first := read(r)
-	testing.expect_value(t, first.data.stamp, u64(1))
+	first, listed := must_publish(t, r, 1)
+	if !listed {return}
+	testing.expect_value(t, first.stamp, u64(1))
 	f.profile = "work"
-	second := read(r)
-	testing.expect_value(t, second.status, appmodel.Read_Status.Published)
-	testing.expect_value(t, second.data.stamp, u64(2))
-	testing.expect_value(t, string_of(&second.data.profile), "work")
-	testing.expect_value(t, len(second.data.rows), 1)
-	testing.expect_value(t, string_of(&second.data.rows[0].identity), "other")
+	second, switched := must_publish(t, r, 1)
+	if !switched {return}
+	testing.expect_value(t, second.stamp, u64(2))
+	testing.expect_value(t, string_of(&second.profile), "work")
+	testing.expect_value(t, string_of(&second.rows[0].identity), "other")
 }
 
 @(test)
@@ -353,21 +405,23 @@ detail_follows_request :: proc(t: ^testing.T) {
 	for session := u64(7); session >= 1; session -= 1 {
 		if !testing.expect(t, add_run(&f, Run{session = session, revision = 1, phase = .Completed})) {return}
 	}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	first := read(r)
-	testing.expect(t, !first.data.detail.present)
+	first, listed := must_publish(t, r, 1)
+	if !listed {return}
+	testing.expect(t, !first.detail.present)
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Done)
-	got := read(r)
-	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
-	testing.expect_value(t, got.data.stamp, u64(1))
-	detail := &got.data.detail
+	got, shown := must_publish(t, r, 1)
+	if !shown {return}
+	testing.expect_value(t, got.stamp, u64(1))
+	detail := &got.detail
 	testing.expect(t, detail.present)
 	testing.expect_value(t, string(detail.environment.text[:detail.environment.n]), "A, B")
 	testing.expect_value(t, detail.environment.count, 2)
 	testing.expect_value(t, string(detail.variables.text[:detail.variables.n]), "limit")
 	testing.expect_value(t, detail.nodes.count, 0)
-	testing.expect_value(t, detail.run_count, 5)
+	if !testing.expect_value(t, detail.run_count, 5) {return}
 	testing.expect_value(t, detail.total, 7)
 	for i in 0 ..< 5 {
 		testing.expect_value(t, detail.runs[i].session, u64(7 - i))
@@ -381,11 +435,14 @@ show_is_fenced :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	if _, listed := must_publish(t, r, 1); !listed {return}
 	if !testing.expect(t, changed(&f)) {return}
-	testing.expect_value(t, read(r).data.stamp, u64(2))
+	again, relisted := must_publish(t, r, 1)
+	if !relisted {return}
+	testing.expect_value(t, again.stamp, u64(2))
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Stale)
 	testing.expect(t, !r.want.set)
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(2, 0)), Code.Done)
@@ -397,11 +454,14 @@ remove_is_fenced :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	if _, listed := must_publish(t, r, 1); !listed {return}
 	if !testing.expect(t, changed(&f)) {return}
-	testing.expect_value(t, read(r).data.stamp, u64(2))
+	again, relisted := must_publish(t, r, 1)
+	if !relisted {return}
+	testing.expect_value(t, again.stamp, u64(2))
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), Code.Stale)
 	testing.expect_value(t, f.remove_calls, 0)
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(2, 0)), Code.Done)
@@ -415,9 +475,10 @@ remove_refuses_running :: proc(t: ^testing.T) {
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
 	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Running})) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	if _, listed := must_publish(t, r, 1); !listed {return}
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), Code.Running)
 	testing.expect_value(t, f.remove_calls, 0)
 }
@@ -430,13 +491,14 @@ stop_is_fenced :: proc(t: ^testing.T) {
 	if !testing.expect(t, add(&f, "alpha")) {return}
 	if !testing.expect(t, add_run(&f, Run{session = 4, revision = 9, phase = .Running})) {return}
 	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 8, phase = .Completed})) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	if _, listed := must_publish(t, r, 1); !listed {return}
 	// No detail was published yet.
 	testing.expect_value(t, act(r, VERB_STOP, 4), Code.Stale)
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Done)
-	read(r)
+	if _, shown := must_publish(t, r, 1); !shown {return}
 	testing.expect_value(t, act(r, VERB_STOP, 9), Code.Stale)
 	testing.expect_value(t, act(r, VERB_STOP, 3), Code.Stale)
 	testing.expect_value(t, f.stop_calls, 0)
@@ -450,9 +512,10 @@ remove_needs_runs :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	if !testing.expect(t, add(&f, "alpha")) {return}
-	r := opened(t, &f)
+	r, ok := opened(t, &f)
+	if !ok {return}
 	defer reader_close(r)
-	read(r)
+	if _, listed := must_publish(t, r, 1); !listed {return}
 	Case :: struct {
 		why:  instances.Error,
 		code: Code,
@@ -496,17 +559,35 @@ make_dir :: proc(t: ^testing.T, path: string) {
 	testing.expect(t, posix.chmod(cpath(path), transmute(posix.mode_t)u16(0o700)) == .OK)
 }
 
-// The real path, since the store refuses every symbolic link component.
+// A new private folder below TMPDIR, by its real path since the store refuses
+// every symbolic link component. made false: there is no path, and none may be
+// built from it.
 @(private = "file")
-new_home :: proc(t: ^testing.T) -> string {
+make_home :: proc(a: mem.Allocator) -> (home: string, made: bool) {
 	base := posix.getenv("TMPDIR")
-	if base == nil {testing.fail_now(t, "TMPDIR is required")}
-	resolved: [1024]u8
-	if posix.realpath(base, raw_data(resolved[:])) == nil {testing.fail_now(t, "TMPDIR is unresolved")}
-	buf: [1100]u8
-	n := copy(buf[:len(buf) - 1], fmt.tprintf("%s/inst.XXXXXX", string(cstring(raw_data(resolved[:])))))
-	if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create the private directory")}
-	return strings.clone(string(buf[:n]), context.temp_allocator)
+	resolved: [posix.PATH_MAX]u8
+	if base == nil || posix.realpath(base, raw_data(resolved[:])) == nil {return "", false}
+	buf: [posix.PATH_MAX]u8
+	spelled := fmt.bprintf(buf[:len(buf) - 1], "%s/inst.XXXXXX", string(cstring(raw_data(resolved[:]))))
+	// A spelling that fills the buffer may be cut.
+	if len(spelled) >= len(buf) - 1 || posix.mkdtemp(raw_data(buf[:])) == nil {return "", false}
+	copied, err := strings.clone(string(cstring(raw_data(buf[:]))), a)
+	if err != nil || copied == "" {return "", false}
+	return copied, true
+}
+
+// Runs with a new home, or not at all.
+@(private = "file")
+with_home :: proc(a: mem.Allocator, user: rawptr, run: proc(user: rawptr, home: string)) -> bool {
+	home, made := make_home(a)
+	if !made {return false}
+	run(user, home)
+	return true
+}
+
+@(private = "file")
+no_memory :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
 }
 
 @(private = "file")
@@ -560,7 +641,20 @@ read_image_file :: proc(path: string) -> string {
 
 @(test)
 native_stop_without_journal :: proc(t: ^testing.T) {
-	home := new_home(t)
+	// A home whose copy fails starts nothing: no store and no child path.
+	calls := 0
+	count :: proc(user: rawptr, home: string) {(^int)(user)^ += 1}
+	testing.expect(t, !with_home(mem.Allocator{procedure = no_memory}, &calls, count))
+	testing.expect_value(t, calls, 0)
+	testing.expect(t, with_home(context.temp_allocator, &calls, count))
+	testing.expect_value(t, calls, 1)
+
+	testing.expect(t, with_home(context.temp_allocator, t, native_stop_case), "no private home")
+}
+
+@(private = "file")
+native_stop_case :: proc(user: rawptr, home: string) {
+	t := (^testing.T)(user)
 	store := native_store()
 	problem: appmodel.Problem
 	place, _ := store.place(store.user, home, &problem)
@@ -604,7 +698,7 @@ native_stop_without_journal :: proc(t: ^testing.T) {
 	instances.result_release(&listed)
 	detail: Detail
 	testing.expect_value(t, store.runs(store.user, home, who, &detail, context.allocator), instances.Error.None)
-	testing.expect_value(t, detail.run_count, 1)
+	if !testing.expect_value(t, detail.run_count, 1) {return}
 	testing.expect_value(t, detail.runs[0].session, session)
 	testing.expect_value(t, detail.runs[0].phase, execution.Phase.Running)
 	nobody := Who{profile = "default", scope = .User, identity = "nobody"}
@@ -619,6 +713,7 @@ native_stop_without_journal :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, Code.Unreachable)
 	after: Detail
 	testing.expect_value(t, store.runs(store.user, home, who, &after, context.allocator), instances.Error.None)
+	if !testing.expect_value(t, after.run_count, 1) {return}
 	testing.expect_value(t, after.runs[0].phase, execution.Phase.Running)
 	testing.expect_value(t, read_image_file(image), before)
 }
@@ -671,8 +766,8 @@ rig_open :: proc(t: ^testing.T, r: ^Rig, f: ^Fake, second := false) -> bool {
 		appmodel.hub_destroy(hub)
 		return false
 	}
-	reader := opened(t, f)
-	if reader == nil {
+	reader, read_ok := opened(t, f)
+	if !read_ok {
 		appshell.shell_destroy(sh)
 		appmodel.hub_destroy(hub)
 		return false

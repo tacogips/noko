@@ -77,6 +77,7 @@ run :: proc(args: []string) -> int {
 	delete(home)
 	if result.failure != .None {
 		fmt.eprintfln("noko-app: the window stopped: %v", result.failure)
+		if result.diag_len > 0 {fmt.eprintfln("noko-app: %s", string(result.diag[:result.diag_len]))}
 		return 1
 	}
 	return 1 if abandoned > 0 else 0

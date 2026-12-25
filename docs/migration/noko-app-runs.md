@@ -369,13 +369,18 @@ Data :: struct {
 }
 
 Which :: enum u8 {Current, Rotated}
+Log_Folder :: struct {fd: i32, device: u64}
 Store :: struct {
-	user:  rawptr,
-	stamp: proc(user: rawptr, home: string, which: Which) -> (Stamp, File_State),
-	// The last len(buf) bytes. whole: the file starts at buf[0].
-	tail:  proc(user: rawptr, home: string, which: Which, buf: []u8) -> (n: int, whole: bool, state: File_State),
+	user:   rawptr,
+	folder: proc(user: rawptr, home: string) -> (Log_Folder, File_State),
+	open:   proc(user: rawptr, folder: Log_Folder, which: Which) -> (fd: i32, stamp: Stamp, state: File_State),
+	// The last len(buf) bytes of a file of size bytes. whole: it starts at buf[0].
+	tail:   proc(user: rawptr, fd: i32, size: u64, buf: []u8) -> (n: int, whole: bool, state: File_State),
+	close:  proc(user: rawptr, fd: i32),
 }
-// Stamp and File_State as in 5.3, declared again: neither screen imports the other.
+// Stamp as in 5.3, declared again: neither screen imports the other. File_State
+// also has .Replaced: a regular private file without a link, rotated away
+// between its open and its check.
 
 // {"detail":null|"x","event":"x","name":"x"} exactly as appservice writes it.
 parse_line :: proc "contextless" (line: string) -> (Entry, bool)
@@ -603,9 +608,19 @@ A private `tally(data: ^runs_screen.Data) -> Tally` makes the four counts and a 
 `[runs_screen.MAX_RUNS]u16` of indices for part 3 in one pass. `build` and the scroll
 event call it. Nothing is kept between calls, because the shell sends `Data` only to
 the section that changed and a borrowed row must not outlive a model update. The pass
-is limited to 256 rows, and the shell builds only when something changed.
+is limited to 256 rows, and runs once for each publication of the Runs data: the
+screen keeps the counts and row indices with that publication's number.
 
-Reader: stamps of both files first. Unchanged and not `full`: `.Unchanged`. Read the
+The health of the Runs source is read by name (`runs_screen.problem_of`), apart
+from the log's own. A failed read keeps the rows, which Operations and Timeline
+then mark as possibly out of date; before the first rows they say the failure
+instead of loading or empty.
+
+Reader: one attempt opens the logs folder once and each file at most once; the
+marks and the bytes of a file come from one descriptor, and all are closed with
+the attempt. A replaced file, or one file under both names, repeats the attempt,
+at most `MAX_ATTEMPTS` (3) times, after which what is shown stays. Unchanged marks
+and not `full`: `.Unchanged`. Read the
 last 64 KiB of the current file. If it is `whole` and has fewer than 512 entries,
 read the tail of the rotated file for the rest. Drop the first piece of a tail that
 is not whole, up to its first `\n`, and a last line without `\n` (it is still being
@@ -614,7 +629,7 @@ events yet." `.Refused` and `.Failed` give the problem "The service log cannot b
 read." `native_store` opens `approot.open_explained(home, .App, false)`, then `logs`
 and the file by `openat`, with the file rules of 6.5 except that the size may be
 larger than the buffer. It never takes `supervisor.lock`. A rotation between the two
-reads can show a line twice or not at all until the next read two seconds later.
+opens shows one file under both names, which is read again.
 
 ## 9. Ownership and failure
 
@@ -916,7 +931,7 @@ not copied from output.
 For `replaced_bound`: 301 attempts, 300 of them replaced, 256 kept, so 44 omitted and
 256 + 1 entries.
 
-`appscreens/timeline`, 22 tests with a fake `Store`:
+`appscreens/timeline`, 24 tests with a fake `Store`:
 
 | Test | Expectation |
 | --- | --- |
@@ -925,6 +940,8 @@ For `replaced_bound`: 301 attempts, 300 of them replaced, 256 kept, so 44 omitte
 | `races_are_quiet` | four races are `.Unchanged`, the fifth `.Failed`, then a success publishes; another run, a missing or refused journal, a success or a pause in between starts again |
 | `open_fails_cleanly` | every failing allocation of `reader_open` leaves no reader |
 | `output_limits` | the engine's bound of each kind and wave, shown whole or not at all |
+| `runs_failure_is_flagged` | a failed Runs read is neither loading nor empty; old rows are flagged and kept with the selection |
+| `runs_notice_clears_the_tabs` | with the detail kept and no run rows, the notice stays in the run column |
 | `failed_view_reads` | a failed first and later read keep health and rows as the worker does |
 | `stale_step_hits` | a press on a step of one run selects nothing after another run is chosen |
 | `unsupported_run_numbers` | `MAX_RUN` is followed, `MAX_RUN + 1` is explained and asks nothing |
@@ -941,12 +958,16 @@ For `replaced_bound`: 301 attempts, 300 of them replaced, 256 kept, so 44 omitte
 | `texts` | every text of section 7 |
 | `keyboard` | Up, Down, Left, Right and the revealed row |
 
-`appscreens/operations`, 8 tests: `parse_valid` (null and text detail), `parse_refused`
+`appscreens/operations`, 16 tests: `parse_valid` (null and text detail), `parse_refused`
 (changed key order, space, upper case, 65 bytes, empty value, trailing byte),
 `tail_edges` (cut first line, torn last line), `rotated` (rest comes from `.1`, never
 above 512), `services` (last event and restarts by name), `reads_on_change`, `counts`
 (one run of each state gives active 2, waiting 1, failed 1, completed 1 and attention
-4), `texts`.
+4), `texts`, `handles_per_poll` (one folder and two descriptors, no tail when
+unchanged, all closed), `rotation_retries`, `native_log_checks` (real files),
+`failed_reads_are_told`, `runs_failure_is_flagged`, `counts_once_per_publication`,
+`open_fails_cleanly`, `close_failures_are_told`. The file changes of `native_log_checks`
+are in `tests/app_runs/logfixture`, which only the tests import.
 
 ### 12.2 `tests/app_runs/check.py`
 
@@ -1037,7 +1058,7 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:20 appscreens/operations:9; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:24 appscreens/operations:16; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }

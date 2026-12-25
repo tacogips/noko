@@ -21,6 +21,7 @@ MUTANTS = [
     ("APPDECIDE_MUTANT", "confirm_undrawn", "appshell/decide", ["confirm_table", "confirm_undrawn"]),
     ("APPMODEL_MUTANT", "queue_room", "appmodel", ["room"]),
     ("RUNS_SCREEN_MUTANT", "poll_idle", "appscreens/runs", ["idle_read_on_change"]),
+    ("RUNS_SCREEN_MUTANT", "prefix_scan", "appscreens/runs", ["work_follows_view"]),
     ("APPSHELL_MUTANT", "label_unclipped", "appshell", ["label_clip"]),
 ]
 

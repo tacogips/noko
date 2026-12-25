@@ -32,7 +32,24 @@ Desk :: struct {
 	poll:   proc(user: rawptr, h: status_item.Handle) -> (id: u64, ok: bool),
 	pump:   proc(user: rawptr, wait_ms: int) -> bool, // wait_ms is at least 1
 	run:    proc(user: rawptr, turn: proc(window.Resident_Event, rawptr) -> window.Resident_Request, data: rawptr) -> window.Result,
+	// Why the last pump that returned false did so. May be nil.
+	pump_error: proc(user: rawptr) -> status_item.Result,
 	config: window.Config, // title, size and activation; copied for each open
+}
+
+// A failure of the desktop side, which no window result carries.
+@(private)
+Desk_Operation :: enum u8 {
+	None,
+	Pump, // the desktop events cannot be served: the app quits
+	Painter, // no window could be prepared; a later open that works clears it
+}
+
+@(private)
+Desk_Failure :: struct {
+	operation: Desk_Operation,
+	pump:      status_item.Result, // Pump
+	painter:   paint.Error, // Painter
 }
 
 // Heap allocated and never moved: the window hooks hold the address of host and
@@ -62,9 +79,12 @@ Shell :: struct {
 	attached:      bool,
 	candidate:     Menu,
 	published:     Menu,
+	menu_stale:    bool, // a contributor changed: build the candidate again
+	menu_unsent:   bool, // the candidate differs from what the desk accepted
 	spec:          Menu_Spec,
 	failure:       window.Failure, // shown in the menu until the next open
 	last_result:   window.Result,
+	desk_failure:  Desk_Failure,
 }
 
 // Copies the sources of the screens into out, in section order.
@@ -295,20 +315,57 @@ menu_build :: proc(sh: ^Shell, m: ^Menu) {
 		view := view_of(sh, i)
 		screen.menu(sh.states[i], &view, m)
 	}
-	title := fmt.bprintf(m.title[:], "Noko %d", m.badge) if m.badge > 0 else fmt.bprint(m.title[:], "Noko")
+	title: string
+	switch {
+	case m.partial: title = fmt.bprintf(m.title[:], "Noko %d+", m.badge)
+	case m.badge > 0: title = fmt.bprintf(m.title[:], "Noko %d", m.badge)
+	case: title = fmt.bprint(m.title[:], "Noko")
+	}
 	m.title_n = len(title)
 	if sh.failure != .None {
 		m.failure_n = len(fmt.bprintf(m.failure[:], "The window stopped: %v", sh.failure))
 	}
 }
 
-// Publishes the menu when its values changed.
+// Publishes the menu when its values changed. It is built only after a
+// contributor changed; a refused update is sent again without a build.
 @(private)
 menu_publish :: proc(sh: ^Shell) {
-	menu_build(sh, &sh.candidate)
-	if !sh.attached || sh.candidate == sh.published {return}
+	if sh.menu_stale {
+		sh.menu_stale = false
+		menu_build(sh, &sh.candidate)
+		sh.menu_unsent = sh.candidate != sh.published
+	}
+	if !sh.attached || !sh.menu_unsent {return}
 	spec := menu_spec(&sh.candidate, &sh.spec)
-	if sh.desk.update(sh.desk.user, sh.handle, spec) {sh.published = sh.candidate}
+	if sh.desk.update(sh.desk.user, sh.handle, spec) {
+		sh.published = sh.candidate
+		sh.menu_unsent = false
+	}
+}
+
+@(private)
+set_failure :: proc(sh: ^Shell, failure: window.Failure) {
+	if sh.failure == failure {return}
+	sh.failure = failure
+	sh.menu_stale = true
+}
+
+// The result of a run that ended without a window failure but with a desktop one.
+@(private)
+desk_result :: proc(out: ^window.Result, f: Desk_Failure) {
+	text: string
+	switch f.operation {
+	case .None:
+		return
+	case .Pump:
+		out.failure = .Loop_Exited
+		text = fmt.bprintf(out.diag[:], "status item pump: %v", f.pump)
+	case .Painter:
+		out.failure = .Allocation if f.painter == .Allocation else .Renderer
+		text = fmt.bprintf(out.diag[:], "painter: %v", f.painter)
+	}
+	out.diag_len = len(text)
 }
 
 @(private)
@@ -333,16 +390,19 @@ menu_choose :: proc(sh: ^Shell, id: u64) {
 // Runs the status item and the window until the person quits.
 shell_run :: proc(sh: ^Shell) -> window.Result {
 	sh.intents.open = true
+	sh.desk_failure = {}
 	menu_build(sh, &sh.candidate)
 	spec := menu_spec(&sh.candidate, &sh.spec)
 	handle, ok := sh.desk.attach(sh.desk.user, spec)
 	if !ok {return {failure = .Init_Rejected}}
 	sh.handle, sh.attached = handle, true
 	sh.published = sh.candidate
+	sh.menu_stale, sh.menu_unsent = false, false
 	result := sh.desk.run(sh.desk.user, shell_turn, sh)
 	sh.desk.detach(sh.desk.user, handle)
 	sh.attached = false
 	if result.failure == .None && sh.last_result.failure != .None {return sh.last_result}
+	if result.failure == .None {desk_result(&result, sh.desk_failure)}
 	return result
 }
 
@@ -359,12 +419,14 @@ decide_phase :: proc "contextless" (phase: window.Resident_Phase) -> decide.Phas
 
 @(private)
 open_request :: proc(sh: ^Shell) -> window.Resident_Request {
-	sh.failure = .None
 	paint.destroy(&sh.painter)
-	if paint.init(&sh.painter, {max_quads = MAX_QUADS, max_labels = MAX_LABELS}, sh.allocator) != .None {
-		sh.failure = .Allocation
+	if err := paint.init(&sh.painter, {max_quads = MAX_QUADS, max_labels = MAX_LABELS}, sh.allocator); err != .None {
+		set_failure(sh, .Allocation)
+		if sh.desk_failure.operation != .Pump {sh.desk_failure = {operation = .Painter, painter = err}}
 		return {action = .Wait}
 	}
+	set_failure(sh, .None)
+	if sh.desk_failure.operation == .Painter {sh.desk_failure = {}}
 	sh.host = paint.Host {
 		painter  = &sh.painter,
 		user     = sh,
@@ -389,7 +451,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 	phase := decide_phase(event.phase)
 	if phase == .Ended {
 		sh.last_result = event.result
-		if event.result.failure != .None {sh.failure = event.result.failure}
+		if event.result.failure != .None {set_failure(sh, event.result.failure)}
 		// A drain timeout leaves the frame resources to the retained session.
 		if event.result.failure != .Drain_Timeout {paint.destroy(&sh.painter)}
 		sh.win = nil
@@ -404,7 +466,13 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		case .Ended:
 		}
 		if sh.intents != {} {wait = 1}
-		if !sh.desk.pump(sh.desk.user, wait) {sh.intents.quit = true}
+		if !sh.desk.pump(sh.desk.user, wait) {
+			if sh.desk_failure.operation != .Pump {
+				sh.desk_failure = {operation = .Pump}
+				if sh.desk.pump_error != nil {sh.desk_failure.pump = sh.desk.pump_error(sh.desk.user)}
+			}
+			sh.intents.quit = true
+		}
 	}
 	if sh.attached {
 		for _ in 0 ..< MAX_MENU_EVENTS {
@@ -418,6 +486,7 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		if i in changed {
 			send_event(sh, i, {kind = .Data})
 			sh.dirty = true
+			if sh.screens[i].menu != nil {sh.menu_stale = true}
 		}
 	}
 	for {

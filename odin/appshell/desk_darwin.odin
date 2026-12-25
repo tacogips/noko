@@ -29,10 +29,20 @@ poll :: proc(user: rawptr, h: status_item.Handle) -> (u64, bool) {
 	return event.id, result == .Ok
 }
 
+// Main thread only, as the pump itself.
+@(private = "file")
+last_pump: status_item.Result
+
 @(private = "file")
 pump :: proc(user: rawptr, wait_ms: int) -> bool {
 	_, result := status_item.pump_once(wait_ms)
+	last_pump = result
 	return result == .Ok
+}
+
+@(private = "file")
+pump_error :: proc(user: rawptr) -> status_item.Result {
+	return last_pump
 }
 
 @(private = "file")
@@ -51,6 +61,7 @@ native_desk :: proc() -> Desk {
 		detach = detach,
 		poll = poll,
 		pump = pump,
+		pump_error = pump_error,
 		run = run,
 		config = {title = "Noko", width = 1380, height = 840, activate = true},
 	}
