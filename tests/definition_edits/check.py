@@ -275,8 +275,8 @@ INPUTS = {"updateWorkflowDefinitionPrompt": "UpdateWorkflowDefinitionPromptInput
           "redoWorkflowDefinition": "WorkflowDefinitionMoveInput"}
 
 
-def mutate(server, field, version, revision, n, select_text=SELECT, **extra):
-    query = "mutation($input: %s!) { %s(input: $input) %s }" % (INPUTS[field], field, select_text)
+def mutate(server, root, version, revision, n, select_text=SELECT, **extra):
+    query = "mutation($input: %s!) { %s(input: $input) %s }" % (INPUTS[root], root, select_text)
     value = {"workflowName": "demo", "expectedVersionId": str(version), "expectedRevision": revision,
              "requestId": request_id(n), **extra}
     return server.post(query, {"input": value})

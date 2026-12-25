@@ -1096,7 +1096,7 @@ check(structural(EXPECTED) is None, "reference passes its own structure check")
 # --------------------------------------------------------------------------
 # Scratch with spaces and punctuation, credential-free HOME, secret canary.
 
-SCRATCH = tempfile.mkdtemp(prefix="noko discovery; $x '& ")
+SCRATCH = os.path.realpath(tempfile.mkdtemp(prefix="noko discovery; $x '& "))
 HOME = os.path.join(SCRATCH, "home dir; $HOME 'q'")
 CWD = os.path.join(SCRATCH, "cwd dir (a b)")
 WORK = os.path.join(SCRATCH, "work dir")
@@ -1383,7 +1383,7 @@ os.mkdir(LIVE, 0o700)
 os.mkdir(STORE2, 0o700)
 base = ["--profile-dir", LIVE, "--profile", "dev", "--output", "json"]
 init = run(["config", "init", *base])
-check(init.returncode == 0 and init.stderr == b"", f"documented init: exit {init.returncode}")
+check(init.returncode == 0 and init.stderr == b"", f"documented init: exit {init.returncode} {init.stdout[:200]!r}")
 shown = run(["config", "show", *base])
 check(shown.returncode == 0, f"documented show: exit {shown.returncode}")
 try:
@@ -1400,6 +1400,14 @@ check(after_set != shown.stdout, "set did not change the stored settings")
 stale = run(["config", "set", "run_store", "runs","--expected-revision", "1", *base])
 check(stale.returncode != 0, "stale writer was accepted")
 check(run(["config", "show", *base]).stdout == after_set, "stale writer changed the settings")
+#    A profile directory reached through a link is refused before any write.
+LINKED = os.path.join(SCRATCH, "linked profiles")
+os.symlink(LIVE, LINKED)
+snapshot = tree(LIVE)
+linked = run(["config", "init", "--profile-dir", LINKED, "--profile", "other", "--output", "json"])
+check(linked.returncode == 1 and json.loads(linked.stdout or b"{}").get("reason") == "unsafe",
+      f"linked init: exit {linked.returncode} {linked.stdout[:200]!r}")
+check(tree(LIVE) == snapshot, "linked init wrote through the link")
 for sub in (["config", "validate"], ["environment", "status"], ["environment", "reload"], ["doctor"],
             ["config", "path"], ["config", "show", "--effective"]):
     proc = run([*sub, *base])
