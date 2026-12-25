@@ -449,7 +449,7 @@ routine_operations_are_appended_after_delegation_with_scoped_grants :: proc(t: ^
 	testing.expect_value(t, ROUTINE_BASE, 130)
 	// Delegation keeps its exact end; later segments sit between it and routine.
 	testing.expect_value(t, DELEGATION_BASE + len(DELEGATION_REFERENCE), 115)
-	testing.expect_value(t, group_title(.Routine), "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)")
+	testing.expect_value(t, group_title(.Routine), "local routine registry (records intent; active routines fire only under noko events serve --routine-store)")
 	before, before_ok := at(ROUTINE_BASE - 1)
 	testing.expect(t, before_ok && before.id == INDEX_REFERENCE[len(INDEX_REFERENCE) - 1])
 	limits := [9]string {

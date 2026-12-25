@@ -339,7 +339,7 @@ GROUP_TITLES := [Group]string {
 	.Storage  = "local object storage (one private directory and one grant descriptor per process; no server, no credentials, live S3 stays off)",
 	.Hook     = "verified local hook intake (one request on literal loopback into one private event ledger; no outbound call, no delivery, no schedule)",
 	.Search_Index = "local persistent search index (one explicit private index directory; derived, rebuildable, no network, no provider)",
-	.Routine  = "local routine registry (intent and simulated eligibility only; nothing is scheduled or launched)",
+	.Routine  = "local routine registry (records intent; active routines fire only under noko events serve --routine-store)",
 	.Service  = "local service catalog (read-only declarations and availability; never launches or writes)",
 }
 

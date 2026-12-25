@@ -198,6 +198,7 @@ Ees_Item :: struct {
 // borrow from allocator.
 ees_process :: proc(
 	run: ^Ees_Run,
+	rules: []Ees_Rule,
 	events: ^evs.Doc,
 	envelope: evs.Envelope,
 	rendered: string,
@@ -210,7 +211,7 @@ ees_process :: proc(
 	items = make([dynamic]Ees_Item, allocator)
 	suppressed = true
 	matching := false
-	for rule in run.config.rules {
+	for rule in rules {
 		matching ||= rule.source == envelope.source_id
 	}
 	if !matching {
@@ -224,7 +225,7 @@ ees_process :: proc(
 		// The wait for the log lock also ends on a stop.
 		return items, suppressed, .Stopped if hookintake.stop_requested() else .Log_Failed
 	}
-	for rule in run.config.rules {
+	for rule in rules {
 		if rule.source != envelope.source_id {
 			continue
 		}

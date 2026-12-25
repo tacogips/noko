@@ -97,17 +97,47 @@ Ees_Load :: enum u8 {
 	Ok,
 	Missing,
 	Inactive,
+	Changed, // the head is no longer the sequence the caller approved
 	Refused,
 }
 
+// Compiles with the offered values that the workflow declares. The others are
+// removed from offered, so the child gets exactly the bound ones. flowplan
+// stays the only reader of workflow source: it names each undeclared value in
+// turn. The list shrinks each time, which bounds the compiles.
+ees_open_offered :: proc(bytes: []u8, offered: ^[dynamic]evs.Pair, caps: fp.Capabilities) -> (fp.Plan, fp.Diagnostic) {
+	for {
+		if len(offered) > ph.MAX_INPUT_BINDINGS {
+			return nil, ph.input_diagnostic(.Binding_Count)
+		}
+		bindings: [ph.MAX_INPUT_BINDINGS]fp.Binding
+		for pair, i in offered {
+			bindings[i] = {pair.name, pair.value}
+		}
+		plan, d := ph.open_inputs(bytes, {bindings = bindings[:len(offered)]}, caps, context.allocator)
+		if d.code != .Unknown_Binding || d.at.root != .Bindings || d.at.count == 0 {
+			return plan, d
+		}
+		index := int(d.at.segments[0].index)
+		if index >= len(offered) {
+			return plan, d
+		}
+		ordered_remove(offered, index)
+	}
+}
+
 // The registry read verifies the source hash. Stored binding values are not
-// compared: the run binds and seals the values of this event.
+// compared: the run binds and seals the values of this event. With offered,
+// inputs is ignored and only the declared values are bound. A nonzero expected
+// refuses any other head sequence.
 ees_workflow_load :: proc(
 	owner: ^catalog.Owner,
 	id: string,
 	inputs: ph.Inputs,
 	out: ^Ees_Workflow,
 	allocator: mem.Allocator,
+	offered: ^[dynamic]evs.Pair = nil,
+	expected: i64 = 0,
 ) -> Ees_Load {
 	caller := catalog.Caller{principal = "local", read = true, source = true}
 	detail, failure := catalog.registry_detail(owner, caller, id, true, context.allocator)
@@ -127,7 +157,16 @@ ees_workflow_load :: proc(
 	if !detail.head.active {
 		return .Inactive
 	}
-	plan, diagnostic := ph.open_inputs(bytes, inputs, ph.runtime_caps(true, inputs), context.allocator)
+	if expected != 0 && detail.head.sequence != expected {
+		return .Changed
+	}
+	plan: fp.Plan
+	diagnostic: fp.Diagnostic
+	if offered != nil {
+		plan, diagnostic = ees_open_offered(bytes, offered, ph.runtime_caps(true, {}))
+	} else {
+		plan, diagnostic = ph.open_inputs(bytes, inputs, ph.runtime_caps(true, inputs), context.allocator)
+	}
 	if diagnostic.code != .None {
 		return .Refused
 	}
@@ -226,20 +265,36 @@ ees_dispatch :: proc(
 	receipt_id: string,
 	allocator: mem.Allocator,
 ) -> Ees_Dispatch {
-	pairs, rendered := evs.render_template(&run.config.doc, rule.template, events, envelope, allocator)
-	if !rendered {
-		return ees_refused("invalid input template")
-	}
-	set := new(ph.Input_Set, allocator)
-	if set == nil {
-		return ees_refused("workflow admission failed")
-	}
-	for pair in pairs {
-		if ph.input_add_binding(set, pair.name, pair.value) != .None {
+	pairs: [dynamic]evs.Pair
+	inputs: ph.Inputs
+	if rule.routine {
+		// The string members of the payload, offered to the workflow.
+		pairs = make([dynamic]evs.Pair, allocator)
+		for i := events.nodes[envelope.payload].first; i != 0; i = events.nodes[i].sibling {
+			if events.nodes[i].kind != .String {
+				continue
+			}
+			if _, err := append(&pairs, evs.Pair{events.nodes[i].key, events.nodes[i].text}); err != nil {
+				return ees_refused("workflow admission failed")
+			}
+		}
+	} else {
+		rendered: bool
+		pairs, rendered = evs.render_template(&run.config.doc, rule.template, events, envelope, allocator)
+		if !rendered {
 			return ees_refused("invalid input template")
 		}
+		set := new(ph.Input_Set, allocator)
+		if set == nil {
+			return ees_refused("workflow admission failed")
+		}
+		for pair in pairs {
+			if ph.input_add_binding(set, pair.name, pair.value) != .None {
+				return ees_refused("invalid input template")
+			}
+		}
+		inputs = ph.input_view(set)
 	}
-	inputs := ph.input_view(set)
 
 	access, found := catalog_cli_root(.Read, "noko: events: ")
 	if found != .Ready {
@@ -259,7 +314,12 @@ ees_dispatch :: proc(
 	}
 	workflow: Ees_Workflow
 	defer ees_workflow_release(&workflow)
-	load := ees_workflow_load(&owner, rule.workflow, inputs, &workflow, allocator)
+	load := Ees_Load.Changed
+	if !rule.routine {
+		load = ees_workflow_load(&owner, rule.workflow, inputs, &workflow, allocator)
+	} else if owner.root.authority == rule.authority {
+		load = ees_workflow_load(&owner, rule.workflow, {}, &workflow, allocator, &pairs, rule.sequence)
+	}
 	// Closed before anything runs.
 	closed := catalog.close(&owner) == .None
 	// Nothing has run, so a stop leaves no receipt whatever was found.
@@ -275,6 +335,8 @@ ees_dispatch :: proc(
 		return ees_refused("workflow not found")
 	case .Inactive:
 		return ees_refused("workflow deactivated")
+	case .Changed:
+		return ees_refused("routine workflow changed")
 	case .Refused:
 		return ees_refused("workflow admission failed")
 	}
