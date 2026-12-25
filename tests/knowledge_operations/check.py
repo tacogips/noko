@@ -18,6 +18,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/knowledge_operations"
@@ -101,7 +103,7 @@ def main():
 
     unit_tmp = private("unit-tmp")
     for package in ("odin/knowledge", "odin/knowledgecli", "odin/searchindex"):
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             name = f"unit-{Path(package).name}-{mode}"
             run(name, ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/{name}"], env={"TMPDIR": str(unit_tmp)})
@@ -124,9 +126,9 @@ def main():
     # Production replay: clean, then the seeded defect, its minimum, clean again.
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
     clean, mutant = work / "replay-clean", work / "replay-mutant"
-    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces, retained], env=env)
-    run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", "-o:speed",
+    run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                 f"-define:KNOWLEDGE_MUTANT={MUTANT}", f"-out:{mutant}"])
     witness = [t for t in traces if t.name.startswith(MUTANT_WITNESS)]
     require(len(witness) == 1, "one rejection witness")
@@ -141,11 +143,12 @@ def main():
     run("minimized-clean", [clean, minimized], env=env)
 
     # Real processes against debug and speed builds, plus the publication fault.
-    build = ["odin", "build", "odin/cmd/noko", "-vet", f"-vet-packages:{VET_PACKAGES}"]
+    def build_noko(*mode_flags):
+        return ["odin", "build", "odin/cmd/noko", *mode_flags, "-vet", f"-vet-packages:{VET_PACKAGES}"]
     debug, fault = work / "noko-debug", work / "noko-fault"
-    run("noko-build-debug", [*build, "-o:none", "-debug", f"-out:{debug}"])
-    run("noko-build-fault", [*build, "-o:speed", f"-define:KNOWLEDGECLI_MUTANT={FAULT}", f"-out:{fault}"])
-    for mode, binary, extra in (("debug", debug, ["-debug", "-o:none"]), ("speed", noko, ["-o:speed"])):
+    run("noko-build-debug", [*build_noko("-o:none", "-debug"), f"-out:{debug}"])
+    run("noko-build-fault", [*build_noko(check_modes.tool()), f"-define:KNOWLEDGECLI_MUTANT={FAULT}", f"-out:{fault}"])
+    for mode, binary, extra in check_modes.select((("debug", debug, ["-debug", "-o:none"]), ("speed", noko, ["-o:speed"]))):
         inspector = work / f"inspect-{mode}"
         run("inspect-build-" + mode, ["odin", "build", TESTS / "inspect", "-vet", *extra, f"-out:{inspector}"])
         out = run("cli-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, fault, inspector,

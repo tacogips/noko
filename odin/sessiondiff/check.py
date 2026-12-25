@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "sessiondiff"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -73,7 +75,7 @@ for source in sorted(PKG.glob("*.odin")):
 run("lean", [".raven/raven", "lean", "prove", "odin/sessiondiff/proofs/Merge.lean"])
 
 # 3. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-{mode}", ["odin", "test", "odin/sessiondiff", "-vet", f"-o:{mode}", ATTR,
                          "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                          f"-out:{RUN}/unit-{mode}"])
@@ -103,7 +105,7 @@ REGRESSIONS = sorted((PKG / "tests").glob("*.itf.json"))
 MUTANTS = ["drop_pins", "mixed_heads", "chains_only", "ignore_result", "reverse_sides"]
 VET = ["-vet", "-vet-packages:main,sessiondiff", ATTR]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/sessiondiff/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/sessiondiff/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
@@ -112,7 +114,7 @@ if built:
             run("replay-regressions", [exe, *REGRESSIONS])
         for m in MUTANTS:
             mexe = RUN / f"replay-{m}"
-            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/sessiondiff/replay", *VET,
+            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/sessiondiff/replay", *check_modes.plain(), *VET,
                                               f"-define:SD_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
@@ -123,22 +125,22 @@ if built:
 
 # 6. Real CLI fixtures against debug, speed and barrier builds.
 builds = {}
-for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]),
-                    ("barrier", ["-o:none", "-define:SESSION_DIFF_BARRIER=true"])):
+for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]),
+                    ("barrier", ["-o:none", "-define:SESSION_DIFF_BARRIER=true"]))):
     out = RUN / f"noko-{name}"
     ok, _ = run(f"build-noko-{name}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator,runhost,sessiondiff",
                                        *flags, f"-out:{out}"])
     if ok:
         builds[name] = out
-if len(builds) == 3:
-    run("cli-fixtures", ["python", "-B", "odin/sessiondiff/tests/cli.py", builds["debug"], builds["speed"], builds["barrier"]])
+if len(builds) == len(check_modes.select(("debug", "speed", "barrier"))):
+    run("cli-fixtures", ["python", "-B", "odin/sessiondiff/tests/cli.py", builds["debug"], check_modes.path(builds, "speed"), builds["barrier"]])
 else:
     require(False, "a noko build failed, so the CLI fixtures did not run")
 
 # 7. Public consumer boundary.
 run("deps-consumer", ["python", "-B", DEPS, "tests/sessiondiff_consumer", "--require", "odin/sessiondiff",
                       "--forbid", "odin/runhost", "--forbid", "odin/runstore"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"consumer-{mode}", ["odin", "build", "tests/sessiondiff_consumer", "-vet", "-vet-packages:main", f"-o:{mode}",
                              f"-out:{RUN}/consumer-{mode}"])
     run(f"consumer-run-{mode}", [RUN / f"consumer-{mode}"])

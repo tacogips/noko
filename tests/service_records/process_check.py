@@ -35,6 +35,8 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 REPO = Path(__file__).resolve().parents[2]
 ODIN_PATHS = REPO / "scripts" / "odin_paths.py"
@@ -1884,7 +1886,7 @@ def main(argv):
         print("usage: process_check.py NOKO_NONE NOKO_SPEED", file=sys.stderr)
         return 2
     exes = []
-    for label, arg in (("none", argv[1]), ("speed", argv[2])):
+    for label, arg in check_modes.given((("none", argv[1]), ("speed", argv[2]))):
         path = Path(arg).resolve()
         if not path.is_file() or not os.access(path, os.X_OK):
             print("process_check: %s executable missing or not executable" % label, file=sys.stderr)
@@ -1947,7 +1949,7 @@ def main(argv):
         log("  - " + item)
     log("totals: checks passed=%d failed=%d sessions=%d owner_children=%d reaped=%d scenarios=%d modes=%d elapsed=%.1fs run_dir_removed=%s"
         % (passed, failed, sum(c.sessions for c in ctxs), sum(c.children for c in ctxs), sum(c.reaped for c in ctxs), len(SCENARIOS), len(ctxs), time.monotonic() - started, removed))
-    return 0 if failed == 0 and len(ctxs) == 2 else 1
+    return 0 if failed == 0 and len(ctxs) == len(exes) else 1
 
 
 if __name__ == "__main__":

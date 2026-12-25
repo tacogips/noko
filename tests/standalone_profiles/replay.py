@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests" / "standalone_profiles"
@@ -84,7 +86,7 @@ def witness_trace(traces, name):
 
 
 def build(source, out, log):
-    done = run(["odin", "build", source, f"-out:{out}"], log)
+    done = run(["odin", "build", source, *check_modes.plain(), f"-out:{out}"], log)
     tail = "\n".join(done.text.strip().splitlines()[-25:])
     need(done.returncode == 0, f"build of {source} failed, see {log}\n{tail}")
 

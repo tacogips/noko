@@ -25,6 +25,8 @@ sys.dont_write_bytecode = True
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 
 def load(name, path):
@@ -114,7 +116,7 @@ def model_and_replay(work, logs):
         binary = work / f"replay-{mutant or 'baseline'}"
         define = [f"-define:TASKHANDOVER_MUTANT={mutant}"] if mutant else []
         must(f"replay-build-{mutant or 'baseline'}",
-             ["odin", "build", REPLAY, "-vet", "-vet-packages:main,taskhandover", *define, f"-out:{binary}"], logs)
+             ["odin", "build", REPLAY, "-vet", "-vet-packages:main,taskhandover", *check_modes.plain(), *define, f"-out:{binary}"], logs)
         codes = {n: subprocess.run([str(binary), *s], capture_output=True, timeout=60).returncode
                  for n, s in steps.items()}
         if not mutant and any(codes.values()):
@@ -397,7 +399,7 @@ def main():
 
     names = ",".join(f"main.{n}" for n in HOST_TESTS)
     builds = []
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         must(f"consumer-{mode}", ["odin", "run", CONSUMER, "-vet", "-vet-packages:main,answergraphql", f"-o:{mode}",
                                   f"-out:{work}/consumer-{mode}"], logs)
         out = must(f"host-tests-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}",

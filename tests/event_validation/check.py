@@ -21,8 +21,10 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
-if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]) or sys.argv[1] == sys.argv[2]:
+if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not sys.argv[1] or sys.argv[1] == sys.argv[2]:
     sys.exit("usage: check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO")
 if not __debug__:
     sys.exit("assertions are required")
@@ -464,7 +466,7 @@ def user_scope(binary):
     fx.failed("scope not admitted", args=("--scope", "project"))
 
 
-for noko in sys.argv[1:]:
+for noko in check_modes.given(sys.argv[1:]):
     for case in (usage_and_help, reproductions_and_modes, configuration, event_file, diagnostics, catalog_cases, user_scope):
         case(noko)
         print(f"ok {case.__name__} {os.path.basename(os.path.dirname(noko))}", flush=True)

@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "diffgraph"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -109,7 +111,7 @@ for name, theorem in (("Identity", "control_identity"), ("Ordered", "control_ord
     require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes with an exact count.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/diffgraph", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -119,7 +121,7 @@ for mode in ("none", "speed"):
 run("deps-consumer", ["python", "-B", DEPS, "tests/diffgraph_consumer", "--require", "odin/diffgraph",
                       "--forbid", "odin/cmd", "--forbid", "odin/runhost", "--forbid", "odin/runstore",
                       "--forbid", "odin/operator", "--forbid", "vendor"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     built, _ = run(f"consumer-{mode}", ["odin", "build", "tests/diffgraph_consumer", "-vet", "-vet-packages:main",
                                         f"-o:{mode}", f"-out:{RUN}/consumer-{mode}"])
     if built:
@@ -151,7 +153,7 @@ if ok:
 def build(label, *defines):
     exe = RUN / label
     built, _ = run(f"build-{label}", ["odin", "build", "odin/diffgraph/replay", "-vet", "-vet-packages:main,diffgraph",
-                                      ATTR, *defines, f"-out:{exe}"])
+                                      ATTR, *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if built else None
 
 

@@ -14,12 +14,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/envlive/model.qnt"
 PROOF = "odin/envlive/proofs/EnvLive.lean"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 # label -> (package path, package name, tests)
 TESTS = {
     "envlive": ("odin/envlive", "envlive", [
@@ -91,7 +93,7 @@ def main():
     deps("consumer", "tests/environment_live/consumer", require=["odin/envlive"], forbid=outer)
     deps("replay", "odin/envlive/replay", require=["odin/envlive"], forbid=outer)
 
-    refused = run("private-probe", ["odin", "build", "tests/environment_live/probe_private", "-vet",
+    refused = run("private-probe", ["odin", "build", "tests/environment_live/probe_private", *check_modes.plain(), "-vet",
                                     "-max-error-count:20", f"-out:{work}/probe-private"], fails=True)
     for name in ("Slot", "State", "find"):
         if f"'{name}' is not exported by 'live'" not in refused and f"'{name}' is not exported by 'envlive'" not in refused:
@@ -130,7 +132,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", "odin/envlive/replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", "odin/envlive/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
     for name, (old, new, witness) in MUTANTS.items():
@@ -143,7 +145,7 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         (package / "envlive.odin").write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", package / "replay", f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", package / "replay", *check_modes.plain(), f"-out:{exe}"])
         output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
         if "MISMATCH" not in output:
             sys.exit(f"mutant {name} failed without a divergence")

@@ -23,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/voice"
@@ -507,7 +509,7 @@ def main():
     run("deps-consumer", [*deps, TESTS / "consumer", "--require", PKG, *apart])
     run("deps-fixture", [*deps, TESTS / "fixture", "--forbid", PKG, "--forbid", "vendor"])
     run("deps-root", [*deps, ROOT / "odin/cmd/noko", "--require", PKG])
-    run("consumer-build", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main", f"-out:{work}/consumer"])
+    run("consumer-build", ["odin", "build", TESTS / "consumer", *check_modes.plain(), "-vet", "-vet-packages:main", f"-out:{work}/consumer"])
     run("consumer", [work / "consumer"])
     text = run("private-import", ["odin", "check", TESTS / "negative/private_access", "-thread-count:1"],
                expect_fail=True)
@@ -525,7 +527,7 @@ def main():
                expect_fail=True)
     require("decide" in text and "false" in text, "the Lean control failed for the wrong reason")
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         text = run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                     "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
         require(re.search(r"\b%d tests\b" % UNIT_TESTS, text), f"expected {UNIT_TESTS} tests in {mode} mode")
@@ -544,17 +546,17 @@ def main():
                                    "--max-samples", "1", "--seed", str(seed), "--out-itf", target])
         traces.append(target)
     clean = work / "replay"
-    run("replay-build", ["odin", "build", PKG / "replay", "-vet", "-vet-packages:main,voice", f"-out:{clean}"])
+    run("replay-build", ["odin", "build", PKG / "replay", *check_modes.plain(), "-vet", "-vet-packages:main,voice", f"-out:{clean}"])
     run("replay", [clean, *traces])
     for mutant, field in MUTANTS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", f"-define:VOICE_MUTANT={mutant}", f"-out:{binary}"])
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", *check_modes.plain(), f"-define:VOICE_MUTANT={mutant}", f"-out:{binary}"])
         text = run("replay-" + mutant, [binary, *traces[:WITNESSES]], expect_fail=True)
         require(field in text, f"mutant {mutant} never diverged on {field}")
 
     fixture = work / "fixture"
-    run("fixture-build", ["odin", "build", TESTS / "fixture", "-vet", "-vet-packages:main", "-o:speed", f"-out:{fixture}"])
-    for label, flags in (("debug", ["-o:none", "-debug"]), ("speed", ["-o:speed"])):
+    run("fixture-build", ["odin", "build", TESTS / "fixture", "-vet", "-vet-packages:main", check_modes.tool(), f"-out:{fixture}"])
+    for label, flags in check_modes.select((("debug", ["-o:none", "-debug"]), ("speed", ["-o:speed"]))):
         noko = work / ("noko-" + label)
         run("build-noko-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", "-vet-packages:main,voice",
                                     *flags, f"-out:{noko}"])

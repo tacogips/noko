@@ -12,6 +12,9 @@ Homebrew, tap formula updates and installation checks.
 For Odin package boundaries and dependency checks, use the
 [odin-package-design skill](.agents/skills/odin-package-design/SKILL.md).
 
+Checks compile with `-o:none`. Only `ODIN_CHECK_RELEASE=1` (`mise run test:release`) adds `-o:speed`.
+Take modes from `scripts/check_modes.py` or `scripts/check-modes.sh`. `mise run verify:check-modes` enforces this.
+
 ## Temporary files
 
 Resolve `root=$(python3 -B scripts/odin_paths.py)` before changing HOME.

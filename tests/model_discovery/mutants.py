@@ -14,6 +14,9 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGES = ("approot", "modelconfig", "modelfetch", "profilemodels")
@@ -57,7 +60,7 @@ def main(argv: list[str]) -> int:
             shutil.copytree(ROOT / "odin" / name, tree / "odin" / name)
         (tree / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
         command = [
-            "odin", "test", str(tree / "odin" / package), "-vet",
+            "odin", "test", str(tree / "odin" / package), *check_modes.plain(), "-vet",
             "-define:MODELCONFIG_FAULTS=true", "-define:ODIN_TEST_THREADS=1",
             f"-out:{tree / 'test'}",
         ]

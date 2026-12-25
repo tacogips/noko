@@ -16,6 +16,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "gcsweep-check"
@@ -77,7 +79,7 @@ if re.search(r"\b(sorry|axiom|admit)\b", (ROOT / PROOF).read_text()):
 run("lean", [".raven/raven", "lean", "prove", PROOF])
 
 # Native tests, checked memory and exact counts. Each run has a fresh directory.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     common = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
     out = run(f"unit-pure-{mode}", ["odin", "test", ROOT / "odin/gcsweep", *common, f"-out:{RUN}/pure-{mode}"])
     if not re.search(rf"Finished {PURE_TESTS} tests", out):
@@ -94,7 +96,7 @@ for mode in ("none", "speed"):
 
 # Service discovery keeps `gc` reserved, so no plugin can shadow the command.
 reserved = ",".join(f"main.{name}" for name in RESERVED_TESTS)
-out = run("unit-reserved-word", ["odin", "test", ROOT / "odin/cmd/noko", "-vet", "-vet-packages:main",
+out = run("unit-reserved-word", ["odin", "test", ROOT / "odin/cmd/noko", *check_modes.plain(), "-vet", "-vet-packages:main",
                                  "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                  f"-define:ODIN_TEST_NAMES={reserved}", f"-out:{RUN}/reserved"])
 if not re.search(rf"Finished {len(RESERVED_TESTS)} tests", out):
@@ -116,7 +118,7 @@ if not all(p.is_file() for p in named) or len(list(traces.glob("*_run.itf.json")
 def build(label, *defines):
     exe = RUN / label
     run(f"build-{label}", ["odin", "build", "odin/gcsweep/replay", "-vet", "-vet-packages:main,gcsweep",
-                           *defines, f"-out:{exe}"])
+                           *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe
 
 
@@ -140,7 +142,7 @@ run("replay-restored", [replay, *named])
 
 # Real executables, checked and optimized.
 binaries = []
-for mode, extra in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+for mode, extra in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
     binary = RUN / f"noko-{mode}"
     run(f"cli-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,gcsweep,gcsweep_local", *extra, f"-out:{binary}"])

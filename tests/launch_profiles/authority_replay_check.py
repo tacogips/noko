@@ -19,6 +19,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import sources  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = sources.ROOT
 OLD, CUR = sources.EARLIER, sources.CURRENT
@@ -122,7 +124,7 @@ def probes(work):
         package.mkdir()
         (package / "main.odin").write_text(
             f'package main\n\nimport runhost "../odin/runhost"\n\nmain :: proc() {{\n\t_ = runhost.{symbol}\n}}\n')
-        done = run(["odin", "build", package, f"-out:{work / ('probe-' + name)}"])
+        done = run(["odin", "build", package, *check_modes.plain(), f"-out:{work / ('probe-' + name)}"])
         if name == "public":
             need(done.returncode == 0, f"public probe must build: {done.stdout}{done.stderr}")
         else:

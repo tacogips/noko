@@ -1,4 +1,5 @@
 set -eu
+. scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 # Pinned to the source before durable plans so a later HEAD never replaces the legacy writer.
 pre_change=e2d16fb06f3cf04b08085436fd4f5672f406fa23
@@ -24,7 +25,7 @@ fi
 RAVEN_LEAN_SRC="$PWD" .raven/raven lean prove odin/runhost/proofs/DurablePlan.lean
 python -I -B tests/durable_plan/check_axioms.py "$lean" "$(mktemp -d "$work/durable-axioms.XXXXXXXX")"
 python -I -B tests/durable_plan/check_replay.py "$quint" "$(mktemp -d "$work/durable-replay.XXXXXXXX")"
-for mode in none speed; do
+for mode in $check_modes; do
   odin test odin/flowplan/local -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/local-$mode"
   fixture=$(mktemp -d "$work/durable-plan-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"

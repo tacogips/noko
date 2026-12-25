@@ -39,6 +39,8 @@ SPEC = POLICY / "reconcile.qnt"
 REPLAY = POLICY / "reconcile_replay"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -241,7 +243,7 @@ if require(all(p.is_file() for p in named.values()), "a named witness trace is m
 
 # 3. Production replay.
 exe = RUN / "replay"
-built, _, _ = run("replay-build", ["odin", "build", REPLAY, *VET, f"-out:{exe}"])
+built, _, _ = run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), *VET, f"-out:{exe}"])
 for source_file in sorted(REPLAY.glob("*.odin")):
     for imp in re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source_file.read_text(), flags=re.M):
         require(imp in ("core:fmt", "core:mem", "core:os", "..", "../../../../vendor/raven/quint-odin"),
@@ -281,7 +283,7 @@ if built and all(p.is_file() for p in named.values()):
     # name the expected diverging field. Every other trace may only pass or diverge.
     for mutant, (witness, field, want, got) in MUTANTS.items():
         mexe = RUN / f"replay-{mutant}"
-        mb, _, _ = run(f"mutant-build-{mutant}", ["odin", "build", REPLAY, *VET, f"-define:RECONCILE_MUTANT={mutant}",
+        mb, _, _ = run(f"mutant-build-{mutant}", ["odin", "build", REPLAY, *check_modes.plain(), *VET, f"-define:RECONCILE_MUTANT={mutant}",
                                                    f"-out:{mexe}"])
         if not (mb and require(mexe.is_file(), f"mutant {mutant} produced no executable")):
             continue
@@ -296,7 +298,7 @@ if built and all(p.is_file() for p in named.values()):
 
     # Restored success: a rebuilt pristine replay passes everything again.
     rexe = RUN / "replay-restored"
-    rb, _, _ = run("replay-restored-build", ["odin", "build", REPLAY, *VET, f"-out:{rexe}"])
+    rb, _, _ = run("replay-restored-build", ["odin", "build", REPLAY, *check_modes.plain(), *VET, f"-out:{rexe}"])
     if rb:
         ok, text, _ = run("replay-restored-named", [rexe, *[named[n] for n in NAMED]])
         require(ok and f"Replayed {len(NAMED)} traces (reconcile) leaks=0 bad_frees=0" in text, "restored replay did not pass the named traces")

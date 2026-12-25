@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
 sys.path.insert(0, str(PKG))
 from scratch import active_run, fixture_cwd
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 results = []
 SEED = 12345
@@ -38,8 +40,8 @@ state = {}
 def stage(name, argv, log_name=None, env=None):
     log = WORK / f"{log_name or name}.log"
     print(f"== {name}: {' '.join(str(a) for a in argv)}", flush=True)
-    cwd = fixture_cwd() if name in {"alloc-failure", "runstore-native", "native-debug", "native-speed",
-                                    "repair-native-build"} or name.startswith("repair-native-run") else None
+    cwd = fixture_cwd() if name in check_modes.select({"alloc-failure", "runstore-native", "native-debug", "native-speed",
+                                                      "repair-native-build"}) or name.startswith("repair-native-run") else None
     with log.open("w") as fh:
         r = subprocess.run([str(a) for a in argv], stdout=fh,
                            stderr=subprocess.STDOUT, env={**ENV, **(env or {})}, cwd=cwd or ROOT)
@@ -151,13 +153,15 @@ def stage_replay():
     directed, random = state.get("directed", []), state.get("random", [])
     if not binary or not directed or not random:
         return note("replay", False, "replay binary, directed and random traces required")
-    speed = DISPOSABLE / "replay-speed"
-    if not stage("replay-speed-build", ["odin", "build", PKG / "replay", "-vet",
-                                        "-vet-packages:main,runhost", "-o:speed",
-                                        f"-out:{speed}"]):
-        return False
+    speed = None
+    if check_modes.release():
+        speed = DISPOSABLE / "replay-speed"
+        if not stage("replay-speed-build", ["odin", "build", PKG / "replay", "-vet",
+                                            "-vet-packages:main,runhost", "-o:speed",
+                                            f"-out:{speed}"]):
+            return False
     ok = True
-    for mode, exe in (("debug", binary), ("speed", speed)):
+    for mode, exe in check_modes.select((("debug", binary), ("speed", speed))):
         for kind, traces in (("directed", directed), ("random", random)):
             good = stage(f"replay-{kind}-{mode}", [exe, *traces])
             log = WORK / f"replay-{kind}-{mode}.log"
@@ -737,7 +741,7 @@ def main():
         stage_repair_replay()
     else:
         note("repair-replay", False, "repair Quint stage failed; production replay cannot run")
-    ok_replay_build = stage("replay-build", ["odin", "build", PKG / "replay", "-vet",
+    ok_replay_build = stage("replay-build", ["odin", "build", PKG / "replay", *check_modes.plain(), "-vet",
                                              "-vet-packages:main,runhost",
                                              f"-out:{DISPOSABLE}/replay"])
     if ok_replay_build:
@@ -763,29 +767,35 @@ def main():
                            "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                            "-define:ODIN_TEST_THREADS=1",
                            f"-out:{DISPOSABLE}/native-debug"])
-    stage("native-speed", ["odin", "test", PKG, "-vet", "-o:speed",
-                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                           "-define:ODIN_TEST_THREADS=1",
-                           f"-out:{DISPOSABLE}/native-speed"])
+    if check_modes.release():
+        stage("native-speed", ["odin", "test", PKG, "-vet", "-o:speed",
+                               "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                               "-define:ODIN_TEST_THREADS=1",
+                               f"-out:{DISPOSABLE}/native-speed"])
     ok_debug = stage("build-debug", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
                                      "-o:none", f"-out:{DISPOSABLE}/noko-debug"])
-    ok_speed = stage("build-speed", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
-                                     "-o:speed", f"-out:{DISPOSABLE}/noko-speed"])
+    ok_speed = False
+    if check_modes.release():
+        ok_speed = stage("build-speed", ["odin", "build", ROOT / "odin/cmd/noko", "-vet",
+                                         "-o:speed", f"-out:{DISPOSABLE}/noko-speed"])
     ok_driver_debug = stage("driver-debug-build",
                             ["odin", "build", PKG / "tests/driver", "-vet", "-o:none",
                              "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-debug"])
-    ok_driver_speed = stage("driver-speed-build",
-                            ["odin", "build", PKG / "tests/driver", "-vet", "-o:speed",
-                             "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-speed"])
+    ok_driver_speed = False
+    if check_modes.release():
+        ok_driver_speed = stage("driver-speed-build",
+                                ["odin", "build", PKG / "tests/driver", "-vet", "-o:speed",
+                                 "-define:RUNHOST_DRIVER=true", f"-out:{DISPOSABLE}/driver-speed"])
     if ok_debug and ok_driver_debug:
         stage("cli-debug", [sys.executable, "-B", PKG / "tests/check.py",
                             str(DISPOSABLE / "noko-debug"), str(DISPOSABLE / "driver-debug")])
         stage("flowrun-cli-debug", [sys.executable, "-B",
                                     ROOT / "odin/flowrun/tests/check.py",
                                     str(DISPOSABLE / "noko-debug")])
-    if ok_speed and ok_driver_speed:
-        stage("cli-speed", [sys.executable, "-B", PKG / "tests/check.py",
-                            str(DISPOSABLE / "noko-speed"), str(DISPOSABLE / "driver-speed")])
+    if check_modes.release():
+        if ok_speed and ok_driver_speed:
+            stage("cli-speed", [sys.executable, "-B", PKG / "tests/check.py",
+                                str(DISPOSABLE / "noko-speed"), str(DISPOSABLE / "driver-speed")])
     failed = [r for r in results if not r[1]]
     summary = WORK / "summary.log"
     with summary.open("w") as fh:
@@ -798,7 +808,7 @@ def main():
     if failed:
         print(f"FAILED stages: {[r[0] for r in failed]}")
         return 1
-    print("all stages passed")
+    print(f"all stages passed in {check_modes.describe()}")
     return 0
 
 

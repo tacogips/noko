@@ -14,6 +14,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from private_scratch import private_scratch  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 PKG = ROOT / "odin/research"
 TESTS = ROOT / "tests/research"
 SEEDS = 20
@@ -87,7 +89,7 @@ def main():
     boundary("noko", "odin/cmd/noko", require_=["odin/researchcli"])
     boundary("replay", TESTS / "replay", require_=["odin/research"], forbid=["odin/research/store", *host])
 
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", "-vet", f"-out:{work}/probe"],
+    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", f"-out:{work}/probe"],
                 expect_fail=True)
     for name in ("open_conn", "gather"):
         require(f"'{name}' is not exported" in probe, f"probe did not refuse {name}")
@@ -110,7 +112,7 @@ def main():
 
     for package, tests in UNIT_TESTS.items():
         names = ",".join(f"{package}.{name}" for name in tests)
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             text = run(f"unit-{package}-{mode}", ["odin", "test", f"odin/{package}", "-vet", f"-o:{mode}",
                                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                                   "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={names}",
@@ -134,18 +136,18 @@ def main():
         traces.append(target)
 
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces])
     for mutant, witness in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                        f"-define:RESEARCH_MUTANT={mutant}", f"-out:{binary}"])
         text = run("control-" + mutant, [binary, witnesses[witness]], expect_fail=True)
         require("divergence" in text, f"mutant {mutant} failed for another reason")
 
     # Real executables over private stores, debug and optimized.
     fixtures = private_scratch(work)
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         noko, cut_noko, seed_tool = work / f"noko-{mode}", work / f"noko-cuts-{mode}", work / f"seed-{mode}"
         run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,research,researchcli,researchstore",
                                    f"-o:{mode}", *extra, f"-out:{noko}"])

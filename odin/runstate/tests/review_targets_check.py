@@ -90,6 +90,8 @@ for package in ("reviewpersist", "runstate", "runstore", "runhost", "planhost/cl
 
 sys.path.insert(0, str(ROOT / "odin/planhost/tests"))
 from review_persist_deps import probe, refused  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 SURFACE = (
     ("reviewpersist", ["target_valid", "target_name", "target_parse", "paired_create", "paired_history",
@@ -184,7 +186,7 @@ def build(label, package, *flags):
     return exe if ok else None
 
 
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe = build(f"replay-{mode}", REPLAY, f"-o:{mode}")
     if exe:
         label = f"replay-{mode}-all"

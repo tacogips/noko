@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "servicekeys"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -156,7 +158,7 @@ for hole in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_
     require(not re.search(rf"\b{hole}\b", source), f"proof mentions {hole}")
 
 # 4. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     flags = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
     ok, text = run(f"unit-pure-{mode}", ["odin", "test", "odin/servicekeys", *flags, f"-out:{RUN}/pure-{mode}"])
     require(ok and re.search(rf"Finished {PURE_TESTS} tests", text), f"pure {mode}: expected {PURE_TESTS} tests")
@@ -189,7 +191,7 @@ if ok:
 # 6. Replay through production.
 def build_replay(label, mutant=None):
     exe = RUN / f"replay-{label}"
-    cmd = ["odin", "build", "odin/servicekeys/replay", "-vet", "-vet-packages:main,servicekeys", f"-out:{exe}"]
+    cmd = ["odin", "build", "odin/servicekeys/replay", *check_modes.plain(), "-vet", "-vet-packages:main,servicekeys", f"-out:{exe}"]
     if mutant:
         cmd.append(f"-define:SERVICEKEYS_MUTANT={mutant}")
     built, _ = run(f"replay-build-{label}", cmd)

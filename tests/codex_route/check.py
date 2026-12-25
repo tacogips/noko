@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -128,7 +130,7 @@ def build_binary(tmp):
     binary = Path(tmp) / 'noko'
     subprocess.run(['odin', 'build', 'odin/cmd/noko', '-vet',
                     '-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun',
-                    '-o:speed', f'-out:{binary}'], cwd=ROOT, check=True)
+                    check_modes.tool(), f'-out:{binary}'], cwd=ROOT, check=True)
     return binary
 
 

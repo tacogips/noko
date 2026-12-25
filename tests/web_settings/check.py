@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -24,7 +26,7 @@ STORE = f"{PACKAGE}/local"
 MODEL = f"{PACKAGE}/model.qnt"
 PROOF = f"{PACKAGE}/proofs/Bound.lean"
 REPLAY = "tests/web_settings/replay"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 SEED = 12345
 SEEDED_TRACES = 20
 # test directory -> (package name, exact test names)
@@ -140,7 +142,7 @@ def main():
         sys.exit("seeded traces are missing")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay-directed", [replay, private("stores-directed"), *witnesses])
     run("replay-seeded", [replay, private("stores-seeded"), *seeded])
 
@@ -177,7 +179,7 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         source.write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", base / REPLAY, f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", base / REPLAY, *check_modes.plain(), f"-out:{exe}"])
         output = run(f"mutant-{name}", [exe, private("stores-" + name), traces / f"{witness}_run.itf.json"],
                      fails=True)
         if "MISMATCH" not in output:

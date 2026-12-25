@@ -10,6 +10,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
@@ -100,7 +102,7 @@ def main():
     boundary("cuts", TESTS / "cuts", require_=["odin/workboard/store"], forbid=["odin/workcli", *host])
 
     # Public import boundary. The replay and forge are the accepted consumers.
-    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", "-vet", "-max-error-count:40",
+    probe = run("probe-private", ["odin", "build", TESTS / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:40",
                                   f"-out:{work}/probe-private"], expect_fail=True)
     for name in PRIVATE:
         require(f"'{name}' is not exported by 'workboard'" in probe, f"probe did not refuse {name}")
@@ -118,7 +120,7 @@ def main():
 
     # Unit tests in checked and speed modes, bad memory fatal, exact count.
     names = ",".join("workboard." + name for name in UNIT_TESTS)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         text = run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                     f"-define:ODIN_TEST_NAMES={names}", f"-out:{work}/unit-{mode}"])
@@ -144,12 +146,12 @@ def main():
     # Replay the production decision. Clean first, then each mutant.
     replay_env = {"RAVEN_RUN_DIR": str(work)}
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=replay_env)
     controls = {}
     for mutant, witness in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                        f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
         failing = witnesses[witness]
         text = run("control-" + mutant, [binary, failing], env=replay_env, expect_fail=True)
@@ -162,7 +164,7 @@ def main():
         controls[mutant] = {"witness": witness, "minimized": str(minimized.relative_to(ROOT))}
 
     # Real executables over private stores, debug and optimized.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         noko, forge = work / f"noko-{mode}", work / f"forge-{mode}"
         run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                    "-vet-packages:main,operator,workcli,workplan,workview", f"-o:{mode}", *extra,

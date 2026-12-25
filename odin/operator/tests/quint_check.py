@@ -21,6 +21,8 @@ import time
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -221,7 +223,7 @@ require(len(seen) >= 40, "too few recorded states")
 files = sorted(tsv.glob("*.tsv"))
 require(len(files) == len(NAMED), "a converted trace is missing")
 exes = {}
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe = RUN / f"replay-{mode}"
     built, _ = run(f"replay-build-{mode}", ["odin", "build", "odin/operator/replay", "-vet", "-vet-packages:main,operator",
                                            f"-o:{mode}", f"-out:{exe}"])
@@ -289,7 +291,7 @@ MUTANTS = {
 }
 for mutant, trace in MUTANTS.items():
     mexe = RUN / f"replay-mutant-{mutant}"
-    built, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/operator/replay", "-vet", "-vet-packages:main,operator",
+    built, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/operator/replay", *check_modes.plain(), "-vet", "-vet-packages:main,operator",
                                               f"-define:OP_MUTANT={mutant}", f"-out:{mexe}"])
     if not built:
         continue

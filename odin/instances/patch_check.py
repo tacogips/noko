@@ -14,6 +14,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -61,7 +63,7 @@ def build(label, *defines):
     exe = RUN / label
     run(f"build-{label}", ["odin", "build", "odin/instances/patchreplay", "-vet",
                            "-vet-packages:main,instancedecision",
-                           "-custom-attribute:raven_checked,raven_wrap", *defines, f"-out:{exe}"])
+                           "-custom-attribute:raven_checked,raven_wrap", *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe
 
 
@@ -81,7 +83,7 @@ for mutant, witness in MUTANTS.items():
         sys.exit(f"mutant {mutant} was not rejected at {witness}")
 
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     binary = RUN / f"noko-{mode}"
     run(f"build-noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                                "-vet-packages:main,instances,instancedecision", f"-o:{mode}", f"-out:{binary}"])

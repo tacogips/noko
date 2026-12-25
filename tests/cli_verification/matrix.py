@@ -17,38 +17,44 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import noko_artifact  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SCRIPTS = Path("tests/cli_verification")
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 SOURCE_PACKAGE = "odin/cmd/noko"
 # The only build that an owned artifact session may deliver.
 SESSION_VARIANT = "production"
 SESSION_MODE = "speed"
 
 
-def requests(*outputs):
-    return tuple(
-        (mode, variant, out.format(mode=mode)) for mode in MODES for variant, out in outputs
+def tasks_for(modes):
+    """The copy plan of every task for the given compile modes."""
+
+    def requests(*outputs):
+        return tuple(
+            (mode, variant, out.format(mode=mode)) for mode in modes for variant, out in outputs
+        )
+
+    def pair(production, driver):
+        return requests(("production", production), ("driver", driver))
+
+    return (
+        ("test:model-switch", "model_switch.sh", pair("noko-{mode}", "noko-driver-{mode}")),
+        ("test:launch-profiles", "launch_profiles.sh", pair("noko-{mode}", "noko-driver-{mode}")),
+        ("verify:run-wait", "run_wait.sh", pair("noko-wait-{mode}", "noko-wait-driver-{mode}")),
+        ("verify:durable-routes", "durable_routes.sh", requests(("production", "{mode}/noko"))),
+        ("verify:durable-plan", "durable_plan.sh", pair("noko-{mode}", "noko-driver-{mode}")),
+        ("verify:run-progress", "run_progress.sh", pair("rp-noko-{mode}", "rp-driver-{mode}")),
+        (
+            "verify:plan-questions",
+            "plan_questions.sh",
+            pair("noko-question-{mode}", "noko-question-driver-{mode}"),
+        ),
     )
 
 
-def pair(production, driver):
-    return requests(("production", production), ("driver", driver))
-
-
-TASKS = (
-    ("test:model-switch", "model_switch.sh", pair("noko-{mode}", "noko-driver-{mode}")),
-    ("test:launch-profiles", "launch_profiles.sh", pair("noko-{mode}", "noko-driver-{mode}")),
-    ("verify:run-wait", "run_wait.sh", pair("noko-wait-{mode}", "noko-wait-driver-{mode}")),
-    ("verify:durable-routes", "durable_routes.sh", requests(("production", "{mode}/noko"))),
-    ("verify:durable-plan", "durable_plan.sh", pair("noko-{mode}", "noko-driver-{mode}")),
-    ("verify:run-progress", "run_progress.sh", pair("rp-noko-{mode}", "rp-driver-{mode}")),
-    (
-        "verify:plan-questions",
-        "plan_questions.sh",
-        pair("noko-question-{mode}", "noko-question-driver-{mode}"),
-    ),
-)
+TASKS = tasks_for(MODES)
 
 
 def select_tasks(name):

@@ -15,6 +15,8 @@ from pathlib import Path
 
 from acceptance import flow, inputs, review
 from acceptance.harness import Fixture, scratch_root
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 
 def verify(label, binary, run):
@@ -34,13 +36,13 @@ def main(argv):
         raise RuntimeError("Assertions are required")
     if len(argv) != 3:
         raise SystemExit(__doc__)
-    debug, speed = (Path(a).resolve(strict=True) for a in argv[1:])
+    debug, speed = (Path(a).resolve(strict=True) if a else "" for a in argv[1:])
     if debug == speed:
         raise SystemExit("the debug and speed binaries must differ")
     run = scratch_root()
     try:
-        verify("debug", debug, run)
-        verify("speed", speed, run)
+        for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
+            verify(label, binary, run)
     finally:
         shutil.rmtree(run, ignore_errors=True)
 

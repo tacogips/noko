@@ -15,13 +15,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/webreads/reads.qnt"
 PROOF = "odin/webreads/proofs/Bound.lean"
 REPLAY = "tests/web_reads/replay"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 # label -> (package path, package name, tests)
 TESTS = {
     "webreads": ("odin/webreads", "webreads", [
@@ -92,7 +94,7 @@ def main():
     deps("cmd", "odin/cmd/noko", require=["odin/webcli", "odin/webhost", "odin/webreads"])
     deps("replay", REPLAY, require=["odin/webreads"], forbid=outer)
 
-    refused = run("private-probe", ["odin", "build", "tests/web_reads/probe_private", "-vet",
+    refused = run("private-probe", ["odin", "build", "tests/web_reads/probe_private", *check_modes.plain(), "-vet",
                                     "-max-error-count:20", f"-out:{work}/probe-private"], fails=True)
     for name, package in (("put", "webreads"), ("decimal", "webreads"), ("console_load", "webhost"),
                           ("observe_instance", "webhost"), ("load_source", "webhost")):
@@ -132,7 +134,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
     vectors = [",".join(row) for row in re.findall(r"^#guard fits (\d+) (\d+) (\d+) (\d+) == (true|false)$",
                                                   (ROOT / PROOF).read_text(), re.M)]
@@ -153,7 +155,7 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         source.write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", tree / REPLAY, f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
         output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
         if "MISMATCH" not in output:
             sys.exit(f"mutant {name} failed without a divergence")

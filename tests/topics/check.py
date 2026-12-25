@@ -13,6 +13,8 @@ import struct
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/topics"
@@ -92,12 +94,12 @@ def main():
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
     # Unit tests of the pure package, checked and speed modes, bad memory fatal.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-debug",
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mode}"])
     # Codec unit tests: byte round-trip, corruption, allocator failure, leaks.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("codec-" + mode, ["odin", "test", PKG / "store", "-vet", f"-o:{mode}", "-debug",
                               "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                               "-define:ODIN_TEST_THREADS=1", f"-out:{work}/codec-{mode}"])
@@ -109,7 +111,7 @@ def main():
         require(test in text, f"control {mutant} did not fail {test}")
 
     # Independent consumer on real private directories, debug and speed.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet",
                                        "-vet-packages:main,topics,topicstore", f"-o:{mode}", *extra,
@@ -146,11 +148,11 @@ def main():
 
     # Replay against the real implementation; clean first, then each control.
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:TOPICS_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -171,11 +173,11 @@ def main():
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # Process tests against a worker binary built in both modes.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         worker = work / ("worker-" + mode)
         run("worker-build-" + mode, ["odin", "build", TESTS / "worker", "-vet", "-vet-packages:main,topics,topicstore",
                                      f"-o:{mode}", f"-out:{worker}"])
-    process_tests(work / "worker-speed", work, evidence, require, summary)
+    process_tests(work / f"worker-{check_modes.last()}", work, evidence, require, summary)
 
     seed_count = SEEDS + len(EXTRA_SEEDS)
     summary["coverage"] = {"witnesses": len(traces) - seed_count, "seeds": seed_count, "steps_per_seed": STEPS}

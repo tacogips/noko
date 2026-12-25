@@ -13,6 +13,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
 MODEL = ROOT / "odin/taskhandover/task_handover.qnt"
 PROOF = ROOT / "odin/taskhandover/proofs/TaskHandover.lean"
 CONSUMER = ROOT / "tests/task_handover_packets/replay"
@@ -65,7 +67,7 @@ def main():
     for mutant in [""] + MUTANTS:
         binary = scratch / f"replay-{mutant or 'baseline'}"
         define = [f"-define:TASKHANDOVER_MUTANT={mutant}"] if mutant else []
-        must(["odin", "build", CONSUMER, "-vet", "-vet-packages:main,taskhandover", *define, f"-out:{binary}"])
+        must(["odin", "build", CONSUMER, "-vet", "-vet-packages:main,taskhandover", *check_modes.plain(), *define, f"-out:{binary}"])
         codes = {name: run([binary, *steps]).returncode for name, steps in traces.items()}
         if not mutant and any(codes.values()):
             sys.exit(f"FAIL baseline replay: {codes}")

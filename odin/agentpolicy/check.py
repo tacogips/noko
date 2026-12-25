@@ -23,6 +23,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'scripts'))
 from odin_paths import build_dir
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 
 def main():
@@ -61,16 +63,16 @@ def main():
 
         differential('assessment', 'odin/agentpolicy/tests/assessment/check.py', [
             f'{mode}: matched 1080 assessments and 160 settlements'
-            for mode in ('none', 'speed')]) and print(
+            for mode in check_modes.select(('none', 'speed'))]) and print(
             'Lean/Odin assessment and settlement comparisons passed in both modes', flush=True)
         differential('clock', 'odin/agentpolicy/tests/clock/check.py', [
-            f'{m}: matched 1372 clock decisions' for m in ('none', 'speed')])
+            f'{m}: matched 1372 clock decisions' for m in check_modes.select(('none', 'speed'))])
         differential('clock-sequence', 'odin/agentpolicy/tests/clock_sequence/compare.py', [
-            f'{m}: matched 16807 three-sample sequences' for m in ('none', 'speed')])
+            f'{m}: matched 16807 three-sample sequences' for m in check_modes.select(('none', 'speed'))])
         differential('stream-bounds', 'odin/agentpolicy/tests/stream_bounds/compare.py', [
-            f'{m}: matched 343 stream byte bounds' for m in ('none', 'speed')])
+            f'{m}: matched 343 stream byte bounds' for m in check_modes.select(('none', 'speed'))])
         differential('event-bounds', 'odin/agentpolicy/tests/event_bounds/compare.py', [
-            f'{m}: matched 49 event count bounds' for m in ('none', 'speed')])
+            f'{m}: matched 49 event count bounds' for m in check_modes.select(('none', 'speed'))])
 
         proof = run('lean-proof', ['sh', 'scripts/verify-design.sh', 'agentpolicy', 'check'])
         note(proof.returncode == 0 and 'axiom audit ok' in proof.stdout, 'Lean proof audit')
@@ -133,11 +135,11 @@ def main():
             if scenario.startswith('codex'):
                 (fixtures / scenario / 'codex-home').mkdir(parents=True, exist_ok=True)
         fixture_build = run('claude-fixture-build', [
-            'odin', 'build', 'vendor/miko/claude/tests/fixture', '-vet',
+            'odin', 'build', 'vendor/miko/claude/tests/fixture', *check_modes.plain(), '-vet',
             '-out:' + str(fixtures / 'claude')])
         note(fixture_build.returncode == 0, 'Claude fixture build')
         wrapper_build = run('claude-wrapper-build', [
-            'odin', 'build', 'odin/agentpolicy/worker/integration/fixture/wrapper',
+            'odin', 'build', 'odin/agentpolicy/worker/integration/fixture/wrapper', *check_modes.plain(),
             '-vet', '-out:' + str(fixtures / 'claude-wrapper')])
         note(wrapper_build.returncode == 0, 'Claude wrapper fixture build')
 
@@ -145,7 +147,7 @@ def main():
                            ('odin/agentpolicy/worker', 'worker'),
                            ('odin/agentpolicy/worker/integration', 'integration'),
                            ('odin/agentpolicy/transitiontest', 'transition')):
-            for mode in ('none', 'speed'):
+            for mode in check_modes.select(('none', 'speed')):
                 result = run(f'{label}-{mode}', [
                     'mise', 'exec', '--', 'odin', 'test', pkg, '-vet', '-o:' + mode,
                     '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true',
@@ -169,7 +171,7 @@ def main():
              in seeded.stdout and 'No violation found' in seeded.stdout, 'Quint seeded replay')
 
         binary = work / 'replay'
-        built = run('build', ['odin', 'build', 'odin/agentpolicy/replay', '-vet',
+        built = run('build', ['odin', 'build', 'odin/agentpolicy/replay', *check_modes.plain(), '-vet',
                               '-out:' + str(binary)])
         if built.returncode != 0:
             print('FAIL: replay build')
@@ -323,19 +325,19 @@ def main():
                 continue
             pristine_bin = work / (label + '-pristine-replay')
             built_p = run(label + '-pristine-build', [
-                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), '-vet',
+                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
                 '-out:' + str(pristine_bin)])
             pre = run(label + '-pristine', [str(pristine_bin), str(trace)])
             mutant_bin = work / (label + '-replay')
             lifecycle.write_text(original.replace(anchor, replacement))
             built_m = run(label + '-build', [
-                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), '-vet',
+                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
                 '-out:' + str(mutant_bin)])
             bad = run(label + '-mutant', [str(mutant_bin), str(trace)])
             lifecycle.write_text(original)
             restored_bin = work / (label + '-restored-replay')
             built_r = run(label + '-restore-build', [
-                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), '-vet',
+                'odin', 'build', str(copy_root / 'odin/agentpolicy/replay'), *check_modes.plain(), '-vet',
                 '-out:' + str(restored_bin)])
             good = run(label + '-restored', [str(restored_bin), str(trace)])
             exact = (f'step {step} action {action} kind STATE_MISMATCH' in bad.stdout and

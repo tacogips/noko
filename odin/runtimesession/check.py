@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runtimesession"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -81,7 +83,7 @@ require("flowapi.session_" not in replay_main and "mutant_dispatch" in replay_ma
 run("lean", [".raven/raven", "lean", "prove", "odin/runtimesession/proofs/Runtime.lean"])
 
 # 3. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-{mode}", ["odin", "test", "odin/runtimesession", "-vet", f"-o:{mode}", ATTR,
                          "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                          f"-out:{RUN}/unit-{mode}"])
@@ -106,7 +108,7 @@ if ok:
 
 # 5. Replay through production.
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/runtimesession/replay", "-vet", "-vet-packages:main,runtimesession",
+built, _ = run("replay-build", ["odin", "build", "odin/runtimesession/replay", *check_modes.plain(), "-vet", "-vet-packages:main,runtimesession",
                                 ATTR, f"-out:{exe}"])
 NAMED = ["success", "unavailable", "denied", "second_dispatch", "disconnect", "timeout", "stop_busy", "stop_ready",
          "hard_exit", "failed_mount", "failed_prepare"]
@@ -150,7 +152,7 @@ if built:
 
     # 6a. Off-by-one control on the replay: the mutated wrapper (dispatches < 2) must diverge.
     mutant_exe = RUN / "replay-mutant"
-    mb, _ = run("replay-mutant-build", ["odin", "build", "odin/runtimesession/replay", "-vet", "-vet-packages:main,runtimesession",
+    mb, _ = run("replay-mutant-build", ["odin", "build", "odin/runtimesession/replay", *check_modes.plain(), "-vet", "-vet-packages:main,runtimesession",
                                         ATTR, "-define:RS_MUTANT=true", f"-out:{mutant_exe}"])
     if mb:
         ok, out = run("replay-mutant-diverges", [mutant_exe, traces / "second_dispatch_run.itf.json"], expect=(1,))

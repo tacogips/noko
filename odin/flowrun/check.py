@@ -43,6 +43,8 @@ PKG = ROOT / "odin" / "flowrun"
 SPEC = PKG / "flowrun.qnt"
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 APPROVED = {
     "odin/flowrun/design.md": "418962ce1e4c14a8a97d121732683cc55a2f84d4cbd0a520457b7f070f621ee6",
@@ -51,11 +53,11 @@ APPROVED = {
 SEED = 12345
 RANDOM_TRACES = 120
 RANDOM_STEPS = 40
-STAGES = [
+STAGES = check_modes.select([
     "approved", "tools", "proof", "quint-check", "quint-test", "quint-run", "random-traces",
     "replay-build", "replay", "replay-negative", "odin-check", "deps", "native-debug",
     "native-speed", "build-debug", "build-speed", "cli-debug", "cli-speed", "preserve",
-]
+])
 
 
 def sha256(path):
@@ -272,10 +274,12 @@ class Check:
         if not binary or not directed or not random:
             self.fail("replay", "replay binary, directed traces and random traces are all required")
             return
-        optimized = self.work / "replay-speed"
-        self.cmd("replay", "build-speed", ["odin", "build", PKG / "replay", "-vet",
-                                          "-vet-packages:main,flowrun", "-o:speed", f"-out:{optimized}"])
-        for mode, exe in (("debug", binary), ("speed", optimized)):
+        optimized = None
+        if check_modes.release():
+            optimized = self.work / "replay-speed"
+            self.cmd("replay", "build-speed", ["odin", "build", PKG / "replay", "-vet",
+                                              "-vet-packages:main,flowrun", "-o:speed", f"-out:{optimized}"])
+        for mode, exe in check_modes.select((("debug", binary), ("speed", optimized))):
             for kind, traces in (("directed", directed), ("random", random)):
                 status, output = self.cmd("replay", f"{kind}-{mode}", [exe, *traces])
                 expected = f"Replayed {len(traces)} traces (flowrun) leaks=0 bad_frees=0"
@@ -428,7 +432,7 @@ class Check:
     def native(self, mode):
         out = self.work / f"native-{mode}"
         status, output = self.cmd(f"native-{mode}", "odin-test", [
-            "odin", "test", PKG, "-vet", "-debug" if mode == "debug" else "-o:speed",
+            "odin", "test", PKG, "-vet", "-debug" if mode == "debug" else check_modes.tool(),
             "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
             "-custom-attribute:raven_checked,raven_wrap", f"-out:{out}"])
 
@@ -443,7 +447,7 @@ class Check:
         self.cmd(f"build-{mode}", "odin-build", [
             "odin", "build", ROOT / "odin" / "cmd" / "noko", "-vet",
             "-vet-packages:main,flowrun,flowgraph,aicli,pdfcli,flowapi",
-            "-debug" if mode == "debug" else "-o:speed", f"-out:{binary}"])
+            "-debug" if mode == "debug" else check_modes.tool(), f"-out:{binary}"])
         self.state[f"noko-{mode}"] = binary
 
     def cli(self, mode):
@@ -461,9 +465,9 @@ class Check:
         self.cmd(f"cli-{mode}", "local", [sys.executable, "-B", ROOT / "tests" / "workflow_run.py", binary])
 
     def stage_preserve(self):
-        binary = self.state.get("noko-speed")
+        binary = self.state.get(f"noko-{check_modes.last('debug')}")
         if not binary or not Path(binary).exists():
-            self.fail("preserve", "no optimized noko binary was built")
+            self.fail("preserve", "no noko binary was built")
             return
         for name in ("flowgraph", "aicli", "pdfcli"):
             self.cmd("preserve", name, [sys.executable, "-B", ROOT / "odin" / name / "tests" / "check.py", binary],
@@ -497,7 +501,7 @@ class Check:
     # -- driver ---------------------------------------------------------------
 
     def go(self):
-        order = [
+        order = check_modes.select([
             ("approved", self.stage_approved), ("tools", self.stage_tools), ("proof", self.stage_proof),
             ("quint-check", self.stage_quint_check), ("quint-test", self.stage_quint_test),
             ("quint-run", self.stage_quint_run), ("random-traces", self.stage_random_traces),
@@ -507,7 +511,7 @@ class Check:
             ("native-speed", lambda: self.native("speed")), ("build-debug", lambda: self.build("debug")),
             ("build-speed", lambda: self.build("speed")), ("cli-debug", lambda: self.cli("debug")),
             ("cli-speed", lambda: self.cli("speed")), ("preserve", self.stage_preserve),
-        ]
+        ])
         # Tool selection always runs: every other stage depends on it. A stage
         # that cannot find its tool fails; it is never silently skipped.
         skipped = []
@@ -546,8 +550,8 @@ class Check:
             "",
             f"* Seed `{SEED}`; `{RANDOM_TRACES}` random traces of up to `{RANDOM_STEPS}` steps (`raven quint simulate`).",
             f"* Directed Quint traces: `{len(self.state.get('directed', []))}`; random ITF traces replayed: `{len(self.state.get('random', []))}`.",
-            f"* Native tests: debug `{self.state.get('native-debug-tests')}`, optimized `{self.state.get('native-speed-tests')}`.",
-            f"* Production CLI checks: debug `{self.state.get('cli-debug-checks')}`, optimized `{self.state.get('cli-speed-checks')}`.",
+            f"* Modes: {check_modes.describe()}. Native tests: debug `{self.state.get('native-debug-tests')}`, optimized `{self.state.get('native-speed-tests', 'release run only')}`.",
+            f"* Production CLI checks: debug `{self.state.get('cli-debug-checks')}`, optimized `{self.state.get('cli-speed-checks', 'release run only')}`.",
             f"* Replay coverage counts ({self.work / 'coverage.json'}):",
             "",
             "```json",

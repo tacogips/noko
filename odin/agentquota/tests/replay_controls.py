@@ -3,6 +3,9 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 TESTS = Path(__file__).resolve().parent
 PACKAGE = TESTS.parent
@@ -36,7 +39,7 @@ def main():
         return result.stdout
 
     def build(name):
-        run(name + "-build", "odin", "build", work / "replay", "-vet", f"-out:{binary}")
+        run(name + "-build", "odin", "build", work / "replay", "-vet", *check_modes.plain(), f"-out:{binary}")
 
     traces = [TESTS / f"{case}.itf.json" for case in CASES]
     for name, (file, old, new, step, marker, detail) in CASES.items():

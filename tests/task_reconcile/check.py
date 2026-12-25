@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_reconcile/TaskReconcile.qnt"
@@ -80,7 +82,7 @@ def main():
     weak.write_text(text.replace(guard, "decide (s.expires ≤ now)"))
     run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names in UNIT.items():
             label = f"unit-{package.replace('/', '-')}-{mode}"
             out = run(label, ["odin", "test", package, "-vet", f"-vet-packages:{VET[package]}", f"-o:{mode}",
@@ -126,7 +128,7 @@ def main():
                 return index, f"{path.name} step {index}: {line} != {want}"
         return None
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         replay = work / f"replay-{mode}"
         run(f"replay-build-{mode}", ["odin", "build", "tests/task_reconcile/replay", "-vet", f"-o:{mode}",
                                      f"-out:{replay}"])
@@ -143,14 +145,14 @@ def main():
     need(body.count(GUARD) == 1, "the cancellation mutant no longer matches the source")
     source.write_text(body.replace(GUARD, ""))
     binary = tree / "replay-bin"
-    run("mutant-build", ["odin", "build", tree / "tests/task_reconcile/replay", f"-out:{binary}"])
+    run("mutant-build", ["odin", "build", tree / "tests/task_reconcile/replay", *check_modes.plain(), f"-out:{binary}"])
     witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
     need(bool(witness), "the predicted witness is missing")
     bad = diverges(binary, witness[0])
     need(bad is not None and bad[0] == PREDICTED[1], f"the cancellation mutant did not fail as predicted: {bad}")
 
     binaries = []
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / f"noko-{mode}"
         run(f"build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,taskreconcile,reconcilestore,workcli", f"-o:{mode}", f"-out:{binary}"])

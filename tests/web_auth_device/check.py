@@ -270,7 +270,7 @@ def capacity(work, binary):
 
 def main():
     work, approve, *binaries = sys.argv[1:]
-    check(len(binaries) == 2, "both builds are required")
+    check(len(binaries) in (1, 2), "one build per selected mode is required")
     for binary in binaries:
         unmounted(work, binary)
         exchange(work, approve, binary)

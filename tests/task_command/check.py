@@ -11,6 +11,8 @@ import re
 import shutil
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_command/TaskCommand.qnt"
@@ -89,14 +91,14 @@ def main():
     weak.write_text(text.replace(step, "version := s.version + 2 }"))
     run("lean-weakened", [".raven/raven", "lean", "prove", weak], expect_fail=True)
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         label = f"unit-taskcommand-{mode}"
         out = run(label, ["odin", "test", "odin/taskcommand", "-vet", f"-o:{mode}",
                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                           f"-define:ODIN_TEST_NAMES={','.join(UNIT)}", f"-out:{work / label}"])
         need(re.search(rf"Finished {len(UNIT)} tests?\b", out), f"{label} did not run {len(UNIT)} tests")
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         label = f"unit-run-store-{mode}"
         out = run(label, ["odin", "test", "odin/taskreconcile/local", "-vet", "-vet-packages:reconcilestore",
                           f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -140,7 +142,7 @@ def main():
                 return index, f"{path.name} step {index}: {line} != {want}"
         return None
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         replay = work / f"replay-{mode}"
         run(f"replay-build-{mode}", ["odin", "build", "tests/task_command/replay", "-vet", f"-o:{mode}",
                                      f"-out:{replay}"])
@@ -157,7 +159,7 @@ def main():
     need(body.count(GUARD) == 1, "the fence mutant no longer matches the source")
     source.write_text(body.replace(GUARD, ""))
     binary = tree / "replay-bin"
-    run("mutant-build", ["odin", "build", tree / "tests/task_command/replay", f"-out:{binary}"])
+    run("mutant-build", ["odin", "build", tree / "tests/task_command/replay", *check_modes.plain(), f"-out:{binary}"])
     witness = [p for p in directed if p.name.startswith(PREDICTED[0])]
     need(bool(witness), "the predicted witness is missing")
     bad = diverges(binary, witness[0])
@@ -185,7 +187,7 @@ def main():
         run_seeded += traces(f"run-seed-{seed}", ["run", RUN_MODEL, "--backend", "rust", "--invariant", "safe",
                                                   "--max-samples", "50", "--max-steps", "30", "--seed", str(seed),
                                                   "--n-traces", "50"])
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         replay = work / f"run-replay-{mode}"
         run(f"run-replay-build-{mode}", ["odin", "build", "tests/task_command/run_replay", "-vet", f"-o:{mode}",
                                          f"-out:{replay}"])
@@ -202,14 +204,14 @@ def main():
     need(body.count(RUN_GUARD) == 1, "the lease mutant no longer matches the source")
     source.write_text(body.replace(RUN_GUARD, ""))
     binary = tree / "replay-bin"
-    run("run-mutant-build", ["odin", "build", tree / "tests/task_command/run_replay", f"-out:{binary}"])
+    run("run-mutant-build", ["odin", "build", tree / "tests/task_command/run_replay", *check_modes.plain(), f"-out:{binary}"])
     witness = [p for p in run_directed if p.name.startswith(RUN_PREDICTED[0])]
     need(bool(witness), "the predicted run witness is missing")
     bad = diverges(binary, witness[0], RUN_OBSERVED)
     need(bad is not None and bad[0] == RUN_PREDICTED[1], f"the lease mutant did not fail as predicted: {bad}")
 
     binaries = []
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / f"noko-{mode}"
         run(f"build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,taskcommand,reconcilestore", f"-o:{mode}", f"-out:{binary}"])

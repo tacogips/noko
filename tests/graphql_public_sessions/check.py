@@ -14,6 +14,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -21,7 +23,7 @@ PKG = "odin/publicsessions"
 MODEL = f"{PKG}/public_sessions.qnt"
 PROOF = f"{PKG}/proofs/PublicSessions.lean"
 CLI = "tests/graphql_public_sessions/cli.py"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 # One compiler thread, as the other noko builds use. The threaded compiler can
 # die on a large package before it prints anything.
 SERIAL = "-thread-count:1"
@@ -133,7 +135,7 @@ def main():
                          "--out-itf", f"{random}/random-{{seq}}.itf.json"])
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", f"{PKG}/replay", SERIAL, "-vet", "-vet-packages:main,publicsessions",
+    run("replay-build", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), SERIAL, "-vet", "-vet-packages:main,publicsessions",
                          f"-out:{replay}"])
     sampled = sorted(random.glob("*.itf.json"))
     if not sampled:
@@ -142,7 +144,7 @@ def main():
         run(f"replay-{trace.name.split('.')[0]}", [replay, trace])
     for mutant, witness, field in MUTANTS:
         exe = work / f"replay-{mutant}"
-        run(f"mutant-build-{mutant}", ["odin", "build", f"{PKG}/replay", SERIAL,
+        run(f"mutant-build-{mutant}", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), SERIAL,
                                        f"-define:PUBLIC_SESSIONS_MUTANT={mutant}", f"-out:{exe}"])
         output = run(f"mutant-{mutant}", [exe, traces / f"{witness}.itf.json"], fails=True)
         if "STATE_MISMATCH" not in output or field not in output:

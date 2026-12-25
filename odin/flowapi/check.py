@@ -38,6 +38,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "flowapi"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 APPROVED_DESIGN = "a7f670458b0725a13c562cfc508e0b9c5536d43bcdd64d131196a23d5b327fb7"
 APPROVED_PROOF = "05ea50521a63faa84f8c199020c6bc0e9d16a6ea1739846cd1782485165dad03"
@@ -131,7 +133,7 @@ def expect(cond, what, failures):
 
 
 def odin_flags(mode):
-    return ["-debug"] if mode == "debug" else ["-o:speed"]
+    return ["-debug"] if mode == "debug" else [check_modes.tool()]
 
 
 # ---------------------------------------------------------------------------
@@ -186,7 +188,7 @@ def stage_check():
 def stage_unit():
     """Package tests in debug and optimized builds; allocator misuse fails the run."""
     good = True
-    for mode in ("debug", "speed"):
+    for mode in check_modes.select(("debug", "speed")):
         ok, _ = run(f"odin-test-{mode}", ["odin", "test", "odin/flowapi", "-vet", "-vet-packages:flowapi",
                                           *odin_flags(mode), "-define:ODIN_TEST_THREADS=1",
                                           "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
@@ -198,7 +200,7 @@ def stage_unit():
 def stage_consumer():
     """External library consumer: lifetimes, nested lists, allocation failure."""
     good = True
-    for mode in ("debug", "speed"):
+    for mode in check_modes.select(("debug", "speed")):
         out = RUN / f"consumer-{mode}"
         ok, _ = run(f"consumer-build-{mode}", ["odin", "build", "odin/flowapi/consumer", "-vet",
                                                "-vet-packages:main,flowapi", *odin_flags(mode), f"-out:{out}"])
@@ -244,7 +246,7 @@ def stage_model():
 
 def build_replay():
     exe = RUN / "replay"
-    ok, _ = run("replay-build", ["odin", "build", "odin/flowapi/replay", "-vet", "-vet-packages:main,flowapi",
+    ok, _ = run("replay-build", ["odin", "build", "odin/flowapi/replay", *check_modes.plain(), "-vet", "-vet-packages:main,flowapi",
                                  f"-out:{exe}"])
     return exe if ok else None
 
@@ -329,7 +331,7 @@ def stage_lean():
         for mutant, needle in (("page_end", "MISMATCH page_accepted"), ("double_release", "MISMATCH double_release"),
                                ("post_state", "MISMATCH page_start")):
             exe = out / f"mutant-{mutant}"
-            okb, _ = run(f"lean-mutant-build-{mutant}", ["odin", "build", "odin/flowapi/lean_native",
+            okb, _ = run(f"lean-mutant-build-{mutant}", ["odin", "build", "odin/flowapi/lean_native", *check_modes.plain(),
                                                          f"-define:FLOWAPI_LEAN_MUTANT={mutant}", f"-out:{exe}", linker])
             if not okb:
                 good = False
@@ -386,7 +388,7 @@ def write(name, text):
 def stage_cli():
     """Offline CLI isolation (A1): no listener is ever created in this stage."""
     failures = []
-    for mode in ("debug", "speed"):
+    for mode in check_modes.select(("debug", "speed")):
         exe = build_cli(mode)
         if exe is None:
             return False, [f"{mode} CLI did not build"]
@@ -482,7 +484,7 @@ def stage_cli():
 def stage_existing():
     """ai, pdf and workflow inspect keep their offline checks against the new binary."""
     good = True
-    for mode in ("debug", "speed"):
+    for mode in check_modes.select(("debug", "speed")):
         exe = build_cli(mode)
         if exe is None:
             return False, ["CLI did not build"]
@@ -643,7 +645,7 @@ REQUEST_CANARIES = ["CANARY-HEADER-ZETA", "CANARY_QUERY_ETA", "CANARY-QUERY-THET
 
 def stage_loopback():
     """Real transport over 127.0.0.1 with synthetic clients (A3, A4, A7, A8)."""
-    exe = build_cli("speed")
+    exe = build_cli(check_modes.last("debug"))
     if exe is None:
         return False, ["CLI did not build"]
     failures = []
@@ -971,7 +973,7 @@ def stage_loopback():
 
 def stage_slow():
     """Hard deadlines: drip traffic, incomplete header and body, idle expiry (124)."""
-    exe = build_cli("speed")
+    exe = build_cli(check_modes.last("debug"))
     if exe is None:
         return False, ["CLI did not build"]
     failures = []

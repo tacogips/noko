@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -23,7 +25,7 @@ PROOF = "odin/localweb/proofs/Admission.lean"
 BOOTSTRAP_MODEL = "odin/localweb/bootstrap.qnt"
 BOOTSTRAP_PROOF = "odin/localweb/proofs/Bootstrap.lean"
 BOOTSTRAP_REPLAY = "tests/local_web/bootstrap_replay"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 TESTS = {
     "localweb": ["size_decisions_cover_the_boundaries", "authority_must_name_the_bound_port",
                  "paths_are_decoded_once_and_classified", "browser_mutation_needs_origin_token_and_json",
@@ -125,7 +127,7 @@ def main():
     deps("consumer", "tests/local_web/consumer", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
     deps("replay", "odin/localweb/replay", require=["odin/localweb"], forbid=["odin/webhost", "vendor"])
 
-    refused = run("private-probe", ["odin", "build", "tests/local_web/probe_private", "-vet", "-max-error-count:20",
+    refused = run("private-probe", ["odin", "build", "tests/local_web/probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
                                     f"-out:{work}/probe-private"], fails=True)
     for name in ("read_port", "publish", "unpublish", "mint_token", "parse_head"):
         if f"'{name}' is not exported by 'webhost'" not in refused:
@@ -169,7 +171,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", "odin/localweb/replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", "odin/localweb/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
     vectors = [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$",
                                                   (ROOT / PROOF).read_text(), re.M)]
@@ -189,7 +191,7 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         (package / source).write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", package / "replay", f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", package / "replay", *check_modes.plain(), f"-out:{exe}"])
         output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
         if "MISMATCH" not in output:
             sys.exit(f"mutant {name} failed without a divergence")
@@ -209,7 +211,7 @@ def main():
     if covered != BOOTSTRAP_OPS:
         sys.exit(f"bootstrap witnesses cover {sorted(covered)}")
     bootstrap_replay = work / "bootstrap-replay"
-    run("bootstrap-replay-build", ["odin", "build", BOOTSTRAP_REPLAY, "-vet", f"-out:{bootstrap_replay}"])
+    run("bootstrap-replay-build", ["odin", "build", BOOTSTRAP_REPLAY, *check_modes.plain(), "-vet", f"-out:{bootstrap_replay}"])
     run("bootstrap-replay", [bootstrap_replay, *documents])
     rows = [f"{','.join(inputs.split())}={expected.replace(' ', '')}" for inputs, expected in
             re.findall(r"^#guard row ([\d ]+) == \[([\d, ]+)\]$", (ROOT / BOOTSTRAP_PROOF).read_text(), re.M)]
@@ -232,7 +234,7 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         source.write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", tree / BOOTSTRAP_REPLAY, f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / BOOTSTRAP_REPLAY, *check_modes.plain(), f"-out:{exe}"])
         trace = live / f"{witness}_run.itf.json"
         output = run(f"mutant-{name}", [exe, trace], fails=True)
         if f"MISMATCH {trace} row {row} field {field}\n" not in output:

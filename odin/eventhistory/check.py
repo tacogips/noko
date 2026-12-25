@@ -23,6 +23,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -116,7 +118,7 @@ for banned in ("sorry", "axiom", "native_decide", "admit"):
     require(re.search(rf"\b{banned}\b", lean) is None, f"EventHistory.lean uses {banned}")
 
 # 4. Native tests in both optimization modes over private directories.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-policy-{mode}", ["odin", "test", "odin/eventhistory/policy", "-vet", f"-o:{mode}", ATTR,
                                 "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                 f"-out:{RUN}/unit-policy-{mode}"])
@@ -151,14 +153,14 @@ MUTANTS = ["truncate_before_filter", "first_match", "forward_order", "early_publ
            "wrong_no_effect", "off_by_one"]
 VET = ["-vet", "-vet-packages:main,eventpolicy", ATTR]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/eventhistory/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/eventhistory/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for m in MUTANTS:
             mexe = RUN / f"replay-{m}"
-            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventhistory/replay", *VET,
+            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventhistory/replay", *check_modes.plain(), *VET,
                                               f"-define:EVENTHISTORY_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
@@ -169,13 +171,14 @@ if built:
         run("replay-simulated", [exe, *files])
 
 # 7. Real executables, link check, consumers and process fixtures.
-builds, consumers = [], []
-for mode in ("none", "speed"):
+modes = check_modes.select(("none", "speed"))
+builds, consumers = {}, {}
+for mode in modes:
     out = RUN / f"noko-{mode}"
     ok, _ = run(f"build-noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                                        "-vet-packages:main,eventhistory,eventpolicy", f"-o:{mode}", ATTR, f"-out:{out}"])
     if ok:
-        builds.append(out)
+        builds[mode] = out
         try:
             check_link.check(out, ROOT)
             print(f"ok   link-{mode}: pinned SQLite, no system library", flush=True)
@@ -185,11 +188,13 @@ for mode in ("none", "speed"):
     ok, _ = run(f"consumer-build-{mode}", ["odin", "build", "tests/eventhistory_consumer", "-vet",
                                            "-vet-packages:main,eventhistory,eventpolicy", f"-o:{mode}", f"-out:{consumer}"])
     if ok:
-        consumers.append(consumer)
-if len(builds) == 2 and len(consumers) == 2:
+        consumers[mode] = consumer
+if len(builds) == len(modes) and len(consumers) == len(modes):
     fixtures = PRIVATE / "fixtures"
     fixtures.mkdir(mode=0o700)
-    run("cli-fixtures", ["python", "-B", "tests/event_reply_reads/check.py", fixtures, *builds, *consumers])
+    run("cli-fixtures", ["python", "-B", "tests/event_reply_reads/check.py", fixtures,
+                         builds["none"], check_modes.path(builds, "speed"),
+                         consumers["none"], check_modes.path(consumers, "speed")])
 else:
     require(False, "a build failed, so the process fixtures did not run")
 

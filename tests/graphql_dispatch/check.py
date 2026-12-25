@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -22,7 +24,7 @@ MODEL = "tests/graphql_dispatch/dispatch.qnt"
 PROOF = "odin/localweb/proofs/Graphql.lean"
 REPLAY = "tests/graphql_dispatch/replay"
 CLI = "tests/graphql_dispatch/cli.py"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 # package path -> (package name, tests)
 TESTS = {
     "odin/webdispatch": ("webdispatch", ["webdispatch_registration_refuses_collisions_and_freezes",
@@ -123,7 +125,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
     tree = work / "mutant"
@@ -136,7 +138,7 @@ def main():
         sys.exit("the mutant no longer names one production decision")
     source.write_text(text.replace(MUTANT_OLD, MUTANT_NEW))
     exe = work / "replay-mutant"
-    run("mutant-build", ["odin", "build", tree / REPLAY, f"-out:{exe}"])
+    run("mutant-build", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
     trace = traces / f"{MUTANT_WITNESS}_run.itf.json"
     output = run("mutant", [exe, trace], fails=True)
     if f"MISMATCH {trace} row {MUTANT_ROW}:" not in output:

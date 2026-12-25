@@ -17,6 +17,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/boardlinks"
@@ -124,7 +126,7 @@ def proofs(g):
 def native(g):
     flags = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for name, path in NATIVE.items():
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             g.run(f"native-{name}-{mode}", ["odin", "test", path, *flags, f"-o:{mode}",
                                             f"-out:{g.work}/native-{name}-{mode}"])
     for mutant, (package, test, _) in CONTROLS.items():
@@ -146,7 +148,7 @@ def consumer(g):
         os.chmod(scratch, 0o700)
         return g.run("consumer-run-" + label, [binary, scratch], expect_fail=expect_fail)
 
-    for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         require("board link consumer ok" in build_and_run(label, flags), "consumer did not finish")
     text = build_and_run("premature-publish", ["-o:none", "-define:WORKBOARD_MUTANT=premature_publish"],
                          expect_fail=True)
@@ -186,11 +188,11 @@ def model(g):
 
     scratch = {"RAVEN_RUN_DIR": str(g.work)}
     clean = g.work / "replay-clean"
-    g.run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    g.run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     g.run("replay-clean", [clean, *traces], env=scratch)
     for mutant, (_, _, field) in CONTROLS.items():
         binary = g.work / ("replay-" + mutant)
-        g.run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", "-o:speed",
+        g.run("replay-build-" + mutant, ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                          f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -499,7 +501,7 @@ def journey(g, exe, label):
 
 
 def executables(g):
-    for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         exe = g.work / f"noko-{label}"
         g.run("build-noko-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet",
                                       "-vet-packages:main,workcli,workplan,workview,workboard,store",

@@ -24,10 +24,13 @@ import sys
 import tempfile
 import threading
 import time
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 HOST = ROOT / "tests" / "provider_transport" / "launch" / "host"
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 
 CLEANUP_NS = 100_000_000  # kill to reap budget
 POLL_NS = 20_000_000  # one wait slice

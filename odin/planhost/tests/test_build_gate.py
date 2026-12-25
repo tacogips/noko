@@ -1,6 +1,7 @@
 """Exercise failed compiler invocations without running a stale planhost CLI."""
 import contextlib
 import io
+import os
 from pathlib import Path
 import runpy
 import subprocess
@@ -10,6 +11,13 @@ from unittest.mock import patch
 
 class BuildGate(unittest.TestCase):
     def check_failure(self, failure, expected):
+        # ODIN_CHECK_RELEASE, build calls, summary line, launch log of the last build.
+        for value, builds, line, log in (("", 1, "FAIL build-debug: ", "01-build-debug.log"),
+                                         ("1", 2, "FAIL build-speed: ", "02-build-speed.log")):
+            with self.subTest(release=value), patch.dict(os.environ, {"ODIN_CHECK_RELEASE": value}):
+                self.run_failure(failure, expected, builds, line, log)
+
+    def run_failure(self, failure, expected, builds, line, log):
         main = runpy.run_path(str(Path(__file__).with_name("check.py")))["main"]
         state = main.__globals__
         calls = []
@@ -19,7 +27,7 @@ class BuildGate(unittest.TestCase):
             self.assertEqual(cmd[:2], ["odin", "build"])
             self.assertEqual(kw["timeout"], 900)
             output = Path(cmd[-1].removeprefix("-out:"))
-            if len(calls) == 1:
+            if len(calls) < builds:
                 output.touch(mode=0o700)
             elif failure == "launch":
                 raise FileNotFoundError("compiler unavailable")
@@ -32,12 +40,12 @@ class BuildGate(unittest.TestCase):
 
         with patch.object(subprocess, "run", side_effect=compile_cli), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(main(), 1)
-        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(calls), builds)
         self.assertFalse(state["PRIVATE"].exists())
-        self.assertIn("FAIL build-speed: " + expected, (state["RUN"] / "summary.log").read_text())
+        self.assertIn(line + expected, (state["RUN"] / "summary.log").read_text())
 
         if failure == "launch":
-            self.assertIn(expected, (state["RUN"] / "02-build-speed.log").read_text())
+            self.assertIn(expected, (state["RUN"] / log).read_text())
 
     def test_compiler_launch_failure(self):
         self.check_failure("launch", "launch failed: compiler unavailable")

@@ -29,11 +29,13 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ARGS = sys.argv[1:]
-if len(ARGS) != 2 or not all(os.path.isabs(a) for a in ARGS):
+if len(ARGS) != 2 or not any(ARGS) or not all(os.path.isabs(a) for a in ARGS if a):
     sys.exit("usage: check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO")
-BINS = {"debug": ARGS[0], "speed": ARGS[1]}
+BINS = check_modes.given({"debug": ARGS[0], "speed": ARGS[1]})
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "odin/runhost"))
@@ -344,7 +346,8 @@ def case_validate_rejects():
                   f"[{mode}] validate rejects {name}: {code} {out[:40]!r} {err!r}")
             check(c.state() == before and c.events() == [], f"[{mode}] validate {name} reject writes nothing")
             outs[mode] = err
-        check(outs.get("debug") == outs.get("speed"), f"validate reject {name}: same diagnostic in both modes")
+        if len(outs) > 1:
+            check(outs.get("debug") == outs.get("speed"), f"validate reject {name}: same diagnostic in {check_modes.describe(outs)}")
     # The largest accepted operand and a malformed vs usage argv.
     validate_shape("item-4096", plan(["x" * MAX_TEXT]))
     for mode, b in BINS.items():
@@ -423,7 +426,8 @@ def case_run_rejects():
                   f"[{mode}] run rejects {name}: {code} {out[:40]!r} {err!r}")
             check(c.state() == before and c.events() == [], f"[{mode}] run {name} reject writes nothing and starts nothing")
             outs[mode] = err
-        check(outs.get("debug") == outs.get("speed"), f"run reject {name}: same line in both modes")
+        if len(outs) > 1:
+            check(outs.get("debug") == outs.get("speed"), f"run reject {name}: same line in {check_modes.describe(outs)}")
     for mode in BINS:
         c = Case(f"plain-{mode}")
         for label, text, line in (("syntax", "{", b"noko: workflow run: invalid_json\n"),

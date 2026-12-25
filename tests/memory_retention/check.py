@@ -24,6 +24,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memory"
@@ -160,7 +162,7 @@ def main():
 
     # Unit tests of the decision layer and the CLI parser, checked and speed.
     unit_tmp = private("unit-tmp")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for label, package in (("memory", PKG), ("cli", CLI)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"],
@@ -175,7 +177,7 @@ def main():
                    env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
     # The store on real private files, bad memory fatal, with and without fault barriers.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for faults in ("false", "true"):
             run(f"store-{mode}-faults-{faults}", ["odin", "test", STORE, "-vet", f"-o:{mode}", f"-define:MEMORY_FAULTS={faults}",
                                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -183,7 +185,7 @@ def main():
                 env={"TMPDIR": str(unit_tmp)})
 
     # External public consumer on real files, debug and speed builds.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"consumer-{mode}"
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,memory,store",
                                        f"-o:{mode}", *extra, f"-out:{binary}"])
@@ -217,14 +219,14 @@ def main():
     # Replay through the production decisions. Clean first, then each control, then clean again.
     clean = work / "replay-clean"
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
-    run("replay-build-clean", ["odin", "build", REPLAY, "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", REPLAY, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
     for define, mutant, _, field in CONTROLS:
         if field is None:
             continue
         binary = work / ("replay-" + mutant)
         # No vet here, a seeded defect may leave a helper unused. Clean builds keep vet.
-        run("replay-build-" + mutant, ["odin", "build", REPLAY, "-o:speed", f"-define:{define}={mutant}", f"-out:{binary}"])
+        run("replay-build-" + mutant, ["odin", "build", REPLAY, check_modes.tool(), f"-define:{define}={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
             log = evidence / f"control-{mutant}-{trace.stem}.log"
@@ -248,7 +250,7 @@ def main():
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli"
     harness = work / "harness"
-    run("harness-build", ["odin", "build", TESTS / "harness", "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}",
+    run("harness-build", ["odin", "build", TESTS / "harness", *check_modes.plain(), "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}",
                     "-export-dependencies:json", f"-export-dependencies-file:{work / 'harness-deps.json'}"])
     # The harness needs the fault hook, so deps.py cannot check it. Read its boundary from this faulted build.
     harness_sources = [Path(f).resolve() for f in json.loads((work / "harness-deps.json").read_text())["source_files"]]
@@ -258,7 +260,7 @@ def main():
                 f"deps-harness imports outside its boundary: {path}")
         require(not path.is_relative_to(CLI), f"deps-harness imports odin/memorycli: {path}")
     require(any(p.is_relative_to(STORE) for p in harness_sources), "the harness does not use the store")
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])

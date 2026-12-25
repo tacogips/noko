@@ -15,6 +15,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if len(sys.argv) != 1:
     sys.exit("usage: gate.py")
@@ -101,7 +103,7 @@ HOST_TESTS = ",".join("main." + n for n in (
     "config_admin_foreign_principals_open_nothing",
     "config_admin_ungranted_argument_opens_nothing"))
 CHECKED = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-pure-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}", *CHECKED, f"-out:{RUN}/pure-{mode}"],
         needles=("Finished 5 tests",))
     run(f"unit-host-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}", *CHECKED,
@@ -136,7 +138,7 @@ if ok:
 def build_replay(label, *defines):
     exe = RUN / label
     built, _ = run(f"{label}-build", ["odin", "build", "odin/configadmin/replay", "-vet",
-                                      "-vet-packages:main,configadmin", ATTR, *defines, f"-out:{exe}"])
+                                      "-vet-packages:main,configadmin", ATTR, *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if built else None
 
 
@@ -180,13 +182,13 @@ run("model-restored", ["quint", "test", SPEC, "--match", "_run$", "--backend", "
 
 # 5. The real CLI in both modes.
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     binary = RUN / f"noko-{mode}"
     built, _ = run(f"noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                     "-vet-packages:main,localconfig,configadmin", f"-o:{mode}", f"-out:{binary}"])
     if built:
         binaries.append(binary)
-if require(len(binaries) == 2, "both CLI modes must build"):
+if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):
     _, text = run("acceptance", ["python", "-B", "tests/graphql_admin_configuration/check.py", *binaries])
     print("\n".join(text.splitlines()[-12:]), flush=True)
 

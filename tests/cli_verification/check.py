@@ -25,6 +25,9 @@ import noko_artifact as artifact  # matrix puts scripts/ on the import path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
+# The tests below describe the release plan, whatever ODIN_CHECK_RELEASE says here.
+BOTH = ("none", "speed")
+matrix.TASKS = matrix.tasks_for(BOTH)
 NAMES = [name for name, _, _ in matrix.TASKS]
 FULL = ["noko:raven", "verify:packages", "build:hako-sqlite"]
 SHELL = ".raven/raven builds run -- sh -e -c"
@@ -140,6 +143,19 @@ def window_plan():
 
 
 class Plan(unittest.TestCase):
+    def test_default_plan_is_unoptimized_only(self):
+        wanted = (
+            ("test:model-switch", (("none", "production", "noko-none"), ("none", "driver", "noko-driver-none"))),
+            ("test:launch-profiles", (("none", "production", "noko-none"), ("none", "driver", "noko-driver-none"))),
+            ("verify:run-wait", (("none", "production", "noko-wait-none"), ("none", "driver", "noko-wait-driver-none"))),
+            ("verify:durable-routes", (("none", "production", "none/noko"),)),
+            ("verify:durable-plan", (("none", "production", "noko-none"), ("none", "driver", "noko-driver-none"))),
+            ("verify:run-progress", (("none", "production", "rp-noko-none"), ("none", "driver", "rp-driver-none"))),
+            ("verify:plan-questions",
+             (("none", "production", "noko-question-none"), ("none", "driver", "noko-question-driver-none"))),
+        )
+        self.assertEqual(tuple((name, plan) for name, _, plan in matrix.tasks_for(("none",))), wanted)
+
     def test_task_wiring(self):
         tasks = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]
         entry = "set -eu\npython -B tests/cli_verification/matrix.py {}\n"

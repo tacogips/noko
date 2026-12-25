@@ -15,6 +15,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "storagecompact-check"
@@ -64,7 +66,7 @@ if re.search(r"\b(sorry|axiom|admit)\b", proof):
 run("lean", [".raven/raven", "lean", "prove", "odin/storagecompact/proofs/StorageCompact.lean"])
 
 # Native tests, checked memory and exact counts. Each mode has a fresh fixture.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     fixture = RUN / f"fixture-{mode}"
     (fixture / ".raven").mkdir(parents=True, mode=0o700)
     out = run(f"unit-{mode}", ["odin", "test", ROOT / "tests/storage_compact/native", "-vet", f"-o:{mode}",
@@ -91,7 +93,7 @@ if not all(p.is_file() for p in named) or len(list(traces.glob("*_run.itf.json")
 def build(label, *defines):
     exe = RUN / label
     run(f"build-{label}", ["odin", "build", "odin/storagecompact/replay", "-vet",
-                           "-vet-packages:main,storagecompact", *defines, f"-out:{exe}"])
+                           "-vet-packages:main,storagecompact", *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe
 
 
@@ -112,14 +114,15 @@ for mutant, witness in MUTANTS.items():
 run("replay-restored", [replay, *named])
 
 # Real executables: checked, optimized and the test-only drift build.
-binaries = []
-for label, extra in (("checked", ["-debug"]), ("speed", ["-o:speed"]),
-                     ("pause", ["-debug", "-define:STORAGECOMPACT_PAUSE=true"])):
+binaries = {}
+for label, extra in check_modes.select((("checked", ["-debug"]), ("speed", ["-o:speed"]),
+                     ("pause", ["-debug", "-define:STORAGECOMPACT_PAUSE=true"]))):
     binary = RUN / f"noko-{label}"
     run(f"cli-build-{label}", ["odin", "build", "odin/cmd/noko", "-vet",
                                "-vet-packages:main,storagecli,storagecompact,storagecompact_local", *extra,
                                f"-out:{binary}"])
-    binaries.append(binary)
-run("linkage", ["nm", RUN / "noko-speed"], contains=["sqlite3_db_readonly", "sqlite3_file_control"])
-run("cli", ["python", "-B", "tests/storage_compact/check.py", RUN / "cli", *binaries])
+    binaries[label] = binary
+run("linkage", ["nm", RUN / f"noko-{check_modes.last('checked')}"], contains=["sqlite3_db_readonly", "sqlite3_file_control"])
+run("cli", ["python", "-B", "tests/storage_compact/check.py", RUN / "cli", binaries["checked"],
+            check_modes.path(binaries, "speed"), binaries["pause"]])
 print(f"\nstoragecompact gate ok: {COUNTER[0]} commands, logs in {RUN}", flush=True)

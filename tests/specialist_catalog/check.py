@@ -23,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 import fcntl
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if not os.environ.get("RAVEN_RUN_DIR"):
@@ -429,7 +431,7 @@ def main():
     assert audit.count("SpecialistCatalog.") >= 6, audit
 
     binaries = {}
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out = run(f"native-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}",
                                      "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                      f"-out:{RUN}/native-{mode}"])
@@ -443,7 +445,7 @@ def main():
                                        "-vet-packages:main", f"-o:{mode}", f"-out:{directory}/consumer"])
         binaries[mode] = directory
 
-    log = run("probe-private", ["odin", "build", "tests/specialist_catalog/probe_private", "-vet",
+    log = run("probe-private", ["odin", "build", "tests/specialist_catalog/probe_private", *check_modes.plain(), "-vet",
                                 "-max-error-count:20", f"-out:{RUN}/probe-private"], expect=None)
     for name in ("open_bound", "read_leaf", "same_roots", "open_owner"):
         assert f"'{name}' is not exported" in log, (name, log)
@@ -469,14 +471,14 @@ def main():
     run("deps-replay", ["python", "-B", DEPS, f"{PKG}/replay", "--require", PKG, "--require", "odin/catalog",
                         "--forbid", "odin/cmd"])
     replay = RUN / "replay"
-    run("build-replay", ["odin", "build", f"{PKG}/replay", "-vet", f"-out:{replay}"])
+    run("build-replay", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     for name in names:
         run(f"replay-{name}", [replay, traces / f"{name}_run.itf.json"])
     for mutant, trace, field in (("order", "populated", "output"), ("claim", "filtered", "output"),
                                  ("revision", "updated", "output"), ("listwrite", "populated", "writes"),
                                  ("earlyreplace", "failed", "status")):
         binary = RUN / f"replay-{mutant}"
-        run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
+        run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
                                 f"-out:{binary}"])
         out = run(f"reject-{mutant}", [binary, traces / f"{trace}_run.itf.json"], expect=1)
         assert "STATE_MISMATCH" in out and f"field {field}" in out, (mutant, out)

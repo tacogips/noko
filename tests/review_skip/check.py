@@ -87,6 +87,8 @@ def num(v):
 # names stay refused. Production never reaches the replay or Raven.
 sys.path.insert(0, str(ROOT / "odin" / "planhost" / "tests"))
 from review_persist_deps import probe, refused  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 run("deps-consumer", ["python", "-B", DEPS, f"{HERE}/consumer", "--require", "odin/runhost", "--require",
                       "odin/runstate", "--forbid", "odin/planhost/cli", "--forbid", "odin/cmd",
@@ -124,7 +126,7 @@ for package, wanted in SKIP_COUNTS.items():
     skips = [n for n in names if n.startswith("review_skip_")]
     require(len(skips) == wanted and len(set(names)) == len(names), f"{package} skip tests {skips}")
     joined = ",".join(f"{package}.{n}" for n in names)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         ok, out = run(f"native-{package}-{mode}", [
             "odin", "test", f"odin/{package}", "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
             "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={joined}", f"-out:{RUN / f'{package}-{mode}'}"])
@@ -219,7 +221,7 @@ def replay(label, exe, paths, expect=(0,)):
 
 
 exes = {}
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exes[mode] = build(f"replay-{mode}", f"{HERE}/replay", f"-o:{mode}")
     if exes[mode]:
         replay(f"replay-{mode}-all", exes[mode], files)
@@ -294,12 +296,15 @@ if pristine:
         replay("stage-restored-all", restored, sorted(directed.glob("*.itf.json")))
 
 # 7. Real processes in debug and speed builds.
-binaries = []
+binaries = {}
 for package, label, extra in (("odin/cmd/noko", "noko", [NOKO_VET]), ("odin/planhost/tests/persist", "persist", [])):
-    for mode in ("none", "speed"):
-        binaries.append(build(f"{label}-{mode}", package, f"-o:{mode}", *extra))
-if all(binaries):
-    run("process", ["python", "-B", f"{HERE}/process.py", *binaries])
+    for mode in check_modes.select(("none", "speed")):
+        binaries[label, mode] = build(f"{label}-{mode}", package, f"-o:{mode}", *extra)
+if all(binaries.values()):
+    # NOKO_DEBUG NOKO_SPEED HARNESS_DEBUG HARNESS_SPEED; a mode that was not built is empty.
+    run("process", ["python", "-B", f"{HERE}/process.py",
+                    *(item for label in ("noko", "persist")
+                      for item in (binaries[label, "none"], check_modes.path(binaries, (label, "speed"))))])
 
 if FAILURES:
     print("\nFAILED:\n" + "\n".join(f"  {f}" for f in FAILURES), flush=True)

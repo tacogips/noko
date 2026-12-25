@@ -25,6 +25,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "workcontrol"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -120,7 +122,7 @@ for name, theorem in (("Revision", "control_revision"), ("Spend", "control_spend
     require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both optimization modes, with bad memory failing the run and an exact count.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/workcontrol", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -149,7 +151,7 @@ NAMED = ["success", "wrong_action", "stale_version", "stale_revision", "wrong_en
          "expiry_boundary", "last_instant", "expiry_before_apply", "stale_generation", "repeat_dispatch",
          "retired_before_dispatch", "owner_refusal", "confirm_without_apply", "lost_confirmation", "late_success"]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/workcontrol/replay", "-vet", "-vet-packages:main,workcontrol",
+built, _ = run("replay-build", ["odin", "build", "odin/workcontrol/replay", *check_modes.plain(), "-vet", "-vet-packages:main,workcontrol",
                                 ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
@@ -192,7 +194,7 @@ if built:
     for name, trace in (("signature", "invalid_proof"), ("revision", "stale_revision"), ("expiry", "expiry_boundary"),
                         ("spend", "repeat_dispatch"), ("confirmation", "confirm_without_apply")):
         mutant_exe = RUN / f"replay-mutant-{name}"
-        mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", "odin/workcontrol/replay", "-vet",
+        mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", "odin/workcontrol/replay", *check_modes.plain(), "-vet",
                                                     "-vet-packages:main,workcontrol", ATTR,
                                                     f"-define:WC_MUTANT={name}", f"-out:{mutant_exe}"])
         if mb:

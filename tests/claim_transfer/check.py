@@ -26,6 +26,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -121,7 +123,7 @@ for banned in ("sorry", "axiom", "native_decide", "admit"):
     require(re.search(rf"\b{banned}\b", proof.read_text()) is None, f"ClaimTransfer.lean uses {banned}")
 
 # 3. Native tests in both modes. The whole package runs, so event tests stay covered.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     store_root = PRIVATE / f"store-{mode}"
     store_root.mkdir(mode=0o700)
     os.chmod(store_root, 0o700)
@@ -153,14 +155,14 @@ VET = ["-vet", "-vet-packages:main,eventstore_policy", ATTR]
 run("deps-replay", ["python", "-B", DEPS, "tests/claim_transfer/replay", "--require", "odin/eventstore/policy",
                     "--require", "vendor/raven/quint-odin", "--forbid", "odin/cmd", "--forbid", "odin/runhost"])
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "tests/claim_transfer/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "tests/claim_transfer/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for m in MUTANTS:
             mexe = RUN / f"replay-{m}"
-            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "tests/claim_transfer/replay", *VET,
+            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "tests/claim_transfer/replay", *check_modes.plain(), *VET,
                                               f"-define:CLAIM_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
@@ -173,7 +175,7 @@ if built:
         require(False, "no simulated traces were replayed")
 
 # 6. Real processes: public client, fault client and noko, debug and speed.
-for mode, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+for mode, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
     client = RUN / f"client-{mode}"
     fault = RUN / f"fault-client-{mode}"
     noko = RUN / f"noko-{mode}"

@@ -17,6 +17,8 @@ import stat
 import sys
 import tempfile
 import zipfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SHARED = Path(__file__).resolve().parent.parent / "local_package_contracts" / "cli.py"
 SPEC = importlib.util.spec_from_file_location("package_contracts", SHARED)
@@ -358,9 +360,9 @@ def scopes(cli, work):
 def main():
     if len(sys.argv) != 4 or not os.environ.get("RAVEN_RUN_DIR"):
         sys.exit("usage: cli.py DEBUG SPEED FAULT through .raven/raven builds run")
-    debug, speed, fault = (str(Path(p).resolve()) for p in sys.argv[1:])
+    debug, speed, fault = (str(Path(p).resolve()) if p else "" for p in sys.argv[1:])
     run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve()
-    for binary in (debug, speed):
+    for binary in check_modes.given((debug, speed)):
         root = Path(tempfile.mkdtemp(prefix="pkg-archive.", dir=run_dir)).resolve()
         try:
             for name in ("home", "pack", "registry/project", "paths", "scopes/project", "scopes/home"):

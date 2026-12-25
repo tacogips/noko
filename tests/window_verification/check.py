@@ -21,6 +21,9 @@ from unittest import mock
 
 import plan as planner
 import run as runner
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 NAMES = ",".join("flowrun.window_" + n for n in """
@@ -33,6 +36,7 @@ schedules_agree_for_254_items_in_any_completion_order""".split())
 SAFE = "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1"
 RAVEN = "-custom-attribute:raven_checked,raven_wrap"
 NOKO = "odin build odin/cmd/noko -vet -vet-packages:main,tui"
+BOTH = ("none", "speed")
 DEPS = "python -B .agents/skills/odin-package-design/scripts/deps.py"
 FORBID = "--forbid odin/flowapi --forbid odin/cmd --forbid vendor/raven"
 UNIT = "python -B tests/durable_window/unit_check.py {work}/window-unit"
@@ -94,6 +98,44 @@ DUPLICATES = Counter([
 AUDIT = "axiom audit ok: x (3 declarations, 2 theorems, only propext/Classical.choice/Quot.sound)\n"
 
 
+# The default run, written out: -o:none only, and an empty argument for the absent optimized binary.
+def empty_pair(script, prefix=""):
+    return f"python -B {script} {{work}}/{prefix}debug/noko "
+
+
+DEFAULT_DURABLE = [
+    "odin/runstate/window.odin",
+    "odin/runstate/window_test.odin",
+    f"{DEPS} odin/runstate --require odin/flowrun {FORBID}",
+    f"{DEPS} odin/runstore --require odin/runstate {FORBID}",
+    UNIT,
+    f"odin test odin/runstate -vet -o:none {SAFE} -out:{{work}}/runstate-none",
+    f"odin test odin/flowplan/local -vet -o:none {SAFE} -out:{{work}}/local-none",
+    f"odin test {{root}}/odin/runstore -vet -o:none {SAFE} -out:{{work}}/runstore-none",
+    f"odin test {{root}}/odin/runhost -vet -o:none {SAFE} -out:{{work}}/runhost-none",
+    ".raven/raven lean prove odin/runstate/proofs/Window.lean",
+    "python -B tests/durable_window/model_check.py",
+    f"{NOKO} -debug -out:{{work}}/debug/noko",
+    empty_pair("tests/durable_window/cli_check.py"),
+    empty_pair("tests/durable_window/staged_check.py"),
+    f"{NOKO} -debug -define:RUNHOST_DRIVER=true -out:{{work}}/driver-debug/noko",
+    empty_pair("tests/durable_window/fault_check.py", "driver-"),
+]
+DEFAULT_FANOUT = [
+    "odin/flowrun/window.odin",
+    "odin/flowrun/window_test.odin",
+    f"odin test odin/flowrun -vet -o:none {RAVEN} {SAFE} -define:ODIN_TEST_NAMES={NAMES} -out:{{work}}/window-none",
+    f"odin test odin/flowrun -vet -o:none {RAVEN} {SAFE} -out:{{work}}/flowrun-none",
+    f"odin test odin/flowplan -vet -o:none {SAFE} -out:{{work}}/flowplan-none",
+    f"odin test odin/flowplan/local -vet -o:none {SAFE} -out:{{work}}/local-none",
+    f"odin test odin/planhost -vet -o:none {SAFE} -out:{{work}}/planhost-none",
+    f"odin test odin/planhost/cli -vet -o:none {SAFE} -out:{{work}}/cli-none",
+    f"{NOKO} -debug -out:{{work}}/debug/noko",
+    empty_pair("tests/fanout_window/check.py"),
+    "python -B odin/flowrun/window_replay/check.py",
+]
+
+
 def commands(steps):
     return [" ".join(s.argv) for s in steps if s.kind != "reuse"]
 
@@ -153,11 +195,23 @@ def execute(steps, record, snapshot=lambda root: "same"):
 
 
 class Plans(unittest.TestCase):
+    def test_default_commands(self):
+        for selector, wanted in (("durable", DEFAULT_DURABLE), ("fanout", DEFAULT_FANOUT), ("quick", QUICK)):
+            self.assertEqual(commands(planner.plan(selector, ("none",))), wanted, selector)
+        steps = planner.plan("windows", ("none",))
+        shared = [f"{NOKO} -debug -out:{{work}}/debug/noko",
+                  f"odin test odin/flowplan/local -vet -o:none {SAFE} -out:{{work}}/local-none"]
+        self.assertEqual(commands(steps), DEFAULT_DURABLE + [c for c in DEFAULT_FANOUT if c not in shared])
+        self.assertEqual([s.share for s in steps if s.kind == "reuse"], ["test:flowplan/local:none", "build:debug"])
+        record = Recorder()
+        execute(steps, record)
+        self.assertEqual(len(record.calls), len(commands(steps)) - 4)
+
     def test_exact_commands(self):
         for selector, wanted in (("durable", DURABLE), ("fanout", FANOUT), ("quick", QUICK)):
-            self.assertEqual(commands(planner.plan(selector)), wanted, selector)
+            self.assertEqual(commands(planner.plan(selector, BOTH)), wanted, selector)
         remaining = Counter(DURABLE) + Counter(FANOUT) - DUPLICATES
-        both = commands(planner.plan("windows"))
+        both = commands(planner.plan("windows", BOTH))
         self.assertEqual(Counter(both), remaining)
         order = DURABLE + [c for c in FANOUT if c not in DUPLICATES]
         self.assertEqual(both, order)
@@ -171,7 +225,7 @@ class Plans(unittest.TestCase):
         chosen = "window_budget_bounds_every_debit"
         other = "window_stale_receipts_never_authorize_more_work"
         for selector in EXPECTED:
-            steps = planner.plan(selector)
+            steps = planner.plan(selector, BOTH)
             self.assertTrue(matches(selector, steps), selector)
             for i, step in enumerate(steps):
                 mutants = [[], [step, step]]  # dropped, then run twice
@@ -190,7 +244,7 @@ class Plans(unittest.TestCase):
                     self.assertFalse(matches(selector, changed), (selector, step.phase, mutant))
 
     def test_reuse_cwd_and_output_ownership(self):
-        steps = planner.plan("windows")
+        steps = planner.plan("windows", BOTH)
         self.assertEqual(sorted(s.share for s in steps if s.kind == "reuse"), sorted(planner.SHARED))
         self.assertEqual([s.cwd for s in steps if s.cwd != "root"], ["fixture:runstore", "fixture:runhost"] * 2)
         outputs = [s.output for s in steps if s.output and s.kind != "reuse"]
@@ -201,7 +255,7 @@ class Plans(unittest.TestCase):
     def test_execution(self):
         for selector, wanted in (("durable", DURABLE), ("fanout", FANOUT)):
             record = Recorder()
-            work, log = execute(planner.plan(selector), record)
+            work, log = execute(planner.plan(selector, BOTH), record)
             expected = [c.replace("{work}", work).replace("{root}", str(ROOT))
                         for c in wanted if not c.startswith("odin/")]
             self.assertEqual([" ".join(argv) for argv, _ in record.calls], expected)
@@ -210,12 +264,12 @@ class Plans(unittest.TestCase):
             self.assertEqual(len(set(fixtures)), len(fixtures))
             self.assertIn("ok compile noko debug", log)
         record = Recorder()
-        _, log = execute(planner.plan("windows"), record)
+        _, log = execute(planner.plan("windows", BOTH), record)
         self.assertEqual(len(record.calls), len(DURABLE) + len(FANOUT) - 4 - sum(DUPLICATES.values()))
         self.assertEqual(log.count("s ok reuse "), 4)
 
     def test_every_failure_stops_at_once(self):
-        steps = planner.plan("windows")
+        steps = planner.plan("windows", BOTH)
         total = Recorder()
         execute(steps, total)
         for index in range(len(total.calls)):
@@ -227,7 +281,7 @@ class Plans(unittest.TestCase):
             execute(steps, mock.Mock(side_effect=OSError(2, "missing tool")))
 
     def test_changed_definitions_do_not_merge(self):
-        durable, fanout = planner.durable(), planner.fanout()
+        durable, fanout = planner.durable(BOTH), planner.fanout(BOTH)
         for share in sorted(planner.SHARED):
             index = next(i for i, s in enumerate(fanout) if s.share == share)
             step = fanout[index]
@@ -241,17 +295,17 @@ class Plans(unittest.TestCase):
         with self.assertRaises(planner.PlanError):
             planner.combine([replace(durable[-1], share="test:runstate:none")])
         with self.assertRaises(planner.PlanError):
-            planner.plan("all")
+            planner.plan("all", BOTH)
 
     def test_changed_inputs_and_missing_producer(self):
         state = iter(range(1000))
         with self.assertRaisesRegex(runner.Failure, "changed during the run"):
-            execute(planner.plan("windows"), Recorder(), lambda root: next(state))
+            execute(planner.plan("windows", BOTH), Recorder(), lambda root: next(state))
         with self.assertRaisesRegex(runner.Failure, "no earlier success"):
-            execute([s for s in planner.plan("windows") if s.kind == "reuse"], Recorder())
+            execute([s for s in planner.plan("windows", BOTH) if s.kind == "reuse"], Recorder())
 
     def test_binary_pairs(self):
-        steps = planner.plan("windows")
+        steps = planner.plan("windows", BOTH)
         suites = [s for s in steps if s.needs]
         self.assertEqual(len(suites), 4)
         for suite in suites:
@@ -274,17 +328,17 @@ class Plans(unittest.TestCase):
             execute([planner.require("odin/absent.odin")], Recorder())
         for audit in ("", AUDIT.replace("2 theorems", "0 theorems")):
             with self.assertRaisesRegex(runner.Failure, "axiom audit"):
-                execute(planner.plan("durable"), Recorder(audit=audit))
+                execute(planner.plan("durable", BOTH), Recorder(audit=audit))
 
     def test_quick_results(self):
-        execute(planner.plan("quick"), Recorder())
+        execute(planner.plan("quick", BOTH), Recorder())
         units = runner.QUICK_UNIT
         for record in (Recorder(finished=()), Recorder(finished=(10,)), Recorder(finished=(12,)),
                        Recorder(finished=(11, 11)), Recorder(units=units[:-1]),
                        Recorder(units=units + units[:1]), Recorder(units=units[:-1] + units[:1]),
                        Recorder(fail=0), Recorder(fail=1)):
             with self.assertRaises(runner.Failure):
-                execute(planner.plan("quick"), record)
+                execute(planner.plan("quick", BOTH), record)
 
     def test_input_digest(self):
         with scratch() as directory:
@@ -368,8 +422,10 @@ class UnitCheck(unittest.TestCase):
         return tree, calls
 
     def test_modes(self):
-        for extra, modes in (((), ["-o:none", "-o:speed"]), (("--debug-only",), ["-o:none"])):
-            tree, calls = self.run_check(*extra)
+        for release, extra, modes in (("1", (), ["-o:none", "-o:speed"]), ("1", ("--debug-only",), ["-o:none"]),
+                                      ("", (), ["-o:none"]), ("", ("--debug-only",), ["-o:none"])):
+            with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release}):
+                tree, calls = self.run_check(*extra)
             wanted = []
             for package, name, count in self.PACKAGES:
                 names = ",".join(f"{name}.t{i}" for i in range(count))

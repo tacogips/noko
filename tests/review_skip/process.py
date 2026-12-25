@@ -21,6 +21,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "odin" / "planhost"
 from review_persist_cli import KEYS, legacy_refused  # noqa: E402
 from review_persist_fixture import Case, gone, plan  # noqa: E402
 from review_persist_prod import Prod  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ACTION_KEYS = KEYS | {"action", "replan", "head"}
 FRAME = 1095
@@ -439,24 +441,25 @@ def production_cases(mode):
 def main(noko_debug, noko_speed, harness_debug, harness_speed, scratch):
     assert plan(60)["maxIssues"] == 60
     results = {}
-    for name, noko, harness in (("debug", noko_debug, harness_debug), ("speed", noko_speed, harness_speed)):
+    for name, noko, harness in check_modes.given((("debug", noko_debug, harness_debug), ("speed", noko_speed, harness_speed))):
         mode = Mode(name, noko, harness, scratch)
         for cases in (count_cases, refusal_cases, edit_cases, convergence_cases, budget_cases, crash_cases,
                       production_cases):
             cases(mode)
             print(f"review-skip process: {name} {cases.__name__} ok", flush=True)
         results[name] = mode.seen
-    assert results["debug"].keys() == results["speed"].keys()
-    for key, value in results["debug"].items():
-        assert value == results["speed"][key], (key, value, results["speed"][key])
-    print(f"review-skip process: both modes agree on {len(results['debug'])} observations")
+    if len(results) > 1:
+        assert results["debug"].keys() == results["speed"].keys()
+        for key, value in results["debug"].items():
+            assert value == results["speed"][key], (key, value, results["speed"][key])
+    print(f"review-skip process: {check_modes.describe(results)} agree on {len(results['debug'])} observations")
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions are required")
     assert len(sys.argv) == 5, __doc__
-    paths = [Path(p).resolve(strict=True) for p in sys.argv[1:5]]
+    paths = [Path(p).resolve(strict=True) if p else "" for p in sys.argv[1:5]]
     Path(".raven").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".raven").resolve(), prefix="review-skip.") as td:
         os.chmod(td, 0o700)

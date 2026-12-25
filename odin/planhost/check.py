@@ -42,6 +42,8 @@ PKG = ROOT / "odin" / "planhost"
 MODEL = PKG / "model.qnt"
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 APPROVED = {
     "odin/planhost/design.md": "7f325b764e6f6903c19e4d6645e5f7daa0cdfd07465366eb5da890cb20bd0008",
@@ -222,7 +224,7 @@ class Check:
 
     def stage_replay(self):
         binaries = {}
-        for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+        for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
             binary = self.work / f"replay-{mode}"
             self.cmd("replay-build", mode, ["odin", "build", PKG / "replay", "-vet", *flags,
                                             f"-out:{binary}"])
@@ -379,7 +381,7 @@ class Check:
         # test_lean_boundary_vectors_native; the kernel side runs in the
         # proof stage. Both Odin modes run here with memory tracking.
         for pkg, minimum in ((PKG, 13), (PKG / "cli", 12)):
-            for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+            for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
                 label = f"{pkg.name}-{mode}"
                 status, output = self.cmd("native", label, [
                     "odin", "test", pkg, "-vet", *flags,

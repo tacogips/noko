@@ -10,6 +10,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 WORK = Path(sys.argv[1]).resolve()
@@ -18,17 +20,17 @@ TREE = WORK / "tree"
 
 def test(package, *names):
     named = [f"-define:ODIN_TEST_NAMES={','.join(f'{package}.{n}' for n in names)}"] if names else []
-    return [["odin", "test", f"odin/{package}", *named, "-define:ODIN_TEST_THREADS=1", f"-out:{WORK}/{package}-tests"]]
+    return [["odin", "test", f"odin/{package}", *check_modes.plain(), *named, "-define:ODIN_TEST_THREADS=1", f"-out:{WORK}/{package}-tests"]]
 
 
 def consumer():
-    return [["odin", "run", "tests/custom_models/consumer", "-vet", "-vet-packages:main", f"-out:{WORK}/consumer"]]
+    return [["odin", "run", "tests/custom_models/consumer", *check_modes.plain(), "-vet", "-vet-packages:main", f"-out:{WORK}/consumer"]]
 
 
 def cli(case):
     # A fresh work directory per run: check.py requires an absent one.
     binary = f"{WORK}/noko-{case}"
-    return [["odin", "build", "odin/cmd/noko", f"-out:{binary}"],
+    return [["odin", "build", "odin/cmd/noko", *check_modes.plain(), f"-out:{binary}"],
             [sys.executable, "-B", "tests/custom_models/check.py", "--only", case, f"{WORK}/{case}-{{run}}", binary]]
 
 
@@ -71,7 +73,8 @@ def main():
     WORK.mkdir(parents=True, exist_ok=True)
     assert not any(WORK.iterdir()), f"scratch is not empty: {WORK}"
     TREE.mkdir()
-    for name in ("odin", "tests", "examples"):
+    # scripts/ holds the mode helper that the copied checks import.
+    for name in ("odin", "tests", "examples", "scripts"):
         shutil.copytree(ROOT / name, TREE / name, symlinks=True)
     (TREE / "vendor").symlink_to(ROOT / "vendor")
     for name, _, _, _, _, commands in MUTANTS:

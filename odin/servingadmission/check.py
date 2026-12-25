@@ -26,6 +26,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "servingadmission"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -131,7 +133,7 @@ for hole in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_
     require(not re.search(rf"\b{hole}\b", re.sub(r"--[^\n]*", "", source)), f"proof mentions {hole}")
 
 # 4. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, text = run(f"unit-{mode}", ["odin", "test", "odin/servingadmission", "-vet", f"-o:{mode}",
                                     "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                     f"-out:{RUN}/unit-{mode}"])
@@ -161,7 +163,7 @@ if ok:
 # 6. Replay through production, from a separate package.
 def build_replay(label, mutant=None):
     exe = RUN / f"replay-{label}"
-    cmd = ["odin", "build", "odin/servingadmission/replay", "-vet", "-vet-packages:main,servingadmission",
+    cmd = ["odin", "build", "odin/servingadmission/replay", *check_modes.plain(), "-vet", "-vet-packages:main,servingadmission",
            f"-out:{exe}"]
     if mutant:
         cmd.append(f"-define:SA_MUTANT={mutant}")

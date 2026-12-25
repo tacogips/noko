@@ -25,6 +25,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from local_quint import verify as verify_quint  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 PKG = ROOT / "odin/searchindex"
 POLICY = PKG / "policy"
@@ -53,7 +55,7 @@ def git(*args):
 
 def main():
     os.chdir(ROOT)
-    noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else ROOT / ".raven/bin/noko"
+    noko = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else check_modes.noko()
     scratch_root = os.environ.get("RAVEN_RUN_DIR")
     if not scratch_root:
         sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -137,7 +139,7 @@ def main():
     env = {"TMPDIR": str(work)}
     flags = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for label, pkg in (("policy", POLICY), ("package", PKG), ("searchcli", ROOT / "odin/searchcli")):
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             run(f"unit-{label}-{mode}", ["odin", "test", pkg, *flags, f"-o:{mode}", f"-out:{work}/unit-{label}-{mode}"],
                 env=env)
     for mutant in MUTANTS:
@@ -149,7 +151,7 @@ def main():
         run("unit-" + pkg.split("/")[-1], ["odin", "test", pkg, *flags, "-o:none",
                                            f"-out:{work}/{pkg.split('/')[-1]}"], env=env)
     run("operator-consumer-build", ["odin", "build", ROOT / "tests/operator_consumer", "-vet", "-vet-packages:main",
-                                    "-o:speed", f"-out:{work}/operator-consumer"])
+                                    check_modes.tool(), f"-out:{work}/operator-consumer"])
     run("operator-consumer", [work / "operator-consumer"])
 
     # --- Quint model and replay through the shipped decisions ------------------------
@@ -173,11 +175,11 @@ def main():
     accepted = {r["step"] for r in summary["quint_verify"] if r["accepted"]}
     require(accepted == {"quint-depth8", *("quint-reach-" + goal for goal in GOALS)}, "not all Quint checks accepted")
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant in MUTANTS:
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:SEARCHINDEX_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -202,11 +204,11 @@ def main():
     run("build-noko-debug", ["odin", "build", ROOT / "odin/cmd/noko", "-vet", "-vet-packages:main,searchcli,operator,searchindex",
                              "-o:none", "-debug", f"-out:{debug}"])
     fixture = work / "fixture"
-    run("build-fixture", ["odin", "build", ROOT / "tests/searchcli/fixture", "-vet", "-o:speed", f"-out:{fixture}"])
+    run("build-fixture", ["odin", "build", ROOT / "tests/searchcli/fixture", "-vet", check_modes.tool(), f"-out:{fixture}"])
     run("operator-discovery", [sys.executable, "-B", ROOT / "odin/operator/tests/check.py", noko])
     base = load_cases()
     metrics = {"binaries": {}}
-    for label, binary in (("debug", debug), ("speed", noko)):
+    for label, binary in check_modes.select((("debug", debug), ("speed", noko))):
         cases = IndexCases(base, binary, fixture, work / ("cases-" + label), evidence)
         cases.run_all()
         metrics["binaries"][label] = cases.metrics

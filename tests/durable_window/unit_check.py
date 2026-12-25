@@ -17,6 +17,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 # package directory, Odin package name, count of window tests
@@ -47,7 +49,7 @@ def names_of(package, pkg_name):
 def main():
     if len(sys.argv) not in (2, 3) or sys.argv[2:] not in ([], ["--debug-only"]):
         sys.exit("usage: unit_check.py WORK_DIR [--debug-only]")
-    modes = ("none",) if sys.argv[2:] else ("none", "speed")
+    modes = ("none",) if sys.argv[2:] else check_modes.select(("none", "speed"))
     work = Path(sys.argv[1]).resolve()
     work.mkdir(parents=True, exist_ok=True)
     for package, pkg_name, expected in PACKAGES:

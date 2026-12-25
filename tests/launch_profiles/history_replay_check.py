@@ -22,6 +22,8 @@ import sources
 sys.path.insert(0, str(sources.ROOT / "tests/launch_profiles/history_replay"))
 import scheduler  # noqa: E402
 import scheduler_checks  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = sources.ROOT
 MODEL = ROOT / "odin/runhost/profile_history.qnt"
@@ -67,7 +69,7 @@ def probes(work):
         body = "".join(f"\t_ = runhost.{symbol}\n" for symbol in symbols)
         (package / "main.odin").write_text(
             f'package main\n\nimport runhost "../odin/runhost"\n\nmain :: proc() {{\n{body}}}\n')
-        done = run(["odin", "build", package, f"-out:{work / ('probe-' + name)}"])
+        done = run(["odin", "build", package, *check_modes.plain(), f"-out:{work / ('probe-' + name)}"])
         text = done.stdout + done.stderr
         if name == "public":
             need(done.returncode == 0, f"public probe must build: {text}")

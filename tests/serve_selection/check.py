@@ -24,10 +24,12 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
-if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+if len(sys.argv) != 3 or not sys.argv[1] or not all(os.path.isabs(a) for a in sys.argv[1:] if a):
     sys.exit("usage: check.py ABSOLUTE_NOKO_DEBUG ABSOLUTE_NOKO_SPEED")
 BINARIES = sys.argv[1:]
 RUN = Path(tempfile.mkdtemp(prefix="serve-selection.", dir=run_dir(ROOT)))
@@ -440,7 +442,7 @@ def instrumented(name, drop=None):
     main.write_text(text)
     binary = RUN / f"{name}.bin"
     # A compile failure stops the run here and never counts as a detection.
-    subprocess.run(["odin", "build", str(copy / "odin" / "cmd" / "noko"), "-vet", "-thread-count:1", "-vet-packages:main",
+    subprocess.run(["odin", "build", str(copy / "odin" / "cmd" / "noko"), *check_modes.plain(), "-vet", "-thread-count:1", "-vet-packages:main",
                     f"-out:{binary}"], env=BUILD_ENV, cwd=ROOT, check=True, timeout=900)
     return str(binary)
 
@@ -465,7 +467,7 @@ def late_snapshot_selector_is_refused(binary):
 
 def main():
     assert len(HEADS) == 20 and len(forms(ABSENT)) == 32 and len(helps()) == 25 and len(denials(ABSENT)) == 44
-    for label, binary in zip(("debug", "speed"), BINARIES):
+    for label, binary in check_modes.given((("debug", BINARIES[0]), ("speed", BINARIES[1]))):
         real_binary(binary, label)
         control_session_checks(binary, label)
     baseline = instrumented("trapped")
@@ -476,7 +478,7 @@ def main():
     check("mutant detected", not late_snapshot_selector_is_refused(mutant) and got == (77, "", "TRAP catalog_serve_main\n"),
           f"late_snapshot_selector_is_refused survived the mutant: {got}")
     expected = {"trap admitted": 57, "trap denial": 44, "mutant baseline": 1, "mutant detected": 1}
-    for label in ("debug", "speed"):
+    for label in check_modes.select(("debug", "speed")):
         expected.update({f"{label} denial": 88, f"{label} silent stdin": 88, f"{label} unread stdin": 88,
                          f"{label} no effects": 88, f"{label} probe control": 1, f"{label} admitted": 32,
                          f"{label} help": 25, f"{label} absent root": 1,

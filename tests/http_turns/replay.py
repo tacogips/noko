@@ -15,6 +15,8 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/http_turns/Turn.qnt"
@@ -104,7 +106,7 @@ def traces_of(work, label, args):
 
 def build(work, name, replay_dir):
     binary = work / name
-    done = run(["odin", "build", str(replay_dir), "-vet", "-vet-packages:main", f"-out:{binary}"], work / f"{name}-build.log")
+    done = run(["odin", "build", str(replay_dir), *check_modes.plain(), "-vet", "-vet-packages:main", f"-out:{binary}"], work / f"{name}-build.log")
     return binary, done.returncode == 0
 
 

@@ -18,6 +18,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin/workboard"
@@ -88,7 +90,7 @@ def main():
 
     # The real publication path in checked and speed builds. The consumer holds
     # a tracking allocator over the whole run and fails on any leak or bad free.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("publication-" + mode)
         run("publication-build-" + mode, ["odin", "build", TESTS, "-vet", "-vet-packages:main",
                                           f"-o:{mode}", *extra, f"-out:{binary}"])

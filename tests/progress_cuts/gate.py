@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / 'tests' / 'progress_cuts'
@@ -74,7 +76,7 @@ def main():
                       r'only propext/Classical.choice/Quot.sound\)', r.stdout)
     note(r.returncode == 0 and audit is not None, 'Lean restart theorem and axiom audit')
 
-    r = run('test-recovery-rule', ['odin', 'test', ROOT / 'odin' / 'recovery', '-vet',
+    r = run('test-recovery-rule', ['odin', 'test', ROOT / 'odin' / 'recovery', *check_modes.plain(), '-vet',
                                    '-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true', '-define:ODIN_TEST_THREADS=1',
                                    '-define:ODIN_TEST_NAMES=recovery.first_claim_accepts_only_a_rotated_'
                                    'reservation_of_its_ticket', '-out:' + str(work / 'recovery-test')])
@@ -102,7 +104,7 @@ def main():
     note(r.returncode == 0 and len(corpus) == TRACES, f'Quint seeded corpus ({len(corpus)} traces, seed {SEED})')
 
     names = [traces[n] for n in DIRECTED if n in traces] + corpus
-    for mode, extra in (('debug', ['-debug']), ('speed', ['-o:speed'])):
+    for mode, extra in check_modes.select((('debug', ['-debug']), ('speed', ['-o:speed']))):
         binary = work / f'replay-{mode}'
         built = run(f'replay-build-{mode}', ['odin', 'build', HERE / 'replay', '-vet', *extra, f'-out:{binary}'])
         if not note(built.returncode == 0, f'replay build {mode}'):
@@ -128,7 +130,7 @@ def main():
 
         def replay(label):
             binary = work / f'control-{name}-{label}'
-            built = run(f'control-{name}-{label}-build', ['odin', 'build', tree / 'tests' / 'progress_cuts' / 'replay',
+            built = run(f'control-{name}-{label}-build', ['odin', 'build', tree / 'tests' / 'progress_cuts' / 'replay', *check_modes.plain(),
                                                           '-vet', f'-out:{binary}'])
             return run(f'control-{name}-{label}', [binary, traces[trace]]) if built.returncode == 0 else None
 

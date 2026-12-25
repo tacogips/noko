@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "loopviews"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -139,7 +141,7 @@ for name, body in controls.items():
     require(ok and hit, f"the {name} control did not fail on {theorem}")
 
 # 3. Native tests in both modes with an exact count.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/loopviews", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -148,7 +150,7 @@ for mode in ("none", "speed"):
 # 4. Public consumer and the negative private access probe.
 run("deps-consumer", ["python", "-B", DEPS, "tests/loopviews_consumer", "--require", "odin/loopviews",
                       "--forbid", "odin/cmd", "--forbid", "odin/runhost", "--forbid", "odin/runstore", "--forbid", "vendor"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     built, _ = run(f"consumer-{mode}", ["odin", "build", "tests/loopviews_consumer", "-vet", "-vet-packages:main",
                                         f"-o:{mode}", f"-out:{RUN}/consumer-{mode}"])
     if built:
@@ -179,7 +181,7 @@ if ok:
 # 6. Replay through production, trace controls and source mutants.
 FLAGS = ["-vet", "-vet-packages:main,loopviews", ATTR]
 exe = RUN / "replay"
-built, _ = run("build-replay", ["odin", "build", "odin/loopviews/replay", *FLAGS, f"-out:{exe}"])
+built, _ = run("build-replay", ["odin", "build", "odin/loopviews/replay", *check_modes.plain(), *FLAGS, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     require(all(p.is_file() for p in named), "a named witness trace is missing")
@@ -234,7 +236,7 @@ if built:
             continue
         target.write_text(source.replace(old, new))
         mexe = RUN / f"replay-{mutant}"
-        built, _ = run(f"build-mutant-{mutant}", ["odin", "build", copy / "odin/loopviews/replay", ATTR, f"-out:{mexe}"])
+        built, _ = run(f"build-mutant-{mutant}", ["odin", "build", copy / "odin/loopviews/replay", *check_modes.plain(), ATTR, f"-out:{mexe}"])
         if built:
             diverges(mexe, traces / f"{witness}_run.itf.json", "STATE_MISMATCH", f"mutant-{mutant}")
     run("replay-restored", [exe, traces / "success_run.itf.json"])

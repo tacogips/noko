@@ -19,6 +19,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "rerunevidence"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -75,7 +77,7 @@ require(not re.search(r"\b(sorry|admit|axiom)\b", re.sub(r"--[^\n]*", "", text))
 run("lean", [".raven/raven", "lean", "prove", "odin/rerunevidence/proofs/Carry.lean"])
 
 # 3. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/rerunevidence", "-vet", *(["-debug"] if mode == "none" else []), f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])

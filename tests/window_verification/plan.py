@@ -4,8 +4,20 @@ See docs/migration/noko-window-verification-reuse.md. A record is data only.
 "{work}" names the private Raven run directory and "{root}" the checkout root.
 """
 from dataclasses import dataclass, replace
+import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 MODES = ("none", "speed")
+
+
+def selected(modes):
+    return check_modes.select(MODES) if modes is None else modes
+
+
+def builds(modes, **kw):
+    return [build("debug" if m == "none" else "speed", **kw) for m in modes]
 # The only records that a second gate may take from an earlier success.
 SHARED = frozenset({
     "build:debug", "build:speed",
@@ -75,10 +87,12 @@ def build(mode, *, driver=False):
                 share="" if driver else f"build:{mode}")
 
 
-def process_suite(path, prefix=""):
-    needs = (f"{prefix}debug/noko", f"{prefix}speed/noko")
-    return script(f"cli process suite {path} (debug, speed)", path,
-                  *(f"{{work}}/{n}" for n in needs), needs=needs)
+def process_suite(path, modes, prefix=""):
+    """The suite takes fixed positions: an absent optimized build is an empty argument."""
+    ran = ["debug" if m == "none" else "speed" for m in modes]
+    needs = tuple(f"{prefix}{kind}/noko" for kind in ran)
+    arguments = [f"{{work}}/{n}" for n in needs] + [""] * (2 - len(needs))
+    return script(f"cli process suite {path} ({', '.join(ran)})", path, *arguments, needs=needs)
 
 
 def require(path):
@@ -89,46 +103,48 @@ def local_test(mode):
     return test("flowplan/local", mode, share=f"test:flowplan/local:{mode}")
 
 
-def durable():
+def durable(modes=None):
+    modes = selected(modes)
     proof = "odin/runstate/proofs/Window.lean"
     steps = [require("odin/runstate/window.odin"), require("odin/runstate/window_test.odin")]
     for package, needed in (("runstate", "odin/flowrun"), ("runstore", "odin/runstate")):
         steps.append(script(f"package boundary {package}", DEPS, f"odin/{package}",
                             "--require", needed, "--forbid", "odin/flowapi",
                             "--forbid", "odin/cmd", "--forbid", "vendor/raven"))
-    steps.append(script("unit tests counted window (none, speed)",
+    steps.append(script(f"unit tests counted window ({', '.join(modes)})",
                         "tests/durable_window/unit_check.py", "{work}/window-unit"))
-    for mode in MODES:
+    for mode in modes:
         steps += [test("runstate", mode), local_test(mode),
                   test("runstore", mode, fixture=True), test("runhost", mode, fixture=True)]
     steps += [
         Step("lean proof runstate Window.lean", (".raven/raven", "lean", "prove", proof), kind="proof"),
         script("quint model and replay durable model_check.py", "tests/durable_window/model_check.py"),
-        build("debug"), build("speed"),
-        process_suite("tests/durable_window/cli_check.py"),
-        process_suite("tests/durable_window/staged_check.py"),
-        build("debug", driver=True), build("speed", driver=True),
-        process_suite("tests/durable_window/fault_check.py", "driver-"),
+        *builds(modes),
+        process_suite("tests/durable_window/cli_check.py", modes),
+        process_suite("tests/durable_window/staged_check.py", modes),
+        *builds(modes, driver=True),
+        process_suite("tests/durable_window/fault_check.py", modes, "driver-"),
     ]
     return steps
 
 
-def fanout():
+def fanout(modes=None):
+    modes = selected(modes)
     steps = [require("odin/flowrun/window.odin"), require("odin/flowrun/window_test.odin")]
-    for mode in MODES:
+    for mode in modes:
         steps += [test("flowrun", mode, label="window", focused=True), test("flowrun", mode),
                   test("flowplan", mode), local_test(mode),
                   test("planhost", mode), test("planhost/cli", mode)]
     steps += [
-        build("debug"), build("speed"),
-        process_suite("tests/fanout_window/check.py"),
+        *builds(modes),
+        process_suite("tests/fanout_window/check.py", modes),
         script("lean, quint and replay fanout window_replay/check.py",
                "odin/flowrun/window_replay/check.py"),
     ]
     return steps
 
 
-def quick():
+def quick(modes=None):
     unit = script("unit tests counted window (none)", "tests/durable_window/unit_check.py",
                   "{work}/window-unit", "--debug-only", kind="unit")
     focused = test("flowrun", "none", label="window", focused=True)
@@ -157,8 +173,8 @@ def combine(*gates):
     return steps
 
 
-def plan(selector):
+def plan(selector, modes=None):
     gates = {"durable": (durable,), "fanout": (fanout,), "windows": (durable, fanout), "quick": (quick,)}
     if selector not in gates:
         raise PlanError(f"unknown selector {selector}")
-    return combine(*(gate() for gate in gates[selector]))
+    return combine(*(gate(modes) for gate in gates[selector]))

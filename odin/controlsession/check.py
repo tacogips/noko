@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "controlsession"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -88,7 +90,7 @@ run("consumer", ["odin", "check", consumer, "-vet"])
 run("lean", [".raven/raven", "lean", "prove", "odin/controlsession/proofs/Control.lean"])
 
 # 3. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-{mode}", ["odin", "test", "odin/controlsession", "-vet", f"-o:{mode}", ATTR,
                          "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                          f"-out:{RUN}/unit-{mode}"])
@@ -115,7 +117,7 @@ if ok:
 NAMED = ["success", "wrong_scope", "stale_revision", "competing_write", "wrong_generation", "duplicate_dispatch",
          "retired_before_admit", "late_success", "lost_delivery_no_rearm"]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/controlsession/replay", "-vet", "-vet-packages:main,controlsession",
+built, _ = run("replay-build", ["odin", "build", "odin/controlsession/replay", *check_modes.plain(), "-vet", "-vet-packages:main,controlsession",
                                 ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
@@ -158,7 +160,7 @@ if built:
     for name, trace in (("revision", "stale_revision"), ("retire", "retired_before_admit"),
                         ("dispatch", "duplicate_dispatch"), ("rearm", "duplicate_dispatch")):
         mutant_exe = RUN / f"replay-mutant-{name}"
-        mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", "odin/controlsession/replay", "-vet",
+        mb, _ = run(f"replay-mutant-build-{name}", ["odin", "build", "odin/controlsession/replay", *check_modes.plain(), "-vet",
                                                     "-vet-packages:main,controlsession", ATTR,
                                                     f"-define:CS_MUTANT={name}", f"-out:{mutant_exe}"])
         if mb:

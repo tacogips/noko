@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "eventsserve"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -493,7 +495,7 @@ def declared(path):
 pure_names = declared(PKG / "eventsserve_test.odin")
 host_names = (declared(ROOT / "odin/cmd/noko/events_darwin_test.odin")
               + declared(ROOT / "odin/cmd/noko/events_emit_serve_darwin_test.odin"))
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     for label, package, names, flags in (
             ("decisions", "odin/eventsserve", pure_names, []),
             ("host", "odin/cmd/noko", host_names,
@@ -526,14 +528,14 @@ if ok:
 NAMED = ["emit", "duplicate", "mismatch", "malformed", "limit", "readonly", "emit_readonly", "cancel"]
 MUTANTS = ["skipped_duplicate_check", "uncounted_suppressed", "late_stop", "admitted_mismatch"]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/eventsserve/replay", "-vet", ATTR, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/eventsserve/replay", *check_modes.plain(), "-vet", ATTR, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for mutant in MUTANTS:
             bad = RUN / f"replay-{mutant}"
-            ok, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/eventsserve/replay", "-vet", ATTR,
+            ok, _ = run(f"mutant-build-{mutant}", ["odin", "build", "odin/eventsserve/replay", *check_modes.plain(), "-vet", ATTR,
                                                    f"-define:EVENTSSERVE_MUTANT={mutant}", f"-out:{bad}"])
             if ok:
                 run(f"mutant-rejected-{mutant}", [bad, *named], expect=(1,))
@@ -544,7 +546,7 @@ if built:
         run("replay-simulated", [exe, *files])
 
 # 6. Real executables.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     (RUN / mode).mkdir()
     out_path = RUN / mode / "noko"
     ok, _ = run(f"build-noko-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", f"-o:{mode}", ATTR, f"-out:{out_path}"])

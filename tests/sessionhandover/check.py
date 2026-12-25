@@ -14,6 +14,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/sessionhandover"
@@ -366,7 +368,7 @@ def model(g):
 
     replay_env = {"RAVEN_RUN_DIR": str(g.work)}
     binaries = {}
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = g.work / ("replay-" + mode)
         g.run("replay-build-" + mode, ["odin", "build", TESTS / "model", "-vet",
                                        "-vet-packages:main,fixture,sessionhandover,workboard,store",
@@ -412,7 +414,7 @@ def main():
     g = Gate()
     boundaries(g)
     proof(g)
-    for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         consumer, noko = g.work / ("consumer-" + label), g.work / ("noko-" + label)
         g.run("build-consumer-" + label, ["odin", "build", TESTS / "consumer", "-vet",
                                           "-vet-packages:main,fixture,sessionhandover,workboard,store,workplan",

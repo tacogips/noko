@@ -9,6 +9,9 @@ import re
 import shutil
 import subprocess
 import tempfile
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -164,7 +167,7 @@ def verify():
         if run(name, exe, *cases) != expected:
             raise ValueError("incomplete replay " + name)
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         baseline("directed-" + mode, mode)
         print(mode, len(traces), "directed traces replayed through production", flush=True)
 
@@ -210,14 +213,15 @@ def verify():
         raise ValueError("incomplete seeded production replay")
     seeded_dir = ROOT / paths[0]
     coverage(seeded_dir)
-    # The same 1000 seeded traces through the -o:speed production build. The
-    # debug build already replayed them inside the Raven run above.
-    speed = build("seeded-speed", "speed")
-    cases = [str(seeded_dir / f"{i}.itf.json") for i in range(1000)]
-    expected = f"Replayed 1000 traces ({RUNNER}) leaks=0 bad_frees=0\n".encode()
-    if run("seeded-speed", speed, *cases) != expected:
-        raise ValueError("incomplete seeded speed replay")
-    print("speed 1000 seeded traces replayed through production", flush=True)
+    if check_modes.release():
+        # The same 1000 seeded traces through the -o:speed production build. The
+        # debug build already replayed them inside the Raven run above.
+        speed = build("seeded-speed", "speed")
+        cases = [str(seeded_dir / f"{i}.itf.json") for i in range(1000)]
+        expected = f"Replayed 1000 traces ({RUNNER}) leaks=0 bad_frees=0\n".encode()
+        if run("seeded-speed", speed, *cases) != expected:
+            raise ValueError("incomplete seeded speed replay")
+        print("speed 1000 seeded traces replayed through production", flush=True)
     # A failed check keeps its traces. Move a minimized failing trace under tests
     # as the regression with this seed.
 
@@ -247,7 +251,7 @@ def regression(out, traces, run, build, baseline):
     decoded = schedule(trace)
     if decoded != fixture["schedule"]:
         raise ValueError(f"fixture schedule differs from the decoded model trace {decoded}")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         baseline("regression-" + mode, mode, trace)
     # Negative control. A tampered copy of the committed schedule must not match
     # the decoded trace, and the production replay of a trace with the timeout
@@ -260,12 +264,12 @@ def regression(out, traces, run, build, baseline):
     data["states"][-1]["inp"]["now"] = {"#bigint": str(fixture["schedule"][-1]["now"] - 1)}
     copy = out / "regression-tampered.itf.json"
     copy.write_text(json.dumps(data))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         exe = build("regression-tampered-" + mode, mode)
         output = run("regression-tampered-" + mode, exe, copy, code=1).decode().splitlines()
         if not output or not output[0].endswith("action reconcile kind STATE_MISMATCH"):
             raise ValueError(f"tampered regression was not rejected {output[:1]}")
-    print("regression", fixture["directed"], "replayed in both modes and rejected when tampered", flush=True)
+    print("regression", fixture["directed"], f"replayed in {check_modes.describe()} and rejected when tampered", flush=True)
 
 
 if __name__ == "__main__":
