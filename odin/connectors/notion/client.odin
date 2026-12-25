@@ -1,5 +1,6 @@
 // The lease, one exchange, the second look after a 401 and the meaning of an
-// answer. All requests here are reads, so each may be tried three times.
+// answer. A read may be tried three times. A write is sent again only after 429,
+// which says that it was not carried out, or once with a newer token after 401.
 package connector_notion
 
 import "core:encoding/json"
@@ -26,12 +27,62 @@ Session :: struct {
 	env:     ^Env, // borrowed
 	account: string, // borrowed
 	token:   secret.Secret, // owned
+	partial: Sink, // owned; what a broken composite write left in Notion
 }
 
 @(private)
 session_destroy :: proc(s: ^Session) {
 	secret.destroy(&s.token)
+	sink_destroy(&s.partial)
 	s^ = {}
+}
+
+// Query is a POST that only reads.
+@(private)
+Http :: enum u8 {
+	Get,
+	Query,
+	Post,
+	Patch,
+	Delete,
+}
+
+@(private)
+Ask :: struct {
+	http:    Http,
+	path:    string, // after BASE_URL
+	body:    []u8, // borrowed until the call returns
+	content: string, // Content-Type; "" is application/json
+}
+
+@(private)
+changes :: proc "contextless" (h: Http) -> bool {
+	return h == .Post || h == .Patch || h == .Delete
+}
+
+// Whether the bytes of a failed write can have changed something.
+outcome_of :: proc(code: transport.Code, delivery: transport.Delivery, status: int) -> Outcome {
+	if code == .None {
+		switch {
+		case status >= 200 && status < 300: return .None
+		case status >= 400 && status < 500: return .Refused
+		}
+		return .Unknown
+	}
+	if delivery == .Not_Sent {return .Not_Sent}
+	return status >= 400 && status < 500 ? .Refused : .Unknown
+}
+
+// True only when running the same command again cannot repeat a change.
+retryable_of :: proc(f: ^Fault) -> bool {
+	#partial switch f.outcome {
+	case .Refused:
+		code := string(f.code[:f.code_n])
+		return f.http_status == 429 || f.http_status == 409 || code == "rate_limited" || code == "conflict_error"
+	case .Not_Sent:
+		return f.status == .Network || f.status == .Timed_Out || f.status == .Rate_Limited || f.status == .Unavailable
+	}
+	return false
 }
 
 @(private)
@@ -55,26 +106,40 @@ read_limits :: proc(body: u64) -> transport.Limits {
 
 // One request to the API with the token. The caller destroys the response.
 @(private)
-send :: proc(env: ^Env, post: bool, path, body: string, token: secret.Secret) -> (transport.Response, transport.Failure) {
-	url, err := strings.concatenate({BASE_URL, path})
+send :: proc(env: ^Env, ask: Ask, token: secret.Secret) -> (transport.Response, transport.Failure) {
+	url, err := strings.concatenate({BASE_URL, ask.path})
 	if err != nil {return {}, {code = .Memory}}
 	defer delete(url)
+	content := ask.content == "" ? "application/json" : ask.content
 	request := transport.Request {
 		method = .GET,
 		url = url,
-		headers = {{"Notion-Version", VERSION}, {"Accept", "application/json"}, {"User-Agent", USER_AGENT}, {"Content-Type", "application/json"}},
+		headers = {{"Notion-Version", VERSION}, {"Accept", "application/json"}, {"User-Agent", USER_AGENT}, {"Content-Type", content}},
 		limits = read_limits(MAX_BODY),
 		cancel = env.cancel,
 		credential = transport.Credential{host = API_HOST, header = "Authorization", prefix = "Bearer ", value = token},
 	}
-	if post {
-		request.method = .POST
-		request.body = mem.byte_slice(raw_data(body), len(body))
+	switch ask.http {
+	case .Get:
+	case .Query, .Post: request.method = .POST
+	case .Patch:        request.method = .PATCH
+	case .Delete:       request.method = .DELETE
+	}
+	if ask.http == .Get || ask.http == .Delete {
+		request.headers = request.headers[:3] // no Content-Type without a body
+	} else {
+		request.body = ask.body
+	}
+	if ask.http == .Query {
 		when MUTANT != "read_once" {
 			request.repeatable = true
 		}
-	} else {
-		request.headers = request.headers[:3] // no Content-Type without a body
+	}
+	if changes(ask.http) {
+		request.repeat_refused = true
+		when MUTANT == "write_repeated" {
+			request.repeatable = true
+		}
 	}
 	return transport.perform(env.client, request)
 }
@@ -211,30 +276,72 @@ lease_for :: proc(env: ^Env, account: string, rejected: u64) -> (auth.Lease, aut
 	})
 }
 
-// A read with the stored token. After a 401 the store is asked once more with
-// the refused generation, and a second request goes out only for a newer token.
+// Whether the stored record lets the account write. known is false when the
+// record is not an active one; the lease then gives the exact status.
+@(private)
+permitted :: proc(env: ^Env, account: string) -> (generation: u64, known: bool, f: Fault) {
+	summary, st := auth.inspect(env.store, SERVICE, account)
+	defer auth.summary_destroy(&summary)
+	if st != .Ok || summary.state != .Active {return 0, false, fault_of(.Ok)}
+	when MUTANT != "grant_unchecked" {
+		if !scope_held(summary.scopes, "write") {return 0, false, fault_of(.Write_Not_Allowed)}
+	}
+	return summary.generation, true, fault_of(.Ok)
+}
+
+// The outcome of a write that never left, or of one that was refused and then
+// could not be repeated.
+@(private)
+unsent :: proc(f: Fault, write: bool, rejected: u64) -> Fault {
+	f := f
+	if write {
+		f.outcome = rejected != 0 ? .Refused : .Not_Sent
+		f.retryable = retryable_of(&f)
+	}
+	return f
+}
+
+// One operation with the stored token. After a 401 the store is asked once more
+// with the refused generation, and a second request goes out only for a newer
+// token. A write goes out only for a record generation that allows writing.
 // Ok means a 2xx answer. The caller destroys the response in every case.
 @(private)
-call :: proc(s: ^Session, post: bool, path, body: string) -> (transport.Response, Fault) {
+call :: proc(s: ^Session, ask: Ask) -> (transport.Response, Fault) {
 	env := s.env
-	if env.store == nil || !env.store.open {return {}, fault_of(.Not_Signed_In)}
+	write := changes(ask.http)
+	if env.store == nil || !env.store.open {return {}, unsent(fault_of(.Not_Signed_In), write, 0)}
 	rejected: u64
+	restarts := 0
 	for {
-		if stopped(env) {return {}, fault_of(.Cancelled)}
+		if stopped(env) {return {}, unsent(fault_of(.Cancelled), write, rejected)}
 		asked := rejected
 		when MUTANT == "rejected_forgotten" {
 			asked = 0
 		}
+		allowed: u64
+		known: bool
+		if write {
+			generation, found, pf := permitted(env, s.account)
+			if pf.status != .Ok {return {}, unsent(pf, write, rejected)}
+			allowed, known = generation, found
+		}
 		lease, st := lease_for(env, s.account, asked)
-		if st != .Ok {return {}, lease_status(st, rejected)}
+		if st != .Ok {return {}, unsent(lease_status(st, rejected), write, rejected)}
+		if write && (!known || lease.generation != allowed) {
+			// Somebody signed in between the two looks: look again, never send.
+			auth.lease_destroy(&lease)
+			restarts += 1
+			if restarts > 3 {return {}, unsent(fault_of(.Store_Failed), write, rejected)}
+			continue
+		}
 		token, made := secret.make_secret(secret.expose(lease.access))
 		if !made {
 			auth.lease_destroy(&lease)
-			return {}, fault_of(.Memory)
+			return {}, unsent(fault_of(.Memory), write, rejected)
 		}
 		secret.destroy(&s.token)
 		s.token = token
-		resp, failure := send(env, post, path, body, lease.access)
+		resp, failure := send(env, ask, lease.access)
 		generation := lease.generation
 		auth.lease_destroy(&lease)
 		if failure.code == .None && resp.status == 401 && rejected == 0 {
@@ -242,7 +349,13 @@ call :: proc(s: ^Session, post: bool, path, body: string) -> (transport.Response
 			transport.response_destroy(&resp)
 			continue
 		}
-		return resp, classify_exchange(env, &resp, failure, secret.expose(s.token))
+		f := classify_exchange(env, &resp, failure, secret.expose(s.token))
+		if write {
+			status := failure.code == .None ? resp.status : failure.status
+			f.outcome = outcome_of(failure.code, failure.delivery, status)
+			f.retryable = retryable_of(&f)
+		}
+		return resp, f
 	}
 }
 
@@ -275,7 +388,7 @@ append_answer :: proc(out: ^Sink, body: []u8) -> Fault {
 run_with :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
 	switch p.op.kind {
 	case .Request:
-		resp, f := call(s, p.op.post, p.path, p.body)
+		resp, f := call(s, {http = p.op.post ? .Query : .Get, path = p.path, body = mem.byte_slice(raw_data(p.body), len(p.body))})
 		defer transport.response_destroy(&resp)
 		if f.status != .Ok {return f}
 		return append_answer(out, resp.body)

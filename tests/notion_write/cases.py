@@ -1,0 +1,674 @@
+"""Gate for the writes of `noko notion` (docs/migration/noko-notion-write.md, 9).
+
+usage: cases.py proofs <vectors>
+       cases.py run <driver> <noko> <dir>
+       cases.py case <driver> <noko> <dir> <name>...
+
+Expected requests and results are written by hand or computed by the Python
+normalizer here, never copied from output. The TLS server on 127.0.0.1 is the
+authority for what was sent. The driver reaches it through a grant only and the
+real noko is never given a token it would send, so nothing leaves the machine.
+"""
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import threading
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests/notion_read"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import check as base  # noqa: E402
+from check import API, ID, NOTICE, TOKEN, NEWER, PNG, PROCESS_LIMIT, VERSION, answer, arguments, equal, require  # noqa: E402
+from fake_notion import Fake  # noqa: E402
+from server import reply  # noqa: E402
+
+MIB = 1024 * 1024
+UNKNOWN_HINT = " The change may have been made. Look in Notion before you try again."
+FAILED_TEXT = "local file upload failed"
+DISABLED_TEXT = "local file attachments are disabled"
+
+
+class Case(base.Case):
+    def put(self, account="default", token=TOKEN, write=True):
+        words = ["put", account] + (["write"] if write else [])
+        done = self.process([str(self.run.driver), str(self.config({})), *words], token.encode())
+        require(done.returncode == 0, f"put: {done.stderr!r}")
+
+    def publish(self, fake, values, *options):
+        with self.server(script=fake) as server:
+            r = self.notion(*options, "publishPage", "-", servers={API: server},
+                            stdin=json.dumps(values).encode())
+        return r, server
+
+
+def envelope(name, value):
+    return {"data": {name: value}, "errors": [], "notice": NOTICE, "ok": True, "untrusted": True}
+
+
+def failed(r, code, exit_code, outcome, retryable):
+    found = r.error(code, exit_code)
+    equal((found.get("outcome"), found.get("retryable")), (outcome, retryable), f"{code}: outcome and retryable")
+    return found
+
+
+def split_text(text):
+    parts, current, used = [], "", 0
+    for ch in text:
+        width = 2 if ord(ch) > 0xffff else 1
+        if used + width > 2000:
+            parts.append(current)
+            current, used = "", 0
+        current, used = current + ch, used + width
+    return parts + [current]
+
+
+def normalize(blocks, files=None):
+    """The tree that Notion must hold after publishing blocks. files maps a
+    path to its upload id, or to the text that stands in its place."""
+    out = []
+    for block in blocks:
+        kind = block.get("type") or next(iter(block))
+        body = dict(block[kind])
+        children = normalize(body.pop("children", []), files)
+        local = body.pop("local_file", None)
+        if local is not None:
+            found = files[local["path"]]
+            if found in (FAILED_TEXT, DISABLED_TEXT):
+                out.append({"type": "paragraph",
+                            "body": {"rich_text": [{"text": {"content": found}, "type": "text"}]}, "children": []})
+                continue
+            body.pop("type", None)
+            body.pop("file_upload", None)
+            body.update(type="file_upload", file_upload={"id": found})
+        rich = body.get("rich_text")
+        if rich is None:
+            out.append({"type": kind, "body": body, "children": children})
+            continue
+        parts = []
+        for element in rich:
+            content = element.get("text", {}).get("content") if isinstance(element, dict) else None
+            if content is None:
+                parts.append(element)
+                continue
+            for piece in split_text(content):
+                parts.append({**element, "text": {**element["text"], "content": piece}})
+        chunks = [parts[i:i + 100] for i in range(0, len(parts), 100)] or [[]]
+        for number, chunk in enumerate(chunks):
+            out.append({"type": kind, "body": {**body, "rich_text": chunk}, "children": children if number == 0 else []})
+    return out
+
+
+def text(content):
+    return [{"type": "text", "text": {"content": content}}]
+
+
+def paragraph(content="", **extra):
+    return {"paragraph": {"rich_text": text(content), **extra}}
+
+
+def holding(kind, children):
+    return {kind: {"children": children}}
+
+
+def value(blocks, page, parent, created=(), url="", requests=1, uploaded=(), failures=()):
+    return {"appendRequests": requests, "blocks": blocks, "createdPages": [{"id": i, "title": t} for i, t in created],
+            "failedUploads": list(failures), "pageId": page, "parentId": parent, "uploadedFiles": list(uploaded),
+            "url": url}
+
+
+def direct(c):
+    c.put()
+    rows = [
+        ("createPage", {"properties": {}}, "POST", "/v1/pages", b'{"properties":{}}'),
+        ("updatePage", {"pageId": ID, "archived": False}, "PATCH", f"/v1/pages/{ID}", b'{"archived":false}'),
+        ("archivePage", {"pageId": ID}, "PATCH", f"/v1/pages/{ID}", b'{"in_trash":true}'),
+        ("restorePage", {"pageId": ID}, "PATCH", f"/v1/pages/{ID}", b'{"in_trash":false}'),
+        ("appendBlocks", {"blockId": ID, "children": []}, "PATCH", f"/v1/blocks/{ID}/children", b'{"children":[]}'),
+        ("updateBlock", {"blockId": ID, "paragraph": {"rich_text": []}}, "PATCH", f"/v1/blocks/{ID}",
+         b'{"paragraph":{"rich_text":[]}}'),
+        ("deleteBlock", {"blockId": ID}, "DELETE", f"/v1/blocks/{ID}", b""),
+        ("updateMarkdown", {"pageId": ID, "type": "x"}, "PATCH", f"/v1/pages/{ID}/markdown", b'{"type":"x"}'),
+        ("createFileUpload", {"mode": "single_part"}, "POST", "/v1/file_uploads", b'{"mode":"single_part"}'),
+        ("createAttachmentUpload", {}, "POST", "/v1/file_uploads", b"{}"),
+    ]
+    for name, values, method, path, body in rows:
+        r, server = c.serve([answer({"object": "x"})], name, "-", stdin=json.dumps(values).encode())
+        equal(r.code, 0, f"{name}: {r.out[:400]!r}")
+        equal(r.json, envelope(name, {"object": "x"}), name)
+        equal([(q["method"], q["path"], q["body"]) for q in server.requests], [(method, path, body)], name)
+        equal(server.header_values("authorization"), [[f"Bearer {TOKEN}"]], name)
+        equal(server.header_values("notion-version"), [[VERSION]], name)
+        equal(server.header_values("user-agent"), [["noko-notion/1"]], name)
+        content = [] if method == "DELETE" else ["application/json"]
+        equal(server.header_values("content-type"), [content], name)
+
+
+def permission(c):
+    c.put(write=False)
+    (c.dir / "a.txt").write_bytes(b"a")
+    for name, values in (("createPage", {}), ("publishPage", {"pageId": ID, "children": [paragraph()]}),
+                         ("uploadLocalFile", {"path": "a.txt"})):
+        r, server = c.serve([answer({})], name, arguments(**values))
+        e = failed(r, "WRITE_NOT_ALLOWED", 4, "not_sent", False)
+        require("noko notion auth login --account default --allow-write" in e["message"], e["message"])
+        equal(server.requests, [], f"{name}: no request")
+    r, server = c.serve([answer({"object": "page"})], "page", arguments(id=ID))
+    equal(r.data, {"page": {"object": "page"}}, "reading works")
+
+    user = {"object": "user", "id": ID, "bot": {"workspace_name": "W"}}
+    for options, words, access in ((("--allow-write",), b"\nscopes read write\n", "read-write"),
+                                   ((), b"\nscopes read\n", "read")):
+        r, _ = c.serve([answer(user)], "auth", "login", *options, stdin=TOKEN.encode())
+        equal(r.json, {"access": access, "account": "default", "status": "ok", "workspace": "W"}, "login")
+        require(words in c.record().read_bytes(), f"record lacks {words!r}")
+        equal(c.notion("auth", "accounts").json["accounts"][0]["access"], access, "accounts")
+        r, server = c.serve([answer({"object": "page"})], "createPage")
+        if access == "read-write":
+            equal(r.data, {"createPage": {"object": "page"}}, "allowed")
+        else:
+            failed(r, "WRITE_NOT_ALLOWED", 4, "not_sent", False)
+            equal(server.requests, [], "no request")
+
+    c.put()
+
+    def replaced(request):
+        c.put(token=NEWER, write=False)
+        return answer({"object": "error", "code": "unauthorized", "message": "no"}, 401)
+
+    with c.server() as server:
+        server.script = replaced
+        r = c.notion("createPage", servers={API: server})
+    failed(r, "WRITE_NOT_ALLOWED", 4, "refused", False)
+    equal(len(server.requests), 1, "one request")
+
+
+def outcomes(c):
+    c.put()
+    problem = lambda status, code: answer({"object": "error", "status": status, "code": code, "message": "m"}, status)
+    big = b'{"a":"' + b"x" * (16 * MIB - 7) + b'"}'
+    equal(len(big), 16 * MIB + 1, "one byte too much")
+    rows = [
+        ("400", problem(400, "validation_error"), "REFUSED", 6, "refused", False),
+        ("404", problem(404, "object_not_found"), "NOT_FOUND", 6, "refused", False),
+        ("409", problem(409, "conflict_error"), "REFUSED", 6, "refused", True),
+        ("500", problem(500, "internal_server_error"), "UNAVAILABLE", 5, "unknown", False),
+        ("503", reply(503, b"busy"), "UNAVAILABLE", 5, "unknown", False),
+        ("302", reply(302, headers=[("Location", f"https://{API}/v1/other")]), "BAD_RESPONSE", 6, "unknown", False),
+        ("closed", reply(close=True), "NETWORK", 5, "unknown", False),
+        ("html", reply(200, b"<html></html>"), "BAD_RESPONSE", 6, "unknown", False),
+        ("array", answer([]), "BAD_RESPONSE", 6, "unknown", False),
+        ("too large", answer(big), "TOO_LARGE", 6, "unknown", False),
+    ]
+    for label, action, code, exit_code, outcome, retryable in rows:
+        r, server = c.serve([action], "createPage", arguments(properties={}))
+        e = failed(r, code, exit_code, outcome, retryable)
+        equal(len(server.requests), 1, f"{label}: sent once")
+        require("retryAfterSeconds" not in e, label)
+        equal(e["message"].endswith(UNKNOWN_HINT), outcome == "unknown", f"{label}: {e['message']}")
+    server = c.server()
+    server.close()
+    r = c.notion("createPage", arguments(properties={}), servers={API: server})
+    failed(r, "NETWORK", 5, "not_sent", True)
+    equal(server.requests, [], "no server")
+
+
+def limited(c):
+    c.put()
+    slow = lambda seconds: answer({"object": "error", "code": "rate_limited", "message": "slow"}, 429,
+                                  [("Retry-After", str(seconds))])
+    r, server = c.serve([slow(2), answer({"object": "page"})], "createPage")
+    equal((r.data, len(server.requests), r.waits), ({"createPage": {"object": "page"}}, 2, [2000]), "waits and goes on")
+    r, server = c.serve([slow(1)], "createPage")
+    e = failed(r, "RATE_LIMITED", 5, "refused", True)
+    equal((e["httpStatus"], e["retryAfterSeconds"], len(server.requests), r.waits), (429, 1, 3, [1000, 1000]), "three")
+    r, server = c.serve([slow(3600)], "createPage")
+    e = failed(r, "RATE_LIMITED", 5, "refused", True)
+    equal((e["retryAfterSeconds"], len(server.requests), r.waits), (3600, 1, []), "a long wait")
+    r, server = c.serve([slow(1), reply(close=True)], "createPage")
+    e = failed(r, "NETWORK", 5, "unknown", False)
+    require("httpStatus" not in e, "the earlier 429 does not speak for the second attempt")
+    equal((len(server.requests), r.waits), (2, [1000]), "two requests")
+
+
+def paths(c):
+    c.put()
+    fake = Fake()
+    root = fake.root()
+    a = fake.add_page(root, "a")
+    b = fake.add_page(a, "b")
+
+    def ensure(path, script=None):
+        with c.server(script=script or fake) as server:
+            r = c.notion("ensurePagePath", arguments(parentId=root, path=path), servers={API: server})
+        return r, [(q["method"], q["path"]) for q in server.requests]
+
+    listing = lambda page: ("GET", f"/v1/blocks/{page}/children?page_size=100")
+    r, sent = ensure(["a", "b"])
+    equal(r.data, {"ensurePagePath": {"createdPages": [], "id": b}}, "all found")
+    equal(sent, [listing(root), listing(a)], "two looks")
+    r, sent = ensure(["a", "c"])
+    created = fake.child_page(a, "c")
+    equal(r.data, {"ensurePagePath": {"createdPages": [{"id": created, "title": "c"}], "id": created}}, "last")
+    equal(sent, [listing(root), listing(a), ("POST", "/v1/pages")], "last missing")
+    r, sent = ensure(["x", "y"])
+    x = fake.child_page(root, "x")
+    y = fake.child_page(x, "y")
+    equal(r.data, {"ensurePagePath": {"createdPages": [{"id": x, "title": "x"}, {"id": y, "title": "y"}], "id": y}},
+          "both")
+    equal(sent, [listing(root), ("POST", "/v1/pages"), ("POST", "/v1/pages")], "no search below a new page")
+
+    def no_id(request):
+        if request["method"] == "POST" and fake.child_page(root, "p") is not None:
+            return answer({"object": "page"})
+        return fake(request)
+
+    r, sent = ensure(["p", "q"], no_id)
+    e = failed(r, "BAD_RESPONSE", 6, "partial", False)
+    equal(e["incomplete"], {"createdPages": [{"id": fake.child_page(root, "p"), "title": "p"}]}, "what is there")
+    equal(fake.problems, [], "no limit broken")
+
+
+SMALL = [
+    paragraph("a"),
+    {"type": "heading_2", "heading_2": {"rich_text": []}},
+    {"type": "divider", "divider": {}},
+    {"type": "bulleted_list_item", "bulleted_list_item": {"rich_text": text("\u00e9\U0001f600"),
+                                                          "children": [paragraph("inner")]}},
+]
+
+
+def publish(c):
+    c.put()
+    fake = Fake()
+    root = fake.root()
+    a = fake.add_page(root, "a")
+
+    r, _ = c.publish(fake, {"parentId": root, "title": "T", "children": SMALL})
+    page = fake.child_page(root, "T")
+    equal(r.data, {"publishPage": value(4, page, root, [(page, "T")], fake.url(page))}, "new page")
+    equal(fake.tree(page), normalize(SMALL), "tree")
+
+    r, _ = c.publish(fake, {"parentId": root, "path": ["a"], "title": "U", "children": SMALL})
+    page = fake.child_page(a, "U")
+    equal(r.data, {"publishPage": value(4, page, root, [(page, "U")], fake.url(page))}, "below a path")
+    equal(fake.tree(page), normalize(SMALL), "tree below")
+
+    r, _ = c.publish(fake, {"pageId": a, "children": SMALL})
+    equal(r.data, {"publishPage": value(4, a, None)}, "existing page")
+    equal(fake.tree(a), normalize(SMALL), "tree appended")
+
+    r, server = c.publish(fake, {"pageId": a, "children": []})
+    equal(r.data, {"publishPage": value(0, a, None, requests=0)}, "no blocks")
+    equal(server.requests, [], "nothing is sent")
+    equal(fake.problems, [], "no limit broken")
+
+
+def large(c):
+    c.put()
+    fake = Fake()
+    root = fake.root()
+
+    def run(name, blocks, count, requests):
+        r, _ = c.publish(fake, {"parentId": root, "title": name, "children": blocks})
+        page = fake.child_page(root, name)
+        equal(r.data, {"publishPage": value(count, page, root, [(page, name)], fake.url(page), requests)}, name)
+        equal(fake.tree(page), normalize(blocks), name + " tree")
+
+    run("many", [paragraph(str(n)) for n in range(250)], 250, 3)
+    run("long", [paragraph("x" * 200_001)], 2, 1)
+    # As sent, {"type":"code","code":{"language":"..."}} is 38 bytes around the
+    # text: 5,000 bytes each. 79 blocks with their commas fit 399,488, 80 do not.
+    code = {"type": "code", "code": {"language": "x" * 4962}}
+    run("bytes", [code] * 160, 160, 3)
+    equal(fake.appends, [100, 100, 50, 2, 79, 79, 2], "cuts")
+    equal(fake.problems, [], "no limit broken")
+
+
+def nesting(c):
+    c.put()
+    fake = Fake(page_size=40)
+    root = fake.root()
+    deep = paragraph("5")
+    for level in "4321":
+        deep = {"bulleted_list_item": {"rich_text": text(level), "children": [deep]}}
+    row = lambda n: {"table_row": {"cells": [[{"text": {"content": str(n)}}]]}}
+    table = {"table": {"table_width": 1, "children": [row(n) for n in range(250)]}}
+    wide = {"toggle": {"rich_text": text("wide"), "children": [paragraph(str(n)) for n in range(150)]}}
+    inside = {"bulleted_list_item": {"rich_text": [], "children": [
+        {"toggle": {"rich_text": [], "children": [paragraph("p"), table, paragraph("q")]}}]}}
+    column = {"column": {"children": [paragraph("left")]}}
+    columns = {"toggle": {"rich_text": [], "children": [holding("column_list", [column, column])]}}
+    blocks = [deep, wide, table, inside, columns]
+
+    r, server = c.publish(fake, {"parentId": root, "title": "T", "children": blocks})
+    equal(r.code, 0, f"publish: {r.out[:600]!r} {fake.problems}")
+    page = fake.child_page(root, "T")
+    equal(fake.tree(page), normalize(blocks), "tree")
+    data = r.data["publishPage"]
+    equal((data["blocks"], data["appendRequests"]), (sum(fake.appends), len(fake.appends)), "counts")
+    equal(fake.problems, [], "no limit broken")
+    listed = [q["path"] for q in server.requests if q["method"] == "GET" and "start_cursor" not in q["path"]]
+    equal(len(listed), len(set(listed)), "children of one parent are listed once")
+
+
+DEFERRED = {"bulleted_list_item": {"rich_text": [], "children": [
+    {"toggle": {"rich_text": [], "children": [{"paragraph": {"rich_text": [], "children": [paragraph("deep")]}}]}}]}}
+STOPPED = [DEFERRED] + [paragraph(str(n)) for n in range(100)]
+
+
+def stops_setup():
+    fake = Fake()
+    root = fake.root()
+    fake.add_page(root, "a")
+    return fake, {"parentId": root, "path": ["a", "b"], "title": "T", "children": STOPPED}
+
+
+def expected_incomplete(fake, root):
+    page = next((i for i, t in fake.created if t == "T"), None)
+    return value(sum(fake.appends), page, root, fake.created, fake.url(page) if page else "", len(fake.appends))
+
+
+def stops(c):
+    c.put()
+    fake, values = stops_setup()
+    r, server = c.publish(fake, values)
+    equal(r.code, 0, f"clean run: {r.out[:600]!r} {fake.problems}")
+    page = next(i for i, t in fake.created if t == "T")
+    equal(fake.tree(page), normalize(STOPPED), "clean tree")
+    clean = [(q["method"], q["path"]) for q in server.requests]
+
+    modes = {"400": ("REFUSED", 6, answer({"code": "validation_error", "message": "m"}, 400)),
+             "503": ("UNAVAILABLE", 5, reply(503, b"busy")),
+             "closed": ("NETWORK", 5, reply(close=True)),
+             "signal": ("CANCELLED", 130, reply(silent=True))}
+    for number in range(1, len(clean) + 1):
+        for mode, (code, exit_code, broken) in modes.items():
+            fake, values = stops_setup()
+            seen = [0]
+            reached = threading.Event()
+
+            def script(request, fake=fake, number=number, broken=broken):
+                seen[0] += 1
+                if seen[0] < number:
+                    return fake(request)
+                reached.set()
+                return broken
+
+            label = f"request {number}, {mode}"
+            if mode != "signal":
+                r, server = c.publish(script, values)
+            else:
+                with c.server(script=script) as server:
+                    process = subprocess.Popen(
+                        [str(c.run.driver), str(c.config({API: server})), "cli", "publishPage", "-"], cwd=c.dir,
+                        env=c.environment(c.dir), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                    try:
+                        process.stdin.write(json.dumps(values).encode())
+                        process.stdin.close()
+                        process.stdin = None
+                        require(reached.wait(PROCESS_LIMIT), label + ": not reached")
+                        process.send_signal(signal.SIGINT)
+                        out, err = process.communicate(timeout=PROCESS_LIMIT)
+                    finally:
+                        if process.poll() is None:
+                            process.kill()
+                            process.wait()
+                    c.seen += [out, err]
+                    r = base.Result(process.returncode, out, err)
+            sent = [(q["method"], q["path"]) for q in server.requests]
+            method = clean[number - 1][0]
+            tries = 3 if method == "GET" and mode in ("503", "closed") else 1
+            equal(sent, clean[:number - 1] + [clean[number - 1]] * tries, label + ": nothing after the failure")
+            changed = any(m != "GET" for m, _ in clean[:number - 1])
+            read = method == "GET"
+            if changed:
+                outcome, retryable = "partial", False
+            elif read:
+                outcome, retryable = "not_sent", mode in ("503", "closed")
+            else:
+                outcome, retryable = ("refused" if mode == "400" else "unknown"), False
+            e = failed(r, code, exit_code, outcome, retryable)
+            if outcome == "partial":
+                equal(e["incomplete"], expected_incomplete(fake, values["parentId"]), label + ": incomplete")
+                require("retryAfterSeconds" not in e, label)
+            else:
+                require("incomplete" not in e, label)
+
+
+def attachments(c):
+    c.put()
+    folder = c.dir / "files"
+    folder.mkdir()
+    (folder / "a.png").write_bytes(PNG)
+    (folder / "b.bin").write_bytes(b"bytes of b")
+    (c.dir / "outside.bin").write_bytes(b"outside")
+    image = lambda path: {"image": {"local_file": {"path": path}}}
+    document = lambda path: {"file": {"local_file": {"path": path}}}
+    blocks = [image("files/a.png"), image("files/a.png"), document("files/b.bin")]
+
+    def run(name, children, script=None, options=("--allow-files", "files")):
+        fake = Fake()
+        root = fake.root()
+        with c.server(script=(lambda request: script(request, fake)) if script else fake) as server:
+            r = c.notion(*options, "publishPage", "-", servers={API: server},
+                         stdin=json.dumps({"parentId": root, "title": name, "children": children}).encode())
+        return r, server, fake, root
+
+    r, server, fake, root = run("good", blocks)
+    equal(r.code, 0, f"good: {r.out[:600]!r} {fake.problems}")
+    data = r.data["publishPage"]
+    ids = {u["path"]: u["id"] for u in data["uploadedFiles"]}
+    equal([u["path"] for u in data["uploadedFiles"]], ["files/a.png", "files/b.bin"], "one upload for each path")
+    equal(data["failedUploads"], [], "none failed")
+    page = fake.child_page(root, "good")
+    equal(fake.tree(page), normalize(blocks, ids), "tree")
+    sent = [q["path"] for q in server.requests]
+    equal([p.endswith("/send") for p in sent[:4]], [False, True, False, True], "uploads")
+    equal(sent[4:], ["/v1/pages", f"/v1/blocks/{page}/children"], "uploads come before the page")
+
+    def refuse_b(request, fake):
+        if request["path"].endswith("/send") and b'filename="b.bin"' in request["body"]:
+            return answer({"code": "validation_error", "message": "m"}, 400)
+        return fake(request)
+
+    rows = [
+        ("one fails", blocks, refuse_b, ("--allow-files", "files"),
+         [("files/b.bin", "REFUSED", FAILED_TEXT)]),
+        ("outside", [image("files/a.png"), document("outside.bin")], None, ("--allow-files", "files"),
+         [("outside.bin", "FILE_REFUSED", FAILED_TEXT)]),
+        ("disabled", blocks, None, (), [("files/a.png", "FILES_NOT_ALLOWED", DISABLED_TEXT),
+                                        ("files/b.bin", "FILES_NOT_ALLOWED", DISABLED_TEXT)]),
+    ]
+    for name, children, script, options, failures in rows:
+        r, server, fake, root = run(name, children, script, options)
+        equal(r.code, 0, f"{name}: {r.out[:600]!r} {fake.problems}")
+        data = r.data["publishPage"]
+        equal(data["failedUploads"], [{"code": k, "error": e, "path": p} for p, k, e in failures], name)
+        files = {u["path"]: u["id"] for u in data["uploadedFiles"]}
+        files.update({p: e for p, _, e in failures})
+        equal(fake.tree(fake.child_page(root, name)), normalize(children, files), name + " tree")
+        for q in server.requests:
+            require(b"files/" not in q["body"] and b"outside.bin" not in q["body"] or q["path"].endswith("/send"),
+                    f"{name}: a path in {q['path']}")
+        if name == "disabled":
+            require(all("file_uploads" not in q["path"] for q in server.requests), "no upload")
+
+    def refused_token(request, fake):
+        if "file_uploads" in request["path"]:
+            return answer({"code": "unauthorized", "message": "no"}, 401)
+        return fake(request)
+
+    r, server, fake, root = run("token", blocks, refused_token)
+    failed(r, "AUTH_REQUIRED", 4, "refused", False)
+    equal([q["path"] for q in server.requests], ["/v1/file_uploads"], "no page")
+
+
+def upload_once(c, values, script=None, options=()):
+    fake = Fake()
+    with c.server(script=script(fake) if script else fake) as server:
+        r = c.notion(*options, "uploadLocalFile", "-", servers={API: server}, stdin=json.dumps(values).encode())
+    return r, server, fake
+
+
+def upload(c):
+    c.put()
+    content = bytes(range(256))
+    files = {"all.bin": (content, "application/octet-stream"), "x.png": (PNG, "image/png"),
+             "x.jpg": (b"\xff\xd8\xff\xe0 jpeg", "image/jpeg"), "\u65e5\u672c.txt": (b"t", "application/octet-stream")}
+    for name, (data, kind) in files.items():
+        (c.dir / name).write_bytes(data)
+        r, server, fake = upload_once(c, {"path": name})
+        equal(r.code, 0, f"{name}: {r.out[:400]!r}")
+        identifier = next(iter(fake.uploads))
+        equal(r.data, {"uploadLocalFile": {"contentType": kind, "fileUploadId": identifier, "filename": name,
+                                           "sizeBytes": len(data),
+                                           "upload": {"object": "file_upload", "id": identifier,
+                                                      "status": "uploaded"}}}, name)
+        create, send = server.requests
+        equal((create["method"], create["path"]), ("POST", "/v1/file_uploads"), name)
+        want = '{"content_type":"%s","filename":"%s","mode":"single_part"}' % (kind, name)
+        equal(create["body"], want.encode(), name)
+        equal((send["method"], send["path"]), ("POST", f"/v1/file_uploads/{identifier}/send"), name)
+        header = server.header_values("content-type")[1][0]
+        match = re.fullmatch(r"multipart/form-data; boundary=(noko[0-9a-f]{32})", header)
+        require(match, header)
+        boundary = match.group(1).encode()
+        body = (b"--" + boundary + b'\r\nContent-Disposition: form-data; name="file"; filename="' + name.encode()
+                + b'"\r\nContent-Type: ' + kind.encode() + b"\r\n\r\n" + data + b"\r\n--" + boundary + b"--\r\n")
+        equal(hashlib.sha256(send["body"]).hexdigest(), hashlib.sha256(body).hexdigest(), name + " body")
+
+    r, server, _ = upload_once(c, {"path": "x.png", "contentType": "image/jpeg"})
+    failed(r, "FILE_REFUSED", 2, "not_sent", False)
+    equal(server.requests, [], "a wrong image type")
+
+    created = lambda status: answer({"object": "file_upload", "id": ID, "status": status})
+    for label, actions, code, exit_code, count in (
+            ("created uploaded", [created("uploaded")], "BAD_RESPONSE", 6, 1),
+            ("sent pending", [created("pending"), created("pending")], "BAD_RESPONSE", 6, 2),
+            ("send 503", [created("pending"), reply(503, b"busy")], "UNAVAILABLE", 5, 2)):
+        r, server = c.serve(actions, "uploadLocalFile", arguments(path="all.bin"))
+        failed(r, code, exit_code, "unknown", False)
+        equal(len(server.requests), count, label)
+
+
+def files(c):
+    c.put()
+    outside = c.run.dir / ("outside-" + c.name)
+    outside.mkdir()
+    (outside / "x").write_bytes(b"outside")
+    (c.dir / "a.txt").write_bytes(b"a")
+    (c.dir / "sub").mkdir()
+    (c.dir / "sub/b.txt").write_bytes(b"bb")
+    os.symlink("a.txt", c.dir / "in-link")
+    os.symlink(outside / "x", c.dir / "out-link")
+    os.symlink(outside, c.dir / "out-dir")
+    os.mkfifo(c.dir / "fifo")
+    (c.dir / "empty").write_bytes(b"")
+    (c.dir / "locked").write_bytes(b"l")
+    (c.dir / "locked").chmod(0)
+    (c.dir / "big").write_bytes(bytes(20 * MIB + 1))
+    (c.dir / "full").write_bytes(bytes(20 * MIB))
+
+    for path, size, options in (("a.txt", 1, ()), ("sub/b.txt", 2, ()), ("in-link", 1, ()),
+                                (str(c.dir / "a.txt"), 1, ()), (str(outside / "x"), 7, ("--allow-files", str(outside))),
+                                ("full", 20 * MIB, ())):
+        r, _, fake = upload_once(c, {"path": path}, options=options)
+        equal(r.code, 0, f"{path}: {r.out[:400]!r}")
+        equal(r.data["uploadLocalFile"]["sizeBytes"], size, path)
+
+    for path in (f"../outside-{c.name}/x", str(outside / "x"), "out-link", "out-dir/x", "sub", "fifo", "empty",
+                 "locked", "big", "absent"):
+        r, server, _ = upload_once(c, {"path": path})
+        failed(r, "FILE_REFUSED", 2, "not_sent", False)
+        equal(server.requests, [], path)
+    # no_token reads every file of the case.
+    (c.dir / "locked").chmod(0o600)
+    r, server, _ = upload_once(c, {"path": "a.txt"}, options=("--allow-files", "nowhere"))
+    failed(r, "INVALID_ARGUMENT", 2, "not_sent", False)
+    equal(server.requests, [], "a folder that cannot be opened")
+
+
+def echo(c):
+    c.put()
+    r, _ = c.serve([answer({"object": "page", "x": TOKEN})], "createPage")
+    equal(r.data, {"createPage": {"object": "page", "x": "[redacted]"}}, "answer")
+    r, _ = c.serve([answer({"code": "validation_error", "message": f"token {TOKEN} refused"}, 400)], "createPage")
+    equal(failed(r, "REFUSED", 6, "refused", False)["providerMessage"], "token [redacted] refused", "message")
+
+    def script(request):
+        if request["method"] == "POST":
+            return answer({"object": "page", "id": ID, "url": "https://www.notion.so/" + TOKEN})
+        return answer({"code": "validation_error", "message": "m"}, 400)
+
+    with c.server(script=script) as server:
+        r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
+                     servers={API: server})
+    e = failed(r, "REFUSED", 6, "partial", False)
+    equal(e["incomplete"]["url"], "https://www.notion.so/[redacted]", "address")
+    require(TOKEN.encode() not in r.out + r.err, "not printed")
+
+
+def shipped(c):
+    home = c.dir / "home"
+    home.mkdir(mode=0o700)
+
+    def noko(*args, stdin=b""):
+        done = c.process([str(c.run.noko), "notion", *args], stdin, home)
+        return base.Result(done.returncode, done.stdout, done.stderr)
+
+    r = noko("--help")
+    require(r.code == 0 and b"publishPage" in r.out and b"--allow-files" in r.out, f"help {r.out[:200]!r}")
+    e = noko("publishPage", arguments(pageId=ID, children=[1])).error("INVALID_ARGUMENT", 2)
+    require("Invalid children: " in e["message"], e["message"])
+    noko("sendFileUpload").error("CAPABILITY_DENIED", 2)
+    failed(noko("createPage"), "AUTH_REQUIRED", 4, "not_sent", False)
+    big = json.dumps({"pageId": ID, "children": [paragraph("x" * MIB)]}).encode()
+    failed(noko("publishPage", "-", stdin=big), "AUTH_REQUIRED", 4, "not_sent", False)
+    noko("publishPage", "-", stdin=b" " * (4 * MIB + 1)).error("INVALID_ARGUMENT", 2)
+    equal(sorted(os.listdir(home)), [], "HOME stays empty")
+
+
+CASES = [direct, permission, outcomes, limited, paths, publish, large, nesting, stops, attachments, upload, files, echo,
+         shipped]
+
+
+def proofs(vectors):
+    lean = ROOT / "odin/connectors/notion/proofs/Publish.lean"
+    source = lean.read_text()
+    code = "\n".join(line.split("--")[0] for line in source.splitlines())
+    code = re.sub(r"/-.*?-/", "", code, flags=re.S)
+    for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "partial"):
+        require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
+    for theorem in ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order"):
+        require("theorem " + theorem in source, "missing theorem " + theorem)
+    model = subprocess.run(["lean", "--run", str(lean)], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
+    real = subprocess.run([vectors], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
+    equal(real.count(b"\n"), 192, "rows")
+    require(model == real, "the Lean and Odin decision tables differ")
+    print("tables equal: 192 rows", flush=True)
+
+
+def run_cases(driver, noko, directory, names=None):
+    return base.run_cases(driver, noko, directory, names, CASES, Case)
+
+
+def main():
+    if sys.argv[1] == "proofs":
+        proofs(sys.argv[2])
+        return
+    _, driver, noko, directory, *names = sys.argv[1:]
+    failures = run_cases(driver, noko, directory, names or None)
+    for name, error in failures.items():
+        print(f"--- {name}\n{error}")
+    total = len(names) if names else len(CASES)
+    print(f"{total - len(failures)} of {total} cases passed")
+    sys.exit(1 if failures else 0)
+
+
+if __name__ == "__main__":
+    main()

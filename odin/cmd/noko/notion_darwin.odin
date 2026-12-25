@@ -147,7 +147,7 @@ notion_main :: proc(args: []string) -> int {
 		token = strings.trim_right(string(token_buffer[:n]), "\r\n ")
 	case .Json:
 		err: runtime.Allocator_Error
-		input, err = make([]u8, notion.MAX_INPUT + 1)
+		input, err = make([]u8, notion.input_limit(&request) + 1)
 		if err != nil {return notion_fail(.Memory, "Out of memory.")}
 		n, ok := notion_read(input, false)
 		if notion_stopped() {return notion_fail(.Cancelled, "Cancelled.")}
@@ -187,7 +187,7 @@ notion_main :: proc(args: []string) -> int {
 
 	client: transport.Client
 	defer transport.client_close(&client) // after cli_run destroyed every response
-	if request.verb == .Read || request.verb == .Login {
+	if request.verb == .Read || request.verb == .Write || request.verb == .Login {
 		family, found := registry.find(notion.SERVICE)
 		if !found {return notion_fail(.Store_Failed, "The connector registry is invalid.")}
 		if code := transport.client_open(&client, {hosts = family.hosts}); code != .None {

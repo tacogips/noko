@@ -1,5 +1,5 @@
-// The two reads that need more than one request: a child page by its title and
-// the bytes of a Notion-hosted file block.
+// The two reads that need more than one request: a child page by its title (also
+// used for the page path of a write) and the bytes of a Notion-hosted file block.
 package connector_notion
 
 import "core:crypto/hash"
@@ -13,10 +13,10 @@ import transport "../transport"
 @(private)
 MAX_RESULTS :: 100
 
-// The next cursor of one page of children. out gets the answer when the search
-// ends here; done says so.
+// The next cursor of one page of children. id is set, and done, when the page
+// holds a child page with that title.
 @(private)
-scan_children :: proc(p: ^Plan, body: []u8, out: ^Sink) -> (next: string, done: bool, st: Status) {
+scan_children :: proc(title: string, body: []u8, id: ^Id) -> (next: string, done: bool, st: Status) {
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
@@ -32,19 +32,13 @@ scan_children :: proc(p: ^Plan, body: []u8, out: ^Sink) -> (next: string, done: 
 		archived, _ := block["archived"].(json.Boolean)
 		trashed, _ := block["in_trash"].(json.Boolean)
 		child, _ := block["child_page"].(json.Object)
-		title, titled := child["title"].(json.String)
-		if kind != "child_page" || bool(archived) || bool(trashed) || !titled || title != p.title {continue}
-		id, has_id := block["id"].(json.String)
-		if !has_id || !uuid_ok(id) {return "", false, .Bad_Response}
-		put(out, `{"found":true,"id":`)
-		quote(out, id)
-		put(out, "}")
+		text, titled := child["title"].(json.String)
+		if kind != "child_page" || bool(archived) || bool(trashed) || !titled || text != title {continue}
+		found, has_id := block["id"].(json.String)
+		if !has_id || !id_set(id, found) {return "", false, .Bad_Response}
 		return "", true, .Ok
 	}
-	if !bool(more) {
-		put(out, `{"found":false,"id":null}`)
-		return "", true, .Ok
-	}
+	if !bool(more) {return "", true, .Ok}
 	cursor, has_cursor := page["next_cursor"].(json.String)
 	if !has_cursor || cursor == "" {return "", false, .Bad_Response}
 	// The arena ends with this procedure.
@@ -53,41 +47,56 @@ scan_children :: proc(p: ^Plan, body: []u8, out: ^Sink) -> (next: string, done: 
 	return copied, false, .Ok
 }
 
+// The child page of parent with exactly that title.
 @(private)
-find_child :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
+look_for_child :: proc(s: ^Session, parent, title: string) -> (id: Id, found: bool, f: Fault) {
 	pager: transport.Pager
 	transport.pager_open(&pager, MAX_PAGES, u64(MAX_PAGES) * MAX_BODY)
 	defer transport.pager_close(&pager)
 	cursor: string // owned
 	defer delete(cursor)
 	for {
-		if stopped(s.env) {return fault_of(.Cancelled)}
+		if stopped(s.env) {return {}, false, fault_of(.Cancelled)}
 		path: Sink
 		defer sink_destroy(&path)
-		put(&path, "blocks/", p.id, "/children?page_size=100")
+		put(&path, "blocks/", parent, "/children?page_size=100")
 		when MUTANT != "cursor_dropped" {
 			if cursor != "" {
 				put(&path, "&start_cursor=")
 				encode_query(&path, cursor)
 			}
 		}
-		if path.failed {return fault_of(.Memory)}
-		resp, f := call(s, false, sink_text(&path), "")
+		if path.failed {return {}, false, fault_of(.Memory)}
+		resp, cf := call(s, {http = .Get, path = sink_text(&path)})
 		defer transport.response_destroy(&resp)
-		if f.status != .Ok {return f}
-		next, done, st := scan_children(p, resp.body, out)
-		if st != .Ok {return fault_of(st)}
-		if done {return fault_of(out.failed ? .Memory : .Ok)}
+		if cf.status != .Ok {return {}, false, cf}
+		next, done, st := scan_children(title, resp.body, &id)
+		if st != .Ok {return {}, false, fault_of(st)}
+		if done {return id, id.n > 0, fault_of(.Ok)}
 		delete(cursor)
 		cursor = next
 		switch transport.pager_advance(&pager, cursor, u64(len(resp.body))) {
 		case .More:
-		case .Limit:  return fault_of(.Scan_Limit)
-		case .Memory: return fault_of(.Memory)
+		case .Limit:  return {}, false, fault_of(.Scan_Limit)
+		case .Memory: return {}, false, fault_of(.Memory)
 		case .Cycle, .Done:
-			return fault_of(.Bad_Response)
+			return {}, false, fault_of(.Bad_Response)
 		}
 	}
+}
+
+@(private)
+find_child :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
+	id, found, f := look_for_child(s, p.id, p.title)
+	if f.status != .Ok {return f}
+	if found {
+		put(out, `{"found":true,"id":`)
+		quote(out, id_text(&id))
+		put(out, "}")
+	} else {
+		put(out, `{"found":false,"id":null}`)
+	}
+	return fault_of(out.failed ? .Memory : .Ok)
 }
 
 // Only a Notion-hosted file address: https, one of two buckets, no user, no
@@ -188,7 +197,7 @@ download_block :: proc(s: ^Session, p: ^Plan, out: ^Sink) -> Fault {
 	defer mem.dynamic_arena_destroy(&arena)
 	url: string // borrowed from arena
 	{
-		resp, f := call(s, false, p.path, "")
+		resp, f := call(s, {http = .Get, path = p.path})
 		defer transport.response_destroy(&resp)
 		if f.status != .Ok {return f}
 		st: Status

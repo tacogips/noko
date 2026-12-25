@@ -1,0 +1,600 @@
+#+test
+package connector_notion
+
+import "core:encoding/json"
+import "core:mem"
+import "core:strings"
+import "core:testing"
+import transport "../transport"
+
+@(private = "file")
+ID :: "00000000-0000-4000-8000-000000000001"
+
+@(private = "file")
+planned :: proc(t: ^testing.T, name, input, path, body: string, loc := #caller_location) {
+	op, found := write_find(name)
+	testing.expect(t, found, name, loc = loc)
+	p: Write_Plan
+	defer write_close(&p)
+	f := write_open(&p, op, input)
+	testing.expect_value(t, f.status, Status.Ok, loc = loc)
+	testing.expect_value(t, p.path, path, loc = loc)
+	testing.expect_value(t, p.body, body, loc = loc)
+}
+
+@(test)
+write_plans :: proc(t: ^testing.T) {
+	planned(t, "createPage", `{"properties":{}}`, "pages", `{"properties":{}}`)
+	planned(t, "createPage", "", "pages", `{}`)
+	planned(t, "updatePage", `{"a":100000000000000000000,"pageId":"` + ID + `","b":[]}`, "pages/" + ID, `{"a":100000000000000000000,"b":[]}`)
+	planned(t, "archivePage", `{"pageId":"` + ID + `"}`, "pages/" + ID, `{"in_trash":true}`)
+	planned(t, "restorePage", `{"pageId":"` + ID + `"}`, "pages/" + ID, `{"in_trash":false}`)
+	planned(t, "appendBlocks", `{"blockId":"` + ID + `","children":[]}`, "blocks/" + ID + "/children", `{"children":[]}`)
+	planned(t, "updateBlock", `{"paragraph":{},"blockId":"` + ID + `"}`, "blocks/" + ID, `{"paragraph":{}}`)
+	planned(t, "deleteBlock", `{"blockId":"` + ID + `"}`, "blocks/" + ID, "")
+	planned(t, "updateMarkdown", `{"pageId":"` + ID + `","type":"x"}`, "pages/" + ID + "/markdown", `{"type":"x"}`)
+	planned(t, "createFileUpload", `{"mode":"single_part"}`, "file_uploads", `{"mode":"single_part"}`)
+	planned(t, "createAttachmentUpload", `{}`, "file_uploads", `{}`)
+}
+
+@(private = "file")
+refused :: proc(t: ^testing.T, name, input, argument: string, loc := #caller_location) {
+	op, found := write_find(name)
+	testing.expect(t, found, name, loc = loc)
+	p: Write_Plan
+	defer write_close(&p)
+	f := write_open(&p, op, input)
+	testing.expect_value(t, f.status, Status.Invalid_Argument, loc = loc)
+	testing.expect_value(t, f.argument, argument, loc = loc)
+	testing.expect(t, !p.open, loc = loc)
+}
+
+@(private = "file")
+accepted :: proc(t: ^testing.T, name, input: string, loc := #caller_location) {
+	op, _ := write_find(name)
+	p: Write_Plan
+	defer write_close(&p)
+	testing.expect_value(t, write_open(&p, op, input).status, Status.Ok, loc = loc)
+}
+
+// {"parentId":ID,"path":[n copies of a title]}
+@(private = "file")
+ensure :: proc(n: int, title := "t") -> string {
+	parts := make([]string, n, context.temp_allocator)
+	for &p in parts {p = strings.concatenate({`"`, title, `"`}, context.temp_allocator)}
+	return strings.concatenate({`{"parentId":"`, ID, `","path":[`, strings.join(parts, ",", context.temp_allocator), `]}`}, context.temp_allocator)
+}
+
+@(test)
+write_refusals :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	refused(t, "updatePage", `{}`, "pageId")
+	refused(t, "updatePage", `{"pageId":1}`, "pageId")
+	refused(t, "updatePage", `{"pageId":"x"}`, "pageId")
+	refused(t, "updatePage", `{"pageId":null}`, "pageId")
+	refused(t, "updatePage", `{"pageId":"` + ID + `","pageId":"` + ID + `"}`, "input")
+	refused(t, "archivePage", `{"pageId":"` + ID + `","x":1}`, "argument")
+	refused(t, "deleteBlock", `{"blockId":"` + ID + `","x":1}`, "argument")
+	refused(t, "publishPage", `{"children":[],"parentId":"` + ID + `","title":"T","position":{}}`, "argument")
+	refused(t, "publishPage", `{"children":[],"pageId":"` + ID + `","title":"T"}`, "argument")
+	refused(t, "publishPage", `{"children":[],"parentId":"` + ID + `"}`, "title")
+	refused(t, "publishPage", `{"children":[],"parentId":"` + ID + `","title":""}`, "title")
+	refused(t, "publishPage", `{"children":{},"pageId":"` + ID + `"}`, "children")
+	refused(t, "publishPage", `{"pageId":"` + ID + `"}`, "children")
+	ten := strings.repeat(`"t",`, 9, context.temp_allocator)
+	with_path := strings.concatenate({`{"children":[],"parentId":"`, ID, `","title":"T","path":[`, ten, `"t"]}`}, context.temp_allocator)
+	refused(t, "publishPage", with_path, "path")
+	accepted(t, "publishPage", `{"children":[],"pageId":"` + ID + `","title":"","parentId":""}`)
+	refused(t, "ensurePagePath", ensure(0), "path")
+	refused(t, "ensurePagePath", ensure(11), "path")
+	accepted(t, "ensurePagePath", ensure(1))
+	accepted(t, "ensurePagePath", ensure(9))
+	accepted(t, "ensurePagePath", ensure(10))
+	// Notion counts UTF-16 units: an emoji is two.
+	accepted(t, "ensurePagePath", ensure(1, strings.repeat("a", 2000, context.temp_allocator)))
+	refused(t, "ensurePagePath", ensure(1, strings.repeat("a", 2001, context.temp_allocator)), "path")
+	accepted(t, "ensurePagePath", ensure(1, strings.repeat("\U0001F600", 1000, context.temp_allocator)))
+	refused(t, "ensurePagePath", ensure(1, strings.repeat("\U0001F600", 1001, context.temp_allocator)), "path")
+	refused(t, "uploadLocalFile", `{"path":"a","kind":"video"}`, "kind")
+	refused(t, "uploadLocalFile", `{"path":"a","contentType":"a b"}`, "contentType")
+	refused(t, "uploadLocalFile", `{"path":"a","filename":"a/b"}`, "filename")
+	refused(t, "uploadLocalFile", `{"path":"a","filename":"a\"b"}`, "filename")
+	long := strings.concatenate({`{"path":"a","filename":"`, strings.repeat("f", 201, context.temp_allocator), `"}`}, context.temp_allocator)
+	refused(t, "uploadLocalFile", long, "filename")
+	refused(t, "uploadLocalFile", `{"path":"a/"}`, "filename")
+	refused(t, "uploadLocalFile", `{"path":""}`, "path")
+	refused(t, "uploadLocalFile", `{"path":"a","caption":[]}`, "argument")
+	refused(t, "createPage", strings.repeat(" ", 500_001, context.temp_allocator), "input")
+	refused(t, "publishPage", strings.repeat(" ", 4 * 1024 * 1024 + 1, context.temp_allocator), "input")
+}
+
+@(test)
+text_cuts :: proc(t: ^testing.T) {
+	for row in ([]struct {
+		raw:  string,
+		want: int,
+	} {
+		{"abc", 2},
+		{"\U0001F600x", 4},
+		{"a\U0001F600", 1},
+		{`\ud83d\ude00x`, 12},
+		{`a\ud83d\ude00`, 1},
+		{`\n\nx`, 4},
+		{`\ud83dab`, 7},
+		{"\\u00e9\u65e5x", 9},
+		{"", 0},
+	}) {
+		testing.expectf(t, cut_units(row.raw, 2) == row.want, "%q: %d, want %d", row.raw, cut_units(row.raw, 2), row.want)
+	}
+}
+
+// Builds the tree of one children array. The caller closes the plan.
+@(private = "file")
+built :: proc(t: ^testing.T, p: ^Write_Plan, children: string, loc := #caller_location) -> bool {
+	op, _ := write_find("publishPage")
+	input := strings.concatenate({`{"pageId":"`, ID, `","children":`, children, `}`}, context.temp_allocator)
+	f := write_open(p, op, input)
+	testing.expect_value(t, f.status, Status.Ok, loc = loc)
+	testing.expect_value(t, f.detail, "", loc = loc)
+	return f.status == .Ok
+}
+
+@(private = "file")
+rendered :: proc(b: ^Block) -> string {
+	out: Sink
+	out.b.buf.allocator = context.temp_allocator
+	put_block(&out, b)
+	return sink_text(&out)
+}
+
+@(private = "file")
+object_of :: proc(t: ^testing.T, text: string, loc := #caller_location) -> json.Object {
+	value, err := json.parse(mem.byte_slice(raw_data(text), len(text)), .JSON, true, context.temp_allocator)
+	testing.expect(t, err == .None, "not JSON", loc = loc)
+	object, _ := value.(json.Object)
+	return object
+}
+
+@(private = "file")
+parts_of :: proc(t: ^testing.T, b: ^Block, loc := #caller_location) -> json.Array {
+	object := object_of(t, rendered(b), loc)
+	body, _ := object["paragraph"].(json.Object)
+	parts, ok := body["rich_text"].(json.Array)
+	testing.expect(t, ok, "no rich_text", loc = loc)
+	return parts
+}
+
+@(test)
+normalized_blocks :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	long := strings.repeat("x", 200_001, context.temp_allocator)
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		children := strings.concatenate({`[{"paragraph":{"rich_text":[{"text":{"content":"`, long, `"}}],"children":[{"paragraph":{"rich_text":[]}}]}}]`}, context.temp_allocator)
+		if !built(t, &p, children) {return}
+		testing.expect_value(t, len(p.tree.roots), 2)
+		testing.expect_value(t, len(p.tree.roots[0].children), 1)
+		testing.expect_value(t, len(p.tree.roots[1].children), 0)
+		testing.expect_value(t, len(parts_of(t, &p.tree.roots[0])), 100)
+		testing.expect_value(t, len(parts_of(t, &p.tree.roots[1])), 1)
+		first := object_of(t, rendered(&p.tree.roots[0]))
+		kind, _ := first["type"].(json.String)
+		testing.expect_value(t, kind, "paragraph")
+		testing.expect(t, strings.contains(rendered(&p.tree.roots[0]), `"rich_text":[]`), "the empty text of the child stays")
+	}
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		children := strings.concatenate({`[{"paragraph":{"rich_text":[{"annotations":{"bold":true},"text":{"content":"`, long[:4001], `","link":{"url":"https://x"}},"type":"text"}]}}]`}, context.temp_allocator)
+		if !built(t, &p, children) {return}
+		parts := parts_of(t, &p.tree.roots[0])
+		testing.expect_value(t, len(parts), 3)
+		lengths := [3]int{2000, 2000, 1}
+		for part, i in parts {
+			object, _ := part.(json.Object)
+			text, _ := object["text"].(json.Object)
+			content, _ := text["content"].(json.String)
+			link, _ := text["link"].(json.Object)
+			url, _ := link["url"].(json.String)
+			testing.expect_value(t, len(content), lengths[i % 3])
+			testing.expect_value(t, url, "https://x")
+		}
+	}
+}
+
+@(private = "file")
+rejected :: proc(t: ^testing.T, children, detail: string, loc := #caller_location) {
+	op, _ := write_find("publishPage")
+	input := strings.concatenate({`{"pageId":"`, ID, `","children":`, children, `}`}, context.temp_allocator)
+	p: Write_Plan
+	defer write_close(&p)
+	f := write_open(&p, op, input)
+	testing.expect_value(t, f.status, Status.Invalid_Argument, loc = loc)
+	testing.expect_value(t, f.argument, "children", loc = loc)
+	testing.expect_value(t, f.detail, detail, loc = loc)
+}
+
+@(test)
+refused_blocks :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	BLOCK :: "a block must be an object with a type"
+	CONTENT :: "a block has no content under its type"
+	ARRAYS :: "children and rich_text must be arrays"
+	TWICE_NAME :: "a name occurs twice in a block"
+	LOCAL :: "local_file needs a path and stands in a file block"
+	rejected(t, `[1]`, BLOCK)
+	rejected(t, `[{"a":{},"b":{}}]`, BLOCK)
+	rejected(t, `[{"type":1,"a":{}}]`, BLOCK)
+	rejected(t, `[{"type":"paragraph"}]`, CONTENT)
+	rejected(t, `[{"type":"paragraph","paragraph":1}]`, CONTENT)
+	rejected(t, `[{"paragraph":{"children":{}}}]`, ARRAYS)
+	rejected(t, `[{"paragraph":{"rich_text":"x"}}]`, ARRAYS)
+	rejected(t, `[{"type":"a","type":"a","a":{}}]`, TWICE_NAME)
+	rejected(t, `[{"type":"a","a":{},"a":{}}]`, TWICE_NAME)
+	rejected(t, `[{"paragraph":{"children":[],"children":[]}}]`, TWICE_NAME)
+	rejected(t, `[{"image":{"local_file":{}}}]`, LOCAL)
+	rejected(t, `[{"image":{"local_file":{"path":""}}}]`, LOCAL)
+	rejected(t, `[{"image":{"local_file":"a"}}]`, LOCAL)
+	rejected(t, `[{"paragraph":{"rich_text":[{"local_file":{"path":"a"}}]}}]`, LOCAL)
+
+	files := make([]string, 1001, context.temp_allocator)
+	digits := "0123456789"
+	for &row, i in files {
+		name := [4]u8{digits[i / 1000], digits[i / 100 % 10], digits[i / 10 % 10], digits[i % 10]}
+		row = strings.concatenate({`{"image":{"local_file":{"path":"`, strings.clone(string(name[:]), context.temp_allocator), `"}}}`}, context.temp_allocator)
+	}
+	rejected(t, strings.concatenate({"[", strings.join(files, ",", context.temp_allocator), "]"}, context.temp_allocator), "more than 1000 different files")
+	big := strings.repeat("a", MAX_BYTES, context.temp_allocator)
+	rejected(t, strings.concatenate({`[{"paragraph":{"x":"`, big, `"}}]`}, context.temp_allocator), "a block is larger than Notion accepts")
+	rejected(t, `[{"column_list":{"children":[{"column":{"children":[{"table":{"children":[{"table_row":{}}]}}]}},{"column":{"children":[{"table":{"children":[{"table_row":{}}]}}]}}]}}]`,
+		"a table or columns are nested too deeply")
+
+	p: Write_Plan
+	defer write_close(&p)
+	built(t, &p, `[{"paragraph":{"rich_text":[{"text":{"content":"say \"local_file\": here"}}]}}]`)
+}
+
+// n copies of item, as a JSON array.
+@(private = "file")
+array_of :: proc(item: string, n: int) -> string {
+	parts := make([]string, n, context.temp_allocator)
+	for &p in parts {p = item}
+	return strings.concatenate({"[", strings.join(parts, ",", context.temp_allocator), "]"}, context.temp_allocator)
+}
+
+@(private = "file")
+with_children :: proc(kind, children: string) -> string {
+	return strings.concatenate({`{"`, kind, `":{"children":`, children, `}}`}, context.temp_allocator)
+}
+
+@(private = "file")
+LEAF :: `{"paragraph":{}}`
+
+@(test)
+cut_lists :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, strings.concatenate({"[", with_children("paragraph", array_of(LEAF, 101)), "]"}, context.temp_allocator)) {return}
+		testing.expect_value(t, p.tree.roots[0].keep, 100)
+		testing.expect_value(t, len(p.tree.jobs), 2)
+		testing.expect_value(t, len(p.tree.jobs[1].list), 1)
+	}
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, strings.concatenate({"[", with_children("table", array_of(`{"table_row":{"cells":[]}}`, 250)), "]"}, context.temp_allocator)) {return}
+		testing.expect_value(t, p.tree.roots[0].keep, 100)
+		testing.expect_value(t, len(p.tree.jobs), 2)
+		rows := p.tree.jobs[1].list
+		testing.expect_value(t, len(rows), 150)
+		testing.expect_value(t, take(rows), 100)
+		testing.expect_value(t, take(rows[100:]), 50)
+	}
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, array_of(with_children("paragraph", array_of(LEAF, 100)), 10)) {return}
+		testing.expect_value(t, take(p.tree.roots), 9)
+		testing.expect_value(t, take(p.tree.roots[9:]), 1)
+	}
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		children := array_of(with_children("paragraph", array_of(LEAF, 100)), 9)
+		if !built(t, &p, strings.concatenate({"[", with_children("paragraph", children), "]"}, context.temp_allocator)) {return}
+		root := &p.tree.roots[0]
+		testing.expect_value(t, root.keep, 9)
+		testing.expect_value(t, root.nested, 900)
+		testing.expect_value(t, root.children[7].keep, 100)
+		testing.expect_value(t, root.children[8].keep, 91)
+		testing.expect_value(t, len(p.tree.jobs), 2)
+		testing.expect_value(t, len(p.tree.jobs[1].list), 9)
+	}
+}
+
+@(test)
+cut_depth :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	table := with_children("table", `[{"table_row":{}}]`)
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		deep := with_children("paragraph", strings.concatenate({"[", with_children("paragraph", strings.concatenate({"[", with_children("paragraph", `[{"paragraph":{}}]`), "]"}, context.temp_allocator)), "]"}, context.temp_allocator))
+		if !built(t, &p, strings.concatenate({"[", deep, "]"}, context.temp_allocator)) {return}
+		third := &p.tree.roots[0].children[0].children[0]
+		testing.expect_value(t, third.keep, 0)
+		testing.expect_value(t, len(p.tree.jobs), 2)
+		testing.expect(t, p.tree.jobs[1].parent == third)
+	}
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		inner := strings.concatenate({"[", LEAF, ",", table, ",", LEAF, "]"}, context.temp_allocator)
+		list := with_children("bulleted_list_item", strings.concatenate({"[", with_children("toggle", inner), "]"}, context.temp_allocator))
+		if !built(t, &p, strings.concatenate({"[", list, "]"}, context.temp_allocator)) {return}
+		toggle := &p.tree.roots[0].children[0]
+		testing.expect_value(t, toggle.keep, 1)
+		testing.expect_value(t, len(p.tree.jobs), 2)
+		testing.expect_value(t, len(p.tree.jobs[1].list), 2)
+		testing.expect_value(t, p.tree.jobs[1].list[0].keep, 1)
+	}
+	{
+		column := with_children("column", strings.concatenate({"[", LEAF, ",", table, "]"}, context.temp_allocator))
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, strings.concatenate({"[", with_children("column_list", array_of(column, 2)), "]"}, context.temp_allocator)) {return}
+		testing.expect_value(t, p.tree.roots[0].keep, 2)
+		testing.expect_value(t, p.tree.roots[0].children[0].keep, 1)
+		testing.expect_value(t, p.tree.roots[0].children[1].keep, 1)
+		testing.expect_value(t, len(p.tree.jobs), 3)
+		bare := with_children("column", strings.concatenate({"[", table, "]"}, context.temp_allocator))
+		rejected(t, strings.concatenate({"[", with_children("column_list", array_of(bare, 2)), "]"}, context.temp_allocator),
+			"a table or columns are nested too deeply")
+	}
+	{
+		column := with_children("column", strings.concatenate({"[", LEAF, "]"}, context.temp_allocator))
+		columns := with_children("column_list", array_of(column, 2))
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, strings.concatenate({"[", with_children("toggle", strings.concatenate({"[", columns, "]"}, context.temp_allocator)), "]"}, context.temp_allocator)) {return}
+		testing.expect_value(t, p.tree.roots[0].keep, 0)
+		testing.expect_value(t, len(p.tree.jobs), 2)
+		testing.expect_value(t, p.tree.jobs[1].list[0].keep, 2)
+	}
+}
+
+@(private = "file")
+sized :: proc(t: ^testing.T, list: []Block, loc := #caller_location) {
+	n := take(list)
+	sizes := 0
+	for b in list[:n] {sizes += b.size}
+	out: Sink
+	out.b.buf.allocator = context.temp_allocator
+	put_append(&out, list[:n])
+	testing.expect(t, !out.failed, loc = loc)
+	testing.expect_value(t, len(sink_text(&out)), 15 + sizes + (n - 1), loc = loc)
+	object := object_of(t, sink_text(&out), loc)
+	children, ok := object["children"].(json.Array)
+	testing.expect(t, ok && len(children) == n, "not the blocks", loc = loc)
+}
+
+@(test)
+append_sizes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for children in ([]string {
+		`[{"paragraph":{}}]`,
+		`[{"paragraph":{}},{"type":"divider","divider":{},"object":"block"}]`,
+		`[{"paragraph":{"children":[{"paragraph":{"x":1,"children":[{"paragraph":{}}]}},{"paragraph":{}}]}}]`,
+		`[{"column_list":{"children":[{"column":{"children":[{"paragraph":{"y":"\u00e9"}}]}},{"column":{"children":[{"paragraph":{}}]}}]}},{"paragraph":{}}]`,
+	}) {
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, children) {sized(t, p.tree.roots)}
+	}
+	// {"type":"paragraph","paragraph":{"x":"..." is 39 bytes around the text, and
+	// the block two more.
+	text := strings.repeat("a", 399_486 - 41, context.temp_allocator)
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		children := strings.concatenate({`[{"paragraph":{"x":"`, text, `"}}]`}, context.temp_allocator)
+		if built(t, &p, children) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	more := strings.concatenate({`[{"paragraph":{"x":"a`, text, `"}}]`}, context.temp_allocator)
+	rejected(t, more, "a block is larger than Notion accepts")
+}
+
+@(test)
+outcomes :: proc(t: ^testing.T) {
+	for row in ([]struct {
+		code:     transport.Code,
+		delivery: transport.Delivery,
+		status:   int,
+		want:     Outcome,
+	} {
+		{.None, .Not_Sent, 200, .None},
+		{.None, .Not_Sent, 204, .None},
+		{.None, .Not_Sent, 400, .Refused},
+		{.None, .Not_Sent, 429, .Refused},
+		{.None, .Not_Sent, 302, .Unknown},
+		{.None, .Not_Sent, 500, .Unknown},
+		{.Connect, .Not_Sent, 0, .Not_Sent},
+		{.Io, .Unknown, 0, .Unknown},
+		{.Too_Large, .Answered, 404, .Refused},
+		{.Too_Large, .Answered, 200, .Unknown},
+		{.Rate_Limited, .Answered, 429, .Refused},
+		{.Rate_Limited, .Answered, 503, .Unknown},
+	}) {
+		testing.expect_value(t, outcome_of(row.code, row.delivery, row.status), row.want)
+	}
+	make_fault :: proc(status: Status, outcome: Outcome, http: int, code := "") -> Fault {
+		f := Fault{status = status, outcome = outcome, http_status = http}
+		f.code_n = copy(f.code[:], code)
+		return f
+	}
+	for row in ([]struct {
+		f:    Fault,
+		want: bool,
+	} {
+		{make_fault(.Rate_Limited, .Refused, 429), true},
+		{make_fault(.Refused, .Refused, 409), true},
+		{make_fault(.Refused, .Refused, 400), false},
+		{make_fault(.Refused, .Refused, 400, "rate_limited"), true},
+		{make_fault(.Refused, .Refused, 400, "conflict_error"), true},
+		{make_fault(.Network, .Not_Sent, 0), true},
+		{make_fault(.Timed_Out, .Not_Sent, 0), true},
+		{make_fault(.Memory, .Not_Sent, 0), false},
+		{make_fault(.Network, .Unknown, 0), false},
+		{make_fault(.Network, .Partial, 0), false},
+		{make_fault(.Refused, .None, 409), false},
+	}) {
+		f := row.f
+		testing.expect_value(t, retryable_of(&f), row.want)
+	}
+}
+
+@(test)
+write_words :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	parsed :: proc(line: string) -> (Request, bool) {
+		return cli_parse(strings.fields(line, context.temp_allocator))
+	}
+	r, ok := parsed("--allow-files d uploadLocalFile {}")
+	testing.expect(t, ok && r.verb == .Write && r.dirs_n == 1 && r.dirs[0] == "d")
+	r, ok = parsed("--allow-files=d --account work publishPage -")
+	testing.expect(t, ok && r.account == "work" && r.input == .Json && r.dirs[0] == "d")
+	r, ok = parsed("--account work --allow-files d --allow-files e publishPage")
+	testing.expect(t, ok && r.account == "work" && r.dirs_n == 2 && r.dirs[1] == "e")
+	for line in ([]string{"auth login --allow-write", "auth login --allow-write --account a", "auth login --account a --allow-write"}) {
+		r, ok = parsed(line)
+		testing.expectf(t, ok && r.verb == .Login && r.write, "%q", line)
+	}
+	r, ok = parsed("auth login")
+	testing.expect(t, ok && !r.write)
+	eight := strings.repeat("--allow-files d ", 8, context.temp_allocator)
+	r, ok = parsed(strings.concatenate({eight, "publishPage"}, context.temp_allocator))
+	testing.expect(t, ok && r.dirs_n == 8)
+	for line in ([]string {
+		strings.concatenate({eight, "--allow-files d publishPage"}, context.temp_allocator),
+		"auth logout --allow-write", "auth login --allow-write --allow-write", "auth accounts --allow-write",
+		"--allow-files d page", "--allow-files d auth login", "--allow-files= publishPage", "--allow-files publishPage",
+		"publishPage --allow-files d", "--allow-write createPage",
+	}) {
+		_, ok = parsed(line)
+		testing.expectf(t, !ok, "accepted %q", line)
+	}
+	r, ok = parsed("createPage")
+	testing.expect(t, ok && r.verb == .Write)
+	r, ok = parsed("sendFileUpload")
+	testing.expect(t, ok && r.verb == .Read)
+	out: Sink
+	defer sink_destroy(&out)
+	code, done := cli_refuse(&r, &out)
+	testing.expect(t, done && code == 2)
+	testing.expect(t, strings.contains(sink_text(&out), "CAPABILITY_DENIED"))
+
+	testing.expect(t, scope_held("read write", "write"))
+	testing.expect(t, scope_held("write read", "write"))
+	for scopes in ([]string{"read", "rewrite", "readwrite", "", "writer"}) {
+		testing.expectf(t, !scope_held(scopes, "write"), "%q", scopes)
+	}
+}
+
+@(test)
+multipart_text :: proc(t: ^testing.T) {
+	data: [1024 + 3 + 64]u8
+	copy(data[1024:], "abc")
+	body, ok := multipart_body(data[:], 1024, 64, "B", "f.png", "image/png")
+	testing.expect(t, ok)
+	testing.expect_value(t, string(body),
+		"--B\r\nContent-Disposition: form-data; name=\"file\"; filename=\"f.png\"\r\nContent-Type: image/png\r\n\r\nabc\r\n--B--\r\n")
+	name := strings.repeat("f", 200)
+	defer delete(name)
+	boundary: [36]u8
+	new_boundary(&boundary)
+	testing.expect_value(t, string(boundary[:4]), "noko")
+	body, ok = multipart_body(data[:], 1024, 64, string(boundary[:]), name, name)
+	testing.expect(t, ok)
+	_, ok = multipart_body(data[:], 8, 64, "B", "f", "a/b")
+	testing.expect(t, !ok, "a head that does not fit")
+}
+
+// Fails the nth allocation and every later one.
+@(private = "file")
+Countdown :: struct {
+	backing:   mem.Allocator,
+	remaining: int,
+	refused:   bool,
+}
+
+@(private = "file")
+countdown_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	c := (^Countdown)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if c.remaining <= 0 {
+			c.refused = true
+			return nil, .Out_Of_Memory
+		}
+		c.remaining -= 1
+	}
+	return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+@(test)
+write_memory_fails :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	long := strings.repeat("x", 4001, context.temp_allocator)
+	input := strings.concatenate({`{"parentId":"`, ID, `","title":"T","path":["a"],"children":[{"paragraph":{"rich_text":[{"text":{"content":"`, long,
+		`"}}],"children":[{"paragraph":{"children":[{"paragraph":{"children":[{"paragraph":{}}]}}]}}]}},{"image":{"local_file":{"path":"a.png"}}}]}`}, context.temp_allocator)
+	op, _ := write_find("publishPage")
+	finished := false
+	for n in 0 ..< 500 {
+		countdown := Countdown{backing = context.allocator, remaining = n}
+		p: Write_Plan
+		f := write_open(&p, op, input, {countdown_proc, &countdown})
+		if f.status == .Ok {
+			testing.expect_value(t, len(p.tree.roots), 2)
+			testing.expect_value(t, len(p.tree.attachments), 1)
+			testing.expect_value(t, len(p.tree.jobs), 2)
+		} else {
+			testing.expect(t, countdown.refused)
+			testing.expect(t, !p.open)
+		}
+		write_close(&p)
+		if !countdown.refused {
+			testing.expect_value(t, f.status, Status.Ok)
+			finished = true
+			break
+		}
+	}
+	testing.expect(t, finished, "write_open never ran without a refusal")
+
+	backing := context.allocator
+	finished = false
+	for n in 0 ..< 500 {
+		countdown := Countdown{backing = backing, remaining = n}
+		r := Request{verb = .Write, account = "default", operation = "publishPage", json = input}
+		done: bool
+		code: int
+		{
+			context.allocator = {countdown_proc, &countdown}
+			out: Sink
+			code, done = cli_check(&r, "", &out)
+			sink_destroy(&out)
+		}
+		if !countdown.refused {
+			testing.expect_value(t, done, false)
+			testing.expect_value(t, code, 0)
+			finished = true
+			break
+		}
+	}
+	testing.expect(t, finished, "cli_check never ran without a refusal")
+}

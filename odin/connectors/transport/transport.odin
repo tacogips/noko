@@ -177,6 +177,7 @@ Request :: struct {
 	cancel:          ^Cancel, // may be nil
 	gzip:            bool, // asks for gzip and returns the body still compressed; the caller must bound the output
 	repeatable:      bool, // a POST that only reads and may be sent again, as a GET may
+	repeat_refused:  bool, // any method may be sent again after 429, which says that it was not carried out
 }
 
 Delivery :: enum u8 {
@@ -253,6 +254,7 @@ Hop_Ctx :: struct {
 	stream_user: rawptr,
 	follow:      bool, // redirects are enabled
 	repeatable:  bool,
+	repeat_refused: bool,
 	delivered:   bool, // a stream callback received data
 	gzip:        bool, // one Content-Encoding: gzip is accepted
 	attempt:     int,
@@ -341,7 +343,7 @@ decide :: proc(user: rawptr, head: ^http.Head) -> http.Decision {
 		}
 		return {action = .Reject}
 	}
-	if c.repeatable && c.attempt < c.limits.attempts {
+	if (c.repeatable || (c.repeat_refused && status == 429)) && c.attempt < c.limits.attempts {
 		seconds := parse_retry_after(after, wall_seconds(c.client))
 		next := retry_next(
 			{
@@ -487,6 +489,7 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 	ctx.file, ctx.stream, ctx.stream_user = file, r.stream, r.stream_user
 	ctx.follow = limits.redirects > 0
 	ctx.repeatable = r.method == .GET || r.method == .HEAD || r.idempotency_key != "" || r.repeatable
+	ctx.repeat_refused = r.repeat_refused
 
 	failure: Failure
 	sent := false
@@ -591,6 +594,8 @@ run :: proc(c: ^Client, r: Request, file: i32) -> (Response, Failure) {
 				}
 				if ctx.retry.again {
 					retry_wait = ctx.retry.wait_ms
+					// Only after a 429: that attempt changed nothing, so it must not speak for the next one.
+					if !ctx.repeatable {sent, failure.status = false, 0}
 					break hop_loop
 				}
 				return fail(failure, .Protocol, sent)
