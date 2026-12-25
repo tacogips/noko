@@ -315,12 +315,15 @@ decode_binding_contract :: proc(bytes: []u8) -> (header: rs.Header, boot: [16]u8
 	}
 	header, boot, fingerprint, contract, ok = decode_binding_envelope(bytes)
 	// A plan magic never carries the version two contract, except that exactly
-	// NOKOPLN1 with it is the binding of a command run. An older binary refuses
-	// that pair when it validates the journal.
+	// NOKOPLN1 with it is the binding of a command run and NOKOHST2 with it that
+	// of a dynamic fan-out run. An older binary refuses either before it writes.
 	if ok && contract == .V2 {
 		switch string(bytes[:8]) {
 		case BINDING_MAGIC_PLAN:
 			header.commands = true
+			contract = .V1
+		case BINDING_MAGIC_V2:
+			header.commands, header.dynamic_items = true, true
 			contract = .V1
 		case BINDING_MAGIC_PLAN_MODEL, BINDING_MAGIC_PLAN_PROFILE, BINDING_MAGIC_HTTP:
 			return {}, {}, {}, {}, false

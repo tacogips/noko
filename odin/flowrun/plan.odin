@@ -70,6 +70,9 @@ Step :: struct {
 	has_q:    bool,
 	q_item:   u32,
 	q_prompt: Span,
+	// Dynamic fan-out (dynamic.odin): the source keeps its pointer, not items.
+	dynamic_source, dynamic_worker: bool,
+	items_from: Span,
 }
 
 // One heap object. Contents are opaque by convention: use the accessors below.
@@ -85,6 +88,7 @@ Plan :: struct {
 	commands: int, // number of command steps
 	containers: int, // number of container steps
 	versioned: int, // number of steps whose kind needs version 4 records
+	dynamics: int, // number of dynamic fan-out sources (dynamic.odin)
 	admitted: bool,
 	a:        mem.Allocator,
 }

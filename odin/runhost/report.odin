@@ -299,7 +299,7 @@ render_failures :: proc(b: ^Builder, v: View, member: string, commands: bool) {
 	count := 0
 	for i in 0 ..< v.failure_count {
 		row := v.failures[i] // a parameter is not addressable
-		if (row.kind == .Command) != commands {continue}
+		if (row.kind == .Command && !row.fanout) != commands {continue}
 		bput(b, member if count == 0 else ",")
 		count += 1
 		bput(b, "{\"key\":")

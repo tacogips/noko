@@ -336,6 +336,10 @@ the batches computed by the source step. The digests prove it. N29 passes the re
 `Join_Source` (section 8.1) and changes nothing else here. The pure gather function already supports
 failed branches, so partial gather waits only for N29's failure policy.
 
+N29 status ([noko-dynamic-fanout.md](noko-dynamic-fanout.md)): `itemsFrom` and the real items in `Join_Source` are
+written and type checked. Its build, tests, model, proof and black box checks have **not been run**, so the item
+stays open. Partial gather is not part of it: a dynamic fan-out is fail-fast only.
+
 **Schema.** Accepted keywords: `$schema title description type properties required
 additionalProperties items enum const minLength maxLength minimum maximum minItems maxItems uniqueItems
 anyOf oneOf allOf`. Depth ≤ 128, and the root must allow an object. Lengths count grapheme clusters
@@ -876,7 +880,8 @@ python -B tests/data_steps/mutations.py "$scratch/mutations"
 | `noko/json-route` | Not named in this slice. A branch on a compose result covers its use |
 | Schema `pattern` | Needs a regex engine with Rust's syntax (section 7) |
 | Data and sleep steps in a run without `--store` | That scheduler has 4096-byte texts and no worker for injected kinds |
-| Partial gather and dynamic items in a run | Need N29 |
+| Dynamic items in a run | N29: written, not yet built or tested ([noko-dynamic-fanout.md](noko-dynamic-fanout.md)) |
+| Partial gather | Needs a failure policy that N29 leaves open |
 | Results over 65,536 bytes | Need results outside the fixed buffers |
 | Listing the new ops in `noko node list` | The catalog lists node kinds, not operations. `node run` accepts the ids |
 | `noko task run` using these operations | Another command with its own stored format |

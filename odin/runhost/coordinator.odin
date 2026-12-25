@@ -274,6 +274,7 @@ advance :: proc(s: ^Session, sample: rs.Sample, command_in: rs.Command, clock_lo
 		}
 	}
 	decision := rs.prepare(s.head, s.plan, s.identity, s.head.revision, sample_use, command, s.scratch)
+	restate_refusal(s, sample_use, &command, &decision)
 	switch decision.status {
 	case .Idle:
 		return .Idle

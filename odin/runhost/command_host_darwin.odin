@@ -218,8 +218,18 @@ fill_command_failures :: proc(s: ^Session, v: ^View) {
 		if reason != .None || n < 0 || n > len(buf) || ref_of(buf[:n]) != r.output {continue}
 		row := &v.failures[v.failure_count]
 		kind := fr.plan_node_kind(s.plan, r.ticket.step)
-		m, ok := step_failure_text(kind, buf[:n], row.text[:])
+		// A fan-out refusal is one of seven constants and is shown whole.
+		fanout := s.header.dynamic_items && fr.items_failure_known(buf[:n])
+		m: int
+		ok: bool
+		if fanout {
+			m = copy(row.text[:], buf[:n])
+			ok = m == n
+		} else {
+			m, ok = step_failure_text(kind, buf[:n], row.text[:])
+		}
 		if !ok {continue}
+		row.fanout = fanout
 		row.key = key
 		row.kind = kind
 		row.n = m

@@ -28,7 +28,7 @@ record_payload :: proc(plan: ^fr.Plan, h: Header, r: Record) -> (ref: Ref, neede
 	traits := fr.kind_traits(kind)
 	// An agent result exists in every journal; other recorded kinds only in version 4.
 	recorded := traits.recorded && (kind == .Agent || h.commands)
-	evidence := traits.evidence && h.commands
+	evidence := keeps_evidence(plan, h, e.key.ticket.step)
 	single := r.closed_count == 1 && r.closed[0].ticket == e.key.ticket && r.closed[0].attempt == e.key.attempt
 	if e.outcome == .Success && recorded {
 		if !single || r.closed[0].disposition != .Success {return {}, false, false}

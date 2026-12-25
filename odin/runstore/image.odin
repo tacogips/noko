@@ -43,7 +43,7 @@ canonical_key :: proc "contextless" (key: rs.Key, header: rs.Header, revision: u
 	          t.serial > 0 && t.serial <= header.limit && t.step < fr.MAX_STEPS &&
 	          key.attempt > 0 && key.attempt <= 2*(revision-1)
 	if pin.window {return common && window_key_ok(key, pin)}
-	return common && ((t.wave == 0 && t.item == 0) || (t.wave > 0 && t.wave < t.serial && t.item < 8))
+	return common && ((t.wave == 0 && t.item == 0) || (t.wave > 0 && t.wave < t.serial && t.item < rs.item_limit(header)))
 }
 
 @(private)
@@ -142,7 +142,10 @@ canonical_record_slots :: proc "contextless" (record: rs.Record, header: rs.Head
 		case .Fanout:
 			if pin.window {
 				if !pin.pinned || !window_route_ok(r) {return false}
-			} else if r.next != 0 || r.worker >= fr.MAX_STEPS || r.join >= fr.MAX_STEPS || r.n == 0 || r.n > fr.MAX_ITEMS || r.c == 0 || r.c > fr.MAX_CONCURRENCY || r.c > r.n {return false}
+			} else if r.next != 0 || r.worker >= fr.MAX_STEPS || r.join >= fr.MAX_STEPS || r.n > rs.item_limit(header) || r.c == 0 || r.c > fr.MAX_CONCURRENCY ||
+			          // A static wave has at least one item and no more workers than
+			          // items. A dynamic wave may be empty.
+			          !header.dynamic_items && (r.n == 0 || r.c > r.n) {return false}
 		case: return false
 		}
 	}

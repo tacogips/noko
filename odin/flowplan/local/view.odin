@@ -9,6 +9,7 @@ import fr "../../flowrun"
 #assert(fr.MAX_NODES == 128 && fr.MAX_STEPS == 128 && fr.MAX_ITEMS == 8 &&
 	fr.MAX_CONCURRENCY == 2 && fr.MAX_BUDGET == 256 &&
 	fr.MAX_JOINED_BYTES == 196633 && fr.MAX_TEXT_BYTES == 4096)
+#assert(fr.MAX_DYNAMIC_ITEMS + 2 == fr.MAX_BUDGET)
 #assert(fp.MAX_SLEEP_MS == fr.MAX_DEADLINE_MS && fr.MAX_RESULT_BYTES == 65536)
 
 @(private)
@@ -109,6 +110,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			e, valid := fp.edge(source, owner.first)
 			if !valid || u32(e.join) >= s.steps {release_view(&v); return v, .Internal}
 			row.follow = u32(e.join)
+			row.dynamic_worker = e.dynamic_items
 		}
 		switch st.route {
 		case .Finish: row.succ = .Finish
@@ -129,6 +131,17 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 				if !success {release_view(&v); return v, .Internal}
 				row.eq = span
 			case .Fanout:
+				if e.dynamic_items {
+					d, known := fp.items_source(source, st.first)
+					if !known || !e.wave || e.items != 0 || u32(e.join) >= s.steps ||
+					   e.concurrency == 0 || e.concurrency > fr.MAX_CONCURRENCY {release_view(&v); return v, .Internal}
+					from, success := put(&v, d.pointer)
+					if !success {release_view(&v); return v, .Internal}
+					row.succ, row.b, row.conc = .Fanout, u32(e.join), e.concurrency
+					row.dynamic_source, row.items_from = true, from
+					p.dynamics += 1
+					break
+				}
 				// A window source keeps zero legacy items. Its operands live in the
 					// companion table and only an opted in caller may project it.
 					w, known := fp.window_edge(source, st.first)
@@ -158,6 +171,8 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
 		if p.nodes[row.node].kind == .Container {p.containers += 1}
 	}
+	// A dynamic fan-out needs versioned records even over old kinds only.
+	p.versioned += p.dynamics
 	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None
 }

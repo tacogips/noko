@@ -129,6 +129,11 @@ binding_class :: proc(bytes: []u8) -> (kind: Binding_Kind, version: Policy_Versi
 	case BINDING_MAGIC:
 		return .Ordinary, .Legacy
 	case BINDING_MAGIC_V2:
+		// A model binding embeds a version one header. Around a version two header
+		// it is the binding of a dynamic fan-out run (build_binding_command).
+		if string(bytes[8:16]) == "NOKORUN2" {
+			return .Ordinary, .Plan_1
+		}
 		return .Model, .Legacy
 	case BINDING_MAGIC_V3:
 		return .Profile, .Legacy
@@ -185,14 +190,18 @@ build_binding_plan :: proc(kind: Binding_Kind, header: rs.Header, boot: [16]u8, 
 }
 
 // The binding of a command run: NOKOPLN1 around the version two header of the
-// same run without the command flag. The policy is the ordinary plan policy.
+// same run without the command flag. A dynamic fan-out run uses the otherwise
+// unused pair NOKOHST2 with that header, which older binaries refuse with
+// policy_validate before they read the journal. The policy is the ordinary plan
+// policy in both.
 build_binding_command :: proc(header: rs.Header, boot: [16]u8, fingerprint: [32]u8) -> ([BINDING_BYTES]u8, bool) {
 	if !header.commands {
 		return {}, false
 	}
 	plain := header
-	plain.commands = false
-	return build_binding_magic(BINDING_MAGIC_PLAN, plain, boot, fingerprint, .V2)
+	plain.commands, plain.dynamic_items = false, false
+	magic := BINDING_MAGIC_V2 if header.dynamic_items else BINDING_MAGIC_PLAN
+	return build_binding_magic(magic, plain, boot, fingerprint, .V2)
 }
 
 // Decodes the envelope and records the explicit kind and policy version.

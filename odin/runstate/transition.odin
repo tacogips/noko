@@ -58,6 +58,7 @@ freeze :: proc(s: ^Workspace, r: ^Record, cause: Cause, decisive := Key{}) {
 	else {s.input = {}}
 	s.slots = {}
 	s.source_step = 0
+	s.dyn = {}
 	s.terminal = end
 	r.terminal = end
 }
@@ -68,6 +69,7 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 	t := key.ticket
 	outcome := r.event.outcome
 	text: string
+	refused: fr.Items_Refusal // a success that broke a dynamic fan-out rule
 	if outcome == .Success {
 		kind := fr.plan_node_kind(plan, t.step)
 		if fr.kind_traits(kind).recorded {
@@ -79,6 +81,10 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 			case .Literal: text = fr.plan_literal(plan, t.step)
 			case .Pass: text = input_for(s, plan, t)
 			}
+		}
+		if outcome == .Success && s.header.dynamic_items {
+			refused = dynamic_check(s, plan, t, transmute([]u8)text)
+			if refused != .None {outcome = .Failed}
 		}
 		r.event.outcome = outcome
 	}
@@ -98,14 +104,16 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 		}
 		if !fr.sched_settle_fail(&s.scheduler, t, scheduler_cause(cause)) {return false}
 		// A failed command or data step keeps its report as evidence. It is neither
-		// an input nor a sink.
+		// an input nor a sink. A refused success keeps none: data is then the result
+		// itself, and the host proposes the failure again with a constant report.
 		evidence: Ref
-		if r.event.outcome == .Failed && fr.kind_traits(fr.plan_node_kind(plan, t.step)).evidence && len(data) > 0 && fr.text_valid(data) {
+		if refused == .None && r.event.outcome == .Failed && keeps_evidence(plan, s.header, t.step) && len(data) > 0 && fr.text_valid(data) {
 			evidence = result_ref(data)
 			if evidence.hash == ([32]u8{}) {return false}
 		}
 		close_entry(s, r, index, .Failure, evidence, cause)
 		freeze(s, r, cause, key)
+		s.dyn.refusal = refused // after freeze, which clears the wave
 		return true
 	}
 
@@ -119,9 +127,22 @@ settle :: proc(s: ^Workspace, plan: ^fr.Plan, r: ^Record, index: int, data: []u8
 		r.has_route = true
 		r.route = fr.plan_route(plan, t.step, bytes)
 	} else if len(bytes) > fr.MAX_TEXT_BYTES || t.item >= n {return false}
-	if !fr.sched_settle_success(&s.scheduler, t, r.route) {return false}
+	dynamic_source := s.header.dynamic_items && t.wave == 0 && fr.plan_dynamic_source(plan, t.step)
+	if dynamic_source {
+		r.route.n = s.dyn.n
+		if !fr.sched_open_dynamic(&s.scheduler, t, r.route) {return false}
+	} else if !fr.sched_settle_success(&s.scheduler, t, r.route) {return false}
 	close_entry(s, r, index, .Success, ref)
-	if t.wave != 0 {
+	if dynamic_source {
+		dynamic_open(s, t.step, bytes)
+	} else if t.wave != 0 && s.dyn.on {
+		if !dynamic_result(s, t.item, bytes) {return false}
+		if s.scheduler.joins != joins {
+			if !dynamic_join(s) {return false}
+			s.dyn = {}
+			s.source_step = 0
+		}
+	} else if t.wave != 0 {
 		copy(s.items[t.item][:], bytes)
 		s.slots[t.item] = ref
 		if s.scheduler.joins != joins {
@@ -187,7 +208,7 @@ check_command :: proc(s: ^Workspace, plan: ^fr.Plan, c: Command, replay: bool) -
 		if len(c.payload) != 0 {
 			kind := fr.plan_node_kind(plan, c.key.ticket.step)
 			traits := fr.kind_traits(kind)
-			evidence := c.outcome == .Failed && traits.evidence && fr.text_valid(c.payload)
+			evidence := c.outcome == .Failed && keeps_evidence(plan, s.header, c.key.ticket.step) && fr.text_valid(c.payload)
 			if !evidence && (c.outcome != .Success || !traits.recorded) {return 0, .Invalid}
 		}
 		return i, .Prepared

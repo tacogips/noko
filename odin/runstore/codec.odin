@@ -56,6 +56,7 @@ encode_header :: proc (h: rs.Header, contract := Contract.V1) -> (out: [HEADER_B
 	version := wire_version(contract)
 	if h.monitored {version = HEADER_VERSION_MONITORED}
 	if h.commands {version = HEADER_VERSION_COMMAND}
+	if h.dynamic_items {version = HEADER_VERSION_DYNAMIC}
 	return encode_header_wire(h, header_magic(contract), version)
 }
 
@@ -120,6 +121,7 @@ decode_header_row :: proc (bytes: []u8) -> (h: rs.Header, contract: Contract, mo
 	case contract == .V1 && version == HEADER_VERSION_MONITORED: h.monitored = true
 	case contract == .V1 && version == u64(IMAGE_VERSION_WINDOW): mode = .Window
 	case contract == .V1 && version == HEADER_VERSION_COMMAND: h.commands = true
+	case contract == .V1 && version == HEADER_VERSION_DYNAMIC: h.commands, h.dynamic_items = true, true
 	case: return {}, {}, {}, false
 	}
 	digest := hash_bytes(bytes[:112])

@@ -808,6 +808,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		stall_ms = stall_ms,
 		monitored = req.progress.enabled,
 		commands = fr.plan_versioned(plan),
+		dynamic_items = fr.plan_dynamic(plan),
 	}
 	s.header = header
 	if !rs.header_valid(header) {
@@ -1303,7 +1304,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	plan := qplan if qplan != nil else admitted_plan(&s.admitted)
 	s.plan = plan
-	if header.commands != fr.plan_versioned(plan) {
+	if header.commands != fr.plan_versioned(plan) || header.dynamic_items != fr.plan_dynamic(plan) {
 		structural(s, out, "corrupt_validate")
 		return
 	}

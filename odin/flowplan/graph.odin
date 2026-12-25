@@ -63,6 +63,11 @@ Graph_Edge :: struct {
 	// [window_first, window_first+window_count) of Graph.window_items.
 	window: bool,
 	window_first, window_count: u32,
+	// A dynamic edge (dynamic.odin) has no items. "" is a valid pointer, so the
+	// flag says which form this is.
+	dynamic_items: bool,
+	pointer: Span,
+	ownership: Write_Ownership,
 }
 
 // The one typed response declaration of a plan. Spans are plan-owned.
@@ -197,6 +202,8 @@ group_edges :: proc(p: ^Preparation, g: ^Graph, src: Step_Index, group: Source_G
 			row.role, row.owner = .Worker if k == 0 else .Join, src
 		}
 		decl := lookup_member(s,target,"fanoutDecl")
+		// Before the items loop: without items it would walk the root object.
+		if lookup_member(s,decl,"itemsFrom") != 0 {dynamic_edge(s,edge,decl); continue}
 		items := lookup_member(s,decl,"items")
 		// The schema pass admits the window key only for an opted in compile.
 		edge.window = lookup_member(s,decl,"window") != 0
@@ -461,7 +468,7 @@ check_question :: proc(p: ^Preparation, g: ^Graph) -> Graph_Error {
 	offset := g.question.offset
 	e := &g.edges[g.question.edge]
 	for edge in g.edges[:g.n_edges] {
-		if edge.window {return {code=.Unsupported,offset=offset}}
+		if edge.window || edge.dynamic_items {return {code=.Unsupported,offset=offset}}
 	}
 	worker := &g.steps[e.destination]
 	node := u32(worker.node)

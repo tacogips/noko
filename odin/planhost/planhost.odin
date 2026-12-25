@@ -23,6 +23,7 @@ run_caps :: proc(agent, command: bool) -> fp.Capabilities {
 	caps.kinds += {.Sleep}
 	caps.kinds += {.Data}
 	caps.kinds += {.Container}
+	caps.dynamic_items = true
 	return caps
 }
 
