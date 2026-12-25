@@ -64,7 +64,10 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
 
-`odin/connectors/notion` is `noko notion`: reading Notion pages, blocks, files,
-databases and comments over `transport`, with an integration token in the
-`auth` store. It never writes to Notion. The host opens the store and the client
-(`docs/migration/noko-notion-read.md`, `mise run verify:notion-read`).
+`odin/connectors/notion` is `noko notion`: reading and writing Notion pages,
+blocks, files, databases and comments over `transport`, with an integration
+token in the `auth` store. A stored token writes only after the user allowed it
+at sign-in (`--allow-write`), and local files are read only below folders the
+user names. The host opens the store and the client
+(`docs/migration/noko-notion-read.md`, `docs/migration/noko-notion-write.md`,
+`mise run verify:notion-read`, `mise run verify:notion-write`).

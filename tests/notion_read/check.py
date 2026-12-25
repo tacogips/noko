@@ -421,7 +421,7 @@ def redaction(c):
     user = {"object": "user", "id": ID, "bot": {"workspace_name": f"ws {NEWER}"}}
     with c.server(script=[answer(user)]) as server:
         r = c.notion("auth", "login", servers={API: server}, stdin=NEWER.encode())
-    equal(r.json, {"account": "default", "status": "ok", "workspace": "ws [redacted]"}, "login")
+    equal(r.json, {"access": "read", "account": "default", "status": "ok", "workspace": "ws [redacted]"}, "login")
     require(NEWER.encode() not in r.out + r.err, "the new token is not printed")
 
 
@@ -472,7 +472,8 @@ def sign_in(c):
         return r, server
 
     r, server = login([user("Acme \u0007\"Co\"")], TOKEN)
-    equal((r.code, r.json), (0, {"account": "default", "status": "ok", "workspace": 'Acme "Co"'}), "login")
+    equal((r.code, r.json), (0, {"access": "read", "account": "default", "status": "ok", "workspace": 'Acme "Co"'}),
+          "login")
     equal([(q["method"], q["path"]) for q in server.requests], [("GET", "/v1/users/me")], "who")
     equal(server.header_values("authorization"), [[f"Bearer {TOKEN}"]], "token")
     record = c.record()
@@ -505,7 +506,8 @@ def accounts(c):
     broken = c.record("broken")
     broken.write_bytes(b"not a record\n")
     broken.chmod(0o600)
-    row = lambda account, state, workspace: {"account": account, "state": state, "workspace": workspace}
+    row = lambda account, state, workspace: {"access": "" if state == "unreadable" else "read", "account": account,
+                                             "state": state, "workspace": workspace}
     work = row("work", "ready", "Workspace of work")
     r = c.notion("auth", "accounts")
     equal(r.json, {"accounts": [row("broken", "unreadable", ""), row("default", "ready", "Workspace of default"),
@@ -580,8 +582,8 @@ def shipped(c):
         require(r.code == 0 and r.out.startswith(b"usage:\n  noko notion "), f"help {r.out[:200]!r}")
     noko("page", "{}", "extra").error("USAGE", 2)
     noko("nothing").error("USAGE", 2)
-    noko("createPage").error("CAPABILITY_DENIED", 2)
-    noko("createPage", "-", stdin=b"{}").error("CAPABILITY_DENIED", 2)
+    noko("sendFileUpload").error("CAPABILITY_DENIED", 2)
+    noko("sendFileUpload", "-", stdin=b"{}").error("CAPABILITY_DENIED", 2)
     noko("page", arguments(id="../x")).error("INVALID_ARGUMENT", 2)
     noko("page", "-", stdin=b'{"id":"../x"}').error("INVALID_ARGUMENT", 2)
     noko("auth", "login", stdin=b"ntn_short_canary_x\n").error("INVALID_TOKEN", 2)
@@ -611,15 +613,15 @@ def no_token(c):
             require(not any(n in path.read_bytes() for n in needles), f"a token is in {path}")
 
 
-def run_cases(driver, noko, directory, names=None):
+def run_cases(driver, noko, directory, names=None, cases=None, case_class=Case):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
     run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
+    chosen = [f for f in (CASES if cases is None else cases) if names is None or f.__name__ in names]
 
     def one(case):
         start = time.monotonic()
         try:
-            c = Case(run, case.__name__)
+            c = case_class(run, case.__name__)
             case(c)
             no_token(c)
             error = None

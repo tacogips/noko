@@ -2,7 +2,7 @@
 
 Design for slice `noko-notion-read` (audit item N39, first of two parts), base commit `a7b0d28`. Rust reference: `3c7ee38`, read with `git show`.
 
-Status: implemented and type checked only. No test, case or mutant was built or run, and nothing was tried with a real Notion account. Writing pages is the second part of N39 and is not in this slice.
+Status: implemented and type checked only. No test, case or mutant was built or run, and nothing was tried with a real Notion account. Writing pages, the second part of N39, is [noko-notion-write.md](noko-notion-write.md); it changes the rules here that say noko only reads.
 
 ## 1. Outcome
 

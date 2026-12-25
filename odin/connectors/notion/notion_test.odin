@@ -332,7 +332,7 @@ command_words :: proc(t: ^testing.T) {
 
 	for row in ([]struct {
 		operation, code: string,
-	}{{"createPage", "CAPABILITY_DENIED"}, {"uploadLocalFile", "CAPABILITY_DENIED"}, {"nothing", "USAGE"}}) {
+	}{{"sendFileUpload", "CAPABILITY_DENIED"}, {"sendAttachmentUpload", "CAPABILITY_DENIED"}, {"nothing", "USAGE"}}) {
 		r := Request{verb = .Read, account = "default", operation = row.operation, json = "-", input = .Json}
 		out: Sink
 		defer sink_destroy(&out)
@@ -364,11 +364,23 @@ catalog_matches_registry :: proc(t: ^testing.T) {
 	family, found := registry.find(SERVICE)
 	testing.expect(t, found)
 	if !found {return}
-	testing.expect_value(t, len(family.operations), len(OPERATIONS))
-	for op, i in family.operations {
+	testing.expect_value(t, len(family.operations), len(OPERATIONS) + len(WRITES))
+	if len(family.operations) != len(OPERATIONS) + len(WRITES) {return}
+	for op, i in family.operations[:len(OPERATIONS)] {
 		testing.expect_value(t, op.id, OPERATIONS[i].name)
 		testing.expect_value(t, op.effect, registry.Effect.Read)
 		testing.expect_value(t, op.scope, op.id == "comments" || op.id == "comment" ? "read_comments" : "read_content")
+	}
+	for op, i in family.operations[len(OPERATIONS):] {
+		testing.expect_value(t, op.id, WRITES[i].name)
+		destroys := op.id == "archivePage" || op.id == "deleteBlock"
+		testing.expect_value(t, op.effect, destroys ? registry.Effect.Delete : registry.Effect.Write)
+		insert := false
+		switch op.id {
+		case "createPage", "ensurePagePath", "appendBlocks", "createFileUpload", "createAttachmentUpload", "uploadLocalFile", "publishPage":
+			insert = true
+		}
+		testing.expect_value(t, op.scope, insert ? "insert_content" : "update_content")
 	}
 	testing.expect_value(t, len(family.credential_hosts), 1)
 	testing.expect_value(t, family.credential_hosts[0], API_HOST)

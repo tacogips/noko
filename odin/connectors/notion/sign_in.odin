@@ -1,5 +1,5 @@
 // The stored integration token: put only after Notion accepted it, listed and
-// removed.
+// removed. The scope words say what noko lets it do.
 package connector_notion
 
 import "core:encoding/json"
@@ -55,9 +55,27 @@ label_of :: proc(user: json.Object, id, token: string, allocator: mem.Allocator)
 	return out, true
 }
 
+// word is one of the space separated words of scopes.
+scope_held :: proc(scopes, word: string) -> bool {
+	rest := scopes
+	for {
+		at := strings.index_byte(rest, ' ')
+		if at < 0 {return rest == word && word != ""}
+		if rest[:at] == word && word != "" {return true}
+		rest = rest[at + 1:]
+	}
+}
+
+// What the stored words allow, for the output.
+@(private)
+access_of :: proc(scopes: string) -> string {
+	if !scope_held(scopes, "read") {return ""}
+	return scope_held(scopes, "write") ? "read-write" : "read"
+}
+
 // Asks Notion who the token belongs to and stores it. A failure leaves an
-// existing record as it was.
-sign_in :: proc(env: ^Env, account, token: string, out: ^Sink) -> Fault {
+// existing record as it was. write replaces the permission in both directions.
+sign_in :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink) -> Fault {
 	if !token_ok(token) {return fault_of(.Token_Form)}
 	if !auth.valid_name(account) {return fault_of(.Usage)}
 	if env.store == nil || !env.store.open {return fault_of(.Store_Failed)}
@@ -65,7 +83,7 @@ sign_in :: proc(env: ^Env, account, token: string, out: ^Sink) -> Fault {
 	if !made {return fault_of(.Memory)}
 	defer secret.destroy(&access)
 
-	resp, failure := send(env, false, "users/me", "", access)
+	resp, failure := send(env, {http = .Get, path = "users/me"}, access)
 	defer transport.response_destroy(&resp)
 	f := classify_exchange(env, &resp, failure, token)
 	if f.status != .Ok {return f}
@@ -83,10 +101,11 @@ sign_in :: proc(env: ^Env, account, token: string, out: ^Sink) -> Fault {
 	if !labelled {return fault_of(.Memory)}
 
 	if stopped(env) {return fault_of(.Cancelled)}
-	_, stored := auth.put(env.store, SERVICE, account, {subject = label, scopes = READ_SCOPE, access = access, expires_at = 0})
+	scopes := write ? WRITE_SCOPE : READ_SCOPE
+	_, stored := auth.put(env.store, SERVICE, account, {subject = label, scopes = scopes, access = access, expires_at = 0})
 	if stored == .Memory {return fault_of(.Memory)}
 	if stored != .Ok {return fault_of(.Store_Failed)}
-	put(out, `{"account":`)
+	put(out, `{"access":"`, access_of(scopes), `","account":`)
 	quote(out, account)
 	put(out, `,"status":"ok","workspace":`)
 	quote(out, label)
@@ -117,7 +136,7 @@ accounts :: proc(env: ^Env, out: ^Sink) -> Fault {
 			}
 		}
 		if i > 0 {put(out, ",")}
-		put(out, `{"account":`)
+		put(out, `{"access":"`, st == .Ok ? access_of(summary.scopes) : "", `","account":`)
 		quote(out, name)
 		put(out, `,"state":"`, state, `","workspace":`)
 		quote(out, summary.subject)

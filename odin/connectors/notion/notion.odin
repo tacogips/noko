@@ -1,7 +1,8 @@
-// Reading Notion (docs/migration/noko-notion-read.md): one closed table of
-// read operations over the connector base. The host opens the store and the
-// HTTPS client. The token is in the Authorization header and in the stored
-// record, nowhere else, and no failure carries an address.
+// Reading and writing Notion (docs/migration/noko-notion-read.md and
+// noko-notion-write.md): closed tables of operations over the connector base.
+// The host opens the store and the HTTPS client. The token is in the
+// Authorization header and in the stored record, nowhere else, and no failure
+// carries an address. A token writes only after the user allowed it at sign-in.
 package connector_notion
 
 import auth "../auth"
@@ -21,6 +22,8 @@ MAX_BODY :: 16 * 1024 * 1024
 MAX_FILE :: 20 * 1024 * 1024
 MAX_PAGES :: 100
 READ_SCOPE :: "read" // stored in Grant.scopes
+WRITE_SCOPE :: "read write"
+MAX_PUBLISH :: 4 * 1024 * 1024 // argument text of publishPage
 
 @(private)
 MAX_ERROR_BODY :: 64 * 1024
@@ -66,6 +69,18 @@ Status :: enum u8 {
 	Unsupported,
 	Memory,
 	Cancelled,
+	Write_Not_Allowed,
+	File_Refused,
+	Files_Not_Allowed, // only inside failedUploads
+}
+
+// What a failed write left behind. None: a read, or a refusal before the store.
+Outcome :: enum u8 {
+	None,
+	Not_Sent,
+	Refused,
+	Unknown,
+	Partial,
 }
 
 // No pointer into request or response data, so it is copied freely.
@@ -78,6 +93,27 @@ Fault :: struct {
 	message_n:   int,
 	code:        [MAX_PROVIDER_CODE]u8, // Notion's error code: [a-z0-9_] only
 	message:     [MAX_PROVIDER_MESSAGE]u8, // Notion's message, cut at a rune boundary
+	outcome:     Outcome,
+	retryable:   bool, // running the same command again cannot repeat a change
+	detail:      string, // static text about the argument, or ""
+}
+
+// A Notion id held by value.
+Id :: struct {
+	n:    int,
+	text: [36]u8,
+}
+
+// Borrows id.
+id_text :: proc(id: ^Id) -> string {
+	return string(id.text[:id.n])
+}
+
+// False unless s is a Notion id.
+id_set :: proc(id: ^Id, s: string) -> bool {
+	if !uuid_ok(s) {return false}
+	id.n = copy(id.text[:], s)
+	return true
 }
 
 @(private)
@@ -169,12 +205,10 @@ operation_find :: proc(name: string) -> (Operation, bool) {
 	return {}, false
 }
 
-// The writes of the Rust version: known, and refused here.
+// The steps of the Rust version that never worked alone: known, and refused.
 write_name :: proc(name: string) -> bool {
 	switch name {
-	case "createAttachmentUpload", "sendAttachmentUpload", "createFileUpload", "sendFileUpload",
-	     "createPage", "ensurePagePath", "updatePage", "archivePage", "restorePage", "appendBlocks",
-	     "updateBlock", "deleteBlock", "updateMarkdown", "publishPage", "uploadLocalFile":
+	case "sendAttachmentUpload", "sendFileUpload":
 		return true
 	}
 	return false
@@ -206,21 +240,35 @@ exit_of :: proc(st: Status) -> (code: int, name: string) {
 	case .Unsupported:      return 1, "UNSUPPORTED"
 	case .Memory:           return 1, "MEMORY"
 	case .Cancelled:        return 130, "CANCELLED"
+	case .Write_Not_Allowed: return 4, "WRITE_NOT_ALLOWED"
+	case .File_Refused:     return 2, "FILE_REFUSED"
+	case .Files_Not_Allowed: return 2, "FILES_NOT_ALLOWED"
 	}
 	return 1, "STORE"
 }
 
 // Fixed text plus the account and argument names. s.failed reports a short write.
 message :: proc(s: ^Sink, f: ^Fault, account: string) {
+	status_message(s, f, account)
+	#partial switch f.outcome {
+	case .Unknown: put(s, " The change may have been made. Look in Notion before you try again.")
+	case .Partial: put(s, " Part of the work is already in Notion.")
+	}
+}
+
+@(private)
+status_message :: proc(s: ^Sink, f: ^Fault, account: string) {
 	switch f.status {
 	case .Ok:
 	case .Usage:
 		put(s, "Bad arguments. Run: noko notion --help")
 	case .Denied:
-		put(s, "This operation writes to Notion. noko notion only reads.")
+		put(s, "noko notion does not do this step alone. Use uploadLocalFile.")
 	case .Invalid_Argument:
 		if f.argument == "" {
 			put(s, "An argument does not fit the request.")
+		} else if f.detail != "" {
+			put(s, "Invalid ", f.argument, ": ", f.detail, ". Run: noko notion --help")
 		} else {
 			put(s, "Invalid ", f.argument, ". Run: noko notion --help")
 		}
@@ -233,7 +281,9 @@ message :: proc(s: ^Sink, f: ^Fault, account: string) {
 	case .Store_Failed:
 		put(s, "The credential store or the record of the account \"", account, "\" is not usable. To remove a damaged record run: noko notion auth logout --account ", account)
 	case .Forbidden:
-		put(s, "Notion refused. The integration lacks the capability for this, for example reading comments.")
+		put(s, "Notion refused. The integration lacks the capability for this")
+		if f.outcome == .None {put(s, ", for example reading comments")}
+		put(s, ".")
 	case .Not_Found:
 		put(s, "Notion did not find it. Share the page or database with the integration of the account \"", account, "\", then try again.")
 	case .Refused:
@@ -264,5 +314,11 @@ message :: proc(s: ^Sink, f: ^Fault, account: string) {
 		put(s, "Out of memory.")
 	case .Cancelled:
 		put(s, "Cancelled.")
+	case .Write_Not_Allowed:
+		put(s, "The account \"", account, "\" may only read. Run: noko notion auth login --account ", account, " --allow-write")
+	case .File_Refused:
+		put(s, "The file cannot be uploaded. It must be a file of 1 byte to 20 MiB below an allowed folder. See --allow-files.")
+	case .Files_Not_Allowed:
+		put(s, "Local files are not allowed. Use --allow-files DIR.")
 	}
 }

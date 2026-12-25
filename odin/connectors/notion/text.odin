@@ -210,20 +210,36 @@ value_end :: proc "contextless" (s: string, at: int) -> int {
 	return len(s)
 }
 
+// The member of a compact object that starts at at^ (begin with 1). name is
+// the text between the quotes. Both are borrowed from object.
+members_next :: proc(object: string, at: ^int) -> (name, value: string, ok: bool) {
+	i := at^
+	if i < 0 || i >= len(object) || object[i] != '"' {return "", "", false}
+	end := string_end(object, i)
+	if end >= len(object) || object[end] != ':' {return "", "", false}
+	after := value_end(object, end + 1)
+	at^ = after < len(object) && object[after] == ',' ? after + 1 : len(object)
+	return object[i + 1:end - 1], object[end + 1:after], true
+}
+
+// The element of a compact array that starts at at^ (begin with 1). Borrowed.
+elements_next :: proc(array: string, at: ^int) -> (value: string, ok: bool) {
+	i := at^
+	if i < 0 || i >= len(array) || array[i] == ']' {return "", false}
+	after := value_end(array, i)
+	at^ = after < len(array) && array[after] == ',' ? after + 1 : len(array)
+	return array[i:after], true
+}
+
 // The text of one member of a compact object (compact's output). Borrowed.
 member :: proc(object, name: string) -> (value: string, ok: bool) {
 	if len(object) < 2 || object[0] != '{' {return "", false}
-	i := 1
-	for i < len(object) && object[i] == '"' {
-		end := string_end(object, i)
-		if end >= len(object) || object[end] != ':' {break}
-		key := object[i + 1:end - 1]
-		after := value_end(object, end + 1)
-		if key == name {return object[end + 1:after], true}
-		if after >= len(object) || object[after] != ',' {break}
-		i = after + 1
+	at := 1
+	for {
+		key, found, more := members_next(object, &at)
+		if !more {return "", false}
+		if key == name {return found, true}
 	}
-	return "", false
 }
 
 // 32 hex digits, or the same with hyphens after 8, 12, 16 and 20 of them.

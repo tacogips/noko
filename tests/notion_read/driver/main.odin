@@ -3,7 +3,7 @@
 // configuration.
 //
 // usage: driver <config.json> cli <noko notion arguments>...
-//        driver <config.json> put <account>        (token on standard input)
+//        driver <config.json> put <account> [write]        (token on standard input)
 package main
 
 import "base:runtime"
@@ -68,7 +68,7 @@ main :: proc() {
 	if err != nil || json.unmarshal(data, &config) != nil {die("config")}
 
 	if os.args[2] == "put" {
-		if len(os.args) != 4 {die("usage")}
+		if len(os.args) != 4 && !(len(os.args) == 5 && os.args[4] == "write") {die("usage")}
 		account := os.args[3]
 		store, st := auth.open(config.root, true)
 		if st != .Ok {die(auth.status_text(st))}
@@ -76,7 +76,7 @@ main :: proc() {
 		if !made {die("secret")}
 		_, stored := auth.put(&store, notion.SERVICE, account, {
 			subject = strings.concatenate({"Workspace of ", account}),
-			scopes = notion.READ_SCOPE,
+			scopes = len(os.args) == 5 ? notion.WRITE_SCOPE : notion.READ_SCOPE,
 			access = access,
 		})
 		if stored != .Ok {die(auth.status_text(stored))}

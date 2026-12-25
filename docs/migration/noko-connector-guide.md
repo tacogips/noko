@@ -84,6 +84,8 @@ defer transport.response_destroy(&resp)
 
 The refresh callback gets the stored `Grant`, posts to the token endpoint through `transport` and fills `Refreshed` with new secrets, which the store takes over. Return `.Rejected` when the service refuses the grant (the account then needs a new sign-in), `.Failed` for anything temporary.
 
+A service that says with 429 that it did not carry a request out: set `repeat_refused` on a write and give it `attempts`. It is then sent again after 429 only, whatever the method, never after a lost connection or a 5xx.
+
 **On 401:** call `acquire` once more with `rejected = lease.generation`, send once more, then stop.
 
 ## Paging, downloading, sending
