@@ -991,7 +991,7 @@ test_run_validates_every_grant_field_before_any_effect :: proc(t: ^testing.T) {
 		{executable = "/c", working_dir = "/w", home = "/\xe2\x82"},
 		{executable = "/c", working_dir = "/w", home = "/h", model = "-x"},
 		{executable = "/c", working_dir = "/w", home = "/h", model = "a b"},
-		{executable = "/c", working_dir = "/w", home = "/h", model = ".x"},
+		{executable = "/c", working_dir = "/w", home = "/h", model = "a\x7f"},
 		{executable = over_exe, working_dir = "/w", home = "/h"},
 		{executable = "/c", working_dir = over_dir, home = "/h"},
 		{executable = "/c", working_dir = "/w", home = over_home},

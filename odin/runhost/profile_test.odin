@@ -324,7 +324,7 @@ test_historical_claude_model_is_inspect_only :: proc(t: ^testing.T) {
 	bad := [?]Row {
 		{1, 1, 1, "bad model"},
 		{1, 1, 1, ""},
-		{2, 2, 1, "a/b"},
+		{2, 2, 1, "a b"},
 		{1, 1, 0, "claude-sonnet-5-5"},
 		{1, 2, 1, "claude-sonnet-5-5"},
 	}
@@ -418,4 +418,32 @@ test_historical_inspection_keeps_canonical_order :: proc(t: ^testing.T) {
 	_, strict = profile_manifest_decode(buf[:n])
 	_, ok = profile_manifest_inspect(buf[:n])
 	testing.expect(t, !strict && !ok, "reordered entries")
+}
+
+@(test)
+profile_model_of_256_bytes_round_trips :: proc(t: ^testing.T) {
+	long: [256]u8
+	for &b in long {b = 'm'}
+	long[0], long[1] = 'v', '/'
+	c, _ := ms.catalog_make({.Claude}, .Claude)
+	g := pgrant(.Claude)
+	g.model = string(long[:])
+	fp, fok := profile_fingerprint(g)
+	testing.expect(t, fok)
+	fps := [1][32]u8{fp}
+	models := [1]string{g.model}
+	m, ok := profile_manifest_make_models(c, fps[:], models[:])
+	testing.expect(t, ok)
+	encoded: [PROFILE_MANIFEST_MAX]u8
+	n := profile_manifest_encode(m, encoded[:])
+	got, dok := profile_manifest_decode(encoded[:n])
+	testing.expect(t, n > 256 && dok, "decodes")
+	model, mok := profile_manifest_model(&got, 0)
+	testing.expect(t, mok && len(model) == 256 && model == string(long[:]), "256 equal bytes")
+
+	other := long
+	other[255] = 'n'
+	g.model = string(other[:])
+	changed, cok := profile_fingerprint(g)
+	testing.expect(t, cok && changed != fp, "the last byte is bound")
 }

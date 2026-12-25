@@ -73,7 +73,7 @@ must re-check each one and stop if any no longer holds.
 12. Pin `421561a` (was `f7aadba`). `open` refuses, before copying anything, a
     `working_dir` of 1024 bytes or more (`PATH_MAX_BYTES`) and an environment or
     argument vector whose total storage passes 128 KiB (`ARG_ENV_BYTES_LIMIT`) or 256
-    entries. The argv budget assumes the longest model (128 bytes). `open` then
+    entries. The argv budget assumes the longest model (256 bytes). `open` then
     requires that the working directory exists, is a directory and is searchable.
     Each failure is `.InvalidParams`. A missing absolute executable is not checked
     at open: `posix_spawn` fails in `prompt` with `.Process`, code `ENOENT` (2).
@@ -262,7 +262,7 @@ calls. Checks run in this order and the first failure decides the reason.
 | 9 | `step.tools == .NoTools` | `Tools_Unavailable` |
 | 10 | `step.requested == {}` | `Unsupported_Feature` |
 | 11 | Prompt nonblank under both Miko's ASCII `is_blank` and the Claude driver's Unicode `strings.trim_space` (allocation free), valid UTF-8, no NUL. `len(prompt) + len(system_prompt) <= 1 048 576`. System prompt valid UTF-8, no NUL | `Invalid_Prompt` |
-| 12 | Model empty, or 1..=128 ASCII bytes matching `[A-Za-z0-9][A-Za-z0-9._:-]*` | `Invalid_Model` |
+| 12 | Model empty, or 1..=256 visible ASCII bytes not starting with `-` | `Invalid_Model` |
 | 13 | Executable starts with `/`, at most 4096 bytes, valid UTF-8, no NUL | `Invalid_Executable` |
 | 14 | Working directory starts with `/`, at most 1023 bytes (Miko fact 12), valid UTF-8, no NUL | `Invalid_Working_Dir` |
 | 15 | Every `launch.env` name is one of `PATH`, `HOME`, `TMPDIR`, `LANG`, `LC_ALL` | `Environment_Not_Allowed` |
@@ -281,7 +281,7 @@ Decisions worth a reviewer's attention:
   refuses instead of dropping.
 * Checks 13, 14 and 16 keep every admitted launch inside Miko's open-time storage
   budget (fact 12): an executable of at most 4096 bytes, five entries of at most
-  4096-byte values and the fixed argv with a 128-byte model total well under
+  4096-byte values and the fixed argv with a 256-byte model total well under
   128 KiB and 256 entries. A working directory of 1024 bytes or more is refused here
   instead of becoming a `Driver_Rejected` after a dispatch.
 * An `Authorization` is not thread safe. The host serializes use of one value. A

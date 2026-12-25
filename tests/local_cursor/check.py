@@ -301,7 +301,7 @@ def rejection_cases(label, binary, root, child):
     mismatch = list(base)
     mismatch[mismatch.index("--grant-model") + 1] = "composer-other"
     expect_rejected(f"{label} grant mismatch", binary, case, mismatch)
-    for bad in ("", "a:b", "-a", "a b", "a/b", "é", "a" * 129):
+    for bad in ("", "-a", "a b", "a\tb", "a\x7f", "é", "a" * 257):
         expect_rejected(f"{label} model {bad[:8]!r}", binary, case, case.argv(model=bad))
     for bad in ("0", "01", "86399001", "-1", "1e3", ""):
         expect_rejected(f"{label} deadline {bad!r}", binary, case, case.argv() [:-2] + ["--deadline-ms", bad, "--", "x"])
@@ -432,11 +432,11 @@ def rejection_cases(label, binary, root, child):
                    f"{label} help: exit {proc.returncode}")
         else:
             expect(proc.returncode == 2, f"{label} {argv[-1]}: exit {proc.returncode}")
-    # A bounded model name of exactly 128 bytes launches once.
-    long_model = "m" * 128
+    # A bounded model name of exactly 256 bytes launches once.
+    long_model = "m" * 256
     ok = fresh()
     code, out, err = run(binary, ok.argv(model=long_model))
-    expect(code == 0 and ok.launches() == 1, f"{label} model of 128 bytes: exit {code}")
+    expect(code == 0 and ok.launches() == 1, f"{label} model of 256 bytes: exit {code}")
 
 
 def acp_separation(label, binary, root, child):

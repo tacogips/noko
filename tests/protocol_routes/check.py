@@ -36,7 +36,7 @@ PROFILES = {
     "opencode-acp": ("opencode/model-3", ""),
     "muse-acp": ("muse-model.4", ""),
 }
-BAD_DEFAULT = {"pi-rpc": "pi", "cursor-acp": "", "kiro-acp": "", "opencode-acp": "opencode", "muse-acp": "muse"}
+BAD_DEFAULT = {"pi-rpc": "pi", "cursor-acp": "", "kiro-acp": "", "opencode-acp": "open code", "muse-acp": "mu se"}
 
 
 def fail(message):
@@ -283,7 +283,7 @@ def negative_args(binary, root, label):
             "empty model": dict(replace={"--model": "", "--grant-model": ""}),
             "default sentinel": dict(replace={"--model": BAD_DEFAULT[profile], "--grant-model": BAD_DEFAULT[profile]}),
             # Only pi needs a provider/model shape; the ACP routes take any visible text.
-            **({"slash model": dict(replace={"--model": "a//b", "--grant-model": "a//b"})} if profile == "pi-rpc" else {}),
+            **({"slash model": dict(replace={"--model": "a/", "--grant-model": "a/"})} if profile == "pi-rpc" else {}),
             "alias model": dict(replace={"--model": "-" + model, "--grant-model": "-" + model}),
             "relative executable": dict(replace={"--executable": "peer"}),
             "unclean workdir": dict(replace={"--workdir": "PLACEHOLDER/../x"}),

@@ -8,6 +8,7 @@ package adapter
 // `result_text`, moved out of the Miko outcome. Pair every run_step with
 // free_step_outcome using the same allocator.
 
+import pm "../profilemodels"
 import "core:mem"
 import agent "../../vendor/miko/agent"
 
@@ -412,7 +413,8 @@ MAX_EVENTS :: 16_777_216
 
 MAX_PROMPT_BYTES :: 1_048_576
 MAX_IDENTITY_BYTES :: 256
-MAX_MODEL_BYTES :: 128
+MAX_MODEL_BYTES :: pm.MAX_BYTES
+#assert(MAX_MODEL_BYTES == agent.MODEL_LIMIT)
 MAX_EXECUTABLE_BYTES :: 4096
 MAX_WORKING_DIR_BYTES :: 1023
 MAX_ENV_VALUE_BYTES :: 4096

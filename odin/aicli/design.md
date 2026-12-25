@@ -192,7 +192,7 @@ Consequences taken from the actual `cliargs.parse`:
 
 - `--claude`, `--workdir`, `--home`: must be nonempty and start with `/`.
 - `--model`: must be nonempty. Character set and length are the adapter's
-  (`[A-Za-z0-9][A-Za-z0-9._:-]*`, at most 128 bytes).
+  (visible ASCII, not starting with `-`, at most 256 bytes).
 - `--deadline-ms`: 1 to 8 ASCII digits, first digit not `0`, value at most
   `adapter.MAX_DEADLINE_MS` (86 399 000). No sign, space, or suffix. Eight
   digits cannot overflow `u64`. Default `DEFAULT_DEADLINE_MS :: 300_000`.

@@ -134,7 +134,7 @@ body :: proc(a: mem.Allocator) {
 	case "model_mismatch":
 		step.model = "composer-other"
 	case "model_colon":
-		step.model = "a:b"
+		step.model = "a b"
 	case "effort":
 		step.effort = .None
 	case "tools":

@@ -5,30 +5,29 @@ import agent "../../vendor/miko/agent"
 
 @(test)
 admission_model_ascii_grammar :: proc(t: ^testing.T) {
- for model in ([3]string{"a", "Z09._:-", "model-1"}) {
+ for model in ([5]string{"a", "Z09._:-", "model-1", ".model", "model/name@1[x]"}) {
   testing.expect(t, valid_model(model))
  }
- for model in ([7]string{"", "-model", ".model", "model/name", "model\x00x", "modelé", "model\xff"}) {
+ for model in ([7]string{"", "-model", "model name", "model\x7f", "model\x00x", "modelé", "model\xff"}) {
   testing.expect(t, !valid_model(model))
  }
 }
 
-// The reviewed grammar defines the first and subsequent bytes separately.
+// The transport rule defines the first and subsequent bytes separately.
 // Check the complete byte alphabet, including invalid UTF-8, at both positions.
 @(test)
 admission_model_all_byte_positions :: proc(t: ^testing.T) {
  for n in 0..<256 {
   c := byte(n)
-  alnum := (n >= 48 && n <= 57) || (n >= 65 && n <= 90) || (n >= 97 && n <= 122)
-  suffix := alnum || n == 46 || n == 95 || n == 58 || n == 45
+  visible := n >= 0x21 && n <= 0x7e
   first := [1]byte{c}
   later := [2]byte{'a', c}
-  testing.expect(t, valid_model(string(first[:])) == alnum)
-  testing.expect(t, valid_model(string(later[:])) == suffix)
+  testing.expect(t, valid_model(string(first[:])) == (visible && c != '-'))
+  testing.expect(t, valid_model(string(later[:])) == visible)
  }
- at_limit: [128]byte
+ at_limit: [256]byte
  for &c in at_limit { c = 'a' }
- over_limit: [129]byte
+ over_limit: [257]byte
  for &c in over_limit { c = 'a' }
  testing.expect(t, valid_model(string(at_limit[:])))
  testing.expect(t, !valid_model(string(over_limit[:])))

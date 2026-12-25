@@ -40,8 +40,8 @@ protocol_auth :: proc(route: Route, model: string) -> Authorization {
 
 @(test)
 test_protocol_models :: proc(t: ^testing.T) {
-	valid_pi := []string{"openai/gpt-4o", "a/b", "A1.b_c-d:e/F2", "vendor/model:7", "a/-b"}
-	invalid_pi := []string{"", "pi", "gpt-4o", "a//b", "/a", "a/", "a/b/c", "-a/b", "a b/c", "a/b\n", "é/x", "muse", "opencode"}
+	valid_pi := []string{"openai/gpt-4o", "a/b", "A1.b_c-d:e/F2", "vendor/model:7", "a/-b", "a//b", "a/b/c"}
+	invalid_pi := []string{"", "pi", "gpt-4o", "/a", "a/", "-a/b", "a b/c", "a/b\n", "é/x", "muse", "opencode"}
 	for m in valid_pi {
 		testing.expectf(t, protocol_model_valid(.Pi_Rpc, m), "pi accepts %q", m)
 	}
@@ -55,9 +55,9 @@ test_protocol_models :: proc(t: ^testing.T) {
 		for m in ([]string{"", "-x", "a b", "é", "a\n"}) {
 			testing.expectf(t, !protocol_model_valid(route, m), "%v refuses %q", route, m)
 		}
-		// A route's own default sentinel is never a concrete choice.
-		testing.expect_value(t, protocol_model_valid(route, "muse"), route != .Muse_Acp)
-		testing.expect_value(t, protocol_model_valid(route, "opencode"), route != .OpenCode_Acp)
+		// A route's own word is an ordinary name.
+		testing.expect(t, protocol_model_valid(route, "muse"))
+		testing.expect(t, protocol_model_valid(route, "opencode"))
 	}
 	long := make([]u8, MAX_MODEL_BYTES + 1)
 	defer delete(long)
@@ -137,8 +137,8 @@ test_protocol_refusals_dispatch_nothing :: proc(t: ^testing.T) {
 			{"nul prompt", .Invalid_Prompt, proc(s: ^Step, l: ^Launch) { s.prompt = "a\x00b" }},
 			{"model default", .Invalid_Model, proc(s: ^Step, l: ^Launch) {
 				#partial switch s.route {
-				case .Muse_Acp: s.model = "muse"
-				case .OpenCode_Acp: s.model = "opencode"
+				case .Muse_Acp: s.model = "mu se"
+				case .OpenCode_Acp: s.model = "open code"
 				case .Pi_Rpc: s.model = "pi"
 				case: s.model = "-x"
 				}

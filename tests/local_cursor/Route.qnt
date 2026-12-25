@@ -67,9 +67,9 @@ module Route {
     else if (k == "prompt") { ...base, prompt: false }
     else if (k == "model_blank") { ...base, model: "", grant_model: "" }
     else if (k == "model_bad") { ...base, model: "bad model", grant_model: "bad model" }
-    else if (k == "model_colon") { ...base, model: "a:b", grant_model: "a:b" }
+    else if (k == "model_colon") { ...base, model: "a b", grant_model: "a b" }
     else if (k == "model_mismatch") { ...base, grant_model: "claude-4.5-sonnet" }
-    else if (k == "grant_model_bad") { ...base, grant_model: "a/b" }
+    else if (k == "grant_model_bad") { ...base, grant_model: "a b" }
     else if (k == "env") { ...base, env: true }
     else if (k == "exe_inside") { ...base, paths: "exe_inside" }
     else if (k == "exe_relative") { ...base, paths: "exe_relative" }

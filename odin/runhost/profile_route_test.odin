@@ -43,17 +43,17 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 	for id in protocol_ids {
 		_, ok := profile_model_resolve(id, "")
 		testing.expect(t, !ok, "an explicit profile never invents a model")
-		// Only a route's own default sentinel is refused.
+		// A route's own word is an ordinary name. Pi needs a slash.
 		#partial switch id {
 		case .Pi_Rpc:
 			_, ok = profile_model_resolve(id, "pi")
-			testing.expect(t, !ok, "sentinel refused")
+			testing.expect(t, !ok, "no slash")
 		case .Muse_Acp:
 			_, ok = profile_model_resolve(id, "muse")
-			testing.expect(t, !ok, "sentinel refused")
+			testing.expect(t, ok, "muse is a name")
 		case .OpenCode_Acp:
 			_, ok = profile_model_resolve(id, "opencode")
-			testing.expect(t, !ok, "sentinel refused")
+			testing.expect(t, ok, "opencode is a name")
 		}
 		for variant in 0 ..< 2 {
 			m := good_model(id, variant)
@@ -63,7 +63,7 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 		_, ok = profile_model_resolve(id, "bad model")
 		testing.expect(t, !ok, "space")
 		_, ok = profile_model_resolve(id, "a/b/c")
-		testing.expect(t, ok == (id != .Pi_Rpc), "two slashes are Pi's limit only")
+		testing.expect(t, ok, "two slashes")
 		long := [fr.MAX_MODEL_BYTES + 1]u8{}
 		for i in 0 ..< len(long) {
 			long[i] = 'a'
@@ -72,7 +72,7 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 		testing.expect(t, !ok, "over the bound")
 	}
 	_, ok := profile_model_resolve(.Pi_Rpc, "single")
-	testing.expect(t, !ok, "pi requires exactly one slash")
+	testing.expect(t, !ok, "pi requires a slash")
 	_, ok = profile_model_resolve(.Cursor_Acp, "vendor/model")
 	testing.expect(t, ok, "acp allows one slash")
 	for id in ([?]ms.Profile_ID{.Claude, .Codex, .Agy}) {
@@ -84,7 +84,9 @@ test_explicit_model_resolution_has_no_default_and_uses_the_adapter_grammar :: pr
 		testing.expect(t, !ok, "space")
 	}
 	_, ok = profile_model_resolve(.Claude, "vend/fake@1")
-	testing.expect(t, !ok, "the pinned Claude driver refuses a slash")
+	testing.expect(t, ok, "Claude takes any visible text")
+	_, ok = profile_model_resolve(.Claude, "vend fake")
+	testing.expect(t, !ok, "but no space")
 	_, ok = profile_model_resolve(.Agy, "vend/fake@1:free[x]")
 	testing.expect(t, ok, "Antigravity takes any visible text")
 }
@@ -250,8 +252,8 @@ test_parse_grant_model_grammar_and_refusals :: proc(t: ^testing.T) {
 	refuse(t, "detached", pre, []string{"--grant-model", "m", "--profile", "kiro-acp", "/x/k", "/p/k", "/f.json"})
 	claude := []string{"--store", "/r", "--run-id", "7", "--authorize-launch", "--workdir", "/w", "--default-profile", "claude"}
 	refuse(t, "new fixed run without a model", claude, []string{"--profile", "claude", "/x/c", "/p/c", "/f.json"})
-	refuse(t, "bad model on a fixed profile", claude, []string{"--profile", "claude", "/x/c", "/p/c", "--grant-model", "vend/fake", "/f.json"})
-	refuse(t, "sentinel", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "opencode-acp", "/x/o", "/p/o", "--grant-model", "opencode", "/f.json"})
+	refuse(t, "bad model on a fixed profile", claude, []string{"--profile", "claude", "/x/c", "/p/c", "--grant-model", "vend fake", "/f.json"})
+	refuse(t, "sentinel", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "opencode-acp", "/x/o", "/p/o", "--grant-model", "open code", "/f.json"})
 	refuse(t, "pi without slash", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "pi-rpc", "/x/p", "/p/p", "--grant-model", "noslash", "/f.json"})
 	refuse(t, "bad characters", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m x", "/f.json"})
 	refuse(t, "duplicate id with another model", pre, []string{"--profile", "kiro-acp", "/x/k", "/p/k", "--grant-model", "m", "--profile", "kiro-acp", "/x/k2", "/p/k2", "--grant-model", "n", "/f.json"})

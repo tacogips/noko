@@ -70,13 +70,13 @@ cursor_model_grammar :: proc(t: ^testing.T) {
 	for ok in ([?]string{"a", "composer-1.5", "gpt_5.5-fast", "A1._-"}) {
 		testing.expect(t, cursor_model_valid(ok), ok)
 	}
-	for bad in ([?]string{"", "-a", ".a", "_a", "a:b", "a/b", "a b", "é", "a\x00", "a\n"}) {
+	for bad in ([?]string{"", "-a", "a b", "a\tb", "a\x7f", "é", "a\x00", "a\n"}) {
 		testing.expect(t, !cursor_model_valid(bad), bad)
 	}
-	long: [129]u8
+	long: [257]u8
 	for &c in long { c = 'a' }
-	testing.expect(t, cursor_model_valid(string(long[:128])))
-	testing.expect(t, !cursor_model_valid(string(long[:129])))
+	testing.expect(t, cursor_model_valid(string(long[:256])))
+	testing.expect(t, !cursor_model_valid(string(long[:257])))
 }
 
 @(test)
@@ -114,7 +114,7 @@ cursor_admission_rows :: proc(t: ^testing.T) {
 	}
 	{ s := step; s.route = .Cursor_Acp; check(t, s, &auth, launch, .Authorization_Mismatch) }
 	{ s := step; s.model = "composer-2"; check(t, s, &auth, launch, .Authorization_Mismatch) }
-	{ s := step; s.model = "a:b"; check(t, s, &auth, launch, .Invalid_Model) }
+	{ s := step; s.model = "a b"; check(t, s, &auth, launch, .Invalid_Model) }
 	{ s := step; s.model = ""; check(t, s, &auth, launch, .Invalid_Model) }
 	{ s := step; s.permission = .Unspecified; check(t, s, &auth, launch, .Permission_Required) }
 	{ s := step; s.tools = .WebSearch; check(t, s, &auth, launch, .Tools_Unavailable) }

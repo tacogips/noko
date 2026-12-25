@@ -109,12 +109,12 @@ malformed_duplicate_deep_and_truncated :: proc(t: ^testing.T) {
 
 @(test)
 one_bad_id_refuses_all :: proc(t: ^testing.T) {
-	long := strings.repeat("a", 129, context.temp_allocator)
+	long := strings.repeat("a", 257, context.temp_allocator)
 	for id in ([]string{"", "has space", "-flag", `\u00e9`, `a\n`, long, strings.repeat("a", 2000, context.temp_allocator)}) {
 		body := strings.concatenate({`{"data":[{"id":"fine"},{"id":"`, id, `"}]}`}, context.temp_allocator)
 		refused(t, .OpenAI, .OpenAI_Api, body, .Bad_Model)
 	}
-	edge := strings.repeat("a", 128, context.temp_allocator)
+	edge := strings.repeat("a", 256, context.temp_allocator)
 	ok(t, .OpenAI, .OpenAI_Api, strings.concatenate({`{"data":[{"id":"`, edge, `"}]}`}, context.temp_allocator), {edge})
 	ok(t, .OpenAI, .OpenAI_Api, `{"data":[{"id":"twice"},{"id":"twice"}]}`, {"twice"})
 }

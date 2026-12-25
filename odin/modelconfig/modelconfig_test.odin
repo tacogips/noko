@@ -83,7 +83,7 @@ test_every_line_edit_of_a_required_file_is_refused :: proc(t: ^testing.T) {
 		"format=noko-models-1\nrevision=1\nroute=cursor\nsource=models-dev\nfetched=1\nmodel=a\n",
 		"format=noko-models-1\nrevision=1\nroute=openai\nsource=models-dev\nfetched=1\ndefault=a\nmodel=a\n",
 		"format=noko-models-1\nrevision=1\nroute=openai\ndefault=b\nsource=models-dev\nfetched=1\nmodel=a\n",
-		"format=noko-models-1\nrevision=1\nroute=codex\nuser=a/b\n",
+		"format=noko-models-1\nrevision=1\nroute=codex\nuser=a b\n",
 		"format=noko-models-1\nrevision=1\nroute=openrouter\nroute=codex\nuser=a\n",
 	}) {
 		_, w := parsed(bad)
@@ -108,8 +108,8 @@ test_bounds_at_limit_and_one_more :: proc(t: ^testing.T) {
 	_, why = apply_listing(&empty, .OpenAI, {source = .Models_Dev, models = names})
 	testing.expect_value(t, why, Reason.Too_Many)
 
-	long := strings.repeat("a", 129)
-	_, why = apply_user(&empty, .OpenAI, long[:128])
+	long := strings.repeat("a", 257)
+	_, why = apply_user(&empty, .OpenAI, long[:256])
 	testing.expect_value(t, why, Reason.None)
 	_, why = apply_user(&empty, .OpenAI, long)
 	testing.expect_value(t, why, Reason.Bad_Model)
@@ -120,7 +120,7 @@ test_bounds_at_limit_and_one_more :: proc(t: ^testing.T) {
 	// The fullest possible config, every route with the longest names, fits.
 	wide := make([]string, MAX_MODELS)
 	for i in 0 ..< len(wide) {
-		wide[i] = fmt.tprintf("%s%04d", long[:124], i)
+		wide[i] = fmt.tprintf("%s%04d", long[:252], i)
 	}
 	full := c
 	full.revision = 1
@@ -212,7 +212,7 @@ test_refused_listings_change_nothing :: proc(t: ^testing.T) {
 	}
 	rows := []Row {
 		{.Codex, {source = .Codex_App_Server, declared = "fake-absent", models = {"fake-a"}}, .Bad_Default},
-		{.Codex, {source = .Codex_App_Server, declared = "vend/a", models = {"vend/a"}}, .Bad_Default},
+		{.Gemini, {source = .Models_Dev, declared = "..", models = {".."}}, .Bad_Default},
 		{.Codex, {source = .Codex_App_Server, models = {}}, .Empty},
 		{.Codex, {source = .Codex_App_Server, models = {"bad model"}}, .Bad_Model},
 		{.Codex, {source = .Codex_App_Server, models = {"fake-a", "fake-a"}}, .Bad_Model},

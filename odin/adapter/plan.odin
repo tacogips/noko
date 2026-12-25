@@ -96,7 +96,7 @@ prompt_valid :: proc(prompt, system_prompt: string) -> bool {
 }
 
 model_valid :: proc(s: string) -> bool {
-	return len(s) == 0 || pm.valid(s, .Restricted)
+	return len(s) == 0 || pm.valid(s, .Open)
 }
 
 // The Antigravity (ACP) driver passes any text through, so only argv and wire
@@ -116,15 +116,12 @@ protocol_model_valid :: proc(route: Route, s: string) -> bool {
 	if !is_protocol_route(route) {
 		return false
 	}
-	if (route == .OpenCode_Acp && s == "opencode") || (route == .Muse_Acp && s == "muse") {
-		return false
-	}
 	return pm.valid(s, route == .Pi_Rpc ? pm.Rule.Pi : pm.Rule.Open)
 }
 
 // Model syntax of the Cursor CLI route, as the pinned driver takes it.
 cursor_model_valid :: proc "contextless" (s: string) -> bool {
-	return pm.valid(s, .Cursor)
+	return pm.valid(s, .Open)
 }
 
 // Pure path rule of a Cursor grant: four clean absolute paths under 1024 bytes,

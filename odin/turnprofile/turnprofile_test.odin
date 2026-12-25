@@ -28,14 +28,14 @@ model_grammar :: proc(t: ^testing.T) {
 		testing.expectf(t, !model_valid(p, ""), "%v", p)
 	}
 	testing.expect(t, !model_valid(.Gemini, ""))
-	testing.expect(t, !model_valid(.Gemini, "m:1"))
+	testing.expect(t, model_valid(.Gemini, "m:1"))
 	testing.expect(t, !model_valid(.Gemini, "m 1"))
 	testing.expect(t, !model_valid(.None, "m"))
-	long: [129]u8
+	long: [257]u8
 	for i in 0 ..< len(long) {
 		long[i] = 'a'
 	}
-	testing.expect(t, model_valid(.Anthropic, string(long[:128])))
+	testing.expect(t, model_valid(.Anthropic, string(long[:256])))
 	testing.expect(t, !model_valid(.Anthropic, string(long[:])))
 }
 
@@ -109,12 +109,15 @@ model_rejects_bytes_outside_grammar :: proc(t: ^testing.T) {
 	testing.expect(t, !model_valid(.OpenAi, "m\n"))
 	testing.expect(t, !model_valid(.OpenAi, "m\xc3\xa9"))
 	testing.expect(t, !model_valid(.OpenRouter, "a/b c"))
-	// Gemini puts the model in the request path: one safe segment only.
-	for bad in ([]string{"a/b", "/model", "vendor/", "a//b", "a/../b", "a/./b", "a\\b", ".", "..", "m@1", "m[x]"}) {
+	// Gemini puts the model in the request path as one encoded segment, so only
+	// a dot segment and the transport rule refuse a name.
+	for bad in ([]string{".", "..", "-m", "a b", "m\x7f"}) {
 		testing.expectf(t, !model_valid(.Gemini, bad), "%q", bad)
 	}
-	testing.expect(t, model_valid(.Gemini, ".hidden"))
-	slashes: [129]u8
+	for good in ([]string{"a/b", "/model", "vendor/", "a//b", "a/../b", "a/./b", "a\\b", "m@1", "m[x]", ".hidden"}) {
+		testing.expectf(t, model_valid(.Gemini, good), "%q", good)
+	}
+	slashes: [257]u8
 	for i in 0 ..< len(slashes) {
 		slashes[i] = '/'
 	}

@@ -235,4 +235,13 @@ input_bounds_are_enforced :: proc(t: ^testing.T) {
 		_, ok = parse_revision(bad)
 		testing.expect(t, !ok, bad)
 	}
+	long: [MAX_MODEL + 1]u8
+	for &b in long {b = 'm'}
+	long[MAX_MODEL - 1] = 'x'
+	text, fits := text_make(string(long[:256]))
+	testing.expect(t, fits && text_of(&text) == string(long[:256]), "256 bytes round trip")
+	_, fits = text_make(string(long[:257]))
+	testing.expect(t, !fits, "257 bytes refused")
+	testing.expect(t, valid_model(string(long[:256])) && !valid_model(string(long[:257])))
+	testing.expect(t, valid_label(string(long[:128])) && !valid_label(string(long[:129])))
 }

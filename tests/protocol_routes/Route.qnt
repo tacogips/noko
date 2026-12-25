@@ -45,20 +45,20 @@ module Route {
     "foreign_route", "grant_other_route"
   )
 
-  // The route's own default sentinel. Cursor and Kiro have none but the empty name.
+  // The name the model_default variant tries. Only an empty name means the
+  // provider's default, so the ACP routes get a refused one; pi has no slash.
   pure def default_of(route: str): str =
     if (route == "pi-rpc") "pi"
-    else if (route == "opencode-acp") "opencode"
-    else if (route == "muse-acp") "muse"
+    else if (route == "opencode-acp" or route == "muse-acp") "a b"
     else ""
 
-  // The concrete models of the finite domain that satisfy each route's grammar:
-  // Pi needs provider/model, an ACP profile takes any visible text, and a route's
-  // own default sentinel never qualifies.
+  // The concrete models of the finite domain that satisfy each route's rule:
+  // Pi needs text on both sides of the first slash, an ACP profile takes any
+  // visible text, its own word included.
   pure def model_ok(route: str, m: str): bool =
-    if (route == "pi-rpc") Set("openai/gpt-4o", "anthropic/claude-x").contains(m)
+    if (route == "pi-rpc") Set("openai/gpt-4o", "anthropic/claude-x", "a/b/c", "a//b").contains(m)
     else if (PROFILES.contains(route))
-      m != default_of(route) and Set("openai/gpt-4o", "gpt-4o", "a/b/c", "a//b", "pi").contains(m)
+      Set("openai/gpt-4o", "gpt-4o", "a/b/c", "a//b", "pi", "opencode", "muse").contains(m)
     else false
 
   pure def good_model(route: str): str = if (route == "pi-rpc") "openai/gpt-4o" else "gpt-4o"
@@ -89,7 +89,7 @@ module Route {
     else if (k == "model_mismatch") {
       ...base(r), grant_model: if (r == "pi-rpc") "anthropic/claude-x" else "openai/gpt-4o"
     }
-    else if (k == "grant_model_bad") { ...base(r), grant_model: "a//b" }
+    else if (k == "grant_model_bad") { ...base(r), grant_model: "a b" }
     else if (k == "env") { ...base(r), env: true }
     else if (k == "exe_inside") { ...base(r), paths: "exe_inside" }
     else if (k == "exe_relative") { ...base(r), paths: "exe_relative" }

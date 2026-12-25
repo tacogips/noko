@@ -805,7 +805,7 @@ theorem stream_fold_bounded (cap : Nat) (ns : List Nat) :
 
 /-- Worst-case JSON expansion of a `<= 65,536`-byte prompt (6x for control
 characters) plus protocol envelope (`<= 1,024` bytes, covering Claude's 81-byte
-envelope and Codex's `turn/start` + 128-byte model + 115-byte `Approved` schema)
+envelope and Codex's `turn/start` + a 256-byte model, at most 512 bytes in JSON, + 115-byte `Approved` schema)
 fits strictly within the 1 MiB (`1,048,576`-byte) driver frame cap. -/
 theorem prompt_worst_case_fits_frame (promptLen : Nat) (hp : promptLen ≤ MAX_PROMPT_BYTES) :
     6 * promptLen + 1024 < FRAME_CAP_BYTES := by
