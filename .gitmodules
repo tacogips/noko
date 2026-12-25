@@ -25,3 +25,6 @@
 [submodule "vendor/soko"]
 	path = vendor/soko
 	url = https://github.com/tacogips/soko.git
+[submodule "vendor/emaki"]
+	path = vendor/emaki
+	url = https://github.com/tacogips/emaki.git
