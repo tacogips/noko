@@ -38,6 +38,10 @@ DOWN = b"\x1b[B"
 NO_RUNS = "No runs yet. Start one with: noko run WORKFLOW"
 HINTS = "j/k move   Enter open   r refresh   / find   q quit"
 HELP = (b"noko tui\n  Lists your runs. Up/Down or j/k move   Enter open   b back   r refresh   / find   q quit\n"
+        b"noko tui --topics [SEND]   noko tui --topic SLUG [SEND]\n"
+        b"  Enter open   m write   Tab next line   c cancel a turn   b back   SEND: options of noko send\n"
+        b"noko tui --needs-you [GRANT]\n"
+        b"  Enter open   a yes   x no   b back   GRANT: grant of noko workflow continue\n"
         b"noko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   "
         b"Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel.\n")
 WAIT = 120

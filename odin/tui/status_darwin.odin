@@ -6,7 +6,7 @@ import tty "../../vendor/neko/tty"
 import host "../runhost"
 import input "../terminalinput"
 
-HELP :: "noko tui\n  Lists your runs. Up/Down or j/k move   Enter open   b back   r refresh   / find   q quit\nnoko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel."
+HELP :: "noko tui\n  Lists your runs. Up/Down or j/k move   Enter open   b back   r refresh   / find   q quit\nnoko tui --topics [SEND]   noko tui --topic SLUG [SEND]\n  Enter open   m write   Tab next line   c cancel a turn   b back   SEND: options of noko send\nnoko tui --needs-you [GRANT]\n  Enter open   a yes   x no   b back   GRANT: grant of noko workflow continue\nnoko tui --store ROOT --run-id ID\n  j/k move   r refresh   q quit   / find   Redirect output for a plain snapshot.\n  While finding: Enter select   Backspace erase   Ctrl-G cancel."
 
 PROMPT :: "Find> "
 
