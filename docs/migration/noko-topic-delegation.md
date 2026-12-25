@@ -46,6 +46,8 @@ Hostile replacement of the complete trusted history is outside scope.
 Use `noko specialist ACTION` for preview, delegate, renew, run, handover,
 release, resume and retry. Use `noko drone ACTION` for list, status, monitor,
 answer and cancel. Help must show the matching work review commands.
+(Without `--store` and `--topics`, `drone list`, `status` and `cancel` show the
+drones of `noko send`; see `noko-delegate-agents.md`.)
 Require `--store BOARD --topics POLICY --bot B --topic topic:SLUG`.
 Require `--task T --name NAME` except on list. Names are 1 to 32 lowercase
 ASCII letters, digits or hyphens beginning with a letter. Use canonical

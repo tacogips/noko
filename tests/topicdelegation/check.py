@@ -586,9 +586,13 @@ def help_and_usage():
         require(f"noko work {action} " in review, action)
     root = run(["--help"]).stdout.decode()
     require("noko.specialist " in root and "noko.drone " in root, "discovery")
-    for args in (["specialist"], ["specialist", "nope"], ["drone", "list"], ["drone", "list", "--bogus"],
+    for args in (["specialist"], ["specialist", "nope"], ["drone", "monitor"], ["drone", "list", "--bogus"],
                  ["specialist", "serve", "--generation", "1"]):
         require(run(args, 2).stdout == b"", args)
+    # `drone list` without a store lists the drones of `noko send`; it creates nothing.
+    before = sorted(str(p) for p in BASE.rglob("*"))
+    require(run(["drone", "list"]).stdout == b"", "drone list")
+    require(sorted(str(p) for p in BASE.rglob("*")) == before, "drone list wrote")
 
 
 with tempfile.TemporaryDirectory(dir=os.environ["RAVEN_RUN_DIR"]) as scratch:

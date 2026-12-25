@@ -42,6 +42,7 @@ import sessioncli "../../sessioncli"
 import meshcli "../../meshcli"
 import sessionsnapshot "../../sessionsnapshot"
 import webcli "../../webcli"
+import delegate "../../delegate"
 import sendcli "../../sendcli"
 import storagecli "../../storagecli"
 import specialistcli "../../specialistcli"
@@ -471,10 +472,12 @@ main :: proc() {
 		if len(args) >= 3 && args[1] == "specialist" {
 			if _, job := specialistcli.leaf_of(args[2]); job { os.exit(specialist_jobs_main(args[2:])) }
 		}
+		if args[1] == "drone" && delegate.drone_is_delegate(args[2:]) { os.exit(delegate_drone_main(args[2:])) }
 		os.exit(workcli.delegation_main(args[1], args[2:], nil, specialist_runner))
 	}
 	// Local instruction inbox: exact `send` only, before the fallback.
 	if len(args) >= 2 && args[1] == "send" {
+		if delegate.send_is_delegate(args[2:]) { os.exit(delegate_send_main(args[2:])) }
 		os.exit(sendcli.process_main(args[2:], nil, specialist_runner))
 	}
 	// The API server owns its cleanup before returning to os.exit.
