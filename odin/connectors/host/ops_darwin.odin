@@ -96,7 +96,7 @@ op_change :: proc(s: ^Store, kind: Change, route: int, a: Args, env: Env) -> (Sl
 		}
 	}
 	snap: Snapshot
-	defer snapshot_release(&snap, env.allocator)
+	defer snapshot_release(&snap)
 	if kind == .Activate {
 		if slot.state != .Inactive && slot.state != .Revoked {return slot, .Bad_State}
 		if a.generation != slot.generation {return slot, .Stale}
@@ -116,7 +116,8 @@ op_change :: proc(s: ^Store, kind: Change, route: int, a: Args, env: Env) -> (Sl
 		}
 		if g.input_cap > ce.input || g.output_cap > ce.output {return slot, .Limit}
 		w: Reason
-		snap, w = input_snapshot(a.dir, a.leaf, ce.input, s, cancel_of(env), env.allocator)
+		// The grant's own limit, so a narrower activation reads no more than it grants.
+		snap, w = input_snapshot(a.dir, a.leaf, g.input_cap, s, cancel_of(env), env.allocator)
 		if w != .None {return slot, w}
 		if snap.digest != a.content {return slot, .Target_Changed}
 		g.target = snap.target
@@ -175,8 +176,8 @@ Prepared :: struct {
 	now:     u64, // the trusted time this was prepared at
 }
 
-prepared_release :: proc(p: ^Prepared, a: runtime.Allocator) {
-	snapshot_release(&p.snap, a)
+prepared_release :: proc(p: ^Prepared) {
+	snapshot_release(&p.snap)
 }
 
 // Everything that can refuse without touching the target, then the target snapshot.
@@ -238,7 +239,7 @@ Resolution :: struct {
 op_resolve :: proc(s: ^Store, route: int, a: Args, env: Env) -> (Resolution, Reason) {
 	p, why := prepare(s, route, a, env)
 	if why != .None {return {}, why}
-	defer prepared_release(&p, env.allocator)
+	defer prepared_release(&p)
 	ctx := Invoke_Ctx {
 		env  = env,
 		last = p.now,
@@ -289,11 +290,13 @@ hook_dispatch :: proc(ctx: rawptr) -> Dispatch_Status {
 
 Invocation :: struct {
 	outcome:  Outcome,
-	envelope: []u8, // owned, only when confirmed
+	envelope: []u8, // a view of owner, only when confirmed
+	owner:    []u8, // the whole allocation, released by invocation_release
+	alloc:    runtime.Allocator, // owner's
 }
 
-invocation_release :: proc(i: ^Invocation, a: runtime.Allocator) {
-	if i.envelope != nil {delete(i.envelope, a)}
+invocation_release :: proc(i: ^Invocation) {
+	if i.owner != nil {delete(i.owner, i.alloc)}
 	i^ = {}
 }
 
@@ -303,7 +306,7 @@ invocation_release :: proc(i: ^Invocation, a: runtime.Allocator) {
 op_invoke :: proc(s: ^Store, route: int, a: Args, env: Env) -> (inv: Invocation, why: Reason) {
 	p, pw := prepare(s, route, a, env)
 	if pw != .None {return {}, pw}
-	defer prepared_release(&p, env.allocator)
+	defer prepared_release(&p)
 	ctx := Invoke_Ctx {
 		env     = env,
 		last    = p.now,
@@ -313,7 +316,7 @@ op_invoke :: proc(s: ^Store, route: int, a: Args, env: Env) -> (inv: Invocation,
 		input   = p.snap.bytes,
 		out_cap = p.req.output_cap,
 	}
-	defer result_release(&ctx.result, env.allocator)
+	defer result_release(&ctx.result)
 	hooks := Hooks {
 		ctx       = &ctx,
 		now       = hook_now,
@@ -377,6 +380,8 @@ op_invoke :: proc(s: ^Store, route: int, a: Args, env: Env) -> (inv: Invocation,
 		inv.outcome.confirmed = false
 		return inv, .Limit
 	}
+	inv.owner = buf
+	inv.alloc = env.allocator
 	inv.envelope = buf[:o.n]
 	return inv, .None
 }

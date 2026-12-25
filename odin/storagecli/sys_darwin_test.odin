@@ -83,6 +83,8 @@ unconfirmed_silence_closes_authority :: proc(t: ^testing.T) {
 	refused_setup_leaks_nothing(t)
 	no_start_without_confirmed_silence(t)
 	no_result_without_confirmed_silence(t)
+	the_put_body_is_owned_whole(t)
+	a_refused_allocation_is_not_a_bad_reply(t)
 }
 
 // The call without a deadline, on real descriptors.
@@ -611,5 +613,117 @@ no_result_without_confirmed_silence :: proc(t: ^testing.T) {
 			testing.expect_value(t, f, Failure{.Unknown_Mutation, .Cancelled})
 			testing.expect_value(t, drained(rig.ends[OUTPUT][0], shown[:]), "")
 		}
+	}
+}
+
+// The body array is handed over with its capacity, so its release has the size that
+// was allocated, and the byte over the ceiling is still refused.
+@(private = "file")
+the_put_body_is_owned_whole :: proc(t: ^testing.T) {
+	for row in ([]struct {
+		body:    string,
+		ceiling: int,
+		limit:   int, // allocations granted
+		want:    storage.Status,
+	}{
+		{"abc", 3, max(int), .Ok},
+		{"", 3, max(int), .Ok},
+		{"abc", 2, max(int), .Limit},
+		{"abc", 3, 0, .Unavailable},
+	}) {
+		input, caller: [2]posix.FD
+		if !testing.expect(t, posix.pipe(&input) == .OK, "pipe") {
+			return
+		}
+		defer posix.close(input[0])
+		if !testing.expect(t, posix.pipe(&caller) == .OK, "pipe") {
+			posix.close(input[1])
+			return
+		}
+		defer posix.close(caller[0])
+		defer posix.close(caller[1])
+		text := row.body
+		if len(text) > 0 {
+			testing.expect(t, posix.write(input[1], raw_data(text), c.size_t(len(text))) == len(text), "write")
+		}
+		posix.close(input[1])
+		s := sized_over(row.limit)
+		outer := context.allocator
+		context.allocator = sized_allocator(&s)
+		body, st := read_body(input[0], Channel{fd = caller[0]}, row.ceiling, deadline_after(time.Minute))
+		context.allocator = outer
+		testing.expectf(t, st == row.want, "%q under %d: %v", row.body, row.ceiling, st)
+		testing.expect_value(t, string(body[:]), row.want == .Ok ? row.body : "")
+		delete(body)
+		testing.expectf(t, s.live == 0 && s.wrong == 0, "%q: %d live, %d wrong", row.body, s.live, s.wrong)
+	}
+}
+
+// A list reply the host could not hold is its own failure. Only a malformed one is
+// the worker's.
+@(private = "file")
+a_refused_allocation_is_not_a_bad_reply :: proc(t: ^testing.T) {
+	rows := [?]storage.Entry{{key = "a/b", size = 1, etag = "e1"}, {key = "a/c", size = 22, etag = "e2"}}
+	frame := storage.encode_reply(storage.Reply{attempt = 1, generation = 3, verb = .List, target = "a/", status = .Ok, entries = rows[:]})
+	if !testing.expect(t, frame != nil) {
+		return
+	}
+	defer delete(frame)
+	// The last byte gone, with a header that agrees.
+	cut := make([]u8, len(frame) - 1)
+	defer delete(cut)
+	copy(cut, frame)
+	cut[3] = u8(len(cut) - storage.FRAME_HEADER)
+	want := storage.Expect{attempt = 1, generation = 3, verb = .List, target = "a/"}
+	entries := 2 * size_of(storage.Entry)
+
+	refusing := sized_over(max(int))
+	refusing.refuse_size, refusing.refuse_align = entries, align_of(storage.Entry)
+	rep, err := storage.decode_reply(frame, want, sized_allocator(&refusing))
+	testing.expect_value(t, err, storage.Wire_Error.No_Memory)
+	testing.expect_value(t, len(rep.entries), 0)
+	testing.expect(t, refusing.refused == 1 && refusing.live == 0, "the entries were not the refused request")
+	_, cerr := storage.decode_reply(cut, want)
+	testing.expect_value(t, cerr, storage.Wire_Error.Truncated)
+
+	for row in ([]struct {
+		name:   string,
+		frame:  []u8,
+		refuse: bool,
+		want:   Failure,
+	}{
+		{"whole", frame, false, {}},
+		{"refused entries", frame, true, {.Unavailable, .Ok}},
+		{"cut", cut, false, {.Protocol, .Ok}},
+	}) {
+		rig: Rig
+		rig_init(&rig, system_ops())
+		defer rig_destroy(&rig)
+		pid, ready := result_setup(&rig, row.frame)
+		if !testing.expect(t, ready, "setup") {
+			return
+		}
+		ch := taken_child(&rig)
+		ch.pid, ch.live = pid, true
+		script := Script{polls = QUIET, reads = QUIET}
+		grant_frame := [1]u8{'g'}
+		start := [1]u8{'s'}
+		rf := storage.Request_Frame{attempt = 1, req = ct_list_request("a/", 10)}
+		s := sized_over(max(int))
+		if row.refuse {
+			s.refuse_size, s.refuse_align = entries, align_of(storage.Entry)
+		}
+		outer := context.allocator
+		context.allocator = sized_allocator(&s)
+		f := exchange(&ch, grant_frame[:], nil, start[:], ct_grant(), rf,
+			deadline_after(time.Minute), Channel{fd = rig.ends[CALLER][0], poll = script_poll, read = script_read, ctx = &script},
+			Streams{-1, i32(rig.ends[OUTPUT][1]), -1})
+		context.allocator = outer
+		rig_close(&rig, &rig.ends[OUTPUT][1])
+		shown: [512]u8
+		text := drained(rig.ends[OUTPUT][0], shown[:])
+		testing.expectf(t, f == row.want, "%s: %v", row.name, f)
+		testing.expectf(t, (len(text) > 0) == (row.want == Failure{}), "%s: output %q", row.name, text)
+		testing.expectf(t, s.live == 0 && s.wrong == 0 && s.refused == (row.refuse ? 1 : 0), "%s: %d live, %d refused", row.name, s.live, s.refused)
 	}
 }

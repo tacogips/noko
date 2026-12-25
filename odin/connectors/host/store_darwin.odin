@@ -29,6 +29,8 @@ Fault :: enum u8 {
 	Rename_Ack, // the rename happened but reports failure
 	Dir_Sync, // after the rename
 	Readback, // acknowledgement readback fails
+	Stale_Errno, // errno holds an earlier failure when the directory is listed
+	List_Directory, // the listing fails after the dot entries
 }
 
 when FAULTS {
@@ -43,6 +45,11 @@ when FAULTS {
 	// stage name: after the stage is made, and before it is checked for the rename.
 	@(private)
 	stage_made, stage_written: proc(dir: i32, name: cstring)
+
+	// Each runs once in the next input snapshot, with the pinned input directory and
+	// the leaf: after the leaf is opened, and after the open file is described.
+	@(private)
+	input_opened, input_described: proc(dir: i32, name: cstring)
 }
 
 @(private)
@@ -106,11 +113,24 @@ dir_empty :: proc(fd: i32) -> (empty: bool, ok: bool) {
 	}
 	defer posix.closedir(d)
 	posix.rewinddir(d)
+	if fault_hit(.Stale_Errno) {fs_errno()^ = EIO}
+	dots := 0
 	for {
-		ent := posix.readdir(d)
-		if ent == nil {return true, true}
+		// readdir returns nil both at the end and on a failure; only errno tells.
+		fs_errno()^ = 0
+		ent: ^posix.dirent
+		if dots == 2 && fault_hit(.List_Directory) {
+			fs_errno()^ = EIO
+		} else {
+			ent = posix.readdir(d)
+		}
+		if ent == nil {
+			ended := fs_errno()^ == 0
+			return ended, ended
+		}
 		name := cstring(rawptr(&ent.d_name[0]))
 		if name != "." && name != ".." {return false, true}
+		dots += 1
 	}
 }
 

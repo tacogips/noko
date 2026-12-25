@@ -12,43 +12,57 @@ import catalog "../catalog"
 
 Handler_Result :: struct {
 	status: Dispatch_Status,
-	body:   []u8, // owned canonical result JSON object, nil unless status is .Ok
+	body:   []u8, // canonical result JSON object, a view of owner; nil unless status is .Ok
+	owner:  []u8, // the whole allocation, released by result_release
+	alloc:  runtime.Allocator, // owner's
 }
 
-// Calls per handler tag since process start. Tests assert actual counts.
-@(private)
-handler_calls: [catalog.Handler]u32
+// The handler entries of one observation. Only a test build installs or writes one,
+// so the product has no counter.
+when ODIN_TEST {
+	Handler_Probe :: struct {
+		calls: [catalog.Handler]u32,
+	}
 
-@(private)
-handler_call_count :: proc(tag: catalog.Handler) -> u32 {
-	return handler_calls[tag]
+	// lifetime: the observing test's, which uninstalls it before its frame ends.
+	// Thread local, so an observation sees only the calls of its own thread.
+	@(private, thread_local)
+	handler_probe: ^Handler_Probe
 }
 
 @(private)
-handler_calls_reset :: proc() {
-	handler_calls = {}
-}
-
-@(private)
-result_release :: proc(r: ^Handler_Result, a: runtime.Allocator) {
-	if r.body != nil {delete(r.body, a)}
+result_release :: proc(r: ^Handler_Result) {
+	if r.owner != nil {delete(r.owner, r.alloc)}
 	r^ = {}
 }
 
 // The only entry into a handler. Both release adapters reach it.
 @(private)
 run_handler :: proc(tag: catalog.Handler, name: string, input: []u8, out_cap: u64, a: runtime.Allocator) -> Handler_Result {
-	handler_calls[tag] += 1
+	when ODIN_TEST {
+		if handler_probe != nil {handler_probe.calls[tag] += 1}
+	}
 	switch tag {
 	case .Anydoc_Detect:
-		return handle_detect(name, input, a)
+		return bounded(handle_detect(name, input, a), out_cap)
 	case .Anydoc_Convert:
+		// Conversion bounds its Markdown, not the encoded object.
 		return handle_convert(name, input, out_cap, a)
 	case .Pdf_Info:
-		return handle_pdf(input, a)
+		return bounded(handle_pdf(input, a), out_cap)
 	case .None:
 	}
 	return {status = .Handler_Failed}
+}
+
+// Metadata results are bounded by the effective cap on their canonical bytes, before
+// anything is confirmed.
+@(private)
+bounded :: proc(r: Handler_Result, out_cap: u64) -> Handler_Result {
+	if r.status != .Ok || u64(len(r.body)) <= out_cap {return r}
+	over := r
+	result_release(&over)
+	return {status = .Limit}
 }
 
 @(private, rodata)
@@ -91,7 +105,7 @@ finish :: proc(o: ^Out, buf: []u8, a: runtime.Allocator) -> Handler_Result {
 		delete(buf, a)
 		return {status = .Handler_Failed}
 	}
-	return {status = .Ok, body = buf[:o.n]}
+	return {status = .Ok, body = buf[:o.n], owner = buf, alloc = a}
 }
 
 @(private)

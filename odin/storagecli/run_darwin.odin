@@ -142,9 +142,10 @@ read_grant_frame :: proc(fd: posix.FD, d: Deadline) -> (frame: []u8, st: storage
 }
 
 // Reads the put body to its end. One byte beyond the ceiling is read as a probe and
-// refused, so an oversized body fails before any child exists.
+// refused, so an oversized body fails before any child exists. The caller owns the
+// returned array, which is empty on every failure.
 @(private)
-read_body :: proc(fd: posix.FD, caller: Channel, ceiling: int, d: Deadline) -> (body: []u8, st: storage.Status) {
+read_body :: proc(fd: posix.FD, caller: Channel, ceiling: int, d: Deadline) -> (body: [dynamic]u8, st: storage.Status) {
 	buf: [dynamic]u8
 	chunk: [CHUNK]u8
 	for {
@@ -185,7 +186,7 @@ read_body :: proc(fd: posix.FD, caller: Channel, ceiling: int, d: Deadline) -> (
 			}
 		}
 		if eof {
-			return buf[:], .Ok
+			return buf, .Ok
 		}
 	}
 }
@@ -245,14 +246,17 @@ operate :: proc(a: Args, s: Streams) -> Failure {
 	if d := storage.admit(gf.grant, req); d != .Allow {
 		return Failure{storage.status_for(d), .Ok}
 	}
+	// The put body is owned until the exchange ends; body is its used part.
+	owned: [dynamic]u8
+	defer delete(owned)
 	body: []u8
-	defer delete(body)
 	if a.verb == .Put {
 		got, bst := read_body(posix.FD(s.in_fd), caller, storage.content_cap(gf.grant), dl)
 		if bst != .Ok {
 			return Failure{bst, .Ok}
 		}
-		body = got
+		owned = got
+		body = owned[:]
 		req.length = len(body)
 		if d := storage.admit(gf.grant, req); d != .Allow {
 			return Failure{storage.status_for(d), .Ok}
@@ -468,7 +472,8 @@ exchange :: proc(
 	}
 	rep, derr := storage.decode_reply(reply[:], expect)
 	if derr != .None {
-		return lost(verb, started, .Protocol)
+		// Only a malformed frame is the worker's fault.
+		return lost(verb, started, derr == .No_Memory ? .Unavailable : .Protocol)
 	}
 	defer storage.reply_destroy(&rep)
 	if rep.status != .Ok {

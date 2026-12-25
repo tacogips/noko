@@ -1864,6 +1864,29 @@ def worker_list_replies_are_validated_against_the_request(c):
          "no progress past the request cursor")
 
 
+# The bound replies a worker can fall back to when it cannot encode a success, as
+# (status, cause), with what the host must print for each after the start.
+FALLBACKS = {
+    (11, 8): (1, b"", fl("unknown-mutation", "protocol")),
+    (8, 0): (1, b"", fl("protocol")),
+}
+
+
+def worker_fallback_replies_keep_their_uncertainty(c):
+    """Only the reply itself says whether a mutation is uncertain. It passes unchanged."""
+    for verb in ("put", "delete"):
+        seen = {}
+        for (status, cause), want in FALLBACKS.items():
+            fx, t, h = fixture_run(c, {"mode": "reply", "status": status, "cause": cause, "exit": 1}, verb)
+            seen[status, cause] = h.run().triple()
+            what = "fallback (%d, %d) on %s" % (status, cause, verb)
+            c.ok(os.path.exists(fx.path("started")), what + ": the start frame was not read")
+            c.eq(seen[status, cause], want, what)
+            c.ok(fx.spawned() and pid_dead(fx.pid()), what + ": worker not reaped")
+        # A double that demotes only (11, 8) prints what (8, 0) prints, and must fail.
+        c.ok(seen[8, 0] != FALLBACKS[11, 8], verb + ": a demoted fallback passes")
+
+
 @case
 def worker_failures_are_classified_and_redacted(c):
     secret = "/Users/someone/secret token=abc123\n"
@@ -1904,6 +1927,7 @@ def worker_failures_are_classified_and_redacted(c):
         c.eq(h.run().triple(), (1, b"", fl("cleanup-failed", "storage")), "cleanup failed " + verb)
         fx, t, h = fixture_run(c, {"mode": "reply", "status": 11, "cause": 5, "exit": 1}, verb)
         c.eq(h.run().triple(), (1, b"", fl("unknown-mutation", "cancelled")), "unknown mutation " + verb)
+    worker_fallback_replies_keep_their_uncertainty(c)
     # A worker that ignores the stop request is killed after the grace period.
     fx, t, h = fixture_run(c, {"mode": "hang", "ignore_term": True}, "put")
     h.run_async()

@@ -18,6 +18,7 @@ import re
 import subprocess
 import sys
 import time
+import tomllib
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin" / "storage"
@@ -61,8 +62,10 @@ LEAN_CONTROLS = {
               "simpa [admitNoBound] using h"),
 }
 STANDARD_AXIOMS = {"propext", "Classical.choice", "Quot.sound"}
-# One `#print axioms` message. Lean wraps a long list over several lines.
-AXIOM_REPORT = re.compile(r"'([\w.'?!]+)'\s+(?:depends\s+on\s+axioms:\s*\[([^\[\]]*)\]|does\s+not\s+depend\s+on\s+any\s+axioms)")
+# One `#print axioms` message. Lean wraps a long list over several lines. The report ends
+# its line, so only blanks may follow it.
+AXIOM_REPORT = re.compile(r"'([\w.'?!]+)'\s+(?:depends\s+on\s+axioms:\s*\[([^\[\]]*)\]|does\s+not\s+depend\s+on\s+any\s+axioms)"
+                          r"(?=[ \t\r]*(?:\n|\Z))")
 AXIOM_PHRASE = re.compile(r"depends\s+on\s+axioms|does\s+not\s+depend\s+on\s+any\s+axioms")
 
 
@@ -92,6 +95,14 @@ def axiom_controls():
     listed = "info: x.lean:3:0: 'Storage.second' depends on axioms: [propext]\n"
     complete = clean + wrapped + listed
     require(axiom_problems(complete, theorems) == [], "axiom control: a complete reordered report was refused")
+    accepted = {
+        "prefixed": "".join(f"x.lean:{n}:0: " + line for n, line in enumerate((clean, wrapped, listed))),
+        "CRLF": complete.replace("\n", "\r\n"),
+        "trailing blank": complete.replace("\n", " \t\n"),
+        "no final newline": complete[:-1],
+    }
+    for name, text in accepted.items():
+        require(axiom_problems(text, theorems) == [], f"axiom control: the {name} report was refused")
     refused = {
         "empty": "",
         "missing": clean + wrapped,
@@ -103,9 +114,54 @@ def axiom_controls():
         "leading separator": complete.replace("[propext]", "[,propext]"),
         "trailing separator": complete.replace("[propext]", "[propext,]"),
         "empty list": complete.replace("[propext]", "[]"),
+        "extra bracket": complete.replace("[propext]", "[propext]]"),
+        "text after a list": complete.replace("[propext]", "[propext] junk"),
+        "text after no axioms": complete.replace("any axioms\n", "any axioms, mostly\n"),
+        "second report on a line": complete.replace("any axioms\n", "any axioms "),
     }
     for name, text in refused.items():
         require(axiom_problems(text, theorems) != [], f"axiom control: the {name} report was accepted")
+
+
+# The unit suite of odin/storage has this many tests. Stated here on its own so that a
+# registration added or lost shows against it.
+STORAGE_TESTS = 23
+TERMINAL_CODES = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def unit_problems(text, count):
+    """Requires one complete summary of `count` tests, every one of them successful."""
+    summaries = re.findall(r"Finished \d+ tests? in [^\n]*", TERMINAL_CODES.sub("", text))
+    if len(summaries) != 1:
+        return [f"{len(summaries)} test summaries"]
+    wanted = rf"Finished {count} tests? in \S+ All tests were successful\.\s*"
+    return [] if re.fullmatch(wanted, summaries[0]) else [f"not {count} successful tests: {summaries[0]}"]
+
+
+def task_problems(script):
+    """The enclosing task leaves the clean storage suite to this gate, which runs it once."""
+    again = re.findall(r"^.*\bodin test odin/storage(?![\w/-]).*$", script, re.M)
+    return [f"the storage suite is run a second time: {line.strip()}" for line in again]
+
+
+def unit_controls(script):
+    """Both readers against saved text, without a compiler."""
+    good = "[INFO ] starting\nFinished 23 tests in 1.2ms. All tests were successful.\n"
+    require(unit_problems(good, 23) == [], "unit control: a complete summary was refused")
+    refused = {
+        "absent": "",
+        "incomplete": "Finished 23 tests in 1.2ms.\n",
+        "fewer": good.replace("23", "22"),
+        "more": good.replace("23", "24"),
+        "skipped": "Finished 22 tests in 1.2ms. 1 test was left undone.\n",
+        "failed": "Finished 23 tests in 1.2ms. 1 test failed.\n",
+        "doubled": good + good,
+    }
+    for name, text in refused.items():
+        require(unit_problems(text, 23) != [], f"unit control: the {name} evidence was accepted")
+    require(task_problems(script + '\nout=$(odin test odin/storage -vet -o:"$mode")') != [],
+            "unit control: a second clean run was accepted")
+    require(task_problems("odin test odin/storagecli -vet") == [], "unit control: the host CLI suite was refused")
 
 
 def run(label, cmd, expect=(0,), timeout=1800):
@@ -182,15 +238,23 @@ for name, (theorem, stmt, tactic) in LEAN_CONTROLS.items():
     hit = theorem in out or any(int(n) >= line for n in re.findall(rf"{name}\.lean:(\d+)", out))
     require(ok and hit, f"the {name} control did not fail on {theorem}")
 
-# 3. Native unit tests in both optimization modes with a counted total.
-expected_tests = sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
-require(expected_tests >= 6, "fewer unit tests than the checked-in set")
+# 3. Native unit tests, the one clean compile and run of each mode, with the registrations
+# and the total both held to the fixed count.
+registered = sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
+require(registered == STORAGE_TESTS, f"{registered} registered storage tests, not {STORAGE_TESTS}")
+task = tomllib.loads((ROOT / "mise.toml").read_text())["tasks"]["verify:storage-soko"]["run"]
+problems = task_problems(task)
+require(not problems, "; ".join(problems))
+unit_controls(task)
+commands = []
 for mode in check_modes.select(("none", "speed")):
-    ok, out = run(f"unit-{mode}", ["odin", "test", "odin/storage", "-vet", f"-o:{mode}", ATTR,
-                                   "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                   f"-out:{RUN}/unit-{mode}"])
-    require(ok and re.search(rf"Finished {expected_tests} tests", out) is not None,
-            f"unit-{mode} did not run exactly {expected_tests} tests")
+    command = ["odin", "test", "odin/storage", "-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
+               "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-out:{RUN}/unit-{mode}"]
+    commands.append(f"{mode}: {' '.join(command)}")
+    ok, out = run(f"unit-{mode}", command)
+    problems = unit_problems(out, STORAGE_TESTS)
+    require(ok and not problems, f"unit-{mode}: {'; '.join(problems)}")
+(RUN / "unit-commands.txt").write_text("\n".join(commands) + "\n")
 
 # 4. Schema agreement of the model, the replay and the production decision names.
 model_text = (PKG / "model.qnt").read_text()

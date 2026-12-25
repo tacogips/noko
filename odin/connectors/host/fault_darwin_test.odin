@@ -138,6 +138,77 @@ when FAULTS {
 		}
 	}
 
+	@(private = "file")
+	replace_input :: proc(dir: i32, name: cstring) {
+		_ = posix.renameat(posix.FD(dir), "next.csv", posix.FD(dir), name)
+	}
+
+	@(private = "file")
+	link_input :: proc(dir: i32, name: cstring) {
+		_ = posix.linkat(posix.FD(dir), name, posix.FD(dir), "hard.csv", {})
+	}
+
+	// A replacement on either side of the first description of the open file is a
+	// changed target. A second name for it stays a refusal.
+	@(test)
+	a_replaced_input_is_a_changed_target_not_a_link :: proc(t: ^testing.T) {
+		csv := "name,value\nalpha,42\n"
+		content := transmute([]u8)csv
+		Row :: struct {
+			name:      string,
+			described: bool,
+			hook:      proc(dir: i32, name: cstring),
+			want:      Reason,
+		}
+		for row in ([]Row {
+			{"replaced before the description", false, replace_input, .Target_Changed},
+			{"replaced after it", true, replace_input, .Target_Changed},
+			{"linked a second time", false, link_input, .Unsafe},
+		}) {
+			lab: Lab
+			lab_make(t, &lab)
+			fk := new_fake()
+			env := fake_env(&fk, context.allocator)
+			testing.expect(t, write_file(lab.input, "a.csv", content, 0o600))
+			a := bring_up(t, &lab, 1, 2, "a.csv", content, BASE_TIME + 3600, env)
+			testing.expect(t, write_file(lab.input, "next.csv", content, 0o600))
+			probe: Handler_Probe
+			outer := observe(&probe)
+			// Set only now: activation takes a snapshot too.
+			if row.described {input_described = row.hook} else {input_opened = row.hook}
+			_, why := invoke_in(&lab, 1, a, env)
+			testing.expectf(t, why == row.want, "%s: %v", row.name, why)
+			testing.expectf(t, input_opened == nil && input_described == nil, "%s: not reached", row.name)
+			testing.expectf(t, probe.calls[.Anydoc_Convert] == 0, "%s dispatched", row.name)
+			observe(outer)
+		}
+	}
+
+	// A listing that fails is not an empty directory.
+	@(test)
+	a_failed_listing_never_creates_a_store :: proc(t: ^testing.T) {
+		buf: [posix.PATH_MAX + 1]u8
+		dir := fixture(t, &buf, "/connector-list.XXXXXXXX")
+		inject_fault(.List_Directory)
+		_, why := op_create(dir)
+		testing.expect_value(t, why, Reason.IO)
+		testing.expect(t, fault_next == .None, "the listing was not reached")
+		s: Store
+		// Neither a head nor a held lock is left.
+		testing.expect_value(t, store_open(&s, dir, false), Reason.Missing)
+		// An earlier failure left in errno is not the listing's, and no stage was left.
+		inject_fault(.Stale_Errno)
+		_, why = op_create(dir)
+		testing.expect_value(t, why, Reason.None)
+		testing.expect(t, fault_next == .None, "the stale errno was not set")
+		other: [posix.PATH_MAX + 1]u8
+		used := fixture(t, &other, "/connector-used.XXXXXXXX")
+		byte := [1]u8{'x'}
+		testing.expect(t, write_file(used, "unrelated", byte[:], 0o600))
+		_, why = op_create(used)
+		testing.expect_value(t, why, Reason.Exists)
+	}
+
 	@(test)
 	unresolved_ambiguity_blocks_the_handle :: proc(t: ^testing.T) {
 		lab: Lab

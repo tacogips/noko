@@ -12,14 +12,16 @@ import "core:sys/posix"
 import anydoc "../../anydoc"
 
 Snapshot :: struct {
-	bytes:  []u8, // owned, released by snapshot_release
+	bytes:  []u8, // the input, a view of owner
+	owner:  []u8, // the whole read buffer, released by snapshot_release
+	alloc:  runtime.Allocator, // owner's
 	digest: Digest, // SHA-256 of bytes
 	target: Digest, // binding over names, identities, size, change time and digest
 	size:   u64,
 }
 
-snapshot_release :: proc(s: ^Snapshot, a: runtime.Allocator) {
-	if s.bytes != nil {delete(s.bytes, a)}
+snapshot_release :: proc(s: ^Snapshot) {
+	if s.owner != nil {delete(s.owner, s.alloc)}
 	s^ = {}
 }
 
@@ -58,8 +60,28 @@ input_snapshot :: proc(dir_path, leaf: string, limit: u64, store: ^Store, c: Can
 	fd := i32(posix.openat(posix.FD(dfd), cptr(&cn), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return {}, open_error()}
 	defer close_fd(fd)
+	when FAULTS {
+		if hook := input_opened; hook != nil {
+			input_opened = nil
+			hook(dfd, cptr(&cn))
+		}
+	}
 	om, mok := fd_meta(fd)
-	if !mok || !file_ok(om, dmeta) || !fd_acl_none(fd) {return {}, .Unsafe}
+	if !mok {return {}, .Unsafe}
+	when FAULTS {
+		if hook := input_described; hook != nil {
+			input_described = nil
+			hook(dfd, cptr(&cn))
+		}
+	}
+	// A rename or unlink since the open takes the last name from the file that was
+	// verified by name. That is a changed target, not a hard link. Every other
+	// refusal still applies to it.
+	unlinked := om.links == 0 && om.device == pre.device && om.inode == pre.inode
+	checked := om
+	if unlinked {checked.links = 1}
+	if !file_ok(checked, dmeta) || !fd_acl_none(fd) {return {}, .Unsafe}
+	if unlinked {return {}, .Target_Changed}
 	if om.device != pre.device || om.inode != pre.inode || om.size != pre.size || om.ctime_s != pre.ctime_s || om.ctime_ns != pre.ctime_ns {return {}, .Target_Changed}
 	size := int(pre.size)
 	buf, err := make([]u8, size + 1, a)
@@ -89,6 +111,8 @@ input_snapshot :: proc(dir_path, leaf: string, limit: u64, store: ^Store, c: Can
 		return {}, .Target_Changed
 	}
 	if _, ok := dir_private(dfd); !ok || !getpath_equals(dfd, dir_path) {return {}, .Target_Changed}
+	snap.owner = buf
+	snap.alloc = a
 	snap.bytes = buf[:size]
 	snap.size = u64(size)
 	snap.digest = sha256(snap.bytes)

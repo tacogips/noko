@@ -122,6 +122,7 @@ check_list_pages_follow_cursor_prefix_order_and_final_marker :: proc(t: ^testing
 @(test)
 check_replies_must_agree_with_the_request :: proc(t: ^testing.T) {
 	check_success_needs_the_whole_start(t)
+	frames_are_owned_at_their_exact_size(t)
 
 	gf := ct_grant()
 	body := [?]u8{1, 2, 3}

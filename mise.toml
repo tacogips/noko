@@ -3059,10 +3059,8 @@ work="$RAVEN_RUN_DIR"
 # Pure decisions: Lean with controls, native tests, Quint, replay and mutants.
 python -B tests/storage_soko/proofs/check.py
 # Package tests with exact counts, memory tracking and one thread, checked and speed.
+# The clean odin/storage suite runs once per mode, in check.py above.
 for mode in $check_modes; do
-  out=$(odin test odin/storage -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storage-$mode" 2>&1) || { echo "$out"; exit 1; }
-  echo "$out"
-  echo "$out" | grep -Eq "Finished 23 tests"
   out=$(odin test odin/storagecli -vet -vet-packages:storagecli,storage -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/storagecli-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 23 tests"
