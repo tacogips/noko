@@ -74,7 +74,7 @@ Args :: struct {
 
 ROOT_HELP :: `Usage: noko storage <command> [options]
 One local object operation per process on a private directory, through Soko.
-Live S3 is not reachable. The caller must hand over two open descriptors.
+For a bucket on an S3 service see noko storage s3 --help. The caller must hand over two open descriptors.
 Commands
   put      noko storage put --dir-fd N --grant-fd N --attempt N --owner N --generation N --bucket B --key K < BODY
   get      noko storage get --dir-fd N --grant-fd N --attempt N --owner N --generation N --bucket B --key K

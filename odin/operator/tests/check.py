@@ -1913,7 +1913,7 @@ check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "worker checks wrote HOM
 USAGE_LINE = b"noko: error: invalid storage arguments, see noko storage --help\n"
 ST_ROOT_HELP = ("Usage: noko storage <command> [options]\n"
                 "One local object operation per process on a private directory, through Soko.\n"
-                "Live S3 is not reachable. The caller must hand over two open descriptors.\n"
+                "For a bucket on an S3 service see noko storage s3 --help. The caller must hand over two open descriptors.\n"
                 "Commands\n"
                 + "".join(f"  {v:<9}{ST_SYNTAX[v]}\n" for v in STORAGE_VERBS)
                 + "Use --help after a command for its notes.\n").encode()

@@ -63,3 +63,9 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+`odin/connectors/s3` is `noko storage s3`: the objects of one bucket on an S3
+service, with a saved account that fixes the endpoint, bucket, key prefix and
+rights. It uses `transport`, `auth`, `secret` and Soko's pure `sigv4` and `s3xml`
+packages, not Soko's `s3` client. The local `storage` verbs and packages are
+unchanged (`docs/migration/noko-s3-live.md`, `mise run verify:s3-live`).

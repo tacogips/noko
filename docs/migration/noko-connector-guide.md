@@ -136,3 +136,9 @@ Only Google has a sign-in and commands to list and revoke accounts. The shipped
 `noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
 and there is no Docs or Calendar connector (N36, N38). Linux and Windows report
 `Unsupported`.
+
+S3 (`noko storage s3`) has its own `login` and no registry family: a family
+needs fixed hosts, and the S3 host belongs to the account. The client is given
+exactly that host, the store service is `s3`, and the record holds a secret
+access key that only signs and is never sent
+(`docs/migration/noko-s3-live.md`).
