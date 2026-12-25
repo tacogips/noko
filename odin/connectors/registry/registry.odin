@@ -24,6 +24,7 @@ Family :: struct {
 	credential_header, credential_prefix: string,
 	operations:                         []Operation,
 	any_host:                           bool, // public web reader: no fixed hosts and no credential
+	local:                              bool, // data on this Mac: no host and no credential
 }
 
 MAX_FAMILIES :: 64
@@ -105,7 +106,8 @@ table_validate :: proc(t: ^Table) -> Registry_Error {
 		for other in t.rows[:i] {
 			if other.id == f.id {return .Duplicate}
 		}
-		if f.any_host {
+		if f.any_host || f.local {
+			if f.any_host && f.local {return .Bad_Host}
 			if len(f.hosts) != 0 || len(f.credential_hosts) != 0 || f.credential_header != "" {return .Bad_Host}
 		} else if len(f.hosts) == 0 {
 			return .Bad_Host

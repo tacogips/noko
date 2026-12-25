@@ -1,0 +1,391 @@
+"""Whole command cases of `noko apple` against a fake Mac
+(docs/migration/noko-apple-read.md, section 7.2).
+
+usage: check.py run <driver> <noko> <dir> [<case>...]
+
+The driver runs the production reader with fake_osascript.py as its program, so
+no case reaches an Apple app or a permission dialog. Expected values are written
+by hand from the design. The shipped noko is only given arguments that stop
+before a process starts.
+"""
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import time
+import traceback
+
+ROOT = Path(__file__).resolve().parents[2]
+HERE = Path(__file__).resolve().parent
+PROCESS_LIMIT = 1800
+NOW = 1767323045  # 2026-01-02T03:04:05Z
+
+
+def require(ok, what):
+    if not ok:
+        raise AssertionError(what)
+
+
+def equal(got, want, what):
+    require(got == want, f"{what}: got {got!r}, want {want!r}")
+
+
+def iso(seconds):
+    return datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Result:
+    def __init__(self, done, log):
+        self.code, self.out, self.err, self.log = done.returncode, done.stdout, done.stderr, log
+        self.json = json.loads(done.stdout) if done.stdout.startswith(b"{") else None
+
+    def data(self):
+        require(self.code == 0 and self.json and self.json["ok"],
+                f"failed: {self.code} {self.out!r} {self.err[-600:]!r}\n{self.log[-2000:]}")
+        return self.json["data"]
+
+    def failed(self, code, status):
+        equal((self.code, self.json and self.json.get("code")), (status, code), f"failure ({self.log[-2000:]})")
+        return self.json["message"]
+
+
+class Case:
+    def __init__(self, run, name):
+        self.run = run
+        self.dir = run.dir / name
+        self.dir.mkdir(mode=0o700)
+        self.home = self.dir / "home"
+        self.home.mkdir(mode=0o700)
+        self.program = self.dir / "osascript-fake"
+        words = [sys.executable, "-IB", str(HERE / "fake_osascript.py"), str(self.dir)]
+        self.program.write_text("#!/bin/sh\nexec " + " ".join(shlex.quote(w) for w in words) + ' "$@"\n')
+        self.program.chmod(0o700)
+
+    def environment(self):
+        return {"HOME": str(self.home), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin", "SECRET_MARKER": "leak"}
+
+    def records(self):
+        path = self.dir / "records.jsonl"
+        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+
+    def apple(self, *args, world=None, mode=None, limit=0, program=None):
+        (self.dir / "mode.json").write_text(json.dumps(mode or {"kind": "world", "world": world or {}}))
+        log = self.dir / "events.log"
+        log.unlink(missing_ok=True)
+        done = subprocess.run(
+            [str(self.run.driver), str(program or self.program), str(self.home), str(NOW), str(limit), *args],
+            cwd=self.dir, env=self.environment(), stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+        result = Result(done, log.read_text(errors="replace") if log.exists() else "")
+        require(result.code != 70 and result.code >= 0, f"driver exit {result.code}: {done.stderr[-800:]!r}")
+        return result
+
+
+def gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    return False
+
+
+def transport(c):
+    c.apple("notes", "search", "--query", "needle-7").data()
+    record = c.records()[-1]
+    equal(record["argv"], ["-l", "JavaScript", "-"], "arguments of the program")
+    require("needle-7" in record["script"], "the query is in the script")
+    require(not any("needle-7" in a for a in record["argv"]), "the query is in the arguments")
+    for name in ("SECRET_MARKER", "HOME", "TMPDIR"):
+        require(name not in record["env"], f"{name} reached the program")
+
+
+CALENDARS = [{"source": "iCloud", "title": "Work"}, {"source": "Work", "title": "Home"}]
+
+
+def event(name, at, calendar, all_day=False):
+    return {"id": name, "title": "t-" + name, "start": NOW + at, "end": NOW + at + 60, "allDay": all_day,
+            "calendar": calendar}
+
+
+def calendar(c):
+    world = {"sources": ["iCloud", "Work", ""], "calendars": CALENDARS,
+             "events": [event("b", 200, 1), event("x", 150, 0), event("c", 100, 1, True), event("a", 200, 1)]}
+    equal(c.apple("calendar", "sources", world=world).data(), ["iCloud", "Work", ""], "sources")
+    equal(c.apple("calendar", "list", world=world).data(), ["Work", "Home"], "calendars")
+    chosen = c.apple("calendar", "events", "--source", "Work", world=world).data()
+    equal([e["id"] for e in chosen["items"]], ["c", "a", "b"], "events of the source Work")
+    equal(chosen["items"][0], {"id": "c", "title": "t-c", "start": iso(NOW + 100), "end": iso(NOW + 160),
+                               "all_day": True}, "the all-day event")
+    equal(chosen["next_cursor"], None, "one page")
+    every = c.apple("calendar", "events", world=world).data()
+    equal([e["id"] for e in every["items"]], ["c", "x", "a", "b"], "all events")
+    equal(c.apple("calendar", "events", "--source", "none", world=world).data()["items"], [], "no such source")
+
+
+def calendar_denied(c):
+    messages = {
+        0: "noko may not read this yet. Run: noko apple permissions request --domain calendar",
+        1: "Allow full access in System Settings, Privacy & Security, Calendars.",
+        2: "Allow full access in System Settings, Privacy & Security, Calendars.",
+        4: "Only adding is allowed. Run: noko apple permissions request --domain calendar",
+    }
+    for state, message in messages.items():
+        for command in ("events", "list"):
+            r = c.apple("calendar", command, world={"state": {"0": state}, "calendars": CALENDARS})
+            equal(r.failed("PERMISSION_DENIED", 4), message, f"state {state} {command}")
+            require("EVENT store" not in r.log, "the store was created without permission")
+
+
+def reminders(c):
+    def item(name, due=None, done=None):
+        return {"id": name, "title": name, "completed": done is not None, "due": due, "done": done, "calendar": 0}
+
+    world = {"calendars": [{"source": "iCloud", "title": "List", "type": 1}],
+             "reminders": [item("undated"), item("done", done=25), item("second", due=20), item("first", due=10)]}
+
+    def ids(*args):
+        return [r["id"] for r in c.apple("reminders", "list", *args, world=world).data()["items"]]
+
+    def at(seconds):
+        return f"1970-01-01T00:00:{seconds}Z"
+
+    equal(ids("--start", at("00.500"), "--end", at("20")), ["first"], "from 0.5 to 20")
+    equal(ids("--start", at("20"), "--end", at("30")), ["second", "done"], "from 20 to 30")
+    equal(ids(), ["first", "second", "done", "undated"], "no bounds")
+    rows = c.apple("reminders", "list", world=world).data()["items"]
+    equal(rows[0], {"id": "first", "title": "first", "completed": False, "due": at("10")}, "a due reminder")
+    equal(rows[2], {"id": "done", "title": "done", "completed": True, "due": None}, "a completed reminder")
+    c.apple("reminders", "list", world={**world, "never": True}).failed("TIMEOUT", 6)
+
+
+def note(name, body, modified="2026-01-01T00:00:00Z"):
+    return {"id": name, "name": "n-" + name, "body": body, "modified": modified}
+
+
+def notes(c):
+    body = "<div>caf\u00e9 \U0001F600</div>"
+    world = {"notes": {"accounts": [
+        {"id": "A", "name": "one", "folders": [
+            {"id": "F", "name": "f", "notes": [note("1", body), note("2", "", None)]}]},
+        {"id": "B", "name": "two", "folders": [{"id": "G", "name": "g", "notes": []}]}]}}
+    equal(c.apple("notes", "accounts", world=world).data(), [{"id": "A", "name": "one"}, {"id": "B", "name": "two"}],
+          "accounts")
+    equal(c.apple("notes", "folders", world=world).data(), [{"id": "F", "name": "f"}, {"id": "G", "name": "g"}],
+          "all folders")
+    equal(c.apple("notes", "folders", "--account", "B", world=world).data(), [{"id": "G", "name": "g"}],
+          "folders of one account")
+    listed = c.apple("notes", "list", "--folder", "F", world=world).data()
+    equal(listed["items"], [{"id": "1", "name": "n-1", "modificationDate": "2026-01-01T00:00:00.000Z"},
+                            {"id": "2", "name": "n-2", "modificationDate": None}], "notes of a folder")
+    equal(c.apple("notes", "get", "--id", "1", world=world).data(), {"id": "1", "name": "n-1", "body": body}, "a note")
+    c.apple("notes", "get", "--id", "9", world=world).failed("NOT_FOUND", 5)
+
+
+def notes_world(*entries, **extra):
+    return {"notes": {"accounts": [{"id": "A", "name": "a", "folders": [{"id": "F", "name": "f",
+                                                                         "notes": list(entries)}]}]}, **extra}
+
+
+def search(c):
+    body = "x" * 50 + "needle" + "y" * 100
+    world = notes_world(note("locked", None), note("1", body), note("2", "nothing"))
+    found = c.apple("notes", "search", "--query", "needle", world=world).data()
+    equal(found["items"], [{"id": "1", "name": "n-1", "snippet": "x" * 40 + "needle" + "y" * 40}], "the hit")
+    c.apple("notes", "search", "--query", "needle", world={**world, "short": True}).failed("CONFLICT", 2)
+
+
+def box(name, subject=None, mailboxes=(), messages=None):
+    if messages is None:
+        messages = [] if subject is None else [{"id": 1, "subject": subject, "source": "\n"}]
+    return {"name": name, "mailboxes": list(mailboxes), "messages": messages}
+
+
+def mail_tree(c):
+    world = {"mail": {
+        "accounts": [
+            {"id": "acct", "name": "one", "type": "imap", "mailboxes": [
+                box("[Gmail]", "gmail", [box("a/b", "slash")]), box("..", "dots")]},
+            {"id": "work", "name": "two", "type": "Exchange", "mailboxes": [box("In", "exchange")]}],
+        "local": [box("Local", "local", [box("Child", "child")])]}}
+    listed = c.apple("mail", "mailboxes", world=world).data()
+    equal([m["id"] for m in listed], [
+        "imap://acct/%5BGmail%5D", "imap://acct/%5BGmail%5D/a%2Fb", "imap://acct/%2E%2E", "ews://work/In",
+        "local:///Local", "local:///Local/Child"], "identifiers")
+    subjects = []
+    for mailbox in listed:
+        items = c.apple("mail", "messages", "--mailbox", mailbox["id"], world=world).data()["items"]
+        subjects.append([m["subject"] for m in items])
+    equal(subjects, [["gmail"], ["slash"], ["dots"], ["exchange"], ["local"], ["child"]], "each mailbox")
+    equal([m["id"] for m in c.apple("mail", "mailboxes", "--account", "work", world=world).data()], ["ews://work/In"],
+          "one account")
+    c.apple("mail", "mailboxes", "--account", "none", world=world).failed("NOT_FOUND", 5)
+    equal(c.apple("mail", "accounts", world=world).data(), [{"id": "acct", "name": "one"},
+                                                           {"id": "work", "name": "two"}], "accounts")
+
+
+def mail_body(c):
+    def message(number, source, size=None):
+        entry = {"id": number, "subject": f"s{number}", "source": source}
+        if size is not None:
+            entry["size"] = size
+        return entry
+
+    jis = "Content-Type: text/plain; charset=iso-2022-jp\nContent-Transfer-Encoding: 7bit\n\n\x1b$B%F%9%H\x1b(B"
+    sjis = "Content-Type: text/plain; charset=shift_jis\nContent-Transfer-Encoding: base64\n\ng2WDWINn"
+    attached = ("Content-Type: multipart/mixed; boundary=m\n\n--m\nContent-Type: text/plain\n\nbody\n--m\n"
+                "Content-Type: text/plain\nContent-Disposition: attachment; filename=a.txt\n\nSECRET\n--m--\n")
+    messages = [message(1, jis), message(2, sjis), message(3, attached), message(4, "x", size=30_000_000)]
+    world = {"mail": {"accounts": [{"id": "acct", "name": "a", "type": "imap", "mailboxes": [
+        box("Outer", None, [box("Inner", messages=messages)])]}], "local": []}}
+    for number, body in ((1, "\u30c6\u30b9\u30c8"), (2, "\u30c6\u30b9\u30c8"), (3, "body")):
+        got = c.apple("mail", "get", "--id", str(number), world=world)
+        equal(got.data(), {"id": str(number), "subject": f"s{number}", "body": body}, f"message {number}")
+        require("SECRET" not in got.out.decode(), "an attachment is in the body")
+    large = c.apple("mail", "get", "--id", "4", world=world)
+    large.failed("FILE_TOO_LARGE", 2)
+    require("EVENT source" not in large.log, "the source was read")
+    c.apple("mail", "get", "--id", "9", world=world).failed("NOT_FOUND", 5)
+
+
+def paging(c):
+    def world(count):
+        messages = [{"id": n, "subject": f"s{n}", "source": "\n"} for n in range(1, count + 1)]
+        return {"mail": {"accounts": [{"id": "acct", "name": "a", "type": "imap", "mailboxes": [
+            box("In", messages=messages), box("Other", messages=messages)]}], "local": []}}
+
+    args = ("mail", "messages", "--mailbox", "imap://acct/In", "--first", "2")
+    pages, cursors, after = [], [], ()
+    for _ in range(3):
+        data = c.apple(*args, *after, world=world(5)).data()
+        pages.append([m["id"] for m in data["items"]])
+        cursors.append(data["next_cursor"])
+        after = ("--after", data["next_cursor"])
+    equal(pages, [["1", "2"], ["3", "4"], ["5"]], "pages")
+    equal(cursors[2], None, "the last page")
+    before = len(c.records())
+    c.apple("mail", "messages", "--mailbox", "imap://acct/Other", "--after", cursors[0],
+            world=world(5)).failed("INVALID_ARGUMENT", 2)
+    equal(len(c.records()), before, "a process ran for a foreign cursor")
+    c.apple(*args, "--after", cursors[0], world=world(1)).failed("CONFLICT", 2)
+
+
+def injection(c):
+    # Unescaped, this closes `input` and leaves a valid program that calls Mail.
+    query = '"}; Application("Mail"); const rest = {"x":"'
+    world = notes_world(note("1", "before " + query + " after"))
+    found = c.apple("notes", "search", "--query", query, world=world)
+    require("EVENT app Mail" not in found.log, "the query ran as a program")
+    equal([h["id"] for h in found.data()["items"]], ["1"], "the note with that text")
+
+
+def permissions(c):
+    status = c.apple("permissions", "status", world={"state": {"0": 0, "1": 4}})
+    states = {p["domain"]: p["state"] for p in status.data()["permissions"]}
+    equal(states, {"calendar": "undetermined", "reminders": "write_only", "contacts": "undetermined",
+                   "automation": "undetermined", "accessibility": "denied", "full_disk_access": "undetermined",
+                   "notifications": "undetermined", "microphone": "undetermined"}, "status")
+    require("EVENT request" not in status.log, "the status asked")
+
+    def request(domain, **world):
+        return c.apple("permissions", "request", "--domain", domain, world=world)
+
+    asked = request("calendar", state={"0": 0}, after=3)
+    equal(asked.data(), {"domain": "calendar", "state": "granted"}, "after asking")
+    equal(asked.log.count("EVENT request 0"), 1, "asked once")
+    reminder = request("reminders", state={"1": 0}, after=2)
+    equal(reminder.data(), {"domain": "reminders", "state": "denied"}, "refused reminders")
+    equal(reminder.log.count("EVENT request 1"), 1, "asked for reminders")
+    granted = request("calendar", state={"0": 3}, after=2)
+    equal(granted.data(), {"domain": "calendar", "state": "granted"}, "already granted")
+    require("EVENT request" not in granted.log, "asked although granted")
+    equal(request("notes").data(), {"domain": "notes", "state": "granted"}, "notes")
+    equal(request("mail", errors={"Mail": -1743}).data(), {"domain": "mail", "state": "denied"}, "refused mail")
+
+
+def deadline(c):
+    # Ten seconds, not one: the fake has to start and record itself on a loaded machine.
+    r = c.apple("notes", "accounts", mode={"kind": "sleep"}, limit=10_000)
+    r.failed("TIMEOUT", 6)
+    require(gone(c.records()[-1]["pid"]), "the child is alive")
+
+
+def output_limit(c):
+    r = c.apple("notes", "accounts", mode={"kind": "huge"})
+    r.failed("FILE_TOO_LARGE", 2)
+    require(gone(c.records()[-1]["pid"]), "the child is alive")
+
+
+def child_failure(c):
+    marker = "STDERR_MARKER"
+    cut = '{"ok":true,"value":['
+    for mode in ({"kind": "text", "text": '{"ok":true,"value":[]}', "code": 1, "stderr": marker},
+                 {"kind": "text", "text": cut, "stderr": marker},
+                 {"kind": "noread"}):
+        r = c.apple("notes", "accounts", mode=mode)
+        r.failed("NATIVE_FAILURE", 6)
+        require(marker.encode() not in r.out + r.err, "standard error reached the caller")
+    c.apple("notes", "accounts", program=c.dir / "absent").failed("APP_UNAVAILABLE", 5)
+
+
+def shipped(c):
+    # Only arguments that stop before a process: valid ones would reach the
+    # real program.
+    def noko(*args):
+        return subprocess.run([str(c.run.noko), "apple", *args], cwd=c.dir, env=c.environment(),
+                              stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+
+    r = noko("--help")
+    require(r.returncode == 0 and r.stdout.startswith(b"usage: noko apple permissions status"), f"help {r}")
+    for args in ((), ("mail", "read"), ("notes", "list", "--folder", "f", "--first", "0"),
+                 ("notes", "list", "--folder", "f", "--after", "x")):
+        r = noko(*args)
+        equal((r.returncode, json.loads(r.stdout)["code"]), (2, "INVALID_ARGUMENT"), f"arguments {args}")
+    equal(sorted(os.listdir(c.home)), [], "HOME stays empty")
+
+
+CASES = [transport, calendar, calendar_denied, reminders, notes, search, mail_tree, mail_body, paging, injection,
+         permissions, deadline, output_limit, child_failure, shipped]
+
+
+class Run:
+    def __init__(self, driver, noko, directory):
+        self.driver, self.noko = Path(driver).resolve(), Path(noko).resolve()
+        self.dir = Path(directory).resolve()
+        self.dir.mkdir(parents=True, mode=0o700, exist_ok=False)
+
+
+def run_cases(driver, noko, directory, names=None):
+    """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
+    run = Run(driver, noko, directory)
+    chosen = [f for f in CASES if names is None or f.__name__ in names]
+
+    def one(case):
+        start = time.monotonic()
+        try:
+            case(Case(run, case.__name__))
+            error = None
+        except Exception:
+            error = traceback.format_exc()
+        print(f"{'ok  ' if error is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
+        return case.__name__, error
+
+    with ThreadPoolExecutor(2) as pool:
+        return {name: error for name, error in pool.map(one, chosen) if error is not None}
+
+
+def main():
+    mode, driver, noko, directory, *names = sys.argv[1:]
+    require(mode == "run", "usage: check.py run <driver> <noko> <dir> [<case>...]")
+    failed = run_cases(driver, noko, directory, names or None)
+    for name, error in failed.items():
+        print(f"--- {name}\n{error}")
+    total = len([f for f in CASES if not names or f.__name__ in names])
+    print(f"{total - len(failed)} of {total} cases passed")
+    sys.exit(1 if failed or total == 0 else 0)
+
+
+if __name__ == "__main__":
+    main()

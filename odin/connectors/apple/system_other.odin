@@ -1,0 +1,12 @@
+#+build !darwin
+package connector_apple
+
+@(private)
+native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+	return .Unsupported
+}
+
+@(private)
+native_probe :: proc(ctx: rawptr) -> Access {
+	return .Undetermined
+}

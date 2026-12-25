@@ -1,0 +1,148 @@
+#+build darwin
+package connector_apple
+
+import "core:c"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+
+// <sys/fcntl.h>: a write to a closed pipe returns EPIPE and raises no signal.
+@(private = "file")
+F_SETNOSIGPIPE :: posix.FCNTL_Cmd(73)
+
+@(private = "file")
+nonblocking :: proc(fd: posix.FD) -> bool {
+	flags := posix.fcntl(fd, .GETFL)
+	return flags != -1 && posix.fcntl(fd, .SETFL, flags | c.int(posix.O_NONBLOCK)) != -1
+}
+
+@(private = "file")
+again :: proc() -> bool {
+	e := posix.errno()
+	return e == .EAGAIN || e == .EINTR
+}
+
+// Runs one script with an empty environment. The script goes through standard
+// input: an argument list is readable by other users of the Mac. Standard error
+// is discarded because it can quote user text. The child stays in the caller's
+// process group so that Ctrl-C reaches it, and it is always reaped.
+@(private)
+native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
+	n := (^Native)(ctx)
+	deadline := limits.timeout
+	when MUTANT == "deadline_ignored" {deadline = time.Hour}
+	child_in, to_child, in_err := os.pipe()
+	if in_err != nil {return .Failed}
+	from_child, child_out, out_err := os.pipe()
+	if out_err != nil {
+		os.close(child_in)
+		os.close(to_child)
+		return .Failed
+	}
+	defer os.close(from_child)
+	write_fd, read_fd := posix.FD(os.fd(to_child)), posix.FD(os.fd(from_child))
+	input_open := true
+	defer if input_open {os.close(to_child)}
+
+	ready := posix.fcntl(write_fd, F_SETNOSIGPIPE, c.int(1)) != -1 && nonblocking(write_fd) && nonblocking(read_fd)
+	started := time.tick_now()
+	process: os.Process
+	start_err: os.Error
+	if ready {
+		empty: [1]string
+		process, start_err = os.process_start({
+			command = {n.program, "-l", "JavaScript", "-"},
+			env     = empty[:0],
+			stdin   = child_in,
+			stdout  = child_out,
+		})
+	}
+	os.close(child_in)
+	os.close(child_out)
+	if !ready {return .Failed}
+	if start_err != nil {return .Launch}
+
+	status := Run_Status.Ok
+	sent := 0
+	buf: [32768]u8
+	reading: for {
+		left := deadline - time.tick_since(started)
+		if left <= 0 {
+			status = .Timeout
+			break
+		}
+		fds := [2]posix.pollfd{{fd = read_fd, events = {.IN}}, {fd = write_fd if input_open else -1, events = {.OUT}}}
+		wait := c.int(min(time.duration_milliseconds(left), 1000)) + 1
+		ready_count := posix.poll(raw_data(fds[:]), len(fds), wait)
+		if ready_count < 0 && posix.errno() != .EINTR {
+			status = .Failed
+			break
+		}
+		if ready_count <= 0 {continue}
+		if input_open && fds[1].revents != {} {
+			remaining: int = len(script) - sent
+			wrote := posix.write(write_fd, raw_data(script[sent:]), uint(remaining))
+			if wrote > 0 {sent += int(wrote)}
+			if sent == len(script) || (wrote < 0 && !again()) {
+				os.close(to_child)
+				input_open = false
+			}
+		}
+		if fds[0].revents != {} {
+			got := posix.read(read_fd, raw_data(buf[:]), len(buf))
+			switch {
+			case got > 0:
+				if len(out) + int(got) > limits.output {
+					status = .Too_Large
+					break reading
+				}
+				if count, err := append(out, ..buf[:got]); err != nil || count != int(got) {
+					status = .Memory
+					break reading
+				}
+			case got == 0:
+				break reading
+			case !again():
+				status = .Failed
+				break reading
+			}
+		}
+	}
+
+	for status == .Ok {
+		state, err := os.process_wait(process, 0)
+		if err == nil {
+			// Exited and reaped.
+			return .Ok if state.success && sent == len(script) else .Failed
+		}
+		if err != os.General_Error.Timeout {
+			status = .Failed
+		} else if time.tick_since(started) >= deadline {
+			status = .Timeout
+		} else {
+			time.sleep(time.Millisecond)
+		}
+	}
+	_ = os.process_kill(process)
+	_, _ = os.process_wait(process)
+	return status
+}
+
+// Opens a file that only full disk access can read. It never asks and reads nothing.
+@(private)
+native_probe :: proc(ctx: rawptr) -> Access {
+	n := (^Native)(ctx)
+	if !strings.has_prefix(n.home, "/") {return .Undetermined}
+	path, err := strings.concatenate({n.home, "/Library/Application Support/com.apple.TCC/TCC.db"}, context.temp_allocator)
+	if err != nil {return .Undetermined}
+	cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+	if cerr != nil {return .Undetermined}
+	fd := posix.open(cpath, {.CLOEXEC, .NONBLOCK})
+	if fd >= 0 {
+		posix.close(fd)
+		return .Granted
+	}
+	e := posix.errno()
+	return .Denied if e == .EPERM || e == .EACCES else .Undetermined
+}

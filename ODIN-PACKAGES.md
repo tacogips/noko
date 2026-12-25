@@ -63,3 +63,8 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+`odin/connectors/apple` is `noko apple`: Calendar, Reminders, Notes and Mail on
+this Mac, read only, through `osascript` behind an injected interface. It uses
+`connectors/registry` only and gets the text decoder from its host
+(`docs/migration/noko-apple-read.md`, `mise run verify:apple-read`).
