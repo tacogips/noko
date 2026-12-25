@@ -1,13 +1,17 @@
 package main
 
 // Host of `noko specialist execute` and `noko specialist serve`: catalog
-// re-admission, explicit launch grants, supervised flowrun execution and one
-// bounded serve pass. See docs/migration/noko-legacy-specialist-compatibility.md.
+// re-admission, explicit launch grants, supervised flowrun execution and the
+// bounded `serve --once` pass. The continuous form is in
+// specialist_service_darwin.odin. See
+// docs/migration/noko-legacy-specialist-compatibility.md and
+// docs/migration/noko-specialist-serve.md.
 
 import flowrun "../../flowrun"
 import sc "../../specialistcatalog"
 import cli "../../specialistcli"
 import host "../../specialisthost"
+import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
@@ -24,7 +28,7 @@ LEASE_RENEW_MS :: 1000
 SERVE_LIMIT_MAX :: 200
 @(private = "file")
 DEFAULT_MOCK_NAME :: "mock"
-@(private = "file")
+@(private)
 SERVE_MODE :: "durable_supervised_lanes"
 @(private = "file")
 REQUIRES_WORKFLOW :: "specialist request requires workflow"
@@ -33,21 +37,21 @@ CANCELLED_REASON :: "task cancelled"
 @(private = "file")
 MATRIX_FIELDS_REASON :: "Matrix transport requires accountId, localUserId, and roomId"
 
-@(private = "file")
+@(private)
 Spec_Context :: struct {
 	command:       ^cli.Command,
 	cwd, job_root: string,
 }
 
 // A compiled, admitted workflow and the grant that may run it.
-@(private = "file")
+@(private)
 Spec_Prepared :: struct {
 	plan:      ^flowrun.Plan,
 	grant:     flowrun.Grant,
 	has_grant: bool,
 }
 
-@(private = "file")
+@(private)
 Spec_Lease :: struct {
 	store:      ^host.Store,
 	holder:     string,
@@ -55,12 +59,15 @@ Spec_Lease :: struct {
 	renewed_ms: u64,
 }
 
-@(private = "file")
-spec_lease_renew :: proc(lease: ^Spec_Lease) -> bool {
+@(private)
+spec_lease_renew :: proc(lease: ^Spec_Lease, always := false) -> bool {
 	now := flowrun.darwin_now_ms(nil)
-	if now - lease.renewed_ms < LEASE_RENEW_MS {return true}
+	// always: ask the store even shortly after a good renewal.
+	if !always && now >= lease.renewed_ms && now - lease.renewed_ms < LEASE_RENEW_MS {return true}
+	// A failed renewal is never remembered as a good one.
+	if host.renew_lease(lease.store, LEASE_NAME, lease.holder, lease.generation, LEASE_TTL_SECONDS) != .Ok {return false}
 	lease.renewed_ms = now
-	return host.renew_lease(lease.store, LEASE_NAME, lease.holder, lease.generation, LEASE_TTL_SECONDS) == .Ok
+	return true
 }
 
 // Coordinator state of one run. Workers touch only their own record.
@@ -108,6 +115,8 @@ spec_cancelled :: proc(ctx: rawptr) -> bool {
 	now := flowrun.darwin_now_ms(nil)
 	if runner.polled_ms != 0 && now - runner.polled_ms < flowrun.POLL_MS {return false}
 	runner.polled_ms = now
+	// A run polls for up to a day and only a boolean leaves this procedure.
+	runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 	requested, status := host.is_cancel_requested(runner.store, runner.task_id)
 	if status != .Ok {runner.store_lost = true}
 	if runner.lease != nil && !spec_lease_renew(runner.lease) {runner.store_lost = true}
@@ -200,7 +209,7 @@ spec_payload_workflow :: proc(payload, fallback: string) -> (workflow: string, r
 
 // Everything a launch needs is checked here, before the first write. The
 // caller releases the plan.
-@(private = "file")
+@(private)
 spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: string) -> (out: Spec_Prepared, reason: string) {
 	config_root, store_root, workflow: string
 	if start.has_binding {
@@ -256,15 +265,25 @@ spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, sto
 	return ""
 }
 
+// How one dispatch ended. The zero value is the worst case.
+@(private)
+Spec_End :: enum {
+	Broken, // the store failed or the lease is lost
+	Refused, // nothing was started
+	Failed,
+	Cancelled,
+	Completed,
+}
+
 // Starts, supervises and settles one preflighted dispatch. Signal handlers are
-// armed by the caller.
-@(private = "file")
-spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string, prepared: ^Spec_Prepared) -> (task_id: string, reason: string) {
+// armed by the caller. An empty reason belongs to .Completed only.
+@(private)
+spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string, prepared: ^Spec_Prepared) -> (task_id: string, end: Spec_End, reason: string) {
 	lock, held := host.hold_run(ctx.job_root, dispatch_id)
-	if !held {return "", "dispatch is already running"}
+	if !held {return "", .Refused, "dispatch is already running"}
 	defer host.release_run(&lock)
 	started, status := host.start_dispatch(store, dispatch_id)
-	if status != .Ok {return "", job_status_text(status)}
+	if status != .Ok {return "", .Broken if status == .Store_Failed else .Refused, job_status_text(status)}
 	task_id = started.task_id
 
 	runner := Spec_Runner {
@@ -304,19 +323,24 @@ spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dis
 		if status != .Ok {
 			// A cancel may commit between the last read and the finish.
 			requested, read = host.is_cancel_requested(store, task_id)
-			if !requested {return task_id, job_status_text(status)}
+			if !requested {
+				broken := runner.store_lost || status == .Store_Failed
+				return task_id, .Broken if broken else .Failed, job_status_text(status)
+			}
 		}
 	}
 	if requested {
 		if fenced := host.fence_cancelled_dispatch(store, dispatch_id, task_id); fenced != .Ok {
-			return task_id, job_status_text(fenced)
+			broken := runner.store_lost || fenced == .Store_Failed
+			return task_id, .Broken if broken else .Failed, job_status_text(fenced)
 		}
-		return task_id, CANCELLED_REASON
+		return task_id, .Broken if runner.store_lost else .Cancelled, CANCELLED_REASON
 	}
 	if !succeeded {
-		return task_id, fmt.tprintf("specialist workflow did not complete: %s", flowrun.code_text(result.code))
+		text := fmt.tprintf("specialist workflow did not complete: %s", flowrun.code_text(result.code))
+		return task_id, .Broken if runner.store_lost else .Failed, text
 	}
-	return task_id, ""
+	return task_id, .Completed, ""
 }
 
 specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
@@ -340,7 +364,7 @@ specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int 
 	defer host.close_store(&store)
 	if !flowrun.darwin_arm(nil) {return job_error("cannot install signal handlers")}
 	defer flowrun.darwin_disarm(nil)
-	task_id, reason := spec_run(&ctx, &store, nil, command.id, &prepared)
+	task_id, _, reason := spec_run(&ctx, &store, nil, command.id, &prepared)
 	if reason != "" {return job_error(reason)}
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"dispatchId":`)
@@ -565,7 +589,7 @@ spec_mock_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Leas
 				if read != .Ok {return job_status_text(read)}
 				prepared, reason := spec_prepare(ctx, &preview, ctx.command.values[.Mock_Workflow])
 				if reason != "" {return reason}
-				_, reason = spec_run(ctx, store, lease, dispatch_id, &prepared)
+				_, _, reason = spec_run(ctx, store, lease, dispatch_id, &prepared)
 				flowrun.plan_release(&prepared.plan)
 				if reason != "" {return reason}
 				append(&report.executed, dispatch_id)
@@ -584,7 +608,7 @@ spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Le
 	for &item in work {
 		if flowrun.darwin_cancelled(nil) {break}
 		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
-		_, reason := spec_run(ctx, store, lease, item.dispatch_id, &item.prepared)
+		_, _, reason := spec_run(ctx, store, lease, item.dispatch_id, &item.prepared)
 		if reason != "" {return reason}
 		append(&report.executed, item.dispatch_id)
 	}
@@ -604,9 +628,8 @@ spec_write_list :: proc(b: ^strings.Builder, items: []string) {
 specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	ctx := Spec_Context{command, cwd, job_root}
 	mock := .Mock_Scenario in command.present
-	if .Once not_in command.present {
-		return job_error("mock transport requires --once" if mock else "serve requires --once")
-	}
+	once := .Once in command.present
+	if mock && !once {return job_error("mock transport requires --once")}
 	if !spec_directory(cwd) {return job_error("working directory does not exist")}
 	if .Transport_Config in command.present {
 		reason := spec_transport_reason(spec_joined(cwd, command.values[.Transport_Config]))
@@ -631,8 +654,12 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	defer for &item in work {
 		flowrun.plan_release(&item.prepared.plan)
 	}
-	preflight := spec_scenario(&ctx, &scenario) if mock else spec_queued_work(&ctx, &work)
-	if preflight != "" {return job_error(preflight)}
+	// The continuous form preflights each job when its turn comes, so that one
+	// bad job cannot stop the service.
+	if once {
+		preflight := spec_scenario(&ctx, &scenario) if mock else spec_queued_work(&ctx, &work)
+		if preflight != "" {return job_error(preflight)}
+	}
 
 	store, status := host.open_store(job_root, .Create, catalog_directory)
 	if status != .Ok {return job_error(job_status_text(status))}
@@ -653,13 +680,26 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	} else if !flowrun.darwin_arm(nil) {
 		reason = "cannot install signal handlers"
 	} else {
-		reason = spec_mock_pass(&ctx, &store, &lease, &scenario, &report) if mock else spec_queued_pass(&ctx, &store, &lease, work[:], &report)
-		if reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
+		switch {
+		case !once:
+			reason = spec_service(&ctx, &store, &lease)
+		case mock:
+			reason = spec_mock_pass(&ctx, &store, &lease, &scenario, &report)
+		case:
+			if _, settled := host.settle_cancelled(&store); settled != .Ok {
+				reason = job_status_text(settled)
+			} else {
+				reason = spec_queued_pass(&ctx, &store, &lease, work[:], &report)
+			}
+		}
+		// A signal is the normal end of the continuous form only.
+		if once && reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
 		flowrun.darwin_disarm(nil)
 	}
 	released := host.release_lease(&store, LEASE_NAME, holder, lease.generation)
 	if reason != "" {return job_error(reason)}
 	if released != .Ok {return job_error(job_status_text(released))}
+	if !once {return spec_service_reply()}
 
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"acceptedInbound":`)

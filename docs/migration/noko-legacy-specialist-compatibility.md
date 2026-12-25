@@ -8,7 +8,7 @@ This design completes the remaining `Cli.specialist.execute` and `Cli.specialist
 
 All storage uses Hako SQLite with zero Turso dependency. All agent execution flows through `odin/flowrun` -> `odin/adapter` -> `vendor/miko` with zero raw shell launchers, zero direct provider SDKs and zero ambient credential or executable lookups.
 
-Explicit limitations of this bounded offline port are declared here rather than hidden. Continuous multi-tick daemon serve without `--once`, live HTTPS remote providers and Wrike transport are outside this bounded port and are explicitly refused before any store write or network call.
+Explicit limitations of this bounded offline port are declared here rather than hidden. Live HTTPS remote providers and Wrike transport are outside this bounded port and are explicitly refused before any store write or network call. Continuous serve without `--once` was added later, see [noko-specialist-serve.md](noko-specialist-serve.md).
 
 ## Package boundaries and readability
 
@@ -132,7 +132,7 @@ Construct `flowrun.Grant` solely from CLI grant flags with `working_dir` set to 
 
 ### Bounded `serve --once` and strict loopback transport validation
 
-* Require `--once` on `serve`. Without `--once`, refuse with exit 1 and zero store writes (reporting `mock transport requires --once` when `--mock-scenario` is present).
+* A mock scenario requires `--once`: without it, refuse with `mock transport requires --once`, exit 1 and zero store writes. A bare `serve` keeps running as described in [noko-specialist-serve.md](noko-specialist-serve.md).
 * When `--transport-config` is supplied, validate the file completely before any store write or HTTP request.
   * Refuse unreadable or malformed JSON and refuse any non-null `wrike` section. Ignore other unknown JSON fields.
   * Require `matrix.homeserver` to use the `http://` scheme with numeric loopback host `127.0.0.1` or `[::1]` and explicit port `1..65535`, with no userinfo, query or fragment. Refuse `https://`, hostnames including `localhost` and every non-loopback address.
@@ -150,7 +150,7 @@ These points go beyond the reviewed text above and need the final reviewer's jud
 * `serve --once` without a mock scenario also runs queued tasks whose stored payload names a workflow, as the historical one pass did. All of them are preflighted before the first write.
 * A valid loopback `--transport-config` without a mock scenario is refused because Matrix HTTP intake and delivery are not ported.
 * `noko-local-v1` has no variable substitution. Stored `variables` and `specialistConfig` are validated and kept but the workflow does not receive them.
-* The historical settlement of `cancel_requested` tasks that never started into `cancelled` is not ported.
+* Cancelled tasks that never started are settled into `cancelled` by `serve` and a bare `reconcile`, see [noko-specialist-serve.md](noko-specialist-serve.md).
 
 ## Formal verification and negative control
 

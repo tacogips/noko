@@ -6,7 +6,7 @@ offline claude fixture. The execute and serve cases run last so that the other
 evidence is collected first.
 
 Not covered here: Codex, Antigravity and protocol grants at run time, Matrix
-delivery over HTTP and continuous serve.
+delivery over HTTP, and continuous serve, which verify:specialist-serve owns.
 """
 import atexit
 import json
@@ -35,7 +35,7 @@ TMP.mkdir(mode=0o700)
 os.environ.update(TMPDIR=str(TMP), TMP=str(TMP), TEMP=str(TMP))
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PKG = "odin/specialist"
-NATIVE_TESTS = {"odin/specialist": 10, "odin/specialistcli": 8}
+NATIVE_TESTS = {"odin/specialist": 16, "odin/specialistcli": 8}
 COUNT = [0]
 
 
@@ -552,7 +552,8 @@ def transport_cases(label, binary):
         path.write_text(json.dumps({"matrix": dict(matrix, homeserver=url)}))
         reason = f.call("serve", "--once", "--transport-config", "transport.json", code=1)
         assert b"not ported" in reason and token.encode() not in reason, reason
-    assert b"--once" in f.call("serve", code=1)
+    # A bare serve keeps running, so only the mock form still refuses without --once.
+    assert b"--once" in f.call("serve", "--mock-scenario", "x.json", code=1)
     assert not (f.home / ".noko").exists()
 
 

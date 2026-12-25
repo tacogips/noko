@@ -489,8 +489,8 @@ def existing_operations(binary):
     run("session-journeys", ["python", "-B", "tests/session_commands/journeys.py", binary])
     run("specialist-execute-help", [binary, "specialist", "execute", "--help"])
     run("specialist-serve-help", [binary, "specialist", "serve", "--help"])
-    out = run("specialist-serve-once", [binary, "specialist", "serve"], expect=(1, 2))
-    require("serve requires --once" in out, f"specialist serve: {out[:300]!r}")
+    out = run("specialist-serve-once", [binary, "specialist", "serve", "--mock-scenario", "x.json"], expect=(1, 2))
+    require("mock transport requires --once" in out, f"specialist serve: {out[:300]!r}")
 
 
 def processes(speed):

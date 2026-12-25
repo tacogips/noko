@@ -61,6 +61,11 @@ cancel_admit :: proc(state: Task_State) -> bool {
 	return false
 }
 
+// A cancel can be settled without evidence only while no dispatch has started.
+cancel_settle_admit :: proc(state: Task_State, started: bool) -> bool {
+	return state == .Cancel_Requested && !started
+}
+
 // A missing receipt is never evidence, so only an uncertain event at the exact
 // generation with a receipt can be settled.
 delivery_admit :: proc(uncertain, generation_matches, has_receipt: bool) -> bool {

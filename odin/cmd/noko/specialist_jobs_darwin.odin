@@ -14,6 +14,7 @@ import "core:fmt"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 import "core:unicode/utf8"
 
 @(private = "file")
@@ -90,19 +91,38 @@ job_read_config :: proc(path: string) -> (string, bool) {
 	return text, used == int(st.st_size) && utf8.valid_string(text)
 }
 
+// Catalog locks do not wait. A running service admits a job right after its
+// submit commits, so a second submit often meets that short hold.
+@(private = "file")
+ADMIT_ATTEMPTS :: 100
+@(private = "file")
+ADMIT_WAIT :: 20 * time.Millisecond
+
 // Admits one active user owned head through the public catalog API and releases
 // every catalog lock before returning. A plan is compiled from the verified
-// bytes only when asked, and the caller releases it.
+// bytes only when asked, and the caller releases it. A busy catalog is tried
+// again: it waits up to two seconds in total, besides the attempts themselves.
+// Every other refusal is final at once.
 @(private)
 job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan = nil) -> (binding: host.Binding, ok: bool) {
+	for attempt in 1 ..= ADMIT_ATTEMPTS {
+		admitted, done, busy := job_admit_once(config_root, store_root, workflow, plan)
+		if !busy || attempt == ADMIT_ATTEMPTS {return admitted, done}
+		time.sleep(ADMIT_WAIT)
+	}
+	return {}, false
+}
+
+@(private = "file")
+job_admit_once :: proc(config_root, store_root, workflow: string, plan: ^^flowrun.Plan) -> (binding: host.Binding, ok: bool, busy: bool) {
 	config_fd := catalog_directory(config_root)
-	if config_fd < 0 {return {}, false}
+	if config_fd < 0 {return {}, false, false}
 	defer _ = posix.close(posix.FD(config_fd))
 	store_fd := catalog_directory(store_root)
-	if store_fd < 0 {return {}, false}
+	if store_fd < 0 {return {}, false, false}
 	defer _ = posix.close(posix.FD(store_fd))
 	config_stat, store_stat: posix.stat_t
-	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, false}
+	if posix.fstat(posix.FD(config_fd), &config_stat) != .OK || posix.fstat(posix.FD(store_fd), &store_stat) != .OK {return {}, false, false}
 	root := catalog.Verified_Root {
 		store_fd      = store_fd,
 		config_fd     = config_fd,
@@ -116,10 +136,10 @@ job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^fl
 	authority: [16]u8
 	{
 		reader, opened := catalog.open_reader(root)
-		if opened != .None {return {}, false}
+		if opened != .None {return {}, false, opened == .Busy}
 		defer _ = catalog.close(&reader)
 		set, listed := catalog.enumerate_active(&reader, caller, context.allocator)
-		if listed != .None {return {}, false}
+		if listed != .None {return {}, false, listed == .Busy}
 		defer catalog.release_published(&set)
 		authority = set.authority
 		found := false
@@ -128,15 +148,15 @@ job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^fl
 				sequence, found = entry.sequence, true
 			}
 		}
-		if !found {return {}, false}
+		if !found {return {}, false, false}
 	}
 	owner, opened := catalog.open(root, .Existing, context.allocator)
-	if opened != .None {return {}, false}
+	if opened != .None {return {}, false, opened == .Busy}
 	expected := catalog.Snapshot{authority = authority, id = workflow, sequence = sequence}
 	selection, selected := catalog.select_durable(&owner, caller, expected, nil, {}, context.allocator)
 	if selected != .None {
 		_ = catalog.close(&owner)
-		return {}, false
+		return {}, false, selected == .Busy
 	}
 	checked := catalog.durable_check(&selection)
 	revision := selection.revision
@@ -147,7 +167,7 @@ job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^fl
 	released := catalog.durable_release(&selection)
 	if checked != .None || released != .None || code != .None {
 		flowrun.plan_release(&compiled)
-		return {}, false
+		return {}, false, checked == .Busy
 	}
 	if plan != nil {plan^ = compiled}
 	authority_hex := hex.encode(authority[:], context.temp_allocator)
@@ -162,7 +182,8 @@ job_admit_workflow :: proc(config_root, store_root, workflow: string, plan: ^^fl
 			revision = string(revision_hex),
 			instance = string(instance_hex),
 		},
-		true
+		true,
+		false
 }
 
 @(private = "file")
@@ -251,6 +272,9 @@ job_reconcile :: proc(command: ^cli.Command, job_root: string) -> int {
 		cli.write_string(&b, task)
 		strings.write_string(&b, "}\n")
 	case:
+		// Finishes the cancels of jobs that never started. The reply has no field
+		// for them, as in the source.
+		if _, cancelled := host.settle_cancelled(&store); cancelled != .Ok {return job_error(job_status_text(cancelled))}
 		fenced, running, settled := host.fence(&store)
 		if settled != .Ok {return job_error(job_status_text(settled))}
 		fmt.sbprintf(&b, "{{\"fenced\":%d,\"runningDispatchesRequireRecovery\":%d}}\n", fenced, running)

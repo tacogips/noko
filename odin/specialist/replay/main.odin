@@ -114,6 +114,35 @@ apply_step :: proc(m: ^Machine, op: string, job, arg, evidence: int) -> bool {
 		t.version = arg + 1
 		t.recovery = !succeeded
 		t.dispatch_state = sp.dispatch_state_name(.Completed if succeeded else .Recovery_Required)
+	case "prepare":
+		if !t.present {
+			m.outcome = "missing"
+			return true
+		}
+		if t.status != sp.state_name(.Queued) || t.dispatch_state != "none" {
+			m.outcome = "refused"
+			return true
+		}
+		t.dispatch_state = sp.dispatch_state_name(.Prepared)
+	case "settle":
+		if !t.present {
+			m.outcome = "missing"
+			return true
+		}
+		state, ok := sp.parse_state(t.status)
+		if !ok {return false}
+		started := t.recovery ||
+			(t.dispatch_state != "none" && t.dispatch_state != sp.dispatch_state_name(.Prepared))
+		if MUTANT == "settle_started" {started = false}
+		next, fits := sp.next_version(i64(t.version))
+		if !sp.cancel_settle_admit(state, started) || !fits {
+			m.outcome = "refused"
+			return true
+		}
+		t.status, t.version = sp.state_name(.Cancelled), int(next)
+		if t.dispatch_state == sp.dispatch_state_name(.Prepared) {
+			t.dispatch_state = sp.dispatch_state_name(.Completed)
+		}
 	case "interrupt":
 		t.status, t.version, t.recovery = sp.state_name(.Running), 2, true
 	case "reconcile":
