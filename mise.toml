@@ -3218,7 +3218,7 @@ for mode in $check_modes; do
   echo "$out" | grep -Eq "Finished 8 tests"
   out=$(odin test odin/routine/store -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/routine-store-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 8 tests"
+  echo "$out" | grep -Eq "Finished 9 tests"
   odin build tests/routine/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/routine-consumer-$mode"
   mkdir -m 700 "$scratch/consumer-$mode"
   "$work/routine-consumer-$mode" "$scratch/consumer-$mode"
@@ -6000,8 +6000,8 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound
-research/store 2 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing
-researchcli 2 researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut
+research/store 5 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing,researchstore.every_failed_load_returns_nothing_and_releases_exact_sizes,researchstore.a_failed_receipt_or_link_copy_returns_nothing,researchstore.a_stale_writer_changes_no_intent_and_completes_nothing
+researchcli 9 researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut,researchcli.an_unrecorded_drone_answer_is_not_used,researchcli.a_rival_archive_is_adopted_and_publishes_one_note,researchcli.a_rival_promotion_publishes_one_card,researchcli.an_ask_receipt_binds_a_digest_and_not_the_question,researchcli.a_failed_allocation_never_publishes_an_altered_answer,researchcli.an_archive_claimed_after_the_load_publishes_the_new_transcript,researchcli.an_intent_for_another_transcript_publishes_nothing
 delegate/host 5 delegatehost.a_failed_lock_check_is_a_read_failure,delegatehost.a_timed_out_drone_is_stopped_and_joined_before_teardown,delegatehost.a_refused_launch_is_recorded_and_settled,delegatehost.a_lost_owner_is_unknown,delegatehost.inspect_tells_absent_from_failure
 meshserve 9 meshserve.a_stop_signal_starts_nothing_more_until_a_restart,meshserve.a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure,meshserve.run_steps_follow_the_table,meshserve.bearer_is_required_once_and_exact,meshserve.tasks_run_once_and_settle_with_one_result,meshserve.a_crash_between_the_stores_never_launches_twice,meshserve.cancel_follows_the_phase,meshserve.capacity_refuses_without_a_row,meshserve.launch_runs_only_behind_the_injected_launcher
 meshagent 3 meshagent.a_failed_lock_check_is_unknown_to_the_server,meshagent.serve_options_reuse_the_send_rules,meshagent.claims_only_the_agent_form

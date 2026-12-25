@@ -144,3 +144,30 @@ batches_of_one_to_four_turns_keep_the_exact_bound :: proc(t: ^testing.T) {
 		testing.expectf(t, admit_append(facts, a) == .Overflow, "width %d is refused", width)
 	}
 }
+
+@(test)
+intent_writers_compare_before_they_write :: proc(t: ^testing.T) {
+	testing.expect_value(t, claim_intent(false, true), Intent_Step.Write)
+	testing.expect_value(t, claim_intent(false, false), Intent_Step.Stale)
+	testing.expect_value(t, claim_intent(true, true), Intent_Step.Finished)
+	testing.expect_value(t, claim_intent(true, false), Intent_Step.Finished)
+	// recorded, intent, target, same
+	rows := [?]struct {
+		recorded, intent, target: u64,
+		same:                     bool,
+		want:                     Intent_Step,
+	}{
+		{0, 7, 7, true, .Write},
+		{0, 7, 7, false, .Stale}, // another intent under the same target
+		{0, 8, 7, false, .Stale},
+		{0, 8, 7, true, .Stale},
+		{0, 0, 7, false, .Stale},
+		{7, 0, 7, false, .Finished},
+		{8, 0, 7, false, .Stale},
+		{8, 7, 7, true, .Stale},
+		{0, 0, 0, true, .Stale},
+	}
+	for row in rows {
+		testing.expect_value(t, complete_intent(row.recorded, row.intent, row.target, row.same), row.want)
+	}
+}

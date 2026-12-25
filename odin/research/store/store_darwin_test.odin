@@ -2,6 +2,7 @@
 package researchstore
 
 import rs ".."
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -114,5 +115,284 @@ bad_drone_ids_write_nothing :: proc(t: ^testing.T) {
 		_, err := load(root, OWNER, ref)
 		testing.expect_value(t, err, Error.Not_Found)
 	}
+	free_all(context.temp_allocator)
+}
+
+// Fails after left allocations and records every live block with its size, which
+// the default heap would ignore.
+@(private = "file")
+Failing :: struct {
+	backing:    mem.Allocator,
+	left, live: int,
+	mismatched: int,
+	blocks:     [128]struct {
+		at:   rawptr,
+		size: int,
+	},
+}
+
+@(private = "file")
+failing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Failing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if size > 0 {
+			if f.left == 0 {return nil, .Out_Of_Memory}
+			f.left -= 1
+			out, err := f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+			if err == nil {
+				for &block in f.blocks {
+					if block.at == nil {
+						block = {raw_data(out), size}
+						f.live += 1
+						break
+					}
+				}
+			}
+			return out, err
+		}
+	case .Free:
+		if old != nil {
+			found := false
+			for &block in f.blocks {
+				if block.at == old {
+					found = block.size == old_size
+					block = {}
+					f.live -= 1
+					break
+				}
+			}
+			if !found {f.mismatched += 1}
+		}
+	case .Resize, .Resize_Non_Zeroed:
+		return nil, .Mode_Not_Implemented
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+KEY_A :: "note:00000000000000000001"
+@(private = "file")
+KEY_B :: "item:00000000000000000002"
+@(private = "file")
+KEY_C :: "note:00000000000000000003"
+
+// One committed exchange on a thread, with its own request.
+@(private = "file")
+exchange :: proc(t: ^testing.T, root: string, ref: rs.Thread_Ref, request: string, revision: u64, question, answer: string, cited: []string) {
+	q := ask_request(request)
+	testing.expect_value(t, request_begin(root, q), Error.None)
+	err := commit_ask(root, q, {
+		ref = ref, topic = "topic:ops", create = revision == 0, revision = revision,
+		question = question, answer = answer, cited = cited, now_ms = 1,
+	}, {json = "{}", body = answer})
+	testing.expect_value(t, err, Error.None)
+}
+
+@(test)
+every_failed_load_returns_nothing_and_releases_exact_sizes :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	ref := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a20")
+	exchange(t, root, ref, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a21", 0, "q1", "a1", {KEY_A, KEY_B})
+	exchange(t, root, ref, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a22", 1, "q2", "a2", {KEY_C})
+	exchange(t, root, ref, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a23", 2, "q3", "a3", {KEY_B, KEY_A})
+	texts := [6]string{"q1", "a1", "q2", "a2", "q3", "a3"}
+	keys := [6][]string{nil, {KEY_A, KEY_B}, nil, {KEY_C}, nil, {KEY_B, KEY_A}}
+	done := false
+	for limit in 0 ..< 64 {
+		f := Failing{backing = context.allocator, left = limit}
+		s, err := load(root, OWNER, ref, mem.Allocator{failing_proc, &f})
+		if err == .None {
+			done = true
+			testing.expect_value(t, len(s.turns), 6)
+			testing.expect_value(t, s.thread.topic, "topic:ops")
+			for turn, i in s.turns {
+				testing.expect_value(t, turn.seq, u64(i))
+				testing.expect_value(t, turn.role, i % 2 == 0 ? rs.Role.User : rs.Role.Bot)
+				testing.expect_value(t, turn.text, texts[i])
+				testing.expect_value(t, len(turn.cited), len(keys[i]))
+				for key, k in turn.cited {
+					if k < len(keys[i]) {testing.expect_value(t, key, keys[i][k])}
+				}
+			}
+		} else {
+			testing.expect_value(t, err, Error.Resource)
+			testing.expect_value(t, len(s.turns), 0)
+			testing.expect_value(t, s.thread.topic, "")
+		}
+		if err == .None {snapshot_release(&s)}
+		testing.expect_value(t, f.live, 0)
+		testing.expect_value(t, f.mismatched, 0)
+		if done {break}
+	}
+	testing.expect(t, done)
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+TITLE :: "a title"
+
+// A closed-over thread with one recorded link, the input of the copy cases.
+@(private = "file")
+linked_thread :: proc(t: ^testing.T, root: string) -> (ref: rs.Thread_Ref, request: string) {
+	ref = ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a30")
+	request = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a31"
+	exchange(t, root, ref, request, 0, "q", "a", {KEY_A})
+	archived := Archive_Intent{note_id = 5, dir_dev = 1, dir_ino = 2}
+	testing.expect_value(t, put_archive_intent(root, OWNER, ref, 1, nil, archived), Error.None)
+	testing.expect_value(t, record_archive(root, OWNER, ref, archived), Error.None)
+	planned := Promote_Intent{note_id = 5, task_id = 9, board_version = 1}
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, nil, planned), Error.None)
+	q := Request{id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a32", owner = OWNER, op = .Promote, input = "promote"}
+	testing.expect_value(t, request_begin(root, q), Error.None)
+	link := Link{owner = OWNER, thread = ref, title = TITLE, note_id = 5, task_id = 9, handback_key = "key", handback_text = "text", handback_topic = "topic:ops"}
+	testing.expect_value(t, commit_promotion(root, q, link, planned, {json = "{}", body = "9"}), Error.None)
+	return
+}
+
+@(test)
+a_failed_receipt_or_link_copy_returns_nothing :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	ref, request := linked_thread(t, root)
+	// input, thread, json and body are the four copies of the receipt.
+	for limit in 0 ..= 4 {
+		f := Failing{backing = context.allocator, left = limit}
+		a := mem.Allocator{failing_proc, &f}
+		r, err := receipt(root, request, a)
+		if limit < 4 {
+			testing.expect_value(t, err, Error.Resource)
+			testing.expect(t, r == {})
+		} else {
+			testing.expect_value(t, err, Error.None)
+			testing.expect_value(t, r.input, "ask")
+			testing.expect_value(t, r.body, "a")
+		}
+		receipt_release(&r, a)
+		testing.expect_value(t, f.live, 0)
+		testing.expect_value(t, f.mismatched, 0)
+	}
+	// title, key, text and topic.
+	for limit in 0 ..= 4 {
+		f := Failing{backing = context.allocator, left = limit}
+		a := mem.Allocator{failing_proc, &f}
+		l, found, err := link_get(root, OWNER, ref, TITLE, a)
+		if limit < 4 {
+			testing.expect_value(t, err, Error.Resource)
+			testing.expect(t, !found && l == {})
+		} else {
+			testing.expect_value(t, err, Error.None)
+			testing.expect(t, found)
+			testing.expect_value(t, l.title, TITLE)
+			testing.expect_value(t, l.thread, ref)
+			testing.expect_value(t, l.owner, OWNER)
+			testing.expect_value(t, l.note_id, u64(5))
+			testing.expect_value(t, l.task_id, u64(9))
+			testing.expect_value(t, l.handback_key, "key")
+			testing.expect_value(t, l.handback_text, "text")
+			testing.expect_value(t, l.handback_topic, "topic:ops")
+		}
+		link_release(&l, a)
+		testing.expect_value(t, f.live, 0)
+		testing.expect_value(t, f.mismatched, 0)
+	}
+	{
+		f := Failing{backing = context.allocator, left = 0}
+		a := mem.Allocator{failing_proc, &f}
+		l, found, err := link_get(root, OWNER, ref, "no such title", a)
+		testing.expect(t, err == .None && !found && l == {})
+		link_release(&l, a)
+		testing.expect_value(t, f.live, 0)
+		testing.expect_value(t, f.mismatched, 0)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+count_rows :: proc(t: ^testing.T, root: string, sql: cstring) -> i64 {
+	c, err := open_conn(root, false, false)
+	testing.expect_value(t, err, Error.None)
+	defer close_conn(&c)
+	n, serr := scalar(c.db, sql)
+	testing.expect_value(t, serr, Error.None)
+	return n
+}
+
+@(test)
+a_stale_writer_changes_no_intent_and_completes_nothing :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	ref := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a40")
+	exchange(t, root, ref, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a41", 0, "q", "a", nil)
+	first := Archive_Intent{note_id = 3, dir_dev = 1, dir_ino = 2}
+	second := Archive_Intent{note_id = 4, dir_dev = 1, dir_ino = 2}
+	testing.expect_value(t, put_archive_intent(root, OWNER, ref, 1, nil, first), Error.None)
+	// A writer that read no intent, or another one, changes nothing.
+	testing.expect_value(t, put_archive_intent(root, OWNER, ref, 1, nil, second), Error.Conflict)
+	testing.expect_value(t, put_archive_intent(root, OWNER, ref, 1, second, second), Error.Conflict)
+	kept, found, ierr := archive_intent(root, OWNER, ref)
+	testing.expect(t, ierr == .None && found && kept == first)
+	testing.expect_value(t, record_archive(root, OWNER, ref, second), Error.Conflict)
+	// The first recording needs the open intent in every field, not only its note.
+	other_text, other_dir := first, first
+	other_text.digest[31] = 1
+	other_dir.dir_ino = 3
+	testing.expect_value(t, record_archive(root, OWNER, ref, other_text), Error.Conflict)
+	testing.expect_value(t, record_archive(root, OWNER, ref, other_dir), Error.Conflict)
+	kept, found, ierr = archive_intent(root, OWNER, ref)
+	testing.expect(t, ierr == .None && found && kept == first)
+	testing.expect_value(t, count_rows(t, root, "SELECT note_id FROM threads"), 0)
+	testing.expect_value(t, record_archive(root, OWNER, ref, first), Error.None)
+	testing.expect_value(t, record_archive(root, OWNER, ref, first), Error.None)
+	testing.expect_value(t, record_archive(root, OWNER, ref, second), Error.Conflict)
+	testing.expect_value(t, put_archive_intent(root, OWNER, ref, 2, nil, second), Error.Conflict)
+
+	// Two closes of one note: one hook. A close naming another note is refused.
+	for request, i in ([]string{"0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a42", "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a43"}) {
+		q := Request{id = request, owner = OWNER, op = .Close, input = "close"}
+		testing.expect_value(t, request_begin(root, q), Error.None)
+		testing.expect_value(t, commit_close(root, q, ref, 4, 10, {json = "{}", body = "4"}), Error.Conflict)
+		testing.expect_value(t, commit_close(root, q, ref, 3, i64(10 + i), {json = "{}", body = "3"}), Error.None)
+	}
+	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM close_hooks"), 1)
+	testing.expect_value(t, count_rows(t, root, "SELECT closed_ms FROM threads"), 10)
+
+	planned := Promote_Intent{note_id = 3, task_id = 8, board_version = 1}
+	rival := Promote_Intent{note_id = 3, task_id = 9, board_version = 2}
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, nil, {note_id = 4, task_id = 8}), Error.Conflict)
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, nil, planned), Error.None)
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, nil, rival), Error.Conflict)
+	link := Link{owner = OWNER, thread = ref, title = TITLE, note_id = 3, task_id = 9, handback_key = "key-9", handback_text = "text", handback_topic = "topic:ops"}
+	q := Request{id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a44", owner = OWNER, op = .Promote, input = "promote"}
+	testing.expect_value(t, request_begin(root, q), Error.None)
+	// Another task, under the open intent or one never claimed.
+	testing.expect_value(t, commit_promotion(root, q, link, planned, {json = "{}", body = "9"}), Error.Conflict)
+	testing.expect_value(t, commit_promotion(root, q, link, rival, {json = "{}", body = "9"}), Error.Conflict)
+	// A replacement may keep the task number. The writer of the old intent is stale.
+	link.task_id, link.handback_key = 8, "key-8"
+	moved := planned
+	moved.board_version = 2
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, planned, moved), Error.None)
+	testing.expect_value(t, commit_promotion(root, q, link, planned, {json = "{}", body = "8"}), Error.Conflict)
+	testing.expect_value(t, commit_promotion(root, q, link, nil, {json = "{}", body = "8"}), Error.Conflict)
+	open_intent, open_found, open_err := promote_intent(root, OWNER, ref, TITLE)
+	testing.expect(t, open_err == .None && open_found && open_intent == moved)
+	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM links"), 0)
+	pending, perr := receipt(root, q.id)
+	testing.expect(t, perr == .None && pending.status == .Pending)
+	receipt_release(&pending)
+	testing.expect_value(t, commit_promotion(root, q, link, moved, {json = "{}", body = "8"}), Error.None)
+	// The recorded link completes a repeat and refuses another card and claim.
+	again := Request{id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a45", owner = OWNER, op = .Promote, input = "promote"}
+	testing.expect_value(t, request_begin(root, again), Error.None)
+	testing.expect_value(t, commit_promotion(root, again, link, nil, {json = "{}", body = "8"}), Error.None)
+	other := Request{id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a46", owner = OWNER, op = .Promote, input = "promote"}
+	testing.expect_value(t, request_begin(root, other), Error.None)
+	link.task_id, link.handback_key = 9, "key-9"
+	testing.expect_value(t, commit_promotion(root, other, link, rival, {json = "{}", body = "9"}), Error.Conflict)
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, nil, rival), Error.Conflict)
+	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM links"), 1)
+	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM promote_intents"), 0)
 	free_all(context.temp_allocator)
 }

@@ -58,7 +58,7 @@ Ees_Directory :: struct {
 Ees_Schedules :: struct {
 	rows:                [dynamic]Ees_Schedule,
 	store:               string, // borrows argv, empty without --routine-store
-	store_fd:            i32, // -1 when closed
+	store_fd:            i32, // -1 when closed, open only while its lock is held
 	bound:               Ees_Directory, // the routine rows were read from this store
 	last_tag:            u32,
 	cursor:              int,
@@ -228,20 +228,18 @@ ees_store_named :: proc(s: ^Ees_Schedules, allocator: mem.Allocator) -> (at: Ees
 }
 
 // Removes every routine row. Cron rows stay. A running agent keeps its tag,
-// which no later row gets.
+// which no later row gets. Cron rows are appended first and only once, so the
+// routine rows are one suffix: it is released from the end and cut off, and no
+// row moves.
 @(private = "file")
 ees_store_drop_rows :: proc(s: ^Ees_Schedules) {
-	for i := 0; i < len(s.rows); {
-		if s.rows[i].source >= 0 {
-			i += 1
-			continue
-		}
-		routinestore.destroy(&s.rows[i].routine)
-		ordered_remove(&s.rows, i)
-		if s.cursor > i {
-			s.cursor -= 1
-		}
+	first := len(s.rows)
+	for first > 0 && s.rows[first - 1].source < 0 {
+		first -= 1
+		routinestore.destroy(&s.rows[first].routine)
 	}
+	_ = resize(&s.rows, first) // shrinking does not allocate
+	s.cursor = min(s.cursor, first)
 }
 
 // Gives up everything that belongs to a directory the path no longer names:
@@ -314,39 +312,44 @@ ees_refresh :: proc(server: ^Ees_Server, now: i64, allocator: mem.Allocator) -> 
 		return .Out_Of_Memory
 	}
 	seen: [routine.LIST_MAX]bool
-	for i := 0; i < len(s.rows); {
+	// The rows that stay close up in order, each moved at most once.
+	kept, before_cursor := 0, 0
+	for i in 0 ..< len(s.rows) {
 		row := &s.rows[i]
-		if row.source >= 0 {
-			i += 1
-			continue
-		}
-		at := ees_page_find(page.items[:], row.routine.record.id)
-		spec: sf.Spec
-		usable := at >= 0
-		changed := usable && page.items[at].record.revision != row.routine.record.revision
-		if changed {
-			spec, usable = ees_routine_spec(s, page.items[at].record)
-		}
-		if !usable {
-			// Its running agent goes on.
-			routinestore.destroy(&row.routine)
-			ordered_remove(&s.rows, i)
-			if s.cursor > i {
-				s.cursor -= 1
+		if row.source < 0 {
+			at := ees_page_find(page.items[:], row.routine.record.id)
+			spec: sf.Spec
+			usable := at >= 0
+			changed := usable && page.items[at].record.revision != row.routine.record.revision
+			if changed {
+				spec, usable = ees_routine_spec(s, page.items[at].record)
 			}
-			continue
+			if !usable {
+				// Its running agent goes on.
+				routinestore.destroy(&row.routine)
+				if s.cursor > i {
+					before_cursor += 1
+				}
+				continue
+			}
+			seen[at] = true
+			if changed {
+				last := row.state.last_checked
+				// The two change owners. The page keeps the old snapshot of the same
+				// id, so it stays ordered for the search, and frees it.
+				row.routine, page.items[at] = page.items[at], row.routine
+				row.spec = spec
+				row.state = sf.init(&row.spec, ees_routine_start(last, row.routine.record))
+			}
 		}
-		seen[at] = true
-		if changed {
-			last := row.state.last_checked
-			// The two change owners. The page keeps the old snapshot of the same
-			// id, so it stays ordered for the search, and frees it.
-			row.routine, page.items[at] = page.items[at], row.routine
-			row.spec = spec
-			row.state = sf.init(&row.spec, ees_routine_start(last, row.routine.record))
+		if kept != i {
+			// The snapshot moves with the row. The old slot is cut off below.
+			s.rows[kept] = row^
 		}
-		i += 1
+		kept += 1
 	}
+	_ = resize(&s.rows, kept) // shrinking does not allocate
+	s.cursor -= before_cursor
 	shadowed := false
 	for &item, at in page.items {
 		if seen[at] || item.backing == nil {
@@ -428,7 +431,14 @@ ees_locks :: proc(server: ^Ees_Server, now: i64, allocator: mem.Allocator) {
 	if s.store_fd < 0 {
 		s.store_fd = ees_open_store(s.store, allocator)
 	}
-	if s.store_fd < 0 || !ees_lock(s, s.store_fd, .Store_Locked) {
+	if s.store_fd < 0 {
+		return
+	}
+	// An unheld descriptor is never kept: the path may name another folder at the
+	// next try.
+	if !ees_lock(s, s.store_fd, .Store_Locked) {
+		_ = posix.close(posix.FD(s.store_fd))
+		s.store_fd = -1
 		return
 	}
 	held: posix.stat_t

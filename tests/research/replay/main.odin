@@ -15,6 +15,7 @@ Model :: struct {
 	card_match, linked:                                        bool,
 	revision, last, board_version, planned, card_edit:         i64,
 	card_rev, cards, queued:                                   i64,
+	slot, tag, published, publications:                        i64,
 }
 
 Input :: struct {
@@ -61,6 +62,7 @@ observed :: proc(s: json.Object) -> Model {
 		linked = boolean(s, "linked"), revision = integer(s, "revision"), last = integer(s, "last"),
 		board_version = integer(s, "boardVersion"), planned = integer(s, "planned"), card_edit = integer(s, "cardEdit"),
 		card_rev = integer(s, "cardRev"), cards = integer(s, "cards"), queued = integer(s, "queued"),
+		slot = integer(s, "slot"), tag = integer(s, "tag"), published = integer(s, "published"), publications = integer(s, "publications"),
 	}
 }
 
@@ -77,6 +79,7 @@ admit_names := [rs.Admit_Result]string{
 recovery_names := [rs.Recovery]string{
 	.Apply = "Apply", .Replace = "Replace", .Adopt = "Adopt", .Corrupt = "Corrupt", .Indeterminate = "Indeterminate",
 }
+intent_names := [rs.Intent_Step]string{.Write = "Write", .Stale = "Stale", .Finished = "Finished"}
 observation_names := [rs.Observation]string{
 	.Wait = "Wait", .Succeed = "Succeed", .Fail = "Fail", .Stopped = "Stopped", .Not_Found = "Not_Found",
 }
@@ -168,6 +171,20 @@ apply :: proc(prev: Model, in_: Input) -> Model {
 		}
 	case "observe":
 		m.out = observation_names[rs.observe_receipt(status_of(m.receipt), in_.flag, in_.extra)]
+	case "claim":
+		if in_.who <= 0 || in_.rev < 0 {fail("bad claim input")}
+		d := rs.claim_intent(m.published != 0, m.slot == in_.rev)
+		m.out = intent_names[d]
+		if d == .Write {m.slot, m.tag = in_.who, in_.width}
+	case "complete":
+		if in_.who < 0 {fail("bad completion input")}
+		same := m.slot == in_.who && m.tag == in_.width
+		d := rs.complete_intent(u64(m.published), u64(m.slot), u64(in_.who), same)
+		m.out = intent_names[d]
+		if d == .Write {
+			m.slot, m.tag, m.published = 0, 0, in_.who
+			m.publications += 1
+		}
 	case "hit":
 		m.out = rs.allow_hit(in_.source, "topic:a", in_.flag) ? "kept" : "dropped"
 	case:

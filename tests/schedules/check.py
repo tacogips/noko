@@ -51,7 +51,9 @@ UNIT_MUTANTS = {"ignore_overlap": "skip_drops_while_active", "stuck_clock": "fir
                 "queue_inclusive": "queue_keeps_order", "newest_first": "queue_keeps_order"}
 HOST_TESTS = ["slots_count_by_schedule", "offered_values_are_the_declared_ones", "overlap_names_map",
               "events_schedule_drops_the_authority_of_a_replaced_routine_store",
-              "events_schedule_rejects_a_page_of_another_directory"]
+              "events_schedule_rejects_a_page_of_another_directory",
+              "events_schedule_reopens_a_contended_store_after_the_path_moves",
+              "events_schedule_drops_the_routine_rows_without_moving_them"]
 ATTR = "-custom-attribute:raven_checked,raven_wrap"
 LIMIT = 3600
 MODEL = services_agent.MODEL

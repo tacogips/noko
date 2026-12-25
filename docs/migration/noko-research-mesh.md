@@ -204,7 +204,9 @@ Answer the research question from the supplied snippets and drone_outputs only. 
 3. `new_id`, `start`. Print `Drone: ID` on stderr, in every output format.
 4. Every 100 ms: `tick(host, slot, interrupted)` until it reports the end.
 5. If `interrupted`: `cancelled`. If the state is not `Completed`:
-   `research drone failed: STATE` plus `: REASON` when there is one.
+   `research drone failed: STATE` plus `: REASON` when there is one. A completed
+   drone whose outcome the host could not store gives
+   `research drone failed: its outcome could not be stored`; its answer is not used.
 6. `drone_output(answer)`. Refused text (a NUL byte, for example):
    `research drone failed: invalid_output`. Then append to the trail.
 
@@ -215,8 +217,7 @@ gives `research drone execution is unavailable`. No other research command
 reads it.
 
 Problem texts may be temporary strings. They stay valid because nothing on this
-path calls `free_all`: `ask` keeps temporary data (`Run.request.input`) for the
-whole command. Section 7 says how the loop stays bounded.
+path calls `free_all`: `ask` keeps temporary data for the whole command. Section 7 says how the loop stays bounded.
 
 `ask` passes the trail to `commit_ask` and writes
 `"drone_refs":["ID",…]` in the order the drones ran. `trail_release` runs on

@@ -355,6 +355,69 @@ replaced_database_or_root_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, still_bound(&h), routine.Error.Unsafe)
 }
 
+@(private = "file")
+swap_here, swap_other, swap_aside: cstring
+
+// false: the other directory takes the path. true: the first one is back.
+@(private = "file")
+swap_directories :: proc(opened: bool) {
+	if !opened {
+		_ = posix.rename(swap_here, swap_aside)
+		_ = posix.rename(swap_other, swap_here)
+	} else {
+		_ = posix.rename(swap_here, swap_other)
+		_ = posix.rename(swap_aside, swap_here)
+	}
+}
+
+// The path holds the other store only while SQLite opens it. Every path check
+// before and after sees the first directory, so only the opened file can tell.
+@(test)
+a_swap_around_the_sqlite_open_is_refused :: proc(t: ^testing.T) {
+	first, ok := fixture(t)
+	if !ok { return }
+	defer cleanup(first)
+	second, ok2 := fixture(t)
+	if !ok2 { return }
+	defer cleanup(second)
+	mine := make_one(t, first, "local", 1)
+	defer destroy(&mine)
+	theirs := make_one(t, second, "local", 2)
+	defer destroy(&theirs)
+	testing.expect(t, mine.record.id != theirs.record.id)
+
+	swap_here = cstring(raw_data(concat({first, "\x00"})))
+	swap_other = cstring(raw_data(concat({second, "\x00"})))
+	swap_aside = cstring(raw_data(concat({first, ".aside\x00"})))
+	around_open = swap_directories
+	page, le := list(first, "local", {limit = 10})
+	around_open = nil
+	testing.expect_value(t, le, routine.Error.Unsafe)
+	testing.expect_value(t, len(page.items), 0)
+	destroy_page(&page)
+
+	// The swap is over, so the same calls read the first store again.
+	clean, ce := list(first, "local", {limit = 10})
+	testing.expect_value(t, ce, routine.Error.None)
+	defer destroy_page(&clean)
+	if testing.expect_value(t, len(clean.items), 1) {
+		testing.expect_value(t, clean.items[0].record.id, mine.record.id)
+	}
+	// A write that opens during a swap changes neither store.
+	around_open = swap_directories
+	l := admitted()
+	_, we := apply(first, "local", request(3), create_command("swapped"), T0, &l)
+	around_open = nil
+	testing.expect_value(t, we, routine.Error.Unsafe)
+	for root, i in ([]string{first, second}) {
+		kept, ke := list(root, "local", {limit = 10})
+		testing.expect_value(t, ke, routine.Error.None)
+		testing.expect_value(t, len(kept.items), 1)
+		if len(kept.items) == 1 { testing.expect_value(t, kept.items[0].record.id, theirs.record.id if i == 1 else mine.record.id) }
+		destroy_page(&kept)
+	}
+}
+
 @(test)
 allocation_failure_returns_no_record :: proc(t: ^testing.T) {
 	root, ok := fixture(t)

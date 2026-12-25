@@ -32,6 +32,13 @@ module research_threads {
   var queued: int
   var receipt: str
 
+  // One publication intent: zero is absent. Two writers may act on it in turn.
+  // tag tells two intents of one target apart.
+  var slot: int
+  var tag: int
+  var published: int
+  var publications: int
+
   action logStep(name: str, who: int, topicIn: int, revIn: int, width: int, flag: bool, extra: bool, source: str, result: str): bool = all {
     op' = name,
     inWho' = who,
@@ -55,13 +62,16 @@ module research_threads {
     cardRev' = cardRev, cardMatch' = cardMatch, cards' = cards,
   }
 
-  action keepLink: bool = all { linked' = linked, queued' = queued }
+  action keepSlot: bool = all { slot' = slot, tag' = tag, published' = published, publications' = publications }
+
+  action keepLink: bool = all { linked' = linked, queued' = queued, keepSlot }
 
   action init = all {
     simple("init", ""),
     isOpen' = true, failed' = false, archived' = false, conflict' = false, revision' = 0, last' = -1,
     boardVersion' = 3, planned' = -1, cardPresent' = false, cardEdit' = 0, cardRev' = 0, cardMatch' = false, cards' = 0,
     linked' = false, queued' = 0, receipt' = "missing",
+    slot' = 0, tag' = 0, published' = 0, publications' = 0,
   }
 
   pure def admit(who: int, topicIn: int, revIn: int, width: int, opened: bool, broken: bool, stored: bool, pending: bool, rev: int, lastSeq: int): str =
@@ -179,6 +189,7 @@ module research_threads {
       queued' = if (done) queued + 1 else queued,
       receipt' = if (done) "done" else "failed",
       isOpen' = isOpen, failed' = failed, archived' = archived, revision' = revision, last' = last,
+      keepSlot,
     }
 
   action repeatPromote: bool = all {
@@ -208,7 +219,41 @@ module research_threads {
       keepThread, keepBoard, keepLink,
     }
 
+  pure def claimStep(done: bool, unchanged: bool): str =
+    if (done) "Finished" else if (not(unchanged)) "Stale" else "Write"
+
+  pure def completeStep(recorded: int, intent: int, target: int, same: bool): str =
+    if (target == 0) "Stale"
+    else if (recorded != 0) (if (recorded == target) "Finished" else "Stale")
+    else if (intent != target or not(same)) "Stale"
+    else "Write"
+
+  // A writer that read prior claims the intent (target, version).
+  action claimIntent(prior: int, target: int, version: int): bool =
+    val d = claimStep(published != 0, slot == prior)
+    all {
+      logStep("claim", target, 0, prior, version, false, false, "", d),
+      slot' = if (d == "Write") target else slot,
+      tag' = if (d == "Write") version else tag,
+      published' = published, publications' = publications, linked' = linked, queued' = queued, receipt' = receipt,
+      keepThread, keepBoard,
+    }
+
+  // A writer completes the publication it made under the intent (target, version).
+  action completeIntent(target: int, version: int): bool =
+    val d = completeStep(published, slot, target, slot == target and tag == version)
+    all {
+      logStep("complete", target, 0, 0, version, false, false, "", d),
+      slot' = if (d == "Write") 0 else slot,
+      tag' = if (d == "Write") 0 else tag,
+      published' = if (d == "Write") target else published,
+      publications' = if (d == "Write") publications + 1 else publications,
+      linked' = linked, queued' = queued, receipt' = receipt,
+      keepThread, keepBoard,
+    }
+
   val safe = queued <= 1 and cards <= 1 and (linked implies queued == 1) and last >= -1
+    and publications <= 1 and (published != 0 implies publications == 1)
 
   action stepAsk =
     nondet who = Set(1, 2).oneOf()
@@ -231,9 +276,20 @@ module research_threads {
     nondet general = Set(true, false).oneOf()
     hit(source, general)
 
+  action stepClaim =
+    nondet prior = Set(0, 7, 8).oneOf()
+    nondet target = Set(7, 8).oneOf()
+    nondet version = Set(1, 2).oneOf()
+    claimIntent(prior, target, version)
+
+  action stepComplete =
+    nondet target = Set(0, 7, 8).oneOf()
+    nondet version = Set(1, 2).oneOf()
+    completeIntent(target, version)
+
   action step = any {
     stepAsk, archive, closeThread, breakThread, plan, applyCard, stepOther, editCard, rewind, recover, repeatPromote,
-    stepObserve, stepHit,
+    stepObserve, stepHit, stepClaim, stepComplete,
   }
 
   run askRun = init.then(ask(1, 1, 0, 2)).then(ask(1, 1, 1, 1)).expect(safe)
@@ -247,5 +303,16 @@ module research_threads {
   run indeterminateRun = init.then(plan).then(applyCard).then(editCard).then(recover).expect(safe)
   run corruptRun = init.then(plan).then(rewind).then(recover).expect(safe)
   run receiptRun = init.then(observe(true, false)).then(plan).then(observe(true, false)).then(observe(true, true)).then(recover).then(observe(false, false)).then(observe(true, false)).expect(safe)
+  // The second writer read no intent: it may not replace the first one's.
+  run claimRun = init.then(claimIntent(0, 7, 1)).then(claimIntent(0, 8, 1)).then(claimIntent(7, 8, 1))
+    .then(claimIntent(7, 7, 1)).expect(safe)
+  run completionRun = init.then(claimIntent(0, 8, 1)).then(completeIntent(7, 1)).then(completeIntent(8, 1))
+    .then(completeIntent(8, 1)).then(completeIntent(7, 1)).then(claimIntent(0, 7, 1)).expect(safe)
+  // A replacement keeps the target: the first writer changes nothing, the second
+  // completes, and a repeat is finished.
+  run replacedRun = init.then(claimIntent(0, 8, 1)).then(claimIntent(8, 8, 2)).then(completeIntent(8, 1))
+    .expect(published == 0 and slot == 8 and tag == 2 and out == "Stale")
+    .then(completeIntent(8, 2)).then(completeIntent(8, 1))
+    .expect(safe and published == 8 and slot == 0 and out == "Finished")
   run retrievalRun = init.then(hit("topic:a", false)).then(hit("topic:general", false)).then(hit("topic:general", true)).then(hit("topic:b", true)).expect(safe)
 }

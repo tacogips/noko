@@ -7,6 +7,7 @@ import "../adapter"
 import rs "../research"
 import agent "../../vendor/miko/agent"
 import "core:encoding/json"
+import "core:mem"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -38,27 +39,30 @@ cancel_requested :: proc(ctx: rawptr) -> bool {
 
 @(private)
 Answer :: struct {
-	markdown: string,
-	cited:    []string,
+	allocator: mem.Allocator,
+	markdown:  string,
+	cited:     []string,
 }
 
 @(private)
 answer_release :: proc(a: ^Answer) {
-	delete(a.markdown)
-	for key in a.cited {delete(key)}
-	delete(a.cited)
+	delete(a.markdown, a.allocator)
+	for key in a.cited {delete(key, a.allocator)}
+	delete(a.cited, a.allocator)
 	a^ = {}
 }
 
 // Strict decoding of the structured turn. A plan is never an answer. When the
 // turn asks for a drone only the plan is returned, as an owned copy; else plan
-// is empty.
+// is empty. A failed allocation refuses the whole turn: no citation is dropped.
 @(private)
-decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: string, problem: string) {
+decode_answer :: proc(text: string, sources: []Source, allocator := context.allocator) -> (out: Answer, plan: string, problem: string) {
 	invalid :: "research agent returned an invalid answer"
-	value, err := json.parse(transmute([]u8)text, json.DEFAULT_SPECIFICATION, true)
+	exhausted :: "research answer did not fit in memory"
+	value, err := json.parse(transmute([]u8)text, json.DEFAULT_SPECIFICATION, true, allocator)
+	if err == .Out_Of_Memory {return {}, "", exhausted}
 	if err != .None {return {}, "", invalid}
-	defer json.destroy_value(value)
+	defer json.destroy_value(value, allocator)
 	object, ook := value.(json.Object)
 	if !ook {return {}, "", invalid}
 	markdown, mok := object["answer_markdown"].(json.String)
@@ -69,13 +73,18 @@ decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: st
 	if bool(drone) {
 		wanted := string(research_plan)
 		if len(strings.trim_space(wanted)) == 0 || len(wanted) > rs.MAX_TURN_BYTES {return {}, "", invalid}
-		copied, cerr := strings.clone(wanted)
-		if cerr != nil {return {}, "", invalid}
+		copied, cerr := strings.clone(wanted, allocator)
+		if cerr != nil {return {}, "", exhausted}
 		return {}, copied, ""
 	}
 	if len(strings.trim_space(string(markdown))) == 0 {return {}, "", invalid}
-	keys := make([dynamic]string)
-	for item in cited {
+	built := Answer{allocator = allocator}
+	published := false
+	defer if !published {answer_release(&built)}
+	keys, kerr := make([]string, len(cited), allocator)
+	if kerr != nil {return {}, "", exhausted}
+	built.cited = keys
+	for item, i in cited {
 		key, kok := item.(json.String)
 		found := false
 		if kok {
@@ -83,16 +92,16 @@ decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: st
 				if s.key == string(key) {found = true}
 			}
 		}
-		if !found {
-			partial := Answer{cited = keys[:]}
-			answer_release(&partial)
-			return {}, "", "answer cites a document outside retrieved sources"
-		}
-		append(&keys, strings.clone(string(key)))
+		if !found {return {}, "", "answer cites a document outside retrieved sources"}
+		own, cerr := strings.clone(string(key), allocator)
+		if cerr != nil {return {}, "", exhausted}
+		built.cited[i] = own
 	}
-	out.markdown = strings.clone(string(markdown))
-	out.cited = keys[:]
-	return out, "", ""
+	body, berr := strings.clone(string(markdown), allocator)
+	if berr != nil {return {}, "", exhausted}
+	built.markdown = body
+	published = true
+	return built, "", ""
 }
 
 @(private)

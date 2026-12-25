@@ -21,7 +21,8 @@ TESTS = ROOT / "tests/research"
 SEEDS = 20
 STEPS = 30
 WITNESSES = ["askRun", "refusalRun", "overflowRun", "closeRun", "archivedRun", "promoteRun", "adoptRun",
-             "replaceRun", "indeterminateRun", "corruptRun", "receiptRun", "retrievalRun"]
+             "replaceRun", "indeterminateRun", "corruptRun", "receiptRun", "retrievalRun", "claimRun", "completionRun",
+             "replacedRun"]
 CONTROLS = {
     "owner_omitted": "refusalRun",
     "archived_append": "archivedRun",
@@ -30,11 +31,15 @@ CONTROLS = {
     "duplicate_promotion": "promoteRun",
     "title_only_adoption": "replaceRun",
     "skip_recheck": "retrievalRun",
+    "blind_claim": "claimRun",
+    "stale_completion": "completionRun",
+    "target_only_completion": "replacedRun",
 }
 UNIT_TESTS = {
     "research": ["admission_compares_every_field_and_the_exact_bound", "promotion_recovery_covers_every_row",
                  "archive_recovery_and_receipts_fail_closed", "values_keep_the_native_text_shapes",
-                 "rounds_stop_at_three_turns_and_two_drones", "batches_of_one_to_four_turns_keep_the_exact_bound"],
+                 "rounds_stop_at_three_turns_and_two_drones", "batches_of_one_to_four_turns_keep_the_exact_bound",
+                 "intent_writers_compare_before_they_write"],
     "researchcli": ["five_forms_parse_with_each_pair_once", "parser_diagnostics_keep_their_order"],
 }
 

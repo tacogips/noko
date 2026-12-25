@@ -88,6 +88,41 @@ recover_archive :: proc(f: Archive_Facts) -> Archive_Recovery {
 	return .Publish
 }
 
+// The archive and the promotion intent share these two rules. Another writer may
+// act between a read and a write, so both are decided again inside the write
+// transaction.
+Intent_Step :: enum u8 {
+	Write,
+	Stale, // the store no longer holds what this writer read
+	Finished, // the publication is already recorded
+}
+
+// Claiming or replacing an intent. unchanged: the store holds exactly the intent
+// the writer read, or still none.
+claim_intent :: proc(published, unchanged: bool) -> Intent_Step {
+	if published {return .Finished}
+	when MUTANT != "blind_claim" {
+		if !unchanged {return .Stale}
+	}
+	return .Write
+}
+
+// Completing a publication. recorded is the target of the finished publication,
+// intent that of the open intent and target that of this writer; zero is absent.
+// same: the open intent equals, field for field, the one this writer published
+// under. A replacement may keep the target.
+complete_intent :: proc(recorded, intent, target: u64, same: bool) -> Intent_Step {
+	if target == 0 {return .Stale}
+	if recorded != 0 {return recorded == target ? .Finished : .Stale}
+	when MUTANT != "stale_completion" {
+		if intent != target {return .Stale}
+		when MUTANT != "target_only_completion" {
+			if !same {return .Stale}
+		}
+	}
+	return .Write
+}
+
 Receipt_Status :: enum u8 {
 	Missing,
 	Pending,

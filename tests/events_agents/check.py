@@ -42,7 +42,7 @@ PKG = ROOT / "odin/eventsserve"
 PROOF = PKG / "proofs/EventsAgents.lean"
 SPEC = PKG / "agents.qnt"
 THEOREMS = ["launch_needs_grant", "launch_within_limit", "no_agents_in_process", "last_wins",
-            "accepted_append_fits"]
+            "accepted_append_fits", "admitted_line_readable", "receipt_allowance_is_tight"]
 NAMED = ["launch", "ungranted", "ceiling", "mock", "spawn_failed", "absent", "crash_before_spawn",
          "crash_after_spawn", "redelivery", "stop_before_record"]
 # mutant: (named run, the field that must differ)
@@ -75,12 +75,37 @@ def source_rules():
         for imported in re.findall(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', source.read_text(), re.M):
             require(imported.startswith(("core:", "base:")), source.name, "imports", imported)
     text = PROOF.read_text()
+    proof_rules(text)
+    proof_rule_controls(text)
+
+
+def proof_rules(text):
     code = "\n".join(line.split("--")[0] for line in re.sub(r"/-.*?-/", "", text, flags=re.S).splitlines())
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "opaque"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses", banned)
     for theorem in THEOREMS:
         require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem", theorem)
-        require(f"#print axioms {theorem}" in text, "no axiom audit of", theorem)
+        require(re.search(r"^#print axioms " + theorem + r"[ \t]*$", code, re.M), "no axiom audit of", theorem)
+
+
+def proof_rule_controls(text):
+    """Every theorem and every print is needed. The changes exist only in memory."""
+    for theorem in THEOREMS:
+        printing = "#print axioms " + theorem + "\n"
+        require(text.count(printing) == 1, "the source control lost the print of", theorem)
+        missing = "missing theorem " + theorem
+        unaudited = "no axiom audit of " + theorem
+        for label, changed, expected in (
+                ("declaration", re.sub(r"\btheorem " + theorem + r"\b", "", text), missing),
+                ("print", text.replace(printing, ""), unaudited),
+                ("commented print", text.replace(printing, "-- " + printing), unaudited)):
+            require(changed != text, "the source control changed nothing:", label, theorem)
+            try:
+                proof_rules(changed)
+            except ValueError as error:
+                require(str(error) == expected, "rejected for another reason:", label, theorem, error)
+            else:
+                require(False, "accepted a proof without its", label, theorem)
 
 
 # ---------------------------------------------------------------------------

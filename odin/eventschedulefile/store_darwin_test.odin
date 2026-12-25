@@ -340,28 +340,115 @@ test_allocation_failure :: proc(t: ^testing.T) {
 	testing.expect_value(t, contents(t, dir), paused_b())
 }
 
-// The whole file, however large.
+// Reads the whole file into the caller's scratch and returns its length. ok is
+// false when a step fails or the file does not fit; the end of the file alone
+// ends the loop.
 @(private = "file")
-large_contents :: proc(t: ^testing.T, dir: string) -> []u8 {
+large_read :: proc(dir: string, scratch: []u8) -> (n: int, ok: bool) {
 	fd := posix.open(config_path(dir), {})
-	testing.expect(t, fd >= 0)
-	defer posix.close(fd)
-	buf := make([]u8, MAX_DOCUMENT + 64, context.allocator)
-	n := 0
-	for n < len(buf) {
-		got := esf_read(i32(fd), raw_data(buf[n:]), len(buf) - n)
+	if fd < 0 {
+		return 0, false
+	}
+	ended := false
+	for n < len(scratch) {
+		got := esf_read(i32(fd), raw_data(scratch[n:]), len(scratch) - n)
+		if got < 0 && posix.errno() == .EINTR {
+			continue
+		}
+		ended = got == 0
 		if got <= 0 {
 			break
 		}
 		n += int(got)
 	}
-	return buf[:n]
+	closed := posix.close(fd) == .OK
+	return n, ended && closed
+}
+
+// The default heap ignores the size of a release. This one records it.
+@(private = "file")
+Sized :: struct {
+	backing:       mem.Allocator,
+	blocks:        [8]struct {
+		at:   rawptr,
+		size: int,
+	},
+	made, freed:   int,
+	mismatched:    int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Sized)(data)
+	if mode == .Free && old != nil {
+		found := false
+		for &block in s.blocks {
+			if block.at == old {
+				found = block.size == old_size
+				block = {}
+				break
+			}
+		}
+		s.freed += 1
+		if !found {
+			s.mismatched += 1
+		}
+	}
+	out, err := s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+	if (mode == .Alloc || mode == .Alloc_Non_Zeroed) && err == nil && raw_data(out) != nil {
+		s.made += 1
+		for &block in s.blocks {
+			if block.at == nil {
+				block = {raw_data(out), size}
+				break
+			}
+		}
+	}
+	return out, err
+}
+
+@(private = "file")
+large_scratch :: proc(t: ^testing.T, sized: ^Sized) -> ([]u8, bool) {
+	scratch, err := make([]u8, MAX_DOCUMENT + 64, mem.Allocator{sized_proc, sized})
+	ok := testing.expect(t, err == nil && len(scratch) == MAX_DOCUMENT + 64)
+	return scratch, ok
+}
+
+// A failed read is not the end of a file.
+@(test)
+test_large_read_tells_failure_from_the_end :: proc(t: ^testing.T) {
+	dir := fixture(t, "")
+	sized := Sized{backing = context.allocator}
+	scratch, ok := large_scratch(t, &sized)
+	if !ok {
+		return
+	}
+	n, read_ok := large_read(dir, scratch)
+	testing.expect(t, read_ok && n == 0)
+	// A directory opens but cannot be read.
+	testing.expect(t, posix.unlink(config_path(dir)) == .OK)
+	testing.expect(t, posix.mkdir(config_path(dir), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	_, read_ok = large_read(dir, scratch)
+	testing.expect(t, !read_ok)
+	testing.expect(t, posix.rmdir(config_path(dir)) == .OK)
+	_, read_ok = large_read(dir, scratch)
+	testing.expect(t, !read_ok) // no file to open
+	delete(scratch, mem.Allocator{sized_proc, &sized})
+	testing.expect_value(t, sized.freed, sized.made)
+	testing.expect_value(t, sized.mismatched, 0)
 }
 
 @(test)
 test_cancel_never_stores_a_document_a_reader_refuses :: proc(t: ^testing.T) {
 	// Source a has no paused member, so cancelling it inserts 14 bytes.
 	INSERTED :: len(`,"paused":true`)
+	sized := Sized{backing = context.allocator}
+	defer {
+		// Four reads, each released with the size it was made with.
+		testing.expect_value(t, sized.made, 4)
+		testing.expect_value(t, sized.freed, 4)
+		testing.expect_value(t, sized.mismatched, 0)
+	}
 	for size in ([3]int{MAX_DOCUMENT - INSERTED, MAX_DOCUMENT - INSERTED + 1, MAX_DOCUMENT}) {
 		padded := make([]u8, size, context.allocator)
 		defer delete(padded)
@@ -370,8 +457,14 @@ test_cancel_never_stores_a_document_a_reader_refuses :: proc(t: ^testing.T) {
 		}
 		dir := fixture(t, string(padded))
 		result, status := cancel(dir, "a", NOW)
-		after := large_contents(t, dir)
-		defer delete(after, context.allocator)
+		scratch, scratch_ok := large_scratch(t, &sized)
+		if !scratch_ok {
+			return
+		}
+		defer delete(scratch, mem.Allocator{sized_proc, &sized})
+		length, read_ok := large_read(dir, scratch)
+		testing.expect(t, read_ok)
+		after := scratch[:length]
 		if size == MAX_DOCUMENT - INSERTED {
 			testing.expect_value(t, status, Status.Ok)
 			testing.expect_value(t, len(after), MAX_DOCUMENT)
@@ -402,7 +495,12 @@ test_cancel_never_stores_a_document_a_reader_refuses :: proc(t: ^testing.T) {
 	result, status := cancel(dir, "b", NOW)
 	defer result_destroy(&result)
 	testing.expect_value(t, status, Status.Ok)
-	after := large_contents(t, dir)
-	defer delete(after, context.allocator)
-	testing.expect_value(t, len(after), MAX_DOCUMENT - 1)
+	scratch, scratch_ok := large_scratch(t, &sized)
+	if !scratch_ok {
+		return
+	}
+	defer delete(scratch, mem.Allocator{sized_proc, &sized})
+	length, read_ok := large_read(dir, scratch)
+	testing.expect(t, read_ok)
+	testing.expect_value(t, length, MAX_DOCUMENT - 1)
 }

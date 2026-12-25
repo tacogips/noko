@@ -38,8 +38,26 @@ foreign sqlite {
 	@(private)
 	sqlite3_extended_errcode :: proc "c" (db: rawptr) -> i32 ---
 	@(private)
+	sqlite3_file_control :: proc "c" (db: rawptr, schema: cstring, op: i32, arg: rawptr) -> i32 ---
+	@(private)
+	sqlite3_vfs_find :: proc "c" (name: cstring) -> rawptr ---
+	@(private)
 	sqlite3_db_config :: proc "c" (db: rawptr, op: i32, #c_vararg args: ..any) -> i32 ---
 }
+
+// The prefix of unixFile in the pinned amalgamation (src/os_unix.c). Every unix
+// VFS file of that build starts with it. opened_file_is checks the VFS before it
+// reads fd, so another layout is refused. A new SQLite pin must recheck it.
+@(private)
+Unix_File :: struct {
+	methods, vfs, inode: rawptr,
+	fd:                  i32,
+}
+
+@(private)
+SQLITE_VFS :: "unix"
+@(private)
+SQLITE_FCNTL_FILE_POINTER :: 7
 
 @(private)
 SQLITE_OK :: 0

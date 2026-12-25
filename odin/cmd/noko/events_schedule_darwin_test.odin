@@ -131,22 +131,14 @@ ees_clock_value :: proc(user: rawptr) -> i64 {
 	return (^i64)(user)^
 }
 
-@(test)
-events_schedule_drops_the_authority_of_a_replaced_routine_store :: proc(t: ^testing.T) {
-	hookintake.stop_clear()
-	arena: virtual.Arena
-	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
-	defer virtual.arena_destroy(&arena)
-	allocator := virtual.arena_allocator(&arena)
-
-	// Private folders below TMPDIR and, for the stores, below the user
-	// temporary directory, whose ancestors no other user can write. Left behind.
+// A receipt log folder below TMPDIR and a parent for the stores below the user
+// temporary directory, whose ancestors no other user can write. Left behind.
+// The caller closes log_fd.
+@(private = "file")
+ees_fixture_folders :: proc(t: ^testing.T, allocator := context.allocator) -> (log_fd: posix.FD, parent: string, ok: bool) {
 	base := os.get_env("TMPDIR", context.temp_allocator)
 	log_path := fmt.ctprintf("%s/schedule-log.XXXXXXXX", strings.trim_suffix(base if base != "" else "/tmp", "/"))
 	if !testing.expect(t, posix.mkdtemp(([^]u8)(log_path)) != nil) {return}
-	log_fd := posix.open(log_path, {.DIRECTORY, .CLOEXEC}, {})
-	if !testing.expect(t, log_fd >= 0) {return}
-	defer posix.close(log_fd)
 	// Darwin confstr name of the canonical per-user temporary directory.
 	user_temp, resolved: [1024]u8
 	length := posix.confstr(posix.CS(65537), raw_data(user_temp[:]), len(user_temp))
@@ -156,7 +148,22 @@ events_schedule_drops_the_authority_of_a_replaced_routine_store :: proc(t: ^test
 	parent_text := fmt.aprintf("%s/schedule-stores.XXXXXXXX", string(real), allocator = allocator)
 	parent_path := strings.clone_to_cstring(parent_text, allocator)
 	if !testing.expect(t, posix.mkdtemp(([^]u8)(parent_path)) != nil) {return}
-	parent := string(parent_path)
+	log_fd = posix.open(log_path, {.DIRECTORY, .CLOEXEC}, {})
+	if !testing.expect(t, log_fd >= 0) {return}
+	return log_fd, string(parent_path), true
+}
+
+@(test)
+events_schedule_drops_the_authority_of_a_replaced_routine_store :: proc(t: ^testing.T) {
+	hookintake.stop_clear()
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	allocator := virtual.arena_allocator(&arena)
+
+	log_fd, parent, made := ees_fixture_folders(t, allocator)
+	if !made {return}
+	defer posix.close(log_fd)
 	store := fmt.aprintf("%s/store", parent, allocator = allocator)
 	other := fmt.aprintf("%s/other", parent, allocator = allocator)
 	aside := fmt.aprintf("%s/aside", parent, allocator = allocator)
@@ -274,26 +281,14 @@ events_schedule_rejects_a_page_of_another_directory :: proc(t: ^testing.T) {
 	defer virtual.arena_destroy(&arena)
 	allocator := virtual.arena_allocator(&arena)
 
-	// Private folders as above. Left behind.
-	base := os.get_env("TMPDIR", context.temp_allocator)
-	log_path := fmt.ctprintf("%s/schedule-log.XXXXXXXX", strings.trim_suffix(base if base != "" else "/tmp", "/"))
-	if !testing.expect(t, posix.mkdtemp(([^]u8)(log_path)) != nil) {return}
-	log_fd := posix.open(log_path, {.DIRECTORY, .CLOEXEC}, {})
-	if !testing.expect(t, log_fd >= 0) {return}
+	log_fd, parent, made := ees_fixture_folders(t, allocator)
+	if !made {return}
 	defer posix.close(log_fd)
-	user_temp, resolved: [1024]u8
-	length := posix.confstr(posix.CS(65537), raw_data(user_temp[:]), len(user_temp))
-	if !testing.expect(t, length > 1 && length <= len(user_temp)) {return}
-	real := posix.realpath(cstring(raw_data(user_temp[:])), raw_data(resolved[:]))
-	if !testing.expect(t, real != nil) {return}
-	parent_text := fmt.aprintf("%s/schedule-stores.XXXXXXXX", string(real), allocator = allocator)
-	parent_path := strings.clone_to_cstring(parent_text, allocator)
-	if !testing.expect(t, posix.mkdtemp(([^]u8)(parent_path)) != nil) {return}
-	store := fmt.aprintf("%s/store", string(parent_path), allocator = allocator)
+	store := fmt.aprintf("%s/store", parent, allocator = allocator)
 	swap := Ees_Swap{
 		store = strings.clone_to_cstring(store, allocator),
-		other = fmt.caprintf("%s/other", string(parent_path), allocator = allocator),
-		aside = fmt.caprintf("%s/aside", string(parent_path), allocator = allocator),
+		other = fmt.caprintf("%s/other", parent, allocator = allocator),
+		aside = fmt.caprintf("%s/aside", parent, allocator = allocator),
 	}
 	if !testing.expect(t, posix.mkdir(swap.store, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
 	if !testing.expect(t, posix.mkdir(swap.other, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
@@ -349,4 +344,190 @@ events_schedule_rejects_a_page_of_another_directory :: proc(t: ^testing.T) {
 	testing.expect_value(t, offered.authority[0], u8(1))
 	testing.expect_value(t, offered.sequence, i64(1))
 	testing.expect(t, !server.run.agents.slots[0].cancelling)
+}
+
+@(private = "file")
+ees_open_descriptors :: proc() -> (n: int) {
+	for fd in 0 ..< 1024 {
+		st: posix.stat_t
+		if posix.fstat(posix.FD(fd), &st) == .OK {n += 1}
+	}
+	return
+}
+
+// A contended folder is replaced by a free one before the next try.
+@(test)
+events_schedule_reopens_a_contended_store_after_the_path_moves :: proc(t: ^testing.T) {
+	hookintake.stop_clear()
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	allocator := virtual.arena_allocator(&arena)
+
+	log_fd, parent, made := ees_fixture_folders(t, allocator)
+	if !made {return}
+	defer posix.close(log_fd)
+	store := fmt.aprintf("%s/store", parent, allocator = allocator)
+	c_store := strings.clone_to_cstring(store, allocator)
+	c_other := fmt.caprintf("%s/other", parent, allocator = allocator)
+	c_aside := fmt.caprintf("%s/aside", parent, allocator = allocator)
+	if !testing.expect(t, posix.mkdir(c_store, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	if !testing.expect(t, posix.mkdir(c_other, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	if !ees_put_routine(t, store, "alpha", 1, 1) || !ees_put_routine(t, string(c_other), "beta", 2, 2) {return}
+	holder := posix.open(c_store, {.DIRECTORY, .CLOEXEC}, {})
+	if !testing.expect(t, holder >= 0) {return}
+	defer posix.close(holder)
+	testing.expect_value(t, ees_test_flock(i32(holder), 2 | 4), i32(0))
+
+	now := EES_MINUTE + 30
+	offered: Ees_Offered
+	config := Ees_Config{root_fd = i32(log_fd)}
+	server, server_err := new(Ees_Server, allocator)
+	if !testing.expect(t, server_err == nil && server != nil) {return}
+	server.run = {config = &config, mode = .Serve, opts = {routine_store = store}, stand_in = ees_record_offer, stand_in_user = &offered}
+	server.tracker = evs.limit_init(0)
+	server.schedules.store_fd = -1
+	server.schedules.clock, server.schedules.clock_user = ees_clock_value, &now
+	_, exit := ees_schedules_open(server)
+	defer ees_schedules_close(&server.schedules)
+	testing.expect_value(t, exit, 0)
+	testing.expect(t, !server.schedules.store_held)
+
+	// Every failed try closes what it opened.
+	before := ees_open_descriptors()
+	for _ in 0 ..< 8 {
+		server.schedules.lock_tried = {}
+		ees_schedules_pass(server, allocator)
+		testing.expect(t, !server.schedules.store_held)
+		testing.expect_value(t, server.schedules.store_fd, i32(-1))
+	}
+	testing.expect_value(t, ees_open_descriptors(), before)
+	testing.expect_value(t, offered.count, 0)
+
+	// A moves away, still locked, and the free B takes its path.
+	if !testing.expect(t, posix.rename(c_store, c_aside) == 0 && posix.rename(c_other, c_store) == 0) {return}
+	now = EES_MINUTE + 60
+	server.schedules.lock_tried = {}
+	ees_schedules_pass(server, allocator)
+	testing.expect(t, server.schedules.store_held)
+	testing.expect_value(t, offered.count, 1)
+	testing.expect_value(t, string(offered.workflow[:offered.length]), "beta")
+	testing.expect_value(t, offered.authority[0], u8(2))
+
+	// A is still locked by its holder.
+	probe := posix.open(c_aside, {.DIRECTORY, .CLOEXEC}, {})
+	if !testing.expect(t, probe >= 0) {return}
+	defer posix.close(probe)
+	testing.expect_value(t, ees_test_flock(i32(probe), 2 | 4), i32(-1))
+}
+
+// Counts the rows that changed slot when the listing after a new lock starts:
+// at that point every routine row was dropped and none was added.
+@(private = "file")
+Ees_Moves :: struct {
+	schedules:            ^Ees_Schedules,
+	rows:                 int,
+	first_tag:            u32, // the tag of slot zero before the drop
+	checks, moved:        int,
+}
+
+@(private = "file")
+ees_count_moves :: proc(user: rawptr, after: bool) {
+	moves := (^Ees_Moves)(user)
+	s := moves.schedules
+	if after || !s.store_held || len(s.rows) != 0 || cap(s.rows) < moves.rows {return}
+	moves.checks += 1
+	// The dropped slots are still in the buffer. A shifted row left its tag in
+	// an earlier slot.
+	slots := raw_data(s.rows)
+	for k in 0 ..< moves.rows {
+		if slots[k].tag != moves.first_tag + u32(k) {moves.moved += 1}
+	}
+}
+
+@(private = "file")
+ees_index_id :: proc(index: int, allocator := context.temp_allocator) -> string {
+	return fmt.aprintf("%032d", index + 1, allocator = allocator)
+}
+
+@(test)
+events_schedule_drops_the_routine_rows_without_moving_them :: proc(t: ^testing.T) {
+	for count in ([]int{500, 1000}) {
+		ees_drop_case(t, count)
+	}
+}
+
+@(private = "file")
+ees_drop_case :: proc(t: ^testing.T, count: int) {
+	hookintake.stop_clear()
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	allocator := virtual.arena_allocator(&arena)
+
+	log_fd, parent, made := ees_fixture_folders(t, allocator)
+	if !made {return}
+	defer posix.close(log_fd)
+	store := fmt.aprintf("%s/store", parent, allocator = allocator)
+	c_store := strings.clone_to_cstring(store, allocator)
+	if !testing.expect(t, posix.mkdir(c_store, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return}
+	link := routine.Link{sequence = 1}
+	link.authority[0] = 1
+	for index in 0 ..< count {
+		command := routine.Command{action = .Create, name = "many", task = "synthetic task",
+			workflow = fmt.tprintf("w%04d", index), step_minutes = 1, policy = .Cancel_Running,
+			authority = link.authority, sequence = link.sequence}
+		row, err := routinestore.test_apply_with_id(store, "local", ees_index_id(index), command,
+			ees_index_id(index), (EES_MINUTE - 600) * 1000, &link)
+		routinestore.destroy(&row)
+		if !testing.expect_value(t, err, routine.Error.None) {return}
+	}
+
+	now := EES_MINUTE + 30
+	offered: Ees_Offered
+	config := Ees_Config{root_fd = i32(log_fd)}
+	server, server_err := new(Ees_Server, allocator)
+	if !testing.expect(t, server_err == nil && server != nil) {return}
+	server.run = {config = &config, mode = .Serve, opts = {routine_store = store}, stand_in = ees_record_offer, stand_in_user = &offered}
+	server.tracker = evs.limit_init(0)
+	server.schedules.store_fd = -1
+	server.schedules.clock, server.schedules.clock_user = ees_clock_value, &now
+	// The first listing runs unlocked and tags the rows 1 to count.
+	moves := Ees_Moves{schedules = &server.schedules, rows = count, first_tag = 1}
+	server.schedules.listing, server.schedules.listing_user = ees_count_moves, &moves
+	_, exit := ees_schedules_open(server)
+	defer ees_schedules_close(&server.schedules)
+	testing.expect_value(t, exit, 0)
+	testing.expect_value(t, moves.checks, 1)
+	testing.expect_value(t, moves.moved, 0)
+	if !testing.expect_value(t, len(server.schedules.rows), count) {return}
+
+	// Reacquisition: the lock is given up and taken again.
+	posix.close(posix.FD(server.schedules.store_fd))
+	server.schedules.store_fd, server.schedules.store_held = -1, false
+	moves.first_tag = server.schedules.rows[0].tag
+	server.schedules.lock_tried = {}
+	now = EES_MINUTE + 45
+	ees_schedules_pass(server, allocator)
+	testing.expect_value(t, moves.checks, 2)
+	testing.expect_value(t, moves.moved, 0)
+	if !testing.expect_value(t, len(server.schedules.rows), count) {return}
+
+	// The rows fire in id order.
+	now = EES_MINUTE + 60
+	for index in 0 ..< 3 {
+		ees_schedules_pass(server, allocator)
+		testing.expect_value(t, offered.count, index + 1)
+		testing.expect_value(t, string(offered.workflow[:offered.length]), fmt.tprintf("w%04d", index))
+	}
+	// The second row, before the cursor, goes: the fourth still fires next.
+	gone, err := routinestore.apply(store, "local", ees_index_id(count), {action = .Delete, target = ees_index_id(1), expected = 1},
+		EES_MINUTE * 1000, nil)
+	routinestore.destroy(&gone)
+	testing.expect_value(t, err, routine.Error.None)
+	server.schedules.refreshed = {}
+	ees_schedules_pass(server, allocator)
+	testing.expect_value(t, len(server.schedules.rows), count - 1)
+	testing.expect_value(t, offered.count, 4)
+	testing.expect_value(t, string(offered.workflow[:offered.length]), "w0003")
 }

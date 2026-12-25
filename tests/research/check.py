@@ -163,6 +163,20 @@ class Env:
         finally:
             db.close()
 
+    def receipts(self):
+        """Every stored request receipt, all columns."""
+        db = sqlite3.connect(f"file:{self.root / 'store' / 'research.db'}?mode=ro", uri=True)
+        try:
+            return db.execute("SELECT * FROM requests ORDER BY rowid").fetchall()
+        finally:
+            db.close()
+
+    def keeps_no_secret(self, marker):
+        """Neither a receipt nor a turn holds the marker."""
+        for row in self.receipts() + self.rows()["turns"]:
+            require(not any(isinstance(value, bytes) and marker.encode() in value for value in row),
+                    f"secret stored in {row}")
+
     def domain(self):
         return (self.rows(), (self.root / "board" / "board.img").read_bytes(), self.seed("notes"))
 
@@ -309,6 +323,17 @@ def conversation():
     secret = env.ask("research", "evidence sk-abcdefgh12345678")
     require("sk-abcdefgh" not in json.dumps(env.show(secret["thread_ref"])), "stored text is not redacted")
     require("sk-abcdefgh" not in env.launches()[-1]["prompt"], "prompt is not redacted")
+    env.keeps_no_secret("sk-abcdefgh")
+    # Two questions that redact alike are still bound differently.
+    env.ask("research", "evidence sk-ijklmnop87654321")
+    env.keeps_no_secret("sk-ijklmnop")
+    inputs = [row[3] for row in env.receipts()[-2:]]
+    require(all(value.startswith(b"sha256-v1:") and len(value) == 74 for value in inputs) and inputs[0] != inputs[1],
+            f"ask inputs {inputs}")
+    # A failed turn leaves a receipt without the question too.
+    env.script({"action": "exit", "code": 7})
+    env.refused("research agent did not complete", "research", "evidence sk-qrstuvwx12121212")
+    env.keeps_no_secret("sk-qrstuvwx")
     env.answer(EVIDENCE)
     env.ok("research", "e" * 65536)
 
@@ -358,7 +383,7 @@ def conversation():
 def interrupted():
     env = Env("interrupted")
     env.script({"action": "stall", "key": "stall"})
-    child = subprocess.Popen([str(NOKO), "research", "evidence"], env=env.variables(), cwd=env.root / "home",
+    child = subprocess.Popen([str(NOKO), "research", "evidence sk-abcdefgh12345678"], env=env.variables(), cwd=env.root / "home",
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 30
@@ -373,6 +398,8 @@ def interrupted():
             child.wait()
     require(child.returncode == 1 and out == "", f"interruption {child.returncode} {out!r} {err!r}")
     require(env.rows()["threads"] == [], "interrupted turn left a thread")
+    require(len(env.receipts()) == 1, "interrupted turn left no receipt")
+    env.keeps_no_secret("sk-abcdefgh")
 
 
 def archive_and_promote():

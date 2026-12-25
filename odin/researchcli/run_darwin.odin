@@ -12,6 +12,7 @@ import store "../research/store"
 import wb "../workboard"
 import board "../workboard/store"
 import "core:crypto"
+import "core:crypto/sha2"
 import "core:fmt"
 import "core:os"
 import "core:strings"
@@ -30,6 +31,19 @@ cut :: proc(name: string) {
 	value, found := os.lookup_env_alloc("RESEARCH_TEST_CUT", context.temp_allocator)
 	if found && value == name {os.exit(70)}
 }
+
+when ODIN_TEST {
+	// A test runs a rival writer at a named point. No product build has this.
+	@(private, thread_local)
+	rival: proc(point: string)
+}
+
+// An ask receipt binds this version tag and the SHA-256 of the exact framed
+// input, so an unredacted question is never stored.
+@(private)
+INPUT_VERSION :: "sha256-v1:"
+@(private)
+INPUT_DIGEST_BYTES :: len(INPUT_VERSION) + 64
 
 @(private)
 NOT_FOUND :: "research thread not found"
@@ -89,15 +103,42 @@ Run :: struct {
 	binding: ^Binding,
 	request: store.Request,
 	id:      rs.Thread_Ref, // backing bytes of request.id
+	digest:  [INPUT_DIGEST_BYTES]u8, // backing bytes of an ask's request.input
+}
+
+// The parts are framed with one NUL between them; an argument cannot hold one.
+@(private)
+input_digest :: proc(parts: []string, out: ^[INPUT_DIGEST_BYTES]u8) -> string {
+	ctx: sha2.Context_256
+	sha2.init_256(&ctx)
+	separator: [1]u8
+	for part, i in parts {
+		if i > 0 {sha2.update(&ctx, separator[:])}
+		sha2.update(&ctx, transmute([]u8)part)
+	}
+	sum: [32]u8
+	sha2.final(&ctx, sum[:])
+	n := copy(out[:], INPUT_VERSION)
+	digits := "0123456789abcdef"
+	for b in sum {
+		out[n], out[n + 1] = digits[b >> 4], digits[b & 15]
+		n += 2
+	}
+	return string(out[:])
 }
 
 @(private)
 request_start :: proc(r: ^Run, op: store.Operation, parts: []string) -> bool {
 	r.id = new_ref()
-	r.request = {
-		id = string(r.id.bytes[:]), owner = r.binding.owner, op = op,
-		input = strings.join(parts, "\x00", context.temp_allocator),
+	input: string
+	if op == .Ask {
+		input = input_digest(parts, &r.digest)
+	} else {
+		joined, err := strings.join(parts, "\x00", context.temp_allocator)
+		if err != nil {return false}
+		input = joined
 	}
+	r.request = {id = string(r.id.bytes[:]), owner = r.binding.owner, op = op, input = input}
 	return store.request_begin(r.binding.dirs[.Store].path, r.request) == .None
 }
 
@@ -107,6 +148,11 @@ request_failed :: proc(r: ^Run, message: string) -> int {
 	return fail(message)
 }
 
+@(private)
+receipt_matches :: proc(got: store.Receipt, q: store.Request) -> bool {
+	return got.owner == q.owner && got.op == q.op && got.input == q.input
+}
+
 // Success exists only as a matching Done receipt. The executor has returned, so
 // a Pending receipt means it stopped early.
 @(private)
@@ -114,8 +160,7 @@ observe :: proc(r: ^Run, receipt: ^store.Receipt) -> string {
 	got, err := store.receipt(r.binding.dirs[.Store].path, r.request.id)
 	if err != .None {return "research receipt could not be read"}
 	receipt^ = got
-	matches := got.owner == r.request.owner && got.op == r.request.op && got.input == r.request.input
-	switch rs.observe_receipt(got.status, matches, false) {
+	switch rs.observe_receipt(got.status, receipt_matches(got, r.request), false) {
 	case .Succeed: return ""
 	case .Not_Found: return "inbox entry not found"
 	case .Fail: return "research request failed"
@@ -308,29 +353,59 @@ next_note_id :: proc(state: ^kn.State) -> u64 {
 	return top + 1
 }
 
-// Publish the frozen transcript once. Every attempt reads the knowledge store
-// again before it publishes.
+// Attempts of one publication against rival writers, and the pause after a busy
+// knowledge store.
 @(private)
-ensure_archive :: proc(b: ^Binding, ref: rs.Thread_Ref, s: ^store.Snapshot) -> (note_id: u64, problem: string) {
-	if s.thread.note_id != 0 {return s.thread.note_id, ""}
+PUBLISH_ATTEMPTS :: 4
+@(private)
+BUSY_PAUSE :: 50 * time.Millisecond
+
+// Publish the frozen transcript once and return the recorded note. Every attempt
+// reads the thread, its intent and the knowledge store again, so a rival's
+// publication is adopted instead of repeated.
+@(private)
+ensure_archive :: proc(b: ^Binding, ref: rs.Thread_Ref) -> (note_id: u64, problem: string) {
+	for _ in 0 ..< PUBLISH_ATTEMPTS {
+		note, again, why := archive_attempt(b, ref)
+		if !again {return note, why}
+	}
+	return 0, "research archive failed"
+}
+
+// again: another writer moved the thread, the intent or the knowledge store.
+@(private)
+archive_attempt :: proc(b: ^Binding, ref: rs.Thread_Ref) -> (note_id: u64, again: bool, problem: string) {
 	failed :: "research archive failed"
 	root := b.dirs[.Store].path
 	dir := &b.dirs[.Knowledge]
-	body := transcript(s, ref)
+	s, lerr := store.load(root, b.owner, ref)
+	if lerr != .None {return 0, false, load_problem(lerr)}
+	defer store.snapshot_release(&s)
+	if s.thread.note_id != 0 {return s.thread.note_id, false, ""}
+	when ODIN_TEST {
+		if rival != nil {rival("archive_loaded")}
+	}
+	body := transcript(&s, ref)
 	defer delete(body)
 	prepared, pok := redacted(body)
-	if !pok {return 0, failed}
+	if !pok {return 0, false, failed}
 	defer delete(prepared)
 	digest := ([32]u8)(kn.content_id_of(transmute([]u8)prepared))
 
 	intent, found, ierr := store.archive_intent(root, b.owner, ref)
-	if ierr != .None {return 0, load_problem(ierr)}
-	if found && (intent.dir_dev != dir.device || intent.dir_ino != dir.ino) {return 0, UNBOUND}
+	if ierr != .None {return 0, false, load_problem(ierr)}
+	if found && (intent.dir_dev != dir.device || intent.dir_ino != dir.ino) {return 0, false, UNBOUND}
+	// The intent freezes one transcript. Another one means a writer appended and
+	// claimed after this load: publish nothing and read both again.
+	if found && intent.digest != digest {return 0, true, ""}
+	when ODIN_TEST {
+		if rival != nil {rival("archive_intent_read")}
+	}
 	storage, why := kstore.open(dir.fd)
-	if why != .None {return 0, failed}
+	if why != .None {return 0, false, failed}
 	defer kstore.close(storage)
 	state, swhy := kstore.snapshot(storage)
-	if swhy != .None {return 0, failed}
+	if swhy != .None {return 0, false, failed}
 	defer kn.state_release(&state)
 
 	replace := !found
@@ -346,25 +421,42 @@ ensure_archive :: proc(b: ^Binding, ref: rs.Thread_Ref, s: ^store.Snapshot) -> (
 		switch rs.recover_archive(facts) {
 		case .Publish:
 		case .Record:
-			if store.record_archive(root, b.owner, ref, intent.note_id) != .None {return 0, failed}
-			return intent.note_id, ""
+			err := store.record_archive(root, b.owner, ref, intent)
+			if err == .Conflict {return 0, true, ""}
+			if err != .None {return 0, false, failed}
+			return intent.note_id, false, ""
 		case .Replace: replace = true
-		case .Indeterminate: return 0, "research archive outcome is indeterminate"
+		case .Indeterminate: return 0, false, "research archive outcome is indeterminate"
 		}
 	}
 	if replace {
+		prior: Maybe(store.Archive_Intent)
+		if found {prior = intent}
 		intent = {note_id = next_note_id(&state), dir_dev = dir.device, dir_ino = dir.ino, digest = digest}
-		if store.put_archive_intent(root, b.owner, ref, s.thread.revision, intent) != .None {return 0, failed}
+		err := store.put_archive_intent(root, b.owner, ref, s.thread.revision, prior, intent)
+		if err == .Conflict {return 0, true, ""}
+		if err != .None {return 0, false, failed}
 	}
 	cut("after_archive_intent")
 	result := kstore.ingest(storage, state.version, kn.System_Grant{trusted = true}, kn.Ingest{
 		id = kn.Note_ID(intent.note_id), library = CHAT_LIBRARY, notebook = CHAT_NOTEBOOK,
 		topic = s.thread.topic, category = .Chat_Log, markdown = body,
 	})
-	if result.reason != .None {return 0, failed}
+	#partial switch result.reason {
+	case .None:
+	case .Stale_Version, .Exists:
+		return 0, true, ""
+	case .Busy:
+		time.sleep(BUSY_PAUSE)
+		return 0, true, ""
+	case:
+		return 0, false, failed
+	}
 	cut("after_archive_publish")
-	if store.record_archive(root, b.owner, ref, intent.note_id) != .None {return 0, failed}
-	return intent.note_id, ""
+	err := store.record_archive(root, b.owner, ref, intent)
+	if err == .Conflict {return 0, true, ""}
+	if err != .None {return 0, false, failed}
+	return intent.note_id, false, ""
 }
 
 @(private)
@@ -373,14 +465,14 @@ close_thread :: proc(b: ^Binding, ref: rs.Thread_Ref) -> int {
 	id := ref
 	s, err := store.load(root, b.owner, ref)
 	if err != .None {return fail(load_problem(err))}
-	defer store.snapshot_release(&s)
+	store.snapshot_release(&s)
 	run := Run{binding = b}
 	if !request_start(&run, .Close, {"close", string(id.bytes[:])}) {return fail("research store failed")}
-	note, problem := ensure_archive(b, ref, &s)
+	note, problem := ensure_archive(b, ref)
 	if problem != "" {return request_failed(&run, problem)}
 	body := fmt.tprintf("%d", note)
 	json := fmt.tprintf(`{{"note_id":"%d"}}`, note)
-	if store.commit_close(root, run.request, ref, now_ms(), {json = json, body = body}) != .None {
+	if store.commit_close(root, run.request, ref, note, now_ms(), {json = json, body = body}) != .None {
 		return request_failed(&run, "research commit failed")
 	}
 	cut("after_close_commit")
@@ -407,51 +499,90 @@ board_facts :: proc(state: ^wb.State, intent: store.Promote_Intent, topic: wb.To
 	return f
 }
 
-// Create the planned card, or adopt it when an earlier attempt already did.
 @(private)
-publish_card :: proc(b: ^Binding, ref: rs.Thread_Ref, topic: wb.Topic_ID, title: string, note: u64) -> (task: u64, problem: string) {
+Card :: struct {
+	task:   u64,
+	intent: Maybe(store.Promote_Intent), // nil: the link is already recorded
+}
+
+// Create the planned card, or adopt what an earlier or rival writer did. Each
+// pass reads the link, the intent and the board again, and the board is changed
+// only under an intent this writer read or claimed.
+@(private)
+publish_card :: proc(b: ^Binding, ref: rs.Thread_Ref, topic: wb.Topic_ID, title: string, note: u64) -> (card: Card, problem: string) {
 	failed :: "research promotion failed"
 	root := b.dirs[.Store].path
 	dir := &b.dirs[.Board]
-	intent, found, ierr := store.promote_intent(root, b.owner, ref, title)
-	if ierr != .None {return 0, load_problem(ierr)}
-	if found && (intent.dir_dev != dir.device || intent.dir_ino != dir.ino) {return 0, UNBOUND}
 	storage, why := board.open(dir.fd)
-	if why != .None {return 0, failed}
+	if why != .None {return {}, failed}
 	defer board.close(storage)
-	for _ in 0 ..< 3 {
+	for _ in 0 ..< PUBLISH_ATTEMPTS {
+		link, linked, lerr := store.link_get(root, b.owner, ref, title)
+		if lerr != .None {return {}, load_problem(lerr)}
+		if linked {
+			done := link.task_id
+			store.link_release(&link)
+			return {task = done}, ""
+		}
+		intent, found, ierr := store.promote_intent(root, b.owner, ref, title)
+		if ierr != .None {return {}, load_problem(ierr)}
+		if found && (intent.dir_dev != dir.device || intent.dir_ino != dir.ino) {return {}, UNBOUND}
+		// An intent for another archived note is refused before any board write.
+		if found && intent.note_id != note {return {}, failed}
+		when ODIN_TEST {
+			if rival != nil {rival("promote_intent_read")}
+		}
 		state, swhy := board.snapshot(storage)
-		if swhy != .None {return 0, failed}
+		if swhy != .None {return {}, failed}
 		defer wb.state_release(&state)
 		replace := !found
 		if found {
 			switch rs.recover_promotion(intent.board_version, board_facts(&state, intent, topic, title)) {
 			case .Apply:
 			case .Replace: replace = true
-			case .Adopt: return intent.task_id, ""
-			case .Corrupt: return 0, failed
-			case .Indeterminate: return 0, "research promotion outcome is indeterminate"
+			case .Adopt: return {intent.task_id, intent}, ""
+			case .Corrupt: return {}, failed
+			case .Indeterminate: return {}, "research promotion outcome is indeterminate"
 			}
 		}
 		if replace {
 			lookup, anchor := wb.topic_lookup(&state, topic)
-			if lookup != .Anchored {return 0, "topic has no board item"}
+			if lookup != .Anchored {return {}, "topic has no board item"}
+			prior: Maybe(store.Promote_Intent)
+			if found {prior = intent}
 			intent = {
 				note_id = note, dir_dev = dir.device, dir_ino = dir.ino,
 				parent = u64(anchor), board_version = state.version, task_id = state.next_task,
 			}
-			if store.put_promote_intent(root, b.owner, ref, title, intent) != .None {return 0, failed}
-			found = true
+			err := store.put_promote_intent(root, b.owner, ref, title, prior, intent)
+			if err == .Conflict {continue}
+			if err != .None {return {}, failed}
 		}
 		cut("after_promote_intent")
 		result := board.apply(storage, intent.board_version, wb.Create{topic = topic, kind = .Task, title = title, parent = wb.Task_ID(intent.parent)})
 		// A stale version applied nothing. The next pass plans from a fresh read.
 		if result.reason == .Stale_Version {continue}
-		if result.reason != .None || u64(result.task) != intent.task_id {return 0, failed}
+		if result.reason != .None || u64(result.task) != intent.task_id {return {}, failed}
 		cut("after_board_apply")
-		return intent.task_id, ""
+		return {intent.task_id, intent}, ""
 	}
-	return 0, failed
+	return {}, failed
+}
+
+// Link, hand-back and the Done receipt of one published card.
+@(private)
+record_promotion :: proc(b: ^Binding, q: store.Request, ref: rs.Thread_Ref, topic: wb.Topic_ID, title: string, note: u64, card: Card) -> store.Error {
+	task := card.task
+	id := ref
+	topic_id := topic
+	recorded := store.Link{
+		owner = b.owner, thread = ref, title = title, note_id = note, task_id = task,
+		handback_key = fmt.tprintf("research-promote:%s:%d", string(id.bytes[:]), task),
+		handback_text = fmt.tprintf("[board:%d] %s", task, title),
+		handback_topic = wb.topic_string(&topic_id),
+	}
+	result := store.Result{json = fmt.tprintf(`{{"work_item_id":"%d"}}`, task), body = fmt.tprintf("%d", task)}
+	return store.commit_promotion(b.dirs[.Store].path, q, recorded, card.intent, result)
 }
 
 @(private)
@@ -494,19 +625,11 @@ promote :: proc(b: ^Binding, ref: rs.Thread_Ref, title: string) -> int {
 		if lookup, _ := wb.topic_lookup(&state, topic); lookup != .Anchored {return fail("topic has no board item")}
 	}
 	if !request_start(&run, .Promote, parts) {return fail("research store failed")}
-	note, problem := ensure_archive(b, ref, &s)
+	note, problem := ensure_archive(b, ref)
 	if problem != "" {return request_failed(&run, problem)}
-	task, card_problem := publish_card(b, ref, topic, title, note)
+	card, card_problem := publish_card(b, ref, topic, title, note)
 	if card_problem != "" {return request_failed(&run, card_problem)}
-	topic_id := topic
-	recorded := store.Link{
-		owner = b.owner, thread = ref, title = title, note_id = note, task_id = task,
-		handback_key = fmt.tprintf("research-promote:%s:%d", string(id.bytes[:]), task),
-		handback_text = fmt.tprintf("[board:%d] %s", task, title),
-		handback_topic = wb.topic_string(&topic_id),
-	}
-	result := store.Result{json = fmt.tprintf(`{{"work_item_id":"%d"}}`, task), body = fmt.tprintf("%d", task)}
-	if store.commit_promotion(root, run.request, recorded, result) != .None {
+	if record_promotion(b, run.request, ref, topic, title, note, card) != .None {
 		return request_failed(&run, "research commit failed")
 	}
 	cut("after_promote_commit")
