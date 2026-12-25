@@ -27,7 +27,11 @@ desired_rows :: proc(paths: Paths, lock: Lockfile) -> ([]Desired, string) {
 		for w, i in info.workflows {
 			if !view.valid_workflow_id(w.id) {return nil, "unsupported workflow definition"}
 			if i > 0 && info.workflows[i - 1].id == w.id {return nil, "duplicate workflow id"}
-			append(&out, Desired{{e.name, e.version, w.id, w.path, hex_sha256(w.bytes), true}, w.bytes})
+			digest := hex_sha256(w.bytes)
+			if digest == "" {return nil, OUT_OF_MEMORY}
+			if count, failed := append(&out, Desired{{e.name, e.version, w.id, w.path, digest, true}, w.bytes}); failed != nil || count != 1 {
+				return nil, OUT_OF_MEMORY
+			}
 		}
 	}
 	return out[:], ""
@@ -38,7 +42,8 @@ desired_rows :: proc(paths: Paths, lock: Lockfile) -> ([]Desired, string) {
 stored_rows :: proc(db: rawptr, paths: Paths) -> ([]store.Row, bool) {
 	found, ok := query(db, "SELECT package_name, package_version, workflow_id, relative_path, content_digest, active, definition_json FROM package_workflows WHERE store_scope=?1 AND store_root=?2", {paths.scope, paths.store_root})
 	if !ok {return nil, false}
-	out := make([]store.Row, len(found))
+	out, failed := make([]store.Row, len(found))
+	if failed != nil {return nil, false}
 	for row, i in found {
 		values: [5]string
 		for column in 0 ..< 5 {
@@ -98,6 +103,10 @@ sync_scope :: proc(w: ^Work, paths: Paths) -> (report: Sync_Report, err: string)
 	report.packages = len(lock.entries)
 	digest := lock.digest
 	if !lock.present {digest = hex_sha256(lock_bytes(nil))}
+	// The wanted set prunes rows, so it must be whole before anything is written.
+	wanted, wanted_err := make([]store.Row, len(desired))
+	if wanted_err != nil || !complete(w) || digest == "" {return report, OUT_OF_MEMORY}
+	for d, i in desired {wanted[i] = d.row}
 
 	db, opened := open_database(w.env.db_path)
 	if !opened {return report, "cannot open the package database"}
@@ -112,8 +121,6 @@ sync_scope :: proc(w: ^Work, paths: Paths) -> (report: Sync_Report, err: string)
 	state, read_state := sync_state(db, paths)
 	existing, read_rows := stored_rows(db, paths)
 	if !read_state || !read_rows {return report, "corrupt package database"}
-	wanted := make([]store.Row, len(desired))
-	for d, i in desired {wanted[i] = d.row}
 	report.delta = store.reconcile(existing, wanted)
 	matching := store.rows_match(report.delta)
 	outcome, _ := store.decide({verb = .Sync, lock_valid = true, pin_matches = true, synced = store.is_synced(state, digest), rows_match = matching})
@@ -121,11 +128,13 @@ sync_scope :: proc(w: ^Work, paths: Paths) -> (report: Sync_Report, err: string)
 	if reason != .None {return report, "package sync generation is exhausted"}
 	if outcome == .Unchanged && !write {return report, ""}
 	if outcome != .Committed || !write {return report, failed}
+	if !complete(w) {return report, OUT_OF_MEMORY}
 	if !write_rows(db, paths, existing, desired) {return report, failed}
 	if !execute_sql(db, "INSERT OR REPLACE INTO package_sync_state VALUES(?1,?2,?3,?4)", {paths.scope, paths.store_root, next.digest, next.generation}) {
 		return report, failed
 	}
+	if !complete(w) {return report, OUT_OF_MEMORY}
 	if !execute_sql(db, "COMMIT") {return report, failed}
-	committed = true
+	committed, w.committed = true, true
 	return report, ""
 }

@@ -7,6 +7,7 @@ package pkgstore_local
 
 import "base:runtime"
 import "core:encoding/json"
+import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
@@ -38,22 +39,33 @@ Fetched :: struct {
 	owner, repository, revision, path: string,
 }
 
-// Private staging folders removed when the command ends.
+@(private)
+Stage :: struct {
+	path: string,
+	id:   Identity,
+}
+
+// One command. Private staging folders are removed when it ends.
 @(private)
 Work :: struct {
-	env:      Env,
-	services: Services,
-	stages:   [dynamic]string,
-	fetched:  [dynamic]Fetched,
+	env:       Env,
+	services:  Services,
+	stages:    [dynamic]Stage,
+	fetched:   [dynamic]Fetched,
+	strict:    Strict,
+	probe:     Probe,
+	committed: bool, // the store, a destination or the database changed
+	receipt_limit: int, // tests lower the receipt size bound; 0 is DOCUMENT_LIMIT
 }
 
 @(private)
 work_destroy :: proc(w: ^Work) {
 	for stage in w.stages {
-		parent, leaf := parent_of(stage)
+		parent, leaf := parent_of(stage.path)
 		dir, found := open_dir(parent)
 		if found != .Found {continue}
-		remove_tree(dir, leaf)
+		storage: Path_Buffer
+		_ = remove_owned(dir, leaf, stage.id, fmt.bprintf(storage[:], "%s.gone", leaf))
 		close_fd(dir)
 	}
 }
@@ -143,16 +155,23 @@ admit_directory :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidat
 
 @(private)
 new_stage :: proc(w: ^Work) -> (string, bool) {
+	// Room for the registration exists before the folder does.
+	if reserve(&w.stages, len(w.stages) + 1) != nil {return "", false}
 	temporary := string(posix.getenv("TMPDIR"))
 	if temporary == "" {temporary = "/tmp"}
 	buf: [posix.PATH_MAX]u8
-	if posix.realpath(cstr(temporary), raw_data(buf[:])) == nil {return "", false}
-	pattern := join(strings.clone(string(cstring(raw_data(buf[:])))), "noko-package.XXXXXXXX")
-	buffer := make([]u8, len(pattern) + 1)
+	b: Path_Buffer
+	if posix.realpath(cstr(temporary, &b), raw_data(buf[:])) == nil {return "", false}
+	pattern := join(string(cstring(raw_data(buf[:]))), "noko-package.XXXXXXXX")
+	if pattern == "" {return "", false}
+	buffer, failed := make([]u8, len(pattern) + 1)
+	if failed != nil {return "", false}
 	copy(buffer, pattern)
 	if posix.mkdtemp(raw_data(buffer)) == nil {return "", false}
 	stage := string(buffer[:len(pattern)])
-	append(&w.stages, stage)
+	m, found := path_kind(stage)
+	if found != .Found {return "", false}
+	append(&w.stages, Stage{stage, m.id})
 	return stage, true
 }
 
@@ -197,7 +216,8 @@ open_output :: proc(root, name: string, executable: bool) -> i32 {
 	if found != .Found {return -1}
 	defer close_fd(dir)
 	mode: u16 = 0o700 if executable else 0o600
-	return i32(posix.openat(posix.FD(dir), cstr(leaf), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+	b: Path_Buffer
+	return i32(posix.openat(posix.FD(dir), cstr(leaf, &b), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
 }
 
 @(private)
@@ -214,7 +234,8 @@ extract_entry :: proc(root: string, source: zip.Source, e: zip.Entry) -> bool {
 @(private)
 admit_archive :: proc(w: ^Work, path, kind, reference: string) -> (c: Candidate, err: string) {
 	bad := "invalid package archive"
-	fd := i32(posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	fd := i32(posix.open(cstr(path, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return c, "cannot open package archive"}
 	defer close_fd(fd)
 	s: posix.stat_t
@@ -383,7 +404,8 @@ admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (
 	if w.services.github == nil {return c, "GitHub package sources are not available"}
 	path, problem := github_archive(w, source, revision)
 	if problem != "" {return c, problem}
-	fd := i32(posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	fd := i32(posix.open(cstr(path, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return c, bad}
 	defer close_fd(fd)
 	s: posix.stat_t

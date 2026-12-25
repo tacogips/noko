@@ -98,7 +98,8 @@ class Host:
 
     def state(self):
         lock = self.lockfile.read_bytes() if self.lockfile.exists() else None
-        return lock, inventory(self.store) if self.store.exists() else None, self.rows()
+        legacy = self.project / "riela-lock.json"
+        return lock, legacy.read_bytes() if legacy.exists() else None, inventory(self.store) if self.store.exists() else None, self.rows()
 
     def rows(self):
         if not self.database.exists():
@@ -163,6 +164,30 @@ def install(host):
         host.refused("package store has an interrupted transaction", *args)
     journal.unlink()
     return registry, app, lib
+
+
+def unregistered_collisions(host):
+    """A new root or dependency must not replace an unrelated object."""
+    seed = host.sources / "seed"
+    package(seed, "seed", literal("seed"))
+    host.ok("install", str(seed))
+    registry = host.sources / "collision-registry"
+    package(registry / "app", "app", literal("app"), dependencies=("lib",))
+    package(registry / "lib", "lib", literal("lib"))
+    write(registry / "registry-index.json", compact(
+        {"packages": [{"name": n, "directory": n} for n in ("app", "lib")]}))
+    args = ("install", "app", "--registry-local-path", str(registry), "--overwrite")
+    for key, receipt in (("app", False), ("lib", False), ("lib", True)):
+        path = host.store / ".pkg-admissions" / "lib.json" if receipt else host.store / key / "nested" / "sentinel"
+        write(path, b"foreign sentinel")
+        identity = path.stat().st_ino
+        host.refused("package destination is already occupied", *args)
+        check(path.read_bytes() == b"foreign sentinel" and path.stat().st_ino == identity,
+              f"collision at {path} changed")
+        if receipt:
+            path.unlink()
+        else:
+            shutil.rmtree(host.store / key)
 
 
 def pins(host, registry):
@@ -430,7 +455,7 @@ def main():
                 copies_and_removal(host)
                 archives_and_ephemeral(host)
                 agent(host)
-                for scenario in (configured_registry, workflow_choice, commit_without_sync):
+                for scenario in (configured_registry, workflow_choice, commit_without_sync, unregistered_collisions):
                     scenario(Host(binary, route, base / scenario.__name__))
             finally:
                 shutil.rmtree(base)

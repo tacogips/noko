@@ -44,30 +44,19 @@ resolver :: proc(ctx: rawptr, host: string, out: []transport.Address) -> int {
 	return 0
 }
 
-reason :: proc(text: string) -> string {
-	return strings.clone(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"))
-}
-
 validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, err: string) {
 	host := (^Host)(ctx)
 	result := pkgcli.run({"validate", path, "--output", "json"}, host.cwd, host.home)
 	defer pkgcli.outcome_destroy(&result)
-	if result.code != 0 {return v, reason(result.err)}
-	parsed, problem := json.parse(transmute([]u8)result.out, .JSON, true)
-	object, is_object := parsed.(json.Object)
-	if problem != nil || !is_object {return v, "unreadable package validation"}
-	name, named := object["name"].(json.String)
-	version, versioned := object["version"].(json.String)
-	digest, digested := object["digest"].(json.String)
-	if !named || !versioned || !digested {return v, "unreadable package validation"}
-	return pkglocal.Validated{strings.clone(name), strings.clone(version), strings.clone(digest)}, ""
+	if result.code != 0 {return v, pkglocal.service_reason(result.err)}
+	return pkglocal.validated_result(result.out)
 }
 
 verify_service :: proc(ctx: rawptr, scope: string) -> string {
 	host := (^Host)(ctx)
 	result := pkgcli.run({"list", "--scope", scope}, host.cwd, host.home)
 	defer pkgcli.outcome_destroy(&result)
-	if result.code != 0 {return reason(result.err)}
+	if result.code != 0 {return pkglocal.service_reason(result.err)}
 	return ""
 }
 

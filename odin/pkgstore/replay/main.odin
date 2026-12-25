@@ -12,6 +12,7 @@ import q "../../../vendor/raven/quint-odin"
 Action :: struct {
 	op:                                                  string,
 	overwrite, dry_run, deps, dependents, pin, rows: bool,
+	fault:                                           string,
 }
 
 Expected :: struct {
@@ -39,7 +40,7 @@ flag :: proc(r: q.Record, field: string) -> (bool, q.Decode_Error) {
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, {"cur", "inp", "res"}) or_return
 	r := q.expect_record(q.field_value(row, "inp")) or_return
-	q.require_exact_fields(r, {"op", "overwrite", "dryRun", "deps", "dependents", "pin", "rows"}) or_return
+	q.require_exact_fields(r, {"op", "overwrite", "dryRun", "deps", "dependents", "pin", "rows", "fault"}) or_return
 	v.op = q.expect_string(q.field_value(r, "op")) or_return
 	v.overwrite = flag(r, "overwrite") or_return
 	v.dry_run = flag(r, "dryRun") or_return
@@ -47,6 +48,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 	v.dependents = flag(r, "dependents") or_return
 	v.pin = flag(r, "pin") or_return
 	v.rows = flag(r, "rows") or_return
+	v.fault = q.expect_string(q.field_value(r, "fault")) or_return
 	return v, nil
 }
 
@@ -138,6 +140,22 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	})
 	s.outcome, s.reason = fmt.aprint(outcome), fmt.aprint(reason)
 	if outcome != .Committed {return true}
+	if verb == .Install || verb == .Update || verb == .Remove {
+		publication := store.Publication.Durable
+		switch a.fault {
+		case "rename": publication = .Unpublished
+		case "sync": publication = .Visible
+		}
+		switch store.publication_finish(publication) {
+		case .Undo:
+			s.outcome, s.reason = "Refused", "Unpublished"
+			return true
+		case .Keep_Pending:
+			s.outcome, s.reason = "Uncertain", "Recovery_Pending"
+			s.pending = true
+		case .Complete:
+		}
+	}
 	#partial switch verb {
 	case .Install:
 		s.installed = true

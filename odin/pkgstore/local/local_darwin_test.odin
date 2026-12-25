@@ -6,7 +6,34 @@ package pkgstore_local
 // expected texts are written here by hand.
 
 import vmem "core:mem/virtual"
+import "core:mem"
 import "core:testing"
+import "core:sys/posix"
+
+@(private = "file")
+selection_refuse_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	(^bool)(data)^ = true
+	return nil, .Out_Of_Memory
+}
+
+@(private = "file")
+Undo_Test_Allocator :: struct {
+	backing: mem.Allocator,
+	calls, fail_at: int,
+	hit: bool,
+}
+
+@(private = "file")
+undo_test_allocator :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	s := (^Undo_Test_Allocator)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		at := s.calls
+		s.calls += 1
+		if at == s.fail_at {s.hit = true; return nil, .Out_Of_Memory}
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
 
 @(private = "file")
 DIGEST :: "sha256:0000000000000000000000000000000000000000000000000000000000000000"
@@ -35,6 +62,94 @@ lock_entries_keep_fields_and_normalize_the_fingerprint :: proc(t: ^testing.T) {
 	testing.expect(t, vmem.arena_init_growing(&arena) == nil)
 	defer vmem.arena_destroy(&arena)
 	context.allocator = vmem.arena_allocator(&arena)
+	database_configuration_cases(t)
+	// A competing destination must not replace the saved tree during rollback.
+	w_temp := Work{}
+	defer work_destroy(&w_temp)
+	temp_path, temp_ok := new_stage(&w_temp)
+	testing.expect(t, temp_ok)
+	if temp_ok {
+		dir, found := open_dir(temp_path)
+		testing.expect(t, found == .Found)
+		if found == .Found {
+			b: Path_Buffer
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr(ADMISSIONS_NAME, &b), private_mode(0o700)) == .OK)
+			admissions, bound := admissions_open(dir)
+			testing.expect(t, bound && admissions.fd >= 0)
+			defer close_fd(admissions.fd)
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr("key", &b), private_mode(0o700)) == .OK)
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr(".old-key", &b), private_mode(0o700)) == .OK)
+			old_key, _ := stat_at(dir, ".old-key")
+			changes := []Change{{key = "key", backup = ".old-key", tree_moved = true, tree_id = old_key.id}}
+			testing.expect(t, !roll_back(&w_temp, dir, admissions, changes))
+			_, key_state := stat_at(dir, "key")
+			_, backup_state := stat_at(dir, ".old-key")
+			testing.expect(t, key_state == .Found && backup_state == .Found)
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr(".old-control", &b), private_mode(0o700)) == .OK)
+			old, _ := stat_at(dir, ".old-control")
+			control := []Change{{key = "control", backup = ".old-control", tree_moved = true, tree_id = old.id}}
+			testing.expect(t, roll_back(&w_temp, dir, admissions, control))
+			restored_meta, restored := stat_at(dir, "control")
+			_, old_control := stat_at(dir, ".old-control")
+			testing.expect(t, restored == .Found && old_control == .Absent && restored_meta.id == old.id)
+			// A published tree that was replaced is neither removed nor restored over.
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr("published", &b), private_mode(0o700)) == .OK)
+			foreign_meta, _ := stat_at(dir, "published")
+			replaced := []Change{{key = "published", trash = ".trash", tree_published = true, stage_id = old.id}}
+			testing.expect(t, !roll_back(&w_temp, dir, admissions, replaced))
+			kept, state := stat_at(dir, "published")
+			testing.expect(t, state == .Found && kept.id == foreign_meta.id && absent_at(dir, ".trash"))
+			// A late empty directory and a late receipt must survive publication.
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr("stage", &b), private_mode(0o700)) == .OK)
+			testing.expect(t, posix.mkdirat(posix.FD(dir), cstr("late", &b), private_mode(0o700)) == .OK)
+			before, _ := stat_at(dir, "late")
+			testing.expect(t, !rename_exclusive_at(dir, "stage", dir, "late"))
+			after, _ := stat_at(dir, "late")
+			testing.expect(t, before.id == after.id)
+			testing.expect(t, write_atomic(dir, "late.json", transmute([]u8)string("foreign"), 0o600))
+			publication, _ := write_atomic_publication(dir, "late.json", transmute([]u8)string("ours"), 0o600, true)
+			testing.expect(t, publication == .Unpublished)
+			contents, receipt_state := read_at(dir, "late.json")
+			testing.expect(t, receipt_state == .Found && string(contents) == "foreign")
+			close_fd(dir)
+		}
+	}
+	// A visible rename must never take the pre-publication rollback path.
+	testing.expect(t, publication_needs_rollback(.Unpublished))
+	testing.expect(t, !publication_needs_rollback(.Visible))
+	testing.expect(t, !publication_needs_rollback(.Durable))
+	// The slots must exist before any transaction effect is possible.
+	{
+		state := Undo_Test_Allocator{backing = context.allocator, fail_at = 0}
+		failed_cleanly: bool
+		{
+			context.allocator = mem.Allocator{undo_test_allocator, &state}
+			changes, ok := transaction_storage(2, true)
+			failed_cleanly = !ok && changes == nil
+		}
+		testing.expect(t, state.hit && failed_cleanly)
+	}
+	changes, storage_ok := transaction_storage(2, true)
+	testing.expect(t, storage_ok && len(changes) == 3)
+	transaction_fault_cases(t)
+	lock := Lockfile{entries = []Entry{{name = "app", dependencies = {"lib"}}, {name = "lib"}}}
+	all, all_problem := ci_selection(lock, "", false)
+	testing.expect(t, all_problem == .None && len(all) == 2 && all[0].name == "app" && all[1].name == "lib")
+	one, one_problem := ci_selection(lock, "app", false)
+	testing.expect(t, one_problem == .None && len(one) == 1 && one[0].name == "app")
+	ordered, order_problem := ci_selection(lock, "app", true)
+	testing.expect(t, order_problem == .None && len(ordered) == 2 && ordered[0].name == "lib" && ordered[1].name == "app")
+	_, absent := ci_selection(lock, "missing", true)
+	testing.expect(t, absent == .Absent)
+	_, hole := ci_selection(Lockfile{entries = []Entry{{name = "app", dependencies = {"lib"}}}}, "app", true)
+	testing.expect(t, hole == .Hole)
+	hit: bool
+	allocation: Selection_Problem
+	{
+		context.allocator = mem.Allocator{selection_refuse_allocator, &hit}
+		_, allocation = ci_selection(lock, "app", true)
+	}
+	testing.expect(t, hit && allocation == .Memory)
 	root, ok := parse_document(transmute([]u8)string(LOCK))
 	testing.expect(t, ok)
 	packages := object_member(root, "packages")
@@ -63,6 +178,7 @@ checkout_destinations_never_reach_the_store :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, lexical("/w/p", "a/./b/../c"), "/w/p/a/c")
 	testing.expect(t, within("/a", "/a/b") && !within("/a", "/ab"))
+	checkout_fault_cases(t)
 }
 
 @(test)
@@ -92,4 +208,5 @@ github_entries_record_branch_and_revision :: proc(t: ^testing.T) {
 	testing.expect(t, names_source(&w, read, reference))
 	testing.expect(t, !names_source(&w, read, "https://github.com/owner/repo/tree/dev/pkg/sub"))
 	testing.expect(t, !names_source(&w, read, "/s"))
+	sync_fault_cases(t)
 }

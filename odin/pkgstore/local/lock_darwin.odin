@@ -136,6 +136,7 @@ Entry :: struct {
 @(private)
 Lockfile :: struct {
 	present: bool,
+	name:    string, // the winning file
 	bytes:   []u8,
 	entries: []Entry, // sorted by name
 	digest:  string, // of the canonical document, "" when absent
@@ -168,39 +169,62 @@ lock_entry :: proc(key: string, value: json.Value) -> (e: Entry, ok: bool) {
 			if !view.valid_package_name(name) {return e, false}
 			append(&names, name)
 		}
+		if len(names) != len(items) {return e, false}
 	}
 	slice.sort(names[:])
 	e.dependencies = names[:]
 	return e, true
 }
 
-// noko-lock.json wins over riela-lock.json. A malformed winner is refused.
+// The winning lockfile as bytes: noko-lock.json wins over riela-lock.json.
+@(private)
+read_lock_raw :: proc(lock_root: string) -> (name: string, data: []u8, err: string) {
+	dir, found := open_dir(lock_root)
+	if found == .Absent {return "", nil, ""}
+	if found != .Found {return "", nil, "unsafe lock root"}
+	defer close_fd(dir)
+	for candidate in ([]string{LOCKFILE_NAME, LEGACY_LOCKFILE_NAME}) {
+		bytes, result := read_at(dir, candidate)
+		if result == .Absent {continue}
+		if result != .Found {return "", nil, "unreadable lockfile"}
+		return candidate, bytes, ""
+	}
+	return "", nil, ""
+}
+
+// "" while the winning lockfile is the one before was read from.
+@(private)
+lock_unchanged :: proc(paths: Paths, before: Lockfile) -> string {
+	name, data, problem := read_lock_raw(paths.lock_root)
+	if problem != "" {return problem}
+	if (name != "") != before.present || name != before.name || string(data) != string(before.bytes) {
+		return "package store changed; retry"
+	}
+	return ""
+}
+
+// A malformed winner is refused.
 @(private)
 read_lockfile :: proc(lock_root: string) -> (l: Lockfile, err: string) {
-	dir, found := open_dir(lock_root)
-	if found == .Absent {return l, ""}
-	if found != .Found {return l, "unsafe lock root"}
-	defer close_fd(dir)
-	for name in ([]string{LOCKFILE_NAME, LEGACY_LOCKFILE_NAME}) {
-		data, result := read_at(dir, name)
-		if result == .Absent {continue}
-		if result != .Found {return l, "unreadable lockfile"}
-		root, ok := parse_document(data)
-		if !ok {return l, "malformed lockfile"}
-		version, is_number := root["lockfileVersion"].(json.Integer)
-		packages := object_member(root, "packages")
-		if len(root) != 3 || !is_number || version != 1 || packages == nil && !has_object(root, "packages") {
-			return l, "unsupported lockfile"
-		}
-		entries := make([dynamic]Entry)
-		for key in sorted_keys(packages) {
-			entry, good := lock_entry(key, packages[key])
-			if !good {return l, "unsupported lockfile entry"}
-			append(&entries, entry)
-		}
-		return Lockfile{true, data, entries[:], hex_sha256(transmute([]u8)canonical(root))}, ""
+	name, data, problem := read_lock_raw(lock_root)
+	if problem != "" || name == "" {return l, problem}
+	root, ok := parse_document(data)
+	if !ok {return l, "malformed lockfile"}
+	version, is_number := root["lockfileVersion"].(json.Integer)
+	packages := object_member(root, "packages")
+	if len(root) != 3 || !is_number || version != 1 || packages == nil && !has_object(root, "packages") {
+		return l, "unsupported lockfile"
 	}
-	return l, ""
+	keys := sorted_keys(packages)
+	if len(keys) != len(packages) {return l, OUT_OF_MEMORY}
+	entries, failed := make([]Entry, len(keys))
+	if failed != nil {return l, OUT_OF_MEMORY}
+	for key, i in keys {
+		entry, good := lock_entry(key, packages[key])
+		if !good {return l, "unsupported lockfile entry"}
+		entries[i] = entry
+	}
+	return Lockfile{true, name, data, entries, hex_sha256(transmute([]u8)canonical(root))}, ""
 }
 
 // An empty object may be a nil map, so presence is checked separately.
@@ -222,6 +246,7 @@ find_entry :: proc(l: Lockfile, name: string) -> (Entry, bool) {
 lock_bytes :: proc(entries: []Entry) -> []u8 {
 	packages := make(json.Object)
 	for e in entries {packages[e.name] = e.raw}
+	if len(packages) != len(entries) {return nil}
 	root := make(json.Object)
 	root["lockfileVersion"] = json.Integer(1)
 	root["generatedBy"] = json.String("noko")

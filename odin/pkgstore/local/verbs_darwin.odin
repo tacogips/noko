@@ -6,7 +6,6 @@ import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import vmem "core:mem/virtual"
-import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import store "../../pkgstore"
@@ -59,7 +58,8 @@ report :: proc(o: Options, command, verb_text: string, entries: []Entry) -> stri
 @(private)
 sync_after :: proc(w: ^Work, paths: Paths) -> string {
 	if _, problem := sync_scope(w, paths); problem != "" {
-		return fmt.aprintf("package: store committed; database not synced: %s\n", problem)
+		warning := fmt.aprintf("package: store committed; database not synced: %s\n", problem)
+		return warning if warning != "" else "package: store committed; database not synced\n"
 	}
 	return ""
 }
@@ -132,11 +132,12 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 	if lock_problem != "" {return refuse(lock_problem)}
 
 	acquired := make([dynamic]Candidate)
-	append(&acquired, root)
+	if n, err := append(&acquired, root); err != nil || n != 1 {return refuse("cannot allocate install plan")}
 	if !o.no_dependencies {
 		nodes := make([dynamic]store.Node)
-		append(&nodes, store.Node{root.name, root.dependencies})
-		queue := slice.clone_to_dynamic(root.dependencies)
+		if n, err := append(&nodes, store.Node{root.name, root.dependencies}); err != nil || n != 1 {return refuse("cannot allocate install plan")}
+		queue := make([dynamic]string)
+		if n, err := append(&queue, ..root.dependencies); err != nil || n != len(root.dependencies) {return refuse("cannot allocate install plan")}
 		roots, roots_problem := registry_roots(w, o, config_root(w.env, paths.scope))
 		for at := 0; at < len(queue); at += 1 {
 			name := queue[at]
@@ -148,17 +149,17 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 			// A verified installed dependency is satisfied and never rewritten.
 			if e, locked := find_entry(lock, name); locked {
 				if !installed_intact(w, paths, e) {return refuse(fmt.aprintf("installed dependency is damaged: %s", name))}
-				append(&nodes, store.Node{name, e.dependencies})
-				append(&queue, ..e.dependencies)
+				if n, err := append(&nodes, store.Node{name, e.dependencies}); err != nil || n != 1 {return refuse("cannot allocate install plan")}
+				if n, err := append(&queue, ..e.dependencies); err != nil || n != len(e.dependencies) {return refuse("cannot allocate install plan")}
 				continue
 			}
 			if roots_problem != "" {return refuse(roots_problem)}
 			found, listed, refused := discover(w, roots, name)
 			if refused != "" {return refuse(refused)}
 			if !listed {return refuse(fmt.aprintf("missing dependency: %s", name))}
-			append(&acquired, found)
-			append(&nodes, store.Node{name, found.dependencies})
-			append(&queue, ..found.dependencies)
+			if n, err := append(&acquired, found); err != nil || n != 1 {return refuse("cannot allocate install plan")}
+			if n, err := append(&nodes, store.Node{name, found.dependencies}); err != nil || n != 1 {return refuse("cannot allocate install plan")}
+			if n, err := append(&queue, ..found.dependencies); err != nil || n != len(found.dependencies) {return refuse("cannot allocate install plan")}
 		}
 		order, reason := store.dependency_order(nodes[:], root.name)
 		if reason == .Dependency_Cycle {return refuse("package dependency cycle")}
@@ -167,9 +168,12 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 		sorted := make([dynamic]Candidate)
 		for name in order {
 			for c in acquired {
-				if c.name == name {append(&sorted, c)}
+				if c.name == name {
+					if n, err := append(&sorted, c); err != nil || n != 1 {return refuse("cannot allocate install plan")}
+				}
 			}
 		}
+		if len(sorted) != len(acquired) {return refuse("incomplete install plan")}
 		acquired = sorted
 	}
 
@@ -179,15 +183,19 @@ install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
 		if reason == .Already_Installed {return refuse(fmt.aprintf("package %s is already installed; use --overwrite", root.name))}
 		return refuse("install refused")
 	}
-	upserts := make([dynamic]Upsert)
-	entries := make([dynamic]Entry)
-	for c in acquired {
+	upserts, upsert_err := make([]Upsert, len(acquired))
+	if upsert_err != nil {return refuse("cannot allocate install plan")}
+	entries, entry_err := make([]Entry, len(acquired))
+	if entry_err != nil {return refuse("cannot allocate install plan")}
+	for c, i in acquired {
 		e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch)
-		append(&upserts, Upsert{c, e})
-		append(&entries, e)
+		upserts[i] = Upsert{c, e, .Replace if c.name == root.name && installed else .Create}
+		entries[i] = e
 	}
-	if failed := commit(w, paths, {before = lock, upserts = upserts[:]}); failed != "" {return refuse(failed)}
-	return {out = report(o, command, "installed", entries[:]), warning = sync_after(w, paths)}
+	// The report comes from the same plan and exists before anything changes.
+	text := report(o, command, "installed", entries)
+	if failed := commit(w, paths, {before = lock, upserts = upserts}); failed != "" {return refuse(failed)}
+	return {out = text, warning = sync_after(w, paths)}
 }
 
 // Whether typed names the locked source of e.
@@ -234,7 +242,7 @@ reacquire :: proc(w: ^Work, paths: Paths, e: Entry, pinned: bool) -> (c: Candida
 		parent, found := open_dir(stage)
 		if found != .Found {return c, "cannot create package staging"}
 		defer close_fd(parent)
-		if !copy_into(join(paths.store_root, view.installed_key(e.name)), parent, "tree") {return c, "installed package is unavailable"}
+		if _, _, copied := copy_into(join(paths.store_root, view.installed_key(e.name)), parent, "tree"); !copied {return c, "installed package is unavailable"}
 		c, err = admit_directory(w, join(stage, "tree"), e.source_kind, e.reference)
 	case KIND_GITHUB:
 		source, ok := reg.parse_github(e.reference)
@@ -248,6 +256,42 @@ reacquire :: proc(w: ^Work, paths: Paths, e: Entry, pinned: bool) -> (c: Candida
 	}
 	c.registry = e.registry
 	return c, err
+}
+
+@(private)
+Selection_Problem :: enum u8 {
+	None,
+	Absent, // the target is not installed
+	Hole, // the lockfile lacks a dependency or holds a cycle
+	Memory,
+}
+
+// The all-packages selection borrows lock.entries; other selections live in the
+// caller's work allocator, as do the lock entries they reference.
+@(private)
+ci_selection :: proc(lock: Lockfile, target: string, with_dependencies: bool) -> ([]Entry, Selection_Problem) {
+	if target == "" {return lock.entries, .None}
+	first, found := find_entry(lock, target)
+	if !found {return nil, .Absent}
+	if !with_dependencies {
+		selected, err := make([]Entry, 1)
+		if err != nil {return nil, .Memory}
+		selected[0] = first
+		return selected, .None
+	}
+	nodes, err := make([]store.Node, len(lock.entries))
+	if err != nil {return nil, .Memory}
+	for e, i in lock.entries {nodes[i] = {e.name, e.dependencies}}
+	order, reason := store.dependency_order(nodes, target)
+	if reason != .None {return nil, .Hole}
+	selected, selection_err := make([]Entry, len(order))
+	if selection_err != nil {return nil, .Memory}
+	for name, i in order {
+		e, exists := find_entry(lock, name)
+		if !exists {return nil, .Hole}
+		selected[i] = e
+	}
+	return selected, .None
 }
 
 @(private)
@@ -269,24 +313,12 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 		}
 		if matches != 1 {return refuse("locked source does not uniquely match the lockfile")}
 	}
-	selected := make([dynamic]Entry)
-	if target == "" {
-		append(&selected, ..lock.entries)
-	} else {
-		first, found := find_entry(lock, target)
-		if !found {return refuse(fmt.aprintf("package %s is not installed", target))}
-		append(&selected, first)
-		if with_dependencies {
-			nodes := make([]store.Node, len(lock.entries))
-			for e, i in lock.entries {nodes[i] = {e.name, e.dependencies}}
-			order, reason := store.dependency_order(nodes, target)
-			if reason != .None {return refuse("missing dependency in lockfile")}
-			clear(&selected)
-			for name in order {
-				e, _ := find_entry(lock, name)
-				append(&selected, e)
-			}
-		}
+	selected, selection := ci_selection(lock, target, with_dependencies)
+	switch selection {
+	case .None:
+	case .Absent: return refuse(fmt.aprintf("package %s is not installed", target))
+	case .Hole: return refuse("missing dependency in lockfile")
+	case .Memory: return refuse(OUT_OF_MEMORY)
 	}
 
 	// The selectors describe the requested package only: a dependency has its own
@@ -297,8 +329,9 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 		if !selectors_agree(w, o, paths, e) {return refuse(fmt.aprintf("package ci lock mismatch for %s", e.name))}
 	}
 
-	upserts := make([dynamic]Upsert)
-	for e in selected {
+	upserts, upsert_err := make([]Upsert, len(selected))
+	if upsert_err != nil {return refuse(OUT_OF_MEMORY)}
+	for e, i in selected {
 		mismatch := fmt.aprintf("package ci lock mismatch for %s", e.name)
 		c, problem := reacquire(w, paths, e, true)
 		if problem != "" {return refuse(problem)}
@@ -306,10 +339,11 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 		observed := store.Pin{c.name, c.version, c.digest, c.source_kind, c.reference, c.revision}
 		outcome, _ := store.decide({verb = .Ci, lock_valid = true, installed = true, pin_matches = store.pin_matches(locked, observed)})
 		if outcome != .Committed {return refuse(mismatch)}
-		append(&upserts, Upsert{c, e})
+		upserts[i] = Upsert{c, e, .Replace}
 	}
-	if failed := commit(w, paths, {before = lock, upserts = upserts[:], preserve_lock = true}); failed != "" {return refuse(failed)}
-	return {out = report(o, "ci", "replayed", selected[:]), warning = sync_after(w, paths)}
+	text := report(o, "ci", "replayed", selected)
+	if failed := commit(w, paths, {before = lock, upserts = upserts, preserve_lock = true}); failed != "" {return refuse(failed)}
+	return {out = text, warning = sync_after(w, paths)}
 }
 
 @(private)
@@ -366,8 +400,9 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	case .Planned:
 		return {out = report(o, "update", "would update", {e})}
 	case .Committed:
-		if failed := commit(w, paths, {before = lock, upserts = {{c, e}}}); failed != "" {return refuse(failed)}
-		return {out = report(o, "update", "updated", {e}), warning = sync_after(w, paths)}
+		text := report(o, "update", "updated", {e})
+		if failed := commit(w, paths, {before = lock, upserts = {{c, e, .Replace}}}); failed != "" {return refuse(failed)}
+		return {out = text, warning = sync_after(w, paths)}
 	}
 	return refuse("missing dependency")
 }
@@ -379,7 +414,8 @@ remove :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	lock, lock_problem := read_lockfile(paths.lock_root)
 	if lock_problem != "" {return refuse(lock_problem)}
 	old, installed := find_entry(lock, o.target)
-	nodes := make([]store.Node, len(lock.entries))
+	nodes, nodes_err := make([]store.Node, len(lock.entries))
+	if nodes_err != nil {return refuse(OUT_OF_MEMORY)}
 	for e, i in lock.entries {nodes[i] = {e.name, e.dependencies}}
 	outcome, reason := store.decide({verb = .Remove, lock_valid = true, pending = pending, installed = installed, has_dependents = store.has_dependents(nodes, o.target)})
 	if outcome != .Committed {
@@ -389,8 +425,9 @@ remove :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		}
 		return refuse(fmt.aprintf("package %s is not installed", o.target))
 	}
+	text := report(o, "remove", "removed", {old})
 	if failed := commit(w, paths, {before = lock, removal = old.name}); failed != "" {return refuse(failed)}
-	return {out = report(o, "remove", "removed", {old}), warning = sync_after(w, paths)}
+	return {out = text, warning = sync_after(w, paths)}
 }
 
 // Never the store, a lock root or anything that contains them.
@@ -400,6 +437,77 @@ destination_allowed :: proc(env: Env, paths: Paths, destination: string) -> bool
 	if within(destination, paths.lock_root) || within(join(env.cwd, USER_ROOT_DIRECTORY), destination) {return false}
 	if env.home != "" && within(join(env.home, USER_ROOT_DIRECTORY), destination) {return false}
 	return true
+}
+
+// The destination judged by the opened directories, so a link, a different
+// letter case or another alias cannot reach a protected tree. parent is the open
+// destination directory and existing the current object at leaf.
+@(private)
+destination_contained :: proc(env: Env, paths: Paths, parent: i32, leaf: string, existing: Meta, found: bool) -> bool {
+	protected := [4]string{paths.store_root, paths.lock_root, join(env.cwd, USER_ROOT_DIRECTORY), ""}
+	if env.home != "" {protected[3] = join(env.home, USER_ROOT_DIRECTORY)}
+	above: [DEPTH_LIMIT]Identity
+	depth := ancestry(parent, above[:])
+	if depth == 0 {return false}
+	chain: [DEPTH_LIMIT]Identity
+	for root, index in protected {
+		if root == "" {continue}
+		fd, state := open_dir(root)
+		if state == .Absent {continue}
+		if state != .Found {return false}
+		count := ancestry(fd, chain[:])
+		close_fd(fd)
+		if count == 0 {return false}
+		// Not inside the store or a user root. The project root itself is the
+		// lock root, where ordinary children are allowed.
+		if index != 1 {
+			for id in above[:depth] {
+				if id == chain[0] {return false}
+			}
+		}
+		// Replacing an ancestor would take the protected tree with it.
+		if found {
+			for id in chain[:count] {
+				if id == existing.id {return false}
+			}
+		}
+		// The lockfile names stay free even while the files are absent.
+		if index == 1 && above[0] == chain[0] &&
+		   (strings.equal_fold(leaf, LOCKFILE_NAME) || strings.equal_fold(leaf, LEGACY_LOCKFILE_NAME)) {
+			return false
+		}
+	}
+	// The project lockfile names stay free in the user scope too.
+	if strings.equal_fold(leaf, LOCKFILE_NAME) || strings.equal_fold(leaf, LEGACY_LOCKFILE_NAME) {
+		fd, state := open_dir(env.cwd)
+		if state != .Found {return false}
+		id, ok := identity_of(fd)
+		close_fd(fd)
+		if !ok || id == above[0] {return false}
+	}
+	// A user root that does not exist yet is reserved under any letter case.
+	if strings.equal_fold(leaf, USER_ROOT_DIRECTORY) {
+		for root in ([]string{env.cwd, env.home}) {
+			if root == "" {continue}
+			fd, state := open_dir(root)
+			if state != .Found {continue}
+			id, ok := identity_of(fd)
+			close_fd(fd)
+			if !ok || id == above[0] {return false}
+		}
+	}
+	return true
+}
+
+@(private)
+RESTORE_LEG :: 1 // the probe index of the checkout restoration; setting aside is 0
+
+// kept claims where the previous destination is, so it is used only while the
+// backup name is seen to hold that object. Both texts exist already.
+@(private = "file")
+recovery_text :: proc(parent: i32, backup: string, id: Identity, kept, unsure: string) -> string {
+	m, found := stat_at(parent, backup)
+	return kept if found == .Found && m.id == id else unsure
 }
 
 @(private)
@@ -415,8 +523,10 @@ checkout :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		return refuse(damaged if damaged != "" else "package store has an interrupted transaction")
 	}
 
-	typed := o.destination if o.destination != "" else view.installed_key(e.name)
+	key := view.installed_key(e.name)
+	typed := o.destination if o.destination != "" else key
 	destination := lexical(w.env.cwd, typed)
+	if !complete(w) || key == "" || destination == "" {return refuse(OUT_OF_MEMORY)}
 	if !destination_allowed(w.env, paths, destination) {return refuse("unsafe checkout destination")}
 	parent_path, leaf := parent_of(destination)
 	parent, found := open_dir(parent_path)
@@ -430,29 +540,76 @@ checkout :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	if problem != "" {return refuse(problem)}
 	if !present {return refuse("incomplete installation evidence: store guard")}
 	defer guard_release(&guard)
+	if journal_pending(paths) {return refuse("package store has an interrupted transaction")}
+	if changed := lock_unchanged(paths, lock); changed != "" {return refuse(changed)}
+	if !destination_contained(w.env, paths, parent, leaf, m, existing == .Found) {return refuse("unsafe checkout destination")}
+
 	stage := fmt.aprintf(".noko-checkout-%d", posix.getpid())
 	backup := fmt.aprintf(".noko-checkout-old-%d", posix.getpid())
-	if _, taken := stat_at(parent, stage); taken != .Absent {return refuse("checkout staging already exists")}
-	if _, taken := stat_at(parent, backup); taken != .Absent {return refuse("checkout staging already exists")}
-	defer {
-		if _, left := stat_at(parent, stage); left == .Found {remove_tree(parent, stage)}
+	trash := fmt.aprintf(".noko-checkout-trash-%d", posix.getpid())
+	if stage == "" || backup == "" || trash == "" {return refuse(OUT_OF_MEMORY)}
+	if strings.equal_fold(leaf, stage) || strings.equal_fold(leaf, backup) || strings.equal_fold(leaf, trash) {
+		return refuse("unsafe checkout destination")
 	}
-	if !copy_into(join(paths.store_root, view.installed_key(e.name)), parent, stage) {return refuse("copying the package failed")}
-	copied, refused := w.services.validate(w.services.ctx, join(parent_path, stage))
+	for name in ([]string{stage, backup, trash}) {
+		if !absent_at(parent, name) {return refuse("checkout staging already exists")}
+	}
+	// The result text exists before the destination changes.
+	text: string
+	if !o.json {
+		text = fmt.aprintf("checked out %s to %s\n", e.name, destination)
+	} else {
+		root := make(json.Object)
+		root["command"] = json.String("checkout")
+		root["name"] = json.String(e.name)
+		root["destination"] = json.String(destination)
+		text = strings.concatenate({canonical(root), "\n"})
+	}
+	source := join(paths.store_root, key)
+	staged_path := join(parent_path, stage)
+	// Every refusal that names what to recover exists before the destination moves.
+	backup_path := join(parent_path, backup)
+	kept := fmt.aprintf("publishing the checkout failed; recovery required: the previous destination is kept at %s", backup_path)
+	unsure := fmt.aprintf("publishing the checkout failed; recovery required: check %s and %s for the previous destination", destination, backup_path)
+	if backup_path == "" || kept == "" || unsure == "" || !complete(w) {return refuse(OUT_OF_MEMORY)}
+
+	stage_id: Identity
+	owned_stage := false
+	defer if owned_stage {_ = remove_owned(parent, stage, stage_id, trash)}
+	copied_ok: bool
+	stage_id, owned_stage, copied_ok = copy_into(source, parent, stage)
+	if !copied_ok {return refuse("copying the package failed")}
+	copied, refused := w.services.validate(w.services.ctx, staged_path)
 	if refused != "" {return refuse(refused)}
 	if copied.digest != e.digest {return refuse("package digest mismatch")}
-	if existing == .Found && !rename_at(parent, leaf, parent, backup) {return refuse("replacing the destination failed")}
-	if !rename_at(parent, stage, parent, leaf) {
-		if existing == .Found {_ = rename_at(parent, backup, parent, leaf)}
-		return refuse("publishing the checkout failed")
+	if !complete(w) {return refuse(OUT_OF_MEMORY)}
+	if !proceed(w, .Checkout_Publish) {return refuse("publishing the checkout failed")}
+	if existing == .Found {
+		switch move_owned(parent, leaf, backup, m.id, .Set_Aside, w, .Inspect_Checkout, .Reverse_Checkout) {
+		case .Moved:
+		case .None: return refuse("replacing the destination failed")
+		case .Stranded, .Unresolved: return refuse(recovery_text(parent, backup, m.id, kept, unsure))
+		}
 	}
-	if existing == .Found {remove_tree(parent, backup)}
-	if !o.json {return {out = fmt.aprintf("checked out %s to %s\n", e.name, destination)}}
-	root := make(json.Object)
-	root["command"] = json.String("checkout")
-	root["name"] = json.String(e.name)
-	root["destination"] = json.String(destination)
-	return {out = strings.concatenate({canonical(root), "\n"})}
+	// Only the validated stage directory is accepted as the destination.
+	published := move_owned(parent, stage, leaf, stage_id, .Transfer)
+	if published != .Moved {
+		if existing == .Found {
+			// Whatever a failed transfer left at the destination is not replaced.
+			switch move_owned(parent, backup, leaf, m.id, .Restore, w, .Inspect_Checkout, .Reverse_Checkout, RESTORE_LEG) {
+			case .Moved:
+			case .None, .Stranded, .Unresolved: return refuse(recovery_text(parent, backup, m.id, kept, unsure))
+			}
+		}
+		return refuse("publishing the checkout failed" if published == .None else "publishing the checkout failed; recovery required: the destination is unverified")
+	}
+	owned_stage = false
+	w.committed = true
+	warning := ""
+	if existing == .Found && !remove_owned(parent, backup, m.id, trash) {
+		warning = "package: checked out; removing the previous destination failed\n"
+	}
+	return {out = text, warning = warning}
 }
 
 // JSON failures of sync are data on stdout, matching the historical command.
@@ -511,6 +668,7 @@ execute_run :: proc(w: ^Work, o: Options, paths: Paths) -> (code: int, err: stri
 	if o.target == "" {return 1, "expected one package argument"}
 	path := lexical(w.env.cwd, o.target)
 	m, found := path_kind(path)
+	if path == "" {return 1, OUT_OF_MEMORY}
 	ephemeral := o.verb == .Temp_Run
 	// An existing package directory or archive runs without being installed.
 	if !ephemeral && found == .Found {
@@ -578,6 +736,23 @@ dispatch :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 	return 0, result.out, result.warning
 }
 
+// One command with every allocation from context.allocator, which the caller
+// resets afterwards.
+@(private)
+execute :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
+	w.strict.backing = context.allocator
+	context.allocator = strict_allocator(&w.strict)
+	context.temp_allocator = context.allocator
+	defer work_destroy(w)
+	code, out, err = dispatch(w, o)
+	// A result assembled from a lost allocation is not reported as success. A
+	// change that already happened keeps its own report.
+	// A run has already written its own report.
+	ran := o.verb == .Run || o.verb == .Temp_Run
+	if code == 0 && !ran && !complete(w) && !w.committed {return 1, "", "package: " + OUT_OF_MEMORY + "\n"}
+	return
+}
+
 // Execute one parsed command. Run verbs write their report directly.
 run :: proc(o: Options, env: Env, services: Services, allocator := context.allocator) -> Outcome {
 	arena: vmem.Arena
@@ -586,8 +761,7 @@ run :: proc(o: Options, env: Env, services: Services, allocator := context.alloc
 	context.allocator = vmem.arena_allocator(&arena)
 	context.temp_allocator = context.allocator
 	w := Work{env = env, services = services}
-	defer work_destroy(&w)
-	code, out, err := dispatch(&w, o)
+	code, out, err := execute(&w, o)
 	return owned(code, out, err, allocator)
 }
 

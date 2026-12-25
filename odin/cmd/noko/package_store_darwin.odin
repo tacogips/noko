@@ -4,7 +4,6 @@ package main
 // no I/O. Package validation stays with pkgcli and is injected as a service.
 
 import "base:runtime"
-import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
@@ -159,34 +158,28 @@ Package_Store_Host :: struct {
 	// copied, so the client keeps its address.
 	client:    transport.Client,
 	connected: bool,
+	// Tests replace the package service call; nil runs pkgcli.
+	command:   proc(args: []string, cwd, home: string, allocator: runtime.Allocator) -> pkgcli.Outcome,
 }
 
-// A refusal of the package service without its command prefix.
-package_service_reason :: proc(text: string) -> string {
-	return strings.clone(strings.trim_suffix(strings.trim_prefix(text, "package: "), "\n"))
+// One package service call of this host.
+package_service_call :: proc(host: ^Package_Store_Host, args: []string) -> pkgcli.Outcome {
+	if host.command != nil {return host.command(args, host.cwd, host.home, context.allocator)}
+	return pkgcli.run(args, host.cwd, host.home)
 }
 
 package_validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, err: string) {
-	host := (^Package_Store_Host)(ctx)
-	result := pkgcli.run({"validate", path, "--output", "json"}, host.cwd, host.home)
+	result := package_service_call((^Package_Store_Host)(ctx), {"validate", path, "--output", "json"})
 	defer pkgcli.outcome_destroy(&result)
-	if result.code != 0 {return v, package_service_reason(result.err)}
-	parsed, problem := json.parse(transmute([]u8)result.out, .JSON, true)
-	object, is_object := parsed.(json.Object)
-	if problem != nil || !is_object {return v, "unreadable package validation"}
-	name, named := object["name"].(json.String)
-	version, versioned := object["version"].(json.String)
-	digest, digested := object["digest"].(json.String)
-	if !named || !versioned || !digested {return v, "unreadable package validation"}
-	return pkglocal.Validated{strings.clone(name), strings.clone(version), strings.clone(digest)}, ""
+	if result.code != 0 {return v, pkglocal.service_reason(result.err)}
+	return pkglocal.validated_result(result.out)
 }
 
 // The installed join of one scope: lockfile, receipts, digests and dependencies.
 package_verify_service :: proc(ctx: rawptr, scope: string) -> string {
-	host := (^Package_Store_Host)(ctx)
-	result := pkgcli.run({"list", "--scope", scope}, host.cwd, host.home)
+	result := package_service_call((^Package_Store_Host)(ctx), {"list", "--scope", scope})
 	defer pkgcli.outcome_destroy(&result)
-	if result.code != 0 {return package_service_reason(result.err)}
+	if result.code != 0 {return pkglocal.service_reason(result.err)}
 	return ""
 }
 

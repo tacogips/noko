@@ -7,6 +7,7 @@ import "core:fmt"
 import "core:slice"
 import "core:strings"
 import "core:sys/posix"
+import store "../../pkgstore"
 import view "../../pkgview"
 
 foreign import libsystem "system:c"
@@ -17,6 +18,8 @@ foreign libsystem {
 	c_errno :: proc() -> ^i32 ---
 	@(private, link_name = "flock")
 	c_flock :: proc(fd: i32, operation: i32) -> i32 ---
+	@(private, link_name = "renameatx_np")
+	c_renameatx_np :: proc(from_dir: i32, from: cstring, to_dir: i32, to: cstring, flags: u32) -> i32 ---
 }
 
 @(private)
@@ -41,29 +44,50 @@ Stat_Result :: enum u8 {
 	Failed,
 }
 
+// The object a name referred to when it was looked at.
+@(private)
+Identity :: struct {
+	device, inode: u64,
+}
+
 @(private)
 Meta :: struct {
 	size, links: u64,
 	mode:        u32,
+	id:          Identity,
 }
 
 @(private)
-cstr :: proc(s: string) -> cstring {
-	return strings.clone_to_cstring(s)
+Path_Buffer :: [1024]u8
+
+// A NUL-terminated copy in caller storage. nil, which every system call
+// refuses, when s holds a NUL or does not fit: a name is never shortened.
+@(private)
+cstr :: proc(s: string, buffer: ^Path_Buffer) -> cstring {
+	if len(s) >= len(buffer) || strings.index_byte(s, 0) >= 0 {return nil}
+	copy(buffer[:], s)
+	buffer[len(s)] = 0
+	return cstring(&buffer[0])
 }
 
+// "" when the base is missing or the result cannot be allocated.
 @(private)
 join :: proc(base, rel: string) -> string {
+	if base == "" {return ""}
 	if rel == "" {return base}
-	if strings.has_suffix(base, "/") {return strings.concatenate({base, rel})}
-	return strings.concatenate({base, "/", rel})
+	separator := "" if strings.has_suffix(base, "/") else "/"
+	out, err := strings.concatenate({base, separator, rel})
+	return out if err == nil else ""
 }
 
-// Lexical standardization of a typed path against an absolute base.
+// Lexical standardization of a typed path against an absolute base. "" when any
+// part cannot be built, so a lost component never yields a shorter path.
 @(private)
 lexical :: proc(base, path: string) -> string {
 	full := path if strings.has_prefix(path, "/") else join(base, path)
-	parts := make([dynamic]string)
+	if full == "" {return ""}
+	parts, parts_err := make([dynamic]string)
+	if parts_err != nil {return ""}
 	rest := full
 	for len(rest) > 0 {
 		slash := strings.index_byte(rest, '/')
@@ -74,10 +98,13 @@ lexical :: proc(base, path: string) -> string {
 		case "..":
 			if len(parts) > 0 {pop(&parts)}
 		case:
-			append(&parts, part)
+			if count, err := append(&parts, part); err != nil || count != 1 {return ""}
 		}
 	}
-	return strings.concatenate({"/", strings.join(parts[:], "/")})
+	joined, join_err := strings.join(parts[:], "/")
+	if join_err != nil {return ""}
+	out, out_err := strings.concatenate({"/", joined})
+	return out if out_err == nil else ""
 }
 
 @(private)
@@ -101,13 +128,14 @@ is_reg :: proc(m: Meta) -> bool {return m.mode & TYPE_MASK == TYPE_REGULAR}
 
 @(private)
 meta_of :: proc(s: posix.stat_t) -> Meta {
-	return Meta{u64(max(s.st_size, 0)), u64(s.st_nlink), u32(transmute(posix._mode_t)s.st_mode)}
+	return Meta{u64(max(s.st_size, 0)), u64(s.st_nlink), u32(transmute(posix._mode_t)s.st_mode), {u64(s.st_dev), u64(s.st_ino)}}
 }
 
 @(private)
 stat_at :: proc(dir: i32, name: string) -> (Meta, Stat_Result) {
 	s: posix.stat_t
-	if posix.fstatat(posix.FD(dir), cstr(name), &s, {.SYMLINK_NOFOLLOW}) == .OK {return meta_of(s), .Found}
+	b: Path_Buffer
+	if posix.fstatat(posix.FD(dir), cstr(name, &b), &s, {.SYMLINK_NOFOLLOW}) == .OK {return meta_of(s), .Found}
 	return {}, .Absent if c_errno()^ == ENOENT else .Failed
 }
 
@@ -118,7 +146,8 @@ close_fd :: proc(fd: i32) {
 
 @(private)
 open_dir_at :: proc(dir: i32, name: string) -> i32 {
-	return i32(posix.openat(posix.FD(dir), cstr(name), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	return i32(posix.openat(posix.FD(dir), cstr(name, &b), {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 }
 
 @(private)
@@ -145,7 +174,8 @@ open_dir :: proc(path: string, create := false) -> (fd: i32, result: Stat_Result
 				close_fd(current)
 				return -1, .Absent
 			}
-			_ = posix.mkdirat(posix.FD(current), cstr(part), private_mode(0o700))
+			b: Path_Buffer
+			_ = posix.mkdirat(posix.FD(current), cstr(part, &b), private_mode(0o700))
 			child = open_dir_at(current, part)
 		}
 		close_fd(current)
@@ -165,18 +195,21 @@ list_dir :: proc(fd: i32) -> ([]string, bool) {
 		close_fd(again)
 		return nil, false
 	}
-	defer posix.closedir(dir)
 	names := make([dynamic]string)
 	for {
 		c_errno()^ = 0
 		entry := posix.readdir(dir)
 		if entry == nil {break}
-		name := strings.clone_from_cstring(cstring(raw_data(entry.d_name[:])))
+		name, clone_err := strings.clone_from_cstring(cstring(raw_data(entry.d_name[:])))
+		if clone_err != nil {posix.closedir(dir); return nil, false}
 		if name == "." || name == ".." {continue}
-		if len(names) >= ENTRY_LIMIT {return nil, false}
-		append(&names, name)
+		if len(names) >= ENTRY_LIMIT {posix.closedir(dir); return nil, false}
+		count, append_err := append(&names, name)
+		if append_err != nil || count != 1 {posix.closedir(dir); return nil, false}
 	}
-	if c_errno()^ != 0 {return nil, false}
+	read_ok := c_errno()^ == 0
+	close_ok := posix.closedir(dir) == .OK
+	if !read_ok || !close_ok {return nil, false}
 	slice.sort(names[:])
 	return names[:], true
 }
@@ -184,7 +217,8 @@ list_dir :: proc(fd: i32) -> ([]string, bool) {
 // Read one regular file of at most DOCUMENT_LIMIT bytes.
 @(private)
 read_at :: proc(dir: i32, name: string) -> ([]u8, Stat_Result) {
-	fd := i32(posix.openat(posix.FD(dir), cstr(name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	fd := i32(posix.openat(posix.FD(dir), cstr(name, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return nil, .Absent if c_errno()^ == ENOENT else .Failed}
 	defer close_fd(fd)
 	s: posix.stat_t
@@ -192,7 +226,8 @@ read_at :: proc(dir: i32, name: string) -> ([]u8, Stat_Result) {
 	m := meta_of(s)
 	if !is_reg(m) || m.size > DOCUMENT_LIMIT {return nil, .Failed}
 	size := int(m.size)
-	buf := make([]u8, size + 1)
+	buf, alloc_err := make([]u8, size + 1)
+	if alloc_err != nil {return nil, .Failed}
 	done := 0
 	for done < len(buf) {
 		want := len(buf) - done
@@ -226,41 +261,180 @@ write_all :: proc(fd: i32, data: []u8) -> bool {
 	return true
 }
 
-// Replace one file atomically through a flushed private temporary.
+@(private)
+EEXIST :: 17
+
+@(private)
+Publication :: store.Publication
+
+@(private)
+publication_needs_rollback :: proc(p: Publication) -> bool {
+	return store.publication_finish(p) == .Undo
+}
+
+// Replace one file atomically through a flushed private temporary. A failed
+// directory sync after rename is distinct from failure before publication, and
+// so is a destination that holds something other than the temporary created
+// here: both are Visible. id names the created file, and only that file is
+// transferred or removed. A temporary this call did not create is never removed.
+// With bound, nothing is transferred once the live admissions directory changed.
+@(private)
+write_atomic_publication :: proc(dir: i32, name: string, data: []u8, mode: u16, exclusive := false, w: ^Work = nil, index := 0, bound: ^Binding = nil) -> (publication: Publication, id: Identity) {
+	storage, gone: Path_Buffer
+	b: Path_Buffer
+	temporary: string
+	fd: i32 = -1
+	for attempt in 0 ..< 16 {
+		temporary = fmt.bprintf(storage[:], ".%s.tmp-%d-%d", name, posix.getpid(), attempt)
+		fd = i32(posix.openat(posix.FD(dir), cstr(temporary, &b), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+		if fd >= 0 || c_errno()^ != EEXIST {break}
+	}
+	if fd < 0 {return .Unpublished, {}}
+	created, known := identity_of(fd)
+	written := known && write_all(fd, data) && posix.fchmod(posix.FD(fd), private_mode(mode)) == .OK && posix.fsync(posix.FD(fd)) == .OK
+	closed := posix.close(posix.FD(fd)) == .OK
+	if w != nil && !proceed(w, .File_Transfer, index) {written = false}
+	renamed := false
+	if written && closed {
+		if exclusive {
+			if bound == nil || binding_holds(bound) {
+				switch move_owned(dir, temporary, name, created, .Transfer) {
+				case .Moved: renamed = true
+				case .None:
+				case .Unresolved, .Stranded: return .Visible, created
+				}
+			}
+		} else {
+			// A replacing rename destroys what it replaces: look first, confirm after.
+			m, found := stat_at(dir, temporary)
+			if found == .Found && m.id == created && (bound == nil || binding_holds(bound)) && rename_at(dir, temporary, dir, name) {
+				after, state := stat_at(dir, name)
+				if state != .Found || after.id != created {return .Visible, created}
+				renamed = true
+			}
+		}
+	}
+	if !renamed {
+		if known {_ = remove_owned(dir, temporary, created, fmt.bprintf(gone[:], "%s.gone", temporary))}
+		return .Unpublished, {}
+	}
+	if posix.fsync(posix.FD(dir)) != .OK {return .Visible, created}
+	return .Durable, created
+}
+
 @(private)
 write_atomic :: proc(dir: i32, name: string, data: []u8, mode: u16) -> bool {
-	temporary := fmt.aprintf(".%s.tmp-%d", name, posix.getpid())
-	_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
-	fd := i32(posix.openat(posix.FD(dir), cstr(temporary), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
-	if fd < 0 {return false}
-	written := write_all(fd, data) && posix.fchmod(posix.FD(fd), private_mode(mode)) == .OK && posix.fsync(posix.FD(fd)) == .OK
-	close_fd(fd)
-	if !written || posix.renameat(posix.FD(dir), cstr(temporary), posix.FD(dir), cstr(name)) != .OK {
-		_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
-		return false
-	}
-	return posix.fsync(posix.FD(dir)) == .OK
+	publication, _ := write_atomic_publication(dir, name, data, mode)
+	return publication == .Durable
 }
 
 @(private)
 rename_at :: proc(from_dir: i32, from: string, to_dir: i32, to: string) -> bool {
-	return posix.renameat(posix.FD(from_dir), cstr(from), posix.FD(to_dir), cstr(to)) == .OK
+	a, b: Path_Buffer
+	return posix.renameat(posix.FD(from_dir), cstr(from, &a), posix.FD(to_dir), cstr(to, &b)) == .OK
 }
 
 // Remove one entry and everything below it. Links are unlinked, never followed.
 @(private)
-remove_tree :: proc(dir: i32, name: string) {
+remove_tree_checked :: proc(dir: i32, name: string) -> bool {
+	b: Path_Buffer
 	child := open_dir_at(dir, name)
 	if child < 0 {
-		_ = posix.unlinkat(posix.FD(dir), cstr(name), {})
-		return
+		if posix.unlinkat(posix.FD(dir), cstr(name, &b), {}) == .OK {return true}
+		return c_errno()^ == ENOENT
 	}
 	names, ok := list_dir(child)
 	if ok {
-		for entry in names {remove_tree(child, entry)}
+		for entry in names {
+			if !remove_tree_checked(child, entry) {ok = false; break}
+		}
 	}
-	close_fd(child)
-	_ = posix.unlinkat(posix.FD(dir), cstr(name), {.REMOVEDIR})
+	if posix.close(posix.FD(child)) != .OK {ok = false}
+	if !ok {return false}
+	return posix.unlinkat(posix.FD(dir), cstr(name, &b), {.REMOVEDIR}) == .OK
+}
+
+// What one checked move left behind. The zero value refuses further effects.
+@(private)
+Move :: enum u8 {
+	Unresolved, // unconfirmed: a contender was captured, or the old name does not hold the object
+	None, // nothing is outstanding: the move did not happen, or the object is confirmed back
+	Moved, // the destination holds the expected object
+	Stranded, // moved, and the reversal failed: something is still at the destination
+}
+
+// Why an object is moved. It decides what may happen to anything else captured.
+@(private)
+Move_Purpose :: enum u8 {
+	// A private stage or temporary, or a capture for removal: whatever was taken
+	// goes back to the name it came from.
+	Transfer,
+	// An existing object leaves its public name. A different object found at
+	// the destination is left there: moving it back would publish it.
+	Set_Aside,
+	// An existing object returns from its backup. Only that object counts.
+	Restore,
+}
+
+// Move from to the free name to and keep the move only when it captured the
+// expected object. A reversal never replaces a contender. After a failed
+// inspection, an existing object counts as back only when from is confirmed to
+// hold it. With w, a test can fail the inspection and the reversal.
+@(private)
+move_owned :: proc(dir: i32, from, to: string, id: Identity, purpose: Move_Purpose, w: ^Work = nil, inspect := Step.Inspect_Tree, reverse := Step.Reverse_Tree, index := 0) -> Move {
+	if !rename_exclusive_at(dir, from, dir, to) {return .None}
+	m: Meta
+	found := Stat_Result.Failed
+	if w == nil || proceed(w, inspect, index) {m, found = stat_at(dir, to)}
+	if found == .Found && m.id == id {return .Moved}
+	if purpose == .Set_Aside && found == .Found {return .Unresolved}
+	if w != nil && !proceed(w, reverse, index) {return .Stranded}
+	if !rename_exclusive_at(dir, to, dir, from) {return .Stranded}
+	// A transfer's captured contender must be back, or else the expected object.
+	expected := m.id if purpose == .Transfer && found == .Found else id
+	back, state := stat_at(dir, from)
+	return .None if state == .Found && back.id == expected else .Unresolved
+}
+
+// Remove an object this command owns. It is first captured under the private
+// name trash, so a replacement at the public name is never traversed.
+@(private)
+remove_owned :: proc(dir: i32, name: string, id: Identity, trash: string) -> bool {
+	return move_owned(dir, name, trash, id, .Transfer) == .Moved && remove_tree_checked(dir, trash)
+}
+
+// Darwin RENAME_EXCL: keep any competing destination intact.
+// Gekko gap: descriptor-relative exclusive rename belongs in Gekko.
+@(private)
+rename_exclusive_at :: proc(from_dir: i32, from: string, to_dir: i32, to: string) -> bool {
+	a, b: Path_Buffer
+	return c_renameatx_np(from_dir, cstr(from, &a), to_dir, cstr(to, &b), 0x00000004) == 0
+}
+
+@(private)
+identity_of :: proc(fd: i32) -> (Identity, bool) {
+	s: posix.stat_t
+	if posix.fstat(posix.FD(fd), &s) != .OK {return {}, false}
+	return meta_of(s).id, true
+}
+
+// The identities of fd and of every directory above it, root last. 0 on failure.
+@(private)
+ancestry :: proc(fd: i32, out: []Identity) -> int {
+	current := open_dir_at(fd, ".")
+	if current < 0 {return 0}
+	defer close_fd(current)
+	for count in 0 ..< len(out) {
+		id, ok := identity_of(current)
+		if !ok {return 0}
+		if count > 0 && id == out[count - 1] {return count}
+		out[count] = id
+		parent := open_dir_at(current, "..")
+		if parent < 0 {return 0}
+		close_fd(current)
+		current = parent
+	}
+	return 0
 }
 
 @(private)
@@ -271,11 +445,12 @@ Copy_Budget :: struct {
 
 @(private)
 copy_file :: proc(from_dir, to_dir: i32, name: string, size: u64, executable: bool) -> bool {
-	source := i32(posix.openat(posix.FD(from_dir), cstr(name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	b: Path_Buffer
+	source := i32(posix.openat(posix.FD(from_dir), cstr(name, &b), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if source < 0 {return false}
 	defer close_fd(source)
 	mode: u16 = 0o755 if executable else 0o644
-	target := i32(posix.openat(posix.FD(to_dir), cstr(name), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+	target := i32(posix.openat(posix.FD(to_dir), cstr(name, &b), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
 	if target < 0 {return false}
 	defer close_fd(target)
 	chunk: [32 * 1024]u8
@@ -303,7 +478,8 @@ copy_tree :: proc(from_dir, to_dir: i32, depth: int, budget: ^Copy_Budget) -> bo
 		m, found := stat_at(from_dir, name)
 		if found != .Found {return false}
 		if is_dir(m) {
-			if posix.mkdirat(posix.FD(to_dir), cstr(name), private_mode(0o755)) != .OK {return false}
+			b: Path_Buffer
+			if posix.mkdirat(posix.FD(to_dir), cstr(name, &b), private_mode(0o755)) != .OK {return false}
 			source := open_dir_at(from_dir, name)
 			target := open_dir_at(to_dir, name)
 			copied := source >= 0 && target >= 0 && copy_tree(source, target, depth + 1, budget)
@@ -321,16 +497,20 @@ copy_tree :: proc(from_dir, to_dir: i32, depth: int, budget: ^Copy_Budget) -> bo
 	return posix.fsync(posix.FD(to_dir)) == .OK
 }
 
-// Copy source_path into the new directory parent/name.
+// Copy source_path into the new directory parent/name. created reports that this
+// call made the directory id names: only then may the caller remove it.
 @(private)
-copy_into :: proc(source_path: string, parent: i32, name: string) -> bool {
+copy_into :: proc(source_path: string, parent: i32, name: string) -> (id: Identity, created, ok: bool) {
 	source, found := open_dir(source_path)
-	if found != .Found {return false}
+	if found != .Found {return {}, false, false}
 	defer close_fd(source)
-	if posix.mkdirat(posix.FD(parent), cstr(name), private_mode(0o755)) != .OK {return false}
+	b: Path_Buffer
+	if posix.mkdirat(posix.FD(parent), cstr(name, &b), private_mode(0o755)) != .OK {return {}, false, false}
 	target := open_dir_at(parent, name)
-	if target < 0 {return false}
+	if target < 0 {return {}, false, false}
 	defer close_fd(target)
+	id, created = identity_of(target)
+	if !created {return {}, false, false}
 	budget: Copy_Budget
-	return copy_tree(source, target, 0, &budget)
+	return id, true, copy_tree(source, target, 0, &budget)
 }

@@ -24,7 +24,7 @@ node_index :: proc(nodes: []Node, name: string) -> int {
 }
 
 @(private)
-visit :: proc(nodes: []Node, at: int, marks: []Mark, order: ^[dynamic]string) -> Reason {
+visit :: proc(nodes: []Node, at: int, marks: []Mark, order: []string, used: ^int) -> Reason {
 	switch marks[at] {
 	case .Done: return .None
 	case .Open: return .Dependency_Cycle
@@ -34,10 +34,11 @@ visit :: proc(nodes: []Node, at: int, marks: []Mark, order: ^[dynamic]string) ->
 	for dependency in nodes[at].dependencies {
 		next := node_index(nodes, dependency)
 		if next < 0 {return .Missing_Dependency}
-		if reason := visit(nodes, next, marks, order); reason != .None {return reason}
+		if reason := visit(nodes, next, marks, order, used); reason != .None {return reason}
 	}
+	order[used^] = nodes[at].name
+	used^ += 1
 	marks[at] = .Done
-	append(order, nodes[at].name)
 	return .None
 }
 
@@ -49,13 +50,16 @@ dependency_order :: proc(nodes: []Node, root: string, allocator := context.alloc
 	marks, failed := make([]Mark, len(nodes), allocator)
 	if failed != mem.Allocator_Error.None {return nil, .Missing_Dependency}
 	defer delete(marks, allocator)
-	out := make([dynamic]string, allocator)
-	reason = visit(nodes, start, marks, &out)
-	if reason != .None {
-		delete(out)
-		return nil, reason
-	}
-	return out[:], .None
+	scratch, scratch_err := make([]string, len(nodes), allocator)
+	if scratch_err != nil {return nil, .Missing_Dependency}
+	defer delete(scratch, allocator)
+	used := 0
+	reason = visit(nodes, start, marks, scratch, &used)
+	if reason != .None {return nil, reason}
+	out, out_err := make([]string, used, allocator)
+	if out_err != nil {return nil, .Missing_Dependency}
+	copy(out, scratch[:used])
+	return out, .None
 }
 
 // True when another package names this one.
