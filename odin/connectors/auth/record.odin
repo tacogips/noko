@@ -131,31 +131,34 @@ decode :: proc(data: []u8, service, account: string, allocator := context.alloca
 	generation, gok := unsigned(values[0])
 	expires, eok := unsigned(values[8])
 	if !gok || !eok || generation == 0 {return {}, .Corrupt}
+	built: Record // the caller gets it whole or not at all
 	switch values[1] {
-	case "active":   r.state = .Active
-	case "rejected": r.state = .Rejected
-	case "revoked":  r.state = .Revoked
+	case "active":   built.state = .Active
+	case "rejected": built.state = .Rejected
+	case "revoked":  built.state = .Revoked
 	case:            return {}, .Corrupt
 	}
 	if values[2] != service || values[3] != account {return {}, .Corrupt}
 	for text in values[4:7] {
 		if !text_ok(text) {return {}, .Corrupt}
 	}
-	r.generation = generation
-	r.grant.expires_at = i64(expires)
-	defer if st != .Ok {record_destroy(&r, allocator)}
-	targets := [?]^string{&r.grant.subject, &r.grant.scopes, &r.grant.client_id}
+	built.generation = generation
+	built.grant.expires_at = i64(expires)
+	published := false
+	defer if !published {record_destroy(&built, allocator)}
+	targets := [?]^string{&built.grant.subject, &built.grant.scopes, &built.grant.client_id}
 	for target, i in targets {
 		copied, err := strings.clone(values[4 + i], allocator)
-		if err != nil {return r, .Memory}
+		if err != nil {return {}, .Memory}
 		target^ = copied
 	}
-	secrets := [?]^secret.Secret{&r.grant.client_private, &r.grant.access, &r.grant.refresh_key}
+	secrets := [?]^secret.Secret{&built.grant.client_private, &built.grant.access, &built.grant.refresh_key}
 	sources := [?]string{values[7], values[9], values[10]}
 	for target, i in secrets {
-		if code := take_secret(sources[i], target, allocator); code != .Ok {return r, code}
+		if code := take_secret(sources[i], target, allocator); code != .Ok {return {}, code}
 	}
 	// An active record without an access token could never be used.
-	if r.state == .Active && r.grant.access == nil {return r, .Corrupt}
-	return r, .Ok
+	if built.state == .Active && built.grant.access == nil {return {}, .Corrupt}
+	published = true
+	return built, .Ok
 }

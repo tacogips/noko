@@ -230,10 +230,15 @@ peak_rss :: proc() -> i64 {
 
 start_cancel :: proc() {
 	if config.cancel_ms == 0 {return}
-	thread.create_and_start(proc() {
+	// Reads globals only and frees its own handle, so nobody joins it.
+	th := thread.create_and_start(proc() {
 		time.sleep(time.Duration(config.cancel_ms) * time.Millisecond)
 		transport.cancel(&cancel)
-	})
+	}, self_cleanup = true)
+	if th == nil {
+		fmt.eprintln("driver: no thread for the cancellation")
+		os.exit(1)
+	}
 }
 
 fetch :: proc() {

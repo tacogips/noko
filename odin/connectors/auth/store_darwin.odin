@@ -92,7 +92,7 @@ sweep :: proc(dir: i32, account: string) -> bool {
 	prefix: Name
 	if !name_of(&prefix, ".", account, ".") {return false}
 	text := string(cstr(&prefix))
-	names, st := entries(dir, context.temp_allocator)
+	names, st := entries(dir)
 	if st != .Ok {return false}
 	for entry in names {
 		if strings.has_prefix(entry, text) && strings.has_suffix(entry, ".tmp") {
@@ -104,8 +104,9 @@ sweep :: proc(dir: i32, account: string) -> bool {
 	return true
 }
 
+// The names live in temporary memory.
 @(private)
-entries :: proc(dir: i32, allocator: mem.Allocator) -> ([]string, Status) {
+entries :: proc(dir: i32) -> ([]string, Status) {
 	again := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
 	if again < 0 {return nil, .IO}
 	stream := posix.fdopendir(again)
@@ -114,15 +115,15 @@ entries :: proc(dir: i32, allocator: mem.Allocator) -> ([]string, Status) {
 		return nil, .IO
 	}
 	defer posix.closedir(stream)
-	out := make([dynamic]string, allocator)
+	out := make([dynamic]string, context.temp_allocator)
 	for {
 		entry := posix.readdir(stream)
 		if entry == nil {break}
 		text := string(cstring(&entry.d_name[0]))
 		if text == "." || text == ".." {continue}
-		copied, err := strings.clone(text, allocator)
+		copied, err := strings.clone(text, context.temp_allocator)
 		if err != nil {return nil, .Memory}
-		append(&out, copied)
+		if _, aerr := append(&out, copied); aerr != nil {return nil, .Memory}
 	}
 	return out[:], .Ok
 }
@@ -295,19 +296,29 @@ list :: proc(s: ^Store, service: string, allocator := context.allocator) -> (acc
 	if dst == .Absent {return nil, .Ok}
 	if dst != .Ok {return nil, dst}
 	defer posix.close(posix.FD(dir))
-	names := entries(dir, context.temp_allocator) or_return
-	out := make([dynamic]string, allocator)
+	names := entries(dir) or_return
+	is_account :: proc(name: string) -> bool {
+		return strings.has_suffix(name, ".cred") && valid_name(name[:len(name) - 5])
+	}
+	count := 0
 	for name in names {
-		if !strings.has_suffix(name, ".cred") || !valid_name(name[:len(name) - 5]) {continue}
+		if is_account(name) {count += 1}
+	}
+	out, oerr := make([]string, count, allocator)
+	if oerr != nil {return nil, .Memory}
+	filled := 0
+	for name in names {
+		if !is_account(name) {continue}
 		copied, err := strings.clone(name[:len(name) - 5], allocator)
 		if err != nil {
-			accounts_destroy(out[:], allocator)
+			accounts_destroy(out, allocator)
 			return nil, .Memory
 		}
-		append(&out, copied)
+		out[filled] = copied
+		filled += 1
 	}
-	slice.sort(out[:])
-	return out[:], .Ok
+	slice.sort(out)
+	return out, .Ok
 }
 
 accounts_destroy :: proc(accounts: []string, allocator := context.allocator) {
