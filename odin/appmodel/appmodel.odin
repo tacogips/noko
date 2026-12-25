@@ -87,6 +87,9 @@ CODE_STOPPED :: u8(254) // the app stopped before the action started
 Health :: struct {
 	failed:  bool,
 	problem: Problem,
+	// The newest action of this section that had finished when this read did: the
+	// read ran after it and after every earlier one. 0: none yet.
+	acted:   u64,
 }
 
 Sections :: bit_set[0 ..< MAX_SECTIONS; u16]

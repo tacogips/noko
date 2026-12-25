@@ -470,20 +470,21 @@ follow_workers :: proc(s: ^Session) -> int {
 	if !ok {return fail("nothing was read")}
 	if !workers_line(data) {return 1}
 	change := data.workers.fault == .None && data.workers.writable
-	if !settings_code(s, "write", settings_screen.VERB_WORKERS, THREE_ENABLED) {return fail("no answer to the change")}
+	write := screenfence.key_make(data.workers.stamp, int(THREE_ENABLED))
+	if !settings_code(s, "write", settings_screen.VERB_WORKERS, write) {return fail("no answer to the change")}
 	if !change {return 0}
 	data, ok = wait_data(s, id, proc(d: ^settings_screen.Data) -> bool {
 		return d.workers.fault == .None && d.workers.view.enabled && d.workers.view.count == 3
 	})
 	if !ok {return fail("the setting was not read")}
 	if !workers_line(data) {return 1}
-	if !settings_code(s, "start", settings_screen.VERB_START, 0) {return fail("no answer to start")}
+	if !settings_code(s, "start", settings_screen.VERB_START, screenfence.key_make(data.workers.stamp, 0)) {return fail("no answer to start")}
 	data, ok = wait_data(s, id, proc(d: ^settings_screen.Data) -> bool {
 		return d.workers.fault == .None && d.workers.view.phase == .Running && d.workers.view.completed == 1
 	})
 	if !ok {return fail("the workers did not run")}
 	if !workers_line(data) {return 1}
-	if !settings_code(s, "stop", settings_screen.VERB_STOP, 0) {return fail("no answer to stop")}
+	if !settings_code(s, "stop", settings_screen.VERB_STOP, screenfence.key_make(data.workers.stamp, 0)) {return fail("no answer to stop")}
 	data, ok = wait_data(s, id, proc(d: ^settings_screen.Data) -> bool {
 		return d.workers.fault == .None && d.workers.view.phase == .Stopped
 	})

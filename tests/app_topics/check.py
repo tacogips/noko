@@ -38,6 +38,7 @@ def pixels(driver, directory):
         else:
             require(all(abs(a - b) <= 1 for a, b in zip(s["sidebar"], [0xff] * 4)), what + " sidebar")
             require(all(abs(a - b) <= 1 for a, b in zip(s["canvas"], [0xf9, 0xf6, 0xf4, 0xff])), what + " canvas")
+        # Output counts, not work counts.
         # The topic list is 720 points high: 720 / 44 = 16.4, so 17 rows meet
         # it. The lines are 664 high: 664 / 32 = 20.75, so 21 lines meet it, one
         # of which is the header.
@@ -46,7 +47,7 @@ def pixels(driver, directory):
         equal(s["bar_ink"], 0, what + " ink below the lists")
     hundred, again = shots[2], shots[3]
     equal((hundred["commands"], hundred["labels"]), (again["commands"], again["labels"]),
-          "100 and 4096 tasks cost the same")
+          "100 and 4096 tasks emit the same")
 
 
 def fixture(box):

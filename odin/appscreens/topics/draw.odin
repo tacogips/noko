@@ -265,7 +265,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	text: [600]u8
 	shown := string(s.note[:s.note_n])
 	if s.note_n == 0 {
-		if s.confirm.phase == .Sent {
+		if s.confirm.phase == .Sent && s.picked == (Picked{.Agent, s.confirm.run}) {
 			shown = "Cancelling…"
 		} else if found && line.kind == .Task {
 			task := &data.tasks[line.value]

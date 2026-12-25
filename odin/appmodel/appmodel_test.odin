@@ -16,7 +16,13 @@ Script :: enum u8 {
 	Publish_Then_Fail_Then_Block,
 	Block_First,
 	Plain,
+	Sequence, // Sequence_Statuses, one per read
 }
+
+// Published first, then a failure, rows, a failure, nothing new and More. Then
+// nothing new twice and a failure, for the reads that follow actions.
+@(private = "file", rodata)
+sequence_statuses := [?]Read_Status{.Published, .Failed, .Published, .Failed, .Unchanged, .More, .Unchanged, .Unchanged, .Failed}
 
 @(private = "file")
 Fake :: struct {
@@ -70,6 +76,15 @@ fake_read :: proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^D
 	case .Block_First:
 		if n == 1 {sync.sema_wait_with_timeout(&f.gate, LIMIT)}
 	case .Plain:
+	case .Sequence:
+		status := sequence_statuses[min(n, len(sequence_statuses)) - 1]
+		if status == .Failed {problem_set(problem, "boom")}
+		if status == .Published || status == .More {
+			value, ok := draft_new(draft, int)
+			if !ok {return .Unchanged}
+			value^ = n
+		}
+		return status
 	}
 	value, ok := draft_new(draft, int)
 	if !ok {return .Unchanged}
@@ -193,6 +208,88 @@ failed_keeps_data :: proc(t: ^testing.T) {
 	testing.expect(t, has && value^ == 1)
 	model_destroy(&m)
 	hub_destroy(h)
+}
+
+// The worker's own read, without its thread: every change of health reaches the
+// model, rows stay across failures and More asks for the next read.
+@(test)
+health_transitions :: proc(t: ^testing.T) {
+	f := Fake{script = .Sequence}
+	fake = &f
+	defer fake = nil
+	h, ok := hub_create({}, []Source{source("a"), source("b")}, context.allocator)
+	if !testing.expect(t, ok) {return}
+	defer hub_destroy(h)
+	m := Model{hub = h}
+	defer model_destroy(&m)
+	w: Worker
+	signal: appservice.Signal
+	Step :: struct {
+		failed: bool,
+		value:  int,
+		full:   bool, // asked for before the read
+	}
+	steps := [?]Step{{false, 1, false}, {true, 1, true}, {false, 3, false}, {true, 3, false}, {false, 3, false}, {false, 6, false}}
+	for step, i in steps {
+		if step.full {w.full += {0}}
+		read_section(&w, h, 0, &signal)
+		testing.expectf(t, model_take(&m) == Sections{0}, "read %d changed nothing", i + 1)
+		testing.expect_value(t, m.health[0].failed, step.failed)
+		testing.expect_value(t, problem_text(&m.health[0].problem), "boom" if step.failed else "")
+		value, has := model_data(&m, "a", int)
+		testing.expect(t, has && value^ == step.value)
+		// A failed full read is still owed.
+		testing.expect_value(t, 0 in w.full, step.full)
+		testing.expect_value(t, 0 in w.soon, i == len(steps) - 1)
+		testing.expect_value(t, m.health[0].acted, u64(0))
+		w.full = {}
+	}
+
+	// Runs one action to its result and returns its ticket.
+	run :: proc(t: ^testing.T, h: ^Hub, m: ^Model, section: int) -> u64 {
+		ticket, posted := hub_post(h, section, 1, 0)
+		testing.expect(t, posted)
+		action, begun := hub_begin_action(h)
+		testing.expect(t, begun)
+		hub_finish_action(h, action, 0)
+		_, delivered := model_outcome(m)
+		testing.expect(t, delivered)
+		return ticket
+	}
+
+	// A finished action alone changes nothing the model holds. The next read says
+	// that it came after it, though it found nothing new; the one after is quiet.
+	first := run(t, h, &m, 0)
+	testing.expect_value(t, model_take(&m), Sections{})
+	testing.expect_value(t, m.health[0].acted, u64(0))
+	// Another section's action is none of this one's.
+	run(t, h, &m, 1)
+	read_section(&w, h, 0, &signal) // unchanged
+	testing.expect_value(t, model_take(&m), Sections{0})
+	testing.expect_value(t, m.health[0].acted, first)
+	read_section(&w, h, 0, &signal) // unchanged
+	testing.expect_value(t, model_take(&m), Sections{})
+
+	// A failed read covers what finished before it, and a later ticket covers the
+	// earlier ones.
+	run(t, h, &m, 0)
+	later := run(t, h, &m, 0)
+	read_section(&w, h, 0, &signal) // failed
+	testing.expect_value(t, model_take(&m), Sections{0})
+	testing.expect(t, m.health[0].failed)
+	testing.expect_value(t, m.health[0].acted, later)
+
+	// So does a read that had no memory for its snapshot.
+	last := run(t, h, &m, 0)
+	none := Failing{backing = context.allocator}
+	backing := h.allocator
+	h.allocator = {procedure = failing_proc, data = &none} // no worker runs
+	read_section(&w, h, 0, &signal)
+	h.allocator = backing
+	testing.expect(t, none.failed)
+	testing.expect_value(t, model_take(&m), Sections{0})
+	testing.expect_value(t, problem_text(&m.health[0].problem), "Not enough memory.")
+	testing.expect_value(t, m.health[0].acted, last)
 }
 
 @(test)

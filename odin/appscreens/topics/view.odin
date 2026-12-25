@@ -52,13 +52,15 @@ Screen_State :: struct {
 	prompt_drawn:  u64,
 	edit_ticket:   u64, // 0: no edit on its way
 	edit_pause:    bool,
+	edit_topic:    u64, // key of the topic of that edit
 	note:          [200]u8,
 	note_n:        int,
 	// Taken when the cancel is armed: the data may change while it is open.
-	prompt:        [320]u8,
+	prompt:        [512]u8,
 	prompt_n:      int,
 	agent_id:      [64]u8,
 	agent_id_n:    int,
+	visits:        int, // lines examined, counted only in tests
 }
 
 @(private)
@@ -147,6 +149,7 @@ find_picked :: proc(s: ^Screen_State, data: ^Data) {
 	row, ok := selected_row(s, data)
 	if !ok || s.picked.key == 0 {return}
 	for line, i in row.lines {
+		when ODIN_TEST {s.visits += 1}
 		if line.kind == s.picked.kind && line_key(data, line) == s.picked.key {
 			s.picked_line = i
 			return
@@ -173,6 +176,7 @@ resolve :: proc(s: ^Screen_State, data: ^Data) {
 			s.topic = key
 			s.picked = {}
 			s.lines = {}
+			s.note_n = 0
 			step(s, {kind = .Back})
 		}
 	}
@@ -192,13 +196,19 @@ select_topic :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
 	return true
 }
 
+// at is the line of picked when the caller already stands on it, else -1 and
+// the line is searched.
 @(private)
-select_line :: proc(s: ^Screen_State, data: ^Data, picked: Picked) -> bool {
+select_line :: proc(s: ^Screen_State, data: ^Data, picked: Picked, at := -1) -> bool {
 	if picked == s.picked {return false}
 	s.picked = picked
 	s.note_n = 0
 	step(s, {kind = .Back})
-	find_picked(s, data)
+	if at >= 0 {
+		s.picked_line = at
+	} else {
+		find_picked(s, data)
+	}
 	return true
 }
 
@@ -206,6 +216,10 @@ select_line :: proc(s: ^Screen_State, data: ^Data, picked: Picked) -> bool {
 say :: proc(s: ^Screen_State, text: string) {
 	s.note_n = copy(s.note[:], text)
 }
+
+// The words of the question around the agent, the topic and the ID.
+@(private)
+CANCEL_FIXED :: "Cancel the  task of  (agent )?"
 
 @(private)
 REFUSED_POST :: "Too many requests are waiting. Try again."
@@ -234,12 +248,18 @@ arm :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
 	if !ok || s.picked.kind != .Agent || s.picked.key != key {return false}
 	i, found := agent_by_key(data, key)
 	if !found || !can_cancel(&data.agents[i]) {return false}
-	changed, _ := step(s, {kind = .Arm, run = key, live = true})
-	if !changed {return false}
 	agent := &data.agents[i]
 	title := "-"
 	if agent.topic >= 0 {title = data.topics[agent.topic].title}
-	text := fmt.bprintf(s.prompt[:], "Cancel the %s task of %s?", delegate.agent_name(agent.agent), title)
+	// Nothing is asked about a task that cannot be named whole.
+	name := delegate.agent_name(agent.agent)
+	if len(agent.id) > len(s.agent_id) || len(CANCEL_FIXED) + len(name) + len(title) + len(agent.id) > len(s.prompt) {
+		say(s, "This task cannot be named in full, so it cannot be cancelled here.")
+		return true
+	}
+	changed, _ := step(s, {kind = .Arm, run = key, live = true})
+	if !changed {return false}
+	text := fmt.bprintf(s.prompt[:], "Cancel the %s task of %s (agent %s)?", name, title, agent.id)
 	s.prompt_n = len(text)
 	s.agent_id_n = copy(s.agent_id[:], agent.id)
 	s.note_n = 0
@@ -270,7 +290,7 @@ edit :: proc(s: ^Screen_State, v: ^appshell.View, key: u64, verb: u8) -> bool {
 		say(s, REFUSED_POST)
 		return true
 	}
-	s.edit_ticket, s.edit_pause = ticket, verb == VERB_PAUSE
+	s.edit_ticket, s.edit_pause, s.edit_topic = ticket, verb == VERB_PAUSE, key
 	s.note_n = 0
 	return true
 }
@@ -329,6 +349,7 @@ move :: proc(s: ^Screen_State, v: ^appshell.View, key: u16, modified: bool) -> b
 	next, moved := appshell.list_step(current, count, key, modified)
 	if !moved {return false}
 	for {
+		when ODIN_TEST {if !topics {s.visits += 1}}
 		selectable := data.topics[next].key != 0 if topics else line_key(data, row.lines[next]) != 0
 		if selectable {break}
 		further, stepped := appshell.list_step(next, count, key, modified)
@@ -341,7 +362,8 @@ move :: proc(s: ^Screen_State, v: ^appshell.View, key: u16, modified: bool) -> b
 		return changed
 	}
 	line := row.lines[next]
-	changed := select_line(s, data, {line.kind, line_key(data, line)})
+	changed := select_line(s, data, {line.kind, line_key(data, line)}, next)
+	when MUTANT == "rescan" {find_picked(s, data)}
 	reveal_line(s, v, data)
 	return changed
 }
@@ -433,11 +455,13 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Outcome:
 		if s.edit_ticket != 0 && e.outcome.ticket == s.edit_ticket {
 			s.edit_ticket = 0
-			say(s, edit_note(e.outcome.code, s.edit_pause))
+			// A result describes only the topic it was asked about.
+			if s.topic == s.edit_topic {say(s, edit_note(e.outcome.code, s.edit_pause))}
 			return true
 		}
+		subject := s.confirm.run
 		changed, _ := step(s, {kind = .Outcome, ticket = e.outcome.ticket})
-		if changed {cancel_note(s, e.outcome.code)}
+		if changed && s.picked == (Picked{.Agent, subject}) {cancel_note(s, e.outcome.code)}
 		return true
 	case .Shown:
 		// Changes nothing that is drawn, so it asks for no rebuild.

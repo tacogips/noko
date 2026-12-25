@@ -57,6 +57,12 @@ view_problem :: proc(v: ^View) -> string {
 	return appmodel.problem_text(&health.problem)
 }
 
+// The newest ticket of this screen's actions that the data and problem now held
+// were read after. An outcome alone does not move it. 0: none.
+view_acted :: proc(v: ^View) -> u64 {
+	return v.shell.model.health[v.section].acted
+}
+
 view_post :: proc(v: ^View, verb: u8, key: u64) -> (ticket: u64, ok: bool) {
 	return appmodel.hub_post(v.shell.model.hub, v.section, verb, key)
 }

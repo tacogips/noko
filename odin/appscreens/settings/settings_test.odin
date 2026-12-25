@@ -4,6 +4,7 @@ package settings_screen
 
 import "core:c"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -34,6 +35,10 @@ Fake :: struct {
 	view:           ww.Snapshot,
 	fault:          webhost.Workers_Fault,
 	writable:       bool,
+	down:           bool, // nobody listens: the session is cleared
+	port:           u16,
+	served:         string, // the profile of the host, "" for default
+	generation:     u64, // of every catalog member
 	diagnose_calls: int,
 	change_calls:   int,
 	op:             lc.Catalog_Op,
@@ -45,6 +50,14 @@ Fake :: struct {
 	color_profile:  lc.Profile_Name,
 	command_calls:  int,
 	command:        webhost.Workers_Command,
+	after:          After, // what the next commands do to the session
+}
+
+@(private = "file")
+After :: enum u8 {
+	Keep,
+	Clear, // the host is gone: the session is cleared
+	Replace, // another host answered on the port
 }
 
 @(private = "file")
@@ -64,7 +77,7 @@ fake_observe :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) 
 		out.catalog.revision = f.revision
 		out.catalog.count = len(f.names)
 		for name, i in f.names {
-			out.catalog.members[i] = {name = name_of(name)}
+			out.catalog.members[i] = {name = name_of(name), generation = f.generation}
 		}
 		out.catalog.active = name_of(f.active)
 	case .Refused:
@@ -74,7 +87,7 @@ fake_observe :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) 
 }
 
 @(private = "file")
-fake_diagnose :: proc(user: rawptr, home, profile: string) -> (d: lc.Diagnosis, ok: bool) {
+fake_diagnose :: proc(user: rawptr, home, profile: string) -> (d: lc.Diagnosis, at: lc.Locator, ok: bool) {
 	f := (^Fake)(user)
 	f.diagnose_calls += 1
 	d.has_settings = true
@@ -82,7 +95,8 @@ fake_diagnose :: proc(user: rawptr, home, profile: string) -> (d: lc.Diagnosis, 
 	d.settings.color = f.color
 	d.status[.Run_Store] = .Ready
 	d.status[.Artifact_Root] = .Missing
-	return d, true
+	at.name_n = u8(copy(at.name[:], profile))
+	return d, at, true
 }
 
 @(private = "file")
@@ -96,6 +110,7 @@ fake_change :: proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.C
 	f.change_calls += 1
 	f.op, f.op_revision = input.op, input.expected_revision
 	f.op_profile, f.op_name = name_of(input.expected_profile), name_of(input.name)
+	if input.expected_revision != f.revision {return .Conflict}
 	f.revision += 1
 	for name, i in f.names {
 		if name != input.name {continue}
@@ -107,19 +122,29 @@ fake_change :: proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.C
 }
 
 @(private = "file")
-fake_color :: proc(user: rawptr, home, profile: string, change: lc.Appearance_Change) -> lc.Reason {
+fake_color :: proc(user: rawptr, target: ^lc.Locator, profile: string, change: lc.Appearance_Change) -> lc.Reason {
 	f := (^Fake)(user)
 	f.color_calls += 1
 	f.color_change = change
 	f.color_profile = name_of(profile)
+	// The store of the diagnosis, and only at the revision it had.
+	if lc.locator_name(target) != profile || change.expected != f.settings {return .Stale}
+	f.settings += 1
+	f.color = change.color
 	return .None
 }
 
 @(private = "file")
 fake_workers :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.Snapshot, webhost.Workers_Fault) {
 	f := (^Fake)(user)
+	if f.down {
+		webhost.workers_session_clear(s)
+		return {}, .Not_Running
+	}
+	s.port = f.port
 	s.writable = f.writable
-	s.profile_n = copy(s.profile[:], "default")
+	s.profile = {}
+	s.profile_n = copy(s.profile[:], f.served if f.served != "" else "default")
 	if f.fault != .None {return {}, f.fault}
 	return f.view, .None
 }
@@ -129,6 +154,16 @@ fake_command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c:
 	f := (^Fake)(user)
 	f.command_calls += 1
 	f.command = c
+	switch f.after {
+	case .Keep:
+	case .Clear:
+		webhost.workers_session_clear(s)
+		return .Not_Running
+	case .Replace:
+		s.profile = {}
+		s.profile_n = copy(s.profile[:], "b")
+		return .Conflict
+	}
 	return .None
 }
 
@@ -147,12 +182,51 @@ store_of :: proc(f: ^Fake) -> Store {
 }
 
 @(private = "file")
-fake_make :: proc(names: []string, active := "default") -> Fake {
+fake_make :: proc(names: []string, active := "default", a := context.allocator) -> (Fake, bool) {
 	f := Fake{state = .Ready, active = active, revision = 5, settings = 7, color = .Dark, fault = .Not_Running}
+	f.names = make([dynamic]string, a)
 	for name in names {
-		append(&f.names, name)
+		n, err := append(&f.names, name)
+		if err != nil || n != 1 {
+			delete(f.names)
+			return {}, false
+		}
 	}
-	return f
+	return f, true
+}
+
+// Allocates from backing until left runs out.
+@(private = "file")
+Limited :: struct {
+	backing: mem.Allocator,
+	left:    int, // allocations that still succeed
+	failed:  bool,
+}
+
+@(private = "file")
+limited_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	l := (^Limited)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if l.left == 0 {
+			l.failed = true
+			return nil, .Out_Of_Memory
+		}
+		l.left -= 1
+	}
+	return l.backing.procedure(l.backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(private = "file")
+limited :: proc(l: ^Limited) -> mem.Allocator {
+	return {procedure = limited_proc, data = l}
 }
 
 @(private = "file")
@@ -176,10 +250,30 @@ read :: proc(r: ^Reader) -> (out: Read) {
 }
 
 @(private = "file")
-opened :: proc(t: ^testing.T, f: ^Fake) -> ^Reader {
+no_memory :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	location := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+// A read whose snapshot cannot be made.
+@(private = "file")
+read_broken :: proc(r: ^Reader) -> appmodel.Read_Status {
+	draft := appmodel.Draft{allocator = {procedure = no_memory}}
+	problem: appmodel.Problem
+	return reader_read(r, false, nil, &draft, &problem)
+}
+
+@(private = "file")
+opened :: proc(t: ^testing.T, f: ^Fake) -> (^Reader, bool) {
 	r, ok := reader_open(store_of(f), "/home", context.allocator)
-	testing.expect(t, ok)
-	return r
+	if !testing.expect(t, ok) {return nil, false}
+	return r, true
 }
 
 @(private = "file")
@@ -199,10 +293,12 @@ name_at :: proc(part: ^Profile_Part, i: int) -> string {
 
 @(test)
 profiles_read :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work"}, "work")
+	f, built := fake_make({"default", "work"}, "work")
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	f.legacy_present = true
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	got := read(r)
 	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
@@ -227,10 +323,12 @@ profiles_read :: proc(t: ^testing.T) {
 
 @(test)
 absent_profiles :: proc(t: ^testing.T) {
-	f := fake_make({"default"})
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	f.state = .Absent
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	got := read(r)
 	part := &got.data.profiles
@@ -243,10 +341,12 @@ absent_profiles :: proc(t: ^testing.T) {
 
 @(test)
 busy_keeps_profiles :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work"})
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	f.state = .Busy
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	first := read(r)
 	testing.expect_value(t, first.data.profiles.state, screenprofiles.State.Refused)
@@ -259,16 +359,41 @@ busy_keeps_profiles :: proc(t: ^testing.T) {
 	testing.expect_value(t, third.status, appmodel.Read_Status.Unchanged)
 	testing.expect_value(t, r.last.state, screenprofiles.State.Ready)
 	testing.expect_value(t, r.last.count, 2)
+
+	// Rows that never reached the screen are not kept: a busy catalog is said.
+	for state in ([?]screenprofiles.State{.Ready, .Absent}) {
+		f.state = state
+		fresh, made := opened(t, &f)
+		if !made {continue}
+		defer reader_close(fresh)
+		testing.expect_value(t, read_broken(fresh), appmodel.Read_Status.Failed)
+		f.state = .Busy
+		busy := read(fresh)
+		if !testing.expect(t, busy.data != nil) {continue}
+		testing.expect_value(t, busy.data.profiles.state, screenprofiles.State.Refused)
+		testing.expect_value(t, problem_of(&busy.data.profiles), "The profiles are in use by another command.")
+		// Published rows are.
+		f.state = state
+		shown := read(fresh)
+		if !testing.expect(t, shown.data != nil) {continue}
+		testing.expect_value(t, shown.data.profiles.state, state)
+		f.state = .Busy
+		testing.expect_value(t, read(fresh).status, appmodel.Read_Status.Unchanged)
+		testing.expect_value(t, fresh.last.state, state)
+		testing.expect_value(t, fresh.last.count, 2 if state == .Ready else 1)
+	}
 }
 
 @(test)
 refused_keeps_workers :: proc(t: ^testing.T) {
-	f := fake_make({"default"})
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	f.state = .Refused
 	f.fault = .None
 	f.view = {enabled = true, count = 2, phase = .Running, live = 2}
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	got := read(r)
 	testing.expect_value(t, got.status, appmodel.Read_Status.Published)
@@ -280,11 +405,13 @@ refused_keeps_workers :: proc(t: ^testing.T) {
 
 @(test)
 unchanged_not_published :: proc(t: ^testing.T) {
-	f := fake_make({"default"})
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	f.fault = .None
 	f.view = {count = 1}
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	published := 0
 	for _ in 0 ..< 10 {
@@ -299,9 +426,11 @@ unchanged_not_published :: proc(t: ^testing.T) {
 
 @(test)
 use_is_fenced :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work"})
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	testing.expect_value(t, read(r).data.stamp, u64(1))
 	f.revision = 6
@@ -318,9 +447,11 @@ use_is_fenced :: proc(t: ^testing.T) {
 
 @(test)
 remove_active_refused :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work"})
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	read(r)
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), Code.Refused)
@@ -332,14 +463,28 @@ remove_active_refused :: proc(t: ^testing.T) {
 
 @(test)
 color_sends_revision :: proc(t: ^testing.T) {
-	f := fake_make({"default"})
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	read(r)
 	testing.expect_value(t, act(r, VERB_COLOR, screenfence.key_make(1, 0)), Code.Stale)
 	testing.expect_value(t, f.color_calls, 0)
-	testing.expect_value(t, act(r, VERB_COLOR, screenfence.key_make(1, int(lc.Color.Light))), Code.Done)
+	// Another command changed the catalog, or remade the profile, since it was
+	// drawn: nothing is written.
+	light := screenfence.key_make(1, int(lc.Color.Light))
+	f.revision = 6
+	testing.expect_value(t, act(r, VERB_COLOR, light), Code.Stale)
+	f.revision, f.generation = 5, 9
+	testing.expect_value(t, act(r, VERB_COLOR, light), Code.Stale)
+	f.generation = 0
+	f.state = .Busy
+	testing.expect_value(t, act(r, VERB_COLOR, light), Code.Busy)
+	f.state = .Ready
+	testing.expect_value(t, f.color_calls, 0)
+	testing.expect_value(t, act(r, VERB_COLOR, light), Code.Done)
 	testing.expect_value(t, f.color_calls, 1)
 	testing.expect_value(t, f.color_change, lc.Appearance_Change{color = .Light, expected = 7})
 	testing.expect_value(t, lc.name_string(&f.color_profile), "default")
@@ -377,25 +522,127 @@ workers_lines :: proc(t: ^testing.T) {
 		buf: [256]u8
 		testing.expect_value(t, workers_line(&part, buf[:]), c.line)
 	}
+	// The host's own profile is named.
+	served := Workers_Part{view = {count = 1}, writable = true}
+	served.profile_n = copy(served.profile[:], "work")
+	buf: [256]u8
+	testing.expect_value(t, workers_line(&served, buf[:]), "Serves profile work. Stopped.")
 }
 
 @(test)
 workers_commands :: proc(t: ^testing.T) {
-	f := fake_make({"default"})
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
-	r := opened(t, &f)
+	r, ready := opened(t, &f)
+	if !ready {return}
 	defer reader_close(r)
 	testing.expect_value(t, workers_key(true, 3), u64(11))
-	testing.expect_value(t, act(r, VERB_WORKERS, 11), Code.Done)
+	// Nothing was read, and the session says nothing: the first stamp is 1.
+	testing.expect_value(t, act(r, VERB_WORKERS, screenfence.key_make(1, 11)), Code.Done)
 	testing.expect_value(t, f.command, webhost.Workers_Command{verb = .Write, setting = {enabled = true, count = 3}})
-	for key in ([?]u64{0, 5, 8, 13}) {
-		testing.expect_value(t, act(r, VERB_WORKERS, key), Code.Failed)
+	for index in ([?]int{0, 5, 8}) {
+		testing.expect_value(t, act(r, VERB_WORKERS, screenfence.key_make(1, index)), Code.Failed)
+	}
+	for key in ([?]u64{0, 11, screenfence.key_make(1, 13), screenfence.key_make(2, 11)}) {
+		testing.expect_value(t, act(r, VERB_WORKERS, key), Code.Stale)
 	}
 	testing.expect_value(t, f.command_calls, 1)
-	testing.expect_value(t, act(r, VERB_START, 0), Code.Done)
+	testing.expect_value(t, act(r, VERB_START, screenfence.key_make(1, 0)), Code.Done)
 	testing.expect_value(t, f.command.verb, webhost.Workers_Verb.Start)
-	testing.expect_value(t, act(r, VERB_STOP, 0), Code.Done)
+	testing.expect_value(t, act(r, VERB_STOP, screenfence.key_make(1, 0)), Code.Done)
 	testing.expect_value(t, f.command.verb, webhost.Workers_Verb.Stop)
+
+	// Another port, another profile, a lost grant, a host that went and came
+	// back: a key of what was seen before sends nothing.
+	f.port, f.writable = 1, true
+	seen: [dynamic]u64
+	defer delete(seen)
+	Change :: struct {
+		port:     u16,
+		served:   string,
+		writable: bool,
+		down:     bool,
+	}
+	changes := [?]Change {
+		{1, "a", true, false},
+		{2, "a", true, false},
+		{2, "b", true, false},
+		{2, "a", true, false}, // back to A is new
+		{2, "a", false, false},
+		{2, "a", true, true},
+		{2, "a", true, false},
+	}
+	for c in changes {
+		f.port, f.served, f.writable, f.down = c.port, c.served, c.writable, c.down
+		got := read(r)
+		if !testing.expect(t, got.data != nil) {return}
+		calls := f.command_calls
+		for old in seen {
+			for verb in ([?]u8{VERB_START, VERB_STOP}) {
+				testing.expect_value(t, act(r, verb, old), Code.Stale)
+			}
+			testing.expect_value(t, act(r, VERB_WORKERS, old | 11), Code.Stale)
+		}
+		testing.expect_value(t, f.command_calls, calls)
+		key := screenfence.key_make(got.data.workers.stamp, 0)
+		_, appended := append(&seen, key)
+		if !testing.expect(t, appended == nil) {return}
+		testing.expect_value(t, act(r, VERB_START, key), Code.Done)
+		testing.expect_value(t, f.command_calls, calls + 1)
+	}
+	// A command can end the host it was sent to, or meet another one on the port.
+	// What was there before comes back before anything else looks.
+	Ended :: struct {
+		after: After,
+		code:  Code,
+	}
+	current := seen[len(seen) - 1]
+	for c in ([?]Ended{{.Clear, .Not_Running}, {.Replace, .Conflict}}) {
+		calls := f.command_calls
+		f.after = c.after
+		testing.expect_value(t, act(r, VERB_START, current), c.code)
+		f.after = .Keep
+		got := read(r)
+		if !testing.expect(t, got.data != nil) {return}
+		next := screenfence.key_make(got.data.workers.stamp, 0)
+		testing.expect(t, next != current, "the host before the command kept its stamp")
+		for verb in ([?]u8{VERB_START, VERB_STOP}) {
+			testing.expect_value(t, act(r, verb, current), Code.Stale)
+		}
+		for index in ([?]u64{3, 11}) {
+			testing.expect_value(t, act(r, VERB_WORKERS, current | index), Code.Stale)
+		}
+		testing.expect_value(t, f.command_calls, calls + 1)
+		testing.expect_value(t, act(r, VERB_START, next), Code.Done)
+		testing.expect_value(t, f.command_calls, calls + 2)
+		current = next
+	}
+
+	// Another host seen only by a read whose snapshot could not be made.
+	calls := f.command_calls
+	f.served = "b"
+	testing.expect_value(t, read_broken(r), appmodel.Read_Status.Failed)
+	testing.expect_value(t, act(r, VERB_START, current), Code.Stale)
+	f.served = "a"
+	back := read(r)
+	if !testing.expect(t, back.data != nil) {return}
+	testing.expect_value(t, act(r, VERB_START, current), Code.Stale)
+	testing.expect_value(t, f.command_calls, calls)
+	testing.expect_value(t, act(r, VERB_START, screenfence.key_make(back.data.workers.stamp, 0)), Code.Done)
+	testing.expect_value(t, f.command_calls, calls + 1)
+
+	// A session replaced between two reads is seen at entry.
+	r.session.port = 9
+	testing.expect_value(t, act(r, VERB_START, screenfence.key_make(back.data.workers.stamp, 0)), Code.Stale)
+	// A used up stamp accepts nothing, ever.
+	r.served_stamp = screenfence.MAX_STAMP
+	r.session.port = 10
+	testing.expect_value(t, act(r, VERB_START, screenfence.key_make(screenfence.MAX_STAMP, 0)), Code.Stale)
+	testing.expect_value(t, r.served_stamp, u64(0))
+	r.session.port = 11
+	testing.expect_value(t, act(r, VERB_START, 0), Code.Stale)
+	testing.expect_value(t, r.served_stamp, u64(0))
 
 	Case :: struct {
 		phase:   ww.Phase,
@@ -429,19 +676,30 @@ Rig :: struct {
 	sh:     ^appshell.Shell,
 }
 
+// False without memory, with nothing left to close. The fake must outlive the rig.
 @(private = "file")
-rig_open :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) {
+rig_open :: proc(r: ^Rig, f: ^Fake, a := context.allocator) -> bool {
+	r^ = {}
 	// No worker runs, so the source is never opened; feed does its work.
-	hub, made := appmodel.hub_create({}, []appmodel.Source{SCREEN.source}, context.allocator)
-	testing.expect(t, made)
+	hub, made := appmodel.hub_create({}, []appmodel.Source{SCREEN.source}, a)
+	if !made {return false}
 	desk := appshell.Desk {
 		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
 		config = {title = "Noko", width = 1380, height = 840},
 	}
-	sh, ok := appshell.shell_create([]appshell.Screen{SCREEN}, hub, desk, context.allocator)
-	testing.expect(t, ok)
-	r.hub, r.sh = hub, sh
-	r.reader = opened(t, f)
+	sh, ok := appshell.shell_create([]appshell.Screen{SCREEN}, hub, desk, a)
+	if !ok {
+		appmodel.hub_destroy(hub)
+		return false
+	}
+	reader, opened := reader_open(store_of(f), "/home", a)
+	if !opened {
+		appshell.shell_destroy(sh)
+		appmodel.hub_destroy(hub)
+		return false
+	}
+	r^ = {hub = hub, reader = reader, sh = sh}
+	return true
 }
 
 @(private = "file")
@@ -457,17 +715,41 @@ turn :: proc(r: ^Rig) {
 }
 
 @(private = "file")
-feed :: proc(t: ^testing.T, r: ^Rig) {
+feed :: proc(t: ^testing.T, r: ^Rig, broken := false) {
+	observe_read(t, r, broken)
+	turn(r)
+}
+
+// What the worker does for one read; the screen has not taken it yet.
+@(private = "file")
+observe_read :: proc(t: ^testing.T, r: ^Rig, broken := false) {
 	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) {return}
+	if broken {draft.allocator = {procedure = no_memory}}
 	problem: appmodel.Problem
 	status := reader_read(r.reader, false, nil, &draft, &problem)
-	if status == .Published {
-		appmodel.hub_publish(r.hub, 0, snapshot, draft)
-	} else {
-		appmodel.snapshot_free(snapshot, r.hub.allocator)
+	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
+}
+
+// The oldest queued action, run by the reader.
+// Delivers the results and leaves a published snapshot for later.
+@(private = "file")
+turn_result_only :: proc(r: ^Rig) {
+	for {
+		outcome, ok := appmodel.model_outcome(&r.sh.model)
+		if !ok {return}
+		view := appshell.View{shell = r.sh, section = 0, area = {200, 0, 1180, 840}, theme = &r.sh.theme}
+		SCREEN.event(r.sh.states[0], &view, {kind = .Outcome, outcome = outcome})
 	}
-	turn(r)
+}
+
+@(private = "file")
+run_queued :: proc(t: ^testing.T, r: ^Rig) -> Code {
+	action, ok := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, ok) {return .Failed}
+	code := reader_act(r.reader, action)
+	appmodel.hub_finish_action(r.hub, action, code)
+	return Code(code)
 }
 
 @(private = "file")
@@ -475,41 +757,6 @@ draw :: proc(t: ^testing.T, r: ^Rig) {
 	pixels, err := appshell.shell_capture(r.sh, 1380, 840, 1)
 	testing.expect_value(t, err, paint.Error.None)
 	paint.release(&pixels)
-}
-
-// 580 points wide: 36 points are left for a question beside the two buttons.
-// Keep then covers x 424 to 564 and Yes would cover 276 to 416.
-@(private = "file")
-NARROW_RIGHT_X :: 494.0
-@(private = "file")
-NARROW_LEFT_X :: 346.0
-
-@(private = "file")
-draw_narrow :: proc(t: ^testing.T, r: ^Rig) {
-	pixels, err := appshell.shell_capture(r.sh, 580, 840, 1)
-	testing.expect_value(t, err, paint.Error.None)
-	paint.release(&pixels)
-}
-
-// With the confirmation Ready: nothing is posted while the question is not on
-// screen whole, by Return or by a Yes left over from the earlier frame.
-@(private = "file")
-refuses_hidden_prompt :: proc(t: ^testing.T, r: ^Rig, yes: string) {
-	// A frame that was not replaced yet: the old Yes is still in the scene.
-	r.sh.dirty = true
-	press(r, LEFT_X, BAR_Y)
-	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
-	testing.expect_value(t, r.hub.queued, 0)
-	draw_narrow(t, r)
-	testing.expect(t, drawn(r, "Widen the window to confirm."))
-	testing.expect(t, !drawn(r, yes))
-	press(r, NARROW_LEFT_X, BAR_Y)
-	press(r, LEFT_X, BAR_Y)
-	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
-	testing.expect_value(t, r.hub.queued, 0)
-	testing.expect_value(t, state_of(r).confirm.phase, decide.Confirm_Phase.Ready)
-	draw(t, r)
-	testing.expect(t, drawn(r, yes))
 }
 
 @(private = "file")
@@ -551,10 +798,11 @@ select_second :: proc(t: ^testing.T, r: ^Rig) {
 
 @(test)
 remove_flow :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work"})
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
 	select_second(t, &r)
 	testing.expect(t, drawn(&r, "Use this profile"))
@@ -562,7 +810,8 @@ remove_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Remove profile work? Its settings are no longer reachable."))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
-	refuses_hidden_prompt(t, &r, "Yes, remove")
+	testing.expect_value(t, barcheck.hidden(r.sh, r.hub, &state_of(&r).confirm.phase, "Yes, remove"), "")
+	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
 	// A low window must not print the screen's other text across the question.
 	testing.expect_value(t, barcheck.low_windows(r.sh, r.hub, &state_of(&r).prompt_drawn, "Remove profile work? Its settings are no longer reachable.", "Yes, remove", "Keep", {KIND_YES, KIND_KEEP}), "")
 	testing.expect_value(t, f.change_calls, 0)
@@ -590,26 +839,27 @@ remove_flow :: proc(t: ^testing.T) {
 // apart, so neither can be confirmed.
 @(test)
 narrow_prompt_keeps :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work-team-alpha", "work-team-beta"})
+	f, built := fake_make({"default", "work-team-alpha", "work-team-beta"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
 	select_second(t, &r)
-	draw_narrow(t, &r)
-	press(&r, NARROW_RIGHT_X, BAR_Y)
-	draw_narrow(t, &r)
-	testing.expect(t, drawn(&r, "Widen the window to confirm."))
+	// Armed while narrow: the right button is "Remove" until then.
+	testing.expect(t, barcheck.narrow(r.sh))
+	barcheck.click(r.sh, barcheck.NARROW_RIGHT_X, BAR_Y)
+	testing.expect(t, barcheck.narrow(r.sh))
+	testing.expect(t, drawn(&r, "Enlarge the window to confirm."))
 	testing.expect(t, !drawn(&r, "Yes, remove"))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Armed)
-	press(&r, NARROW_LEFT_X, BAR_Y)
+	barcheck.click(r.sh, barcheck.NARROW_YES_X, BAR_Y)
 	appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_RETURN})
 	testing.expect_value(t, r.hub.queued, 0)
 	draw(t, &r)
 	testing.expect(t, drawn(&r, "Remove profile work-team-alpha? Its settings are no longer reachable."))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Ready)
-	draw_narrow(t, &r)
-	press(&r, NARROW_RIGHT_X, BAR_Y)
+	testing.expect(t, barcheck.keep_narrow(r.sh))
 	testing.expect_value(t, state_of(&r).confirm.phase, decide.Confirm_Phase.Idle)
 	testing.expect_value(t, r.hub.queued, 0)
 	testing.expect_value(t, f.change_calls, 0)
@@ -617,10 +867,11 @@ narrow_prompt_keeps :: proc(t: ^testing.T) {
 
 @(test)
 double_click_is_safe :: proc(t: ^testing.T) {
-	f := fake_make({"default", "work"})
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
 	select_second(t, &r)
 	// Two clicks before anything is drawn.
@@ -643,10 +894,11 @@ visible_rows_only :: proc(t: ^testing.T) {
 	for i in 0 ..< 256 {
 		names[i] = fmt.tprintf("p%03d", i)
 	}
-	f := fake_make(names[:], "p000")
+	f, built := fake_make(names[:], "p000")
+	if !testing.expect(t, built) {return}
 	defer fake_done(&f)
 	r: Rig
-	rig_open(t, &r, &f)
+	if !testing.expect(t, rig_open(&r, &f)) {return}
 	defer rig_close(&r)
 	feed(t, &r)
 	draw(t, &r)
@@ -658,6 +910,302 @@ visible_rows_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, rows, 15)
 }
 
+// ---- health and writes -------------------------------------------------------
+
+// The list starts at 276. The color buttons are 32 high at y = 70, Light at x
+// 528 to 624 and Dark at 632 to 728.
+@(private = "file")
+LIGHT_X :: 576.0
+@(private = "file")
+DARK_X :: 680.0
+@(private = "file")
+COLOR_Y :: 86.0
+
+@(test)
+health_keeps_rows :: proc(t: ^testing.T) {
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	f.fault = .None
+	f.view = {count = 1}
+
+	// Setup that runs out of memory, for the names, the hub, the shell or the
+	// reader, says so and leaves nothing behind.
+	none := Limited{backing = context.allocator}
+	_, grown := fake_make({"default"}, a = limited(&none))
+	testing.expect(t, !grown && none.failed)
+	for limit in 0 ..< 256 {
+		short := Limited{backing = context.allocator, left = limit}
+		partial: Rig
+		made := rig_open(&partial, &f, limited(&short))
+		if made {
+			rig_close(&partial)
+		} else {
+			testing.expect(t, short.failed && partial.hub == nil && partial.sh == nil && partial.reader == nil)
+		}
+		if !short.failed {break}
+		testing.expect(t, limit < 255, "setup never had enough memory")
+	}
+	testing.expect_value(t, f.diagnose_calls, 0) // nothing was read
+	testing.expect_value(t, f.change_calls + f.color_calls + f.command_calls, 0)
+
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "work") && !drawn(&r, "Not enough memory."))
+	f.view.count = 2
+	feed(t, &r, broken = true)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Not enough memory.") && drawn(&r, "work"))
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, !drawn(&r, "Not enough memory.") && drawn(&r, "work"))
+	f.view.count = 3
+	feed(t, &r, broken = true)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Not enough memory."))
+	// Back to what was last published: recovery brings no new rows.
+	f.view.count = 2
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, !drawn(&r, "Not enough memory.") && drawn(&r, "work"))
+}
+
+@(test)
+one_write_at_a_time :: proc(t: ^testing.T) {
+	f, built := fake_make({"default", "work"})
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	f.color = .System
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	feed(t, &r)
+	draw(t, &r)
+	press(&r, DARK_X, COLOR_Y)
+	press(&r, LIGHT_X, COLOR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	// The result comes first: still closed until the read after it.
+	turn(&r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Colors changed."))
+	press(&r, LIGHT_X, COLOR_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+	feed(t, &r)
+	draw(t, &r)
+	press(&r, LIGHT_X, COLOR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	// The data and the result come in one turn.
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, f.color_calls, 2)
+	testing.expect_value(t, f.color, lc.Color.Light)
+
+	// Use, then a color before it is done: the color cannot go to the profile
+	// that was in use when it was clicked.
+	press(&r, 400, 330)
+	draw(t, &r)
+	press(&r, LEFT_X, BAR_Y)
+	press(&r, DARK_X, COLOR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Profile work is in use."))
+	press(&r, DARK_X, COLOR_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, lc.name_string(&f.color_profile), "work")
+	feed(t, &r)
+	draw(t, &r)
+
+	// A full queue opens nothing.
+	for _ in 0 ..< appmodel.MAX_ACTIONS {
+		_, posted := appmodel.hub_post(r.hub, 0, 0, 0)
+		testing.expect(t, posted)
+	}
+	press(&r, LIGHT_X, COLOR_Y)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Too many requests are waiting. Try again."))
+	testing.expect_value(t, state_of(&r).write_ticket, u64(0))
+	for _ in 0 ..< appmodel.MAX_ACTIONS {
+		action, ok := appmodel.hub_begin_action(r.hub)
+		testing.expect(t, ok)
+		appmodel.hub_finish_action(r.hub, action, u8(Code.Done))
+	}
+	turn(&r)
+	draw(t, &r)
+
+	// The read after a change fails: the screen opens again, the old data is
+	// refused by the store, and the next good read lets the change through.
+	press(&r, LIGHT_X, COLOR_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	feed(t, &r, broken = true)
+	draw(t, &r)
+	testing.expect_value(t, state_of(&r).write_ticket, u64(0))
+	press(&r, DARK_X, COLOR_Y + 32) // the problem line moved the colors down
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Stale)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "The settings changed. Look again and repeat."))
+	press(&r, DARK_X, COLOR_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.color, lc.Color.Dark)
+	feed(t, &r)
+	draw(t, &r)
+
+	// A read of the workers fails before a write. Its failure, still on screen,
+	// does not stand for the read after the write.
+	f.fault, f.view = .None, {count = 2}
+	feed(t, &r, broken = true)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Not enough memory.") && drawn(&r, "work"))
+	writes := f.color_calls
+	press(&r, DARK_X, COLOR_Y + 32)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	turn(&r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Colors changed.") && drawn(&r, "Not enough memory."))
+	press(&r, LIGHT_X, COLOR_Y + 32)
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, f.color_calls, writes + 1)
+	testing.expect(t, drawn(&r, "Colors changed."))
+	// The same failure again, from the read after the write: that read ends the
+	// wait, though it brought nothing. The rows are still the old ones.
+	feed(t, &r, broken = true)
+	draw(t, &r)
+	testing.expect_value(t, state_of(&r).write_ticket, u64(0))
+	testing.expect(t, drawn(&r, "work"))
+	press(&r, LIGHT_X, COLOR_Y + 32)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Stale)
+	feed(t, &r)
+	draw(t, &r)
+	press(&r, LIGHT_X, COLOR_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.color, lc.Color.Light)
+	feed(t, &r)
+	draw(t, &r)
+
+	// A read finished before the write and taken with its result ends nothing,
+	// though it brings a new stamp.
+	f.revision += 1
+	observe_read(t, &r)
+	press(&r, DARK_X, COLOR_Y)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect_value(t, run_queued(t, &r), Code.Stale)
+	turn(&r)
+	draw(t, &r)
+	testing.expect(t, state_of(&r).write_ticket != 0)
+	press(&r, DARK_X, COLOR_Y)
+	testing.expect_value(t, r.hub.queued, 0)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, state_of(&r).write_ticket, u64(0))
+
+	// A refused change whose read finds nothing new also ends the wait, and the
+	// poll after it is quiet.
+	press(&r, DARK_X, COLOR_Y)
+	f.state = .Busy
+	testing.expect_value(t, run_queued(t, &r), Code.Busy)
+	turn(&r)
+	draw(t, &r)
+	testing.expect(t, state_of(&r).write_ticket != 0)
+	stamp := r.reader.stamp
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect_value(t, r.reader.stamp, stamp)
+	testing.expect_value(t, state_of(&r).write_ticket, u64(0))
+	observe_read(t, &r)
+	testing.expect_value(t, appmodel.model_take(&r.sh.model), appmodel.Sections{})
+}
+
+// The workers section starts at 164: its buttons cover y = 198 to 230, the
+// counts from x 224, "Start" and "Stop" from x 528 to 624.
+@(private = "file")
+WORKER_Y :: 214.0
+@(private = "file")
+RUN_X :: 576.0
+@(private = "file")
+TWO_X :: 292.0
+
+@(private = "file")
+send_click :: proc(r: ^Rig, target: appshell.Target) {
+	view := appshell.View{shell = r.sh, section = 0, area = {200, 0, 1180, 840}, theme = &r.sh.theme}
+	SCREEN.event(r.sh.states[0], &view, {kind = .Click, target = target})
+}
+
+@(test)
+workers_bound_to_host :: proc(t: ^testing.T) {
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+	f.view = {enabled = true, count = 1, phase = .Stopped}
+	r: Rig
+	if !testing.expect(t, rig_open(&r, &f)) {return}
+	defer rig_close(&r)
+	feed(t, &r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Serves profile a. Stopped."))
+	old := screenfence.key_make(r.reader.served_stamp, 0)
+	// Another host, seen by the reader and not yet by the screen.
+	f.served = "b"
+	observe_read(t, &r)
+	for x in ([?]f64{RUN_X, TWO_X}) {
+		press(&r, x, WORKER_Y)
+		testing.expect_value(t, r.hub.queued, 1)
+		testing.expect_value(t, run_queued(t, &r), Code.Stale)
+		testing.expect_value(t, f.command_calls, 0)
+		// The result frees the buttons; the screen still shows the old host.
+		turn_result_only(&r)
+	}
+	turn(&r)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "Serves profile b. Stopped."))
+	// A click aimed at the host before is refused on the main thread.
+	send_click(&r, {KIND_START, old})
+	testing.expect_value(t, r.hub.queued, 0)
+	press(&r, RUN_X, WORKER_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.command_calls, 1)
+	// The same for Stop.
+	f.view.phase = .Running
+	feed(t, &r)
+	draw(t, &r)
+	f.port = 2
+	observe_read(t, &r)
+	press(&r, RUN_X, WORKER_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Stale)
+	testing.expect_value(t, f.command_calls, 1)
+	turn(&r)
+	draw(t, &r)
+	press(&r, RUN_X, WORKER_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.command.verb, webhost.Workers_Verb.Stop)
+	turn(&r)
+
+	// The button is held down while the host changes: letting go does nothing.
+	feed(t, &r)
+	draw(t, &r)
+	calls := f.command_calls
+	appshell.shell_pointer(r.sh, {kind = .Down, x = RUN_X, y = WORKER_Y})
+	f.port = 3
+	feed(t, &r)
+	draw(t, &r)
+	appshell.shell_pointer(r.sh, {kind = .Up, x = RUN_X, y = WORKER_Y})
+	testing.expect_value(t, r.hub.queued, 0)
+	testing.expect_value(t, f.command_calls, calls)
+	press(&r, RUN_X, WORKER_Y)
+	testing.expect_value(t, run_queued(t, &r), Code.Done)
+	testing.expect_value(t, f.command_calls, calls + 1)
+}
+
 // ---- a real profile folder ---------------------------------------------------
 
 @(private = "file")
@@ -666,9 +1214,37 @@ cpath :: proc(s: string) -> cstring {
 }
 
 @(private = "file")
-make_dir :: proc(t: ^testing.T, path: string) {
-	testing.expect(t, posix.mkdir(cpath(path), transmute(posix.mode_t)u16(0o700)) == .OK)
-	testing.expect(t, posix.chmod(cpath(path), transmute(posix.mode_t)u16(0o700)) == .OK)
+make_dir :: proc(t: ^testing.T, path: string) -> bool {
+	spelled, err := strings.clone_to_cstring(path, context.temp_allocator)
+	if !testing.expect(t, err == nil && path != "") {return false}
+	if !testing.expect(t, posix.mkdir(spelled, transmute(posix.mode_t)u16(0o700)) == .OK) {return false}
+	return testing.expect(t, posix.chmod(spelled, transmute(posix.mode_t)u16(0o700)) == .OK)
+}
+
+// The settings file of the store this locator names, read whole through its end.
+// False when it cannot be read, is empty or is longer than a settings file.
+@(private = "file")
+settings_bytes :: proc(loc: ^lc.Locator, buf: ^[lc.MAX_SETTINGS_BYTES + 1]u8) -> (n: int, ok: bool) {
+	path: [1200]u8
+	text := fmt.bprintf(path[:len(path) - 1], "%s/%s/%s", lc.locator_root(loc), lc.locator_name(loc), lc.SETTINGS_NAME)
+	if len(text) >= len(path) - 1 {return 0, false}
+	fd := posix.open(cstring(&path[0]), {.NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return 0, false}
+	ended := false
+	for n < len(buf) {
+		got := posix.read(fd, raw_data(buf[n:]), c.size_t(len(buf) - n))
+		if got == 0 {
+			ended = true
+			break
+		}
+		if got < 0 {
+			if posix.errno() == .EINTR {continue}
+			break
+		}
+		n += int(got)
+	}
+	closed := posix.close(fd) == .OK
+	return n, ended && closed && n >= 1 && n <= lc.MAX_SETTINGS_BYTES
 }
 
 // The real path, since localconfig refuses linked spellings.
@@ -687,37 +1263,40 @@ new_home :: proc(t: ^testing.T) -> string {
 @(test)
 native_profiles :: proc(t: ^testing.T) {
 	home := new_home(t)
-	observed := new(screenprofiles.Observed)
+	observed, observed_err := new(screenprofiles.Observed)
+	if !testing.expect(t, observed_err == nil) {return}
 	defer free(observed)
 	screenprofiles.observe(home, observed)
 	testing.expect_value(t, observed.state, screenprofiles.State.Absent)
-	make_dir(t, fmt.tprintf("%s/.noko", home))
-	make_dir(t, fmt.tprintf("%s/.noko/nokoapp", home))
-	make_dir(t, fmt.tprintf("%s/.noko/nokoapp/profiles", home))
+	for folder in ([?]string{".noko", ".noko/nokoapp", ".noko/nokoapp/profiles"}) {
+		if !make_dir(t, fmt.tprintf("%s/%s", home, folder)) {return}
+	}
 	screenprofiles.observe(home, observed)
 	testing.expect_value(t, observed.state, screenprofiles.State.Absent)
 
 	buf: [approot.MAX_PATH]u8
 	root, ok := screenprofiles.root(home, buf[:])
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) {return}
 	loc, reason := lc.resolve(root, "default")
-	testing.expect_value(t, reason, lc.Reason.None)
+	if !testing.expect_value(t, reason, lc.Reason.None) {return}
 	_, made := lc.init(&loc)
-	testing.expect_value(t, made, lc.Reason.None)
+	if !testing.expect_value(t, made, lc.Reason.None) {return}
 	screenprofiles.observe(home, observed)
 	testing.expect_value(t, observed.state, screenprofiles.State.Ready)
 	testing.expect_value(t, observed.catalog.count, 1)
 	testing.expect_value(t, screenprofiles.active_name(observed), "default")
 
-	result := new(lc.Catalog)
+	result, result_err := new(lc.Catalog)
+	if !testing.expect(t, result_err == nil) {return}
 	defer free(result)
 	input := lc.Catalog_Input{op = .Create, expected_revision = 0, expected_profile = "default", name = "work"}
-	testing.expect_value(t, lc.catalog_change(root, input, result), lc.Catalog_Reason.None)
+	if !testing.expect_value(t, lc.catalog_change(root, input, result), lc.Catalog_Reason.None) {return}
 
 	r, opened_ok := reader_open(native_store(), home, context.allocator)
-	testing.expect(t, opened_ok)
+	if !testing.expect(t, opened_ok) {return}
 	defer reader_close(r)
 	first := read(r)
+	if !testing.expect(t, first.data != nil) {return}
 	testing.expect_value(t, first.status, appmodel.Read_Status.Published)
 	testing.expect_value(t, first.data.profiles.count, 2)
 	testing.expect_value(t, name_at(&first.data.profiles, 1), "work")
@@ -725,9 +1304,53 @@ native_profiles :: proc(t: ^testing.T) {
 	testing.expect(t, first.data.profiles.has_settings)
 	testing.expect_value(t, act(r, VERB_USE, screenfence.key_make(first.data.stamp, 1)), Code.Done)
 	second := read(r)
+	if !testing.expect(t, second.data != nil) {return}
 	testing.expect_value(t, second.data.profiles.active, 1)
-	testing.expect_value(t, lc.catalog_observe(root, result), lc.Catalog_Reason.None)
+	if !testing.expect_value(t, lc.catalog_observe(root, result), lc.Catalog_Reason.None) {return}
 	testing.expect_value(t, lc.name_string(&result.active), "work")
+
+	// The profile on screen is removed and made again under its name, at the
+	// same settings revision: the color drawn for the first one is not written
+	// into the second.
+	change :: proc(t: ^testing.T, root: string, result: ^lc.Catalog, op: lc.Catalog_Op, active, name: string) -> bool {
+		input := lc.Catalog_Input{op = op, expected_revision = result.revision, expected_profile = active, name = name}
+		return testing.expect_value(t, lc.catalog_change(root, input, result), lc.Catalog_Reason.None)
+	}
+	if !change(t, root, result, .Create, "work", "p") {return}
+	if !change(t, root, result, .Switch, "work", "p") {return}
+	drawn_p := read(r)
+	if !testing.expect(t, drawn_p.data != nil) {return}
+	testing.expect_value(t, drawn_p.data.profiles.settings_revision, u64(1))
+	stale := screenfence.key_make(drawn_p.data.stamp, int(lc.Color.Dark))
+	if !change(t, root, result, .Switch, "p", "work") {return}
+	if !change(t, root, result, .Remove, "work", "p") {return}
+	if !change(t, root, result, .Create, "work", "p") {return}
+	if !change(t, root, result, .Switch, "work", "p") {return}
+	remade, located := lc.catalog_locator(root, "p")
+	if !testing.expect_value(t, located, lc.Catalog_Reason.None) {return}
+	before, inspected := lc.inspect(&remade)
+	if !testing.expect_value(t, inspected, lc.Reason.None) {return}
+	testing.expect_value(t, before.revision, u64(1))
+	// Settings that decode alike can differ on disk, so the bytes are compared.
+	bytes_before, bytes_after: [lc.MAX_SETTINGS_BYTES + 1]u8
+	before_n, read_before := settings_bytes(&remade, &bytes_before)
+	if !testing.expect(t, read_before, "the replacement settings cannot be read") {return}
+	testing.expect_value(t, act(r, VERB_COLOR, stale), Code.Stale)
+	after_n, read_after := settings_bytes(&remade, &bytes_after)
+	if !testing.expect(t, read_after, "the replacement settings cannot be read") {return}
+	testing.expect_value(t, after_n, before_n)
+	testing.expect(t, string(bytes_after[:after_n]) == string(bytes_before[:before_n]), "the replacement was written")
+	after, again := lc.inspect(&remade)
+	if !testing.expect_value(t, again, lc.Reason.None) {return}
+	testing.expect(t, after == before)
+	// Once it is on screen, the write goes through.
+	shown := read(r)
+	if !testing.expect(t, shown.data != nil) {return}
+	testing.expect_value(t, act(r, VERB_COLOR, screenfence.key_make(shown.data.stamp, int(lc.Color.Dark))), Code.Done)
+	written, last := lc.inspect(&remade)
+	testing.expect_value(t, last, lc.Reason.None)
+	testing.expect_value(t, written.color, lc.Color.Dark)
+	testing.expect_value(t, written.revision, u64(2))
 
 	index := cpath(fmt.tprintf("%s/%s", root, lc.CATALOG_NAME))
 	testing.expect(t, posix.unlink(index) == .OK)

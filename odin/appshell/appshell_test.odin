@@ -376,6 +376,22 @@ confirm_case :: proc(t: ^testing.T, question: string, bar_width: f32, cut: f32 =
 	return whole, lines, f.target_count, first
 }
 
+// The baselines of the first two labels of a confirmation cut at cut.
+@(private = "file")
+confirm_baselines :: proc(t: ^testing.T, question: string, cut: f32) -> (out: [2]f32) {
+	b: Bare
+	bare_open(t, &b, 800, 600)
+	defer bare_close(&b)
+	theme := theme_for(false)
+	testing.expect(t, frame_push_clip(b.frame, {0, 0, 800, cut}))
+	frame_confirm(b.frame, &theme, {0, 500, 800, 56}, {question = question, yes = "Yes", keep = "Keep", yes_to = {1, 7}, keep_to = {2, 7}})
+	frame_pop_clip(b.frame)
+	if testing.expect(t, b.frame.label_count >= 2) {
+		for i in 0 ..< 2 {out[i] = f32(b.frame.labels[i].baseline.y)}
+	}
+	return
+}
+
 @(test)
 confirm_only_whole :: proc(t: ^testing.T) {
 	short :: "Remove profile work-alpha?"
@@ -405,9 +421,31 @@ confirm_only_whole :: proc(t: ^testing.T) {
 	whole, _, targets, _ = confirm_case(t, long, 800)
 	testing.expect(t, !whole)
 	testing.expect_value(t, targets, 1)
-	// A button cut by the clip.
-	whole, _, _, _ = confirm_case(t, short, 800, cut = 530)
+	// Wide, with only the foot of the buttons cut (the bar starts at 500, they
+	// end at 544): no Yes, and both the question and the advice are whole. The one
+	// target is Keep, whose title is whole.
+	cut_kind: u8
+	whole, lines, targets, cut_kind = confirm_case(t, short, 800, cut = 543)
 	testing.expect(t, !whole)
+	testing.expect_value(t, targets, 1)
+	testing.expect_value(t, cut_kind, u8(2)) // Keep
+	testing.expect_value(t, lines[0], short)
+	testing.expect_value(t, lines[1], PROMPT_REVEAL)
+	for baseline, i in confirm_baselines(t, short, 543) {
+		size := f32(14) if i == 0 else f32(11)
+		testing.expect(t, baseline - size >= 500 - 0.01 && baseline + 0.4 * size <= 543 + 0.01)
+	}
+	// Room for one line only: the advice. Keep's title would end at 538.6, below
+	// the clip, so it has neither a label nor a target.
+	whole, lines, targets, _ = confirm_case(t, short, 800, cut = 530)
+	testing.expect(t, !whole)
+	testing.expect_value(t, lines[0], PROMPT_REVEAL)
+	testing.expect_value(t, lines[1], "")
+	testing.expect_value(t, targets, 0)
+	// The whole bar again.
+	whole, _, targets, _ = confirm_case(t, short, 800, cut = 600)
+	testing.expect(t, whole)
+	testing.expect_value(t, targets, 2)
 	// Labels left for the question and Keep only: Yes gets no target without
 	// its title.
 	kind: u8

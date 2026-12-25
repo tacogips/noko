@@ -323,11 +323,19 @@ packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (string, s
 	return out, ""
 }
 
+// What one install was asked for: both services get it.
+@(private = "file")
+Request :: struct {
+	native:        ^Native, // lifetime: outlives the call of install_package
+	name, version: string, // lifetime: borrowed from the caller of install_package
+}
+
 // The validation service of pkgstore_local, as in odin/cmd/noko. Returned
 // strings are cloned with the allocator of the call, the arena of the run.
 @(private = "file")
 validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, err: string) {
-	n := (^Native)(ctx)
+	request := (^Request)(ctx)
+	n := request.native
 	result := pkgcli.run({"validate", path, "--output", "json"}, n.real, n.real)
 	defer pkgcli.outcome_destroy(&result)
 	if result.code != 0 {return v, refused(result.err)}
@@ -338,6 +346,11 @@ validate_service :: proc(ctx: rawptr, path: string) -> (v: pkglocal.Validated, e
 	version, versioned := object["version"].(json.String)
 	digest, digested := object["digest"].(json.String)
 	if !named || !versioned || !digested {return v, "unreadable package validation"}
+	// Before anything is committed: the registry's index names the version the
+	// screen showed, the tree has its own.
+	if !offer_matches(request.name, request.version, string(name), string(version)) {
+		return v, refused("package version differs from the one offered")
+	}
 	cloned_name, e1 := strings.clone(string(name))
 	cloned_version, e2 := strings.clone(string(version))
 	cloned_digest, e3 := strings.clone(string(digest))
@@ -356,7 +369,7 @@ refused :: proc(text: string) -> string {
 // dependencies. pkgstore asks it before it writes the database.
 @(private = "file")
 verify_service :: proc(ctx: rawptr, scope: string) -> string {
-	n := (^Native)(ctx)
+	n := (^Request)(ctx).native
 	result := pkgcli.run({"list", "--scope", scope}, n.real, n.real)
 	defer pkgcli.outcome_destroy(&result)
 	if result.code != 0 {return refused(result.err)}
@@ -364,14 +377,15 @@ verify_service :: proc(ctx: rawptr, scope: string) -> string {
 }
 
 @(private = "file")
-install_package :: proc(user: rawptr, name: string, a: mem.Allocator) -> (out, warning, problem: string) {
+install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (out, warning, problem: string) {
 	n := (^Native)(user)
 	if n.real == "" {return "", "", "HOME is not set."}
 	options := pkglocal.Options{verb = store.Verb.Install, target = name, scope = pkglocal.SCOPE_USER, json = true}
 	env := pkglocal.Env{cwd = NO_FOLDER, home = n.real, db_path = n.db}
-	// lifetime: n outlives the call.
+	// lifetime: run is synchronous, so request outlives every use of ctx.
+	request := Request{native = n, name = name, version = version}
 	// The screen installs from the local registries only, so no GitHub fetcher.
-	services := pkglocal.Services{ctx = n, validate = validate_service, verify_scope = verify_service}
+	services := pkglocal.Services{ctx = &request, validate = validate_service, verify_scope = verify_service}
 	result := pkglocal.run(options, env, services, a)
 	defer pkglocal.outcome_destroy(&result, a)
 	if result.code != 0 {return "", "", reason(result.err, a)}

@@ -101,13 +101,15 @@ def registries(home, registry):
     path.chmod(0o600)
 
 
-def make_registry(path, names, dependencies=("lib",)):
-    """A registry folder with an index. app depends on dependencies."""
+def make_registry(path, names, dependencies=("lib",), versions=None):
+    """A registry folder with an index, which lists every package as 1.0.0.
+    app depends on dependencies. versions: what a package's own tree says."""
     rows = []
     for name in names:
         needs = dependencies if name == "app" else ()
         workflow = {"app": "app", "lib": "lib-flow"}.get(name, name)
-        package(path / name, name, literal(workflow, "marker-" + name), dependencies=needs)
+        package(path / name, name, literal(workflow, "marker-" + name), dependencies=needs,
+                version=(versions or {}).get(name, "1.0.0"))
         rows.append({"name": name, "directory": name, "kind": "workflow", "version": "1.0.0"})
     (path / "registry-index.json").write_text(compact({"packages": rows}))
 
@@ -188,6 +190,29 @@ def missing_dependency(box, driver, noko):
     equal((home / ".noko/noko-lock.json").read_bytes(), lock, "the lockfile")
     after = tree(home / ".noko/packages")
     equal({k: v[3] for k, v in after.items()}, {k: v[3] for k, v in stored.items()}, "the store")
+
+
+def other_version(box, driver, noko):
+    """The index offers app 1.0.0 and the tree behind it is 2.0.0."""
+    registry = box.base / "registry"
+    make_registry(registry, ["app", "lib", "other"], versions={"app": "2.0.0", "lib": "3.0.0"})
+    home = box.home("home")
+    registries(home, registry)
+    box.run(home, noko, "package", "install", "other", "--scope", "user")
+    lock = (home / ".noko/noko-lock.json").read_bytes()
+    stored = {k: v[3] for k, v in tree(home / ".noko/packages").items()}
+    got = box.driver(home, driver, "real")
+    require("app Offered" in got[0]["packages"], f"before the refused install: {got[0]}")
+    equal(got[1], {"code": "Failed", "text": "package version differs from the one offered"}, "the refused install")
+    equal((home / ".noko/noko-lock.json").read_bytes(), lock, "the lockfile")
+    equal({k: v[3] for k, v in tree(home / ".noko/packages").items()}, stored, "the store")
+
+    # The offer matches again. The dependency keeps a version of its own.
+    make_registry(registry, ["app", "lib", "other"], versions={"lib": "3.0.0"})
+    got = box.driver(home, driver, "real")
+    equal(got[1], {"code": "Done", "text": "Installed app 1.0.0 and 1 package it needs."}, "the matching offer")
+    out = box.run(home, noko, "package", "list", "--scope", "user").stdout
+    equal(out, b"app\t1.0.0\nlib\t3.0.0\nother\t1.0.0\n", "noko package list")
 
 
 def damaged_neighbour(box, driver, noko):
@@ -278,6 +303,7 @@ def run(driver, app, noko, directory):
         "empty": lambda: empty_home(Box(directory, "empty"), driver),
         "browse": lambda: browse_and_install(Box(directory, "browse"), driver, noko),
         "missing": lambda: missing_dependency(Box(directory, "missing"), driver, noko),
+        "version": lambda: other_version(Box(directory, "version"), driver, noko),
         "damaged": lambda: damaged_neighbour(Box(directory, "damaged"), driver, noko),
         "busy": lambda: busy(Box(directory, "busy"), driver, noko),
         "entry": lambda: entry(Box(directory, "entry"), app),

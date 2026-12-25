@@ -12,7 +12,7 @@ BAR_HEIGHT :: f32(56)
 @(private)
 PROMPT_BUTTON :: f32(140)
 @(private)
-PROMPT_REVEAL :: "Widen the window to confirm."
+PROMPT_REVEAL :: "Enlarge the window to confirm."
 
 Prompt :: struct {
 	question:        string, // whole: the caller's formatting must not cut it
@@ -37,7 +37,8 @@ frame_push_above_bar :: proc(f: ^Frame, area: ui.Rect) -> bool {
 // lines, then Yes and Keep at the right, Keep outermost. True only when the
 // whole question, both whole button titles and both targets are on screen.
 // Without room for the question or a button, Yes is left out and the bar says
-// how to get it back; Keep stays.
+// how to get it back; Keep stays. In a window cut from below the advice moves up
+// so that it stays on screen, and the question above it while both fit.
 frame_confirm :: proc(f: ^Frame, theme: ^Theme, bar: ui.Rect, p: Prompt) -> bool {
 	right := ui.Rect{bar.left + bar.width - 16 - PROMPT_BUTTON, bar.top + 12, PROMPT_BUTTON, 32}
 	left := ui.Rect{right.left - 8 - PROMPT_BUTTON, right.top, PROMPT_BUTTON, 32}
@@ -50,8 +51,7 @@ frame_confirm :: proc(f: ^Frame, theme: ^Theme, bar: ui.Rect, p: Prompt) -> bool
 	fits = fits && len(p.question) <= MAX_LABEL_BYTES && inside_clip(f, left) && inside_clip(f, right)
 	if !fits {
 		width := right.left - x - 8
-		frame_label(f, question, .Strong, x, bar.top + 24, width, theme.ink)
-		frame_label(f, PROMPT_REVEAL, .Small, x, bar.top + 43, width, theme.ink_secondary)
+		draw_refusal(f, theme, bar, question, x, width)
 		_ = prompt_button(f, right, p.keep_to, p.keep, theme.subtle, theme.ink)
 		return false
 	}
@@ -67,6 +67,22 @@ frame_confirm :: proc(f: ^Frame, theme: ^Theme, bar: ui.Rect, p: Prompt) -> bool
 	kept := prompt_button(f, right, p.keep_to, p.keep, theme.subtle, theme.ink)
 	if !asked || !kept {return false}
 	return prompt_button(f, left, p.yes_to, p.yes, theme.coral, theme.ink_inverse)
+}
+
+// The question and the advice, inside the height that is left of the bar. A
+// label of size s on baseline b spans b - s to b + 0.4 s.
+@(private)
+draw_refusal :: proc(f: ^Frame, theme: ^Theme, bar: ui.Rect, question: string, x, width: f32) {
+	c := current_clip(f)
+	left := min(c.top + c.height, bar.top + bar.height) - bar.top
+	advice := min(f32(43), left - 0.4 * style_size(.Small))
+	// The lowest baseline of the question that ends above the advice.
+	over := advice - style_size(.Small) - 0.4 * style_size(.Strong)
+	ask := min(f32(24), over)
+	if ask >= style_size(.Strong) {
+		frame_label(f, question, .Strong, x, bar.top + ask, width, theme.ink)
+	}
+	frame_label(f, PROMPT_REVEAL, .Small, x, bar.top + advice, width, theme.ink_secondary)
 }
 
 // The title is admitted before the target, so a button is never clickable

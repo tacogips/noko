@@ -548,7 +548,7 @@ install :: proc(r: ^Reader, offer: u64) -> u8 {
 			return finish_install(r, key, .Changed, CHANGED)
 		}
 	}
-	report, warning, failure := r.store.install(r.store.user, row.name, scratch)
+	report, warning, failure := r.store.install(r.store.user, row.name, row.offered, scratch)
 	if failure != "" {return finish_install(r, key, .Failed, failure)}
 	out: [MAX_RESULT_TEXT]u8
 	return finish_install(r, key, .Done, install_text(out[:], row.name, row.offered, report, warning, scratch))

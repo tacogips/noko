@@ -74,18 +74,28 @@ read_section :: proc(w: ^Worker, h: ^Hub, i: int, signal: ^appservice.Signal) {
 	w.full -= {i}
 	problem: Problem
 	status := source.read(w.states[i], full, signal, &draft, &problem)
+	read_complete(h, i, snapshot, draft, status, problem)
+	#partial switch status {
+	case .More: w.soon += {i}
+	case .Failed:
+		if full {w.full += {i}} // the refresh is not done yet
+	}
+}
+
+// The end of one read, for the worker and for the tests that drive a source
+// themselves. It owns snapshot from here on: it is published or freed. The
+// health of the section is that of this read.
+read_complete :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft, status: Read_Status, problem: Problem) {
 	switch status {
 	case .Unchanged:
 		snapshot_free(snapshot, h.allocator)
-		set_health(h, i, {})
+		set_health(h, section, {})
 	case .Published, .More:
-		hub_publish(h, i, snapshot, draft)
-		set_health(h, i, {})
-		if status == .More {w.soon += {i}}
+		hub_publish(h, section, snapshot, draft)
+		set_health(h, section, {})
 	case .Failed:
 		snapshot_free(snapshot, h.allocator)
-		if full {w.full += {i}} // the refresh is not done yet
-		set_health(h, i, {failed = true, problem = problem})
+		set_health(h, section, {failed = true, problem = problem})
 	}
 }
 

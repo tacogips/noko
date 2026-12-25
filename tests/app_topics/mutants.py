@@ -22,6 +22,7 @@ MUTANTS = [
     ("header_count", ["lines_match_filter", "lines_values"]),
     ("lost_is_working", ["lost_agent", "native_store"]),
     ("any_key", ["act_resolves"]),
+    ("rescan", ["visible_only"]),
 ]
 
 

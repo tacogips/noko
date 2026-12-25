@@ -60,9 +60,12 @@ Screen_State :: struct {
 	confirm:        decide.Confirm,
 	prompt_drawn:   u64, // the subject whose prompt the last build drew
 	subject:        lc.Profile_Name, // of the confirmed removal
-	ticket:         u64, // of the last Use or color change, 0 none
-	ticket_verb:    u8,
-	ticket_name:    lc.Profile_Name,
+	// One Use or color change at a time: until its result and a read that ran
+	// after it have both arrived.
+	write_ticket:   u64, // 0 when none is open
+	write_answered: bool, // the result of write_ticket came
+	write_verb:     u8,
+	write_name:     lc.Profile_Name,
 	workers_ticket: u64, // of the worker command on its way, 0 none
 	note:           [160]u8,
 	note_n:         int,
@@ -158,7 +161,11 @@ workers_line :: proc(part: ^Workers_Part, buf: []u8) -> string {
 	case .Unexpected_Exit: failure = " Last start failed: a worker ended by itself"
 	}
 	grant := "" if part.writable else " Changes need NOKO_WORKERS_WRITE_PROFILE."
-	return fmt.bprintf(buf, "%s%s%s", state, failure, grant)
+	// The header names the profile in use here; noko serve may run another.
+	served_buf: [96]u8
+	served := ""
+	if part.profile_n > 0 {served = fmt.bprintf(served_buf[:], "Serves profile %s. ", string(part.profile[:part.profile_n]))}
+	return fmt.bprintf(buf, "%s%s%s%s", served, state, failure, grant)
 }
 
 // Which worker buttons exist.
@@ -261,7 +268,8 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 	x := v.area.left + 24
 	text: [256]u8
 	appshell.frame_label(f, workers_line(part, text[:]), .Body, x, top + 22, v.area.width - 48, theme.ink)
-	if s.workers_ticket != 0 {return}
+	// A used up stamp names no host.
+	if s.workers_ticket != 0 || part.stamp == 0 {return}
 	buttons := worker_buttons(part)
 	y := top + 34
 	if buttons.settings {
@@ -269,15 +277,18 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 			digit: [4]u8
 			chosen := part.view.count == count
 			r := ui.Rect{x + f32(count - 1) * 48, y, 40, 32}
-			button(f, r, {KIND_WORKERS, workers_key(part.view.enabled, count)}, fmt.bprintf(digit[:], "%d", count), theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+			key := screenfence.key_make(part.stamp, int(workers_key(part.view.enabled, count)))
+			button(f, r, {KIND_WORKERS, key}, fmt.bprintf(digit[:], "%d", count), theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
 		}
 		enabled := part.view.enabled
 		r := ui.Rect{x + 200, y, 96, 32}
-		button(f, r, {KIND_WORKERS, workers_key(!enabled, part.view.count)}, "Disable" if enabled else "Enable", theme.subtle, theme.ink)
+		key := screenfence.key_make(part.stamp, int(workers_key(!enabled, part.view.count)))
+		button(f, r, {KIND_WORKERS, key}, "Disable" if enabled else "Enable", theme.subtle, theme.ink)
 	}
 	r := ui.Rect{x + 304, y, 96, 32}
-	if buttons.start {button(f, r, {KIND_START, 0}, "Start", theme.pill, theme.ink_inverse)}
-	if buttons.stop {button(f, r, {KIND_STOP, 0}, "Stop", theme.pill, theme.ink_inverse)}
+	plain := screenfence.key_make(part.stamp, 0)
+	if buttons.start {button(f, r, {KIND_START, plain}, "Start", theme.pill, theme.ink_inverse)}
+	if buttons.stop {button(f, r, {KIND_STOP, plain}, "Stop", theme.pill, theme.ink_inverse)}
 }
 
 @(private)
@@ -310,7 +321,7 @@ draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	index, found := selected_index(s, &data.profiles)
 	if !found || index == data.profiles.active {return}
 	key := screenfence.key_make(data.stamp, index)
-	button(f, left, {KIND_USE, key}, "Use this profile", theme.pill, theme.ink_inverse)
+	if s.write_ticket == 0 {button(f, left, {KIND_USE, key}, "Use this profile", theme.pill, theme.ink_inverse)}
 	button(f, right, {KIND_REMOVE, key}, "Remove", theme.subtle, theme.ink)
 }
 
@@ -438,22 +449,33 @@ confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
 	return changed
 }
 
-// The worker target exists in the latest data.
+// The worker target exists in the latest data, on the host it names.
 @(private)
 workers_allowed :: proc(part: ^Workers_Part, t: appshell.Target) -> bool {
+	index, ok := screenfence.key_open(t.key, part.stamp, WORKER_INDEXES)
+	if !ok {return false}
 	buttons := worker_buttons(part)
 	switch t.kind {
-	case KIND_START: return buttons.start
-	case KIND_STOP: return buttons.stop
+	case KIND_START: return buttons.start && index == 0
+	case KIND_STOP: return buttons.stop && index == 0
 	case KIND_WORKERS:
 		if !buttons.settings {return false}
 		enabled := part.view.enabled
-		if t.key == workers_key(!enabled, part.view.count) {return true}
+		if u64(index) == workers_key(!enabled, part.view.count) {return true}
 		for count in u8(1) ..= 4 {
-			if t.key == workers_key(enabled, count) {return true}
+			if u64(index) == workers_key(enabled, count) {return true}
 		}
 	}
 	return false
+}
+
+// Ends the open write once its result came and a read that ran after it reached
+// the screen. That read may have failed or found nothing new; a failure or a
+// snapshot from before the write ends nothing.
+@(private)
+settle_write :: proc(s: ^Screen_State, v: ^appshell.View) {
+	if s.write_ticket == 0 || !s.write_answered || appshell.view_acted(v) < s.write_ticket {return}
+	s.write_ticket, s.write_answered = 0, false
 }
 
 @(private)
@@ -485,23 +507,24 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 			}
 			return changed
 		}
+		if s.write_ticket != 0 {return false}
 		s.note_n = 0
 		ticket, posted := post(s, v, VERB_USE, t.key)
-		if posted {s.ticket, s.ticket_verb, s.ticket_name = ticket, VERB_USE, part.names[index]}
+		if posted {s.write_ticket, s.write_verb, s.write_name = ticket, VERB_USE, part.names[index]}
 		return true
 	case KIND_COLOR:
 		index, opened := screenfence.key_open(t.key, data.stamp, 4)
-		if !opened || index < 1 || !part.has_settings {return false}
+		if !opened || index < 1 || !part.has_settings || s.write_ticket != 0 {return false}
 		s.note_n = 0
 		ticket, posted := post(s, v, VERB_COLOR, t.key)
-		if posted {s.ticket, s.ticket_verb = ticket, VERB_COLOR}
+		if posted {s.write_ticket, s.write_verb = ticket, VERB_COLOR}
 		return true
 	case KIND_WORKERS:
 		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_WORKERS, t.key)
 	case KIND_START:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, 0)
+		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, t.key)
 	case KIND_STOP:
-		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, 0)
+		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, t.key)
 	}
 	return false
 }
@@ -568,15 +591,17 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Data:
 		if data, ok := data_of(v); ok {reindex(s, &data.profiles)}
 		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		settle_write(s, v)
 		return true
 	case .Outcome:
 		ticket, code := e.outcome.ticket, e.outcome.code
 		if s.workers_ticket != 0 && ticket == s.workers_ticket {
 			s.workers_ticket = 0
-			outcome_note(s, VERB_WORKERS, code, &s.ticket_name)
-		} else if s.ticket != 0 && ticket == s.ticket {
-			s.ticket = 0
-			outcome_note(s, s.ticket_verb, code, &s.ticket_name)
+			outcome_note(s, VERB_WORKERS, code, &s.write_name)
+		} else if s.write_ticket != 0 && ticket == s.write_ticket {
+			s.write_answered = true
+			outcome_note(s, s.write_verb, code, &s.write_name)
+			settle_write(s, v)
 		} else {
 			changed, _ := step(s, {kind = .Outcome, ticket = ticket})
 			if changed {outcome_note(s, VERB_REMOVE, code, &s.subject)}

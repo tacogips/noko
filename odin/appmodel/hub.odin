@@ -20,6 +20,7 @@ Hub :: struct {
 	pending:      [MAX_SECTIONS]^Snapshot,
 	health:       [MAX_SECTIONS]Health,
 	health_dirty: Sections,
+	finished:     [MAX_SECTIONS]u64, // ticket of the last action that ran
 	queue:        [MAX_ACTIONS]Action,
 	queue_first:  int,
 	queued:       int,
@@ -123,6 +124,10 @@ hub_publish :: proc(h: ^Hub, section: int, snapshot: ^Snapshot, draft: Draft) {
 set_health :: proc(h: ^Hub, section: int, health: Health) {
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
+	health := health
+	// One worker runs actions and reads in turn, so what has finished by now
+	// finished before this read began.
+	health.acted = h.finished[section]
 	if h.health[section] == health {return}
 	h.health[section] = health
 	h.health_dirty += {section}
@@ -202,6 +207,7 @@ hub_finish_action :: proc(h: ^Hub, action: Action, code: u8) {
 	sync.mutex_lock(&h.mutex)
 	defer sync.mutex_unlock(&h.mutex)
 	h.running -= 1
+	if action.section >= 0 && action.section < MAX_SECTIONS {h.finished[action.section] = action.ticket}
 	// hub_post keeps room for this; the test only matters for a broken caller.
 	if h.outcome_count >= MAX_ACTIONS {return}
 	push_outcome(h, action, code)

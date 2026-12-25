@@ -29,10 +29,10 @@ locator :: proc(home, profile: string) -> (lc.Locator, bool) {
 }
 
 @(private = "file")
-diagnose :: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, bool) {
+diagnose :: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, lc.Locator, bool) {
 	loc, ok := locator(home, profile)
-	if !ok {return {}, false}
-	return lc.diagnose(&loc), true
+	if !ok {return {}, {}, false}
+	return lc.diagnose(&loc), loc, true
 }
 
 @(private = "file")
@@ -57,10 +57,8 @@ change :: proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalo
 }
 
 @(private = "file")
-color :: proc(user: rawptr, home, profile: string, change: lc.Appearance_Change) -> lc.Reason {
-	loc, ok := locator(home, profile)
-	if !ok {return .Missing}
-	_, reason := lc.set_appearance(&loc, profile, change)
+color :: proc(user: rawptr, target: ^lc.Locator, profile: string, change: lc.Appearance_Change) -> lc.Reason {
+	_, reason := lc.set_appearance(target, profile, change)
 	return reason
 }
 

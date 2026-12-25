@@ -176,7 +176,9 @@ Store :: struct {
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	install:    proc(user: rawptr, name: string, a: mem.Allocator) -> (json, warning, problem: string),
+	// version is the one the offer showed, "" when it showed none: a package of
+	// that name with another version is refused.
+	install:    proc(user: rawptr, name, version: string, a: mem.Allocator) -> (json, warning, problem: string),
 }
 
 // Problem of a source that is not open, shared by the store and the reader.

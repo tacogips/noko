@@ -42,6 +42,8 @@ Fake :: struct {
 	definitions, installs:     int,
 	report, warning, refusal:  string,
 	installs_change_installed: bool,
+	install_version:           [32]u8, // of the last install
+	install_version_n:         int,
 }
 
 @(private = "file")
@@ -80,9 +82,10 @@ fake_packages :: proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (stri
 }
 
 @(private = "file")
-fake_install :: proc(user: rawptr, name: string, a: mem.Allocator) -> (string, string, string) {
+fake_install :: proc(user: rawptr, name, version: string, a: mem.Allocator) -> (string, string, string) {
 	f := (^Fake)(user)
 	f.installs += 1
+	f.install_version_n = copy(f.install_version[:], version)
 	if f.refusal != "" {return "", "", f.refusal}
 	if f.installs_change_installed {
 		f.listings[.Installed] = INSTALLED_APP
@@ -160,28 +163,105 @@ merged_offer :: proc(r: ^Reader, name: string) -> u64 {
 	return 0
 }
 
-// A search answer of p0000 to p2045, then y, then z zs times: the first `hits`
-// hits of that. p0000 is listed twice when twice.
+// A search answer written whole into a buffer, or not at all.
 @(private = "file")
-search :: proc(twice: bool, zs, hits: int) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"packages":[`)
-	written := 0
-	add :: proc(b: ^strings.Builder, written: ^int, hits: int, name: string) {
-		if written^ >= hits {return}
-		if written^ > 0 {strings.write_byte(b, ',')}
-		fmt.sbprintf(b, `{{"name":"%s","directory":"%s","kind":"workflow","version":"1.0.0"}}`, name, name)
-		written^ += 1
+Answer :: struct {
+	buf:     []u8,
+	n, hits: int,
+	short:   bool, // something did not fit
+}
+
+@(private = "file")
+put :: proc(w: ^Answer, parts: ..string) {
+	for part in parts {
+		if w.short || len(part) > len(w.buf) - w.n {
+			w.short = true
+			return
+		}
+		w.n += copy(w.buf[w.n:], part)
 	}
+}
+
+// One hit. A repeat of a name has its own directory: name-repeat.
+@(private = "file")
+put_hit :: proc(w: ^Answer, name: string, repeat := 0) {
+	digits: [24]u8
+	suffix := fmt.bprintf(digits[:], "-%d", repeat) if repeat > 0 else ""
+	put(w, "," if w.hits > 0 else `{"packages":[`)
+	put(w, `{"name":"`, name, `","directory":"`, name, suffix, `","kind":"workflow","version":"1.0.0"}`)
+	w.hits += 1
+}
+
+@(private = "file")
+answer_text :: proc(w: ^Answer) -> (string, bool) {
+	put(w, `]}`)
+	return string(w.buf[:w.n]), !w.short
+}
+
+// A search answer of p0000 to p2045, then y, then z zs times: the first `hits`
+// hits of that. p0000 is listed twice when twice. False when buf is too short.
+@(private = "file")
+search :: proc(buf: []u8, twice: bool, zs, hits: int) -> (string, bool) {
+	w := Answer{buf = buf}
+	name_buf: [8]u8
 	for i in 0 ..< 2046 {
-		name := fmt.tprintf("p%04d", i)
-		add(&b, &written, hits, name)
-		if twice && i == 0 {add(&b, &written, hits, name)}
+		name := fmt.bprintf(name_buf[:], "p%04d", i)
+		if w.hits < hits {put_hit(&w, name)}
+		if twice && i == 0 && w.hits < hits {put_hit(&w, name, 1)}
 	}
-	add(&b, &written, hits, "y")
-	for _ in 0 ..< zs {add(&b, &written, hits, "z")}
-	strings.write_string(&b, `]}`)
-	return strings.to_string(b)
+	if w.hits < hits {put_hit(&w, "y")}
+	for k in 0 ..< zs {
+		if w.hits < hits {put_hit(&w, "z", k)}
+	}
+	return answer_text(&w)
+}
+
+// Reads the hit names out of a listing by its text alone, not by how it was
+// written: there are `count` of them and the last ones are `tail`, in order.
+@(private = "file")
+listing_is :: proc(text: string, count: int, tail: []string) -> bool {
+	KEY :: `"name":"`
+	rest, n := text, 0
+	for {
+		at := strings.index(rest, KEY)
+		if at < 0 {break}
+		rest = rest[at + len(KEY):]
+		end := strings.index_byte(rest, '"')
+		if end < 0 {return false}
+		from := count - len(tail)
+		if n >= from && n < count && rest[:end] != tail[n - from] {return false}
+		n += 1
+		rest = rest[end:]
+	}
+	return n == count
+}
+
+// The answer of search, checked by listing_is. It lives in the temporary
+// allocator, as long as the fake that lists it. False, and nothing to feed, when
+// it is not the listing asked for.
+@(private = "file")
+listed :: proc(t: ^testing.T, twice: bool, zs, hits: int, tail: []string, loc := #caller_location) -> (string, bool) {
+	buf, err := make([]u8, 256 * 1024, context.temp_allocator)
+	if !testing.expect(t, err == nil, loc = loc) {return "", false}
+	text, whole := search(buf, twice, zs, hits)
+	if !testing.expect(t, whole, "the listing did not fit", loc = loc) {return "", false}
+	if !testing.expect(t, listing_is(text, hits, tail), "not the listing asked for", loc = loc) {return "", false}
+	// A wrong count or last name would be noticed.
+	if !testing.expect(t, !listing_is(text, hits + 1, tail) && !listing_is(text, hits, {"unlisted"}), loc = loc) {return "", false}
+	// The repeat of p0000 has its own directory.
+	if twice {
+		first := strings.contains(text, `"directory":"p0000","`) && strings.contains(text, `"directory":"p0000-1","`)
+		if !testing.expect(t, first, loc = loc) {return "", false}
+	}
+	return text, true
+}
+
+// A buffer that is too short is reported, so no refusal is its doing.
+@(private = "file")
+short_listing_reported :: proc(t: ^testing.T) -> bool {
+	buf: [100]u8
+	_, whole := search(buf[:], true, 2, 2049)
+	return testing.expect(t, !whole)
 }
 
 @(private = "file")
@@ -338,8 +418,13 @@ merge_states :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(data.packages), len(names))
 
 	// 2049 hits are all that was asked for: z may have more, so it is left out.
+	if !short_listing_reported(t) {return}
+	cut_listing, cut_ok := listed(t, true, 2, 2049, {"p2045", "y", "z"})
+	full_listing, full_ok := listed(t, true, 2, 2048, {"p2044", "p2045", "y"})
+	complete_listing, complete_ok := listed(t, false, 1, 2048, {"p2045", "y", "z"})
+	if !cut_ok || !full_ok || !complete_ok {return}
 	f.listings[.Installed] = EMPTY
-	f.listings[.Offered] = search(true, 2, 2049)
+	f.listings[.Offered] = cut_listing
 	f.stamps[.Installed] += 1
 	f.stamps[.Offered] += 1
 	data = settle(r)
@@ -350,13 +435,13 @@ merge_states :: proc(t: ^testing.T) {
 	text: [96]u8
 	testing.expect_value(t, count_text(text[:], data, .Packages), "Showing 2047 packages. The list is incomplete.")
 	// One hit fewer: the same rows, and nothing is missing any more.
-	f.listings[.Offered] = search(true, 2, 2048)
+	f.listings[.Offered] = full_listing
 	f.stamps[.Offered] += 1
 	data = settle(r)
 	testing.expect_value(t, len(data.packages), 2047)
 	testing.expect(t, !data.more_packages)
 	// A complete answer offers z.
-	f.listings[.Offered] = search(false, 1, 2049)
+	f.listings[.Offered] = complete_listing
 	f.stamps[.Offered] += 1
 	data = settle(r)
 	testing.expect_value(t, len(data.packages), 2048)
@@ -364,14 +449,16 @@ merge_states :: proc(t: ^testing.T) {
 
 	// One name fills the whole search: no row is kept, and the list is not
 	// called empty.
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"packages":[`)
-	for i in 0 ..< 2049 {
-		if i > 0 {strings.write_byte(&b, ',')}
-		strings.write_string(&b, `{"name":"z","directory":"z","kind":"workflow","version":"1.0.0"}`)
-	}
-	strings.write_string(&b, `]}`)
-	f.listings[.Offered] = strings.to_string(b)
+	one_buf, one_err := make([]u8, 256 * 1024, context.temp_allocator)
+	if !testing.expect(t, one_err == nil) {return}
+	one := Answer{buf = one_buf}
+	for i in 0 ..< 2049 {put_hit(&one, "z", i)}
+	one_name, one_ok := answer_text(&one)
+	if !testing.expect(t, one_ok) {return}
+	if !testing.expect(t, listing_is(one_name, 2049, {"z", "z", "z"})) {return}
+	if !testing.expect_value(t, strings.count(one_name, `"name":"z"`), 2049) {return}
+	if !testing.expect(t, strings.contains(one_name, `"directory":"z-2048"`)) {return}
+	f.listings[.Offered] = one_name
 	f.stamps[.Offered] += 1
 	data = settle(r)
 	testing.expect_value(t, len(data.packages), 0)
@@ -569,14 +656,18 @@ install_checks_offer :: proc(t: ^testing.T) {
 	settle(r)
 
 	// z was unique in a complete answer; a cut one cannot show that any more.
+	if !short_listing_reported(t) {return}
+	complete_listing, complete_ok := listed(t, false, 1, 2048, {"p2045", "y", "z"})
+	cut_listing, cut_ok := listed(t, true, 2, 2049, {"p2045", "y", "z"})
+	if !complete_ok || !cut_ok {return}
 	f.listings[.Installed] = EMPTY
-	f.listings[.Offered] = search(false, 1, 2049)
+	f.listings[.Offered] = complete_listing
 	f.stamps[.Installed] += 1
 	f.stamps[.Offered] += 1
 	data := settle(r)
 	z := offer_named(data, "z")
 	testing.expect(t, z != 0)
-	f.listings[.Offered] = search(true, 2, 2049)
+	f.listings[.Offered] = cut_listing
 	testing.expect_value(t, act(r, VERB_INSTALL, z), u8(Act_Code.Changed))
 	testing.expect_value(t, f.installs, 0)
 	f.stamps[.Offered] += 1
@@ -586,6 +677,17 @@ install_checks_offer :: proc(t: ^testing.T) {
 	// A complete earlier name is still installed.
 	testing.expect_value(t, act(r, VERB_INSTALL, offer_named(data, "y")), u8(Act_Code.Done))
 	testing.expect_value(t, f.installs, 1)
+	// The store is told the version that was on screen.
+	testing.expect_value(t, string(f.install_version[:f.install_version_n]), "1.0.0")
+}
+
+@(test)
+offered_version_only :: proc(t: ^testing.T) {
+	testing.expect(t, offer_matches("app", "1.0.0", "app", "1.0.0"))
+	testing.expect(t, !offer_matches("app", "1.0.0", "app", "2.0.0"))
+	testing.expect(t, !offer_matches("app", "1.0.0", "app", ""))
+	testing.expect(t, offer_matches("app", "1.0.0", "lib", "3.0.0")) // a dependency
+	testing.expect(t, offer_matches("app", "", "app", "2.0.0")) // none was shown
 }
 
 // ---- the screen in a shell ---------------------------------------------------

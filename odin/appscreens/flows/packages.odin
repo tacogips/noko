@@ -123,6 +123,14 @@ parse_listing :: proc(text: string, listing: Listing, a, scratch: mem.Allocator)
 	return out[:n], cut_off, true
 }
 
+// False when the tree found for the package that was asked for has another
+// version than the offer. Other packages, its dependencies, have their own
+// versions, and an offer without a version accepts any.
+@(private)
+offer_matches :: proc(name, version, found_name, found_version: string) -> bool {
+	return found_name != name || version == "" || found_version == version
+}
+
 // Merges the two listings, each sorted by name. Strings are cloned into a. key
 // and offer are left 0 for the caller to set. cut_off: offered misses hits.
 // False: no memory.
