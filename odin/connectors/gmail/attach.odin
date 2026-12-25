@@ -363,12 +363,14 @@ attachment_of :: proc(message: string, p: Part, status: Part_Status) -> Attachme
 
 // attachment_extract builds the projection of a decoded text part. Preview and
 // category come from the bounded prefix only. ok is false when a copy had no
-// memory, so a cut preview is never taken for the whole one.
-attachment_extract :: proc(message: string, p: Part, prefix: []u8, allocator: mem.Allocator) -> (a: Attachment, ok: bool) #optional_ok {
+// memory, so a cut preview is never taken for the whole one. The preview is in
+// allocator; the whole text that decides the category is in full and its
+// lowercase copy in lower.
+attachment_extract :: proc(message: string, p: Part, prefix: []u8, allocator: mem.Allocator, full := context.temp_allocator, lower := context.temp_allocator) -> (a: Attachment, ok: bool) #optional_ok {
 	a = attachment_of(message, p, .Extracted)
 	a.summary = text_normalize(prefix, MAX_SUMMARY_SCALARS, allocator) or_return
-	full := text_normalize(prefix, MAX_TEXT_PREFIX, allocator) or_return
-	a.category = classify_text(full, allocator) or_return
+	text := text_normalize(prefix, MAX_TEXT_PREFIX, full) or_return
+	a.category = classify_text(text, lower) or_return
 	return a, true
 }
 

@@ -52,8 +52,8 @@ Host :: struct {
 	google:     ^google.Env,
 	// lifetime: owned by the caller of run; reaches gmail.googleapis.com
 	client:     ^transport.Client,
-	// The private folder of gmail.db. path must outlive run and must not come
-	// from the temporary allocator, which a request frees.
+	// The private folder of gmail.db. path must outlive run. A request
+	// uses temporary memory of its own and leaves the caller's as it was.
 	folder:     proc(ctx: rawptr, create: bool) -> (path: string, found, ok: bool),
 	ctx:        rawptr,
 	invocation: time.Duration, // 10 min in the shipped host

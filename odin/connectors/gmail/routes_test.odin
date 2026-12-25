@@ -2,6 +2,8 @@
 package gmail
 
 import "core:encoding/json"
+import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:testing"
 
@@ -137,15 +139,79 @@ duplicate_keys_escapes_and_depth_are_refused_before_decoding :: proc(t: ^testing
 	testing.expect(t, keys_unique(as_bytes(exact)))
 	deep := strings.concatenate({strings.repeat("[", MAX_JSON_DEPTH + 1, context.temp_allocator), strings.repeat("]", MAX_JSON_DEPTH + 1, context.temp_allocator)}, context.temp_allocator)
 	testing.expect(t, !keys_unique(as_bytes(deep)))
-	testing.expect(t, depth_ok(as_bytes(exact)))
-	testing.expect(t, !depth_ok(as_bytes(deep)))
-	// The shared parser applies both checks before the decoder runs.
+	// The shared parser applies the preflight before the decoder runs.
 	_, _, parsed := parse_object(as_bytes(`{"a":1,"a":2}`), 100, context.temp_allocator)
 	testing.expect(t, !parsed)
 	_, _, parsed = parse_object(as_bytes(`{"a":1,"b":2}`), 100, context.temp_allocator)
 	testing.expect(t, parsed)
 	_, _, parsed = parse_object(as_bytes(`{"a":1,"b":2}`), 5, context.temp_allocator)
 	testing.expect(t, !parsed)
+	one_checked_preflight(t)
+}
+
+// The one pass of parse_object: the depth limit, the delimiters, escapes and
+// keys, and a refusal when a key cannot be recorded.
+@(private = "file")
+one_checked_preflight :: proc(t: ^testing.T) {
+	nested :: proc(arrays: int) -> string {
+		return strings.concatenate({`{"a":`, strings.repeat("[", arrays, context.temp_allocator), strings.repeat("]", arrays, context.temp_allocator), `}`}, context.temp_allocator)
+	}
+	Row :: struct {
+		body: string,
+		ok:   bool,
+	}
+	rows := [?]Row {
+		{nested(MAX_JSON_DEPTH - 1), true},
+		{nested(MAX_JSON_DEPTH), false},
+		{`{"a":"\"}]","b":1}`, true},
+		{`{"a":"x\"","a":1}`, false},
+		{`{"a":{"k":1},"b":{"k":2}}`, true},
+		{`{"a":"\x"}`, false},
+		{`{"a":"b\"}`, false},
+		{`{"a":[1}]`, false},
+		{`{"a":{]}}`, false},
+		{`[{"a":1}]`, false}, // the top value is an object
+	}
+	for row in rows {
+		before := preflights
+		_, _, ok := parse_object(as_bytes(row.body), 4096, context.temp_allocator)
+		testing.expectf(t, ok == row.ok, "%s: %v", row.body, ok)
+		testing.expectf(t, preflights - before == 1, "%s: %d preflights", row.body, preflights - before)
+	}
+	for body in ([]string{`{"a":[1}]`, `{"a":{]}}`}) {
+		testing.expectf(t, !keys_unique(as_bytes(body)), "preflight accepted %s", body)
+	}
+
+	// Enough keys that the key map grows several times, and the same with a
+	// repeat of the first key at the end. Each allocation of the preflight is
+	// refused in turn.
+	keys := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 60 {fmt.sbprintf(&keys, `%s"k%02d":1`, "," if i > 0 else "", i)}
+	unique := strings.concatenate({"{", strings.to_string(keys), "}"}, context.temp_allocator)
+	late := strings.concatenate({"{", strings.to_string(keys), `,"k00":2}`}, context.temp_allocator)
+	for body, which in ([]string{unique, late}) {
+		refused := 0
+		for at in 0 ..< 64 {
+			arena: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&arena)
+			defer mem.dynamic_arena_destroy(&arena)
+			refusal := Refused_At{backing = mem.dynamic_arena_allocator(&arena), at = at}
+			decoding := Refused_At{backing = mem.dynamic_arena_allocator(&arena), at = -1}
+			scratch := context.temp_allocator
+			context.temp_allocator = refused_at(&refusal)
+			_, _, ok := parse_object(as_bytes(body), 4096, refused_at(&decoding))
+			context.temp_allocator = scratch
+			if refusal.hit {
+				refused += 1
+				testing.expectf(t, !ok, "body %d accepted without allocation %d", which, at)
+				testing.expectf(t, decoding.seen == 0, "body %d was decoded without allocation %d", which, at)
+				continue
+			}
+			testing.expect_value(t, ok, which == 0)
+			break
+		}
+		testing.expectf(t, refused >= 2, "body %d: %d refusals, no growth was refused", which, refused)
+	}
 }
 
 @(test)

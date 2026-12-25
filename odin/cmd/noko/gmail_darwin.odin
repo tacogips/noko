@@ -117,8 +117,7 @@ gmail_main :: proc(args: []string) -> int {
 		if parsed != .Ok {return gmail_fail(parsed, "")}
 	}
 
-	// The lease and the request must not share the temporary allocator with
-	// these strings: execute frees it.
+	// Kept apart from the temporary allocator: it lives for the whole command.
 	home := os.get_env("HOME", context.allocator)
 	defer delete(home)
 	offline := !writing && request.op == .Digest

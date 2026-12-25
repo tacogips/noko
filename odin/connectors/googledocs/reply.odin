@@ -26,16 +26,23 @@ release_decoded :: proc(text: string, allocator := context.allocator) {
 	delete(text, allocator)
 }
 
+// Documents walked token by token on this thread; only tests count.
+@(private, thread_local)
+walks: int
+
 // One pass over a JSON document: validity and depth, the top level kind, the
-// value count, the top level nextPageToken and any copy of token or of a hidden
-// string, in a value or in a key, as written or with escapes. is_valid limits the
-// depth to 128; the token loop does not recurse. Without paged the cursor is
-// neither matched nor copied and next and bad_next stay empty. A next that the
-// caller does not keep goes to release_decoded.
+// value count, the top level nextPageToken, any copy of token or of a hidden
+// string, in a value or in a key, as written or with escapes, and with walk the
+// shape of a document that is to be sent. is_valid limits the depth to 128; the
+// token loop does not recurse. An escaped string is decoded at most once,
+// whatever reads it. Without paged the cursor is neither matched nor copied and
+// next and bad_next stay empty. A next that the caller does not keep goes to
+// release_decoded.
 @(private)
-scan :: proc(data: []u8, token: string, allocator := context.allocator, hidden: []string = nil, paged := true) -> (r: Reply, err: runtime.Allocator_Error) {
+scan :: proc(data: []u8, token: string, allocator := context.allocator, hidden: []string = nil, paged := true, walk: ^Walk = nil) -> (r: Reply, err: runtime.Allocator_Error) {
 	// The tokenizer ends at a NUL byte, so bytes after one would pass unseen.
 	if strings.index_byte(string(data), 0) >= 0 || !json.is_valid(data, .JSON) {return {}, nil}
+	when ODIN_TEST {walks += 1}
 	found: Reply
 	found.valid = true
 	found.leak = token != "" && strings.contains(string(data), token)
@@ -48,14 +55,16 @@ scan :: proc(data: []u8, token: string, allocator := context.allocator, hidden: 
 	published := false
 	defer if !published {release_decoded(found.next, allocator)}
 	t := json.make_tokenizer(string(data), .JSON)
-	depth, seen_next := 0, false
-	before, last: json.Token
+	// cursor_key: the key that was read last at the top names the cursor.
+	depth, seen_next, cursor_key := 0, false, false
+	last: json.Token
 	for {
 		k, terr := json.get_token(&t)
 		// The end of the text is reported as an error as well.
 		if k.kind == .EOF {break}
 		if terr != .None {return {}, nil}
 		if last.kind == .Invalid {found.object = k.kind == .Open_Brace}
+		if walk != nil {walk_step(walk, k)}
 		value := false
 		#partial switch k.kind {
 		case .Colon:
@@ -67,44 +76,41 @@ scan :: proc(data: []u8, token: string, allocator := context.allocator, hidden: 
 			found.nodes += 1
 			value = last.kind == .Colon
 		}
-		is_next := false
-		if paged && value && depth == 1 && before.kind == .String {
-			is_next = before.text == `"nextPageToken"`
-			if !is_next && strings.index_byte(before.text, '\\') >= 0 {
-				key, uerr := json.unquote_string(before, .JSON, allocator)
-				if uerr != .None {return {}, .Out_Of_Memory}
-				is_next = key == "nextPageToken"
-				release_decoded(key, allocator)
-			}
-		}
-		if is_next {
+		key := paged && depth == 1 && k.kind == .String && !value
+		copied := false
+		if paged && value && depth == 1 && cursor_key {
 			if seen_next {found.bad_next = true}
 			seen_next = true
 			if k.kind == .String && len(k.text) > 2 {
-				if found.next == "" {
-					text, uerr := json.unquote_string(k, .JSON, allocator)
-					if uerr != .None {return {}, .Out_Of_Memory}
-					found.next = text
-				}
+				copied = found.next == ""
 			} else if k.kind != .Null {
 				found.bad_next = true
 			}
 		}
-		if k.kind == .Open_Brace || k.kind == .Open_Bracket {depth += 1}
-		check_escaped := (token != "" && !found.leak) || (len(hidden) > 0 && !found.hidden)
+		escaped := k.kind == .String && strings.index_byte(k.text, '\\') >= 0
+		check := escaped && len(k.text) - 2 >= shortest && ((token != "" && !found.leak) || (len(hidden) > 0 && !found.hidden))
 		when MUTANT == "raw_token_only" {
-			check_escaped = false
+			check = false
 		}
-		if check_escaped && k.kind == .String && len(k.text) - 2 >= shortest && strings.index_byte(k.text, '\\') >= 0 {
+		if key {cursor_key = k.text == `"nextPageToken"`}
+		if copied || check || (key && escaped) {
 			plain, uerr := json.unquote_string(k, .JSON, allocator)
 			if uerr != .None {return {}, .Out_Of_Memory}
-			if token != "" && strings.contains(plain, token) {found.leak = true}
-			for secret in hidden {
-				if strings.contains(plain, secret) {found.hidden = true}
+			if check {
+				if token != "" && strings.contains(plain, token) {found.leak = true}
+				for secret in hidden {
+					if strings.contains(plain, secret) {found.hidden = true}
+				}
 			}
-			release_decoded(plain, allocator)
+			if key {cursor_key = plain == "nextPageToken"}
+			if copied {
+				found.next = plain
+			} else {
+				release_decoded(plain, allocator)
+			}
 		}
-		before, last = last, k
+		if k.kind == .Open_Brace || k.kind == .Open_Bracket {depth += 1}
+		last = k
 	}
 	published = true
 	return found, nil

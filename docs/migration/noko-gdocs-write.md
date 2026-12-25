@@ -240,7 +240,7 @@ The table `BODY_NAMES` gives the JSON name of each option, written in enum order
 The other commands send a whole document from `--input-file`, `--json-file`, `--json`, `--json-values` or `--values`:
 
 1. A file is read as in the read slice. `scan` must find valid JSON with at most 16,384 values.
-2. `inspect` looks at the top. After white space the first byte must be `{` or `[`, so a byte order mark is refused.
+2. The walk of `scan` also collects the shape of the top (`walk_open`, `walk_step`, `walk_close`), so the document is walked once. After white space the first byte must be `{` or `[`, so a byte order mark is refused.
 3. **Batch commands:** an object with one `requests` list. Each item is an object with exactly one name from the list of its product.
 4. **`values append` and `update`:** a list of lists becomes `{"majorDimension":"ROWS","values":LIST}`. An object is sent as it is; then `--major-dimension` is refused. `--values` takes a list only.
 5. **`values batch-update` and `batch-update-by-data-filter`:** an object. `valueInputOption` must be in the file or given as the option, not both. The option is put in front: `{"valueInputOption":"RAW",` and the rest of the object.
@@ -248,7 +248,7 @@ The other commands send a whole document from `--input-file`, `--json-file`, `--
 
 A refusal is `INVALID_ARGUMENT` with a text that names the rule, never the content. A finished body above 8 MiB is `INPUT_TOO_LARGE`. DELETE has no body and no `Content-Type`.
 
-The code of `inspect`, `document_body` and `build_body` is in the notes folder as `sketch/body.odin`. It passes `odin check -vet` with shortened name tables and placeholder texts.
+The first code of the shape check, `document_body` and `build_body` is in the notes folder as `sketch/body.odin`. It passes `odin check -vet` with shortened name tables and placeholder texts.
 
 ### One change
 
@@ -391,7 +391,7 @@ Theorems:
 | File | Change |
 | --- | --- |
 | `odin/connectors/googledocs/commands.odin` | enums, `Command` fields, 30 rows, names, checks of values, `USAGE` |
-| `odin/connectors/googledocs/body.odin` | new: request names, `inspect`, `build_body`, `write_problem` |
+| `odin/connectors/googledocs/body.odin` | new: request names, the shape walk, `build_body`, `write_problem` |
 | `odin/connectors/googledocs/upload.odin` | new: `upload_next`, header parsers, `run_upload` |
 | `odin/connectors/googledocs/request.odin` | three query names; skip `c.fields` |
 | `odin/connectors/googledocs/reply.odin` | two statuses, texts of section 5 |

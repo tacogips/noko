@@ -72,11 +72,19 @@ attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (tar
 	return strings.to_string(b), true
 }
 
-// keys_unique rejects any object that repeats a key. The scan is bounded by the
-// body and the nesting limit. A key with an escape is refused because two
-// spellings could name one key. Strings are skipped with escapes honored.
+// Preflight runs made by this thread. Tests read it.
+@(private, thread_local)
+preflights: int
+
+// keys_unique is the one preflight of parse_object. It rejects nesting beyond
+// MAX_JSON_DEPTH, a delimiter that does not close its own opener and any object
+// that repeats a key. The scan is bounded by the body and the nesting limit. A
+// key with an escape is refused because two spellings could name one key.
+// Strings are skipped with escapes honored. A key that cannot be recorded for
+// lack of memory refuses the body.
 @(private)
 keys_unique :: proc(body: []u8) -> bool {
+	when ODIN_TEST {preflights += 1}
 	Frame :: struct {
 		is_obj:   bool,
 		want_key: bool,
@@ -103,7 +111,7 @@ keys_unique :: proc(body: []u8) -> bool {
 				k := transmute(string)key
 				if seen[n - 1] == nil {seen[n - 1] = make(map[string]struct {}, context.temp_allocator)}
 				if k in seen[n - 1] {return false}
-				seen[n - 1][k] = {}
+				if _, err := map_insert(&seen[n - 1], k, struct {}{}); err != nil {return false}
 				frames[n - 1].want_key = false
 			}
 		case '{', '[':
@@ -113,7 +121,7 @@ keys_unique :: proc(body: []u8) -> bool {
 			if obj && seen[n] != nil {clear(&seen[n])}
 			n += 1
 		case '}', ']':
-			if n == 0 {return false}
+			if n == 0 || frames[n - 1].is_obj != (body[i] == '}') {return false}
 			n -= 1
 		case ',':
 			if n > 0 && frames[n - 1].is_obj {frames[n - 1].want_key = true}

@@ -49,4 +49,34 @@ main :: proc() {
 			}
 		}
 	}
+	resources()
+}
+
+// The rows of the two resource bounds, after those of the steps.
+resources :: proc() {
+	for stalls in ([]int{1, 2}) {
+		for offset in ([]int{0, 1}) {
+			for unsure in ([]bool{false, true}) {
+				for have in ([]int{offset, offset + 1}) {
+					u := gmailwrite.Upload{total = 3, offset = offset, requests = 1, unsure = unsure, stalls = stalls}
+					t, step := gmailwrite.upload_next(u, {kind = .Incomplete, have = have})
+					fmt.printfln("stall %d %d %d %d -> %d %d %d %s", offset, int(unsure), stalls, have, t.offset, t.stalls, t.requests, step_name(step))
+				}
+			}
+		}
+	}
+	// requests, bytes, total, piece. MOST is the longest message whose three
+	// copies fit an int.
+	MOST :: max(int) / 3
+	for row in ([][4]int {
+		{0, 0, 3, 0}, {15, 0, 3, 3}, {16, 0, 3, 0}, {0, 6, 3, 3}, {0, 7, 3, 3}, {0, 9, 3, 0}, {0, 9, 3, 1}, {1, 0, 0, 0},
+		{0, 0, MOST, 1}, {0, 0, MOST + 1, 0}, {0, 3 * MOST, MOST, 1}, {0, 3 * MOST, MOST, 0},
+	}) {
+		b, fits := gmailwrite.budget_admit({requests = row[0], bytes = row[1], total = row[2]}, row[3])
+		if fits {
+			fmt.printfln("budget %d %d %d %d -> %d %d", row[0], row[1], row[2], row[3], b.requests, b.bytes)
+		} else {
+			fmt.printfln("budget %d %d %d %d -> no", row[0], row[1], row[2], row[3])
+		}
+	}
 }

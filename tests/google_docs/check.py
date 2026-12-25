@@ -368,6 +368,25 @@ def pages(c):
     c.fails(listing, 5, "PROVIDER_ERROR", "500")
 
 
+def big_pages(c):
+    """Eight pages near the largest reply come out whole, around them a null
+    cursor or the escaped one that the page limit keeps."""
+    c.put()
+    listing = ["files", "list", "--page-all", "--max-pages", "8"]
+    head, filler = b'{"nextPageToken":', b"a" * (8 * 1024 * 1024 - 96)
+    for last, cursor in ((b"null", b"null"), (b'"\\""', b'"\\""')):
+        pages = [head + (b'"c%d"' % i if i < 7 else last) + b',"x":"' + filler + b'"}' for i in range(8)]
+        c.answer(*[reply(body=page) for page in pages])
+        code, out, _ = c.observe(*listing)
+        want = b'{"nextPageToken":' + cursor + b',"pages":[' + b",".join(pages) + b"]}\n"
+        if last == b"null":
+            same((code, out == want), (0, True), "a null cursor")
+        else:
+            credit((code, out == want) == (0, True),
+                   {"big_pages/page-limit/cursor": lambda: (code, out) == (0, want.replace(cursor, b"null", 1))},
+                   "the page limit keeps an escaped cursor")
+
+
 def body(c):
     c.put()
     c.fails(["files", "list", "--query", "q" * 8192], 2, "INPUT_TOO_LARGE")
@@ -686,7 +705,7 @@ def shipped(c):
     same(list(home.iterdir()), [], "HOME stayed empty")
 
 
-CASES = [routes, document, pages, body, save, replace, unsaved, show, sizes, renewed, switched_on_page_two, due, statuses,
+CASES = [routes, document, pages, big_pages, body, save, replace, unsaved, show, sizes, renewed, switched_on_page_two, due, statuses,
          echo, sign_in, cancel, shipped]
 
 

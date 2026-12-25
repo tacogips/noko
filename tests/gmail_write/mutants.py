@@ -26,7 +26,12 @@ MUTANTS = {
         "drafts_never_send": "drafts_never_send/update/sent",
         "upload": "upload/sending-session/piece-sent",
     },
-    "loss_forgotten": {"upload_lost": "upload_lost/lost-piece/forgotten"},
+    "loss_forgotten": {
+        "upload_lost": "upload_lost/lost-piece/forgotten",
+        "upload_cut": "upload_cut/cut-308/forgotten",
+        "upload_conflicts": "upload_conflicts/two-ranges/forgotten",
+        "upload_doubt": "upload_doubt/spent/forgotten",
+    },
 }
 # Every case that runs the driver alone; the shipped noko takes no define.
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]

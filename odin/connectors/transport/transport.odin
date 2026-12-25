@@ -234,8 +234,26 @@ Response :: struct {
 	inner:  http.Response,
 }
 
+// A header field of a request or of a response.
+Field :: http.Field
+
+// The first field of the name, for a header of which a repeat changes nothing.
 header :: proc(r: ^Response, name: string) -> (string, bool) {
 	return http.head_get(&r.inner.head, name)
+}
+
+// The value of a header and how often it occurs, for a header of which a repeat
+// makes the answer ambiguous: value is the last one and means something only
+// with count 1. The name is matched without case and the value is trimmed.
+// lifetime: value borrows r.
+header_counted :: proc(r: ^Response, name: string) -> (value: string, count: int) {
+	for f in r.inner.head.fields {
+		if fold_equal(f.name, name) {
+			value = http.trim_ows(f.value)
+			count += 1
+		}
+	}
+	return
 }
 
 response_destroy :: proc(r: ^Response) {

@@ -296,9 +296,10 @@ The length test keeps the cost low: the token is printable ASCII, so an escaped 
 
 ```
 pager_open(&pager, max_pages, 64 MiB)
-repeat: build the URL with the cursor, fetch, scan, append the page
+execute builds the first URL
+repeat: fetch the URL, scan, place the page in the output
         step = pager_advance(&pager, next, len(body))
-        More  -> cursor = next
+        More  -> cursor = next, build its URL once
         Done  -> stop, nextPageToken null
         Limit -> stop, nextPageToken next, or null when next is empty
         Cycle -> PROVIDER_RESPONSE_INVALID

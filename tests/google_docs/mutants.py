@@ -17,7 +17,7 @@ import evidence
 MUTANTS = {
     "raw_segment": {"routes": "routes/values-get-slash/path"},
     "retry_twice": {"renewed": "renewed/always-refused/requests"},
-    "cursor_lost": {"pages": "pages/page-limit/cursor"},
+    "cursor_lost": {"pages": "pages/page-limit/cursor", "big_pages": "big_pages/page-limit/cursor"},
     "raw_token_only": {"echo": "echo/escaped-value/printed"},
     "binary_shown": {"show": "show/binary/printed"},
     "always_replace": {"save": "save/existing-target/replaced"},

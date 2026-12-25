@@ -231,6 +231,7 @@ Changes in `fetch_once`:
 - `store_create` returning `.Invalid` sets `Already_Collected`. A `resume` or `digest` that finds nothing sets `Not_Collected`.
 - **Mailbox.** `run_collect` keeps `bound := -1`. `bind_current` returns `.Ok` at once if `!env.bind_mailbox || bound == env.renewals`. Otherwise it fetches the profile **with the ledger**, requires an address, calls `store_bind_mailbox`, and sets `bound = env.renewals` *after* the fetch, because the answer belongs to the token of the last attempt. It is called at the start of each page, after the cancel check, and after every list, detail and part response before its bytes are used (`fetch_bound`). `.Denied` sets `Other_Mailbox`.
 - A finished collection does not enter the loop and needs no profile.
+- **Scratch memory.** `execute` uses temporary memory of its own and never resets the caller's. A collection keeps what a page stages in one arena, released after that page's commit or reconciliation, and each profile, list, detail and part read in another, released with the read. The key, the ledger and the committed collection are outside both.
 
 New table, created by the same `SCHEMA` string:
 

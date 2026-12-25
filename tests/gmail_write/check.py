@@ -737,6 +737,177 @@ def upload_contradicts(c):
         equal(len(c.gmail.requests) - before, sent, "no resend")
 
 
+def big_send(c):
+    """A sender, a message that goes by upload, its size and the command."""
+    c.put(scopes=SENDER)
+    mail, message = sized_mail(MAX_JSON_MIME + 1)
+    return message, ["send", "message", "--mail", c.mail_file(mail), "--allow-send"]
+
+
+def doubted(c, ran, observation, certain):
+    """A lost answer leaves the mail in doubt, however the upload ends. certain
+    is what a program that forgets the loss reports instead."""
+    credit(ran[1] == status_line("outcome_unknown"), {observation: lambda: ran[:2] == (5, status_line(certain))},
+           "a lost answer may have sent the mail")
+    equal(c.refusal(ran, "outcome_unknown", 5), SENDING_LOST, "line")
+
+
+def pieces_since(c, before):
+    return [r for r in c.gmail.requests[before:] if r["method"] == "PUT"]
+
+
+def sent_bytes(c, before):
+    return sum(len(r["body"]) for r in pieces_since(c, before))
+
+
+def question(request, size):
+    equal((request["method"], header(request, "content-range"), request["body"]), ("PUT", f"bytes */{size}", b""),
+          "question")
+
+
+def upload_cut(c):
+    """A 308 whose body is cut says nothing about what Gmail holds, though its
+    Range names every byte: no data leaves again before a question."""
+    message, send = big_send(c)
+    full = reply(308, b"x" * 64, headers=[("Range", f"bytes=0-{len(message) - 1}")], cut_after=1)
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), full, reply(400))
+    doubted(c, c.observe(*send), "upload_cut/cut-308/forgotten", "http")
+    _, piece, asked = c.gmail.requests[before:]
+    check_piece(piece, message, 0)
+    question(asked, len(message))
+
+    # A cancel before the question keeps the doubt and asks nothing.
+    arrived = threading.Event()
+
+    def held(request):
+        if request["method"] == "POST":
+            return opened(c)
+        arrived.set()
+        return full
+
+    c.script = held
+    before = len(c.gmail.requests)
+    process = c.start("write", args=send)
+    require(arrived.wait(PROCESS_LIMIT), "the piece did not arrive")
+    process.send_signal(signal.SIGINT)
+    out, err = c.finish(process, 5)
+    equal((out, err), (status_line("outcome_unknown"), SENDING_LOST), "cancelled")
+    equal([r["method"] for r in c.gmail.requests[before:]], ["POST", "PUT"], "no question after the cancel")
+
+
+def upload_conflicts(c):
+    """Two ranges, in either order and casing, state no progress: the upload
+    asks, and no body leaves from an offset that one of them names. Two session
+    addresses name no session."""
+    message, send = big_send(c)
+    part, whole = "bytes=0-99999", f"bytes=0-{len(message) - 1}"
+    for index, ranges in enumerate(([("Range", part), ("range", whole)], [("Range", whole), ("range", part)],
+                                    [("rAnGe", part), ("RANGE", whole)], [("RANGE", whole), ("Range", part)])):
+        before = len(c.gmail.requests)
+        script_of(c, opened(c), reply(308, headers=ranges), reply(400))
+        ran = c.observe(*send)
+        if index == 0:
+            doubted(c, ran, "upload_conflicts/two-ranges/forgotten", "http")
+        else:
+            equal(c.refusal(ran, "outcome_unknown", 5), SENDING_LOST, "line")
+        _, piece, asked = c.gmail.requests[before:]
+        check_piece(piece, message, 0)
+        question(asked, len(message))
+
+    other = SESSION + "-other"
+    for names in (("Location", "location"), ("location", "LOCATION")):
+        for urls in ((SESSION, other), (other, SESSION), (SESSION, SESSION)):
+            before = len(c.gmail.requests)
+            c.script = lambda request, headers=list(zip(names, urls)): reply(200, headers=headers)
+            equal(c.fails("bad_response", 5, *send), "", "two addresses")
+            equal([r["method"] for r in c.gmail.requests[before:]], ["POST"], "no piece")
+
+
+def creeping(size, i):
+    """Gmail holds all but the last 99 - i bytes, so that a further piece is small."""
+    return reply(308, headers=[("Range", f"bytes=0-{size - 100 + i}")])
+
+
+def upload_bounds(c):
+    """An upload has 16 requests to Gmail: the opening one, every piece and every
+    repeat after a 401. Each piece after the first is tiny, so that the bytes
+    are not what ends it."""
+    message, send = big_send(c)
+    size = len(message)
+    sixteen = [creeping(size, i) for i in range(15)]
+
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), *sixteen[:14], json_reply(SENT))
+    equal(c.ok(*send), SENT, "accepted by the 16th request")
+    equal(len(c.gmail.requests) - before, 16, "16 requests")
+
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), *sixteen, json_reply(SENT))
+    c.fails("transport", 5, *send)
+    equal(len(c.gmail.requests) - before, 16, "no 17th request")
+
+    # A 401 on the 16th request: nothing is renewed for a repeat that cannot go.
+    before, renewed = len(c.gmail.requests), len(c.google.requests)
+    script_of(c, opened(c), *sixteen[:14], reply(401), json_reply(SENT))
+    c.fails("auth", 5, *send)
+    equal((len(c.gmail.requests) - before, len(c.google.requests) - renewed), (16, 0), "a late 401")
+
+    # An earlier 401 and its repeat are two of the 16.
+    before, renewed = len(c.gmail.requests), len(c.google.requests)
+    script_of(c, opened(c), reply(401), *sixteen[:13], json_reply(SENT))
+    equal(c.ok(*send), SENT, "accepted after a 401")
+    equal((len(c.gmail.requests) - before, len(c.google.requests) - renewed), (16, 1), "a repeat counts")
+
+
+def upload_doubt(c):
+    """The budget and the stall rule end an upload after a lost answer too, and
+    then the mail stays in doubt."""
+    message, send = big_send(c)
+    size = len(message)
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), reply(close=True), *[creeping(size, i) for i in range(14)], json_reply(SENT))
+    doubted(c, c.observe(*send), "upload_doubt/spent/forgotten", "transport")
+    equal(len(c.gmail.requests) - before, 16, "no 17th request")
+
+    # The question and the two pieces after it bring no new byte: three copies.
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), reply(close=True), reply(308))
+    equal(c.refusal(c.observe(*send), "outcome_unknown", 5), SENDING_LOST, "stalled")
+    equal(len(c.gmail.requests) - before, 5, "requests")
+    equal(sent_bytes(c, before), 3 * size, "bytes")
+
+
+def upload_stalls(c):
+    """Three answers in a row without a new byte end an upload, and no more than
+    three copies of the message ever leave."""
+    message, send = big_send(c)
+    size = len(message)
+
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), reply(308))
+    c.fails("transport", 5, *send)
+    equal((len(pieces_since(c, before)), sent_bytes(c, before)), (3, 3 * size), "empty acknowledgements")
+
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), *[reply(308, headers=[("Range", f"bytes=0-{i}")]) for i in range(3)], json_reply(SENT))
+    c.fails("transport", 5, *send)
+    equal((len(pieces_since(c, before)), sent_bytes(c, before)), (3, 3 * size - 3), "one byte at a time")
+
+    before, renewed = len(c.gmail.requests), len(c.google.requests)
+    script_of(c, opened(c), reply(401), reply(308), reply(401), json_reply(SENT))
+    c.fails("auth", 5, *send)
+    equal((len(pieces_since(c, before)), sent_bytes(c, before)), (3, 3 * size), "after a 401")
+    equal(len(c.google.requests) - renewed, 1, "no renewal for a repeat that cannot go")
+
+    # New bytes reset the count: four answers without one, never three in a row.
+    near, nearer = [reply(308, headers=[("Range", f"bytes=0-{size - gap}")]) for gap in (1000, 500)]
+    before = len(c.gmail.requests)
+    script_of(c, opened(c), near, near, near, nearer, nearer, nearer, json_reply(SENT))
+    equal(c.ok(*send), SENT, "progress")
+    equal([len(r["body"]) for r in pieces_since(c, before)], [size, 999, 999, 999, 499, 499, 499], "pieces")
+
+
 def echoed_receipt(c):
     """The token in an answer is never printed. A write is not repeated."""
     c.put(scopes=SENDER)
@@ -913,7 +1084,7 @@ CASES = [needs_the_flag, needs_the_send_scope, send_scope_swapped_in_lock_wait, 
          switched_before_expiry, switched_during_upload, draft_create, draft_change, draft_reads, reply_and_forward, send_plain,
          drafts_never_send, bad_mail_sends_nothing, rejected_token, refusals_are_certain, lost_answer, accepted_unread,
          upload, upload_resumes, upload_lost, upload_address, cancel, noko_cli, upload_contradicts,
-         echoed_receipt, echoed_forward]
+         echoed_receipt, echoed_forward, upload_cut, upload_conflicts, upload_bounds, upload_doubt, upload_stalls]
 
 
 def run_cases(driver, noko, directory, names=None):

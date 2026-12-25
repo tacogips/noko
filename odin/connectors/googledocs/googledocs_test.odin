@@ -484,19 +484,19 @@ failing_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment
 
 @(test)
 scan_without_memory :: proc(t: ^testing.T) {
-	// The cursor is decoded first, then the same string is searched for the token.
+	// The cursor is decoded once, for the copy and the search for the token.
 	text := `{"nextPageToken":"canary\u002dtok"}`
-	for fail in 1 ..= 3 {
+	for fail in 1 ..= 2 {
 		f := Failing{backing = context.allocator, fail = fail}
 		allocator := runtime.Allocator{failing_proc, &f}
 		r, err := scan(transmute([]u8)text, "canary-tok", allocator)
-		if fail < 3 {
+		if fail < 2 {
 			testing.expect_value(t, err, runtime.Allocator_Error.Out_Of_Memory)
 			testing.expect(t, !r.valid && r.next == "")
 		} else {
 			testing.expect(t, err == nil && r.leak)
 			testing.expect_value(t, r.next, "canary-tok")
-			testing.expect_value(t, f.calls, 2)
+			testing.expect_value(t, f.calls, 1)
 		}
 		delete(r.next, allocator)
 	}
@@ -564,9 +564,12 @@ scan_wipes_what_it_decodes :: proc(t: ^testing.T) {
 		{`{"nextPageToken":"https:\/\/u\/canary-session-2"}`, "", false, "", true, false, 1},
 		{`{"nextPageToken":"https://u/canary-session-1"}`, "", false, "", true, false, 0},
 		{`{"x":"aaaaaaaaaaaaaaaaaaaaaaaaaaaa\u002bb"}`, "", false, "", false, false, 1},
-		// A read: the key is compared decoded, the cursor is copied.
-		{`{"https:\/\/u\/canary-session-1":"r"}`, "", true, "", true, false, 2},
-		{`{"nextPageToken":"canary\u002dtok"}`, "canary-tok", true, "canary-tok", false, true, 2},
+		// A read decodes each string once, for the key or the copy and the search.
+		{`{"https:\/\/u\/canary-session-1":"r"}`, "", true, "", true, false, 1},
+		{`{"nextPageToken":"canary\u002dtok"}`, "canary-tok", true, "canary-tok", false, true, 1},
+		{`{"nextPage\u0054oken":"canary\u002dtok"}`, "canary-tok", true, "canary-tok", false, true, 2},
+		// No cursor is copied where none is read.
+		{`{"nextPageToken":"plain"}`, "", false, "", false, false, 0},
 	}) {
 		for fail in 0 ..= c.calls {
 			f := Recording{backing = context.allocator, fail = fail}
@@ -662,13 +665,17 @@ provider_cursor_rules :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(long), 8077)
 	url, fits := build_url(&r, long[:8076], buffer)
 	testing.expect(t, fits && len(url) == 8128, "the boundary")
-	testing.expect(t, usable_cursor(&r, long[:8076], buffer))
-	testing.expect(t, !usable_cursor(&r, long, buffer))
+	accepted :: proc(r: ^Request, cursor: string, buffer: []u8) -> bool {
+		_, ok := usable_cursor(r, cursor, buffer)
+		return ok
+	}
+	testing.expect(t, accepted(&r, long[:8076], buffer))
+	testing.expect(t, !accepted(&r, long, buffer))
 	slashes := strings.repeat("/", 3000, context.temp_allocator) or_else ""
 	testing.expect_value(t, len(slashes), 3000)
-	testing.expect(t, !usable_cursor(&r, slashes, buffer))
-	testing.expect(t, !usable_cursor(&r, "a\x00b", buffer))
-	testing.expect(t, usable_cursor(&r, "--opaque=+/", buffer))
+	testing.expect(t, !accepted(&r, slashes, buffer))
+	testing.expect(t, !accepted(&r, "a\x00b", buffer))
+	testing.expect(t, accepted(&r, "--opaque=+/", buffer))
 }
 
 // The starting cursor is recorded before anything is sent. Without memory for it
@@ -681,7 +688,7 @@ no_request_without_the_starting_cursor :: proc(t: ^testing.T) {
 	buffer: [64]u8
 	out: strings.Builder
 	context.allocator = runtime.Allocator{procedure = no_memory}
-	o := read_pages(&s, buffer[:], &out)
+	o := read_pages(&s, "", buffer[:], &out)
 	testing.expect_value(t, o.status, Status.Memory)
 	testing.expect_value(t, len(out.buf), 0)
 }
@@ -708,30 +715,32 @@ once_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: i
 	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
 }
 
-// The cursor is quoted whole or the answer fails; no byte of it is lost when the
-// builder cannot grow just once.
+// The cursor is quoted whole in front of the pages, and a builder that cannot
+// make room is left as it was.
 @(test)
 page_envelope_keeps_every_byte :: proc(t: ^testing.T) {
 	CURSOR :: "a\"b\\c\x01"
-	WANT :: `{"nextPageToken":"a\"b\\c\u0001","pages":[{}]}` + "\n"
-	clean := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&clean)
-	testing.expect(t, page_envelope(&clean, CURSOR, "{}"))
-	testing.expect_value(t, strings.to_string(clean), WANT)
+	for c in ([]struct {
+		cursor, pages, want: string,
+	} {
+		{CURSOR, "{}", `{"nextPageToken":"a\"b\\c\u0001","pages":[{}]}` + "\n"},
+		{"", "{},{}", `{"nextPageToken":null,"pages":[{},{}]}` + "\n"},
+	}) {
+		out := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out)
+		start, opened := envelope_open(&out)
+		testing.expect(t, opened && emit(&out, c.pages) && envelope_close(&out, start, c.cursor))
+		testing.expect_value(t, strings.to_string(out), c.want)
+	}
 
-	// Room for the prefix and one byte more, so that the quoting has to grow.
 	f := Once{backing = context.allocator}
-	out := strings.builder_make_len_cap(0, len(`{"nextPageToken":`) + 1, runtime.Allocator{once_proc, &f})
+	out := strings.builder_make_len_cap(0, 8, runtime.Allocator{once_proc, &f})
 	defer strings.builder_destroy(&out)
 	f.armed = true
-	testing.expect(t, !page_envelope(&out, CURSOR, "{}"))
+	_, opened := envelope_open(&out)
+	testing.expect(t, !opened)
 	testing.expect_value(t, f.hits, 1)
 	testing.expect_value(t, len(out.buf), 0)
-
-	empty := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&empty)
-	testing.expect(t, page_envelope(&empty, "", "{},{}"))
-	testing.expect_value(t, strings.to_string(empty), `{"nextPageToken":null,"pages":[{},{}]}` + "\n")
 }
 
 // A file that has its name but no synced folder is not reported as unwritten.
@@ -751,4 +760,176 @@ unsynced_download_is_named :: proc(t: ^testing.T) {
 	testing.expect_value(t, write_failure(&got, o, &r), 5)
 	google.write_error(&want, "OUTPUT_FAILED", UNSYNCED_TEXT)
 	testing.expect_value(t, strings.to_string(got), strings.to_string(want))
+}
+
+// The answers of a paged read, given in place of Google.
+@(private = "file")
+Served :: struct {
+	page:  proc(f: ^Served, index: int) -> []u8,
+	texts: []string,
+	big:   []u8, // one buffer for every large page
+	heads: []string, // the four bytes of the cursor of each large page
+	urls:  [16]string, // temporary memory
+	count: int,
+}
+
+@(private = "file", thread_local)
+served: ^Served
+
+@(private = "file")
+serve_page :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
+	f := served
+	if f.count >= len(f.urls) {return {}, {status = .Provider_Error}}
+	f.urls[f.count] = strings.clone(call.url, context.temp_allocator) or_else ""
+	body := f.page(f, f.count)
+	f.count += 1
+	// The body is borrowed: a response without a client's one releases nothing.
+	sent := Sent{status = 200}
+	sent.response.status, sent.response.body = 200, body
+	return sent, {status = .Ok}
+}
+
+@(private = "file")
+text_page :: proc(f: ^Served, index: int) -> []u8 {
+	return transmute([]u8)f.texts[min(index, len(f.texts) - 1)]
+}
+
+@(private = "file")
+big_page :: proc(f: ^Served, index: int) -> []u8 {
+	copy(f.big[len(`{"nextPageToken":`):], f.heads[index])
+	return f.big
+}
+
+// Runs a paged read as execute does, the first URL included.
+@(private = "file")
+run_pages :: proc(r: ^Request, f: ^Served, out: ^strings.Builder) -> Status {
+	buffer: [URL_LIMIT]u8
+	url, fits := build_url(r, "", buffer[:])
+	if !fits {return .Input_Too_Large}
+	s := Session{r = r}
+	served = f
+	defer served = nil
+	return read_pages(&s, url, buffer[:], out, serve_page).status
+}
+
+// P pages take P URL builds, one more when the page limit returns a token that
+// was checked and not sent.
+@(test)
+pages_build_each_url_once :: proc(t: ^testing.T) {
+	long := strings.repeat("a", 8077, context.temp_allocator) or_else ""
+	longest := strings.concatenate({`{"nextPageToken":"`, long[:8076], `"}`}, context.temp_allocator)
+	over := strings.concatenate({`{"nextPageToken":"`, long, `"}`}, context.temp_allocator)
+	for row, i in ([]struct {
+		max_pages:      string,
+		texts:          []string,
+		status:         Status,
+		requests:       int,
+		builds:         int,
+		last_url, head: string,
+	} {
+		{"3", {`{"nextPageToken":"a+b"}`, `{"nextPageToken":"c"}`, `{}`}, .Ok, 3, 3, V + "/files?pageToken=c", `{"nextPageToken":null,`},
+		{"3", {`{"nextPageToken":"a+b"}`, `{"nextPageToken":"c"}`, `{"nextPageToken":"z"}`}, .Ok, 3, 4, V + "/files?pageToken=c", `{"nextPageToken":"z",`},
+		{"1", {`{}`}, .Ok, 1, 1, V + "/files", `{"nextPageToken":null,`},
+		{"3", {longest, `{}`}, .Ok, 2, 2, "", `{"nextPageToken":null,`},
+		{"3", {over, `{}`}, .Response_Invalid, 1, 2, V + "/files", ""},
+	}) {
+		r, parsed := cli_parse({"files", "list", "--page-all", "--max-pages", row.max_pages})
+		testing.expect_value(t, parsed, Parsed.Ok)
+		f := Served{page = text_page, texts = row.texts}
+		out: strings.Builder
+		defer strings.builder_destroy(&out)
+		url_builds = 0
+		testing.expectf(t, run_pages(&r, &f, &out) == row.status, "row %d", i)
+		testing.expectf(t, f.count == row.requests && url_builds == row.builds, "row %d: %d requests, %d builds", i, f.count, url_builds)
+		if f.count == 0 {continue}
+		if row.last_url == "" {
+			testing.expect_value(t, len(f.urls[f.count - 1]), 8128)
+		} else {
+			testing.expect_value(t, f.urls[f.count - 1], row.last_url)
+		}
+		if f.count > 1 && row.last_url != "" {testing.expect_value(t, f.urls[1], V + "/files?pageToken=a%2Bb")}
+		testing.expect(t, row.head == "" ? len(out.buf) == 0 : strings.has_prefix(strings.to_string(out), row.head))
+	}
+}
+
+// Counts the blocks as large as a page that are live at once.
+@(private = "file")
+Large :: struct {
+	backing:     runtime.Allocator,
+	live, peak:  int,
+	refuse_over: int, // 0 refuses nothing
+}
+
+@(private = "file")
+LARGE_BLOCK :: 4 * 1024 * 1024
+
+@(private = "file")
+large_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	f := (^Large)(data)
+	grows := mode == .Alloc || mode == .Alloc_Non_Zeroed || mode == .Resize || mode == .Resize_Non_Zeroed
+	if grows && f.refuse_over > 0 && size > f.refuse_over {return nil, .Out_Of_Memory}
+	made, err := f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	if err != nil {return made, err}
+	if (mode == .Free || mode == .Resize || mode == .Resize_Non_Zeroed) && old_memory != nil && old_size >= LARGE_BLOCK {f.live -= 1}
+	if grows && size >= LARGE_BLOCK {
+		f.live += 1
+		f.peak = max(f.peak, f.live)
+	}
+	return made, err
+}
+
+// Eight pages near the largest reply. The output is the one buffer that holds
+// them: the cursor goes in front of them without a second copy, and a failure
+// after many pages or in a growth leaves nothing.
+@(test)
+large_pages_are_held_once :: proc(t: ^testing.T) {
+	PAGE :: 8 * 1024 * 1024 - 64
+	HEAD :: `{"nextPageToken":"c0","x":"`
+	big := make([]u8, PAGE)
+	defer delete(big)
+	for &b in big {b = 'a'}
+	copy(big, HEAD)
+	copy(big[PAGE - 2:], `"}`)
+	full := []string{`"c0"`, `"c1"`, `"c2"`, `"c3"`, `"c4"`, `"c5"`, `"c6"`, `null`}
+	quoted := []string{`"c0"`, `"c1"`, `"c2"`, `"c3"`, `"c4"`, `"c5"`, `"c6"`, `"\""`}
+	broken := []string{`"c0"`, `"c1"`, `"c2"`, `"c3"`, `"c4"`, `"c5"`, `"c6"`, `nul,`}
+	for row, i in ([]struct {
+		heads:       []string,
+		refuse_over: int,
+		status:      Status,
+		prefix:      string,
+	} {
+		{full, 0, .Ok, `{"nextPageToken":null,"pages":[`},
+		{quoted, 0, .Ok, `{"nextPageToken":"\"","pages":[`},
+		{broken, 0, .Response_Invalid, ""},
+		{full, 24 * 1024 * 1024, .Memory, ""},
+	}) {
+		r, parsed := cli_parse(words("files list --page-all --max-pages 8"))
+		testing.expect_value(t, parsed, Parsed.Ok)
+		f := Served{page = big_page, big = big, heads = row.heads}
+		counted := Large{backing = context.allocator, refuse_over = row.refuse_over}
+		out := strings.builder_make(runtime.Allocator{large_proc, &counted})
+		defer strings.builder_destroy(&out)
+		status: Status
+		{
+			context.allocator = runtime.Allocator{large_proc, &counted}
+			status = run_pages(&r, &f, &out)
+		}
+		testing.expectf(t, status == row.status, "row %d: %v", i, status)
+		testing.expectf(t, counted.peak == 1, "row %d: %d large blocks at once", i, counted.peak)
+		if row.status != .Ok {
+			testing.expect_value(t, len(out.buf), 0)
+			continue
+		}
+		testing.expect_value(t, f.count, 8)
+		text := strings.to_string(out)
+		testing.expect_value(t, len(text), len(row.prefix) + 8 * PAGE + 7 + 3)
+		if len(text) != len(row.prefix) + 8 * PAGE + 7 + 3 {continue}
+		testing.expect(t, strings.has_prefix(text, row.prefix) && strings.has_suffix(text, "]}\n"))
+		for page in 0 ..< 8 {
+			at := len(row.prefix) + page * (PAGE + 1)
+			testing.expectf(t, text[at:at + PAGE] == string(big_page(&f, page)), "row %d: page %d", i, page)
+			if page < 7 {testing.expect_value(t, text[at + PAGE], u8(','))}
+		}
+	}
 }

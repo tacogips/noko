@@ -376,6 +376,96 @@ def ending_stub():
             raise RuntimeError(f"ending stub: {case.__name__} with exit {code} gave {got}, want {want}")
 
 
+def early_stub():
+    """A driver that ends while the case waits for its URL or for it to open the
+    lock: its refusal and a signal are abnormal, an ordinary end fails at a fixed
+    label, each is collected once and none is credited or shown. The event itself
+    passes without a collection. No process, file or socket is used."""
+    address = "https://accounts.google.com/a?state=s&redirect_uri=http%3A%2F%2F127.0.0.1%3A1%2F"
+
+    class Stub(check.Case):
+        def __init__(self, status, err):
+            self.status, self.err, self.limits, self.kid = status, err, [], None
+            self.processes, self.servers, self.output, self.dir = [], [], b"", evidence.NullDir()
+            self.states, self.exempt = set(), set()
+
+        def scan(self):
+            pass
+
+        def close(self):
+            """The one synthetic child has no pipe to tear down. A waiting one
+            is still listed, live and never collected; an ended one is collected
+            once, with the limit, and no longer listed."""
+            if self.status is None:
+                if (len(self.processes) != 1 or self.processes[0] is not self.kid
+                        or self.kid.poll() is not None or self.limits):
+                    raise RuntimeError("early stub: the waiting child was not left alone")
+            elif self.processes or self.limits != [check.PROCESS_LIMIT]:
+                raise RuntimeError("early stub: the ended child was not collected once")
+            self.processes.clear()
+
+        def child(self):
+            def communicate(timeout):
+                self.limits.append(timeout)
+                return b"", self.err
+
+            process = types.SimpleNamespace(pid=7, communicate=communicate, returncode=self.status,
+                                            poll=lambda: self.status)
+            self.processes.append(process)
+            self.kid = process
+            return process
+
+    class Written:
+        def __init__(self, there):
+            self.there = there
+
+        def exists(self):
+            return self.there
+
+        def read_text(self):
+            return address
+
+    def url_wait(c):
+        c.url(Written(c.status is None), c.child())
+
+    def lock_wait(c):
+        check.wait_for_open(c, c.child(), "lock")
+
+    refusal = b"driver: canary-config\n"
+    real = check.subprocess
+    check.subprocess = types.SimpleNamespace(run=lambda *_, **__: types.SimpleNamespace(stdout="7\n"))
+    try:
+        for case, label in ((url_wait, "the driver ended without a URL"),
+                            (lock_wait, "the driver ended before the lock")):
+            for status, err, phase, collected in ((2, refusal, "abnormal", 1), (-11, refusal, "abnormal", 1),
+                                                  (1, b"canary-other\n", "case", 1), (None, b"", None, 0)):
+                made = []
+
+                def make(name):
+                    made.append(Stub(status, err))
+                    return made[-1]
+
+                failed = evidence.run([case], make, lambda *_, **__: None)
+                failure = failed.get(case.__name__)
+                printed = io.StringIO()
+                if failure:
+                    try:
+                        with contextlib.redirect_stdout(printed):
+                            evidence.report(failed, 1)
+                    except SystemExit:
+                        pass
+                    if "canary" in failure.trace + printed.getvalue():
+                        raise RuntimeError(f"early stub: {case.__name__} shows what the driver printed")
+                    if failure.observation is not None:
+                        raise RuntimeError(f"early stub: {case.__name__} credits {failure.observation}")
+                    if phase == "case" and not failure.trace.rstrip().endswith(f"Mismatch: {label}"):
+                        raise RuntimeError(f"early stub: {case.__name__} failed at another label")
+                if (failure and failure.phase) != phase or len(made[0].limits) != collected:
+                    raise RuntimeError(f"early stub: {case.__name__} with exit {status}")
+    finally:
+        check.subprocess = real
+
+
 def advice_stub():
     """Wrong advice, refresh text, revoke notices and legacy messages, each with
     the right exit, fail at fixed labels without credit and without the text.
@@ -630,6 +720,7 @@ def main():
     url_stub()
     private_stub()
     ending_stub()
+    early_stub()
     advice_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)

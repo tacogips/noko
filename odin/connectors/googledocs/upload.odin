@@ -53,19 +53,6 @@ upload_next :: proc "contextless" (u: Upload, end: u64, complete: bool, acked: u
 	return next, .Again
 }
 
-// The value of a header and how often it occurs: none and twice differ.
-// lifetime: value borrows the response.
-@(private)
-one_header :: proc(r: ^transport.Response, name: string) -> (value: string, count: int) {
-	for f in r.inner.head.fields {
-		if strings.equal_fold(f.name, name) {
-			value = strings.trim(f.value, " \t")
-			count += 1
-		}
-	}
-	return
-}
-
 // The number of bytes that "bytes=0-LAST" reports; none without the header.
 @(private)
 acked_bytes :: proc(value: string, count: int) -> (u64, bool) {
@@ -137,7 +124,7 @@ start_upload :: proc(s: ^Session, url: string, metadata: []u8, total: u64, a: ^A
 	sent, o := fetch(s, {kind = .Start, url = url, host = DRIVE_HOST, body = metadata, total = total})
 	if o.status != .Ok {return o}
 	defer transport.response_destroy(&sent.response)
-	location, count := one_header(&sent.response, "Location")
+	location, count := transport.header_counted(&sent.response, "Location")
 	host, ok := session_host(location)
 	if count != 1 || !ok {return {status = .Response_Invalid}}
 	if !address_set(a, location, host) {return {status = .Memory}}
@@ -174,11 +161,11 @@ run_upload :: proc(s: ^Session, url: string, metadata, data: []u8, out: ^strings
 		host: string
 		bad_location := false
 		if !complete {
-			range, ranges := one_header(&sent.response, "Range")
+			range, ranges := transport.header_counted(&sent.response, "Range")
 			got, ok := acked_bytes(range, ranges)
 			if !ok {return {status = .Response_Invalid}}
 			acked = got
-			moved, count := one_header(&sent.response, "Location")
+			moved, count := transport.header_counted(&sent.response, "Location")
 			if count > 0 {
 				name, valid := session_host(moved)
 				bad_location = count != 1 || !valid

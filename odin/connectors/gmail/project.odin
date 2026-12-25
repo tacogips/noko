@@ -122,30 +122,8 @@ list_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Al
 	return list_page_target("messages", first, after, q, has_q, "messages(id,threadId),nextPageToken", allocator)
 }
 
-@(private)
-depth_ok :: proc(body: []u8) -> bool {
-	depth, max_depth := 0, 0
-	in_string, escaped := false, false
-	for c in body {
-		if in_string {
-			if escaped {escaped = false} else if c == '\\' {escaped = true} else if c == '"' {in_string = false}
-			continue
-		}
-		switch c {
-		case '"':
-			in_string = true
-		case '{', '[':
-			depth += 1
-			max_depth = max(max_depth, depth)
-		case '}', ']':
-			depth -= 1
-		}
-	}
-	return max_depth <= MAX_JSON_DEPTH && depth == 0
-}
-
 parse_object :: proc(body: []u8, cap: int, allocator: mem.Allocator) -> (v: json.Value, obj: json.Object, ok: bool) {
-	if len(body) == 0 || len(body) > cap || !depth_ok(body) || !keys_unique(body) {return nil, nil, false}
+	if len(body) == 0 || len(body) > cap || !keys_unique(body) {return nil, nil, false}
 	value, err := json.parse(body, .JSON, true, allocator)
 	if err != .None {
 		json.destroy_value(value, allocator)

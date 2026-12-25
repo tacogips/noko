@@ -251,6 +251,7 @@ when FIXTURE {
 		filler: [4096]u8
 		for &b in filler {b = 'x'}
 		declared := -1
+		wide: [7600]u8
 		sync.lock(&p.lock)
 		if strings.contains(line, "/messages?") {p.listed_n = copy(p.listed[:], line)}
 		switch {
@@ -260,6 +261,8 @@ when FIXTURE {
 			body = PROFILE
 		case len(p.fail_from) > 0 && strings.contains(line, p.fail_from):
 			status = 500
+		case strings.contains(line, "q=wide") || strings.contains(line, "/messages/w"):
+			body = wide_body(wide[:], line)
 		case strings.contains(line, "/attachments/a1"):
 			body = ENVELOPE
 		case strings.contains(line, "/messages/ma?"):
@@ -307,6 +310,26 @@ when FIXTURE {
 			}
 			if serr != nil {return}
 		}
+	}
+
+	// The answers of a collection of as many pages as the digit after q=wide.
+	// Page k lists wka, wkb and wkc of thread tk, and every message has a
+	// snippet of the same length.
+	@(private = "file")
+	wide_body :: proc(buf: []u8, line: string) -> string {
+		if at := strings.index(line, "/messages/w"); at >= 0 {
+			id := line[at + len("/messages/"):][:3]
+			snippet: [7000]u8
+			for &b in snippet {b = 'x'}
+			return fmt.bprintf(buf, `{{"id":"%s","threadId":"t%s","snippet":"%s"}}`, id, id[1:2], string(snippet[:]))
+		}
+		page := 1
+		if at := strings.index(line, "pageToken=w"); at >= 0 {page = int(line[at + len("pageToken=w")] - '0')}
+		pages := int(line[strings.index(line, "q=wide") + len("q=wide")] - '0')
+		n := len(fmt.bprintf(buf, `{{"messages":[{{"id":"w%da","threadId":"t%d"}},{{"id":"w%db","threadId":"t%d"}},{{"id":"w%dc","threadId":"t%d"}}]`, page, page, page, page, page, page))
+		if page < pages {n += len(fmt.bprintf(buf[n:], `,"nextPageToken":"w%d"`, page + 1))}
+		n += len(fmt.bprintf(buf[n:], `}}`))
+		return string(buf[:n])
 	}
 
 	@(private = "file")
@@ -718,6 +741,8 @@ when FIXTURE {
 		}
 		testing.expect_value(t, resets.count, 0)
 		testing.expect(t, root == kept_root && path == kept_path, "a name of the host changed")
+		execute_leaves_caller_scratch(t)
+		scratch_does_not_grow_with_pages(t)
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
 		seen, _ := provider_totals(&h.provider)
@@ -753,6 +778,148 @@ when FIXTURE {
 		defer mem.dynamic_arena_destroy(&scratch)
 		context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
 		return execute(env, req, out)
+	}
+
+	// execute called directly, with a reset counter and a marked allocation in the
+	// temporary memory of the caller: after a success, a store that fails and a
+	// cancellation the counter is zero, the mark is whole, and the output and the
+	// collection are exact.
+	@(private = "file")
+	execute_leaves_caller_scratch :: proc(t: ^testing.T) {
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		grants := host_grants()
+		req, pst := parse({"collect", "--account", "acct1", "--q", "x"})
+		testing.expect_value(t, pst, Status.Ok)
+		MARK :: "kept in the scratch of the caller"
+		Row :: struct {
+			fail_page:             bool,
+			stop_after:            int,
+			want:                  Status,
+			printed:               string,
+			gen:                   u64,
+			rows, atts, consumed:  int,
+			cursor:                string,
+		}
+		rows := [?]Row {
+			{want = .Ok, printed = `kept|{"ok":true,"data":{"pages":2,"messages":3,"complete":true}}`, gen = 2, rows = 3, atts = 1, consumed = 1},
+			{fail_page = true, want = .Storage, printed = "kept|"},
+			{stop_after = 1, want = .Cancelled, printed = "kept|", gen = 1, rows = 2, atts = 1, cursor = "p2"},
+		}
+		for row, i in rows {
+			root := make_root(t)
+			defer drop_root(root)
+			s, sst := store_open(db_path(root), true)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			if row.fail_page {testing.expect(t, exec(&s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END"))}
+			caller: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&caller)
+			defer mem.dynamic_arena_destroy(&caller)
+			resets := Resets{backing = mem.dynamic_arena_allocator(&caller)}
+			ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, stop_after = row.stop_after}
+			out := strings.builder_make(context.allocator)
+			defer strings.builder_destroy(&out)
+			strings.write_string(&out, "kept|")
+			mark: string
+			st: Status
+			{
+				context.temp_allocator = {resets_proc, &resets}
+				mark = strings.clone(MARK, context.temp_allocator)
+				st = execute(&env, req, &out)
+			}
+			testing.expectf(t, st == row.want, "row %d: %v", i, st)
+			testing.expectf(t, resets.count == 0, "row %d: %d resets of the caller scratch", i, resets.count)
+			testing.expect_value(t, mark, MARK)
+			testing.expect_value(t, strings.to_string(out), row.printed)
+			expect_state(t, &s, collection_key("p1", req, context.temp_allocator), row.gen, row.rows, row.atts, row.consumed, row.cursor)
+		}
+	}
+
+	// Collections of one and of eight pages of the same size with distinct ids.
+	// The scratch arenas hold no more at their peak for eight pages than for one,
+	// less than a block apart, and nothing afterwards; the temporary memory of the
+	// caller does not grow with the pages. A failure inside a page leaves the
+	// committed pages, and a resume ends with the rows of an undisturbed run.
+	@(private = "file")
+	scratch_does_not_grow_with_pages :: proc(t: ^testing.T) {
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		grants := host_grants()
+		Run :: struct {
+			q:      string,
+			fail:   string, // a detail that answers 500 on the first run
+			peak:   i64,
+			asked:  int, // bytes asked of the temporary memory of the caller
+			digest: string,
+		}
+		runs := [?]Run{{q = "wide1"}, {q = "wide8"}, {q = "wide8", fail = "/messages/w3b?"}}
+		defer for r in runs {delete(r.digest)}
+		for &r in runs {
+			root := make_root(t)
+			defer drop_root(root)
+			req, pst := parse({"collect", "--account", "acct1", "--q", r.q})
+			testing.expect_value(t, pst, Status.Ok)
+			key := collection_key("p1", req, context.temp_allocator)
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, scratch = mem.tracking_allocator(&track)}
+			out := strings.builder_make(context.allocator)
+			defer strings.builder_destroy(&out)
+			provider_fail(&p, r.fail)
+			caller := Asked{backing = context.temp_allocator}
+			st: Status
+			{
+				context.temp_allocator = {asked_proc, &caller}
+				st = run_collect(&env, req, &out)
+			}
+			testing.expect_value(t, st, Status.Http if r.fail != "" else Status.Ok)
+			testing.expect_value(t, track.current_memory_allocated, 0)
+			s, sst := store_open(db_path(root), true)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			if r.fail != "" {
+				testing.expect_value(t, strings.builder_len(out), 0)
+				expect_state(t, &s, key, 2, 6, 0, 1, "w3")
+				provider_fail(&p, "")
+				again, ast := parse({"resume", "--account", "acct1", "--q", r.q})
+				testing.expect_value(t, ast, Status.Ok)
+				testing.expect_value(t, run_collect(&env, again, &out), Status.Ok)
+				testing.expect_value(t, track.current_memory_allocated, 0)
+			}
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			r.peak, r.asked = track.peak_memory_allocated, caller.bytes
+			c := loaded(t, &s, key)
+			defer collection_destroy(&c)
+			testing.expect(t, c.done)
+			r.digest = strings.clone(digest(&c, context.temp_allocator))
+		}
+		one, eight := runs[0], runs[1]
+		testing.expectf(t, eight.peak < one.peak + i64(mem.DYNAMIC_ARENA_BLOCK_SIZE_DEFAULT), "peak scratch %d for one page, %d for eight", one.peak, eight.peak)
+		testing.expect_value(t, eight.asked, one.asked)
+		testing.expect_value(t, runs[2].digest, eight.digest)
+	}
+
+	// Stands for the temporary memory of a caller: counts the bytes asked for.
+	@(private = "file")
+	Asked :: struct {
+		backing: mem.Allocator,
+		bytes:   int,
+	}
+
+	@(private = "file")
+	asked_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		a := (^Asked)(data)
+		#partial switch mode {
+		case .Alloc, .Alloc_Non_Zeroed: a.bytes += size
+		case .Resize, .Resize_Non_Zeroed: a.bytes += max(size - old_size, 0)
+		}
+		return a.backing.procedure(a.backing.data, mode, size, alignment, old_memory, old_size, loc)
 	}
 
 	// The paths that a case needs under its root, and the answer that names one.
@@ -1346,6 +1513,61 @@ when FIXTURE {
 		}
 	}
 
+	@(private = "file")
+	Scratch_Site :: enum u8 {
+		Normalize, // the full normalized text
+		Classify, // and its lowercase copy
+	}
+
+	// Two pages with binding off. A resume whose first staging allocation after
+	// the projected list is refused has still charged every reference of that
+	// list, repeats included.
+	@(private = "file")
+	projected_list_is_charged_without_memory :: proc(t: ^testing.T, p: ^Provider) {
+		grants := host_grants()
+		req, pst := parse({"resume", "--account", "acct1", "--q", "x"})
+		testing.expect_value(t, pst, Status.Ok)
+		key := collection_key("p1", req, context.temp_allocator)
+		root := make_root(t)
+		defer drop_root(root)
+		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+		env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, stop_after = 1}
+		first := u64(len(PAGE_ONE) + len(DETAIL_A) + len(ENVELOPE) + len(DETAIL_B))
+		before, _ := provider_totals(p)
+		host_run(t, &env, "collect", "x", .Cancelled)
+		env.stop_after = 0
+
+		// The cursor copy, the list target and then the staged items.
+		f := Flaky{backing = context.temp_allocator, fail_at = 3, once = true}
+		env.staging = flaky_allocator(&f)
+		host_run(t, &env, "resume", "x", .Storage)
+		testing.expect_value(t, f.refused, 2 * size_of(Item))
+		after, _ := provider_totals(p)
+		testing.expect_value(t, after - before, 5)
+		{
+			s, sst := store_open(db_path(root), false)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			expect_state(t, &s, key, 1, 2, 1, 0, "p2")
+			expect_usage(t, &s, key, 5, first + u64(len(PAGE_TWO)), 4, 0, 0)
+		}
+
+		env.staging = {}
+		host_run(t, &env, "resume", "x", .Ok, `"pages":1,"messages":3,"complete":true`)
+		after, _ = provider_totals(p)
+		testing.expect_value(t, after - before, 7)
+		s, sst := store_open(db_path(root), false)
+		testing.expect_value(t, sst, Status.Ok)
+		defer store_close(&s)
+		c := loaded(t, &s, key)
+		defer collection_destroy(&c)
+		testing.expect(t, c.done)
+		testing.expect_value(t, c.gen, u64(2))
+		testing.expect_value(t, len(c.rows), 3)
+		testing.expect_value(t, len(c.attachments), 1)
+		expect_usage(t, &s, key, 7, first + 2 * u64(len(PAGE_TWO)) + u64(len(DETAIL_C)), 6, 0, 0)
+	}
+
 	// Refuses one staging allocation of the final page at a time. The committed
 	// prefix stays as it was, the reads stay charged and one more run collects.
 	@(private)
@@ -1354,6 +1576,7 @@ when FIXTURE {
 		p: Provider
 		provider_start(t, &p)
 		defer provider_stop(&p)
+		projected_list_is_charged_without_memory(t, &p)
 		cases := [?]struct {
 			q, message, page, detail: string,
 			sent:                     string, // the list request of the live cursor
@@ -1454,6 +1677,57 @@ when FIXTURE {
 			testing.expect_value(t, hits[.Target], 1)
 			testing.expect_value(t, hits[.Lists], 1)
 			testing.expect_value(t, hits[.Append], 1)
+
+			// The two temporary copies of the text are not staged, so the sweep
+			// above cannot reach them.
+			for site in Scratch_Site {
+				root := make_root(t)
+				defer drop_root(root)
+				store, sst := store_open(db_path(root), true)
+				testing.expect_value(t, sst, Status.Ok)
+				defer store_close(&store)
+				if !seed_two_pages(t, &store, key) {return}
+				seed := loaded(t, &store, key)
+				defer collection_destroy(&seed)
+
+				track: mem.Tracking_Allocator
+				mem.tracking_allocator_init(&track, context.allocator)
+				defer mem.tracking_allocator_destroy(&track)
+				ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+				f := Flaky{backing = context.temp_allocator, fail_at = 1, once = true}
+				env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, scratch = mem.tracking_allocator(&track)}
+				switch site {
+				case .Normalize: env.full_scratch = flaky_allocator(&f)
+				case .Classify:  env.lower_scratch = flaky_allocator(&f)
+				}
+				out := strings.builder_make(context.allocator)
+				defer strings.builder_destroy(&out)
+				testing.expectf(t, run_collect(&env, req, &out) == .Storage, "%s %v", cs.q, site)
+				testing.expectf(t, f.refused > 0, "%s never refused %v", cs.q, site)
+				testing.expect_value(t, strings.builder_len(out), 0)
+				testing.expect_value(t, len(track.allocation_map), 0)
+				testing.expect_value(t, len(track.bad_free_array), 0)
+				{
+					now := loaded(t, &store, key)
+					defer collection_destroy(&now)
+					testing.expectf(t, same_collection(&seed, &now) && !now.done, "%s %v moved the collection", cs.q, site)
+				}
+				expect_usage(t, &store, key, 3, clean_bytes, 1, 0, 0)
+
+				env.full_scratch, env.lower_scratch = {}, {}
+				testing.expect_value(t, run_collect(&env, req, &out), Status.Ok)
+				testing.expect_value(t, len(track.allocation_map), 0)
+				testing.expect_value(t, len(track.bad_free_array), 0)
+				expect_usage(t, &store, key, 6, 2 * clean_bytes, 2, 0, 0)
+				expect_state(t, &store, key, 3, 3, 3, 2, "")
+				c := loaded(t, &store, key)
+				defer collection_destroy(&c)
+				testing.expect(t, c.done)
+				text, has_text := find_attachment(&c, cs.message, "a1")
+				testing.expect(t, has_text && c.attachments[text].summary == "abc" && c.attachments[text].category == "text_attachment")
+				got := digest(&c, context.temp_allocator)
+				testing.expect_value(t, got, want)
+			}
 		}
 	}
 }

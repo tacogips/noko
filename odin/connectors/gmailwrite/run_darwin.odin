@@ -5,7 +5,6 @@
 // started here.
 package connector_gmailwrite
 
-import "base:intrinsics"
 import "core:crypto"
 import "core:encoding/json"
 import "core:fmt"
@@ -254,10 +253,8 @@ Verb :: enum u8 {
 	Delete,
 }
 
-// The field type of transport.Request.headers, which a connector may not import
-// from the HTTP client.
 @(private)
-Field :: intrinsics.type_elem_type(type_of(transport.Request{}.headers))
+Field :: transport.Field
 
 @(private)
 Call :: struct {
@@ -267,6 +264,19 @@ Call :: struct {
 	headers: []Field,
 	sending: bool, // part of a send
 	upload:  bool, // part of an upload session, which the upload machine repeats
+	// The budget of that session, charged before each dispatch; nil otherwise.
+	// lifetime: upload_run, which outlives the call.
+	budget:  ^Upload_Budget,
+	mime:    int, // bytes of the message in body, which the budget counts
+}
+
+// Whether the budget of an upload still allows this call. A call of no session
+// has no budget.
+@(private)
+affordable :: proc(c: Call) -> bool {
+	if c.budget == nil {return true}
+	_, fits := budget_admit(c.budget^, c.mime)
+	return fits
 }
 
 @(private)
@@ -293,7 +303,9 @@ refusal_status :: proc(env: ^gmail.Env, code: transport.Code, status: int) -> gm
 
 // The only procedure that writes to Gmail. A request whose path ends in /send,
 // and every request of a send, leaves only with a complete permit. It is
-// repeated once after a 401, when Gmail did nothing, with a renewed token.
+// repeated once after a 401, when Gmail did nothing, with a renewed token. A
+// call of an upload is charged to its budget before each dispatch; with the
+// budget spent nothing is renewed or sent.
 // resp is owned by the caller (transport.response_destroy). unsent: nothing
 // left this process.
 @(private)
@@ -307,6 +319,7 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 	rejected := false
 	for attempt in 0 ..< 2 {
 		env.http, env.reason = 0, .None
+		if !affordable(c) {return {}, .Refused, .Transport, true}
 		if env.renew != nil {
 			if rst := env.renew(env, rejected); rst != .Ok {return {}, .Refused, rst, true}
 		}
@@ -334,6 +347,11 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 		case .Delete: req.method = .DELETE
 		}
 		if len(c.body) > 0 {req.body = c.body}
+		if c.budget != nil {
+			charged, fits := budget_admit(c.budget^, c.mime)
+			if !fits {return {}, .Refused, .Transport, true}
+			c.budget^ = charged
+		}
 		answer, failure := transport.perform(env.client, req)
 		status := failure.status
 		if failure.code == .None {status = answer.status}
@@ -342,7 +360,7 @@ mutate :: proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: transport.Res
 		if failure.code == .Rate_Limited {env.reason = .Rate}
 		o = outcome_of(failure.code, status, failure.delivery)
 		not_sent := failure.code != .None && failure.delivery == .Not_Sent
-		if status == 401 && attempt == 0 && env.renew != nil {
+		if status == 401 && attempt == 0 && env.renew != nil && affordable(c) {
 			transport.response_destroy(&answer)
 			rejected = true
 			continue
@@ -410,18 +428,21 @@ upload_run :: proc(env: ^gmail.Env, permit: Permit, verb: Verb, url: string, met
 		{"X-Upload-Content-Type", "message/rfc822"},
 		{"X-Upload-Content-Length", fmt.bprintf(length_text[:], "%d", len(mime))},
 	}
-	answer, o, ost, _ := mutate(env, permit, {verb = verb, url = url, body = metadata, headers = opening[:], sending = sending, upload = true})
+	// Every request to Gmail for this message, the opening one included.
+	budget := Upload_Budget{total = len(mime)}
+	answer, o, ost, _ := mutate(env, permit, {verb = verb, url = url, body = metadata, headers = opening[:], sending = sending, upload = true, budget = &budget})
 	// Opening a session sends no mail, so nothing here is uncertain.
 	if o != .Accepted {
 		transport.response_destroy(&answer)
 		return {}, ost == .Ok ? .Transport : ost, false
 	}
-	location, has_location := transport.header(&answer, "location")
-	if !has_location || !valid_location(location) {
+	// Of two addresses neither is the session.
+	location, locations := transport.header_counted(&answer, "location")
+	if locations != 1 || !valid_location(location) {
 		transport.response_destroy(&answer)
 		return {}, .Bad_Response, false
 	}
-	return upload_session(env, permit, &answer, location, mime, sending, mutate, context.allocator)
+	return upload_session(env, permit, &answer, location, mime, sending, &budget, mutate, context.allocator)
 }
 
 // How one piece or question of an upload leaves: mutate, or a fixture of it.
@@ -431,7 +452,7 @@ Piece_Send :: #type proc(env: ^gmail.Env, permit: Permit, c: Call) -> (resp: tra
 // The pieces of one open session. opened is the answer that named it, which
 // location points into and which is released here.
 @(private)
-upload_session :: proc(env: ^gmail.Env, permit: Permit, opened: ^transport.Response, location: string, mime: []u8, sending: bool, send: Piece_Send, allocator: mem.Allocator) -> (resp: transport.Response, st: gmail.Status, unknown: bool) {
+upload_session :: proc(env: ^gmail.Env, permit: Permit, opened: ^transport.Response, location: string, mime: []u8, sending: bool, budget: ^Upload_Budget, send: Piece_Send, allocator: mem.Allocator) -> (resp: transport.Response, st: gmail.Status, unknown: bool) {
 	// The address alone continues the upload, so the copy is zeroed when it is
 	// released. lifetime: owned here and borrowed by send only while it runs.
 	address, kept := secret.make_secret(location, allocator)
@@ -452,29 +473,37 @@ upload_session :: proc(env: ^gmail.Env, permit: Permit, opened: ^transport.Respo
 			body = mime[u.offset:]
 			content_range = fmt.bprintf(range_text[:], "bytes %d-%d/%d", u.offset, u.total - 1, u.total)
 		case .Ask:
-			wait_before_ask(env)
 			content_range = fmt.bprintf(range_text[:], "bytes */%d", u.total)
 		case .Refused:
 			return {}, last_status, false
 		case .Unknown:
 			return {}, last_status, true
 		}
+		// Spent: the upload stops before it waits, renews or sends again.
+		if _, fits := budget_admit(budget^, len(body)); !fits {
+			return {}, last_status, u.unsure
+		}
+		if step == .Ask {wait_before_ask(env)}
 		if is_cancelled(env) {
 			return {}, .Cancelled, u.unsure || last_unknown
 		}
 		headers := [?]Field{{"Content-Type", "message/rfc822"}, {"Content-Range", content_range}}
-		piece, outcome, pst, unsent := send(env, permit, {verb = .Put, url = secret.expose(address), body = body, headers = headers[:], sending = sending, upload = true})
+		piece, outcome, pst, unsent := send(env, permit, {verb = .Put, url = secret.expose(address), body = body, headers = headers[:], sending = sending, upload = true, budget = budget, mime = len(body)})
 		event := Upload_Event{kind = .Refused}
 		switch {
 		case outcome == .Accepted:
 			event.kind = .Done
 		case env.http == 308:
+			// A 308 that was not read to its end says nothing about what Gmail
+			// holds, and neither do two ranges.
 			event.kind = .Lost
-			value, has_range := transport.header(&piece, "range")
-			if !has_range {
-				event = {kind = .Incomplete}
-			} else if held, ok := range_held(value); ok {
-				event = {kind = .Incomplete, have = held}
+			if piece.status == 308 {
+				value, ranges := transport.header_counted(&piece, "range")
+				if ranges == 0 {
+					event = {kind = .Incomplete}
+				} else if held, ok := range_held(value); ok && ranges == 1 {
+					event = {kind = .Incomplete, have = held}
+				}
 			}
 		case unsent:
 			// A token or permit that is gone will not come back within this run.

@@ -3,6 +3,7 @@ package connector_transport
 
 import "core:mem"
 import "core:testing"
+import http "../../../vendor/odin-http-client/odin/http"
 
 @(private = "file")
 v6 :: proc(words: ..u16) -> Address {
@@ -186,4 +187,32 @@ pager_seeds_and_cycles_before_limits :: proc(t: ^testing.T) {
 	testing.expect(t, !pager_seed(&p, "X"))
 	testing.expect(t, pager_seed(&p, ""))
 	pager_close(&p)
+	header_repeats_are_counted(t)
+}
+
+// A field that occurs twice differs from one that occurs once, in any case and
+// order, and the value is trimmed.
+@(private = "file")
+header_repeats_are_counted :: proc(t: ^testing.T) {
+	rows := []struct {
+		fields: []Field,
+		first:  string,
+		value:  string,
+		count:  int,
+	} {
+		{{}, "", "", 0},
+		{{{"Other", "x"}}, "", "", 0},
+		{{{"range", " \tbytes=0-1\t "}}, "bytes=0-1", "bytes=0-1", 1},
+		{{{"Range", "bytes=0-1"}, {"RANGE", "bytes=0-9"}}, "bytes=0-1", "bytes=0-9", 2},
+		{{{"rAnGe", "bytes=0-9"}, {"Other", "x"}, {"range", "bytes=0-1"}}, "bytes=0-9", "bytes=0-1", 2},
+	}
+	for row in rows {
+		r := Response{inner = {head = http.Head{fields = row.fields}}}
+		value, count := header_counted(&r, "Range")
+		testing.expect_value(t, count, row.count)
+		if count > 0 {testing.expect_value(t, value, row.value)}
+		first, found := header(&r, "range")
+		testing.expect_value(t, found, row.count > 0)
+		testing.expect_value(t, first, row.first)
+	}
 }

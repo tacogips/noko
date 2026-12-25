@@ -447,6 +447,13 @@ def upload_refused(c):
         ("two ranges", small, [opened(), twice], invalid, 2, NOT_CREATED),
         ("bad location", small, [opened(), evil], invalid, 2, NOT_CREATED),
         ("two locations", small, [opened(), two], invalid, 2, NOT_CREATED),
+        # Either order and casing: neither range nor address is chosen.
+        *[(f"ranges {a} {first}", small, [opened(), resume(headers=[(a, f"bytes=0-{first}"), (b, f"bytes=0-{second}")])],
+           invalid, 2, NOT_CREATED)
+          for a, b in (("Range", "range"), ("RANGE", "Range")) for first, second in ((1, 99), (99, 1))],
+        *[(f"opening {a} {n}", small, [reply(200, headers=[(a, session(DRIVE, n)), (b, session(DRIVE, 5 - n))])],
+           invalid, 1, NOT_CREATED)
+          for a, b in (("Location", "location"), ("LOCATION", "Location")) for n in (2, 3)],
         ("no location", small, [reply(200)], invalid, 1, NOT_CREATED),
         ("plain location", small, [reply(200, headers=[("Location", f"http://{DRIVE}/x")])], invalid, 1, NOT_CREATED),
         ("early 2xx", large, [opened(), reply(body=b'{"id":"x"}')], "OUTCOME_UNKNOWN", 2, UNKNOWN),

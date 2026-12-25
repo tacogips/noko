@@ -59,6 +59,14 @@ Env :: struct {
 	// advances its own.
 	clock:        proc(env: ^Env) -> time.Duration,
 	limits:       transport.Limits, // of the last request that left; tests read it
+	// Backs the scratch arenas of a request. Zero is context.allocator; a test
+	// measures what they hold.
+	scratch:      mem.Allocator,
+	// Take the place of the read arena for the two temporary copies of one text
+	// part: the full normalization and its lowercase copy. Zero is that arena; a
+	// test fails one of them.
+	full_scratch:  mem.Allocator,
+	lower_scratch: mem.Allocator,
 }
 
 transport_present :: proc(env: ^Env) -> bool {
@@ -258,12 +266,26 @@ answer_allocator :: proc(env: ^Env) -> mem.Allocator {
 	return env.answer if env.answer.procedure != nil else context.allocator
 }
 
-// execute runs one request. out receives the JSON result of a success, whole;
+// Starts an arena of temporary memory over env.scratch. The caller destroys it.
+@(private)
+scratch_init :: proc(env: ^Env, a: ^mem.Dynamic_Arena) {
+	backing := env.scratch if env.scratch.procedure != nil else context.allocator
+	mem.dynamic_arena_init(a, backing, backing)
+}
+
+// execute runs one request. Its temporary memory is its own: the temporary
+// allocator of the caller is neither used nor reset, so what the caller and the
+// host keep there stays. out receives the JSON result of a success, whole;
 // on every other status it is as before. A save or a collection that finished
 // stays when its answer is lost, and env.reason then says Answer_Lost.
 execute :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	if st := admit(env.ctx, req, transport_present(env)); st != .Ok {return st}
-	defer free_all(context.temp_allocator)
+	// Released with the request. A request that has no memory here fails at the
+	// allocation that needed it.
+	scratch: mem.Dynamic_Arena
+	scratch_init(env, &scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
 	line: Output
 	if !output_init(&line, answer_allocator(env)) {return .Storage}
 	defer output_destroy(&line)
@@ -496,7 +518,9 @@ Run_State :: struct {
 	req:    Request,
 	deadline: time.Duration, // of every read, on the clock of monotonic
 	bound:   int, // env.renewals of the lease proved to read the bound mailbox
-	staging: mem.Allocator, // the staged page, released with the invocation
+	// What the staged page keeps of an answer. Each page has its own arena, which
+	// is released after the commit or reconciliation of that page.
+	staging: mem.Allocator,
 }
 
 // One collection read. The lease that served it is bound to the mailbox before
@@ -517,12 +541,118 @@ fetch_bound :: proc(rs: ^Run_State, target: string, cap: int, allocator: mem.All
 	return
 }
 
+// Reads, stages and commits the next page of c. Everything it takes from the two
+// arenas is released on return, after the commit or its reconciliation, or with
+// nothing of the page applied.
+@(private)
+collect_page :: proc(rs: ^Run_State, c: ^Collection, key: string, page, read: ^mem.Dynamic_Arena, committed: int) -> Status {
+	env, req := rs.env, rs.req
+	defer mem.dynamic_arena_free_all(page)
+	context.temp_allocator = mem.dynamic_arena_allocator(page)
+	rs.staging = env.staging if env.staging.procedure != nil else context.temp_allocator
+	staging := rs.staging
+	if mst := bind_current(rs); mst != .Ok {return mst}
+	before := c.gen
+	// The page borrows this copy, because the commit replaces c.cursor.
+	cursor, cerr := strings.clone(c.cursor, staging)
+	if cerr != nil {return .Storage}
+	target, tst := list_target(req.first, cursor, req.q, true, staging)
+	if tst != .Ok {return tst}
+	// Authority and the deadline are rechecked before each request.
+	if authority_of(env.ctx, req) != .Granted {return .Denied}
+	refs, next, lst := read_list(rs, target, read)
+	if lst != .Ok {return lst}
+	// References are charged as soon as they are projected, repeats included.
+	if rst := ledger_refs(rs.ledger, len(refs)); rst != .Ok {return rst}
+	staged, serr := make([dynamic]Item, 0, len(refs), staging)
+	staged_att, aerr := make([dynamic]Attachment, 0, 0, staging)
+	if serr != nil || aerr != nil {return .Storage}
+	for r in refs {
+		// A message keeps its first projection and is read once. The same id
+		// in another thread refuses the page: the two cannot both be true.
+		if at, have := find_row(c, r.id); have {
+			if c.rows[at].thread != r.thread {return .Duplicate}
+			continue
+		}
+		dup := false
+		for s in staged {
+			if s.id != r.id {continue}
+			if s.thread != r.thread {return .Duplicate}
+			dup = true
+		}
+		if dup {continue}
+		item, parts, dst := read_detail(rs, r, read)
+		if dst != .Ok {return dst}
+		if _, err := append(&staged, item); err != nil {return .Storage}
+		// Every attachment of this message is staged before the page can
+		// commit. Any failure returns here and nothing of the page lands.
+		for p in parts {
+			if ast := stage_part(rs, r.id, p, &staged_att, committed, read); ast != .Ok {return ast}
+		}
+	}
+	pg := Page{gen = before, cursor = cursor, items = staged[:], next = next, attachments = staged_att[:]}
+	// The last reply can arrive after the deadline. Its page is not applied.
+	if expired(env, rs.deadline) {return .Timeout}
+	if cst := page_commit(c, pg, authority_of(env.ctx, req), cancelled_at(env, committed)); cst != .Ok {return cst}
+	if wst, uncertain := store_commit_page(rs.store, key, before, pg, c, env, rs.deadline); wst != .Ok {
+		if !uncertain {return wst}
+		// The reply was lost. Reopen and read the head before anything else.
+		if rst := reconcile_commit(env, rs.store, rs.ledger, key, before, c, rs.deadline); rst != .Ok {return rst}
+	}
+	rs.ledger.gen = c.gen
+	return .Ok
+}
+
+// One list page. The answer and its parse are released on return; refs and next
+// are projected straight into the temporary allocator of the caller, which is
+// the page. Nothing fallible follows a successful projection, so the caller can
+// charge every reference of it.
+// lifetime: refs and next are borrowed from the page until it is released.
+@(private)
+read_list :: proc(rs: ^Run_State, target: string, read: ^mem.Dynamic_Arena) -> (refs: []Ref, next: string, st: Status) {
+	kept := context.temp_allocator
+	defer mem.dynamic_arena_free_all(read)
+	context.temp_allocator = mem.dynamic_arena_allocator(read)
+	body, fst := fetch_bound(rs, target, MAX_LIST_BODY, context.temp_allocator)
+	if fst != .Ok {return nil, "", fst}
+	found, token, pst := project_refs(body, rs.req.first, kept)
+	if pst != .Ok {return nil, "", pst}
+	return found[:], token, .Ok
+}
+
+// One message detail. As read_list: the answer and its parse are released on
+// return, and the projection is in the page.
+// lifetime: item and parts are borrowed from the page until it is released.
+@(private)
+read_detail :: proc(rs: ^Run_State, r: Ref, read: ^mem.Dynamic_Arena) -> (item: Item, parts: []Part, st: Status) {
+	env := rs.env
+	kept := context.temp_allocator
+	defer mem.dynamic_arena_free_all(read)
+	context.temp_allocator = mem.dynamic_arena_allocator(read)
+	target, dst := detail_target(r.id, context.temp_allocator)
+	if dst != .Ok {return {}, nil, dst}
+	if authority_of(env.ctx, rs.req) != .Granted {return {}, nil, .Denied}
+	if expired(env, rs.deadline) {return {}, nil, .Timeout}
+	body, fst := fetch_bound(rs, target, MAX_DETAIL, context.temp_allocator)
+	if fst != .Ok {return {}, nil, fst}
+	m, found, pst := project_detail(body, r.id, kept)
+	if pst != .Ok {return {}, nil, pst}
+	if m.thread != r.thread {return {}, nil, .Bad_Response}
+	// A lowered type can spell the token, and a type that is only recorded is
+	// stored and printed. All of them are checked here, while the lease of the
+	// detail lasts: a download may renew it.
+	for p in found {
+		if est := refuse_echo(env, transmute([]u8)p.mime); est != .Ok {return {}, nil, est}
+	}
+	return Item{m.id, m.thread, m.snippet}, found[:], .Ok
+}
+
 // stage_part plans one part and downloads it only when it is a known text part
 // that fits the cap. The reservation of the whole envelope is charged inside
 // fetch before the request leaves. The decoded bytes are never held, only the
 // bounded prefix, and it is freed before return.
 @(private)
-stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]Attachment, committed: int) -> Status {
+stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]Attachment, committed: int, read: ^mem.Dynamic_Arena) -> Status {
 	env := rs.env
 	if len(staged) >= MAX_PAGE_ATTACHMENTS {return .Limit}
 	status, download := plan_part(p)
@@ -530,6 +660,9 @@ stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]A
 		if _, err := append(staged, attachment_of(message, p, status)); err != nil {return .Storage}
 		return .Ok
 	}
+	// What the download needs besides its envelope ends with this part.
+	defer mem.dynamic_arena_free_all(read)
+	context.temp_allocator = mem.dynamic_arena_allocator(read)
 	target, tok := attachment_target(message, p.key, context.temp_allocator)
 	if !tok {return .Bad_Response}
 	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
@@ -552,7 +685,11 @@ stage_body :: proc(rs: ^Run_State, message: string, p: Part, body: []u8, staged:
 	defer release_decoded(prefix, cleared, context.allocator)
 	if st := refuse_echo(rs.env, prefix); st != .Ok {return st}
 	cleared = true
-	extract, extracted := attachment_extract(message, p, prefix, rs.staging)
+	// The whole normalized text only decides the category and is not staged.
+	env := rs.env
+	full := env.full_scratch if env.full_scratch.procedure != nil else context.temp_allocator
+	lower := env.lower_scratch if env.lower_scratch.procedure != nil else context.temp_allocator
+	extract, extracted := attachment_extract(message, p, prefix, rs.staging, full, lower)
 	if !extracted {return .Storage}
 	if _, err := append(staged, extract); err != nil {return .Storage}
 	return .Ok
@@ -567,6 +704,11 @@ bind_current :: proc(rs: ^Run_State) -> Status {
 	if !env.bind_mailbox || rs.bound == env.renewals {return .Ok}
 	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
 	if expired(env, rs.deadline) {return .Timeout}
+	// The profile answer and its parse end here.
+	scratch: mem.Dynamic_Arena
+	scratch_init(env, &scratch)
+	defer mem.dynamic_arena_destroy(&scratch)
+	context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
 	body, fst := fetch(env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = rs.ledger, deadline = rs.deadline)
 	if fst != .Ok {return fst}
 	value, o, ok := parse_object(body, MAX_METADATA, context.temp_allocator)
@@ -614,78 +756,21 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	ledger: Ledger
 	if bst := ledger_begin(&ledger, &store, key, c.gen); bst != .Ok {return bst}
 	defer ledger = {}
-	staging := env.staging if env.staging.procedure != nil else context.temp_allocator
-	rs := Run_State{env = env, store = &store, ledger = &ledger, req = req, deadline = monotonic(env) + invocation_limit(env), bound = -1, staging = staging}
+	rs := Run_State{env = env, store = &store, ledger = &ledger, req = req, deadline = monotonic(env) + invocation_limit(env), bound = -1}
+	// page holds what one page stages, read holds one answer and its parse.
+	// Neither holds the key, the ledger or the committed collection.
+	page, read: mem.Dynamic_Arena
+	scratch_init(env, &page)
+	defer mem.dynamic_arena_destroy(&page)
+	scratch_init(env, &read)
+	defer mem.dynamic_arena_destroy(&read)
 	committed := 0
 	for !c.done {
 		// Committed pages of the whole collection, so a restart cannot reset it.
 		if c.gen >= MAX_PAGES {return .Limit}
 		if expired(env, rs.deadline) {return .Timeout}
 		if st := page_admit(&c, authority_of(env.ctx, req), cancelled_at(env, committed)); st != .Ok {return st}
-		if mst := bind_current(&rs); mst != .Ok {return mst}
-		before := c.gen
-		// The page borrows this copy, because the commit replaces c.cursor.
-		cursor, cerr := strings.clone(c.cursor, staging)
-		if cerr != nil {return .Storage}
-		target, tst := list_target(req.first, cursor, req.q, true, staging)
-		if tst != .Ok {return tst}
-		// Authority and the deadline are rechecked before each request.
-		if authority_of(env.ctx, req) != .Granted {return .Denied}
-		body, st := fetch_bound(&rs, target, MAX_LIST_BODY, context.temp_allocator)
-		if st != .Ok {return st}
-		refs, next, pst := project_refs(body, req.first, context.temp_allocator)
-		if pst != .Ok {return pst}
-		// References are charged as soon as they are projected, repeats included.
-		if rst := ledger_refs(&ledger, len(refs)); rst != .Ok {return rst}
-		staged, serr := make([dynamic]Item, 0, len(refs), staging)
-		staged_att, aerr := make([dynamic]Attachment, 0, 0, staging)
-		if serr != nil || aerr != nil {return .Storage}
-		for r in refs {
-			// A message keeps its first projection and is read once. The same id
-			// in another thread refuses the page: the two cannot both be true.
-			if at, have := find_row(&c, r.id); have {
-				if c.rows[at].thread != r.thread {return .Duplicate}
-				continue
-			}
-			dup := false
-			for s in staged {
-				if s.id != r.id {continue}
-				if s.thread != r.thread {return .Duplicate}
-				dup = true
-			}
-			if dup {continue}
-			mt, dst := detail_target(r.id, context.temp_allocator)
-			if dst != .Ok {return dst}
-			if authority_of(env.ctx, req) != .Granted {return .Denied}
-			if expired(env, rs.deadline) {return .Timeout}
-			mbody, mst := fetch_bound(&rs, mt, MAX_DETAIL, context.temp_allocator)
-			if mst != .Ok {return mst}
-			m, parts, mpst := project_detail(mbody, r.id, context.temp_allocator)
-			if mpst != .Ok {return mpst}
-			if m.thread != r.thread {return .Bad_Response}
-			// A lowered type can spell the token, and a type that is only
-			// recorded is stored and printed. All of them are checked here,
-			// while the lease of the detail lasts: a download may renew it.
-			for p in parts {
-				if est := refuse_echo(env, transmute([]u8)p.mime); est != .Ok {return est}
-			}
-			if _, err := append(&staged, Item{m.id, m.thread, m.snippet}); err != nil {return .Storage}
-			// Every attachment of this message is staged before the page can
-			// commit. Any failure returns here and nothing of the page lands.
-			for p in parts {
-				if ast := stage_part(&rs, r.id, p, &staged_att, committed); ast != .Ok {return ast}
-			}
-		}
-		pg := Page{gen = before, cursor = cursor, items = staged[:], next = next, attachments = staged_att[:]}
-		// The last reply can arrive after the deadline. Its page is not applied.
-		if expired(env, rs.deadline) {return .Timeout}
-		if cst := page_commit(&c, pg, authority_of(env.ctx, req), cancelled_at(env, committed)); cst != .Ok {return cst}
-		if wst, uncertain := store_commit_page(&store, key, before, pg, &c, env, rs.deadline); wst != .Ok {
-			if !uncertain {return wst}
-			// The reply was lost. Reopen and read the head before anything else.
-			if rst := reconcile_commit(env, &store, &ledger, key, before, &c, rs.deadline); rst != .Ok {return rst}
-		}
-		ledger.gen = c.gen
+		if pst := collect_page(&rs, &c, key, &page, &read, committed); pst != .Ok {return pst}
 		committed += 1
 	}
 	fmt.sbprintf(out, "{{\"ok\":true,\"data\":{{\"pages\":%d,\"messages\":%d,\"complete\":true}}}}", committed, len(c.rows))

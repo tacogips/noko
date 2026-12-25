@@ -2231,7 +2231,7 @@ python -B "$deps" odin/connectors/registry --forbid odin/connectors/googledocs -
 python -B "$deps" odin/cmd/noko --require odin/connectors/googledocs
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:23 registry:2; do
+  for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2264,7 +2264,7 @@ odin build "$suite/vectors" -vet -o:none -out:"$d/vectors"
 python -B "$suite/write_check.py" proofs "$d/vectors" "$d/proofs"
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in googledocs:23 registry:2; do
+  for row in googledocs:26 registry:2; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -2636,7 +2636,7 @@ python -B "$deps" odin/cmd/noko --require odin/connectors/gmailwrite
 lean=odin/connectors/gmailwrite/proofs/Upload.lean
 .raven/raven lean prove "$lean"
 if grep -Enw 'sorry|admit|axiom|native_decide|partial|unsafe' "$lean"; then exit 1; fi
-for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded run_refused_certain; do
+for theorem in unsure_latched lost_is_unsure refused_is_certain offset_grows offset_inside requests_bounded stalls_bounded admit_bounded run_refused_certain; do
   grep -q "^theorem $theorem" "$lean"
 done
 lean --run "$lean" >"$d/lean.txt"
@@ -2644,9 +2644,9 @@ for mode in $check_modes; do
   mkdir "$d/$mode"
   odin build tests/gmail_write/vectors -vet -o:"$mode" -out:"$d/$mode/vectors"
   "$d/$mode/vectors" >"$d/$mode/odin.txt"
-  test "$(wc -l <"$d/$mode/odin.txt")" -eq 324
+  test "$(wc -l <"$d/$mode/odin.txt")" -eq 352
   cmp "$d/lean.txt" "$d/$mode/odin.txt"
-  for row in gmailwrite:27 gmailcli:7; do
+  for row in gmailwrite:31 gmailcli:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$d/$mode/$package-fixture.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/connectors/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$package-tests" 2>&1) || { echo "$out"; exit 1; }

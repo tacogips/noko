@@ -104,62 +104,78 @@ known_request :: proc(batch: Batch, quoted: string) -> bool {
 	return false
 }
 
-// The top of a document that scan accepted. Depth 1 is inside the document,
-// depth 2 inside the "requests" list and depth 3 inside one request.
+// The shape of a document, taken token by token in the walk of scan. Depth 1 is
+// inside the document, depth 2 inside the "requests" list and depth 3 inside one
+// request.
 @(private)
-inspect :: proc(data: []u8, batch: Batch) -> Shape {
+Walk :: struct {
+	batch:                         Batch,
+	shape:                         Shape,
+	options, lists, names, depth:  int,
+	good, wanted, inside:          bool,
+	last:                          json.Token,
+}
+
+@(private)
+walk_open :: proc(data: []u8, batch: Batch) -> Walk {
+	w := Walk{batch = batch, good = true}
 	text := strings.trim(string(data), " \t\r\n")
-	if len(text) < 2 {return {}}
-	s := Shape {
+	if len(text) < 2 {return w}
+	w.shape = {
 		object = text[0] == '{' && text[len(text) - 1] == '}',
 		array  = text[0] == '[' && text[len(text) - 1] == ']',
 		plain  = true,
 	}
-	if !s.object && !s.array {return {}}
-	s.rows = s.array
-	options, lists, names, depth := 0, 0, 0, 0
-	good, wanted, inside := true, false, false
-	last: json.Token
-	t := json.make_tokenizer(text, .JSON)
-	for {
-		k, terr := json.get_token(&t)
-		if k.kind == .EOF || terr != .None {break}
-		opens := k.kind == .Open_Brace || k.kind == .Open_Bracket
-		closes := k.kind == .Close_Brace || k.kind == .Close_Bracket
-		item := !closes && k.kind != .Comma
-		if wanted {
-			wanted = false
-			inside = k.kind == .Open_Bracket
-			good &&= inside
-		} else if inside && depth == 2 && item {
-			good &&= k.kind == .Open_Brace
-			names = 0
-		}
-		if s.array && depth == 1 && item && k.kind != .Open_Bracket {s.rows = false}
-		if k.kind == .Colon && s.object && depth == 1 {
-			if strings.index_byte(last.text, '\\') >= 0 {s.plain = false}
-			switch last.text {
-			case `"valueInputOption"`:
-				options += 1
-			case `"requests"`:
-				lists += 1
-				wanted = true
-			}
-		} else if k.kind == .Colon && inside && depth == 3 {
-			names += 1
-			good &&= known_request(batch, last.text)
-		}
-		if opens {depth += 1}
-		if closes {
-			if inside && depth == 3 && names != 1 {good = false}
-			depth -= 1
-			if depth == 1 {inside = false}
-		}
-		last = k
+	w.shape.rows = w.shape.array
+	return w
+}
+
+@(private)
+walk_step :: proc(w: ^Walk, k: json.Token) {
+	if !w.shape.object && !w.shape.array {return}
+	opens := k.kind == .Open_Brace || k.kind == .Open_Bracket
+	closes := k.kind == .Close_Brace || k.kind == .Close_Bracket
+	item := !closes && k.kind != .Comma
+	if w.wanted {
+		w.wanted = false
+		w.inside = k.kind == .Open_Bracket
+		w.good &&= w.inside
+	} else if w.inside && w.depth == 2 && item {
+		w.good &&= k.kind == .Open_Brace
+		w.names = 0
 	}
-	if options > 1 || lists > 1 {s.plain = false}
-	s.option = options > 0
-	s.requests = lists == 1 && good
+	if w.shape.array && w.depth == 1 && item && k.kind != .Open_Bracket {w.shape.rows = false}
+	if k.kind == .Colon && w.shape.object && w.depth == 1 {
+		if strings.index_byte(w.last.text, '\\') >= 0 {w.shape.plain = false}
+		switch w.last.text {
+		case `"valueInputOption"`:
+			w.options += 1
+		case `"requests"`:
+			w.lists += 1
+			w.wanted = true
+		}
+	} else if k.kind == .Colon && w.inside && w.depth == 3 {
+		w.names += 1
+		w.good &&= known_request(w.batch, w.last.text)
+	}
+	if opens {w.depth += 1}
+	if closes {
+		if w.inside && w.depth == 3 && w.names != 1 {w.good = false}
+		w.depth -= 1
+		if w.depth == 1 {w.inside = false}
+	}
+	w.last = k
+}
+
+// The shape of a document that scan accepted; all false when it is neither an
+// object nor a list.
+@(private)
+walk_close :: proc(w: ^Walk) -> Shape {
+	s := w.shape
+	if !s.object && !s.array {return {}}
+	if w.options > 1 || w.lists > 1 {s.plain = false}
+	s.option = w.options > 0
+	s.requests = w.lists == 1 && w.good
 	return s
 }
 
@@ -198,13 +214,13 @@ document_body :: proc(r: ^Request, o: Option, b: ^strings.Builder) -> Outcome {
 		if st != .Ok {return {status = st}}
 		owned, data = read, read
 	}
-	found, err := scan(data, "")
-	delete(found.next)
+	walk := walk_open(data, c.batch)
+	found, err := scan(data, "", paged = false, walk = &walk)
 	if err != nil {return {status = .Memory}}
 	if !found.valid || found.nodes > MAX_NODES {
 		return bad_body("The content must be valid JSON with at most 16384 values.")
 	}
-	shape := inspect(data, c.batch)
+	shape := walk_close(&walk)
 	if (!shape.object && !shape.array) || !shape.plain {
 		return bad_body("The content must start with an object or a list and write each top name once, without escapes.")
 	}

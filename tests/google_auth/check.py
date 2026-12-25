@@ -203,6 +203,15 @@ class Case:
             require(self.code == code, "exit")
         return private_text(out), private_text(err)
 
+    def ended_early(self, process, label):
+        """The driver ended before what the case waits for. It is collected once
+        and its ending judged first: a signal or its refusal to start observes
+        nothing; an ordinary end without the event fails at label."""
+        out, err = collect(self.processes, process, PROCESS_LIMIT)
+        self.output += out + err
+        private_ended(process.returncode, err)
+        require(False, label)
+
     def require_forms(self):
         require(not self.refused_form.is_set(), "token form")
 
@@ -251,8 +260,9 @@ class Case:
 
     def url(self, path, process):
         def ready():
-            require(process.poll() is None or path.exists(), "the driver ended without a URL: " +
-                    str(process.poll()))
+            # The end is looked at first: the URL is written before it.
+            if process.poll() is not None and not path.exists():
+                self.ended_early(process, "the driver ended without a URL")
             return path.exists()
         wait_for(ready, "the URL")
         url = Url(path.read_text())
@@ -814,7 +824,7 @@ def revoke_while_replaced(c, account, replacement, **values):
         fcntl.flock(held, fcntl.LOCK_EX)
         process = c.start("cli", args=["auth", "revoke", "--account", account, "--confirm-account", account],
                           account=account, **values)
-        wait_for_open(process, lock)
+        wait_for_open(c, process, lock)
         install(path, replacement)
     _, err = c.finish(process, 4)
     return err
@@ -929,10 +939,11 @@ def unidentified_records(c):
     guarded(c, "refreshed", refreshed)
 
 
-def wait_for_open(process, path):
+def wait_for_open(c, process, path):
     """Waits until the process has the file open, so that it is at the lock."""
     def opened():
-        require(process.poll() is None, "the driver ended before the lock")
+        if process.poll() is not None:
+            c.ended_early(process, "the driver ended before the lock")
         listed = subprocess.run(["/usr/sbin/lsof", "-t", "--", str(path)], capture_output=True, text=True,
                                 timeout=PROCESS_LIMIT).stdout.split()
         return str(process.pid) in listed
