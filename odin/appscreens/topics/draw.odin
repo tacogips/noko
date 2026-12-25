@@ -204,12 +204,12 @@ draw_detail :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, dat
 	)
 	if row.listed && row.key != 0 && s.edit_ticket == 0 {
 		place := ui.Rect{head.left + head.width - 16 - BUTTON, head.top + 12, BUTTON, 32}
-		switch row.life {
-		case .Active:
-			button(f, place, {KIND_EDIT, row.key}, "Pause topic", theme.subtle, theme.ink)
-		case .Paused, .Snoozed:
-			button(f, place, {KIND_EDIT, row.key}, "Resume topic", theme.subtle, theme.ink)
-		case .Settled, .Archived:
+		switch edit_verb(row) {
+		case VERB_PAUSE:
+			button(f, place, {KIND_PAUSE, row.key}, "Pause topic", theme.subtle, theme.ink)
+		case VERB_RESUME:
+			button(f, place, {KIND_RESUME, row.key}, "Resume topic", theme.subtle, theme.ink)
+		case:
 		}
 	}
 	list := lines_area(v)

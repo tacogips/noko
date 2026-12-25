@@ -364,6 +364,58 @@ click_needs_same_target :: proc(t: ^testing.T) {
 	// The sidebar is the shell's own: the screen hears nothing of it.
 	press_release(r.sh, 100, 60, 100, 60)
 	testing.expect_value(t, count_kind(&r.probe, .Click), 1)
+	cross_section_cases(t)
+}
+
+
+// A captured content target belongs to the committed section, even across
+// failed frames and a return to the original section.
+@(private = "file")
+cross_section_cases :: proc(t: ^testing.T) {
+	for scenario in 0 ..< 5 {
+		r: Rig
+		rig_open(t, &r, 2)
+		shell_build(r.sh, 1380, 840)
+		shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
+		shell_key(r.sh, {kind = .Down, key_code = window.KEY_2, modifiers = {.Command}})
+		testing.expect_value(t, count_kind(&r.probe, .Hidden), 1)
+		testing.expect_value(t, r.probe.seen[0].section, 0)
+		testing.expect_value(t, r.sh.pressed, ui.NO_ID)
+		shell_shown(r.sh)
+		testing.expect_value(t, count_kind(&r.probe, .Shown), 0)
+		if scenario == 1 {shell_build(r.sh, 1380, 840)}
+		if scenario == 2 || scenario == 3 {
+			r.probe.break_build = true
+			shell_build(r.sh, 1380, 840)
+		}
+		if scenario == 4 {
+			shell_key(r.sh, {kind = .Down, key_code = window.KEY_1, modifiers = {.Command}})
+		}
+		shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
+		testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+		if scenario == 2 || scenario == 3 {
+			press_release(r.sh, 260, 115, 260, 115)
+			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+			shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
+			r.probe.break_build = false
+			shell_build(r.sh, 1380, 840)
+			shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
+			testing.expect_value(t, count_kind(&r.probe, .Click), 0)
+		}
+		if scenario == 1 {
+			press_release(r.sh, 260, 115, 260, 115)
+			testing.expect_value(t, count_kind(&r.probe, .Click), 1)
+			testing.expect_value(t, r.probe.seen[len(r.probe.seen)-1].section, 1)
+			shell_pointer(r.sh, {kind = .Down, x = 260, y = 115})
+			r.sh.dirty = true
+			shell_build(r.sh, 1380, 840)
+			shell_pointer(r.sh, {kind = .Up, x = 260, y = 115})
+			testing.expect_value(t, count_kind(&r.probe, .Click), 2)
+			press_release(r.sh, 100, 60, 100, 60)
+			testing.expect_value(t, r.sh.active, 0)
+		}
+		rig_close(&r)
+	}
 }
 
 @(test)

@@ -54,6 +54,7 @@ Shell :: struct {
 	generation:    u64,
 	dirty:         bool,
 	shown_pending: bool,
+	content_valid: bool,
 	width, height: f64,
 	pressed:       ui.ID,
 	intents:       decide.Intents,
@@ -155,6 +156,10 @@ request_redraw :: proc(sh: ^Shell) {
 @(private)
 set_active :: proc(sh: ^Shell, section: int) {
 	if section == sh.active || section < 0 || section >= sh.count {return}
+	ui.deliver(&sh.scene, ui.input_cancel(&sh.scene), effect_sink, sh)
+	sh.pressed = ui.NO_ID
+	sh.content_valid = false
+	sh.shown_pending = false
 	send_event(sh, sh.active, {kind = .Hidden})
 	sh.active = section
 	sh.dirty = true
@@ -212,6 +217,7 @@ shell_build :: proc(sh: ^Shell, width, height: f64) {
 	ui.deliver(&sh.scene, effects, effect_sink, sh)
 	sh.generation += 1
 	sh.dirty = false
+	sh.content_valid = true
 	sh.shown_pending = true
 }
 

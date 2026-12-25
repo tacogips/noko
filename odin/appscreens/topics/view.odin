@@ -20,13 +20,15 @@ KIND_TASK :: u8(2)
 @(private)
 KIND_AGENT :: u8(3)
 @(private)
-KIND_EDIT :: u8(4)
+KIND_PAUSE :: u8(4)
 @(private)
 KIND_CANCEL :: u8(5)
 @(private)
 KIND_KEEP :: u8(6)
 @(private)
 KIND_YES :: u8(7)
+@(private)
+KIND_RESUME :: u8(8)
 
 Focus :: enum u8 {
 	Topics,
@@ -242,19 +244,25 @@ arm :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
 	return true
 }
 
+// The current row determines which explicit action may be requested.
+@(private)
+edit_verb :: proc(row: ^Topic_Row) -> u8 {
+	if !row.listed || row.key == 0 {return 0}
+	switch row.life {
+	case .Active: return VERB_PAUSE
+	case .Paused, .Snoozed: return VERB_RESUME
+	case .Settled, .Archived: return 0
+	}
+	return 0
+}
+
 // Pause or resume, one edit at a time. No confirmation: the same button undoes it.
 @(private)
-edit :: proc(s: ^Screen_State, v: ^appshell.View, key: u64) -> bool {
+edit :: proc(s: ^Screen_State, v: ^appshell.View, key: u64, verb: u8) -> bool {
 	data, ok := data_of(v)
-	if !ok || key != s.topic || s.edit_ticket != 0 {return false}
+	if !ok || key == 0 || key != s.topic || s.edit_ticket != 0 {return false}
 	row, selected := selected_row(s, data)
-	if !selected || !row.listed {return false}
-	verb: u8
-	switch row.life {
-	case .Active: verb = VERB_PAUSE
-	case .Paused, .Snoozed: verb = VERB_RESUME
-	case .Settled, .Archived: return false
-	}
+	if !selected || row.key != key || edit_verb(row) != verb {return false}
 	ticket, posted := appshell.view_post(v, verb, key)
 	if !posted {
 		say(s, REFUSED_POST)
@@ -280,8 +288,10 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 		kind: Line_Kind = .Task if t.kind == KIND_TASK else .Agent
 		select_line(s, data, {kind, t.key})
 		return true
-	case KIND_EDIT:
-		return edit(s, v, t.key)
+	case KIND_PAUSE:
+		return edit(s, v, t.key, VERB_PAUSE)
+	case KIND_RESUME:
+		return edit(s, v, t.key, VERB_RESUME)
 	case KIND_CANCEL:
 		return arm(s, v, t.key)
 	case KIND_KEEP:

@@ -256,6 +256,54 @@ pause_flow :: proc(t: ^testing.T) {
 	defer rig_close(&r)
 	feed(t, &r)
 	draw(t, &r)
+	// Capture each verb, refresh to its opposite, then release with and
+	// without a redraw. Neither old target may post the new action.
+	for redraw in ([]bool{false, true}) {
+		for initial in ([]tp.Lifecycle{.Active, .Paused}) {
+			f.topics[0].life = initial
+			feed(t, &r, full = true)
+			draw(t, &r)
+			before := ui.window_pick(&r.sh.scene, {f32(RIGHT_X), f32(EDIT_Y)}).id
+			appshell.shell_pointer(r.sh, {kind = .Down, x = RIGHT_X, y = EDIT_Y})
+			f.topics[0].life = .Paused if initial == .Active else .Active
+			feed(t, &r, full = true)
+			view := appshell.View{shell = r.sh, section = 0}
+			data, valid := data_of(&view)
+			testing.expect(t, valid)
+			if valid {testing.expect_value(t, data.topics[state_of(&r).topic_index].life, f.topics[0].life)}
+			if redraw {
+				draw(t, &r)
+				after := ui.window_pick(&r.sh.scene, {f32(RIGHT_X), f32(EDIT_Y)}).id
+				testing.expect(t, before != after)
+			}
+			appshell.shell_pointer(r.sh, {kind = .Up, x = RIGHT_X, y = EDIT_Y})
+			testing.expect_value(t, r.hub.queued, 0)
+			testing.expect_value(t, state_of(&r).edit_ticket, u64(0))
+			draw(t, &r)
+			press(&r, RIGHT_X, EDIT_Y)
+			action := answer(t, &r, .Done)
+			wanted := VERB_RESUME if initial == .Active else VERB_PAUSE
+			testing.expect_value(t, action.verb, wanted)
+			testing.expect_value(t, action.key, key_of("topic:side"))
+		}
+	}
+	f.topics[0].life = .Snoozed
+	feed(t, &r, full = true)
+	draw(t, &r)
+	press(&r, RIGHT_X, EDIT_Y)
+	snoozed := answer(t, &r, .Not_Due)
+	testing.expect_value(t, snoozed.verb, VERB_RESUME)
+	f.topics[0].life = .Active
+	feed(t, &r, full = true)
+	draw(t, &r)
+	appshell.shell_pointer(r.sh, {kind = .Down, x = RIGHT_X, y = EDIT_Y})
+	f.topics[0].life = .Settled
+	feed(t, &r, full = true)
+	appshell.shell_pointer(r.sh, {kind = .Up, x = RIGHT_X, y = EDIT_Y})
+	testing.expect_value(t, r.hub.queued, 0)
+	f.topics[0].life = .Active
+	feed(t, &r, full = true)
+	draw(t, &r)
 	testing.expect(t, drawn(&r, "Pause topic"))
 	press(&r, RIGHT_X, EDIT_Y)
 	testing.expect_value(t, r.hub.queued, 1)
