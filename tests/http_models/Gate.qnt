@@ -3,12 +3,13 @@
 // obs records the last gate decision, so the witnesses replay through the
 // production gate_try and gate_release. Its strings match the Odin replay.
 module Gate {
-  // All four stay false. The check turns each on in a private copy and requires
+  // All five stay false. The check turns each on in a private copy and requires
   // the invariant safe to fail.
   pure val NO_GATE = false
   pure val RELEASE_UNCHECKED = false
   pure val KEEP_ON_LEAVE = false
   pure val EARLY_LEAVE = false
+  pure val TRY_AFTER_STOP = false
 
   type Obs = { kind: str, id: str, out: str, holder: str }
 
@@ -41,11 +42,13 @@ module Gate {
   }
 
   // gate_try: takes the gate only when it is free. A failed try changes nothing.
+  // gate_wait checks its stop sources first, so a stopped waiter never tries.
   action tryGate(i: int): bool = {
     val won = holder == 0 or NO_GATE
     val next = if (won) i else holder
     all {
       phase.get(i) == "waiting",
+      or { not(stopped.get(i)), TRY_AFTER_STOP },
       holder' = next,
       phase' = if (won) phase.set(i, "held") else phase,
       obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(next) },
@@ -129,12 +132,14 @@ module Gate {
     obs' = NONE, holder' = holder, slot' = slot, posts' = posts, stopped' = stopped,
   }
 
-  // A stopped waiting turn leaves without ever holding the gate.
+  // A stopped waiting turn leaves without ever holding the gate. The decision is
+  // observed, with the holder it left unchanged.
   action abandon(i: int): bool = all {
     phase.get(i) == "waiting",
     stopped.get(i),
     phase' = phase.set(i, "done"),
-    obs' = NONE, holder' = holder, slot' = slot, posts' = posts, stopped' = stopped,
+    obs' = { kind: "stopped", id: idName(i), out: "false", holder: idName(holder) },
+    holder' = holder, slot' = slot, posts' = posts, stopped' = stopped,
   }
 
   action stop(i: int): bool = all {
@@ -173,6 +178,10 @@ module Gate {
     (slot == 1 or slot == 2) implies holder == slot,
     TURNS.forall(i => (holder == i) iff Set("held", "reserved", "failed", "leaving").contains(phase.get(i))),
     TURNS.forall(i => posts.get(i) <= 1),
+    // No claim by a turn that was already stopped. A stop after a claim is legal.
+    TURNS.forall(i => not(and {
+      obs.kind == "try", obs.id == idName(i), obs.out == "true", stopped.get(i),
+    })),
     TURNS.forall(i => posts.get(i) == 1 implies Set("dialed", "done").contains(phase.get(i))),
   }
 
@@ -183,6 +192,9 @@ module Gate {
 
   run stop_wait_run = init.then(ask(1)).then(tryGate(1)).then(ask(2)).then(tryGate(2))
     .then(stop(2)).then(abandon(2)).then(reserve(1)).then(dialOk(1)).then(post(1))
+
+  // A stop seen while the gate is free: the turn still never claims it.
+  run stop_free_run = init.then(ask(1)).then(stop(1)).then(abandon(1))
 
   run dial_fail_run = init.then(ask(1)).then(tryGate(1)).then(ask(2))
     .then(reserve(1)).then(dialFail(1)).then(tryGate(2)).then(drop(1)).then(tryGate(2))

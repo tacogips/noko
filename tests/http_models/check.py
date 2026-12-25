@@ -24,6 +24,7 @@ import importlib.util
 import json
 import os
 import re
+import select
 import shutil
 import signal
 import socket
@@ -52,9 +53,10 @@ WORKERS = 2
 BUILD_TIMEOUT = 3600
 STEP_TIMEOUT = 1800
 CASE_TIMEOUT = 1800
-WITNESSES = ("both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run",
+CLOSE_SECONDS = 10  # every thread of one server, together
+WITNESSES = ("both_run", "stop_wait_run", "stop_free_run", "dial_fail_run", "retained_run", "late_release_run",
              "unreserve_miss_run")
-DEFECTS = ("NO_GATE", "RELEASE_UNCHECKED", "KEEP_ON_LEAVE", "EARLY_LEAVE")
+DEFECTS = ("NO_GATE", "RELEASE_UNCHECKED", "KEEP_ON_LEAVE", "EARLY_LEAVE", "TRY_AFTER_STOP")
 BAD_MEMORY = "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 ONE_THREAD = "-define:ODIN_TEST_THREADS=1"
 NOKO_VET = "-vet-packages:main,flowrun,flowgraph,aicli,pdfcli,flowapi"
@@ -378,24 +380,37 @@ def mutants(work):
 
 class Server:
     """TLS on 127.0.0.1 with one certificate. `script(server, conn, request)`
-    answers each request. `first_delay` holds the first handshake back."""
+    answers each request. `first_delay` holds the first handshake back.
 
-    def __init__(self, leaf, script, first_delay=0.0):
+    The server owns its accept thread, one worker per connection and every
+    socket. `close` stops admission, interrupts them and joins all of them under
+    one deadline, and reports what survived. `at(stage)` and `thread` are for the
+    controls of exactly that."""
+
+    def __init__(self, leaf, script, first_delay=0.0, *, at=lambda stage: None, thread=threading.Thread, report=fail):
         cert, key = leaf
         self.context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.context.load_cert_chain(cert, key)
         self.context.set_alpn_protocols(["http/1.1"])
         self.script, self.first_delay = script, first_delay
+        self.at, self.thread, self.report = at, thread, report
         self.connections = 0
         self.requests = []
         self.lock = threading.Lock()
-        self.sockets = []
-        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        self.listener.bind(("127.0.0.1", 0))
-        self.listener.listen(16)
-        self.port = self.listener.getsockname()[1]
+        self.stopping = threading.Event()
+        self.sockets = set()  # open ones, each in the form that now owns its descriptor
         self.threads = []
-        threading.Thread(target=self.accept, daemon=True).start()
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            self.listener.bind(("127.0.0.1", 0))
+            self.listener.listen(16)
+            self.listener.settimeout(0.05)  # the acceptor sees a stop within this
+            self.port = self.listener.getsockname()[1]
+            self.acceptor = thread(target=self.accept, daemon=True)
+            self.acceptor.start()
+        except BaseException:
+            self.listener.close()
+            raise
 
     def __enter__(self):
         return self
@@ -404,37 +419,59 @@ class Server:
         self.close()
 
     def accept(self):
-        while True:
+        while not self.stopping.is_set():
             try:
                 raw, _ = self.listener.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 return
+            self.at("accepted")
             with self.lock:
+                if self.stopping.is_set():  # it raced the stop: never served
+                    raw.close()
+                    return
                 self.connections += 1
-                number = self.connections
-                self.sockets.append(raw)
-            worker = threading.Thread(target=self.serve, args=(raw, number), daemon=True)
-            worker.start()
-            self.threads.append(worker)
+                self.sockets.add(raw)
+                try:
+                    worker = self.thread(target=self.serve, args=(raw, self.connections), daemon=True)
+                    worker.start()
+                except RuntimeError:
+                    self.sockets.discard(raw)
+                    raw.close()
+                    self.report("server: a connection worker did not start")
+                    continue
+                self.threads.append(worker)
 
     def serve(self, raw, number):
+        current = raw
         try:
             raw.settimeout(60)
             if number == 1 and self.first_delay:
-                time.sleep(self.first_delay)
-            conn = self.context.wrap_socket(raw, server_side=True)
-            request = self.read_request(conn)
+                self.stopping.wait(self.first_delay)
+            with self.lock:
+                if self.stopping.is_set():
+                    return
+                # Wrapping moves the descriptor, so the tracked socket moves with it.
+                current = self.context.wrap_socket(raw, server_side=True, do_handshake_on_connect=False)
+                self.sockets.discard(raw)
+                self.sockets.add(current)
+            self.at("handshake")
+            current.do_handshake()
+            self.at("head")
+            request = self.read_request(current)
             if request is None:
                 return
             with self.lock:
                 self.requests.append(request)
                 index = len(self.requests)
-            self.script(self, conn, request, index)
-            conn.close()
+            self.script(self, current, request, index)
         except (OSError, ssl.SSLError):
             pass
         finally:
-            raw.close()
+            with self.lock:  # untracked first, so close never touches a closed descriptor
+                self.sockets.discard(current)
+            current.close()
 
     @staticmethod
     def read_request(conn):
@@ -460,14 +497,30 @@ class Server:
         return {"method": method, "target": target, "headers": headers, "body": body}
 
     def close(self):
+        deadline = time.monotonic() + CLOSE_SECONDS
+
+        def left():
+            return max(0.0, deadline - time.monotonic())
+
+        self.stopping.set()
+        self.acceptor.join(left())
         self.listener.close()
-        for sock in self.sockets:
-            try:
-                sock.shutdown(socket.SHUT_RDWR)
-            except OSError:
-                pass
-        for worker in self.threads:
-            worker.join(10)
+        with self.lock:
+            workers = list(self.threads)
+            for sock in self.sockets:
+                try:
+                    # The plain call: SSLSocket.shutdown would drop the TLS object
+                    # under a worker that is about to use it.
+                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                except OSError:
+                    pass
+        for worker in workers:
+            worker.join(left())
+        alive = [t.name for t in (self.acceptor, *workers) if t.is_alive()]
+        with self.lock:
+            open_sockets = len(self.sockets)
+        if alive or open_sockets:
+            self.report(f"server: close left threads {alive} and {open_sockets} sockets")
 
 
 HTTP_TURNS = load(ROOT / "tests" / "http_turns" / "check.py", "noko_http_turns_check")
@@ -476,6 +529,153 @@ HTTP_TURNS = load(ROOT / "tests" / "http_turns" / "check.py", "noko_http_turns_c
 def response(status, body, extra=()):
     head = [f"HTTP/1.1 {status} X", f"Content-Length: {len(body)}", "Connection: close", "Content-Type: text/event-stream", *extra]
     return ("\r\n".join(head) + "\r\n\r\n").encode() + body
+
+
+def unused_script(server, conn, request, index):
+    fail("server control: a request was answered")
+
+
+class RefusedThread(threading.Thread):
+    def start(self):
+        raise RuntimeError("no thread")
+
+
+def closed_cleanly(server, reports, name):
+    start = time.monotonic()
+    server.close()
+    expect(time.monotonic() - start < CLOSE_SECONDS, f"server control {name}: close ran into its deadline")
+    alive = [t for t in (server.acceptor, *server.threads) if t.is_alive()]
+    expect(not alive and not server.sockets and not reports, f"server control {name}: {alive} {server.sockets} {reports}")
+
+
+def stalled_control(leaf, client, stage, made, connect=socket.create_connection, after_accept=lambda: None):
+    """The server stops while its peer stalls at `stage`. The peer stays open, so
+    only the server can end the stall. `made` receives (server, reports)."""
+    name = f"stalled {stage}"
+    reached, reports = threading.Event(), []
+    # Every way out closes the peer first and then the server, whose second close
+    # after a successful check is harmless.
+    with Server(leaf, unused_script, at=lambda seen: seen == stage and reached.set(), report=reports.append) as server:
+        made.append((server, reports))
+        peer = connect(("127.0.0.1", server.port), 30)
+        try:
+            if stage == "head":
+                peer = client.wrap_socket(peer)  # takes the descriptor over, also when it raises
+                peer.sendall(b"POST / HTTP/1.1\r\n")  # and never the rest of the head
+            expect(reached.wait(60), f"server control {name}: never reached")
+            after_accept()
+            closed_cleanly(server, reports, name)
+        finally:
+            peer.close()
+
+
+def race_control(leaf, made, closers, connect=socket.create_connection, after_accept=lambda: None,
+                 closer_thread=threading.Thread):
+    """An arrival that meets the stop. The acceptor waits at a barrier, which is
+    released before anything joins it, and the server has one closer at a time."""
+    accepted, release, reports = threading.Event(), threading.Event(), []
+
+    def hold(stage):
+        if stage == "accepted":
+            accepted.set()
+            release.wait(60)
+
+    server = Server(leaf, unused_script, at=hold, report=reports.append)
+    made.append((server, reports))
+    started = None
+    try:
+        with connect(("127.0.0.1", server.port), 30) as peer:
+            expect(accepted.wait(60), "server control accept race: never accepted")
+            after_accept()
+            closer = closer_thread(target=server.close)
+            closer.start()
+            started = closer
+            closers.append(closer)
+            expect(server.stopping.wait(60), "server control accept race: close did not start")
+            release.set()
+            closer.join(CLOSE_SECONDS + 10)
+            peer.settimeout(30)
+            expect(not closer.is_alive() and peer.recv(1) == b"", "server control accept race: the arrival stayed open")
+    finally:
+        release.set()
+        if started is None:
+            server.close()
+        else:
+            started.join(CLOSE_SECONDS + 10)
+    expect(not server.acceptor.is_alive() and not server.threads and not server.sockets and server.connections == 0 and not reports,
+           f"server control accept race: {server.connections} served, {reports}")
+
+
+def server_controls(env):
+    """The server's own lifetime: each way a case can end while it is busy."""
+    pki = env.pki(PROVIDERS["openai"][0])
+    leaf = pki.leaves["good"]
+    client = ssl.create_default_context(cafile=str(pki.ca_pem))
+    client.check_hostname = False
+
+    for stage in ("handshake", "head"):
+        stalled_control(leaf, client, stage, [])
+    race_control(leaf, [], [])
+
+    built = []
+
+    def no_acceptor(**kwargs):
+        built.append(kwargs["target"].__self__)
+        return RefusedThread(**kwargs)
+
+    try:
+        with Server(leaf, unused_script, thread=no_acceptor):
+            fail("server control: a refused accept thread was not raised")
+    except RuntimeError:
+        expect(built[0].listener.fileno() == -1, "server control: a refused accept thread left the listener open")
+
+    refused, reports = threading.Event(), []
+
+    def no_worker(**kwargs):
+        return RefusedThread(**kwargs) if kwargs["target"].__name__ == "serve" else threading.Thread(**kwargs)
+
+    with Server(leaf, unused_script, thread=no_worker, report=lambda text: (reports.append(text), refused.set())) as server:
+        with socket.create_connection(("127.0.0.1", server.port), 30) as peer:
+            expect(refused.wait(60), "server control: a refused worker was not reported")
+            peer.settimeout(30)
+            expect(peer.recv(1) == b"" and not server.sockets, "server control: a refused worker left its socket open")
+    expect(len(reports) == 1 and not server.threads and not server.acceptor.is_alive(), f"server control: refused worker {reports}")
+
+    failed_setup_controls(leaf, client)
+
+
+def failed_setup_controls(leaf, client):
+    """A control whose own setup fails still tears its server down."""
+    def no_connect(*_):
+        raise ConnectionError("injected before the connection")
+
+    def broken():
+        raise ConnectionError("injected after the accept")
+
+    before, after = "injected before the connection", "injected after the accept"
+    rows = []
+    for stage in ("handshake", "head"):
+        rows.append((f"{stage}, no connection", before,
+                     lambda made, closers, stage=stage: stalled_control(leaf, client, stage, made, connect=no_connect)))
+        rows.append((f"{stage}, after the accept", after,
+                     lambda made, closers, stage=stage: stalled_control(leaf, client, stage, made, after_accept=broken)))
+    rows.append(("race, no connection", before,
+                 lambda made, closers: race_control(leaf, made, closers, connect=no_connect)))
+    rows.append(("race, after the accept", after,
+                 lambda made, closers: race_control(leaf, made, closers, after_accept=broken)))
+    rows.append(("race, no closer thread", "no thread",
+                 lambda made, closers: race_control(leaf, made, closers, closer_thread=RefusedThread)))
+    for name, said, drive in rows:
+        made, closers = [], []
+        try:
+            drive(made, closers)
+            fail(f"server control {name}: the injected failure was lost")
+        except (ConnectionError, RuntimeError) as exc:
+            expect(str(exc) == said, f"server control {name}: raised {exc}")
+        server, reports = made[0]
+        alive = [t for t in (server.acceptor, *server.threads, *closers) if t.is_alive()]
+        expect(server.listener.fileno() == -1 and not server.sockets and not alive and not reports,
+               f"server control {name}: {server.listener.fileno()} {server.sockets} {alive} {reports}")
 
 
 def answering(provider, *texts):
@@ -532,13 +732,16 @@ class Env:
             env["NOKO_HM_PORT"] = str(port)
         return env
 
-    def process(self, binary, args, *, key=KEY, port=None, stdin=b"", revoke=None, on_start=None):
+    def process(self, binary, args, *, key=KEY, port=None, stdin=b"", revoke=None, on_start=None, hold_key=False, on_held=None):
         """Runs noko once. The key goes into a private pipe, `{fd}` and `{revoke}`
         in args name the descriptors. Returns a CompletedProcess with `.left`, the
-        bytes nobody read from the key pipe."""
+        bytes nobody read from the key pipe. `hold_key` keeps the key writer open
+        until noko ended, and `on_held(proc, key_reader)` then acts on it."""
         rd, wr = os.pipe()
         os.write(wr, key.encode())
-        os.close(wr)
+        if not hold_key:
+            os.close(wr)
+            wr = -1
         keep = [rd]
         revoke_fds = revoke or ()
         if revoke_fds:
@@ -551,15 +754,22 @@ class Env:
                                         stdout=subprocess.PIPE, stderr=subprocess.PIPE, pass_fds=keep)
                 if on_start:
                     on_start(proc)
+                if on_held:
+                    on_held(proc, rd)
                 out, err = proc.communicate(stdin, timeout=CASE_TIMEOUT)
                 entry["exit"] = proc.returncode
             os.set_blocking(rd, False)
-            left = os.read(rd, len(key) + 1) if key else b""
+            try:
+                left = os.read(rd, len(key) + 1) if key else b""
+            except BlockingIOError:  # a held writer and nothing unread
+                left = b""
         finally:
             if proc is not None and proc.poll() is None:
                 proc.kill()
                 proc.wait()
             os.close(rd)
+            if wr >= 0:
+                os.close(wr)
         done = subprocess.CompletedProcess(argv, proc.returncode, out, err)
         done.left = left
         self.no_leftovers(binary)
@@ -766,6 +976,38 @@ def check_workflow_revoke(binary, env):
     expect(server.connections == 1, f"workflow revoke: {server.connections} connections")
 
 
+def check_key_revoke(binary, env, by_eof):
+    """The key writer stays open after a partial key, so only the revocation, by
+    a byte or by the end of its pipe, can finish the read before the deadline."""
+    rrd, rwr = os.pipe()
+    writers = [rwr]
+
+    def revoke(proc, key_reader):
+        end = time.monotonic() + 60
+        while proc.poll() is None and time.monotonic() < end and select.select([key_reader], [], [], 0)[0]:
+            time.sleep(0.01)
+        if by_eof:
+            os.close(writers.pop())
+        else:
+            os.write(writers[0], b"x")
+
+    try:
+        with env.server("openai", answering("openai", "A")) as server:
+            start = time.monotonic()
+            done = env.workflow(binary, server, chain_plan(1), ["--revoke-fd", "{revoke}", "--deadline-ms", "240000"],
+                                revoke=(rrd,), key="sk-part", hold_key=True, on_held=revoke)
+            took = time.monotonic() - start
+    finally:
+        os.close(rrd)
+        for fd in writers:
+            os.close(fd)
+    name = "key revoke by " + ("end" if by_eof else "byte")
+    expect(done.returncode == 130 and done.stdout == b"", f"{name}: exit {done.returncode} {done.stderr[-600:]!r}")
+    expect(server.connections == 0, f"{name}: {server.connections} connections")
+    # Far inside the 240 s deadline, with room for process start on a loaded machine.
+    expect(took < 120, f"{name}: {took:.1f} s")
+
+
 def check_ordinary(binary, env):
     """Commands that end before a dial, on the binary without any replacement."""
     base = "https://api.openai.com/v1"
@@ -805,6 +1047,8 @@ def e2e(work):
     ordinary = build_noko(ROOT, work / "noko-ordinary")
     expect(MARKER not in ordinary.read_bytes(), "an ordinary build carries the loopback marker")
     binary = staged_noko(work)
+    with RECORD.job("server-controls"):
+        server_controls(Env(work / "server-controls"))
 
     cases = []
     for provider in PROVIDERS:
@@ -816,7 +1060,9 @@ def e2e(work):
         cases.append((f"status-{status}", lambda env, s=status: check_status(binary, env, s)))
     for name, func in (("cut", check_cut), ("no-head", check_no_head), ("revoke", check_revoke), ("chain", check_chain),
                        ("fanout", check_fanout), ("limit", check_attempt_limit), ("sigint", check_workflow_signal),
-                       ("workflow-revoke", check_workflow_revoke)):
+                       ("workflow-revoke", check_workflow_revoke),
+                       ("key-revoke-byte", lambda binary, env: check_key_revoke(binary, env, False)),
+                       ("key-revoke-end", lambda binary, env: check_key_revoke(binary, env, True))):
         cases.append((name, lambda env, f=func: f(binary, env)))
     cases.append(("ordinary", lambda env: check_ordinary(ordinary, env)))
 

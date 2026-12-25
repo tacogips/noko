@@ -146,7 +146,7 @@ row), `literal` (8.8.8.8), `nul`, `port_8443`, `plain` (not TLS), `loopback`,
 denied by `target_check` and finish `Terminal` with fault `Policy` and no resolver
 start. The host strings and origins in `main.odin` come from the design table,
 not from `host_of`, so a changed row in production is a divergence. The Gemini
-model is `gemini-pro`.
+model is `synthetic-segment`.
 
 `limit` ticks become `http.Limits`: `dial` sets `connect` (0 selects 10 s) with
 request and idle 60 s, `handout` sets `request` (0 selects 60 s) with connect
@@ -303,8 +303,9 @@ described, and none may be hidden by weakening a gate.
    model's `dialLim` and the replay fails any other value. `limit_split` is
    still reported.
 9. `peer` outside `Connected`, `connect` outside `Resolved`, `seal` outside
-   `Dialing` and a second `handout` have no production path. They are outside
-   the explored steps and fail the replay when present.
+   `Dialing`, a second `handout` and a `close` before the `handout` have no
+   production path. They are outside the explored steps and fail the replay when
+   present.
 10. Operations after `release` are not executed (the storage is freed). The
     model's `Error`/`Ignored`/`Failed` after release map to `Released` and the
     owner handle (`inspect_ok` false).

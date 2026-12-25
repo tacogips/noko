@@ -30,11 +30,11 @@ all_five_rows_accept :: proc(t: ^testing.T) {
 		{.Anthropic, "/v1/messages"},
 		{.OpenRouter, "/api/v1/chat/completions"},
 		{.Cursor_Api, "/v0/agents"},
-		{.Gemini, "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"},
+		{.Gemini, "/v1beta/models/synthetic-segment:streamGenerateContent?alt=sse"},
 	}
 	for r in rows {
 		x := tgt(host_of(r.d), r.origin)
-		testing.expect_value(t, target_check(r.d, &x, "gemini-2.5-pro"), Denial.None)
+		testing.expect_value(t, target_check(r.d, &x, "synthetic-segment"), Denial.None)
 	}
 }
 
@@ -94,6 +94,26 @@ gemini_model_rules :: proc(t: ^testing.T) {
 	testing.expect(t, !model_valid(""))
 	testing.expect(t, !model_valid("a b"))
 	testing.expect(t, model_valid("a?b"))
+}
+
+// The expected segments are written out by hand, not produced by segment_is.
+@(test)
+a_gemini_segment_is_admitted_only_in_its_exact_encoding :: proc(t: ^testing.T) {
+	Row :: struct {
+		origin: string,
+		want:   Denial,
+	}
+	rows := [?]Row{
+		{"/v1beta/models/synthetic%2Fsegment%3A1:streamGenerateContent?alt=sse", .None},
+		{"/v1beta/models/synthetic%2Fsegment%3A2:streamGenerateContent?alt=sse", .Origin}, // another segment
+		{"/v1beta/models/synthetic%2fsegment%3a1:streamGenerateContent?alt=sse", .Origin}, // lower case escapes
+		{"/v1beta/models/synthetic%2Fsegment%3B1:streamGenerateContent?alt=sse", .Origin}, // wrong escape
+		{"/v1beta/models/synthetic/segment:1:streamGenerateContent?alt=sse", .Origin}, // not encoded
+	}
+	for row in rows {
+		x := tgt(host_of(.Gemini), row.origin)
+		testing.expect_value(t, target_check(.Gemini, &x, "synthetic/segment:1"), row.want)
+	}
 }
 
 @(test)

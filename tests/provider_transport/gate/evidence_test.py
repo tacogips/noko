@@ -5,11 +5,14 @@
 Standard library only. No build, replay or network step runs.
 """
 
+import contextlib
+import io
 import json
 import pathlib
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import common  # noqa: E402
@@ -134,6 +137,74 @@ class Publishes(common.Gate):
         return super().run(name, [sys.executable, "-c", "pass"], **kw)
 
 
+class Planned(common.Gate):
+    """The real gate with every command recorded and replaced: a compile leaves an
+    executable, the witness run leaves its traces, a test binary prints `said`."""
+
+    def __init__(self, logs, said, omit=()):
+        super().__init__(logs, {})
+        self.said, self.omit, self.plan = said, omit, []
+
+    def run(self, name, argv, **kw):
+        argv = [str(a) for a in argv]
+        self.plan.append((name, argv))
+        out = next((pathlib.Path(a[5:]) for a in argv if a.startswith("-out:")), None)
+        if out is not None:
+            out.write_text("#!/bin/sh\n")
+            out.chmod(0o700)
+        if "--out-itf" in argv:
+            directory = pathlib.Path(argv[argv.index("--out-itf") + 1]).parent
+            for trace in run.SLOT_RUNS:
+                if trace not in self.omit:
+                    (directory / f"{trace}.itf.json").write_text("{}")
+        said = self.said if name.startswith("native/test-") else "axiom audit ok"
+        return super().run(name, [sys.executable, "-c", "import sys; print(sys.argv[1])", said], **kw)
+
+
+def planned_native(said, omit=()):
+    with tempfile.TemporaryDirectory() as tmp:
+        base = pathlib.Path(tmp)
+        gate = Planned(base, said, omit)
+        traces = run.slot_model(gate, base)
+        run.native_tests(gate, base, traces)
+        return gate, traces
+
+
+class CommandPlan(unittest.TestCase):
+    PASSING = f"[INFO ] {run.WITNESS_MARK}\nFinished 90 tests in 3s. All tests were successful."
+
+    def test_one_compile_and_one_unfiltered_run_with_the_witness_per_mode(self):
+        gate, traces = planned_native(self.PASSING)
+        self.assertTrue(all(ok for _, ok, _, _ in gate.results), gate.results)
+        names = [name for name, _ in gate.plan]
+        self.assertLess(names.index("slot/quint-witnesses"), names.index(f"native/build-{common.MODES[0]}"))
+        compiles = [argv for _, argv in gate.plan if argv[0] == "odin"]
+        self.assertEqual(len(compiles), len(common.MODES))
+        wanted = ["build", "odin/providertransport", "-build-mode:test"]
+        self.assertEqual([argv[1:4] for argv in compiles], [wanted] * len(common.MODES))
+        for argv in compiles:
+            for flag in ("-vet", "-define:ODIN_TEST_THREADS=1", run.BAD_MEMORY_FATAL, f"-define:SLOT_TRACE_DIR={traces}"):
+                self.assertIn(flag, argv)
+        binaries = [a[5:] for argv in compiles for a in argv if a.startswith("-out:")]
+        runs = [argv for name, argv in gate.plan if name.startswith("native/test-")]
+        self.assertEqual(runs, [[binary] for binary in binaries])  # no selection: every test, once
+
+    def test_missing_witness_evidence_fails(self):
+        for said in ("Finished 90 tests in 3s.", self.PASSING + f"\n{run.WITNESS_MARK}", run.WITNESS_MARK):
+            gate, _ = planned_native(said)
+            failed = [name for name, ok, _, _ in gate.results if not ok]
+            self.assertEqual(failed, [f"native/test-{mode}" for mode in common.MODES], said)
+
+    def test_a_missing_trace_fails(self):
+        gate, _ = planned_native(self.PASSING, omit=("lost_job_claim_run",))
+        self.assertEqual([name for name, ok, _, _ in gate.results if not ok], ["slot/traces"])
+
+    def test_the_gate_and_the_test_name_the_same_runs(self):
+        source = (common.PKG / "launch_darwin_test.odin").read_text()
+        self.assertIn("[?]string{" + ", ".join(f'"{name}"' for name in run.SLOT_RUNS) + "}", source)
+        self.assertIn(f'testing.log(t, "{run.WITNESS_MARK}")', source)
+
+
 class MissingExecutable(unittest.TestCase):
     def test_a_zero_exit_without_an_executable_fails_the_build_step(self):
         for name in ("consumer/public-build-none", "control/trace-build"):
@@ -156,6 +227,160 @@ class MissingExecutable(unittest.TestCase):
                 gate.ok(name, "recorded")
             self.assertEqual(gate.finish(), 1)
             self.assertEqual([r[0] for r in gate.results if not r[1]], [wanted[0]])
+
+
+def scripted_step(outcomes, made, events=None):
+    """A step that writes a sentinel, then answers each wait from the script: an
+    exit status or an exception to raise. No process exists. events records each
+    wait in order with what else the caller records there."""
+
+    class Step:
+        pid = 4242
+        returncode = None
+
+        def __init__(self, argv, *, stdout, **_):
+            stdout.write(b"SENTINEL before the limit\n")
+            stdout.flush()
+            self.script = list(outcomes)
+            self.timeouts = []
+            made.append(self)
+
+        def wait(self, timeout=None):
+            self.timeouts.append(timeout)
+            if events is not None:
+                events.append(("wait", timeout))
+            outcome = self.script.pop(0)
+            if isinstance(outcome, BaseException):
+                raise outcome
+            self.returncode = outcome
+            return outcome
+
+    return Step
+
+
+def close_fails(events, refuse_append):
+    """open for the runner: the step's output closes for real and then reports a
+    failure. With refuse_append the later diagnosis cannot be written."""
+
+    class Closing:
+        def __init__(self, file):
+            self.file = file
+
+        def __enter__(self):
+            return self.file
+
+        def __exit__(self, *_):
+            self.file.close()
+            events.append("close")
+            raise OSError("raw detail")
+
+    def opened(path, mode="r", *args, **kwargs):
+        if mode == "wb":
+            return Closing(open(path, mode, *args, **kwargs))
+        if mode == "a" and refuse_append:
+            raise PermissionError("raw detail")
+        return open(path, mode, *args, **kwargs)
+
+    return opened
+
+
+class StepTimeout(unittest.TestCase):
+    def test_a_failed_close_of_the_output_leaves_the_step_supervised(self):
+        late = common.subprocess.TimeoutExpired("step", 1)
+        full, reap = common.STEP_TIMEOUT, common.REAP_TIMEOUT
+        kill = ("kill", 4242, common.signal.SIGKILL)
+        sentinel = b"SENTINEL before the limit\n"
+        timed = f"timed out after {full} s"
+        # waits, expect_fail, recorded status, events up to the close, diagnosis
+        rows = (
+            ([late, -9], None, "timeout(-9)", [("wait", full), kill, ("wait", reap)], timed, -9),
+            ([late, -9], ["SENTINEL"], "timeout(-9)", [("wait", full), kill, ("wait", reap)], timed, -9),
+            ([0], None, "error(0)", [("wait", full)], "failed after its start", 0),
+            ([3], ["SENTINEL"], "error(3)", [("wait", full)], "failed after its start", 3),
+        )
+
+        def unreadable(*_, **__):
+            raise PermissionError("raw detail")
+
+        for script, expect_fail, status, supervised, what, final in rows:
+            for fault in (None, "append", "read"):
+                with self.subTest(status=status, expect_fail=expect_fail, fault=fault), \
+                        tempfile.TemporaryDirectory() as tmp:
+                    made, events, printed = [], [], io.StringIO()
+                    gate = common.Gate(
+                        pathlib.Path(tmp), {}, spawn=scripted_step(script, made, events),
+                        killpg=lambda pid, sig: events.append(("kill", pid, sig)))
+                    broken_read = mock.patch.object(pathlib.Path, "read_text", unreadable) \
+                        if fault == "read" else contextlib.nullcontext()
+                    with mock.patch.object(common, "open", close_fails(events, fault == "append"), create=True), \
+                            broken_read, contextlib.redirect_stdout(printed):
+                        ok, text = gate.run(
+                            "slow/step", ["never-run"], expect_fail=expect_fail,
+                            check=lambda _: events.append("check") or "")
+                        finished = gate.finish()
+                    self.assertFalse(ok)
+                    self.assertEqual(finished, 1)
+                    self.assertEqual(events, supervised + ["close"])
+                    log = pathlib.Path(tmp) / "slow_step.log"
+                    self.assertEqual(gate.results, [("slow/step", False, status, log)])
+                    diagnosis = f"\ngate: {what}, errors: close OSError, final status {final}\n".encode()
+                    wanted = sentinel if fault == "append" else sentinel + diagnosis
+                    self.assertEqual(log.read_bytes(), wanted)
+                    self.assertEqual(text, "" if fault == "read" else wanted.decode())
+                    said = printed.getvalue()
+                    self.assertEqual("evidence not appended: PermissionError" in said, fault == "append")
+                    self.assertEqual("evidence not read: PermissionError" in said, fault == "read")
+                    for private in ("raw detail", "SENTINEL", "never-run"):
+                        self.assertNotIn(private, said)
+
+    def test_partial_output_the_diagnosis_and_the_status_survive_a_failed_wait(self):
+        late = common.subprocess.TimeoutExpired("step", 1)
+        full, reap = common.STEP_TIMEOUT, common.REAP_TIMEOUT
+        # name, waits, signal error, recorded status, wait bounds, signals, log evidence
+        rows = (
+            ("reaped at once", [late, -9], None, "timeout(-9)", [full, reap], 1, ["timed out"]),
+            ("reaped on the second attempt", [late, late, -9], None, "timeout(-9)",
+             [full, reap, reap], 2, ["timed out"]),
+            ("never reaped", [late, late, late], None, "timeout(unreaped)",
+             [full, reap, reap], 2, ["timed out"]),
+            ("signal refused", [late, -9], PermissionError, "timeout(-9)",
+             [full, reap], 1, ["signal PermissionError"]),
+            ("wait failed", [OSError(), -9], None, "error(-9)", [full, reap], 1, ["wait OSError"]),
+            ("reap failed", [late, OSError(), -9], None, "timeout(-9)",
+             [full, reap, reap], 2, ["reap OSError"]),
+        )
+        for row, script, signal_error, status, bounds, kills, evidence_texts in rows:
+            for expect_fail in (None, ["SENTINEL"]):
+                with self.subTest(row=row, expect_fail=expect_fail), tempfile.TemporaryDirectory() as tmp:
+                    made, signals = [], []
+
+                    def killpg(pid, sig):
+                        signals.append((pid, sig))
+                        if signal_error is not None:
+                            raise signal_error()
+
+                    gate = common.Gate(pathlib.Path(tmp), {}, spawn=scripted_step(script, made), killpg=killpg)
+                    ok, text = gate.run("slow/step", ["never-run"], expect_fail=expect_fail)
+                    self.assertFalse(ok)
+                    self.assertIn("SENTINEL before the limit", text)
+                    for said in evidence_texts:
+                        self.assertIn(said, text)
+                    self.assertIn(f"final status {status[status.index('(') + 1:-1]}", text)
+                    name, passed, recorded, log = gate.results[0]
+                    self.assertEqual((name, passed, recorded), ("slow/step", False, status))
+                    self.assertEqual(log.read_text(), text)
+                    self.assertEqual(made[0].timeouts, bounds)
+                    self.assertEqual(signals, [(4242, common.signal.SIGKILL)] * kills)
+                    self.assertEqual(gate.finish(), 1)
+
+    def test_a_refused_start_is_not_a_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gate = common.Gate(pathlib.Path(tmp), {})
+            ok, text = gate.run("absent/step", [pathlib.Path(tmp) / "no-such-program"], expect_fail=["could not run"])
+            self.assertFalse(ok)
+            self.assertEqual(text, "")
+            self.assertEqual(gate.results[0][2], "unstarted")
+            self.assertIn("could not run: FileNotFoundError", gate.results[0][3].read_text())
 
 
 class GateReplay(unittest.TestCase):

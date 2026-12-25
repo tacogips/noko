@@ -614,7 +614,10 @@ launch_reserve :: proc(st: ^State, end_ns: i64, gen: u64) -> Op {
 	if ODIN_TEST == false {
 		if sync.atomic_load(&entry_ran) == 0 || !privilege_plain() { return .Failed }
 	}
-	if sync.atomic_load(&s.poisoned) != 0 { return .Failed }
+	if sync.atomic_load(&s.poisoned) != 0 {
+		_ = trust_slot_reap(s) // never admits, it disposes a job that finished late
+		return .Failed
+	}
 	if sync.atomic_load(&s.busy) != 0 && !trust_slot_reap(s) { return .Failed }
 	if _, won := sync.atomic_compare_exchange_strong(&s.busy, 0, 1); !won { return .Failed }
 

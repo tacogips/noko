@@ -21,6 +21,16 @@ Probes :: struct {
 	delay_from:  int, // first revoked call that sleeps, zero sleeps on all
 	cancel_from: int, // first cancelled call that answers true, zero never
 	revoke_from: int, // first revoked call that answers true, zero never
+	nested:      ^State, // the revoked callback enters it again with an empty buffer
+	nested_write:   bool,
+	nested_refused: bool,
+	nested_busy:    bool, // the owner's flag right after the nested call returned
+}
+
+@(private = "file")
+empty_call :: proc(st: ^State, write: bool) -> (int, http.Io_Status) {
+	if write { return conn_write(st, nil) }
+	return conn_read(st, nil)
 }
 
 @(private = "file")
@@ -33,6 +43,11 @@ p_cancelled :: proc(ctx: rawptr) -> bool {
 p_revoked :: proc(ctx: rawptr) -> bool {
 	p := (^Probes)(ctx)
 	p.revoked += 1
+	if st := p.nested; st != nil {
+		n, status := empty_call(st, p.nested_write)
+		p.nested_refused = n == 0 && status == .Error
+		p.nested_busy = st.busy
+	}
 	if p.delay_ms > 0 && p.revoked >= p.delay_from { time.sleep(time.Duration(p.delay_ms) * time.Millisecond) }
 	return p.revoke_from > 0 && p.revoked >= p.revoke_from
 }
@@ -601,6 +616,51 @@ reentrant_now_and_fired_never_probe :: proc(t: ^testing.T) {
 		testing.expect_value(t, p.cancelled + p.revoked, 0)
 		st.busy = false
 		release(&h)
+	}
+}
+
+// An empty buffer performs no I/O and no check, and it must not strand the
+// session as busy: close and release still work and nothing stays allocated.
+@(test)
+an_empty_buffer_leaves_the_session_usable :: proc(t: ^testing.T) {
+	for write in ([?]bool{false, true}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		p: Probes
+		// lifetime: p and track belong to this iteration and outlive release.
+		h, st, ok := open_checked(&p, 90_000, mem.tracking_allocator(&track))
+		if !testing.expect(t, ok) { return }
+		defer release(&h) // a second release of a nil handle does nothing
+		st.sess.stage = .Secure
+		n, status := empty_call(st, write)
+		testing.expect_value(t, n, 0)
+		testing.expect_value(t, status, http.Io_Status.Error)
+		testing.expect(t, !st.busy && !st.facts.reentry)
+		testing.expect_value(t, st.sess.fault, Fault.None)
+		testing.expect_value(t, p.cancelled + p.revoked, 0)
+		conn_close(st)
+		testing.expect(t, st.closed)
+		release(&h)
+		testing.expect(t, h == nil)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+}
+
+@(test)
+a_nested_empty_call_is_refused_and_keeps_the_owner_busy :: proc(t: ^testing.T) {
+	for write in ([?]bool{false, true}) {
+		p: Probes
+		h, st := open_secure(t, &p)
+		if h == nil { return }
+		defer release(&h)
+		p.nested, p.nested_write = st, write
+		_ = conn_now(st) // the owner: it runs the callbacks while busy
+		p.nested = nil
+		testing.expect(t, p.nested_refused)
+		testing.expect(t, p.nested_busy, "the nested call cleared the owner's busy flag")
+		testing.expect(t, !st.busy && st.facts.reentry)
+		testing.expect_value(t, st.sess.fault, Fault.Policy)
 	}
 }
 

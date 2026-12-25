@@ -545,8 +545,8 @@ and rules above are enough to write the code.
      near `odin/operator/tests/check.py:92` too.
 7. Write `Gate.qnt` and the replay test. Run the model with
    `quint test --backend rust --match _run$ --seed=12345 --out-itf`, then
-   `raven quint simulate Gate.qnt safe 2000 12 12345`, as in `slot_ownership` of
-   `tests/provider_transport/gate/run.py:129`.
+   `raven quint simulate Gate.qnt safe 2000 12 12345`, as in `slot_controls` of
+   `tests/provider_transport/gate/run.py`.
 8. Update the provider transport gate. Remove no file and no unrelated check.
    - `check.py`: only `odin/publicturns` may name `providertransport`. Keep the
      ban for all other packages and the check of the constant in `httpturns`.

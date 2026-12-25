@@ -14,6 +14,7 @@ the network beyond 127.0.0.1, the system trust store, user files or live DNS.
 
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -28,7 +29,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from fixture import (  # noqa: E402
-    BODY_LIMIT, LOOPBACK, MAX_CONNECTIONS, MAX_TIMING_S, MAX_TRICKLE_BYTES, Expect, Fixture, FixtureError,
+    BODY_LIMIT, LOOPBACK, MAX_CONNECTIONS, MAX_TIMING_S, MAX_TRICKLE_BYTES, OVERFLOW_SAMPLES, Expect, Fixture, FixtureError,
     OK_HEAD, ObservationError, Timing, encode_chunk,
 )
 from pki import DOMAIN, REDIRECT_DOMAIN, WRONG_DOMAIN, Pki  # noqa: E402
@@ -619,15 +620,61 @@ def case_redirect(c):
         check("unexpected_connection" in fx.evaluate(), "second dial flagged")
 
 
+class StubArrival:
+    """An accepted socket that only records its close."""
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def dial_past_the_bound(fx):
+    """Real dials that fill the served and the sampled records."""
+    kept = MAX_CONNECTIONS + OVERFLOW_SAMPLES
+    for _ in range(kept):
+        raw = socket.create_connection((LOOPBACK, fx.port), CONNECT_S)
+        raw.close()
+    check(fx.wait_accepted(kept, WAIT_S), "all dials counted")
+    check(fx.wait_connection(kept, WAIT_S), "the last sample is recorded")
+
+
 def case_bounded_connections(c):
-    with Fixture(c.pki, "ok_stream") as fx:
-        for _ in range(MAX_CONNECTIONS + 2):
-            raw = socket.create_connection((LOOPBACK, fx.port), CONNECT_S)
-            raw.close()
-        check(fx.wait_accepted(MAX_CONNECTIONS + 2, WAIT_S), "all dials counted")
+    many = 500
+    with Fixture(c.pki, "ok_stream", expect=Expect.for_body(BODY)) as fx:
+        dial_past_the_bound(fx)
+        workers = len(fx._threads)
+        extra = [StubArrival() for _ in range(many)]
+        for arrival in extra:
+            fx._on_accept(arrival, (LOOPBACK, 40000))
+        check(all(x.closed for x in extra), "an arrival past the samples was not closed at once")
+        check(workers == MAX_CONNECTIONS and len(fx._threads) == workers, "arrivals past the bound started workers")
         obs = fx.finish()
-        overflow = [x for x in obs["connections"] if x["overflow"]]
-        check(len(overflow) == 2, "connections past the bound are refused")
+        total = MAX_CONNECTIONS + OVERFLOW_SAMPLES + many
+        check(obs["accepted"] == total and obs["omitted"] == many, "arrivals were not counted exactly")
+        check(len(obs["connections"]) == MAX_CONNECTIONS + OVERFLOW_SAMPLES, "record storage grew")
+        check(len(fx._recs) == MAX_CONNECTIONS + OVERFLOW_SAMPLES, "record storage grew")
+        check(len(json.dumps(obs)) < 16 * 1024, "the snapshot grew with the arrivals")
+        overflow = sorted(x["index"] for x in obs["connections"] if x["overflow"])
+        check(overflow == [MAX_CONNECTIONS + 1, MAX_CONNECTIONS + 2], "both detailed samples are kept")
+        check("unexpected_connection" in fx.evaluate(), "extra dials flagged")
+    # A foreign peer past the bound is still refused and still fails the evidence.
+    fx = Fixture(c.pki, "ok_stream")
+    fx.start()
+    try:
+        dial_past_the_bound(fx)
+        foreign = StubArrival()
+        fx._on_accept(foreign, ("192.0.2.1", 40000))
+        check(foreign.closed and fx.snapshot()["omitted"] == 1, "the foreign arrival was kept open or recorded")
+    finally:
+        fx.stop()
+    try:
+        fx.observations()
+    except ObservationError as exc:
+        check("non_loopback_peer" in str(exc), "the foreign peer was not reported")
+    else:
+        raise Fail("evidence with a foreign peer was readable")
 
 
 def case_fail_closed(c):

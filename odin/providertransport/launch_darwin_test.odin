@@ -1724,6 +1724,234 @@ a_lost_retained_child_poisons_and_latches :: proc(t: ^testing.T) {
 	testing.expect_value(t, slot.busy, u32(1))
 }
 
+// How a lost child meets the job its owner gave up on.
+@(private = "file")
+Loss :: enum u8 {
+	Before_Finish_Then_Supervise, // the worker finishes after the loss
+	Before_Finish_Then_Reserve,   // and a later refused reservation services it
+	After_Finish,                 // the worker had finished when the loss showed
+}
+
+@(private = "file")
+await_worker :: proc(slot: ^Trust_Slot, bound_ns: i64) -> bool {
+	end := tick_ns() + bound_ns
+	for sync.atomic_load(&slot.job.done) == 0 {
+		if tick_ns() >= end { return false }
+		_ = c_poll(nil, 0, 1)
+	}
+	return true
+}
+
+// The synthetic lost PID. It is no child of this process.
+@(private = "file")
+LOST_PID :: c.int(1)
+
+// Where PID 1 may stand in for the child of an abandoned launch without hiding a
+// real one: the owner gave up a job the worker has not handed back, both PID
+// fields are empty, ownership is not lost and this launch recorded its exact
+// reap. Admission resets the timing and an idle drain records no reap, so a zero
+// reap_ns is no evidence. It waits and signals nothing. Caller holds slot.mu.
+@(private = "file")
+sentinel_ready_locked :: proc(slot: ^Trust_Slot, child: c.int) -> bool {
+	return child > 0 && slot.live == 0 && slot.retained == 0 && sync.atomic_load(&slot.poisoned) == 0 &&
+		slot.job_retained && sync.atomic_load(&slot.job.state) != JOB_IDLE && slot.timing.reap_ns > 0
+}
+
+@(private = "file")
+sentinel_ready :: proc(slot: ^Trust_Slot, child: c.int) -> bool {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return sentinel_ready_locked(slot, child)
+}
+
+// Checks and installs in one critical section, so a worker transition between an
+// earlier check and this write cannot be overwritten.
+@(private = "file")
+install_lost_sentinel :: proc(slot: ^Trust_Slot, child: c.int) -> bool {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	if !sentinel_ready_locked(slot, child) { return false }
+	slot.retained = LOST_PID
+	return true
+}
+
+// The repeat probe: only on a latched loss with the job handed back and no PID.
+@(private = "file")
+install_repeat_sentinel :: proc(slot: ^Trust_Slot) -> bool {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	if slot.live != 0 || slot.retained != 0 || sync.atomic_load(&slot.poisoned) == 0 || sync.atomic_load(&slot.job.state) != JOB_IDLE { return false }
+	slot.retained = LOST_PID
+	return true
+}
+
+// Clears only what the repeat probe installed.
+@(private = "file")
+clear_repeat_sentinel :: proc(slot: ^Trust_Slot) {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	if slot.retained == LOST_PID { slot.retained = 0 }
+}
+
+@(private = "file")
+retained_of :: proc(slot: ^Trust_Slot) -> c.int {
+	sync.mutex_lock(&slot.mu)
+	defer sync.mutex_unlock(&slot.mu)
+	return slot.retained
+}
+
+@(private = "file")
+open_fd :: proc(fd: c.int) -> bool { return c_fcntl(fd, F_GETFD, 0) >= 0 }
+
+@(private = "file")
+lost_job_case :: proc(t: ^testing.T, slot: ^Trust_Slot, fx: ^Fx, loss: Loss) {
+	sync.atomic_store(&slot.job.held[.After_Spawn], 1)
+	ctl := Ctl{cancel_spawned = slot}
+	h, _, ok := open_slot(t, &ctl, slot, fx)
+	if !ok { return }
+	defer release(&h)
+	// The worker is held with its socket, so the cancelled owner misses its
+	// bound and leaves the job behind. Its child is drained first.
+	if !testing.expect_value(t, reserve(h, LIM), Reserve_Status.Cancelled) { return }
+	fd := sync.atomic_load(&slot.job.sock)
+	if !testing.expect(t, fd >= 0 && open_fd(fd), "the held worker owns no socket") { return }
+	// The abandoning drain must have reaped the child itself. A diagnostic wait
+	// here would consume that reap. A miss returns with every owner in place for
+	// the deferred release and disposal.
+	if !testing.expect(t, sentinel_ready(slot, ctl.spawned_pid), "the cancelled owner did not reap its child") { return }
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	if loss == .After_Finish {
+		sync.atomic_store(&slot.job.held[.After_Spawn], 0)
+		if !testing.expect(t, await_worker(slot, SECOND_NS)) { return }
+	}
+
+	// PID 1 is not our child: the exact wait reports ECHILD and signals nothing.
+	if !testing.expect(t, install_lost_sentinel(slot, ctl.spawned_pid), "a real owner would be overwritten") { return }
+	testing.expect(t, !trust_slot_reap(slot))
+	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(1))
+	testing.expect_value(t, retained_of(slot), c.int(0))
+
+	if loss != .After_Finish {
+		// An active worker is never taken.
+		testing.expect(t, sync.atomic_load(&slot.job.state) != JOB_IDLE)
+		testing.expect(t, open_fd(fd))
+		sync.atomic_store(&slot.job.held[.After_Spawn], 0)
+		if !testing.expect(t, await_worker(slot, SECOND_NS)) { return }
+	}
+
+	if loss == .Before_Finish_Then_Reserve {
+		later_ctl: Ctl
+		later, _, opened := open_slot(t, &later_ctl, slot, fx)
+		if !opened { return }
+		testing.expect_value(t, reserve(later, LIM), Reserve_Status.Launch_Failed)
+		release(&later)
+	} else if loss == .Before_Finish_Then_Supervise {
+		testing.expect(t, !trust_slot_reap(slot))
+	}
+
+	// Joined and closed once: the job is idle and the descriptor is free.
+	testing.expect_value(t, sync.atomic_load(&slot.job.state), JOB_IDLE)
+	testing.expect(t, slot.job.thread == nil)
+	testing.expect(t, !open_fd(fd))
+	// Whoever takes the number next keeps it through a second supervision.
+	next := c_fcntl(0, F_DUPFD_CLOEXEC, fd)
+	if !testing.expect_value(t, next, fd) {
+		if next >= 0 { _ = c_close(next) }
+		return
+	}
+	defer _ = c_close(next)
+
+	// A lost PID is never waited again: a wait would report ECHILD and clear it.
+	if !testing.expect(t, install_repeat_sentinel(slot), "the job is not handed back after a loss") { return }
+	testing.expect(t, !trust_slot_reap(slot))
+	testing.expect_value(t, retained_of(slot), LOST_PID)
+	clear_repeat_sentinel(slot)
+	testing.expect(t, open_fd(next))
+	testing.expect_value(t, sync.atomic_load(&slot.busy), u32(1))
+	testing.expect_value(t, sync.atomic_load(&slot.violation), u32(1))
+	testing.expect_value(t, sync.atomic_load(&slot.poisoned), u32(1))
+
+	// No admission afterwards.
+	launches := sync.atomic_load(&fx.launches)
+	again_ctl: Ctl
+	again, _, opened := open_slot(t, &again_ctl, slot, fx)
+	if !opened { return }
+	testing.expect_value(t, reserve(again, LIM), Reserve_Status.Launch_Failed)
+	release(&again)
+	testing.expect_value(t, sync.atomic_load(&fx.launches), launches)
+}
+
+// No process stands behind these slots. Every refusal leaves the owners as they
+// were, records no signal or reap, and the retained identity is still disposed of
+// by its own exact wait.
+@(test)
+a_lost_sentinel_never_replaces_a_real_owner :: proc(t: ^testing.T) {
+	Miss :: enum u8 {None, Retained_Child, Live_Child, No_Reap, No_Child_Seen, Poisoned, Idle_Job, Owned_Job}
+	for miss in Miss {
+		slot: Trust_Slot
+		slot.busy, slot.job_retained, slot.job.state, slot.timing.reap_ns = 1, true, JOB_STARTING, 7
+		child := SCRIPTED_PID
+		switch miss {
+		case .None:
+		case .Retained_Child: slot.retained = SCRIPTED_PID
+		case .Live_Child:     slot.live = SCRIPTED_PID
+		case .No_Reap:        slot.timing.reap_ns = 0
+		case .No_Child_Seen:  child = 0
+		case .Poisoned:       slot.poisoned = 1
+		case .Idle_Job:       slot.job.state = JOB_IDLE
+		case .Owned_Job:      slot.job_retained = false
+		}
+		live, retained, reap_ns := slot.live, slot.retained, slot.timing.reap_ns
+		want := miss == .None
+		testing.expect_value(t, sentinel_ready(&slot, child), want)
+		testing.expect_value(t, install_lost_sentinel(&slot, child), want)
+		testing.expect_value(t, slot.live, live)
+		testing.expect_value(t, slot.retained, LOST_PID if want else retained)
+		testing.expect_value(t, slot.timing.reap_ns, reap_ns)
+		testing.expect_value(t, slot.timing.kill_ns, i64(0))
+		if miss == .Retained_Child {
+			slot.job.state, slot.job_retained = JOB_IDLE, false
+			script := [1]Wait_Outcome{.Exact}
+			r := Dispose_Record{script = script[:], pids = {SCRIPTED_PID, SCRIPTED_PID}}
+			testing.expect(t, dispose_with(&slot, scripted_ops(&r)))
+			testing.expect_value(t, r.waits, 1)
+			testing.expect_value(t, r.kills, 0)
+			testing.expect(t, !r.bad)
+			testing.expect_value(t, slot.retained, c.int(0))
+			testing.expect_value(t, slot.busy, u32(0))
+		}
+	}
+	Repeat :: enum u8 {None, Retained_Child, Live_Child, Not_Poisoned, Busy_Job}
+	for miss in Repeat {
+		slot: Trust_Slot
+		slot.poisoned = 1
+		switch miss {
+		case .None:
+		case .Retained_Child: slot.retained = SCRIPTED_PID
+		case .Live_Child:     slot.live = SCRIPTED_PID
+		case .Not_Poisoned:   slot.poisoned = 0
+		case .Busy_Job:       slot.job.state = JOB_STARTING
+		}
+		retained := slot.retained
+		want := miss == .None
+		testing.expect_value(t, install_repeat_sentinel(&slot), want)
+		testing.expect_value(t, slot.retained, LOST_PID if want else retained)
+		clear_repeat_sentinel(&slot)
+		testing.expect_value(t, slot.retained, c.int(0) if want else retained)
+	}
+}
+
+@(test)
+a_lost_child_still_releases_the_job_its_owner_left :: proc(t: ^testing.T) {
+	@(static) slots: [len(Loss)]Trust_Slot
+	for loss in Loss {
+		slot := &slots[int(loss)]
+		fx: Fx
+		defer dispose_slot(t, slot)
+		lost_job_case(t, slot, &fx, loss)
+	}
+}
+
 // Witness replay. The gate passes the directory of freshly generated ITF
 // traces. Without it the test is not built, so it never passes vacuously.
 SLOT_TRACE_DIR :: #config(SLOT_TRACE_DIR, "")
@@ -1767,7 +1995,7 @@ when SLOT_TRACE_DIR != "" {
 	slot_witnesses_replay_through_production :: proc(t: ^testing.T) {
 		seen := make(map[string]bool)
 		defer delete(seen)
-		for name in ([?]string{"dual_drain_run", "active_supervise_run", "teardown_miss_run", "echild_run", "retained_pid_reap_run", "retained_pid_lost_run"}) {
+		for name in ([?]string{"dual_drain_run", "active_supervise_run", "teardown_miss_run", "echild_run", "retained_pid_reap_run", "retained_pid_lost_run", "lost_job_claim_run"}) {
 			path := strings.concatenate({SLOT_TRACE_DIR, "/", name, ".itf.json"}, context.temp_allocator)
 			data, read_err := os.read_entire_file(path, context.allocator)
 			defer delete(data)
@@ -1784,6 +2012,8 @@ when SLOT_TRACE_DIR != "" {
 		for outcome in ([?]string{"Idle", "Reaped", "Poison", "Retain", "Wait", "Claim", "Refuse", "Free", "Held", "Latch", "Keep"}) {
 			testing.expect(t, seen[outcome], outcome)
 		}
+		// The gate runs this once with every other test and requires this line.
+		testing.log(t, "slot witness replay completed")
 	}
 }
 

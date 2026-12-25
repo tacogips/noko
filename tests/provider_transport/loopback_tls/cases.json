@@ -40,7 +40,7 @@
   "cases": [
     {"name": "valid_openai", "scenario": "ok_stream", "dest": "openai", "resp_status": 200},
     {"name": "valid_anthropic", "scenario": "ok_stream", "dest": "anthropic", "resp_status": 200},
-    {"name": "valid_gemini", "scenario": "ok_stream", "dest": "gemini", "model": "gemini-2.5-flash", "resp_status": 200},
+    {"name": "valid_gemini", "scenario": "ok_stream", "dest": "gemini", "model": "synthetic-segment-1", "resp_status": 200},
     {"name": "valid_openrouter", "scenario": "ok_stream", "dest": "openrouter", "resp_status": 200},
     {"name": "valid_cursor", "scenario": "ok_stream", "dest": "cursor", "resp_status": 200},
     {"name": "wrong_san", "scenario": "wrong_san", "check": "refused", "err": "Tls_Validation", "phase": "Handshake", "fault": "Tls_Validation", "writes": "none"},

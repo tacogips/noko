@@ -608,8 +608,16 @@ a_stopped_turn_never_opens_a_session_behind_a_held_gate :: proc(t: ^testing.T) {
 		now:            u64,
 		want:           http.Error,
 	}
-	for row in ([]Row{{1, 0, 1000, .Cancelled}, {0, 1, 1000, .Cancelled}, {0, 0, 100_000, .Timeout}}) {
+	rows := []Row{{1, 0, 1000, .Cancelled}, {0, 1, 1000, .Cancelled}, {0, 0, 100_000, .Timeout}}
+	for row in rows {
 		g: Gate
+		rig_reset(&g)
+		f := side_new(2)
+		f.cancel, f.revoke, f.now = row.cancel, row.revoke, row.now
+		turn(&g, &f)
+		testing.expect_value(t, f.fail.err, row.want)
+		testing.expect_value(t, f.opens, u32(0))
+		testing.expect_value(t, sync.atomic_load(&g.holder), u64(0)) // a free gate stays free
 		testing.expect(t, gate_try(&g, 99))
 		rig_reset(&g)
 		s := side_new(1)
@@ -652,9 +660,15 @@ a_deadline_past_the_signed_range_is_refused_before_open :: proc(t: ^testing.T) {
 GATE_TRACE_DIR :: #config(GATE_TRACE_DIR, "")
 
 @(private = "file")
+Stop_Source :: enum u8 {Cancel, Revoke, Deadline}
+
+@(private = "file")
+STOPPED_AS := [Stop_Source]Wait{.Cancel = .Cancelled, .Revoke = .Revoked, .Deadline = .Expired}
+
+@(private = "file")
 replay_witnesses :: proc(t: ^testing.T) {
-	tries, refused, foreign_release, released: int
-	for name in ([?]string{"both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run", "unreserve_miss_run"}) {
+	tries, refused, foreign_release, released, stopped_free, stopped_held: int
+	for name in ([?]string{"both_run", "stop_wait_run", "stop_free_run", "dial_fail_run", "retained_run", "late_release_run", "unreserve_miss_run"}) {
 		path := strings.concatenate({GATE_TRACE_DIR, "/", name, ".itf.json"}, context.temp_allocator)
 		data, read_err := os.read_entire_file(path, context.allocator)
 		defer delete(data)
@@ -675,6 +689,25 @@ replay_witnesses :: proc(t: ^testing.T) {
 			want := string(obs["out"].(json.String)) == "true"
 			got: bool
 			switch kind {
+			case "stopped":
+				// The real wait and the real turn, once per stop source.
+				before := sync.atomic_load(&g.holder)
+				stopped_free += int(before == 0)
+				stopped_held += int(before != 0)
+				for source in Stop_Source {
+					s := side_new(u32(id))
+					switch source {
+					case .Cancel:   s.cancel = 1
+					case .Revoke:   s.revoke = 1
+					case .Deadline: s.now = s.deadline
+					}
+					rig_reset(&g)
+					waited, w := gate_wait(&g, control_of(&s))
+					testing.expectf(t, waited == 0 && w == STOPPED_AS[source], "%s step %d %v: %d %v", name, i, source, waited, w)
+					turn(&g, &s)
+					testing.expectf(t, s.opens == 0, "%s step %d %v: a stopped turn opened", name, i, source)
+				}
+				got = false
 			case "try":
 				got = gate_try(&g, id)
 				tries += 1
@@ -694,6 +727,7 @@ replay_witnesses :: proc(t: ^testing.T) {
 	}
 	// The witnesses must have exercised every outcome.
 	testing.expect(t, tries > 0 && refused > 0 && released > 0 && foreign_release > 0)
+	testing.expect(t, stopped_free > 0 && stopped_held > 0)
 }
 
 when GATE_TRACE_DIR != "" {

@@ -143,6 +143,10 @@ run_armed :: proc(h: Host, bound_run: Bound_Run, req: Request, plan: ^fr.Plan, b
 	defer mem.zero_explicit(raw_data(secret[:]), len(secret))
 	start := h.now_ms(h.ctx)
 	n, ok := h.secret(h.ctx, req.credential_fd, secret[:], start + req.deadline_ms)
+	// A stop that arrived with or just after the key still prevents the run.
+	if ok && h.stopped(h.ctx) {
+		return {a = a}, .Cancelled
+	}
 	if !ok {
 		if h.stopped(h.ctx) {
 			return {a = a}, .Cancelled
@@ -175,9 +179,52 @@ host_fd_open :: proc(ctx: rawptr, fd: i32) -> bool {
 	return posix.fcntl(posix.FD(fd), .GETFD) >= 0
 }
 
+// The one owner of the descriptors the process inherited. Only the command
+// thread writes it. Workers poll `revoke` during the run, and it is closed
+// after execute returned, which is after they were joined.
+@(private)
+Native :: struct {
+	credential: i32, // negative once closed, or never inherited
+	revoke:     httpturns.Fd_Probe, // negative without a revocation pipe
+	stopped:    bool, // latched: a signal or a revocation
+}
+
+// Takes ownership before anything else is opened, so a number that was not
+// inherited is never closed later.
+@(private)
+native_claim :: proc(tail: []string) -> Native {
+	n := Native{credential = -1, revoke = {fd = -1}}
+	req, ok := decide(tail)
+	if !ok || req.help {
+		return n
+	}
+	if host_fd_open(nil, req.credential_fd) {
+		n.credential = req.credential_fd
+	}
+	if req.revoke_fd >= 0 && host_fd_open(nil, req.revoke_fd) {
+		n.revoke.fd = c.int(req.revoke_fd)
+	}
+	return n
+}
+
+@(private)
+native_release :: proc(n: ^Native) {
+	if n.credential >= 0 {
+		posix.close(posix.FD(n.credential))
+		n.credential = -1
+	}
+	httpturns.fd_close(&n.revoke)
+}
+
+// Also the poll callback of the credential read, so a signal or a revocation
+// ends the wait for a writer that sends nothing.
 @(private)
 host_stopped :: proc(ctx: rawptr) -> bool {
-	return fr.native_signalled()
+	n := (^Native)(ctx)
+	if !n.stopped && (fr.native_signalled() || (n.revoke.fd >= 0 && httpturns.fd_revoked(&n.revoke))) {
+		n.stopped = true
+	}
+	return n.stopped
 }
 
 @(private)
@@ -187,8 +234,12 @@ host_now :: proc(ctx: rawptr) -> u64 {
 
 @(private)
 host_secret :: proc(ctx: rawptr, fd: i32, buf: []u8, deadline_ms: u64) -> (n: int, ok: bool) {
-	n, ok = httpturns.read_credential(c.int(fd), buf, nil, host_stopped, host_now, deadline_ms)
+	owner := (^Native)(ctx)
+	n, ok = httpturns.read_credential(c.int(fd), buf, ctx, host_stopped, host_now, deadline_ms)
 	posix.close(posix.FD(fd))
+	if owner.credential == fd {
+		owner.credential = -1
+	}
 	return n, ok
 }
 
@@ -197,23 +248,22 @@ host_never_revoked :: proc(ctx: rawptr) -> bool {
 	return false
 }
 
-// lifetime: the probe is on this frame, which outlives every worker. Workers
-// only poll the descriptor, and it is closed after they were joined.
+// lifetime: the Native of ctx is on the frame of the command, which outlives
+// every worker. Workers only poll its revocation descriptor.
 @(private)
 host_run_bound :: proc(ctx: rawptr, plan: ^fr.Plan, bound: ^Bound, cfg: fr.Run_Config, g: Grant, credential: string, revoke_fd: i32, a: mem.Allocator) -> fr.Run_Result {
-	probe := httpturns.Fd_Probe{fd = c.int(revoke_fd)}
-	defer httpturns.fd_close(&probe)
 	revoke := httpturns.Revoke{revoked = host_never_revoked}
 	if revoke_fd >= 0 {
-		revoke = {ctx = &probe, revoked = httpturns.fd_revoked}
+		revoke = {ctx = &(^Native)(ctx).revoke, revoked = httpturns.fd_revoked}
 	}
 	return run_native_bound(plan, bound, cfg, g, credential, revoke, a)
 }
 
-// `tail` is argv after `workflow run`.
-process_main :: proc(tail: []string) -> int {
-	fr.native_ignore_sigpipe()
-	h := Host {
+// lifetime: n is the caller's and outlives every use of the table.
+@(private)
+native_host :: proc(n: ^Native) -> Host {
+	return Host {
+		ctx      = n,
 		snapshot = proc(ctx: rawptr, path: string, a: mem.Allocator) -> fr.Snapshot { return fr.native_snapshot(path, a) },
 		write    = proc(ctx: rawptr, stream: fr.Stream, data: string) -> bool { return fr.native_write(stream, data) },
 		check    = host_check,
@@ -224,5 +274,12 @@ process_main :: proc(tail: []string) -> int {
 		stopped  = host_stopped,
 		now_ms   = host_now,
 	}
-	return execute_with(tail, h, host_run_bound, context.allocator)
+}
+
+// `tail` is argv after `workflow run`.
+process_main :: proc(tail: []string) -> int {
+	fr.native_ignore_sigpipe()
+	native := native_claim(tail)
+	defer native_release(&native)
+	return execute_with(tail, native_host(&native), host_run_bound, context.allocator)
 }

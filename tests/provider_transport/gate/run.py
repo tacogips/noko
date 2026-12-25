@@ -18,6 +18,7 @@ open until the independent review, and the readiness flags stay false.
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -63,9 +64,9 @@ def deps(g, name, entry, *rules, expect=None, defines=()):
 def required_results():
     """What every selected mode must have recorded. A step that was skipped because
     an earlier one failed then fails under its own name."""
-    names = ["control/trace-build", "control/trace-marker-seen"]
+    names = ["control/trace-build", "control/trace-marker-seen", "slot/traces", "control/slot-production-mutant"]
     for mode in MODES:
-        names += [f"consumer/public-build-{mode}", f"consumer/public-run-{mode}", f"cli/build-{mode}",
+        names += [f"native/build-{mode}", f"native/test-{mode}", f"consumer/public-build-{mode}", f"consumer/public-run-{mode}", f"cli/build-{mode}",
                   f"native/linkage-noko-{mode}", f"native/linkage-public-{mode}"]
     return names
 
@@ -108,11 +109,35 @@ def dependency_steps(g):
     deps(g, "control/deps-forbidden-present", "odin/providertransport", ("forbid", HTTP), expect=[f"forbidden {HTTP}"])
 
 
-def native_tests(g, work):
+def mode_flags(mode):
+    return check_modes.plain() if mode == "none" else [check_modes.tool()]
+
+
+def test_build(g, name, package, mode, out, traces):
+    """One test binary with the witness replay in it. A failed compile is its own
+    failure and nothing is run from it."""
+    argv = ["odin", "build", package, "-build-mode:test", VET, *mode_flags(mode), "-define:ODIN_TEST_THREADS=1",
+            BAD_MEMORY_FATAL, f"-define:SLOT_TRACE_DIR={traces}", f"-out:{out}"]
+    pathlib.Path(out).unlink(missing_ok=True)
+    ok, _ = g.run(name, argv, check=artifact_problem(out))
+    return ok
+
+
+def native_evidence(text):
+    """The unfiltered run: every test, and the witness replay exactly once."""
+    ran = re.search(r"Finished (\d+) tests?", text)
+    if not ran or int(ran.group(1)) < 2:
+        return "the native tests did not run"
+    seen = text.count(WITNESS_MARK)
+    return "" if seen == 1 else f"witness replay evidence seen {seen} times"
+
+
+def native_tests(g, work, traces):
+    """Needs the traces of slot_model. One compile and one run per mode."""
     for mode in MODES:
-        argv = ["odin", "test", "odin/providertransport", VET, "-define:ODIN_TEST_THREADS=1", BAD_MEMORY_FATAL, "-out:" + str(work / f"pt-test-{mode}")]
-        argv[4:4] = check_modes.plain() if mode == "none" else [check_modes.tool()]
-        g.run(f"native/test-{mode}", argv)
+        out = work / f"pt-test-{mode}"
+        if test_build(g, f"native/build-{mode}", "odin/providertransport", mode, out, traces):
+            g.run(f"native/test-{mode}", [out], check=native_evidence)
 
 
 def proofs(g, work):
@@ -131,38 +156,66 @@ def proofs(g, work):
         return
     (ctl / "Session.qnt").write_text(qnt[:-1] + "\n  val gate_broken = false\n}\n")
     g.run("control/quint-false-invariant", [RAVEN, "quint", "simulate", ctl / "Session.qnt", "gate_broken", "5", "5", "1"], expect_fail=["gate_broken"])
+    close_guard(g, ctl)
 
 
+def directed_run(model, name):
+    return ["quint", "test", model, "--main=session", "--backend", "rust", f"--match=^{name}$", f"--seed={SLOT_SEED}"]
+
+
+def one_passed(text):
+    return "" if "1 passing" in text else "the directed run did not execute"
+
+
+def close_guard(g, ctl):
+    """The client close guard at init and after the hand-out, and without it."""
+    model = PT / "Session.qnt"
+    g.run("proof/close-after-handout", directed_run(model, "close_after_handout_guard"), check=one_passed)
+    g.run("proof/close-before-handout-refused", directed_run(model, "close_before_handout_guard"),
+          expect_fail=["close_before_handout_guard"])
+    text = model.read_text()
+    if text.count(CLOSE_GUARD) != 1:
+        g.fail("control/close-guard-removed", "the guard is not declared exactly once")
+        return
+    copy = ctl / "close-guard" / "Session.qnt"
+    copy.parent.mkdir()
+    copy.write_text(text.replace(CLOSE_GUARD, "action clientClose = all { closeConn }"))
+    g.run("control/close-guard-removed", directed_run(copy, "close_before_handout_guard"), check=one_passed)
+
+
+CLOSE_GUARD = "action clientClose = all { m.handed, closeConn }"
 SLOT_SEED = 12345
 SLOT_WITNESS_TEST = "providertransport.slot_witnesses_replay_through_production"
+WITNESS_MARK = "slot witness replay completed"  # logged by that test
+# The runs of SlotOwnership.qnt that the test reads.
+SLOT_RUNS = ("dual_drain_run", "active_supervise_run", "teardown_miss_run", "echild_run", "retained_pid_reap_run",
+             "retained_pid_lost_run", "lost_job_claim_run")
 # Each model defect must break the invariant in a private copy.
 SLOT_MODEL_DEFECTS = ("UNLOCKED_PID_COPY", "RELEASE_ON_ABORT")
 SLOT_PRODUCTION_ANCHOR = "if require_retained && !retained { return .Refuse }"
 
 
-def slot_replay(g, name, package, traces, work, mode="none", expect=None):
-    argv = ["odin", "test", package, VET, f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", BAD_MEMORY_FATAL,
-            f"-define:SLOT_TRACE_DIR={traces}", f"-define:ODIN_TEST_NAMES={SLOT_WITNESS_TEST}", f"-out:{work / name.replace('/', '-')}"]
-    if expect:
-        g.run(name, argv, expect_fail=expect)
-    else:
-        g.run(name, argv, check=lambda t: "" if "Finished 1 test" in t else "the witness test did not run")
-
-
-def slot_ownership(g, work):
+def slot_model(g, work):
+    """The slot model checks and fresh witness traces. Returns their directory."""
     lean = PT / "SlotOwnership.lean"
     model = PT / "SlotOwnership.qnt"
     g.run("slot/lean", [RAVEN, "lean", "prove", lean],
           check=lambda t: "" if "axiom audit ok" in t and "sorry" not in t else "no clean axiom audit")
     g.run("slot/quint-typecheck", [RAVEN, "quint", "check", model])
     g.run("slot/quint-simulate", [RAVEN, "quint", "simulate", model, "safe", "2000", "12", str(SLOT_SEED)])
-    own = work / "slot"
-    traces = own / "traces"
+    traces = work / "slot" / "traces"
+    shutil.rmtree(traces, ignore_errors=True)  # an earlier run's traces are not evidence
     traces.mkdir(parents=True)
     g.run("slot/quint-witnesses", ["quint", "test", model, "--backend", "rust", "--match", "_run$", f"--seed={SLOT_SEED}",
                                    "--out-itf", str(traces / "{test}.itf.json")])
-    for mode in MODES:
-        slot_replay(g, f"slot/replay-{mode}", "odin/providertransport", traces, own, mode=mode)
+    missing = [name for name in SLOT_RUNS if not (traces / f"{name}.itf.json").is_file()]
+    g.ok("slot/traces", " ".join(SLOT_RUNS)) if not missing else g.fail("slot/traces", f"no trace for {missing}")
+    return traces
+
+
+def slot_controls(g, work, traces):
+    model = PT / "SlotOwnership.qnt"
+    own = work / "slot"
     text = model.read_text()
     for defect in SLOT_MODEL_DEFECTS:
         line = f"pure val {defect} = false"
@@ -184,7 +237,9 @@ def slot_ownership(g, work):
         g.fail("control/slot-production-mutant", "mutant anchor not found exactly once")
         return
     source.write_text(code.replace(SLOT_PRODUCTION_ANCHOR, ""))
-    slot_replay(g, "control/slot-production-mutant", tree / "odin" / "providertransport", traces, own, expect=["witness mismatch"])
+    binary = own / "mutant-test"
+    if test_build(g, "control/slot-mutant-build", tree / "odin" / "providertransport", "none", binary, traces):
+        g.run("control/slot-production-mutant", [binary, f"-tests:{SLOT_WITNESS_TEST}"], expect_fail=["witness mismatch"])
 
 
 def replay(g, work):
@@ -333,9 +388,10 @@ def main():
     try:
         static_steps(g)
         dependency_steps(g)
-        native_tests(g, work)
+        traces = slot_model(g, work)
+        native_tests(g, work, traces)
         proofs(g, work)
-        slot_ownership(g, work)
+        slot_controls(g, work, traces)
         replay(g, work)
         loopback(g, work, fixture_env)
         launch(g, work, fixture_env)

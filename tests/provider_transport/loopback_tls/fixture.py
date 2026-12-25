@@ -7,7 +7,8 @@ connection and never prints or stores request payload (only length, SHA-256
 and a few synthetic header values). No name resolution, no outbound network,
 no trust store access, no user files.
 
-Bounded work: at most MAX_CONNECTIONS served connections, hard limits on head
+Bounded work: at most MAX_CONNECTIONS served connections and OVERFLOW_SAMPLES
+records of refused ones, hard limits on head
 and body size, every wait sliced at POLL_S and checked against the stop flag
 and the fixture lifetime, and every thread joined (then force-closed and joined
 again) by `stop()`. Observation problems fail closed: they are recorded and make
@@ -38,6 +39,7 @@ LOOPBACK = "127.0.0.1"
 POLL_S = 0.02
 BACKLOG = 8
 MAX_CONNECTIONS = 4
+OVERFLOW_SAMPLES = 2  # refused arrivals that keep a record, the rest are only counted
 HEAD_LIMIT = 16 * 1024
 BODY_LIMIT = 4 * 1024 * 1024
 RECV_BYTES = 64 * 1024
@@ -362,6 +364,7 @@ class Fixture:
         self._mark_baselines = {}  # label -> {connection index: (app_bytes_in, bytes_out)}
         self._errors = []
         self._accepted = 0
+        self._omitted = 0
         self._listener = None
         self._acceptor = None
         self._ctx = None
@@ -483,9 +486,9 @@ class Fixture:
         """Live view. Not final: use `finish()` for evidence a verdict may rely on."""
         with self._lock:
             recs = list(self._recs)
-            accepted = self._accepted
+            accepted, omitted = self._accepted, self._omitted
             marks = dict(self._marks)
-        return self._build(recs, accepted, marks, final=False)
+        return self._build(recs, accepted, omitted, marks, final=False)
 
     def stop(self):
         """Stop, join every thread, close everything. Idempotent."""
@@ -529,12 +532,12 @@ class Fixture:
             raise ObservationError("not_final")
         with self._lock:
             recs = list(self._recs)
-            accepted = self._accepted
+            accepted, omitted = self._accepted, self._omitted
             marks = dict(self._marks)
             errors = list(self._errors)
         if errors:
             raise ObservationError(",".join(errors))
-        return self._build(recs, accepted, marks, final=True)
+        return self._build(recs, accepted, omitted, marks, final=True)
 
     def finish(self):
         self.stop()
@@ -586,13 +589,14 @@ class Fixture:
                     return rec
         return None
 
-    def _build(self, recs, accepted, marks, final):
+    def _build(self, recs, accepted, omitted, marks, final):
         return {
             "scenario": self.scenario,
             "final": final,
             "address": [LOOPBACK, self.port],
             "accepted": accepted,
             "second_dial": accepted > 1,
+            "omitted": omitted,
             "marks": marks,
             "errors": list(self._errors),
             "connections": [rec.copy() for rec in recs],
@@ -639,20 +643,26 @@ class Fixture:
         with self._lock:
             self._accepted += 1
             index = self._accepted
-        rec = _Rec(index)
-        rec.set(accepted_ns=time.monotonic_ns())
-        with self._lock:
-            self._recs.append(rec)
-        if peer[0] != LOOPBACK:
-            rec.set(internal_error="non_loopback_peer")
+            kept = index <= MAX_CONNECTIONS + OVERFLOW_SAMPLES
+            if not kept:
+                self._omitted += 1
+        rec = None
+        if kept:  # storage and snapshots stay constant however many dial
+            rec = _Rec(index)
+            rec.set(accepted_ns=time.monotonic_ns())
+            with self._lock:
+                self._recs.append(rec)
+        foreign = peer[0] != LOOPBACK
+        if foreign:
             self._record_error("non_loopback_peer")
+        if foreign or index > MAX_CONNECTIONS:
             raw.close()
-            rec.done.set()
-            return
-        if index > MAX_CONNECTIONS:
-            rec.set(overflow=True, close_kind="refused_overflow")
-            raw.close()
-            rec.done.set()
+            if rec is not None:
+                if foreign:
+                    rec.set(internal_error="non_loopback_peer")
+                else:
+                    rec.set(overflow=True, close_kind="refused_overflow")
+                rec.done.set()
             return
         conn = _Conn(raw)
         thread = threading.Thread(target=self._worker, args=(conn, raw, rec), name=f"fixture-conn-{index}", daemon=True)
@@ -1096,7 +1106,7 @@ def _serve(args):
     except ObservationError as exc:
         with_error = with_error or str(exc)
         status = 3
-        obs = fixture._build(list(fixture._recs), fixture._accepted, dict(fixture._marks), final=True)
+        obs = fixture._build(list(fixture._recs), fixture._accepted, fixture._omitted, dict(fixture._marks), final=True)
     descriptor = os.open(str(out_path), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, "w") as handle:
         json.dump(obs, handle, sort_keys=True, indent=1)

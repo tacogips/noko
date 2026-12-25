@@ -34,13 +34,42 @@ REQUIRED = [
 ]
 
 
+# Fixtures name synthetic segments only. A product identifier of a model ties a
+# check to a vendor's catalog and fails it.
+PRODUCT = re.compile(r"(?i)\b(?:gemini-\d|gemini-(?:pro|flash|ultra|nano)|gpt-\d|claude-(?:\d|opus|sonnet|haiku|fable)"
+                     r"|o[134]-(?:mini|preview|pro)|llama-?\d|(?:mistral|mixtral)-\w|grok-\d|deepseek-\w|qwen-?\d)")
+SCANNED = (".odin", ".json", ".md", ".py", ".qnt", ".lean")
+
+
+def product_identifiers(text):
+    return PRODUCT.findall(text)
+
+
+def fixture_problems():
+    """The scan of the package and its fixtures, after its own control."""
+    bad = []
+    for name in ("gemini-" + "2.5-pro", "gemini-" + "pro", "gpt-" + "5", "claude-" + "opus-1", "o3-" + "mini"):
+        if not product_identifiers(f'model := "{name}"'):
+            bad.append(f"fixture scan control: {name!r} was accepted")
+    for clean in ("synthetic-segment-1", "generativelanguage.googleapis.com", "anthropic"):
+        if product_identifiers(clean):
+            bad.append(f"fixture scan control: {clean!r} was refused")
+    for base in (PKG, ROOT / "tests" / "provider_transport"):
+        for f in sorted(base.rglob("*")):
+            if f.is_file() and f.suffix in SCANNED:
+                found = product_identifiers(f.read_text())
+                if found:
+                    bad.append(f"{f.relative_to(ROOT)} names a model: {sorted(set(found))}")
+    return bad
+
+
 def fail(msg):
     print("provider-transport gate: " + msg)
     return 1
 
 
 def main():
-    problems = []
+    problems = fixture_problems()
     imports = re.compile(r'^\s*import\s+(?:\w+\s+)?"([^"]+)"', re.M)
     for f in sorted(PKG.glob("*.odin")):
         for imp in imports.findall(f.read_text()):

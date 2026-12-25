@@ -8,6 +8,7 @@ status and log path of each step.
 
 import os
 import pathlib
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -19,6 +20,7 @@ PT = ROOT / "tests" / "provider_transport"
 PKG = ROOT / "odin" / "providertransport"
 MODES = check_modes.select(("none", "speed"))
 STEP_TIMEOUT = 3600
+REAP_TIMEOUT = 60  # a killed step
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 RAVEN = ROOT / ".raven" / "raven"
 
@@ -30,7 +32,9 @@ FORBIDDEN_DEPS = ("odin/httpturns", "odin/adapter", "odin/aicli", "odin/cmd", "o
 
 
 class Gate:
-    def __init__(self, logs, env):
+    def __init__(self, logs, env, spawn=subprocess.Popen, killpg=os.killpg):
+        self.spawn = spawn  # the controls inject both
+        self.killpg = killpg
         self.logs = logs
         self.env = env
         self.results = []  # (name, ok, status, log)
@@ -51,15 +55,41 @@ class Gate:
         output and returns a problem text or empty."""
         log = self.logs / (name.replace("/", "_").replace(" ", "_") + ".log")
         merged = dict(self.env if env is None else env)
+        proc, timed_out, errors = None, False, []
         try:
             with open(log, "wb") as out:
-                proc = subprocess.run(
+                proc = self.spawn(
                     [str(a) for a in argv], cwd=cwd, env=merged, stdin=stdin if stdin else subprocess.DEVNULL,
-                    stdout=out, stderr=subprocess.STDOUT, timeout=STEP_TIMEOUT, check=False)
-            status = proc.returncode
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            log.write_text(f"could not run: {type(exc).__name__}\n")
-            return self.record(name, False, "unstarted", log), ""
+                    stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+                # Supervised before the close of the parent's handle, which can fail.
+                timed_out, errors = self.wait(proc)
+        except OSError as exc:
+            if proc is None:
+                log.write_text(f"could not run: {type(exc).__name__}\n")
+                return self.record(name, False, "unstarted", log), ""
+            interrupt = exc.__context__
+            if interrupt is not None and not isinstance(interrupt, Exception):
+                raise interrupt  # a failed close must not swallow it
+            errors.append(f"close {type(exc).__name__}")
+        # The child holds its own descriptor of the log, and what it wrote stays.
+        status = proc.returncode
+        if timed_out or errors:
+            # A timeout or a supervision error fails whatever was expected.
+            final = "unreaped" if status is None else status
+            what = f"timed out after {STEP_TIMEOUT} s" if timed_out else "failed after its start"
+            seen = f", errors: {', '.join(errors)}" if errors else ""
+            text = ""
+            try:
+                with open(log, "a") as out:
+                    out.write(f"\ngate: {what}{seen}, final status {final}\n")
+            except OSError as exc:
+                print(f"FAIL {name}: evidence not appended: {type(exc).__name__}", flush=True)
+            try:
+                text = log.read_text(errors="replace")
+            except OSError as exc:
+                print(f"FAIL {name}: evidence not read: {type(exc).__name__}", flush=True)
+            kind = "timeout" if timed_out else "error"
+            return self.record(name, False, f"{kind}({final})", log), text
         text = log.read_text(errors="replace")
         problem = ""
         if expect_fail is not None:
@@ -75,6 +105,39 @@ class Gate:
             with open(log, "a") as out:
                 out.write(f"\ngate: {problem}\n")
         return self.record(name, not problem, status, log), text
+
+    def wait(self, proc):
+        """(timed out, types of the errors met). proc.returncode is the only
+        evidence of the end. The step owns its session, so on a timeout, an error
+        or an interrupt its whole group is killed and the leader reaped."""
+        timed_out, errors = False, []
+        try:
+            proc.wait(timeout=STEP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            self.stop(proc, errors)
+        except OSError as exc:
+            errors.append(f"wait {type(exc).__name__}")
+        finally:
+            if proc.returncode is None:  # the second bounded opportunity
+                self.stop(proc, errors)
+        return timed_out, errors
+
+    def stop(self, proc, errors):
+        """Only for an unreaped leader, whose group id is therefore still ours.
+        A signal that fails still leaves the bounded wait."""
+        try:
+            self.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except OSError as exc:
+            errors.append(f"signal {type(exc).__name__}")
+        try:
+            proc.wait(timeout=REAP_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            pass  # still unreaped, the status says so
+        except OSError as exc:
+            errors.append(f"reap {type(exc).__name__}")
 
     def fail(self, name, why):
         log = self.logs / (name.replace("/", "_") + ".log")
