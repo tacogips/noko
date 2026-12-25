@@ -23,6 +23,10 @@ Want :: struct {
 	set:      bool,
 	scope:    instances.Scope,
 	identity: instances.Text,
+	// Where rows of that stamp have it, -1 not listed. Committed with a read
+	// that completes; before that, only a hint.
+	index:    int,
+	stamp:    u64,
 }
 
 Reader :: struct {
@@ -40,6 +44,7 @@ Reader :: struct {
 	valid:       bool, // the last read was complete
 	published:   bool,
 	want:        Want,
+	visits:      int, // rows compared to find want, counted in tests
 	detail:      Detail, // of the last publication
 	detail_done: bool,
 	scratch:     virtual.Arena, // for the stop path, reset after each stop
@@ -158,19 +163,31 @@ key_names :: proc(out: ^Names, names: ^instances.Key_Names) {
 	}
 }
 
-// The details of the wanted instance among rows. Empty when nothing is wanted,
-// the instance is not listed or it is gone.
 @(private)
-read_detail :: proc(r: ^Reader, rows: []Row, profile: ^instances.Text, out: ^Detail, problem: ^appmodel.Problem) -> bool {
-	out^ = {}
-	if !r.want.set {return true}
-	listed := false
-	for &row in rows {
-		if row.scope == r.want.scope && row.identity == r.want.identity {
-			listed = true
-			break
-		}
+is_wanted :: proc(r: ^Reader, row: ^Row) -> bool {
+	when ODIN_TEST {r.visits += 1}
+	return row.scope == r.want.scope && row.identity == r.want.identity
+}
+
+// The place of the wanted instance in rows, -1 when not listed. kept says that
+// rows are those of the current stamp, where the last answer still holds.
+@(private)
+find_wanted :: proc(r: ^Reader, rows: []Row, kept: bool) -> int {
+	if !r.want.set {return -1}
+	if kept && r.want.stamp == r.stamp {return r.want.index}
+	at := r.want.index
+	if at >= 0 && at < len(rows) && is_wanted(r, &rows[at]) {return at}
+	for &row, i in rows {
+		if is_wanted(r, &row) {return i}
 	}
+	return -1
+}
+
+// The details of the wanted instance. Empty when nothing is wanted, the instance
+// is not listed or it is gone.
+@(private)
+read_detail :: proc(r: ^Reader, listed: bool, profile: ^instances.Text, out: ^Detail, problem: ^appmodel.Problem) -> bool {
+	out^ = {}
 	if !listed {return true}
 	want := r.want
 	who := Who{
@@ -257,11 +274,13 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	}
 	rows := r.next[:] if stale else r.rows[:]
 	changed := stale && (!r.published || profile != r.profile || !slice.equal(rows, r.rows[:]))
+	wanted := find_wanted(r, rows, !changed)
 	detail: Detail
-	if !read_detail(r, rows, &profile, &detail, problem) {return .Failed}
+	if !read_detail(r, wanted >= 0, &profile, &detail, problem) {return .Failed}
 
 	if r.published && !changed && folder == r.folder && detail == r.detail {
 		r.image = image
+		r.want.index, r.want.stamp = wanted, r.stamp
 		r.valid, r.detail_done = true, true
 		return .Unchanged
 	}
@@ -283,6 +302,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 		r.has_profile = true
 	}
 	r.folder, r.image, r.detail = folder, image, detail
+	r.want.index, r.want.stamp = wanted, r.stamp
 	r.published, r.valid, r.detail_done = true, true, true
 	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail}
 	return .Published
@@ -350,7 +370,7 @@ reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 		index, ok := screenfence.key_open(action.key, r.stamp, len(r.rows))
 		if !ok {return u8(Code.Stale)}
 		row := &r.rows[index]
-		r.want = {set = true, scope = row.scope, identity = row.identity}
+		r.want = {set = true, scope = row.scope, identity = row.identity, index = index, stamp = r.stamp}
 		r.detail_done = false
 		return u8(Code.Done)
 	case VERB_REMOVE:

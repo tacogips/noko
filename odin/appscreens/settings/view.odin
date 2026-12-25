@@ -28,6 +28,10 @@ FOLDERS :: f32(56)
 @(private)
 WORKERS :: f32(76)
 @(private)
+WORKERS_STACKED :: f32(116) // Start below the counts and Enable
+@(private)
+WORKERS_WIDTH :: f32(448) // 24, counts and Enable (296), 8, Start or Stop (96) and 24
+@(private)
 TITLE :: f32(36)
 @(private)
 BAR :: appshell.BAR_HEIGHT
@@ -74,6 +78,8 @@ Screen_State :: struct {
 	has:            bool, // a selection, by name
 	name:           lc.Profile_Name,
 	index:          int, // of the selection in the latest data, -1 none
+	indexed:        u64, // the data stamp index is of; -1 then means not listed
+	visits:         int, // names compared to find the selection, counted in tests
 	confirm:        decide.Confirm,
 	prompt_drawn:   u64, // the subject whose prompt the last build drew
 	subject:        lc.Profile_Name, // of the confirmed removal
@@ -107,11 +113,22 @@ data_of :: proc(v: ^appshell.View) -> (^Data, bool) {
 }
 
 @(private)
-reindex :: proc(s: ^Screen_State, part: ^Profile_Part) {
+is_selected :: proc(s: ^Screen_State, part: ^Profile_Part, index: int) -> bool {
+	when ODIN_TEST {s.visits += 1}
+	return part.names[index] == s.name
+}
+
+// Names of one stamp are the same names, so the index, or its absence, stands:
+// worker and health updates search nothing. Else the old place is tried first.
+@(private)
+reindex :: proc(s: ^Screen_State, data: ^Data) {
+	if !s.has || data.stamp == s.indexed {return}
+	s.indexed = data.stamp
+	part := &data.profiles
+	if s.index >= 0 && s.index < part.count && is_selected(s, part, s.index) {return}
 	s.index = -1
-	if !s.has {return}
 	for i in 0 ..< part.count {
-		if part.names[i] == s.name {
+		if is_selected(s, part, i) {
 			s.index = i
 			return
 		}
@@ -207,6 +224,21 @@ worker_buttons :: proc(part: ^Workers_Part) -> (b: Worker_Buttons) {
 	return
 }
 
+// Too narrow for Start or Stop right of the counts and Enable.
+@(private)
+action_fits :: proc "contextless" (area: ui.Rect) -> bool {
+	return area.width >= WORKERS_WIDTH
+}
+
+// Only a narrow section with both the counts and Start needs a second line. An
+// open command hides the buttons without moving what is below them.
+@(private)
+workers_height :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	if !has || action_fits(v.area) {return WORKERS}
+	buttons := worker_buttons(&data.workers)
+	return WORKERS_STACKED if buttons.settings && buttons.start else WORKERS
+}
+
 @(private)
 workers_key :: proc "contextless" (enabled: bool, count: u8) -> u64 {
 	return u64(count) | (8 if enabled else 0)
@@ -253,7 +285,7 @@ top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
 @(private)
 list_area :: proc(v: ^appshell.View) -> ui.Rect {
 	data, ok := data_of(v)
-	top := top_of(v, data, ok) + colors_height(v, data, ok) + FOLDERS + WORKERS + TITLE
+	top := top_of(v, data, ok) + colors_height(v, data, ok) + FOLDERS + workers_height(v, data, ok) + TITLE
 	return {v.area.left, top, v.area.width, max(v.area.top + v.area.height - BAR - top, 0)}
 }
 
@@ -331,7 +363,9 @@ draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, pa
 		key := screenfence.key_make(part.stamp, int(workers_key(!enabled, part.view.count)))
 		button(f, r, {KIND_WORKERS, key}, "Disable" if enabled else "Enable", theme.subtle, theme.ink)
 	}
+	// Right of Enable, else below the counts, or in their place without them.
 	r := ui.Rect{x + 304, y, 96, 32}
+	if !action_fits(v.area) {r.left, r.top = x, y + 40 if buttons.settings else y}
 	plain := screenfence.key_make(part.stamp, 0)
 	if buttons.start {button(f, r, {KIND_START, plain}, "Start", theme.pill, theme.ink_inverse)}
 	if buttons.stop {button(f, r, {KIND_STOP, plain}, "Stop", theme.pill, theme.ink_inverse)}
@@ -432,7 +466,7 @@ draw_body :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
 	draw_folders(v, f, data, top)
 	top += FOLDERS
 	draw_workers(s, v, f, &data.workers, top)
-	top += WORKERS
+	top += workers_height(v, data, ok)
 	appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
 	list := list_area(v)
 	if part.state != .Refused && appshell.frame_push_clip(f, list) {
@@ -461,8 +495,9 @@ set_note :: proc(s: ^Screen_State, text: string) {
 }
 
 @(private)
-select_row :: proc(s: ^Screen_State, part: ^Profile_Part, index: int) -> bool {
-	name := part.names[index]
+select_row :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
+	name := data.profiles.names[index]
+	s.indexed = data.stamp
 	if s.has && name == s.name {
 		s.index = index
 		return false
@@ -552,7 +587,7 @@ clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool
 	case KIND_ROW:
 		index, opened := screenfence.key_open(t.key, data.stamp, part.count)
 		if !opened {return false}
-		return select_row(s, part, index)
+		return select_row(s, data, index)
 	case KIND_USE, KIND_REMOVE:
 		index, found := selected_index(s, part)
 		if !found || t.key != screenfence.key_make(data.stamp, index) || !is_live(v, t.key) {return false}
@@ -598,7 +633,7 @@ key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool
 		modified := e.modifiers & {.Shift, .Control, .Option, .Command} != {}
 		next, moved := appshell.list_step(selected, part.count, e.key, modified)
 		if !moved {return false}
-		changed := select_row(s, part, next)
+		changed := select_row(s, data, next)
 		appshell.list_reveal(&s.list, list_area(v), part.count, ROW, next)
 		return changed
 	case window.KEY_ESCAPE:
@@ -646,7 +681,7 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Key:
 		return key_down(s, v, e)
 	case .Data:
-		if data, ok := data_of(v); ok {reindex(s, &data.profiles)}
+		if data, ok := data_of(v); ok {reindex(s, data)}
 		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
 		settle_write(s, v)
 		return true

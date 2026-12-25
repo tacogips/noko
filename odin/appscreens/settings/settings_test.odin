@@ -1352,6 +1352,226 @@ workers_bound_to_host :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.command_calls, calls + 1)
 }
 
+// The workers section starts at 64 + 44 + 56 = 164, at 200 in a window too narrow
+// for the colors beside their label and 40 lower under stacked ~/.riela lines.
+// Its buttons are 34 below that. Below 448 points of view (a 580 or 568 window)
+// Start stands below the counts, and Stop, which has no counts, in their place.
+// The list is 840 - 56 - its top high, in rows of 36.
+@(test)
+worker_action_fits :: proc(t: ^testing.T) {
+	Case :: struct {
+		width:  f64,
+		legacy: bool,
+		phase:  ww.Phase,
+		x, y:   f64, // of Start or Stop
+		list:   f64, // the top of the list
+		rows:   int,
+	}
+	cases := [?]Case {
+		{1380, false, .Stopped, 528, 198, 276, 15},
+		{1380, true, .Stopped, 528, 198, 276, 15},
+		{1380, false, .Starting, 528, 198, 276, 15},
+		{1380, true, .Running, 528, 198, 276, 15},
+		{580, false, .Stopped, 224, 274, 352, 12},
+		{580, true, .Stopped, 224, 314, 392, 11},
+		{580, false, .Starting, 224, 234, 312, 14},
+		{580, true, .Running, 224, 274, 352, 12},
+		{568, false, .Stopped, 224, 274, 352, 12},
+		{568, true, .Stopped, 224, 314, 392, 11},
+		{568, false, .Running, 224, 234, 312, 14},
+		{568, true, .Starting, 224, 274, 352, 12},
+	}
+	names: [64]string
+	for i in 0 ..< 64 {
+		names[i] = fmt.tprintf("p%03d", i)
+	}
+	for c in cases {
+		f, built := fake_make(names[:], "p000")
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.legacy_present = c.legacy
+		f.fault, f.writable, f.port, f.served = .None, true, 1, "a"
+		f.view = {enabled = true, count = 1, phase = c.phase}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		draw(t, &r, c.width)
+
+		start := c.phase == .Stopped
+		kind, title := u64(4) if start else u64(5), "Start" if start else "Stop"
+		testing.expectf(t, action_targets(&r, c.width) == 1, "%s at %f", title, c.width)
+		at, found := target_at(&r, kind)
+		if !testing.expect(t, found) {return}
+		testing.expect_value(t, at, [4]f64{c.x, c.y, 96, 32})
+		text_at(t, &r, title, c.x + 12, c.y + 21)
+		first, has_row := target_at(&r, 1)
+		testing.expect(t, has_row)
+		testing.expect_value(t, first.y, c.list)
+		testing.expect_value(t, row_targets(&r), c.rows)
+
+		press(&r, c.x + 48, c.y + 16)
+		testing.expect_value(t, r.hub.queued, 1)
+		action, ok := appmodel.hub_begin_action(r.hub)
+		if !testing.expect(t, ok) {return}
+		testing.expect_value(t, action.verb, VERB_START if start else VERB_STOP)
+		testing.expect_value(t, action.key, screenfence.key_make(r.reader.served_stamp, 0))
+		appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
+		testing.expect_value(t, f.command_calls, 1)
+
+		// The open command hides the buttons and leaves the list where it was.
+		for _ in 0 ..= c.rows {appshell.shell_key(r.sh, {kind = .Down, key_code = window.KEY_DOWN})}
+		draw(t, &r, c.width)
+		chosen := state_of(&r).index
+		testing.expect_value(t, chosen, c.rows)
+		testing.expect_value(t, f64(state_of(&r).list.offset) / f64(decide.UNIT), f64(chosen + 1) * 36 - (784 - c.list))
+	}
+
+	// What may not be done has no target and takes no room: 276 wide, 312 narrow.
+	Absent :: struct {
+		enabled, writable: bool,
+		phase:             ww.Phase,
+	}
+	for c in ([?]Absent{{false, true, .Stopped}, {true, true, .Stopping}, {true, false, .Stopped}, {true, false, .Running}}) {
+		f, built := fake_make(names[:], "p000")
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.fault, f.writable, f.port, f.served = .None, c.writable, 1, "a"
+		f.view = {enabled = c.enabled, count = 1, phase = c.phase}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		for width in ([?]f64{1380, 568}) {
+			draw(t, &r, width)
+			testing.expect_value(t, action_targets(&r, width), 0)
+			first, has_row := target_at(&r, 1)
+			testing.expect(t, has_row)
+			testing.expect_value(t, first.y, f64(276) if width == 1380 else f64(312))
+		}
+	}
+}
+
+// x, y, width and height of the first drawn target of this kind.
+@(private = "file")
+target_at :: proc(r: ^Rig, kind: u64) -> (at: [4]f64, ok: bool) {
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.kind != .Target || u64(command.id) >> 56 != kind {continue}
+		return {f64(command.rect.left), f64(command.rect.top), f64(command.rect.width), f64(command.rect.height)}, true
+	}
+	return {}, false
+}
+
+@(private = "file")
+row_targets :: proc(r: ^Rig) -> (rows: int) {
+	for command in ui.window_commands(&r.sh.scene) {
+		if command.kind == .Target && u64(command.id) >> 56 == 1 {rows += 1}
+	}
+	return
+}
+
+// The number of Start and Stop targets. Every worker target is whole within the
+// margins and none covers another. KIND_WORKERS is 3, KIND_START 4, KIND_STOP 5.
+@(private = "file")
+action_targets :: proc(r: ^Rig, width: f64) -> (actions: int) {
+	seen: [8][4]f64
+	n := 0
+	for command in ui.window_commands(&r.sh.scene) {
+		kind := u64(command.id) >> 56
+		if command.kind != .Target || kind < 3 || kind > 5 {continue}
+		x, y := f64(command.rect.left), f64(command.rect.top)
+		w, h := f64(command.rect.width), f64(command.rect.height)
+		clip := command.clip.b
+		inside := !command.clip.empty && x >= 224 && x + w <= width - 24 &&
+		          f64(clip.x0) <= x && f64(clip.x1) >= x + w && f64(clip.y0) <= y && f64(clip.y1) >= y + h
+		for other in seen[:n] {
+			if x < other.x + other.z && other.x < x + w && y < other.y + other.w && other.y < y + h {inside = false}
+		}
+		// A target that does not fit makes the count wrong.
+		if !inside || n == len(seen) {return -1}
+		seen[n] = {x, y, w, h}
+		n += 1
+		if kind != 3 {actions += 1}
+	}
+	return
+}
+
+// The fixture's name at index, false when it has none there.
+@(private = "file")
+fixture_name :: proc(f: ^Fake, index: int) -> (string, bool) {
+	if index < 0 || index >= len(f.names) {return "", false}
+	return f.names[index], true
+}
+
+// The selection at either end of 256 profiles, with the profile in use between.
+// Worker and health updates compare no name; a changed list compares the old
+// place and, only when the name left it, the names up to it.
+@(test)
+profile_selection_searches_once :: proc(t: ^testing.T) {
+	names: [256]string
+	for i in 0 ..< 256 {
+		names[i] = fmt.tprintf("p%03d", i)
+	}
+	// Names compared after p001 leaves, after the selected one leaves and after
+	// it returns, for the first row and the last.
+	Case :: struct {
+		end, moved, gone, back: int,
+	}
+	for c in ([?]Case{{0, 1, 255, 1}, {255, 255, 254, 255}}) {
+		f, built := fake_make(names[:], "p100")
+		if !testing.expect(t, built) {return}
+		defer fake_done(&f)
+		f.fault, f.view = .None, {count = 1}
+		r: Rig
+		if !testing.expect(t, rig_open(&r, &f)) {return}
+		defer rig_close(&r)
+		feed(t, &r)
+		send_click(&r, {KIND_ROW, screenfence.key_make(1, c.end)})
+		s := state_of(&r)
+		if !testing.expect_value(t, s.index, c.end) {return}
+		visits :: proc(t: ^testing.T, s: ^Screen_State, want: int, loc := #caller_location) {
+			testing.expect_value(t, s.visits, want, loc = loc)
+			s.visits = 0
+		}
+		s.visits = 0
+
+		f.view.count = 2
+		feed(t, &r)
+		f.view.count = 3
+		feed(t, &r, broken = true)
+		feed(t, &r)
+		visits(t, s, 0)
+
+		if !testing.expect_value(t, len(f.names), 256) {return}
+		ordered_remove(&f.names, 1) // p001
+		// A snapshot that cannot be made changes nothing here.
+		feed(t, &r, broken = true)
+		visits(t, s, 0)
+		// Until a read recovers, the last row's index names nothing.
+		_, usable := fixture_name(&f, s.index)
+		testing.expect_value(t, usable, c.end == 0)
+		feed(t, &r)
+		visits(t, s, c.moved)
+		if !testing.expect_value(t, s.index, max(c.end - 1, 0)) {return}
+
+		name, named := fixture_name(&f, s.index)
+		if !testing.expect(t, named) {return}
+		ordered_remove(&f.names, s.index)
+		feed(t, &r)
+		visits(t, s, c.gone)
+		testing.expect_value(t, s.index, -1)
+		f.view.count = 4
+		feed(t, &r)
+		visits(t, s, 0)
+
+		_, err := inject_at(&f.names, 0 if c.end == 0 else len(f.names), name)
+		if !testing.expect(t, err == nil) {return}
+		feed(t, &r)
+		visits(t, s, c.back)
+		testing.expect_value(t, s.index, 0 if c.end == 0 else 254)
+	}
+}
+
 // ---- a real profile folder ---------------------------------------------------
 
 @(private = "file")

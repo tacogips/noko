@@ -36,8 +36,9 @@ MUTANTS = [
     ("RUNDECIDE_MUTANT", "post_unopened", DECIDE, ["follow_opening"]),
     ("RUNDECIDE_MUTANT", "bar_overflow", DECIDE, ["bar_limits", "bar_scan", "bar_values"]),
     ("RUNTRACE_MUTANT", "keep_old_open", TRACE, ["repeated_command", "replaced_bound"]),
-    ("TIMELINE_SCREEN_MUTANT", "reread", SCREEN, ["live_clock", "reads_on_change"]),
-    ("TIMELINE_SCREEN_MUTANT", "trust_output", SCREEN, ["output_checked", "texts"]),
+    ("TIMELINE_SCREEN_MUTANT", "reread", SCREEN, ["failed_view_reads", "live_clock", "reads_on_change"]),
+    ("TIMELINE_SCREEN_MUTANT", "trust_output", SCREEN, ["output_checked", "output_limits", "texts"]),
+    ("TIMELINE_SCREEN_MUTANT", "prefix_scan", SCREEN, ["work_follows_view"]),
 ]
 # value of RUNDECIDE_MUTANT, the witness whose replay must also fail, the step and
 # the field that differs first, and whether the trace is cut after that step.

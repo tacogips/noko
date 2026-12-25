@@ -289,16 +289,28 @@ model_outcome :: proc(m: ^Model) -> (Outcome, bool) {
 	return outcome, true
 }
 
+// nil: no data yet.
+@(private)
+snapshot_of :: proc(m: ^Model, id: string) -> ^Snapshot {
+	for i in 0 ..< m.hub.count {
+		if m.hub.sources[i].id == id {return m.current[i]}
+	}
+	return nil
+}
+
 // The data of the source with this id, borrowed until the next model_take.
 // False: no data yet, or another type.
 model_data :: proc(m: ^Model, id: string, $T: typeid) -> (^T, bool) {
-	for i in 0 ..< m.hub.count {
-		if m.hub.sources[i].id != id {continue}
-		snapshot := m.current[i]
-		if snapshot == nil || snapshot.type != typeid_of(T) {return nil, false}
-		return (^T)(snapshot.data), true
-	}
-	return nil, false
+	snapshot := snapshot_of(m, id)
+	if snapshot == nil || snapshot.type != typeid_of(T) {return nil, false}
+	return (^T)(snapshot.data), true
+}
+
+// The publication number of the data of this source, 0 none. No two
+// publications share one, which their addresses may.
+model_revision :: proc(m: ^Model, id: string) -> u64 {
+	snapshot := snapshot_of(m, id)
+	return snapshot.revision if snapshot != nil else 0
 }
 
 model_destroy :: proc(m: ^Model) {

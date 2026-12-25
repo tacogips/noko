@@ -11,6 +11,7 @@ import "core:sys/posix"
 import "core:testing"
 
 import appmodel "../../appmodel"
+import appservice "../../appservice"
 import appshell "../../appshell"
 import barcheck "../../appshell/barcheck"
 import decide "../../appshell/decide"
@@ -211,15 +212,24 @@ fake_done :: proc(f: ^Fake) {
 }
 
 @(private = "file")
-add :: proc(f: ^Fake, identity: string, scope := instances.Scope.User, revision: u64 = 1, profile := "default") {
-	append(&f.items, Item{profile = profile, scope = scope, identity = identity, name = identity, workflow = "daily", revision = revision})
+add :: proc(f: ^Fake, identity: string, scope := instances.Scope.User, revision: u64 = 1, profile := "default") -> bool {
+	n, err := append(&f.items, Item{profile = profile, scope = scope, identity = identity, name = identity, workflow = "daily", revision = revision})
+	return err == nil && n == 1
+}
+
+@(private = "file")
+add_run :: proc(f: ^Fake, run: Run) -> bool {
+	n, err := append(&f.history, run)
+	return err == nil && n == 1
 }
 
 // What the store looks like after somebody else changed it.
 @(private = "file")
-changed :: proc(f: ^Fake) {
+changed :: proc(f: ^Fake) -> bool {
+	if len(f.items) == 0 {return false}
 	f.items[0].revision += 1
 	f.image.size += 1
+	return true
 }
 
 @(private = "file")
@@ -258,9 +268,9 @@ string_of :: proc(text: ^instances.Text) -> string {
 lists_both_scopes :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha", .User, 2)
-	add(&f, "team", .Project, 7)
-	add(&f, "beta", .User, 3)
+	if !testing.expect(t, add(&f, "alpha", .User, 2)) {return}
+	if !testing.expect(t, add(&f, "team", .Project, 7)) {return}
+	if !testing.expect(t, add(&f, "beta", .User, 3)) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	got := read(r)
@@ -283,7 +293,7 @@ lists_both_scopes :: proc(t: ^testing.T) {
 image_read_on_change :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
+	if !testing.expect(t, add(&f, "alpha")) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	for _ in 0 ..< 10 {read(r)}
@@ -310,7 +320,7 @@ absent_and_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
 	testing.expect_value(t, appmodel.problem_text(&refused.problem), "The instances folder must be private (mode 0700).")
 	f.place = .Ready
-	add(&f, "alpha")
+	if !testing.expect(t, add(&f, "alpha")) {return}
 	again := read(r)
 	testing.expect_value(t, again.status, appmodel.Read_Status.Published)
 	testing.expect_value(t, len(again.data.rows), 1)
@@ -320,8 +330,8 @@ absent_and_refused :: proc(t: ^testing.T) {
 profile_change_reloads :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
-	add(&f, "other", profile = "work")
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add(&f, "other", profile = "work")) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	first := read(r)
@@ -339,9 +349,9 @@ profile_change_reloads :: proc(t: ^testing.T) {
 detail_follows_request :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
+	if !testing.expect(t, add(&f, "alpha")) {return}
 	for session := u64(7); session >= 1; session -= 1 {
-		append(&f.history, Run{session = session, revision = 1, phase = .Completed})
+		if !testing.expect(t, add_run(&f, Run{session = session, revision = 1, phase = .Completed})) {return}
 	}
 	r := opened(t, &f)
 	defer reader_close(r)
@@ -370,11 +380,11 @@ detail_follows_request :: proc(t: ^testing.T) {
 show_is_fenced :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
+	if !testing.expect(t, add(&f, "alpha")) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	read(r)
-	changed(&f)
+	if !testing.expect(t, changed(&f)) {return}
 	testing.expect_value(t, read(r).data.stamp, u64(2))
 	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(1, 0)), Code.Stale)
 	testing.expect(t, !r.want.set)
@@ -386,11 +396,11 @@ show_is_fenced :: proc(t: ^testing.T) {
 remove_is_fenced :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
+	if !testing.expect(t, add(&f, "alpha")) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	read(r)
-	changed(&f)
+	if !testing.expect(t, changed(&f)) {return}
 	testing.expect_value(t, read(r).data.stamp, u64(2))
 	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(1, 0)), Code.Stale)
 	testing.expect_value(t, f.remove_calls, 0)
@@ -403,8 +413,8 @@ remove_is_fenced :: proc(t: ^testing.T) {
 remove_refuses_running :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
-	append(&f.history, Run{session = 3, revision = 1, phase = .Running})
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 1, phase = .Running})) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	read(r)
@@ -417,9 +427,9 @@ stop_is_fenced :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	f.stop_code = .Done
-	add(&f, "alpha")
-	append(&f.history, Run{session = 4, revision = 9, phase = .Running})
-	append(&f.history, Run{session = 3, revision = 8, phase = .Completed})
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add_run(&f, Run{session = 4, revision = 9, phase = .Running})) {return}
+	if !testing.expect(t, add_run(&f, Run{session = 3, revision = 8, phase = .Completed})) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	read(r)
@@ -439,7 +449,7 @@ stop_is_fenced :: proc(t: ^testing.T) {
 remove_needs_runs :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
+	if !testing.expect(t, add(&f, "alpha")) {return}
 	r := opened(t, &f)
 	defer reader_close(r)
 	read(r)
@@ -620,21 +630,55 @@ Rig :: struct {
 	hub:    ^appmodel.Hub,
 	reader: ^Reader,
 	sh:     ^appshell.Shell,
+	// Not zero: the read this many reads from now is refused its snapshot.
+	refuse_in: int,
 }
 
+// A second section that only fills the shared action queue.
 @(private = "file")
-rig_open :: proc(t: ^testing.T, r: ^Rig, f: ^Fake) {
-	// No worker runs, so the source is never opened; feed does its work.
-	hub, made := appmodel.hub_create({}, []appmodel.Source{SCREEN.source}, context.allocator)
-	testing.expect(t, made)
+OTHER :: appshell.Screen {
+	title = "Other",
+	source = {
+		id = "other",
+		open = proc(env: appmodel.Env, a: mem.Allocator) -> (rawptr, bool) {return nil, true},
+		read = proc(state: rawptr, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {return .Unchanged},
+		close = proc(state: rawptr) {},
+		visible_ms = 1000,
+		hidden_ms = 1000,
+	},
+	create = proc(a: mem.Allocator) -> (rawptr, bool) {return nil, true},
+	destroy = proc(state: rawptr, a: mem.Allocator) {},
+	build = proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {},
+	event = proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {return false},
+}
+
+// False with nothing left to close.
+@(private = "file")
+rig_open :: proc(t: ^testing.T, r: ^Rig, f: ^Fake, second := false) -> bool {
+	r^ = {}
+	screens := [2]appshell.Screen{SCREEN, OTHER}
+	sources := [2]appmodel.Source{SCREEN.source, OTHER.source}
+	count := 2 if second else 1
+	// No worker runs, so no source is opened; feed does its work.
+	hub, made := appmodel.hub_create({}, sources[:count], context.allocator)
+	if !testing.expect(t, made) {return false}
 	desk := appshell.Desk {
 		pump = proc(user: rawptr, wait_ms: int) -> bool {return true},
 		config = {title = "Noko", width = 1380, height = 840},
 	}
-	sh, ok := appshell.shell_create([]appshell.Screen{SCREEN}, hub, desk, context.allocator)
-	testing.expect(t, ok)
-	r.hub, r.sh = hub, sh
-	r.reader = opened(t, f)
+	sh, ok := appshell.shell_create(screens[:count], hub, desk, context.allocator)
+	if !testing.expect(t, ok) {
+		appmodel.hub_destroy(hub)
+		return false
+	}
+	reader := opened(t, f)
+	if reader == nil {
+		appshell.shell_destroy(sh)
+		appmodel.hub_destroy(hub)
+		return false
+	}
+	r^ = {hub = hub, reader = reader, sh = sh}
+	return true
 }
 
 @(private = "file")
@@ -649,30 +693,85 @@ turn :: proc(r: ^Rig) {
 	_ = appshell.shell_turn({phase = .Live}, r.sh)
 }
 
-// One read of the worker and one turn of the main thread.
+// One read of the worker, completed as the worker completes it, and one turn of
+// the main thread. False with nothing read when the snapshot cannot be begun.
+// broken: the snapshot cannot be filled.
 @(private = "file")
-feed :: proc(t: ^testing.T, r: ^Rig) {
-	snapshot, draft, ok := appmodel.snapshot_begin(r.hub)
-	testing.expect(t, ok)
-	problem: appmodel.Problem
-	status := reader_read(r.reader, false, nil, &draft, &problem)
-	if status == .Published {
-		appmodel.hub_publish(r.hub, 0, snapshot, draft)
-	} else {
-		appmodel.snapshot_free(snapshot, r.hub.allocator)
+feed :: proc(r: ^Rig, broken := false) -> (status: appmodel.Read_Status, ok: bool) {
+	// lifetime: none and refusing outlive snapshot_begin, their only user.
+	none: Budget
+	held := r.hub.allocator
+	refusing := Failing{budget = &none, backing = held}
+	if r.refuse_in > 0 {
+		r.refuse_in -= 1
+		if r.refuse_in == 0 {r.hub.allocator = {failing_proc, &refusing}}
 	}
+	snapshot, draft, begun := appmodel.snapshot_begin(r.hub)
+	r.hub.allocator = held
+	if !begun {return .Unchanged, false}
+	memory := Failing{budget = &none, backing = draft.allocator}
+	if broken {draft.allocator = {failing_proc, &memory}}
+	problem: appmodel.Problem
+	status = reader_read(r.reader, false, nil, &draft, &problem)
+	appmodel.read_complete(r.hub, 0, snapshot, draft, status, problem)
 	turn(r)
+	return status, true
+}
+
+// One read that must end as want.
+@(private = "file")
+fed :: proc(t: ^testing.T, r: ^Rig, want: appmodel.Read_Status, broken := false, loc := #caller_location) -> bool {
+	status, ok := feed(r, broken)
+	if !testing.expect(t, ok, loc = loc) {return false}
+	return testing.expect_value(t, status, want, loc = loc)
 }
 
 // The queued actions, then a read.
 @(private = "file")
-work :: proc(t: ^testing.T, r: ^Rig) {
+work :: proc(r: ^Rig) -> (status: appmodel.Read_Status, ok: bool) {
 	for {
-		action, ok := appmodel.hub_begin_action(r.hub)
-		if !ok {break}
+		action, queued := appmodel.hub_begin_action(r.hub)
+		if !queued {break}
 		appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
 	}
-	feed(t, r)
+	return feed(r)
+}
+
+@(private = "file")
+worked :: proc(t: ^testing.T, r: ^Rig, want: appmodel.Read_Status, loc := #caller_location) -> bool {
+	status, ok := work(r)
+	if !testing.expect(t, ok, loc = loc) {return false}
+	return testing.expect_value(t, status, want, loc = loc)
+}
+
+// The data of the model, nil before the first publication.
+@(private = "file")
+model_data_of :: proc(r: ^Rig) -> ^Data {
+	data, ok := appmodel.model_data(&r.sh.model, ID, Data)
+	return data if ok else nil
+}
+
+// A read that published this many rows. A retained snapshot alone is no proof.
+@(private = "file")
+rows_fed :: proc(t: ^testing.T, r: ^Rig, count: int, loc := #caller_location) -> bool {
+	if !fed(t, r, .Published, loc = loc) {return false}
+	data := model_data_of(r)
+	return testing.expect(t, data != nil && len(data.rows) == count, loc = loc)
+}
+
+// The model holds the details of this instance.
+@(private = "file")
+detail_is :: proc(r: ^Rig, identity: string) -> bool {
+	data := model_data_of(r)
+	return data != nil && data.detail.present && instances.text_string(&data.detail.identity) == identity
+}
+
+// The oldest queued action when it is the expected one. Any other is neither run
+// nor finished.
+@(private = "file")
+take :: proc(r: ^Rig, verb: u8, key: u64) -> (appmodel.Action, bool) {
+	action, ok := appmodel.hub_begin_action(r.hub)
+	return action, ok && action.verb == verb && action.key == key
 }
 
 @(private = "file")
@@ -710,24 +809,46 @@ LEFT_X :: 1146.0
 @(private = "file")
 BAR_Y :: 812.0
 
+// Where the selection of the first row stopped.
 @(private = "file")
-select_first :: proc(t: ^testing.T, r: ^Rig) {
-	feed(t, r)
+Setup :: enum u8 {
+	Ok,
+	No_Snapshot,
+	No_Rows,
+	No_Click,
+	No_Detail,
+}
+
+// Publishes the rows, clicks the first and publishes its details. Asserts
+// nothing of its own, so that a refusal can be expected.
+@(private = "file")
+select_first :: proc(t: ^testing.T, r: ^Rig) -> Setup {
+	status, ok := feed(r)
+	if !ok {return .No_Snapshot}
+	data := model_data_of(r)
+	if status != .Published || data == nil || len(data.rows) == 0 {return .No_Rows}
 	draw(t, r)
 	press(r, 400, 86)
-	work(t, r)
+	if r.hub.queued != 1 {return .No_Click}
+	status, ok = work(r)
+	if !ok {return .No_Snapshot}
+	data = model_data_of(r)
+	if status != .Published || data == nil || len(data.rows) == 0 || !detail_is(r, instances.text_string(&data.rows[0].identity)) {
+		return .No_Detail
+	}
 	draw(t, r)
+	return .Ok
 }
 
 @(test)
 remove_flow :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "nightly")
+	if !testing.expect(t, add(&f, "nightly")) {return}
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	select_first(t, &r)
+	if !testing.expect_value(t, select_first(t, &r), Setup.Ok) {return}
 	testing.expect(t, drawn(&r, "nightly runs daily"))
 	testing.expect(t, drawn(&r, "No runs yet."))
 	testing.expect(t, drawn(&r, "Remove"))
@@ -747,8 +868,8 @@ remove_flow :: proc(t: ^testing.T) {
 	draw(t, &r)
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
-	action, ok := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, ok && action.verb == VERB_REMOVE)
+	action, ok := take(&r, VERB_REMOVE, screenfence.key_make(1, 0))
+	if !testing.expect(t, ok) {return}
 	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
 	turn(&r)
 	draw(t, &r)
@@ -764,14 +885,13 @@ stop_needs_whole_prompt :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
 	f.stop_code = .Done
-	add(&f, "nightly")
+	if !testing.expect(t, add(&f, "nightly")) {return}
 	// The run of the panel is the first thing a short window puts under the bar.
-	_, appended := append(&f.history, Run{session = 3, revision = 1, phase = .Running})
-	if !testing.expect(t, appended == nil) {return}
+	if !testing.expect(t, add_run(&f, {session = 3, revision = 1, phase = .Running})) {return}
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	select_first(t, &r)
+	if !testing.expect_value(t, select_first(t, &r), Setup.Ok) {return}
 	testing.expect(t, drawn(&r, "Stop run"))
 	press(&r, RIGHT_X, BAR_Y)
 	draw(t, &r)
@@ -790,8 +910,8 @@ stop_needs_whole_prompt :: proc(t: ^testing.T) {
 	draw(t, &r)
 	press(&r, LEFT_X, BAR_Y)
 	testing.expect_value(t, r.hub.queued, 1)
-	action, ok := appmodel.hub_begin_action(r.hub)
-	testing.expect(t, ok && action.verb == VERB_STOP && action.key == 3)
+	action, ok := take(&r, VERB_STOP, 3)
+	if !testing.expect(t, ok) {return}
 	appmodel.hub_finish_action(r.hub, action, reader_act(r.reader, action))
 	testing.expect_value(t, f.stop_calls, 1)
 }
@@ -800,11 +920,11 @@ stop_needs_whole_prompt :: proc(t: ^testing.T) {
 double_click_is_safe :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "nightly")
+	if !testing.expect(t, add(&f, "nightly")) {return}
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	select_first(t, &r)
+	if !testing.expect_value(t, select_first(t, &r), Setup.Ok) {return}
 	// Two clicks before anything is drawn.
 	press(&r, RIGHT_X, BAR_Y)
 	press(&r, RIGHT_X, BAR_Y)
@@ -823,15 +943,13 @@ double_click_is_safe :: proc(t: ^testing.T) {
 drawn_cost :: proc(t: ^testing.T, count: int) -> (rows, commands, labels: int) {
 	f := fake_make()
 	defer fake_done(&f)
-	names := make([]string, count, context.temp_allocator)
 	for i in 0 ..< count {
-		names[i] = fmt.tprintf("i%04d", i)
-		add(&f, names[i])
+		if !testing.expect(t, add(&f, fmt.tprintf("i%04d", i))) {return}
 	}
 	r: Rig
-	rig_open(t, &r, &f)
+	if !rig_open(t, &r, &f) {return}
 	defer rig_close(&r)
-	feed(t, &r)
+	if !rows_fed(t, &r, count) {return}
 	draw(t, &r)
 	for command in ui.window_commands(&r.sh.scene) {
 		// KIND_ROW is 1.
@@ -849,6 +967,294 @@ visible_rows_only :: proc(t: ^testing.T) {
 	testing.expect_value(t, few_rows, 13)
 	testing.expect_value(t, commands, few_commands)
 	testing.expect_value(t, labels, few_labels)
+}
+
+// ---- health, a full queue and row searches ------------------------------------
+
+@(private = "file")
+PRIVATE_FOLDER :: "The instances folder must be private (mode 0700)."
+
+@(test)
+failed_reads_are_told :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	f.place = .Refused
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	health := &r.sh.model.health[0]
+
+	// Before the first publication: the problem and nothing else.
+	if !fed(t, &r, .Failed) {return}
+	draw(t, &r)
+	testing.expect(t, health.failed)
+	testing.expect_value(t, appmodel.problem_text(&health.problem), PRIVATE_FOLDER)
+	testing.expect(t, r.sh.model.current[0] == nil)
+	testing.expect(t, drawn(&r, PRIVATE_FOLDER) && !drawn(&r, "Loading instances…"))
+
+	f.place = .Ready
+	if !rows_fed(t, &r, 1) {return}
+	draw(t, &r)
+	testing.expect(t, !health.failed)
+	press(&r, 400, 86)
+	if !worked(t, &r, .Published) || !testing.expect(t, detail_is(&r, "alpha")) {return}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "alpha runs daily"))
+	held := r.sh.model.current[0]
+	revision := held.revision
+
+	// A later failure keeps the rows that are on screen.
+	f.place = .Refused
+	if !fed(t, &r, .Failed) {return}
+	draw(t, &r)
+	testing.expect(t, health.failed)
+	testing.expect_value(t, appmodel.problem_text(&health.problem), PRIVATE_FOLDER)
+	testing.expect(t, r.sh.model.current[0] == held && held.revision == revision)
+	testing.expect(t, drawn(&r, PRIVATE_FOLDER) && drawn(&r, "alpha runs daily"))
+
+	// Recovery with the same rows publishes nothing and still clears it.
+	f.place = .Ready
+	lists := f.list_calls
+	if !fed(t, &r, .Unchanged) {return}
+	draw(t, &r)
+	testing.expect_value(t, f.list_calls, lists + 2)
+	testing.expect(t, !health.failed)
+	testing.expect(t, r.sh.model.current[0] == held && held.revision == revision)
+	testing.expect(t, !drawn(&r, PRIVATE_FOLDER) && drawn(&r, "alpha runs daily"))
+}
+
+// The other section holds the only slot. Its result frees the slot and reaches
+// this screen only as a redraw.
+@(test)
+refused_detail_is_asked_again :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add(&f, "beta")) {return}
+	r: Rig
+	if !rig_open(t, &r, &f, second = true) {return}
+	defer rig_close(&r)
+	r.hub.room = 1
+	if !rows_fed(t, &r, 2) {return}
+	draw(t, &r)
+	_, posted := appmodel.hub_post(r.hub, 1, 0, 0)
+	if !testing.expect(t, posted) {return}
+	// Rows cover y = 64 to 108 and 108 to 152.
+	press(&r, 400, 86)
+	draw(t, &r)
+	press(&r, 400, 130)
+	draw(t, &r)
+	s := state_of(&r)
+	testing.expect(t, s.ask_refused && s.ask.ticket == 0)
+	testing.expect_value(t, instances.text_string(&s.identity), "beta")
+	// Frames shown while the queue is full queue nothing and ask for no other.
+	for _ in 0 ..< 3 {
+		r.sh.dirty = true
+		draw(t, &r)
+		testing.expect(t, !r.sh.dirty)
+		turn(&r)
+		testing.expect(t, !r.sh.dirty)
+	}
+	testing.expect_value(t, r.hub.queued, 1)
+
+	other, took := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, took && other.section == 1) {return}
+	appmodel.hub_finish_action(r.hub, other, 0)
+	turn(&r)
+	testing.expect(t, r.sh.dirty)
+	testing.expect_value(t, r.hub.queued, 0)
+	draw(t, &r)
+	testing.expect_value(t, r.hub.queued, 1)
+	testing.expect(t, !s.ask_refused)
+	r.sh.dirty = true
+	draw(t, &r)
+	turn(&r)
+	testing.expect_value(t, r.hub.queued, 1)
+
+	show, shown := appmodel.hub_begin_action(r.hub)
+	if !testing.expect(t, shown && show.section == 0 && show.verb == VERB_SHOW) {return}
+	testing.expect_value(t, show.key, screenfence.key_make(1, 1))
+	appmodel.hub_finish_action(r.hub, show, reader_act(r.reader, show))
+	// Done, and the detail not here yet: nothing is asked twice.
+	turn(&r)
+	draw(t, &r)
+	testing.expect_value(t, r.hub.queued, 0)
+	if !fed(t, &r, .Published) || !testing.expect(t, detail_is(&r, "beta")) {return}
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "beta runs daily"))
+	testing.expect_value(t, f.show_calls, 1)
+	r.sh.dirty = true
+	draw(t, &r)
+	testing.expect_value(t, r.hub.queued, 0)
+}
+
+@(private = "file")
+click_row :: proc(r: ^Rig, stamp: u64, index: int) {
+	view := appshell.View{shell = r.sh, section = 0, area = {200, 0, 1180, 840}, theme = &r.sh.theme}
+	SCREEN.event(r.sh.states[0], &view, {kind = .Click, target = {KIND_ROW, screenfence.key_make(stamp, index)}})
+}
+
+@(private = "file")
+no_visits :: proc(r: ^Rig) {
+	state_of(r).visits, r.reader.visits = 0, 0
+}
+
+@(private = "file")
+expect_visits :: proc(t: ^testing.T, r: ^Rig, screen, reader: int, loc := #caller_location) {
+	testing.expect_value(t, state_of(r).visits, screen, loc = loc)
+	testing.expect_value(t, r.reader.visits, reader, loc = loc)
+	no_visits(r)
+}
+
+// The selection at either end of 4096 rows: reads that keep the list compare no row.
+@(test)
+detail_searches_no_rows :: proc(t: ^testing.T) {
+	for end in ([?]int{0, 4095}) {
+		f := fake_make()
+		defer fake_done(&f)
+		for i in 0 ..< 4096 {
+			if !testing.expect(t, add(&f, fmt.tprintf("i%04d", i))) {return}
+		}
+		r: Rig
+		if !rig_open(t, &r, &f) {return}
+		defer rig_close(&r)
+		if !rows_fed(t, &r, 4096) {return}
+		click_row(&r, 1, end)
+		no_visits(&r)
+		// The first details: the show index was decoded once.
+		if !worked(t, &r, .Published) || !testing.expect(t, detail_is(&r, fmt.tprintf("i%04d", end))) {return}
+		expect_visits(t, &r, 0, 0)
+
+		// Details only.
+		if !testing.expect(t, add_run(&f, Run{session = 5, revision = 1, phase = .Completed})) {return}
+		testing.expect_value(t, act(r.reader, VERB_SHOW, screenfence.key_make(1, end)), Code.Done)
+		if !fed(t, &r, .Published) || !testing.expect(t, detail_is(&r, fmt.tprintf("i%04d", end))) {return}
+		expect_visits(t, &r, 0, 0)
+		testing.expect_value(t, model_data_of(&r).detail.run_count, 1)
+
+		// Health only, both ways.
+		f.place = .Refused
+		if !fed(t, &r, .Failed) {return}
+		f.place = .Ready
+		if !fed(t, &r, .Unchanged) {return}
+		expect_visits(t, &r, 0, 0)
+		testing.expect_value(t, state_of(&r).index, end)
+	}
+}
+
+@(test)
+moved_rows_are_found :: proc(t: ^testing.T) {
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "b")) {return}
+	if !testing.expect(t, add(&f, "c")) {return}
+	if !testing.expect(t, add(&f, "d")) {return}
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	if !rows_fed(t, &r, 3) {return}
+	click_row(&r, 1, 2)
+	if !worked(t, &r, .Published) || !testing.expect(t, detail_is(&r, "d")) {return}
+	s := state_of(&r)
+	no_visits(&r)
+
+	// Moved down by one: the old place, then the list to it.
+	_, err := inject_at(&f.items, 0, Item{profile = "default", identity = "a", name = "a", workflow = "daily", revision = 1})
+	if !testing.expect(t, err == nil && len(f.items) == 4) {return}
+	f.image.size += 1
+	// A snapshot that cannot be made commits nothing.
+	want := r.reader.want
+	if !fed(t, &r, .Failed, broken = true) {return}
+	testing.expect(t, r.sh.model.health[0].failed)
+	testing.expect(t, r.reader.want == want && r.reader.stamp == 1)
+	expect_visits(t, &r, 0, 5)
+	if !rows_fed(t, &r, 4) {return}
+	expect_visits(t, &r, 5, 5)
+	testing.expect_value(t, s.index, 3)
+	testing.expect_value(t, r.reader.want.index, 3)
+
+	// Gone: known to be gone until the list changes again.
+	if !testing.expect_value(t, len(f.items), 4) {return}
+	gone := f.items[3]
+	ordered_remove(&f.items, 3)
+	f.image.size += 1
+	if !rows_fed(t, &r, 3) {return}
+	expect_visits(t, &r, 3, 3)
+	testing.expect_value(t, s.index, -1)
+	f.place = .Refused
+	if !fed(t, &r, .Failed) {return}
+	f.place = .Ready
+	if !fed(t, &r, .Unchanged) {return}
+	expect_visits(t, &r, 0, 0)
+	testing.expect(t, s.has && s.index == -1)
+
+	// Back again.
+	restored: int
+	restored, err = append(&f.items, gone)
+	if !testing.expect(t, err == nil && restored == 1) {return}
+	f.image.size += 1
+	if !rows_fed(t, &r, 4) {return}
+	expect_visits(t, &r, 4, 4)
+	testing.expect_value(t, s.index, 3)
+	draw(t, &r)
+	testing.expect(t, drawn(&r, "d runs daily"))
+}
+
+// ---- refused setup -----------------------------------------------------------
+
+// The first read, then the read after a real Show, is refused its snapshot.
+@(test)
+refused_setup_stops :: proc(t: ^testing.T) {
+	for refused in ([?]int{1, 2}) {
+		f := fake_make()
+		defer fake_done(&f)
+		if !testing.expect(t, add(&f, "alpha")) {return}
+		r: Rig
+		if !rig_open(t, &r, &f) {return}
+		defer rig_close(&r)
+		r.refuse_in = refused
+		testing.expect_value(t, select_first(t, &r), Setup.No_Snapshot)
+		// A Show that was begun is finished once; nothing else was asked or done.
+		shows := u64(refused - 1)
+		testing.expect_value(t, r.hub.next_ticket, shows)
+		testing.expect_value(t, r.hub.outcome_count, int(shows))
+		testing.expect_value(t, r.hub.queued, 0)
+		testing.expect_value(t, r.hub.running, 0)
+		testing.expect_value(t, f.show_calls, 0)
+		testing.expect_value(t, f.remove_calls + f.stop_calls, 0)
+	}
+	// An empty queue gives no action to run or finish.
+	f := fake_make()
+	defer fake_done(&f)
+	r: Rig
+	if !rig_open(t, &r, &f) {return}
+	defer rig_close(&r)
+	_, ok := take(&r, VERB_REMOVE, 0)
+	testing.expect(t, !ok)
+	testing.expect_value(t, r.hub.running, 0)
+	testing.expect_value(t, r.hub.outcome_count, 0)
+}
+
+// A seed or a run that cannot be added leaves the fixture as it was.
+@(test)
+fixture_growth_refuses :: proc(t: ^testing.T) {
+	// lifetime: budget and memory outlive the fixture, which is released first.
+	budget := Budget{left = 2}
+	memory := Failing{budget = &budget, backing = context.allocator}
+	f := fake_make()
+	defer fake_done(&f)
+	items, ierr := make([dynamic]Item, 0, 1, mem.Allocator{failing_proc, &memory})
+	f.items = items
+	history, herr := make([dynamic]Run, 0, 1, mem.Allocator{failing_proc, &memory})
+	f.history = history
+	if !testing.expect(t, ierr == nil && herr == nil) {return}
+	testing.expect(t, add(&f, "alpha"))
+	testing.expect(t, add_run(&f, {session = 1}))
+	testing.expect(t, !add(&f, "beta"))
+	testing.expect(t, !add_run(&f, {session = 2}))
+	testing.expect_value(t, len(f.items), 1)
+	testing.expect_value(t, len(f.history), 1)
 }
 
 // ---- allocation failures -----------------------------------------------------
@@ -888,8 +1294,8 @@ failing_proc :: proc(
 allocation_failures :: proc(t: ^testing.T) {
 	f := fake_make()
 	defer fake_done(&f)
-	add(&f, "alpha")
-	add(&f, "team", .Project)
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add(&f, "team", .Project)) {return}
 	drafts: virtual.Arena
 	testing.expect(t, virtual.arena_init_growing(&drafts) == nil)
 	defer virtual.arena_destroy(&drafts)

@@ -473,8 +473,12 @@ of 56. Row columns: name (or the identity), workflow, scope (`user`, `project`),
 "Run 12  running". While the detail is on its way it says "Loading…". An instance
 without runs says "No runs yet."
 
-The selection is scope and identity, not an index. Its index is computed once per
-`Data` event and per selection, not per frame. Up and Down step and reveal it.
+The selection is scope and identity, not an index. Its index is kept with the list
+stamp it was found in, also when it is -1 (not listed): a `Data` event of the same
+stamp compares no row, and a new stamp tries the old place before it searches. The
+reader keeps the place of the wanted instance the same way, starting from the
+index `VERB_SHOW` decoded, and commits it only with a read that completes. Up and
+Down step and reveal it.
 The bar has one button, at the right edge:
 
 * the newest run is active: **Stop run**;
@@ -490,7 +494,9 @@ and without repeat, as in Runs.
 
 `need(s, v)` runs after each selection, `Data` and `Outcome`: it sends `Need` with
 the key of the selected row and posts `VERB_SHOW` when told to. A `Stale` outcome
-sends `Outcome{done = false}` first.
+sends `Outcome{done = false}` first. When the hub refuses that post, because other
+screens' actions fill the queue, the next `Shown` runs `need` again: their results
+reach this screen only as a redraw, and each shown frame tries once.
 
 | Situation | Text |
 | --- | --- |
@@ -613,7 +619,7 @@ header, for `profiles.problem`):
 | Header: "Settings", "Profile P, revision R"; when `legacy`: "~/.riela is present. Noko does not read it." at the right | 64 |
 | "Web console colors" with **System**, **Light**, **Dark** (96 x 32 each); the stored one is marked, Unset counts as System; without settings no buttons | 44 |
 | "Runs folder  runs  ready" and "Artifacts folder  artifacts (standard)  missing" | 56 |
-| Workers: a line, then **1** **2** **3** **4** (40 x 32), **Enable** or **Disable**, **Start** or **Stop** | 76 |
+| Workers: a line, then **1** **2** **3** **4** (40 x 32), **Enable** or **Disable**, **Start** or **Stop**. In an area below 448 wide Start stands below the counts (116 high) and Stop, which has no counts, in their place | 76 or 116 |
 | "Profiles" | 36 |
 | The list of profiles, 36 per row, "in use" at the active one | rest |
 | Bar | 56 |
@@ -875,7 +881,7 @@ shell does, and never opens a window.
 | `FENCE_MUTANT=ask_repeats` | fence | `ask_path`, `ask_table`, and the replay of `answered_waits_run` |
 | `INSTANCES_SCREEN_MUTANT=read_always` | instances | `image_read_on_change` |
 | `INSTANCES_SCREEN_MUTANT=remove_unread` (ignores the error of `store.runs`) | instances | `remove_needs_runs` |
-| `SETTINGS_SCREEN_MUTANT=busy_clears` | settings | `busy_keeps_profiles` |
+| `SETTINGS_SCREEN_MUTANT=busy_clears` | settings | `busy_keeps_profiles`, `one_write_at_a_time` |
 
 ## 11. mise task
 
@@ -908,7 +914,7 @@ python -B tests/app_shell/check.py source
 client=webhost.workers_client_requests,webhost.workers_client_bootstrap,webhost.workers_client_snapshot,webhost.workers_client_faults
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/fence:6: appscreens/instances:15: appscreens/settings:14: webhost:4:$client; do
+  for row in appscreens/fence:6: appscreens/instances:20: appscreens/settings:20: webhost:4:$client; do
     package="${row%%:*}"; rest="${row#*:}"; count="${rest%%:*}"; names="${rest#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" ${names:+-define:ODIN_TEST_NAMES=$names} -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }

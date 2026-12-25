@@ -425,6 +425,8 @@ shell_turn :: proc(event: window.Resident_Event, user: rawptr) -> window.Residen
 		if !ok {break}
 		if outcome.section >= 0 && outcome.section < sh.count {
 			send_event(sh, outcome.section, {kind = .Outcome, outcome = outcome})
+			// Keep this for every section's outcome: its redraw brings Shown to
+			// the active screen, which then retries what a full queue refused.
 			sh.dirty = true
 		}
 	}

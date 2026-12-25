@@ -19,7 +19,7 @@ import runstore "../../runstore"
 import runtrace "trace"
 
 @(private)
-OUTPUT_BYTES :: fr.MAX_TEXT_BYTES + 1 // one more, so that a longer file is refused
+OUTPUT_BYTES :: fr.MAX_RESULT_BYTES + 1 // one more, so that a longer file is refused
 @(private)
 MAX_RACES :: 5
 
@@ -67,7 +67,7 @@ Reader :: struct {
 	kept_stamp:       Stamp,
 	damaged_run:      u64, // 0: none
 	damaged_stamp:    Stamp,
-	races:            int,
+	races:            int, // in a row on the run of key, at most MAX_RACES
 	names_run:        u64,
 	names_definition: [32]u8,
 	steps:            []string, // lifetime: names arena
@@ -118,6 +118,9 @@ reader_close :: proc(r: ^Reader) {
 
 reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
 	if action.verb != VERB_SHOW {return appmodel.CODE_UNSUPPORTED}
+	was, _ := show_parts(r.key)
+	now, _ := show_parts(action.key)
+	if now != was {r.races = 0}
 	r.key = action.key
 	return 0
 }
@@ -195,7 +198,7 @@ observe :: proc(ctx: rawptr, revision: u64, digest: runstore.Digest, record: ^rs
 // Reads the journal of run into the scratch slot and keeps it only if it
 // validated completely. done false: the caller returns status.
 @(private)
-read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, full: bool, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> (status: appmodel.Read_Status, done: bool) {
+read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, races: int, full: bool, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> (status: appmodel.Read_Status, done: bool) {
 	slot := r.slots[1 - r.kept]
 	clear(&slot.events)
 	// The start is in the header, which arrives after the records.
@@ -204,7 +207,7 @@ read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, full: bool, dr
 	#partial switch reason {
 	case .None:
 	case .Ownership_Lost, .Stale, .Busy:
-		r.races += 1
+		r.races = min(races + 1, MAX_RACES)
 		if r.races < MAX_RACES {return .Unchanged, false}
 		return failed_run(problem, "Run %d changes too fast to read.", run), false
 	case .Missing:
@@ -227,7 +230,6 @@ read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, full: bool, dr
 	r.kept = 1 - r.kept
 	// stamp was taken before the read, so a change during it is seen next time.
 	r.has, r.kept_run, r.kept_stamp = true, run, stamp
-	r.races = 0
 	if r.damaged_run == run {r.damaged_run = 0}
 	return .Published, true
 }
@@ -243,15 +245,21 @@ load_output :: proc(r: ^Reader, run: u64, header: rs.Header, entry: runtrace.Att
 	if entry.output.size == 0 || (known && (kind == .Literal || kind == .Pass || kind == .Fail)) {
 		return .Not_Stored
 	}
+	// The engine's bound for the kind, whose tag is the plan's. Without a name of the kind, the widest one
+	// its wave allows.
+	limit := fr.result_limit(fr.Node_Kind(kind), entry.ticket.wave) if known else
+	         (fr.MAX_TEXT_BYTES if entry.ticket.wave != 0 else fr.MAX_RESULT_BYTES)
 	name := runhost.result_name(rs.Key{identity = header.identity, ticket = entry.ticket, attempt = entry.attempt}, entry.output)
-	n, state := r.store.file(r.store.user, r.home, run, string(name[:]), r.output)
+	// A receipt beyond the bound is refused before anything is read.
+	if u64(entry.output.size) > u64(limit) {return .Damaged}
+	n, state := r.store.file(r.store.user, r.home, run, string(name[:]), r.output[:limit + 1])
 	switch state {
 	case .Missing: return .Damaged if known else .Not_Stored
 	case .Refused: return .Damaged
 	case .Failed: return .Unreadable
 	case .Read:
 	}
-	if n < 0 || n > len(r.output) || n != int(entry.output.size) {return .Damaged}
+	if n < 0 || n > limit || n != int(entry.output.size) {return .Damaged}
 	when MUTANT != "trust_output" {
 		digest: [32]u8
 		hash: sha2.Context_256
@@ -260,7 +268,7 @@ load_output :: proc(r: ^Reader, run: u64, header: rs.Header, entry: runtrace.Att
 		sha2.final(&hash, digest[:])
 		if digest != entry.output.hash {return .Damaged}
 	}
-	if !fr.text_valid(r.output[:n]) {return .Damaged}
+	if !fr.text_ok(r.output[:n], limit) {return .Damaged}
 	r.output_n = n
 	return .Shown
 }
@@ -303,10 +311,12 @@ publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Dr
 	copy(order, trace.entries[:trace.count])
 	runtrace.trace_order(order)
 	ordinals: [runtrace.MAX_TICKETS + 1]u32
+	step_count := 0
 	for e, i in order {
 		// trace_add refuses a serial outside 1 to MAX_TICKETS.
 		ordinals[e.ticket.serial] += 1
 		rows[i] = {entry = e, ordinal = ordinals[e.ticket.serial]}
+		if rows[i].ordinal == 1 {step_count += 1}
 	}
 	copy(events, slot.events[:])
 	for name, i in r.steps {
@@ -333,6 +343,7 @@ publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Dr
 		now      = now,
 		attempts = rows,
 		omitted  = trace.omitted,
+		step_count = step_count,
 		steps    = steps,
 		events   = events,
 		output   = r.output_state,
@@ -345,6 +356,9 @@ publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Dr
 
 reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
 	run, attempt := show_parts(r.key)
+	// Only a race carries the count of races on: any other result ends it.
+	races := r.races
+	r.races = 0
 	if run == 0 {
 		// Paused. The first, empty snapshot tells the screen that the source is open.
 		if r.announced {return .Unchanged}
@@ -379,7 +393,7 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 			if now_of(r, slot) / 1000 == r.published.second {return .Unchanged}
 		}
 	} else {
-		status, done := read_journal(r, run, attempt, stamp, full, draft, problem)
+		status, done := read_journal(r, run, attempt, stamp, races, full, draft, problem)
 		if !done {return status}
 	}
 	slot := r.slots[r.kept]

@@ -49,7 +49,10 @@ Screen_State :: struct {
 	scope:        instances.Scope,
 	identity:     instances.Text,
 	index:        int, // of the selection in the latest data, -1 none
+	indexed:      u64, // the list stamp index is of; -1 then means not listed
+	visits:       int, // rows compared to find the selection, counted in tests
 	ask:          screenfence.Ask,
+	ask_refused:  bool, // the hub had no room for the detail request
 	confirm:      decide.Confirm,
 	prompt_drawn: u64, // the subject whose prompt the last build drew
 	name:         instances.Text, // of the confirmed subject
@@ -86,11 +89,22 @@ selected_index :: proc(s: ^Screen_State, data: ^Data) -> (int, bool) {
 }
 
 @(private)
+is_selected :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
+	when ODIN_TEST {s.visits += 1}
+	row := &data.rows[index]
+	return row.scope == s.scope && row.identity == s.identity
+}
+
+// Rows of one stamp are the same rows, so the index, or its absence, stands.
+// Else the old place is tried before the list is searched.
+@(private)
 reindex :: proc(s: ^Screen_State, data: ^Data) {
+	if !s.has || data.stamp == s.indexed {return}
+	s.indexed = data.stamp
+	if s.index >= 0 && s.index < len(data.rows) && is_selected(s, data, s.index) {return}
 	s.index = -1
-	if !s.has {return}
-	for &row, i in data.rows {
-		if row.scope == s.scope && row.identity == s.identity {
+	for i in 0 ..< len(data.rows) {
+		if is_selected(s, data, i) {
 			s.index = i
 			return
 		}
@@ -143,6 +157,7 @@ step :: proc(s: ^Screen_State, e: decide.Confirm_Event) -> (changed: bool, send:
 // Asks the reader for the details of the selection when the rules say so.
 @(private)
 need :: proc(s: ^Screen_State, v: ^appshell.View) {
+	s.ask_refused = false
 	data, ok := data_of(v)
 	if !ok {return}
 	index, found := selected_index(s, data)
@@ -154,6 +169,8 @@ need :: proc(s: ^Screen_State, v: ^appshell.View) {
 	ticket, posted := appshell.view_post(v, VERB_SHOW, key)
 	if posted {
 		s.ask, _ = screenfence.ask_step(s.ask, {kind = .Posted, key = key, ticket = ticket})
+	} else {
+		s.ask_refused = true
 	}
 }
 
@@ -345,10 +362,10 @@ screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
 select_row :: proc(s: ^Screen_State, data: ^Data, index: int) -> bool {
 	row := &data.rows[index]
 	if s.has && row.scope == s.scope && row.identity == s.identity {
-		s.index = index
+		s.index, s.indexed = index, data.stamp
 		return false
 	}
-	s.has, s.scope, s.identity, s.index = true, row.scope, row.identity, index
+	s.has, s.scope, s.identity, s.index, s.indexed = true, row.scope, row.identity, index, data.stamp
 	s.note_n = 0
 	if armed(s) {step(s, {kind = .Back})}
 	return true
@@ -503,6 +520,9 @@ screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> boo
 	case .Shown:
 		// Changes nothing that is drawn, so it asks for no rebuild.
 		if s.prompt_drawn != 0 {step(s, {kind = .Shown, run = s.prompt_drawn})}
+		// Other screens' results free the shared queue and tell this one nothing
+		// but a redraw: ask again here. A full hub is tried once per shown frame.
+		if s.ask_refused {need(s, v)}
 		return false
 	case .Hidden:
 		changed, _ := step(s, {kind = .Back})

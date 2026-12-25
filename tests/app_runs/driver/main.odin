@@ -121,7 +121,7 @@ publish_timeline :: proc(hub: ^appmodel.Hub, count: int) -> bool {
 	for &line, i in events {
 		line.row = {revision = u64(i + 2), kind = .Reserve}
 	}
-	data^ = {run = 30, recorded = true, ending = .Succeeded, now = 10000, attempts = attempts, events = events}
+	data^ = {run = 30, recorded = true, ending = .Succeeded, now = 10000, attempts = attempts, step_count = 2, events = events}
 	appmodel.hub_publish(hub, 1, snapshot, draft)
 	return true
 }

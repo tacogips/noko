@@ -413,8 +413,9 @@ hub itself answers `CODE_UNSUPPORTED`, so a caller waits for the first snapshot 
    trace and events, in the scratch slot, not in the kept one. The result counts
    only if the reason is `.None`. Then swap the slots.
    * `.Ownership_Lost`, `.Stale` and `.Busy` are races with the writer: return
-     `.Unchanged` and count them. From the fifth in a row, `.Failed` with "Run N
-     changes too fast to read." Any success resets the count.
+     `.Unchanged` and count them. From the fifth in a row on one run, `.Failed`
+     with "Run N changes too fast to read." Another run, a pause or any result
+     that is not a race resets the count. A changed stamp alone does not.
    * `.Missing`: as in step 2.
    * Every other reason: `.Failed`, "The journal of run N is damaged." for
      `.Corrupt`, `.Identity_Mismatch` and `.Incomplete`, else "Run N cannot be read."
@@ -431,7 +432,8 @@ below `start` (the machine started again since) gives `last`.
 Cost: an image is at most 144 + 4095 * 1088 bytes, about 4.5 MB, plus the seal.
 It is read at most once a second and only while the run writes. Memory of the
 reader: two traces, two arrays of 4096 `Event_Line`, one 1 MiB source buffer
-allocated only while names are read, and one buffer of 4097 bytes.
+allocated only while names are read, and one buffer of 65537 bytes. A snapshot
+copies only the output it shows, at its validated size.
 
 If the journal of one run is refused while the screen still holds another run, the
 problem line names the refused run. The header and the list always use `Data.run`
@@ -460,11 +462,15 @@ For the selected attempt:
 
 * not ended: `.Pending`;
 * `output.size == 0`, or a known node kind of Literal, Pass or Fail: `.Not_Stored`;
-* else read `runhost.result_name(rs.Key{header.identity, ticket, attempt}, output)`:
+* else take the bound of the engine: `flowrun.result_limit(kind, ticket.wave)`,
+  or for an unknown kind 4096 bytes in a wave and `MAX_RESULT_BYTES` (65536)
+  outside one. A receipt above it gives `.Damaged` without a read.
+* read `runhost.result_name(rs.Key{header.identity, ticket, attempt}, output)`:
   `.Missing` gives `.Not_Stored` if the kind is unknown, else `.Damaged`.
   `.Refused` gives `.Damaged`, `.Failed` gives `.Unreadable`.
 * The number of bytes must equal `output.size`, the SHA-256 must equal
-  `output.hash`, and `flowrun.text_valid` must accept it. Otherwise `.Damaged`,
+  `output.hash`, and `flowrun.text_ok` with that bound must accept it (UTF-8,
+  not blank, no NUL). Otherwise `.Damaged`,
   and no byte of it is shown.
 
 `wrap` splits at `\n` (a `\r` before it is dropped) and then at 80 columns. A rune
@@ -531,6 +537,7 @@ Texts:
 | --- | --- |
 | No runs | No runs yet. Start one with: noko run <workflow> |
 | A run is selected and there is no Timeline data yet, or `run` differs from `Data.run` | Loading run 12… |
+| The selected number is above `MAX_RUN` | Run 8796093022208 has a number too large to show its steps. |
 | Not recorded | This run has not written its first event yet. |
 | No step selected | Select a step to see its output. |
 | The selected step differs from `Data.attempt` | Loading output… |
@@ -548,8 +555,10 @@ the shown duration.
 Input:
 
 * A click on a run, step or tab selects it and moves the focus there. Run rows use
-  target kind 1 with the run number, step rows kind 2 with the attempt, tabs kinds
-  3 and 4. Numbers above `MAX_RUN` are drawn without a target.
+  target kind 1 with the run number, step rows kind 2 with `show_key(run, attempt)`,
+  tabs kinds 3 and 4. A step click counts only for the run that is selected and in
+  `Data`. Numbers above `MAX_RUN` are drawn without a target; selecting one by key,
+  at first display or from the menu shows why it has no steps and asks nothing.
 * Up and Down move in the focused list and reveal the row. Left and Right change
   the focus. Tab is left to the shell.
 * Another run clears the step, the row lists and the output offset.
@@ -907,13 +916,20 @@ not copied from output.
 For `replaced_bound`: 301 attempts, 300 of them replaced, 256 kept, so 44 omitted and
 256 + 1 entries.
 
-`appscreens/timeline`, 13 tests with a fake `Store`:
+`appscreens/timeline`, 22 tests with a fake `Store`:
 
 | Test | Expectation |
 | --- | --- |
 | `keys` | parts of `show_key(12, 8190)` are 12 and 8190; run above `MAX_RUN` and attempt 8192 are refused |
 | `reads_on_change` | 10 reads with one stamp: 1 journal call. New stamp: 2. `full`: 3. A new reader with key 0: the first read is `.Published` with `run` 0, the next ones `.Unchanged`, also when `full`; no call of `stamp`, `journal` or `file`. Key 0 after a run was published: `.Unchanged` |
-| `races_are_quiet` | four `.Ownership_Lost` are `.Unchanged`, the fifth `.Failed`, then a success publishes |
+| `races_are_quiet` | four races are `.Unchanged`, the fifth `.Failed`, then a success publishes; another run, a missing or refused journal, a success or a pause in between starts again |
+| `open_fails_cleanly` | every failing allocation of `reader_open` leaves no reader |
+| `output_limits` | the engine's bound of each kind and wave, shown whole or not at all |
+| `failed_view_reads` | a failed first and later read keep health and rows as the worker does |
+| `stale_step_hits` | a press on a step of one run selects nothing after another run is chosen |
+| `unsupported_run_numbers` | `MAX_RUN` is followed, `MAX_RUN + 1` is explained and asks nothing |
+| `index_follows_rows` | cached places follow reordered, missing and replaced runs and attempts |
+| `work_follows_view` | rows visited per frame, scroll and arrow are the same for 40 and for thousands |
 | `failed_read_keeps_data` | an observer that reported 3 records and then `.Corrupt`: `.Failed`, and the next good read has only the good records |
 | `events_match_cli` | `event_row_names` of a hand-written history give the spellings in `noko session events` |
 | `names` | a plan with two required parameters gives the ids `a`, `q`; one changed source byte gives no names |
@@ -984,8 +1000,9 @@ Each value must fail exactly the named tests. A clean run comes before and after
 | `RUNDECIDE_MUTANT` | `post_unopened` | `follow_due` ignores `ready` | `follow_opening`, and the replay of `opening_run` |
 | `RUNDECIDE_MUTANT` | `bar_overflow` | `left` is not limited to `track - MIN_BAR` | `bar_values`, `bar_scan`, `bar_limits` |
 | `RUNTRACE_MUTANT` | `keep_old_open` | a replaced attempt is not ended | `repeated_command`, `replaced_bound` |
-| `TIMELINE_SCREEN_MUTANT` | `reread` | the stamp is ignored | `reads_on_change`, `live_clock` |
-| `TIMELINE_SCREEN_MUTANT` | `trust_output` | the digest is not compared | `output_checked` |
+| `TIMELINE_SCREEN_MUTANT` | `reread` | the stamp is ignored | `reads_on_change`, `live_clock`, `failed_view_reads` |
+| `TIMELINE_SCREEN_MUTANT` | `trust_output` | the digest is not compared | `output_checked`, `output_limits`, `texts` |
+| `TIMELINE_SCREEN_MUTANT` | `prefix_scan` | no place is kept: every lookup searches from the start | `work_follows_view` |
 
 If a control fails other tests than these, find out why before changing the list.
 
@@ -1020,7 +1037,7 @@ python -B tests/app_runs/check.py model "$d/follow-replay" "$d/model"
 python -B tests/app_runs/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:14 appscreens/operations:9; do
+  for row in appscreens/timeline/decide:6 appscreens/timeline/trace:7 appscreens/timeline:20 appscreens/operations:9; do
     package="${row%:*}"; count="${row#*:}"; label=$(echo "$package" | tr / -)
     fixture=$(mktemp -d "$d/$mode/$label.XXXXXXXX")
     out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$mode/$label-tests" 2>&1) || { echo "$out"; exit 1; }

@@ -84,6 +84,7 @@ Data :: struct {
 	now:      u64, // offset: the clock while open, else the last event
 	attempts: []Step_Row, // lifetime: snapshot arena; in order of issue
 	omitted:  int,
+	step_count: int, // rows of attempts with ordinal 1, counted when published
 	steps:    []string, // lifetime: snapshot arena; by step index, empty when unknown
 	events:   []Event_Line, // lifetime: snapshot arena; oldest first
 	output:   Output_State,

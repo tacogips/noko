@@ -50,6 +50,11 @@ view_data :: proc(v: ^View, id: string, $T: typeid) -> (^T, bool) {
 	return appmodel.model_data(&v.shell.model, id, T)
 }
 
+// Tells whether view_data returns the data it returned before. 0: no data.
+view_revision :: proc(v: ^View, id: string) -> u64 {
+	return appmodel.model_revision(&v.shell.model, id)
+}
+
 // "" when the last read worked. Borrowed for this call.
 view_problem :: proc(v: ^View) -> string {
 	health := &v.shell.model.health[v.section]
