@@ -285,7 +285,7 @@ admissions_cases :: proc(t: ^testing.T) {
 		step:  Step,
 		index: int,
 	}
-	for c in ([]Case{{false, .Publish_Receipt, 1}, {false, .Lock_Rename, 0}, {false, .Lock_Sync, 0}, {true, .Publish_Receipt, 1}, {true, .Remove_Backup, 0}}) {
+	for c in ([]Case{{false, .Publish_Receipt, 1}, {false, .Lock_Rename, 0}, {false, .Lock_Sync, LOCK_TRANSFER}, {true, .Publish_Receipt, 1}, {true, .Remove_Backup, 0}}) {
 		f := installed(t) if c.ci else fixture(t)
 		defer fixture_destroy(f)
 		o := Options{verb = .Ci} if c.ci else installation(f)

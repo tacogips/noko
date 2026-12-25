@@ -23,11 +23,18 @@ guard_release :: proc(g: ^Guard) {
 	g^ = {-1, -1}
 }
 
-// Take the store guard. Only an exclusive guard may create the store.
+// Take the store guard. Only an exclusive guard may create the store, and it
+// confirms the entries of .noko and packages first. A shared guard creates nothing.
 @(private)
-guard_take :: proc(paths: Paths, exclusive: bool) -> (g: Guard, present: bool, err: string) {
+guard_take :: proc(paths: Paths, exclusive: bool, w: ^Work = nil) -> (g: Guard, present: bool, err: string) {
 	g = {-1, -1}
-	fd, found := open_dir(paths.store_root, exclusive)
+	fd: i32
+	found: Stat_Result
+	if exclusive {
+		fd, found = open_confirmed(w, paths.store_root, 2)
+	} else {
+		fd, found = open_dir(paths.store_root)
+	}
 	if found == .Absent {return g, false, ""}
 	if found != .Found {return g, false, "unsafe package store"}
 	g.store = fd
@@ -119,7 +126,9 @@ Admissions :: struct {
 }
 
 @(private)
-LOCK_TRANSFER :: -1 // the File_Transfer index of the lockfile
+LOCK_TRANSFER :: -1 // the file step index of the lockfile
+@(private)
+JOURNAL_TRANSFER :: -2 // the file step index of the journal
 
 @(private)
 DETACHED :: "admission receipt directory changed; recovery required"
@@ -281,19 +290,66 @@ journal_bytes :: proc(plan: Plan, changes: []Change, next_lock: []u8) -> []u8 {
 	return transmute([]u8)text
 }
 
-// Undo completed effects in reverse order. It stops at the first object it does
-// not own or cannot restore, leaving the rest for recovery. A detached
-// admissions directory is never restored into.
+// Whether name still is the saved receipt: the same object with the same bytes.
+@(private)
+receipt_is :: proc(dir: i32, name: string, c: Change) -> bool {
+	m, found := stat_at(dir, name)
+	if found != .Found || m.id != c.receipt_id {return false}
+	data, read := read_at(dir, name)
+	return read == .Found && hex_sha256(data) == c.prior_receipt_digest
+}
+
+// Remove the published receipt and return the saved one. A backup that is not
+// the saved receipt is never promoted.
+@(private)
+restore_receipt :: proc(w: ^Work, store_fd: i32, admissions: Admissions, c: Change, index: int) -> bool {
+	if c.receipt_published && !(admissions_bound(store_fd, admissions) && remove_owned(admissions.fd, c.file, c.published_id, c.receipt_trash)) {return false}
+	if !c.receipt_moved {return true}
+	return proceed(w, .Restore_Receipt, index) && admissions_bound(store_fd, admissions) &&
+	       receipt_is(admissions.fd, c.receipt_backup, c) &&
+	       move_owned(admissions.fd, c.receipt_backup, c.file, c.receipt_id, .Restore) == .Moved
+}
+
+@(private)
+restore_tree :: proc(w: ^Work, store_fd: i32, c: Change, index: int) -> bool {
+	if c.tree_published && !remove_owned(store_fd, c.key, c.stage_id, c.trash) {return false}
+	if !c.tree_moved {return true}
+	if !proceed(w, .Restore, index) {return false}
+	m, found := stat_at(store_fd, c.backup)
+	if found != .Found || m.id != c.tree_id {return false}
+	return move_owned(store_fd, c.backup, c.key, c.tree_id, .Restore) == .Moved
+}
+
+// Every reverted effect left the previous object, or the previous absence.
+@(private)
+reverted :: proc(store_fd, admissions: i32, c: Change) -> bool {
+	if c.tree_moved {
+		m, found := stat_at(store_fd, c.key)
+		if found != .Found || m.id != c.tree_id {return false}
+	} else if c.tree_published && !absent_at(store_fd, c.key) {
+		return false
+	}
+	if c.receipt_moved {return receipt_is(admissions, c.file, c)}
+	return !c.receipt_published || absent_at(admissions, c.file)
+}
+
+// Undo completed effects in reverse order. The receipt and the tree of one
+// package are independent: both are attempted. After a package that cannot be
+// restored, the rest is left for recovery. A detached admissions directory is
+// never restored into. True only when every reverted effect was confirmed.
 @(private)
 roll_back :: proc(w: ^Work, store_fd: i32, admissions: Admissions, changes: []Change) -> bool {
 	if !admissions_bound(store_fd, admissions) {return false}
 	#reverse for c, i in changes {
-		if c.receipt_published && !(admissions_bound(store_fd, admissions) && remove_owned(admissions.fd, c.file, c.published_id, c.receipt_trash)) {return false}
-		if c.receipt_moved && !(proceed(w, .Restore, i) && admissions_bound(store_fd, admissions) && move_owned(admissions.fd, c.receipt_backup, c.file, c.receipt_id, .Restore) == .Moved) {return false}
-		if c.tree_published && !remove_owned(store_fd, c.key, c.stage_id, c.trash) {return false}
-		if c.tree_moved && !(proceed(w, .Restore, i) && move_owned(store_fd, c.backup, c.key, c.tree_id, .Restore) == .Moved) {return false}
+		receipt := restore_receipt(w, store_fd, admissions, c, i)
+		tree := restore_tree(w, store_fd, c, i)
+		if !receipt || !tree {return false}
 	}
-	return proceed(w, .Rollback_Sync) && posix.fsync(posix.FD(store_fd)) == .OK && posix.fsync(posix.FD(admissions.fd)) == .OK && admissions_bound(store_fd, admissions)
+	if !proceed(w, .Rollback_Sync) || posix.fsync(posix.FD(store_fd)) != .OK || posix.fsync(posix.FD(admissions.fd)) != .OK {return false}
+	for c in changes {
+		if !reverted(store_fd, admissions.fd, c) {return false}
+	}
+	return admissions_bound(store_fd, admissions)
 }
 
 // Clear the journal after the store reached a durable state. If the removal
@@ -331,7 +387,9 @@ apply_changes :: proc(w: ^Work, store_fd: i32, admissions: Admissions, lock_fd: 
 			if !proceed(w, .Publish_Stage, i) {return "publishing the package failed", .Undo}
 			// Only the validated stage directory is accepted under the public name.
 			switch move_owned(store_fd, c.stage, c.key, c.stage_id, .Transfer) {
-			case .Moved: c.tree_published, c.staged = true, false
+			case .Moved:
+				c.tree_published, c.staged = true, false
+				_ = proceed(w, .Tree_Published, i)
 			case .None: return "publishing the package failed", .Undo
 			case .Unresolved, .Stranded: return "publishing the package is uncertain; recovery required", .Keep_Pending
 			}
@@ -354,7 +412,7 @@ apply_changes :: proc(w: ^Work, store_fd: i32, admissions: Admissions, lock_fd: 
 			if publication != .Durable {return "writing the admission receipt failed", .Undo}
 		}
 	}
-	if posix.fsync(posix.FD(store_fd)) != .OK || posix.fsync(posix.FD(admissions.fd)) != .OK {
+	if !sync_step(w, store_fd, .Store_Sync, 0) || !sync_step(w, admissions.fd, .Store_Sync, 1) {
 		return "syncing the package store failed", .Undo
 	}
 	if !admissions_bound(store_fd, admissions) {return DETACHED, .Keep_Pending}
@@ -364,10 +422,9 @@ apply_changes :: proc(w: ^Work, store_fd: i32, admissions: Admissions, lock_fd: 
 	if !admissions_bound(store_fd, admissions) {return DETACHED, .Keep_Pending}
 	if rename {
 		binding := Binding{store = store_fd, admissions = admissions}
-		publication, _ = write_atomic_publication(lock_fd, LOCKFILE_NAME, next_lock, 0o644, false, w, LOCK_TRANSFER, &binding)
+		publication, _ = write_atomic_publication(lock_fd, LOCKFILE_NAME, next_lock, 0o644, false, w, LOCK_TRANSFER, &binding, .Lock_Sync)
 		if binding.lost {return DETACHED, .Keep_Pending}
 	}
-	if publication == .Durable && !proceed(w, .Lock_Sync) {publication = .Visible}
 	switch store.publication_finish(publication) {
 	case .Undo: return "writing the lockfile failed", .Undo
 	case .Keep_Pending: return "lockfile publication is uncertain; recovery required", .Keep_Pending
@@ -399,10 +456,11 @@ stage_changes :: proc(w: ^Work, store_fd: i32, paths: Paths, plan: Plan, changes
 @(private)
 commit :: proc(w: ^Work, paths: Paths, plan: Plan) -> string {
 	if !complete(w) {return OUT_OF_MEMORY}
-	lock_fd, lock_found := open_dir(paths.lock_root, true)
+	// The user lock root is the managed .noko itself; a project root is the cwd.
+	lock_fd, lock_found := open_confirmed(w, paths.lock_root, 1 if paths.scope == SCOPE_USER else 0)
 	if lock_found != .Found {return "unsafe lock root"}
 	defer close_fd(lock_fd)
-	guard, held, problem := guard_take(paths, true)
+	guard, held, problem := guard_take(paths, true, w)
 	if problem != "" {return problem}
 	if !held {return "unsafe package store"}
 	defer guard_release(&guard)
@@ -443,8 +501,14 @@ commit :: proc(w: ^Work, paths: Paths, plan: Plan) -> string {
 	if !admissions_bound(guard.store, admissions) {return "admission receipt directory changed"}
 	if !proceed(w, .Journal_Write) {return "writing the transaction journal failed"}
 	if !admissions_bound(guard.store, admissions) {return "admission receipt directory changed"}
-	marked, _ := write_atomic_publication(guard.store, JOURNAL_NAME, journal, 0o600, true)
-	if marked != .Durable {return "writing the transaction journal failed"}
+	// Nothing is applied without a durable journal. A visible one stays and
+	// blocks the next writer.
+	marked, _ := write_atomic_publication(guard.store, JOURNAL_NAME, journal, 0o600, true, w, JOURNAL_TRANSFER)
+	switch marked {
+	case .Unpublished: return "writing the transaction journal failed"
+	case .Visible: return "transaction journal publication is uncertain; recovery required"
+	case .Durable:
+	}
 
 	failure, finish := apply_changes(w, guard.store, admissions, lock_fd, plan, changes, next_lock)
 	switch finish {

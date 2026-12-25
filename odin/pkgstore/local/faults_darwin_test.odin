@@ -461,7 +461,7 @@ publication_cases :: proc(t: ^testing.T) {
 			}
 			before, database := snapshot(f), rows(f)
 			lock_before, _ := read_path(join(f.env.cwd, LOCKFILE_NAME))
-			fault := refuse_steps(step, 0)
+			fault := refuse_steps(step, LOCK_TRANSFER if step == .Lock_Sync else 0)
 			d := drive(f, o, 0, probe_of(&fault))
 			lock_after, _ := read_path(join(f.env.cwd, LOCKFILE_NAME))
 			testing.expect(t, fault.hits[0] == 1 && d.code == 1 && rows(f) == database)
@@ -590,6 +590,7 @@ transaction_fault_cases :: proc(t: ^testing.T) {
 	publication_cases(t)
 	collision_cases(t)
 	stage_cases(t)
+	durability_cases(t)
 }
 
 @(private)

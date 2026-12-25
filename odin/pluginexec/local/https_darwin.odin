@@ -133,6 +133,10 @@ https_get :: proc(s: ^Session, url: string, limit: int, index: bool, prefix: str
 // The body is owned by context.allocator. problem is a complete message.
 @(private)
 fetch_index :: proc(s: ^Session, catalog: Catalog) -> (body: []u8, problem: string) {
+	if f := s.env.fault; f != nil {
+		f.fetches += 1
+		if f.refuse_fetch {return nil, problem_of(INDEX_FAILED, "refused by the test")}
+	}
 	switch route_of(catalog.url) {
 	case .Refused:
 		return nil, "invalid plugin catalog endpoint"

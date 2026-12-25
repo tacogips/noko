@@ -185,6 +185,37 @@ open_dir :: proc(path: string, create := false) -> (fd: i32, result: Stat_Result
 	return current, .Found
 }
 
+// Open path for an exclusive writer, creating what is missing, and make the
+// entries of its last `managed` components durable in their parents. An entry
+// that already exists is confirmed too: the confirmation after its creation may
+// have failed.
+@(private)
+open_confirmed :: proc(w: ^Work, path: string, managed: int) -> (i32, Stat_Result) {
+	base := path
+	for _ in 0 ..< managed {base, _ = parent_of(base)}
+	current, found := open_dir(base, true)
+	if found != .Found {return -1, .Failed}
+	rest := path[len(base):]
+	for rest != "" {
+		slash := strings.index_byte(rest, '/')
+		part := rest if slash < 0 else rest[:slash]
+		rest = "" if slash < 0 else rest[slash + 1:]
+		if part == "" {continue}
+		b: Path_Buffer
+		_ = posix.mkdirat(posix.FD(current), cstr(part, &b), private_mode(0o700))
+		child := open_dir_at(current, part)
+		parent, known := identity_of(current)
+		confirmed := child >= 0 && known && proceed(w, .Confirm_Parent, int(parent.inode)) && posix.fsync(posix.FD(current)) == .OK
+		close_fd(current)
+		if !confirmed {
+			close_fd(child)
+			return -1, .Failed
+		}
+		current = child
+	}
+	return current, .Found
+}
+
 // Sorted entry names without "." and "..".
 @(private)
 list_dir :: proc(fd: i32) -> ([]string, bool) {
@@ -279,7 +310,7 @@ publication_needs_rollback :: proc(p: Publication) -> bool {
 // transferred or removed. A temporary this call did not create is never removed.
 // With bound, nothing is transferred once the live admissions directory changed.
 @(private)
-write_atomic_publication :: proc(dir: i32, name: string, data: []u8, mode: u16, exclusive := false, w: ^Work = nil, index := 0, bound: ^Binding = nil) -> (publication: Publication, id: Identity) {
+write_atomic_publication :: proc(dir: i32, name: string, data: []u8, mode: u16, exclusive := false, w: ^Work = nil, index := 0, bound: ^Binding = nil, sync := Step.Directory_Sync) -> (publication: Publication, id: Identity) {
 	storage, gone: Path_Buffer
 	b: Path_Buffer
 	temporary: string
@@ -293,7 +324,7 @@ write_atomic_publication :: proc(dir: i32, name: string, data: []u8, mode: u16, 
 	created, known := identity_of(fd)
 	written := known && write_all(fd, data) && posix.fchmod(posix.FD(fd), private_mode(mode)) == .OK && posix.fsync(posix.FD(fd)) == .OK
 	closed := posix.close(posix.FD(fd)) == .OK
-	if w != nil && !proceed(w, .File_Transfer, index) {written = false}
+	if !proceed(w, .File_Transfer, index) {written = false}
 	renamed := false
 	if written && closed {
 		if exclusive {
@@ -318,7 +349,7 @@ write_atomic_publication :: proc(dir: i32, name: string, data: []u8, mode: u16, 
 		if known {_ = remove_owned(dir, temporary, created, fmt.bprintf(gone[:], "%s.gone", temporary))}
 		return .Unpublished, {}
 	}
-	if posix.fsync(posix.FD(dir)) != .OK {return .Visible, created}
+	if !proceed(w, sync, index) || posix.fsync(posix.FD(dir)) != .OK {return .Visible, created}
 	return .Durable, created
 }
 
@@ -326,6 +357,12 @@ write_atomic_publication :: proc(dir: i32, name: string, data: []u8, mode: u16, 
 write_atomic :: proc(dir: i32, name: string, data: []u8, mode: u16) -> bool {
 	publication, _ := write_atomic_publication(dir, name, data, mode)
 	return publication == .Durable
+}
+
+// A directory sync a test can observe and refuse in place of the real one.
+@(private)
+sync_step :: proc(w: ^Work, dir: i32, step: Step, index := 0) -> bool {
+	return proceed(w, step, index) && posix.fsync(posix.FD(dir)) == .OK
 }
 
 @(private)

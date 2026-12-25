@@ -35,7 +35,7 @@ TABLE := [?]Guide {
 	{"drone", "Follow and control delegated agents.", #load("text/drone.md", string)},
 	{"environment", "Report and reload the settings a process uses.", #load("text/environment.md", string)},
 	{"events", "Receive, replay and serve local events.", #load("text/events.md", string)},
-	{"gc", "Report expired local storage and remove nothing.", #load("text/gc.md", string)},
+	{"gc", "Preview expired local storage, or delete it with --yes.", #load("text/gc.md", string)},
 	{"gmail", "Read mail, once an account is connected.", #load("text/gmail.md", string)},
 	{"google", "Sign in to Google accounts.", #load("text/google.md", string)},
 	{"gql", "Use the short name of noko graphql.", #load("text/gql.md", string)},

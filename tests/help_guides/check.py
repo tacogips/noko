@@ -133,6 +133,32 @@ def word_problems(texts):
             if not holds_word(texts.get(word, ""), action)]
 
 
+# The promise of the old report-only build. gc deletes with --yes, so no text may
+# make it, whatever else it says.
+GC_OLD_PROMISE = re.compile(r"removes? nothing|deletes? nothing|nothing in any mode|never (removes|deletes) anything", re.I)
+GC_ROOT_LINE = "Preview expired local storage, or delete it with --yes."
+GC_WARNINGS = ("--yes", "--dry-run", "preview", "cannot be recovered")
+
+
+def gc_problems(body, root_line):
+    """What the gc guide body and its root summary get wrong about deletion."""
+    problems = []
+    for what, text in (("guide", body), ("root line", root_line)):
+        if GC_OLD_PROMISE.search(text):
+            problems.append(f"{what} promises that nothing is deleted")
+    flat = " ".join(body.split())
+    problems.extend(f"guide lacks {word}" for word in GC_WARNINGS if word not in flat)
+    if root_line != GC_ROOT_LINE:
+        problems.append("root line differs")
+    return problems
+
+
+def gc_summary():
+    table = (ROOT / "odin/guides/guides.odin").read_text()
+    found = re.search(r'\{"gc", "([^"]*)"', table)
+    return found.group(1) if found else ""
+
+
 def guide_texts():
     return {path.stem: path.read_text() for path in TEXTS.glob("*.md")}
 
@@ -143,6 +169,8 @@ def source():
     check(not problems, "main.odin, the words and the guide files agree", problems)
     missing = word_problems(texts)
     check(not missing, "every expected word is in its guide", missing)
+    wrong = gc_problems(texts.get("gc", ""), gc_summary())
+    check(not wrong, "the gc guide and root line warn about deletion", wrong)
 
 
 def private_dir(parent, name):
@@ -188,6 +216,12 @@ def run(noko, work):
         check((other.returncode, other.stdout, other.stderr) == (0, root.stdout, b""), f"{args} equals help", shown(other))
     for word in WORDS:
         check(f"\n- `{word}`: ".encode() in root.stdout, f"root lists {word}")
+
+    # What the built command prints, not only what the files hold.
+    line = re.search(r"\n- `gc`: ([^\n]*)", root.stdout.decode())
+    for form, shown_text in (("help gc", call("help", "gc")), ("gc --skill", call("gc", "--skill"))):
+        wrong = gc_problems(shown_text.stdout.decode(), line.group(1) if line else "")
+        check(shown_text.returncode == 0 and not wrong, f"{form} warns about deletion", wrong)
 
     for args in (("help", "nosuch-canary"), ("help", "a", "b")):
         result = call(*args)
@@ -295,6 +329,13 @@ def controls(work):
     seeded = main_text + '\n\tif len(args) >= 2 && args[1] == "zzcommand" {}\n'
     problems = dispatch_problems(seeded, texts)
     check(any("zzcommand" in problem for problem in problems), "new_command is noticed", problems)
+
+    # The old promise is noticed even beside both flags.
+    seeded_gc = texts["gc"] + "\nThis build removes nothing in any mode.\n"
+    check(gc_problems(seeded_gc, GC_ROOT_LINE) == ["guide promises that nothing is deleted"],
+          "old_promise is noticed", gc_problems(seeded_gc, GC_ROOT_LINE))
+    check(gc_problems(texts["gc"], "Report expired local storage and remove nothing.")
+          == ["root line promises that nothing is deleted", "root line differs"], "old_summary is noticed")
 
     check(not word_problems(texts), "the unchanged guides hold every word")
     lost = dict(texts, session=re.sub(r"(?<![a-z0-9-])lineage(?![a-z0-9-])", "x", texts["session"]))

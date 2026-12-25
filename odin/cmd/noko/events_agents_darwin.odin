@@ -246,9 +246,11 @@ ees_agents_spawn :: proc(a: ^Ees_Agents, slot: int, root_fd: i32, r: evs.Agent_R
 	if slot < 0 || slot >= len(a.slots) || a.slots[slot].pid != 0 {
 		return false
 	}
-	body := make([dynamic]u8, allocator)
+	guard: Ees_Guard
+	body := make([dynamic]u8, ees_guard_init(&guard, allocator))
 	evs.render_agent_request(&body, r)
-	if len(body) > evs.MAX_AGENT_REQUEST_BYTES {
+	// A request that was not rendered whole never reaches an agent.
+	if guard.failures != 0 || len(body) > evs.MAX_AGENT_REQUEST_BYTES {
 		return false
 	}
 	fd, written := ees_request_file(root_fd, body[:])

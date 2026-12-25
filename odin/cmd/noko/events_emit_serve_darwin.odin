@@ -100,6 +100,7 @@ Ees_Run :: struct {
 	mock:   bool,
 	mode:   evs.Mode,
 	agents: Ees_Agents,
+	fault:  ^Ees_Faults, // test only
 }
 
 ees_write :: proc(stream: pdfcli.Stream, text: string) -> bool {
@@ -311,8 +312,14 @@ ees_collect :: proc(decoded: ^sch.Config, user: rawptr) {
 		return
 	}
 	a := visit.allocator
+	// Capacity first: a lost entry would pair a later rule with an earlier one.
+	if reserve(&config.sources, len(decoded.sources)) != nil || reserve(&config.rules, len(decoded.rules)) != nil {
+		visit.diagnostics += 1
+		return
+	}
 	for source in decoded.sources {
-		entry := Ees_Source{id = strings.clone(source.id, a), kind = EES_KIND_NAMES[source.kind]}
+		id, err := strings.clone(source.id, a)
+		entry := Ees_Source{id = id, kind = EES_KIND_NAMES[source.kind]}
 		if source.kind == .Cron {
 			parsed: bool
 			entry.schedule, parsed = sch.parse(source.schedule)
@@ -321,20 +328,88 @@ ees_collect :: proc(decoded: ^sch.Config, user: rawptr) {
 				visit.diagnostics += 1
 			}
 		}
+		if err != nil {
+			visit.diagnostics += 1
+			return
+		}
 		append(&config.sources, entry)
 	}
 	for rule in decoded.rules {
-		append(&config.rules, Ees_Rule{
-			id = strings.clone(rule.id, a),
-			source = strings.clone(rule.source, a),
-			workflow = strings.clone(rule.workflow, a),
-		})
+		id, id_err := strings.clone(rule.id, a)
+		source, source_err := strings.clone(rule.source, a)
+		workflow, workflow_err := strings.clone(rule.workflow, a)
+		if id_err != nil || source_err != nil || workflow_err != nil {
+			visit.diagnostics += 1
+			return
+		}
+		append(&config.rules, Ees_Rule{id = id, source = source, workflow = workflow})
 	}
+}
+
+// Binds each rule to the template of its own object. The nodes are walked once
+// beside the collected rules, and the count and each identity must agree.
+@(private = "file")
+ees_bind_templates :: proc(config: ^Ees_Config) -> bool {
+	doc := &config.doc
+	rules := evs.member_of_kind(doc, 0, "rules", .Array) or_return
+	if doc.nodes[rules].count != len(config.rules) {
+		return false
+	}
+	node := doc.nodes[rules].first
+	for &rule in config.rules {
+		if node == 0 {
+			return false
+		}
+		id := evs.member_of_kind(doc, node, "id", .String) or_return
+		source := evs.member_of_kind(doc, node, "source", .String) or_return
+		workflow := evs.member_of_kind(doc, node, "workflow", .String) or_return
+		if doc.nodes[id].text != rule.id || doc.nodes[source].text != rule.source ||
+		   doc.nodes[workflow].text != rule.workflow {
+			return false
+		}
+		rule.template = evs.member(doc, node, "input_template") or_return
+		node = doc.nodes[node].sibling
+	}
+	return node == 0
+}
+
+// Validates the bytes of events.json and collects its sources and rules.
+// lifetime: config keeps allocations from the arena behind guard. data is
+// borrowed by config.doc and must live as long.
+ees_bind_config :: proc(config: ^Ees_Config, data: []u8, guard: ^Ees_Guard) -> string {
+	allocator := ees_guard_allocator(guard)
+	owned, owned_err := make([]u8, len(data), context.allocator)
+	if owned_err != nil {
+		return "out of memory"
+	}
+	copy(owned, data)
+	config.sources = make([dynamic]Ees_Source, allocator)
+	config.rules = make([dynamic]Ees_Rule, allocator)
+	visit := Ees_Visit{config = config, allocator = allocator}
+	// Ownership of owned passes to the call.
+	status := esf.visit_bytes(owned, ees_collect, &visit)
+	if guard.failures != 0 {
+		return "out of memory"
+	}
+	if status != .Ok || visit.diagnostics != 0 {
+		return "invalid event configuration"
+	}
+	// The decoder flattens templates, so the objects are read again.
+	doc, parsed := evs.parse(data, allocator, evs.MAX_CONFIG_DEPTH)
+	config.doc = doc
+	if guard.failures != 0 {
+		return "out of memory"
+	}
+	if !parsed || !ees_bind_templates(config) {
+		return "invalid event configuration"
+	}
+	return ""
 }
 
 // Loads and validates events.json. The reason is static and empty on success.
 @(private = "file")
-ees_load :: proc(config: ^Ees_Config, allocator: mem.Allocator) -> string {
+ees_load :: proc(config: ^Ees_Config, guard: ^Ees_Guard) -> string {
+	allocator := ees_guard_allocator(guard)
 	config.root_fd = -1
 	if !ees_locate(config, allocator) {
 		return "configuration refused"
@@ -353,37 +428,7 @@ ees_load :: proc(config: ^Ees_Config, allocator: mem.Allocator) -> string {
 	if !read {
 		return "cannot read event configuration"
 	}
-	owned := make([]u8, len(data), context.allocator)
-	copy(owned, data)
-	config.sources = make([dynamic]Ees_Source, allocator)
-	config.rules = make([dynamic]Ees_Rule, allocator)
-	visit := Ees_Visit{config = config, allocator = allocator}
-	// Ownership of owned passes to the call.
-	if esf.visit_bytes(owned, ees_collect, &visit) != .Ok || visit.diagnostics != 0 {
-		return "invalid event configuration"
-	}
-	// The decoder flattens templates, so the objects are read again.
-	doc, parsed := evs.parse(data, allocator, evs.MAX_CONFIG_DEPTH)
-	if !parsed {
-		return "invalid event configuration"
-	}
-	config.doc = doc
-	rules, has_rules := evs.member_of_kind(&config.doc, 0, "rules", .Array)
-	if !has_rules {
-		return "invalid event configuration"
-	}
-	for &rule, i in config.rules {
-		node, has_node := evs.element(&config.doc, rules, i)
-		if !has_node {
-			return "invalid event configuration"
-		}
-		template, has_template := evs.member(&config.doc, node, "input_template")
-		if !has_template {
-			return "invalid event configuration"
-		}
-		rule.template = template
-	}
-	return ""
+	return ees_bind_config(config, data, guard)
 }
 
 @(private = "file")
@@ -413,10 +458,12 @@ ees_fallback_id :: proc(allocator: mem.Allocator) -> (id: string, seconds: i64) 
 }
 
 @(private = "file")
-ees_emit :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
+ees_emit :: proc(opts: evs.Options, parent: mem.Allocator) -> int {
+	guard: Ees_Guard
+	allocator := ees_guard_init(&guard, parent)
 	config: Ees_Config
 	defer ees_close(&config)
-	if reason := ees_load(&config, allocator); reason != "" {
+	if reason := ees_load(&config, &guard); reason != "" {
 		return ees_fail(.Emit, reason)
 	}
 	known := false
@@ -458,17 +505,18 @@ ees_emit :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 	}
 	// Every path from here waits for the runs that were started.
 	defer ees_agents_finish(&run.agents, false)
-	items, _, done := ees_process(&run, config.rules[:], &events, envelope, string(rendered[:]), allocator)
-	if done == .Log_Failed {
-		return ees_fail(.Emit, "receipt log unavailable")
+	items, _, done := ees_process(&run, config.rules[:], &events, envelope, string(rendered[:]), &guard)
+	if reason, _ := ees_done_reason(done); reason != "" {
+		return ees_fail(.Emit, reason)
 	}
+	failures := guard.failures
 	out := make([dynamic]u8, allocator)
 	lines := opts.output == "jsonl"
 	ees_render_items(&out, items[:], lines)
 	if !lines {
 		evs.put(&out, "\n")
 	}
-	if len(out) > 0 && !ees_write(.Out, string(out[:])) {
+	if guard.failures != failures || (len(out) > 0 && !ees_write(.Out, string(out[:]))) {
 		return ees_fail(.Emit, "writing the result failed")
 	}
 	if done == .Busy {
@@ -488,7 +536,6 @@ ees_emit :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
 // Serve
 // ---------------------------------------------------------------------------
 
-@(private = "file")
 Ees_Reply :: struct {
 	status: int,
 	body:   string,
@@ -500,8 +547,10 @@ ees_error_reply :: proc(status: int, error: string, allocator: mem.Allocator, al
 	return {status = status, body = ees_join({`{"error":"`, error, `"}`}, allocator), allow = allow}
 }
 
-@(private = "file")
-ees_intake :: proc(server: ^Ees_Server, body: []u8, allocator: mem.Allocator) -> Ees_Reply {
+ees_intake :: proc(server: ^Ees_Server, body: []u8, parent: mem.Allocator) -> Ees_Reply {
+	// lifetime: the reply borrows parent; guard is used only inside this call.
+	guard: Ees_Guard
+	allocator := ees_guard_init(&guard, parent)
 	events, parsed := evs.parse(body, allocator)
 	if !parsed {
 		return ees_error_reply(400, "bad_request", allocator)
@@ -529,21 +578,26 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, allocator: mem.Allocator) ->
 	if server.tracker.stopped || hookintake.stop_requested() {
 		return ees_error_reply(503, "stopped", allocator)
 	}
-	items, suppressed, done := ees_process(&server.run, server.run.config.rules[:], &events, envelope, string(rendered[:]), allocator)
-	if done == .Log_Failed {
-		return ees_error_reply(500, "receipt_log_unavailable", allocator)
+	items, suppressed, done := ees_process(&server.run, server.run.config.rules[:], &events, envelope, string(rendered[:]), &guard)
+	if _, code := ees_done_reason(done); code != "" {
+		return ees_error_reply(507 if done == .Full else 500, code, parent)
 	}
 	// Does not count against --limit; the sender repeats the event.
 	if done == .Stopped {
 		return ees_error_reply(503, "stopped", allocator)
 	}
 	out := make([dynamic]u8, allocator)
+	// Past this point a short rendering is answered with a fixed body.
+	failures := guard.failures
 	// The sender repeats the same event, and the settled rules answer as
 	// duplicates. The event does not count against --limit.
 	if done == .Busy {
 		evs.put(&out, `{"error":"busy","receipts":`)
 		ees_render_items(&out, items[:], false)
 		evs.put(&out, "}")
+		if guard.failures != failures {
+			return {status = 500, body = `{"error":"out_of_memory"}`}
+		}
 		return {status = 503, body = string(out[:])}
 	}
 	_ = evs.limit_step(&server.tracker)
@@ -557,6 +611,9 @@ ees_intake :: proc(server: ^Ees_Server, body: []u8, allocator: mem.Allocator) ->
 	}
 	evs.put(&out, `,"suppressed":`)
 	evs.put(&out, "true}" if suppressed else "false}")
+	if guard.failures != failures {
+		return {status = 500, body = `{"error":"out_of_memory"}`}
+	}
 	return {status = 200, body = string(out[:])}
 }
 
@@ -641,6 +698,8 @@ ees_reason :: proc(status: int) -> string {
 		return "Unsupported Media Type"
 	case 503:
 		return "Service Unavailable"
+	case 507:
+		return "Insufficient Storage"
 	}
 	return "Internal Server Error"
 }
@@ -854,9 +913,12 @@ ees_loop :: proc(server: ^Ees_Server, listener: ^hookintake.Listener, token: str
 
 @(private = "file")
 ees_serve :: proc(opts: evs.Options, allocator: mem.Allocator) -> int {
+	// Declared first: config.doc keeps this allocator.
+	config_guard: Ees_Guard
+	_ = ees_guard_init(&config_guard, allocator)
 	config: Ees_Config
 	defer ees_close(&config)
-	if reason := ees_load(&config, allocator); reason != "" {
+	if reason := ees_load(&config, &config_guard); reason != "" {
 		return ees_fail(.Serve, reason)
 	}
 	if opts.mock_scenario != "" && !ees_mock_valid(opts.mock_scenario, allocator) {

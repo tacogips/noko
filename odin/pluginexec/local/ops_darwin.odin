@@ -56,17 +56,64 @@ resolve_roots :: proc(s: ^Session, work: string) -> (home_root, work_root: strin
 	return home_root, work_root, true
 }
 
-// The user store first. A working directory equal to HOME counts once.
+// At most the user and the project store, in that order.
 @(private)
-load_stores :: proc(home_root, work_root: string) -> (stores: []Store, ok: bool) {
-	list := make([dynamic]Store)
-	first := load_store(home_root) or_return
-	append(&list, first)
+Store_Set :: struct {
+	slots: [2]Store,
+	count: int,
+}
+
+// lifetime: the strings and records of a set belong to the operation arena. An
+// Admitted points into the set it was read from.
+@(private)
+stores_of :: proc(set: ^Store_Set) -> []Store {
+	return set.slots[:set.count]
+}
+
+// A lookup that is not Ok is incomplete: it says nothing about absence.
+@(private)
+Lookup :: enum u8 {
+	Ok,
+	Unsafe, // a store is unsafe or malformed
+	Lost, // a store or match could not be collected
+}
+
+// Count one collection. False when a test loses it.
+@(private)
+collected :: proc(fault: ^Faults) -> bool {
+	if fault == nil {return true}
+	fault.collected += 1
+	return fault.collected != fault.collect_at
+}
+
+// The user store first. A working directory equal to HOME counts once. set
+// holds nothing after a failure.
+@(private)
+load_stores :: proc(home_root, work_root: string, set: ^Store_Set, fault: ^Faults = nil) -> Lookup {
+	set^ = {}
+	first, ok := load_store(home_root)
+	if !ok {return .Unsafe}
+	if !collected(fault) {return .Lost}
+	set.slots[0], set.count = first, 1
 	if work_root != home_root {
-		second := load_store(work_root) or_return
-		if !first.present || second.root != first.root {append(&list, second)}
+		second, loaded := load_store(work_root)
+		if !loaded || !collected(fault) {
+			set^ = {}
+			return .Lost if loaded else .Unsafe
+		}
+		if !first.present || second.root != first.root {
+			set.slots[1], set.count = second, 2
+		}
 	}
-	return list[:], true
+	return .Ok
+}
+
+@(private)
+LOOKUP_FAILED :: "plugin lookup is incomplete"
+
+@(private)
+lookup_text :: proc(l: Lookup) -> string {
+	return UNSAFE_STORE if l == .Unsafe else LOOKUP_FAILED
 }
 
 @(private)
@@ -75,6 +122,19 @@ registered :: proc(stores: []Store, id: string) -> bool {
 		if _, found := find_record(&store, id); found {return true}
 	}
 	return false
+}
+
+@(private)
+reached :: proc(fault: ^Faults, point: Install_Point) {
+	if fault != nil && fault.at != nil {fault.at(fault.data, point)}
+}
+
+// Take back one object this install made, or say where it was left.
+@(private)
+discard :: proc(s: ^Session, store_path, path: string, owned: Object_Id) {
+	if !discard_owned(store_path, path, owned) {
+		say(s, "plugin store recovery required; left in place: ", path)
+	}
 }
 
 // Commit one checked tree. With a release, the serial is re-checked under the
@@ -136,9 +196,25 @@ install :: proc(
 	stage := join(installed, stage_name)
 	// Under the lock a tree without a record is debris of an interrupted install.
 	if !remove_tree(stage) || !remove_tree(destination) {return fail(s, UNSAFE_STORE)}
-	if !write_tree(stage, files) || !rename_in(installed, stage_name, manifest.id) {
-		_ = remove_tree(stage)
+	// Every later removal is of an object this call made, known by identity.
+	// Another writer may take a public name at any time.
+	tree_id, claimed := claim_dir(stage)
+	if !claimed {return fail(s, "writing the plugin failed")}
+	written := write_tree(stage, files)
+	if s.env.fault != nil && s.env.fault.stage_write {written = false}
+	moved := Publication.Unpublished
+	if written {
+		reached(s.env.fault, .Staged)
+		moved = rename_in(installed, stage_name, manifest.id)
+		if s.env.fault != nil && s.env.fault.tree_sync && moved == .Durable {moved = .Visible}
+	}
+	switch moved {
+	case .Unpublished:
+		discard(s, store.root, stage, tree_id)
 		return fail(s, "writing the plugin failed")
+	case .Visible:
+		return fail(s, "plugin files are in place but not confirmed durable; they are kept: ", destination)
+	case .Durable:
 	}
 	spelled := record_json({
 		id              = manifest.id,
@@ -151,16 +227,31 @@ install :: proc(
 	})
 	sidecar := join(store.root, "verified-releases", strings.concatenate({manifest.id, ".json"}))
 	verified := release != nil && target_root == home_root
-	ok := !verified || write_verified(store.root, release, tree_digest(files), spelled)
-	if ok {ok = publish_record(&store, manifest.id, spelled)}
-	if !ok {
-		if verified {_ = posix.unlink(cstr(sidecar))}
-		_ = remove_tree(destination)
+	published := Publication.Unpublished
+	sidecar_id: Object_Id
+	if !verified || write_verified(store.root, release, tree_digest(files), spelled, &sidecar_id) {
+		reached(s.env.fault, .Before_Index)
+		published = publish_record(&store, manifest.id, spelled, s.env.fault)
+	}
+	// Files are removed only when the index certainly does not name them.
+	if published == .Unpublished {
+		if sidecar_id != {} {discard(s, store.root, sidecar, sidecar_id)}
+		discard(s, store.root, destination, tree_id)
 		return fail(s, "publishing the plugin record failed")
 	}
 	if release != nil {
 		serials[release.registry_id] = max(serials[release.registry_id], release.catalog_serial)
 		if !write_serials(home_root, serials) {return fail(s, "recording the catalog serial failed")}
+	}
+	if published == .Visible {
+		// Still under both locks: report what the index now shows.
+		reread, readable := load_store(target_root)
+		if readable {
+			if _, present := find_record(&reread, manifest.id); present {
+				return fail(s, "plugin record published but not confirmed durable; the plugin is kept")
+			}
+		}
+		return fail(s, "plugin publication is uncertain; its files are kept")
 	}
 	return EXIT_OK
 }
@@ -276,8 +367,9 @@ node_install :: proc(s: ^Session, argv: []string) -> int {
 
 	if request.source == "" && request.registry != "" {
 		if !reg.valid_id(request.plugin) {return usage(s, NODE_USAGE)}
-		stores, loaded := load_stores(home_root, work_root)
-		if !loaded {return fail(s, UNSAFE_STORE)}
+		set: Store_Set
+		if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
+		stores := stores_of(&set)
 		if registered(stores, request.plugin) {return fail(s, px.acquire_refusal_text(.Installed))}
 		config, problem := load_config(s.env, s.env.cwd)
 		if problem != "" {return fail(s, problem)}
@@ -361,6 +453,7 @@ launch :: proc(s: ^Session, a: Admitted, data: []u8, args: []string, cwd: string
 		input, buffered = buffer_input(state)
 		if !buffered {return fail(s, "plugin stdin exceeds 8 MiB")}
 	}
+	if s.env.fault != nil {s.env.fault.launches += 1}
 	code, signaled, started := run_child({own, args, cwd, a.record.root_path, a.record.id, input})
 	if input >= 0 {posix.close(input)}
 	if !started {return fail(s, "starting the plugin failed")}
@@ -378,9 +471,9 @@ may_acquire :: proc(config: Config, offline: bool) -> (Catalog, bool) {
 // Auto-install brings in only releases without host scopes or hooks.
 @(private)
 plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_root, work_root: string) -> int {
-	stores, loaded := load_stores(home_root, work_root)
-	if !loaded {return fail(s, UNSAFE_STORE)}
-	if !registered(stores, r.plugin) {
+	set: Store_Set
+	if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
+	if !registered(stores_of(&set), r.plugin) {
 		catalog, allowed := may_acquire(config, r.offline)
 		if !allowed {return usage(s, "plugin action not found")}
 		index, unfetched := fetch_index(s, catalog)
@@ -393,19 +486,28 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 		if len(action.host_scopes) > 0 {return fail(s, "plugin action requires host scopes")}
 		if px.has_hooks(&offer.manifest) {return fail(s, "run noko plugin download ", r.plugin)}
 		if code := materialize(s, &offer, home_root, home_root); code != EXIT_OK {return code}
-		stores, loaded = load_stores(home_root, work_root)
-		if !loaded {return fail(s, UNSAFE_STORE)}
+		if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
 	}
 
+	// One owned candidate; every other declaration is released and counted.
 	chosen: Admitted
 	declaring := 0
-	for &store in stores {
+	defer px.destroy_manifest(&chosen.manifest)
+	for &store in stores_of(&set) {
 		record := find_record(&store, r.plugin) or_continue
 		if !record.enabled {return fail(s, px.launch_refusal_text(.Disabled))}
 		admitted, parsed := admit(&store, record)
 		if !parsed {return fail(s, px.launch_refusal_text(.Manifest_Drift))}
 		if _, declared := px.find_action(&admitted.manifest, r.name); declared {
-			chosen = admitted
+			if !collected(s.env.fault) {
+				px.destroy_manifest(&admitted.manifest)
+				return fail(s, LOOKUP_FAILED)
+			}
+			if declaring == 0 {
+				chosen = admitted
+			} else {
+				px.destroy_manifest(&admitted.manifest)
+			}
 			declaring += 1
 		} else {
 			// Drift is reported before absence, so tampering is never silent.
@@ -459,9 +561,17 @@ list_commands :: proc(s: ^Session, stores: []Store) -> int {
 	return EXIT_OK
 }
 
+// The enabled declarations of one command: the first, owned, and their number.
 @(private)
-declaring_commands :: proc(s: ^Session, stores: []Store, name: string) -> []Admitted {
-	found := make([dynamic]Admitted)
+Declaring :: struct {
+	chosen: Admitted,
+	count:  int,
+}
+
+// False when a match could not be collected; out is then released.
+@(private)
+declaring_commands :: proc(s: ^Session, stores: []Store, name: string, out: ^Declaring) -> bool {
+	out^ = {}
 	for &store in stores {
 		for &record in store.document.records {
 			if !record.enabled {continue}
@@ -470,14 +580,26 @@ declaring_commands :: proc(s: ^Session, stores: []Store, name: string) -> []Admi
 				say(s, "skipping plugin ", record.id, ": ", px.launch_refusal_text(.Manifest_Drift))
 				continue
 			}
-			if _, declared := px.find_command(&admitted.manifest, name); declared {
-				append(&found, admitted)
+			_, declared := px.find_command(&admitted.manifest, name)
+			if !declared {
+				px.destroy_manifest(&admitted.manifest)
+				continue
+			}
+			if !collected(s.env.fault) {
+				px.destroy_manifest(&admitted.manifest)
+				px.destroy_manifest(&out.chosen.manifest)
+				out^ = {}
+				return false
+			}
+			if out.count == 0 {
+				out.chosen = admitted
 			} else {
 				px.destroy_manifest(&admitted.manifest)
 			}
+			out.count += 1
 		}
 	}
-	return found[:]
+	return true
 }
 
 @(private)
@@ -547,24 +669,25 @@ plugin_exec :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_roo
 		}
 		cwd = current
 	}
-	stores, loaded := load_stores(home_root, work_root)
-	if !loaded {return fail(s, UNSAFE_STORE)}
-	if r.list {return list_commands(s, stores)}
+	set: Store_Set
+	if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
+	if r.list {return list_commands(s, stores_of(&set))}
 
-	found := declaring_commands(s, stores, r.name)
+	found: Declaring
+	if !declaring_commands(s, stores_of(&set), r.name, &found) {return fail(s, LOOKUP_FAILED)}
+	defer px.destroy_manifest(&found.chosen.manifest)
 	signed: Maybe(px.Command)
-	if len(found) == 0 {
+	if found.count == 0 {
 		catalog, allowed := may_acquire(config, r.offline)
 		if !allowed {return usage(s, "plugin command not found")}
 		command, code := auto_install_command(s, r, config, catalog, home_root)
 		if code != EXIT_OK {return code}
 		signed = command
-		stores, loaded = load_stores(home_root, work_root)
-		if !loaded {return fail(s, UNSAFE_STORE)}
-		found = declaring_commands(s, stores, r.name)
-		if len(found) == 0 {return usage(s, "plugin command not found")}
+		if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
+		if !declaring_commands(s, stores_of(&set), r.name, &found) {return fail(s, LOOKUP_FAILED)}
+		if found.count == 0 {return usage(s, "plugin command not found")}
 	}
-	chosen := found[0]
+	chosen := found.chosen
 	command, _ := px.find_command(&chosen.manifest, r.name)
 	if want, installed := signed.?; installed && !px.same_command(want, command^) {
 		return fail(s, "installed command differs from signed command")
@@ -574,7 +697,7 @@ plugin_exec :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_roo
 	data, binary_ok := pinned_executable(chosen, command.executable)
 	args := final_args(command^, r.trailing)
 	facts := launch_facts(chosen, required, binary_ok)
-	facts.ambiguous = len(found) > 1
+	facts.ambiguous = found.count > 1
 	facts.denied = !px.command_allowed(command^, args, config.denials)
 	if refusal := px.decide_launch(facts); refusal != .None {return fail(s, px.launch_refusal_text(refusal))}
 	if command.stdin == .Tty {return fail(s, "plugin command tty mode is not supported")}
@@ -590,13 +713,12 @@ plugin_request :: proc(s: ^Session, argv: []string) -> int {
 	work := request.work_dir == "" ? s.env.cwd : absolute(s.env.cwd, request.work_dir)
 	home_root, work_root, resolved := resolve_roots(s, work)
 	if !resolved {return fail(s, "invalid plugin directory")}
-	stores: []Store
+	set: Store_Set
 	if request.op == .Download {
-		loaded: bool
-		stores, loaded = load_stores(home_root, work_root)
-		if !loaded {return fail(s, UNSAFE_STORE)}
-		if registered(stores, request.plugin) {return fail(s, px.acquire_refusal_text(.Installed))}
+		if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
+		if registered(stores_of(&set), request.plugin) {return fail(s, px.acquire_refusal_text(.Installed))}
 	}
+	stores := stores_of(&set)
 	config, problem := load_config(s.env, work)
 	if problem != "" {return fail(s, problem)}
 	switch request.op {

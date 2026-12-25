@@ -63,15 +63,19 @@ resolve_scratch :: proc(env: Env, want: px.Step_Want, target: ^Step_Target, allo
 	home_root, home_ok := store_root(env.home)
 	work_root, work_ok := store_root(env.cwd)
 	if !home_ok || !work_ok {return .Store}
-	stores, loaded := load_stores(home_root, work_root)
-	if !loaded {return .Store}
+	set: Store_Set
+	switch load_stores(home_root, work_root, &set, env.fault) {
+	case .Ok:
+	case .Unsafe: return .Store
+	case .Lost: return .Memory
+	}
 
 	opened := make([dynamic]Admitted)
 	defer for &admitted in opened {px.destroy_manifest(&admitted.manifest)}
 
 	matching := make([dynamic]Step_Candidate) // enabled, commitments met
 	id_matches, disabled_matches := 0, false
-	for &store in stores {
+	for &store in stores_of(&set) {
 		for &record in store.document.records {
 			admitted, parsed := admit(&store, &record)
 			if !parsed {

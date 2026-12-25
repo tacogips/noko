@@ -152,12 +152,65 @@ full_sync :: proc(fd: posix.FD) -> bool {
 	return posix.fsync(fd) == .OK && posix.fcntl(fd, transmute(posix.FCNTL_Cmd)i32(F_FULLFSYNC)) == 0
 }
 
-// A new private file that must not exist yet.
+// Names one filesystem object, whatever path leads to it. Zero names none.
 @(private)
-create_file :: proc(path: string, data: []u8, mode: u16) -> bool {
+Object_Id :: struct {
+	device, inode: u64,
+}
+
+@(private)
+object_id :: proc(s: posix.stat_t) -> Object_Id {
+	return {u64(s.st_dev), u64(s.st_ino)}
+}
+
+// The object at path itself, never a link target. errno explains a failure.
+@(private)
+identity_of :: proc(path: string) -> (Object_Id, bool) {
+	s: posix.stat_t
+	if posix.lstat(cstr(path), &s) != .OK {return {}, false}
+	return object_id(s), true
+}
+
+// Make a directory that did not exist and say which one it is.
+@(private)
+claim_dir :: proc(path: string) -> (Object_Id, bool) {
+	if posix.mkdir(cstr(path), transmute(posix.mode_t)u16(0o700)) != .OK {return {}, false}
+	return identity_of(path)
+}
+
+// Remove path only while it is the object this operation made. It is first moved
+// into a folder created here below holder_parent, so a later occupant of the
+// public name is never deleted. False leaves objects behind for recovery.
+@(private)
+discard_owned :: proc(holder_parent, path: string, owned: Object_Id) -> bool {
+	now, found := identity_of(path)
+	if !found {return pxl_errno()^ == ENOENT}
+	if now != owned {return false}
+	template := transmute([]u8)strings.concatenate({holder_parent, "/.discard.XXXXXXXX", "\x00"})
+	if len(template) == 0 || posix.mkdtemp(raw_data(template)) == nil {return false}
+	holder := string(template[:len(template) - 1])
+	held := join(holder, "object")
+	if posix.rename(cstr(path), cstr(held)) != 0 {
+		_ = posix.rmdir(cstr(holder))
+		return false
+	}
+	// An object swapped in since the first look stays in the holder.
+	moved, seen := identity_of(held)
+	if !seen || moved != owned || !remove_tree(held) {return false}
+	return posix.rmdir(cstr(holder)) == .OK
+}
+
+// A new private file that must not exist yet. made names it when it was kept.
+@(private)
+create_file :: proc(path: string, data: []u8, mode: u16, made: ^Object_Id = nil) -> bool {
 	fd := posix.open(cstr(path), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)mode)
 	if fd < 0 {return false}
 	ok := posix.fchmod(fd, transmute(posix.mode_t)mode) == .OK && write_fd(fd, data) && full_sync(fd)
+	s: posix.stat_t
+	if ok && made != nil {
+		ok = posix.fstat(fd, &s) == .OK
+		if ok {made^ = object_id(s)}
+	}
 	if posix.close(fd) != .OK {ok = false}
 	if !ok {_ = posix.unlink(cstr(path))}
 	return ok
@@ -171,13 +224,23 @@ sync_dir :: proc(path: string) -> bool {
 	return posix.fsync(fd) == .OK
 }
 
+// How far a rename that publishes something got.
+@(private)
+Publication :: enum u8 {
+	Unpublished,
+	Visible, // renamed, but the directory sync failed
+	Durable,
+}
+
 // Rename inside one directory. The rename is the commit.
 @(private)
-rename_in :: proc(dir, from, to: string) -> bool {
+rename_in :: proc(dir, from, to: string, fault: ^Faults = nil) -> Publication {
 	fd := posix.open(cstr(dir), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if fd < 0 {return false}
+	if fd < 0 {return .Unpublished}
 	defer posix.close(fd)
-	return posix.renameat(fd, cstr(from), fd, cstr(to)) == .OK && posix.fsync(fd) == .OK
+	if (fault != nil && fault.index_rename) || posix.renameat(fd, cstr(from), fd, cstr(to)) != .OK {return .Unpublished}
+	if (fault != nil && fault.index_sync) || posix.fsync(fd) != .OK {return .Visible}
+	return .Durable
 }
 
 // The decimal process ID, used to keep private scratch names apart.
@@ -187,18 +250,22 @@ process_name :: proc() -> string {
 	return strings.clone(strconv.write_uint(digits[:], u64(posix.getpid()), 10))
 }
 
-// Atomic private replacement of dir/name.
+// Atomic private replacement of dir/name. Only an Unpublished result leaves the
+// previous file in place. made names the new file unless it is Unpublished.
 @(private)
-replace_file :: proc(dir, name: string, data: []u8) -> bool {
+replace_file :: proc(dir, name: string, data: []u8, fault: ^Faults = nil, made: ^Object_Id = nil) -> Publication {
 	staged := strings.concatenate({".", name, ".stage.", process_name()})
 	path := join(dir, staged)
 	_ = posix.unlink(cstr(path))
-	if !create_file(path, data, 0o600) {return false}
-	if !rename_in(dir, staged, name) {
+	created: Object_Id
+	if !create_file(path, data, 0o600, &created) {return .Unpublished}
+	publication := rename_in(dir, staged, name, fault)
+	if publication == .Unpublished {
 		_ = posix.unlink(cstr(path))
-		return false
+	} else if made != nil {
+		made^ = created
 	}
-	return true
+	return publication
 }
 
 // Create dir when absent and require a private directory of the caller.

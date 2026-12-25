@@ -510,6 +510,27 @@ def check_delete(work, binary):
     assert b"nothing was deleted" not in text.stdout
 
 
+def check_flags(work, binary):
+    """All four combinations of --yes and --dry-run, and what the guide says first."""
+    for index, (flags, deletes) in enumerate((
+            ((), False), (("--dry-run",), False), (("--yes",), True), (("--yes", "--dry-run"), False))):
+        f = Fixture(work / f"flags-{index}", binary)
+        store, logs, artifact = populate(f)
+        p = f.run(*flags, "--output", "text", unchanged=not deletes, message="a preview changed the tree")
+        assert p.returncode == 0 and p.stderr == b"", (flags, p)
+        hint = b"  nothing was deleted; add --yes to delete\n"
+        assert (hint in p.stdout) != deletes, (flags, p.stdout)
+        assert p.stdout.startswith(b"gc complete\n" if deletes else b"gc (dry run)\n"), (flags, p.stdout)
+        store.expect(deleted=deletes)
+        assert any(log.exists() for log in logs) != deletes and artifact.exists() != deletes, flags
+
+    guide = subprocess.run([str(binary), "help", "gc"], env={"HOME": str(work)}, capture_output=True, timeout=120)
+    text = " ".join(guide.stdout.decode().split())
+    assert guide.returncode == 0 and "nothing in any mode" not in text, guide
+    for warning in ("cannot be recovered", "`--dry-run` always keeps the run a preview", "Without `--yes` nothing is deleted"):
+        assert warning in text, (warning, text)
+
+
 def check_refusals(work, binary):
     # C4: an invalid runtime configuration or retention policy removes nothing.
     f = Fixture(work / "refusals", binary)
@@ -579,8 +600,8 @@ def main(argv):
         base = work / str(index)
         directory(base)
         # The deletion scenario is first: its report is control C1.
-        for scenario in (check_delete, check, check_logs, check_generated, check_roots, check_refusals,
-                         check_binding, check_concurrent):
+        for scenario in (check_delete, check, check_logs, check_generated, check_roots, check_flags,
+                         check_refusals, check_binding, check_concurrent):
             scenario(base, Path(binary).resolve())
     print(f"gcsweep cli ok: {len(argv) - 1} executables")
 

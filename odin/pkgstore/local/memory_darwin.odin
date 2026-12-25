@@ -68,6 +68,16 @@ Step :: enum u8 {
 	Reverse_Checkout,
 	// Between a written temporary file and its transfer to the public name.
 	File_Transfer,
+	// Before the parent of a managed directory is synced; index is its inode.
+	Confirm_Parent,
+	// Before the directory sync that confirms a published file.
+	Directory_Sync,
+	// Before the sync of the store (index 0) or admissions (1) ahead of the lockfile.
+	Store_Sync,
+	// Observation only: a staged tree reached its public name.
+	Tree_Published,
+	// Before a saved receipt returns; .Restore is the tree.
+	Restore_Receipt,
 }
 
 @(private)
@@ -78,7 +88,7 @@ Probe :: struct {
 
 @(private)
 proceed :: proc(w: ^Work, step: Step, index := 0) -> bool {
-	return w.probe.at == nil || w.probe.at(w.probe.ctx, step, index)
+	return w == nil || w.probe.at == nil || w.probe.at(w.probe.ctx, step, index)
 }
 
 @(private)

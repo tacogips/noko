@@ -562,7 +562,7 @@ the check from here, not from the guide texts.
 | drone | Follow and control delegated agents. | list status monitor answer cancel approve | `workcli/delegation.odin:38,250-315`, `delegate/parse.odin` |
 | environment | Report and reload the settings a process uses. | status reload session | `cmd/noko/local_args.odin:191` |
 | events | Receive, replay and serve local events. | init receive replay deliver ack reconcile occurrence schedules validate emit serve list replies | `cmd/noko/events_*.odin`, `eventvalidationcli/host_darwin.odin:27` |
-| gc | Report expired local storage and remove nothing. | (none) | `cmd/noko/gc_darwin.odin:18` |
+| gc | Preview expired local storage, or delete it with --yes. | (none) | `cmd/noko/gc_darwin.odin:18` |
 | gmail | Read mail, once an account is connected. | message messages collect resume digest profile labels thread threads attachment | `connectors/gmail/gmail.odin:150-260` |
 | google | Sign in to Google accounts. | auth login accounts status refresh logout revoke | `connectors/google/cli.odin:32` |
 | gql | Use the short name of noko graphql. | the words of graphql | `cmd/noko/graphql_darwin.odin` |
