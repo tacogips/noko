@@ -104,6 +104,14 @@ inflated size. `noko web` (`odin/connectors/web`,
 [noko-web-fetch.md](noko-web-fetch.md)) is that reader; reuse it rather than
 write a second one.
 
+## Data on this Mac
+
+A family that reads data on this Mac registers `local = true` and no host,
+credential host or credential header; `local` and `any_host` together are
+refused. It opens no client and stores no credential: macOS asks the user for
+each permission. `noko apple` (`odin/connectors/apple`,
+[noko-apple-read.md](noko-apple-read.md)) is the first such family.
+
 ## Checklist
 
 - No secret in a URL, argument, environment variable, log line or error.

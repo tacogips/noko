@@ -57,6 +57,15 @@ bad_tables_grant_nothing :: proc(t: ^testing.T) {
 	open_hosts.any_host = true
 	open_credential := row("c")
 	open_credential.any_host, open_credential.hosts, open_credential.credential_header = true, nil, "Authorization"
+	remote_local := row("l")
+	remote_local.local = true
+	open_local := row("m")
+	open_local.local, open_local.any_host, open_local.hosts = true, true, nil
+	on_device := row("d")
+	on_device.local, on_device.hosts = true, nil
+	device: Table
+	table_add(&device, &on_device)
+	testing.expect_value(t, table_validate(&device), Registry_Error.None)
 	open := row("p")
 	open.any_host, open.hosts = true, nil
 	single: Table
@@ -65,7 +74,7 @@ bad_tables_grant_nothing :: proc(t: ^testing.T) {
 	for c in ([]struct {
 		f:    ^Family,
 		want: Registry_Error,
-	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}, {&open_hosts, .Bad_Host}, {&open_credential, .Bad_Host}}) {
+	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}, {&open_hosts, .Bad_Host}, {&open_credential, .Bad_Host}, {&remote_local, .Bad_Host}, {&open_local, .Bad_Host}}) {
 		one: Table
 		table_add(&one, c.f)
 		testing.expect_value(t, table_validate(&one), c.want)

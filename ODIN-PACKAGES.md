@@ -88,3 +88,8 @@ at sign-in (`--allow-write`), and local files are read only below folders the
 user names. The host opens the store and the client
 (`docs/migration/noko-notion-read.md`, `docs/migration/noko-notion-write.md`,
 `mise run verify:notion-read`, `mise run verify:notion-write`).
+
+`odin/connectors/apple` is `noko apple`: Calendar, Reminders, Notes and Mail on
+this Mac, read only, through `osascript` behind an injected interface. It uses
+`connectors/registry` only and gets the text decoder from its host
+(`docs/migration/noko-apple-read.md`, `mise run verify:apple-read`).
