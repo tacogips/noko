@@ -37,10 +37,10 @@ attachment_ids_have_their_own_limit :: proc(t: ^testing.T) {
 	_, st = parse({"attachment", "get", "--account", "acct1", "--message", run_length(129), "--id", "a1"})
 	testing.expect_value(t, st, Status.Invalid)
 	// The target and the part reader use the same limit.
-	_, ok := attachment_target("m1", run_length(2048), context.temp_allocator)
-	testing.expect(t, ok)
-	_, ok = attachment_target("m1", run_length(2049), context.temp_allocator)
-	testing.expect(t, !ok)
+	_, tst := attachment_target("m1", run_length(2048), context.temp_allocator)
+	testing.expect_value(t, tst, Status.Ok)
+	_, tst = attachment_target("m1", run_length(2049), context.temp_allocator)
+	testing.expect_value(t, tst, Status.Invalid)
 	body := strings.concatenate(
 		{`{"id":"m1","threadId":"t1","payload":{"partId":"","parts":[{"partId":"1","filename":"f","body":{"attachmentId":"`, run_length(700), `","size":1}}]}}`},
 		context.temp_allocator,

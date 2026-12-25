@@ -62,10 +62,10 @@ thread_body :: proc(n: int) -> string {
 
 @(test)
 route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
-	testing.expect_value(t, profile_target(context.temp_allocator), "/gmail/v1/users/me/profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId")
-	testing.expect_value(t, labels_target(context.temp_allocator), "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29")
-	thread, thread_ok := thread_target("thread-1", context.temp_allocator)
-	testing.expect(t, thread_ok)
+	testing.expect_value(t, PROFILE_TARGET, "/gmail/v1/users/me/profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId")
+	testing.expect_value(t, LABELS_TARGET, "/gmail/v1/users/me/labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29")
+	thread, thread_st := thread_target("thread-1", context.temp_allocator)
+	testing.expect_value(t, thread_st, Status.Ok)
 	testing.expect_value(t, thread, "/gmail/v1/users/me/threads/thread-1?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29")
 	plain, plain_st := threads_target(25, "", "", false, context.temp_allocator)
 	testing.expect_value(t, plain_st, Status.Ok)
@@ -73,17 +73,17 @@ route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
 	paged, paged_st := threads_target(2, "tok en", "a&b", true, context.temp_allocator)
 	testing.expect_value(t, paged_st, Status.Ok)
 	testing.expect_value(t, paged, "/gmail/v1/users/me/threads?maxResults=2&pageToken=tok%20en&q=a%26b&fields=threads%28id%2Csnippet%2ChistoryId%29%2CnextPageToken%2CresultSizeEstimate")
-	attachment, attachment_ok := attachment_target("m1", "a-1", context.temp_allocator)
-	testing.expect(t, attachment_ok)
+	attachment, attachment_st := attachment_target("m1", "a-1", context.temp_allocator)
+	testing.expect_value(t, attachment_st, Status.Ok)
 	testing.expect_value(t, attachment, "/gmail/v1/users/me/messages/m1/attachments/a-1?fields=size%2Cdata")
 	// Nothing outside the id alphabet or the page bounds is ever encoded.
 	for bad in ([]string{"", "../x", "a?b", "a/b", "a b", "a%2Fb"}) {
-		_, ok_thread := thread_target(bad, context.temp_allocator)
-		testing.expectf(t, !ok_thread, "thread id %q", bad)
-		_, ok_message := attachment_target(bad, "a1", context.temp_allocator)
-		testing.expectf(t, !ok_message, "attachment message %q", bad)
-		_, ok_id := attachment_target("m1", bad, context.temp_allocator)
-		testing.expectf(t, !ok_id, "attachment id %q", bad)
+		_, st_thread := thread_target(bad, context.temp_allocator)
+		testing.expectf(t, st_thread == .Invalid, "thread id %q", bad)
+		_, st_message := attachment_target(bad, "a1", context.temp_allocator)
+		testing.expectf(t, st_message == .Invalid, "attachment message %q", bad)
+		_, st_id := attachment_target("m1", bad, context.temp_allocator)
+		testing.expectf(t, st_id == .Invalid, "attachment id %q", bad)
 	}
 	_, zero := threads_target(0, "", "", false, context.temp_allocator)
 	testing.expect_value(t, zero, Status.Invalid)
@@ -103,6 +103,36 @@ route_targets_are_exact_masked_and_validated :: proc(t: ^testing.T) {
 	none, nst := threads_target(2, "tok en", "a&b", true, flaky_allocator(&f))
 	testing.expect_value(t, nst, Status.Storage)
 	testing.expect_value(t, none, "")
+	// A target that names an id is one allocation of its exact size, so it is
+	// refused whole at the longest ids too.
+	long_id := strings.repeat("i", MAX_ID, context.temp_allocator)
+	long_attachment := strings.repeat("a", MAX_ATTACHMENT_ID, context.temp_allocator)
+	for site in 0 ..< 3 {
+		refusing := Flaky{backing = context.temp_allocator, fail_at = 1}
+		made := Flaky{backing = context.temp_allocator}
+		lost, whole: string
+		lost_st, whole_st: Status
+		want: string
+		switch site {
+		case 0:
+			lost, lost_st = message_target(long_id, flaky_allocator(&refusing))
+			whole, whole_st = message_target(long_id, flaky_allocator(&made))
+			want = strings.concatenate({"/gmail/v1/users/me/messages/", long_id, "?format=metadata&fields=id%2CthreadId%2Csnippet"}, context.temp_allocator)
+		case 1:
+			lost, lost_st = thread_target(long_id, flaky_allocator(&refusing))
+			whole, whole_st = thread_target(long_id, flaky_allocator(&made))
+			want = strings.concatenate({"/gmail/v1/users/me/threads/", long_id, "?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29"}, context.temp_allocator)
+		case 2:
+			lost, lost_st = attachment_target(long_id, long_attachment, flaky_allocator(&refusing))
+			whole, whole_st = attachment_target(long_id, long_attachment, flaky_allocator(&made))
+			want = strings.concatenate({"/gmail/v1/users/me/messages/", long_id, "/attachments/", long_attachment, "?fields=size%2Cdata"}, context.temp_allocator)
+		}
+		testing.expectf(t, lost == "" && lost_st == .Storage && refusing.calls == 1, "site %d: %v %q", site, lost_st, lost)
+		testing.expect_value(t, refusing.refused, len(want))
+		testing.expect_value(t, whole_st, Status.Ok)
+		testing.expect_value(t, whole, want)
+		testing.expect_value(t, made.calls, 1)
+	}
 }
 
 @(test)

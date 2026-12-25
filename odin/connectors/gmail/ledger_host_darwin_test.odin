@@ -743,6 +743,7 @@ when FIXTURE {
 		testing.expect(t, root == kept_root && path == kept_path, "a name of the host changed")
 		execute_leaves_caller_scratch(t)
 		scratch_does_not_grow_with_pages(t)
+		no_read_leaves_without_its_target(t)
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
 		seen, _ := provider_totals(&h.provider)
@@ -836,6 +837,68 @@ when FIXTURE {
 			testing.expect_value(t, strings.to_string(out), row.printed)
 			expect_state(t, &s, collection_key("p1", req, context.temp_allocator), row.gen, row.rows, row.atts, row.consumed, row.cursor)
 		}
+	}
+
+	// The target of a read that names an id is refused: nothing is sent, charged
+	// or printed. In a collection that is the attachment download, after the list
+	// and the detail that stay charged.
+	@(private = "file")
+	no_read_leaves_without_its_target :: proc(t: ^testing.T) {
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		ops := [?]Operation{.Message_Get, .Thread_Get, .Attachment_Get}
+		single: [len(ops)]Grant
+		for op, i in ops {single[i] = Grant{account = "acct1", op = op, readonly = true, expires = HOST_EXPIRY}}
+		root := make_root(t)
+		defer drop_root(root)
+		save := strings.concatenate({root, "/saved.bin"}, context.temp_allocator)
+		reads := [?][]string {
+			{"message", "get", "--account", "acct1", "--id", "ma"},
+			{"thread", "get", "--account", "acct1", "--id", "t1"},
+			{"attachment", "get", "--account", "acct1", "--message", "ma", "--id", "a1"},
+			{"attachment", "get", "--account", "acct1", "--message", "ma", "--id", "a1", "--save", save},
+		}
+		for args in reads {
+			req, pst := parse(args)
+			testing.expect_value(t, pst, Status.Ok)
+			ctx := Context{principal = "p1", grants = single[:], now = HOST_NOW}
+			f := Flaky{backing = context.temp_allocator, fail_at = 1}
+			env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, targets = flaky_allocator(&f)}
+			out := strings.builder_make(context.allocator)
+			defer strings.builder_destroy(&out)
+			strings.write_string(&out, "kept|")
+			before, _ := provider_totals(&p)
+			testing.expectf(t, execute(&env, req, &out) == .Storage, "%v", args)
+			after, _ := provider_totals(&p)
+			testing.expect_value(t, f.calls, 1)
+			testing.expect_value(t, after, before)
+			testing.expect_value(t, env.requests, 0)
+			testing.expect_value(t, strings.to_string(out), "kept|")
+		}
+		testing.expect(t, save_absent(save))
+
+		grants := host_grants()
+		req, pst := parse({"collect", "--account", "acct1", "--q", "x"})
+		testing.expect_value(t, pst, Status.Ok)
+		key := collection_key("p1", req, context.temp_allocator)
+		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+		f := Flaky{backing = context.temp_allocator, fail_at = 1}
+		env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, targets = flaky_allocator(&f)}
+		before, _ := provider_totals(&p)
+		host_run(t, &env, "collect", "x", .Storage)
+		after, _ := provider_totals(&p)
+		testing.expect_value(t, f.calls, 1)
+		testing.expect_value(t, after - before, 2)
+		{
+			s, sst := store_open(db_path(root), false)
+			testing.expect_value(t, sst, Status.Ok)
+			defer store_close(&s)
+			expect_state(t, &s, key, 0, 0, 0, 0, "")
+			expect_usage(t, &s, key, 2, u64(len(PAGE_ONE) + len(DETAIL_A)), 2, 0, 0)
+		}
+		env.targets = {}
+		host_run(t, &env, "resume", "x", .Ok, `"pages":2,"messages":3,"complete":true`)
 	}
 
 	// Collections of one and of eight pages of the same size with distinct ids.
@@ -1168,7 +1231,7 @@ when FIXTURE {
 		for cs, i in cases {
 			testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=0,bytes=%d", MAX_RESPONSE_TOTAL - ALLOWANCE)))
 			provider_reply(&p, cs.status, cs.declared, cs.written)
-			body, st := fetch(&env, profile_target(context.temp_allocator), MAX_LIST_BODY, context.temp_allocator, ledger = &l)
+			body, st := fetch(&env, PROFILE_TARGET, MAX_LIST_BODY, context.temp_allocator, ledger = &l)
 			testing.expectf(t, st == cs.want && body == nil, "case %d: %v", i, st)
 			testing.expect_value(t, env.limits.body, u64(ALLOWANCE))
 			testing.expect_value(t, env.limits.error_body, u64(ALLOWANCE))
@@ -1295,7 +1358,7 @@ when FIXTURE {
 			}
 			provider_reply(&p, status, 0, 0)
 			before, _ := provider_totals(&p)
-			_, st := fetch(&env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = &l, deadline = DEADLINE)
+			_, st := fetch(&env, PROFILE_TARGET, MAX_METADATA, context.temp_allocator, ledger = &l, deadline = DEADLINE)
 			testing.expectf(t, st == want, "%s: %v", row.name, st)
 			after, _ := provider_totals(&p)
 			testing.expectf(t, after - before == sends && env.requests == sends, "%s: %d sent", row.name, after - before)

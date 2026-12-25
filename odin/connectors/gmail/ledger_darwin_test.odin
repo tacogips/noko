@@ -97,8 +97,45 @@ expect_usage :: proc(t: ^testing.T, s: ^Store, key: string, requests, bytes, ref
 	testing.expect_value(t, u.pend_bytes, pend_bytes)
 }
 
+// A page whose ids and keys arrive in reverse, all of them before the committed
+// ones, reloads in the order of storage and matches what was merged in memory.
+@(private = "file")
+reversed_page_reloads :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	key := test_key()
+	s, st := store_open(db_path(root), true)
+	testing.expect_value(t, st, Status.Ok)
+	defer store_close(&s)
+	testing.expect_value(t, store_create(&s, key), Status.Ok)
+	prefix := [?]Attachment{att_of("y", "k1", "1"), att_of("z", "k1", "1")}
+	if !stage_commit(t, &s, key, {item_of("y", "t1"), item_of("z", "t1")}, "p2", prefix[:]) {return}
+	added := [?]Attachment{att_of("b", "k2", "2"), att_of("b", "k1", "1"), att_of("a", "k2", "2"), att_of("a", "k1", "1")}
+	staged := stage(t, &s, key, {item_of("b", "t1"), item_of("a", "t1")}, "", added[:])
+	defer collection_destroy(&staged.coll)
+	wrote, uncertain := store_commit_page(&s, key, staged.before, staged.page, &staged.coll)
+	testing.expect_value(t, wrote, Status.Ok)
+	testing.expect(t, !uncertain)
+	if !may_continue(wrote, uncertain, .Ok) {return}
+	testing.expect_value(t, added[0].message, "b")
+	d := loaded(t, &s, key)
+	defer collection_destroy(&d)
+	testing.expect(t, same_collection(&staged.coll, &d))
+	testing.expect_value(t, digest(&d, context.temp_allocator), digest(&staged.coll, context.temp_allocator))
+	if !testing.expect_value(t, len(d.attachments), 6) {return}
+	order := [?][2]string{{"a", "k1"}, {"a", "k2"}, {"b", "k1"}, {"b", "k2"}, {"y", "k1"}, {"z", "k1"}}
+	for want, i in order {
+		testing.expect(t, d.attachments[i].message == want[0] && d.attachments[i].key == want[1])
+	}
+	// The head that was written is the one a reconciliation looks for.
+	outcome, unchanged := reconcile_head(&s, key, staged.before, &staged.coll)
+	testing.expect_value(t, outcome, Status.Ok)
+	testing.expect(t, !unchanged)
+}
+
 @(test)
 store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^testing.T) {
+	reversed_page_reloads(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := db_path(root)

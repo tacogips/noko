@@ -39,8 +39,70 @@ refused_at :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: 
 @(private = "file")
 SNIPPET :: `a \"quoted\" line\nand a \\ backslash, a \"quoted\" line\nand a \\ backslash, a \"quoted\" line\nand a \\ backslash`
 
+// Each address, path and body of a write or draft read refused in turn, with a
+// complete permit. The renewal refuses, so it counts what would have been sent
+// and nothing ever leaves: a call that was not built renews nothing, is not
+// uncertain and prints nothing.
+@(private = "file")
+check_unbuilt_requests :: proc(t: ^testing.T) {
+	// The message of an upload is over MAX_JSON_MIME.
+	large, large_err := make([]u8, MAX_JSON_MIME + 1, context.allocator)
+	if !testing.expect_value(t, large_err, nil) {return}
+	defer delete(large, context.allocator)
+	for &b, i in large {b = '\n' if i % 70 == 69 else 'x'}
+	Row :: struct {
+		op:     Operation,
+		upload: bool,
+	}
+	rows := [?]Row {
+		{.Drafts_List, false}, {.Draft_Get, false}, {.Draft_Delete, false}, {.Send_Draft, false},
+		{.Draft_Create, false}, {.Draft_Update, false}, {.Send_Message, false},
+		{.Draft_Create, true}, {.Draft_Update, true}, {.Send_Message, true},
+	}
+	renewals :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
+		(^int)(env.user)^ += 1
+		return .Auth
+	}
+	for row in rows {
+		done := false
+		for at in 0 ..< 64 {
+			asked := 0
+			client: transport.Client
+			env := gmail.Env{client = &client, renew = renewals, user = &asked}
+			p := Prepared{req = {op = row.op, id = "r1", first = 25}}
+			p.mail = Mail{subject = "s", text = string(large) if row.upload else "text"}
+			out := strings.builder_make(context.allocator)
+			defer strings.builder_destroy(&out)
+			permit := Permit{asked = true, granted = true}
+			refusal := Refused_At{backing = context.temp_allocator, at = at}
+			r: Result
+			{
+				context.temp_allocator = {refused_at, &refusal}
+				#partial switch row.op {
+				case .Draft_Create, .Draft_Update, .Send_Message:
+					r = write_message_call(&env, &p, permit, "", &out)
+				case:
+					r = execute(&env, &p, permit, &out)
+				}
+			}
+			testing.expect_value(t, strings.to_string(out), "")
+			testing.expectf(t, !r.unknown, "%v %v: unknown", row.op, row.upload)
+			if refusal.hit {
+				testing.expectf(t, r.st == .Storage && asked == 0, "%v %v allocation %d: %v after %d renewals", row.op, row.upload, at, r.st, asked)
+				continue
+			}
+			testing.expectf(t, r.st == .Auth && asked == 1, "%v %v: %v after %d renewals", row.op, row.upload, r.st, asked)
+			testing.expectf(t, at > 0, "%v %v: nothing was refused", row.op, row.upload)
+			done = true
+			break
+		}
+		testing.expectf(t, done, "%v %v: the refusals never ended", row.op, row.upload)
+	}
+}
+
 @(private)
 check_receipts :: proc(t: ^testing.T) {
+	check_unbuilt_requests(t)
 	Row :: struct {
 		op:         Operation,
 		body, want: string,

@@ -221,6 +221,7 @@ attachments_deduplicate_by_message_and_key_and_keep_the_first_projection :: proc
 	testing.expect_value(t, commit_only(&c, {item_of("D", "t3")}, "p4", over[:MAX_PAGE_ATTACHMENTS]), Status.Ok)
 	testing.expect_value(t, len(c.attachments), 4 + MAX_PAGE_ATTACHMENTS)
 	// The root part of a mail that is one file has the part id "".
+	check_page_order_work(t)
 	one := collection_make(context.allocator)
 	defer collection_destroy(&one)
 	root := [?]Attachment{att_of("D", "x", "")}
@@ -363,6 +364,7 @@ page_commit_rolls_back_or_completes_under_allocation_failure :: proc(t: ^testing
 	}
 	// A vacuous sweep proves nothing.
 	testing.expect(t, failed > 0)
+	check_merge_work(t)
 }
 
 @(test)
@@ -402,6 +404,8 @@ digest_orders_attachments_by_thread_message_and_part_regardless_of_arrival :: pr
 	testing.expect_value(t, commit_only(&plain, {item_of("A", "t1")}, "", nil), Status.Ok)
 	testing.expect(t, !strings.contains(digest(&plain, context.temp_allocator), "attachments"))
 	digest_is_whole_and_exactly_owned(t, &a, da)
+	check_digest_order(t)
+	check_digest_bound(t)
 }
 
 // Each allocation of a digest refused in turn, in its scratch, intermediate and
@@ -460,8 +464,9 @@ digest_is_whole_and_exactly_owned :: proc(t: ^testing.T, c: ^Collection, want: s
 		}
 		testing.expectf(t, done, "memory %d: the refusals never ended", memory)
 		switch memory {
-		// The row order, the threads of the attachments and their order.
-		case 0: testing.expect_value(t, refused, 3)
+		// The row order and its sort buffer, the threads of the attachments,
+		// their order and its sort buffer.
+		case 0: testing.expect_value(t, refused, 5)
 		// The first bytes and at least one growth after them.
 		case 1: testing.expectf(t, refused >= 2, "the builder was refused %d times", refused)
 		case 2: testing.expect_value(t, refused, 1)
@@ -469,8 +474,10 @@ digest_is_whole_and_exactly_owned :: proc(t: ^testing.T, c: ^Collection, want: s
 	}
 }
 
-// The room to undo a page comes from scratch memory and is secured before the
-// first row changes. Without it the page is refused and nothing moves.
+// Everything a commit needs besides the collection comes from scratch memory and
+// is secured before the first row changes, the room to undo the rows included.
+// Each of those allocations is refused in turn: the page is refused, nothing
+// moves and the same page then commits.
 @(test)
 a_page_commit_without_scratch_memory_changes_nothing :: proc(t: ^testing.T) {
 	c := collection_make(context.allocator)
@@ -481,13 +488,315 @@ a_page_commit_without_scratch_memory_changes_nothing :: proc(t: ^testing.T) {
 	atts := [?]Attachment{att_of("B", "att-b", "1")}
 	pg := Page{gen = c.gen, cursor = "p2", items = items[:], next = "p3", attachments = atts[:]}
 	scratch := context.temp_allocator
-	f := Flaky{backing = scratch, fail_at = 1}
-	context.temp_allocator = flaky_allocator(&f)
-	st := page_commit(&c, pg, .Granted, false)
-	context.temp_allocator = scratch
-	testing.expect_value(t, st, Status.Storage)
-	testing.expect_value(t, f.calls, 1)
-	testing.expect_value(t, snapshot(&c), before)
-	testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
+	refused := 0
+	for at in 1 ..= 32 {
+		f := Flaky{backing = scratch, fail_at = at, once = true}
+		context.temp_allocator = flaky_allocator(&f)
+		st := page_commit(&c, pg, .Granted, false)
+		context.temp_allocator = scratch
+		if f.refused == 0 {
+			testing.expect_value(t, st, Status.Ok)
+			break
+		}
+		refused += 1
+		testing.expectf(t, st == .Storage, "scratch %d: %v", at, st)
+		testing.expectf(t, snapshot(&c) == before, "scratch %d changed the collection", at)
+	}
+	// The item order and its buffer, the two item marks, the attachment order,
+	// its buffer and its marks, and the room for the clones.
+	testing.expect_value(t, refused, 8)
 	testing.expect_value(t, len(c.rows), 2)
+	testing.expect_value(t, len(c.attachments), 2)
+}
+
+// 100 messages with n / 100 parts each, in the order of storage or reversed.
+@(private = "file")
+large_page :: proc(n: int, reversed: bool) -> (items: []Item, atts: []Attachment) {
+	items = make([]Item, 100, context.temp_allocator)
+	atts = make([]Attachment, n, context.temp_allocator)
+	each := n / len(items)
+	for i in 0 ..< len(items) {
+		items[i] = item_of(fmt.tprintf("m%03d", i), "t1")
+	}
+	for i in 0 ..< n {
+		at := n - 1 - i if reversed else i
+		atts[at] = att_of(items[i / each].id, fmt.tprintf("k%03d", i % each), "1")
+	}
+	if reversed {
+		for i in 0 ..< len(items) / 2 {
+			items[i], items[len(items) - 1 - i] = items[len(items) - 1 - i], items[i]
+		}
+	}
+	return
+}
+
+// A page is checked with a number of comparisons of the order n log n, whatever
+// its order, and the first fault in the order of the page still decides.
+@(private = "file")
+check_page_order_work :: proc(t: ^testing.T) {
+	for n in ([]int{1000, 2000}) {
+		for reversed in ([]bool{false, true}) {
+			items, atts := large_page(n, reversed)
+			c := collection_make(context.allocator)
+			defer collection_destroy(&c)
+			compared = 0
+			testing.expect_value(t, commit_only(&c, items, "", atts), Status.Ok)
+			testing.expect_value(t, len(c.attachments), n)
+			// n log2 n is at most 11 n here; comparing every pair is n * n / 2.
+			testing.expectf(t, compared > 0 && compared <= 14 * n, "%d parts, reversed %v: %d comparisons", n, reversed, compared)
+		}
+	}
+	// Faults in a page of 2000: where each one is, and what is then reported.
+	Fault :: enum u8 {
+		Repeat, // of the first attachment of the page
+		Orphan,
+	}
+	Case :: struct {
+		at:     int,
+		fault:  Fault,
+		second: int, // another fault of the other kind, or 0
+		want:   Status,
+	}
+	cases := [?]Case {
+		{1999, .Repeat, 0, .Duplicate},
+		{1999, .Orphan, 0, .Bad_Response},
+		{5, .Repeat, 10, .Duplicate},
+		{5, .Orphan, 10, .Bad_Response},
+	}
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	testing.expect_value(t, commit_only(&c, {item_of("z", "t1")}, "p2", nil), Status.Ok)
+	before := snapshot(&c)
+	items, clean := large_page(2000, true)
+	for fc in cases {
+		atts := make([]Attachment, len(clean), context.temp_allocator)
+		copy(atts, clean)
+		place :: proc(atts: []Attachment, at: int, fault: Fault) {
+			switch fault {
+			case .Repeat: atts[at] = atts[0]
+			case .Orphan: atts[at] = att_of("nobody", "k", "1")
+			}
+		}
+		place(atts, fc.at, fc.fault)
+		if fc.second != 0 {place(atts, fc.second, .Orphan if fc.fault == .Repeat else .Repeat)}
+		got := commit_only(&c, items, "p3", atts)
+		testing.expectf(t, got == fc.want, "%v: %v", fc, got)
+		testing.expectf(t, snapshot(&c) == before, "%v changed the collection", fc)
+	}
+	testing.expect_value(t, commit_only(&c, items, "p3", clean), Status.Ok)
+	testing.expect_value(t, len(c.attachments), 2000)
+}
+
+// Ten messages with 100 parts each, all of them before or after the ones of the
+// other prefix, offered in reverse order.
+@(private = "file")
+prefixed_page :: proc(prefix: string) -> (items: []Item, atts: []Attachment) {
+	items = make([]Item, 10, context.temp_allocator)
+	atts = make([]Attachment, 1000, context.temp_allocator)
+	for i in 0 ..< len(items) {items[i] = item_of(fmt.tprintf("%s%d", prefix, 9 - i), "t1")}
+	for i in 0 ..< len(atts) {
+		atts[len(atts) - 1 - i] = att_of(fmt.tprintf("%s%d", prefix, i / 100), fmt.tprintf("k%02d", i % 100), "1")
+	}
+	return
+}
+
+// Adding a page moves each entry at most once, also when all of it goes before
+// the committed ones, and a refused clone or reservation leaves nothing behind.
+@(private = "file")
+check_merge_work :: proc(t: ^testing.T) {
+	first_items, first_atts := prefixed_page("m")
+	Row :: struct {
+		prefix: string,
+		moves:  int,
+	}
+	// Before the committed ones every entry moves once; after them only the new.
+	for row in ([]Row{{"a", 2000}, {"z", 1000}}) {
+		items, atts := prefixed_page(row.prefix)
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		testing.expect_value(t, commit_only(&c, first_items, "p2", first_atts), Status.Ok)
+		moved = 0
+		testing.expect_value(t, commit_only(&c, items, "", atts), Status.Ok)
+		testing.expect_value(t, moved, row.moves)
+		testing.expect_value(t, len(c.attachments), 2000)
+		for i in 1 ..< len(c.attachments) {
+			a, b := c.attachments[i - 1], c.attachments[i]
+			testing.expect(t, a.message < b.message || (a.message == b.message && a.key < b.key))
+		}
+		// The inputs are borrowed and keep their order.
+		testing.expect_value(t, atts[0].key, "k99")
+		testing.expect_value(t, items[0].id, strings.concatenate({row.prefix, "9"}, context.temp_allocator))
+	}
+	// A small reversed page over a committed prefix, each allocation refused.
+	few_items := [?]Item{item_of("b", "t1"), item_of("a", "t1")}
+	few := [?]Attachment{att_of("b", "k2", "2"), att_of("a", "k1", "1"), att_of("b", "k1", "1")}
+	refused := 0
+	for at in 1 ..= 200 {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		f := Flaky{backing = mem.tracking_allocator(&track)}
+		done := false
+		{
+			c := collection_make(flaky_allocator(&f))
+			defer collection_destroy(&c)
+			testing.expect_value(t, commit_only(&c, {item_of("m", "t1")}, "p2", {att_of("m", "k", "1")}), Status.Ok)
+			before := snapshot(&c)
+			f.calls, f.fail_at = 0, at
+			st := commit_only(&c, few_items[:], "", few[:])
+			f.fail_at = 0
+			if st == .Ok {
+				done = true
+				testing.expect_value(t, len(c.attachments), 4)
+				for key, i in ([]string{"k1", "k1", "k2", "k"}) {testing.expect_value(t, c.attachments[i].key, key)}
+			} else {
+				refused += 1
+				testing.expectf(t, st == .Storage, "allocation %d: %v", at, st)
+				testing.expectf(t, snapshot(&c) == before, "allocation %d changed the collection", at)
+				testing.expect_value(t, commit_only(&c, few_items[:], "", few[:]), Status.Ok)
+			}
+		}
+		testing.expectf(t, len(track.allocation_map) == 0 && len(track.bad_free_array) == 0, "allocation %d holds memory", at)
+		if done {break}
+	}
+	// At least the 21 clones of the three attachments were refused.
+	testing.expect(t, refused > 21)
+}
+
+// The digest orders reversed input with subquadratic work, and equal part ids
+// keep the order of storage, which is by key.
+@(private = "file")
+check_digest_order :: proc(t: ^testing.T) {
+	for n in ([]int{1000, 2000}) {
+		items := make([]Item, n, context.temp_allocator)
+		atts := make([]Attachment, n, context.temp_allocator)
+		for i in 0 ..< n {
+			// Threads descend as ids ascend, so both orders are reversed.
+			items[i] = item_of(fmt.tprintf("m%05d", i), fmt.tprintf("t%05d", n - i))
+			atts[i] = att_of(items[i].id, "k", "1")
+		}
+		c := collection_make(context.allocator)
+		defer collection_destroy(&c)
+		testing.expect_value(t, commit_only(&c, items, "", atts), Status.Ok)
+		compared = 0
+		text := digest(&c, context.temp_allocator)
+		testing.expectf(t, compared > 0 && compared <= 24 * n, "%d entries: %d comparisons", n, compared)
+		first := strings.index(text, `"id":"m00000"`)
+		last := strings.index(text, fmt.tprintf(`"id":"m%05d"`, n - 1))
+		testing.expect(t, last >= 0 && last < first)
+	}
+	// Pages in another order than the digest. Thread t1 holds m2, t2 holds m1.
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	testing.expect_value(t, commit_only(&c, {item_of("m1", "t2")}, "p2", {att_of("m1", "x", "2"), att_of("m1", "y", "10")}), Status.Ok)
+	testing.expect_value(t, commit_only(&c, {item_of("m2", "t1")}, "", {att_of("m2", "b", "1"), att_of("m2", "a", "1")}), Status.Ok)
+	text := digest(&c, context.temp_allocator)
+	at := 0
+	for want in ([]string {
+		`{"messageId":"m2","partId":"1","attachmentId":"a"`,
+		`{"messageId":"m2","partId":"1","attachmentId":"b"`,
+		`{"messageId":"m1","partId":"10","attachmentId":"y"`,
+		`{"messageId":"m1","partId":"2","attachmentId":"x"`,
+	}) {
+		found := strings.index(text[at:], want)
+		testing.expectf(t, found >= 0, "%s is not next", want)
+		at += max(found, 0) + 1
+	}
+	empty := collection_make(context.allocator)
+	defer collection_destroy(&empty)
+	testing.expect_value(t, digest(&empty, context.temp_allocator), `{"threads":0,"messages":0,"complete":false,"items":[]}`)
+}
+
+// Rendering stops where the text passes its bound: the cap is exact, the tail is
+// neither rendered nor copied, and memory lost before the cap is Storage.
+@(private = "file")
+check_digest_bound :: proc(t: ^testing.T) {
+	// 500 messages whose snippets double when they are escaped.
+	items := make([]Item, 500, context.temp_allocator)
+	atts := make([]Attachment, 500, context.temp_allocator)
+	snippet := strings.repeat("\"\n", 500, context.temp_allocator)
+	for i in 0 ..< len(items) {
+		items[i] = Item{fmt.tprintf("m%03d", i), "t1", snippet}
+		atts[i] = att_of(items[i].id, "k", "1")
+	}
+	c := collection_make(context.allocator)
+	defer collection_destroy(&c)
+	testing.expect_value(t, commit_only(&c, items, "", atts), Status.Ok)
+	full := digest(&c, context.temp_allocator)
+	whole, st := digest_within(&c, len(full), context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
+	testing.expect(t, whole == full)
+
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	// One byte short, and a bound that the third message passes.
+	for row in ([]struct {
+		limit, rendered: int,
+	}{{len(full) - 1, 1000}, {4000, 2}}) {
+		result := Flaky{backing = context.temp_allocator}
+		text: string
+		rendered = 0
+		track.peak_memory_allocated = 0
+		{
+			context.allocator = mem.tracking_allocator(&track)
+			text, st = digest_within(&c, row.limit, flaky_allocator(&result))
+		}
+		testing.expect_value(t, st, Status.Limit)
+		testing.expect_value(t, text, "")
+		testing.expect_value(t, result.calls, 0)
+		testing.expect_value(t, rendered, row.rendered)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		if row.limit == 4000 {testing.expectf(t, track.peak_memory_allocated <= 32 << 10, "held %d bytes", track.peak_memory_allocated)}
+	}
+	// The items end at items_end: the head, 500 entries of 42 bytes and 2000 of
+	// escaped snippet each, and the commas between them.
+	items_end := 53 + 500 * (42 + 2000) + 499
+	OPEN :: `,"attachments":[`
+	FIRST :: `{"messageId":"m000","partId":"1","attachmentId":"k","filename":"k.txt","mimeType":"text/plain","size":3,"status":"extracted","category":"text_attachment","preview":"abc"}`
+	testing.expect_value(t, strings.index(full, "]" + OPEN + FIRST + ","), items_end)
+	// Where nothing more can fit, the order of the attachments is not prepared:
+	// its first request is the third of the digest, and here it would be refused.
+	for row in ([]struct {
+		limit, rendered, scratch: int,
+		want:                     Status,
+	} {
+		{2096, 1, 2, .Limit}, // the first comma fits and no second entry
+		{items_end, 500, 2, .Limit}, // the close of the items does not fit
+		{items_end + len(OPEN), 500, 2, .Limit}, // the opening is one byte short
+		{items_end + 1 + len(OPEN), 500, 2, .Limit}, // no room for an entry
+		{len(full), 500, 3, .Storage},
+	}) {
+		result := Flaky{backing = context.temp_allocator}
+		scratch := Flaky{backing = context.temp_allocator, fail_at = 3, once = true}
+		text: string
+		rendered = 0
+		{
+			context.allocator = mem.tracking_allocator(&track)
+			context.temp_allocator = flaky_allocator(&scratch)
+			text, st = digest_within(&c, row.limit, flaky_allocator(&result))
+		}
+		testing.expectf(t, st == row.want, "limit %d: %v", row.limit, st)
+		testing.expect_value(t, text, "")
+		testing.expect_value(t, rendered, row.rendered)
+		testing.expect_value(t, scratch.calls, row.scratch)
+		testing.expect_value(t, scratch.refused, len(atts) * size_of(string) if row.want == .Storage else 0)
+		testing.expect_value(t, result.calls, 0)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+	// The comma after the first attachment fits and no second entry.
+	result := Flaky{backing = context.temp_allocator}
+	rendered = 0
+	_, st = digest_within(&c, items_end + 1 + len(OPEN) + len(FIRST) + 1, flaky_allocator(&result))
+	testing.expect_value(t, st, Status.Limit)
+	testing.expect_value(t, rendered, 501)
+	testing.expect_value(t, result.calls, 0)
+	// The builder cannot grow once, before the bound is reached.
+	f := Flaky{backing = context.allocator, fail_at = 2, once = true}
+	{
+		context.allocator = flaky_allocator(&f)
+		_, st = digest_within(&c, 100_000, context.temp_allocator)
+	}
+	testing.expect(t, f.refused > 0)
+	testing.expect_value(t, st, Status.Storage)
 }

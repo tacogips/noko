@@ -543,11 +543,18 @@ result_of :: proc(t: Trouble) -> Result {
 	return {st = status_of_trouble(t), trouble = t}
 }
 
+// The mask of draft get, "id,message(id,threadId,labelIds,snippet,payload(headers))",
+// written out as a query so that building the target cannot lose a part of it.
 @(private)
-encoded_mask :: proc(mask: string) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	gmail.encode_query_value(&b, mask)
-	return strings.to_string(b)
+DRAFT_GET_QUERY :: "?format=metadata&fields=id%2Cmessage%28id%2CthreadId%2ClabelIds%2Csnippet%2Cpayload%28headers%29%29"
+
+// The parts as one string of one allocation. false, with no string, without
+// memory: an address or a body is whole or it is not used.
+@(private)
+assembled :: proc(parts: []string) -> (string, bool) {
+	made, err := strings.concatenate(parts, context.temp_allocator)
+	if err != nil {return "", false}
+	return made, true
 }
 
 // drafts list and draft get.
@@ -559,10 +566,8 @@ run_read :: proc(env: ^gmail.Env, req: Request, out: ^strings.Builder) -> Result
 		target, tst = drafts_target(req, context.temp_allocator)
 		if tst != .Ok {return {st = tst}}
 	} else {
-		target = strings.concatenate(
-			{gmail.API_PREFIX, "drafts/", req.id, "?format=metadata&fields=", encoded_mask("id,message(id,threadId,labelIds,snippet,payload(headers))")},
-			context.temp_allocator,
-		)
+		ok: bool
+		if target, ok = assembled({gmail.API_PREFIX, "drafts/", req.id, DRAFT_GET_QUERY}); !ok {return {st = .Storage}}
 	}
 	body, st := gmail.fetch(env, target, MAX_ANSWER, context.temp_allocator)
 	if st != .Ok {return {st = st}}
@@ -723,16 +728,17 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 	// An update is answered for the draft that it named; a create gets a new id.
 	changed := req.id if req.op == .Draft_Update else ""
 	verb := Verb.Post
-	tail: string
+	// The path is tail and then id, which only an update has.
+	tail, id: string
 	switch req.op {
 	case .Draft_Create, .Draft_Reply, .Draft_Forward:
 		tail = "drafts"
 	case .Draft_Update:
 		verb = .Put
-		tail = strings.concatenate({"drafts/", req.id}, context.temp_allocator)
+		tail, id = "drafts/", req.id
 		when MUTANT == "update_sends" {
 			verb = .Post
-			tail = "drafts/send"
+			tail, id = "drafts/send", ""
 		}
 	case .Send_Message, .Send_Reply, .Send_Forward:
 		tail = "messages/send"
@@ -744,7 +750,8 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 		metadata, merr := metadata_build(thread, draft, context.allocator)
 		if merr.problem != .None {return result_of(merr)}
 		defer delete(metadata, context.allocator)
-		url := strings.concatenate({UPLOAD_PREFIX, tail, "?uploadType=resumable"}, context.temp_allocator)
+		url, ok := assembled({UPLOAD_PREFIX, tail, id, "?uploadType=resumable"})
+		if !ok {return {st = .Storage}}
 		resp, st, unknown := upload_run(env, permit, verb, url, metadata, mime, sends(req.op))
 		defer transport.response_destroy(&resp)
 		if st != .Ok || unknown {return {st = st, unknown = unknown}}
@@ -755,7 +762,8 @@ write_message_call :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, thread
 	defer delete(payload, context.allocator)
 	delete(mime, context.allocator)
 	mime_owned = false
-	url := strings.concatenate({PREFIX, tail}, context.temp_allocator)
+	url, ok := assembled({PREFIX, tail, id})
+	if !ok {return {st = .Storage}}
 	headers := [?]Field{{"Content-Type", "application/json; charset=UTF-8"}}
 	return plain_write(env, permit, req.op, {verb = verb, url = url, body = payload, headers = headers[:], sending = sends(req.op)}, out, changed)
 }
@@ -768,11 +776,13 @@ execute :: proc(env: ^gmail.Env, p: ^Prepared, permit: Permit, out: ^strings.Bui
 	case .Drafts_List, .Draft_Get:
 		return run_read(env, req, out)
 	case .Draft_Delete:
-		url := strings.concatenate({PREFIX, "drafts/", req.id}, context.temp_allocator)
+		url, ok := assembled({PREFIX, "drafts/", req.id})
+		if !ok {return {st = .Storage}}
 		return plain_write(env, permit, req.op, {verb = .Delete, url = url}, out)
 	case .Send_Draft:
 		// The id is checked and needs no escape.
-		body := strings.concatenate({"{\"id\":\"", req.id, "\"}"}, context.temp_allocator)
+		body, ok := assembled({"{\"id\":\"", req.id, "\"}"})
+		if !ok {return {st = .Storage}}
 		headers := [?]Field{{"Content-Type", "application/json; charset=UTF-8"}}
 		return plain_write(env, permit, req.op, {verb = .Post, url = PREFIX + "drafts/send", body = transmute([]u8)body, headers = headers[:], sending = true}, out)
 	case .Draft_Create, .Draft_Update, .Draft_Reply, .Draft_Forward, .Send_Message, .Send_Reply, .Send_Forward:

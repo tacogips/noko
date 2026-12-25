@@ -97,6 +97,80 @@ def lost_answer_stub():
             raise RuntimeError(f"lost answer stub: {what} gave {got}")
 
 
+def upload_history_stub():
+    """The four cases that lose an answer, against stubbed wires that all report
+    the certain status of a program that forgot the loss. Only the exact request
+    history earns the observation of loss_forgotten: another method, address,
+    offset, body or count fails uncredited, and no trace names the session. No
+    process, file or socket is used."""
+    message = check.sized_mail(check.MAX_JSON_MIME + 1)[1]
+    size = len(message)
+    session = check.SESSION[len("https://gmail.googleapis.com"):]
+    opening = {"method": "POST", "path": check.UPLOAD + "messages/send?uploadType=resumable", "body": b"{}",
+               "headers": [("Content-Type", "application/json; charset=UTF-8"),
+                           ("X-Upload-Content-Type", "message/rfc822"), ("X-Upload-Content-Length", str(size))]}
+
+    def piece(ranged, body, method="PUT", path=session):
+        return {"method": method, "path": path, "body": body,
+                "headers": [("Content-Type", "message/rfc822"), ("Content-Range", ranged)]}
+
+    whole = piece(f"bytes 0-{size - 1}/{size}", message)
+    asked = piece(f"bytes */{size}", b"")
+    short = [opening, whole, asked]
+    spent = short + [piece(f"bytes {s}-{size - 1}/{size}", message[s:]) for s in range(size - 99, size - 86)]
+
+    def changed(history, at, **change):
+        return [*history[:at], {**history[at], **change}, *history[at + 1:]]
+
+    def ranged(history, at, text):
+        headers = [("Content-Type", "message/rfc822"), ("Content-Range", text)]
+        return changed(history, at, headers=headers)
+
+    def variants(history):
+        last = len(history) - 1
+        return (("another opening method", changed(history, 0, method="PUT")),
+                ("another opening address", changed(history, 0, path=check.UPLOAD + "drafts?uploadType=resumable")),
+                ("other metadata", changed(history, 0, body=b'{"threadId":"t1"}')),
+                ("another piece method", changed(history, 1, method="POST")),
+                ("another session", changed(history, 1, path=session + "-other")),
+                ("another first offset", ranged(history, 1, f"bytes 1-{size - 1}/{size}")),
+                ("another first body", changed(history, 1, body=message[1:])),
+                ("a question with bytes", changed(history, 2, body=message[:1])),
+                ("another question", ranged(history, 2, f"bytes */{size - 1}")),
+                ("another last body", changed(history, last, body=history[last]["body"] + b"x")),
+                ("one request less", history[:-1]), ("one request more", [*history, asked]))
+
+    def suffix_variants():
+        return (("another suffix offset", ranged(spent, 3, f"bytes {size - 100}-{size - 1}/{size}")),
+                ("another suffix body", changed(spent, 9, body=spent[9]["body"][1:])),
+                ("suffixes out of order", [*spent[:3], spent[4], spent[3], *spent[5:]]))
+
+    class Stub(Wire):
+        refusal = check.base.Case.refusal
+
+        def __init__(self, history, certain):
+            super().__init__()
+            self.history, self.certain = history, certain
+
+        def observe(self, *args):
+            self.gmail.requests.extend(self.history)
+            return 5, check.status_line(self.certain), ""
+
+    rows = ((check.upload_cut, short, "http", "a lost answer may have sent the mail"),
+            (check.upload_conflicts, short, "http", "a lost answer may have sent the mail"),
+            (check.upload_lost, short, "http", "a lost piece may have sent the mail"),
+            (check.upload_doubt, spent, "transport", "a lost answer may have sent the mail"))
+    for case, history, certain, label in rows:
+        name = case.__name__
+        failed = evidence.run([case], lambda _: Stub(history, certain), lambda *_, **__: None)
+        evidence.expect("loss_forgotten", failed, {name: MUTANTS["loss_forgotten"][name]})
+        wrong = variants(history) + (suffix_variants() if history is spent else ())
+        for what, other in wrong:
+            if other == history:
+                raise RuntimeError(f"upload history stub: {what} changes nothing")
+            evidence.private_failure(case, lambda _, other=other: Stub(other, certain), label, ("canary",))
+
+
 class Wire:
     """A stubbed write case. script_of and the case set script, which no stub
     calls; the requests are what the test gives."""
@@ -210,6 +284,7 @@ def main():
     evidence.self_test()
     lost_answer_stub()
     secrecy_stub()
+    upload_history_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

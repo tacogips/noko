@@ -11,65 +11,40 @@ import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 
-// Fields are printed in mask order.
+// The targets are written out with their field masks already encoded, so a
+// target without an id needs no memory and one with an id is one checked
+// allocation: it is whole or absent. Fields are printed in mask order.
+PROFILE_TARGET :: API_PREFIX + "profile?fields=emailAddress%2CmessagesTotal%2CthreadsTotal%2ChistoryId"
+LABELS_TARGET :: API_PREFIX + "labels?fields=labels%28id%2Cname%2Ctype%2CmessageListVisibility%2ClabelListVisibility%2Ccolor%28textColor%2CbackgroundColor%29%29"
 @(private)
-PROFILE_MASK :: "emailAddress,messagesTotal,threadsTotal,historyId"
+THREAD_QUERY :: "?format=minimal&fields=id%2ChistoryId%2Csnippet%2Cmessages%28id%2CthreadId%2Csnippet%29"
 @(private)
-LABELS_MASK :: "labels(id,name,type,messageListVisibility,labelListVisibility,color(textColor,backgroundColor))"
-@(private)
-THREAD_MASK :: "id,historyId,snippet,messages(id,threadId,snippet)"
+ATTACHMENT_QUERY :: "?fields=size%2Cdata"
 @(private)
 THREADS_MASK :: "threads(id,snippet,historyId),nextPageToken,resultSizeEstimate"
 
+// The parts as one target. Storage, with no target, without memory.
 @(private)
-mask_target :: proc(b: ^strings.Builder, mask: string) {
-	strings.write_string(b, "fields=")
-	encode_query_value(b, mask)
+join_target :: proc(parts: []string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	made, err := strings.concatenate(parts, allocator)
+	if err != nil {return "", .Storage}
+	return made, .Ok
 }
 
-profile_target :: proc(allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "profile?")
-	mask_target(&b, PROFILE_MASK)
-	return strings.to_string(b)
-}
-
-labels_target :: proc(allocator: mem.Allocator) -> string {
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "labels?")
-	mask_target(&b, LABELS_MASK)
-	return strings.to_string(b)
-}
-
-thread_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if !valid_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "threads/")
-	strings.write_string(&b, id)
-	strings.write_string(&b, "?format=minimal&")
-	mask_target(&b, THREAD_MASK)
-	return strings.to_string(b), true
+// Invalid for an id that may not enter a path.
+thread_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if !valid_id(id) {return "", .Invalid}
+	return join_target({API_PREFIX, "threads/", id, THREAD_QUERY}, allocator)
 }
 
 threads_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem.Allocator) -> (target: string, st: Status) {
 	return list_page_target("threads", first, after, q, has_q, THREADS_MASK, allocator)
 }
 
-attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
+attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
 	// id is a provider attachment id, or "p." and a part id in a collection.
-	if !valid_id(message) || !valid_attachment_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages/")
-	strings.write_string(&b, message)
-	strings.write_string(&b, "/attachments/")
-	strings.write_string(&b, id)
-	strings.write_byte(&b, '?')
-	mask_target(&b, "size,data")
-	return strings.to_string(b), true
+	if !valid_id(message) || !valid_attachment_id(id) {return "", .Invalid}
+	return join_target({API_PREFIX, "messages/", message, "/attachments/", id, ATTACHMENT_QUERY}, allocator)
 }
 
 // Preflight runs made by this thread. Tests read it.

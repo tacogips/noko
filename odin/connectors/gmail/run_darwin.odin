@@ -52,6 +52,9 @@ Env :: struct {
 	// Holds the staged page of a collection. Zero is context.temp_allocator; a
 	// test fails it to prove that nothing staged is lost silently.
 	staging:      mem.Allocator,
+	// Holds the target of a read that names an id. Zero is
+	// context.temp_allocator; a test refuses one.
+	targets:      mem.Allocator,
 	// Holds an answer while it is put together. Zero is context.allocator; a
 	// test fails it to prove that a lost answer is never reported as whole.
 	answer:       mem.Allocator,
@@ -266,6 +269,12 @@ answer_allocator :: proc(env: ^Env) -> mem.Allocator {
 	return env.answer if env.answer.procedure != nil else context.allocator
 }
 
+// Where the target of a read that names an id is put together.
+@(private)
+target_allocator :: proc(env: ^Env) -> mem.Allocator {
+	return env.targets if env.targets.procedure != nil else context.temp_allocator
+}
+
 // Starts an arena of temporary memory over env.scratch. The caller destroys it.
 @(private)
 scratch_init :: proc(env: ^Env, a: ^mem.Dynamic_Arena) {
@@ -323,7 +332,7 @@ dispatch :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 run_route :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	target: string
 	cap := MAX_LIST_BODY
-	ok := true
+	tst := Status.Ok
 	if req.op == .Attachment_Get && len(req.save) > 0 {
 		exists := !save_absent(req.save)
 		when MUTANT == "save_replaces" {
@@ -337,22 +346,21 @@ run_route :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	}
 	#partial switch req.op {
 	case .Profile:
-		target = profile_target(context.temp_allocator)
+		target = PROFILE_TARGET
 	case .Labels:
-		target = labels_target(context.temp_allocator)
+		target = LABELS_TARGET
 	case .Thread_Get:
-		target, ok = thread_target(req.id, context.temp_allocator)
+		target, tst = thread_target(req.id, target_allocator(env))
 	case .Threads_List:
-		tst: Status
-		target, tst = threads_target(req.first, req.after, req.q, req.has_q, context.temp_allocator)
-		if tst != .Ok {return tst}
+		target, tst = threads_target(req.first, req.after, req.q, req.has_q, target_allocator(env))
 	case .Attachment_Get:
-		target, ok = attachment_target(req.message, req.id, context.temp_allocator)
+		target, tst = attachment_target(req.message, req.id, target_allocator(env))
 		cap = MAX_ENVELOPE
 	case:
 		return .Unimplemented
 	}
-	if !ok {return .Invalid}
+	// Nothing is sent without the whole target.
+	if tst != .Ok {return tst}
 	body, st := fetch(env, target, cap, context.temp_allocator)
 	if st != .Ok {return st}
 	if req.op == .Attachment_Get && len(req.save) > 0 {return save_attachment(env, req, body, out)}
@@ -412,8 +420,8 @@ save_attachment :: proc(env: ^Env, req: Request, body: []u8, out: ^strings.Build
 
 @(private)
 run_message_get :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
-	target, ok := message_target(req.id, context.temp_allocator)
-	if !ok {return .Invalid}
+	target, tst := message_target(req.id, target_allocator(env))
+	if tst != .Ok {return tst}
 	body, st := fetch(env, target, MAX_METADATA, context.temp_allocator)
 	if st != .Ok {return st}
 	m, pst := project_message(body, req.id, context.temp_allocator)
@@ -451,6 +459,9 @@ run_list :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 }
 
 @(private)
+DIGEST_HEAD :: "{\"ok\":true,\"data\":"
+
+@(private)
 run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	// Only a store that is not there means that nothing was collected. One that
 	// cannot be looked at or opened is a failure, and no advice to collect.
@@ -473,9 +484,11 @@ run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 		return .Invalid
 	}
 	defer collection_destroy(&c)
-	text, whole := digest(&c, context.temp_allocator)
-	if !whole {return .Storage}
-	strings.write_string(out, "{\"ok\":true,\"data\":")
+	// execute refuses an answer over MAX_OUTPUT, so no more than that is
+	// rendered, the envelope counted.
+	text, dst := digest_within(&c, MAX_OUTPUT - len(DIGEST_HEAD) - len("}"), context.temp_allocator)
+	if dst != .Ok {return dst}
+	strings.write_string(out, DIGEST_HEAD)
 	strings.write_string(out, text)
 	strings.write_byte(out, '}')
 	return .Ok
@@ -663,8 +676,9 @@ stage_part :: proc(rs: ^Run_State, message: string, p: Part, staged: ^[dynamic]A
 	// What the download needs besides its envelope ends with this part.
 	defer mem.dynamic_arena_free_all(read)
 	context.temp_allocator = mem.dynamic_arena_allocator(read)
-	target, tok := attachment_target(message, p.key, context.temp_allocator)
-	if !tok {return .Bad_Response}
+	// An id of the provider that may not enter a path is its bad answer.
+	target, tst := attachment_target(message, p.key, target_allocator(env))
+	if tst != .Ok {return .Bad_Response if tst == .Invalid else tst}
 	if authority_of(env.ctx, rs.req) != .Granted {return .Denied}
 	if cancelled_at(env, committed) {return .Cancelled}
 	if expired(env, rs.deadline) {return .Timeout}
@@ -709,7 +723,7 @@ bind_current :: proc(rs: ^Run_State) -> Status {
 	scratch_init(env, &scratch)
 	defer mem.dynamic_arena_destroy(&scratch)
 	context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
-	body, fst := fetch(env, profile_target(context.temp_allocator), MAX_METADATA, context.temp_allocator, ledger = rs.ledger, deadline = rs.deadline)
+	body, fst := fetch(env, PROFILE_TARGET, MAX_METADATA, context.temp_allocator, ledger = rs.ledger, deadline = rs.deadline)
 	if fst != .Ok {return fst}
 	value, o, ok := parse_object(body, MAX_METADATA, context.temp_allocator)
 	if !ok {return .Bad_Response}

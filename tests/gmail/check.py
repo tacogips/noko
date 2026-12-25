@@ -23,6 +23,8 @@ import tempfile
 import types
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[1] / "connector_base"))
+from source import altered, calls, procedure_lines  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/connectors/gmail"
@@ -59,6 +61,62 @@ DARWIN_TESTS = {"gmail": ("refused_attachment_bytes_are_wiped",),
                 "gmailwrite": ("the_session_address_is_wiped_when_released",)}
 FORBID = ["odin/cmd", "odin/operator", "odin/flowapi", "odin/flowrun", "odin/runhost", "odin/runstore", "odin/planhost",
           "odin/catalog", "odin/aicli", "odin/adapter", "vendor/miko", "vendor/raven", "odin/tui"]
+
+
+def follows(lines, wanted):
+    """True when the lines of wanted appear once, next to each other."""
+    return sum(lines[i:i + len(wanted)] == wanted for i in range(len(lines))) == 1
+
+
+PROJECTED = ["found, token, pst := project_refs(body, rs.req.first, kept)",
+             'if pst != .Ok {return nil, "", pst}',
+             "return found[:], token, .Ok"]
+CHARGED = ["refs, next, lst := read_list(rs, target, read)",
+           "if lst != .Ok {return lst}",
+           "if rst := ledger_refs(rs.ledger, len(refs)); rst != .Ok {return rst}"]
+
+
+def charged_at_once(run_text):
+    """Nothing can fail between a projected list and the charge of its
+    references: read_list returns the projection as it is and collect_page
+    charges it right after the status guard."""
+    projected = procedure_lines(run_text, "read_list")
+    return (projected[-len(PROJECTED):] == PROJECTED and sum("project_refs(" in line for line in projected) == 1
+            and follows(procedure_lines(run_text, "collect_page"), CHARGED))
+
+
+def one_preflight(project_text):
+    """parse_object walks the body once before it decodes it: by keys_unique,
+    with no loop and no other helper of its own."""
+    body = procedure_lines(project_text, "parse_object")
+    called = calls(body)
+    return (re.search(r"\bfor\b", "\n".join(body)) is None and called.count("keys_unique") == 1
+            and set(called) <= {"len", "keys_unique", "json.parse", "json.destroy_value"})
+
+
+def structure_controls(run_text, project_text):
+    """The two source rules accept the production procedures and refuse each
+    altered copy, which differs from them in one known place."""
+    clone = "copy, cerr := slice.clone(found[:], context.temp_allocator)\n\tif cerr != nil {return nil, \"\", .Storage}\n\t"
+    charge = "\tif rst := ledger_refs(rs.ledger, len(refs)); rst != .Ok {return rst}\n"
+    staged = "\tstaged, serr := make([dynamic]Item, 0, len(refs), staging)\n"
+    if not charged_at_once(run_text):
+        raise ValueError("something can fail between a projected list and its charge")
+    for what, changed in (
+            ("a page copy before the return", altered(run_text, "return found[:], token, .Ok", clone + "return copy, token, .Ok")),
+            ("a page copy before the charge", altered(run_text, charge, "\tkept_refs, kerr := slice.clone(refs, staging)\n" + charge)),
+            ("a charge after an allocation", altered(altered(run_text, charge, ""), staged, staged + charge))):
+        if changed == run_text or charged_at_once(changed):
+            raise ValueError("charge order: accepted " + what)
+    preflight = "\tif len(body) == 0 || len(body) > cap || !keys_unique(body) {return nil, nil, false}\n"
+    if not one_preflight(project_text):
+        raise ValueError("parse_object walks the body more than once before decoding")
+    for what, added in (
+            ("the depth helper", "\tif !depth_ok(body) {return nil, nil, false}\n"),
+            ("an inline depth loop", "\tdepth := 0\n\tfor c in body {\n\t\tif c == '{' || c == '[' {depth += 1}\n\t\tif c == '}' || c == ']' {depth -= 1}\n\t\tif depth > MAX_JSON_DEPTH {return nil, nil, false}\n\t}\n")):
+        changed = altered(project_text, preflight, added + preflight)
+        if changed == project_text or one_preflight(changed):
+            raise ValueError("one preflight: accepted " + what)
 
 
 def replay_process(binary, trace, output, env, launch=subprocess.run):
@@ -256,6 +314,7 @@ def main():
         for word in ("getenv", "get_env", "/Users", "/Volumes", "keychain", "Keychain", "/messages/send", "/drafts", "/modify",
                      "/trash", ".POST", ".PUT", ".PATCH", ".DELETE", "net.dial", "core:net", "refresh_token", "client_secret"):
             require(word not in text, f"{source.name} mentions {word}")
+    structure_controls((PKG / "run_darwin.odin").read_text(), (PKG / "project.odin").read_text())
     # Declared native tests, counted from the sources, must match the counts the
     # runs below require. A test file nobody lists, or a count that drifts, fails.
     declared = {source.name: len(re.findall(r"^\s*@\(test\)", source.read_text(), re.M))
@@ -323,9 +382,9 @@ def main():
     # Private helpers and fixture entry points are unreachable from outside.
     text = run("negative-private", ["odin", "check", TESTS / "negative/private_access.odin", "-file", "-vet"], expect_fail=True)
     require("valid_account" in text, "private access failed for the wrong reason")
-    # One probe for each row mutator and the removed commit wrapper, so that
-    # every name fails on its own.
-    for name in ("row_insert", "attachment_insert", "remove_message_attachments", "store_commit"):
+    # One probe for each row mutator, the mutators that attachment_merge
+    # replaced and the removed commit wrapper, so that every name fails on its own.
+    for name in ("row_insert", "attachment_insert", "remove_message_attachments", "attachment_merge", "store_commit"):
         probe = evidence / f"probe_{name}.odin"
         probe.write_text(private_probe(name, os.path.relpath(PKG, evidence)))
         text = run("negative-" + name.replace("_", "-"), ["odin", "check", probe, "-file", "-vet"], expect_fail=True)

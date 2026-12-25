@@ -6,6 +6,7 @@ usage: write_mutants.py <dir>
 """
 from pathlib import Path
 import json
+import re
 import sys
 import types
 
@@ -13,6 +14,7 @@ import check
 import evidence
 import mutants
 import write_check
+from source import altered, calls, code, procedure_lines
 
 # What each defect must be seen to do: {case: the observation that fails}.
 MUTANTS = {
@@ -135,7 +137,43 @@ def echoed_address_stub():
         evidence.private_failure(case, lambda name: Stub(printed=printed), label, ("canary",))
 
 
+def one_document_walk(reply_text, body_text):
+    """A document that is to be sent is tokenized once, in scan: document_body
+    calls nothing else that could read it, the walk that builds its shape takes
+    tokens and makes none, and scan has one tokenizer and one token loop."""
+    body = procedure_lines(body_text, "document_body")
+    allowed = {"delete", "transmute", "read_input", "bad_body", "walk_open", "scan", "walk_close", "strings.trim",
+               "string", "emit", "len", "if"}  # "if (" is a keyword, not a call
+    scan = calls(procedure_lines(reply_text, "scan"))
+    return (set(calls(body)) <= allowed and calls(body).count("scan") == 1
+            and re.search(r"\bjson\.(make_tokenizer|get_token|parse\w*|unmarshal\w*|is_valid)\b", code(body_text)) is None
+            and [scan.count(name) for name in ("json.is_valid", "json.make_tokenizer", "json.get_token")] == [1, 1, 1])
+
+
+def walk_control():
+    """The production walk is accepted and each copy with a second one refused,
+    also one that keeps a single call of scan. Sources are only read."""
+    package = check.ROOT / "odin/connectors/googledocs"
+    reply_text, body_text = (package / "reply.odin").read_text(), (package / "body.odin").read_text()
+    if not one_document_walk(reply_text, body_text):
+        raise RuntimeError("a document that is to be sent is not walked exactly once")
+    inspect = ("inspect :: proc(data: []u8, batch: Batch) -> Shape {\n\tw := walk_open(data, batch)\n"
+               "\tt := json.make_tokenizer(string(data), .JSON)\n\tfor {\n\t\tk, err := json.get_token(&t)\n"
+               "\t\tif k.kind == .EOF || err != .None {break}\n\t\twalk_step(&w, k)\n\t}\n"
+               "\treturn walk_close(&w)\n}\n\n")
+    second = altered(body_text, "\tshape := walk_close(&walk)\n", "\tshape := inspect(data, c.batch)\n")
+    elsewhere = second
+    tokenizing = altered(body_text, "\ts := w.shape\n",
+                         "\ts := w.shape\n\tt := json.make_tokenizer(w.text, .JSON)\n")
+    for what, changed in (("a separate inspect tokenizer", inspect + second),
+                          ("an inspect defined in another file", elsewhere),
+                          ("a tokenizer in the shape finalization", tokenizing)):
+        if changed == body_text or one_document_walk(reply_text, changed):
+            raise RuntimeError("one walk: accepted " + what)
+
+
 if __name__ == "__main__":
+    walk_control()
     bearer_stub()
     upload_path_stub()
     echoed_address_stub()

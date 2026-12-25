@@ -68,16 +68,14 @@ encoded_size :: proc "contextless" (s: string) -> (n: int) {
 	return
 }
 
-// Exact target for one metadata read. The id has been validated.
-message_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if !valid_id(id) {return "", false}
-	b := strings.builder_make(allocator)
-	strings.write_string(&b, API_PREFIX)
-	strings.write_string(&b, "messages/")
-	strings.write_string(&b, id)
-	strings.write_string(&b, "?format=metadata&fields=")
-	encode_query_value(&b, "id,threadId,snippet")
-	return strings.to_string(b), true
+@(private)
+MESSAGE_QUERY :: "?format=metadata&fields=id%2CthreadId%2Csnippet"
+
+// Exact target for one metadata read. Invalid for an id that may not enter a
+// path, Storage without memory.
+message_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, st: Status) {
+	if !valid_id(id) {return "", .Invalid}
+	return join_target({API_PREFIX, "messages/", id, MESSAGE_QUERY}, allocator)
 }
 
 // The target of one list page: maxResults, pageToken, q and the field mask of

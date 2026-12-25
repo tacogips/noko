@@ -373,11 +373,11 @@ admit_runs_each_new_route_only_with_a_transport :: proc(t: ^testing.T) {
 
 @(test)
 targets_are_exact_and_encoded_once :: proc(t: ^testing.T) {
-	target, ok := message_target("fixture-1", context.temp_allocator)
-	testing.expect(t, ok)
+	target, st := message_target("fixture-1", context.temp_allocator)
+	testing.expect_value(t, st, Status.Ok)
 	testing.expect_value(t, target, "/gmail/v1/users/me/messages/fixture-1?format=metadata&fields=id%2CthreadId%2Csnippet")
 	_, bad := message_target("../other", context.temp_allocator)
-	testing.expect(t, !bad)
+	testing.expect_value(t, bad, Status.Invalid)
 	list, lst := list_target(25, "tok en", "a&b=c", true, context.temp_allocator)
 	testing.expect_value(t, lst, Status.Ok)
 	testing.expect_value(t, list, "/gmail/v1/users/me/messages?maxResults=25&pageToken=tok%20en&q=a%26b%3Dc&fields=messages%28id%2CthreadId%29%2CnextPageToken")

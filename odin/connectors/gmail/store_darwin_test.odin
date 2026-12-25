@@ -184,6 +184,80 @@ check_refused_copies :: proc(t: ^testing.T) {
 	sqlite3_finalize(absent.h)
 }
 
+// The answer of digest may be MAX_OUTPUT bytes, the envelope counted, and not
+// one more. Snippets with quotes and line breaks grow when they are written.
+@(private = "file")
+check_digest_cap :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := fmt.tprintf("%s/gmail.db", root)
+	ctx := Context{principal = "p1"}
+	s, st := store_open(path, true)
+	testing.expect_value(t, st, Status.Ok)
+	defer store_close(&s)
+
+	// 17 messages of 60000 bytes and a last one that takes up the rest.
+	ROWS :: 18
+	plain := strings.repeat("x", 59_996, context.temp_allocator)
+	snippet := strings.concatenate({`"\`, "\n\t", plain}, context.temp_allocator)
+	page :: proc(snippet, last: string) -> []Item {
+		rows := make([]Item, ROWS, context.temp_allocator)
+		for i in 0 ..< ROWS {rows[i] = Item{fmt.tprintf("m%02d", i), "t1", snippet if i < ROWS - 1 else last}}
+		return rows
+	}
+	room := MAX_OUTPUT - len(`{"ok":true,"data":`) - len("}")
+	probe := collection_make(context.allocator)
+	defer collection_destroy(&probe)
+	testing.expect_value(t, page_commit(&probe, Page{items = page(snippet, "")}, .Granted, false), Status.Ok)
+	bare, made := digest(&probe, context.allocator)
+	defer delete(bare)
+	testing.expect(t, made)
+	// Each further byte of the last snippet is one byte of output.
+	pad := room - len(bare)
+	if !testing.expectf(t, pad > 0 && pad < 60_000, "pad %d", pad) {return}
+
+	// In the last row the items end exactly at the bound, two bytes past atcap
+	// with its closing brackets, and one of them has an attachment.
+	tail := [1]Attachment{att_of("m00", "k", "1")}
+	for row in ([]struct {
+		q:     string,
+		extra: int,
+		atts:  []Attachment,
+		want:  Status,
+	}{{"atcap", 0, nil, .Ok}, {"over", 1, nil, .Limit}, {"tail", 2, tail[:], .Limit}}) {
+		req, pst := parse({"digest", "--account", "acct1", "--q", row.q})
+		testing.expect_value(t, pst, Status.Ok)
+		key := collection_key("p1", req, context.temp_allocator)
+		testing.expect_value(t, store_create(&s, key), Status.Ok)
+		c, found, lst := store_load(&s, key, context.allocator)
+		testing.expect(t, found && lst == .Ok)
+		defer collection_destroy(&c)
+		last := strings.repeat("x", pad + row.extra, context.temp_allocator)
+		pg := Page{items = page(snippet, last), attachments = row.atts}
+		testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
+		wrote, uncertain := store_commit_page(&s, key, 0, pg, &c)
+		testing.expect(t, wrote == .Ok && !uncertain)
+		if !may_continue(wrote, uncertain, .Ok) {return}
+
+		env := Env{ctx = &ctx, store_root = root}
+		out := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out)
+		strings.write_string(&out, "kept|")
+		rendered = 0
+		testing.expect_value(t, run_digest(&env, req, &out), row.want)
+		// No attachment is rendered when its list cannot follow the items.
+		if row.atts != nil {testing.expect_value(t, rendered, ROWS)}
+		testing.expect_value(t, env.requests, 0)
+		got := strings.to_string(out)
+		if row.want == .Ok {
+			testing.expect_value(t, len(got), len("kept|") + MAX_OUTPUT)
+			testing.expect(t, strings.has_suffix(got, "]}}"))
+		} else {
+			testing.expect_value(t, got, "kept|")
+		}
+	}
+}
+
 // A digest says "not collected" only for a folder, file or key that is not
 // there; a store that cannot be opened is a storage failure. Nothing is made.
 @(private = "file")
@@ -288,6 +362,7 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	check_uncertain_commit(t)
 	check_refused_copies(t)
 	check_digest_absence(t)
+	check_digest_cap(t)
 	root := make_root(t)
 	defer drop_root(root)
 	path := fmt.tprintf("%s/gmail.db", root)

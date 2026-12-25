@@ -653,15 +653,13 @@ def upload_resumes(c):
 
 def upload_lost(c):
     c.put(scopes=SENDER)
-    mail, _ = sized_mail(MAX_JSON_MIME + 1)
+    mail, message = sized_mail(MAX_JSON_MIME + 1)
     script_of(c, opened(c), reply(close=True), reply(404))
     ran = c.observe("send", "message", "--mail", c.mail_file(mail), "--allow-send")
-    methods = [r["method"] for r in c.gmail.requests]
-    credit(ran[1] == '{"ok":false,"status":"outcome_unknown"}\n', {"upload_lost/lost-piece/forgotten": lambda:
-           ran[:2] == (5, '{"ok":false,"status":"http"}\n') and methods == ["POST", "PUT", "PUT"]},
-           "a lost piece may have sent the mail")
+    exact = lost_history(c.gmail.requests, message, 3)
+    credit(exact and ran[1] == status_line("outcome_unknown"), {"upload_lost/lost-piece/forgotten": lambda:
+           exact and ran[:2] == (5, status_line("http"))}, "a lost piece may have sent the mail")
     equal(c.refusal(ran, "outcome_unknown", 5), SENDING_LOST, "line")
-    equal(methods, ["POST", "PUT", "PUT"], "requests")
 
 
 def upload_address(c):
@@ -744,10 +742,40 @@ def big_send(c):
     return message, ["send", "message", "--mail", c.mail_file(mail), "--allow-send"]
 
 
-def doubted(c, ran, observation, certain):
+def lost_history(requests, message, count):
+    """True when the requests are exactly those of a send whose first piece got no
+    usable answer: the opening one, the whole message once, then an empty
+    question. With count 16 the budget is spent on 13 more pieces, each the last
+    99 bytes or fewer: Gmail names one byte more after every answer. It says only
+    true or false, so no body or session address reaches a trace."""
+    size = len(message)
+    session = SESSION[len("https://gmail.googleapis.com"):]
+
+    def piece(request, ranged, body):
+        return ((request["method"], request["path"]) == ("PUT", session)
+                and header(request, "content-type") == "message/rfc822"
+                and header(request, "content-range") == ranged and request["body"] == body)
+
+    if len(requests) != count or count not in (3, 16):
+        return False
+    opening, cut, asked = requests[:3]
+    return ((opening["method"], opening["path"]) == ("POST", UPLOAD + "messages/send?uploadType=resumable")
+            and opening["body"] == b"{}"
+            and (header(opening, "content-type"), header(opening, "x-upload-content-type"),
+                 header(opening, "x-upload-content-length"))
+            == ("application/json; charset=UTF-8", "message/rfc822", str(size))
+            and piece(cut, f"bytes 0-{size - 1}/{size}", message)
+            and piece(asked, f"bytes */{size}", b"")
+            and all(piece(request, f"bytes {start}-{size - 1}/{size}", message[start:])
+                    for start, request in zip(range(size - 99, size - 86), requests[3:])))
+
+
+def doubted(c, ran, observation, certain, exact):
     """A lost answer leaves the mail in doubt, however the upload ends. certain
-    is what a program that forgets the loss reports instead."""
-    credit(ran[1] == status_line("outcome_unknown"), {observation: lambda: ran[:2] == (5, status_line(certain))},
+    is what a program that forgets the loss reports instead. exact: the requests
+    so far are those of this case; without them nothing is credited."""
+    credit(exact and ran[1] == status_line("outcome_unknown"),
+           {observation: lambda: exact and ran[:2] == (5, status_line(certain))},
            "a lost answer may have sent the mail")
     equal(c.refusal(ran, "outcome_unknown", 5), SENDING_LOST, "line")
 
@@ -772,7 +800,8 @@ def upload_cut(c):
     full = reply(308, b"x" * 64, headers=[("Range", f"bytes=0-{len(message) - 1}")], cut_after=1)
     before = len(c.gmail.requests)
     script_of(c, opened(c), full, reply(400))
-    doubted(c, c.observe(*send), "upload_cut/cut-308/forgotten", "http")
+    ran = c.observe(*send)
+    doubted(c, ran, "upload_cut/cut-308/forgotten", "http", lost_history(c.gmail.requests[before:], message, 3))
     _, piece, asked = c.gmail.requests[before:]
     check_piece(piece, message, 0)
     question(asked, len(message))
@@ -808,7 +837,8 @@ def upload_conflicts(c):
         script_of(c, opened(c), reply(308, headers=ranges), reply(400))
         ran = c.observe(*send)
         if index == 0:
-            doubted(c, ran, "upload_conflicts/two-ranges/forgotten", "http")
+            doubted(c, ran, "upload_conflicts/two-ranges/forgotten", "http",
+                    lost_history(c.gmail.requests[before:], message, 3))
         else:
             equal(c.refusal(ran, "outcome_unknown", 5), SENDING_LOST, "line")
         _, piece, asked = c.gmail.requests[before:]
@@ -867,7 +897,9 @@ def upload_doubt(c):
     size = len(message)
     before = len(c.gmail.requests)
     script_of(c, opened(c), reply(close=True), *[creeping(size, i) for i in range(14)], json_reply(SENT))
-    doubted(c, c.observe(*send), "upload_doubt/spent/forgotten", "transport")
+    ran = c.observe(*send)
+    doubted(c, ran, "upload_doubt/spent/forgotten", "transport",
+            lost_history(c.gmail.requests[before:], message, 16))
     equal(len(c.gmail.requests) - before, 16, "no 17th request")
 
     # The question and the two pieces after it bring no new byte: three copies.
