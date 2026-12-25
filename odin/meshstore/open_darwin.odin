@@ -246,26 +246,33 @@ close_conn :: proc(c: ^Conn) {
 	}
 }
 
+when ODIN_TEST {
+	// A test changes the name around the SQLite open. No product build has these.
+	@(private, thread_local)
+	before_open, after_open: proc()
+}
+
 // One checked connection inside its transaction. When present is false or err
-// is set, everything is already closed and the connection must not be used.
+// is set, everything is already closed and c is inert: no handle, dir -1.
 @(private)
 open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Error) {
 	c.dir = -1
-	defer if err != .None || !present {
-		close_conn(&c)
-	}
+	// lifetime: own holds every handle until the last line moves it to c; the
+	// defer closes only what is still in own, so c never names a closed handle.
+	own := Conn{dir = -1}
+	defer close_conn(&own)
 	root_fd := open_root(root) or_return
 	defer posix.close(root_fd)
 	dir, has_dir := open_subdir(root_fd, mode == .Init) or_return
 	if !has_dir {
 		return
 	}
-	c.dir = dir
-	file, has_file := check_file(c.dir, mode == .Init) or_return
+	own.dir = dir
+	file, has_file := check_file(own.dir, mode == .Init) or_return
 	if !has_file {
 		return
 	}
-	check_sidecars(c.dir) or_return
+	check_sidecars(own.dir) or_return
 	full, cerr := strings.concatenate({root, "/", SUBDIR, "/", DB_NAME}, context.temp_allocator)
 	if cerr != nil {
 		return c, false, .Out_Of_Memory
@@ -274,21 +281,25 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Err
 	if nerr != nil {
 		return c, false, .Out_Of_Memory
 	}
-	rc := sqlite3_open_v2(name, &c.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+	when ODIN_TEST {if before_open != nil {before_open()}}
+	rc := sqlite3_open_v2(name, &own.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, sqlitefile.VFS)
+	when ODIN_TEST {if after_open != nil {after_open()}}
 	if rc != SQLITE_OK {
 		return c, false, rc_error(rc)
 	}
-	if !same_identity(root, c.dir, file) {
+	// SQLite opened by path: it must hold the admitted file before any SQL runs,
+	// and the names must still lead to it.
+	if !sqlitefile.opened_file_is(own.db, u64(file.device), file.inode) || !same_identity(root, own.dir, file) {
 		return c, false, .Unsafe
 	}
-	if sqlite3_busy_timeout(c.db, BUSY_MS) != SQLITE_OK || sqlite3_limit(c.db, SQLITE_LIMIT_LENGTH, LENGTH_LIMIT) < 0 {
+	if sqlite3_busy_timeout(own.db, BUSY_MS) != SQLITE_OK || sqlite3_limit(own.db, SQLITE_LIMIT_LENGTH, LENGTH_LIMIT) < 0 {
 		return c, false, .IO
 	}
-	exec(c.db, "PRAGMA foreign_keys=ON") or_return
-	exec(c.db, "PRAGMA trusted_schema=OFF") or_return
-	exec(c.db, "PRAGMA synchronous=FULL") or_return
-	exec(c.db, "PRAGMA fullfsync=ON") or_return
-	enforced := scalar(c.db, "PRAGMA foreign_keys") or_return
+	exec(own.db, "PRAGMA foreign_keys=ON") or_return
+	exec(own.db, "PRAGMA trusted_schema=OFF") or_return
+	exec(own.db, "PRAGMA synchronous=FULL") or_return
+	exec(own.db, "PRAGMA fullfsync=ON") or_return
+	enforced := scalar(own.db, "PRAGMA foreign_keys") or_return
 	if enforced != 1 {
 		return c, false, .Unsupported
 	}
@@ -296,9 +307,14 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Err
 	if mode == .Read {
 		begin = "BEGIN"
 	}
-	exec(c.db, begin) or_return
-	c.in_txn = true
-	present = validate(c.db, mode == .Init) or_return
+	exec(own.db, begin) or_return
+	own.in_txn = true
+	found := validate(own.db, mode == .Init) or_return
+	if !found {
+		return
+	}
+	c, own = own, {dir = -1}
+	present = true
 	return
 }
 

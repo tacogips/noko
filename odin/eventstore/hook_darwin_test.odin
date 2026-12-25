@@ -19,6 +19,13 @@ import "core:sys/posix"
 import "core:testing"
 import "core:time"
 
+foreign import test_sqlite "../../vendor/hako/.raven/libhako_sqlite.a"
+
+@(private = "file")
+foreign test_sqlite {
+	sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+}
+
 // Keep the posix and time imports used in builds without the fault tests.
 @(private = "file")
 Pid :: posix.pid_t
@@ -770,6 +777,95 @@ damaged_hook_state_is_refused_by_every_open :: proc(t: ^testing.T) {
 		snapshot_destroy(&snap)
 		testing.expectf(t, rerr == .Corrupt, "replay %d %s got %v", i, sql, rerr)
 	}
+}
+
+@(test)
+a_missing_and_a_duplicate_original_key_are_refused_in_both_formats :: proc(t: ^testing.T) {
+	for bound in ([]bool{false, true}) {
+		root := hook_root(t)
+		if bound {
+			bindings := [2]Binding{{source = "feeda", sink = .Local_Sink_1, mode = .Skip}, {source = "feedb", sink = .Local_Sink_2, mode = .Skip}}
+			testing.expect_value(t, store_init_bound(root, "local", bindings[:]), Error.None)
+		} else {
+			testing.expect_value(t, store_init(root, "local"), Error.None)
+		}
+		c := Ctx{}
+		first := spec("feeda", "scopea", "k1", 1, 1)
+		admit_ok(t, root, first, &c, true, CODE_NEW)
+		alias := first
+		alias.key = "k2"
+		admit_ok(t, root, alias, &c, true, CODE_DUP)
+		admit_ok(t, root, spec("feedb", "scopeb", "k1", 1, 2), &c, true, CODE_NEW)
+		// A valid alias beside its original is accepted.
+		_, valid := hook_inspect(root, "local")
+		testing.expect_value(t, valid, Error.None)
+
+		// One intake loses its original and another gains a second one, so the
+		// number of originals still equals the number of intake rows.
+		raw(t, root, "UPDATE hook_keys SET role=1 WHERE source='feedb';UPDATE hook_keys SET role=0 WHERE source='feeda' AND replay_key='k2'")
+		_, ierr := hook_inspect(root, "local")
+		testing.expectf(t, ierr == .Corrupt, "bound %v: inspect got %v", bound, ierr)
+		_, aerr := admit(root, first, &c)
+		testing.expectf(t, aerr == .Corrupt, "bound %v: admit got %v", bound, aerr)
+	}
+}
+
+// Virtual machine steps of the original key check over its current rows.
+@(private = "file")
+original_key_steps :: proc(t: ^testing.T, db: rawptr, want: i64) -> i32 {
+	stmt, err := sql_prepare(db, ORIGINAL_KEY_INVARIANT)
+	testing.expect_value(t, err, Error.None)
+	defer _ = sql_finish(stmt)
+	testing.expect_value(t, sqlite3_step(stmt), i32(SQLITE_ROW))
+	testing.expect_value(t, sqlite3_column_int64(stmt, 0), want)
+	// SQLITE_STMTSTATUS_VM_STEP
+	return sqlite3_stmt_status(stmt, 4, 0)
+}
+
+// Adds the dead intake rows first..last of one source with one original each.
+@(private = "file")
+add_intakes :: proc(t: ^testing.T, db: rawptr, first, last: i64) {
+	for sql in ([]cstring{
+		"WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2) INSERT INTO hook_intake SELECT i,'s','push',1,zeroblob(32),0,printf('%064d',i),NULL FROM n",
+		"WITH RECURSIVE n(i) AS (SELECT ?1 UNION ALL SELECT i+1 FROM n WHERE i<?2) INSERT INTO hook_keys SELECT 's',printf('k%d',i),0,i FROM n",
+	}) {
+		testing.expect_value(t, sql_write(db, sql, []Arg{first, last}, i32(last - first + 1)), Error.None)
+	}
+}
+
+@(test)
+the_original_key_check_reads_each_table_once :: proc(t: ^testing.T) {
+	db: rawptr
+	if !testing.expect_value(t, sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | 0x4, nil), i32(SQLITE_OK)) {return}
+	defer _ = sqlite3_close(db)
+	testing.expect_value(t, sql_execute(db, "PRAGMA automatic_index=OFF"), Error.None)
+	testing.expect_value(t, sql_execute(db, "PRAGMA foreign_keys=OFF"), Error.None)
+	for statement in HOOK_SCHEMA {
+		testing.expect_value(t, sql_execute(db, statement), Error.None)
+	}
+
+	plan, err := sql_prepare(db, "EXPLAIN QUERY PLAN " + ORIGINAL_KEY_INVARIANT)
+	testing.expect_value(t, err, Error.None)
+	lines := 0
+	for sqlite3_step(plan) == SQLITE_ROW {
+		lines += 1
+		detail := string(cstring(sqlite3_column_text(plan, 3)))
+		testing.expectf(t, !strings.contains(detail, "CORRELATED"), "%s", detail)
+	}
+	testing.expect(t, lines > 0)
+	_ = sql_finish(plan)
+
+	add_intakes(t, db, 1, 1000)
+	small := original_key_steps(t, db, 0)
+	add_intakes(t, db, 1001, 2000)
+	large := original_key_steps(t, db, 0)
+	// Twice the rows: about twice the work, where a scan per row takes four.
+	testing.expectf(t, small > 0 && large < 3 * small, "%d rows took %d steps, twice that took %d", 1000, small, large)
+
+	// One missing and one duplicate original leave the totals equal.
+	testing.expect_value(t, sql_execute(db, "UPDATE hook_keys SET role=1 WHERE seq=7"), Error.None)
+	testing.expect_value(t, sql_execute(db, "INSERT INTO hook_keys VALUES('s','second',0,9)"), Error.None)
+	_ = original_key_steps(t, db, 2)
 }
 
 @(test)

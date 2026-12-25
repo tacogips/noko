@@ -44,7 +44,8 @@ DECISION_TESTS = ["execution_first_selection_must_match_birth", "execution_one_r
 HOST_TESTS = ["instance_execution_runs_the_saved_selection", "instance_execution_cancels_the_active_run_only",
               "instance_execution_isolates_edits_and_recreation", "instance_execution_rejects_unsupported_input",
               "instance_execution_refuses_unsafe_and_foreign_targets",
-              "instance_execution_upgrades_only_on_write_and_keeps_crud"]
+              "instance_execution_upgrades_only_on_write_and_keeps_crud",
+              "instance_executions_skip_a_reservation_without_a_journal"]
 MARKER = "SYNTHETIC-EXECUTION-MARKER"
 # The minimized wrong-session witness, replayed even when the model changes.
 RETAINED = ROOT / "tests/instance_execution/traces/wrong_session.itf.json"

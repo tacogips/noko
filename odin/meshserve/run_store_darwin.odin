@@ -199,10 +199,11 @@ unsettled :: proc(root: string) -> (tasks: []Unsettled, err: store.Error) {
 	return out[:], .None
 }
 
-// The tasks that are not terminal.
+// The tasks that are not terminal, from one read snapshot. Zero proves there is
+// nothing to reconcile or claim; an error proves nothing.
 @(private)
 open_count :: proc(root: string) -> (n: i64, err: store.Error) {
-	db := open_db(root) or_return
+	db := open_read(root) or_return
 	defer close_db(db)
 	return number(db, "SELECT count(*) FROM sub_tasks WHERE status <> 'terminal'")
 }

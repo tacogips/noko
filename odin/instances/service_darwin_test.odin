@@ -1123,3 +1123,122 @@ key_view_carries_the_configuration :: proc(t: ^testing.T) {
 	testing.expect_value(t, execution_transact(to, "alpha", false, nil, &seen, see_configuration), Error.None)
 	testing.expect_value(t, string(seen.text[:seen.n]), `{"nodePatches":{"a":{"model":"m"}}}`)
 }
+
+// What one locked view of a key showed.
+@(private = "file")
+Listed :: struct {
+	change:         Change,
+	rows, reserved: int,
+	retired:        int,
+	oldest, newest: u64,
+	next:           u64,
+}
+
+@(private = "file")
+listed_visit :: proc(ctx: rawptr, p: ^Key_View) -> Change {
+	l := (^Listed)(ctx)
+	l.rows, l.reserved, l.retired, l.oldest, l.newest, l.next = len(p.history), 0, 0, 0, 0, p.next
+	for item in p.history {
+		if x.active(item.record.phase) { l.reserved += 1 }
+		if item.retired { l.retired += 1 }
+		if l.oldest == 0 { l.oldest = item.record.session }
+		l.newest = item.record.session
+	}
+	return l.change
+}
+
+@(private = "file")
+SEEDED :: 4096
+
+// A valid image of an older build: SEEDED completed runs of one key.
+@(private = "file")
+seed_settled :: proc(t: ^testing.T, f: Fixture, identity: string) {
+	dir, device, why := open_root(f.root)
+	if !testing.expect_value(t, why, Error.None) { return }
+	defer close_fd(dir)
+	image, read_why := read_image(dir, device, context.temp_allocator)
+	testing.expect_value(t, read_why, Error.None)
+	db, version, load_why := db_from_image(image)
+	if !testing.expect_value(t, load_why, Error.None) { return }
+	defer sqlite3_close(db)
+	testing.expect_value(t, version, 3)
+	profile, _ := text_make("local")
+	key, _ := text_make(identity)
+	testing.expect(t, db_exec(db, "BEGIN"))
+	for session in 1 ..= SEEDED {
+		stmt, ok := db_keyed(db, "INSERT INTO executions(profile,scope,identity,session,retired,revision,workflow_revision,plan_instance,phase,reason) VALUES(?1,?2,?3,?4,0,1,zeroblob(32),zeroblob(32),3,'')", &profile, .User, &key)
+		if !testing.expect(t, ok) { return }
+		inserted := sqlite3_bind_int64(stmt, 4, i64(session)) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE
+		_ = sqlite3_finalize(stmt)
+		if !testing.expect(t, inserted) { return }
+	}
+	testing.expect(t, db_exec(db, "UPDATE sessions SET last=4096 WHERE id=1"))
+	testing.expect(t, db_exec(db, "COMMIT"))
+	testing.expect_value(t, publish_db(dir, db), Error.None)
+}
+
+@(test)
+execution_history_is_compacted_to_the_listed_rows :: proc(t: ^testing.T) {
+	f := fixture(t)
+	to := target(f)
+	expect(t, to, create_op(f, "kept"), .None, 1)
+	k := Keyed{change = select_change(1)}
+	testing.expect_value(t, execution_transact(to, "kept", true, nil, &k, keyed_visit), Error.None)
+	seed_settled(t, f, "kept")
+	seen: Listed
+	testing.expect_value(t, execution_transact(to, "kept", false, nil, &seen, listed_visit), Error.None)
+	testing.expect(t, seen.rows == SEEDED && seen.next == 4097)
+
+	write :: proc(t: ^testing.T, to: Target, effect: x.Effect, session: u64, phase: x.Phase, revision: u64 = 1) -> Error {
+		l := Listed{change = {effect = effect, record = {session = session, revision = revision, phase = phase}}}
+		return execution_transact(to, "kept", true, nil, &l, listed_visit)
+	}
+	view :: proc(t: ^testing.T, to: Target) -> (l: Listed) {
+		testing.expect_value(t, execution_transact(to, "kept", false, nil, &l, listed_visit), Error.None)
+		return
+	}
+
+	// A failed publication keeps every row.
+	before := strings.clone(image_of(f), context.temp_allocator)
+	publish_cut = 1
+	testing.expect_value(t, write(t, to, .Reserve, 4097, .Starting), Error.IO)
+	testing.expect(t, image_of(f) == before)
+
+	testing.expect_value(t, write(t, to, .Reserve, 4097, .Starting), Error.None)
+	seen = view(t, to)
+	testing.expect(t, seen.rows == 101 && seen.reserved == 1 && seen.oldest == 3997 && seen.newest == 4097)
+	// A launch that never happened keeps the last listed row.
+	testing.expect_value(t, write(t, to, .Release, 4097, .Starting), Error.None)
+	seen = view(t, to)
+	testing.expect(t, seen.rows == 100 && seen.oldest == 3997 && seen.newest == 4096 && seen.next == 4098)
+	// Settling a run pushes the oldest one out.
+	testing.expect_value(t, write(t, to, .Reserve, 4098, .Starting), Error.None)
+	testing.expect_value(t, write(t, to, .Update, 4098, .Completed), Error.None)
+	seen = view(t, to)
+	testing.expect(t, seen.rows == 100 && seen.reserved == 0 && seen.oldest == 3998 && seen.newest == 4098)
+
+	// A reservation survives removal and recreation until its owner settles it.
+	testing.expect_value(t, write(t, to, .Reserve, 4099, .Starting), Error.None)
+	expect(t, to, {verb = .Remove, identity = "kept", expected = 1}, .None, 2)
+	expect(t, to, create_op(f, "kept", 2), .None, 3)
+	k = {change = select_change(3)}
+	testing.expect_value(t, execution_transact(to, "kept", true, nil, &k, keyed_visit), Error.None)
+	seen = view(t, to)
+	testing.expect(t, seen.rows == 1 && seen.reserved == 1 && seen.retired == 1 && seen.newest == 4099)
+	testing.expect_value(t, write(t, to, .Update, 4099, .Cancelled), Error.None)
+	seen = view(t, to)
+	testing.expect(t, seen.rows == 0 && seen.next == 4100, "a pruned session id was reused or kept")
+
+	// The same old image admits the next run after a recreation.
+	other := fixture(t)
+	then := target(other)
+	expect(t, then, create_op(other, "kept"), .None, 1)
+	k = {change = select_change(1)}
+	testing.expect_value(t, execution_transact(then, "kept", true, nil, &k, keyed_visit), Error.None)
+	seed_settled(t, other, "kept")
+	expect(t, then, {verb = .Remove, identity = "kept", expected = 1}, .None, 2)
+	expect(t, then, create_op(other, "kept", 2), .None, 3)
+	testing.expect_value(t, write(t, then, .Reserve, 4097, .Starting, 3), Error.None)
+	seen = view(t, then)
+	testing.expect(t, seen.rows == 1 && seen.retired == 0 && seen.oldest == 4097)
+}

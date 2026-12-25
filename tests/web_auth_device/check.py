@@ -14,9 +14,11 @@ import re
 import select
 import signal
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 
 PREFIX = "/api/v1/auth/device/"
 ROUTES = ["start", "info", "poll", "cancel"]
@@ -256,6 +258,40 @@ def exchange(work, approve, binary):
         server.kill()
 
 
+def contention(work, approve, binary):
+    """Another writer holds the store: every change is refused at once and the
+    listener keeps serving."""
+    fixture = Fixture(work, binary, "contention")
+    server = Server(fixture, fixture.store)
+    writer = None
+    try:
+        value = started(server)
+        result = subprocess.run([str(approve), str(fixture.store), value["deviceID"], "kim"], env=fixture.env,
+                                cwd=fixture.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+        check(result.returncode == 0, "approval seam")
+        writer = sqlite3.connect(fixture.store / DATABASE, isolation_level=None)
+        writer.execute("BEGIN IMMEDIATE")
+        began = time.monotonic()
+        for _ in range(5):
+            expect(server.device("poll", bound(value)), 503, "service_unavailable")
+        expect(server.device("start", {}), 503, "service_unavailable")
+        # One busy wait of the normal policy is two seconds.
+        check(time.monotonic() - began < 2, "the listener slept on the writer")
+        check(server.request("GET", "/api/v1/bootstrap")[0] == 200, "an unrelated route stalled")
+        writer.execute("ROLLBACK")
+        status, body = server.device("poll", bound(value))
+        check(status == 200 and json.loads(body)["status"] == "authorized", "the device was not collected")
+        expect(server.device("poll", bound(value)), 410, "expired")
+        # A stop is not delayed by a held writer.
+        writer.execute("BEGIN IMMEDIATE")
+        expect(server.device("start", {}), 503, "service_unavailable")
+        server.stop()
+    finally:
+        if writer is not None:
+            writer.close()
+        server.kill()
+
+
 def capacity(work, binary):
     fixture = Fixture(work, binary, "capacity")
     server = Server(fixture, fixture.store)
@@ -274,6 +310,7 @@ def main():
     for binary in binaries:
         unmounted(work, binary)
         exchange(work, approve, binary)
+        contention(work, approve, binary)
         capacity(work, binary)
         print("loopback device authorization ok", Path(binary).parent.name, flush=True)
 

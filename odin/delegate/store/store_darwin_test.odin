@@ -499,3 +499,24 @@ test_a_failed_id_copy_or_growth_hides_no_drone :: proc(t: ^testing.T) {
 	}
 	free_all(context.temp_allocator)
 }
+
+@(test)
+test_a_failed_creator_close_opens_nothing :: proc(t: ^testing.T) {
+	f := fixture(t)
+	defer done(&f)
+	sqlite_opens = 0
+	fail_creator_close = true
+	defer fail_creator_close = false
+	refused, status := open(f.fd, f.path, .Create)
+	defer close(&refused)
+	testing.expect(t, !fail_creator_close, "the creator close was never reached")
+	testing.expect_value(t, status, Status.Io)
+	testing.expect_value(t, refused, Store{})
+	testing.expect_value(t, sqlite_opens, 0)
+	// The private leaf stays, and the next call admits and initializes it.
+	s, again := open(f.fd, f.path, .Create)
+	defer close(&s)
+	testing.expect_value(t, again, Status.Ok)
+	testing.expect_value(t, sqlite_opens, 1)
+	free_all(context.temp_allocator)
+}

@@ -6,6 +6,7 @@ package meshserve
 // opens one checked connection, runs one transaction and closes it.
 
 import store "../meshstore"
+import "../sqlitefile"
 import "core:strings"
 import "core:sys/posix"
 
@@ -127,6 +128,8 @@ number :: proc(db: rawptr, sql: cstring, args: ..Value) -> (n: i64, err: store.E
 	stmt := prepare(db, sql, args) or_return
 	defer sqlite3_finalize(stmt)
 	rc := sqlite3_step(stmt)
+	// SQLITE_STMTSTATUS_FULLSCAN_STEP
+	when ODIN_TEST {scan_steps += int(sqlite3_stmt_status(stmt, 1, 0))}
 	if rc != 100 {
 		return 0, rc == 101 ? .Corrupt : rc_error(rc)
 	}
@@ -141,9 +144,39 @@ close_db :: proc(db: rawptr) {
 	sqlite3_close(db)
 }
 
-// An immediate transaction on the existing private database.
+when ODIN_TEST {
+	@(default_calling_convention = "c")
+	foreign serve_sqlite {
+		@(private)
+		sqlite3_stmt_status :: proc(stmt: rawptr, op, reset: i32) -> i32 ---
+	}
+	// Rows this thread's counting statements stepped through in full scans.
+	@(private, thread_local)
+	scan_steps: int
+
+	// A test changes the name around the SQLite open and counts the opens and
+	// writer attempts of this thread. No product build has these.
+	@(private, thread_local)
+	before_open, after_open: proc()
+	@(private, thread_local)
+	db_opens, writer_begins: int
+}
+
+// The name is a private regular file of this user with one link. It is only
+// inspected: closing a descriptor of ours would drop the locks another
+// connection of this process holds.
 @(private)
-open_db :: proc(root: string) -> (db: rawptr, err: store.Error) {
+leaf_at :: proc(dir: posix.FD) -> (leaf: sqlitefile.Leaf, ok: bool) {
+	st: posix.stat_t
+	if posix.fstatat(dir, store.DB_NAME, &st, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(st) {
+		return {}, false
+	}
+	return {u64(st.st_dev), u64(st.st_ino)}, true
+}
+
+// A connection that holds the file the private name led to, before any SQL.
+@(private)
+connect :: proc(root: string) -> (db: rawptr, err: store.Error) {
 	dir, derr := strings.concatenate({root, "/mesh"}, context.temp_allocator)
 	file, ferr := strings.concatenate({root, "/mesh/mesh.sqlite"}, context.temp_allocator)
 	if derr != nil || ferr != nil {
@@ -154,36 +187,96 @@ open_db :: proc(root: string) -> (db: rawptr, err: store.Error) {
 	if cderr != nil || cferr != nil {
 		return nil, .Out_Of_Memory
 	}
-	if !private_path(cdir, 0o040700) || !private_path(cfile, 0o100600) {
+	held := posix.open(cdir, {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if held < 0 {
 		return nil, .Unsafe
 	}
-	if rc := sqlite3_open_v2(cfile, &db, OPEN_FLAGS, nil); rc != 0 {
-		sqlite3_close(db)
+	defer posix.close(held)
+	st: posix.stat_t
+	if !private_path(cdir, 0o040700) || posix.fstat(held, &st) != .OK {
+		return nil, .Unsafe
+	}
+	pinned, admitted := leaf_at(held)
+	if !admitted {
+		return nil, .Unsafe
+	}
+	when ODIN_TEST {
+		db_opens += 1
+		if before_open != nil {before_open()}
+	}
+	opened: rawptr
+	rc := sqlite3_open_v2(cfile, &opened, OPEN_FLAGS, sqlitefile.VFS)
+	when ODIN_TEST {if after_open != nil {after_open()}}
+	if rc != 0 {
+		sqlite3_close(opened)
 		return nil, rc_error(rc)
 	}
-	err = start_txn(db)
-	if err != .None {
-		close_db(db)
+	named: posix.stat_t
+	again, still := leaf_at(held)
+	if !sqlitefile.opened_file_is(opened, pinned.device, pinned.inode) || !still || again != pinned ||
+	   posix.lstat(cdir, &named) != .OK || named.st_dev != st.st_dev || named.st_ino != st.st_ino {
+		sqlite3_close(opened)
+		return nil, .Unsafe
+	}
+	if err = connection_policy(opened); err != .None {
+		sqlite3_close(opened)
 		return nil, err
 	}
-	return db, .None
+	return opened, .None
 }
 
+// What every connection sets before its transaction, readers and writers alike.
 @(private)
-start_txn :: proc(db: rawptr) -> store.Error {
+connection_policy :: proc(db: rawptr) -> store.Error {
 	if sqlite3_busy_timeout(db, BUSY_MS) != 0 {
 		return .IO
 	}
 	run(db, "PRAGMA foreign_keys=ON") or_return
 	run(db, "PRAGMA trusted_schema=OFF") or_return
-	run(db, "PRAGMA synchronous=FULL") or_return
-	run(db, "BEGIN IMMEDIATE") or_return
+	return run(db, "PRAGMA synchronous=FULL")
+}
+
+// An immediate transaction on the existing private database.
+@(private)
+open_db :: proc(root: string) -> (db: rawptr, err: store.Error) {
+	opened := connect(root) or_return
+	err = start_txn(opened)
+	if err != .None {
+		close_db(opened)
+		return nil, err
+	}
+	return opened, .None
+}
+
+// A deferred read transaction: no writer is asked, and close_db releases it.
+@(private)
+open_read :: proc(root: string) -> (db: rawptr, err: store.Error) {
+	opened := connect(root) or_return
+	err = run(opened, "BEGIN")
+	// The first statement that reads takes the snapshot.
+	if err == .None {err = check_identity(opened)}
+	if err != .None {
+		close_db(opened)
+		return nil, err
+	}
+	return opened, .None
+}
+
+@(private)
+check_identity :: proc(db: rawptr) -> store.Error {
 	app := number(db, "PRAGMA application_id") or_return
 	version := number(db, "PRAGMA user_version") or_return
 	if app != store.APPLICATION_ID || version != store.SCHEMA_VERSION {
 		return .Unsupported
 	}
 	return .None
+}
+
+@(private)
+start_txn :: proc(db: rawptr) -> store.Error {
+	when ODIN_TEST {writer_begins += 1}
+	run(db, "BEGIN IMMEDIATE") or_return
+	return check_identity(db)
 }
 
 // Create the sub task tables of an admitted store.

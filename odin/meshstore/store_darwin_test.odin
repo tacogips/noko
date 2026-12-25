@@ -781,3 +781,66 @@ a_second_preflight_keeps_the_writers_lock :: proc(t: ^testing.T) {
 	close_conn(&holder)
 	testing.expect(t, other_process_can_write(t, database))
 }
+
+// The paths of one interposed swap: the other database stands at the pinned
+// name only while SQLite opens it.
+@(private = "file", thread_local)
+swap_own, swap_other, swap_aside: cstring
+@(private = "file", thread_local)
+swaps, swap_failures: int
+
+@(private = "file")
+swap_in :: proc() {
+	swaps += 1
+	if posix.rename(swap_own, swap_aside) != 0 {swap_failures += 1}
+	if posix.rename(swap_other, swap_own) != 0 {swap_failures += 1}
+}
+
+@(private = "file")
+swap_back :: proc() {
+	if posix.rename(swap_own, swap_other) != 0 {swap_failures += 1}
+	if posix.rename(swap_aside, swap_own) != 0 {swap_failures += 1}
+}
+
+@(test)
+a_swapped_database_is_refused_before_any_statement :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	own, other: Fixture
+	make_fixture(t, &own)
+	defer drop_fixture(t, &own)
+	make_fixture(t, &other)
+	defer drop_fixture(t, &other)
+	populate(t, own.root)
+	populate(t, other.root)
+
+	swap_own = cpath(own.root, "/mesh/mesh.sqlite")
+	swap_other = cpath(other.root, "/mesh/mesh.sqlite")
+	swap_aside = cpath(own.root, "/mesh/second")
+	swaps, swap_failures = 0, 0
+	before_open, after_open = swap_in, swap_back
+	defer before_open, after_open = nil, nil
+
+	_, _, cerr := read_config(own.root)
+	testing.expect_value(t, cerr, Error.Unsafe)
+	_, perr := read_peers(own.root)
+	testing.expect_value(t, perr, Error.Unsafe)
+	_, aerr := peer_add(own.root, "second", "p:2", .Sub, true, "100.64.0.3:1")
+	testing.expect_value(t, aerr, Error.Unsafe)
+	testing.expect_value(t, peer_remove(own.root, "remote"), Error.Unsafe)
+	testing.expect_value(t, swaps, 4)
+	testing.expect_value(t, swap_failures, 0)
+	// The refused value itself holds nothing: there is no handle to close again.
+	refused, present, oerr := open_conn(own.root, .Read)
+	testing.expect_value(t, oerr, Error.Unsafe)
+	testing.expect(t, !present)
+	testing.expect(t, refused.db == nil)
+	testing.expect_value(t, refused.dir, posix.FD(-1))
+	testing.expect(t, !refused.in_txn)
+	testing.expect_value(t, swaps, 5)
+	testing.expect_value(t, swap_failures, 0)
+
+	before_open, after_open = nil, nil
+	testing.expect_value(t, counts(t, own.root), POPULATED)
+	testing.expect_value(t, counts(t, other.root), POPULATED)
+	testing.expect_value(t, peer_remove(own.root, "remote"), Error.None)
+}

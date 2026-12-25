@@ -669,11 +669,53 @@ rival_fills :: proc() {
 @(private = "file", thread_local)
 rival_runs: int
 
+// What the raw helpers did on this thread.
+@(private = "file", thread_local)
+raw_opens, raw_closes, raw_execs, raw_steps: int
+
 @(private = "file")
-raw_open :: proc(t: ^testing.T, root: string, flags: i32) -> (db: rawptr) {
-	path := strings.clone_to_cstring(strings.concatenate({root, "/research.db"}, context.temp_allocator), context.temp_allocator)
-	testing.expect_value(t, sqlite3_open_v2(path, &db, flags, nil), i32(0))
-	return db
+raw_close :: proc(db: rawptr) -> i32 {
+	raw_closes += 1
+	return sqlite3_close(db)
+}
+
+// A failed open leaves nothing to run SQL on: a partial handle is closed here.
+@(private = "file")
+raw_try_open :: proc(root: string, flags: i32) -> (rawptr, bool) {
+	full, ferr := strings.concatenate({root, "/research.db"}, context.temp_allocator)
+	if ferr != nil {return nil, false}
+	path, perr := strings.clone_to_cstring(full, context.temp_allocator)
+	if perr != nil {return nil, false}
+	db: rawptr
+	rc := sqlite3_open_v2(path, &db, flags, nil)
+	if db != nil {raw_opens += 1}
+	if rc != 0 {
+		if db != nil {_ = raw_close(db)}
+		return nil, false
+	}
+	return db, db != nil
+}
+
+@(private = "file")
+raw_open :: proc(t: ^testing.T, root: string, flags: i32) -> (rawptr, bool) {
+	db, ok := raw_try_open(root, flags)
+	testing.expect(t, ok, "the fixture database did not open")
+	return db, ok
+}
+
+// Changes only the format version, stopping at the first failure.
+@(private = "file")
+raw_upgrade :: proc(root: string) -> bool {
+	db := raw_try_open(root, 0x2) or_return
+	ok := true
+	for sql in ([]cstring{"BEGIN IMMEDIATE", "PRAGMA user_version=2", "COMMIT"}) {
+		raw_execs += 1
+		if exec(db, sql) != .None {
+			ok = false
+			break
+		}
+	}
+	return raw_close(db) == 0 && ok
 }
 
 // Changes only the format version, which every query of an append survives.
@@ -681,25 +723,52 @@ raw_open :: proc(t: ^testing.T, root: string, flags: i32) -> (db: rawptr) {
 rival_upgrades :: proc() {
 	before_writer = nil
 	rival_runs += 1
-	db := raw_open(rival_test, rival_root, 0x2)
-	testing.expect_value(rival_test, exec(db, "BEGIN IMMEDIATE"), Error.None)
-	testing.expect_value(rival_test, exec(db, "PRAGMA user_version=2"), Error.None)
-	testing.expect_value(rival_test, exec(db, "COMMIT"), Error.None)
-	testing.expect_value(rival_test, sqlite3_close(db), i32(0))
+	testing.expect(rival_test, raw_upgrade(rival_root))
 }
 
-// The first column of the only row of sql.
+// The first column of the only row of sql. A statement that did not prepare is
+// not stepped.
+@(private = "file")
+raw_try_int :: proc(db: rawptr, sql: cstring, args: ..Arg) -> (i64, bool) {
+	stmt, err := prepare(db, sql, ..args)
+	if err != .None {return 0, false}
+	defer finish(stmt)
+	raw_steps += 1
+	found, serr := step(stmt)
+	if !found || serr != .None {return 0, false}
+	value, verr := col_int(stmt, 0)
+	return value, verr == .None
+}
+
 @(private = "file")
 raw_int :: proc(t: ^testing.T, db: rawptr, sql: cstring, args: ..Arg) -> i64 {
-	stmt, err := prepare(db, sql, ..args)
-	testing.expect_value(t, err, Error.None)
-	defer finish(stmt)
-	found, serr := step(stmt)
-	testing.expect(t, found && serr == .None)
-	if !found {return -1}
-	value, verr := col_int(stmt, 0)
-	testing.expect_value(t, verr, Error.None)
-	return value
+	value, ok := raw_try_int(db, sql, ..args)
+	testing.expect(t, ok)
+	return ok ? value : -1
+}
+
+// A failed open or prepare reaches no SQL and leaks no handle. These failures
+// are expected, so they run on a fixture of their own.
+@(private = "file")
+raw_helpers_stop_at_a_failure :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	raw_opens, raw_closes, raw_execs, raw_steps = 0, 0, 0, 0
+	testing.expect(t, !raw_upgrade(root))
+	testing.expect_value(t, raw_execs, 0)
+	_, absent := raw_try_open(root, 0x2)
+	testing.expect(t, !absent)
+	testing.expect_value(t, raw_closes, raw_opens)
+	file := strings.clone_to_cstring(strings.concatenate({root, "/research.db"}, context.temp_allocator), context.temp_allocator)
+	st: posix.stat_t
+	testing.expect(t, posix.stat(file, &st) != .OK, "a noncreating open made the file")
+
+	db, opened := raw_open(t, root, 0x2 | 0x4)
+	if !opened {return}
+	defer testing.expect_value(t, raw_close(db), i32(0))
+	_, ran := raw_try_int(db, "SELECT nothing FROM nowhere")
+	testing.expect(t, !ran)
+	testing.expect_value(t, raw_steps, 0)
 }
 
 @(test)
@@ -764,8 +833,9 @@ an_append_after_a_competing_commit_recomputes_under_the_writer :: proc(t: ^testi
 	testing.expect_value(t, summed_writing, i64(0))
 
 	// The store refuses the new version, so the rows are read without it.
-	db := raw_open(t, other, 0x1)
-	defer testing.expect_value(t, sqlite3_close(db), i32(0))
+	db, opened := raw_open(t, other, 0x1)
+	if !opened {return}
+	defer testing.expect_value(t, raw_close(db), i32(0))
 	id := ref_text(&rival_ref)
 	testing.expect_value(t, raw_int(t, db, "PRAGMA user_version"), i64(2))
 	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM turns"), i64(1))
@@ -775,5 +845,6 @@ an_append_after_a_competing_commit_recomputes_under_the_writer :: proc(t: ^testi
 	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM requests"), i64(1))
 	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM requests WHERE id=?1 AND owner=?2 AND op=?3 AND input=?4 AND state=1 AND thread=?5 AND json=?5 AND body=?5",
 		newer.id, owner_key(newer.owner), i64(newer.op), newer.input, ""), i64(1))
+	raw_helpers_stop_at_a_failure(t)
 	free_all(context.temp_allocator)
 }

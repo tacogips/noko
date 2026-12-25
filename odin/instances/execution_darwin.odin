@@ -24,6 +24,11 @@ SESSIONS_SCHEMA :: "CREATE TABLE sessions (id INTEGER NOT NULL PRIMARY KEY CHECK
 
 @(private)
 MAX_KEY_HISTORY :: 4096
+// The settled runs of the current birth that stay listed. Older settled runs and
+// those of removed births are dropped by the next write; their journals stay and
+// their session ids read as absent.
+@(private)
+SETTLED_KEPT :: 100
 
 // One indexed command of the addressed key, in admission order.
 Execution :: struct {
@@ -138,7 +143,7 @@ execution_transact :: proc(
 	if change.effect == .None || change.effect == .Signal { return .None }
 	if !write { return .Invalid_Input }
 	// Refuse the admission that would make this history unreadable.
-	if change.effect == .Reserve && len(history) >= MAX_KEY_HISTORY { return .Limit }
+	if change.effect == .Reserve && retained_runs(history[:]) >= MAX_KEY_HISTORY { return .Limit }
 	if db != nil && has_configurations(version) {
 		// The instance and configuration tables stay as they are.
 		if !has_executions(version) && !(db_add_executions(db) && db_exec(db, "PRAGMA user_version=5")) { return .IO }
@@ -147,8 +152,36 @@ execution_transact :: proc(
 		if db != nil { _ = sqlite3_close(db) }
 		db = upgraded
 	}
+	// The change and the compaction are published together or not at all.
 	if !db_apply(db, &key_profile, target.scope, &want, &change) { return .IO }
+	if !db_compact(db, &key_profile, target.scope, &want) { return .IO }
 	return publish_db(dir, db)
+}
+
+// The rows of one key that compaction leaves: every reservation, retired or
+// not, and the listed settled runs.
+@(private)
+retained_runs :: proc(history: []Execution) -> int {
+	reserved, settled := 0, 0
+	for item in history {
+		if x.active(item.record.phase) {
+			reserved += 1
+		} else if !item.retired {
+			settled += 1
+		}
+	}
+	return reserved + min(settled, SETTLED_KEPT)
+}
+
+// Drop the settled rows of one key that no listing can show. A reservation is
+// never dropped. Phases above cancelling are the settled ones.
+@(private)
+db_compact :: proc(db: rawptr, profile: ^Text, scope: Scope, identity: ^Text) -> bool {
+	stmt, ok := db_keyed(db, "DELETE FROM executions WHERE profile=?1 AND scope=?2 AND identity=?3 AND phase>?4 AND (retired=1 OR session NOT IN (SELECT session FROM executions WHERE profile=?1 AND scope=?2 AND identity=?3 AND retired=0 AND phase>?4 ORDER BY session DESC LIMIT ?5))", profile, scope, identity)
+	if !ok { return false }
+	defer sqlite3_finalize(stmt)
+	return sqlite3_bind_int64(stmt, 4, i64(x.Phase.Cancelling)) == SQLITE_OK &&
+		sqlite3_bind_int64(stmt, 5, SETTLED_KEPT) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_DONE
 }
 
 // Serialize and publish one complete image.

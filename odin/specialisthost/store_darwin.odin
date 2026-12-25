@@ -7,6 +7,7 @@ import sp "../specialist"
 import "core:crypto/sha2"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:time"
 
@@ -75,9 +76,27 @@ walk :: proc(path: string, create: bool) -> Status {
 	return .Ok
 }
 
+// A process holds one set of POSIX record locks per inode, and closing any
+// descriptor of that inode drops them all. So one opener creates and closes a
+// missing leaf while every other admission of this process waits: none of them
+// can lock the database before the creator's close. SQLite runs outside it.
+@(private)
+leaf_gate: sync.Mutex
+
+when ODIN_TEST {
+	// A test pauses the creator before its close, or reports the close as failed
+	// after it really closed. No product build has these.
+	@(private, thread_local)
+	before_leaf_close: proc()
+	@(private, thread_local)
+	fail_leaf_close: bool
+}
+
 // The database leaf must be a private regular file with one link.
 @(private)
 check_leaf :: proc(directory: i32, create: bool) -> Status {
+	sync.mutex_lock(&leaf_gate)
+	defer sync.mutex_unlock(&leaf_gate)
 	name := cstring(DATABASE_NAME)
 	st: posix.stat_t
 	if posix.fstatat(posix.FD(directory), name, &st, {.SYMLINK_NOFOLLOW}) != {} {
@@ -85,7 +104,16 @@ check_leaf :: proc(directory: i32, create: bool) -> Status {
 		if !create {return .Absent}
 		fd := posix.openat(posix.FD(directory), name, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if fd >= 0 {
-			_ = posix.close(fd)
+			when ODIN_TEST {if before_leaf_close != nil {before_leaf_close()}}
+			closed := posix.close(fd) == .OK
+			when ODIN_TEST {
+				if fail_leaf_close {
+					fail_leaf_close = false
+					closed = false
+				}
+			}
+			// Never retried: the descriptor is gone whatever close reports.
+			if !closed {return .Store_Failed}
 		} else if posix.errno() != .EEXIST {
 			return .Unsafe_Path
 		}

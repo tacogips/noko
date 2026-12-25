@@ -350,6 +350,11 @@ HOOK_SCHEMA := [?]cstring {
 	"CREATE TABLE hook_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checkpoint INTEGER NOT NULL CHECK(checkpoint>=0), key_quota INTEGER NOT NULL CHECK(key_quota BETWEEN 1 AND 1048576), outcome_quota INTEGER NOT NULL CHECK(outcome_quota BETWEEN 1 AND 1048576)) STRICT",
 }
 
+// The intake rows without exactly one original key. The keys are grouped once
+// and the two sets compared, so no intake row scans the keys on its own.
+@(private)
+ORIGINAL_KEY_INVARIANT :: "SELECT count(*) FROM (SELECT seq FROM hook_intake EXCEPT SELECT seq FROM hook_keys WHERE role=0 GROUP BY seq HAVING count(*)=1)"
+
 // Hook invariants, each a count that must be zero. They run whenever the hook
 // tables exist, read only or writable. Checkpoint equality is separate, because
 // a lagging checkpoint is stale and not corrupt.
@@ -359,7 +364,7 @@ HOOK_INVARIANTS := [?]cstring {
 	"SELECT count(*) FROM hook_keys k WHERE NOT EXISTS (SELECT 1 FROM hook_intake i WHERE i.seq=k.seq AND i.source=k.source) OR NOT EXISTS (SELECT 1 FROM hook_sources s WHERE s.source=k.source)",
 	"SELECT count(*) FROM hook_intake i WHERE NOT EXISTS (SELECT 1 FROM hook_sources s WHERE s.source=i.source)",
 	// Every intake row has exactly one original key, its stable receipt role.
-	"SELECT count(*) FROM hook_intake i WHERE (SELECT count(*) FROM hook_keys k WHERE k.seq=i.seq AND k.role=0) != 1",
+	ORIGINAL_KEY_INVARIANT,
 	// A pending intake row matches one unsettled or confirmed event.
 	"SELECT count(*) FROM hook_intake i WHERE i.outcome=0 AND (i.row_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e WHERE e.row_id=i.row_id AND e.source=i.source AND e.event_id=i.relay_id AND e.phase BETWEEN 0 AND 3))",
 	// Every event of a registered source belongs to exactly one pending intake row.

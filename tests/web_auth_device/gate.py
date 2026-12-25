@@ -26,7 +26,7 @@ MODEL = "odin/webdevice/model.qnt"
 PROOF = "odin/webdevice/proofs/DeviceAuth.lean"
 MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 # package directory -> counted tests
-COUNTS = {PACKAGE: 7, STORE: 5, f"{TESTS}/routes": 3}
+COUNTS = {PACKAGE: 7, STORE: 8, f"{TESTS}/routes": 3}
 RUNS = ["lifecycle", "wrongSecret", "doublePoll", "cancelled", "expiry", "approvedInfo", "rollback",
         "capacity", "rate", "revoked"]
 # name -> (production text, mutated text, witness, first divergent row)

@@ -53,6 +53,40 @@ write_private :: proc(dir: posix.FD, name: cstring, content: string) -> bool {
 	return posix.close(fd) == .OK && moded && written
 }
 
+// Whether name holds exactly want: its bytes, then the end of the file.
+@(private = "file")
+holds_exactly :: proc(dir: posix.FD, name: cstring, want: string) -> bool {
+	fd := posix.openat(dir, name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return false}
+	got: [64]u8
+	filled := 0
+	ended := false
+	for filled < len(got) {
+		n := posix.read(fd, raw_data(got[filled:]), uint(len(got) - filled))
+		if n < 0 {
+			if posix.errno() == .EINTR {continue}
+			break
+		}
+		if n == 0 {
+			ended = true
+			break
+		}
+		filled += int(n)
+	}
+	closed := posix.close(fd) == .OK
+	return closed && ended && string(got[:filled]) == want
+}
+
+// Changes the first byte of name in place, so identity and length stay.
+@(private = "file")
+overwrite_first :: proc(dir: posix.FD, name: cstring, value: u8) -> bool {
+	fd := posix.openat(dir, name, {.WRONLY, .NOFOLLOW, .CLOEXEC})
+	if fd < 0 {return false}
+	byte := value
+	written := posix.write(fd, &byte, 1) == 1
+	return posix.close(fd) == .OK && written
+}
+
 @(private = "file")
 identity :: proc(t: ^testing.T, dir: posix.FD, name: cstring) -> (Leaf, i64) {
 	st: posix.stat_t
@@ -150,5 +184,13 @@ only_a_private_regular_leaf_is_admitted :: proc(t: ^testing.T) {
 	testing.expect_value(t, standing, spare)
 	testing.expect_value(t, created_size, i64(0))
 	testing.expect_value(t, standing_size, i64(len("replacement")))
+	testing.expect(t, holds_exactly(dir, "new.db", "replacement"))
+	// Control: one byte changed in place keeps identity and length, so only the
+	// content comparison can see it.
+	testing.expect(t, overwrite_first(dir, "new.db", 'R'))
+	altered, altered_size := identity(t, dir, "new.db")
+	testing.expect_value(t, altered, standing)
+	testing.expect_value(t, altered_size, standing_size)
+	testing.expect(t, !holds_exactly(dir, "new.db", "replacement"), "an altered replacement passed")
 	free_all(context.temp_allocator)
 }

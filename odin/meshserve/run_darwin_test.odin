@@ -5,6 +5,7 @@ package meshserve
 import store "../meshstore"
 import "../specialistcli"
 import "base:intrinsics"
+import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
@@ -368,6 +369,84 @@ a_reset_leaves_no_task_of_the_old_environment :: proc(t: ^testing.T) {
 }
 
 @(test)
+an_idle_pass_reads_once_and_asks_for_no_writer :: proc(t: ^testing.T) {
+	for rows in ([]int{64, 128}) {
+		f: Mesh_Fixture
+		mesh_fixture(t, &f)
+		defer mesh_done(&f)
+		fake := Fake{accept = true, view = .Live}
+		defer fake_release(&fake)
+		s := fake_server(&f, &fake, 1)
+
+		seeding, err := open_db(f.root)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		for i in 0 ..< rows {
+			testing.expect_value(t, run(seeding, "INSERT INTO sub_tasks(task_id, topic, payload, status, created_at) VALUES(?1, 'topic:a', 'go', 'terminal', 1)", fmt.tprintf("old-%d", i)), store.Error.None)
+		}
+		testing.expect_value(t, run(seeding, "COMMIT"), store.Error.None)
+		close_db(seeding)
+
+		// Another writer holds the reserved lock throughout the idle pass.
+		holder, herr := open_db(f.root)
+		if !testing.expect_value(t, herr, store.Error.None) {return}
+		// A reader runs under the same connection policy as a writer.
+		reader, rerr := open_read(f.root)
+		if !testing.expect_value(t, rerr, store.Error.None) {
+			close_db(holder)
+			return
+		}
+		trusted, terr := number(reader, "PRAGMA trusted_schema")
+		close_db(reader)
+		testing.expect_value(t, terr, store.Error.None)
+		testing.expect_value(t, trusted, 0)
+		db_opens, writer_begins, scan_steps = 0, 0, 0
+		idle := agent_pass(&s, false, true)
+		testing.expect(t, idle.due)
+		testing.expect_value(t, idle.err, store.Error.None)
+		testing.expect_value(t, idle.open, 0)
+		testing.expect_value(t, db_opens, 1)
+		testing.expect_value(t, writer_begins, 0)
+		// One walk of the history, not two.
+		testing.expectf(t, scan_steps >= rows - 1 && scan_steps <= rows, "%d rows took %d scan steps", rows, scan_steps)
+		close_db(holder)
+
+		// Work admitted after an empty decision is launched once by a later pass.
+		testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		testing.expect_value(t, fake.starts, 1)
+	}
+
+	// A read that fails is not an empty store, however long it keeps failing.
+	intrinsics.atomic_store(&stop_flag, false)
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	fake := Fake{accept = true, view = .Live}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 1)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+	newer, nerr := open_db(f.root)
+	if !testing.expect_value(t, nerr, store.Error.None) {return}
+	testing.expect(t, store.SCHEMA_VERSION != 99)
+	testing.expect_value(t, run(newer, "PRAGMA user_version=99"), store.Error.None)
+	testing.expect_value(t, run(newer, "COMMIT"), store.Error.None)
+	close_db(newer)
+	writer_begins = 0
+	failed := agent_pass(&s, false, true)
+	testing.expect(t, failed.due)
+	testing.expect_value(t, failed.err, store.Error.Unsupported)
+	null := posix.open("/dev/null", {.WRONLY})
+	if !testing.expect(t, null >= 0) {return}
+	defer posix.close(null)
+	testing.expect_value(t, s.live, 0)
+	testing.expect(t, drain(&s, i32(null)) != 0)
+	testing.expect_value(t, fake.starts, 0)
+	testing.expect_value(t, writer_begins, 0)
+	free_all(context.temp_allocator)
+}
+
+@(test)
 a_recorded_launch_failure_is_final_and_never_relaunched :: proc(t: ^testing.T) {
 	for direct in ([]bool{true, false}) {
 		f: Mesh_Fixture
@@ -522,5 +601,67 @@ a_task_reply_that_does_not_fit_is_not_a_success :: proc(t: ^testing.T) {
 		specialistcli.write_string(&b, string(one[:]))
 		testing.expectf(t, len(b.buf) == specialistcli.quoted_len(string(one[:])), "byte %d", c)
 	}
+	free_all(context.temp_allocator)
+}
+
+// The paths of one interposed swap: the other database stands at the pinned
+// name only while SQLite opens it.
+@(private = "file", thread_local)
+swap_own, swap_other, swap_aside: cstring
+@(private = "file", thread_local)
+swaps, swap_failures: int
+
+@(private = "file")
+swap_in :: proc() {
+	swaps += 1
+	if posix.rename(swap_own, swap_aside) != 0 {swap_failures += 1}
+	if posix.rename(swap_other, swap_own) != 0 {swap_failures += 1}
+}
+
+@(private = "file")
+swap_back :: proc() {
+	if posix.rename(swap_own, swap_other) != 0 {swap_failures += 1}
+	if posix.rename(swap_aside, swap_own) != 0 {swap_failures += 1}
+}
+
+@(test)
+a_swapped_database_is_refused_before_any_task_write :: proc(t: ^testing.T) {
+	own, other: Mesh_Fixture
+	mesh_fixture(t, &own)
+	defer mesh_done(&own)
+	mesh_fixture(t, &other)
+	defer mesh_done(&other)
+	task := Sub_Task{task_id = "t-1", topic = "topic:a", payload = "go"}
+	for root in ([]string{own.root, other.root}) {
+		outcome, err := admit_task(root, task, "", 1)
+		testing.expect(t, outcome == .Created && err == .None)
+	}
+
+	swap_own = strings.clone_to_cstring(fmt.tprintf("%s/mesh/mesh.sqlite", own.root), context.temp_allocator)
+	swap_other = strings.clone_to_cstring(fmt.tprintf("%s/mesh/mesh.sqlite", other.root), context.temp_allocator)
+	swap_aside = strings.clone_to_cstring(fmt.tprintf("%s/mesh/second", own.root), context.temp_allocator)
+	swaps, swap_failures = 0, 0
+	before_open, after_open = swap_in, swap_back
+	defer before_open, after_open = nil, nil
+
+	_, admitted := admit_task(own.root, {task_id = "t-2", topic = "topic:a", payload = "go"}, "", 1)
+	testing.expect_value(t, admitted, store.Error.Unsafe)
+	_, _, claimed := claim_oldest(own.root, "drone-one", 1)
+	testing.expect_value(t, claimed, store.Error.Unsafe)
+	_, counted := open_count(own.root)
+	testing.expect_value(t, counted, store.Error.Unsafe)
+	testing.expect_value(t, swaps, 3)
+	testing.expect_value(t, swap_failures, 0)
+
+	before_open, after_open = nil, nil
+	for root in ([]string{own.root, other.root}) {
+		left, err := open_count(root)
+		testing.expect_value(t, err, store.Error.None)
+		testing.expect_value(t, left, 1)
+		phase, found := phase_of(t, root, "t-1")
+		testing.expect(t, found && phase == .Pending)
+	}
+	_, found, err := claim_oldest(own.root, "drone-one", 1)
+	testing.expect(t, found && err == .None)
 	free_all(context.temp_allocator)
 }

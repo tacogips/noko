@@ -109,6 +109,28 @@ create_schema :: proc(db: rawptr) -> Status {
 	return status
 }
 
+when ODIN_TEST {
+	// A test reports the creator's close as failed after it really closed, and
+	// counts the connections this thread opens. No product build has these.
+	@(private, thread_local)
+	fail_creator_close: bool
+	@(private, thread_local)
+	sqlite_opens: int
+}
+
+// Closed once and never retried: the descriptor is gone whatever close reports.
+@(private)
+close_creator :: proc(fd: posix.FD) -> bool {
+	closed := posix.close(fd) == .OK
+	when ODIN_TEST {
+		if fail_creator_close {
+			fail_creator_close = false
+			closed = false
+		}
+	}
+	return closed
+}
+
 // The leaf, created when access asks for it. Creation and its close happen
 // under the process gate: a close of ours on a database that another thread
 // already opened would drop that thread's SQLite locks.
@@ -120,7 +142,8 @@ admit_leaf :: proc(dir_fd: i32, access: Access) -> (status: Status) {
 	if status != .Absent || access != .Create {return}
 	fd, e := open_retry(dir_fd, DATABASE, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC})
 	if fd >= 0 {
-		_ = posix.close(fd)
+		// A new file whose close failed is not one to hand to SQLite.
+		if !close_creator(fd) {return .Io}
 	} else if e != .EEXIST {
 		return .Io
 	}
@@ -138,6 +161,7 @@ open :: proc(dir_fd: i32, dir_path: string, access: Access) -> (s: Store, status
 	path, perr := strings.clone_to_cstring(full, context.temp_allocator)
 	if perr != nil {return {}, .Io}
 	db: rawptr
+	when ODIN_TEST {sqlite_opens += 1}
 	// Reading may have to roll back a journal that a killed writer left.
 	if sqlite3_open_v2(path, &db, OPEN_READWRITE | OPEN_FULLMUTEX | OPEN_NOFOLLOW, nil) != SQLITE_OK {
 		_ = sqlite3_close(db)

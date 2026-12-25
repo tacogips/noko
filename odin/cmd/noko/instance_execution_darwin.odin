@@ -181,7 +181,8 @@ Call :: struct {
 	source:    []u8, // owned copy (Run) or borrowed candidate (Reload)
 	applied:   []u8, // Reload: the patched source, freed by reload_instance
 	launch_model: string, // Run: owned copy of the chosen model, freed by run_instance
-	rows:      [INSTANCE_EXECUTION_LIMIT]ins.Execution,
+	// One more than a listing shows: a reservation without a journal is skipped.
+	rows:      [INSTANCE_EXECUTION_LIMIT + 1]ins.Execution,
 	count:     int,
 	requested: bool,
 	status:    x.Phase,
@@ -350,7 +351,7 @@ visit_list :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
 		return {}
 	}
 	#reverse for &item in p.history {
-		if call.count == call.req.limit { break }
+		if call.count == call.req.limit + 1 { break }
 		if item.retired { continue }
 		call.rows[call.count] = item
 		call.count += 1
@@ -452,24 +453,43 @@ run_instance :: proc(call: ^Call, hooks: Instance_Hooks, b: ^strings.Builder) ->
 	return 0 if phase == .Completed else 1
 }
 
+// What the saved run of a listed row says, read without the image lock. A
+// reservation that is starting or running and whose journal certainly does not
+// exist yet is not listed. A cancellation needs that journal, so a cancelling
+// row without one is missing evidence. Every other row must be confirmed by its
+// run, else ok is false.
+@(private = "file")
+run_evidence :: proc(root: string, record: x.Record) -> (shown, ok: bool) {
+	end := rh.pinned_observe(root, record.session, record.selected.revision, record.selected.instance)
+	if !x.active(record.phase) {
+		phase, confirmed := end_phase(end)
+		return true, confirmed && phase == record.phase
+	}
+	if end == .Unstarted { return false, record.phase == .Starting || record.phase == .Running }
+	receipt, reason := rh.session_read(root, record.session)
+	if reason != .None { return false, false }
+	info, decoded := rh.decode_binding_info(receipt.binding[:])
+	return true, decoded && info.version == .Plan_1 && info.header.identity.definition == record.selected.revision &&
+		rh.binding_policy_ok(info, record.selected.instance)
+}
+
 @(private = "file")
 list_instance :: proc(call: ^Call, b: ^strings.Builder) -> int {
 	pin: ins.Root_Pin
 	if !transact(call, &pin, false, visit_list) { return 1 }
 	strings.write_byte(b, '[')
-	for &item, i in call.rows[:call.count] {
+	listed := 0
+	for &item in call.rows[:call.count] {
+		if listed == call.req.limit { break }
 		record := item.record
-		// A settled row is shown only while its saved run still confirms it.
-		if !x.active(record.phase) {
-			end := rh.pinned_observe(session_root(call.target, record.session), record.session,
-				record.selected.revision, record.selected.instance)
-			phase, confirmed := end_phase(end)
-			if !confirmed || phase != record.phase {
-				call.refusal = ins.error_names[.Corrupt]
-				return 1
-			}
+		shown, ok := run_evidence(session_root(call.target, record.session), record)
+		if !ok {
+			call.refusal = ins.error_names[.Corrupt]
+			return 1
 		}
-		if i > 0 { strings.write_byte(b, ',') }
+		if !shown { continue }
+		if listed > 0 { strings.write_byte(b, ',') }
+		listed += 1
 		strings.write_string(b, `{"sessionId":"`)
 		write_uint(b, record.session)
 		strings.write_string(b, `","status":"`)

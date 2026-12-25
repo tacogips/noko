@@ -152,6 +152,10 @@ agent_pass :: proc(s: ^Server, stop: bool, force := false) -> (pass: Pass) {
 	s.work_due = false
 	s.looked = time.tick_now()
 	pass.due = true
+	// Usually nothing is open: one read proves it and no writer is asked. The
+	// read ends before any callback or write.
+	pass.open, pass.err = open_count(s.root)
+	if pass.err != .None || pass.open == 0 {return}
 	pass.err = reconcile(s)
 	if !stop && pass.err == .None {
 		pass.err = claim_pending(s)

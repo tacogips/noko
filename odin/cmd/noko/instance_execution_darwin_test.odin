@@ -6,8 +6,11 @@ package main
 // its journals. Run with ODIN_TEST_THREADS=1 and a private TMPDIR.
 
 import ins "../../instances"
+import x "../../instanceexecution"
+import rh "../../runhost"
 import "core:c"
 import "core:fmt"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -324,4 +327,103 @@ instance_execution_upgrades_only_on_write_and_keeps_crud :: proc(t: ^testing.T) 
 	testing.expect_value(t, exec_format(t, f), 3)
 	_, _, after := exec_history(f)
 	testing.expect_value(t, after, before)
+}
+
+// One direct store write on the key, as a run in progress would make it.
+@(private = "file")
+Exec_Write :: struct {
+	effect:  x.Effect,
+	phase:   x.Phase,
+	session: u64,
+}
+
+@(private = "file")
+exec_visit_write :: proc(ctx: rawptr, p: ^ins.Key_View) -> ins.Change {
+	w := (^Exec_Write)(ctx)
+	if w.effect == .Reserve { w.session = p.next }
+	return {effect = w.effect, record = {session = w.session, revision = 1, selected = p.selection.digests, phase = w.phase}}
+}
+
+@(private = "file")
+exec_write :: proc(t: ^testing.T, f: Exec_Fixture, w: ^Exec_Write) {
+	testing.expect_value(t, ins.execution_transact(f.target, "nightly", true, nil, w, exec_visit_write), ins.Error.None)
+}
+
+@(private = "file")
+exec_image :: proc(t: ^testing.T, f: Exec_Fixture) -> string {
+	data, err := os.read_entire_file(fmt.tprintf("%s/instances.img", f.target.root), context.temp_allocator)
+	testing.expect(t, err == nil)
+	return string(data)
+}
+
+@(private = "file")
+exec_newest_while_active :: proc(ctx: rawptr) {
+	p := (^Exec_Probe)(ctx)
+	p.calls += 1
+	_, _, p.active = exec_history(p.f, "1")
+}
+
+@(test)
+instance_executions_skip_a_reservation_without_a_journal :: proc(t: ^testing.T) {
+	f := exec_fixture(t)
+	_, failure, _ := exec_reload(f)
+	testing.expect_value(t, failure, "")
+	code, _, _ := exec_run(f)
+	testing.expect_value(t, code, 0)
+	prior := `[{"sessionId":"1","status":"completed","exitCode":0,"reason":null}]` + "\n"
+	probe := Exec_Probe{f = f}
+	code, _, _ = exec_run(f, "1", {ctx = &probe, journaled = exec_newest_while_active})
+	testing.expect_value(t, code, 0)
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, probe.active, `[{"sessionId":"2","status":"running","exitCode":null,"reason":null}]` + "\n")
+	prior = `[{"sessionId":"2","status":"completed","exitCode":0,"reason":null}]` + "\n"
+
+	// Reserved, then started, with no journal: the prior run is still shown.
+	w := Exec_Write{effect = .Reserve, phase = .Starting}
+	exec_write(t, f, &w)
+	testing.expect_value(t, w.session, u64(3))
+	before := strings.clone(exec_image(t, f), context.temp_allocator)
+	rows: string
+	_, failure, rows = exec_history(f, "1")
+	testing.expect(t, failure == "" && rows == prior, rows)
+	w.effect, w.phase = .Update, .Running
+	exec_write(t, f, &w)
+	_, failure, rows = exec_history(f, "1")
+	testing.expect(t, failure == "" && rows == prior, rows)
+	_, busy, _ := exec_run(f)
+	testing.expect_value(t, busy, "Busy")
+
+	// A cancellation was accepted only with a journal: its loss is reported.
+	w.phase = .Cancelling
+	exec_write(t, f, &w)
+	lost := strings.clone(exec_image(t, f), context.temp_allocator)
+	code, failure, _ = exec_history(f, "1")
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, failure, "Corrupt")
+	_, busy, _ = exec_run(f)
+	testing.expect_value(t, busy, "Busy")
+	testing.expect_value(t, exec_image(t, f), lost)
+
+	// A settled row without its run is a failure.
+	w.phase = .Completed
+	exec_write(t, f, &w)
+	_, failure, _ = exec_history(f, "1")
+	testing.expect_value(t, failure, "Corrupt")
+	w.phase = .Running
+	exec_write(t, f, &w)
+	testing.expect(t, exec_image(t, f) != before, "the started row was not stored")
+	before = strings.clone(exec_image(t, f), context.temp_allocator)
+
+	// The journal of another plan cannot confirm the reservation.
+	root := fmt.tprintf("%s/run-3", f.target.root)
+	testing.expect(t, posix.mkdir(strings.clone_to_cstring(root, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	second := EXEC_SECOND
+	revision, instance, admitted := rh.pinned_digests(transmute([]u8)second, context.temp_allocator)
+	testing.expect(t, admitted)
+	end := rh.pinned_execute({root = root, run_id = 3, source = transmute([]u8)second, revision = revision, instance = instance}, context.temp_allocator)
+	testing.expect_value(t, end, rh.Pinned_End.Failed)
+	_, failure, _ = exec_history(f, "1")
+	testing.expect_value(t, failure, "Corrupt")
+	// Listing wrote, repaired and released nothing.
+	testing.expect_value(t, exec_image(t, f), before)
 }
