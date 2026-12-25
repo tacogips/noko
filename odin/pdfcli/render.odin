@@ -7,7 +7,7 @@ package pdfcli
 import "core:fmt"
 import "../cliargs"
 
-HELP_TEXT :: `noko pdf: read-only inspection of one local PDF file (macOS).
+HELP_TEXT :: `noko pdf: inspect local PDF files and write new ones (macOS).
 
 usage:
   noko pdf info  FILE
@@ -19,6 +19,19 @@ usage:
   noko pdf images FILE
   noko pdf extract-attachments --output-dir DIR FILE
   noko pdf extract-images --output-dir DIR FILE
+  noko pdf merge FILE FILE... --output FILE
+  noko pdf split FILE (--each-page | --ranges 'LIST;LIST...') --output-dir DIR
+  noko pdf extract-pages FILE --pages LIST --output FILE
+  noko pdf delete-pages FILE --pages LIST --output FILE
+  noko pdf reorder FILE --order LIST --output FILE
+  noko pdf rotate FILE --pages LIST --degrees 90|180|270|-90 --output FILE
+  noko pdf set-metadata FILE [--title T] [--author T] [--subject T]
+                             [--keywords T] [--creator T] [--producer T] --output FILE
+  noko pdf clear-metadata FILE --output FILE
+  noko pdf optimize FILE --output FILE
+  noko pdf encrypt FILE --user-password-file F [--owner-password-file F]
+                        [--algorithm aes-256|aes-128] --output FILE
+  noko pdf decrypt FILE [--password-file F] --output FILE
   noko pdf --help | -h | noko pdf COMMAND --help
 
 commands:
@@ -37,6 +50,18 @@ commands:
            decoded attachment or raw image sample into one new directory
            (attachments or images) inside --output-dir. Damaged and
            unsupported files are refused whole with a fixed finding code.
+  merge, split, extract-pages, delete-pages, reorder, rotate, set-metadata,
+  clear-metadata, optimize, encrypt, decrypt
+           write new files. An input is never changed and an existing path is
+           never replaced; split creates DIR, which must not exist. A LIST is
+           N, N-M or N- joined by commas, in the order written, each page once.
+           Page subsets remove the structure tree and page labels with a
+           warning. This is not a redaction tool: a resource shared by a kept
+           and a removed page is copied whole. A password comes from a file
+           (/dev/fd/0 for standard input), never from an argument; trailing
+           line ends are ignored. A new password is 1 to 127 printable ASCII
+           characters (aes-128: 1 to 32). RC4 files can be decrypted but not
+           created.
 
 options:
   --output-dir DIR      extract commands only: an existing absolute directory
@@ -53,13 +78,15 @@ options:
   --help, -h            show this text
 
 FILE is one ordinary local file; -- allows a name that starts with -. Standard
-input, URLs, remote names, encrypted documents and every write other than the
-extract commands are refused. The
+input, URLs and remote names are refused as FILE, and only decrypt reads an
+encrypted document. The
 answer is one line of JSON on standard output, printed only after every check
 passed.
 
 limits: file 64 MiB, 100000 pages in the document, 10000 selected pages. The
 native parser's CPU time and private memory are not bounded by these limits.
+limits of the write commands: 64 files and 256 MiB of input, 10000 pages,
+1000 parts, 512 MiB per output, 4 GiB for all parts, password file 4096 bytes.
 
 exit codes:
   0 success or help         1 internal, memory or output failure
@@ -69,6 +96,9 @@ exit codes:
   (outline: 5 also when the outline exceeds its fixed limits)
   (extract: 3 also for a refused directory or an existing destination, 7 also
   for a failed write; 4 and 5 also for damaged, unsupported or oversized files)
+  (write commands: 2 also for a page outside the document, 3 also for an
+  existing output or unusable directory, 4 also for a damaged or unsupported
+  PDF, 6 password missing or wrong, 7 also for a failed write)
 `
 
 // Static name of the option a diagnostic refers to, "" when there is none.

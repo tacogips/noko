@@ -1,0 +1,126 @@
+// Package pdfwrite rewrites bounded PDF files: bytes in, bytes out.
+//
+// Contract: docs/migration/noko-pdf-write.md. No file, process or framework
+// call is made here. The effect shell is odin/pdfcli.
+//
+// PDF_WRITE_MUTANT is a build-time seed for the negative controls of
+// verify:pdf-write. It is 0 in every shipped build.
+//   1 Seal accepts a short batch
+//   2 a refused rename is a commit
+//   3 a reference to a page that was not picked is numbered instead of null
+//   4 the xref offset is one too high
+//   5 the AES-128 object key uses the source object number
+package pdfwrite
+
+PDF_WRITE_MUTANT :: #config(PDF_WRITE_MUTANT, 0)
+
+MAX_INPUTS       :: 64
+MAX_INPUT_TOTAL  :: 256 << 20 // each input is already at most 64 MiB
+MAX_SLOTS        :: 500_000 // highest object number + 1, per command total
+MAX_PAGES        :: 10_000 // document pages, and pages of one output
+MAX_PARTS        :: 1_000
+MAX_LIST_BYTES   :: 65_536
+MAX_LIST_NUMBER  :: 100_000
+MAX_NODES        :: 8_000_000
+MAX_DEPTH        :: 64
+MAX_TREE_NODES   :: 200_000
+MAX_SECTIONS     :: 1_024
+MAX_XREF_ENTRIES :: 2_000_000
+MAX_DECODED      :: 256 << 20 // xref and object streams, per command
+MAX_PART_BYTES   :: 512 << 20
+MAX_TOTAL_BYTES  :: 4 << 30
+
+Status :: enum u8 {
+	Ok,
+	Usage,
+	Damaged,
+	Unsupported,
+	Limit,
+	Password_Required,
+	Wrong_Password,
+	No_Memory,
+	Internal,
+}
+
+// `code` is always a string literal, never input text.
+Fault :: struct {
+	status: Status,
+	code:   string,
+}
+
+// nil is success, so `or_return` passes a fault on.
+Failure :: union {
+	Fault,
+}
+
+status_of :: proc "contextless" (f: Failure) -> Status {
+	v, is_fault := f.(Fault)
+	return v.status if is_fault else .Ok
+}
+
+code_of :: proc "contextless" (f: Failure) -> string {
+	v, is_fault := f.(Fault)
+	return v.code if is_fault else ""
+}
+
+// One per command, passed by pointer. `part_cap` lowers the size limit of one
+// output (0 means MAX_PART_BYTES); the other counters are compared against the
+// constants above, so a test can start one of them near its limit.
+Budget :: struct {
+	nodes, decoded, slots, entries, written: u64,
+	part_cap: u64,
+}
+
+// Adds n to `used` when the sum stays within cap. Compares by subtraction, so
+// no value can wrap.
+charge :: proc "contextless" (used: ^u64, n, cap: u64) -> bool {
+	if used^ > cap || n > cap - used^ {
+		return false
+	}
+	used^ += n
+	return true
+}
+
+@(private)
+damaged :: proc "contextless" (code: string) -> Failure {
+	return Fault{status = .Damaged, code = code}
+}
+
+@(private)
+unsupported :: proc "contextless" (code: string) -> Failure {
+	return Fault{status = .Unsupported, code = code}
+}
+
+@(private)
+limited :: proc "contextless" (code: string) -> Failure {
+	return Fault{status = .Limit, code = code}
+}
+
+@(private)
+no_memory :: proc "contextless" () -> Failure {
+	return Fault{status = .No_Memory, code = "memory"}
+}
+
+@(private)
+internal :: proc "contextless" () -> Failure {
+	return Fault{status = .Internal, code = "internal"}
+}
+
+// Appends one element, reporting allocation failure.
+@(private)
+push :: proc(list: ^[dynamic]$T, v: T) -> bool {
+	_, err := append(list, v)
+	return err == nil
+}
+
+@(private)
+push_bytes :: proc(list: ^[dynamic]u8, data: []u8) -> bool {
+	if len(data) == 0 {
+		return true
+	}
+	if err := reserve(list, len(list) + len(data)); err != nil {
+		return false
+	}
+	_, err := append(list, ..data)
+	return err == nil
+}
