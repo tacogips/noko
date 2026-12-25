@@ -19,6 +19,7 @@ kind_rules :: proc "contextless" (k: Node_Kind) -> Kind_Rules {
 	case .Agent, .Command: return {input = true, join = true, bound = 4096}
 	case .Sleep:          return {join = true, gated = true, bound = 2}
 	case .Data:           return {input = true, join = true, gated = true, bound = 65536}
+	case .Records:        return {input = true, join = true, gated = true, bound = 65536}
 	}
 	return {}
 }
@@ -37,6 +38,7 @@ KIND_NAMES := [?]string{
 	"command",
 	"sleep",
 	"data",
+	"records",
 }
 
 @(private)
@@ -45,6 +47,7 @@ schema_kind_member :: proc(s: ^Schema, name: string, value: u32) -> bool {
 	case "command": return schema_command(s, value)
 	case "sleep": return schema_sleep(s, value)
 	case "data": return schema_data(s, value)
+	case "records": return schema_records(s, value)
 	}
 	return false
 }
@@ -55,6 +58,7 @@ lower_kind :: proc(p: ^Preparation, b: ^Backing, node: int, obj: u32) -> Diagnos
 	#partial switch node_kind(&p.schema, obj) {
 	case .Sleep: lower_sleep(p, b, node, obj)
 	case .Data: return lower_data(p, b, node, obj)
+	case .Records: return lower_records(p, b, node, obj)
 	}
 	return {}
 }

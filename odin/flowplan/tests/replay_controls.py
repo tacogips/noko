@@ -65,7 +65,7 @@ def main(directory):
     (base / "replay").mkdir(parents=True)
     (work / "vendor").symlink_to(ROOT / "vendor", target_is_directory=True)
     # flowplan's local imports, staged outside `originals`.
-    for package in ("odin/agentaccess", "odin/datastep"):
+    for package in ("odin/agentaccess", "odin/datastep", "odin/statestep", "odin/cachepolicy"):
         (work / package).mkdir(parents=True)
         for source in (ROOT / package).glob("*.odin"):
             if not source.name.endswith("_test.odin"):

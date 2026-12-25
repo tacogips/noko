@@ -15,6 +15,8 @@ import fr "../flowrun"
 Step_Hosts :: struct {
 	sleeps: [fr.MAX_CONCURRENCY]^Sleep_Slot,
 	datas:  [fr.MAX_CONCURRENCY]^Data_Slot,
+	records: [fr.MAX_CONCURRENCY]^Records_Slot,
+	granted: bool, // the matching --state grant of this process
 }
 
 // ok is false when the step cannot start. The coordinator then completes it as
@@ -31,6 +33,9 @@ step_worker :: proc(s: ^Session, slot: int, kind: fr.Node_Kind, ticket: fr.Ticke
 	case .Data:
 		if !data_prepare(s, slot, ticket) {return {}, false}
 		return {ctx = s.steps.datas[slot], run = data_work}, true
+	case .Records:
+		if !records_prepare(s, slot, ticket) {return {}, false}
+		return {ctx = s.steps.records[slot], run = records_work}, true
 	}
 	return {}, false
 }
@@ -43,6 +48,12 @@ step_hosts_release :: proc(s: ^Session) {
 	for slot in s.steps.datas {
 		if slot != nil {
 			mem.zero_explicit(slot, size_of(Data_Slot))
+			free(slot, s.a)
+		}
+	}
+	for slot in s.steps.records {
+		if slot != nil {
+			mem.zero_explicit(slot, size_of(Records_Slot))
 			free(slot, s.a)
 		}
 	}
@@ -60,8 +71,8 @@ step_failure_text :: proc(kind: fr.Node_Kind, evidence: []u8, dst: []u8) -> (n: 
 		n = copy(dst, prefix)
 		dst[n] = '}'
 		return n + 1, true
-	case .Data:
-		// Fixed words only (datastep.render_failure), so it is shown whole.
+	case .Data, .Records:
+		// Fixed words only (datastep and statestep render_failure), shown whole.
 		if len(evidence) == 0 || len(evidence) > len(dst) || evidence[0] != '{' {return 0, false}
 		return copy(dst, evidence), true
 	}

@@ -5,6 +5,7 @@ package local
 import "core:mem"
 import fp ".."
 import fr "../../flowrun"
+import statestep "../../statestep"
 
 #assert(fr.MAX_NODES == 128 && fr.MAX_STEPS == 128 && fr.MAX_ITEMS == 8 &&
 	fr.MAX_CONCURRENCY == 2 && fr.MAX_BUDGET == 256 &&
@@ -85,6 +86,11 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			p.nodes[i].repeatable = c.repeatable
 		case .Sleep: p.nodes[i].kind = .Sleep
 		case .Data: p.nodes[i].kind = .Data
+		case .Records:
+			p.nodes[i].kind = .Records
+			r, known := fp.records(source, fp.Node_Index(i))
+			if !known {release_view(&v); return v, .Internal}
+			p.nodes[i].repeatable = r.repeatable || statestep.effect_of(r.op, r.load) != .Write
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -151,6 +157,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	}
 	for row in p.steps[:p.n_steps] {
 		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
+		if p.nodes[row.node].kind == .Records {p.records += 1}
 	}
 	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None

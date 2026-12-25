@@ -120,3 +120,17 @@ job_clock_is_the_pool_clock :: proc(t: ^testing.T) {
 	_, known := job_now_ms(nil)
 	testing.expect(t, !known)
 }
+
+@(test)
+records_steps_repeat_only_when_marked :: proc(t: ^testing.T) {
+	traits := kind_traits(.Records)
+	testing.expect(t, traits.input && traits.recorded && traits.evidence && traits.versioned)
+	testing.expect(t, traits.repeat == .Declared && traits.limit == 65536)
+	plan := new(Plan)
+	defer free(plan)
+	plan.nodes[0] = {kind = .Records}
+	plan.nodes[1] = {kind = .Records, repeatable = true}
+	plan.steps[1].node = 1
+	testing.expect(t, !plan_repeatable(plan, 0))
+	testing.expect(t, plan_repeatable(plan, 1))
+}

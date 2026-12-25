@@ -22,6 +22,7 @@ run_caps :: proc(agent, command: bool) -> fp.Capabilities {
 	caps.command = command
 	caps.kinds += {.Sleep}
 	caps.kinds += {.Data}
+	caps.kinds += {.Records}
 	return caps
 }
 

@@ -203,6 +203,17 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	// Before the catalog options, whose buffer is smaller than the longest
+	// command with every state allowance.
+	state_buf: [STATE_TOKENS]string
+	if op == .Run || op == .Resume {
+		stripped, grant, found, sok := strip_state(rest, &state_buf)
+		if !sok {
+			return {}, .Usage
+		}
+		rest = stripped
+		req.state, req.state_grant = found, grant
+	}
 	cat_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, cok := catalog_options(&req, rest, &cat_buf)
@@ -219,6 +230,9 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 		if (req.pause_uncertain && req.has_snapshot) || (req.prompt != {} && (req.has_snapshot || has_inputs)) {
 			return {}, .Usage
 		}
+	}
+	if req.state && !state_modes_ok(&req, rest) {
+		return {}, .Usage
 	}
 	command_buf: [32]string
 	if op == .Run || op == .Resume {

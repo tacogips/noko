@@ -6,6 +6,7 @@ package cli
 import "core:strings"
 import ds "../../datastep"
 import fp "../../flowplan"
+import statestep "../../statestep"
 
 // Node ids are validated identifiers, so they need no JSON escaping.
 @(private)
@@ -21,6 +22,10 @@ write_step_kinds :: proc(out: ^strings.Builder, plan: ^fp.Plan, nodes: u32) -> b
 			view, known := fp.data(plan, fp.Node_Index(i))
 			if !known {return false}
 			kind, op = "data", ds.op_id(view.op)
+		case .Records:
+			view, known := fp.records(plan, fp.Node_Index(i))
+			if !known {return false}
+			kind, op = "records", statestep.op_id(view.op)
 		}
 		if kind == "" {continue}
 		strings.write_string(out, ",\"stepKinds\":[" if !found else ",")

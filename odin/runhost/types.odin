@@ -6,6 +6,7 @@ package runhost
 // one live store owner, and a physical start happens only by consuming a
 // one-use Right minted from that owner's acknowledged Dispatch commit.
 
+import statestephost "../statestep/host"
 import fr "../flowrun"
 import ms "../modelswitch"
 import ph "../planhost"
@@ -129,6 +130,11 @@ Request :: struct {
 	// Run and resume only. The route selector of command steps.
 	commands:      bool,
 	command_dir:   string, // borrows argv
+	// Run and resume only. The grant of records steps and the catalog route
+	// that a routine step uses.
+	state:         bool,
+	state_grant:   State_Grant,
+	links:         statestephost.Route_Link,
 	// Run only: select the version two contract at creation. Never read on reopen.
 	pause_uncertain: bool,
 	// Reconcile only. Every field is parsed from canonical argv text.

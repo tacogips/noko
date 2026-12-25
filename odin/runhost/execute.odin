@@ -145,6 +145,9 @@ validate_request :: proc(req: Request) -> bool {
 	} else if len(req.command_dir) != 0 {
 		return false
 	}
+	if !state_request_ok(req) {
+		return false
+	}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
@@ -513,7 +516,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// Sleep, data and command steps need version 4 records, which the other run
 	// modes do not write. Refused before anything durable exists.
 	if fr.plan_versioned(plan) && !versioned_request_ok(req, s.typed != nil) {
-		report_error(out, "denied" if plan.commands > 0 else "unsupported")
+		report_error(out, "denied" if plan.commands > 0 || plan.records > 0 else "unsupported")
 		return
 	}
 	if req.prompt != {} {
@@ -549,6 +552,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	}
 	// Commands need their own grant, and a grant needs commands.
 	if (plan.commands > 0) != req.commands || typed && req.commands {
+		report_error(out, "denied")
+		return
+	}
+	// Records steps need their own grant, and a grant needs records steps.
+	if (plan.records > 0) != req.state || typed && req.state {
 		report_error(out, "denied")
 		return
 	}
@@ -633,6 +641,10 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// no run behind.
 	s.command.granted = req.commands
 	if req.commands && !command_secrets(s, out) {
+		return
+	}
+	s.steps.granted = req.state
+	if req.state && !state_dir_ok(s, out) {
 		return
 	}
 	// Walk the root and arm signals before creating anything durable.
@@ -727,6 +739,9 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// zero stall input and the binding field commits grant, policy and bound.
 	if req.commands {
 		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
+	}
+	if req.state {
+		fp = state_fingerprint(req.state_grant, fp)
 	}
 	stall_ms: u64
 	progress_pol: rc.Policy
@@ -1407,7 +1422,13 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			report_error(out, "denied")
 			return
 		}
-		if plan.commands > 0 {
+		if req.state && plan.records == 0 {
+			report_error(out, "denied")
+			return
+		}
+		if plan.records > 0 {
+			grant_matches = state_resume_matches(plan, req, fp)
+		} else if plan.commands > 0 {
 			// One fingerprint seals the directory and the agent grant together.
 			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
 				(!req.has_grant || fr.grant_valid(&req.grant)) &&
@@ -1448,7 +1469,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// A live pending wait with no winning stop is only redisplayed: no
 		// grant is needed and nothing is committed.
 		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
-			if (supplied || req.commands) && !grant_matches {
+			if (supplied || req.commands || req.state) && !grant_matches {
 				report_error(out, "denied")
 				return
 			}
@@ -1459,12 +1480,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
-		launches := plan.agents > 0 || plan.commands > 0
+		launches := plan.agents > 0 || plan.commands > 0 || plan.records > 0
 		if launches && !safety && !grant_matches {
 			report_error(out, "denied")
 			return
 		}
-		if launches && (supplied || req.commands) && !grant_matches {
+		if launches && (supplied || req.commands || req.state) && !grant_matches {
 			// An explicitly supplied mismatched (or invalid) grant is
 			// denied even when safety-only recovery is available:
 			// grant-free safety-only recovery is the only exception,
@@ -1490,6 +1511,10 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			}
 			s.command.granted = plan.commands > 0 && !safety
 			if s.command.granted && !command_secrets(s, out) {
+				return
+			}
+			s.steps.granted = plan.records > 0 && !safety
+			if s.steps.granted && !state_dir_ok(s, out) {
 				return
 			}
 		}
