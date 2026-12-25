@@ -19,6 +19,9 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "tests/app_shell"))
+from held import REAP_LIMIT, held_run, launches  # noqa: E402
+import harness  # noqa: E402
 
 
 def load(name, path):
@@ -28,6 +31,10 @@ def load(name, path):
     return module
 
 
+# The run and attempt of every line after the first one, in the order asked for.
+ASKED = [(1, None), (1, 1), (2, None), (2, 1), (2, 2), (3, None), (3, 2)]
+
+
 # Both files are called check.py, so the shell's one gets its own name.
 shell = load("app_shell_check", ROOT / "tests/app_shell/check.py")
 require, equal, close_to, private = shell.require, shell.equal, shell.close_to, shell.private
@@ -35,10 +42,22 @@ run_parts = shell.run_parts
 
 FOLLOW = "odin/appscreens/timeline/decide/follow.qnt"
 WITNESSES = ["latest_wins_run", "failed_waits_run", "pause_run", "refused_run", "opening_run"]
-# rule in follow.qnt -> what a broken version allows
+
+
+def second_request(states):
+    last = states[-1]
+    return len(last["queue"]) + len(last["answers"]) == 2
+
+
+def posted_before_open(states):
+    last = states[-1]
+    return last["lastAction"] == "post" and last["opened"] is False
+
+
+# rule in follow.qnt -> what replaces it, what that allows, and the trace of it
 MODEL_MUTANTS = [
-    ("r and t == 0 and not(h)", "r and not(h)", "a second request"),
-    ("r and t == 0", "t == 0", "a request before the source is open"),
+    ("r and t == 0 and not(h)", "r and not(h)", "a second request", second_request),
+    ("r and t == 0", "t == 0", "a request before the source is open", posted_before_open),
 ]
 FOLDERS = ["odin/appscreens/timeline", "odin/appscreens/operations"]
 
@@ -51,15 +70,12 @@ def model(replay, directory):
     subprocess.run([str(Path(replay).resolve()), *traces], check=True, timeout=shell.PROCESS_LIMIT)
 
     text = (ROOT / FOLLOW).read_text()
-    for index, (rule, broken_rule, what) in enumerate(MODEL_MUTANTS):
+    for index, (rule, broken_rule, what, shows) in enumerate(MODEL_MUTANTS):
         equal(text.count(rule), 1, "the rule to replace: " + rule)
         folder = private(directory / f"mutant-{index}")
         mutant = folder / "follow.qnt"
         mutant.write_text(text.replace(rule, broken_rule))
-        broken = shell.quint(folder, "run", str(mutant), "--invariant=safe", "--max-samples=20000",
-                             "--max-steps=30", "--seed=12345", "--backend", "rust", "--verbosity=1", check=False)
-        require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
-                what + " was not found")
+        shell.seeded(folder, mutant, shows)
     print("model: traces replayed and both broken rules violate safe", flush=True)
 
 
@@ -122,6 +138,61 @@ def damaged(driver, directory, finished):
                 "problem": "The journal of run 2 is damaged."}, "a changed journal")
 
 
+# What the driver's records mode prints: each builder's refused requests for
+# memory, one per array and per joined text, then its whole record.
+RECORDS = [
+    {"builder": "events", "refused": 4},
+    {"run": 7, "code": 0, "names": ["a", "q"], "phases": ["Done", "Running"], "events": ["reserve||", "dispatch||"],
+     "open": True},
+    {"builder": "log", "refused": 3},
+    {"entries": ["watch|started|", "feed|restarted|exit"], "skipped": 1, "absent": False},
+    {"builder": "empty log", "refused": 0},
+    {"entries": [], "skipped": 0, "absent": True},
+    {"builder": "problem", "refused": 1},
+    {"problem": "The journal of run 2 is damaged."},
+    {"builder": "serialization", "refused": 1},
+]
+
+
+# Then the live steps on a session with fake effects. A refused place writes no
+# byte of its line and makes no request after the one it answered.
+def steps_expected():
+    def run(number, open_):
+        phases = ["Done", "Running"]
+        return {"run": number, "code": 0, "names": ["a", "q"], "phases": phases,
+                "events": ["reserve||", "dispatch||"], "open": open_}
+
+    def output(number, attempt):
+        return {"run": number, "attempt": attempt, "code": 0, "output": "Shown", "lines": ["answer"]}
+
+    def ended(name, code, *keys):
+        return harness.trace(name, code, [("ask", key) for key in keys], 10_000, False)
+
+    return [
+        # The first run is asked for, and its output is not.
+        ended("phases array", 1, 10), ended("events array", 1, 10), ended("second event text", 1, 10),
+        ended("run line", 1, 10),
+        run(1, False), output(1, 1), run(2, False), output(2, 1), output(2, 2), run(3, True), output(3, 2),
+        ended("runs whole", 0, 10, 11, 20, 21, 22, 30, 32),
+        ended("problem copy", 1), ended("problem line", 1),
+        {"code": 0, "data": False, "output": "", "lines": 0, "problem": "The journal of run 2 is damaged."},
+        ended("damaged whole", 0),
+        ended("entries array", 1), ended("second entry text", 1), ended("log line", 1),
+        {"entries": ["watch|started|", "feed|restarted|exit"], "skipped": 1, "absent": False},
+        ended("log whole", 0),
+    ]
+
+
+def records(driver, directory):
+    equal(shell.Box(directory, "records").driver(driver, "records"), RECORDS + steps_expected(),
+          "records and steps under refused memory")
+
+
+def require_asked(lines):
+    """Each published line names the run, and an output the attempt, asked for."""
+    equal([(line.get("run"), line.get("attempt")) for line in lines], ASKED, "the runs and attempts shown")
+
+
 def runs(driver, noko, directory):
     box = shell.Box(directory, "runs")
     for document in (shell.AGENT, shell.DAILY):
@@ -147,16 +218,19 @@ def runs(driver, noko, directory):
     box.run(noko, "run", "ask", *grant)
     (box.base / "record" / "mode").write_text("hold")
     ledger = box.base / "record" / "ledger"
+    # The launch of the finished run of ask, which the cleanup leaves alone.
+    earlier = len(launches(ledger))
 
     with open(box.base / "held.log", "wb") as log:
         held = subprocess.Popen([str(noko), "run", "ask", *grant], env=box.env(), cwd=box.base,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        try:
+        with held_run(ledger, held, earlier) as run:
             deadline = time.monotonic() + 25  # the agent holds for 30 seconds
             while not (ledger.exists() and len(ledger.read_text().splitlines()) >= 2
                        and shell.listing(box, noko)[0]["status"] == "running"):
                 require(held.poll() is None and time.monotonic() < deadline, "the held run never showed running")
                 time.sleep(0.05)
+            run.ready = True
             folders = [box.home / shell.APP / "runs" / n for n in ("1", "2")]
             before = [shell.content(f) for f in folders]
             require(all(before), "a finished run has no files")
@@ -164,15 +238,12 @@ def runs(driver, noko, directory):
             equal(shell.listing(box, noko)[0], shell.row(3, "ask", "running"), "the held run while it is read")
             require(held.poll() is None, "the held run stopped")
             held.send_signal(signal.SIGINT)
-            held.wait(shell.PROCESS_LIMIT)
-        finally:
-            if held.poll() is None:
-                held.kill()
-                held.wait()
+            held.wait(REAP_LIMIT)
 
     equal([shell.content(f) for f in folders], before, "the files of the finished runs")
     equal(len(got), 8, f"driver lines {got}")
     equal(got[0], {"first": 0}, "the first snapshot")
+    require_asked(got[1:])
     for line in got[1:]:
         equal(line["code"], 0, f"outcome of {line}")
     step, ask = "reserve||", "dispatch||"
@@ -223,6 +294,9 @@ def run(driver, noko, directory):
         "pixels": lambda: pixels(driver, directory),
         "runs": lambda: runs(driver, noko, directory),
         "log": lambda: service_log(driver, directory),
+        "session": lambda: harness.require_sessions(
+            harness.require_contained(driver, "runs", directory), [(10_000, False)]),
+        "records": lambda: records(driver, directory),
     }
     run_parts("app runs", parts)
 

@@ -6359,6 +6359,7 @@ odin build odin/appshell/decide/replay -vet -o:none -out:"$d/confirm-replay"
 odin build odin/appmodel/replay -vet -o:none -out:"$d/feed-replay"
 python -B tests/app_shell/check.py model "$d/confirm-replay" "$d/feed-replay" "$d/model"
 python -B tests/app_shell/harness_test.py
+python -B tests/app_shell/checks_test.py
 python -B tests/app_shell/check.py source
 for mode in $check_modes; do
   mkdir "$d/$mode"

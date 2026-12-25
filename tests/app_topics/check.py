@@ -9,6 +9,7 @@ or network is used.
 """
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import time
@@ -18,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/app_shell"))
 
 from check import Box, PROCESS_LIMIT, close_to, equal, private, require, run_parts  # noqa: E402
+import harness  # noqa: E402
 from cleanup import held_agent  # noqa: E402
 
 APP = ".noko/nokoapp"
@@ -67,6 +69,26 @@ def header(title, n):
     return {"header": title, "n": n}
 
 
+def running_row(listed):
+    """The id of the one row of `drone list` (id, state, topic) that runs in the
+    side topic, or None while there is none."""
+    rows = [line.split() for line in listed.splitlines()]
+    found = [row[0] for row in rows if row[1:] == ["Running", "topic:side"]]
+    require(len(found) <= 1, f"more than one running agent: {listed!r}")
+    return found[0] if found else None
+
+
+def require_cancelled(drone, sender_code, log, status):
+    """The command that sent drone ended because it was cancelled, said so of
+    that drone, and `drone status` answers for the same one."""
+    equal(sender_code, 1, "the sender's exit")
+    said = [m[1] for line in log.split(b"\n") if (m := re.fullmatch(rb"drone (\S+) ended: Cancelled(?:: .*)?", line))]
+    equal(said, [drone.encode()], "the sender's cancellation line")
+    equal(status.returncode, 0, "noko drone status")
+    record = json.loads(status.stdout)["record"]
+    equal((record["id"], record["state"]), (drone, "Cancelled"), "noko drone status")
+
+
 def topics(driver, noko, directory):
     box = Box(directory, "topics")
     box.run(noko, "topic", "create", "side")
@@ -85,13 +107,13 @@ def topics(driver, noko, directory):
             deadline = time.monotonic() + 25  # the fixture ends itself after 40 seconds
             while True:
                 listed = box.run(noko, "drone", "list").stdout.decode()
-                if " Running topic:side" in listed:
+                drone = running_row(listed)
+                if drone is not None:
                     break
                 require(held.poll() is None and time.monotonic() < deadline,
                         f"the held agent never showed running: {listed!r}")
                 time.sleep(0.05)
             run.ready = True
-            drone = listed.split()[0]
             before = board.read_bytes()
             got = box.driver(driver, "topics")
             held.wait(PROCESS_LIMIT)
@@ -105,8 +127,8 @@ def topics(driver, noko, directory):
             {"code": 0},  # Done
             {"paused": True}]
     equal(got, want, "the driver")
-    status = json.loads(box.run(noko, "drone", "status", drone, "--output", "json", code=None).stdout)
-    equal(status["record"]["state"], "Cancelled", "noko drone status")
+    status = box.run(noko, "drone", "status", drone, "--output", "json", code=None)
+    require_cancelled(drone, held.returncode, (box.base / "held.log").read_bytes(), status)
     shown = box.run(noko, "topic", "show", "--store", str(box.home / APP / "topics"), "--bot", "1",
                     "--topic", "topic:side").stdout.decode()
     require("lifecycle=paused" in shown, f"noko topic show: {shown!r}")
@@ -135,6 +157,8 @@ def run(driver, app, noko, directory):
         "topics": lambda: topics(driver, noko, directory),
         "empty": lambda: empty(driver, directory),
         "entry": lambda: entry(app, directory),
+        "session": lambda: harness.require_sessions(
+            harness.require_contained(driver, "empty", directory), [(10_000, True)]),
     }
     run_parts("app topics", parts)
 

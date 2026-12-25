@@ -899,6 +899,33 @@ clicks at the place of Cancel run: 0 calls, prompt closed); `problems`;
 * `entry`: `noko-app --help` exits 0 and `noko-app x` exits 2, both without
   creating anything below a private HOME. `noko-app` is never started without
   arguments in a check.
+* `session`: the HOME refusals and the session control of the shared helpers below.
+
+**Shared by the five app suites** (test code below `tests/app_shell`; the controls
+of the Python parts are `checks_test.py`, run by `verify:app-shell`):
+
+* `kit`, Odin, imported by every driver. `check_home`: a driver runs a mode only
+  when HOME is a direct child of its scratch argument that exists, is a real
+  directory of this user and is closed to others; a link, `..`, an empty or missing
+  path and refused memory are all refusals, before any store or worker call.
+  `session_run`: the one owner of a supervisor, hub and model. A failure to open,
+  create or start releases what exists; the worker is joined before the model and
+  then the hub are destroyed; a worker that does not stop keeps them and fails the
+  driver. `after_first` posts nothing without the first snapshot. The `session`
+  mode of each driver runs it against fakes with its own grace and visibility.
+* A record is built whole or not at all, and `emit` writes a line only after all of
+  it was serialized. The `records` modes (Timeline and Operations, Instances,
+  Workflows) refuse each request for memory in turn. They then run the live
+  "write the line, then ask" steps with `kit.traced`, a session on fake effects
+  that records requests instead of posting them: a refused record or line writes
+  nothing and no dependent request follows.
+* A seeded Quint model counts only with exit 1, on both streams together one
+  violation verdict (stdout) and one invariant error (stderr), and a new ITF
+  trace of that model whose last state shows the seeded defect.
+* `held.py`: a failed check interrupts its own `noko`, waits, and kills only that
+  child as a last resort. A signal that cannot be sent is reported and never skips
+  a wait. Launches that are new in the private ledger are only
+  observed to end; no recorded number is signalled.
 
 **Mutation controls** (`mutants.py <dir> <kept test binaries>`): each must fail
 exactly the named tests, with a clean run before and after. The clean runs start
@@ -918,7 +945,8 @@ status, each failure row whole up to its line end, and compares file trees only 
 | `RUNS_SCREEN_MUTANT=prefix_scan` | no row is remembered | `work_follows_view` |
 | `APPSHELL_MUTANT=label_unclipped` | labels ignore the clip stack | `label_clip` |
 
-A copy of `confirm.qnt` in which Confirm also works in Armed must violate `safe`.
+A copy of `confirm.qnt` in which Confirm also works in Armed must violate `safe`
+with a send whose prompt was not shown.
 
 ## 11. mise tasks
 
@@ -1065,7 +1093,7 @@ run anything in this phase.
    `runs`, one JSON object per line; `check.py`; `mutants.py`. Follow
    `tests/google_auth/check.py` for the model part and
    `tests/run_defaults/cli_check.py` for the private HOME and the held agent. The
-   driver must refuse a HOME that is not below its scratch folder.
+   driver must refuse a HOME that is no private child of its scratch folder.
 8. `mise.toml` and both changes to `scripts/verify_check_modes.py` (the `R1 R4`
    exemption and `PRODUCT_TASKS`) exactly as in section 11. Add to
    `ODIN-PACKAGES.md` a section "Noko app" with the tree and the rules of section 4.

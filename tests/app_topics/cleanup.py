@@ -5,12 +5,14 @@ here signals that group or any recorded number: after the agent has ended the
 number may belong to someone else. On failure the agent's private release file
 ends it, and its exit is only observed.
 """
-from contextlib import contextmanager
 import json
-import os
 from pathlib import Path
 import subprocess
+import sys
 import time
+
+sys.path.append(str(Path(__file__).resolve().parents[1] / "app_shell"))
+from held import alive, ending, gone_within  # noqa: E402
 
 # The longest wait for the held noko once nothing holds its agent.
 REAP_LIMIT = 60
@@ -18,17 +20,6 @@ REAP_LIMIT = 60
 GONE_LIMIT = 60
 # For a process that has ended and is not yet collected.
 GRACE = 5
-
-
-def alive(pid):
-    """Whether some process has this number. Signal 0 delivers nothing."""
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
 
 
 def recorded(exe):
@@ -102,42 +93,17 @@ def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.slee
         problems.append("no complete launch record of the fixture")
         let_go()
 
-    def gone_within(limit, pids):
-        deadline = clock() + limit
-        while True:
-            pids = [pid for pid in pids if probe(pid)]
-            if not pids or clock() >= deadline:
-                return pids
-            sleep(0.02)
-
     if passed and left:
-        left = gone_within(GRACE, left)
+        left = gone_within(GRACE, left, probe, clock, sleep)
         if left:
             problems.append(f"the cancel left the fixture running: {left}")
             let_go()
-    left = gone_within(GONE_LIMIT, left)
+    left = gone_within(GONE_LIMIT, left, probe, clock, sleep)
     if left:
         problems.append(f"fixture exit not observed: {left}")
     return problems
 
 
-class Run:
-    """What the body of one held run has seen. ready: the agent showed running."""
-    ready = False
-
-
-@contextmanager
 def held_agent(exe, held, **hooks):
-    """Around the use of one held run. A failure to end it is never dropped, and
-    keeps the failure that led to it."""
-    run = Run()
-    try:
-        yield run
-    except BaseException as error:
-        problems = settle(exe, held, False, ready=run.ready, **hooks)
-        if problems:
-            raise AssertionError(f"{type(error).__name__}: {error}; cleanup: {problems}") from error
-        raise
-    problems = settle(exe, held, True, ready=run.ready, **hooks)
-    if problems:
-        raise AssertionError(f"cleanup: {problems}")
+    """Around the use of one held run (held.ending)."""
+    return ending(lambda passed, ready: settle(exe, held, passed, ready=ready, **hooks))

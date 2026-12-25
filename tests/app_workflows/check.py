@@ -21,7 +21,8 @@ PROCESS_LIMIT = 1800
 FLOWS = ROOT / "odin/appscreens/flows"
 
 sys.path.append(str(ROOT / "tests/app_shell"))
-from harness import close_to, equal, require, run_parts, snapshot  # noqa: E402
+import harness  # noqa: E402
+from harness import close_to, equal, require, require_contained, require_sessions, run_parts, snapshot  # noqa: E402
 
 SPEC = importlib.util.spec_from_file_location("package_store_cli", ROOT / "tests/package_store/cli.py")
 store_cli = importlib.util.module_from_spec(SPEC)
@@ -216,6 +217,51 @@ def other_version(box, driver, noko):
     equal(out, b"app\t1.0.0\nlib\t3.0.0\nother\t1.0.0\n", "noko package list")
 
 
+def require_unsynced(result):
+    """The one refusal of an installed package that the database lacks. The hint
+    is the literal of tests/package_store/cli.py."""
+    equal((result.returncode, result.stdout, result.stderr), (1, b"", store_cli.HINT.encode()),
+          "the run of an unsynced package")
+
+
+# What the driver's records mode prints: of a graph of another workflow and of
+# an older version, nothing; then each builder's refused requests for memory and
+# its whole record.
+RECORDS = [
+    {"case": "another graph", "shown": False},
+    {"case": "a stale version", "shown": False},
+    {"case": "the asked graph", "shown": True},
+    {"builder": "graph", "refused": 1},
+    {"graph": "wave", "layers": [0, 1, 2]},
+    {"builder": "listing", "refused": 4},
+    {"workflows": ["daily", "wave"], "problems": ["", "", ""], "packages": ["app Offered", "lib Installed"]},
+    {"builder": "empty listing", "refused": 0},
+    {"workflows": [], "problems": ["", "", ""], "packages": []},
+    {"builder": "serialization", "refused": 1},
+]
+
+
+# Then follow's two steps on a session with fake effects. A refused place writes
+# no byte of its line and makes no request that depends on it; the worker is
+# stopped before the model and then the hub are released.
+def steps_expected():
+    listed = {"workflows": ["daily", "wave"], "problems": ["", "", ""], "packages": ["app Offered", "lib Installed"]}
+    graph = {"graph": "wave", "layers": [0, 1, 2]}
+    show, install = ("show", 2), ("install", 9)
+
+    def ended(name, code, *asked):
+        return harness.trace(name, code, asked, 30_000, True)
+
+    return [ended("listing array", 1), ended("second package text", 1), ended("listing line", 1),
+            listed, ended("graph layers", 1, show), listed, ended("graph line", 1, show),
+            listed, graph, ended("nothing refused", 0, show, install)]
+
+
+def records(box, driver):
+    equal(box.driver(box.home(), driver, "records"), RECORDS + steps_expected(),
+          "graphs shown, records and steps under refused memory")
+
+
 def damaged_neighbour(box, driver, noko):
     registry = box.base / "registry"
     make_registry(registry, ["app", "lib", "other"])
@@ -233,8 +279,7 @@ def damaged_neighbour(box, driver, noko):
                    "text": "Installed app 1.0.0 and 1 package it needs. store committed; "
                            "database not synced: " + mismatch}, "the install beside a damaged package")
     equal(got[2]["problems"][1], mismatch, "the installed part after")
-    r = box.run(home, noko, "package", "run", "app", "--scope", "user", code=None)
-    require(r.returncode != 0, "the run of an unsynced package was accepted")
+    require_unsynced(box.run(home, noko, "package", "run", "app", "--scope", "user", code=None))
 
 
 def busy(box, driver, noko):
@@ -304,6 +349,8 @@ def run(driver, app, noko, directory):
         "damaged": lambda: damaged_neighbour(Box(directory, "damaged"), driver, noko),
         "busy": lambda: busy(Box(directory, "busy"), driver, noko),
         "entry": lambda: entry(Box(directory, "entry"), app),
+        "records": lambda: records(Box(directory, "records"), driver),
+        "session": lambda: require_sessions(require_contained(driver, "real", directory), [(30_000, True)]),
     }
     run_parts("app workflows", parts)
 

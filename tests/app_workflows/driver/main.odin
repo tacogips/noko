@@ -1,14 +1,16 @@
 #+build darwin
 // Driver of tests/app_workflows/check.py. Every mode prints one JSON object per
 // line and judges nothing: the expected values are in check.py. No window is
-// ever shown and HOME must lie below the given scratch folder.
+// ever shown and HOME must be a private folder directly in the given scratch
+// folder.
 //
-// usage: driver pixels|real|busy SCRATCH
+// usage: driver pixels|real|busy|records|session SCRATCH
 package main
 
-import "core:encoding/json"
 import "core:fmt"
+import "core:mem"
 import "core:os"
+import "core:reflect"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
@@ -16,13 +18,15 @@ import "core:time"
 import appmodel "../../../odin/appmodel"
 import flows_screen "../../../odin/appscreens/flows"
 import flowcanvas "../../../odin/appscreens/flows/canvas"
-import appservice "../../../odin/appservice"
 import appshell "../../../odin/appshell"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
+import kit "../../app_shell/kit"
 
 WAIT :: 60 * time.Second
 QUIET :: 3 * time.Second
+// The live session: the periods of a visible window.
+LIVE :: kit.Config{grace_ms = 30_000, visible = true}
 
 main :: proc() {
 	os.exit(run(os.args[1:]))
@@ -34,22 +38,24 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|real|busy SCRATCH")}
+	if len(args) != 2 {return fail("usage: driver pixels|real|busy|records|session SCRATCH")}
 	home := string(posix.getenv("HOME"))
-	below := strings.concatenate({args[1], "/"}, context.temp_allocator)
-	if !strings.has_prefix(home, below) {return fail("HOME is not below the scratch folder")}
+	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
+		fmt.eprintfln("driver: HOME refused: %v", why)
+		return 1
+	}
 	switch args[0] {
 	case "pixels": return pixels()
 	case "real": return real(home)
 	case "busy": return busy(home)
+	case "records": return records()
+	case "session": return kit.session_control({LIVE}, home, args[1])
 	}
 	return fail("unknown mode")
 }
 
-emit :: proc(value: any) {
-	bytes, err := json.marshal(value, {}, context.temp_allocator)
-	if err != nil {return}
-	fmt.println(string(bytes))
+emit :: proc(value: any) -> bool {
+	return kit.emit(value, context.temp_allocator)
 }
 
 // ---- pixels ------------------------------------------------------------------
@@ -171,13 +177,12 @@ shot :: proc(sh: ^appshell.Shell, scale: int, name: string, kind: u64) -> bool {
 	defer paint.release(&p)
 	// The bar of the first step of the demo graph at 100 %: x 561 to 565, y 296
 	// to 360.
-	emit(Shot{
+	return emit(Shot{
 		shot = name, scale = scale, width = p.width, height = p.height,
 		bar = pixel(&p, 563 * scale, 328 * scale), canvas = pixel(&p, 210 * scale, 5 * scale),
 		rows = targets(sh, kind), commands = len(ui.window_commands(&sh.scene)),
 		strip_ink = strip_ink(&p, scale),
 	})
-	return true
 }
 
 click :: proc(sh: ^appshell.Shell, x, y: f64) {
@@ -228,38 +233,12 @@ pixels :: proc() -> int {
 
 // ---- real store, hub and supervisor ------------------------------------------
 
-Session :: struct {
-	supervisor: ^appservice.Supervisor,
-	hub:        ^appmodel.Hub,
-	model:      appmodel.Model,
-}
-
-open_session :: proc(s: ^Session, home: string) -> bool {
-	supervisor, opened := appservice.open(posix.FD(-1), appservice.DEFAULT_TIMING, context.allocator)
-	if !opened {return false}
-	sources := [?]appmodel.Source{flows_screen.SCREEN.source}
-	hub, made := appmodel.hub_create({home = home}, sources[:], context.allocator)
-	if !made {return false}
-	appmodel.hub_set_visible(hub, true) // reads each second
-	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {return false}
-	s^ = {supervisor = supervisor, hub = hub, model = {hub = hub}}
-	return true
-}
-
-close_session :: proc(s: ^Session) -> bool {
-	// A worker that did not stop keeps the hub.
-	if !appservice.shutdown(s.supervisor, 30_000) {return false}
-	appmodel.model_destroy(&s.model)
-	appmodel.hub_destroy(s.hub)
-	return true
-}
-
-data_of :: proc(s: ^Session) -> (^flows_screen.Data, bool) {
+data_of :: proc(s: ^kit.Session) -> (^flows_screen.Data, bool) {
 	return appmodel.model_data(&s.model, "flows", flows_screen.Data)
 }
 
 // Takes snapshots until the data satisfies ready, or WAIT passed.
-wait_until :: proc(s: ^Session, ready: proc(d: ^flows_screen.Data) -> bool) -> (^flows_screen.Data, bool) {
+wait_until :: proc(s: ^kit.Session, ready: proc(d: ^flows_screen.Data) -> bool) -> (^flows_screen.Data, bool) {
 	start := time.tick_now()
 	for time.tick_since(start) < WAIT {
 		_ = appmodel.model_take(&s.model)
@@ -270,7 +249,7 @@ wait_until :: proc(s: ^Session, ready: proc(d: ^flows_screen.Data) -> bool) -> (
 }
 
 // Takes snapshots until none came for QUIET.
-settle :: proc(s: ^Session) -> (^flows_screen.Data, bool) {
+settle :: proc(s: ^kit.Session) -> (^flows_screen.Data, bool) {
 	start, last := time.tick_now(), time.tick_now()
 	for time.tick_since(start) < WAIT && time.tick_since(last) < QUIET {
 		if appmodel.model_take(&s.model) != {} {last = time.tick_now()}
@@ -285,20 +264,71 @@ Listing_Line :: struct {
 	packages:  []string, // "name state"
 }
 
-print_data :: proc(d: ^flows_screen.Data) {
-	line: Listing_Line
-	workflows := make([dynamic]string, context.temp_allocator)
-	for w in d.workflows {append(&workflows, w.id)}
-	packages := make([dynamic]string, context.temp_allocator)
-	for p in d.packages {append(&packages, fmt.tprintf("%s %v", p.name, p.state))}
-	line.workflows, line.packages = workflows[:], packages[:]
-	line.problems = {d.notes[.Workflows].problem, d.notes[.Installed].problem, d.notes[.Offered].problem}
-	emit(line)
+// The builders make a whole line or none: its lists are of a, its texts are
+// borrowed from d until the next model_take.
+listing_line :: proc(d: ^flows_screen.Data, a: mem.Allocator) -> (Listing_Line, bool) {
+	workflows, werr := make([]string, len(d.workflows), a)
+	packages, perr := make([]string, len(d.packages), a)
+	if werr != nil || perr != nil {return {}, false}
+	for w, i in d.workflows {workflows[i] = w.id}
+	for p, i in d.packages {
+		text, err := strings.concatenate({p.name, " ", reflect.enum_string(p.state)}, a)
+		if err != nil {return {}, false}
+		packages[i] = text
+	}
+	problems := [3]string{d.notes[.Workflows].problem, d.notes[.Installed].problem, d.notes[.Offered].problem}
+	return {workflows = workflows, problems = problems, packages = packages}, true
+}
+
+print_data :: proc(d: ^flows_screen.Data) -> bool {
+	line, ok := listing_line(d, context.temp_allocator)
+	return ok && emit(line)
 }
 
 Graph_Line :: struct {
 	graph:  string,
 	layers: []u16,
+}
+
+// The workflow whose graph was asked for, at the version of its row. Scalars
+// only, so that it lives through model_take.
+Wanted :: struct {
+	key:      u64,
+	sequence: i64,
+}
+
+// The row of the asked workflow, only while the graph that is shown is its graph
+// at its version.
+wanted_row :: proc(d: ^flows_screen.Data, wanted: Wanted) -> (^flows_screen.Workflow, bool) {
+	if d.wanted != wanted.key || d.graph.key != wanted.key {return nil, false}
+	if d.graph.row_sequence != wanted.sequence || d.graph.sequence != wanted.sequence {return nil, false}
+	for &row in d.workflows {
+		if row.key == wanted.key && row.sequence == wanted.sequence {return &row, true}
+	}
+	return nil, false
+}
+
+// The line of the asked graph, named by its own row.
+graph_line :: proc(d: ^flows_screen.Data, wanted: Wanted, a: mem.Allocator) -> (Graph_Line, bool) {
+	row, shown := wanted_row(d, wanted)
+	if !shown {return {}, false}
+	layers, err := make([]u16, len(d.graph.steps), a)
+	if err != nil {return {}, false}
+	for step, i in d.graph.steps {layers[i] = step.place.layer}
+	return {graph = row.id, layers = layers}, true
+}
+
+// Takes snapshots until the asked graph is shown, or WAIT passed.
+wait_graph :: proc(s: ^kit.Session, wanted: Wanted) -> (^flows_screen.Data, bool) {
+	start := time.tick_now()
+	for time.tick_since(start) < WAIT {
+		_ = appmodel.model_take(&s.model)
+		if data, ok := data_of(s); ok {
+			if _, shown := wanted_row(data, wanted); shown {return data, true}
+		}
+		time.sleep(10 * time.Millisecond)
+	}
+	return nil, false
 }
 
 Result_Line :: struct {
@@ -313,68 +343,212 @@ first_read :: proc(d: ^flows_screen.Data) -> bool {
 	return true
 }
 
-// The first read, the graph of "wave" if it is listed, then an install of "app"
-// if it is offered.
-follow :: proc(s: ^Session) -> int {
-	data, ok := wait_until(s, first_read)
-	if !ok {return fail("nothing was read")}
-	print_data(data)
-	wave: u64
-	for w in data.workflows {
-		if w.id == "wave" {wave = w.key}
+// The first read: its line, and only then Show of "wave" when it is listed.
+// wave.key is 0 when it is not. d is borrowed until the next model_take.
+show_wave :: proc(d: ^flows_screen.Data, memory: kit.Memory, act: kit.Act, ctx: rawptr) -> (wave: Wanted, ok: bool) {
+	line, built := listing_line(d, memory.build)
+	if !built || !kit.emit(line, memory.write) {return {}, false}
+	for w in d.workflows {
+		if w.id == "wave" {wave = {w.key, w.sequence}}
 	}
-	if wave != 0 {
-		if _, posted := appmodel.hub_post(s.hub, 0, flows_screen.VERB_SHOW, wave); !posted {return fail("show refused")}
-		shown, got := wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.graph.key != 0})
-		if !got {return fail("no graph")}
-		layers := make([dynamic]u16, context.temp_allocator)
-		for step in shown.graph.steps {append(&layers, step.place.layer)}
-		emit(Graph_Line{"wave", layers[:]})
+	if wave.key != 0 && !act(ctx, flows_screen.VERB_SHOW, wave.key) {return {}, false}
+	return wave, true
+}
+
+// The line of the shown graph of wave, and only then Install of "app" when it is
+// offered. wave.key == 0: no graph was asked for. asked: Install was requested.
+install_app :: proc(d: ^flows_screen.Data, wave: Wanted, memory: kit.Memory, act: kit.Act, ctx: rawptr) -> (asked: bool, ok: bool) {
+	if wave.key != 0 {
+		line, built := graph_line(d, wave, memory.build)
+		if !built || !kit.emit(line, memory.write) {return false, false}
 	}
 	app: u64
-	if current, have := data_of(s); have {
-		for p in current.packages {
-			if p.name == "app" && p.state == .Offered {app = p.offer}
-		}
+	for p in d.packages {
+		if p.name == "app" && p.state == .Offered {app = p.offer}
 	}
-	if app == 0 {return 0}
-	if _, posted := appmodel.hub_post(s.hub, 0, flows_screen.VERB_INSTALL, app); !posted {return fail("install refused")}
+	if app == 0 {return false, true}
+	if !act(ctx, flows_screen.VERB_INSTALL, app) {return false, false}
+	return true, true
+}
+
+// ctx: the ^kit.Session.
+post_hub :: proc(ctx: rawptr, verb: u8, key: u64) -> bool {
+	s := (^kit.Session)(ctx)
+	_, posted := appmodel.hub_post(s.hub, 0, verb, key)
+	if !posted {fmt.eprintfln("driver: verb %d was refused", verb)}
+	return posted
+}
+
+// The first read, the graph of "wave" if it is listed, then an install of "app"
+// if it is offered.
+follow :: proc(s: ^kit.Session, user: rawptr) -> int {
+	data, ok := wait_until(s, first_read)
+	if !ok {return fail("nothing was read")}
+	wave, listed := show_wave(data, kit.live_memory(), post_hub, s)
+	if !listed {return 1}
+	if wave.key != 0 {
+		data, ok = wait_graph(s, wave)
+		if !ok {return fail("no graph")}
+	}
+	asked, installed := install_app(data, wave, kit.live_memory(), post_hub, s)
+	if !installed {return 1}
+	if !asked {return 0}
 	if _, done := wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.result.serial > 0}); !done {return fail("no result")}
 	after, got := settle(s)
 	if !got {return fail("no data")}
-	code := fmt.tprintf("%v", after.result.code)
-	emit(Result_Line{code, after.result.text})
-	print_data(after)
-	return 0
+	if !emit(Result_Line{reflect.enum_string(after.result.code), after.result.text}) {return 1}
+	return 0 if print_data(after) else 1
+}
+
+session :: proc(home: string, body: proc(s: ^kit.Session, user: rawptr) -> int) -> int {
+	sources := [?]appmodel.Source{flows_screen.SCREEN.source}
+	code, _ := kit.session_run(kit.production(), LIVE, {home = home}, sources[:], body, nil)
+	return code
 }
 
 real :: proc(home: string) -> int {
-	s: Session
-	if !open_session(&s, home) {return fail("no session")}
-	code := follow(&s)
-	// The process ends here: a worker that did not stop keeps the hub.
-	if !close_session(&s) {return fail("the worker did not stop")}
-	return code
+	return session(home, follow)
 }
 
 // The catalog is locked by check.py: the problem, then the rows after it goes.
+follow_busy :: proc(s: ^kit.Session, user: rawptr) -> int {
+	data, ok := wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.notes[.Workflows].problem != ""})
+	if !ok {return fail("no problem was reported")}
+	if !print_data(data) {return 1}
+	fmt.println(`{"unlock":true}`)
+	data, ok = wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.notes[.Workflows].problem == "" && len(d.workflows) > 0})
+	if !ok {return fail("the rows did not come back")}
+	return 0 if print_data(data) else 1
+}
+
 busy :: proc(home: string) -> int {
-	s: Session
-	if !open_session(&s, home) {return fail("no session")}
-	code := 0
-	if data, ok := wait_until(&s, proc(d: ^flows_screen.Data) -> bool {return d.notes[.Workflows].problem != ""}); ok {
-		print_data(data)
-	} else {
-		code = fail("no problem was reported")
+	return session(home, follow_busy)
+}
+
+// ---- which graph is reported, and records under refused memory ---------------
+
+Case_Line :: struct {
+	name:  string `json:"case"`,
+	shown: bool,
+}
+
+Refused_Line :: struct {
+	builder: string,
+	refused: int,
+}
+
+// How many requests for memory a builder makes, each refused in turn without a
+// record. check.py holds the expected lines.
+refused_line :: proc(builder: string, ctx: rawptr, build: proc(ctx: rawptr, a: mem.Allocator) -> bool) -> bool {
+	count, ok := kit.refusals(ctx, build)
+	return ok && emit(Refused_Line{builder, count})
+}
+
+ASKED :: Wanted{key = 2, sequence = 3}
+
+records :: proc() -> int {
+	a := context.temp_allocator
+	rows := [?]flows_screen.Workflow{{key = 1, id = "daily", sequence = 1}, {key = 2, id = "wave", sequence = 3}}
+	steps: [3]flows_screen.Step
+	for &step, i in steps {step.place.layer = u16(i)}
+
+	// Another workflow's graph with the same layers, an older version of the
+	// asked one, then the asked one.
+	cases := [?]struct {
+		name:     string,
+		key:      u64,
+		sequence: i64,
+	}{{"another graph", 1, 1}, {"a stale version", 2, 2}, {"the asked graph", 2, 3}}
+	shown: flows_screen.Data
+	shown.workflows = rows[:]
+	for c in cases {
+		shown.wanted = c.key
+		shown.graph = {key = c.key, row_sequence = c.sequence, sequence = c.sequence, steps = steps[:]}
+		_, ok := graph_line(&shown, ASKED, a)
+		if !emit(Case_Line{c.name, ok}) {return 1}
 	}
-	if code == 0 {
-		fmt.println(`{"unlock":true}`)
-		if data, ok := wait_until(&s, proc(d: ^flows_screen.Data) -> bool {return d.notes[.Workflows].problem == "" && len(d.workflows) > 0}); ok {
-			print_data(data)
-		} else {
-			code = fail("the rows did not come back")
+	if !refused_line("graph", &shown, proc(ctx: rawptr, a: mem.Allocator) -> bool {
+		_, ok := graph_line((^flows_screen.Data)(ctx), ASKED, a)
+		return ok
+	}) {return 1}
+	graph, made := graph_line(&shown, ASKED, a)
+	if !made || !emit(graph) {return 1}
+
+	packages := [?]flows_screen.Package{{name = "app", state = .Offered}, {name = "lib", state = .Installed}}
+	listed: flows_screen.Data
+	listed.workflows, listed.packages = rows[:], packages[:]
+	empty: flows_screen.Data
+	for data, i in ([?]^flows_screen.Data{&listed, &empty}) {
+		if !refused_line("listing" if i == 0 else "empty listing", data, proc(ctx: rawptr, a: mem.Allocator) -> bool {
+			_, ok := listing_line((^flows_screen.Data)(ctx), a)
+			return ok
+		}) {return 1}
+		if !print_data(data) {return 1}
+	}
+
+	// A line that cannot be serialized is not written at all.
+	none := kit.Refusing{backing = a}
+	written := kit.emit(graph, kit.refusing(&none))
+	if !emit(Refused_Line{"serialization", 0 if written else 1}) {return 1}
+	return 0 if refusals_stop_the_steps() else 1
+}
+
+// ---- the steps of follow under refused memory --------------------------------
+
+// What follow's two steps run on in a control.
+Control :: struct {
+	data:    ^flows_screen.Data, // lifetime: owned by the caller of traced
+	listing: kit.Memory,
+	graph:   kit.Memory,
+	steps:   ^kit.Steps, // lifetime: owned by the caller of traced
+}
+
+note_post :: proc(ctx: rawptr, verb: u8, key: u64) -> bool {
+	kit.note_request((^kit.Steps)(ctx), "show" if verb == flows_screen.VERB_SHOW else "install", key)
+	return true
+}
+
+follow_control :: proc(s: ^kit.Session, user: rawptr) -> int {
+	c := (^Control)(user)
+	wave, listed := show_wave(c.data, c.listing, note_post, c.steps)
+	if !listed {return 1}
+	_, installed := install_app(c.data, wave, c.graph, note_post, c.steps)
+	return 0 if installed else 1
+}
+
+// Refused memory at every place of the two steps, then both of them whole.
+// check.py holds what each must have done.
+refusals_stop_the_steps :: proc() -> bool {
+	rows := [?]flows_screen.Workflow{{key = 1, id = "daily", sequence = 1}, {key = 2, id = "wave", sequence = 3}}
+	packages := [?]flows_screen.Package{{name = "app", state = .Offered, offer = 9}, {name = "lib", state = .Installed}}
+	steps: [3]flows_screen.Step
+	for &step, i in steps {step.place.layer = u16(i)}
+	data: flows_screen.Data
+	data.workflows, data.packages = rows[:], packages[:]
+	data.wanted = ASKED.key
+	data.graph = {key = ASKED.key, row_sequence = ASKED.sequence, sequence = ASKED.sequence, steps = steps[:]}
+	// The listing makes two arrays, then one text for each package.
+	cases := [?]struct {
+		name:                                           string,
+		listing_build, listing_write, graph_build, graph_write: int,
+	}{
+		{"listing array", 0, kit.ALL, kit.ALL, kit.ALL},
+		{"second package text", 3, kit.ALL, kit.ALL, kit.ALL},
+		{"listing line", kit.ALL, 0, kit.ALL, kit.ALL},
+		{"graph layers", kit.ALL, kit.ALL, 0, kit.ALL},
+		{"graph line", kit.ALL, kit.ALL, kit.ALL, 0},
+		{"nothing refused", kit.ALL, kit.ALL, kit.ALL, kit.ALL},
+	}
+	for c in cases {
+		listing, graph: kit.Short
+		noted: kit.Steps
+		control := Control{
+			data = &data,
+			listing = kit.short_memory(&listing, c.listing_build, c.listing_write),
+			graph = kit.short_memory(&graph, c.graph_build, c.graph_write),
+			steps = &noted,
 		}
+		if !kit.traced(c.name, LIVE, follow_control, &control, &noted) {return false}
 	}
-	if !close_session(&s) {return fail("the worker did not stop")}
-	return code
+	return true
 }

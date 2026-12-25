@@ -21,6 +21,7 @@ import time
 sys.path.append(str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 from harness import PROCESS_LIMIT, ROOT, close_to, equal, require, run_parts  # noqa: E402
+from held import held_run, launches  # noqa: E402
 
 # The exit of a replay whose production code differs from a trace.
 MISMATCH_EXIT = 3
@@ -138,6 +139,47 @@ def traces_of(name, directory):
     return traces
 
 
+def number(value):
+    """An integer of an ITF trace."""
+    return int(value["#bigint"]) if isinstance(value, dict) else value
+
+
+def violated(result, trace, model, shows):
+    """The one accepted end of a run of a seeded model: exit 1, on both streams
+    together only the verdict that says violation (stdout) and the error that
+    says so (stderr), and a trace of this model whose states end in the defect."""
+    streams = [(name, text.decode(errors="replace"))
+               for name, text in (("stdout", result.stdout), ("stderr", result.stderr))]
+    whole = "".join(text for _, text in streams)
+    verdicts, errors = ([(name, line) for name, text in streams for line in text.splitlines()
+                         if line.startswith(mark)] for mark in ("[", "error:"))
+    require(result.returncode == 1 and len(verdicts) == 1 and verdicts[0][0] == "stdout"
+            and verdicts[0][1].startswith("[violation] Found an issue ") and "No violation found" not in whole,
+            f"{model.name}: not one violation: exit {result.returncode}: {whole[-2000:]!r}")
+    equal(errors, [("stderr", "error: Invariant violated")], model.name + " errors")
+    require(trace.is_file(), f"{model.name}: no trace of the violation")
+    data = json.loads(trace.read_text())
+    meta = data["#meta"]
+    equal((meta["status"], Path(meta["source"]).resolve()), ("violation", model.resolve()), model.name + " trace")
+    require(shows(data["states"]), f"{model.name}: the trace does not show the seeded defect")
+
+
+def seeded(directory, model, shows, run=None):
+    """Runs a seeded model and accepts only the violation that shows its defect.
+    The seed and the bounds are those of every seeded model of the app."""
+    trace = model.parent / f"{model.stem}-violation.itf.json"
+    require(not os.path.lexists(trace), f"{model.name}: a trace of an earlier run exists")
+    result = (run or quint)(directory, "run", str(model), "--invariant=safe", "--max-samples=20000", "--max-steps=30",
+                            "--seed=12345", "--backend", "rust", "--verbosity=1", "--out-itf", str(trace), check=False)
+    violated(result, trace, model, shows)
+
+
+def sent_before_display(states):
+    last = states[-1]
+    return (last["bad"] is True and last["sent"] is True and last["ev"]["kind"] == "confirm"
+            and number(last["shown"]) != number(last["c"]["run"]))
+
+
 def model(confirm_replay, feed_replay, directory):
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, mode=0o700)
@@ -154,10 +196,7 @@ def model(confirm_replay, feed_replay, directory):
     equal(text.count(rule), 1, "the rule to replace")
     mutant = directory / "confirm.qnt"
     mutant.write_text(text.replace(rule, 'if (x.phase == "Ready" or x.phase == "Armed") {'))
-    broken = quint(directory, "run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30",
-                   "--seed=12345", "--backend", "rust", "--verbosity=1", check=False)
-    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
-            "a confirmation of an undrawn prompt was not found")
+    seeded(directory, mutant, sent_before_display)
     print("model: traces replayed and the undrawn confirmation violates safe", flush=True)
 
 
@@ -283,24 +322,22 @@ def runs(driver, noko, directory):
     grant = ["--authorize-launch", "--claude", str(claude), "--workdir", str(box.base / "work"),
              "--home", str(box.base / "agent-home")]
     ledger = box.base / "record" / "ledger"
+    earlier = len(launches(ledger))
 
     with open(box.base / "held.log", "wb") as log:
         held = subprocess.Popen([str(noko), "run", "ask", *grant], env=box.env(), cwd=box.base,
                                 stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        try:
+        with held_run(ledger, held, earlier) as run:
             deadline = time.monotonic() + 25  # the agent holds for 30 seconds
             while not (ledger.exists() and listing(box, noko)[0]["status"] == "running"):
                 require(held.poll() is None and time.monotonic() < deadline, "the held run never showed running")
                 time.sleep(0.05)
+            run.ready = True
             finished = box.home / APP / "runs" / "1"
             before = content(finished)
             require(len(before) > 0, "run 1 has no files")
+            # The screen cancels the held run, which ends the noko that holds it.
             got = box.driver(driver, "runs")
-            held.wait(PROCESS_LIMIT)
-        finally:
-            if held.poll() is None:
-                held.kill()
-                held.wait()
 
     equal(len(got), 5, f"driver lines {got}")
     ended = {"run": 1, "workflow": "daily", "state": "completed"}
@@ -330,6 +367,8 @@ def run(driver, app, noko, directory):
         "status": lambda: status(driver, directory),
         "runs": lambda: runs(driver, noko, directory),
         "entry": lambda: entry(app, directory),
+        "session": lambda: harness.require_sessions(
+            harness.require_contained(driver, "runs", directory), [(10_000, False)]),
     }
     run_parts("app shell", parts)
 

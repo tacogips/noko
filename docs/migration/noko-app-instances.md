@@ -836,14 +836,15 @@ from `tests/app_shell/check.py`.
 * `model REPLAY DIR`, in the form of `traces_of` and `model` of the shell's check:
   witnesses and 20 random traces of `ask.qnt`, the invariant
   over 2000 samples of 30 steps, the replay of all traces, and a copy of the model
-  whose Need ignores `asked`, which must violate `safe`.
+  whose Need ignores `asked`, which must violate `safe` with a repeated post of the
+  answered key.
 * `run DRIVER NOKO_APP NOKO DIR`, each with a private HOME:
   * `instances`: the check makes `~/.noko/nokoapp/instances` (0700), and
     `noko instance create` makes `nightly` (user) and `team` (project) from the
     literal plan `daily`; `noko instance run` runs `nightly` once after `reload`.
     The driver prints both rows and, after Show, run 1 `completed`. It removes
-    `team`. Then `noko instance show` must say `NotFound` for `team`, and `nightly`
-    is unchanged.
+    `team`. Then `noko instance show` must exit 1 with no output and exactly
+    `noko: instance: NotFound revision=2` for `team`, and `nightly` is unchanged.
   * `stop`: the driver reserves and starts session 2 through
     `instances.execution_transact`, runs it with `runhost.pinned_execute` and does
     not settle it, which is what a CLI killed at the last moment leaves behind. It
@@ -869,8 +870,10 @@ from `tests/app_shell/check.py`.
     driver output must have `GATE_NAME` and not the marker.
   * `entry`: `noko-app --help` exits 0 and changes nothing below HOME.
 
-The driver refuses a HOME that is not below its scratch folder, as that of the
-shell does, and never opens a window.
+  * `session` and `records`: the shared controls of `noko-app-shell.md`, section 10.
+
+The driver refuses a HOME that is no private child of its scratch folder, as that
+of the shell does, and never opens a window.
 
 **Mutation controls** (`mutants.py`, through `tests/app_shell/harness.py`; a clean
 run of the kept test binaries before and after). Each fails exactly:

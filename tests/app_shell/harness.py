@@ -3,6 +3,7 @@ run, the kept test binaries, the checked tree snapshot and the pixel rule.
 tests/app_shell/harness_test.py holds its controls.
 """
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 import re
@@ -203,3 +204,88 @@ def close_to(got, want, what):
     require(len(got) == len(want) == 4
             and all(type(a) is int and 0 <= a <= 255 and abs(a - b) <= 1 for a, b in zip(got, want)),
             f"{what}: got {got}, want {want}")
+
+
+# Drivers (tests/app_shell/kit).
+
+def session_lines(configs):
+    """What kit.session_control prints for (grace_ms, visible) of each config."""
+    want = [{"home_without_memory": "Memory"}]
+    opened = ["open", "create", "start", "wait"]
+    for grace, visible in configs:
+        for fail, code, end, log, stopped, started in (
+                ("none", 0, "Stopped", opened + ["post", "stop", "model", "hub"], grace, visible),
+                ("open", 1, "Refused", ["open"], 0, False),
+                ("create", 1, "Refused", ["open", "create", "stop"], grace, False),
+                ("start", 1, "Refused", ["open", "create", "start", "stop", "hub"], grace, visible),
+                # Nothing is posted without the first snapshot.
+                ("wait", 1, "Stopped", opened + ["stop", "model", "hub"], grace, visible),
+                ("post", 1, "Stopped", opened + ["post", "stop", "model", "hub"], grace, visible),
+                # A worker that did not stop keeps the model and the hub.
+                ("stuck", 1, "Stuck", opened + ["post", "stop"], grace, visible)):
+            want.append({"fail": fail, "code": code, "end": end, "log": log, "grace": stopped, "visible": started})
+    return want
+
+
+def trace(name, code, asked, grace, visible):
+    """What kit.traced writes for a session whose steps made the requests
+    `asked`, as (name, key), and ended with `code`."""
+    return {"trace": name, "code": code, "end": "Stopped",
+            "log": ["open", "create", "start", *[request for request, _ in asked], "stop", "model", "hub"],
+            "keys": [key for _, key in asked], "grace": grace, "visible": visible}
+
+
+def require_sessions(lines, configs):
+    equal(lines, session_lines(configs), "the session owner under refusals")
+
+
+def home_cases(base):
+    """(what, HOME) for every HOME a driver refuses, over fixtures below base;
+    also the scratch folder and the folder a link escapes to."""
+    def folder(path, mode=0o700):
+        path.mkdir(mode=mode)
+        os.chmod(path, mode)
+        return path
+
+    folder(base)
+    scratch = folder(base / "scratch")
+    folder(scratch / "home")
+    folder(scratch / "home" / "deeper")
+    folder(scratch / "open", 0o755)
+    folder(base / "scratch-sibling")
+    folder(base / "scratch-sibling" / "home")
+    outside = folder(base / "outside")
+    (scratch / "link").symlink_to(outside)
+    (scratch / "file").write_bytes(b"")
+    cases = [("a sibling with the same prefix", f"{base}/scratch-sibling/home"),
+             ("parent parts", f"{scratch}/home/../../outside"),
+             ("the parent", f"{scratch}/.."),
+             ("empty", ""),
+             ("the scratch folder", str(scratch)),
+             ("a trailing slash", f"{scratch}/"),
+             ("missing", f"{scratch}/none"),
+             ("an escaping link", f"{scratch}/link"),
+             ("open to others", f"{scratch}/open"),
+             ("a file", f"{scratch}/file"),
+             ("not a direct child", f"{scratch}/home/deeper")]
+    return cases, scratch, outside
+
+
+def require_contained(driver, mode, directory, run=subprocess.run):
+    """The driver refuses every HOME that is no private child of its scratch
+    folder, before it does anything, and runs its controls in one that is."""
+    base = Path(directory) / "contain"
+    cases, scratch, outside = home_cases(base)
+
+    def start(mode, home):
+        return run([str(driver), mode, str(scratch)], env={"PATH": "/usr/bin:/bin", "HOME": home, "TMPDIR": str(base)},
+                   cwd=base, stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
+
+    for what, home in cases:
+        r = start(mode, home)
+        require(r.returncode == 1 and r.stdout == b"" and r.stderr.startswith(b"driver: HOME refused: "),
+                f"HOME {what}: exit {r.returncode} {(r.stdout + r.stderr)[-2000:]!r}")
+    equal(list(outside.iterdir()), [], "the folder outside the scratch folder")
+    r = start("session", f"{scratch}/home")
+    require(r.returncode == 0, f"a private HOME: exit {r.returncode} {(r.stdout + r.stderr)[-2000:]!r}")
+    return [json.loads(line) for line in r.stdout.decode().splitlines()]

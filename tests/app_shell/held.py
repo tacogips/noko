@@ -1,0 +1,171 @@
+"""The end of a check that holds an offline agent behind a noko it started.
+
+The agent runs in a process group of its own. Nothing here signals that group or
+any recorded process number: after the agent has ended the number may belong to
+someone else. Only the noko this process started is signalled, and the exit of a
+recorded agent is only observed.
+
+`ending` is the shape every such check shares; `held_run` is the one for the
+agent of tests/direct_run/fake_claude.py, which appends each launch to a private
+ledger and ends itself after 30 seconds.
+"""
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import time
+
+# The longest wait for the noko this process started.
+REAP_LIMIT = 60
+# Past the 30 seconds after which the fixture ends itself.
+GONE_LIMIT = 60
+
+
+def alive(pid):
+    """Whether some process has this number. Signal 0 delivers nothing."""
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def gone_within(limit, pids, probe=alive, clock=time.monotonic, sleep=time.sleep):
+    """The numbers still in use after at most limit seconds."""
+    deadline = clock() + limit
+    while True:
+        pids = [pid for pid in pids if probe(pid)]
+        if not pids or clock() >= deadline:
+            return pids
+        sleep(0.02)
+
+
+class Run:
+    """What the body of one held run has seen. ready: the agent showed running."""
+    ready = False
+
+
+@contextmanager
+def ending(settle):
+    """Around the use of one held run. settle(passed, ready) ends it and returns
+    what could not be shown to have ended. Such a failure is never dropped, and
+    keeps the failure that led to it."""
+    run = Run()
+    try:
+        yield run
+    except BaseException as error:
+        problems = settle(False, run.ready)
+        if problems:
+            raise AssertionError(f"{type(error).__name__}: {error}; cleanup: {problems}") from error
+        raise
+    problems = settle(True, run.ready)
+    if problems:
+        raise AssertionError(f"cleanup: {problems}")
+
+
+def launches(ledger):
+    """The launch lines of a ledger, each with its LF; an absent ledger has none."""
+    try:
+        return Path(ledger).read_bytes().splitlines(keepends=True)
+    except FileNotFoundError:
+        return []
+
+
+def new_launches(ledger, before):
+    """(the process numbers of the complete launch records after the first
+    `before` lines, what is wrong with the record)."""
+    try:
+        lines = launches(ledger)
+    except OSError as error:
+        return [], [f"the ledger cannot be read: {error}"]
+    pids, faults = [], []
+    if len(lines) < before:
+        faults.append(f"the ledger lost lines: {len(lines)} of {before}")
+    for line in lines[before:]:
+        try:
+            if not line.endswith(b"\n"):
+                raise ValueError("a cut record")
+            row = json.loads(line)
+            pid = row.get("pid") if isinstance(row, dict) else None
+            # bool is an int to Python and no process number.
+            if type(pid) is not int or not 0 < pid <= 0x7fffffff:
+                raise ValueError("a launch without a process number")
+        except ValueError as error:
+            faults.append(f"the ledger cannot be read: {error}: {line!r}")
+        else:
+            pids.append(pid)
+    return pids, faults
+
+
+def reap(held, passed, limit=REAP_LIMIT):
+    """Ends the noko this process started. A passed body has asked it to end, so
+    it is only waited for; after a failure it is interrupted first, which also
+    ends its agent. Killing it is the last resort, for this child only. A signal
+    that cannot be sent is a problem of its own and never skips a wait."""
+    problems = []
+
+    def interrupt():
+        try:
+            held.send_signal(signal.SIGINT)
+        except OSError as error:
+            problems.append(f"the held noko was not interrupted: {error}")
+
+    def collected():
+        try:
+            held.wait(limit)
+        except (OSError, subprocess.TimeoutExpired) as error:
+            return error
+        return None
+
+    try:
+        if held.poll() is not None:
+            return problems
+    except OSError as error:
+        problems.append(f"the held noko cannot be asked for: {error}")
+    if not passed:
+        interrupt()
+    if collected() is None:
+        return problems
+    problems.append("the held noko did not end")
+    if passed:
+        interrupt()
+        if collected() is None:
+            return problems
+    # Our own child, not yet collected, so the number is still its own.
+    killed = True
+    try:
+        held.kill()
+    except OSError as error:
+        killed = False
+        problems.append(f"the held noko could not be killed: {error}")
+    error = collected()
+    if error is not None:
+        problems.append(f"the held noko was not reaped: {error}")
+    elif killed:
+        problems.append("the held noko was killed")
+    return problems
+
+
+def settle_launch(ledger, held, before, passed, ready, probe=alive, clock=time.monotonic, sleep=time.sleep):
+    """Ends one held run and returns what could not be shown to have ended.
+    before: the ledger lines of earlier, finished launches, which are left
+    alone."""
+    problems = reap(held, passed)
+    pids, faults = new_launches(ledger, before)
+    problems += faults
+    if (passed or ready) and not pids:
+        problems.append("no complete launch record of the held agent")
+    left = gone_within(GONE_LIMIT, pids, probe, clock, sleep)
+    if left:
+        problems.append(f"agent exit not observed: {left}")
+    return problems
+
+
+def held_run(ledger, held, before, **hooks):
+    """held: the Popen of the noko whose run launches one more agent after the
+    `before` lines that the ledger already has."""
+    return ending(lambda passed, ready: settle_launch(ledger, held, before, passed, ready, **hooks))

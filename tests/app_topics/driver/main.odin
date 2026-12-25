@@ -1,27 +1,28 @@
 #+build darwin
 // Driver of tests/app_topics/check.py. Every mode prints one JSON object per
 // line and judges nothing: the expected values are in check.py. No window is
-// ever shown, no menu is opened and HOME must lie below the given scratch
-// folder.
+// ever shown, no menu is opened and HOME must be a private folder directly in
+// the given scratch folder.
 //
-// usage: driver pixels|topics|empty SCRATCH
+// usage: driver pixels|topics|empty|session SCRATCH
 package main
 
 import "core:fmt"
 import "core:os"
-import "core:strings"
 import "core:sys/posix"
 import "core:time"
 
 import appmodel "../../../odin/appmodel"
 import topics_screen "../../../odin/appscreens/topics"
-import appservice "../../../odin/appservice"
 import appshell "../../../odin/appshell"
 import delegate "../../../odin/delegate"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
+import kit "../../app_shell/kit"
 
 WAIT :: 30 * time.Second
+// The live session: the periods of a visible window.
+LIVE :: kit.Config{grace_ms = 10_000, visible = true}
 
 main :: proc() {
 	os.exit(run(os.args[1:]))
@@ -33,14 +34,17 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|topics|empty SCRATCH")}
+	if len(args) != 2 {return fail("usage: driver pixels|topics|empty|session SCRATCH")}
 	home := string(posix.getenv("HOME"))
-	below := strings.concatenate({args[1], "/"}, context.temp_allocator)
-	if !strings.has_prefix(home, below) {return fail("HOME is not below the scratch folder")}
+	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
+		fmt.eprintfln("driver: HOME refused: %v", why)
+		return 1
+	}
 	switch args[0] {
 	case "pixels": return pixels()
 	case "topics": return topics(home)
 	case "empty": return empty(home)
+	case "session": return kit.session_control({LIVE}, home, args[1])
 	}
 	return fail("unknown mode")
 }
@@ -275,30 +279,20 @@ follow :: proc(hub: ^appmodel.Hub, model: ^appmodel.Model) -> int {
 	return 0
 }
 
-// Runs a real hub with the production store and hands the model to body.
-with_hub :: proc(home: string, body: proc(hub: ^appmodel.Hub, model: ^appmodel.Model) -> int) -> int {
-	supervisor, opened := appservice.open(posix.FD(-1), appservice.DEFAULT_TIMING, context.allocator)
-	if !opened {return fail("no supervisor")}
+// Runs a real hub with the production store and hands the session to body.
+with_hub :: proc(home: string, body: proc(s: ^kit.Session, user: rawptr) -> int) -> int {
 	sources := [?]appmodel.Source{topics_screen.SCREEN.source}
-	hub, made := appmodel.hub_create({home = home}, sources[:], context.allocator)
-	if !made {return fail("no hub")}
-	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {return fail("no worker")}
-	appmodel.hub_set_visible(hub, true)
-	model := appmodel.Model{hub = hub}
-	code := body(hub, &model)
-	// The process ends here: a worker that did not stop keeps the hub.
-	if !appservice.shutdown(supervisor, 10_000) {return fail("the worker did not stop")}
-	appmodel.model_destroy(&model)
-	appmodel.hub_destroy(hub)
+	code, _ := kit.session_run(kit.production(), LIVE, {home = home}, sources[:], body, nil)
 	return code
 }
 
 topics :: proc(home: string) -> int {
-	return with_hub(home, follow)
+	return with_hub(home, proc(s: ^kit.Session, user: rawptr) -> int {return follow(s.hub, &s.model)})
 }
 
 empty :: proc(home: string) -> int {
-	return with_hub(home, proc(hub: ^appmodel.Hub, model: ^appmodel.Model) -> int {
+	return with_hub(home, proc(s: ^kit.Session, user: rawptr) -> int {
+		model := &s.model
 		if !wait_until(model, proc(data: ^topics_screen.Data) -> bool {return true}) {
 			return fail("nothing was published")
 		}

@@ -980,7 +980,9 @@ are in `tests/app_runs/logfixture`, which only the tests import.
 
 * `model`: the five witnesses, 20 random traces, the replay, and two model mutants that
   must each violate `safe`: `r and t == 0 and not(h)` -> `r and not(h)` (a second
-  request) and `r and t == 0` -> `t == 0` (a request before the source is open).
+  request: the trace ends with two outstanding) and `r and t == 0` -> `t == 0` (a
+  request before the source is open: the trace ends with such a post). The verdict
+  is read strictly (`noko-app-shell.md`, section 10).
 * `source`: in the new packages no `flock`, `O_CREAT`, `.CREAT`, `.WRONLY`, `.RDWR`,
   `unlink`, `rename`, `mkdir`, `status_snapshot`, `pinned_cancel` or `vendor:`. In
   `view.odin` no `posix`, `core:time`, `native_now_ms`, `core:os`.
@@ -995,7 +997,9 @@ are in `tests/app_runs/logfixture`, which only the tests import.
   `daily`, run 2 `ask` finished with the output `answer`, run 3 `ask` held. The driver
   starts the hub with the sources of Runs, Timeline and Operations, waits (with a
   limit) for the first Timeline snapshot, which must have `run` 0, then posts keys and
-  prints JSON. Every outcome of `VERB_SHOW` must be 0. Expected:
+  prints JSON with the published run and attempt: run 1, output (1,1), run 2, outputs
+  (2,1) and (2,2), run 3, output (3,2). Every outcome of `VERB_SHOW` must be 0.
+  Expected:
   * run 1: step `a` Done; events reserve, dispatch, complete success with cause
     succeeded on the last one;
   * run 2: steps `a`, `q`, both Done; output of `a` not stored, of `q` the line
@@ -1005,13 +1009,17 @@ are in `tests/app_runs/logfixture`, which only the tests import.
   * the files of runs 1 and 2 are byte for byte the same afterwards. While the driver
     reads run 3, `noko session list` still says running and the process goes on.
 
-  Stop the held run with SIGINT at the end, and with `kill` in a `finally`.
+  Stop the held run with SIGINT at the end; `tests/app_shell/held.py` ends it after a
+  failure.
 * `run`, part `damaged`: a copy of run 2 with one changed byte in its result file: the
   output is `Damaged`. With one changed byte in the journal: the problem text, no data.
 * `run`, part `log`: a log of 3 good lines and 1 bad one, and an absent log.
 
-No part shows a window. The driver refuses a HOME that is not below its scratch folder,
-as `tests/app_shell/driver/main.odin:38-40` does.
+* `run`, parts `session` and `records`: the shared controls of
+  `noko-app-shell.md`, section 10.
+
+No part shows a window. The driver refuses a HOME that is no private child of its
+scratch folder (`tests/app_shell/kit`).
 
 ### 12.3 Mutation controls
 

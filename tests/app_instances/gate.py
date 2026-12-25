@@ -20,7 +20,8 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app_shell"))
 import check  # noqa: E402
-from check import Box, equal, private, quint, require, run_parts  # noqa: E402
+import harness  # noqa: E402
+from check import Box, equal, number, private, require, run_parts  # noqa: E402
 
 check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
                        ["detail_run", "answered_waits_run", "stale_run", "back_and_forth_run", "full_hub_run"])
@@ -29,6 +30,19 @@ check.MODELS["ask"] = ("odin/appscreens/fence/ask.qnt",
 MARKER = "synthetic-private-value-7c1e"
 UPDATE = "mutation($i: JSON!) { updateWorkflowInstance(input: $i) }"
 READY_LIMIT = 60
+
+
+def reposts_answered_key(states):
+    last = states[-1]
+    return (last["post"] is True and last["ev"]["kind"] == "need"
+            and number(last["ev"]["key"]) == number(last["a"]["asked"]))
+
+
+def require_removed(result, revision):
+    """The one answer about an instance that was removed: its tombstone's
+    revision, which no key that was never made has."""
+    equal((result.returncode, result.stdout, result.stderr),
+          (1, b"", f"noko: instance: NotFound revision={revision}\n".encode()), "a removed instance")
 
 
 def model(replay, directory):
@@ -43,10 +57,7 @@ def model(replay, directory):
     equal(text.count(rule), 1, "the rule to replace")
     mutant = directory / "ask.qnt"
     mutant.write_text(text.replace(rule, "not(e.shown) }"))
-    broken = quint(directory, "run", str(mutant), "--invariant=safe", "--max-samples=20000", "--max-steps=30",
-                   "--seed=12345", "--backend", "rust", "--verbosity=1", check=False)
-    require(broken.returncode != 0 and b"violation" in (broken.stdout + broken.stderr).lower(),
-            "a repeated request was not found")
+    check.seeded(directory, mutant, reposts_answered_key)
     print("model: traces replayed and the repeated request violates safe", flush=True)
 
 
@@ -155,7 +166,7 @@ def instances_part(directory, driver, noko):
     ], "instances")
     require(b"GATE_NAME" in raw and MARKER.encode() not in raw, "a value of the environment was shown")
     gone = instance(box, noko, "show", store, "project", "--identity", "team", code=None)
-    require(gone.returncode != 0 and b"NotFound" in gone.stdout + gone.stderr, f"team: {gone.stderr!r}")
+    require_removed(gone, 2)  # made at revision 1
     after = instance(box, noko, "show", store, "user", "--identity", "nightly").stdout
     equal(after, before, "nightly")
     print("instances: listed, shown and removed", flush=True)
@@ -269,6 +280,44 @@ def workers_part(directory, driver, noko):
     print("workers: changed, started and stopped; read only, absent and silent servers", flush=True)
 
 
+# What the driver's records mode prints: each builder's refused requests for
+# memory, then its whole record.
+RECORDS = [
+    {"builder": "rows", "refused": 1},
+    {"profile": "default", "folder": "Ready", "rows": [row("user", "nightly", "Nightly", 2)]},
+    {"builder": "detail", "refused": 1},
+    detail("GATE_NAME", [(1, "completed")], 1),
+    {"builder": "profiles", "refused": 1},
+    {"step": "used", "state": "Ready", "active": "work", "names": ["default", "work"], "has_settings": True,
+     "color": "Dark"},
+    {"builder": "store path", "refused": 1},
+    {"builder": "run folder", "refused": 2},
+    {"folder": "/synthetic/store/run-12"},
+    {"builder": "serialization", "refused": 1},
+]
+
+
+# Then the steps with a dependent request on a session with fake effects: show
+# after the rows, remove after the details and use after the profiles. A refused
+# place writes no byte of its line and makes no request that depends on it.
+def steps_expected():
+    rows, shown, used = RECORDS[1], RECORDS[3], RECORDS[5]
+    show, remove, use = ("show", 1), ("remove", 2), ("use", 3)
+
+    def ended(name, code, *asked):
+        return harness.trace(name, code, asked, 10_000, True)
+
+    return [ended("rows array", 1), ended("rows line", 1),
+            rows, ended("runs array", 1, show), rows, ended("detail line", 1, show),
+            rows, shown, ended("names array", 1, show, remove), rows, shown, ended("profiles line", 1, show, remove),
+            rows, shown, used, ended("nothing refused", 0, show, remove, use)]
+
+
+def records_part(directory, driver):
+    lines, _ = drive(Box(directory, "records"), driver, "records")
+    equal(lines, RECORDS + steps_expected(), "records and steps under refused memory")
+
+
 def entry_part(directory, noko_app):
     box = Box(directory, "entry")
     out = box.run(noko_app, "--help").stdout
@@ -287,6 +336,9 @@ def run(driver, noko_app, noko, directory):
         "profiles": lambda: profiles_part(directory, driver, noko),
         "workers": lambda: workers_part(directory, driver, noko),
         "entry": lambda: entry_part(directory, noko_app),
+        "records": lambda: records_part(directory, driver),
+        "session": lambda: harness.require_sessions(
+            harness.require_contained(driver, "instances", directory), [(10_000, True), (3000, True)]),
     }
     run_parts("app instances", parts)
 

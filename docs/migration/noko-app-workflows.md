@@ -683,11 +683,17 @@ literal JSON and literal definitions
   8. In a fourth HOME another package is installed and one of its files changed
      afterwards. Installing `app` gives `Done` with "Installed app 1.0.0 and 1
      package it needs. store committed; database not synced: package digest
-     mismatch", and `noko package run app --scope user` refuses. The Installed part
+     mismatch", and `noko package run app --scope user` refuses with exit 1, no
+     output and exactly the `noko package sync` hint. The Installed part
      then reports "package digest mismatch" too. So the check of
      the scope is not a stub that always accepts.
 * `busy`: Python holds `flock` on `catalog.lock`; the driver reports the busy text
   and shows the rows after the lock is gone.
+* The driver reports the graph of `wave` only when the shown graph has the key and
+  the version of the `wave` row. `records` feeds it another workflow's graph with
+  the same layers, a stale version and the asked one.
+* `session`, and the HOME rule that replaces "below its scratch folder": the shared
+  controls of `noko-app-shell.md`, section 10.
 
 **Mutation controls** (`mutants.py`): each fails exactly the named tests, with a
 clean run before and after.

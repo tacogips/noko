@@ -1,28 +1,30 @@
 #+build darwin
 // Driver of tests/app_shell/check.py. Every mode prints one JSON object per line
 // and judges nothing: the expected values are in check.py. No window is ever
-// shown, no menu is opened and HOME must lie below the given scratch folder.
+// shown, no menu is opened and HOME must be a private folder directly in the given
+// scratch folder.
 //
-// usage: driver pixels|native|status|runs SCRATCH
+// usage: driver pixels|native|status|runs|session SCRATCH
 package main
 
 import "core:fmt"
 import "core:os"
-import "core:strings"
 import "core:sys/posix"
 import "core:time"
 
 import appmodel "../../../odin/appmodel"
 import runs_screen "../../../odin/appscreens/runs"
-import appservice "../../../odin/appservice"
 import appshell "../../../odin/appshell"
 import runhome "../../../odin/runhome"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import status_item "../../../vendor/emaki/odin/gekko/status_item"
 import ui "../../../vendor/emaki/odin/gekko/ui"
 import window "../../../vendor/emaki/odin/gekko/window"
+import kit "../kit"
 
 WAIT :: 30 * time.Second
+// The live session of runs: the periods of a hidden window.
+LIVE :: kit.Config{grace_ms = 10_000, visible = false}
 
 main :: proc() {
 	os.exit(run(os.args[1:]))
@@ -34,15 +36,18 @@ fail :: proc(why: string) -> int {
 }
 
 run :: proc(args: []string) -> int {
-	if len(args) != 2 {return fail("usage: driver pixels|native|status|runs SCRATCH")}
+	if len(args) != 2 {return fail("usage: driver pixels|native|status|runs|session SCRATCH")}
 	home := string(posix.getenv("HOME"))
-	below := strings.concatenate({args[1], "/"}, context.temp_allocator)
-	if !strings.has_prefix(home, below) {return fail("HOME is not below the scratch folder")}
+	if why := kit.check_home(home, args[1], context.temp_allocator); why != .None {
+		fmt.eprintfln("driver: HOME refused: %v", why)
+		return 1
+	}
 	switch args[0] {
 	case "pixels": return pixels()
 	case "native": return native()
 	case "status": return status()
 	case "runs": return runs(home)
+	case "session": return kit.session_control({LIVE}, home, args[1])
 	}
 	return fail("unknown mode")
 }
@@ -380,17 +385,8 @@ follow :: proc(hub: ^appmodel.Hub, model: ^appmodel.Model) -> int {
 }
 
 runs :: proc(home: string) -> int {
-	supervisor, opened := appservice.open(posix.FD(-1), appservice.DEFAULT_TIMING, context.allocator)
-	if !opened {return fail("no supervisor")}
 	sources := [?]appmodel.Source{runs_screen.SCREEN.source}
-	hub, made := appmodel.hub_create({home = home}, sources[:], context.allocator)
-	if !made {return fail("no hub")}
-	if appservice.spawn(supervisor, appmodel.hub_service(hub)) != .None {return fail("no worker")}
-	model := appmodel.Model{hub = hub}
-	code := follow(hub, &model)
-	// The process ends here: a worker that did not stop keeps the hub.
-	if !appservice.shutdown(supervisor, 10_000) {return fail("the worker did not stop")}
-	appmodel.model_destroy(&model)
-	appmodel.hub_destroy(hub)
+	body :: proc(s: ^kit.Session, user: rawptr) -> int {return follow(s.hub, &s.model)}
+	code, _ := kit.session_run(kit.production(), LIVE, {home = home}, sources[:], body, nil)
 	return code
 }
