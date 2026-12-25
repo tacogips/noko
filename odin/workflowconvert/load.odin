@@ -58,6 +58,7 @@ State :: struct {
 Stats :: struct {
 	index_builds, index_inserts: int,
 	classified, digits:          int,
+	step_requests:               int, // backing requests for the memory of single steps
 }
 
 // The member of an object, or nil. The pointer lives until the object grows.

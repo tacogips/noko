@@ -212,7 +212,7 @@ family :: proc(count: int) -> ([]Source, []File) {
 children_share_one_working_tree :: proc(t: ^testing.T) {
 	// limit bounds what is live on scratch, result_limit all that is ever asked
 	// of the result arena. The two are never added.
-	measure :: proc(t: ^testing.T, count, limit, result_limit: int) -> (peak, requested: int, converted: bool) {
+	measure :: proc(t: ^testing.T, count, limit, result_limit: int) -> (peak, requested, requests: int, converted: bool) {
 		arena: virtual.Arena
 		defer virtual.arena_destroy(&arena)
 		live := Live{sizes = make(map[rawptr]int, 16, runtime.heap_allocator()), limit = limit}
@@ -225,7 +225,7 @@ children_share_one_working_tree :: proc(t: ^testing.T) {
 		testing.expect_value(t, live.live, 0)
 		if !ok {
 			testing.expect_value(t, len(results), 0)
-			return live.peak, kept.used, false
+			return live.peak, kept.used, live.requests, false
 		}
 		testing.expect_value(t, len(results), count)
 		// Read after every working tree was returned and overwritten.
@@ -235,20 +235,23 @@ children_share_one_working_tree :: proc(t: ^testing.T) {
 			testing.expect(t, contains(result.bytes, fmt.tprintf(`"value": "Keep new%d of c%d.\n\nInput:\n"`, i + 1, i + 1)))
 			testing.expect(t, has_code(result.notes, .Result_Limit))
 		}
-		return live.peak, kept.used, true
+		return live.peak, kept.used, live.requests, true
 	}
 	TREE :: 20000 * size_of(Node)
-	one, one_kept, ok := measure(t, 1, max(int), max(int))
+	one, one_kept, one_requests, ok := measure(t, 1, max(int), max(int))
 	testing.expect(t, ok)
 	testing.expect(t, one > TREE)
 	// Fifteen more sources, reports and documents fit in two trees. A tree kept
 	// for each of them would need fifteen.
-	many_kept: int
-	_, many_kept, ok = measure(t, 16, one + one / 2, one_kept + 2 * TREE)
+	many_kept, many_requests: int
+	_, many_kept, many_requests, ok = measure(t, 16, one + one / 2, one_kept + 2 * TREE)
 	testing.expect(t, ok, "a tree per child")
+	// Tracking a block costs no request, so requests grow with the children
+	// alone. A list that doubles under longer ids costs a few more.
+	testing.expect(t, many_requests <= 16 * one_requests + 16)
 	testing.expect(t, many_kept - one_kept <= 2 * TREE)
 	// Less than one tree: nothing is published.
-	_, _, ok = measure(t, 2, TREE / 2, max(int))
+	_, _, _, ok = measure(t, 2, TREE / 2, max(int))
 	testing.expect(t, !ok)
 }
 

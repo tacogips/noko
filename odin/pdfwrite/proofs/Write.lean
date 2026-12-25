@@ -70,6 +70,21 @@ theorem charge_over (cap used : Nat) (h : used ≤ cap) : charge cap used (cap -
   unfold charge
   rw [if_neg (by omega)]
 
+-- One search of `charge_scan` in subset.odin costs its pairs and one.
+def scanCost (pairs : Nat) : Nat := pairs + 1
+
+theorem scan_admitted_exact (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
+    charge cap (cap - scanCost pairs) (scanCost pairs) = some cap := by
+  unfold charge
+  rw [if_pos ⟨Nat.sub_le _ _, by omega⟩]
+  congr 1
+  omega
+
+theorem scan_refused_one_short (cap pairs : Nat) (h : scanCost pairs ≤ cap) :
+    charge cap (cap - scanCost pairs + 1) (scanCost pairs) = none := by
+  unfold charge
+  rw [if_neg (by unfold scanCost at *; omega)]
+
 -- The member spans of `open_object_stream` in source.odin: offsets increase
 -- and stay below the body length, and each span ends at the next offset.
 def spans : List Nat → Nat → List (Nat × Nat)

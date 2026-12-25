@@ -535,6 +535,7 @@ oversized_node_lists_read_no_payload :: proc(t: ^testing.T) {
 Live :: struct {
 	sizes:             map[rawptr]int,
 	live, peak, limit: int,
+	requests:          int, // allocations and resizes asked for
 }
 
 @(private)
@@ -551,6 +552,7 @@ live_proc :: proc(
 	held := l.sizes[old_memory] if old_memory != nil else 0
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		l.requests += 1
 		if size - held > l.limit - l.live {
 			return nil, .Out_Of_Memory
 		}

@@ -238,9 +238,9 @@ judge_one :: proc(s: ^State, index: int, repeated: bool) -> (result: Result) {
 }
 
 // Copies findings out of the memory of one workflow. Equal texts are copied
-// once. One slot stays free for the finding a failed publication adds.
+// once. spare slots stay free: a publication that fails adds one refusal.
 @(private)
-keep_findings :: proc(kept: ^map[string]string, findings: []Finding, a: mem.Allocator) -> [dynamic]Finding {
+keep_findings :: proc(kept: ^map[string]string, findings: []Finding, spare: int, a: mem.Allocator) -> [dynamic]Finding {
 	keep :: proc(kept: ^map[string]string, text: string, a: mem.Allocator) -> string {
 		if text == "" {
 			return ""
@@ -252,7 +252,7 @@ keep_findings :: proc(kept: ^map[string]string, findings: []Finding, a: mem.Allo
 		kept[text] = copy_of
 		return copy_of
 	}
-	out := make([dynamic]Finding, 0, len(findings) + 1, a)
+	out := make([dynamic]Finding, 0, len(findings) + spare, a)
 	for f in findings {
 		append(&out, Finding{f.code, keep(kept, f.where_, a), keep(kept, f.field, a), keep(kept, f.detail, a)})
 	}
@@ -274,10 +274,13 @@ convert_one :: proc(s: ^State, index: int, repeated: bool) -> (result: Result) {
 	judged := judge_one(s, index, repeated)
 	s.a, s.watched = arena, arena_watch
 	if !watch.failed {
-		kept := make(map[string]string, 16, temporary)
+		// Allocated by the first text that is kept.
+		kept: map[string]string
+		kept.allocator = temporary
 		result.source, result.id = judged.source, judged.id
-		result.notes = keep_findings(&kept, judged.notes[:], arena)
-		result.refusals = keep_findings(&kept, judged.refusals[:], arena)
+		result.notes = keep_findings(&kept, judged.notes[:], 0, arena)
+		// Only a result with bytes can fail to be published.
+		result.refusals = keep_findings(&kept, judged.refusals[:], 1 if judged.bytes != nil else 0, arena)
 		if judged.bytes != nil {
 			owned, err := make([]u8, len(judged.bytes), arena)
 			if err == nil {

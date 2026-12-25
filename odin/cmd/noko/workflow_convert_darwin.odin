@@ -22,8 +22,25 @@ NO_MEMORY :: "not enough memory"
 @(private = "file")
 TOO_MANY_SOURCES :: "workflow convert accepts at most 256 sources"
 
+// What discovery is about to do, or has done, with one handle or entry.
+@(private)
+Discovery_Step :: enum {
+	Lookup, // an entry is about to be inspected
+	Open, // a directory is about to be opened
+	Acquired, // a descriptor of discovery's own is now held
+	Released, // and now closed
+}
+
+// Told every step; nil in the command.
+@(private)
+Discovery_Observer :: struct {
+	// lifetime: ctx is borrowed for the discovery call only, as is name.
+	ctx:  rawptr,
+	step: proc(ctx: rawptr, step: Discovery_Step, name: cstring),
+}
+
 // The three lists of one call, in step. top is the descriptor of "/".
-@(private = "file")
+@(private)
 Convert_Host :: struct {
 	sources:     [dynamic]wc.Source,
 	definitions: [dynamic]string, // the definition file of each source
@@ -31,11 +48,40 @@ Convert_Host :: struct {
 	// The directory arguments, which --dir must not touch.
 	trees:       [dynamic]Identity,
 	top:         i32,
+	observer:    Discovery_Observer,
+}
+
+// Empty lists with room for every source, all in a. ok is false when that
+// could not be had.
+@(private)
+convert_host_make :: proc(a: mem.Allocator) -> (host: Convert_Host, ok: bool) {
+	sources, sources_error := make([dynamic]wc.Source, 0, wc.MAX_SOURCES, a)
+	definitions, definitions_error := make([dynamic]string, 0, wc.MAX_SOURCES, a)
+	folders, folders_error := make([dynamic]string, 0, wc.MAX_SOURCES, a)
+	if sources_error != nil || definitions_error != nil || folders_error != nil {
+		return {}, false
+	}
+	return {sources = sources, definitions = definitions, folders = folders, trees = make([dynamic]Identity, a), top = -1}, true
+}
+
+@(private = "file")
+observe :: proc(h: ^Convert_Host, step: Discovery_Step, name: cstring) {
+	if h.observer.step != nil {
+		h.observer.step(h.observer.ctx, step, name)
+	}
+}
+
+// A diagnostic, or the fixed one when it cannot be built: an empty text would
+// read as success.
+@(private = "file")
+said :: proc(a: mem.Allocator, parts: ..string) -> string {
+	text, err := strings.concatenate(parts, a)
+	return text if err == nil && text != "" else NO_MEMORY
 }
 
 @(private = "file")
 cannot :: proc(path: string, a: mem.Allocator) -> string {
-	return strings.concatenate({"cannot inspect '", path, "'"}, a)
+	return said(a, "cannot inspect '", path, "'")
 }
 
 @(private = "file")
@@ -48,16 +94,23 @@ add :: proc(h: ^Convert_Host, source: wc.Source, definition, folder: string) -> 
 			}
 		}
 	}
+	// A join that failed leaves no path; it is never registered.
+	if !absolute(definition) {
+		return NO_MEMORY
+	}
 	if len(h.sources) >= wc.MAX_SOURCES {
 		return TOO_MANY_SOURCES
 	}
-	_, first := append(&h.sources, source)
-	_, second := append(&h.definitions, definition)
-	_, third := append(&h.folders, folder)
-	if first != nil || second != nil || third != nil {
-		return NO_MEMORY
-	}
+	// All three have room for every source, so they stay in step.
+	append(&h.sources, source)
+	append(&h.definitions, definition)
+	append(&h.folders, folder)
 	return ""
+}
+
+@(private = "file")
+absolute :: proc "contextless" (path: string) -> bool {
+	return len(path) > 0 && path[0] == '/'
 }
 
 // The definition names that are refused and not skipped.
@@ -68,15 +121,19 @@ OTHER_FORMATS := [3]cstring{"workflow.yaml", "workflow.yml", "workflow.toml"}
 // no definition of any format.
 @(private = "file")
 add_bundle :: proc(h: ^Convert_Host, fd: i32, path: string, only_base: bool, a: mem.Allocator) -> (bundled: bool, diagnostic: string) {
+	observe(h, .Lookup, "workflow.json")
 	mode, ok := entry_mode(fd, "workflow.json")
 	if !ok {
 		return false, cannot(path, a)
 	}
 	if posix.S_ISLNK(mode) {
-		return false, strings.concatenate({"convert directory contains symlink: ", path, "/workflow.json"}, a)
+		return false, said(a, "convert directory contains symlink: ", path, "/workflow.json")
 	}
 	if posix.S_ISREG(mode) {
-		definition := strings.concatenate({path, "/workflow.json"}, a)
+		definition, join_error := strings.concatenate({path, "/workflow.json"}, a)
+		if join_error != nil {
+			return true, NO_MEMORY
+		}
 		return true, add(h, {name = path, bundle = true, only_base = only_base}, definition, path)
 	}
 	for name in OTHER_FORMATS {
@@ -91,33 +148,49 @@ add_bundle :: proc(h: ^Convert_Host, fd: i32, path: string, only_base: bool, a: 
 	return false, ""
 }
 
-// The sources of one argument, in byte order. Nothing is written.
+// The sources of one argument, in byte order. Nothing is written. watch is the
+// allocator of the whole walk: nothing a failed request left empty is used.
 @(private = "file")
-discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, a: mem.Allocator) -> (diagnostic: string) {
+discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch: ^Convert_Watch) -> (diagnostic: string) {
+	a := mem.Allocator{convert_watch_proc, watch}
 	parent, leaf, opened := open_leaf_parent(path, a)
 	if !opened {
 		return cannot(path, a)
 	}
-	defer _ = posix.close(posix.FD(parent))
+	observe(h, .Acquired, "")
+	defer {
+		_ = posix.close(posix.FD(parent))
+		observe(h, .Released, "")
+	}
+	// The parent can be open with a leaf that could not be copied.
+	if watch.failed {
+		return NO_MEMORY
+	}
+	observe(h, .Lookup, leaf)
 	st: posix.stat_t
 	if posix.fstatat(posix.FD(parent), leaf, &st, {.SYMLINK_NOFOLLOW}) != .OK {
 		return cannot(path, a)
 	}
 	if posix.S_ISLNK(st.st_mode) {
-		return strings.concatenate({"convert path must not be a symlink: ", path}, a)
+		return said(a, "convert path must not be a symlink: ", path)
 	}
 	if posix.S_ISREG(st.st_mode) {
 		unsupported := workflowcli.import_name(string(leaf)) == .Unsupported
 		return add(h, {name = path, unsupported = unsupported, only_base = only_base}, path, "")
 	}
 	if !posix.S_ISDIR(st.st_mode) {
-		return strings.concatenate({"convert path is neither a file nor a directory: ", path}, a)
+		return said(a, "convert path is neither a file nor a directory: ", path)
 	}
+	observe(h, .Open, leaf)
 	fd := i32(posix.openat(posix.FD(parent), leaf, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 	if fd < 0 {
 		return cannot(path, a)
 	}
-	defer _ = posix.close(posix.FD(fd))
+	observe(h, .Acquired, "")
+	defer {
+		_ = posix.close(posix.FD(fd))
+		observe(h, .Released, "")
+	}
 	held: posix.stat_t
 	if posix.fstat(posix.FD(fd), &held) != .OK {
 		return cannot(path, a)
@@ -130,20 +203,31 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, a: me
 		return refused
 	}
 	names, listed := entry_names(fd, a)
+	// A name that could not be copied is listed empty.
+	if watch.failed {
+		return NO_MEMORY
+	}
 	if !listed {
 		return cannot(path, a)
 	}
 	found := 0
 	for name in names {
-		full := strings.concatenate({path, "/", name}, a)
-		c_name := strings.clone_to_cstring(name, a)
+		full, join_error := strings.concatenate({path, "/", name}, a)
+		if join_error != nil {
+			return NO_MEMORY
+		}
+		c_name, clone_error := strings.clone_to_cstring(name, a)
+		if clone_error != nil {
+			return NO_MEMORY
+		}
+		observe(h, .Lookup, c_name)
 		mode, ok := entry_mode(fd, c_name)
 		if !ok {
 			return cannot(full, a)
 		}
 		switch {
 		case posix.S_ISLNK(mode):
-			return strings.concatenate({"convert directory contains symlink: ", full}, a)
+			return said(a, "convert directory contains symlink: ", full)
 		case posix.S_ISREG(mode):
 			kind := workflowcli.import_name(name)
 			if kind == .Ignored {
@@ -154,12 +238,15 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, a: me
 			}
 		case posix.S_ISDIR(mode):
 			// The child is closed before the next one is opened.
+			observe(h, .Open, c_name)
 			child := i32(posix.openat(posix.FD(fd), c_name, {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {}))
 			if child < 0 {
 				return cannot(full, a)
 			}
+			observe(h, .Acquired, "")
 			inner, inner_refused := add_bundle(h, child, full, only_base, a)
 			_ = posix.close(posix.FD(child))
+			observe(h, .Released, "")
 			if inner_refused != "" {
 				return inner_refused
 			}
@@ -172,7 +259,7 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, a: me
 		found += 1
 	}
 	if found == 0 {
-		return strings.concatenate({"no workflow files or bundles found in '", path, "'"}, a)
+		return said(a, "no workflow files or bundles found in '", path, "'")
 	}
 	return ""
 }
@@ -188,6 +275,9 @@ read_source :: proc(data: rawptr, source: int, path: string, limit: int, a: mem.
 			return nil, .Out_Of_Memory
 		}
 		full = joined
+	}
+	if !absolute(full) {
+		return nil, .Unreadable
 	}
 	// read_input_file takes 1 MiB for each read, so it must not use the arena.
 	heap := runtime.heap_allocator()
@@ -316,6 +406,30 @@ Convert_Work :: struct {
 	a:    mem.Allocator,
 }
 
+// Adds the sources of every argument to h, which convert_host_make made. status
+// is 0, or 1 with the diagnostic; nothing is written either way.
+@(private)
+convert_discover :: proc(h: ^Convert_Host, arguments: []Convert_Argument, a: mem.Allocator) -> (status: int, diagnostic: string) {
+	// The joins and the shared path helpers drop allocation errors, so discovery
+	// runs over a watch and one failed request ends the call.
+	// lifetime: watch lives in this frame and only the walk, which is over before
+	// it ends, allocates through it. What that returns are plain strings.
+	watch := Convert_Watch{backing = a}
+	for argument in arguments {
+		if !argument.valid {
+			return 1, cannot(argument.given, a)
+		}
+		refused := discover_argument(h, argument.path, argument.base, &watch)
+		if watch.failed {
+			return 1, NO_MEMORY
+		}
+		if refused != "" {
+			return 1, refused
+		}
+	}
+	return 0, ""
+}
+
 // Discovery, the destination check, conversion and publication. ctx is the
 // Convert_Work in the frame of convert_run.
 @(private = "file")
@@ -324,20 +438,12 @@ convert_prepared :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: in
 	a := work.a
 	output := prepared.output
 
-	h := Convert_Host{
-		sources     = make([dynamic]wc.Source, a),
-		definitions = make([dynamic]string, a),
-		folders     = make([dynamic]string, a),
-		trees       = make([dynamic]Identity, a),
-		top         = -1,
+	h, made := convert_host_make(a)
+	if !made {
+		return 1, NO_MEMORY
 	}
-	for argument in prepared.arguments {
-		if !argument.valid {
-			return 1, cannot(argument.given, a)
-		}
-		if refused := discover_argument(&h, argument.path, argument.base, a); refused != "" {
-			return 1, refused
-		}
+	if status, diagnostic = convert_discover(&h, prepared.arguments, a); status != 0 {
+		return
 	}
 	// Discovery only reads, so this is still before any effect. The verified
 	// parent, or directory, stays open until the files are written.
@@ -350,8 +456,8 @@ convert_prepared :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: in
 		case .Inside:
 			return 2, CONVERT_OUTSIDE
 		case .Failed:
-			return 1, strings.concatenate({"cannot create directory '", output, "'"}, a)
-		case .Untrusted, .Ok:
+			return 1, said(a, "cannot create directory '", output, "'")
+		case .Untrusted, .Unconfirmed, .Ok:
 			// Custody is checked when the files are about to be written.
 		}
 	}

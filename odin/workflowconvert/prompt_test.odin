@@ -109,10 +109,32 @@ chained :: proc(t: ^testing.T, arena: ^virtual.Arena, count: int, payload: strin
 	defer delete(live.sizes)
 	results, ok := convert_measured({bundle("/w")}, {data = &table, read = table_read},
 		virtual.arena_allocator(arena), {live_proc, &live}, stats)
+	testing.expect_value(t, live.live, 0)
 	if !testing.expect(t, ok) || !testing.expect_value(t, len(results), 1) {
 		return {}
 	}
 	return results[0]
+}
+
+@(test)
+only_a_step_that_names_a_variable_takes_step_memory :: proc(t: ^testing.T) {
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	// The compiler's own buffers are most of the peak.
+	LIMIT :: 64 << 20
+	for count in ([2]int{1, 127}) {
+		stats: Stats
+		result := chained(t, &arena, count, `{"prompt":"Go."}`, &stats, LIMIT)
+		testing.expect_value(t, len(result.refusals), 0)
+		testing.expect(t, len(result.bytes) > 0)
+		testing.expect_value(t, stats.step_requests, 0)
+
+		// The control: one map for each step, and nothing that grows with them.
+		stats = {}
+		result = chained(t, &arena, count, `{"prompt":"{{v}}","variables":{"v":"x"}}`, &stats, LIMIT)
+		testing.expect_value(t, len(result.refusals), 0)
+		testing.expect_value(t, stats.step_requests, count)
+	}
 }
 
 // A payload with the given prompt and 1000 variables v0 to v999.
@@ -250,7 +272,7 @@ oversized_prompts_are_counted_without_being_kept :: proc(t: ^testing.T) {
 	testing.expect(t, contains(result.bytes, `"value": "s\n\np\n\nInput:\n"`))
 }
 
-// Fails one request only: the first one compose itself makes of a step's own
+// Fails one request only: the first one lookup itself makes of a step's own
 // memory, the map of reported names.
 @(private = "file")
 One_Failure :: struct {
@@ -263,7 +285,7 @@ one_failure_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment
 	f := (^One_Failure)(data)
 	#partial switch mode {
 	case .Alloc, .Alloc_Non_Zeroed:
-		if !f.fired && loc.procedure == "compose" && strings.has_suffix(loc.file_path, "prompt.odin") {
+		if !f.fired && loc.procedure == "lookup" && strings.has_suffix(loc.file_path, "prompt.odin") {
 			f.fired = true
 			return nil, .Out_Of_Memory
 		}

@@ -33,6 +33,7 @@ MAX_TOTAL_BYTES  :: 4 << 30
 MAX_PROBES       :: 1 << 26 // dictionary pairs scanned to classify annotations
 MAX_FORM_VISITS  :: 1 << 25 // form field references scheduled or examined
 MAX_HOPS         :: 1 << 27 // steps followed from destinations
+MAX_DEST_PROBES  :: 1 << 27 // dictionary pairs compared to read a destination or action
 
 Status :: enum u8 {
 	Ok,
@@ -73,6 +74,7 @@ code_of :: proc "contextless" (f: Failure) -> string {
 Budget :: struct {
 	nodes, decoded, slots, entries, written: u64,
 	probes, form, key_bytes, hops: u64, // key_bytes: of destination keys, to MAX_DECODED
+	dest_probes: u64, // apart from probes, which count annotations only
 	part_cap: u64,
 }
 

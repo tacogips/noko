@@ -37,6 +37,14 @@ Identity :: struct {
 	device, inode: u64,
 }
 
+// What became of a mkdir.
+@(private)
+Convert_Made :: enum u8 {
+	Failed,
+	Created,
+	Existing, // somebody else made the name first
+}
+
 // The system calls of a publication, replaceable in package tests.
 @(private)
 Convert_Io :: struct {
@@ -48,8 +56,7 @@ Convert_Io :: struct {
 	entry:    proc(ctx: rawptr, dir: i32, name: cstring) -> (Identity, bool),
 	// Whether only the caller can change the names in the directory.
 	custody:  proc(ctx: rawptr, fd: i32) -> bool,
-	// true when the directory was made or already exists.
-	make_dir: proc(ctx: rawptr, dir: i32, name: cstring) -> bool,
+	make_dir: proc(ctx: rawptr, dir: i32, name: cstring) -> Convert_Made,
 	close:    proc(ctx: rawptr, fd: i32) -> bool,
 	nonce:    proc(ctx: rawptr, dst: []u8),
 	// Exclusive create for writing, private, links refused.
@@ -96,8 +103,11 @@ host_custody :: proc(ctx: rawptr, fd: i32) -> bool {
 }
 
 @(private = "file")
-host_make_dir :: proc(ctx: rawptr, dir: i32, name: cstring) -> bool {
-	return posix.mkdirat(posix.FD(dir), name, {.IRUSR, .IWUSR, .IXUSR}) == .OK || posix.errno() == .EEXIST
+host_make_dir :: proc(ctx: rawptr, dir: i32, name: cstring) -> Convert_Made {
+	if posix.mkdirat(posix.FD(dir), name, {.IRUSR, .IWUSR, .IXUSR}) == .OK {
+		return .Created
+	}
+	return .Existing if posix.errno() == .EEXIST else .Failed
 }
 
 @(private = "file")
@@ -177,6 +187,7 @@ Destination_Status :: enum u8 {
 	Inside, // a source folder or below one
 	Failed, // could not be verified, so nothing may be written
 	Untrusted, // others can change its names
+	Unconfirmed, // made, but its parent could not be synced
 }
 
 @(private = "file")
@@ -254,16 +265,23 @@ destination_open :: proc(io: Convert_Io, path: string, trees: []Identity, a: mem
 	return {parent = fd, dir = dir, leaf = leaf}, .Ok
 }
 
-// Creates a missing destination below the held parent. What is opened is
-// checked again, also when somebody else created it first. Ok only with custody
-// of the held directory, whoever made it.
+// Creates a missing destination below the held parent. A directory this call
+// made is confirmed by syncing that parent before anything is put into it. What
+// is opened is checked again, also when somebody else created it first. Ok only
+// with custody of the held directory, whoever made it.
 @(private = "file")
 destination_create :: proc(io: Convert_Io, d: ^Destination, trees: []Identity) -> Destination_Status {
 	if d.dir >= 0 {
 		return .Ok if io.custody(io.ctx, d.dir) else .Untrusted
 	}
-	if !io.make_dir(io.ctx, d.parent, d.leaf) {
+	switch io.make_dir(io.ctx, d.parent, d.leaf) {
+	case .Failed:
 		return .Failed
+	case .Created:
+		if io.sync(io.ctx, d.parent) != .NONE {
+			return .Unconfirmed
+		}
+	case .Existing:
 	}
 	dir, _ := io.open_dir(io.ctx, d.parent, d.leaf)
 	if dir < 0 {
@@ -428,14 +446,15 @@ convert_finish :: proc(
 ) -> (status: int, diagnostic: string) {
 	written := output != ""
 	planned: Planned
-	cannot_create, cannot_confirm: string
+	cannot_create, cannot_confirm, cannot_keep: string
 	if written {
 		ok: bool
 		planned, ok = plan_results(results, output, a)
-		create_error, confirm_error: mem.Allocator_Error
+		create_error, confirm_error, keep_error: mem.Allocator_Error
 		cannot_create, create_error = strings.concatenate({"cannot create directory '", output, "'"}, a)
 		cannot_confirm, confirm_error = strings.concatenate({"cannot confirm the files in ", output}, a)
-		if !ok || create_error != nil || confirm_error != nil {
+		cannot_keep, keep_error = strings.concatenate({"cannot confirm the new directory ", output}, a)
+		if !ok || create_error != nil || confirm_error != nil || keep_error != nil {
 			return 1, "not enough memory"
 		}
 	}
@@ -458,6 +477,8 @@ convert_finish :: proc(
 			return 1, cannot_create
 		case .Untrusted:
 			return 1, CONVERT_SHARED
+		case .Unconfirmed:
+			return 1, cannot_keep
 		case .Ok:
 		}
 		published := false

@@ -931,3 +931,154 @@ test_named_destinations_are_looked_up_once :: proc(t: ^testing.T) {
 	short.budget.key_bytes = MAX_DECODED - u64(len(long)) + 1
 	refused_part(t, &short, "destinations")
 }
+
+// Two pages with three links each. Every link goes through object 5, by the
+// entry `how` ("/A" for an action, "/Dest" for a destination dictionary).
+@(private = "file")
+shared_target_pdf :: proc(how, shared: string) -> []u8 {
+	link := fmt.tprintf("<< /Subtype /Link %s 5 0 R >>", how)
+	return build_pdf({
+		CATALOG,
+		PAGES_TWO,
+		"<< /Type /Page /Parent 2 0 R /Annots [6 0 R 7 0 R 8 0 R] >>",
+		"<< /Type /Page /Parent 2 0 R /Annots [9 0 R 10 0 R 11 0 R] >>",
+		shared,
+		link, link, link, link, link, link,
+	})
+}
+
+@(test)
+test_destination_searches_are_charged_per_link :: proc(t: ^testing.T) {
+	wide := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 100 {
+		fmt.sbprintf(&wide, " /K%d 0", i)
+	}
+	filler := strings.to_string(wide)
+	Case :: struct {
+		how, shared: string,
+		per_link:    u64, // probes of one link
+		last:        u64, // probes of its last search
+		kept:        [2]bool, // part one, part two
+	}
+	cases := []Case{
+		// 102 pairs: /S and /D are each searched once.
+		{"/A", strings.concatenate({"<< /S /GoTo /D [3 0 R /Fit]", filler, " >>"}, context.temp_allocator), 2 * 103, 103, {true, false}},
+		// No /D: the search that misses is charged too.
+		{"/A", strings.concatenate({"<< /S /GoTo", filler, " >>"}, context.temp_allocator), 2 * 102, 102, {true, true}},
+		// Repeated keys: the last wins, and every pair is charged.
+		{"/A", "<< /S /URI /D [4 0 R /Fit] /S /GoTo /D [3 0 R /Fit] >>", 2 * 5, 5, {true, false}},
+		// Not a GoTo action: /D is never searched.
+		{"/A", "<< /D [4 0 R /Fit] >>", 2, 2, {true, true}},
+		{"/Dest", strings.concatenate({"<< /D [3 0 R /Fit]", filler, " >>"}, context.temp_allocator), 102, 102, {true, false}},
+		{"/Dest", strings.concatenate({"<<", filler, " >>"}, context.temp_allocator), 101, 101, {true, true}},
+		{"/Dest", "<< /D [4 0 R /Fit] /D [3 0 R /Fit] >>", 3, 3, {true, false}},
+	}
+	for c in cases {
+		input := shared_target_pdf(c.how, c.shared)
+		entry := fmt.tprintf("%s ", c.how)
+		total := 2 * 3 * c.per_link
+		{
+			s: Session
+			defer session_close(&s)
+			testing.expect(t, session_open(&s, {input}) == nil)
+			s.budget.dest_probes = MAX_DEST_PROBES - total
+			for page in 0 ..< 2 {
+				out := part(t, &s, u32(page))
+				defer output_destroy(&out)
+				testing.expect_value(t, has(out.buf[:], entry), c.kept[page])
+				testing.expect_value(t, s.budget.dest_probes, MAX_DEST_PROBES - total + u64(page + 1) * 3 * c.per_link)
+			}
+			testing.expect_value(t, s.budget.probes, u64(2 * 3 * 3))
+		}
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {input}) == nil)
+		s.budget.dest_probes = MAX_DEST_PROBES - total + 1
+		first := part(t, &s, 0)
+		output_destroy(&first)
+		out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(1)})
+		defer output_destroy(&out)
+		expect_fault(t, f, .Limit, "destinations")
+		testing.expect_value(t, len(out.buf), 0)
+		// The last search did not fit and was not charged.
+		testing.expect_value(t, s.budget.dest_probes, MAX_DEST_PROBES + 1 - c.last)
+	}
+}
+
+// Every link is listed by both pages, so each part shows what became of it.
+@(test)
+test_names_and_strings_are_different_destinations :: proc(t: ^testing.T) {
+	Link :: struct {
+		entry: string,
+		// 0 leads to the old /Dests page, 1 to the name tree page, 2 is unknown.
+		table: int,
+	}
+	links := []Link{
+		{"/Dest /k", 0},
+		{"/Dest (k)", 1},
+		{"/Dest <6B>", 1},
+		{"/Dest /#6B", 0},
+		{"/A << /S /GoTo /D /k >>", 0},
+		{"/A << /S /GoTo /D (k) >>", 1},
+		{"/A << /S /GoTo /D <6b> >>", 1},
+		// Through an object that holds the key.
+		{"/Dest 30 0 R", 0},
+		{"/Dest 31 0 R", 1},
+		{"/Dest 30 0 R /Alias 2", 0},
+		{"/Dest 31 0 R /Alias 2", 1},
+		// Each spelling exists only in the other table.
+		{"/Dest /treeonly", 2},
+		{"/Dest (legacyonly)", 2},
+	}
+	for swapped in ([2]bool{false, true}) {
+		// The pages of the two tables, as object numbers.
+		legacy, tree := 3, 4
+		if swapped {
+			legacy, tree = 4, 3
+		}
+		objects := make([dynamic]string, context.temp_allocator)
+		refs := strings.builder_make(context.temp_allocator)
+		for i in 0 ..< len(links) {
+			fmt.sbprintf(&refs, "%d 0 R ", 5 + i)
+		}
+		page := fmt.tprintf("<< /Type /Page /Parent 2 0 R /Annots [%s] >>", strings.to_string(refs))
+		append(&objects,
+			fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Dests << /k [%d 0 R /Fit] /legacyonly [%d 0 R /Fit] >> " +
+				"/Names << /Dests << /Names [(k) [%d 0 R /Fit] (treeonly) [%d 0 R /Fit]] >> >> >>",
+				legacy, legacy, tree, tree),
+			PAGES_TWO, page, page)
+		for link, i in links {
+			append(&objects, fmt.tprintf("<< /Marker %d /Subtype /Link %s >>", i, link.entry))
+		}
+		for len(objects) < 29 {
+			append(&objects, "null")
+		}
+		append(&objects, "/k", "(k)")
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {build_pdf(objects[:])}) == nil)
+		for picked in 0 ..< 2 {
+			out := part(t, &s, u32(picked))
+			defer output_destroy(&out)
+			for link, i in links {
+				target := legacy if link.table == 0 else tree
+				kept := link.table == 2 || target == 3 + picked
+				head := fmt.tprintf("<< /Marker %d /Subtype /Link", i)
+				// A kept entry follows as written; references are renumbered.
+				if !kept {
+					removed := ""
+					if at := strings.index(link.entry, " /Alias"); at >= 0 {
+						removed = link.entry[at:]
+					}
+					testing.expectf(t, has(out.buf[:], fmt.tprintf("%s%s >>", head, removed)), "link %d, part %d", i, picked)
+				} else {
+					start := link.entry
+					if at := strings.index(link.entry, " 0 R"); at >= 0 && strings.has_prefix(link.entry, "/Dest ") {
+						start = "/Dest "
+					}
+					testing.expectf(t, has(out.buf[:], fmt.tprintf("%s %s", head, start)), "link %d, part %d", i, picked)
+				}
+			}
+		}
+	}
+}

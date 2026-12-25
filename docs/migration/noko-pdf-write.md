@@ -209,6 +209,8 @@ Work that repeated references can multiply is counted per command, over all part
 - dictionary pairs compared to classify a listed annotation (`MAX_PROBES`);
 - form field references: the roots, the kids scheduled and the kids examined when pruning (`MAX_FORM_VISITS`; the roots
   also fit `MAX_TREE_NODES`);
+- dictionary pairs compared to read a destination or GoTo action (`MAX_DEST_PROBES`, apart from the annotation count):
+  each search of `/S` or `/D` is charged the pairs of its dictionary plus one, so links that share one wide action pay each time;
 - destination steps (`MAX_HOPS`) and the bytes of destination keys decoded (`MAX_DECODED`). A key held by an indirect
   object is decoded once per input and the place its name leads to is kept with that object; whether a part includes that
   page is decided per part. An input without names decodes nothing.
@@ -303,7 +305,8 @@ A widget or field (`/Subtype /Widget` or `/FT`) that no page lists but whose `/P
 A field shared by a kept and a removed page stays with its value, as in Rust.
 
 *Destinations.* `target(source, node)` follows at most 32 references: an array gives the page of its first element; a dictionary continues at `/D`; a name or string is looked up. The answer is `Kept`, `Removed` or `Unknown`. A cycle is Removed, as in Rust. An integer first element or an unknown name is Unknown.
-Named destinations are read once per source into a sorted array of decoded key and node (name tree and old `/Dests`); lookup is a binary search.
+Named destinations are read once per source into a sorted array of token kind, decoded key and node; lookup is a binary search.
+A name is looked up in the old `/Dests` dictionary only and a string in the name tree only: `/k` and `(k)` may name different pages.
 In every dictionary: `Dest` with a Removed target is left out; `A` with `/S /GoTo` and a Removed target is left out; the same for catalog OpenAction.
 
 *Name trees.* Written as one flat node `<< /Names [...] >>`, which is valid for any size and needs no `/Limits`. `Dests` keeps pairs that are not Removed. `EmbeddedFiles` keeps pairs whose value is not dropped. `JavaScript` and `AP` are copied. Other trees are left out with Document_Data (`Templates` and `Pages` hold hidden pages).

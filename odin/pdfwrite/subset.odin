@@ -12,9 +12,12 @@ Pair :: struct {
 	key, value: u32, // nodes of one name tree entry
 }
 
+// A name and a string of the same bytes are different keys: names are looked
+// up in the old /Dests dictionary, strings in the name tree.
 @(private)
 Named :: struct {
 	off, len: int, // the decoded key in `keys`
+	text:     bool, // a string; false is a name
 	node:     u32,
 	seq:      int, // the first of equal keys wins
 }
@@ -27,7 +30,7 @@ Tables :: struct {
 	edges:  [dynamic]u32,
 	starts: [dynamic]u32, // page i owns edges[starts[i]:starts[i + 1]]
 	owned:  []bool, // per object: some page lists it
-	named:  [dynamic]Named, // sorted by key
+	named:  [dynamic]Named, // sorted by kind, then key
 	keys:   [dynamic]u8,
 	dests:  [dynamic]Pair, // the /Dests name tree
 	files:  [dynamic]Pair, // the /EmbeddedFiles name tree
@@ -61,13 +64,14 @@ add_edge :: proc(s: ^Source, node: u32) -> Failure {
 	return nil
 }
 
-// The most pairs one search of `dict` compares, at least one.
+// Charges one search of `dict` before it runs: every pair it can compare and
+// one for the search itself.
 @(private)
-charge_scan :: proc(s: ^Source, dict: u32) -> Failure {
+charge_scan :: proc(s: ^Source, dict: u32, used: ^u64, cap: u64, code: string) -> Failure {
 	d := s.pool.nodes[dict]
 	pairs := u64(d.count / 2) if d.kind == .Dict else 0
-	if !charge(&s.budget.probes, pairs + 1, MAX_PROBES) {
-		return limited("annotations")
+	if !charge(used, pairs + 1, cap) {
+		return limited(code)
 	}
 	return nil
 }
@@ -101,10 +105,10 @@ build_edges :: proc(s: ^Source) -> Failure {
 				// One annotation can be listed again and again: every scan of
 				// its dictionary is charged.
 				annot := resolve(s, item) or_return
-				charge_scan(s, annot) or_return
+				charge_scan(s, annot, &s.budget.probes, MAX_PROBES, "annotations") or_return
 				subtype := lookup(s, annot, "Subtype") or_return
 				if name_is(p.nodes[subtype].src, "FileAttachment") {
-					charge_scan(s, annot) or_return
+					charge_scan(s, annot, &s.budget.probes, MAX_PROBES, "annotations") or_return
 					add_edge(s, dict_find(p, annot, "FS")) or_return
 				}
 			}
@@ -209,7 +213,7 @@ key_bytes :: proc(token: []u8, out: ^[dynamic]u8) -> bool {
 }
 
 @(private)
-add_named :: proc(s: ^Source, key, node: u32) -> Failure {
+add_named :: proc(s: ^Source, key, node: u32, text: bool) -> Failure {
 	t := &s.tables
 	off := len(t.keys)
 	if !key_bytes(s.pool.nodes[key].src, &t.keys) {
@@ -218,10 +222,23 @@ add_named :: proc(s: ^Source, key, node: u32) -> Failure {
 	if len(t.keys) > MAX_DECODED {
 		return limited("decoded")
 	}
-	if !push(&t.named, Named{off = off, len = len(t.keys) - off, node = node, seq = len(t.named)}) {
+	entry := Named{off = off, len = len(t.keys) - off, text = text, node = node, seq = len(t.named)}
+	if !push(&t.named, entry) {
 		return no_memory()
 	}
 	return nil
+}
+
+// The order of the index: names before strings, then by decoded bytes.
+@(private)
+key_order :: proc "contextless" (a_text: bool, a: string, b_text: bool, b: string) -> int {
+	if a_text != b_text {
+		return 1 if a_text else -1
+	}
+	if a == b {
+		return 0
+	}
+	return -1 if a < b else 1
 }
 
 @(private)
@@ -231,7 +248,7 @@ build_names :: proc(s: ^Source) -> Failure {
 	old := lookup(s, s.catalog, "Dests") or_return
 	if d := p.nodes[old]; d.kind == .Dict {
 		for i := 0; i + 1 < int(d.count); i += 2 {
-			add_named(s, p.kids[int(d.first) + i], p.kids[int(d.first) + i + 1]) or_return
+			add_named(s, p.kids[int(d.first) + i], p.kids[int(d.first) + i + 1], false) or_return
 		}
 	}
 	names := lookup(s, s.catalog, "Names") or_return
@@ -246,7 +263,7 @@ build_names :: proc(s: ^Source) -> Failure {
 	for pair in t.dests {
 		key := resolve(s, pair.key) or_return
 		if is_string(p, key) {
-			add_named(s, key, pair.value) or_return
+			add_named(s, key, pair.value, true) or_return
 		}
 	}
 	// Unstable sort with a total order, so it needs no scratch memory.
@@ -254,9 +271,8 @@ build_names :: proc(s: ^Source) -> Failure {
 	context.user_ptr = &keys
 	slice.sort_by(t.named[:], proc(a, b: Named) -> bool {
 		keys := (^[]u8)(context.user_ptr)^
-		left, right := string(keys[a.off:a.off + a.len]), string(keys[b.off:b.off + b.len])
-		if left != right {
-			return left < right
+		if order := key_order(a.text, string(keys[a.off:a.off + a.len]), b.text, string(keys[b.off:b.off + b.len])); order != 0 {
+			return order < 0
 		}
 		return a.seq < b.seq
 	})
@@ -434,13 +450,13 @@ Target :: enum u8 {
 }
 
 @(private)
-find_named :: proc(t: ^Tables, key: []u8) -> (u32, bool) {
+find_named :: proc(t: ^Tables, key: []u8, text: bool) -> (u32, bool) {
 	low, high := 0, len(t.named)
 	want := string(key)
 	for low < high {
 		mid := int(uint(low + high) >> 1)
 		n := t.named[mid]
-		if string(t.keys[n.off:n.off + n.len]) < want {
+		if key_order(n.text, string(t.keys[n.off:n.off + n.len]), text, want) < 0 {
 			low = mid + 1
 		} else {
 			high = mid
@@ -450,7 +466,7 @@ find_named :: proc(t: ^Tables, key: []u8) -> (u32, bool) {
 		return 0, false
 	}
 	n := t.named[low]
-	return n.node, string(t.keys[n.off:n.off + n.len]) == want
+	return n.node, key_order(n.text, string(t.keys[n.off:n.off + n.len]), text, want) == 0
 }
 
 // The destination a name or string at `v` stands for. `owner` is the object
@@ -480,7 +496,7 @@ named_target :: proc(j: ^Job, src, v, owner: u32, owned: bool) -> (next: u32, fo
 	if !key_bytes(token, &j.e.key) {
 		return 0, false, no_memory()
 	}
-	next, found = find_named(t, j.e.key[:])
+	next, found = find_named(t, j.e.key[:], is_string(&s.pool, v))
 	if owned {
 		s.objs[owner].named = .Found if found else .Miss
 		s.objs[owner].named_next = next
@@ -511,6 +527,7 @@ destination :: proc(j: ^Job, src, node: u32) -> (target: Target, f: Failure) {
 			}
 			return .Kept if picked(j, src, page) else .Removed, nil
 		case n.kind == .Dict:
+			charge_scan(s, v, &s.budget.dest_probes, MAX_DEST_PROBES, "destinations") or_return
 			cur = dict_find(p, v, "D")
 			if is_null(p, cur) {
 				return .Unknown, nil
@@ -537,9 +554,15 @@ goto_removed :: proc(j: ^Job, src, value: u32) -> (removed: bool, f: Failure) {
 	if p.nodes[action].kind != .Dict {
 		return false, nil
 	}
+	// Many links can share one action, so each search is charged, not each action.
+	charge_scan(s, action, &s.budget.dest_probes, MAX_DEST_PROBES, "destinations") or_return
 	kind := lookup(s, action, "S") or_return
+	if !name_is(p.nodes[kind].src, "GoTo") {
+		return false, nil
+	}
+	charge_scan(s, action, &s.budget.dest_probes, MAX_DEST_PROBES, "destinations") or_return
 	d := dict_find(p, action, "D")
-	if !name_is(p.nodes[kind].src, "GoTo") || is_null(p, d) {
+	if is_null(p, d) {
 		return false, nil
 	}
 	target := destination(j, src, d) or_return

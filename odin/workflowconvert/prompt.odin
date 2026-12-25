@@ -162,6 +162,11 @@ lookup :: proc(j: Judge, v: Values, name, where_: string) -> (value: string, fou
 		return "", false
 	}
 	if name not_in v.noted^ {
+		// Only a step that names a variable pays for the map.
+		if cap(v.noted^) == 0 {
+			// The step's watch records a failure.
+			_ = reserve(v.noted, 8)
+		}
 		v.noted[name] = true
 		field := join(j.s.a, "variables.", name)
 		if variable.has_nul {
@@ -305,10 +310,15 @@ compose :: proc(j: Judge, root: Node, step: Step, entry, payload: Node, node_id:
 	step_memory := mem.Allocator{watched_proc, &watch}
 	// A failed request here fails the whole call, on every way out of this step.
 	// safety: j.s.watched outlives this frame; the flag is only ever set.
-	defer if watch.failed {
-		j.s.watched.failed = true
+	defer {
+		j.s.stats.step_requests += temporary.requests
+		if watch.failed {
+			j.s.watched.failed = true
+		}
 	}
-	noted := make(map[string]bool, 8, step_memory)
+	// Nothing is allocated for a step whose text is literal.
+	noted: map[string]bool
+	noted.allocator = step_memory
 	values := Values{
 		workflow_id = workflow_id,
 		description = description,

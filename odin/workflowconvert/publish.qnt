@@ -1,7 +1,8 @@
 // The order of effects of `workflow convert --dir`
 // (odin/cmd/noko/workflow_convert_publish_darwin.odin): nothing is written
-// before the destination is verified and the report fits, files go only into a
-// directory the caller alone can change, only an acquired stage file is renamed
+// before the destination is verified and the report fits, a directory this call
+// made is confirmed through its parent before the first stage, files go only
+// into a directory the caller alone can change, only an acquired stage file is renamed
 // or removed, and one directory sync follows the last rename. Another writer
 // may take over the stage name; the identity comparison is what keeps its entry
 // out of the rename and the removal. The comparison and the rename are two
@@ -18,6 +19,9 @@ module publish {
   var pending: int
   var committed: int
   var syncs: int
+  // this call made the directory, and its parent was synced since
+  var fresh: bool
+  var confirmed: bool
 
   action init = all {
     phase' = "walk",
@@ -29,6 +33,8 @@ module publish {
     pending' = 2,
     committed' = 0,
     syncs' = 0,
+    fresh' = false,
+    confirmed' = false,
   }
 
   action walkAs(outcome: str): bool = all {
@@ -37,6 +43,7 @@ module publish {
     made' = made, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
   }
 
   // false: an allocation failed or the report is over its bound.
@@ -46,14 +53,40 @@ module publish {
     made' = made, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
   }
 
-  // "shared": the directory, made now or found, is one others can change.
+  // "created": this call made the directory. "existing": it was there or
+  // somebody else made it first. "shared": others can change it. made means a
+  // directory that files may go into.
   action mkdirAs(outcome: str): bool = all {
     phase == "mkdir",
-    phase' = if (outcome == "ok") "publish" else "refused",
-    made' = (outcome == "ok"),
+    phase' = if (outcome == "created") "confirm" else if (outcome == "existing") "publish" else "refused",
+    made' = (outcome == "created" or outcome == "existing"),
+    fresh' = (outcome == "created"),
+    confirmed' = confirmed,
     owned' = owned, name' = name,
+    foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
+    pending' = pending, committed' = committed, syncs' = syncs,
+  }
+
+  // The parent of a new directory is synced before the first stage.
+  action confirmAs(ok: bool): bool = all {
+    phase == "confirm",
+    phase' = if (ok) "publish" else "refused",
+    confirmed' = ok,
+    made' = ok,
+    fresh' = fresh, owned' = owned, name' = name,
+    foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
+    pending' = pending, committed' = committed, syncs' = syncs,
+  }
+
+  // The control: publication without the barrier. It is not part of step.
+  action skipConfirm = all {
+    phase == "confirm",
+    phase' = "publish",
+    confirmed' = confirmed,
+    made' = made, fresh' = fresh, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
   }
@@ -68,6 +101,7 @@ module publish {
     phase' = phase, made' = made,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
   }
 
   // Another writer replaces the acquired stage.
@@ -77,6 +111,7 @@ module publish {
     phase' = phase, made' = made, owned' = owned,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
   }
 
   // renamed false stands for any failure, which ends with a removal. checked
@@ -92,6 +127,7 @@ module publish {
       foreignRemoved' = foreignRemoved or (acts and not(renamed) and name == "foreign"),
       name' = if (acts) "free" else name,
       phase' = phase, made' = made, syncs' = syncs,
+      fresh' = fresh, confirmed' = confirmed,
     }
   }
 
@@ -104,6 +140,7 @@ module publish {
     made' = made, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed,
+    fresh' = fresh, confirmed' = confirmed,
   }
 
   action report = all {
@@ -112,6 +149,7 @@ module publish {
     made' = made, owned' = owned, name' = name,
     foreignRemoved' = foreignRemoved, foreignPublished' = foreignPublished,
     pending' = pending, committed' = committed, syncs' = syncs,
+    fresh' = fresh, confirmed' = confirmed,
   }
 
   action step = any {
@@ -119,8 +157,10 @@ module publish {
     walkAs(o),
     nondet ready = Bool.oneOf()
     prepareAs(ready),
-    nondet m = Set("ok", "shared", "failed").oneOf()
+    nondet m = Set("created", "existing", "shared", "failed").oneOf()
     mkdirAs(m),
+    nondet synced = Bool.oneOf()
+    confirmAs(synced),
     nondet collision = Bool.oneOf()
     stageAs(collision),
     replace,
@@ -138,11 +178,12 @@ module publish {
     committed > 0 implies made,
     phase == "done" and committed > 0 implies syncs == 1,
     syncs <= 1,
+    fresh and (owned or committed > 0) implies confirmed,
   }
 
   action publishing = walkAs("ok")
     .then(prepareAs(true))
-    .then(mkdirAs("ok"))
+    .then(mkdirAs("existing"))
     .then(stageAs(false))
 
   run mixed_run = init
@@ -184,6 +225,30 @@ module publish {
     .then(prepareAs(true))
     .then(mkdirAs("shared"))
     .expect(safe and phase == "refused" and committed == 0)
+
+  run created_run = init
+    .then(walkAs("ok"))
+    .then(prepareAs(true))
+    .then(mkdirAs("created"))
+    .then(confirmAs(true))
+    .then(stageAs(false))
+    .then(finishStageAs(true))
+    .expect(safe and confirmed and committed == 1)
+
+  run unconfirmed_run = init
+    .then(walkAs("ok"))
+    .then(prepareAs(true))
+    .then(mkdirAs("created"))
+    .then(confirmAs(false))
+    .expect(safe and phase == "refused" and committed == 0 and not(owned))
+
+  run skipped_barrier_run = init
+    .then(walkAs("ok"))
+    .then(prepareAs(true))
+    .then(mkdirAs("created"))
+    .then(skipConfirm)
+    .then(stageAs(false))
+    .expect(not(confirmed) and owned and not(safe))
 
   run unverified_run = init
     .then(walkAs("failed"))

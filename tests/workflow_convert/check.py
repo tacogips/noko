@@ -8,6 +8,7 @@ product. No network, private HOME, synthetic folders.
 """
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
+from functools import partial
 import hashlib
 import importlib.util
 import json
@@ -18,6 +19,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
@@ -106,14 +108,52 @@ def boundaries():
     run("deps-host", ["python", "-B", edits.DEPS, "odin/cmd/noko", "--require", PACKAGE])
 
 
+# The packages a private copy needs beside the package under test.
+DEPENDENCIES = ("odin/workflowcli", "odin/flowplan", "odin/datastep", "odin/agentaccess")
+IMPORT = re.compile(r'^import\s+(?:\w+\s+)?"(\.{1,2}/[^"]+)"', re.M)
+WORKERS = 2
+
+
+def stage(tree):
+    """A private copy of the package and of the production sources it imports."""
+    shutil.copytree(ROOT / PACKAGE, tree / PACKAGE)
+    for part in DEPENDENCIES:
+        shutil.copytree(ROOT / part, tree / part, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
+
+
+def missing_imports(tree):
+    """Relative imports of the staged packages that lead to no source."""
+    tree = Path(os.path.normpath(tree))
+    missing, queue, seen = [], [tree / PACKAGE], set()
+    while queue:
+        folder = queue.pop()
+        if folder in seen:
+            continue
+        seen.add(folder)
+        for source in sorted(folder.glob("*.odin")):
+            for relative in IMPORT.findall(source.read_text()):
+                target = Path(os.path.normpath(folder / relative))
+                if any(target.glob("*.odin")):
+                    queue.append(target)
+                else:
+                    missing.append(f"{source.relative_to(tree)}: {relative}")
+    return missing
+
+
 def unit():
     count = sum(len(re.findall(r"^@\(test\)$", path.read_text(), re.M))
                 for path in (ROOT / PACKAGE).glob("*_test.odin"))
     require(count >= 24, f"only {count} unit tests")
+    clean = RUN / "clean"
+    stage(clean)
+    require(not missing_imports(clean), f"the private copy misses {missing_imports(clean)}")
     for mode in check_modes.select(("none", "speed")):
-        out = run(f"unit-{mode}", ["odin", "test", PACKAGE, "-vet", f"-o:{mode}", *edits.MEMORY,
-                                   f"-out:{RUN}/unit-{mode}"])
-        require(re.search(rf"Finished {count} tests", out), f"unit-{mode} did not run exactly {count} tests")
+        binary = RUN / f"unit-{mode}"
+        run(f"build-unit-{mode}", ["odin", "build", clean / PACKAGE, "-build-mode:test", "-vet", f"-o:{mode}",
+                                   *edits.MEMORY, f"-out:{binary}"])
+        out = run(f"unit-{mode}", [binary])
+        require(re.search(rf"Finished {count} tests in ", out) and "successful." in out,
+                f"unit-{mode} did not pass exactly {count} tests")
 
 
 MUTANTS = (
@@ -127,26 +167,88 @@ MUTANTS = (
 )
 
 
-def mutant(case):
+def mutant(case, launch, root):
     """Each mutant edits a private copy, so the checkout source never changes."""
     name, file, clean, broken, test = case
-    copy = RUN / f"mutant-{name}"
-    shutil.copytree(ROOT / PACKAGE, copy / PACKAGE)
-    for part in ("odin/workflowcli", "odin/flowplan", "odin/agentaccess"):
-        shutil.copytree(ROOT / part, copy / part, ignore=shutil.ignore_patterns("proofs", "*_test.odin"))
+    copy = root / f"mutant-{name}"
+    stage(copy)
+    # A copy that cannot compile would fail for the wrong reason.
+    require(not missing_imports(copy), f"mutant {name} misses {missing_imports(copy)}")
     target = copy / PACKAGE / file
     text = target.read_text()
     require(text.count(clean) == 1, f"mutant {name} does not select exactly one site")
     target.write_text(text.replace(clean, broken))
-    out = run(f"mutant-{name}", ["odin", "test", copy / PACKAGE, *check_modes.plain(), *edits.MEMORY,
-                                 f"-define:ODIN_TEST_NAMES=workflowconvert.{test}", f"-out:{RUN}/test-{name}"],
-              expect=(1,))
-    require(test in out and "Finished 1 test" in out, f"mutant {name} did not fail {test}")
+    binary = root / f"test-{name}"
+    launch(f"build-{name}", ["odin", "build", copy / PACKAGE, "-build-mode:test", *check_modes.plain(), *edits.MEMORY,
+                             f"-out:{binary}"])
+    qualified = f"workflowconvert.{test}"
+    out = launch(f"mutant-{name}", [binary, f"-tests:{qualified}"], expect=(1,))
+    require(re.search(r"Finished 1 test in ", out) and qualified in out and "failed." in out,
+            f"mutant {name} did not fail {test}")
 
 
-def mutants():
-    with ThreadPoolExecutor(max_workers=3) as pool:
-        list(pool.map(mutant, MUTANTS))
+def mutants(launch=run, root=RUN):
+    with ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        list(pool.map(partial(mutant, launch=launch, root=root), MUTANTS))
+
+
+class Recorder:
+    """A launcher that compiles nothing. It records each command and answers as
+    correct mutants would, except for the one fault it is given."""
+
+    def __init__(self, fault=None):
+        self.fault, self.commands, self.started, self.ended = fault, [], 0, 0
+        self.lock = threading.Lock()
+
+    def __call__(self, label, cmd, expect=(0,)):
+        cmd = [str(c) for c in cmd]
+        with self.lock:
+            self.commands.append(cmd)
+            self.started += 1
+        try:
+            code, out = self.answer(cmd)
+            require(code in expect, label)
+            return out
+        finally:
+            with self.lock:
+                self.ended += 1
+
+    def answer(self, cmd):
+        if cmd[0] == "odin":
+            return (1, "Error: cannot import") if self.fault == "compile" else (0, "")
+        if self.fault == "timeout":
+            raise subprocess.TimeoutExpired(cmd, LIMIT)
+        name = cmd[1].removeprefix("-tests:")
+        if self.fault == "name":
+            name = "workflowconvert.other"
+        count = 2 if self.fault == "count" else 1
+        return 1, f"Finished {count} test{'s' if count > 1 else ''} in 1ms. The test failed.\n - {name}\n"
+
+
+def check_controls():
+    """The mutation gate refuses what it must, before anything is compiled."""
+    broken = RUN / "controls" / "broken"
+    stage(broken)
+    shutil.rmtree(broken / "odin" / "datastep")
+    require(missing_imports(broken) == ["odin/flowplan/data.odin: ../datastep"],
+            f"a copy without datastep was accepted: {missing_imports(broken)}")
+
+    good = Recorder()
+    mutants(good, RUN / "controls" / "good")
+    builds = [c for c in good.commands if c[0] == "odin"]
+    runs = [c for c in good.commands if c[0] != "odin"]
+    require(len(builds) == len({c[2] for c in builds}) == len(MUTANTS) == 5, f"not five distinct builds: {builds}")
+    require(sorted(c[1:] for c in runs) == sorted([f"-tests:workflowconvert.{case[4]}"] for case in MUTANTS),
+            f"not one selected test for each mutant: {runs}")
+    require(good.started == good.ended == 10, "a worker was not joined")
+    for fault in ("count", "name", "compile", "timeout"):
+        bad = Recorder(fault)
+        try:
+            mutants(bad, RUN / "controls" / fault)
+        except (SystemExit, subprocess.TimeoutExpired):
+            require(bad.started == bad.ended and bad.started > 0, f"a worker was not joined after {fault}")
+        else:
+            require(False, f"a mutant run with a {fault} fault was accepted")
 
 
 # -- processes ---------------------------------------------------------------
@@ -373,6 +475,7 @@ def main():
     binary = str(Path(sys.argv[1]).resolve(strict=True))
     os.chdir(ROOT)
     boundaries()
+    check_controls()
     unit()
     mutants()
     processes(binary)
