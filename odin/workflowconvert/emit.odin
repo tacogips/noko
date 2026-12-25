@@ -158,6 +158,8 @@ compile_document :: proc(j: Judge, bytes: []u8, scratch: mem.Allocator) -> bool 
 // every reason.
 @(private)
 compose_all :: proc(j: Judge, w: Workflow, g: ^Graph) -> []Composed {
+	// The same backing array as w, addressable for the variable index of each.
+	payloads := w.payloads
 	texts, err := make([]Composed, len(g.steps), j.s.a)
 	if err != nil {
 		return nil
@@ -172,22 +174,25 @@ compose_all :: proc(j: Judge, w: Workflow, g: ^Graph) -> []Composed {
 		}
 		node := g.nodes[at]
 		payload: Node
+		variables: ^Variables
 		if node.payload >= 0 {
-			loaded := w.payloads[node.payload]
+			loaded := &payloads[node.payload]
 			if loaded.code != .None {
 				continue
 			}
-			payload = loaded.tree
+			payload, variables = loaded.tree, &loaded.variables
 		} else if present(node.entry, "nodeFile") != nil {
 			continue
 		}
-		texts[i], _ = compose(j, w.root, step, node.entry, payload, node.id)
+		texts[i], _ = compose(j, w.root, step, node.entry, payload, node.id, variables)
 	}
 	return texts
 }
 
+// Resolves and judges one workflow. Everything returned lives in s.a or in the
+// loaded sources.
 @(private)
-convert_one :: proc(s: ^State, index: int, repeated: bool, scratch: mem.Allocator) -> (result: Result) {
+judge_one :: proc(s: ^State, index: int, repeated: bool) -> (result: Result) {
 	report := report_make(s.a)
 	j := Judge{s, &report}
 	loaded := s.loaded[index]
@@ -197,7 +202,7 @@ convert_one :: proc(s: ^State, index: int, repeated: bool, scratch: mem.Allocato
 		if repeated {
 			refuse(j, .Duplicate_Id, "workflow", "id")
 		}
-		s.replaced = 0
+		s.replaced, s.scan_refused = 0, false
 		stack: Stack
 		workflow, problem := resolve(s, index, &stack)
 		if problem.code != .None {
@@ -214,7 +219,7 @@ convert_one :: proc(s: ^State, index: int, repeated: bool, scratch: mem.Allocato
 					refuse(j, .Plan_Refused, "document", "", "no chain")
 				} else if len(bytes) > MAX_FILE_BYTES {
 					refuse(j, .Too_Large, "document", "")
-				} else if compile_document(j, bytes, scratch) {
+				} else if compile_document(j, bytes, s.backing) {
 					document = bytes
 				}
 			}
@@ -232,11 +237,71 @@ convert_one :: proc(s: ^State, index: int, repeated: bool, scratch: mem.Allocato
 	return
 }
 
+// Copies findings out of the memory of one workflow. Equal texts are copied
+// once. One slot stays free for the finding a failed publication adds.
+@(private)
+keep_findings :: proc(kept: ^map[string]string, findings: []Finding, a: mem.Allocator) -> [dynamic]Finding {
+	keep :: proc(kept: ^map[string]string, text: string, a: mem.Allocator) -> string {
+		if text == "" {
+			return ""
+		}
+		if found, known := kept[text]; known {
+			return found
+		}
+		copy_of := strings.clone(text, a)
+		kept[text] = copy_of
+		return copy_of
+	}
+	out := make([dynamic]Finding, 0, len(findings) + 1, a)
+	for f in findings {
+		append(&out, Finding{f.code, keep(kept, f.where_, a), keep(kept, f.field, a), keep(kept, f.detail, a)})
+	}
+	return out
+}
+
+// The work of one workflow runs on its own memory, which is returned before the
+// next one, so a base is held once however many children it has.
+@(private)
+convert_one :: proc(s: ^State, index: int, repeated: bool) -> (result: Result) {
+	// lifetime: work and watch live in this frame; only copies in the arena leave it.
+	work := scratch_make(s.backing)
+	defer scratch_release(&work)
+	watch := Watched{backing = {scratch_proc, &work}}
+	arena, arena_watch := s.a, s.watched
+	temporary := mem.Allocator{watched_proc, &watch}
+	s.a, s.watched = temporary, &watch
+	context.allocator = temporary
+	judged := judge_one(s, index, repeated)
+	s.a, s.watched = arena, arena_watch
+	if !watch.failed {
+		kept := make(map[string]string, 16, temporary)
+		result.source, result.id = judged.source, judged.id
+		result.notes = keep_findings(&kept, judged.notes[:], arena)
+		result.refusals = keep_findings(&kept, judged.refusals[:], arena)
+		if judged.bytes != nil {
+			owned, err := make([]u8, len(judged.bytes), arena)
+			if err == nil {
+				copy(owned, judged.bytes)
+				result.bytes = owned
+			}
+		}
+	}
+	if watch.failed {
+		arena_watch.failed = true
+	}
+	return
+}
+
 // lifetime: everything reachable from results belongs to a, which must be an
 // arena that outlives them. sources and files are borrowed for the call.
-// scratch serves flowplan.compile and is empty again on return.
+// scratch holds the work of one workflow at a time and is empty again on return.
 convert :: proc(sources: []Source, files: Files, a, scratch: mem.Allocator) -> (results: []Result, ok: bool) {
-	if len(sources) > MAX_SOURCES || files.read == nil {
+	return convert_measured(sources, files, a, scratch, nil)
+}
+
+@(private)
+convert_measured :: proc(sources: []Source, files: Files, a, scratch: mem.Allocator, stats: ^Stats) -> (results: []Result, ok: bool) {
+	if len(sources) > MAX_SOURCES || files.read == nil || scratch.procedure == nil {
 		return nil, false
 	}
 	// lifetime: the wrapper belongs to the arena a, like everything that uses it.
@@ -248,7 +313,7 @@ convert :: proc(sources: []Source, files: Files, a, scratch: mem.Allocator) -> (
 	wrapped := mem.Allocator{watched_proc, watched}
 	context.allocator = wrapped
 
-	state := State{sources = sources, files = files, a = wrapped, watched = watched}
+	state := State{sources = sources, files = files, a = wrapped, watched = watched, backing = scratch}
 	list := make([dynamic]Result, wrapped)
 	loaded, err := make([]Loaded, len(sources), wrapped)
 	if err == nil {
@@ -272,11 +337,14 @@ convert :: proc(sources: []Source, files: Files, a, scratch: mem.Allocator) -> (
 				continue
 			}
 			repeated := state.loaded[i].usable && ids[state.loaded[i].id] > 1
-			append(&list, convert_one(&state, i, repeated, scratch))
+			append(&list, convert_one(&state, i, repeated))
 			if watched.failed {
 				break
 			}
 		}
+	}
+	if stats != nil {
+		stats^ = state.stats
 	}
 	// The one place that reports a failed allocation.
 	if watched.failed do return nil, false

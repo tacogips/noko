@@ -127,6 +127,7 @@ MAX_DEPTH        :: 16       // parents
 MAX_REPLACEMENTS :: 256
 MAX_REPLACED     :: 16777216 // bytes of replaced strings in one workflow
 MAX_TEXT         :: 4096     // one authored text of the current format
+MAX_SCANNED      :: 1073741824 // bytes searched for replacements per call
 
 Command :: struct {
 	paths, bases: []string, // borrow args
@@ -143,12 +144,12 @@ Source :: struct {
 	only_base:   bool,
 }
 
-Read_Status :: enum u8 {Ok, Unreadable, Out_Of_Memory}
+Read_Status :: enum u8 {Ok, Unreadable, Out_Of_Memory, Too_Large}
 Files :: struct {
 	data: rawptr,
 	// path is "" for the definition itself, else a checked relative path.
 	// The bytes belong to a.
-	read: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -> ([]u8, Read_Status),
+	read: proc(data: rawptr, source: int, path: string, limit: int, a: mem.Allocator) -> ([]u8, Read_Status),
 }
 
 Finding :: struct {
@@ -239,6 +240,21 @@ A replaced node also replaces its payload.
 - a patch to an `official/*` backend without `agentSandbox` removes `agentSandbox` from the payload
 
 The size after a replacement is `len(text) + count * (len(target) - len(source))`. It is computed and checked before anything is allocated.
+
+Limits on work that keeps nothing:
+
+- `Files.read` takes the most bytes it may copy, `min(MAX_FILE_BYTES, what is left of MAX_READ_BYTES)`, and answers
+  `Too_Large` without copying a longer file. After the first file that did not fit what was left, no further file is read
+  in that call: each is `too-large`. Once exactly `MAX_READ_BYTES` were read, the reader is not called again, since a
+  host reads a file before it compares: each further file is `too-large`, empty or missing ones too.
+- A source whose `nodes` and `nodeRegistry` hold more than `MAX_NODES` entries has no payload file read.
+- Every search for a replacement costs one more than the bytes it searches, whether it finds anything or not, and is
+  charged to `MAX_SCANNED` before it runs, over the whole call. A workflow that needs more is `too-large`, also when
+  the refused search belongs to one of its parents: that is not reported as `inheritance`.
+
+Each workflow is resolved and judged in memory taken from `scratch` and returned before the next; its findings and
+document are copied into `a`. The variables of a node file are classified once per resolved workflow, at the first use of
+one. A prompt is counted exactly while at most `MAX_TEXT` bytes of it are kept.
 
 Parents are looked up by id among all sources. Missing, ambiguous, cyclic, deeper than `MAX_DEPTH`, or itself unusable: `inheritance`.
 Each layer works on a deep copy, since one parent can serve many children.
@@ -419,6 +435,8 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 | `DIR/ID.json` exists | `output-exists`, the others go on |
 | `DIR` missing | created with 0700 when its parent exists. Else stderr, exit 1, before the first write |
 | `DIR` equal to or inside a source folder | exit 2 before any effect |
+| `DIR` not owned by the caller, writable by group or others, or with any ACL | stderr `workflow convert: --dir must be owned by you, ...`, exit 1, no file written |
+| the stage name no longer holds the created file, or cannot be read | `write-failed`; that entry is neither renamed nor removed |
 | disk full or write error | the staged file is removed, `write-failed`, the others go on |
 | killed during a write | at most one `.noko-convert-*` file remains. `workflow import` ignores it, since it has no `.json` ending |
 | `fsync` of `DIR` fails | stderr `cannot confirm the files in DIR`, exit 1. The report still lists the files |
@@ -430,7 +448,14 @@ At most four names are tried; a create that fails with `EEXIST` or `EINTR` moves
 creates a stage unlinks nothing and reports `write-failed`, also when every name was taken. A created stage is written,
 synced and closed, then renamed with `RENAME_EXCL`. A final name that already exists (`EEXIST` from the rename) is
 `output-exists`; a stage collision is not. After a failure that follows the create, removal of the stage name is
-attempted. If any rename committed, one sync of `DIR` is attempted after the last one.
+attempted.
+
+Files are written only into a directory the caller alone can change. This is checked on the held directory after it is
+opened or made (also when somebody else made it first), before the first stage. A deny-only ACL, as macOS sets on
+`~/Desktop` itself, is refused too, since ACL entries are not read; a subdirectory made there does not inherit it. The
+identity of the created file is taken from its descriptor and compared with the name before the rename and before a
+removal. A rename goes by name, so this comparison cannot be atomic with it: **processes of the same user are assumed not
+to replace the stage during a publication.** If any rename committed, one sync of `DIR` is attempted after the last one.
 
 ### Destination, publication and report bounds
 
@@ -481,6 +506,7 @@ attempted. If any rename committed, one sync of `DIR` is attempted after the las
 | `odin/workflowconvert/prompt.odin` | new: placeholders and prompt text |
 | `odin/workflowconvert/emit.odin` | new: result tree, compile, `convert` |
 | `odin/workflowconvert/report.odin` | new: text and JSON reports |
+| `odin/workflowconvert/scratch.odin` | new: memory returned per workflow and per step |
 | `odin/workflowconvert/*_test.odin` | new: `convert_test`, `inherit_test`, `prompt_test`, `refusal_test`, `args_test` |
 | `odin/workflowcli/json.odin` | five names public, one comment |
 | `odin/cmd/noko/workflow_convert_darwin.odin` | new: host |

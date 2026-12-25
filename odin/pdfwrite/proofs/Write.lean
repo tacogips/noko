@@ -47,4 +47,65 @@ theorem schedule_over (r : Nat) : schedule r (r + 1) = none := by
   unfold schedule
   rw [if_neg (by omega)]
 
+-- `charge` in limits.odin: the probe, form, key and hop counters of one
+-- command admit work by subtraction, before it runs.
+def charge (cap used n : Nat) : Option Nat :=
+  if used ≤ cap ∧ n ≤ cap - used then some (used + n) else none
+
+theorem charge_conserves (cap used n used' : Nat) (h : charge cap used n = some used') :
+    used' = used + n ∧ used' ≤ cap := by
+  unfold charge at h
+  split at h
+  · injection h with h
+    omega
+  · contradiction
+
+theorem charge_exact (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used) = some cap := by
+  unfold charge
+  rw [if_pos ⟨h, Nat.le_refl _⟩]
+  congr 1
+  omega
+
+theorem charge_over (cap used : Nat) (h : used ≤ cap) : charge cap used (cap - used + 1) = none := by
+  unfold charge
+  rw [if_neg (by omega)]
+
+-- The member spans of `open_object_stream` in source.odin: offsets increase
+-- and stay below the body length, and each span ends at the next offset.
+def spans : List Nat → Nat → List (Nat × Nat)
+  | [], _ => []
+  | [a], body => [(a, body)]
+  | a :: b :: rest, body => (a, b) :: spans (b :: rest) body
+
+def total : List (Nat × Nat) → Nat
+  | [] => 0
+  | (a, b) :: rest => (b - a) + total rest
+
+def increasing (body : Nat) : List Nat → Prop
+  | [] => True
+  | [a] => a < body
+  | a :: b :: rest => a < b ∧ increasing body (b :: rest)
+
+-- The spans are disjoint and together no longer than the body after the first.
+theorem spans_total (body : Nat) : ∀ (a : Nat) (rest : List Nat),
+    increasing body (a :: rest) → total (spans (a :: rest) body) + a = body := by
+  intro a rest
+  induction rest generalizing a with
+  | nil =>
+    intro h
+    simp only [increasing] at h
+    simp only [spans, total]
+    omega
+  | cons b rest ih =>
+    intro h
+    simp only [increasing] at h
+    have next := ih b h.2
+    simp only [spans, total]
+    omega
+
+theorem spans_within_body (body a : Nat) (rest : List Nat) (h : increasing body (a :: rest)) :
+    total (spans (a :: rest) body) ≤ body := by
+  have := spans_total body a rest h
+  omega
+
 end PdfWrite

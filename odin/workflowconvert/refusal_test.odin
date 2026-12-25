@@ -286,13 +286,13 @@ code_names_are_unique :: proc(t: ^testing.T) {
 }
 
 // Fails every request that would take the bytes asked for past limit.
-@(private = "file")
+@(private)
 Capped :: struct {
 	backing:     mem.Allocator,
 	used, limit: int,
 }
 
-@(private = "file")
+@(private)
 capped_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
 	c := (^Capped)(data)
 	#partial switch mode {
@@ -309,7 +309,7 @@ capped_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int
 long_ids_get_one_compact_location :: proc(t: ^testing.T) {
 	arena: virtual.Arena
 	defer virtual.arena_destroy(&arena)
-	// Everything conversion and formatting retain. The document is under 1 MiB
+	// Everything conversion and formatting allocate, retained or not. The document is under 1 MiB
 	// and each of the 10,000 keys costs well under 1 KiB of parsed value,
 	// finding and report text, so 64 MiB is several times what is needed and
 	// is passed by fewer than 200 retained copies of the id. A request past it
@@ -325,7 +325,8 @@ long_ids_get_one_compact_location :: proc(t: ^testing.T) {
 	fmt.sbprintf(&b, `}}],"steps":[{{"id":"s","nodeId":"%s"}}]}}`, long)
 	sources := []Source{bundle("/w")}
 	table := Table{files = {{0, "", strings.to_string(b)}}}
-	results, converted := convert(sources, {data = &table, read = table_read}, a, context.allocator)
+	// The work of the workflow counts too, or copies made there would pass.
+	results, converted := convert(sources, {data = &table, read = table_read}, a, a)
 	if !testing.expect(t, converted) || !testing.expect_value(t, len(results), 1) {
 		return
 	}

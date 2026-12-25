@@ -177,12 +177,18 @@ parse_declaration :: proc(s: ^State, root: Node) -> (result: Declaration, proble
 	return
 }
 
-// Each pair runs over the result of the previous one. The size is computed and
-// checked before anything is allocated.
+// Each pair runs over the result of the previous one. Every search is charged to
+// the call before it runs, a miss included, one more than the bytes it covers.
+// The size of a replacement is checked before anything is allocated.
 @(private)
 replace_text :: proc(s: ^State, text: string, pairs: []Pair) -> (result: string, ok: bool) {
 	result = text
 	for pair in pairs {
+		if len(result) >= MAX_SCANNED - s.scanned {
+			s.scan_refused = true
+			return "", false
+		}
+		s.scanned += len(result) + 1
 		count := strings.count(result, pair.source)
 		if count == 0 {
 			continue

@@ -122,11 +122,12 @@ MAX_NODES :: 8_000_000;  MAX_DEPTH :: 64;  MAX_TREE_NODES :: 200_000
 MAX_SECTIONS :: 1_024;  MAX_XREF_ENTRIES :: 2_000_000
 MAX_DECODED :: 256 << 20                          // xref and object streams, per command
 MAX_PART_BYTES :: 512 << 20;  MAX_TOTAL_BYTES :: 4 << 30
+MAX_PROBES :: 1 << 26; MAX_FORM_VISITS :: 1 << 25; MAX_HOPS :: 1 << 27   // see section 6
 
 Status :: enum u8 {Ok, Usage, Damaged, Unsupported, Limit, Password_Required, Wrong_Password, No_Memory, Internal}
 Failure :: struct {status: Status, code: string}  // code: a string literal, never input text
 
-Budget :: struct {nodes, decoded, slots, entries, written: u64}   // one per command, passed by pointer
+Budget :: struct {nodes, decoded, slots, entries, written, probes, form, key_bytes, hops, part_cap: u64}   // one per command, passed by pointer
 
 // source.odin
 Source :: struct { /* all fields private by convention; see section 7 */ }
@@ -203,6 +204,15 @@ Kept: objects, pages, inputs, files, output per file, password file. Changed: 64
 of every other verb) and 256 MiB for all inputs of one merge, because the inputs are held in memory together. New: 4 GiB for all split parts together,
 the token, nesting and decoded structure limits. The document page limit is checked against the walked tree and against each `/Count`.
 
+Work that repeated references can multiply is counted per command, over all parts, and charged before it runs:
+
+- dictionary pairs compared to classify a listed annotation (`MAX_PROBES`);
+- form field references: the roots, the kids scheduled and the kids examined when pruning (`MAX_FORM_VISITS`; the roots
+  also fit `MAX_TREE_NODES`);
+- destination steps (`MAX_HOPS`) and the bytes of destination keys decoded (`MAX_DECODED`). A key held by an indirect
+  object is decoded once per input and the place its name leads to is kept with that object; whether a part includes that
+  page is decided per part. An input without names decodes nothing.
+
 ## 7. Reading a source
 
 Grammar in `token.odin`. A node is `{kind: u8, src: []u8, first, count: u32}`:
@@ -226,7 +236,7 @@ dictionaries, the emitter checks duplicates only for dictionaries of at most 64 
 5. Objects are parsed on demand and cached: state `Unread, Reading, Ready`. Meeting `Reading` again is `Damaged "object-loop"`.
    `N G obj` must match the entry. After a dictionary, `stream` followed by LF or CRLF starts a payload of `/Length` bytes. An indirect length is loaded first and must be an integer.
    After the payload optional CR, LF or CRLF and then `endstream` are required. A wrong length is damaged; there is no search and no repair.
-6. An object stream is decoded once, its header read once, and the offset of each member recorded if the xref names this stream and index. The stream itself may not be inside an object stream.
+6. An object stream is decoded once and its header read once. Offsets must increase and lie inside the body. A member the xref names with this stream and index gets the span from its offset to the next header offset, used or not, and is parsed within that span only: one complete value and padding. The stream itself may not be inside an object stream.
 
 Structure streams accept no filter or one `FlateDecode` with predictor 1 or 10 to 15 (`/Columns`, `/Colors` 1, `/BitsPerComponent` 8). Other filters: `Unsupported "structure-filter"`.
 `inflate_zlib` refuses bytes after the checksum, so on `Bad_Data` try again without one and then two trailing bytes when these are CR or LF. Its cap is 8 MiB per stream, which is far above any

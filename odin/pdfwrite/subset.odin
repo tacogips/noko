@@ -61,6 +61,17 @@ add_edge :: proc(s: ^Source, node: u32) -> Failure {
 	return nil
 }
 
+// The most pairs one search of `dict` compares, at least one.
+@(private)
+charge_scan :: proc(s: ^Source, dict: u32) -> Failure {
+	d := s.pool.nodes[dict]
+	pairs := u64(d.count / 2) if d.kind == .Dict else 0
+	if !charge(&s.budget.probes, pairs + 1, MAX_PROBES) {
+		return limited("annotations")
+	}
+	return nil
+}
+
 @(private)
 build_edges :: proc(s: ^Source) -> Failure {
 	p := &s.pool
@@ -87,9 +98,13 @@ build_edges :: proc(s: ^Source) -> Failure {
 				if key != "Annots" {
 					continue
 				}
+				// One annotation can be listed again and again: every scan of
+				// its dictionary is charged.
 				annot := resolve(s, item) or_return
+				charge_scan(s, annot) or_return
 				subtype := lookup(s, annot, "Subtype") or_return
 				if name_is(p.nodes[subtype].src, "FileAttachment") {
+					charge_scan(s, annot) or_return
 					add_edge(s, dict_find(p, annot, "FS")) or_return
 				}
 			}
@@ -337,6 +352,11 @@ form_walk :: proc(j: ^Job, src: u32) -> Failure {
 		return no_memory()
 	}
 	defer delete(stack)
+	// Many parents may share one kid array, so visits are counted, over every
+	// part, before the references are looked at.
+	if int(arr.count) > MAX_TREE_NODES || !charge(&s.budget.form, u64(arr.count), MAX_FORM_VISITS) {
+		return limited("form")
+	}
 	for i := int(arr.count) - 1; i >= 0; i -= 1 {
 		if num, good := ref_target(s, p.kids[int(arr.first) + i]); good {
 			if !push(&stack, Field_Entry{obj = num}) {
@@ -373,6 +393,9 @@ form_walk :: proc(j: ^Job, src: u32) -> Failure {
 			if !push(&stack, Field_Entry{obj = e.obj, depth = e.depth, expanded = true}) {
 				return no_memory()
 			}
+			if !charge(&s.budget.form, u64(list.count), MAX_FORM_VISITS) {
+				return limited("form")
+			}
 			for i := int(list.count) - 1; i >= 0; i -= 1 {
 				if num, good := ref_target(s, p.kids[int(list.first) + i]); good {
 					if len(stack) >= MAX_TREE_NODES {
@@ -384,6 +407,9 @@ form_walk :: proc(j: ^Job, src: u32) -> Failure {
 				}
 			}
 			continue
+		}
+		if !charge(&s.budget.form, u64(list.count), MAX_FORM_VISITS) {
+			return limited("form")
 		}
 		all := true
 		for i in 0 ..< int(list.count) {
@@ -427,6 +453,41 @@ find_named :: proc(t: ^Tables, key: []u8) -> (u32, bool) {
 	return n.node, string(t.keys[n.off:n.off + n.len]) == want
 }
 
+// The destination a name or string at `v` stands for. `owner` is the object
+// that holds it, when one does: the answer is kept there, so its key is decoded
+// once, however often and through however many references it is named.
+@(private)
+named_target :: proc(j: ^Job, src, v, owner: u32, owned: bool) -> (next: u32, found: bool, f: Failure) {
+	s := &j.e.sources[src]
+	t := &s.tables
+	if len(t.named) == 0 {
+		return 0, false, nil
+	}
+	if owned {
+		switch s.objs[owner].named {
+		case .Unsought:
+		case .Miss:
+			return 0, false, nil
+		case .Found:
+			return s.objs[owner].named_next, true, nil
+		}
+	}
+	token := s.pool.nodes[v].src
+	if !charge(&s.budget.key_bytes, u64(len(token)), MAX_DECODED) {
+		return 0, false, limited("destinations")
+	}
+	clear(&j.e.key)
+	if !key_bytes(token, &j.e.key) {
+		return 0, false, no_memory()
+	}
+	next, found = find_named(t, j.e.key[:])
+	if owned {
+		s.objs[owner].named = .Found if found else .Miss
+		s.objs[owner].named_next = next
+	}
+	return next, found, nil
+}
+
 // Where a destination or GoTo action leads. A cycle counts as removed.
 @(private)
 destination :: proc(j: ^Job, src, node: u32) -> (target: Target, f: Failure) {
@@ -434,7 +495,10 @@ destination :: proc(j: ^Job, src, node: u32) -> (target: Target, f: Failure) {
 	p := &s.pool
 	cur := node
 	for _ in 0 ..< 32 {
-		v := resolve(s, cur) or_return
+		if !charge(&s.budget.hops, 1, MAX_HOPS) {
+			return .Unknown, limited("destinations")
+		}
+		v, owner, owned := resolve_owned(s, cur) or_return
 		n := p.nodes[v]
 		switch {
 		case n.kind == .Array:
@@ -452,11 +516,7 @@ destination :: proc(j: ^Job, src, node: u32) -> (target: Target, f: Failure) {
 				return .Unknown, nil
 			}
 		case is_name(p, v) || is_string(p, v):
-			clear(&j.e.key)
-			if !key_bytes(n.src, &j.e.key) {
-				return .Unknown, no_memory()
-			}
-			next, found := find_named(&s.tables, j.e.key[:])
+			next, found := named_target(j, src, v, owner, owned) or_return
 			if !found {
 				return .Unknown, nil
 			}

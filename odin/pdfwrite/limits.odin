@@ -29,6 +29,10 @@ MAX_XREF_ENTRIES :: 2_000_000
 MAX_DECODED      :: 256 << 20 // xref and object streams, per command
 MAX_PART_BYTES   :: 512 << 20
 MAX_TOTAL_BYTES  :: 4 << 30
+// Work that repeated references can multiply, each per command over all parts.
+MAX_PROBES       :: 1 << 26 // dictionary pairs scanned to classify annotations
+MAX_FORM_VISITS  :: 1 << 25 // form field references scheduled or examined
+MAX_HOPS         :: 1 << 27 // steps followed from destinations
 
 Status :: enum u8 {
 	Ok,
@@ -68,6 +72,7 @@ code_of :: proc "contextless" (f: Failure) -> string {
 // constants above, so a test can start one of them near its limit.
 Budget :: struct {
 	nodes, decoded, slots, entries, written: u64,
+	probes, form, key_bytes, hops: u64, // key_bytes: of destination keys, to MAX_DECODED
 	part_cap: u64,
 }
 

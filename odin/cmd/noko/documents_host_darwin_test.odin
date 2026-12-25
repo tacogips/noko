@@ -30,6 +30,17 @@ Probe :: struct {
 	fail_dir_sync, fail_out:            bool,
 	fail_rename_at, renames, writes:    int,
 	out:                                strings.Builder,
+	// Another writer's marker replaces the stage name after this write call.
+	substitute_at:                      int,
+	// lifetime: the name lives in the publisher's frame; only substitute reads
+	// it, during the calls of that publication.
+	stage:                              cstring,
+	dir_of_stage:                       i32,
+	substitute_on_rename:               bool,
+	// The entry or custody answer is refused.
+	unreadable_entry, no_custody:       bool,
+	// Somebody makes a group writable directory just before ours.
+	shared_first:                       bool,
 }
 
 @(private = "file")
@@ -61,6 +72,10 @@ probe_make_dir :: proc(ctx: rawptr, dir: i32, name: cstring) -> bool {
 	p := (^Probe)(ctx)
 	p.made += 1
 	p.effect = true
+	if p.shared_first {
+		_ = posix.mkdirat(posix.FD(dir), name, {.IRUSR, .IWUSR, .IXUSR})
+		_ = posix.fchmodat(posix.FD(dir), name, {.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP}, {})
+	}
 	return p.real.make_dir(nil, dir, name)
 }
 
@@ -89,14 +104,45 @@ probe_create :: proc(ctx: rawptr, dir: i32, name: cstring) -> (i32, posix.Errno)
 	fd, err := p.real.create(nil, dir, name)
 	if fd >= 0 {
 		p.opened += 1
+		p.dir_of_stage, p.stage = dir, name
 	}
 	return fd, err
+}
+
+@(private = "file")
+probe_entry :: proc(ctx: rawptr, dir: i32, name: cstring) -> (Identity, bool) {
+	p := (^Probe)(ctx)
+	if p.unreadable_entry {
+		return {}, false
+	}
+	return p.real.entry(nil, dir, name)
+}
+
+@(private = "file")
+probe_custody :: proc(ctx: rawptr, fd: i32) -> bool {
+	p := (^Probe)(ctx)
+	return !p.no_custody && p.real.custody(nil, fd)
+}
+
+// What another writer of the directory could do while the stage is written.
+@(private = "file")
+substitute :: proc(p: ^Probe) {
+	_ = posix.unlinkat(posix.FD(p.dir_of_stage), p.stage, {})
+	fd := posix.openat(posix.FD(p.dir_of_stage), p.stage, {.CREAT, .EXCL, .WRONLY, .CLOEXEC}, {.IRUSR, .IWUSR})
+	if fd >= 0 {
+		marker := "foreign"
+		_ = posix.write(fd, raw_data(marker), len(marker))
+		_ = posix.close(fd)
+	}
 }
 
 @(private = "file")
 probe_write :: proc(ctx: rawptr, fd: i32, data: []u8) -> (int, posix.Errno) {
 	p := (^Probe)(ctx)
 	p.writes += 1
+	if p.writes == p.substitute_at {
+		substitute(p)
+	}
 	if p.fail_write && p.writes > 1 {
 		return -1, .ENOSPC
 	}
@@ -133,6 +179,9 @@ probe_rename :: proc(ctx: rawptr, dir: i32, from, to: cstring) -> posix.Errno {
 	p := (^Probe)(ctx)
 	p.renames += 1
 	if p.renames == p.fail_rename_at {
+		if p.substitute_on_rename {
+			substitute(p)
+		}
 		return .EIO
 	}
 	return p.real.rename(nil, dir, from, to)
@@ -158,7 +207,7 @@ probe_io :: proc(p: ^Probe) -> Convert_Io {
 	p.out = strings.builder_make(context.temp_allocator)
 	p.dir_fd = -2
 	return Convert_Io{
-		ctx = p, open_dir = probe_open_dir, identify = probe_identify, make_dir = probe_make_dir,
+		ctx = p, open_dir = probe_open_dir, identify = probe_identify, entry = probe_entry, custody = probe_custody, make_dir = probe_make_dir,
 		close = probe_close, nonce = probe_nonce, create = probe_create, write = probe_write,
 		sync = probe_sync, rename = probe_rename, unlink = probe_unlink, out = probe_out,
 	}
@@ -322,6 +371,54 @@ documents_publication_writes_exact_private_files :: proc(t: ^testing.T) {
 		testing.expect(t, posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK)
 		testing.expect_value(t, transmute(u16)st.st_mode & 0o777, u16(0o600))
 	}
+
+	// The name is taken over after the create: nothing of it is published.
+	for unreadable in ([2]bool{false, true}) {
+		base = documents_fixture(t)
+		out := make_out(t, base)
+		taken := Probe{zero_nonce = true, substitute_at = 0 if unreadable else 1, unreadable_entry = unreadable}
+		run = documents_publish(t, &taken, base, 1)
+		testing.expect_value(t, run.status, 1)
+		testing.expect_value(t, taken.renames, 0)
+		testing.expect_value(t, taken.unlinks, 0)
+		testing.expect_value(t, taken.opened, taken.closed)
+		testing.expect(t, !exists(in_dir(out, "/a.json")))
+		testing.expect_value(t, read_text(strings.concatenate({out, STAGE}, context.temp_allocator)),
+			"document-bytes" if unreadable else "foreign")
+		testing.expect(t, strings.contains(strings.to_string(taken.out), "refused write-failed: document: a.json\n"))
+	}
+
+	// Ordinary directories take files; one that others can write to does not.
+	Mode_Case :: struct {
+		mode:  posix.mode_t,
+		takes: bool,
+	}
+	ordinary := Mode_Case{{.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IXGRP, .IROTH, .IXOTH}, true}
+	group := Mode_Case{{.IRUSR, .IWUSR, .IXUSR, .IRGRP, .IWGRP, .IXGRP}, false}
+	others := Mode_Case{{.IRUSR, .IWUSR, .IXUSR, .IROTH, .IWOTH, .IXOTH}, false}
+	for c in ([]Mode_Case{ordinary, group, others}) {
+		base = documents_fixture(t)
+		out := make_out(t, base)
+		testing.expect(t, posix.chmod(strings.clone_to_cstring(out, context.temp_allocator), c.mode) == .OK)
+		moded: Probe
+		run = documents_publish(t, &moded, base, 1)
+		testing.expect_value(t, run.status, 0 if c.takes else 1)
+		testing.expect_value(t, run.diagnostic, "" if c.takes else CONVERT_SHARED)
+		testing.expect_value(t, moded.creates, 1 if c.takes else 0)
+		testing.expect_value(t, exists(in_dir(out, "/a.json")), c.takes)
+	}
+	// Refused custody (another owner, an ACL), and a shared directory that
+	// appears between the walk and the mkdir.
+	for shared_first in ([2]bool{false, true}) {
+		base = documents_fixture(t)
+		refused := Probe{no_custody = !shared_first, shared_first = shared_first}
+		run = documents_publish(t, &refused, base, 1)
+		testing.expect_value(t, run.status, 1)
+		testing.expect_value(t, run.diagnostic, CONVERT_SHARED)
+		testing.expect_value(t, refused.made, 1)
+		testing.expect_value(t, refused.creates, 0)
+		testing.expect(t, !exists(in_dir(base, "/a/out/a.json")))
+	}
 }
 
 @(test)
@@ -358,6 +455,24 @@ documents_owned_stage_is_removed_on_failure :: proc(t: ^testing.T) {
 		testing.expect_value(t, p.unlinks, 1)
 		testing.expect_value(t, p.renames, 0)
 		testing.expect(t, !exists(strings.concatenate({out, STAGE}, context.temp_allocator)))
+		testing.expect(t, !exists(in_dir(out, "/a.json")))
+	}
+
+	// The same failures after the name was taken over remove nothing.
+	replaced := []Probe{
+		{fail_sync = true, substitute_at = 1}, {fail_close = true, substitute_at = 1},
+		{fail_rename_at = 1, substitute_on_rename = true},
+	}
+	for fault in replaced {
+		base := documents_fixture(t)
+		out := make_out(t, base)
+		p := fault
+		p.zero_nonce = true
+		run := documents_publish(t, &p, base, 1)
+		testing.expect_value(t, run.status, 1)
+		testing.expect_value(t, p.unlinks, 0)
+		testing.expect_value(t, p.opened, p.closed)
+		testing.expect_value(t, read_text(strings.concatenate({out, STAGE}, context.temp_allocator)), "foreign")
 		testing.expect(t, !exists(in_dir(out, "/a.json")))
 	}
 }

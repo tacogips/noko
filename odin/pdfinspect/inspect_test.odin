@@ -438,3 +438,76 @@ test_inspect_trailer_info_is_judged_after_parsing :: proc(t: ^testing.T) {
 	direct.trailer_extra = "/Info << /Title (Synthetic) >>"
 	expect_refusal(t, direct, .Damaged, .Missing_Reference)
 }
+
+// A zlib stream of `empty` empty fixed blocks, ten bits each, then a final one.
+@(private = "file")
+fixed_blocks :: proc(empty: int) -> []u8 {
+	out := make([dynamic]u8, context.temp_allocator)
+	append(&out, 0x78, 0x9c)
+	bits, used: u32
+	for i in 0 ..= empty {
+		// The last-block bit, block type 01 and the seven zero bits of end of block.
+		block: u32 = 0b011 if i == empty else 0b010
+		bits |= block << used
+		used += 10
+		for used >= 8 {
+			append(&out, u8(bits))
+			bits >>= 8
+			used -= 8
+		}
+	}
+	if used > 0 {
+		append(&out, u8(bits))
+	}
+	// Adler-32 of nothing.
+	append(&out, 0, 0, 0, 1)
+	return out[:]
+}
+
+@(test)
+test_inflate_fixed_tables_are_built_once :: proc(t: ^testing.T) {
+	// Stored "abc": no fixed block.
+	stored := [14]u8{0x78, 0x01, 0x01, 0x03, 0x00, 0xfc, 0xff, 'a', 'b', 'c', 0x02, 0x4d, 0x01, 0x27}
+	builds := 0
+	out, st := inflate_counted(stored[:], 3, context.allocator, &builds)
+	testing.expect_value(t, st, Inflate_Status.Ok)
+	testing.expect_value(t, builds, 0)
+	delete(out)
+	for empty in ([2]int{0, 10_000}) {
+		builds = 0
+		out, st = inflate_counted(fixed_blocks(empty), 0, context.allocator, &builds)
+		testing.expect_value(t, st, Inflate_Status.Ok)
+		testing.expect_value(t, len(out), 0)
+		testing.expect_value(t, builds, 1)
+		delete(out)
+	}
+	// Stored "ab" (not final), then a final fixed block holding "c": the code of
+	// 'c' is 0x30 + 99 in eight bits, sent from its high bit, then end of block.
+	mixed := [16]u8{0x78, 0x01, 0x00, 0x02, 0x00, 0xfd, 0xff, 'a', 'b', 0x4b, 0x06, 0x00, 0x02, 0x4d, 0x01, 0x27}
+	builds = 0
+	out, st = inflate_counted(mixed[:], 3, context.allocator, &builds)
+	testing.expect_value(t, st, Inflate_Status.Ok)
+	testing.expect_value(t, string(out), "abc")
+	testing.expect_value(t, builds, 1)
+	delete(out)
+
+	Case :: struct {
+		input:  []u8,
+		cap:    u64,
+		status: Inflate_Status,
+	}
+	wrong := mixed
+	wrong[15] = 0x28
+	trailing: [17]u8
+	copy(trailing[:], mixed[:])
+	for c in ([]Case{
+		{wrong[:], 3, .Bad_Data},
+		{mixed[:11], 3, .Bad_Data},
+		{trailing[:], 3, .Bad_Data},
+		{mixed[:], 2, .Over_Cap},
+	}) {
+		out, st = inflate_counted(c.input, c.cap, context.allocator, nil)
+		testing.expect_value(t, st, c.status)
+		testing.expect(t, out == nil)
+	}
+}

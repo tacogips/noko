@@ -6,12 +6,18 @@ package main
 // written to. Every name, refusal slot and report byte is prepared before the
 // first effect; after it nothing is allocated. See
 // docs/migration/noko-workflow-convert.md.
+//
+// Files are written only into a directory that the caller alone can change
+// (custody). A rename goes by name, so checking a name cannot be atomic with it:
+// processes of the same user are assumed to leave the stage file alone. Its
+// identity is compared before rename and removal as a second precaution.
 
 import "core:crypto"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import pdfcli "../../pdfcli"
+import publisher "../../workflowcopy/local"
 import wc "../../workflowconvert"
 
 @(private)
@@ -38,6 +44,10 @@ Convert_Io :: struct {
 	// dir < 0 opens the absolute name. Directories only, links refused.
 	open_dir: proc(ctx: rawptr, dir: i32, name: cstring) -> (i32, posix.Errno),
 	identify: proc(ctx: rawptr, fd: i32) -> (Identity, bool),
+	// The identity of what a name holds now, links not followed.
+	entry:    proc(ctx: rawptr, dir: i32, name: cstring) -> (Identity, bool),
+	// Whether only the caller can change the names in the directory.
+	custody:  proc(ctx: rawptr, fd: i32) -> bool,
 	// true when the directory was made or already exists.
 	make_dir: proc(ctx: rawptr, dir: i32, name: cstring) -> bool,
 	close:    proc(ctx: rawptr, fd: i32) -> bool,
@@ -69,6 +79,20 @@ host_identify :: proc(ctx: rawptr, fd: i32) -> (Identity, bool) {
 		return {}, false
 	}
 	return Identity{u64(st.st_dev), u64(st.st_ino)}, true
+}
+
+@(private = "file")
+host_entry :: proc(ctx: rawptr, dir: i32, name: cstring) -> (Identity, bool) {
+	st: posix.stat_t
+	if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+		return {}, false
+	}
+	return Identity{u64(st.st_dev), u64(st.st_ino)}, true
+}
+
+@(private = "file")
+host_custody :: proc(ctx: rawptr, fd: i32) -> bool {
+	return publisher.held_by_caller(fd)
 }
 
 @(private = "file")
@@ -133,7 +157,7 @@ host_out :: proc(ctx: rawptr, data: string) -> bool {
 @(private)
 convert_host_io :: proc() -> Convert_Io {
 	return Convert_Io{
-		open_dir = host_open_dir, identify = host_identify, make_dir = host_make_dir, close = host_close,
+		open_dir = host_open_dir, identify = host_identify, entry = host_entry, custody = host_custody, make_dir = host_make_dir, close = host_close,
 		nonce = host_nonce, create = host_create, write = host_write, sync = host_sync,
 		rename = host_rename, unlink = host_unlink, out = host_out,
 	}
@@ -152,6 +176,7 @@ Destination_Status :: enum u8 {
 	Ok,
 	Inside, // a source folder or below one
 	Failed, // could not be verified, so nothing may be written
+	Untrusted, // others can change its names
 }
 
 @(private = "file")
@@ -230,11 +255,12 @@ destination_open :: proc(io: Convert_Io, path: string, trees: []Identity, a: mem
 }
 
 // Creates a missing destination below the held parent. What is opened is
-// checked again, also when somebody else created it first.
+// checked again, also when somebody else created it first. Ok only with custody
+// of the held directory, whoever made it.
 @(private = "file")
 destination_create :: proc(io: Convert_Io, d: ^Destination, trees: []Identity) -> Destination_Status {
 	if d.dir >= 0 {
-		return .Ok
+		return .Ok if io.custody(io.ctx, d.dir) else .Untrusted
 	}
 	if !io.make_dir(io.ctx, d.parent, d.leaf) {
 		return .Failed
@@ -249,7 +275,7 @@ destination_create :: proc(io: Convert_Io, d: ^Destination, trees: []Identity) -
 		return status
 	}
 	d.dir = dir
-	return .Ok
+	return .Ok if io.custody(io.ctx, dir) else .Untrusted
 }
 
 @(private)
@@ -263,10 +289,19 @@ destination_close :: proc(io: Convert_Io, d: ^Destination) {
 	d.parent, d.dir = -1, -1
 }
 
-// Writes and syncs bytes to a new stage file below dir and leaves its name in
-// name. Only a file this call created is ever removed.
+// Whether the name still holds the file this call created. A name that cannot
+// be read counts as changed.
 @(private = "file")
-stage_write :: proc(io: Convert_Io, dir: i32, bytes: []u8, name: ^Convert_Stage_Name) -> bool {
+still_staged :: proc(io: Convert_Io, dir: i32, name: cstring, acquired: Identity) -> bool {
+	current, known := io.entry(io.ctx, dir, name)
+	return known && current == acquired
+}
+
+// Writes and syncs bytes to a new stage file below dir, leaves its name in name
+// and returns the identity of the file. Only the file this call created is ever
+// removed, and nothing is removed when its identity cannot be told.
+@(private = "file")
+stage_write :: proc(io: Convert_Io, dir: i32, bytes: []u8, name: ^Convert_Stage_Name) -> (acquired: Identity, ok: bool) {
 	hex := "0123456789abcdef"
 	for _ in 0 ..< CONVERT_STAGE_TRIES {
 		nonce: [8]u8
@@ -283,12 +318,13 @@ stage_write :: proc(io: Convert_Io, dir: i32, bytes: []u8, name: ^Convert_Stage_
 			if err == .EEXIST || err == .EINTR {
 				continue
 			}
-			return false
+			return {}, false
 		}
-		written := true
+		identity, known := io.identify(io.ctx, fd)
+		written := known
 		interrupts := 0
 		rest := bytes
-		for len(rest) > 0 {
+		for written && len(rest) > 0 {
 			n, write_error := io.write(io.ctx, fd, rest)
 			if n > 0 {
 				rest = rest[n:]
@@ -299,7 +335,6 @@ stage_write :: proc(io: Convert_Io, dir: i32, bytes: []u8, name: ^Convert_Stage_
 				continue
 			}
 			written = false
-			break
 		}
 		for written {
 			sync_error := io.sync(io.ctx, fd)
@@ -314,27 +349,34 @@ stage_write :: proc(io: Convert_Io, dir: i32, bytes: []u8, name: ^Convert_Stage_
 		if !io.close(io.ctx, fd) {
 			written = false
 		}
-		if !written {
+		if !written && known && still_staged(io, dir, stage, identity) {
 			io.unlink(io.ctx, dir, stage)
 		}
-		return written
+		return identity, written
 	}
-	return false
+	return {}, false
 }
 
 // One exclusive rename of a synced staged file. None on success.
 @(private = "file")
 publish :: proc(io: Convert_Io, dir: i32, leaf: cstring, bytes: []u8) -> wc.Code {
 	name: Convert_Stage_Name
-	if !stage_write(io, dir, bytes, &name) {
+	acquired, staged := stage_write(io, dir, bytes, &name)
+	if !staged {
 		return .Write_Failed
 	}
 	stage := cstring(&name[0])
+	// What another writer put under the name is neither published nor removed.
+	if !still_staged(io, dir, stage, acquired) {
+		return .Write_Failed
+	}
 	err := io.rename(io.ctx, dir, stage, leaf)
 	if err == .NONE {
 		return .None
 	}
-	io.unlink(io.ctx, dir, stage)
+	if still_staged(io, dir, stage, acquired) {
+		io.unlink(io.ctx, dir, stage)
+	}
 	return .Output_Exists if err == .EEXIST else .Write_Failed
 }
 
@@ -374,6 +416,8 @@ plan_results :: proc(results: []wc.Result, output: string, a: mem.Allocator) -> 
 
 @(private)
 CONVERT_OUTSIDE :: "workflow convert: --dir must be outside every source folder"
+@(private)
+CONVERT_SHARED :: "workflow convert: --dir must be owned by you, not writable by group or others, and have no ACL"
 
 // Publishes the converted results into dest, when output is not "", and writes
 // the report. diagnostic is "" or what the caller says on stderr. It borrows a.
@@ -412,6 +456,8 @@ convert_finish :: proc(
 			return 2, CONVERT_OUTSIDE
 		case .Failed:
 			return 1, cannot_create
+		case .Untrusted:
+			return 1, CONVERT_SHARED
 		case .Ok:
 		}
 		published := false

@@ -673,3 +673,261 @@ test_name_tree_shared_kids_hit_the_production_limit :: proc(t: ^testing.T) {
  testing.expect_value(t, code_of(f), "name-tree")
  testing.expect_value(t, len(out.buf), 0)
 }
+
+// Writes one subset part and says whether it succeeded.
+@(private = "file")
+part :: proc(t: ^testing.T, s: ^Session, page: u32, loc := #caller_location) -> Output {
+	out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(page)})
+	testing.expectf(t, f == nil, "write: %v", f, loc = loc)
+	return out
+}
+
+// The part fails with a limit of this code and publishes nothing.
+@(private = "file")
+refused_part :: proc(t: ^testing.T, s: ^Session, code: string, loc := #caller_location) {
+	out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+	defer output_destroy(&out)
+	expect_fault(t, f, .Limit, code, loc = loc)
+	testing.expect_value(t, len(out.buf), 0, loc = loc)
+}
+
+// `parents` fields that share one Kids array of `kids` widgets, each placed on
+// page `on` (object 3 or 4).
+@(private = "file")
+shared_form_pdf :: proc(parents, kids, on: int) -> []u8 {
+	objects := make([dynamic]string, context.temp_allocator)
+	fields := strings.builder_make(context.temp_allocator)
+	list := strings.builder_make(context.temp_allocator)
+	// 1 catalog, 2 pages, 3 and 4 pages, 5 the array, then parents, then kids.
+	for i in 0 ..< parents {
+		fmt.sbprintf(&fields, "%d 0 R ", 6 + i)
+	}
+	for i in 0 ..< kids {
+		fmt.sbprintf(&list, "%d 0 R ", 6 + parents + i)
+	}
+	append(&objects,
+		fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [%s] >> >>", strings.to_string(fields)),
+		PAGES_TWO,
+		"<< /Type /Page /Parent 2 0 R >>",
+		"<< /Type /Page /Parent 2 0 R >>",
+		fmt.tprintf("[%s]", strings.to_string(list)))
+	for _ in 0 ..< parents {
+		append(&objects, "<< /FT /Tx /T (parent) /Kids 5 0 R >>")
+	}
+	for _ in 0 ..< kids {
+		append(&objects, fmt.tprintf("<< /Subtype /Widget /P %d 0 R >>", on))
+	}
+	return build_pdf(objects[:])
+}
+
+@(test)
+test_form_visits_are_charged_over_all_parts :: proc(t: ^testing.T) {
+	// 3 roots, then 4 scheduled and 4 examined under each of them.
+	VISITS :: 3 + 3 * 4 + 3 * 4
+	for on in ([2]int{3, 4}) {
+		input := shared_form_pdf(3, 4, on)
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {input}) == nil)
+		for parts in 1 ..= 2 {
+			out := part(t, &s, 0)
+			defer output_destroy(&out)
+			testing.expect_value(t, s.budget.form, u64(parts * VISITS))
+			// Widgets of the kept page stay; with all kids dropped, so do the parents.
+			testing.expect_value(t, has(out.buf[:], "(parent)"), on == 3)
+		}
+		s.budget.form = MAX_FORM_VISITS - VISITS
+		out := part(t, &s, 0)
+		output_destroy(&out)
+		testing.expect_value(t, s.budget.form, u64(MAX_FORM_VISITS))
+		s.budget.form = MAX_FORM_VISITS - VISITS + 1
+		refused_part(t, &s, "form")
+		// The last scan did not fit; nothing was charged for it.
+		testing.expect_value(t, s.budget.form, u64(MAX_FORM_VISITS - 3))
+	}
+}
+
+@(test)
+test_form_roots_are_bounded :: proc(t: ^testing.T) {
+	for count in ([2]int{MAX_TREE_NODES, MAX_TREE_NODES + 1}) {
+		fields := strings.repeat("5 0 R ", count, context.temp_allocator)
+		input := build_pdf({
+			fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [%s] >> >>", fields),
+			PAGES_TWO,
+			"<< /Type /Page /Parent 2 0 R >>",
+			"<< /Type /Page /Parent 2 0 R >>",
+			"<< /FT /Tx >>",
+		})
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {input}) == nil)
+		if count > MAX_TREE_NODES {
+			refused_part(t, &s, "form")
+			testing.expect_value(t, s.budget.form, u64(0))
+		} else {
+			out := part(t, &s, 0)
+			output_destroy(&out)
+			testing.expect_value(t, s.budget.form, u64(count))
+		}
+	}
+}
+
+// Page one lists one annotation `times` times. The annotation has 100 other
+// pairs beside `typed`, and page two has its own attachment.
+@(private = "file")
+repeated_annot_pdf :: proc(typed: string, times: int) -> []u8 {
+	annot := strings.builder_make(context.temp_allocator)
+	strings.write_string(&annot, "<< ")
+	strings.write_string(&annot, typed)
+	for i in 0 ..< 100 {
+		fmt.sbprintf(&annot, " /K%d 0", i)
+	}
+	strings.write_string(&annot, " >>")
+	return build_pdf({
+		CATALOG,
+		PAGES_TWO,
+		fmt.tprintf("<< /Type /Page /Parent 2 0 R /Annots [%s] >>", strings.repeat("5 0 R ", times, context.temp_allocator)),
+		"<< /Type /Page /Parent 2 0 R /Annots [7 0 R] >>",
+		strings.to_string(annot),
+		"<< /Type /Filespec /F (KEPT-FILE) >>",
+		"<< /Type /Annot /Subtype /FileAttachment /FS 8 0 R >>",
+		"<< /Type /Filespec /F (REMOVED-FILE) >>",
+	})
+}
+
+@(test)
+test_annotation_scans_are_charged_before_they_run :: proc(t: ^testing.T) {
+	Case :: struct {
+		typed: string,
+		scan:  u64, // probes of one listing
+	}
+	// 100 pairs and one comparison; the typed forms have one or two more pairs.
+	cases := []Case{
+		{"", 101},
+		{"/Subtype /Link", 102},
+		{"/Subtype /FileAttachment /FS 6 0 R", 2 * 103},
+	}
+	// Page two: its attachment has three pairs, scanned for Subtype and FS.
+	OTHER :: 2 * 4
+	TIMES :: 50
+	for c in cases {
+		input := repeated_annot_pdf(c.typed, TIMES)
+		exact := u64(TIMES) * c.scan + OTHER
+		{
+			s: Session
+			defer session_close(&s)
+			testing.expect(t, session_open(&s, {input}) == nil)
+			s.budget.probes = MAX_PROBES - exact
+			out := part(t, &s, 0)
+			defer output_destroy(&out)
+			testing.expect_value(t, s.budget.probes, u64(MAX_PROBES))
+			testing.expect_value(t, has(out.buf[:], "KEPT-FILE"), strings.contains(c.typed, "FileAttachment"))
+			testing.expect(t, !has(out.buf[:], "REMOVED-FILE"))
+		}
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {input}) == nil)
+		s.budget.probes = MAX_PROBES - exact + 1
+		refused_part(t, &s, "annotations")
+		testing.expect(t, s.budget.probes <= MAX_PROBES)
+	}
+	// An ordinary small page is far from the limit.
+	s: Session
+	defer session_close(&s)
+	testing.expect(t, session_open(&s, {repeated_annot_pdf("/Subtype /Link", 1)}) == nil)
+	out := part(t, &s, 0)
+	output_destroy(&out)
+	testing.expect_value(t, s.budget.probes, u64(102 + OTHER))
+}
+
+// Two pages with 50 links each, all naming the string held by object 5. Object 6
+// is the name tree; object 7 only keeps the links numbered from 8.
+// With aliases, objects 108 and 109 both forward to 5 and the links name them in
+// turn.
+@(private = "file")
+linked_pdf :: proc(key, tree: string, aliases := false) -> []u8 {
+	objects := make([dynamic]string, context.temp_allocator)
+	first := strings.builder_make(context.temp_allocator)
+	second := strings.builder_make(context.temp_allocator)
+	for i in 0 ..< 50 {
+		fmt.sbprintf(&first, "%d 0 R ", 8 + i)
+		fmt.sbprintf(&second, "%d 0 R ", 58 + i)
+	}
+	append(&objects,
+		"<< /Type /Catalog /Pages 2 0 R /Names << /Dests 6 0 R >> >>",
+		PAGES_TWO,
+		fmt.tprintf("<< /Type /Page /Parent 2 0 R /Annots [%s] >>", strings.to_string(first)),
+		fmt.tprintf("<< /Type /Page /Parent 2 0 R /Annots [%s] >>", strings.to_string(second)),
+		key,
+		tree,
+		"null")
+	for i in 0 ..< 100 {
+		dest := 5
+		if aliases {
+			dest = 108 + i % 2
+		}
+		append(&objects, fmt.tprintf("<< /Subtype /Link /Dest %d 0 R >>", dest))
+	}
+	if aliases {
+		append(&objects, "5 0 R", "5 0 R")
+	}
+	return build_pdf(objects[:])
+}
+
+@(test)
+test_named_destinations_are_looked_up_once :: proc(t: ^testing.T) {
+	long := strings.concatenate({"(", strings.repeat("k", 10_000, context.temp_allocator), ")"}, context.temp_allocator)
+	named := fmt.tprintf("<< /Names [%s [3 0 R /Fit]] >>", long)
+	Case :: struct {
+		key, tree: string,
+		decoded:   u64,
+		// Whether the links of part one and part two keep their destination.
+		kept: [2]bool,
+	}
+	cases := []Case{
+		// A hit: kept where page one is, removed where it is not.
+		{long, named, u64(len(long)), {true, false}},
+		// A miss is remembered too.
+		{"(missing)", named, u64(len("(missing)")), {true, true}},
+		// No names, nothing to decode.
+		{long, "<< >>", 0, {true, true}},
+		// A name that leads to itself counts as removed.
+		{"(a)", "<< /Names [(a) 5 0 R] >>", 3, {false, false}},
+	}
+	for c in cases {
+		s: Session
+		defer session_close(&s)
+		testing.expect(t, session_open(&s, {linked_pdf(c.key, c.tree)}) == nil)
+		for page in 0 ..< 2 {
+			out := part(t, &s, u32(page))
+			defer output_destroy(&out)
+			testing.expect_value(t, has(out.buf[:], "/Dest "), c.kept[page])
+			testing.expect_value(t, s.budget.key_bytes, c.decoded)
+		}
+	}
+	// The decode bound is checked before the key is decoded.
+	s: Session
+	defer session_close(&s)
+	testing.expect(t, session_open(&s, {linked_pdf(long, named)}) == nil)
+	s.budget.key_bytes = MAX_DECODED - u64(len(long)) + 1
+	refused_part(t, &s, "destinations")
+
+	// Two objects that forward to the key share its one lookup, over both parts.
+	for c in cases[:2] {
+		a: Session
+		defer session_close(&a)
+		testing.expect(t, session_open(&a, {linked_pdf(c.key, c.tree, true)}) == nil)
+		a.budget.key_bytes = MAX_DECODED - c.decoded
+		for page in 0 ..< 2 {
+			out := part(t, &a, u32(page))
+			defer output_destroy(&out)
+			testing.expect_value(t, has(out.buf[:], "/Dest "), c.kept[page])
+			testing.expect_value(t, a.budget.key_bytes, u64(MAX_DECODED))
+		}
+	}
+	short: Session
+	defer session_close(&short)
+	testing.expect(t, session_open(&short, {linked_pdf(long, named, true)}) == nil)
+	short.budget.key_bytes = MAX_DECODED - u64(len(long)) + 1
+	refused_part(t, &short, "destinations")
+}

@@ -240,7 +240,9 @@ resolve_parent :: proc(s: ^State, id: string, stack: ^Stack) -> (parent: Workflo
 		return {}, inheritance_problem("too deep")
 	}
 	parent, problem = resolve(s, at, stack)
-	if problem.code != .None && problem.code != .Inheritance {
+	// The call's search allowance is not the parent's fault: it keeps its name.
+	spent := s.scan_refused && problem.code == .Too_Large
+	if problem.code != .None && problem.code != .Inheritance && !spent {
 		return {}, inheritance_problem("parent unusable")
 	}
 	return

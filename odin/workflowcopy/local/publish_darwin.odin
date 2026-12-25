@@ -193,6 +193,14 @@ spelled :: proc(fd: i32, want: string) -> bool {
 	return string(path[:n]) == want
 }
 
+// Whether fd is a directory only the caller can change the names of: owned by
+// the caller, not writable by group or others, and without any ACL. Any ACL is
+// refused, a deny-only one too, since its entries are not read.
+held_by_caller :: proc(fd: i32) -> bool {
+	m, ok := fd_meta(fd)
+	return ok && is_dir(m) && m.mode & 0o022 == 0 && m.uid == u64(posix.geteuid()) && no_acl(fd)
+}
+
 @(private)
 private_dir :: proc(fd: i32) -> (Meta, bool) {
 	m, ok := fd_meta(fd)

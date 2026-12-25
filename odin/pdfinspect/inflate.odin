@@ -35,6 +35,10 @@ Inflater :: struct {
 	out:    [dynamic]u8,
 	cap:    int,
 	status: Inflate_Status,
+	// The tables of fixed blocks, built by the first one.
+	fixed_len, fixed_dist: Huffman,
+	fixed_built:           bool,
+	fixed_builds:          int, // constructions made, read by tests
 }
 
 @(private, rodata)
@@ -196,8 +200,7 @@ stored_block :: proc(s: ^Inflater) -> bool {
 }
 
 @(private)
-fixed_block :: proc(s: ^Inflater) -> bool {
-	lencode, distcode: Huffman
+build_fixed :: proc(s: ^Inflater) {
 	lengths: [FIX_LCODES]u16
 	for k in 0 ..< 144 {
 		lengths[k] = 8
@@ -211,13 +214,22 @@ fixed_block :: proc(s: ^Inflater) -> bool {
 	for k in 280 ..< FIX_LCODES {
 		lengths[k] = 8
 	}
-	construct(&lencode, lengths[:])
+	construct(&s.fixed_len, lengths[:])
 	dl: [MAX_DCODES]u16
 	for k in 0 ..< MAX_DCODES {
 		dl[k] = 5
 	}
-	construct(&distcode, dl[:])
-	return codes(s, &lencode, &distcode)
+	construct(&s.fixed_dist, dl[:])
+	s.fixed_built = true
+	s.fixed_builds += 1
+}
+
+@(private)
+fixed_block :: proc(s: ^Inflater) -> bool {
+	if !s.fixed_built {
+		build_fixed(s)
+	}
+	return codes(s, &s.fixed_len, &s.fixed_dist)
 }
 
 @(private)
@@ -295,6 +307,12 @@ adler32 :: proc "contextless" (data: []u8) -> u32 {
 // allocated from `a` with its exact length. On any other status nothing is
 // owned. `cap` bounds the output size.
 inflate_zlib :: proc(src: []u8, cap: u64, a: mem.Allocator) -> (out: []u8, status: Inflate_Status) {
+	return inflate_counted(src, cap, a, nil)
+}
+
+// inflate_zlib, adding the fixed table pairs it built to fixed_builds.
+@(private)
+inflate_counted :: proc(src: []u8, cap: u64, a: mem.Allocator, fixed_builds: ^int) -> (out: []u8, status: Inflate_Status) {
 	if len(src) < 6 {
 		return nil, .Bad_Data
 	}
@@ -310,6 +328,10 @@ inflate_zlib :: proc(src: []u8, cap: u64, a: mem.Allocator) -> (out: []u8, statu
 	}
 	s.out = make([dynamic]u8, 0, min(limit, 256), a)
 	defer delete(s.out)
+	// Runs before the delete above, on every way out.
+	defer if fixed_builds != nil {
+		fixed_builds^ += s.fixed_builds
+	}
 	for {
 		last, ok := get_bits(&s, 1)
 		if !ok {

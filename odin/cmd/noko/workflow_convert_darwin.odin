@@ -179,7 +179,7 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, a: me
 
 // data is the Convert_Host in the frame of convert_prepared.
 @(private = "file")
-read_source :: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -> ([]u8, wc.Read_Status) {
+read_source :: proc(data: rawptr, source: int, path: string, limit: int, a: mem.Allocator) -> ([]u8, wc.Read_Status) {
 	h := (^Convert_Host)(data)
 	full := h.definitions[source]
 	if path != "" {
@@ -201,6 +201,10 @@ read_source :: proc(data: rawptr, source: int, path: string, a: mem.Allocator) -
 	defer {
 		mem.zero_slice(bytes)
 		delete(bytes, heap)
+	}
+	// Checked before the copy, so an over-budget file never reaches the arena.
+	if len(bytes) > limit {
+		return nil, .Too_Large
 	}
 	owned, err := make([]u8, len(bytes), a)
 	if err != nil {
@@ -347,7 +351,8 @@ convert_prepared :: proc(ctx: rawptr, prepared: Convert_Prepared) -> (status: in
 			return 2, CONVERT_OUTSIDE
 		case .Failed:
 			return 1, strings.concatenate({"cannot create directory '", output, "'"}, a)
-		case .Ok:
+		case .Untrusted, .Ok:
+			// Custody is checked when the files are about to be written.
 		}
 	}
 

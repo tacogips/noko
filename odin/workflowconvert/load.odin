@@ -20,6 +20,9 @@ Payload :: struct {
 	has_tree:              bool,
 	code:                  Code,
 	field, detail:         string,
+	// Built by the first prompt that names one, after inheritance and patches.
+	// Loaded payloads never build it, so resolved copies do not share it.
+	variables:             Variables,
 }
 
 @(private)
@@ -35,12 +38,26 @@ Loaded :: struct {
 State :: struct {
 	sources:    []Source,
 	files:      Files,
+	// The result arena, or the memory of the current workflow while it is judged.
 	a:          mem.Allocator,
 	watched:    ^Watched,
+	backing:    mem.Allocator, // the scratch of convert
 	loaded:     []Loaded,
 	read_files: int,
 	read_bytes: int,
-	replaced:   int, // bytes of replaced strings in the current workflow
+	exhausted:  bool, // a read passed what was left of read_bytes
+	scanned:    int,  // bytes searched for replacements, over the whole call
+	replaced:   int,  // bytes of replaced strings in the current workflow
+	// A search of the current workflow was refused for MAX_SCANNED.
+	scan_refused: bool,
+	stats:      Stats,
+}
+
+// Work actually done, read by tests.
+@(private)
+Stats :: struct {
+	index_builds, index_inserts: int,
+	classified, digits:          int,
 }
 
 // The member of an object, or nil. The pointer lives until the object grows.
@@ -211,14 +228,25 @@ clean_path :: proc(raw: string) -> (string, bool) {
 	return path, true
 }
 
+// A file over what was left of the call's bytes ends all reading: each further
+// one would be read from disk only to be refused.
+@(private)
+over_allowance :: proc "contextless" (s: ^State, allowance: int) -> Code {
+	s.exhausted = allowance < MAX_FILE_BYTES
+	return .Too_Large
+}
+
 // Every read goes through here: it counts files and bytes.
 @(private)
 read_file :: proc(s: ^State, source: int, path: string) -> (bytes: []u8, code: Code) {
-	if s.read_files >= MAX_READ_FILES {
+	// With no byte left the host is not asked: it reads before it compares.
+	if s.read_files >= MAX_READ_FILES || s.exhausted || s.read_bytes >= MAX_READ_BYTES {
 		return nil, .Too_Large
 	}
 	s.read_files += 1
-	data, status := s.files.read(s.files.data, source, path, s.a)
+	// The host checks this before it copies, so no over-budget byte is kept.
+	allowance := min(MAX_FILE_BYTES, MAX_READ_BYTES - s.read_bytes)
+	data, status := s.files.read(s.files.data, source, path, allowance, s.a)
 	switch status {
 	case .Ok:
 	case .Unreadable:
@@ -226,9 +254,11 @@ read_file :: proc(s: ^State, source: int, path: string) -> (bytes: []u8, code: C
 	case .Out_Of_Memory:
 		s.watched.failed = true
 		return nil, .File_Unreadable
+	case .Too_Large:
+		return nil, over_allowance(s, allowance)
 	}
-	if len(data) > MAX_FILE_BYTES || len(data) > MAX_READ_BYTES - s.read_bytes {
-		return nil, .Too_Large
+	if len(data) > allowance {
+		return nil, over_allowance(s, allowance)
 	}
 	s.read_bytes += len(data)
 	return data, .None
@@ -356,6 +386,9 @@ load_source :: proc(s: ^State, index: int) -> (l: Loaded) {
 		return
 	}
 	l.id, l.usable = chosen.text, true
+	// A list this long is refused before any payload is used, so none is read.
+	// Its entries are still known to a patch that names them.
+	oversized := len(array_of(root, "nodes")) + len(array_of(root, "nodeRegistry")) > MAX_NODES
 	for section in ([2]string{"nodes", "nodeRegistry"}) {
 		entries := present(root, section)
 		if entries == nil || entries.kind != .Array {
@@ -365,6 +398,10 @@ load_source :: proc(s: ^State, index: int) -> (l: Loaded) {
 			node := string_of(entry, "id")
 			file := present(entry, "nodeFile")
 			if node == "" || file == nil {
+				continue
+			}
+			if oversized {
+				append(&l.payloads, Payload{node = node, code = .Too_Large, field = "nodeFile"})
 				continue
 			}
 			append(&l.payloads, load_payload(s, index, node, file^))

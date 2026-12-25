@@ -114,4 +114,45 @@ theorem longest_is_written (results : Alternatives) (c r : Bool) :
       rw [he]
       exact (Nat.max_eq_right (by omega)).symm
 
+-- The allowances of load.odin and derive.odin: a read of `size` bytes is kept
+-- only when it fits what is left of the call, and a search of `len` bytes is
+-- charged len + 1 before it runs.
+def admitRead (limit used size : Nat) : Option Nat :=
+  if size ≤ limit - used then some (used + size) else none
+
+def admitSearch (limit used len : Nat) : Option Nat :=
+  if len < limit - used then some (used + len + 1) else none
+
+theorem read_conserves (limit used size used' : Nat) (h : used ≤ limit)
+    (a : admitRead limit used size = some used') : used' = used + size ∧ used' ≤ limit := by
+  unfold admitRead at a
+  split at a
+  · injection a with a
+    omega
+  · contradiction
+
+theorem read_exact (limit used : Nat) (h : used ≤ limit) :
+    admitRead limit used (limit - used) = some limit := by
+  unfold admitRead
+  rw [if_pos (Nat.le_refl _)]
+  congr 1
+  omega
+
+theorem read_over (limit used : Nat) : admitRead limit used (limit - used + 1) = none := by
+  unfold admitRead
+  rw [if_neg (by omega)]
+
+theorem search_conserves (limit used len used' : Nat)
+    (a : admitSearch limit used len = some used') : used' = used + len + 1 ∧ used' ≤ limit := by
+  unfold admitSearch at a
+  split at a
+  · injection a with a
+    omega
+  · contradiction
+
+theorem search_refused_before_overflow (limit used len : Nat) (h : limit - used ≤ len) :
+    admitSearch limit used len = none := by
+  unfold admitSearch
+  rw [if_neg (by omega)]
+
 end ConvertReport
