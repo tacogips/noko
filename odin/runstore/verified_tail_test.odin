@@ -1,0 +1,253 @@
+#+build darwin
+#+test
+package runstore
+
+import "core:sys/posix"
+import "core:testing"
+import fc "../flowcore"
+import rs "../runstate"
+
+// The selection of a window append that follows a definite one reads and checks
+// every old frame but decodes none of them.
+
+// lifetime: the test's frame. The owner points at itself and is never copied.
+@(private = "file")
+Tail_Run :: struct {
+	owner:   Owner,
+	token:   u64,
+	root:    posix.FD,
+	plan:    ^fc.Plan,
+	h:       rs.Header,
+	binding: Binding,
+	probe:   Window_Probe,
+	a, b:    ^rs.Workspace,
+	head:    ^rs.Workspace, // the workspace of the live cursor
+	stamp:   Stamp,
+}
+
+@(private = "file")
+JOURNAL :: "0000000000000007/journal"
+
+@(private = "file")
+tail_close :: proc(r: ^Tail_Run) {
+	if r.root < 0 {return}
+	close(&r.owner, r.token)
+	posix.unlinkat(r.root, JOURNAL, {})
+	posix.unlinkat(r.root, "0000000000000007/pending", {})
+	posix.unlinkat(r.root, "0000000000000007", {.REMOVEDIR})
+	posix.unlinkat(r.root, "owner.lock", {})
+	posix.close(r.root)
+	fc.plan_release(&r.plan)
+	free(r.a)
+	free(r.b)
+}
+
+// An image of `old` frames: the route that pins the wave, then polls.
+@(private = "file")
+tail_open :: proc(t: ^testing.T, r: ^Tail_Run, old: int, prefix: string) -> bool {
+	ok: bool
+	r.root, _, ok = coverage_root(t, &r.owner, &r.token, prefix)
+	if !ok {return false}
+	code: fc.Code
+	r.plan, code = fc.plan_compile(transmute([]u8)string(literal_json), context.allocator)
+	r.a, r.b = new(rs.Workspace), new(rs.Workspace)
+	if !testing.expect(t, code == .None && r.plan != nil && r.a != nil && r.b != nil) {return false}
+	r.h = rs.Header{identity = {run_id = 7, definition = {0 = 1}, policy = {0 = 2}}, limit = 256, deadline_ms = 100}
+	r.binding = {plan = r.plan, identity = r.h.identity, mode = .Window}
+	created, stamp := create(&r.owner, r.token, r.h, r.binding, r.a)
+	if !testing.expect(t, created.status.reason == .None) {return false}
+	r.head, r.stamp = r.a, stamp
+	if !testing.expect_value(t, tail_append(r, win_route(r.h, 2, 9, 2)), Reason.None) {return false}
+	for int(r.stamp.revision) - 1 < old {
+		if !testing.expect_value(t, tail_append(r, tail_poll(r)), Reason.None) {return false}
+	}
+	return true
+}
+
+@(private = "file")
+tail_poll :: proc(r: ^Tail_Run) -> rs.Record {
+	return {identity = r.h.identity, expected = r.stamp.revision, revision = r.stamp.revision + 1, event = {op = .Poll}}
+}
+
+// One append on the live cursor; a success moves it.
+@(private = "file")
+tail_append :: proc(r: ^Tail_Run, record: rs.Record, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> Reason {
+	scratch := r.b if r.head == r.a else r.a
+	result, next := window_append(&r.owner, r.token, r.stamp, r.head, r.binding, record.event, record, window_probe_validate, &r.probe, scratch, cancel, cancel_ctx)
+	if result.status.reason == .None {r.head, r.stamp = scratch, next}
+	return result.status.reason
+}
+
+// Counts of one more poll.
+@(private = "file")
+counted :: proc(t: ^testing.T, r: ^Tail_Run) -> (decodes, checks: int) {
+	record := tail_poll(r)
+	record_decodes, frame_checks = 0, 0
+	testing.expect_value(t, tail_append(r, record), Reason.None)
+	return record_decodes, frame_checks
+}
+
+@(test)
+a_following_window_append_decodes_only_its_candidate :: proc(t: ^testing.T) {
+	for old in ([?]int{1, FRAME_BLOCK, FRAME_BLOCK + 1}) {
+		r := Tail_Run{root = -1}
+		defer tail_close(&r)
+		if !tail_open(t, &r, old, "vta") {return}
+		testing.expect(t, r.owner.verified.live && r.owner.verified.stamp == r.stamp && r.owner.verified.pin.pinned)
+
+		// old selection checks, old copy checks and old+1 of the candidate.
+		decodes, checks := counted(t, &r)
+		testing.expectf(t, decodes == old + 1 && checks == 3 * old + 1, "%d old: %d decodes, %d checks", old, decodes, checks)
+
+		// Cold: the same checks and every old record decoded at selection too.
+		r.owner.verified = {}
+		now := old + 1
+		decodes, checks = counted(t, &r)
+		testing.expectf(t, decodes == 2 * now + 1 && checks == 3 * now + 1, "%d cold: %d decodes, %d checks", now, decodes, checks)
+
+		// Facts of another cursor are not this one's.
+		r.owner.verified.stamp.cursor -= 1
+		now += 1
+		decodes, _ = counted(t, &r)
+		testing.expectf(t, decodes == 2 * now + 1, "%d stale facts: %d decodes", now, decodes)
+
+		// The carried pin still refuses a second route, and nothing is published.
+		before := r.stamp
+		second := win_route(r.h, r.stamp.revision + 1, 9, 2)
+		testing.expect_value(t, tail_append(&r, second), Reason.Invalid)
+		testing.expect(t, !r.owner.poisoned && r.stamp == before && r.owner.active_stamp == before)
+		summary, status := inspect(&r.owner, r.token, r.h.identity, 0, {})
+		testing.expect(t, status.reason == .None && summary.revision == before.revision)
+	}
+}
+
+// Rewrites the journal in place as another sound image of the same length: one
+// time value differs and the chain and seal follow it.
+@(private = "file")
+reseal :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
+	size, sized := image_size(r.stamp.revision)
+	image, made := make([]u8, int(size))
+	if !testing.expect(t, sized && made == nil) {return false}
+	defer delete(image)
+	fd := posix.openat(r.root, JOURNAL, {.RDWR})
+	if !testing.expect(t, fd >= 0) {return false}
+	defer posix.close(fd)
+	if !testing.expect(t, posix.pread(fd, raw_data(image), len(image), 0) == len(image)) {return false}
+	prior: Digest
+	copy(prior[:], image[112:144])
+	for rev in 2 ..= int(r.stamp.revision) {
+		at := HEADER_BYTES + (rev - 2) * FRAME_BYTES
+		body: [1042]u8
+		copy(body[:], image[at + 14:at + 1056])
+		if rev == int(r.stamp.revision) {body[88] ~= 1}
+		frame, digest, ok := encode_frame_version(body[:], prior, IMAGE_VERSION_WINDOW)
+		if !testing.expect(t, ok) {return false}
+		copy(image[at:], frame[:])
+		prior = digest
+	}
+	seal, sealed := encode_seal(r.stamp.revision, prior)
+	if !testing.expect(t, sealed && prior != r.stamp.digest) {return false}
+	copy(image[len(image) - SEAL_BYTES:], seal[:])
+	return testing.expect(t, posix.pwrite(fd, raw_data(image), len(image), 0) == len(image))
+}
+
+// Flips one byte inside the second frame of the journal.
+@(private = "file")
+damage_second_frame :: proc(t: ^testing.T, r: ^Tail_Run) -> bool {
+	fd := posix.openat(r.root, JOURNAL, {.RDWR})
+	if !testing.expect(t, fd >= 0) {return false}
+	defer posix.close(fd)
+	at := posix.off_t(HEADER_BYTES + FRAME_BYTES + 200)
+	one: [1]u8
+	if !testing.expect(t, posix.pread(fd, raw_data(one[:]), 1, at) == 1) {return false}
+	one[0] ~= 1
+	return testing.expect(t, posix.pwrite(fd, raw_data(one[:]), 1, at) == 1)
+}
+
+// With and without the carried facts a damaged or replaced image, a cancellation
+// and a failed selection end the same way.
+@(test)
+carried_facts_never_change_a_failure :: proc(t: ^testing.T) {
+	Damage :: enum {Changed_Byte, Resealed}
+	for damage in Damage {
+		for cold in ([2]bool{false, true}) {
+			r := Tail_Run{root = -1}
+			defer tail_close(&r)
+			if !tail_open(t, &r, 3, "vtb") {return}
+			if cold {r.owner.verified = {}}
+			switch damage {
+			case .Changed_Byte:
+				if !damage_second_frame(t, &r) {return}
+			case .Resealed:
+				if !reseal(t, &r) {return}
+			}
+			before := r.stamp
+			want := Reason.Corrupt if damage == .Changed_Byte else Reason.Stale
+			got := tail_append(&r, tail_poll(&r))
+			testing.expectf(t, got == want, "%v cold %v: %v", damage, cold, got)
+			testing.expect(t, r.stamp == before)
+			testing.expect(t, posix.faccessat(r.root, "0000000000000007/pending", {}, {}) != .OK, "a candidate was staged")
+		}
+	}
+
+	// A callback that would stop on a fourth sample never gets one: the damaged
+	// second frame is found by one scan, with the facts and without them.
+	for cold in ([2]bool{false, true}) {
+		d := Tail_Run{root = -1}
+		defer tail_close(&d)
+		if !tail_open(t, &d, 3, "vte") {return}
+		if cold {d.owner.verified = {}}
+		if !damage_second_frame(t, &d) {return}
+		before := d.stamp
+		head := d.head
+		record := tail_poll(&d)
+		scratch := d.b if d.head == d.a else d.a
+		late := Cancel_Fixture{stop_at = 4}
+		result, successor := window_append(&d.owner, d.token, d.stamp, d.head, d.binding, record.event, record, window_probe_validate, &d.probe, scratch, cancel_fixture, &late)
+		testing.expectf(t, result.status.reason == .Corrupt && late.calls == 3, "cold %v: %v after %d samples", cold, result.status.reason, late.calls)
+		testing.expect(t, successor == (Stamp{}) && d.owner.active_stamp == before && d.owner.workspace == head)
+		testing.expect(t, posix.faccessat(d.root, "0000000000000007/pending", {}, {}) != .OK, "a candidate was staged")
+	}
+
+	r := Tail_Run{root = -1}
+	defer tail_close(&r)
+	if !tail_open(t, &r, 3, "vtc") {return}
+	stop := Cancel_Fixture{stop_at = 3}
+	before := r.stamp
+	testing.expect_value(t, tail_append(&r, tail_poll(&r), cancel_fixture, &stop), Reason.Cancelled)
+	testing.expect(t, r.stamp == before && r.owner.verified.stamp == before)
+
+	// A failed selection revokes the cursor and the facts with it.
+	record := tail_poll(&r)
+	scratch := r.b if r.head == r.a else r.a
+	failed, next := append_internal(&r.owner, r.token, r.stamp, r.head, r.binding, {}, rs.Command{event = record.event}, record, nil, nil, scratch, false, nil, nil, window_select_none, window_probe_validate, &r.probe)
+	testing.expect(t, failed.status.reason == .Unknown_Commit && next == (Stamp{}))
+	testing.expect(t, r.owner.poisoned && !r.owner.verified.live)
+}
+
+@(private = "file")
+refused_sync :: proc "contextless" (fd: i32) -> Reason {return .IO}
+
+// The pin leaves prepare_pending only with a validated candidate.
+@(test)
+a_failed_candidate_sync_yields_no_pin :: proc(t: ^testing.T) {
+	r := Tail_Run{root = -1}
+	defer tail_close(&r)
+	if !tail_open(t, &r, 2, "vtd") {return}
+	dir := posix.openat(r.root, "0000000000000007", {.DIRECTORY})
+	if !testing.expect(t, dir >= 0) {return}
+	defer posix.close(dir)
+	// The selected image stands in for a candidate under the pending name.
+	if !testing.expect(t, posix.linkat(dir, "journal", dir, "pending", {}) == .OK) {return}
+	if !testing.expect(t, posix.unlinkat(dir, "journal", {}) == .OK) {return}
+	defer posix.renameat(dir, "pending", dir, "journal")
+	fd := posix.openat(dir, "pending", {.RDWR})
+	if !testing.expect(t, fd >= 0) {return}
+	defer posix.close(fd)
+	pin: Window_Pin
+	expected := r.owner.verified.summary
+	reason := prepare_pending(i32(dir), i32(fd), r.owner.root_device, r.owner.root_uid, r.h, expected, sync = refused_sync, pin_out = &pin)
+	testing.expect(t, reason == .IO && pin == (Window_Pin{}))
+	reason = prepare_pending(i32(dir), i32(fd), r.owner.root_device, r.owner.root_uid, r.h, expected, pin_out = &pin)
+	testing.expect(t, reason == .None && pin == r.owner.verified.pin && pin.pinned)
+}

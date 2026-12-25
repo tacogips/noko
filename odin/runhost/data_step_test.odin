@@ -2,6 +2,7 @@
 #+build darwin
 package runhost
 
+import ds "../datastep"
 import fr "../flowrun"
 import rs "../runstate"
 import "core:strings"
@@ -270,4 +271,185 @@ the_join_source_is_the_latest_success_of_the_fanout_step :: proc(t: ^testing.T) 
 	testing.expect(t, slot.n_items == 2 && slot.items[0] == "left" && slot.items[1] == "right")
 	// Without any success of the source before it there is no join source.
 	testing.expect(t, !join_source(s, {run_id = 1, serial = 1, step = 2}, slot))
+
+	// The reused slot: each gather, failed or not, is wiped before a compose,
+	// and the same gather works again afterwards.
+	pool := new(fr.Effect_Pool)
+	defer free(pool)
+	defer fr.effect_pool_destroy(pool)
+	if !pool_open(t, pool) {return}
+	Gather :: struct {serial: u32, ok: bool}
+	for row, round in ([?]Gather{{5, true}, {1, false}, {5, true}}) {
+		data_gather_cleared = 0
+		data_slot_reset(slot)
+		testing.expect_value(t, join_source(s, {run_id = 1, serial = row.serial, step = 2}, slot), row.ok)
+		testing.expect(t, slot.gathered)
+		slot.decoded[0], slot.out[0] = 's', 's'
+		data_gather_cleared = 0
+		data_slot_reset(slot)
+		testing.expectf(t, data_gather_cleared == 2 * fr.MAX_RESULT_BYTES, "round %d: %d", round, data_gather_cleared)
+		expect_clean_slot(t, slot)
+
+		slot.a, slot.limit = context.allocator, 4096
+		slot.view = {op = .Compose, config = `{"payload":{"v":"{{x}}"}}`}
+		eff := fr.Effect{kind = .Data, ticket = {run_id = 9, serial = u32(round + 1)}, input = `{"x":1}`}
+		job, started := fr.effect_pool_begin_command(pool, eff, {ctx = slot, run = data_work})
+		if !testing.expect(t, started) {return}
+		fr.effect_pool_join(pool, job)
+		testing.expect(t, job.status == .Ok && !slot.gathered)
+		testing.expect_value(t, string(job.out[:job.n]), `{"v":1}`)
+	}
+	data_slot_reset(slot)
+	testing.expect(t, join_source(s, join, slot) && string(slot.source[:slot.source_n]) == "latest")
+}
+
+@(private = "file")
+expect_clean_slot :: proc(t: ^testing.T, slot: ^Data_Slot) {
+	dirty := 0
+	for b in slot.source {if b != 0 {dirty += 1}}
+	for b in slot.decoded {if b != 0 {dirty += 1}}
+	for b in slot.out {if b != 0 {dirty += 1}}
+	for item in slot.items {if item != "" {dirty += 1}}
+	testing.expect_value(t, dirty, 0)
+	testing.expect(t, !slot.gathered && !slot.join && slot.group == "" && slot.n_items == 0 && slot.source_n == 0 && slot.limit == 0)
+}
+
+// A batch that feeds a dynamic fan-out, its gather and a compose after it.
+@(private = "file")
+DYNAMIC_PLAN :: `{"format":"noko-plan-2","id":"t","entryStepId":"s","nodes":[{"id":"s","kind":"literal","text":"x"},{"id":"batch","kind":"data","data":{"op":"noko/array-batch","config":{"items":[{"id":"a"},{"id":"b"}],"size":1,"uniqueBy":"id","bindItems":true,"context":{"origin":"fixture"}}}},{"id":"each","kind":"pass"},{"id":"join","kind":"data","data":{"op":"noko/array-gather","config":{"groupId":"batch"}}},{"id":"shape","kind":"data","data":{"op":"noko/json-compose","config":{"payload":{"v":"{{x}}"}}}}],"steps":[{"id":"s","nodeId":"s"},{"id":"batch","nodeId":"batch"},{"id":"each","nodeId":"each"},{"id":"join","nodeId":"join"},{"id":"shape","nodeId":"shape"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"batch"}},{"fromStepId":"batch","target":{"kind":"fanout","targetStepId":"each","joinStepId":"join","fanoutDecl":{"itemsFrom":"/items","concurrency":2}}},{"fromStepId":"join","target":{"kind":"local","toStepId":"shape"}}]}`
+
+// The stored result of the batch step, as the operation itself writes it.
+@(private = "file")
+BATCH_CONFIG :: `{"items":[{"id":"a"},{"id":"b"}],"size":1,"uniqueBy":"id","bindItems":true,"context":{"origin":"fixture"}}`
+
+@(private = "file")
+step_named :: proc(plan: ^fr.Plan, id: string) -> u32 {
+	for i in 0 ..< plan.n_steps {
+		if fr.plan_step_id(plan, u32(i)) == id {return u32(i)}
+	}
+	return max(u32)
+}
+
+// One worker job on the session slot; its result is read only after the join.
+@(private = "file")
+run_data_job :: proc(t: ^testing.T, pool: ^fr.Effect_Pool, slot: ^Data_Slot, serial: u32, input, want: string) -> bool {
+	eff := fr.Effect{kind = .Data, ticket = {run_id = 9, serial = serial}, input = input}
+	job, started := fr.effect_pool_begin_command(pool, eff, {ctx = slot, run = data_work})
+	if !testing.expect(t, started) {return false}
+	fr.effect_pool_join(pool, job)
+	if !testing.expect(t, job.status == .Ok) {return false}
+	return testing.expect_value(t, string(job.out[:job.n]), want)
+}
+
+// Nothing of an earlier gather is left in a slot prepared for another step.
+@(private = "file")
+expect_gather_gone :: proc(t: ^testing.T, slot: ^Data_Slot) {
+	testing.expect_value(t, data_gather_cleared, 2 * fr.MAX_RESULT_BYTES)
+	dirty := 0
+	for b in slot.source {if b != 0 {dirty += 1}}
+	for b in slot.decoded {if b != 0 {dirty += 1}}
+	for b in slot.out {if b != 0 {dirty += 1}}
+	for item in slot.items {if item != "" {dirty += 1}}
+	testing.expect_value(t, dirty, 0)
+	testing.expect(t, !slot.gathered && !slot.join && slot.group == "" && slot.n_items == 0 && slot.source_n == 0)
+}
+
+// One session slot serves a dynamic gather, a compose, a refused gather, a
+// compose and the dynamic gather again. The item views borrow the slot, so each
+// is read before the next preparation.
+@(test)
+a_dynamic_gather_slot_is_reused_across_a_compose :: proc(t: ^testing.T) {
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-dynjoin-XXXXXX")
+	root_fd, device, _, walked := walk_root(root)
+	if !testing.expect_value(t, walked, st_none()) {return}
+	defer close_fd(root_fd)
+	host, made := make_host_dir(root_fd, "h-0000000000000001")
+	if !testing.expect_value(t, made, st_none()) {return}
+	defer close_fd(host)
+
+	s := new(Session)
+	if !testing.expect(t, s != nil) {return}
+	defer free(s)
+	s.a = context.allocator
+	ad, code := admit_source(transmute([]u8)string(DYNAMIC_PLAN), false, context.allocator)
+	if !testing.expect_value(t, code, "") {return}
+	s.admitted = ad // lifetime: released after the pool and the slot
+	defer admitted_release(&s.admitted)
+	s.plan = admitted_plan(&s.admitted)
+	s.head = new(rs.Workspace)
+	if !testing.expect(t, s.head != nil) {return}
+	defer free(s.head)
+	s.identity = {run_id = 1, definition = {0 = 1}, policy = {0 = 2}}
+	s.result_ctx = {host_fd = host, device = device, identity = s.identity}
+
+	batch, join, shape := step_named(s.plan, "batch"), step_named(s.plan, "join"), step_named(s.plan, "shape")
+	if !testing.expect(t, batch != max(u32) && join != max(u32) && shape != max(u32)) {return}
+
+	stored: [4096]u8
+	stored_n, batched := ds.evaluate({op = .Batch, config = BATCH_CONFIG, input = "null"}, stored[:], context.allocator)
+	if !testing.expect_value(t, batched, ds.Reason.None) {return}
+	source := stored[:stored_n]
+	key := rs.Key{identity = s.identity, ticket = {run_id = 1, serial = 2, step = batch}, attempt = 2}
+	ref := ref_of(source)
+	if !testing.expect_value(t, stage_result(&s.result_ctx, key, ref, source), st_none()) {return}
+	s.head.receipts[1] = {ticket = key.ticket, attempt = key.attempt, disposition = .Success, output = ref}
+
+	defer step_hosts_release(s) // the final wipe of the slot
+	pool := new(fr.Effect_Pool)
+	if !testing.expect(t, pool != nil) {return}
+	defer free(pool)
+	defer fr.effect_pool_destroy(pool)
+	if !pool_open(t, pool) {return}
+
+	OUTPUTS :: `["done","done"]`
+	JOINED :: `{"context":{"origin":"fixture"},"itemCount":2,"items":[{"id":"a"},{"id":"b"}],"selectedCount":2}`
+	ticket := fr.Ticket{run_id = 1, serial = 5, step = join}
+	slot: ^Data_Slot
+	for round in 0 ..< 2 {
+		if !testing.expect(t, data_prepare(s, 0, ticket)) {return}
+		if round == 0 {slot = s.steps.datas[0]}
+		if !testing.expect(t, slot != nil && s.steps.datas[0] == slot) {return}
+		testing.expect(t, slot.join && slot.gathered && slot.group == "batch")
+		testing.expect_value(t, string(slot.source[:slot.source_n]), string(source))
+		if !testing.expect_value(t, slot.n_items, 2) {return}
+		testing.expect_value(t, slot.items[0], `[{"id":"a"}]`)
+		testing.expect_value(t, slot.items[1], `[{"id":"b"}]`)
+		if !run_data_job(t, pool, slot, u32(2 * round + 1), OUTPUTS, JOINED) {return}
+		// The worker reads the source; the decode was made in its own copy.
+		testing.expect_value(t, string(slot.source[:slot.source_n]), string(source))
+
+		data_gather_cleared = 0
+		if !testing.expect(t, data_prepare(s, 0, {run_id = 1, serial = 6, step = shape})) {return}
+		testing.expect(t, s.steps.datas[0] == slot)
+		expect_gather_gone(t, slot)
+		if !run_data_job(t, pool, slot, u32(2 * round + 2), `{"x":1}`, `{"v":1}`) {return}
+
+		if round == 0 {
+			// No success of the source precedes serial 1: the gather is refused
+			// part way, and the next preparation still wipes its storage.
+			testing.expect(t, !data_prepare(s, 0, {run_id = 1, serial = 1, step = join}))
+			testing.expect(t, slot.gathered && slot.n_items == 0)
+			slot.decoded[0], slot.source[0], slot.out[0] = 's', 's', 's'
+			data_gather_cleared = 0
+			if !testing.expect(t, data_prepare(s, 0, {run_id = 1, serial = 6, step = shape})) {return}
+			expect_gather_gone(t, slot)
+		}
+	}
+}
+
+// The widest wave of ordinary data steps on one slot never wipes gather storage.
+@(test)
+ordinary_data_preparations_leave_the_gather_buffers_alone :: proc(t: ^testing.T) {
+	slot := new(Data_Slot)
+	if !testing.expect(t, slot != nil) {return}
+	defer free(slot)
+	data_gather_cleared = 0
+	for round in 0 ..< fr.MAX_DYNAMIC_ITEMS {
+		slot.limit, slot.out[0], slot.out[len(slot.out) - 1] = round + 1, 'x', 'x'
+		data_slot_reset(slot)
+		testing.expect(t, slot.limit == 0 && slot.out[0] == 0 && slot.out[len(slot.out) - 1] == 0)
+	}
+	testing.expect_value(t, data_gather_cleared, 0)
+	expect_clean_slot(t, slot)
 }

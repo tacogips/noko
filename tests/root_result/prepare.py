@@ -75,7 +75,7 @@ def workflows():
 CASES = [("literal", "literal", 11), ("pass", "pass", 12), ("agent", "agent", 13), ("join", "join", 14),
          ("failed", "failed", 15), ("swap_receipt", "literal", 21), ("swap_source", "literal", 22),
          ("swap_blob", "agent", 23), ("swap_binding", "literal", 24),
-         ("swap_journal", "literal", 25)]
+         ("swap_journal", "literal", 25), ("swap_source_same", "literal", 26)]
 
 
 class Fixture:
@@ -133,6 +133,7 @@ class Fixture:
             manifest.append(f"case {name} {self.ids[name]} {self.stores[name]} {expected}")
         for name, target, flip in (("swap_receipt", "receipt", None), ("swap_binding", "binding", None), ("swap_journal", "journal", None),
                                    ("swap_source", "source", (b"start", b"stars")),
+                                   ("swap_source_same", "source", None),
                                    ("swap_blob", None, (b"green", b"hreen"))):
             if name == "swap_journal":
                 run_dir = self.stores[name] / f"{self.ids[name]:016x}"

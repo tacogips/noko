@@ -93,6 +93,21 @@ Gf_Seams :: struct {
 	kill:   Gf_Kill,
 	ctx:    rawptr,
 	refuse: Gf_Setup,
+	// Runs in the forked child between the mapping and the exec, so it may only
+	// make async-signal-safe calls. False ends the child without an exec.
+	inspect: Gf_Inspect,
+}
+
+@(private)
+Gf_Inspect :: #type proc(ctx: rawptr, used: Gf_Mapped) -> bool
+
+// The descriptors one mapping held besides the three streams: both ends of the
+// output and input pipes, /dev/null and the three copies. -1 is one that was
+// never made.
+@(private)
+Gf_Mapped :: struct {
+	originals: [5]posix.FD, // outp[0], outp[1], inp[0], inp[1], /dev/null
+	moved:     [3]posix.FD,
 }
 
 // The calls that map the child's standard streams before exec.
@@ -106,6 +121,8 @@ Gf_Setup :: enum u8 {
 	Dup_In,
 	Dup_Out,
 	Dup_Err,
+	Close_Original,
+	Close_Moved,
 }
 
 // One waitpid: the pid that was reaped, zero when `poll` found it running, or
@@ -124,24 +141,34 @@ gf_remaining_ms :: proc(c: ^Gf_Child) -> int {
 
 // Child side of the fork, so only async-signal-safe calls. A pipe end or
 // /dev/null can sit in slot 0, 1 or 2 when the parent had one closed, so all
-// three sources move above 2 before any of them is mapped. A refused call ends
-// the child without an exec.
+// three sources move above 2 before any of them is mapped. Afterwards every
+// descriptor this helper holds above 2 is closed, whatever its number: the
+// copies can lie past the range that gf_spawn closes. A refused call, or a
+// close whose outcome is unknown, ends the child without an exec.
 @(private)
-gf_map_streams :: proc(refuse: Gf_Setup, in_read, out_write: posix.FD, want_stdin: bool) {
+gf_map_streams :: proc(refuse: Gf_Setup, inp, outp: [2]posix.FD, want_stdin: bool) -> Gf_Mapped {
 	null := posix.FD(-1) if refuse == .Open_Null else posix.open("/dev/null", {.RDWR})
 	if null < 0 {posix._exit(126)}
-	sources := [3]posix.FD{in_read if want_stdin else null, out_write, null}
+	sources := [3]posix.FD{inp[0] if want_stdin else null, outp[1], null}
 	moves := [3]Gf_Setup{.Move_In, .Move_Out, .Move_Null}
-	moved: [3]posix.FD
+	used := Gf_Mapped{originals = {outp[0], outp[1], inp[0] if want_stdin else -1, inp[1] if want_stdin else -1, null}}
 	for source, i in sources {
-		moved[i] = -1 if refuse == moves[i] else posix.FD(posix.fcntl(source, .DUPFD, libc.int(3)))
-		if moved[i] < 0 {posix._exit(126)}
+		used.moved[i] = -1 if refuse == moves[i] else posix.FD(posix.fcntl(source, .DUPFD, libc.int(3)))
+		if used.moved[i] < 0 {posix._exit(126)}
 	}
 	dups := [3]Gf_Setup{.Dup_In, .Dup_Out, .Dup_Err}
-	for source, i in moved {
+	for source, i in used.moved {
 		mapped := posix.FD(-1) if refuse == dups[i] else posix.dup2(source, posix.FD(i))
 		if mapped < 0 {posix._exit(126)}
 	}
+	// A number up to 2 now names a stream.
+	for fd in used.originals {
+		if fd > 2 && (refuse == .Close_Original || posix.close(fd) != .OK) {posix._exit(126)}
+	}
+	for fd in used.moved {
+		if refuse == .Close_Moved || posix.close(fd) != .OK {posix._exit(126)}
+	}
+	return used
 }
 
 // Start one child. stdin is a pipe when want_stdin, else /dev/null.
@@ -192,7 +219,8 @@ gf_spawn :: proc(c: ^Gf_Child, a: ^Gf_Argv, want_stdin: bool) -> bool {
 		return false
 	}
 	if pid == 0 {
-		gf_map_streams(seams.refuse, inp[0], outp[1], want_stdin)
+		used := gf_map_streams(seams.refuse, inp, outp, want_stdin)
+		if seams.inspect != nil && !seams.inspect(seams.ctx, used) {posix._exit(126)}
 		for fd in 3 ..< 256 {
 			posix.close(posix.FD(fd))
 		}

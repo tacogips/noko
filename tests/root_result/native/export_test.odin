@@ -150,11 +150,14 @@ write_failure_is_reported_after_one_call :: proc(t: ^testing.T) {
 
 Swap :: struct {
 	from, to: cstring,
+	calls:    int,
+	renamed:  bool,
 }
 
 do_swap :: proc(ctx: rawptr) {
 	s := (^Swap)(ctx)
-	_ = posix.rename(s.from, s.to)
+	s.calls += 1
+	s.renamed = posix.rename(s.from, s.to) == 0
 }
 
 late_swap_case :: proc(t: ^testing.T, f: ^Fixture, name: string) {
@@ -165,7 +168,7 @@ late_swap_case :: proc(t: ^testing.T, f: ^Fixture, name: string) {
 	to := strings.clone_to_cstring(swap[1])
 	defer delete(from)
 	defer delete(to)
-	s := Swap{from, to}
+	s := Swap{from = from, to = to}
 	runhost.root_result_after_stage = do_swap
 	runhost.root_result_after_stage_ctx = &s
 	defer {
@@ -176,6 +179,31 @@ late_swap_case :: proc(t: ^testing.T, f: ^Fixture, name: string) {
 	defer delete(w.data)
 	out := export(c.store, c.id, &w, context.allocator)
 	testing.expectf(t, out == .Unavailable && w.calls == 0 && len(w.data) == 0, "%s: late replacement must write no byte", name)
+	testing.expectf(t, s.calls == 1 && s.renamed, "%s: the replacement did not happen", name)
+}
+
+// Equal bytes under another inode are another file.
+@(test)
+late_identical_source_replacement_denies :: proc(t: ^testing.T) {
+	f, ok := load_fixture(t)
+	defer free_fixture(&f)
+	if !ok {return}
+	swap, has := f.swaps["swap_source_same"]
+	if !testing.expect(t, has, "fixture swap swap_source_same") {return}
+	before, before_err := os.read_entire_file(swap[1], context.allocator)
+	defer delete(before)
+	next, next_err := os.read_entire_file(swap[0], context.allocator)
+	defer delete(next)
+	testing.expect(t, before_err == nil && next_err == nil && string(before) == string(next), "the replacement differs")
+	from := strings.clone_to_cstring(swap[0])
+	to := strings.clone_to_cstring(swap[1])
+	defer delete(from)
+	defer delete(to)
+	old, new_file, landed: posix.stat_t
+	if !testing.expect(t, posix.stat(to, &old) == .OK && posix.stat(from, &new_file) == .OK) {return}
+	testing.expect(t, old.st_ino != new_file.st_ino, "one inode")
+	late_swap_case(t, &f, "swap_source_same")
+	testing.expect(t, posix.stat(to, &landed) == .OK && landed.st_ino == new_file.st_ino)
 }
 
 @(test)

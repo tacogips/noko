@@ -40,13 +40,11 @@ Standalone_Run :: struct {
 }
 
 @(private)
-standalone_active: ^Standalone_Run
-
-@(private)
 standalone_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
-	l := launch_active
-	s := standalone_active
-	if l == nil || s == nil || s.admit == nil { return false }
+	l := (^Launch_Run)(ctx)
+	if l == nil || l.standalone == nil { return false }
+	s := l.standalone
+	if s.admit == nil { return false }
 	req := l.intent.req
 	return s.admit(s.ctx, {
 		bytes_unchanged = launch_file_unchanged(l),
@@ -58,7 +56,8 @@ standalone_before_create :: proc(ctx: rawptr, device, inode: u64) -> bool {
 
 @(private)
 standalone_after_create :: proc(ctx: rawptr) {
-	if standalone_active != nil { standalone_active.started = true }
+	l := (^Launch_Run)(ctx)
+	if l != nil && l.standalone != nil { l.standalone.started = true }
 }
 
 @(private)
@@ -67,6 +66,17 @@ standalone_keep_armed :: proc(ctx: rawptr) -> bool { return true }
 @(private)
 standalone_keep_signals :: proc(ctx: rawptr) {}
 
+// The caller arms and disarms signals.
+@(private)
+standalone_platform :: proc(run: ^Launch_Run) -> Platform {
+	platform := launch_platform(run)
+	platform.before_create = standalone_before_create
+	platform.after_create = standalone_after_create
+	platform.arm = standalone_keep_armed
+	platform.disarm = standalone_keep_signals
+	return platform
+}
+
 // Test seam. It runs after the execution and before the reload, nil in
 // production, so tests can remove or replace saved state at that moment.
 standalone_after_execute: proc(ctx: rawptr)
@@ -74,22 +84,10 @@ standalone_after_execute_ctx: rawptr
 
 standalone_execute :: proc(intent: ^Launch_Intent, admit: Standalone_Admit, ctx: rawptr, a: mem.Allocator) -> (report: Standalone_Report) {
 	if intent == nil || intent.agents != 0 || intent.req.has_grant || intent.req.profile_mode { return }
-	run := Launch_Run{intent = intent, a = a}
 	own := Standalone_Run{admit = admit, ctx = ctx}
-	launch_active, standalone_active = &run, &own
-	defer {
-		launch_active = nil
-		standalone_active = nil
-	}
-	platform := native_platform()
-	platform.snapshot = launch_snapshot
-	platform.signalled = launch_signalled
-	platform.before_create = standalone_before_create
-	platform.after_create = standalone_after_create
-	platform.arm = standalone_keep_armed
-	platform.disarm = standalone_keep_signals
+	run := Launch_Run{intent = intent, a = a, standalone = &own}
 	out: Report
-	_ = execute(intent.req, platform, a, &out)
+	_ = execute(intent.req, standalone_platform(&run), a, &out)
 	report.started = own.started
 	report.out_of_memory = out.kind == .Error && report_code(&out) == "out_of_memory"
 	if !own.started || out.kind != .View_Report || !out.view.has_terminal { return }

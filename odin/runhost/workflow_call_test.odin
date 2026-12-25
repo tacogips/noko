@@ -131,6 +131,55 @@ one_row_then_failure :: proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr
 	return false
 }
 
+@(private = "file")
+Calls_Fixture :: struct {
+	s:    ^Session,
+	tree: ^Call_Tree,
+	head: ^rs.Workspace,
+	out:  ^Report,
+}
+
+@(private = "file")
+calls_fixture_free :: proc(f: ^Calls_Fixture, a: mem.Allocator) {
+	free(f.s, a)
+	free(f.tree, a)
+	free(f.head, a)
+	free(f.out, a)
+	f^ = {}
+}
+
+// All four owners or none.
+@(private = "file")
+calls_fixture :: proc(a: mem.Allocator) -> (Calls_Fixture, bool) {
+	f: Calls_Fixture
+	err: mem.Allocator_Error
+	f.s, err = new(Session, a)
+	if err == nil {f.tree, err = new(Call_Tree, a)}
+	if err == nil {f.head, err = new(rs.Workspace, a)}
+	if err == nil {f.out, err = new(Report, a)}
+	if err != nil {
+		calls_fixture_free(&f, a)
+		return {}, false
+	}
+	return f, true
+}
+
+@(test)
+a_call_report_fixture_is_whole_or_absent :: proc(t: ^testing.T) {
+	for at in 1 ..= 4 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		f, ok := calls_fixture({procedure = fail_alloc_rh, data = &fa})
+		testing.expectf(t, !ok && f == {}, "allocation %d: a partial fixture", at)
+		testing.expectf(t, fa.live == 0 && fa.count == at, "allocation %d: %d live", at, fa.live)
+	}
+	fa := Fail_Alloc_RH{}
+	a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+	f, ok := calls_fixture(a)
+	if !testing.expect(t, ok && fa.live == 4) {return}
+	calls_fixture_free(&f, a)
+	testing.expect_value(t, fa.live, 0)
+}
+
 @(test)
 a_call_report_is_whole_or_an_error :: proc(t: ^testing.T) {
 	tmpl: [posix.PATH_MAX + 1]u8
@@ -142,13 +191,10 @@ a_call_report_is_whole_or_an_error :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, made, st_none()) {return}
 	defer close_fd(calls)
 
-	s, tree, head, out := new(Session), new(Call_Tree), new(rs.Workspace), new(Report)
-	defer {
-		free(s)
-		free(tree)
-		free(head)
-		free(out)
-	}
+	f, built := calls_fixture(context.allocator)
+	if !testing.expect(t, built, "fixture allocation") {return}
+	defer calls_fixture_free(&f, context.allocator)
+	s, tree, head, out := f.s, f.tree, f.head, f.out
 	s.a = context.allocator
 	s.head = head
 	tree.calls_fd, tree.device = calls, device

@@ -39,6 +39,7 @@ invalidate_cursor :: proc "contextless" (owner: ^Owner) {
 	owner.review = nil
 	owner.plan = nil
 	owner.active_stamp = {}
+	owner.verified = {}
 }
 
 // Invalidate even on failure: a failed rebuild cannot preserve an old cursor.

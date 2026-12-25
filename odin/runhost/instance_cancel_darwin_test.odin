@@ -66,8 +66,15 @@ pin_fixture :: proc(
 		ok = testing.expect(t, code == 0 && out.view.has_terminal && out.view.terminal.cause == .Succeeded)
 		return
 	}
-	ok = testing.expect(t, c.obstructed && posix.rmdir(receipt) == .OK)
+	done, refused := receipt_obstruction_result(&c, receipt, pin_remove_dir)
+	if !testing.expect(t, !refused, "obstruction path did not fit") {return f, false}
+	ok = testing.expect(t, done)
 	return
+}
+
+@(private = "file")
+pin_remove_dir :: proc(path: cstring) -> bool {
+	return posix.rmdir(path) == .OK
 }
 
 @(private = "file")

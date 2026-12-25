@@ -59,11 +59,11 @@ replay_stream_read :: proc(ctx: rawptr) -> (record: rs.Record, payload: []u8, st
 	if needed {
 		if evidence.size == 0 || evidence.size > len(c.buffer) {c.reason = .Corrupt; return {}, nil, .Failed}
 		if c.reader == nil {c.reason = .Missing_Result; return {}, nil, .Failed}
-		mem.zero_explicit(raw_data(c.buffer[:]), len(c.buffer))
-		n, rstatus := c.reader(c.rctx, rec.event.key, evidence, c.buffer[:])
+		dst := replay_exposed(c.buffer[:], int(evidence.size))
+		n, rstatus := c.reader(c.rctx, rec.event.key, evidence, dst)
 		if rstatus != .None {c.reason = rstatus; return {}, nil, .Failed}
-		if n < 0 || n != int(evidence.size) || n > len(c.buffer) {c.reason = .Bad_Result; return {}, nil, .Failed}
-		payload = c.buffer[:n]
+		if n != len(dst) {c.reason = .Bad_Result; return {}, nil, .Failed}
+		payload = dst
 		text_good := fc.text_valid(payload) if overflow else replay_text_ok(c.plan, rec, payload)
 		if !text_good || hash_bytes(payload) != evidence.hash {c.reason = .Bad_Result; return {}, nil, .Failed}
 	}
@@ -99,7 +99,7 @@ replay_stream :: proc(fd: i32, size: u64, expected: rs.Header, plan: ^fc.Plan, c
 	final_revision = info.revision, next_rev = 2, prior = prior,
 	reader = read_result, rctx = ctx, cancel = cancel, cancel_ctx = cancel_ctx,
  }
- defer mem.zero_explicit(raw_data(stream.buffer[:]), len(stream.buffer))
+ defer replay_wipe(stream.buffer[:])
  // The hashed header selects the replay contract. A version two journal
  // replays with an open dispatch kept pending and never frozen Ambiguous.
  candidate: ^rs.Workspace

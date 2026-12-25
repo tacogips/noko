@@ -327,3 +327,132 @@ a_git_child_execs_only_with_its_streams_mapped :: proc(t: ^testing.T) {
 		}
 	}
 }
+
+// Where the helper's descriptors must lie in one placement row.
+@(private = "file")
+Placement :: struct {
+	want_stdin: bool,
+	first:      posix.FD, // the lowest free descriptor when gf_spawn starts
+	control:    posix.FD, // open and unrelated, above what gf_spawn closes
+	want_closed: bool, // the negative control: a wrong claim about `control`
+}
+
+// Above what any row uses.
+@(private = "file")
+PLACEMENT_LIMIT :: 1024
+@(private = "file")
+PLACEMENT_CONTROL :: posix.FD(900)
+
+@(private = "file")
+descriptor_closed :: proc(fd: posix.FD) -> bool {
+	return posix.fcntl(fd, .GETFD) == -1 && posix.errno() == .EBADF
+}
+
+// Forked child, before the exec and before the descriptors up to 255 are swept.
+@(private = "file")
+inspect_placement :: proc(ctx: rawptr, used: Gf_Mapped) -> bool {
+	p := (^Placement)(ctx)
+	next := p.first
+	// outp, then inp, then /dev/null, then the three copies, without a gap.
+	for fd, i in used.originals {
+		if !p.want_stdin && (i == 2 || i == 3) {
+			if fd != -1 {return false}
+			continue
+		}
+		if fd != next || !descriptor_closed(fd) {return false}
+		next += 1
+	}
+	for fd in used.moved {
+		if fd != next || !descriptor_closed(fd) {return false}
+		next += 1
+	}
+	for slot in 0 ..< 3 {
+		if descriptor_closed(posix.FD(slot)) {return false}
+	}
+	return descriptor_closed(p.control) == p.want_closed
+}
+
+// Setup failures of the fixture have their own codes, so none reads as a result.
+@(private = "file")
+placement_fixture :: proc(c: ^Gf_Child, argv: ^Gf_Argv, p: ^Placement, want: string) -> int {
+	pid := posix.fork()
+	if pid < 0 {return -1}
+	if pid == 0 {
+		limit: posix.rlimit
+		if posix.getrlimit(.NOFILE, &limit) != .OK {posix._exit(10)}
+		if limit.rlim_cur < PLACEMENT_LIMIT {
+			limit.rlim_cur = PLACEMENT_LIMIT
+			if posix.setrlimit(.NOFILE, &limit) != .OK {posix._exit(11)}
+		}
+		// Only this fork's table changes.
+		for fd in 3 ..< PLACEMENT_LIMIT {
+			posix.close(posix.FD(fd))
+		}
+		null := posix.open("/dev/null", {.RDWR})
+		for null >= 0 && null < 3 {
+			null = posix.open("/dev/null", {.RDWR})
+		}
+		if null != 3 {posix._exit(12)}
+		for fd := posix.FD(4); fd < p.first; fd += 1 {
+			if posix.dup2(null, fd) != fd {posix._exit(13)}
+		}
+		if posix.dup2(null, p.control) != p.control {posix._exit(14)}
+		c.inspect, c.ctx = inspect_placement, p
+		if !gf_spawn(c, argv, p.want_stdin) {posix._exit(1)}
+		if p.want_stdin {
+			_ = gf_send(c, "in\n")
+		}
+		if !gf_child_finish(c) {posix._exit(SETUP_REFUSED)}
+		posix._exit(SETUP_EXACT if string(c.buf[:c.n]) == want else 2)
+	}
+	status: i32
+	for {
+		got := posix.waitpid(pid, &status, {})
+		if got == pid {break}
+		if got < 0 && posix.errno() != .EINTR {return -1}
+	}
+	return int(posix.WEXITSTATUS(status)) if posix.WIFEXITED(status) else -1
+}
+
+// The originals end at 255 while the copies start at 256, then everything lies
+// above 255.
+@(test)
+a_git_child_closes_its_high_stream_copies :: proc(t: ^testing.T) {
+	fr.native_ignore_sigpipe()
+	c, err := new(Gf_Child)
+	if !testing.expect(t, err == nil) {return}
+	defer free(c)
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-gf-high-XXXXXX")
+	witness: [posix.PATH_MAX + 8]u8
+	n := copy(witness[:], root)
+	copy(witness[n:], "/ran")
+	path := cstring(&witness[0])
+	defer {
+		posix.unlink(path)
+		posix.rmdir(cstring(&tmpl[0]))
+	}
+	script_buf: [posix.PATH_MAX + 128]u8
+	script := fmt.bprintf(script_buf[:], ": >'%s'; read x || x=eof; printf 'out:%%s' \"$x\"", path)
+	argv: Gf_Argv
+	pushed := gf_argv_push(&argv, "/bin/sh") && gf_argv_push(&argv, "-c") && gf_argv_push(&argv, script)
+	if !testing.expect(t, pushed) {return}
+	for want_stdin in ([2]bool{false, true}) {
+		want := "out:in" if want_stdin else "out:eof"
+		// Originals 251..255 or 253..255, then every number above 255.
+		firsts := [2]posix.FD{251 if want_stdin else 253, 300}
+		for first in firsts {
+			p := Placement{want_stdin = want_stdin, first = first, control = PLACEMENT_CONTROL}
+			posix.unlink(path)
+			code := placement_fixture(c, &argv, &p, want)
+			testing.expectf(t, code == SETUP_EXACT, "stdin %v from %d: %d", want_stdin, first, code)
+			testing.expectf(t, posix.access(path, {}) == .OK, "stdin %v from %d: no exec", want_stdin, first)
+			// The same look reports an open descriptor, so it can fail.
+			p.want_closed = true
+			posix.unlink(path)
+			code = placement_fixture(c, &argv, &p, want)
+			testing.expectf(t, code == SETUP_REFUSED, "control, stdin %v from %d: %d", want_stdin, first, code)
+			testing.expectf(t, posix.access(path, {}) != .OK, "control, stdin %v from %d: exec ran", want_stdin, first)
+		}
+	}
+}

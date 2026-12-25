@@ -27,14 +27,35 @@ validate_selected :: proc(dir, fd: i32, device: u64, uid: u32, checkpoint_revisi
 // pass re-verifies the chain inline and prepare_pending revalidates the
 // candidate after sync. The pinned descriptor, size and inode rechecks
 // around the barrier retain the binding guarantees of validate_selected.
+// `known` is what the caller's own append verified for its live cursor. The image
+// is still read in full and its chain and seal recomputed; a match takes the
+// known facts instead of decoding the records. Anything else, including another
+// sound image, is judged by the full validation, so failures are the same with
+// and without it. The facts are used only without a cancel callback: a callback
+// is sampled once per frame, and a second scan after a mismatch would sample it
+// again and could turn a damaged image into Cancelled. A cancellable selection
+// is one full validation.
 @(private)
-validate_selected_once :: proc(dir, fd: i32, device: u64, uid: u32, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (header: rs.Header, summary: Summary, pin: Window_Pin, reason: Reason) {
+validate_selected_once :: proc(dir, fd: i32, device: u64, uid: u32, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, known: Maybe(Verified_Tail) = nil) -> (header: rs.Header, summary: Summary, pin: Window_Pin, reason: Reason) {
  if !private_named_binding(dir, fd, "journal", .Image, device, uid) {return {}, {}, {}, .Ownership_Lost}
  before, ok := fd_metadata(fd)
  if !ok {return {}, {}, {}, .IO}
  pinned: Window_Pin
- h, s, read_reason := validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer, cancel, cancel_ctx, pin_out = &pinned)
- if read_reason != .None {return {}, {}, {}, read_reason}
+ h: rs.Header
+ s: Summary
+ reused := false
+ if tail, have := known.?; have && cancel == nil {
+  #partial switch r := recheck_stream(fd, before.size, 0, {}, tail.header, tail.summary, native_transfer); r {
+  case .None: h, s, pinned, reused = tail.header, tail.summary, tail.pin, true
+  case .Corrupt: // not the known image
+  case: return {}, {}, {}, r
+  }
+ }
+ if !reused {
+  read_reason: Reason
+  h, s, read_reason = validate_stream_prefixes_checked(fd, before.size, 0, {}, 0, nil, 0, nil, native_transfer, cancel, cancel_ctx, pin_out = &pinned)
+  if read_reason != .None {return {}, {}, {}, read_reason}
+ }
  if r := sync_selected(fd, dir); r != .None {return {}, {}, {}, r}
  if !private_named_binding(dir, fd, "journal", .Image, device, uid) {return {}, {}, {}, .Ownership_Lost}
  after, found := fd_metadata(fd)

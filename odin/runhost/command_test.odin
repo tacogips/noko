@@ -2,6 +2,7 @@
 #+build darwin
 package runhost
 
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -150,6 +151,58 @@ the_fingerprint_seals_the_directory_and_the_agent_grant :: proc(t: ^testing.T) {
 	testing.expect(t, base != grant_fingerprint(false, {}))
 }
 
+@(private = "file")
+Failures_Fixture :: struct {
+	plan: ^fr.Plan,
+	s:    ^Session,
+	head: ^rs.Workspace,
+	v:    ^View,
+	out:  ^Report,
+}
+
+@(private = "file")
+failures_fixture_free :: proc(f: ^Failures_Fixture, a: mem.Allocator) {
+	free(f.plan, a)
+	free(f.s, a)
+	free(f.head, a)
+	free(f.v, a)
+	free(f.out, a)
+	f^ = {}
+}
+
+// All five owners or none.
+@(private = "file")
+failures_fixture :: proc(a: mem.Allocator) -> (Failures_Fixture, bool) {
+	f: Failures_Fixture
+	err: mem.Allocator_Error
+	f.plan, err = new(fr.Plan, a)
+	if err == nil {f.s, err = new(Session, a)}
+	if err == nil {f.head, err = new(rs.Workspace, a)}
+	if err == nil {f.v, err = new(View, a)}
+	if err == nil {f.out, err = new(Report, a)}
+	if err != nil {
+		failures_fixture_free(&f, a)
+		return {}, false
+	}
+	return f, true
+}
+
+@(test)
+a_failure_report_fixture_is_whole_or_absent :: proc(t: ^testing.T) {
+	for at in 1 ..= 5 {
+		fa := Fail_Alloc_RH{fail_at = at}
+		f, ok := failures_fixture({procedure = fail_alloc_rh, data = &fa})
+		testing.expectf(t, !ok && f == {}, "allocation %d: a partial fixture", at)
+		testing.expectf(t, fa.live == 0 && fa.count == at, "allocation %d: %d live", at, fa.live)
+	}
+	fa := Fail_Alloc_RH{}
+	a := mem.Allocator{procedure = fail_alloc_rh, data = &fa}
+	f, ok := failures_fixture(a)
+	if !testing.expect(t, ok && fa.live == 5) {return}
+	failures_fixture_free(&f, a)
+	testing.expect_value(t, fa.live, 0)
+}
+
 // Two recorded command failures, then the second one's evidence is damaged in
 // four ways. The view fails and shows neither row nor any output.
 @(test)
@@ -163,15 +216,10 @@ a_failure_report_never_drops_a_failed_step :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, made, st_none()) {return}
 	defer close_fd(host)
 
-	plan, s := new(fr.Plan), new(Session)
-	head, v, out := new(rs.Workspace), new(View), new(Report)
-	defer {
-		free(plan)
-		free(s)
-		free(head)
-		free(v)
-		free(out)
-	}
+	f, built := failures_fixture(context.allocator)
+	if !testing.expect(t, built, "fixture allocation") {return}
+	defer failures_fixture_free(&f, context.allocator)
+	plan, s, head, v, out := f.plan, f.s, f.head, f.v, f.out
 	plan.n_steps = 2
 	plan.nodes[0] = {kind = .Command}
 	s.a = context.allocator

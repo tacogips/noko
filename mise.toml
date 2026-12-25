@@ -6134,7 +6134,7 @@ for mode in $check_modes; do
   for suite in datastep flowplan flowplan/local runstate sessiondiff noderun; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:4 runstore:2 runhost:5; do
+  for row in flowrun:4 runstore:2 runhost:6; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"

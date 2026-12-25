@@ -319,6 +319,36 @@ refuse_thread :: proc(
 	return nil, .Out_Of_Memory
 }
 
+// The two owners of a worker test, both or neither.
+@(private = "file")
+worker_pair :: proc(a: mem.Allocator) -> (owner: ^Runner, job: ^Job, ok: bool) {
+	first, first_err := new(Runner, a)
+	if first_err != nil {return}
+	second, second_err := new(Job, a)
+	if second_err != nil {
+		free(first, a)
+		return
+	}
+	return first, second, true
+}
+
+@(test)
+a_worker_fixture_is_whole_or_absent :: proc(t: ^testing.T) {
+	for at in 1 ..= 2 {
+		fa := Fail_Alloc{fail_at = at}
+		owner, job, ok := worker_pair({procedure = fail_alloc_proc, data = &fa})
+		testing.expectf(t, !ok && owner == nil && job == nil, "allocation %d: a partial pair", at)
+		testing.expectf(t, fa.live == 0 && fa.count == at, "allocation %d: %d live", at, fa.live)
+	}
+	fa := Fail_Alloc{}
+	a := mem.Allocator{procedure = fail_alloc_proc, data = &fa}
+	owner, job, ok := worker_pair(a)
+	if !testing.expect(t, ok && fa.live == 2) {return}
+	free(owner, a)
+	free(job, a)
+	testing.expect_value(t, fa.live, 0)
+}
+
 @(private = "file")
 Entry_Probe :: struct {
 	runs: int, // written by one worker at a time, read after its join
@@ -341,8 +371,8 @@ entry_work :: proc(ctx: rawptr, job: ^Job) {
 // its handle is stored, and a joined slot starts again.
 @(test)
 a_pool_worker_is_started_and_joined_once :: proc(t: ^testing.T) {
-	owner, job := new(Runner), new(Job)
-	if !testing.expect(t, owner != nil && job != nil) {return}
+	owner, job, made := worker_pair(context.allocator)
+	if !testing.expect(t, made, "fixture allocation") {return}
 	defer {
 		free(owner)
 		free(job)
@@ -393,8 +423,8 @@ entry_complete :: proc(ctx: rawptr, status: Status, data: []u8) {
 // The bridge's entry, over paths that never launch a process.
 @(test)
 an_agent_worker_is_started_and_joined_once :: proc(t: ^testing.T) {
-	owner, job := new(Runner), new(Job)
-	if !testing.expect(t, owner != nil && job != nil) {return}
+	owner, job, made := worker_pair(context.allocator)
+	if !testing.expect(t, made, "fixture allocation") {return}
 	defer {
 		free(owner)
 		free(job)

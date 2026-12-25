@@ -97,7 +97,13 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  source, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {result.status.reason = reason; return}
  defer posix.close(posix.FD(source))
- header, selected, pin, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
+ // Only an ordinary window append on the very cursor that verified it.
+ known: Maybe(Verified_Tail)
+ if tail := owner.verified; window != nil && !recovery && tail.live && tail.stamp == stamp && tail.head == current &&
+    tail.header == current.header && tail.summary.mode == binding.mode && tail.summary.contract == binding.contract {
+  known = tail
+ }
+ header, selected, pin, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx, known)
  if valid != .None {result.status.reason = valid; return}
  if header != current.header || selected.mode != binding.mode || selected.contract != binding.contract {result.status.reason = .Identity_Mismatch; return}
  if reason = compare_head(stamp, selected); reason != .None {result.status.reason = reason; return}
@@ -122,7 +128,8 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
- if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx); reason != .None {
+ candidate_pin: Window_Pin
+ if reason = prepare_pending(dir, fd, owner.root_device, owner.root_uid, header, summary, cancel, cancel_ctx, pin_out = &candidate_pin); reason != .None {
   if reason == .Ownership_Lost {owner.poisoned = true; invalidate_cursor(owner)}
   result.status.reason = reason; return
  }
@@ -167,6 +174,9 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  successor, reason = install_cursor(owner, token, i32(posix.getpid()), scratch, summary)
  if reason != .None {owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return}
  owner.plan = binding.plan
+ if summary.mode == .Window && summary.terminal.cause == .None {
+  owner.verified = {live = true, stamp = successor, head = scratch, header = header, summary = summary, pin = candidate_pin}
+ }
  if summary.terminal.cause != .None {owner.paused_uncertain = false}
  result.status.revision = summary.revision
  return

@@ -615,47 +615,61 @@ write_immutable :: proc(dir: i32, name: string, data: []u8, device: u64) -> st.R
 read_private_file :: proc(
 	dir: i32, name: string, dst: []u8, want_size: int, device: u64,
 ) -> (n: int, reason: st.Reason) {
+	fd: i32
+	fd, n, reason = open_private_file(dir, name, dst, want_size, device)
+	close_fd(fd)
+	return
+}
+
+// The same read, leaving the verified descriptor with the caller, who closes it
+// with close_fd. Every refusal returns -1.
+@(private)
+open_private_file :: proc(
+	dir: i32, name: string, dst: []u8, want_size: int, device: u64,
+) -> (opened_fd: i32, n: int, reason: st.Reason) {
+	opened_fd = -1
 	nbuf, ok := name_buffer(name)
 	cname := cname_of(&nbuf)
 	if !ok || dir < 0 {
-		return 0, .Invalid
+		return -1, 0, .Invalid
 	}
 	fd := i32(sys_openat(posix.FD(dir), cname, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {
 		err := rh_errno()^
 		if err == ENOENT {
-			return 0, .Missing
+			return -1, 0, .Missing
 		}
 		if err == ELOOP || err == ENOTDIR || err == 13 {
-			return 0, .Policy
+			return -1, 0, .Policy
 		}
-		return 0, .IO
+		return -1, 0, .IO
 	}
-	defer posix.close(posix.FD(fd))
+	keep := false
+	defer if !keep {posix.close(posix.FD(fd))}
 	// The file's own device must equal the expected (root) device;
 	// comparing the expectation to itself checked nothing.
 	if !file_binding_ok(dir, name, fd, device) {
-		return 0, .Policy
+		return -1, 0, .Policy
 	}
 	_, ino, _, size, _, _, mok := fd_meta(fd)
 	if !mok || ino == 0 {
-		return 0, .Policy
+		return -1, 0, .Policy
 	}
 	if want_size > 0 && int(size) != want_size {
-		return 0, .Bad_Result
+		return -1, 0, .Bad_Result
 	}
 	if int(size) > len(dst) {
-		return 0, .Bad_Result
+		return -1, 0, .Bad_Result
 	}
 	got, rok := read_exact_fd(fd, dst[:size])
 	if !rok || got != int(size) {
-		return 0, .IO
+		return -1, 0, .IO
 	}
 	// Bounded exact EOF: one more byte must not exist.
 	extra: [1]u8
 	n2, rok2 := read_exact_fd(fd, extra[:])
 	if !rok2 || n2 != 0 {
-		return 0, .IO
+		return -1, 0, .IO
 	}
 	// Revalidate after I/O: descriptor and name must still bind the
 	// same private inode at the same size.
@@ -663,9 +677,23 @@ read_private_file :: proc(
 	_, nino2, _, nsize2, _, _, nmok2, nfound2 := named_meta(dir, cname)
 	if !mok2 || !nfound2 || !nmok2 || ino2 != ino || nino2 != ino ||
 	   size2 != size || nsize2 != size || !file_binding_ok(dir, name, fd, device) {
-		return 0, .Policy
+		return -1, 0, .Policy
 	}
-	return int(size), .None
+	keep = true
+	return fd, int(size), .None
+}
+
+// A descriptor from open_private_file read once more into dst, which has the
+// size it then had: still the named private file and still those bytes.
+@(private)
+private_file_unchanged :: proc(dir: i32, name: string, fd: i32, device: u64, dst: []u8, digest: [32]u8) -> bool {
+	if !file_binding_size_ok(dir, name, fd, device, u64(len(dst))) {return false}
+	if posix.lseek(posix.FD(fd), 0, .SET) != 0 {return false}
+	got, read_ok := read_exact_fd(fd, dst)
+	if !read_ok || got != len(dst) || sha256(dst) != digest {return false}
+	extra: [1]u8
+	more, more_ok := read_exact_fd(fd, extra[:])
+	return more_ok && more == 0 && file_binding_size_ok(dir, name, fd, device, u64(len(dst)))
 }
 
 @(private)

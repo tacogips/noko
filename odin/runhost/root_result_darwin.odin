@@ -109,8 +109,10 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 		mem.zero_explicit(raw_data(source), len(source))
 		delete(source, a)
 	}
-	sn, sreason := read_private_file(host, "source", source, 0, device)
+	// Held through staging and the final checks: the name must still be this file.
+	sfd, sn, sreason := open_private_file(host, "source", source, 0, device)
 	if sreason != .None {return {}, sreason}
+	defer close_fd(sfd)
 	if sha256(source[:sn]) != header.identity.definition {return {}, .Corrupt}
 	admitted, qplan, acode := admit_or_question(source[:sn], true, a, info.version, info.header.commands)
 	if len(acode) != 0 {return {}, .Bad_Result}
@@ -178,7 +180,7 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 	}
 
 	if root_result_after_stage != nil {root_result_after_stage(root_result_after_stage_ctx)}
-	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, source, trace) &&
+	staged.evidence.final_ok = root_result_recheck(&check, host, device, header, sfd, source[:sn], trace) &&
 		root_result_seed_unchanged(&check, root_fd, plan, derived, a) &&
 		root_result_rereplay(&check, root_fd, header, plan, receipt, contract, trace, ws_a, ws_b, staged.data, seed)
 	return staged, .None
@@ -187,9 +189,8 @@ root_result_stage :: proc(root: string, id: u64, a: mem.Allocator, expected: ^Re
 // Recheck every file the staged bytes depend on against its verified
 // content, then the pinned store bindings.
 @(private)
-root_result_recheck :: proc(check: ^Session_Read_Check, host: i32, device: u64, header: rs.Header, source: []u8, trace: ^Result_Trace) -> bool {
-	sn, sreason := read_private_file(host, "source", source, 0, device)
-	if sreason != .None || sha256(source[:sn]) != header.identity.definition {return false}
+root_result_recheck :: proc(check: ^Session_Read_Check, host: i32, device: u64, header: rs.Header, source_fd: i32, source: []u8, trace: ^Result_Trace) -> bool {
+	if !private_file_unchanged(host, "source", source_fd, device, source, header.identity.definition) {return false}
 	buf: [fr.MAX_RESULT_BYTES]u8
 	defer mem.zero_explicit(raw_data(buf[:]), len(buf))
 	for i in 0 ..< trace.n {
