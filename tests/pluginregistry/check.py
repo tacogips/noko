@@ -1,6 +1,6 @@
 """Drive the built noko executable through the local plugin lifecycle.
 
-usage: check.py SCRATCH_DIR NOKO [NOKO...]
+usage: check.py [--only NAME] SCRATCH_DIR NOKO [NOKO...]
 
 Every binary runs offline against synthetic private stores below SCRATCH_DIR.
 Fixtures are written here, never by the production codec, and written
@@ -484,8 +484,11 @@ def concurrency(scratch, binary, label):
     check(not list(w.store().glob(".registry.stage.*")), "no staging file remains")
 
 
-LIFECYCLE_USAGE = ("noko plugin: error: usage: noko plugin {list [--output text|json]|enable <id>|disable <id>|log <id>}"
-                   " [--scope user|project] [--working-dir DIR]\n")
+LIFECYCLE_USAGE = (
+    "noko plugin: error: usage: noko plugin {list [--output text|json]|enable <id>|disable <id>|log <id>|install <dir>"
+    "|link <dir>|unlink <id>|uninstall <id>|update <id> <dir>|trust <id> --tier read|write|emit|search [query]}"
+    " [--trust write|emit] [--yes] [--scope user|project] [--working-dir DIR]\n"
+)
 POLICY_USAGE = ("usage: noko plugin config-dir ID | config show|deny RULE|allow RULE|set-auto-install on|off|"
                 "set-sandbox true|false [--release ID]|set-egress --release ID --clear|--allow-host HOST..."
                 " [--scope user|project] [--working-dir DIR]\n")
@@ -515,9 +518,11 @@ def family(scratch, binary, label):
     exact(["enable", "fixture"])
     exact(["list"], out="fixture\tenabled\n")
     exact(["log", "fixture"], out="[redacted]\n")
-    rejected(["config-dir", "fixture"], 1, "plugin config-dir is unsupported\n")
+    before = snapshot(w.base)
+    exact(["config-dir", "fixture"], out=f"{w.store()}/config/fixture\n")
+    check(snapshot(w.base) == before, "family config-dir changes nothing on a complete store")
     exact(["config", "deny", "writer"])
-    exact(["config", "show"], out='[plugin.exec]\ndenied_commands = ["writer"]\n')
+    exact(["config", "show"], out='[plugin.exec]\ndenied_commands = ["writer"]\n\n')
     for args in (["enable"], ["disable"], ["log"], ["list", "--output", "yaml"]):
         rejected(args, 2, LIFECYCLE_USAGE)
     for args in (["config-dir"], ["config"], ["config", "wipe"], ["config", "deny"],
@@ -527,14 +532,23 @@ def family(scratch, binary, label):
 
 
 def main():
-    scratch = pathlib.Path(os.path.realpath(sys.argv[1]))
-    binaries = [pathlib.Path(p).resolve() for p in sys.argv[2:]]
-    if not binaries:
-        sys.exit("no binary given")
+    groups = {g.__name__: g for g in (lifecycle, admission, documents, storage, concurrency, family)}
+    args = sys.argv[1:]
+    only = []
+    while args[:1] == ["--only"]:
+        if len(args) < 2 or args[1] not in groups:
+            print(f"unknown group, known: {' '.join(groups)}", file=sys.stderr)
+            sys.exit(2)
+        only.append(args[1])
+        args = args[2:]
+    if len(args) < 2:
+        sys.exit("usage: check.py [--only NAME] SCRATCH_DIR NOKO [NOKO...]")
+    scratch = pathlib.Path(os.path.realpath(args[0]))
+    binaries = [pathlib.Path(p).resolve() for p in args[1:]]
     for n, binary in enumerate(binaries):
         root = private_dir(scratch / f"bin{n}")
-        for group in (lifecycle, admission, documents, storage, concurrency, family):
-            group(root, binary, "g")
+        for name in only or groups:
+            groups[name](root, binary, "g")
     print(f"checked={checked} failures={len(failures)}")
     sys.exit(1 if failures else 0)
 

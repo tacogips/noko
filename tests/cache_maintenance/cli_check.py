@@ -1,6 +1,7 @@
 """Real `noko cache` child processes over synthetic files.
 
-Usage: cli_check.py NOKO HARNESS SCRATCH. Every path stays below SCRATCH.
+Usage: cli_check.py NOKO HARNESS SCRATCH [GROUP ...]. Every path stays below SCRATCH.
+Without a group name everything runs.
 Python's sqlite3 only builds hostile and historical fixtures.
 """
 import contextlib
@@ -193,14 +194,31 @@ def boundaries():
     got = value("get", *at, "--keys-file", document(["k0002", "none", "k0001"]))["results"]
     require([(r["key"], r["status"]) for r in got] == [("k0002", "hit"), ("none", "miss"), ("k0001", "hit")], "request order")
     run("get", *at, "--key", "k0000", "--max-output-bytes", "1", code=1)
-    # Enough for the charge but not for the encoded envelope.
-    run("get", *at, "--key", "k0000", "--max-output-bytes", "540", code=1)
     value("get", *at, "--key", "k0000", "--max-output-bytes", "67108864")
     # Canonical equivalence keeps the stored spelling.
     put(root, "n", "\u00e9", "1")
     put(root, "n", "e\u0301", "2")
     require(keys(root, "n") == ["\u00e9"], "stored spelling")
     require(value("get", "n", "--cache-root", root, "--scope", "s", "--key", "e\u0301")["results"][0]["status"] == "hit", "composed match")
+
+
+def output_budget():
+    """`get` succeeds exactly when the limit covers the summed charge and the encoded result."""
+    root = private("budget")
+    at = ("c", "--cache-root", root, "--scope", "s")
+    put(root, "c", "k0000", "null")
+    # Payload `null`, key, scope and the fixed cost of an entry. The envelope of
+    # this entry is smaller, so only the charge can refuse here.
+    charge = 4 + 5 + 1 + 512
+    run("get", *at, "--key", "k0000", "--max-output-bytes", str(charge - 1), code=1)
+    run("get", *at, "--key", "k0000", "--max-output-bytes", str(charge))
+    # A long key appears twice in the answer, so the envelope is far above the charge.
+    long = ("d", "--cache-root", root, "--scope", "s")
+    put(root, "d", "k" * 300, "null")
+    size = len(run("get", *long, "--key", "k" * 300).encode()) - 1
+    require(size - 1 > 4 + 300 + 1 + 512, f"the envelope bound {size} does not exceed the charge")
+    run("get", *long, "--key", "k" * 300, "--max-output-bytes", str(size - 1), code=1)
+    run("get", *long, "--key", "k" * 300, "--max-output-bytes", str(size))
 
 
 def batches():
@@ -414,20 +432,22 @@ def lost_output():
 def main():
     HOME.mkdir(mode=0o700)
     FILES.mkdir(mode=0o700)
-    default = HOME / ".noko/nokoapp/cache"
-    catalog((), default)
-    require(default.stat().st_mode & 0o777 == 0o700, "default root mode")
-    explicit = SCRATCH / "explicit"
-    catalog(("--cache-root", explicit), explicit)
-    grammar()
-    boundaries()
-    batches()
-    refusals()
-    historical()
-    recovery()
-    contention()
-    crashes()
-    lost_output()
+    groups = {g.__name__: g for g in (grammar, boundaries, output_budget, batches, refusals, historical,
+                                      recovery, contention, crashes, lost_output)}
+    names = sys.argv[4:]
+    if names:
+        unknown = [name for name in names if name not in groups]
+        require(not unknown, f"unknown groups {unknown}")
+        for name in names:
+            groups[name]()
+    else:
+        default = HOME / ".noko/nokoapp/cache"
+        catalog((), default)
+        require(default.stat().st_mode & 0o777 == 0o700, "default root mode")
+        explicit = SCRATCH / "explicit"
+        catalog(("--cache-root", explicit), explicit)
+        for group in groups.values():
+            group()
     print("cache CLI checks ok")
 
 

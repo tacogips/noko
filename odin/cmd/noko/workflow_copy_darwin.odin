@@ -100,7 +100,7 @@ copy_report :: proc(report: ^publisher.Report, destination: string) -> int {
 	case .Invalid_Destination:
 		copy_say("invalid destination")
 	case .Unsafe_Destination:
-		copy_say("invalid destination: the parent must be an owned mode 0700 directory without links")
+		copy_say("invalid destination: the parent must be an owned mode 0700 directory without links, and every directory above it must belong to you or root and not be writable by others")
 	case .Invalid_Bundle:
 		copy_say("workflow source cannot be exported")
 	case .Busy:

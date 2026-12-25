@@ -1,22 +1,25 @@
 """Fault and race cases against the production publisher.
 
-usage: consumer_check.py CONSUMER
+usage: consumer_check.py [--only GROUP ...] CONSUMER
 
-Every case runs in its own private directory under TMPDIR. The consumer is an
+Every case runs in its own private directory (see tests/private_scratch.py),
+below TMPDIR when that is private. The consumer is an
 independent program that drives the publisher with barriers. These cases are
 separate from the ordinary CLI runs in check.py.
 """
 import fcntl
 import os
 from pathlib import Path
-import shutil
 import signal
 import stat
 import subprocess
 import sys
 import tempfile
 
-CONSUMER = str(Path(sys.argv[1]).resolve(strict=True))
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+from private_scratch import private_scratch  # noqa: E402
+
+CONSUMER = ''  # set by main, after the options
 CASES = [0]
 
 
@@ -242,6 +245,23 @@ def unsafe(base):
     assert content(case.parent / 'OUT') == b'OLD\n'
 
 
+def ancestor(base):
+    """Others may not write any directory above the destination. Its own group may."""
+    case = Case(base)
+    shared = case.parent / 'shared'
+    shared.mkdir(mode=0o700)
+    (shared / 'inner').mkdir(mode=0o700)
+    os.chmod(shared / 'inner', 0o700)
+    for mode, status in ((0o777, 'Unsafe_Destination'), (0o757, 'Unsafe_Destination'),
+                         (0o775, 'Published'), (0o755, 'Published')):
+        os.chmod(shared, mode)
+        leaf = shared / 'inner' / f'out-{mode:o}'
+        got = case.run(dest=leaf)[0]
+        assert got == status, f'ancestor {mode:o}: {got}, want {status}'
+        assert leaf.exists() == (status == 'Published'), f'ancestor {mode:o}: leaf'
+    os.chmod(shared, 0o700)
+
+
 def allocation(base):
     seen = set()
     for budget in range(32):
@@ -260,13 +280,21 @@ def allocation(base):
 
 
 def main():
-    base = Path(tempfile.mkdtemp(prefix='wfc-consumer-', dir=os.environ['TMPDIR'])).resolve()
-    try:
-        for group in (publication, failures, races, interruption, unsafe, allocation):
-            group(base)
-            print(f'ok: {group.__name__}', flush=True)
-    finally:
-        shutil.rmtree(base)
+    global CONSUMER
+    groups = {g.__name__: g for g in (publication, failures, races, interruption, unsafe, ancestor, allocation)}
+    args = sys.argv[1:]
+    only = []
+    while args[:1] == ['--only']:
+        assert len(args) >= 2 and args[1] in groups, f'unknown group, known: {" ".join(groups)}'
+        only.append(args[1])
+        args = args[2:]
+    assert len(args) == 1, 'one consumer'
+    CONSUMER = str(Path(args[0]).resolve(strict=True))
+    # Removed at exit by the helper.
+    base = private_scratch(os.environ['TMPDIR'])
+    for name in only or groups:
+        groups[name](base)
+        print(f'ok: {name}', flush=True)
     print(f'consumer cases={CASES[0]}')
 
 

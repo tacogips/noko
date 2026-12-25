@@ -278,5 +278,11 @@ main :: proc() {
 		action_name = action_name, cleanup = cleanup,
 	}
 	if code := q.run_cli(driver); code != 0 {os.exit(code)}
-	if runs == 0 || steps == 0 {os.exit(1)}
+	// A trace can hold only its first state: the shrinker probes that prefix.
+	// The gate requires steps, from the counts printed here.
+	if runs == 0 {
+		fmt.eprintln("gmail replay: no trace was replayed")
+		os.exit(1)
+	}
+	fmt.printfln("gmail replay runs=%d steps=%d", runs, steps)
 }

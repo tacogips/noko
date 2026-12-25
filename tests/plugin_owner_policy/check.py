@@ -19,6 +19,9 @@ import tempfile
 import tomllib
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+# The focused check loads this module by path, so its own directory is not on the path.
+sys.path.append(str(Path(__file__).resolve().parent))
+from dispatch import dispatch_fault  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PURE = ROOT / "odin/pluginpolicy"
@@ -119,6 +122,33 @@ class World:
 
     def show(self, body, *extra):
         self.expect(["config", "show", *extra], out=body + "\n")
+
+
+LIFECYCLE_USAGE = (
+    "noko plugin: error: usage: noko plugin {list [--output text|json]|enable <id>|disable <id>|log <id>|install <dir>"
+    "|link <dir>|unlink <id>|uninstall <id>|update <id> <dir>|trust <id> --tier read|write|emit|search [query]}"
+    " [--trust write|emit] [--yes] [--scope user|project] [--working-dir DIR]"
+)
+
+
+def family_suite(work, binary, label):
+    """The lifecycle words keep their own owner beside the policy words."""
+    family = World(work, binary, label + "-family")
+    family.expect(["config", "deny", "writer"])
+    family.show('[plugin.exec]\ndenied_commands = ["writer"]\n')
+    # The registry words run while the store is absent.
+    family.expect(["list"])
+    family.expect(["list", "--output", "json"], out="[]\n")
+    for word in ("enable", "disable", "log"):
+        family.refuse([word, "fixture"], "noko plugin: error: plugin is not registered")
+        family.refuse([word], LIFECYCLE_USAGE, code=2)
+    # Discovery last: it creates the store.
+    wanted = f"{store_of(family.home)}/config/fixture\n"
+    family.expect(["config-dir", "fixture"], out=wanted)
+    before = snapshot(family.base)
+    family.expect(["config-dir", "fixture"], out=wanted)
+    require(snapshot(family.base) == before, "repeat discovery changed the store")
+    family.expect(["list"])
 
 
 def cli_suite(work, binary, label):
@@ -270,17 +300,7 @@ def cli_suite(work, binary, label):
     w.expect(["config", "deny", "reader"])
     require('"writer", "reader"' in w.user_file.read_text(), "restored edit did not persist")
 
-    # The lifecycle words keep their own owner beside the policy words.
-    family = World(work, binary, label + "-family")
-    family.expect(["config", "deny", "writer"])
-    family.show('[plugin.exec]\ndenied_commands = ["writer"]\n')
-    family.refuse(["config-dir", "fixture"], "plugin config-dir is unsupported")
-    family.expect(["list"])
-    family.expect(["list", "--output", "json"], out="[]\n")
-    for word in ("enable", "disable", "log"):
-        family.refuse([word, "fixture"], "noko plugin: error: plugin is not registered")
-        family.refuse([word], "noko plugin: error: usage: noko plugin {list [--output text|json]|enable <id>|"
-                      "disable <id>|log <id>} [--scope user|project] [--working-dir DIR]", code=2)
+    family_suite(work, binary, label)
 
     # A project target may not be the shared user directory.
     shared = World(work, binary, label + "-alias")
@@ -691,13 +711,9 @@ def main():
     boundary("noko", ROOT / "odin/cmd/noko", ["odin/plugincli"], [])
     boundary("replay", TESTS / "replay", ["odin/pluginpolicy/local", "vendor/raven/quint-odin"], ["odin/plugincli", "odin/cmd"])
 
-    # Both exact `plugin` owners sit together in the dispatcher.
-    dispatch = (ROOT / "odin/cmd/noko/main.odin").read_text().splitlines()
-    guards = [line.strip() for line in dispatch if line.strip().startswith("if ")]
-    family = [g for g in guards if 'args[1] == "plugin"' in g]
-    require(family == ['if len(args) >= 3 && args[1] == "plugin" && (args[2] == "config-dir" || args[2] == "config") {',
-                       'if len(args) >= 3 && args[1] == "plugin" &&'], f"exact plugin guards {family}")
-    require(guards.index(family[1]) == guards.index(family[0]) + 1, "the plugin family is split")
+    # The three exact `plugin` owners sit together in the dispatcher.
+    fault = dispatch_fault((ROOT / "odin/cmd/noko/main.odin").read_text())
+    require(fault is None, fault)
 
     # No launcher, network or fixture values in production sources.
     for package in (PURE, STORE, CLI):
