@@ -158,6 +158,10 @@ odin/appshell/              window, status item, sidebar, input, frame builder
 odin/appshell/decide/       pure decisions: rows, confirmation, resident turn
 odin/appmodel/              the shared read-only model and the worker that feeds it
 odin/appservice/            the supervisor
+odin/appscreens/timeline/   screen: the steps, events and output of one run, read without its owner lock
+odin/appscreens/timeline/decide/  pure decisions: the time bar and the follow rule
+odin/appscreens/timeline/trace/   journal records folded into attempts, no IO
+odin/appscreens/operations/ screen: run counts, runs that need attention, the service log
 ```
 
 Rules for every screen:

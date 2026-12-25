@@ -1,0 +1,388 @@
+#+build darwin
+// The reader behind the screen. It runs on the worker thread only and never
+// writes: the journal is read by runstore.committed, which takes no lock.
+package timeline_screen
+
+import "core:crypto/sha2"
+import "core:fmt"
+import "core:mem"
+import "core:mem/virtual"
+import "core:strings"
+
+import appmodel "../../appmodel"
+import appservice "../../appservice"
+import flowplan "../../flowplan"
+import fr "../../flowrun"
+import runhost "../../runhost"
+import rs "../../runstate"
+import runstore "../../runstore"
+import runtrace "trace"
+
+@(private)
+OUTPUT_BYTES :: fr.MAX_TEXT_BYTES + 1 // one more, so that a longer file is refused
+@(private)
+MAX_RACES :: 5
+
+// One journal read: the fold and the event rows.
+@(private)
+Slot :: struct {
+	header: rs.Header,
+	trace:  runtrace.Trace,
+	events: [dynamic]Event_Line, // capacity rs.MAX_REVISION, never grows
+}
+
+@(private)
+Published :: struct {
+	valid, recorded: bool,
+	run, attempt:    u64,
+	stamp:           Stamp,
+	second:          u64,
+}
+
+@(private)
+Output_Key :: struct {
+	valid, found, closed: bool,
+	run, attempt:         u64,
+	phase:                runtrace.Phase,
+}
+
+Reader :: struct {
+	store:            Store,
+	home:             string, // lifetime: borrowed from Env, which outlives the hub
+	allocator:        mem.Allocator,
+	scratch:          virtual.Arena, // emptied at the start of each read
+	names:            virtual.Arena, // the step names of names_run
+	slots:            [2]^Slot, // lifetime: owned, freed in reader_close
+	kept:             int, // the slot of the last good read
+	output:           []u8, // lifetime: owned, OUTPUT_BYTES long
+	output_n:         int,
+	output_state:     Output_State,
+	output_key:       Output_Key,
+	key:              u64, // what VERB_SHOW asked for
+	announced:        bool,
+	has:              bool, // the kept slot holds kept_run
+	kept_run:         u64,
+	kept_stamp:       Stamp,
+	damaged_run:      u64, // 0: none
+	damaged_stamp:    Stamp,
+	races:            int,
+	names_run:        u64,
+	names_definition: [32]u8,
+	steps:            []string, // lifetime: names arena
+	kinds:            []flowplan.Node_Kind, // lifetime: names arena
+	published:        Published,
+}
+
+reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, bool) {
+	r, err := new(Reader, a)
+	if err != nil {return nil, false}
+	r.store, r.home, r.allocator = store, home, a
+	ok := virtual.arena_init_growing(&r.scratch) == nil && virtual.arena_init_growing(&r.names) == nil
+	output, oerr := make([]u8, OUTPUT_BYTES, a)
+	r.output = output
+	ok = ok && oerr == nil
+	for i in 0 ..< len(r.slots) {
+		if !ok {break}
+		slot, serr := new(Slot, a)
+		if serr != nil {
+			ok = false
+			break
+		}
+		r.slots[i] = slot
+		events, eerr := make([dynamic]Event_Line, 0, rs.MAX_REVISION, a)
+		slot.events = events
+		ok = eerr == nil
+	}
+	if !ok {
+		reader_close(r)
+		return nil, false
+	}
+	return r, true
+}
+
+// Accepts a partly built reader.
+reader_close :: proc(r: ^Reader) {
+	if r == nil {return}
+	for slot in r.slots {
+		if slot == nil {continue}
+		delete(slot.events)
+		free(slot, r.allocator)
+	}
+	delete(r.output, r.allocator)
+	virtual.arena_destroy(&r.scratch)
+	virtual.arena_destroy(&r.names)
+	free(r, r.allocator)
+}
+
+reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	if action.verb != VERB_SHOW {return appmodel.CODE_UNSUPPORTED}
+	r.key = action.key
+	return 0
+}
+
+@(private)
+stopped :: proc(stop: ^appservice.Signal) -> bool {
+	return stop != nil && appservice.signal_stopped(stop)
+}
+
+@(private)
+no_memory :: proc(problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	appmodel.problem_set(problem, "Not enough memory.")
+	return .Failed
+}
+
+@(private)
+failed_run :: proc(problem: ^appmodel.Problem, format: string, run: u64) -> appmodel.Read_Status {
+	text: [appmodel.MAX_PROBLEM]u8
+	appmodel.problem_set(problem, fmt.bprintf(text[:], format, run))
+	return .Failed
+}
+
+@(private)
+cannot_read :: proc(problem: ^appmodel.Problem, run: u64) -> appmodel.Read_Status {
+	return failed_run(problem, "Run %d cannot be read.", run)
+}
+
+@(private)
+damaged :: proc(problem: ^appmodel.Problem, run: u64) -> appmodel.Read_Status {
+	return failed_run(problem, "The journal of run %d is damaged.", run)
+}
+
+// Offset of the clock while the run is open, never before the last record. A
+// clock below the start (the machine started again) gives the last record.
+@(private)
+now_of :: proc(r: ^Reader, slot: ^Slot) -> u64 {
+	if !runtrace.trace_open(&slot.trace) {return slot.trace.last}
+	now := r.store.now_ms(r.store.user)
+	offset := now - slot.header.start_ms if now >= slot.header.start_ms else 0
+	return max(offset, slot.trace.last)
+}
+
+@(private)
+publish_missing :: proc(r: ^Reader, run, attempt: u64, full: bool, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	if !full && r.published.valid && !r.published.recorded && r.published.run == run {return .Unchanged}
+	data, ok := appmodel.draft_new(draft, Data)
+	if !ok {return no_memory(problem)}
+	data^ = {run = run, attempt = attempt}
+	r.published = {valid = true, run = run, attempt = attempt}
+	r.announced = true
+	return .Published
+}
+
+// The journal calls this for every validated frame. It writes only into the
+// scratch slot and does not allocate: the event array has its full capacity.
+@(private)
+observe :: proc(ctx: rawptr, revision: u64, digest: runstore.Digest, record: ^rs.Record) {
+	slot := (^Slot)(ctx)
+	if record == nil {return} // revision 1 is the header
+	if len(slot.events) >= rs.MAX_REVISION {
+		slot.trace.bad = true
+		return
+	}
+	at := runtrace.trace_add(&slot.trace, record)
+	line := Event_Line{row = runhost.event_row_of(revision, record), at = at}
+	if line.row.has_key {line.step = record.event.key.ticket.step}
+	// safety: below the reserved capacity, so this append cannot allocate or fail.
+	append(&slot.events, line)
+}
+
+// Reads the journal of run into the scratch slot and keeps it only if it
+// validated completely. done false: the caller returns status.
+@(private)
+read_journal :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, full: bool, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> (status: appmodel.Read_Status, done: bool) {
+	slot := r.slots[1 - r.kept]
+	clear(&slot.events)
+	// The start is in the header, which arrives after the records.
+	runtrace.trace_begin(&slot.trace, 0)
+	header, reason := r.store.journal(r.store.user, r.home, run, observe, slot)
+	#partial switch reason {
+	case .None:
+	case .Ownership_Lost, .Stale, .Busy:
+		r.races += 1
+		if r.races < MAX_RACES {return .Unchanged, false}
+		return failed_run(problem, "Run %d changes too fast to read.", run), false
+	case .Missing:
+		return publish_missing(r, run, attempt, full, draft, problem), false
+	case .Corrupt, .Identity_Mismatch, .Incomplete:
+		r.damaged_run, r.damaged_stamp = run, stamp
+		return damaged(problem, run), false
+	case:
+		return cannot_read(problem, run), false
+	}
+	if slot.trace.bad {
+		r.damaged_run, r.damaged_stamp = run, stamp
+		return damaged(problem, run), false
+	}
+	runtrace.trace_rebase(&slot.trace, header.start_ms)
+	for &line in slot.events {
+		line.at = line.at - header.start_ms if line.at >= header.start_ms else 0
+	}
+	slot.header = header
+	r.kept = 1 - r.kept
+	// stamp was taken before the read, so a change during it is seen next time.
+	r.has, r.kept_run, r.kept_stamp = true, run, stamp
+	r.races = 0
+	if r.damaged_run == run {r.damaged_run = 0}
+	return .Published, true
+}
+
+// Output of the selected attempt, shown only if its size and digest are those
+// of the receipt.
+@(private)
+load_output :: proc(r: ^Reader, run: u64, header: rs.Header, entry: runtrace.Attempt) -> Output_State {
+	if !entry.closed {return .Pending}
+	kind: flowplan.Node_Kind
+	known := int(entry.ticket.step) < len(r.kinds)
+	if known {kind = r.kinds[entry.ticket.step]}
+	if entry.output.size == 0 || (known && (kind == .Literal || kind == .Pass || kind == .Fail)) {
+		return .Not_Stored
+	}
+	name := runhost.result_name(rs.Key{identity = header.identity, ticket = entry.ticket, attempt = entry.attempt}, entry.output)
+	n, state := r.store.file(r.store.user, r.home, run, string(name[:]), r.output)
+	switch state {
+	case .Missing: return .Damaged if known else .Not_Stored
+	case .Refused: return .Damaged
+	case .Failed: return .Unreadable
+	case .Read:
+	}
+	if n < 0 || n > len(r.output) || n != int(entry.output.size) {return .Damaged}
+	when MUTANT != "trust_output" {
+		digest: [32]u8
+		hash: sha2.Context_256
+		sha2.init_256(&hash)
+		sha2.update(&hash, r.output[:n])
+		sha2.final(&hash, digest[:])
+		if digest != entry.output.hash {return .Damaged}
+	}
+	if !fr.text_valid(r.output[:n]) {return .Damaged}
+	r.output_n = n
+	return .Shown
+}
+
+@(private)
+refresh_output :: proc(r: ^Reader, run, attempt: u64, full: bool) {
+	slot := r.slots[r.kept]
+	entry: runtrace.Attempt
+	found := false
+	if attempt != 0 {
+		for e in slot.trace.entries[:slot.trace.count] {
+			if e.attempt == attempt {
+				entry, found = e, true
+				break
+			}
+		}
+	}
+	want := Output_Key{valid = true, found = found, closed = entry.closed, run = run, attempt = attempt, phase = entry.phase}
+	if !full && r.output_key == want {return}
+	r.output_n = 0
+	r.output_state = load_output(r, run, slot.header, entry) if found else .None
+	r.output_key = want
+}
+
+// Copies the kept slot, the names and the output into the draft. The published
+// marker moves only when the whole snapshot exists.
+@(private)
+publish :: proc(r: ^Reader, run, attempt: u64, stamp: Stamp, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	slot := r.slots[r.kept]
+	trace := &slot.trace
+	a := draft.allocator
+	data, ok := appmodel.draft_new(draft, Data)
+	if !ok {return no_memory(problem)}
+	order, oerr := make([]runtrace.Attempt, trace.count, virtual.arena_allocator(&r.scratch))
+	rows, rerr := make([]Step_Row, trace.count, a)
+	events, everr := make([]Event_Line, len(slot.events), a)
+	steps, serr := make([]string, len(r.steps), a)
+	if oerr != nil || rerr != nil || everr != nil || serr != nil {return no_memory(problem)}
+	copy(order, trace.entries[:trace.count])
+	runtrace.trace_order(order)
+	ordinals: [runtrace.MAX_TICKETS + 1]u32
+	for e, i in order {
+		// trace_add refuses a serial outside 1 to MAX_TICKETS.
+		ordinals[e.ticket.serial] += 1
+		rows[i] = {entry = e, ordinal = ordinals[e.ticket.serial]}
+	}
+	copy(events, slot.events[:])
+	for name, i in r.steps {
+		copied, cerr := strings.clone(name, a)
+		if cerr != nil {return no_memory(problem)}
+		steps[i] = copied
+	}
+	lines: []string
+	if r.output_state == .Shown {
+		text, terr := strings.clone(string(r.output[:r.output_n]), a)
+		if terr != nil {return no_memory(problem)}
+		wrapped, fits := wrap(text, a)
+		if !fits {return no_memory(problem)}
+		lines = wrapped
+	}
+	now := now_of(r, slot)
+	data^ = {
+		run      = run,
+		attempt  = attempt,
+		recorded = true,
+		revision = trace.revision,
+		ending   = trace.ending,
+		open     = runtrace.trace_open(trace),
+		now      = now,
+		attempts = rows,
+		omitted  = trace.omitted,
+		steps    = steps,
+		events   = events,
+		output   = r.output_state,
+		lines    = lines,
+	}
+	r.published = {valid = true, recorded = true, run = run, attempt = attempt, stamp = stamp, second = now / 1000}
+	r.announced = true
+	return .Published
+}
+
+reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	run, attempt := show_parts(r.key)
+	if run == 0 {
+		// Paused. The first, empty snapshot tells the screen that the source is open.
+		if r.announced {return .Unchanged}
+		data, ok := appmodel.draft_new(draft, Data)
+		if !ok {return no_memory(problem)}
+		data^ = {}
+		r.announced = true
+		return .Published
+	}
+	free_all(virtual.arena_allocator(&r.scratch))
+	if stopped(stop) {return .Unchanged}
+	// Before the read, so that a change during it is seen next time.
+	stamp, state := r.store.stamp(r.store.user, r.home, run)
+	switch state {
+	case .Missing: return publish_missing(r, run, attempt, full, draft, problem)
+	case .Refused, .Failed: return cannot_read(problem, run)
+	case .Read:
+	}
+	reread := false
+	when MUTANT == "reread" {
+		reread = true
+	}
+	// The same bytes cannot become good, so they are not read again.
+	if r.damaged_run == run && r.damaged_stamp == stamp {return damaged(problem, run)}
+	need := full || reread || !r.has || r.kept_run != run || r.kept_stamp != stamp
+	if !need {
+		same := r.published.valid && r.published.recorded && r.published.run == run &&
+		        r.published.attempt == attempt && r.published.stamp == stamp
+		if same {
+			slot := r.slots[r.kept]
+			if !runtrace.trace_open(&slot.trace) {return .Unchanged}
+			if now_of(r, slot) / 1000 == r.published.second {return .Unchanged}
+		}
+	} else {
+		status, done := read_journal(r, run, attempt, stamp, full, draft, problem)
+		if !done {return status}
+	}
+	slot := r.slots[r.kept]
+	if r.names_run != run || r.names_definition != slot.header.identity.definition {
+		if stopped(stop) {return .Unchanged}
+		read_names(r, run, slot.header.identity.definition)
+		r.names_run, r.names_definition = run, slot.header.identity.definition
+		r.output_key = {}
+	}
+	if stopped(stop) {return .Unchanged}
+	refresh_output(r, run, attempt, full)
+	return publish(r, run, attempt, stamp, draft, problem)
+}
