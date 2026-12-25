@@ -18,6 +18,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import oracle  # noqa: E402
@@ -72,54 +73,256 @@ doc_info = _sig(CG, "CGPDFDocumentGetInfo", P, P)
 page_dict = _sig(CG, "CGPDFPageGetDictionary", P, P)
 dict_stream = _sig(CG, "CGPDFDictionaryGetStream", ctypes.c_bool, P, ctypes.c_char_p, ctypes.POINTER(P))
 dict_string = _sig(CG, "CGPDFDictionaryGetString", ctypes.c_bool, P, ctypes.c_char_p, ctypes.POINTER(P))
+dict_object = _sig(CG, "CGPDFDictionaryGetObject", ctypes.c_bool, P, ctypes.c_char_p, ctypes.POINTER(P))
 string_text = _sig(CG, "CGPDFStringCopyTextString", P, P)
 stream_data = _sig(CG, "CGPDFStreamCopyData", P, P, ctypes.POINTER(ctypes.c_int))
 
 
-def native(path, password=None):
-    """(encrypted, unlocked, [page content bytes], title or None), or None."""
-    raw = os.fsencode(path)
-    url = url_create(None, raw, len(raw), False)
-    doc = doc_open(url)
-    cf_release(url)
-    if not doc:
+REAL = SimpleNamespace(
+    url_create=url_create, cf_release=cf_release, data_ptr=data_ptr, data_len=data_len, string_get=string_get,
+    doc_open=doc_open, doc_release=doc_release, doc_encrypted=doc_encrypted, doc_unlock=doc_unlock,
+    doc_unlocked=doc_unlocked, doc_pages=doc_pages, doc_page=doc_page, doc_info=doc_info, page_dict=page_dict,
+    dict_stream=dict_stream, dict_string=dict_string, dict_object=dict_object, string_text=string_text,
+    stream_data=stream_data,
+)
+
+
+class NativeFailure(Exception):
+    """CoreGraphics gave no usable answer. Never the same as an absent value."""
+
+
+def page_content(api, doc, number):
+    """The content bytes of one page, or None when it has no content stream."""
+    page = api.doc_page(doc, number)
+    if not page:
+        raise NativeFailure(f"page {number}: no page")
+    dictionary = api.page_dict(page)  # borrowed, as is the page
+    if not dictionary:
+        raise NativeFailure(f"page {number}: no dictionary")
+    stream = P()
+    if not api.dict_stream(dictionary, b"Contents", ctypes.byref(stream)):
         return None
+    if not stream.value:
+        raise NativeFailure(f"page {number}: no content stream")
+    encoding = ctypes.c_int()
+    data = api.stream_data(stream, ctypes.byref(encoding))
+    if not data:
+        raise NativeFailure(f"page {number}: the content was not copied")
     try:
-        encrypted = doc_encrypted(doc)
-        if encrypted and password is not None:
-            doc_unlock(doc, password.encode("ascii"))
-        if not doc_unlocked(doc):
-            return encrypted, False, [], None
-        contents = []
-        for number in range(1, doc_pages(doc) + 1):
-            stream = P()
-            if not dict_stream(page_dict(doc_page(doc, number)), b"Contents", ctypes.byref(stream)):
-                contents.append(None)
-                continue
-            fmt = ctypes.c_int()
-            data = stream_data(stream, ctypes.byref(fmt))
-            contents.append(ctypes.string_at(data_ptr(data), data_len(data)))
-            cf_release(data)
-        title = None
-        info = doc_info(doc)
-        value = P()
-        if info and dict_string(info, b"Title", ctypes.byref(value)):
-            text = string_text(value)
-            buf = ctypes.create_string_buffer(1024)
-            if string_get(text, buf, len(buf), 0x08000100):  # UTF-8
-                title = buf.value.decode("utf-8")
-            cf_release(text)
-        return encrypted, True, contents, title
+        length = api.data_len(data)
+        if length < 0:
+            raise NativeFailure(f"page {number}: content length {length}")
+        if length == 0:
+            return b""
+        start = api.data_ptr(data)
+        if not start:
+            raise NativeFailure(f"page {number}: no content bytes")
+        return ctypes.string_at(start, length)
     finally:
-        doc_release(doc)
+        api.cf_release(data)
+
+
+def info_title(api, doc):
+    """The title, or None only when the file really has none."""
+    info = api.doc_info(doc)  # borrowed, as are its values
+    if not info:
+        return None
+    value = P()
+    if not api.dict_string(info, b"Title", ctypes.byref(value)):
+        other = P()
+        if api.dict_object(info, b"Title", ctypes.byref(other)):
+            raise NativeFailure("the title is not a string")
+        return None
+    if not value.value:
+        raise NativeFailure("no title string")
+    text = api.string_text(value)
+    if not text:
+        raise NativeFailure("the title was not converted")
+    try:
+        buf = ctypes.create_string_buffer(1024)
+        if not api.string_get(text, buf, len(buf), 0x08000100):  # UTF-8
+            raise NativeFailure("the title was not encoded")
+        return buf.value.decode("utf-8")
+    finally:
+        api.cf_release(text)
+
+
+def native_read(api, path, password=None):
+    """(encrypted, unlocked, [page content bytes], title or None)."""
+    raw = os.fsencode(path)
+    url = api.url_create(None, raw, len(raw), False)
+    if not url:
+        raise NativeFailure("no URL")
+    try:
+        doc = api.doc_open(url)
+    finally:
+        api.cf_release(url)
+    if not doc:
+        raise NativeFailure("no document")
+    try:
+        encrypted = api.doc_encrypted(doc)
+        if encrypted and password is not None:
+            api.doc_unlock(doc, password.encode("ascii"))  # a wrong one leaves it locked
+        if not api.doc_unlocked(doc):
+            return encrypted, False, [], None
+        pages = api.doc_pages(doc)
+        if pages < 1:
+            raise NativeFailure("no pages")
+        contents = [page_content(api, doc, number) for number in range(1, pages + 1)]
+        return encrypted, True, contents, info_title(api, doc)
+    finally:
+        api.doc_release(doc)
+
+
+def native(path, password=None):
+    """native_read of the real library; a failure is a failed check and None."""
+    try:
+        return native_read(REAL, path, password)
+    except NativeFailure as failure:
+        check(False, f"CoreGraphics {Path(path).name}: {failure}")
+        return None
 
 
 def marks(contents):
     out = []
     for data in contents:
-        start = data.index(b"(") + 1
-        out.append(data[start:data.index(b")", start)].decode("ascii"))
+        start = data.find(b"(") + 1 if data is not None else 0
+        end = data.find(b")", start) if start > 0 else -1
+        out.append(data[start:end].decode("ascii") if end >= 0 else None)
     return out
+
+
+class Stub:
+    """A one page document with a title. `null`, `false` and `boom` name the
+    call that returns nothing, answers false or raises; `hollow` the call that
+    succeeds with an empty out parameter."""
+
+    def __init__(self, null=None, false=(), boom=None, hollow=None, length=None):
+        self.null, self.false, self.boom, self.hollow, self.length = null, false, boom, hollow, length
+        self.calls, self.released = [], []
+        self.content = ctypes.create_string_buffer(b"(A-1)", 5)
+
+    def answer(self, name, value):
+        self.calls.append(name)
+        if name == self.boom:
+            raise RuntimeError("injected")
+        if name == self.null:
+            return None
+        return False if name in self.false else value
+
+    def out(self, name, ref):
+        found = self.answer(name, True)
+        if found and name != self.hollow:
+            ref._obj.value = 1
+        return found
+
+    def url_create(self, *_):
+        return self.answer("url_create", "url")
+
+    def cf_release(self, value):
+        self.released.append(value)
+
+    def doc_open(self, _):
+        return self.answer("doc_open", "doc")
+
+    def doc_release(self, value):
+        self.released.append(value)
+
+    def doc_encrypted(self, _):
+        return self.answer("doc_encrypted", "doc_unlocked" in self.false)
+
+    def doc_unlock(self, *_):
+        return self.answer("doc_unlock", False)
+
+    def doc_unlocked(self, _):
+        return self.answer("doc_unlocked", True)
+
+    def doc_pages(self, _):
+        return 0 if "doc_pages" in self.false else self.answer("doc_pages", 1)
+
+    def doc_page(self, *_):
+        return self.answer("doc_page", "page")
+
+    def page_dict(self, _):
+        return self.answer("page_dict", "dictionary")
+
+    def dict_stream(self, _, __, ref):
+        return self.out("dict_stream", ref)
+
+    def stream_data(self, *_):
+        return self.answer("stream_data", "data")
+
+    def data_len(self, _):
+        return self.answer("data_len", 5 if self.length is None else self.length)
+
+    def data_ptr(self, _):
+        return self.answer("data_ptr", ctypes.addressof(self.content))
+
+    def doc_info(self, _):
+        return self.answer("doc_info", "info")
+
+    def dict_string(self, _, __, ref):
+        return self.out("dict_string", ref)
+
+    def dict_object(self, _, __, ref):
+        return self.out("dict_object", ref)
+
+    def string_text(self, _):
+        return self.answer("string_text", "text")
+
+    def string_get(self, _, buf, *__):
+        found = self.answer("string_get", True)
+        if found:
+            buf.value = b"Alpha"
+        return found
+
+
+def check_native_reader():
+    """Control: every failure is named, nothing is used after it and each owned
+    value is released once. Runs before any concurrent section."""
+    title = ["dict_string"]  # the title is looked up and reported absent
+    early, late = ["url", "doc"], ["url", "data", "doc"]
+    full = ["url", "data", "text", "doc"]
+    cases = [
+        (Stub(null="url_create"), "no URL", [], "doc_open"),
+        (Stub(null="doc_open"), "no document", ["url"], "doc_encrypted"),
+        (Stub(false=["doc_pages"]), "no pages", early, "doc_page"),
+        (Stub(null="doc_page"), "page 1: no page", early, "page_dict"),
+        (Stub(null="page_dict"), "page 1: no dictionary", early, "dict_stream"),
+        (Stub(hollow="dict_stream"), "page 1: no content stream", early, "stream_data"),
+        (Stub(null="stream_data"), "page 1: the content was not copied", early, "data_len"),
+        (Stub(length=-1), "page 1: content length -1", late, "data_ptr"),
+        (Stub(null="data_ptr"), "page 1: no content bytes", late, "doc_info"),
+        (Stub(hollow="dict_string"), "no title string", late, "string_text"),
+        (Stub(false=title), "the title is not a string", late, "string_text"),
+        (Stub(null="string_text"), "the title was not converted", late, "string_get"),
+        (Stub(false=["string_get"]), "the title was not encoded", full, None),
+    ]
+    for stub, want, released, never in cases:
+        try:
+            native_read(stub, "stub.pdf")
+            check(False, f"native control '{want}' did not fail")
+        except NativeFailure as failure:
+            check(str(failure) == want, f"native control '{want}' failed with '{failure}'")
+        check(stub.released == released, f"native control '{want}' released {stub.released}")
+        check(never not in stub.calls, f"native control '{want}' went on to {never}")
+    for name, released in (("data_ptr", late), ("string_get", full)):
+        stub = Stub(boom=name)
+        try:
+            native_read(stub, "stub.pdf")
+            check(False, f"native control: an exception in {name} did not propagate")
+        except RuntimeError:
+            pass
+        check(stub.released == released, f"native control: {name} raised and released {stub.released}")
+    for name, stub, want, released in (
+        ("titled", Stub(), (False, True, [b"(A-1)"], "Alpha"), full),
+        ("no title", Stub(false=["dict_string", "dict_object"]), (False, True, [b"(A-1)"], None), late),
+        ("no information", Stub(null="doc_info"), (False, True, [b"(A-1)"], None), late),
+        ("locked", Stub(false=["doc_unlocked"]), (True, False, [], None), early),
+    ):
+        got = native_read(stub, "stub.pdf", "secret")
+        check(got == want, f"native control {name}: {got}")
+        check(stub.released == released, f"native control {name} released {stub.released}")
 
 
 # --- helpers ------------------------------------------------------------------------------------
@@ -424,6 +627,7 @@ def stall_jobs():
 
 try:
     check_runner()
+    check_native_reader()
     stall_area, stalls = stall_jobs()
     ended, peak = run_bounded([pages_section, metadata_section, encryption_section, refusal_section, *stalls])
     check(ended == 10 and peak <= 2, f"{ended} jobs ended with a peak of {peak}")

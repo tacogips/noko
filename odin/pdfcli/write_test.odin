@@ -91,6 +91,13 @@ Fail :: enum {
 }
 
 @(private = "file")
+Below :: enum {
+	None,
+	Open, // the new directory cannot be opened
+	Chmod,
+}
+
+@(private = "file")
 Fake :: struct {
 	pdf:          []u8,
 	secret:       []u8,
@@ -99,12 +106,26 @@ Fake :: struct {
 	fail:         Fail,
 	creates_ok:   int, // how many creations succeed before Fail.Create applies
 	unlink_fails: bool,
+	// When set, creations run the production logic over failing system calls.
+	below:        Below,
+	below_after:  int, // creations that succeed first
+	below_unlink: bool, // the removal after a failed creation fails too
+	removals:     int, // removals that logic tried
+	outer:        int, // removals tried through `Fs`
+	// Before a new directory fails to open, another entry takes its name.
+	swap:         bool,
+	swapped:      bool,
+	made_name:    string, // the last directory the logic made
+	made_id:      int,
+	closed:       int,
 	exists:       bool,
 	collisions:   int,
 	effects:      int, // calls to anything but the result and diagnostic streams
 	counter:      u8,
 	// lifetime: names and log lines are in the temporary allocator
 	names:        [dynamic]string,
+	ids:          [dynamic]int, // ids[i] tells the entry at names[i] from any other
+	last_id:      int,
 	fds:          [dynamic]string, // descriptor 100 + i names fds[i]; "." is the parent
 	log:          [dynamic]string,
 	out, err:     [dynamic]u8,
@@ -113,6 +134,7 @@ Fake :: struct {
 @(private = "file")
 fake_destroy :: proc(s: ^Fake) {
 	delete(s.names)
+	delete(s.ids)
 	delete(s.fds)
 	delete(s.log)
 	delete(s.out)
@@ -139,6 +161,7 @@ fake_remove :: proc(s: ^Fake, name: string) -> bool {
 	for n, i in s.names {
 		if n == name {
 			ordered_remove(&s.names, i)
+			ordered_remove(&s.ids, i)
 			return true
 		}
 	}
@@ -146,22 +169,99 @@ fake_remove :: proc(s: ^Fake, name: string) -> bool {
 }
 
 @(private = "file")
-fake_add :: proc(s: ^Fake, what: string, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err) {
+fake_insert :: proc(s: ^Fake, name: string) -> int {
+	s.last_id += 1
+	append(&s.names, name)
+	append(&s.ids, s.last_id)
+	return s.last_id
+}
+
+// 0: no entry of that name.
+@(private = "file")
+fake_id :: proc(s: ^Fake, name: string) -> int {
+	for n, i in s.names {
+		if n == name {
+			return s.ids[i]
+		}
+	}
+	return 0
+}
+
+@(private = "file")
+fake_add :: proc(s: ^Fake, what: string, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err, bool) {
 	s.effects += 1
 	if s.collisions > 0 {
 		s.collisions -= 1
-		return -1, .Exists
+		return -1, .Exists, false
 	}
 	if s.fail == .Create {
 		if s.creates_ok == 0 {
-			return -1, .Io
+			return -1, .Io, false
 		}
 		s.creates_ok -= 1
 	}
 	full := fake_name(s, dir, name)
-	append(&s.names, full)
+	fake_insert(s, full)
 	append(&s.log, fmt.tprintf("%s %s", what, full))
-	return fake_open(s, full), .None
+	return fake_open(s, full), .None, false
+}
+
+// System calls over the fake's names, for failures below `Fs`. 5 is EIO and 17
+// EEXIST. lifetime: `s` outlives the calls.
+@(private = "file")
+fake_calls :: proc(s: ^Fake) -> pdfinspect.Make_Calls {
+	mkdir :: proc(user: rawptr, dir: c.int, name: cstring) -> c.int {
+		s := (^Fake)(user)
+		if s.collisions > 0 {
+			s.collisions -= 1
+			return 17
+		}
+		s.made_name = fake_name(s, i32(dir), strings.clone_from_cstring(name, context.temp_allocator))
+		s.made_id = fake_insert(s, s.made_name)
+		return 0
+	}
+	open :: proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> (c.int, c.int) {
+		s := (^Fake)(user)
+		full := fake_name(s, i32(dir), strings.clone_from_cstring(name, context.temp_allocator))
+		if flags & 0x0200 != 0 { // O_CREAT
+			if s.collisions > 0 {
+				s.collisions -= 1
+				return -1, 17
+			}
+			fake_insert(s, full)
+		} else if s.below == .Open {
+			if s.swap {
+				for &n in s.names {
+					if n == full {
+						n = "moved-aside"
+						fake_insert(s, full)
+						s.swapped = true
+						break
+					}
+				}
+			}
+			return -1, 5
+		}
+		return c.int(fake_open(s, full)), 0
+	}
+	chmod :: proc(user: rawptr, fd: c.int, mode: u16) -> c.int {
+		return 5 if (^Fake)(user).below == .Chmod else 0
+	}
+	named :: proc(user: rawptr, fd, dir: c.int, name: cstring) -> bool {
+		return true
+	}
+	unlink :: proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> c.int {
+		s := (^Fake)(user)
+		s.removals += 1
+		if s.below_unlink || !fake_remove(s, fake_name(s, i32(dir), strings.clone_from_cstring(name, context.temp_allocator))) {
+			return 5
+		}
+		return 0
+	}
+	close :: proc(user: rawptr, fd: c.int) {
+		(^Fake)(user).closed += 1
+	}
+	return pdfinspect.Make_Calls{user = s, mkdir = mkdir, open = open, chmod = chmod, named = named, unlink = unlink, close = close}
 }
 
 @(private = "file")
@@ -172,13 +272,27 @@ f_exists :: proc(ctx: rawptr, dir: i32, name: string) -> (bool, pdfinspect.Fs_Er
 }
 
 @(private = "file")
-f_create :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err) {
-	return fake_add((^Fake)(ctx), "create", dir, name)
+f_create :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err, bool) {
+	s := (^Fake)(ctx)
+	if s.below != .None {
+		if s.below_after == 0 {
+			return pdfinspect.create_file_with(fake_calls(s), dir, name)
+		}
+		s.below_after -= 1
+	}
+	return fake_add(s, "create", dir, name)
 }
 
 @(private = "file")
-f_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err) {
-	return fake_add((^Fake)(ctx), "mkdir", dir, name)
+f_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err, bool) {
+	s := (^Fake)(ctx)
+	if s.below != .None {
+		if s.below_after == 0 {
+			return pdfinspect.make_dir_with(fake_calls(s), dir, name)
+		}
+		s.below_after -= 1
+	}
+	return fake_add(s, "mkdir", dir, name)
 }
 
 @(private = "file")
@@ -200,6 +314,7 @@ f_write :: proc(ctx: rawptr, fd: i32, data: []u8) -> (int, pdfinspect.Fs_Err) {
 f_close :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
 	s := (^Fake)(ctx)
 	s.effects += 1
+	s.closed += 1
 	name := s.fds[fd - 100]
 	append(&s.log, fmt.tprintf("close %s", name))
 	if s.fail == .Close && name != "." {
@@ -230,6 +345,7 @@ f_rename :: proc(ctx: rawptr, dir: i32, from, to: string) -> pdfinspect.Fs_Err {
 f_unlink :: proc(ctx: rawptr, dir: i32, name: string) -> pdfinspect.Fs_Err {
 	s := (^Fake)(ctx)
 	s.effects += 1
+	s.outer += 1
 	if s.unlink_fails || !fake_remove(s, fake_name(s, dir, name)) {
 		return .Io
 	}
@@ -450,6 +566,71 @@ test_write_failures_leave_nothing_behind :: proc(t: ^testing.T) {
 	testing.expect_value(t, run_fake(&stuck, {"optimize", "a.pdf", "--output", "out.pdf"}), 7)
 	testing.expect_value(t, string(stuck.err[:]), "noko: error: writing the output failed, a private staging file may remain\n")
 	testing.expect_value(t, len(stuck.names), 1)
+}
+
+@(test)
+test_write_partial_creation_is_reported :: proc(t: ^testing.T) {
+	CLEAN :: "noko: error: writing the output failed\n"
+	LEFT :: "noko: error: writing the output failed, a private staging file may remain\n"
+	Case :: struct {
+		below:  Below,
+		after:  int,
+		stuck:  bool,
+		split:  bool,
+		err:    string,
+		remain: int,
+		swap:   bool,
+	}
+	for c, k in ([]Case{
+		{.Chmod, 0, false, false, CLEAN, 0, false},
+		{.Chmod, 0, true, false, LEFT, 1, false},
+		// A directory that never opened stays, removable or not.
+		{.Open, 0, false, true, LEFT, 1, false},
+		{.Open, 0, true, true, LEFT, 1, false},
+		{.Open, 0, false, true, LEFT, 2, true},
+		{.Open, 0, true, true, LEFT, 2, true},
+		{.Chmod, 0, false, true, CLEAN, 0, false},
+		{.Chmod, 0, true, true, LEFT, 1, false},
+		// The stage and the first part are made; the second part is stuck.
+		{.Chmod, 2, false, true, CLEAN, 0, false},
+		{.Chmod, 2, true, true, LEFT, 1, false},
+	}) {
+		s := Fake{pdf = paged_pdf(3), below = c.below, below_after = c.after, below_unlink = c.stuck, swap = c.swap}
+		defer fake_destroy(&s)
+		args := []string{"split", "a.pdf", "--each-page", "--output-dir", "parts"} if c.split else []string{"optimize", "a.pdf", "--output", "out.pdf"}
+		testing.expectf(t, run_fake(&s, args) == 7, "case %d", k)
+		testing.expectf(t, string(s.err[:]) == c.err, "case %d: %s", k, string(s.err[:]))
+		testing.expect_value(t, len(s.out), 0)
+		testing.expectf(t, len(s.names) == c.remain, "case %d left %v", k, s.names[:])
+		testing.expectf(t, s.closed == len(s.fds), "case %d closed %d of %d", k, s.closed, len(s.fds))
+		if c.below != .Open {
+			continue
+		}
+		testing.expectf(t, s.removals == 0 && s.outer == 0, "case %d removed by name", k)
+		for line in s.log {
+			testing.expectf(t, !strings.has_prefix(line, "rename "), "case %d: %s", k, line)
+		}
+		testing.expect(t, s.made_id != 0)
+		if c.swap {
+			testing.expectf(t, s.swapped, "case %d: the swap happened", k)
+			testing.expectf(t, fake_id(&s, "moved-aside") == s.made_id, "case %d: the original survives", k)
+			put := fake_id(&s, s.made_name)
+			testing.expectf(t, put != 0 && put != s.made_id, "case %d: the replacement survives", k)
+		} else {
+			testing.expectf(t, fake_id(&s, s.made_name) == s.made_id, "case %d: the stage stays", k)
+		}
+	}
+
+	// A name that exists is never removed.
+	for split in ([2]bool{false, true}) {
+		s := Fake{pdf = paged_pdf(3), below = .Chmod, collisions = 8}
+		defer fake_destroy(&s)
+		args := []string{"split", "a.pdf", "--each-page", "--output-dir", "parts"} if split else []string{"optimize", "a.pdf", "--output", "out.pdf"}
+		testing.expect_value(t, run_fake(&s, args), 7)
+		testing.expect_value(t, string(s.err[:]), CLEAN)
+		testing.expect_value(t, s.removals, 0)
+		testing.expect_value(t, s.closed, len(s.fds))
+	}
 }
 
 @(test)

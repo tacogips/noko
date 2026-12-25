@@ -625,8 +625,13 @@ parse_indirect :: proc(p: ^Parser, off: int, num: int, gen: u16) -> bool {
 	return true
 }
 
-// A reference must name a live object with the same generation. Each visit
-// is charged to the token budget.
+// A reference must name a live object with the same generation.
+@(private)
+ref_live :: proc(p: ^Parser, n: Node) -> bool {
+	return n.i >= 1 && n.i < i64(len(p.objs)) && p.objs[n.i].live && i64(p.objs[n.i].gen) == n.j
+}
+
+// The object a reference names. Each visit is charged to the token budget.
 @(private)
 resolve :: proc(p: ^Parser, idx: u32) -> (num: u32, ok: bool) {
 	n := p.nodes[idx]
@@ -634,7 +639,7 @@ resolve :: proc(p: ^Parser, idx: u32) -> (num: u32, ok: bool) {
 		return 0, refuse(p, damaged(.Missing_Reference))
 	}
 	tick(p) or_return
-	if n.i < 1 || n.i >= i64(len(p.objs)) || !p.objs[n.i].live || i64(p.objs[n.i].gen) != n.j {
+	if !ref_live(p, n) {
 		return 0, refuse(p, damaged(.Missing_Reference))
 	}
 	return u32(n.i), true

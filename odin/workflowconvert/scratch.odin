@@ -43,8 +43,11 @@ scratch_make :: proc "contextless" (backing: mem.Allocator) -> Scratch {
 
 // A resize allocates, copies and frees, so a failure leaves the old block valid.
 // A pointer given back that is not a live block of this scratch is only compared:
-// nothing near it is read, and it stays with its owner. Free and resize read at
-// most one header for each address bit, whatever the number of live blocks.
+// nothing near it is read, and it stays with its owner. Each walk of the tree
+// reads at most one header for each address bit, whatever the number of live
+// blocks: free walks to find the block and down to a leaf to replace it, and
+// resize also walks to add the new one. Resize then copies the readable bytes,
+// at most min(old_size, size), an owned block's also clamped to its own.
 @(private)
 scratch_proc :: proc(
 	data: rawptr,

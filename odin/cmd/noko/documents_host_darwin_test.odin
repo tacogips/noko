@@ -5,6 +5,7 @@ package main
 // Host tests of the document commands: the converter's destination walk, stage
 // ownership and publication, with synchronous fault injection. Synthetic data.
 
+import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
@@ -624,6 +625,9 @@ Sweep :: struct {
 	probe:         ^Probe,
 	count, fail:   int,
 	late:          int,
+	// Bytes asked for, and the last allocation of size `mark`.
+	bytes, mark:   int,
+	marked:        []u8,
 }
 
 @(private = "file")
@@ -634,8 +638,11 @@ sweep_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
 		s.count += 1
 		if s.probe.effect {s.late += 1}
 		if s.count == s.fail {return nil, .Out_Of_Memory}
+		s.bytes += size
 	}
-	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+	out, err := s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+	if err == .None && size == s.mark && size > 0 {s.marked = out}
+	return out, err
 }
 
 @(test)
@@ -801,6 +808,7 @@ documents_path_allocation_failures_stop_before_any_effect :: proc(t: ^testing.T)
 	}
 
 	discovery_failures_stop_at_the_entry(t)
+	discovery_keeps_only_registered_paths(t)
 
 	invalid := command
 	invalid.dir = "../out"
@@ -845,23 +853,25 @@ Discovered :: struct {
 	status:     int,
 	diagnostic: string,
 	requests:   int,
+	bytes:      int,
+	marked:     []u8,
 }
 
 // Runs discovery alone, failing its request `fail` (0 = none). The lists exist
 // before counting starts. Everything belongs to a.
 @(private = "file")
-discover_with :: proc(t: ^testing.T, arguments: []Convert_Argument, fail: int, a: mem.Allocator) -> ^Discovered {
+discover_with :: proc(t: ^testing.T, arguments: []Convert_Argument, fail: int, a: mem.Allocator, mark := 0) -> ^Discovered {
 	d := new(Discovered, a)
 	made: bool
 	d.host, made = convert_host_make(a)
 	testing.expect(t, made)
 	unused: Probe
-	sweep := Sweep{backing = a, probe = &unused, fail = fail}
+	sweep := Sweep{backing = a, probe = &unused, fail = fail, mark = mark}
 	d.record = {sweep = &sweep, events = make([dynamic]Discovery_Event, context.temp_allocator)}
 	// lifetime: d outlives the call; the sweep is used only during it.
 	d.host.observer = {ctx = &d.record, step = discovery_step}
 	d.status, d.diagnostic = convert_discover(&d.host, arguments, {sweep_proc, &sweep})
-	d.requests = sweep.count
+	d.requests, d.bytes, d.marked = sweep.count, sweep.bytes, sweep.marked
 	d.record.sweep, d.host.observer = nil, {}
 	return d
 }
@@ -945,27 +955,36 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 		expect_stopped(t, discover_with(t, arguments, k, a), clean, k)
 	}
 
-	// The walk makes one request for an entry's full path, then one for its C
-	// name, and looks it up.
+	// The first request copies the first component on the way to a parent. When
+	// it fails there is no parent and nothing more is requested, not even a
+	// diagnostic. "/src/missing" below keeps the ordinary diagnostic.
+	first := discover_with(t, arguments, 1, a)
+	expect_stopped(t, first, clean, 1)
+	testing.expect_value(t, first.requests, 1)
+	testing.expect_value(t, first.record.acquired, 0)
+	testing.expect_value(t, len(first.host.sources), 0)
+
+	// Looking an entry up asks for nothing. The last request before the first
+	// lookup is the entry buffer, the one before it belongs to the list of names.
 	at_file := count_at(clean, .Lookup, "file.json")
 	at_nested := count_at(clean, .Lookup, "nested")
-	if !testing.expect(t, at_file > 3 && at_nested > at_file) {
+	if !testing.expect(t, at_file > 2 && at_nested == at_file + 1) {
 		return
 	}
-	for k in ([2]int{at_nested - 1, at_nested}) {
+	for k in ([2]int{at_file - 1, at_file}) {
 		d := discover_with(t, arguments, k, a)
 		expect_stopped(t, d, clean, k)
-		testing.expect_value(t, len(d.host.sources), 2)
-		testing.expect(t, saw(d, .Lookup, "file.json"))
+		testing.expect_value(t, len(d.host.sources), 1)
+		testing.expect(t, !saw(d, .Lookup, "file.json"))
 		testing.expect(t, !saw(d, .Lookup, "nested"))
 		testing.expect(t, !saw(d, .Open, "nested"))
 	}
-	// The request before the first entry's two belongs to the list of names: a
-	// list that failed is never iterated.
-	list := discover_with(t, arguments, at_file - 2, a)
-	expect_stopped(t, list, clean, at_file - 2)
-	testing.expect(t, !saw(list, .Lookup, "file.json"))
-	testing.expect(t, !saw(list, .Lookup, "nested"))
+	// The registered copy of the file's path: it is not registered without it.
+	copied := discover_with(t, arguments, at_nested, a)
+	expect_stopped(t, copied, clean, at_nested)
+	testing.expect_value(t, len(copied.host.sources), 1)
+	testing.expect(t, saw(copied, .Lookup, "file.json"))
+	testing.expect(t, !saw(copied, .Lookup, "nested"))
 	// The leaf copy is the last request before the parent is held.
 	leaf_at := count_at(clean, .Acquired, "")
 	leaf := discover_with(t, arguments, leaf_at, a)
@@ -973,12 +992,15 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(leaf.host.sources), 0)
 	testing.expect_value(t, leaf.record.acquired, 1)
 	testing.expect(t, !saw(leaf, .Lookup, "direct") && !saw(leaf, .Lookup, ""))
-	// The request after the nested bundle's definition lookup joins its path.
+	// After the nested bundle's definition lookup: its joined definition path,
+	// then the copy of its folder.
 	join_at := count_at(clean, .Lookup, "workflow.json", at_nested) + 1
-	joined := discover_with(t, arguments, join_at, a)
-	expect_stopped(t, joined, clean, join_at)
-	testing.expect_value(t, len(joined.host.sources), 2)
-	testing.expect(t, saw(joined, .Open, "nested"))
+	for k in ([2]int{join_at, join_at + 1}) {
+		joined := discover_with(t, arguments, k, a)
+		expect_stopped(t, joined, clean, k)
+		testing.expect_value(t, len(joined.host.sources), 2)
+		testing.expect(t, saw(joined, .Open, "nested"))
+	}
 
 	// A refusal whose text cannot be built is still a failure.
 	for refused in ([]string{"/src/empty", "/src/linked", "/src/missing"}) {
@@ -990,6 +1012,68 @@ discovery_failures_stop_at_the_entry :: proc(t: ^testing.T) {
 			expect_stopped(t, discover_with(t, one, k, a), whole, k)
 		}
 	}
+}
+
+// Ignored entries keep nothing: with the same entries, a longer parent path
+// costs the same number of bytes more however many entries there are, and the
+// registered paths do not point into the reused buffer.
+@(private = "file")
+discovery_keeps_only_registered_paths :: proc(t: ^testing.T) {
+	base := documents_fixture(t)
+	make_folder :: proc(t: ^testing.T, path: string) {
+		testing.expect(t, posix.mkdir(strings.clone_to_cstring(path, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK)
+	}
+	long_name := strings.concatenate({"zz", strings.repeat("p", 200, context.temp_allocator), ".txt"}, context.temp_allocator)
+	parents := [2]string{"s", strings.repeat("l", 100, context.temp_allocator)}
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+
+	bytes: [2][2]int
+	for ignored, n in ([2]int{10, 200}) {
+		group := in_dir(base, fmt.tprintf("/src/%d", ignored))
+		make_folder(t, group)
+		for parent, p in parents {
+			folder := fmt.tprintf("%s/%s", group, parent)
+			bundle := fmt.tprintf("%s/a-bundle", folder)
+			make_folder(t, folder)
+			make_folder(t, bundle)
+			definition := fmt.tprintf("%s/workflow.json", bundle)
+			source := fmt.tprintf("%s/b.json", folder)
+			for name in ([]string{definition, source, fmt.tprintf("%s/%s", folder, long_name)}) {
+				testing.expect(t, os.write_entire_file(name, transmute([]u8)string("{}")) == nil)
+			}
+			for i in 0 ..< ignored {
+				testing.expect(t, os.write_entire_file(fmt.tprintf("%s/zz%03d.txt", folder, i), transmute([]u8)string("x")) == nil)
+			}
+
+			arguments := []Convert_Argument{{given = folder, path = folder, valid = true}}
+			buffer := len(folder) + 1 + len(long_name) + 1
+			d := discover_with(t, arguments, 0, a, buffer)
+			testing.expect_value(t, d.status, 0)
+			bytes[n][p] = d.bytes
+			// No request is made between the first and the last ignored entry.
+			first := count_at(d, .Lookup, "zz000.txt")
+			last := count_at(d, .Lookup, fmt.tprintf("zz%03d.txt", ignored - 1))
+			testing.expect(t, first > 0)
+			testing.expect_value(t, last, first)
+			// The one temporary allocation, poisoned: registered paths survive.
+			if !testing.expect_value(t, len(d.marked), buffer) {
+				continue
+			}
+			mem.set(raw_data(d.marked), 0xAA, len(d.marked))
+			if !testing.expect_value(t, len(d.host.sources), 2) {
+				continue
+			}
+			testing.expect_value(t, d.host.sources[0].name, bundle)
+			testing.expect_value(t, d.host.folders[0], bundle)
+			testing.expect_value(t, d.host.definitions[0], definition)
+			testing.expect_value(t, d.host.sources[1].name, source)
+			testing.expect_value(t, d.host.definitions[1], source)
+		}
+	}
+	testing.expect(t, bytes[0][1] > bytes[0][0])
+	testing.expect_value(t, bytes[1][1] - bytes[1][0], bytes[0][1] - bytes[0][0])
 }
 
 // The steps of one copy, with every acquisition and release recorded.

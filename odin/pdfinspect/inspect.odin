@@ -390,7 +390,15 @@ stream_bytes :: proc(
 		return nil, 0, limited(.Charge)
 	}
 	allow, by_total := decode_allowance(b)
-	res, st := inflate_zlib(src, allow, a)
+	res: []u8 // stays nil when only the size is wanted
+	n: int
+	st: Inflate_Status
+	if keep {
+		res, st = inflate_zlib(src, allow, a)
+		n = len(res)
+	} else {
+		n, st = inflate_size(src, allow, a)
+	}
 	switch st {
 	case .Ok:
 	case .Bad_Data:
@@ -400,16 +408,11 @@ stream_bytes :: proc(
 	case .No_Memory:
 		return nil, 0, Failure{status = .No_Memory}
 	}
-	if !spend(&b.charge, u64(len(res)), MAX_CHARGE) {
+	if !spend(&b.charge, u64(n), MAX_CHARGE) {
 		delete(res, a)
 		return nil, 0, limited(.Charge)
 	}
-	if keep {
-		return res, u64(len(res)), {}
-	}
-	n := u64(len(res))
-	delete(res, a)
-	return nil, n, {}
+	return res, u64(n), {}
 }
 
 // Decodes the payload of one inventory row again for publication. Every use
@@ -431,6 +434,26 @@ decode_row :: proc(
 		return nil, damaged(.Embedded_Size)
 	}
 	return data, {}
+}
+
+// Every reference in the file names a live object, also one that no walk
+// visits. The nodes are the parsed syntax only, so text inside a string or a
+// stream is not a reference. Each one is charged like a visit, before it is
+// checked.
+@(private)
+check_references :: proc(p: ^Parser) -> Failure {
+	for n in p.nodes {
+		if n.kind != .Ref {
+			continue
+		}
+		if !tick(p) {
+			return p.fail
+		}
+		if !ref_live(p, n) {
+			return damaged(.Missing_Reference)
+		}
+	}
+	return {}
 }
 
 @(private)
@@ -491,6 +514,9 @@ inspect :: proc(bytes: []u8, budget: ^Budget, a: mem.Allocator) -> (ins: Inspect
 	}
 	if info_fail := check_info(&p, info); info_fail.status != .Ok {
 		return {}, info_fail
+	}
+	if rf := check_references(&p); rf.status != .Ok {
+		return {}, rf
 	}
 	if vf := validate_streams(&p, a); vf.status != .Ok {
 		return {}, vf

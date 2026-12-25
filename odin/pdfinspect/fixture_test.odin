@@ -34,6 +34,8 @@ Basic :: struct {
 	drift:         int,
 	gen_fix:       int,
 	len_delta:     int,
+	catalog_extra: string,
+	content_data:  string, // "q Q" when empty
 }
 
 basic_default :: proc() -> Basic {
@@ -85,7 +87,7 @@ build_basic :: proc(o: Basic) -> Fx {
 	if o.with_att {
 		names = fmt.tprintf(" /Names << /EmbeddedFiles << /Names [(key.txt) 6 0 R] >> >>")
 	}
-	fx_obj(&fx, 1, fmt.tprintf("<< /Type /Catalog /Pages 2 0 R%s >>", names))
+	fx_obj(&fx, 1, fmt.tprintf("<< /Type /Catalog /Pages 2 0 R%s %s >>", names, o.catalog_extra))
 	kids := "[2 0 R]" if o.kids_self else "[3 0 R]"
 	fx_obj(&fx, 2, fmt.tprintf("<< /Type /Pages /Kids %s /Count %d >>", kids, o.count))
 	res := ""
@@ -101,7 +103,8 @@ build_basic :: proc(o: Basic) -> Fx {
 		img := fmt.tprintf("/Type /XObject /Subtype /Image /Width 2 /Height 2 /BitsPerComponent 8 /ColorSpace /DeviceGray%s", o.image_extra)
 		fx_stream(&fx, 4, img, transmute([]u8)o.image_data)
 	}
-	fx_stream(&fx, 5, o.content_extra, transmute([]u8)string("q Q"), o.len_delta)
+	content := o.content_data if o.content_data != "" else "q Q"
+	fx_stream(&fx, 5, o.content_extra, transmute([]u8)content, o.len_delta)
 	if o.with_att {
 		fx_obj(&fx, 6, fmt.tprintf("<< /Type /Filespec /F %s /EF << /F 7 0 R >> >>", o.att_name))
 		hello := transmute([]u8)string("hello")

@@ -12,6 +12,7 @@ foreign import libc "system:c"
 
 @(private) O_RDONLY    :: 0x0000
 @(private) O_WRONLY    :: 0x0001
+@(private) O_NONBLOCK  :: 0x0004
 @(private) O_NOFOLLOW  :: 0x0100
 @(private) O_CREAT     :: 0x0200
 @(private) O_EXCL      :: 0x0800
@@ -25,6 +26,8 @@ foreign import libc "system:c"
 @(private) S_IFMT      :: 0o170000
 @(private) S_IFREG     :: 0o100000
 @(private) S_IFDIR     :: 0o040000
+// A staged name may have been replaced, by a FIFO too: the reopen never blocks.
+@(private) READ_FLAGS  :: O_RDONLY | O_NOFOLLOW | O_NONBLOCK
 
 @(private) E_PERM    :: 1
 @(private) E_NOENT   :: 2
@@ -241,51 +244,158 @@ real_exists :: proc(ctx: rawptr, dir: i32, name: string) -> (bool, Fs_Err) {
 	return false, map_errno(fs_errno()^)
 }
 
+// The system calls a creation is made of, so that a test can fail below `Fs`.
+// `mkdir`, `chmod`, `unlink` and the second result of `open` are 0 or an errno.
+// `named` says that `name` still is the entry `fd` holds. `user` is borrowed
+// for the call.
+Make_Calls :: struct {
+	user:   rawptr,
+	mkdir:  proc(user: rawptr, dir: c.int, name: cstring) -> c.int,
+	open:   proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> (fd: c.int, errno: c.int),
+	chmod:  proc(user: rawptr, fd: c.int, mode: u16) -> c.int,
+	named:  proc(user: rawptr, fd, dir: c.int, name: cstring) -> bool,
+	unlink: proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> c.int,
+	close:  proc(user: rawptr, fd: c.int),
+}
+
+// Removes a created entry only while its name is still what `fd` holds. False
+// means the entry may remain.
 @(private)
-real_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err) {
+remove_held :: proc(calls: Make_Calls, fd, dir: c.int, name: cstring, flags: c.int) -> bool {
+	if !calls.named(calls.user, fd, dir, name) {
+		return false
+	}
+	e := calls.unlink(calls.user, dir, name, flags)
+	return e == 0 || e == E_NOENT
+}
+
+// Creates the private directory `name`. `residue` is separate from `err`: it
+// says that the call failed and could not take back what it had made.
+make_dir_with :: proc(calls: Make_Calls, dir: i32, name: string) -> (fd: i32, err: Fs_Err, residue: bool) {
 	buf: [1024]u8
 	cs, ok := cname(buf[:], name)
 	if !ok {
-		return -1, .Denied
+		return -1, .Denied, false
 	}
-	if fs_mkdirat(c.int(dir), cs, 0o700) != 0 {
-		return -1, map_errno(fs_errno()^)
+	if e := calls.mkdir(calls.user, c.int(dir), cs); e != 0 {
+		return -1, map_errno(e), false // nothing was made, and the name is not ours
 	}
-	fd, err := open_at(c.int(dir), name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
-	if err != .None {
-		_ = fs_unlinkat(c.int(dir), cs, AT_REMOVEDIR)
-		return -1, err
+	held, oe := calls.open(calls.user, c.int(dir), cs, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY)
+	if oe != 0 {
+		// Without a descriptor nothing says the entry under the name is still
+		// the one made here, so it stays, whatever the errno.
+		return -1, map_errno(oe), true
 	}
-	if fs_fchmod(c.int(fd), 0o700) != 0 {
-		_ = fs_close(c.int(fd))
-		_ = fs_unlinkat(c.int(dir), cs, AT_REMOVEDIR)
-		return -1, .Io
+	if calls.chmod(calls.user, held, 0o700) != 0 {
+		residue = !remove_held(calls, held, c.int(dir), cs, AT_REMOVEDIR)
+		calls.close(calls.user, held)
+		return -1, .Io, residue
 	}
-	return fd, .None
+	return i32(held), .None, false
+}
+
+// Creates the private file `name`, which must not exist.
+create_file_with :: proc(calls: Make_Calls, dir: i32, name: string) -> (fd: i32, err: Fs_Err, residue: bool) {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return -1, .Denied, false
+	}
+	held, oe := calls.open(calls.user, c.int(dir), cs, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY)
+	if oe != 0 {
+		return -1, map_errno(oe), false
+	}
+	if calls.chmod(calls.user, held, 0o600) != 0 {
+		residue = !remove_held(calls, held, c.int(dir), cs, 0)
+		calls.close(calls.user, held)
+		return -1, .Io, residue
+	}
+	return i32(held), .None, false
 }
 
 @(private)
-real_create :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err) {
-	buf: [1024]u8
-	cs, ok := cname(buf[:], name)
-	if !ok {
-		return -1, .Denied
+call_mkdir :: proc(user: rawptr, dir: c.int, name: cstring) -> c.int {
+	return 0 if fs_mkdirat(dir, name, 0o700) == 0 else fs_errno()^
+}
+
+// An exclusive create is tried once. Only an open of an existing entry is
+// repeated after an interruption.
+@(private)
+call_open :: proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> (c.int, c.int) {
+	for {
+		fd := fs_openat(dir, name, flags, c.int(0o600))
+		if fd >= 0 {
+			return fd, 0
+		}
+		e := fs_errno()^
+		if e != E_INTR || flags & O_CREAT != 0 {
+			return -1, e
+		}
 	}
-	fd := fs_openat(c.int(dir), cs, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC | O_NOCTTY, c.int(0o600))
-	if fd < 0 {
-		return -1, map_errno(fs_errno()^)
+}
+
+@(private)
+call_chmod :: proc(user: rawptr, fd: c.int, mode: u16) -> c.int {
+	return 0 if fs_fchmod(fd, mode) == 0 else fs_errno()^
+}
+
+@(private)
+call_named :: proc(user: rawptr, fd, dir: c.int, name: cstring) -> bool {
+	held, there: Native_Stat
+	if fs_fstat(fd, &held) != 0 || fs_fstatat(dir, name, &there, AT_NOFOLLOW) != 0 {
+		return false
 	}
-	if fs_fchmod(fd, 0o600) != 0 {
-		_ = fs_close(fd)
-		_ = fs_unlinkat(c.int(dir), cs, 0)
-		return -1, .Io
-	}
-	return i32(fd), .None
+	return held.dev == there.dev && held.ino == there.ino
+}
+
+@(private)
+call_unlink :: proc(user: rawptr, dir: c.int, name: cstring, flags: c.int) -> c.int {
+	return 0 if fs_unlinkat(dir, name, flags) == 0 else fs_errno()^
+}
+
+@(private)
+call_close :: proc(user: rawptr, fd: c.int) {
+	_ = fs_close(fd)
+}
+
+@(private)
+real_make_calls :: proc() -> Make_Calls {
+	return Make_Calls{mkdir = call_mkdir, open = call_open, chmod = call_chmod, named = call_named, unlink = call_unlink, close = call_close}
+}
+
+@(private)
+real_mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err, bool) {
+	return make_dir_with(real_make_calls(), dir, name)
+}
+
+@(private)
+real_create :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err, bool) {
+	return create_file_with(real_make_calls(), dir, name)
+}
+
+@(private)
+real_open_read_with :: proc(open: proc(dir: c.int, name: string, flags: c.int) -> (i32, Fs_Err), dir: i32, name: string) -> (i32, Fs_Err) {
+	return open(c.int(dir), name, READ_FLAGS)
 }
 
 @(private)
 real_open_read :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, Fs_Err) {
-	return open_at(c.int(dir), name, O_RDONLY | O_NOFOLLOW)
+	return real_open_read_with(open_at, dir, name)
+}
+
+// The entry itself: a link is not followed.
+@(private)
+real_stat_at :: proc(ctx: rawptr, dir: i32, name: string) -> (Stat_Info, Fs_Err) {
+	buf: [1024]u8
+	cs, ok := cname(buf[:], name)
+	if !ok {
+		return {}, .Denied
+	}
+	st: Native_Stat
+	if fs_fstatat(c.int(dir), cs, &st, AT_NOFOLLOW) != 0 {
+		return {}, map_errno(fs_errno()^)
+	}
+	return to_info(st), .None
 }
 
 @(private)
@@ -400,6 +510,7 @@ real_fs :: proc() -> Fs {
 		open_root = real_open_root,
 		stat = real_stat,
 		euid = real_euid,
+		stat_at = real_stat_at,
 		exists = real_exists,
 		mkdir = real_mkdir,
 		create = real_create,

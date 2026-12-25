@@ -164,6 +164,21 @@ Inspect_Host :: struct {
 	base:  Host, // snapshot and write only
 	fs:    pdfinspect.Fs,
 	agree: proc(ctx: rawptr, bytes: []u8, pages: int) -> bool,
+	// Sees the state after the Report step. Nil in the command.
+	observe: proc(ctx: rawptr, state: pdfinspect.Pub_State),
+}
+
+// The one Report step of a committed extraction: its line was written, or it
+// was not. It never undoes the commit. Nothing else has a Report step.
+@(private)
+report_committed :: proc(host: Inspect_Host, state: pdfinspect.Pub_State, ok: bool) {
+	if !state.committed {
+		return
+	}
+	next := pdfinspect.pub_step(state, {op = .Report, ok = ok})
+	if host.observe != nil {
+		host.observe(host.base.ctx, next)
+	}
 }
 
 @(private)
@@ -284,7 +299,7 @@ execute_inspect :: proc(tail: []string, host: Inspect_Host, a: mem.Allocator) ->
 
 	line: []u8
 	rf: pdfinspect.Failure
-	committed := false
+	published: pdfinspect.Pub_State // committed only after an extraction published
 	switch d.verb {
 	case .Validate:
 		line, rf = pdfinspect.render_validate(ins, a)
@@ -303,27 +318,30 @@ execute_inspect :: proc(tail: []string, host: Inspect_Host, a: mem.Allocator) ->
 			_ = host.base.write(host.base.ctx, .Err, error_line(ebuf[:], msg, detail, out.residue))
 			return code
 		}
-		committed = out.state.committed
+		published = out.state
 		line, rf = pdfinspect.render_files(ins, kind == .Images, a)
 	case .None:
 		return 1
 	}
 	if rf.status != .Ok {
 		code, msg, detail := failure_exit(rf)
-		if committed {
+		if published.committed {
 			msg = "the output was published but the result could not be reported"
 		}
+		report_committed(host, published, false)
 		_ = host.base.write(host.base.ctx, .Err, error_line(ebuf[:], msg, detail, false))
 		return code
 	}
 	defer delete(line, a)
 	if !host.base.write(host.base.ctx, .Out, string(line)) {
 		msg := "writing the result failed"
-		if committed {
+		if published.committed {
 			msg = "the output was published but the result could not be written"
 		}
+		report_committed(host, published, false)
 		_ = host.base.write(host.base.ctx, .Err, error_line(ebuf[:], msg, "", false))
 		return 1
 	}
+	report_committed(host, published, true)
 	return 0
 }

@@ -422,8 +422,9 @@ write_render :: proc(w: ^Writer, p: ^Write_Publish, warnings: pdfwrite.Warnings,
 	w_str(w, "]}\n")
 }
 
-// Stages, checks, renames and reports. Every name this call created is removed
-// again unless it was published.
+// Stages, checks, renames and reports. The names of a successful creation are
+// removed again unless published. A creation that failed after making its entry
+// can leave it, which `residue` reports.
 @(private)
 write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> Write_Fault {
 	d := &p.d
@@ -459,23 +460,25 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 	stage: string
 	stage_fd := i32(-1) // the staged file, or the staged directory
 	serr := pdfinspect.Fs_Err.Exists
+	left := false // a failed creation may have left something behind
 	for _ in 0 ..< STAGE_TRIES {
 		stage = write_stage_name(host, &stage_buf)
+		partial: bool
 		if split {
-			stage_fd, serr = host.fs.mkdir(host.fs.ctx, dir, stage)
+			stage_fd, serr, partial = host.fs.mkdir(host.fs.ctx, dir, stage)
 		} else {
-			stage_fd, serr = host.fs.create(host.fs.ctx, dir, stage)
+			stage_fd, serr, partial = host.fs.create(host.fs.ctx, dir, stage)
 		}
+		left ||= partial
 		if serr != .Exists {
 			break
 		}
 	}
 	state := pdfwrite.pub_step(pdfwrite.pub_init(), {op = .Begin, parts = u32(len(p.parts.ends)), ok = serr == .None})
 	if serr != .None {
-		if serr == .Exists {
-			return write_fault(7, "writing the output failed")
-		}
-		return write_fs_fault(serr)
+		refused := write_fault(7, "writing the output failed") if serr == .Exists else write_fs_fault(serr)
+		refused.residue = left
+		return refused
 	}
 	file_open := !split
 	made := 0 // part files created inside the staged directory
@@ -511,7 +514,9 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 			cerr := pdfinspect.Fs_Err.None
 			if split {
 				name: [24]u8
-				fd, cerr = host.fs.create(host.fs.ctx, stage_fd, write_part_name(&name, i + 1))
+				partial: bool
+				fd, cerr, partial = host.fs.create(host.fs.ctx, stage_fd, write_part_name(&name, i + 1))
+				left ||= partial
 				if cerr == .None {
 					made += 1
 				}
@@ -568,7 +573,7 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 			removed = host.fs.unlink(host.fs.ctx, dir, stage) == .None && removed
 		}
 		state = pdfwrite.pub_step(state, {op = .Clean, ok = removed})
-		fault.residue = state.stage_exists
+		fault.residue = state.stage_exists || left
 	}
 	if split {
 		_ = host.fs.close(host.fs.ctx, stage_fd)

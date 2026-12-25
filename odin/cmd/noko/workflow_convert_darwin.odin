@@ -34,7 +34,7 @@ Discovery_Step :: enum {
 // Told every step; nil in the command.
 @(private)
 Discovery_Observer :: struct {
-	// lifetime: ctx is borrowed for the discovery call only, as is name.
+	// lifetime: ctx is borrowed for the discovery call only, name for the step.
 	ctx:  rawptr,
 	step: proc(ctx: rawptr, step: Discovery_Step, name: cstring),
 }
@@ -118,7 +118,8 @@ absolute :: proc "contextless" (path: string) -> bool {
 OTHER_FORMATS := [3]cstring{"workflow.yaml", "workflow.yml", "workflow.toml"}
 
 // Add the folder open at fd when it is a bundle. bundled is false when it holds
-// no definition of any format.
+// no definition of any format. path is borrowed: a registered bundle keeps a
+// copy of its own.
 @(private = "file")
 add_bundle :: proc(h: ^Convert_Host, fd: i32, path: string, only_base: bool, a: mem.Allocator) -> (bundled: bool, diagnostic: string) {
 	observe(h, .Lookup, "workflow.json")
@@ -134,7 +135,11 @@ add_bundle :: proc(h: ^Convert_Host, fd: i32, path: string, only_base: bool, a: 
 		if join_error != nil {
 			return true, NO_MEMORY
 		}
-		return true, add(h, {name = path, bundle = true, only_base = only_base}, definition, path)
+		kept, kept_error := strings.clone(path, a)
+		if kept_error != nil {
+			return true, NO_MEMORY
+		}
+		return true, add(h, {name = kept, bundle = true, only_base = only_base}, definition, kept)
 	}
 	for name in OTHER_FORMATS {
 		other, other_ok := entry_mode(fd, name)
@@ -142,7 +147,11 @@ add_bundle :: proc(h: ^Convert_Host, fd: i32, path: string, only_base: bool, a: 
 			return false, cannot(path, a)
 		}
 		if posix.S_ISREG(other) {
-			return true, add(h, {name = path, bundle = true, unsupported = true, only_base = only_base}, path, path)
+			kept, kept_error := strings.clone(path, a)
+			if kept_error != nil {
+				return true, NO_MEMORY
+			}
+			return true, add(h, {name = kept, bundle = true, unsupported = true, only_base = only_base}, kept, kept)
 		}
 	}
 	return false, ""
@@ -155,6 +164,10 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch
 	a := mem.Allocator{convert_watch_proc, watch}
 	parent, leaf, opened := open_leaf_parent(path, a)
 	if !opened {
+		// A failed request: no diagnostic is built that the watch would discard.
+		if watch.failed {
+			return NO_MEMORY
+		}
 		return cannot(path, a)
 	}
 	observe(h, .Acquired, "")
@@ -210,16 +223,25 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch
 	if !listed {
 		return cannot(path, a)
 	}
+	// One buffer holds "path/name" and its NUL for one entry at a time, so an
+	// entry that registers nothing costs no memory of its own.
+	longest := 0
+	for name in names {
+		longest = max(longest, len(name))
+	}
+	entry, entry_error := make([]u8, len(path) + 1 + longest + 1, a)
+	if entry_error != nil {
+		return NO_MEMORY
+	}
+	copy(entry, path)
+	entry[len(path)] = '/'
 	found := 0
 	for name in names {
-		full, join_error := strings.concatenate({path, "/", name}, a)
-		if join_error != nil {
-			return NO_MEMORY
-		}
-		c_name, clone_error := strings.clone_to_cstring(name, a)
-		if clone_error != nil {
-			return NO_MEMORY
-		}
+		end := len(path) + 1 + copy(entry[len(path) + 1:], name)
+		entry[end] = 0
+		// lifetime: both are views of entry until the next name is written.
+		full := string(entry[:end])
+		c_name := cstring(raw_data(entry[len(path) + 1:]))
 		observe(h, .Lookup, c_name)
 		mode, ok := entry_mode(fd, c_name)
 		if !ok {
@@ -233,7 +255,11 @@ discover_argument :: proc(h: ^Convert_Host, path: string, only_base: bool, watch
 			if kind == .Ignored {
 				continue
 			}
-			if diagnostic = add(h, {name = full, unsupported = kind == .Unsupported, only_base = only_base}, full, ""); diagnostic != "" {
+			kept, kept_error := strings.clone(full, a)
+			if kept_error != nil {
+				return NO_MEMORY
+			}
+			if diagnostic = add(h, {name = kept, unsupported = kind == .Unsupported, only_base = only_base}, kept, ""); diagnostic != "" {
 				return
 			}
 		case posix.S_ISDIR(mode):

@@ -436,10 +436,11 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
 - **Scratch blocks.** A request reaches the backing allocator once; a header of six words (48 bytes on 64-bit targets,
   rounded up to the alignment) sits in front of the bytes. A block is in a list, for constant time unlink and linear
   release, and in a digital search tree rooted in the `Scratch`, one address bit for each level. Free and resize find a
-  pointer in that tree and read only headers of live blocks, at most 61 of them however many blocks are live. A pointer
-  that is not found is only compared: a free does nothing, and a resize copies the declared old range into a new block
-  and leaves the input with its owner. An owned copy is also clamped to its block. A failed resize leaves the old block
-  valid. Each block returns once to the allocator that made it, with its own base and size.
+  pointer in that tree and read only headers of live blocks. Each walk of the tree, to find a pointer, to add a block or
+  to descend to the leaf that replaces a removed one, reads at most 61 headers however many blocks are live. A pointer
+  that is not found is only compared: a free does nothing, and a resize copies into a new block and leaves the input with
+  its owner. The copy is apart from the walks: it takes min(old size, new size) bytes, for an owned block also no more
+  than that block holds. A failed resize leaves the old block valid. Each block returns once to the allocator that made it, with its own base and size.
 - **Result watches.** A failed allocation on the work memory or a step's memory sets `failed` on the workflow's watch, and
   from there on the call's: every exit of a step does so, also the early return of a part above the file limit. A failed
   call publishes no result.
@@ -449,8 +450,13 @@ The `value` has 78 + 2 + 120 + 9 = 209 bytes. Its notes, in order: `description-
   takes 1 MiB for each read, so it never reads into the arena.
 - **Discovery.** The three source lists are reserved at their maximum before the first registration. Discovery allocates
   through a watch and looks at it right after each shared helper, before the leaf or the list of names is used. A failed
-  full path, C name or definition path ends the walk with `not enough memory` before that entry is looked up, opened or
-  registered; diagnostics fall back to the same text. Only absolute paths are registered or read.
+  full path or C name of an entry ends the walk with `not enough memory` before that entry is looked up, opened or
+  registered. A scanned folder has one buffer for `path/name` and its NUL, sized for the longest name and reused for
+  every entry; only a registered path, a definition path and a diagnostic are copied from it, so an ignored entry keeps
+  nothing beyond its name in the sorted list. A failed buffer ends the walk before any entry. A bundle's definition path is joined later, after the folder is open and `workflow.json` was looked up: its
+  failure ends the walk with the bundle unregistered. A directory whose path to it could not be walked ends the call
+  without building a diagnostic. Other diagnostics fall back to the same text. Only absolute paths are registered or
+  read.
 - **Read memory.** The read callback joins the folder and the relative path in `convert`'s memory, reads with
   `catalog.read_input_file` into `runtime.heap_allocator()`, checks the length against the limit before copying into the
   caller's allocator, and wipes and frees the heap bytes on every exit after a successful read. Its result tells apart
@@ -701,7 +707,9 @@ Write everything else and list it as NOT RUN in the notes file `implementation.m
     order, handles, read memory and publication barriers of section 10.
     - Discovery is its own proc, `convert_discover`, because `discover` applies the import rule for extra files. It appends
       each source with its definition path and folder. A `--base` with the same definition as a `PATH` is dropped. More
-      than `MAX_SOURCES` is an error. An optional observer is told each lookup, open, acquisition and release.
+      than `MAX_SOURCES` is an error. An optional observer is told the lookup of each inspected entry, the open
+      of each scanned directory, and the acquisition and release of the descriptors discovery holds itself. The lookups for
+      the refused definition formats and the handles the shared helpers open and close have no event.
     - Print with `pdfcli.write_all(.Out, …)`. A failed write is exit 1.
 13. `main.odin`, before the `workflowcli.claims` route:
 
