@@ -657,6 +657,9 @@ main :: proc() {
 		flowrun.native_ignore_sigpipe()
 		os.exit(container_storage_main(args[3:]))
 	}
+	if len(args) >= 3 && args[1] == "storage" && args[2] == "s3" {
+		os.exit(storage_s3_main(args[3:]))
+	}
 	// One local object operation through the sibling storage worker. Exact `storage` only,
 	// and it never falls through to agent routing. Help and malformed input start nothing.
 	if len(args) >= 2 && args[1] == "storage" {

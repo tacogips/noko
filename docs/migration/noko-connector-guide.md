@@ -163,3 +163,10 @@ yet (N34). `noko gdocs` reads Docs, Sheets and Drive (N36,
 `noko-gdocs-read.md`) and changes them (N37, `noko-gdocs-write.md`), but is not
 yet built or tried with a real account. There is no Calendar connector (N38).
 Linux and Windows report `Unsupported`.
+
+
+S3 (`noko storage s3`) has its own `login` and no registry family: a family
+needs fixed hosts, and the S3 host belongs to the account. The client is given
+exactly that host, the store service is `s3`, and the record holds a secret
+access key that only signs and is never sent
+(`docs/migration/noko-s3-live.md`).

@@ -105,3 +105,9 @@ text decoder from its host (`docs/migration/noko-apple-read.md`,
 and never falls back to an unconfined start; callers pass HOME, the app root and
 all grants. `odin/sandbox/cli` is `noko sandbox run`
 (`docs/migration/noko-sandbox.md`, `mise run verify:sandbox-run`).
+
+`odin/connectors/s3` is `noko storage s3`: the objects of one bucket on an S3
+service, with a saved account that fixes the endpoint, bucket, key prefix and
+rights. It uses `transport`, `auth`, `secret` and Soko's pure `sigv4` and `s3xml`
+packages, not Soko's `s3` client. The local `storage` verbs and packages are
+unchanged (`docs/migration/noko-s3-live.md`, `mise run verify:s3-live`).
