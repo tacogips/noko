@@ -21,6 +21,8 @@ from private_scratch import private_scratch  # noqa: E402
 
 CONSUMER = ''  # set by main, after the options
 CASES = [0]
+# The bound on one consumer process.
+PROCESS_LIMIT = 1800
 
 
 class Case:
@@ -39,13 +41,19 @@ class Case:
         args = [CONSUMER, str(dest or self.leaf), action, mode]
         if forbidden:
             args.append(str(forbidden))
-        result = subprocess.run(args, capture_output=True, timeout=30)
+        result = subprocess.run(args, capture_output=True, timeout=PROCESS_LIMIT)
         if action.startswith('kill:'):
             assert result.returncode == -signal.SIGKILL, (action, result)
             return None, None
         assert result.returncode == 0, (action, result.returncode, result.stdout, result.stderr)
-        status, retained, memory = result.stdout.decode().split('\n')[:3]
+        status, retained, memory, counters = result.stdout.decode().split('\n')[:4]
         assert memory == 'leaks=0 bad_frees=0', (action, memory)
+        self.counters = {key: int(value) for key, value in (part.split('=') for part in counters.split())}
+        assert self.counters['fds'] == 0, (action, counters)
+        # The large fixture is released once. A borrowed tree releases nothing.
+        owned = 1 if action.startswith('big:') else 0
+        fixture = tuple(self.counters[f'fixture_{key}'] for key in ('allocs', 'frees', 'live', 'bad'))
+        assert fixture == (owned, owned, 0, 0), (action, counters)
         return status, retained
 
     def stages(self, parent=None):
@@ -262,6 +270,134 @@ def ancestor(base):
     os.chmod(shared, 0o700)
 
 
+def ownership(base):
+    """Without overwrite a present target is refused before its history is read."""
+    for data in (b'OLD\n', b'edited\n'):
+        case = Case(base)
+        bundle(case.leaf, data)
+        assert case.run()[0] == 'Exists' and case.counters['owned'] == 0, (data, case.counters)
+        assert case.run('stale:now')[0] == 'Stale' and case.counters['owned'] == 0, (data, case.counters)
+        clean(case, data)
+    # Overwrite proves ownership once: an older export is replaced, foreign bytes stay.
+    case = Case(base, old=True)
+    assert case.run(mode='overwrite')[0] == 'Published' and case.counters['owned'] == 1, case.counters
+    clean(case, b'NEW\n')
+    case = Case(base)
+    bundle(case.leaf, b'edited\n')
+    assert case.run(mode='overwrite')[0] == 'Foreign' and case.counters['owned'] == 1, case.counters
+    clean(case, b'edited\n')
+    case = Case(base, old=True)
+    assert case.run(forbidden=case.leaf)[0] == 'Unsafe_Destination' and case.counters['owned'] == 0
+    case = Case(base)
+    bundle(case.parent / 'OUT', b'OLD\n')
+    if case.leaf.exists():  # a case insensitive volume
+        assert case.run()[0] == 'Unsafe_Destination' and case.counters['owned'] == 0
+
+
+def acquisition(base):
+    """A directory that was created but not acquired is reported and kept."""
+    for kind in ('Reopen', 'Chmod', 'Private'):
+        # The stage (call 1) and the bundle inside it (call 2).
+        for call in (1, 2):
+            for old in (False, True):
+                case = Case(base, old=old)
+                status, retained = case.run(f'fault:{kind}@{call}', 'overwrite')
+                stages = case.stages()
+                assert status == 'Recovery_Required' and len(stages) == 1, (kind, call, status, stages)
+                assert retained == str(stages[0]), (kind, call, retained)
+                assert content(case.leaf) == b'OLD\n' if old else not case.leaf.exists()
+                assert case.sentinel.read_bytes() == b'outside the leaf'
+                # A later run refuses again and touches nothing, also a replacement.
+                before = tree(case.parent)
+                assert case.run(mode='overwrite') == ('Recovery_Required', retained)
+                assert tree(case.parent) == before
+                stages[0].rename(case.root / 'taken')
+                stages[0].mkdir(mode=0o700)
+                (stages[0] / 'mine').write_bytes(b'M')
+                assert case.run(mode='overwrite') == ('Recovery_Required', retained)
+                assert (stages[0] / 'mine').read_bytes() == b'M'
+        # A parent that was not acquired: the report is its own path, never a stage.
+        for call, names in ((1, ('a',)), (2, ('a', 'b'))):
+            case = Case(base)
+            status, retained = case.run(f'fault:{kind}@{call}', dest=case.parent / 'a' / 'b' / 'out')
+            kept = case.parent.joinpath(*names)
+            assert (status, retained) == ('Recovery_Required', str(kept)), (kind, call, status, retained)
+            assert kept.is_dir() and list(kept.iterdir()) == [], (kind, call)
+        # A retained stage inside created parents is the evidence that is reported.
+        case = Case(base)
+        status, retained = case.run(f'fault:{kind}@3', dest=case.parent / 'a' / 'b' / 'out')
+        stages = case.stages(case.parent / 'a' / 'b')
+        assert status == 'Recovery_Required' and [retained] == [str(p) for p in stages], (kind, status, retained)
+    # The owned stage is removed; an unexpected entry keeps the parent that is named.
+    case = Case(base)
+    deep = case.parent / 'a' / 'b'
+    assert case.run('strand:Staged', dest=deep / 'out') == ('Recovery_Required', str(deep))
+    assert sorted(p.name for p in deep.iterdir()) == ['unexpected']
+
+
+def closing(base):
+    """A failed close before publication refuses with no rename and no residue."""
+    for kind in ('File_Close', 'Bundle_Close'):
+        for old in (False, True):
+            case = Case(base, old=old)
+            assert case.run(f'fault:{kind}@1', 'overwrite')[0] == 'Failed', (kind, old)
+            clean(case, b'OLD\n' if old else None)
+            assert case.run(mode='overwrite')[0] == 'Published'
+            clean(case, b'NEW\n')
+
+
+def comparison(base):
+    """One owned copy of the old payload; every later observation compares in place."""
+    limit = 1024 * 1024
+    old, new = b'OLD\n' * (limit // 4), b'NEW\n' * (limit // 4)
+
+    def big():
+        case = Case(base)
+        bundle(case.leaf, old)
+        return case
+
+    case = big()
+    assert case.run('big:x', 'overwrite')[0] == 'Published' and case.counters['payload'] == 1, case.counters
+    clean(case, new)
+    # The publisher refuses: the fixture is released all the same (Case.run).
+    case = big()
+    assert case.run('big:x')[0] == 'Exists'
+    clean(case, old)
+    # A failed fixture allocation ends the consumer before any publication.
+    case = big()
+    result = subprocess.run([CONSUMER, str(case.leaf), 'big:denied', 'overwrite'],
+                            capture_output=True, timeout=PROCESS_LIMIT)
+    assert (result.returncode, result.stdout) == (3, b''), result
+    clean(case, old)
+    # The first and the last byte, before the rename and after it.
+    for action in ('flipfirst', 'fliplast'):
+        for point in ('Before_Publish', 'Published'):
+            case = Case(base, old=True)
+            assert case.run(f'{action}:{point}', 'overwrite')[0] == 'Failed', (action, point)
+            clean(case, b'OLD\n')
+    # The displaced old bytes changed: the exchange back cannot be confirmed.
+    case = Case(base, old=True)
+    status, retained = case.run('flipold:Published', 'overwrite')
+    assert status == 'Recovery_Required' and content(Path(retained) / 'bundle') == b'NEW\n', (status, retained)
+    # Zero length on both sides.
+    case = Case(base)
+    bundle(case.leaf, b'')
+    assert case.run('empty:x', 'overwrite')[0] == 'Published'
+    clean(case, b'')
+    # A short read, growth and a failed end probe, at each observation of an
+    # exchange: the old snapshot, the staged tree, both gate reads, both reads
+    # after the rename. An unreadable old tree is foreign; later ones fail.
+    for kind in ('Short_Read', 'Growth', 'Probe'):
+        for call in range(1, 7):
+            case = Case(base, old=True)
+            status = case.run(f'fault:{kind}@{call}', 'overwrite')[0]
+            assert status == ('Foreign' if call == 1 else 'Failed'), (kind, call, status)
+            clean(case, b'OLD\n')
+        case = Case(base, old=True)
+        assert case.run(f'fault:{kind}@7', 'overwrite')[0] == 'Published'
+        clean(case, b'NEW\n')
+
+
 def allocation(base):
     seen = set()
     for budget in range(32):
@@ -281,7 +417,9 @@ def allocation(base):
 
 def main():
     global CONSUMER
-    groups = {g.__name__: g for g in (publication, failures, races, interruption, unsafe, ancestor, allocation)}
+    # acquisition, closing and comparison need a consumer built with WFC_FAULTS.
+    groups = {g.__name__: g for g in (publication, failures, races, interruption, unsafe, ancestor, ownership,
+                                      acquisition, closing, comparison, allocation)}
     args = sys.argv[1:]
     only = []
     while args[:1] == ['--only']:

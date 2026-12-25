@@ -2,7 +2,8 @@
 #+build darwin
 package documentcli
 
-// The stderr guard with every descriptor call scripted. No real descriptor is touched.
+// The host calls with every descriptor and signal call scripted. No real descriptor
+// or disposition is touched.
 
 import "base:runtime"
 import "core:c"
@@ -277,6 +278,183 @@ the_directory_grant_never_sits_in_a_standard_slot :: proc(t: ^testing.T) {
 				}
 			}
 			testing.expectf(t, held == want, "%s: slot %d holds %d want %d", cs.name, slot, held, want)
+		}
+	}
+}
+
+// ---- the child check ---------------------------------------------------------------------
+
+// Three children, one descriptor each: 20 + the index of the name.
+@(private = "file")
+Child_Fake :: struct {
+	fail_close:        i32, // the descriptor whose release fails, 0 for none
+	found_acl:         bool,
+	other_file:        bool,
+	opened, closed:    [3]int,
+}
+
+@(private = "file")
+fake_children :: proc(s: ^Child_Fake) -> Child_Calls {
+	stat :: proc(user: rawptr, dir: i32, name: cstring) -> (Child, bool, bool) {
+		return Child{regular = true, inode = u64((cast([^]u8)name)[0] - 'a')}, true, true
+	}
+	stored :: proc(user: rawptr, dir: i32, name: cstring, out: []u8) -> (int, bool) {
+		out[0] = (cast([^]u8)name)[0]
+		return 1, true
+	}
+	open :: proc(user: rawptr, dir: i32, name: cstring) -> (i32, bool) {
+		index := (cast([^]u8)name)[0] - 'a'
+		(^Child_Fake)(user).opened[index] += 1
+		return 20 + i32(index), false
+	}
+	same :: proc(user: rawptr, fd: i32, child: Child) -> bool {
+		return !(^Child_Fake)(user).other_file
+	}
+	acl :: proc(user: rawptr, fd: i32) -> Root_Failure {
+		return .Acl if (^Child_Fake)(user).found_acl else .None
+	}
+	close :: proc(user: rawptr, fd: i32) -> bool {
+		s := (^Child_Fake)(user)
+		s.closed[fd - 20] += 1
+		return fd != s.fail_close
+	}
+	return Child_Calls{user = s, stat = stat, stored = stored, open = open, same = same, acl = acl, close = close}
+}
+
+@(test)
+each_child_is_released_once_and_a_failed_release_refuses :: proc(t: ^testing.T) {
+	Case :: struct {
+		fake:    Child_Fake,
+		failure: Root_Failure,
+		opened:  [3]int,
+	}
+	for cs, k in ([]Case {
+		{{}, .None, {1, 1, 1}},
+		{{fail_close = 20}, .Indeterminate, {1, 0, 0}},
+		{{fail_close = 21}, .Indeterminate, {1, 1, 0}},
+		{{fail_close = 22}, .Indeterminate, {1, 1, 1}},
+		// An earlier refusal is not replaced by the release.
+		{{found_acl = true, fail_close = 20}, .Acl, {1, 0, 0}},
+		{{other_file = true, fail_close = 20}, .Indeterminate, {1, 0, 0}},
+	}) {
+		s := cs.fake
+		names := []string{"a", "b", "c"}
+		got := check_children(fake_children(&s), 7, names)
+		testing.expectf(t, got == cs.failure, "case %d: %v", k, got)
+		testing.expectf(t, s.opened == cs.opened && s.closed == cs.opened, "case %d: opened %v closed %v", k, s.opened, s.closed)
+	}
+}
+
+// ---- the whole command around the host ----------------------------------------------------
+
+@(private = "file")
+Process_Fake :: struct {
+	refused:       c.int, // the signal whose installation fails, 0 for none
+	installs:      [4]c.int,
+	install_count: int,
+	child_close:   i32, // handed to the child fake
+	guard:         Guard_Fake,
+	children:      Child_Fake,
+	opens, runs:   int,
+	closes, outs:  int,
+	err:           [dynamic]u8,
+}
+
+@(private = "file")
+fake_signals :: proc(s: ^Process_Fake) -> Signal_Calls {
+	install :: proc(user: rawptr, sig: c.int, handler: uintptr) -> c.int {
+		s := (^Process_Fake)(user)
+		if s.install_count < len(s.installs) {s.installs[s.install_count] = sig}
+		s.install_count += 1
+		return -1 if sig == s.refused else 0
+	}
+	return Signal_Calls{user = s, install = install}
+}
+
+@(private = "file")
+process_host :: proc(s: ^Process_Fake) -> Host {
+	return Host {
+		ctx = s,
+		open_root = proc(ctx: rawptr, root: string) -> (i32, Root_Failure) {
+			(^Process_Fake)(ctx).opens += 1
+			return 7, .None
+		},
+		check_children = proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failure {
+			return check_children(fake_children(&(^Process_Fake)(ctx).children), fd, names)
+		},
+		run = proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject, Run_Failure) {
+			s := (^Process_Fake)(ctx)
+			s.runs += 1
+			probe := local.Probe{ctx = &s.guard}
+			grant: local.Grant
+			return run_latched(fake_signals(s), fake_calls(&s.guard), count_conversion, req, &grant, &probe, allocator)
+		},
+		close = proc(ctx: rawptr, fd: i32) -> bool {
+			(^Process_Fake)(ctx).closes += 1
+			return true
+		},
+		write_out = proc(ctx: rawptr, data: []u8) -> bool {
+			(^Process_Fake)(ctx).outs += 1
+			return true
+		},
+		write_err = proc(ctx: rawptr, text: string) {
+			append(&(^Process_Fake)(ctx).err, ..transmute([]u8)text)
+		},
+	}
+}
+
+@(private = "file")
+new_process :: proc() -> Process_Fake {
+	s := Process_Fake{err = make([dynamic]u8, context.temp_allocator)}
+	s.guard.next, s.guard.saved = 10, -1
+	return s
+}
+
+@(test)
+a_failed_child_release_never_reaches_the_converter :: proc(t: ^testing.T) {
+	s := new_process()
+	s.children.fail_close = 20
+	code := execute([]string{"convert", "--authorize-read", "--directory", "/d", "--file", "a"}, process_host(&s))
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, s.runs, 0)
+	testing.expect_value(t, s.outs, 0)
+	testing.expect_value(t, s.closes, 1)
+	testing.expect_value(t, string(s.err[:]), "noko: document: root: indeterminate\n")
+}
+
+@(test)
+a_failed_signal_installation_stops_the_command :: proc(t: ^testing.T) {
+	// Without SIGPIPE ignored nothing is executed and neither pipe is written.
+	for refused in ([]c.int{SIGPIPE, 0}) {
+		s := new_process()
+		s.refused = refused
+		code := process_with([]string{"--help"}, fake_signals(&s), process_host(&s), context.allocator)
+		testing.expect_value(t, code, 1 if refused != 0 else 0)
+		testing.expect_value(t, s.outs, 0 if refused != 0 else 1)
+		testing.expect_value(t, len(s.err), 0)
+		testing.expect_value(t, s.opens, 0)
+	}
+	// Without the SIGINT latch the converter does not run and the grant is released.
+	for refused in ([]c.int{SIGINT, 0}) {
+		s := new_process()
+		s.refused = refused
+		args := []string{"convert", "--authorize-read", "--directory", "/d", "--file", "a"}
+		code := process_with(args, fake_signals(&s), process_host(&s), context.allocator)
+		testing.expect_value(t, s.install_count, 2)
+		testing.expect_value(t, s.installs[0], c.int(SIGPIPE))
+		testing.expect_value(t, s.installs[1], c.int(SIGINT))
+		testing.expect_value(t, s.closes, 1)
+		if refused != 0 {
+			testing.expect_value(t, code, 1)
+			testing.expect_value(t, s.guard.conversions, 0)
+			testing.expect_value(t, s.guard.probes, 0)
+			testing.expect_value(t, s.outs, 0)
+			testing.expect_value(t, string(s.err[:]), "noko: document: host: signal\n")
+		} else {
+			// The control: the same fakes convert. The empty batch renders.
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, s.guard.conversions, 1)
+			testing.expect_value(t, s.outs, 1)
 		}
 	}
 }

@@ -4,9 +4,13 @@ Package boundaries (transitive), Raven Lean, unit tests in checked and optimized
 an independent catalog consumer, private-symbol compile controls, Quint exploration with
 ITF replay through production resolve, execute and advance, the shipped CLI run from an
 isolated working directory and HOME against exact oracles in both compile modes (and the
-build:noko binary), and targeted negative controls between pristine passes. Run through
+build:noko binary), and targeted negative controls between pristine passes. Each clean test
+package is built once per mode and its binary reused for the final run. A seeded unit
+defect counts only for its one mapped expectation (tests/anydoc/seeded.py) and a replay
+control only for its one field and values. At most two jobs run at once. Run through
 `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch. Complete logs and a summary
 stay under .raven. No shell, no network, no account, no desktop."""
+import functools
 import importlib.util
 import json
 import os
@@ -16,32 +20,58 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from unittest import mock
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "tests/parallel"))
 import pool  # noqa: E402
+sys.path.append(str(ROOT / "tests/anydoc"))
+import seeded  # noqa: E402  (read only helper: one mapped expectation per mutant)
 CATALOG = ROOT / "odin/connectors/catalog"
 CLI = ROOT / "odin/documentcli"
 OPERATOR = ROOT / "odin/operator"
 TESTS = ROOT / "tests/documentcli"
 SEEDS = 20
 STEPS = 14
+# The bound on one command of this gate.
+PROCESS_LIMIT = 1800
 VET = "-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,documentcli,connector_catalog"
 
 UNIT_CONTROLS = {
-    # (package, mutant): unit test that must fail
-    ("catalog", "grant_bypass"): "refusals_have_distinct_causes",
-    ("catalog", "kib_off_by_one"): "boundary_vectors",
-    ("cli", "touch_on_refusal"): "catalog_refusals_touch_nothing",
-    ("cli", "failure_exit_zero"): "exact_json_and_exit_codes",
+    # define: (package, test name prefix, {mutant: the one expectation that must fail})
+    "CATALOG_MUTANT": (CATALOG, "connector_catalog", {
+        "grant_bypass": seeded.Expect(
+            "refusals_have_distinct_causes", None,
+            "testing.expect_value(t, r.refusal, Refusal.No_Grant)",
+            r"expected r\.refusal to be No_Grant, got ",
+            "expected r.refusal to be No_Grant, got None"),
+        "kib_off_by_one": seeded.Expect(
+            "boundary_vectors", None,
+            'if r.refusal != .None {testing.expectf(t, r.refusal == .Bad_Value, "vector %q refused as %v", l, r.refusal)}',
+            r'vector "kib (input 250001|output 7813) false" refused as Rejected',
+            'vector "kib input 250001 false" refused as Rejected'),
+    }),
+    "DOCUMENTCLI_MUTANT": (CLI, "documentcli", {
+        # `untouched` reports at its caller's line.
+        "touch_on_refusal": seeded.Expect(
+            "catalog_refusals_touch_nothing", None, 'untouched(t, f, "refusal")',
+            r"refusal touched the host: 1 0 0 1", "refusal touched the host: 1 0 0 1"),
+        "failure_exit_zero": seeded.Expect(
+            "exact_json_and_exit_codes", None, "testing.expect_value(t, code, 1)",
+            r"expected code to be 1, got 0", "expected code to be 1, got 0"),
+    }),
 }
 REPLAY_CONTROLS = {
-    # mutant define: trace field that must differ
-    "DOCUMENTCLI_MUTANT=touch_on_refusal": "admission.reached_host",
-    "CATALOG_MUTANT=grant_bypass": "st.refusal",
+    # mutant define: (field, expected by the model, actual) at step 1 of refuse_grant_run
+    "DOCUMENTCLI_MUTANT=touch_on_refusal": ("admission.reached_host", "0", "1"),
+    "CATALOG_MUTANT=grant_bypass": ("st.refusal", "no_grant", "none"),
 }
+# The same verdict for the clean binary on a trace whose refusal was changed.
+CHANGED_EXPECTATION = ("st.refusal", "bad_value", "no_grant")
 CLI_CONTROLS = {
     # mutant define: (sections, text a failure must contain)
     "CATALOG_MUTANT=grant_bypass": (("refusals",), "no_grant"),
@@ -60,8 +90,13 @@ def noko_builds(work):
     return builds
 
 
+def bounded_workers():
+    """At most two jobs; NOKO_CHECK_WORKERS=1 keeps one."""
+    return min(2, pool.worker_count())
+
+
 def build_together(builds, run, logs, summary):
-    """Run the builds at most NOKO_CHECK_WORKERS at a time. Summary steps keep plan order."""
+    """Run the builds at most bounded_workers() at a time. Summary steps keep plan order."""
     first = len(summary["steps"])
 
     errors = []
@@ -80,7 +115,7 @@ def build_together(builds, run, logs, summary):
     with pool.Control() as control:
         result = pool.run_jobs(
             [job(name, argv) for name, argv in builds],
-            pool.worker_count(), control, logs=logs, emit=pool.line,
+            bounded_workers(), control, logs=logs, emit=pool.line,
         )
         if control.received:
             sys.exit(128 + control.received[0])
@@ -90,6 +125,189 @@ def build_together(builds, run, logs, summary):
         raise errors[0]
     if result.status:
         raise RuntimeError(f"builds did not pass: {result.outcomes}")
+
+
+CLEAN_PACKAGES = (("catalog", CATALOG), ("cli", CLI))
+
+
+def unit_binary(work, label, mode):
+    return work / f"unit-{label}-{mode}"
+
+
+def clean_unit(run, work, label, package, mode):
+    binary = unit_binary(work, label, mode)
+    run(f"unit-{label}-{mode}-build", ["odin", "build", package, "-build-mode:test", "-vet", f"-o:{mode}",
+                                       "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                                       "-define:ODIN_TEST_THREADS=1", f"-out:{binary}"])
+    run(f"unit-{label}-{mode}", [binary])
+
+
+def unit_jobs(run, launch, work):
+    """One job per clean binary and one per seeded defect."""
+    jobs = [functools.partial(clean_unit, run, work, label, package, mode)
+            for mode in check_modes.select(("none", "speed")) for label, package in CLEAN_PACKAGES]
+    for define, (package, prefix, table) in UNIT_CONTROLS.items():
+        for mutant, expect in table.items():
+            place = seeded.resolve(package, prefix, expect)
+            jobs.append(functools.partial(seeded.control, launch, work, package, define, mutant, place))
+    return jobs
+
+
+def unit_final(run, work):
+    """The clean binaries of the last mode again, after every control. Nothing is rebuilt."""
+    for label, _ in CLEAN_PACKAGES:
+        run(f"unit-{label}-final", [unit_binary(work, label, check_modes.last())])
+
+
+def run_bounded(workers, jobs):
+    """Runs every job, at most `workers` at once, then raises the failures together."""
+    failures = []
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for job in [executor.submit(job) for job in jobs]:
+            try:
+                job.result()
+            except (RuntimeError, ValueError, OSError) as error:
+                failures.append(str(error))
+    if failures:
+        raise RuntimeError("\n".join(failures))
+
+
+def check_unit_plan(require, work):
+    """Before any build: the launches for one and four configured workers."""
+    places = {mutant: seeded.resolve(package, prefix, expect)
+              for package, prefix, table in UNIT_CONTROLS.values() for mutant, expect in table.items()}
+    for release, clean_builds in (("", 2), ("1", 4)):
+        for setting, workers in (("1", 1), ("4", 2)):
+            with mock.patch.dict(os.environ, {"ODIN_CHECK_RELEASE": release, pool.WORKERS_VARIABLE: setting}):
+                launches, lock, gauge = [], threading.Lock(), {"now": 0, "peak": 0}
+                mutants = seeded.Recorder(places)
+
+                def counted(action, *args):
+                    with lock:
+                        gauge["now"] += 1
+                        gauge["peak"] = max(gauge["peak"], gauge["now"])
+                    try:
+                        return action(*args)
+                    finally:
+                        with lock:
+                            gauge["now"] -= 1
+
+                def fake_run(name, argv):
+                    with lock:
+                        launches.append([str(a) for a in argv])
+
+                require(bounded_workers() == workers, f"{setting} workers gave {bounded_workers()}")
+                jobs = [functools.partial(counted, job) for job in unit_jobs(fake_run, mutants, work)]
+                run_bounded(bounded_workers(), jobs)
+                built = [a for a in launches if a[0] == "odin"]
+                require(len(built) == clean_builds, f"{len(built)} clean builds, want {clean_builds}")
+                require(len({a[-1] for a in built}) == clean_builds, "a clean binary was built twice")
+                defines = sorted(d for a in mutants.commands if a[0] == "odin" for d in a if "_MUTANT=" in d)
+                require(len(defines) == len(set(defines)) == len(places), f"not one build per mutant: {defines}")
+                require(1 <= gauge["peak"] <= workers, f"{gauge['peak']} jobs at once for {workers} workers")
+                launches.clear()
+                unit_final(fake_run, work)
+                require(launches == [[str(unit_binary(work, label, check_modes.last()))] for label, _ in CLEAN_PACKAGES],
+                        f"the final runs are not the clean binaries: {launches}")
+
+                def broken_run(name, argv):
+                    if name == "unit-cli-none-build":
+                        raise RuntimeError("broken build")
+
+                try:
+                    run_bounded(bounded_workers(), unit_jobs(broken_run, seeded.Recorder(places), work))
+                except RuntimeError as error:
+                    require("broken build" in str(error), f"another failure: {error}")
+                else:
+                    require(False, "a failed clean build was not reported")
+
+
+def check_vector_verdict(require):
+    """Before any build: only the two vectors one KiB past a ceiling prove kib_off_by_one."""
+    package, prefix, table = UNIT_CONTROLS["CATALOG_MUTANT"]
+    place = seeded.resolve(package, prefix, table["kib_off_by_one"])
+    for vector, accepted in (("input 250001", True), ("output 7813", True),
+                             ("input 250000", False), ("output 7812", False)):
+        line = seeded.diagnostic(place).replace(place.sample, f'vector "kib {vector} false" refused as Rejected')
+        text = f"{line}Finished 1 test in 1ms. The test failed.\n - {place.test}\tfailed\n"
+        try:
+            seeded.judge("kib_off_by_one", place, 1, text)
+            judged = True
+        except RuntimeError:
+            judged = False
+        require(judged == accepted, f"the verdict for vector {vector} is {judged}")
+
+
+def replay_verdict(code, text, field, expected, actual):
+    """True only for a step 1 Admit STATE_MISMATCH with exactly this field line. Other
+    genuine field lines may stand beside it. `code` is None for a timeout."""
+    lines = text.splitlines()
+    return (code == 1
+            and any(re.fullmatch(r".+ step 1 action Admit kind STATE_MISMATCH", line) for line in lines)
+            and f"  field {field}: expected {expected} actual {actual}" in lines)
+
+
+def observe_replay(name, binary, trace, want, *, evidence, work, steps, require, launch=subprocess.run):
+    """One replay control: its log and exit are recorded, then judged. A timeout is
+    refused even when the log already holds the expected mismatch."""
+    log = evidence / (name + ".log")
+    with log.open("x") as output:
+        try:
+            code = launch([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
+                          env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=PROCESS_LIMIT).returncode
+        except subprocess.TimeoutExpired:
+            code = None
+    steps.append({"name": name, "exit": code, "expected_failure": True, "log": os.path.relpath(log, ROOT)})
+    text = log.read_text(errors="replace")
+    require(replay_verdict(code, text, *want),
+            f"{name}: exit {code}, not the step 1 {want[0]} mismatch:\n{text[-1500:]}")
+
+
+def check_replay_launch(require, work):
+    """Before any build: the launch of both mutants and the changed trace, with a
+    fake process. The 1800 s floor is written out, not read from PROCESS_LIMIT."""
+    evidence = Path(tempfile.mkdtemp(prefix="replay-launch.", dir=work))
+    rows = [*REPLAY_CONTROLS.values(), CHANGED_EXPECTATION]
+    for index, (field, expected, actual) in enumerate(rows):
+        for expires in (False, True):
+            limits, steps = [], []
+
+            def launch(argv, stdout, stderr, env, timeout):
+                limits.append(timeout)
+                stdout.write("/t.itf.json step 1 action Admit kind STATE_MISMATCH\n"
+                             f"  field {field}: expected {expected} actual {actual}\n")
+                stdout.flush()
+                if expires:
+                    raise subprocess.TimeoutExpired(argv, timeout)
+                return subprocess.CompletedProcess(argv, 1)
+
+            try:
+                observe_replay(f"row{index}-{expires}", "replay", "t.itf.json", (field, expected, actual),
+                               evidence=evidence, work=work, steps=steps, require=require, launch=launch)
+                accepted = True
+            except ValueError:
+                accepted = False
+            require(len(limits) == 1 and limits[0] is not None and limits[0] >= 1800, f"replay bound {limits}")
+            require(accepted != expires, f"{field}: timeout={expires} accepted={accepted}")
+            require([step["exit"] for step in steps] == [None if expires else 1], f"replay record {steps}")
+
+
+def check_replay_verdicts(require):
+    """Before any build: each verdict accepts its mismatch and nothing that only resembles it."""
+    for field, expected, actual in (*REPLAY_CONTROLS.values(), CHANGED_EXPECTATION):
+        head = "/r u n/t.itf.json step 1 action Admit kind STATE_MISMATCH"
+        diff = f"  field {field}: expected {expected} actual {actual}"
+        genuine = f"{head}\n  detail: differs\n  field eff: expected a actual b\n{diff}\n"
+        require(replay_verdict(1, genuine, field, expected, actual), f"{field}: the genuine log was refused")
+        path_only = f"/{field}: expected {expected} actual {actual}/t step 1 action Admit kind STATE_MISMATCH\n"
+        for what, code, text in (
+                ("a path", 1, path_only),
+                ("step", 1, genuine.replace(" step 1 ", " step 2 ")),
+                ("kind", 1, genuine.replace("STATE_MISMATCH", "DECODE")),
+                ("value", 1, genuine.replace(f"actual {actual}\n", f"actual {actual}x\n")),
+                ("field", 1, genuine.replace(f"field {field}:", f"field prev.{field}:")),
+                ("exit 3", 3, genuine), ("signal", -9, genuine), ("timeout", None, genuine)):
+            require(not replay_verdict(code, text, field, expected, actual), f"{field}: wrong {what} was accepted")
 
 
 def main():
@@ -105,13 +323,13 @@ def main():
     sys.path.insert(0, str(TESTS))
     import cli_oracle
 
-    def run(name, argv, env=None, expect_fail=False, timeout=1800):
+    def run(name, argv, env=None, expect_fail=False):
         log = evidence / (name + ".log")
         merged = dict(os.environ, **(env or {}))
         with log.open("x") as output:
             try:
                 code = pool.call([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
-                                 timeout=timeout, env=merged, cwd=ROOT)
+                                 timeout=PROCESS_LIMIT, env=merged, cwd=ROOT)
             except subprocess.TimeoutExpired:
                 code = None
         text = log.read_text(errors="replace")
@@ -137,6 +355,16 @@ def main():
     # The oracle's cancellation child is killed and reaped on every exceptional exit.
     reaping = cli_oracle.check_interrupted()
     require(not reaping, "the cancellation child is not owned: " + "; ".join(reaping))
+    codes = cli_oracle.check_stderr_codes()
+    require(not codes, "the oracle's host codes are wrong: " + "; ".join(codes))
+
+    # ---- the check's own judgments, before anything is built ------------------------------------------
+    for define, (package, prefix, table) in UNIT_CONTROLS.items():
+        seeded.check_controls(work, package, define, prefix, table)
+    check_vector_verdict(require)
+    check_unit_plan(require, work)
+    check_replay_verdicts(require)
+    check_replay_launch(require, work)
 
     # ---- the pinned EPUB reader, checked by the one shared gate ---------------------------------------
     gate_spec = importlib.util.spec_from_file_location("anydoc_gate", ROOT / "tests/anydoc/check.py")
@@ -219,18 +447,9 @@ def main():
     text = run("lean-broken-proof", [ROOT / ".raven/raven", "lean", "prove", broken], expect_fail=True)
     require("error" in text.lower(), "a broken proof was accepted")
 
-    # ---- unit tests, both modes, bad memory fatal; seeded defects must fail the named test -----------------------------
-    for mode in check_modes.select(("none", "speed")):
-        for label, package in (("catalog", CATALOG), ("cli", CLI)):
-            run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
-                                         "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
-                                         f"-out:{work}/unit-{label}-{mode}"])
-    for (label, mutant), test in UNIT_CONTROLS.items():
-        package = CATALOG if label == "catalog" else CLI
-        define = "CATALOG_MUTANT" if label == "catalog" else "DOCUMENTCLI_MUTANT"
-        text = run(f"unit-control-{label}-{mutant}", ["odin", "test", package, "-vet", "-o:none", f"-define:{define}={mutant}",
-                                                       "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-control-{mutant}"], expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+    # ---- unit tests, both modes, bad memory fatal; seeded defects must fail their one expectation -----------------------------
+    launch = seeded.launcher(evidence, ROOT, summary["steps"])
+    run_bounded(bounded_workers(), unit_jobs(run, launch, work))
 
     # ---- independent consumer, checked and optimized, plus private-symbol compile controls ---------------------------------
     for label, extra, mode in check_modes.select((("none", ["-debug"], "none"), ("speed", [], "speed"))):
@@ -265,7 +484,7 @@ def main():
     for bad in ("neverRefused", "neverRootFailed", "neverCancelled", "neverDispatched"):
         text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--invariant", bad,
                                            "--max-steps", "12", "--max-samples", "2000", "--seed", "7"],
-                   expect_fail=True, timeout=900)
+                   expect_fail=True)
         low = text.lower()
         require("violat" in low and re.search(r"QNT\d+", text) is None and "syntax" not in low,
                 f"{bad}: expected a real counterexample, got:\n{text[-800:]}")
@@ -274,28 +493,20 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", CLI / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
-    for define, field in REPLAY_CONTROLS.items():
+    source_trace = next(t for t in traces if t.name.startswith("refuse_grant_run"))
+    replay_context = dict(evidence=evidence, work=work, steps=summary["steps"], require=require)
+
+    for define, want in REPLAY_CONTROLS.items():
         slug = define.split("=")[1]
         binary = work / ("replay-" + slug)
         run("replay-build-" + slug, ["odin", "build", CLI / "replay", "-vet", check_modes.tool(), f"-define:{define}", f"-out:{binary}"])
-        failing = None
-        for trace in traces[:witness_count]:
-            log = evidence / f"control-{slug}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"replay control {define} never failed the {field} comparison")
-        run("replay-control-" + slug + "-clean", [clean, failing], env={"RAVEN_RUN_DIR": str(work)})
+        observe_replay("replay-control-" + slug, binary, source_trace, want, **replay_context)
+        run("replay-control-" + slug + "-clean", [clean, source_trace], env={"RAVEN_RUN_DIR": str(work)})
     changed = work / "changed.itf.json"
-    source_trace = next(t for t in traces if t.name.startswith("refuse_grant_run"))
     doc = json.loads(source_trace.read_text())
     doc["states"][-1]["st"]["refusal"] = "bad_value"
     changed.write_text(json.dumps(doc))
-    text = run("replay-changed-expectation", [clean, changed], expect_fail=True, env={"RAVEN_RUN_DIR": str(work)})
-    require("st.refusal" in text, "changed expectation failed for the wrong reason")
+    observe_replay("replay-changed-expectation", clean, changed, CHANGED_EXPECTATION, **replay_context)
     run("replay-clean-final", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
 
     # ---- the shipped command, from an isolated cwd and HOME: three binaries ----------------------------------------------------------------
@@ -338,9 +549,7 @@ def main():
 
     # ---- pristine reruns after every control ------------------------------------------------------------------------------------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
-    for label, package in (("catalog", CATALOG), ("cli", CLI)):
-        run(f"unit-{label}-final", ["odin", "test", package, "-vet", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                    "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-final"])
+    unit_final(run, work)
     with (evidence / "cli-final.log").open("x") as log:
         fails = cli_oracle.suite(binaries[check_modes.last()], work, "final", only=("help", "refusals", "convert", "policy", "kib"), log=log)
     require(not fails, "pristine CLI rerun failed:\n" + "\n".join(fails[:12]))

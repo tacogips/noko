@@ -89,7 +89,9 @@ for source in policy:
     for imp in IMPORT.findall(source.read_text()):
         require(imp == "core:mem", f"{source.name} imports {imp}")
 production = [*policy, *(PKG / "local").glob("*.odin"), *(ROOT / "odin/cmd/noko").glob("workflow_copy*.odin")]
-require(len(production) == 5, f"unexpected production sources {production}")
+require(sorted(p.name for p in production) == ["identity.odin", "policy.odin", "publish_darwin.odin", "tree_darwin.odin",
+                                              "workflow_copy_args.odin", "workflow_copy_darwin.odin"],
+        f"unexpected production sources {production}")
 for source in production:
     text = source.read_text()
     for fixture in ("newname", "checked-out", "alias-a", "wfc-", "NOKO_TEST", "/Users/", "/Volumes/"):
@@ -175,8 +177,10 @@ if built and require(all(p.is_file() for p in named), "a named trace is missing"
 binaries = []
 for mode in check_modes.select(("none", "speed")):
     consumer = RUN / f"consumer-{mode}"
+    # The fault table exists only in this consumer. The CLI builds below never define it.
     ok, _ = run(f"consumer-build-{mode}", ["odin", "build", "tests/workflow_copy/consumer", "-vet",
-                                           "-vet-packages:main", f"-o:{mode}", f"-out:{consumer}"])
+                                           "-vet-packages:main", "-define:WFC_FAULTS=true", f"-o:{mode}",
+                                           f"-out:{consumer}"])
     if ok:
         run(f"consumer-{mode}", ["python", "-B", "tests/workflow_copy/consumer_check.py", consumer])
     noko = RUN / f"noko-{mode}"

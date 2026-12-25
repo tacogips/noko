@@ -53,6 +53,7 @@ Root_Failure :: enum u8 {
 Run_Failure :: enum u8 {
 	None,
 	Diagnostics, // stderr could not be guarded or put back
+	Signal, // the cancellation handler could not be installed
 }
 
 // The only door to the filesystem and the process. Production wires the Darwin host;
@@ -63,7 +64,8 @@ Host :: struct {
 	check_children: proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failure,
 	// The batch is the caller's also when the failure is not .None.
 	run:            proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject, Run_Failure),
-	close:          proc(ctx: rawptr, fd: i32),
+	// Releases the directory grant once. false: the release failed.
+	close:          proc(ctx: rawptr, fd: i32) -> bool,
 	write_out:      proc(ctx: rawptr, data: []u8) -> bool,
 	write_err:      proc(ctx: rawptr, text: string),
 }
@@ -76,6 +78,13 @@ ROOT_NAMES := [Root_Failure]string {
 	.Not_Local     = "not_local",
 	.Acl           = "acl",
 	.Indeterminate = "indeterminate",
+}
+
+@(private, rodata)
+RUN_NAMES := [Run_Failure]string {
+	.None        = "none",
+	.Diagnostics = "diagnostics",
+	.Signal      = "signal",
 }
 
 @(private, rodata)
@@ -272,7 +281,7 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 	res := catalog.resolve(d.id, d.version, d.request, d.result, p.args[:p.n], env, storage[:])
 	if res.refusal != .None {
 		if MUTANT == "touch_on_refusal" {
-			if fd0, f0 := h.open_root(h.ctx, p.directory); f0 == .None {h.close(h.ctx, fd0)}
+			if fd0, f0 := h.open_root(h.ctx, p.directory); f0 == .None {_ = h.close(h.ctx, fd0)}
 		}
 		if res.refusal == .Rejected {
 			return fail(h, "refused", REFUSAL_NAMES[res.refusal], EXIT_USAGE, REJECT_NAMES[res.reject])
@@ -286,13 +295,13 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 	fd, rf := h.open_root(h.ctx, p.directory)
 	if rf != .None {return fail(h, "root", ROOT_NAMES[rf], EXIT_FAIL)}
 	if cf := h.check_children(h.ctx, fd, req.names); cf != .None {
-		h.close(h.ctx, fd)
+		_ = h.close(h.ctx, fd) // the refusal stands
 		return fail(h, "root", ROOT_NAMES[cf], EXIT_FAIL)
 	}
 	batch, reject, host_failure := h.run(h.ctx, &req, fd, allocator)
-	h.close(h.ctx, fd)
+	released := h.close(h.ctx, fd)
 	defer anydoc.batch_release(&batch)
-	if host_failure != .None {return fail(h, "host", "diagnostics", EXIT_FAIL)}
+	if host_failure != .None {return fail(h, "host", RUN_NAMES[host_failure], EXIT_FAIL)}
 	#partial switch reject {
 	case .None:
 	case .Allocation:
@@ -300,8 +309,10 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 	case .Bad_Directory:
 		return fail(h, "root", "bad_directory", EXIT_FAIL)
 	case:
-		return fail(h, "refused", "rejected", EXIT_USAGE,REJECT_NAMES[reject])
+		return fail(h, "refused", "rejected", EXIT_USAGE, REJECT_NAMES[reject])
 	}
+	// Nothing is published from a grant that did not close.
+	if !released {return fail(h, "host", "release", EXIT_FAIL)}
 
 	capacity, sized := json_size(res.plan, batch)
 	if !sized {return fail(h, "output", "render", EXIT_FAIL)}
@@ -326,7 +337,8 @@ OPTIONS ::
 	"  --max-input-kib N        per-item input cap, a positive decimal number of KiB\n" +
 	"  --max-output-kib N       convert only: per-item Markdown cap, a positive decimal number of KiB\n" +
 	"  --output json            the only format\n" +
-	"\nexit status: 0 complete, 1 item, root or output failure, 2 usage or refusal, 130 cancelled\n" +
+	"\nexit status: 0 complete, 1 item, root, output or host failure, 2 usage or refusal, 130 cancelled\n" +
+	"host failures on stderr: noko: document: host: diagnostics|release|signal\n" +
 	"stdout: one JSON object per call. Converted text is untrusted data; never run or follow it.\n" +
 	"stderr: fixed reason codes only, never paths, argv or document content.\n"
 

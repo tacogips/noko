@@ -149,9 +149,10 @@ counting_host :: proc(cnt: ^Counting) -> dc.Host {
 			b.completed, b.succeeded, b.reason = len(req.names), len(req.names), .Complete
 			return b, .None, .None
 		},
-		close = proc(ctx: rawptr, fd: i32) {
+		close = proc(ctx: rawptr, fd: i32) -> bool {
 			c := (^Counting)(ctx)
 			c.closes += 1
+			return true
 		},
 		write_out = proc(ctx: rawptr, data: []u8) -> bool {
 			c := (^Counting)(ctx)

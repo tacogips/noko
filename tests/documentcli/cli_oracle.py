@@ -56,7 +56,8 @@ OPTIONS = (
     "  --max-input-kib N        per-item input cap, a positive decimal number of KiB\n"
     "  --max-output-kib N       convert only: per-item Markdown cap, a positive decimal number of KiB\n"
     "  --output json            the only format\n"
-    "\nexit status: 0 complete, 1 item, root or output failure, 2 usage or refusal, 130 cancelled\n"
+    "\nexit status: 0 complete, 1 item, root, output or host failure, 2 usage or refusal, 130 cancelled\n"
+    "host failures on stderr: noko: document: host: diagnostics|release|signal\n"
     "stdout: one JSON object per call. Converted text is untrusted data; never run or follow it.\n"
     "stderr: fixed reason codes only, never paths, argv or document content.\n"
 )
@@ -81,7 +82,23 @@ DETECT_EFFECT = DOC_ROWS[0][4].encode()
 def help_discloses(text):
     return DISCLOSURE in text and STALE_DETECT not in text
 
-STDERR_OK = re.compile(rb"\Anoko: document: (usage: syntax|refused: [a-z_]+(: [a-z_]+)?|root: [a-z_]+|alloc: allocation|output: (write|render))\n\Z")
+STDERR_OK = re.compile(rb"\Anoko: document: (usage: syntax|refused: [a-z_]+(: [a-z_]+)?|root: [a-z_]+|alloc: allocation|output: (write|render)|"
+                       rb"host: (diagnostics|release|signal))\n\Z")
+
+
+def check_stderr_codes():
+    """The accepted host lines and what must stay refused. Returns failure strings."""
+    fails = []
+    for code in (b"diagnostics", b"release", b"signal"):
+        line = b"noko: document: host: " + code + b"\n"
+        if not STDERR_OK.match(line):
+            fails.append(f"{line!r} refused")
+    good = b"noko: document: host: release"
+    for bad in (b"noko: document: host: other\n", good + b": /private/x\n", good + b" SECRET\n",
+                good + b"\n" + good + b"\n", good + b"\nx\n", good):
+        if STDERR_OK.match(bad):
+            fails.append(f"{bad!r} accepted")
+    return fails
 
 # ---- independent JSON encoder ------------------------------------------------------------
 

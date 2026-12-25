@@ -254,37 +254,136 @@ stored_name :: proc(dir: i32, name: cstring, out: []u8) -> (n: int, ok: bool) {
 	return 0, false
 }
 
+// What the child check needs of one directory entry.
 @(private)
-host_check_children :: proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failure {
+Child :: struct {
+	regular:       bool,
+	device, inode: u64,
+}
+
+// The calls of the child check, so that a test can fail each release. `user` is
+// borrowed for the check.
+@(private)
+Child_Calls :: struct {
+	user:   rawptr,
+	// found false with ok true: there is no such name.
+	stat:   proc(user: rawptr, dir: i32, name: cstring) -> (child: Child, found, ok: bool),
+	// The spelling stored in the directory entry.
+	stored: proc(user: rawptr, dir: i32, name: cstring, out: []u8) -> (n: int, ok: bool),
+	// An owned read descriptor, or -1. missing: the name went away.
+	open:   proc(user: rawptr, dir: i32, name: cstring) -> (fd: i32, missing: bool),
+	// The descriptor is the entry that `stat` described.
+	same:   proc(user: rawptr, fd: i32, child: Child) -> bool,
+	acl:    proc(user: rawptr, fd: i32) -> Root_Failure,
+	// Tried once: after a failure the state of the descriptor is unspecified.
+	close:  proc(user: rawptr, fd: i32) -> bool,
+}
+
+@(private)
+real_child_calls :: proc() -> Child_Calls {
+	stat :: proc(user: rawptr, dir: i32, name: cstring) -> (Child, bool, bool) {
+		st: posix.stat_t
+		if posix.fstatat(posix.FD(dir), name, &st, {.SYMLINK_NOFOLLOW}) != .OK {
+			return {}, false, posix.errno() == .ENOENT
+		}
+		regular := u32(transmute(posix._mode_t)st.st_mode) & 0o170000 == 0o100000
+		return Child{regular = regular, device = u64(st.st_dev), inode = u64(st.st_ino)}, true, true
+	}
+	stored :: proc(user: rawptr, dir: i32, name: cstring, out: []u8) -> (int, bool) {
+		return stored_name(dir, name, out)
+	}
+	open :: proc(user: rawptr, dir: i32, name: cstring) -> (i32, bool) {
+		fd := i32(posix.openat(posix.FD(dir), name, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
+		if fd < 0 {return -1, posix.errno() == .ENOENT}
+		return fd, false
+	}
+	same :: proc(user: rawptr, fd: i32, child: Child) -> bool {
+		st: posix.stat_t
+		return posix.fstat(posix.FD(fd), &st) == .OK && u64(st.st_ino) == child.inode && u64(st.st_dev) == child.device
+	}
+	acl :: proc(user: rawptr, fd: i32) -> Root_Failure {
+		return fd_acl(fd)
+	}
+	close :: proc(user: rawptr, fd: i32) -> bool {
+		return posix.close(posix.FD(fd)) == .OK
+	}
+	return Child_Calls{stat = stat, stored = stored, open = open, same = same, acl = acl, close = close}
+}
+
+// Each existing child has its exact stored spelling and, when it is a regular file, no
+// ACL. Its descriptor is released before the next name. An earlier refusal stands; a
+// release that fails refuses by itself.
+@(private)
+check_children :: proc(calls: Child_Calls, fd: i32, names: []string) -> Root_Failure {
 	for name in names {
 		nbuf: [anydoc.MAX_NAME_BYTES + 1]u8
 		copy(nbuf[:], name)
 		cname := cstring(&nbuf[0])
-		st: posix.stat_t
-		r := posix.fstatat(posix.FD(fd), cname, &st, {.SYMLINK_NOFOLLOW})
-		if r != .OK {
-			if posix.errno() == .ENOENT {continue} // missing: normal per-item handling
-			return .Indeterminate
-		}
+		child, found, ok := calls.stat(calls.user, fd, cname)
+		if !ok {return .Indeterminate}
+		if !found {continue} // missing: normal per-item handling
 		// Exact stored spelling, never a case or normalization alias.
 		stored: [anydoc.MAX_NAME_BYTES + 1]u8
-		n, ok := stored_name(fd, cname, stored[:])
-		if !ok {return .Indeterminate}
+		n, named := calls.stored(calls.user, fd, cname, stored[:])
+		if !named {return .Indeterminate}
 		if string(stored[:n]) != name {return .Alias}
 		// Only regular files are opened (never a device or FIFO) and never read.
-		if u32(transmute(posix._mode_t)st.st_mode) & 0o170000 != 0o100000 {continue}
-		cfd := i32(posix.openat(posix.FD(fd), cname, {.NOFOLLOW, .NONBLOCK, .CLOEXEC}))
+		if !child.regular {continue}
+		cfd, missing := calls.open(calls.user, fd, cname)
 		if cfd < 0 {
-			if posix.errno() == .ENOENT {continue}
+			if missing {continue}
 			return .Indeterminate
 		}
-		same: posix.stat_t
-		same_ok := posix.fstat(posix.FD(cfd), &same) == .OK && same.st_ino == st.st_ino && same.st_dev == st.st_dev
-		f := fd_acl(cfd) if same_ok else Root_Failure.Indeterminate
-		posix.close(posix.FD(cfd))
+		f := calls.acl(calls.user, cfd) if calls.same(calls.user, cfd, child) else Root_Failure.Indeterminate
+		released := calls.close(calls.user, cfd)
 		if f != .None {return f}
+		if !released {return .Indeterminate}
 	}
 	return .None
+}
+
+@(private)
+host_check_children :: proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failure {
+	return check_children(real_child_calls(), fd, names)
+}
+
+// Installs one signal disposition. `user` is borrowed for the call.
+@(private)
+Signal_Calls :: struct {
+	user:    rawptr,
+	// 0 when the disposition is installed.
+	install: proc(user: rawptr, sig: c.int, handler: uintptr) -> c.int,
+}
+
+@(private)
+real_signal_calls :: proc() -> Signal_Calls {
+	install :: proc(user: rawptr, sig: c.int, handler: uintptr) -> c.int {
+		act := Sigaction {
+			handler = handler,
+		}
+		return c_sigaction(sig, &act, nil)
+	}
+	return Signal_Calls{install = install}
+}
+
+// SIGINT is latched only now: a signal before this point ends the process by default
+// action with nothing on stdout. Without the latch the converter does not run.
+@(private)
+run_latched :: proc(
+	signals: Signal_Calls,
+	guard: Guard_Calls,
+	convert: Convert,
+	req: ^anydoc.Request,
+	grant: ^local.Grant,
+	probe: ^local.Probe,
+	allocator: runtime.Allocator,
+) -> (
+	anydoc.Batch,
+	anydoc.Reject,
+	Run_Failure,
+) {
+	if signals.install(signals.user, SIGINT, transmute(uintptr)on_sigint) != 0 {return {}, .None, .Signal}
+	return run_guarded(guard, convert, req, grant, probe, allocator)
 }
 
 @(private)
@@ -296,18 +395,12 @@ host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.
 	probe := local.Probe {
 		cancelled = probe_cancelled,
 	}
-	// SIGINT is latched only now: a signal before this point ends the process by default
-	// action with nothing on stdout.
-	act := Sigaction {
-		handler = transmute(uintptr)on_sigint,
-	}
-	_ = c_sigaction(SIGINT, &act, nil)
-	return run_guarded(real_guard_calls(), local.run, req, &grant, &probe, allocator)
+	return run_latched(real_signal_calls(), real_guard_calls(), local.run, req, &grant, &probe, allocator)
 }
 
 @(private)
-host_close :: proc(ctx: rawptr, fd: i32) {
-	posix.close(posix.FD(fd))
+host_close :: proc(ctx: rawptr, fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
 }
 
 // All bytes or false. Short writes and EINTR are retried; EAGAIN and every other
@@ -348,12 +441,16 @@ real_host :: proc() -> Host {
 	}
 }
 
+// Without an ignored SIGPIPE a closed pipe would end the process inside a write, so a
+// failed installation ends the call before anything is written.
+@(private)
+process_with :: proc(tail: []string, signals: Signal_Calls, host: Host, allocator: runtime.Allocator) -> int {
+	if signals.install(signals.user, SIGPIPE, SIG_IGN) != 0 {return EXIT_FAIL}
+	return execute(tail, host, allocator)
+}
+
 // `tail` is argv after "document". SIGPIPE is ignored first; nothing else is touched
 // before the request is parsed and resolved.
 process_main :: proc(tail: []string) -> int {
-	ignore := Sigaction {
-		handler = SIG_IGN,
-	}
-	_ = c_sigaction(SIGPIPE, &ignore, nil)
-	return execute(tail, real_host(), context.allocator)
+	return process_with(tail, real_signal_calls(), real_host(), context.allocator)
 }

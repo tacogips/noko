@@ -39,6 +39,34 @@ STAGE_PREFIX :: ".noko-copy-"
 INNER :: "bundle"
 MAX_REPORT_PATH :: wc.MAX_PATH_BYTES + 128
 
+// The buffer of one tree comparison.
+@(private)
+COMPARE_CHUNK :: 64 * 1024
+
+// Defined only for tests/workflow_copy/consumer. No shipped build sets it.
+FAULTS :: #config(WFC_FAULTS, false)
+
+// The calls a consumer build can fail.
+Fault :: enum u8 {Reopen, Chmod, Private, File_Close, Bundle_Close, Short_Read, Growth, Probe}
+
+when FAULTS {
+	// The call of each kind that fails, counted from 1. 0 fails none.
+	fault_at: [Fault]int
+	@(private)
+	fault_seen: [Fault]int
+}
+
+// Whether this call of `kind` is to fail. Always false in a shipped build.
+@(private)
+faulted :: proc(kind: Fault) -> bool {
+	when FAULTS {
+		fault_seen[kind] += 1
+		return fault_seen[kind] == fault_at[kind]
+	} else {
+		return false
+	}
+}
+
 Identity :: struct {
 	device, inode: u64,
 }
@@ -122,6 +150,13 @@ text :: proc(n: ^Name) -> string {
 @(private)
 close_fd :: proc(fd: i32) {
 	if fd >= 0 {_ = posix.close(posix.FD(fd))}
+}
+
+// Releases once. false: the release failed.
+@(private)
+close_checked :: proc(fd: i32, kind: Fault) -> bool {
+	released := posix.close(posix.FD(fd)) == .OK
+	return !faulted(kind) && released
 }
 
 @(private)
@@ -261,141 +296,6 @@ walk :: proc(path: string, forbidden: []Identity) -> (fd: i32, existing: int, ok
 	return current, existing, true
 }
 
-// A bounded flat tree read from one private directory. Entries borrow names
-// held in the same value, so the value is filled and used in place.
-@(private)
-Tree :: struct {
-	entries: [MAX_ENTRIES]wc.Entry,
-	names:   [MAX_ENTRIES]Name,
-	ids:     [MAX_ENTRIES]Identity,
-	count:   int,
-}
-
-@(private)
-Read_Result :: enum u8 {Ok, Unsafe, Out_Of_Memory}
-
-@(private)
-release_tree :: proc(t: ^Tree, a: mem.Allocator) {
-	for i in 0 ..< t.count {
-		if t.entries[i].bytes != nil {delete(t.entries[i].bytes, a)}
-	}
-	t^ = {}
-}
-
-@(private)
-list_names :: proc(dir: i32, t: ^Tree) -> bool {
-	self, _ := name_of(".")
-	// A fresh open file description, so every listing starts at the beginning.
-	fd := open_dir_at(dir, &self)
-	if fd < 0 {return false}
-	stream := posix.fdopendir(posix.FD(fd))
-	if stream == nil {
-		close_fd(fd)
-		return false
-	}
-	defer _ = posix.closedir(stream)
-	count := 0
-	for {
-		posix.set_errno(.NONE)
-		item := posix.readdir(stream)
-		if item == nil {
-			if posix.errno() != .NONE {return false}
-			break
-		}
-		leaf := string(cstring(rawptr(&item.d_name[0])))
-		if leaf == "." || leaf == ".." {continue}
-		if count == MAX_ENTRIES {return false}
-		n, ok := name_of(leaf)
-		if !ok {return false}
-		// Insertion keeps the names sorted by bytes.
-		at := count
-		for at > 0 && text(&t.names[at - 1]) > leaf {
-			t.names[at] = t.names[at - 1]
-			at -= 1
-		}
-		t.names[at] = n
-		count += 1
-	}
-	t.count = count
-	return true
-}
-
-@(private)
-read_exact :: proc(fd: i32, dst: []u8) -> (int, bool) {
-	done := 0
-	for done < len(dst) {
-		want: int = len(dst) - done
-		n := posix.read(posix.FD(fd), raw_data(dst[done:]), uint(want))
-		if n < 0 {
-			if posix.errno() == .EINTR {continue}
-			return done, false
-		}
-		if n == 0 {break}
-		done += int(n)
-	}
-	return done, true
-}
-
-@(private)
-read_file :: proc(dir: i32, n: ^Name, m: Meta, a: mem.Allocator) -> ([]u8, Read_Result) {
-	fd := i32(posix.openat(posix.FD(dir), cstr(n), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
-	if fd < 0 {return nil, .Unsafe}
-	defer close_fd(fd)
-	opened, ok := fd_meta(fd)
-	if !ok || opened.id != m.id || opened.size != m.size || !no_acl(fd) {return nil, .Unsafe}
-	size := int(m.size)
-	// One extra byte detects growth while reading.
-	buf, err := make([]u8, size + 1, a)
-	if err != nil {return nil, .Out_Of_Memory}
-	defer delete(buf, a)
-	got, read_ok := read_exact(fd, buf)
-	if !read_ok || got != size {return nil, .Unsafe}
-	out, out_err := make([]u8, size, a)
-	if out_err != nil {return nil, .Out_Of_Memory}
-	copy(out, buf[:size])
-	return out, .Ok
-}
-
-// Every entry must be an owned single link private file or a directory.
-@(private)
-read_tree :: proc(dir: i32, t: ^Tree, a: mem.Allocator) -> Read_Result {
-	if !list_names(dir, t) {return .Unsafe}
-	listed := t.count
-	t.count = 0
-	for i in 0 ..< listed {
-		m, found, ok := named_meta(dir, &t.names[i])
-		if !found || !ok || m.uid != u64(posix.geteuid()) {return .Unsafe}
-		entry := wc.Entry{path = text(&t.names[i])}
-		if is_dir(m) {
-			entry.kind = .Directory
-		} else {
-			mode := m.mode & 0o7777
-			if !is_file(m) || m.links != 1 || (mode != 0o600 && mode != 0o700) || m.size < 0 || m.size > wc.MAX_DEFINITION_BYTES {
-				return .Unsafe
-			}
-			bytes, result := read_file(dir, &t.names[i], m, a)
-			if result != .Ok {return result}
-			entry.kind = .File
-			entry.executable = mode == 0o700
-			entry.bytes = bytes
-		}
-		t.entries[i] = entry
-		t.ids[i] = m.id
-		t.count = i + 1
-	}
-	return .Ok
-}
-
-// The tree in an already open directory equals want byte for byte.
-@(private)
-holds :: proc(dir: i32, want: []wc.Entry, a: mem.Allocator) -> bool {
-	t := new(Tree, a)
-	if t == nil {return false}
-	defer free(t, a)
-	defer release_tree(t, a)
-	return read_tree(dir, t, a) == .Ok && wc.same_tree(t.entries[:t.count], want)
-}
-
 // The named child is exactly this directory and holds exactly this tree.
 @(private)
 child_holds :: proc(parent: i32, n: ^Name, id: Identity, want: []wc.Entry, a: mem.Allocator) -> bool {
@@ -417,29 +317,43 @@ sync_fd :: proc(fd: i32) -> bool {
 	return posix.fsync(posix.FD(fd)) == .OK
 }
 
+// made: this call created the name. A made directory with fd -1 was not acquired:
+// its ownership is uncertain and nothing removes it by name.
 @(private)
 make_dir :: proc(parent: i32, n: ^Name) -> (fd: i32, id: Identity, made: bool) {
 	if posix.mkdirat(posix.FD(parent), cstr(n), transmute(posix.mode_t)u16(0o700)) != .OK {return -1, {}, false}
 	fd = open_dir_at(parent, n)
+	if faulted(.Reopen) {
+		close_fd(fd)
+		return -1, {}, true
+	}
 	if fd < 0 {return -1, {}, true}
-	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o700)) != .OK {
+	changed := posix.fchmod(posix.FD(fd), transmute(posix.mode_t)u16(0o700)) == .OK
+	if faulted(.Chmod) || !changed {
 		close_fd(fd)
 		return -1, {}, true
 	}
 	m, ok := private_dir(fd)
-	if !ok {
+	if faulted(.Private) || !ok {
 		close_fd(fd)
 		return -1, {}, true
 	}
 	return fd, m.id, true
 }
 
+// The identity is returned also on failure, for the guarded removal.
 @(private)
 write_file :: proc(dir: i32, n: ^Name, bytes: []u8, executable: bool) -> (Identity, bool) {
 	mode: u16 = executable ? 0o700 : 0o600
 	fd := i32(posix.openat(posix.FD(dir), cstr(n), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)mode))
 	if fd < 0 {return {}, false}
-	defer close_fd(fd)
+	id, written := fill_file(fd, bytes, mode)
+	closed := close_checked(fd, .File_Close)
+	return id, written && closed
+}
+
+@(private)
+fill_file :: proc(fd: i32, bytes: []u8, mode: u16) -> (Identity, bool) {
 	m, ok := fd_meta(fd)
 	if !ok {return {}, false}
 	if posix.fchmod(posix.FD(fd), transmute(posix.mode_t)mode) != .OK {return m.id, false}
@@ -518,6 +432,11 @@ report_path :: proc(r: ^Report, parent: string, leaf: string) {
 	r.path_len = n
 }
 
+@(private)
+report_kept :: proc(r: ^Report, path: string) {
+	r.path_len = copy(r.path[:], path)
+}
+
 // found is true when an earlier interrupted run left a stage for this leaf.
 @(private)
 remnant :: proc(parent: i32, prefix: ^Name) -> (leaf: Name, found, ok: bool) {
@@ -585,7 +504,8 @@ fold_equal :: proc(a, b: string) -> bool {
 Parent :: struct {
 	above: i32,
 	name:  Name,
-	id:    Identity,
+	id:    Identity, // zero when the directory was not acquired
+	end:   int, // its path is parent_path[:end]
 }
 
 // Everything one publication holds. Released once on every path.
@@ -608,6 +528,7 @@ Job :: struct {
 	stage_name: Name,
 	inner:      Name,
 	stage:      i32,
+	stage_made: bool, // the stage name was created, acquired or not
 	stage_id:   Identity,
 	bundle_id:  Identity,
 	new_names:  [MAX_ENTRIES]Name,
@@ -620,23 +541,26 @@ hold :: proc(j: ^Job, fd: i32) {
 	j.held_count += 1
 }
 
+// Removes the created parents, deepest first, each by identity. The first one that
+// stays ends the removal: `kept` is its path.
 @(private)
-drop_parents :: proc(j: ^Job) -> bool {
-	clean := true
+drop_parents :: proc(j: ^Job) -> (kept: string, clean: bool) {
 	for i := j.made_count - 1; i >= 0; i -= 1 {
-		if !remove_empty(j.made[i].above, &j.made[i].name, j.made[i].id) {
-			clean = false
-			break
+		p := &j.made[i]
+		if !remove_empty(p.above, &p.name, p.id) {
+			j.made_count = 0
+			return j.parent_path[:p.end], false
 		}
 	}
 	j.made_count = 0
-	return clean
+	return "", true
 }
 
 // Remove the unpublished stage. false keeps it for recovery.
 @(private)
 drop_stage :: proc(j: ^Job) -> bool {
-	if j.stage < 0 {return true}
+	// Created but never acquired: it is kept.
+	if j.stage < 0 {return !j.stage_made}
 	n := len(j.req.tree)
 	if j.bundle_id != (Identity{}) && !retire(j.stage, &j.inner, j.bundle_id, j.new_names[:n], j.new_ids[:n]) {
 		return false
@@ -672,6 +596,9 @@ inspect_target :: proc(j: ^Job) -> Status {
 	if j.parent_path != "/" {n += copy(full[n:], "/")}
 	n += copy(full[n:], j.leaf_name)
 	if !spelled(fd, string(full[:n])) {return .Unsafe_Destination}
+	// Without overwrite every present target is refused: neither its tree nor the
+	// catalog history is read.
+	if !j.req.overwrite {return .Published}
 	opened, private := private_dir(fd)
 	if !private || opened.id != m.id {return .Published}
 	switch read_tree(fd, &j.old, j.allocator) {
@@ -698,7 +625,7 @@ create_parents :: proc(j: ^Job, existing: int) -> bool {
 		if !ok || j.made_count == MAX_PARENTS {return false}
 		fd, id, made := make_dir(current, &n)
 		if made {
-			j.made[j.made_count] = {current, n, id}
+			j.made[j.made_count] = {current, n, id, end}
 			j.made_count += 1
 		}
 		if fd < 0 {return false}
@@ -721,13 +648,22 @@ build_stage :: proc(j: ^Job) -> bool {
 	hex_bytes(j.stage_name.buf[j.stage_name.n:], random[:])
 	j.stage_name.n += 16
 	fd, id, made := make_dir(j.parent, &j.stage_name)
-	if !made || fd < 0 {return false}
+	j.stage_made = made
+	if fd < 0 {return false}
 	j.stage, j.stage_id = fd, id
 	hold(j, fd)
-	bundle, bundle_id, bundle_made := make_dir(j.stage, &j.inner)
-	if !bundle_made || bundle < 0 {return false}
-	defer close_fd(bundle)
+	bundle, bundle_id, _ := make_dir(j.stage, &j.inner)
+	if bundle < 0 {return false}
 	j.bundle_id = bundle_id
+	filled := fill_bundle(j, bundle)
+	// The stage is accepted only when the verified bundle also closed.
+	closed := close_checked(bundle, .Bundle_Close)
+	return filled && closed
+}
+
+// Writes, syncs and verifies the new tree inside the open bundle.
+@(private)
+fill_bundle :: proc(j: ^Job, bundle: i32) -> bool {
 	for e, i in j.req.tree {
 		n, ok := name_of(e.path)
 		if !ok {return false}
@@ -840,7 +776,7 @@ run :: proc(j: ^Job, r: ^Report) -> Status {
 	if !ok {
 		if restore(j, exchanged) {return .Failed}
 		report_path(r, j.parent_path, text(&j.stage_name))
-		j.stage = -1 // retained
+		j.stage, j.stage_made = -1, false // retained
 		j.made_count = 0
 		return .Recovery_Required
 	}
@@ -850,7 +786,7 @@ run :: proc(j: ^Job, r: ^Report) -> Status {
 		clean = retire(j.stage, &j.inner, j.target_id, j.old.names[:j.old.count], j.old.ids[:j.old.count])
 	}
 	clean = clean && remove_empty(j.parent, &j.stage_name, j.stage_id) && sync_fd(j.parent)
-	j.stage = -1
+	j.stage, j.stage_made = -1, false
 	j.made_count = 0
 	if !clean {
 		report_path(r, j.parent_path, text(&j.stage_name))
@@ -860,7 +796,8 @@ run :: proc(j: ^Job, r: ^Report) -> Status {
 }
 
 // Publish the tree as the destination directory. A refusal or failure keeps the
-// old bytes. The allocator owns only temporary reads, released before return.
+// old bytes. The allocator owns only temporary reads and comparison buffers, all
+// released before return.
 publish :: proc(req: ^Request, a: mem.Allocator) -> (r: Report) {
 	if req == nil || req.host.head == nil || req.host.owned == nil {
 		r.status = .Invalid_Bundle
@@ -887,10 +824,15 @@ publish :: proc(req: ^Request, a: mem.Allocator) -> (r: Report) {
 	j.inner, _ = name_of(INNER)
 	r.status = run(j, &r)
 	if r.status != .Published && r.status != .Committed_Unclean {
-		stage_name := j.stage_name
-		if !drop_stage(j) || !drop_parents(j) {
+		// A kept stage is the evidence to report: it lies inside any created parent.
+		if !drop_stage(j) {
 			if r.status != .Recovery_Required {
-				report_path(&r, parent_path, text(&stage_name))
+				report_path(&r, parent_path, text(&j.stage_name))
+				r.status = .Recovery_Required
+			}
+		} else if kept, clean := drop_parents(j); !clean {
+			if r.status != .Recovery_Required {
+				report_kept(&r, kept)
 				r.status = .Recovery_Required
 			}
 		}

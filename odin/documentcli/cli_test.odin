@@ -23,6 +23,7 @@ Fake :: struct {
 	child_fail:  Root_Failure,
 	reject:      anydoc.Reject,
 	host_failure: Run_Failure, // returned with the batch
+	close_fail:  bool, // the release of the grant reports a failure
 	charged:     u64, // output units the run reports as used
 	write_ok:    bool,
 	script:      []Script_Item,
@@ -70,10 +71,11 @@ fake_host :: proc(fk: ^Fake) -> Host {
 			b.budget.output = f.charged
 			return b, .None, f.host_failure
 		},
-		close = proc(ctx: rawptr, fd: i32) {
+		close = proc(ctx: rawptr, fd: i32) -> bool {
 			f := (^Fake)(ctx)
 			f.closes += 1
 			f.open_roots -= 1
+			return !f.close_fail
 		},
 		write_out = proc(ctx: rawptr, data: []u8) -> bool {
 			f := (^Fake)(ctx)
@@ -103,9 +105,10 @@ argv :: proc(verb: string, rest: ..string) -> []string {
 	return out[:]
 }
 
-untouched :: proc(t: ^testing.T, f: Fake, what: string) {
-	testing.expectf(t, f.opens == 0 && f.checks == 0 && f.runs == 0 && f.closes == 0, "%s touched the host: %d %d %d %d", what, f.opens, f.checks, f.runs, f.closes)
-	testing.expectf(t, f.outs == 0 && len(f.out) == 0, "%s wrote stdout", what)
+// A failure is reported at the caller's line: tests/documentcli/check.py maps it there.
+untouched :: proc(t: ^testing.T, f: Fake, what: string, loc := #caller_location) {
+	testing.expectf(t, f.opens == 0 && f.checks == 0 && f.runs == 0 && f.closes == 0, "%s touched the host: %d %d %d %d", what, f.opens, f.checks, f.runs, f.closes, loc = loc)
+	testing.expectf(t, f.outs == 0 && len(f.out) == 0, "%s wrote stdout", what, loc = loc)
 }
 
 @(test)
@@ -337,6 +340,7 @@ failures_use_only_fixed_codes_and_close_everything :: proc(t: ^testing.T) {
 	f.script = []Script_Item{{format = .Csv, bytes = 1, markdown = "SECRET-BODY"}}
 	testing.expect_value(t, execute(OK_ARGS, fake_host(&f)), 1)
 	testing.expect_value(t, f.outs, 0)
+	testing.expect_value(t, len(f.out), 0)
 	testing.expect_value(t, f.open_roots, 0)
 	testing.expect_value(t, string(f.err[:]), "noko: document: host: diagnostics\n")
 	// Run rejection and allocation failure.
@@ -363,6 +367,39 @@ failures_use_only_fixed_codes_and_close_everything :: proc(t: ^testing.T) {
 	f.script = []Script_Item{{format = .Csv, bytes = 1, markdown = "SECRET-BODY"}}
 	_ = execute(OK_ARGS, fake_host(&f))
 	testing.expect(t, !strings.contains(string(f.err[:]), "SECRET"))
+}
+
+// A grant that does not close publishes nothing by itself and never replaces an
+// earlier failure. The test allocator checks that every batch is released.
+@(test)
+a_failed_grant_release_publishes_nothing :: proc(t: ^testing.T) {
+	Case :: struct {
+		close_fail:   bool,
+		child_fail:   Root_Failure,
+		host_failure: Run_Failure,
+		reject:       anydoc.Reject,
+		code, runs:   int,
+		err:          string,
+	}
+	for c, k in ([]Case {
+		{false, .None, .None, .None, 0, 1, ""},
+		{true, .None, .None, .None, 1, 1, "noko: document: host: release\n"},
+		{true, .Acl, .None, .None, 1, 0, "noko: document: root: acl\n"},
+		{true, .None, .Diagnostics, .None, 1, 1, "noko: document: host: diagnostics\n"},
+		{true, .None, .Signal, .None, 1, 1, "noko: document: host: signal\n"},
+		{true, .None, .None, .Allocation, 1, 1, "noko: document: alloc: allocation\n"},
+		{true, .None, .None, .Bad_Directory, 1, 1, "noko: document: root: bad_directory\n"},
+		{true, .None, .None, .Bad_Name, 2, 1, "noko: document: refused: rejected: bad_name\n"},
+	}) {
+		f := new_fake()
+		f.close_fail, f.child_fail, f.host_failure, f.reject = c.close_fail, c.child_fail, c.host_failure, c.reject
+		f.script = []Script_Item{{format = .Csv, bytes = 1, markdown = "SECRET-BODY"}}
+		code := execute(OK_ARGS, fake_host(&f))
+		testing.expectf(t, code == c.code, "case %d exited %d", k, code)
+		testing.expectf(t, f.runs == c.runs && f.closes == 1 && f.open_roots == 0, "case %d: %d runs %d closes", k, f.runs, f.closes)
+		testing.expectf(t, string(f.err[:]) == c.err, "case %d stderr %q", k, string(f.err[:]))
+		testing.expectf(t, (len(f.out) > 0) == (c.code == 0) && f.outs == (1 if c.code == 0 else 0), "case %d stdout %d bytes", k, len(f.out))
+	}
 }
 
 @(test)
