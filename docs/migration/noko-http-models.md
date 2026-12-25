@@ -144,12 +144,15 @@ GATE_SLICE     :: 10 * time.Millisecond
 ```
 
 Private: `Gate`, `gate_try`, `gate_release`, `gate_wait`, `Ops`, `perform`,
-`perform_ops`. `Ops` holds `open`, `reserve`, `dialer`, `inspect`, `release` and
-`supervise`, so tests replace the native session but still run the real
+`perform_ops`. `Ops` holds `open`, `reserve`, `dialer`, `unreserve`, `inspect`,
+`release` and `supervise`, so tests replace the native session but still run the real
 `http.perform_with`.
 
 `perform_ops` in order: map the destination, wait for the gate, open, reserve,
-perform, inspect, release, and supervise once if the end was not clean. The gate
+perform, inspect, release, and supervise once if the end was not clean. A request
+refused after `reserve` but before the dial leaves the reservation unclaimed:
+`unreserve` drops it before `inspect`, and a missed drain makes the end unclean,
+because `release` would otherwise wipe it without a fact. The gate
 is taken before `open`, so waiting does not use up the connect limit of the
 session. It is given back in one of two places:
 
@@ -310,7 +313,9 @@ interleave, so a model is warranted.
 - Witness runs: `both_run` (2 waits, 1 dials, 2 dials), `stop_wait_run`,
   `dial_fail_run` (1 fails to dial; the try of 2 fails before `drop` and again
   before `leave`, then succeeds), `retained_run` (`drop` misses, 1 leaves, 2 takes
-  the gate and is refused while `slot` is 3), `late_release_run`.
+  the gate and is refused while `slot` is 3), `late_release_run`,
+  `unreserve_miss_run` (1 is refused before the dial and its drop misses; 2 waits
+  until 1 left).
 - Switches, all `false`: `NO_GATE`, `RELEASE_UNCHECKED`, `KEEP_ON_LEAVE` and
   `EARLY_LEAVE` (`dialFail` frees the gate). Each must break `safe` when set to
   `true` in a copy.
@@ -457,6 +462,7 @@ the named evidence to fail while the unedited copy passes.
 | `no-gate` | `gate_try` returns true always | the two-thread test and the replay in `publicturns` |
 | `early-leave` | `turn_dial` calls `turn_leave` also when `err != .None` | the test "inner dial returns an error" |
 | `free-foreign` | `gate_release` stores 0 without comparing | the non-holder test and the replay |
+| `no-unreserve` | an undialed reservation is not dropped before `inspect` | the drop-before-inspect test |
 | `any-run` | `broker_attest` skips the run id | the broker test |
 | `no-enter` | `main.odin` without the `enter` call | the e2e success case, which then exits 3 |
 

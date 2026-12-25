@@ -50,7 +50,8 @@ WORKERS = 3
 BUILD_TIMEOUT = 3600
 STEP_TIMEOUT = 1800
 CASE_TIMEOUT = 1800
-WITNESSES = ("both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run")
+WITNESSES = ("both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run",
+             "unreserve_miss_run")
 DEFECTS = ("NO_GATE", "RELEASE_UNCHECKED", "KEEP_ON_LEAVE", "EARLY_LEAVE")
 BAD_MEMORY = "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 ONE_THREAD = "-define:ODIN_TEST_THREADS=1"
@@ -230,6 +231,10 @@ MUTANTS = {
         "publicturns", "publicturns.odin",
         "if err == .None {\n\t\tturn_leave(t)", "if err == .None || err != .None {\n\t\tturn_leave(t)",
         ["publicturns.a_failed_dial_keeps_the_gate_until_release_and_supervise"]),
+    "no-unreserve": (
+        "publicturns", "publicturns.odin",
+        "if reserved == .Ok && !turn.dialed {", "if false && reserved == .Ok && !turn.dialed {",
+        ["publicturns.a_reservation_never_dialed_is_dropped_before_inspect"]),
     "free-foreign": (
         "publicturns", "gate.odin",
         "_, won := sync.atomic_compare_exchange_strong(&g.holder, id, 0)\n\treturn won",

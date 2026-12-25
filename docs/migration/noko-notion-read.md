@@ -53,7 +53,7 @@ The audit line for N39 is correct: missing, no stored format.
 8. **Errors say more:** a code, the HTTP status, Notion's own code and message, and the wait time. Exit codes separate usage, sign-in, temporary and refused.
 9. **Output keeps Notion's text.** Rust parsed and sorted it. Odin's JSON reader stores integers in 64 bits, so a number property such as 100000000000000000000 would change silently. Here the checked text is only compacted.
 10. **Content is marked** `"untrusted":true` with a notice, as in `noko web`. Page text can hold instructions meant for the agent.
-11. **The stored token is replaced by `[redacted]`** if Notion's answer contains it. Rust did the same with another word.
+11. **The stored token is replaced by `[redacted]`** if Notion's answer contains it. Rust did the same with another word. Every token a command sent is replaced, also one that a sign-in replaced while the command ran: at most 8 different tokens per command, and no further one is sent. A workspace name of control characters only falls back to the bot id, which is filtered, replaced and cut like a name.
 
 ## 3. Invariants
 
@@ -323,7 +323,7 @@ A stored Notion token has no refresh key, so `acquire` never calls `refresh`. Th
 
 ### `findChildPage`
 
-`transport.pager_open(&pager, MAX_PAGES, MAX_PAGES * MAX_BODY)`. For each page: request `blocks/PARENT/children?page_size=100` plus the cursor, parse it in an arena of its own, and check `results` (array, at most 100) and `has_more` (boolean). The first item with `type` `child_page`, not `archived`, not `in_trash`, and exactly the title wins; its id must pass `uuid_ok`. If `has_more` is false the answer is `{"found":false,"id":null}`. Otherwise copy `next_cursor` before the arena is destroyed (absent or empty: `Bad_Response`) and call `pager_advance`: `.More` goes on, `.Limit` is `Scan_Limit`, `.Cycle` is `Bad_Response`, `.Memory` is `Memory`. Check the cancel flag between pages. Success is `{"found":true,"id":"..."}`.
+`transport.pager_open(&pager, MAX_PAGES, MAX_PAGES * MAX_BODY)`. For each page: request `blocks/PARENT/children?page_size=100` plus the cursor, parse it in an arena of its own, and check `results` (array, at most 100) and `has_more` (boolean). The first item with `type` `child_page`, not `archived`, not `in_trash`, and exactly the title wins; its id must pass `uuid_ok`. A page without such an item that holds an entry which could be it is `Bad_Response`, so that nothing is created on its strength: an entry that is not an object or has no text `type`, or a `child_page` with a non-boolean `archived` or `in_trash`, or with neither flag set and no text title. If `has_more` is false the answer is `{"found":false,"id":null}`. Otherwise copy `next_cursor` before the arena is destroyed (absent or empty: `Bad_Response`) and call `pager_advance`: `.More` goes on, `.Limit` is `Scan_Limit`, `.Cycle` is `Bad_Response`, `.Memory` is `Memory`. Check the cancel flag between pages. Success is `{"found":true,"id":"..."}`.
 
 ### File download
 

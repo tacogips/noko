@@ -60,6 +60,9 @@ Side :: struct {
 	result:       pt.Result,
 	unseen:       bool,
 	keep_handle:  bool,
+	drop_miss:    bool, // unreserve misses its bound and reports it once
+	drops:        u32, // atomic
+	holder_drop:  u64,
 	// A dial may wait for the other turn to have tried the gate.
 	other:        ^Side,
 	in_dial:      u32, // atomic
@@ -72,7 +75,7 @@ Side :: struct {
 	model:        [32]u8,
 	model_len:    int,
 	dest:         pt.Destination,
-	steps:        [16]u8, // o r d i R
+	steps:        [16]u8, // o r d u i R
 	step_count:   int,
 	read_at:      int,
 	// Result of the thread body.
@@ -204,6 +207,20 @@ f_dialer :: proc(h: pt.Handle) -> http.Dialer {
 	return http.Dialer{user = rawptr(h), dial = f_dial}
 }
 
+// A missed drop keeps the fake slot, which release then wipes without a trace.
+@(private = "file")
+f_unreserve :: proc(h: pt.Handle) -> bool {
+	s := (^Side)(rawptr(h))
+	sync.atomic_add(&s.drops, 1)
+	note(s, 'u')
+	s.holder_drop = sync.atomic_load(&g_rig.gate.holder)
+	if s.drop_miss {
+		return false
+	}
+	_, _ = sync.atomic_compare_exchange_strong(&g_rig.slot, s.id, 0)
+	return true
+}
+
 @(private = "file")
 f_inspect :: proc(h: pt.Handle) -> (pt.Result, bool) {
 	s := (^Side)(rawptr(h))
@@ -232,7 +249,7 @@ f_supervise :: proc() -> bool {
 }
 
 @(private = "file")
-FAKE_OPS :: Ops{f_open, f_reserve, f_dialer, f_inspect, f_release, f_supervise}
+FAKE_OPS :: Ops{f_open, f_reserve, f_dialer, f_unreserve, f_inspect, f_release, f_supervise}
 
 @(private = "file")
 request :: proc() -> http.Request {
@@ -450,6 +467,50 @@ a_request_refused_before_the_dial_releases_once :: proc(t: ^testing.T) {
 	free_gate(t, &g)
 }
 
+@(test)
+a_reservation_never_dialed_is_dropped_before_inspect :: proc(t: ^testing.T) {
+	for miss in ([?]bool{false, true}) {
+		g: Gate
+		rig_reset(&g)
+		s := side_new(1)
+		s.drop_miss = miss
+		req := request()
+		req.uri = "not a url"
+		resp, fail, end := perform_ops(FAKE_OPS, &g, .OpenAi, "m-1", control_of(&s), req, context.allocator)
+		if fail.err == .None {
+			http.response_destroy(&resp)
+		}
+		testing.expect_value(t, fail.phase, http.Phase.Validate)
+		testing.expect_value(t, string(s.steps[:s.step_count]), "oruiR")
+		testing.expect(t, s.dials == 0 && s.writes == 0 && s.drops == 1 && s.releases == 1)
+		testing.expect_value(t, end.clean, !miss)
+		testing.expect(t, !end.possible_write)
+		testing.expect_value(t, g_rig.supervises, 1 if miss else 0)
+		if miss {
+			testing.expect(t, s.holder_drop != 0)
+			testing.expect_value(t, g_rig.holder_supervise, s.holder_drop)
+		}
+		testing.expect_value(t, sync.atomic_load(&g_rig.slot), u32(0))
+		free_gate(t, &g)
+	}
+}
+
+// Once the dial was entered the reservation is its own, whatever it returned.
+@(test)
+a_dialed_reservation_is_never_dropped :: proc(t: ^testing.T) {
+	for dial_error in ([?]http.Error{.None, .Connect}) {
+		g: Gate
+		rig_reset(&g)
+		s := side_new(1)
+		s.dial_error = dial_error
+		s.result.fault = .Connect if dial_error != .None else .None
+		turn(&g, &s)
+		testing.expect_value(t, s.drops, u32(0))
+		testing.expect_value(t, s.dials, u32(1))
+		free_gate(t, &g)
+	}
+}
+
 @(private = "file")
 unclean_turn :: proc(t: ^testing.T, s: ^Side, label: string) {
 	g: Gate
@@ -549,7 +610,7 @@ GATE_TRACE_DIR :: #config(GATE_TRACE_DIR, "")
 @(private = "file")
 replay_witnesses :: proc(t: ^testing.T) {
 	tries, refused, foreign_release, released: int
-	for name in ([?]string{"both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run"}) {
+	for name in ([?]string{"both_run", "stop_wait_run", "dial_fail_run", "retained_run", "late_release_run", "unreserve_miss_run"}) {
 		path := strings.concatenate({GATE_TRACE_DIR, "/", name, ".itf.json"}, context.temp_allocator)
 		data, read_err := os.read_entire_file(path, context.allocator)
 		defer delete(data)

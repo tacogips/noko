@@ -43,7 +43,11 @@ TOO_DEEP :: "a table or columns are nested too deeply"
 // Every string and list lives in the allocator that built the tree.
 Block :: struct {
 	kind:     string, // raw text between the quotes
-	head:     string, // {OUTER,"KIND":{INNER
+	// The block is head, rich, tail and the closing braces: {OUTER,"KIND":{INNER.
+	// The blocks cut from one input block share head and tail.
+	head:     string, // up to the rich text list
+	rich:     string, // "rich_text":[...] or empty
+	tail:     string, // the members of INNER after it
 	bare:     bool, // INNER is empty, so no comma before "children"
 	children: []Block, // slice of a finished list; its elements do not move any more
 	up:       ^Block, // lifetime: the tree's arena; nil for a root
@@ -160,10 +164,34 @@ put_member :: proc(out: ^Sink, name, value: string) {
 	put(out, `"`, name, `":`, value)
 }
 
-// The parts of one rich text list: every text above MAX_UNITS becomes several
-// elements that differ in their content only.
+// Whether used bytes, a comma and more bytes stay within room. It subtracts from
+// what is left, so no sum can overflow (proofs/Publish.lean, guard_agrees).
 @(private)
-rich_parts :: proc(raw: string, allocator: mem.Allocator) -> ([]string, Fault) {
+part_fits :: proc "contextless" (used, comma, more, room: int) -> bool {
+	return used <= room && comma <= room - used && more <= room - used - comma
+}
+
+// The bytes of a block without children.
+@(private)
+bare_bytes :: proc "contextless" (b: ^Block) -> int {
+	return len(b.head) + len(b.rich) + len(b.tail) + 2
+}
+
+// The parts of one rich text list: every text above MAX_UNITS becomes several
+// elements that differ in their content only. room is what one block has left
+// for its parts and their commas. A part that does not fit with the others of
+// its block is refused before it is built, so that the copies of a large element
+// never outgrow what can be sent.
+@(private)
+rich_parts :: proc(raw: string, room: int, allocator: mem.Allocator) -> ([]string, Fault) {
+	used := 0
+	admit :: proc(count, size, room: int, used: ^int) -> bool {
+		if count % MAX_LIST == 0 {used^ = 0}
+		comma := count % MAX_LIST == 0 ? 0 : 1
+		if !part_fits(used^, comma, size, room) {return false}
+		used^ += comma + size
+		return true
+	}
 	parts := make([dynamic]string, allocator)
 	at := 1
 	for {
@@ -176,6 +204,7 @@ rich_parts :: proc(raw: string, allocator: mem.Allocator) -> ([]string, Fault) {
 			}
 		}
 		if len(content) < 2 || content[0] != '"' || cut_units(content[1:len(content) - 1], MAX_UNITS) == len(content) - 2 {
+			if !admit(len(parts), len(element), room, &used) {return nil, refused_children(TOO_LARGE_BLOCK)}
 			if _, err := append(&parts, element); err != nil {return nil, fault_of(.Memory)}
 			continue
 		}
@@ -185,6 +214,9 @@ rich_parts :: proc(raw: string, allocator: mem.Allocator) -> ([]string, Fault) {
 		for len(rest) > 0 {
 			n := cut_units(rest, MAX_UNITS)
 			if n <= 0 {return nil, refused_children(NOT_ARRAYS)}
+			if !admit(len(parts), start + 1 + n + 1 + len(element) - end, room, &used) {
+				return nil, refused_children(TOO_LARGE_BLOCK)
+			}
 			part, err := strings.concatenate({element[:start], `"`, rest[:n], `"`, element[end:]}, allocator)
 			if err != nil {return nil, fault_of(.Memory)}
 			if _, aerr := append(&parts, part); aerr != nil {return nil, fault_of(.Memory)}
@@ -347,10 +379,26 @@ read_block :: proc(r: ^Reading, text: string, list: ^[dynamic]Block) -> Fault {
 		return fault_of(.Ok)
 	}
 
+	// head and tail are built once and shared by every block of this input block.
+	rest: Sink
+	rest.b.buf.allocator = allocator
+	joined(&rest, {sink_text(&after), sink_text(&file_fields)})
+	head: Sink
+	head.b.buf.allocator = allocator
+	put(&head, "{", sink_text(&outer), `,"`, kind, `":{`, sink_text(&before))
+	if rich_lists == 1 && len(before.b.buf) > 0 {put(&head, ",")}
+	tail: Sink
+	tail.b.buf.allocator = allocator
+	if len(rest.b.buf) > 0 && (rich_lists == 1 || len(before.b.buf) > 0) {put(&tail, ",")}
+	put(&tail, sink_text(&rest))
+	if rest.failed || head.failed || tail.failed {return fault_of(.Memory)}
+	bare := rich_lists == 0 && len(before.b.buf) == 0 && len(rest.b.buf) == 0
+
 	parts: []string
 	if rich_lists == 1 {
 		f: Fault
-		parts, f = rich_parts(rich_text, allocator)
+		around := len(head.b.buf) + len(`"rich_text":[]`) + len(tail.b.buf) + len("}}")
+		parts, f = rich_parts(rich_text, MAX_BYTES - len("[]") - around, allocator)
 		if f.status != .Ok {return f}
 	}
 	// One block for each MAX_LIST parts; the children stay with the first.
@@ -363,17 +411,13 @@ read_block :: proc(r: ^Reading, text: string, list: ^[dynamic]Block) -> Fault {
 			joined(&rich, parts[min(k * MAX_LIST, len(parts)):min((k + 1) * MAX_LIST, len(parts))])
 			put(&rich, "]")
 		}
-		inner: Sink
-		inner.b.buf.allocator = allocator
-		joined(&inner, {sink_text(&before), sink_text(&rich), sink_text(&after), sink_text(&file_fields)})
-		head: Sink
-		head.b.buf.allocator = allocator
-		put(&head, "{", sink_text(&outer), `,"`, kind, `":{`, sink_text(&inner))
-		if rich.failed || inner.failed || head.failed {return fault_of(.Memory)}
+		if rich.failed {return fault_of(.Memory)}
 		block := Block {
 			kind = kind,
 			head = sink_text(&head),
-			bare = len(inner.b.buf) == 0,
+			rich = sink_text(&rich),
+			tail = sink_text(&tail),
+			bare = bare,
 			children = k == 0 ? children : nil,
 		}
 		if _, err := append(list, block); err != nil {return fault_of(.Memory)}
@@ -418,7 +462,7 @@ least :: proc(kind: string, count: int) -> int {
 // Decides how many children go with b. False: b cannot be sent at this place.
 @(private)
 fit :: proc(b: ^Block, depth, room_nested, room_bytes: int) -> bool {
-	b.keep, b.nested, b.size = 0, 0, len(b.head) + 2
+	b.keep, b.nested, b.size = 0, 0, bare_bytes(b)
 	if b.size > room_bytes {return false}
 	if depth < MAX_DEPTH && len(b.children) > 0 {
 		size := b.size + len(`"children":[]`) + (b.bare ? 0 : 1)
@@ -471,7 +515,7 @@ tree_build :: proc(t: ^Tree, children: string, final: bool, allocator: mem.Alloc
 		list := t.jobs[i].list // the array grows below
 		for &b in list {
 			if !fit(&b, 1, MAX_NESTED, MAX_BYTES - 2) {
-				return refused_children(len(b.head) + 2 > MAX_BYTES - 2 ? TOO_LARGE_BLOCK : TOO_DEEP)
+				return refused_children(bare_bytes(&b) > MAX_BYTES - 2 ? TOO_LARGE_BLOCK : TOO_DEEP)
 			}
 			if !add_jobs(t, &b) {return fault_of(.Memory)}
 		}
@@ -494,7 +538,7 @@ take :: proc(list: []Block) -> int {
 
 @(private)
 put_block :: proc(out: ^Sink, b: ^Block) {
-	put(out, b.head)
+	put(out, b.head, b.rich, b.tail)
 	if b.keep > 0 {
 		if !b.bare {put(out, ",")}
 		put(out, `"children":[`)

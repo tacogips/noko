@@ -23,7 +23,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/notion_read"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check as base  # noqa: E402
-from check import API, ID, NOTICE, TOKEN, NEWER, PNG, PROCESS_LIMIT, VERSION, answer, arguments, equal, require  # noqa: E402
+from check import API, ID, NOTICE, OTHER_ID, TOKEN, NEWER, PNG, PROCESS_LIMIT, VERSION, answer, arguments, equal, require  # noqa: E402
 from fake_notion import Fake  # noqa: E402
 from server import reply  # noqa: E402
 
@@ -273,6 +273,41 @@ def paths(c):
     equal(fake.problems, [], "no limit broken")
 
 
+def unreadable_children(c):
+    """A listing that could hide the wanted page must not authorize a create."""
+    c.put()
+    page = lambda **extra: {"object": "block", "id": OTHER_ID, "type": "child_page", **extra}
+    named = lambda title: page(child_page={"title": title})
+    unclear = [page(), page(child_page={}), page(child_page={"title": 7}), page(child_page="a"),
+               page(child_page={"title": "x"}, archived="no"), page(child_page={"title": "x"}, in_trash=None),
+               {"object": "block", "id": OTHER_ID}, {"object": "block", "type": 5}, 5]
+    skipped = [page(in_trash=True), page(archived=True, child_page={"title": "a"}),
+               {"object": "block", "type": "paragraph", "archived": "x"}, named("b")]
+
+    def ensure(last):
+        def script(request):
+            if request["method"] == "POST":
+                return answer({"object": "page", "id": ID})
+            if "start_cursor" not in request["path"]:
+                return answer({"results": [], "has_more": True, "next_cursor": "c1"})
+            return answer({"results": last, "has_more": False})
+
+        with c.server(script=script) as server:
+            r = c.notion("ensurePagePath", arguments(parentId=ID, path=["a"]), servers={API: server})
+        return r, [q["method"] for q in server.requests]
+
+    for entry in unclear:
+        r, sent = ensure([named("b"), entry])
+        failed(r, "BAD_RESPONSE", 6, "not_sent", False)
+        equal(sent, ["GET", "GET"], f"no create for {entry!r}")
+    r, sent = ensure(skipped)
+    equal(r.data, {"ensurePagePath": {"createdPages": [{"id": ID, "title": "a"}], "id": ID}}, "a proven miss")
+    equal(sent, ["GET", "GET", "POST"], "one create")
+    r, sent = ensure([page(child_page={}), named("a")])
+    equal(r.data, {"ensurePagePath": {"createdPages": [], "id": OTHER_ID}}, "a match")
+    equal(sent, ["GET", "GET"], "nothing created")
+
+
 SMALL = [
     paragraph("a"),
     {"type": "heading_2", "heading_2": {"rich_text": []}},
@@ -354,6 +389,90 @@ def nesting(c):
     equal(fake.problems, [], "no limit broken")
     listed = [q["path"] for q in server.requests if q["method"] == "GET" and "start_cursor" not in q["path"]]
     equal(len(listed), len(set(listed)), "children of one parent are listed once")
+
+
+def toggle(*children):
+    return {"toggle": {"rich_text": [], "children": list(children)}}
+
+
+def deferred_paragraph():
+    return {"paragraph": {"rich_text": [], "children": [paragraph("deep")]}}
+
+
+STRANGER = "00000000-0000-4000-9000-ffffffffffff"
+
+
+def changed_siblings(c):
+    """The list that names the blocks sent with their parent must be exactly
+    ours, or a deferred append lands under a stranger."""
+    c.put()
+
+    def listing_of(change, page_size):
+        fake = Fake(page_size=page_size)
+        root = fake.root()
+        listings = []
+
+        def script(request):
+            made = fake(request)
+            if request["method"] != "GET":
+                return made
+            listings.append(request["path"])
+            data = json.loads(made["body"])
+            change(data, len(listings))
+            return answer(data)
+
+        with c.server(script=script) as server:
+            r = c.notion("publishPage", "-", servers={API: server}, stdin=json.dumps(
+                {"parentId": root, "title": "T",
+                 "children": [toggle(toggle(deferred_paragraph()), toggle(deferred_paragraph()))]}).encode())
+        return r, server
+
+    stranger = {"object": "block", "id": STRANGER, "type": "toggle", "toggle": {"rich_text": []}}
+
+    def prepend(data, number):
+        if number == 1:
+            data["results"] = [stranger] + data["results"]
+
+    def untyped(data, number):
+        if number == 1:
+            del data["results"][0]["type"]
+
+    def mistyped(data, number):
+        if number == 1:
+            data["results"][0]["type"] = 5
+
+    def other_kind(data, number):
+        if number == 1:
+            data["results"][0]["type"] = "divider"
+
+    def twice(data, number):
+        if number == 1:
+            data["results"][1]["id"] = data["results"][0]["id"]
+
+    def short(data, number):
+        if number == 1:
+            del data["results"][1]
+
+    def further_page(data, number):  # one block a page: the second listing is the last
+        if number == 2:
+            data["has_more"], data["next_cursor"] = True, "c2"
+
+    for change, page_size in ((prepend, 100), (untyped, 100), (mistyped, 100), (other_kind, 100), (twice, 100),
+                              (short, 100), (further_page, 1)):
+        r, server = listing_of(change, page_size)
+        failed(r, "BAD_RESPONSE", 6, "partial", False)
+        patches = [q["path"] for q in server.requests if q["method"] == "PATCH"]
+        equal(len(patches), 1, f"{change.__name__}: only the first append")
+
+    # A clean run whose parent both keeps a block with a deferred child and
+    # gets blocks appended later: the list is read before it grows.
+    fake = Fake(page_size=40)
+    root = fake.root()
+    blocks = [toggle(toggle(deferred_paragraph()), *[paragraph(str(n)) for n in range(100)])]
+    r, _ = c.publish(fake, {"parentId": root, "title": "T", "children": blocks})
+    equal(r.code, 0, f"self extended: {r.out[:600]!r} {fake.problems}")
+    equal(fake.tree(fake.child_page(root, "T")), normalize(blocks), "tree")
+    equal(fake.problems, [], "no limit broken")
 
 
 DEFERRED = {"bulleted_list_item": {"rich_text": [], "children": [
@@ -613,6 +732,38 @@ def echo(c):
     require(TOKEN.encode() not in r.out + r.err, "not printed")
 
 
+def two_tokens(c):
+    """A sign-in between two requests of one publish: the address that the first
+    answer echoed must not survive into the output of the second token."""
+    for refused in (False, True):
+        c.put()
+
+        def script(request):
+            if request["method"] == "POST":
+                c.put(token=NEWER)  # after this request went out with TOKEN
+                return answer({"object": "page", "id": ID, "url": "https://www.notion.so/" + TOKEN})
+            if refused:
+                return answer({"code": "validation_error", "message": f"{TOKEN} and {NEWER}"}, 400)
+            return answer({})
+
+        with c.server(script=script) as server:
+            r = c.notion("publishPage", arguments(parentId=ID, title="T", children=[paragraph("a")]),
+                         servers={API: server})
+            sent = server.header_values("authorization")
+        # Before anything reads or formats the streams. Every check here has a
+        # fixed text, so a failure never prints a token.
+        for secret in (TOKEN, NEWER):
+            require(secret.encode() not in r.out and secret.encode() not in r.err, "a token was printed")
+        require(sent == [[f"Bearer {TOKEN}"], [f"Bearer {NEWER}"]], "not one request with each token")
+        if refused:
+            e = failed(r, "REFUSED", 6, "partial", False)
+            url = e["incomplete"]["url"]
+            require(e["providerMessage"] == "[redacted] and [redacted]", "the message is not clean")
+        else:
+            url = r.data["publishPage"]["url"]
+        require(url == "https://www.notion.so/[redacted]", "the address is not clean")
+
+
 def shipped(c):
     home = c.dir / "home"
     home.mkdir(mode=0o700)
@@ -633,8 +784,8 @@ def shipped(c):
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
 
 
-CASES = [direct, permission, outcomes, limited, paths, publish, large, nesting, stops, attachments, upload, files, echo,
-         shipped]
+CASES = [direct, permission, outcomes, limited, paths, unreadable_children, publish, large, nesting, changed_siblings,
+         stops, attachments, upload, files, echo, two_tokens, shipped]
 
 
 def proofs(vectors):
@@ -644,7 +795,7 @@ def proofs(vectors):
     code = re.sub(r"/-.*?-/", "", code, flags=re.S)
     for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "partial"):
         require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
-    for theorem in ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order"):
+    for theorem in ("chunks_keep_everything", "chunks_within_limits", "cut_keeps_order", "guard_agrees"):
         require("theorem " + theorem in source, "missing theorem " + theorem)
     model = subprocess.run(["lean", "--run", str(lean)], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout
     real = subprocess.run([vectors], capture_output=True, check=True, timeout=PROCESS_LIMIT).stdout

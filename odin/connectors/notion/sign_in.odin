@@ -23,30 +23,36 @@ token_ok :: proc(token: string) -> bool {
 	return true
 }
 
+// Appends text without its control characters.
+@(private = "file")
+printable :: proc(out: ^Sink, text: string) {
+	for r in text {
+		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {continue}
+		bytes, n := utf8.encode_rune(r)
+		put(out, string(bytes[:n]))
+	}
+}
+
 // The workspace name, else the bot's name, else its id, without control
-// characters, without the token and at most 200 runes. Borrows from allocator or
-// from id.
+// characters, without the token and at most 200 runes. Borrows from allocator,
+// which also owns the scratch of this procedure.
 @(private)
 label_of :: proc(user: json.Object, id, token: string, allocator: mem.Allocator) -> (string, bool) {
 	bot, _ := user["bot"].(json.Object)
 	text, _ := bot["workspace_name"].(json.String)
 	if text == "" {text, _ = user["name"].(json.String)}
-	if text == "" {text = id}
 	plain: Sink
 	plain.b.buf.allocator = allocator
-	for r in text {
-		if r < 0x20 || (r >= 0x7f && r <= 0x9f) {continue}
-		bytes, n := utf8.encode_rune(r)
-		put(&plain, string(bytes[:n]))
-	}
+	printable(&plain, text)
+	// A name of control characters only is no name. The id that stands in for it
+	// goes through the same filtering, replacing and cutting.
+	if len(plain.b.buf) == 0 {printable(&plain, id)}
 	if plain.failed {return "", false}
 	out := sink_text(&plain)
-	if out == "" {return id, true}
-	if strings.contains(out, token) {
-		replaced, _ := strings.replace_all(out, token, REDACTED, allocator)
-		if replaced == "" {return "", false}
-		out = replaced
-	}
+	clean: Sink
+	clean.b.buf.allocator = allocator
+	if !redacted(&clean, out, {token}) {return "", false}
+	out = sink_text(&clean)
 	runes := 0
 	for _, at in out {
 		if runes == MAX_LABEL_RUNES {return out[:at], true}
@@ -85,7 +91,7 @@ sign_in :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink) -> F
 
 	resp, failure := send(env, {http = .Get, path = "users/me"}, access)
 	defer transport.response_destroy(&resp)
-	f := classify_exchange(env, &resp, failure, token)
+	f := classify_exchange(env, &resp, failure, {token})
 	if f.status != .Ok {return f}
 
 	arena: mem.Dynamic_Arena

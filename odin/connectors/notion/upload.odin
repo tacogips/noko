@@ -165,14 +165,17 @@ upload_file :: proc(s: ^Session, files: ^Files, o: Upload_Options, up: ^Uploaded
 
 // The output of uploadLocalFile.
 @(private)
-put_uploaded :: proc(out: ^Sink, up: ^Uploaded) {
+put_uploaded :: proc(s: ^Session, out: ^Sink, up: ^Uploaded) {
 	number: [24]u8
 	put(out, `{"contentType":`)
 	quote(out, up.content)
 	put(out, `,"fileUploadId":`)
-	quote(out, id_text(&up.id))
+	quote_clean(s, out, id_text(&up.id))
 	put(out, `,"filename":`)
 	quote(out, up.filename)
 	put(out, `,"sizeBytes":`, strconv.write_int(number[:], i64(up.size), 10))
-	put(out, `,"upload":`, sink_text(&up.answer), "}")
+	put(out, `,"upload":`)
+	list: [MAX_TOKENS]string
+	if !redacted(out, sink_text(&up.answer), held_tokens(s, &list)) {out.failed = true}
+	put(out, "}")
 }

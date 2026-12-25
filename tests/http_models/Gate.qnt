@@ -193,6 +193,12 @@ module Gate {
     .then(reserve(1)).then(dialFail(1)).then(dropMiss(1)).then(leave(1)).then(tryGate(2))
     .then(refuse(2)).then(leave(2)).then(reap)
 
+  // A request refused before the dial misses its drop: turn 2 waits until turn 1
+  // supervised and left, then is refused while the slot is still retained.
+  run unreserve_miss_run = init.then(ask(1)).then(tryGate(1)).then(ask(2))
+    .then(reserve(1)).then(dropMiss(1)).then(tryGate(2)).then(leave(1)).then(tryGate(2))
+    .then(refuse(2)).then(leave(2)).then(reap)
+
   run late_release_run = init.then(ask(1)).then(tryGate(1)).then(reserve(1)).then(dialOk(1))
     .then(ask(2)).then(tryGate(2)).then(lateRelease(1)).then(reserve(2)).then(dialOk(2))
 }

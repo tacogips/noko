@@ -5,7 +5,6 @@ package connector_notion
 import "core:strconv"
 import "core:strings"
 import auth "../auth"
-import secret "../secret"
 
 USAGE :: `usage:
   noko notion [--account NAME] [--allow-files DIR]... OPERATION [JSON | -]
@@ -310,22 +309,6 @@ write_answer :: proc(s: ^Session, r: ^Request, body: ^Sink) -> Fault {
 	return fault_of(.Ok)
 }
 
-// Appends text to out with the token replaced. False without memory.
-@(private)
-redacted :: proc(out: ^Sink, text, token: string) -> bool {
-	when MUTANT != "echo_kept" {
-		if token != "" && strings.contains(text, token) {
-			replaced, allocated := strings.replace_all(text, token, REDACTED)
-			if !allocated {return false}
-			defer delete(replaced)
-			put(out, replaced)
-			return !out.failed
-		}
-	}
-	put(out, text)
-	return !out.failed
-}
-
 // Runs a request that cli_check let pass. Returns the exit code.
 cli_run :: proc(env: ^Env, r: ^Request, token: string, out: ^Sink) -> int {
 	if r.verb == .Help {
@@ -354,7 +337,15 @@ cli_run :: proc(env: ^Env, r: ^Request, token: string, out: ^Sink) -> int {
 		incomplete := session.partial.failed ? "" : sink_text(&session.partial)
 		code = write_failure(&body, f, r.account, incomplete)
 	}
-	held := r.verb == .Login ? token : secret.expose(session.token)
+	list: [MAX_TOKENS]string
+	held := held_tokens(&session, &list)
+	if r.verb == .Login {
+		list[0] = token
+		held = list[:1]
+	}
+	when MUTANT == "echo_kept" {
+		held = nil
+	}
 	if body.failed || !redacted(out, sink_text(&body), held) {
 		clear(&out.b.buf)
 		out.failed = false

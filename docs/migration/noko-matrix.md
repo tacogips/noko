@@ -253,16 +253,19 @@ send :: proc(s: ^Session, txn, thread, text: string) -> Send_Report
 
 page_parse :: proc(body: []u8, room, user: string) -> (Page, bool) // pure
 receipt_parse :: proc(body: []u8) -> (string, bool)                // pure
-encode :: proc(b: ^strings.Builder, value: string) -> bool          // 1 to 512 bytes, no control character
-sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, bool)
-send_url :: proc(c: ^Config, txn: string) -> (string, bool)
-send_body :: proc(thread, text: string) -> string
+sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.Code)
+send_url :: proc(c: ^Config, txn: string) -> (string, transport.Code)
+send_body :: proc(thread, text: string) -> (string, bool)
 ```
+
+A URL value is 1 to 512 bytes without control characters and is percent encoded. Each URL and body is built in one
+temporary allocation of its full size. A failed allocation sends nothing: `poll` answers `Retry` and `send` answers
+`Retry`, both with the code `Memory`, and the next attempt has the same bytes and transaction id.
 
 The import `sp "../../specialist"` is only for `Send_Outcome`.
 
 **Sync.** `GET {base}/_matrix/client/v3/sync?timeout={wait_ms}&filter={F}` and `&since={position}` if not empty.
-`since` is encoded with the rule of `encode` but with the limit `MAX_POSITION`. `F` is the encoded text below; the
+`since` is encoded like every URL value but with the limit `MAX_POSITION`. `F` is the encoded text below; the
 room is written as a JSON string:
 
 ```json
@@ -274,6 +277,9 @@ Limits: `attempts = 1`, `redirects = 0`, `body = 16 MiB`, `head = 40 s`, `idle =
 
 **Page.** Check UTF-8, then parse into the temporary allocator. The document must be an object with a text `next_batch`
 of 1 to 4096 bytes. A missing room is an empty page. An event is taken only if all of these hold, otherwise it is skipped:
+An absent `rooms`, `join`, room section, `timeline`, `events` or `limited` means nothing there. One that is present with
+another JSON type, `null` included, makes the answer bad: it is retried and the position does not advance. Rooms other
+than the configured one are not examined.
 
 * `type` is `m.room.message`; `event_id` has 1 to 512 bytes, `sender` 1 to 512, both without control characters;
 * `sender` is not `user`; `content.body` is text, not blank, without U+0000;

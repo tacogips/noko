@@ -20,12 +20,16 @@ SYNC_BODY_LIMIT :: 16 * 1024 * 1024
 @(private)
 SEND_BODY_LIMIT :: 1024 * 1024
 
+// Replaces transport.perform in tests.
+Perform :: #type proc(c: ^transport.Client, r: transport.Request) -> (transport.Response, transport.Failure)
+
 // Everything is borrowed.
 Session :: struct {
-	config: ^Config,
-	client: ^transport.Client,
-	token:  secret.Secret,
-	cancel: ^transport.Cancel,
+	config:  ^Config,
+	client:  ^transport.Client,
+	token:   secret.Secret,
+	cancel:  ^transport.Cancel,
+	perform: Perform, // nil is transport.perform
 }
 
 Event :: struct {
@@ -61,30 +65,71 @@ Send_Report :: struct {
 	retry_after_s: i64,
 }
 
+// Every URL and body is built in one temporary allocation of its full size, so
+// no later write can grow it and be cut short by a failed allocation.
+
 @(private)
-encode_bounded :: proc(b: ^strings.Builder, value: string, limit: int) -> bool {
-	if len(value) == 0 || len(value) > limit || !no_control(value) {return false}
+text_builder :: proc(size: int) -> (strings.Builder, bool) {
+	b, failed := strings.builder_make_len_cap(0, size, context.temp_allocator)
+	return b, failed == nil
+}
+
+// One percent encoded path segment or query value: 1 to limit bytes without
+// control characters.
+@(private)
+encodable :: proc(value: string, limit: int) -> bool {
+	return len(value) > 0 && len(value) <= limit && no_control(value)
+}
+
+@(private)
+unreserved :: proc(c: u8) -> bool {
+	switch c {
+	case 'A' ..= 'Z', 'a' ..= 'z', '0' ..= '9', '-', '.', '_', '~':
+		return true
+	}
+	return false
+}
+
+@(private)
+encoded_size :: proc(value: string) -> int {
+	size := len(value)
+	for i in 0 ..< len(value) {
+		if !unreserved(value[i]) {size += 2}
+	}
+	return size
+}
+
+// b has room for encoded_size(value).
+@(private)
+percent_write :: proc(b: ^strings.Builder, value: string) {
 	digits := "0123456789ABCDEF"
 	for i in 0 ..< len(value) {
 		c := value[i]
-		switch c {
-		case 'A' ..= 'Z', 'a' ..= 'z', '0' ..= '9', '-', '.', '_', '~':
+		if unreserved(c) {
 			strings.write_byte(b, c)
-		case:
+		} else {
 			strings.write_byte(b, '%')
 			strings.write_byte(b, digits[c >> 4])
 			strings.write_byte(b, digits[c & 0xf])
 		}
 	}
-	return true
 }
 
-// Percent encodes one path segment or query value of 1 to 512 bytes without
-// control characters. Nothing is written for any other value.
-encode :: proc(b: ^strings.Builder, value: string) -> bool {
-	return encode_bounded(b, value, MAX_FIELD)
+@(private)
+json_size :: proc(text: string) -> int {
+	size := 2 // the quotes
+	for i in 0 ..< len(text) {
+		switch text[i] {
+		case '"', '\\', '\n', '\r', '\t':
+			size += 2
+		case:
+			size += 6 if text[i] < 0x20 else 1
+		}
+	}
+	return size
 }
 
+// b has room for json_size(text).
 @(private)
 json_string :: proc(b: ^strings.Builder, text: string) {
 	digits := "0123456789abcdef"
@@ -114,59 +159,94 @@ json_string :: proc(b: ^strings.Builder, text: string) {
 	strings.write_byte(b, '"')
 }
 
+// The most digits of an int.
+@(private = "file")
+INT_DIGITS :: 20
+
+@(private = "file")
+FILTER_HEAD :: `{"account_data":{"types":[]},"presence":{"types":[]},"room":{"account_data":{"types":[]},"ephemeral":{"types":[]},"rooms":[`
+@(private = "file")
+FILTER_MIDDLE :: `],"state":{"types":[]},"timeline":{"limit":`
+@(private = "file")
+FILTER_TAIL :: `,"types":["m.room.message"]}}}`
+
 // The sync filter: this room and its messages only.
 @(private)
-filter :: proc(room: string) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"account_data":{"types":[]},"presence":{"types":[]},"room":{"account_data":{"types":[]},"ephemeral":{"types":[]},"rooms":[`)
+filter :: proc(room: string) -> (string, bool) {
+	b, made := text_builder(len(FILTER_HEAD) + json_size(room) + len(FILTER_MIDDLE) + INT_DIGITS + len(FILTER_TAIL))
+	if !made {return "", false}
+	strings.write_string(&b, FILTER_HEAD)
 	json_string(&b, room)
-	strings.write_string(&b, `],"state":{"types":[]},"timeline":{"limit":`)
+	strings.write_string(&b, FILTER_MIDDLE)
 	strings.write_int(&b, TIMELINE_LIMIT)
-	strings.write_string(&b, `,"types":["m.room.message"]}}}`)
-	return strings.to_string(b)
+	strings.write_string(&b, FILTER_TAIL)
+	return strings.to_string(b), true
 }
 
-// Temporary allocator. An empty since asks for the first page.
-sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, bool) {
-	if wait_ms < 0 {return "", false}
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, c.base)
-	strings.write_string(&b, "/_matrix/client/v3/sync?timeout=")
-	strings.write_int(&b, wait_ms)
-	strings.write_string(&b, "&filter=")
+// Temporary allocator. An empty since asks for the first page. The code is
+// Invalid_Request for a value that cannot be sent and Memory when the URL could
+// not be built.
+sync_url :: proc(c: ^Config, since: string, wait_ms: int) -> (string, transport.Code) {
+	if wait_ms < 0 || (since != "" && !encodable(since, MAX_POSITION)) {return "", .Invalid_Request}
+	wanted, filtered := filter(c.room)
+	if !filtered {return "", .Memory}
 	// The filter is longer than one field, and its length is bounded by the room.
-	if !encode_bounded(&b, filter(c.room), 4 * MAX_POSITION) {return "", false}
-	if since != "" {
-		strings.write_string(&b, "&since=")
-		if !encode_bounded(&b, since, MAX_POSITION) {return "", false}
-	}
-	return strings.to_string(b), true
-}
-
-// Temporary allocator.
-send_url :: proc(c: ^Config, txn: string) -> (string, bool) {
-	b := strings.builder_make(context.temp_allocator)
+	if !encodable(wanted, 4 * MAX_POSITION) {return "", .Invalid_Request}
+	PATH :: "/_matrix/client/v3/sync?timeout="
+	FILTER_PARAMETER :: "&filter="
+	SINCE_PARAMETER :: "&since="
+	size := len(c.base) + len(PATH) + INT_DIGITS + len(FILTER_PARAMETER) + encoded_size(wanted)
+	if since != "" {size += len(SINCE_PARAMETER) + encoded_size(since)}
+	b, made := text_builder(size)
+	if !made {return "", .Memory}
 	strings.write_string(&b, c.base)
-	strings.write_string(&b, "/_matrix/client/v3/rooms/")
-	if !encode(&b, c.room) {return "", false}
-	strings.write_string(&b, "/send/m.room.message/")
-	if !encode(&b, txn) {return "", false}
-	return strings.to_string(b), true
+	strings.write_string(&b, PATH)
+	strings.write_int(&b, wait_ms)
+	strings.write_string(&b, FILTER_PARAMETER)
+	percent_write(&b, wanted)
+	if since != "" {
+		strings.write_string(&b, SINCE_PARAMETER)
+		percent_write(&b, since)
+	}
+	return strings.to_string(b), .None
 }
 
-// Temporary allocator. A notice, so that another bot does not answer it.
-send_body :: proc(thread, text: string) -> string {
-	b := strings.builder_make(context.temp_allocator)
-	strings.write_string(&b, `{"body":`)
+// Temporary allocator. Codes as for sync_url.
+send_url :: proc(c: ^Config, txn: string) -> (string, transport.Code) {
+	if !encodable(c.room, MAX_FIELD) || !encodable(txn, MAX_FIELD) {return "", .Invalid_Request}
+	ROOMS :: "/_matrix/client/v3/rooms/"
+	SEND :: "/send/m.room.message/"
+	b, made := text_builder(len(c.base) + len(ROOMS) + encoded_size(c.room) + len(SEND) + encoded_size(txn))
+	if !made {return "", .Memory}
+	strings.write_string(&b, c.base)
+	strings.write_string(&b, ROOMS)
+	percent_write(&b, c.room)
+	strings.write_string(&b, SEND)
+	percent_write(&b, txn)
+	return strings.to_string(b), .None
+}
+
+// Temporary allocator. A notice, so that another bot does not answer it. False
+// when it could not be built.
+send_body :: proc(thread, text: string) -> (string, bool) {
+	HEAD :: `{"body":`
+	NOTICE :: `,"msgtype":"m.notice"`
+	RELATION :: `,"m.relates_to":{"event_id":`
+	RELATION_END :: `,"rel_type":"m.thread"}`
+	size := len(HEAD) + json_size(text) + len(NOTICE) + 1
+	if thread != "" {size += len(RELATION) + json_size(thread) + len(RELATION_END)}
+	b, made := text_builder(size)
+	if !made {return "", false}
+	strings.write_string(&b, HEAD)
 	json_string(&b, text)
-	strings.write_string(&b, `,"msgtype":"m.notice"`)
+	strings.write_string(&b, NOTICE)
 	if thread != "" {
-		strings.write_string(&b, `,"m.relates_to":{"event_id":`)
+		strings.write_string(&b, RELATION)
 		json_string(&b, thread)
-		strings.write_string(&b, `,"rel_type":"m.thread"}`)
+		strings.write_string(&b, RELATION_END)
 	}
 	strings.write_byte(&b, '}')
-	return strings.to_string(b)
+	return strings.to_string(b), true
 }
 
 // A text member of 1 to 512 bytes without control characters.
@@ -220,6 +300,16 @@ event_of :: proc(value: json.Value, user: string) -> (out: Event, ok: bool) {
 	return out, true
 }
 
+// A member that may be absent. One that is present with any other type, null
+// included, is not ok: reading it as absent would pass over what it holds.
+@(private = "file")
+optional :: proc(object: json.Object, key: string, $T: typeid) -> (value: T, present, ok: bool) {
+	raw, found := object[key]
+	if !found {return value, false, true}
+	value, ok = raw.(T)
+	return value, ok, ok
+}
+
 // Reads one sync answer for room. user is the sender whose messages are
 // ignored. Every text of the page is in the temporary allocator.
 page_parse :: proc(body: []u8, room, user: string) -> (Page, bool) {
@@ -232,17 +322,34 @@ page_parse :: proc(body: []u8, room, user: string) -> (Page, bool) {
 	next, has_next := document["next_batch"].(json.String)
 	if !has_next || len(next) == 0 || len(next) > MAX_POSITION || !no_control(string(next)) {return {}, false}
 	page := Page{next = string(next)}
-	rooms, has_rooms := document["rooms"].(json.Object)
-	if !has_rooms {return page, true}
-	joined, has_joined := rooms["join"].(json.Object)
-	if !has_joined {return page, true}
-	section, has_section := joined[room].(json.Object)
-	if !has_section {return page, true}
-	timeline, has_timeline := section["timeline"].(json.Object)
-	if !has_timeline {return page, true}
-	if limited, found := timeline["limited"].(json.Boolean); found {page.limited = bool(limited)}
-	entries, has_entries := timeline["events"].(json.Array)
-	if !has_entries {return page, true}
+	rooms, has_rooms, rooms_ok := optional(document, "rooms", json.Object)
+	if !has_rooms {
+		if !rooms_ok {return {}, false}
+		return page, true
+	}
+	joined, has_joined, joined_ok := optional(rooms, "join", json.Object)
+	if !has_joined {
+		if !joined_ok {return {}, false}
+		return page, true
+	}
+	section, has_section, section_ok := optional(joined, room, json.Object)
+	if !has_section {
+		if !section_ok {return {}, false}
+		return page, true
+	}
+	timeline, has_timeline, timeline_ok := optional(section, "timeline", json.Object)
+	if !has_timeline {
+		if !timeline_ok {return {}, false}
+		return page, true
+	}
+	limited, _, limited_ok := optional(timeline, "limited", json.Boolean)
+	if !limited_ok {return {}, false}
+	page.limited = bool(limited)
+	entries, has_entries, entries_ok := optional(timeline, "events", json.Array)
+	if !has_entries {
+		if !entries_ok {return {}, false}
+		return page, true
+	}
 	events, failed := make([dynamic]Event, 0, len(entries), context.temp_allocator)
 	if failed != nil {return {}, false}
 	for entry in entries {
@@ -291,12 +398,19 @@ credential :: proc(s: ^Session) -> transport.Credential {
 	return {host = s.config.host, header = "Authorization", prefix = "Bearer ", value = s.token}
 }
 
+@(private = "file")
+exchange :: proc(s: ^Session, r: transport.Request) -> (transport.Response, transport.Failure) {
+	if s.perform != nil {return s.perform(s.client, r)}
+	return transport.perform(s.client, r)
+}
+
 // One sync request. since is empty for the first page.
 poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
 	report := Poll_Report{end = .Halt, retry_after_s = -1}
-	url, valid := sync_url(s.config, since, wait_ms)
-	if !valid {
-		report.code = .Invalid_Request
+	url, built := sync_url(s.config, since, wait_ms)
+	if built != .None {
+		report.code = built
+		if built == .Memory {report.end = .Retry}
 		return {}, report
 	}
 	limits := transport.default_limits()
@@ -306,7 +420,7 @@ poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
 	limits.total = 60 * time.Second
 	if wait_ms == 0 {limits.head, limits.total = 30 * time.Second, 30 * time.Second}
 	headers := [?]http.Field{{"Accept", "application/json"}}
-	response, failure := transport.perform(s.client, transport.Request {
+	response, failure := exchange(s, transport.Request {
 		method     = .GET,
 		url        = url,
 		headers    = headers[:],
@@ -351,17 +465,23 @@ poll :: proc(s: ^Session, since: string, wait_ms: int) -> (Page, Poll_Report) {
 // use the same txn, thread and text.
 send :: proc(s: ^Session, txn, thread, text: string) -> Send_Report {
 	report := Send_Report{outcome = .Refused, retry_after_s = -1}
-	url, valid := send_url(s.config, txn)
-	if !valid {
-		report.code = .Invalid_Request
+	// Nothing has left the machine while these are built, so a memory failure is
+	// retried under the same transaction id with the same bytes.
+	url, built := send_url(s.config, txn)
+	if built == .Invalid_Request {
+		report.code = built
 		return report
 	}
-	body := send_body(thread, text)
+	body, written := send_body(thread, text)
+	if built != .None || !written {
+		report.outcome, report.code = .Retry, .Memory
+		return report
+	}
 	limits := transport.default_limits()
 	limits.body = SEND_BODY_LIMIT
 	limits.total = 30 * time.Second
 	headers := [?]http.Field{{"Content-Type", "application/json"}, {"Accept", "application/json"}}
-	response, failure := transport.perform(s.client, transport.Request {
+	response, failure := exchange(s, transport.Request {
 		method     = .PUT,
 		url        = url,
 		headers    = headers[:],

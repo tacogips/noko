@@ -12,6 +12,7 @@ for what was sent; the store is read with sqlite3. Expected values are written b
 hand from the design or computed with hashlib. Nothing leaves the machine.
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
 import importlib.util
 import json
@@ -27,7 +28,8 @@ from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 LIMIT = 1800  # seconds, for every process and every wait
-WORKERS = 3
+WORKERS = 2
+GRACE = 10  # seconds a terminated driver gets before it is killed
 HOST = "matrix.example.test"
 ROOM = "!r:x"
 ROOM_PATH = "%21r%3Ax"
@@ -57,6 +59,22 @@ def command(argv, expect=0, **extra):
     out = (result.stdout + result.stderr).decode("utf-8", "replace")
     require(result.returncode == expect, f"{argv} exit {result.returncode}:\n{out[-4000:]}")
     return out
+
+
+def stop(process):
+    """Closes the pipes and, for a driver still running, terminates it, waits,
+    kills it if needed and reaps it. A reaped driver is left alone."""
+    for pipe in (process.stdin, process.stdout):
+        if pipe is not None:
+            with contextlib.suppress(OSError):
+                pipe.close()
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(GRACE)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(LIMIT)
 
 
 def model(clean, mutant, directory):
@@ -156,6 +174,7 @@ class Case:
         self.database = self.root / "runtime-message-log.sqlite"
         self.calls = 0
         self.output = b""
+        self.popen = subprocess.Popen
 
     def server(self, answer):
         return Server(*self.run.pki.leaves["good"], script=answer)
@@ -168,23 +187,34 @@ class Case:
                                     "position": position, "mode": mode}))
         errors = self.dir / f"stderr-{self.calls}"
         with open(errors, "wb") as sink:
-            process = subprocess.Popen([str(self.run.driver), str(path)], cwd=self.dir,
-                                       env={"HOME": str(self.dir), "TMPDIR": str(base.FIXTURES),
-                                            "PATH": "/usr/bin:/bin"},
-                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sink)
-        process.stdin.write(TOKEN.encode())
-        process.stdin.close()
+            process = self.popen([str(self.run.driver), str(path)], cwd=self.dir,
+                                 env={"HOME": str(self.dir), "TMPDIR": str(base.FIXTURES),
+                                      "PATH": "/usr/bin:/bin"},
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sink)
+        try:
+            process.stdin.write(TOKEN.encode())
+            process.stdin.close()
+        except BaseException:
+            stop(process)
+            raise
         process.stdin = None
         return process, errors
+
+    @contextlib.contextmanager
+    def running(self, server, mode, **values):
+        """A started driver that is reaped however the block ends."""
+        started = self.start(server, mode, **values)
+        try:
+            yield started
+        finally:
+            stop(started[0])
 
     def finish(self, started, code=0):
         process, errors = started
         try:
             out, _ = process.communicate(timeout=LIMIT)
         finally:
-            if process.poll() is None:
-                process.kill()
-                process.wait(LIMIT)
+            stop(process)
         text = errors.read_bytes()
         self.output += out + text
         require(process.returncode == code,
@@ -294,16 +324,54 @@ def redeliver(c):
 
     with c.server(script({"s0": page("s1", [event("$m", "go")])}, put)) as server:
         c.drive(server, "once-intake", position="s0")
-        started = c.start(server, "serve")
-        c.until("delivery", lambda: c.sql("SELECT state FROM specialist_outbox") == [("delivered",)], started)
-        started[0].send_signal(signal.SIGTERM)
-        c.finish(started)
+        with c.running(server, "serve") as started:
+            c.until("delivery", lambda: c.sql("SELECT state FROM specialist_outbox") == [("delivered",)], started)
+            started[0].send_signal(signal.SIGTERM)
+            c.finish(started)
         sent = puts(server)
         equal(len(sent), 3, "three attempts")
         equal(len({(r["path"], r["body"]) for r in sent}), 1, "same id and body")
         equal(len(events), 1, "one event at the server")
     equal(c.sql("SELECT remote_receipt_id FROM specialist_outbox"), [("$r",)], "receipt")
     equal(c.sql("SELECT count(*) FROM specialist_matrix_sends"), [(0,)], "first-sent row removed")
+
+
+def malformed_page(c):
+    """A timeline of the wrong type keeps the stored position; the same page is asked again."""
+    with c.server(script({None: page("s0")})) as server:
+        out, _ = c.drive(server, "once-intake")
+        equal((out["halt"], out["accepted"]), ("", []), "first pass")
+    equal(c.sql("SELECT cursor FROM specialist_provider_cursors"), [("s0",)], "stored position")
+    equal(c.sql("SELECT count(*) FROM specialist_tasks"), [(0,)], "no job yet")
+
+    broken = {"next_batch": "s1", "rooms": {"join": {ROOM: {"timeline": {"events": {}}}}}}
+    asked, stored = [], []
+
+    def answer(request):  # on a server thread: record only, assert on the case thread
+        if request["method"] == "PUT":
+            return receipt()
+        since = since_of(request)
+        asked.append(since)
+        if len(asked) == 1:
+            return reply(body=json.dumps(broken).encode())
+        if len(asked) == 2:
+            # What the broken page left behind, before anything else can change it.
+            try:
+                stored.append((c.sql("SELECT cursor FROM specialist_provider_cursors"),
+                               c.sql("SELECT count(*) FROM specialist_tasks")))
+            except sqlite3.Error as error:
+                stored.append(repr(error))
+        return page("s1", [event("$m", "go")] if since == "s0" else [])
+
+    with c.server(answer) as server, c.running(server, "serve") as started:
+        c.until("the job", lambda: c.sql("SELECT count(*) FROM specialist_tasks") == [(1,)], started)
+        started[0].send_signal(signal.SIGTERM)
+        c.finish(started)
+    equal(asked[:2], ["s0", "s0"], "the page is asked again")
+    equal(stored, [([("s0",)], [(0,)])], "position and jobs after the broken page")
+    equal(c.sql("SELECT cursor FROM specialist_provider_cursors"), [("s1",)], "position")
+    equal(c.sql("SELECT count(*) FROM specialist_tasks"), [(1,)], "one task")
+    equal(c.sql("SELECT source_event_id FROM specialist_intake_metadata"), [("$m",)], "one job")
 
 
 def unauthorized_send(c):
@@ -336,8 +404,7 @@ def outage(c):
             return page(since)
         return answers.pop(0) if len(answers) > 1 else answers[0]
 
-    with c.server(answer) as server:
-        started = c.start(server, "serve", position="s0")
+    with c.server(answer) as server, c.running(server, "serve", position="s0") as started:
         c.until("the job", lambda: c.sql("SELECT count(*) FROM specialist_tasks") == [(1,)], started)
         started[0].send_signal(signal.SIGTERM)
         _, err = c.finish(started)
@@ -358,8 +425,7 @@ def foreign_rows(c):
 
 
 def stop_during_long_poll(c):
-    with c.server(lambda _: reply(silent=True)) as server:
-        started = c.start(server, "serve", position="s0")
+    with c.server(lambda _: reply(silent=True)) as server, c.running(server, "serve", position="s0") as started:
         c.until("the long poll", lambda: len(server.requests) >= 1, started)
         require("timeout=25000" in server.requests[0]["path"], server.requests[0]["path"])
         begun = time.monotonic()
@@ -437,8 +503,111 @@ def cli_message(c):
                 "ORDER BY seq DESC LIMIT 1", task), [(f"task {task} is completed\n\n{body}", ROOM)], "posted result")
 
 
-CASES = (first_start, message_to_job, control, redeliver, unauthorized_send, sync_refused, outage, foreign_rows,
+CASES = (first_start, message_to_job, control, redeliver, malformed_page, unauthorized_send, sync_refused, outage, foreign_rows,
          stop_during_long_poll, secrets, cli_refusals, cli_message)
+
+
+# ---- driver ownership, with recording doubles in place of the driver ------------
+
+class Pipe:
+    def __init__(self, broken=False):
+        self.broken = broken
+
+    def write(self, data):
+        if self.broken:
+            raise BrokenPipeError("injected")
+
+    def close(self):
+        pass
+
+
+class Double:
+    """A process that records how it is shut down. It dies of SIGTERM unless
+    deaf, and of SIGKILL always. hangs makes communicate time out."""
+
+    def __init__(self, broken=False, deaf=False, hangs=False):
+        self.stdin, self.stdout = Pipe(broken), Pipe()
+        self.deaf, self.hangs = deaf, hangs
+        self.returncode = self.dying = None
+        self.log = []
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, number):
+        self.log.append("signal")
+
+    def terminate(self):
+        self.log.append("terminate")
+        if not self.deaf:
+            self.dying = -signal.SIGTERM
+
+    def kill(self):
+        self.log.append("kill")
+        self.dying = -signal.SIGKILL
+
+    def wait(self, timeout=None):
+        self.log.append("wait")
+        if self.dying is None:
+            raise subprocess.TimeoutExpired("double", timeout)
+        self.returncode = self.dying
+        return self.returncode
+
+    def communicate(self, timeout=None):
+        self.log.append("communicate")
+        if self.hangs:
+            raise subprocess.TimeoutExpired("double", timeout)
+        self.returncode = 0
+        return b'{"accepted":[],"continuations":[],"delivered":[]}', None
+
+
+class NoServer:
+    port = 1
+    requests = [{"path": "?timeout=25000"}]
+
+
+def doubled(run, name, double):
+    c = Case(run, name)
+    c.popen = lambda *args, **extra: double
+    c.server = lambda *args: contextlib.nullcontext(NoServer())
+    return c
+
+
+def refused_wait(*args):
+    raise AssertionError("injected")
+
+
+def driver_ownership(run):
+    """Every failing path reaps the driver before the failure is reported."""
+    reaped = ["terminate", "wait"]
+    forced = ["terminate", "wait", "kill", "wait"]
+    number = 0
+    for case in (redeliver, outage, stop_during_long_poll):
+        for broken, deaf, hangs, want in (
+                (True, False, False, reaped), (True, True, False, forced),
+                (False, False, False, reaped), (False, True, False, forced),
+                (False, False, True, ["signal", "communicate", *reaped]),
+                (False, True, True, ["signal", "communicate", *forced])):
+            number += 1
+            double = Double(broken, deaf, hangs)
+            c = doubled(run, f"own-{number}", double)
+            c.drive = lambda *args, **extra: None
+            c.until = (lambda *args: None) if hangs else refused_wait
+            expected = BrokenPipeError if broken else subprocess.TimeoutExpired if hangs else AssertionError
+            try:
+                case(c)
+            except expected:
+                pass
+            else:
+                raise AssertionError(f"{case.__name__}: {expected.__name__} was swallowed")
+            what = f"{case.__name__} broken={broken} deaf={deaf} hangs={hangs}"
+            equal(double.log, want, what)
+            require(double.returncode is not None, f"{what}: not reaped")
+    double = Double()
+    c = doubled(run, "own-clean", double)
+    with c.running(NoServer(), "once-intake") as started:
+        c.finish(started)
+    equal(double.log, ["communicate"], "a finished driver is not shut down again")
 
 
 class Run:
@@ -462,6 +631,7 @@ def cases(driver, noko, directory):
             failed.append(case.__name__)
             print(f"FAIL {case.__name__}\n{traceback.format_exc()}", flush=True)
 
+    driver_ownership(run)
     with ThreadPoolExecutor(max_workers=WORKERS) as pool:
         list(pool.map(one, CASES))
     require(not failed, f"failed cases: {failed}")

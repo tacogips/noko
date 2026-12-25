@@ -2,6 +2,7 @@
 package connector_notion
 
 import "base:runtime"
+import "core:encoding/json"
 import "core:mem"
 import "core:strings"
 import "core:testing"
@@ -215,11 +216,12 @@ image_types :: proc(t: ^testing.T) {
 
 @(private = "file")
 answered :: proc(status: int, header := "", body := "", token := "") -> Fault {
-	return classify(.None, status, -1, header, mem.byte_slice(raw_data(body), len(body)), token, 1000)
+	return classify(.None, status, -1, header, mem.byte_slice(raw_data(body), len(body)), {token}, 1000)
 }
 
 @(test)
 faults :: proc(t: ^testing.T) {
+	every_held_token_is_replaced(t)
 	for row in ([]struct {
 		status: int,
 		want:   Status,
@@ -243,14 +245,14 @@ faults :: proc(t: ^testing.T) {
 		{.Io, 0, .Network}, {.Connect, 0, .Network}, {.Tls_Validation, 0, .Network}, {.Host_Refused, 0, .Network},
 		{.Rate_Limited, 429, .Rate_Limited}, {.Rate_Limited, 503, .Unavailable},
 	}) {
-		testing.expect_value(t, classify(row.code, row.status, -1, "", nil, "", 0).status, row.want)
+		testing.expect_value(t, classify(row.code, row.status, -1, "", nil, nil, 0).status, row.want)
 	}
 	testing.expect_value(t, answered(429, "86400").retry_after, i64(86400))
 	testing.expect_value(t, answered(429, "86401").retry_after, i64(-1))
 	testing.expect_value(t, answered(503, "7").retry_after, i64(7))
 	testing.expect_value(t, answered(500, "7").retry_after, i64(-1))
-	testing.expect_value(t, classify(.Rate_Limited, 429, 86400, "", nil, "", 0).retry_after, i64(86400))
-	testing.expect_value(t, classify(.Rate_Limited, 429, 86401, "", nil, "", 0).retry_after, i64(-1))
+	testing.expect_value(t, classify(.Rate_Limited, 429, 86400, "", nil, nil, 0).retry_after, i64(86400))
+	testing.expect_value(t, classify(.Rate_Limited, 429, 86401, "", nil, nil, 0).retry_after, i64(-1))
 
 	f := answered(404, "", `{"object":"error","code":"object_not_found","message":"gone"}`)
 	testing.expect_value(t, string(f.code[:f.code_n]), "object_not_found")
@@ -346,6 +348,7 @@ command_words :: proc(t: ^testing.T) {
 @(test)
 token_rules :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	a_label_that_filters_to_nothing_takes_the_cleaned_id(t)
 	a :: proc(n: int) -> string {return strings.repeat("a", n, context.temp_allocator)}
 	testing.expect(t, !token_ok(a(19)))
 	testing.expect(t, token_ok(a(20)))
@@ -458,5 +461,71 @@ memory_fails :: proc(t: ^testing.T) {
 			}
 		}
 		testing.expect(t, finished, "cli_check never ran without a refusal")
+	}
+}
+
+@(private = "file")
+every_held_token_is_replaced :: proc(t: ^testing.T) {
+	Row :: struct {
+		text:   string,
+		tokens: []string,
+		want:   string,
+	}
+	for row in ([]Row {
+		{"a AAA b BBB c AAA", {"AAA", "BBB"}, "a [redacted] b [redacted] c [redacted]"},
+		{"xxabcdexx", {"abc", "cde"}, "xx[redacted]xx"}, // overlapping
+		{"abcab", {"bca", "abcab"}, "[redacted]"}, // one inside another
+		{"aaaa", {"aa"}, "[redacted]"}, // overlapping with itself
+		{"clean", {"AAA", ""}, "clean"},
+		{"", {"AAA"}, ""},
+		{"AAA", nil, "AAA"},
+	}) {
+		out: Sink
+		defer sink_destroy(&out)
+		testing.expect(t, redacted(&out, row.text, row.tokens))
+		testing.expectf(t, sink_text(&out) == row.want, "%q gave %q", row.text, sink_text(&out))
+	}
+	out: Sink
+	defer sink_destroy(&out)
+	nine := [MAX_TOKENS + 1]string{}
+	testing.expect(t, !redacted(&out, "x", nine[:]))
+
+	s: Session
+	defer session_destroy(&s)
+	names := [?]string{"t0", "t1", "t2", "t3", "t4", "t5", "t6", "t7"}
+	for name in names {testing.expect_value(t, hold_token(&s, name), Status.Ok)}
+	testing.expect_value(t, hold_token(&s, "t3"), Status.Ok) // held once
+	testing.expect_value(t, s.tokens_n, MAX_TOKENS)
+	testing.expect_value(t, hold_token(&s, "t8"), Status.Store_Failed)
+	list: [MAX_TOKENS]string
+	held := held_tokens(&s, &list)
+	testing.expect_value(t, len(held), MAX_TOKENS)
+	testing.expect_value(t, held[7], "t7")
+}
+
+@(private = "file")
+a_label_that_filters_to_nothing_takes_the_cleaned_id :: proc(t: ^testing.T) {
+	// The same 32 hex letters are a well formed token and a well formed id.
+	TOKEN :: "abcdefabcdefabcdefabcdefabcdefab"
+	testing.expect(t, token_ok(TOKEN) && uuid_ok(TOKEN))
+	arena: mem.Dynamic_Arena
+	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
+	defer mem.dynamic_arena_destroy(&arena)
+	allocator := mem.dynamic_arena_allocator(&arena)
+	for row in ([]struct {
+		name, id, want: string,
+	}{
+		{"\n", TOKEN, "[redacted]"},
+		{"\u0007\t", ID, ID},
+		{"", ID, ID},
+		{"W\n", TOKEN, "W"},
+	}) {
+		bot := make(json.Object, allocator)
+		bot["workspace_name"] = json.String(row.name)
+		user := make(json.Object, allocator)
+		user["bot"] = bot
+		label, ok := label_of(user, row.id, TOKEN, allocator)
+		testing.expect(t, ok)
+		testing.expect_value(t, label, row.want)
 	}
 }

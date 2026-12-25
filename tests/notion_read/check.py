@@ -599,8 +599,25 @@ def shipped(c):
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
 
 
+def label_fallback(c):
+    """A token and an id may have one spelling. A workspace name of control
+    characters only falls back to the id, which must not put the token into the
+    stored account name."""
+    token = "abcdefabcdefabcdefabcdefabcdefab"
+    user = {"object": "user", "id": token, "bot": {"workspace_name": "\n"}}
+    r, _ = c.serve([answer(user)], "auth", "login", stdin=token.encode())
+    equal((r.code, r.json["workspace"]), (0, "[redacted]"), "login")
+    require(token.encode() not in r.out + r.err, "login printed it")
+    lines = c.record().read_bytes().split(b"\n")
+    require(b"access " + token.encode() in lines, "the credential itself is stored")
+    require(sum(token.encode() in line for line in lines) == 1, "and nowhere else in the record")
+    r = c.notion("auth", "accounts")
+    equal(r.json["accounts"][0]["workspace"], "[redacted]", "accounts")
+    require(token.encode() not in r.out + r.err, "accounts printed it")
+
+
 CASES = [search, reads, fidelity, errors, unauthorized, rate_limits, find_child, download, download_refused,
-         redaction, sizes, cancel, sign_in, accounts, shipped]
+         redaction, sizes, cancel, sign_in, accounts, label_fallback, shipped]
 
 
 def no_token(c):

@@ -167,6 +167,7 @@ parts_of :: proc(t: ^testing.T, b: ^Block, loc := #caller_location) -> json.Arra
 @(test)
 normalized_blocks :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	members_around_rich_text(t)
 	long := strings.repeat("x", 200_001, context.temp_allocator)
 	{
 		p: Write_Plan
@@ -274,6 +275,7 @@ LEAF :: `{"paragraph":{}}`
 @(test)
 cut_lists :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	planning_is_linear(t)
 	{
 		p: Write_Plan
 		defer write_close(&p)
@@ -384,6 +386,7 @@ sized :: proc(t: ^testing.T, list: []Block, loc := #caller_location) {
 @(test)
 append_sizes :: proc(t: ^testing.T) {
 	defer free_all(context.temp_allocator)
+	rich_text_sizes(t)
 	for children in ([]string {
 		`[{"paragraph":{}}]`,
 		`[{"paragraph":{}},{"type":"divider","divider":{},"object":"block"}]`,
@@ -410,8 +413,49 @@ append_sizes :: proc(t: ^testing.T) {
 	rejected(t, more, "a block is larger than Notion accepts")
 }
 
+// The answer of a page that was just made, echoing a sent token in its address,
+// with an id that is token shaped and was sent too. No later scrub runs here.
+@(private = "file")
+receipt_is_cleaned :: proc(t: ^testing.T) {
+	ADDRESS_TOKEN :: "ntn_canary_receipt_0123456789"
+	ID_TOKEN :: "abcdefabcdefabcdefabcdefabcdefab"
+	BODY :: `{"object":"page","id":"` + ID_TOKEN + `","url":"https://www.notion.so/` + ADDRESS_TOKEN + `"}`
+	s: Session
+	defer session_destroy(&s)
+	for token in ([?]string{ADDRESS_TOKEN, ID_TOKEN}) {
+		testing.expect(t, hold_token(&s, token) == .Ok, "a token was not held")
+	}
+	{
+		p: Write_Plan
+		mem.dynamic_arena_init(&p.arena, context.allocator, context.allocator)
+		p.open = true
+		defer write_close(&p)
+		progress: Progress
+		defer progress_destroy(&progress)
+		created, st := receive_page(&s, &p, transmute([]u8)string(BODY), "T", &progress, true)
+		testing.expect(t, st == .Ok, "the answer was refused")
+		testing.expect(t, id_text(&created) == ID_TOKEN, "the request id changed")
+		testing.expect(t, progress.url == "https://www.notion.so/[redacted]", "the kept address is not clean")
+		testing.expect(t, sink_text(&progress.created) == `{"id":"[redacted]","title":"T"}`, "the kept id is not clean")
+	}
+	{ // no memory for the kept address: a fault, and no address at all
+		countdown := Countdown{backing = context.allocator}
+		p: Write_Plan
+		// lifetime: countdown outlives the plan, which is closed first.
+		mem.dynamic_arena_init(&p.arena, {countdown_proc, &countdown}, {countdown_proc, &countdown})
+		p.open = true
+		defer write_close(&p)
+		progress: Progress
+		defer progress_destroy(&progress)
+		_, st := receive_page(&s, &p, transmute([]u8)string(BODY), "T", &progress, true)
+		testing.expect(t, countdown.refused && st == .Memory, "the lack of memory was not reported")
+		testing.expect(t, progress.url == "", "an address was kept")
+	}
+}
+
 @(test)
 outcomes :: proc(t: ^testing.T) {
+	receipt_is_cleaned(t)
 	for row in ([]struct {
 		code:     transport.Code,
 		delivery: transport.Delivery,
@@ -597,4 +641,127 @@ write_memory_fails :: proc(t: ^testing.T) {
 		}
 	}
 	testing.expect(t, finished, "cli_check never ran without a refusal")
+}
+
+// The argument of one paragraph whose rich text list is the given elements.
+@(private = "file")
+rich_block :: proc(members: ..string) -> string {
+	return strings.concatenate({`[{"paragraph":{"rich_text":[`, strings.join(members, ",", context.temp_allocator), `]}}]`}, context.temp_allocator)
+}
+
+@(private = "file")
+padded :: proc(before: string, pad: int, after: string) -> string {
+	return strings.concatenate({before, strings.repeat("m", pad, context.temp_allocator), after}, context.temp_allocator)
+}
+
+@(private = "file")
+rich_text_sizes :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	LARGE :: "a block is larger than Notion accepts"
+	// {"type":"paragraph","paragraph":{"rich_text":[ ]}} is 49 bytes, so the
+	// elements and their commas have 399_486 - 49 = 399_437.
+	{ // one element, exactly
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, rich_block(padded(`{"x":"`, 399_429, `"}`))) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	rejected(t, rich_block(padded(`{"x":"`, 399_430, `"}`)), LARGE)
+	{ // two elements and the comma, exactly
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, rich_block(padded(`{"x":"`, 399_420, `"}`), `{"x":""}`)) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	rejected(t, rich_block(padded(`{"x":"`, 399_421, `"}`), `{"x":""}`), LARGE)
+	// A text of two parts copies the element's other members into both: each
+	// part is 2030 bytes and the padding.
+	content := strings.concatenate({`{"text":{"content":"`, strings.repeat("a", 4000, context.temp_allocator), `"},"x":"`}, context.temp_allocator)
+	{
+		p: Write_Plan
+		defer write_close(&p)
+		if built(t, &p, rich_block(padded(content, 197_688, `"}`))) {
+			testing.expect_value(t, p.tree.roots[0].size, 399_486)
+			sized(t, p.tree.roots)
+		}
+	}
+	rejected(t, rich_block(padded(content, 197_689, `"}`)), LARGE)
+	// The members beside the list are counted too.
+	rejected(t, strings.concatenate({`[{"paragraph":{"a":1,"rich_text":[`, padded(`{"x":"`, 399_429, `"}`), `]}}]`}, context.temp_allocator), LARGE)
+	rejected(t, strings.concatenate({`[{"paragraph":{"rich_text":[`, padded(`{"x":"`, 399_429, `"}`), `],"b":1}}]`}, context.temp_allocator), LARGE)
+}
+
+@(private = "file")
+members_around_rich_text :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for pair in ([][2]string {
+		{`{"paragraph":{}}`, `{"type":"paragraph","paragraph":{}}`},
+		{`{"paragraph":{"a":1}}`, `{"type":"paragraph","paragraph":{"a":1}}`},
+		{`{"paragraph":{"rich_text":[]}}`, `{"type":"paragraph","paragraph":{"rich_text":[]}}`},
+		{`{"paragraph":{"a":1,"rich_text":[{}],"b":2}}`, `{"type":"paragraph","paragraph":{"a":1,"rich_text":[{}],"b":2}}`},
+		{`{"paragraph":{"rich_text":[{}],"b":2}}`, `{"type":"paragraph","paragraph":{"rich_text":[{}],"b":2}}`},
+	}) {
+		p: Write_Plan
+		defer write_close(&p)
+		if !built(t, &p, strings.concatenate({"[", pair[0], "]"}, context.temp_allocator)) {continue}
+		out: Sink
+		out.b.buf.allocator = context.temp_allocator
+		put_block(&out, &p.tree.roots[0])
+		testing.expect_value(t, sink_text(&out), pair[1])
+		sized(t, p.tree.roots)
+	}
+}
+
+// The bytes asked of an allocator.
+@(private = "file")
+Counter :: struct {
+	backing: mem.Allocator,
+	bytes:   int,
+}
+
+@(private = "file")
+counting_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	c := (^Counter)(data) // lifetime: the Counter of the test
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		c.bytes += size
+	}
+	return c.backing.procedure(c.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// Planning takes memory in line with the input, not with the number of parts
+// times the size of what stands beside them.
+@(private = "file")
+planning_is_linear :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	long := strings.repeat("a", 600_000, context.temp_allocator)
+	wide := strings.repeat("m", 300_000, context.temp_allocator)
+	// Refused: 300 parts would each copy the 300_000 bytes.
+	{
+		counter := Counter{backing = context.temp_allocator}
+		children := strings.concatenate({`[{"paragraph":{"rich_text":[{"text":{"content":"`, long, `"},"x":"`, wide, `"}]}}]`}, context.temp_allocator)
+		tree: Tree
+		f := tree_build(&tree, children, false, mem.Allocator{counting_proc, &counter})
+		testing.expect_value(t, f.status, Status.Invalid_Argument)
+		testing.expect_value(t, f.detail, "a block is larger than Notion accepts")
+		testing.expectf(t, counter.bytes < 2 * len(children), "%d bytes for %d", counter.bytes, len(children))
+	}
+	// Accepted: 20 blocks share the 100_000 bytes beside their lists.
+	{
+		counter := Counter{backing = context.temp_allocator}
+		elements := array_of(`{}`, 2000)
+		beside := strings.repeat("m", 100_000, context.temp_allocator)
+		children := strings.concatenate({`[{"paragraph":{"x":"`, beside, `","rich_text":`, elements, `}}]`}, context.temp_allocator)
+		tree: Tree
+		f := tree_build(&tree, children, false, mem.Allocator{counting_proc, &counter})
+		testing.expect_value(t, f.status, Status.Ok)
+		testing.expect_value(t, len(tree.roots), 20)
+		testing.expectf(t, counter.bytes < 16 * len(children), "%d bytes for %d", counter.bytes, len(children))
+		for b in tree.roots {testing.expect(t, raw_data(b.head) == raw_data(tree.roots[0].head), "one head for all")}
+		if len(tree.roots) > 0 {sized(t, tree.roots)}
+	}
 }
