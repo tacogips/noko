@@ -31,7 +31,10 @@ instance (f : Facts) (r : Request) : Decidable (Admissible f r) := by
   infer_instance
 
 def successors (last width : Int) : List Int :=
-  if width = 1 then [last + 1] else [last + 1, last + 2]
+  if width = 1 then [last + 1]
+  else if width = 2 then [last + 1, last + 2]
+  else if width = 3 then [last + 1, last + 2, last + 3]
+  else [last + 1, last + 2, last + 3, last + 4]
 
 def appendBatch (turns : List Int) (f : Facts) (r : Request) : List Int :=
   if Admissible f r then turns ++ successors f.last r.width else turns
@@ -48,18 +51,22 @@ theorem refusal_unchanged (turns : List Int) (f : Facts) (r : Request) (h : ¬ A
   · rfl
 
 theorem successors_ordered_in_range (f : Facts) (r : Request) (h : Admissible f r)
-    (hw : r.width = 1 ∨ r.width = 2) :
+    (hw : r.width = 1 ∨ r.width = 2 ∨ r.width = 3 ∨ r.width = 4) :
     (successors f.last r.width).Pairwise (· < ·) ∧
     ∀ s ∈ successors f.last r.width, f.last < s ∧ s ≤ limit := by
   have hb : f.last ≤ limit - r.width := h.2.2.2.2.2.2.2
   unfold successors
-  cases hw with
-  | inl one =>
-    rw [one] at hb ⊢
+  rcases hw with one | two | three | four
+  · rw [one] at hb ⊢
     simp
     omega
-  | inr two =>
-    rw [two] at hb ⊢
+  · rw [two] at hb ⊢
+    simp
+    omega
+  · rw [three] at hb ⊢
+    simp
+    omega
+  · rw [four] at hb ⊢
     simp
     omega
 
@@ -103,6 +110,8 @@ theorem adopt_only_the_as_created_card (v current edit revision : Nat) (present 
 private def base : Facts := ⟨7, 1, true, false, false, false, 3, 0⟩
 
 #guard decide (Admissible base ⟨7, 1, 3, 2⟩)
+#guard decide (Admissible { base with last := limit - 4 } ⟨7, 1, 3, 4⟩)
+#guard !decide (Admissible { base with last := limit - 3 } ⟨7, 1, 3, 4⟩)
 #guard decide (Admissible { base with last := limit - 2 } ⟨7, 1, 3, 2⟩)
 #guard !decide (Admissible { base with last := limit - 1 } ⟨7, 1, 3, 2⟩)
 #guard !decide (Admissible base ⟨8, 1, 3, 2⟩)

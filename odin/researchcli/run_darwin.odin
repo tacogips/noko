@@ -238,7 +238,9 @@ ask :: proc(b: ^Binding, cmd: Command, ref: Maybe(rs.Thread_Ref)) -> int {
 	if !request_start(&run, .Ask, {"ask", cmd.argument, topic_name, cmd.thread.? or_else ""}) {
 		return fail("research store failed")
 	}
-	answer, problem := run_agent(b, run.request.id, question, sources)
+	trail: Drone_Trail
+	defer trail_release(&trail)
+	answer, problem := answer_rounds(b, run.request.id, question, topic, sources, &trail)
 	if problem != "" {return request_failed(&run, problem)}
 	defer answer_release(&answer)
 	text, tok := redacted(answer.markdown)
@@ -257,12 +259,14 @@ ask :: proc(b: ^Binding, cmd: Command, ref: Maybe(rs.Thread_Ref)) -> int {
 	json_string(&out, text)
 	strings.write_string(&out, `,"citations":`)
 	json_strings(&out, answer.cited)
-	strings.write_string(&out, `,"drone_refs":[]}`)
+	strings.write_string(&out, `,"drone_refs":`)
+	json_strings(&out, trail.ids[:trail.count])
+	strings.write_byte(&out, '}')
 
 	cut("before_ask_commit")
 	err := store.commit_ask(root, run.request, {
 		ref = thread, topic = topic_name, create = !continuing, revision = facts.revision,
-		question = question, answer = text, cited = answer.cited, now_ms = now_ms(),
+		question = question, answer = text, cited = answer.cited, drones = trail.ids[:trail.count], now_ms = now_ms(),
 	}, {json = strings.to_string(out), body = text})
 	if err == .Conflict {return request_failed(&run, NOT_WRITABLE)}
 	if err != .None {return request_failed(&run, "research commit failed")}

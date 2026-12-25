@@ -1,6 +1,6 @@
 package research
 
-// Admit one append batch of width one or two. Sequences start at zero and must
+// Admit one append batch of width one to MAX_BATCH. Sequences start at zero and must
 // stay within the signed SQLite range.
 admit_append :: proc(f: Thread_Facts, a: Admission) -> Admit_Result {
 	when MUTANT != "owner_omitted" {
@@ -14,10 +14,26 @@ admit_append :: proc(f: Thread_Facts, a: Admission) -> Admit_Result {
 	if f.conflict {return .Not_Writable}
 	if f.revision != a.revision {return .Stale}
 	when MUTANT != "seq_overflow" {
-		if a.width < 1 || a.width > 2 || f.last_seq < -1 {return .Overflow}
+		if a.width < 1 || a.width > MAX_BATCH || f.last_seq < -1 {return .Overflow}
 		if f.last_seq > max(i64) - i64(a.width) {return .Overflow}
 	}
 	return .Admitted
+}
+
+// What follows one answer turn.
+Round :: enum u8 {
+	Answer,
+	Launch,
+	Limit,
+}
+
+// round counts from zero; drones is the number already run for this question.
+// A negative count refuses.
+decide_round :: proc(round, drones: int, needs_drone: bool) -> Round {
+	if round < 0 || drones < 0 {return .Limit}
+	if !needs_drone {return .Answer}
+	if round >= MAX_ROUNDS - 1 || drones >= MAX_DRONES {return .Limit}
+	return .Launch
 }
 
 // The board snapshot facts the promotion recovery rule reads.

@@ -23,10 +23,13 @@ NOKO, CUT_NOKO, SEED, BASE = (Path(a).resolve() for a in sys.argv[1:5])
 EVIDENCE = "evidence found"
 # Written out here, not read from the sources, so a changed instruction is noticed.
 SYSTEM_PROMPT = (
-    "Answer the research question from the supplied snippets only. "
+    "Answer the research question from the supplied snippets and drone_outputs only. "
     "Reply with exactly one JSON object and no other text. "
     "Fields: answer_markdown (string), cited_doc_keys (array of supplied doc_key strings), "
-    "needs_research_drone (boolean), research_plan (string)."
+    "needs_research_drone (boolean), research_plan (string). "
+    "If they are not enough, set needs_research_drone to true and write in research_plan the complete task "
+    "for one read-only agent; its answer is then added to drone_outputs. "
+    "At most two drones run per question. Otherwise research_plan is an empty string."
 )
 
 
@@ -54,7 +57,9 @@ def sent_request(stdin):
     instructions, user = (block["text"] for block in blocks)
     require(instructions == "Instructions:\n" + SYSTEM_PROMPT, "instructions block")
     request = json.loads(user)
-    require(set(request) == {"question", "snippets"}, "request fields")
+    require(set(request) == {"question", "snippets", "drone_outputs"}, "request fields")
+    # Every case that reads a request here has asked for no drone.
+    require(request["drone_outputs"] == [], "drone outputs of a first turn")
     return request
 
 
@@ -294,7 +299,7 @@ def conversation():
     for args, message in (
         (dict(text="   "), "research agent returned an invalid answer"),
         (dict(text="x", cited=["note:00000000000000000003"]), "answer cites a document outside retrieved sources"),
-        (dict(text="x", drone=True), "research drone execution is unavailable"),
+        (dict(text="x", drone=True), "research round limit exceeded"),
     ):
         env.answer(**args)
         env.refused(message, "research", "evidence", "--topic", "ops")

@@ -33,7 +33,8 @@ CONTROLS = {
 }
 UNIT_TESTS = {
     "research": ["admission_compares_every_field_and_the_exact_bound", "promotion_recovery_covers_every_row",
-                 "archive_recovery_and_receipts_fail_closed", "values_keep_the_native_text_shapes"],
+                 "archive_recovery_and_receipts_fail_closed", "values_keep_the_native_text_shapes",
+                 "rounds_stop_at_three_turns_and_two_drones", "batches_of_one_to_four_turns_keep_the_exact_bound"],
     "researchcli": ["five_forms_parse_with_each_pair_once", "parser_diagnostics_keep_their_order"],
 }
 

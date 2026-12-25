@@ -214,7 +214,7 @@ module research_threads {
     nondet who = Set(1, 2).oneOf()
     nondet topicIn = Set(1, 2).oneOf()
     nondet revIn = Set(revision, revision + 1).oneOf()
-    nondet width = Set(1, 2).oneOf()
+    nondet width = Set(1, 2, 3, 4).oneOf()
     ask(who, topicIn, revIn, width)
 
   action stepOther =
@@ -238,7 +238,7 @@ module research_threads {
 
   run askRun = init.then(ask(1, 1, 0, 2)).then(ask(1, 1, 1, 1)).expect(safe)
   run refusalRun = init.then(ask(2, 1, 0, 2)).then(ask(1, 2, 0, 2)).then(ask(1, 1, 5, 2)).then(breakThread).then(ask(1, 1, 1, 2)).expect(safe)
-  run overflowRun = init.then(seedTail(Limit - 2)).then(ask(1, 1, 0, 2)).then(ask(1, 1, 1, 1)).expect(safe)
+  run overflowRun = init.then(seedTail(Limit - 3)).then(ask(1, 1, 0, 4)).then(ask(1, 1, 0, 2)).then(ask(1, 1, 1, 1)).expect(safe)
   run closeRun = init.then(ask(1, 1, 0, 2)).then(closeThread).then(closeThread).then(ask(1, 1, 2, 2)).expect(safe)
   run archivedRun = init.then(archive).then(ask(1, 1, 1, 2)).expect(safe)
   run promoteRun = init.then(plan).then(recover).then(repeatPromote).expect(safe)

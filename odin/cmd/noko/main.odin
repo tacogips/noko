@@ -43,6 +43,7 @@ import description "../../workflowdescription"
 import sessionhandover "../../sessionhandover"
 import sessioncli "../../sessioncli"
 import meshcli "../../meshcli"
+import meshagent "../../meshagent"
 import sessionsnapshot "../../sessionsnapshot"
 import webcli "../../webcli"
 import delegate "../../delegate"
@@ -713,6 +714,7 @@ main :: proc() {
 	// Local mesh administration in a private store; exact `mesh` only.
 	if len(args) >= 2 && args[1] == "mesh" {
 		flowrun.native_ignore_sigpipe()
+		if meshagent.claims(args[2:]) {os.exit(mesh_agent_main(args[3:]))}
 		os.exit(meshcli.process_main(args[2:]))
 	}
 	// One catalog-selected workflow step: exact `call-step` only, before the fallback.
