@@ -1,3 +1,4 @@
+#+test
 package noderun
 
 import fpl "../flowplan"

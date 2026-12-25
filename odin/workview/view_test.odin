@@ -1,3 +1,4 @@
+#+test
 package workview
 
 import wb "../workboard"

@@ -1,3 +1,4 @@
+#+test
 package containerops
 
 import reg "../containerregistry"

@@ -1,3 +1,4 @@
+#+test
 package authlocal
 
 // Native store tests over synthetic records below AUTHUSERS_TEST_ROOT. Token

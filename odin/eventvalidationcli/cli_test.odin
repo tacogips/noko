@@ -1,3 +1,4 @@
+#+test
 package eventvalidationcli
 
 import "core:testing"

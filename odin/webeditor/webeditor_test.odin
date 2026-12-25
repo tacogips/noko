@@ -1,3 +1,4 @@
+#+test
 package webeditor
 
 import "core:testing"

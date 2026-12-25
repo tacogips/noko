@@ -1,3 +1,4 @@
+#+test
 package consolehost
 
 import "core:strings"

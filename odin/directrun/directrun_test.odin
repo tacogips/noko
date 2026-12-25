@@ -1,3 +1,4 @@
+#+test
 package directrun
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package pdfinspect
 
 // Builds tiny PDF files with independently computed xref offsets. Every

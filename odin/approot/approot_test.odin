@@ -1,3 +1,4 @@
+#+test
 package approot
 
 import "core:strings"

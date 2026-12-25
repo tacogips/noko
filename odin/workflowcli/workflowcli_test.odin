@@ -1,3 +1,4 @@
+#+test
 package workflowcli
 
 import "core:testing"

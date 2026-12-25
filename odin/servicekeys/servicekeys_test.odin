@@ -1,3 +1,4 @@
+#+test
 package servicekeys
 
 import "core:testing"

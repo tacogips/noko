@@ -1,3 +1,4 @@
+#+test
 package instanceexecution
 
 import "core:testing"

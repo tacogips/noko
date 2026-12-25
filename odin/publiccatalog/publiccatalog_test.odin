@@ -1,3 +1,4 @@
+#+test
 package publiccatalog
 
 import "core:testing"

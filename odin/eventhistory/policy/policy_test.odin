@@ -1,3 +1,4 @@
+#+test
 package eventpolicy
 
 import "core:testing"

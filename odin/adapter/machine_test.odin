@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // Tests of the pure machine: arithmetic against the Lean equations (T1 to T3,

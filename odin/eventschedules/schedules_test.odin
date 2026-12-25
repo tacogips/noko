@@ -1,3 +1,4 @@
+#+test
 package eventschedules
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package sendcli
 
 import "core:strings"

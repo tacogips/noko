@@ -1,3 +1,4 @@
+#+test
 package memoryrecordcli
 
 import "core:testing"

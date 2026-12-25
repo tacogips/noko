@@ -1,3 +1,4 @@
+#+test
 package specialistcli
 
 import "core:strings"

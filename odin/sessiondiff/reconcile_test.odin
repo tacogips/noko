@@ -1,3 +1,4 @@
+#+test
 package sessiondiff
 
 import "core:testing"

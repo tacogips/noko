@@ -1,3 +1,4 @@
+#+test
 package sessionview
 
 import "core:testing"

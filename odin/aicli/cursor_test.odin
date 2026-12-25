@@ -1,3 +1,4 @@
+#+test
 package aicli
 
 // Argv decisions, refusal rows and the usage line of the standalone Cursor route.

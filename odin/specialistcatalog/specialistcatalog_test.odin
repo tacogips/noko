@@ -1,3 +1,4 @@
+#+test
 package specialistcatalog
 
 // Native cases over real private catalogs below TMPDIR. The gate directory is

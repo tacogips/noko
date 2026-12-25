@@ -1,3 +1,4 @@
+#+test
 package pkgregistry
 
 import "base:runtime"

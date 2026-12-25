@@ -1,3 +1,4 @@
+#+test
 package storagecli
 
 // Host side reply checks, failure classification and rendering tests.

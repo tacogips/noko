@@ -1,3 +1,4 @@
+#+test
 package graphmanagercli
 
 import "core:mem/virtual"

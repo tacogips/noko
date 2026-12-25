@@ -1,3 +1,4 @@
+#+test
 package storage
 
 // Wire, cursor and page tests. See docs/migration/noko-storage-soko.md.

@@ -1,3 +1,4 @@
+#+test
 package pluginexec
 
 import "core:crypto/ed25519"

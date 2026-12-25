@@ -1,3 +1,4 @@
+#+test
 package agentpolicy
 import "core:testing"
 import agent "../../vendor/miko/agent"

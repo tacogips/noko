@@ -1,3 +1,4 @@
+#+test
 package gcsweep
 
 import "core:testing"

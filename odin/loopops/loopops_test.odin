@@ -1,3 +1,4 @@
+#+test
 package loopops
 
 import "core:mem"

@@ -1,3 +1,4 @@
+#+test
 package websettings
 
 import "core:strings"

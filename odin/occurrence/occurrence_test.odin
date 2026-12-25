@@ -1,3 +1,4 @@
+#+test
 package occurrence
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 #+build darwin
 // Lifecycle adapter tests over synthetic inert sources below ./.raven.
 package pluginregistry_local

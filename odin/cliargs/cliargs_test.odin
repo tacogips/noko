@@ -1,3 +1,4 @@
+#+test
 package cliargs
 
 // Native baseline tests for design.md section 8. They run against production

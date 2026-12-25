@@ -1,3 +1,4 @@
+#+test
 package webreads
 
 import "core:testing"

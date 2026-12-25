@@ -1,3 +1,4 @@
+#+test
 package workplan
 
 import wb "../workboard"

@@ -1,3 +1,4 @@
+#+test
 package instancedecision
 
 import "core:testing"

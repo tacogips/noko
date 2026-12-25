@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // The one-shot start callback fires at the first accepted driver event only.

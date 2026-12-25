@@ -1,3 +1,4 @@
+#+test
 package workboard
 
 // Lease rules of delegated tasks, exercised through the public decision with

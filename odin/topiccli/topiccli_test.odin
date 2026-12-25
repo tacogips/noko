@@ -1,3 +1,4 @@
+#+test
 package topiccli
 
 import tp "../topics"

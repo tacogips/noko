@@ -1,3 +1,4 @@
+#+test
 package hookintake_policy
 
 import "core:testing"

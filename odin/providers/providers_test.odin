@@ -1,3 +1,4 @@
+#+test
 package providers
 
 import "core:testing"

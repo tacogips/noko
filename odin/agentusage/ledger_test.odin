@@ -1,3 +1,4 @@
+#+test
 package agentusage
 
 import "core:mem"

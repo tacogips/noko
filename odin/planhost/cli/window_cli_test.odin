@@ -1,3 +1,4 @@
+#+test
 package cli
 
 // Opt-in checked window entries for standalone run and validate. The closed

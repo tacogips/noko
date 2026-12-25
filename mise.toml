@@ -254,6 +254,7 @@ run = [
   "python .agents/skills/odin-package-design/scripts/deps.py odin/runhost --require odin/flowrun --forbid odin/cmd --forbid vendor/raven",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/workflowdescription --require odin/flowplan --forbid vendor --forbid-tests-under odin",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cmd/noko --require odin/runhost --forbid vendor/raven",
+  "python -B scripts/check-test-tags.py",
 ]
 
 [tasks."build:noko"]
@@ -1015,7 +1016,8 @@ depends = ["noko:raven", "verify:packages"]
 shell = ".raven/raven builds run -- sh -e -c"
 run = '''
 set -eu
-test "$(git -C vendor/miko rev-parse HEAD)" = 7d9eb475fe1ce6be7c01b7115326458aa9d8b42c
+# The reviewed Miko revision is the gitlink recorded in the index.
+test "$(git -C vendor/miko rev-parse HEAD)" = "$(git ls-files --stage -- vendor/miko | awk '$1 == 160000 {print $2}')"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/adapter --require vendor/miko/cursor --forbid odin/cliargs --forbid odin/aicli
 python -B "$deps" odin/aicli --require odin/adapter

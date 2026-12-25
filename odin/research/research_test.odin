@@ -1,3 +1,4 @@
+#+test
 package research
 
 import "core:testing"

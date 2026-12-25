@@ -1,3 +1,4 @@
+#+test
 package definitionretention
 
 import "core:testing"

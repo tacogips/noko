@@ -1,3 +1,4 @@
+#+test
 package planhost
 
 // Independent Terra tests (stage `test`): allocation-failure sweep over

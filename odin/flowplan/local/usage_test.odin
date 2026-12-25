@@ -1,3 +1,4 @@
+#+test
 package local
 
 // Usage handoff through the local bridge. A successful recovery substitution

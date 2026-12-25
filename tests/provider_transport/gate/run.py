@@ -48,8 +48,10 @@ def owned_run_dir():
     return run
 
 
-def deps(g, name, entry, *rules, expect=None):
+def deps(g, name, entry, *rules, expect=None, defines=()):
     argv = [sys.executable, "-B", DEPS, entry]
+    for define in defines:
+        argv += ["--define", define]
     for kind, path in rules:
         argv += [f"--{kind}", path]
     g.run(name, argv, expect_fail=expect)
@@ -69,10 +71,12 @@ def dependency_steps(g):
     rules = [("require", HTTP)] + [("forbid", d) for d in FORBIDDEN_DEPS]
     deps(g, "deps/providertransport", "odin/providertransport", *rules)
     for host in UNCHANGED_HOSTS:
-        deps(g, f"deps/host-{host.split('/')[1]}", host, ("forbid", "odin/providertransport"))
+        deps(g, f"deps/host-{host.removeprefix('odin/').replace('/', '-')}", host, ("forbid", "odin/providertransport"))
     deps(g, "deps/public-probe", "tests/provider_transport/gate/public_probe", ("require", "odin/providertransport"), ("require", HTTP),
          ("forbid", "odin/httpturns"), ("forbid", "odin/cmd"))
-    deps(g, "deps/replay-consumer", "tests/provider_transport/consumer", ("require", "odin/providertransport"), ("forbid", "odin/httpturns"))
+    # The consumer drives the trace adapter, which exists only under this define.
+    deps(g, "deps/replay-consumer", "tests/provider_transport/consumer", ("require", "odin/providertransport"), ("forbid", "odin/httpturns"),
+         defines=("PROVIDER_TRANSPORT_TRACE=true",))
     # Negative controls, each must fail on its own named evidence.
     deps(g, "control/deps-missing-require", "odin/providertransport", ("require", "odin/httpturns"), expect=["missing odin/httpturns"])
     deps(g, "control/deps-forbidden-present", "odin/providertransport", ("forbid", HTTP), expect=[f"forbidden {HTTP}"])
@@ -290,7 +294,10 @@ def main():
     env = dict(os.environ)
     for key in ("TMPDIR", "TMP", "TEMP"):
         env[key] = str(scratch)
-    fixture_env = dict(env, HOME=str(scratch / "home"))
+    # Under the private HOME a mise shim for the compiler's clang finds no trust
+    # record. Trust this checkout for these children only.
+    trusted = os.pathsep.join(filter(None, (env.get("MISE_TRUSTED_CONFIG_PATHS"), str(ROOT))))
+    fixture_env = dict(env, HOME=str(scratch / "home"), MISE_TRUSTED_CONFIG_PATHS=trusted)
     print(f"scratch {scratch}\nwork {work}", flush=True)
     g = Gate(logs, env)
     try:

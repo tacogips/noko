@@ -1,3 +1,4 @@
+#+test
 package eventquery
 
 import "core:testing"

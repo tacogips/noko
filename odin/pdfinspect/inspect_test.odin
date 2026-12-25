@@ -1,3 +1,4 @@
+#+test
 package pdfinspect
 
 import "core:mem"

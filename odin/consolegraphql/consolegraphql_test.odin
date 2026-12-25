@@ -1,3 +1,4 @@
+#+test
 package consolegraphql
 
 import "core:testing"

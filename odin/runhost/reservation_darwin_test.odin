@@ -1,3 +1,4 @@
+#+test
 package runhost
 
 import "core:sys/posix"

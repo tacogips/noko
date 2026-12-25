@@ -1,3 +1,4 @@
+#+test
 package loopbaseline
 
 import "core:testing"

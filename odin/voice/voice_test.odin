@@ -1,3 +1,4 @@
+#+test
 package voice
 
 import "core:mem"

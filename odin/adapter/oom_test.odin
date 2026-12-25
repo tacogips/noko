@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // Review round 3, finding F6 (design.md section 6, decision D4a). Miko's core

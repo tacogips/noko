@@ -1,3 +1,4 @@
+#+test
 package servingadmission
 
 import "core:testing"

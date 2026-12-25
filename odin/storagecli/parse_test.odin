@@ -1,3 +1,4 @@
+#+test
 package storagecli
 
 // Argument parsing tests. See docs/migration/noko-storage-soko.md.

@@ -1,3 +1,4 @@
+#+test
 package worker
 
 import "core:testing"

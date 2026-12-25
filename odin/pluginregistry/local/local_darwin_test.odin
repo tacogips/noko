@@ -1,3 +1,4 @@
+#+test
 #+build darwin
 // Adapter tests over synthetic private stores below ./.raven. The fixture
 // bytes are literals, never the output of the production codec.

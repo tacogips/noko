@@ -1,3 +1,4 @@
+#+test
 package eventsserve
 
 import "core:strings"

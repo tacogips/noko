@@ -1,3 +1,4 @@
+#+test
 package specialist
 
 import "core:strings"

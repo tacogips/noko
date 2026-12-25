@@ -1,3 +1,4 @@
+#+test
 package flowusage
 
 import "core:mem"

@@ -1,3 +1,4 @@
+#+test
 package modelargs
 
 import "core:strings"

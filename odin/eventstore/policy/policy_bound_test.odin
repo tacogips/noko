@@ -1,3 +1,4 @@
+#+test
 package eventstore_policy
 
 // Pure tests of the version 2 decisions: binding grammar, the queue and

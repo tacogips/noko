@@ -1,3 +1,4 @@
+#+test
 package pkgpublish
 
 import "core:testing"

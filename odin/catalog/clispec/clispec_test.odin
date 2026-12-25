@@ -1,3 +1,4 @@
+#+test
 package clispec
 
 import "core:strings"

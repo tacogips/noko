@@ -1,3 +1,4 @@
+#+test
 package sessionmutations
 
 import "core:testing"

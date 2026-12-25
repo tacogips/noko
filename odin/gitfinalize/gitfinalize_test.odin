@@ -1,3 +1,4 @@
+#+test
 package gitfinalize
 
 import "core:testing"

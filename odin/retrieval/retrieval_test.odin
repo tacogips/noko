@@ -1,3 +1,4 @@
+#+test
 package retrieval
 
 // Pure tests: literal representation, display bounds, eligibility and the

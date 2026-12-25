@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // Pure admission, grant ownership and route identity of the standalone Cursor

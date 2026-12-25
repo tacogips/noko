@@ -1,3 +1,4 @@
+#+test
 package weblocal
 
 // Native tests over synthetic records below WEB_AUTH_TEST_ROOT with a synthetic

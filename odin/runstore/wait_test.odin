@@ -1,3 +1,4 @@
+#+test
 package runstore
 
 // Wire tags and canonical slots of the durable question records. Semantic

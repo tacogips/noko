@@ -1,3 +1,4 @@
+#+test
 package routine
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package hookintake
 
 import "core:crypto/hmac"

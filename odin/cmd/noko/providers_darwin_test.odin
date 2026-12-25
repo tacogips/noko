@@ -1,3 +1,4 @@
+#+test
 package main
 
 // Production validation of the provider GraphQL root without a socket: the

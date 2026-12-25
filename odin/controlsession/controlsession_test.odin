@@ -1,3 +1,4 @@
+#+test
 package controlsession
 
 import "core:testing"

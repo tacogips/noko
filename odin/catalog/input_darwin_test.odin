@@ -1,3 +1,4 @@
+#+test
 #+build darwin
 package catalog
 import "core:testing"

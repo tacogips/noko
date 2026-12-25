@@ -1,3 +1,4 @@
+#+test
 package cli
 
 import "core:mem"

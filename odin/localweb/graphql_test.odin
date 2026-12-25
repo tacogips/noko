@@ -1,3 +1,4 @@
+#+test
 package localweb
 
 import "core:testing"

@@ -1,3 +1,4 @@
+#+test
 package adapter
 
 // Admission (design.md section 5): one case per row, each otherwise valid, plus
