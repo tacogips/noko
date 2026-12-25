@@ -4,8 +4,12 @@ Each action names one real operation and its required outcome. An integer is a
 CLI exit status or an HTTP status. "refused" is a GraphQL error reply with no data.
 These IDs name current native journeys. They do not claim legacy equivalence.
 """
+import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
-MODES = ("debug", "speed")
+MODES = check_modes.select(("debug", "speed"))
 REFUSED = "refused"
 
 CONTRACT = {

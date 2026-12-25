@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/knowledge"
@@ -89,7 +91,7 @@ def main():
     run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
     # Unit tests of the pure package, checked and speed modes, bad memory fatal.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mode}"])
@@ -113,7 +115,7 @@ def main():
         os.chmod(private, 0o700)
         return binary, private
 
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary, private = consumer(mode, extra, "consumer-" + mode)
         out = run("consumer-run-" + mode, [binary, private])
         require("knowledge consumer ok" in out, "consumer did not finish")
@@ -151,11 +153,11 @@ def main():
 
     # Replay against the real implementation; clean first, then each control.
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, (_, _, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:KNOWLEDGE_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:

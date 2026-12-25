@@ -13,6 +13,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/topic_policy"
@@ -80,7 +82,7 @@ def main():
     require("sorryAx" not in proof, "proof depends on sorryAx")
 
     strict = ["-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for name, package in (("domain", "odin/topics"), ("codec", "odin/topics/store"), ("command", "odin/topiccli")):
             run(f"{name}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}", "-debug", *strict,
                                    f"-out:{work}/{name}-{mode}"])
@@ -108,9 +110,9 @@ def main():
 
     env = {"RAVEN_RUN_DIR": str(work)}
     clean, mutated = work / "replay-clean", work / "replay-mutant"
-    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
-    run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", "-o:speed",
+    run("replay-build-mutant", ["odin", "build", TESTS / "replay", "-vet", check_modes.tool(),
                                 f"-define:TOPICS_MUTANT={MUTANT}", f"-out:{mutated}"])
     failing = next((t for t in traces if t.name.startswith("retention_run")), None)
     require(failing is not None, "no retention trace")
@@ -123,7 +125,7 @@ def main():
     run("minimized-clean", [clean, minimized], env=env)
     run("replay-clean-final", [clean, *traces], env=env)
 
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary, driver = work / f"noko-{mode}", work / f"driver-{mode}"
         run(f"noko-build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,topiccli,topics,topicstore",
                                    f"-o:{mode}", *extra, f"-out:{binary}"])

@@ -27,6 +27,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -134,7 +136,7 @@ for banned in ("sorry", "axiom", "native_decide", "admit"):
     require(re.search(rf"\b{banned}\b", lean) is None, f"Delivery.lean uses {banned}")
 
 # 4. Native tests in both optimization modes over a private store directory.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     run(f"unit-policy-{mode}", ["odin", "test", "odin/eventstore/policy", "-vet", f"-o:{mode}", ATTR,
                                 "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                 f"-out:{RUN}/unit-policy-{mode}"])
@@ -168,14 +170,14 @@ NAMED = ["happy", "conflict", "overlap", "gap", "wrong_authority", "pending_ack"
 MUTANTS = ["wrong_token_ack", "premature_cursor", "allow_overlap", "uncertain_reissue", "unchecked_evidence"]
 VET = ["-vet", "-vet-packages:main,eventstore_policy", ATTR]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/eventstore/policy/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/eventstore/policy/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for m in MUTANTS:
             mexe = RUN / f"replay-{m}"
-            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventstore/policy/replay", *VET,
+            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventstore/policy/replay", *check_modes.plain(), *VET,
                                               f"-define:LEDGER_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
@@ -186,8 +188,8 @@ if built:
 
 # 7. Real executables, link check and CLI fixtures.
 builds = {}
-for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]),
-                    ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"])):
+for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]),
+                    ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"]))):
     out = RUN / f"noko-{name}"
     ok, _ = run(f"build-noko-{name}", ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator,eventstore",
                                        *flags, ATTR, f"-out:{out}"])
@@ -198,15 +200,15 @@ for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]),
             print(f"ok   link-{name}: pinned SQLite, no system library", flush=True)
         except AssertionError as exc:
             require(False, f"link-{name}: {exc}")
-if len(builds) == 3:
-    run("cli-fixtures", ["python", "-B", "tests/event_delivery/check.py", builds["debug"], builds["speed"], builds["fault"]])
+if len(builds) == len(check_modes.select(("debug", "speed", "fault"))):
+    run("cli-fixtures", ["python", "-B", "tests/event_delivery/check.py", builds["debug"], check_modes.path(builds, "speed"), builds["fault"]])
 else:
     require(False, "a noko build failed, so the CLI fixtures did not run")
 
 # 8. Public consumer.
 run("deps-consumer", ["python", "-B", DEPS, "tests/eventstore_consumer", "--require", "odin/eventstore",
                       "--forbid", "odin/runhost", "--forbid", "odin/runstore"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe_c = RUN / f"consumer-{mode}"
     ok, _ = run(f"consumer-{mode}", ["odin", "build", "tests/eventstore_consumer", "-vet", "-vet-packages:main", f"-o:{mode}",
                                      f"-out:{exe_c}"])

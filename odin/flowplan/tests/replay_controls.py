@@ -5,6 +5,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parents[1]
 ROOT = SOURCE.parents[1]
@@ -84,7 +86,7 @@ def main(directory):
             path.write_text(original.replace(old, new) if stage == "mutant" else original)
             prefix = name + "-" + stage
             runner = work / prefix
-            code, _ = run(["odin", "build", str(base / "replay"), "-vet", "-out:" + str(runner)],
+            code, _ = run(["odin", "build", str(base / "replay"), *check_modes.plain(), "-vet", "-out:" + str(runner)],
                           work / (prefix + ".build.log"))
             require(code == 0, "build failed " + prefix)
             code, output = run([str(runner), str(witness)], work / (prefix + ".log"))

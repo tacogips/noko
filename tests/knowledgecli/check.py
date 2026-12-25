@@ -21,6 +21,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/knowledgecli"
@@ -112,7 +114,7 @@ def main():
 
     # Unit tests of the operator: checked and speed modes, bad memory fatal.
     unit_tmp = private("unit-tmp")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"],
             env={"TMPDIR": str(unit_tmp)})
@@ -125,7 +127,7 @@ def main():
         require(test in text, f"control {mutant} did not fail {test}")
 
     # Separate API consumer on real files, debug and speed builds.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"consumer-{mode}"
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,knowledgecli",
                                        f"-o:{mode}", *extra, f"-out:{binary}"])
@@ -156,11 +158,11 @@ def main():
     # Replay against the compiled operator; clean first, then each control.
     clean = work / "replay-clean"
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:KNOWLEDGECLI_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -184,7 +186,7 @@ def main():
 
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli"
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])

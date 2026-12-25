@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = "tests/graphql_public_config"
@@ -21,7 +23,7 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = f"{HERE}/public_config.qnt"
 PROOFS = [f"{HERE}/PublicConfig.lean", "odin/modelcatalog/proofs/ModelCatalog.lean"]
 REPLAY = f"{HERE}/replay"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 TESTS = {
     "odin/localweb": ("localweb", ["graphql_field_authority_names_one_field",
                                    "graphql_composite_spends_each_decision_once"]),
@@ -114,7 +116,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
     tree = work / "mutant"
@@ -126,7 +128,7 @@ def main():
         sys.exit("the mutant no longer names one production decision")
     source.write_text(text.replace(MUTANT_OLD, MUTANT_NEW))
     exe = work / "replay-mutant"
-    run("mutant-build", ["odin", "build", tree / REPLAY, f"-out:{exe}"])
+    run("mutant-build", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
     trace = traces / f"{MUTANT_WITNESS}_run.itf.json"
     output = run("mutant", [exe, trace], fails=True)
     if f"MISMATCH {trace} row {MUTANT_ROW}:" not in output:
@@ -137,7 +139,7 @@ def main():
     run("noko-checked", ["odin", "build", "odin/cmd/noko", "-vet", VET_PACKAGES, "-debug", f"-out:{checked}"])
     fixtures = work / "cli"
     fixtures.mkdir()
-    print(run("cli", ["python", "-B", f"{HERE}/cli.py", fixtures, checked, ROOT / ".raven/bin/noko"]), end="")
+    print(run("cli", ["python", "-B", f"{HERE}/cli.py", fixtures, checked, check_modes.noko()]), end="")
     print("graphql-public-config gate ok; logs", logs)
 
 

@@ -20,6 +20,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/connectors/gmail"
@@ -172,7 +174,7 @@ def main():
     # Unit tests, both configurations and modes, bad memory fatal, exact counts.
     flags = ["-vet", "-debug", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for config, extra in (("shipping", []), ("fixture", ["-define:GMAIL_FIXTURE=true"])):
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             text = run(f"unit-{config}-{mode}", ["odin", "test", PKG, *flags, f"-o:{mode}", *extra,
                                                  f"-out:{work}/unit-{config}-{mode}"])
             match = re.search(r"Finished (\d+) tests?", text)
@@ -189,7 +191,7 @@ def main():
     run("negative-typed-ok", ["odin", "check", TESTS / "negative/typed_ok.odin", "-file", "-vet"])
     text = run("negative-fixture-off", ["odin", "check", TESTS / "driver", "-vet"], expect_fail=True)
     require("GMAIL_FIXTURE" in text, "the driver compiled without the fixture switch")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / f"consumer-{mode}"
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main", f"-o:{mode}", f"-out:{binary}"])
         require("gmail consumer ok" in run("consumer-run-" + mode, [binary]), "consumer did not finish")
@@ -216,11 +218,11 @@ def main():
 
     # Replay through the production decisions: clean first, then each seeded defect, clean last.
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
     for mutant, (_, field) in MUTANTS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:GMAIL_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -244,7 +246,7 @@ def main():
     # Real processes. The shipping noko and the fixture driver in checked and speed builds.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli,topiccli"
     marker = b"synthetic-bearer-token"
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         noko = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{noko}"])

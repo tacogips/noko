@@ -14,6 +14,8 @@ import check_barrier
 import check_private_fanout
 import check_consumer
 import check_link
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 
 def main():
@@ -22,11 +24,11 @@ def main():
         check_retry.run(root, Path(scratch))
         check_consumer.run(root, Path(scratch))
         binary = Path(scratch) / 'noko'
-        build = subprocess.run(['odin', 'build', 'odin/cmd/noko', '-out:' + str(binary)], cwd=root, check=False)
+        build = subprocess.run(['odin', 'build', 'odin/cmd/noko', *check_modes.plain(), '-out:' + str(binary)], cwd=root, check=False)
         if build.returncode:
             return build.returncode
         durability = Path(scratch) / 'noko-durability'
-        build = subprocess.run(['odin', 'build', 'odin/cmd/noko', '-define:NOKO_CATALOG_DURABILITY_PROBE=true', '-out:' + str(durability)], cwd=root, check=False)
+        build = subprocess.run(['odin', 'build', 'odin/cmd/noko', *check_modes.plain(), '-define:NOKO_CATALOG_DURABILITY_PROBE=true', '-out:' + str(durability)], cwd=root, check=False)
         if build.returncode:
             return build.returncode
         for built in (binary, durability):
@@ -37,7 +39,7 @@ def main():
         check_server.run(binary)
         check_private_fanout.main(binary)
         probe = Path(scratch) / 'noko-probe'
-        build = subprocess.run(['odin', 'build', 'odin/cmd/noko', '-define:NOKO_CATALOG_PROBE=true', '-out:' + str(probe)], cwd=root, check=False)
+        build = subprocess.run(['odin', 'build', 'odin/cmd/noko', *check_modes.plain(), '-define:NOKO_CATALOG_PROBE=true', '-out:' + str(probe)], cwd=root, check=False)
         if build.returncode:
             return build.returncode
         check_link.check(probe, root)

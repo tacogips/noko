@@ -5,6 +5,7 @@
 # Exit status is that of the first failing step.
 # Log: .raven/storage-soko/s3/check.log (complete, includes the build)
 set -eu
+. scripts/check-modes.sh
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
 repo=$(CDPATH= cd -- "$here/../../.." && pwd -P)
@@ -23,7 +24,7 @@ unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY
 status=0
 {
 	echo "build: $out/s3-exercise"
-	mise exec -- odin build tests/storage_soko/s3 -vet -vet-packages:main -out:"$out/s3-exercise"
+	mise exec -- odin build tests/storage_soko/s3 $check_plain -vet -vet-packages:main -out:"$out/s3-exercise"
 	echo "run: fixture"
 	python3 -I -B tests/storage_soko/s3/fixture.py "$out/s3-exercise"
 } >"$log" 2>&1 || status=$?

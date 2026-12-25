@@ -67,6 +67,8 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 sys.dont_write_bytecode = True
 USAGE = "usage: process_check.py DEBUG SPEED DRIVER (three distinct absolute paths)"
@@ -1267,14 +1269,14 @@ def scenario_fingerprint_swap(run, label, binary, driver):
 def main(argv):
     if not __debug__:
         raise SystemExit("assertions are required")
-    if len(argv) != 4 or not all(os.path.isabs(a) for a in argv[1:]):
+    if len(argv) != 4 or not all(os.path.isabs(a) for a in argv[1:] if a) or not (argv[1] and argv[3]):
         raise SystemExit(USAGE)
-    debug, speed, driver = (str(Path(a).resolve(strict=True)) for a in argv[1:])
+    debug, speed, driver = (str(Path(a).resolve(strict=True)) if a else "" for a in argv[1:])
     if len({debug, speed, driver}) != 3:
         raise SystemExit("DEBUG, SPEED and DRIVER must be three different binaries")
     run = scratch_root()
     try:
-        for label, binary in (("debug", debug), ("speed", speed)):
+        for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
             for name, fn in (("happy", scenario_happy), ("tamper", scenario_tamper), ("denials", scenario_denials),
                              ("misuse", scenario_misuse), ("blocked", scenario_blocked),
                              ("fingerprint", scenario_fingerprint),

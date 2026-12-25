@@ -21,6 +21,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/board_operations"
@@ -104,7 +106,7 @@ def proofs(g):
 def native(g):
     flags = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
     for package in ("workboard", "workplan", "workview", "workcli"):
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             g.run(f"native-{package}-{mode}", ["odin", "test", ROOT / "odin" / package, *flags, f"-o:{mode}",
                                                f"-out:{g.work}/native-{package}-{mode}"])
     text = g.run("native-control", ["odin", "test", BOARD, "-vet", "-o:none", f"-define:WORKBOARD_MUTANT={MUTANT}",
@@ -131,12 +133,12 @@ def model(g):
 
     scratch = {"RAVEN_RUN_DIR": str(g.work)}
     binaries = {}
-    for label, flags in (("clean-none", ["-o:none"]), ("clean-speed", ["-o:speed"]),
-                         ("mutant", ["-o:speed", f"-define:WORKBOARD_MUTANT={MUTANT}"])):
+    for label, flags in check_modes.select((("clean-none", ["-o:none"]), ("clean-speed", ["-o:speed"]),
+                         ("mutant", [check_modes.tool(), f"-define:WORKBOARD_MUTANT={MUTANT}"]))):
         binaries[label] = g.work / ("replay-" + label)
         g.run("replay-build-" + label, ["odin", "build", TESTS / "replay", "-vet", *flags,
                                         f"-out:{binaries[label]}"])
-    for label in ("clean-none", "clean-speed"):
+    for label in check_modes.select(("clean-none", "clean-speed")):
         g.run("replay-" + label, [binaries[label], *traces, regression], env=scratch)
 
     mutant = binaries["mutant"]
@@ -156,7 +158,7 @@ def model(g):
     g.run("shrink", [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
           env={"RAVEN_RUNNER_BIN": str(mutant), **scratch})
     g.run("minimized-mutant-fails", [mutant, minimized], expect_fail=True, env=scratch)
-    g.run("minimized-clean", [binaries["clean-speed"], minimized], env=scratch)
+    g.run("minimized-clean", [binaries[f"clean-{check_modes.last()}"], minimized], env=scratch)
     g.summary["replay"] = {"witnesses": WITNESSES, "seeds": SEEDS, "steps": STEPS, "failing": failing.name}
 
 

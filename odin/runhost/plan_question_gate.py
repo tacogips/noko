@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin" / "runstate"))
 sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 import wait_check as h  # stage, expect_failure, note, mirror and result log
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 PKG = ROOT / "odin" / "runhost"
 MODEL = PKG / "plan_questions.qnt"
@@ -112,7 +114,7 @@ def replay(name, binary, traces):
 
 def stage_replay(traces):
     ok = True
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out = h.WORK / f"replay-{mode}"
         if not h.stage(f"replay-build-{mode}", build(ROOT, out, mode)):
             ok = False

@@ -26,6 +26,9 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from common import DEPS, FORBIDDEN_DEPS, MODES, PT, RAVEN, ROOT, UNCHANGED_HOSTS, Gate, need_env  # noqa: E402
 import evidence  # noqa: E402
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 VET = "-vet"
 NOKO_VET = "-vet-packages:main,aicli,httpturns,pdfcli,flowgraph,flowapi,flowrun,operator"
@@ -85,8 +88,7 @@ def dependency_steps(g):
 def native_tests(g, work):
     for mode in MODES:
         argv = ["odin", "test", "odin/providertransport", VET, "-define:ODIN_TEST_THREADS=1", BAD_MEMORY_FATAL, "-out:" + str(work / f"pt-test-{mode}")]
-        if mode == "speed":
-            argv.insert(4, "-o:speed")
+        argv[4:4] = check_modes.plain() if mode == "none" else [check_modes.tool()]
         g.run(f"native/test-{mode}", argv)
 
 
@@ -261,7 +263,8 @@ def noko_steps(g, work, public, fixture_env):
     if len(bins) == len(MODES):
         cli = work / "cli"
         cli.mkdir()
-        argv = [sys.executable, "-B", PT / "cli_check.py", "--binary", bins["none"], "--binary", bins["speed"], "--work", cli]
+        optimized = ["--binary", check_modes.path(bins, "speed")] if check_modes.release() else []
+        argv = [sys.executable, "-B", PT / "cli_check.py", "--binary", bins["none"], *optimized, "--work", cli]
         g.run("cli/nonactivation", argv, env=cli_env(fixture_env))
         g.run("control/cli-missing-binary", [sys.executable, "-B", PT / "cli_check.py", "--binary", work / "absent" / "noko", "--work", work / "cli-control"],
               env=cli_env(fixture_env), expect_fail=["missing or non-executable noko binary"])

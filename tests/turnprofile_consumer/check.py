@@ -6,11 +6,13 @@ caller owns. Reads no network, environment secret or user file.
 from pathlib import Path
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 out = Path(sys.argv[1]).resolve()
 out.mkdir(parents=True, exist_ok=True)
 failed = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     binary = out / f"turnprofile-consumer-{mode}"
     build = subprocess.run(
         ["odin", "build", "tests/turnprofile_consumer", "-vet", f"-o:{mode}", f"-out:{binary}"],

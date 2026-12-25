@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
@@ -24,7 +26,7 @@ PROOF = f"{PACKAGE}/proofs/PublicConsole.lean"
 REPLAY = f"{PACKAGE}/replay"
 SOURCE = f"{PACKAGE}/publicconsole.odin"
 CLI = "tests/graphql_public_console/cli.py"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 VET_PACKAGES = "-vet-packages:main,webcli,webhost,localweb,webgraphql,webdispatch,consolegraphql,publicconsole"
 RUNS = ["inventory", "refusal", "storeFailure", "noSources", "drift", "overflow"]
 # name -> (production text, mutated text, witness that must diverge at row 1)
@@ -138,7 +140,7 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
     for name, (old, new, witness) in MUTANTS.items():
@@ -152,7 +154,7 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         source.write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", tree / REPLAY, f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{exe}"])
         trace = traces / f"{witness}_run.itf.json"
         output = run(f"mutant-{name}", [exe, trace], fails=True)
         if f"MISMATCH {trace} row 1:" not in output:

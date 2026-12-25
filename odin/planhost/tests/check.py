@@ -32,6 +32,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 BASE = ROOT / ".raven" / "noko-planhost"
 BASE.mkdir(parents=True, exist_ok=True)
@@ -224,7 +226,7 @@ def differential():
     say(f"planhost checks: run directory {RUN}")
     say(f"temporary directory {PRIVATE}")
     binaries = {}
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         b = RUN / f"noko-{mode}"
         # Optimizing the full CLI can take longer than a single CLI probe.
         code, _, err = run_logged(
@@ -242,7 +244,7 @@ def differential():
         if not ready:
             return summary()
         binaries[mode] = b
-    binp = binaries["speed"]
+    binp = binaries[check_modes.last("debug")]
 
     fanout_path = ROOT / "examples/workflows/fanout.json"
     fanout = fanout_path.read_bytes()
@@ -269,8 +271,9 @@ def differential():
     cli(binp, "workflow-help-preserved", ["workflow", "--help"], 0,
         b"usage: noko workflow inspect FILE\nInspect local JSON topology only. Does not validate executability.\n", b"")
     # The debug binary agrees on the headline surfaces.
-    cli(binaries["debug"], "validate-debug", ["workflow", "validate", "--file", fan], 0, validate_line, b"")
-    cli(binaries["debug"], "run-debug", ["workflow", "run", fan], 0, b'["left","right"]\n', b"")
+    if len(binaries) > 1:
+        cli(binaries["debug"], "validate-debug", ["workflow", "validate", "--file", fan], 0, validate_line, b"")
+        cli(binaries["debug"], "run-debug", ["workflow", "run", fan], 0, b'["left","right"]\n', b"")
 
 
     # F2: concurrency 3. Offset is the byte position of the value 3.

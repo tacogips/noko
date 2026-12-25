@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "consoleview"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -126,7 +128,7 @@ for hole in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_
 
 # 4. Unit tests in both modes with exact counts.
 for package, count in TESTS.items():
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         ok, text = run(f"unit-{package}-{mode}", ["odin", "test", f"odin/{package}", "-vet", f"-o:{mode}",
                                                   "-define:ODIN_TEST_THREADS=1",
                                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
@@ -156,7 +158,7 @@ if ok:
 # 6. Replay through production from a separate package.
 def build_replay(label, mutant=None):
     exe = RUN / f"replay-{label}"
-    cmd = ["odin", "build", "odin/consoleview/replay", "-vet",
+    cmd = ["odin", "build", "odin/consoleview/replay", *check_modes.plain(), "-vet",
            "-vet-packages:main,consoleview,consolehost,servingadmission", f"-out:{exe}"]
     if mutant:
         cmd.append(f"-define:CV_MUTANT={mutant}")

@@ -9,6 +9,8 @@ ROOT = Path.cwd()
 PACKAGE = ROOT / "odin/runstore"
 sys.path.insert(0, str(ROOT / "odin/runhost"))
 from scratch import active_run, fixture_cwd
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 CASES = [
     ("types.odin", "expected.revision != actual.revision || expected.digest != actual.digest",
      "expected.digest != actual.digest", "head_comparison_precedence"),
@@ -46,13 +48,13 @@ def verify(folder, trace):
             name = f"{test}-{phase}"
             exe = binaries / name
             if test == "recovery_fence":
-                subprocess.run(["odin", "build", pkg / "replay", "-vet", f"-out:{exe}"],
+                subprocess.run(["odin", "build", pkg / "replay", *check_modes.plain(), "-vet", f"-out:{exe}"],
                                check=True, timeout=180)
                 cmd = [exe, trace]
                 expected = "step 5 action takeover kind ACTION_REJECTED"
                 success = "Replayed 1 trace"
             else:
-                cmd = ["odin", "test", pkg, "-vet", "-define:ODIN_TEST_THREADS=1",
+                cmd = ["odin", "test", pkg, *check_modes.plain(), "-vet", "-define:ODIN_TEST_THREADS=1",
                        f"-define:ODIN_TEST_NAMES=runstore.{test}", f"-out:{exe}"]
                 expected = f"runstore.{test}"
                 success = "The test was successful"

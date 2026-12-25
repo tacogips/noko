@@ -15,6 +15,8 @@ from pathlib import Path
 import subprocess
 import sys
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "rerunevidence"
@@ -97,7 +99,7 @@ def stages(root, scratch, run, require):
 
     # 2. Production replay of the named, retained and simulated traces.
     exe = scratch / "replay"
-    built, _ = run("replay-build", ["odin", "build", "odin/rerunevidence/replay", *VET, f"-out:{exe}"])
+    built, _ = run("replay-build", ["odin", "build", "odin/rerunevidence/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
     if not built:
         return
     named = {n: traces / f"{n}_run.itf.json" for n in NAMED}
@@ -117,7 +119,7 @@ def stages(root, scratch, run, require):
     # 3. Targeted mutants. Each must be rejected at its intended field only for its own trace.
     for name, trace, field in MUTANTS:
         mexe = scratch / f"replay-{name}"
-        built_m, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/rerunevidence/replay", *VET,
+        built_m, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/rerunevidence/replay", *check_modes.plain(), *VET,
                                                  f"-define:RE_MUTANT={name}", f"-out:{mexe}"])
         if not built_m:
             continue

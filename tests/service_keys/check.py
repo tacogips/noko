@@ -27,6 +27,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -636,7 +638,7 @@ def secret_scan():
               "a verifier reached an output stream")
 
 
-for label, binary, driver in (("debug", sys.argv[1], sys.argv[3]), ("speed", sys.argv[2], sys.argv[4])):
+for label, binary, driver in check_modes.given((("debug", sys.argv[1], sys.argv[3]), ("speed", sys.argv[2], sys.argv[4]))):
     binary, driver = Path(binary).resolve(strict=True), Path(driver).resolve(strict=True)
     suite = private_dir(RUN, label)
     for part in (lambda: operator_checks(binary, suite), lambda: crash_checks(binary, driver, suite),

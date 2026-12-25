@@ -14,6 +14,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 CATALOG = ROOT / "odin/connectors/catalog"
@@ -177,7 +179,7 @@ def main():
 
     # ---- unit tests, both modes, bad memory fatal ------------------------------------------------------------------
     unit = ["-vet", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for label, package in (("catalog", CATALOG), ("host", HOST)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, *unit, f"-o:{mode}", f"-out:{work}/unit-{label}-{mode}"])
     run("unit-host-faults", ["odin", "test", HOST, *unit, "-o:none", "-define:HOST_FAULTS=true", f"-out:{work}/unit-host-faults"])
@@ -187,7 +189,7 @@ def main():
         require(any(test in text for test in tests), f"control {mutant} did not fail any of {tests}")
 
     # ---- independent consumer and private-symbol compile controls ---------------------------------------------------
-    for label, extra, mode in (("none", ["-debug"], "none"), ("speed", [], "speed")):
+    for label, extra, mode in check_modes.select((("none", ["-debug"], "none"), ("speed", [], "speed"))):
         binary = work / ("consumer-" + label)
         run("consumer-build-" + label, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,connector_host,connector_catalog",
                                         f"-o:{mode}", *extra, f"-out:{binary}"])
@@ -226,11 +228,11 @@ def main():
 
     # ---- replay through production decisions; every control fails on its field ----------------------------------------------
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", HOST / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", HOST / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, field in REPLAY_CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", HOST / "replay", "-vet", "-o:speed", f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
+        run("replay-build-" + mutant, ["odin", "build", HOST / "replay", "-vet", check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces[:witness_count]:
             log = evidence / f"control-{mutant}-{trace.stem}.log"
@@ -252,12 +254,12 @@ def main():
 
     # ---- the shipped command, from an isolated cwd and HOME: three binaries ---------------------------------------------------
     binaries = {}
-    for label, mode, extra in (("none", "none", ["-debug"]), ("speed", "speed", [])):
+    for label, mode, extra in check_modes.select((("none", "none", ["-debug"]), ("speed", "speed", []))):
         binary = work / ("noko-" + label)
         run("noko-build-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", *extra, f"-out:{binary}"])
         binaries[label] = binary
-    shipped = ROOT / ".raven/bin/noko"
-    require(shipped.exists(), "build:noko has not produced .raven/bin/noko")
+    shipped = check_modes.noko()
+    require(shipped.exists(), f"build:noko-check has not produced {shipped.relative_to(ROOT)}")
     binaries["shipped"] = shipped
     for label, binary in binaries.items():
         with (evidence / f"cli-{label}.log").open("x") as log:
@@ -269,7 +271,7 @@ def main():
     # ---- a seeded defect must break the shipped command ----------------------------------------------------------------------
     for mutant, needle in (("drop_owner", "wrong_owner"), ("drop_generation", "stale"), ("equal_expiry", "expired")):
         binary = work / ("noko-" + mutant)
-        run("noko-build-" + mutant, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, "-o:speed", f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
+        run("noko-build-" + mutant, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
         with (evidence / f"cli-control-{mutant}.log").open("x") as log:
             fails = cli_oracle.suite(binary, work, "ctl-" + mutant, log=log)
         require(fails, f"control {mutant} did not break the CLI oracle")
@@ -277,9 +279,9 @@ def main():
     # ---- pristine reruns after every control ---------------------------------------------------------------------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
     for label, package in (("catalog", CATALOG), ("host", HOST)):
-        run(f"unit-{label}-final", ["odin", "test", package, *unit, "-o:speed", f"-out:{work}/unit-{label}-final"])
+        run(f"unit-{label}-final", ["odin", "test", package, *unit, check_modes.tool(), f"-out:{work}/unit-{label}-final"])
     with (evidence / "cli-final.log").open("x") as log:
-        fails = cli_oracle.suite(binaries["speed"], work, "final", log=log)
+        fails = cli_oracle.suite(binaries[check_modes.last()], work, "final", log=log)
     require(not fails, "pristine CLI rerun failed:\n" + "\n".join(fails[:12]))
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
     (evidence / "summary.json").write_text(json.dumps(summary, indent=2))

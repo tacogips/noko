@@ -12,6 +12,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "odin" / "containerops"
@@ -88,7 +91,7 @@ def native():
     names = ",".join(f"main.{name}" for name in HOST_TESTS)
     suites = [("odin/containerops", PURE_TESTS, ["-vet"]),
               ("odin/cmd/noko", len(HOST_TESTS), ["-vet", "-vet-packages:main", f"-define:ODIN_TEST_NAMES={names}"])]
-    for mode in ["none", "speed"]:
+    for mode in check_modes.select(["none", "speed"]):
         for index, (package, count, extra) in enumerate(suites):
             _, log = run("odin", "test", package, f"-o:{mode}", *extra, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                          "-define:ODIN_TEST_THREADS=1", f"-out:{WORK / f'test-{index}-{mode}'}")
@@ -96,7 +99,7 @@ def native():
 
 
 def build_replay(tree, out):
-    run("odin", "build", tree / "odin" / "containerops" / "replay", "-vet", f"-out:{out}")
+    run("odin", "build", tree / "odin" / "containerops" / "replay", "-vet", *check_modes.plain(), f"-out:{out}")
 
 
 def model():
@@ -151,7 +154,7 @@ def model():
 
 
 def cli():
-    for mode in ["-debug", "-o:speed"]:
+    for mode in check_modes.select(["-debug", "-o:speed"]):
         tag = mode.lstrip("-").replace(":", "-")
         noko = WORK / f"noko-{tag}"
         run("odin", "build", "odin/cmd/noko", "-vet",

@@ -12,6 +12,8 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 work = Path(sys.argv[1])
 
@@ -55,7 +57,7 @@ for trace in traces:
 
 for mutant, name, field in ACCESS_MUTANTS:
     built = subprocess.run(
-        ["odin", "build", "odin/routine/replay", "-vet", "-vet-packages:main,routine",
+        ["odin", "build", "odin/routine/replay", *check_modes.plain(), "-vet", "-vet-packages:main,routine",
          f"-define:ROUTINE_MUTANT={mutant}", f"-out:{(work / f'routine-replay-{mutant}').resolve()}"],
         cwd=Path(__file__).resolve().parents[2], text=True, capture_output=True, timeout=600)
     require(built.returncode == 0, f"The {mutant} mutant did not build\n{built.stdout}{built.stderr}")

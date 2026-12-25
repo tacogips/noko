@@ -52,6 +52,8 @@ REPLAY = PKG / "replay"
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 sys.path.insert(0, str(ROOT / "scripts"))
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 SEEDS = (12345, 20260)
 RANDOM_TRACES = 200
@@ -339,7 +341,7 @@ class Gate:
 
     def build(self, name, source, mode, out_dir):
         exe = Path(out_dir) / name
-        flags = ["-debug"] if mode == "debug" else ["-o:speed"]
+        flags = ["-debug"] if mode == "debug" else [check_modes.tool()]
         self.cmd(f"build-{name}", ["odin", "build", source, "-vet", "-vet-packages:main,placement", *flags, f"-out:{exe}"])
         return exe
 
@@ -348,7 +350,7 @@ class Gate:
 
     def stage_replay(self):
         self.stage("replay")
-        for mode in ("debug", "speed"):
+        for mode in check_modes.select(("debug", "speed")):
             exe = self.build(f"replay-{mode}", REPLAY, mode, self.work)
             self.exe[mode] = exe
             groups = [("directed", list(self.directed.values()))]

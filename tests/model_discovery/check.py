@@ -22,6 +22,9 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -741,9 +744,8 @@ def main(argv):
         return 2
     work = pathlib.Path(argv[0]).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
-    binaries = [str(pathlib.Path(a).resolve()) for a in argv[1:]]
-    debug, speed, timing = binaries
-    for label, binary in (("debug", debug), ("speed", speed)):
+    debug, speed, timing = [str(pathlib.Path(a).resolve()) if a else "" for a in argv[1:]]
+    for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
         out = private_dir(work / label)
         print(f"== {label}", flush=True)
         case_success(binary, out)

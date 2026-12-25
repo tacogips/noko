@@ -15,13 +15,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = "tests/web_auth_accounts"
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/webauth/model.qnt"
 PROOF = "odin/webauth/proofs/AccountAuth.lean"
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 SEED = "12345"
 SUITES = {
     "odin/webauth": ["ceremonies_are_single_use_and_expire_at_the_boundary",
@@ -125,7 +127,7 @@ def main():
     if sorted(traces.glob("*.itf.json")) != sorted(witnesses):
         sys.exit("witness traces differ from the required set")
     replay = work / "replay"
-    run("replay-build", ["odin", "build", "odin/webauth/replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", "odin/webauth/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
 
     for name, (old, new, witness) in MUTANTS.items():
@@ -140,14 +142,14 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         source.write_text(text.replace(old, new))
         exe = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", tree / "webauth/replay", f"-out:{exe}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / "webauth/replay", *check_modes.plain(), f"-out:{exe}"])
         output = run(f"mutant-{name}", [exe, traces / f"{witness}_run.itf.json"], fails=True)
         if "MISMATCH" not in output:
             sys.exit(f"mutant {name} failed without a divergence")
     run("replay-restored", [replay, *witnesses])
 
     signer = work / "signer"
-    run("signer-build", ["odin", "build", f"{TESTS}/signer", "-vet", f"-out:{signer}"])
+    run("signer-build", ["odin", "build", f"{TESTS}/signer", *check_modes.plain(), "-vet", f"-out:{signer}"])
     binaries = []
     for mode in MODES:
         binary = work / f"noko-{mode}"

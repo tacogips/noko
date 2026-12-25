@@ -37,11 +37,13 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ARGS = sys.argv[1:]
-if len(ARGS) != 2 or not all(os.path.isabs(a) for a in ARGS):
+if len(ARGS) != 2 or not any(ARGS) or not all(os.path.isabs(a) for a in ARGS if a):
     sys.exit("usage: check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO")
-BINS = {"debug": ARGS[0], "speed": ARGS[1]}
+BINS = check_modes.given({"debug": ARGS[0], "speed": ARGS[1]})
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))

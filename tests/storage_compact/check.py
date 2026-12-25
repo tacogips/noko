@@ -14,6 +14,8 @@ from pathlib import Path
 import sqlite3
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 BLOB_BYTES = 524288
 SENTINELS = ["first sentinel", "second sentinel"]
@@ -427,10 +429,12 @@ def check_partial(f):
 def main():
     work = Path(sys.argv[1]).resolve()
     work.mkdir(mode=0o700)
-    checked, speed, pause = (Path(a).resolve() for a in sys.argv[2:5])
+    if len(sys.argv) != 5 or not (sys.argv[2] and sys.argv[4]):
+        raise SystemExit("usage: check.py WORK CHECKED SPEED PAUSE (SPEED empty in the default run)")
+    checked, speed, pause = (str(Path(a).resolve()) if a else "" for a in sys.argv[2:5])
     cases = [check_plan_and_apply, check_roots, check_usage, check_output_failure, check_config,
              check_busy, check_journals, check_malformed, check_unsafe]
-    for mode, binary in (("checked", checked), ("speed", speed)):
+    for mode, binary in check_modes.given((("checked", checked), ("speed", speed))):
         for case in cases:
             case(Fixture(work / f"{mode}-{case.__name__}", binary))
         print(f"ok: storage compact CLI {mode}")

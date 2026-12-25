@@ -14,7 +14,7 @@ import sys
 import tempfile
 
 BINARIES = [str(Path(p).resolve()) for p in sys.argv[1:3]]
-assert len(BINARIES) == 2
+assert len(BINARIES) in (1, 2)
 ROOT = Path(tempfile.mkdtemp(prefix="manifest.", dir=os.environ["RAVEN_RUN_DIR"])).resolve()
 WORK = ROOT / "work"
 CHECKS = 0

@@ -20,6 +20,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = ROOT / "tests/workoperator"
@@ -115,7 +117,7 @@ def static_stages(g):
     g.run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
 
     for name, path in PKGS.items():
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             g.run(f"native-{name}-{mode}", ["odin", "test", path, "-vet", f"-o:{mode}",
                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                   f"-out:{g.work}/native-{name}-{mode}"])
@@ -144,11 +146,11 @@ def static_stages(g):
     g.summary["seeds"] = {"count": SEEDS, "steps": STEPS, "witnesses": len(traces) - SEEDS}
 
     clean = g.work / "replay-clean"
-    g.run("replay-build-clean", ["odin", "build", PKGS["workplan"] / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    g.run("replay-build-clean", ["odin", "build", PKGS["workplan"] / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     g.run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(g.work)})
     for mutant, (_, field) in CONTROLS.items():
         binary = g.work / ("replay-" + mutant)
-        g.run("replay-build-" + mutant, ["odin", "build", PKGS["workplan"] / "replay", "-vet", "-o:speed",
+        g.run("replay-build-" + mutant, ["odin", "build", PKGS["workplan"] / "replay", "-vet", check_modes.tool(),
                                            f"-define:WORKPLAN_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -348,13 +350,13 @@ class Journey:
 
 def build_binaries(g):
     exes = {}
-    for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         out = g.work / f"noko-{label}"
         g.run(f"build-noko-{label}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet",
               "-vet-packages:main,workcli,workplan,workview,operator", *flags, f"-out:{out}"])
         exes[label] = out
     forge = g.work / "forge"
-    g.run("build-forge", ["odin", "build", TESTS / "forge", "-vet", "-o:speed", f"-out:{forge}"])
+    g.run("build-forge", ["odin", "build", TESTS / "forge", "-vet", check_modes.tool(), f"-out:{forge}"])
     for mutant in ("wrong_command",):
         out = g.work / f"noko-mutant-{mutant}"
         g.run(f"build-noko-mutant-{mutant}", ["odin", "build", ROOT / "odin/cmd/noko", "-o:none",
@@ -746,7 +748,7 @@ def main():
     g = Gate()
     static_stages(g)
     exes, forge = build_binaries(g)
-    for label in ("debug", "speed"):
+    for label in check_modes.select(("debug", "speed")):
         journey(g, label, exes[label], forge)
     mutant_control(g, exes["mutant-wrong_command"], "mutant-wrong_command")
     (g.evidence / "summary.json").write_text(json.dumps(g.summary, indent=2))

@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin" / "storage"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -137,7 +139,7 @@ for name, (theorem, stmt, tactic) in LEAN_CONTROLS.items():
 # 3. Native unit tests in both optimization modes with a counted total.
 expected_tests = sum(len(re.findall(r"^@\(test\)", p.read_text(), re.M)) for p in PKG.glob("*_test.odin"))
 require(expected_tests >= 6, "fewer unit tests than the checked-in set")
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/storage", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -217,7 +219,7 @@ if steps:
 def build(label, *defines, package="odin/storage/replay", extra=()):
     exe = RUN / label
     built, _ = run(f"build-{label}", ["odin", "build", package, "-vet", "-vet-packages:main,storage", ATTR,
-                                      *extra, *defines, f"-out:{exe}"])
+                                      *extra, *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if built else None
 
 

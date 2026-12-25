@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import noko_artifact as artifact  # noqa: E402
 from odin_paths import build_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SCRIPT = ROOT / "scripts" / "noko_artifact.py"
 VET = "-vet-packages:main"
@@ -667,8 +669,11 @@ def main():
         wired_sites()
         print("ok   wired_sites", flush=True)
         os.environ.update(saved)
-        real_consumers(scratch)
-        print("ok   real_consumers", flush=True)
+        if check_modes.release():
+            real_consumers(scratch)
+            print("ok   real_consumers", flush=True)
+        else:
+            print("real consumers: release run only", flush=True)
         # Last, so a failure here does not hide the evidence of the cases above.
         copy_failure(scratch)
         print("ok   copy_failure", flush=True)

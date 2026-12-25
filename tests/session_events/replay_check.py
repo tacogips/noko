@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin/runhost/session_events.qnt"
@@ -53,7 +55,7 @@ def need(code, output, what):
 
 
 def build(source, out, cwd):
-    code, output = run(["odin", "build", source, "-vet", "-vet-packages:main", "-o:speed", f"-out:{out}"], cwd)
+    code, output = run(["odin", "build", source, "-vet", "-vet-packages:main", check_modes.tool(), f"-out:{out}"], cwd)
     need(code, output, f"building {out.name}")
 
 

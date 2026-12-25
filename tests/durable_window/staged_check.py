@@ -34,9 +34,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_common as cc  # noqa: E402
 from cli_common import Case, check, expect, plan, array_bytes, view, cause, success_receipts, judge_success, tokens  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 cc.parse_binaries(sys.argv[1:], 2, "usage: staged_check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO")
-BINS = {"debug": sys.argv[1], "speed": sys.argv[2]}
+BINS = check_modes.given({"debug": sys.argv[1], "speed": sys.argv[2]})
 cc.work_root("durable-window-staged-")
 
 STEP_SOURCE, STEP_WORKER, STEP_JOIN = 0, 1, 2

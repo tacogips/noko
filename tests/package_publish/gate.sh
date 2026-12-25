@@ -1,6 +1,7 @@
 #!/bin/sh
 # Gate of verify:package-publish. Run through `.raven/raven builds run`.
 set -eu
+. scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 tests=tests/package_publish
@@ -20,9 +21,9 @@ quint run odin/pkgpublish/model.qnt --main=model --invariant=inv --max-samples=1
 mkdir "$work/traces"
 quint test odin/pkgpublish/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/traces/{test}.itf.json"
 vetted=pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry,pkgpublish,pkgpublish_local
-odin build odin/pkgpublish/replay -vet -vet-packages:main,pkgpublish -out:"$work/replay"
+odin build odin/pkgpublish/replay $check_plain -vet -vet-packages:main,pkgpublish -out:"$work/replay"
 for mutant in dirty stale; do
-  odin build odin/pkgpublish/replay -vet -vet-packages:pkgpublish -define:PUBLISH_MUTANT="$mutant" -out:"$work/replay-$mutant"
+  odin build odin/pkgpublish/replay $check_plain -vet -vet-packages:pkgpublish -define:PUBLISH_MUTANT="$mutant" -out:"$work/replay-$mutant"
 done
 for name in success dryRun dryRunPr deferredPr prBaseOnly dirtyCheckout staleSource missingConfirm packageIdMismatch destinationExists interruptedStage; do
   test -s "$work/traces/${name}Test.itf.json"
@@ -38,7 +39,7 @@ for pair in dirty:dirtyCheckout stale:staleSource; do
   grep -q outcome "$work/$mutant.log"
 done
 
-for mode in none speed; do
+for mode in $check_modes; do
   mkdir "$work/$mode"
   for spec in pkgpublish:4 pkgpublish/local:3; do
     package=${spec%:*}
@@ -51,4 +52,4 @@ for mode in none speed; do
   "$work/$mode/consumer"
   odin build odin/cmd/noko -vet -vet-packages:main,"$vetted" -o:"$mode" -out:"$work/$mode/noko"
 done
-python -B "$tests/cli.py" "$work/none/noko" "$work/speed/noko"
+python -B "$tests/cli.py" "$work/none/noko" ${check_release:+"$work/speed/noko"}

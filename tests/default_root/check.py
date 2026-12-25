@@ -14,6 +14,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/approot"
@@ -101,7 +103,7 @@ def main():
         require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem " + theorem)
     run("lean", [raven, "lean", "prove", PROOF])
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out = run(f"unit-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}",
                                    "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                    f"-out:{work}/unit-{mode}"])
@@ -119,10 +121,12 @@ def main():
     vet = ["-vet", "-vet-packages:main,approot,meshcli,memoryrecordstore"]
     debug = work / "noko-debug"
     run("build-debug", ["odin", "build", "odin/cmd/noko", *vet, "-debug", f"-out:{debug}"])
-    speed = work / "noko-speed"
-    run("build-speed", [sys.executable, "-IB", ROOT / "scripts/noko_artifact.py", "build", "--", "odin", "build",
-                        "odin/cmd/noko", *vet, "-o:speed", f"-out:{speed}"])
-    for name, binary in (("debug", debug), ("speed", speed)):
+    speed = None
+    if check_modes.release():
+        speed = work / "noko-speed"
+        run("build-speed", [sys.executable, "-IB", ROOT / "scripts/noko_artifact.py", "build", "--", "odin", "build",
+                            "odin/cmd/noko", *vet, "-o:speed", f"-out:{speed}"])
+    for name, binary in check_modes.select((("debug", debug), ("speed", speed))):
         require("default root CLI checks ok (16 cases)" in cli(name, binary), "CLI checks did not finish")
 
     for mutant, case in MUTANTS.items():

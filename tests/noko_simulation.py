@@ -21,7 +21,7 @@ class Placement(unittest.TestCase):
             for i in range(100):
                 (trace / f'{i}.itf.json').touch()
             (root / 'scripts').mkdir()
-            for name in ('check-noko.sh', 'noko_simulation.py'):
+            for name in ('check-noko.sh', 'noko_simulation.py', 'check-modes.sh', 'check_modes.py'):
                 shutil.copyfile(source / 'scripts' / name, root / 'scripts' / name)
             (root / 'scripts/verify-design.sh').write_text('exit 0\n')
             (root / 'scripts/check-replay-mutation.py').write_text('')
@@ -100,6 +100,7 @@ class Placement(unittest.TestCase):
             source = Path(__file__).resolve().parents[1]
             (root / 'scripts').mkdir()
             shutil.copyfile(source / 'scripts/noko_simulation.py', root / 'scripts/noko_simulation.py')
+            shutil.copyfile(source / 'scripts/check_modes.py', root / 'scripts/check_modes.py')
             (root / 'odin/flowapi').mkdir(parents=True)
             check = root / 'odin/flowapi/check.py'
             shutil.copyfile(source / 'odin/flowapi/check.py', check)
@@ -120,7 +121,7 @@ class Placement(unittest.TestCase):
             scripts = root / 'scripts'
             scripts.mkdir()
             source = Path(__file__).resolve().parents[1] / 'scripts'
-            for name in ('check-noko.sh', 'noko_simulation.py'):
+            for name in ('check-noko.sh', 'noko_simulation.py', 'check-modes.sh', 'check_modes.py'):
                 shutil.copyfile(source / name, scripts / name)
             (scripts / 'verify-design.sh').write_text('exit 0\n')
             bin_dir = root / 'bin'

@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 PKG = ROOT / "odin/workboard"
@@ -231,7 +233,7 @@ def main():
 
     # Replay against the real public API. Checked and speed builds, clean.
     binaries = {}
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("replay-" + mode)
         run("replay-build-" + mode, ["odin", "build", REPLAY, "-vet", "-vet-packages:main,workboard,store",
                                       f"-o:{mode}", *extra, f"-out:{binary}"])

@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/loop_baseline"
@@ -101,7 +103,7 @@ def boundaries():
 
 
 def native():
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         flags = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
         text = run(f"unit-{mode}", ["odin", "test", "odin/loopbaseline", *flags, f"-out:{RUN}/unit-{mode}"])
         assert "Finished 6 tests" in text, text
@@ -192,7 +194,7 @@ def proofs_and_model():
     every = sorted(traces.iterdir())
     assert len(every) == WITNESSES + len(SEEDS), every
     clean = RUN / "replay"
-    run("replay-build", ["odin", "build", HERE / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build", ["odin", "build", HERE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     mismatch = diverges(clean, every)
     assert mismatch is None, f"production diverged from the model: {mismatch}"
     for name, old, new in MUTANTS:
@@ -214,7 +216,7 @@ def mutant(name, consumer, source_name, old, new):
     assert text.count(old) == 1, f"mutant {name} must match exactly once"
     target.write_text(text.replace(old, new))
     binary = RUN / f"replay-{name}"
-    run(f"mutant-{name}", ["odin", "build", tree / "tests/loop_baseline" / consumer, "-o:speed", f"-out:{binary}"], cwd=tree)
+    run(f"mutant-{name}", ["odin", "build", tree / "tests/loop_baseline" / consumer, check_modes.tool(), f"-out:{binary}"], cwd=tree)
     return binary
 
 
@@ -237,7 +239,7 @@ def finding_proof_and_model():
     every = sorted(traces.iterdir())
     assert len(every) == FINDING_WITNESSES + len(SEEDS), every
     clean = RUN / "findings-replay"
-    run("findings-replay-build", ["odin", "build", HERE / "findings_replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("findings-replay-build", ["odin", "build", HERE / "findings_replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     mismatch = diverges(clean, every, finding_steps_of)
     assert mismatch is None, f"production diverged from the finding model: {mismatch}"
     for name, old, new in FINDING_MUTANTS:
@@ -252,19 +254,19 @@ def finding_proof_and_model():
 
 
 def command_line():
-    binaries = []
-    for mode in ("none", "speed"):
+    binaries = {}
+    for mode in check_modes.select(("none", "speed")):
         binary = RUN / f"noko-{mode}"
         run(f"build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,loopbaseline,loopbaselinecli",
                               f"-o:{mode}", f"-out:{binary}"])
         run(f"link-{mode}", ["python", "-B", "odin/catalog/check_link.py", binary])
-        binaries.append(binary)
+        binaries[mode] = binary
     sys.path.insert(0, str(HERE))
     import cli
     work = RUN / "cases"
     work.mkdir(mode=0o700)
-    cli.run(binaries[0], binaries[1], work)
+    cli.run(binaries["none"], check_modes.path(binaries, "speed"), work)
 
 
 boundaries()

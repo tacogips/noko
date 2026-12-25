@@ -24,6 +24,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 # Hold the low descriptors so that 3 in a child is only ever the inventory pipe.
 HELD = [os.open(os.devnull, os.O_RDONLY)]
@@ -93,7 +95,7 @@ run("deps-graphql", cmd)
 run("deps-replay", ["python", "-B", DEPS, "tests/graphql_console_inventory/replay", "--require", "odin/consoleview",
                     "--forbid", "odin/cmd", "--forbid", "odin/instances", "--forbid", "odin/runhost"])
 collection = f"-collection:noko={ROOT / 'odin'}"
-ok, text = run("consumer", ["odin", "run", HERE / "consumer", "-vet", collection, f"-out:{RUN}/consumer"])
+ok, text = run("consumer", ["odin", "run", HERE / "consumer", *check_modes.plain(), "-vet", collection, f"-out:{RUN}/consumer"])
 require(ok and "consumer ok" in text, "the external consumer did not pass")
 probe = RUN / "private-probe"
 probe.mkdir()
@@ -127,7 +129,7 @@ if ok:
 
 def build_replay(label, mutant=None):
     exe = RUN / f"replay-{label}"
-    cmd = ["odin", "build", HERE / "replay", "-vet", "-vet-packages:main,consoleview", f"-out:{exe}"]
+    cmd = ["odin", "build", HERE / "replay", *check_modes.plain(), "-vet", "-vet-packages:main,consoleview", f"-out:{exe}"]
     if mutant:
         cmd.append(f"-define:CI_MUTANT={mutant}")
     built, _ = run(f"replay-build-{label}", cmd)
@@ -151,7 +153,7 @@ if exe and require(all(p.is_file() for p in named), "a named trace is missing"):
 
 # 4. Native tests with exact names and counts.
 names = ",".join(f"main.{name}" for name in HOST_TESTS)
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     private = Path(tempfile.mkdtemp(prefix=f"native-{mode}.", dir=RUN))
     env = dict(os.environ, TMPDIR=str(private), TMP=str(private), TEMP=str(private))
     ok, text = run(f"native-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}",
@@ -402,7 +404,7 @@ def journey(binary, label):
 
 
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe = RUN / f"noko-{mode}"
     ok, _ = run(f"build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                   "-vet-packages:main,consoleview,consolehost,consolegraphql,servingadmission",
@@ -418,7 +420,7 @@ finally:
             proc.kill()
             proc.wait()
 
-require(len(binaries) == 2, "both executables are required")
+require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required")
 if FAILURES:
     print("\nFAILED:\n" + "\n".join(f"  {f}" for f in FAILURES), flush=True)
     sys.exit(1)

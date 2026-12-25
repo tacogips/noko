@@ -1,4 +1,5 @@
 set -eu
+. scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 # Package boundaries: pure policy, provider-free plan admission, adapter without CLI.
@@ -10,7 +11,7 @@ python -B "$deps" odin/adapter --require vendor/miko/agent --forbid odin/cliargs
 # The authority replay is a public consumer of runhost and modelswitch.
 python -B "$deps" tests/launch_profiles/replay --require odin/runhost --require odin/modelswitch --forbid odin/cmd --forbid odin/aicli
 package="$(pwd -P)/odin/runhost"
-for mode in none speed; do
+for mode in $check_modes; do
   odin test odin/modelswitch -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/ms-$mode"
   fixture=$(mktemp -d "$work/profile-fixture.XXXXXXXX")
   mkdir "$fixture/.raven"
@@ -30,7 +31,7 @@ model=odin/modelswitch/profile.qnt
 .raven/raven quint check "$model"
 quint test "$model" --backend rust --match '_run$'
 RAVEN_RUNNER=odin/modelswitch/replay_profile .raven/raven quint test "$model" safe 1000 60 12345
-odin build odin/modelswitch/replay_profile -vet -out:"$work/profile-replay"
+odin build odin/modelswitch/replay_profile $check_plain -vet -out:"$work/profile-replay"
 python -B odin/modelswitch/tests/profile_replay_check.py "$work/profile-replay" "$work"
 # Inspection against launch authority: witnesses, Raven safe 1000 60 12345,
 # targeted mutants and the private import probe.

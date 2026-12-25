@@ -13,6 +13,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = 'tests/agent_usage_settlement'
@@ -112,7 +114,7 @@ def run_gate(scratch, logs):
             args.append(f'-define:ODIN_TEST_NAMES={only}')
         return run(label, args, {'ASU_TRACES': str(listing)}, expect_ok)
 
-    for mode in ('none', 'speed'):
+    for mode in check_modes.select(('none', 'speed')):
         result = native(ROOT, f'consumer-replay-{mode}', mode, every)
         if f'Finished {tests} tests' not in result.stdout:
             sys.exit(f'{mode}: expected {tests} tests')

@@ -23,6 +23,8 @@ _spec.loader.exec_module(h)
 check = h.check
 # The harness above has put scripts/ on the import path.
 from noko_simulation import simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 PAYLOAD = "workflowExecutionId sessionId status exitCode"
 MUTATION = ("mutation($input: ExecuteWorkflowInput!, $options: ExecuteWorkflowOptionsInput) "
@@ -513,7 +515,7 @@ def replay_model():
     traces = h.RUN / "traces"
     traces.mkdir()
     attributes = "-custom-attribute:raven_checked,raven_wrap"
-    build = ["odin", "build", "-vet", "-vet-packages:main,typedrun", attributes]
+    build = ["odin", "build", "-vet", *check_modes.plain(), "-vet-packages:main,typedrun", attributes]
     ok, _ = tool("quint-witnesses", ["quint", "test", spec, "--match", "_run$", "--backend", "rust", "--seed=12345",
                                      "--out-itf", f"{traces}/{{test}}.itf.json"])
     ok_sim, text = tool("quint-simulate", [".raven/raven", "quint", "simulate", spec, "safe", "100", "20", "12345"])

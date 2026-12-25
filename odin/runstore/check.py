@@ -11,6 +11,8 @@ PACKAGE = ROOT / "odin/runstore"
 TESTS = PACKAGE / "tests"
 sys.path.insert(0, str(ROOT / "odin/runhost"))
 from scratch import active_run, fixture_cwd
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 DIRECTED = {
     "finish": "acquire contend create beforeSelect reserve stale dispatch late complete inspect",
     "interrupted": "acquire create loseAck resolve takeover dispatch complete",
@@ -74,7 +76,7 @@ def main():
     run("compile", lean, "-R", proofs, "-o", evidence / "Runstore.olean", proofs / "Runstore.lean")
     sizes = run("sizes", lean, "--run", TESTS / "Sizes.lean", LEAN_PATH=str(evidence)).splitlines()
     require(len(sizes) == 4102 and len(set(sizes)) == len(sizes), "size oracle incomplete")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         def build(name):
             output = binaries / (name + "-" + mode)
             run("build-" + output.name, "odin", "build", PACKAGE / name,

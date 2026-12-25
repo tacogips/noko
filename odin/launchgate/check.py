@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "launchgate"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -83,7 +85,7 @@ lean = (PKG / "proofs/Launch.lean").read_text()
 require(re.search(r"\b(sorry|admit|axiom)\b", re.sub(r"--.*", "", lean)) is None, "Lean proof uses sorry, admit or axiom")
 
 # 3. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/launchgate", "-vet", f"-o:{mode}", ATTR,
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -110,7 +112,7 @@ if ok:
 # 5. Replay through production.
 exe = RUN / "replay"
 VET = ["-vet", "-vet-packages:main,launchgate", ATTR]
-built, _ = run("replay-build", ["odin", "build", "odin/launchgate/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/launchgate/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 NAMED = ["success", "denied", "stale_grant", "owner_lost", "id_taken", "expired", "stop_before", "stop_after",
          "two_contenders", "contender_first", "failed_claim", "crash_before_create", "crash_after_create",
          "release_borrowed", "expiry", "failed_publish", "failed_prepare"]
@@ -154,7 +156,7 @@ if built:
     MUTANTS = [(1, "stale_grant"), (2, "owner_lost"), (3, "stale_grant"), (4, "success")]
     for kind, trace in MUTANTS:
         mutant_exe = RUN / f"replay-mutant-{kind}"
-        mb, _ = run(f"replay-mutant-{kind}-build", ["odin", "build", "odin/launchgate/replay", *VET,
+        mb, _ = run(f"replay-mutant-{kind}-build", ["odin", "build", "odin/launchgate/replay", *check_modes.plain(), *VET,
                                                    f"-define:LG_MUTANT={kind}", f"-out:{mutant_exe}"])
         if mb:
             ok, out = run(f"replay-mutant-{kind}-diverges", [mutant_exe, traces / f"{trace}_run.itf.json"], expect=(1,))

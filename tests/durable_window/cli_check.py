@@ -33,10 +33,12 @@ import cli_common as cc  # noqa: E402
 from cli_common import (Case, check, expect, plan, tokens, array_bytes, view, cause, sink_ref, judge_success,  # noqa: E402
                         verdict, order, wait_events, has_start, has_finish, all_of, finish, kill_group, uncertain_items,
                         decisive_item, success_receipts, phases, ERROR_LINE)
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 # Names above come from cli_common so every case reads the same evidence helpers.
 
 cc.parse_binaries(sys.argv[1:], 2, "usage: cli_check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO")
-BINS = {"debug": sys.argv[1], "speed": sys.argv[2]}
+BINS = check_modes.given({"debug": sys.argv[1], "speed": sys.argv[2]})
 cc.work_root("durable-window-cli-")
 
 
@@ -180,7 +182,8 @@ def case_admission_failures():
             got = c.noko(c.run_argv())
             refused(c, got, f"reject {name}", unchanged=before)
             lines[mode] = got[2]
-        check(lines.get("debug") == lines.get("speed"), f"reject {name}: same line in both modes: {lines}")
+        if len(lines) > 1:
+            check(lines.get("debug") == lines.get("speed"), f"reject {name}: same line in {check_modes.describe(lines)}: {lines}")
     for mode in BINS:
         # Zero-start denials.
         c = make("denied", mode)

@@ -24,13 +24,15 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 EVIDENCE_ROOT = ROOT / ".raven" / "workflow-http-check"
 DEPS = ROOT / ".agents" / "skills" / "odin-package-design" / "scripts" / "deps.py"
 VENDORS = ("vendor/miko", "vendor/odin-http-client")
 NATIVE_PACKAGES = ("agentpolicy", "turnprofile", "adapter", "httpturns", "httpgrant", "flowrun", "flowusage", "runhost")
-MODES = {"debug": ["-debug"], "speed": ["-o:speed"]}
+MODES = check_modes.select({"debug": ["-debug"], "speed": ["-o:speed"]})
 # Named tests that must run alone in each build, by package. The first is the
 # standalone host path, the second the durable host path (ODIN_TEST seams).
 NAMED = {
@@ -236,15 +238,15 @@ def adapter_fixture(gate, work):
     (acp / "cases").mkdir()
     (acp / "scratch").mkdir()
     (work / "ok").mkdir(exist_ok=True)
-    gate.run("adapter-fixture-claude", ["odin", "build", "vendor/miko/claude/tests/fixture", "-vet", f"-out:{fixture}"])
-    gate.run("adapter-fixture-acp", ["odin", "build", "vendor/miko/acp/tests/fixture", f"-out:{acp / 'miko' / 'agy'}"])
-    gate.run("adapter-fixture-agy", ["odin", "build", "odin/adapter/tests/agy", f"-out:{acp / 'local' / 'agy'}"])
+    gate.run("adapter-fixture-claude", ["odin", "build", "vendor/miko/claude/tests/fixture", *check_modes.plain(), "-vet", f"-out:{fixture}"])
+    gate.run("adapter-fixture-acp", ["odin", "build", "vendor/miko/acp/tests/fixture", *check_modes.plain(), f"-out:{acp / 'miko' / 'agy'}"])
+    gate.run("adapter-fixture-agy", ["odin", "build", "odin/adapter/tests/agy", *check_modes.plain(), f"-out:{acp / 'local' / 'agy'}"])
     pi, cursor, traces = work / "adapter-pi", work / "adapter-cursor", work / "adapter-entry-traces"
     for directory in (pi / "cases", pi / "scratch", cursor / "bin", cursor / "work", cursor / "home", cursor / "tmp",
                       traces):
         directory.mkdir(parents=True)
-    gate.run("adapter-fixture-pi", ["odin", "build", "vendor/miko/pi_rpc/tests/fixture", f"-out:{pi / 'fixture'}"])
-    gate.run("adapter-fixture-cursor", ["odin", "build", "tests/local_cursor/child", "-vet", "-vet-packages:main",
+    gate.run("adapter-fixture-pi", ["odin", "build", "vendor/miko/pi_rpc/tests/fixture", *check_modes.plain(), f"-out:{pi / 'fixture'}"])
+    gate.run("adapter-fixture-cursor", ["odin", "build", "tests/local_cursor/child", *check_modes.plain(), "-vet", "-vet-packages:main",
                                         f"-out:{cursor / 'bin' / 'launcher'}"])
     gate.run("adapter-entry-traces", ["quint", "test", "odin/adapter/entry.qnt", "--match", "_run$", "--backend",
                                       "rust", "--seed=12345", "--out-itf", str(traces / "{test}.itf.json")])

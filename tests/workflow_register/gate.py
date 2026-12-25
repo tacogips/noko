@@ -11,6 +11,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
@@ -96,17 +98,17 @@ named = [traces / f"{w}_run.itf.json" for w in WITNESSES]
 require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
         "the witness traces are not exactly the named set")
 replay = RUN / "replay"
-run("replay-build", ["odin", "build", REPLAY, "-vet", "-vet-packages:main,workflowregister", f"-out:{replay}"])
+run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", "-vet-packages:main,workflowregister", f"-out:{replay}"])
 run("replay", [replay, *named])
 for mutant, witness in MUTANTS:
     exe = RUN / f"replay-{mutant}"
-    run(f"build-{mutant}", ["odin", "build", REPLAY, f"-define:REGISTER_MUTANT={mutant}", f"-out:{exe}"])
+    run(f"build-{mutant}", ["odin", "build", REPLAY, *check_modes.plain(), f"-define:REGISTER_MUTANT={mutant}", f"-out:{exe}"])
     out = run(f"mutant-{mutant}", [exe, traces / f"{witness}_run.itf.json"], expect=(1,))
     require("step 2 action" in out and "STATE_MISMATCH" in out, f"mutant {mutant} did not diverge at step 2")
 
 # Checked native tests with exact counts, then the real executables.
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     out = run(f"unit-{mode}", ["odin", "test", PACKAGE, "-vet", f"-o:{mode}", *FLAGS, f"-out:{RUN}/unit-{mode}"])
     require("Finished 6 tests" in out, f"unit-{mode} did not finish exactly 6 tests")
     out = run(f"host-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main,workflowregister",

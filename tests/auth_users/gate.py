@@ -23,6 +23,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "tests" / "launch_profiles"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 from sources import scratch_tree  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -123,7 +125,7 @@ for hole in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_
     require(not re.search(rf"\b{hole}\b", source), f"proof mentions {hole}")
 
 # 4. Native tests in both optimization modes, with bad memory failing the run.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     fixtures = RUN / f"fixtures-{mode}"
     fixtures.mkdir(mode=0o700)
     for package, count in TEST_COUNTS.items():
@@ -158,7 +160,7 @@ if ok:
 # 6. Replay through production.
 def build_replay(label, mutant=None):
     exe = RUN / f"replay-{label}"
-    cmd = ["odin", "build", "odin/authusers/replay", "-vet", "-vet-packages:main,authusers", f"-out:{exe}"]
+    cmd = ["odin", "build", "odin/authusers/replay", *check_modes.plain(), "-vet", "-vet-packages:main,authusers", f"-out:{exe}"]
     if mutant:
         cmd.append(f"-define:AUTHUSERS_MUTANT={mutant}")
     built, _ = run(f"replay-build-{label}", cmd)
@@ -215,7 +217,7 @@ if exe and require(all(p.is_file() for p in named), "a named trace is missing"):
 
 # 7. An independent public consumer and the real CLI, checked and optimized.
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     consumer = RUN / f"consumer-{mode}"
     built, _ = run(f"consumer-build-{mode}", ["odin", "build", TESTS / "consumer", "-vet", f"-o:{mode}",
                                               f"-out:{consumer}"])
@@ -230,7 +232,7 @@ for mode in ("none", "speed"):
                                           f"-out:{binary}"])
     if built:
         binaries.append(binary)
-if require(len(binaries) == 2, "both noko builds are required"):
+if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):
     cli_work = RUN / "cli"
     cli_work.mkdir(mode=0o700)
     run("cli-acceptance", ["python", "-B", TESTS / "cli.py", cli_work, *binaries])
@@ -243,7 +245,7 @@ tree = scratch_tree(RUN / "hookless", [
     ("odin/cmd/noko/main.odin", "\tos.exit(aicli.process_main(args))\n", "\t_ = aicli.process_main\n\tos.exit(97)\n"),
 ])
 hookless = RUN / "noko-hookless"
-built, _ = run("hookless-build", ["odin", "build", tree / "odin" / "cmd" / "noko", f"-out:{hookless}"])
+built, _ = run("hookless-build", ["odin", "build", tree / "odin" / "cmd" / "noko", *check_modes.plain(), f"-out:{hookless}"])
 if built:
     probe = RUN / "hook-probe"
     probe.mkdir(mode=0o700)

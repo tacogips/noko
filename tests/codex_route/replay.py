@@ -6,6 +6,9 @@ from pathlib import Path
 import re
 import subprocess
 import tempfile
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -18,7 +21,7 @@ def main():
     work = Path(tempfile.mkdtemp(prefix="codex-route-", dir=os.environ["RAVEN_RUN_DIR"]))
     print(f"Logs: {work}", flush=True)
     binary = work / "replay"
-    build = run(["mise", "exec", "--", "odin", "build", "tests/codex_route/replay", f"-out:{binary}"], work / "build.log")
+    build = run(["mise", "exec", "--", "odin", "build", "tests/codex_route/replay", *check_modes.plain(), f"-out:{binary}"], work / "build.log")
     if build.returncode: raise RuntimeError("replay build failed")
     env = os.environ.copy()
     env["RAVEN_RUNNER"] = "tests/codex_route/replay"

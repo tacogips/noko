@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 from private_scratch import private_scratch  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:workflow-description")
@@ -67,7 +69,7 @@ def boundaries():
     run("deps-consumer", ["python", "-B", DEPS, f"{HERE}/consumer", "--require", PACKAGE, "--forbid",
                           "odin/catalog", "--forbid", "odin/cmd", "--forbid", "vendor"])
     run("deps-host", ["python", "-B", DEPS, "odin/cmd/noko", "--require", PACKAGE, "--require", "odin/catalog"])
-    out = run("probe-private", ["odin", "build", f"{HERE}/probe_private", "-max-error-count:20",
+    out = run("probe-private", ["odin", "build", f"{HERE}/probe_private", *check_modes.plain(), "-max-error-count:20",
                                 f"-out:{RUN}/probe-private"], expect=1)
     for name in ("parse_document", "apply_patch", "collect_payloads"):
         require(f"'{name}' is not exported by 'wd'" in out, f"private name {name} was not refused")
@@ -100,7 +102,7 @@ def unit():
     suites = ((PACKAGE, "", r"Finished 7 tests"),
               ("odin/catalog", "catalog.detail_refuses_damaged_layout_inside_its_transaction",
                r"Finished 1 tests?\b"))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, finished in suites:
             label = f"unit-{Path(package).name}-{mode}"
             command = ["odin", "test", package, "-vet", f"-o:{mode}", *MEMORY, f"-out:{RUN}/{label}"]
@@ -128,7 +130,7 @@ def layout_mutant():
     library = Path("vendor/hako/.raven/libhako_sqlite.a")
     (tree / library).parent.mkdir(parents=True)
     shutil.copyfile(ROOT / library, tree / library)
-    command = ["odin", "test", tree / "odin/catalog", *MEMORY, f"-define:ODIN_TEST_NAMES={test}"]
+    command = ["odin", "test", tree / "odin/catalog", *check_modes.plain(), *MEMORY, f"-define:ODIN_TEST_NAMES={test}"]
     out = run("layout-control", [*command, f"-out:{RUN}/layout-control"])
     require(re.search(r"Finished 1 tests?\b", out), "the layout control did not run its test")
     target = tree / "odin/catalog/detail_darwin.odin"
@@ -211,7 +213,7 @@ def model():
             "the witness traces are not exactly the named set")
 
     replay = RUN / "replay"
-    build = ["odin", "build", f"{HERE}/replay", "-vet", f"-out:{replay}"]
+    build = ["odin", "build", f"{HERE}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"]
     run("replay-build", build)
 
     def clean():
@@ -250,7 +252,7 @@ def model():
         require(text.count(before) == 1, f"mutant {name} no longer selects one site")
         target.write_text(text.replace(before, after))
         binary = RUN / f"replay-{name}"
-        run(f"build-mutant-{name}", ["odin", "build", tree / HERE / "replay", f"-out:{binary}"])
+        run(f"build-mutant-{name}", ["odin", "build", tree / HERE / "replay", *check_modes.plain(), f"-out:{binary}"])
         divergence, _ = replay_trace(binary, traces / f"{witness}_run.itf.json")
         require(divergence is not None and divergence[1] == field, f"mutant {name} gave {divergence}, wanted {field}")
         print(f"mutant {name}: diverged at step {divergence[0]} on {field}", flush=True)
@@ -632,7 +634,7 @@ def authorities(binary, stack):
 
 
 def processes():
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-{mode}"
         run(f"build-noko-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                    "-vet-packages:main,workflowdescription", *flags, f"-out:{binary}"])

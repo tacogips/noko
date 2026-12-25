@@ -23,6 +23,8 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "configgraph"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -86,7 +88,7 @@ for source in sorted(PKG.glob("*.odin")):
         require(source.name.endswith("_test.odin") and imp == "core:testing", f"{source.name} imports {imp}")
 
 # 2. Public consumer and the negative private access probe.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     built, _ = run(f"consumer-{mode}", ["odin", "build", "tests/graphql_configuration/consumer", "-vet",
                                         "-vet-packages:main", f"-o:{mode}", f"-out:{RUN}/consumer-{mode}"])
     if built:
@@ -117,7 +119,7 @@ for name, guard in (("Grant", "decide (g = Grant.write) &&"), ("Revision", "deci
     require(ok and "error" in out.lower(), f"the {name} control did not fail with a proof error")
 
 # 4. Native tests in both optimization modes with an exact count.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     ok, out = run(f"unit-{mode}", ["odin", "test", "odin/configgraph", "-vet", f"-o:{mode}",
                                    "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                    f"-out:{RUN}/unit-{mode}"])
@@ -146,7 +148,7 @@ if ok:
 def build(label, *defines):
     exe = RUN / label
     built, _ = run(f"build-{label}", ["odin", "build", "odin/configgraph/replay", "-vet",
-                                      "-define:LOCALCONFIG_FAULTS=true", *defines, f"-out:{exe}"])
+                                      "-define:LOCALCONFIG_FAULTS=true", *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if built else None
 
 

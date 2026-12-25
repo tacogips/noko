@@ -76,6 +76,8 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
@@ -604,8 +606,8 @@ def scenario_inert(run, label, binary, driver, index):
 
 
 def scenario_binaries(debug, speed, driver):
-    data = {n: Path(p).read_bytes() for n, p in (("debug", debug), ("speed", speed), ("driver", driver))}
-    for name in ("debug", "speed"):
+    data = {n: Path(p).read_bytes() for n, p in check_modes.given((("debug", debug), ("speed", speed), ("driver", driver)))}
+    for name in (n for n in data if n != "driver"):
         for hook in HOOK_NAMES:
             check(hook not in data[name], f"{name}: binary does not carry {hook.decode()}")
     for hook in DRIVER_ONLY_NAMES:
@@ -616,9 +618,9 @@ def scenario_binaries(debug, speed, driver):
 def main(argv):
     if not __debug__:
         raise SystemExit("assertions are required")
-    if len(argv) != 4 or not all(os.path.isabs(a) for a in argv[1:]):
+    if len(argv) != 4 or not all(os.path.isabs(a) for a in argv[1:] if a) or not (argv[1] and argv[3]):
         raise SystemExit(USAGE)
-    debug, speed, driver = (str(Path(a).resolve(strict=True)) for a in argv[1:])
+    debug, speed, driver = (str(Path(a).resolve(strict=True)) if a else "" for a in argv[1:])
     if len({debug, speed, driver}) != 3:
         raise SystemExit("DEBUG, SPEED and DRIVER must be three different binaries")
     scenarios = [(f"cut-{p[0]}", (lambda point: lambda *a: scenario_cut(*a, point))(p[0])) for p in CRASH_POINTS]
@@ -638,7 +640,7 @@ def main(argv):
         except Exception as exc:
             check(False, f"binaries raised {type(exc).__name__}: {exc}")
         print(f"binaries: done (checked={pm.checked} failures={len(pm.failures)})", flush=True)
-        for label, binary in (("debug", debug), ("speed", speed)):
+        for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
             for name, fn in scenarios:
                 try:
                     fn(run, label, binary, driver)

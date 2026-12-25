@@ -23,6 +23,8 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from review_persist_cli import KEYS, cli_cases, legacy_refused  # noqa: E402
 from review_persist_fixture import Case, gone  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 FINDING = "approved|src/a.txt|2|rejection-text-says-approved"
 # A defect is one token of printable bytes without spaces, as canonical_set requires.
@@ -328,25 +330,26 @@ def matrix(mode):
 
 def main(noko_debug, noko_speed, harness_debug, harness_speed, scratch):
     results = {}
-    for name, noko, harness in (("debug", noko_debug, harness_debug), ("speed", noko_speed, harness_speed)):
+    for name, noko, harness in check_modes.given((("debug", noko_debug, harness_debug), ("speed", noko_speed, harness_speed))):
         mode = Mode(name, noko, harness, scratch)
         results[name] = matrix(mode)
         print(f"review-persist process: {name} {len(results[name])} observations")
-    assert results["debug"].keys() == results["speed"].keys()
-    for key, value in results["debug"].items():
-        assert value == results["speed"][key], (key, value, results["speed"][key])
+    if len(results) > 1:
+        assert results["debug"].keys() == results["speed"].keys()
+        for key, value in results["debug"].items():
+            assert value == results["speed"][key], (key, value, results["speed"][key])
     cli_total = 0
-    for name, binary in (("debug", noko_debug), ("speed", noko_speed)):
+    for name, binary in check_modes.given((("debug", noko_debug), ("speed", noko_speed))):
         private = scratch / f"cli-{name}"
         private.mkdir(mode=0o700)
         cli_total += cli_cases(binary, private)
-    print(f"review-persist process: both modes agree on {len(results['debug'])} observations, {cli_total} cli cases")
+    print(f"review-persist process: {check_modes.describe(results)} agree on {len(results['debug'])} observations, {cli_total} cli cases")
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions are required")
-    paths = [Path(p).resolve(strict=True) for p in sys.argv[1:5]]
+    paths = [Path(p).resolve(strict=True) if p else "" for p in sys.argv[1:5]]
     assert len(paths) == 4, __doc__
     Path(".raven").mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=Path(".raven").resolve(), prefix="review-persist.") as td:

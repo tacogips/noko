@@ -21,6 +21,8 @@ PKG = ROOT / "odin" / "eventschedules"
 FILES = ROOT / "odin" / "eventschedulefile"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -117,7 +119,7 @@ require("def H : Nat := 316224000" in proof.read_text() and "HORIZON :: i64(3162
 
 # 3. Native tests with an exact count in both build modes.
 TESTFLAGS = ["-vet", ATTR, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     for label, package, count, extra in (("pure", PKG, 9, []), ("file", FILES, 8, ["root"])):
         flags = list(TESTFLAGS)
         if extra:
@@ -151,14 +153,14 @@ MUTANTS = ["inclusive_now", "exclusive_horizon", "wrong_day_logic", "reordered_r
            "false_sync_success"]
 VET = ["-vet", "-vet-packages:main,eventschedules", ATTR]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/eventschedules/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/eventschedules/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
     if require(all(p.is_file() for p in named), "a named trace is missing"):
         run("replay-named", [exe, *named])
         for m in MUTANTS:
             mexe = RUN / f"replay-{m}"
-            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventschedules/replay", *VET,
+            mb, _ = run(f"mutant-build-{m}", ["odin", "build", "odin/eventschedules/replay", *check_modes.plain(), *VET,
                                               f"-define:SCHEDULES_MUTANT={m}", f"-out:{mexe}"])
             if mb:
                 run(f"mutant-rejected-{m}", [mexe, *named], expect=(1,))
@@ -170,21 +172,21 @@ if built:
 
 # 5. Real executables and CLI fixtures.
 builds = {}
-for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"])):
+for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]))):
     out = RUN / f"noko-{name}"
     ok, _ = run(f"build-noko-{name}", ["odin", "build", "odin/cmd/noko", "-vet",
                                        "-vet-packages:main,eventschedules,eventschedulefile", *flags, ATTR, f"-out:{out}"])
     if ok:
         builds[name] = out
-if len(builds) == 2:
-    run("cli-fixtures", ["python", "-B", "tests/event_schedules/check.py", builds["debug"], builds["speed"], RUN / "cli"])
+if len(builds) == len(check_modes.select(("debug", "speed"))):
+    run("cli-fixtures", ["python", "-B", "tests/event_schedules/check.py", builds["debug"], check_modes.path(builds, "speed"), RUN / "cli"])
 else:
     require(False, "a noko build failed, so the CLI fixtures did not run")
 
 # 6. Public consumer.
 run("deps-consumer", ["python", "-B", DEPS, "tests/eventschedules_consumer", "--require", "odin/eventschedulefile",
                       "--forbid", "odin/cmd", "--forbid", "odin/runhost"])
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     exe_c = RUN / f"consumer-{mode}"
     ok, _ = run(f"consumer-{mode}", ["odin", "build", "tests/eventschedules_consumer", "-vet", "-vet-packages:main",
                                      f"-o:{mode}", f"-out:{exe_c}"])

@@ -1,9 +1,10 @@
 set -eu
+. scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/flowplan --forbid odin/runhost --forbid odin/runstate --forbid odin/runstore --forbid odin/planhost --forbid odin/cmd --forbid vendor/raven
 python -B "$deps" odin/verification/question_replay --require odin/runhost --require odin/flowplan/local --require vendor/raven/quint-odin --forbid odin/cmd --forbid odin/flowapi
-for mode in none speed; do
+for mode in $check_modes; do
   for pkg in flowplan flowplan/local; do
     odin test "odin/$pkg" -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$(basename "$pkg")-question-$mode"
   done

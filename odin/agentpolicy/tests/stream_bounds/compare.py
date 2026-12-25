@@ -3,6 +3,8 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[4] / "scripts"))
+import check_modes  # noqa: E402
 
 out = Path(sys.argv[1]).resolve()
 out.mkdir(parents=True, exist_ok=True)
@@ -18,7 +20,7 @@ run('lean.txt', ['lean', '--run', 'odin/agentpolicy/tests/stream_bounds/Vectors.
 expected = (out / 'lean.txt').read_text().splitlines()
 if len(expected) != 343 or len(set(expected)) != len(expected):
     raise ValueError(f'incomplete Lean vector set: {len(expected)}')
-for mode in ('none', 'speed'):
+for mode in check_modes.select(('none', 'speed')):
     run(mode + '.txt', ['odin', 'run', 'odin/agentpolicy/tests/stream_bounds', '-vet', '-o:' + mode, '-out:' + str(out / mode)])
     actual = (out / (mode + '.txt')).read_text().splitlines()
     if actual != expected:

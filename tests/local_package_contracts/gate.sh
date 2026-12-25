@@ -1,6 +1,7 @@
 #!/bin/sh
 # Gate of verify:local-package-contracts. Run through `.raven/raven builds run`.
 set -eu
+. scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 tests=tests/local_package_contracts
@@ -23,9 +24,9 @@ fi
 quint run odin/pkgview/model.qnt --main=model --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 quint test odin/pkgview/model.qnt --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 
-odin build odin/pkgview/replay -vet -vet-packages:main,pkgview -out:"$work/replay"
+odin build odin/pkgview/replay $check_plain -vet -vet-packages:main,pkgview -out:"$work/replay"
 for mutant in alltags refresh receipt root digest dependency gate earlylimit overwrite lost; do
-  odin build odin/pkgview/replay -vet -vet-packages:pkgview -define:PKG_MUTANT="$mutant" -out:"$work/replay-$mutant"
+  odin build odin/pkgview/replay $check_plain -vet -vet-packages:pkgview -define:PKG_MUTANT="$mutant" -out:"$work/replay-$mutant"
 done
 python -B "$tests/replay.py" "$work"
 
@@ -36,8 +37,8 @@ python -B "$tests/replay.py" "$work"
 quint run odin/pkgview/publish.qnt --main=publish --invariant=inv --max-samples=1000 --max-steps=16 --seed=12345 --backend rust --verbosity=1
 mkdir "$work/publish"
 quint test odin/pkgview/publish.qnt --main=publish --match='Test$' --backend rust --seed=12345 --out-itf "$work/publish/{test}.itf.json"
-odin build tests/package_archive/replay -vet -vet-packages:main,pkgview -out:"$work/publish/replay"
-odin build tests/package_archive/replay -vet -vet-packages:pkgview -define:PUB_MUTANT=stale -out:"$work/publish/replay-stale"
+odin build tests/package_archive/replay $check_plain -vet -vet-packages:main,pkgview -out:"$work/publish/replay"
+odin build tests/package_archive/replay $check_plain -vet -vet-packages:pkgview -define:PUB_MUTANT=stale -out:"$work/publish/replay-stale"
 for name in success stale destination cancel check unchanged exists interrupted; do
   test -s "$work/publish/${name}Test.itf.json"
   "$work/publish/replay" "$work/publish/${name}Test.itf.json"
@@ -50,7 +51,7 @@ grep -q STATE_MISMATCH "$work/publish/stale.log"
 grep -q reason "$work/publish/stale.log"
 
 vetted=pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry
-for mode in none speed; do
+for mode in $check_modes; do
   for spec in pkgview:9 pkgcli:7 pkgarchive:3 pkgindex:2 pkgregistry:2; do
     package=${spec%:*}
     out=$(odin test "odin/$package" -vet -vet-packages:"$vetted" -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$package-$mode" 2>&1) || { echo "$out"; exit 1; }
@@ -63,7 +64,7 @@ for mode in none speed; do
   "$work/consumer-$mode"
 done
 
-if odin build "$tests/probe_private" -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
+if odin build "$tests/probe_private" $check_plain -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in parse_command parse_json decode_manifest validate_package capture_scope run_init; do
@@ -71,6 +72,6 @@ for name in parse_command parse_json decode_manifest validate_package capture_sc
 done
 
 mkdir "$work/fault"
-odin build odin/cmd/noko -vet -vet-packages:main,"$vetted" -define:PKGCLI_FAULTS=true -out:"$work/fault/noko"
-python -B "$tests/cli.py" "$work/none/noko" "$work/speed/noko" "$work/fault/noko"
-python -B tests/package_archive/cli.py "$work/none/noko" "$work/speed/noko" "$work/fault/noko"
+odin build odin/cmd/noko $check_plain -vet -vet-packages:main,"$vetted" -define:PKGCLI_FAULTS=true -out:"$work/fault/noko"
+python -B "$tests/cli.py" "$work/none/noko" "${check_release:+$work/speed/noko}" "$work/fault/noko"
+python -B tests/package_archive/cli.py "$work/none/noko" "${check_release:+$work/speed/noko}" "$work/fault/noko"
