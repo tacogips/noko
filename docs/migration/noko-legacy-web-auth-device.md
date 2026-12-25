@@ -157,6 +157,6 @@ Add focused task `verify:web-auth-device` to `mise.toml` (depending on `noko:rav
 ## Limitations and open parity items
 
 - WebAuthn passkey ceremonies (`/api/v1/auth/login/options`, `/api/v1/auth/login/finish`, `/api/v1/auth/register/options`, `/api/v1/auth/register/finish`), `/api/v1/auth/status`, and `/api/v1/auth/logout` are not mounted in this task and remain fail-closed 503 `service_unavailable`.
-- Full end-to-end browser passkey approval of a pending device depends on binding the narrow `approve_device` seam in `odin/webdevice/local` to `accounts48` login ceremonies in a follow-up integration. Parity for passkey-backed device approval stays open until that binding lands.
-- Session tokens returned by `device/poll` are minted with OS CSPRNG for the one-use exchange contract. Full session lookup against an active browser or bearer session store belongs to the session/passkey integration.
+- An administrator approves, refuses and revokes devices with `noko auth` ([administrator approval of a waiting device](noko-device-approve.md)). Approval by the user's own passkey in the browser (`login/options` with a `deviceID`) is still open and stays 503.
+- With passkey accounts mounted, the token returned by `device/poll` is recorded as an 8 hour passkey session that `GET /api/v1/auth/status` accepts ([details](noko-device-approve.md)). Without accounts no session store exists and no route accepts the token. Routes other than status and logout do not read a session.
 - Lean proves the pure transition invariants and Quint checks the finite state space. Neither proves SQLite C library internals or OS kernel socket scheduling, which are covered by native and loopback acceptance tests.

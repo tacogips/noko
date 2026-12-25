@@ -1,6 +1,7 @@
 // Package authcli owns the `noko auth` command line: arguments, environment,
-// config selection, rendering and exit codes. Records belong to
-// odin/authusers/local.
+// config selection, rendering and exit codes. User records belong to
+// odin/authusers/local and waiting devices to odin/webdevice/local
+// (docs/migration/noko-device-approve.md).
 package authcli
 
 import au "../authusers"
@@ -11,8 +12,14 @@ import "core:os"
 import "core:strings"
 import "core:sys/posix"
 
-USAGE_LINE :: "Usage: noko auth <invite|users|revoke-user|revoke-key>\n"
+USAGE_LINE :: "Usage: noko auth <invite|users|revoke-user|revoke-key|devices|approve-device|revoke-device>\n"
 USERS_OPTIONS_LINE :: "Options: --output <text|json>\n"
+@(private)
+APPROVE_ARGUMENTS_LINE :: "Arguments: <CODE|DEVICE_ID> <USER>\n"
+@(private)
+REVOKE_ARGUMENTS_LINE :: "Arguments: <CODE|DEVICE_ID>\n"
+@(private)
+DEVICE_STORE_LINE :: "Device commands use the store named by NOKO_DEVICE_AUTH_ROOT.\n"
 
 Action :: enum u8 {
 	None,
@@ -20,6 +27,9 @@ Action :: enum u8 {
 	Users,
 	Revoke_User,
 	Revoke_Key,
+	Devices,
+	Approve_Device,
+	Revoke_Device,
 }
 
 Output :: enum u8 {
@@ -32,8 +42,22 @@ Command :: struct {
 	action:       Action,
 	argument:     string,
 	has_argument: bool,
+	second:       string, // the user name of approve-device
+	has_second:   bool,
 	output:       Output,
 	help:         bool,
+}
+
+// Store the next operand. Only approve-device takes a second one.
+@(private)
+place :: proc(command: ^Command, arg: string) -> bool {
+	if !command.has_argument {
+		command.argument, command.has_argument = arg, true
+		return true
+	}
+	if command.action != .Approve_Device || command.has_second {return false}
+	command.second, command.has_second = arg, true
+	return true
 }
 
 // Parse the words after `auth`. A nonempty message is a usage error. Messages
@@ -52,6 +76,12 @@ parse :: proc(args: []string) -> (command: Command, message: string) {
 		command.action = .Revoke_User
 	case "revoke-key":
 		command.action = .Revoke_Key
+	case "devices":
+		command.action = .Devices
+	case "approve-device":
+		command.action = .Approve_Device
+	case "revoke-device":
+		command.action = .Revoke_Device
 	case:
 		return {}, "unknown auth command"
 	}
@@ -64,13 +94,11 @@ parse :: proc(args: []string) -> (command: Command, message: string) {
 			continue
 		}
 		switch {
-		case literal && !command.has_argument:
-			command.argument, command.has_argument = arg, true
 		case literal:
-			return {}, "too many arguments"
+			if !place(&command, arg) {return {}, "too many arguments"}
 		case arg == "--help" || arg == "-h":
 			command.help = true
-		case arg == "--output" && command.action == .Users:
+		case arg == "--output" && (command.action == .Users || command.action == .Devices):
 			i += 1
 			value := args[i] if i < len(args) else ""
 			switch value {
@@ -83,13 +111,18 @@ parse :: proc(args: []string) -> (command: Command, message: string) {
 			}
 		case strings.has_prefix(arg, "-"):
 			return {}, "unknown option"
-		case !command.has_argument:
-			command.argument, command.has_argument = arg, true
 		case:
-			return {}, "too many arguments"
+			if !place(&command, arg) {return {}, "too many arguments"}
 		}
 	}
-	if !command.help && command.has_argument == (command.action == .Users) {
+	want := 1
+	#partial switch command.action {
+	case .Users, .Devices:
+		want = 0
+	case .Approve_Device:
+		want = 2
+	}
+	if !command.help && int(command.has_argument) + int(command.has_second) != want {
 		return {}, "invalid arguments"
 	}
 	return command, ""
@@ -253,10 +286,75 @@ run :: proc(command: Command, service: ^authlocal.Service, origin: string) -> in
 		err = authlocal.revoke_user(service, command.argument)
 	case .Revoke_Key:
 		err = authlocal.revoke_key(service, command.argument)
-	case .None:
+	case .None, .Devices, .Approve_Device, .Revoke_Device:
+		// process_main sends the device verbs to run_device.
 		err = .Invalid_Request
 	}
 	if err != .None {return fail(error_message(err), 1)}
+	return 0
+}
+
+// The help text of one action. Help needs no environment.
+@(private)
+print_help :: proc(action: Action) -> bool {
+	write_out(USAGE_LINE) or_return
+	#partial switch action {
+	case .Users:
+		write_out(USERS_OPTIONS_LINE) or_return
+	case .Devices:
+		write_out(USERS_OPTIONS_LINE) or_return
+		write_out(DEVICE_STORE_LINE) or_return
+	case .Approve_Device:
+		write_out(APPROVE_ARGUMENTS_LINE) or_return
+		write_out(DEVICE_STORE_LINE) or_return
+	case .Revoke_Device:
+		write_out(REVOKE_ARGUMENTS_LINE) or_return
+		write_out(DEVICE_STORE_LINE) or_return
+	}
+	return true
+}
+
+// The configured passkey store. The service borrows root, so both live in one
+// value: keep it alive while the service is used and close it once.
+@(private)
+Accounts :: struct {
+	origin:  string, // owned
+	root:    string, // owned
+	service: authlocal.Service, // borrows root
+}
+
+@(private)
+accounts_close :: proc(accounts: ^Accounts) {
+	delete(accounts.origin)
+	delete(accounts.root)
+	accounts^ = {}
+}
+
+// Open the passkey store named by the environment and config. A nonzero code
+// means the refusal was already reported and nothing is owned.
+@(private)
+accounts_open :: proc(accounts: ^Accounts) -> int {
+	origin, _ := os.lookup_env_alloc("NOKO_WEB_ORIGIN", context.allocator)
+	if origin == "" {
+		delete(origin)
+		return fail("NOKO_WEB_ORIGIN is required", 2)
+	}
+	home, _ := os.lookup_env_alloc("HOME", context.allocator)
+	defer delete(home)
+	xdg, _ := os.lookup_env_alloc("XDG_CONFIG_HOME", context.allocator)
+	defer delete(xdg)
+	root, ok := web_auth_root(home, xdg)
+	if !ok {
+		delete(origin)
+		return fail("invalid configuration", 2)
+	}
+	service, err := authlocal.open(root, origin)
+	if err != .None {
+		delete(origin)
+		delete(root)
+		return fail(error_message(err), 1)
+	}
+	accounts.origin, accounts.root, accounts.service = origin, root, service
 	return 0
 }
 
@@ -269,21 +367,15 @@ process_main :: proc(args: []string) -> int {
 	command, message := parse(args)
 	if message != "" {return fail(message, 2)}
 	if command.help {
-		if !write_out(USAGE_LINE) {return fail("writing the result failed", 1)}
-		if command.action == .Users && !write_out(USERS_OPTIONS_LINE) {return fail("writing the result failed", 1)}
+		if !print_help(command.action) {return fail("writing the result failed", 1)}
 		return 0
 	}
-	origin, _ := os.lookup_env_alloc("NOKO_WEB_ORIGIN", context.allocator)
-	defer delete(origin)
-	if origin == "" {return fail("NOKO_WEB_ORIGIN is required", 2)}
-	home, _ := os.lookup_env_alloc("HOME", context.allocator)
-	defer delete(home)
-	xdg, _ := os.lookup_env_alloc("XDG_CONFIG_HOME", context.allocator)
-	defer delete(xdg)
-	root, ok := web_auth_root(home, xdg)
-	if !ok {return fail("invalid configuration", 2)}
-	defer delete(root)
-	service, err := authlocal.open(root, origin)
-	if err != .None {return fail(error_message(err), 1)}
-	return run(command, &service, origin)
+	#partial switch command.action {
+	case .Devices, .Approve_Device, .Revoke_Device:
+		return run_device(command)
+	}
+	accounts: Accounts
+	if code := accounts_open(&accounts); code != 0 {return code}
+	defer accounts_close(&accounts)
+	return run(command, &accounts.service, accounts.origin)
 }

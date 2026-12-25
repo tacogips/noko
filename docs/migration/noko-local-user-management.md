@@ -42,7 +42,9 @@ order. Escape strings correctly. Never render keys, digests or invitation
 metadata in lists. Print the creation token once on stdout after commit only.
 
 Missing or empty action and leading `-h` or `--help` return 0 immediately.
-Print `Usage: noko auth <invite|users|revoke-user|revoke-key>`.
+Print `Usage: noko auth <invite|users|revoke-user|revoke-key|devices|approve-device|revoke-device>`.
+The three device verbs are described in
+[administrator approval of a waiting device](noko-device-approve.md).
 Recognized actions accept either help flag and print the same line.
 Append `Options: --output <text|json>` only for users. Help bypasses final
 arity only. Still reject unknown actions, unknown dash options, a second

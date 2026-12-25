@@ -19,7 +19,7 @@ import subprocess
 import sys
 
 ORIGIN = "http://localhost:8787"
-USAGE = b"Usage: noko auth <invite|users|revoke-user|revoke-key>\n"
+USAGE = b"Usage: noko auth <invite|users|revoke-user|revoke-key|devices|approve-device|revoke-device>\n"
 OPTIONS = b"Options: --output <text|json>\n"
 CONFIG_ERROR = b"noko auth: invalid configuration\n"
 UNAVAILABLE = b"noko auth: passkey store unavailable\n"

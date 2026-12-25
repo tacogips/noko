@@ -18,6 +18,8 @@ This slice completes seven public operations and keeps their historical names an
 
 The four device authorization endpoints (`device/start`, `device/info`, `device/poll`, `device/cancel`) and non-null `deviceID` binding in `login/options` remain out of scope. They fail closed with HTTP 503 `{"error":{"code":"service_unavailable","message":"service_unavailable"}}` even when passkey account routes are enabled.
 
+Later work mounted the device endpoints and added sessions for approved devices, which the status route accepts ([administrator approval of a waiting device](noko-device-approve.md)). The `deviceID` binding stays 503.
+
 When `noko serve` starts without explicit auth opt-in flags, all ten `/api/v1/auth/*` routes keep their existing HTTP 503 response and unknown `/api/v1/auth/*` paths keep HTTP 404.
 
 ## Known limitations and parity boundaries
