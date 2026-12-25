@@ -20,6 +20,9 @@ step_kind :: proc(node: fp.Node_View) -> Step_Kind {
 	case .Pass: return .Pass
 	case .Fail: return .Fail
 	case .Command: return .Command
+	case .Sleep: return .Wait
+	case .Data: return .Data
+	case .Container: return .Container
 	case .Agent: return .Reviewer if node.role == .Reviewer else .Agent
 	}
 	return .Text

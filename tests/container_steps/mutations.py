@@ -14,7 +14,8 @@ ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("command_mutations", ROOT / "tests" / "command_steps" / "mutations.py")
 cm = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(cm)
-sh, unit, plain = cm.sh, cm.unit, cm.check_modes.plain
+import check_modes  # noqa: E402  (its folder is on the path since the import above)
+sh, unit = cm.sh, cm.unit
 
 
 def stage(work, name):
@@ -27,7 +28,7 @@ def stage(work, name):
 def case(name):
     def run(copy):
         out = copy / "driver-bin"
-        code, text = sh(["odin", "build", "odin/runhost/tests/driver", *plain(), "-define:RUNHOST_DRIVER=true",
+        code, text = sh(["odin", "build", "odin/runhost/tests/driver", *check_modes.plain(), "-define:RUNHOST_DRIVER=true",
                          "-out:" + str(out)], copy)
         if code != 0:
             return code, "BUILD FAILED " + text
@@ -38,7 +39,7 @@ def case(name):
 
 def replay(copy):
     runner = copy / "replay-bin"
-    code, text = sh(["odin", "build", "odin/runhost/container_replay", *plain(), "-out:" + str(runner)], copy)
+    code, text = sh(["odin", "build", "odin/runhost/container_replay", *check_modes.plain(), "-out:" + str(runner)], copy)
     if code != 0:
         return code, "BUILD FAILED " + text
     traces = copy / "traces"

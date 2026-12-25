@@ -370,7 +370,8 @@ install_package :: proc(user: rawptr, name: string, a: mem.Allocator) -> (out, w
 	options := pkglocal.Options{verb = store.Verb.Install, target = name, scope = pkglocal.SCOPE_USER, json = true}
 	env := pkglocal.Env{cwd = NO_FOLDER, home = n.real, db_path = n.db}
 	// lifetime: n outlives the call.
-	services := pkglocal.Services{n, validate_service, verify_service}
+	// The screen installs from the local registries only, so no GitHub fetcher.
+	services := pkglocal.Services{ctx = n, validate = validate_service, verify_scope = verify_service}
 	result := pkglocal.run(options, env, services, a)
 	defer pkglocal.outcome_destroy(&result, a)
 	if result.code != 0 {return "", "", reason(result.err, a)}

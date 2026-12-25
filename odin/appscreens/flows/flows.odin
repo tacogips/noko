@@ -56,6 +56,9 @@ Step_Kind :: enum u8 {
 	Agent,
 	Reviewer,
 	Command,
+	Wait,
+	Data,
+	Container,
 }
 
 Step_Part :: enum u8 {

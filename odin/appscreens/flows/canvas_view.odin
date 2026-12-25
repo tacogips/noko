@@ -86,9 +86,9 @@ step_rect :: proc(s: ^Screen_State, canvas: ui.Rect, step: Step) -> ui.Rect {
 kind_color :: proc(theme: ^appshell.Theme, kind: Step_Kind) -> ui.Color {
 	switch kind {
 	case .Agent: return theme.sky
-	case .Reviewer, .Command: return theme.amber
+	case .Reviewer, .Command, .Container: return theme.amber
 	case .Fail: return theme.coral
-	case .Text, .Pass: return theme.emerald
+	case .Text, .Pass, .Wait, .Data: return theme.emerald
 	}
 	return theme.emerald
 }
@@ -102,6 +102,9 @@ kind_title :: proc "contextless" (kind: Step_Kind) -> string {
 	case .Agent: return "Agent"
 	case .Reviewer: return "Reviewer"
 	case .Command: return "Command"
+	case .Wait: return "Wait"
+	case .Data: return "Data"
+	case .Container: return "Container"
 	}
 	return ""
 }
