@@ -75,3 +75,8 @@ with the account of `connectors/google`. It owns argument checks, the change
 protocol (`change.qnt`) and its own strict JSON; the host owns HOME, the store
 and the clients. `mise run verify:calendar` is its gate
 (`docs/migration/noko-calendar.md`).
+
+`odin/connectors/notion` is `noko notion`: reading Notion pages, blocks, files,
+databases and comments over `transport`, with an integration token in the
+`auth` store. It never writes to Notion. The host opens the store and the client
+(`docs/migration/noko-notion-read.md`, `mise run verify:notion-read`).

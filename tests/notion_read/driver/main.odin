@@ -1,0 +1,142 @@
+// Test driver for `noko notion`: the same words and output, a private
+// credential folder and a client that reaches only the loopback servers in the
+// configuration.
+//
+// usage: driver <config.json> cli <noko notion arguments>...
+//        driver <config.json> put <account>        (token on standard input)
+package main
+
+import "base:runtime"
+import "core:crypto/cert_store"
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+import auth "../../../odin/connectors/auth"
+import notion "../../../odin/connectors/notion"
+import registry "../../../odin/connectors/registry"
+import secret "../../../odin/connectors/secret"
+import transport "../../../odin/connectors/transport"
+
+Grant_Config :: struct {
+	host: string,
+	port: int,
+}
+
+Config :: struct {
+	root:   string, // the credential folder, absolute
+	grants: []Grant_Config,
+	roots:  []string,
+}
+
+cancel: transport.Cancel
+
+stop :: proc "c" (sig: posix.Signal) {
+	context = runtime.default_context()
+	transport.cancel(&cancel)
+}
+
+die :: proc(what: string) -> ! {
+	fmt.eprintln("driver:", what)
+	os.exit(70)
+}
+
+read_input :: proc() -> string {
+	data: [dynamic]u8
+	buffer: [4096]u8
+	for {
+		n, err := os.read(os.stdin, buffer[:])
+		if n <= 0 {break}
+		append(&data, ..buffer[:n])
+		if err != nil {break}
+	}
+	return string(data[:])
+}
+
+finish :: proc(out: ^notion.Sink, code: int) -> ! {
+	if out.failed {die("output")}
+	os.write_string(os.stdout, strings.to_string(out.b))
+	os.exit(code)
+}
+
+main :: proc() {
+	if len(os.args) < 3 {die("usage")}
+	data, err := os.read_entire_file(os.args[1], context.allocator)
+	config: Config
+	if err != nil || json.unmarshal(data, &config) != nil {die("config")}
+
+	if os.args[2] == "put" {
+		if len(os.args) != 4 {die("usage")}
+		account := os.args[3]
+		store, st := auth.open(config.root, true)
+		if st != .Ok {die(auth.status_text(st))}
+		access, made := secret.make_secret(strings.trim_right(read_input(), "\n"))
+		if !made {die("secret")}
+		_, stored := auth.put(&store, notion.SERVICE, account, {
+			subject = strings.concatenate({"Workspace of ", account}),
+			scopes = notion.READ_SCOPE,
+			access = access,
+		})
+		if stored != .Ok {die(auth.status_text(stored))}
+		os.exit(0)
+	}
+	if os.args[2] != "cli" {die("usage")}
+
+	out: notion.Sink
+	request, parsed := notion.cli_parse(os.args[3:])
+	if !parsed {die("arguments")}
+	if code, done := notion.cli_refuse(&request, &out); done {finish(&out, code)}
+
+	action: posix.sigaction_t
+	action.sa_handler = stop
+	posix.sigemptyset(&action.sa_mask)
+	posix.sigaction(.SIGINT, &action, nil)
+
+	token: string
+	switch request.input {
+	case .None:
+	case .Token:
+		token = strings.trim_right(read_input(), "\r\n ")
+	case .Json:
+		request.json = read_input()
+	}
+	if code, done := notion.cli_check(&request, token, &out); done {finish(&out, code)}
+
+	login := request.verb == .Login
+	store, st := auth.open(config.root, login)
+	if st != .Ok && st != .Absent {die(auth.status_text(st))}
+
+	roots: cert_store.Store
+	cert_store.init(&roots)
+	for path in config.roots {
+		pem, rerr := os.read_entire_file(path, context.allocator)
+		if rerr != nil || cert_store.append_pem(&roots, pem) != nil {die("roots")}
+	}
+	grants: [dynamic]transport.Test_Grant
+	for g in config.grants {
+		append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+	}
+	setup := transport.Test_Setup {
+		grants = grants[:],
+		roots = &roots,
+		sleep = proc(_: rawptr, d: time.Duration) {
+			fmt.eprintfln("wait %d", i64(d / time.Millisecond))
+		},
+	}
+	family, found := registry.find(notion.SERVICE)
+	if !found {die("registry")}
+	client: transport.Client
+	if code := transport.client_open(&client, {hosts = family.hosts, test = &setup}); code != .None {
+		die(transport.code_text(code))
+	}
+	env := notion.Env {
+		store = &store,
+		client = &client,
+		cancel = &cancel,
+		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
+	}
+	code := notion.cli_run(&env, &request, token, &out)
+	finish(&out, code)
+}
