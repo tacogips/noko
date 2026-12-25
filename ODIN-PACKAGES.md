@@ -68,7 +68,10 @@ untrusted text over that transport, with no credential
 
 `noko-app` is the macOS menu bar app: a status item and a window over the runs of
 the default run store (`docs/migration/noko-app-shell.md`,
-`mise run verify:app-shell`).
+`mise run verify:app-shell`). The Topics screen shows the topics, their board
+tasks and agent tasks, with cancel, pause and resume
+(`odin/appscreens/topics`, `docs/migration/noko-app-topics.md`,
+`mise run verify:app-topics`).
 
 ```
 odin/cmd/noko-app/          composition only: HOME, logs folder, exit status
