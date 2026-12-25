@@ -77,4 +77,17 @@ when RUNHOST_DRIVER {
 		ms, ok, handled, fail = cut_clock_apply(&over, header, .Valid)
 		testing.expect(t, ms == 0 && !ok && handled && !fail)
 	}
+
+	@(test)
+	cut_origin_before_never_invents_a_start :: proc(t: ^testing.T) {
+		start, ok := cut_origin_before(1000, 400)
+		testing.expect(t, ok && start == 600)
+		start, ok = cut_origin_before(1000, 999)
+		testing.expect(t, ok && start == 1)
+		// Zero is the lost clock value, and an earlier reading would wrap.
+		for back in ([?]u64{1000, 1001, max(u64)}) {
+			start, ok = cut_origin_before(1000, back)
+			testing.expect(t, !ok && start == 0)
+		}
+	}
 }

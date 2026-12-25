@@ -15,12 +15,12 @@ Action :: struct {
 	op:                                                   u64,
 	store, write, has_exp, registered:                    bool,
 	profile, target, grant, gop, gtopic, exp:             u64,
-	topic, ver, ra, rb, rc, rr, t1, t2, rev, st:          u64,
+	topic, ver, ra, rb, rc, rr, t1, t2, rev, st, ext, tgt: u64,
 }
 
 Out :: struct {
 	kind, why, cmd:                string,
-	op, exp, tp, p1, p2, rev, st:  u64,
+	op, exp, tp, p1, p2, rev, st, xk, xt: u64,
 }
 
 Expected :: struct {
@@ -51,7 +51,7 @@ flag :: proc(r: q.Record, field: string) -> (bool, q.Decode_Error) {
 decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Decode_Error) {
 	q.require_exact_fields(row, {"inp", "out", "dispatches"}) or_return
 	r := q.expect_record(q.field_value(row, "inp")) or_return
-	q.require_exact_fields(r, {"op", "store", "profile", "target", "write", "grant", "gop", "gtopic", "hasExp", "exp", "topic", "ver", "registered", "ra", "rb", "rc", "rr", "t1", "t2", "rev", "st"}) or_return
+	q.require_exact_fields(r, {"op", "store", "profile", "target", "write", "grant", "gop", "gtopic", "hasExp", "exp", "topic", "ver", "registered", "ra", "rb", "rc", "rr", "t1", "t2", "rev", "st", "ext", "tgt"}) or_return
 	v.op = num(r, "op") or_return
 	v.store = flag(r, "store") or_return
 	v.profile = num(r, "profile") or_return
@@ -73,14 +73,17 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 	v.t2 = num(r, "t2") or_return
 	v.rev = num(r, "rev") or_return
 	v.st = num(r, "st") or_return
-	if v.op > 13 || v.profile > 2 || v.target > 2 || v.grant > 2 || v.gop > 12 || v.gtopic > 3 || v.topic < 1 || v.topic > 2 {return {}, bad("input outside model")}
+	v.ext = num(r, "ext") or_return
+	v.tgt = num(r, "tgt") or_return
+	if !(v.op <= INIT_OP || (v.op >= u64(wp.Operation.Unlink) && v.op <= u64(wp.Operation.Unblock))) || v.profile > 2 || v.target > 2 || v.grant > 2 || !(v.gop <= u64(wp.Operation.Show) || (v.gop >= u64(wp.Operation.Unlink) && v.gop <= u64(wp.Operation.Unblock))) || v.gtopic > 3 || v.topic < 1 || v.topic > 2 {return {}, bad("input outside model")}
 	if v.ra > 3 || v.rb > 3 || v.rc > 4 || v.rr > 4 || v.t1 > 3 || v.t2 > 3 || v.st > 10 {return {}, bad("reference outside model")}
+	if v.ext > 2 || v.tgt > 2 || (v.ext != 0 && (wp.Operation(v.op) != .Link || v.tgt == 0)) {return {}, bad("external target outside model")}
 	return v, nil
 }
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q.Decode_Error) {
 	o := q.expect_record(q.field_value(row, "out")) or_return
-	q.require_exact_fields(o, {"kind", "why", "op", "cmd", "exp", "tp", "p1", "p2", "rev", "st"}) or_return
+	q.require_exact_fields(o, {"kind", "why", "op", "cmd", "exp", "tp", "p1", "p2", "rev", "st", "xk", "xt"}) or_return
 	e.out.kind = q.expect_string(q.field_value(o, "kind")) or_return
 	e.out.why = q.expect_string(q.field_value(o, "why")) or_return
 	e.out.cmd = q.expect_string(q.field_value(o, "cmd")) or_return
@@ -91,11 +94,19 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	e.out.p2 = num(o, "p2") or_return
 	e.out.rev = num(o, "rev") or_return
 	e.out.st = num(o, "st") or_return
+	e.out.xk = num(o, "xk") or_return
+	e.out.xt = num(o, "xt") or_return
 	e.dispatches = num(row, "dispatches") or_return
 	return e, nil
 }
 
 TOPICS := [3]string{"", "topic:alpha", "topic:beta"}
+// Inert external targets, indexed by the model value.
+TARGETS := [3]string{"", "drone-7", "note 1"}
+// The ordinal the model uses for its initial state. It is the signed Assign
+// action, which this model does not dispatch.
+INIT_OP :: 13
+#assert(u64(wp.Operation.Assign) == INIT_OP && u64(wp.Operation.Unlink) == 23 && u64(wp.Operation.Unblock) == 26)
 
 topic_of :: proc(index: u64) -> wb.Topic_ID {
 	t, _ := wb.topic_make(TOPICS[index])
@@ -103,11 +114,11 @@ topic_of :: proc(index: u64) -> wb.Topic_ID {
 }
 
 blank :: proc() -> Out {
-	return Out{kind = "none", why = "None", cmd = "", op = 13}
+	return Out{kind = "none", why = "None", cmd = "", op = INIT_OP}
 }
 
 apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
-	if a.op != 13 {return false}
+	if a.op != INIT_OP {return false}
 	runs += 1
 	s^ = {}
 	s.actual = blank()
@@ -126,12 +137,18 @@ request_of :: proc(a: Action) -> (req: wp.Request, ok: bool) {
 	case .Locate: req = wp.Locate_Req{topic, t1, t2}
 	case .Unlocate: req = wp.Unlocate_Req{topic, t1, t2}
 	case .Status: req = wp.Status_Req{topic, t1, wb.Status(a.st), a.rev}
-	case .Link: req = wp.Link_Req{topic, t1, t2}
+	case .Link:
+		req = wp.Link_Req{topic, t1, t2}
+		if a.ext != 0 {req = wp.External_Link_Req{topic, t1, wb.Target_Kind(a.ext), TARGETS[a.tgt]}}
 	case .Comment: req = wp.Comment_Req{topic, t1, "t", wb.Comment_ID(a.t2)}
 	case .Promote: req = wp.Promote_Req{topic, t1, wb.Comment_ID(a.t2)}
 	case .List: req = wp.List_Req{topic}
 	case .Lanes: req = wp.Lanes_Req{topic}
 	case .Show: req = wp.Show_Req{topic, t1}
+	case .Unlink: req = wp.Unlink_Req{topic, t1, t2}
+	case .Depend: req = wp.Depend_Req{topic, t1, t2}
+	case .Undepend: req = wp.Undepend_Req{topic, t1, t2}
+	case .Unblock: req = wp.Unblock_Req{topic, t1, a.rev}
 	case: return nil, false
 	}
 	return req, true
@@ -158,7 +175,8 @@ facts_of :: proc(a: Action) -> wp.Facts {
 	return wp.Facts{version = a.ver, registered = a.registered, a = wp.Ref(a.ra), b = wp.Ref(a.rb), comment = wp.Comment_Ref(a.rc), reply = wp.Comment_Ref(a.rr)}
 }
 
-// Name and payload of the command exactly as the board will receive it.
+// Name and payload of the command exactly as the board will receive it. The
+// switch stays exhaustive: a new command must be named here before it builds.
 describe :: proc(c: wb.Command, o: ^Out) {
 	switch v in c {
 	case wb.Register_Topic: o.cmd, o.tp = "Register_Topic", topic_index(v.topic)
@@ -171,6 +189,11 @@ describe :: proc(c: wb.Command, o: ^Out) {
 	case wb.Add_Link: o.cmd, o.tp, o.p1, o.p2 = "Add_Link", topic_index(v.topic), u64(v.from), u64(v.to)
 	case wb.Add_Comment: o.cmd, o.p1, o.p2 = "Add_Comment", u64(v.task), u64(v.reply)
 	case wb.Promote: o.cmd, o.tp, o.p1, o.p2 = "Promote", topic_index(v.topic), u64(v.task), u64(v.comment)
+	case wb.Add_External: o.cmd, o.tp, o.p1, o.xk, o.xt = "Add_External", topic_index(v.topic), u64(v.task), u64(v.kind), target_index(v.target)
+	case wb.Remove_Link: o.cmd, o.tp, o.p1, o.p2 = "Remove_Link", topic_index(v.topic), u64(v.from), u64(v.to)
+	case wb.Add_Dependency: o.cmd, o.tp, o.p1, o.p2 = "Add_Dependency", topic_index(v.topic), u64(v.task), u64(v.required)
+	case wb.Remove_Dependency: o.cmd, o.tp, o.p1, o.p2 = "Remove_Dependency", topic_index(v.topic), u64(v.task), u64(v.required)
+	case wb.Unblock: o.cmd, o.p1, o.rev = "Unblock", u64(v.id), v.expected_revision
 	case: o.cmd = "?"
 	}
 }
@@ -182,8 +205,16 @@ topic_index :: proc(t: wb.Topic_ID) -> u64 {
 	return 0
 }
 
+// 99 is outside the model, so an altered target never compares equal.
+target_index :: proc(target: string) -> u64 {
+	for text, i in TARGETS {
+		if i > 0 && text == target {return u64(i)}
+	}
+	return 99
+}
+
 apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
-	if !s.started || a.op > 12 {return false}
+	if !s.started || a.op == INIT_OP {return false}
 	steps += 1
 	req, ok := request_of(a)
 	if !ok {return false}
@@ -216,12 +247,14 @@ compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) ->
 	ok = q.check_field(diffs, "p2", e.out.p2, s.actual.p2) && ok
 	ok = q.check_field(diffs, "rev", e.out.rev, s.actual.rev) && ok
 	ok = q.check_field(diffs, "st", e.out.st, s.actual.st) && ok
+	ok = q.check_field(diffs, "xk", e.out.xk, s.actual.xk) && ok
+	ok = q.check_field(diffs, "xt", e.out.xt, s.actual.xt) && ok
 	ok = q.check_field(diffs, "dispatches", e.dispatches, s.dispatches) && ok
 	return ok
 }
 
 action_name :: proc(a: Action) -> string {
-	if a.op > 12 {return "init"}
+	if a.op == INIT_OP {return "init"}
 	return wp.op_name(wp.Operation(a.op))
 }
 

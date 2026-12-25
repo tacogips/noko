@@ -230,19 +230,55 @@ def case_pending_earlier_question(writer):
         refused(c, args, "pending question")
 
 
-def case_safety_only_earlier_run(writer):
-    rid = 78
+# The adapter's real-time backstop is this plus one second. It stays above the
+# 60 second bound of hf.invoke, so machine load cannot end the writer first.
+SAFETY_DEADLINE_MS = 120_000
+
+
+def cut_with_pinned_clock(writer, rid, back_ms):
+    """Cut after step a's receipt while the writer's clock stands at its start.
+
+    `back_ms` sets that start before the real clock. No time has to pass.
+    """
     for n in range(1, 6):
         c = check.Case()
         c.expect_claude(hf.OLD)
-        r = hf.invoke(writer, ["workflow", "run", *c.base(rid), "--deadline-ms", "1500", *c.grant(models=dict(check.MODELS, claude=hf.OLD)), str(c.wf)],
-                      crash=f"after_receipt_commit:{n}")
+        clock = {"RH_STORE": str(c.store), "RH_RUN_ID": str(rid), "RH_CLOCK": "0,0,1,0"}
+        if back_ms:
+            clock["RH_ORIGIN_BACK"] = str(back_ms)
+        r = hf.invoke(writer, ["workflow", "run", *c.base(rid), "--deadline-ms", str(SAFETY_DEADLINE_MS),
+                               *c.grant(models=dict(check.MODELS, claude=hf.OLD)), str(c.wf)],
+                      crash=f"after_receipt_commit:{n}", extra=clock)
         if r.returncode != 42 or len(c.launches()) >= 1:
             break
     ensure(r.returncode == 42 and len(c.launches()) == 1, f"safety cut: {r.returncode} {r.stderr!r}")
-    time.sleep(2.0)
-    refused(c, hf.resume_args(c, rid, grant=False), "expired earlier run")
-    refused(c, hf.resume_args(c, rid), "expired earlier run")
+    return c
+
+
+def past_deadline_ms(c, rid):
+    """Milliseconds the real clock is past the sealed deadline. Negative while live."""
+    binding = (hf.host(c, rid) / "binding").read_bytes()
+    start, budget = (int.from_bytes(binding[at:at + 8], "little") for at in (96, 104))
+    ensure(budget == SAFETY_DEADLINE_MS, f"the binding seals the deadline: {budget}")
+    return time.clock_gettime_ns(time.CLOCK_MONOTONIC_RAW) // 1_000_000 - (start + budget)
+
+
+def case_safety_only_earlier_run(writer):
+    """An expired earlier run is refused, although expiry waives the grant for a current one."""
+    expired = cut_with_pinned_clock(writer, 78, SAFETY_DEADLINE_MS)
+    live = cut_with_pinned_clock(writer, 85, 0)
+    ensure(past_deadline_ms(expired, 78) >= 0, "the earlier run is past its deadline")
+    ensure(past_deadline_ms(live, 85) < 0, "the control run is before its deadline")
+    for c, rid, what in ((expired, 78, "expired earlier run"), (live, 85, "unexpired earlier run")):
+        refused(c, hf.resume_args(c, rid, grant=False), what)
+        refused(c, hf.resume_args(c, rid), what)
+    # The writer still accepts its own record. Only the expired one ends without a grant.
+    r = hf.invoke(writer, hf.resume_args(live, 85, grant=False))
+    ensure((r.returncode, r.stdout, r.stderr) == (1, "", check.err("resume", "denied")),
+           f"the writer needs a grant before the deadline: {r.returncode} {r.stderr!r}")
+    r = hf.invoke(writer, hf.resume_args(expired, 78, grant=False))
+    ensure(r.returncode == 124 and json.loads(r.stdout)["terminal"]["cause"] == "timeout"
+           and len(expired.launches()) == 1, f"the writer ends its expired run: {r.returncode} {r.stderr!r}")
 
 
 def consumer(binary, c, rid, *mode):

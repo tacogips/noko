@@ -31,7 +31,9 @@ Emit one newline-terminated JSON object with exactly `sessionId`, `headRevision`
 boolean for hasMore. Each row has `revision`, `kind`, `serial`, `attempt`,
 `outcome` and `cause`. Use fixed lower snake case names from runstate
 Operation, Complete outcome and terminal cause. Use null for absent values.
-Only Dispatch, Progress and Complete carry event ticket serial and attempt.
+Only Dispatch, Progress, Complete, Park, Answer_True, Answer_False, Reconcile
+and Loss carry event ticket serial and attempt. They name one ticket in the
+record key. See [reconciled reads](noko-reconcile-reads.md).
 Keep one row per record including Reserve, Stop, Poll and Recover. Never
 merge by ticket. The durable key includes identity, full ticket and attempt.
 Reissued work can reuse a ticket with a new attempt. Host slot generation

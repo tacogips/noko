@@ -188,7 +188,9 @@ def main_flow(s):
     # New no-op restore invalidates once.
     put(s, "update", "k", 4, "d5", b"alpha")
     check(ok(restore(s, "s1", 6, "r2")) == b"s1\t6\t7\t0\n", "no-op restore")
-    check(ok(capture(s, "s1", 7, "c1", expires)) == first, "capture retry after writes")
+    # The exact retry repeats every argument, including the original expected epoch.
+    check(ok(capture(s, "s1", 1, "c1", expires)) == first, "capture retry after writes")
+    fails(capture(s, "s1", 7, "c1", expires), 1, CONFLICT)
     fails(capture(s, "s1", 7, "c2", expires), 1, CONFLICT)
 
 
@@ -198,7 +200,10 @@ def isolation_and_names(s):
     expires = int(time.time()) + 60
     ok(capture(s, long, 1, long, expires, scope=long))
     put(s, "update", long, 1, "u1", b"w", scope=long)
-    check(ok(restore(s, long, 2, long, scope=long)) == f"{long}\t2\t3\t1\n".encode(), "long names")
+    # The capture owns this delivery in the scope. Another verb under it conflicts.
+    fails(restore(s, long, 2, long, scope=long), 1, CONFLICT)
+    check(get(s, long, scope=long) == b"w", "a refused restore changes nothing")
+    check(ok(restore(s, long, 2, "y" * 128, scope=long)) == f"{long}\t2\t3\t1\n".encode(), "long names")
     check(get(s, long, scope=long) == b"v", "long value")
     # Same ID and key in a second scope is independent.
     put(s, "put", "k", 0, "o1", b"other", scope="b")

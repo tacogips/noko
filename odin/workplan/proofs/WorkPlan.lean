@@ -1,7 +1,7 @@
 -- Decision obligations for odin/workplan.
 --
 -- Scope: a model of `decide` over natural-number tags (0 register .. 9 promote
--- are edits, 10 list, 11 lanes, 12 show are reads). The theorems say that a
+-- and 23 unlink .. 26 unblock are edits, 10 list, 11 lanes, 12 show are reads). The theorems say that a
 -- dispatch can only come out of an edit whose tag, grant, topic and expected
 -- version all match the request and the snapshot, that a read never
 -- dispatches, that every edit with a missing grant or a stale version is
@@ -53,7 +53,7 @@ inductive Decision where
   | query (op : Nat)
   | dispatch (op : Nat) (exp : Nat)
 
-def isEdit (op : Nat) : Bool := decide (op ≤ 9)
+def isEdit (op : Nat) : Bool := decide (op ≤ 9 ∨ (23 ≤ op ∧ op ≤ 26))
 
 /-- Every grant an edit needs. -/
 def grantOk (op t : Nat) (c : Cap) : Bool :=

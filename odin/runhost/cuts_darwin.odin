@@ -11,8 +11,11 @@ package runhost
 // repeats the row, says go or die, and may move the scripted clock. RH_CLOCK
 // is the initial clock "wall,elapsed,valid,boot". A clock row is the advance
 // in milliseconds from the sealed start. A pinned clock reads the larger of the
-// two advances and stays stable until the next row.
+// two advances and stays stable until the next row. RH_ORIGIN_BACK=MS needs
+// RH_CLOCK and moves the start of a fresh run MS before the native reading, so a
+// later reader on the real clock finds the deadline passed without waiting.
 
+import fr "../flowrun"
 import rs "../runstate"
 import "core:os"
 import "core:strconv"
@@ -21,6 +24,7 @@ import "core:sys/posix"
 
 @(private)
 cuts_import_anchor :: proc() {
+	_ = fr.native_now_ms
 	_ = rs.Outcome.Success
 	_ = os.get_env_alloc
 	_ = strconv.parse_u64_of_base
@@ -58,6 +62,7 @@ when RUNHOST_DRIVER {
 		wall, elapsed:      u64,
 		origin:             u64,
 		origin_set:         bool,
+		origin_back:        u64,
 		// The record being published.
 		op:                 string,
 		attempt, revision:  u64,
@@ -126,6 +131,13 @@ when RUNHOST_DRIVER {
 			}
 			cut_clock_row(f[0], f[1], f[2], f[3])
 		}
+		back := os.get_env_alloc("RH_ORIGIN_BACK", context.allocator)
+		if back != "" {
+			cut.origin_back = cut_number(back)
+			if cut.origin_back == 0 || !cut.pinned {
+				cut_fail()
+			}
+		}
 		pipes := os.get_env_alloc("RH_CUT", context.allocator)
 		arms := os.get_env_alloc("RH_CUT_ARM", context.allocator)
 		if pipes == "" {
@@ -184,6 +196,13 @@ when RUNHOST_DRIVER {
 		state := Driver_Binding.Valid
 		if !cut.origin_set {
 			header, state = driver_header()
+			if state == .Absent && cut.origin_back != 0 {
+				start, valid := cut_origin_before(fr.native_now_ms(), cut.origin_back)
+				if !valid {
+					cut_fail()
+				}
+				return start, true, true
+			}
 		}
 		fail: bool
 		ms, ok, handled, fail = cut_clock_apply(&cut, header, state)
@@ -191,6 +210,16 @@ when RUNHOST_DRIVER {
 			cut_fail()
 		}
 		return
+	}
+
+	// The start of a fresh run set back from the native reading. Zero is the lost
+	// clock value, so a reading that does not exceed the shift is refused.
+	@(private)
+	cut_origin_before :: proc(native, back: u64) -> (start: u64, ok: bool) {
+		if native <= back {
+			return 0, false
+		}
+		return native - back, true
 	}
 
 	// The scripted reading for one binding state. The first valid binding fixes

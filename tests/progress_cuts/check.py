@@ -495,7 +495,7 @@ def case_no_replacement_bounds():
 
 
 def case_release_has_no_controls():
-    markers = (b"RH_CUT", b"RH_CLOCK", b"cut_pre_claim", b"cut_before_append", b"cut_image_synced",
+    markers = (b"RH_CUT", b"RH_CLOCK", b"RH_ORIGIN_BACK", b"cut_pre_claim", b"cut_before_append", b"cut_image_synced",
                b"cut_confirm_prepared")
     plain, armed = Path(BIN).read_bytes(), Path(DRIVER).read_bytes()
     for m in markers:
@@ -538,6 +538,9 @@ def case_malformed_controls():
     refused_control("zero occurrence", arms="cut_before_publish/dispatch/0")
     # A pinned clock needs the binding, and a malformed run id makes it invalid.
     refused_control("invalid binding", extra={"RH_CLOCK": "1,1,1,0", "RH_RUN_ID": "007"})
+    refused_control("origin without a clock", extra={"RH_ORIGIN_BACK": "1000"})
+    refused_control("zero origin", extra={"RH_CLOCK": "0,0,1,0", "RH_ORIGIN_BACK": "0"})
+    refused_control("origin before the clock began", extra={"RH_CLOCK": "0,0,1,0", "RH_ORIGIN_BACK": str(2**63)})
 
 
 def main():

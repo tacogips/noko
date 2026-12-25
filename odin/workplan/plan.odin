@@ -467,7 +467,7 @@ decide :: proc(req: Request, cap: Capability, facts: Facts) -> Decision {
 		}
 		cmd = wb.Promote{topic = r.topic, task = r.task, comment = r.comment}
 	case Unlink_Req: cmd = wb.Remove_Link{topic = r.topic, from = r.from, to = r.to}
-	case Depend_Req: cmd = wb.Add_Dependency{topic = r.topic, task = r.task, required = r.required}
+	case Depend_Req: cmd = depend_command(r)
 	case Undepend_Req: cmd = wb.Remove_Dependency{topic = r.topic, task = r.task, required = r.required}
 	case Unblock_Req: cmd = wb.Unblock{id = r.task, expected_revision = r.revision}
 	case Handover_Req: return Signed_Dispatch{op = op, req = r.signed, sig = r.sig, expected = cap.expected}
