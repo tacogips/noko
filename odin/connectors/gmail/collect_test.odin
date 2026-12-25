@@ -183,8 +183,6 @@ attachments_deduplicate_by_message_and_key_and_keep_the_first_projection :: proc
 	refused(t, &c, before, "unnamed message", unnamed[:], .Bad_Response)
 	no_key := [?]Attachment{att_of("D", "", "1")}
 	refused(t, &c, before, "empty key", no_key[:], .Bad_Response)
-	no_part := [?]Attachment{att_of("D", "x", "")}
-	refused(t, &c, before, "empty part", no_part[:], .Bad_Response)
 	negative := att_of("D", "x", "1")
 	negative.size = -1
 	negative_list := [?]Attachment{negative}
@@ -197,6 +195,12 @@ attachments_deduplicate_by_message_and_key_and_keep_the_first_projection :: proc
 	// Exactly the page cap is accepted.
 	testing.expect_value(t, commit_only(&c, {item_of("D", "t3")}, "p4", over[:MAX_PAGE_ATTACHMENTS]), Status.Ok)
 	testing.expect_value(t, len(c.attachments), 4 + MAX_PAGE_ATTACHMENTS)
+	// The root part of a mail that is one file has the part id "".
+	one := collection_make(context.allocator)
+	defer collection_destroy(&one)
+	root := [?]Attachment{att_of("D", "x", "")}
+	testing.expect_value(t, commit_only(&one, {item_of("D", "t3")}, "", root[:]), Status.Ok)
+	testing.expect_value(t, len(one.attachments), 1)
 }
 
 // refused offers one new message D with the attachments and requires the typed

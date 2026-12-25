@@ -297,12 +297,13 @@ page_commit :: proc(c: ^Collection, pg: Page, auth: Authority, cancelled: bool) 
 }
 
 // attachments_valid checks identities before any row changes. Every attachment
-// names a page item, carries a key and a part, and no pair repeats.
+// names a page item, carries a key, and no pair repeats.
 @(private)
 attachments_valid :: proc(pg: Page) -> Status {
 	if len(pg.attachments) > MAX_PAGE_ATTACHMENTS {return .Limit}
 	for a, i in pg.attachments {
-		if !valid_id(a.message) || len(a.key) == 0 || len(a.part) == 0 || a.size < 0 {return .Bad_Response}
+		// The root part of a mail that is one file has the part id "".
+		if !valid_id(a.message) || len(a.key) == 0 || a.size < 0 {return .Bad_Response}
 		named := false
 		for it in pg.items {
 			if it.id == a.message {named = true}

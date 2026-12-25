@@ -300,8 +300,13 @@ message_projection_drops_extra_fields_and_checks_identity :: proc(t: ^testing.T)
 	testing.expect_value(t, strings.to_string(b), `{"id":"fixture-1","threadId":"thread-1","snippet":"synthetic"}`)
 	_, st = project_message(transmute([]u8)good, "fixture-2", context.temp_allocator)
 	testing.expect_value(t, st, Status.Bad_Response)
+	// The provider may leave out an empty snippet. Another type stays refused.
 	missing := `{"id":"fixture-1","threadId":"thread-1"}`
-	_, st = project_message(transmute([]u8)missing, "fixture-1", context.temp_allocator)
+	bare, bare_st := project_message(transmute([]u8)missing, "fixture-1", context.temp_allocator)
+	testing.expect_value(t, bare_st, Status.Ok)
+	testing.expect_value(t, bare.snippet, "")
+	wrong := `{"id":"fixture-1","threadId":"thread-1","snippet":7}`
+	_, st = project_message(transmute([]u8)wrong, "fixture-1", context.temp_allocator)
 	testing.expect_value(t, st, Status.Bad_Response)
 	empty_thread := `{"id":"fixture-1","threadId":"","snippet":"s"}`
 	_, st = project_message(transmute([]u8)empty_thread, "fixture-1", context.temp_allocator)

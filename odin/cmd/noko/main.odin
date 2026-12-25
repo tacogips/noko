@@ -15,7 +15,6 @@ import documentcli "../../documentcli"
 import flowapi "../../flowapi"
 import flowgraph "../../flowgraph"
 import flowrun "../../flowrun"
-import gmail "../../connectors/gmail"
 import web "../../connectors/web"
 import hookcli "../../hookcli"
 import knowledgecli "../../knowledgecli"
@@ -666,11 +665,8 @@ main :: proc() {
 		flowrun.native_ignore_sigpipe()
 		os.exit(topiccli.process_main(args[2:]))
 	}
-	// Read-only Gmail connector. The shipping binary has no trusted context and no
-	// transport, so every route refuses before any effect.
-	if len(args) >= 2 && args[1] == "gmail" {
-		os.exit(gmail.process_main(args[2:]))
-	}
+	// Read-only Gmail connector for an account signed in with `google auth login`.
+	if len(args) >= 2 && args[1] == "gmail" {os.exit(gmail_main(args[2:]))}
 	if len(args) >= 2 && args[1] == "google" {os.exit(google_main(args[2:]))}
 	// Public web pages and feeds: public addresses only, no credential, untrusted text.
 	if len(args) >= 2 && args[1] == "web" {

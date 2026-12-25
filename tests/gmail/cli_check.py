@@ -24,6 +24,10 @@ TOKEN = "synthetic-bearer-token"
 PREFIX = "/gmail/v1/users/me/"
 FIELDS = "id,threadId,snippet"
 LIST_FIELDS = "messages(id,threadId),nextPageToken"
+PROFILE_MASK = "emailAddress,messagesTotal,threadsTotal,historyId"
+LABELS_MASK = "labels(id,name,type,messageListVisibility,labelListVisibility,color(textColor,backgroundColor))"
+THREAD_MASK = "id,historyId,snippet,messages(id,threadId,snippet)"
+THREADS_MASK = "threads(id,snippet,historyId),nextPageToken,resultSizeEstimate"
 # The detail mask of a collection. It names the part fields down to the nesting
 # limit of six and never selects inline data, headers or addresses.
 PART_FIELDS = "partId,filename,mimeType,body(attachmentId,size)"
@@ -186,19 +190,19 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, b"{}")
 
     def profile(self, pairs):
-        if pairs != {"fields": "messagesTotal,threadsTotal"}:
+        if pairs != {"fields": PROFILE_MASK}:
             return self.reply(400, b"{}")
         self.reply(200, json.dumps({"messagesTotal": 42, "threadsTotal": 7, "emailAddress": "nobody@example.invalid",
                                     "historyId": "1"}).encode())
 
     def labels(self, pairs):
-        if pairs != {"fields": "labels(id,name)"}:
+        if pairs != {"fields": LABELS_MASK}:
             return self.reply(400, b"{}")
         self.reply(200, json.dumps({"labels": [{"id": "INBOX", "name": "INBOX", "type": "system"},
                                                {"id": "Label_1", "name": "Work", "color": {"x": 1}}]}).encode())
 
     def thread(self, ident, pairs):
-        if pairs != {"format": "minimal", "fields": "id,messages(id,threadId)"}:
+        if pairs != {"format": "minimal", "fields": THREAD_MASK}:
             return self.reply(400, b"{}")
         if ident == "thread-unauth":
             return self.reply(401, b"{}")
@@ -209,7 +213,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, b"{}")
 
     def threads(self, pairs):
-        if pairs.get("fields") != "threads(id),nextPageToken" or "maxResults" not in pairs:
+        if pairs.get("fields") != THREADS_MASK or "maxResults" not in pairs:
             return self.reply(400, b"{}")
         page = THREADS_PAGES.get(pairs.get("pageToken", ""))
         if page is None:
@@ -383,13 +387,15 @@ def main():
     def detail(message):
         return (PREFIX + f"messages/{message}", DETAIL_QUERY)
 
-    # Shipping binary. Every route refuses before any effect.
+    # Shipping binary with an empty private HOME. Every read asks for a sign-in,
+    # a digest finds no collection and nothing is created. The third value says
+    # whether stderr holds the one explaining line; parser refusals print none.
     routes = [
         (["message", "get", "--account", "acct1", "--id", "fixture-1"], 3, "denied"),
         (["messages", "list", "--account", "acct1"], 3, "denied"),
         (["collect", "--account", "acct1", "--q", "x"], 3, "denied"),
         (["resume", "--account", "acct1", "--q", "x"], 3, "denied"),
-        (["digest", "--account", "acct1", "--q", "x"], 3, "denied"),
+        (["digest", "--account", "acct1", "--q", "x"], 2, "invalid"),
         # The ordinary refusal of the five reads without a transport and without a context.
         (["profile", "--account", "acct1"], 3, "denied"),
         (["labels", "--account", "acct1"], 3, "denied"),
@@ -409,16 +415,21 @@ def main():
         (["bogus"], 2, "missing"),
         ([], 2, "missing"),
     ]
+    def one_line(err):
+        return err.startswith("noko gmail: ") and err.count("\n") == 1 and err.endswith("\n")
+
     for args, code, status in routes:
         rc, out, err = ship(*args)
-        expect(rc == code and status_of(out) == status and err == "", f"shipping {args} gave {rc} {out!r} {err!r}")
-        expect(TOKEN not in out, "shipping output leaked the token")
+        explained = status == "denied" and args[0] not in ("send", "draft") or args[:1] == ["digest"]
+        expect(rc == code and status_of(out) == status, f"shipping {args} gave {rc} {out!r} {err!r}")
+        expect(one_line(err) if explained else err == "", f"shipping {args} wrote {err!r}")
+        expect(TOKEN not in out + err, "shipping output leaked the token")
     # Forged environment cannot supply a transport, a token or authority.
     forged = {"GMAIL_FIXTURE": "1", "GMAIL_PORT": str(server.port), "GMAIL_TOKEN": TOKEN, "GMAIL_STORE": str(scratch)}
     for args in (["message", "get", "--account", "acct1", "--id", "fixture-1"], ["profile", "--account", "acct1"],
                  ["collect", "--account", "acct1", "--q", "x"]):
         rc, out, err = ship(*args, forged=forged)
-        expect(rc == 3 and status_of(out) == "denied" and err == "", f"forged environment {args} gave {rc} {out!r} {err!r}")
+        expect(rc == 3 and status_of(out) == "denied" and one_line(err), f"forged environment {args} gave {rc} {out!r} {err!r}")
     expect(not server.log, "shipping binary reached the provider")
     expect(not any(scratch.glob("**/*.db")), "shipping binary created a database")
 
@@ -435,7 +446,7 @@ def main():
 
     # Failure mapping, exactly one request each.
     for ident, code, status in [("wrongid", 5, "bad_response"), ("unauth", 5, "auth"), ("forbidden", 5, "auth"),
-                                ("redirect", 5, "http"), ("missing", 5, "bad_response"), ("gzip", 5, "bad_response"),
+                                ("redirect", 5, "http"), ("missing", 0, None), ("gzip", 5, "bad_response"),
                                 ("toobig", 5, "limit"), ("exact", 0, None), ("stall", 5, "timeout"), ("nonesuch", 5, "http")]:
         rc, out, err = fx(root, "message", "get", "--account", "acct1", "--id", ident)
         expect(rc == code, f"{ident} exit {rc} {out!r} {err!r}")
@@ -443,6 +454,8 @@ def main():
             expect(status_of(out) == status, f"{ident} status {out!r}")
         expect(len(server.log) == 1, f"{ident} issued {len(server.log)} requests")
         expect(TOKEN not in out + err, f"{ident} leaked the token")
+        if ident == "missing":
+            expect(out == '{"ok":true,"data":{"id":"missing","threadId":"t","snippet":""}}\n', f"absent snippet {out!r}")
 
     # Admission refusals produce zero effects.
     for name, args, opts, code, status in [
@@ -486,23 +499,23 @@ def main():
         expect(TOKEN not in out + err, f"{args} leaked the token")
         return out
 
-    out = one_get(["profile", "--account", "acct1"], PREFIX + "profile", [("fields", "messagesTotal,threadsTotal")])
-    expect(out == '{"ok":true,"data":{"messagesTotal":42,"threadsTotal":7}}\n', f"profile output {out!r}")
-    expect("example.invalid" not in out, "profile exported the address")
-    out = one_get(["labels", "--account", "acct1"], PREFIX + "labels", [("fields", "labels(id,name)")])
-    expect(json.loads(out) == {"ok": True, "data": {"labels": [{"id": "INBOX", "name": "INBOX"}, {"id": "Label_1", "name": "Work"}]}},
-           f"labels output {out!r}")
+    out = one_get(["profile", "--account", "acct1"], PREFIX + "profile", [("fields", PROFILE_MASK)])
+    expect(out == '{"ok":true,"data":{"emailAddress":"nobody@example.invalid","messagesTotal":42,"threadsTotal":7,"historyId":"1"}}\n',
+           f"profile output {out!r}")
+    out = one_get(["labels", "--account", "acct1"], PREFIX + "labels", [("fields", LABELS_MASK)])
+    expect(json.loads(out) == {"ok": True, "data": {"labels": [{"id": "INBOX", "name": "INBOX", "type": "system"},
+                                                              {"id": "Label_1", "name": "Work"}]}}, f"labels output {out!r}")
     out = one_get(["thread", "get", "--account", "acct1", "--id", "thread-1"], PREFIX + "threads/thread-1",
-                  [("format", "minimal"), ("fields", "id,messages(id,threadId)")])
-    expect(out == '{"ok":true,"data":{"id":"thread-1","messages":[{"id":"ma","threadId":"thread-1"},{"id":"mb","threadId":"thread-1"}]}}\n',
+                  [("format", "minimal"), ("fields", THREAD_MASK)])
+    expect(out == '{"ok":true,"data":{"id":"thread-1","historyId":"9","messages":[{"id":"ma","threadId":"thread-1"},{"id":"mb","threadId":"thread-1"}]}}\n',
            f"thread output {out!r}")
     expect("labelIds" not in out, "thread exported an unselected field")
     out = one_get(["threads", "list", "--account", "acct1", "--first", "2", "--q", "x"], PREFIX + "threads",
-                  [("maxResults", "2"), ("q", "x"), ("fields", "threads(id),nextPageToken")])
-    expect(out == '{"ok":true,"data":{"threads":[{"id":"t1"},{"id":"t2"}],"nextPageToken":"tp1"}}\n', f"threads output {out!r}")
-    expect("drop" not in out, "threads exported an unselected field")
+                  [("maxResults", "2"), ("q", "x"), ("fields", THREADS_MASK)])
+    expect(out == '{"ok":true,"data":{"threads":[{"id":"t1","snippet":"drop"},{"id":"t2"}],"nextPageToken":"tp1"}}\n',
+           f"threads output {out!r}")
     out = one_get(["threads", "list", "--account", "acct1", "--first", "2", "--q", "x", "--after", "tp1"], PREFIX + "threads",
-                  [("maxResults", "2"), ("pageToken", "tp1"), ("q", "x"), ("fields", "threads(id),nextPageToken")])
+                  [("maxResults", "2"), ("pageToken", "tp1"), ("q", "x"), ("fields", THREADS_MASK)])
     expect(out == '{"ok":true,"data":{"threads":[{"id":"t3"}]}}\n', f"last threads output {out!r}")
     out = one_get(["attachment", "get", "--account", "acct1", "--message", "na", "--id", "att-note"],
                   PREFIX + "messages/na/attachments/att-note", [("fields", "size,data")])

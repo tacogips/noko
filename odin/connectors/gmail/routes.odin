@@ -11,6 +11,16 @@ import "core:mem"
 import "core:strings"
 import "core:unicode/utf8"
 
+// Fields are printed in mask order.
+@(private)
+PROFILE_MASK :: "emailAddress,messagesTotal,threadsTotal,historyId"
+@(private)
+LABELS_MASK :: "labels(id,name,type,messageListVisibility,labelListVisibility,color(textColor,backgroundColor))"
+@(private)
+THREAD_MASK :: "id,historyId,snippet,messages(id,threadId,snippet)"
+@(private)
+THREADS_MASK :: "threads(id,snippet,historyId),nextPageToken,resultSizeEstimate"
+
 @(private)
 mask_target :: proc(b: ^strings.Builder, mask: string) {
 	strings.write_string(b, "fields=")
@@ -21,7 +31,7 @@ profile_target :: proc(allocator: mem.Allocator) -> string {
 	b := strings.builder_make(allocator)
 	strings.write_string(&b, API_PREFIX)
 	strings.write_string(&b, "profile?")
-	mask_target(&b, "messagesTotal,threadsTotal")
+	mask_target(&b, PROFILE_MASK)
 	return strings.to_string(b)
 }
 
@@ -29,7 +39,7 @@ labels_target :: proc(allocator: mem.Allocator) -> string {
 	b := strings.builder_make(allocator)
 	strings.write_string(&b, API_PREFIX)
 	strings.write_string(&b, "labels?")
-	mask_target(&b, "labels(id,name)")
+	mask_target(&b, LABELS_MASK)
 	return strings.to_string(b)
 }
 
@@ -40,7 +50,7 @@ thread_target :: proc(id: string, allocator: mem.Allocator) -> (target: string, 
 	strings.write_string(&b, "threads/")
 	strings.write_string(&b, id)
 	strings.write_string(&b, "?format=minimal&")
-	mask_target(&b, "id,messages(id,threadId)")
+	mask_target(&b, THREAD_MASK)
 	return strings.to_string(b), true
 }
 
@@ -59,12 +69,13 @@ threads_target :: proc(first: int, after, q: string, has_q: bool, allocator: mem
 		encode_query_value(&b, q)
 	}
 	strings.write_byte(&b, '&')
-	mask_target(&b, "threads(id),nextPageToken")
+	mask_target(&b, THREADS_MASK)
 	return strings.to_string(b), true
 }
 
 attachment_target :: proc(message, id: string, allocator: mem.Allocator) -> (target: string, ok: bool) {
-	if !valid_id(message) || !valid_id(id) {return "", false}
+	// id is a provider attachment id, or "p." and a part id in a collection.
+	if !valid_id(message) || !valid_attachment_id(id) {return "", false}
 	b := strings.builder_make(allocator)
 	strings.write_string(&b, API_PREFIX)
 	strings.write_string(&b, "messages/")
@@ -162,25 +173,177 @@ write_count_pair :: proc(out: ^strings.Builder, name: string, n: int) {
 	strings.write_int(out, n)
 }
 
-// project_profile keeps the two counts and nothing else.
+// The profile fields that the reads and the mailbox check use. The strings
+// borrow from the parsed value.
+Profile :: struct {
+	address:     string,
+	messages:    int,
+	threads:     int,
+	history:     string,
+	has_address: bool,
+	has_history: bool,
+}
+
+// 1 to 20 decimal digits, the text of an unsigned 64 bit history id.
+@(private)
+valid_history :: proc(s: string) -> bool {
+	if len(s) < 1 || len(s) > 20 {return false}
+	for c in transmute([]u8)s {
+		if c < '0' || c > '9' {return false}
+	}
+	return true
+}
+
+// 3 to 254 printable ASCII bytes with exactly one @.
+@(private)
+valid_address :: proc(s: string) -> bool {
+	if len(s) < 3 || len(s) > 254 {return false}
+	at := 0
+	for c in transmute([]u8)s {
+		if c < 0x21 || c > 0x7e {return false}
+		if c == '@' {at += 1}
+	}
+	return at == 1
+}
+
+// A label type or visibility word.
+@(private)
+valid_word :: proc(s: string) -> bool {
+	if len(s) < 1 || len(s) > 64 {return false}
+	for c in transmute([]u8)s {
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') {return false}
+	}
+	return true
+}
+
+// "#" and six hexadecimal digits.
+@(private)
+valid_colour :: proc(s: string) -> bool {
+	if len(s) != 7 || s[0] != '#' {return false}
+	for c in transmute([]u8)s[1:] {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {return false}
+	}
+	return true
+}
+
+@(private)
+valid_snippet :: proc(s: string) -> bool {
+	return len(s) <= MAX_LIST_BODY && utf8.valid_string(s)
+}
+
+// The two counts are required. The address and the history id may be absent
+// and are refused when they are present and malformed.
+profile_fields :: proc(o: json.Object) -> (p: Profile, st: Status) {
+	messages, ok_m := int_field(o, "messagesTotal", MAX_COUNT)
+	threads, ok_t := int_field(o, "threadsTotal", MAX_COUNT)
+	address, has_address, ok_a := optional_string(o, "emailAddress")
+	history, has_history, ok_h := optional_string(o, "historyId")
+	if !ok_m || !ok_t || !ok_a || !ok_h {return {}, .Bad_Response}
+	if has_address && !valid_address(address) {return {}, .Bad_Response}
+	if has_history && !valid_history(history) {return {}, .Bad_Response}
+	return Profile{address = address, messages = messages, threads = threads, history = history, has_address = has_address, has_history = has_history}, .Ok
+}
+
+// ,"name":"value" for a field that is present. The object is not empty here.
+@(private)
+write_optional :: proc(out: ^strings.Builder, name, value: string, present: bool) {
+	if !present {return}
+	strings.write_string(out, ",\"")
+	strings.write_string(out, name)
+	strings.write_string(out, "\":")
+	write_json_string(out, value)
+}
+
+// project_profile keeps the four selected fields.
 project_profile :: proc(body: []u8, out: ^strings.Builder) -> Status {
 	if len(body) > MAX_LIST_BODY {return .Limit}
 	value, o, ok := parse_object(body, MAX_LIST_BODY, context.temp_allocator)
 	if !ok {return .Bad_Response}
 	defer json.destroy_value(value, context.temp_allocator)
-	messages, ok_m := int_field(o, "messagesTotal", MAX_COUNT)
-	threads, ok_t := int_field(o, "threadsTotal", MAX_COUNT)
-	if !ok_m || !ok_t {return .Bad_Response}
+	p, st := profile_fields(o)
+	if st != .Ok {return st}
 	strings.write_byte(out, '{')
-	write_count_pair(out, "messagesTotal", messages)
+	if p.has_address {
+		strings.write_string(out, "\"emailAddress\":")
+		write_json_string(out, p.address)
+		strings.write_byte(out, ',')
+	}
+	write_count_pair(out, "messagesTotal", p.messages)
 	strings.write_byte(out, ',')
-	write_count_pair(out, "threadsTotal", threads)
+	write_count_pair(out, "threadsTotal", p.threads)
+	write_optional(out, "historyId", p.history, p.has_history)
 	strings.write_byte(out, '}')
 	return .Ok
 }
 
-// project_labels keeps label ids and names. An absent list means no labels.
-// Ids must be unique.
+@(private)
+Label :: struct {
+	id, name:                      string,
+	kind, message_list, label_list: string,
+	text, background:              string,
+	has_kind, has_message_list:    bool,
+	has_label_list, has_color:     bool,
+	has_text, has_background:      bool,
+}
+
+// One label, borrowed from the parsed value. Present optional values must be
+// valid. A color without either value is no color.
+@(private)
+label_fields :: proc(o: json.Object) -> (l: Label, ok: bool) {
+	id, ok_id := string_field(o, "id")
+	name, ok_name := string_field(o, "name")
+	if !ok_id || !ok_name || !valid_id(id) {return {}, false}
+	if len(name) == 0 || len(name) > MAX_LABEL_NAME || !utf8.valid_string(name) {return {}, false}
+	l.id, l.name = id, name
+	ok_kind, ok_message, ok_list: bool
+	l.kind, l.has_kind, ok_kind = optional_string(o, "type")
+	l.message_list, l.has_message_list, ok_message = optional_string(o, "messageListVisibility")
+	l.label_list, l.has_label_list, ok_list = optional_string(o, "labelListVisibility")
+	if !ok_kind || !ok_message || !ok_list {return {}, false}
+	if l.has_kind && !valid_word(l.kind) {return {}, false}
+	if l.has_message_list && !valid_word(l.message_list) {return {}, false}
+	if l.has_label_list && !valid_word(l.label_list) {return {}, false}
+	if v, has := o["color"]; has {
+		co, is_obj := v.(json.Object)
+		if !is_obj {return {}, false}
+		ok_text, ok_back: bool
+		l.text, l.has_text, ok_text = optional_string(co, "textColor")
+		l.background, l.has_background, ok_back = optional_string(co, "backgroundColor")
+		if !ok_text || !ok_back {return {}, false}
+		if l.has_text && !valid_colour(l.text) {return {}, false}
+		if l.has_background && !valid_colour(l.background) {return {}, false}
+		l.has_color = l.has_text || l.has_background
+	}
+	return l, true
+}
+
+@(private)
+write_label :: proc(out: ^strings.Builder, l: Label) {
+	strings.write_string(out, "{\"id\":")
+	write_json_string(out, l.id)
+	strings.write_string(out, ",\"name\":")
+	write_json_string(out, l.name)
+	write_optional(out, "type", l.kind, l.has_kind)
+	write_optional(out, "messageListVisibility", l.message_list, l.has_message_list)
+	write_optional(out, "labelListVisibility", l.label_list, l.has_label_list)
+	if l.has_color {
+		strings.write_string(out, ",\"color\":{")
+		if l.has_text {
+			strings.write_string(out, "\"textColor\":")
+			write_json_string(out, l.text)
+			if l.has_background {strings.write_byte(out, ',')}
+		}
+		if l.has_background {
+			strings.write_string(out, "\"backgroundColor\":")
+			write_json_string(out, l.background)
+		}
+		strings.write_byte(out, '}')
+	}
+	strings.write_byte(out, '}')
+}
+
+// project_labels keeps the selected label fields. An absent list means no
+// labels. Ids must be unique. The whole list is checked before any is written.
 project_labels :: proc(body: []u8, out: ^strings.Builder) -> Status {
 	if len(body) > MAX_LIST_BODY {return .Limit}
 	value, o, ok := parse_object(body, MAX_LIST_BODY, context.temp_allocator)
@@ -197,27 +360,38 @@ project_labels :: proc(body: []u8, out: ^strings.Builder) -> Status {
 	for item in arr {
 		lo, is_obj := item.(json.Object)
 		if !is_obj {return .Bad_Response}
-		id, ok_id := string_field(lo, "id")
-		name, ok_name := string_field(lo, "name")
-		if !ok_id || !ok_name || !valid_id(id) {return .Bad_Response}
-		if len(name) == 0 || len(name) > MAX_LABEL_NAME || !utf8.valid_string(name) {return .Bad_Response}
-		if id in seen {return .Bad_Response}
-		seen[id] = {}
+		l, valid := label_fields(lo)
+		if !valid || l.id in seen {return .Bad_Response}
+		seen[l.id] = {}
 	}
 	strings.write_string(out, "{\"labels\":[")
 	for item, i in arr {
-		lo := item.(json.Object)
-		id, _ := string_field(lo, "id")
-		name, _ := string_field(lo, "name")
+		l, _ := label_fields(item.(json.Object))
 		if i > 0 {strings.write_byte(out, ',')}
-		strings.write_string(out, "{\"id\":")
-		write_json_string(out, id)
-		strings.write_string(out, ",\"name\":")
-		write_json_string(out, name)
-		strings.write_byte(out, '}')
+		write_label(out, l)
 	}
 	strings.write_string(out, "]}")
 	return .Ok
+}
+
+// The history id and snippet of a thread or message. Both may be absent.
+@(private)
+Extras :: struct {
+	history, snippet:         string,
+	has_history, has_snippet: bool,
+}
+
+@(private)
+extra_fields :: proc(o: json.Object, with_history: bool) -> (e: Extras, ok: bool) {
+	ok_s: bool
+	e.snippet, e.has_snippet, ok_s = optional_string(o, "snippet")
+	if !ok_s || (e.has_snippet && !valid_snippet(e.snippet)) {return {}, false}
+	if with_history {
+		ok_h: bool
+		e.history, e.has_history, ok_h = optional_string(o, "historyId")
+		if !ok_h || (e.has_history && !valid_history(e.history)) {return {}, false}
+	}
+	return e, true
 }
 
 // project_thread checks the thread identity and that every member message
@@ -229,6 +403,8 @@ project_thread :: proc(body: []u8, want_id: string, out: ^strings.Builder) -> St
 	defer json.destroy_value(value, context.temp_allocator)
 	id, ok_id := string_field(o, "id")
 	if !ok_id || id != want_id || !valid_id(id) {return .Bad_Response}
+	head, head_ok := extra_fields(o, true)
+	if !head_ok {return .Bad_Response}
 	list, has := o["messages"]
 	arr, is_arr := list.(json.Array)
 	if !has || !is_arr || len(arr) == 0 {return .Bad_Response}
@@ -240,19 +416,25 @@ project_thread :: proc(body: []u8, want_id: string, out: ^strings.Builder) -> St
 		mid, ok_mid := string_field(mo, "id")
 		parent, ok_parent := string_field(mo, "threadId")
 		if !ok_mid || !ok_parent || !valid_id(mid) || parent != id {return .Bad_Response}
+		if _, fine := extra_fields(mo, false); !fine {return .Bad_Response}
 		if mid in seen {return .Bad_Response}
 		seen[mid] = {}
 	}
 	strings.write_string(out, "{\"id\":")
 	write_json_string(out, id)
+	write_optional(out, "historyId", head.history, head.has_history)
+	write_optional(out, "snippet", head.snippet, head.has_snippet)
 	strings.write_string(out, ",\"messages\":[")
 	for item, i in arr {
-		mid, _ := string_field(item.(json.Object), "id")
+		mo := item.(json.Object)
+		mid, _ := string_field(mo, "id")
+		e, _ := extra_fields(mo, false)
 		if i > 0 {strings.write_byte(out, ',')}
 		strings.write_string(out, "{\"id\":")
 		write_json_string(out, mid)
 		strings.write_string(out, ",\"threadId\":")
 		write_json_string(out, id)
+		write_optional(out, "snippet", e.snippet, e.has_snippet)
 		strings.write_byte(out, '}')
 	}
 	strings.write_string(out, "]}")
@@ -267,6 +449,13 @@ project_threads :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> St
 	defer json.destroy_value(value, context.temp_allocator)
 	next, tok_ok := next_token(o)
 	if !tok_ok {return .Bad_Response}
+	estimate := 0
+	has_estimate := "resultSizeEstimate" in o
+	if has_estimate {
+		n, fine := int_field(o, "resultSizeEstimate", MAX_COUNT)
+		if !fine {return .Bad_Response}
+		estimate = n
+	}
 	arr: json.Array
 	if list, has := o["threads"]; has {
 		a, is_arr := list.(json.Array)
@@ -279,20 +468,46 @@ project_threads :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> St
 		if !is_obj {return .Bad_Response}
 		id, ok_id := string_field(to, "id")
 		if !ok_id || !valid_id(id) || id in seen {return .Bad_Response}
+		if _, fine := extra_fields(to, true); !fine {return .Bad_Response}
 		seen[id] = {}
 	}
 	strings.write_string(out, "{\"threads\":[")
 	for item, i in arr {
-		id, _ := string_field(item.(json.Object), "id")
+		to := item.(json.Object)
+		id, _ := string_field(to, "id")
+		e, _ := extra_fields(to, true)
 		if i > 0 {strings.write_byte(out, ',')}
 		strings.write_string(out, "{\"id\":")
 		write_json_string(out, id)
+		write_optional(out, "snippet", e.snippet, e.has_snippet)
+		write_optional(out, "historyId", e.history, e.has_history)
 		strings.write_byte(out, '}')
 	}
 	strings.write_byte(out, ']')
 	write_next(out, next)
+	if has_estimate {
+		strings.write_byte(out, ',')
+		write_count_pair(out, "resultSizeEstimate", estimate)
+	}
 	strings.write_byte(out, '}')
 	return .Ok
+}
+
+// reason_of_body names why the provider refused. It searches for fixed words;
+// the body is never printed or kept.
+reason_of_body :: proc(status: int, body: []u8) -> Reason {
+	if status == 429 {return .Rate}
+	text := string(body)
+	for word in ([]string{"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}) {
+		if strings.contains(text, word) {return .Rate}
+	}
+	for word in ([]string{"accessNotConfigured", "SERVICE_DISABLED"}) {
+		if strings.contains(text, word) {return .Api_Disabled}
+	}
+	for word in ([]string{"insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}) {
+		if strings.contains(text, word) {return .Scope}
+	}
+	return .None
 }
 
 // base64url_decoded_len checks the alphabet, the optional padding and the

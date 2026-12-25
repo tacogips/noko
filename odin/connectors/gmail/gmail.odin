@@ -10,9 +10,15 @@ package gmail
 // fixtures. Shipping builds leave it false and contain none of that code.
 FIXTURE :: #config(GMAIL_FIXTURE, false)
 
+import "core:strings"
+import "core:unicode/utf8"
+
 READONLY_SCOPE ::"https://www.googleapis.com/auth/gmail.readonly"
 MAX_ID :: 128
-MAX_TEXT :: 1024
+MAX_TEXT :: 4096
+MAX_ATTACHMENT_ID :: 2048 // real attachment ids are several hundred bytes
+MAX_ERROR_BODY :: 16 * 1024
+MAX_SAVE_PATH :: 1023
 DEFAULT_FIRST :: 25
 MAX_FIRST :: 100
 
@@ -62,6 +68,20 @@ Request :: struct {
 	after:   string,
 	first:   int,
 	has_q:   bool,
+	save:    string, // borrowed; only attachment get
+}
+
+// Why the last failure happened, when the status alone does not say.
+Reason :: enum u8 {
+	None,
+	Rate,
+	Api_Disabled,
+	Scope,
+	Other_Mailbox,
+	Already_Collected,
+	Not_Collected,
+	File_Exists,
+	File_Failed,
 }
 
 Grant :: struct {
@@ -175,6 +195,29 @@ valid_id :: proc(s: string) -> bool {
 	return true
 }
 
+// The alphabet of valid_id with its own limit: the provider's attachment ids
+// are far longer than message ids.
+valid_attachment_id :: proc(s: string) -> bool {
+	limit := MAX_ATTACHMENT_ID
+	when MUTANT == "short_attachment_id" {
+		limit = MAX_ID
+	}
+	if len(s) < 1 || len(s) > limit {return false}
+	for c in transmute([]u8)s {
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {return false}
+	}
+	return true
+}
+
+// {"ok":false,"status":"..."} and the exit code of the status.
+write_failure :: proc(b: ^strings.Builder, st: Status) -> int {
+	strings.write_string(b, "{\"ok\":false,\"status\":\"")
+	strings.write_string(b, status_name(st))
+	strings.write_string(b, "\"}\n")
+	return exit_code(st)
+}
+
 @(private)
 valid_account :: proc(s: string) -> bool {
 	return valid_id(s)
@@ -200,6 +243,16 @@ parse_first :: proc(s: string) -> (n: int, ok: bool) {
 	return n, n >= 1 && n <= MAX_FIRST
 }
 
+// A save path: valid UTF-8 without control bytes. It is data for open(2) only.
+@(private)
+valid_save :: proc(s: string) -> bool {
+	if len(s) < 1 || len(s) > MAX_SAVE_PATH || !utf8.valid_string(s) {return false}
+	for c in transmute([]u8)s {
+		if c < 0x20 || c == 0x7f {return false}
+	}
+	return true
+}
+
 // parse reads the words after `gmail`. Help and parse errors do no work.
 parse :: proc(args: []string) -> (req: Request, st: Status) {
 	if len(args) == 0 {return {}, .Missing}
@@ -219,7 +272,7 @@ parse :: proc(args: []string) -> (req: Request, st: Status) {
 	req.op = route.op
 	req.first = DEFAULT_FIRST
 	rest := args[route.n:]
-	seen: [6]bool
+	seen: [7]bool
 	if len(rest) % 2 != 0 {return {}, .Invalid}
 	for i := 0; i < len(rest); i += 2 {
 		flag, value := rest[i], rest[i + 1]
@@ -237,6 +290,8 @@ parse :: proc(args: []string) -> (req: Request, st: Status) {
 			slot = 4
 		case "--message":
 			slot = 5
+		case "--save":
+			slot = 6
 		case:
 			return {}, .Invalid
 		}
@@ -247,7 +302,8 @@ parse :: proc(args: []string) -> (req: Request, st: Status) {
 			if !valid_account(value) {return {}, .Invalid}
 			req.account = value
 		case 1:
-			if !valid_id(value) {return {}, .Invalid}
+			ok := valid_attachment_id(value) if req.op == .Attachment_Get else valid_id(value)
+			if !ok {return {}, .Invalid}
 			req.id = value
 		case 2:
 			if !valid_text(value) {return {}, .Invalid}
@@ -263,6 +319,9 @@ parse :: proc(args: []string) -> (req: Request, st: Status) {
 		case 5:
 			if !valid_id(value) {return {}, .Invalid}
 			req.message = value
+		case 6:
+			if !valid_save(value) {return {}, .Invalid}
+			req.save = value
 		}
 	}
 	if !seen[0] {return {}, .Invalid}
@@ -270,6 +329,8 @@ parse :: proc(args: []string) -> (req: Request, st: Status) {
 	if needs_id != seen[1] {return {}, .Invalid}
 	// An attachment is only addressable through its owning message.
 	if (req.op == .Attachment_Get) != seen[5] {return {}, .Invalid}
+	// Only an attachment is saved to a file.
+	if seen[6] && req.op != .Attachment_Get {return {}, .Invalid}
 	// Paging flags only belong to list shaped reads.
 	if seen[4] && (req.op == .Profile || req.op == .Labels || req.op == .Thread_Get || req.op == .Attachment_Get) {return {}, .Invalid}
 	switch req.op {

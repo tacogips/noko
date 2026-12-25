@@ -1,0 +1,191 @@
+#+build darwin
+// Test driver for `noko gmail` with a sign-in, built with the shipped
+// configuration. check.py gives it one operation and one JSON file and plays
+// Google and Gmail on loopback. It joins the pieces as odin/cmd/noko does, with
+// the test trust roots, a clock read from a file and a plain private folder.
+// Secrets arrive on standard input only and are never printed.
+package main
+
+import "base:runtime"
+import "core:crypto/cert_store"
+import "core:encoding/json"
+import "core:fmt"
+import "core:os"
+import "core:strconv"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+import auth "../../../odin/connectors/auth"
+import gmail "../../../odin/connectors/gmail"
+import gmailcli "../../../odin/connectors/gmailcli"
+import google "../../../odin/connectors/google"
+import registry "../../../odin/connectors/registry"
+import secret "../../../odin/connectors/secret"
+import transport "../../../odin/connectors/transport"
+
+Grant_Config :: struct {
+	host: string,
+	port: int,
+}
+
+Config :: struct {
+	root:       string, // the credential store
+	folder:     string, // the private folder of gmail.db
+	clock_file: string, // unix seconds; the real time when absent
+	roots:      []string,
+	grants:     []Grant_Config,
+	account:    string, // put
+	scopes:     string, // put
+	state:      string, // put
+	expires_at: i64, // put
+	args:       []string, // the words after "noko gmail"
+}
+
+Secrets :: struct {
+	access, refresh, client_private: string,
+}
+
+// Globals, so that everything borrowed from them lives until exit.
+config: Config
+secrets: Secrets
+cancel: transport.Cancel
+store: auth.Store
+token_client: transport.Client
+mail_client: transport.Client
+roots: cert_store.Store
+setup: transport.Test_Setup
+grants: [dynamic]transport.Test_Grant
+
+die :: proc(what: string) -> ! {
+	fmt.eprintln("driver:", what)
+	os.exit(2)
+}
+
+now :: proc(_: rawptr) -> i64 {
+	if config.clock_file != "" {
+		if data, err := os.read_entire_file(config.clock_file, context.temp_allocator); err == nil {
+			value, ok := strconv.parse_i64(strings.trim_space(string(data)))
+			if !ok {die("clock")}
+			return value
+		}
+	}
+	return time.time_to_unix(time.now())
+}
+
+stop :: proc "c" (sig: posix.Signal) {
+	context = runtime.default_context()
+	transport.cancel(&cancel)
+}
+
+folder :: proc(_: rawptr, create: bool) -> (path: string, found, ok: bool) {
+	if os.is_dir(config.folder) {return config.folder, true, true}
+	if !create {return "", false, true}
+	cpath := strings.clone_to_cstring(config.folder, context.temp_allocator)
+	if posix.mkdir(cpath, {.IRUSR, .IWUSR, .IXUSR}) != .OK {return "", false, false}
+	return config.folder, true, true
+}
+
+open_client :: proc(client: ^transport.Client, service: string) {
+	family, found := registry.find(service)
+	if !found {die("no family")}
+	if code := transport.client_open(client, {hosts = family.hosts, test = &setup}); code != .None {die(transport.code_text(code))}
+}
+
+run_gmail :: proc() -> int {
+	out, err := strings.builder_make(), strings.builder_make()
+	defer strings.builder_destroy(&out)
+	defer strings.builder_destroy(&err)
+	request, parsed := gmailcli.request_of(config.args)
+	if parsed != .Ok {
+		code := gmail.write_failure(&out, parsed)
+		gmailcli.print(&out, &err)
+		return code
+	}
+	offline := request.op == .Digest
+	if !offline {
+		opened, st := auth.open(config.root, false)
+		#partial switch st {
+		case .Ok:     store = opened
+		case .Absent:
+		case:         die(auth.status_text(st))
+		}
+		posix.signal(.SIGINT, stop)
+		cert_store.init(&roots)
+		for path in config.roots {
+			pem, rerr := os.read_entire_file(path, context.allocator)
+			if rerr != nil || cert_store.append_pem(&roots, pem) != nil {die("roots")}
+		}
+		for g in config.grants {
+			append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+		}
+		setup = {grants = grants[:], roots = &roots}
+		open_client(&token_client, google.SERVICE)
+		open_client(&mail_client, "gmail")
+	}
+	env := google.Env{store = &store, client = &token_client, cancel = &cancel, now = now}
+	host := gmailcli.Host {
+		google     = &env,
+		client     = offline ? nil : &mail_client,
+		folder     = folder,
+		invocation = 10 * time.Minute,
+		request    = 30 * time.Second,
+	}
+	code := gmailcli.run(&host, request, &out, &err)
+	gmailcli.print(&out, &err)
+	return code
+}
+
+make_token :: proc(value: string) -> secret.Secret {
+	s, _ := secret.make_secret(value)
+	return s
+}
+
+// Prepares a sign-in record in the given state.
+run_put :: proc() -> int {
+	opened, ost := auth.open(config.root, true)
+	if ost != .Ok {die(auth.status_text(ost))}
+	store = opened
+	grant := auth.Grant {
+		scopes         = config.scopes,
+		client_id      = "fixture-client",
+		expires_at     = config.expires_at,
+		access         = make_token(secrets.access),
+		refresh_key    = make_token(secrets.refresh),
+		client_private = make_token(secrets.client_private),
+	}
+	generation, st := auth.put(&store, google.SERVICE, config.account, grant)
+	if st != .Ok {die(auth.status_text(st))}
+	switch config.state {
+	case "rejected":
+		_, got := auth.acquire(&store, {
+			service = google.SERVICE, account = config.account, rejected = generation,
+			now = proc(_: rawptr) -> i64 {return 0},
+			refresh = proc(_: rawptr, _: ^auth.Grant, _: ^auth.Refreshed) -> auth.Refresh_Result {return .Rejected},
+		})
+		if got != .Login_Required {die(auth.status_text(got))}
+	case "revoked":
+		if got := auth.revoke(&store, google.SERVICE, config.account, nil, nil); got != .Ok {die(auth.status_text(got))}
+	}
+	return 0
+}
+
+main :: proc() {
+	if len(os.args) != 3 {die("usage: driver gmail|put <config.json>")}
+	data, err := os.read_entire_file(os.args[2], context.allocator)
+	if err != nil || json.unmarshal(data, &config) != nil {die("config")}
+	input: [dynamic]u8
+	buf: [4096]u8
+	for {
+		n, rerr := os.read(os.stdin, buf[:])
+		if n <= 0 || rerr != nil {break}
+		append(&input, ..buf[:n])
+	}
+	if len(input) > 0 && json.unmarshal(input[:], &secrets) != nil {die("secrets")}
+	code: int
+	switch os.args[1] {
+	case "gmail": code = run_gmail()
+	case "put":   code = run_put()
+	case:         die("unknown operation")
+	}
+	os.exit(code)
+}
