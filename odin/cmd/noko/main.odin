@@ -5,6 +5,7 @@ import catalog "../../catalog"
 import commandrun "../../commandrun"
 import clispec "../../catalog/clispec"
 import containercli "../../containercli"
+import sandboxcli "../../sandbox/cli"
 import "core:os"
 import "core:strings"
 import aicli "../../aicli"
@@ -709,6 +710,10 @@ main :: proc() {
 	}
 	if len(args) >= 2 && args[1] == "workflow-call" {
 		os.exit(workflow_call_main(args[2:]))
+	}
+	// One command in a macOS sandbox: exact `sandbox run`.
+	if len(args) >= 3 && args[1] == "sandbox" && args[2] == "run" {
+		os.exit(sandboxcli.process_main(args[3:]))
 	}
 	// Local container profiles: the exact `sandbox container` words only.
 	if len(args) >= 3 && args[1] == "sandbox" && args[2] == "container" {

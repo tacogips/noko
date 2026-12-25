@@ -100,3 +100,8 @@ behind an injected interface. It uses `connectors/registry` only and gets the
 text decoder from its host (`docs/migration/noko-apple-read.md`,
 `mise run verify:apple-read`; changes: `docs/migration/noko-apple-write.md`,
 `mise run verify:apple-write`).
+
+`odin/sandbox` confines one command with macOS Seatbelt. It imports only `core:`
+and never falls back to an unconfined start; callers pass HOME, the app root and
+all grants. `odin/sandbox/cli` is `noko sandbox run`
+(`docs/migration/noko-sandbox.md`, `mise run verify:sandbox-run`).
