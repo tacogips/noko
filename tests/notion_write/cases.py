@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/notion_read"))
@@ -177,6 +178,32 @@ def permission(c):
             failed(r, "WRITE_NOT_ALLOWED", 4, "not_sent", False)
             equal(server.requests, [], "no request")
 
+    # A publish with nothing to send still needs a known account that may write.
+    empty = arguments(pageId=ID, children=[])
+    c.put()
+    path = c.record()
+    stored = path.read_bytes()
+    states = [("missing", None, "AUTH_REQUIRED"),
+              ("revoked", stored.replace(b"\nstate active\n", b"\nstate revoked\n"), "AUTH_REQUIRED"),
+              ("rejected", stored.replace(b"\nstate active\n", b"\nstate rejected\n"), "AUTH_REQUIRED"),
+              ("damaged", b"junk\n", "STORE"),
+              ("read-only", stored.replace(b"\nscopes read write\n", b"\nscopes read\n"), "WRITE_NOT_ALLOWED")]
+    for name, content, code in states:
+        require(content != stored, name + ": the record was not changed")
+        if content is None:
+            path.unlink()
+        else:
+            path.write_bytes(content)
+            path.chmod(0o600)
+        r, server = c.serve([answer({})], "publishPage", empty)
+        failed(r, code, 1 if code == "STORE" else 4, "not_sent", False)
+        equal(server.requests, [], f"{name}: no request")
+    path.write_bytes(stored)
+    path.chmod(0o600)
+    r, server = c.serve([answer({})], "publishPage", empty)
+    equal(r.data, {"publishPage": value(0, ID, None, requests=0)}, "an account that may write")
+    equal(server.requests, [], "nothing to send")
+
     c.put()
 
     def replaced(request):
@@ -309,6 +336,12 @@ def unreadable_children(c):
     r, sent = ensure([page(child_page={}), named("a")])
     equal(r.data, {"ensurePagePath": {"createdPages": [], "id": OTHER_ID}}, "a match")
     equal(sent, ["GET", "GET"], "nothing created")
+    # A continuation longer than 2,000 bytes is not followed and nothing is made.
+    with c.server(script=lambda request: answer({"results": [], "has_more": True,
+                                                 "next_cursor": "c" * 2001})) as server:
+        r = c.notion("ensurePagePath", arguments(parentId=ID, path=["a"]), servers={API: server})
+    failed(r, "BAD_RESPONSE", 6, "not_sent", False)
+    equal([q["method"] for q in server.requests], ["GET"], "one listing and no create")
 
 
 SMALL = [
@@ -460,12 +493,50 @@ def changed_siblings(c):
         if number == 2:
             data["has_more"], data["next_cursor"] = True, "c2"
 
+    def long_cursor(data, number):  # one block a page: the first listing must go on
+        if number == 1:
+            data["next_cursor"] = "c" * 2001
+
     for change, page_size in ((prepend, 100), (untyped, 100), (mistyped, 100), (other_kind, 100), (twice, 100),
-                              (short, 100), (further_page, 1)):
+                              (short, 100), (further_page, 1), (long_cursor, 1)):
         r, server = listing_of(change, page_size)
         failed(r, "BAD_RESPONSE", 6, "partial", False)
         patches = [q["path"] for q in server.requests if q["method"] == "PATCH"]
         equal(len(patches), 1, f"{change.__name__}: only the first append")
+        if change is long_cursor:
+            equal(len([q for q in server.requests if q["method"] == "GET"]), 1, "no second listing")
+
+    # A listing that names no block yet and goes on: the ids stay outstanding, so
+    # the cursor is followed. A repeated cursor and the page cap both end it.
+    def never_ending(cursors, code):
+        fake = Fake()
+        root = fake.root()
+        listings = []
+
+        def script(request):
+            made = fake(request)
+            if request["method"] != "GET":
+                return made
+            listings.append(request["path"])
+            if len(listings) > len(cursors):  # a runaway listing is stopped, then fails below
+                return answer({"code": "validation_error", "message": "one too many"}, 400)
+            return answer({"object": "list", "results": [], "has_more": True,
+                           "next_cursor": cursors[len(listings) - 1]})
+
+        with c.server(script=script) as server:
+            r = c.notion("publishPage", "-", servers={API: server}, stdin=json.dumps(
+                {"parentId": root, "title": "T",
+                 "children": [toggle(toggle(deferred_paragraph()), toggle(deferred_paragraph()))]}).encode())
+        e = failed(r, code, 6, "partial", False)
+        equal(e["incomplete"], expected_incomplete(fake, root), f"{code}: incomplete")
+        require("retryAfterSeconds" not in e, code)
+        asked = [q["path"] for q in server.requests if q["method"] == "GET"]
+        followed = [parse_qs(urlsplit(path).query).get("start_cursor", [None])[0] for path in asked]
+        equal(followed, [None] + cursors[:-1], f"{code}: the cursors followed")
+        equal(len([q for q in server.requests if q["method"] == "PATCH"]), 1, f"{code}: only the first append")
+
+    never_ending(["c1", "c1"], "BAD_RESPONSE")
+    never_ending([f"c{number}" for number in range(1, 101)], "SCAN_LIMIT")
 
     # A clean run whose parent both keeps a block with a deferred child and
     # gets blocks appended later: the list is read before it grows.

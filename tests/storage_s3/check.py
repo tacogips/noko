@@ -10,22 +10,29 @@ starts with "canary-"; none may reach output or a file other than the record and
 the user's own key file. The TLS servers listen on 127.0.0.1 only.
 """
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, redirect_stdout
 import datetime
+import fcntl
 import gzip
 import hashlib
 import hmac
+import io
 import json
 import os
 from pathlib import Path
 import pty
 import re
+import select
+import signal
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
+from types import SimpleNamespace
 from urllib.parse import parse_qsl, quote, unquote
 from xml.sax.saxutils import escape
 
@@ -49,9 +56,19 @@ AUTHORIZATION = re.compile(r"AWS4-HMAC-SHA256 Credential=([^/,]+)/(\d{8})/([^/,]
                            r"SignedHeaders=([a-z0-9;-]+),Signature=([0-9a-f]{64})")
 
 
+MARK = b"canary-"
+LEAKED = "a secret or the service's text reached output or a file"
+CHUNK = 64 * 1024
+REAP_LIMIT = 60
+
+
+def redact(text):
+    return re.sub(r"canary-[\w-]*", "[canary]", text)
+
+
 def require(ok, what):
     if not ok:
-        raise AssertionError(what)
+        raise AssertionError(redact(what))
 
 
 def equal(got, want, what):
@@ -279,6 +296,72 @@ class S3(Server):
                                     f"page +/= {start + limit}" if truncated else None))
 
 
+# What may not leak, and who owns a child.
+
+class Marks:
+    """Looks for the mark in one stream after another as if they were joined,
+    holding only the bytes a mark can straddle. examined counts what was read."""
+
+    def __init__(self):
+        self.tail, self.examined = b"", 0
+
+    def feed(self, data):
+        keep = len(MARK) - 1
+        edge = self.tail + data[:keep]
+        found = MARK in edge or MARK in data
+        self.tail = data[-keep:] if len(data) >= keep else edge[-keep:]
+        self.examined += len(data)
+        require(not found, LEAKED)
+
+    def file(self, path):
+        with path.open("rb") as stream:
+            while chunk := stream.read(CHUNK):
+                self.feed(chunk)
+
+
+def reap(process, entry, limit):
+    """Kills a child that still runs, waits for it within limit, closes its pipes
+    and records how it ended. No step is skipped because an earlier one raised.
+    Returns (its end is known, the first error of the cleanup)."""
+    errors = []
+
+    def attempt(action):
+        try:
+            return action()
+        except subprocess.TimeoutExpired:
+            return None  # the end stays unknown
+        except Exception as error:
+            errors.append(error)
+            return None
+
+    state = attempt(process.poll)
+    if state is None:
+        attempt(process.kill)
+        state = attempt(lambda: process.wait(timeout=limit))
+    for stream in (process.stdin, process.stdout, process.stderr):
+        if stream:
+            attempt(stream.close)
+    entry["exit"] = "unconfirmed" if state is None else state
+    return state is not None, errors[0] if errors else None
+
+
+@contextmanager
+def owned(process, entry, limit=REAP_LIMIT):
+    """The child and its pipes, from spawn to reap. A failure of the block stays
+    the failure, whatever the child does afterwards. After a block that did not
+    fail, an unconfirmed end or a failed cleanup is the failure."""
+    failed = True
+    try:
+        yield process
+        failed = False
+    finally:
+        ended, error = reap(process, entry, limit)
+        if not failed:
+            require(ended, "the end of the child is not confirmed")
+            if error:
+                raise error
+
+
 # The runner.
 
 class Run:
@@ -299,7 +382,8 @@ class Case:
         self.dir.mkdir(mode=0o700)
         self.store = self.dir / "store"
         self.calls = 0
-        self.output = bytearray()
+        self.marks = Marks()
+        self.spawn = subprocess.run  # replaced only by the self test
         self.exempt = set()
         self.servers = []
         self.server = self.serve()
@@ -316,6 +400,11 @@ class Case:
     def environment(self, home=None):
         return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
 
+    def clean(self, *streams):
+        """Before any output is decoded or formatted, with a fixed text."""
+        for stream in streams:
+            self.marks.feed(stream)
+
     def s3(self, *args, stdin=b"", code=0, server=None, grants=(), cancel_file="", read_mark=""):
         """Runs one command of the driver; returns (stdout bytes, stderr text)."""
         self.calls += 1
@@ -326,10 +415,10 @@ class Case:
         path.write_text(json.dumps(config))
         argv = [str(self.run.driver), str(path)]
         with self.run.record.command(argv) as entry:
-            result = subprocess.run(argv, input=stdin, cwd=self.dir, env=self.environment(),
-                                    capture_output=True, timeout=PROCESS_LIMIT)
+            result = self.spawn(argv, input=stdin, cwd=self.dir, env=self.environment(),
+                                capture_output=True, timeout=PROCESS_LIMIT)
             entry["exit"] = result.returncode
-        self.output += result.stdout + result.stderr
+        self.clean(result.stdout, result.stderr)
         require(result.returncode == code, f"{args[:1]}: exit {result.returncode}, want {code}: "
                 + (result.stdout + result.stderr)[-800:].decode(errors="replace"))
         return result.stdout, result.stderr.decode()
@@ -366,11 +455,10 @@ class Case:
         return self.store / "s3" / f"{account}.cred"
 
     def scan(self):
-        everything = bytes(self.output)
+        """Every file of the case, joined to what the streams already held."""
         for path in self.dir.rglob("*"):
             if path.is_file() and path.suffix != ".cred" and path not in self.exempt:
-                everything += path.read_bytes()
-        require(b"canary-" not in everything, "a secret or the service's text reached output or a file")
+                self.marks.file(path)
 
 
 def error_of(err):
@@ -522,19 +610,14 @@ def destination_drift(c):
         with c.run.record.command(argv) as entry:
             process = subprocess.Popen(argv, cwd=c.dir, env=c.environment(),
                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-            try:
+            with owned(process, entry):
                 deadline = time.monotonic() + PROCESS_LIMIT
                 while not mark.exists():
                     require(time.monotonic() < deadline and process.poll() is None, "the input was not asked for")
                     time.sleep(0.01)
                 change()
                 out, err = process.communicate(b"data", timeout=PROCESS_LIMIT)
-            finally:
-                if process.poll() is None:
-                    process.kill()
-                    process.wait()
-            entry["exit"] = process.returncode
-        c.output += out + err
+        c.clean(out, err)
         if change is unchanged:
             equal((process.returncode, err), (0, b""), "an unchanged account")
             equal(c.server.objects["reports/a"]["body"], b"data", "stored")
@@ -669,6 +752,41 @@ def bad_pages(c):
 
     c.server.override = same_token
     c.fails(1, "BAD_RESPONSE", *listing, "--cursor", cursor)
+    long_continuations(c)
+
+
+def long_continuations(c):
+    """A page whose next request could not be sent is refused with no cursor. The
+    target is the path, "?" and the query of at most 8,000 bytes."""
+    c.login("wide", prefix="", allow="read")
+    prefix = "\u3042" * 300
+    listing = ["list", "--account", "wide", "--prefix", prefix, "--limit", "1"]
+    fixed = len(f"/{BUCKET}?list-type=2&prefix=&max-keys=1&continuation-token=") + len(quote(prefix, safe="-._~"))
+    room = 8000 - fixed
+    plus, plain = divmod(room, 3)
+    exact = "+" * plus + "a" * plain
+    equal(fixed + len(quote(exact, safe="-._~")), 8000, "the arithmetic of the case")
+    require(len(exact) + 1 <= 2048, "a token within its own limit")
+    row = row_xml(prefix + "1", 0, '"e"')
+
+    def answers(token):
+        def script(request):
+            sent = dict(parse_qsl(request["path"].partition("?")[2], keep_blank_values=True))
+            if "continuation-token" in sent:
+                return raw(200, listing_xml(row_xml(prefix + "2", 0, '"e"')))
+            return raw(200, listing_xml(row, truncated=True, token=token))
+        return script
+
+    for name, token in (("far past the limit", "+" * 2048), ("one byte past", exact + "a")):
+        c.server.override = answers(token)
+        before = len(c.server.requests)
+        c.fails(1, "LIMIT", *listing)
+        equal(len(c.server.requests) - before, 1, name + ": nothing more is asked")
+    c.server.override = answers(exact)
+    cursor = c.ok(*listing)["nextCursor"]
+    before = len(c.server.requests)
+    equal(c.ok(*listing, "--cursor", cursor)["objects"][0]["key"], prefix + "2", "the continuation")
+    equal([len(q["path"]) for q in c.server.requests[before:]], [8000], "one request at the limit")
 
 
 def stored_gzip(c):
@@ -737,7 +855,7 @@ def shipped(c):
             result = subprocess.run(argv, stdin=stdin, cwd=c.dir, env=c.environment(home),
                                     capture_output=True, timeout=PROCESS_LIMIT)
             entry["exit"] = result.returncode
-        c.output += result.stdout + result.stderr
+        c.clean(result.stdout, result.stderr)
         equal(result.returncode, code, f"noko {args}: {result.stderr[-400:]!r}")
         return result.stdout, result.stderr.decode()
 
@@ -775,11 +893,204 @@ def shipped(c):
     equal(json.loads(out), {"status": "ok", "account": "reports"}, "logout")
     out, _ = noko("storage", "--help")
     require(b"noko storage s3 --help" in out, "the local help names the command")
+    stalled_output(c, noko, login, key, home)
+
+
+def saturated():
+    """A pipe with no room left: (reader, writer, filler bytes). Blocking again."""
+    reader, writer = os.pipe()
+    os.set_blocking(writer, False)
+    filled = 0
+    for size in (65536, 4096, 512, 1):
+        try:
+            while True:
+                filled += os.write(writer, bytes(size))
+        except BlockingIOError:
+            pass
+    try:
+        os.write(writer, b"x")
+        raise AssertionError("the pipe was not full")
+    except BlockingIOError:
+        pass
+    os.set_blocking(writer, True)
+    return reader, writer, filled
+
+
+def nonblocking(fd):
+    return bool(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_NONBLOCK)
+
+
+def taken(c, reader):
+    """Every byte the pipe still holds, scanned before anything looks at it."""
+    os.set_blocking(reader, False)
+    got = bytearray()
+    while select.select([reader], [], [], 0)[0]:
+        chunk = os.read(reader, 65536)
+        if not chunk:
+            break
+        got += chunk
+    c.clean(bytes(got))
+    return got
+
+
+def await_write(process, fd):
+    """Until the child has made this descriptor nonblocking, which it does only
+    while it writes to it."""
+    deadline = time.monotonic() + PROCESS_LIMIT
+    while not nonblocking(fd):
+        require(process.poll() is None and time.monotonic() < deadline, "the child did not write")
+        time.sleep(0.01)
+
+
+def stalled_output(c, noko, login, key, home):
+    """The command's own writer against pipes that are not read."""
+    with key.open("rb") as stream:
+        noko(*login, stdin=stream)
+    bad_cursor = ("storage", "s3", "list", "--account", "reports", "--cursor", "x")
+    help_args = ("storage", "s3", "--help")
+    want_help, _ = noko(*help_args)
+
+    def start(argv, stdin=subprocess.DEVNULL, out=subprocess.DEVNULL, err=subprocess.DEVNULL):
+        return subprocess.Popen([str(c.run.noko), *argv], stdin=stdin, stdout=out, stderr=err,
+                                cwd=c.dir, env=c.environment(home))
+
+    def finish(process, code, what):
+        equal(process.wait(timeout=REAP_LIMIT), code, what)
+
+    def commands():
+        job = f"{c.run.dir.name}/shipped"
+        return [entry for entry in c.run.record.commands if entry["job"] == job]
+
+    recorded = len(commands())
+
+    # A diagnostic that nobody reads ends at its deadline, or at once on a signal.
+    # SIGTERM arrives after the input, so it cancels and does not end the process.
+    for name, send in (("stalled diagnostic", False), ("cancelled diagnostic", True)):
+        reader, writer, _ = saturated()
+        try:
+            with c.run.record.command([str(c.run.noko), *bad_cursor]) as entry:
+                with owned(start(bad_cursor, err=writer), entry) as process:
+                    await_write(process, writer)
+                    began = time.monotonic()
+                    if send:
+                        process.send_signal(signal.SIGTERM)
+                    finish(process, 2, name)
+                    if send:
+                        require(time.monotonic() - began < 6, name + ": waited after the signal")
+            taken(c, reader)
+            require(not nonblocking(writer), name + ": flags")
+        finally:
+            os.close(reader)
+            os.close(writer)
+
+    # Before the input is complete a signal ends the process, flags restored first.
+    reader, writer, _ = saturated()
+    try:
+        with c.run.record.command([str(c.run.noko), *help_args]) as entry:
+            with owned(start(help_args, out=writer), entry) as process:
+                await_write(process, writer)
+                process.send_signal(signal.SIGTERM)
+                finish(process, -signal.SIGTERM, "a signal before the input")
+        taken(c, reader)
+        require(not nonblocking(writer), "a signal before the input: flags")
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+    # Room for part of the text only: the rest leaves as the reader takes it.
+    reader, writer, filled = saturated()
+    try:
+        first = os.read(reader, 700)
+        c.clean(first)
+        with c.run.record.command([str(c.run.noko), *help_args]) as entry:
+            with owned(start(help_args, out=writer), entry) as process:
+                await_write(process, writer)
+                want = filled - len(first) + len(want_help)
+                got = bytearray()
+                os.set_blocking(reader, False)
+                deadline = time.monotonic() + 60
+                while len(got) < want and time.monotonic() < deadline:
+                    if select.select([reader], [], [], 0.1)[0]:
+                        got += os.read(reader, 65536)
+                finish(process, 0, "a partial write")
+        c.clean(bytes(got))
+        got += taken(c, reader)  # anything beyond the text
+        equal(bytes(got[-len(want_help):]), want_help, "the whole text")
+        equal(len(got), want, "nothing but the filler before it")
+        require(not nonblocking(writer), "a partial write: flags")
+    finally:
+        os.close(reader)
+        os.close(writer)
+
+    # A refused result of a change is a failure and the change is made once.
+    record = home / ".noko/nokoapp/credentials/s3/reports.cred"
+
+    def generation():
+        return int(dict(line.split(" ", 1) for line in record.read_text().split("\n") if " " in line)["generation"])
+
+    before = generation()
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        with key.open("rb") as stream:
+            with c.run.record.command([str(c.run.noko), *login, "--replace"]) as entry:
+                replacing = start((*login, "--replace"), stdin=stream, out=writer, err=subprocess.PIPE)
+                with owned(replacing, entry) as process:
+                    _, err = process.communicate(timeout=60)
+        c.clean(err)
+        equal((process.returncode, error_of(err.decode())["code"]), (1, "OUTPUT"), "a lost reader")
+        equal(generation(), before + 1, "one change")
+        require(not nonblocking(writer), "a lost reader: flags")
+    finally:
+        os.close(writer)
+
+    # One command a start, under its fixed name and with how the child ended.
+    equal([(entry["command"], entry["exit"]) for entry in commands()[recorded:]],
+          [("noko storage s3", code) for code in (2, 2, -signal.SIGTERM, 0, 1)], "the command records")
 
 
 CASES = [round_trip, odd_keys, pages, ranges, conditions, scope, destination_drift, cursor_binding, service_errors, lost_answer,
          reads_repeat, limits, redirect, bad_pages, stored_gzip, accounts, certificate, shipped]
 EXCLUSIVE = (destination_drift,)
+
+
+def report_case(run, record, label, case, slots=1, make=Case):
+    """One case as it is reported: its job, its files, what its service saw and
+    a failure that repeats no secret. Returns (name, failure or None)."""
+    start = time.monotonic()
+    context = None
+    with record.job(f"{run.dir.name}/{case.__name__}", label, slots=slots) as entry:
+        try:
+            context = make(run, case.__name__)
+            case(context)
+            context.scan()
+            faults = [fault for server in context.servers for fault in server.failures]
+            require(not faults, f"the service saw a wrong request: {faults}")
+            fault = None
+        except Exception as error:
+            entry["failure"] = job_record.category(error)
+            fault = redact(traceback.format_exc())
+            # The files are checked also when the case did not get that far.
+            try:
+                if context:
+                    context.scan()
+            except Exception:
+                fault += redact(traceback.format_exc())
+        finally:
+            if context:
+                context.close()
+    print(f"{'ok  ' if fault is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
+    return case.__name__, fault
+
+
+def show(failed):
+    for name, fault in failed.items():
+        print(f"--- {name}\n{fault}")
+
+
+def mismatch(mutant, case, failed):
+    """The diagnostic of a seeded defect that did not fail exactly its case."""
+    return redact(f"mutant {mutant} failed {sorted(failed)}, expected only {case}: {failed}")
 
 
 def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
@@ -792,24 +1103,7 @@ def run_cases(driver, noko, directory, names=None, record=None, label="clean"):
     run = Run(driver, noko, directory, record)
 
     def one(case, slots=1):
-        start = time.monotonic()
-        context = None
-        with record.job(f"{run.dir.name}/{case.__name__}", label, slots=slots) as entry:
-            try:
-                context = Case(run, case.__name__)
-                case(context)
-                context.scan()
-                faults = [fault for server in context.servers for fault in server.failures]
-                require(not faults, f"the service saw a wrong request: {faults}")
-                fault = None
-            except Exception as error:
-                entry["failure"] = job_record.category(error)
-                fault = traceback.format_exc()
-            finally:
-                if context:
-                    context.close()
-        print(f"{'ok  ' if fault is None else 'FAIL'} {case.__name__} {time.monotonic() - start:.1f}s", flush=True)
-        return case.__name__, fault
+        return report_case(run, record, label, case, slots)
 
     with ThreadPoolExecutor(job_record.LIMIT) as pool:
         results = list(pool.map(one, [f for f in chosen if f not in EXCLUSIVE]))
@@ -838,6 +1132,177 @@ def source_rules():
     print("source rules hold", flush=True)
 
 
+class Child:
+    """A child that records what was asked of it and refuses an unbounded wait."""
+
+    def __init__(self, late=None, refuses=False, broken=False):
+        self.stdin, self.stdout, self.stderr = io.BytesIO(), io.BytesIO(), io.BytesIO()
+        self.state, self.late, self.refuses, self.broken, self.waits = None, late, refuses, broken, []
+
+    def poll(self):
+        return self.state
+
+    def kill(self):
+        if self.refuses:
+            raise PermissionError("refused")
+        self.state = -9 if self.late is None else self.late
+
+    def wait(self, timeout=None):
+        require(timeout is not None, "an unbounded wait")
+        self.waits.append(timeout)
+        if self.broken:
+            raise OSError("the wait failed")
+        if self.state is None:
+            raise subprocess.TimeoutExpired("child", timeout)
+        return self.state
+
+
+def failure_of(action):
+    try:
+        action()
+    except Exception as error:
+        return error
+    raise AssertionError("it did not fail")
+
+
+def ownership_self_test():
+    for late, refuses, broken, raised, recorded in (
+            (None, False, False, AssertionError("the input was not asked for"), -9),
+            (None, False, False, RuntimeError("change"), -9),
+            (None, False, False, subprocess.TimeoutExpired("child", 1), -9),
+            (None, True, False, AssertionError("no kill"), "unconfirmed"),
+            (0, False, False, subprocess.TimeoutExpired("child", 1), 0),
+            (None, True, False, None, "unconfirmed"),
+            (None, False, True, RuntimeError("change"), "unconfirmed"),
+            (None, False, True, None, "unconfirmed")):
+        child, entry = Child(late, refuses, broken), {}
+
+        def block():
+            with owned(child, entry, 1):
+                if raised:
+                    raise raised
+
+        error = failure_of(block)
+        require(error is raised if raised else isinstance(error, AssertionError), f"the failure was replaced: {error!r}")
+        equal(entry, {"exit": recorded}, "the record of the child")
+        require(child.waits == [1] and all(p.closed for p in (child.stdin, child.stdout, child.stderr)),
+                "the child was not reaped and closed")
+
+
+class Offline(Case):
+    """A case with no listener: its service and every process are doubles."""
+
+    scans = 0
+
+    def serve(self, leaf="good"):
+        server = S3.__new__(S3)
+        server.objects, server.failures, server.requests, server.override = {}, [], [], None
+        server.lock, server.port = threading.Lock(), 1
+        self.servers.append(server)
+        return server
+
+    def close(self):
+        pass
+
+    def scan(self):
+        self.scans += 1
+        super().scan()
+
+
+def spawned(code, out=b"", err=b""):
+    return lambda *_, **__: SimpleNamespace(returncode=code, stdout=out, stderr=err)
+
+
+def wrong_exit(c):
+    c.spawn = spawned(1, b"canary-secret-1")
+    c.s3("check")
+
+
+def bad_utf8(c):
+    c.spawn = spawned(0, b"\xff canary-secret-2")
+    c.s3("check")
+
+
+def split_mark(c):
+    c.spawn = spawned(0, b"can", b"ary-secret-3")
+    c.s3("check")
+
+
+def record_mismatch(c):
+    equal(["canary-secret-4"], ["other"], "record")
+
+
+def service_fault(c):
+    def raising(request):
+        raise RuntimeError("canary-server-fault")
+
+    c.server.script = raising
+    c.server._answer(None, {"path": "/x"})
+
+
+def diagnostics_self_test():
+    """Canaries in a wrong exit, bad UTF-8, a split mark, a record mismatch and a
+    service fault: each case fails by name through the runner's own report and no
+    report repeats one. Scanning costs the bytes scanned."""
+    with tempfile.TemporaryDirectory() as folder:
+        folder = Path(folder)
+        record = job_record.Record("s3-self")
+        run = SimpleNamespace(driver="driver", dir=folder, record=record, pki=SimpleNamespace(ca_pem="ca"))
+        made = []
+
+        def make(run, name):
+            made.append(Offline(run, name))
+            return made[-1]
+
+        expected = {wrong_exit: LEAKED, bad_utf8: LEAKED, split_mark: LEAKED,
+                    record_mismatch: "record: got", service_fault: "the service saw a wrong request"}
+        said = io.StringIO()
+        with redirect_stdout(said):
+            failed = dict(report_case(run, record, "self", case, make=make) for case in expected)
+            show(failed)
+        equal(list(failed), [case.__name__ for case in expected], "one report a case")
+        for case, text in expected.items():
+            require(failed[case.__name__] is not None and text in failed[case.__name__],
+                    f"{case.__name__} did not fail as intended")
+        require(all(c.scans for c in made), "the files of a failed case are scanned")
+        evidence = json.dumps([record.jobs, record.commands])
+        report = mismatch("seeded", "wrong_exit", failed)
+        for text in (*failed.values(), said.getvalue(), evidence, report):
+            require("canary-" not in text, "a diagnostic repeats a secret")
+
+        # A mark across the edge of two chunks, two streams and two files is found.
+        edge = folder / "edge"
+        edge.write_bytes(b"x" * (CHUNK - 3) + b"canary-")
+        failure_of(lambda: Marks().file(edge))
+        split = Marks()
+        split.feed(b"....can")
+        failure_of(lambda: split.feed(b"ary-"))
+        first, second = folder / "first", folder / "second"
+        first.write_bytes(b"....can")
+        second.write_bytes(b"ary-....")
+        across = Marks()
+        across.file(first)
+        failure_of(lambda: across.file(second))
+
+        # The largest result through a case, beside one or fourteen configs: the
+        # scan adds their bytes only, and holds no more than what a mark straddles.
+        largest = bytes(MAX_OBJECT)
+        for count in (1, 14):
+            case = Offline(run, f"cost-{count}")
+            for number in range(count):
+                (case.dir / f"config-{number}.json").write_bytes(b"{}")
+            key = case.dir / "key.json"
+            key.write_bytes(CREDENTIAL)
+            case.exempt.add(key)
+            (case.dir / "account.cred").write_bytes(CREDENTIAL)
+            case.marks = Marks()
+            case.clean(largest)
+            equal(case.marks.examined, MAX_OBJECT, "the result is examined once")
+            case.scan()
+            equal(case.marks.examined - MAX_OBJECT, 2 * count, "the files add their own bytes")
+            equal(len(case.marks.tail), len(MARK) - 1, "what is held between streams")
+
+
 def parse(argv):
     return case_selection.command(argv, CASES, case_selection.MODES)
 
@@ -848,13 +1313,14 @@ def main():
         return
     case_selection.self_test()
     case_selection.runner_control(parse, "pages", "ranges")
+    ownership_self_test()
+    diagnostics_self_test()
     try:
         driver, noko, directory, names, chosen = parse(sys.argv[1:])
     except case_selection.Refused as refusal:
         sys.exit(f"selection refused: {refusal}")
     failed = run_cases(driver, noko, directory, names)
-    for name, fault in failed.items():
-        print(f"--- {name}\n{fault}")
+    show(failed)
     sys.exit(case_selection.verdict(chosen, failed))
 
 

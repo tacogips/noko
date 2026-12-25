@@ -364,14 +364,14 @@ Read success: `{"data":{"NAME":VALUE},"errors":[],"notice":NOTICE,"ok":true,"unt
 | Exit | Codes |
 | --- | --- |
 | 0 | success |
-| 1 | `STORE`, `MEMORY`, `UNSUPPORTED`, and a failed write to standard output |
+| 1 | `STORE`, `STORE_UNKNOWN`, `MEMORY`, `UNSUPPORTED`, and a failed write to standard output |
 | 2 | `USAGE`, `CAPABILITY_DENIED`, `INVALID_ARGUMENT`, `INVALID_TOKEN` |
 | 4 | `AUTH_REQUIRED` (`Not_Signed_In`, `Token_Refused`) |
 | 5 | `RATE_LIMITED`, `UNAVAILABLE`, `NETWORK`, `TIMEOUT` |
 | 6 | `FORBIDDEN`, `NOT_FOUND`, `REFUSED`, `TOO_LARGE`, `BAD_RESPONSE`, `SCAN_LIMIT`, `NOT_A_FILE`, `EXTERNAL_FILE`, `DOWNLOAD_FAILED` |
 | 130 | `CANCELLED` |
 
-`message` texts name the next step where there is one: `Not_Signed_In` and `Token_Refused` name the login command with the account, `Not_Found` is journey 4, `Forbidden` says the integration lacks the capability (for example reading comments), `External_File` says the file is outside Notion and names `noko web fetch`, `Store_Failed` names the logout command with the account, which removes a damaged record.
+`message` texts name the next step where there is one: `Not_Signed_In` and `Token_Refused` name the login command with the account, `Not_Found` is journey 4, `Forbidden` says the integration lacks the capability (for example reading comments), `Store_Uncertain` (`STORE_UNKNOWN`) says a sign-in or logout may or may not be saved and names `auth accounts`; a sign-in or logout whose output is lost after the change says so on standard error. A continuation cursor that will be followed is 1 to 2,000 bytes, else `BAD_RESPONSE`. `External_File` says the file is outside Notion and names `noko web fetch`, `Store_Failed` names the logout command with the account, which removes a damaged record.
 
 ### Host, `odin/cmd/noko/notion_darwin.odin`
 

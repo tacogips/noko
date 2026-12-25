@@ -43,26 +43,29 @@ notion_write :: proc(text: string) -> bool {
 	return true
 }
 
+// changed: a sign-in or removal that succeeded, which a lost result does not undo.
 @(private = "file")
-notion_report :: proc(out: ^notion.Sink, code: int) -> int {
+notion_report :: proc(out: ^notion.Sink, code: int, changed := false) -> int {
 	if out.failed {
 		notion_write(notion.MEMORY_FAILURE)
 		return 1
 	}
-	return notion_write(strings.to_string(out.b)) ? code : 1
+	if notion_write(strings.to_string(out.b)) {return code}
+	if changed {
+		os.write_string(os.stderr, "noko notion: the account was changed, but the result could not be written. Check with: noko notion auth accounts\n")
+	}
+	return 1
 }
 
 @(private = "file")
-notion_fail :: proc(st: notion.Status, text: string) -> int {
+notion_fail :: proc(out: ^notion.Sink, st: notion.Status, text: string) -> int {
 	code, name := notion.exit_of(st)
-	out: notion.Sink
-	defer strings.builder_destroy(&out.b)
-	notion.put(&out, `{"data":null,"errors":[{"code":`)
-	notion.quote(&out, name)
-	notion.put(&out, `,"message":`)
-	notion.quote(&out, text)
-	notion.put(&out, `}],"ok":false}`, "\n")
-	return notion_report(&out, code)
+	notion.put(out, `{"data":null,"errors":[{"code":`)
+	notion.quote(out, name)
+	notion.put(out, `,"message":`)
+	notion.quote(out, text)
+	notion.put(out, `}],"ok":false}`, "\n")
+	return code
 }
 
 // Reads standard input into buffer while looking for a signal. A token on a
@@ -117,11 +120,21 @@ notion_token :: proc(buffer: []u8) -> (int, bool) {
 NOTION_TOKEN_INPUT :: 1027
 
 notion_main :: proc(args: []string) -> int {
-	request, parsed := notion.cli_parse(args)
 	out: notion.Sink
 	defer strings.builder_destroy(&out.b)
-	if !parsed {return notion_fail(.Usage, "Bad arguments. Run: noko notion --help")}
-	if code, done := notion.cli_refuse(&request, &out); done {return notion_report(&out, code)}
+	token_buffer: [NOTION_TOKEN_INPUT]u8
+	code, changed := notion_execute(args, token_buffer[:], &out)
+	return notion_report(&out, code, changed)
+}
+
+// Runs one command into out, which is already redacted. token_buffer, where a
+// token is read, is wiped when this returns: before anything is reported.
+// changed says that a sign-in or removal succeeded.
+notion_execute :: proc(args: []string, token_buffer: []u8, out: ^notion.Sink) -> (result: int, changed: bool) {
+	defer mem.zero_explicit(raw_data(token_buffer), len(token_buffer))
+	request, parsed := notion.cli_parse(args)
+	if !parsed {return notion_fail(out, .Usage, "Bad arguments. Run: noko notion --help"), false}
+	if code, done := notion.cli_refuse(&request, out); done {return code, false}
 
 	// Without SA_RESTART, so that a signal ends a blocked call.
 	action: posix.sigaction_t
@@ -133,28 +146,26 @@ notion_main :: proc(args: []string) -> int {
 	}
 	flowrun.native_ignore_sigpipe()
 
-	token_buffer: [NOTION_TOKEN_INPUT]u8
-	defer mem.zero_explicit(&token_buffer, size_of(token_buffer))
 	token: string // borrows token_buffer
 	input: []u8
 	defer delete(input)
 	switch request.input {
 	case .None:
 	case .Token:
-		n, ok := notion_token(token_buffer[:])
-		if notion_stopped() {return notion_fail(.Cancelled, "Cancelled.")}
-		if !ok {return notion_fail(.Token_Form, "That is not a Notion integration token.")}
+		n, ok := notion_token(token_buffer)
+		if notion_stopped() {return notion_fail(out, .Cancelled, "Cancelled."), false}
+		if !ok {return notion_fail(out, .Token_Form, "That is not a Notion integration token."), false}
 		token = strings.trim_right(string(token_buffer[:n]), "\r\n ")
 	case .Json:
 		err: runtime.Allocator_Error
 		input, err = make([]u8, notion.input_limit(&request) + 1)
-		if err != nil {return notion_fail(.Memory, "Out of memory.")}
+		if err != nil {return notion_fail(out, .Memory, "Out of memory."), false}
 		n, ok := notion_read(input, false)
-		if notion_stopped() {return notion_fail(.Cancelled, "Cancelled.")}
-		if !ok {return notion_fail(.Invalid_Argument, "Invalid input. Run: noko notion --help")}
+		if notion_stopped() {return notion_fail(out, .Cancelled, "Cancelled."), false}
+		if !ok {return notion_fail(out, .Invalid_Argument, "Invalid input. Run: noko notion --help"), false}
 		request.json = string(input[:n])
 	}
-	if code, done := notion.cli_check(&request, token, &out); done {return notion_report(&out, code)}
+	if code, done := notion.cli_check(&request, token, out); done {return code, false}
 
 	// Only login creates folders.
 	login := request.verb == .Login
@@ -167,31 +178,31 @@ notion_main :: proc(args: []string) -> int {
 	case .Ready:
 		buffer: [approot.MAX_PATH]u8
 		app, ok := approot.locate(home, .App, buffer[:])
-		if !ok {return notion_fail(.Store_Failed, "HOME cannot be used.")}
+		if !ok {return notion_fail(out, .Store_Failed, "HOME cannot be used."), false}
 		root := strings.concatenate({app, "/credentials"}, context.temp_allocator)
 		opened, st := auth.open(root, login)
 		#partial switch st {
 		case .Ok:     store = opened
 		case .Absent: // no accounts yet
 		case .Unsupported:
-			return notion_fail(.Unsupported, "Notion is not supported on this system.")
+			return notion_fail(out, .Unsupported, "Notion is not supported on this system."), false
 		case:
-			return notion_fail(.Store_Failed, strings.concatenate({"The credential store ", root, " is not usable: ", auth.status_text(st)}, context.temp_allocator))
+			return notion_fail(out, .Store_Failed, strings.concatenate({"The credential store ", root, " is not usable: ", auth.status_text(st)}, context.temp_allocator)), false
 		}
 	case .Absent:
 	case .No_Home:
-		return notion_fail(.Store_Failed, "HOME is not set.")
+		return notion_fail(out, .Store_Failed, "HOME is not set."), false
 	case:
-		return notion_fail(.Store_Failed, strings.concatenate({"The folder ", why.part, " under HOME is not usable for credentials."}, context.temp_allocator))
+		return notion_fail(out, .Store_Failed, strings.concatenate({"The folder ", why.part, " under HOME is not usable for credentials."}, context.temp_allocator)), false
 	}
 
 	client: transport.Client
 	defer transport.client_close(&client) // after cli_run destroyed every response
 	if request.verb == .Read || request.verb == .Write || request.verb == .Login {
 		family, found := registry.find(notion.SERVICE)
-		if !found {return notion_fail(.Store_Failed, "The connector registry is invalid.")}
+		if !found {return notion_fail(out, .Store_Failed, "The connector registry is invalid."), false}
 		if code := transport.client_open(&client, {hosts = family.hosts}); code != .None {
-			return notion_fail(.Unsupported, transport.code_text(code))
+			return notion_fail(out, .Unsupported, transport.code_text(code)), false
 		}
 	}
 	env := notion.Env {
@@ -200,6 +211,6 @@ notion_main :: proc(args: []string) -> int {
 		cancel = &notion_cancel,
 		now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 	}
-	code := notion.cli_run(&env, &request, token, &out)
-	return notion_report(&out, code)
+	code := notion.cli_run(&env, &request, token, out)
+	return code, code == 0 && (request.verb == .Login || request.verb == .Logout)
 }

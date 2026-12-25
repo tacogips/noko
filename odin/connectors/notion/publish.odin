@@ -6,7 +6,6 @@ package connector_notion
 import "core:encoding/json"
 import "core:mem"
 import "core:strconv"
-import "core:strings"
 import transport "../transport"
 
 // What a composite command did so far. The lists are comma separated JSON
@@ -333,12 +332,9 @@ read_ids :: proc(body: []u8, up: ^Block, at: ^int) -> (next: string, st: Status)
 		at^ += 1
 	}
 	if at^ >= up.keep {return "", bool(more) ? .Bad_Response : .Ok}
-	cursor, has_cursor := page["next_cursor"].(json.String)
 	// The list ended early: somebody changed the page meanwhile.
-	if !bool(more) || !has_cursor || cursor == "" {return "", .Bad_Response}
-	copied, err := strings.clone(cursor)
-	if err != nil {return "", .Memory}
-	return copied, .Ok
+	if !bool(more) {return "", .Bad_Response}
+	return followed_cursor(page)
 }
 
 // Notion's id of a block that was sent with its parent: the parent's children
@@ -359,11 +355,7 @@ resolve :: proc(s: ^Session, b: ^Block) -> Fault {
 		if stopped(s.env) {return fault_of(.Cancelled)}
 		path: Sink
 		defer sink_destroy(&path)
-		put(&path, "blocks/", id_text(&up.id), "/children?page_size=100")
-		if cursor != "" {
-			put(&path, "&start_cursor=")
-			encode_query(&path, cursor)
-		}
+		put_children_path(&path, id_text(&up.id), cursor)
 		if path.failed {return fault_of(.Memory)}
 		resp, f := call(s, {http = .Get, path = sink_text(&path)})
 		defer transport.response_destroy(&resp)
@@ -373,13 +365,7 @@ resolve :: proc(s: ^Session, b: ^Block) -> Fault {
 		delete(cursor)
 		cursor = next
 		if at >= up.keep {break}
-		switch transport.pager_advance(&pager, cursor, u64(len(resp.body))) {
-		case .More:
-		case .Limit:  return fault_of(.Scan_Limit)
-		case .Memory: return fault_of(.Memory)
-		case .Cycle, .Done:
-			return fault_of(.Bad_Response)
-		}
+		if a := listing_advance(&pager, cursor, len(resp.body)); a.status != .Ok {return a}
 	}
 	return fault_of(b.id.n > 0 ? .Ok : .Bad_Response)
 }
@@ -469,8 +455,8 @@ run_write :: proc(s: ^Session, r: ^Request, p: ^Write_Plan, out: ^Sink) -> Fault
 	defer progress_destroy(&progress)
 	env := s.env
 	if env.store == nil || !env.store.open {return settle(fault_of(.Not_Signed_In), &progress)}
-	// Before any file or request, so that a read-only account sends nothing.
-	if _, _, f := permitted(env, s.account); f.status != .Ok {return settle(f, &progress)}
+	// Before any file or request, so that an account that cannot write sends nothing.
+	if f := require_write(env, s.account); f.status != .Ok {return settle(f, &progress)}
 	switch p.op.kind {
 	case .Direct:
 		return settle(direct_write(s, p, out), &progress)

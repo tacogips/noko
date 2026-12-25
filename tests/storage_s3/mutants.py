@@ -54,7 +54,7 @@ def controls(record, directory):
     check.require(not failed, f"clean run failed: {failed}")
     for name, case in MUTANTS.items():
         failed = run(name, name)
-        check.require(sorted(failed) == [case], f"mutant {name} failed {sorted(failed)}, expected only {case}: {failed}")
+        check.require(sorted(failed) == [case], check.mismatch(name, case, failed))
         print(f"mutant {name} failed {case} only", flush=True)
     failed = run("", "clean-after")
     check.require(not failed, f"clean run failed: {failed}")

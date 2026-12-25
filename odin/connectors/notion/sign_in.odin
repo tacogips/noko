@@ -79,9 +79,72 @@ access_of :: proc(scopes: string) -> string {
 	return scope_held(scopes, "write") ? "read-write" : "read"
 }
 
+// Tests only: replaces what the store reported for a change it already made or
+// refused, so that an uncertain or damaged answer can be checked.
+when ODIN_TEST {
+	// lifetime: the test's, which clears it before its frame ends.
+	@(private, thread_local)
+	store_answer: proc(st: auth.Status) -> auth.Status
+}
+
+@(private)
+answered :: proc(st: auth.Status) -> auth.Status {
+	when ODIN_TEST {
+		if store_answer != nil {return store_answer(st)}
+	}
+	return st
+}
+
+// Tests only: the answer of users/me, so that a sign-in needs no server.
+when ODIN_TEST {
+	// lifetime: the test's, which clears it before its frame ends.
+	@(private, thread_local)
+	identity_answer: []u8
+}
+
+// What runs once the whole success text stands and before the store changes. It
+// makes the final output, so that reporting a change needs no allocation after it.
+// The store's own work during the change can still fail. A false result changes
+// nothing.
+@(private)
+Ready :: struct {
+	ctx:   rawptr, // lifetime: the caller's, for this one call
+	final: proc(ctx: rawptr) -> bool,
+}
+
+@(private = "file")
+ready_to_change :: proc(ready: Ready, out: ^Sink) -> bool {
+	return !out.failed && (ready.final == nil || ready.final(ready.ctx))
+}
+
+// Takes back what a change staged in out, keeping what the caller had there.
+// Shrinking never allocates.
+@(private = "file")
+unstage :: proc(out: ^Sink, length: int, failed: bool) {
+	resize(&out.b.buf, length)
+	out.failed = failed
+}
+
 // Asks Notion who the token belongs to and stores it. A failure leaves an
-// existing record as it was. write replaces the permission in both directions.
+// existing record as it was; only an uncertain answer may have changed it. write
+// replaces the permission in both directions. The success object is appended to
+// out; on any other result out is as it was.
 sign_in :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink) -> Fault {
+	return sign_in_ready(env, account, token, write, out, {})
+}
+
+@(private)
+sign_in_ready :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink, ready: Ready) -> Fault {
+	start, failed := len(out.b.buf), out.failed
+	f := sign_in_staged(env, account, token, write, out, ready)
+	if f.status != .Ok {unstage(out, start, failed)}
+	return f
+}
+
+// The success text stands in out before the store changes and is left there on a
+// failure, which sign_in_ready takes back.
+@(private = "file")
+sign_in_staged :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink, ready: Ready) -> Fault {
 	if !token_ok(token) {return fault_of(.Token_Form)}
 	if !auth.valid_name(account) {return fault_of(.Usage)}
 	if env.store == nil || !env.store.open {return fault_of(.Store_Failed)}
@@ -89,16 +152,25 @@ sign_in :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink) -> F
 	if !made {return fault_of(.Memory)}
 	defer secret.destroy(&access)
 
-	resp, failure := send(env, {http = .Get, path = "users/me"}, access)
+	resp: transport.Response
 	defer transport.response_destroy(&resp)
-	f := classify_exchange(env, &resp, failure, {token})
-	if f.status != .Ok {return f}
+	body: []u8 // borrowed from resp
+	when ODIN_TEST {
+		body = identity_answer
+	}
+	if body == nil {
+		failure: transport.Failure
+		resp, failure = send(env, {http = .Get, path = "users/me"}, access)
+		f := classify_exchange(env, &resp, failure, {token})
+		if f.status != .Ok {return f}
+		body = resp.body
+	}
 
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, context.allocator, context.allocator)
 	defer mem.dynamic_arena_destroy(&arena)
 	allocator := mem.dynamic_arena_allocator(&arena)
-	user, st := parse_answer(resp.body, allocator)
+	user, st := parse_answer(body, allocator)
 	if st != .Ok {return fault_of(st)}
 	object, _ := user["object"].(json.String)
 	id, _ := user["id"].(json.String)
@@ -106,17 +178,21 @@ sign_in :: proc(env: ^Env, account, token: string, write: bool, out: ^Sink) -> F
 	label, labelled := label_of(user, id, token, allocator)
 	if !labelled {return fault_of(.Memory)}
 
-	if stopped(env) {return fault_of(.Cancelled)}
 	scopes := write ? WRITE_SCOPE : READ_SCOPE
-	_, stored := auth.put(env.store, SERVICE, account, {subject = label, scopes = scopes, access = access, expires_at = 0})
-	if stored == .Memory {return fault_of(.Memory)}
-	if stored != .Ok {return fault_of(.Store_Failed)}
 	put(out, `{"access":"`, access_of(scopes), `","account":`)
 	quote(out, account)
 	put(out, `,"status":"ok","workspace":`)
 	quote(out, label)
 	put(out, "}")
-	return fault_of(out.failed ? .Memory : .Ok)
+	if !ready_to_change(ready, out) {return fault_of(.Memory)}
+	if stopped(env) {return fault_of(.Cancelled)}
+	_, stored := auth.put(env.store, SERVICE, account, {subject = label, scopes = scopes, access = access, expires_at = 0})
+	#partial switch answered(stored) {
+	case .Ok:        return fault_of(.Ok)
+	case .Memory:    return fault_of(.Memory)
+	case .Ambiguous: return fault_of(.Store_Uncertain)
+	}
+	return fault_of(.Store_Failed)
 }
 
 // The accounts of this connector. One unreadable record does not hide others.
@@ -152,20 +228,36 @@ accounts :: proc(env: ^Env, out: ^Sink) -> Fault {
 	return fault_of(out.failed ? .Memory : .Ok)
 }
 
-// Removes the local record only.
+// Removes the local record only. The success object is appended to out; on any
+// other result out is as it was.
 logout :: proc(env: ^Env, account: string, out: ^Sink) -> Fault {
+	return logout_ready(env, account, out, {})
+}
+
+@(private)
+logout_ready :: proc(env: ^Env, account: string, out: ^Sink, ready: Ready) -> Fault {
+	start, failed := len(out.b.buf), out.failed
+	f := logout_staged(env, account, out, ready)
+	if f.status != .Ok {unstage(out, start, failed)}
+	return f
+}
+
+@(private = "file")
+logout_staged :: proc(env: ^Env, account: string, out: ^Sink, ready: Ready) -> Fault {
 	if env.store == nil || !env.store.open {return fault_of(.Not_Signed_In)}
-	#partial switch auth.delete_account(env.store, SERVICE, account) {
+	put(out, `{"account":`)
+	quote(out, account)
+	put(out, `,"status":"ok","notice":"The local token was removed. It stays valid in Notion until you delete it in the integration settings."}`)
+	if !ready_to_change(ready, out) {return fault_of(.Memory)}
+	#partial switch answered(auth.delete_account(env.store, SERVICE, account)) {
 	case .Ok:
+		return fault_of(.Ok)
 	case .Absent, .Invalid:
 		return fault_of(.Not_Signed_In)
 	case .Memory:
 		return fault_of(.Memory)
-	case:
-		return fault_of(.Store_Failed)
+	case .Ambiguous:
+		return fault_of(.Store_Uncertain)
 	}
-	put(out, `{"account":`)
-	quote(out, account)
-	put(out, `,"status":"ok","notice":"The local token was removed. It stays valid in Notion until you delete it in the integration settings."}`)
-	return fault_of(out.failed ? .Memory : .Ok)
+	return fault_of(.Store_Failed)
 }

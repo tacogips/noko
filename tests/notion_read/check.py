@@ -112,11 +112,11 @@ class Case:
     def environment(self, home):
         return {"HOME": str(home), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
 
-    def config(self, servers):
+    def config(self, servers, root=None):
         grants = [{"host": host, "port": server.port} for host, server in servers.items()]
         self.calls += 1
         path = self.dir / f"config-{self.calls}-{time.monotonic_ns()}.json"
-        path.write_text(json.dumps({"root": str(self.store), "grants": grants, "roots": self.run.roots}))
+        path.write_text(json.dumps({"root": str(root or self.store), "grants": grants, "roots": self.run.roots}))
         return path
 
     def clean(self, *streams):
@@ -135,9 +135,9 @@ class Case:
         self.clean(done.stdout, done.stderr)
         return done
 
-    def put(self, account="default", token=TOKEN):
+    def put(self, account="default", token=TOKEN, root=None):
         self.canaries.add(token.encode())
-        done = self.process([str(self.run.driver), str(self.config({})), "put", account], token.encode())
+        done = self.process([str(self.run.driver), str(self.config({}, root)), "put", account], token.encode())
         require(done.returncode == 0, f"put: exit {done.returncode}")
 
     def notion(self, *args, servers=None, stdin=b""):
@@ -370,6 +370,35 @@ def find_child(c):
         r = c.notion("findChildPage", look, servers={API: server})
         r.error("SCAN_LIMIT", 6)
         equal(len(server.requests), 100, "one hundred pages")
+    # A continuation of 2,000 bytes is followed as it is; a longer one is not.
+    for length, sent in ((2000, 2), (2001, 1)):
+        long_page = {"results": [], "has_more": True, "next_cursor": "c" * length}
+        r, server = c.serve([answer(long_page), answer(second)], "findChildPage", look)
+        if sent == 2:
+            equal(r.data, {"findChildPage": {"found": True, "id": OTHER_ID}}, "a cursor at the limit")
+            equal(server.requests[1]["path"], base + "&start_cursor=" + "c" * length, "the cursor")
+        else:
+            r.error("BAD_RESPONSE", 6)
+        equal(len(server.requests), sent, f"a cursor of {length} bytes")
+    # A signal while the second page is awaited.
+    with c.server(script=[answer(first), reply(silent=True)]) as server:
+        process = subprocess.Popen(
+            [str(c.run.driver), str(c.config({API: server})), "cli", "findChildPage", look], cwd=c.dir,
+            env=c.environment(c.dir), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            deadline = time.monotonic() + PROCESS_LIMIT
+            while len(server.requests) < 2:
+                require(time.monotonic() < deadline and process.poll() is None, "no second request")
+                time.sleep(0.01)
+            process.send_signal(signal.SIGINT)
+            out, err = process.communicate(timeout=PROCESS_LIMIT)
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=60)
+        c.seen += [out, err]
+        c.clean(out, err)
+        Result(process.returncode, out, err).error("CANCELLED", 130)
 
 
 def block(kind, url, identifier=ID, source="file"):
@@ -667,6 +696,44 @@ def shipped(c):
         require(b"canary" not in shown, "the token was shown")
         require(echo, "echo is on again")
     equal(sorted(os.listdir(home)), [], "HOME stays empty")
+    lost_result(c)
+
+
+def lost_result(c):
+    """A logout that succeeds while its result cannot be written still says that
+    the account was changed. The shipped command, with no reader on stdout."""
+    home = c.dir / "seeded"
+    for path in (home, home / ".noko", home / ".noko" / "nokoapp"):
+        path.mkdir(mode=0o700)
+    root = home / ".noko" / "nokoapp" / "credentials"
+    c.put(root=root)
+    c.put("work", NEWER, root=root)
+
+    def accounts():
+        done = c.process([str(c.run.noko), "notion", "auth", "accounts"], home=home)
+        return [row["account"] for row in Result(done.returncode, done.stdout, done.stderr).json["accounts"]]
+
+    equal(accounts(), ["default", "work"], "seeded")
+    reader, writer = os.pipe()
+    os.close(reader)
+    try:
+        process = subprocess.Popen([str(c.run.noko), "notion", "auth", "logout"], cwd=c.dir,
+                                   env=c.environment(home), stdin=subprocess.DEVNULL, stdout=writer,
+                                   stderr=subprocess.PIPE)
+    finally:
+        os.close(writer)
+    try:
+        _, err = process.communicate(timeout=PROCESS_LIMIT)
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=PROCESS_LIMIT)
+    c.seen.append(err)
+    c.clean(err)
+    equal((process.returncode, err),
+          (1, b"noko notion: the account was changed, but the result could not be written. "
+              b"Check with: noko notion auth accounts\n"), "lost result")
+    equal(accounts(), ["work"], "one removal")
 
 
 def label_fallback(c):

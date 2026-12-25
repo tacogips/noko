@@ -251,9 +251,19 @@ pipe_ops :: proc(x: ^Pipe_Script) -> Write_Ops {
 	}
 }
 
-// Held by a test while it reads or changes the real dispositions of the process.
-@(private = "file")
+// Held by a test while it reads or changes the real dispositions of the process. Every
+// test call of execute takes it, since execute installs the process's real SIGINT handler.
+@(private)
 real_dispositions: sync.Mutex
+
+// execute with the real process share, under real_dispositions. The mutex covers the
+// writes made from inside execute; a sink must not take it again.
+@(private)
+execute_guarded :: proc(argv: []string, sink: Sink, env: Env) -> int {
+	sync.mutex_lock(&real_dispositions)
+	defer sync.mutex_unlock(&real_dispositions)
+	return execute(argv, sink, env)
+}
 
 @(private = "file")
 dispositions :: proc() -> (d: [3]Sigaction, ok: bool) {
@@ -840,7 +850,7 @@ a_stopped_run_delivers_no_result_and_dispatches_once :: proc(t: ^testing.T) {
 	}
 	probe: Handler_Probe
 	outer := observe(&probe)
-	code := execute(argv, sink, env)
+	code := execute_guarded(argv, sink, env)
 	observe(outer)
 	testing.expect_value(t, code, 1)
 	testing.expect_value(t, probe.calls[.Anydoc_Convert], u32(1))

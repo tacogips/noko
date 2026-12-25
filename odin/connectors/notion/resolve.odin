@@ -43,6 +43,41 @@ child_of :: proc(item: json.Value, title: string) -> (block: json.Object, is: Ch
 	return object, text == title ? .Wanted : .Other
 }
 
+// The continuation of a listing that will be followed, copied out of the page's
+// arena: 1 to MAX_CURSOR bytes, so that neither the copy nor the next address
+// grows with what an answer says. The caller owns next.
+@(private)
+followed_cursor :: proc(page: json.Object, allocator := context.allocator) -> (next: string, st: Status) {
+	cursor, has_cursor := page["next_cursor"].(json.String)
+	if !has_cursor || len(cursor) == 0 || len(cursor) > MAX_CURSOR {return "", .Bad_Response}
+	copied, err := strings.clone(cursor, allocator)
+	if err != nil {return "", .Memory}
+	return copied, .Ok
+}
+
+// The address of one page of the children of id. cursor "" is the first page.
+@(private)
+put_children_path :: proc(path: ^Sink, id, cursor: string) {
+	put(path, "blocks/", id, "/children?page_size=100")
+	if cursor != "" {
+		put(path, "&start_cursor=")
+		encode_query(path, cursor)
+	}
+}
+
+// What follows one read page: another request, or why there is none.
+@(private)
+listing_advance :: proc(pager: ^transport.Pager, cursor: string, bytes: int) -> Fault {
+	switch transport.pager_advance(pager, cursor, u64(bytes)) {
+	case .More:
+	case .Limit:  return fault_of(.Scan_Limit)
+	case .Memory: return fault_of(.Memory)
+	case .Cycle, .Done:
+		return fault_of(.Bad_Response)
+	}
+	return fault_of(.Ok)
+}
+
 // The next cursor of one page of children. id is set, and done, when the page
 // holds a child page with that title. A page without it that has an unreadable
 // entry is Bad_Response: a write must not take it for a miss.
@@ -71,12 +106,9 @@ scan_children :: proc(title: string, body: []u8, id: ^Id) -> (next: string, done
 	}
 	if unclear {return "", false, .Bad_Response}
 	if !bool(more) {return "", true, .Ok}
-	cursor, has_cursor := page["next_cursor"].(json.String)
-	if !has_cursor || cursor == "" {return "", false, .Bad_Response}
 	// The arena ends with this procedure.
-	copied, err := strings.clone(cursor)
-	if err != nil {return "", false, .Memory}
-	return copied, false, .Ok
+	next, st = followed_cursor(page)
+	return next, false, st
 }
 
 // The child page of parent with exactly that title.
@@ -91,13 +123,11 @@ look_for_child :: proc(s: ^Session, parent, title: string) -> (id: Id, found: bo
 		if stopped(s.env) {return {}, false, fault_of(.Cancelled)}
 		path: Sink
 		defer sink_destroy(&path)
-		put(&path, "blocks/", parent, "/children?page_size=100")
-		when MUTANT != "cursor_dropped" {
-			if cursor != "" {
-				put(&path, "&start_cursor=")
-				encode_query(&path, cursor)
-			}
+		follow := cursor
+		when MUTANT == "cursor_dropped" {
+			follow = ""
 		}
+		put_children_path(&path, parent, follow)
 		if path.failed {return {}, false, fault_of(.Memory)}
 		resp, cf := call(s, {http = .Get, path = sink_text(&path)})
 		defer transport.response_destroy(&resp)
@@ -107,13 +137,7 @@ look_for_child :: proc(s: ^Session, parent, title: string) -> (id: Id, found: bo
 		if done {return id, id.n > 0, fault_of(.Ok)}
 		delete(cursor)
 		cursor = next
-		switch transport.pager_advance(&pager, cursor, u64(len(resp.body))) {
-		case .More:
-		case .Limit:  return {}, false, fault_of(.Scan_Limit)
-		case .Memory: return {}, false, fault_of(.Memory)
-		case .Cycle, .Done:
-			return {}, false, fault_of(.Bad_Response)
-		}
+		if a := listing_advance(&pager, cursor, len(resp.body)); a.status != .Ok {return {}, false, a}
 	}
 }
 

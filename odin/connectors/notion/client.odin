@@ -361,6 +361,24 @@ permitted :: proc(env: ^Env, account: string) -> (generation: u64, known: bool, 
 	return summary.generation, true, fault_of(.Ok)
 }
 
+// The check of a write command before it opens a file or sends anything: the
+// account must be known and may write. A record that is not active gets the
+// status that the lease names, so a missing, revoked or damaged account is not
+// reported as read-only, nor a publish without blocks as done. Every request
+// checks again.
+@(private)
+require_write :: proc(env: ^Env, account: string) -> Fault {
+	for _ in 0 ..< 3 {
+		_, known, f := permitted(env, account)
+		if f.status != .Ok || known {return f}
+		lease, st := lease_for(env, account, 0)
+		if st != .Ok {return lease_status(st, 0)}
+		// Somebody signed in between the two looks: look again.
+		auth.lease_destroy(&lease)
+	}
+	return fault_of(.Store_Failed)
+}
+
 // The outcome of a write that never left, or of one that was refused and then
 // could not be repeated.
 @(private)

@@ -938,3 +938,29 @@ planning_is_linear :: proc(t: ^testing.T) {
 		if len(tree.roots) > 0 {sized(t, tree.roots)}
 	}
 }
+
+// A continuation that will be followed is 1 to 2,000 bytes, in both scans. The
+// one that is not followed is refused before it is copied.
+@(test)
+followed_cursors_are_bounded :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for length in ([]int{1, 2000, 2001, 0}) {
+		cursor := strings.repeat("c", length, context.temp_allocator)
+		body := strings.concatenate({`{"results":[],"has_more":true,"next_cursor":"`, cursor, `"}`}, context.temp_allocator)
+		fits := length >= 1 && length <= 2000
+
+		id: Id
+		next, done, st := scan_children("title", transmute([]u8)body, &id)
+		testing.expectf(t, st == (fits ? Status.Ok : Status.Bad_Response) && !done, "find, %d bytes: %v", length, st)
+		testing.expect(t, next == (fits ? cursor : ""))
+		delete(next)
+
+		list := [1]Block{{kind = "toggle"}}
+		up := Block{children = list[:], keep = 1}
+		at := 0
+		next, st = read_ids(transmute([]u8)body, &up, &at)
+		testing.expectf(t, st == (fits ? Status.Ok : Status.Bad_Response), "resolve, %d bytes: %v", length, st)
+		testing.expect(t, next == (fits ? cursor : "") && at == 0)
+		delete(next)
+	}
+}

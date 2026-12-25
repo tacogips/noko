@@ -6,8 +6,12 @@ package connector_host
 // caps and the store lock during output. The process sink is in output_darwin_test.odin.
 
 import "base:runtime"
+import "core:c"
 import "core:fmt"
 import "core:strings"
+import "core:sync"
+import "core:thread"
+import "core:time"
 import "core:sys/posix"
 import "core:testing"
 import catalog "../catalog"
@@ -243,7 +247,7 @@ the_lock_is_free_before_anything_is_said :: proc(t: ^testing.T) {
 	f := new_fake()
 	env := fake_env(&f, context.allocator)
 	created := Reacquire{store = fresh}
-	testing.expect_value(t, execute([]string{"create", "--store", fresh}, reacquiring_sink(&created), env), 0)
+	testing.expect_value(t, execute_guarded([]string{"create", "--store", fresh}, reacquiring_sink(&created), env), 0)
 	testing.expect(t, created.out == 1 && created.held == 0, "create held the lock")
 
 	lab: Lab
@@ -275,11 +279,89 @@ the_lock_is_free_before_anything_is_said :: proc(t: ^testing.T) {
 	}
 	for row in rows {
 		x := Reacquire{store = lab.store}
-		code := execute(row.argv, reacquiring_sink(&x), env)
+		code := execute_guarded(row.argv, reacquiring_sink(&x), env)
 		testing.expectf(t, code == row.code, "%s: exit %d", row.argv[0], code)
 		testing.expectf(t, x.out == (row.refused ? 0 : 1) && x.errs == (row.refused ? 1 : 0), "%s: %d out, %d err", row.argv[0], x.out, x.errs)
 		testing.expectf(t, x.held == 0, "%s wrote while it held the lock", row.argv[0])
 	}
+}
+
+// A second entrant of execute, run on its own thread. Its sink holds it inside the call,
+// with SIGINT installed, until the test lets it go.
+@(private = "file")
+Entrant :: struct {
+	argv:                  []string, // lifetime: the test's, which joins the thread
+	env:                   Env,
+	started, inside, go:   sync.Sema,
+	code:                  int, // read after the join
+}
+
+@(private = "file")
+ENTRANT_WAIT :: 30 * time.Second
+@(private = "file")
+ENTRANT_EXCLUDED :: 500 * time.Millisecond
+
+@(private = "file")
+entrant_run :: proc(e: ^Entrant) {
+	sink := Sink {
+		ctx = e, // lifetime: the test's, joined before it ends
+		write_out = proc(ctx: rawptr, _: []u8) -> bool {
+			e := (^Entrant)(ctx) // lifetime: the test's, joined before it ends
+			sync.sema_post(&e.inside)
+			return sync.sema_wait_with_timeout(&e.go, ENTRANT_WAIT)
+		},
+		write_err = proc(_: rawptr, _: []u8) -> bool {return true},
+	}
+	// Posted right before the guarded entry, so a test that waits for it knows the
+	// thread runs and is about to contend.
+	sync.sema_post(&e.started)
+	e.code = execute_guarded(e.argv, sink, e.env)
+}
+
+// While one test holds the real dispositions, no execute of another can install SIGINT
+// between its two snapshots. This test makes its own second thread, so it holds with one
+// test runner thread too.
+@(test)
+a_real_disposition_snapshot_excludes_every_execute :: proc(t: ^testing.T) {
+	lab: Lab
+	lab_make(t, &lab)
+	// lab.input is an empty private directory, which create takes as a new store.
+	argv := []string{"create", "--store", lab.input}
+	clock := new_fake()
+	e := Entrant{argv = argv, env = fake_env(&clock, context.allocator), code = -1}
+
+	sync.mutex_lock(&real_dispositions)
+	before: [3]Sigaction
+	asked := true
+	for sig, i in ([3]c.int{SIGPIPE, SIGINT, SIGTERM}) {
+		if cli_sigaction(sig, nil, &before[i]) != 0 {asked = false}
+	}
+	// lifetime: e, argv, clock and lab (which argv borrows) are this frame's; the thread
+	// is joined below.
+	worker := thread.create_and_start_with_poly_data(&e, entrant_run)
+	if worker == nil {
+		sync.mutex_unlock(&real_dispositions)
+		testing.expect(t, false, "no thread")
+		return
+	}
+	// Exclusion means nothing unless the entrant is running while the mutex is held.
+	started := sync.sema_wait_with_timeout(&e.started, ENTRANT_WAIT)
+	early := started && sync.sema_wait_with_timeout(&e.inside, ENTRANT_EXCLUDED)
+	after: [3]Sigaction
+	asked_again := true
+	for sig, i in ([3]c.int{SIGPIPE, SIGINT, SIGTERM}) {
+		if cli_sigaction(sig, nil, &after[i]) != 0 {asked_again = false}
+	}
+	sync.mutex_unlock(&real_dispositions)
+	// Progress after release. An early entrant has consumed its event already.
+	reached := early || sync.sema_wait_with_timeout(&e.inside, ENTRANT_WAIT)
+	sync.sema_post(&e.go)
+	thread.destroy(worker)
+
+	testing.expect(t, started, "the entrant never started")
+	testing.expect(t, asked && asked_again && !early && after == before, "an execute entered between the snapshots")
+	testing.expect(t, reached, "no progress after release")
+	testing.expect_value(t, e.code, 0)
 }
 
 @(test)
