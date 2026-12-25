@@ -63,3 +63,12 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+## Release packaging
+
+`odin/packaging` is the pure description of a release: unit catalog, version,
+Mach-O check, archive bytes and Homebrew formula text. `odin/cmd/noko-release`
+is the maintainer tool that reads and publishes the files and runs the version
+command; `noko` imports neither. `mise run release:cli` builds a release into
+`.raven/dist` and `mise run verify:cli-package` checks it with a fake brew
+(`docs/migration/noko-cli-package.md`).
