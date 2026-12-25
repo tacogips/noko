@@ -38,6 +38,7 @@ Key_View :: struct {
 	row:       Instance,
 	selection: x.Selection,
 	source:    []u8, // selected bytes, borrowed
+	configuration: string, // stored document, borrowed, empty for none
 	history:   []Execution,
 	next:      u64, // zero when sessions are exhausted
 }
@@ -105,16 +106,26 @@ execution_transact :: proc(
 	p := Key_View{next = 1}
 	want := Text{}
 	want, _ = text_make(identity)
+	key_profile, _ := text_make(target.profile)
+	// lifetime: owned by this call, borrowed by the visitor, wiped before release.
+	document: string
+	defer if len(document) > 0 {
+		mem.zero_explicit(raw_data(document), len(document))
+		delete(document, allocator)
+	}
 	for &row in rows {
 		if text_string(&row.profile) == target.profile && row.scope == target.scope && row.identity == want {
 			p.live = !row.deleted
 			p.row = instance_of(&row)
+			if has_configurations(version) {
+				document = db_document(db, &key_profile, target.scope, &want, allocator) or_return
+				p.configuration = document
+			}
 			break
 		}
 	}
 	source: []u8
 	defer delete(source, allocator)
-	key_profile, _ := text_make(target.profile)
 	if has_executions(version) {
 		p.selection, source = db_selection(db, &key_profile, target.scope, &want, allocator) or_return
 		db_history(db, &key_profile, target.scope, &want, &history) or_return

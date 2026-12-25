@@ -5,8 +5,8 @@ import "core:mem"
 import d "decision"
 import fp "../flowplan"
 
-// Admit the operator's definition: a literal plan with compute steps only, no
-// dependencies and no agent, whose workflow id is exactly the requested one.
+// Admit the operator's definition: compute and assistant agent steps, no
+// dependencies and no reviewer, whose workflow id is exactly the requested one.
 @(private)
 admit_definition :: proc(path, workflow: string, allocator: mem.Allocator) -> (binding: Binding, why: Error) {
 	source := read_definition(path, allocator) or_return
@@ -21,7 +21,7 @@ admit_source_bytes :: proc(source: []u8, workflow: string, allocator: mem.Alloca
 	if plan == nil || diagnostic.code != .None {
 		return {}, .Resource if diagnostic.code == .Out_Of_Memory else .Invalid_Definition
 	}
-	if fp.admit(&plan, {roles = {.Compute}}).code != .None { return {}, .Definition_Denied }
+	if fp.admit(&plan, {roles = {.Compute, .Assistant}, agent = true}).code != .None { return {}, .Definition_Denied }
 	summary, ok := fp.summary(&plan)
 	if !ok { return {}, .Invalid_Definition }
 	if summary.id != workflow { return {}, .Workflow_Mismatch }

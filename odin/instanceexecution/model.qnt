@@ -10,6 +10,7 @@ module model {
   var inExpected: int
   var inSession: int
   var inDigest: int
+  var inApplied: int
   var inOutcome: str
   var inJournaled: bool
   var inAuth: bool
@@ -30,7 +31,7 @@ module model {
   pure def isActive(p: str): bool = p == "starting" or p == "running" or p == "cancelling"
 
   action init: bool = all {
-    op' = "init", inKey' = 0, inExpected' = 0, inSession' = 0, inDigest' = 0,
+    op' = "init", inKey' = 0, inExpected' = 0, inSession' = 0, inDigest' = 0, inApplied' = 0,
     inOutcome' = "completed", inJournaled' = false, inAuth' = true, inFull' = false, inLabel' = 0,
     live' = [true, true],
     row' = [1, 1],
@@ -43,7 +44,7 @@ module model {
     fx' = "none",
   }
 
-  action operate(name: str, key: int, expected: int, session: int, digest: int, outcome: str,
+  action operate(name: str, key: int, expected: int, session: int, digest: int, applied: int, outcome: str,
                  journaled: bool, auth: bool, full: bool, label: int): bool = {
     val items = history[key]
     val heldList = items.select(e => isActive(e.phase))
@@ -87,7 +88,7 @@ module model {
     val change =
       if (reason != "none") "none"
       else if (name == "reload")
-        if (selRev[key] == row[key] and selDigest[key] == digest) "none" else "select"
+        if (selRev[key] == row[key] and selDigest[key] == applied) "none" else "select"
       else if (name == "run") "reserve"
       else if (name == "start") "update"
       else if (name == "cancel")
@@ -111,10 +112,10 @@ module model {
       else items
     all {
       op' = name, inKey' = key, inExpected' = expected, inSession' = session, inDigest' = digest,
-      inOutcome' = outcome, inJournaled' = journaled, inAuth' = auth, inFull' = full, inLabel' = label,
+      inApplied' = applied, inOutcome' = outcome, inJournaled' = journaled, inAuth' = auth, inFull' = full, inLabel' = label,
       live' = live, row' = row, birth' = birth,
       selRev' = if (change == "select") selRev.replaceAt(key, row[key]) else selRev,
-      selDigest' = if (change == "select") selDigest.replaceAt(key, digest) else selDigest,
+      selDigest' = if (change == "select") selDigest.replaceAt(key, applied) else selDigest,
       history' = history.replaceAt(key, nextItems),
       last' = if (change == "reserve") last + 1 else last,
       why' = reason,
@@ -125,7 +126,7 @@ module model {
   // Ordinary edits, reopening and a lost publication are store facts around the
   // decision. A lost publication and a reopen change nothing.
   action around(name: str, key: int, digest: int): bool = all {
-    op' = name, inKey' = key, inExpected' = 0, inSession' = 0, inDigest' = digest,
+    op' = name, inKey' = key, inExpected' = 0, inSession' = 0, inDigest' = digest, inApplied' = 0,
     inOutcome' = "completed", inJournaled' = false, inAuth' = true, inFull' = false, inLabel' = 0,
     live' =
       if (name == "remove") live.replaceAt(key, false)
@@ -144,17 +145,19 @@ module model {
   }
 
   action reload(key: int, expected: int, digest: int): bool =
-    operate("reload", key, expected, 0, digest, "completed", false, true, false, 0)
+    operate("reload", key, expected, 0, digest, digest, "completed", false, true, false, 0)
+  action reloadAs(key: int, expected: int, digest: int, applied: int): bool =
+    operate("reload", key, expected, 0, digest, applied, "completed", false, true, false, 0)
   action dispatch(key: int, expected: int): bool =
-    operate("run", key, expected, 0, 0, "completed", false, true, false, 0)
+    operate("run", key, expected, 0, 0, 0, "completed", false, true, false, 0)
   action begin(key: int, session: int): bool =
-    operate("start", key, 0, session, 0, "completed", false, true, false, 0)
+    operate("start", key, 0, session, 0, 0, "completed", false, true, false, 0)
   action stop(key: int, expected: int, session: int, journaled: bool, label: int): bool =
-    operate("cancel", key, expected, session, 0, "completed", journaled, true, false, label)
+    operate("cancel", key, expected, session, 0, 0, "completed", journaled, true, false, label)
   action finish(key: int, session: int, outcome: str): bool =
-    operate("settle", key, 0, session, 0, outcome, true, true, false, 0)
+    operate("settle", key, 0, session, 0, 0, outcome, true, true, false, 0)
   action rollback(key: int, session: int, journaled: bool): bool =
-    operate("abandon", key, 0, session, 0, "completed", journaled, true, false, 0)
+    operate("abandon", key, 0, session, 0, 0, "completed", journaled, true, false, 0)
 
   action step: bool = {
     nondet key = 0.to(1).oneOf()
@@ -162,14 +165,15 @@ module model {
     nondet expected = 0.to(3).oneOf()
     nondet session = 0.to(3).oneOf()
     nondet digest = 1.to(2).oneOf()
+    nondet applied = 1.to(2).oneOf()
     nondet outcome = Set("completed", "failed", "cancelled", "running").oneOf()
     nondet journaled = Set(true, false).oneOf()
     nondet rare = 0.to(7).oneOf()
     nondet name = Set("edit", "remove", "recreate", "reopen", "uncertain").oneOf()
     val wanted = if (rare > 1) row[key] else expected
     any {
-      all { choice <= 1, operate("reload", key, wanted, 0, digest, "completed", false, rare != 0, false, 0) },
-      all { choice == 2 or choice == 3, operate("run", key, wanted, 0, 0, "completed", false, true, rare == 1, 0) },
+      all { choice <= 1, operate("reload", key, wanted, 0, digest, applied, "completed", false, rare != 0, false, 0) },
+      all { choice == 2 or choice == 3, operate("run", key, wanted, 0, 0, 0, "completed", false, true, rare == 1, 0) },
       all { choice == 4, begin(key, session) },
       all { choice == 5, stop(key, expected, session, journaled, digest) },
       all { choice == 6, finish(key, session, outcome) },
@@ -205,10 +209,10 @@ module model {
     .then(dispatch(1, 1)).expect(fx == "reserve" and last == 2 and safe)
 
   run denial_run = init
-    .then(operate("reload", 0, 1, 0, 1, "completed", false, false, false, 0)).expect(why == "denied")
+    .then(operate("reload", 0, 1, 0, 1, 1, "completed", false, false, false, 0)).expect(why == "denied")
     .then(reload(0, 2, 1)).expect(why == "stale")
     .then(reload(0, 1, 1))
-    .then(operate("run", 0, 1, 0, 0, "completed", false, true, true, 0)).expect(why == "exhausted")
+    .then(operate("run", 0, 1, 0, 0, 0, "completed", false, true, true, 0)).expect(why == "exhausted")
     .then(around("edit", 0, 1))
     .then(dispatch(0, 2)).expect(why == "unselected" and last == 0 and safe)
 
@@ -258,4 +262,11 @@ module model {
     .then(finish(0, 1, "failed"))
     .then(reload(0, 3, 1)).expect(why == "mismatch")
     .then(reload(0, 3, 2)).expect(fx == "select" and safe)
+
+  run patched_selection_run = init
+    .then(reloadAs(0, 1, 2, 1)).expect(why == "mismatch")
+    .then(reloadAs(0, 1, 1, 2)).expect(fx == "select" and birth[0] == 1 and selDigest[0] == 2)
+    .then(reloadAs(0, 1, 1, 2)).expect(fx == "none" and why == "none")
+    .then(dispatch(0, 1)).expect(fx == "reserve" and history[0][0].digest == 2)
+    .then(begin(0, 1)).expect(fx == "update" and safe)
 }

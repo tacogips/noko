@@ -17,11 +17,11 @@ idle :: proc() -> Context {
 execution_first_selection_must_match_birth :: proc(t: ^testing.T) {
 	c := idle()
 	c.selection = {}
-	testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = TWO}).reason, Reason.Mismatch)
-	testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = ONE}).effect, Effect.Select)
+	testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = TWO, applied = TWO}).reason, Reason.Mismatch)
+	testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = ONE, applied = ONE}).effect, Effect.Select)
 	c = idle()
-	testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = TWO}).effect, Effect.Select)
-	same := decide(c, {op = .Reload, expected = 1, candidate = ONE})
+	testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = TWO, applied = TWO}).effect, Effect.Select)
+	same := decide(c, {op = .Reload, expected = 1, candidate = ONE, applied = ONE})
 	testing.expect(t, same.reason == .None && same.effect == .None)
 }
 
@@ -34,7 +34,7 @@ execution_one_reservation_per_key :: proc(t: ^testing.T) {
 		c.held = first.record
 		c.held.phase = phase
 		testing.expect_value(t, decide(c, {op = .Run, expected = 1}).reason, Reason.Busy)
-		testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = TWO}).reason, Reason.Busy)
+		testing.expect_value(t, decide(c, {op = .Reload, expected = 1, candidate = TWO, applied = TWO}).reason, Reason.Busy)
 	}
 }
 
@@ -112,4 +112,17 @@ execution_start_and_abandon_recheck :: proc(t: ^testing.T) {
 	testing.expect_value(t, decide(edited, start).reason, Reason.Stale)
 	testing.expect_value(t, decide(c, {op = .Abandon, session = 3}).effect, Effect.Release)
 	testing.expect_value(t, decide(c, {op = .Abandon, session = 3, journaled = true}).reason, Reason.Busy)
+}
+
+@(test)
+execution_selection_stores_the_applied_digests :: proc(t: ^testing.T) {
+	c := idle()
+	c.selection = {}
+	// The authored file must match birth. What is stored is the applied one.
+	chosen := decide(c, {op = .Reload, expected = 1, candidate = ONE, applied = TWO})
+	testing.expect_value(t, chosen.effect, Effect.Select)
+	testing.expect(t, chosen.selection.digests == TWO)
+	other := decide(c, {op = .Reload, expected = 1, candidate = TWO, applied = ONE})
+	testing.expect_value(t, other.reason, Reason.Mismatch)
+	testing.expect_value(t, other.effect, Effect.None)
 }

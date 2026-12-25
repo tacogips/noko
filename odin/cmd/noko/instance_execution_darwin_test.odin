@@ -202,10 +202,10 @@ instance_execution_rejects_unsupported_input :: proc(t: ^testing.T) {
 	testing.expect_value(t, code, 2)
 	code, _, _ = exec_command(f, "cancel", {"--identity", "nightly", "--if-revision", "1", "--session", "0"})
 	testing.expect_value(t, code, 2)
-	// A well formed graph that needs the agent grant is refused by admission.
+	// An agent plan is admitted but it is not the definition given to create.
 	exec_definition(t, f.definition, `{"format":"noko-local-v1","id":"report","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"},{"id":"a","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"},{"id":"x","nodeId":"a"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"x"}}]}`)
 	_, failure, _ := exec_reload(f)
-	testing.expect_value(t, failure, "DefinitionDenied")
+	testing.expect_value(t, failure, "SelectionMismatch")
 	_, _, rows := exec_history(f)
 	testing.expect_value(t, rows, "[]\n")
 }

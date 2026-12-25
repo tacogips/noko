@@ -14,7 +14,8 @@ import "core:strings"
 INSTANCE_HELP :: `usage: noko instance <create|show|list|update|remove|serve|reload|run|executions|cancel> --store ROOT --profile P --scope user|project ...
 Author named workflow instances in one private store. ROOT is an explicit
 absolute 0700 directory of yours and is never inferred. Only run executes, and
-only a literal local plan. Each verb has its own help: noko instance VERB --help
+a plan with agent nodes needs an explicit launch grant. Each verb has its own
+help: noko instance VERB --help
   create  --identity I --workflow W --definition FILE --display-name N --if-revision R
   show    --identity I
   list    [--workflow W] [--after I] [--limit L]
@@ -22,15 +23,16 @@ only a literal local plan. Each verb has its own help: noko instance VERB --help
   remove  --identity I --if-revision R
   serve   --once --allow read|write [--definition FILE] [--historical]
   reload  --identity I --if-revision R --definition FILE
-  run     --identity I --if-revision R [--wait]
+  run     --identity I --if-revision R [--wait] [[--max-steps N] [--deadline-ms N] GRANT]
   executions --identity I [--limit N]
   cancel  --identity I --if-revision R --session S [--reason LABEL]
 `
 
 INSTANCE_HELP_CREATE :: `usage: noko instance create --store ROOT --profile P --scope user|project --identity I --workflow W --definition FILE --display-name N --if-revision R
 Bind a new instance to the workflow definition in FILE, an absolute private file
-whose workflow id is exactly W. Only literal compute plans without dependencies
-or agents are admitted. R is 0 for a never used identity, or the tombstone
+whose workflow id is exactly W. Compute and assistant agent steps are admitted;
+dependencies and reviewers are not. An agent node has full access unless the
+workflow states agentSandbox. R is 0 for a never used identity, or the tombstone
 revision to recreate a removed one.
 example: noko instance create --store /private/store --profile local --scope user --identity nightly --workflow report --definition /private/report.json --display-name "Nightly report" --if-revision 0
 `

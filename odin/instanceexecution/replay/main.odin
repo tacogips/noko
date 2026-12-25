@@ -8,7 +8,8 @@ package main
 // never written into the state.
 //
 // The mutation control builds this runner with -define:IE_MUTANT=session, which
-// drops session equality by addressing whatever reservation is outstanding.
+// drops session equality by addressing whatever reservation is outstanding, or
+// with -define:IE_MUTANT=authored, which stores the authored digests.
 
 import "core:mem"
 import "core:os"
@@ -16,7 +17,7 @@ import q "../../../vendor/raven/quint-odin"
 import x "../../instanceexecution"
 
 STATE_VARS := [?]string {
-	"op", "inKey", "inExpected", "inSession", "inDigest", "inOutcome", "inJournaled", "inAuth", "inFull", "inLabel",
+	"op", "inKey", "inExpected", "inSession", "inDigest", "inApplied", "inOutcome", "inJournaled", "inAuth", "inFull", "inLabel",
 	"live", "row", "birth", "selRev", "selDigest", "history", "last", "why", "fx",
 }
 
@@ -51,7 +52,7 @@ Action :: struct {
 	name:                     string,
 	key:                      int,
 	expected, session:        int,
-	digest, label:            int,
+	digest, applied, label:   int,
 	outcome:                  x.Phase,
 	journaled, auth, full:    bool,
 }
@@ -123,6 +124,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (r: Action, err: q.Dec
 	r.expected = ranged(q.field_value(row, "inExpected")) or_return
 	r.session = ranged(q.field_value(row, "inSession")) or_return
 	r.digest = ranged(q.field_value(row, "inDigest")) or_return
+	r.applied = ranged(q.field_value(row, "inApplied")) or_return
 	r.label = ranged(q.field_value(row, "inLabel")) or_return
 	r.outcome = decode_phase(q.field_value(row, "inOutcome")) or_return
 	r.journaled = q.expect_bool(q.field_value(row, "inJournaled")) or_return
@@ -243,7 +245,11 @@ apply_step :: proc(s: ^State, action: Action) -> bool {
 	}
 	request := x.Request{
 		op = op, expected = u64(action.expected), session = u64(action.session),
-		candidate = digests(action.digest), outcome = action.outcome, journaled = action.journaled,
+		candidate = digests(action.digest), applied = digests(action.applied), outcome = action.outcome, journaled = action.journaled,
+	}
+	// The mutation control that stores the authored digests instead of the applied ones.
+	when MUTANT == "authored" {
+		request.applied = digests(action.digest)
 	}
 	when MUTANT == "session" {
 		if c.held.session != 0 {
