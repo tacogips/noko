@@ -137,6 +137,7 @@ prompt_do_append :: proc(s: ^Session, sample: rs.Sample, command: rs.Command, re
 		report_error(s.out, "denied")
 		return .Error, {}
 	}
+	trace_record(s, out.record)
 	#partial switch out.record.event.op {
 	case .Reserve: hit_barrier(s, .After_Reserve)
 	case .Dispatch: hit_barrier(s, .After_Dispatch)

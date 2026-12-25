@@ -119,6 +119,17 @@ each permission. `noko apple` (`odin/connectors/apple`,
 change of local data reports `write_outcome`, `not_dispatched` or `unknown`
 ([noko-apple-write.md](noko-apple-write.md)).
 
+## An address the user typed
+
+`Options.endpoint` opens a client for one authority that the user named, such as
+a trace collector (`noko-otlp-traces.md`). Make it with
+`transport.endpoint_of(url)`. The client reaches that authority and nothing
+else: private addresses and any port are allowed, plain `http` only to a
+loopback literal, and a redirect to another authority is refused. It takes no
+credential and excludes `hosts` and `any_host`. The zero `Endpoint` reaches
+nothing. Never fill it from anything but the user's own input: a service or a
+page must not choose the address.
+
 ## Checklist
 
 - No secret in a URL, argument, environment variable, log line or error.
