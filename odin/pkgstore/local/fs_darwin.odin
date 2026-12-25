@@ -44,6 +44,7 @@ Stat_Result :: enum u8 {
 @(private)
 Meta :: struct {
 	size, links: u64,
+	device, inode: u64,
 	mode:        u32,
 }
 
@@ -101,7 +102,7 @@ is_reg :: proc(m: Meta) -> bool {return m.mode & TYPE_MASK == TYPE_REGULAR}
 
 @(private)
 meta_of :: proc(s: posix.stat_t) -> Meta {
-	return Meta{u64(max(s.st_size, 0)), u64(s.st_nlink), u32(transmute(posix._mode_t)s.st_mode)}
+	return Meta{size = u64(max(s.st_size, 0)), links = u64(s.st_nlink), device = u64(s.st_dev), inode = u64(s.st_ino), mode = u32(transmute(posix._mode_t)s.st_mode)}
 }
 
 @(private)
@@ -226,20 +227,109 @@ write_all :: proc(fd: i32, data: []u8) -> bool {
 	return true
 }
 
+// Per-call fault injection for the lockfile directory confirmation.
+@(private)
+Atomic_Test_Seam :: struct {
+	fail_path_name: string,
+	fail_path_device, fail_path_inode: u64,
+	saw_path_failure: bool,
+	fail_journal_rename, saw_journal_rename: bool,
+	fail_journal_sync, saw_journal_sync: bool,
+	fail_lock_sync, saw_lock_sync: bool,
+	fail_lock_rename, saw_lock_rename: bool,
+	fail_backup_restore, saw_backup_restore: bool,
+	fail_receipt_restore, saw_receipt_restore: bool,
+	events: [dynamic]string,
+}
+
+// Confirm the directory entry even when it existed before this attempt: a
+// previous failed confirmation may have left a directory behind.
+@(private)
+open_managed_child :: proc(parent: i32, name: string, seam: ^Atomic_Test_Seam) -> i32 {
+	child := open_dir_at(parent, name)
+	if child < 0 && c_errno()^ == ENOENT {
+		_ = posix.mkdirat(posix.FD(parent), cstr(name), private_mode(0o700))
+		child = open_dir_at(parent, name)
+	}
+	if child < 0 {return -1}
+	if seam != nil {
+		st: posix.stat_t
+		if posix.fstat(posix.FD(parent), &st) != .OK {close_fd(child); return -1}
+		m := meta_of(st)
+		if seam.fail_path_name == name && seam.fail_path_device == m.device && seam.fail_path_inode == m.inode {
+			seam.saw_path_failure = true
+			close_fd(child)
+			return -1
+		}
+	}
+	if posix.fsync(posix.FD(parent)) != .OK {close_fd(child); return -1}
+	if seam != nil {append(&seam.events, fmt.aprintf("path:%s", name))}
+	return child
+}
+
+@(private)
+open_managed_root :: proc(store_root: string, packages: bool, seam: ^Atomic_Test_Seam) -> (i32, Stat_Result) {
+	noko, leaf := parent_of(store_root)
+	base, name := parent_of(noko)
+	if leaf != "packages" || name != ".noko" {return -1, .Failed}
+	parent, found := open_dir(base, true)
+	if found != .Found {return -1, found}
+	child := open_managed_child(parent, name, seam)
+	close_fd(parent)
+	if child < 0 {return -1, .Failed}
+	if !packages {return child, .Found}
+	store := open_managed_child(child, leaf, seam)
+	close_fd(child)
+	if store < 0 {return -1, .Failed}
+	return store, .Found
+}
+
+@(private)
+Atomic_Result :: enum { Unpublished, Visible, Confirmed }
+
 // Replace one file atomically through a flushed private temporary.
 @(private)
-write_atomic :: proc(dir: i32, name: string, data: []u8, mode: u16) -> bool {
+write_atomic :: proc(dir: i32, name: string, data: []u8, mode: u16, seam: ^Atomic_Test_Seam = nil) -> Atomic_Result {
 	temporary := fmt.aprintf(".%s.tmp-%d", name, posix.getpid())
 	_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
 	fd := i32(posix.openat(posix.FD(dir), cstr(temporary), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
-	if fd < 0 {return false}
+	if fd < 0 {return .Unpublished}
 	written := write_all(fd, data) && posix.fchmod(posix.FD(fd), private_mode(mode)) == .OK && posix.fsync(posix.FD(fd)) == .OK
 	close_fd(fd)
+	if written && seam != nil && name == JOURNAL_NAME {
+		seam.saw_journal_rename = true
+		if seam.fail_journal_rename {
+			_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
+			return .Unpublished
+		}
+	}
+	if written && seam != nil && seam.fail_receipt_restore && strings.has_suffix(name, ".json") && name != LOCKFILE_NAME && name != JOURNAL_NAME {
+		seam.saw_receipt_restore = true
+		_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
+		return .Unpublished
+	}
+	if written && seam != nil && name == LOCKFILE_NAME {
+		seam.saw_lock_rename = true
+		if seam.fail_lock_rename {
+			_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
+			return .Unpublished
+		}
+	}
 	if !written || posix.renameat(posix.FD(dir), cstr(temporary), posix.FD(dir), cstr(name)) != .OK {
 		_ = posix.unlinkat(posix.FD(dir), cstr(temporary), {})
-		return false
+		return .Unpublished
 	}
-	return posix.fsync(posix.FD(dir)) == .OK
+	if seam != nil && name == JOURNAL_NAME {
+		append(&seam.events, "store:sync")
+		seam.saw_journal_sync = true
+		if seam.fail_journal_sync {return .Visible}
+	}
+	if seam != nil && name == LOCKFILE_NAME {
+		append(&seam.events, "lock:sync")
+		seam.saw_lock_sync = true
+		if seam.fail_lock_sync {return .Visible}
+	}
+	return .Confirmed if posix.fsync(posix.FD(dir)) == .OK else .Visible
 }
 
 @(private)
@@ -261,6 +351,25 @@ remove_tree :: proc(dir: i32, name: string) {
 	}
 	close_fd(child)
 	_ = posix.unlinkat(posix.FD(dir), cstr(name), {.REMOVEDIR})
+}
+
+// Checked variant for transaction recovery and backup cleanup.
+@(private)
+remove_tree_checked :: proc(dir: i32, name: string) -> bool {
+	_, found := stat_at(dir, name)
+	if found == .Absent {return true}
+	if found != .Found {return false}
+	child := open_dir_at(dir, name)
+	if child < 0 {return posix.unlinkat(posix.FD(dir), cstr(name), {}) == .OK}
+	names, ok := list_dir(child)
+	if ok {
+		for entry in names {
+			if !remove_tree_checked(child, entry) {ok = false}
+		}
+	}
+	close_fd(child)
+	if !ok {return false}
+	return posix.unlinkat(posix.FD(dir), cstr(name), {.REMOVEDIR}) == .OK
 }
 
 @(private)
