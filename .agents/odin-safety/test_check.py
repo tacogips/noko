@@ -26,6 +26,7 @@ SAFE = {
     "local": "f :: proc() -> (out: []int, err: E) {\n\tb := make([]int, 4)\n\tkeep := false\n\tdefer if !keep { delete(b) }\n\tkeep = true\n\treturn b, .None\n}\n",
     "pointer": "f :: proc(out: ^B) -> (err: E) {\n\tdefer if err != .None { destroy(out) }\n\treturn\n}\n",
     "text": "// thread.create(w) and #no_bounds_check\ns := \"thread.create(\"\nr := `volatile_load`\n",
+    "temporary": "f :: proc() -> (out: []int, ok: bool) {\n\tlist := make([dynamic]int, context.temp_allocator)\n\treturn list[:], true\n}\n",
     "compare": "f :: proc() -> (ok: bool) {\n\tdefer if ok == true { log() }\n\treturn true\n}\n",
 }
 

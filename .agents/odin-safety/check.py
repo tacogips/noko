@@ -109,7 +109,8 @@ def scan(text, test, strict):
                     add(at, "DEFER-RESULT", f"assigning `{name}` in a defer does not change the returned value")
                     break
         for m in re.finditer(r"\breturn\s+(\w+)\[:\]", code[start:end]):
-            if re.search(r"\b" + m.group(1) + r"\b[^\n]*\[dynamic", code[start:start + m.start()]):
+            made = re.findall(r"\b" + m.group(1) + r"\b[^\n]*\[dynamic[^\n]*", code[start:start + m.start()])
+            if made and "context.temp_allocator" not in made[-1]:  # temporary memory is never deleted
                 add(start + m.start(), "SHORT-SLICE", "delete needs the allocated size: return the dynamic array or an exact copy")
 
     for m in re.finditer(r"\bvolatile_(?:load|store)\b", code):
