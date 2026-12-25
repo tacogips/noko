@@ -6,15 +6,68 @@ package main
 // typed registration that has no argv and no listener.
 
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 import ca "../../configadmin"
 import lc "../../localconfig"
 import mc "../../modelcatalog"
+import modelconfig "../../modelconfig"
+import mstore "../../modelconfig/store"
 import pv "../../providers"
 import rs "../../runtimesession"
 import gql "../../../vendor/odin-graphql/graphql"
+
+// Tests that mutate HOME run with ODIN_TEST_THREADS=1.
+Test_Model_Home :: struct {
+    path: string,
+    previous: string,
+    was_set: bool,
+}
+
+test_model_home_open :: proc(t: ^testing.T) -> Test_Model_Home {
+    previous := posix.getenv("HOME")
+    fixture := Test_Model_Home{was_set = previous != nil}
+    if previous != nil {fixture.previous = strings.clone(string(previous), context.temp_allocator)}
+    buf: [posix.PATH_MAX + 1]u8
+    parent := posix.realpath(".raven", raw_data(buf[:]))
+    if parent == nil {testing.fail_now(t, "cannot resolve .raven")}
+    n := len(string(parent))
+    n += copy(buf[n:], "/model-home-XXXXXX")
+    buf[n] = 0
+    if posix.mkdtemp(raw_data(buf[:])) == nil {testing.fail_now(t, "cannot create model home")}
+    fixture.path = strings.clone(string(buf[:n]), context.temp_allocator)
+    if os.set_env("HOME", fixture.path) != nil {testing.fail_now(t, "cannot set HOME")}
+    testing.expect_value(t, process_home(), fixture.path)
+    _, status := mstore.load(fixture.path, context.temp_allocator)
+    testing.expect_value(t, status, mstore.Status.Absent)
+    return fixture
+}
+
+test_model_home_close :: proc(t: ^testing.T, fixture: Test_Model_Home) {
+    if fixture.was_set {
+        testing.expect(t, os.set_env("HOME", fixture.previous) == nil)
+    } else {
+        testing.expect(t, os.unset_env("HOME"))
+    }
+    testing.expect(t, os.remove_all(fixture.path) == nil)
+}
+
+Test_Model_Choice :: struct {route: modelconfig.Route, model: string}
+test_model_change :: proc(ctx: rawptr, current: ^modelconfig.Config) -> (modelconfig.Config, modelconfig.Reason) {
+    choice := cast(^Test_Model_Choice)ctx
+    return modelconfig.apply_user(current, choice.route, choice.model)
+}
+test_model_seed :: proc(t: ^testing.T, home: string, route: modelconfig.Route, token: string) {
+    choice := Test_Model_Choice{route, token}
+    _, status, why := mstore.update(home, test_model_change, &choice, context.temp_allocator)
+    testing.expect_value(t, status, mstore.Status.Ready)
+    testing.expect_value(t, why, modelconfig.Reason.None)
+    config, loaded := mstore.load(home, context.temp_allocator)
+    testing.expect_value(t, loaded, mstore.Status.Ready)
+    testing.expect_value(t, config.routes[route].user, token)
+}
 
 @(private = "file")
 Catalog_Store :: struct {
@@ -170,13 +223,22 @@ composed_query :: proc(t: ^testing.T, store: ^Catalog_Store, document: string) -
 
 @(test)
 runtime_catalog_registration_composes_for_a_second_caller :: proc(t: ^testing.T) {
+	home := test_model_home_open(t)
+	defer test_model_home_close(t, home)
 	store: Catalog_Store
 	catalog_open(t, &store)
 	catalog_add(t, &store, "a", "codex", {"shared"}, 0)
+	empty := composed_query(t, &store, `{ configuration { assistant { vendor model modelCatalogs { vendor models } } } }`)
+	testing.expect_value(t, empty, `{"data":{"configuration":{"assistant":{"vendor":"anthropic","model":"","modelCatalogs":[{"vendor":"instance/a","models":["shared"]}]}}}}`)
+	empty_filtered := composed_query(t, &store, `{ modelCatalog(providerInstanceId: "a") { providers { instanceId models { id label origin { remote } } } } }`)
+	testing.expect_value(t, empty_filtered, `{"data":{"modelCatalog":{"providers":[{"instanceId":"a","models":[{"id":"shared","label":"shared","origin":{"remote":"local"}}]}]}}}`)
+	test_model_seed(t, home.path, .Claude_Code, "fake-claude-default")
+	test_model_seed(t, home.path, .Codex, "fake-codex-default")
+	test_model_seed(t, home.path, .Antigravity, "fake-agy-default")
 	configuration := composed_query(t, &store, `{ configuration { assistant { vendor model modelCatalogs { vendor models } } } }`)
-	testing.expect_value(t, configuration, `{"data":{"configuration":{"assistant":{"vendor":"anthropic","model":"claude-sonnet-5-6","modelCatalogs":[{"vendor":"anthropic","models":["claude-sonnet-5-6"]},{"vendor":"openai","models":["gpt-6.3-astra"]},{"vendor":"google","models":["gemini-4-neon"]},{"vendor":"instance/a","models":["gpt-6.3-astra","shared"]}]}}}}`)
+	testing.expect_value(t, configuration, `{"data":{"configuration":{"assistant":{"vendor":"anthropic","model":"fake-claude-default","modelCatalogs":[{"vendor":"anthropic","models":["fake-claude-default"]},{"vendor":"openai","models":["fake-codex-default"]},{"vendor":"google","models":["fake-agy-default"]},{"vendor":"instance/a","models":["fake-codex-default","shared"]}]}}}}`)
 	filtered := composed_query(t, &store, `{ modelCatalog(providerInstanceId: "a") { providers { instanceId models { id label origin { remote } } } } }`)
-	testing.expect_value(t, filtered, `{"data":{"modelCatalog":{"providers":[{"instanceId":"a","models":[{"id":"gpt-6.3-astra","label":null,"origin":{"remote":"local"}},{"id":"shared","label":"shared","origin":{"remote":"local"}}]}]}}}`)
+	testing.expect_value(t, filtered, `{"data":{"modelCatalog":{"providers":[{"instanceId":"a","models":[{"id":"fake-codex-default","label":null,"origin":{"remote":"local"}},{"id":"shared","label":"shared","origin":{"remote":"local"}}]}]}}}`)
 }
 
 @(test)

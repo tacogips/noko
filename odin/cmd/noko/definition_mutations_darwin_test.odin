@@ -159,6 +159,16 @@ definition_public_history_projects_every_row :: proc(t: ^testing.T) {
 	has(t, ask(f, host, `mutation { updateWorkflowDefinitionPrompt(input: {workflowName: "demo", expectedVersionId: "1", expectedRevision: 1, reason: "private-older", nodeId: "n", field: "prompt", text: "b"}) { version { revision } } }`), `"revision":2`)
 	has(t, ask(f, host, `mutation { undoWorkflowDefinition(input: {workflowName: "demo", expectedVersionId: "2", expectedRevision: 2, reason: "newer"}) { version { revision } } }`), `"revision":3`)
 
+	// A competing writer makes the real reader fail on the populated store.
+	writer, writer_error := catalog.open(f.root, .Existing, context.allocator)
+	if testing.expect_value(t, writer_error, catalog.Error.None) {
+		busy := ask(f, host, HISTORY)
+		has(t, busy, "definition_unavailable")
+		testing.expect(t, !strings.contains(busy, "auditId") && !strings.contains(busy, "graphql") && !strings.contains(busy, "private-older"), busy)
+		testing.expect_value(t, catalog.close(&writer), catalog.Error.None)
+	}
+	has(t, ask(f, host, HISTORY), `"reason":"newer"`)
+
 	host.api.hooks.project_audit = redact_audit
 	redacted := ask(f, host, HISTORY)
 	has(t, redacted, `"actor":"hidden-actor","reason":"hidden-reason"`)

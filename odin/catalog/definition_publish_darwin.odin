@@ -97,9 +97,22 @@ publish_definition :: proc(o: ^Owner, caller: Caller, req: Definition_Publicatio
  if !valid || identity != o.identity { return {}, .Corrupt }
  sql_execute(o.db, "BEGIN IMMEDIATE") or_return
  active := true
- success := false
- defer if !success { release_definition_result(&result) }
- defer if active { if sql_rollback(o.db) != .None { o.quarantined = true } }
+ prepared := [1]Prepared_Revision{{fence = -1, allocator = a}}
+ candidate, failure := publish_definition_in_transaction(o, caller, req, change, fingerprint, a, &guard, &active, prepared[:])
+ completion := Error.None
+ if active { completion = sql_rollback(o.db) }
+ release_prepared(prepared[:])
+ if completion != .None {
+  o.quarantined = true
+  release_definition_result(&candidate)
+  return {}, .Unknown
+ }
+ if failure != .None { release_definition_result(&candidate); return {}, failure }
+ return candidate, .None
+}
+
+@(private)
+publish_definition_in_transaction :: proc(o: ^Owner, caller: Caller, req: Definition_Publication, change: Change, fingerprint: Digest, a: mem.Allocator, guard: ^Operation_Guard, active: ^bool, prepared: []Prepared_Revision) -> (result: Definition_Result, err: Error) {
  sql_check_authority(o.db, o.root.authority) or_return
  check_layout(o.db, o.root.authority) or_return
  version, revision, found := replay_event(o, caller.principal, req.request, fingerprint) or_return
@@ -108,16 +121,13 @@ publish_definition :: proc(o: ^Owner, caller: Caller, req: Definition_Publicatio
   defer release_snapshot(&content)
   result.version, result.revision, result.replayed = version, revision, true
   copy_document(&result, caller, content.bytes, a) or_return
-  success = true
   return result, .None
  }
  check_publication_fence(o, req, a) or_return
  ids: i64 = 1 if req.kind == .Seed else 0
  limits := load_limits(o.db, 1, ids) or_return
- prepared := [1]Prepared_Revision{{fence = -1, allocator = a}}
- defer release_prepared(prepared[:])
  pin_identity := File_Identity{device = o.root.device, inode = o.root.inode}
- prepare_change(o, change, limits.max_ordinal + 1, o.root.store_fd, pin_identity, prepared[:], a) or_return
+ prepare_change(o, change, limits.max_ordinal + 1, o.root.store_fd, pin_identity, prepared, a) or_return
  heads := [1]Head{prepared[0].head}
  receipt := receipt_from_heads(req.request, change.intent, limits.high_water + 1, heads[:], a) or_return
  defer release_receipt(&receipt)
@@ -133,15 +143,14 @@ publish_definition :: proc(o: ^Owner, caller: Caller, req: Definition_Publicatio
  sequence := prepared[0].head.key.sequence
  result.version, result.revision = sequence, sequence
  copy_document(&result, caller, prepared[0].bytes, a) or_return
- publish_prepared(o, caller, change, fingerprint, prepared[:], receipt, limits.high_water) or_return
+ publish_prepared(o, caller, change, fingerprint, prepared, receipt, limits.high_water) or_return
  insert_definition_event(o, {
   principal = caller.principal, actor = req.actor, actor_kind = req.actor_kind, annotation = req.evidence,
   id = req.id, commit = receipt.commit, sequence = sequence, operation = SEED_OPERATION + i64(req.kind),
   prior = req.version, version = sequence, prior_revision = req.revision,
  }) or_return
  check_layout(o.db, o.root.authority) or_return
- commit_publication(o, &guard, &active) or_return
+ commit_publication(o, guard, active) or_return
  o.activation = true
- success = true
  return result, .None
 }

@@ -245,3 +245,36 @@ registry_summaries_carry_verified_digests_and_guard_source :: proc(t: ^testing.T
  _, err = registry_summaries(&f.owner, WRITER, false, context.temp_allocator)
  testing.expect_value(t, err, Error.Damaged_Snapshot)
 }
+
+@(private = "file")
+refuse_registry_rollback :: proc "c" (arg: rawptr, action: i32, first, second, database, trigger: cstring) -> i32 {
+ if action == 22 && first != nil && string(first) == "ROLLBACK" {
+  (^int)(arg)^ += 1
+  return 1
+ }
+ return 0
+}
+
+@(test)
+registry_summaries_rollback_returns_empty :: proc(t: ^testing.T) {
+ modes := [2]bool{false, true}
+ for with_source in modes {
+  f: Registry_Fixture
+  if !registry_fixture_open(t, &f) { return }
+  publish(t, &f, WRITER, {operation = .Register, id = "demo", bytes = document("one")}, .Publish)
+  good, ge := registry_summaries(&f.owner, WRITER, with_source, context.allocator)
+  testing.expect_value(t, ge, Error.None)
+  testing.expect(t, len(good) == 1 && good[0].head.id == "demo" && good[0].revision != (Digest{}))
+  if with_source && len(good) == 1 { testing.expect(t, string(good[0].bytes) == string(document("one"))) }
+  release_registry_summaries(good, context.allocator)
+  hits := 0
+  testing.expect_value(t, sqlite3_set_authorizer(f.owner.db, refuse_registry_rollback, &hits), i32(0))
+  failed, why := registry_summaries(&f.owner, WRITER, with_source, context.allocator)
+  testing.expect_value(t, hits, 1)
+  testing.expect_value(t, why, Error.Unknown)
+  testing.expect(t, f.owner.quarantined && failed == nil && len(failed) == 0)
+  release_registry_summaries(failed, context.allocator)
+  _ = sqlite3_set_authorizer(f.owner.db, nil, nil)
+  registry_fixture_close(&f)
+ }
+}

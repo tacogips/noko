@@ -32,7 +32,18 @@ compare_snapshots_inputs :: proc(o: ^Owner, caller: Caller, left, right: Snapsho
  if !caller.read || !caller.source || !valid_principal(caller.principal) { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined || !valid_id(left.id) || left.id != right.id || left.authority != o.root.authority || right.authority != o.root.authority || left.sequence <= 0 || right.sequence <= 0 { return {}, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_comparison(&result); err = .Unknown }
+ local, failure := compare_snapshots_in_transaction(o, left, right, left_inputs, right_inputs, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_comparison(&local)
+  return {}, .Unknown
+ }
+ if failure != .None { release_comparison(&local); return {}, failure }
+ return local, .None
+}
+
+@(private)
+compare_snapshots_in_transaction :: proc(o: ^Owner, left, right: Snapshot, left_inputs, right_inputs: host.Inputs, a: mem.Allocator) -> (result: Comparison, err: Error) {
  l, e := load_snapshot(o, left, a, nil, left_inputs)
  if e != .None { return {}, e }
  defer release_snapshot(&l)

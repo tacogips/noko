@@ -36,7 +36,18 @@ detail_inputs :: proc(o: ^Owner, caller: Caller, id: string, key: Snapshot, incl
  if !caller.read || (include_source && !caller.source) || !valid_principal(caller.principal) { return {}, .Unauthorized }
  if o == nil || o.db == nil || o.quarantined || !valid_id(id) { return {}, .Invalid_Input }
  if e := sql_execute(o.db, "BEGIN"); e != .None { return {}, e }
- defer if sql_rollback(o.db) != .None { o.quarantined = true; release_detail(&result); err = .Unknown }
+ local, failure := detail_inputs_in_transaction(o, id, key, include_source, inputs, a)
+ if sql_rollback(o.db) != .None {
+  o.quarantined = true
+  release_detail(&local)
+  return {}, .Unknown
+ }
+ if failure != .None { release_detail(&local); return {}, failure }
+ return local, .None
+}
+
+@(private)
+detail_inputs_in_transaction :: proc(o: ^Owner, id: string, key: Snapshot, include_source: bool, inputs: host.Inputs, a: mem.Allocator) -> (result: Detail, err: Error) {
  // The activation bit is trusted only from a layout proved in this transaction.
  if e := check_layout(o.db, o.root.authority); e != .None { return {}, e }
  selected := key
