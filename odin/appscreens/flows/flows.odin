@@ -93,10 +93,11 @@ Graph :: struct {
 }
 
 Result :: struct {
-	serial: u64, // one more for each install that was asked for
-	key:    u64,
-	code:   Act_Code,
-	text:   string,
+	serial:   u64, // one more for each install that was asked for
+	key:      u64,
+	code:     Act_Code,
+	text:     string,
+	relisted: bool, // both listings were tried again since that install
 }
 
 Part :: enum u8 {

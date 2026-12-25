@@ -51,8 +51,8 @@ def output(total, failed=(), tail=None, name="appshell"):
     return "\n".join(lines) + "\n"
 
 
-def read(text, code):
-    return harness.read_summary(text, code, "appshell", 3, "control")
+def read(text, code, out=""):
+    return harness.read_summary(out, text, code, "appshell", 3, "control")
 
 
 class Reader(unittest.TestCase):
@@ -60,6 +60,35 @@ class Reader(unittest.TestCase):
         self.assertEqual(read(output(3), 0), [])
         self.assertEqual(read(output(3, ["b", "a"]), 1), ["a", "b"])
         self.assertEqual(read(output(3, ["a", "b", "c"]), 1), ["a", "b", "c"])
+        # The same reports on stdout, with other diagnostics on stderr.
+        self.assertEqual(read("[INFO ] --- note\n", 0, out=output(3)), [])
+        self.assertEqual(read("", 1, out=output(3, ["b"])), ["b"])
+
+    def test_records_split_between_the_streams_are_refused(self):
+        head = "Finished 3 tests in 1ms. 1 test failed.\n"
+        row = " - appshell.a  \texpected 1\n"
+        clean = "Finished 3 tests in 1ms. All tests were successful.\n"
+        for what, out, err, code in (
+                ("a split summary", clean[:12], clean[12:], 0),
+                ("a summary split before its status", clean[:25], clean[25:], 0),
+                ("a summary without its LF", clean[:-1], "", 0),
+                ("the LF on the other stream", clean[:-1], "\n", 0),
+                ("a split failure row", head + row[:18], row[18:], 1),
+                ("a failure row on the other stream", head, row, 1)):
+            for first, second in ((out, err), (err, out)):
+                with self.subTest(what, first=first[:20]), self.assertRaises(AssertionError):
+                    read(second, code, out=first)
+
+    def test_a_failure_row_beside_a_complete_report_is_refused(self):
+        for what, report, row, code in (
+                ("beside success", output(3), " - appshell.a\tx\n", 0),
+                ("beside another failure", output(3, ["a"]), " - appshell.b\tx\n", 1),
+                ("cut, beside success", output(3), " - appshell.a", 0)):
+            for out, err in ((report, row), (row, report)):
+                with self.subTest(what, first=out[:20]), self.assertRaises(AssertionError):
+                    read(err, code, out=out)
+        # Other diagnostics beside a report stay legal.
+        self.assertEqual(read(output(3, ["b"]), 1, out="[INFO ] --- - note\n"), ["b"])
 
     def test_a_cut_failure_row_is_refused(self):
         # One failure, so the count and the exit stay right however it is cut.
@@ -96,6 +125,10 @@ class Reader(unittest.TestCase):
             with self.subTest(what), self.assertRaises(AssertionError) as caught:
                 read(text, code)
             self.assertIn(text[-200:], str(caught.exception), "the diagnostics are kept")
+        with self.assertRaises(AssertionError) as caught:
+            read("said on stderr\n", 0, out="said on stdout\n")
+        for part in ("said on stderr", "said on stdout"):
+            self.assertIn(part, str(caught.exception))
 
 
 class Jobs(unittest.TestCase):

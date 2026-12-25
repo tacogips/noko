@@ -22,10 +22,11 @@ sys.path.append(str(Path(__file__).resolve().parent))
 import harness  # noqa: E402
 from harness import PROCESS_LIMIT, ROOT, close_to, require, run_parts  # noqa: E402
 from harness import exact as equal  # noqa: E402
-from held import held_run, launches  # noqa: E402
+from held import held_run, launches, strict_object  # noqa: E402
 
 # The exit of a replay whose production code differs from a trace.
 MISMATCH_EXIT = 3
+BIGINT = re.compile(r"-?(0|[1-9][0-9]*)")
 MISMATCH_LINE = re.compile(rb"mismatch step=(\d+) field=(\w+) trace=(.+)\n")
 # The offline agent echoes this name. It is test data, never a product default.
 FIXTURE_MODEL = "claude-sonnet-5-6"
@@ -121,6 +122,10 @@ def quint(directory, *args, check=True):
                           capture_output=not check)
 
 
+# The random traces of each model, seeds 1 to SEEDS.
+SEEDS = 20
+
+
 def traces_of(name, directory):
     """Witness and random traces of one model."""
     source, witnesses = MODELS[name]
@@ -130,19 +135,34 @@ def traces_of(name, directory):
           "--out-itf", str(directory / "{test}.itf.json"))
     quint(directory, "run", str(source), "--invariant=safe", "--max-samples=2000", "--max-steps=30", "--seed=12345",
           "--backend", "rust", "--verbosity=1")
-    for seed in range(20):
+    for seed in range(SEEDS):
         quint(directory, "run", str(source), "--max-samples=1", "--max-steps=30", f"--seed={seed + 1}",
               "--backend", "rust", "--mbt", "--verbosity=1", "--out-itf", str(directory / f"seed-{seed}.itf.json"))
-    for witness in witnesses:
-        require((directory / f"{witness}.itf.json").stat().st_size > 0, "missing witness " + witness)
-    traces = sorted(str(p) for p in directory.glob("*.itf.json"))
-    equal(len(traces), len(witnesses) + 20, name + " traces")
-    return traces
+    # Exactly these files: a count alone would let another stand for a seed.
+    wanted = sorted([f"{witness}.itf.json" for witness in witnesses]
+                    + [f"seed-{seed}.itf.json" for seed in range(SEEDS)])
+    equal(sorted(p.name for p in directory.glob("*.itf.json")), wanted, name + " traces")
+    for file in wanted:
+        found = (directory / file).lstat()
+        require(stat.S_ISREG(found.st_mode) and found.st_size > 0, f"{name}: no trace in {file}")
+    return [str(directory / file) for file in wanted]
 
 
 def number(value):
-    """An integer of an ITF trace."""
-    return int(value["#bigint"]) if isinstance(value, dict) else value
+    """An integer of an ITF trace: a JSON integer or {"#bigint": decimal}.
+    Anything else, a boolean or a fraction too, is refused."""
+    if type(value) is dict and value.keys() == {"#bigint"}:
+        digits = value["#bigint"]
+        require(type(digits) is str and BIGINT.fullmatch(digits) is not None, f"not an integer of a trace: {value!r}")
+        return int(digits)
+    require(type(value) is int, f"not an integer of a trace: {value!r}")
+    return value
+
+
+def sequence(value):
+    """A list of an ITF trace; a text has a length too and is none."""
+    require(type(value) is list, f"not a list of a trace: {value!r}")
+    return value
 
 
 def violated(result, trace, model, shows):
@@ -159,7 +179,10 @@ def violated(result, trace, model, shows):
             f"{model.name}: not one violation: exit {result.returncode}: {whole[-2000:]!r}")
     equal(errors, [("stderr", "error: Invariant violated")], model.name + " errors")
     require(trace.is_file(), f"{model.name}: no trace of the violation")
-    data = json.loads(trace.read_text())
+    try:
+        data = strict_object(trace.read_bytes())
+    except ValueError as error:
+        raise AssertionError(f"{model.name}: the trace cannot be read: {error}") from error
     meta = data["#meta"]
     equal((meta["status"], Path(meta["source"]).resolve()), ("violation", model.resolve()), model.name + " trace")
     require(shows(data["states"]), f"{model.name}: the trace does not show the seeded defect")

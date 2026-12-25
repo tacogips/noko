@@ -2,7 +2,9 @@
 // The reader behind the screen. It runs on the worker thread only.
 //
 // The list is read when the store image, the folder or the active profile
-// changed, or a change or refresh asks for it. A list becomes the kept one only
+// changed, or a change or refresh asks for it. The image is looked at again
+// after the store was read: what moved meanwhile is not mixed into one
+// publication. A list becomes the kept one only
 // together with a publication, so a key of the screen never goes stale because
 // a later step of a read failed.
 package instances_screen
@@ -277,6 +279,16 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 	wanted := find_wanted(r, rows, !changed)
 	detail: Detail
 	if !read_detail(r, wanted >= 0, &profile, &detail, problem) {return .Failed}
+	// Rows and detail are of one image: nothing is kept when it moved while the
+	// store was read. r.valid stays false, so the next poll reads again.
+	if stale || wanted >= 0 {
+		after, moved := r.store.place(r.store.user, r.home, problem)
+		if after == .Refused {return .Failed}
+		if after != place || moved != image {
+			appmodel.problem_set(problem, "The instances changed while they were read.")
+			return .Failed
+		}
+	}
 
 	if r.published && !changed && folder == r.folder && detail == r.detail {
 		r.image = image

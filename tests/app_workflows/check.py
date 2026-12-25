@@ -247,6 +247,9 @@ RECORDS = [
     {"builder": "empty listing", "refused": 0},
     {"workflows": [], "problems": ["", "", ""], "packages": []},
     {"builder": "serialization", "refused": 1},
+    # The wait for an install ends only when both listings were tried again.
+    {"case": "offered held back", "shown": False},
+    {"case": "offered after installed", "shown": True},
 ]
 
 
@@ -267,12 +270,34 @@ def steps_expected():
             # A line that is not written whole stops the steps before the request.
             ended("listing cut", 1), ended("listing unended", 1), ended("listing stalled", 1),
             listed, ended("graph cut", 1, show), listed, ended("graph unended", 1, show),
-            listed, graph, ended("short writes", 0, show, install)]
+            listed, graph, ended("short writes", 0, show, install),
+            # An interrupted write goes on; past the adapter's limit it has
+            # failed, and nothing that depends on the line is requested.
+            listed, graph, ended("interrupted once", 0, show, install),
+            listed, graph, ended("interrupted to the limit", 0, show, install),
+            ended("listing interrupted past the limit", 1), ended("listing end interrupted past the limit", 1),
+            listed, ended("graph interrupted past the limit", 1, show),
+            listed, ended("graph end interrupted past the limit", 1, show)]
 
 
 def records(box, driver):
     equal(box.driver(box.home(), driver, "records"), RECORDS + steps_expected(),
           "graphs shown, records and steps under refused memory")
+
+
+MISMATCH = "package digest mismatch"
+# Installed never had good rows, so its problem stands before and after and
+# nothing shows as installed. The install is committed and not synced.
+DAMAGED = [
+    listing([], ["app Offered", "lib Offered", "other Offered"], ("", MISMATCH, "")),
+    {"code": "Done", "text": "Installed app 1.0.0 and 1 package it needs. store committed; "
+                             "database not synced: " + MISMATCH},
+    listing([], ["app Offered", "lib Offered", "other Offered"], ("", MISMATCH, "")),
+]
+
+
+def require_damaged(got):
+    equal(got, DAMAGED, "the install beside a damaged package")
 
 
 def damaged_neighbour(box, driver, noko):
@@ -285,13 +310,7 @@ def damaged_neighbour(box, driver, noko):
     equal(len(found), 1, "the installed workflow of other")
     found[0].write_bytes(found[0].read_bytes() + b" ")
 
-    got = box.driver(home, driver, "real")
-    mismatch = "package digest mismatch"
-    equal(got[0]["problems"][1], mismatch, "the installed part before")
-    equal(got[1], {"code": "Done",
-                   "text": "Installed app 1.0.0 and 1 package it needs. store committed; "
-                           "database not synced: " + mismatch}, "the install beside a damaged package")
-    equal(got[2]["problems"][1], mismatch, "the installed part after")
+    require_damaged(box.driver(home, driver, "real"))
     require_unsynced(box.run(home, noko, "package", "run", "app", "--scope", "user", code=None))
 
 
@@ -312,14 +331,19 @@ def follow_busy(child, unlock, limit=PROCESS_LIMIT):
         equal(child.wait(harness.REAP_LIMIT), 0, "the driver: " + said.said())
 
 
-def busy(box, driver, noko):
+def busy(box, driver, noko, flock=fcntl.flock, popen=subprocess.Popen):
     home = box.home("home")
     register(box, home, noko, DAILY)
     with open(home / ".noko/nokoapp/catalog/store/catalog.lock", "rb+") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
-        child = subprocess.Popen([str(driver), "busy", str(box.base)], env=box.env(home), cwd=box.base,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        follow_busy(child, lambda: fcntl.flock(guard, fcntl.LOCK_UN))
+        # Nothing else holds the lock of a new HOME. A wait here would have no
+        # limit, as no child and no deadline exist yet.
+        try:
+            flock(guard, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise AssertionError(f"the catalog is already locked: {error}") from error
+        child = popen([str(driver), "busy", str(box.base)], env=box.env(home), cwd=box.base,
+                      stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        follow_busy(child, lambda: flock(guard, fcntl.LOCK_UN))
 
 
 def pixels(box, driver):

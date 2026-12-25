@@ -24,7 +24,6 @@ import ui "../../../vendor/emaki/odin/gekko/ui"
 import kit "../../app_shell/kit"
 
 WAIT :: 60 * time.Second
-QUIET :: 3 * time.Second
 // The live session: the periods of a visible window.
 LIVE :: kit.Config{grace_ms = 30_000, visible = true}
 
@@ -237,25 +236,34 @@ data_of :: proc(s: ^kit.Session) -> (^flows_screen.Data, bool) {
 	return appmodel.model_data(&s.model, "flows", flows_screen.Data)
 }
 
-// Takes snapshots until the data satisfies ready, or WAIT passed.
-wait_until :: proc(s: ^kit.Session, ready: proc(d: ^flows_screen.Data) -> bool) -> (^flows_screen.Data, bool) {
+// What the newest snapshot holds, ok false when there is none.
+Take :: proc(user: rawptr) -> (^flows_screen.Data, bool)
+
+// Takes until the data satisfies ready. False when limit passed first.
+wait_for :: proc(user: rawptr, take: Take, ready: proc(d: ^flows_screen.Data) -> bool, limit: time.Duration) -> (^flows_screen.Data, bool) {
 	start := time.tick_now()
-	for time.tick_since(start) < WAIT {
-		_ = appmodel.model_take(&s.model)
-		if data, ok := data_of(s); ok && ready(data) {return data, true}
+	for time.tick_since(start) < limit {
+		if data, ok := take(user); ok && ready(data) {return data, true}
 		time.sleep(10 * time.Millisecond)
 	}
 	return nil, false
 }
 
-// Takes snapshots until none came for QUIET.
-settle :: proc(s: ^kit.Session) -> (^flows_screen.Data, bool) {
-	start, last := time.tick_now(), time.tick_now()
-	for time.tick_since(start) < WAIT && time.tick_since(last) < QUIET {
-		if appmodel.model_take(&s.model) != {} {last = time.tick_now()}
-		time.sleep(10 * time.Millisecond)
-	}
+// user: the ^kit.Session.
+take_model :: proc(user: rawptr) -> (^flows_screen.Data, bool) {
+	s := (^kit.Session)(user)
+	_ = appmodel.model_take(&s.model)
 	return data_of(s)
+}
+
+wait_until :: proc(s: ^kit.Session, ready: proc(d: ^flows_screen.Data) -> bool) -> (^flows_screen.Data, bool) {
+	return wait_for(s, take_model, ready, WAIT)
+}
+
+// The install ran and both listings were tried again. The driver installs once,
+// so any serial is the one of its install.
+install_relisted :: proc(d: ^flows_screen.Data) -> bool {
+	return d.result.serial > 0 && d.result.relisted
 }
 
 Listing_Line :: struct {
@@ -393,9 +401,8 @@ follow :: proc(s: ^kit.Session, user: rawptr) -> int {
 	asked, installed := install_app(data, wave, kit.live_memory(), post_hub, s)
 	if !installed {return 1}
 	if !asked {return 0}
-	if _, done := wait_until(s, proc(d: ^flows_screen.Data) -> bool {return d.result.serial > 0}); !done {return fail("no result")}
-	after, got := settle(s)
-	if !got {return fail("no data")}
+	after, done := wait_until(s, install_relisted)
+	if !done {return fail("the listings were not read again")}
 	if !emit(Result_Line{reflect.enum_string(after.result.code), after.result.text}) {return 1}
 	return 0 if print_data(after) else 1
 }
@@ -494,7 +501,36 @@ records :: proc() -> int {
 	none := kit.Refusing{backing = a}
 	written := kit.emit(graph, kit.refusing(&none))
 	if !emit(Refused_Line{"serialization", 0 if written else 1}) {return 1}
+	if !waits_for_both_listings() {return 1}
 	return 0 if refusals_stop_the_steps() else 1
+}
+
+// ---- the wait for an install's listings --------------------------------------
+
+// The result is there from the first take; Offered is held back until take
+// number `after`, never when 0.
+Held_Back :: struct {
+	early, late: flows_screen.Data,
+	after, takes: int,
+}
+
+held_take :: proc(user: rawptr) -> (^flows_screen.Data, bool) {
+	h := (^Held_Back)(user)
+	h.takes += 1
+	return &h.late if h.after > 0 && h.takes >= h.after else &h.early, true
+}
+
+// The wait fails at its limit on the intermediate result and ends on the
+// complete one.
+waits_for_both_listings :: proc() -> bool {
+	held := Held_Back{}
+	held.early.result = {serial = 1}
+	held.late.result = {serial = 1, relisted = true}
+	_, done := wait_for(&held, held_take, install_relisted, 50 * time.Millisecond)
+	if !emit(Case_Line{"offered held back", done}) {return false}
+	held.after, held.takes = 3, 0
+	_, done = wait_for(&held, held_take, install_relisted, WAIT)
+	return emit(Case_Line{"offered after installed", done && held.takes == 3})
 }
 
 // ---- the steps of follow under refused memory --------------------------------
@@ -580,6 +616,34 @@ output_faults_stop_the_steps :: proc(data: ^flows_screen.Data) -> bool {
 		control.listing.out = kit.faulty(&c.listing)
 		control.graph.out = kit.faulty(&c.graph)
 		if !kit.traced(c.name, LIVE, follow_control, &control, &noted) {return false}
+	}
+	return interrupted_writes(data)
+}
+
+// A write that is interrupted a few times goes on where it was; past the limit
+// of the adapter it fails like any write and stops the steps.
+interrupted_writes :: proc(data: ^flows_screen.Data) -> bool {
+	PAST :: kit.MOST_INTERRUPTS + 1
+	clear := kit.Interrupting{prefix = kit.ALL}
+	cases := [?]struct {
+		name:           string,
+		listing, graph: kit.Interrupting,
+	}{
+		{"interrupted once", {prefix = 5, times = 1}, {prefix = kit.ALL, times = 1}},
+		{"interrupted to the limit", {prefix = 5, times = kit.MOST_INTERRUPTS}, clear},
+		{"listing interrupted past the limit", {prefix = 5, times = PAST, discards = true}, clear},
+		{"listing end interrupted past the limit", {prefix = kit.ALL, times = PAST, discards = true}, clear},
+		{"graph interrupted past the limit", clear, {prefix = 5, times = PAST, discards = true}},
+		{"graph end interrupted past the limit", clear, {prefix = kit.ALL, times = PAST, discards = true}},
+	}
+	for &c in cases {
+		noted: kit.Steps
+		control := Control{data = data, listing = kit.live_memory(), graph = kit.live_memory(), steps = &noted}
+		control.listing.out = kit.interrupting(&c.listing)
+		control.graph.out = kit.interrupting(&c.graph)
+		if !kit.traced(c.name, LIVE, follow_control, &control, &noted) {return false}
+		// Every interruption of the case was met.
+		if c.listing.times != 0 || c.graph.times != 0 {return false}
 	}
 	return true
 }

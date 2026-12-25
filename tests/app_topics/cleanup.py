@@ -5,14 +5,13 @@ here signals that group or any recorded number: after the agent has ended the
 number may belong to someone else. On failure the agent's private release file
 ends it, and its exit is only observed.
 """
-import json
 from pathlib import Path
 import subprocess
 import sys
 import time
 
 sys.path.append(str(Path(__file__).resolve().parents[1] / "app_shell"))
-from held import alive, ending, gone_within  # noqa: E402
+from held import alive, ending, gone_within, strict_object  # noqa: E402
 
 # The longest wait for the held noko once nothing holds its agent.
 REAP_LIMIT = 60
@@ -38,9 +37,7 @@ def recorded(exe):
         try:
             if not line.endswith(b"\n"):
                 raise ValueError("a cut record")
-            row = json.loads(line)
-            if not isinstance(row, dict):
-                raise ValueError("not an object")
+            row = strict_object(line)
             if "argv" not in row and "pid" not in row:
                 continue
             pid = row.get("pid")

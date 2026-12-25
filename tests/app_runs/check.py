@@ -46,7 +46,7 @@ WITNESSES = ["latest_wins_run", "failed_waits_run", "pause_run", "refused_run", 
 
 def second_request(states):
     last = states[-1]
-    return len(last["queue"]) + len(last["answers"]) == 2
+    return len(shell.sequence(last["queue"])) + len(shell.sequence(last["answers"])) == 2
 
 
 def posted_before_open(states):

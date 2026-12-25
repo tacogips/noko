@@ -19,13 +19,35 @@ Writer :: struct {
 	write: Write,
 }
 
+// The most interrupted system calls in a row that one write retries.
+MOST_INTERRUPTS :: 64
+
+// One system call: the bytes it took, or a negative count, with interrupted
+// telling EINTR.
+@(private)
+System_Write :: proc(ctx: rawptr, data: []u8) -> (got: int, interrupted: bool)
+
+@(private)
+system_stdout :: proc(ctx: rawptr, data: []u8) -> (got: int, interrupted: bool) {
+	got = int(posix.write(posix.STDOUT_FILENO, raw_data(data), uint(len(data))))
+	return got, got < 0 && posix.errno() == .EINTR
+}
+
+// One write of the adapter. It fails on any other error and when more than
+// MOST_INTERRUPTS calls in a row are interrupted.
+@(private)
+write_retrying :: proc(ctx: rawptr, call: System_Write, data: []u8) -> (n: int, ok: bool) {
+	for _ in 0 ..= MOST_INTERRUPTS {
+		got, interrupted := call(ctx, data)
+		if got >= 0 {return got, true}
+		if !interrupted {break}
+	}
+	return 0, false
+}
+
 @(private)
 write_stdout :: proc(ctx: rawptr, data: []u8) -> (n: int, ok: bool) {
-	for {
-		got := posix.write(posix.STDOUT_FILENO, raw_data(data), uint(len(data)))
-		if got >= 0 {return int(got), true}
-		if posix.errno() != .EINTR {return 0, false}
-	}
+	return write_retrying(nil, system_stdout, data)
 }
 
 stdout_writer :: proc() -> Writer {
@@ -102,6 +124,47 @@ write_faulty :: proc(ctx: rawptr, data: []u8) -> (n: int, ok: bool) {
 	if n <= 0 {return 0, f.stalls}
 	f.taken += n
 	return n, true
+}
+
+// A writer of the controls whose system call is interrupted `times` times in a
+// row once `prefix` bytes were taken, or at the LF for ALL. discards: no byte
+// reaches the output, so a refused line leaves nothing of itself there.
+Interrupting :: struct {
+	prefix, times: int,
+	discards:      bool,
+	sent:          int,
+	due:           bool, // of the present write
+}
+
+// lifetime: f outlives the returned writer.
+interrupting :: proc(f: ^Interrupting) -> Writer {
+	return {ctx = f, write = write_interrupting}
+}
+
+@(private)
+write_interrupting :: proc(ctx: rawptr, data: []u8) -> (n: int, ok: bool) {
+	f := (^Interrupting)(ctx)
+	size := len(data)
+	if f.prefix == ALL {
+		f.due = size == 1 && data[0] == '\n'
+	} else {
+		f.due = f.sent >= f.prefix
+		if !f.due {size = min(size, f.prefix - f.sent)}
+	}
+	n, ok = write_retrying(ctx, interrupted_call, data[:size])
+	f.sent += n
+	return
+}
+
+@(private)
+interrupted_call :: proc(ctx: rawptr, data: []u8) -> (got: int, interrupted: bool) {
+	f := (^Interrupting)(ctx)
+	if f.due && f.times > 0 {
+		f.times -= 1
+		return -1, true
+	}
+	if f.discards {return len(data), false}
+	return system_stdout(nil, data)
 }
 
 // Grants `left` requests for memory and refuses every later one.

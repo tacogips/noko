@@ -256,6 +256,19 @@ class Cleanup(unittest.TestCase):
         self.assertTrue(all("cannot be read" in p for p in problems))
         self.assertEqual(probed, [PID])
 
+    def test_two_process_numbers_are_no_launch(self):
+        self.record(f'{{"argv": [], "pid": {PID + 1}, "pid": {PID + 2}}}\n', f'{{"argv": [], "pid": {PID}}}\n')
+        probed = []
+
+        def probe(pid):
+            probed.append(pid)
+            return pid == PID + 1
+
+        [problem] = self.settle(Held(ended=True), False, probe)
+        self.assertIn("a key twice", problem)
+        self.assertEqual(probed, [PID])
+        self.assertEqual(self.sent, [])
+
     def test_the_first_failure_stays(self):
         self.ready()
         with self.assertRaisesRegex(AssertionError, "seeded.*not observed"):

@@ -23,7 +23,8 @@ MUTANTS = [
     ("FENCE_MUTANT", "stale_key", "appscreens/fence", ["key_is_fenced"]),
     ("FENCE_MUTANT", "stale_key", "appscreens/instances", ["show_is_fenced", "remove_is_fenced"]),
     ("FENCE_MUTANT", "ask_repeats", "appscreens/fence", ["ask_path", "ask_table"]),
-    ("INSTANCES_SCREEN_MUTANT", "read_always", "appscreens/instances", ["image_read_on_change"]),
+    ("INSTANCES_SCREEN_MUTANT", "read_always", "appscreens/instances",
+     ["image_read_on_change", "read_across_images_is_refused"]),
     ("INSTANCES_SCREEN_MUTANT", "remove_unread", "appscreens/instances", ["remove_needs_runs"]),
     ("SETTINGS_SCREEN_MUTANT", "busy_clears", "appscreens/settings", ["busy_keeps_profiles", "one_write_at_a_time"]),
 ]

@@ -15,6 +15,7 @@ import appshell "../../appshell"
 import approot "../../approot"
 import catalog "../../catalog"
 import pkgcli "../../pkgcli"
+import pkglocal "../../pkgstore/local"
 import flowcanvas "canvas"
 import paint "../../../vendor/emaki/odin/gekko/scene_paint"
 import ui "../../../vendor/emaki/odin/gekko/ui"
@@ -864,6 +865,65 @@ install_outcomes :: proc(t: ^testing.T) {
 	}
 }
 
+// An install says when both listings were tried again: not with Offered held
+// back, also when no row changed or a read fails as before, and never for an
+// earlier install.
+@(test)
+install_is_relisted :: proc(t: ^testing.T) {
+	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = REPORT_ONE}
+	defer fake_done(&f)
+	r, ready := opened(t, &f)
+	if !ready {return}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return}
+	offer := offer_named(data, "app")
+
+	// The same rows: one publication after both reads.
+	testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Done))
+	installed, offered := f.calls[.Installed], f.calls[.Offered]
+	status, first := read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, first != nil) {return}
+	testing.expect_value(t, first.result.serial, u64(1))
+	testing.expect(t, first.result.relisted)
+	testing.expect_value(t, f.calls[.Installed], installed + 1)
+	testing.expect_value(t, f.calls[.Offered], offered + 1)
+
+	// A read that fails with the same words as before counts as tried.
+	f.problems[.Installed] = "package digest mismatch"
+	f.stamps[.Installed] += 1
+	if _, settled := settle(t, r); !settled {return}
+	testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Done))
+	installed = f.calls[.Installed]
+	status, first = read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, first != nil) {return}
+	testing.expect_value(t, first.result.serial, u64(2))
+	testing.expect(t, first.result.relisted)
+	testing.expect_value(t, first.notes[.Installed].problem, "package digest mismatch")
+	testing.expect_value(t, f.calls[.Installed], installed + 1)
+
+	// Changed Installed rows are published early, while Offered is not yet read.
+	f.problems[.Installed] = ""
+	f.installs_change_installed = true
+	testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Done))
+	offered = f.calls[.Offered]
+	status, first = read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.More)
+	if !testing.expect(t, first != nil) {return}
+	testing.expect_value(t, first.result.serial, u64(3))
+	testing.expect(t, !first.result.relisted, "Offered was not tried yet")
+	testing.expect_value(t, f.calls[.Offered], offered)
+	status, first = read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Published)
+	if !testing.expect(t, first != nil) {return}
+	testing.expect(t, first.result.relisted)
+	testing.expect_value(t, f.calls[.Offered], offered + 1)
+	status, _ = read(r)
+	testing.expect_value(t, status, appmodel.Read_Status.Unchanged)
+}
+
 @(test)
 install_checks_offer :: proc(t: ^testing.T) {
 	f := Fake{listings = #partial {.Offered = OFFER_APP, .Installed = `{"packages":[{"name":"old","version":"1.0.0"}]}`}, report = REPORT_ONE}
@@ -970,12 +1030,23 @@ install_checks_offer :: proc(t: ^testing.T) {
 		`{"name":"zz","workflowIds":"x"}`,
 		`{"name":"zz","tags":["x",1]}`,
 	}
+	// Without memory for a malformed listing nothing is changed or asked for.
+	{
+		offer, shown := offer_again(t, r, &f)
+		if !shown {return}
+		before, serial := f.listings[.Offered], r.serial
+		_, _, built := install_listing(r, &f, offer, {`{"packages":[`, APP, `,`, tails[0], `]}`}, mem.Allocator{procedure = no_memory})
+		testing.expect(t, !built, "the listing was built without memory")
+		testing.expect_value(t, f.listings[.Offered], before)
+		testing.expect_value(t, f.installs, 3)
+		testing.expect_value(t, r.serial, serial)
+	}
 	for tail in tails {
 		offer, shown := offer_again(t, r, &f)
 		if !shown {return}
-		bad := strings.concatenate({`{"packages":[`, APP, `,`, tail, `]}`}, context.temp_allocator)
-		f.listings[.Offered] = bad
-		testing.expect_value(t, act(r, VERB_INSTALL, offer), u8(Act_Code.Failed))
+		bad, code, built := install_listing(r, &f, offer, {`{"packages":[`, APP, `,`, tail, `]}`}, context.temp_allocator)
+		if !testing.expect(t, built, "the listing was not built") {return}
+		testing.expect_value(t, code, u8(Act_Code.Failed))
 		after, settled := settle(t, r)
 		if !settled || !testing.expect(t, after != nil) {return}
 		testing.expect_value(t, after.result.text, CANNOT_READ_PACKAGES)
@@ -984,6 +1055,16 @@ install_checks_offer :: proc(t: ^testing.T) {
 		_, _, parsed := parse_listing(bad, .Offered, context.temp_allocator, context.temp_allocator)
 		testing.expect(t, !parsed, tail)
 	}
+}
+
+// The fake offers the joined parts and offer is installed. ok false, with
+// nothing changed or asked for, when they could not be joined.
+@(private = "file")
+install_listing :: proc(r: ^Reader, f: ^Fake, offer: u64, parts: []string, a: mem.Allocator) -> (text: string, code: u8, ok: bool) {
+	joined, err := strings.concatenate(parts, a)
+	if err != nil {return "", 0, false}
+	f.listings[.Offered] = joined
+	return joined, act(r, VERB_INSTALL, offer), true
 }
 
 // app is offered and read again; its offer as the reader has it.
@@ -1115,6 +1196,107 @@ listing_output_moves_once :: proc(t: ^testing.T) {
 		testing.expect_value(t, problem, "")
 	}
 	testing.expect_value(t, len(track.allocation_map), 0)
+}
+
+@(private = "file")
+Install_End :: enum {
+	Stopped, // before the conversion, or before the screen answered
+	Left, // after the conversion, both strings live
+	Installed,
+}
+
+@(private = "file")
+Install_Case :: struct {
+	stderr:        string,
+	refuse:        int, // the allocation of the outcome or the warning that fails; -1: none
+	denied, leave: bool, // no memory once the outcome is made; return after the conversion
+	end:           Install_End,
+	warning, text: string,
+}
+
+// One committed install, from its outcome to the result on the screen. Nothing
+// of it is left in track, however it ends.
+@(private = "file")
+install_case :: proc(t: ^testing.T, track: ^mem.Tracking_Allocator, c: Install_Case) -> Install_End {
+	// lifetime: once is a local of this call; a borrows it until the outcome and
+	// the moved strings are released below.
+	once := Once{mem.tracking_allocator(track), c.refuse, 0}
+	a := mem.Allocator{once_proc, &once}
+	result: pkglocal.Outcome
+	defer pkglocal.outcome_destroy(&result, a)
+	oerr, eerr: mem.Allocator_Error
+	result.out, oerr = strings.clone(REPORT_ONE, a)
+	testing.expect_value(t, oerr != nil, c.refuse == 0)
+	if oerr != nil {return .Stopped}
+	if c.stderr != "" {
+		result.err, eerr = strings.clone(c.stderr, a)
+		testing.expect_value(t, eerr != nil, c.refuse == 1)
+		if eerr != nil {return .Stopped}
+	}
+	report := result.out
+	out, warning := installed_of(&result, mem.Allocator{procedure = no_memory} if c.denied else a)
+	// Only what is still live: UNSYNCED is static, and never in track. The fake
+	// and the reader below are done with both before this runs.
+	defer {
+		if raw_data(warning) in track.allocation_map {delete(warning, a)}
+		if raw_data(out) in track.allocation_map {delete(out, a)}
+	}
+	testing.expect(t, raw_data(out) == raw_data(report), "the report was copied")
+	testing.expect_value(t, result.out, "")
+	testing.expect_value(t, warning, c.warning)
+	// The outcome goes first: what was moved out of it stays.
+	pkglocal.outcome_destroy(&result, a)
+	cloned := c.warning != "" && c.warning != UNSYNCED
+	testing.expect(t, raw_data(out) in track.allocation_map, "the report is not live")
+	testing.expect_value(t, raw_data(warning) in track.allocation_map, cloned)
+	testing.expect_value(t, len(track.allocation_map), 2 if cloned else 1)
+	asked := 1
+	if c.stderr != "" {asked = 2 if c.denied else 3}
+	testing.expect_value(t, once.seen, asked)
+	if c.leave {return .Left}
+
+	f := Fake{listings = #partial {.Offered = OFFER_APP}, report = out, warning = warning}
+	defer fake_done(&f)
+	r, ready := opened(t, &f)
+	if !ready {return .Stopped}
+	defer reader_close(r)
+	data, ok := settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return .Stopped}
+	testing.expect_value(t, act(r, VERB_INSTALL, offer_named(data, "app")), u8(Act_Code.Done))
+	data, ok = settle(t, r)
+	if !ok || !testing.expect(t, data != nil) {return .Stopped}
+	testing.expect_value(t, data.result.code, Act_Code.Done)
+	testing.expect_value(t, data.result.text, c.text)
+	testing.expect_value(t, f.installs, 1)
+	return .Installed
+}
+
+// A committed install keeps its report and says that the database lacks it, also
+// when no memory is left for the warning.
+@(test)
+unsynced_install_keeps_warning :: proc(t: ^testing.T) {
+	WARNING :: "package: store committed; database not synced: x\n"
+	CLONED :: "store committed; database not synced: x"
+	FULL :: "Installed app 1.0.0. store committed; database not synced: x"
+	SHORT :: "Installed app 1.0.0. store committed; database not synced"
+	CLEAN :: "Installed app 1.0.0."
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	cases := [?]Install_Case {
+		{stderr = WARNING, refuse = 0, end = .Stopped}, // no report
+		{stderr = WARNING, refuse = 1, end = .Stopped}, // no stderr
+		{stderr = WARNING, refuse = 2, end = .Installed, warning = UNSYNCED, text = SHORT},
+		{stderr = WARNING, refuse = -1, denied = true, end = .Installed, warning = UNSYNCED, text = SHORT},
+		{stderr = WARNING, refuse = -1, end = .Installed, warning = CLONED, text = FULL},
+		{stderr = WARNING, refuse = -1, leave = true, end = .Left, warning = CLONED},
+		{refuse = -1, denied = true, end = .Installed, text = CLEAN},
+		{refuse = -1, end = .Installed, text = CLEAN},
+	}
+	for c in cases {
+		testing.expect_value(t, install_case(t, &track, c), c.end)
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
 }
 
 @(test)

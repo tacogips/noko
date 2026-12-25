@@ -404,7 +404,11 @@ into a `Result` is kept.
    yet, `stamp += 1` and swap.
 6. Detail: `want` not set, or not in `rows`: empty. Otherwise `show` for the names
    and `runs` for the history. `Not_Found` gives an empty detail. Another error is
-   the problem of the read.
+   the problem of the read. If anything was listed or shown, `store.place`
+   again: another place or stamp means nothing that was read is kept or
+   published, `valid` stays false and the read is Failed with "The instances
+   changed while they were read." A replacement that no stamp shows is not
+   detected.
 7. Draft a `Data`, copy rows and detail into the draft's arena, set `valid` and
    `detail_done`, Published. When nothing differs from the last publication,
    Unchanged. A failed allocation: `valid = false`, "Not enough memory.", Failed.
@@ -784,6 +788,9 @@ its `realpath`, because `localconfig` and `instances` refuse linked spellings.
 
 1. `lists_both_scopes`: two user and one project instance; order, columns, stamp 1.
 2. `image_read_on_change`: 10 reads give 2 `list` calls; a new image stamp 4.
+   `read_across_images_is_refused`: the image replaced between the two scopes,
+   and between `show` and `runs`, gives no publication and no new stamp; the
+   next read is coherent and an idle read reads nothing.
 3. `absent_and_refused`: Absent publishes no rows; Refused fails with the text and
    the next good read publishes.
 4. `profile_change_reloads`: the other profile's rows, a new stamp.
@@ -883,7 +890,7 @@ run of the kept test binaries before and after). Each fails exactly:
 | `FENCE_MUTANT=stale_key` | fence | `key_is_fenced` |
 | `FENCE_MUTANT=stale_key` | instances | `show_is_fenced`, `remove_is_fenced` |
 | `FENCE_MUTANT=ask_repeats` | fence | `ask_path`, `ask_table`, and the replay of `answered_waits_run` |
-| `INSTANCES_SCREEN_MUTANT=read_always` | instances | `image_read_on_change` |
+| `INSTANCES_SCREEN_MUTANT=read_always` | instances | `image_read_on_change`, `read_across_images_is_refused` |
 | `INSTANCES_SCREEN_MUTANT=remove_unread` (ignores the error of `store.runs`) | instances | `remove_needs_runs` |
 | `SETTINGS_SCREEN_MUTANT=busy_clears` | settings | `busy_keeps_profiles`, `one_write_at_a_time` |
 

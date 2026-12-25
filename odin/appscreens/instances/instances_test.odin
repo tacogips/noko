@@ -49,6 +49,9 @@ Fake :: struct {
 	stop_calls:       int,
 	removed_revision: u64,
 	stopped:          Run,
+	place_calls:      int,
+	swap_at_list:     int, // that list call finds another image; 0 none
+	swap_at_runs:     bool, // once: the image moves between show and runs
 }
 
 @(private = "file")
@@ -68,6 +71,7 @@ fake_profile :: proc(user: rawptr, home: string, out: ^screenprofiles.Observed) 
 @(private = "file")
 fake_place :: proc(user: rawptr, home: string, problem: ^appmodel.Problem) -> (Place, Stamp) {
 	f := (^Fake)(user)
+	f.place_calls += 1
 	if f.place == .Refused {appmodel.problem_set(problem, "The instances folder must be private (mode 0700).")}
 	return f.place, f.image
 }
@@ -88,6 +92,7 @@ instance_of :: proc(item: Item) -> instances.Instance {
 fake_list :: proc(user: rawptr, home, profile: string, scope: instances.Scope, a: mem.Allocator) -> (result: instances.Result) {
 	f := (^Fake)(user)
 	f.list_calls += 1
+	if f.list_calls == f.swap_at_list {f.image.inode += 1}
 	result.allocator = a
 	count := 0
 	for item in f.items {
@@ -151,6 +156,10 @@ fake_show :: proc(user: rawptr, home: string, who: Who, a: mem.Allocator) -> (re
 @(private = "file")
 fake_runs :: proc(user: rawptr, home: string, who: Who, detail: ^Detail, a: mem.Allocator) -> instances.Error {
 	f := (^Fake)(user)
+	if f.swap_at_runs {
+		f.swap_at_runs = false
+		f.image.inode += 1
+	}
 	detail.run_count, detail.total = 0, 0
 	if f.runs_error != .None {return f.runs_error}
 	for run in f.history {
@@ -353,6 +362,58 @@ image_read_on_change :: proc(t: ^testing.T) {
 	f.image.size += 1
 	read(r)
 	testing.expect_value(t, f.list_calls, 4)
+}
+
+@(test)
+read_across_images_is_refused :: proc(t: ^testing.T) {
+	CHANGED :: "The instances changed while they were read."
+	f := fake_make()
+	defer fake_done(&f)
+	if !testing.expect(t, add(&f, "alpha")) {return}
+	if !testing.expect(t, add(&f, "team", .Project)) {return}
+	r, ok := opened(t, &f)
+	if !ok {return}
+	defer reader_close(r)
+	if _, listed := must_publish(t, r, 2); !listed {return}
+	image := r.image
+
+	// Replaced between the two scopes: nothing is published or kept.
+	if !testing.expect(t, add(&f, "beta")) {return}
+	f.image.size += 1
+	f.swap_at_list = f.list_calls + 2
+	refused := read(r)
+	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
+	testing.expect(t, refused.data == nil)
+	testing.expect_value(t, r.stamp, u64(1))
+	testing.expect_value(t, len(r.rows), 2)
+	testing.expect(t, r.image == image)
+	got, recovered := must_publish(t, r, 3)
+	if !recovered {return}
+	testing.expect_value(t, got.stamp, u64(2))
+
+	// Replaced between Show and runs: no detail of the old image.
+	testing.expect_value(t, act(r, VERB_SHOW, screenfence.key_make(2, 0)), Code.Done)
+	image = r.image
+	f.swap_at_runs = true
+	refused = read(r)
+	testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
+	testing.expect_value(t, appmodel.problem_text(&refused.problem), CHANGED)
+	testing.expect(t, refused.data == nil)
+	testing.expect(t, !r.detail.present && !r.detail_done)
+	testing.expect_value(t, r.stamp, u64(2))
+	testing.expect(t, r.image == image)
+	shown, again := must_publish(t, r, 3)
+	if !again {return}
+	testing.expect_value(t, shown.stamp, u64(2))
+	testing.expect(t, shown.detail.present)
+	testing.expect_value(t, string_of(&shown.detail.identity), "alpha")
+
+	// An idle read looks at the image once and reads nothing.
+	places, lists := f.place_calls, f.list_calls
+	testing.expect_value(t, read(r).status, appmodel.Read_Status.Unchanged)
+	testing.expect_value(t, f.place_calls, places + 1)
+	testing.expect_value(t, f.list_calls, lists)
 }
 
 @(test)

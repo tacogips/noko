@@ -67,6 +67,29 @@ def ending(settle):
         raise AssertionError(f"cleanup: {problems}")
 
 
+def _one_of_each(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"a key twice: {key!r}")
+        out[key] = value
+    return out
+
+
+def _no_constant(name):
+    raise ValueError(f"not JSON: {name}")
+
+
+def strict_object(data):
+    """data as one JSON object in UTF-8 with no key twice at any depth and no
+    NaN or infinity, else ValueError. The suites read every ledger and driver
+    record with it: of two fields of one name neither is taken."""
+    value = json.loads(data.decode("utf-8"), object_pairs_hook=_one_of_each, parse_constant=_no_constant)
+    if type(value) is not dict:
+        raise ValueError("no object")
+    return value
+
+
 def launches(ledger):
     """The launch lines of a ledger, each with its LF; an absent ledger has none."""
     try:
@@ -89,8 +112,7 @@ def new_launches(ledger, before):
         try:
             if not line.endswith(b"\n"):
                 raise ValueError("a cut record")
-            row = json.loads(line)
-            pid = row.get("pid") if isinstance(row, dict) else None
+            pid = strict_object(line).get("pid")
             # bool is an int to Python and no process number.
             if type(pid) is not int or not 0 < pid <= 0x7fffffff:
                 raise ValueError("a launch without a process number")

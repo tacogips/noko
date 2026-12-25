@@ -322,8 +322,14 @@ workflow leaves the list, drop the wanted key and the graph.
 3. `install(name)`. On a problem `Failed` with that text. Otherwise `Done` with
    "Installed NAME VERSION.", taking the version from the entry with this name in
    the report. With N more entries: "Installed NAME VERSION and N packages it
-   needs." (1: "1 package"). A warning is added after a space.
+   needs." (1: "1 package"). A warning is added after a space. After a commit
+   nothing is refused for memory: the report is moved, not copied, and a warning
+   that cannot be copied is "store committed; database not synced".
 4. In every case mark Installed and Offered stale and publish `result`.
+   `result.relisted` becomes true once both listings were tried again, whether
+   they changed, stayed the same or failed, and that is published even when no
+   row changed. Changed Installed rows are still published before Offered is
+   read.
 
 A small window remains between steps 2 and 3. The text then names the version that
 was really installed.
@@ -667,8 +673,8 @@ literal JSON and literal definitions
      `lib`; build both with `package()` of `tests/package_store/cli.py`.
      `HOME/app` is a decoy package `app` 9.9.9.
   3. The driver, with the real store, hub and supervisor, prints the workflows,
-     shows `wave` and prints its layers, prints the packages, installs `app` and
-     prints result and packages.
+     shows `wave` and prints its layers, prints the packages, installs `app`,
+     waits until both listings were tried again and prints result and packages.
   4. Expected: `daily`, `wave`; layers 0, 1, 2; `app` and `lib` offered; "Installed
      app 1.0.0 and 1 package it needs."; both installed.
   5. A separate `noko package list --scope user` prints `app 1.0.0` and

@@ -494,11 +494,29 @@ install_package :: proc(user: rawptr, name, version: string, a: mem.Allocator) -
 	result := pkglocal.run(options, env, services, a)
 	defer pkglocal.outcome_destroy(&result, a)
 	if result.code != 0 {return "", "", reason(result.err, a)}
-	text, err := strings.clone(result.out, a)
-	// Installed by now: without memory for the report the text names the offer.
-	if err != nil {return "{}", "", ""}
-	if result.err != "" {warning = reason(result.err, a)}
-	return text, warning, ""
+	out, warning = installed_of(&result, a)
+	return out, warning, ""
+}
+
+// The warning of a committed install when it cannot be cloned. Static: it says
+// that the database lacks the package without any memory.
+@(private)
+UNSYNCED :: "store committed; database not synced"
+
+// What an install that committed answered, its streams of a. Installed by now,
+// so nothing here fails: stdout is moved out of the outcome, not copied, and
+// lives as long as a. warning is "" without stderr, and else a copy of a or
+// UNSYNCED, which is not of a.
+@(private)
+installed_of :: proc(result: ^pkglocal.Outcome, a: mem.Allocator) -> (out, warning: string) {
+	if result.err != "" {
+		trimmed := cut(strings.trim_suffix(strings.trim_prefix(result.err, "package: "), "\n"), 300)
+		copied, err := strings.clone(trimmed, a)
+		warning = copied if err == nil && copied != "" else UNSYNCED
+	}
+	out = result.out
+	result.out = {}
+	return
 }
 
 native_store :: proc(n: ^Native) -> Store {

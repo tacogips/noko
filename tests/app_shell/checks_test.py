@@ -4,6 +4,7 @@ process is a fake and every output is written by hand.
 
 usage: checks_test.py
 """
+import fcntl
 import importlib.util
 import io
 import json
@@ -118,6 +119,33 @@ class Verdict(unittest.TestCase):
             with self.subTest(what), self.assertRaises(AssertionError):
                 shell.violated(result, self.trace(model, good), model, shows)
 
+    def test_malformed_observations(self):
+        for what, name, change in (
+                ("true for the key 1", "ask", {"ev": {"kind": "need", "key": True}, "a": {"asked": big(1)}}),
+                ("a fraction", "confirm", {"shown": 0.5}),
+                ("a boolean run", "confirm", {"c": {"run": True}}),
+                ("a fraction for a bigint", "confirm", {"shown": {"#bigint": "1.5"}}),
+                ("a number in a bigint", "confirm", {"shown": {"#bigint": 0}}),
+                ("a two-character queue", "second request", {"queue": "ab", "answers": []}),
+                ("answers that are no list", "second request", {"queue": [{}], "answers": {"a": 1}})):
+            shows, good, _ = DEFECTS[name]
+            model = self.model()
+            with self.subTest(what), self.assertRaises(AssertionError):
+                shell.violated(done(1, VIOLATION, INVARIANT), self.trace(model, {**good, **change}), model, shows)
+
+    def test_a_repeated_field_is_refused(self):
+        shows, good, _ = DEFECTS["post before open"]
+        model = self.model()
+        path = self.trace(model, good)
+        text = path.read_text()
+        for what, old, new in (
+                ("in a state", '"opened": false', '"opened": true, "opened": false'),
+                ("in the metadata", '"status": "violation"', '"status": "ok", "status": "violation"')):
+            self.assertEqual(text.count(old), 1)
+            path.write_text(text.replace(old, new))
+            with self.subTest(what), self.assertRaisesRegex(AssertionError, "a key twice"):
+                shell.violated(done(1, VIOLATION, INVARIANT), path, model, shows)
+
     def test_wrong_or_missing_traces(self):
         shows, good, _ = DEFECTS["post before open"]
         model = self.model()
@@ -146,6 +174,55 @@ class Verdict(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "earlier run"):
             shell.seeded(model.parent, model, shows, run)
         self.assertEqual(len(seen), 1)
+
+
+class Inventory(unittest.TestCase):
+    """traces_of with a stub in place of quint."""
+
+    def generate(self, module, name, change=lambda folder: None):
+        directory = Path(tempfile.mkdtemp()) / name
+
+        def quint(folder, *args, **_):
+            if args[0] == "test":
+                for witness in module.MODELS[name][1]:
+                    (folder / f"{witness}.itf.json").write_text("{}")
+            elif "--out-itf" in args:
+                Path(args[args.index("--out-itf") + 1]).write_text("{}")
+                if "--seed=20" in args:  # the last of the traces
+                    change(folder)
+
+        with mock.patch.object(module, "quint", quint):
+            return module.traces_of(name, directory)
+
+    def suites(self):
+        follow = mock.patch.dict(runs.shell.MODELS, {"follow": (runs.FOLLOW, runs.WITNESSES)})
+        follow.start()
+        self.addCleanup(follow.stop)
+        return (shell, "confirm"), (shell, "feed"), (gate.check, "ask"), (runs.shell, "follow")
+
+    def test_each_complete_inventory(self):
+        for module, name in self.suites():
+            with self.subTest(name):
+                traces = [Path(p).name for p in self.generate(module, name)]
+                self.assertEqual(len(traces), len(module.MODELS[name][1]) + 20)
+                self.assertEqual([t for t in traces if t.startswith("seed-")],
+                                 sorted(f"seed-{n}.itf.json" for n in range(20)))
+
+    def test_another_file_or_an_empty_seed_is_refused(self):
+        def substituted(folder):
+            (folder / "seed-3.itf.json").rename(folder / "seed-20.itf.json")
+
+        def empty(folder):
+            (folder / "seed-7.itf.json").write_text("")
+
+        def linked(folder):
+            (folder / "seed-5.itf.json").unlink()
+            (folder / "seed-5.itf.json").symlink_to("seed-6.itf.json")
+
+        for module, name in self.suites():
+            for what, change in (("another name", substituted), ("an empty seed", empty), ("a link", linked)):
+                with self.subTest(name, what=what), self.assertRaises(AssertionError):
+                    self.generate(module, name, change)
 
 
 class Refusals(unittest.TestCase):
@@ -423,6 +500,20 @@ class Held(unittest.TestCase):
         self.assertIn("not reaped", told)
         self.assertEqual(child.waits, [(limit, False), (limit, False)])
 
+    def test_two_process_numbers_are_no_launch(self):
+        twice = b'{"prompt": "q", "argv": [], "pid": 200, "pid": 201}\n'
+        # Only the last number is gone: it must not stand for the launch.
+        self.ledger.write_bytes(launch(100) + twice + launch(300))
+        probed = []
+
+        def probe(pid):
+            probed.append(pid)
+            return pid == 200
+
+        [problem] = held.settle_launch(self.ledger, Child(), 1, True, False, probe, self.clock, self.clock.sleep)
+        self.assertIn("a key twice", problem)
+        self.assertEqual(probed, [300])
+
     def test_cut_and_malformed_records(self):
         [problem] = self.settle(Child(), True, records=launch(100) + launch(200) + launch(300)[:-1])
         self.assertIn("a cut record", problem)
@@ -522,6 +613,47 @@ class Transcripts(unittest.TestCase):
                     got[at]["packages"] = packages
                     with self.subTest(what, at=at), self.assertRaises(AssertionError):
                         workflows.equal(got, want, what)
+
+
+class DamagedNeighbour(unittest.TestCase):
+    def test_the_three_records(self):
+        workflows.require_damaged(json.loads(json.dumps(workflows.DAMAGED)))
+
+        def changed(change):
+            got = json.loads(json.dumps(workflows.DAMAGED))
+            change(got)
+            return got
+
+        for what, change in (
+                ("a missing offer", lambda got: got[0]["packages"].pop()),
+                ("a missing offer after", lambda got: got[2]["packages"].pop(0)),
+                ("a second problem", lambda got: got[0].update(problems=["", workflows.MISMATCH, "boom"])),
+                ("a second problem after", lambda got: got[2].update(problems=["boom", workflows.MISMATCH, ""])),
+                ("a fourth record", lambda got: got.append(dict(got[2])))):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                workflows.require_damaged(changed(change))
+
+
+class BusyLock(unittest.TestCase):
+    def test_contention_starts_no_driver(self):
+        base = Path(tempfile.mkdtemp()).resolve()
+        home = base / "home"
+        lock = home / ".noko/nokoapp/catalog/store/catalog.lock"
+        lock.parent.mkdir(parents=True)
+        lock.write_bytes(b"")
+        box = SimpleNamespace(base=base, home=lambda name: home, run=lambda *args: done(0), env=lambda h: {})
+        asked, spawned = [], []
+
+        def flock(guard, flags):
+            asked.append((guard, flags))
+            raise BlockingIOError("held")
+
+        with self.assertRaisesRegex(AssertionError, "already locked"):
+            workflows.busy(box, "driver", "noko", flock=flock, popen=lambda *a, **k: spawned.append(a))
+        [(guard, flags)] = asked
+        self.assertEqual(flags, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self.assertTrue(guard.closed)
+        self.assertEqual(spawned, [])
 
 
 class Piped:

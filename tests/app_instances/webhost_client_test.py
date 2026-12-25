@@ -15,12 +15,12 @@ import webhost_client as client
 
 
 class Runner:
-    def __init__(self, summary="Finished 4 tests in 1ms. All tests were successful.\n", code=0):
-        self.calls, self.summary, self.code = [], summary, code
+    def __init__(self, summary="Finished 4 tests in 1ms. All tests were successful.\n", code=0, out=""):
+        self.calls, self.summary, self.code, self.out = [], summary, code, out
 
     def __call__(self, command, **options):
         self.calls.append((command, options))
-        return subprocess.CompletedProcess(command, self.code, "", self.summary)
+        return subprocess.CompletedProcess(command, self.code, self.out, self.summary)
 
 
 def check(runner):
@@ -51,6 +51,26 @@ class Client(unittest.TestCase):
                 ("a failure", "Finished 4 tests in 1ms. 1 test failed.\n - webhost.workers_client_faults\tx\n", 1)):
             with self.subTest(what), self.assertRaises(AssertionError):
                 check(Runner(summary, code))
+
+    def test_a_report_on_stdout(self):
+        check(Runner("[INFO ] --- note\n", out="Finished 4 tests in 1ms. All tests were successful.\n"))
+
+    def test_a_failure_row_beside_success_is_refused(self):
+        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
+        row = " - webhost.workers_client_faults\tx\n"
+        for out, err in ((clean, row), (row, clean)):
+            with self.subTest(first=out[:20]), self.assertRaises(AssertionError):
+                check(Runner(err, 0, out))
+
+    def test_records_split_between_the_streams_are_refused(self):
+        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
+        for what, out, err, code in (
+                ("a split summary", clean[:25], clean[25:], 0),
+                ("a summary without its LF", "", clean[:-1], 0),
+                ("a failure row on the other stream", "Finished 4 tests in 1ms. 1 test failed.\n",
+                 " - webhost.workers_client_faults\tx\n", 1)):
+            with self.subTest(what), self.assertRaises(AssertionError):
+                check(Runner(err, code, out))
 
     def test_the_four_names_are_tests_of_the_package(self):
         source = (client.ROOT / "odin/webhost/workers_client_test.odin").read_text()

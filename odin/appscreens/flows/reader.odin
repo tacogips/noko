@@ -70,6 +70,7 @@ Reader :: struct {
 	result_code: Act_Code,
 	result_text: [MAX_RESULT_TEXT]u8,
 	result_n:    int,
+	relist:      bit_set[Part], // listings not tried since the last install
 	dirty:       bool, // something changed since the last publication
 }
 
@@ -526,7 +527,7 @@ publish :: proc(r: ^Reader, draft: ^appmodel.Draft) -> bool {
 		out.steps, out.edges = steps, edges
 		data.graph = out
 	}
-	data.result = {serial = r.serial, key = r.result_key, code = r.result_code}
+	data.result = {serial = r.serial, key = r.result_key, code = r.result_code, relisted = r.relist == {}}
 	data.result.text = keep(string(r.result_text[:r.result_n]), a) or_return
 	return true
 }
@@ -564,6 +565,12 @@ reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^ap
 				p.stale, p.stamp = false, p.seen
 				p.retry_in = 0
 				changed = read_workflows(r) if part == .Workflows else read_listing(r, part)
+				// The second listing of an install is published even when no row
+				// changed, so that the screen can see that both were tried.
+				if part in r.relist {
+					r.relist -= {part}
+					changed = changed || r.relist == {}
+				}
 			}
 		}
 		if changed {
@@ -598,6 +605,7 @@ finish_install :: proc(r: ^Reader, key: u64, code: Act_Code, text: string) -> u8
 	r.serial += 1
 	r.result_key, r.result_code = key, code
 	r.result_n = copy(r.result_text[:], cut(text, MAX_RESULT_TEXT))
+	r.relist = {.Installed, .Offered}
 	for part in ([2]Part{.Installed, .Offered}) {
 		r.parts[part].stale = true
 		r.parts[part].retry_in = 0

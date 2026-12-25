@@ -4,7 +4,6 @@ reader of driver records and the end of a child with pipes.
 tests/app_shell/harness_test.py and checks_test.py hold its controls.
 """
 from concurrent.futures import ThreadPoolExecutor
-import json
 import os
 from pathlib import Path
 import re
@@ -17,7 +16,7 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
-from held import REAP_LIMIT, ending  # noqa: E402
+from held import REAP_LIMIT, ending, strict_object  # noqa: E402
 
 # The most that one child may say on stdout through ChildOutput.
 MOST_OUTPUT = 1 << 20
@@ -34,9 +33,9 @@ COUNTS = {
     "appscreens/runs": 23,
     "appscreens/topics": 31,
     "appscreens/flows/canvas": 10,
-    "appscreens/flows": 26,
+    "appscreens/flows": 28,
     "appscreens/fence": 6,
-    "appscreens/instances": 24,
+    "appscreens/instances": 25,
     "appscreens/settings": 20,
     "appscreens/timeline/decide": 6,
     "appscreens/timeline/trace": 7,
@@ -78,28 +77,14 @@ def exact(got, want, what):
 # Driver records (tests/app_shell/kit): one JSON object per line. The protocols of
 # the CLI and of a model are not read here.
 
-def _one_of_each(pairs):
-    out = {}
-    for key, value in pairs:
-        require(key not in out, f"a key twice: {key!r}")
-        out[key] = value
-    return out
-
-
-def _no_constant(name):
-    raise ValueError(f"not JSON: {name}")
-
-
 def read_object(line):
     """One record: a JSON object in UTF-8 that ends in LF, with no key twice at
     any depth."""
     require(line.endswith(b"\n"), f"a record without its LF: {line[-200:]!r}")
     try:
-        value = json.loads(line[:-1].decode("utf-8"), object_pairs_hook=_one_of_each, parse_constant=_no_constant)
+        return strict_object(line[:-1])
     except ValueError as error:
         raise AssertionError(f"not a record: {error}: {line[:200]!r}") from error
-    require(type(value) is dict, f"a record that is no object: {line[:200]!r}")
-    return value
 
 
 def read_objects(data):
@@ -239,18 +224,26 @@ def package_name(package):
     return names.pop()
 
 
-def read_summary(output, returncode, name, total, label):
+def read_summary(stdout, stderr, returncode, name, total, label):
     """The failed tests of one complete run of `total` tests of package `name`.
-    Anything else that a run can end with is an error."""
+    Anything else that a run can end with is an error. Each stream is read by
+    itself, so that a record split between them is none, and only the stream of
+    the summary may name failures."""
     # Each line keeps its LF, so that a cut last line shows.
-    lines = re.split(r"(?<=\n)", ANSI.sub("", output))
+    streams = [re.split(r"(?<=\n)", ANSI.sub("", text)) for text in (stdout, stderr)]
 
     def check(ok, what):
-        require(ok, f"{label}: {what}: exit {returncode}:\n{output[-4000:]}")
+        require(ok, f"{label}: {what}: exit {returncode}:\nstdout:\n{stdout[-4000:]}\nstderr:\n{stderr[-4000:]}")
 
-    found = [(index, m) for index, line in enumerate(lines) if (m := SUMMARY.fullmatch(line.rstrip()))]
+    found = [(stream, index, m) for stream, lines in enumerate(streams) for index, line in enumerate(lines)
+             if (m := SUMMARY.fullmatch(line.rstrip()))]
     check(len(found) == 1, f"{len(found)} summaries")
-    at, summary = found[0]
+    stream, at, summary = found[0]
+    lines = streams[stream]
+    # A row beside the report, whole or cut, contradicts it whatever it counts.
+    beside = [line for line in streams[1 - stream] if line.startswith(" - ")]
+    check(not beside, f"failure lines beside the summary {beside!r}")
+    check(lines[at].endswith("\n"), "a summary without its LF")
     check(int(summary[1]) == total, f"ran {summary[1]} of {total} tests")
     tail = summary[2].strip()
     some = re.fullmatch(r"(\d+) tests? failed\.", tail)
@@ -275,7 +268,7 @@ def read_summary(output, returncode, name, total, label):
 def _finish(command, work, label, package, run):
     r = run(command, cwd=work, env={**os.environ, "TMPDIR": str(work)}, capture_output=True, text=True,
             errors="replace", timeout=PROCESS_LIMIT)
-    return read_summary(r.stdout + r.stderr, r.returncode, package_name(package), COUNTS[package], label)
+    return read_summary(r.stdout, r.stderr, r.returncode, package_name(package), COUNTS[package], label)
 
 
 def failed_tests(directory, label, package, define, run=subprocess.run):

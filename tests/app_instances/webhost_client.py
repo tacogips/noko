@@ -28,10 +28,9 @@ def check(directory, mode, run=subprocess.run):
     selection = "-tests:" + ",".join(f"webhost.{name}" for name in NAMES)
     r = run([str(binary), selection], cwd=work, env={**os.environ, "TMPDIR": str(work)}, capture_output=True,
             text=True, errors="replace", timeout=PROCESS_LIMIT)
-    out = r.stdout + r.stderr
-    print(out, flush=True)
+    print(r.stdout + r.stderr, flush=True)
     # A name the binary lacks is reported and left out, so the count refuses it.
-    failed = harness.read_summary(out, r.returncode, "webhost", len(NAMES), "webhost client")
+    failed = harness.read_summary(r.stdout, r.stderr, r.returncode, "webhost", len(NAMES), "webhost client")
     require(not failed, f"webhost client tests failed: {failed}")
 
 
