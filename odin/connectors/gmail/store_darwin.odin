@@ -359,18 +359,13 @@ insert_attachments :: proc(s: ^Store, key: string, pg: Page, message: string) ->
 	return true
 }
 
-// store_commit publishes one page in one immediate transaction. before is the
-// generation read at load. after is the collection state the pure transition
-// produced. A moved generation is Stale and writes nothing.
-store_commit :: proc(s: ^Store, key: string, before: u64, pg: Page, after: ^Collection) -> Status {
-	st, _ := store_commit_page(s, key, before, pg, after)
-	return st
-}
-
-// store_commit_page is store_commit that also says whether the outcome is
-// uncertain. Uncertain means a failed COMMIT or a failed ROLLBACK, so the page
-// may or may not be durable. The caller must reopen and reconcile before any
-// further work and must never infer a rollback from the failure alone.
+// store_commit_page publishes one page in one immediate transaction. before is
+// the generation read at load. after is the collection state the pure
+// transition produced. A moved generation is Stale and writes nothing.
+// It also says whether the outcome is uncertain. Uncertain means a failed
+// COMMIT or a failed ROLLBACK, so the page may or may not be durable. The
+// caller must reopen and reconcile before any further work and must never infer
+// a rollback from the failure alone.
 // With env, the page is committed only before deadline on the clock of
 // monotonic, and no wait for a lock lasts past it. A late page is rolled back
 // as Timeout. A deadline of 0 is none.

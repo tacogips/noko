@@ -149,6 +149,24 @@ def discovery_self_test():
         raise RuntimeError("discovery: accepted " + what)
 
 
+def private_probe(name, package):
+    """A consumer that is correct but for its one reach for name."""
+    return f'''package main
+
+import gm "{package}"
+
+main :: proc() {{
+	_ = gm.{name}
+}}
+'''
+
+
+def probe_self_test():
+    text = private_probe("row_insert", "../../odin/connectors/gmail")
+    if 'import gm "../../odin/connectors/gmail"\n' not in text or "\t_ = gm.row_insert\n}" not in text:
+        raise RuntimeError("probe: another source")
+
+
 def limits_self_test():
     """Stubs the launch of a replay: its arguments and limit, and one launch per call."""
     seen = []
@@ -158,6 +176,7 @@ def limits_self_test():
         raise RuntimeError(f"replay launch: {seen}")
     revision_self_test()
     discovery_self_test()
+    probe_self_test()
 
 
 def main():
@@ -304,6 +323,13 @@ def main():
     # Private helpers and fixture entry points are unreachable from outside.
     text = run("negative-private", ["odin", "check", TESTS / "negative/private_access.odin", "-file", "-vet"], expect_fail=True)
     require("valid_account" in text, "private access failed for the wrong reason")
+    # One probe for each row mutator and the removed commit wrapper, so that
+    # every name fails on its own.
+    for name in ("row_insert", "attachment_insert", "remove_message_attachments", "store_commit"):
+        probe = evidence / f"probe_{name}.odin"
+        probe.write_text(private_probe(name, os.path.relpath(PKG, evidence)))
+        text = run("negative-" + name.replace("_", "-"), ["odin", "check", probe, "-file", "-vet"], expect_fail=True)
+        require(re.search(rf"\b{name}\b", text) is not None, f"the probe of {name} failed for the wrong reason")
     run("negative-typed-ok", ["odin", "check", TESTS / "negative/typed_ok.odin", "-file", "-vet"])
     text = run("negative-fixture-off", ["odin", "check", TESTS / "driver", "-vet"], expect_fail=True)
     require("GMAIL_FIXTURE" in text, "the driver compiled without the fixture switch")
@@ -340,6 +366,7 @@ def main():
     require(steps > 0, "the traces hold no step")
     replayed = f"gmail replay runs={len(traces)} steps={steps}"
     lines = run("replay-clean", [clean, *traces], env=env).splitlines()
+    # Printed after the setup, page and commit checks and the ownership check.
     require("gmail replay ownership ok" in lines, "the replay did not check the ownership of its observations")
     require(replayed in lines, f"clean replay did not report {replayed}")
     for mutant, (_, field) in MUTANTS.items():

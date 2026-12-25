@@ -7,8 +7,8 @@
 // (docs/migration/noko-gmail-read.md).
 package connector_gmailcli
 
-import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:time"
 import auth "../auth"
 import gmail "../gmail"
@@ -138,18 +138,16 @@ renew :: proc(env: ^gmail.Env, rejected: bool) -> gmail.Status {
 	return .Ok
 }
 
-// The grants of one request: the operation and, for a collection, the reads it
-// nests. The expiry of the token is handled by renew, so none expires here.
+// The grants of one request, by the policy of gmail.required_grants. The expiry
+// of the token is handled by renew, so none expires here.
 @(private)
 grants_of :: proc(req: gmail.Request, out: ^[3]gmail.Grant) -> []gmail.Grant {
-	grant :: proc(account: string, op: gmail.Operation) -> gmail.Grant {
-		return {account = account, op = op, readonly = true, expires = max(i64), store_read = op == .Digest, store_write = gmail.writes_store(op)}
+	storage: [3]gmail.Operation
+	needed := gmail.required_grants(req.op, &storage)
+	for op, i in needed {
+		out[i] = {account = req.account, op = op, readonly = true, expires = max(i64), store_read = op == .Digest, store_write = gmail.writes_store(op)}
 	}
-	out[0] = grant(req.account, req.op)
-	if !gmail.writes_store(req.op) {return out[:1]}
-	out[1] = grant(req.account, .Messages_List)
-	out[2] = grant(req.account, .Message_Get)
-	return out[:]
+	return out[:len(needed)]
 }
 
 // Runs one parsed request. out receives one JSON line, also for a failure, and
@@ -194,25 +192,53 @@ run :: proc(h: ^Host, req: gmail.Request, out, err: ^strings.Builder) -> int {
 			}
 		}
 	}
-	data := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&data)
-	if st == .Ok {st = gmail.execute(&env, req, &data)}
+	line: gmail.Output
+	made := gmail.output_init(&line)
+	defer gmail.output_destroy(&line)
+	if st == .Ok && !made {st = .Storage}
+	if st == .Ok {st = gmail.execute(&env, req, &line.text)}
+	return finish_line(&line, st, req, session.signin, env.http, env.reason, folder_failed, out, err)
+}
+
+// The line of a command and its newline, whole in out or not there.
+@(private)
+publish_line :: proc(line: ^gmail.Output, out: ^strings.Builder) -> bool {
+	strings.write_byte(&line.text, '\n')
+	return gmail.output_commit(line, out)
+}
+
+// Ends a read command whose status is st: the line reaches out whole, or out
+// gets the failure and err its explanation.
+@(private)
+finish_line :: proc(line: ^gmail.Output, st: gmail.Status, req: gmail.Request, signin: google.Status, http: int, reason: gmail.Reason, folder_failed: bool, out, err: ^strings.Builder) -> int {
+	st, reason := st, reason
 	if st == .Ok {
-		strings.write_string(out, strings.to_string(data))
-		strings.write_byte(out, '\n')
-		return 0
+		if publish_line(line, out) {return 0}
+		st, reason = .Storage, .Answer_Lost
 	}
 	code := gmail.write_failure(out, st)
 	if folder_failed {
 		strings.write_string(err, "noko gmail: The private folder nokoapp/gmail under HOME is not usable.\n")
 	} else {
-		explain(err, st, session.signin, req, env.http, env.reason)
+		explain(err, st, signin, req, http, reason)
 	}
 	return code
 }
 
-// The standard streams of the shipped command.
-print :: proc(out, err: ^strings.Builder) {
-	os.write_string(os.stdout, strings.to_string(out^))
-	os.write_string(os.stderr, strings.to_string(err^))
+// Writes both streams of a command and returns its exit code: code, or a
+// nonzero one when output was lost. accepted says that Gmail took a change,
+// which the user then must not repeat for want of a receipt.
+emit :: proc(out, err: string, code: int, accepted: bool, stdout, stderr: gmail.Sink) -> int {
+	printed := gmail.deliver(stdout, out)
+	explained := gmail.deliver(stderr, err)
+	if printed && explained {return code}
+	if !printed && accepted {
+		gmail.deliver(stderr, "noko gmail: Gmail accepted the request, but its receipt could not be written. Do not repeat it.\n")
+	}
+	return code != 0 ? code : gmail.exit_code(.Storage)
+}
+
+// emit on the standard streams of the shipped command.
+print :: proc(out, err: ^strings.Builder, code: int, accepted := false) -> int {
+	return emit(strings.to_string(out^), strings.to_string(err^), code, accepted, gmail.fd_sink(posix.STDOUT_FILENO), gmail.fd_sink(posix.STDERR_FILENO))
 }

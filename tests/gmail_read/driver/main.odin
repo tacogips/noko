@@ -99,8 +99,7 @@ run_gmail :: proc() -> int {
 	request, parsed := gmailcli.request_of(config.args)
 	if parsed != .Ok {
 		code := gmail.write_failure(&out, parsed)
-		gmailcli.print(&out, &err)
-		return code
+		return gmailcli.print(&out, &err, code)
 	}
 	offline := request.op == .Digest
 	if !offline {open_connections("gmail")}
@@ -113,8 +112,7 @@ run_gmail :: proc() -> int {
 		request    = 30 * time.Second,
 	}
 	code := gmailcli.run(&host, request, &out, &err)
-	gmailcli.print(&out, &err)
-	return code
+	return gmailcli.print(&out, &err, code)
 }
 
 // Drafts and sending, in the order of odin/cmd/noko: parse and prepare before
@@ -130,8 +128,7 @@ run_write :: proc() -> int {
 	if st == .Ok {st, trouble = gmailwrite.prepare(request, &prepared)}
 	if st != .Ok {
 		code := gmailcli.write_refused(request, st, trouble, &out, &err)
-		gmailcli.print(&out, &err)
-		return code
+		return gmailcli.print(&out, &err, code)
 	}
 	open_connections("gmail-write")
 	env := google.Env{store = &store, client = &token_client, cancel = &cancel, now = now}
@@ -142,8 +139,7 @@ run_write :: proc() -> int {
 		request    = 30 * time.Second,
 	}
 	code := gmailcli.run_write(&host, &prepared, &out, &err)
-	gmailcli.print(&out, &err)
-	return code
+	return gmailcli.print(&out, &err, code, code == 0 && gmailwrite.mutates(prepared.req.op))
 }
 
 // The credential store, the signal and the two clients to the loopback servers.
@@ -203,6 +199,8 @@ run_put :: proc() -> int {
 }
 
 main :: proc() {
+	// As odin/cmd/noko does, so that a closed pipe is a failed write.
+	posix.signal(.SIGPIPE, auto_cast posix.SIG_IGN)
 	if len(os.args) != 3 {die("usage: driver gmail|write|put <config.json>")}
 	data, err := os.read_entire_file(os.args[2], context.allocator)
 	if err != nil || json.unmarshal(data, &config) != nil {die("config")}

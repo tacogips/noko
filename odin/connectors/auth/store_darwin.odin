@@ -285,6 +285,12 @@ inspect :: proc(s: ^Store, service, account: string, allocator := context.alloca
 	r, lst := load(dir, service, account, context.allocator)
 	defer record_destroy(&r)
 	if lst != .Ok {return {}, lst}
+	return describe(&r, allocator)
+}
+
+// The summary of one record, its strings owned by the caller. Whole or empty.
+@(private)
+describe :: proc(r: ^Record, allocator: mem.Allocator) -> (Summary, Status) {
 	subject, serr := strings.clone(r.grant.subject, allocator)
 	scopes, cerr := strings.clone(r.grant.scopes, allocator)
 	if serr != nil || cerr != nil {
@@ -393,6 +399,10 @@ Attempt :: struct {
 	held:   Held,
 	locked: bool,
 	before: Record, // what begin read
+	// Where the description of the record that supplies the lease goes, or nil.
+	// lifetime: owned by the caller of attempt_begin; outlives the attempt.
+	summary:   ^Summary,
+	allocator: mem.Allocator, // of its strings
 }
 
 @(private)
@@ -405,6 +415,24 @@ lease_of :: proc(r: ^Record) -> (Lease, Status) {
 	access, ok := secret.make_secret(secret.expose(r.grant.access))
 	if !ok {return {}, .Memory}
 	return {access = access, generation = r.generation, expires_at = r.grant.expires_at, login = r.login}, .Ok
+}
+
+// The lease of r and, when the caller asked for it, the description of that
+// same record: both or neither.
+@(private)
+supply :: proc(t: ^Attempt, r: ^Record) -> (Lease, Status) {
+	summary: Summary
+	if t.summary != nil {
+		st: Status
+		if summary, st = describe(r, t.allocator); st != .Ok {return {}, st}
+	}
+	lease, st := lease_of(r)
+	if st != .Ok {
+		summary_destroy(&summary, t.allocator)
+		return {}, st
+	}
+	if t.summary != nil {t.summary^ = summary}
+	return lease, .Ok
 }
 
 // Whether the record that is about to be used or refreshed is one the caller
@@ -428,9 +456,10 @@ terminal :: proc(n: Next) -> Status {
 }
 
 // next is .Lock when the caller has to go on with attempt_lock; otherwise the
-// returned lease or status is final.
-attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire) -> (next: Next, lease: Lease, st: Status) {
-	t^ = {store = s, a = a, held = {-1, -1}}
+// returned lease or status is final. summary, when set, must be zero and is
+// filled together with a returned lease; its strings come from allocator.
+attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire, summary: ^Summary = nil, allocator := context.allocator) -> (next: Next, lease: Lease, st: Status) {
+	t^ = {store = s, a = a, held = {-1, -1}, summary = summary, allocator = allocator}
 	if !valid_name(a.service) || !valid_name(a.account) || a.now == nil || a.refresh == nil {
 		return .Absent, {}, .Invalid
 	}
@@ -444,7 +473,7 @@ attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire) -> (next: Next, lease:
 	}
 	switch next {
 	case .Use:
-		lease, st = lease_of(&t.before)
+		lease, st = supply(t, &t.before)
 	case .Lock:
 		t.held.lock, st = open_lock(t.held.dir, a.account)
 	case .Refresh, .Absent, .Login_Required, .Revoked:
@@ -478,8 +507,16 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if next == .Use || next == .Refresh {
 		if ast := admit(a, &current); ast != .Ok {return {}, ast}
 	}
-	if next == .Use {return lease_of(&current)}
+	if next == .Use {return supply(t, &current)}
 	if next != .Refresh {return {}, terminal(next)}
+
+	// Copied before the service is asked: a refresh keeps subject and scopes.
+	summary: Summary
+	handed := false
+	defer if !handed {summary_destroy(&summary, t.allocator)}
+	if t.summary != nil {
+		if summary, st = describe(&current, t.allocator); st != .Ok {return {}, st}
+	}
 
 	view := current.grant
 	out: Refreshed
@@ -514,6 +551,11 @@ attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
 	if st != .Ok {return {}, st}
 	access, ok := secret.make_secret(secret.expose(fresh.access))
 	if !ok {return {}, .Memory}
+	if t.summary != nil {
+		summary.generation, summary.expires_at = current.generation + 1, fresh.expires_at
+		t.summary^ = summary
+		handed = true
+	}
 	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at, login = current.login}, .Ok
 }
 
@@ -526,9 +568,25 @@ attempt_abandon :: proc(t: ^Attempt) {
 
 // A usable access token, refreshed by one process at a time.
 acquire :: proc(s: ^Store, a: Acquire) -> (Lease, Status) {
+	return acquire_into(s, a, nil, {})
+}
+
+// acquire that also describes the record that supplied the token: subject,
+// scopes, login, generation and expiry belong to that token, also after a wait
+// for the lock or a refresh. No second read can pair them with another record.
+// The caller owns both (lease_destroy, and summary_destroy with allocator).
+// Both are empty on every status but Ok.
+acquire_with_summary :: proc(s: ^Store, a: Acquire, allocator := context.allocator) -> (Lease, Summary, Status) {
+	summary: Summary
+	lease, st := acquire_into(s, a, &summary, allocator)
+	return lease, summary, st
+}
+
+@(private)
+acquire_into :: proc(s: ^Store, a: Acquire, summary: ^Summary, allocator: mem.Allocator) -> (Lease, Status) {
 	t: Attempt
 	defer attempt_abandon(&t)
-	next, lease, st := attempt_begin(&t, s, a)
+	next, lease, st := attempt_begin(&t, s, a, summary, allocator)
 	if st != .Ok || next != .Lock {return lease, st}
 	wait := a.wait > 0 ? time.Duration(a.wait) : DEFAULT_WAIT
 	if st = wait_lock(t.held.lock, wait, a.cancelled, a.ctx); st != .Ok {return {}, st}

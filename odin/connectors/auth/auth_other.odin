@@ -40,3 +40,7 @@ revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: ra
 acquire :: proc(s: ^Store, a: Acquire) -> (Lease, Status) {
 	return {}, .Unsupported
 }
+
+acquire_with_summary :: proc(s: ^Store, a: Acquire, allocator := context.allocator) -> (Lease, Summary, Status) {
+	return {}, {}, .Unsupported
+}

@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import types
 
 import check
@@ -259,8 +260,105 @@ def build(directory, name):
     return out
 
 
+def read_stub():
+    """Server._read and _serve against a stubbed socket: the same immutable
+    bytes however the request is split, each byte copied into one buffer, and
+    nothing logged or scripted for a request cut short. No process, file or
+    socket."""
+    module = sys.modules[check.Server.__module__]
+    concatenated, appended, frozen = [], [], []
+
+    class Piece(bytes):
+        def __radd__(self, left):  # an immutable prefix copied again
+            concatenated.append(len(left))
+            return left + bytes(memoryview(self))
+
+    class Buffer(bytearray):
+        def __iadd__(self, more):
+            appended.append(len(more))
+            return super().__iadd__(more)
+
+        def __bytes__(self):
+            frozen.append(len(self))
+            return bytes(memoryview(self))
+
+    class Conn:
+        def __init__(self, wire, cuts):
+            edges = [0, *cuts, len(wire)]
+            self.pieces = [Piece(wire[a:b]) for a, b in zip(edges, edges[1:]) if b > a]
+
+        def recv(self, size):
+            return self.pieces.pop(0) if self.pieces else b""
+
+        def settimeout(self, _):
+            pass
+
+        def close(self):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    def head(length):
+        lines = ["POST /x?y=1 HTTP/1.1", "X-Twice: a", "x-twice: b"]
+        if length is not None:
+            lines.append(f"Content-Length: {length}")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("latin-1")
+
+    short, large = b"0123456789", bytes(range(256)) * 800
+    end = len(head(len(short)))
+    # label: (declared length, bytes sent after the head, cut positions or None for one byte each, body)
+    whole = {
+        "one": (len(short), short, [], short),
+        "bytes": (len(short), short, None, short),
+        "delimiter-1": (len(short), short, [end - 3], short),
+        "delimiter-2": (len(short), short, [end - 2], short),
+        "delimiter-3": (len(short), short, [end - 1, end + 4], short),
+        "large": (len(large), large, list(range(65536, len(large), 65536)), large),
+        "more-with-head": (4, short, [], short[:4]),
+        "more-later": (4, short, [end + 2], short[:4]),
+        "empty": (0, b"", [], b""),
+        "no-length": (None, b"", [], b""),
+    }
+    for label, (length, sent, cuts, body) in whole.items():
+        wire = head(length) + sent
+        if cuts is None:
+            cuts = list(range(1, len(wire)))
+        del concatenated[:], appended[:], frozen[:]
+        module.bytearray = Buffer
+        try:
+            got = check.Server._read(None, Conn(wire, cuts))
+        finally:
+            del module.bytearray
+        evidence.require(got is not None, f"read_stub/{label}/refused")
+        evidence.require(type(got["body"]) is bytes and got["body"] == body, f"read_stub/{label}/body")
+        evidence.equal((got["method"], got["path"]), ("POST", "/x?y=1"), f"read_stub/{label}/line")
+        evidence.equal(got["headers"][:2], [("X-Twice", "a"), ("x-twice", "b")], f"read_stub/{label}/headers")
+        # What was received until the head ended, then the body once more.
+        read_for_head = next(edge for edge in [*cuts, len(wire)] if edge >= len(head(length)))
+        evidence.equal((concatenated, sum(appended), frozen), ([], read_for_head + len(body), [len(body)]),
+                       f"read_stub/{label}/copies")
+
+    full = head(len(short)) + short
+    for label, keep, records in (("no-head", end - 1, 0), ("no-body", end, 0), ("short-body", len(full) - 1, 0),
+                                 ("complete", len(full), 1)):
+        calls = []
+        server = object.__new__(check.Server)
+        server.silent_handshake = False
+        server.context = types.SimpleNamespace(wrap_socket=lambda raw, server_side: raw)
+        server.requests, server.lock = [], threading.Lock()
+        server.script = lambda request: calls.append(request) or {"close": True}
+        server._announce = lambda: None
+        server._serve(Conn(full[:keep], [3, end - 2]))
+        evidence.equal((len(server.requests), len(calls)), (records, records), f"read_stub/{label}/logged")
+
+
 def main():
     evidence.self_test()
+    read_stub()
     retry_stub()
     reap_stub()
     directory = Path(sys.argv[1]).resolve()

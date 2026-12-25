@@ -10,9 +10,9 @@ package gmail
 import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
-import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:time"
 import registry "../registry"
 import secret "../secret"
@@ -52,6 +52,9 @@ Env :: struct {
 	// Holds the staged page of a collection. Zero is context.temp_allocator; a
 	// test fails it to prove that nothing staged is lost silently.
 	staging:      mem.Allocator,
+	// Holds an answer while it is put together. Zero is context.allocator; a
+	// test fails it to prove that a lost answer is never reported as whole.
+	answer:       mem.Allocator,
 	// The clock of the collection deadline. nil is the monotonic clock; a test
 	// advances its own.
 	clock:        proc(env: ^Env) -> time.Duration,
@@ -250,17 +253,29 @@ store_path :: proc(env: ^Env) -> string {
 	return path if err == nil else ""
 }
 
-// execute runs one request. out receives the JSON result of a success.
+// Where an answer is put together.
+answer_allocator :: proc(env: ^Env) -> mem.Allocator {
+	return env.answer if env.answer.procedure != nil else context.allocator
+}
+
+// execute runs one request. out receives the JSON result of a success, whole;
+// on every other status it is as before. A save or a collection that finished
+// stays when its answer is lost, and env.reason then says Answer_Lost.
 execute :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	if st := admit(env.ctx, req, transport_present(env)); st != .Ok {return st}
 	defer free_all(context.temp_allocator)
-	st := dispatch(env, req, out)
+	line: Output
+	if !output_init(&line, answer_allocator(env)) {return .Storage}
+	defer output_destroy(&line)
+	st := dispatch(env, req, &line.text)
+	if st != .Ok {return st}
 	// Output is never truncated into success.
-	if st == .Ok && strings.builder_len(out^) > MAX_OUTPUT {
-		strings.builder_reset(out)
-		return .Limit
+	if strings.builder_len(line.text) > MAX_OUTPUT {return .Limit}
+	if !output_commit(&line, out) {
+		env.reason = .Answer_Lost
+		return .Storage
 	}
-	return st
+	return .Ok
 }
 
 @(private)
@@ -436,7 +451,8 @@ run_digest :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 		return .Invalid
 	}
 	defer collection_destroy(&c)
-	text := digest(&c, context.temp_allocator)
+	text, whole := digest(&c, context.temp_allocator)
+	if !whole {return .Storage}
 	strings.write_string(out, "{\"ok\":true,\"data\":")
 	strings.write_string(out, text)
 	strings.write_byte(out, '}')
@@ -676,16 +692,19 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	return .Ok
 }
 
-// run parses, executes and prints. It is the one entry for a host.
+// run parses, executes and prints. It is the one entry for a host. The host
+// ignores SIGPIPE; an answer that cannot be written ends nonzero.
 run :: proc(env: ^Env, args: []string) -> int {
 	req, pst := parse(args)
 	if pst != .Ok {return report(pst)}
-	b := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&b)
-	st := execute(env, req, &b)
+	line: Output
+	if !output_init(&line) {return report(.Storage)}
+	defer output_destroy(&line)
+	st := execute(env, req, &line.text)
 	if st != .Ok {return report(st)}
-	strings.write_byte(&b, '\n')
-	os.write_string(os.stdout, strings.to_string(b))
+	strings.write_byte(&line.text, '\n')
+	if line.short {return report(.Storage)}
+	if !deliver(fd_sink(posix.STDOUT_FILENO), strings.to_string(line.text)) {return exit_code(.Storage)}
 	return 0
 }
 
@@ -693,6 +712,6 @@ run :: proc(env: ^Env, args: []string) -> int {
 report :: proc(st: Status) -> int {
 	b := strings.builder_make(context.temp_allocator)
 	code := write_failure(&b, st)
-	os.write_string(os.stdout, strings.to_string(b))
+	deliver(fd_sink(posix.STDOUT_FILENO), strings.to_string(b))
 	return code
 }

@@ -8,7 +8,9 @@ package gmail
 
 import "core:c"
 import "core:fmt"
+import "core:mem"
 import "core:net"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -90,7 +92,7 @@ reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
 	host_run(t, &env, "collect", "x", .Invalid)
 	c := loaded(t, &s, key)
 	defer collection_destroy(&c)
-	testing.expect_value(t, publish(&s, key, &c, {"A"}, ""), Status.Ok)
+	if !published(t, &s, key, &c, {"A"}, "") {return}
 	host_run(t, &env, "resume", "x", .Ok, `"pages":0,"messages":1,"complete":true`)
 	testing.expect_value(t, env.requests, 0)
 	testing.expect_value(t, env.bytes, 0)
@@ -107,12 +109,15 @@ _Worker :: thread.Thread
 @(private = "file")
 _Lock :: sync.Mutex
 @(private = "file")
+_Arena :: mem.Dynamic_Arena
+@(private = "file")
 _Span :: time.Duration
 @(private = "file")
 _Count :: c.int
 @(private = "file")
 _Fd :: posix.FD
 _ :: fmt
+_ :: os.read_entire_file
 
 when FIXTURE {
 	// Synthetic loopback provider. Page one lists ma and mb, page two mb and mc.
@@ -276,6 +281,9 @@ when FIXTURE {
 			body = PAGE_SWAPPED
 		case strings.contains(line, "q=textfirst") || strings.contains(line, "q=metafirst"):
 			status = 500
+		// One message with a text part and a part that is only recorded.
+		case strings.contains(line, "q=mixed"):
+			body = PAGE_FINAL
 		case strings.contains(line, "pageToken=p2"):
 			body = PAGE_TWO
 		case:
@@ -694,12 +702,272 @@ when FIXTURE {
 		error_bodies_stay_inside_the_reservation(t)
 		nothing_leaves_after_the_deadline(t)
 		no_page_is_committed_after_the_deadline(t)
+		check_case_names(t)
+		// The cases that call execute, which frees the temporary allocator, may
+		// not reset the one that holds the names of this host.
+		kept_root, rerr := strings.clone(root, context.allocator)
+		defer delete(kept_root)
+		kept_path, perr := strings.clone(path, context.allocator)
+		defer delete(kept_path)
+		if !testing.expect(t, rerr == nil && perr == nil) {return}
+		resets := Resets{backing = context.temp_allocator}
+		{
+			context.temp_allocator = {resets_proc, &resets}
+			nested_reads_stay_inside_the_collection_grants(t)
+			lost_answers_keep_what_was_done(t)
+		}
+		testing.expect_value(t, resets.count, 0)
+		testing.expect(t, root == kept_root && path == kept_path, "a name of the host changed")
 
 		// Two pages in one run. Six reads cover both lists, three details and one part.
 		seen, _ := provider_totals(&h.provider)
 		host_run(t, &h.env, "collect", "y", .Ok, `"pages":2,"messages":3,"complete":true`)
 		after, _ := provider_totals(&h.provider)
 		testing.expect_value(t, after - seen, 6)
+	}
+
+	// Stands for the temporary allocator of a caller: counts the resets that it
+	// is asked for and keeps them from happening.
+	@(private = "file")
+	Resets :: struct {
+		backing: mem.Allocator,
+		count:   int,
+	}
+
+	@(private = "file")
+	resets_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+		r := (^Resets)(data)
+		if mode == .Free_All {
+			r.count += 1
+			return nil, nil
+		}
+		return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+	}
+
+	// execute with scratch memory of its own, which it frees. The names of the
+	// caller stay where they are.
+	@(private = "file")
+	execute_apart :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
+		scratch: mem.Dynamic_Arena
+		mem.dynamic_arena_init(&scratch)
+		defer mem.dynamic_arena_destroy(&scratch)
+		context.temp_allocator = mem.dynamic_arena_allocator(&scratch)
+		return execute(env, req, out)
+	}
+
+	// The paths that a case needs under its root, and the answer that names one.
+	@(private = "file")
+	Names :: struct {
+		db, saved, answer: string,
+		csaved:            cstring,
+	}
+
+	@(private = "file")
+	names_destroy :: proc(n: ^Names, allocator: mem.Allocator) {
+		delete(n.db, allocator)
+		delete(n.saved, allocator)
+		delete(n.answer, allocator)
+		delete(n.csaved, allocator)
+		n^ = {}
+	}
+
+	// Nothing is formed from an empty root, and nothing stays when one name has
+	// no memory.
+	@(private = "file")
+	case_names :: proc(root: string, allocator: mem.Allocator) -> (names: Names, ok: bool) {
+		if len(root) == 0 {return}
+		n: Names
+		err: mem.Allocator_Error
+		n.db, err = strings.concatenate({root, "/gmail.db"}, allocator)
+		if err == nil {n.saved, err = strings.concatenate({root, "/saved"}, allocator)}
+		if err == nil {n.csaved, err = strings.clone_to_cstring(n.saved, allocator)}
+		if err == nil {n.answer, err = strings.concatenate({`{"ok":true,"data":{"messageId":"ma","id":"a1","size":3,"path":"`, n.saved, `"}}`}, allocator)}
+		if err != nil {
+			names_destroy(&n, allocator)
+			return
+		}
+		return n, true
+	}
+
+	// Each of the four names refused in turn, and an empty root.
+	@(private = "file")
+	check_case_names :: proc(t: ^testing.T) {
+		refused := 0
+		for at in 0 ..< 8 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			refusal := Refused_At{backing = mem.tracking_allocator(&track), at = at}
+			names, ok := case_names("/private/case", refused_at(&refusal))
+			testing.expect_value(t, ok, !refusal.hit)
+			if refusal.hit {
+				refused += 1
+				testing.expect_value(t, names, Names{})
+			} else {
+				testing.expect_value(t, names.db, "/private/case/gmail.db")
+				testing.expect_value(t, names.saved, "/private/case/saved")
+				names_destroy(&names, refused_at(&refusal))
+			}
+			testing.expect_value(t, len(track.allocation_map), 0)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			if !refusal.hit {break}
+		}
+		testing.expect_value(t, refused, 4)
+		unused := Refused_At{backing = context.allocator}
+		_, ok := case_names("", refused_at(&unused))
+		testing.expect(t, !ok && unused.seen == 0)
+	}
+
+	// Without any one of its three grants, held twice or expired, a collection
+	// and a resume send nothing and make no store. With them a collection reads
+	// the profile to bind the mailbox and downloads the text part alone, and
+	// neither read is allowed on its own.
+	@(private = "file")
+	nested_reads_stay_inside_the_collection_grants :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		names, named := case_names(root, context.allocator)
+		if !testing.expect(t, named) {return}
+		defer names_destroy(&names, context.allocator)
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		out := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out)
+		ctx := Context{principal = "p1", now = HOST_NOW}
+		env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port, bind_mailbox = true}
+		req: Request
+		full: [3]Grant
+		for command in ([]string{"collect", "resume"}) {
+			pst: Status
+			req, pst = parse({command, "--account", "acct1", "--q", "mixed"})
+			testing.expect_value(t, pst, Status.Ok)
+			for op, i in ([]Operation{req.op, .Messages_List, .Message_Get}) {
+				full[i] = Grant{account = "acct1", op = op, readonly = true, expires = HOST_EXPIRY, store_read = true, store_write = true}
+			}
+			for i in 0 ..< 3 {
+				omitted := [2]Grant{full[(i + 1) % 3], full[(i + 2) % 3]}
+				duplicate := [4]Grant{full[0], full[1], full[2], full[i]}
+				stale := full
+				stale[i].expires = HOST_NOW
+				for grants in ([][]Grant{omitted[:], duplicate[:], stale[:]}) {
+					ctx.grants = grants
+					testing.expect_value(t, execute_apart(&env, req, &out), Status.Denied)
+				}
+			}
+			ctx.grants = full[:]
+			for args in ([][]string{
+				{"profile", "--account", "acct1"},
+				{"attachment", "get", "--account", "acct1", "--message", "md", "--id", "a1"},
+			}) {
+				standalone, ast := parse(args)
+				testing.expect_value(t, ast, Status.Ok)
+				testing.expect_value(t, execute_apart(&env, standalone, &out), Status.Denied)
+			}
+		}
+		refused, _ := provider_totals(&p)
+		testing.expect_value(t, refused, 0)
+		testing.expect_value(t, env.requests, 0)
+		present, known := store_present(names.db)
+		testing.expect(t, known && !present, "a refused collection made a store")
+		testing.expect_value(t, strings.builder_len(out), 0)
+
+		// Profile, list, detail and the text part. A download of the other part
+		// would be a fifth request.
+		req, _ = parse({"collect", "--account", "acct1", "--q", "mixed"})
+		full[0].op = .Collect
+		ctx.grants = full[:]
+		testing.expect_value(t, execute_apart(&env, req, &out), Status.Ok)
+		testing.expect_value(t, strings.to_string(out), `{"ok":true,"data":{"pages":1,"messages":1,"complete":true}}`)
+		requests, _ := provider_totals(&p)
+		testing.expect_value(t, requests, 4)
+		testing.expect_value(t, env.requests, 4)
+		s, st := store_open(names.db, true)
+		testing.expect_value(t, st, Status.Ok)
+		defer store_close(&s)
+		testing.expect_value(t, store_bind_mailbox(&s, "acct1", "reader@example.test"), Status.Ok)
+		testing.expect_value(t, store_bind_mailbox(&s, "acct1", "other@example.test"), Status.Denied)
+	}
+
+	// Each growth of an answer refused in turn, for a list, a saved file and a
+	// collection: Storage, nothing printed, and what was done stays.
+	@(private = "file")
+	lost_answers_keep_what_was_done :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		names, named := case_names(root, context.allocator)
+		if !testing.expect(t, named) {return}
+		defer names_destroy(&names, context.allocator)
+		p: Provider
+		provider_start(t, &p)
+		defer provider_stop(&p)
+		grants: [5]Grant
+		for op, i in ([]Operation{.Collect, .Resume, .Messages_List, .Message_Get, .Attachment_Get}) {
+			grants[i] = Grant{account = "acct1", op = op, readonly = true, expires = HOST_EXPIRY, store_read = true, store_write = true}
+		}
+		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
+		env := Env{ctx = &ctx, token = "synthetic", store_root = root, port = p.port}
+
+		Row :: struct {
+			first, again: []string,
+			want:         string,
+		}
+		listed := `{"ok":true,"data":{"messages":[{"id":"ma","threadId":"t1"},{"id":"mb","threadId":"t1"}],"nextPageToken":"p2"}}`
+		rows := []Row{
+			{{"messages", "list", "--account", "acct1"}, {"messages", "list", "--account", "acct1"}, listed},
+			{{"attachment", "get", "--account", "acct1", "--message", "ma", "--id", "a1", "--save", names.saved}, nil, names.answer},
+			{{"collect", "--account", "acct1", "--q", "mixed"}, {"resume", "--account", "acct1", "--q", "mixed"}, `{"ok":true,"data":{"pages":0,"messages":1,"complete":true}}`},
+		}
+		for row, which in rows {
+			done := false
+			for at in 0 ..< 64 {
+				refusal := Refused_At{backing = context.allocator, at = at}
+				env.answer = refused_at(&refusal)
+				args := row.first if at == 0 || row.again == nil else row.again
+				req, pst := parse(args)
+				testing.expect_value(t, pst, Status.Ok)
+				out := strings.builder_make(context.allocator)
+				defer strings.builder_destroy(&out)
+				strings.write_string(&out, "kept|")
+				sent, _ := provider_totals(&p)
+				requests := env.requests
+				st := execute_apart(&env, req, &out)
+				printed := strings.to_string(out)
+				// A list and a save read once each time. Only the first collection
+				// reads: the list, one message and its text.
+				cost := 1
+				if which == 2 {cost = at == 0 ? 3 : 0}
+				after, _ := provider_totals(&p)
+				testing.expect_value(t, after - sent, cost)
+				testing.expect_value(t, env.requests - requests, cost)
+				if which == 1 {
+					data, rerr := os.read_entire_file(names.saved, context.allocator)
+					defer delete(data)
+					testing.expect(t, rerr == nil && string(data) == "abc", "the saved file")
+					testing.expect(t, posix.unlink(names.csaved) == .OK)
+				}
+				if refusal.hit {
+					testing.expect_value(t, st, Status.Storage)
+					testing.expect_value(t, env.reason, Reason.Answer_Lost)
+					testing.expect_value(t, printed, "kept|")
+					continue
+				}
+				testing.expect_value(t, st, Status.Ok)
+				testing.expectf(t, at > 0, "row %d: no allocation was refused", which)
+				testing.expect_value(t, strings.trim_prefix(printed, "kept|"), row.want)
+				done = true
+				break
+			}
+			testing.expectf(t, done, "row %d: the refusals never ended", which)
+		}
+		// The collection that lost its answer was committed once.
+		req, _ := parse({"collect", "--account", "acct1", "--q", "mixed"})
+		s, st := store_open(names.db, false)
+		testing.expect_value(t, st, Status.Ok)
+		defer store_close(&s)
+		c := loaded(t, &s, collection_key("p1", req, context.temp_allocator))
+		defer collection_destroy(&c)
+		testing.expect(t, c.gen == 1 && c.done)
 	}
 
 	// A refusal may carry no more bytes than the collection reserved, so what is

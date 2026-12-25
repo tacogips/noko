@@ -51,32 +51,49 @@ run_write :: proc(h: ^Host, p: ^gmailwrite.Prepared, out, err: ^strings.Builder)
 		invocation = h.invocation,
 		request    = h.request,
 	}
-	data := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&data)
+	line: gmail.Output
+	made := gmail.output_init(&line)
+	defer gmail.output_destroy(&line)
 	result: gmailwrite.Result
 	// The sign-in is checked before anything is asked of Gmail.
 	if st := renew(&env, false); st != .Ok {
 		result.st = st
+	} else if !made {
+		result.st = .Storage
 	} else {
 		// The lease above was taken from a record that passed the check.
 		permit := gmailwrite.Permit {
 			asked   = req.allow_send || gmailwrite.MUTANT == "flag_ignored",
 			granted = gmailwrite.sends(req.op),
 		}
-		result = gmailwrite.execute(&env, p, permit, &data)
+		result = gmailwrite.execute(&env, p, permit, &line.text)
+	}
+	return finish_write_line(&line, result, req, session.signin, env.http, env.reason, out, err)
+}
+
+// Ends a draft or send command: the receipt reaches out whole, or out gets the
+// failure and err its explanation. A receipt of an accepted change that cannot
+// be published says that it must not be repeated.
+@(private)
+finish_write_line :: proc(line: ^gmail.Output, result: gmailwrite.Result, req: gmailwrite.Request, signin: google.Status, http: int, reason: gmail.Reason, out, err: ^strings.Builder) -> int {
+	result, reason := result, reason
+	if result.st == .Ok && !result.unknown {
+		if publish_line(line, out) {return 0}
+		// The receipt is lost. An accepted change must not be made again.
+		if gmailwrite.mutates(req.op) {
+			result = {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
+		} else {
+			result = {st = .Storage}
+			reason = .Answer_Lost
+		}
 	}
 	code: int
-	switch {
-	case result.unknown:
-		strings.write_string(out, "{\"ok\":false,\"status\":\"outcome_unknown\"}\n")
+	if result.unknown {
+		gmail.write_whole(out, "{\"ok\":false,\"status\":\"outcome_unknown\"}\n")
 		code = gmail.exit_code(.Transport)
-	case result.st == .Ok:
-		strings.write_string(out, strings.to_string(data))
-		strings.write_byte(out, '\n')
-		return 0
-	case:
+	} else {
 		code = gmail.write_failure(out, result.st)
 	}
-	explain_write(err, result, session.signin, req, env.http, env.reason)
+	explain_write(err, result, signin, req, http, reason)
 	return code
 }

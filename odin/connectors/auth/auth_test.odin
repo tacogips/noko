@@ -3,6 +3,7 @@
 package connector_auth
 
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -377,6 +378,8 @@ store_lifecycle :: proc(t: ^testing.T) {
 	admitted_records_only(t, s, a, &r)
 	revoke_only_what_was_seen(t, s, &r)
 	records_without_a_login_match_nothing(t, s, path)
+	a.account = "pair"
+	acquired_pairs_are_whole(t, s, a, &r)
 }
 
 // These run inside store_lifecycle, so that the test count of the gate stays.
@@ -491,6 +494,175 @@ admitted_records_only :: proc(t: ^testing.T, s: ^Store, base: Acquire, r: ^Refre
 	_, st = put(s, "gmail", "bound", narrow)
 	_, ast = acquire(s, a)
 	testing.expect_value(t, ast, Status.Conflict)
+}
+
+// Replaces the account by another sign-in, again at generation 1.
+@(private = "file")
+replace_pair :: proc(t: ^testing.T, s: ^Store, subject, scopes, access: string, expires_at: i64) {
+	st := delete_account(s, "gmail", "pair")
+	testing.expect(t, st == .Ok || st == .Absent)
+	g := Grant{subject = subject, scopes = scopes, access = token(t, access), refresh_key = token(t, "pair-refresh"), expires_at = expires_at}
+	generation, pst := put(s, "gmail", "pair", g)
+	testing.expect_value(t, pst, Status.Ok)
+	testing.expect_value(t, generation, 1)
+}
+
+// The lease and the description are of one record.
+@(private = "file")
+expect_pair :: proc(t: ^testing.T, lease: Lease, sum: Summary, subject, scopes, access: string, generation: u64, expires_at: i64, loc := #caller_location) {
+	testing.expect_value(t, secret.expose(lease.access), access, loc = loc)
+	testing.expect_value(t, sum.subject, subject, loc = loc)
+	testing.expect_value(t, sum.scopes, scopes, loc = loc)
+	testing.expect_value(t, sum.state, State.Active, loc = loc)
+	testing.expect_value(t, sum.generation, generation, loc = loc)
+	testing.expect_value(t, lease.generation, generation, loc = loc)
+	testing.expect_value(t, sum.expires_at, expires_at, loc = loc)
+	testing.expect_value(t, lease.expires_at, expires_at, loc = loc)
+	testing.expect(t, sum.login != {} && sum.login == lease.login, "login", loc = loc)
+}
+
+@(private = "file")
+expect_nothing :: proc(t: ^testing.T, lease: Lease, sum: Summary, loc := #caller_location) {
+	testing.expect(t, lease == Lease{}, "a lease of a failure", loc = loc)
+	testing.expect(t, sum == Summary{}, "a summary of a failure", loc = loc)
+}
+
+// Refuses one allocation and passes every other one on.
+@(private = "file")
+Refused_At :: struct {
+	backing:  mem.Allocator,
+	at, seen: int,
+	hit:      bool,
+}
+
+@(private = "file")
+refused_at :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refused_At)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 {
+			r.seen += 1
+			if r.seen - 1 == r.at {
+				r.hit = true
+				return nil, .Out_Of_Memory
+			}
+		}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// acquire_with_summary never joins the token of one record to the description of
+// another, whichever side of the read the account is replaced on.
+@(private = "file")
+acquired_pairs_are_whole :: proc(t: ^testing.T, s: ^Store, base: Acquire, r: ^Refresher) {
+	a := base
+	a.rejected, a.bound, a.allows = 0, nil, nil
+	r.result = .Ok
+	calls := r.calls
+
+	// Replaced after the read: the pair stays the one that was read.
+	replace_pair(t, s, "first", "read write", "first-access", 0)
+	lease, sum, st := acquire_with_summary(s, a)
+	testing.expect_value(t, st, Status.Ok)
+	first := sum.login
+	replace_pair(t, s, "second", "read", "second-access", 0)
+	expect_pair(t, lease, sum, "first", "read write", "first-access", 1, 0)
+	lease_destroy(&lease)
+	summary_destroy(&sum)
+	lease, sum, st = acquire_with_summary(s, a)
+	testing.expect_value(t, st, Status.Ok)
+	expect_pair(t, lease, sum, "second", "read", "second-access", 1, 0)
+	testing.expect(t, sum.login != first)
+	lease_destroy(&lease)
+	summary_destroy(&sum)
+	// The login that was bound before is refused.
+	a.bound = first
+	lease, sum, st = acquire_with_summary(s, a)
+	testing.expect_value(t, st, Status.Conflict)
+	expect_nothing(t, lease, sum)
+	a.bound = nil
+
+	// Replaced between the first read and the locked one: by a fresh record,
+	// which is used, and by an expired one, which is refreshed.
+	for expires_at in ([]i64{0, 10}) {
+		replace_pair(t, s, "before", "read write", "before-access", 10)
+		attempt: Attempt
+		described: Summary
+		next, early, bst := attempt_begin(&attempt, s, a, &described)
+		testing.expect_value(t, bst, Status.Ok)
+		testing.expect_value(t, next, Next.Lock)
+		expect_nothing(t, early, described)
+		replace_pair(t, s, "after", "send", "after-access", expires_at)
+		testing.expect_value(t, attempt_lock(&attempt), Status.Ok)
+		got, fst := attempt_finish(&attempt)
+		testing.expect_value(t, fst, Status.Ok)
+		if expires_at == 0 {
+			expect_pair(t, got, described, "after", "send", "after-access", 1, 0)
+		} else {
+			expect_pair(t, got, described, "after", "send", "next-access", 2, 5000)
+		}
+		lease_destroy(&got)
+		summary_destroy(&described)
+		attempt_abandon(&attempt)
+	}
+	testing.expect_value(t, r.calls, calls + 1)
+
+	// A rejected generation is refreshed once and described as refreshed.
+	replace_pair(t, s, "rejected", "read", "rejected-access", 0)
+	a.rejected = 1
+	lease, sum, st = acquire_with_summary(s, a)
+	testing.expect_value(t, st, Status.Ok)
+	expect_pair(t, lease, sum, "rejected", "read", "next-access", 2, 5000)
+	lease_destroy(&lease)
+	summary_destroy(&sum)
+	testing.expect_value(t, r.calls, calls + 2)
+	a.rejected = 0
+
+	// Cancelled while waiting for the lock and by the refresh itself.
+	for waiting in ([]bool{true, false}) {
+		replace_pair(t, s, "cancel", "read", "cancel-access", 10)
+		c := a
+		if waiting {
+			c.cancelled = proc(_: rawptr) -> bool {return true}
+		} else {
+			r.result = .Cancelled
+		}
+		lease, sum, st = acquire_with_summary(s, c)
+		testing.expect_value(t, st, Status.Cancelled)
+		expect_nothing(t, lease, sum)
+		r.result = .Ok
+	}
+
+	// Every allocation of an immediate use and of a refresh refused in turn.
+	for expires_at in ([]i64{0, 10}) {
+		done := false
+		for at in 0 ..< 64 {
+			replace_pair(t, s, "memory", "read", "memory-access", expires_at)
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			refusal := Refused_At{backing = mem.tracking_allocator(&track), at = at}
+			{
+				context.allocator = mem.Allocator{refused_at, &refusal}
+				lease, sum, st = acquire_with_summary(s, a)
+				if refusal.hit {
+					testing.expectf(t, st != .Ok, "allocation %d refused and Ok", at)
+					expect_nothing(t, lease, sum)
+				} else {
+					testing.expect_value(t, st, Status.Ok)
+				}
+				lease_destroy(&lease)
+				summary_destroy(&sum)
+			}
+			testing.expectf(t, len(track.allocation_map) == 0, "allocation %d refused leaks", at)
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			if !refusal.hit {
+				done = true
+				break
+			}
+		}
+		testing.expect(t, done, "the refusals never ended")
+	}
 }
 
 // Two valid records of the first format with one account, state, generation and

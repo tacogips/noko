@@ -401,6 +401,72 @@ digest_orders_attachments_by_thread_message_and_part_regardless_of_arrival :: pr
 	defer collection_destroy(&plain)
 	testing.expect_value(t, commit_only(&plain, {item_of("A", "t1")}, "", nil), Status.Ok)
 	testing.expect(t, !strings.contains(digest(&plain, context.temp_allocator), "attachments"))
+	digest_is_whole_and_exactly_owned(t, &a, da)
+}
+
+// Each allocation of a digest refused in turn, in its scratch, intermediate and
+// result memory: no text and nothing held. A digest that is returned is as long
+// as its allocation, which a release by length relies on.
+@(private = "file")
+digest_is_whole_and_exactly_owned :: proc(t: ^testing.T, c: ^Collection, want: string) {
+	// 0: scratch (the orders), 1: the builder, 2: the result.
+	for memory in 0 ..< 3 {
+		done := false
+		refused := 0
+		for at in 0 ..< 64 {
+			track: mem.Tracking_Allocator
+			mem.tracking_allocator_init(&track, context.allocator)
+			defer mem.tracking_allocator_destroy(&track)
+			scratch: mem.Dynamic_Arena
+			mem.dynamic_arena_init(&scratch)
+			defer mem.dynamic_arena_destroy(&scratch)
+			temporary := mem.dynamic_arena_allocator(&scratch)
+			building := mem.tracking_allocator(&track)
+			result := mem.tracking_allocator(&track)
+			refusal := Refused_At{at = at}
+			switch memory {
+			case 0:
+				refusal.backing = temporary
+				temporary = refused_at(&refusal)
+			case 1:
+				refusal.backing = building
+				building = refused_at(&refusal)
+			case 2:
+				refusal.backing = result
+				result = refused_at(&refusal)
+			}
+			text: string
+			whole: bool
+			{
+				context.temp_allocator = temporary
+				context.allocator = building
+				text, whole = digest(c, result)
+			}
+			if refusal.hit {
+				refused += 1
+				testing.expectf(t, !whole && text == "", "memory %d allocation %d refused", memory, at)
+			} else {
+				testing.expect(t, whole)
+				testing.expect_value(t, text, want)
+				testing.expect_value(t, track.allocation_map[raw_data(text)].size, len(text))
+				delete(text, result)
+			}
+			testing.expect_value(t, len(track.bad_free_array), 0)
+			testing.expect_value(t, len(track.allocation_map), 0)
+			if !refusal.hit {
+				done = true
+				break
+			}
+		}
+		testing.expectf(t, done, "memory %d: the refusals never ended", memory)
+		switch memory {
+		// The row order, the threads of the attachments and their order.
+		case 0: testing.expect_value(t, refused, 3)
+		// The first bytes and at least one growth after them.
+		case 1: testing.expectf(t, refused >= 2, "the builder was refused %d times", refused)
+		case 2: testing.expect_value(t, refused, 1)
+		}
+	}
 }
 
 // The room to undo a page comes from scratch memory and is secured before the

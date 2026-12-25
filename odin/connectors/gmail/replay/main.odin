@@ -1,6 +1,7 @@
 // Replays Quint traces of odin/connectors/gmail/model.qnt through the public
 // production page decisions and a real private store. Expected values come
-// only from the trace. Each step runs page_admit, page_commit and store_commit,
+// only from the trace. Each step runs page_admit, page_commit and
+// store_commit_page,
 // then compares the in-memory collection and a fresh reload from the database
 // with the model. Run with RAVEN_RUN_DIR naming the private scratch directory.
 package main
@@ -10,6 +11,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:os"
 import "core:slice"
+import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import q "../../../../vendor/raven/quint-odin"
@@ -108,9 +110,58 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: Expected, err: q
 	return e, nil
 }
 
+// The parts joined into one string of a, or nothing without memory.
+join :: proc(parts: []string, a: mem.Allocator) -> (string, bool) {
+	text, err := strings.concatenate(parts, a)
+	return text, err == nil
+}
+
 // Model identifiers 1 to 4 become m1 to m4 and cursors become c1 to c4.
-msg_name :: proc(i: u64) -> string {return fmt.tprintf("m%d", i)}
-tok_name :: proc(i: u64) -> string {return "" if i == 0 else fmt.tprintf("c%d", i)}
+model_name :: proc(prefix: string, i: u64, a: mem.Allocator) -> (string, bool) {
+	number: [20]u8
+	return join({prefix, strconv.write_int(number[:], i64(i), 10)}, a)
+}
+
+page_destroy :: proc(pg: ^gm.Page, a: mem.Allocator) {
+	for it in pg.items {
+		delete(it.id, a)
+		delete(it.thread, a)
+		delete(it.snippet, a)
+	}
+	delete(pg.items, a)
+	delete(pg.cursor, a)
+	delete(pg.next, a)
+	pg^ = {}
+}
+
+// The page of one action, in the order of the trace with its repeats, so that
+// the production step sees what the trace lists. Whole, or nothing.
+page_build :: proc(action: Action, a: mem.Allocator) -> (gm.Page, bool) {
+	items, err := make([]gm.Item, len(action.ids), a)
+	if err != nil {return {}, false}
+	pg := gm.Page{gen = action.pgen, items = items}
+	ok := true
+	for id, i in action.ids {
+		it := &pg.items[i]
+		if ok {it.id, ok = model_name("m", id, a)}
+		if ok {it.thread, ok = model_name("t", id, a)}
+		if ok {it.snippet, ok = model_name("s", id, a)}
+	}
+	if ok && action.pcur != 0 {pg.cursor, ok = model_name("c", action.pcur, a)}
+	if ok && action.next != 0 {pg.next, ok = model_name("c", action.next, a)}
+	if !ok {
+		page_destroy(&pg, a)
+		return {}, false
+	}
+	return pg, true
+}
+
+// What a step makes of a store commit. An uncertain page may or may not be
+// durable, so the replay ends before it uses the store or the collection again.
+commit_status :: proc(st: gm.Status, uncertain: bool) -> (status: string, go_on: bool) {
+	if uncertain {return "", false}
+	return "Ok" if st == .Ok else "Storage", true
+}
 index_of :: proc(s: string) -> u64 {
 	if len(s) < 2 {return 0}
 	return u64(s[1] - '0')
@@ -179,13 +230,30 @@ clone_obs :: proc(o: Obs, a: mem.Allocator) -> (c: Obs, ok: bool) {
 	return c, true
 }
 
+// Makes the private folder of one run and names its database. Every copy comes
+// from s.alloc and is checked before it is used.
 scratch :: proc(s: ^Replay_State) -> bool {
 	base := posix.getenv("RAVEN_RUN_DIR")
 	if base == nil || len(string(base)) == 0 {return false}
 	directories += 1
-	s.root = strings.clone(fmt.tprintf("%s/gm-replay.%d.%d", string(base), posix.getpid(), directories))
-	if posix.mkdir(strings.clone_to_cstring(s.root, context.temp_allocator), transmute(posix.mode_t)u16(0o700)) != .OK {return false}
-	s.path = strings.clone(fmt.tprintf("%s/gmail.db", s.root))
+	pid, number: [20]u8
+	root, rok := join({
+		string(base),
+		"/gm-replay.",
+		strconv.write_int(pid[:], i64(posix.getpid()), 10),
+		".",
+		strconv.write_int(number[:], i64(directories), 10),
+	}, s.alloc)
+	if !rok {return false}
+	s.root = root
+	name, err := strings.clone_to_cstring(s.root, s.alloc)
+	if err != nil {return false}
+	made := posix.mkdir(name, transmute(posix.mode_t)u16(0o700)) == .OK
+	delete(name, s.alloc)
+	if !made {return false}
+	path, pok := join({s.root, "/gmail.db"}, s.alloc)
+	if !pok {return false}
+	s.path = path
 	return true
 }
 
@@ -198,16 +266,14 @@ reload :: proc(s: ^Replay_State) -> bool {
 	return true
 }
 
-apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
-	if a.op != "init" {return false}
-	runs += 1
-	cleanup(s)
-	s^ = {}
-	s.alloc = context.allocator
+// The run of one trace from nothing. The scratch names and the key are checked
+// before the database is opened or a head created.
+init_run :: proc(s: ^Replay_State) -> bool {
 	if !scratch(s) {return false}
 	req, pst := gm.parse({"collect", "--account", "acct1", "--q", "x"})
 	if pst != .Ok {return false}
-	s.key = strings.clone(gm.collection_key("p1", req, context.temp_allocator))
+	s.key = gm.collection_key("p1", req, s.alloc)
+	if s.key == "" {return false}
 	st, ost := gm.store_open(s.path, true)
 	if ost != .Ok {return false}
 	s.store, s.open = st, true
@@ -217,6 +283,20 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 	s.cur = observe(&s.c, s.alloc) or_return
 	s.durable = clone_obs(s.cur, s.alloc) or_return
 	s.prev = clone_obs(s.cur, s.alloc) or_return
+	return true
+}
+
+// A failed start releases what it had got.
+apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
+	if a.op != "init" {return false}
+	runs += 1
+	cleanup(s)
+	s^ = {}
+	s.alloc = context.allocator
+	if !init_run(s) {
+		cleanup(s)
+		return false
+	}
 	return true
 }
 
@@ -247,16 +327,14 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		ast := gm.page_admit(&s.c, admit_auth, a.cancel == 1)
 		s.status = status_text(ast)
 		if ast == .Ok {
-			items := make([dynamic]gm.Item, 0, len(a.ids), context.temp_allocator)
-			for id in a.ids {
-				append(&items, gm.Item{msg_name(id), fmt.tprintf("t%d", id), fmt.tprintf("s%d", id)})
-			}
-			pg := gm.Page{gen = a.pgen, cursor = tok_name(a.pcur), items = items[:], next = tok_name(a.next)}
+			pg := page_build(a, s.alloc) or_return
+			defer page_destroy(&pg, s.alloc)
 			before := s.c.gen
 			cst := gm.page_commit(&s.c, pg, commit_auth, a.cancel == 2)
 			s.status = status_text(cst)
 			if cst == .Ok {
-				if gm.store_commit(&s.store, s.key, before, pg, &s.c) != .Ok {s.status = "Storage"}
+				wrote, uncertain := gm.store_commit_page(&s.store, s.key, before, pg, &s.c)
+				s.status = commit_status(wrote, uncertain) or_return
 			}
 		}
 	} else {
@@ -300,9 +378,9 @@ cleanup :: proc(s: ^Replay_State) {
 	obs_destroy(&s.prev, s.alloc)
 	if s.loaded {gm.collection_destroy(&s.c)}
 	if s.open {gm.store_close(&s.store)}
-	delete(s.root)
-	delete(s.path)
-	delete(s.key)
+	delete(s.root, s.alloc)
+	delete(s.path, s.alloc)
+	delete(s.key, s.alloc)
 	s.loaded, s.open = false, false
 	s.root, s.path, s.key = "", "", ""
 }
@@ -367,7 +445,117 @@ ownership_test :: proc() -> bool {
 	return ok && len(track.allocation_map) == 0 && len(track.bad_free_array) == 0
 }
 
+// Refuses one allocation, the one with index at, and passes every other one on.
+Refusal :: struct {
+	backing:  mem.Allocator,
+	at, seen: int,
+	hit:      bool,
+}
+
+refusing_alloc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refusal)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 {
+			r.seen += 1
+			if r.seen - 1 == r.at {
+				r.hit = true
+				return nil, .Out_Of_Memory
+			}
+		}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The setup allocations that come before the database is opened: the folder
+// name, its C form, the database path and the key.
+SETUP_ALLOCATIONS :: 4
+
+// Refuses each allocation of a start in turn. A refused name or key starts
+// nothing, and no refusal leaves a block behind.
+setup_test :: proc() -> bool {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	tracked := mem.tracking_allocator(&track)
+	defer free_all(context.temp_allocator)
+	base := string(posix.getenv("RAVEN_RUN_DIR"))
+	for at in 0 ..< 64 {
+		refusal := Refusal{backing = tracked, at = at}
+		context.allocator = mem.Allocator{refusing_alloc, &refusal}
+		s: Replay_State
+		started := apply_init(&s, Action{op = "init"})
+		opened := s.open
+		cleanup(&s)
+		context.allocator = tracked
+		if len(track.allocation_map) != 0 || len(track.bad_free_array) != 0 {return false}
+		if started {return !refusal.hit && at >= SETUP_ALLOCATIONS}
+		if !refusal.hit || opened {return false}
+		if at < SETUP_ALLOCATIONS {
+			folder := fmt.tprintf("%s/gm-replay.%d.%d", base, posix.getpid(), directories)
+			// The folder is made after its two names, the database never.
+			if os.exists(folder) != (at >= 2) || os.exists(fmt.tprintf("%s/gmail.db", folder)) {return false}
+		}
+	}
+	return false
+}
+
+// A page keeps the repeats of the trace, and a refusal of any of its
+// allocations gives no page, commits nothing and leaves no block behind.
+page_test :: proc() -> bool {
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	tracked := mem.tracking_allocator(&track)
+	context.allocator = tracked
+	defer free_all(context.temp_allocator)
+	ids := [?]u64{2, 1, 2}
+	action := Action{op = "page", ids = ids[:], next = 1}
+	counting := Refusal{backing = tracked, at = -1}
+	pg, ok := page_build(action, mem.Allocator{refusing_alloc, &counting})
+	if !ok || len(pg.items) != 3 || pg.gen != 0 || pg.cursor != "" || pg.next != "c1" {return false}
+	want := [?]gm.Item{{"m2", "t2", "s2"}, {"m1", "t1", "s1"}, {"m2", "t2", "s2"}}
+	for it, i in pg.items {
+		if it != want[i] {return false}
+	}
+	page_destroy(&pg, mem.Allocator{refusing_alloc, &counting})
+	// The items, three texts for each and the next cursor.
+	if counting.seen != 11 || len(track.allocation_map) != 0 {return false}
+
+	s: Replay_State
+	if !apply_init(&s, Action{op = "init"}) {return false}
+	defer cleanup(&s)
+	held := len(track.allocation_map)
+	for at in 0 ..< counting.seen {
+		refusal := Refusal{backing = tracked, at = at}
+		s.alloc = mem.Allocator{refusing_alloc, &refusal}
+		stepped := apply_step(&s, action)
+		s.alloc = tracked
+		if stepped || !refusal.hit || len(track.allocation_map) != held {return false}
+		d, found, st := gm.store_load(&s.store, s.key, context.allocator)
+		if !found || st != .Ok {return false}
+		unmoved := d.gen == 0 && len(d.rows) == 0
+		gm.collection_destroy(&d)
+		if !unmoved {return false}
+	}
+	return len(track.bad_free_array) == 0
+}
+
+// An uncertain commit ends the replay, whatever status came with it.
+commit_status_test :: proc() -> bool {
+	for st in ([]gm.Status{.Ok, .Storage}) {
+		if _, go_on := commit_status(st, true); go_on {return false}
+	}
+	ok, first := commit_status(.Ok, false)
+	stale, second := commit_status(.Stale, false)
+	return first && second && ok == "Ok" && stale == "Storage"
+}
+
 main :: proc() {
+	if !setup_test() || !page_test() || !commit_status_test() {
+		fmt.eprintln("gmail replay: the setup check failed (it needs RAVEN_RUN_DIR)")
+		os.exit(1)
+	}
 	if !decoder_test() || !ownership_test() {
 		fmt.eprintln("gmail replay: the ownership check failed (it needs RAVEN_RUN_DIR)")
 		os.exit(1)

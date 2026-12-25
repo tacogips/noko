@@ -1,6 +1,8 @@
 #+test
 package gmail
 
+import "core:mem"
+import "core:slice"
 import "core:strings"
 import "core:testing"
 
@@ -177,6 +179,66 @@ admit_checks_nested_and_store_authority :: proc(t: ^testing.T) {
 	nested := [?]Grant{grant(.Collect), grant(.Messages_List, 5), grant(.Message_Get)}
 	xctx := Context{principal = "p1", grants = nested[:], now = 5}
 	testing.expect_value(t, admit(&xctx, req, true), Status.Denied)
+	collection_grants_are_one_policy(t)
+}
+
+// Each grant of a collection omitted, duplicated and expired refuses its
+// admission. The three grants together give no standalone nested read. The
+// Darwin host test checks that nothing is sent or made then.
+@(private = "file")
+collection_grants_are_one_policy :: proc(t: ^testing.T) {
+	Row :: struct {
+		op:   Operation,
+		want: []Operation,
+	}
+	for row in ([]Row{
+		{.Collect, {.Collect, .Messages_List, .Message_Get}},
+		{.Resume, {.Resume, .Messages_List, .Message_Get}},
+		{.Message_Get, {.Message_Get}},
+		{.Profile, {.Profile}},
+		{.Attachment_Get, {.Attachment_Get}},
+		{.Digest, {.Digest}},
+	}) {
+		storage: [3]Operation
+		got := required_grants(row.op, &storage)
+		testing.expectf(t, slice.equal(got, row.want), "%v needs %v", row.op, got)
+	}
+	for command in ([]string{"collect", "resume"}) {
+		req, pst := parse({command, "--account", "acct1", "--q", "x"})
+		testing.expect_value(t, pst, Status.Ok)
+		full := [3]Grant{grant(req.op), grant(.Messages_List), grant(.Message_Get)}
+		fctx := Context{principal = "p1", grants = full[:], now = 10}
+		testing.expect_value(t, authority_of(&fctx, req), Authority.Granted)
+		for i in 0 ..< 3 {
+			omitted: [2]Grant
+			n := 0
+			for g, j in full {
+				if j == i {continue}
+				omitted[n] = g
+				n += 1
+			}
+			duplicate := [4]Grant{full[0], full[1], full[2], full[i]}
+			stale := full
+			stale[i].expires = 10
+			Bad :: struct {
+				grants: []Grant,
+				want:   Authority,
+			}
+			for bad in ([]Bad{{omitted[:], .Denied}, {duplicate[:], .Denied}, {stale[:], .Expired}}) {
+				ctx := Context{principal = "p1", grants = bad.grants, now = 10}
+				testing.expect_value(t, authority_of(&ctx, req), bad.want)
+				testing.expect_value(t, admit(&ctx, req, true), Status.Denied)
+			}
+		}
+		for args in ([][]string{
+			{"profile", "--account", "acct1"},
+			{"attachment", "get", "--account", "acct1", "--message", "m1", "--id", "a1"},
+		}) {
+			standalone, ast := parse(args)
+			testing.expect_value(t, ast, Status.Ok)
+			testing.expect_value(t, admit(&fctx, standalone, true), Status.Denied)
+		}
+	}
 }
 
 @(test)
@@ -397,6 +459,128 @@ list_projection_checks_tokens_and_counts :: proc(t: ^testing.T) {
 	}
 }
 
+// Refuses one allocation, the one with index at, and passes every other one on.
+@(private)
+Refused_At :: struct {
+	backing:  mem.Allocator,
+	at, seen: int,
+	hit:      bool,
+}
+
+@(private)
+refused_at :: proc(r: ^Refused_At) -> mem.Allocator {
+	return {refused_at_proc, r}
+}
+
+@(private = "file")
+refused_at_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refused_At)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 {
+			r.seen += 1
+			if r.seen - 1 == r.at {
+				r.hit = true
+				return nil, .Out_Of_Memory
+			}
+		}
+	}
+	return r.backing.procedure(r.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A stream that takes what each step says; after the steps, everything.
+@(private = "file")
+Stream :: struct {
+	steps: []struct {
+		n:      int,
+		result: Write_Result,
+	},
+	at:    int,
+	taken: [64]u8,
+	len:   int,
+}
+
+@(private = "file")
+stream_write :: proc(ctx: rawptr, data: []u8) -> (int, Write_Result) {
+	s := (^Stream)(ctx)
+	n, result := len(data), Write_Result.Wrote
+	if s.at < len(s.steps) {
+		n, result = s.steps[s.at].n, s.steps[s.at].result
+		s.at += 1
+	}
+	if result == .Wrote && n > 0 && n <= len(data) {s.len += copy(s.taken[s.len:], data[:n])}
+	return n, result
+}
+
+// Short writes and interruptions arrive once and whole; a failure and no
+// progress end the delivery.
+@(private = "file")
+check_delivery :: proc(t: ^testing.T) {
+	Step :: type_of(Stream{}.steps[0])
+	Row :: struct {
+		steps: []Step,
+		want:  bool,
+		taken: string,
+	}
+	for row in ([]Row{
+		{{}, true, "abcdefgh\n"},
+		{{{3, .Wrote}, {0, .Interrupted}, {1, .Wrote}}, true, "abcdefgh\n"},
+		{{{3, .Wrote}, {0, .Failed}}, false, "abc"},
+		{{{3, .Wrote}, {0, .Wrote}}, false, "abc"},
+		{{{100, .Wrote}}, false, ""},
+		{{{-1, .Wrote}}, false, ""},
+	}) {
+		stream := Stream{steps = row.steps}
+		testing.expect_value(t, deliver({stream_write, &stream}, "abcdefgh\n"), row.want)
+		testing.expect_value(t, string(stream.taken[:stream.len]), row.taken)
+	}
+}
+
+// A line with escapes is published whole, after what was there, or not at all.
+@(private = "file")
+check_whole_lines :: proc(t: ^testing.T) {
+	write :: proc(b: ^strings.Builder) {
+		strings.write_string(b, "{\"data\":")
+		for _ in 0 ..< 40 {write_json_string(b, "q\"\\\n\x01 and more text")}
+		strings.write_string(b, "}\n")
+	}
+	plain := strings.builder_make(context.temp_allocator)
+	write(&plain)
+	want := strings.concatenate({"kept|", strings.to_string(plain)}, context.temp_allocator)
+	done := false
+	for at in 0 ..< 64 {
+		refusal := Refused_At{backing = context.allocator, at = at}
+		out := strings.builder_make(context.allocator)
+		defer strings.builder_destroy(&out)
+		strings.write_string(&out, "kept|")
+		line: Output
+		testing.expect(t, output_init(&line, refused_at(&refusal)))
+		defer output_destroy(&line)
+		write(&line.text)
+		committed := output_commit(&line, &out)
+		testing.expect_value(t, committed, !refusal.hit)
+		testing.expect_value(t, strings.to_string(out), "kept|" if refusal.hit else want)
+		if !refusal.hit {
+			done = true
+			break
+		}
+	}
+	testing.expect(t, done, "the refusals never ended")
+
+	// A destination that cannot grow takes nothing of a line that does not fit.
+	room: [12]u8
+	full := strings.builder_from_bytes(room[:])
+	strings.write_string(&full, "kept|")
+	line: Output
+	testing.expect(t, output_init(&line))
+	defer output_destroy(&line)
+	strings.write_string(&line.text, "longer than what is left")
+	testing.expect(t, !output_commit(&line, &full))
+	testing.expect_value(t, strings.to_string(full), "kept|")
+	testing.expect_value(t, write_failure(&full, .Storage), 5)
+	testing.expect_value(t, strings.to_string(full), "kept|")
+}
+
 @(private)
 items :: proc(ids: ..string) -> []Item {
 	out := make([]Item, len(ids), context.temp_allocator)
@@ -521,6 +705,8 @@ text_summary_follows_the_reference_bounds :: proc(t: ^testing.T) {
 
 @(test)
 shipping_status_codes_are_distinct :: proc(t: ^testing.T) {
+	check_delivery(t)
+	check_whole_lines(t)
 	testing.expect_value(t, exit_code(.Ok), 0)
 	testing.expect_value(t, exit_code(.Missing), 2)
 	testing.expect_value(t, exit_code(.Invalid), 2)

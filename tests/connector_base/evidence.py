@@ -152,7 +152,8 @@ def teardown(processes, servers, limit):
         except Exception as e:
             errors.append(e)
             for pipe in (process.stdout, process.stderr):
-                attempt(pipe.close)
+                if pipe:  # a case can give the child a descriptor of its own
+                    attempt(pipe.close)
             attempt(lambda: stop(process))
             if process.returncode is None:
                 attempt(lambda: process.wait(timeout=limit))

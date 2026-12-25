@@ -83,6 +83,9 @@ Reason :: enum u8 {
 	File_Exists,
 	File_Failed,
 	File_Unsynced, // the file is complete, but its folder entry may not be durable
+	// The read, save or collection finished, but its answer could not be put
+	// together.
+	Answer_Lost,
 }
 
 Grant :: struct {
@@ -213,9 +216,7 @@ valid_attachment_id :: proc(s: string) -> bool {
 
 // {"ok":false,"status":"..."} and the exit code of the status.
 write_failure :: proc(b: ^strings.Builder, st: Status) -> int {
-	strings.write_string(b, "{\"ok\":false,\"status\":\"")
-	strings.write_string(b, status_name(st))
-	strings.write_string(b, "\"}\n")
+	write_whole(b, "{\"ok\":false,\"status\":\"", status_name(st), "\"}\n")
 	return exit_code(st)
 }
 
@@ -380,25 +381,37 @@ find_grant :: proc(ctx: ^Context, account: string, op: Operation) -> (g: Grant, 
 	return g, .Ok
 }
 
-// authority_of checks the exact operation grant, the readonly scope, store
-// authority and the trusted time for the operation and its nested reads. A
-// missing, duplicate or insufficient grant is Denied. Time at or after expiry
-// is Expired. Denied wins over Expired.
+// The one grant policy. A host builds its grants from required_grants and
+// authority_of admits by it, so the two cannot differ.
+//
+//   operation        grants it needs          what each one authorizes
+//   collect, resume  the operation itself     the local store, and the profile
+//                                             read that binds the mailbox
+//                    messages list            the page reads
+//                    message get              the detail reads, and the download
+//                                             of a planned text part
+//   any other        the operation itself     its own reads
+//
+// The mailbox binding and the planned text downloads are the only nested reads,
+// and only a collection makes them. These grants confer no standalone read: a
+// profile or an attachment get needs a grant of its own.
+required_grants :: proc(op: Operation, out: ^[3]Operation) -> []Operation {
+	out[0] = op
+	if !writes_store(op) {return out[:1]}
+	out[1] = .Messages_List
+	out[2] = .Message_Get
+	return out[:]
+}
+
+// authority_of checks every grant of required_grants, the readonly scope, store
+// authority and the trusted time. A missing, duplicate or insufficient grant is
+// Denied. Time at or after expiry is Expired. Denied wins over Expired.
 authority_of :: proc(ctx: ^Context, req: Request) -> Authority {
 	if ctx == nil || len(ctx.principal) == 0 {return .Denied}
-	needed: [3]Operation
-	n := 0
-	needed[n] = req.op
-	n += 1
-	if req.op == .Collect || req.op == .Resume {
-		needed[n] = .Messages_List
-		n += 1
-		needed[n] = .Message_Get
-		n += 1
-	}
+	storage: [3]Operation
 	expired := false
-	for i in 0 ..< n {
-		g, st := find_grant(ctx, req.account, needed[i])
+	for op, i in required_grants(req.op, &storage) {
+		g, st := find_grant(ctx, req.account, op)
 		if st != .Ok || !g.readonly {return .Denied}
 		if i == 0 {
 			if writes_store(req.op) && !g.store_write {return .Denied}

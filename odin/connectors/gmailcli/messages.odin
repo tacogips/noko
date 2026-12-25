@@ -44,6 +44,13 @@ explain :: proc(b: ^strings.Builder, st: gmail.Status, signin: google.Status, re
 		strings.write_string(&text, "This search was collected before. Use resume or digest, or change --q, for example with after:2026/12/01.")
 	case reason == .Not_Collected:
 		strings.write_string(&text, "This search was not collected yet. Use collect.")
+	case reason == .Answer_Lost && req.save != "":
+		write_quoted(&text, req.save)
+		strings.write_string(&text, " was written, but the answer could not be put together.")
+	case reason == .Answer_Lost && collecting:
+		strings.write_string(&text, "The collection finished and is kept, but its report was lost. Use digest.")
+	case reason == .Answer_Lost:
+		strings.write_string(&text, "The answer could not be put together. Nothing was changed.")
 	case reason == .File_Exists:
 		write_quoted(&text, req.save)
 		strings.write_string(&text, " exists already. Nothing was changed.")

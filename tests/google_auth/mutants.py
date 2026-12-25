@@ -216,6 +216,91 @@ def grant_stub():
                 raise RuntimeError("grant stub: a refused form got an answer from " + case.__name__)
 
 
+def private_stub():
+    """A wrong exit, a missing or broken error line, another timeout wording and
+    output that is no text fail at their labels, without the state that the
+    output holds, in the traceback and the report too. Matching output passes.
+    No process, file or socket is used."""
+    state = "canary-state"
+    printed = f"https://accounts.google.com/o/oauth2/v2/auth?state={state}\n".encode()
+    good = b'{"error":{"code":"TIMEOUT","message":"No answer arrived in time."}}\n'
+    other = b'{"error":{"code":"TIMEOUT","message":"canary-state"}}\n'
+
+    class Stub(check.Case):
+        def __init__(self, code, err):
+            self.code_of_child, self.err = code, err
+            self.processes, self.servers, self.output, self.dir = [], [], b"", evidence.NullDir()
+            self.run = types.SimpleNamespace(noko="noko")
+            self.refused_form = threading.Event()
+
+        def child(self):
+            process = types.SimpleNamespace(communicate=lambda timeout: (b"", self.err),
+                                            returncode=self.code_of_child)
+            self.processes.append(process)
+            return process
+
+    def one_shot(c):
+        check.shipped_run(c, {}, ["auth"], 5)
+
+    def sign_in_end(c):
+        url = types.SimpleNamespace(state=state, port=1)
+        check.ended_sign_in(c, c.child(), url, 5)
+
+    def driver_end(c):
+        c.finish(c.child(), 5)
+
+    def line(c):
+        check.error_of(c.err.decode())
+
+    def wording(c):
+        check.timeout_wording(c.err.decode())
+
+    real_subprocess, real_refused = check.subprocess, check.refused
+    current = None
+
+    def answer(*args, **values):
+        return types.SimpleNamespace(returncode=current.code_of_child, stdout=b"", stderr=current.err)
+
+    def made(code, err):
+        """A make() whose case also is the child that subprocess.run answers for."""
+        def build(name):
+            nonlocal current
+            current = Stub(code, err)
+            return current
+        return build
+
+    def passes(case, err):
+        evidence.expect("matching output", evidence.run([case], made(5, err), lambda *_, **__: None), {})
+
+    def fails(case, label, code, err, more=()):
+        evidence.private_failure(case, made(code, err), label, ("canary", *more))
+
+    # The stubs have no directory to scan.
+    Stub.scan = lambda self: None
+    check.subprocess = types.SimpleNamespace(run=answer, DEVNULL=subprocess.DEVNULL)
+    check.refused = lambda port: True
+    try:
+        for case, err in ((one_shot, good), (sign_in_end, b"ended\n"), (driver_end, good), (line, good),
+                          (wording, good)):
+            passes(case, err)
+        for case in (one_shot, sign_in_end, driver_end):
+            fails(case, "exit", 1, printed)
+        # A wrong exit is judged before what was printed again.
+        for err in (printed + other, printed + printed + good):
+            fails(sign_in_end, "exit", 1, err)
+        fails(sign_in_end, "the state was printed again", 5, printed)
+        for label, err in (("one error line", printed), ("one error line", printed + good + good),
+                           ("one error line", b'{"errors":"canary-state"}\n' + printed),
+                           ("error line", printed + b'{"error" canary-state\n')):
+            fails(line, label, 5, err)
+        fails(wording, "timeout wording", 5, printed + other)
+        for case in (one_shot, driver_end):
+            fails(case, "output is not text", 5, printed + b"\xff",
+                  ("codec can't decode", "UnicodeDecodeError"))
+    finally:
+        check.subprocess, check.refused = real_subprocess, real_refused
+
+
 def lifecycle_stub():
     """Case.start and close against stubbed children and servers."""
     class Stub(check.Case):
@@ -329,6 +414,7 @@ def main():
     grant_stub()
     lifecycle_stub()
     url_stub()
+    private_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

@@ -123,6 +123,7 @@ find_attachment :: proc(c: ^Collection, message, key: string) -> (index: int, fo
 }
 
 // Insert one clone unless the pair is present. The first one stays.
+@(private)
 attachment_insert :: proc(c: ^Collection, a: Attachment) -> (added: bool, ok: bool) {
 	at, found := find_attachment(c, a.message, a.key)
 	if found {return false, true}
@@ -138,6 +139,7 @@ attachment_insert :: proc(c: ^Collection, a: Attachment) -> (added: bool, ok: bo
 }
 
 // Remove every attachment of one message. Used to undo a refused page.
+@(private)
 remove_message_attachments :: proc(c: ^Collection, message: string) {
 	at, _ := find_attachment(c, message, "")
 	for at < len(c.attachments) && c.attachments[at].message == message {
@@ -160,6 +162,7 @@ find_row :: proc(c: ^Collection, id: string) -> (index: int, found: bool) {
 
 // Insert one projection unless the id is present. The first one stays.
 // Returns false only when memory is short or the insert would clone nothing.
+@(private)
 row_insert :: proc(c: ^Collection, it: Item) -> (added: bool, ok: bool) {
 	at, found := find_row(c, it.id)
 	if found && MUTANT != "dup_insert" {return false, true}
@@ -356,10 +359,13 @@ rollback_rows :: proc(c: ^Collection, added: []string, before: int) {
 }
 
 // digest renders the committed snapshot as stable JSON. Order is bytewise by
-// thread, then message id. It excludes clocks, cursors and arrival order.
-digest :: proc(c: ^Collection, allocator: mem.Allocator) -> string {
-	order := make([dynamic]int, 0, len(c.rows), context.temp_allocator)
-	for _, i in c.rows {append(&order, i)}
+// thread, then message id. It excludes clocks, cursors and arrival order. The
+// text is exactly as long as its allocation from allocator, which the caller
+// frees. It is "" and ok false when any part had no memory.
+digest :: proc(c: ^Collection, allocator: mem.Allocator) -> (text: string, ok: bool) #optional_ok {
+	order, oerr := make([]int, len(c.rows), context.temp_allocator)
+	if oerr != nil {return "", false}
+	for &slot, i in order {slot = i}
 	// Insertion sort keeps the tiny dependency surface and is stable.
 	for i in 1 ..< len(order) {
 		x := order[i]
@@ -370,7 +376,10 @@ digest :: proc(c: ^Collection, allocator: mem.Allocator) -> string {
 		}
 		order[j] = x
 	}
-	b := strings.builder_make(allocator)
+	line: Output
+	if !output_init(&line) {return "", false}
+	defer output_destroy(&line)
+	b := &line.text
 	threads := 0
 	last := ""
 	for i, k in order {
@@ -378,35 +387,39 @@ digest :: proc(c: ^Collection, allocator: mem.Allocator) -> string {
 		if k == 0 || r.thread != last {threads += 1}
 		last = r.thread
 	}
-	strings.write_string(&b, "{\"threads\":")
-	strings.write_int(&b, threads)
-	strings.write_string(&b, ",\"messages\":")
-	strings.write_int(&b, len(c.rows))
-	strings.write_string(&b, ",\"complete\":")
-	strings.write_string(&b, "true" if c.done else "false")
-	strings.write_string(&b, ",\"items\":[")
+	strings.write_string(b, "{\"threads\":")
+	strings.write_int(b, threads)
+	strings.write_string(b, ",\"messages\":")
+	strings.write_int(b, len(c.rows))
+	strings.write_string(b, ",\"complete\":")
+	strings.write_string(b, "true" if c.done else "false")
+	strings.write_string(b, ",\"items\":[")
 	for i, k in order {
-		if k > 0 {strings.write_byte(&b, ',')}
+		if k > 0 {strings.write_byte(b, ',')}
 		r := c.rows[i]
-		message_json(&b, Message{r.id, r.thread, r.snippet})
+		message_json(b, Message{r.id, r.thread, r.snippet})
 	}
-	strings.write_byte(&b, ']')
-	if len(c.attachments) > 0 {write_attachments(&b, c)}
-	strings.write_byte(&b, '}')
-	return strings.to_string(b)
+	strings.write_byte(b, ']')
+	if len(c.attachments) > 0 && !write_attachments(b, c) {return "", false}
+	strings.write_byte(b, '}')
+	if line.short {return "", false}
+	owned, err := strings.clone(strings.to_string(line.text), allocator)
+	if err != nil {return "", false}
+	return owned, true
 }
 
 // Attachment projections in bytewise thread, message and part order. A
 // collection without attachments writes nothing here, so its bytes are as
-// before.
+// before. False, with nothing written, without memory for the order.
 @(private)
-write_attachments :: proc(b: ^strings.Builder, c: ^Collection) {
-	threads := make([]string, len(c.attachments), context.temp_allocator)
-	order := make([dynamic]int, 0, len(c.attachments), context.temp_allocator)
+write_attachments :: proc(b: ^strings.Builder, c: ^Collection) -> bool {
+	threads, terr := make([]string, len(c.attachments), context.temp_allocator)
+	order, oerr := make([]int, len(c.attachments), context.temp_allocator)
+	if terr != nil || oerr != nil {return false}
 	for a, i in c.attachments {
 		at, found := find_row(c, a.message)
 		threads[i] = c.rows[at].thread if found else ""
-		append(&order, i)
+		order[i] = i
 	}
 	less :: proc(c: ^Collection, threads: []string, x, y: int) -> bool {
 		a, o := c.attachments[x], c.attachments[y]
@@ -454,6 +467,7 @@ write_attachments :: proc(b: ^strings.Builder, c: ^Collection) {
 		strings.write_byte(b, '}')
 	}
 	strings.write_byte(b, ']')
+	return true
 }
 
 @(private)

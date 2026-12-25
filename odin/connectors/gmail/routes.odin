@@ -475,19 +475,36 @@ project_threads :: proc(body: []u8, max_items: int, out: ^strings.Builder) -> St
 	return .Ok
 }
 
-// reason_of_body names why the provider refused. It searches for fixed words;
-// the body is never printed or kept.
+// reason_of_body names why the provider refused. Only the exact reason words of
+// error.errors[] and error.details[] count, so prose that quotes a word does
+// not. A body that is over the cap or not sound JSON names no reason. The body
+// is never printed or kept.
 reason_of_body :: proc(status: int, body: []u8) -> Reason {
 	if status == 429 {return .Rate}
-	text := string(body)
-	for word in ([]string{"rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded"}) {
-		if strings.contains(text, word) {return .Rate}
+	value, o, ok := parse_object(body, MAX_ERROR_BODY, context.temp_allocator)
+	if !ok {return .None}
+	defer json.destroy_value(value, context.temp_allocator)
+	error, is_obj := o["error"].(json.Object)
+	if !is_obj {return .None}
+	found: bit_set[Reason]
+	for name in ([]string{"errors", "details"}) {
+		list, _ := error[name].(json.Array)
+		for item in list {
+			entry, _ := item.(json.Object)
+			word, _ := string_field(entry, "reason")
+			switch word {
+			case "rateLimitExceeded", "userRateLimitExceeded", "dailyLimitExceeded", "quotaExceeded":
+				found += {.Rate}
+			case "accessNotConfigured", "SERVICE_DISABLED":
+				found += {.Api_Disabled}
+			case "insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT":
+				found += {.Scope}
+			}
+		}
 	}
-	for word in ([]string{"accessNotConfigured", "SERVICE_DISABLED"}) {
-		if strings.contains(text, word) {return .Api_Disabled}
-	}
-	for word in ([]string{"insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT"}) {
-		if strings.contains(text, word) {return .Scope}
+	// A limit is named before a disabled API, and that before a missing scope.
+	for reason in ([]Reason{.Rate, .Api_Disabled, .Scope}) {
+		if reason in found {return reason}
 	}
 	return .None
 }

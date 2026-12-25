@@ -30,7 +30,7 @@ from urllib.parse import parse_qsl, quote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import (Mismatch, arguments, collect, credit, equal, exited, form_pairs, hand, report, require,  # noqa: E402
+from evidence import (Abnormal, Mismatch, arguments, collect, credit, equal, form_pairs, hand, report, require,  # noqa: E402
                       run_suite, same, select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
@@ -195,8 +195,8 @@ class Case:
         self.code = process.returncode
         self.require_forms()
         if code is not None:
-            exited(process.returncode, code, out + err)
-        return out.decode(), err.decode()
+            exit_is(process.returncode, code)
+        return private_text(out), private_text(err)
 
     def require_forms(self):
         require(not self.refused_form.is_set(), "token form")
@@ -298,10 +298,54 @@ class Case:
             require(state.encode() not in everything, "the state reached output or a file")
 
 
+# What a program under test wrote can hold the state of a sign-in, so these
+# fail at fixed labels and quote none of it.
+
+def exit_is(got, want):
+    """A signal observes nothing; another status is a mismatch."""
+    if got < 0:
+        raise Abnormal("exit by a signal")
+    require(got == want, "exit")
+
+
+def private_text(data):
+    """data as strict UTF-8; the decoder's error would quote a byte of it."""
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Mismatch("output is not text") from None
+
+
 def error_of(err):
-    line = [x for x in err.splitlines() if x.startswith('{"error"')]
-    require(len(line) == 1, "one error line: " + err)
-    return json.loads(line[0])["error"]
+    lines = [x for x in err.splitlines() if x.startswith('{"error"')]
+    require(len(lines) == 1, "one error line")
+    try:
+        return json.loads(lines[0])["error"]
+    except (ValueError, KeyError):
+        raise Mismatch("error line") from None
+
+
+def timeout_wording(err):
+    require("in time" in error_of(err)["message"], "timeout wording")
+
+
+def shipped_run(c, env, args, code):
+    """One run of the shipped noko that ends by itself."""
+    result = subprocess.run([str(c.run.noko), "google", *args], cwd=c.dir, env=env, stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=PROCESS_LIMIT)
+    c.output += result.stdout + result.stderr
+    exit_is(result.returncode, code)
+    return private_text(result.stdout), private_text(result.stderr)
+
+
+def ended_sign_in(c, process, url, code):
+    """The end of a sign-in of the shipped noko, whose URL line was read."""
+    out, err = collect(c.processes, process, PROCESS_LIMIT)
+    exit_is(process.returncode, code)
+    require(url.state.encode() not in out + err, "the state was printed again")
+    c.output += out + err
+    require(refused(url.port), "listener after the end")
+    return private_text(err)
 
 
 # Cases.
@@ -477,7 +521,7 @@ def partial_grant(c):
             credit(c.code == 6, {"partial_grant/docs-refused/stored-as-asked": lambda: c.code == 0
                    and (result["status"], result["missing"]) == ("ok", [])
                    and c.summary(account) == ("active", 2, joined(*held, DOCS_SCOPE))}, label + ": partial")
-        exited(c.code, 6, (out + err).encode())
+        exit_is(c.code, 6)
         equal((result["status"], result["missing"]), ("partial", missing), label)
         equal(c.summary(account), ("active", 2, joined(*granted)), label + ": record")
         require(f"noko google auth login --account {account} --service {missing[0]}" in err, label + ": " + err)
@@ -632,7 +676,7 @@ def refresh_outcomes(c):
         if label == "closed":
             credit(c.code == code, {"refresh_outcomes/closed/rejected": lambda: c.code == 4
                    and c.summary()[0] == "rejected"}, label + ": not a refusal")
-        exited(c.code, code, (out + err).encode())
+        exit_is(c.code, code)
         error = error_of(err)
         require(error["code"] == name and text in error["message"], f"{label}: {error}")
         same(c.record_path().read_bytes(), before, label + ": record")
@@ -715,7 +759,7 @@ def revoke_unreachable(c):
     for label, answer in (("503", reply(503)), ("closed", reply(close=True))):
         c.revoke = lambda request, answer=answer: answer
         _, err = c.cli("revoke", "--account", "work", "--confirm-account", "work", code=5, account="work")
-        require("Google did not confirm." in err and "is kept" in error_of(err)["message"], label + ": " + err)
+        require("Google did not confirm." in err and "is kept" in error_of(err)["message"], label)
         kept = c.record_path("work").read_bytes()
         if label == "503":
             credit(kept == before, {"revoke_unreachable/503/revoked": lambda: c.summary("work")[0] == "revoked"},
@@ -975,11 +1019,7 @@ def noko_cli(c):
     app = home / ".noko/nokoapp"
 
     def noko(*args, code=0, env=None):
-        result = subprocess.run([str(c.run.noko), "google", *args], cwd=c.dir, env=env or c.environment(home),
-                                stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
-        c.output += result.stdout + result.stderr
-        equal(result.returncode, code, f"noko google {args}: {result.stderr.decode(errors='replace')[-800:]}")
-        return result.stdout.decode(), result.stderr.decode()
+        return shipped_run(c, env or c.environment(home), args, code)
 
     for args in (["--help"], ["auth"], ["auth", "--help"]):
         require("noko google auth login" in noko(*args)[0], "help")
@@ -1003,7 +1043,7 @@ def noko_cli(c):
 
     env = {**c.environment(home), "NOKO_GOOGLE_SERVICE_OAUTH_CLIENT_PATH": str(c.client)}
     _, err = noko("auth", "login", "--no-browser", "--timeout", "1", code=5, env=env)
-    require("in time" in error_of(err)["message"], err)
+    timeout_wording(err)
     printed = [x for x in err.splitlines() if x.startswith("https://accounts.google.com/")]
     equal(len(printed), 1, "one URL")
     require(refused(Url(printed[0]).port), "listener after a timeout")
@@ -1015,21 +1055,13 @@ def noko_cli(c):
         c.processes.append(process)
         return process, Url(url_line(process.stderr, PROCESS_LIMIT))
 
-    def end(process, url, code):
-        out, err = collect(c.processes, process, PROCESS_LIMIT)
-        equal(process.returncode, code, err.decode(errors="replace")[-800:])
-        require(url.state.encode() not in out + err, "the state was printed again")
-        c.output += out + err
-        require(refused(url.port), "listener after the end")
-        return err.decode()
-
     process, url = start()
     process.send_signal(signal.SIGINT)
-    equal(error_of(end(process, url, 130))["code"], "CANCELLED", "SIGINT")
+    equal(error_of(ended_sign_in(c, process, url, 130))["code"], "CANCELLED", "SIGINT")
     process, url = start()
     equal(visit(url.port, "state=" + "x" * 43 + "&code=junk", url.path)[0], 400, "wrong state")
     equal(visit(url.port, f"state={url.state}&error=access_denied", url.path)[0], 200, "denied")
-    equal(error_of(end(process, url, 4))["code"], "AUTH_REQUIRED", "denied")
+    equal(error_of(ended_sign_in(c, process, url, 4))["code"], "AUTH_REQUIRED", "denied")
 
     c.store = app / "credentials"
     c.put([GMAIL_SCOPE], account="work")

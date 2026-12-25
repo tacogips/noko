@@ -117,6 +117,21 @@ reasons_come_from_fixed_words :: proc(t: ^testing.T) {
 		{429, "", .Rate},
 		{403, `{"error":{"errors":[{"reason":"forbidden"}]}}`, .None},
 		{403, "", .None},
+		// Prose that quotes another word does not count.
+		{403, `{"error":{"message":"quotaExceeded","errors":[{"reason":"insufficientPermissions"}]}}`, .Scope},
+		{403, `{"error":{"message":"insufficientPermissions","errors":[{"reason":"rateLimitExceeded"}]}}`, .Rate},
+		{403, `{"error":{"errors":[{"reason":"forbidden","message":"SERVICE_DISABLED"}]}}`, .None},
+		{403, `{"reason":"rateLimitExceeded","error":{"status":"quotaExceeded"}}`, .None},
+		{403, `{"error":{"errors":[{"reason":"rateLimitExceededNot"}]}}`, .None},
+		// An escaped value is the word it spells.
+		{403, `{"error":{"errors":[{"reason":"rateLimit\u0045xceeded"}]}}`, .Rate},
+		// Both lists are read; a limit comes first.
+		{403, `{"error":{"errors":[{"reason":"insufficientPermissions"}],"details":[7,{"reason":"quotaExceeded"}]}}`, .Rate},
+		// Unsound or unexpected shapes name nothing.
+		{403, `{"error":{"errors":[{"reason":"rateLimitExceeded"}]}`, .None},
+		{403, `rateLimitExceeded`, .None},
+		{403, `{"error":"rateLimitExceeded"}`, .None},
+		{403, `{"error":{"errors":{"reason":"rateLimitExceeded"}}}`, .None},
 	}
 	for c in cases {
 		testing.expectf(t, reason_of_body(c.status, transmute([]u8)c.body) == c.want, "%d %s", c.status, c.body)

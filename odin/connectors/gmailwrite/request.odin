@@ -101,6 +101,17 @@ sends :: proc(op: Operation) -> bool {
 	return false
 }
 
+// Whether an accepted request of op changed something at Gmail.
+mutates :: proc(op: Operation) -> bool {
+	switch op {
+	case .Draft_Create, .Draft_Update, .Draft_Delete, .Draft_Reply, .Draft_Forward, .Send_Message, .Send_Reply, .Send_Forward, .Send_Draft:
+		return true
+	case .None, .Drafts_List, .Draft_Get:
+		return false
+	}
+	return false
+}
+
 // The id in the registry row.
 operation_id :: proc(op: Operation) -> string {
 	switch op {

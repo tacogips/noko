@@ -25,19 +25,42 @@ make_root ::proc(t: ^testing.T) -> string {
 
 @(private)
 drop_root ::proc(root: string) {
+	// An empty root would name files at the top of the file system.
+	if len(root) == 0 {return}
 	for name in ([]string{"gmail.db", "gmail.db-journal"}) {
-		posix.unlink(strings.clone_to_cstring(fmt.tprintf("%s/%s", root, name), context.temp_allocator))
+		path, perr := strings.concatenate({root, "/", name}, context.temp_allocator)
+		if perr != nil {continue}
+		cpath, cerr := strings.clone_to_cstring(path, context.temp_allocator)
+		if cerr == nil {posix.unlink(cpath)}
 	}
-	posix.rmdir(strings.clone_to_cstring(root, context.temp_allocator))
+	croot, rerr := strings.clone_to_cstring(root, context.temp_allocator)
+	if rerr == nil {posix.rmdir(croot)}
 }
 
+// Commits one page as a run does. uncertain says that the store may hold it,
+// so the handle may not be used again before a reconciliation.
 @(private)
-publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: string) -> Status {
+publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: string) -> (st: Status, uncertain: bool) {
 	before := c.gen
 	pg := Page{gen = c.gen, cursor = strings.clone(c.cursor, context.temp_allocator), items = items(..ids), next = next}
-	if st := page_admit(c, .Granted, false); st != .Ok {return st}
-	if st := page_commit(c, pg, .Granted, false); st != .Ok {return st}
-	return store_commit(s, key, before, pg, c)
+	if st = page_admit(c, .Granted, false); st != .Ok {return}
+	if st = page_commit(c, pg, .Granted, false); st != .Ok {return}
+	return store_commit_page(s, key, before, pg, c)
+}
+
+// Whether a scenario may go on with its handle.
+@(private = "file")
+may_continue :: proc(st: Status, uncertain: bool, want: Status) -> bool {
+	return !uncertain && st == want
+}
+
+// publish with the expected status. A scenario stops on false.
+@(private)
+published :: proc(t: ^testing.T, s: ^Store, key: string, c: ^Collection, ids: []string, next: string, want := Status.Ok, loc := #caller_location) -> bool {
+	st, uncertain := publish(s, key, c, ids, next)
+	testing.expect_value(t, st, want, loc = loc)
+	testing.expect(t, !uncertain, "the outcome of the commit is unknown", loc = loc)
+	return may_continue(st, uncertain, want)
 }
 
 // Refuses the first temporary request of size bytes and no other.
@@ -87,7 +110,7 @@ check_refused_copies :: proc(t: ^testing.T) {
 	seed, found, sst := store_load(&writer, key, context.allocator)
 	testing.expect(t, found && sst == .Ok)
 	defer collection_destroy(&seed)
-	testing.expect_value(t, publish(&writer, key, &seed, {"A"}, "p2"), Status.Ok)
+	if !published(t, &writer, key, &seed, {"A"}, "p2") {return}
 
 	// A load ends its transaction: the same handle can begin another one.
 	reading := refusing(len("COMMIT") + 1)
@@ -211,15 +234,58 @@ check_digest_absence :: proc(t: ^testing.T) {
 		c, found, lst := store_load(&s, key, context.allocator)
 		testing.expect(t, found && lst == .Ok)
 		defer collection_destroy(&c)
-		testing.expect_value(t, publish(&s, key, &c, {"A"}, ""), Status.Ok)
+		if !published(t, &s, key, &c, {"A"}, "") {return}
 		want = strings.concatenate({`{"ok":true,"data":`, digest(&c, context.temp_allocator), "}"}, context.temp_allocator)
 	}
 	run(t, &ctx, root, other, .Invalid, .Not_Collected)
 	run(t, &ctx, root, collected, .Ok, .None, want)
 }
 
+// A COMMIT that a reader blocks is uncertain. It is never a success, and the
+// reopened store decides what landed before any further page.
+@(private = "file")
+check_uncertain_commit :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	path := fmt.tprintf("%s/gmail.db", root)
+	req, _ := parse({"collect", "--account", "acct1", "--q", "x"})
+	key := collection_key("p1", req, context.temp_allocator)
+	writer, wst := store_open(path, true)
+	testing.expect_value(t, wst, Status.Ok)
+	defer store_close(&writer)
+	testing.expect_value(t, store_create(&writer, key), Status.Ok)
+	c, found, lst := store_load(&writer, key, context.allocator)
+	testing.expect(t, found && lst == .Ok)
+	defer collection_destroy(&c)
+
+	reader, rst := store_open(path, false)
+	testing.expect_value(t, rst, Status.Ok)
+	defer store_close(&reader)
+	testing.expect(t, exec(&reader, "BEGIN; SELECT count(*) FROM heads"))
+	before := c.gen
+	// One attempt. The scenarios stop here, and so nothing else uses writer.
+	wrote, uncertain := publish(&writer, key, &c, {"A"}, "p2")
+	testing.expect_value(t, wrote, Status.Storage)
+	testing.expect(t, uncertain)
+	testing.expect(t, !may_continue(wrote, uncertain, .Ok))
+	testing.expect(t, exec(&reader, "ROLLBACK"))
+
+	store_close(&writer)
+	fresh, fst := store_open(path, true)
+	testing.expect_value(t, fst, Status.Ok)
+	writer = fresh
+	// Nothing landed: the head is where it was and the page is not there.
+	testing.expect_value(t, store_reconcile(&writer, key, before, &c), Status.Storage)
+	durable, there, dst := store_load(&writer, key, context.allocator)
+	testing.expect(t, there && dst == .Ok)
+	defer collection_destroy(&durable)
+	testing.expect_value(t, durable.gen, before)
+	testing.expect_value(t, len(durable.rows), 0)
+}
+
 @(test)
 store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
+	check_uncertain_commit(t)
 	check_refused_copies(t)
 	check_digest_absence(t)
 	root := make_root(t)
@@ -237,7 +303,7 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 		testing.expect(t, found)
 		testing.expect_value(t, lst, Status.Ok)
 		defer collection_destroy(&c)
-		testing.expect_value(t, publish(&s, key, &c, {"A", "B"}, "p2"), Status.Ok)
+		if !published(t, &s, key, &c, {"A", "B"}, "p2") {return}
 	}
 	// A fresh handle sees exactly the committed prefix and resumes from it.
 	s, st := store_open(path, true)
@@ -250,7 +316,7 @@ store_commits_reload_and_dedup_across_restart :: proc(t: ^testing.T) {
 	testing.expect_value(t, c.gen, u64(1))
 	testing.expect_value(t, c.cursor, "p2")
 	testing.expect_value(t, len(c.rows), 2)
-	testing.expect_value(t, publish(&s, key, &c, {"B", "C"}, ""), Status.Ok)
+	if !published(t, &s, key, &c, {"B", "C"}, "") {return}
 	d, dfound, dst := store_load(&s, key, context.allocator)
 	testing.expect(t, dfound)
 	testing.expect_value(t, dst, Status.Ok)
@@ -277,8 +343,8 @@ store_refuses_stale_generation_without_writing :: proc(t: ^testing.T) {
 	defer collection_destroy(&first)
 	second, _, _ := store_load(&s, key, context.allocator)
 	defer collection_destroy(&second)
-	testing.expect_value(t, publish(&s, key, &first, {"A"}, "p2"), Status.Ok)
-	testing.expect_value(t, publish(&s, key, &second, {"Z"}, "p9"), Status.Stale)
+	if !published(t, &s, key, &first, {"A"}, "p2") {return}
+	if !published(t, &s, key, &second, {"Z"}, "p9", want = .Stale) {return}
 	c, found, _ := store_load(&s, key, context.allocator)
 	testing.expect(t, found)
 	defer collection_destroy(&c)
@@ -339,19 +405,23 @@ load_reads_one_committed_generation :: proc(t: ^testing.T) {
 		s:    ^Store,
 		key:  string,
 		runs: int,
+		ok:   bool, // the commit inside the load is known to have landed
 	}
-	commit_page_of :: proc(t: ^testing.T, s: ^Store, key, id, next: string) {
+	commit_page_of :: proc(t: ^testing.T, s: ^Store, key, id, next: string) -> bool {
 		c, found, st := store_load(s, key, context.allocator)
-		testing.expect(t, found && st == .Ok)
 		defer collection_destroy(&c)
+		if !testing.expect(t, found && st == .Ok) {return false}
 		items := [?]Item{item_of(id, "t1")}
 		atts := [?]Attachment{att_of(id, "a1", "1")}
 		pg := Page{gen = c.gen, cursor = strings.clone(c.cursor, context.temp_allocator), items = items[:], next = next, attachments = atts[:]}
 		before := c.gen
-		testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok)
-		testing.expect_value(t, store_commit(s, key, before, pg, &c), Status.Ok)
+		if !testing.expect_value(t, page_commit(&c, pg, .Granted, false), Status.Ok) {return false}
+		wrote, uncertain := store_commit_page(s, key, before, pg, &c)
+		testing.expect_value(t, wrote, Status.Ok)
+		testing.expect(t, !uncertain)
+		return may_continue(wrote, uncertain, .Ok)
 	}
-	commit_page_of(t, &writer, key, "A", "p2")
+	if !commit_page_of(t, &writer, key, "A", "p2") {return}
 
 	reader, rst := store_open(path, true)
 	testing.expect_value(t, rst, Status.Ok)
@@ -361,12 +431,15 @@ load_reads_one_committed_generation :: proc(t: ^testing.T) {
 	reader.after_rows = proc(data: rawptr) {
 		x := (^Second)(data)
 		x.runs += 1
-		commit_page_of(x.t, x.s, x.key, "B", "")
+		x.ok = commit_page_of(x.t, x.s, x.key, "B", "")
 	}
 	old, found, st := store_load(&reader, key, context.allocator)
 	testing.expect(t, found && st == .Ok)
 	defer collection_destroy(&old)
 	testing.expect_value(t, second.runs, 1)
+	// The load has ended its snapshot. Nothing more is done after an unknown
+	// commit.
+	if !second.ok {return}
 	testing.expect_value(t, old.gen, u64(1))
 	testing.expect_value(t, len(old.rows), 1)
 	testing.expect_value(t, len(old.attachments), 1)

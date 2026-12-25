@@ -238,7 +238,7 @@ class Case:
     def environment(self, home=None):
         return {"HOME": str(home or self.dir), "TMPDIR": str(self.dir), "PATH": "/usr/bin:/bin"}
 
-    def start(self, operation, secrets=None, **values):
+    def start(self, operation, secrets=None, stdout=subprocess.PIPE, **values):
         self.calls += 1
         base = {"root": str(self.store), "folder": str(self.folder), "clock_file": str(self.clock),
                 "roots": [str(p.ca_pem) for p in self.run.pki.values()],
@@ -248,7 +248,7 @@ class Case:
         path.write_text(json.dumps(base))
         payload = json.dumps(secrets).encode() if secrets else None  # fails before there is a child
         process = subprocess.Popen([str(self.run.driver), operation, str(path)], cwd=self.dir, env=self.environment(),
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                                   stdin=subprocess.PIPE, stdout=stdout, stderr=subprocess.PIPE)
         return hand(self.processes, process, payload)
 
     def finish(self, process, code=0):
@@ -258,6 +258,18 @@ class Case:
         if code is not None:
             exited(process.returncode, code, out + err)
         return out.decode(), err.decode()
+
+    def lost_stdout(self, operation, *args):
+        """A run of the driver whose stdout is a pipe that nobody reads any
+        more; returns (exit, stderr)."""
+        write = broken_pipe()
+        try:
+            process = self.start(operation, stdout=write, args=list(args))
+        finally:
+            os.close(write)
+        _, err = collect(self.processes, process, PROCESS_LIMIT)
+        self.output += err
+        return ended(process.returncode, err), err.decode()
 
     def put(self, account="google-personal", access="canary-access-0", scopes=GMAIL_SCOPE, state="active",
             expires_at=None):
@@ -346,6 +358,13 @@ def login_line(account):
 
 
 # Cases.
+
+def broken_pipe():
+    """The write end of a pipe without a reader."""
+    read, write = os.pipe()
+    os.close(read)
+    return write
+
 
 def not_signed_in(c):
     def refused(account):
@@ -475,6 +494,14 @@ def forbidden_kinds(c):
     table += [(403, body(w), "auth", scope) for w in
               ("insufficientPermissions", "ACCESS_TOKEN_SCOPE_INSUFFICIENT")]
     table += [(403, b"", "auth", ""), (429, b"", "http", rate)]
+    # Only the reason fields count: prose, other fields and unsound JSON do not.
+    table += [(403, b'{"error":{"message":"quotaExceeded","errors":[{"reason":"insufficientPermissions"}]}}',
+               "auth", scope),
+              (403, b'{"error":{"message":"insufficientPermissions","errors":[{"reason":"rateLimitExceeded"}]}}',
+               "http", rate),
+              (403, b'{"error":{"errors":[{"reason":"rateLimit\\u0045xceeded"}]}}', "http", rate),
+              (403, b'{"error":{"errors":[{"reason":"forbidden","message":"SERVICE_DISABLED"}]}}', "auth", ""),
+              (403, b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}', "auth", "")]
     for status, answer, name, line in table:
         before = len(c.gmail.requests)
         c.script = lambda request, status=status, answer=answer: reply(status, answer)
@@ -721,6 +748,8 @@ def digest_offline(c):
     c.store.rename(c.dir / "gone")
     equal(c.ok("digest", "--q", QUERY, "--first", "2"),
           {"threads": 3, "messages": 3, "complete": True, "items": ITEMS}, "digest")
+    # A read whose line is lost is a failure and warns of nothing.
+    equal(c.lost_stdout("gmail", "digest", "--q", QUERY, "--first", "2"), (5, ""), "a digest into a closed pipe")
     sent = len(c.gmail.requests)
     database = c.folder / "gmail.db"
     kept = c.folder / "kept.db"
@@ -747,6 +776,19 @@ def noko_cli(c):
         equal(done.returncode, code, " ".join(args) + ": " + done.stderr.decode(errors="replace")[-800:])
         return done.stdout.decode(), done.stderr.decode()
 
+    def unread(code, *args):
+        write = broken_pipe()
+        try:
+            done = subprocess.run([str(c.run.noko), "gmail", *args], cwd=c.dir, env=c.environment(home),
+                                  stdin=subprocess.DEVNULL, stdout=write, stderr=subprocess.PIPE,
+                                  timeout=PROCESS_LIMIT)
+        finally:
+            os.close(write)
+        c.output += done.stderr
+        equal(done.returncode, code, "closed stdout: " + " ".join(args))
+
+    unread(5, "--help")
+    unread(2, "digest", "--q", QUERY)  # the earlier failure stays
     out, _ = noko(0, "--help")
     require(out.startswith("usage: noko gmail "), out)
     out, err = noko(3, "profile")

@@ -111,6 +111,7 @@ check_failed_setups :: proc(t: ^testing.T) {
 
 @(test)
 an_early_end_is_not_a_whole_attachment :: proc(t: ^testing.T) {
+	check_receipts(t)
 	check_failed_setups(t)
 	f: Fixture
 	defer fixture_close(&f)

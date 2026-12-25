@@ -537,13 +537,21 @@ run_read :: proc(env: ^gmail.Env, req: Request, out: ^strings.Builder) -> Result
 	}
 	body, st := gmail.fetch(env, target, MAX_ANSWER, context.temp_allocator)
 	if st != .Ok {return {st = st}}
-	data := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&data)
-	strings.write_string(&data, "{\"ok\":true,\"data\":")
-	pst := project_drafts(body, req.first, &data) if req.op == .Drafts_List else project_draft(body, req.id, &data)
+	return read_answer(env, req, body, out)
+}
+
+// The answer of a draft read, whole or not at all. A read changes nothing, so
+// its loss is a failure of this machine alone.
+@(private)
+read_answer :: proc(env: ^gmail.Env, req: Request, body: []u8, out: ^strings.Builder) -> Result {
+	data: gmail.Output
+	if !gmail.output_init(&data, gmail.answer_allocator(env)) {return {st = .Storage}}
+	defer gmail.output_destroy(&data)
+	strings.write_string(&data.text, "{\"ok\":true,\"data\":")
+	pst := project_drafts(body, req.first, &data.text) if req.op == .Drafts_List else project_draft(body, req.id, &data.text)
 	if pst != .Ok {return {st = pst}}
-	strings.write_byte(&data, '}')
-	strings.write_string(out, strings.to_string(data))
+	strings.write_byte(&data.text, '}')
+	if !gmail.output_commit(&data, out) {return {st = .Storage}}
 	return {st = .Ok}
 }
 
@@ -626,29 +634,25 @@ apply_original_raw :: proc(env: ^gmail.Env, p: ^Prepared, a: mem.Allocator) -> R
 	return {st = .Ok}
 }
 
-// Writes the answer of an accepted write. A failure here does not undo it.
-// changed is the draft that an update named, "" for every other write.
+// Writes the answer of an accepted write, whole or not at all. A failure here
+// does not undo the write, so each one says Accepted_Unread. changed is the
+// draft that an update named, "" for every other write.
 @(private)
 finish_write :: proc(env: ^gmail.Env, op: Operation, changed: string, resp: ^transport.Response, out: ^strings.Builder) -> Result {
+	unread := Result{st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
 	if op == .Draft_Delete {
-		strings.write_string(out, "{\"ok\":true,\"data\":null}")
+		if !gmail.write_whole(out, "{\"ok\":true,\"data\":null}") {return unread}
 		return {st = .Ok}
 	}
 	// No request followed the one that was answered, so env.bearer is its token.
-	if gmail.refuse_echo(env, resp.body) != .Ok {return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}}
-	data := strings.builder_make(context.allocator)
-	defer strings.builder_destroy(&data)
-	strings.write_string(&data, "{\"ok\":true,\"data\":")
-	if project_change(resp.body, !sends(op), &data, changed) != .Ok {
-		return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
-	}
-	strings.write_byte(&data, '}')
-	before := strings.builder_len(out^)
-	strings.write_string(out, strings.to_string(data))
-	if strings.builder_len(out^) - before != strings.builder_len(data) {
-		resize(&out.buf, before)
-		return {st = .Bad_Response, trouble = {.Accepted_Unread, ""}}
-	}
+	if gmail.refuse_echo(env, resp.body) != .Ok {return unread}
+	data: gmail.Output
+	if !gmail.output_init(&data, gmail.answer_allocator(env)) {return unread}
+	defer gmail.output_destroy(&data)
+	strings.write_string(&data.text, "{\"ok\":true,\"data\":")
+	if project_change(resp.body, !sends(op), &data.text, changed) != .Ok {return unread}
+	strings.write_byte(&data.text, '}')
+	if !gmail.output_commit(&data, out) {return unread}
 	return {st = .Ok}
 }
 

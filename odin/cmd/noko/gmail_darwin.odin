@@ -76,10 +76,10 @@ gmail_folder :: proc(ctx: rawptr, create: bool) -> (path: string, found, ok: boo
 @(private = "file")
 gmail_fail :: proc(st: gmail.Status, text: string) -> int {
 	out := strings.builder_make(context.temp_allocator)
+	err := strings.builder_make(context.temp_allocator)
 	code := gmail.write_failure(&out, st)
-	os.write_string(os.stdout, strings.to_string(out))
-	if text != "" {os.write_string(os.stderr, strings.concatenate({"noko gmail: ", text, "\n"}, context.temp_allocator))}
-	return code
+	if text != "" {gmail.write_whole(&err, "noko gmail: ", text, "\n")}
+	return gmailcli.print(&out, &err, code)
 }
 
 // Parses and prepares a draft or send command; refused when it cannot run. It
@@ -93,15 +93,15 @@ gmail_prepare :: proc(args: []string, prepared: ^gmailwrite.Prepared) -> (code: 
 	out := strings.builder_make(context.temp_allocator)
 	err := strings.builder_make(context.temp_allocator)
 	code = gmailcli.write_refused(req, st, trouble, &out, &err)
-	gmailcli.print(&out, &err)
-	return code, true
+	return gmailcli.print(&out, &err, code), true
 }
 
 gmail_main :: proc(args: []string) -> int {
+	// So that a closed pipe is a failed write, which every path below reports.
+	flowrun.native_ignore_sigpipe()
 	// Usage, help and bad arguments come first and touch nothing.
 	if gmailcli.is_help(args) {
-		os.write_string(os.stdout, gmailcli.USAGE)
-		return 0
+		return gmailcli.emit(gmailcli.USAGE, "", 0, false, gmail.fd_sink(posix.STDOUT_FILENO), gmail.fd_sink(posix.STDERR_FILENO))
 	}
 	// A draft or send command reads and checks its files before anything else.
 	writing := gmailwrite.names(args)
@@ -116,7 +116,6 @@ gmail_main :: proc(args: []string) -> int {
 		request, parsed = gmailcli.request_of(args)
 		if parsed != .Ok {return gmail_fail(parsed, "")}
 	}
-	flowrun.native_ignore_sigpipe()
 
 	// The lease and the request must not share the temporary allocator with
 	// these strings: execute frees it.
@@ -188,6 +187,7 @@ gmail_main :: proc(args: []string) -> int {
 	defer strings.builder_destroy(&out)
 	defer strings.builder_destroy(&err)
 	code := gmailcli.run_write(&host, &prepared, &out, &err) if writing else gmailcli.run(&host, request, &out, &err)
-	gmailcli.print(&out, &err)
-	return code
+	// A send or a draft change that succeeded is at Gmail, printed or not.
+	accepted := writing && code == 0 && gmailwrite.mutates(prepared.req.op)
+	return gmailcli.print(&out, &err, code, accepted)
 }

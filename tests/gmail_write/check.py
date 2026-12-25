@@ -406,6 +406,12 @@ def send_plain(c):
     expected = plain_message().replace(b"To: recipient@example.test", b"To: " + named.encode())
     equal(raw_of(c.gmail.requests[-1], False), (expected, {}), "quoted comma body")
     equal(len(c.gmail.requests), 4, "one request each")
+    # An accepted send whose receipt cannot be written says not to repeat it.
+    before = len(c.gmail.requests)
+    ran = c.lost_stdout("write", "send", "draft", "--id", "d1", "--allow-send")
+    equal(ran, (5, "noko gmail: Gmail accepted the request, but its receipt could not be written. "
+                   "Do not repeat it.\n"), "a send into a closed pipe")
+    equal(len(c.gmail.requests), before + 1, "sent once")
     # The colons of a domain literal name no group, in either list.
     literal = '"Doe, Jane" <j@[IPv6:2001:db8::1]>'
     for field, to, cc, lines in (("to", [literal], [], b"To: " + literal.encode()),
@@ -522,9 +528,24 @@ def refusals_are_certain(c):
         c.script = lambda request, status=status, body=body: reply(status, body)
         equal(c.fails("http", 5, "send", "message", "--mail", mail, "--allow-send"), line, str(status))
         equal(len(c.gmail.requests), before + 1, f"one request for {status}")
+    # Only the reason fields count: prose, other fields and unsound JSON do not.
+    scope = ('noko gmail: The sign-in of "google-personal" does not allow this. '
+             "Run: noko google auth login --account google-personal --service gmail:sender\n")
+    diagnosed = [(b'{"error":{"message":"quotaExceeded","errors":[{"reason":"insufficientPermissions"}]}}', "auth", scope),
+                 (b'{"error":{"message":"insufficientPermissions","errors":[{"reason":"rateLimitExceeded"}]}}',
+                  "http", RATE_LINE),
+                 (b'{"error":{"errors":[{"reason":"rateLimit\\u0045xceeded"}]}}', "http", RATE_LINE),
+                 (b'{"error":{"errors":[{"reason":"forbidden","message":"SERVICE_DISABLED"}]}}', "auth", ""),
+                 (b'{"error":{"errors":[{"reason":"rateLimitExceeded"}]}', "auth", "")]
+    for body, name, line in diagnosed:
+        before = len(c.gmail.requests)
+        c.script = lambda request, body=body: reply(403, body)
+        equal(c.fails(name, 5, "send", "message", "--mail", mail, "--allow-send"), line, repr(body))
+        equal(len(c.gmail.requests), before + 1, "one request for " + repr(body))
+    equal(len(c.google.requests), 0, "no refresh")
     c.gmail.close()
     equal(c.fails("transport", 5, "send", "message", "--mail", mail, "--allow-send"), "", "refused connection")
-    equal(len(c.gmail.requests), 3, "nothing arrived")
+    equal(len(c.gmail.requests), 3 + len(diagnosed), "nothing arrived")
 
 
 def lost_answer(c):

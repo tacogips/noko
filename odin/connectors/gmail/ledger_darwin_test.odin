@@ -464,7 +464,7 @@ reservation_refuses_other_holders_a_moved_head_and_a_finished_collection :: proc
 	// The head moves with a committed page. The old generation may not dispatch.
 	c := loaded(t, &s1, key)
 	defer collection_destroy(&c)
-	testing.expect_value(t, publish(&s1, key, &c, {"A"}, "p2"), Status.Ok)
+	if !published(t, &s1, key, &c, {"A"}, "p2") {return}
 	_, rst = ledger_reserve(&l1, 10)
 	testing.expect_value(t, rst, Status.Stale)
 	expect_usage(t, &s1, key, 2, 50, 0, 0, 0)
@@ -474,7 +474,7 @@ reservation_refuses_other_holders_a_moved_head_and_a_finished_collection :: proc
 	testing.expect_value(t, ledger_settle(&l1, 10, false), Status.Ok)
 
 	// A finished collection dispatches nothing more.
-	testing.expect_value(t, publish(&s1, key, &c, {"B"}, ""), Status.Ok)
+	if !published(t, &s1, key, &c, {"B"}, "") {return}
 	l1.gen = c.gen
 	_, rst = ledger_reserve(&l1, 10)
 	testing.expect_value(t, rst, Status.Complete)
