@@ -1,0 +1,589 @@
+#+build darwin
+// The screen on the main thread. It reads the snapshot, draws what is visible
+// and keeps the selection and the confirmation. No IO.
+package settings_screen
+
+import "core:fmt"
+import "core:mem"
+
+import appshell "../../appshell"
+import decide "../../appshell/decide"
+import lc "../../localconfig"
+import screenfence "../fence"
+import ui "../../../vendor/emaki/odin/gekko/ui"
+import window "../../../vendor/emaki/odin/gekko/window"
+
+@(private)
+HEADER :: f32(64)
+@(private)
+PROBLEM_HEIGHT :: f32(32)
+@(private)
+COLORS :: f32(44)
+@(private)
+FOLDERS :: f32(56)
+@(private)
+WORKERS :: f32(76)
+@(private)
+TITLE :: f32(36)
+@(private)
+BAR :: f32(56)
+@(private)
+ROW :: f32(36)
+@(private)
+BUTTON :: f32(140)
+
+@(private)
+KIND_ROW :: u8(1)
+@(private)
+KIND_COLOR :: u8(2)
+@(private)
+KIND_WORKERS :: u8(3)
+@(private)
+KIND_START :: u8(4)
+@(private)
+KIND_STOP :: u8(5)
+@(private)
+KIND_USE :: u8(6)
+@(private)
+KIND_REMOVE :: u8(7)
+@(private)
+KIND_KEEP :: u8(8)
+@(private)
+KIND_YES :: u8(9)
+
+@(private)
+Screen_State :: struct {
+	list:           appshell.List,
+	has:            bool, // a selection, by name
+	name:           lc.Profile_Name,
+	index:          int, // of the selection in the latest data, -1 none
+	confirm:        decide.Confirm,
+	prompt_drawn:   u64, // the subject whose prompt the last build drew
+	subject:        lc.Profile_Name, // of the confirmed removal
+	ticket:         u64, // of the last Use or color change, 0 none
+	ticket_verb:    u8,
+	ticket_name:    lc.Profile_Name,
+	workers_ticket: u64, // of the worker command on its way, 0 none
+	note:           [160]u8,
+	note_n:         int,
+}
+
+@(private)
+screen_create :: proc(a: mem.Allocator) -> (rawptr, bool) {
+	s, err := new(Screen_State, a)
+	if err != nil {return nil, false}
+	s.index = -1
+	return s, true
+}
+
+@(private)
+screen_destroy :: proc(state: rawptr, a: mem.Allocator) {
+	free((^Screen_State)(state), a)
+}
+
+@(private)
+data_of :: proc(v: ^appshell.View) -> (^Data, bool) {
+	return appshell.view_data(v, ID, Data)
+}
+
+@(private)
+reindex :: proc(s: ^Screen_State, part: ^Profile_Part) {
+	s.index = -1
+	if !s.has {return}
+	for i in 0 ..< part.count {
+		if part.names[i] == s.name {
+			s.index = i
+			return
+		}
+	}
+}
+
+@(private)
+selected_index :: proc(s: ^Screen_State, part: ^Profile_Part) -> (int, bool) {
+	if !s.has || s.index < 0 || s.index >= part.count || part.names[s.index] != s.name {return 0, false}
+	return s.index, true
+}
+
+// The latest data still lets the profile of this key be removed.
+@(private)
+is_live :: proc(v: ^appshell.View, key: u64) -> bool {
+	data, ok := data_of(v)
+	if !ok || data.profiles.state != .Ready {return false}
+	index, opened := screenfence.key_open(key, data.stamp, data.profiles.count)
+	return opened && index != data.profiles.active
+}
+
+@(private)
+armed :: proc(s: ^Screen_State) -> bool {
+	return s.confirm.phase == .Armed || s.confirm.phase == .Ready
+}
+
+@(private)
+step :: proc(s: ^Screen_State, e: decide.Confirm_Event) -> (changed: bool, send: bool) {
+	next, out := decide.confirm_step(s.confirm, e)
+	changed = next != s.confirm
+	s.confirm = next
+	return changed, out
+}
+
+// The line above the worker buttons. The result borrows buf.
+@(private)
+workers_line :: proc(part: ^Workers_Part, buf: []u8) -> string {
+	switch part.fault {
+	case .None:
+	case .Not_Running: return "noko serve is not running."
+	case .Not_Enabled: return "Workers are off. Start noko serve with NOKO_WORKERS_PROFILE set to its profile."
+	case .Timeout: return "noko serve does not answer."
+	case .Read_Only, .Refused, .Conflict, .Unavailable, .Invalid_Reply: return "noko serve gave an unexpected answer."
+	}
+	view := part.view
+	state: string
+	counts: [96]u8
+	switch view.phase {
+	case .Stopped: state = "Stopped."
+	case .Starting: state = fmt.bprintf(counts[:], "Starting: %d of %d ready", view.live, view.count)
+	case .Running:
+		if view.completed == 1 {
+			state = fmt.bprintf(counts[:], "Running: %d of %d ready. Self-check result %d.", view.live, view.count, view.result)
+		} else {
+			state = fmt.bprintf(counts[:], "Running: %d of %d ready.", view.live, view.count)
+		}
+	case .Stopping: state = "Stopping…"
+	}
+	failure: string
+	switch view.failure {
+	case .None:
+	case .Spawn_Failed: failure = " Last start failed: a worker could not be created"
+	case .Ready_Timeout: failure = " Last start failed: a worker did not get ready in time"
+	case .Unexpected_Exit: failure = " Last start failed: a worker ended by itself"
+	}
+	grant := "" if part.writable else " Changes need NOKO_WORKERS_WRITE_PROFILE."
+	return fmt.bprintf(buf, "%s%s%s", state, failure, grant)
+}
+
+// Which worker buttons exist.
+@(private)
+Worker_Buttons :: struct {
+	settings: bool, // the counts and Enable or Disable
+	start:    bool,
+	stop:     bool,
+}
+
+@(private)
+worker_buttons :: proc(part: ^Workers_Part) -> (b: Worker_Buttons) {
+	if part.fault != .None || !part.writable {return}
+	switch part.view.phase {
+	case .Stopped:
+		b.settings = true
+		b.start = part.view.enabled
+	case .Starting, .Running:
+		b.stop = true
+	case .Stopping:
+	}
+	return
+}
+
+@(private)
+workers_key :: proc "contextless" (enabled: bool, count: u8) -> u64 {
+	return u64(count) | (8 if enabled else 0)
+}
+
+@(private)
+top_of :: proc(v: ^appshell.View, data: ^Data, has: bool) -> f32 {
+	top := v.area.top + HEADER
+	if has && data.profiles.state == .Refused {
+		top += PROBLEM_HEIGHT
+	} else if appshell.view_problem(v) != "" {
+		top += PROBLEM_HEIGHT
+	}
+	return top
+}
+
+@(private)
+list_area :: proc(v: ^appshell.View) -> ui.Rect {
+	data, ok := data_of(v)
+	top := top_of(v, data, ok) + COLORS + FOLDERS + WORKERS + TITLE
+	return {v.area.left, top, v.area.width, max(v.area.top + v.area.height - BAR - top, 0)}
+}
+
+@(private)
+button :: proc(f: ^appshell.Frame, r: ui.Rect, t: appshell.Target, text: string, fill, ink: ui.Color) -> bool {
+	before := f.label_count
+	added := appshell.frame_target(f, r, t, fill)
+	appshell.frame_label(f, text, .Strong, r.left + 12, r.top + 21, r.width - 16, ink)
+	return added && f.label_count > before
+}
+
+@(private)
+draw_colors :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32) {
+	theme := v.theme
+	x := v.area.left + 24
+	appshell.frame_label(f, "Web console colors", .Strong, x, top + 27, 180, theme.ink)
+	if !data.profiles.has_settings {return}
+	stored := data.profiles.color
+	if stored == .Unset {stored = .System}
+	Choice :: struct {
+		color: lc.Color,
+		title: string,
+	}
+	choices := [3]Choice{{.System, "System"}, {.Light, "Light"}, {.Dark, "Dark"}}
+	for choice, i in choices {
+		r := ui.Rect{x + 200 + f32(i) * 104, top + 6, 96, 32}
+		chosen := stored == choice.color
+		key := screenfence.key_make(data.stamp, int(choice.color))
+		button(f, r, {KIND_COLOR, key}, choice.title, theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+	}
+}
+
+@(private)
+draw_folders :: proc(v: ^appshell.View, f: ^appshell.Frame, data: ^Data, top: f32) {
+	part := &data.profiles
+	if !part.has_settings {return}
+	theme := v.theme
+	x := v.area.left + 24
+	width := v.area.width - 48
+	text: [160]u8
+	Line :: struct {
+		title: string,
+		view:  ^Folder_View,
+	}
+	lines := [2]Line{{"Runs folder", &part.runs}, {"Artifacts folder", &part.artifacts}}
+	for line, i in lines {
+		standard := " (standard)" if line.view.standard else ""
+		shown := fmt.bprintf(text[:], "%s  %s%s  %s", line.title, lc.leaf_string(&line.view.leaf), standard, lc.status_name(line.view.status))
+		appshell.frame_label(f, shown, .Body, x, top + 22 + f32(i) * 22, width, theme.ink_secondary)
+	}
+}
+
+@(private)
+draw_workers :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, part: ^Workers_Part, top: f32) {
+	theme := v.theme
+	x := v.area.left + 24
+	text: [256]u8
+	appshell.frame_label(f, workers_line(part, text[:]), .Body, x, top + 22, v.area.width - 48, theme.ink)
+	if s.workers_ticket != 0 {return}
+	buttons := worker_buttons(part)
+	y := top + 34
+	if buttons.settings {
+		for count in u8(1) ..= 4 {
+			digit: [4]u8
+			chosen := part.view.count == count
+			r := ui.Rect{x + f32(count - 1) * 48, y, 40, 32}
+			button(f, r, {KIND_WORKERS, workers_key(part.view.enabled, count)}, fmt.bprintf(digit[:], "%d", count), theme.pill if chosen else theme.subtle, theme.ink_inverse if chosen else theme.ink)
+		}
+		enabled := part.view.enabled
+		r := ui.Rect{x + 200, y, 96, 32}
+		button(f, r, {KIND_WORKERS, workers_key(!enabled, part.view.count)}, "Disable" if enabled else "Enable", theme.subtle, theme.ink)
+	}
+	r := ui.Rect{x + 304, y, 96, 32}
+	if buttons.start {button(f, r, {KIND_START, 0}, "Start", theme.pill, theme.ink_inverse)}
+	if buttons.stop {button(f, r, {KIND_STOP, 0}, "Stop", theme.pill, theme.ink_inverse)}
+}
+
+@(private)
+draw_bar :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame) {
+	theme := v.theme
+	bar := ui.Rect{v.area.left, v.area.top + max(v.area.height - BAR, 0), v.area.width, BAR}
+	appshell.frame_rect(f, bar, theme.surface)
+	right := ui.Rect{bar.left + bar.width - 16 - BUTTON, bar.top + 12, BUTTON, 32}
+	left := ui.Rect{right.left - 8 - BUTTON, right.top, BUTTON, 32}
+	x := bar.left + 24
+	baseline := bar.top + 33
+	text: [160]u8
+	if armed(s) {
+		key := s.confirm.run
+		before := f.label_count
+		prompt := fmt.bprintf(text[:], "Remove profile %s? Its settings are no longer reachable.", lc.name_string(&s.subject))
+		appshell.frame_label(f, prompt, .Strong, x, baseline, left.left - x - 16, theme.ink)
+		asked := f.label_count > before
+		yes := button(f, left, {KIND_YES, key}, "Yes, remove", theme.coral, theme.ink_inverse)
+		// Exactly where "Remove" was, so a second click keeps the profile.
+		keep := button(f, right, {KIND_KEEP, key}, "Keep", theme.subtle, theme.ink)
+		if asked && yes && keep {s.prompt_drawn = key}
+		return
+	}
+	line := string(s.note[:s.note_n])
+	appshell.frame_label(f, line, .Body, x, baseline, left.left - x - 16, theme.ink)
+	data, ok := data_of(v)
+	if !ok || data.profiles.state != .Ready || s.confirm.phase == .Sent {return}
+	index, found := selected_index(s, &data.profiles)
+	if !found || index == data.profiles.active {return}
+	key := screenfence.key_make(data.stamp, index)
+	button(f, left, {KIND_USE, key}, "Use this profile", theme.pill, theme.ink_inverse)
+	button(f, right, {KIND_REMOVE, key}, "Remove", theme.subtle, theme.ink)
+}
+
+@(private)
+draw_row :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, area: ui.Rect, data: ^Data, index: int) {
+	r := appshell.list_row(&s.list, area, ROW, index)
+	theme := v.theme
+	name := &data.profiles.names[index]
+	chosen := s.has && name^ == s.name
+	appshell.frame_target(f, r, {KIND_ROW, screenfence.key_make(data.stamp, index)}, theme.subtle if chosen else ui.Color{})
+	baseline := r.top + 23
+	appshell.frame_label(f, lc.name_string(name), .Body, r.left + 24, baseline, r.width - 160, theme.ink)
+	if data.profiles.state == .Ready && index == data.profiles.active {
+		appshell.frame_label(f, "in use", .Small, r.left + r.width - 120, baseline, 104, theme.emerald)
+	}
+}
+
+@(private)
+screen_build :: proc(state: rawptr, v: ^appshell.View, f: ^appshell.Frame) {
+	s := (^Screen_State)(state)
+	s.prompt_drawn = 0
+	theme := v.theme
+	area := v.area
+	x := area.left + 24
+	width := area.width - 48
+	appshell.frame_label(f, "Settings", .Title, x, area.top + 30, width, theme.ink)
+	data, ok := data_of(v)
+	problem := appshell.view_problem(v)
+	if !ok {
+		if problem == "" {problem = "Loading settings…"}
+		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 27, width, theme.ink_secondary)
+		draw_bar(s, v, f)
+		return
+	}
+	part := &data.profiles
+	if part.state != .Refused {
+		text: [128]u8
+		name := lc.name_string(&part.names[part.active])
+		sub := fmt.bprintf(text[:], "Profile %s, revision %d", name, part.settings_revision)
+		if !part.has_settings {sub = fmt.bprintf(text[:], "Profile %s", name)}
+		appshell.frame_label(f, sub, .Small, x, area.top + 50, width - 340, theme.ink_secondary)
+	}
+	if part.legacy {
+		appshell.frame_label(f, "~/.riela is present. Noko does not read it.", .Small, area.left + area.width - 344, area.top + 50, 320, theme.ink_secondary)
+	}
+	if part.state == .Refused {
+		appshell.frame_label(f, string(part.problem.text[:part.problem.n]), .Body, x, area.top + HEADER + 21, width, theme.coral)
+	} else if problem != "" {
+		appshell.frame_label(f, problem, .Body, x, area.top + HEADER + 21, width, theme.coral)
+	}
+	// A low window cuts the parts above the list at the bar.
+	if appshell.frame_push_clip(f, {area.left, area.top, area.width, max(area.height - BAR, 0)}) {
+		top := top_of(v, data, ok)
+		draw_colors(v, f, data, top)
+		top += COLORS
+		draw_folders(v, f, data, top)
+		top += FOLDERS
+		draw_workers(s, v, f, &data.workers, top)
+		top += WORKERS
+		appshell.frame_label(f, "Profiles", .Strong, x, top + 23, width, theme.ink)
+		list := list_area(v)
+		if part.state != .Refused && appshell.frame_push_clip(f, list) {
+			first, end := appshell.list_range(&s.list, list, part.count, ROW)
+			for i in first ..< end {
+				draw_row(s, v, f, list, data, i)
+			}
+			appshell.frame_pop_clip(f)
+		}
+		appshell.frame_pop_clip(f)
+	}
+	draw_bar(s, v, f)
+}
+
+@(private)
+set_note :: proc(s: ^Screen_State, text: string) {
+	s.note_n = copy(s.note[:], text)
+}
+
+@(private)
+select_row :: proc(s: ^Screen_State, part: ^Profile_Part, index: int) -> bool {
+	name := part.names[index]
+	if s.has && name == s.name {
+		s.index = index
+		return false
+	}
+	s.has, s.name, s.index = true, name, index
+	s.note_n = 0
+	if armed(s) {step(s, {kind = .Back})}
+	return true
+}
+
+@(private)
+post :: proc(s: ^Screen_State, v: ^appshell.View, verb: u8, key: u64) -> (u64, bool) {
+	ticket, ok := appshell.view_post(v, verb, key)
+	if !ok {set_note(s, "Too many requests are waiting. Try again.")}
+	return ticket, ok
+}
+
+@(private)
+post_workers :: proc(s: ^Screen_State, v: ^appshell.View, verb: u8, key: u64) -> bool {
+	if s.workers_ticket != 0 {return false}
+	s.note_n = 0
+	ticket, ok := post(s, v, verb, key)
+	if ok {s.workers_ticket = ticket}
+	return true
+}
+
+@(private)
+confirm_yes :: proc(s: ^Screen_State, v: ^appshell.View) -> bool {
+	key := s.confirm.run
+	changed, send := step(s, {kind = .Confirm, live = is_live(v, key)})
+	if send {
+		ticket, ok := post(s, v, VERB_REMOVE, key)
+		if ok {
+			step(s, {kind = .Posted, ticket = ticket})
+		} else {
+			step(s, {kind = .Refused})
+		}
+	}
+	return changed
+}
+
+// The worker target exists in the latest data.
+@(private)
+workers_allowed :: proc(part: ^Workers_Part, t: appshell.Target) -> bool {
+	buttons := worker_buttons(part)
+	switch t.kind {
+	case KIND_START: return buttons.start
+	case KIND_STOP: return buttons.stop
+	case KIND_WORKERS:
+		if !buttons.settings {return false}
+		enabled := part.view.enabled
+		if t.key == workers_key(!enabled, part.view.count) {return true}
+		for count in u8(1) ..= 4 {
+			if t.key == workers_key(enabled, count) {return true}
+		}
+	}
+	return false
+}
+
+@(private)
+clicked :: proc(s: ^Screen_State, v: ^appshell.View, t: appshell.Target) -> bool {
+	if t.kind == KIND_KEEP {
+		changed, _ := step(s, {kind = .Back})
+		return changed
+	}
+	if t.kind == KIND_YES {
+		if t.key != s.confirm.run {return false}
+		return confirm_yes(s, v)
+	}
+	data, ok := data_of(v)
+	if !ok {return false}
+	part := &data.profiles
+	switch t.kind {
+	case KIND_ROW:
+		index, opened := screenfence.key_open(t.key, data.stamp, part.count)
+		if !opened {return false}
+		return select_row(s, part, index)
+	case KIND_USE, KIND_REMOVE:
+		index, found := selected_index(s, part)
+		if !found || t.key != screenfence.key_make(data.stamp, index) || !is_live(v, t.key) {return false}
+		if t.kind == KIND_REMOVE {
+			changed, _ := step(s, {kind = .Arm, run = t.key, live = true})
+			if changed {
+				s.subject = part.names[index]
+				s.note_n = 0
+			}
+			return changed
+		}
+		s.note_n = 0
+		ticket, posted := post(s, v, VERB_USE, t.key)
+		if posted {s.ticket, s.ticket_verb, s.ticket_name = ticket, VERB_USE, part.names[index]}
+		return true
+	case KIND_COLOR:
+		index, opened := screenfence.key_open(t.key, data.stamp, 4)
+		if !opened || index < 1 || !part.has_settings {return false}
+		s.note_n = 0
+		ticket, posted := post(s, v, VERB_COLOR, t.key)
+		if posted {s.ticket, s.ticket_verb = ticket, VERB_COLOR}
+		return true
+	case KIND_WORKERS:
+		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_WORKERS, t.key)
+	case KIND_START:
+		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_START, 0)
+	case KIND_STOP:
+		return workers_allowed(&data.workers, t) && post_workers(s, v, VERB_STOP, 0)
+	}
+	return false
+}
+
+@(private)
+key_down :: proc(s: ^Screen_State, v: ^appshell.View, e: appshell.Event) -> bool {
+	switch e.key {
+	case window.KEY_UP, window.KEY_DOWN:
+		data, ok := data_of(v)
+		if !ok || data.profiles.state == .Refused {return false}
+		part := &data.profiles
+		selected: Maybe(int)
+		if i, found := selected_index(s, part); found {selected = i}
+		modified := e.modifiers & {.Shift, .Control, .Option, .Command} != {}
+		next, moved := appshell.list_step(selected, part.count, e.key, modified)
+		if !moved {return false}
+		changed := select_row(s, part, next)
+		appshell.list_reveal(&s.list, list_area(v), part.count, ROW, next)
+		return changed
+	case window.KEY_ESCAPE:
+		changed, _ := step(s, {kind = .Back})
+		return changed
+	case window.KEY_RETURN, window.KEY_KEYPAD_ENTER:
+		if e.repeat || s.confirm.phase != .Ready {return false}
+		return confirm_yes(s, v)
+	}
+	return false
+}
+
+@(private)
+outcome_note :: proc(s: ^Screen_State, verb: u8, code: u8, name: ^lc.Profile_Name) {
+	text: [160]u8
+	switch code {
+	case u8(Code.Done):
+		switch verb {
+		case VERB_USE: set_note(s, fmt.bprintf(text[:], "Profile %s is in use.", lc.name_string(name)))
+		case VERB_REMOVE: set_note(s, fmt.bprintf(text[:], "Removed profile %s.", lc.name_string(name)))
+		case VERB_COLOR: set_note(s, "Colors changed.")
+		case: s.note_n = 0
+		}
+	case u8(Code.Stale): set_note(s, "The settings changed. Look again and repeat.")
+	case u8(Code.Busy): set_note(s, "The profiles are in use. Try again.")
+	case u8(Code.Refused): set_note(s, "This change is not possible.")
+	case u8(Code.Uncertain): set_note(s, "The result is not known. Look again.")
+	case u8(Code.Conflict): set_note(s, "The workers are starting or stopping. Try again.")
+	case u8(Code.Not_Running): set_note(s, "noko serve is not running.")
+	case u8(Code.Not_Allowed): set_note(s, "Changes need NOKO_WORKERS_WRITE_PROFILE.")
+	case: set_note(s, "The change failed.")
+	}
+}
+
+@(private)
+screen_event :: proc(state: rawptr, v: ^appshell.View, e: appshell.Event) -> bool {
+	s := (^Screen_State)(state)
+	switch e.kind {
+	case .Click:
+		return clicked(s, v, e.target)
+	case .Scroll:
+		data, ok := data_of(v)
+		if !ok {return false}
+		return appshell.list_scroll(&s.list, list_area(v), data.profiles.count, ROW, e)
+	case .Key:
+		return key_down(s, v, e)
+	case .Data:
+		if data, ok := data_of(v); ok {reindex(s, &data.profiles)}
+		if armed(s) && !is_live(v, s.confirm.run) {step(s, {kind = .Data})}
+		return true
+	case .Outcome:
+		ticket, code := e.outcome.ticket, e.outcome.code
+		if s.workers_ticket != 0 && ticket == s.workers_ticket {
+			s.workers_ticket = 0
+			outcome_note(s, VERB_WORKERS, code, &s.ticket_name)
+		} else if s.ticket != 0 && ticket == s.ticket {
+			s.ticket = 0
+			outcome_note(s, s.ticket_verb, code, &s.ticket_name)
+		} else {
+			changed, _ := step(s, {kind = .Outcome, ticket = ticket})
+			if changed {outcome_note(s, VERB_REMOVE, code, &s.subject)}
+		}
+		return true
+	case .Shown:
+		if s.prompt_drawn != 0 {step(s, {kind = .Shown, run = s.prompt_drawn})}
+		return false
+	case .Hidden:
+		changed, _ := step(s, {kind = .Back})
+		return changed
+	case .Open_Key:
+		return false
+	}
+	return false
+}

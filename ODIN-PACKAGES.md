@@ -70,6 +70,13 @@ untrusted text over that transport, with no credential
 the default run store (`docs/migration/noko-app-shell.md`,
 `mise run verify:app-shell`).
 
+The Instances and Settings screens (`odin/appscreens/instances` and
+`odin/appscreens/settings`, with `appscreens/fence` for stamped click keys,
+`appscreens/profiles` for the profile catalog and the worker route client in
+`odin/webhost`) manage named instances, profiles and the workers of a running
+`noko serve` (`docs/migration/noko-app-instances.md`,
+`mise run verify:app-instances`).
+
 ```
 odin/cmd/noko-app/          composition only: HOME, logs folder, exit status
   screens.odin              the registration list, one line per screen

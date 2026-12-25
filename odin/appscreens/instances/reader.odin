@@ -1,0 +1,362 @@
+#+build darwin
+// The reader behind the screen. It runs on the worker thread only.
+//
+// The list is read when the store image, the folder or the active profile
+// changed, or a change or refresh asks for it. A list becomes the kept one only
+// together with a publication, so a key of the screen never goes stale because
+// a later step of a read failed.
+package instances_screen
+
+import "core:mem"
+import "core:mem/virtual"
+import "core:slice"
+
+import appmodel "../../appmodel"
+import appservice "../../appservice"
+import execution "../../instanceexecution"
+import instances "../../instances"
+import screenfence "../fence"
+import screenprofiles "../profiles"
+
+@(private)
+Want :: struct {
+	set:      bool,
+	scope:    instances.Scope,
+	identity: instances.Text,
+}
+
+Reader :: struct {
+	store:       Store,
+	home:        string, // lifetime: borrowed from Env, which outlives the hub
+	allocator:   mem.Allocator,
+	observed:    ^screenprofiles.Observed, // large, reused for each read
+	rows:        [dynamic]Row, // the list of the last publication
+	next:        [dynamic]Row, // the list being read
+	profile:     instances.Text, // of rows
+	has_profile: bool,
+	folder:      Folder,
+	stamp:       u64, // of rows
+	image:       Stamp,
+	valid:       bool, // the last read was complete
+	published:   bool,
+	want:        Want,
+	detail:      Detail, // of the last publication
+	detail_done: bool,
+	scratch:     virtual.Arena, // for the stop path, reset after each stop
+}
+
+reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, bool) {
+	r, err := new(Reader, a)
+	if err != nil {return nil, false}
+	r.store, r.home, r.allocator = store, home, a
+	observed, oerr := new(screenprofiles.Observed, a)
+	rows, rerr := make([dynamic]Row, 0, 0, a)
+	next, nerr := make([dynamic]Row, 0, 0, a)
+	r.observed, r.rows, r.next = observed, rows, next
+	if oerr != nil || rerr != nil || nerr != nil || virtual.arena_init_growing(&r.scratch) != nil {
+		reader_close(r)
+		return nil, false
+	}
+	return r, true
+}
+
+reader_close :: proc(r: ^Reader) {
+	if r == nil {return}
+	virtual.arena_destroy(&r.scratch)
+	free(r.observed, r.allocator)
+	delete(r.rows)
+	delete(r.next)
+	free(r, r.allocator)
+}
+
+@(private)
+error_text :: proc(why: instances.Error) -> string {
+	#partial switch why {
+	case .Unsafe: return "The instances folder must be private (mode 0700)."
+	case .Corrupt, .Unsupported: return "The instance store cannot be read by this version."
+	case .Busy: return "The instance store is in use by another command."
+	case .Resource: return "Not enough memory."
+	}
+	return "The instances cannot be read."
+}
+
+// Appends the items of one scope to next. The caller releases result.
+@(private)
+append_rows :: proc(r: ^Reader, result: ^instances.Result, problem: ^appmodel.Problem) -> bool {
+	if result.error != .None {
+		appmodel.problem_set(problem, error_text(result.error))
+		return false
+	}
+	total := len(r.next) + len(result.items)
+	if total > MAX_ROWS {
+		appmodel.problem_set(problem, "There are too many instances.")
+		return false
+	}
+	if reserve(&r.next, total) != nil {
+		appmodel.problem_set(problem, "Not enough memory.")
+		return false
+	}
+	for &item in result.items {
+		// Reserved above, so this cannot fail.
+		append(&r.next, Row{
+			scope = item.scope,
+			identity = item.identity,
+			name = item.display_name,
+			workflow = item.binding.workflow,
+			workflow_scope = item.workflow_scope,
+			revision = item.revision,
+		})
+	}
+	return true
+}
+
+// The environment values of a result do not stay in freed memory.
+@(private)
+release :: proc(result: ^instances.Result) {
+	for &item in result.items {
+		mem.zero_explicit(&item.env, size_of(item.env))
+	}
+	instances.result_release(result)
+}
+
+// False once a name no longer fits; the text then ends with the mark.
+@(private)
+names_add :: proc(out: ^Names, name: string, full: ^bool) {
+	out.count += 1
+	if full^ {return}
+	separator := ", " if out.n > 0 else ""
+	mark := "…"
+	// Room for the mark stays free, so a later cut always fits.
+	if out.n + len(separator) + len(name) > len(out.text) - len(mark) - 2 {
+		out.n += copy(out.text[out.n:], separator)
+		out.n += copy(out.text[out.n:], mark)
+		full^ = true
+		return
+	}
+	out.n += copy(out.text[out.n:], separator)
+	out.n += copy(out.text[out.n:], name)
+}
+
+@(private)
+environment_names :: proc(out: ^Names, env: ^instances.Env) {
+	out^ = {}
+	full := false
+	at := 0
+	for {
+		entry, ok := instances.env_next(env, &at)
+		if !ok {return}
+		names_add(out, entry.name, &full)
+	}
+}
+
+@(private)
+key_names :: proc(out: ^Names, names: ^instances.Key_Names) {
+	out^ = {}
+	full := false
+	for i in 0 ..< int(names.count) {
+		names_add(out, instances.key_name(names, i), &full)
+	}
+}
+
+// The details of the wanted instance among rows. Empty when nothing is wanted,
+// the instance is not listed or it is gone.
+@(private)
+read_detail :: proc(r: ^Reader, rows: []Row, profile: ^instances.Text, out: ^Detail, problem: ^appmodel.Problem) -> bool {
+	out^ = {}
+	if !r.want.set {return true}
+	listed := false
+	for &row in rows {
+		if row.scope == r.want.scope && row.identity == r.want.identity {
+			listed = true
+			break
+		}
+	}
+	if !listed {return true}
+	want := r.want
+	who := Who{
+		profile  = instances.text_string(profile),
+		scope    = want.scope,
+		identity = instances.text_string(&want.identity),
+	}
+	result := r.store.show(r.store.user, r.home, who, r.allocator)
+	defer release(&result)
+	if result.error == .Not_Found {return true}
+	if result.error != .None || len(result.items) != 1 {
+		appmodel.problem_set(problem, error_text(result.error))
+		return false
+	}
+	environment_names(&out.environment, &result.items[0].env)
+	if len(result.keys) == 1 {
+		key_names(&out.variables, &result.keys[0].defaults)
+		key_names(&out.nodes, &result.keys[0].patches)
+	}
+	#partial switch why := r.store.runs(r.store.user, r.home, who, out, r.allocator); why {
+	case .None:
+	case .Not_Found:
+		out^ = {}
+		return true
+	case:
+		out^ = {}
+		appmodel.problem_set(problem, error_text(why))
+		return false
+	}
+	out.present = true
+	out.scope = want.scope
+	out.identity = want.identity
+	return true
+}
+
+reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	r.store.profile(r.store.user, r.home, r.observed)
+	profile := r.profile
+	switch r.observed.state {
+	case .Refused:
+		problem^ = r.observed.problem
+		r.valid = false
+		return .Failed
+	case .Busy:
+		// The profile of the last good read stays.
+		if !r.has_profile {
+			appmodel.problem_set(problem, "The profiles are in use by another command.")
+			return .Failed
+		}
+	case .Ready, .Absent:
+		text, ok := instances.text_make(screenprofiles.active_name(r.observed))
+		if !ok {
+			appmodel.problem_set(problem, "The profile name is too long.")
+			return .Failed
+		}
+		profile = text
+	}
+	// Before any read, so that a change during it is seen next time.
+	place, image := r.store.place(r.store.user, r.home, problem)
+	if place == .Refused {
+		r.valid = false
+		return .Failed
+	}
+	folder := Folder.Absent if place == .Absent else Folder.Ready
+	stale := !r.valid || full || !r.has_profile || profile != r.profile || folder != r.folder || image != r.image
+	when MUTANT == "read_always" {
+		stale = true
+	}
+	if !stale && r.detail_done {return .Unchanged}
+	// Stays false unless this read completes.
+	r.valid = false
+
+	if stale {
+		clear(&r.next)
+		if folder == .Ready {
+			for scope in ([2]instances.Scope{.User, .Project}) {
+				result := r.store.list(r.store.user, r.home, instances.text_string(&profile), scope, r.allocator)
+				added := append_rows(r, &result, problem)
+				release(&result)
+				if !added {return .Failed}
+				if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+			}
+		}
+	}
+	rows := r.next[:] if stale else r.rows[:]
+	changed := stale && (!r.published || profile != r.profile || !slice.equal(rows, r.rows[:]))
+	detail: Detail
+	if !read_detail(r, rows, &profile, &detail, problem) {return .Failed}
+
+	if r.published && !changed && folder == r.folder && detail == r.detail {
+		r.image = image
+		r.valid, r.detail_done = true, true
+		return .Unchanged
+	}
+	data, made := appmodel.draft_new(draft, Data)
+	if !made {
+		appmodel.problem_set(problem, "Not enough memory.")
+		return .Failed
+	}
+	copied, err := make([]Row, len(rows), draft.allocator)
+	if err != nil {
+		appmodel.problem_set(problem, "Not enough memory.")
+		return .Failed
+	}
+	copy(copied, rows)
+	if changed {
+		r.stamp += 1
+		r.rows, r.next = r.next, r.rows
+		r.profile = profile
+		r.has_profile = true
+	}
+	r.folder, r.image, r.detail = folder, image, detail
+	r.published, r.valid, r.detail_done = true, true, true
+	data^ = {stamp = r.stamp, profile = r.profile, folder = folder, rows = copied, detail = detail}
+	return .Published
+}
+
+@(private)
+remove_instance :: proc(r: ^Reader, key: u64) -> Code {
+	index, ok := screenfence.key_open(key, r.stamp, len(r.rows))
+	if !ok {return .Stale}
+	// Whatever follows, the list is read again.
+	r.valid = false
+	row := r.rows[index]
+	profile := r.profile
+	who := Who{
+		profile  = instances.text_string(&profile),
+		scope    = row.scope,
+		identity = instances.text_string(&row.identity),
+	}
+	// An instance with an active run is not removed. An error says nothing
+	// about runs, so nothing is removed then either.
+	history: Detail
+	why := r.store.runs(r.store.user, r.home, who, &history, r.allocator)
+	when MUTANT == "remove_unread" {
+		why = .None
+	}
+	#partial switch why {
+	case .None:
+	case .Busy: return .Busy
+	case .Not_Found: return .Stale
+	case: return .Failed
+	}
+	if history.run_count > 0 && execution.active(history.runs[0].phase) {return .Running}
+	#partial switch r.store.remove(r.store.user, r.home, who, row.revision, r.allocator) {
+	case .None: return .Done
+	case .Stale, .Not_Found: return .Stale
+	case .Busy: return .Busy
+	case .Indeterminate: return .Uncertain
+	}
+	return .Failed
+}
+
+@(private)
+stop_run :: proc(r: ^Reader, session: u64) -> Code {
+	if !r.detail.present {return .Stale}
+	for run in r.detail.runs[:r.detail.run_count] {
+		if run.session != session {continue}
+		if !execution.active(run.phase) {return .Stale}
+		identity, profile := r.detail.identity, r.profile
+		who := Who{
+			profile  = instances.text_string(&profile),
+			scope    = r.detail.scope,
+			identity = instances.text_string(&identity),
+		}
+		code := r.store.stop(r.store.user, r.home, who, run, virtual.arena_allocator(&r.scratch))
+		free_all(virtual.arena_allocator(&r.scratch))
+		r.valid = false
+		return code
+	}
+	return .Stale
+}
+
+reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	switch action.verb {
+	case VERB_SHOW:
+		index, ok := screenfence.key_open(action.key, r.stamp, len(r.rows))
+		if !ok {return u8(Code.Stale)}
+		row := &r.rows[index]
+		r.want = {set = true, scope = row.scope, identity = row.identity}
+		r.detail_done = false
+		return u8(Code.Done)
+	case VERB_REMOVE:
+		return u8(remove_instance(r, action.key))
+	case VERB_STOP:
+		return u8(stop_run(r, action.key))
+	}
+	return appmodel.CODE_UNSUPPORTED
+}

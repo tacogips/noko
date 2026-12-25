@@ -1,0 +1,223 @@
+#+build darwin
+// The reader behind the screen. It runs on the worker thread only.
+package settings_screen
+
+import "core:mem"
+
+import appmodel "../../appmodel"
+import appservice "../../appservice"
+import lc "../../localconfig"
+import webhost "../../webhost"
+import screenfence "../fence"
+import screenprofiles "../profiles"
+
+// Heap allocated; it holds large values and the live token of noko serve.
+Reader :: struct {
+	store:     Store,
+	home:      string, // lifetime: borrowed from Env, which outlives the hub
+	allocator: mem.Allocator,
+	last:      Profile_Part, // of the last publication
+	next:      Profile_Part, // being read
+	workers:   Workers_Part, // of the last publication
+	stamp:     u64, // of last
+	published: bool,
+	good:      bool, // a read saw the profiles
+	observed:  screenprofiles.Observed,
+	session:   webhost.Workers_Session,
+}
+
+reader_open :: proc(store: Store, home: string, a: mem.Allocator) -> (^Reader, bool) {
+	r, err := new(Reader, a)
+	if err != nil {return nil, false}
+	r.store, r.home, r.allocator = store, home, a
+	return r, true
+}
+
+reader_close :: proc(r: ^Reader) {
+	if r == nil {return}
+	// Before the memory is freed.
+	webhost.workers_session_clear(&r.session)
+	free(r, r.allocator)
+}
+
+@(private)
+part_equal :: proc(a, b: ^Profile_Part) -> bool {
+	if a.state != b.state || a.problem != b.problem || a.catalog_revision != b.catalog_revision {return false}
+	if a.active != b.active || a.count != b.count || a.legacy != b.legacy {return false}
+	if a.has_settings != b.has_settings || a.settings_revision != b.settings_revision || a.color != b.color {return false}
+	if a.runs != b.runs || a.artifacts != b.artifacts {return false}
+	for i in 0 ..< a.count {
+		if a.names[i] != b.names[i] {return false}
+	}
+	return true
+}
+
+@(private)
+refused_part :: proc(out: ^Profile_Part, problem: ^appmodel.Problem) {
+	out^ = {}
+	out.state = .Refused
+	out.problem = problem^
+}
+
+@(private)
+folder_view :: proc(settings: ^lc.Settings, key: lc.Key, status: lc.Check_Status) -> (view: Folder_View) {
+	leaf, source := lc.effective(settings, key)
+	view.leaf.n = u8(copy(view.leaf.buf[:], leaf))
+	view.standard = source == .Default
+	view.status = status
+	return
+}
+
+@(private)
+read_profiles :: proc(r: ^Reader, out: ^Profile_Part) {
+	r.store.observe(r.store.user, r.home, &r.observed)
+	out^ = {}
+	switch r.observed.state {
+	case .Busy:
+		keep := r.good
+		when MUTANT == "busy_clears" {
+			keep = false
+		}
+		if keep {
+			// The last part stays as it is.
+			out^ = r.last
+			return
+		}
+		busy: appmodel.Problem
+		appmodel.problem_set(&busy, "The profiles are in use by another command.")
+		refused_part(out, &busy)
+	case .Refused:
+		refused_part(out, &r.observed.problem)
+	case .Absent:
+		out.state = .Absent
+		out.names[0], _ = lc.profile_name(lc.CATALOG_DEFAULT_PROFILE)
+		out.count = 1
+		r.good = true
+	case .Ready:
+		catalog := &r.observed.catalog
+		out.state = .Ready
+		out.catalog_revision = catalog.revision
+		out.count = catalog.count
+		for i in 0 ..< catalog.count {
+			out.names[i] = catalog.members[i].name
+		}
+		active := screenprofiles.active_name(&r.observed)
+		out.active, _ = lc.catalog_find(catalog, active)
+		r.good = true
+		diagnosis, ok := r.store.diagnose(r.store.user, r.home, active)
+		if ok && diagnosis.has_settings {
+			out.has_settings = true
+			out.settings_revision = diagnosis.settings.revision
+			out.color = diagnosis.settings.color
+			out.runs = folder_view(&diagnosis.settings, .Run_Store, diagnosis.status[.Run_Store])
+			out.artifacts = folder_view(&diagnosis.settings, .Artifact_Root, diagnosis.status[.Artifact_Root])
+		}
+	}
+}
+
+// Fails only without memory: a damaged profile folder must not hide the workers,
+// so its problem is in the data.
+reader_read :: proc(r: ^Reader, full: bool, stop: ^appservice.Signal, draft: ^appmodel.Draft, problem: ^appmodel.Problem) -> appmodel.Read_Status {
+	read_profiles(r, &r.next)
+	if stop != nil && appservice.signal_stopped(stop) {return .Unchanged}
+	r.next.legacy = r.store.legacy(r.store.user, r.home)
+
+	view, fault := r.store.workers(r.store.user, r.home, &r.session)
+	workers := Workers_Part{
+		fault = fault,
+		profile = r.session.profile,
+		profile_n = r.session.profile_n,
+		writable = r.session.writable,
+	}
+	if fault == .None {workers.view = view}
+
+	changed := !r.published || !part_equal(&r.next, &r.last)
+	if r.published && !changed && workers == r.workers {return .Unchanged}
+	data, made := appmodel.draft_new(draft, Data)
+	if !made {
+		appmodel.problem_set(problem, "Not enough memory.")
+		return .Failed
+	}
+	if changed {
+		r.stamp += 1
+		r.last = r.next
+	}
+	r.workers = workers
+	r.published = true
+	data.stamp = r.stamp
+	data.profiles = r.last
+	data.workers = workers
+	return .Published
+}
+
+@(private)
+change_catalog :: proc(r: ^Reader, op: lc.Catalog_Op, key: u64) -> Code {
+	if r.last.state != .Ready {return .Stale}
+	index, ok := screenfence.key_open(key, r.stamp, r.last.count)
+	if !ok {return .Stale}
+	if op == .Remove && index == r.last.active {return .Refused}
+	input := lc.Catalog_Input{
+		op = op,
+		expected_revision = r.last.catalog_revision,
+		expected_profile = lc.name_string(&r.last.names[r.last.active]),
+		name = lc.name_string(&r.last.names[index]),
+	}
+	switch r.store.change(r.store.user, r.home, input) {
+	case .None: return .Done
+	case .Conflict: return .Stale
+	case .Busy: return .Busy
+	case .Uncertain: return .Uncertain
+	case .Invalid_Operation, .Exhausted: return .Refused
+	case .IO: return .Failed
+	}
+	return .Failed
+}
+
+@(private)
+change_color :: proc(r: ^Reader, key: u64) -> Code {
+	index, ok := screenfence.key_open(key, r.stamp, 4)
+	if !ok || index < 1 || !r.last.has_settings {return .Stale}
+	change := lc.Appearance_Change{color = lc.Color(index), expected = r.last.settings_revision}
+	#partial switch r.store.color(r.store.user, r.home, lc.name_string(&r.last.names[r.last.active]), change) {
+	case .None: return .Done
+	case .Stale, .Bad_Profile, .Missing: return .Stale
+	case .Busy: return .Busy
+	case .Uncertain: return .Uncertain
+	}
+	return .Failed
+}
+
+@(private)
+send :: proc(r: ^Reader, command: webhost.Workers_Command) -> Code {
+	switch r.store.command(r.store.user, r.home, &r.session, command) {
+	case .None: return .Done
+	case .Not_Running: return .Not_Running
+	case .Not_Enabled, .Read_Only, .Refused: return .Not_Allowed
+	case .Conflict: return .Conflict
+	case .Timeout, .Invalid_Reply: return .Uncertain
+	case .Unavailable: return .Failed
+	}
+	return .Failed
+}
+
+// The worker commands carry no stamp: their values are absolute and the host
+// refuses a wrong phase.
+reader_act :: proc(r: ^Reader, action: appmodel.Action) -> u8 {
+	switch action.verb {
+	case VERB_USE:
+		return u8(change_catalog(r, .Switch, action.key))
+	case VERB_REMOVE:
+		return u8(change_catalog(r, .Remove, action.key))
+	case VERB_COLOR:
+		return u8(change_color(r, action.key))
+	case VERB_WORKERS:
+		count := action.key & 7
+		if action.key > 12 || count < 1 || count > 4 {return u8(Code.Failed)}
+		return u8(send(r, {verb = .Write, setting = {enabled = action.key >> 3 == 1, count = u8(count)}}))
+	case VERB_START:
+		return u8(send(r, {verb = .Start}))
+	case VERB_STOP:
+		return u8(send(r, {verb = .Stop}))
+	}
+	return appmodel.CODE_UNSUPPORTED
+}
