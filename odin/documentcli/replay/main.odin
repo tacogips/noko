@@ -138,16 +138,16 @@ counting_host :: proc(cnt: ^Counting) -> dc.Host {
 			c.checks += 1
 			return c.child_fail
 		},
-		run = proc(ctx: rawptr, req: ^ad.Request, fd: i32, allocator: runtime.Allocator) -> (ad.Batch, ad.Reject) {
+		run = proc(ctx: rawptr, req: ^ad.Request, fd: i32, allocator: runtime.Allocator) -> (ad.Batch, ad.Reject, dc.Run_Failure) {
 			c := (^Counting)(ctx)
 			c.runs += 1
 			b, ok := ad.batch_make(len(req.names), 0, allocator)
-			if !ok {return {}, .Allocation}
+			if !ok {return {}, .Allocation, .None}
 			for i in 0 ..< len(req.names) {
 				b.items[i] = ad.Item{format = .Csv, input_bytes = 1}
 			}
 			b.completed, b.succeeded, b.reason = len(req.names), len(req.names), .Complete
-			return b, .None
+			return b, .None, .None
 		},
 		close = proc(ctx: rawptr, fd: i32) {
 			c := (^Counting)(ctx)

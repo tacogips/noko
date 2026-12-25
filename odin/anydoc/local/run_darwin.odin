@@ -39,6 +39,9 @@ Stage :: enum u8 {
 Hook :: struct {
 	ctx:  rawptr,
 	call: proc(ctx: rawptr, stage: Stage, index: int),
+	// Asked after the input of an item was really closed: true reports that
+	// close as failed.
+	close_fails: proc(ctx: rawptr, index: int) -> bool,
 }
 
 when HOOKS {
@@ -86,6 +89,17 @@ fd_meta :: proc(fd: i32) -> (m: Meta, ok: bool) {
 		if posix.errno() != .EINTR {return {}, false}
 	}
 	return {}, false
+}
+
+// Closes the input of item `index`. It is tried once: after a failure the state
+// of the descriptor is unspecified, and its number may already be in use again.
+@(private)
+close_input :: proc(fd: i32, index: int) -> bool {
+	closed := posix.close(posix.FD(fd)) == .OK
+	when HOOKS {
+		if hook.close_fails != nil && hook.close_fails(hook.ctx, index) {return false}
+	}
+	return closed
 }
 
 // found=false with ok=true means the name does not exist.
@@ -185,8 +199,11 @@ open_failure :: proc() -> anydoc.Failure {
 	return .Io
 }
 
+// Opens one input, works on the held descriptor and closes it before the item is
+// returned. An item whose input does not close is Io and publishes nothing; its
+// debits stay. An item that failed already keeps its failure.
 @(private)
-process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
+process :: proc(c: ^Run, index: int) -> anydoc.Item {
 	l := c.req.limits
 	b := &c.batch.budget
 	name := c.req.names[index]
@@ -198,7 +215,7 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	// Precheck relative to the directory, never following a link.
 	pre, found, ok := named_meta(c.dir, cname)
 	if !ok || !found {return {failure = .Io}}
-	// Detect reads only a bounded head and charges it below, so admission is checked against
+	// Detect reads a bounded head (and, for an EPUB candidate, more) and charges it below, so admission is checked against
 	// an empty budget and cannot refuse on earlier items' usage. Convert admits against the live budget.
 	admit_budget := b^
 	if detect_only {admit_budget = {}}
@@ -209,7 +226,19 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 
 	fd := i32(posix.openat(posix.FD(c.dir), cname, {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
 	if fd < 0 {return {failure = open_failure()}}
-	defer posix.close(posix.FD(fd))
+	item := process_held(c, index, fd, pre, admit_budget)
+	if !close_input(fd, index) && item.failure == .None {return {failure = .Io}}
+	return item
+}
+
+// Everything done with the open input. `fd` is borrowed: `process` closes it.
+// The returned Markdown borrows the batch arena, never the input.
+@(private)
+process_held :: proc(c: ^Run, index: int, fd: i32, pre: Meta, admit_budget: anydoc.Budget) -> anydoc.Item {
+	l := c.req.limits
+	b := &c.batch.budget
+	name := c.req.names[index]
+	detect_only := c.req.operation == .Detect
 	fire(.After_Open, index)
 
 	// The descriptor must be the file that was checked.

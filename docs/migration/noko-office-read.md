@@ -354,8 +354,10 @@ sheet_text   :: proc(sheet: []u8, s: ^Shared, o: ^Out, rows: ^u64, b: ^anydoc.Bu
 - A cell with `t="s"` needs a first `v` that names a string: an empty cell element, a missing `v` or
   an empty one is `Malformed`. A cell of another type, or a styled blank, may be empty.
 - The flat value of a shared string (leading whitespace dropped, trailing spaces kept) is rendered
-  once into a direct-mapped cache and copied for later references. A value that does not fit, or whose
-  slot holds another string, is rendered each time. Output and charges are the same either way.
+  into the cell that first references it and, when the cell took it whole, copied from there into a
+  direct-mapped cache for later references. A value without room in the cache, or whose slot holds
+  another string, is rendered each time. No reference renders a value twice. Output and charges are
+  the same either way.
 - Text and CDATA that are not printed (skipped subtrees, instructions, formulas, unused cell content)
   must still be XML characters, also after the output is full.
 - Any other type: print `v`. If the cell had no `v`, print the `t` elements inside `is`, without `rPh`. `f`

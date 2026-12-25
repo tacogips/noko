@@ -10,8 +10,9 @@ package pdfinspect
 // no-replace rename. The identity of the stage and of each file is recorded
 // from the descriptor that created it. A name is verified, renamed or removed
 // only while it still is that entry. Before the rename a failure leaves no
-// published batch. After the rename nothing is rolled back. The decision at
-// each step is `pub_step`.
+// published batch. After the rename nothing is rolled back, also when a
+// directory then does not close: the outcome is committed with `Io`. The
+// decision at each step is `pub_step`.
 
 import "core:mem"
 
@@ -81,6 +82,8 @@ Extract_Error :: enum u8 {
 }
 
 Extract_Outcome :: struct {
+	// Not .None with `state.committed`: the batch is published, but a directory
+	// did not close.
 	err:     Extract_Error,
 	failure: Failure,
 	state:   Pub_State,
@@ -126,23 +129,48 @@ Entry_Check :: struct {
 	images:   bool,
 	bad:      bool,
 	seen:     [MAX_FILES]bool,
+	parses:   int, // names parsed, counted in test builds only
 }
 
+// The index of a leaf exactly as `leaf_name` spells it for this kind, -1 for any
+// other name.
+@(private)
+leaf_index :: proc "contextless" (name: string, images: bool, parses: ^int = nil) -> int {
+	when ODIN_TEST {
+		if parses != nil {
+			parses^ += 1
+		}
+	}
+	prefix := "image-" if images else "attachment-"
+	DIGITS :: 4
+	if len(name) != len(prefix) + DIGITS + len(".bin") || name[:len(prefix)] != prefix || name[len(prefix) + DIGITS:] != ".bin" {
+		return -1
+	}
+	index := 0
+	for k in len(prefix) ..< len(prefix) + DIGITS {
+		if name[k] < '0' || name[k] > '9' {
+			return -1
+		}
+		index = index * 10 + int(name[k] - '0')
+	}
+	return index
+}
+
+// Checks one listed name against the expected set, in constant work. The first
+// entry that is not an expected, unseen leaf stops the listing.
 @(private)
 visit_entry :: proc(user: rawptr, name: string) -> bool {
 	c := (^Entry_Check)(user)
 	if name == "." || name == ".." {
 		return true
 	}
-	leaf: [LEAF_BYTES]u8
-	for k in 0 ..< c.expected {
-		if leaf_name(leaf[:], c.images, k) == name && !c.seen[k] {
-			c.seen[k] = true
-			c.count += 1
-			return true
-		}
+	index := leaf_index(name, c.images, &c.parses)
+	if index < 0 || index >= min(c.expected, len(c.seen)) || c.seen[index] {
+		c.bad = true
+		return false
 	}
-	c.bad = true
+	c.seen[index] = true
+	c.count += 1
 	return true
 }
 
@@ -347,7 +375,12 @@ extract :: proc(
 		st = pub_step(st, Pub_Input{op = .Grant, ok = false})
 		return fail_extract(st, .Denied if oerr == .Denied || oerr == .Missing else .Io)
 	}
-	defer fs.close(fs.ctx, rfd)
+	// Closed once: by the defer on a refusal, or explicitly on success, where a
+	// failure counts.
+	root_open := true
+	defer if root_open {
+		_ = fs.close(fs.ctx, rfd)
+	}
 	euid := fs.euid(fs.ctx)
 	pinned, perr := fs.stat(fs.ctx, rfd)
 	if perr != .None {
@@ -362,6 +395,10 @@ extract :: proc(
 	if count == 0 {
 		if !granted {
 			return fail_extract(st, .Collision if found else .Denied)
+		}
+		root_open = false
+		if fs.close(fs.ctx, rfd) != .None {
+			return fail_extract(st, .Io)
 		}
 		return Extract_Outcome{state = st, files = 0}
 	}
@@ -491,7 +528,9 @@ extract :: proc(
 		}
 		if out.err == .None {
 			chk := Entry_Check{expected = count, images = images}
-			if e := fs.entries(fs.ctx, stage, visit_entry, &chk); e != .None {
+			// A listing that the visitor stopped reports Io too: the set is
+			// refused by the Verify step, not as a failed listing.
+			if e := fs.entries(fs.ctx, stage, visit_entry, &chk); e != .None && !chk.bad {
 				out.err = .Io
 			} else if chk.bad || chk.count != count {
 				all_equal = false
@@ -535,9 +574,16 @@ extract :: proc(
 			st = pub_step(st, Pub_Input{op = .Rename, ok = rerr == .None})
 			switch {
 			case st.committed:
-				_ = fs.close(fs.ctx, stage)
 				budget.published += total // admitted above, cannot exceed the cap
-				return Extract_Outcome{state = st, files = count}
+				// Both are closed, whatever the first reports. The batch stays.
+				stage_closed := fs.close(fs.ctx, stage) == .None
+				root_open = false
+				root_closed := fs.close(fs.ctx, rfd) == .None
+				done := Extract_Outcome{state = st, files = count}
+				if !stage_closed || !root_closed {
+					done.err = .Io
+				}
+				return done
 			case rerr == .Exists:
 				out.err = .Collision
 			case:

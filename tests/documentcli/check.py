@@ -134,6 +134,10 @@ def main():
         d.mkdir(mode=0o700)
         return d
 
+    # The oracle's cancellation child is killed and reaped on every exceptional exit.
+    reaping = cli_oracle.check_interrupted()
+    require(not reaping, "the cancellation child is not owned: " + "; ".join(reaping))
+
     # ---- the pinned EPUB reader, checked by the one shared gate ---------------------------------------
     gate_spec = importlib.util.spec_from_file_location("anydoc_gate", ROOT / "tests/anydoc/check.py")
     gate = importlib.util.module_from_spec(gate_spec)

@@ -30,8 +30,6 @@ foreign libc {
 	c_getattrlistat :: proc(fd: c.int, path: cstring, attrs: rawptr, buf: rawptr, size: c.size_t, options: c.ulong) -> c.int ---
 	@(private, link_name = "sigaction")
 	c_sigaction :: proc(sig: c.int, act: ^Sigaction, old: ^Sigaction) -> c.int ---
-	@(private, link_name = "dup")
-	c_dup :: proc(fd: c.int) -> c.int ---
 	@(private, link_name = "dup2")
 	c_dup2 :: proc(from: c.int, to: c.int) -> c.int ---
 	@(private, link_name = "write")
@@ -134,26 +132,69 @@ open_dir_at :: proc(parent: i32, name: string) -> (fd: i32, f: Root_Failure) {
 	return -1, .Open
 }
 
+// The calls of the authority walk, so that a test can follow each descriptor it
+// owns. `fds` supplies `dup_above` and `close`. `user` is borrowed for the walk.
 @(private)
-host_open_root :: proc(ctx: rawptr, root: string) -> (i32, Root_Failure) {
+Walk_Calls :: struct {
+	fds:      Guard_Calls,
+	open_top: proc(user: rawptr) -> (c.int, Root_Failure),
+	open_at:  proc(user: rawptr, parent: c.int, name: string) -> (c.int, Root_Failure),
+	verify:   proc(user: rawptr, fd: c.int, root: string) -> Root_Failure,
+}
+
+// Opens `root` component by component. The result is one owned descriptor above the
+// standard slots, or -1 with nothing left open. A directory in a standard slot would be
+// taken for stderr and redirected by the guard of the converter run.
+@(private)
+walk_root :: proc(calls: Walk_Calls, root: string) -> (c.int, Root_Failure) {
 	// The caller validated the spelling (root_ok); this walk never expands or normalizes.
-	cur := i32(posix.open("/", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
-	if cur < 0 {return -1, .Open}
+	user := calls.fds.user
+	cur, tf := calls.open_top(user)
+	if tf != .None {return -1, tf}
 	start := 1
 	for i in 1 ..= len(root) {
 		if i == len(root) || root[i] == '/' {
-			next, nf := open_dir_at(cur, root[start:i])
-			posix.close(posix.FD(cur))
+			next, nf := calls.open_at(user, cur, root[start:i])
+			// A parent that did not close may still hold a standard slot: refuse.
+			released := calls.fds.close(user, cur) == 0
 			if nf != .None {return -1, nf}
+			if !released {
+				_ = calls.fds.close(user, next)
+				return -1, .Open
+			}
 			cur = next
 			start = i + 1
 		}
 	}
-	if vf := verify_root(cur, root); vf != .None {
-		posix.close(posix.FD(cur))
+	if vf := calls.verify(user, cur, root); vf != .None {
+		_ = calls.fds.close(user, cur)
 		return -1, vf
 	}
-	return cur, .None
+	safe, ok := lift_fd(calls.fds, cur)
+	if !ok {return -1, .Open}
+	return safe, .None
+}
+
+@(private)
+real_walk_calls :: proc() -> Walk_Calls {
+	open_top :: proc(user: rawptr) -> (c.int, Root_Failure) {
+		fd := c.int(posix.open("/", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}))
+		return fd, .None if fd >= 0 else .Open
+	}
+	open_at :: proc(user: rawptr, parent: c.int, name: string) -> (c.int, Root_Failure) {
+		fd, f := open_dir_at(i32(parent), name)
+		return c.int(fd), f
+	}
+	verify :: proc(user: rawptr, fd: c.int, root: string) -> Root_Failure {
+		return verify_root(i32(fd), root)
+	}
+	return Walk_Calls{fds = real_guard_calls(), open_top = open_top, open_at = open_at, verify = verify}
+}
+
+@(private)
+host_open_root :: proc(ctx: rawptr, root: string) -> (i32, Root_Failure) {
+	fd, f := walk_root(real_walk_calls(), root)
+	return i32(fd), f
 }
 
 @(private)
@@ -247,7 +288,7 @@ host_check_children :: proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failu
 }
 
 @(private)
-host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject) {
+host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject, Run_Failure) {
 	grant := local.Grant {
 		dir  = fd,
 		read = true,
@@ -261,24 +302,7 @@ host_run :: proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.
 		handler = transmute(uintptr)on_sigint,
 	}
 	_ = c_sigaction(SIGINT, &act, nil)
-	// Native PDF code logs to fd 2 even without CG_PDF_VERBOSE; stderr carries fixed
-	// reason codes only, so fd 2 points at a read-only /dev/null while the converter runs: its writes fail and print nothing.
-	saved := c.int(-1)
-	null := c.int(posix.open("/dev/null", {.CLOEXEC}))
-	if null >= 0 {
-		saved = c_dup(STDERR_FD)
-		if saved >= 0 && c_dup2(null, STDERR_FD) < 0 {
-			posix.close(posix.FD(saved))
-			saved = -1
-		}
-		posix.close(posix.FD(null))
-	}
-	batch, reject := local.run(req, &grant, &probe, allocator)
-	if saved >= 0 {
-		_ = c_dup2(saved, STDERR_FD)
-		posix.close(posix.FD(saved))
-	}
-	return batch, reject
+	return run_guarded(real_guard_calls(), local.run, req, &grant, &probe, allocator)
 }
 
 @(private)

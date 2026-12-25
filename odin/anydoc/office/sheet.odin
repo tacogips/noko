@@ -20,10 +20,10 @@ Span :: struct {
 Cached :: struct {
 	key:                    u32, // string index + 1, 0 when free
 	start, content, length: u32, // in Cache.bytes; content ends at the last visible character
-	kept:                   bool, // false: the value did not fit and is rendered each time
+	kept:                   bool, // false: the value had no room and is rendered each time
 }
 
-// Flat values of shared strings, rendered once and copied for later references. The zero
+// Flat values of shared strings, rendered into their first cell and copied for later references. The zero
 // value caches nothing. At most CACHE_SLOTS records and CACHE_BYTES bytes per workbook.
 @(private)
 Cache :: struct {
@@ -221,11 +221,14 @@ shared_text :: proc(index: u64, s: ^Shared, o: ^Out, b: ^anydoc.Budget, l: anydo
 	// index < len(s.table), which fits u32 because a span is offsets into a capped part.
 	key := u32(index) + 1
 	slot := &cache.slots[index % u64(len(cache.slots))]
-	if slot.key == 0 {
-		if f := cache_fill(cache, slot, key, raw); f != .None {return f}
+	if slot.key == key && slot.kept {
+		cached_text(o, cache.bytes[slot.start:][:slot.length], int(slot.content))
+		return .None
 	}
-	if slot.key != key || !slot.kept {return span_text(cache, raw, o)}
-	cached_text(o, cache.bytes[slot.start:][:slot.length], int(slot.content))
+	// The cell is rendered once; a first arrival is then copied from it.
+	start := o.sink.len
+	if f := span_text(cache, raw, o); f != .None {return f}
+	if slot.key == 0 {cache_keep(cache, slot, key, o, start)}
 	return .None
 }
 
@@ -240,25 +243,21 @@ span_text :: proc(cache: ^Cache, raw: []u8, o: ^Out) -> anydoc.Failure {
 	return rich_text(&x, 0, o)
 }
 
-// Renders into the free bytes of the cache as a cell would, without trimming the end.
+// Records what a miss wrote into the cell that began at `start`, before out_end trims it.
+// A value the cell did not take whole leaves the slot free. A value without room in the
+// cache takes the slot and is rendered each time.
 @(private)
-cache_fill :: proc(cache: ^Cache, slot: ^Cached, key: u32, raw: []u8) -> anydoc.Failure {
-	sink := anydoc.Sink {
-		buf    = cache.bytes[cache.used:],
-		active = true,
-	}
-	o := Out {
-		sink = &sink, // lifetime: this frame
-		flat = true,
-	}
-	if f := span_text(cache, raw, &o); f != .None {return f}
+cache_keep :: proc(cache: ^Cache, slot: ^Cached, key: u32, o: ^Out, start: int) {
+	sink := o.sink
+	if !sink.active || sink.full || sink.omitted {return}
 	slot^ = {key = key}
-	if !sink.full {
-		slot.start, slot.content, slot.length = u32(cache.used), u32(o.mark), u32(sink.len)
-		slot.kept = true
-		cache.used += sink.len
-	}
-	return .None
+	length := sink.len - start
+	if length > len(cache.bytes) - cache.used {return}
+	copy(cache.bytes[cache.used:], sink.buf[start:sink.len])
+	// out_begin set the mark to `start` and only visible characters moved it.
+	slot.start, slot.content, slot.length = u32(cache.used), u32(o.mark - start), u32(length)
+	slot.kept = true
+	cache.used += length
 }
 
 // What out_rune would have written for a cached value into an open cell: the content up to

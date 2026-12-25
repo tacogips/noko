@@ -640,3 +640,44 @@ cached_strings_match :: proc(t: ^testing.T) {
 		testing.expectf(t, a == b, "cap %d: %v want %v", cap, a, b)
 	}
 }
+
+// A value one byte over the cache is scanned once for each reference, never twice. After
+// an exact fill a new string is rendered each time and the stored one is still copied.
+@(test)
+long_strings_render_once :: proc(t: ^testing.T) {
+	Case :: struct {
+		strings, cells, want: string,
+		parses:               int,
+	}
+	over := strings.repeat("a", CACHE_BYTES + 1, context.temp_allocator)
+	exact := over[:CACHE_BYTES]
+	zero := `<c t="s"><v>0</v></c>`
+	one := `<c t="s"><v>1</v></c>`
+	cases := [?]Case {
+		{join("<si><t>", over, "</t></si>"), zero, over, 1},
+		{join("<si><t>", over, "</t></si>"), join(zero, zero), join(over, "\t", over), 2},
+		{join("<si><t>", exact, "</t></si><si><t>b</t></si>"), join(zero, one, one, zero), join(exact, "\tb\tb\t", exact), 3},
+	}
+	for c, i in cases {
+		part := transmute([]u8)join("<sst>", c.strings, "</sst>")
+		data := transmute([]u8)sheet(join("<row>", c.cells, "</row>"))
+		table, tf := shared_table(part, context.allocator)
+		defer delete(table)
+		testing.expect_value(t, tf, anydoc.Failure.None)
+		shared := Shared{part = part, table = table}
+		made: bool
+		shared.cache, made = cache_make(len(table), len(part), context.allocator)
+		defer cache_destroy(&shared.cache, context.allocator)
+		testing.expect(t, made)
+
+		out := make([]u8, 2 * CACHE_BYTES + 16, context.temp_allocator)
+		sink := anydoc.Sink{buf = out, active = true}
+		o := Out{sink = &sink}
+		rows: u64
+		budget: anydoc.Budget
+		f := sheet_text(data, &shared, &o, &rows, &budget, anydoc.DEFAULT_LIMITS)
+		testing.expect_value(t, f, anydoc.Failure.None)
+		testing.expectf(t, string(out[:sink.len]) == c.want, "case %d: %d bytes", i, sink.len)
+		testing.expectf(t, shared.cache.parses == c.parses, "case %d: %d parses", i, shared.cache.parses)
+	}
+}

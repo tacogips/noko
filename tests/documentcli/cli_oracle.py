@@ -199,6 +199,131 @@ def build_fixtures(fx):
 SECTIONS = ("help", "refusals", "convert", "detect", "policy", "kib", "root", "pipes", "release", "cancel")
 
 
+LIMIT = 1800
+
+
+def interrupted(argv, delay, popen=subprocess.Popen, sleep=time.sleep, **options):
+    """Starts `argv`, sends SIGINT after `delay` seconds and returns (exit, stdout,
+    stderr). The child is owned until it is reaped: any failure abandons it and then
+    propagates as it was."""
+    proc = popen(argv, **options)
+    try:
+        sleep(delay)
+        proc.send_signal(signal.SIGINT)
+        out, err = proc.communicate(timeout=LIMIT)
+    except BaseException as error:
+        abandon(proc, error)
+        raise
+    return proc.returncode, out, err
+
+
+def abandon(proc, error):
+    """Kills, drains and reaps an owned child. Each step runs whether or not the one
+    before it worked; a failure is noted on `error` and never replaces it."""
+
+    def attempt(step, action):
+        try:
+            action()
+        except BaseException as failure:
+            error.add_note(f"cleanup {step}: {failure!r}")
+            return False
+        return True
+
+    def kill_live():
+        if proc.poll() is None:
+            proc.kill()
+
+    attempt("kill", kill_live)
+    if attempt("drain", lambda: proc.communicate(timeout=LIMIT)):
+        return
+    for name in ("stdin", "stdout", "stderr"):
+        pipe = getattr(proc, name, None)
+        if pipe is not None:
+            attempt(f"close {name}", pipe.close)
+    attempt("wait", lambda: proc.wait(timeout=LIMIT))
+
+
+class _Pipe:
+    def __init__(self, broken):
+        self.broken, self.closes = broken, 0
+
+    def close(self):
+        self.closes += 1
+        if self.broken:
+            raise OSError("bad descriptor")
+
+
+class _Child:
+    """A scripted process: what `interrupted` calls, counted."""
+
+    def __init__(self, fault):
+        self.fault, self.kills, self.reaps, self.signals, self.drains = fault, 0, 0, 0, 0
+        self.waits = []
+        self.returncode = 0 if fault == "exited" else None
+        self.stdin, self.stdout, self.stderr = None, _Pipe(fault == "drain"), _Pipe(False)
+
+    def send_signal(self, number):
+        self.signals += 1
+        if self.fault in ("signal", "exited"):
+            raise OSError("no such process")
+
+    def communicate(self, timeout):
+        self.drains += 1
+        if self.fault in ("timeout", "drain") and self.drains == 1:
+            raise subprocess.TimeoutExpired("child", timeout)
+        if self.fault == "drain":
+            raise OSError("read failed")  # nothing was reaped
+        self._reap()
+        return b"out", b"err"
+
+    def wait(self, timeout):
+        self.waits.append(timeout)
+        self._reap()
+        return self.returncode
+
+    def _reap(self):
+        if self.returncode is None:
+            self.returncode = -signal.SIGKILL if self.kills else 130
+        self.reaps += 1
+
+    def poll(self):
+        return self.returncode
+
+    def kill(self):
+        self.kills += 1
+
+
+def check_interrupted():
+    """The owned child under a timeout, a failing drain, a failing signal, a child that
+    had exited already and a normal completion. Returns the failures."""
+    fails = []
+    for fault, kills, drains, raised in (("timeout", 1, 2, subprocess.TimeoutExpired),
+                                         ("drain", 1, 2, subprocess.TimeoutExpired),
+                                         ("signal", 1, 1, OSError), ("exited", 0, 1, OSError), ("none", 0, 1, None)):
+        child = _Child(fault)
+        seen, result, notes = None, None, []
+        try:
+            result = interrupted(["child"], 0, popen=lambda argv: child, sleep=lambda seconds: None)
+        except (subprocess.TimeoutExpired, OSError) as error:
+            seen = type(error)
+            notes = getattr(error, "__notes__", [])
+        if seen is not raised:
+            fails.append(f"{fault}: raised {seen}, want {raised}")
+        if (child.kills, child.drains, child.reaps) != (kills, drains, 1):
+            fails.append(f"{fault}: {child.kills} kills, {child.drains} drains, {child.reaps} reaps, want {kills}, {drains}, 1")
+        # A separate bounded wait and closed pipes only when the drain did not reap.
+        waits = [LIMIT] if fault == "drain" else []
+        closes = (1, 1) if fault == "drain" else (0, 0)
+        if child.waits != waits or (child.stdout.closes, child.stderr.closes) != closes:
+            fails.append(f"{fault}: waits {child.waits} closes {child.stdout.closes},{child.stderr.closes}")
+        visible = any("cleanup drain" in n for n in notes) and any("cleanup close stdout" in n for n in notes)
+        if visible != (fault == "drain") or (fault != "drain" and notes):
+            fails.append(f"{fault}: cleanup notes {notes}")
+        if fault == "none" and result != (130, b"out", b"err"):
+            fails.append(f"none: result {result}")
+    return fails
+
+
 def suite(binary, work, label, only=None, log=None):
     """Run the checks against `binary`. `work` is an existing private scratch directory."""
     only = set(only or SECTIONS)
@@ -221,7 +346,7 @@ def suite(binary, work, label, only=None, log=None):
            "ANTHROPIC_API_KEY": CANARY, "OPENAI_API_KEY": CANARY}
     before = {"fx": tree(fx), "home": tree(home), "cwd": tree(cwd)}
 
-    def run(args, *, stdout=subprocess.PIPE, pre=None, timeout=120, fixed_cwd=None):
+    def run(args, *, stdout=subprocess.PIPE, pre=None, timeout=LIMIT, fixed_cwd=None):
         return subprocess.run([str(binary), *args], stdin=subprocess.DEVNULL, stdout=stdout, stderr=subprocess.PIPE,
                               env=env, cwd=fixed_cwd or cwd, preexec_fn=pre, timeout=timeout)
 
@@ -534,6 +659,19 @@ def suite(binary, work, label, only=None, log=None):
         piped = run(doc("convert", ["basic.csv"]))
         check(f.returncode == 0 and sink.read_bytes() == piped.stdout, "file and pipe results differ")
         sink.unlink()
+        # A closed stderr must not let the directory grant take its slot. Which slot the
+        # authority walk ends in alternates with the depth, so two depths one apart.
+        shallow = make_private(base / "slot")
+        for root in (shallow, make_private(shallow / "deeper")):
+            (root / "basic.csv").write_bytes(files["basic.csv"])
+            os.chmod(root / "basic.csv", 0o600)
+            args = doc("convert", ["basic.csv"], d=os.path.realpath(root))
+            normal = run(args)
+            bare = run(args, pre=lambda: os.close(2))
+            what = f"closed stderr in {root.name}"
+            check(normal.returncode == 0 and normal.stderr == b"", f"{what}: baseline exit {normal.returncode} {normal.stderr[:200]!r}")
+            check(bare.returncode == 0 and bare.stderr == b"", f"{what}: exit {bare.returncode} {bare.stderr[:200]!r}")
+            check(bare.stdout == normal.stdout, f"{what}: stdout differs: {bare.stdout[:200]!r}")
 
     # ---- the rest of the CLI is untouched --------------------------------------------------------------------------------------
     if "release" in only:
@@ -561,16 +699,14 @@ def suite(binary, work, label, only=None, log=None):
         cancelled = None
         outcomes = []
         for delay in (0.25, 0.15, 0.35, 0.1, 0.5, 0.2):
-            proc = subprocess.Popen([str(binary), *doc("convert", names, "--policy", "continue", d=os.path.realpath(big))],
-                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
-            time.sleep(delay)
-            proc.send_signal(signal.SIGINT)
-            out, err = proc.communicate(timeout=120)
-            outcomes.append(proc.returncode)
-            if proc.returncode == 130:
+            code, out, err = interrupted(
+                [str(binary), *doc("convert", names, "--policy", "continue", d=os.path.realpath(big))], delay,
+                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, cwd=cwd)
+            outcomes.append(code)
+            if code == 130:
                 cancelled = (out, err)
                 break
-            if proc.returncode == -signal.SIGINT:
+            if code == -signal.SIGINT:
                 check(out == b"", "a signal before the latch printed output")
         check(cancelled is not None, f"SIGINT never produced a cancelled batch: {outcomes}")
         if cancelled:

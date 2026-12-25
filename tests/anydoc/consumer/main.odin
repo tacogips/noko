@@ -655,7 +655,99 @@ scenario_races :: proc(env: Env) {
 		}
 		race.mode = .None
 		detect_races(env)
+		close_faults(env)
 	}
+}
+
+// The input of one item does not close. `failed` counts the closes asked about.
+Close_Fault :: struct {
+	index:  int,
+	closes: [2]int,
+}
+
+close_fails :: proc(ctx: rawptr, index: int) -> bool {
+	f := (^Close_Fault)(ctx)
+	if index >= 0 && index < len(f.closes) {f.closes[index] += 1}
+	return index == f.index
+}
+
+// A failed close turns a successful item into Io with no format and no Markdown,
+// keeps every debit and leaves the policy to the state machine. A refused item
+// keeps its refusal.
+close_faults :: proc(env: Env) {
+	when local.HOOKS {
+		Case :: struct {
+			op:          anydoc.Operation,
+			first, next: string,
+		}
+		// The two names differ: admission refuses a duplicate before anything is opened.
+		cases := [?]Case {
+			{.Detect, "japanese.csv", "basic.csv"},
+			{.Detect, "ten-0.epub", "basic.csv"},
+			{.Convert, "japanese.csv", "basic.csv"},
+			{.Convert, "ten-0.epub", "basic.csv"},
+		}
+		fault: Close_Fault
+		// lifetime: `fault` outlives the hook, which is restored before it ends.
+		local.set_hook(local.Hook{ctx = &fault, close_fails = close_fails})
+		defer local.set_hook(local.Hook{ctx = nil, call = race_hook})
+		fds_before := count_fds()
+		for c in cases {
+			names := []string{c.first, c.next}
+			// The clean batch keeps its arena until the suffix has been compared.
+			fault = {index = -1}
+			clean, clean_rej := run_batch(env.dirfd, c.op, .Continue, names, base_limits())
+			defer anydoc.batch_release(&clean)
+			if !two_slots(clean, clean_rej, "clean", c.op, c.first) {continue}
+			check(clean.completed == 2 && clean.succeeded == 2 && fault.closes == {1, 1}, "close %v %s: clean run %d %d %v", c.op, c.first, clean.completed, clean.succeeded, fault.closes)
+
+			fault = {index = 0}
+			b, rej := run_batch(env.dirfd, c.op, .Continue, names, base_limits())
+			defer anydoc.batch_release(&b)
+			if !two_slots(b, rej, "continue", c.op, c.first) {continue}
+			check(b.completed == 2 && b.succeeded == 1 && b.failed == 1, "close %v %s: completed %d succeeded %d", c.op, c.first, b.completed, b.succeeded)
+			check(fault.closes == {1, 1}, "close %v %s: %v closes", c.op, c.first, fault.closes)
+			item := b.items[0]
+			check(item.failure == .Io && item.format == .Unknown && len(item.markdown) == 0, "close %v %s: %v %v", c.op, c.first, item.failure, item.format)
+			check(b.items[1].failure == .None && b.items[1].format == .Csv, "close %v %s: next item disturbed", c.op, c.first)
+			check(string(b.items[1].markdown) == string(clean.items[1].markdown), "close %v %s: next Markdown %q", c.op, c.first, string(b.items[1].markdown))
+			check(b.budget == clean.budget, "close %v %s: budget %v want %v", c.op, c.first, b.budget, clean.budget)
+
+			fault = {index = 0}
+			stopped, stop_rej := run_batch(env.dirfd, c.op, .Stop, names, base_limits())
+			defer anydoc.batch_release(&stopped)
+			if !two_slots(stopped, stop_rej, "stop", c.op, c.first) {continue}
+			check(stopped.completed == 1 && stopped.reason == .Stopped && stopped.items[0].failure == .Io, "close %v %s: stop %d %v", c.op, c.first, stopped.completed, stopped.reason)
+			check(untouched(stopped.items[1]), "close %v %s: suffix touched", c.op, c.first)
+			check(fault.closes == {1, 0}, "close %v %s: stop %v closes", c.op, c.first, fault.closes)
+		}
+
+		// A refusal is not replaced by the failed close.
+		if !fresh_file("swap.csv", "a,b\n1,2\n") {
+			check(false, "close denied: cannot prepare swap.csv")
+		} else {
+			race.target, race.mode = "swap.csv", .Chmod_After_Read
+			fault = {index = 0}
+			local.set_hook(local.Hook{ctx = &fault, call = race_hook, close_fails = close_fails})
+			b, rej := run_batch(env.dirfd, .Convert, .Continue, []string{"swap.csv", "basic.csv"}, base_limits())
+			defer anydoc.batch_release(&b)
+			if two_slots(b, rej, "denied", .Convert, "swap.csv") {
+				check(b.completed == 2 && b.items[0].failure == .Denied, "close denied: %d %v", b.completed, b.items[0].failure)
+				check(fault.closes == {1, 1}, "close denied: %v closes", fault.closes)
+			}
+			race.mode = .None
+			check(fresh_file("swap.csv", "a,b\n1,2\n"), "close denied: cannot restore swap.csv")
+		}
+		check(count_fds() == fds_before, "close faults: %d descriptors before, %d after", fds_before, count_fds())
+	}
+}
+
+// A two-name batch that was admitted has two slots. Anything else is a failure and
+// its slots must not be read.
+two_slots :: proc(b: anydoc.Batch, rej: anydoc.Reject, run: string, op: anydoc.Operation, name: string) -> bool {
+	ok := rej == .None && len(b.items) == 2
+	check(ok, "close %v %s: %s run rejected %v with %d slots", op, name, run, rej, len(b.items))
+	return ok
 }
 
 // Detect reads only a head and still rechecks its descriptor, for text and Office names.

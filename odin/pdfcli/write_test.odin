@@ -165,6 +165,8 @@ Fake :: struct {
 	stats_ok:     int, // descriptor lookups that succeed first
 	stat_at_fails: bool,
 	entries_fails: bool,
+	// The whole stage is listed and then its stream does not close.
+	entries_close_fails: bool,
 	pages:        [dynamic]int, // of each output judged
 	close_fails:  i32, // the close of this descriptor fails, 0 for none
 	parent_syncs: int,
@@ -554,7 +556,7 @@ f_entries :: proc(ctx: rawptr, dir: i32, visit: pdfinspect.Visit, user: rawptr) 
 			return .Io
 		}
 	}
-	return .None
+	return .Io if s.entries_close_fails else .None
 }
 
 @(private = "file")
@@ -1033,20 +1035,22 @@ test_write_failed_lookups_publish_nothing :: proc(t: ^testing.T) {
 	LEFT :: "noko: error: writing the output failed, a private staging file may remain\n"
 	Case :: struct {
 		split, stat, stat_at, entries: bool,
+		entries_close:                 bool,
 		stats_ok:                      int,
 		err:                           string,
 		remain:                        int,
 	}
 	for c, k in ([]Case {
-		{false, false, true, false, 0, LEFT, 1},
-		{true, false, true, false, 0, LEFT, 4},
-		{true, false, false, true, 0, REFUSED, 0},
+		{false, false, true, false, false, 0, LEFT, 1},
+		{true, false, true, false, false, 0, LEFT, 4},
+		{true, false, false, true, false, 0, REFUSED, 0},
+		{true, false, false, false, true, 0, REFUSED, 0},
 		// The stage, then the first part, has no identity.
-		{false, true, false, false, 0, LEFT, 1},
-		{true, true, false, false, 0, LEFT, 1},
-		{true, true, false, false, 1, LEFT, 2},
+		{false, true, false, false, false, 0, LEFT, 1},
+		{true, true, false, false, false, 0, LEFT, 1},
+		{true, true, false, false, false, 1, LEFT, 2},
 	}) {
-		s := Fake{pdf = paged_pdf(3), stat_fails = c.stat, stats_ok = c.stats_ok, stat_at_fails = c.stat_at, entries_fails = c.entries}
+		s := Fake{pdf = paged_pdf(3), stat_fails = c.stat, stats_ok = c.stats_ok, stat_at_fails = c.stat_at, entries_fails = c.entries, entries_close_fails = c.entries_close}
 		defer fake_destroy(&s)
 		args := []string{"split", "a.pdf", "--each-page", "--output-dir", "parts"} if c.split else []string{"optimize", "a.pdf", "--output", "out.pdf"}
 		testing.expectf(t, run_fake(&s, args) == 7, "case %d", k)

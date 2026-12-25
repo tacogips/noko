@@ -135,7 +135,9 @@ bounded_proc :: proc(
 // Reserve, read, probe and recheck one admitted descriptor. `have` is a prefix already read
 // and charged: only the rest is reserved and read, and the buffer is the whole file. Every
 // read attempt and the EOF probe are charged, retries included. The caller frees `input`
-// even on failure. Growth, shrink, swap or a permission change since the open fails as Io.
+// even on failure. A byte at the probe or a descriptor left without a name is Io. The
+// recheck readmits the file first: over a cap is Limit, refused permissions are Denied
+// (other bits that pass are accepted) and an admitted file of another size is Io.
 @(private)
 load_input :: proc(c: ^Run, index: int, fd: i32, opened: Meta, admit: anydoc.Budget, have: []u8) -> (input: []u8, f: anydoc.Failure) {
 	l := c.req.limits

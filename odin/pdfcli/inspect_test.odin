@@ -95,6 +95,12 @@ Script :: struct {
 	swap, swapped:            bool,
 	made, put:                posix.stat_t, // the stage made, the one put there
 	opens, closes, renames:   int, // of `Fs`
+	// `late_close_fs`: which directory does not close.
+	fail_stage_close:         bool,
+	fail_root_close:          bool,
+	root_fd, stage_fd:        i32,
+	root_closes:              int,
+	stage_closes:             int,
 }
 
 @(private = "file")
@@ -621,6 +627,88 @@ counted_fs :: proc(s: ^Script) -> pdfinspect.Fs {
 	fs.unlink = unlink
 	fs.rmdir = rmdir
 	return fs
+}
+
+// The real operations; the granted directory or the stage can fail to close
+// after it was released. lifetime: `s` outlives the returned table's use.
+@(private = "file")
+late_close_fs :: proc(s: ^Script) -> pdfinspect.Fs {
+	open_root :: proc(ctx: rawptr, path: string) -> (i32, pdfinspect.Fs_Err) {
+		fs := pdfinspect.real_fs()
+		fd, err := fs.open_root(nil, path)
+		if err == .None {
+			(^Script)(ctx).root_fd = fd
+		}
+		return fd, err
+	}
+	mkdir :: proc(ctx: rawptr, dir: i32, name: string) -> (i32, pdfinspect.Fs_Err, bool) {
+		fs := pdfinspect.real_fs()
+		fd, err, residue := fs.mkdir(nil, dir, name)
+		if err == .None {
+			(^Script)(ctx).stage_fd = fd
+		}
+		return fd, err, residue
+	}
+	close :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
+		s := (^Script)(ctx)
+		fs := pdfinspect.real_fs()
+		err := fs.close(nil, fd)
+		if fd == s.root_fd {
+			s.root_closes += 1
+			return .Io if s.fail_root_close else err
+		}
+		if fd == s.stage_fd {
+			s.stage_closes += 1
+			return .Io if s.fail_stage_close else err
+		}
+		return err
+	}
+	fs := pdfinspect.real_fs()
+	fs.ctx = s // the other real operations ignore it
+	fs.open_root = open_root
+	fs.mkdir = mkdir
+	fs.close = close
+	return fs
+}
+
+@(test)
+test_extraction_warns_when_a_directory_does_not_close :: proc(t: ^testing.T) {
+	pdf := attached_pdf()
+	defer delete(pdf)
+	Case :: struct {
+		stage, root: bool,
+	}
+	for c, k in ([]Case{{true, false}, {false, true}, {true, true}}) {
+		s := extract_script(pdf)
+		defer script_destroy(&s)
+		s.fs = late_close_fs(&s)
+		s.fail_stage_close = c.stage
+		s.fail_root_close = c.root
+		root := grant_dir(t)
+		testing.expectf(t, run_extraction(&s, root) == 7, "case %d", k)
+		testing.expect_value(t, string(s.err[:]), "noko: error: the output was published but could not be confirmed on disk (filesystem)\n")
+		testing.expect_value(t, len(s.out), 0)
+		testing.expect_value(t, s.stage_closes, 1)
+		testing.expect_value(t, s.root_closes, 1)
+		testing.expect_value(t, s.reported, 1)
+		testing.expect_value(t, s.reports[0].phase, pdfinspect.Pub_Phase.Reported)
+		testing.expect_value(t, s.reports[0].err, pdfinspect.Pub_Err.Report_Failed)
+		testing.expect(t, s.reports[0].committed)
+		testing.expect(t, present(root, "attachments"))
+	}
+
+	// Nothing was published, so there is no warning and nothing to report.
+	plain := tiny_pdf()
+	defer delete(plain)
+	empty := extract_script(plain)
+	defer script_destroy(&empty)
+	empty.fs = late_close_fs(&empty)
+	empty.fail_root_close = true
+	testing.expect_value(t, run_extraction(&empty, grant_dir(t)), 7)
+	testing.expect_value(t, string(empty.err[:]), "noko: error: writing the output failed (filesystem)\n")
+	testing.expect_value(t, len(empty.out), 0)
+	testing.expect_value(t, empty.root_closes, 1)
+	testing.expect_value(t, empty.reported, 0)
 }
 
 // `name` under `root`, a link not followed, is the directory `want` describes.

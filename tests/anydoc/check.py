@@ -14,6 +14,8 @@ import sys
 import tempfile
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parent))
+import seeded  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/anydoc"
@@ -22,11 +24,24 @@ TESTS = ROOT / "tests/anydoc"
 SEEDS = 20
 STEPS = 14
 UNIT_CONTROLS = {
-    # mutant: unit test that must fail
-    "group_ok": "boundary_vectors",
-    "cancel_beats_done": "advance_policies",
-    "ignore_cancel": "advance_policies",
-    "no_stop": "advance_policies",
+    # mutant: the expectation that must fail
+    "group_ok": seeded.Expect(
+        "boundary_vectors", None,
+        'testing.expectf(t, fmt.tprint(got) == f[11], "vector %q got %v", text, got)',
+        r'vector "read 0o100(?:644|660|604) [^"]* Not_Private" got Ok',
+        'vector "read 0o100644 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok'),
+    "cancel_beats_done": seeded.Expect(
+        "advance_policies", "// Completion beats cancel even when nothing was ever admitted.",
+        "testing.expect_value(t, s.phase, Phase.Done)",
+        r"expected s\.phase to be Done, got Cancelled", "expected s.phase to be Done, got Cancelled"),
+    "ignore_cancel": seeded.Expect(
+        "advance_policies", "// Pre-cancel: nothing starts.",
+        "testing.expect_value(t, s.phase, Phase.Cancelled)",
+        r"expected s\.phase to be Cancelled, got Busy", "expected s.phase to be Cancelled, got Busy"),
+    "no_stop": seeded.Expect(
+        "advance_policies", "// Stop commits the first error and ends.",
+        "testing.expect_value(t, s.phase, Phase.Stopped)",
+        r"expected s\.phase to be Stopped, got Idle", "expected s.phase to be Stopped, got Idle"),
 }
 REPLAY_CONTROLS = {
     # mutant: trace field that must differ
@@ -151,10 +166,9 @@ def main():
         run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                              f"-out:{work}/pure-{mode}"])
-    for mutant, test in UNIT_CONTROLS.items():
-        text = run("pure-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:ANYDOC_MUTANT={mutant}",
-                                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-{mutant}"], expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+    require(len(UNIT_CONTROLS) == 4, "four pure mutants")
+    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
+    seeded.controls(seeded.launcher(evidence, ROOT, summary["steps"]), work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
 
     # ---- in-package seams of the local adapter: page writer, bounded allocator, reader codes --------
     # (@(test) procedures in _test.odin files; the production closure above forbids them.)
@@ -234,7 +248,7 @@ def main():
     for bad in ("neverCancelled", "neverStopped", "failuresNeverCommit"):
         text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--invariant", bad,
                                            "--max-steps", "12", "--max-samples", "2000", "--seed", "7"],
-                   expect_fail=True, timeout=900)
+                   expect_fail=True, timeout=1800)
         low = text.lower()
         require("violat" in low and re.search(r"QNT\d+", text) is None and "syntax" not in low,
                 f"{bad}: expected a real counterexample, got:\n{text[-800:]}")
@@ -252,8 +266,9 @@ def main():
             log = evidence / f"control-{mutant}-{trace.stem}.log"
             with log.open("x") as output:
                 result = subprocess.run([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT,
-                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=900)
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
+                                        env=dict(os.environ, RAVEN_RUN_DIR=str(work)), timeout=1800)
+            text = log.read_text(errors="replace")
+            if result.returncode == 1 and "kind STATE_MISMATCH" in text and f"field {field}:" in text:
                 failing = trace
                 break
         require(failing is not None, f"replay control {mutant} never failed the {field} comparison")

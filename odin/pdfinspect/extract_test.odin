@@ -292,6 +292,10 @@ Faults :: struct {
 	fail_unlink:       bool,
 	fail_rmdir:        bool,
 	race:              bool,
+	fail_listing:      bool, // the whole set is listed, then the stream does not close
+	listing:           []string, // the stage lists as these names
+	fail_stage_close:  bool, // the stage directory does not close
+	fail_root_close:   bool, // the granted directory does not close
 	cancel_at:         int, // 1 based poll that reports cancellation, 0 never
 	swap:              Swap,
 	fail_stat:         Stat_Fault,
@@ -307,6 +311,9 @@ Tfs :: struct {
 	extra_done:              bool,
 	opened, closed:          int,
 	mkdirs, rmdirs:          int,
+	root_closes:             int,
+	renames, visits:         int,
+	stage_closes:            int,
 	root_fd, stage_fd:       i32,
 	created_fd, reopened_fd: i32,
 	stage_buf:               [32]u8,
@@ -471,6 +478,12 @@ t_close :: proc(ctx: rawptr, fd: i32) -> Fs_Err {
 	err := t.inner.close(t.inner.ctx, fd)
 	t.closed += 1
 	verifying := fd == t.reopened_fd
+	// Both directories stay open while anything else is, so no other
+	// descriptor has their number.
+	is_root := fd == t.root_fd
+	is_stage := fd == t.stage_fd
+	t.root_closes += 1 if is_root else 0
+	t.stage_closes += 1 if is_stage else 0
 	// A closed number can be given out again.
 	if fd == t.created_fd {
 		t.created_fd = 0
@@ -478,7 +491,7 @@ t_close :: proc(ctx: rawptr, fd: i32) -> Fs_Err {
 	if verifying {
 		t.reopened_fd = 0
 	}
-	if t.f.fail_close || t.f.fail_verify_close && verifying {
+	if t.f.fail_close || t.f.fail_verify_close && verifying || t.f.fail_root_close && is_root || t.f.fail_stage_close && is_stage {
 		return .Io
 	}
 	return err
@@ -489,7 +502,19 @@ t_close :: proc(ctx: rawptr, fd: i32) -> Fs_Err {
 @(private = "file")
 t_entries :: proc(ctx: rawptr, dir: i32, visit: Visit, user: rawptr) -> Fs_Err {
 	t := tfs_of(ctx)
+	if t.f.listing != nil {
+		for name in t.f.listing {
+			t.visits += 0 if name == "." || name == ".." else 1
+			if !visit(user, name) {
+				return .Io // what the real listing reports for a stopped visit
+			}
+		}
+		return .None
+	}
 	err := t.inner.entries(t.inner.ctx, dir, visit, user)
+	if t.f.fail_listing {
+		return .Io
+	}
 	if t.f.swap == .Stage {
 		name := string(t.stage_buf[:t.stage_len])
 		_ = t.inner.rename_excl(t.inner.ctx, t.root_fd, name, "moved-aside")
@@ -527,6 +552,7 @@ t_rmdir :: proc(ctx: rawptr, dir: i32, name: string) -> Fs_Err {
 @(private = "file")
 t_rename :: proc(ctx: rawptr, dir: i32, from, to: string) -> Fs_Err {
 	t := tfs_of(ctx)
+	t.renames += 1
 	if t.f.race {
 		fd, err, _ := t.inner.mkdir(t.inner.ctx, dir, to) // a competitor wins first
 		if err == .None {
@@ -596,6 +622,7 @@ test_extract_faults_publish_nothing_and_clean_up :: proc(t: ^testing.T) {
 		{fail_close = true},
 		{cancel_at = 3},
 		{race = true},
+		{fail_listing = true},
 	}
 	for f, k in cases {
 		root := make_root()
@@ -607,6 +634,8 @@ test_extract_faults_publish_nothing_and_clean_up :: proc(t: ^testing.T) {
 		expect_unpublished(t, root, out, want)
 		testing.expect(t, !out.residue, fmt.tprintf("case %d cleans its staging", k))
 		testing.expect_value(t, b.published, u64(0))
+		testing.expectf(t, tf.opened == tf.closed, "case %d handles", k)
+		testing.expect(t, !out.state.may_rename)
 		v, _ := entries_of(root)
 		if f.race {
 			testing.expect_value(t, v.total, 1) // only the competitor's directory
@@ -692,6 +721,252 @@ test_extract_stat_and_verification_close_failures :: proc(t: ^testing.T) {
 		testing.expect(t, !exists_in(root, "attachments"))
 		v, _ := entries_of(root)
 		testing.expect_value(t, v.staged, c.left)
+	}
+}
+
+@(test)
+test_extract_keeps_the_commit_when_a_directory_does_not_close :: proc(t: ^testing.T) {
+	Case :: struct {
+		stage, root: bool,
+		err:         Extract_Error,
+	}
+	for c, k in ([]Case{
+		{false, false, .None},
+		{true, false, .Io},
+		{false, true, .Io},
+		{true, true, .Io},
+	}) {
+		root := make_root()
+		fx := fixture(false, true)
+		defer delete(fx.buf)
+		tf := Tfs{inner = real_fs(), root = root, f = Faults{fail_stage_close = c.stage, fail_root_close = c.root}}
+		b: Budget
+		out := run_extract(wrap(&tf), root, .Attachments, fx, &b, context.allocator)
+		testing.expectf(t, out.err == c.err, "case %d: %v", k, out.err)
+		testing.expect(t, out.state.committed)
+		testing.expect(t, !out.residue)
+		testing.expect_value(t, out.files, 1)
+		testing.expect_value(t, b.published, u64(5))
+		testing.expect_value(t, tf.stage_closes, 1)
+		testing.expect_value(t, tf.root_closes, 1)
+		testing.expect_value(t, tf.rmdirs, 0)
+		testing.expect_value(t, tf.opened, tf.closed)
+		data, _, read := read_back(root, "attachments", "attachment-0000.bin")
+		testing.expect(t, read)
+		testing.expect_value(t, data, "hello")
+	}
+}
+
+// An earlier refusal stands, and an empty inventory has nothing published.
+@(test)
+test_extract_directory_close_failures_around_the_commit :: proc(t: ^testing.T) {
+	root := make_root()
+	fx := fixture(false, true)
+	defer delete(fx.buf)
+	tf := Tfs{inner = real_fs(), root = root, f = Faults{race = true, fail_stage_close = true, fail_root_close = true}}
+	b: Budget
+	out := run_extract(wrap(&tf), root, .Attachments, fx, &b, context.allocator)
+	testing.expect_value(t, out.err, Extract_Error.Collision)
+	testing.expect(t, !out.state.committed)
+	testing.expect(t, !out.residue)
+	testing.expect_value(t, tf.stage_closes, 1)
+	testing.expect_value(t, tf.root_closes, 1)
+	testing.expect_value(t, tf.opened, tf.closed)
+
+	plain := fixture(false, false)
+	defer delete(plain.buf)
+	for fails in ([]bool{false, true}) {
+		empty := Tfs{inner = real_fs(), f = Faults{fail_root_close = fails}}
+		out = run_extract(wrap(&empty), make_root(), .Attachments, plain, &b, context.allocator)
+		testing.expect_value(t, out.err, Extract_Error.Io if fails else Extract_Error.None)
+		testing.expect(t, !out.state.committed)
+		testing.expect_value(t, out.files, 0)
+		testing.expect_value(t, empty.root_closes, 1)
+		testing.expect_value(t, empty.opened, empty.closed)
+	}
+	testing.expect_value(t, b.published, u64(0))
+}
+
+// --- the inventory of the stage ----------------------------------------------------------------
+
+// Feeds `names` until the visitor stops and returns how many it was given.
+@(private = "file")
+list_into :: proc(c: ^Entry_Check, names: []string) -> (visits: int) {
+	for name in names {
+		if name != "." && name != ".." {
+			visits += 1
+		}
+		if !visit_entry(c, name) {
+			break
+		}
+	}
+	return
+}
+
+@(test)
+test_a_complete_set_is_accepted_in_any_order :: proc(t: ^testing.T) {
+	for images in ([]bool{false, true}) {
+		prefix := "image" if images else "attachment"
+		names: [MAX_FILES + 2]string
+		names[0], names[1] = ".", ".."
+		// 101 is coprime to 256, so every index appears exactly once.
+		for k in 0 ..< MAX_FILES {
+			names[k + 2] = fmt.tprintf("%s-%04d.bin", prefix, (k * 101 + 7) % MAX_FILES)
+		}
+		c := Entry_Check{expected = MAX_FILES, images = images}
+		testing.expect_value(t, list_into(&c, names[:]), MAX_FILES)
+		testing.expect(t, !c.bad)
+		testing.expect_value(t, c.count, MAX_FILES)
+		// One parse for each member and none for the dot entries: looking a name
+		// up among generated candidates would cost 32,896 operations instead.
+		testing.expect_value(t, c.parses, MAX_FILES)
+	}
+	testing.expect_value(t, leaf_index("attachment-0000.bin", false), 0)
+	testing.expect_value(t, leaf_index("image-0255.bin", true), 255)
+	leaf: [LEAF_BYTES]u8
+	testing.expect_value(t, leaf_index(leaf_name(leaf[:], false, 255), false), 255)
+}
+
+@(test)
+test_the_first_bad_member_stops_the_listing :: proc(t: ^testing.T) {
+	A0 :: "attachment-0000.bin"
+	A1 :: "attachment-0001.bin"
+	A2 :: "attachment-0002.bin"
+	long := strings.concatenate({A1, strings.repeat("x", 900, context.temp_allocator)}, context.temp_allocator)
+	Case :: struct {
+		names:        []string,
+		expected:     int,
+		visits, seen: int,
+		bad:          bool,
+	}
+	for c, k in ([]Case{
+		{{"image-0000.bin", A1, A2}, 3, 1, 0, true},
+		{{A0, "attachment-001.bin", A2}, 3, 2, 1, true},
+		{{A0, "attachment-00001.bin", A2}, 3, 2, 1, true},
+		{{A0, "attachment-00a1.bin", A2}, 3, 2, 1, true},
+		{{A0, "attachment-0001.BIN", A2}, 3, 2, 1, true},
+		{{A0, "attachment-0003.bin", A2}, 3, 2, 1, true},
+		{{"attachment-0256.bin", A0}, MAX_FILES, 1, 0, true},
+		{{A0, A0, A1, A2}, 3, 2, 1, true},
+		{{A2, A0, A1, long, A0}, 3, 4, 3, true},
+		{{A0, A2}, 3, 2, 2, false}, // one is missing: only the count tells
+	}) {
+		check := Entry_Check{expected = c.expected}
+		visits := list_into(&check, c.names)
+		testing.expectf(t, visits == c.visits && visits <= c.expected + 1, "case %d: %d visits", k, visits)
+		testing.expectf(t, check.parses == visits, "case %d: %d parses for %d visits", k, check.parses, visits)
+		testing.expectf(t, check.bad == c.bad && check.count == c.seen, "case %d: %v %d", k, check.bad, check.count)
+	}
+}
+
+// A refused set fails the Verify step: nothing is renamed and the stage is removed.
+@(test)
+test_extract_refuses_a_stage_with_a_bad_inventory :: proc(t: ^testing.T) {
+	Case :: struct {
+		listing: []string,
+		visits:  int,
+	}
+	A0 :: "attachment-0000.bin"
+	for c, k in ([]Case{
+		{{"image-0000.bin", A0}, 1},
+		{{A0, A0, A0}, 2},
+		{{A0, "attachment-0001.bin", A0}, 2},
+		{{".", ".."}, 0}, // the file is missing
+	}) {
+		root := make_root()
+		fx := fixture(false, true)
+		defer delete(fx.buf)
+		tf := Tfs{inner = real_fs(), root = root, f = Faults{listing = c.listing}}
+		b: Budget
+		out := run_extract(wrap(&tf), root, .Attachments, fx, &b, context.allocator)
+		testing.expectf(t, out.err == .Io, "case %d: %v", k, out.err)
+		testing.expect_value(t, out.state.err, Pub_Err.Byte_Mismatch)
+		testing.expect(t, !out.residue)
+		testing.expectf(t, tf.visits == c.visits, "case %d: %d visits", k, tf.visits)
+		testing.expect_value(t, tf.renames, 0)
+		testing.expect_value(t, tf.opened, tf.closed)
+		testing.expect_value(t, b.published, u64(0))
+		v, _ := entries_of(root)
+		testing.expect_value(t, v.total, 0)
+	}
+}
+
+// --- the directory stream itself ----------------------------------------------------------------
+
+@(private = "file")
+Stream_Fake :: struct {
+	names:        []string,
+	next:         int,
+	entry:        Native_Dirent,
+	fail_dup:     bool,
+	fail_open:    bool,
+	bad_length:   bool, // the first entry claims more than its name holds
+	read_errno:   c.int,
+	fail_close:   bool,
+	stream_close: int,
+	direct_close: int,
+	visited:      int,
+	stop_at:      int, // 1 based visit that is refused, 0 never
+}
+
+@(private = "file")
+stream_calls :: proc(s: ^Stream_Fake) -> Dir_Calls {
+	dup :: proc(user: rawptr, fd: c.int) -> c.int {
+		return -1 if (^Stream_Fake)(user).fail_dup else 200
+	}
+	open :: proc(user: rawptr, fd: c.int) -> rawptr {
+		return nil if (^Stream_Fake)(user).fail_open else user
+	}
+	read :: proc(user: rawptr, dir: rawptr) -> (^Native_Dirent, c.int) {
+		s := (^Stream_Fake)(user)
+		if s.next >= len(s.names) {
+			return nil, s.read_errno
+		}
+		n := copy(s.entry.name[:], s.names[s.next])
+		s.entry.namlen = u16(len(s.entry.name) + 1) if s.bad_length else u16(n)
+		s.next += 1
+		return &s.entry, 0
+	}
+	closedir :: proc(user: rawptr, dir: rawptr) -> c.int {
+		s := (^Stream_Fake)(user)
+		s.stream_close += 1
+		return -1 if s.fail_close else 0
+	}
+	close :: proc(user: rawptr, fd: c.int) {
+		(^Stream_Fake)(user).direct_close += 1
+	}
+	return Dir_Calls{user = s, dup = dup, fdopendir = open, read = read, closedir = closedir, close = close}
+}
+
+@(private = "file")
+stream_visit :: proc(user: rawptr, name: string) -> bool {
+	s := (^Stream_Fake)(user)
+	s.visited += 1
+	return s.visited != s.stop_at
+}
+
+@(test)
+test_listing_closes_its_stream_once_and_reports_a_failed_close :: proc(t: ^testing.T) {
+	Case :: struct {
+		fake:                  Stream_Fake,
+		err:                   Fs_Err,
+		streams, direct, seen: int,
+	}
+	names := []string{"a", "b"}
+	for &c, k in ([]Case {
+		{{names = names}, .None, 1, 0, 2},
+		{{names = names, fail_close = true}, .Io, 1, 0, 2},
+		{{names = names, bad_length = true}, .Io, 1, 0, 0},
+		{{names = names, read_errno = 5}, .Io, 1, 0, 2},
+		{{names = names, stop_at = 1}, .Io, 1, 0, 1},
+		{{names = names, stop_at = 1, fail_close = true}, .Io, 1, 0, 1},
+		{{names = names, fail_open = true}, .Io, 0, 1, 0},
+		{{names = names, fail_dup = true}, .Io, 0, 0, 0},
+	}) {
+		got := entries_with(stream_calls(&c.fake), 3, stream_visit, &c.fake)
+		testing.expectf(t, got == c.err, "case %d: %v", k, got)
+		testing.expectf(t, c.fake.stream_close == c.streams && c.fake.direct_close == c.direct, "case %d closes", k)
+		testing.expectf(t, c.fake.visited == c.seen, "case %d visits", k)
 	}
 }
 

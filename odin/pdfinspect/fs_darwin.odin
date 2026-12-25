@@ -432,23 +432,52 @@ real_close :: proc(ctx: rawptr, fd: i32) -> Fs_Err {
 	return .None
 }
 
+// The system calls a directory listing is made of, so that a test can fail
+// below `Fs`. `read` returns the errno with a nil entry, 0 at the end. `user`
+// is borrowed for the call.
 @(private)
-real_entries :: proc(ctx: rawptr, dir: i32, visit: Visit, user: rawptr) -> Fs_Err {
-	d := fs_dup(c.int(dir))
-	if d < 0 {
-		return .Io
-	}
-	handle := fs_fdopendir(d)
-	if handle == nil {
-		_ = fs_close(d)
-		return .Io
-	}
-	defer fs_closedir(handle)
+Dir_Calls :: struct {
+	user:      rawptr,
+	dup:       proc(user: rawptr, fd: c.int) -> c.int,
+	fdopendir: proc(user: rawptr, fd: c.int) -> rawptr,
+	read:      proc(user: rawptr, dir: rawptr) -> (entry: ^Native_Dirent, errno: c.int),
+	closedir:  proc(user: rawptr, dir: rawptr) -> c.int,
+	close:     proc(user: rawptr, fd: c.int),
+}
+
+@(private)
+dir_dup :: proc(user: rawptr, fd: c.int) -> c.int {
+	return fs_dup(fd)
+}
+
+@(private)
+dir_open_stream :: proc(user: rawptr, fd: c.int) -> rawptr {
+	return fs_fdopendir(fd)
+}
+
+@(private)
+dir_read :: proc(user: rawptr, dir: rawptr) -> (^Native_Dirent, c.int) {
+	fs_errno()^ = 0
+	e := fs_readdir(dir)
+	return e, fs_errno()^ if e == nil else 0
+}
+
+@(private)
+dir_close_stream :: proc(user: rawptr, dir: rawptr) -> c.int {
+	return fs_closedir(dir)
+}
+
+@(private)
+dir_close :: proc(user: rawptr, fd: c.int) {
+	_ = fs_close(fd)
+}
+
+@(private)
+scan_entries :: proc(calls: Dir_Calls, handle: rawptr, visit: Visit, user: rawptr) -> Fs_Err {
 	for {
-		fs_errno()^ = 0
-		e := fs_readdir(handle)
+		e, errno := calls.read(calls.user, handle)
 		if e == nil {
-			return .Io if fs_errno()^ != 0 else .None
+			return .Io if errno != 0 else .None
 		}
 		n := int(e.namlen)
 		if n > len(e.name) {
@@ -458,6 +487,34 @@ real_entries :: proc(ctx: rawptr, dir: i32, visit: Visit, user: rawptr) -> Fs_Er
 			return .Io
 		}
 	}
+}
+
+// Lists `dir` through a duplicate of it. The duplicate belongs to the stream
+// once `fdopendir` has taken it, and the stream is closed exactly once. A
+// listing whose stream does not close is a failed listing.
+@(private)
+entries_with :: proc(calls: Dir_Calls, dir: i32, visit: Visit, user: rawptr) -> Fs_Err {
+	d := calls.dup(calls.user, c.int(dir))
+	if d < 0 {
+		return .Io
+	}
+	handle := calls.fdopendir(calls.user, d)
+	if handle == nil {
+		calls.close(calls.user, d)
+		return .Io
+	}
+	err := scan_entries(calls, handle, visit, user)
+	// The scan judged its errno already; the close cannot overwrite it.
+	if calls.closedir(calls.user, handle) != 0 {
+		return .Io
+	}
+	return err
+}
+
+@(private)
+real_entries :: proc(ctx: rawptr, dir: i32, visit: Visit, user: rawptr) -> Fs_Err {
+	calls := Dir_Calls{dup = dir_dup, fdopendir = dir_open_stream, read = dir_read, closedir = dir_close_stream, close = dir_close}
+	return entries_with(calls, dir, visit, user)
 }
 
 @(private)

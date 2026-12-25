@@ -67,10 +67,20 @@ RESULT_NAMES := [catalog.Result_Tag]string {
 
 JSON_SLACK :: 64 * 1024
 
-// Six bytes per escaped control byte on the largest possible output arena, plus fixed
-// framing for at most 50 items.
-json_capacity :: proc(limits: anydoc.Limits, count: int) -> int {
-	return 6 * int(anydoc.arena_bytes(limits, count)) + JSON_SLACK
+// The buffer that holds the result of `b`: fixed framing for at most 50 items, plus six
+// bytes, what an escaped control byte takes, per published Markdown byte. Only a
+// converted item that succeeded publishes any; what a failed one was charged does not
+// count. ok is false when the size does not fit an int.
+json_size :: proc(plan: catalog.Plan, b: anydoc.Batch) -> (size: int, ok: bool) {
+	total := JSON_SLACK
+	if plan.op == .Convert {
+		for item in anydoc.batch_results(b) {
+			if item.failure != .None {continue}
+			if len(item.markdown) > (max(int) - total) / 6 {return 0, false}
+			total += 6 * len(item.markdown)
+		}
+	}
+	return total, true
 }
 
 put :: proc(j: ^Buf_Writer, s: string) {

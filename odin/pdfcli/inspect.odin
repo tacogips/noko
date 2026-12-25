@@ -315,6 +315,10 @@ execute_inspect :: proc(tail: []string, host: Inspect_Host, a: mem.Allocator) ->
 		out := pdfinspect.extract(host.fs, d.dir, kind, snap.bytes, ins, &budget, a)
 		if out.err != .None {
 			code, msg, detail := extract_exit(out)
+			if out.state.committed {
+				msg = "the output was published but could not be confirmed on disk"
+				report_committed(host, out.state, false)
+			}
 			_ = host.base.write(host.base.ctx, .Err, error_line(ebuf[:], msg, detail, out.residue))
 			return code
 		}

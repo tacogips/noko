@@ -22,6 +22,8 @@ Fake :: struct {
 	open_fail:   Root_Failure,
 	child_fail:  Root_Failure,
 	reject:      anydoc.Reject,
+	host_failure: Run_Failure, // returned with the batch
+	charged:     u64, // output units the run reports as used
 	write_ok:    bool,
 	script:      []Script_Item,
 	reason:      anydoc.Reason,
@@ -46,16 +48,16 @@ fake_host :: proc(fk: ^Fake) -> Host {
 			f.checks += 1
 			return f.child_fail
 		},
-		run = proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject) {
+		run = proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject, Run_Failure) {
 			f := (^Fake)(ctx)
 			f.runs += 1
 			f.seen_req = req^
 			for n in req.names {append(&f.seen_names, n)}
-			if f.reject != .None {return {}, f.reject}
+			if f.reject != .None {return {}, f.reject, .None}
 			arena := 0
 			for it in f.script {arena += len(it.markdown)}
 			b, made := anydoc.batch_make(len(req.names), arena, allocator)
-			if !made {return {}, .Allocation}
+			if !made {return {}, .Allocation, .None}
 			off := 0
 			for it, i in f.script {
 				copy(b.arena[off:], it.markdown)
@@ -65,7 +67,8 @@ fake_host :: proc(fk: ^Fake) -> Host {
 			}
 			b.completed = len(f.script)
 			b.reason = f.reason
-			return b, .None
+			b.budget.output = f.charged
+			return b, .None, f.host_failure
 		},
 		close = proc(ctx: rawptr, fd: i32) {
 			f := (^Fake)(ctx)
@@ -327,6 +330,15 @@ failures_use_only_fixed_codes_and_close_everything :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.runs, 0)
 	testing.expect_value(t, f.closes, 1)
 	testing.expect_value(t, string(f.err[:]), "noko: document: root: alias\n")
+	// A host failure after the run is no refusal: the batch is released (the test
+	// allocator checks), nothing reaches stdout and the code is fixed.
+	f = new_fake()
+	f.host_failure = .Diagnostics
+	f.script = []Script_Item{{format = .Csv, bytes = 1, markdown = "SECRET-BODY"}}
+	testing.expect_value(t, execute(OK_ARGS, fake_host(&f)), 1)
+	testing.expect_value(t, f.outs, 0)
+	testing.expect_value(t, f.open_roots, 0)
+	testing.expect_value(t, string(f.err[:]), "noko: document: host: diagnostics\n")
 	// Run rejection and allocation failure.
 	f = new_fake()
 	f.reject = .Allocation
@@ -363,28 +375,111 @@ invalid_utf8_from_a_converter_is_never_published :: proc(t: ^testing.T) {
 }
 
 @(test)
-json_capacity_holds_the_worst_case :: proc(t: ^testing.T) {
-	// Every byte a control character: six output bytes each, at the batch output cap.
-	limits := anydoc.DEFAULT_LIMITS
-	limits.batch_output_bytes = 1000
-	limits.markdown_bytes = 1000
+json_size_holds_the_worst_case :: proc(t: ^testing.T) {
+	// Every byte a control character: six output bytes each.
 	n := 1000
-	md := make([]u8, n, context.temp_allocator)
-	for i in 0 ..< n {md[i] = 0x01}
 	b, ok := anydoc.batch_make(1, n, context.allocator)
 	testing.expect(t, ok)
 	defer anydoc.batch_release(&b)
-	copy(b.arena, md)
+	for &c in b.arena {c = 0x01}
 	b.items[0] = anydoc.Item{format = .Text, markdown = b.arena[:n]}
 	b.completed, b.succeeded, b.reason = 1, 1, .Complete
 	plan := catalog.Plan{id = catalog.ID_CONVERT, version = 1, op = .Convert, result = .Markdown}
-	storage := make([]u8, json_capacity(limits, 1), context.temp_allocator)
+	size, sized := json_size(plan, b)
+	testing.expect(t, sized)
+	testing.expect_value(t, size, 64 * 1024 + 6 * n)
+	storage := make([]u8, size, context.temp_allocator)
 	out, rok := render_json(plan, b, storage)
 	testing.expect(t, rok && len(out) >= 6 * n)
 	testing.expect(t, len(out) <= len(storage))
 	// One byte too little publishes nothing.
 	short, sok := render_json(plan, b, storage[:len(out) - 1])
 	testing.expect(t, !sok && len(short) == 0)
+}
+
+// Records the sizes asked for and given back.
+@(private = "file")
+Sizes :: struct {
+	inner:     runtime.Allocator,
+	asked:     [8]int,
+	freed:     [8]int,
+	asks:      int,
+	frees:     int,
+}
+
+@(private = "file")
+sizes_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	s := (^Sizes)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if size > 0 && s.asks < len(s.asked) {
+			s.asked[s.asks] = size
+			s.asks += 1
+		}
+	case .Free:
+		if old != nil && s.frees < len(s.freed) {
+			s.freed[s.frees] = old_size
+			s.frees += 1
+		}
+	}
+	return s.inner.procedure(s.inner.data, mode, size, alignment, old, old_size, loc)
+}
+
+// The JSON buffer, the last request of a run, follows what the items publish: never
+// the configured ceilings, and never what a failed item was charged.
+@(test)
+json_buffer_follows_the_published_markdown :: proc(t: ^testing.T) {
+	Case :: struct {
+		args:     []string,
+		script:   []Script_Item,
+		reason:   anydoc.Reason,
+		charged:  u64,
+		size:     int,
+		code:     int,
+		contains: string,
+	}
+	SLACK :: 64 * 1024
+	detect := make([dynamic]string, context.temp_allocator)
+	append(&detect, "detect", "--authorize-read", "--directory", "/d", "--policy", "continue")
+	seen := make([dynamic]Script_Item, context.temp_allocator)
+	for name in ([]string{"a", "b", "c", "d", "e", "f", "g", "h"}) {
+		append(&detect, "--file", name)
+		append(&seen, Script_Item{format = .Csv, bytes = 1})
+	}
+	two := argv("convert", "--authorize-read", "--directory", "/d", "--file", "a", "--file", "b")
+	controls := strings.repeat("\x01", 1000, context.temp_allocator)
+	cases := [?]Case {
+		{detect[:], seen[:], .Complete, 0, SLACK, 0, `"completed":8`},
+		// Stopped after one failed item that had been charged.
+		{two, {{failure = .Limit}}, .Stopped, 1_000_000, SLACK, 1, `"items":[{"index":0,"failure":"limit"}]}`},
+		{two, {{format = .Text, bytes = 2, markdown = "hi"}}, .Cancelled, 2, SLACK + 12, 130, `"markdown":"hi"}]}`},
+		{two, {{format = .Text, bytes = 2, markdown = "hi"}, {failure = .Malformed, markdown = "rolled back"}}, .Complete, 13, SLACK + 12, 1, `{"index":1,"failure":"malformed"}]}`},
+		{two, {{format = .Text, bytes = 1000, markdown = controls}, {format = .Text, bytes = 1, markdown = "y"}}, .Complete, 1001, SLACK + 6 * 1001, 0, ""},
+	}
+	// The last row is compared whole below.
+	cases[4].contains = strings.concatenate({strings.repeat(`\u0001`, 1000, context.temp_allocator), `"},{"index":1,"format":"text","input_bytes":1,"untrusted":true,"truncated":false,"markdown":"y"}]}`, "\n"}, context.temp_allocator)
+	for c, k in cases {
+		f := new_fake()
+		f.script, f.reason, f.charged = c.script, c.reason, c.charged
+		sizes := Sizes{inner = context.allocator}
+		code := execute(c.args, fake_host(&f), runtime.Allocator{procedure = sizes_proc, data = &sizes})
+		testing.expectf(t, code == c.code, "case %d exited %d", k, code)
+		testing.expectf(t, sizes.asks > 0 && sizes.asked[max(sizes.asks - 1, 0)] == c.size, "case %d asked %v", k, sizes.asked)
+		given_back := false
+		for n in sizes.freed[:sizes.frees] {
+			given_back ||= n == c.size
+		}
+		testing.expectf(t, given_back, "case %d freed %v", k, sizes.freed)
+		testing.expectf(t, strings.contains(string(f.out[:]), c.contains), "case %d: %d bytes", k, len(f.out))
+		testing.expectf(t, strings.has_prefix(string(f.out[:]), `{"id":"noko.document.`) && strings.has_suffix(string(f.out[:]), "]}\n"), "case %d framing", k)
+	}
+
+	// The whole result of one tiny conversion.
+	f := new_fake()
+	f.script = []Script_Item{{format = .Text, bytes = 2, markdown = "hi"}}
+	testing.expect_value(t, execute(argv("convert", "--authorize-read", "--directory", "/d", "--file", "a"), fake_host(&f)), 0)
+	want := `{"id":"noko.document.convert","version":1,"result":"markdown","reason":"complete","completed":1,"succeeded":1,"failed":0,"usage":{"input":0,"output":0,"work":0,"reads":0,"pages":0},"items":[{"index":0,"format":"text","input_bytes":2,"untrusted":true,"truncated":false,"markdown":"hi"}]}` + "\n"
+	testing.expect_value(t, string(f.out[:]), want)
 }
 
 @(test)

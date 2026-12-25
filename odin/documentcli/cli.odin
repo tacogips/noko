@@ -49,13 +49,20 @@ Root_Failure :: enum u8 {
 	Indeterminate,
 }
 
+// A failure of the host around the run, which is not a refusal of the request.
+Run_Failure :: enum u8 {
+	None,
+	Diagnostics, // stderr could not be guarded or put back
+}
+
 // The only door to the filesystem and the process. Production wires the Darwin host;
 // tests wire counters.
 Host :: struct {
 	ctx:            rawptr,
 	open_root:      proc(ctx: rawptr, root: string) -> (i32, Root_Failure),
 	check_children: proc(ctx: rawptr, fd: i32, names: []string) -> Root_Failure,
-	run:            proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject),
+	// The batch is the caller's also when the failure is not .None.
+	run:            proc(ctx: rawptr, req: ^anydoc.Request, fd: i32, allocator: runtime.Allocator) -> (anydoc.Batch, anydoc.Reject, Run_Failure),
 	close:          proc(ctx: rawptr, fd: i32),
 	write_out:      proc(ctx: rawptr, data: []u8) -> bool,
 	write_err:      proc(ctx: rawptr, text: string),
@@ -282,9 +289,10 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 		h.close(h.ctx, fd)
 		return fail(h, "root", ROOT_NAMES[cf], EXIT_FAIL)
 	}
-	batch, reject := h.run(h.ctx, &req, fd, allocator)
+	batch, reject, host_failure := h.run(h.ctx, &req, fd, allocator)
 	h.close(h.ctx, fd)
 	defer anydoc.batch_release(&batch)
+	if host_failure != .None {return fail(h, "host", "diagnostics", EXIT_FAIL)}
 	#partial switch reject {
 	case .None:
 	case .Allocation:
@@ -295,7 +303,8 @@ execute :: proc(argv: []string, h: Host, allocator: runtime.Allocator = context.
 		return fail(h, "refused", "rejected", EXIT_USAGE,REJECT_NAMES[reject])
 	}
 
-	capacity := json_capacity(req.limits, len(req.names))
+	capacity, sized := json_size(res.plan, batch)
+	if !sized {return fail(h, "output", "render", EXIT_FAIL)}
 	out, merr := make([]u8, capacity, allocator)
 	if merr != nil {return fail(h, "alloc", "allocation", EXIT_FAIL)}
 	defer delete(out, allocator)

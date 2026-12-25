@@ -150,6 +150,10 @@ a collision that made nothing is tried again under another name. A new directory
 left in place, whatever the error: without a descriptor its name proves
 nothing. Admit the per-file tables before the
 staging directory exists. Report cleanup failure and possible private residue.
+A directory that does not close after the rename leaves the batch published:
+the command exits 7, warns that the output was published, prints no result
+line and records one failed report. A directory listing whose stream does not
+close is a failed listing, so nothing is renamed.
 Never remove a competitor or roll back a committed directory. Commit is
 the visibility boundary. No crash durability guarantee.
 
