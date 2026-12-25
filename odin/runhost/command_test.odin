@@ -134,12 +134,15 @@ the_commands_pair_is_removed_once_and_whole :: proc(t: ^testing.T) {
 @(test)
 the_fingerprint_seals_the_directory_and_the_agent_grant :: proc(t: ^testing.T) {
 	grant := fr.Grant{model = "m"}
-	base := command_fingerprint("/w", false, {})
-	testing.expect(t, base == command_fingerprint("/w", false, grant))
-	testing.expect(t, base != command_fingerprint("/x", false, {}))
-	testing.expect(t, base != command_fingerprint("/w", true, grant))
+	commands :: proc(dir: string, has_grant: bool, grant: fr.Grant) -> [32]u8 {
+		return seal_of_request({commands = true, command_dir = dir, has_grant = has_grant, grant = grant})
+	}
+	base := commands("/w", false, {})
+	testing.expect(t, base == commands("/w", false, grant))
+	testing.expect(t, base != commands("/x", false, {}))
+	testing.expect(t, base != commands("/w", true, grant))
 	other := grant
 	other.model = "n"
-	testing.expect(t, command_fingerprint("/w", true, grant) != command_fingerprint("/w", true, other))
+	testing.expect(t, commands("/w", true, grant) != commands("/w", true, other))
 	testing.expect(t, base != grant_fingerprint(false, {}))
 }

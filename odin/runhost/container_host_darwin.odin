@@ -53,8 +53,7 @@ Container_Slot :: struct {
 
 @(private)
 Container_Session :: struct {
-	granted:  bool, // the matching --containers grant of this process
-	endpoint: string,
+	endpoint: string, // owned by s.a, in a root, a probe and a child alike
 	guard:    [1100]u8,
 	guard_n:  int,
 	config:   crun.Config_Dir,
@@ -148,6 +147,24 @@ container_refuse :: proc(s: ^Session, out: ^Report, node: int, reason: string) -
 
 @(private)
 container_endpoint :: proc(s: ^Session, out: ^Report) -> bool {
+	// A reopen resolves it for the seal and the preflight asks again. A second
+	// value would leak the first.
+	if s.container.endpoint != "" {return true}
+	if frame := s.calls.frame; frame != nil {
+		// A child never reads the environment, so it cannot reach another
+		// engine. The clone is its own, because container_release frees it.
+		if frame.tree.endpoint == "" {
+			report_error(out, "internal")
+			return false
+		}
+		owned, err := strings.clone(frame.tree.endpoint, s.a)
+		if err != nil {
+			report_error(out, "out_of_memory")
+			return false
+		}
+		s.container.endpoint = owned
+		return true
+	}
 	endpoint, reason := cli.step_endpoint(s.a)
 	if reason != .None {return container_refuse(s, out, -1, step_reason_word(reason))}
 	s.container.endpoint = endpoint
@@ -364,16 +381,6 @@ container_sweep :: proc(s: ^Session, out: ^Report) -> bool {
 		}
 	}
 	return true
-}
-
-// The resume grant of a plan with container steps: the command rule, the flag
-// and the fingerprint that also seals the engine endpoint.
-@(private)
-container_grant_matches :: proc(s: ^Session, plan: ^fr.Plan, fp: [32]u8) -> bool {
-	req := s.req
-	return req.containers && req.commands == (plan.commands > 0) && len(req.allow_model) == 0 && !req.profile_mode &&
-		(!req.has_grant || fr.grant_valid(&req.grant)) && (plan.agents == 0 || req.has_grant) &&
-		container_fingerprint(s.container.endpoint, req.command_dir, req.commands, req.has_grant, req.grant) == fp
 }
 
 // Fills the stable request of one dispatched container step.

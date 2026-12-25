@@ -38,7 +38,6 @@ Command_Slot :: struct {
 
 @(private)
 Command_Session :: struct {
-	granted: bool, // the matching --commands grant of this process
 	secrets: [dynamic]Secret,
 	slots:   [fr.MAX_CONCURRENCY]^Command_Slot,
 }

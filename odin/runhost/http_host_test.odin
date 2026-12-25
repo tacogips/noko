@@ -881,3 +881,23 @@ http_typed_entry_refuses_a_data_step :: proc(t: ^testing.T) {
 	code := hx_status_plain(&f, root, "64", &status)
 	testing.expectf(t, code == 1 && report_code(&status) == "missing_read", "rc=%d code=%s", code, report_code(&status))
 }
+
+// A typed caller cannot run a records step, even with a state grant.
+@(test)
+http_typed_entry_refuses_a_state_grant :: proc(t: ^testing.T) {
+	source := `{"format":"noko-plan-2","id":"hx","entryStepId":"seed","nodes":[{"id":"lit","kind":"literal","text":"go"},{"id":"ag","kind":"agent"},{"id":"rec","kind":"records","records":{"op":"noko/kv-get","config":{"key":"k"}}}],"steps":[{"id":"seed","nodeId":"lit"},{"id":"work","nodeId":"ag"},{"id":"after","nodeId":"rec"}],"transitions":[{"fromStepId":"seed","target":{"kind":"local","toStepId":"work"}},{"fromStepId":"work","target":{"kind":"local","toStepId":"after"}}]}`
+	f: Hx
+	hx_init(&f, source)
+	tmpl: [posix.PATH_MAX + 1]u8
+	root := fixture_store(t, &tmpl, "/rh-http-state-XXXXXX")
+	req, kind := parse_request("run", {"--store", root, "--run-id", "65", "--state", "/tmp", "wf.json"})
+	testing.expect(t, kind == .Ok && req.state)
+	turns := []fr.Turn_Request{hx_turn("ag", f.vendor)}
+	out: Report
+	rc := execute_with_turns(req, hx_platform(&f), turns, hx_ctx(&f), nil, context.allocator, &out)
+	testing.expectf(t, rc == 1 && report_code(&out) == "denied", "rc=%d code=%s", rc, report_code(&out))
+	testing.expect(t, f.leases == 0 && f.settles == 0 && f.redeems == 0)
+	status: Report
+	code := hx_status_plain(&f, root, "65", &status)
+	testing.expectf(t, code == 1 && report_code(&status) == "missing_read", "rc=%d code=%s", code, report_code(&status))
+}

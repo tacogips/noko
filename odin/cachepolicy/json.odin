@@ -187,6 +187,10 @@ parse_number :: proc(p: ^Parser) -> (v: Value, ok: bool) {
 		return Value{kind = .Int, text = strings.clone(text)}, true
 	}
 	cloned := strings.clone_to_cstring(text)
+	// strtod of a failed copy would read address zero.
+	if cloned == nil {
+		return
+	}
 	f := libc.strtod(cloned, nil)
 	// Overflow to infinity is out of range.
 	if f - f != 0 {

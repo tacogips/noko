@@ -11,6 +11,7 @@ import ph "../planhost"
 import rc "../recovery"
 import rs "../runstate"
 import st "../runstore"
+import sg "../stepgrant"
 import "core:mem"
 
 @(private)
@@ -26,7 +27,15 @@ Session :: struct {
 	rule:        Access_Rule,
 	command:     Command_Session,
 	container:   Container_Session,
+	plugin:      Plugin_Session,
 	steps:       Step_Hosts, // slots of the other recorded step kinds
+	calls:       Call_Session,
+	// The live step authority: the needs of this session after the grant gate, or
+	// empty. A call itself has no bit; see calls.granted.
+	authority:   sg.Needs,
+	// The plugin target values the seal covers, owned by s.a. Call_Tree.targets
+	// borrows it in a root.
+	targets:     [dynamic][32]u8,
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
@@ -141,14 +150,26 @@ validate_request :: proc(req: Request) -> bool {
 		return false
 	}
 	if req.commands {
-		if (req.op != .Run && req.op != .Resume) || req.pause_uncertain || req.profile_mode || req.progress.enabled ||
-		   req.has_snapshot || has_inputs || req.durable_window || req.prompt != {} || len(req.allow_model) != 0 ||
-		   !root_spelling_ok(req.command_dir) {
+		if !step_modes_ok(req) || !root_spelling_ok(req.command_dir) {
 			return false
 		}
 	} else if len(req.command_dir) != 0 {
 		return false
 	}
+	if !state_request_ok(req) {
+		return false
+	}
+	if req.git.on {
+		if !step_modes_ok(req) || !root_spelling_ok(req.git.repo) || !git_paths_apart(req.git.repo, req.root) {
+			return false
+		}
+	} else if req.git.push || len(req.git.repo) != 0 {
+		return false
+	}
+	if !plugin_request_ok(req) {
+		return false
+	}
+	if !workflows_request_ok(req) {return false}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
@@ -266,6 +287,7 @@ execute_catalog :: proc(req: Request, host: ^Catalog_Host, platform: Platform, a
 execute_with_host :: proc(
 	req: Request, platform: Platform, cat: ^Catalog_Host, a: mem.Allocator, out: ^Report,
 	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
+	call: ^Call_Frame = nil,
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -288,6 +310,7 @@ execute_with_host :: proc(
 	s.guard = guard
 	s.observer = observer
 	s.typed = typed
+	if call != nil {s.calls = {tree = call.tree, frame = call}}
 	s.expected = expected
 	s.root_fd = -1
 	s.host_fd = -1
@@ -319,6 +342,7 @@ execute_with_host :: proc(
 	case .Model_Inspect, .Model_Set:
 		report_error(out, "usage")
 	}
+	call_capture(s) // does nothing without a caller
 	return exit_for_report(out)
 }
 
@@ -335,6 +359,10 @@ cleanup_session :: proc(s: ^Session) {
 	command_release(s)
 	container_release(s)
 	step_hosts_release(s)
+	plugin_release(s)
+	// Every child that borrowed the list is joined.
+	delete(s.targets)
+	s.targets = nil
 	// Release progress state only after the pool has joined every worker.
 	progress_release(s)
 	prompt_release(s)
@@ -496,7 +524,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
 		ad, acode = admit_source_inputs(s.source, ph.input_view(&s.req.inputs), supplied, s.a)
 	} else {
-		ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands)
+		if s.calls.frame != nil {
+			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
+		} else {
+			ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands, workflow = req.workflows)
+		}
 	}
 	if len(acode) != 0 {
 		report_error(out, acode)
@@ -518,7 +550,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	// Sleep, data and command steps need version 4 records, which the other run
 	// modes do not write. Refused before anything durable exists.
 	if fr.plan_versioned(plan) && !versioned_request_ok(req, s.typed != nil) {
-		report_error(out, "denied" if plan.commands > 0 || plan.containers > 0 else "unsupported")
+		report_error(out, "denied" if plan_needs(plan) - {.Agent} != {} else "unsupported")
 		return
 	}
 	if req.prompt != {} {
@@ -544,21 +576,16 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "usage")
 		return
 	}
-	if plan.agents > 0 && !supplied && !typed {
-		report_error(out, "denied")
+	if !calls_open(s, out) {return}
+	// The one gate of every step authority: exactly what the tree needs.
+	need := tree_need(s)
+	given := request_given(&s.req, typed)
+	if verdict := sg.admit_run(need, given); verdict != .Granted {
+		report_error(out, verdict_code(verdict))
 		return
 	}
-	if plan.agents == 0 && (supplied || typed) {
-		report_error(out, "denied")
-		return
-	}
-	// Commands need their own grant, and a grant needs commands.
-	if (plan.commands > 0) != req.commands || typed && req.commands {
-		report_error(out, "denied")
-		return
-	}
-	// Containers need their own flag, and the flag needs containers.
-	if (plan.containers > 0) != req.containers || typed && req.containers {
+	// Typed turns give the agent only.
+	if typed && given - {.Agent} != {} {
 		report_error(out, "denied")
 		return
 	}
@@ -639,18 +666,33 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if !typed && refuse_access(s, out, plan) {
 		return
 	}
-	// Secrets are read before anything durable exists, so a missing one leaves
-	// no run behind.
-	s.command.granted = req.commands
-	if req.commands && !command_secrets(s, out) {
+	// Every check of the machine for the root and all callees, before anything
+	// durable exists.
+	if !step_preflight(s, out, true) || !calls_preflight(s, out) {
 		return
 	}
-	// The engine, the image and the secrets of every container step are
-	// checked before anything durable exists.
-	if req.containers {
-		if !container_endpoint(s, out) || !container_preflight(s, out, true) {return}
-		s.container.granted = true
+	// The grant is sealed here once, before the first directory, so no crash can
+	// leave a partial one.
+	if !step_targets(s, out) {
+		return
 	}
+	sealed: [32]u8
+	if own_seal(s) {
+		value, ok := session_seal(s, given)
+		if !ok {
+			report_error(out, "internal_validate")
+			return
+		}
+		sealed = value
+		if s.calls.frame == nil && plan.calls > 0 {
+			if !calls_seal(s, out, sealed) {return}
+			s.calls.tree.endpoint = s.container.endpoint
+			s.calls.tree.targets = s.targets[:]
+		}
+	}
+	// Every gate passed, so steps may start. A child was admitted by its root.
+	s.authority = need
+	s.calls.granted = plan.calls > 0
 	// Walk the root and arm signals before creating anything durable.
 	root_fd, device, inode, wreason := walk_root(req.root)
 	if wreason != .None {
@@ -731,7 +773,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if s.platform.after_create != nil { s.platform.after_create(s.platform.ctx) }
 	when RUNHOST_DRIVER {st.probe_cut("synced_host")}
 	definition := sha256(s.source)
-	fp := grant_fingerprint(req.has_grant, req.grant)
+	fp := sealed
 	if manifest_n > 0 {
 		// The binding's fingerprint field commits the whole sealed manifest.
 		fp = manifest_commitment(manifest_bytes[:manifest_n])
@@ -739,14 +781,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if profile_n > 0 {
 		fp = profile_manifest_commitment(profile_bytes[:profile_n])
 	}
+	// With calls, in a root and in a child, the binding holds the digest of the
+	// root's callee file, which contains the root's seal.
+	if plan.calls > 0 {fp = s.calls.tree.digest}
 	// Opt-in progress policy: the resolved stall window replaces the literal
 	// zero stall input and the binding field commits grant, policy and bound.
-	if req.commands {
-		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
-	}
-	if req.containers {
-		fp = container_fingerprint(s.container.endpoint, req.command_dir, req.commands, req.has_grant, req.grant)
-	}
 	stall_ms: u64
 	progress_pol: rc.Policy
 	grant_fp := fp
@@ -904,6 +943,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	if !calls_stage(s, out) {return}
 	if r := write_immutable(host_fd, "source", s.source, device); r != .None {
 		set_store_error(out, r, .Stage)
 		return
@@ -1273,6 +1313,8 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
 		ad, acode = admit_source_inputs(source_buf[:sn], ph.input_view(&s.req.inputs), true, s.a)
+	} else if s.calls.frame != nil {
+		ad, acode = admit_bound(source_buf[:sn], s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 	} else {
 		ad, qplan, acode = admit_or_question(source_buf[:sn], true, s.a, info.version, info.header.commands)
 	}
@@ -1308,6 +1350,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
+	if !calls_reopen(s, out) {return}
 	// The record generation that admitted this run, never the current one.
 	s.rule = info.rule
 	apply_access_rule(plan, s.rule)
@@ -1419,85 +1462,68 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		// A failure decision always needs fresh matching authority. Only a
 		// resume and a continue consider the safety-only sample.
 		safety := req.op != .Reconcile && safety_only(s, sample, lost)
-		grant_matches: bool
-		supplied := req.has_grant || req.profile_mode
-		// --commands on a run without command steps is refused like any other
-		// foreign authority.
-		if req.commands && plan.commands == 0 || req.containers && plan.containers == 0 {
+		need := tree_need(s)
+		given := request_given(&s.req, false)
+		// A foreign authority is refused first, whatever else holds.
+		if extra := given - need; extra != {} {
 			report_error(out, "denied")
 			return
 		}
-		if req.containers && !container_endpoint(s, out) {
-			return
-		}
-		if plan.containers > 0 {
-			grant_matches = container_grant_matches(s, plan, fp)
-		} else if plan.commands > 0 {
-			// One fingerprint seals the directory and the agent grant together.
-			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
-				(!req.has_grant || fr.grant_valid(&req.grant)) &&
-				(plan.agents == 0 || req.has_grant) &&
-				command_fingerprint(req.command_dir, req.has_grant, req.grant) == fp
-		} else if s.profile_on {
-			// Fresh authority: the complete original profile grant must
-			// reproduce the sealed catalog, default and every launch
-			// fingerprint, including entries no step currently uses.
-			grant_matches = req.profile_mode && profile_resume_authorizes(&s.pmanifest, req, &s.pgrants, &s.pfr)
-		} else if req.profile_mode {
-			grant_matches = false
-		} else if s.model_on {
-			// Fresh authority: the complete original group plus the one
-			// alternate must reproduce both sealed fingerprints.
-			grant_matches = req.has_grant && fr.grant_valid(&req.grant) &&
-				manifest_authorizes(&s.manifest, req.grant, req.allow_model)
-		} else if s.progress_on {
-			// Fresh authority must reproduce the grant sealed in the manifest.
-			// The binding field commits it together with the policy.
-			grant_matches = req.has_grant && fr.grant_valid(&req.grant) &&
-				grant_fingerprint(true, req.grant) == s.mon.manifest.grant && len(req.allow_model) == 0
-		} else {
-			fp_now := grant_fingerprint(true, req.grant)
-			grant_matches = req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp &&
-				len(req.allow_model) == 0
-		}
-		if plan.agents == 0 && supplied {
-			report_error(out, "denied")
-			return
-		}
-		// Launch consent is checked before the answer is consumed. A
-		// continue always launches, so it never takes the safety exception.
-		if req.op == .Continue && !grant_matches {
-			report_error(out, "denied")
-			return
-		}
-		// A live pending wait with no winning stop is only redisplayed: no
-		// grant is needed and nothing is committed.
-		if req.op == .Resume && rs.wait_is_pending(s.head) && !safety {
-			if (supplied || req.commands || req.containers) && !grant_matches {
-				report_error(out, "denied")
-				return
+		same_seal := false
+		if given == need && given != {} {
+			if s.profile_on {
+				// Fresh authority: the complete original profile grant must
+				// reproduce the sealed catalog, default and every launch
+				// fingerprint, including entries no step currently uses.
+				same_seal = req.profile_mode && profile_resume_authorizes(&s.pmanifest, req, &s.pgrants, &s.pfr)
+			} else if s.model_on {
+				// Fresh authority: the complete original group plus the one
+				// alternate must reproduce both sealed fingerprints.
+				same_seal = !req.profile_mode && req.has_grant && fr.grant_valid(&req.grant) &&
+					manifest_authorizes(&s.manifest, req.grant, req.allow_model)
+			} else if s.progress_on {
+				// Fresh authority must reproduce the grant sealed in the manifest.
+				// The binding field commits it together with the policy.
+				same_seal = !req.profile_mode && req.has_grant && fr.grant_valid(&req.grant) &&
+					grant_fingerprint(true, req.grant) == s.mon.manifest.grant && len(req.allow_model) == 0
+			} else if plain_request(&s.req) {
+				// Resolve what the seal covers. A failure refuses with its own
+				// code and writes nothing.
+				root_needs := s.calls.frame == nil && .Container in need
+				if (root_needs || plan.containers > 0) && !container_endpoint(s, out) {return}
+				if !plugin_resolve(s, out) {return}
+				if .Plugin in need && !calls_targets(s, out) {return}
+				if !step_targets(s, out) {return}
+				if !own_seal(s) {
+					// The digest compared in calls_reopen and the root's match
+					// cover a child with calls.
+					same_seal = true
+				} else {
+					value, ok := session_seal(s, given)
+					sealed := fp
+					if s.calls.frame == nil && s.calls.tree != nil {sealed = s.calls.tree.callees.grant}
+					same_seal = ok && value == sealed
+				}
 			}
+		}
+		verdict, live := sg.admit_resume(need, given, same_seal, safety)
+		launches := need != {} || plan.calls > 0
+		pending := rs.wait_is_pending(s.head)
+		switch resume_gate(req.op, given, verdict, launches, pending, safety) {
+		case .Refuse:
+			report_error(out, verdict_code(verdict))
+			return
+		case .Show:
+			// A live pending wait is only redisplayed: nothing is committed.
 			if s.guard != nil && !control_admit(s) {
 				report_error(out, "denied")
 				return
 			}
 			fill_view(s, out)
 			return
+		case .Proceed:
 		}
-		launches := plan.agents > 0 || plan.commands > 0 || plan.containers > 0
-		if launches && !safety && !grant_matches {
-			report_error(out, "denied")
-			return
-		}
-		if launches && (supplied || req.commands || req.containers) && !grant_matches {
-			// An explicitly supplied mismatched (or invalid) grant is
-			// denied even when safety-only recovery is available:
-			// grant-free safety-only recovery is the only exception,
-			// and it must not mutate the journal under a wrong grant.
-			report_error(out, "denied")
-			return
-		}
-		if grant_matches && launches {
+		if verdict == .Granted && launches {
 			s.has_grant = plan.agents > 0
 			if s.profile_on {
 				def_slot, _ := ms.catalog_target(s.pmanifest.catalog, s.pmanifest.catalog.default)
@@ -1513,17 +1539,17 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			if refuse_access(s, out, plan) {
 				return
 			}
-			s.command.granted = plan.commands > 0 && !safety
-			if s.command.granted && !command_secrets(s, out) {
-				return
-			}
 			// Leftovers are removed before any recovery write, so a repeat
 			// follows a confirmed absence. A safety resume checks only what the
 			// removal needs.
-			if plan.containers > 0 {
-				if !container_preflight(s, out, !safety) || !container_sweep(s, out) {return}
-				s.container.granted = !safety
+			if !step_preflight(s, out, !safety) {return}
+			if plan.containers > 0 && !container_sweep(s, out) {return}
+			if s.calls.frame == nil && s.calls.tree != nil {
+				s.calls.tree.endpoint = s.container.endpoint
+				s.calls.tree.targets = s.targets[:]
 			}
+			s.authority = live
+			s.calls.granted = plan.calls > 0 && !safety
 		}
 	}
 	if s.guard != nil && !control_admit(s) {

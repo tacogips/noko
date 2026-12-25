@@ -5,8 +5,6 @@ package runhost
 
 import fr "../flowrun"
 
-COMMAND_GRANT_TAG :: "noko-command-grant-1"
-
 // Removes the pair `--commands DIR`. If no --claude remains, exactly one
 // --authorize-launch must remain and is removed too. ok is false for a
 // malformed or repeated pair. Without the pair out is rest itself.
@@ -37,18 +35,6 @@ strip_commands :: proc(rest: []string, buf: ^[32]string) -> (out: []string, dir:
 		n += 1
 	}
 	return buf[:n], dir, true, true
-}
-
-// Seals the command directory together with the agent grant, if any.
-command_fingerprint :: proc(dir: string, has_grant: bool, grant: fr.Grant) -> [32]u8 {
-	buf: [len(COMMAND_GRANT_TAG) + 4 + 1023 + 32]u8
-	n := copy(buf[:], COMMAND_GRANT_TAG)
-	put_le(buf[n:n + 4], u64(len(dir)))
-	n += 4
-	n += copy(buf[n:], dir)
-	agent := grant_fingerprint(has_grant, grant)
-	n += copy(buf[n:], agent[:])
-	return sha256(buf[:n])
 }
 
 // The one access rule of commands: nothing can enforce less than full access,

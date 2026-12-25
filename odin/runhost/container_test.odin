@@ -55,21 +55,26 @@ container_fingerprint_binds_every_part :: proc(t: ^testing.T) {
 	length := "\x0e\x00\x00\x00"
 	grant := fr.Grant{model = "m"}
 
-	agent := grant_fingerprint(false, {})
-	testing.expect_value(t, container_fingerprint(ENDPOINT, "", false, false, {}),
-		digest_of("noko-container-grant-1", length, ENDPOINT, string(agent[:])))
-	commands := command_fingerprint("/w", true, grant)
-	testing.expect_value(t, container_fingerprint(ENDPOINT, "/w", true, true, grant),
-		digest_of("noko-container-grant-1", length, ENDPOINT, string(commands[:])))
+	// One section: kind byte 9, its payload length 18, then f(endpoint).
+	alone := Request{containers = true}
+	testing.expect_value(t, seal_of_request(alone, ENDPOINT),
+		digest_of("noko-step-grant-1", "\x09", "\x12\x00\x00\x00", length, ENDPOINT))
 
-	base := container_fingerprint(ENDPOINT, "/w", true, true, grant)
-	other := grant
-	other.model = "n"
-	testing.expect(t, base != container_fingerprint("unix:///b.sock", "/w", true, true, grant))
-	testing.expect(t, base != container_fingerprint(ENDPOINT, "/x", true, true, grant))
-	testing.expect(t, base != container_fingerprint(ENDPOINT, "/w", false, true, grant))
-	testing.expect(t, base != container_fingerprint(ENDPOINT, "/w", true, false, grant))
-	testing.expect(t, base != container_fingerprint(ENDPOINT, "/w", true, true, other))
+	req := Request{containers = true, commands = true, command_dir = "/w", has_grant = true, grant = grant}
+	base := seal_of_request(req, ENDPOINT)
+	other := req
+	other.grant.model = "n"
+	testing.expect(t, base != seal_of_request(req, "unix:///b.sock"))
+	moved := req
+	moved.command_dir = "/x"
+	testing.expect(t, base != seal_of_request(moved, ENDPOINT))
+	no_commands := req
+	no_commands.commands, no_commands.command_dir = false, ""
+	testing.expect(t, base != seal_of_request(no_commands, ENDPOINT))
+	no_agent := req
+	no_agent.has_grant = false
+	testing.expect(t, base != seal_of_request(no_agent, ENDPOINT))
+	testing.expect(t, base != seal_of_request(other, ENDPOINT))
 }
 
 @(test)

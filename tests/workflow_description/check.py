@@ -123,7 +123,7 @@ def layout_mutant():
     """
     test = "catalog.detail_refuses_damaged_layout_inside_its_transaction"
     tree = RUN / "layout-mutant"
-    for package in ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep",
+    for package in ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess", "datastep", "statestep", "cachepolicy",
                     "definitioncli", "definitionretention", "workflowcli"):
         (tree / "odin" / package).mkdir(parents=True, exist_ok=True)
         for item in sorted((ROOT / "odin" / package).glob("*.odin")):
@@ -242,7 +242,7 @@ def model():
     )
     for name, source, before, after, witness, field in mutants:
         tree = RUN / f"mutant-{name}"
-        for package in ("workflowdescription", "flowplan", "agentaccess", "datastep"):
+        for package in ("workflowdescription", "flowplan", "agentaccess", "datastep", "statestep", "cachepolicy"):
             (tree / "odin" / package).mkdir(parents=True)
             for item in sorted((ROOT / "odin" / package).glob("*.odin")):
                 if not item.name.endswith("_test.odin"):
