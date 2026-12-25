@@ -1,3 +1,4 @@
+#+test
 package flowplan
 
 import "base:runtime"

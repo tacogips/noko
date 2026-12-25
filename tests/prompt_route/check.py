@@ -24,6 +24,8 @@ import corpus  # noqa: E402
 
 MODEL = HERE / "route.qnt"
 SEED, SAMPLES, MAX_STEPS = 12345, 100, 24
+# The optimised single-thread build of noko outlasts the limit for test processes on a busy machine.
+BUILD_TIMEOUT = 1800
 TRACE_LIMIT = 4 * 1024 * 1024
 RUNS = set("""
 provider local reissue crash cuts_reject cuts_reject_dropped cuts_reject_unknown cuts_retry
@@ -62,8 +64,8 @@ def require(condition, what):
         raise ValueError(what)
 
 
-def run(out, name, argv, codes=(0,), cwd=ROOT, env=None):
-    result = subprocess.run([str(a) for a in argv], cwd=cwd, timeout=600, env=env,
+def run(out, name, argv, codes=(0,), cwd=ROOT, env=None, timeout=600):
+    result = subprocess.run([str(a) for a in argv], cwd=cwd, timeout=timeout, env=env,
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     log = out / (name + ".log")
     require(not log.exists(), f"log {log} written twice")
@@ -80,7 +82,7 @@ def build(out, name, source, mode, extra=()):
     if mode == "none":
         extra = [*extra, "-debug"]
     run(out, name + "-build", ["odin", "build", source, "-vet", "-thread-count:1", "-o:" + mode,
-                               *extra, "-out:" + str(exe)])
+                               *extra, "-out:" + str(exe)], timeout=BUILD_TIMEOUT)
     return exe
 
 

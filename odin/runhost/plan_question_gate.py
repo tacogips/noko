@@ -38,7 +38,7 @@ MUTANTS = [
         ("runhost/binding_plan.odin",
          "if version == .Legacy && plan_has_question(admitted_plan(&ad)) {", "if false {", 1)]),
     ("skip-permission", "denied_run", "create", [
-        ("runhost/admit.odin", "ph.local_caps(agent)", "ph.local_caps(true)", 2)]),
+        ("runhost/admit.odin", "ph.local_caps(agent)", "ph.local_caps(true)", 3)]),
     ("drop-required", "weak_run", "create", [
         ("flowplan/schema.odin",
          "if s.tape[needed].kind == .False {return reject(s,needed,.Invalid_Value)}\n"

@@ -20,6 +20,7 @@ RRUN_USAGE = ("Usage: noko rrun <node-id> [options]\nOptions: --variables JSON|@
 SYNTHETIC = ["synthetic-one", "synthetic-two"]
 QUERY_GUARD = 'if len(args) >= 3 && args[1] == "node" && (args[2] == "list" || args[2] == "search") {'
 RUN_GUARD = 'if len(args) >= 3 && args[1] == "node" && args[2] == "run" {'
+INSTALL_GUARD = 'if len(args) >= 3 && args[1] == "node" && args[2] == "install" {'
 
 
 def require(ok, detail):
@@ -35,8 +36,8 @@ def snapshot(root):
 def grouping():
     main = (ROOT / "odin/cmd/noko/main.odin").read_text().splitlines()
     guards = [line.strip() for line in main if line.strip().startswith("if ")]
-    require([g for g in guards if 'args[1] == "node"' in g] == [QUERY_GUARD, RUN_GUARD], "exact node guards")
-    require(guards.index(RUN_GUARD) == guards.index(QUERY_GUARD) + 1, "the node family is one group")
+    require([g for g in guards if 'args[1] == "node"' in g] == [QUERY_GUARD, RUN_GUARD, INSTALL_GUARD], "exact node guards")
+    require(guards.index(INSTALL_GUARD) == guards.index(RUN_GUARD) + 1 == guards.index(QUERY_GUARD) + 2, "the node family is one group")
 
 
 def main():

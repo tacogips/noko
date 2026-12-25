@@ -688,8 +688,12 @@ def case_legacy():
               f"legacy {kind}: old magic and no pin")
         old_status = run(status_args(c), binary=LEGACY)
         new_status = run(status_args(c))
-        check(new_status.returncode == 0 and new_status.stdout == old_status.stdout and "planInstance" not in new_status.stdout,
-              f"legacy {kind}: status is byte-identical with no plan fields: {new_status.stderr!r}")
+        # noko-full-access.md, rule 4: the one added field reports the old run as locked.
+        legacy_access = ',"agentAccess":[{"node":"ag","agentSandbox":"no-tools","source":"legacy"}]}\n'
+        expected = old_status.stdout.removesuffix("}\n") + legacy_access
+        check(old_status.stdout.endswith("}\n") and new_status.returncode == 0 and new_status.stdout == expected
+              and "planInstance" not in new_status.stdout,
+              f"legacy {kind}: status adds only the locked access, no plan fields: {new_status.stderr!r}")
         pristine = full_inventory(c.store)
         launched = len(c.launches())
         r = run(resume_args(c, *grant, *post))
@@ -698,7 +702,7 @@ def case_legacy():
         # A stray pin is never read and a legacy binding is never rewritten.
         (h / "instance").write_bytes(bytes(32))
         stray = full_inventory(c.store)
-        check(run(status_args(c)).stdout == old_status.stdout and full_inventory(c.store) == stray, f"legacy {kind}: stray pin is ignored")
+        check(run(status_args(c)).stdout == expected and full_inventory(c.store) == stray, f"legacy {kind}: stray pin is ignored")
         (h / "instance").unlink()
         # Relabelling it as a new binding is refused and never retried as old.
         backup = c.dir / "legacy-backup"
@@ -710,7 +714,7 @@ def case_legacy():
         # The genuine pre-change binary never accepts the new marker either.
         check(run(status_args(c), binary=LEGACY).returncode != 0, f"legacy {kind}: pre-change binary refuses the new marker")
         restore_store(c.store, backup)
-        check(full_inventory(c.store) == pristine and run(status_args(c)).stdout == old_status.stdout,
+        check(full_inventory(c.store) == pristine and run(status_args(c)).stdout == expected,
               f"legacy {kind}: restoration reopens")
 
 

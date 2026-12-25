@@ -237,7 +237,7 @@ os.execve(pinned, [pinned] + sys.argv[1:], fixture_env)
         assert status.endswith(b'\n') and b'noko codex status ' in status, status
         assert b'publication=complete' in status and b'cleanup=Succeeded' in status, status
         # Rejections must happen before the synthetic executable can record a launch.
-        for case in ('unsupported-provider', 'claude-effort', 'duplicate-route', 'duplicate-model', 'conflicting-effort', 'missing-route', 'missing-consent', 'missing-trust', 'missing-model', 'missing-workdir', 'missing-home', 'invalid-model', 'conflict',
+        for case in ('unsupported-provider', 'claude-effort', 'duplicate-route', 'duplicate-model', 'conflicting-effort', 'missing-route', 'missing-consent', 'missing-trust', 'empty-model', 'missing-workdir', 'missing-home', 'invalid-model', 'conflict',
                      'bad-effort', 'relative-executable', 'relative-home', 'relative-workdir',
                      'nonprivate', 'nonsearchable-work', 'nonsearchable-home', 'nonempty-home', 'many-home-entries',
                      'missing-executable', 'missing-executable-value', 'directory-executable', 'nonexecutable', 'unclean-executable', 'blank-prompt', 'missing-prompt',
@@ -266,8 +266,8 @@ os.execve(pinned, [pinned] + sys.argv[1:], fixture_env)
                 args[args.index('--codex'):args.index('--codex') + 2] = []
             elif case == 'missing-consent':
                 args.remove('--authorize-launch')
-            elif case == 'missing-model':
-                args[args.index('--model'):args.index('--model') + 2] = []
+            elif case == 'empty-model':
+                args[args.index('--model') + 1] = ''
             elif case == 'missing-workdir':
                 args[args.index('--workdir'):args.index('--workdir') + 2] = []
             elif case == 'missing-home':
@@ -361,13 +361,15 @@ os.execve(pinned, [pinned] + sys.argv[1:], fixture_env)
                 assert b'unknown option' in result.stderr, result.stderr
             assert not (base / 'events').exists(), case
 
-        for scenario in ('none', 'low', 'high', 'xhigh', 'max', 'medium', 'failed', 'interrupted', 'startup-timeout', 'turn-timeout', 'interrupt', 'ignore-interrupt', 'deadline-interrupt'):
+        for scenario in ('none', 'low', 'high', 'xhigh', 'max', 'medium', 'failed', 'interrupted', 'startup-timeout', 'turn-timeout', 'interrupt', 'ignore-interrupt', 'deadline-interrupt', 'unnamed'):
             base = Path(tmp) / scenario
             cwd = base / scenario
             home = cwd / 'home'
             home.mkdir(parents=True, mode=0o700)
             cwd.chmod(0o700)
             args = [str(binary), 'ai', 'run', '--authorize-launch', '--codex', str(fixture), '--trusted-profile', '--workdir', str(cwd), '--home', str(home), '--model', 'gpt-test-1']
+            if scenario == 'unnamed':
+                del args[args.index('--model'):args.index('--model') + 2]
             if scenario in ('none', 'low', 'high', 'xhigh', 'max'):
                 args += ['--effort', scenario]
             if scenario.endswith('timeout') or scenario == 'deadline-interrupt':
@@ -399,7 +401,7 @@ os.execve(pinned, [pinned] + sys.argv[1:], fixture_env)
                     p.kill()
                 p.communicate()
                 raise
-            expected = 0 if scenario in ('none', 'low', 'medium', 'high', 'xhigh', 'max') else 1 if scenario == 'failed' else 124 if scenario.endswith('timeout') or scenario == 'deadline-interrupt' else 130
+            expected = 0 if scenario in ('none', 'low', 'medium', 'high', 'xhigh', 'max', 'unnamed') else 1 if scenario == 'failed' else 124 if scenario.endswith('timeout') or scenario == 'deadline-interrupt' else 130
             assert p.returncode == expected, (scenario, p.returncode, out, err)
             assert out == (b'Hello\n' if expected == 0 else b''), (scenario, out, err)
             assert err.endswith(b'\n'), (scenario, err)

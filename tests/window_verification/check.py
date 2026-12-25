@@ -336,7 +336,7 @@ class Plans(unittest.TestCase):
 class UnitCheck(unittest.TestCase):
     """The counted unit script, run on a private fake tree with a fake Odin."""
 
-    PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 48),
+    PACKAGES = (("runstate", "runstate", 14), ("runhost", "runhost", 49),
                 ("runstore", "runstore", 11), ("flowplan/local", "local", 10))
 
     def run_check(self, *extra, status=0, delta=0, duplicate=False, scanned=0):

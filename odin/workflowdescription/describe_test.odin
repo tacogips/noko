@@ -1,3 +1,4 @@
+#+test
 package workflowdescription
 
 import "core:mem"
@@ -14,7 +15,7 @@ NODE :: "{\"id\":\"n\",\"kind\":\"literal\",\"text\":\"a\u00e9\\n\"}"
 WORKFLOW :: `{"defaults":{},"entryStepId":"s","format":"noko-plan-1","id":"w","nodes":[` + NODE + `],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 
 @(private="file")
-AGENT :: `{"format":"noko-local-v1","id":"w","entryStepId":"s","nodes":[{"id":"n","kind":"agent"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+AGENT :: `{"format":"noko-local-v1","id":"w","entryStepId":"s","nodes":[{"id":"l","kind":"literal","text":"x"},{"id":"n","kind":"agent"}],"steps":[{"id":"s","nodeId":"l"},{"id":"t","nodeId":"n"}],"transitions":[{"fromStepId":"s","target":{"kind":"local","toStepId":"t"}}]}`
 
 @(private="file")
 ALL :: Rights{read = true, source = true}
@@ -96,7 +97,7 @@ projections_are_canonical :: proc(t: ^testing.T) {
 	expect_report(t, {"status", "w", "--output", "json"}, SOURCE,
 		`{"active":true,"digest":"0000000000000000000000000000000000000000000000000000000000000000","id":"w","name":"w","revision":7,"sourceKind":"user","sourcePackage":null,"sourceScope":null}` + "\n")
 	expect_report(t, {"usage", "w", "--structure"}, AGENT,
-		"{\n  \"id\": \"w\",\n  \"nodes\": [\n    {\n      \"id\": \"n\",\n      \"kind\": \"agent\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"id\": \"s\",\n      \"nodeId\": \"n\"\n    }\n  ]\n}\n")
+		"{\n  \"id\": \"w\",\n  \"nodes\": [\n    {\n      \"id\": \"l\",\n      \"kind\": \"literal\",\n      \"text\": \"x\"\n    },\n    {\n      \"agentSandbox\": \"danger-full-access\",\n      \"id\": \"n\",\n      \"kind\": \"agent\"\n    }\n  ],\n  \"steps\": [\n    {\n      \"id\": \"s\",\n      \"nodeId\": \"l\"\n    },\n    {\n      \"id\": \"t\",\n      \"nodeId\": \"n\"\n    }\n  ]\n}\n")
 }
 
 @(test)

@@ -155,11 +155,11 @@ describe :: proc(request: Request, rights: Rights, subject: Subject, a: mem.Allo
 @(private)
 fill_access :: proc(root, payloads: ^Value, plan: ^fp.Plan) -> Refusal {
 	s, ok := fp.summary(plan)
-	if !ok {fmt.eprintln("DBG summary"); return .Invalid}
+	if !ok {return .Invalid}
 	nodes := member_index(root^, "nodes")
 	for i in 0 ..< s.nodes {
 		n, found := fp.node(plan, fp.Node_Index(i))
-		if !found {fmt.eprintln("DBG node", i, s.nodes); return .Invalid}
+		if !found {return .Invalid}
 		if n.kind != .Agent {continue}
 		level := Value{kind = .String, text = agentaccess.name(n.access.level)}
 		if nodes >= 0 {

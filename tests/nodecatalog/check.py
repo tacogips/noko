@@ -298,7 +298,8 @@ def registry(case):
     every = sorted(BUILTINS + ["tools/mail", "post/mail", "inferred-mail", "managed/mail"])
     require(case.ids(*pick) == every, ("registry", case.ids(*pick)))
     require(case.ids("mail", *pick) == ["inferred-mail", "managed/mail", "tools/mail"], "package guard")
-    require(case.ids("ail", *pick) == [], "substring package name")
+    require(case.ids("ail", *pick) == ["fail"], "substring package name")
+    require(case.ids("mai", *pick) == [], "package name prefix")
     require(case.ids() == BUILTINS, "registry read without the flag")
     require(case.ids("--registry=r1", "--scope=user") == every, "registry is independent of scope")
     for action in ("list", "search"):

@@ -7,12 +7,13 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
 import subprocess
 import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
 PKG = ROOT / "odin/research"
 TESTS = ROOT / "tests/research"
 SEEDS = 20
@@ -38,17 +39,6 @@ UNIT_TESTS = {
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
-
-
-def unsafe_ancestor(path):
-    """The host binding rule of the production directory walk."""
-    for part in [path, *path.parents]:
-        info = part.lstat()
-        if part == path:
-            continue
-        if info.st_uid not in (0, os.geteuid()) or stat.S_IMODE(info.st_mode) & 0o022:
-            return part
-    return None
 
 
 def main():
@@ -154,9 +144,7 @@ def main():
         require("divergence" in text, f"mutant {mutant} failed for another reason")
 
     # Real executables over private stores, debug and optimized.
-    offending = unsafe_ancestor(work)
-    require(offending is None, f"the Raven run directory cannot host a research binding, {offending} is writable "
-                               "by others or has a foreign owner")
+    fixtures = private_scratch(work)
     for mode, extra in (("none", ["-debug"]), ("speed", [])):
         noko, cut_noko, seed_tool = work / f"noko-{mode}", work / f"noko-cuts-{mode}", work / f"seed-{mode}"
         run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,research,researchcli,researchstore",
@@ -164,7 +152,7 @@ def main():
         run("build-cuts-" + mode, ["odin", "build", "odin/cmd/noko", "-vet", f"-o:{mode}", *extra,
                                    "-define:RESEARCH_CUTS=true", f"-out:{cut_noko}"])
         run("build-seed-" + mode, ["odin", "build", TESTS / "seed", "-vet", f"-o:{mode}", *extra, f"-out:{seed_tool}"])
-        private = Path(tempfile.mkdtemp(prefix=f"fixtures-{mode}.", dir=work))
+        private = Path(tempfile.mkdtemp(prefix=f"fixtures-{mode}.", dir=fixtures))
         run("cli-" + mode, [sys.executable, "-B", TESTS / "check.py", noko, cut_noko, seed_tool, private])
 
     summary = {"witnesses": WITNESSES, "seeds": SEEDS, "steps_per_seed": STEPS, "mutants": CONTROLS}

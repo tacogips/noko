@@ -1,3 +1,4 @@
+#+test
 package httpgrant
 
 // ITF replay of odin/httpgrant/grant.qnt against the real issue, reservation,

@@ -37,13 +37,15 @@ assert recv('initialize', 1)['clientInfo']['name'] == 'miko'
 send({'id': 1, 'result': {'codexHome': str(home)}})
 recv('initialized', None)
 thread = recv('thread/start', 2)
-assert thread['cwd'] == str(cwd) and thread['model'] == 'gpt-test-1'
+# Without --model and without a configured default, neither request names a model.
+model = {} if scenario == 'unnamed' else {'model': 'gpt-test-1'}
+assert thread['cwd'] == str(cwd) and {k: v for k, v in thread.items() if k == 'model'} == model
 assert thread['sandbox'] == 'read-only' and thread['approvalPolicy'] == 'never'
 assert thread['config']['web_search'] == 'disabled' and thread['config']['mcp_servers'] == {}
 send({'id': 2, 'result': {'thread': {'id': 'thr-1'}}})
 turn = recv('turn/start', 3)
 record({'turn': turn})
-assert turn == {'threadId': 'thr-1', 'input': [{'type': 'text', 'text': 'hello'}], 'model': 'gpt-test-1', 'effort': scenario if scenario in ('none', 'low', 'high', 'xhigh', 'max') else 'medium'}
+assert turn == {'threadId': 'thr-1', 'input': [{'type': 'text', 'text': 'hello'}], **model, 'effort': scenario if scenario in ('none', 'low', 'high', 'xhigh', 'max') else 'medium'}
 send({'id': 3, 'result': {'turn': {'id': 'turn-1', 'status': 'inProgress'}}})
 send({'method': 'item/agentMessage/delta', 'params': {'threadId': 'thr-1', 'turnId': 'turn-1', 'itemId': 'm1', 'delta': 'Hello'}})
 if scenario in ('interrupt', 'deadline-interrupt'):

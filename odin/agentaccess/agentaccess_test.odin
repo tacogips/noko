@@ -1,3 +1,4 @@
+#+test
 package agentaccess
 
 import "core:testing"

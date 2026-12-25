@@ -129,6 +129,7 @@ route_name :: proc(r: fr.Grant_Route) -> string {
 	case .Kiro_Acp:      return "kiro-acp"
 	case .OpenCode_Acp:  return "opencode-acp"
 	case .Muse_Acp:      return "muse-acp"
+	case .Http_Turn:     return "http-turn"
 	}
 	return ""
 }

@@ -432,6 +432,7 @@ maint_configured :: proc(m: ^Maint) -> int {
 	if virtual.arena_init_growing(&storage) != nil {return maint_fail(m.platform, "out of memory")}
 	defer virtual.arena_destroy(&storage)
 	m.a = virtual.arena_allocator(&storage)
+	defer m.a = {} // the arena dies with this call
 	if session_database_resolver == nil {return maint_fail(m.platform, "session store unavailable")}
 	database, invalid := session_database_resolver(m.a)
 	if invalid != "" {return maint_fail(m.platform, invalid)}

@@ -138,6 +138,12 @@ class Fixture:
         with sqlite3.connect(database.as_uri() + "?mode=ro", uri=True) as db:
             return db.execute("SELECT run_id, phase, status, issues, output FROM receipts ORDER BY run_id").fetchall()
 
+    def row(self, run):
+        # Rows sort by run ID, and an explicit high ID from another phase sorts last.
+        found = [r for r in self.rows() if r[0] == int(run)]
+        assert len(found) == 1, (run, found)
+        return found[0]
+
     def catalog_state(self):
         state = {name: self.catalog("versions", name) for name in self.heads}
         # Export compiles without bindings, so only the plain source is compared.
@@ -186,7 +192,7 @@ def success_and_inputs(fx):
     failed = fx.process(fx.argv("calls", "d", run=run))
     want = ('{"output":null,"sessionId":"%s","status":"failed"}\n' % run).encode()
     assert (failed.returncode, failed.stdout, failed.stderr) == (1, want, b"noko: call-step step failed\n"), failed
-    assert fx.rows()[-1] == (int(run), 3, 2, 1, None), fx.rows()[-1]
+    assert fx.row(run) == (int(run), 3, 2, 1, None), fx.row(run)
     assert fx.catalog_state() == before, "step calls changed the catalog"
     assert fx.starts() == []
     # The ordinary run still takes every original route.
@@ -289,7 +295,11 @@ def agent(fx):
     # or from a workflow source, and neither attempt starts an agent.
     for override in (["--model", "other-model"], ["--model=other-model"]):
         fx.refused(fx.argv("agent", "q", *override, *fx.grant()), 2, "unknown option")
-    routed = workflow("routed", [{"id": "ask", "kind": "agent", "model": "other-model"}], [step("a", "ask")], [])
+    # Flowplan admits no agent as the entry step, so a literal feeds it.
+    routed = workflow("routed", [{"id": "l", "kind": "literal", "text": "x"},
+                                 {"id": "ask", "kind": "agent", "model": "other-model"}],
+                      [step("a", "l"), step("b", "ask")],
+                      [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "b"}}])
     fx.write("routed.json", routed)
     rejected = fx.process(["workflow", "catalog", "import", "routed", "routed.json", "--request",
                            ZERO_AUTHORITY_KEY % 1001, "--reason", "callstep"])
@@ -306,13 +316,13 @@ def agent(fx):
     done = fx.process(fx.argv("agent", "q", *fx.grant(), run=run))
     want = ('{"output":null,"sessionId":"%s","status":"failed"}\n' % run).encode()
     assert (done.returncode, done.stdout) == (1, want), done
-    assert len(fx.starts()) == 2 and fx.rows()[-1] == (int(run), 3, 2, 1, None)
+    assert len(fx.starts()) == 2 and fx.row(run) == (int(run), 3, 2, 1, None)
 
     mode.write_text("hold")
     run = fx.next_run()
     done = fx.process(fx.argv("agent", "q", *fx.grant(), run=run, timeout="3000"))
     assert (done.returncode, done.stdout, done.stderr) == (124, b"", b"noko: call-step timed out\n"), done
-    assert len(fx.starts()) == 3 and fx.rows()[-1] == (int(run), 3, 4, 1, None)
+    assert len(fx.starts()) == 3 and fx.row(run) == (int(run), 3, 4, 1, None)
 
     run = fx.next_run()
     argv = fx.argv("agent", "q", *fx.grant(), run=run)
@@ -333,7 +343,7 @@ def agent(fx):
             child.kill()
             child.wait()
     assert (child.returncode, out, err) == (130, b"", b"noko: call-step cancelled\n"), (child.returncode, out, err)
-    assert fx.rows()[-1] == (int(run), 3, 3, 1, None), fx.rows()[-1]
+    assert fx.row(run) == (int(run), 3, 3, 1, None), fx.row(run)
     # Every started fixture process has been joined and reaped.
     for entry in fx.starts():
         try:

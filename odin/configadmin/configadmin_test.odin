@@ -46,10 +46,17 @@ record_round_trip_is_canonical :: proc(t: ^testing.T) {
 	testing.expect_value(t, again.instance_count, 1)
 	testing.expect_value(t, again.instances[0].events[0].schedule, "* * * * *")
 	testing.expect_value(t, again.instances[0].events[0].mirror, Tri.True)
-	for bad in ([]string{"", "1:2", "1:1", "01:1", "1:10:", "x", "1:10:0:0:0:0:0:1:01:0"}) {
+	for bad in ([]string{"", "1:2", "1:1", "01:1", "1:10:", "x", "1:10:0:0:0:0:1:01:0", "1:10:0:0:0:0:0:0:1:01:0", "1:10:0:0:0:0:0:1:02:00"}) {
 		testing.expectf(t, !record_ok(bad), "%q", bad)
 	}
 	testing.expect(t, !record_ok(string(first[:n - 1])))
+	// Version 1, six unset fields, no directories, no instances.
+	empty: Record
+	blank: [MAX_RECORD_BYTES]u8
+	size, fits := encode(&empty, blank[:])
+	testing.expect(t, fits)
+	testing.expect_value(t, string(blank[:size]), "1:10:0:0:0:0:0:1:01:0")
+	testing.expect(t, record_ok("1:10:0:0:0:0:0:1:01:0"))
 }
 
 @(test)

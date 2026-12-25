@@ -152,10 +152,21 @@ require(any("libhako_sqlite.a" in p.read_text() for p in PKG.glob("*.odin")), "c
 main_text = (ROOT / "odin/cmd/noko/main.odin").read_text()
 require(main_text.count('args[1] == "call-step"') == 1 and main_text.count("call_step_main(") == 1,
         "exactly one exact call-step route")
-ORDER = ['"search"', '"events"', '"session"', '"worker"', '"tui"', '"work"', '"workflow"', '"pdf"', '"knowledge"',
-         '"memory"', '"topic"', '"document"', '"service"', '"quota"', '"call-step"', "aicli.process_main(args)"]
+# Each marker is the condition of the branch itself. A bare word also matches
+# longer prefixes, such as `node search` or `workflow package`.
+ORDER = [*(f'args[1] == "{word}" {{' for word in ("search", "events")),
+         'args[1] == "session" && args[2] == "health"',
+         *(f'args[1] == "{word}" {{' for word in ("worker", "tui")),
+         '(args[1] == "work" || args[1] == "board")',
+         *(f'len(args) >= 2 && args[1] == "{word}" {{' for word in
+           ("workflow", "pdf", "knowledge", "memory", "topic", "document", "service")),
+         'args[1] == "ai" && args[2] == "quota"', 'args[1] == "call-step" {', "aicli.process_main(args)"]
 positions = [main_text.find(marker) for marker in ORDER]
 require(-1 not in positions and positions == sorted(positions), "prior dispatch order changed")
+# Only the `workflow package` spelling claims `workflow` ahead of the older commands.
+early = main_text[:main_text.find('args[1] == "work" ||')]
+require(early.count('args[1] == "workflow"') == early.count('args[1] == "workflow" && args[2] == "package"'),
+        "a workflow branch moved ahead of the older commands")
 tasks = (ROOT / "mise.toml").read_text()
 require(tasks.count('[tasks."verify:single-step"]') == 1, "exactly one verify:single-step task")
 aggregate = re.search(r'^\[tasks\.test\]\ndepends = \[(.*)\]$', tasks, re.M)

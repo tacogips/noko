@@ -83,7 +83,7 @@ setup :: proc(root: string) {
 	order: tp.Order_Version
 	for name in ([4]string{"general", "ops", "foreign", "bare"}) {
 		id := topic_of(name)
-		r := tpstore.apply(topics, tp.Command{bot = OWNER, target = id, key = {OWNER, id, 0}, order = order, op = tp.Create{name}})
+		r := tpstore.apply(topics, tp.Command{bot = OWNER, target = id, key = {OWNER, id, 0}, order = order, op = tp.Create{title = name}})
 		if r.reason != .None {die("topic create %v", r.reason)}
 		order = r.order
 	}

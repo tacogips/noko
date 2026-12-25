@@ -193,12 +193,24 @@ def stage_controls(g):
             g.note(restored is not None and restored.returncode == 0, f'control {name}: restored passes')
 
 
+def direct_imports(directory):
+    """Names of the project packages the non-test sources of directory import."""
+    found = set()
+    for path in (ROOT / directory).glob('*.odin'):
+        if not path.name.endswith('_test.odin'):
+            found.update(re.findall(r'^import\s+\w*\s*"\.\.[^"]*?/?(\w+)"$', path.read_text(), re.M))
+    return found
+
+
 def stage_deps(g):
     """The engine reads runstate and flowrun and no host, store, provider or
-    process package."""
+    process package. agentpolicy lies below flowrun, so it is in the closure and
+    only a direct import of it is refused."""
+    g.note(direct_imports('odin/recovery') == {'runstate', 'flowrun'}, 'direct imports of odin/recovery')
+    g.note(direct_imports('tests/recovery/consumer') == {'recovery', 'runstate', 'flowrun'},
+           'direct imports of consumer')
     deps = [sys.executable, '.agents/skills/odin-package-design/scripts/deps.py']
-    forbid = [p for p in ('odin/runhost', 'odin/runstore', 'odin/agentpolicy', 'odin/agentquota',
-                          'odin/agentusage', 'odin/modelswitch', 'odin/cmd',
+    forbid = [p for p in ('odin/runhost', 'odin/runstore', 'odin/agentquota', 'odin/agentusage', 'odin/modelswitch', 'odin/cmd',
                           'odin/aicli', 'odin/tui', 'odin/workboard') if (ROOT / p).is_dir()]
     args = deps + ['odin/recovery', '--require', 'odin/runstate', '--require', 'odin/flowrun']
     for p in forbid:

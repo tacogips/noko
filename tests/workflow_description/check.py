@@ -20,10 +20,14 @@ from contextlib import ExitStack
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.insert(0, str(ROOT / "tests"))
+from private_scratch import private_scratch  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through mise run verify:workflow-description")
 RUN = Path(tempfile.mkdtemp(prefix="workflow-description.", dir=os.environ["RAVEN_RUN_DIR"])).resolve()
+# The catalog refuses a root below a directory that others can write.
+FIXTURES = private_scratch(RUN)
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 PACKAGE = "odin/workflowdescription"
 HERE = "tests/workflow_description"
@@ -66,7 +70,7 @@ def boundaries():
     out = run("probe-private", ["odin", "build", f"{HERE}/probe_private", "-max-error-count:20",
                                 f"-out:{RUN}/probe-private"], expect=1)
     for name in ("parse_document", "apply_patch", "collect_payloads"):
-        require(f"'{name}' is not exported by 'workflowdescription'" in out, f"private name {name} was not refused")
+        require(f"'{name}' is not exported by 'wd'" in out, f"private name {name} was not refused")
 
 
 def lean():
@@ -93,7 +97,7 @@ def lean():
 
 
 def unit():
-    suites = ((PACKAGE, "", r"Finished 6 tests"),
+    suites = ((PACKAGE, "", r"Finished 7 tests"),
               ("odin/catalog", "catalog.detail_refuses_damaged_layout_inside_its_transaction",
                r"Finished 1 tests?\b"))
     for mode in ("none", "speed"):
@@ -115,7 +119,8 @@ def layout_mutant():
     """
     test = "catalog.detail_refuses_damaged_layout_inside_its_transaction"
     tree = RUN / "layout-mutant"
-    for package in ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess"):
+    for package in ("catalog", "catalog/clispec", "flowplan", "planhost", "definitionedit", "agentaccess",
+                    "definitioncli", "definitionretention", "workflowcli"):
         (tree / "odin" / package).mkdir(parents=True, exist_ok=True)
         for item in sorted((ROOT / "odin" / package).glob("*.odin")):
             if package == "catalog" or not item.name.endswith("_test.odin"):
@@ -286,7 +291,7 @@ def payloads(document):
 class Job:
     def __init__(self, stack, binary):
         self.binary = str(binary)
-        self.path = Path(tempfile.mkdtemp(prefix="job.", dir=RUN))
+        self.path = Path(tempfile.mkdtemp(prefix="job.", dir=FIXTURES))
         for name in ("config", "store", "project", "cwd", "home", "empty-config", "empty-store", "runs"):
             (self.path / name).mkdir(mode=0o700)
         self.fds = stack.enter_context(fixture_fds(self.path))
@@ -404,7 +409,9 @@ def durable_and_syntax(job):
     started = job.call("run", "--store", runs, "--run-id", "7", str(flow), env=job.base)
     require(started.returncode == 0, f"durable run: {started.stderr[:400]!r}")
     durable = job.ok("status", "--store", runs, "--run-id", "7", env=absent)
-    require(job.ok("status", "--run-id", "7", "--store", runs, env=empty) == durable, "durable argument order")
+    # odin/runhost/design.md fixes the durable prefix order. The reversed form still belongs to that reader.
+    reversed_form = job.refused(b"usage", "status", "--run-id", "7", "--store", runs, code=2, env=empty)
+    require(reversed_form == b"noko: workflow status: usage\n", f"reversed durable form left its route: {reversed_form!r}")
     untouched("durable status")
     return runs, durable
 
@@ -450,9 +457,11 @@ def lifecycle(job, runs, durable, baseline):
     job.source("demo.json", first)
     job.source("other.json", definition("other", "second identity"))
     job.source("linear-src.json", definition("linear.json", "catalog topology", extra=True))
+    # Flowplan admits no agent as the entry step, so a literal feeds it.
     job.source("bot.json", {"format": "noko-local-v1", "id": "bot", "entryStepId": "s",
-                            "nodes": [{"id": "n", "kind": "agent"}], "steps": [{"id": "s", "nodeId": "n"}],
-                            "transitions": []})
+                            "nodes": [{"id": "l", "kind": "literal", "text": "x"}, {"id": "n", "kind": "agent"}],
+                            "steps": [{"id": "s", "nodeId": "l"}, {"id": "t", "nodeId": "n"}],
+                            "transitions": [{"fromStepId": "s", "target": {"kind": "local", "toStepId": "t"}}]})
     snapshot = job.change("import", "demo", "demo.json")
     for ident, name in (("other", "other.json"), ("linear.json", "linear-src.json"), ("bot", "bot.json")):
         job.change("import", ident, name)
@@ -506,7 +515,8 @@ def lifecycle(job, runs, durable, baseline):
     require(job.ok("status", "--store", runs, "--run-id", "7") == durable, "durable status with a catalog")
     # Reversed, truncated, attached, mixed and invalid durable forms beside a
     # valid catalog entry. None of them may reach the definition reader.
-    require(job.ok("status", "--run-id", "7", "--store", runs) == durable, "reversed durable form")
+    reversed_form = job.refused(b"usage", "status", "--run-id", "7", "--store", runs, code=2)
+    require(reversed_form == b"noko: workflow status: usage\n", f"reversed durable form left its route: {reversed_form!r}")
     tree, state = job.tree(), job.state()
     for args in (("demo", "--store", runs, "--run-id", "7"), ("--store", runs, "--run-id", "7", "demo"),
                  ("demo", "--store"), ("demo", "--run-id"), ("demo", f"--store={runs}"),

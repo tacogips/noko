@@ -483,6 +483,7 @@ main :: proc() {
 		tail := args[3:]
 		lead, admitted := serve_select(tail)
 		if !admitted {
+			flowrun.native_ignore_sigpipe() // a closed stderr still exits 2
 			_ = pdfcli.write_all(.Err, serve_refusal_usage(tail))
 			os.exit(2)
 		}

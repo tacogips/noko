@@ -1,3 +1,4 @@
+#+test
 package httpgrant
 
 import "core:mem"

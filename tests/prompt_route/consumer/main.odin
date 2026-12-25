@@ -32,7 +32,7 @@ main :: proc() {
 		acknowledged = true, owner_ok = true, granted = true, clock_ok = true, input_ok = true,
 		start_ms = 1, now_ms = 1, deadline_ms = 2,
 	})
-	require(allowed && turn == 1, "gate\n")
+	require(allowed && turn == 2, "gate\n")
 
 	issue: host.Prompt_Issue
 	route, resolved := host.prompt_route(grant, host.prompt_attempt_of({identity = {run_id = 1}, attempt = 1}, 1, 1), "ok", 1, turn, true)

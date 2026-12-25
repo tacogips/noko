@@ -24,7 +24,7 @@ AUDIT = re.compile(r"axiom audit ok: .*\([0-9]+ declarations, [1-9][0-9]* theore
 FINISHED = re.compile(r"Finished (\d+) tests? in ")
 PROC = re.compile(r"\s*([A-Za-z_]\w*)\s*::\s*proc\(t: \^testing\.T\)")
 QUICK_UNIT = tuple(f"unit_check ok odin/{package} none {count} tests" for package, count in
-                   (("runstate", 14), ("runhost", 48), ("runstore", 11), ("flowplan/local", 10)))
+                   (("runstate", 14), ("runhost", 49), ("runstore", 11), ("flowplan/local", 10)))
 
 
 class Failure(Exception):

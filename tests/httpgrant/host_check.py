@@ -239,7 +239,17 @@ def adapter_fixture(gate, work):
     gate.run("adapter-fixture-claude", ["odin", "build", "vendor/miko/claude/tests/fixture", "-vet", f"-out:{fixture}"])
     gate.run("adapter-fixture-acp", ["odin", "build", "vendor/miko/acp/tests/fixture", f"-out:{acp / 'miko' / 'agy'}"])
     gate.run("adapter-fixture-agy", ["odin", "build", "odin/adapter/tests/agy", f"-out:{acp / 'local' / 'agy'}"])
-    return [f"-define:NOKO_ADAPTER_FIXTURE={fixture}", f"-define:NOKO_ACP_ROOT={acp}"]
+    pi, cursor, traces = work / "adapter-pi", work / "adapter-cursor", work / "adapter-entry-traces"
+    for directory in (pi / "cases", pi / "scratch", cursor / "bin", cursor / "work", cursor / "home", cursor / "tmp",
+                      traces):
+        directory.mkdir(parents=True)
+    gate.run("adapter-fixture-pi", ["odin", "build", "vendor/miko/pi_rpc/tests/fixture", f"-out:{pi / 'fixture'}"])
+    gate.run("adapter-fixture-cursor", ["odin", "build", "tests/local_cursor/child", "-vet", "-vet-packages:main",
+                                        f"-out:{cursor / 'bin' / 'launcher'}"])
+    gate.run("adapter-entry-traces", ["quint", "test", "odin/adapter/entry.qnt", "--match", "_run$", "--backend",
+                                      "rust", "--seed=12345", "--out-itf", str(traces / "{test}.itf.json")])
+    return [f"-define:NOKO_ADAPTER_FIXTURE={fixture}", f"-define:NOKO_ACP_ROOT={acp}", f"-define:NOKO_PI_ROOT={pi}",
+            f"-define:NOKO_CURSOR_ROOT={cursor}", f"-define:NOKO_ENTRY_TRACES={traces}"]
 
 
 def stage_native(gate, work, summary):

@@ -308,7 +308,8 @@ class Check:
         # (incl. local), flowrun, flowgraph, adapter and profilemodels,
         # non-test sources only, preserving directory shape.
         originals = {}
-        for sub in ("planhost", "flowplan", "flowrun", "flowgraph", "adapter", "profilemodels", "agentaccess"):
+        for sub in ("planhost", "flowplan", "flowrun", "flowgraph", "adapter", "profilemodels", "agentaccess",
+                    "agentpolicy", "httpgrant", "httpturns", "turnprofile"):
             for path in sorted((ROOT / "odin" / sub).rglob("*.odin")):
                 if path.name.endswith("_test.odin"):
                     continue

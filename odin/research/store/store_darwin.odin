@@ -509,6 +509,14 @@ commit_promotion :: proc(root: string, q: Request, l: Link, result: Result) -> E
 	defer close_conn(&c)
 	exec(c.db, "INSERT OR IGNORE INTO links VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", owner_key(q.owner), ref, l.title,
 		i64(l.note_id), i64(l.task_id), l.handback_key, l.handback_text, l.handback_topic) or_return
+	// The insert is a no-op when this promotion is already recorded. It is also one
+	// when another board handed out the same task number, whose hand-back owns the key.
+	{
+		stmt := prepare(c.db, "SELECT 1 FROM links WHERE owner=?1 AND thread=?2 AND title=?3 AND task_id=?4 AND handback_key=?5",
+			owner_key(q.owner), ref, l.title, i64(l.task_id), l.handback_key) or_return
+		defer finish(stmt)
+		if !(step(stmt) or_return) {return .Conflict}
+	}
 	exec(c.db, "DELETE FROM promote_intents WHERE owner=?1 AND thread=?2 AND title=?3", owner_key(q.owner), ref, l.title) or_return
 	request_done(&c, q, ref, result) or_return
 	return commit(&c)
