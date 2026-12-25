@@ -141,7 +141,8 @@ def main():
     require(re.search(r"^when FIXTURE \{", fixture, re.M) is not None, "fixture.odin is not behind the switch")
     run_text = (PKG / "run_darwin.odin").read_text()
     require("synthetic-bearer-token" not in run_text, "run_darwin.odin holds fixture data")
-    require("127.0.0.1" in run_text and run_text.index("127.0.0.1") > run_text.index("when !FIXTURE"), "loopback host outside the fixture branch")
+    require("127.0.0.1" in run_text and "when FIXTURE {" in run_text and run_text.index("127.0.0.1") > run_text.index("when FIXTURE {"),
+            "loopback host outside the fixture branch")
 
     # Lean theorem: no holes, named theorems, then a guard mutation on a copy.
     lean = PKG / "proofs/Gmail.lean"

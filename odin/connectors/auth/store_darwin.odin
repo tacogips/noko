@@ -1,0 +1,488 @@
+#+build darwin
+// <root>/<service>/<account>.cred and <account>.lock. Every change of one
+// account happens under its lock; readers need none, because a record is only
+// ever replaced by rename. The lock file is never removed: removing it would
+// let two processes lock different files.
+package connector_auth
+
+import "core:crypto"
+import "core:mem"
+import "core:slice"
+import "core:strings"
+import "core:sys/posix"
+import "core:time"
+import secret "../secret"
+
+Store :: struct {
+	dir:  i32,
+	open: bool,
+}
+
+DEFAULT_WAIT :: 30 * time.Second
+LOCK_POLL :: 20 * time.Millisecond
+
+// root is an absolute path without links; create makes only its last part.
+open :: proc(root: string, create: bool) -> (Store, Status) {
+	fd, st := walk_root(root, create)
+	if st != .Ok {return {dir = -1}, st}
+	return {dir = fd, open = true}, .Ok
+}
+
+close :: proc(s: ^Store) {
+	if s.open {posix.close(posix.FD(s.dir))}
+	s^ = {dir = -1}
+}
+
+@(private)
+service_dir :: proc(s: ^Store, service: string, create: bool) -> (i32, Status) {
+	name: Name
+	if !s.open || !valid_name(service) || !name_of(&name, service) {return -1, .Invalid}
+	if _, ok := private_dir(s.dir); !ok {return -1, .Unsafe}
+	fd, st := child_dir(s.dir, &name, create)
+	if st != .Ok {return -1, st}
+	if _, ok := private_dir(fd); !ok {
+		posix.close(posix.FD(fd))
+		return -1, .Unsafe
+	}
+	return fd, .Ok
+}
+
+// The service name still leads to the directory held open.
+@(private)
+same_dir :: proc(s: ^Store, service: string, fd: i32) -> bool {
+	name: Name
+	held, named: posix.stat_t
+	return name_of(&name, service) && posix.fstat(posix.FD(fd), &held) == .OK &&
+	       posix.fstatat(posix.FD(s.dir), cstr(&name), &named, {.SYMLINK_NOFOLLOW}) == .OK &&
+	       held.st_dev == named.st_dev && held.st_ino == named.st_ino
+}
+
+@(private)
+load :: proc(dir: i32, service, account: string, allocator: mem.Allocator) -> (r: Record, st: Status) {
+	name: Name
+	if !name_of(&name, account, ".cred") {return {}, .Invalid}
+	fd := i32(posix.openat(posix.FD(dir), cstr(&name), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	if fd < 0 {return {}, open_status()}
+	defer posix.close(posix.FD(fd))
+	info, ok := private_file(fd)
+	if !ok {return {}, .Unsafe}
+	if info.st_size > MAX_RECORD {return {}, .Too_Large}
+	buf, err := make([]u8, MAX_RECORD + 1, allocator)
+	if err != nil {return {}, .Memory}
+	n := 0
+	defer {
+		mem.zero_explicit(raw_data(buf), len(buf))
+		delete(buf, allocator)
+	}
+	for n < len(buf) {
+		want: int = len(buf) - n
+		got := posix.read(posix.FD(fd), raw_data(buf[n:]), uint(want))
+		if got < 0 && posix.errno() == .EINTR {continue}
+		if got < 0 {return {}, .IO}
+		if got == 0 {break}
+		n += int(got)
+	}
+	if n > MAX_RECORD {return {}, .Too_Large}
+	return decode(buf[:n], service, account, allocator)
+}
+
+// Removes `.<account>.*.tmp` left by a writer that died. Caller holds the lock.
+@(private)
+sweep :: proc(dir: i32, account: string) -> bool {
+	prefix: Name
+	if !name_of(&prefix, ".", account, ".") {return false}
+	text := string(cstr(&prefix))
+	names, st := entries(dir, context.temp_allocator)
+	if st != .Ok {return false}
+	for entry in names {
+		if strings.has_prefix(entry, text) && strings.has_suffix(entry, ".tmp") {
+			name: Name
+			if !name_of(&name, entry) {return false}
+			if posix.unlinkat(posix.FD(dir), cstr(&name), {}) != .OK && posix.errno() != .ENOENT {return false}
+		}
+	}
+	return true
+}
+
+@(private)
+entries :: proc(dir: i32, allocator: mem.Allocator) -> ([]string, Status) {
+	again := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .CLOEXEC})
+	if again < 0 {return nil, .IO}
+	stream := posix.fdopendir(again)
+	if stream == nil {
+		posix.close(again)
+		return nil, .IO
+	}
+	defer posix.closedir(stream)
+	out := make([dynamic]string, allocator)
+	for {
+		entry := posix.readdir(stream)
+		if entry == nil {break}
+		text := string(cstring(&entry.d_name[0]))
+		if text == "." || text == ".." {continue}
+		copied, err := strings.clone(text, allocator)
+		if err != nil {return nil, .Memory}
+		append(&out, copied)
+	}
+	return out[:], .Ok
+}
+
+// Replaces the record. Caller holds the lock (except under the seeded defect).
+@(private)
+store_record :: proc(s: ^Store, dir: i32, service, account: string, generation: u64, state: State, g: ^Grant) -> Status {
+	buf, err := make([]u8, MAX_RECORD)
+	if err != nil {return .Memory}
+	defer {
+		mem.zero_explicit(raw_data(buf), len(buf))
+		delete(buf)
+	}
+	data, fits := encode(buf, service, account, generation, state, g)
+	if !fits {return .Too_Large}
+	if !sweep(dir, account) {return .IO}
+	random: [8]u8
+	crypto.rand_bytes(random[:])
+	hex: [16]u8
+	for b, i in random {
+		digits := "0123456789abcdef"
+		hex[2 * i], hex[2 * i + 1] = digits[b >> 4], digits[b & 15]
+	}
+	temporary, final: Name
+	if !name_of(&temporary, ".", account, ".", string(hex[:]), ".tmp") || !name_of(&final, account, ".cred") {
+		return .Invalid
+	}
+	fd := i32(posix.openat(posix.FD(dir), cstr(&temporary), {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR}))
+	if fd < 0 {return .IO}
+	renamed := false
+	defer if !renamed {posix.unlinkat(posix.FD(dir), cstr(&temporary), {})}
+	ok := posix.fchmod(posix.FD(fd), {.IRUSR, .IWUSR}) == .OK && write_all(fd, data) && full_sync(fd)
+	posix.close(posix.FD(fd))
+	if !ok {return .IO}
+	if !same_dir(s, service, dir) {return .Unsafe}
+	if auth_renameat(dir, cstr(&temporary), dir, cstr(&final)) != 0 {return .IO}
+	renamed = true
+	if posix.fsync(posix.FD(dir)) != .OK {return .Ambiguous}
+	return .Ok
+}
+
+@(private)
+open_lock :: proc(dir: i32, account: string) -> (i32, Status) {
+	name: Name
+	if !name_of(&name, account, ".lock") {return -1, .Invalid}
+	fd := i32(posix.openat(posix.FD(dir), cstr(&name), {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR}))
+	if fd >= 0 {
+		if posix.fchmod(posix.FD(fd), {.IRUSR, .IWUSR}) != .OK {
+			posix.close(posix.FD(fd))
+			return -1, .IO
+		}
+		return fd, .Ok
+	}
+	if posix.errno() != .EEXIST {return -1, open_status()}
+	fd = i32(posix.openat(posix.FD(dir), cstr(&name), {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	if fd < 0 {return -1, open_status()}
+	// Another process may still be setting the mode of a file it just made.
+	for _ in 0 ..< 100 {
+		if _, ok := private_file(fd); ok {return fd, .Ok}
+		s: posix.stat_t
+		if posix.fstat(posix.FD(fd), &s) != .OK || s.st_size != 0 || u32(transmute(posix._mode_t)s.st_mode) & 0o077 != 0 {break}
+		time.sleep(time.Millisecond)
+	}
+	posix.close(posix.FD(fd))
+	return -1, .Unsafe
+}
+
+@(private)
+try_lock :: proc(fd: i32) -> Status {
+	if auth_flock(fd, LOCK_EX | LOCK_NB) == 0 {return .Ok}
+	#partial switch posix.errno() {
+	case .EWOULDBLOCK, .EINTR:
+		return .Busy
+	}
+	return .IO
+}
+
+// Polls for the lock with cancel and a time limit.
+@(private)
+wait_lock :: proc(fd: i32, wait: time.Duration, cancelled: proc(ctx: rawptr) -> bool, ctx: rawptr) -> Status {
+	start := time.tick_now()
+	for {
+		if cancelled != nil && cancelled(ctx) {return .Cancelled}
+		st := try_lock(fd)
+		if st != .Busy {return st}
+		if time.tick_since(start) >= wait {return .Busy}
+		time.sleep(LOCK_POLL)
+	}
+}
+
+@(private)
+unlock :: proc(fd: i32) {
+	if fd >= 0 {
+		auth_flock(fd, LOCK_UN)
+		posix.close(posix.FD(fd))
+	}
+}
+
+// The service directory and the held lock of one account.
+@(private)
+Held :: struct {
+	dir, lock: i32,
+}
+
+@(private)
+hold :: proc(s: ^Store, service, account: string, create: bool, take := true) -> (h: Held, st: Status) {
+	h = {-1, -1}
+	if !valid_name(service) || !valid_name(account) {return h, .Invalid}
+	h.dir, st = service_dir(s, service, create)
+	if st != .Ok {return h, st}
+	h.lock, st = open_lock(h.dir, account)
+	if st == .Ok && take {st = wait_lock(h.lock, DEFAULT_WAIT, nil, nil)}
+	if st != .Ok {release(&h)}
+	return h, st
+}
+
+@(private)
+release :: proc(h: ^Held) {
+	unlock(h.lock)
+	if h.dir >= 0 {posix.close(posix.FD(h.dir))}
+	h^ = {-1, -1}
+}
+
+// Creates or replaces a record. expect, when set, must equal the current
+// generation (0 when there is no record).
+put :: proc(s: ^Store, service, account: string, g: Grant, expect: Maybe(u64) = nil) -> (generation: u64, st: Status) {
+	grant := g
+	if !valid_name(service) || !valid_name(account) || !grant_ok(&grant) || grant.access == nil {return 0, .Invalid}
+	h := hold(s, service, account, true) or_return
+	defer release(&h)
+	current, lst := load(h.dir, service, account, context.allocator)
+	defer record_destroy(&current)
+	if lst != .Ok && lst != .Absent {return 0, lst}
+	if want, has := expect.?; has && want != current.generation {return current.generation, .Conflict}
+	if current.generation >= u64(max(i64)) {return 0, .Too_Large}
+	generation = current.generation + 1
+	st = store_record(s, h.dir, service, account, generation, .Active, &grant)
+	return
+}
+
+// The strings of the summary are owned by the caller (summary_destroy).
+inspect :: proc(s: ^Store, service, account: string, allocator := context.allocator) -> (Summary, Status) {
+	if !valid_name(service) || !valid_name(account) {return {}, .Invalid}
+	dir, st := service_dir(s, service, false)
+	if st != .Ok {return {}, st}
+	defer posix.close(posix.FD(dir))
+	r, lst := load(dir, service, account, context.allocator)
+	defer record_destroy(&r)
+	if lst != .Ok {return {}, lst}
+	subject, serr := strings.clone(r.grant.subject, allocator)
+	scopes, cerr := strings.clone(r.grant.scopes, allocator)
+	if serr != nil || cerr != nil {
+		delete(subject, allocator)
+		delete(scopes, allocator)
+		return {}, .Memory
+	}
+	return {state = r.state, generation = r.generation, expires_at = r.grant.expires_at, subject = subject, scopes = scopes}, .Ok
+}
+
+summary_destroy :: proc(s: ^Summary, allocator := context.allocator) {
+	delete(s.subject, allocator)
+	delete(s.scopes, allocator)
+	s^ = {}
+}
+
+// The account names of one service, sorted (accounts_destroy).
+list :: proc(s: ^Store, service: string, allocator := context.allocator) -> (accounts: []string, st: Status) {
+	if !valid_name(service) {return nil, .Invalid}
+	dir, dst := service_dir(s, service, false)
+	if dst == .Absent {return nil, .Ok}
+	if dst != .Ok {return nil, dst}
+	defer posix.close(posix.FD(dir))
+	names := entries(dir, context.temp_allocator) or_return
+	out := make([dynamic]string, allocator)
+	for name in names {
+		if !strings.has_suffix(name, ".cred") || !valid_name(name[:len(name) - 5]) {continue}
+		copied, err := strings.clone(name[:len(name) - 5], allocator)
+		if err != nil {
+			accounts_destroy(out[:], allocator)
+			return nil, .Memory
+		}
+		append(&out, copied)
+	}
+	slice.sort(out[:])
+	return out[:], .Ok
+}
+
+accounts_destroy :: proc(accounts: []string, allocator := context.allocator) {
+	for a in accounts {delete(a, allocator)}
+	delete(accounts, allocator)
+}
+
+// Removes the record; the lock file stays.
+delete_account :: proc(s: ^Store, service, account: string) -> Status {
+	h, st := hold(s, service, account, false)
+	if st != .Ok {return st}
+	defer release(&h)
+	r, lst := load(h.dir, service, account, context.allocator)
+	record_destroy(&r)
+	if lst == .Absent || lst == .Unsafe || lst == .IO || lst == .Memory {return lst}
+	name: Name
+	if !name_of(&name, account, ".cred") || !sweep(h.dir, account) {return .IO}
+	if posix.unlinkat(posix.FD(h.dir), cstr(&name), {}) != .OK {return .IO}
+	return posix.fsync(posix.FD(h.dir)) == .OK ? .Ok : .Ambiguous
+}
+
+// Calls remote with the tokens first, so that a crash between the two steps
+// cannot leave a live token that nobody can revoke, then always writes the
+// revoked state without any secret.
+revoke :: proc(s: ^Store, service, account: string, remote: Revoke_Proc, ctx: rawptr) -> Status {
+	// The seeded defect revokes beside a running refresh, which then writes
+	// its tokens over the revoked record.
+	h, st := hold(s, service, account, false, MUTANT != "revoke_lost")
+	if st != .Ok {return st}
+	defer release(&h)
+	r, lst := load(h.dir, service, account, context.allocator)
+	defer record_destroy(&r)
+	if lst != .Ok {return lst}
+	failed := false
+	if remote != nil && (r.grant.access != nil || r.grant.refresh_key != nil) {
+		view := r.grant
+		failed = !remote(ctx, &view)
+	}
+	kept := Grant{subject = r.grant.subject, scopes = r.grant.scopes, client_id = r.grant.client_id}
+	store_record(s, h.dir, service, account, r.generation + 1, .Revoked, &kept) or_return
+	return failed ? .Remote_Revoke_Failed : .Ok
+}
+
+// acquire in steps, so that the model replay can interleave two clients in one
+// process. begin reads, lock takes the lock, finish reads again and acts.
+Attempt :: struct {
+	store:  ^Store,
+	a:      Acquire,
+	held:   Held,
+	locked: bool,
+	before: Record, // what begin read
+}
+
+@(private)
+view_of :: proc(r: ^Record) -> View {
+	return {state = r.state, generation = r.generation, expires_at = r.grant.expires_at, refreshable = r.grant.refresh_key != nil}
+}
+
+@(private)
+lease_of :: proc(r: ^Record) -> (Lease, Status) {
+	access, ok := secret.make_secret(secret.expose(r.grant.access))
+	if !ok {return {}, .Memory}
+	return {access = access, generation = r.generation, expires_at = r.grant.expires_at}, .Ok
+}
+
+// The status for a decision that needs neither the lock nor a refresh.
+@(private)
+terminal :: proc(n: Next) -> Status {
+	#partial switch n {
+	case .Absent:         return .Absent
+	case .Revoked:        return .Revoked
+	case .Login_Required: return .Login_Required
+	}
+	return .Ok
+}
+
+// next is .Lock when the caller has to go on with attempt_lock; otherwise the
+// returned lease or status is final.
+attempt_begin :: proc(t: ^Attempt, s: ^Store, a: Acquire) -> (next: Next, lease: Lease, st: Status) {
+	t^ = {store = s, a = a, held = {-1, -1}}
+	if !valid_name(a.service) || !valid_name(a.account) || a.now == nil || a.refresh == nil {
+		return .Absent, {}, .Invalid
+	}
+	t.held.dir, st = service_dir(s, a.service, false)
+	if st != .Ok {return .Absent, {}, st}
+	t.before, st = load(t.held.dir, a.service, a.account, context.allocator)
+	if st != .Ok {return .Absent, {}, st}
+	next = decide(view_of(&t.before), a.now(a.ctx), a.rejected, false)
+	switch next {
+	case .Use:
+		lease, st = lease_of(&t.before)
+	case .Lock:
+		t.held.lock, st = open_lock(t.held.dir, a.account)
+	case .Refresh, .Absent, .Login_Required, .Revoked:
+		st = terminal(next)
+	}
+	return
+}
+
+// One non-blocking try: Ok or Busy.
+attempt_lock :: proc(t: ^Attempt) -> Status {
+	if t.held.lock < 0 {return .Invalid}
+	st := try_lock(t.held.lock)
+	if st == .Ok {t.locked = true}
+	return st
+}
+
+// Under the lock: read the time and the record again, decide again and only
+// then refresh.
+attempt_finish :: proc(t: ^Attempt) -> (lease: Lease, st: Status) {
+	if !t.locked {return {}, .Invalid}
+	a := t.a
+	current: Record
+	defer record_destroy(&current)
+	when MUTANT == "no_reread" {
+		current, t.before = t.before, current
+	} else {
+		current, st = load(t.held.dir, a.service, a.account, context.allocator)
+		if st != .Ok {return {}, st}
+	}
+	next := decide(view_of(&current), a.now(a.ctx), a.rejected, true)
+	if next == .Use {return lease_of(&current)}
+	if next != .Refresh {return {}, terminal(next)}
+
+	view := current.grant
+	out: Refreshed
+	result := a.refresh(a.ctx, &view, &out)
+	defer {
+		secret.destroy(&out.access)
+		secret.destroy(&out.refresh_key)
+	}
+	switch result {
+	case .Failed:
+		return {}, .Refresh_Failed
+	case .Cancelled:
+		return {}, .Cancelled
+	case .Rejected:
+		// Waiters stop instead of asking the service again.
+		kept := Grant {
+			subject        = current.grant.subject,
+			scopes         = current.grant.scopes,
+			client_id      = current.grant.client_id,
+			client_private = current.grant.client_private,
+		}
+		st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Rejected, &kept)
+		return {}, st == .Ok ? .Login_Required : st
+	case .Ok:
+	}
+	fresh := current.grant
+	fresh.access = out.access
+	if out.refresh_key != nil {fresh.refresh_key = out.refresh_key}
+	fresh.expires_at = out.expires_at
+	if fresh.access == nil || !grant_ok(&fresh) {return {}, .Refresh_Failed}
+	st = store_record(t.store, t.held.dir, a.service, a.account, current.generation + 1, .Active, &fresh)
+	if st != .Ok {return {}, st}
+	access, ok := secret.make_secret(secret.expose(fresh.access))
+	if !ok {return {}, .Memory}
+	return {access = access, generation = current.generation + 1, expires_at = fresh.expires_at}, .Ok
+}
+
+// Releases everything the attempt holds. Safe at any step and twice.
+attempt_abandon :: proc(t: ^Attempt) {
+	record_destroy(&t.before)
+	release(&t.held)
+	t.locked = false
+}
+
+// A usable access token, refreshed by one process at a time.
+acquire :: proc(s: ^Store, a: Acquire) -> (Lease, Status) {
+	t: Attempt
+	defer attempt_abandon(&t)
+	next, lease, st := attempt_begin(&t, s, a)
+	if st != .Ok || next != .Lock {return lease, st}
+	wait := a.wait > 0 ? time.Duration(a.wait) : DEFAULT_WAIT
+	if st = wait_lock(t.held.lock, wait, a.cancelled, a.ctx); st != .Ok {return {}, st}
+	t.locked = true
+	return attempt_finish(&t)
+}

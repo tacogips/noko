@@ -3,20 +3,18 @@ package gmail
 
 // Bounded execution of one admitted read. The host builds Env. A shipping
 // Env has no context and no transport, so every route is refused before any
-// effect. Only a build with GMAIL_FIXTURE set can carry the loopback
-// transport, and only the test harness fills it.
+// effect. A host that holds a sign-in gives Env a connector transport client
+// and a bearer; only a build with GMAIL_FIXTURE set can instead carry a
+// loopback port, and only the test harness fills it.
 
 import "core:fmt"
 import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:time"
-import http "../../../vendor/odin-http-client/odin/http"
-
-// Names the pinned client type once so the import is used in every build.
-// Only the fixture branch of fetch ever calls the client.
-@(private)
-Wire_Field :: http.Field
+import registry "../registry"
+import secret "../secret"
+import transport "../transport"
 
 INVOCATION_LIMIT ::30 * time.Second
 REQUEST_LIMIT :: 5 * time.Second
@@ -32,72 +30,105 @@ Env :: struct {
 	requests:   int,
 	bytes:      int, // response bytes received this invocation
 	ledger:     Ledger, // stays empty, a running collection keeps its borrow local
+	client:     ^transport.Client, // owned by the host; nil means no sign-in
+	bearer:     secret.Secret, // owned by the host
 }
 
 transport_present :: proc(env: ^Env) -> bool {
-	return FIXTURE && env.port > 0
+	return env.client != nil || (FIXTURE && env.port > 0)
 }
 
-// One bounded GET. The pinned client never follows redirects or retries.
+// One bounded GET with no redirect and one attempt, so that one reservation
+// pays for exactly one request.
 // exact asks for the whole cap. A shorter allowance is refused as Limit before
 // any request leaves, so a part is never read under a cap that could cut it.
 // Only a collection passes a ledger. Other reads have no durable budget.
 fetch :: proc(env: ^Env, target: string, cap: int, allocator: mem.Allocator, exact := false, ledger: ^Ledger = nil) -> (body: []u8, st: Status) {
-	when !FIXTURE {
-		return nil, .Unimplemented
-	} else {
-		if env.port <= 0 {return nil, .Unimplemented}
-		if env.requests >= MAX_REQUESTS {return nil, .Limit}
-		// The total budget bounds every body while it is read.
-		remaining := MAX_RESPONSE_TOTAL - env.bytes
-		if remaining <= 0 || (exact && cap > remaining) {return nil, .Limit}
-		limit := min(cap, remaining)
-		idle: Ledger
-		budget := ledger if ledger != nil else &idle
-		// The durable reservation commits before the request leaves.
-		granted, rst := ledger_reserve(budget, limit, exact)
-		if rst != .Ok {return nil, rst}
-		limit = granted
-		env.requests += 1
-		if env.ctx != nil {env.ctx.now += env.step}
-		uri := fmt.tprintf("http://127.0.0.1:%d%s", env.port, target)
-		headers := []Wire_Field{{"Authorization", fmt.tprintf("Bearer %s", env.token)}}
-		req := http.new_request(.GET, uri, headers)
-		req.allow_plain = true
-		req.limits = http.default_limits()
-		req.limits.max_response = u64(limit)
-		req.limits.max_error = 4096
-		req.limits.request = REQUEST_LIMIT
-		req.limits.idle = REQUEST_LIMIT
-		resp, fail := http.perform(req, allocator)
-		if fail.err != .None {
-			// Bytes seen are unknown, so the whole reservation is charged.
-			if sst := ledger_settle(budget, 0, true); sst != .Ok {return nil, sst}
-			switch {
-			case fail.status == 401 || fail.status == 403:
-				return nil, .Auth
-			case fail.err == .Limit:
-				return nil, .Limit
-			case fail.err == .Timeout:
-				return nil, .Timeout
-			}
-			return nil, .Transport
-		}
-		defer http.response_destroy(&resp)
-		if sst := ledger_settle(budget, len(resp.body), false); sst != .Ok {return nil, sst}
-		switch resp.head.status {
-		case 200:
-		case 401, 403:
-			return nil, .Auth
-		case:
-			return nil, .Http
-		}
-		if _, compressed := http.head_get(&resp.head, "content-encoding"); compressed {return nil, .Bad_Response}
-		copied := make([]u8, len(resp.body), allocator)
-		copy(copied, resp.body)
-		env.bytes += len(copied)
-		return copied, .Ok
+	if !transport_present(env) {return nil, .Unimplemented}
+	client := env.client
+	bearer := env.bearer
+	base, authority: string
+	if client != nil {
+		family, found := registry.find("gmail")
+		if !found {return nil, .Unimplemented}
+		authority = family.credential_hosts[0]
+		base = fmt.tprintf("https://%s", family.hosts[0])
 	}
+	// The fixture client lives only for this request.
+	local: transport.Client
+	local_bearer: secret.Secret
+	defer {
+		transport.client_close(&local)
+		secret.destroy(&local_bearer)
+	}
+	when FIXTURE {
+		grants := [1]transport.Test_Grant{{host = "127.0.0.1", address = {127, 0, 0, 1}, port = u16(env.port), plain = true}}
+		setup := transport.Test_Setup{grants = grants[:]}
+		hosts := [1]string{"127.0.0.1"}
+		if client == nil {
+			if env.port > int(max(u16)) {return nil, .Unimplemented}
+			if transport.client_open(&local, {hosts = hosts[:], test = &setup}) != .None {return nil, .Transport}
+			client = &local
+			authority = fmt.tprintf("127.0.0.1:%d", env.port)
+			base = fmt.tprintf("http://%s", authority)
+			local_bearer, _ = secret.make_secret(env.token)
+			bearer = local_bearer
+		}
+	}
+	if env.requests >= MAX_REQUESTS {return nil, .Limit}
+	// The total budget bounds every body while it is read.
+	remaining := MAX_RESPONSE_TOTAL - env.bytes
+	if remaining <= 0 || (exact && cap > remaining) {return nil, .Limit}
+	limit := min(cap, remaining)
+	idle: Ledger
+	budget := ledger if ledger != nil else &idle
+	// The durable reservation commits before the request leaves.
+	granted, rst := ledger_reserve(budget, limit, exact)
+	if rst != .Ok {return nil, rst}
+	limit = granted
+	env.requests += 1
+	if env.ctx != nil {env.ctx.now += env.step}
+	limits := transport.default_limits()
+	limits.body = u64(limit)
+	limits.error_body = 4096
+	limits.connect, limits.head, limits.idle = REQUEST_LIMIT, REQUEST_LIMIT, REQUEST_LIMIT
+	req := transport.Request {
+		method     = .GET,
+		url        = fmt.tprintf("%s%s", base, target),
+		limits     = limits,
+		credential = transport.Credential{host = authority, header = "Authorization", prefix = "Bearer ", value = bearer},
+	}
+	resp, fail := transport.perform(client, req)
+	defer transport.response_destroy(&resp)
+	if fail.code != .None {
+		// Bytes seen are unknown, so the whole reservation is charged.
+		if sst := ledger_settle(budget, 0, true); sst != .Ok {return nil, sst}
+		switch {
+		case fail.status == 401 || fail.status == 403:
+			return nil, .Auth
+		case fail.code == .Too_Large:
+			return nil, .Limit
+		case fail.code == .Timeout:
+			return nil, .Timeout
+		case fail.code == .Cancelled:
+			return nil, .Cancelled
+		case fail.code == .Encoding:
+			return nil, .Bad_Response
+		}
+		return nil, .Transport
+	}
+	if sst := ledger_settle(budget, len(resp.body), false); sst != .Ok {return nil, sst}
+	switch resp.status {
+	case 200:
+	case 401, 403:
+		return nil, .Auth
+	case:
+		return nil, .Http
+	}
+	copied := make([]u8, len(resp.body), allocator)
+	copy(copied, resp.body)
+	env.bytes += len(copied)
+	return copied, .Ok
 }
 
 @(private)
@@ -357,7 +388,7 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 		ledger.gen = c.gen
 		committed += 1
 	}
-	fmt.sbprintf(out, "{\"ok\":true,\"data\":{\"pages\":%d,\"messages\":%d,\"complete\":true}}", committed, len(c.rows))
+	fmt.sbprintf(out, "{{\"ok\":true,\"data\":{{\"pages\":%d,\"messages\":%d,\"complete\":true}}}}", committed, len(c.rows))
 	return .Ok
 }
 
@@ -376,7 +407,7 @@ run :: proc(env: ^Env, args: []string) -> int {
 
 @(private)
 report :: proc(st: Status) -> int {
-	os.write_string(os.stdout, fmt.tprintf("{\"ok\":false,\"status\":\"%s\"}\n", status_name(st)))
+	os.write_string(os.stdout, fmt.tprintf("{{\"ok\":false,\"status\":\"%s\"}}\n", status_name(st)))
 	return exit_code(st)
 }
 
