@@ -36,30 +36,70 @@ read_fill :: proc(ctx: rawptr, rd: Read_Fn, buf: []u8) -> (total: int, ok: bool)
 	return total, true
 }
 
-// All bytes or false. Retries EINTR and continues after a short write; calls
-// `pause` on EAGAIN (poll); EPIPE, a zero write and everything else fail.
+// The longest a write may be interrupted or refused without accepting a byte.
+@(private) WRITE_IDLE_MS :: u64(30_000)
+
+// Monotonic milliseconds; false when the clock cannot be read.
 @(private)
-write_all_bytes :: proc(ctx: rawptr, wr: Write_Fn, pause: proc(ctx: rawptr), data: []u8) -> bool {
+Now_Fn :: proc(ctx: rawptr) -> (u64, bool)
+
+// Waits at most max_ms for the sink to accept bytes. False means it never will.
+@(private)
+Pause_Fn :: proc(ctx: rawptr, max_ms: u64) -> bool
+
+// All bytes or false. Continues after a short write. EINTR and EAGAIN are
+// retried, with `pause` on EAGAIN, for at most idle_ms from the first refusal
+// after the last accepted byte. No retry starts once that time passed. Expiry,
+// a failed or backward clock, a failed pause, EPIPE, a zero write and
+// everything else fail. The clock is not read before the first refusal.
+@(private)
+write_all_bytes :: proc(
+	ctx: rawptr, wr: Write_Fn, pause: Pause_Fn, now: Now_Fn, idle_ms: u64, data: []u8,
+) -> bool {
 	off := 0
+	stalled := false
+	since: u64
 	for off < len(data) {
+		// The time of the pause, or of the interrupted write, counts before the
+		// next write may accept anything.
+		if stalled {
+			if _, within := idle_left(ctx, now, since, idle_ms); !within {
+				return false
+			}
+		}
 		n, err := wr(ctx, data[off:])
 		if n > 0 {
 			off += n
+			stalled = false
 			continue
 		}
-		if n == 0 {
+		if n == 0 || (err != EINTR && err != EAGAIN) {
 			return false
 		}
-		if err == EINTR {
-			continue
-		}
-		if err == EAGAIN {
-			if pause != nil {
-				pause(ctx)
+		if !stalled {
+			at, read := now(ctx)
+			if !read {
+				return false
 			}
-			continue
+			stalled, since = true, at
 		}
-		return false
+		left, within := idle_left(ctx, now, since, idle_ms)
+		if !within {
+			return false
+		}
+		if err == EAGAIN && pause != nil && !pause(ctx, left) {
+			return false
+		}
 	}
 	return true
+}
+
+// What remains of the idle time, checked before the subtraction.
+@(private = "file")
+idle_left :: proc(ctx: rawptr, now: Now_Fn, since, idle_ms: u64) -> (u64, bool) {
+	at, read := now(ctx)
+	if !read || at < since || at - since >= idle_ms {
+		return 0, false
+	}
+	return idle_ms - (at - since), true
 }

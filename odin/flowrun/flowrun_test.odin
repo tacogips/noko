@@ -1200,8 +1200,132 @@ io_write :: proc(ctx: rawptr, src: []u8) -> (int, int) {
 	return n, 0
 }
 
-io_pause :: proc(ctx: rawptr) {
+io_pause :: proc(ctx: rawptr, max_ms: u64) -> bool {
 	(^Io_Fake)(ctx).pauses += 1
+	return true
+}
+
+io_now :: proc(ctx: rawptr) -> (u64, bool) {
+	return 1, true
+}
+
+// A sink on its own time line: only a write or a pause moves the clock, never a
+// read of it. It refuses, except for every `accept_every`th call and for every
+// call after `accept_after`. The call cap ends a loop that never gives up.
+@(private = "file")
+STALL_CAP :: 10_000
+
+@(private = "file")
+Stall :: struct {
+	calls, pauses, accepted:   int,
+	clock, write_ms, pause_ms: u64,
+	rewind_ms:                 u64, // the pause moves the clock back by this
+	offered:                   [16]u64, // the first waits offered to a pause
+	longest:                   u64,
+	err:                       int,
+	accept_every:              int,
+	accept_after:              int,
+	clock_fails:               bool,
+	pause_breaks_clock:        bool,
+	pause_fails:               bool,
+}
+
+@(private = "file")
+stall_write :: proc(ctx: rawptr, src: []u8) -> (int, int) {
+	s := (^Stall)(ctx)
+	s.calls += 1
+	if s.calls > STALL_CAP {return -1, 32}
+	s.clock += s.write_ms
+	if (s.accept_every > 0 && s.calls % s.accept_every == 0) || (s.accept_after > 0 && s.calls > s.accept_after) {
+		s.accepted += 1
+		return 1, 0
+	}
+	return -1, s.err
+}
+
+@(private = "file")
+stall_now :: proc(ctx: rawptr) -> (u64, bool) {
+	s := (^Stall)(ctx)
+	return s.clock, !s.clock_fails
+}
+
+@(private = "file")
+stall_pause :: proc(ctx: rawptr, max_ms: u64) -> bool {
+	s := (^Stall)(ctx)
+	if s.pauses < len(s.offered) {s.offered[s.pauses] = max_ms}
+	s.longest = max(s.longest, max_ms)
+	s.pauses += 1
+	s.clock += s.pause_ms
+	s.clock -= s.rewind_ms
+	if s.pause_breaks_clock {s.clock_fails = true}
+	return !s.pause_fails
+}
+
+@(test)
+a_write_that_makes_no_progress_expires :: proc(t: ^testing.T) {
+	data := transmute([]u8)string("abcd")
+	run :: proc(s: ^Stall, data: []u8) -> bool {
+		return write_all_bytes(s, stall_write, stall_pause, stall_now, 100, data)
+	}
+
+	// Ten refusals and ten pauses of 10 ms reach the bound. No eleventh write.
+	s := Stall{clock = 1000, pause_ms = 10, err = EAGAIN}
+	testing.expect(t, !run(&s, data))
+	testing.expect_value(t, s.calls, 10)
+	testing.expect_value(t, s.pauses, 10)
+	for i in 0 ..< 10 {testing.expect_value(t, s.offered[i], u64(100 - 10 * i))}
+
+	// Interrupted writes of 10 ms and no pause. The wait starts at the first
+	// refusal, so the eleventh ends it.
+	s = {clock = 1000, write_ms = 10, err = EINTR}
+	testing.expect(t, !run(&s, data))
+	testing.expect_value(t, s.calls, 11)
+	testing.expect_value(t, s.pauses, 0)
+
+	// A sink that would accept right after the bound is not written to.
+	for late in ([2]u64{100, 150}) {
+		s = {clock = 1000, pause_ms = late, err = EAGAIN, accept_after = 1}
+		testing.expect(t, !run(&s, data), "a write after the bound")
+		testing.expect_value(t, s.calls, 1)
+		testing.expect_value(t, s.accepted, 0)
+		testing.expect_value(t, s.longest, 100)
+	}
+	// One millisecond earlier it is.
+	s = {clock = 1000, pause_ms = 99, err = EAGAIN, accept_after = 1}
+	testing.expect(t, run(&s, data))
+	testing.expect_value(t, s.calls, 5)
+	testing.expect_value(t, s.accepted, 4)
+
+	s = {clock = 1000, err = EAGAIN, pause_fails = true, accept_after = 1}
+	testing.expect(t, !run(&s, data), "a failed poll ends it")
+	testing.expect_value(t, s.calls, 1)
+	s = {clock = 1000, err = EINTR, clock_fails = true, accept_after = 1}
+	testing.expect(t, !run(&s, data), "a failed clock ends it")
+	testing.expect_value(t, s.calls, 1)
+	s = {clock = 1000, err = EAGAIN, pause_breaks_clock = true, accept_after = 1}
+	testing.expect(t, !run(&s, data), "a clock that fails after the pause ends it")
+	testing.expect_value(t, s.calls, 1)
+	s = {clock = 1000, err = EAGAIN, rewind_ms = 1, accept_after = 1}
+	testing.expect(t, !run(&s, data), "a backward clock ends it")
+	testing.expect_value(t, s.calls, 1)
+
+	// Each accepted byte starts the wait again. Three refusals take 90 ms
+	// before each of the four bytes: 360 ms in all, never 100 without one.
+	s = {clock = 1000, pause_ms = 30, err = EAGAIN, accept_every = 4}
+	testing.expect(t, run(&s, data), "progress resets the wait")
+	testing.expect_value(t, s.calls, 16)
+	testing.expect_value(t, s.pauses, 12)
+	testing.expect_value(t, s.clock, 1360)
+}
+
+@(test)
+a_hung_up_sink_is_not_ready :: proc(t: ^testing.T) {
+	testing.expect(t, write_poll_ready(0), "a timed out poll")
+	testing.expect(t, write_poll_ready(POLLOUT))
+	for bad in ([3]int{POLLERR, POLLHUP, POLLNVAL}) {
+		testing.expect(t, !write_poll_ready(bad))
+		testing.expect(t, !write_poll_ready(bad | POLLOUT), "writable beside an error")
+	}
 }
 
 @(test)
@@ -1230,16 +1354,16 @@ test_short_reads_and_interrupts_fill_the_buffer :: proc(t: ^testing.T) {
 test_short_writes_and_interrupts_deliver_every_byte :: proc(t: ^testing.T) {
 	data := "abcdefghij"
 	f := Io_Fake{max_chunk = 3, eintr_at = 2, eagain_at = 4}
-	testing.expect(t, write_all_bytes(&f, io_write, io_pause, transmute([]u8)data), "short writes, EINTR and EAGAIN")
+	testing.expect(t, write_all_bytes(&f, io_write, io_pause, io_now, 100, transmute([]u8)data), "short writes, EINTR and EAGAIN")
 	testing.expect_value(t, string(f.sink[:f.sink_n]), data)
 	testing.expect_value(t, f.pauses, 1)
 
 	f = Io_Fake{max_chunk = 3, fail_at = 2}
-	testing.expect(t, !write_all_bytes(&f, io_write, io_pause, transmute([]u8)data), "EPIPE fails")
+	testing.expect(t, !write_all_bytes(&f, io_write, io_pause, io_now, 100, transmute([]u8)data), "EPIPE fails")
 	f = Io_Fake{max_chunk = 3, zero_at = 2}
-	testing.expect(t, !write_all_bytes(&f, io_write, io_pause, transmute([]u8)data), "a zero write fails")
+	testing.expect(t, !write_all_bytes(&f, io_write, io_pause, io_now, 100, transmute([]u8)data), "a zero write fails")
 	f = Io_Fake{max_chunk = 3}
-	testing.expect(t, write_all_bytes(&f, io_write, io_pause, nil), "an empty write succeeds")
+	testing.expect(t, write_all_bytes(&f, io_write, io_pause, io_now, 100, nil), "an empty write succeeds")
 }
 
 // ---------------------------------------------------------------------------

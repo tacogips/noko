@@ -39,6 +39,9 @@ foreign import libc "system:c"
 @(private) SIG_DFL    :: uintptr(0)
 @(private) SIG_IGN    :: uintptr(1)
 @(private) POLLOUT    :: 0x0004
+@(private) POLLERR    :: 0x0008
+@(private) POLLHUP    :: 0x0010
+@(private) POLLNVAL   :: 0x0020
 @(private) O_NOFOLLOW :: 0x0100
 @(private) MNT_LOCAL  :: 0x00001000
 @(private) STATFS_BYTES :: 2176
@@ -248,19 +251,39 @@ fd_write :: proc(ctx: rawptr, src: []u8) -> (int, int) {
 }
 
 @(private)
-fd_pause :: proc(ctx: rawptr) {
+fd_pause :: proc(ctx: rawptr, max_ms: u64) -> bool {
 	pfd := Pollfd{fd = (^c.int)(ctx)^, events = POLLOUT}
-	_ = c_poll(&pfd, 1, 100)
+	// Capped before the narrowing, and never past the caller's remaining time.
+	if c_poll(&pfd, 1, c.int(min(max_ms, 100))) < 0 {
+		return c_errno_loc()^ == EINTR
+	}
+	return write_poll_ready(int(pfd.revents))
 }
 
-// All bytes or false. Retries EINTR, polls on EAGAIN; EPIPE and the rest fail.
+// A hung up or invalid sink fails, also when it reports that it is writable.
+@(private)
+write_poll_ready :: proc(revents: int) -> bool {
+	return revents & (POLLERR | POLLHUP | POLLNVAL) == 0
+}
+
+// The library returns zero when it cannot read the clock.
+@(private)
+write_now :: proc(ctx: rawptr) -> (u64, bool) {
+	ms := host_now_ms(ctx)
+	return ms, ms != 0
+}
+
+// darwin_write over one descriptor the caller keeps open, with its idle bound.
+// The caller ignores SIGPIPE.
+darwin_write_fd :: proc(fd: i32, data: string, idle_ms: u64 = WRITE_IDLE_MS) -> bool {
+	descriptor := c.int(fd)
+	return write_all_bytes(&descriptor, fd_write, fd_pause, write_now, idle_ms, transmute([]u8)data)
+}
+
+// All bytes or false, as write_all_bytes, over standard output or error.
 @(private)
 host_write :: proc(ctx: rawptr, stream: Stream, data: string) -> bool {
-	fd := c.int(1)
-	if stream == .Err {
-		fd = 2
-	}
-	return write_all_bytes(&fd, fd_write, fd_pause, transmute([]u8)data)
+	return darwin_write_fd(2 if stream == .Err else 1, data)
 }
 
 // ---------------------------------------------------------------------------

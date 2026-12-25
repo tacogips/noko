@@ -183,6 +183,7 @@ main :: proc() {
 			stamp = next
 			current, scratch = scratch, current
 			fmt.println("rev",stamp.revision)
+			when store.RUNSTORE_CUT_PAUSE {store.cut_pause("acked", stamp.revision)}
 		}
 		fmt.println("terminal rev",stamp.revision)
 		return

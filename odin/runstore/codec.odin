@@ -174,6 +174,7 @@ verify_frame_version :: proc (frame: []u8, previous: Digest, version: u16) -> (d
 
 @(private)
 verify_frame_wire :: proc (frame: []u8, previous: Digest, magic: string, version: u64) -> (digest: Digest, ok: bool) {
+	when ODIN_TEST {frame_checks += 1}
 	if len(frame) != FRAME_BYTES || string(frame[:8]) != magic ||
 	   get_le(frame[8:10]) != version || get_le(frame[10:12]) != 1042 ||
 	   get_le(frame[12:14]) != 0 {return {}, false}

@@ -1,6 +1,7 @@
 #+test
 package runstore
 
+import "core:mem"
 import "core:sys/posix"
 import "core:testing"
 import rs "../runstate"
@@ -142,14 +143,19 @@ broken_header_read :: proc "contextless" (fd: i32, data: []u8, offset: i64, writ
 }
 
 // A window image of `frames` records, the last one terminal if asked for. `salt`
-// changes the body of the first record, so the whole chain is another one.
+// changes the body of the first record, so the whole chain is another one. The
+// caller owns the image; false leaves nothing behind.
 @(private = "file")
-window_of :: proc(frames: int, terminal: bool, salt: u64) -> (h: rs.Header, image: []u8) {
+window_of :: proc(
+ frames: int, terminal: bool, salt: u64, a := context.allocator,
+) -> (h: rs.Header, image: []u8, ok: bool) {
  h = win_header()
- records := make([]rs.Record, frames)
- defer delete(records)
- versions := make([]u16, frames)
- defer delete(versions)
+ records, err := make([]rs.Record, frames, a)
+ if err != nil {return h, nil, false}
+ defer delete(records, a)
+ versions, verr := make([]u16, frames, a)
+ if verr != nil {return h, nil, false}
+ defer delete(versions, a)
  for i in 0 ..< frames {
   key := win_key(h, 1, WIN_SOURCE, 0, 0, 1+salt)
   records[i] = win_dispatch(h, u64(i+2), key)
@@ -159,12 +165,18 @@ window_of :: proc(frames: int, terminal: bool, salt: u64) -> (h: rs.Header, imag
   key := win_key(h, 1, WIN_SOURCE, 0, 0, 1+salt)
   records[frames-1].terminal = rs.Terminal{identity = h.identity, revision = u64(frames+1), cause = .Cancelled, used = 1, highest_attempt = 1+salt, decisive = key}
  }
- image = win_image(h, IMAGE_VERSION_WINDOW, versions, records)
+ image, ok = win_image(h, IMAGE_VERSION_WINDOW, versions, records, a)
  return
 }
 
 @(test)
 an_unchanged_window_is_decoded_once_and_verified_twice :: proc(t: ^testing.T) {
+ // The records, the versions and the image, refused one at a time.
+ for at in 1 ..= 3 {
+  state := Refuse_Nth{at = at, backing = context.allocator}
+  _, image, built := window_of(3, false, 0, mem.Allocator{refuse_nth, &state})
+  testing.expectf(t, !built && image == nil && state.seen == at && state.live == 0, "allocation %d", at)
+ }
  path := [18]u8{'.','r','a','v','e','n','/','s','e','l','-','X','X','X','X','X','X',0}
  if posix.mkdtemp(&path[0]) == nil {testing.expect(t, false); return}
  defer posix.rmdir(cstring(&path[0]))
@@ -180,7 +192,8 @@ an_unchanged_window_is_decoded_once_and_verified_twice :: proc(t: ^testing.T) {
   file := posix.openat(dir, "journal", {.CREAT, .EXCL, .RDWR}, transmute(posix.mode_t)u16(0o600))
   if !testing.expect(t, file >= 0) {return}
   defer posix.close(file)
-  h, image := window_of(row.frames, row.terminal, 0)
+  h, image, built := window_of(row.frames, row.terminal, 0)
+  if !testing.expect(t, built) {return}
   defer delete(image)
   _, written := transfer_all(i32(file), image, 0, true, native_transfer)
   if !testing.expect(t, written) {return}
@@ -207,13 +220,16 @@ a_change_across_the_barrier_publishes_no_summary :: proc(t: ^testing.T) {
  defer posix.unlinkat(dir, "held", {})
  meta, ok := fd_metadata(i32(dir))
  if !testing.expect(t, ok) {return}
- _, image := window_of(frames, false, 0)
+ _, image, built := window_of(frames, false, 0)
+ if !testing.expect(t, built) {return}
  defer delete(image)
- _, resealed := window_of(frames, false, 1)
+ _, resealed, resealed_built := window_of(frames, false, 1)
+ if !testing.expect(t, resealed_built) {return}
  defer delete(resealed)
- damaged := make([]u8, len(image))
+ win_buffer_refused(t, len(image), image)
+ damaged, copied := win_buffer(len(image), image)
+ if !testing.expect(t, copied) {return}
  defer delete(damaged)
- copy(damaged, image)
  damaged[HEADER_BYTES+8*FRAME_BYTES+200] ~= 1
  Row :: struct {name: string, at: int, cancel, rename: bool, patch: []u8, broken: int, want: Reason}
  first_after :: frames+3

@@ -190,3 +190,107 @@ a_block_keeps_the_order_of_its_failures :: proc(t: ^testing.T) {
 	testing.expect_value(t, reason, Reason.Cancelled)
 	testing.expect_value(t, disk.reads, 2)
 }
+
+// Selection decodes each record once and the copy of the same append decodes
+// none, while both still check every frame.
+@(test)
+one_append_decodes_its_prefix_once :: proc(t: ^testing.T) {
+	for frames in ([?]int{0, 1, FRAME_BLOCK, FRAME_BLOCK+1}) {
+		_, size := load(frames)
+		record_decodes, frame_checks = 0, 0
+		pin: Window_Pin
+		header, summary, reason := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
+		if !testing.expectf(t, reason == .None, "%d frames: %v", frames, reason) {return}
+		record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
+		carried, carried_reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, scanned = Scanned{header, pin})
+		testing.expectf(t, carried_reason == .None, "%d frames: %v", frames, carried_reason)
+		testing.expect_value(t, record_decodes, frames)
+		testing.expect_value(t, frame_checks, 2*frames)
+
+		// Without the scan the copy stands alone and decodes each record.
+		record_decodes, frame_checks = 0, 0
+		alone, alone_reason := stage_append(0, 1, u64(size), summary, record, disk_transfer)
+		testing.expect(t, alone_reason == .None && alone == carried)
+		testing.expect_value(t, record_decodes, frames)
+		testing.expect_value(t, frame_checks, frames)
+	}
+}
+
+// A carried scan authorizes no other bytes than the ones it saw.
+@(test)
+a_carried_scan_does_not_cover_a_changed_source :: proc(t: ^testing.T) {
+	frames :: FRAME_BLOCK+1
+	scan :: proc(size: int) -> (Scanned, Summary, Reason) {
+		pin: Window_Pin
+		header, summary, reason := validate_stream_prefixes_checked(0, u64(size), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
+		return {header, pin}, summary, reason
+	}
+	copied :: proc(size: int, carried: Scanned, summary: Summary, cancel: Cancel_Check = nil, ctx: rawptr = nil) -> Reason {
+		record := rs.Record{identity = HEAD.identity, expected = summary.revision, revision = summary.revision+1}
+		_, reason := stage_append(0, 1, u64(size), summary, record, disk_transfer, cancel, ctx, carried)
+		return reason
+	}
+	_, size := load(frames)
+	carried, summary, reason := scan(size)
+	if !testing.expect_value(t, reason, Reason.None) {return}
+	disk.images[0][HEADER_BYTES+8*FRAME_BYTES+200] ~= 1
+	testing.expect_value(t, copied(size, carried, summary), Reason.Corrupt)
+
+	// Another sealed chain of the same length under the same header.
+	_, size = load(frames)
+	last: Digest
+	copy(last[:], disk.images[0][112:144])
+	for i in 0 ..< frames {
+		body := write_record_body(rs.Record{identity = HEAD.identity, expected = u64(i+1), revision = u64(i+2), now_ms = 1})
+		frame, digest, made := encode_frame_envelope(body[:], last)
+		if !testing.expect(t, made) {return}
+		copy(disk.images[0][HEADER_BYTES+i*FRAME_BYTES:], frame[:])
+		last = digest
+	}
+	seal, sealed := encode_seal(u64(frames+1), last)
+	if !testing.expect(t, sealed) {return}
+	copy(disk.images[0][size-SEAL_BYTES:], seal[:])
+	_, other, resealed := scan(size)
+	testing.expect(t, resealed == .None && other.digest == last, "the replacement is itself a sound image")
+	testing.expect_value(t, copied(size, carried, summary), Reason.Corrupt)
+
+	// A terminal prefix stays frozen.
+	_, size = load(frames)
+	ended := summary
+	ended.terminal.cause = .Cancelled
+	testing.expect_value(t, copied(size, carried, ended), Reason.Frozen)
+
+	// Short and interrupted transfers copy the same; a failed one publishes nothing.
+	_, size = load(frames)
+	disk.step, disk.interrupt = 777, true
+	testing.expect_value(t, copied(size, carried, summary), Reason.None)
+	disk.step, disk.interrupt = 0, false
+	disk.broken_at = HEADER_BYTES+8*FRAME_BYTES
+	testing.expect_value(t, copied(size, carried, summary), Reason.IO)
+	disk.broken_at = 0
+	probe := Cancel_Fixture{stop_at = 3}
+	testing.expect_value(t, copied(size, carried, summary, cancel_fixture, &probe), Reason.Cancelled)
+}
+
+// The pin of the scan judges the successor of a window image.
+@(test)
+a_carried_pin_refuses_another_wave :: proc(t: ^testing.T) {
+	h := win_header()
+	records := [2]rs.Record{win_route(h, 2, 9, 2), win_dispatch(h, 3, win_key(h, 2, WIN_WORKER, 1, 0, 3))}
+	versions := [2]u16{IMAGE_VERSION_WINDOW, IMAGE_VERSION_WINDOW}
+	image, built := win_image(h, IMAGE_VERSION_WINDOW, versions[:], records[:])
+	if !testing.expect(t, built) {return}
+	defer delete(image)
+	disk = {}
+	copy(disk.images[0][:], image)
+	disk.size = len(image)
+	pin: Window_Pin
+	header, summary, reason := validate_stream_prefixes_checked(0, u64(len(image)), 0, {}, 0, nil, 0, nil, disk_transfer, pin_out = &pin)
+	if !testing.expect(t, reason == .None && pin.pinned && pin.wave == 1) {return}
+	Row :: struct {wave: u32, want: Reason}
+	for row in ([?]Row{{1, .None}, {2, .Invalid}}) {
+		next := win_dispatch(h, 4, win_key(h, 3, WIN_WORKER, row.wave, 1, 4))
+		_, got := stage_append(0, 1, u64(len(image)), summary, next, disk_transfer, scanned = Scanned{header, pin})
+		testing.expectf(t, got == row.want, "wave %d: %v", row.wave, got)
+	}
+}

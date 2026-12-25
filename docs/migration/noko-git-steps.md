@@ -218,8 +218,13 @@ step, wave and item (u32le each). The attempt number is left out on purpose: eve
 4. **Size, locks and index.** `before_commit` said Prepare. First render the output of section 6.4 with a placeholder
    hash of the repository's length (40 or 64) and with the longer status `already-committed`. More than 65,536 bytes
    is `too_large`. Nothing has been written yet: no private index, no object. An existing `index.lock` is `locked`; it is never removed. A shared (split) index is `index`.
-   Copy the index to `GIT_DIR/noko-index-TOKEN` (0600, exclusive create). First remove a stale copy and its `.lock`
-   left by this same token. A missing index counts as an empty one.
+   Copy the index to `GIT_DIR/noko-index-TOKEN` (0600, exclusive create). The name is claimed first by creating
+   `noko-index-TOKEN.lock` exclusively; a lock that exists is `locked`, and both names stay. Under the claim a stale
+   copy of this token is replaced when it is a plain single-link file of this user; anything else is `locked` and stays.
+   The copy counts, and a partial copy is removed, only while the claim is still ours and the name still shows the file
+   that was created. Without both the names stay and no copy is reported. The claim is given up before git runs, so that git can take its own lock. A missing
+   index counts as an empty one. The private copy of step 16, `noko-sync-TOKEN`, is claimed the same way and a
+   contested one is `index_not_updated`.
 5. **Staged work.** `ls-files --unmerged -z` must be empty, else `index`. Every path from
    `diff-index --cached --name-only --no-renames -z P` must be in the list, else `staged`.
 6. **Files.** `ls-files -s -v -z -- PATHS` gives tracked modes. A lowercase or `S` tag (assume-unchanged,
@@ -247,7 +252,8 @@ step, wave and item (u32le each). The attempt number is left out on purpose: eve
     does, require HEAD to name BRANCH at C while they are held, and rename the copy over the index. No lock is waited
     for, none of another writer is touched and no ref is written. A failure is `index_not_updated`, and its evidence
     holds the commit hash, because the commit exists.
-17. Remove the private index on every path. A kill skips this, so a later attempt that finds the ticket's commit (steps
+17. Remove the private index on every path of the attempt that claimed it, under a new claim: a lock that exists then,
+    for example the one a killed git child left, keeps both files. A kill skips this, so a later attempt that finds the ticket's commit (steps
     3 and 16) removes `noko-index-TOKEN` before it syncs. It first creates `noko-index-TOKEN.lock` exclusively, without
     waiting, and holds it until the file is gone, so no git writer can replace the file in between. It leaves the file
     when that lock exists (a git writer may still be at work), when the lock is no longer the one it made, and when the
@@ -884,7 +890,8 @@ Left open on purpose:
 3. Linux. `gitstep/local` is darwin only, like `commandrun`.
 4. After SIGKILL git may leave its own `index.lock` or ref lock, and a kill inside step 16 leaves the `index.lock`,
    `HEAD.lock` or branch lock of noko. The step reports `locked`, `ref_update` (Lost when repeated) or
-   `index_not_updated` and never removes them. The user must.
+   `index_not_updated` and never removes them. The same holds for the `.lock` of a `noko-index-TOKEN` or
+   `noko-sync-TOKEN` scratch name, left by a killed git child or by a kill during a claim. The user must.
 5. Git syncs refs, not reflogs. After a power loss the entry can be missing although the ref moved. The repeated attempt
    then finds the files unchanged and ends `ambiguous`; if the user changed the same files meanwhile, it makes a second
    commit.

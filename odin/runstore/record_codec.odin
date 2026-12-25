@@ -154,10 +154,19 @@ write_record_body :: proc "contextless" (v: rs.Record) -> (out: [1042]u8) {
 	return
 }
 
+// Bodies decoded and frames checked by this thread, for the cost tests.
+when ODIN_TEST {
+	@(private, thread_local)
+	record_decodes: int
+	@(private, thread_local)
+	frame_checks: int
+}
+
 // Checks byte tags and slot counts; production replay must still check the
 // record's semantic and canonical constraints before accepting it.
 @(private)
 read_record_body :: proc "contextless" (src: []u8, contract := Contract.V1) -> (v: rs.Record, ok: bool) {
+	when ODIN_TEST {record_decodes += 1}
 	// Version one histories keep tags 0 to 9 and the monitored tag 12. Tags 10
 	// and 11 are version two only, and version two never carries tag 12.
 	if !contract_known(contract) {return {}, false}

@@ -367,17 +367,14 @@ sync_index :: proc(c: ^Commit_Run, commit: gs.Oid, later: bool, listing, info: [
 	held, taken := index_lock_take(index, lock)
 	if !taken {return refuse(.Index_Not_Updated)}
 	defer index_lock_release(&held)
-	remove_file(next_lock)
-	defer {
-		remove_file(next)
-		remove_file(next_lock)
-	}
 	// Settlement: cancel is ignored and the file work has its own limit, so an
 	// attempted update is never abandoned half way.
 	control := Copy_Control{begun = start_tick(), limit = gs.SETTLE_MS * time.Millisecond}
 	control.probe, control.probe_ctx = c.r.probe, c.r.probe_ctx
 	control.write, control.write_ctx = c.r.write, c.r.write_ctx
-	if copy_index(index, next, &control) != .Done {return refuse(.Index_Not_Updated)}
+	// A lock at the scratch name belongs to another writer and stays.
+	if claim_copy_index(index, next, next_lock, &control) != .Done {return refuse(.Index_Not_Updated)}
+	defer remove_stale_private(next, next_lock, c.r.probe, c.r.probe_ctx)
 	env := [?]Env_Pair{{"GIT_INDEX_FILE", next}}
 	if !later {
 		current, s := listed_entries(c, env[:], .Settle)
@@ -460,20 +457,17 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	shared := git_run(r, {"rev-parse", "--shared-index-path"}, nil, nil, .Normal)
 	if q := check(shared); q.kind != .Go {return 0, q}
 	if len(strings.trim_space(string(shared.out))) != 0 {return 0, refuse(.Index)}
-	remove_file(private_lock)
-	defer {
-		remove_file(private)
-		remove_file(private_lock)
-	}
 	control := Copy_Control{begun = r.begun, limit = gs.STEP_MS * time.Millisecond, cancelled = r.h.cancelled, ctx = r.h.ctx}
 	control.probe, control.probe_ctx = r.probe, r.probe_ctx
 	control.write, control.write_ctx = r.write, r.write_ctx
-	#partial switch copy_index(index, private, &control) {
+	#partial switch claim_copy_index(index, private, private_lock, &control) {
 	case .Done:
 	case .Stopped: return 0, {kind = .Stopped}
 	case .Expired: return 0, refuse(.Timeout)
+	case .Contested: return 0, refuse(.Locked)
 	case: return 0, refuse(.Index)
 	}
+	defer remove_stale_private(private, private_lock, r.probe, r.probe_ctx)
 	env := [?]Env_Pair{{"GIT_INDEX_FILE", private}}
 	parent := gs.oid_text(&c.parent) // lifetime: borrows c.parent, which outlives the call
 

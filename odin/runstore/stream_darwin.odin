@@ -16,7 +16,7 @@ validate_stream_prefixes :: proc(fd: i32, size: u64, checkpoint_revision: u64, c
 }
 
 @(private)
-validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, first_revision: u64, first: ^Digest, second_revision: u64, second: ^Digest, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil) -> (header: rs.Header, summary: Summary, reason: Reason) {
+validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision: u64, checkpoint: Digest, first_revision: u64, first: ^Digest, second_revision: u64, second: ^Digest, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, observe: Observer = nil, observe_ctx: rawptr = nil, pin_out: ^Window_Pin = nil) -> (header: rs.Header, summary: Summary, reason: Reason) {
  if cancel != nil && cancel(cancel_ctx) {return {}, {}, .Cancelled}
  if size < HEADER_BYTES+SEAL_BYTES || size > MAX_IMAGE_BYTES {return {}, {}, .Corrupt}
  hbytes: [HEADER_BYTES]u8
@@ -60,6 +60,7 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  // chain that subsequently fails the seal or another frame check.
  if first != nil && first_revision >= 1 && first_revision <= revision {first^ = first_value}
  if second != nil && second_revision >= 1 && second_revision <= revision {second^ = second_value}
+ if pin_out != nil {pin_out^ = pin}
  return h, {identity = h.identity, revision = revision, digest = digest, terminal = terminal_metadata, mode = mode, contract = contract}, .None
 }
 

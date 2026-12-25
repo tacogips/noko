@@ -173,7 +173,7 @@ Copy_Control :: struct {
 }
 
 @(private)
-Copy_Result :: enum u8 {Done, Failed, Changed, Stopped, Expired}
+Copy_Result :: enum u8 {Done, Failed, Changed, Stopped, Expired, Contested}
 
 @(private)
 copy_allowed :: proc(c: ^Copy_Control) -> Copy_Result {
@@ -273,10 +273,10 @@ remove_file :: proc(path: string) {
 	if cpath, ok := c_name(buf[:], path); ok {posix.unlink(cpath)}
 }
 
-// Removes the private index a killed attempt of this ticket left. Call it only
-// after the reflog showed the ticket's own commit in the admitted repository:
-// the name carries the ticket's token, so no other ticket writes it. lock is the
-// name git locks while it writes that index. It is taken here without waiting
+// Removes a private index of this ticket: after its own attempt claimed the
+// name, or, for the one a killed attempt left, only after the reflog showed the
+// ticket's own commit in the admitted repository: the name carries the ticket's
+// token, so no other ticket writes it. lock is the name git locks while it writes that index. It is taken here without waiting
 // and held until the file is gone, so no git writer can put a replacement in
 // place between the look and the removal. A lock that exists means a writer may
 // still be at work, or someone else made it; both files then stay, and so does
@@ -287,17 +287,36 @@ remove_stale_private :: proc(private, lock: string, probe: File_Probe = nil, pro
 	held, taken := index_lock_take("", lock)
 	if !taken {return}
 	defer index_lock_release(&held)
+	_ = clear_claimed(private, &held, probe, probe_ctx)
+}
+
+// Removes the file at a scratch name while claim is held: only a plain file of
+// ours, only the one that was looked at, and only while the claim is still ours.
+// True when the name is free. Anything uncertain stays.
+@(private)
+clear_claimed :: proc(private: string, claim: ^Index_Lock, probe: File_Probe = nil, probe_ctx: rawptr = nil) -> bool {
 	buf: [2100]u8
 	cpath, ok := c_name(buf[:], private)
+	if !ok {return false}
 	found, again: posix.stat_t
-	if !ok || posix.lstat(cpath, &found) != .OK || !plain_own_file(found) {return}
-	if !passes(probe, probe_ctx, .Stale, held.fd) {return}
+	if posix.lstat(cpath, &found) != .OK {return posix.errno() == .ENOENT && index_lock_owned(claim)}
+	if !plain_own_file(found) {return false}
+	if !passes(probe, probe_ctx, .Stale, claim.fd) {return false}
 	if posix.lstat(cpath, &again) != .OK || !plain_own_file(again) ||
 	   again.st_dev != found.st_dev || again.st_ino != found.st_ino {
-		return
+		return false
 	}
 	// Last: a lock that is no longer ours excludes nobody.
-	if index_lock_owned(&held) {posix.unlink(cpath)}
+	return index_lock_owned(claim) && posix.unlink(cpath) == .OK
+}
+
+// The name still refers to the file with this identity.
+@(private)
+names_file :: proc(path: cstring, dev, ino: u64) -> bool {
+	st: posix.stat_t
+	if posix.lstat(path, &st) != .OK {return false}
+	seen := seen_of(st)
+	return seen.dev == dev && seen.ino == ino
 }
 
 @(private)
@@ -386,29 +405,65 @@ snapshot_copy :: proc(s: ^Snapshot, target: posix.FD, c: ^Copy_Control) -> Copy_
 	return result
 }
 
-// Copies the index into a new private file. A missing index counts as an empty
-// one, which git spells as a missing file. The copy keeps the modification time:
-// git takes the time of an index as the point from which its entries are racily
-// clean, and a later time would let it trust a changed file by its stat data.
+// Copies the index into a new private file under the caller's claim on its name.
+// A missing index counts as an empty one, which git spells as a missing file.
+// The copy keeps the modification time: git takes the time of an index as the
+// point from which its entries are racily clean, and a later time would let it
+// trust a changed file by its stat data. Done means that the claim was still
+// ours and the name still showed the file written here. Without both, nothing
+// is removed.
 @(private)
-copy_index :: proc(from, to: string, c: ^Copy_Control) -> Copy_Result {
-	remove_file(to)
+copy_index :: proc(from, to: string, claim: ^Index_Lock, c: ^Copy_Control) -> Copy_Result {
 	target_buf: [2100]u8
 	target_path, named := c_name(target_buf[:], to)
 	if !named {return .Failed}
+	// What a killed attempt left.
+	if !clear_claimed(to, claim) {return .Contested}
 	source, opened, missing := snapshot_open(from)
-	if !opened {return .Done if missing else .Failed}
+	if !opened {
+		if !missing {return .Failed}
+		// The successor of no index is no file, so the name has to be absent.
+		st: posix.stat_t
+		absent := posix.lstat(target_path, &st) != .OK && posix.errno() == .ENOENT
+		return .Done if absent && index_lock_owned(claim) else .Contested
+	}
 	target := posix.open(target_path, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if target < 0 {
 		posix.close(source.fd)
 		return .Failed
 	}
+	// The identity of the new file, taken before anything else can happen. A file
+	// that cannot be identified stays.
+	made: posix.stat_t
+	if posix.fstat(target, &made) != .OK {
+		posix.close(source.fd)
+		posix.close(target)
+		return .Failed
+	}
+	created := seen_of(made)
 	result := snapshot_copy(&source, target, c)
 	times := [2]posix.timespec{{tv_nsec = posix.UTIME_OMIT}, source.st.st_mtim}
 	if result == .Done && posix.futimens(target, &times) != .OK {result = .Failed}
 	if posix.close(target) != .OK && result == .Done {result = .Failed}
-	if result != .Done {remove_file(to)}
+	// Both identities, immediately before the copy is accepted or removed.
+	ours := names_file(target_path, created.dev, created.ino) && index_lock_owned(claim)
+	if result == .Done {return .Done if ours else .Contested}
+	if ours {posix.unlink(target_path)}
 	return result
+}
+
+// A private copy of the index under the name git edits next. The name is claimed
+// by taking the lock git itself takes for it, without waiting: a lock that
+// exists means another writer, so both names stay as they are and the result is
+// Contested. The claim is given up before return, so git can take its lock.
+// Whoever got Done cleans up with remove_stale_private, which claims again.
+@(private)
+claim_copy_index :: proc(from, to, lock: string, c: ^Copy_Control) -> Copy_Result {
+	// lifetime: held borrows lock until the release below.
+	held, taken := index_lock_take("", lock)
+	if !taken {return .Contested}
+	defer index_lock_release(&held)
+	return copy_index(from, to, &held, c)
 }
 
 // The real index held by git's own lock file, so no git writer can change it
@@ -461,10 +516,7 @@ index_lock_owned :: proc(l: ^Index_Lock) -> bool {
 	if !l.held {return false}
 	buf: [2100]u8
 	cpath, ok := c_name(buf[:], l.lock)
-	st: posix.stat_t
-	if !ok || posix.lstat(cpath, &st) != .OK {return false}
-	seen := seen_of(st)
-	return seen.dev == l.dev && seen.ino == l.ino
+	return ok && names_file(cpath, l.dev, l.ino)
 }
 
 // Writes the successor into the lock file and renames it over the index, which
@@ -504,10 +556,12 @@ index_lock_install :: proc(l: ^Index_Lock, successor: string, c: ^Copy_Control) 
 	return true
 }
 
-// Removes the lock if it is still ours. Safe after an install.
+// Removes the lock if it is still ours. Safe after an install, and on the zero
+// value that a failed take returns: its fd 0 was never opened here.
 @(private)
 index_lock_release :: proc(l: ^Index_Lock) {
 	if index_lock_owned(l) {remove_file(l.lock)}
-	if l.fd >= 0 {posix.close(l.fd)}
+	// held is false after an install, which closed fd itself.
+	if l.held && l.fd >= 0 {posix.close(l.fd)}
 	l^ = {fd = -1}
 }

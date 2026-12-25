@@ -141,6 +141,9 @@ Request :: struct {
 	links:         statestephost.Route_Link,
 	// Run and resume only. The permission of git steps.
 	git:           Git_Request,
+	// Cancel only, set by pinned_cancel_checked: the plan the caller selected.
+	// Nothing is written unless the saved binding is exactly that plan.
+	selected:      Maybe(Plan_Pin),
 	// Run and resume only. The route selector of plugin steps: the project directory.
 	plugins:       bool,
 	plugin_dir:    string, // borrows argv

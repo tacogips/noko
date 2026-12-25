@@ -655,6 +655,78 @@ def case_crash_live_writer(driver, scratch):
     expect(len(repo.tokens()) == 1, "live_writer: one commit")
 
 
+def sentinel(path, data=b"theirs"):
+    """A file of another writer and what identifies it."""
+    path.write_bytes(data)
+    found = path.stat()
+    return path, data, (found.st_dev, found.st_ino)
+
+
+def untouched(kept, what):
+    for path, data, identity in kept:
+        found = path.stat() if path.exists() else None
+        expect(found is not None and (found.st_dev, found.st_ino) == identity and path.read_bytes() == data,
+               "%s: %s of another writer stays" % (what, path.name))
+
+
+def lock_of(path):
+    return path.with_name(path.name + ".lock")
+
+
+def case_scratch_contested_retry(driver, scratch):
+    """A lock at the ticket's private index name refuses the retry. Nothing of the
+    other writer is removed and no commit is made."""
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_before_update", "contested_retry")
+    own = killed_index(repo, "contested_retry")
+    kept = [sentinel(lock_of(own)), sentinel(own, b"their index")]
+    index = repo.index()
+    done = h.call("resume", *grant(repo))
+    step_refused(done, "locked", "contested_retry")
+    untouched(kept, "contested_retry")
+    expect(repo.tip() == parent and repo.index() == index and not repo.tokens(), "contested_retry: nothing moved")
+
+
+def case_scratch_contested_sync(driver, scratch):
+    """The same at the sync name: the commit stays the only one and is reported,
+    and the real index is not installed."""
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", "contested_sync")
+    token = killed_index(repo, "contested_sync").name[len("noko-index-"):]
+    name = repo.path / ".git" / ("noko-sync-" + token)
+    kept = [sentinel(lock_of(name)), sentinel(name, b"their index")]
+    index = repo.index()
+    done = h.call("resume", *grant(repo))
+    index_refused(done, repo, "contested_sync")
+    untouched(kept, "contested_sync")
+    expect(repo.index() == index and len(repo.tokens()) == 1, "contested_sync: one commit, index as it was")
+    expect(not (repo.path / ".git" / "index.lock").exists(), "contested_sync: our index lock is gone")
+
+
+def case_scratch_lock_at_cleanup(driver, scratch):
+    """A lock that appears before the cleanup of a failed attempt keeps both
+    scratch files; a later run works once its owner removed them."""
+    h = cs.Home(driver, scratch, "cleanup_lock")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    kept = []
+
+    def contest():
+        own = killed_index(repo, "cleanup_lock")
+        kept.extend([sentinel(lock_of(own)), sentinel(own, b"their index")])
+        repo.foreign_commit("refs/heads/main")
+
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_before_update", False, contest)
+    step_refused(done, "moved", "cleanup_lock")
+    expect(len(kept) == 2, "cleanup_lock: the pause is reached")
+    untouched(kept, "cleanup_lock")
+    expect(not repo.tokens(), "cleanup_lock: no commit of this ticket")
+    for path, _, _ in kept:
+        path.unlink()
+    again = cs.Home(driver, scratch, "cleanup_lock_again")
+    done = run(again, repo, job_plan(again, "m", ["a.txt"]))
+    succeeded(done, "cleanup_lock: the next run")
+    expect(len(repo.tokens()) == 1 and not index_leftovers(repo), "cleanup_lock: one commit, nothing left")
+
+
 # ---------------------------------------------------------------- pauses
 
 def paused_run(h, repo, plan, point, push, act, verb="run", env=None):
@@ -1089,6 +1161,7 @@ def process(binary, scratch):
                   (case_crash_commit, "git_after_sync", "crash_after_sync", True),
                   (case_crash_at_limit,), (case_crash_then_user_commit,), (case_crash_foreign_file,),
                   (case_crash_live_writer,), (case_crash_then_switch,), (case_race,),
+                  (case_scratch_contested_retry,), (case_scratch_contested_sync,), (case_scratch_lock_at_cleanup,),
                   (case_index_stage,), (case_index_foreign_lock,), (case_index_switch,), (case_crash_under_lock,),
                   (case_index_switch_compared,), (case_index_moved_tip,), (case_index_switch_resume,),
                   (case_index_refs_held,), (case_index_ref_lock,), (case_chained_compared,), (case_chained_resume,),

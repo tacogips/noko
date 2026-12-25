@@ -5,6 +5,7 @@ package runhost
 import fr "../flowrun"
 import rs "../runstate"
 import statestep "../statestep"
+import "core:mem"
 import "core:slice"
 import "core:strings"
 import "core:testing"
@@ -14,6 +15,22 @@ refused :: proc(rest: []string) -> bool {
 	buf: [STATE_TOKENS]string
 	_, _, _, ok := strip_state(rest, &buf)
 	return !ok
+}
+
+// One byte over the longest name, or false and nothing to slice.
+@(private = "file")
+long_name :: proc(a: mem.Allocator) -> (string, bool) {
+	name, err := strings.repeat("m", 129, a)
+	if err != nil || len(name) != 129 {return "", false}
+	return name, true
+}
+
+@(private = "file")
+refuse_name :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
 }
 
 @(test)
@@ -50,7 +67,10 @@ strip_state_accepts_one_directory :: proc(t: ^testing.T) {
 	// opened.
 	req, kind := parse_request("resume", {"--store", "/tmp/store-s", "--run-id", "5", "--state", "/st"})
 	if !testing.expect(t, kind == .Ok && state_request_ok(req)) {return}
-	long := strings.repeat("m", 129, context.temp_allocator)
+	refused_name, refused_made := long_name(mem.Allocator{refuse_name, nil})
+	testing.expect(t, !refused_made && refused_name == "", "a refused name was used")
+	long, long_made := long_name(context.temp_allocator)
+	if !testing.expect(t, long_made) {return}
 	Row :: struct {text: string, entry: statestep.Allowance, ok: bool}
 	for row in ([]Row{
 		{"memory:notes", {.Memory, "notes"}, true},

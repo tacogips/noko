@@ -84,6 +84,68 @@ def check(binary, evidence, kill_after):
         return last, rev1, term1, killed_ok
 
 
+def paused_cut(binary, evidence, point, revision):
+    """One loop writer killed where `point` pauses it for `revision`, and only
+    there: the pause announces itself and the child ends by the signal. Returns
+    the acknowledged revisions and the two revisions rebuilt afterwards."""
+    with fixture_directory(evidence) as work:
+        env = dict(os.environ, RUNSTORE_CUT="%s %d" % (point, revision))
+        # The pause reads this pipe, which stays open until after the kill.
+        proc = subprocess.Popen([binary, "loop", work], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env)
+        acked = []
+        try:
+            while True:
+                line = read_line(proc)
+                if line == "paused %s %d" % (point, revision):
+                    break
+                if line is None or not line.startswith("rev "):
+                    raise ValueError(f"no pause at {point} {revision}, got {line!r}")
+                acked.append(int(line.split()[1]))
+            proc.send_signal(signal.SIGKILL)
+            proc.wait(timeout=15)
+            if proc.returncode != -signal.SIGKILL:
+                raise ValueError(f"the paused writer ended with {proc.returncode}, not by the kill")
+            while True:
+                line = read_line(proc, timeout=2)
+                if line is None:
+                    break
+                raise ValueError(f"a line after the pause {line!r}")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=15)
+            err = proc.stderr.read().decode()
+            proc.stdin.close()
+            proc.stdout.close()
+            proc.stderr.close()
+            _buffers.pop(proc.pid, None)
+        if err:
+            raise ValueError(f"child stderr {err!r}")
+        first, _ = verify(binary, work)
+        second, _ = verify(binary, work)
+        return acked, first, second
+
+
+def after_rename(acked, first, second):
+    """publication.qnt after_rename_run in model terms, relative to the last
+    acknowledged seed: head one and ack zero."""
+    seed = acked[-1]
+    return first == second and first - seed == 1 and first not in acked
+
+
+def link_after_rename(binary, evidence):
+    """Only a kill between selection and acknowledgement shows the witness. The
+    cut before the rename and the cut after the acknowledgement must not."""
+    for point, links in (("selected", True), ("staged", False), ("acked", False)):
+        acked, first, second = paused_cut(binary, evidence, point, 5)
+        if first != second:
+            raise ValueError(f"reopen disagreement at {point}: {first} vs {second}")
+        if after_rename(acked, first, second) != links:
+            raise ValueError(f"cut at {point}: acked {acked[-1]} reopened {first}")
+        print(f"paused cut {point} last_ack={acked[-1]} reopened={first} links={int(links)}")
+
+
 def complete(binary, evidence):
     with fixture_directory(evidence) as work:
         proc = subprocess.run([binary, "loop", work], timeout=120, capture_output=True, text=True)
@@ -112,6 +174,8 @@ if __name__ == "__main__":
         print(f"cut kill_after={kill_after} last_ack={last} reopened={rev} terminal={term}")
         if not ok:
             raise ValueError("acknowledged revision lost")
+    if len(sys.argv) > 3:
+        link_after_rename(Path(sys.argv[3]), evidence)
     final = complete(binary, evidence)
     print(f"terminal rev={final}")
     print("cuts passed")

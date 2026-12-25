@@ -222,7 +222,7 @@ prompt_snapshot_refuses_a_history_that_moves_during_the_walk :: proc(t: ^testing
 }
 
 // One sorted line per file below path with its content digest.
-@(private = "file")
+@(private)
 pe_tree_lines :: proc(path: string, lines: ^[dynamic]string) {
 	cpath := strings.clone_to_cstring(path, context.temp_allocator)
 	dir := posix.opendir(cpath)
@@ -253,7 +253,7 @@ pe_tree_lines :: proc(path: string, lines: ^[dynamic]string) {
 	}
 }
 
-@(private = "file")
+@(private)
 pe_tree :: proc(root: string) -> string {
 	lines := make([dynamic]string, context.temp_allocator)
 	pe_tree_lines(root, &lines)

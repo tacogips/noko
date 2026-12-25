@@ -2,13 +2,24 @@ package runstore
 
 import rs "../runstate"
 
+// What the validating scan of the same pinned image established, for the one
+// append that made it. `expected` of stage_append comes from that scan too.
+@(private)
+Scanned :: struct {
+ header: rs.Header,
+ pin:    Window_Pin,
+}
+
 // Copy a previously pinned image into an empty candidate, omitting its seal.
 // The copy pass re-verifies the header and every frame envelope inline, so
-// staging reads the source prefix exactly once. The caller must validate
-// runstate semantics and both bindings, then prepare (sync and revalidate)
-// and publish the candidate. This helper confers no commit authority.
+// staging reads the source prefix exactly once. With `scanned`, the records are
+// not decoded a second time: every frame byte is still checked against the
+// chain, and a chain that ends at the scanned digest holds the records the scan
+// decoded. The caller must validate runstate semantics and both bindings, then
+// prepare (sync and revalidate) and publish the candidate. This helper confers
+// no commit authority.
 @(private)
-stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary, record: rs.Record, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil) -> (Summary, Reason) {
+stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary, record: rs.Record, transfer: Transfer, cancel: Cancel_Check = nil, cancel_ctx: rawptr = nil, scanned: Maybe(Scanned) = nil) -> (Summary, Reason) {
  if source < 0 || candidate < 0 || source == candidate || transfer == nil {return {}, .Invalid}
  if expected.revision == 0 {return {}, .Invalid}
  want_size, size_valid := image_size(expected.revision)
@@ -21,10 +32,12 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  if _, r := transfer_all_checked(source, hbytes[:], 0, false, transfer); r != .None {return {}, r}
  header, contract, mode, decoded := decode_header_row(hbytes[:])
  if !decoded || header.identity != expected.identity || contract != expected.contract || mode != expected.mode {return {}, .Corrupt}
+ prior, trusted := scanned.?
+ if trusted && header != prior.header {return {}, .Corrupt}
  if record.identity != expected.identity || record.expected != expected.revision || record.revision != expected.revision+1 {return {}, .Invalid}
  // A window record is judged against the pin of its prefix after the copy.
  if mode == .Normal && !canonical_record_slots(record, header, record.revision, {}, contract) {return {}, .Invalid}
- pin := window_pin_start(mode)
+ pin := prior.pin if trusted else window_pin_start(mode)
  body := write_record_body(record)
  frame: [FRAME_BYTES]u8
  digest: Digest
@@ -46,10 +59,16 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
   frame_read, r := block_frame(&block, source, rev, expected.revision, transfer)
   if r != .None {return {}, r}
-  next, prior_record, good := scan_frame(frame_read, running, header, rev, contract, mode, &pin)
-  if !good || terminal_seen {return {}, .Corrupt}
-  if prior_record.terminal.cause != .None {terminal_seen = true}
-  running = next
+  if trusted {
+   next, good := verify_mode_frame(frame_read, running, contract, mode)
+   if !good {return {}, .Corrupt}
+   running = next
+  } else {
+   next, prior_record, good := scan_frame(frame_read, running, header, rev, contract, mode, &pin)
+   if !good || terminal_seen {return {}, .Corrupt}
+   if prior_record.terminal.cause != .None {terminal_seen = true}
+   running = next
+  }
   // The block is written once all the frames it holds were checked.
   if rev == block.first+block.whole-1 {
    offset := u64(HEADER_BYTES)+(block.first-2)*FRAME_BYTES

@@ -4,6 +4,41 @@ import rs "../runstate"
 import "core:mem"
 import "core:sys/posix"
 
+// Only the consumer that tests/publication_link.py builds sets this. No shipped
+// or checked package build does.
+RUNSTORE_CUT_PAUSE :: #config(RUNSTORE_CUT_PAUSE, false)
+
+when RUNSTORE_CUT_PAUSE {
+ // When the environment names this point and revision, say so on standard
+ // output and wait to be killed. The process never goes on: a release or an
+ // end of input exits, so a cut that was not a kill is seen as one.
+ cut_pause :: proc(point: string, revision: u64) {
+  asked := posix.getenv("RUNSTORE_CUT")
+  if asked == nil {return}
+  want: [64]u8
+  n := copy(want[:], point)
+  want[n] = ' '
+  n += 1
+  digits: [20]u8
+  at := len(digits)
+  for value := revision;; value /= 10 {
+   at -= 1
+   digits[at] = '0'+u8(value%10)
+   if value < 10 {break}
+  }
+  n += copy(want[n:], digits[at:])
+  if string(asked) != string(want[:n]) {return}
+  line: [80]u8
+  m := copy(line[:], "paused ")
+  m += copy(line[m:], want[:n])
+  line[m] = '\n'
+  if posix.write(1, raw_data(line[:]), uint(m+1)) != m+1 {posix._exit(71)}
+  b: [1]u8
+  for posix.read(0, raw_data(b[:]), 1) < 0 && posix.errno() == .EINTR {}
+  posix._exit(70)
+ }
+}
+
 // Selection is rename plus both post-rename barriers. Package tests inject
 // failures through this seam; production always uses native_select. The type
 // is private so no external importer can substitute a no-op selection.
@@ -62,7 +97,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  source, reason := open_selected_image(dir, owner.root_device, owner.root_uid)
  if reason != .None {result.status.reason = reason; return}
  defer posix.close(posix.FD(source))
- header, selected, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
+ header, selected, pin, valid := validate_selected_once(dir, source, owner.root_device, owner.root_uid, cancel, cancel_ctx)
  if valid != .None {result.status.reason = valid; return}
  if header != current.header || selected.mode != binding.mode || selected.contract != binding.contract {result.status.reason = .Identity_Mismatch; return}
  if reason = compare_head(stamp, selected); reason != .None {result.status.reason = reason; return}
@@ -83,7 +118,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  if created != .None {result.status.reason = created; return}
  writer_open := true
  defer if writer_open {posix.close(posix.FD(fd))}
- summary, staged := stage_append(source, fd, meta.size, selected, record, native_transfer, cancel, cancel_ctx)
+ summary, staged := stage_append(source, fd, meta.size, selected, record, native_transfer, cancel, cancel_ctx, Scanned{header, pin})
  if staged != .None {result.status.reason = staged; return}
  result.revision, result.digest = summary.revision, summary.digest
  result.status.phase = .Sync
@@ -118,6 +153,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  // Cancellation is sampled until publication starts; once renameat is
  // attempted the commit outcome must be determined, never abandoned.
  if cancel != nil && cancel(cancel_ctx) {result.status.phase = .Select; result.status.reason = .Cancelled; return}
+ when RUNSTORE_CUT_PAUSE {cut_pause("staged", summary.revision)}
  result.status.phase = .Select
  if select_fn != nil {
   if select_fn(dir, i32(pinned)) != .None {
@@ -126,6 +162,7 @@ append_internal :: proc(owner: ^Owner, token: u64, stamp: Stamp, current: ^rs.Wo
  } else if native_select(dir, i32(pinned)) != .None {
   owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return
  }
+ when RUNSTORE_CUT_PAUSE {cut_pause("selected", summary.revision)}
  result.status.phase = .Acknowledge
  successor, reason = install_cursor(owner, token, i32(posix.getpid()), scratch, summary)
  if reason != .None {owner.poisoned = true; invalidate_cursor(owner); result.status.reason = .Unknown_Commit; return}

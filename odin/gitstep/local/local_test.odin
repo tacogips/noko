@@ -81,11 +81,11 @@ files_are_reached_without_following_links :: proc(t: ^testing.T) {
 	testing.expect_value(t, read, Look.Refused)
 
 	control := unlimited()
-	testing.expect_value(t, copy_index(file, path_in(dir, "copy"), &control), Copy_Result.Done)
+	testing.expect_value(t, claim_copy_index(file, path_in(dir, "copy"), path_in(dir, "copy.lock"), &control), Copy_Result.Done)
 	copied, _ := read_bounded(path_in(dir, "copy"), 100, context.temp_allocator)
 	testing.expect_value(t, string(copied), "hello")
 	// A missing index leaves no copy behind.
-	testing.expect_value(t, copy_index(path_in(dir, "none"), path_in(dir, "copy"), &control), Copy_Result.Done)
+	testing.expect_value(t, claim_copy_index(path_in(dir, "none"), path_in(dir, "copy"), path_in(dir, "copy.lock"), &control), Copy_Result.Done)
 	testing.expect(t, !exists(path_in(dir, "copy")))
 }
 
@@ -109,21 +109,25 @@ the_index_lock_is_exclusive_and_installs_only_while_ours :: proc(t: ^testing.T) 
 
 	// A foreign lock refuses and stays as it is.
 	testing.expect(t, write_private(lock, transmute([]u8)string("theirs")))
-	_, taken := index_lock_take(index, lock)
-	testing.expect(t, !taken)
+	unwanted, taken := index_lock_take(index, lock)
+	if !testing.expect(t, !taken) {
+		index_lock_release(&unwanted)
+		return
+	}
 	testing.expect_value(t, read(lock), "theirs")
 	remove_file(lock)
 
 	// A released lock leaves the index alone.
 	held, ok := index_lock_take(index, lock)
-	testing.expect(t, ok && exists(lock))
+	if !testing.expect(t, ok) {return}
+	testing.expect(t, exists(lock))
 	index_lock_release(&held)
 	testing.expect(t, !exists(lock))
 	testing.expect_value(t, read(index), "old")
 
 	// Ownership lost: nothing is installed and the new holder's lock stays.
 	held, ok = index_lock_take(index, lock)
-	testing.expect(t, ok)
+	if !testing.expect(t, ok) {return}
 	remove_file(lock)
 	testing.expect(t, write_private(lock, transmute([]u8)string("theirs")))
 	control := unlimited()
@@ -134,8 +138,10 @@ the_index_lock_is_exclusive_and_installs_only_while_ours :: proc(t: ^testing.T) 
 	remove_file(lock)
 
 	held, ok = index_lock_take(index, lock)
-	testing.expect(t, ok && index_lock_install(&held, next, &control))
+	if !testing.expect(t, ok) {return}
+	installed := index_lock_install(&held, next, &control)
 	index_lock_release(&held)
+	testing.expect(t, installed)
 	testing.expect(t, !exists(lock))
 	testing.expect_value(t, read(index), "new")
 }
@@ -291,7 +297,7 @@ stale_removal_excludes_a_writer_and_needs_its_own_lock :: proc(t: ^testing.T) {
 	testing.expect(t, !exists(private) && !exists(lock))
 	// The name is free again afterwards.
 	later, free := index_lock_take("", lock)
-	testing.expect(t, free)
+	if !testing.expect(t, free) {return}
 	index_lock_release(&later)
 
 	testing.expect(t, write_private(private, transmute([]u8)string("stale")))
@@ -306,6 +312,320 @@ stale_removal_excludes_a_writer_and_needs_its_own_lock :: proc(t: ^testing.T) {
 	testing.expect(t, found == .Found && string(data) == "stale")
 	data, found = read_bounded(lock, 100, context.temp_allocator)
 	testing.expect(t, found == .Found && string(data) == "theirs")
+}
+
+@(private = "file")
+Identity :: struct {dev, ino: u64}
+
+@(private = "file")
+identity_of :: proc(path: string) -> (Identity, bool) {
+	st: posix.stat_t
+	if posix.lstat(cpath(path), &st) != .OK {return {}, false}
+	seen := seen_of(st)
+	return {seen.dev, seen.ino}, true
+}
+
+@(private = "file")
+holds :: proc(path, want: string, id: Identity) -> bool {
+	data, found := read_bounded(path, 100, context.temp_allocator)
+	now, ok := identity_of(path)
+	return found == .Found && string(data) == want && ok && now == id
+}
+
+// Holds one descriptor number open. An open one is borrowed and left alone, so
+// opened is -1. A closed one gets /dev/null, which the caller closes once through
+// opened, also when ok is false.
+@(private = "file")
+hold_descriptor :: proc(t: ^testing.T, slot: posix.FD) -> (opened: posix.FD, ok: bool) {
+	if posix.fcntl(slot, .GETFD) >= 0 {return -1, true}
+	if !testing.expect_value(t, posix.errno(), posix.Errno.EBADF) {return -1, false}
+	opened = posix.open("/dev/null", {})
+	if opened >= 0 && opened != slot {
+		moved := posix.FD(posix.fcntl(opened, .DUPFD, slot))
+		posix.close(opened)
+		opened = moved
+	}
+	return opened, testing.expect_value(t, opened, slot)
+}
+
+@(private = "file")
+drop_descriptor :: proc(opened: posix.FD) {
+	if opened >= 0 {posix.close(opened)}
+}
+
+// Both contention positions while slot is open. Every lock that was taken is
+// released once, an unexpected one too, and the foreign lock stays.
+@(private = "file")
+contend :: proc(t: ^testing.T, dir: string, slot: posix.FD) {
+	opened, ready := hold_descriptor(t, slot)
+	defer drop_descriptor(opened)
+	if !ready {return}
+	head_lock, ref_lock := path_in(dir, "HEAD.lock"), path_in(dir, "main.lock")
+	defer {
+		remove_file(head_lock)
+		remove_file(ref_lock)
+	}
+
+	// The first take is contested.
+	testing.expect(t, write_private(head_lock, transmute([]u8)string("theirs")))
+	id, known := identity_of(head_lock)
+	if !testing.expect(t, known) {return}
+	lost, taken := ref_lock_take(dir, head_lock)
+	if taken {index_lock_release(&lost)}
+	if !testing.expect(t, !taken) {return}
+	testing.expect(t, posix.fcntl(slot, .GETFD) >= 0, "the open descriptor was closed")
+	testing.expect(t, holds(head_lock, "theirs", id))
+	remove_file(head_lock)
+
+	// The second is contested: the earlier owner releases, the other lock stays.
+	testing.expect(t, write_private(ref_lock, transmute([]u8)string("theirs")))
+	id, known = identity_of(ref_lock)
+	if !testing.expect(t, known) {return}
+	{
+		first, first_ok := ref_lock_take(dir, head_lock)
+		if !testing.expect(t, first_ok) {return}
+		defer index_lock_release(&first)
+		second, second_ok := ref_lock_take(dir, ref_lock)
+		if second_ok {index_lock_release(&second)}
+		testing.expect(t, !second_ok)
+	}
+	testing.expect(t, !exists(head_lock))
+	testing.expect(t, posix.fcntl(slot, .GETFD) >= 0, "the open descriptor was closed")
+	testing.expect(t, holds(ref_lock, "theirs", id))
+}
+
+// The runner's standard input is borrowed. The two other cases use a descriptor
+// number of the test's own, once open and once closed at the start.
+@(test)
+a_contested_take_leaves_open_descriptors_alone :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	defer posix.rmdir(cpath(dir))
+
+	was_open := posix.fcntl(0, .GETFD) >= 0
+	contend(t, dir, 0)
+	testing.expect_value(t, posix.fcntl(0, .GETFD) >= 0, was_open)
+
+	null := posix.open("/dev/null", {})
+	if !testing.expect(t, null >= 0) {return}
+	defer posix.close(null)
+	mine := posix.FD(posix.fcntl(null, .DUPFD, posix.FD(200)))
+	if !testing.expect(t, mine >= 200) {return}
+	contend(t, dir, mine)
+	testing.expect(t, posix.fcntl(mine, .GETFD) >= 0, "a borrowed descriptor was closed")
+	testing.expect_value(t, posix.close(mine), posix.result.OK)
+
+	// The same number, now closed: it is closed again on return.
+	contend(t, dir, mine)
+	testing.expect(t, posix.fcntl(mine, .GETFD) < 0 && posix.errno() == .EBADF, "the descriptor stayed open")
+}
+
+// The zero value names descriptor 0, which was never opened for a lock.
+@(test)
+releasing_a_zero_lock_closes_nothing :: proc(t: ^testing.T) {
+	opened, ready := hold_descriptor(t, 0)
+	defer drop_descriptor(opened)
+	if !ready {return}
+	zero: Index_Lock
+	index_lock_release(&zero)
+	testing.expect(t, posix.fcntl(0, .GETFD) >= 0, "descriptor 0 was closed")
+}
+
+// A lock another writer holds at a scratch name keeps that lock and the file
+// beside it. Without it the claim copies, and leaves the lock free for git.
+@(test)
+a_scratch_name_is_claimed_before_it_is_written :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	from, to, lock := path_in(dir, "index"), path_in(dir, "noko-index-0123"), path_in(dir, "noko-index-0123.lock")
+	defer {
+		for name in ([?]string{"index", "noko-index-0123", "noko-index-0123.lock"}) {remove_file(path_in(dir, name))}
+		posix.rmdir(cpath(dir))
+	}
+	testing.expect(t, write_private(from, transmute([]u8)string("real")))
+	testing.expect(t, write_private(to, transmute([]u8)string("theirs-file")))
+	testing.expect(t, write_private(lock, transmute([]u8)string("theirs-lock")))
+	to_id, ok1 := identity_of(to)
+	lock_id, ok2 := identity_of(lock)
+	if !testing.expect(t, ok1 && ok2) {return}
+	control := unlimited()
+	testing.expect_value(t, claim_copy_index(from, to, lock, &control), Copy_Result.Contested)
+	testing.expect(t, holds(to, "theirs-file", to_id) && holds(lock, "theirs-lock", lock_id))
+	// Cleanup under the same contest removes neither.
+	remove_stale_private(to, lock)
+	testing.expect(t, holds(to, "theirs-file", to_id) && holds(lock, "theirs-lock", lock_id))
+
+	remove_file(lock)
+	testing.expect_value(t, claim_copy_index(from, to, lock, &control), Copy_Result.Done)
+	data, found := read_bounded(to, 100, context.temp_allocator)
+	testing.expect(t, found == .Found && string(data) == "real")
+	// As git would: an exclusive create of the lock succeeds now.
+	git, free := index_lock_take("", lock)
+	if !testing.expect(t, free) {return}
+	index_lock_release(&git)
+	remove_stale_private(to, lock)
+	testing.expect(t, !exists(to) && !exists(lock))
+}
+
+// Another writer takes the scratch names while the copy runs, by renaming its
+// own files over them.
+@(private = "file")
+Usurper :: struct {
+	target, lock:           cstring, // lifetime: temporary memory of the test
+	new_target, new_lock:   cstring, // nil leaves that name alone
+	fail:                   bool, // the copy fails after the swap
+	ran:                    int,
+	swapped:                bool,
+}
+
+@(private = "file")
+usurp :: proc(ctx: rawptr, point: File_Point, _: posix.FD) -> bool {
+	u := (^Usurper)(ctx)
+	if point != .Sampled {return true}
+	u.ran += 1
+	u.swapped = true
+	if u.new_target != nil && posix.rename(u.new_target, u.target) != 0 {u.swapped = false}
+	if u.new_lock != nil && posix.rename(u.new_lock, u.lock) != 0 {u.swapped = false}
+	return !u.fail
+}
+
+@(test)
+a_scratch_copy_needs_both_of_its_identities :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	from, to, lock := path_in(dir, "index"), path_in(dir, "noko-index-0123"), path_in(dir, "noko-index-0123.lock")
+	other_to, other_lock := path_in(dir, "their-file"), path_in(dir, "their-lock")
+	names := [?]string{from, to, lock, other_to, other_lock}
+	defer {
+		for name in names {remove_file(name)}
+		posix.rmdir(cpath(dir))
+	}
+	testing.expect(t, write_private(from, transmute([]u8)string("real")))
+
+	Case :: struct {take_target, take_lock, fail: bool}
+	cases := [?]Case{
+		{false, false, true},
+		{true, false, false}, {true, false, true},
+		{false, true, false}, {false, true, true},
+		{true, true, false}, {true, true, true},
+	}
+	for k in cases {
+		for name in ([?]string{to, lock, other_to, other_lock}) {remove_file(name)}
+		u := Usurper{target = cpath(to), lock = cpath(lock), fail = k.fail}
+		target_id, lock_id: Identity
+		known: bool
+		if k.take_target {
+			testing.expect(t, write_private(other_to, transmute([]u8)string("theirs-file")))
+			target_id, known = identity_of(other_to)
+			if !testing.expect(t, known) {return}
+			u.new_target = cpath(other_to)
+		}
+		if k.take_lock {
+			testing.expect(t, write_private(other_lock, transmute([]u8)string("theirs-lock")))
+			lock_id, known = identity_of(other_lock)
+			if !testing.expect(t, known) {return}
+			u.new_lock = cpath(other_lock)
+		}
+		control := unlimited()
+		control.probe, control.probe_ctx = usurp, &u
+		got := claim_copy_index(from, to, lock, &control)
+		testing.expect(t, u.ran == 1 && u.swapped, "the probe did not run")
+		testing.expect_value(t, got, Copy_Result.Failed if k.fail else Copy_Result.Contested)
+		if k.take_target {testing.expect(t, holds(to, "theirs-file", target_id), "their file changed")}
+		if k.take_lock {
+			testing.expect(t, holds(lock, "theirs-lock", lock_id), "their lock changed")
+			// Without the claim even our own partial copy is uncertain.
+			if !k.take_target {testing.expect(t, exists(to))}
+		} else {
+			testing.expect(t, !exists(lock), "our claim was not given up")
+		}
+		// Both identities ours: the partial copy goes.
+		if !k.take_target && !k.take_lock {testing.expect(t, !exists(to))}
+	}
+}
+
+// The first look at the scratch name and the copy of a missing index follow the
+// same rules.
+@(test)
+a_missing_index_needs_a_free_scratch_name_and_a_held_claim :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	from, to, lock := path_in(dir, "index"), path_in(dir, "noko-index-0123"), path_in(dir, "noko-index-0123.lock")
+	beside := path_in(dir, "their-file")
+	defer {
+		for name in ([?]string{to, lock, beside}) {remove_file(name)}
+		posix.rmdir(cpath(dir))
+	}
+	control := unlimited()
+	// A stale copy goes: the successor of no index is no file.
+	testing.expect(t, write_private(to, transmute([]u8)string("stale")))
+	testing.expect_value(t, claim_copy_index(from, to, lock, &control), Copy_Result.Done)
+	testing.expect(t, !exists(to) && !exists(lock))
+
+	// A link at the name is not a file of this attempt.
+	testing.expect(t, write_private(beside, transmute([]u8)string("theirs-file")))
+	testing.expect_value(t, posix.symlink(cpath(beside), cpath(to)), posix.result.OK)
+	link, known := identity_of(to)
+	testing.expect(t, known)
+	testing.expect_value(t, claim_copy_index(from, to, lock, &control), Copy_Result.Contested)
+	still, found := identity_of(to)
+	testing.expect(t, found && still == link)
+	remove_file(to)
+
+	// A lost claim removes nothing and reports no copy.
+	held, taken := index_lock_take("", lock)
+	if !testing.expect(t, taken) {return}
+	defer index_lock_release(&held)
+	remove_file(lock)
+	testing.expect(t, write_private(lock, transmute([]u8)string("theirs-lock")))
+	testing.expect_value(t, copy_index(from, to, &held, &control), Copy_Result.Contested)
+	testing.expect(t, write_private(to, transmute([]u8)string("stale")))
+	stale, ok := identity_of(to)
+	testing.expect(t, ok)
+	testing.expect_value(t, copy_index(from, to, &held, &control), Copy_Result.Contested)
+	testing.expect(t, holds(to, "stale", stale))
+}
+
+// The sync refuses a contested scratch name before any git call: the real index,
+// the other writer's lock and file stay, and our index lock is given up.
+@(test)
+a_contested_sync_scratch_is_neither_taken_nor_removed :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	buf: [1024]u8
+	dir, made := scratch(&buf)
+	if !testing.expect(t, made) {return}
+	index, next, next_lock := path_in(dir, "index"), path_in(dir, "noko-sync-0123"), path_in(dir, "noko-sync-0123.lock")
+	defer {
+		for name in ([?]string{"index", "index.lock", "noko-sync-0123", "noko-sync-0123.lock"}) {
+			remove_file(path_in(dir, name))
+		}
+		posix.rmdir(cpath(dir))
+	}
+	testing.expect(t, write_private(index, transmute([]u8)string("old")))
+	testing.expect(t, write_private(next, transmute([]u8)string("theirs-file")))
+	testing.expect(t, write_private(next_lock, transmute([]u8)string("theirs-lock")))
+	index_id, ok0 := identity_of(index)
+	next_id, ok1 := identity_of(next)
+	lock_id, ok2 := identity_of(next_lock)
+	oid, good := gs.oid_parse("1234567890abcdef1234567890abcdef12345678")
+	if !testing.expect(t, ok0 && ok1 && ok2 && good) {return}
+	repo := Repo{git_dir = dir, common_dir = dir}
+	for later in ([2]bool{false, true}) {
+		r := Run{a = context.temp_allocator}
+		c := Commit_Run{r = &r, at = {token = "0123"}, repo = &repo, branch = "refs/heads/main"}
+		testing.expect_value(t, sync_index(&c, oid, later, nil, nil), refuse(.Index_Not_Updated))
+		testing.expect(t, !r.started, "git was started")
+		testing.expect(t, holds(index, "old", index_id) && !exists(path_in(dir, "index.lock")))
+		testing.expect(t, holds(next, "theirs-file", next_id) && holds(next_lock, "theirs-lock", lock_id))
+	}
 }
 
 @(test)
@@ -323,20 +643,28 @@ a_ref_lock_is_exclusive_and_leaves_foreign_locks :: proc(t: ^testing.T) {
 		for name in ([?]string{"refs/heads", "refs"}) {posix.rmdir(cpath(path_in(dir, name)))}
 		posix.rmdir(cpath(dir))
 	}
-	head_held, head_ok := ref_lock_take(dir, head_lock)
-	testing.expect(t, head_ok && exists(head_lock))
-	first, ok := ref_lock_take(dir, ref_lock)
-	testing.expect(t, ok && exists(ref_lock))
-	_, again := ref_lock_take(dir, ref_lock)
-	testing.expect(t, !again && index_lock_owned(&first))
-	index_lock_release(&first)
-	testing.expect(t, !exists(ref_lock))
+	{
+		head_held, head_ok := ref_lock_take(dir, head_lock)
+		if !testing.expect(t, head_ok) {return}
+		defer index_lock_release(&head_held)
+		testing.expect(t, exists(head_lock))
+		{
+			first, ok := ref_lock_take(dir, ref_lock)
+			if !testing.expect(t, ok) {return}
+			defer index_lock_release(&first)
+			testing.expect(t, exists(ref_lock))
+			unwanted, again := ref_lock_take(dir, ref_lock)
+			if again {index_lock_release(&unwanted)}
+			testing.expect(t, !again && index_lock_owned(&first))
+		}
+		testing.expect(t, !exists(ref_lock))
 
-	// Half a pair: the foreign branch lock stays and ours is given up.
-	testing.expect(t, write_private(ref_lock, transmute([]u8)string("theirs")))
-	_, second := ref_lock_take(dir, ref_lock)
-	testing.expect(t, !second)
-	index_lock_release(&head_held)
+		// Half a pair: the foreign branch lock stays and ours is given up.
+		testing.expect(t, write_private(ref_lock, transmute([]u8)string("theirs")))
+		other, second := ref_lock_take(dir, ref_lock)
+		if second {index_lock_release(&other)}
+		testing.expect(t, !second)
+	}
 	testing.expect(t, !exists(head_lock))
 	data, found := read_bounded(ref_lock, 100, context.temp_allocator)
 	testing.expect(t, found == .Found && string(data) == "theirs")
@@ -539,7 +867,7 @@ an_index_copy_is_bound_to_the_sampled_file :: proc(t: ^testing.T) {
 		d := Drift{change = change, path = cpath(from), other = cpath(other), control = &control, cut = 32768}
 		control.probe, control.probe_ctx = drift, &d
 		control.cancelled, control.ctx = drift_stopped, &d
-		result := copy_index(from, to, &control)
+		result := claim_copy_index(from, to, path_in(dir, "copy.lock"), &control)
 		want := Copy_Result.Changed
 		#partial switch change {
 		case .None:   want = .Done
@@ -560,7 +888,7 @@ an_index_copy_is_bound_to_the_sampled_file :: proc(t: ^testing.T) {
 	// Only a regular file is an index.
 	testing.expect_value(t, posix.mkdir(cpath(path_in(dir, "sub")), {.IRUSR, .IWUSR, .IXUSR}), posix.result.OK)
 	control := unlimited()
-	testing.expect_value(t, copy_index(path_in(dir, "sub"), to, &control), Copy_Result.Failed)
+	testing.expect_value(t, claim_copy_index(path_in(dir, "sub"), to, path_in(dir, "copy.lock"), &control), Copy_Result.Failed)
 	posix.rmdir(cpath(path_in(dir, "sub")))
 }
 
@@ -782,7 +1110,7 @@ a_write_is_not_retried_past_its_limits :: proc(t: ^testing.T) {
 		// Preparation: no partial copy is left.
 		s = {kind = row.kind}
 		scripted_control(&s, &control)
-		testing.expect_value(t, copy_index(from, to, &control), row.result)
+		testing.expect_value(t, claim_copy_index(from, to, path_in(dir, "copy.lock"), &control), row.result)
 		testing.expect_value(t, s.calls, row.calls)
 		testing.expect_value(t, read(to), TEXT if row.result == .Done else "-")
 

@@ -213,6 +213,7 @@ validate_request :: proc(req: Request) -> bool {
 			return false
 		}
 	}
+	if _, pinned := req.selected.?; pinned && req.op != .Cancel {return false}
 	switch req.op {
 	case .Run:
 		if !req.has_snapshot && (len(req.file) == 0 || !no_nul(req.file)) {
@@ -454,6 +455,14 @@ acquire_existing_owner :: proc(s: ^Session) -> st.Status {
 		s.owner_live = true
 	}
 	return ist
+}
+
+// The owner for the first attempt and every retry of a cancel. With a selected
+// plan a missing permanent lock is Missing and is never created.
+@(private)
+acquire_cancel_owner :: proc(s: ^Session) -> st.Status {
+	if _, selected := s.req.selected.?; selected {return acquire_existing_owner(s)}
+	return acquire_owner(s)
 }
 
 @(private)
@@ -1073,7 +1082,9 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			ist = acquire_owner(s)
 		}
 	} else {
-		ist = acquire_owner(s)
+		// A cancel of a selected plan must not create the lock either: a foreign
+		// binding under this id has to stay exactly as it was.
+		ist = acquire_cancel_owner(s)
 	}
 	if ist.reason == .Busy && req.op == .Cancel && s.guard == nil {
 		if !cancel_busy(s, out) {
@@ -1117,6 +1128,12 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	}
 	if n != BINDING_BYTES {
 		set_store_error(out, .Corrupt, .Read)
+		return
+	}
+	// Under the owner, before any binding route and before any write. A busy
+	// cancel reads the binding again here, under the owner it then holds.
+	if !selected_binding_ok(req, binding_buf[:]) {
+		set_store_error(out, .Identity_Mismatch, .Validate)
 		return
 	}
 	if binding_is_review(binding_buf[:]) {
@@ -1689,6 +1706,11 @@ cancel_busy :: proc(s: ^Session, out: ^Report) -> bool {
 		set_store_error(out, breason, .Read)
 		return false
 	}
+	// Before the marker, which goes into the directory these bytes came from.
+	if !selected_binding_ok(req, binding_buf[:]) {
+		set_store_error(out, .Identity_Mismatch, .Validate)
+		return false
+	}
 	if binding_is_review(binding_buf[:]) {
 		report_error(out, REVIEW_BINDING_REJECTED)
 		return false
@@ -1798,7 +1820,7 @@ cancel_mark_and_wait :: proc(s: ^Session, out: ^Report, host_fd: i32) -> bool {
 		} else {
 			fr.native_wait_ms(20)
 		}
-		ist := acquire_owner(s)
+		ist := acquire_cancel_owner(s)
 		if ist.reason == .None {
 			return true
 		}
