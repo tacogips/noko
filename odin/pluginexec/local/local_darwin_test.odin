@@ -398,10 +398,12 @@ captured_cleanup :: proc(t: ^testing.T, what: Capture_Case) {
 		testing.expect(t, holds(join(retained[1], "run.sh"), "#!/bin/sh\nexit 7\n"))
 		testing.expect(t, !exists(tree) && !exists(sidecar))
 	case .Holder_Not_Empty:
-		empty := reported(diagnostic, "plugin store recovery required; empty holder left at: ")
-		testing.expect(t, len(retained) == 0 && len(empty) == 1, diagnostic)
-		if len(empty) != 1 {return}
-		testing.expect(t, holds(join(empty[0], "kept"), SENTINEL) && !exists(join(empty[0], "object")))
+		left := reported(diagnostic, "plugin store recovery required; object removed, its holder remains at: ")
+		testing.expect(t, len(retained) == 0 && len(left) == 1, diagnostic)
+		testing.expect(t, !strings.contains(diagnostic, "empty"), diagnostic)
+		if len(left) != 1 {return}
+		testing.expect_value(t, left[0], holder_of(home_root))
+		testing.expect(t, holds(join(left[0], "kept"), SENTINEL) && !exists(join(left[0], "object")))
 		testing.expect(t, !exists(tree) && !exists(sidecar))
 	case .Object_Lost:
 		unknown := reported(diagnostic, "plugin store recovery required; location unconfirmed, check: ")

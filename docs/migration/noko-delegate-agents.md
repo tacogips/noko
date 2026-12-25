@@ -208,6 +208,7 @@ flowrun's private `map_outcome` and adds the doubt rule.
 
 ```
 odin/cmd/noko/delegate_darwin.odin   HOME, signals, model default, loops, printing
+odin/cmd/noko/delegate_serve_darwin.odin   the `send --serve` host loop
   odin/delegate          pure: grammar, states, decisions, cut, overlap, rendering
   odin/delegate/store    Darwin: one private SQLite file
   odin/delegate/agent    Darwin: one adapter turn

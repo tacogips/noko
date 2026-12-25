@@ -140,8 +140,9 @@ discard :: proc(s: ^Session, store_path, path: string, owned: Object_Id) {
 		say(s, "plugin store recovery required; another object holds: ", result.location)
 	case .Retained:
 		say(s, "plugin store recovery required; retained at: ", result.location)
-	case .Empty_Holder:
-		say(s, "plugin store recovery required; empty holder left at: ", result.location)
+	case .Holder_Left:
+		// What the holder contains was not looked at, so nothing is claimed about it.
+		say(s, "plugin store recovery required; object removed, its holder remains at: ", result.location)
 	case .Unconfirmed:
 		say(s, "plugin store recovery required; location unconfirmed, check: ", result.location)
 	}

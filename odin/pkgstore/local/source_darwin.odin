@@ -56,6 +56,8 @@ Work :: struct {
 	probe:     Probe,
 	committed: bool, // the store, a destination or the database changed
 	receipt_limit: int, // tests lower the receipt size bound; 0 is DOCUMENT_LIMIT
+	// lifetime: owned by the caller of the command. nil unless the install is guarded.
+	observed:  ^Observed_Offer,
 }
 
 @(private)
@@ -360,9 +362,30 @@ registry_roots :: proc(w: ^Work, o: Options, config_root: string) -> ([]Registry
 	return roots[:], ""
 }
 
+// Where a discovered candidate was listed. record borrows the parsed index.
+@(private)
+Index_Selection :: struct {
+	root, directory: string,
+	record:          json.Object,
+}
+
+// The kind of an index record or manifest as package search reports it.
+@(private)
+offer_kind :: proc(o: json.Object) -> (kind: string, ok: bool) {
+	value, has := o["kind"]
+	if !has {return "workflow", true}
+	text, is_text := value.(json.String)
+	if !is_text {return "", false}
+	switch text {
+	case "workflow", "plugin", "combined": return text, true
+	case "node-addon": return "plugin", true
+	}
+	return "", false
+}
+
 // The first local index record with this name. found is false when none has it.
 @(private)
-discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidate, found: bool, err: string) {
+discover :: proc(w: ^Work, roots: []Registry_Root, name: string, selected: ^Index_Selection = nil) -> (c: Candidate, found: bool, err: string) {
 	for root in roots {
 		data, result := read_path(join(root.path, "registry-index.json"))
 		if result == .Absent {continue}
@@ -381,6 +404,7 @@ discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidat
 			if refused != "" {return c, false, refused}
 			if admitted.name != name {return c, false, "registry record does not match its package"}
 			admitted.registry = root.id
+			if selected != nil {selected^ = {root.path, directory, record}}
 			return admitted, true, ""
 		}
 	}

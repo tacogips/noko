@@ -183,6 +183,10 @@ No PATH tricks, global tool changes, persistent lookup or command rewriting.
   existing timed runner for compiler children so killing an adapter cannot
   strand Odin. Keep one deadline and log per original operation, including
   validation, check and copy. Preserve launch errors and signal mapping.
+  A watchdog that fails to set up, leaves early, exits nonzero or cannot be
+  stood down fails that operation before publication or delivery. It is reaped,
+  and it is killed first when it could otherwise signal a reaped compiler.
+  An earlier failure keeps precedence.
 * Absent opt-in or unsupported recipe means the original build unchanged.
   This includes wrappers, target, CPU, allocator, defines, attributes,
   collections, different output kinds and unknown or duplicate flags.

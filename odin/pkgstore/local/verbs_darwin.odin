@@ -82,7 +82,41 @@ installed_intact :: proc(w: ^Work, paths: Paths, e: Entry) -> bool {
 }
 
 @(private)
+OFFER_CHANGED :: "package offer changed since it was shown"
+
+// The candidate of a guarded install. It is the one the ordinary registry selection
+// makes, and only if registry, root, directory, kind, name and version are still the
+// observed ones. There is no other source to fall back to.
+// This service installs workflow packages only: admission refuses every other
+// manifest kind. So the observed and the listed kind must both be that kind, and the
+// manifest is not read a second time: the digest and the files come from the one
+// admitted sample.
+@(private)
+observed_candidate :: proc(w: ^Work, o: Options, paths: Paths) -> (c: Candidate, err: string) {
+	seen := w.observed^
+	roots, problem := registry_roots(w, o, config_root(w.env, paths.scope))
+	if problem != "" {return c, problem}
+	selected: Index_Selection
+	candidate, listed, refused := discover(w, roots, seen.name, &selected)
+	if refused != "" {return c, refused}
+	if !listed {return c, strings.concatenate({"package not found in offline registry: ", seen.name})}
+	listed_kind, listed_known := offer_kind(selected.record)
+	listed_version := text_member(selected.record, "version")
+	if seen.kind != ADMITTED_KIND || !listed_known || listed_kind != ADMITTED_KIND {return c, OFFER_CHANGED}
+	if candidate.registry != seen.registry || selected.root != seen.root || selected.directory != seen.directory || listed_version != seen.version {
+		return c, OFFER_CHANGED
+	}
+	if seen.version != "" && candidate.version != seen.version {return c, OFFER_CHANGED}
+	return candidate, ""
+}
+
+// The kind of every package the admission of this service accepts.
+@(private)
+ADMITTED_KIND :: "workflow"
+
+@(private)
 root_candidate :: proc(w: ^Work, o: Options, paths: Paths) -> (c: Candidate, err: string) {
+	if w.observed != nil {return observed_candidate(w, o, paths)}
 	if o.target == "" {return c, "expected one package source"}
 	if remote_source(o.target) {
 		source, ok := reg.parse_github(o.target)
@@ -755,12 +789,29 @@ execute :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 
 // Execute one parsed command. Run verbs write their report directly.
 run :: proc(o: Options, env: Env, services: Services, allocator := context.allocator) -> Outcome {
+	return run_command(o, nil, env, services, allocator)
+}
+
+// Install the package the client saw, or refuse before anything changes. o is an
+// unlocked install whose target is the observed name; its registry selectors apply
+// as usual. Dependencies are resolved independently with their own versions.
+install_observed :: proc(o: Options, observed: Observed_Offer, env: Env, services: Services, allocator := context.allocator) -> Outcome {
+	if o.verb != .Install || o.locked || o.target != observed.name || !view.valid_package_name(o.target) {
+		return owned(1, "", "package: a guarded install names the observed package\n", allocator)
+	}
+	observed := observed
+	return run_command(o, &observed, env, services, allocator)
+}
+
+@(private = "file")
+run_command :: proc(o: Options, observed: ^Observed_Offer, env: Env, services: Services, allocator: runtime.Allocator) -> Outcome {
 	arena: vmem.Arena
 	if vmem.arena_init_growing(&arena) != nil {return Outcome{code = 1}}
 	defer vmem.arena_destroy(&arena)
 	context.allocator = vmem.arena_allocator(&arena)
 	context.temp_allocator = context.allocator
-	w := Work{env = env, services = services}
+	// lifetime: observed belongs to the caller, which outlives w.
+	w := Work{env = env, services = services, observed = observed}
 	code, out, err := execute(&w, o)
 	return owned(code, out, err, allocator)
 }

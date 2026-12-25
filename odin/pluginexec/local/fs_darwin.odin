@@ -186,11 +186,11 @@ Discard_Outcome :: enum u8 {
 	Absent, // the public name was already empty
 	Foreign, // another object holds the public name; it was not moved
 	Retained, // moved into a private holder and kept there
-	Empty_Holder, // removed, but the holder folder remains
+	Holder_Left, // the object is removed, but its holder folder remains
 }
 
 // location is where a caller must look: the public path for Foreign and
-// Unconfirmed, the held object for Retained, the folder for Empty_Holder. It is
+// Unconfirmed, the held object for Retained, the folder for Holder_Left. It is
 // empty for Removed and Absent and lives in context.allocator.
 @(private)
 Discarded :: struct {
@@ -224,7 +224,7 @@ discard_owned :: proc(holder_parent, path: string, owned: Object_Id, fault: ^Fau
 	if !seen {return {.Unconfirmed, holder}}
 	if moved != owned {return {.Retained, held}}
 	if (fault != nil && fault.disposal) || !remove_tree(held) {return {.Retained, held}}
-	if posix.rmdir(cstr(holder)) != .OK {return {.Empty_Holder, holder}}
+	if posix.rmdir(cstr(holder)) != .OK {return {.Holder_Left, holder}}
 	return {.Removed, ""}
 }
 

@@ -46,6 +46,9 @@ Fault :: enum u8 {
 	None,
 	Before_Publish,
 	Before_Commit,
+	// Refuse the first or second scratch array of put, delete_entries and protect.
+	Refuse_First_Array,
+	Refuse_Second_Array,
 }
 
 CACHE_FAULTS :: #config(CACHE_FAULTS, false)

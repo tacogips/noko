@@ -45,8 +45,27 @@ Capture_Hook :: struct {
 	staged:      proc(data: rawptr, stage: string),
 	// A version run has started and has not been waited for.
 	launched:    proc(data: rawptr, stage: string),
+	// The started program has been waited for.
+	reaped:      proc(data: rawptr),
+	// Reports the close of one descriptor as failed, after it was closed.
+	close_fails: proc(data: rawptr, site: Close_Site) -> bool,
 	// A staged write fails after this many bytes. 0 refuses none.
 	write_limit: int,
+}
+
+// The closes whose failure refuses the archive.
+Close_Site :: enum u8 {
+	Compare, // a staged member read back
+	Output, // the captured standard output
+	Null, // the parent's /dev/null
+}
+
+// Closes fd exactly once. A failed close is never retried.
+@(private = "file")
+close_once :: proc(fd: posix.FD, site: Close_Site, hooks: Capture_Hook) -> bool {
+	closed := posix.close(fd) == .OK
+	if hooks.close_fails != nil && hooks.close_fails(hooks.data, site) {closed = false}
+	return closed
 }
 
 @(private = "file")
@@ -217,15 +236,16 @@ stage_open :: proc(workspace: string, guarded: []string, members: []packaging.Me
 	return s, .None
 }
 
-// Whether the stage name still is the held directory and every member still
-// is the file that was created, with the captured content.
-stage_intact :: proc(s: ^Stage) -> bool {
-	if !is_at(s.parent, s.leaf, s.id) {return false}
+// .None while the stage name still is the held directory and every member still
+// is the file that was created, with the captured content. .Changed otherwise,
+// and .Close when only closing a member failed.
+stage_intact :: proc(s: ^Stage, hooks := Capture_Hook{}) -> Fault {
+	if !is_at(s.parent, s.leaf, s.id) {return .Changed}
 	chunk: [32 * 1024]u8
 	for entry in s.entries {
 		if entry.data == nil {continue}
 		fd := posix.openat(s.fd, entry.name, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
-		if fd < 0 {return false}
+		if fd < 0 {return .Changed}
 		info: posix.stat_t
 		same := posix.fstat(fd, &info) == .OK && identity_of(info) == entry.id && int(info.st_size) == len(entry.data)
 		for at := 0; same && at < len(entry.data); {
@@ -237,10 +257,11 @@ stage_intact :: proc(s: ^Stage) -> bool {
 			}
 			at += int(n)
 		}
-		posix.close(fd)
-		if !same {return false}
+		closed := close_once(fd, .Compare, hooks)
+		if !same {return .Changed}
+		if !closed {return .Close}
 	}
-	return true
+	return .None
 }
 
 // Moves name to the unused aside name, checks that the captured object is id and
@@ -304,11 +325,11 @@ run_version :: proc(s: ^Stage, program, command, expected: string, allocator: me
 	cprogram, program_err := strings.clone_to_cstring(program, allocator)
 	ccommand, command_err := strings.clone_to_cstring(command, allocator)
 	if program_err != nil || command_err != nil {return .Out_Of_Memory}
-	if !stage_intact(s) {return .Changed}
+	if before := stage_intact(s, hooks); before != .None {return before}
 	output, created := create_entry(s, PROBE_NAME, {.IRUSR, .IWUSR}, nil, allocator)
 	if created != .None {return created}
 	fault := probe(s, output, cprogram, ccommand, expected, hooks)
-	posix.close(output)
+	if !close_once(output, .Output, hooks) && fault == .None {fault = .Close}
 	// The probe file goes now, so the next program gets a new one.
 	entry := pop(&s.entries)
 	if !remove_owned(s.fd, entry.name, ".probe.gone", entry.id, {}) && fault == .None {fault = .Changed}
@@ -320,18 +341,28 @@ probe :: proc(s: ^Stage, output: posix.FD, program, command: cstring, expected: 
 	null := posix.open("/dev/null", {.RDWR, .CLOEXEC})
 	if null < 0 {return .Version_Run}
 	pid := launch(s.fd, output, null, program, command)
-	posix.close(null)
+	closed := close_once(null, .Null, hooks)
 	if pid < 0 {return .Version_Run}
 	if hooks.launched != nil {hooks.launched(hooks.data, s.path)}
+	// A started program is waited for whatever failed, and the close came first.
+	fault := judge(s, output, pid, expected, hooks)
+	return .Close if !closed else fault
+}
+
+// Reaps the started program and judges what it wrote.
+@(private = "file")
+judge :: proc(s: ^Stage, output: posix.FD, pid: posix.pid_t, expected: string, hooks: Capture_Hook) -> Fault {
 	process, _ := os.process_open(int(pid))
 	state, wait_err := os.process_wait(process, VERSION_TIMEOUT)
 	if wait_err != nil {
 		// Kill, then wait again to reap. The second wait is bounded too.
 		_ = posix.kill(pid, .SIGKILL)
-		_, _ = os.process_wait(process, VERSION_TIMEOUT)
+		_, reap_err := os.process_wait(process, VERSION_TIMEOUT)
+		if reap_err == nil && hooks.reaped != nil {hooks.reaped(hooks.data)}
 		return .Version_Run
 	}
-	if !stage_intact(s) {return .Changed}
+	if hooks.reaped != nil {hooks.reaped(hooks.data)}
+	if after := stage_intact(s, hooks); after != .None {return after}
 	if !state.exited || !state.success {return .Version_Run}
 	buffer: [MAX_VERSION_OUTPUT + 1]u8
 	got := 0

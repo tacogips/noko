@@ -176,6 +176,8 @@ Hits :: struct {
 	rows:    [dynamic]Value,
 	matches: [dynamic]idx.Match,
 	read:    u64, // aggregate index bytes
+	// lifetime: owned by the caller and outlives these hits. nil unless an offer is looked up.
+	watch:   ^Offer_Watch,
 }
 
 @(private)
@@ -279,6 +281,7 @@ search_roots :: proc(config_root, home, wanted: string, h: ^Hits, stamp: ^string
 			}
 			usable = true
 			for row in rows {
+				if h.watch != nil {watch_row(h.watch, row, r.id, path)}
 				key := strings.concatenate({r.id, "\x00", text_of(row, "name"), "\x00", text_of(row, "directory")})
 				if key in seen {continue}
 				seen[key] = true

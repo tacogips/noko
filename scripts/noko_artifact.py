@@ -11,6 +11,7 @@ Without a session every delivery is the original compiler command.
 
 import contextlib
 import dataclasses
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -330,14 +331,41 @@ def events(state):
         return []
 
 
+def stand_down(watchdog, writer, reaped):
+    """Stand the watchdog down, reap it and return why it failed, or None."""
+    failure = None
+    if reaped:
+        # The child is reaped, so the watchdog must not signal its identity.
+        try:
+            if os.write(writer, b".") != 1:
+                failure = OSError(errno.EIO, "the compiler watchdog was not stood down")
+        except OSError as error:
+            failure = OSError(error.errno, "the compiler watchdog was not stood down")
+        if failure:
+            # Still unreaped, so this identity is ours. It must be gone before
+            # the pipe closes, or end of file would make it signal the child.
+            with contextlib.suppress(OSError):
+                os.kill(watchdog, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        os.close(writer)
+    try:
+        status = os.waitpid(watchdog, 0)[1]
+    except OSError as error:
+        return failure or OSError(error.errno, "the compiler watchdog was not reaped")
+    if status and not failure:
+        failure = OSError(errno.ECHILD, "the compiler watchdog failed")
+    return failure
+
+
 def supervise(argv, cwd=None, env=None, capture=False):
     """Run a compiler child that cannot outlive this process, even after SIGKILL.
 
     Every acquisition is covered: whatever fails, the pipe is closed, the child
     group and the watchdog are reaped, the handlers are restored and the first
-    failure is the one raised.
+    failure is the one raised. A watchdog that failed to set up, left early or
+    could not be stood down fails the run, whatever the compiler returned.
     """
-    reader = writer = child = watchdog = output = None
+    reader = writer = child = watchdog = output = failure = None
     previous = {}
 
     def forward(number, _frame):
@@ -355,6 +383,7 @@ def supervise(argv, cwd=None, env=None, capture=False):
         )
         watchdog = os.fork()
         if watchdog == 0:
+            status = 1
             try:
                 os.close(writer)
                 os.setpgid(0, 0)
@@ -365,8 +394,9 @@ def supervise(argv, cwd=None, env=None, capture=False):
                     child.stdout.close()
                 if not os.read(reader, 1):
                     os.killpg(child.pid, signal.SIGKILL)
+                status = 0
             finally:
-                os._exit(0)
+                os._exit(status)
         os.close(reader)
         reader = None
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -385,18 +415,16 @@ def supervise(argv, cwd=None, env=None, capture=False):
         if reader is not None:
             with contextlib.suppress(OSError):
                 os.close(reader)
-        if writer is not None:
-            # The child is reaped, so the watchdog must not signal its identity.
-            if watchdog and child.returncode is not None:
-                with contextlib.suppress(OSError):
-                    os.write(writer, b".")
+        if watchdog:
+            failure = stand_down(watchdog, writer, child.returncode is not None)
+        elif writer is not None:
             with contextlib.suppress(OSError):
                 os.close(writer)
-        if watchdog:
-            with contextlib.suppress(OSError):
-                os.waitpid(watchdog, 0)
         for number, handler in previous.items():
             signal.signal(number, handler)
+    # Reached only without an earlier failure, which keeps its precedence.
+    if failure:
+        raise failure
     return child.returncode, output or b""
 
 

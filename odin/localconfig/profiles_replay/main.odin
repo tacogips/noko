@@ -13,11 +13,11 @@ import lc ".."
 
 STATE_VARS := [?]string{"s", "inp"}
 S_FIELDS := [?]string{"rev", "active", "members", "status"}
-INP_FIELDS := [?]string{"op", "ex", "ea", "name", "rev", "count"}
+INP_FIELDS := [?]string{"op", "ex", "ea", "name", "gen", "rev", "count"}
 
 Action :: struct {
 	op:                        string,
-	ex, ea, name, rev, count: i64,
+	ex, ea, name, gen, rev, count: i64,
 }
 
 Expected :: struct {
@@ -51,10 +51,11 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (act: Action, err: q.D
 	act.ex = ranged(q.field_value(inp, "ex"), 0, lc.CATALOG_MAX_REVISION, "ex outside the model alphabet") or_return
 	act.ea = ranged(q.field_value(inp, "ea"), 0, 999, "ea outside the model alphabet") or_return
 	act.name = ranged(q.field_value(inp, "name"), 0, 999, "name outside the model alphabet") or_return
+	act.gen = ranged(q.field_value(inp, "gen"), 0, 999, "gen outside the model alphabet") or_return
 	act.rev = ranged(q.field_value(inp, "rev"), 0, lc.CATALOG_MAX_REVISION, "rev outside the model alphabet") or_return
 	act.count = ranged(q.field_value(inp, "count"), 0, lc.CATALOG_MAX_PROFILES, "count outside the model alphabet") or_return
 	switch act.op {
-	case "start", "create", "switch", "remove":
+	case "start", "create", "switch", "remove", "write":
 	case "seed":
 		if act.count < 1 {return act, fault("seed needs members")}
 	case:
@@ -124,6 +125,15 @@ apply_step :: proc(s: ^State, act: Action) -> bool {
 		s.catalog.active = s.catalog.members[0].name
 		s.status = "ok"
 		return lc.valid_catalog(&s.catalog)
+	case "write":
+		active_buf: [8]u8
+		seen := lc.Observed_Selection {
+			catalog_revision = act.ex,
+			active           = name_of(act.ea, active_buf[:]),
+			generation       = u64(act.gen),
+		}
+		s.status = "ok" if lc.selection_current(&s.catalog, seen) else "stale"
+		return true
 	case "create": op = .Create
 	case "switch": op = .Switch
 	case "remove": op = .Remove

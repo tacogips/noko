@@ -327,7 +327,12 @@ workflow_import_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 		}
 	}
 	// Every source is read and compiled before any storage is opened.
-	entries := make([]catalog.Import_Entry, len(sources), a)
+	// Both arrays exist before any source is loaded or the catalog is opened.
+	entries, entries_refused := make([]catalog.Import_Entry, len(sources), a)
+	records, records_refused := make([]catalog.Import_Record, len(sources), a)
+	if entries_refused != nil || records_refused != nil {
+		return workflow_cli_say("cannot hold the import sources")
+	}
 	total := 0
 	for source, i in sources {
 		entry, reason := load_entry(source, a)
@@ -347,7 +352,6 @@ workflow_import_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 	}
 	defer catalog_close_root(access.root)
 	defer _ = catalog.close(&owner)
-	records := make([]catalog.Import_Record, len(entries), a)
 	refusal, err := catalog.import_batch(&owner, workflow_cli_caller(request), entries, request.overwrite, records, a)
 	if err == .Unknown {
 		return workflow_cli_say(UNKNOWN_COMMIT)

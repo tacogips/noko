@@ -6,6 +6,8 @@ package main
 // their matching destroy procedure runs. Only a validated whole result is written, so
 // a refused or revoked transfer never leaks partial bytes.
 
+import "base:runtime"
+import "core:c"
 import objectfs "../../../vendor/soko/odin/objectfs"
 import storage "../../storage"
 
@@ -17,6 +19,22 @@ Ctx :: struct {
 	have_req: bool,
 	dir:      objectfs.Trusted_Dir,
 	dl_grant: Deadline,
+	// The reply and slug streams. `worker_run` sets them; tests point them at pipes.
+	out_fd:   c.int,
+	err_fd:   c.int,
+	// Allocator of reply frames. A zero value means the context allocator.
+	frames:   runtime.Allocator,
+	// Tests count the store mutations that were started. nil in the worker.
+	// lifetime: the test owns the counter past the effect.
+	mutations: ^int,
+}
+
+started_mutation :: proc(c: ^Ctx) {
+	if c.mutations != nil {c.mutations^ += 1}
+}
+
+frame_allocator :: proc(ctx: ^Ctx) -> runtime.Allocator {
+	return ctx.frames.procedure != nil ? ctx.frames : context.allocator
 }
 
 // Authority stays open while the grant channel is quiet and the deadline has not passed.
@@ -86,9 +104,9 @@ bound :: proc(c: ^Ctx, rep: storage.Reply) -> storage.Reply {
 fail :: proc(c: ^Ctx, status: storage.Status, cause := storage.Status.Ok) -> int {
 	dl := deadline_after(FAIL_WRITE)
 	slug := storage.status_slug(status)
-	_ = write_all(ERR_FD, transmute([]u8)slug, dl)
+	_ = write_all(c.err_fd, transmute([]u8)slug, dl)
 	newline := [1]u8{'\n'}
-	_ = write_all(ERR_FD, newline[:], dl)
+	_ = write_all(c.err_fd, newline[:], dl)
 	if !c.have_req {
 		return 1
 	}
@@ -98,10 +116,11 @@ fail :: proc(c: ^Ctx, status: storage.Status, cause := storage.Status.Ok) -> int
 	} else if why == .Ok {
 		why = .Storage
 	}
-	frame := storage.encode_reply(bound(c, storage.Reply{status = status, cause = why}))
+	frames := frame_allocator(c)
+	frame := storage.encode_reply(bound(c, storage.Reply{status = status, cause = why}), frames)
 	if frame != nil {
-		defer delete(frame)
-		_ = write_all(OUT_FD, frame, dl)
+		defer delete(frame, frames)
+		_ = write_all(c.out_fd, frame, dl)
 	}
 	return 1
 }
@@ -119,13 +138,21 @@ finish :: proc(c: ^Ctx, rep: storage.Reply) -> int {
 		}
 		return fail(c, st)
 	}
-	frame := storage.encode_reply(bound(c, rep))
+	frames := frame_allocator(c)
+	frame := storage.encode_reply(bound(c, rep), frames)
 	if frame == nil {
+		// The effect already happened, so losing its frame leaves a mutation uncertain.
+		if mutates(c.frame.req.verb) {
+			return fail(c, .Unknown_Mutation, .Protocol)
+		}
 		return fail(c, .Protocol)
 	}
-	defer delete(frame)
-	if io := write_all(OUT_FD, frame, c.dl_grant); io != .Ok {
-		_ = write_all(ERR_FD, transmute([]u8)storage.status_slug(io_status(io)), deadline_after(FAIL_WRITE))
+	defer delete(frame, frames)
+	if io := write_all(c.out_fd, frame, c.dl_grant); io != .Ok {
+		// Part of the frame may be on the stream, so no second frame follows. A mutation
+		// whose success was not delivered is reported as uncertain.
+		status := mutates(c.frame.req.verb) ? storage.Status.Unknown_Mutation : io_status(io)
+		_ = write_all(c.err_fd, transmute([]u8)storage.status_slug(status), deadline_after(FAIL_WRITE))
 		return 1
 	}
 	return 0
@@ -176,6 +203,7 @@ effect_put :: proc(c: ^Ctx) -> int {
 		return fail(c, map_error(serr))
 	}
 	primary: objectfs.Error
+	started_mutation(c)
 	res, perr := objectfs.object_put_bytes(
 		sc,
 		c.frame.req.name,
@@ -365,6 +393,7 @@ effect_delete :: proc(c: ^Ctx) -> int {
 	if serr != .None {
 		return fail(c, map_error(serr))
 	}
+	started_mutation(c)
 	if derr := objectfs.object_delete(sc, c.frame.req.name); derr != .None {
 		return fail(c, map_error(derr))
 	}

@@ -19,6 +19,7 @@ import mc "../../modelconfig"
 import pdfcli "../../pdfcli"
 import wb "../../workboard"
 import "base:intrinsics"
+import "base:runtime"
 import "core:crypto"
 import "core:encoding/uuid"
 import "core:strings"
@@ -217,7 +218,7 @@ settle :: proc(
 	return false
 }
 
-@(private = "file")
+@(private)
 free_turn :: proc(t: ^delegateagent.Turn) {
 	delegateagent.release(&t.result, context.allocator)
 	for text in ([]string{t.id, t.text, t.executable, t.home, t.model, t.working_dir, t.scratch}) {
@@ -226,28 +227,54 @@ free_turn :: proc(t: ^delegateagent.Turn) {
 	t^ = {}
 }
 
+// Copies what the turn keeps past this call, and builds the work folder name in
+// temporary memory. On a refusal the turn holds only the copies already made.
+@(private = "file")
+prepare_turn :: proc(turn: ^delegateagent.Turn, h: Home, r: dstore.Record, l: dstore.Launch) -> (work: string, ok: bool) {
+	turn^ = {agent = r.agent, level = r.access.level, deadline_ms = u64(r.deadline_ms)}
+	refused: runtime.Allocator_Error
+	work, refused = strings.concatenate({h.path, "/work-", r.id}, context.temp_allocator)
+	if refused != nil {return}
+	turn.id, refused = strings.clone(r.id)
+	if refused != nil {return}
+	turn.text, refused = strings.clone(l.text)
+	if refused != nil {return}
+	turn.executable, refused = strings.clone(l.executable)
+	if refused != nil {return}
+	turn.home, refused = strings.clone(l.home)
+	if refused != nil {return}
+	turn.model, refused = strings.clone(r.model)
+	if refused != nil {return}
+	turn.working_dir, refused = strings.clone(r.working_dir)
+	if refused != nil {return}
+	turn.scratch, refused = strings.concatenate({h.path, "/scratch-", r.id})
+	return work, refused == nil
+}
+
+// Settles a drone that no worker was started for, frees the turn and releases
+// the run lock. `id` must not point into the turn.
+@(private = "file")
+refuse_start :: proc(s: ^dstore.Store, slot: ^Slot, id, reason: string) -> Serve_Claim {
+	recorded := settle(s, id, .Failed_Error, reason, reason, "", "", 0)
+	free_turn(&slot.turn)
+	dstore.lock_release(&slot.lock)
+	return .Settled if recorded else .Unrecorded
+}
+
 // The row is already Starting and the run lock is held. On failure the drone is
 // settled and the lock released: .Settled when that was recorded, else .Unrecorded.
 @(private = "file")
 start_slot :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, r: dstore.Record, l: dstore.Launch) -> Serve_Claim {
-	slot.turn = {
-		id          = strings.clone(r.id),
-		text        = strings.clone(l.text),
-		executable  = strings.clone(l.executable),
-		home        = strings.clone(l.home),
-		model       = strings.clone(r.model),
-		working_dir = strings.clone(r.working_dir),
-		scratch     = strings.concatenate({h.path, "/scratch-", r.id}),
-		agent       = r.agent,
-		level       = r.access.level,
-		deadline_ms = u64(r.deadline_ms),
+	// The folder that Noko makes for an empty-folder agent, after the record.
+	work, prepared := prepare_turn(&slot.turn, h, r, l)
+	if !prepared {
+		// The borrowed id: the copy in the turn may be the one that was refused.
+		return refuse_start(s, slot, r.id, "out_of_memory")
 	}
 	slot.started = time.tick_now()
 	slot.written = {}
 	slot.events = 0
 	slot.running = false
-	// The folder that Noko makes for an empty-folder agent, after the record.
-	work := strings.concatenate({h.path, "/work-", r.id}, context.temp_allocator)
 	failure := ""
 	if r.working_dir == work && !flowrun.create_child(work) {
 		failure = "launch_paths_refused"
@@ -257,12 +284,7 @@ start_slot :: proc(s: ^dstore.Store, h: Home, slot: ^Slot, r: dstore.Record, l: 
 		slot.worker = thread.create_and_start_with_poly_data(&slot.turn, work_turn)
 		if slot.worker == nil {failure = "thread_unavailable"}
 	}
-	if failure != "" {
-		recorded := settle(s, slot.turn.id, .Failed_Error, failure, failure, "", "", 0)
-		free_turn(&slot.turn)
-		dstore.lock_release(&slot.lock)
-		return .Settled if recorded else .Unrecorded
-	}
+	if failure != "" {return refuse_start(s, slot, r.id, failure)}
 	slot.used = true
 	return .Started
 }
@@ -685,121 +707,6 @@ serve :: proc(once: bool) -> int {
 	end := serve_loop(serve_real_ops(&real), once)
 	if end.gave_up {err_line("noko: send: host gave up: ", serve_cause(end.cause))}
 	return 1 if end.gave_up || end.unrecorded else 0
-}
-
-// What one attempt on a queued drone did.
-@(private)
-Serve_Claim :: enum u8 {
-	Started, // a slot owns it
-	Settled, // the launch failed and that is recorded
-	Unrecorded, // the launch failed and could not be recorded
-	Contended, // another process holds it or has already moved it
-	Failed, // its lock or the store cannot be used
-}
-
-// A one-shot host makes this many passes in a row without progress, POLL apart,
-// before it gives up. A continuous host keeps trying.
-@(private)
-SERVE_RETRIES :: 50
-
-// Everything the host loop touches, so that a test can script it.
-@(private)
-Serve_Ops :: struct {
-	data:      rawptr, // lifetime: borrowed for the call of serve_loop
-	cancelled: proc(data: rawptr) -> bool,
-	observe:   proc(data: rawptr),
-	queued:    proc(data: rawptr) -> (string, dstore.Status),
-	claim:     proc(data: rawptr, slot: int, id: string) -> Serve_Claim,
-	tick:      proc(data: rawptr, slot: int, stop: bool) -> (finished, recorded: bool),
-	pause:     proc(data: rawptr),
-}
-
-@(private)
-Serve_Cause :: enum u8 {
-	None,
-	Queue_Unreadable,
-	Held_Elsewhere,
-	Unclaimable,
-}
-
-@(private)
-Serve_End :: struct {
-	gave_up:    bool,
-	cause:      Serve_Cause, // of the last attempt that made no progress
-	unrecorded: bool, // some outcome could not be written
-}
-
-@(private = "file")
-serve_cause :: proc(c: Serve_Cause) -> string {
-	switch c {
-	case .None: return "no progress"
-	case .Queue_Unreadable: return "the queue cannot be read"
-	case .Held_Elsewhere: return "a queued drone stays held by another process"
-	case .Unclaimable: return "a queued drone cannot be claimed"
-	}
-	return "no progress"
-}
-
-// Returns only when it owns no drone: after a signal, or, once, when the queue is
-// empty or no progress is possible.
-@(private)
-serve_loop :: proc(ops: Serve_Ops, once: bool) -> (end: Serve_End) {
-	held: [delegate.MAX_ACTIVE]bool
-	stopping := false
-	misses := 0
-	for {
-		stopping = stopping || ops.cancelled(ops.data)
-		ops.observe(ops.data)
-		busy := 0
-		for &owned, i in held {
-			if !owned {continue}
-			finished, recorded := ops.tick(ops.data, i, stopping)
-			if !recorded {end.unrecorded = true}
-			if finished {owned = false} else {busy += 1}
-		}
-		// Whether a drone may still wait in the queue.
-		queued := false
-		if !stopping && !end.gave_up {
-			cause := Serve_Cause.None
-			for &owned, i in held {
-				if owned {continue}
-				id, status := ops.queued(ops.data)
-				if status == .Not_Found {
-					misses, queued = 0, false
-					break
-				}
-				queued = true
-				if status != .Ok {
-					cause = .Queue_Unreadable
-					break
-				}
-				switch ops.claim(ops.data, i, id) {
-				case .Started:
-					owned = true
-					busy += 1
-					misses, queued = 0, false
-				case .Settled:
-					misses = 0
-				case .Unrecorded:
-					misses = 0
-					end.unrecorded = true
-				case .Contended:
-					cause = .Held_Elsewhere
-				case .Failed:
-					cause = .Unclaimable
-				}
-				if cause != .None {break}
-			}
-			if cause != .None {
-				end.cause = cause
-				misses += 1
-				// Claim nothing more; the owned drones still run to their end.
-				end.gave_up = once && misses >= SERVE_RETRIES
-			}
-		}
-		if busy == 0 && (stopping || end.gave_up || (once && !queued)) {return}
-		ops.pause(ops.data)
-	}
 }
 
 @(private = "file")

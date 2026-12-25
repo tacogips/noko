@@ -28,6 +28,12 @@ Options :: struct {
 	grant:           []string, // existing runhost grant tokens, passed unchanged
 }
 
+// The registry offer a client saw, for install_observed. Every string is borrowed
+// for the call. These are the facts pkgcli.find_offer reports.
+Observed_Offer :: struct {
+	registry, root, directory, kind, name, version: string,
+}
+
 // Canonical absolute paths. home and db_path may be empty.
 Env :: struct {
 	cwd, home, db_path: string,

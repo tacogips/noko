@@ -432,6 +432,12 @@ owner_update :: proc(loc: ^Locator, expected: u64, change: proc(ctx: rawptr, set
 	defer owner_end(&txn)
 	index, found := shared_find(txn.state, locator_name(loc))
 	if !found {return {}, .Missing}
+	return owner_apply(&txn, index, expected, change, ctx)
+}
+
+// Change one member inside a held transaction and commit it.
+@(private)
+owner_apply :: proc(txn: ^Owner_Txn, index: int, expected: u64, change: proc(ctx: rawptr, settings: ^Settings) -> Reason, ctx: rawptr) -> (s: Settings, r: Reason) {
 	if expected != u64(txn.state.revision) {return {}, .Stale}
 	if txn.state.revision >= SHARED_MAX_REVISION {return {}, .Exhausted}
 	next, ok := shared_project(txn.state, index)
@@ -440,10 +446,29 @@ owner_update :: proc(loc: ^Locator, expected: u64, change: proc(ctx: rawptr, set
 	if o := shared_store(txn.state, index, &next); o != .Admit {
 		return {}, .Bad_Value if o == .Invalid else owner_reason(o)
 	}
-	o := owner_commit(&txn)
+	o := owner_commit(txn)
 	if o != .Admit && o != .Uncertain {return {}, owner_reason(o)}
 	next.revision = u64(txn.state.revision)
 	return next, owner_reason(o)
+}
+
+// set_observed_appearance on an adopted ROOT: one transaction holds the ROOT lock
+// from the selection check to the commit.
+@(private)
+owner_observed_appearance :: proc(root: string, seen: Observed_Selection, color: Color) -> (s: Settings, r: Reason) {
+	txn: Owner_Txn
+	if o := owner_begin(root, &txn); o != .Admit {return {}, owner_reason(o)}
+	defer owner_end(&txn)
+	catalog: Catalog
+	shared_catalog(txn.state, &catalog)
+	if !selection_current(&catalog, seen) {return {}, .Stale}
+	index, found := shared_find(txn.state, seen.active)
+	if !found {return {}, .Missing}
+	color := color
+	return owner_apply(&txn, index, seen.settings_revision, proc(ctx: rawptr, settings: ^Settings) -> Reason {
+		settings.color = (cast(^Color)ctx)^
+		return .None
+	}, &color)
 }
 
 // The root that holds one member's data directories, written into dst. It is

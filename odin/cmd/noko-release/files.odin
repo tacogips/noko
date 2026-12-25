@@ -21,6 +21,7 @@ Fault :: enum u8 {
 	Changed,
 	Cleanup,
 	Workspace,
+	Close,
 }
 
 Outcome :: enum u8 {
@@ -40,6 +41,7 @@ fault_name :: proc(f: Fault) -> string {
 	case .Changed: return "changed"
 	case .Cleanup: return "cleanup"
 	case .Workspace: return "workspace"
+	case .Close: return "close"
 	}
 	return "unknown"
 }

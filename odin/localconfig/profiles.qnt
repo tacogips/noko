@@ -5,14 +5,14 @@ module profiles {
   // decision from the trace alone. Profile 1 is "default", n > 1 is "pNNN"
   // (so number order is byte order) and 0 is an invalid name.
   type S = { rev: int, active: int, members: List[int], status: str }
-  type Inp = { op: str, ex: int, ea: int, name: int, rev: int, count: int }
+  type Inp = { op: str, ex: int, ea: int, name: int, gen: int, rev: int, count: int }
   var s: S
   var inp: Inp
 
   pure val MAX_REV = 2147483647
   pure val CAP = 256
 
-  pure def mk(o: str): Inp = { op: o, ex: 0, ea: 0, name: 0, rev: 0, count: 0 }
+  pure def mk(o: str): Inp = { op: o, ex: 0, ea: 0, name: 0, gen: 0, rev: 0, count: 0 }
   pure def has(m: List[int], n: int): bool = m.indices().exists(i => m[i] == n)
   pure def without(m: List[int], n: int): List[int] = m.select(x => x != n)
   pure def inserted(m: List[int], n: int): List[int] =
@@ -42,6 +42,15 @@ module profiles {
       else accept(c, c.active, without(c.members, n))
     }
 
+  // The store generation of member n as the replay runner builds it.
+  pure def genOf(n: int): int = if (n == 1) 0 else n
+
+  // The guard of a write offered for an observed selection. It changes nothing.
+  action observedWrite(ex: int, ea: int, gen: int): bool = all {
+    s' = { ...s, status: if (ex == s.rev and ea == s.active and gen == genOf(s.active)) "ok" else "stale" },
+    inp' = { ...mk("write"), ex: ex, ea: ea, gen: gen }
+  }
+
   action createProfile(ex: int, ea: int, n: int): bool = all {
     s' = decide(s, "create", ex, ea, n),
     inp' = { ...mk("create"), ex: ex, ea: ea, name: n }
@@ -69,7 +78,8 @@ module profiles {
     nondet ea = oneOf(Set(1, 2, 3))
     nondet n = oneOf(Set(0, 1, 2, 3))
     any {
-      createProfile(ex, ea, n), switchProfile(ex, ea, n), removeProfile(ex, ea, n)
+      createProfile(ex, ea, n), switchProfile(ex, ea, n), removeProfile(ex, ea, n),
+      observedWrite(ex, ea, n)
     }
   }
 
@@ -100,6 +110,12 @@ module profiles {
   run competingWritesTest = init.then(createProfile(0, 1, 2)).then(createProfile(1, 1, 3))
     .then(switchProfile(2, 1, 2)).then(switchProfile(2, 1, 3))
     .expect(s.rev == 3 and s.active == 2 and s.status == "conflict")
+
+  // Current selection, then a switch, a removal with recreation and a wrong generation.
+  run staleSelectionTest = init.then(createProfile(0, 1, 2)).then(observedWrite(1, 1, 0))
+    .then(switchProfile(1, 1, 2)).then(observedWrite(1, 1, 0)).then(observedWrite(2, 1, 2))
+    .then(observedWrite(2, 2, 0)).then(observedWrite(2, 2, 2))
+    .expect(s.rev == 2 and s.active == 2 and s.status == "ok" and safe)
 
   run capacityTest = init.then(seedCatalog(7, 255)).then(createProfile(7, 1, 256))
     .then(createProfile(8, 1, 257))

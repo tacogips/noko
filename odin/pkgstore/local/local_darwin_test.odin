@@ -7,6 +7,7 @@ package pkgstore_local
 
 import vmem "core:mem/virtual"
 import "core:mem"
+import "core:strings"
 import "core:testing"
 import "core:sys/posix"
 
@@ -179,6 +180,7 @@ checkout_destinations_never_reach_the_store :: proc(t: ^testing.T) {
 	testing.expect_value(t, lexical("/w/p", "a/./b/../c"), "/w/p/a/c")
 	testing.expect(t, within("/a", "/a/b") && !within("/a", "/ab"))
 	checkout_fault_cases(t)
+	observed_offer_cases(t)
 }
 
 @(test)
@@ -209,4 +211,146 @@ github_entries_record_branch_and_revision :: proc(t: ^testing.T) {
 	testing.expect(t, !names_source(&w, read, "https://github.com/owner/repo/tree/dev/pkg/sub"))
 	testing.expect(t, !names_source(&w, read, "/s"))
 	sync_fault_cases(t)
+}
+
+// A registry `r` whose ID names the configured root and, behind it, the sibling folder
+// of the project. Both hold app and lib; app's dependency has its own version.
+@(private = "file")
+offer_fixture :: proc(t: ^testing.T) -> (f: ^Fixture, seen: Observed_Offer) {
+	f = fixture(t)
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
+	registry := join(f.root, "registry")
+	sibling := strings.concatenate({f.env.cwd, "-packages"})
+	testing.expect(t, make_directory(f.root, "project-packages"))
+	for root in ([]string{registry, sibling}) {
+		package_at(t, root, "app", "app", "1.0.0", `"lib"`)
+		package_at(t, root, "lib", "lib", "3.1.4", "")
+		put(t, root, "registry-index.json", `{"packages":[{"name":"app","directory":"app","version":"1.0.0"},{"name":"lib","directory":"lib"}]}`)
+	}
+	config := strings.concatenate({`{"registries":[{"id":"r","url":"https://github.com/o/r","localPath":"`, registry, `"}]}`})
+	put(t, f.env.cwd, ".noko/workflow-packages/registries.json", config)
+	return f, {registry = "r", root = registry, directory = "app", kind = "workflow", name = "app", version = "1.0.0"}
+}
+
+// Every difference from what was seen refuses before the lockfile, the receipts, the
+// store or the database change.
+@(private = "file")
+observed_offer_cases :: proc(t: ^testing.T) {
+	f, seen := offer_fixture(t)
+	defer fixture_destroy(f)
+	context.allocator = vmem.arena_allocator(&f.arena)
+	context.temp_allocator = context.allocator
+	registry := join(f.root, "registry")
+	before, database := snapshot(f), rows(f)
+
+	other_root, other_registry, other_directory, other_kind, other_version := seen, seen, seen, seen, seen
+	other_root.root = strings.concatenate({f.env.cwd, "-packages"})
+	other_registry.registry = "other"
+	other_directory.directory = "lib"
+	other_kind.kind = "combined"
+	other_version.version = "1.0.1"
+	unsupplied := seen
+	unsupplied.version = ""
+	for &changed in ([]Observed_Offer{other_root, other_registry, other_directory, other_kind, other_version, unsupplied}) {
+		done := drive(f, {verb = .Install, target = "app"}, observed = &changed)
+		testing.expectf(t, done.code == 1 && done.err == "package: " + OFFER_CHANGED + "\n", "%v: %q", changed, done.err)
+		testing.expectf(t, snapshot(f) == before && rows(f) == database, "%v changed state", changed)
+	}
+	absent := seen
+	absent.name = "missing"
+	done := drive(f, {verb = .Install, target = "missing"}, observed = &absent)
+	testing.expect_value(t, done.err, "package: package not found in offline registry: missing\n")
+
+	// The public operation names the observed package and only installs.
+	for o in ([]Options{{verb = .Install, target = "lib"}, {verb = .Install, target = "app", locked = true}, {verb = .Update, target = "app"}}) {
+		refused := install_observed(o, seen, f.env, {})
+		testing.expect_value(t, refused.err, "package: a guarded install names the observed package\n")
+		testing.expect_value(t, refused.code, 1)
+		outcome_destroy(&refused)
+	}
+
+	// The tree behind an unchanged index row became version 2.
+	manifest := `{"name":"app","version":"2.0.0","workflowDirectory":".","dependencies":["lib"]}`
+	put(t, registry, "app/" + MANIFEST_NAME, manifest)
+	stale := seen
+	done = drive(f, {verb = .Install, target = "app"}, observed = &stale)
+	testing.expect_value(t, done.err, "package: " + OFFER_CHANGED + "\n")
+	testing.expect(t, snapshot(f) == before && rows(f) == database)
+	package_at(t, registry, "app", "app", "1.0.0", `"lib"`)
+
+	kind_swap_case(t, f, seen, before, database)
+
+	// The stable selection installs with its differently versioned dependency.
+	done = drive(f, {verb = .Install, target = "app"}, observed = &stale)
+	testing.expectf(t, done.code == 0 && done.err == "", "guarded install: %s", done.err)
+	lock, problem := read_lockfile(f.env.cwd)
+	testing.expect_value(t, problem, "")
+	app, has_app := find_entry(lock, "app")
+	lib, has_lib := find_entry(lock, "lib")
+	testing.expect(t, has_app && app.version == "1.0.0" && app.registry == "r")
+	testing.expect(t, has_lib && lib.version == "3.1.4")
+}
+
+@(private = "file")
+PLUGIN_MANIFEST :: `{"name":"app","version":"1.0.0","kind":"plugin","workflowDirectory":".","dependencies":["lib"]}`
+
+// The offered package of a registry, swapped to a plugin right after its admission.
+@(private = "file")
+Kind_Swap :: struct {
+	t:                          ^testing.T,
+	registry, app:              string,
+	snapshots, stage_creations: int,
+}
+
+@(private = "file")
+kind_swap_restore :: proc(s: ^Kind_Swap) {
+	package_at(s.t, s.registry, "app", "app", "1.0.0", `"lib"`)
+}
+
+// Captures the workflow and its digest, then a plugin is at that path.
+@(private = "file")
+kind_swap_snapshot :: proc(ctx: rawptr, path: string) -> (Package_Snapshot, string) {
+	s := (^Kind_Swap)(ctx)
+	validated, problem := fake_validate(nil, path)
+	if problem != "" {return {}, problem}
+	info, unread := read_tree(path)
+	if unread != "" {return {}, unread}
+	if path == s.app {
+		s.snapshots += 1
+		put(s.t, s.registry, "app/" + MANIFEST_NAME, PLUGIN_MANIFEST)
+	}
+	return {validated = validated, dependencies = info.dependencies, workflows = info.workflows}, ""
+}
+
+// Code that reads the manifest again is let through to here. The workflow comes
+// back before the copy, so the staged digest matches what was admitted.
+@(private = "file")
+kind_swap_probe :: proc(ctx: rawptr, step: Step, index: int) -> bool {
+	s := (^Kind_Swap)(ctx)
+	if step == .Stage_Create {
+		s.stage_creations += 1
+		kind_swap_restore(s)
+	}
+	return true
+}
+
+// A plugin shown and listed as a plugin is never installed by this workflow store,
+// whatever a later read of its path would say.
+@(private = "file")
+kind_swap_case :: proc(t: ^testing.T, f: ^Fixture, seen: Observed_Offer, before, database: string) {
+	swap := Kind_Swap{t = t, registry = join(f.root, "registry")}
+	swap.app = join(swap.registry, "app")
+	put(t, swap.registry, "registry-index.json", `{"packages":[{"name":"app","directory":"app","version":"1.0.0","kind":"plugin"},{"name":"lib","directory":"lib"}]}`)
+	defer put(t, swap.registry, "registry-index.json", `{"packages":[{"name":"app","directory":"app","version":"1.0.0"},{"name":"lib","directory":"lib"}]}`)
+	defer kind_swap_restore(&swap)
+	services := SERVICES
+	services.ctx, services.snapshot = &swap, kind_swap_snapshot
+	plugin := seen
+	plugin.kind = "plugin"
+	done := drive(f, {verb = .Install, target = "app"}, probe = {&swap, kind_swap_probe}, observed = &plugin, services = services)
+	testing.expectf(t, done.code == 1 && done.err == "package: " + OFFER_CHANGED + "\n", "plugin offer: %d %q", done.code, done.err)
+	testing.expect_value(t, swap.snapshots, 1)
+	testing.expect_value(t, swap.stage_creations, 0)
+	testing.expect(t, snapshot(f) == before && rows(f) == database && !pending(f))
 }

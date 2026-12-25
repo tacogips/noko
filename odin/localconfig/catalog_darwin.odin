@@ -165,10 +165,10 @@ member_open_locked :: proc(s: ^Root_Store, m: ^Catalog_Member, p: ^Profile) -> C
 	return reason
 }
 
-// Read the authoritative state. Only an absent index bootstraps revision zero
-// with the single default member. Every referenced store must be valid.
+// Read the index alone. Only an absent index bootstraps revision zero with the
+// single default member. No member store is opened.
 @(private)
-catalog_load :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
+catalog_read_index :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
 	c := cname(CATALOG_NAME)
 	_, ok, found := named_meta(s.fd, cptr(&c))
 	if !ok {return .IO}
@@ -190,6 +190,13 @@ catalog_load :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
 		if !parse_catalog(buf[:n], out) {return .IO}
 		s.index_inode = m.inode
 	}
+	return .None
+}
+
+// Read the authoritative state. Every referenced store must be valid.
+@(private)
+catalog_load :: proc(s: ^Root_Store, out: ^Catalog) -> Catalog_Reason {
+	if r := catalog_read_index(s, out); r != .None {return r}
 	for i in 0 ..< out.count {
 		p: Profile
 		if r := member_open_locked(s, &out.members[i], &p); r != .None {return r}

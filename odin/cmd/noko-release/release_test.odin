@@ -65,13 +65,32 @@ text_of :: proc(dir, name: string, a: mem.Allocator) -> string {
 	return err == nil ? string(data) : ""
 }
 
-// A new directory only this user can use.
+// How the fixture helpers change the disk, so that a test can record what they
+// attempt. A nil procedure means the real one.
 @(private = "file")
-private_child :: proc(t: ^testing.T, parent, name: string, a: mem.Allocator) -> string {
-	path := strings.concatenate({parent, "/", name}, a) or_else ""
-	err := os.make_directory(path, {.Read_User, .Write_User, .Execute_User})
-	testing.expectf(t, err == nil, "%s: %v", name, err)
-	return path
+Disk :: struct {
+	data:           rawptr,
+	make_directory: proc(data: rawptr, path: string) -> bool,
+	create:         proc(data: rawptr, path: string, content: []u8) -> bool,
+}
+
+// parent/name, refused when either part is empty or the join fails, so that no
+// helper ever works on a path at the filesystem root.
+@(private = "file")
+child_path :: proc(parent, name: string, a: mem.Allocator) -> (string, bool) {
+	if parent == "" || name == "" {return "", false}
+	path, err := strings.concatenate({parent, "/", name}, a)
+	return path, err == nil && len(path) == len(parent) + 1 + len(name)
+}
+
+// A new directory only this user can use. Nothing is attempted after a failure.
+@(private = "file")
+private_child :: proc(parent, name: string, a: mem.Allocator, disk := Disk{}) -> (string, bool) {
+	path, joined := child_path(parent, name, a)
+	if !joined {return "", false}
+	made := disk.make_directory(disk.data, path) if disk.make_directory != nil else os.make_directory(path, {.Read_User, .Write_User, .Execute_User}) == nil
+	if !made {return "", false}
+	return path, true
 }
 
 // The names in `dir`, which shows that no temporary file is left.
@@ -101,6 +120,66 @@ publish_new_and_same :: proc(t: ^testing.T) {
 	testing.expect_value(t, again, Outcome.Unchanged)
 	testing.expect_value(t, text_of(dir, "f", a), "first bytes")
 	testing.expect_value(t, count_entries(t, dir, a), 1)
+	fixture_helpers_stop_at_the_first_failure(t, dir, a)
+}
+
+// Records every change the fixture helpers attempt and lets it fail on demand.
+@(private = "file")
+Recorded :: struct {
+	prefix:              string,
+	makes, creates:      int,
+	outside:             int, // attempts on a path not below prefix
+	fail_make, fail_create: bool,
+}
+
+@(private = "file")
+record_path :: proc(r: ^Recorded, path: string) {
+	if !strings.has_prefix(path, r.prefix) {r.outside += 1}
+}
+
+@(private = "file")
+record_make :: proc(data: rawptr, path: string) -> bool {
+	r := (^Recorded)(data)
+	r.makes += 1
+	record_path(r, path)
+	return !r.fail_make
+}
+
+@(private = "file")
+record_create :: proc(data: rawptr, path: string, content: []u8) -> bool {
+	r := (^Recorded)(data)
+	r.creates += 1
+	record_path(r, path)
+	return !r.fail_create
+}
+
+@(private = "file")
+refuse_join :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Free, .Free_All: return nil, nil
+	}
+	return nil, .Out_Of_Memory
+}
+
+@(private = "file")
+fixture_helpers_stop_at_the_first_failure :: proc(t: ^testing.T, dir: string, a: mem.Allocator) {
+	r := Recorded{prefix = strings.concatenate({dir, "/"}, a) or_else "?"}
+	disk := Disk{&r, record_make, record_create}
+	starved := mem.Allocator{refuse_join, nil}
+
+	// A refused join and an empty parent attempt nothing.
+	_, joined := private_child(dir, "child", starved, disk)
+	testing.expect(t, !joined && !place_programs(dir, "0.1.0", starved, disk))
+	_, rooted := private_child("", "child", a, disk)
+	testing.expect(t, !rooted && !place_programs("", "0.1.0", a, disk))
+	testing.expect(t, r.makes == 0 && r.creates == 0)
+
+	// A refused directory yields no path, and placing into it places nothing.
+	r.fail_make = true
+	path, made := private_child(dir, "child", a, disk)
+	testing.expect(t, !made && path == "")
+	testing.expect(t, !place_programs(path, "0.1.0", a, disk))
+	testing.expect(t, r.makes == 1 && r.creates == 0 && r.outside == 0)
 }
 
 @(test)
@@ -153,17 +232,19 @@ Swap :: struct {
 	called:       int,
 }
 
-// Puts both programs of a fixture variant into bin, as new executable files.
+// Puts both programs of a fixture variant into bin, as new executable files. An
+// existing name is never removed or replaced, and the first failure ends it.
 @(private = "file")
-place_programs :: proc(t: ^testing.T, bin, variant: string, a: mem.Allocator) -> bool {
+place_programs :: proc(bin, variant: string, a: mem.Allocator, disk := Disk{}) -> bool {
 	for program in ([]string{"noko", "noko-storage"}) {
-		source := strings.concatenate({FIXTURES, "/", variant, "/", program}, a) or_else ""
-		target := strings.concatenate({bin, "/", program}, a) or_else ""
+		target, joined := child_path(bin, program, a)
+		if !joined {return false}
+		source, source_err := strings.concatenate({FIXTURES, "/", variant, "/", program}, a)
+		if source_err != nil {return false}
 		data, err := os.read_entire_file(source, a)
-		os.remove(target)
-		if !testing.expectf(t, err == nil && write_new(target, data, {.Read_User, .Write_User, .Execute_User}), "cannot place %s", source) {
-			return false
-		}
+		if err != nil {return false}
+		placed := disk.create(disk.data, target, data) if disk.create != nil else write_new(target, data, {.Read_User, .Write_User, .Execute_User})
+		if !placed {return false}
 	}
 	return true
 }
@@ -202,6 +283,17 @@ swap_after_capture_probes_the_captured_bytes :: proc(t: ^testing.T) {
 	}
 	defer os.remove_all(dir)
 
+	// Placement is exclusive: a name that is taken survives and ends the placement.
+	taken, taken_made := private_child(dir, "taken", a)
+	if !testing.expect(t, taken_made) {
+		return
+	}
+	sentinel, _ := child_path(taken, "noko", a)
+	testing.expect(t, write_new(sentinel, transmute([]u8)string(SENTINEL)))
+	testing.expect(t, !place_programs(taken, "0.1.0", a))
+	testing.expect_value(t, text_of(taken, "noko", a), SENTINEL)
+	testing.expect_value(t, count_entries(t, taken, a), 1)
+
 	Row :: struct {
 		captured, later: string,
 		remove:          bool,
@@ -218,9 +310,9 @@ swap_after_capture_probes_the_captured_bytes :: proc(t: ^testing.T) {
 	for row, i in rows {
 		bin := fmt.aprintf("%s/bin%d", dir, i, allocator = a)
 		out := fmt.aprintf("%s/out%d", dir, i, allocator = a)
-		ws := private_child(t, dir, fmt.aprintf("ws%d", i, allocator = a), a)
-		if !testing.expect(t, os.make_directory(bin) == nil && os.make_directory(out) == nil) ||
-		   !place_programs(t, bin, row.captured, a) {
+		ws, ws_made := private_child(dir, fmt.aprintf("ws%d", i, allocator = a), a)
+		if !testing.expect(t, ws_made && os.make_directory(bin) == nil && os.make_directory(out) == nil) ||
+		   !testing.expect(t, place_programs(bin, row.captured, a)) {
 			return
 		}
 		swap := Swap{bin = bin, variant = row.later, remove = row.remove}
@@ -296,7 +388,7 @@ take_stage_name :: proc(x: ^Interference, stage: string) {
 	x.moved = strings.concatenate({stage, ".moved"}, x.a)
 	testing.expect(x.t, os.rename(stage, x.moved) == nil)
 	testing.expect(x.t, os.make_directory(x.stage) == nil)
-	place_programs(x.t, x.stage, "0.1.0", x.a)
+	testing.expect(x.t, place_programs(x.stage, "0.1.0", x.a))
 	keep_sentinel(x, strings.concatenate({x.stage, "/sentinel"}, x.a), SENTINEL)
 }
 
@@ -354,9 +446,9 @@ a_disturbed_stage_is_refused_and_kept :: proc(t: ^testing.T) {
 		// Before the launch the captured program answers wrongly, so only a
 		// substitute could make the command succeed.
 		variant := "0.2.0" if what == .Stage_Before_Launch else "0.1.0"
-		ws := private_child(t, dir, fmt.aprintf("ws-%v", what, allocator = a), a)
-		if !testing.expect(t, os.make_directory(bin) == nil && os.make_directory(out) == nil) ||
-		   !place_programs(t, bin, variant, a) {
+		ws, ws_made := private_child(dir, fmt.aprintf("ws-%v", what, allocator = a), a)
+		if !testing.expect(t, ws_made && os.make_directory(bin) == nil && os.make_directory(out) == nil) ||
+		   !testing.expect(t, place_programs(bin, variant, a)) {
 			return
 		}
 		x := Interference{what = what, t = t, a = a}
@@ -452,11 +544,11 @@ a_stage_taken_before_it_is_open_is_refused_and_untouched :: proc(t: ^testing.T) 
 		return
 	}
 	defer os.remove_all(dir)
-	bin := private_child(t, dir, "bin", a)
-	out := private_child(t, dir, "out", a)
-	ws := private_child(t, dir, "ws", a)
+	bin, bin_made := private_child(dir, "bin", a)
+	out, out_made := private_child(dir, "out", a)
+	ws, ws_made := private_child(dir, "ws", a)
 	// The wanted version: an adopted directory would let the command succeed.
-	if !place_programs(t, bin, "0.1.0", a) {
+	if !testing.expect(t, bin_made && out_made && ws_made) || !testing.expect(t, place_programs(bin, "0.1.0", a)) {
 		return
 	}
 	decoy_name := fmt.aprintf(".stage.%d", os.get_pid(), allocator = a)
@@ -510,10 +602,10 @@ an_unsafe_workspace_is_refused_before_writing :: proc(t: ^testing.T) {
 		Input,
 	}
 	for kind in Kind {
-		bin := private_child(t, dir, fmt.aprintf("bin-%v", kind, allocator = a), a)
-		out := private_child(t, dir, fmt.aprintf("out-%v", kind, allocator = a), a)
-		good := private_child(t, dir, fmt.aprintf("ws-%v", kind, allocator = a), a)
-		if !place_programs(t, bin, "0.1.0", a) {
+		bin, bin_made := private_child(dir, fmt.aprintf("bin-%v", kind, allocator = a), a)
+		out, out_made := private_child(dir, fmt.aprintf("out-%v", kind, allocator = a), a)
+		good, good_made := private_child(dir, fmt.aprintf("ws-%v", kind, allocator = a), a)
+		if !testing.expect(t, bin_made && out_made && good_made) || !testing.expect(t, place_programs(bin, "0.1.0", a)) {
 			return
 		}
 		ws := ""
@@ -540,5 +632,82 @@ an_unsafe_workspace_is_refused_before_writing :: proc(t: ^testing.T) {
 		testing.expectf(t, count_entries(t, out, a) == 0, "%v: something was published", kind)
 		testing.expectf(t, count_entries(t, good, a) == 0, "%v: something was left", kind)
 		testing.expectf(t, count_entries(t, bin, a) == 2, "%v: the input changed", kind)
+	}
+}
+
+@(private = "file")
+Closes :: struct {
+	failing:          Close_Site,
+	nth:              int, // the call at that site that fails, 0 for none
+	calls:            [Close_Site]int,
+	launches, reaped: int,
+}
+
+@(private = "file")
+fail_close :: proc(data: rawptr, site: Close_Site) -> bool {
+	x := (^Closes)(data)
+	x.calls[site] += 1
+	return site == x.failing && x.calls[site] == x.nth
+}
+
+@(private = "file")
+closes_launched :: proc(data: rawptr, stage: string) {
+	(^Closes)(data).launches += 1
+}
+
+@(private = "file")
+closes_reaped :: proc(data: rawptr) {
+	(^Closes)(data).reaped += 1
+}
+
+// A failed close on matching bytes publishes nothing, is not retried, and every
+// started program is still waited for.
+@(test)
+a_failed_close_publishes_nothing :: proc(t: ^testing.T) {
+	if !testing.expect(t, FIXTURES != "", "build the fixtures and pass -define:RELEASE_FIXTURES=DIR") {
+		return
+	}
+	arena: virtual.Arena
+	defer virtual.arena_destroy(&arena)
+	a := virtual.arena_allocator(&arena)
+	dir := private_directory(t, a)
+	if dir == "" {
+		return
+	}
+	defer os.remove_all(dir)
+
+	Row :: struct {
+		failing:       Close_Site,
+		nth, launches: int,
+	}
+	// Two members are read back before and after each start, so the third
+	// comparison is the first one after a program ran.
+	rows := []Row{{.Compare, 1, 0}, {.Compare, 3, 1}, {.Output, 1, 1}, {.Null, 1, 1}, {.Null, 0, -1}}
+	for row, i in rows {
+		bin, bin_made := private_child(dir, fmt.aprintf("bin%d", i, allocator = a), a)
+		out, out_made := private_child(dir, fmt.aprintf("out%d", i, allocator = a), a)
+		ws, ws_made := private_child(dir, fmt.aprintf("ws%d", i, allocator = a), a)
+		if !testing.expect(t, bin_made && out_made && ws_made) || !testing.expect(t, place_programs(bin, "0.1.0", a)) {
+			return
+		}
+		x := Closes{failing = row.failing, nth = row.nth}
+		args, _, parsed := parse_args({"archive", "--catalog", "packaging/homebrew/units.toml", "--unit", "noko", "--version", "0.1.0", "--bin-dir", bin, "--out-dir", out})
+		testing.expect(t, parsed)
+		args.workspace = ws
+		code := run_archive(args, a, {data = &x, launched = closes_launched, reaped = closes_reaped, close_fails = fail_close})
+		testing.expectf(t, x.reaped == x.launches, "row %d: %d started, %d reaped", i, x.launches, x.reaped)
+		testing.expectf(t, count_entries(t, ws, a) == 0, "row %d: the workspace is not empty", i)
+		if row.nth == 0 {
+			testing.expectf(t, code == EXIT_OK, "row %d: exit %d", i, code)
+			testing.expectf(t, x.launches >= 1, "row %d: nothing was started", i)
+			testing.expectf(t, x.calls[.Null] == x.launches && x.calls[.Output] == x.launches && x.calls[.Compare] == 4 * x.launches, "row %d: %v", i, x.calls)
+			testing.expectf(t, count_entries(t, out, a) == 2, "row %d: entries", i)
+			continue
+		}
+		testing.expectf(t, code == EXIT_FAILED, "row %d: exit %d", i, code)
+		testing.expectf(t, x.launches == row.launches, "row %d: %d started", i, x.launches)
+		// The failed close is the last one at its site.
+		testing.expectf(t, x.calls[row.failing] == row.nth, "row %d: %v", i, x.calls)
+		testing.expectf(t, count_entries(t, out, a) == 0, "row %d: something was published", i)
 	}
 }

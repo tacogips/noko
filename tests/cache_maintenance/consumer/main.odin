@@ -1,6 +1,7 @@
 // Independent public consumer of odin/cache and odin/workflowcache over real
-// private files. "scenarios ROOT" asserts the contracts. "fault-publish ROOT"
-// and "fault-commit ROOT" exit 86 inside a write when built with CACHE_FAULTS.
+// private files. "scenarios ROOT" asserts the contracts. The other modes need a
+// CACHE_FAULTS build: "fault-publish ROOT" and "fault-commit ROOT" exit 86 inside
+// a write, "fault-refusals ROOT" refuses each scratch array in turn.
 package main
 
 import "core:fmt"
@@ -318,6 +319,122 @@ expired_reason :: proc(root: string) {
 	check(result.stats.expired_count == 1 && result.stats.entry_count == 0, "get expires protected rows")
 }
 
+refuse_allocations :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	#partial switch mode {
+	case .Free, .Free_All:
+		return nil, nil
+	}
+	return nil, .Out_Of_Memory
+}
+
+// The seeded row as a healthy read of the unfaulted store sees it.
+unchanged :: proc(store: cache.Store, revision, label: string, loc := #caller_location) {
+	result, err := cache.get(store, "c", "s", {"a"}, NOW, touch = false)
+	defer cache.destroy_result(&result)
+	if err != .None || len(result.results) != 1 {
+		check(false, label, loc)
+		return
+	}
+	item := result.results[0]
+	check(
+		item.key == "a" && item.status == "hit" && item.has_entry && item.entry.payload == `{"value":1}` &&
+		item.entry.revision == revision && !item.entry.protect,
+		label,
+		loc,
+	)
+}
+
+// A refused arena ends put, delete and protect with .Io and an empty result before
+// the store is opened, and the stored row stays as it was.
+arena_refusals :: proc(root: string) {
+	store := subdir(root, "arena")
+	revision, seeded := store_rows(store, "c", "s", {entry("a")})
+	check(seeded == .None && revision != "", "seed row")
+	before := state(store, "c", "s", {"a"})
+
+	starved := mem.Allocator{refuse_allocations, nil}
+	result, err := cache.put(store, "c", "s", {entry("a", 2)}, NOW, allocator = starved)
+	check(err == .Io && result.arena == nil && result.results == nil, "put without an arena")
+	cache.destroy_result(&result)
+	unchanged(store, revision, "the row after a put without an arena")
+	result, err = cache.delete_entries(store, "c", "s", {{"a", revision}}, NOW, starved)
+	check(err == .Io && result.arena == nil && result.results == nil, "delete without an arena")
+	cache.destroy_result(&result)
+	unchanged(store, revision, "the row after a delete without an arena")
+	result, err = cache.protect(store, "c", "s", {{"a", revision, true}}, NOW, starved)
+	check(err == .Io && result.arena == nil && result.results == nil, "protect without an arena")
+	cache.destroy_result(&result)
+	unchanged(store, revision, "the row after a protect without an arena")
+	check(state(store, "c", "s", {"a"}) == before, "refused operations changed the row")
+}
+
+// A refused scratch array ends put, delete and protect the same way. Needs the
+// fault hooks of a CACHE_FAULTS build: without them every operation succeeds and
+// these checks fail.
+array_refusals :: proc(root: string) {
+	store := subdir(root, "scratch")
+	revision, seeded := store_rows(store, "c", "s", {entry("a")})
+	check(seeded == .None && revision != "", "seed row")
+	before := state(store, "c", "s", {"a"})
+
+	for point in ([]cache.Fault{.Refuse_First_Array, .Refuse_Second_Array}) {
+		faulty := store
+		faulty.fault = point
+		result, err := cache.put(faulty, "c", "s", {entry("a", 2)}, NOW)
+		check(err == .Io && result.arena == nil && result.results == nil, "put with a refused array")
+		cache.destroy_result(&result)
+		unchanged(store, revision, "the row after a refused put")
+		result, err = cache.delete_entries(faulty, "c", "s", {{"a", revision}}, NOW)
+		check(err == .Io && result.arena == nil && result.deleted_count == 0, "delete with a refused array")
+		cache.destroy_result(&result)
+		unchanged(store, revision, "the row after a refused delete")
+		result, err = cache.protect(faulty, "c", "s", {{"a", revision, true}}, NOW)
+		check(err == .Io && result.arena == nil && result.results == nil, "protect with a refused array")
+		cache.destroy_result(&result)
+		unchanged(store, revision, "the row after a refused protect")
+	}
+	check(state(store, "c", "s", {"a"}) == before, "refused operations changed the row")
+
+	// Healthy controls.
+	replaced, put_err := store_rows(store, "c", "s", {entry("a", 2)})
+	check(put_err == .None && replaced != revision, "healthy put")
+	removed, delete_err := cache.delete_entries(store, "c", "s", {{"a", replaced}}, NOW)
+	check(delete_err == .None && removed.deleted_count == 1, "healthy delete")
+	cache.destroy_result(&removed)
+}
+
+// Every typed decoder returns nothing for a refused result array and its exact
+// contents otherwise, without touching a store.
+decoder_refusals :: proc() {
+	// Parsed values and decoded results live in temporary memory, so none of them leaks.
+	context.allocator = context.temp_allocator
+	starved := mem.Allocator{refuse_allocations, nil}
+	keys, keys_ok := policy.parse(`["a","b"]`)
+	puts, puts_ok := policy.parse(`[{"key":"a","fetchedAt":"t","payload":1,"protectFromEviction":true}]`)
+	refs, refs_ok := policy.parse(`[{"key":"a","revision":"r"}]`)
+	guards, guards_ok := policy.parse(`[{"key":"a","revision":"r","protectFromEviction":true}]`)
+	check(keys_ok && puts_ok && refs_ok && guards_ok, "decoder inputs parse")
+	{
+		context.allocator = starved
+		names, names_ok := cache.decode_keys(keys)
+		check(!names_ok && names == nil, "keys refused")
+		entries, entries_ok := cache.decode_puts(puts)
+		check(!entries_ok && entries == nil, "puts refused")
+		references, references_ok := cache.decode_references(refs)
+		check(!references_ok && references == nil, "references refused")
+		protections, protections_ok := cache.decode_protections(guards)
+		check(!protections_ok && protections == nil, "protections refused")
+	}
+	names, names_ok := cache.decode_keys(keys)
+	check(names_ok && len(names) == 2 && names[0] == "a" && names[1] == "b", "keys decoded")
+	entries, entries_ok := cache.decode_puts(puts)
+	check(entries_ok && len(entries) == 1 && entries[0].key == "a" && entries[0].fetched_at == "t" && entries[0].payload == "1" && entries[0].protect, "puts decoded")
+	references, references_ok := cache.decode_references(refs)
+	check(references_ok && len(references) == 1 && references[0] == cache.Reference{"a", "r"}, "references decoded")
+	protections, protections_ok := cache.decode_protections(guards)
+	check(protections_ok && len(protections) == 1 && protections[0] == cache.Protection{"a", "r", true}, "protections decoded")
+}
+
 // The CLI checks read these stores under the real clock, so fault rows use it.
 current :: proc(key: string) -> (row: cache.Put, now: i64) {
 	now = time.to_unix_nanoseconds(time.now()) / 1_000_000
@@ -353,25 +470,36 @@ main :: proc() {
 		}
 		fault(root, .Before_Commit)
 	}
-	if mode != "scenarios" {
+	refusals := mode == "fault-refusals"
+	if mode != "scenarios" && !refusals {
 		os.exit(2)
+	}
+	if refusals && !cache.CACHE_FAULTS {
+		fmt.eprintln("fault-refusals needs a CACHE_FAULTS build")
+		os.exit(1)
 	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, context.allocator)
 	context.allocator = mem.tracking_allocator(&track)
-	golden(root)
-	rollback(root)
-	eviction(root)
-	exchange(root)
-	maintenance(root)
-	workflows(root)
-	lifecycle(root)
-	expired_reason(root)
+	if refusals {
+		array_refusals(root)
+	} else {
+		golden(root)
+		rollback(root)
+		eviction(root)
+		exchange(root)
+		maintenance(root)
+		workflows(root)
+		lifecycle(root)
+		expired_reason(root)
+		arena_refusals(root)
+		decoder_refusals()
+	}
 	for _, leak in track.allocation_map {
 		fmt.eprintln("leak", leak.location, leak.size)
 	}
 	if failures != 0 || len(track.allocation_map) != 0 || len(track.bad_free_array) != 0 {
 		os.exit(1)
 	}
-	fmt.println("cache consumer ok")
+	fmt.println("cache refusals ok" if refusals else "cache consumer ok")
 }

@@ -6,6 +6,7 @@ part compiles the real Noko once and delivers it to two isolated consumers.
 Contract: docs/migration/noko-speed-build-ownership.md.
 """
 
+import contextlib
 import errno
 import hashlib
 import json
@@ -475,6 +476,178 @@ def acquisition_failures(scratch):
     finally:
         os.killpg = killpg
     require(not signalled, f"a reaped identity was signalled {signalled}")
+    watchdog_failures(scratch)
+
+
+@contextlib.contextmanager
+def broken_watchdog(mode):
+    """Make every watchdog fail one way and record what the owner did about it.
+
+    early   the watchdog leaves before it can be stood down
+    status  it is stood down and then exits nonzero
+    write   the stand-down itself is refused
+    """
+    real = (os.fork, os.write, os.waitpid, os.killpg, os._exit)
+    fork, write, waitpid, killpg, leave = real
+    seen = {"watchdogs": [], "waited": [], "groups": []}
+
+    def split():
+        gate, held = os.pipe()
+        pid = fork()
+        if pid == 0:
+            if mode == "early":
+                # Every descriptor closes in ascending order, the sync pipe last.
+                os.closerange(3, held + 1)
+                leave(0)
+            if mode == "status":
+                os._exit = lambda _status: leave(3)
+            os.close(gate)
+            os.close(held)
+            return 0
+        os.close(held)
+        if mode == "early":
+            os.read(gate, 1)
+        os.close(gate)
+        seen["watchdogs"].append(pid)
+        return pid
+
+    def refuse(descriptor, data):
+        if mode == "write" and data == b".":
+            raise OSError(errno.EIO, "forced stand-down failure")
+        return write(descriptor, data)
+
+    def wait(pid, options):
+        found = waitpid(pid, options)
+        if pid in seen["watchdogs"]:
+            seen["waited"].append(pid)
+        return found
+
+    def group(number, value):
+        seen["groups"].append((number, value))
+        return killpg(number, value)
+
+    os.fork, os.write, os.waitpid, os.killpg = split, refuse, wait, group
+    try:
+        yield seen
+    finally:
+        os.fork, os.write, os.waitpid, os.killpg = fork, write, waitpid, killpg
+
+
+def reaped_identity_is_not_signalled():
+    """After the compiler is reaped, neither the owner nor the watchdog signals its group.
+
+    The group signal is only recorded, never sent. The owner records in a list; the
+    watchdog is another process and records through a pipe it inherits.
+    """
+    fork, write, waitpid, leave = os.fork, os.write, os.waitpid, os._exit
+    owner = os.getpid()
+    owned, waits = [], []
+    descriptors = sorted(os.listdir("/dev/fd"))
+    reader, recorded = os.pipe()
+
+    def record(number, value):
+        if os.getpid() == owner:
+            owned.append((number, value))
+        else:
+            write(recorded, b"k")
+
+    def drain():
+        found = b""
+        with contextlib.suppress(BlockingIOError):
+            while True:
+                part = os.read(reader, 64)
+                if not part:
+                    break
+                found += part
+        return found
+
+    try:
+        os.set_blocking(reader, False)
+        # The recorder can see a call made by a forked child.
+        with broken_watchdog("write"):
+            os.killpg = record
+            pid = fork()
+            if pid == 0:
+                os.killpg(os.getpid(), signal.SIGKILL)
+                leave(0)
+            waitpid(pid, 0)
+        require(drain() == b"k" and not owned, "the recorder missed a call in a child")
+
+        with broken_watchdog("write") as seen:
+            os.killpg = record
+            counted = os.waitpid
+
+            def count(pid, options):
+                waits.append(pid)
+                return counted(pid, options)
+
+            os.waitpid = count
+            said = raises(OSError, lambda: artifact.supervise(["/usr/bin/true"]), "reaped: watchdog")
+        require("not stood down" in said, f"reaped: {said}")
+        require(len(seen["watchdogs"]) == 1 and seen["waited"] == seen["watchdogs"], f"reaped: waits {seen}")
+        require(len(waits) == 2 and len(set(waits)) == 2, f"reaped: each owned child is waited once {waits}")
+        # The watchdog is reaped, so everything it recorded is in the pipe.
+        os.close(recorded)
+        recorded = None
+        require(not owned, f"the owner signalled a reaped identity {owned}")
+        require(drain() == b"", "the watchdog signalled a reaped identity")
+    finally:
+        os.close(reader)
+        if recorded is not None:
+            os.close(recorded)
+    require(sorted(os.listdir("/dev/fd")) == descriptors, "reaped: descriptors are not balanced")
+
+
+def watchdog_failures(scratch):
+    """A watchdog that fails fails the run, is reaped once and publishes nothing."""
+    numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+    handlers = [signal.getsignal(n) for n in numbers]
+    expected = {"early": "not stood down", "status": "watchdog failed", "write": "not stood down"}
+    for mode, words in expected.items():
+        descriptors = sorted(os.listdir("/dev/fd"))
+        with broken_watchdog(mode) as seen:
+            said = raises(OSError, lambda: artifact.supervise(["/usr/bin/true"]), f"{mode}: watchdog")
+        require(words in said, f"{mode}: {said}")
+        require(len(seen["watchdogs"]) == 1 and seen["waited"] == seen["watchdogs"], f"{mode}: waits {seen}")
+        require(sorted(os.listdir("/dev/fd")) == descriptors, f"{mode}: descriptors are not balanced")
+        require([signal.getsignal(n) for n in numbers] == handlers, f"{mode}: handlers are not restored")
+
+        fixture = Fixture(scratch, f"watchdog-{mode}")
+        output = fixture.base / "out"
+        with fixture.session() as (state, environment, _):
+            with broken_watchdog(mode):
+                raises(OSError, lambda: fixture.acquire(environment, output), f"{mode}: a build")
+            require(not (state / artifact.PUBLISHED).exists(), f"{mode}: a failed watchdog published")
+
+    reaped_identity_is_not_signalled()
+
+    # A setup refusal together with a failed stand-down: the refusal is the one raised.
+    refusal = OSError(errno.EAGAIN, "forced handler failure")
+    install = signal.signal
+    refused = []
+
+    def handle(number, handler):
+        if number == signal.SIGTERM and not refused:
+            refused.append(number)
+            raise refusal
+        return install(number, handler)
+
+    sleeper = [sys.executable, "-IB", "-c", "import time; time.sleep(600)"]
+    with broken_watchdog("write") as seen:
+        signal.signal = handle
+        try:
+            artifact.supervise(sleeper)
+            raised = None
+        except OSError as error:
+            raised = error
+        finally:
+            signal.signal = install
+    require(raised is refusal, f"the setup refusal was replaced by {raised!r}")
+    require(seen["waited"] == seen["watchdogs"] and len(seen["waited"]) == 1, f"both: waits {seen}")
+    require([value for _, value in seen["groups"]] == [signal.SIGKILL], f"both: signals {seen['groups']}")
+    require([signal.getsignal(n) for n in numbers] == handlers, "both: handlers are not restored")
+
+    require(artifact.supervise(["sh", "-c", "exit 0"]) == (0, b""), "a healthy run after the failures")
 
 
 def exact_compiler_argv(scratch):

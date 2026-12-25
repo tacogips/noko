@@ -198,6 +198,22 @@ start :: proc(allocator: mem.Allocator) -> (^Arena, mem.Allocator) {
 	return arena, arena_allocator(arena)
 }
 
+// One per-operation scratch array, checked before it is indexed. The arrays share
+// arena blocks, so fault builds name the array to refuse.
+@(private)
+scratch_array :: proc(store: Store, $T: typeid, count: int, point: Fault) -> (out: []T, ok: bool) {
+	when CACHE_FAULTS {
+		if store.fault == point {
+			return nil, false
+		}
+	}
+	made, err := make([]T, count)
+	if err != nil || len(made) != count {
+		return nil, false
+	}
+	return made, true
+}
+
 // ---- reference snapshots
 
 @(private)
@@ -341,6 +357,9 @@ configure :: proc(store: Store, id: string, limits: Policy, now_ms: i64, allocat
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_policy(store, id, limits, now_ms, &result)
@@ -355,6 +374,9 @@ prune :: proc(store: Store, id: string, now_ms: i64, allocator := context.alloca
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_policy(store, id, nil, now_ms, &result)
@@ -474,7 +496,10 @@ apply_put :: proc(db: rawptr, scope: string, prepared: []Prepared, now_ms: i64, 
 
 @(private)
 run_put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, references: Maybe(string), skip_newer: bool, out: ^Result) -> Error {
-	names := make([]string, len(entries))
+	names, named := scratch_array(store, string, len(entries), .Refuse_First_Array)
+	if !named {
+		return .Io
+	}
 	for entry, i in entries {
 		names[i] = entry.key
 	}
@@ -485,7 +510,10 @@ run_put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, re
 	if text, ok := references.?; ok {
 		refs = collect_references(text, scope) or_return
 	}
-	prepared := make([]Prepared, len(entries))
+	prepared, held := scratch_array(store, Prepared, len(entries), .Refuse_Second_Array)
+	if !held {
+		return .Io
+	}
 	for entry, i in entries {
 		prepared[i] = prepare_put(entry) or_return
 	}
@@ -500,6 +528,9 @@ put :: proc(store: Store, id, scope: string, entries: []Put, now_ms: i64, refere
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_put(store, id, scope, entries, now_ms, references, skip_newer, &result)
@@ -543,6 +574,9 @@ keys :: proc(store: Store, id, scope: string, limit := 1000, allocator := contex
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_keys(store, id, scope, limit, &result)
@@ -604,6 +638,9 @@ get :: proc(store: Store, id, scope: string, wanted: []string, now_ms: i64, max_
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_get(store, id, scope, wanted, now_ms, max_bytes, touch, &result)
@@ -649,8 +686,11 @@ valid_revisions :: proc(scope: string, names, revisions: []string) -> bool {
 
 @(private)
 run_delete :: proc(store: Store, id, scope: string, entries: []Reference, now_ms: i64, out: ^Result) -> Error {
-	names := make([]string, len(entries))
-	revisions := make([]string, len(entries))
+	names, named := scratch_array(store, string, len(entries), .Refuse_First_Array)
+	revisions, held := scratch_array(store, string, len(entries), .Refuse_Second_Array)
+	if !named || !held {
+		return .Io
+	}
 	for entry, i in entries {
 		names[i] = entry.key
 		revisions[i] = entry.revision
@@ -669,6 +709,9 @@ delete_entries :: proc(store: Store, id, scope: string, entries: []Reference, no
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_delete(store, id, scope, entries, now_ms, &result)
@@ -704,8 +747,11 @@ apply_protect :: proc(db: rawptr, scope: string, entries: []Protection, now_ms: 
 
 @(private)
 run_protect :: proc(store: Store, id, scope: string, entries: []Protection, now_ms: i64, out: ^Result) -> Error {
-	names := make([]string, len(entries))
-	revisions := make([]string, len(entries))
+	names, named := scratch_array(store, string, len(entries), .Refuse_First_Array)
+	revisions, held := scratch_array(store, string, len(entries), .Refuse_Second_Array)
+	if !named || !held {
+		return .Io
+	}
 	for entry, i in entries {
 		names[i] = entry.key
 		revisions[i] = entry.revision
@@ -723,6 +769,9 @@ protect :: proc(store: Store, id, scope: string, entries: []Protection, now_ms: 
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_protect(store, id, scope, entries, now_ms, &result)
@@ -760,6 +809,9 @@ reconcile :: proc(store: Store, id, scope, snapshot: string, now_ms: i64, alloca
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_reconcile(store, id, scope, snapshot, now_ms, &result)
@@ -828,6 +880,9 @@ exchange :: proc(store: Store, id, scope: string, entry: Put, expected: Maybe(st
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	defer arena_destroy(arena)
 	context.allocator = scratch
 	err = run_exchange(store, id, scope, entry, expected, now_ms, max_output, &revision)

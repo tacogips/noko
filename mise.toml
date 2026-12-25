@@ -3901,7 +3901,7 @@ for name in parse_generation catalog_load; do
 done
 odin build odin/localconfig/profiles_replay $check_plain -vet -out:"$work/profiles-replay"
 mkdir -p "$work/profiles-mutants"
-for mutant in drop_revision_fence drop_profile_fence skip_same_name_increment accept_active_removal exceed_capacity; do
+for mutant in drop_revision_fence drop_profile_fence skip_same_name_increment accept_active_removal exceed_capacity drop_generation_fence; do
   odin build odin/localconfig/profiles_replay $check_plain -define:LOCALCONFIG_CATALOG_MUTANT="$mutant" -out:"$work/profiles-mutants/$mutant"
 done
 python -B tests/configuration_profiles/replay_check.py "$work/profiles-replay" "$work/profiles-mutants" "$work/profiles-replay-run"

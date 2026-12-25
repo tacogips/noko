@@ -90,6 +90,9 @@ maintain :: proc(store: Store, ids: []string, now_ms, duration_ns: i64, clock :=
 		return {}, .Invalid
 	}
 	arena, scratch := start(allocator)
+	if arena == nil {
+		return {}, .Io
+	}
 	result.arena = arena
 	context.allocator = scratch
 	err = run_maintenance(store, ids, now_ms, duration_ns, clock, &result)

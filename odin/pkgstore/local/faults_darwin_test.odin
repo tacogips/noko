@@ -34,7 +34,7 @@ Fixture :: struct {
 	seed_digest:        string,
 }
 
-@(private = "file")
+@(private)
 fake_validate :: proc(ctx: rawptr, path: string) -> (Validated, string) {
 	manifest, problem := read_manifest(path)
 	if problem != "" {return {}, problem}
@@ -47,7 +47,7 @@ fake_validate :: proc(ctx: rawptr, path: string) -> (Validated, string) {
 @(private = "file")
 fake_verify :: proc(ctx: rawptr, scope: string) -> string {return ""}
 
-@(private = "file")
+@(private)
 SERVICES :: Services{validate = fake_validate, verify_scope = fake_verify}
 
 // Writes or replaces one file below root, creating its folders.
@@ -107,14 +107,14 @@ Driven :: struct {
 }
 
 @(private)
-drive :: proc(f: ^Fixture, o: Options, refuse_at := 0, probe: Probe = {}, receipt_limit := 0) -> (d: Driven) {
+drive :: proc(f: ^Fixture, o: Options, refuse_at := 0, probe: Probe = {}, receipt_limit := 0, observed: ^Observed_Offer = nil, services := SERVICES) -> (d: Driven) {
 	outer := context.allocator
 	arena: vmem.Arena
 	if vmem.arena_init_growing(&arena) != nil {return {code = 99}}
 	defer vmem.arena_destroy(&arena)
 	context.allocator = vmem.arena_allocator(&arena)
 	context.temp_allocator = context.allocator
-	w := Work{env = f.env, services = SERVICES, probe = probe, receipt_limit = receipt_limit}
+	w := Work{env = f.env, services = services, probe = probe, receipt_limit = receipt_limit, observed = observed}
 	w.strict.refuse_at = refuse_at
 	code, out, err := execute(&w, o)
 	hit := refuse_at > 0 && w.strict.calls >= refuse_at

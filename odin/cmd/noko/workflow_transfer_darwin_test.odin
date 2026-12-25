@@ -2,6 +2,8 @@
 #+build darwin
 package main
 
+import "core:c"
+import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
 import "core:os"
@@ -114,4 +116,95 @@ workflow_export_refuses_before_placement :: proc(t: ^testing.T) {
 	output, diagnostic := workflow_export_reply(catalog.Verified_Root{}, "", SOURCE, {id = "demo"}, virtual.arena_allocator(&arena))
 	testing.expect_value(t, diagnostic, "")
 	testing.expect_value(t, output, PRETTY + "\n")
+
+	refused_import_arrays_change_nothing(t, directory)
+}
+
+@(private = "file")
+IMPORT_SOURCE :: `{"format":"noko-local-v1","id":"demo","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"one"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
+
+// Refuses the make at `refuse` among those of workflow_import_run: the entries,
+// then the records.
+@(private = "file")
+Array_Fail :: struct {
+	backing:      mem.Allocator,
+	seen, refuse: int,
+}
+
+@(private = "file")
+array_fail_proc :: proc(
+	data: rawptr,
+	mode: mem.Allocator_Mode,
+	size, alignment: int,
+	old_memory: rawptr,
+	old_size: int,
+	loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	self := (^Array_Fail)(data)
+	if mode == .Alloc && loc.procedure == "workflow_import_run" {
+		self.seen += 1
+		if self.seen - 1 == self.refuse {return nil, .Out_Of_Memory}
+	}
+	return self.backing.procedure(self.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The import reads HOME and writes to the process descriptors, so each case runs
+// in a child with its own HOME and private output files. A refused array leaves
+// that HOME without any catalog. The last case is the healthy control.
+@(private = "file")
+refused_import_arrays_change_nothing :: proc(t: ^testing.T, directory: string) {
+	source := strings.concatenate({directory, "/demo.json"}, context.temp_allocator)
+	if !testing.expect(t, os.write_entire_file(source, IMPORT_SOURCE) == nil) {return}
+	for refuse, i in ([?]int{0, 1, -1}) {
+		home := fmt.tprintf("%s/home-%d", directory, i)
+		if !testing.expect(t, os.make_directory(home) == nil) {return}
+		out_path := fmt.tprintf("%s/out-%d", directory, i)
+		err_path := fmt.tprintf("%s/err-%d", directory, i)
+		mode := transmute(posix.mode_t)u16(0o600)
+		out := posix.open(strings.clone_to_cstring(out_path, context.temp_allocator), {.WRONLY, .CREAT, .TRUNC}, mode)
+		err := posix.open(strings.clone_to_cstring(err_path, context.temp_allocator), {.WRONLY, .CREAT, .TRUNC}, mode)
+		if !testing.expect(t, out >= 0 && err >= 0) {return}
+		home_text := strings.clone_to_cstring(home, context.temp_allocator)
+
+		pid := posix.fork()
+		if !testing.expect(t, pid >= 0) {return}
+		if pid == 0 {
+			if posix.dup2(out, 1) < 0 || posix.dup2(err, 2) < 0 || posix.setenv("HOME", home_text, true) != .OK {
+				posix._exit(126)
+			}
+			for name in ([?]cstring{
+				"NOKO_CATALOG_CONFIG", "NOKO_CATALOG_CONFIG_FD", "NOKO_CATALOG_STORE",
+				"NOKO_CATALOG_STORE_FD", "NOKO_CATALOG_PROJECT", "NOKO_CATALOG_PROJECT_FD",
+			}) {
+				_ = posix.unsetenv(name)
+			}
+			paths := [1]string{source}
+			fail := Array_Fail{backing = context.temp_allocator, refuse = refuse}
+			code := workflow_import_run(
+				{verb = .Import, paths = paths[:], output = .Json},
+				mem.Allocator{procedure = array_fail_proc, data = &fail},
+			)
+			posix._exit(c.int(code))
+		}
+		status: c.int
+		testing.expect_value(t, posix.waitpid(pid, &status, {}), pid)
+		posix.close(out)
+		posix.close(err)
+		testing.expect(t, posix.WIFEXITED(status))
+
+		printed, printed_error := os.read_entire_file(out_path, context.temp_allocator)
+		said, said_error := os.read_entire_file(err_path, context.temp_allocator)
+		if !testing.expect(t, printed_error == nil && said_error == nil) {return}
+		stored := os.exists(fmt.tprintf("%s/.noko", home))
+		if refuse < 0 {
+			testing.expectf(t, posix.WEXITSTATUS(status) == 0, "control: %s", string(said))
+			testing.expect(t, strings.contains(string(printed), `"demo"`))
+			testing.expect(t, stored)
+		} else {
+			testing.expect_value(t, posix.WEXITSTATUS(status), 1)
+			testing.expect_value(t, string(printed), "")
+			testing.expect_value(t, string(said), "cannot hold the import sources\n")
+			testing.expectf(t, !stored, "refusal %d opened a catalog", refuse)
+		}
+	}
 }

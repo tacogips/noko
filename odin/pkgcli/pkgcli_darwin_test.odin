@@ -179,6 +179,7 @@ the_boundary_owns_its_result :: proc(t: ^testing.T) {
 	testing.expect_value(t, starved.code, 1)
 	testing.expect_value(t, starved.out, "")
 	snapshot_cases(t)
+	offer_cases(t)
 }
 
 // A definition replaced after it was framed, under the same id.
@@ -428,4 +429,101 @@ refused_scratch_cases :: proc(t: ^testing.T) {
 		testing.expectf(t, refused == SNAPSHOT_MEMORY, "%s: %q", c.name, refused)
 		testing.expectf(t, s.name == "" && s.digest == "" && s.workflows == nil && s.dependencies == nil, "%s: partial snapshot", c.name)
 	}
+}
+
+// One registry `r` whose ID names two local roots: the configured path and the
+// sibling folder of the configuration root.
+@(private = "file")
+write_index :: proc(t: ^testing.T, root, version, kind: string) -> bool {
+	dir, found := open_dir(root)
+	if !testing.expect(t, found == .Found) {return false}
+	defer close_fd(dir)
+	posix.unlinkat(posix.FD(dir), "registry-index.json", {})
+	text := strings.concatenate({
+		`{"packages":[{"name":"aaa","directory":"packages/aaa","version":"1.0.0"},`,
+		`{"name":"fixture","directory":"packages/fixture","version":"`, version, `"`, kind, `}]}`,
+	})
+	_, wrote := create_file(dir, "registry-index.json", text)
+	return testing.expect(t, wrote)
+}
+
+// The offer lookup reports the same identity every time, never picks between two
+// roots, also past the display limit, owns its texts and leaves search alone.
+@(private = "file")
+offer_cases :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	if !testing.expect(t, vmem.arena_init_growing(&arena) == nil) {return}
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	context.temp_allocator = context.allocator
+	temporary := string(posix.getenv("TMPDIR"))
+	if temporary == "" {temporary = DEFAULT_TEMPORARY}
+	base, resolved := real_path(temporary)
+	if !testing.expect(t, resolved) {return}
+	pattern := join(base, "pkgcli-offer-test.XXXXXXXX")
+	buffer := make([]u8, len(pattern) + 1)
+	copy(buffer, pattern)
+	if !testing.expect(t, posix.mkdtemp(raw_data(buffer)) != nil) {return}
+	folder := string(buffer[:len(pattern)])
+	defer remove_package(folder)
+	cwd, home := join(folder, "project"), join(folder, "home")
+	first_root, second_root := join(cwd, "a"), join(folder, "project-packages")
+	config := join(cwd, ".noko")
+	packages := join(config, "workflow-packages")
+	for directory in ([]string{cwd, home, config, packages, first_root}) {
+		if !testing.expect(t, posix.mkdir(cstr(directory), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	}
+	dir, opened := open_dir(packages)
+	if !testing.expect(t, opened == .Found) {return}
+	_, wrote := create_file(dir, "registries.json", `{"registries":[{"id":"r","url":"https://github.com/o/r","localPath":"a"}]}`)
+	close_fd(dir)
+	if !testing.expect(t, wrote) || !write_index(t, first_root, "1.0.0", "") {return}
+
+	query := Offer_Query{name = "fixture"}
+	wanted := Offer{"r", first_root, "packages/fixture", "workflow", "fixture", "1.0.0"}
+	for _ in 0 ..< 2 {
+		offer, status := find_offer(query, cwd, home, context.allocator)
+		testing.expect_value(t, status, Offer_Status.Found)
+		testing.expect_value(t, offer, wanted)
+		offer_destroy(&offer, context.allocator)
+	}
+	_, status := find_offer({name = "fixture", version = "2.0.0"}, cwd, home, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Missing)
+	_, status = find_offer({name = "absent"}, cwd, home, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Missing)
+
+	// Every refused copy refuses the whole offer.
+	for k in 1 ..= 7 {
+		state := Nth_Refusal{backing = context.allocator, refuse_at = k}
+		offer, result := find_offer(query, cwd, home, mem.Allocator{refuse_nth, &state})
+		if k <= 6 {
+			testing.expect_value(t, result, Offer_Status.Memory)
+			testing.expect_value(t, offer, Offer{})
+		} else {
+			testing.expect_value(t, result, Offer_Status.Found)
+			testing.expect_value(t, offer, wanted)
+		}
+	}
+
+	// A second root with the same ID, directory, name and version.
+	if !testing.expect(t, posix.mkdir(cstr(second_root), transmute(posix.mode_t)u16(0o700)) == .OK) {return}
+	if !write_index(t, second_root, "1.0.0", "") {return}
+	shown := run({"search", "--limit", "1", "--output", "json"}, cwd, home, context.allocator)
+	testing.expect_value(t, shown.code, 0)
+	testing.expect_value(t, strings.count(shown.out, `"name"`), 1)
+	testing.expect(t, strings.contains(shown.out, "aaa") && !strings.contains(shown.out, "fixture"), shown.out)
+	all := run({"search", "fixture", "--output", "json"}, cwd, home, context.allocator)
+	testing.expect_value(t, strings.count(all.out, `"name"`), 1)
+	_, status = find_offer(query, cwd, home, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Ambiguous)
+	after := run({"search", "fixture", "--output", "json"}, cwd, home, context.allocator)
+	testing.expect_value(t, after.out, all.out)
+
+	// A supplied version tells them apart, and the kind is normalized.
+	if !write_index(t, second_root, "2.0.0", `,"kind":"node-addon"`) {return}
+	_, status = find_offer(query, cwd, home, context.allocator)
+	testing.expect_value(t, status, Offer_Status.Ambiguous)
+	offer, found := find_offer({name = "fixture", version = "2.0.0"}, cwd, home, context.allocator)
+	testing.expect_value(t, found, Offer_Status.Found)
+	testing.expect_value(t, offer, Offer{"r", second_root, "packages/fixture", "plugin", "fixture", "2.0.0"})
 }
