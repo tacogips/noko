@@ -105,17 +105,6 @@ store_text :: proc(err: store.Error) -> string {
 	return "mesh store io failed"
 }
 
-// The enrolled main peer that queued records are addressed to, if any.
-@(private)
-main_peer :: proc(list: ^store.Peer_List) -> string {
-	for peer in list.rows {
-		if peer.role == .Main {
-			return peer.env_id
-		}
-	}
-	return ""
-}
-
 @(private)
 error_reply :: proc(status: int, text: string) -> Reply {
 	return {status, fmt.tprintf("{{\"error\":\"%s\"}}", text)}
@@ -159,12 +148,11 @@ respond :: proc(s: ^Server, method, path: string, body: []u8) -> Reply {
 		if !ok {
 			return error_reply(400, "invalid sub task")
 		}
-		peers, perr := store.read_peers(s.root)
-		if perr != .None {
-			return store_reply(perr)
+		target, terr := result_target(s.root)
+		if terr != .None {
+			return store_reply(terr)
 		}
-		defer store.peers_destroy(&peers)
-		outcome, err := admit_task(s.root, task, main_peer(&peers), time.to_unix_seconds(time.now()))
+		outcome, err := admit_task(s.root, task, target, time.to_unix_seconds(time.now()))
 		if err != .None {
 			return store_reply(err)
 		}

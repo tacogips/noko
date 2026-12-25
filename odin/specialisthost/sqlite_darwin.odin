@@ -35,6 +35,24 @@ foreign sqlite {
 	sqlite3_changes :: proc "c" (db: rawptr) -> i32 ---
 }
 
+when ODIN_TEST {
+	foreign sqlite {
+		@(private)
+		sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+	}
+	// Virtual machine steps of every statement this thread finished. No product
+	// build has it.
+	@(private, thread_local)
+	vm_steps: int
+}
+
+@(private)
+finalize :: proc(stmt: rawptr) -> i32 {
+	// SQLITE_STMTSTATUS_VM_STEP
+	when ODIN_TEST {vm_steps += int(sqlite3_stmt_status(stmt, 4, 0))}
+	return sqlite3_finalize(stmt)
+}
+
 @(private) SQLITE_OK :: 0
 @(private) SQLITE_ROW :: 100
 @(private) SQLITE_DONE :: 101
@@ -45,7 +63,13 @@ Value :: union {
 	i64,
 	string,
 	[]u8,
+	Stamp,
 }
+
+// One UTC time as "YYYY-MM-DDTHH:MM:SSZ". A value, so that no allocation can
+// leave a time short.
+@(private)
+Stamp :: distinct [20]u8
 
 // A nil pointer would bind NULL, so empty values point at a static byte.
 @(private)
@@ -71,6 +95,10 @@ prepare :: proc(db: rawptr, sql: cstring, args: []Value) -> (stmt: rawptr, ok: b
 		case []u8:
 			data := rawptr(raw_data(v)) if len(v) > 0 else rawptr(&EMPTY[0])
 			rc = sqlite3_bind_blob(stmt, index, data, i32(len(v)), transient)
+		case Stamp:
+			// SQLite copies before the call returns.
+			local := v
+			rc = sqlite3_bind_text(stmt, index, &local[0], len(local), transient)
 		}
 		if rc != SQLITE_OK {
 			_ = sqlite3_finalize(stmt)
@@ -88,7 +116,7 @@ execute :: proc(db: rawptr, sql: cstring, args: ..Value) -> (changed: int, ok: b
 	for rc == SQLITE_ROW {
 		rc = sqlite3_step(stmt)
 	}
-	if sqlite3_finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE {return 0, false}
+	if finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE {return 0, false}
 	return int(sqlite3_changes(db)), true
 }
 
@@ -119,7 +147,7 @@ column_copy :: proc(stmt: rawptr, column: i32) -> (text: string, ok: bool) {
 @(private)
 query_texts :: proc(db: rawptr, sql: cstring, args: ..Value) -> (texts: [dynamic]string, ok: bool) {
 	stmt := prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
+	defer _ = finalize(stmt)
 	found, failed := make([dynamic]string, context.temp_allocator)
 	if failed != nil {return nil, false}
 	for {
@@ -134,7 +162,7 @@ query_texts :: proc(db: rawptr, sql: cstring, args: ..Value) -> (texts: [dynamic
 @(private)
 query :: proc(db: rawptr, sql: cstring, columns: int, args: ..Value) -> (row: Row, ok: bool) {
 	stmt := prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
+	defer _ = finalize(stmt)
 	rc := sqlite3_step(stmt)
 	if rc == SQLITE_DONE {return {}, true}
 	if rc != SQLITE_ROW {return {}, false}

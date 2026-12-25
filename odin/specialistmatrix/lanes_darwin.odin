@@ -296,9 +296,11 @@ intake_events :: proc(page: mx.Page) -> ([]host.Matrix_Event, bool) {
 	events, failed := make([]host.Matrix_Event, len(page.events), context.temp_allocator)
 	if failed != nil {return nil, false}
 	for event, i in page.events {
+		task := host.matrix_task_id(event.id)
+		if task == "" {return nil, false}
 		events[i] = host.Matrix_Event {
 			id      = event.id,
-			task_id = host.matrix_task_id(event.id),
+			task_id = task,
 			actor   = event.sender,
 			thread  = event.thread,
 			body    = event.body,
@@ -309,9 +311,19 @@ intake_events :: proc(page: mx.Page) -> ([]host.Matrix_Event, bool) {
 }
 
 when ODIN_TEST {
-	// A host test answers the poll on its own thread. No product build has this.
+	// A host test answers the poll or a send on its own thread. No product build
+	// has these.
 	@(private, thread_local)
 	test_poll: proc(since: string) -> (mx.Page, mx.Poll_Report)
+	@(private, thread_local)
+	test_send: proc(txn, thread, text: string) -> mx.Send_Report
+}
+
+@(private)
+send_message :: proc(l: ^Lanes, send: host.Matrix_Send) -> mx.Send_Report {
+	when ODIN_TEST {if test_send != nil {return test_send(send.txn, send.thread, send.text)}}
+	session := session_of(l, .Delivery)
+	return mx.send(&session, send.txn, send.thread, send.text)
 }
 
 @(private)
@@ -334,6 +346,10 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 	lane := &l.lanes[.Intake]
 	config := l.settings.config
 	key := host.matrix_position_key(config.base, config.user, config.room)
+	if key == "" {
+		set_halt(l, .Memory)
+		return false
+	}
 	stored, has_stored, read := host.get_cursor(&lane.store, key)
 	if read != .Ok {
 		set_halt(l, .Store)
@@ -446,8 +462,7 @@ delivery_step :: proc(l: ^Lanes, once: bool, state: ^Delivery_State) -> bool {
 		if expired == 0 {pause(l, IDLE_WAIT_MS)}
 		return true
 	}
-	session := session_of(l, .Delivery)
-	report := mx.send(&session, send.txn, send.thread, send.text)
+	report := send_message(l, send)
 	if report.outcome == .Sent {
 		state.failures = 0
 	} else {

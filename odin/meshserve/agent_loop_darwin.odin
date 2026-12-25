@@ -11,6 +11,7 @@ import "../specialistcli"
 import "core:crypto"
 import "core:encoding/uuid"
 import "core:fmt"
+import "core:mem"
 import "core:strings"
 import "core:time"
 
@@ -45,13 +46,29 @@ new_drone_id :: proc(buffer: ^[36]u8) -> string {
 	return uuid.to_string(uuid.generate_v7(), buffer[:])
 }
 
-// The enrolled main peer, or "" when there is none, in temporary storage.
+when ODIN_TEST {
+	// A test refuses one allocation of the lookup itself, apart from the request
+	// and the paths. No product build has these.
+	@(private, thread_local)
+	target_rows, target_copy: mem.Allocator
+}
+
+// The enrolled main peer, or "" when there is none, in temporary storage. The
+// listing is read with the ordinary allocator, which gives each peer back as it
+// is released; only the chosen id reaches the caller's arena.
 @(private)
 result_target :: proc(root: string) -> (string, store.Error) {
-	peers, err := store.read_peers(root)
+	rows: mem.Allocator = context.allocator
+	arena: mem.Allocator = context.temp_allocator
+	when ODIN_TEST {
+		if target_rows.procedure != nil {rows = target_rows}
+		if target_copy.procedure != nil {arena = target_copy}
+	}
+	// lifetime: owned is released here, after its copy.
+	owned, err := store.read_target(root, rows)
 	if err != .None {return "", err}
-	defer store.peers_destroy(&peers)
-	copied, cerr := strings.clone(main_peer(&peers), context.temp_allocator)
+	defer delete(owned, rows)
+	copied, cerr := strings.clone(owned, arena)
 	if cerr != nil {return "", .Out_Of_Memory}
 	return copied, .None
 }

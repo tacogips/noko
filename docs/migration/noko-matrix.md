@@ -330,18 +330,34 @@ CREATE INDEX IF NOT EXISTS specialist_outbox_matrix_room ON specialist_outbox(ro
 CREATE INDEX IF NOT EXISTS specialist_outbox_matrix_task ON specialist_outbox(task_id) WHERE room_id IS NOT NULL AND state NOT IN ('delivered','permanent_failure')
 ```
 
-`extensions_present` counts all seven objects by name, over types `table`, `trigger` and `index`.
+Three more indexes keep the job looks away from ended tasks:
 
-**Trap.** `get_cursor` uses `extensions_present` today. With seven objects, an older store opened read only would look
+```sql
+CREATE INDEX specialist_tasks_state ON specialist_tasks(state,task_id)
+CREATE INDEX specialist_continuations_task ON specialist_continuations(task_id,id)
+CREATE INDEX specialist_dispatches_task ON specialist_dispatches(task_id,state)
+```
+
+The settlement listing and `next_dispatchable` name the first one with `INDEXED BY`; only write stores run them.
+The other looks work without an index, so a store opened read only needs none.
+
+A write open looks for all ten objects by name, without regard to ASCII case. An owned name that is another kind of
+object, that more than one object holds (SQLite lets a trigger share the name of an index or a table), or an index or
+the trigger with another definition, is `Foreign_Store` and nothing is added. Tables are admitted by name. The missing
+objects are added in one writer transaction that looks again, so a rival upgrade is accepted and a failure adds
+nothing. A current store is only read. The stored format is otherwise unchanged; an older binary ignores the indexes.
+
+**Trap.** `get_cursor` uses `extensions_present` today. With the other objects in that count, an older store opened read only would look
 as if it had no position, and the mock would replay its events. Add `cursors_present(db)`, which looks only for
-`specialist_provider_cursors`, and use it in `get_cursor`.
+`specialist_provider_cursors`, and use it in `get_cursor`. It matches that name without regard to ASCII case, as SQLite
+and the writer do, so a table of another spelling does not hide its position.
 
 `specialist_matrix_sends` holds the time of the first attempt whose result may be unknown. The outbox has no column for
 it, and `created_at` is wrong: after a long outage every row would be too old at its first attempt. `latched` is 1 when
 an attempt *before* the current one had an unknown result or never settled. Settle needs it, because the row itself
 also exists during a first attempt. Between attempts a row exists only for a send with an unknown result.
-`fence` (`store_darwin.odin:351`) may leave a row behind for an `uncertain` send. That is harmless: such a send only
-leaves the state as `delivered` (`:367`), and `AUTOINCREMENT` never reuses a `seq`.
+`fence` and `reconcile_delivery` remove the row in the same transaction as they end the retries. `reconcile_delivery`
+also removes a row that an earlier fence left behind.
 
 ### 8.2 `matrix_darwin.odin`
 

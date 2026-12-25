@@ -427,7 +427,7 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
 
-	for reader in 0 ..< 4 {
+	for reader in 0 ..< 5 {
 		succeeded := false
 		for allowed in 0 ..< 400 {
 			budget := Budget{mem.tracking_allocator(&track), allowed}
@@ -452,6 +452,14 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 				if e == .None {
 					policy_destroy(&value)
 				}
+			case 4:
+				value, e := read_target(root, a)
+				err = e
+				if e == .None {
+					delete(value, a)
+				} else {
+					testing.expect_value(t, value, "")
+				}
 			case 3:
 				value, e := read_telemetry(root, true, "remote", a)
 				err = e
@@ -467,6 +475,28 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 			testing.expect_value(t, err, Error.Out_Of_Memory)
 		}
 		testing.expectf(t, succeeded, "reader %d never succeeded", reader)
+	}
+
+	// populate enrols no main peer, so the loop above never copies a target. The
+	// lookup of one main peer asks for its environment, its peer id and the
+	// chosen copy, in that order.
+	chosen := make_root(t)
+	defer drop_root(chosen)
+	_, initialized := initialize(chosen, config("local", .Sub), false)
+	testing.expect_value(t, initialized, Error.None)
+	refusal, added := peer_add(chosen, "main", "nodekey:main", .Main, false, "")
+	testing.expect(t, added == .None && refusal == .None)
+	for allowed in ([2]int{2, 3}) {
+		budget := Budget{mem.tracking_allocator(&track), allowed}
+		a := mem.Allocator{budget_proc, &budget}
+		dirs_held, dirs_closed, dbs_held, dbs_closed = 0, 0, 0, 0
+		target, err := read_target(chosen, a)
+		testing.expect_value(t, err, allowed == 2 ? Error.Out_Of_Memory : Error.None)
+		testing.expect_value(t, target, allowed == 2 ? "" : "main")
+		testing.expect_value(t, budget.left, 0)
+		delete(target, a)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, dirs_held == 1 && dirs_closed == 1 && dbs_held == 1 && dbs_closed == 1)
 	}
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
@@ -871,10 +901,13 @@ a_swapped_database_is_refused_before_any_statement :: proc(t: ^testing.T) {
 	testing.expect_value(t, cerr, Error.Unsafe)
 	_, perr := read_peers(own.root)
 	testing.expect_value(t, perr, Error.Unsafe)
+	target, terr := read_target(own.root)
+	testing.expect_value(t, terr, Error.Unsafe)
+	testing.expect_value(t, target, "")
 	_, aerr := peer_add(own.root, "second", "p:2", .Sub, true, "100.64.0.3:1")
 	testing.expect_value(t, aerr, Error.Unsafe)
 	testing.expect_value(t, peer_remove(own.root, "remote"), Error.Unsafe)
-	testing.expect_value(t, swaps, 4)
+	testing.expect_value(t, swaps, 5)
 	testing.expect_value(t, swap_failures, 0)
 	// The refused value itself holds nothing: there is no handle to close again.
 	refused, present, oerr := open_conn(own.root, .Read)
@@ -883,7 +916,7 @@ a_swapped_database_is_refused_before_any_statement :: proc(t: ^testing.T) {
 	testing.expect(t, refused.db == nil)
 	testing.expect_value(t, refused.dir, posix.FD(-1))
 	testing.expect(t, !refused.in_txn)
-	testing.expect_value(t, swaps, 5)
+	testing.expect_value(t, swaps, 6)
 	testing.expect_value(t, swap_failures, 0)
 
 	before_open, after_open = nil, nil

@@ -7,6 +7,7 @@ package meshstore
 
 import rules "../meshrules"
 import "core:mem"
+import "core:strings"
 
 // Insert or replace the local configuration. A changed role or environment
 // needs reset, and reset alone confirms deletion of all peer state and queues.
@@ -272,6 +273,9 @@ when ODIN_TEST {
 	// and sums the virtual machine steps of its statements.
 	@(private, thread_local)
 	peer_fault, peer_steps: int
+	// Dead letter count queries prepared by this thread.
+	@(private, thread_local)
+	dead_queries: int
 }
 
 @(private)
@@ -327,6 +331,7 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 	stmt := prepare(c.db, PEER_ROWS, nil) or_return
 	defer peer_finish(stmt)
 	// The same transaction: the counts and the peers are one snapshot.
+	when ODIN_TEST {dead_queries += 1}
 	counts := prepare(c.db, DEAD_COUNTS, nil) or_return
 	defer peer_finish(counts)
 	counting := peer_next(counts) or_return
@@ -353,6 +358,36 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 	}
 	published = true
 	return built, .None
+}
+
+// The environment of the first Main peer in binary order, "" without one. The
+// result is owned by allocator. Every peer is checked as read_peers checks it,
+// one at a time, and the whole listing must end before anything is returned. No
+// dead letter is counted. The read is over when this returns.
+read_target :: proc(root: string, allocator := context.allocator) -> (env: string, err: Error) {
+	c, present := open_conn(root, .Read) or_return
+	if !present {return "", .None}
+	defer close_conn(&c)
+	stmt := prepare(c.db, PEER_ROWS, nil) or_return
+	defer peer_finish(stmt)
+	// lifetime: kept is owned here until it is published by the last lines.
+	kept: string
+	published := false
+	defer if !published {delete(kept, allocator)}
+	for {
+		more := peer_next(stmt) or_return
+		if !more {break}
+		peer: Peer
+		failed := read_peer(stmt, &peer, allocator)
+		if failed == .None && kept == "" && peer.role == .Main {
+			copied, cerr := strings.clone(peer.env_id, allocator)
+			if cerr != nil {failed = .Out_Of_Memory} else {kept = copied}
+		}
+		peer_free(peer, allocator)
+		if failed != .None {return "", failed}
+	}
+	published = true
+	return kept, .None
 }
 
 // The ordered tags of one node. A missing policy is an empty list.

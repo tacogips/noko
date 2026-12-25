@@ -4,9 +4,9 @@ package specialisthost
 // one outbox row is one send. Every decision comes from odin/specialist. Texts
 // live in the temporary allocator. See docs/migration/noko-matrix.md.
 
+import "base:runtime"
 import sp "../specialist"
 import "core:crypto/sha2"
-import "core:encoding/hex"
 import "core:fmt"
 import "core:strings"
 import "core:time"
@@ -46,20 +46,20 @@ Matrix_Send :: struct {
 	event_id, txn, thread, text:  string,
 }
 
-// "matrix-" and 48 hex digits of SHA-256(event_id). Temporary allocator.
+// "matrix-" and 48 hex digits of SHA-256(event_id), or "" when it could not be
+// built whole. Temporary allocator.
 matrix_task_id :: proc(event_id: string) -> string {
 	ctx: sha2.Context_256
 	sha2.init_256(&ctx)
 	sha2.update(&ctx, transmute([]u8)event_id)
 	digest: [32]u8
 	sha2.final(&ctx, digest[:])
-	encoded := hex.encode(digest[:24], context.temp_allocator)
-	return strings.concatenate({"matrix-", string(encoded)}, context.temp_allocator)
+	return prefixed_hex("matrix-", hex_text(digest[:24]), 48)
 }
 
-// Temporary allocator.
+// "" when it could not be built whole. Temporary allocator.
 matrix_position_key :: proc(base, user, room: string) -> string {
-	return strings.concatenate({"matrix:", deterministic_id({base, user, room})}, context.temp_allocator)
+	return prefixed_hex("matrix:", deterministic_id({base, user, room}), DIGEST_HEX)
 }
 
 @(private = "file")
@@ -69,7 +69,9 @@ status_text :: proc(store: ^Store, principal: string) -> (string, Status) {
 		principal)
 	if !ok {return "", .Store_Failed}
 	if len(lines) == 0 {return "No visible tasks.", .Ok}
-	return strings.join(lines[:], "\n", context.temp_allocator), .Ok
+	text, unmade := strings.join(lines[:], "\n", context.temp_allocator)
+	if unmade != nil {return "", .Store_Failed}
+	return text, .Ok
 }
 
 // A missing target, a foreign task and a refused transition answer alike.
@@ -84,7 +86,9 @@ cancel_text :: proc(store: ^Store, principal, body: string) -> (string, Status) 
 	if !row.found || row.texts[0] != principal || row.texts[1] != sp.matrix_route_name(.Work) {return NOT_CANCELLED, .Ok}
 	#partial switch status := cancel_locked(store, target); status {
 	case .Ok:
-		return strings.concatenate({"Cancellation requested for ", target, "."}, context.temp_allocator), .Ok
+		text, unmade := strings.concatenate({"Cancellation requested for ", target, "."}, context.temp_allocator)
+		if unmade != nil {return "", .Store_Failed}
+		return text, .Ok
 	case .Invalid_Transition, .Not_Found:
 		return NOT_CANCELLED, .Ok
 	case:
@@ -97,6 +101,8 @@ cancel_text :: proc(store: ^Store, principal, body: string) -> (string, Status) 
 @(private = "file")
 accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event) -> (fresh: bool, status: Status) {
 	db := store.db
+	// An id that was not built is no id: a second one would pass for known.
+	if event.task_id == "" {return false, .Store_Failed}
 	known, ok := query(db,
 		"SELECT (SELECT count(*) FROM specialist_tasks WHERE task_id=?1)+(SELECT count(*) FROM specialist_continuations WHERE id=?2)",
 		1, event.task_id, event.id)
@@ -108,6 +114,7 @@ accept_event :: proc(store: ^Store, scope: Matrix_Scope, event: Matrix_Event) ->
 		event.task_id, scope.account, event.actor, scope.room, event.thread, route, event.id)
 	if !noted_ok || noted != 1 {return false, .Store_Failed}
 	principal := deterministic_id({scope.account, event.actor, scope.room, event.thread})
+	if len(principal) != DIGEST_HEX {return false, .Store_Failed}
 	digest := request_hash(principal, event.body)
 	now := stamp(time.now())
 	control := event.route != .Work
@@ -196,7 +203,7 @@ matrix_send_waiting :: proc(store: ^Store, scope: Matrix_Scope) -> (waiting: boo
 
 // Seconds since the first attempt whose result may be unknown.
 @(private = "file")
-first_sent :: proc(db: rawptr, seq: i64, now: string) -> (age: i64, latched, found, ok: bool) {
+first_sent :: proc(db: rawptr, seq: i64, now: Stamp) -> (age: i64, latched, found, ok: bool) {
 	row := query(db, "SELECT CAST(strftime('%s',?2) AS INTEGER)-CAST(strftime('%s',first_sent_at) AS INTEGER),latched FROM specialist_matrix_sends WHERE seq=?1",
 		2, seq, now) or_return
 	if row.found && row.null[0] {return 0, false, false, false}
@@ -206,7 +213,9 @@ first_sent :: proc(db: rawptr, seq: i64, now: string) -> (age: i64, latched, fou
 // Claims the head inside the caller's transaction.
 @(private = "file")
 claim_send :: proc(db: rawptr, seq: i64) -> (send: Matrix_Send, status: Status) {
-	event_id := fmt.tprintf("outbox-%d", seq)
+	digits: [32]u8
+	event_id, unnamed := strings.clone(fmt.bprintf(digits[:], "outbox-%d", seq), context.temp_allocator)
+	if unnamed != nil {return {}, .Store_Failed}
 	row, ok := query(db,
 		"SELECT generation,task_id,created_at,payload,thread_id,CASE WHEN json_valid(payload) AND json_type(payload,'$.message')='text' THEN json_extract(payload,'$.message') END FROM specialist_outbox WHERE seq=?1",
 		6, seq)
@@ -222,11 +231,13 @@ claim_send :: proc(db: rawptr, seq: i64) -> (send: Matrix_Send, status: Status) 
 	noted, noted_ok := execute(db, "INSERT INTO specialist_matrix_sends(seq,first_sent_at,latched) VALUES(?1,?2,0) ON CONFLICT(seq) DO UPDATE SET latched=1",
 		seq, stamp(now))
 	if !noted_ok || noted != 1 {return {}, .Store_Failed}
+	txn := deterministic_id({event_id, row.texts[1], row.texts[2], row.texts[3]})
+	if len(txn) != DIGEST_HEX {return {}, .Store_Failed}
 	send = Matrix_Send {
 		seq        = seq,
 		generation = generation,
 		event_id   = event_id,
-		txn        = deterministic_id({event_id, row.texts[1], row.texts[2], row.texts[3]}),
+		txn        = txn,
 		thread     = row.texts[4],
 		text       = row.texts[5],
 	}
@@ -236,11 +247,13 @@ claim_send :: proc(db: rawptr, seq: i64) -> (send: Matrix_Send, status: Status) 
 			3, seq)
 		if !read || !facts.found {return {}, .Store_Failed}
 		owner := "nobody" if facts.null[1] else facts.texts[1]
+		unmade: runtime.Allocator_Error
 		if facts.texts[2] == "ownership" {
-			send.text = strings.concatenate({"task ", row.texts[1], " is owned by ", owner, " and ", facts.texts[0]}, context.temp_allocator)
+			send.text, unmade = strings.concatenate({"task ", row.texts[1], " is owned by ", owner, " and ", facts.texts[0]}, context.temp_allocator)
 		} else {
-			send.text = strings.concatenate({"task ", row.texts[1], " is ", facts.texts[0]}, context.temp_allocator)
+			send.text, unmade = strings.concatenate({"task ", row.texts[1], " is ", facts.texts[0]}, context.temp_allocator)
 		}
+		if unmade != nil {return {}, .Store_Failed}
 	}
 	return send, .Ok
 }
@@ -260,7 +273,7 @@ matrix_send_begin :: proc(store: ^Store, scope: Matrix_Scope) -> (send: Matrix_S
 		if !read {return {}, false, 0, finish(db, .Store_Failed)}
 		if !sp.matrix_send_admit(has_first, age) {
 			changed, done := execute(db, "UPDATE specialist_outbox SET state='uncertain',next_retry_at=NULL,stale_after=NULL WHERE seq=?1", seq)
-			removed, removed_ok := execute(db, "DELETE FROM specialist_matrix_sends WHERE seq=?1", seq)
+			removed, removed_ok := forget_send(db, seq)
 			if !done || !removed_ok || changed != 1 || removed != 1 {return {}, false, 0, finish(db, .Store_Failed)}
 			expired += 1
 			continue
@@ -310,9 +323,28 @@ matrix_send_settle :: proc(store: ^Store, seq, generation: i64, outcome: sp.Send
 	}
 	if !done || changed != 1 {return .Retry, finish(db, .Store_Failed)}
 	if !keep_first {
-		removed, removed_ok := execute(db, "DELETE FROM specialist_matrix_sends WHERE seq=?1", seq)
+		removed, removed_ok := forget_send(db, seq)
 		if !removed_ok || removed != 1 {return .Retry, finish(db, .Store_Failed)}
 	}
 	status := finish(db, .Ok)
 	return next, status
+}
+
+when ODIN_TEST {
+	// What the lane tests see and steer of one send row. No product build has it.
+	Test_Send_Row :: struct {
+		state, receipt: string, // temporary allocator
+		generation:     i64,
+	}
+
+	test_send_row :: proc(store: ^Store, seq: i64) -> (row: Test_Send_Row, ok: bool) {
+		read := query(store.db, "SELECT state,COALESCE(remote_receipt_id,''),generation FROM specialist_outbox WHERE seq=?1", 3, seq) or_return
+		return {read.texts[0], read.texts[1], read.integers[2]}, read.found
+	}
+
+	// Every waiting retry is due, without waiting for its time.
+	test_retries_due :: proc(store: ^Store) -> bool {
+		_, ok := execute(store.db, "UPDATE specialist_outbox SET next_retry_at='2000-01-01T00:00:00Z' WHERE state='retryable_failure'")
+		return ok
+	}
 }

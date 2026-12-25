@@ -11,12 +11,12 @@ import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
-@(private = "file")
+@(private)
 TASK_ONE :: `{"task_id":"t-1","topic":"topic:a","payload":"go"}`
-@(private = "file")
+@(private)
 TASK_TWO :: `{"task_id":"t-2","topic":"topic:a","payload":"go"}`
 
-@(private = "file")
+@(private)
 post :: proc(s: ^Server, path, body: string) -> Reply {
 	text := body
 	return respond(s, "POST", path, transmute([]u8)text)
@@ -668,14 +668,14 @@ a_recorded_launch_failure_is_final_and_never_relaunched :: proc(t: ^testing.T) {
 }
 
 // Fails exactly one allocation, after left others, and serves every later one.
-@(private = "file")
+@(private)
 Fail_Once :: struct {
 	backing: mem.Allocator,
 	left:    int,
 	failed:  bool,
 }
 
-@(private = "file")
+@(private)
 fail_once :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
 	f := (^Fail_Once)(data)
 	#partial switch mode {

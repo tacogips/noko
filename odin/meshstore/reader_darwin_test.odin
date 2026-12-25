@@ -103,7 +103,8 @@ a_peer_read_merges_grouped_dead_letters :: proc(t: ^testing.T) {
 	// Added out of order.
 	peers := [?][2]string{{"c-peer", "nodekey:c"}, {"a-peer", "nodekey:a"}, {"b-peer", "nodekey:b"}}
 	for peer in peers {
-		refusal, err := peer_add(root, peer[0], peer[1], .Sub, false, "")
+		// A main node needs an address for each of its peers.
+		refusal, err := peer_add(root, peer[0], peer[1], .Sub, true, "100.64.0.2:4444")
 		testing.expect(t, err == .None && refusal == .None)
 	}
 	targets := [?]string{"aaaa", "a-peer", "a-peer", "bz", "c-peer", "c-peer", "c-peer", "zz"}
@@ -212,4 +213,96 @@ grouped_dead_letters_cost_one_pass :: proc(t: ^testing.T) {
 	// Twice the rows: about twice the work, where a scan per peer takes four.
 	testing.expectf(t, steps[0] > 0 && steps[1] < 3 * steps[0], "%v", steps)
 	testing.expectf(t, measured[0] > 0 && measured[1] < 3 * measured[0], "%v", measured)
+}
+
+@(private = "file")
+target_is :: proc(t: ^testing.T, root, want: string, loc := #caller_location) {
+	got, err := read_target(root)
+	testing.expect_value(t, err, Error.None, loc = loc)
+	testing.expect_value(t, got, want, loc = loc)
+	delete(got)
+}
+
+// The target is the first main peer of the current store, however many peers and
+// letters there are. It is read with no count and with one peer alive at a time,
+// and a listing that cannot be read whole gives no target.
+@(test)
+a_target_read_streams_the_peers_and_counts_nothing :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	peaks: [2]i64
+	for size, round in ([]int{200, 400}) {
+		fixture: Fixture
+		make_fixture(t, &fixture)
+		defer drop_fixture(t, &fixture)
+		root := fixture.root
+		_, ierr := initialize(root, config("local", .Sub), false)
+		testing.expect_value(t, ierr, Error.None)
+		target_is(t, root, "")
+		seed(t, root, fmt.ctprintf("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d) INSERT INTO peers SELECT printf('p%%05d',i), printf('nodekey:%%05d',i), 'main' FROM n", size))
+		seed(t, root, fmt.ctprintf("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<%d) INSERT INTO dead_letters SELECT printf('d%%05d',i), printf('p%%05d',i), x'00' FROM n", size))
+
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		a := mem.tracking_allocator(&track)
+		dead_queries = 0
+		got, err := read_target(root, a)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, got, "p00001")
+		delete(got, a)
+		testing.expect_value(t, dead_queries, 0)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		peaks[round] = track.peak_memory_allocated
+
+		// The management listing still counts every letter, with one query.
+		list, lerr := read_peers(root)
+		testing.expect_value(t, lerr, Error.None)
+		testing.expect_value(t, dead_queries, 1)
+		if testing.expect_value(t, len(list.rows), size) {
+			testing.expect_value(t, list.rows[0].dead_letters, i64(1))
+		}
+		peers_destroy(&list)
+	}
+	testing.expect(t, peaks[0] > 0)
+	testing.expect_value(t, peaks[1], peaks[0])
+
+	fixture: Fixture
+	make_fixture(t, &fixture)
+	defer drop_fixture(t, &fixture)
+	root := fixture.root
+	_, ierr := initialize(root, config("local", .Sub), false)
+	testing.expect_value(t, ierr, Error.None)
+	for peer in ([][2]string{{"c-main", "nodekey:c"}, {"b-main", "nodekey:b"}}) {
+		refusal, err := peer_add(root, peer[0], peer[1], .Main, false, "")
+		testing.expect(t, err == .None && refusal == .None)
+	}
+	target_is(t, root, "b-main")
+	refusal, aerr := peer_add(root, "a-main", "nodekey:a", .Main, false, "")
+	testing.expect(t, aerr == .None && refusal == .None)
+	target_is(t, root, "a-main")
+	testing.expect_value(t, peer_remove(root, "a-main"), Error.None)
+	target_is(t, root, "b-main")
+
+	// A late step fails: two rows and the end of the listing.
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	defer peer_fault = 0
+	for point in 1 ..= 3 {
+		peer_fault = point
+		got, err := read_target(root, mem.tracking_allocator(&track))
+		peer_fault = 0
+		testing.expect_value(t, err, Error.IO)
+		testing.expect_value(t, got, "")
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+
+	// A damaged peer after the chosen one refuses the whole read.
+	seed(t, root, "UPDATE mesh_peer_addrs SET addr='not an address' WHERE env_id='c-main'")
+	got, err := read_target(root, mem.tracking_allocator(&track))
+	testing.expect_value(t, err, Error.Corrupt)
+	testing.expect_value(t, got, "")
+	testing.expect_value(t, len(track.allocation_map), 0)
+	testing.expect_value(t, len(track.bad_free_array), 0)
 }

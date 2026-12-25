@@ -568,6 +568,7 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 	provider, has_provider := spec_optional_text(document, "provider", DEFAULT_MOCK_NAME)
 	if !has_provider || !spec_scenario_events(document, out) {return "invalid mock scenario"}
 	out.cursor_key = host.deterministic_id({provider, path})
+	if out.cursor_key == "" {return "cannot read mock scenario"}
 	if .Cursor in command.present {
 		out.cursor, out.has_cursor = command.values[.Cursor], true
 	} else {

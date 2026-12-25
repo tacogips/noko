@@ -51,6 +51,7 @@ Fake :: struct {
 	state:     string, // of a settled view
 	answer:    string,
 	starts:    int,
+	inspects:  int,
 	seen:      bool, // the last start got the expected task
 	live:      int,
 	finished:  bool,
@@ -109,6 +110,7 @@ fake_cancel :: proc(ctx: rawptr, drone_id: string) {
 @(private)
 fake_inspect :: proc(ctx: rawptr, drone_id: string, out: ^Run_Result) -> Drone_View {
 	f := cast(^Fake)ctx
+	f.inspects += 1
 	if f.stop_on_inspect {on_stop(.SIGTERM)}
 	if f.view == .Settled {
 		out^ = {

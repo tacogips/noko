@@ -259,6 +259,92 @@ older_store_keeps_its_position :: proc(t: ^testing.T) {
 	if !testing.expect_value(t, written, Status.Ok) {return}
 	f.store = writer
 	testing.expect_value(t, number(t, &f.store, count), i64(7))
+	mixed_case_cursor_table_keeps_its_position(t)
+}
+
+// SQLite matches names without regard to ASCII case, and a writer admits one
+// cursor table in any spelling. The position shown before a page must be the row
+// that the page's transaction compares.
+@(private = "file")
+mixed_case_cursor_table_keeps_its_position :: proc(t: ^testing.T) {
+	f, ok := matrix_open(t)
+	if !ok {return}
+	defer matrix_close(&f)
+	for statement in ([6]cstring {
+		"DROP INDEX specialist_tasks_state",
+		"DROP INDEX specialist_continuations_task",
+		"DROP INDEX specialist_dispatches_task",
+		"DROP TABLE specialist_provider_cursors",
+		"CREATE TABLE SPECIALIST_PROVIDER_CURSORS (provider TEXT PRIMARY KEY, cursor TEXT NOT NULL)",
+		"INSERT INTO SPECIALIST_PROVIDER_CURSORS VALUES('mock-key','c2')",
+	}) {
+		modify(t, &f.store, statement)
+	}
+	spelled: cstring = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='SPECIALIST_PROVIDER_CURSORS'"
+	tables: cstring = "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='specialist_provider_cursors' COLLATE NOCASE"
+	old_objects: cstring = "SELECT count(*) FROM sqlite_master WHERE name COLLATE NOCASE IN ('specialist_provider_cursors','specialist_service_leases','specialist_intake_metadata','specialist_matrix_sends','specialist_outbox_recipient','specialist_outbox_matrix_room','specialist_outbox_matrix_task')"
+	new_indexes: cstring = "SELECT count(*) FROM sqlite_master WHERE type='index' AND name IN ('specialist_tasks_state','specialist_continuations_task','specialist_dispatches_task')"
+	rows: cstring = "SELECT count(*) FROM specialist_provider_cursors WHERE provider='mock-key' AND cursor=?1"
+	testing.expect_value(t, number(t, &f.store, spelled), i64(1))
+	testing.expect_value(t, number(t, &f.store, tables), i64(1))
+	testing.expect_value(t, number(t, &f.store, old_objects), i64(7))
+	testing.expect_value(t, number(t, &f.store, new_indexes), i64(0))
+	close_store(&f.store)
+
+	reader, opened := open_store(f.root, .Read, directory_fixture)
+	if !testing.expect_value(t, opened, Status.Ok) {return}
+	defer close_store(&reader)
+	cursor, found, read := get_cursor(&reader, "mock-key")
+	testing.expect_value(t, read, Status.Ok)
+	testing.expect(t, found, "the position of a mixed case table is hidden")
+	testing.expect_value(t, cursor, "c2")
+	testing.expect_value(t, number(t, &reader, new_indexes), i64(0))
+	close_store(&reader)
+
+	// The upgrade, then a store that is current.
+	for _ in 0 ..< 2 {
+		writer, written := open_store(f.root, .Write, directory_fixture)
+		if !testing.expect_value(t, written, Status.Ok) {return}
+		f.store = writer // closed by matrix_close
+		testing.expect_value(t, number(t, &f.store, new_indexes), i64(3))
+		testing.expect_value(t, number(t, &f.store, tables), i64(1))
+		testing.expect_value(t, number(t, &f.store, rows, "c2"), i64(1))
+		cursor, found, read = get_cursor(&f.store, "mock-key")
+		testing.expect_value(t, read, Status.Ok)
+		testing.expect(t, found)
+		testing.expect_value(t, cursor, "c2")
+		close_store(&f.store)
+	}
+
+	writer, written := open_store(f.root, .Write, directory_fixture)
+	if !testing.expect_value(t, written, Status.Ok) {return}
+	f.store = writer
+	cursor, found, read = get_cursor(&f.store, "mock-key")
+	testing.expect_value(t, read, Status.Ok)
+	accepted, unmade := make([dynamic]string, context.temp_allocator)
+	if !testing.expect(t, unmade == nil) {return}
+	before := facts(t, &f.store)
+	testing.expect_value(t, before, [5]i64{0, 0, 0, 0, 0})
+	page := Matrix_Page{"mock-key", cursor, found, "c3", {message_event("$fresh", "work")}}
+	testing.expect_value(t, matrix_accept(&f.store, SCOPE, page, &accepted), Status.Ok)
+	if !testing.expect_value(t, len(accepted), 1) {return}
+	testing.expect_value(t, accepted[0], "$fresh")
+	after := facts(t, &f.store)
+	testing.expect_value(t, after, [5]i64{1, 1, 1, 1, 0})
+	testing.expect_value(t, matrix_accept(&f.store, SCOPE, page, &accepted), Status.Conflict)
+	testing.expect_value(t, len(accepted), 1)
+	testing.expect_value(t, facts(t, &f.store), after)
+	close_store(&f.store)
+
+	last, reopened := open_store(f.root, .Read, directory_fixture)
+	if !testing.expect_value(t, reopened, Status.Ok) {return}
+	defer close_store(&last)
+	cursor, found, read = get_cursor(&last, "mock-key")
+	testing.expect_value(t, read, Status.Ok)
+	testing.expect(t, found)
+	testing.expect_value(t, cursor, "c3")
+	testing.expect_value(t, number(t, &last, rows, "c3"), i64(1))
+	testing.expect_value(t, number(t, &last, "SELECT count(*) FROM specialist_provider_cursors"), i64(1))
 }
 
 @(test)
@@ -572,4 +658,262 @@ a_failed_row_copy_routes_nothing :: proc(t: ^testing.T) {
 	routed, status := matrix_route_waiting(store, SCOPE, routing)
 	testing.expect_value(t, status, Status.Ok)
 	testing.expect_value(t, len(routed), MATRIX_ROUTE_BATCH)
+}
+
+// Calls attempt with each temporary allocation refused in turn, and
+// unchanged after every refusal. Returns the refusals before the first success.
+@(private = "file")
+refusals :: proc(t: ^testing.T, data: ^$T, attempt: proc(data: ^T) -> Status, unchanged: proc(t: ^testing.T, data: ^T), loc := #caller_location) -> int {
+	saved := context.temp_allocator
+	for position in 1 ..= 500 {
+		failing := Failing_Allocator{backing = saved, fail_at = position}
+		context.temp_allocator = failing_allocator(&failing)
+		status := attempt(data)
+		context.temp_allocator = saved
+		if status == .Ok {
+			// Success only when no refusal fired: none is swallowed.
+			testing.expect(t, failing.calls < position, loc = loc)
+			return position - 1
+		}
+		testing.expect_value(t, status, Status.Store_Failed, loc = loc)
+		unchanged(t, data)
+	}
+	testing.expect(t, false, "never succeeded", loc = loc)
+	return 0
+}
+
+@(private = "file")
+Page_Attempt :: struct {
+	store:    ^Store,
+	page:     Matrix_Page,
+	accepted: [dynamic]string,
+	facts:    [5]i64,
+	job:      string, // a queued job that no refused page may cancel
+}
+
+@(private = "file")
+accept_page :: proc(a: ^Page_Attempt) -> Status {
+	return matrix_accept(a.store, SCOPE, a.page, &a.accepted)
+}
+
+@(private = "file")
+page_unchanged :: proc(t: ^testing.T, a: ^Page_Attempt) {
+	testing.expect_value(t, facts(t, a.store), a.facts)
+	testing.expect_value(t, len(a.accepted), 0)
+	cursor, _, read := get_cursor(a.store, a.page.key)
+	testing.expect_value(t, read, Status.Ok)
+	testing.expect_value(t, cursor, a.page.old)
+	if a.job != "" {testing.expect_value(t, state_of(t, a.store, a.job), sp.state_name(.Queued))}
+}
+
+@(test)
+an_incomplete_identity_is_never_used :: proc(t: ^testing.T) {
+	f, ok := matrix_open(t)
+	if !ok {return}
+	defer matrix_close(&f)
+	store := &f.store
+	saved := context.temp_allocator
+	// The digest and the joined text: whole or empty.
+	for position in 1 ..= 3 {
+		failing := Failing_Allocator{backing = saved, fail_at = position}
+		context.temp_allocator = failing_allocator(&failing)
+		task := matrix_task_id("$one")
+		failing.calls = 0
+		key := matrix_position_key("https://matrix.example.test", "@bot:x", ROOM)
+		context.temp_allocator = saved
+		testing.expect_value(t, task, "" if position < 3 else "matrix-c4d49a215ddc1f918ab02580802df054593a0ae905e76c54")
+		testing.expect_value(t, key, "" if position < 3 else "matrix:a9ac2db25a53e70c1969947a5e9e36cf1888a261ecf5ff4ce8883f139905ae13")
+	}
+
+	nameless := message_event("$one", "first")
+	nameless.task_id = ""
+	out := make([dynamic]string, context.temp_allocator)
+	testing.expect_value(t, matrix_accept(store, SCOPE, {"key", "", false, "n", {nameless}}, &out), Status.Store_Failed)
+	testing.expect_value(t, len(out), 0)
+
+	// The principal of either event.
+	attempt := Page_Attempt {
+		store    = store,
+		page     = {"key", "", false, "n", {message_event("$one", "first"), message_event("$two", "second")}},
+		accepted = make([dynamic]string, context.temp_allocator),
+		facts    = {0, 0, 0, 0, 0},
+	}
+	testing.expect_value(t, number(t, store, "SELECT count(*) FROM specialist_tasks"), i64(0))
+	refused := refusals(t, &attempt, accept_page, proc(t: ^testing.T, a: ^Page_Attempt) {
+		testing.expect_value(t, number(t, a.store, "SELECT count(*) FROM specialist_tasks"), i64(0))
+		testing.expect_value(t, number(t, a.store, "SELECT count(*) FROM specialist_provider_cursors"), i64(0))
+		testing.expect_value(t, len(a.accepted), 0)
+	})
+	testing.expect(t, refused >= 2)
+	testing.expect_value(t, len(attempt.accepted), 2)
+	testing.expect_value(t, facts(t, store), [5]i64{2, 2, 2, 2, 0})
+}
+
+@(private = "file")
+Claim_Attempt :: struct {
+	store: ^Store,
+	send:  Matrix_Send,
+	seq:   i64,
+	// The row before the claim.
+	state: string,
+	generation, times: i64,
+	first: string,
+}
+
+@(private = "file")
+claim_next :: proc(c: ^Claim_Attempt) -> Status {
+	send, found, expired, status := matrix_send_begin(c.store, SCOPE)
+	if status == .Ok {
+		c.send = send
+		if !found || expired != 0 {return .Not_Found}
+	} else if found || send != {} {
+		return .Invalid_Transition
+	}
+	return status
+}
+
+@(private = "file")
+claim_unchanged :: proc(t: ^testing.T, c: ^Claim_Attempt) {
+	testing.expect_value(t, row_state(t, c.store, c.seq), c.state)
+	testing.expect_value(t, number(t, c.store, "SELECT generation FROM specialist_outbox WHERE seq=?1", c.seq), c.generation)
+	testing.expect_value(t, number(t, c.store, "SELECT count(*) FROM specialist_matrix_sends WHERE seq=?1", c.seq), c.times)
+	if c.times == 0 {return}
+	testing.expect_value(t, first_time(t, c.store, c.seq), c.first)
+	testing.expect_value(t, number(t, c.store, "SELECT latched FROM specialist_matrix_sends WHERE seq=?1", c.seq), i64(0))
+}
+
+@(private = "file")
+Finish_Attempt :: struct {
+	store:   ^Store,
+	job:     string,
+	version: i64,
+}
+
+@(private = "file")
+finish_job :: proc(a: ^Finish_Attempt) -> Status {
+	return finish_dispatch(a.store, a.job, a.job, a.version, true, "Paris")
+}
+
+// Each allocation of a control page, a claimed notice and a posted answer is
+// refused in turn. Nothing incomplete is stored or handed to the connector, and
+// the retry has the exact bytes.
+@(test)
+an_incomplete_reply_or_notice_is_never_stored_or_sent :: proc(t: ^testing.T) {
+	f, ok := matrix_open(t)
+	if !ok {return}
+	defer matrix_close(&f)
+	store := &f.store
+	job := matrix_task_id("$job")
+	accept(t, store, SCOPE, "key", {message_event("$job", "do it", thread = "$t")})
+	queued := strings.concatenate({"task ", job, " is queued"}, context.temp_allocator)
+
+	// The notice, after an attempt whose result is unknown.
+	first := claim(t, store, SCOPE)
+	testing.expect_value(t, first.text, queued)
+	settle(t, store, first, .Unknown, .Retry)
+	notice := Claim_Attempt {
+		store = store, seq = first.seq, state = "retryable_failure", generation = first.generation, times = 1,
+		first = first_time(t, store, first.seq),
+	}
+	testing.expect(t, refusals(t, &notice, claim_next, claim_unchanged) > 3)
+	testing.expect_value(t, notice.send.text, first.text)
+	testing.expect_value(t, notice.send.txn, first.txn)
+	testing.expect_value(t, notice.send.event_id, first.event_id)
+	testing.expect_value(t, notice.send.thread, "$t")
+	testing.expect_value(t, notice.send.generation, first.generation + 1)
+	settle(t, store, notice.send, .Sent, .Delivered)
+
+	// The ownership notice.
+	start, started := start_dispatch(store, job)
+	testing.expect_value(t, started, Status.Ok)
+	ownership := Claim_Attempt {
+		store = store, state = "pending",
+		seq = number(t, store, "SELECT min(seq) FROM specialist_outbox WHERE task_id=?1 AND state='pending'", job),
+	}
+	testing.expect(t, refusals(t, &ownership, claim_next, claim_unchanged) > 3)
+	testing.expect_value(t, ownership.send.text, strings.concatenate({"task ", job, " is owned by specialist-runner and queued"}, context.temp_allocator))
+
+	// The posted answer.
+	posted := Finish_Attempt{store, job, start.running_version}
+	testing.expect(t, refusals(t, &posted, finish_job, proc(t: ^testing.T, a: ^Finish_Attempt) {
+		testing.expect_value(t, state_of(t, a.store, a.job), sp.state_name(.Running))
+		testing.expect_value(t, number(t, a.store, "SELECT count(*) FROM specialist_outbox WHERE json_type(payload,'$.message') IS NOT NULL"), i64(0))
+	}) > 0)
+	testing.expect_value(t, text_of(t, store, "SELECT json_extract(payload,'$.message') FROM specialist_outbox WHERE task_id=?1 ORDER BY seq DESC LIMIT 1", job),
+		strings.concatenate({"task ", job, " is completed\n\nParis"}, context.temp_allocator))
+
+	// The status join and the cancellation reply, on a second queued job.
+	other := matrix_task_id("$other")
+	accept(t, store, SCOPE, "key", {message_event("$other", "more")})
+	old, has_old, read := get_cursor(store, "key")
+	testing.expect_value(t, read, Status.Ok)
+	cancel_other := strings.concatenate({"/cancel ", other}, context.temp_allocator)
+	control := Page_Attempt {
+		store    = store,
+		page     = {"key", old, has_old, "next", {message_event("$s", "/status"), message_event("$c", cancel_other)}},
+		accepted = make([dynamic]string, context.temp_allocator),
+		facts    = facts(t, store),
+		job      = other,
+	}
+	testing.expect(t, refusals(t, &control, accept_page, page_unchanged) > 3)
+	testing.expect(t, strings.contains(answer_of(t, store, "$s"), strings.concatenate({other, ": queued"}, context.temp_allocator)))
+	testing.expect_value(t, answer_of(t, store, "$c"), strings.concatenate({"Cancellation requested for ", other, "."}, context.temp_allocator))
+	testing.expect_value(t, state_of(t, store, other), sp.state_name(.Cancel_Requested))
+}
+
+@(private = "file")
+times_of :: proc(t: ^testing.T, store: ^Store, seq: i64) -> i64 {
+	return number(t, store, "SELECT count(*) FROM specialist_matrix_sends WHERE seq=?1", seq)
+}
+
+// Manual fencing and a receipt both end the retries, so the times go with them,
+// in the same transaction.
+@(test)
+ending_retries_removes_the_send_times :: proc(t: ^testing.T) {
+	f, ok := matrix_open(t)
+	if !ok {return}
+	defer matrix_close(&f)
+	store := &f.store
+	aged := claim(t, store, lone_send(t, store, "a"))
+	live := claim(t, store, lone_send(t, store, "b"))
+	live_first := first_time(t, store, live.seq)
+	legacy := claim(t, store, lone_send(t, store, "c"))
+	// A row fenced before the times were removed with it.
+	modify(t, store, "UPDATE specialist_outbox SET state='uncertain' WHERE seq=?1", legacy.seq)
+	modify(t, store, "UPDATE specialist_outbox SET stale_after='2000-01-01T00:00:00Z' WHERE seq=?1", aged.seq)
+
+	// A refused delete undoes the whole change.
+	modify(t, store, "CREATE TRIGGER refuse_forget BEFORE DELETE ON specialist_matrix_sends BEGIN SELECT RAISE(ABORT,'refused'); END")
+	_, _, refused := fence(store)
+	testing.expect_value(t, refused, Status.Store_Failed)
+	testing.expect_value(t, row_state(t, store, aged.seq), "delivering")
+	testing.expect_value(t, reconcile_delivery(store, legacy.event_id, legacy.generation, "$r"), Status.Store_Failed)
+	testing.expect_value(t, row_state(t, store, legacy.seq), "uncertain")
+	testing.expect_value(t, times_of(t, store, aged.seq) + times_of(t, store, legacy.seq), i64(2))
+	modify(t, store, "DROP TRIGGER refuse_forget")
+
+	fenced, _, status := fence(store)
+	testing.expect(t, status == .Ok && fenced == 1)
+	testing.expect_value(t, row_state(t, store, aged.seq), "uncertain")
+	testing.expect_value(t, times_of(t, store, aged.seq), i64(0))
+	_, late := matrix_send_settle(store, aged.seq, aged.generation, .Sent, "$late", 0)
+	testing.expect_value(t, late, Status.Delivery_Fence)
+	testing.expect_value(t, row_state(t, store, aged.seq), "uncertain")
+
+	testing.expect_value(t, reconcile_delivery(store, legacy.event_id, legacy.generation + 1, "$r"), Status.Delivery_Fence)
+	testing.expect_value(t, times_of(t, store, legacy.seq), i64(1))
+	testing.expect_value(t, reconcile_delivery(store, legacy.event_id, legacy.generation, "$r"), Status.Ok)
+	testing.expect_value(t, row_state(t, store, legacy.seq), "delivered")
+	testing.expect_value(t, times_of(t, store, legacy.seq), i64(0))
+
+	// The send that is still in flight keeps its time.
+	testing.expect_value(t, row_state(t, store, live.seq), "delivering")
+	testing.expect_value(t, first_time(t, store, live.seq), live_first)
+	testing.expect_value(t, number(t, store, "SELECT count(*) FROM specialist_matrix_sends"), i64(1))
+
+	// A send without a room has no times and takes its receipt as before.
+	_, submitted := submit(store, "cli", "cli", `{"workflow":"w"}`, Binding{"/c", "/s", "00", "w", 1, "01", "02"})
+	testing.expect_value(t, submitted, Status.Ok)
+	modify(t, store, "UPDATE specialist_outbox SET state='uncertain',event_id='cli-1',generation=1 WHERE task_id='cli'")
+	testing.expect_value(t, reconcile_delivery(store, "cli-1", 1, "$cli"), Status.Ok)
 }

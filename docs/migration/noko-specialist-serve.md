@@ -446,8 +446,7 @@ revision and every other refusal are still final at once. This also covers `subm
 | Second service | `specialist service lease is held`, exit 1 |
 
 Cost: idle, ten one-row pragmas per second and one lease write per second. One table look per finished job. The look
-has no index on `specialist_dispatches.task_id`; SQLite builds a temporary one. That is small next to a job. An index
-would change the stored format and is left open.
+uses the index on `specialist_dispatches(task_id,state)` (docs/migration/noko-matrix.md, section 8.1).
 
 ## 10. Quint and Lean
 
@@ -669,7 +668,7 @@ Do not change `flowplan`, `flowrun`, `runhost`, `runstore`, `planhost`, `vendor`
 * Several jobs at the same time. Rust also runs one after another.
 * Recovery of a dispatch whose separate `execute` process dies while the service runs. It happens at the next start, as
   in Rust.
-* An index for the job look, and installation as a background service of the system.
+* Installation as a background service of the system.
 
 ## 15. Most likely to need attention in the build phase
 

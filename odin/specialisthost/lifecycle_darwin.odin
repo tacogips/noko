@@ -39,12 +39,32 @@ deterministic_id :: proc(parts: []string, allocator := context.temp_allocator) -
 	}
 	digest: [32]u8
 	sha2.final(&ctx, digest[:])
-	encoded := hex.encode(digest[:], allocator)
+	return hex_text(digest[:], allocator)
+}
+
+@(private)
+DIGEST_HEX :: 2 * sha2.DIGEST_SIZE_256
+
+// Lowercase hex of digest, or "" when it could not be built whole.
+@(private)
+hex_text :: proc(digest: []u8, allocator := context.temp_allocator) -> string {
+	encoded, failed := hex.encode(digest, allocator)
+	if failed != nil || len(encoded) != 2 * len(digest) {return ""}
 	return string(encoded)
 }
 
+// prefix and hex_len hex digits in temporary storage, or "" when either part is
+// incomplete.
+@(private)
+prefixed_hex :: proc(prefix, digits: string, hex_len: int) -> string {
+	if len(digits) != hex_len {return ""}
+	text, failed := strings.concatenate({prefix, digits}, context.temp_allocator)
+	return text if failed == nil else ""
+}
+
+// "specialist-" and the 64 hex digits of the dispatch id, or "". Temporary.
 child_session_id :: proc(dispatch_id: string) -> string {
-	return strings.concatenate({CHILD_PREFIX, deterministic_id({dispatch_id})}, context.temp_allocator)
+	return prefixed_hex(CHILD_PREFIX, deterministic_id({dispatch_id}), DIGEST_HEX)
 }
 
 // A process holds one lock file for as long as it runs a dispatch. The kernel
@@ -75,7 +95,7 @@ same_file :: proc(path: cstring, opened: ^posix.stat_t) -> bool {
 @(private)
 run_lock_path :: proc(root, dispatch_id: string) -> (path: cstring, ok: bool) {
 	digest := deterministic_id({dispatch_id})
-	if len(digest) != 2 * sha2.DIGEST_SIZE_256 {return nil, false}
+	if len(digest) != DIGEST_HEX {return nil, false}
 	name, failed := strings.concatenate({root, "/run-", digest, ".lock"}, context.temp_allocator)
 	if failed != nil {return nil, false}
 	cloned, clone_failed := strings.clone_to_cstring(name, context.temp_allocator)
@@ -137,6 +157,10 @@ Dispatch_Row :: struct {
 	phase: i64,
 }
 
+// The first continuation of a task. A test reads its plan.
+@(private)
+FIRST_PAYLOAD :: "SELECT payload FROM specialist_continuations WHERE task_id=?1 ORDER BY id LIMIT 1"
+
 @(private)
 dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row, status: Status) {
 	db := store.db
@@ -144,6 +168,8 @@ dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row,
 	if !ok {return {}, .Store_Failed}
 	out.start.task_id = existing.texts[0] if existing.found else dispatch_id
 	out.start.child_session = child_session_id(dispatch_id)
+	// An incomplete id is neither shown, compared nor stored.
+	if out.start.child_session == "" {return {}, .Store_Failed}
 	task, read := task_read(store, out.start.task_id)
 	if read != .Ok {return {}, read}
 	out.task = task
@@ -162,7 +188,7 @@ dispatch_read :: proc(store: ^Store, dispatch_id: string) -> (out: Dispatch_Row,
 		out.facts.child_matches = existing.texts[3] == out.start.child_session
 		out.phase = existing.integers[2]
 	}
-	payload, payload_ok := query(db, "SELECT payload FROM specialist_continuations WHERE task_id=?1 ORDER BY id LIMIT 1", 1, out.start.task_id)
+	payload, payload_ok := query(db, FIRST_PAYLOAD, 1, out.start.task_id)
 	if !payload_ok {return {}, .Store_Failed}
 	if !payload.found {return {}, .Not_Found}
 	out.start.payload = payload.texts[0]
@@ -286,7 +312,8 @@ finish_dispatch :: proc(store: ^Store, dispatch_id, task_id: string, expected_ve
 	if succeeded && answer != "" {
 		// The newest row is the completed state that the update just wrote. A CLI
 		// job has no room, so zero changed rows is right for it.
-		message := strings.concatenate({"task ", task_id, " is ", sp.state_name(.Completed), "\n\n", answer}, context.temp_allocator)
+		message, unmade := strings.concatenate({"task ", task_id, " is ", sp.state_name(.Completed), "\n\n", answer}, context.temp_allocator)
+		if unmade != nil {return finish(db, .Store_Failed)}
 		_, posted := execute(db, "UPDATE specialist_outbox SET payload=json_set(payload,'$.message',?2) WHERE seq=(SELECT max(seq) FROM specialist_outbox WHERE task_id=?1) AND room_id IS NOT NULL",
 			task_id, message)
 		if !posted {return finish(db, .Store_Failed)}
@@ -407,7 +434,7 @@ Lease :: struct {
 }
 
 @(private)
-later :: proc(ttl_seconds: i64) -> string {
+later :: proc(ttl_seconds: i64) -> Stamp {
 	return stamp(time.time_add(time.now(), time.Duration(ttl_seconds) * time.Second))
 }
 
@@ -417,7 +444,8 @@ acquire_lease :: proc(store: ^Store, name, holder: string, ttl_seconds: i64) -> 
 	row, ok := query(db, "SELECT holder,generation,stale_after FROM specialist_service_leases WHERE name=?1", 3, name)
 	if !ok {return {}, finish(db, .Store_Failed)}
 	has_holder := row.found && !row.null[0]
-	next, admitted := sp.lease_acquire_admit(has_holder, row.texts[2] < stamp(time.now()), row.integers[1])
+	now := stamp(time.now())
+	next, admitted := sp.lease_acquire_admit(has_holder, row.texts[2] < string(now[:]), row.integers[1])
 	if !admitted {return {}, finish(db, .Lease_Held)}
 	n, done := execute(db, "INSERT INTO specialist_service_leases(name,holder,generation,stale_after) VALUES(?1,?2,?3,?4) ON CONFLICT(name) DO UPDATE SET holder=excluded.holder,generation=excluded.generation,stale_after=excluded.stale_after",
 		name, holder, next, later(ttl_seconds))

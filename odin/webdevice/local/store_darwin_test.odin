@@ -4,6 +4,7 @@ package devicelocal
 
 import wd ".."
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -332,14 +333,52 @@ a_listener_never_sleeps_on_another_writer :: proc(t: ^testing.T) {
 	testing.expect_value(t, issued.calls, 1)
 }
 
-// One integer read through a raw connection, which upgrades nothing.
+// Attempts to open or prepare past the checked construction of the argument.
+@(private = "file", thread_local)
+raw_opens, raw_prepares: int
+
+// An allocator that grants allow requests and refuses every later one.
+@(private = "file")
+Refusing :: struct {
+	allow: int,
+}
+
+@(private = "file")
+refusing_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, location := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	r := (^Refusing)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if r.allow <= 0 {return nil, .Out_Of_Memory}
+		r.allow -= 1
+	}
+	backing := context.temp_allocator
+	return backing.procedure(backing.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+// A raw connection to the database below root, which upgrades nothing. Both
+// parts of its name are checked before SQLite sees them. The caller closes db
+// only when ok.
+@(private = "file")
+raw_open :: proc(root: string, allocator := context.temp_allocator) -> (db: rawptr, ok: bool) {
+	joined, join_error := strings.concatenate({root, "/", DATABASE_NAME}, allocator)
+	if join_error != nil {return nil, false}
+	path, path_error := strings.clone_to_cstring(joined, allocator)
+	if path_error != nil {return nil, false}
+	raw_opens += 1
+	handle: rawptr
+	if sqlite3_open_v2(path, &handle, SQLITE_OPEN_READWRITE, nil) != SQLITE_OK {
+		_ = sqlite3_close(handle)
+		return nil, false
+	}
+	return handle, true
+}
+
+// One integer read through a raw connection.
 @(private = "file")
 raw_count :: proc(t: ^testing.T, root: string, sql: cstring) -> i64 {
-	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, DATABASE_NAME), context.temp_allocator)
-	db: rawptr
-	opened := sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+	db, opened := raw_open(root)
+	if !testing.expect(t, opened) {return -1}
 	defer _ = sqlite3_close(db)
-	if !testing.expect_value(t, opened, i32(SQLITE_OK)) {return -1}
 	value, ok := scalar(db, sql)
 	testing.expect(t, ok)
 	return value
@@ -347,11 +386,9 @@ raw_count :: proc(t: ^testing.T, root: string, sql: cstring) -> i64 {
 
 @(private = "file")
 raw_change :: proc(t: ^testing.T, root: string, statements: ..cstring) -> bool {
-	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, DATABASE_NAME), context.temp_allocator)
-	db: rawptr
-	opened := sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+	db, opened := raw_open(root)
+	if !testing.expect(t, opened) {return false}
 	defer _ = sqlite3_close(db)
-	if !testing.expect_value(t, opened, i32(SQLITE_OK)) {return false}
 	for sql in statements {
 		if !testing.expect(t, exec(db, sql)) {return false}
 	}
@@ -368,11 +405,9 @@ STORE_IMAGE :: "SELECT (SELECT group_concat(quote(type)||quote(name)||quote(sql)
 
 @(private = "file")
 raw_image :: proc(t: ^testing.T, root: string) -> (image: string, ok: bool) {
-	path := strings.clone_to_cstring(fmt.tprintf("%s/%s", root, DATABASE_NAME), context.temp_allocator)
-	db: rawptr
-	rc := sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, nil)
+	db, opened := raw_open(root)
+	if !testing.expect(t, opened) {return "", false}
 	defer _ = sqlite3_close(db)
-	if !testing.expect_value(t, rc, i32(SQLITE_OK)) {return "", false}
 	stmt, prepared := prepare(db, STORE_IMAGE, nil)
 	if !testing.expect(t, prepared) {return "", false}
 	defer finish(stmt)
@@ -479,6 +514,14 @@ an_older_store_gains_both_indexes_or_nothing :: proc(t: ^testing.T) {
 		if !raw_change(t, root, row.remove) {return}
 	}
 
+	// Neither part of a raw connection's name reaches SQLite half built.
+	for allow in 0 ..< 2 {
+		refusing := Refusing{allow = allow}
+		before := raw_opens
+		db, raw := raw_open(root, {refusing_proc, &refusing})
+		testing.expect(t, !raw && db == nil && raw_opens == before)
+	}
+
 	// The upgraded store keeps its pending request.
 	s, ok = opened(t, root)
 	if !ok {return}
@@ -513,21 +556,44 @@ initials :: proc(list: ^Device_List) -> string {
 	return strings.to_string(b)
 }
 
+// Faults of one plan read: the step that would end it fails, or a line is
+// written short.
+@(private = "file", thread_local)
+plan_fails_at_end, plan_writes_short: bool
+
+// The plan of sql, one line per row. Nothing is returned unless every argument
+// was built, every row was copied and written whole, and the statement ended
+// with SQLITE_DONE after at least one row.
+@(private = "file")
+plan_of :: proc(s: ^Store, sql: cstring, allocator := context.temp_allocator) -> (plan: string, ok: bool) {
+	joined, join_error := strings.concatenate({"EXPLAIN QUERY PLAN ", string(sql)}, allocator)
+	if join_error != nil {return "", false}
+	explain, explain_error := strings.clone_to_cstring(joined, allocator)
+	if explain_error != nil {return "", false}
+	raw_prepares += 1
+	stmt := prepare(s.db, explain, nil) or_return
+	defer finish(stmt)
+	b, builder_error := strings.builder_make(context.temp_allocator)
+	if builder_error != nil {return "", false}
+	for {
+		rc := sqlite3_step(stmt)
+		if rc == SQLITE_DONE && !plan_fails_at_end {break}
+		if rc != SQLITE_ROW {return "", false}
+		line: [256]u8
+		n := column_copy(stmt, 3, SQLITE_TEXT, line[:]) or_return
+		kept := n / 2 if plan_writes_short else n
+		if strings.write_string(&b, string(line[:kept])) != n {return "", false}
+		if strings.write_byte(&b, '\n') != 1 {return "", false}
+	}
+	if strings.builder_len(b) == 0 {return "", false}
+	return strings.to_string(b), true
+}
+
 @(private = "file")
 planned :: proc(t: ^testing.T, s: ^Store, sql: cstring) -> string {
-	explain := strings.clone_to_cstring(fmt.tprintf("EXPLAIN QUERY PLAN %s", sql), context.temp_allocator)
-	stmt, ok := prepare(s.db, explain, nil)
-	if !testing.expect(t, ok) {return ""}
-	defer finish(stmt)
-	b := strings.builder_make(context.temp_allocator)
-	for sqlite3_step(stmt) == SQLITE_ROW {
-		line: [256]u8
-		n, read := column_copy(stmt, 3, SQLITE_TEXT, line[:])
-		testing.expect(t, read)
-		strings.write_string(&b, string(line[:n]))
-		strings.write_byte(&b, '\n')
-	}
-	return strings.to_string(b)
+	plan, ok := plan_of(s, sql)
+	testing.expect(t, ok, "the query plan was not read whole")
+	return plan
 }
 
 // With the same eligible rows, twice the ended history costs a start and a
@@ -565,6 +631,24 @@ ended_devices_are_never_visited :: proc(t: ^testing.T) {
 		for sql in ([]cstring{START_EXPIRE, START_ACTIVE}) {
 			start_plan := planned(t, s, sql)
 			testing.expect(t, strings.contains(start_plan, "devices_by_status") && !strings.contains(start_plan, "SCAN devices"), start_plan)
+		}
+
+		// A plan that fails at its end, or is written short, is no evidence,
+		// though its first lines name both indexes.
+		plan_fails_at_end = true
+		cut_plan, cut_ok := plan_of(s, LIST_DEVICES)
+		plan_fails_at_end = false
+		testing.expect(t, !cut_ok && cut_plan == "")
+		plan_writes_short = true
+		short_plan, short_ok := plan_of(s, LIST_DEVICES)
+		plan_writes_short = false
+		testing.expect(t, !short_ok && short_plan == "")
+		// Neither part of the statement text reaches SQLite half built.
+		for allow in 0 ..< 2 {
+			refusing := Refusing{allow = allow}
+			before := raw_prepares
+			none, built := plan_of(s, LIST_DEVICES, {refusing_proc, &refusing})
+			testing.expect(t, !built && none == "" && raw_prepares == before)
 		}
 
 		vm_steps = 0
