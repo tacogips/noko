@@ -670,7 +670,7 @@ main :: proc() {
 		os.exit(gmail.process_main(args[2:]))
 	}
 	if len(args) >= 2 && args[1] == "google" {os.exit(google_main(args[2:]))}
-	// Read Google Docs, Sheets and Drive with the sign-in of `noko google auth`.
+	// Read and change Google Docs, Sheets and Drive with the sign-in of `noko google auth`.
 	if len(args) >= 2 && args[1] == "gdocs" {os.exit(gdocs_main(args[2:]))}
 	// Public web pages and feeds: public addresses only, no credential, untrusted text.
 	if len(args) >= 2 && args[1] == "web" {

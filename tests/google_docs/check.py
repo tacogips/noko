@@ -27,7 +27,8 @@ from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
 OAUTH, DOCS, SHEETS, DRIVE = "oauth2.googleapis.com", "docs.googleapis.com", "sheets.googleapis.com", "www.googleapis.com"
-APIS = (DOCS, SHEETS, DRIVE)
+UPLOAD = "upload.googleapis.com"
+APIS = (DOCS, SHEETS, DRIVE, UPLOAD)
 PROCESS_LIMIT = 1800
 P = "https://www.googleapis.com/auth/"
 DOCS_SCOPE = P + "documents.readonly"
@@ -555,8 +556,8 @@ def shipped(c):
 
     for args in ([], ["--help"], ["-h"], ["help"]):
         require(b"noko gdocs document get --document-id ID" in noko(*args)[0], "help")
-    out, err = noko("files", "delete", "--file-id", "f1", code=2)
-    equal((out, error_of(err)["code"]), (b"", "FORBIDDEN_COMMAND"), "a write command")
+    out, err = noko("files", "shred", "--file-id", "f1", code=2)
+    equal((out, error_of(err)["code"]), (b"", "FORBIDDEN_COMMAND"), "an unknown command")
     equal(error_of(noko("files", "get", code=2)[1])["code"], "INVALID_ARGUMENT", "usage")
     for words, options, _, _, _ in ROUTES:
         args = words.split() + [str(source) if x == "INPUT" else x for x in options]
@@ -573,10 +574,10 @@ CASES = [routes, document, pages, body, save, replace, show, sizes, renewed, due
          shipped]
 
 
-def run_cases(driver, noko, directory, names=None):
+def run_cases(driver, noko, directory, names=None, cases=CASES):
     """Runs the cases with at most two at once; returns {name: error} of the failed ones."""
     run = Run(driver, noko, directory)
-    chosen = [f for f in CASES if names is None or f.__name__ in names]
+    chosen = [f for f in cases if names is None or f.__name__ in names]
 
     def one(case):
         start = time.monotonic()

@@ -10,7 +10,7 @@ Target :: enum u8 {
 }
 
 @(private)
-read_input :: proc(path: string, allocator := context.allocator) -> ([]u8, Status) {
+read_input :: proc(path: string, limit: u64, allocator := context.allocator) -> ([]u8, Status) {
 	return nil, .Unsupported
 }
 

@@ -40,9 +40,10 @@ S :: "https://sheets.googleapis.com/v4/spreadsheets/s1"
 @(private = "file")
 V :: "https://www.googleapis.com/drive/v3"
 
-// An array literal over the enum: a missing operation does not compile.
+// The reads. The test `routes` requires a row for each read and no other one;
+// write_test.odin holds the rows of the changes.
 @(private = "file")
-ROUTES := [Operation]Route {
+ROUTES := #partial [Operation]Route {
 	.Document_Get = {
 		"document get --document-id d1 --include-tabs-content true --suggestions-view-mode SUGGESTIONS_INLINE",
 		D + "/d1?includeTabsContent=true&suggestionsViewMode=SUGGESTIONS_INLINE",
@@ -154,6 +155,8 @@ ROUTES := [Operation]Route {
 routes :: proc(t: ^testing.T) {
 	buffer := make([]u8, URL_LIMIT, context.temp_allocator)
 	for row, op in ROUTES {
+		testing.expectf(t, (row.full != "") == (COMMANDS[op].change == .None), "%v: a row for each read only", op)
+		if row.full == "" {continue}
 		for pair in ([][2]string{{row.full, row.full_url}, {row.bare, row.bare_url}}) {
 			r, parsed := cli_parse(words(pair[0]))
 			testing.expect_value(t, parsed, Parsed.Ok)
@@ -287,25 +290,25 @@ numbers :: proc(t: ^testing.T) {
 	}
 }
 
-// Every write command of the Rust catalog.
+// Words near the commands that exist in neither version.
 @(test)
-write_commands_are_unknown :: proc(t: ^testing.T) {
+unknown_commands :: proc(t: ^testing.T) {
 	commands := [?]string {
-		"document create", "document batch-update",
-		"spreadsheet create", "spreadsheet batch-update", "sheet copy-to", "values append", "values update",
-		"values clear", "values batch-update", "values batch-clear", "values batch-clear-by-data-filter",
-		"values batch-update-by-data-filter",
-		"folders create", "files upload", "files copy", "files replace-content", "files rename", "files move",
-		"files trash", "files untrash", "files delete", "permissions create", "permissions update",
-		"permissions delete", "comments create", "comments update", "comments delete", "replies create",
-		"replies update", "replies delete", "revisions update",
+		"files shred", "document delete", "spreadsheet delete", "sheet copy", "values delete", "folders delete",
+		"drives create",
 	}
-	testing.expect_value(t, len(commands), 31)
 	for line in commands {expect_parse(t, words(line), .Unknown_Command)}
 	err: strings.Builder
 	defer strings.builder_destroy(&err)
 	testing.expect_value(t, report_parse(.Unknown_Command, &err), 2)
-	testing.expect_value(t, strings.to_string(err), `{"error":{"code":"FORBIDDEN_COMMAND","message":"noko gdocs has no such read command. Run: noko gdocs --help"}}` + "\n")
+	testing.expect_value(t, strings.to_string(err), `{"error":{"code":"FORBIDDEN_COMMAND","message":"noko gdocs has no such command. Run: noko gdocs --help"}}` + "\n")
+	// The one command of Rust that is refused, with or without further words.
+	for line in ([]string{"files replace-content", "files replace-content --file-id f1 --input x"}) {
+		expect_parse(t, words(line), .Unavailable)
+	}
+	strings.builder_reset(&err)
+	testing.expect_value(t, report_parse(.Unavailable, &err), 5)
+	testing.expect_value(t, strings.to_string(err), `{"error":{"code":"COMMAND_UNAVAILABLE","message":"noko cannot check a file before it replaces the content, so this command is not available."}}` + "\n")
 }
 
 @(test)
@@ -314,7 +317,8 @@ family_matches_the_commands :: proc(t: ^testing.T) {
 	family, found := registry.find("googledocs")
 	testing.expect(t, found)
 	if !found {return}
-	testing.expect_value(t, len(family.operations), 26)
+	testing.expect_value(t, len(family.operations), 56)
+	testing.expect_value(t, len(family.hosts), 4)
 	testing.expect_value(t, len(family.hosts), len(HOSTS))
 	testing.expect_value(t, len(family.credential_hosts), len(HOSTS))
 	for host, i in HOSTS {
@@ -323,19 +327,26 @@ family_matches_the_commands :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, family.credential_header, "Authorization")
 	testing.expect_value(t, family.credential_prefix, "Bearer ")
+	BASE :: "https://www.googleapis.com/auth/"
 	for op in Operation {
-		want := "https://www.googleapis.com/auth/drive.readonly"
+		want: string
+		effect := registry.Effect.Read
 		#partial switch op {
-		case .Document_Get:
-			want = "https://www.googleapis.com/auth/documents.readonly"
-		case .Spreadsheet_Get ..= .Metadata_Search:
-			want = "https://www.googleapis.com/auth/spreadsheets.readonly"
+		case .Document_Get:                                 want = BASE + "documents.readonly"
+		case .Spreadsheet_Get ..= .Metadata_Search:         want = BASE + "spreadsheets.readonly"
+		case .About_Get ..= .Revisions_Download:            want = BASE + "drive.readonly"
+		case .Document_Create, .Document_Update:            want, effect = BASE + "documents", .Write
+		case .Spreadsheet_Create ..= .Values_Filter_Update: want, effect = BASE + "spreadsheets", .Write
+		case .Files_Delete, .Permissions_Delete, .Comments_Delete, .Replies_Delete:
+			want, effect = BASE + "drive.file", .Delete
+		case:
+			want, effect = BASE + "drive.file", .Write
 		}
 		matches := 0
 		for row in family.operations {
 			if row.id != operation_id(op) {continue}
 			matches += 1
-			testing.expect_value(t, row.effect, registry.Effect.Read)
+			testing.expect_value(t, row.effect, effect)
 			testing.expect_value(t, row.scope, want)
 		}
 		testing.expectf(t, matches == 1, "%v has %d rows", op, matches)
@@ -500,7 +511,7 @@ messages :: proc(t: ^testing.T) {
 	} {
 		{false, {status = .Unset}, "PROVIDER_ERROR", 5, "No result."},
 		{false, {status = .Invalid_Argument, detail = "d"}, "INVALID_ARGUMENT", 2, "d"},
-		{false, {status = .Forbidden_Command}, "FORBIDDEN_COMMAND", 2, "noko gdocs has no such read command. Run: noko gdocs --help"},
+		{false, {status = .Forbidden_Command}, "FORBIDDEN_COMMAND", 2, "noko gdocs has no such command. Run: noko gdocs --help"},
 		{false, {status = .Input_Too_Large}, "INPUT_TOO_LARGE", 2, "The input is too large."},
 		{false, {status = .Output_Exists}, "OUTPUT_EXISTS", 2, "The output file exists. Add --overwrite to replace it."},
 		{false, {status = .Output_Required}, "OUTPUT_REQUIRED", 2, "This file is not text. Add --output PATH."},

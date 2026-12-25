@@ -154,6 +154,8 @@ Status :: enum u8 {
 	Cancelled,
 	Memory,
 	Unsupported,
+	Outcome_Unknown, // a change may have happened
+	Command_Unavailable,
 }
 
 @(private)
@@ -190,6 +192,8 @@ EXITS := [Status]Exit {
 	.Cancelled            = {"CANCELLED", 130},
 	.Memory               = {"MEMORY", 1},
 	.Unsupported          = {"UNSUPPORTED", 1},
+	.Outcome_Unknown      = {"OUTCOME_UNKNOWN", 5},
+	.Command_Unavailable  = {"COMMAND_UNAVAILABLE", 5},
 }
 
 @(private)
@@ -198,10 +202,21 @@ Outcome :: struct {
 	http:    int,
 	code:    transport.Code,
 	sign_in: google.Status,
-	detail:  string, // fixed text for Invalid_Argument
+	detail:  string, // fixed text; replaces the usual one where it is set
 }
 
-// The meaning of an HTTP status other than 200.
+@(private)
+UNKNOWN_TEXT :: "Google may have made the change. Check the result before you run the command again."
+@(private)
+UNUSABLE_TEXT :: "Google accepted the change, but its answer cannot be used. Check the result before you run the command again."
+@(private)
+LEAKED_TEXT :: "Google made the change. Its answer holds the access token, so it was not printed."
+@(private)
+REPLACE_TEXT :: "noko cannot check a file before it replaces the content, so this command is not available."
+@(private)
+EXPECTED_TEXT :: "noko cannot check --expected-modified-time or --expected-role yet. Nothing was changed."
+
+// The meaning of an HTTP status that is not accepted.
 @(private)
 status_of_http :: proc(status: int, body: []u8) -> Status {
 	switch status {
@@ -245,15 +260,16 @@ write_failure :: proc(err: ^strings.Builder, o: Outcome, r: ^Request) -> int {
 	case .Invalid_Argument:
 		w(&text, o.detail)
 	case .Forbidden_Command:
-		w(&text, "noko gdocs has no such read command. Run: noko gdocs --help")
+		w(&text, "noko gdocs has no such command. Run: noko gdocs --help")
 	case .Input_Too_Large:
 		w(&text, "The input is too large.")
+		if .Upload in c.traits {w(&text, " Raise it with --max-bytes (at most 67108864).")}
 	case .Output_Exists:
 		w(&text, "The output file exists. Add --overwrite to replace it.")
 	case .Output_Required:
 		w(&text, "This file is not text. Add --output PATH.")
 	case .Redaction_Failure:
-		w(&text, "The reply holds the access token, so it was not printed.")
+		w(&text, o.detail != "" ? o.detail : "The reply holds the access token, so it was not printed.")
 	case .Unsupported_Document:
 		w(&text, "Google cannot download this file as it is. ")
 		w(&text, EXPORT_HINT)
@@ -303,16 +319,33 @@ write_failure :: proc(err: ^strings.Builder, o: Outcome, r: ^Request) -> int {
 		w(&text, "Out of memory.")
 	case .Unsupported:
 		w(&text, "noko gdocs is not supported on this system.")
+	case .Outcome_Unknown:
+		w(&text, o.detail != "" ? o.detail : UNKNOWN_TEXT)
+	case .Command_Unavailable:
+		w(&text, o.detail)
+	}
+	// drive.file reaches only files of this application.
+	if c.change != .None && c.api == DRIVE_API && (o.status == .Access_Denied || o.status == .Not_Found) {
+		w(&text, " With this sign-in noko can change only files that it created or that were opened with it.")
+	}
+	// Every failure that leaves the file in doubt is OUTCOME_UNKNOWN.
+	#partial switch o.status {
+	case .Transport_Failure, .Cancelled, .Provider_Error, .Response_Invalid, .Rate_Limited:
+		if .Upload in c.traits {w(&text, " The file was not created.")}
 	}
 	google.write_error(err, exit.code, strings.to_string(text))
 	return exit.exit
 }
 
-// The usage error for a failed cli_parse; returns 2.
+// The error for a failed cli_parse; returns the exit code.
 report_parse :: proc(p: Parsed, err: ^strings.Builder) -> int {
 	if p == .Unknown_Command {
 		r: Request
 		return write_failure(err, {status = .Forbidden_Command}, &r)
+	}
+	if p == .Unavailable {
+		r: Request
+		return write_failure(err, {status = .Command_Unavailable, detail = REPLACE_TEXT}, &r)
 	}
 	google.write_error(err, EXITS[.Invalid_Argument].code, "Bad arguments. Run: noko gdocs --help")
 	return EXITS[.Invalid_Argument].exit
