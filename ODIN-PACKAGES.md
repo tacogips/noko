@@ -63,3 +63,9 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+`odin/connectors/calendar` is `noko calendar`: Google Calendar reads and changes
+with the account of `connectors/google`. It owns argument checks, the change
+protocol (`change.qnt`) and its own strict JSON; the host owns HOME, the store
+and the clients. `mise run verify:calendar` is its gate
+(`docs/migration/noko-calendar.md`).

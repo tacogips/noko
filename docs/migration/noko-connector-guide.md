@@ -134,5 +134,7 @@ once more with `rejected = lease.generation`. The store is
 
 Only Google has a sign-in and commands to list and revoke accounts. The shipped
 `noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
-and there is no Docs or Calendar connector (N36, N38). Linux and Windows report
+and there is no Docs connector (N36). `noko calendar`
+([noko-calendar.md](noko-calendar.md)) reads and changes Google Calendar; it is
+not yet built, tested or used with a real account. Linux and Windows report
 `Unsupported`.

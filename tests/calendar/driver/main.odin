@@ -1,0 +1,177 @@
+// Test driver for noko calendar, built with the shipped configuration. It
+// stores a grant or runs one command against loopback TLS servers. Secrets
+// arrive on standard input only and are never printed. Waits are recorded in a
+// file and return at once.
+//
+// usage: driver put|run <config.json>
+package main
+
+import "core:crypto/cert_store"
+import "core:encoding/json"
+import "core:fmt"
+import "core:mem/virtual"
+import "core:os"
+import "core:strings"
+import "core:thread"
+import "core:time"
+import auth "../../../odin/connectors/auth"
+import calendar "../../../odin/connectors/calendar"
+import google "../../../odin/connectors/google"
+import registry "../../../odin/connectors/registry"
+import secret "../../../odin/connectors/secret"
+import transport "../../../odin/connectors/transport"
+
+Grant_Config :: struct {
+	host: string,
+	port: int,
+}
+
+Config :: struct {
+	root:         string,
+	roots:        []string,
+	grants:       []Grant_Config,
+	account:      string,
+	args:         []string, // the words after "noko calendar"
+	scopes:       string,
+	expires_at:   i64,
+	pause_file:   string,
+	cancel_after: string, // cancel once this file exists
+}
+
+Secrets :: struct {
+	access, refresh, client_private: string,
+}
+
+config: Config
+secrets: Secrets
+cancel: transport.Cancel
+store: auth.Store
+roots: cert_store.Store
+setup: transport.Test_Setup
+grants: [dynamic]transport.Test_Grant
+pauses: strings.Builder
+
+die :: proc(what: string) -> ! {
+	fmt.eprintln("driver:", what)
+	os.exit(2)
+}
+
+now :: proc(_: rawptr) -> i64 {
+	return time.time_to_unix(time.now())
+}
+
+pause :: proc(_: rawptr, ms: i64) -> bool {
+	fmt.sbprintf(&pauses, "%d\n", ms)
+	if os.write_entire_file(config.pause_file, strings.to_string(pauses)) != nil {die("pause file")}
+	return true
+}
+
+open_client :: proc(client: ^transport.Client, service: string) {
+	family, found := registry.find(service)
+	if !found {die("no family")}
+	if code := transport.client_open(client, {hosts = family.hosts, test = &setup}); code != .None {die(transport.code_text(code))}
+}
+
+trust :: proc() {
+	cert_store.init(&roots)
+	for path in config.roots {
+		pem, err := os.read_entire_file(path, context.allocator)
+		if err != nil || cert_store.append_pem(&roots, pem) != nil {die("roots")}
+	}
+	for g in config.grants {
+		append(&grants, transport.Test_Grant{host = g.host, address = {127, 0, 0, 1}, port = u16(g.port)})
+	}
+	setup = {grants = grants[:], roots = &roots}
+}
+
+start_cancel :: proc() {
+	if config.cancel_after == "" {return}
+	// Reads globals only and frees its own handle, so nobody joins it.
+	th := thread.create_and_start(proc() {
+		for !os.exists(config.cancel_after) {time.sleep(5 * time.Millisecond)}
+		time.sleep(100 * time.Millisecond)
+		transport.cancel(&cancel)
+	}, self_cleanup = true)
+	if th == nil {die("no thread for the cancellation")}
+}
+
+make_token :: proc(value: string) -> secret.Secret {
+	s, ok := secret.make_secret(value)
+	if !ok {die("secret")}
+	return s
+}
+
+run_put :: proc() -> int {
+	grant := auth.Grant {
+		scopes         = config.scopes,
+		client_id      = "fixture-client",
+		expires_at     = config.expires_at,
+		access         = make_token(secrets.access),
+		refresh_key    = make_token(secrets.refresh),
+		client_private = make_token(secrets.client_private),
+	}
+	_, st := auth.put(&store, google.SERVICE, config.account, grant)
+	if st != .Ok {die(auth.status_text(st))}
+	return 0
+}
+
+run_command :: proc() -> int {
+	arena: virtual.Arena
+	if virtual.arena_init_growing(&arena) != nil {die("arena")}
+	defer virtual.arena_destroy(&arena)
+	allocator := virtual.arena_allocator(&arena)
+	plan, prepared := calendar.prepare(config.args, allocator)
+	if prepared != .Ok {
+		b := strings.builder_make()
+		calendar.write_usage_error(&b, prepared)
+		os.write_string(os.stderr, strings.to_string(b))
+		code, _ := calendar.exit_of(prepared)
+		return code
+	}
+	if plan.help {
+		os.write_string(os.stdout, calendar.USAGE)
+		return 0
+	}
+	trust()
+	sign_in_client, client: transport.Client
+	open_client(&sign_in_client, google.SERVICE)
+	open_client(&client, calendar.SERVICE)
+	defer transport.client_close(&sign_in_client)
+	defer transport.client_close(&client)
+	sign_in := google.Env{store = &store, client = &sign_in_client, cancel = &cancel, now = now}
+	env := calendar.Env{google_env = &sign_in, client = &client, pause = pause}
+	start_cancel()
+	out: [dynamic]u8
+	defer delete(out)
+	err := strings.builder_make()
+	defer strings.builder_destroy(&err)
+	code := calendar.run(&env, &plan, allocator, &out, &err)
+	os.write_string(os.stderr, strings.to_string(err))
+	if _, werr := os.write(os.stdout, out[:]); werr != nil {die("output")}
+	return code
+}
+
+main :: proc() {
+	if len(os.args) != 3 {die("usage: driver put|run <config.json>")}
+	data, err := os.read_entire_file(os.args[2], context.allocator)
+	if err != nil || json.unmarshal(data, &config) != nil {die("config")}
+	input: [dynamic]u8
+	buf: [4096]u8
+	for {
+		n, rerr := os.read(os.stdin, buf[:])
+		if n <= 0 || rerr != nil {break}
+		append(&input, ..buf[:n])
+	}
+	if len(input) > 0 && json.unmarshal(input[:], &secrets) != nil {die("secrets")}
+	st: auth.Status
+	store, st = auth.open(config.root, true)
+	if st != .Ok {die(auth.status_text(st))}
+	code: int
+	switch os.args[1] {
+	case "put": code = run_put()
+	case "run": code = run_command()
+	case:       die("unknown operation")
+	}
+	auth.close(&store)
+	os.exit(code)
+}
