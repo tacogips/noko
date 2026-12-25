@@ -188,6 +188,7 @@ def main():
     shutil.copytree(TESTS / "golden", shadow / "golden")
     shutil.copy(TESTS / "cases.txt", shadow / "cases.txt")
     shutil.copy(TESTS / "stress_cases.txt", shadow / "stress_cases.txt")
+    shutil.copy(TESTS / "office_cases.txt", shadow / "office_cases.txt")
     golden = shadow / "golden/basic.out"
     data = bytearray(golden.read_bytes())
     data[data.index(b"alpha")] ^= 0x01

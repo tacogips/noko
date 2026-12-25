@@ -11,6 +11,8 @@ from pathlib import Path
 import struct
 import zipfile
 
+import office_fixtures
+
 
 def build_pdf(objects, header=b"%PDF-1.7\n", trailer=b""):
     out = bytearray(header)
@@ -254,7 +256,7 @@ FILES = {
 def build(directory):
     d = Path(directory)
     os.chmod(d, 0o700)
-    for name, data in {**FILES, **EPUB_FILES}.items():
+    for name, data in {**FILES, **EPUB_FILES, **office_fixtures.files()}.items():
         p = d / name
         p.write_bytes(data)
         os.chmod(p, 0o600)

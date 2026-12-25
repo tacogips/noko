@@ -18,6 +18,7 @@ import time
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "anydoc"))
 import fixtures  # noqa: E402  (tests/anydoc/fixtures.py: synthetic bytes only)
+import office_fixtures  # noqa: E402
 
 ANYDOC = HERE.parent / "anydoc"
 CANARY = "CANARY-secret-4d2e"
@@ -27,12 +28,12 @@ CHMOD = shutil.which("chmod") or "/bin/chmod"
 
 AUTH = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody"
 DOC_ROWS = [
-    ("noko.document.detect", "classify local CSV, text, Markdown, RTF, PDF and EPUB documents without converting",
+    ("noko.document.detect", "classify local CSV, text, Markdown, RTF, PDF, EPUB and Office documents without converting",
      "noko document detect --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--output json]",
      'noko document detect --authorize-read --directory "$DIR" --file report.csv --file notes.pdf',
      "reads a bounded prefix of each LEAF inside DIR but an eligible size-capped EPUB is read in full to index it, never converts or follows links", AUTH,
      "itself; noko document detect --help"),
-    ("noko.document.convert", "convert local CSV, text, Markdown, RTF, PDF text and EPUB to untrusted Markdown",
+    ("noko.document.convert", "convert local CSV, text, Markdown, RTF, PDF text, EPUB and Office documents to untrusted Markdown",
      "noko document convert --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--max-output-kib N] [--output json]",
      'noko document convert --authorize-read --directory "$DIR" --file report.csv --policy continue',
      "reads each LEAF inside DIR (an eligible size-capped EPUB is read in full) and prints bounded Markdown as untrusted data, never executes it", AUTH,
@@ -147,10 +148,11 @@ def usage_of(stdout):
 # ---- fixtures -------------------------------------------------------------------------------
 
 CASES = []
-for raw in (ANYDOC / "cases.txt").read_text().splitlines():
-    line = raw.strip()
-    if line and not line.startswith("#"):
-        CASES.append(line.split())
+for table in ("cases.txt", "office_cases.txt"):
+    for raw in (ANYDOC / table).read_text().splitlines():
+        line = raw.strip()
+        if line and not line.startswith("#"):
+            CASES.append(line.split())
 
 
 def snake(name):
@@ -189,7 +191,7 @@ def build_fixtures(fx):
         p = fx / name
         p.write_bytes(data)
         os.chmod(p, 0o600)
-    return {**fixtures.FILES, **fixtures.EPUB_FILES, **extras}
+    return {**fixtures.FILES, **fixtures.EPUB_FILES, **office_fixtures.files(), **extras}
 
 
 # ---- the suite --------------------------------------------------------------------------------
@@ -399,7 +401,7 @@ def suite(binary, work, label, only=None, log=None):
         p = run(doc("detect", names, "--policy", "continue"))
         items = [("ok", "csv", len(files["basic.csv"])), ("ok", "text", len(files["notes.txt"])), ("ok", "markdown", len(files["readme.md"])),
                  ("ok", "rtf", len(files["sample.rtf"])), ("ok", "pdf", len(files["three.pdf"])), ("ok", "csv", len(files["japanese.csv"])),
-                 ("fail", "unsupported"), ("fail", "unsupported"), ("fail", "io"), ("fail", "denied")]
+                 ("ok", "excel", len(files["sheet.xlsx"])), ("fail", "unsupported"), ("fail", "io"), ("fail", "denied")]
         success(p, "detect batch", "detect", items, exit_code=1, names=names)
         check(b"markdown\":" not in p.stdout.replace(b'"format":"markdown"', b""), "detect printed converted content")
         check(b"untrusted" not in p.stdout, "detect printed a conversion marker")

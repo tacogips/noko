@@ -198,8 +198,8 @@ scenario_order :: proc(env: Env) {
 
 	// Detect: classification without parsing, nothing converted.
 	dn := []string{"basic.csv", "three.pdf", "sample.rtf", "bad.rtf", "locked.pdf", "fake.pdf", "sheet.xlsx", "noext", "notes.txt", "readme.md", "zipped.txt"}
-	wf := []string{"Csv", "Pdf", "Rtf", "Rtf", "Pdf", "Pdf", "Unknown", "Unknown", "Text", "Markdown", "Unknown"}
-	wk := []string{"None", "None", "None", "None", "None", "None", "Unsupported", "Unsupported", "None", "None", "Unsupported"}
+	wf := []string{"Csv", "Pdf", "Rtf", "Rtf", "Pdf", "Pdf", "Excel", "Unknown", "Text", "Markdown", "Unknown"}
+	wk := []string{"None", "None", "None", "None", "None", "None", "None", "Unsupported", "None", "None", "Unsupported"}
 	b, _ = run_batch(env.dirfd, .Detect, .Continue, dn, base_limits())
 	check(b.completed == len(dn), "detect: completed %d", b.completed)
 	check(len(b.arena) == 0, "detect: arena allocated")
@@ -900,6 +900,14 @@ main :: proc() {
 	cases := parse_cases(string(text))
 	check(len(cases) >= 30, "only %d cases", len(cases))
 	scenario_all(env, cases[:])
+	office_text, office_ok := read_file(fmt.tprintf("%s/office_cases.txt", env.tests), context.temp_allocator)
+	if !office_ok {
+		fmt.eprintln("cannot read office_cases.txt")
+		os.exit(2)
+	}
+	office_cases := parse_cases(string(office_text))
+	check(len(office_cases) >= 20, "only %d office cases", len(office_cases))
+	scenario_all(env, office_cases[:])
 	scenario_order(env)
 	scenario_limits(env)
 	scenario_reject(env)

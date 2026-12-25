@@ -12,6 +12,7 @@ import "base:runtime"
 import "core:sys/posix"
 import pdf "../../../vendor/odin-pdf"
 import anydoc ".."
+import office "../office"
 
 Grant :: struct {
 	dir:  i32, // borrowed descriptor, never closed here
@@ -218,6 +219,9 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 		if anydoc.epub_candidate(name, head[:int(want)]) {
 			return detect_epub(c, index, fd, opened, head[:], int(want))
 		}
+		if of := anydoc.office_candidate(name, head[:int(want)]); of != .Unknown {
+			return {format = of, input_bytes = size}
+		}
 		format, df := anydoc.detect(name, head[:int(want)])
 		return {format = format, failure = df, input_bytes = size}
 	}
@@ -231,6 +235,8 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	if anydoc.epub_candidate(name, head) {
 		if f := convert_marker(input, b, l); f != .None {return {failure = f}}
 		format = .Epub
+	} else if of := anydoc.office_candidate(name, head); of != .Unknown {
+		format = of
 	} else {
 		df: anydoc.Failure
 		format, df = anydoc.detect(name, head)
@@ -248,6 +254,8 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 		res = convert_pdf(input, out, b, l, c.allocator)
 	case .Epub:
 		res = epub_convert(input, out, b, l, c.allocator)
+	case .Doc, .Docx, .Ppt, .Pptx, .Excel, .Odt, .Ods, .Odp:
+		res = office.convert(format, input, out, b, l, c.allocator)
 	case:
 		res = anydoc.convert_textual(format, input, out, b, l)
 	}

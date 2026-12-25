@@ -1,7 +1,7 @@
 # Anydoc local connector: contract and parity matrix
 
-Scope: local detection and conversion of CSV, text, Markdown, RTF, PDF text and EPUB into
-untrusted Markdown, from direct children of one operator-lent directory. The connector
+Scope: local detection and conversion of CSV, text, Markdown, RTF, PDF text, EPUB and Office
+documents into untrusted Markdown, from direct children of one operator-lent directory. The connector
 catalog entry and the Noko CLI wiring are a separate integration.
 
 ## Packages
@@ -9,7 +9,8 @@ catalog entry and the Noko CLI wiring are a separate integration.
 | Package | Role | Imports |
 | --- | --- | --- |
 | `odin/anydoc` | Values, admission, detection, converters, sink, charging, `advance` | `base:runtime`, `core:unicode/utf8` only |
-| `odin/anydoc/local` | Darwin run: descriptor I/O, PDF through pinned `vendor/odin-pdf`, EPUB through pinned `vendor/odin-epub` (the only importer) | `odin/anydoc`, `core:sys/posix`, `vendor/odin-pdf`, `vendor/odin-epub` |
+| `odin/anydoc/local` | Darwin run: descriptor I/O, PDF through pinned `vendor/odin-pdf`, EPUB through pinned `vendor/odin-epub` (the only importer) | `odin/anydoc`, `odin/anydoc/office`, `core:sys/posix`, `vendor/odin-pdf`, `vendor/odin-epub` |
+| `odin/anydoc/office` | Pure text extraction from Office, OpenDocument, Word 97 and PowerPoint 97 bytes: bounded ZIP, XML and compound file readers | `odin/anydoc`, `base:runtime`, `core:compress`, `core:compress/deflate`, `core:hash`, `core:io`, `core:slice`, `core:unicode/utf8` |
 | `tests/anydoc` | Clean consumer, fixtures, goldens, negative controls, `check.py` | public API only |
 
 ## Authority
@@ -73,14 +74,17 @@ cancel; terminal states absorb every event; no suffix item is read.
 | RTF binary, bad escape, overflow, unpaired surrogate, depth over 128, unsupported code page | partly accepted | `Malformed` | improved |
 | PDF text | header-only pseudo-PDF with `BT` text accepted | PDFKit through `odin-pdf` only; pseudo-PDF is `Malformed` | improved |
 | PDF locked / invalid | text scan | `Encrypted` / `Malformed` | improved |
-| Unknown or ZIP/OLE input | extension forced or lossy | `Unsupported`; never plaintext | improved |
+| Unknown or ZIP/OLE input | extension forced or lossy | `Unsupported`; never plaintext. The local adapter makes the Office and EPUB exceptions below | improved |
+| docx, pptx, xlsx, odt, ods, odp, doc, ppt (local exception) | extraction by suffix | Suffix and signature must both fit (`office_candidate`); Detect names the format from 8 bytes, Convert goes through `anydoc/office`. Differences are listed in `docs/migration/noko-office-read.md` section 3 | improved, not yet built or tested |
 | EPUB (local exception to the ZIP refusal) | not supported | Pure `detect` still refuses every ZIP. The local adapter selects a `.epub` suffix (ASCII case-insensitive) with a `PK 03 04` head, requires the exact 58-byte first member (stored `mimetype`, flags only `0x0800`, sizes 20, no extra field), then reads the bytes already admitted through `odin-epub` (in memory, one bounded allocator, no member extraction). Ordinary detection probes only a prefix, but the bundled reader needs the whole file, so an eligible size-capped EPUB is read in full even by Detect, which opens and indexes only; Convert imports every spine occurrence once, joins non-empty pages with two LF bytes and publishes a bounded scalar prefix. Reader failures are `Malformed`, `Limit` or `Allocation`; `Unsupported` comes only from dispatch and the marker | new |
 | Roots and path echo | ambient allowed roots, paths in output | one lent directory, leaf names, no paths | changed |
 
 ## Open list (not implemented, not pretended)
 
-- Office (DOC, DOCX, ODT, PPT, PPTX, ODP), spreadsheets (XLS, XLSX, ODS) and other
-  archives: refused as `Unsupported`. An EPUB without the canonical first member, or
+- Binary XLS and XLSB and other archives: refused as `Unsupported`. Office headers,
+  footnotes, comments, speaker notes, sheet names, number formats and repeated
+  OpenDocument cells are not read, and `noko connector` and the worker protocol still
+  refuse Office files. An EPUB without the canonical first member, or
   renamed away from `.epub`, is also `Unsupported`.
 - EPUB: admission prices are conservative units, not measured work; the reader's own
   physical limits (16 MiB per member, 128 MiB summed spine, 384 MiB live heap) bound a

@@ -17,6 +17,16 @@ Format :: enum u8 {
 	Rtf,
 	Pdf,
 	Epub, // produced only by the local Darwin adapter, never by the pure layer
+	// Office formats, selected by office_candidate in the local adapter and converted by
+	// odin/anydoc/office. Append only: workerhost sends these numbers.
+	Doc,
+	Docx,
+	Ppt,
+	Pptx,
+	Excel,
+	Odt,
+	Ods,
+	Odp,
 }
 
 Operation :: enum u8 {

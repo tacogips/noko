@@ -132,12 +132,14 @@ takes a 64-hex bearer token on stdin, serves `sessionStatus` only and never
 launches or writes.
 
 Document operations are typed index entries. Detect and convert accept CSV,
-text, Markdown, RTF, PDF text and EPUB. Ordinary file detection probes only a
+text, Markdown, RTF, PDF text, EPUB and Office documents. Ordinary file detection probes only a
 prefix, but the bundled EPUB reader needs the whole file, so an eligible,
 authorized, size-capped EPUB is read in full even by detect. `noko --help`,
 `noko document detect --help` and `noko document convert --help` all state
 this, and the independent oracles reject the earlier prefix-only wording.
-Other archives, Office files and OCR stay refused. Durable run, resume, model inspect and
+Office documents (docx, pptx, xlsx, odt, ods, odp, doc, ppt and their macro and
+show variants) are read by `noko document` only; `noko connector` still refuses
+them (see noko-office-read.md). Binary XLS, XLSB, other archives and OCR stay refused. Durable run, resume, model inspect and
 model set describe both the legacy `--model` form and launch profiles, in
 place. `odin/catalog/clispec` is the single table behind the parser, dispatch
 and registry. The rendered index must stay within the 65536-byte host buffer;
