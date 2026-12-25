@@ -610,6 +610,10 @@ main :: proc() {
 		flowrun.native_ignore_sigpipe()
 		os.exit(pkgcli.workflow_process_main(args[4:]))
 	}
+	// Convert Rust workflow folders into current definitions. Opens no store.
+	if len(args) >= 3 && args[1] == "workflow" && args[2] == "convert" {
+		os.exit(workflow_convert_main(args[3:]))
+	}
 	// Direct catalog list, show, update, delete, import and export.
 	if len(args) >= 3 && args[1] == "workflow" && workflowcli.claims(args[2:]) {
 		os.exit(workflow_cli_main(args[2:]))

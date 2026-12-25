@@ -1,0 +1,1 @@
+{"workflowId": "child", "extends": {"workflowId": "base", "stringReplacements": {"Summarize": "Review"}}}
