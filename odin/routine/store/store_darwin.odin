@@ -13,6 +13,7 @@ import "core:mem"
 import "core:os"
 import "core:sys/posix"
 import routine ".."
+import "../../sqlitefile"
 
 // Verification builds only. A production build has no fault input at all.
 FAULTS :: #config(ROUTINE_FAULTS, false)
@@ -186,19 +187,6 @@ entries_allowed :: proc(fd: i32) -> bool {
 	}
 }
 
-// SQLite opens by path, so a swap during the open can give it another file while
-// every later path check sees the right one again. This compares the descriptor
-// SQLite really holds with the pinned file. Any doubt refuses.
-@(private)
-opened_file_is :: proc(db: rawptr, want: Identity) -> bool {
-	file: ^Unix_File
-	if sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK { return false }
-	if file == nil || file.methods == nil || file.vfs == nil || file.vfs != sqlite3_vfs_find(SQLITE_VFS) { return false }
-	st: posix.stat_t
-	if posix.fstat(posix.FD(file.fd), &st) != .OK { return false }
-	return Identity{u64(st.st_dev), u64(st.st_ino)} == want
-}
-
 when ODIN_TEST {
 	// A host test swaps the path only while SQLite opens it: false before the
 	// open, true right after it. No product build has this variable.
@@ -359,11 +347,11 @@ open_inner :: proc(h: ^Handle, mode: Mode) -> routine.Error {
 	n += copy(path[n:], DB_LEAF)
 	flags: i32 = SQLITE_OPEN_READONLY if mode == .Read else SQLITE_OPEN_READWRITE
 	when ODIN_TEST { if around_open != nil { around_open(false) } }
-	rc := sqlite3_open_v2(cstring(&path[0]), &h.db, flags, SQLITE_VFS)
+	rc := sqlite3_open_v2(cstring(&path[0]), &h.db, flags, sqlitefile.VFS)
 	when ODIN_TEST { if around_open != nil { around_open(true) } }
 	if rc != SQLITE_OK { return .Storage }
 	// Before the first statement: nothing is read from or written to another file.
-	if !opened_file_is(h.db, h.db_id) { return .Unsafe }
+	if !sqlitefile.opened_file_is(h.db, h.db_id.dev, h.db_id.ino) { return .Unsafe }
 	defensive: i32
 	if sqlite3_db_config(h.db, SQLITE_DBCONFIG_DEFENSIVE, i32(1), &defensive) != SQLITE_OK || defensive != 1 { return .Storage }
 	for pragma in ([]cstring{"PRAGMA busy_timeout=5000", "PRAGMA trusted_schema=OFF", "PRAGMA synchronous=FULL", "PRAGMA fullfsync=ON"}) {

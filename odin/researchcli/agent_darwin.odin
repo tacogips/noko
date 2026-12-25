@@ -106,30 +106,29 @@ decode_answer :: proc(text: string, sources: []Source, allocator := context.allo
 
 @(private)
 run_agent :: proc(b: ^Binding, request_id: string, round: int, question: string, sources: []Source, outputs: []string) -> (out: Answer, plan: string, problem: string) {
-	prompt := strings.builder_make()
-	defer strings.builder_destroy(&prompt)
-	strings.write_string(&prompt, `{"question":`)
+	prompt := out_make(context.allocator)
+	defer out_release(&prompt)
+	put(&prompt, `{"question":`)
 	json_string(&prompt, question)
-	strings.write_string(&prompt, `,"snippets":[`)
+	put(&prompt, `,"snippets":[`)
 	for s, i in sources {
-		if i > 0 {strings.write_byte(&prompt, ',')}
-		strings.write_string(&prompt, `{"doc_key":`)
+		if i > 0 {put(&prompt, ",")}
+		put(&prompt, `{"doc_key":`)
 		json_string(&prompt, s.key)
-		strings.write_string(&prompt, `,"text":`)
+		put(&prompt, `,"text":`)
 		json_string(&prompt, s.text)
-		strings.write_byte(&prompt, '}')
+		put(&prompt, "}")
 	}
-	strings.write_string(&prompt, `],"drone_outputs":[`)
-	for output, i in outputs {
-		if i > 0 {strings.write_byte(&prompt, ',')}
-		json_string(&prompt, output)
-	}
-	strings.write_string(&prompt, "]}")
+	put(&prompt, `],"drone_outputs":`)
+	json_strings(&prompt, outputs)
+	put(&prompt, "}")
+	// A cut prompt is never sent.
+	if prompt.failed {return {}, "", "research prompt did not fit in memory"}
 
 	identity := adapter.Step_Identity{workflow_execution_id = request_id, step_id = "research", node_id = "research-answer", execution_index = u32(round + 1)}
 	step := adapter.Step{
 		identity = identity, route = .Claude_Code, permission = .Deny_All, effort = .Medium,
-		model = b.model, prompt = strings.to_string(prompt), system_prompt = SYSTEM_PROMPT,
+		model = b.model, prompt = out_string(&prompt), system_prompt = SYSTEM_PROMPT,
 	}
 	auth := adapter.authorize(identity, .Claude_Code, .Deny_All)
 	home := b.dirs[.Agent_Home].path

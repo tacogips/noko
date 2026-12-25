@@ -445,6 +445,78 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(track.bad_free_array), 0)
 }
 
+// A failed read hands out nothing: every copy of every row fails in turn, the
+// second row after a complete first one included.
+@(test)
+a_failed_reader_returns_no_partial_result :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	populate(t, root)
+	added, add_err := peer_add(root, "second", "nodekey:def", .Sub, true, "100.64.0.3:4444")
+	testing.expect_value(t, add_err, Error.None)
+	testing.expect_value(t, added, rules.Refusal.None)
+	other, _ := strings.replace(SNAPSHOT, `"node_id":"remote"`, `"node_id":"second"`, 1, context.temp_allocator)
+	seed(t, root, "INSERT INTO telemetry_cache VALUES('second',?1,2000)", other)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	done := [3]bool{}
+	for allowed in 0 ..< 400 {
+		if done[0] && done[1] && done[2] {break}
+		if !done[0] {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			value, found, err := read_config(root, mem.Allocator{budget_proc, &budget})
+			if err == .None {
+				done[0] = true
+				testing.expect(t, found)
+				testing.expect_value(t, value.env_id, "local")
+				testing.expect_value(t, value.socket, "/synthetic/tailscaled.sock")
+			} else {
+				testing.expect_value(t, err, Error.Out_Of_Memory)
+				testing.expect(t, !found && value == {}, "a failed config read returned a value")
+			}
+			config_destroy(&value)
+		}
+		if !done[1] {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			value, err := read_peers(root, mem.Allocator{budget_proc, &budget})
+			if err == .None {
+				done[1] = true
+				if testing.expect_value(t, len(value.rows), 2) {
+					testing.expect_value(t, value.rows[0].env_id, "remote")
+					testing.expect_value(t, value.rows[0].addr, "100.64.0.2:4444")
+					testing.expect_value(t, value.rows[1].env_id, "second")
+					testing.expect_value(t, value.rows[1].peer_id, "nodekey:def")
+				}
+			} else {
+				testing.expect_value(t, err, Error.Out_Of_Memory)
+				testing.expect(t, len(value.rows) == 0 && value.allocator.procedure == nil, "a failed peer read returned rows")
+			}
+			peers_destroy(&value)
+		}
+		if !done[2] {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			value, err := read_telemetry(root, false, "", mem.Allocator{budget_proc, &budget})
+			if err == .None {
+				done[2] = true
+				if testing.expect_value(t, len(value.rows), 2) {
+					testing.expect_value(t, value.rows[0].node, "remote")
+					testing.expect_value(t, value.rows[1].node, "second")
+					testing.expect_value(t, value.rows[1].received_at_ms, i64(2000))
+				}
+			} else {
+				testing.expect_value(t, err, Error.Out_Of_Memory)
+				testing.expect(t, len(value.rows) == 0 && value.allocator.procedure == nil, "a failed telemetry read returned rows")
+			}
+			telemetry_destroy(&value)
+		}
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+	testing.expect(t, done[0] && done[1] && done[2])
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
 when FAULTS {
 	// Interrupt after each successive write until the operation completes.
 	// Every interrupted attempt must leave the earlier state.

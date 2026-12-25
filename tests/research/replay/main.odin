@@ -15,12 +15,13 @@ Model :: struct {
 	card_match, linked:                                        bool,
 	revision, last, board_version, planned, card_edit:         i64,
 	card_rev, cards, queued:                                   i64,
-	slot, tag, published, publications:                        i64,
+	slot, tag, published, publications, size:                  i64,
 }
 
 Input :: struct {
 	op, source:               string,
 	who, topic, rev, width:   i64,
+	added, seen:              i64,
 	flag, extra:              bool,
 }
 
@@ -63,6 +64,7 @@ observed :: proc(s: json.Object) -> Model {
 		board_version = integer(s, "boardVersion"), planned = integer(s, "planned"), card_edit = integer(s, "cardEdit"),
 		card_rev = integer(s, "cardRev"), cards = integer(s, "cards"), queued = integer(s, "queued"),
 		slot = integer(s, "slot"), tag = integer(s, "tag"), published = integer(s, "published"), publications = integer(s, "publications"),
+		size = integer(s, "transcriptBytes"),
 	}
 }
 
@@ -70,6 +72,7 @@ inputs :: proc(s: json.Object) -> Input {
 	return {
 		op = word(s, "op"), source = word(s, "inSource"), who = integer(s, "inWho"), topic = integer(s, "inTopic"),
 		rev = integer(s, "inRev"), width = integer(s, "inWidth"), flag = boolean(s, "inFlag"), extra = boolean(s, "inExtra"),
+		added = integer(s, "inAdded"), seen = integer(s, "inSeen"),
 	}
 }
 
@@ -100,16 +103,17 @@ apply :: proc(prev: Model, in_: Input) -> Model {
 	case "ask":
 		one, _ := rs.topic_normalize("one")
 		other, _ := rs.topic_normalize("two")
-		if in_.who < 0 || in_.topic < 0 || in_.rev < 0 || in_.width < 0 {fail("negative input")}
+		if in_.who < 0 || in_.topic < 0 || in_.rev < 0 || in_.width < 0 || in_.added < 0 {fail("negative input")}
 		facts := rs.Thread_Facts{
 			owner = 1, topic = one, status = m.is_open ? .Open : .Closed, failed = m.failed,
-			archived = m.archived, conflict = m.conflict, revision = u64(m.revision), last_seq = m.last,
+			archived = m.archived, conflict = m.conflict, revision = u64(m.revision), last_seq = m.last, bytes = u64(m.size),
 		}
-		d := rs.admit_append(facts, {owner = u64(in_.who), topic = in_.topic == 1 ? one : other, revision = u64(in_.rev), width = u64(in_.width)})
+		d := rs.admit_append(facts, {owner = u64(in_.who), topic = in_.topic == 1 ? one : other, revision = u64(in_.rev), width = u64(in_.width), added = u64(in_.added)})
 		m.out = admit_names[d]
 		if d == .Admitted {
 			m.last += in_.width
 			m.revision += 1
+			m.size += in_.added
 			m.receipt = "done"
 		} else {
 			m.receipt = "failed"
@@ -126,6 +130,8 @@ apply :: proc(prev: Model, in_: Input) -> Model {
 		m.revision += 1
 	case "seed":
 		m.out, m.last = "seeded", in_.rev
+	case "size":
+		m.out, m.size = "sized", in_.rev
 	case "plan":
 		m.out, m.planned, m.archived, m.conflict, m.receipt = "planned", m.board_version, true, true, "pending"
 		m.revision += 1
@@ -172,8 +178,11 @@ apply :: proc(prev: Model, in_: Input) -> Model {
 	case "observe":
 		m.out = observation_names[rs.observe_receipt(status_of(m.receipt), in_.flag, in_.extra)]
 	case "claim":
-		if in_.who <= 0 || in_.rev < 0 {fail("bad claim input")}
-		d := rs.claim_intent(m.published != 0, m.slot == in_.rev)
+		if in_.who <= 0 || in_.rev < 0 || in_.seen < 0 {fail("bad claim input")}
+		// The store compares the whole intent; the model's is (slot, tag).
+		unchanged := m.slot == in_.rev && m.tag == in_.seen
+		when rs.MUTANT == "prior_tag_ignored" {unchanged = m.slot == in_.rev}
+		d := rs.claim_intent(m.published != 0, unchanged)
 		m.out = intent_names[d]
 		if d == .Write {m.slot, m.tag = in_.who, in_.width}
 	case "complete":

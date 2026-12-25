@@ -376,6 +376,8 @@ a_stale_writer_changes_no_intent_and_completes_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, planned, moved), Error.None)
 	testing.expect_value(t, commit_promotion(root, q, link, planned, {json = "{}", body = "8"}), Error.Conflict)
 	testing.expect_value(t, commit_promotion(root, q, link, nil, {json = "{}", body = "8"}), Error.Conflict)
+	// Claiming again from the replaced intent of the same task changes nothing.
+	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, planned, planned), Error.Conflict)
 	open_intent, open_found, open_err := promote_intent(root, OWNER, ref, TITLE)
 	testing.expect(t, open_err == .None && open_found && open_intent == moved)
 	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM links"), 0)
@@ -394,5 +396,192 @@ a_stale_writer_changes_no_intent_and_completes_nothing :: proc(t: ^testing.T) {
 	testing.expect_value(t, put_promote_intent(root, OWNER, ref, TITLE, nil, rival), Error.Conflict)
 	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM links"), 1)
 	testing.expect_value(t, count_rows(t, root, "SELECT count(*) FROM promote_intents"), 0)
+	free_all(context.temp_allocator)
+}
+
+// Fails nothing; counts what a request and its thread look like after reopen.
+@(private = "file")
+expect_untouched :: proc(t: ^testing.T, root: string, ref: rs.Thread_Ref, request: string) {
+	s, err := load(root, OWNER, ref)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, s.thread.revision, u64(0))
+	testing.expect_value(t, s.thread.status, rs.Status.Open)
+	testing.expect_value(t, len(s.turns), 1)
+	snapshot_release(&s)
+	r, rerr := receipt(root, request)
+	testing.expect(t, rerr == .None && r.status == .Pending)
+	receipt_release(&r)
+}
+
+@(test)
+only_the_exact_request_settles_its_receipt :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	ref := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a50")
+	testing.expect_value(t, create_handoff(root, OWNER, ref, "topic:ops", "why", 1), Error.None)
+	q := Request{id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a51", owner = OWNER, op = .Ask, input = "ask\x00topic"}
+	testing.expect_value(t, request_begin(root, q), Error.None)
+	commit := Ask_Commit{ref = ref, topic = "topic:ops", question = "why", answer = "because", now_ms = 2}
+	result := Result{json = "{}", body = "because"}
+
+	other_op, other_input := q, q
+	other_op.op = .Close
+	// Equal up to the NUL.
+	other_input.input = "ask\x00other"
+	for bad in ([]Request{other_op, other_input}) {
+		testing.expect_value(t, request_fail(root, bad), Error.Conflict)
+		testing.expect_value(t, commit_ask(root, bad, commit, result), Error.Conflict)
+		expect_untouched(t, root, ref, q.id)
+	}
+	// An unchanged Close request is not an Ask.
+	closing := Request{id = "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a52", owner = OWNER, op = .Close, input = "close"}
+	testing.expect_value(t, request_begin(root, closing), Error.None)
+	testing.expect_value(t, commit_ask(root, closing, commit, result), Error.Conflict)
+	expect_untouched(t, root, ref, closing.id)
+
+	testing.expect_value(t, commit_ask(root, q, commit, result), Error.None)
+	testing.expect_value(t, request_fail(root, q), Error.Conflict)
+	done, err := receipt(root, q.id)
+	testing.expect(t, err == .None && done.status == .Done)
+	testing.expect_value(t, done.input, "ask\x00topic")
+	receipt_release(&done)
+	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+swap_here, swap_other, swap_aside: cstring
+
+// false: the other directory takes the path. true: the first one is back.
+@(private = "file")
+swap_directories :: proc(opened: bool) {
+	if !opened {
+		_ = posix.rename(swap_here, swap_aside)
+		_ = posix.rename(swap_other, swap_here)
+	} else {
+		_ = posix.rename(swap_here, swap_other)
+		_ = posix.rename(swap_aside, swap_here)
+	}
+}
+
+// The path holds the other database only while SQLite opens it. Every path check
+// before and after sees the first directory, so only the opened file can tell.
+@(test)
+a_swap_around_the_sqlite_open_is_refused :: proc(t: ^testing.T) {
+	first := folder(t)
+	defer discard(first)
+	second := folder(t)
+	defer discard(second)
+	ref := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a53")
+	testing.expect_value(t, create_handoff(first, OWNER, ref, "topic:ops", "mine", 1), Error.None)
+	testing.expect_value(t, create_handoff(second, OWNER, ref, "topic:ops", "theirs", 1), Error.None)
+	swap_here = strings.clone_to_cstring(first, context.temp_allocator)
+	swap_other = strings.clone_to_cstring(second, context.temp_allocator)
+	swap_aside = strings.clone_to_cstring(strings.concatenate({first, ".aside"}, context.temp_allocator), context.temp_allocator)
+
+	around_open = swap_directories
+	s, err := load(first, OWNER, ref)
+	around_open = nil
+	testing.expect_value(t, err, Error.Invalid)
+	testing.expect_value(t, len(s.turns), 0)
+	if err == .None {snapshot_release(&s)}
+	around_open = swap_directories
+	werr := mark_failed(first, OWNER, ref)
+	around_open = nil
+	testing.expect_value(t, werr, Error.Invalid)
+
+	for root, i in ([]string{first, second}) {
+		kept, kerr := load(root, OWNER, ref)
+		testing.expect_value(t, kerr, Error.None)
+		testing.expect(t, !kept.thread.failed)
+		if testing.expect_value(t, len(kept.turns), 1) {testing.expect_value(t, kept.turns[0].text, i == 0 ? "mine" : "theirs")}
+		snapshot_release(&kept)
+	}
+	free_all(context.temp_allocator)
+}
+
+// 127 exchanges of 131072 transcript bytes each, inserted in one transaction.
+@(private = "file")
+fill_thread :: proc(t: ^testing.T, root: string, ref: rs.Thread_Ref, question, answer: string) {
+	r := ref
+	c, err := open_conn(root, true, false)
+	if !testing.expect_value(t, err, Error.None) {return}
+	defer close_conn(&c)
+	for i in 0 ..< 127 {
+		testing.expect_value(t, insert_turn(&c, OWNER, ref_text(&r), i64(1 + 2 * i), .User, question[:65528], "", ""), Error.None)
+		testing.expect_value(t, insert_turn(&c, OWNER, ref_text(&r), i64(2 + 2 * i), .Bot, answer[:65529], "", ""), Error.None)
+	}
+	testing.expect_value(t, commit(&c), Error.None)
+}
+
+@(private = "file")
+add_turn :: proc(t: ^testing.T, root: string, ref: rs.Thread_Ref, seq: i64, role: rs.Role, text: string) {
+	r := ref
+	c, err := open_conn(root, true, false)
+	if !testing.expect_value(t, err, Error.None) {return}
+	defer close_conn(&c)
+	testing.expect_value(t, insert_turn(&c, OWNER, ref_text(&r), seq, role, text, "", ""), Error.None)
+	testing.expect_value(t, commit(&c), Error.None)
+}
+
+// The batch at one byte over changes nothing; at the exact size it commits.
+@(private = "file")
+exact_fit :: proc(t: ^testing.T, root: string, q: Request, batch: Ask_Commit, fit: string, turns: int) {
+	testing.expect_value(t, request_begin(root, q), Error.None)
+	over := batch
+	over.answer = fit
+	batch_fit := batch
+	batch_fit.answer = fit[:len(fit) - 1]
+	testing.expect_value(t, commit_ask(root, q, over, {json = "{}", body = "x"}), Error.Full)
+	s, err := load(root, OWNER, batch.ref)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, s.thread.revision, batch.revision)
+	testing.expect_value(t, len(s.turns), turns)
+	snapshot_release(&s)
+	r, rerr := receipt(root, q.id)
+	testing.expect(t, rerr == .None && r.status == .Pending)
+	receipt_release(&r)
+	testing.expect_value(t, commit_ask(root, q, batch_fit, {json = "{}", body = "x"}), Error.None)
+}
+
+@(test)
+an_append_stops_at_the_exact_transcript_bound :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	question := strings.repeat("q", 65536)
+	defer delete(question)
+	answer := strings.repeat("a", 65536)
+	defer delete(answer)
+
+	// The handoff holds 90 bytes: a 79 byte header and "User: why" in 11. With
+	// the filler the thread holds 16646234 and 130982 remain.
+	drone := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a54")
+	testing.expect_value(t, create_handoff(root, OWNER, drone, "topic:ops", "why", 1), Error.None)
+	fill_thread(t, root, drone, question, answer)
+	// Question 65544, one drone 96, answer 65335 + 7.
+	exact_fit(t, root, ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a55"),
+		{ref = drone, topic = "topic:ops", question = question, answer = "", drones = []string{DRONE_A}, now_ms = 2},
+		answer[:65336], 255)
+
+	// A pending question is already counted. 90 + filler + one 65536 byte Bot
+	// turn + "User: again?" in 14 leaves 65432: an answer of 65425 + 7.
+	reused := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a56")
+	testing.expect_value(t, create_handoff(root, OWNER, reused, "topic:ops", "why", 1), Error.None)
+	fill_thread(t, root, reused, question, answer)
+	add_turn(t, root, reused, 255, .Bot, answer[:65529])
+	add_turn(t, root, reused, 256, .User, "again?")
+	exact_fit(t, root, ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a57"),
+		{ref = reused, topic = "topic:ops", question = "again?", answer = "", now_ms = 2},
+		answer[:65426], 257)
+
+	// An oversized history stays readable and takes nothing more.
+	add_turn(t, root, reused, 258, .User, question[:65528])
+	s, err := load(root, OWNER, reused)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(s.turns), 259)
+	snapshot_release(&s)
+	q := ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a58")
+	testing.expect_value(t, request_begin(root, q), Error.None)
+	testing.expect_value(t, commit_ask(root, q,
+		{ref = reused, topic = "topic:ops", revision = 1, question = "more", answer = "y", now_ms = 3}, {json = "{}", body = "y"}), Error.Full)
 	free_all(context.temp_allocator)
 }

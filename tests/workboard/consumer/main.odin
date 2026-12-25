@@ -326,6 +326,52 @@ case_faults :: proc() {
 	}
 }
 
+// Failed writes across many handles, beside stages that earlier processes left
+// under the names a fresh handle once chose. One retry publishes one task and
+// every foreign stage stays.
+case_stale_stages :: proc() {
+	dir := fresh_dir("stages")
+	top := T("topic:general")
+	{
+		c := open_ctx(dir)
+		must(&c, wb.Create{top, .Task, "first", 0}, "first")
+		store.close(c.h)
+	}
+	orphan := [?]u8{'o', 'r', 'p', 'h', 'a', 'n'}
+	for n in 1 ..= 32 {
+		write_file(dir, fmt.ctprintf("board.stage.2.%d", n), orphan[:], 0o600)
+	}
+	before := digest_of(dir)
+	tasks_before := 0
+	{
+		c := open_ctx(dir)
+		defer store.close(c.h)
+		snap, why := store.snapshot(c.h)
+		check(why == .None, "count")
+		tasks_before = len(snap.tasks)
+		wb.state_release(&snap)
+	}
+	for attempt in 0 ..< 16 {
+		c := open_ctx(dir)
+		c.h.cut = 1 + attempt % 4
+		check(run(&c, wb.Create{top, .Task, "second", 0}).reason == .IO, "prepublish fault beside orphans")
+		store.close(c.h)
+		check(digest_of(dir) == before && version_of(dir) == 1, "old image kept")
+		check(entries(dir) == 33, "a failed writer removes its own stage only")
+	}
+	c := open_ctx(dir)
+	defer store.close(c.h)
+	must(&c, wb.Create{top, .Task, "second", 0}, "retry beside orphans")
+	check(version_of(dir) == 2 && entries(dir) == 33, "one publication, orphans intact")
+	snap, why := store.snapshot(c.h)
+	check(why == .None && len(snap.tasks) == tasks_before + 1, "one new task")
+	wb.state_release(&snap)
+	for n in 1 ..= 32 {
+		st: posix.stat_t
+		check(posix.fstatat(posix.FD(dir), fmt.ctprintf("board.stage.2.%d", n), &st, {}) == .OK && st.st_size == len(orphan), "orphan intact")
+	}
+}
+
 case_unsafe :: proc() {
 	// Build a valid image to damage.
 	st := wb.state_init()
@@ -591,6 +637,7 @@ main :: proc() {
 	case_stale_writers()
 	case_promotion()
 	case_faults()
+	case_stale_stages()
 	case_unsafe()
 	case_corrupt_graph()
 	case_limits()

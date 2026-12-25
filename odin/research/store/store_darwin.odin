@@ -181,9 +181,16 @@ read_turns :: proc(c: ^Conn, owner: u64, ref: string, a: mem.Allocator) -> (out:
 	return rows, .None
 }
 
+when ODIN_TEST {
+	// Counts whole history reads of this thread. No product build has it.
+	@(thread_local)
+	full_loads: int
+}
+
 // Read one owned thread. A missing database or another owner is Not_Found.
 load :: proc(root: string, owner: u64, ref: rs.Thread_Ref, allocator := context.allocator) -> (s: Snapshot, err: Error) {
 	r := ref
+	when ODIN_TEST {full_loads += 1}
 	c := open_conn(root, false, false) or_return
 	defer close_conn(&c)
 	s.allocator = allocator
@@ -248,19 +255,28 @@ request_begin :: proc(root: string, q: Request) -> Error {
 request_fail :: proc(root: string, q: Request) -> Error {
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
-	exec(c.db, "UPDATE requests SET state=3 WHERE id=?1 AND owner=?2 AND state=1", q.id, owner_key(q.owner)) or_return
+	settle(&c, "UPDATE requests SET state=3 WHERE id=?1 AND owner=?2 AND op=?3 AND input=?4 AND state=1 RETURNING 1",
+		q.id, owner_key(q.owner), i64(q.op), q.input) or_return
 	return commit(&c)
 }
 
+// A receipt is settled only by the request that made it: the same identity,
+// owner, operation and exact input bytes, and only while it is Pending. Any
+// other request is Conflict, and the transaction with its effects rolls back.
 @(private)
-request_done :: proc(c: ^Conn, q: Request, thread: string, result: Result) -> Error {
-	stmt := prepare(c.db, "UPDATE requests SET state=2,thread=?3,json=?4,body=?5 WHERE id=?1 AND owner=?2 AND state=1 RETURNING 1",
-		q.id, owner_key(q.owner), thread, result.json, result.body) or_return
+settle :: proc(c: ^Conn, sql: cstring, args: ..Arg) -> Error {
+	stmt := prepare(c.db, sql, ..args) or_return
 	defer finish(stmt)
 	found := step(stmt) or_return
 	if !found {return .Conflict}
 	_ = step(stmt) or_return
 	return .None
+}
+
+@(private)
+request_done :: proc(c: ^Conn, q: Request, thread: string, result: Result) -> Error {
+	return settle(c, "UPDATE requests SET state=2,thread=?5,json=?6,body=?7 WHERE id=?1 AND owner=?2 AND op=?3 AND input=?4 AND state=1 RETURNING 1",
+		q.id, owner_key(q.owner), i64(q.op), q.input, thread, result.json, result.body)
 }
 
 receipt :: proc(root: string, id: string, allocator := context.allocator) -> (r: Receipt, err: Error) {
@@ -314,8 +330,10 @@ Ask_Commit :: struct {
 
 // Commit new metadata, the question, one DroneRef turn per drone, the answer
 // and the Done receipt together. The same revision is compared again inside the
-// write transaction.
+// write transaction, and the whole transcript is bounded there: Full refuses a
+// batch whose single archive note would pass rs.TRANSCRIPT_MAX.
 commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> Error {
+	if q.op != .Ask {return .Conflict}
 	ac := a
 	ref := ref_text(&ac.ref)
 	if len(a.question) > rs.MAX_TURN_BYTES || len(a.answer) > rs.MAX_TURN_BYTES {return .Invalid}
@@ -325,32 +343,46 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 	}
 	cited, jerr := strings.join(a.cited, "\n", context.temp_allocator)
 	if jerr != nil {return .Resource}
+	added := rs.transcript_turn_bytes(.Bot, len(a.answer))
+	added += u64(len(a.drones)) * rs.transcript_turn_bytes(.DroneRef, rs.REF_BYTES)
+	question_bytes := rs.transcript_turn_bytes(.User, len(a.question))
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
 	last := i64(-1)
 	pending := false
 	if a.create {
+		if !rs.transcript_fits(rs.transcript_header_bytes(len(a.topic)), added + question_bytes) {return .Full}
 		insert_thread(&c, q.owner, ref, a.topic, a.now_ms) or_return
 	} else {
 		t := read_thread(&c, q.owner, ref, context.temp_allocator) or_return
 		topic, _ := rs.topic_normalize(a.topic)
 		stored, _ := rs.topic_normalize(t.topic)
+		last = t.last_seq
+		// The last non drone turn is the same unanswered question.
+		{
+			stmt := prepare(c.db, "SELECT role,body FROM turns WHERE owner=?1 AND thread=?2 AND role<>2 ORDER BY seq DESC LIMIT 1", owner_key(q.owner), ref) or_return
+			defer finish(stmt)
+			found := step(stmt) or_return
+			if found {
+				role := col_int(stmt, 0) or_return
+				body := col_text(stmt, 1, context.temp_allocator) or_return
+				pending = role == i64(rs.Role.User) && body == a.question
+			}
+		}
 		facts := rs.Thread_Facts{
 			owner = q.owner, topic = stored, status = t.status, failed = t.failed,
 			archived = t.note_id != 0, conflict = t.pending, revision = t.revision, last_seq = t.last_seq,
+			bytes = stored_transcript_bytes(&c, q.owner, ref, len(t.topic)) or_return,
 		}
-		if rs.admit_append(facts, {owner = q.owner, topic = topic, revision = a.revision, width = u64(2 + len(a.drones))}) != .Admitted {
-			return .Conflict
+		// A reused question is already counted in the stored transcript.
+		admission := rs.Admission{
+			owner = q.owner, topic = topic, revision = a.revision, width = u64(2 + len(a.drones)),
+			added = pending ? added : added + question_bytes,
 		}
-		last = t.last_seq
-		// The last non drone turn is the same unanswered question.
-		stmt := prepare(c.db, "SELECT role,body FROM turns WHERE owner=?1 AND thread=?2 AND role<>2 ORDER BY seq DESC LIMIT 1", owner_key(q.owner), ref) or_return
-		defer finish(stmt)
-		found := step(stmt) or_return
-		if found {
-			role := col_int(stmt, 0) or_return
-			body := col_text(stmt, 1, context.temp_allocator) or_return
-			pending = role == i64(rs.Role.User) && body == a.question
+		#partial switch rs.admit_append(facts, admission) {
+		case .Admitted:
+		case .Overflow: return .Full
+		case: return .Conflict
 		}
 	}
 	if !pending {
@@ -366,6 +398,20 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 	exec(c.db, "UPDATE threads SET revision=revision+1 WHERE owner=?1 AND id=?2", owner_key(q.owner), ref) or_return
 	request_done(&c, q, ref, result) or_return
 	return commit(&c)
+}
+
+// The transcript size of the stored turns. length() of a blob reads no content.
+@(private)
+stored_transcript_bytes :: proc(c: ^Conn, owner: u64, ref: string, topic_bytes: int) -> (bytes: u64, err: Error) {
+	stmt := prepare(c.db, "SELECT COALESCE(SUM(length(body)+CASE role WHEN 0 THEN ?3 WHEN 1 THEN ?4 ELSE ?5+length(body) END),0) FROM turns WHERE owner=?1 AND thread=?2",
+		owner_key(owner), ref, i64(rs.transcript_turn_bytes(.User, 0)), i64(rs.transcript_turn_bytes(.Bot, 0)),
+		i64(rs.transcript_turn_bytes(.DroneRef, 0))) or_return
+	defer finish(stmt)
+	found := step(stmt) or_return
+	if !found {return 0, .Corrupt}
+	turns := col_int(stmt, 0) or_return
+	if turns < 0 {return 0, .Corrupt}
+	return rs.transcript_header_bytes(topic_bytes) + u64(turns), .None
 }
 
 // A thread holding one unanswered question, for a host that hands a
@@ -465,6 +511,7 @@ record_archive :: proc(root: string, owner: u64, ref: rs.Thread_Ref, intent: Arc
 // Status, first close time, one durable hook intent and the Done receipt. A
 // repeat changes neither the time nor the hook.
 commit_close :: proc(root: string, q: Request, ref: rs.Thread_Ref, note_id: u64, now_ms: i64, result: Result) -> Error {
+	if q.op != .Close {return .Conflict}
 	r := ref
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
@@ -607,6 +654,7 @@ link_get :: proc(root: string, owner: u64, ref: rs.Thread_Ref, title: string, al
 // Link, hand-back, intent removal and Done receipt in one transaction. intent is
 // the one the caller published the card under, nil when it read the recorded link.
 commit_promotion :: proc(root: string, q: Request, l: Link, intent: Maybe(Promote_Intent), result: Result) -> Error {
+	if q.op != .Promote {return .Conflict}
 	lc := l
 	ref := ref_text(&lc.thread)
 	c := open_conn(root, true, false) or_return
@@ -636,6 +684,7 @@ commit_promotion :: proc(root: string, q: Request, l: Link, intent: Maybe(Promot
 
 // Complete a repeat of an already recorded promotion.
 commit_repeat :: proc(root: string, q: Request, ref: rs.Thread_Ref, result: Result) -> Error {
+	if q.op != .Promote {return .Conflict}
 	r := ref
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)

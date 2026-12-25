@@ -43,8 +43,8 @@ topic_active :: proc(b: ^Binding, id: wb.Topic_ID) -> bool {
 }
 
 @(private)
-redacted :: proc(text: string) -> (string, bool) {
-	out, why := kn.markdown_prepare(text, context.allocator)
+redacted :: proc(text: string, allocator := context.allocator) -> (string, bool) {
+	out, why := kn.markdown_prepare(text, allocator)
 	return out, why == .None
 }
 

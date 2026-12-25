@@ -1,7 +1,7 @@
 package research
 
 // Admit one append batch of width one to MAX_BATCH. Sequences start at zero and must
-// stay within the signed SQLite range.
+// stay within the signed SQLite range, and the transcript within TRANSCRIPT_MAX.
 admit_append :: proc(f: Thread_Facts, a: Admission) -> Admit_Result {
 	when MUTANT != "owner_omitted" {
 		if f.owner != a.owner {return .Foreign}
@@ -16,6 +16,9 @@ admit_append :: proc(f: Thread_Facts, a: Admission) -> Admit_Result {
 	when MUTANT != "seq_overflow" {
 		if a.width < 1 || a.width > MAX_BATCH || f.last_seq < -1 {return .Overflow}
 		if f.last_seq > max(i64) - i64(a.width) {return .Overflow}
+	}
+	when MUTANT != "transcript_overflow" {
+		if !transcript_fits(f.bytes, a.added) {return .Overflow}
 	}
 	return .Admitted
 }

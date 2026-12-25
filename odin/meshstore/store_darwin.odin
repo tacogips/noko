@@ -190,34 +190,37 @@ policy_set :: proc(root, env: string, tags: []string) -> (refusal: rules.Refusal
 }
 
 read_config :: proc(root: string, allocator := context.allocator) -> (config: Config, found: bool, err: Error) {
-	config.allocator = allocator
-	defer if err != .None {
-		config_destroy(&config)
-	}
 	c, present := open_conn(root, .Read) or_return
 	if !present {
-		return
+		return {allocator = allocator}, false, .None
 	}
 	defer close_conn(&c)
 	stmt := prepare(c.db, "SELECT env_id,role,listen,tailscale_socket FROM mesh_config WHERE singleton=1", nil) or_return
 	defer sqlite3_finalize(stmt)
 	more := next_row(stmt) or_return
 	if !more {
-		return
+		return {allocator = allocator}, false, .None
 	}
-	config.env_id = col_owned(stmt, 0, allocator) or_return
+	// Built aside and published once: a result is copied out before any defer runs.
+	built := Config{allocator = allocator}
+	published := false
+	defer if !published {
+		config_destroy(&built)
+	}
+	built.env_id = col_owned(stmt, 0, allocator) or_return
 	role := col_view(stmt, 1) or_return
 	parsed, ok := rules.role_parse(role)
 	if !ok {
-		return config, false, .Corrupt
+		return {}, false, .Corrupt
 	}
-	config.role = parsed
+	built.role = parsed
 	if !col_is_null(stmt, 2) {
-		config.listen = col_owned(stmt, 2, allocator) or_return
-		config.has_listen = true
+		built.listen = col_owned(stmt, 2, allocator) or_return
+		built.has_listen = true
 	}
-	config.socket = col_owned(stmt, 3, allocator) or_return
-	return config, true, .None
+	built.socket = col_owned(stmt, 3, allocator) or_return
+	published = true
+	return built, true, .None
 }
 
 @(private)
@@ -258,13 +261,15 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 	if aerr != nil {
 		return {}, .Out_Of_Memory
 	}
-	list = Peer_List{rows = rows, allocator = allocator}
-	defer if err != .None {
-		peers_destroy(&list)
+	built := Peer_List{rows = rows, allocator = allocator}
+	published := false
+	defer if !published {
+		peers_destroy(&built)
 	}
 	c, present := open_conn(root, .Read) or_return
 	if !present {
-		return
+		published = true
+		return built, .None
 	}
 	defer close_conn(&c)
 	stmt := prepare(c.db, "SELECT p.env_id,p.peer_id,p.role,a.addr,t.received_at,t.snapshot,(SELECT count(*) FROM dead_letters d WHERE d.target_env=p.env_id) FROM peers p LEFT JOIN mesh_peer_addrs a ON a.env_id=p.env_id LEFT JOIN telemetry_cache t ON t.env=p.env_id ORDER BY p.env_id COLLATE BINARY", nil) or_return
@@ -277,14 +282,15 @@ read_peers :: proc(root: string, allocator := context.allocator) -> (list: Peer_
 		peer: Peer
 		if failed := read_peer(stmt, &peer, allocator); failed != .None {
 			peer_free(peer, allocator)
-			return list, failed
+			return {}, failed
 		}
-		if _, e := append(&list.rows, peer); e != nil {
+		if _, e := append(&built.rows, peer); e != nil {
 			peer_free(peer, allocator)
-			return list, .Out_Of_Memory
+			return {}, .Out_Of_Memory
 		}
 	}
-	return
+	published = true
+	return built, .None
 }
 
 // The ordered tags of one node. A missing policy is an empty list.
@@ -348,13 +354,15 @@ read_telemetry :: proc(root: string, filtered: bool, node: string, allocator := 
 	if aerr != nil {
 		return {}, .Out_Of_Memory
 	}
-	list = Telemetry_List{rows = rows, allocator = allocator}
-	defer if err != .None {
-		telemetry_destroy(&list)
+	built := Telemetry_List{rows = rows, allocator = allocator}
+	published := false
+	defer if !published {
+		telemetry_destroy(&built)
 	}
 	c, present := open_conn(root, .Read) or_return
 	if !present {
-		return
+		published = true
+		return built, .None
 	}
 	defer close_conn(&c)
 	sql: cstring = "SELECT env,snapshot,received_at FROM telemetry_cache ORDER BY env COLLATE BINARY"
@@ -374,12 +382,13 @@ read_telemetry :: proc(root: string, filtered: bool, node: string, allocator := 
 		row: Telemetry
 		if failed := read_entry(c.db, stmt, &row, allocator); failed != .None {
 			entry_free(&row, allocator)
-			return list, failed
+			return {}, failed
 		}
-		if _, e := append(&list.rows, row); e != nil {
+		if _, e := append(&built.rows, row); e != nil {
 			entry_free(&row, allocator)
-			return list, .Out_Of_Memory
+			return {}, .Out_Of_Memory
 		}
 	}
-	return
+	published = true
+	return built, .None
 }

@@ -3198,7 +3198,8 @@ trap 'rm -rf "$scratch"' EXIT
 export TMPDIR="$scratch" TMP="$scratch" TEMP="$scratch"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 python -B "$deps" odin/routine --forbid odin/routine/store --forbid odin/cmd --forbid odin/catalog --forbid odin/flowapi --forbid odin/operator --forbid vendor/odin-graphql
-python -B "$deps" odin/routine/store --require odin/routine --forbid odin/cmd --forbid odin/catalog --forbid odin/flowapi --forbid vendor/odin-graphql
+python -B "$deps" odin/routine/store --require odin/routine --require odin/sqlitefile --forbid odin/cmd --forbid odin/catalog --forbid odin/flowapi --forbid vendor/odin-graphql
+python -B "$deps" odin/sqlitefile --forbid odin/cmd --forbid odin/routine --forbid odin/research
 python -B "$deps" odin/routine/replay --require odin/routine --require vendor/raven/quint-odin --forbid odin/routine/store --forbid odin/cmd --forbid odin/flowapi --forbid vendor/odin-graphql
 python -B "$deps" odin/cmd/noko --require odin/routine --require odin/routine/store
 .raven/raven lean prove odin/routine/proofs/Routine.lean
@@ -3219,11 +3220,14 @@ for mode in $check_modes; do
   out=$(odin test odin/routine/store -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/routine-store-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 9 tests"
+  out=$(odin test odin/sqlitefile -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/sqlitefile-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 1 tests?"
   odin build tests/routine/consumer -vet -vet-packages:main -o:"$mode" -out:"$work/routine-consumer-$mode"
   mkdir -m 700 "$scratch/consumer-$mode"
   "$work/routine-consumer-$mode" "$scratch/consumer-$mode"
-  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore -o:"$mode" -out:"$work/noko-routine-$mode"
-  odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore -o:"$mode" -define:ROUTINE_FAULTS=true -out:"$work/noko-routine-fault-$mode"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore,sqlitefile -o:"$mode" -out:"$work/noko-routine-$mode"
+  odin build odin/cmd/noko -vet -vet-packages:main,operator,routine,routinestore,sqlitefile -o:"$mode" -define:ROUTINE_FAULTS=true -out:"$work/noko-routine-fault-$mode"
   python -B odin/catalog/check_link.py "$work/noko-routine-$mode"
   python -B odin/catalog/check_link.py "$work/noko-routine-fault-$mode"
   python -B tests/routine/check.py "$work/noko-routine-$mode" "$work/noko-routine-fault-$mode"
@@ -5945,7 +5949,7 @@ for witness in completed lost cancelQueued cancelRunning race; do
 done
 for mode in $check_modes; do
   mkdir "$d/$mode"
-  for row in delegate:8 delegate/store:8 delegate/agent:3; do
+  for row in delegate:8 delegate/store:8 delegate/agent:4; do
     package="${row%:*}"; count="${row#*:}"
     name="$(echo "$package" | tr / -)"
     out=$(odin test "odin/$package" -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -out:"$d/$mode/$name-tests" 2>&1) || { echo "$out"; exit 1; }
@@ -5995,13 +5999,14 @@ for mode in $check_modes; do
   mkdir "$d/$mode"
   while read -r package count names; do
     name="$(echo "$package" | tr / -)"
-    out=$(odin test "odin/$package" -vet -keep-executable -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -define:ODIN_TEST_NAMES="$names" -out:"$d/$mode/$name-tests" </dev/null 2>&1) || { echo "$out"; exit 1; }
-    echo "$out"
-    echo "$out" | grep -Eq "Finished $count tests"
+    # One binary for each package; the tests are selected when it runs. The
+    # mutation controls reuse it.
+    odin build "odin/$package" -build-mode:test -vet -o:"$mode" -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_LOG_STATE_CHANGES=true -out:"$d/$mode/$name-tests" </dev/null
+    python -B tests/native_tests.py "$d/$mode/$name-tests" "$count" "$names" </dev/null
   done <<'ROWS'
 research 2 research.rounds_stop_at_three_turns_and_two_drones,research.batches_of_one_to_four_turns_keep_the_exact_bound
-research/store 5 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing,researchstore.every_failed_load_returns_nothing_and_releases_exact_sizes,researchstore.a_failed_receipt_or_link_copy_returns_nothing,researchstore.a_stale_writer_changes_no_intent_and_completes_nothing
-researchcli 9 researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut,researchcli.an_unrecorded_drone_answer_is_not_used,researchcli.a_rival_archive_is_adopted_and_publishes_one_note,researchcli.a_rival_promotion_publishes_one_card,researchcli.an_ask_receipt_binds_a_digest_and_not_the_question,researchcli.a_failed_allocation_never_publishes_an_altered_answer,researchcli.an_archive_claimed_after_the_load_publishes_the_new_transcript,researchcli.an_intent_for_another_transcript_publishes_nothing
+research/store 8 researchstore.drone_turns_commit_between_question_and_answer,researchstore.bad_drone_ids_write_nothing,researchstore.every_failed_load_returns_nothing_and_releases_exact_sizes,researchstore.a_failed_receipt_or_link_copy_returns_nothing,researchstore.a_stale_writer_changes_no_intent_and_completes_nothing,researchstore.only_the_exact_request_settles_its_receipt,researchstore.a_swap_around_the_sqlite_open_is_refused,researchstore.an_append_stops_at_the_exact_transcript_bound
+researchcli 14 researchcli.a_partly_built_fixture_unwinds,researchcli.close_and_promotion_read_the_history_once,researchcli.the_frozen_transcript_is_exact_or_absent,researchcli.a_reply_that_did_not_fit_commits_nothing,researchcli.the_transcript_bound_is_exact_through_close_and_promotion,researchcli.a_drone_request_is_not_an_answer,researchcli.drone_output_is_redacted_before_it_is_cut,researchcli.an_unrecorded_drone_answer_is_not_used,researchcli.a_rival_archive_is_adopted_and_publishes_one_note,researchcli.a_rival_promotion_publishes_one_card,researchcli.an_ask_receipt_binds_a_digest_and_not_the_question,researchcli.a_failed_allocation_never_publishes_an_altered_answer,researchcli.an_archive_claimed_after_the_load_publishes_the_new_transcript,researchcli.an_intent_for_another_transcript_publishes_nothing
 delegate/host 5 delegatehost.a_failed_lock_check_is_a_read_failure,delegatehost.a_timed_out_drone_is_stopped_and_joined_before_teardown,delegatehost.a_refused_launch_is_recorded_and_settled,delegatehost.a_lost_owner_is_unknown,delegatehost.inspect_tells_absent_from_failure
 meshserve 9 meshserve.a_stop_signal_starts_nothing_more_until_a_restart,meshserve.a_drone_that_cannot_be_checked_ends_the_drain_with_a_failure,meshserve.run_steps_follow_the_table,meshserve.bearer_is_required_once_and_exact,meshserve.tasks_run_once_and_settle_with_one_result,meshserve.a_crash_between_the_stores_never_launches_twice,meshserve.cancel_follows_the_phase,meshserve.capacity_refuses_without_a_row,meshserve.launch_runs_only_behind_the_injected_launcher
 meshagent 3 meshagent.a_failed_lock_check_is_unknown_to_the_server,meshagent.serve_options_reuse_the_send_rules,meshagent.claims_only_the_agent_form

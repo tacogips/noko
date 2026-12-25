@@ -14,6 +14,7 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests"))
 from private_scratch import private_scratch  # noqa: E402
+import native_tests  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
 PKG = ROOT / "odin/research"
@@ -22,7 +23,7 @@ SEEDS = 20
 STEPS = 30
 WITNESSES = ["askRun", "refusalRun", "overflowRun", "closeRun", "archivedRun", "promoteRun", "adoptRun",
              "replaceRun", "indeterminateRun", "corruptRun", "receiptRun", "retrievalRun", "claimRun", "completionRun",
-             "replacedRun"]
+             "replacedRun", "staleClaimRun", "bytesRun"]
 CONTROLS = {
     "owner_omitted": "refusalRun",
     "archived_append": "archivedRun",
@@ -34,12 +35,15 @@ CONTROLS = {
     "blind_claim": "claimRun",
     "stale_completion": "completionRun",
     "target_only_completion": "replacedRun",
+    "prior_tag_ignored": "staleClaimRun",
+    "transcript_overflow": "bytesRun",
 }
 UNIT_TESTS = {
     "research": ["admission_compares_every_field_and_the_exact_bound", "promotion_recovery_covers_every_row",
                  "archive_recovery_and_receipts_fail_closed", "values_keep_the_native_text_shapes",
                  "rounds_stop_at_three_turns_and_two_drones", "batches_of_one_to_four_turns_keep_the_exact_bound",
-                 "intent_writers_compare_before_they_write"],
+                 "intent_writers_compare_before_they_write",
+                 "the_transcript_is_sized_by_the_pieces_it_renders"],
     "researchcli": ["five_forms_parse_with_each_pair_once", "parser_diagnostics_keep_their_order"],
 }
 
@@ -116,14 +120,19 @@ def main():
     proof = run("lean", [ROOT / ".raven/raven", "lean", "prove", lean])
     require("warning:" not in proof, "proof has warnings")
 
+    selection = [sys.executable, "-B", ROOT / "tests/native_tests_check.py"]
+    run("native-selection", selection)
+    # Its verdicts must survive optimization: a runner that refuses nothing fails.
+    text = run("native-selection-control", [*selection, "--accept-everything"], env={"PYTHONOPTIMIZE": "1"},
+               expect_fail=True)
+    require("native test selection failed: empty selection" not in text, "selection control refused too early")
+    require("native test selection failed: unknown name" in text, "selection control failed for another reason")
+    binaries = native_tests.Binaries(work, run)
     for package, tests in UNIT_TESTS.items():
-        names = ",".join(f"{package}.{name}" for name in tests)
         for mode in check_modes.select(("none", "speed")):
-            text = run(f"unit-{package}-{mode}", ["odin", "test", f"odin/{package}", "-vet", f"-o:{mode}",
-                                                  "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
-                                                  "-define:ODIN_TEST_THREADS=1", f"-define:ODIN_TEST_NAMES={names}",
-                                                  f"-out:{work}/unit-{package}-{mode}"])
-            require(re.search(rf"Finished {len(tests)} tests?\b", text), f"{package} unit test count changed")
+            flags = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1"]
+            binaries.select(f"unit-{package}-{mode}", f"odin/{package}", flags,
+                            [f"{package}.{name}" for name in tests])
 
     model = PKG / "research.qnt"
     run("quint-check", [ROOT / ".raven/raven", "quint", "check", model])
@@ -155,7 +164,7 @@ def main():
     fixtures = private_scratch(work)
     for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         noko, cut_noko, seed_tool = work / f"noko-{mode}", work / f"noko-cuts-{mode}", work / f"seed-{mode}"
-        run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,research,researchcli,researchstore",
+        run("build-noko-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,research,researchcli,researchstore,sqlitefile",
                                    f"-o:{mode}", *extra, f"-out:{noko}"])
         run("build-cuts-" + mode, ["odin", "build", "odin/cmd/noko", "-vet", f"-o:{mode}", *extra,
                                    "-define:RESEARCH_CUTS=true", f"-out:{cut_noko}"])
@@ -171,6 +180,6 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (RuntimeError, ValueError) as error:
+    except (RuntimeError, ValueError, native_tests.Rejected) as error:
         print(error, file=sys.stderr)
         sys.exit(1)

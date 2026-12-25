@@ -34,6 +34,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 sys.path.append(str(ROOT / "tests"))
 import check_modes  # noqa: E402
+import native_tests  # noqa: E402
 import owned  # noqa: E402
 import services_agent  # noqa: E402
 import verdicts  # noqa: E402
@@ -605,19 +606,19 @@ def main():
             run("replay-rejects-" + mutant, [bad, named[rejected]], replay=(named[rejected], field))
 
     def units():
-        pure = len(declared(PKG / "schedulefire_test.odin"))
+        sources = sorted(PKG.glob("*_test.odin"))
+        pure = [name for source in sources for name in declared(source)]
         host = declared(ROOT / "odin/cmd/noko/events_schedule_darwin_test.odin")
-        require(pure == 13 and host == HOST_TESTS, "unexpected test declarations", pure, host)
+        require(len(pure) == 13 and host == HOST_TESTS, "unexpected test declarations", len(pure), host)
+        binaries = native_tests.Binaries(work, run)
         for mode in modes:
-            for label, package, count, names in (
-                    ("decisions", "odin/schedulefire", pure, []),
-                    ("options", "odin/eventsserve", 1, ["eventsserve.routine_store_belongs_to_serve"]),
-                    ("host", "odin/cmd/noko", len(host), ["main." + name for name in host])):
-                name = f"unit-{label}-{mode}"
-                chosen = ["-define:ODIN_TEST_NAMES=" + ",".join(names)] if names else []
-                out = run(name, ["odin", "test", package, "-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
-                                 "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", *chosen, f"-out:{work}/{name}"])
-                require(re.search(rf"Finished {count} tests?\b", out), name, "did not run exactly", count)
+            flags = ["-vet", f"-o:{mode}", ATTR, "-define:ODIN_TEST_THREADS=1",
+                     "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
+            for label, package, names in (
+                    ("decisions", "odin/schedulefire", ["schedulefire." + name for name in pure]),
+                    ("options", "odin/eventsserve", ["eventsserve.routine_store_belongs_to_serve"]),
+                    ("host", "odin/cmd/noko", ["main." + name for name in host])):
+                binaries.select(f"unit-{label}-{mode}", package, flags, names)
         for mutant, test in UNIT_MUTANTS.items():
             out = run("unit-rejects-" + mutant,
                       ["odin", "test", "odin/schedulefire", check_modes.tool(), ATTR, "-define:ODIN_TEST_THREADS=1",
@@ -665,6 +666,6 @@ if __name__ == "__main__":
     try:
         main()
     except (OSError, ValueError, KeyError, subprocess.TimeoutExpired, http.client.HTTPException,
-            owned.RaceFailed) as error:
+            owned.RaceFailed, native_tests.Rejected) as error:
         print(f"{type(error).__name__}: {error}", file=sys.stderr)
         sys.exit(1)

@@ -11,6 +11,7 @@ import rs "../research"
 import store "../research/store"
 import wb "../workboard"
 import board "../workboard/store"
+import "core:encoding/json"
 import "core:fmt"
 import "core:mem"
 import "core:mem/virtual"
@@ -28,44 +29,95 @@ TITLE :: "promoted card"
 
 @(private = "file")
 Fixture :: struct {
-	root:    string, // owned
-	binding: Binding,
-	ref:     rs.Thread_Ref,
+	root:      string, // owned by allocator, as is every bound path
+	allocator: mem.Allocator,
+	binding:   Binding,
+	ref:       rs.Thread_Ref,
+}
+
+// Counts the fallible steps of one setup and fails the one numbered at; zero
+// fails none.
+@(private = "file")
+Setup_Fault :: struct {
+	at, n: int,
 }
 
 @(private = "file")
-fixture :: proc(t: ^testing.T, f: ^Fixture) -> bool {
-	made, err := os.make_directory_temp("", "research-cli-*", context.allocator)
-	if !testing.expect(t, err == nil) {return false}
-	f.root = made
+step_allowed :: proc(f: ^Setup_Fault) -> bool {
+	f.n += 1
+	return f.n != f.at
+}
+
+@(private = "file")
+no_memory :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	return nil, .Out_Of_Memory
+}
+
+@(private = "file")
+step_allocator :: proc(f: ^Setup_Fault, allocator: mem.Allocator) -> mem.Allocator {
+	return step_allowed(f) ? allocator : mem.Allocator{no_memory, nil}
+}
+
+// Each resource is owned by f as soon as it exists. A failed setup releases all
+// of them and leaves nothing for the caller to release.
+@(private = "file")
+build_fixture :: proc(f: ^Fixture, fault: ^Setup_Fault, allocator: mem.Allocator) -> bool {
+	f^ = {allocator = allocator}
 	f.binding.owner = OWNER
 	for &d in f.binding.dirs {d.fd = -1}
+	published := false
+	defer if !published {discard(f)}
+	// Creation of the root.
+	if !step_allowed(fault) {return false}
+	made, err := os.make_directory_temp("", "research-cli-*", allocator)
+	if err != nil {return false}
+	f.root = made
 	names := [?]struct {
 		which: Dir_Name,
 		leaf:  string,
 	}{{.Store, "store"}, {.Knowledge, "knowledge"}, {.Board, "board"}}
 	for name in names {
-		path := strings.concatenate({made, "/", name.leaf}, context.temp_allocator)
-		c := strings.clone_to_cstring(path, context.temp_allocator)
-		if !testing.expect(t, posix.mkdir(c, {.IRUSR, .IWUSR, .IXUSR}) == .OK) {return false}
+		path, perr := strings.concatenate({made, "/", name.leaf}, step_allocator(fault, allocator))
+		if perr != nil {return false}
+		f.binding.dirs[name.which].path = path
+		c, cerr := strings.clone_to_cstring(path, step_allocator(fault, context.temp_allocator))
+		if cerr != nil {return false}
+		if !step_allowed(fault) || posix.mkdir(c, {.IRUSR, .IWUSR, .IXUSR}) != .OK {return false}
+		if !step_allowed(fault) {return false}
 		fd := posix.open(c, {.DIRECTORY, .CLOEXEC}, {})
+		if fd < 0 {return false}
+		f.binding.dirs[name.which].fd = i32(fd)
 		st: posix.stat_t
-		if !testing.expect(t, fd >= 0 && posix.fstat(fd, &st) == .OK) {return false}
-		f.binding.dirs[name.which] = Dir{path = path, fd = i32(fd), device = u64(u32(st.st_dev)), ino = u64(st.st_ino)}
+		if !step_allowed(fault) || posix.fstat(fd, &st) != .OK {return false}
+		f.binding.dirs[name.which].device, f.binding.dirs[name.which].ino = u64(u32(st.st_dev)), u64(st.st_ino)
 	}
 	ref, ok := rs.thread_ref_parse(THREAD)
+	if !ok {return false}
 	f.ref = ref
-	return testing.expect(t, ok) &&
-		testing.expect_value(t, store.create_handoff(f.binding.dirs[.Store].path, OWNER, ref, "ops", "why", 1), store.Error.None)
+	// The handoff.
+	if !step_allowed(fault) || store.create_handoff(f.binding.dirs[.Store].path, OWNER, ref, "ops", "why", 1) != .None {return false}
+	published = true
+	return true
+}
+
+@(private = "file")
+fixture :: proc(t: ^testing.T, f: ^Fixture) -> bool {
+	fault: Setup_Fault
+	return testing.expect(t, build_fixture(f, &fault, context.allocator))
 }
 
 @(private = "file")
 discard :: proc(f: ^Fixture) {
-	for d in f.binding.dirs {
+	for &d in f.binding.dirs {
 		if d.fd >= 0 {_ = posix.close(posix.FD(d.fd))}
+		if d.path != "" {delete(d.path, f.allocator)}
+		d = {fd = -1}
 	}
-	_ = os.remove_all(f.root)
-	delete(f.root)
+	if f.root != "" {
+		_ = os.remove_all(f.root)
+		delete(f.root, f.allocator)
+		f.root = ""
+	}
 }
 
 @(private = "file")
@@ -99,7 +151,8 @@ rival_archives :: proc(point: string) {
 	s, err := store.load(root, OWNER, f.ref)
 	if !testing.expect_value(t, err, store.Error.None) {return}
 	defer store.snapshot_release(&s)
-	body := transcript(&s, f.ref)
+	body, unfit := transcript(&s, f.ref)
+	if !testing.expect_value(t, unfit, "") {return}
 	defer delete(body)
 	dir := &f.binding.dirs[.Knowledge]
 	intent := store.Archive_Intent{note_id = 1, dir_dev = dir.device, dir_ino = dir.ino,
@@ -196,8 +249,11 @@ an_archive_claimed_after_the_load_publishes_the_new_transcript :: proc(t: ^testi
 	testing.expect_value(t, store.request_begin(root, close_request(CLOSE_B)), store.Error.None)
 	rival_test, rival_fixture, rival_runs, rival_version = t, &f, 0, 0
 	rival = rival_claims_new_answer
+	store.full_loads = 0
 	note, problem := ensure_archive(&f.binding, f.ref)
 	rival = nil
+	// The stale attempt, the rival's own read and one fresh read.
+	testing.expect_value(t, store.full_loads, 3)
 	testing.expect_value(t, rival_runs, 1)
 	testing.expect_value(t, problem, "")
 	testing.expect_value(t, note, u64(1))
@@ -497,4 +553,387 @@ a_failed_allocation_never_publishes_an_altered_answer :: proc(t: ^testing.T) {
 		testing.expect_value(t, s.turns[1].text, "both")
 	}
 	free_all(context.temp_allocator)
+}
+
+@(private = "file")
+open_descriptors :: proc() -> (n: int) {
+	for fd in 0 ..< 512 {
+		if posix.fcntl(posix.FD(fd), .GETFD) != -1 {n += 1}
+	}
+	return
+}
+
+@(test)
+a_partly_built_fixture_unwinds :: proc(t: ^testing.T) {
+	baseline := open_descriptors()
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+	failures := 0
+	complete := false
+	for at in 1 ..< 64 {
+		f: Fixture
+		fault := Setup_Fault{at = at}
+		ok := build_fixture(&f, &fault, mem.tracking_allocator(&track))
+		if ok {
+			testing.expect(t, fault.n < at, "a failed step was ignored")
+			discard(&f)
+			complete = true
+		} else {
+			failures += 1
+		}
+		testing.expect_value(t, open_descriptors(), baseline)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect_value(t, len(track.bad_free_array), 0)
+		if complete {break}
+	}
+	// The root, five steps for each of three directories and the handoff.
+	testing.expect_value(t, failures, 17)
+	testing.expect(t, complete)
+
+	f: Fixture
+	if !fixture(t, &f) {return}
+	defer discard(&f)
+	testing.expect_value(t, note_count(t, &f), 0)
+	free_all(context.temp_allocator)
+}
+
+// A topic needs a task on the board before a card can be planned under it.
+@(private = "file")
+anchor_topic :: proc(t: ^testing.T, f: ^Fixture) -> bool {
+	topic, _ := rs.topic_normalize("ops")
+	storage, why := board.open(f.binding.dirs[.Board].fd)
+	if !testing.expect_value(t, why, wb.Reason.None) {return false}
+	defer board.close(storage)
+	state, swhy := board.snapshot(storage)
+	if !testing.expect_value(t, swhy, wb.Reason.None) {return false}
+	version := state.version
+	wb.state_release(&state)
+	made := board.apply(storage, version, wb.Create{topic = topic, kind = .Task, title = "anchor"})
+	return testing.expect_value(t, made.reason, wb.Reason.None)
+}
+
+@(test)
+close_and_promotion_read_the_history_once :: proc(t: ^testing.T) {
+	closing: Fixture
+	if !fixture(t, &closing) {return}
+	defer discard(&closing)
+	store.full_loads = 0
+	testing.expect_value(t, close_thread(&closing.binding, closing.ref), 0)
+	testing.expect_value(t, store.full_loads, 1)
+
+	promoting: Fixture
+	if !fixture(t, &promoting) {return}
+	defer discard(&promoting)
+	if !anchor_topic(t, &promoting) {return}
+	store.full_loads = 0
+	testing.expect_value(t, promote(&promoting.binding, promoting.ref, TITLE), 0)
+	testing.expect_value(t, store.full_loads, 1)
+	free_all(context.temp_allocator)
+}
+
+// Allows left allocations and checks that each block is freed with its size.
+@(private = "file")
+Sized :: struct {
+	backing:          mem.Allocator,
+	left, live, odd:  int,
+	at:               [16]rawptr,
+	size:             [16]int,
+}
+
+@(private = "file")
+sized_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Sized)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		if f.left == 0 {return nil, .Out_Of_Memory}
+		f.left -= 1
+		out, err := f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+		if err == nil && size > 0 {
+			for &slot, i in f.at {
+				if slot == nil {
+					slot, f.size[i] = raw_data(out), size
+					f.live += 1
+					break
+				}
+			}
+		}
+		return out, err
+	case .Free:
+		if old != nil {
+			found := false
+			for &slot, i in f.at {
+				if slot == old {
+					found = f.size[i] == old_size
+					slot = nil
+					f.live -= 1
+					break
+				}
+			}
+			if !found {f.odd += 1}
+		}
+	case .Resize, .Resize_Non_Zeroed:
+		return nil, .Mode_Not_Implemented
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+DRONE_ID :: "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b"
+
+@(test)
+the_frozen_transcript_is_exact_or_absent :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture(t, &f) {return}
+	defer discard(&f)
+	root := f.binding.dirs[.Store].path
+	HEADER :: "# Research conversation " + THREAD + "\n\nTopic: topic:ops\n"
+	{
+		s, err := store.load(root, OWNER, f.ref)
+		if !testing.expect_value(t, err, store.Error.None) {return}
+		defer store.snapshot_release(&s)
+		sized := Sized{backing = context.allocator, left = 1}
+		a := mem.Allocator{sized_proc, &sized}
+		body, unfit := transcript(&s, f.ref, a)
+		testing.expect_value(t, unfit, "")
+		testing.expect_value(t, body, HEADER + "\nUser: why\n")
+		delete(body, a)
+		none, why := transcript(&s, f.ref, a)
+		testing.expect(t, why == "research archive failed" && none == "")
+		testing.expect_value(t, sized.live, 0)
+		testing.expect_value(t, sized.odd, 0)
+	}
+	answer := strings.repeat("a", 4000, context.temp_allocator)
+	q := store.Request{id = ASK_REQUEST, owner = OWNER, op = .Ask, input = "ask"}
+	testing.expect_value(t, store.request_begin(root, q), store.Error.None)
+	testing.expect_value(t, store.commit_ask(root, q,
+		{ref = f.ref, topic = "topic:ops", question = "why", answer = answer, drones = []string{DRONE_ID}, now_ms = 2},
+		{json = "{}", body = "x"}), store.Error.None)
+	want := strings.concatenate({HEADER, "\nUser: why\n\nDroneRef: ", DRONE_ID, "\n\nBot: ", answer,
+		"\n\nArtifact: ", DRONE_ID, "\n"}, context.temp_allocator)
+
+	// The transcript and then its redacted copy fail in turn: no claim, no note.
+	for limit in 0 ..< 2 {
+		sized := Sized{backing = context.allocator, left = limit}
+		note, problem := ensure_archive(&f.binding, f.ref, mem.Allocator{sized_proc, &sized})
+		testing.expect_value(t, problem, "research archive failed")
+		testing.expect_value(t, note, u64(0))
+		testing.expect_value(t, sized.live, 0)
+		testing.expect_value(t, sized.odd, 0)
+		_, claimed, ierr := store.archive_intent(root, OWNER, f.ref)
+		testing.expect(t, ierr == .None && !claimed)
+		testing.expect_value(t, note_count(t, &f), 0)
+	}
+	sized := Sized{backing = context.allocator, left = 2}
+	note, problem := ensure_archive(&f.binding, f.ref, mem.Allocator{sized_proc, &sized})
+	testing.expect_value(t, problem, "")
+	testing.expect_value(t, note, u64(1))
+	testing.expect_value(t, sized.live, 0)
+	testing.expect_value(t, sized.odd, 0)
+	storage, why := kstore.open(f.binding.dirs[.Knowledge].fd)
+	if !testing.expect_value(t, why, kn.Reason.None) {return}
+	defer kstore.close(storage)
+	state, swhy := kstore.snapshot(storage)
+	if !testing.expect_value(t, swhy, kn.Reason.None) {return}
+	defer kn.state_release(&state)
+	if testing.expect_value(t, len(state.notes), 1) {
+		testing.expect(t, state.notes[0].markdown == want, "the note differs from the thread")
+	}
+	free_all(context.temp_allocator)
+}
+
+// Fails exactly the growth numbered fail_at; every later one succeeds.
+@(private = "file")
+Nth :: struct {
+	backing:    mem.Allocator,
+	n, fail_at: int,
+}
+
+@(private = "file")
+nth_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Nth)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > old_size {
+			f.n += 1
+			if f.n == f.fail_at {return nil, .Out_Of_Memory}
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(test)
+a_reply_that_did_not_fit_commits_nothing :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture(t, &f) {return}
+	defer discard(&f)
+	root := f.binding.dirs[.Store].path
+	q := store.Request{id = ASK_REQUEST, owner = OWNER, op = .Ask, input = "ask"}
+	testing.expect_value(t, store.request_begin(root, q), store.Error.None)
+	tail := strings.repeat("x", 300, context.temp_allocator)
+	answer := strings.concatenate({"a\"b\\c\nd\te\rf\x01g ", tail}, context.temp_allocator)
+	commit := store.Ask_Commit{ref = f.ref, topic = "topic:ops", question = "why", answer = answer,
+		cited = []string{KEY_A, KEY_B}, drones = []string{DRONE_ID}, now_ms = 2}
+	failures := 0
+	published := false
+	for at in 1 ..< 64 {
+		failing := Nth{backing = context.allocator, fail_at = at}
+		problem := publish_answer(root, q, commit, mem.Allocator{nth_proc, &failing})
+		if problem == "" {
+			testing.expect(t, failing.n < at, "a failed growth was ignored")
+			published = true
+			break
+		}
+		failures += 1
+		testing.expect_value(t, problem, "research answer did not fit in memory")
+		s, err := store.load(root, OWNER, f.ref)
+		testing.expect_value(t, err, store.Error.None)
+		testing.expect_value(t, s.thread.revision, u64(0))
+		testing.expect_value(t, len(s.turns), 1)
+		store.snapshot_release(&s)
+		receipt, rerr := store.receipt(root, q.id)
+		testing.expect(t, rerr == .None && receipt.status == .Pending)
+		store.receipt_release(&receipt)
+	}
+	testing.expect(t, published && failures >= 3)
+
+	// The literal encoding, written out by hand.
+	want := strings.concatenate({
+		`{"thread_ref":"`, THREAD, `","answer_markdown":"a\"b\\c\nd\te\rf\u0001g `, tail,
+		`","citations":["`, KEY_A, `","`, KEY_B, `"],"drone_refs":["`, DRONE_ID, `"]}`,
+	}, context.temp_allocator)
+	receipt, rerr := store.receipt(root, q.id)
+	testing.expect(t, rerr == .None && receipt.status == .Done)
+	defer store.receipt_release(&receipt)
+	testing.expect_value(t, receipt.json, want)
+	testing.expect_value(t, receipt.body, answer)
+	value, jerr := json.parse(transmute([]u8)receipt.json, json.DEFAULT_SPECIFICATION, true, context.temp_allocator)
+	if !testing.expect(t, jerr == .None) {return}
+	object, is_object := value.(json.Object)
+	if !testing.expect(t, is_object) {return}
+	testing.expect_value(t, len(object), 4)
+	decoded_ref, _ := object["thread_ref"].(json.String)
+	decoded_answer, _ := object["answer_markdown"].(json.String)
+	testing.expect_value(t, string(decoded_ref), THREAD)
+	testing.expect_value(t, string(decoded_answer), answer)
+	cites, _ := object["citations"].(json.Array)
+	if testing.expect_value(t, len(cites), 2) {
+		first, _ := cites[0].(json.String)
+		second, _ := cites[1].(json.String)
+		testing.expect_value(t, string(first), KEY_A)
+		testing.expect_value(t, string(second), KEY_B)
+	}
+	drones, _ := object["drone_refs"].(json.Array)
+	if testing.expect_value(t, len(drones), 1) {
+		drone, _ := drones[0].(json.String)
+		testing.expect_value(t, string(drone), DRONE_ID)
+	}
+
+	// Rendering the thread reports a cut output the same way.
+	s, err := store.load(root, OWNER, f.ref)
+	if !testing.expect_value(t, err, store.Error.None) {return}
+	defer store.snapshot_release(&s)
+	for format in ([]string{"text", "json"}) {
+		whole := out_make(context.allocator)
+		defer out_release(&whole)
+		render_thread(&whole, &s, f.ref, format)
+		testing.expect(t, !whole.failed)
+		cut_outputs := 0
+		for at in 1 ..< 64 {
+			failing := Nth{backing = context.allocator, fail_at = at}
+			out := out_make(mem.Allocator{nth_proc, &failing})
+			render_thread(&out, &s, f.ref, format)
+			done := !out.failed
+			if done {
+				testing.expect(t, failing.n < at, "a failed growth was ignored")
+				testing.expect_value(t, out_string(&out), out_string(&whole))
+			} else {
+				cut_outputs += 1
+			}
+			out_release(&out)
+			if done {break}
+		}
+		testing.expect(t, cut_outputs > 0)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+the_transcript_bound_is_exact_through_close_and_promotion :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture(t, &f) {return}
+	defer discard(&f)
+	if !anchor_topic(t, &f) {return}
+	root := f.binding.dirs[.Store].path
+	// The fixture holds 90 bytes: a 79 byte header and "User: why" in 11. Each
+	// exchange adds 131072: 65528 and 65529 byte texts with 8 and 7 of framing.
+	question := strings.repeat("q", 65536)
+	defer delete(question)
+	answer := strings.repeat("a", 65535)
+	defer delete(answer)
+	q := store.Request{id = ASK_REQUEST, owner = OWNER, op = .Ask, input = "ask"}
+	for i in 0 ..< 127 {
+		id := fmt.tprintf("0190a1b2-c3d4-4e5f-8a9b-%012d", i)
+		filler := store.Request{id = id, owner = OWNER, op = .Ask, input = "ask"}
+		testing.expect_value(t, store.request_begin(root, filler), store.Error.None)
+		err := store.commit_ask(root, filler, {ref = f.ref, topic = "topic:ops", revision = u64(i),
+			question = question[:65528], answer = answer[:65529], now_ms = 1}, {json = "{}", body = "x"})
+		if !testing.expect_value(t, err, store.Error.None) {return}
+	}
+	// 130982 bytes remain: a 65536 byte question (65544), one drone (96) and a
+	// 65335 byte answer (65342).
+	testing.expect_value(t, store.request_begin(root, q), store.Error.None)
+	commit := store.Ask_Commit{ref = f.ref, topic = "topic:ops", revision = 127, question = question,
+		answer = answer[:65336], drones = []string{DRONE_ID}, now_ms = 2}
+	testing.expect_value(t, publish_answer(root, q, commit, context.allocator), "research thread is full")
+	{
+		s, err := store.load(root, OWNER, f.ref)
+		testing.expect_value(t, err, store.Error.None)
+		testing.expect_value(t, s.thread.revision, u64(127))
+		testing.expect_value(t, len(s.turns), 255)
+		store.snapshot_release(&s)
+		receipt, rerr := store.receipt(root, q.id)
+		testing.expect(t, rerr == .None && receipt.status == .Pending)
+		store.receipt_release(&receipt)
+	}
+	commit.answer = answer[:65335]
+	testing.expect_value(t, publish_answer(root, q, commit, context.allocator), "")
+
+	task := promote_steps(t, &f, CLOSE_A)
+	testing.expect(t, task != 0)
+	testing.expect_value(t, close_thread(&f.binding, f.ref), 0)
+	storage, why := kstore.open(f.binding.dirs[.Knowledge].fd)
+	if !testing.expect_value(t, why, kn.Reason.None) {return}
+	defer kstore.close(storage)
+	state, swhy := kstore.snapshot(storage)
+	if !testing.expect_value(t, swhy, kn.Reason.None) {return}
+	defer kn.state_release(&state)
+	if testing.expect_value(t, len(state.notes), 1) {
+		testing.expect_value(t, len(state.notes[0].markdown), 16 * 1024 * 1024)
+	}
+	free_all(context.temp_allocator)
+}
+
+// History written before appends were bounded: one byte over the knowledge limit.
+// The store rows are written directly, as the append bound now refuses them.
+@(test)
+an_oversized_legacy_history_allocates_no_transcript :: proc(t: ^testing.T) {
+	f: Fixture
+	if !fixture(t, &f) {return}
+	defer discard(&f)
+	body := strings.repeat("b", 65536)
+	defer delete(body)
+	turns := make([]store.Turn, 257)
+	defer delete(turns)
+	for &turn, i in turns {
+		turn = {seq = u64(i), role = i % 2 == 0 ? .User : .Bot, text = body}
+	}
+	s := store.Snapshot{thread = {topic = "topic:ops"}, turns = turns}
+	sized := Sized{backing = context.allocator, left = 8}
+	none, why := transcript(&s, f.ref, mem.Allocator{sized_proc, &sized})
+	testing.expect_value(t, why, "research thread is full")
+	testing.expect_value(t, none, "")
+	// Nothing was asked for: all eight allocations are still allowed.
+	testing.expect_value(t, sized.left, 8)
+	testing.expect_value(t, sized.live, 0)
 }
