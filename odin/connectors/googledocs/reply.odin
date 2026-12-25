@@ -245,6 +245,8 @@ ADDRESS_TEXT :: "Google made the change. Its answer holds the private upload add
 @(private)
 LEAKED_TEXT :: "Google made the change. Its answer holds the access token, so it was not printed."
 @(private)
+UNSYNCED_TEXT :: "The output file was written whole, but its folder could not be synced, so it may not survive a crash."
+@(private)
 REPLACE_TEXT :: "noko cannot check a file before it replaces the content, so this command is not available."
 @(private)
 EXPECTED_TEXT :: "noko cannot check --expected-modified-time or --expected-role yet. Nothing was changed."
@@ -345,7 +347,7 @@ write_failure :: proc(err: ^strings.Builder, o: Outcome, r: ^Request) -> int {
 		w(&text, "Google was not reached: ")
 		w(&text, transport.code_text(o.code))
 	case .Output_Failed:
-		w(&text, "The output file could not be written.")
+		w(&text, o.detail != "" ? o.detail : "The output file could not be written.")
 	case .Cancelled:
 		w(&text, "Cancelled.")
 	case .Memory:

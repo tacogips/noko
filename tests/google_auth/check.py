@@ -30,8 +30,8 @@ from urllib.parse import parse_qsl, quote, urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
-from evidence import (Abnormal, Mismatch, arguments, collect, credit, equal, form_pairs, hand, report, require,  # noqa: E402
-                      run_suite, same, select, self_test, teardown)
+from evidence import (Mismatch, arguments, collect, credit, equal, form_pairs, hand, private_ended,  # noqa: E402
+                      report, require, run_suite, same, select, self_test, teardown)
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -189,13 +189,18 @@ class Case:
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         return hand(self.processes, process, payload)
 
-    def finish(self, process, code=0):
+    def finish(self, process, code=0, killed=False):
+        """code None leaves the status to the case. killed says that the case
+        sent SIGKILL itself."""
         out, err = collect(self.processes, process, PROCESS_LIMIT)
         self.output += out + err
         self.code = process.returncode
         self.require_forms()
+        # Before the status or the output can be judged or credited.
+        if not (killed and self.code == -signal.SIGKILL):
+            private_ended(self.code, err, code)
         if code is not None:
-            exit_is(process.returncode, code)
+            require(self.code == code, "exit")
         return private_text(out), private_text(err)
 
     def require_forms(self):
@@ -303,8 +308,7 @@ class Case:
 
 def exit_is(got, want):
     """A signal observes nothing; another status is a mismatch."""
-    if got < 0:
-        raise Abnormal("exit by a signal")
+    private_ended(got, b"", want)
     require(got == want, "exit")
 
 
@@ -459,7 +463,7 @@ def loopback_only(c):
     else:
         print("skipped: no address other than loopback", flush=True)
     process.kill()
-    c.finish(process, None)
+    c.finish(process, None, killed=True)
 
 
 def timeout_and_cancel(c):
@@ -468,14 +472,14 @@ def timeout_and_cancel(c):
     seen = time.monotonic()
     _, err = c.finish(process, 5)
     require(time.monotonic() - started >= 1 and time.monotonic() - seen <= 5, "timeout duration")
-    equal(error_of(err)["message"], "No answer arrived from the browser in time.", "timeout")
+    same(error_of(err)["message"], "No answer arrived from the browser in time.", "timeout")
     require(refused(url.port), "listener after a timeout")
 
     process, url = c.begin(cancel_ms=500)
     seen = time.monotonic()
     _, err = c.finish(process, 130)
     require(time.monotonic() - seen <= 2.5, "cancel duration")
-    equal(error_of(err)["code"], "CANCELLED", "cancel")
+    same(error_of(err)["code"], "CANCELLED", "cancel")
     require(refused(url.port), "listener after a cancel")
     same((c.google.requests, c.record()), ([], None), "no POST, no record")
 
@@ -503,7 +507,7 @@ def denied(c):
     status, _, body = visit(url.port, f"state={url.state}&error=access_denied", url.path)
     equal((status, body), (200, PAGE), "the same page")
     _, err = c.finish(process, 4)
-    equal(error_of(err), {"code": "AUTH_REQUIRED", "message": "The sign-in was refused in the browser."}, "denied")
+    same(error_of(err), {"code": "AUTH_REQUIRED", "message": "The sign-in was refused in the browser."}, "denied")
     same((c.google.requests, c.record_path().read_bytes()), ([], before), "no POST, record unchanged")
 
 
@@ -522,11 +526,11 @@ def partial_grant(c):
                    and (result["status"], result["missing"]) == ("ok", [])
                    and c.summary(account) == ("active", 2, joined(*held, DOCS_SCOPE))}, label + ": partial")
         exit_is(c.code, 6)
-        equal((result["status"], result["missing"]), ("partial", missing), label)
+        same((result["status"], result["missing"]), ("partial", missing), label + ": result")
         equal(c.summary(account), ("active", 2, joined(*granted)), label + ": record")
-        require(f"noko google auth login --account {account} --service {missing[0]}" in err, label + ": " + err)
+        require(f"noko google auth login --account {account} --service {missing[0]}" in err, label + ": advice")
     _, out, _ = c.sign_in("--account", "first", grant=gmail, code=6, account="first")
-    equal(json.loads(out)["missing"], ["calendar:reader", "docs:reader"], "first sign-in")
+    same(json.loads(out)["missing"], ["calendar:reader", "docs:reader"], "first sign-in")
     equal(c.summary("first"), ("active", 1, joined(*gmail)), "first sign-in: record")
 
 
@@ -546,7 +550,8 @@ def nothing_granted(c):
     before = c.record_path().read_bytes()
     for label, granted in (("empty", [""]), ("unrequested", ["openid"])):
         _, _, err = c.sign_in("--service", "docs", grant=granted, code=4)
-        equal(error_of(err)["message"], "Google granted none of the requested services. Nothing was changed.", label)
+        same(error_of(err)["message"], "Google granted none of the requested services. Nothing was changed.",
+             label + ": message")
         same(c.record_path().read_bytes(), before, label + ": record")
 
 
@@ -560,7 +565,7 @@ def crash_before_store(c):
     url.answer()
     wait_for(lambda: c.google.requests, "the exchange")
     process.kill()
-    c.finish(process, None)
+    c.finish(process, None, killed=True)
     same(c.record_path().read_bytes(), before, "killed during the exchange")
 
     hold = c.dir / "hold"
@@ -569,7 +574,7 @@ def crash_before_store(c):
     url.answer()
     c.exchanged(hold)
     process.kill()
-    c.finish(process, None)
+    c.finish(process, None, killed=True)
     same(c.record_path().read_bytes(), before, "killed before the store")
     c.sign_in("--service", "docs")
     equal(c.summary(), ("active", 2, joined(GMAIL_SCOPE, DOCS_SCOPE)), "the next sign-in")
@@ -678,15 +683,16 @@ def refresh_outcomes(c):
                    and c.summary()[0] == "rejected"}, label + ": not a refusal")
         exit_is(c.code, code)
         error = error_of(err)
-        require(error["code"] == name and text in error["message"], f"{label}: {error}")
+        require(error["code"] == name, label + ": code")
+        require(text in error["message"], label + ": message")
         same(c.record_path().read_bytes(), before, label + ": record")
     same(bad.requests, [], "no plaintext to a wrong certificate")
     c.token = lambda request: reply(400, b'{"error":"invalid_grant","error_description":"expired"}')
     sent = len(c.google.requests)
     for label in ("invalid_grant", "again"):
         _, err = c.cli("refresh", code=4)
-        equal(error_of(err)["message"], 'Google no longer accepts the sign-in of "google-personal". '
-              "Run: noko google auth login --account google-personal", label)
+        same(error_of(err)["message"], 'Google no longer accepts the sign-in of "google-personal". '
+             "Run: noko google auth login --account google-personal", label + ": message")
     equal(len(c.google.requests), sent + 1, "the second call sends nothing")
     equal(c.summary()[0], "rejected", "state")
 
@@ -694,7 +700,7 @@ def refresh_outcomes(c):
 def missing_scope(c):
     c.put([GMAIL_SCOPE], account="work", expires_at=1)
     result = c.lease("calendar", account="work")
-    equal((result["status"], result["message"]), (
+    same((result["status"], result["message"]), (
         "Scope_Missing", 'The Google account "work" has not allowed calendar:reader. '
         "Run: noko google auth login --account work --service calendar:reader"), "lease")
     equal(c.lease("gmail", account="nobody")["status"], "Not_Signed_In", "absent")
@@ -732,9 +738,9 @@ def revoke_confirmed(c):
         out, err = c.cli("revoke", "--account", account, "--confirm-account", account, account=account,
                          say_file=str(said))
         same(at_request, [before], "unchanged while Google is asked")
-        require(text in err, err)
+        require(text in err, account + ": confirmation")
         equal(said.read_text(), "Ok Active 1\n", "stated before the change")
-        equal(json.loads(out), {"status": "ok", "account": account}, "result")
+        same(json.loads(out), {"status": "ok", "account": account}, "result")
         equal(c.summary(account)[:2], ("revoked", 2), "revoked")
         require(b"canary" not in c.record_path(account).read_bytes(), "a secret stayed in the record")
         revoked_token(c)
@@ -745,9 +751,9 @@ def revoke_confirmed(c):
     said = c.dir / "said-refused"
     out, err = c.cli("revoke", "--account", "refused", "--confirm-account", "refused", account="refused",
                      say_file=str(said))
-    require('Google already refuses the sign-in of "refused"' in err, "refused: notice", err)
+    require('Google already refuses the sign-in of "refused"' in err, "refused: notice")
     equal(said.read_text(), "Ok Rejected 2\n", "refused: stated before the change")
-    equal(json.loads(out), {"status": "ok", "account": "refused"}, "refused: result")
+    same(json.loads(out), {"status": "ok", "account": "refused"}, "refused: result")
     equal(c.summary("refused")[:2], ("revoked", 3), "refused: revoked")
     require(b"canary" not in c.record_path("refused").read_bytes(), "refused: a secret stayed in the record")
     equal(len(c.google.requests), sent, "refused: no request")
@@ -767,8 +773,8 @@ def revoke_unreachable(c):
         same(kept, before, label + ": record")
     sent = len(c.google.requests)
     out, err = c.cli("logout", "--account", "work", account="work")
-    equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
-    require("Google still lists noko" in err, err)
+    same(json.loads(out), {"status": "ok", "account": "work"}, "logout")
+    require("Google still lists noko" in err, "logout: notice")
     same((c.record("work"), len(c.google.requests)), (None, sent), "removed without a request")
 
 
@@ -819,7 +825,7 @@ def revoke_leaves(c, account, replacement, label):
     written. Returns the message of the refusal."""
     said = c.dir / f"said-{account}"
     err = revoke_while_replaced(c, account, replacement, say_file=str(said))
-    require(not said.exists(), label + ": a notice about the other sign-in", err)
+    require(not said.exists(), label + ": a notice about the other sign-in")
     left_alone(c, account, replacement, label + ": record")
     return error_of(err)["message"]
 
@@ -833,8 +839,8 @@ def advised(message, service=""):
     for words in ('"old" has no login identity', "noko google auth accounts",
                   "noko google auth logout --account old.", "noko google auth login --account old" + service + ".",
                   "Logout does not end the access", "https://myaccount.google.com/permissions"):
-        require(words in message, "advice: " + words, message)
-    require("Run the command again" not in message, "a retry cannot help", message)
+        require(words in message, "advice: " + words)
+    require("Run the command again" not in message, "a retry cannot help")
 
 
 def guarded(c, label, record):
@@ -846,14 +852,14 @@ def guarded(c, label, record):
     c.grants(url)
     url.answer()
     _, err = c.finish(process, 1)
-    equal(error_of(err)["code"], "STORE", label + ": login class")
+    same(error_of(err)["code"], "STORE", label + ": login class")
     advised(error_of(err)["message"], " --service gmail:reader")
     left_alone(c, "old", record, label + ": login record")
     said = c.dir / f"said-guarded-{label}"
     out, err = c.cli("revoke", "--account", "old", "--confirm-account", "old", code=4, account="old",
                      say_file=str(said))
     advised(error_of(err)["message"])
-    require(not said.exists() and out == "", label + ": a notice or a success", err)
+    require(not said.exists() and out == "", label + ": a notice or a success")
     left_alone(c, "old", record, label + ": revoke record")
     equal([r["path"] for r in c.google.requests[sent:]], ["/token"], label + ": only the exchange")
 
@@ -867,8 +873,8 @@ def replaced_before_revoke(c):
         replacement = complete_sign_in(c, account, generation)
         require(c.record(account)["login"] not in replacement, account + ": another login")
         message = revoke_leaves(c, account, replacement, account)
-        equal(message, f'Another sign-in of "{account}" replaced the one this command started with, '
-              "so it was left alone. Run the command again.", account + ": message")
+        same(message, f'Another sign-in of "{account}" replaced the one this command started with, '
+             "so it was left alone. Run the command again.", account + ": message")
         same(c.google.requests, [], account + ": no request")
 
 
@@ -1024,14 +1030,14 @@ def noko_cli(c):
     for args in (["--help"], ["auth"], ["auth", "--help"]):
         require("noko google auth login" in noko(*args)[0], "help")
     for args in (["auth", "login", "--timeout", "0"], ["auth", "nothing"], ["auth", "revoke", "--account", "a"]):
-        equal(error_of(noko(*args, code=2)[1])["code"], "USAGE", "usage")
+        same(error_of(noko(*args, code=2)[1])["code"], "USAGE", "usage")
     require(not (home / ".noko").exists(), "help and usage touched HOME")
     equal(json.loads(noko("auth", "accounts")[0]), {"accounts": []}, "no folder")
     require(not (home / ".noko").exists(), "accounts created a folder")
 
     error = error_of(noko("auth", "login", "--no-browser", code=3)[1])
     require(error["code"] == "CONFIG" and str(app / "google-client.json") in error["message"]
-            and "Desktop app" in error["message"], f"missing client: {error}")
+            and "Desktop app" in error["message"], "missing client")
     default = app / "google-client.json"
     c.write_client(default, mode=0o644)
     c.exempt.add(default)
@@ -1057,20 +1063,20 @@ def noko_cli(c):
 
     process, url = start()
     process.send_signal(signal.SIGINT)
-    equal(error_of(ended_sign_in(c, process, url, 130))["code"], "CANCELLED", "SIGINT")
+    same(error_of(ended_sign_in(c, process, url, 130))["code"], "CANCELLED", "SIGINT")
     process, url = start()
     equal(visit(url.port, "state=" + "x" * 43 + "&code=junk", url.path)[0], 400, "wrong state")
     equal(visit(url.port, f"state={url.state}&error=access_denied", url.path)[0], 200, "denied")
-    equal(error_of(ended_sign_in(c, process, url, 4))["code"], "AUTH_REQUIRED", "denied")
+    same(error_of(ended_sign_in(c, process, url, 4))["code"], "AUTH_REQUIRED", "denied")
 
     c.store = app / "credentials"
     c.put([GMAIL_SCOPE], account="work")
     out, _ = noko("auth", "accounts")
     equal([(r["account"], r["state"]) for r in json.loads(out)["accounts"]], [("work", "ready")], "accounts")
     out, err = noko("auth", "logout", "--account", "work")
-    equal(json.loads(out), {"status": "ok", "account": "work"}, "logout")
+    same(json.loads(out), {"status": "ok", "account": "work"}, "logout")
     same(c.record("work"), None, "record removed")
-    equal(error_of(noko("auth", "logout", "--account", "work", code=4)[1])["code"], "AUTH_REQUIRED", "again")
+    same(error_of(noko("auth", "logout", "--account", "work", code=4)[1])["code"], "AUTH_REQUIRED", "again")
 
 
 CASES = [sign_in, add_service, wrong_state, second_answer, loopback_only, timeout_and_cancel, slow_connections,

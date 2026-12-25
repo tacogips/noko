@@ -15,6 +15,7 @@ Env :: struct { // borrowed pointers only; one thread
 	google: ^google.Env, // store, token client, clock
 	client: ^transport.Client, // opened with the hosts of registry.find("googledocs")
 	cancel: ^transport.Cancel, // may be nil
+	save_probe: transport.Save_Probe, // for tests of a download; zero in the command
 }
 
 @(private)
@@ -196,6 +197,7 @@ send_once :: proc(s: ^Session, call: Call) -> (sent: Sent) {
 				{method = .GET, url = call.url, headers = {{"Accept", "*/*"}}, credential = credential, limits = limits, cancel = s.env.cancel},
 				call.path,
 				replace,
+				s.env.save_probe,
 			)
 		} else {
 			accept := media ? "*/*" : "application/json"
@@ -262,7 +264,7 @@ outcome_of :: proc(kind: Kind, sent: ^Sent) -> Outcome {
 	case .Rate_Limited:
 		return {status = .Rate_Limited}
 	case .File:
-		return {status = .Output_Failed}
+		return {status = .Output_Failed, detail = f.published ? UNSYNCED_TEXT : ""}
 	case .Memory:
 		return {status = .Memory}
 	case .Unsupported:
@@ -298,6 +300,27 @@ fetch :: proc(s: ^Session, call: Call) -> (Sent, Outcome) {
 		}
 		return sent, o
 	}
+}
+
+// A continuation from Google is followed or returned only when the command line
+// would accept it as --page-token and the request with it still fits a URL.
+@(private)
+usable_cursor :: proc(r: ^Request, cursor: string, buffer: []u8) -> bool {
+	if !accept_value(r, .Page_Token, cursor) {return false}
+	_, fits := build_url(r, cursor, buffer)
+	return fits
+}
+
+// Writes {"nextPageToken":...,"pages":[...]}. False, with nothing of it left in
+// out, when the builder could not grow.
+@(private)
+page_envelope :: proc(out: ^strings.Builder, cursor, pages: string) -> (ok: bool) {
+	start := strings.builder_len(out^)
+	ok = emit(out, `{"nextPageToken":`)
+	if ok {ok = cursor == "" ? emit(out, "null") : emit_string(out, cursor)}
+	ok = ok && emit(out, `,"pages":[`) && emit(out, pages) && emit(out, "]}\n")
+	if !ok {resize(&out.buf, start)}
+	return
 }
 
 // False when the builder could not grow.
@@ -344,6 +367,7 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 	defer strings.builder_destroy(&pages)
 	cursor: string // owned; the one to send, or after the loop the one that is left
 	defer delete(cursor)
+	if !transport.pager_seed(&pager, s.r.values[.Page_Token]) {return {status = .Memory}}
 	first := true
 	loop: for {
 		url, fits := build_url(s.r, cursor, buffer)
@@ -360,6 +384,7 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 		if !first && !emit(&pages, ",") {return {status = .Memory}}
 		first = false
 		if !emit(&pages, trimmed(body)) {return {status = .Memory}}
+		if page.next != "" && !usable_cursor(s.r, page.next, buffer) {return {status = .Response_Invalid}}
 		switch transport.pager_advance(&pager, page.next, u64(len(body))) {
 		case .More:
 			delete(cursor)
@@ -382,18 +407,7 @@ read_pages :: proc(s: ^Session, buffer: []u8, out: ^strings.Builder) -> Outcome 
 			return {status = .Memory}
 		}
 	}
-	if !emit(out, `{"nextPageToken":`) {return {status = .Memory}}
-	if cursor == "" {
-		if !emit(out, "null") {return {status = .Memory}}
-	} else {
-		before := strings.builder_len(out^)
-		google.write_json_string(out, cursor)
-		// The quoted form is at least two bytes longer than the text.
-		if strings.builder_len(out^) - before < len(cursor) + 2 {return {status = .Memory}}
-	}
-	if !emit(out, `,"pages":[`) || !emit(out, strings.to_string(pages)) || !emit(out, "]}\n") {
-		return {status = .Memory}
-	}
+	if !page_envelope(out, cursor, strings.to_string(pages)) {return {status = .Memory}}
 	return {status = .Ok}
 }
 

@@ -216,38 +216,15 @@ part_publish :: proc(p: ^Part) -> bool {
 	return true
 }
 
+// Seals the part, gives it its name and syncs the folder. The result says how
+// far it came: only .Unsynced and .Ok leave the new file at the target.
 @(private)
-part_commit :: proc(p: ^Part) -> bool {
-	return part_seal(p) && part_publish(p) && posix.fsync(posix.FD(p.dir)) == .OK
-}
-
-Save_Result :: enum u8 {
-	Failed, // nothing was published
-	Exists, // something else has the name; nothing was published
-	Unsynced, // published whole, but the folder could not be synced
-	Ok,
-}
-
-Save_Step :: enum u8 {
-	Write,
-	Close,
-	Publish,
-	Sync_Dir,
-	// The steps that create the part file, before Write.
-	Open_Folder, // the staging folder exists and is not open yet
-	Identify,    // the part file exists and is not identified yet
-	Chmod,       // the part file is identified
-}
-
-// For tests: called before each step, and false makes that step fail.
-Save_Probe :: struct {
-	at:   proc(data: rawptr, step: Save_Step) -> bool,
-	data: rawptr, // lifetime: the caller of save_exclusive
-}
-
-@(private)
-probe_passes :: proc(probe: Save_Probe, step: Save_Step) -> bool {
-	return probe.at == nil || probe.at(probe.data, step)
+part_commit :: proc(p: ^Part, probe: Save_Probe = {}) -> Save_Result {
+	if !probe_passes(probe, .Close) || !part_seal(p) {return .Failed}
+	if !probe_passes(probe, .Publish) {return .Failed}
+	if !part_publish(p) {return .Exists if posix.errno() == .EEXIST else .Failed}
+	if !probe_passes(probe, .Sync_Dir) || posix.fsync(posix.FD(p.dir)) != .OK {return .Unsynced}
+	return .Ok
 }
 
 // Writes data to a private part file beside path (mode 0600) and gives it the
@@ -261,11 +238,7 @@ save_exclusive :: proc(path: string, data: []u8, replace := false, probe: Save_P
 	}
 	defer part_abort(&p)
 	if !probe_passes(probe, .Write) || !write_all(p.fd, data) {return .Failed}
-	if !probe_passes(probe, .Close) || !part_seal(&p) {return .Failed}
-	if !probe_passes(probe, .Publish) {return .Failed}
-	if !part_publish(&p) {return .Exists if posix.errno() == .EEXIST else .Failed}
-	if !probe_passes(probe, .Sync_Dir) || posix.fsync(posix.FD(p.dir)) != .OK {return .Unsynced}
-	return .Ok
+	return part_commit(&p, probe)
 }
 
 // A link counts, whatever it points to.

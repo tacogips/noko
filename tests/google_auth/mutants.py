@@ -4,7 +4,9 @@ exactly its named case fail; a clean run comes before and after.
 usage: mutants.py <dir>
 """
 from concurrent.futures import ThreadPoolExecutor
+import contextlib
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -315,6 +317,218 @@ def lifecycle_stub():
     evidence.serialization_stub(check, Stub, lambda c, secrets: c.start("lease", secrets), servers=2)
 
 
+def ending_stub():
+    """The driver's refusal to start and a signal are abnormal, also where the
+    case judges the status itself; they credit nothing and show nothing of what
+    the driver printed. An ordinary wrong status is a mismatch, and an expected
+    2 passes. No process, file or socket is used."""
+    refusal = b"driver: canary-config\n"
+
+    class Stub(check.Case):
+        def __init__(self, code, err):
+            self.status, self.err = code, err
+            self.processes, self.servers, self.output, self.dir = [], [], b"", evidence.NullDir()
+            self.refused_form = threading.Event()
+
+        def scan(self):
+            pass
+
+        def child(self):
+            process = types.SimpleNamespace(communicate=lambda timeout: (b"", self.err), returncode=self.status)
+            self.processes.append(process)
+            return process
+
+    def judged(c):
+        c.finish(c.child(), 5)
+
+    def deferred(c):
+        c.finish(c.child(), None)
+        evidence.credit(False, {"wire": lambda: True}, "parsed")
+
+    def usage(c):
+        c.finish(c.child(), 2)
+
+    def killed(c):
+        c.finish(c.child(), None, killed=True)
+
+    def outcome(case, code, err):
+        failed = evidence.run([case], lambda name: Stub(code, err), lambda *_, **__: None)
+        failure = failed.get(case.__name__)
+        printed = io.StringIO()
+        if failure:
+            try:
+                with contextlib.redirect_stdout(printed):
+                    evidence.report(failed, 1)
+            except SystemExit:
+                pass
+            if "canary" in failure.trace + printed.getvalue():
+                raise RuntimeError(f"ending stub: {case.__name__} shows what the driver printed")
+        return failure and (failure.phase, failure.observation)
+
+    abnormal = ("abnormal", None)
+    rows = ((judged, 2, refusal, abnormal), (deferred, 2, refusal, abnormal), (judged, -11, refusal, abnormal),
+            (deferred, -9, b"", abnormal), (killed, -11, b"", abnormal), (killed, -9, b"", None),
+            (judged, 1, refusal, ("case", None)), (judged, 2, b"canary-other\n", ("case", None)),
+            (usage, 2, refusal, None), (deferred, 0, b"", ("case", "wire")))
+    for case, code, err, want in rows:
+        got = outcome(case, code, err)
+        if got != want:
+            raise RuntimeError(f"ending stub: {case.__name__} with exit {code} gave {got}, want {want}")
+
+
+def advice_stub():
+    """Wrong advice, refresh text, revoke notices and legacy messages, each with
+    the right exit, fail at fixed labels without credit and without the text.
+    The right ones pass. No process, file or socket is used."""
+    wrong = "canary-state"
+
+    def line(message, code="X"):
+        return json.dumps({"error": {"code": code, "message": message}}) + "\n"
+
+    class File:
+        def __init__(self, read):
+            self.read = read
+
+        def read_bytes(self):
+            return self.read()
+
+        def read_text(self):
+            return self.read()
+
+        def exists(self):
+            return True
+
+    class Stub:
+        def __init__(self, bad=None):
+            self.bad, self.code, self.records, self.said = bad, None, {}, {}
+            self.google = types.SimpleNamespace(requests=[])
+            self.dir = self
+
+        def __truediv__(self, name):
+            return File(lambda: self.said[name])
+
+        def text(self, spot, right):
+            return wrong if self.bad == spot else right
+
+        def record_path(self, account="google-personal"):
+            return File(lambda: self.records.get(account, (b"record",))[0])
+
+        def record(self, account):
+            return None
+
+    class Grants(Stub):
+        missing = {"row0": ["docs:reader"], "row1": ["gmail:reader"], "row2": ["docs:reader"],
+                   "first": ["calendar:reader", "docs:reader"]}
+
+        def put(self, scopes, account):
+            pass
+
+        def sign_in(self, *args, grant, code, account):
+            self.code = 6
+            self.records[account] = ("active", 1 if account == "first" else 2, check.joined(*grant))
+            advice = f"noko google auth login --account {account} --service {self.missing[account][0]}"
+            out = json.dumps({"status": "partial", "missing": self.missing[account]})
+            return None, out, self.text(account, advice) + "\n"
+
+        def summary(self, account):
+            return self.records[account]
+
+    class Refused(Stub):
+        def put(self, scopes):
+            pass
+
+        def sign_in(self, *args, grant, code):
+            message = "Google granted none of the requested services. Nothing was changed."
+            return None, "", line(self.text("message", message))
+
+    class Refresh(Stub):
+        def __init__(self, bad=None):
+            super().__init__(bad)
+            refused = (4, "AUTH_REQUIRED", 'Google no longer accepts the sign-in of "google-personal". '
+                       "Run: noko google auth login --account google-personal")
+            self.answers = [("503", 5, "TEMPORARY", "Google could not answer"),
+                            ("invalid_client", 3, "CONFIG", "refused the OAuth client"),
+                            ("closed", 5, "TEMPORARY", "Google was not reached"),
+                            ("certificate", 5, "TEMPORARY", "Google was not reached"),
+                            ("invalid_grant", *refused), ("again", *refused)]
+            self.answer_google = None
+
+        def put(self, scopes):
+            pass
+
+        def serve(self, *args, **values):
+            return types.SimpleNamespace(requests=[])
+
+        def cli(self, *args, code=0, server=None):
+            label, self.code, name, message = self.answers.pop(0)
+            if label == "invalid_grant":
+                self.google.requests.append({})
+            return "", line(self.text(label + "/message", message), self.text(label + "/code", name))
+
+        def summary(self):
+            return ("rejected",)
+
+    class Revoke(Stub):
+        def put(self, scopes, account, state="active"):
+            self.records[account] = (b"canary-record", state, 2 if state == "rejected" else 1)
+
+        def cli(self, *args, account, say_file=None):
+            _, state, generation = self.records[account]
+            if state == "active":
+                self.revoke(None)
+                self.google.requests.append({"path": "/revoke", "body": urlencode(check.REVOKE_FORM).encode()})
+            self.said[f"said-{account}"] = f"Ok {state.capitalize()} {generation}\n"
+            self.records[account] = (b"revoked", "revoked", generation + 1)
+            notice = {"work": 'Google confirmed: the access of "work" ended.',
+                      "old": "Google no longer knew this sign-in.",
+                      "refused": 'Google already refuses the sign-in of "refused"'}[account]
+            return json.dumps({"status": "ok", "account": account}), self.text(account, notice)
+
+        def summary(self, account):
+            return (*self.records[account][1:], "")
+
+    class Unreachable(Stub):
+        def put(self, scopes, account):
+            pass
+
+        def cli(self, command, *args, code=0, account):
+            if command == "logout":
+                out = json.dumps({"status": "ok", "account": account})
+                return out, self.text("logout", "Google still lists noko")
+            self.google.requests.append({})
+            return "", self.text("revoke", "Google did not confirm.\n") + line("The sign-in is kept.")
+
+    advice = ['"old" has no login identity', "noko google auth accounts", "noko google auth logout --account old.",
+              "noko google auth login --account old.", "Logout does not end the access",
+              "https://myaccount.google.com/permissions"]
+
+    class Legacy(Stub):
+        def message(self):
+            if self.bad == "advice":
+                return wrong
+            return " ".join(advice) + (" Run the command again " + wrong if self.bad == "retry" else "")
+
+    def legacy(c):
+        check.advised(c.message())
+
+    rows = ((check.partial_grant, Grants, (("row0", "docs, Gmail only: advice"),
+                                            ("row1", "docs, Docs only: advice"),
+                                            ("row2", "no service, Gmail only: advice"))),
+            (check.nothing_granted, Refused, (("message", "empty: message"),)),
+            (check.refresh_outcomes, Refresh, (("503/message", "503: message"), ("503/code", "503: code"),
+                                               ("certificate/message", "certificate: message"),
+                                               ("invalid_grant/message", "invalid_grant: message"),
+                                               ("again/message", "again: message"))),
+            (check.revoke_confirmed, Revoke, (("work", "work: confirmation"), ("old", "old: confirmation"),
+                                              ("refused", "refused: notice"))),
+            (check.revoke_unreachable, Unreachable, (("revoke", "503"), ("logout", "logout: notice"))),
+            (legacy, Legacy, (("advice", 'advice: "old" has no login identity'), ("retry", "a retry cannot help"))))
+    for case, stub, spots in rows:
+        evidence.expect("right text", evidence.run([case], lambda name: stub(), lambda *_, **__: None), {})
+        for spot, label in spots:
+            evidence.private_failure(case, lambda name: stub(spot), label, ("canary",))
+
+
 def url_stub():
     """The wait for the URL of the CLI child: bounded, without the state in a
     failure, decoding once and leaving what follows the URL. A pipe stands for
@@ -415,6 +629,8 @@ def main():
     lifecycle_stub()
     url_stub()
     private_stub()
+    ending_stub()
+    advice_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

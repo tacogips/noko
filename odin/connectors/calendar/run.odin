@@ -414,7 +414,8 @@ change_once :: proc(env: ^Env, p: ^Plan, family: ^registry.Family, lease: ^auth.
 		return render(resp.body, token, true, allocator, out) == .Ok ? .Ok : .Applied_Unread, true
 	case .Applied_Unread:              return .Applied_Unread, true
 	case .Refused, .Unauthorized:      return .Refused, true
-	case .Rate_Limited:                return .Rate_Limited, true
+	// A cancel that cut the refusal off is still a cancel; nothing was changed.
+	case .Rate_Limited:                return f.code == .Cancelled ? .Cancelled : .Rate_Limited, true
 	case .Not_Sent:                    return unsent_status(f.code), true
 	case .Unknown:                     return .Outcome_Unknown, true
 	}

@@ -175,6 +175,7 @@ Private: `json.odin` (section 5), `query.odin` (`root_field`, a port of `core/sr
 | 500 and above, or below 200 | Done, Unknown |
 | 401, not renewed | `renewed = true`, Renew |
 | 401 | Done, Unauthorized |
+| 429 whose answer did not arrive whole (its delay is not known) | Done, Rate_Limited |
 | 429, or 403 with `rate_limited`: `retry_after > 60` or `retries == 3` | Done, Rate_Limited |
 | the same otherwise | `retries += 1`, Wait `retry_after * 1000`, or the step above when absent |
 | any other status | Done, Refused |
@@ -361,6 +362,7 @@ module change {
 | `error_done`, `error_not` | Answered 503 |
 | `lost_done`, `lost_not` | Lost |
 | `limited` | Answered 429, `retry_after` -1 |
+| `limited_unread` | Answered 429, not `readable` |
 | `limited_long` | Answered 403, `rate_limited`, `retry_after` 61 |
 | `unauthorized` / `refused` | Answered 401 / Answered 404 |
 
@@ -393,7 +395,7 @@ The structure is that of `tests/google_auth/check.py`: `Pki` and `Server` from `
 | `raw` | GET with a query, POST and DELETE with `write`; the path and query on the wire |
 | `invalid_sends_nothing` | five invalid commands: exit 2, no connection to either server |
 | `reader_never_writes` | an account with the reader scopes: create, update, delete and raw POST give exit 4 and name `calendar:writer`; no connection |
-| `rate_limits` | 429, then 200: two equal bodies, pause 500. 403 with `userRateLimitExceeded`: same. `Retry-After: 2`: pause 2000. `61` and `soon`: one request, exit 5. Always 429: 4 requests, pauses 500, 1000, 2000. 403 with a mixed reason list: one request, exit 1 |
+| `rate_limits` | 429, then 200: two equal bodies, pause 500. 403 with `userRateLimitExceeded`: same. `Retry-After: 2`: pause 2000. `61` and `soon`: one request, exit 5. A 429 cut off in its body: one request, exit 5, no pause, no refresh. Always 429: 4 requests, pauses 500, 1000, 2000. 403 with a mixed reason list: one request, exit 1 |
 | `lost_answer` | close without an answer, and cancel while Google waits: one request, exit 7, `OUTCOME_UNKNOWN` |
 | `server_error` | 500 and 503 to create: one request, exit 7 |
 | `answer_unread` | 200 cut after 5 bytes, 65,537 bytes, and `not json`: one request, exit 7, `CHANGED`. 65,536 bytes print |

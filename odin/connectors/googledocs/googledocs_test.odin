@@ -640,3 +640,115 @@ messages :: proc(t: ^testing.T) {
 		testing.expect_value(t, status_of_http(c.status, nil), c.want)
 	}
 }
+
+// Refuses every request for memory.
+@(private = "file")
+no_memory :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		return nil, .Out_Of_Memory
+	}
+	return nil, nil
+}
+
+// 8 128 bytes are URL_LIMIT, and the list without a token is 41 of them,
+// "?pageToken=" another 11.
+@(test)
+provider_cursor_rules :: proc(t: ^testing.T) {
+	r, parsed := cli_parse(words("files list --page-all"))
+	testing.expect_value(t, parsed, Parsed.Ok)
+	buffer := make([]u8, URL_LIMIT, context.temp_allocator)
+	long := strings.repeat("a", 8077, context.temp_allocator) or_else ""
+	testing.expect_value(t, len(long), 8077)
+	url, fits := build_url(&r, long[:8076], buffer)
+	testing.expect(t, fits && len(url) == 8128, "the boundary")
+	testing.expect(t, usable_cursor(&r, long[:8076], buffer))
+	testing.expect(t, !usable_cursor(&r, long, buffer))
+	slashes := strings.repeat("/", 3000, context.temp_allocator) or_else ""
+	testing.expect_value(t, len(slashes), 3000)
+	testing.expect(t, !usable_cursor(&r, slashes, buffer))
+	testing.expect(t, !usable_cursor(&r, "a\x00b", buffer))
+	testing.expect(t, usable_cursor(&r, "--opaque=+/", buffer))
+}
+
+// The starting cursor is recorded before anything is sent. Without memory for it
+// nothing is: the session here has no environment to send with.
+@(test)
+no_request_without_the_starting_cursor :: proc(t: ^testing.T) {
+	r, parsed := cli_parse(words("files list --page-all --page-token X"))
+	testing.expect_value(t, parsed, Parsed.Ok)
+	s := Session{r = &r}
+	buffer: [64]u8
+	out: strings.Builder
+	context.allocator = runtime.Allocator{procedure = no_memory}
+	o := read_pages(&s, buffer[:], &out)
+	testing.expect_value(t, o.status, Status.Memory)
+	testing.expect_value(t, len(out.buf), 0)
+}
+
+// Refuses the first growth once armed, and no other.
+@(private = "file")
+Once :: struct {
+	backing: runtime.Allocator,
+	armed:   bool,
+	hits:    int,
+}
+
+@(private = "file")
+once_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old_memory: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	f := (^Once)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if f.armed {
+			f.armed = false
+			f.hits += 1
+			return nil, .Out_Of_Memory
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// The cursor is quoted whole or the answer fails; no byte of it is lost when the
+// builder cannot grow just once.
+@(test)
+page_envelope_keeps_every_byte :: proc(t: ^testing.T) {
+	CURSOR :: "a\"b\\c\x01"
+	WANT :: `{"nextPageToken":"a\"b\\c\u0001","pages":[{}]}` + "\n"
+	clean := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&clean)
+	testing.expect(t, page_envelope(&clean, CURSOR, "{}"))
+	testing.expect_value(t, strings.to_string(clean), WANT)
+
+	// Room for the prefix and one byte more, so that the quoting has to grow.
+	f := Once{backing = context.allocator}
+	out := strings.builder_make_len_cap(0, len(`{"nextPageToken":`) + 1, runtime.Allocator{once_proc, &f})
+	defer strings.builder_destroy(&out)
+	f.armed = true
+	testing.expect(t, !page_envelope(&out, CURSOR, "{}"))
+	testing.expect_value(t, f.hits, 1)
+	testing.expect_value(t, len(out.buf), 0)
+
+	empty := strings.builder_make(context.allocator)
+	defer strings.builder_destroy(&empty)
+	testing.expect(t, page_envelope(&empty, "", "{},{}"))
+	testing.expect_value(t, strings.to_string(empty), `{"nextPageToken":null,"pages":[{},{}]}` + "\n")
+}
+
+// A file that has its name but no synced folder is not reported as unwritten.
+@(test)
+unsynced_download_is_named :: proc(t: ^testing.T) {
+	sent := Sent{status = 200, failure = {code = .File, delivery = .Answered, status = 200, published = true}}
+	o := outcome_of(.Read, &sent)
+	testing.expect_value(t, o.status, Status.Output_Failed)
+	testing.expect_value(t, o.detail, UNSYNCED_TEXT)
+	sent.failure.published = false
+	testing.expect_value(t, outcome_of(.Read, &sent).detail, "")
+
+	r, _ := cli_parse(words("files download --file-id f1 --output o"))
+	got, want: strings.Builder
+	defer strings.builder_destroy(&got)
+	defer strings.builder_destroy(&want)
+	testing.expect_value(t, write_failure(&got, o, &r), 5)
+	google.write_error(&want, "OUTPUT_FAILED", UNSYNCED_TEXT)
+	testing.expect_value(t, strings.to_string(got), strings.to_string(want))
+}

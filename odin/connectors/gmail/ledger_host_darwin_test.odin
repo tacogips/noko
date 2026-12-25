@@ -1185,6 +1185,7 @@ when FIXTURE {
 	// charged and the next run in time completes it once.
 	@(private = "file")
 	no_page_is_committed_after_the_deadline :: proc(t: ^testing.T) {
+		check_blocked_seed(t)
 		grants := host_grants()
 		p: Provider
 		provider_start(t, &p)
@@ -1204,7 +1205,7 @@ when FIXTURE {
 			s, sst := store_open(path, true)
 			testing.expect_value(t, sst, Status.Ok)
 			defer store_close(&s)
-			seed_two_pages(t, &s, key)
+			if !seed_two_pages(t, &s, key) {return}
 			seed := loaded(t, &s, key)
 			defer collection_destroy(&seed)
 			probe, ost := store_open(path, true)
@@ -1259,15 +1260,90 @@ when FIXTURE {
 		Append, // the first growth of the staged attachments
 	}
 
-	// Two committed pages that end at the live cursor.
 	@(private = "file")
-	seed_two_pages :: proc(t: ^testing.T, s: ^Store, key: string) {
-		testing.expect_value(t, store_create(s, key), Status.Ok)
+	Seeding :: struct {
+		tried, landed: int,
+		status:        Status,
+		uncertain:     bool,
+	}
+
+	// The two seed pages in order, ending at the first whose outcome is not a
+	// known Ok. reader, when given, takes a shared lock before page number
+	// blocked, so that only the COMMIT of that page is refused.
+	@(private = "file")
+	seed_pages :: proc(t: ^testing.T, s: ^Store, key: string, blocked := 0, reader: ^Store = nil) -> (r: Seeding) {
 		first := [?]Attachment{att_of("A", "att1", "1")}
-		wrote, _ := stage_commit(t, s, key, {item_of("A", "t1")}, "p2", first[:])
-		testing.expect_value(t, wrote, Status.Ok)
-		wrote, _ = stage_commit(t, s, key, {item_of("B", "t1")}, CURSOR, nil)
-		testing.expect_value(t, wrote, Status.Ok)
+		for page in 1 ..= 2 {
+			if page == blocked {testing.expect(t, exec(reader, "BEGIN; SELECT count(*) FROM heads"))}
+			r.tried += 1
+			if page == 1 {
+				r.status, r.uncertain = commit_staged(t, s, key, {item_of("A", "t1")}, "p2", first[:])
+			} else {
+				r.status, r.uncertain = commit_staged(t, s, key, {item_of("B", "t1")}, CURSOR, nil)
+			}
+			if !may_continue(r.status, r.uncertain, .Ok) {break}
+			r.landed += 1
+		}
+		return
+	}
+
+	// Two committed pages that end at the live cursor. On false the writer may
+	// not be used again.
+	@(private = "file")
+	seed_two_pages :: proc(t: ^testing.T, s: ^Store, key: string) -> bool {
+		st := store_create(s, key)
+		testing.expect_value(t, st, Status.Ok)
+		if st != .Ok {return false}
+		r := seed_pages(t, s, key)
+		testing.expect_value(t, r.status, Status.Ok)
+		testing.expect(t, !r.uncertain, "the outcome of a seed commit is unknown")
+		return r.landed == 2
+	}
+
+	// A refused COMMIT of either seed page ends the seeding. A fresh handle
+	// holds exactly the pages before it.
+	@(private = "file")
+	check_blocked_seed :: proc(t: ^testing.T) {
+		key := test_key()
+		for blocked in 1 ..= 2 {
+			root := make_root(t)
+			defer drop_root(root)
+			path := db_path(root)
+			writer, wst := store_open(path, true)
+			testing.expect_value(t, wst, Status.Ok)
+			defer store_close(&writer)
+			if wst != .Ok || store_create(&writer, key) != .Ok {
+				testing.expect(t, false, "seed setup")
+				return
+			}
+			reader, rst := store_open(path, false)
+			testing.expect_value(t, rst, Status.Ok)
+			defer store_close(&reader)
+			if rst != .Ok {return}
+
+			r := seed_pages(t, &writer, key, blocked, &reader)
+			testing.expect_value(t, r.tried, blocked)
+			testing.expect_value(t, r.landed, blocked - 1)
+			testing.expect_value(t, r.status, Status.Storage)
+			testing.expect(t, r.uncertain)
+			testing.expect(t, exec(&reader, "ROLLBACK"))
+			store_close(&writer)
+
+			fresh, fst := store_open(path, false)
+			testing.expect_value(t, fst, Status.Ok)
+			defer store_close(&fresh)
+			if fst != .Ok {return}
+			c := loaded(t, &fresh, key)
+			defer collection_destroy(&c)
+			testing.expect_value(t, c.gen, u64(blocked - 1))
+			testing.expect_value(t, len(c.rows), blocked - 1)
+			testing.expect_value(t, len(c.attachments), blocked - 1)
+			testing.expect_value(t, c.cursor, "" if blocked == 1 else "p2")
+			_, has_a := find_row(&c, "A")
+			testing.expect_value(t, has_a, blocked == 2)
+			_, has_b := find_row(&c, "B")
+			testing.expect(t, !has_b)
+		}
 	}
 
 	// Refuses one staging allocation of the final page at a time. The committed
@@ -1305,7 +1381,7 @@ when FIXTURE {
 				s, sst := store_open(db_path(root), true)
 				testing.expect_value(t, sst, Status.Ok)
 				defer store_close(&s)
-				seed_two_pages(t, &s, key)
+				if !seed_two_pages(t, &s, key) {return}
 				seed := loaded(t, &s, key)
 				defer collection_destroy(&seed)
 

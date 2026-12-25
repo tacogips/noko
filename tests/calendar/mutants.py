@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import types
 
 import check
 import evidence
@@ -22,6 +23,53 @@ MUTANTS = {
 CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_cli"]
 
 
+class Reached(Exception):
+    """A stubbed case got past the comparisons under test."""
+
+
+def bearer_stub():
+    """A wrong bearer after a renewal fails at its label and shows neither token.
+    No process, file or socket is used."""
+    class Stub:
+        def __init__(self, sent):
+            self.sent, self.apis = sent, 0
+            self.tokens = types.SimpleNamespace(requests=[{"path": "/token"}])
+            self.issued = 0
+
+        def put(self):
+            pass
+
+        def api(self, *script):
+            self.apis += 1
+            if self.apis == 2:
+                raise Reached
+            return types.SimpleNamespace(requests=[{"body": b"{}"}] * 2, header_values=lambda name: self.sent)
+
+        def noko(self, api, *args):
+            return '{"id":"ok"}\n', ""
+
+    right = [[check.BEARER], [check.BEARER1]]
+    failed = evidence.run([check.renewed_once], lambda name: Stub(right), lambda *_, **__: None)
+    if "Reached" not in failed["renewed_once"].trace:
+        raise RuntimeError("bearer stub: the right bearers were refused")
+    evidence.private_failure(check.renewed_once, lambda name: Stub([["Bearer canary-wrong"]] * 2), "new bearer",
+                             ("canary",))
+
+
+def lifecycle_stub():
+    """Case.start and close against stubbed children and servers."""
+    class Stub(check.Case):
+        def __init__(self, servers):
+            self.processes, self.servers = [], servers
+            self.run = types.SimpleNamespace(driver="driver", pki={})
+            self.tokens = types.SimpleNamespace(port=1)
+            self.dir = self.store = evidence.NullDir()
+            self.calls = 0
+
+    evidence.lifecycle_stub(check, Stub, lambda c: c.start("put", {"access": "a"}))
+    evidence.serialization_stub(check, Stub, lambda c, secrets: c.start("put", secrets), servers=2)
+
+
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:CALENDAR_MUTANT={name}"] if name else []
@@ -32,6 +80,8 @@ def build(directory, name):
 
 def main():
     evidence.self_test()
+    bearer_stub()
+    lifecycle_stub()
     directory = Path(sys.argv[1]).resolve()
     directory.mkdir(parents=True, mode=0o700)
     names = ["", *MUTANTS]

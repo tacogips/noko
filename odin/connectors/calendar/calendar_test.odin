@@ -7,6 +7,7 @@ import "core:mem"
 import "core:mem/virtual"
 import "core:strings"
 import "core:testing"
+import transport "../transport"
 
 @(private = "file")
 ROOT :: "https://www.googleapis.com/calendar/v3/"
@@ -314,6 +315,7 @@ change_table :: proc(t: ^testing.T) {
 		check(t, answered(404), r, end(.Refused), r)
 		check(t, answered(429, 61), r, end(.Rate_Limited), r)
 		check(t, answered(429, max(i64)), r, end(.Rate_Limited), r)
+		check(t, answered(429, readable = false), r, end(.Rate_Limited), r)
 		check(t, answered(403, 61, rate_limited = true), r, end(.Rate_Limited), r)
 	}
 	check(t, {kind = .Not_Sent, transient = true}, 0, wait(500), 1)
@@ -335,6 +337,22 @@ change_table :: proc(t: ^testing.T) {
 		testing.expect_value(t, c, Change{retries = r, renewed = true})
 		testing.expect_value(t, change_next(&c, answered(401)), end(.Unauthorized))
 		testing.expect_value(t, c, Change{retries = r, renewed = true})
+	}
+}
+
+// The evidence of a 429 whose body failed ends the change: the delay it asked
+// for is not known.
+@(test)
+cut_rate_limit_ends :: proc(t: ^testing.T) {
+	for code in ([]transport.Code{.Protocol, .Too_Large}) {
+		env: Env
+		resp: transport.Response
+		f := transport.Failure{code = code, delivery = .Answered, status = 429}
+		c: Change
+		step := change_next(&c, evidence(&env, &resp, f, "synthetic", context.temp_allocator))
+		testing.expect_value(t, step, Step{kind = .Done, outcome = .Rate_Limited})
+		testing.expect_value(t, c, Change{})
+		testing.expect_value(t, env.http, 429)
 	}
 }
 

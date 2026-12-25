@@ -49,7 +49,7 @@ publish ::proc(s: ^Store, key: string, c: ^Collection, ids: []string, next: stri
 }
 
 // Whether a scenario may go on with its handle.
-@(private = "file")
+@(private)
 may_continue :: proc(st: Status, uncertain: bool, want: Status) -> bool {
 	return !uncertain && st == want
 }

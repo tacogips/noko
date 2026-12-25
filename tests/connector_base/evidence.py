@@ -165,14 +165,31 @@ def teardown(processes, servers, limit):
         raise errors[0]
 
 
+def _observes_nothing(got, want, tail):
+    return got < 0 or (got == 2 and want != 2 and "driver:" in tail)
+
+
 def ended(got, output, want=None):
     """The exit status of a driver, for a case that judges it itself. A signal,
     or the driver's own refusal to start (exit 2 and a "driver:" line), is not an
     observation."""
     tail = output.decode(errors="replace")[-800:]
-    if got < 0 or (got == 2 and want != 2 and "driver:" in tail):
+    if _observes_nothing(got, want, tail):
         raise Abnormal(f"exit {got}: {tail}")
     return got
+
+
+def private_ended(got, output, want=None):
+    """ended() for output that can hold a secret: none of it is told."""
+    if _observes_nothing(got, want, output.decode(errors="replace")[-800:]):
+        raise Abnormal("exit by a signal" if got < 0 else "the driver refused to start")
+    return got
+
+
+def private_exited(got, want, output):
+    """exited() for output that can hold a secret."""
+    private_ended(got, output, want)
+    require(got == want, "exit")
 
 
 def exited(got, want, output):

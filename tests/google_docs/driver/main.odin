@@ -35,6 +35,7 @@ Config :: struct {
 	scopes:      string,
 	state:       string,
 	expires_at:  i64,
+	fail_step:   string, // a step of saving a download that fails: close, publish or sync_dir
 }
 
 Secrets :: struct {
@@ -97,6 +98,10 @@ write_all :: proc(file: ^os.File, text: string) {
 	}
 }
 
+fail_close :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Close}
+fail_publish :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Publish}
+fail_sync :: proc(_: rawptr, step: transport.Save_Step) -> bool {return step != .Sync_Dir}
+
 run_command :: proc() -> int {
 	out, err: strings.Builder
 	code: int
@@ -111,6 +116,13 @@ run_command :: proc() -> int {
 			now = proc(_: rawptr) -> i64 {return time.time_to_unix(time.now())},
 		}
 		env := googledocs.Env{google = &signin_env, client = &api_client, cancel = &cancel}
+		switch config.fail_step {
+		case "":
+		case "close":    env.save_probe = {at = fail_close}
+		case "publish":  env.save_probe = {at = fail_publish}
+		case "sync_dir": env.save_probe = {at = fail_sync}
+		case:            die("unknown step")
+		}
 		start_cancel()
 		code = googledocs.run(&env, &request, &out, &err)
 	}

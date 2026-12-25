@@ -67,13 +67,23 @@ stage :: proc(t: ^testing.T, s: ^Store, key: string, rows: []Item, next: string,
 	return Staged{c, pg, before}
 }
 
-// stage_commit stages one page and writes it. uncertain is the store's own
+// commit_staged stages one page and writes it. uncertain is the store's own
 // report that the commit may or may not be durable.
 @(private)
-stage_commit :: proc(t: ^testing.T, s: ^Store, key: string, rows: []Item, next: string, atts: []Attachment) -> (st: Status, uncertain: bool) {
+commit_staged :: proc(t: ^testing.T, s: ^Store, key: string, rows: []Item, next: string, atts: []Attachment) -> (st: Status, uncertain: bool) {
 	staged := stage(t, s, key, rows, next, atts)
 	defer collection_destroy(&staged.coll)
 	return store_commit_page(s, key, staged.before, staged.page, &staged.coll)
+}
+
+// commit_staged with the expected status and a known outcome. On false the
+// scenario stops: its writer may not be used again.
+@(private)
+stage_commit :: proc(t: ^testing.T, s: ^Store, key: string, rows: []Item, next: string, atts: []Attachment, want := Status.Ok, loc := #caller_location) -> bool {
+	st, uncertain := commit_staged(t, s, key, rows, next, atts)
+	testing.expect_value(t, st, want, loc = loc)
+	testing.expect(t, !uncertain, "the outcome of the commit is unknown", loc = loc)
+	return may_continue(st, uncertain, want)
 }
 
 @(private)
@@ -100,16 +110,12 @@ store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^
 		defer store_close(&s)
 		testing.expect_value(t, store_create(&s, key), Status.Ok)
 		first := [?]Attachment{att_of("A", "att1", "1"), att_of("B", "p.1", "1")}
-		wrote, uncertain := stage_commit(t, &s, key, {item_of("A", "t1"), item_of("B", "t1")}, "p2", first[:])
-		testing.expect_value(t, wrote, Status.Ok)
-		testing.expect(t, !uncertain)
+		if !stage_commit(t, &s, key, {item_of("A", "t1"), item_of("B", "t1")}, "p2", first[:]) {return}
 		// Page two repeats A with other attachments and adds C. Only C keeps its own.
 		changed := att_of("A", "att1", "1")
 		changed.summary = "changed"
 		second := [?]Attachment{changed, att_of("A", "att2", "2"), att_of("C", "att1", "1")}
-		wrote, uncertain = stage_commit(t, &s, key, {item_of("A", "t1"), item_of("C", "t2")}, "", second[:])
-		testing.expect_value(t, wrote, Status.Ok)
-		testing.expect(t, !uncertain)
+		if !stage_commit(t, &s, key, {item_of("A", "t1"), item_of("C", "t2")}, "", second[:]) {return}
 		c := loaded(t, &s, key)
 		defer collection_destroy(&c)
 		want = digest(&c, context.temp_allocator)
@@ -162,44 +168,32 @@ injected_write_failure_before_commit_rolls_back_rows_attachments_and_cursors :: 
 
 	// The second row fails after the head and the first row were written.
 	testing.expect(t, exec(&s, "CREATE TRIGGER fail_row BEFORE INSERT ON rows WHEN NEW.id='bad' BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	wrote, uncertain := stage_commit(t, &s, key, {item_of("A", "t1"), item_of("bad", "t1")}, "p2", atts[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &s, key, {item_of("A", "t1"), item_of("bad", "t1")}, "p2", atts[:], .Storage) {return}
 	expect_state(t, &s, key, 0, 0, 0, 0, "")
 	testing.expect(t, exec(&s, "DROP TRIGGER fail_row"))
 
 	// An attachment fails after its row was written.
 	testing.expect(t, exec(&s, "CREATE TRIGGER fail_att BEFORE INSERT ON attachments WHEN NEW.att='boom' BEGIN SELECT RAISE(ABORT,'injected'); END"))
 	boom := [?]Attachment{att_of("A", "boom", "1")}
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("A", "t1")}, "p2", boom[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &s, key, {item_of("A", "t1")}, "p2", boom[:], .Storage) {return}
 	expect_state(t, &s, key, 0, 0, 0, 0, "")
 	testing.expect(t, exec(&s, "DROP TRIGGER fail_att"))
 
 	// A good page lands, then later failures leave it exactly as it was.
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("A", "t1")}, "p2", atts[:])
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &s, key, {item_of("A", "t1")}, "p2", atts[:]) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
 	next_atts := [?]Attachment{att_of("B", "att1", "1")}
 	testing.expect(t, exec(&s, "CREATE TRIGGER fail_cursor BEFORE INSERT ON cursors BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:], .Storage) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
 	testing.expect(t, exec(&s, "DROP TRIGGER fail_cursor"))
 	testing.expect(t, exec(&s, "CREATE TRIGGER fail_head BEFORE UPDATE ON heads BEGIN SELECT RAISE(ABORT,'injected'); END"))
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:])
-	testing.expect_value(t, wrote, Status.Storage)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:], .Storage) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
 	testing.expect(t, exec(&s, "DROP TRIGGER fail_head"))
 
 	// Nothing of the failed pages lingers. The same page now commits once.
-	wrote, uncertain = stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:])
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &s, key, {item_of("B", "t1")}, "p3", next_atts[:]) {return}
 	expect_state(t, &s, key, 2, 2, 2, 1, "p3")
 }
 
@@ -217,15 +211,11 @@ busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^te
 	testing.expect_value(t, store_create(&a, key), Status.Ok)
 	// Another writer holds the database for longer than the busy timeout.
 	testing.expect(t, exec(&b, "BEGIN IMMEDIATE"))
-	wrote, uncertain := stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil)
-	testing.expect_value(t, wrote, Status.Storage)
 	// A refused BEGIN wrote nothing, so the outcome is known, not uncertain.
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil, .Storage) {return}
 	testing.expect(t, exec(&b, "ROLLBACK"))
 	expect_state(t, &a, key, 0, 0, 0, 0, "")
-	wrote, uncertain = stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil)
-	testing.expect_value(t, wrote, Status.Ok)
-	testing.expect(t, !uncertain)
+	if !stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil) {return}
 	expect_state(t, &b, key, 1, 1, 0, 0, "p2")
 }
 
@@ -732,9 +722,7 @@ reconcile_refuses_a_competing_final_page :: proc(t: ^testing.T) {
 	testing.expect_value(t, wst, Status.Ok)
 	defer store_close(&w)
 	theirs := [?]Item{item_of("C", "t2"), item_of("D", "t2")}
-	winner, unsure := stage_commit(t, &w, key, theirs[:], "", nil)
-	testing.expect_value(t, winner, Status.Ok)
-	testing.expect(t, !unsure)
+	if !stage_commit(t, &w, key, theirs[:], "", nil) {return}
 	c := loaded(t, &w, key)
 	defer collection_destroy(&c)
 	want := digest(&c, context.temp_allocator)
@@ -793,9 +781,7 @@ reconcile_refuses_the_page_of_another_writer :: proc(t: ^testing.T) {
 		w, wst := store_open(path, true)
 		testing.expect_value(t, wst, Status.Ok)
 		defer store_close(&w)
-		winner, uncertain_too := stage_commit(t, &w, key, other_rows, "p2", nil)
-		testing.expect_value(t, winner, Status.Ok)
-		testing.expect(t, !uncertain_too)
+		if !stage_commit(t, &w, key, other_rows, "p2", nil) {return}
 		c := loaded(t, &w, key)
 		defer collection_destroy(&c)
 		want := digest(&c, context.temp_allocator)
@@ -809,8 +795,7 @@ reconcile_refuses_the_page_of_another_writer :: proc(t: ^testing.T) {
 		testing.expect_value(t, len(d.rows), len(other_rows))
 		// The id that did not land is still to be read, and lands on resume.
 		testing.expect(t, exec(&s, "DROP TRIGGER lose_commit"))
-		again, _ := stage_commit(t, &s, key, ours[:], "", nil)
-		testing.expect_value(t, again, Status.Ok)
+		if !stage_commit(t, &s, key, ours[:], "", nil) {return}
 		expect_state(t, &s, key, 2, len(other_rows) + 1, 0, 1, "")
 	}
 }

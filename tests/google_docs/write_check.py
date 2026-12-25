@@ -19,7 +19,9 @@ import subprocess
 import sys
 
 import check
-from check import APIS, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, credit, equal, error_of, reply, require
+from check import (APIS, BEARER0, BEARER1, DOCS, DRIVE, LOGIN, PROCESS_LIMIT, ROOT, SHEETS, UPLOAD, bearers, credit,
+                   error_of, reply, require, same)
+from evidence import equal  # noqa: E402  (vectors hold no secret)
 
 P = "https://www.googleapis.com/auth/"
 WRITER_SCOPES = [P + "documents", P + "spreadsheets", P + "drive.file"]
@@ -33,6 +35,9 @@ UNKNOWN = "Google may have made the change."
 NOT_CREATED = "The file was not created."
 UPLOAD_TARGET = "/upload/drive/v3/files?supportsAllDrives=true&uploadType=resumable"
 CHUNK = 4 * 1024 * 1024
+# Named here so that no line a traceback shows holds a secret.
+SESSION = "canary-session"
+SESSION_PATH = "/upload/session?id=canary-session-1"
 
 # The files that the routes name, by their placeholder.
 FILES = {
@@ -129,22 +134,22 @@ def header(request, name):
 
 def changes(c):
     c.put(WRITER_SCOPES)
-    equal(len(ROUTES), 29, "routes")
+    same(len(ROUTES), 29, "routes")
     for words, options, host, method, target, body in ROUTES:
         before = {h: len(c.servers[h].requests) for h in APIS}
         out, err = c.gdocs(*command(c, words, options))
-        equal((out, err), (OK + b"\n", b""), words)
-        equal({h: len(c.servers[h].requests) - before[h] for h in APIS}, {h: int(h == host) for h in APIS},
+        same((out, err), (OK + b"\n", b""), words)
+        same({h: len(c.servers[h].requests) - before[h] for h in APIS}, {h: int(h == host) for h in APIS},
               words + ": the one host")
         request = c.servers[host].requests[-1]
-        equal((request["method"], request["path"]), (method, target), words)
-        equal(request["body"], body.strip(), words + ": body")
-        equal(header(request, "authorization"), ["Bearer canary-access-0"], words + ": bearer")
-        equal(header(request, "content-type"), [] if method == "DELETE" else ["application/json"], words + ": type")
-        equal(header(request, "accept"), ["application/json"], words + ": accept")
+        same((request["method"], request["path"]), (method, target), words)
+        same(request["body"], body.strip(), words + ": body")
+        same(header(request, "authorization"), [BEARER0], words + ": bearer")
+        same(header(request, "content-type"), [] if method == "DELETE" else ["application/json"], words + ": type")
+        same(header(request, "accept"), ["application/json"], words + ": accept")
     c.answer(reply(204))
     out, _ = c.gdocs(*command(c, "files delete", [*F1, *CF1, "--acknowledge-permanent-delete"]))
-    equal(out, b"{}\n", "an empty answer")
+    same(out, b"{}\n", "an empty answer")
 
 
 def guards(c):
@@ -183,7 +188,7 @@ def guards(c):
                    {"guards/wrong-confirmation/sent": lambda: ran[:2] == (0, OK + b"\n")
                     and sent == [("POST", S1 + ":batchUpdate")]}, "a wrong confirmation sends nothing")
         c.refusal(args, ran, code, name, text)
-    equal(c.connections(), 0, "nothing was sent")
+    same(c.connections(), 0, "nothing was sent")
 
 
 def bodies(c):
@@ -194,7 +199,7 @@ def bodies(c):
     text = b'{ "requests" : [ { "addSheet" : { "properties" : { "title" : "\\u00e9" } } } ] }'
     source.write_bytes(b"\n" + text + b"\n")
     c.gdocs(*sheets)
-    equal(c.servers[SHEETS].requests[-1]["body"], text, "the bytes of the file")
+    same(c.servers[SHEETS].requests[-1]["body"], text, "the bytes of the file")
 
     def counted(items):
         # The object, the list and each item are values; the key is not.
@@ -202,7 +207,7 @@ def bodies(c):
 
     source.write_bytes(counted(16_382))
     c.gdocs(*update)
-    equal(c.servers[SHEETS].requests[-1]["body"], counted(16_382), "at the limit")
+    same(c.servers[SHEETS].requests[-1]["body"], counted(16_382), "at the limit")
 
     connections = c.connections()
     for label, args, data, name in (
@@ -226,7 +231,7 @@ def bodies(c):
     for path in (link, c.dir / "absent.json", c.dir, pipe):
         c.fails([*update[:-1], str(path)], 2, "INVALID_ARGUMENT")
     pipe.unlink()
-    equal(c.connections(), connections, "nothing was sent for a refused file")
+    same(c.connections(), connections, "nothing was sent for a refused file")
 
 
 # One command of each method.
@@ -266,7 +271,7 @@ def outcomes(c):
                        {"outcomes/POST-302/code": lambda: said and [r["method"] for r in new] == ["POST"]
                         and error_of(ran[2])["code"] == "PROVIDER_ERROR"}, "a redirected change may be made")
             c.refusal(args, ran, 5, "OUTCOME_UNKNOWN")
-            equal(len(new), 1, f"{method} {label}: one request")
+            same(len(new), 1, f"{method} {label}: one request")
         arrived = c.dir / f"arrived-{method}"
 
         def script(request, arrived=arrived):
@@ -276,8 +281,8 @@ def outcomes(c):
         sent = len(c.requests())
         out, err = c.gdocs(*args, code=5, cancel_file=str(arrived))
         error = error_of(err)
-        equal((out, error["code"]), (b"", "OUTCOME_UNKNOWN"), method + ": cancelled")
-        equal(len(c.requests()) - sent, 1, method + ": one request after a cancel")
+        same((out, error["code"]), (b"", "OUTCOME_UNKNOWN"), method + ": cancelled")
+        same(len(c.requests()) - sent, 1, method + ": one request after a cancel")
 
     args = command(c, *METHODS["PATCH"])
     for status, code, name in ((400, 5, "PROVIDER_ERROR"), (403, 4, "ACCESS_DENIED"), (404, 5, "NOT_FOUND"),
@@ -286,7 +291,7 @@ def outcomes(c):
         c.answer(reply(status, b'{"error":{"message":"canary-detail"}}'))
         sent = len(c.requests())
         c.fails(args, code, name)
-        equal(len(c.requests()) - sent, 1, f"{status}: one request")
+        same(len(c.requests()) - sent, 1, f"{status}: one request")
 
     closed = socket.socket()
     closed.bind(("127.0.0.1", 0))
@@ -294,7 +299,7 @@ def outcomes(c):
     closed.close()
     grants = [{"host": DRIVE, "port": port}]
     out, err = c.gdocs(*args, code=5, grants=grants)
-    equal((out, error_of(err)["code"]), (b"", "TRANSPORT_FAILURE"), "a closed port")
+    same((out, error_of(err)["code"]), (b"", "TRANSPORT_FAILURE"), "a closed port")
 
     for body in (b'{"a":"canary-access-0"}', b'{"a":"canary\\u002daccess\\u002d0"}'):
         c.answer(reply(body=body))
@@ -306,15 +311,15 @@ def renewed(c):
     args = command(c, *METHODS["POST"])
     drive = c.servers[DRIVE]
     c.answer(reply(401), reply(body=OK))
-    equal(c.gdocs(*args)[0], OK + b"\n", "after one 401")
-    equal([r["body"] for r in drive.requests], [FOLDER, FOLDER], "the same bytes again")
-    equal(bearers(drive), [["Bearer canary-access-0"], ["Bearer canary-access-1"]], "the renewed token")
-    equal(len(c.servers[check.OAUTH].requests), 1, "one refresh")
+    same(c.gdocs(*args)[0], OK + b"\n", "after one 401")
+    same([r["body"] for r in drive.requests], [FOLDER, FOLDER], "the same bytes again")
+    same(bearers(drive), [[BEARER0], [BEARER1]], "the renewed token")
+    same(len(c.servers[check.OAUTH].requests), 1, "one refresh")
 
     c.answer(reply(401))
     sent, refreshed = len(drive.requests), len(c.servers[check.OAUTH].requests)
     c.fails(args, 4, "AUTH_REQUIRED", LOGIN)
-    equal((len(drive.requests) - sent, len(c.servers[check.OAUTH].requests) - refreshed), (2, 1),
+    same((len(drive.requests) - sent, len(c.servers[check.OAUTH].requests) - refreshed), (2, 1),
           "two requests and one refresh")
 
 
@@ -330,16 +335,16 @@ def switched_sign_in(c):
 
     c.api = refused
     c.fails(command(c, *METHODS["POST"]), 4, "AUTH_REQUIRED", "replaced")
-    equal(bearers(drive), [["Bearer canary-access-0"]], "one POST")
+    same(bearers(drive), [[BEARER0]], "one POST")
 
     c.put(WRITER_SCOPES)
     before = len(parts(c))
     c.api = lambda request: opened() if request["method"] == "POST" else refused(request)
     c.fails(upload_args(c, os.urandom(100)), 4, "AUTH_REQUIRED", "replaced")
     sent = parts(c, before)
-    equal([r["method"] for _, r in sent], ["POST", "PUT"], "one part")
-    equal([header(r, "authorization") for _, r in sent], [["Bearer canary-access-0"]] * 2, "the first sign-in only")
-    equal(len(c.servers[check.OAUTH].requests), 0, "no refresh of the other sign-in")
+    same([r["method"] for _, r in sent], ["POST", "PUT"], "one part")
+    same([header(r, "authorization") for _, r in sent], [[BEARER0]] * 2, "the first sign-in only")
+    same(len(c.servers[check.OAUTH].requests), 0, "no refresh of the other sign-in")
 
 
 def session(host, number=1):
@@ -379,34 +384,34 @@ def upload(c):
     total = len(data)
     c.answer(opened(), resume(CHUNK - 1), resume(2 * CHUNK - 1), reply(body=b'{"id":"new"}'))
     out, err = c.gdocs(*upload_args(c, data, ["--max-bytes", str(total)]))
-    equal((out, err), (b'{"id":"new"}\n', b""), "the answer")
+    same((out, err), (b'{"id":"new"}\n', b""), "the answer")
     sent = parts(c)
-    equal(len(sent), 4, "start and three parts")
+    same(len(sent), 4, "start and three parts")
     start = sent[0][1]
-    equal((start["method"], start["path"], start["body"]),
+    same((start["method"], start["path"], start["body"]),
           ("POST", UPLOAD_TARGET, b'{"mimeType":"application/pdf","name":"r.pdf","parents":["root"]}'), "start")
-    equal(header(start, "x-upload-content-length"), [str(total)], "length")
-    equal(header(start, "x-upload-content-type"), ["application/octet-stream"], "content type")
-    equal(header(start, "content-type"), ["application/json; charset=UTF-8"], "metadata type")
-    equal(part_ranges(c, sent), [[f"bytes 0-{CHUNK - 1}/{total}"], [f"bytes {CHUNK}-{2 * CHUNK - 1}/{total}"],
+    same(header(start, "x-upload-content-length"), [str(total)], "length")
+    same(header(start, "x-upload-content-type"), ["application/octet-stream"], "content type")
+    same(header(start, "content-type"), ["application/json; charset=UTF-8"], "metadata type")
+    same(part_ranges(c, sent), [[f"bytes 0-{CHUNK - 1}/{total}"], [f"bytes {CHUNK}-{2 * CHUNK - 1}/{total}"],
                                  [f"bytes {2 * CHUNK}-{total - 1}/{total}"]], "ranges")
     for host, r in sent[1:]:
-        equal((host, r["method"], r["path"]), (DRIVE, "PUT", "/upload/session?id=canary-session-1"), "part")
-        equal(header(r, "content-type"), [], "a part has no type")
-        equal(header(r, "authorization"), ["Bearer canary-access-0"], "bearer")
-    equal(hashlib.sha256(b"".join(r["body"] for _, r in sent[1:])).hexdigest(), hashlib.sha256(data).hexdigest(),
+        same((host, r["method"], r["path"]), (DRIVE, "PUT", SESSION_PATH), "part")
+        same(header(r, "content-type"), [], "a part has no type")
+        same(header(r, "authorization"), [BEARER0], "bearer")
+    same(hashlib.sha256(b"".join(r["body"] for _, r in sent[1:])).hexdigest(), hashlib.sha256(data).hexdigest(),
           "the joined parts")
 
     for size, host in ((1, UPLOAD), (CHUNK, DRIVE)):
         before = len(parts(c))
         data = os.urandom(size)
         c.answer(opened(host), reply(body=b'{"id":"one"}'))
-        equal(c.gdocs(*upload_args(c, data))[0], b'{"id":"one"}\n', f"{size} bytes")
+        same(c.gdocs(*upload_args(c, data))[0], b'{"id":"one"}\n', f"{size} bytes")
         sent = parts(c, before)
-        equal(len(sent), 2, "one part")
-        equal(sent[1][0], host, "the host of the session")
-        equal(header(sent[1][1], "content-range"), [f"bytes 0-{size - 1}/{size}"], "range")
-        equal(sent[1][1]["body"], data, "bytes")
+        same(len(sent), 2, "one part")
+        same(sent[1][0], host, "the host of the session")
+        same(header(sent[1][1], "content-range"), [f"bytes 0-{size - 1}/{size}"], "range")
+        same(sent[1][1]["body"], data, "bytes")
 
 
 def upload_resumed(c):
@@ -415,14 +420,14 @@ def upload_resumed(c):
     moved = [("Location", session(UPLOAD, 2))]
     c.answer(opened(), resume(), resume(), resume(), resume(39), resume(39, moved), reply(401), reply(body=b'{"id":"r"}'))
     out, _ = c.gdocs(*upload_args(c, data))
-    equal(out, b'{"id":"r"}\n', "the answer")
+    same(out, b'{"id":"r"}\n', "the answer")
     sent = parts(c)
     whole, rest = "bytes 0-99/100", "bytes 40-99/100"
-    equal(part_ranges(c, sent), [[whole]] * 4 + [[rest]] * 3, "ranges")
-    equal([host for host, _ in sent[1:]], [DRIVE] * 5 + [UPLOAD] * 2, "the moved session")
-    equal([r["body"] for _, r in sent[1:]], [data] * 4 + [data[40:]] * 3, "bytes")
-    equal(header(sent[-2][1], "authorization"), ["Bearer canary-access-0"], "before the 401")
-    equal(header(sent[-1][1], "authorization"), ["Bearer canary-access-1"], "after the 401")
+    same(part_ranges(c, sent), [[whole]] * 4 + [[rest]] * 3, "ranges")
+    same([host for host, _ in sent[1:]], [DRIVE] * 5 + [UPLOAD] * 2, "the moved session")
+    same([r["body"] for _, r in sent[1:]], [data] * 4 + [data[40:]] * 3, "bytes")
+    same(header(sent[-2][1], "authorization"), [BEARER0], "before the 401")
+    same(header(sent[-1][1], "authorization"), [BEARER1], "after the 401")
 
 
 def upload_refused(c):
@@ -477,7 +482,7 @@ def upload_refused(c):
                     and sent == [("POST",), ("PUT", f"bytes 0-{len(data) - 1}/{len(data)}")]
                     and error_of(ran[2])["code"] == "PROVIDER_ERROR"}, "a lost last part may be stored")
         c.refusal(args, ran, 5, name, text)
-        equal(new, requests, label)
+        same(new, requests, label)
 
     arrived = c.dir / "arrived"
 
@@ -489,8 +494,8 @@ def upload_refused(c):
     c.api = script
     out, err = c.gdocs(*upload_args(c, large), code=130, cancel_file=str(arrived))
     error = error_of(err)
-    equal((out, error["code"]), (b"", "CANCELLED"), "cancelled in part 1")
-    require(NOT_CREATED in error["message"], f"{error}")
+    same((out, error["code"]), (b"", "CANCELLED"), "cancelled in part 1")
+    require(NOT_CREATED in error["message"], "cancelled: message")
 
 
 def upload_address_echo(c):
@@ -509,12 +514,12 @@ def upload_address_echo(c):
                 methods = Counter(r["method"] for r in c.requests())
                 c.answer(opened(), resume(39, moved), reply(body=body))
                 error = c.fails(upload_args(c, data), 2, "REDACTION_FAILURE", "Google made the change.")
-                require("canary-session" not in error["message"], f"{error}")
-                equal(len(c.requests()) - before, 3, "no extra part")
-                equal(Counter(r["method"] for r in c.requests()) - methods, Counter(POST=1, PUT=2), "methods")
+                require(SESSION not in error["message"], "the session address was printed")
+                same(len(c.requests()) - before, 3, "no extra part")
+                same(Counter(r["method"] for r in c.requests()) - methods, Counter(POST=1, PUT=2), "methods")
     c.answer(opened(), resume(39, moved), reply(body=b'{"id":"r"}'))
     out, _ = c.gdocs(*upload_args(c, data))
-    equal(out, b'{"id":"r"}\n', "a clean moved upload")
+    same(out, b'{"id":"r"}\n', "a clean moved upload")
 
 
 def upload_input(c):
@@ -536,7 +541,7 @@ def upload_input(c):
     big = c.dir / "big"
     big.write_bytes(b"x" * 11)
     c.fails([*base, str(big), "--max-bytes", "10"], 2, "INPUT_TOO_LARGE", "--max-bytes")
-    equal(c.connections(), 0, "nothing was sent")
+    same(c.connections(), 0, "nothing was sent")
 
 
 def sign_in(c):
@@ -545,7 +550,7 @@ def sign_in(c):
                          (["spreadsheet", "create", "--title", "t"], "sheets:writer"),
                          (["files", "trash", *F1, *CF1], "drive:writer")):
         c.fails(args, 4, "AUTH_REQUIRED", f"{LOGIN} --service {access}")
-    equal(c.connections(), 0, "nothing was sent")
+    same(c.connections(), 0, "nothing was sent")
 
 
 def shipped(c):
@@ -558,24 +563,24 @@ def shipped(c):
         result = subprocess.run([str(c.run.noko), "gdocs", *args], cwd=c.dir, env=c.environment(home),
                                 stdin=subprocess.DEVNULL, capture_output=True, timeout=PROCESS_LIMIT)
         c.output += result.stdout + result.stderr
-        equal(result.returncode, code, f"noko gdocs {args}: {result.stderr.decode(errors='replace')[-800:]}")
+        same(result.returncode, code, "exit of noko gdocs")
         return result.stdout, result.stderr
 
     commands = [(words, command(c, words, options)) for words, options, *_ in ROUTES]
     commands.append(("files upload", ["files", "upload", "--input", str(data), "--name", "n", "--parent-id", "root",
                                       "--mime-type", "text/plain"]))
-    equal(len(commands), 30, "commands")
+    same(len(commands), 30, "commands")
     for words, args in commands:
         out, err = noko(*args, "--dry-run")
-        equal((out, err), (f'{{"command":"{words}","dryRun":true}}\n'.encode(), b""), words)
+        same((out, err), (f'{{"command":"{words}","dryRun":true}}\n'.encode(), b""), words)
     error = error_of(noko("files", "trash", "--file-id", "f1", "--confirm-file-id", "f2", code=2)[1])
-    equal(error["code"], "INVALID_ARGUMENT", "a mismatch")
-    equal(error_of(noko("files", "replace-content", code=5)[1])["code"], "COMMAND_UNAVAILABLE", "replace-content")
+    same(error["code"], "INVALID_ARGUMENT", "a mismatch")
+    same(error_of(noko("files", "replace-content", code=5)[1])["code"], "COMMAND_UNAVAILABLE", "replace-content")
     out, err = noko("files", "trash", "--file-id", "f1", "--confirm-file-id", "f1", code=4)
     error = error_of(err)
-    equal((out, error["code"]), (b"", "AUTH_REQUIRED"), "no sign-in")
-    require(LOGIN + " --service drive:writer" in error["message"], f"the command: {error}")
-    equal(list(home.iterdir()), [], "HOME stayed empty")
+    same((out, error["code"]), (b"", "AUTH_REQUIRED"), "no sign-in")
+    require(LOGIN + " --service drive:writer" in error["message"], "the command")
+    same(list(home.iterdir()), [], "HOME stayed empty")
 
 
 CASES = [changes, guards, bodies, outcomes, renewed, switched_sign_in, upload, upload_resumed, upload_refused, upload_input, sign_in,

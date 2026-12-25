@@ -7,6 +7,8 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import types
+from urllib.parse import urlencode
 
 import check
 import evidence
@@ -20,6 +22,81 @@ MUTANTS = {
     "binary_shown": {"show": "show/binary/printed"},
     "always_replace": {"save": "save/existing-target/replaced"},
 }
+
+
+class Reached(Exception):
+    """A stubbed case got past the comparisons under test."""
+
+
+def quiet(*_, **__):
+    pass
+
+
+def passes(case, make):
+    """case gets past its comparisons with what make() holds."""
+    failed = evidence.run([case], make, quiet)
+    if "Reached" not in failed[case.__name__].trace:
+        raise RuntimeError(f"stub: {case.__name__} failed early\n{failed[case.__name__].trace}")
+
+
+def read_stub():
+    """The refresh grant of a renewal and the bearers of the reads are compared
+    whole, and a difference tells only its label. No process, file or socket is
+    used."""
+    bearers = [[check.BEARER0], [check.BEARER1]]
+    good = check.REFRESH_FORM
+    exact = urlencode(good)
+
+    class Stub:
+        def __init__(self, body=exact.encode(), sent=bearers):
+            self.answers = 0
+            token = [{"method": "POST", "path": "/token", "body": body}]
+            self.servers = {check.OAUTH: types.SimpleNamespace(requests=token),
+                            check.DRIVE: types.SimpleNamespace(header_values=lambda name: sent)}
+
+        def put(self, **values):
+            pass
+
+        def answer(self, *actions):
+            self.answers += 1
+            if self.answers == 2:
+                raise Reached
+
+        def gdocs(self, *args):
+            return b'{"ok":1}\n', b""
+
+    passes(check.renewed, lambda name: Stub())
+    # Shadowed, missing, extra and empty fields, then another order and text
+    # that is no strict form.
+    bad = [f"refresh_token=canary-shadowed&{exact}", urlencode(good[:-1]), f"{exact}&extra=canary-extra",
+           urlencode([(k, "" if k == "refresh_token" else v) for k, v in good])]
+    for body in [x.encode() for x in bad] + evidence.form_bodies(good):
+        evidence.private_failure(check.renewed, lambda name: Stub(body), "grant", ("canary",))
+    evidence.private_failure(check.renewed, lambda name: Stub(sent=[["Bearer canary-wrong"]] * 2),
+                             "the renewed token", ("canary",))
+
+    class Due(Stub):
+        def answer(self, *actions):
+            pass
+
+    evidence.expect("due", evidence.run([check.due], lambda name: Due(sent=[[check.BEARER1]]), quiet), {})
+    evidence.private_failure(check.due, lambda name: Due(sent=[["Bearer canary-wrong"]]),
+                             "renewed before the first request", ("canary",))
+
+
+def lifecycle_stub():
+    """Case.start and close against stubbed children and servers."""
+    class Stub(check.Case):
+        def __init__(self, servers):
+            for server in servers:
+                server.port = 1
+            self.processes, self.servers = [], dict(enumerate(servers))
+            self.run = types.SimpleNamespace(driver="driver", pki={})
+            self.dir = self.store = evidence.NullDir()
+            self.calls = 0
+
+    evidence.lifecycle_stub(check, Stub, lambda c: c.start("put", {"access": "a"}))
+    evidence.serialization_stub(check, Stub, lambda c, secrets: c.start("put", secrets), servers=2)
 
 
 def build(directory, name):
@@ -51,6 +128,8 @@ def control(directory, table, cases):
 
 
 def main():
+    read_stub()
+    lifecycle_stub()
     control(Path(sys.argv[1]).resolve(), MUTANTS, check.CASES)
 
 

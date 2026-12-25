@@ -16,7 +16,7 @@ Evidence :: struct {
 	kind:         Evidence_Kind,
 	transient:    bool, // Not_Sent: resolution or connect
 	status:       int,
-	readable:     bool, // 2xx: the whole answer arrived
+	readable:     bool, // the whole answer arrived
 	rate_limited: bool, // 403: every reason is a rate limit
 	retry_after:  i64, // seconds, -1 absent, max(i64) unreadable
 }
@@ -87,6 +87,9 @@ change_next :: proc(c: ^Change, e: Evidence) -> Step {
 		return {kind = .Renew}
 	}
 	if e.status == 429 || (e.status == 403 && e.rate_limited) {
+		// An answer that did not arrive whole can have lost the delay Google asked
+		// for, so a 429 of that kind is not sent again.
+		if e.status == 429 && !e.readable {return done(.Rate_Limited)}
 		if e.retry_after > MAX_WAIT_SECONDS || c.retries >= MAX_RETRIES {return done(.Rate_Limited)}
 		c.retries += 1
 		wait := e.retry_after >= 0 ? e.retry_after * 1000 : backoff_ms(c.retries)
