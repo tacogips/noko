@@ -242,7 +242,8 @@ done
 '''
 
 [tasks."verify:packages"]
-depends = ["builds:prepare"]
+# deps.py compiles odin/runhost, which imports the vendored HTTP client and its prepared TLS package.
+depends = ["builds:prepare", "build:http-tls"]
 run = [
   "python .agents/skills/odin-package-design/scripts/deps.py vendor/miko/agent --forbid vendor/miko/claude --forbid vendor/miko/codex",
   "python .agents/skills/odin-package-design/scripts/deps.py odin/cliargs --forbid vendor/miko --forbid odin/adapter",
