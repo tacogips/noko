@@ -95,6 +95,11 @@ A service that says with 429 that it did not carry a request out: set `repeat_re
 - **Idempotent send:** set `Request.idempotency_key` to a value you stored before the first attempt, and `limits.attempts` above 1. Without a key, a POST is sent once.
 - **Redirects** are off by default. Turn them on only for reads that need them. The credential never follows to another authority.
 
+## Configured hosts
+
+A family with `configured_host = true` (`matrix`, [noko-matrix.md](noko-matrix.md)) lists no host: the caller takes it
+from the operator's configuration, checks it with `registry.valid_host` and opens the client for that host only.
+
 ## Public pages
 
 A reader of the public web registers a family with `any_host = true` and no

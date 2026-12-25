@@ -3,20 +3,23 @@ package main
 // Host of `noko specialist execute` and `noko specialist serve`: catalog
 // re-admission, explicit launch grants, supervised flowrun execution and the
 // bounded `serve --once` pass. The continuous form is in
-// specialist_service_darwin.odin. See
-// docs/migration/noko-legacy-specialist-compatibility.md and
-// docs/migration/noko-specialist-serve.md.
+// specialist_service_darwin.odin and the Matrix side in
+// specialist_matrix_darwin.odin. See
+// docs/migration/noko-legacy-specialist-compatibility.md,
+// docs/migration/noko-specialist-serve.md and docs/migration/noko-matrix.md.
 
 import flowrun "../../flowrun"
 import sc "../../specialistcatalog"
 import cli "../../specialistcli"
 import host "../../specialisthost"
+import matrix_lanes "../../specialistmatrix"
 import "base:runtime"
 import "core:fmt"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
+import "core:unicode/utf8"
 
 @(private = "file")
 LEASE_NAME :: "noko-specialist"
@@ -36,6 +39,11 @@ REQUIRES_WORKFLOW :: "specialist request requires workflow"
 CANCELLED_REASON :: "task cancelled"
 @(private = "file")
 MATRIX_FIELDS_REASON :: "Matrix transport requires accountId, localUserId, and roomId"
+// The longest answer that is posted to the room.
+@(private = "file")
+ANSWER_BYTES :: 8192
+@(private = "file")
+MESSAGE_REFUSED :: "the message is blank, or longer than 4096 bytes"
 
 @(private)
 Spec_Context :: struct {
@@ -137,7 +145,7 @@ spec_real_path :: proc(path: string) -> (string, bool) {
 	return strings.clone(string(cstring(raw_data(resolved[:]))), context.temp_allocator), true
 }
 
-@(private = "file")
+@(private)
 spec_joined :: proc(base, path: string) -> string {
 	if len(path) > 0 && path[0] == '/' {return path}
 	return strings.concatenate({base, "/", path}, context.temp_allocator)
@@ -230,8 +238,20 @@ spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: 
 	if !job_roots_apart(ctx.job_root, store_root) || !job_roots_apart(ctx.job_root, config_root) {
 		return {}, "state root overlaps the workflow catalog"
 	}
-	admitted, ok := job_admit_workflow(config_root, store_root, workflow, &out.plan)
-	if !ok {return {}, "workflow selection failed"}
+	// An unbound job may carry the message of a transport. A literal node that is
+	// exactly {{message}} receives it.
+	message: Job_Message
+	wanted: ^Job_Message
+	if !start.has_binding {
+		if value, found := cli.json_member(start.payload, "body"); found {
+			if text, is_text := cli.json_text(value); is_text {
+				message.text = text
+				wanted = &message
+			}
+		}
+	}
+	admitted, ok := job_admit_workflow(config_root, store_root, workflow, &out.plan, wanted)
+	if !ok {return {}, MESSAGE_REFUSED if message.refused else "workflow selection failed"}
 	bound := start.binding
 	if start.has_binding && (admitted.authority != bound.authority || admitted.revision != bound.revision || admitted.instance != bound.instance) {
 		flowrun.plan_release(&out.plan)
@@ -263,6 +283,18 @@ spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, sto
 	}
 	out.grant, out.has_grant = grant, true
 	return ""
+}
+
+// What is posted of a result: nothing for blank or binary text, else at most
+// ANSWER_BYTES, cut at a character. Temporary allocator or borrowed.
+@(private = "file")
+spec_answer :: proc(result: []u8) -> string {
+	text := string(result)
+	if strings.trim_space(text) == "" || !utf8.valid_string(text) || strings.index_byte(text, 0) >= 0 {return ""}
+	if len(text) <= ANSWER_BYTES {return text}
+	end := ANSWER_BYTES
+	for end > 0 && text[end] & 0xc0 == 0x80 {end -= 1}
+	return strings.concatenate({text[:end], "..."}, context.temp_allocator)
 }
 
 // How one dispatch ended. The zero value is the worst case.
@@ -319,7 +351,8 @@ spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dis
 	requested, read := host.is_cancel_requested(store, task_id)
 	succeeded := result.code == .None && !runner.store_lost && read == .Ok
 	if !requested {
-		status = host.finish_dispatch(store, dispatch_id, task_id, started.running_version, succeeded)
+		answer := spec_answer(flowrun.result_bytes(&result)) if succeeded else ""
+		status = host.finish_dispatch(store, dispatch_id, task_id, started.running_version, succeeded, answer)
 		if status != .Ok {
 			// A cancel may commit between the last read and the finish.
 			requested, read = host.is_cancel_requested(store, task_id)
@@ -540,27 +573,34 @@ Spec_Work :: struct {
 	prepared:    Spec_Prepared,
 }
 
+// skip leaves out a job that the preflight refuses and returns the first such
+// reason at the end. Without it the first refusal ends the preflight.
 @(private = "file")
-spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work) -> string {
+spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work, skip := false) -> string {
 	reader, status := host.open_store(ctx.job_root, .Read, catalog_directory)
 	if status == .Absent {return ""}
 	if status != .Ok {return job_status_text(status)}
 	defer host.close_store(&reader)
 	ids, listed := host.list_dispatchable(&reader)
 	if listed != .Ok {return job_status_text(listed)}
+	refused := ""
 	for id in ids {
 		preview, read := host.dispatch_preview(&reader, id)
 		if read != .Ok {return job_status_text(read)}
 		prepared, reason := spec_prepare(ctx, &preview, "")
-		if reason != "" {return reason}
+		if reason != "" {
+			if !skip {return reason}
+			if refused == "" {refused = reason}
+			continue
+		}
 		append(work, Spec_Work{id, prepared})
 	}
-	return ""
+	return refused
 }
 
 @(private = "file")
 Spec_Report :: struct {
-	accepted, executed, delivered: [dynamic]string,
+	accepted, continuations, executed, delivered: [dynamic]string,
 }
 
 @(private = "file")
@@ -615,6 +655,45 @@ spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Le
 	return ""
 }
 
+// The --once lists of the lanes, copied before the lanes are closed.
+@(private = "file")
+spec_matrix_report :: proc(m: ^Spec_Matrix, report: ^Spec_Report) {
+	for id in m.lanes.lanes[.Intake].first {append(&report.accepted, strings.clone(id, context.temp_allocator))}
+	for id in m.lanes.lanes[.Intake].second {append(&report.continuations, strings.clone(id, context.temp_allocator))}
+	for id in m.lanes.lanes[.Delivery].first {append(&report.delivered, strings.clone(id, context.temp_allocator))}
+}
+
+// One intake, the jobs and one delivery. Delivery runs also after a failed job,
+// so that the room hears of it; the first reason is reported.
+@(private = "file")
+spec_matrix_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, m: ^Spec_Matrix, work: ^[dynamic]Spec_Work, report: ^Spec_Report) -> string {
+	if _, settled := host.settle_cancelled(store); settled != .Ok {return job_status_text(settled)}
+	if opened := spec_matrix_open(ctx, m); opened != "" {return opened}
+	if intake := spec_matrix_run_lane(m, lease, .Intake); intake != "" {return intake}
+	// New jobs arrived only now, so they are preflighted here. A message of a room
+	// member must not stop the jobs of the others.
+	refused := spec_queued_work(ctx, work, true)
+	reason := spec_queued_pass(ctx, store, lease, work[:], report)
+	if reason == "" {reason = refused}
+	if _, settled := host.settle_cancelled(store); settled != .Ok && reason == "" {reason = job_status_text(settled)}
+	// Nothing is sent for a lost lease.
+	if !spec_lease_renew(lease, true) {return reason if reason != "" else job_status_text(.Lease_Held)}
+	sent := spec_matrix_run_lane(m, lease, .Delivery)
+	spec_matrix_report(m, report)
+	return reason if reason != "" else sent
+}
+
+// The continuous form with both lanes.
+@(private = "file")
+spec_matrix_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, m: ^Spec_Matrix) -> string {
+	if opened := spec_matrix_open(ctx, m); opened != "" {return opened}
+	for kind in matrix_lanes.Lane_Kind {
+		// spec_matrix_close cancels and joins a lane that did start.
+		if !matrix_lanes.start(&m.lanes, kind, false) {return "out of memory"}
+	}
+	return spec_service(ctx, store, lease, m)
+}
+
 @(private = "file")
 spec_write_list :: proc(b: ^strings.Builder, items: []string) {
 	strings.write_byte(b, '[')
@@ -631,11 +710,10 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	once := .Once in command.present
 	if mock && !once {return job_error("mock transport requires --once")}
 	if !spec_directory(cwd) {return job_error("working directory does not exist")}
-	if .Transport_Config in command.present {
+	// The mock transport replaces a validated loopback Matrix section.
+	if mock && .Transport_Config in command.present {
 		reason := spec_transport_reason(spec_joined(cwd, command.values[.Transport_Config]))
 		if reason != "" {return job_error(reason)}
-		// The mock transport replaces a validated Matrix section. Nothing else does.
-		if !mock {return job_error("Matrix loopback delivery is not ported")}
 	}
 	if .Variables in command.present {
 		variables := strings.builder_make(context.temp_allocator)
@@ -648,6 +726,15 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 			return job_error("cannot read specialist config")
 		}
 	}
+	use_matrix := !mock && .Transport_Config in command.present
+	// Frees the configuration on an early return. The lanes are joined below,
+	// before the lease is released.
+	matrix_state: Spec_Matrix
+	defer spec_matrix_close(&matrix_state)
+	if use_matrix {
+		// Before the store exists, so that a refusal writes nothing.
+		if reason := spec_matrix_config(&ctx, &matrix_state); reason != "" {return job_error(reason)}
+	}
 
 	scenario: Spec_Scenario
 	work := make([dynamic]Spec_Work, context.temp_allocator)
@@ -656,7 +743,8 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	}
 	// The continuous form preflights each job when its turn comes, so that one
 	// bad job cannot stop the service.
-	if once {
+	// With Matrix the jobs arrive later, and spec_matrix_pass preflights them.
+	if once && !use_matrix {
 		preflight := spec_scenario(&ctx, &scenario) if mock else spec_queued_work(&ctx, &work)
 		if preflight != "" {return job_error(preflight)}
 	}
@@ -670,9 +758,10 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	lease := Spec_Lease{&store, holder, acquired.generation, flowrun.darwin_now_ms(nil)}
 
 	report := Spec_Report {
-		accepted  = make([dynamic]string, context.temp_allocator),
-		executed  = make([dynamic]string, context.temp_allocator),
-		delivered = make([dynamic]string, context.temp_allocator),
+		accepted      = make([dynamic]string, context.temp_allocator),
+		continuations = make([dynamic]string, context.temp_allocator),
+		executed      = make([dynamic]string, context.temp_allocator),
+		delivered     = make([dynamic]string, context.temp_allocator),
 	}
 	reason := ""
 	if _, recovered := host.recover_orphans(&store, job_root); recovered != .Ok {
@@ -681,8 +770,12 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 		reason = "cannot install signal handlers"
 	} else {
 		switch {
+		case !once && use_matrix:
+			reason = spec_matrix_service(&ctx, &store, &lease, &matrix_state)
 		case !once:
-			reason = spec_service(&ctx, &store, &lease)
+			reason = spec_service(&ctx, &store, &lease, &matrix_state)
+		case use_matrix:
+			reason = spec_matrix_pass(&ctx, &store, &lease, &matrix_state, &work, &report)
 		case mock:
 			reason = spec_mock_pass(&ctx, &store, &lease, &scenario, &report)
 		case:
@@ -694,6 +787,8 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 		}
 		// A signal is the normal end of the continuous form only.
 		if once && reason == "" && flowrun.darwin_cancelled(nil) {reason = "serve interrupted"}
+		// Joins the lanes while the lease is still held.
+		spec_matrix_close(&matrix_state)
 		flowrun.darwin_disarm(nil)
 	}
 	released := host.release_lease(&store, LEASE_NAME, holder, lease.generation)
@@ -704,7 +799,9 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	b := strings.builder_make(context.temp_allocator)
 	strings.write_string(&b, `{"acceptedInbound":`)
 	spec_write_list(&b, report.accepted[:])
-	strings.write_string(&b, `,"continuations":[],"deliveries":`)
+	strings.write_string(&b, `,"continuations":`)
+	spec_write_list(&b, report.continuations[:])
+	strings.write_string(&b, `,"deliveries":`)
 	spec_write_list(&b, report.delivered[:])
 	strings.write_string(&b, `,"executed":`)
 	spec_write_list(&b, report.executed[:])

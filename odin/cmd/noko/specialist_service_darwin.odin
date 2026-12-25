@@ -1,13 +1,14 @@
 package main
 
 // The continuous form of noko specialist serve. See
-// docs/migration/noko-specialist-serve.md.
+// docs/migration/noko-specialist-serve.md and docs/migration/noko-matrix.md.
 
 import flowrun "../../flowrun"
 import pdfcli "../../pdfcli"
 import sp "../../specialist"
 import cli "../../specialistcli"
 import host "../../specialisthost"
+import matrix_lanes "../../specialistmatrix"
 import "base:runtime"
 import "core:hash"
 import "core:strings"
@@ -19,10 +20,12 @@ BROKEN_REASON :: "specialist service lost its store or lease"
 @(private = "file")
 SETTLE_BATCH :: 64
 
-// Runs until a signal (empty reason) or until the store or the lease is lost.
+// Runs until a signal (empty reason), until the store or the lease is lost, or
+// until a Matrix lane halts. A running job ends before a halt is seen. The lanes
+// of m are stopped by the caller.
 // The returned reason is always static text, never a temporary one.
 @(private)
-spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease) -> string {
+spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, m: ^Spec_Matrix) -> string {
 	service: sp.Service
 	holds: sp.Holds // about 12 KiB
 	full_reported := false
@@ -33,6 +36,8 @@ spec_service :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease)
 		// Frees every temporary text of this step. Nothing of it is kept.
 		runtime.DEFAULT_TEMP_ALLOCATOR_TEMP_GUARD()
 		if flowrun.darwin_cancelled(nil) {return ""}
+		// .None without Matrix.
+		if halt := matrix_lanes.halted(&m.lanes); halt != .None {return matrix_lanes.halt_text(halt)}
 		if !spec_lease_renew(lease) {return job_status_text(.Lease_Held)}
 		// The mark is read before looking, so a commit after this read is seen in a
 		// later step.

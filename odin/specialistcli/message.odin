@@ -1,0 +1,39 @@
+package specialistcli
+
+// The one place where a message of a transport reaches a workflow. See
+// docs/migration/noko-matrix.md.
+
+import "core:strings"
+
+MESSAGE_PLACEHOLDER :: "{{message}}"
+
+// Replaces the text of each literal node that is exactly the placeholder, and
+// writes the canonical workflow with those texts to out. source is a workflow
+// that already compiled. The message is data: it cannot add nodes or keys.
+// filled is false when no node asks for it. Scratch memory is temporary.
+fill_message :: proc(source, message: string, out: ^strings.Builder) -> (filled: bool, ok: bool) {
+	buffer := strings.builder_make(context.temp_allocator)
+	canonical(source, &buffer) or_return
+	document := strings.to_string(buffer)
+	written := 0
+	nodes, has_nodes := json_member(document, "nodes")
+	if has_nodes {
+		items := json_elements(nodes) or_return
+		for item in items {
+			kind, has_kind := json_member(item, "kind")
+			value, has_value := json_member(item, "text")
+			if !has_kind || !has_value {continue}
+			kind_text := json_text(kind) or_continue
+			body := json_text(value) or_continue
+			if kind_text != "literal" || body != MESSAGE_PLACEHOLDER {continue}
+			// value is a slice of document.
+			at := int(uintptr(raw_data(value)) - uintptr(raw_data(document)))
+			strings.write_string(out, document[written:at])
+			write_string(out, message)
+			written = at + len(value)
+			filled = true
+		}
+	}
+	strings.write_string(out, document[written:])
+	return filled, true
+}

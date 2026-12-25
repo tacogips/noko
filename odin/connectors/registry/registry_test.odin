@@ -10,6 +10,13 @@ shipped_table_is_valid :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	testing.expect_value(t, f.hosts[0], "gmail.googleapis.com")
 	testing.expect_value(t, len(f.operations), 11)
+	matrix_row, has_matrix := find("matrix")
+	testing.expect(t, has_matrix)
+	testing.expect(t, matrix_row.configured_host && !matrix_row.any_host)
+	testing.expect_value(t, len(matrix_row.hosts), 0)
+	testing.expect_value(t, matrix_row.credential_header, "Authorization")
+	testing.expect_value(t, matrix_row.credential_prefix, "Bearer ")
+	testing.expect_value(t, len(matrix_row.operations), 2)
 	_, none := find("absent")
 	testing.expect(t, !none)
 	out: [MAX_FAMILIES]^Family
@@ -66,6 +73,21 @@ bad_tables_grant_nothing :: proc(t: ^testing.T) {
 	device: Table
 	table_add(&device, &on_device)
 	testing.expect_value(t, table_validate(&device), Registry_Error.None)
+	named_host := row("m")
+	named_host.configured_host, named_host.credential_header = true, "Authorization"
+	open_and_named := row("x")
+	open_and_named.configured_host, open_and_named.any_host = true, true
+	open_and_named.hosts, open_and_named.credential_header = nil, "Authorization"
+	no_header := row("y")
+	no_header.configured_host, no_header.hosts = true, nil
+	local_and_named := row("q")
+	local_and_named.configured_host, local_and_named.local = true, true
+	local_and_named.hosts, local_and_named.credential_header = nil, "Authorization"
+	configured := row("z")
+	configured.configured_host, configured.hosts, configured.credential_header = true, nil, "Authorization"
+	accepted: Table
+	table_add(&accepted, &configured)
+	testing.expect_value(t, table_validate(&accepted), Registry_Error.None)
 	open := row("p")
 	open.any_host, open.hosts = true, nil
 	single: Table
@@ -74,7 +96,7 @@ bad_tables_grant_nothing :: proc(t: ^testing.T) {
 	for c in ([]struct {
 		f:    ^Family,
 		want: Registry_Error,
-	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}, {&open_hosts, .Bad_Host}, {&open_credential, .Bad_Host}, {&remote_local, .Bad_Host}, {&open_local, .Bad_Host}}) {
+	}{{&bad_id, .Bad_Id}, {&bad_host, .Bad_Host}, {&outside, .Bad_Host}, {&no_ops, .Bad_Operation}, {&open_hosts, .Bad_Host}, {&open_credential, .Bad_Host}, {&remote_local, .Bad_Host}, {&open_local, .Bad_Host}, {&named_host, .Bad_Host}, {&open_and_named, .Bad_Host}, {&no_header, .Bad_Host}, {&local_and_named, .Bad_Host}}) {
 		one: Table
 		table_add(&one, c.f)
 		testing.expect_value(t, table_validate(&one), c.want)
