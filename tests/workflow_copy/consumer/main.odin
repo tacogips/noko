@@ -16,8 +16,15 @@ package main
 // to the limit, "big:denied" fails the allocation of those bytes and exits 3,
 // "empty:x" makes it empty and "stale:now" moves the catalog head. The counters
 // "fixture_*" cover only the fixture's own allocation.
-// "fault:KIND@N" fails the Nth call of one publisher.Fault kind and needs a build
-// with -define:WFC_FAULTS=true.
+// "fault:KIND@N" fails the Nth call of one publisher.Fault kind, several joined by
+// "+", and needs a build with -define:WFC_FAULTS=true.
+//
+// "prove:NAME" supplies the checked callback answering that publisher.Proof, beside
+// a Boolean callback that claims every tree ("legacy=N" counts it). "prove:Neither"
+// supplies no callback. "points=N" counts publisher boundaries reached.
+//
+// The last line, "teardown=N bad=N", counts what stayed live after the run returned,
+// the trackers' own bookkeeping included.
 
 import publisher "../../../odin/workflowcopy/local"
 import wc "../../../odin/workflowcopy"
@@ -33,6 +40,10 @@ State :: struct {
 	what, point, destination: string,
 	stale:                    bool,
 	owned_calls:              int,
+	// Calls of the Boolean callback while the checked one is supplied.
+	legacy_calls:             int,
+	proof:                    publisher.Proof,
+	points:                   int,
 }
 
 PAYLOAD_BYTES :: 256 * 1024
@@ -67,6 +78,19 @@ owned :: proc(data: rawptr, tree: []wc.Entry) -> bool {
 	return e.path == wc.BUNDLE_FILE && e.kind == .File && !e.executable &&
 		(len(e.bytes) == 0 || string(e.bytes) == "OLD\n" || string(e.bytes) == "NEW\n" ||
 			is_repeated(e.bytes, "OLD\n") || is_repeated(e.bytes, "NEW\n"))
+}
+
+// The checked callback answers what "prove:NAME" named.
+prove :: proc(data: rawptr, tree: []wc.Entry) -> publisher.Proof {
+	s := (^State)(data)
+	s.owned_calls += 1
+	return s.proof
+}
+
+// Claims every tree. Supplied beside prove, which must win over it.
+claim_all :: proc(data: rawptr, tree: []wc.Entry) -> bool {
+	(^State)(data).legacy_calls += 1
+	return true
 }
 
 cpath :: proc(parts: ..string) -> cstring {
@@ -148,6 +172,7 @@ new_file :: proc(s: ^State, point: publisher.Point) -> cstring {
 
 observe :: proc(data: rawptr, point: publisher.Point) -> bool {
 	s := (^State)(data)
+	s.points += 1
 	if fmt.tprint(point) != s.point {return true}
 	switch s.what {
 	case "fail":
@@ -216,23 +241,43 @@ open_descriptors :: proc() -> int {
 	return count
 }
 
-set_fault :: proc(spec: string) {
+// One or more "KIND@N" joined by "+".
+set_fault :: proc(specs: string) {
 	when publisher.FAULTS {
-		at := strings.index_byte(spec, '@')
-		must(at > 0)
-		n, ok := strconv.parse_int(spec[at + 1:])
-		must(ok && n > 0)
-		for kind in publisher.Fault {
-			if fmt.tprint(kind) == spec[:at] {
-				publisher.fault_at[kind] = n
-				return
+		rest := specs
+		for spec in strings.split_iterator(&rest, "+") {
+			at := strings.index_byte(spec, '@')
+			must(at > 0)
+			n, ok := strconv.parse_int(spec[at + 1:])
+			must(ok && n > 0)
+			found := false
+			for kind in publisher.Fault {
+				if fmt.tprint(kind) == spec[:at] {
+					publisher.fault_at[kind] = n
+					found = true
+				}
 			}
+			must(found)
 		}
+		return
 	}
 	must(false)
 }
 
+// The observer under both trackers of one returning run: their bookkeeping and
+// anything else still live afterwards is counted.
 main :: proc() {
+	observer: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&observer, context.allocator)
+	defer mem.tracking_allocator_destroy(&observer)
+	{
+		context.allocator = mem.tracking_allocator(&observer)
+		consume()
+	}
+	fmt.printfln("teardown=%d bad=%d", len(observer.allocation_map), len(observer.bad_free_array))
+}
+
+consume :: proc() {
 	args := os.args
 	if len(args) != 4 && len(args) != 5 {os.exit(2)}
 	state := State{destination = args[1]}
@@ -259,11 +304,13 @@ main :: proc() {
 	}
 	track: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&track, mem.Allocator{budget_proc, &budget})
+	defer mem.tracking_allocator_destroy(&track)
 	small := "NEW\n"
 	fresh := transmute([]u8)small
 	// The fixture has its own tracker, outside the publisher's budget and counts.
 	fixture: mem.Tracking_Allocator
 	mem.tracking_allocator_init(&fixture, context.allocator)
+	defer mem.tracking_allocator_destroy(&fixture)
 	// lifetime: main owns `large`, nil unless "big". The request borrows it until
 	// publish returns. A literal and an empty view are never released.
 	large: []u8
@@ -278,6 +325,7 @@ main :: proc() {
 	case "empty":
 		fresh = nil
 	}
+	checked := state.what == "prove"
 	tree := [1]wc.Entry{{path = wc.BUNDLE_FILE, kind = .File, bytes = fresh}}
 	request := publisher.Request {
 		destination = state.destination,
@@ -286,6 +334,21 @@ main :: proc() {
 		overwrite = args[3] == "overwrite",
 		forbidden = forbidden[:count],
 		host = {data = &state, head = head, owned = owned, observe = observe},
+	}
+	if checked {
+		request.host.owned = claim_all
+		request.host.prove = prove
+		if state.point == "Neither" {
+			request.host.owned, request.host.prove = nil, nil
+		} else {
+			found := false
+			for proof in publisher.Proof {
+				if fmt.tprint(proof) == state.point {
+					state.proof, found = proof, true
+				}
+			}
+			must(found)
+		}
 	}
 	// The selected evidence is taken above; the head moves after it.
 	if state.what == "stale" && state.point == "now" {state.stale = true}
@@ -296,7 +359,11 @@ main :: proc() {
 	fmt.println(report.status)
 	fmt.println(publisher.retained(&report))
 	fmt.printfln("leaks=%d bad_frees=%d", len(track.allocation_map), len(track.bad_free_array))
-	fmt.printfln("owned=%d payload=%d fds=%d fixture_allocs=%d fixture_frees=%d fixture_live=%d fixture_bad=%d",
+	seen: [publisher.Fault]int
+	when publisher.FAULTS {seen = publisher.fault_seen}
+	fmt.printfln("owned=%d payload=%d fds=%d fixture_allocs=%d fixture_frees=%d fixture_live=%d fixture_bad=%d" +
+		" legacy=%d points=%d read=%d stream=%d dir=%d walk=%d retire=%d held=%d",
 		state.owned_calls, budget.payloads, left_open, fixture.total_allocation_count, fixture.total_free_count,
-		len(fixture.allocation_map), len(fixture.bad_free_array))
+		len(fixture.allocation_map), len(fixture.bad_free_array), state.legacy_calls, state.points,
+		seen[.Read_Close], seen[.Stream_Close], seen[.Dir_Close], seen[.Walk_Close], seen[.Retire_Close], seen[.Held_Close])
 }

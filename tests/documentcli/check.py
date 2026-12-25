@@ -47,22 +47,22 @@ UNIT_CONTROLS = {
         "grant_bypass": seeded.Expect(
             "refusals_have_distinct_causes", None,
             "testing.expect_value(t, r.refusal, Refusal.No_Grant)",
-            r"expected r\.refusal to be No_Grant, got ",
+            r"expected r\.refusal to be No_Grant, got None[ \t]*$",
             "expected r.refusal to be No_Grant, got None"),
         "kib_off_by_one": seeded.Expect(
             "boundary_vectors", None,
             'if r.refusal != .None {testing.expectf(t, r.refusal == .Bad_Value, "vector %q refused as %v", l, r.refusal)}',
-            r'vector "kib (input 250001|output 7813) false" refused as Rejected',
+            r'vector "kib (input 250001|output 7813) false" refused as Rejected[ \t]*$',
             'vector "kib input 250001 false" refused as Rejected'),
     }),
     "DOCUMENTCLI_MUTANT": (CLI, "documentcli", {
         # `untouched` reports at its caller's line.
         "touch_on_refusal": seeded.Expect(
             "catalog_refusals_touch_nothing", None, 'untouched(t, f, "refusal")',
-            r"refusal touched the host: 1 0 0 1", "refusal touched the host: 1 0 0 1"),
+            r"refusal touched the host: 1 0 0 1[ \t]*$", "refusal touched the host: 1 0 0 1"),
         "failure_exit_zero": seeded.Expect(
             "exact_json_and_exit_codes", None, "testing.expect_value(t, code, 1)",
-            r"expected code to be 1, got 0", "expected code to be 1, got 0"),
+            r"expected code to be 1, got 0[ \t]*$", "expected code to be 1, got 0"),
     }),
 }
 REPLAY_CONTROLS = {
@@ -70,13 +70,172 @@ REPLAY_CONTROLS = {
     "DOCUMENTCLI_MUTANT=touch_on_refusal": ("admission.reached_host", "0", "1"),
     "CATALOG_MUTANT=grant_bypass": ("st.refusal", "no_grant", "none"),
 }
+# Named witnesses that keep a refusal across absorbing actions. The clean replay runs
+# them together and repeatedly, under the driver's tracked allocator.
+REFUSAL_WITNESSES = ("refused_absorbs_run", "root_open_run")
+# Allocators and calls that would put replay storage outside the driver's tracker.
+UNTRACKED = ("heap_allocator", "default_allocator", "context.allocator =")
+# The private compile controls: (line of the offending expression, its whole diagnostic).
+NEGATIVES = {
+    "private_table": (7, r"'TABLE' is not exported by 'catalog'"),
+    "private_resolve": (8, r"'resolve_table' is not exported by 'catalog'"),
+    "bad_tag": (8, r"""Cannot convert untyped value '"convert"' to 'Request_Tag' from 'untyped string'"""),
+}
+NO_GRANT = "noko: document: refused: no_grant"
 # The same verdict for the clean binary on a trace whose refusal was changed.
 CHANGED_EXPECTATION = ("st.refusal", "bad_value", "no_grant")
 CLI_CONTROLS = {
-    # mutant define: (sections, text a failure must contain)
-    "CATALOG_MUTANT=grant_bypass": (("refusals",), "no_grant"),
-    "DOCUMENTCLI_MUTANT=failure_exit_zero": (("policy", "convert"), "exit 0 want 1"),
+    # mutant define: (sections, verdict over the failures and observed cases)
+    "CATALOG_MUTANT=grant_bypass": (("refusals",), "grant_bypass_refusal"),
+    "DOCUMENTCLI_MUTANT=failure_exit_zero": (("policy", "convert"), "exit_zero_refusal"),
 }
+
+
+def grant_bypass_refusal(fails, seen):
+    """Why the run does not prove the bypass, or None. Without the grant check every
+    ungranted call reaches the missing directory and is refused by the root."""
+    rows = [s for s in seen if s.want == NO_GRANT]
+    if not rows:
+        return "no ungranted case ran"
+    for row in rows:
+        got = (row.returncode, row.stdout, row.stderr)
+        if got != (1, b"", b"noko: document: root: open\n"):
+            return f"{row.what}: {got!r}"
+    return None if fails else "the oracle accepted the bypass"
+
+
+def exit_zero_refusal(fails, seen):
+    """The stopped batch must still be reported exactly, with exit status 0."""
+    rows = [s for s in seen if s.what == "stop policy"]
+    if len(rows) != 1:
+        return f"{len(rows)} stop policy cases ran"
+    row = rows[0]
+    if row.returncode != 0 or row.stderr != b"":
+        return f"stop policy: exit {row.returncode}, stderr {row.stderr[:120]!r}"
+    if row.stdout != row.want or b'"reason":"stopped"' not in row.stdout:
+        return f"stop policy: not the stopped response {row.stdout[:200]!r}"
+    return None if fails else "the oracle accepted exit status 0"
+
+
+def golden_refusal(fails, seen, label):
+    """Only the basic.csv batch may fail, and only by the changed golden word."""
+    what = "convert basic.csv.."
+    if len(fails) != 1 or not fails[0].startswith(f"{label}: {what}: stdout differs"):
+        return f"not the one basic.csv difference: {fails[:3]}"
+    rows = [s for s in seen if s.what == what]
+    if len(rows) != 1:
+        return f"{len(rows)} basic.csv batches ran"
+    row = rows[0]
+    if row.returncode != 1 or row.stderr != b"" or row.want is None:
+        return f"{what}: exit {row.returncode}, stderr {row.stderr[:120]!r}"
+    if row.want.count(b"alphb") != 1 or row.stdout != row.want.replace(b"alphb", b"alpha"):
+        return f"{what}: another difference than alpha to alphb"
+    return None
+
+
+def check_cli_verdicts(require, seen_type):
+    """Before any build: each command verdict accepts its case and nothing like it."""
+    root = b"noko: document: root: open\n"
+
+    def grant(code=1, out=b"", err=root):
+        return [seen_type("refusal a", code, out, err, NO_GRANT)]
+
+    require(grant_bypass_refusal(["x"], grant()) is None, "the genuine bypass was refused")
+    for what, fails, seen in (("crash naming no_grant", ["x"], grant(-11, err=b"no_grant")),
+                              ("exit", ["x"], grant(2)), ("stdout", ["x"], grant(out=b"{}")),
+                              ("stderr", ["x"], grant(err=b"noko: document: refused: no_grant\n")),
+                              ("timeout", ["x"], grant(None)), ("no case", ["x"], []), ("no failure", [], grant())):
+        require(grant_bypass_refusal(fails, seen) is not None, f"grant bypass: {what} was accepted")
+    stopped = b'{"reason":"stopped"}\n'
+
+    def stop(code=0, out=stopped, err=b""):
+        return [seen_type("stop policy", code, out, err, stopped)]
+
+    require(exit_zero_refusal(["x"], stop()) is None, "the genuine exit 0 was refused")
+    for what, seen in (("exit 1", stop(1)), ("wrong output at exit 0", stop(out=b'{"reason":"complete"}\n')),
+                       ("stderr", stop(err=b"x")), ("no case", [])):
+        require(exit_zero_refusal(["x"], seen) is not None, f"failure exit zero: {what} was accepted")
+    want = b'{"markdown":"| alphb |"}\n'
+    fails = ["g: convert basic.csv..: stdout differs\n got\n want"]
+
+    def basic(out=want.replace(b"alphb", b"alpha"), code=1):
+        return [seen_type("convert basic.csv..", code, out, b"", want)]
+
+    require(golden_refusal(fails, basic(), "g") is None, "the genuine golden difference was refused")
+    for what, bad, seen in (("an unrelated CSV failure", ["g: convert quoted.csv..: stdout differs"], basic()),
+                            ("a second failure", fails * 2, basic()),
+                            ("a wrong changed byte", fails, basic(want.replace(b"alphb", b"alphc"))),
+                            ("another difference", fails, basic(want.replace(b"alphb", b"alpha") + b" ")),
+                            ("a crash", fails, basic(code=-11))):
+        require(golden_refusal(bad, seen, "g") is not None, f"golden: {what} was accepted")
+
+
+def negative_verdict(name, code, text):
+    """True only for exit 1 with the mapped diagnostic at its line. A source echo is
+    indented, so only a line that starts with the path counts."""
+    line, message = NEGATIVES[name]
+    pattern = rf"^/[^\n]*/{re.escape(name)}\.odin\({line}:\d+\) Error: {message}[ \t]*$"
+    return code == 1 and re.search(pattern, text, re.M) is not None
+
+
+def check_negative_verdicts(require):
+    """Before any check runs: only the mapped diagnostic proves a private control."""
+    for name, (line, message) in NEGATIVES.items():
+        plain = {"private_table": "'TABLE' is not exported by 'catalog'",
+                 "private_resolve": "'resolve_table' is not exported by 'catalog'",
+                 "bad_tag": """Cannot convert untyped value '"convert"' to 'Request_Tag' from 'untyped string'"""}[name]
+        head = f"/a b/negative/{name}.odin({line}:6) Error: {plain} "
+        genuine = f"{head}\n\t_ = x \n\t    ^~^ \n"
+        require(negative_verdict(name, 1, genuine), f"{name}: the genuine diagnostic was refused")
+        require(negative_verdict(name, 1, f"context\n{genuine}more\n"), f"{name}: context was refused")
+        for what, code, text in (
+                ("a source echo", 1, f"\t{head}\n"),
+                ("another string error", 1, genuine.replace(plain, "Cannot convert string to 'int'")),
+                ("another line", 1, genuine.replace(f"({line}:", f"({line + 1}:")),
+                ("another name", 1, genuine.replace(f"{name}.odin", "public_ok.odin")),
+                ("a signal", -11, genuine), ("exit 2", 2, genuine), ("a timeout", None, genuine)):
+            require(not negative_verdict(name, code, text), f"{name}: {what} was accepted")
+
+
+def untracked_uses(source):
+    """The untracked allocator spellings in the code of an Odin source."""
+    code = "\n".join(line.split("//")[0] for line in source.splitlines())
+    return [word for word in UNTRACKED if word in code]
+
+
+def check_replay_allocator(require, sources):
+    """The replay driver only counts allocations made with context.allocator."""
+    require(untracked_uses("x := strings.clone(s, runtime.heap_allocator())") == ["heap_allocator"],
+            "the allocator guard misses a bypass")
+    require(sources, "no replay source")
+    for source in sources:
+        words = untracked_uses(source.read_text())
+        require(not words, f"{source.name} bypasses the tracked allocator: {words}")
+
+
+def prev_refusal_verdict(code, text):
+    """True only when the replay finished its accounting and failed on the changed
+    previous refusal. The driver prints a mismatch before it counts allocations, so
+    only exit 1 shows the count ran and was clean; `code` is None without a status."""
+    return (code == 1 and "memory error" not in text
+            and "  field prev.refusal: expected bad_value actual no_grant" in text.splitlines())
+
+
+def check_refusal_replay(run, require, clean, traces, work, steps):
+    """The refusal witnesses together and twice: exact refusals in st and prev with no
+    live allocation, and the same on a mismatch in a previous row."""
+    found = [next((t for t in traces if t.name.startswith(name)), None) for name in REFUSAL_WITNESSES]
+    require(all(found), f"missing a refusal witness: {REFUSAL_WITNESSES}")
+    env = {"RAVEN_RUN_DIR": str(work)}
+    text = run("replay-refusals", [clean, *found, *found], env=env)
+    require("Replayed 4 traces (documentcli) leaks=0 bad_frees=0" in text, f"refusal witnesses: {text[-800:]}")
+    doc = json.loads(found[0].read_text())
+    doc["states"][-1]["prev"]["refusal"] = "bad_value"
+    changed = work / "changed-prev.itf.json"
+    changed.write_text(json.dumps(doc))
+    text = run("replay-refusals-mismatch", [clean, *found, changed], env=env, expect_fail=True)
+    code = steps[-1]["exit"]
+    require(prev_refusal_verdict(code, text), f"changed previous refusal: exit {code}\n{text[-800:]}")
 
 
 def noko_builds(work):
@@ -263,6 +422,29 @@ def observe_replay(name, binary, trace, want, *, evidence, work, steps, require,
             f"{name}: exit {code}, not the step 1 {want[0]} mismatch:\n{text[-1500:]}")
 
 
+def check_diagnostic_delimits(require):
+    """Before any build: each mapped message ends where the compared value ends."""
+    longer = {"grant_bypass": (("got None", "got Scope_Mismatch"), ("got None", "got NoneExtra")),
+              "kib_off_by_one": (("as Rejected", "as RejectedExtra"),),
+              "touch_on_refusal": (("1 0 0 1", "1 0 0 10"),),
+              "failure_exit_zero": (("got 0", "got 01"),)}
+    seen = set()
+    for package, prefix, table in UNIT_CONTROLS.values():
+        for mutant, expect in table.items():
+            place = seeded.resolve(package, prefix, expect)
+            genuine = f"{seeded.diagnostic(place)}Finished 1 test in 1ms. The test failed.\n - {place.test}\tfailed\n"
+            seeded.judge(mutant, place, 1, genuine)
+            for old, new in longer[mutant]:
+                require(old in genuine, f"{mutant}: {old!r} is not in the sample")
+                try:
+                    seeded.judge(mutant, place, 1, genuine.replace(old, new, 1))
+                    require(False, f"{mutant}: {new!r} was accepted")
+                except RuntimeError:
+                    pass
+            seen.add(mutant)
+    require(seen == set(longer), f"mapped mutants {sorted(seen)}")
+
+
 def check_replay_launch(require, work):
     """Before any build: the launch of both mutants and the changed trace, with a
     fake process. The 1800 s floor is written out, not read from PROCESS_LIMIT."""
@@ -294,6 +476,15 @@ def check_replay_launch(require, work):
 
 def check_replay_verdicts(require):
     """Before any build: each verdict accepts its mismatch and nothing that only resembles it."""
+    field = "  field prev.refusal: expected bad_value actual no_grant\n"
+    genuine = f"/t/changed-prev.itf.json step 7 action Admit kind STATE_MISMATCH\n{field}"
+    for code in (1, -9, 3, 0, None):
+        require(prev_refusal_verdict(code, genuine) == (code == 1), f"previous refusal: exit {code} judged wrongly")
+    for what, text in (
+            ("memory report", genuine + "memory error: 1 leaked allocations, 0 bad frees\n"),
+            ("field", genuine.replace("prev.refusal", "st.refusal")),
+            ("value", genuine.replace("actual no_grant", "actual no_grantx"))):
+        require(not prev_refusal_verdict(1, text), f"previous refusal: wrong {what} was accepted")
     for field, expected, actual in (*REPLAY_CONTROLS.values(), CHANGED_EXPECTATION):
         head = "/r u n/t.itf.json step 1 action Admit kind STATE_MISMATCH"
         diff = f"  field {field}: expected {expected} actual {actual}"
@@ -362,6 +553,10 @@ def main():
     for define, (package, prefix, table) in UNIT_CONTROLS.items():
         seeded.check_controls(work, package, define, prefix, table)
     check_vector_verdict(require)
+    check_diagnostic_delimits(require)
+    check_cli_verdicts(require, cli_oracle.Seen)
+    check_negative_verdicts(require)
+    check_replay_allocator(require, sorted((CLI / "replay").glob("*.odin")))
     check_unit_plan(require, work)
     check_replay_verdicts(require)
     check_replay_launch(require, work)
@@ -458,10 +653,9 @@ def main():
                                         f"-o:{mode}", *extra, f"-out:{binary}"])
         out = run("consumer-run-" + label, [binary])
         require("catalog consumer ok" in out, "consumer did not finish")
-    cases = {"private_table": ("TABLE",), "private_resolve": ("resolve_table",), "bad_tag": ("string", "Request_Tag")}
-    for name, tokens in cases.items():
+    for name in NEGATIVES:
         text = run("negative-" + name, ["odin", "check", TESTS / "negative" / (name + ".odin"), "-file", "-vet"], expect_fail=True)
-        require(any(token in text for token in tokens), f"{name} failed for the wrong reason")
+        require(negative_verdict(name, summary["steps"][-1]["exit"], text), f"{name} failed for the wrong reason:\n{text[-800:]}")
     run("negative-public-ok", ["odin", "check", TESTS / "negative/public_ok.odin", "-file", "-vet"])
     run("operator-consumer", ["odin", "check", ROOT / "tests/operator_consumer", "-vet", "-vet-packages:main,operator,catalog"])
 
@@ -493,6 +687,7 @@ def main():
     clean = work / "replay-clean"
     run("replay-build-clean", ["odin", "build", CLI / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
+    check_refusal_replay(run, require, clean, traces, work, summary["steps"])
     source_trace = next(t for t in traces if t.name.startswith("refuse_grant_run"))
     replay_context = dict(evidence=evidence, work=work, steps=summary["steps"], require=require)
 
@@ -526,12 +721,15 @@ def main():
         require(not fails, f"{label} CLI suite failed:\n" + "\n".join(fails[:12]))
 
     # ---- seeded defects must break the shipped command for the stated reason ------------------------------------------------------------------
-    for define, (sections, needle) in CLI_CONTROLS.items():
+    verdicts = {"grant_bypass_refusal": grant_bypass_refusal, "exit_zero_refusal": exit_zero_refusal}
+    for define, (sections, verdict) in CLI_CONTROLS.items():
         slug = define.split("=")[1]
         binary = work / ("noko-" + slug)
+        seen = []
         with (evidence / f"cli-control-{slug}.log").open("x") as log:
-            fails = cli_oracle.suite(binary, work, "ctl-" + slug, only=sections, log=log)
-        require(fails and any(needle in f for f in fails), f"control {define} did not fail with {needle!r}: {fails[:3]}")
+            fails = cli_oracle.suite(binary, work, "ctl-" + slug, only=sections, log=log, observed=seen)
+        reason = verdicts[verdict](fails, seen)
+        require(reason is None, f"control {define}: {reason}")
     # A changed golden byte must fail the oracle.
     shadow = work / "golden-shadow"
     shutil.copytree(ROOT / "tests/anydoc/golden", shadow)
@@ -541,11 +739,14 @@ def main():
     (cli_oracle.ANYDOC).mkdir()
     shutil.copytree(shadow, cli_oracle.ANYDOC / "golden")
     shutil.copy(original / "cases.txt", cli_oracle.ANYDOC / "cases.txt")
+    seen = []
     try:
-        fails = cli_oracle.suite(binaries[check_modes.last()], work, "ctl-golden", only=("convert",))
+        with (evidence / "cli-control-golden.log").open("x") as log:
+            fails = cli_oracle.suite(binaries[check_modes.last()], work, "ctl-golden", only=("convert",), log=log, observed=seen)
     finally:
         cli_oracle.ANYDOC = original
-    require(fails and any("basic.csv" in f or "convert basic" in f for f in fails), f"changed golden was not rejected: {fails[:3]}")
+    reason = golden_refusal(fails, seen, "ctl-golden")
+    require(reason is None, f"changed golden was not rejected as intended: {reason}")
 
     # ---- pristine reruns after every control ------------------------------------------------------------------------------------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])

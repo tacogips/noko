@@ -32,11 +32,31 @@ Expected :: struct {
 	eff:      string,
 }
 
+// A refusal code kept by value. The text it is read from lives only for one step.
+REFUSAL_BYTES :: 64
+
+Refusal_Code :: struct {
+	bytes: [REFUSAL_BYTES]u8,
+	len:   int,
+}
+
+// false: the code does not fit, and `dst` is unchanged.
+keep_refusal :: proc(dst: ^Refusal_Code, code: string) -> bool {
+	if len(code) > len(dst.bytes) {return false}
+	dst.len = copy(dst.bytes[:], code)
+	return true
+}
+
+// lifetime: the result borrows `c`.
+code_of :: proc(c: ^Refusal_Code) -> string {
+	return string(c.bytes[:c.len])
+}
+
 Replay_State :: struct {
 	cfg:                    Action,
 	st, prev:               ad.State,
 	pre, prev_pre:          string, // phase before the batch machine runs, else empty
-	refusal, prev_refusal:  string,
+	refusal, prev_refusal:  Refusal_Code,
 	opens, runs:            u64,
 	prev_opens, prev_runs:  u64,
 	probe_calls:            int, // host calls seen while admitting
@@ -170,13 +190,9 @@ verb_of :: proc(op: string) -> string {
 	return op == "Detect" ? "detect" : "convert"
 }
 
-// Map production stderr to the model's refusal vocabulary.
+// Map production stderr to the model's refusal vocabulary. The result is a literal, or
+// borrows `err` or the temporary allocator: keep_refusal stores it before the step ends.
 refusal_of_stderr :: proc(err: string) -> string {
-	// Replay state outlives the per-step temp arena, so the result must be persistent.
-	return strings.clone(refusal_of_stderr_view(err), runtime.heap_allocator())
-}
-
-refusal_of_stderr_view :: proc(err: string) -> string {
 	if !strings.has_suffix(err, "\n") {return "?"}
 	line := err[:len(err) - 1]
 	if line == "noko: document: usage: syntax" {return "usage"}
@@ -335,7 +351,8 @@ apply_init :: proc(s: ^Replay_State, a: Action) -> bool {
 	s.st = ad.state_init(policy, u32(a.total))
 	s.prev = s.st
 	s.pre, s.prev_pre = "Start", "Start"
-	s.refusal, s.prev_refusal = "none", "none"
+	keep_refusal(&s.refusal, "none") or_return
+	s.prev_refusal = s.refusal
 	s.eff = "None"
 	s.started = true
 	inits += 1
@@ -354,7 +371,8 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		r, calls := probe_admission(s.cfg)
 		s.probe_calls = calls
 		if r != "none" {
-			s.pre, s.refusal, s.eff = "Refused", r, "Refuse"
+			keep_refusal(&s.refusal, r) or_return
+			s.pre, s.eff = "Refused", "Refuse"
 		} else {
 			s.pre, s.eff = "Admitted", "Admitted"
 		}
@@ -365,7 +383,8 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 		r, opens, runs := probe_open(s.cfg)
 		s.opens, s.runs = opens, runs
 		if r != "none" {
-			s.pre, s.refusal, s.eff = "Root_Failed", r, "Root_Failed"
+			keep_refusal(&s.refusal, r) or_return
+			s.pre, s.eff = "Root_Failed", "Root_Failed"
 		} else {
 			s.pre, s.eff = "", "Dispatch"
 		}
@@ -405,8 +424,8 @@ cmp_state :: proc(diffs: ^[dynamic]q.Field_Diff, label: string, want: Expected_S
 }
 
 compare :: proc(s: ^Replay_State, e: Expected, diffs: ^[dynamic]q.Field_Diff) -> bool {
-	ok := cmp_state(diffs, "st", e.st, s.cfg, s.pre, s.st, s.refusal, s.opens, s.runs)
-	ok = cmp_state(diffs, "prev", e.prev, s.cfg, s.prev_pre, s.prev, s.prev_refusal, s.prev_opens, s.prev_runs) && ok
+	ok := cmp_state(diffs, "st", e.st, s.cfg, s.pre, s.st, code_of(&s.refusal), s.opens, s.runs)
+	ok = cmp_state(diffs, "prev", e.prev, s.cfg, s.prev_pre, s.prev, code_of(&s.prev_refusal), s.prev_opens, s.prev_runs) && ok
 	ok = q.check_field(diffs, "eff", e.eff, s.eff) && ok
 	// A refused call made no host call at all; an admitted one reached the host.
 	if s.pre == "Refused" || s.pre == "Admitted" {

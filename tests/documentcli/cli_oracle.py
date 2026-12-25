@@ -14,6 +14,7 @@ import stat
 import subprocess
 import sys
 import time
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "anydoc"))
@@ -341,8 +342,19 @@ def check_interrupted():
     return fails
 
 
-def suite(binary, work, label, only=None, log=None):
-    """Run the checks against `binary`. `work` is an existing private scratch directory."""
+class Seen(NamedTuple):
+    """What one judged command did. `want` is the expected stdout of a successful
+    case (None when its usage was unreadable) or the expected stderr line of a refusal."""
+    what: str
+    returncode: int
+    stdout: bytes
+    stderr: bytes
+    want: object
+
+
+def suite(binary, work, label, only=None, log=None, observed=None):
+    """Run the checks against `binary`. `work` is an existing private scratch directory.
+    `observed`, a list, receives one Seen for each success and refusal case."""
     only = set(only or SECTIONS)
     fails = []
 
@@ -392,6 +404,9 @@ def suite(binary, work, label, only=None, log=None):
         check(proc.stderr == b"", f"{what}: stderr {proc.stderr[:200]!r}")
         usage = usage_of(proc.stdout)
         check(usage is not None, f"{what}: usage or key order malformed: {proc.stdout[:200]!r}")
+        if observed is not None:
+            want = None if usage is None else expected_result(op, items, reason, usage)
+            observed.append(Seen(what, proc.returncode, proc.stdout, proc.stderr, want))
         if usage is not None:
             want = expected_result(op, items, reason, usage)
             check(proc.stdout == want, f"{what}: stdout differs\n got  {proc.stdout[:400]!r}\n want {want[:400]!r}")
@@ -400,6 +415,8 @@ def suite(binary, work, label, only=None, log=None):
         check(proc.stdout.endswith(b"}\n") and proc.stdout.count(b"\n") == 1, f"{what}: not one compact line")
 
     def refused(proc, what, code, exit_code=2):
+        if observed is not None:
+            observed.append(Seen(what, proc.returncode, proc.stdout, proc.stderr, code))
         check(proc.returncode == exit_code, f"{what}: exit {proc.returncode} want {exit_code}")
         check(proc.stdout == b"", f"{what}: stdout {proc.stdout[:120]!r}")
         check(proc.stderr == code.encode() + b"\n" if isinstance(code, str) else False, f"{what}: stderr {proc.stderr!r} want {code!r}")

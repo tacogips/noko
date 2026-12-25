@@ -39,20 +39,25 @@ list_names :: proc(dir: i32, t: ^Tree) -> bool {
 		close_fd(fd)
 		return false
 	}
-	defer _ = posix.closedir(stream)
-	count := 0
+	count, read := read_names(stream, t)
+	released := close_stream(stream)
+	if !read || !released {return false}
+	t.count = count
+	return true
+}
+
+// Sorted names of the open stream, without the dot entries.
+@(private)
+read_names :: proc(stream: posix.DIR, t: ^Tree) -> (count: int, ok: bool) {
 	for {
 		posix.set_errno(.NONE)
 		item := posix.readdir(stream)
-		if item == nil {
-			if posix.errno() != .NONE {return false}
-			break
-		}
+		if item == nil {return count, posix.errno() == .NONE}
 		leaf := string(cstring(rawptr(&item.d_name[0])))
 		if leaf == "." || leaf == ".." {continue}
-		if count == MAX_ENTRIES {return false}
-		n, ok := name_of(leaf)
-		if !ok {return false}
+		if count == MAX_ENTRIES {return count, false}
+		n, named := name_of(leaf)
+		if !named {return count, false}
 		// Insertion keeps the names sorted by bytes.
 		at := count
 		for at > 0 && text(&t.names[at - 1]) > leaf {
@@ -62,8 +67,6 @@ list_names :: proc(dir: i32, t: ^Tree) -> bool {
 		t.names[at] = n
 		count += 1
 	}
-	t.count = count
-	return true
 }
 
 @(private)
@@ -133,8 +136,19 @@ open_listed :: proc(dir: i32, n: ^Name, m: Meta) -> i32 {
 read_file :: proc(dir: i32, n: ^Name, m: Meta, a: mem.Allocator) -> ([]u8, Read_Result) {
 	fd := open_listed(dir, n, m)
 	if fd < 0 {return nil, .Unsafe}
-	defer close_fd(fd)
-	out, err := make([]u8, int(m.size), a)
+	out, result := read_open(fd, int(m.size), a)
+	released := close_checked(fd, .Read_Close)
+	if result == .Ok && !released {
+		delete(out, a)
+		return nil, .Unsafe
+	}
+	return out, result
+}
+
+// Exactly size bytes and then the end. The caller owns the result, nil unless Ok.
+@(private)
+read_open :: proc(fd: i32, size: int, a: mem.Allocator) -> ([]u8, Read_Result) {
+	out, err := make([]u8, size, a)
 	if err != nil {return nil, .Out_Of_Memory}
 	if !read_whole(fd, out) || !at_end(fd) {
 		delete(out, a)
@@ -149,7 +163,13 @@ file_holds :: proc(dir: i32, n: ^Name, m: Meta, want, chunk: []u8) -> bool {
 	if m.size != i64(len(want)) {return false}
 	fd := open_listed(dir, n, m)
 	if fd < 0 {return false}
-	defer close_fd(fd)
+	same := open_holds(fd, want, chunk)
+	released := close_checked(fd, .Read_Close)
+	return same && released
+}
+
+@(private)
+open_holds :: proc(fd: i32, want, chunk: []u8) -> bool {
 	for at := 0; at < len(want); {
 		piece := chunk[:min(len(chunk), len(want) - at)]
 		if !read_whole(fd, piece) || string(piece) != string(want[at:at + len(piece)]) {return false}

@@ -46,13 +46,16 @@ COMPARE_CHUNK :: 64 * 1024
 // Defined only for tests/workflow_copy/consumer. No shipped build sets it.
 FAULTS :: #config(WFC_FAULTS, false)
 
-// The calls a consumer build can fail.
-Fault :: enum u8 {Reopen, Chmod, Private, File_Close, Bundle_Close, Short_Read, Growth, Probe}
+// The calls a consumer build can fail. A failed release is reported after the real one.
+Fault :: enum u8 {
+	Reopen, Chmod, Private, File_Close, Bundle_Close, Short_Read, Growth, Probe,
+	Read_Close, Stream_Close, Dir_Close, Walk_Close, Retire_Close, Held_Close, Final_Sync,
+}
 
 when FAULTS {
 	// The call of each kind that fails, counted from 1. 0 fails none.
 	fault_at: [Fault]int
-	@(private)
+	// The calls of each kind made so far, for the consumer's release counts.
 	fault_seen: [Fault]int
 }
 
@@ -74,12 +77,18 @@ Identity :: struct {
 // Boundaries at which a host or a test consumer may observe or interrupt.
 Point :: enum u8 {Validated, Parents_Created, Staged, Before_Publish, Published, Before_Commit, Committed}
 
+// What a checked ownership callback established. The zero value proves nothing.
+Proof :: enum u8 {Unavailable, Match, Mismatch, Out_Of_Memory}
+
 Host :: struct {
 	data:    rawptr,
 	// The current catalog head of the selected source.
 	head:    proc(data: rawptr) -> wc.Evidence,
 	// True when the tree is the complete export of a verified revision.
 	owned:   proc(data: rawptr, tree: []wc.Entry) -> bool,
+	// Optional and preferred over owned. Only Match proves ownership; Unavailable and
+	// Out_Of_Memory end the publication before staging.
+	prove:   proc(data: rawptr, tree: []wc.Entry) -> Proof,
 	// Optional. False is a failure at that point.
 	observe: proc(data: rawptr, point: Point) -> bool,
 }
@@ -157,6 +166,13 @@ close_fd :: proc(fd: i32) {
 close_checked :: proc(fd: i32, kind: Fault) -> bool {
 	released := posix.close(posix.FD(fd)) == .OK
 	return !faulted(kind) && released
+}
+
+// Releases the stream and its descriptor once. false: the release failed.
+@(private)
+close_stream :: proc(stream: posix.DIR) -> bool {
+	released := posix.closedir(stream) == .OK
+	return !faulted(.Stream_Close) && released
 }
 
 @(private)
@@ -287,8 +303,9 @@ walk :: proc(path: string, forbidden: []Identity) -> (fd: i32, existing: int, ok
 			close_fd(child)
 			return -1, 0, false
 		}
-		close_fd(current)
+		released := close_checked(current, .Walk_Close)
 		current = child
+		if !released {return -1, 0, false}
 		existing = end
 		start = end + 1
 	}
@@ -301,9 +318,10 @@ walk :: proc(path: string, forbidden: []Identity) -> (fd: i32, existing: int, ok
 child_holds :: proc(parent: i32, n: ^Name, id: Identity, want: []wc.Entry, a: mem.Allocator) -> bool {
 	fd := open_dir_at(parent, n)
 	if fd < 0 {return false}
-	defer close_fd(fd)
 	m, ok := private_dir(fd)
-	return ok && m.id == id && holds(fd, want, a)
+	matched := ok && m.id == id && holds(fd, want, a)
+	released := close_checked(fd, .Dir_Close)
+	return matched && released
 }
 
 @(private)
@@ -374,7 +392,13 @@ fill_file :: proc(fd: i32, bytes: []u8, mode: u16) -> (Identity, bool) {
 retire :: proc(stage: i32, inner: ^Name, id: Identity, names: []Name, ids: []Identity) -> bool {
 	fd := open_dir_at(stage, inner)
 	if fd < 0 {return false}
-	defer close_fd(fd)
+	emptied := retire_files(fd, id, names, ids)
+	released := close_checked(fd, .Retire_Close)
+	return emptied && released && posix.unlinkat(posix.FD(stage), cstr(inner), {.REMOVEDIR}) == .OK
+}
+
+@(private)
+retire_files :: proc(fd: i32, id: Identity, names: []Name, ids: []Identity) -> bool {
 	m, ok := fd_meta(fd)
 	if !ok || m.id != id {return false}
 	listing: Tree
@@ -389,7 +413,7 @@ retire :: proc(stage: i32, inner: ^Name, id: Identity, names: []Name, ids: []Ide
 	for &n, j in names {
 		if child_is(fd, &n, ids[j]) && posix.unlinkat(posix.FD(fd), cstr(&n), {}) != .OK {return false}
 	}
-	return posix.unlinkat(posix.FD(stage), cstr(inner), {.REMOVEDIR}) == .OK
+	return true
 }
 
 @(private)
@@ -448,7 +472,14 @@ remnant :: proc(parent: i32, prefix: ^Name) -> (leaf: Name, found, ok: bool) {
 		close_fd(fd)
 		return {}, false, false
 	}
-	defer _ = posix.closedir(stream)
+	leaf, found, ok = find_prefixed(stream, prefix)
+	// A found stage stays evidence. An absent one needs a released stream.
+	if !close_stream(stream) && !found {ok = false}
+	return
+}
+
+@(private)
+find_prefixed :: proc(stream: posix.DIR, prefix: ^Name) -> (leaf: Name, found, ok: bool) {
 	for {
 		posix.set_errno(.NONE)
 		item := posix.readdir(stream)
@@ -590,7 +621,15 @@ inspect_target :: proc(j: ^Job) -> Status {
 	if !is_dir(m) {return .Published}
 	fd := open_dir_at(j.parent, &j.leaf)
 	if fd < 0 {return .Unsafe_Destination}
-	defer close_fd(fd)
+	status := observe_target(j, fd, m.id)
+	// An observation whose release failed proves no ownership.
+	if !close_checked(fd, .Dir_Close) && j.target == .Owned {j.target = .Foreign}
+	return status
+}
+
+// The open directory at the leaf. Sets j.target to Owned only with proof.
+@(private)
+observe_target :: proc(j: ^Job, fd: i32, id: Identity) -> Status {
 	full: [MAX_REPORT_PATH]u8
 	n := copy(full[:], j.parent_path)
 	if j.parent_path != "/" {n += copy(full[n:], "/")}
@@ -600,7 +639,7 @@ inspect_target :: proc(j: ^Job) -> Status {
 	// catalog history is read.
 	if !j.req.overwrite {return .Published}
 	opened, private := private_dir(fd)
-	if !private || opened.id != m.id {return .Published}
+	if !private || opened.id != id {return .Published}
 	switch read_tree(fd, &j.old, j.allocator) {
 	case .Out_Of_Memory:
 		return .Out_Of_Memory
@@ -608,7 +647,20 @@ inspect_target :: proc(j: ^Job) -> Status {
 		return .Published
 	case .Ok:
 	}
-	if j.req.host.owned(j.req.host.data, j.old.entries[:j.old.count]) {j.target = .Owned}
+	tree := j.old.entries[:j.old.count]
+	if j.req.host.prove == nil {
+		if j.req.host.owned(j.req.host.data, tree) {j.target = .Owned}
+		return .Published
+	}
+	switch j.req.host.prove(j.req.host.data, tree) {
+	case .Match:
+		j.target = .Owned
+	case .Mismatch:
+	case .Unavailable:
+		return .Failed
+	case .Out_Of_Memory:
+		return .Out_Of_Memory
+	}
 	return .Published
 }
 
@@ -682,8 +734,8 @@ gate_of :: proc(j: ^Job) -> wc.Gate {
 	fd, existing, ok := walk(j.parent_path, j.req.forbidden)
 	if ok {
 		m, private := private_dir(fd)
-		g.parent = existing == len(j.parent_path) && private && m.id == j.parent_id
-		close_fd(fd)
+		released := close_checked(fd, .Dir_Close)
+		g.parent = released && existing == len(j.parent_path) && private && m.id == j.parent_id
 	}
 	if j.target == .Absent {
 		_, found, named := named_meta(j.parent, &j.leaf)
@@ -785,21 +837,29 @@ run :: proc(j: ^Job, r: ^Report) -> Status {
 	if clean && exchanged {
 		clean = retire(j.stage, &j.inner, j.target_id, j.old.names[:j.old.count], j.old.ids[:j.old.count])
 	}
-	clean = clean && remove_empty(j.parent, &j.stage_name, j.stage_id) && sync_fd(j.parent)
+	removed := clean && remove_empty(j.parent, &j.stage_name, j.stage_id)
+	confirmed := false
+	if removed {
+		synced := sync_fd(j.parent)
+		confirmed = !faulted(.Final_Sync) && synced
+	}
 	j.stage, j.stage_made = -1, false
 	j.made_count = 0
-	if !clean {
+	if confirmed {return .Published}
+	// Once the stage is gone, the parent is what remains to inspect.
+	if removed {
+		report_kept(r, j.parent_path)
+	} else {
 		report_path(r, j.parent_path, text(&j.stage_name))
-		return .Committed_Unclean
 	}
-	return .Published
+	return .Committed_Unclean
 }
 
 // Publish the tree as the destination directory. A refusal or failure keeps the
 // old bytes. The allocator owns only temporary reads and comparison buffers, all
 // released before return.
 publish :: proc(req: ^Request, a: mem.Allocator) -> (r: Report) {
-	if req == nil || req.host.head == nil || req.host.owned == nil {
+	if req == nil || req.host.head == nil || (req.host.owned == nil && req.host.prove == nil) {
 		r.status = .Invalid_Bundle
 		return
 	}
@@ -838,6 +898,14 @@ publish :: proc(req: ^Request, a: mem.Allocator) -> (r: Report) {
 		}
 	}
 	release_tree(&j.old, a)
-	for i := j.held_count - 1; i >= 0; i -= 1 {close_fd(j.held[i])}
+	released := true
+	for i := j.held_count - 1; i >= 0; i -= 1 {
+		if !close_checked(j.held[i], .Held_Close) {released = false}
+	}
+	// A refusal or a recovery keeps its own evidence. After commit the new bytes stay.
+	if !released && r.status == .Published {
+		r.status = .Committed_Unclean
+		report_kept(&r, parent_path)
+	}
 	return
 }

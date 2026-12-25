@@ -16,6 +16,10 @@ import stat
 import subprocess
 import sys
 
+# Every verdict here is an assert. Refused before any setup.
+if not __debug__:
+    sys.exit('tests/workflow_copy/check.py: assertions are disabled, run without -O')
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'odin' / 'catalog'))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[1]))
