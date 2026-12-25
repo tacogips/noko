@@ -38,6 +38,7 @@ Edge_View :: struct {
 	wave: bool,
 	join: Step_Index,
 	items, concurrency: u32,
+	dynamic_items: bool, // itemsFrom; wave is true and items is zero
 }
 
 QUESTION_MAX_PROMPT :: 128
@@ -117,7 +118,7 @@ edge :: proc(p: ^Plan, i: Edge_Index) -> (Edge_View,bool) {
 	e := &b.graph.edges[i]
 	// A window edge reports zero legacy items so a legacy consumer rejects it.
 	// Use window_edge for its mode, count and operands.
-	return {e.source,e.destination,e.ordinal,e.equals.size,e.count != 0 || e.window,e.join,e.count,e.concurrency},true
+	return {e.source,e.destination,e.ordinal,e.equals.size,e.count != 0 || e.window || e.dynamic_items,e.join,e.count,e.concurrency,e.dynamic_items},true
 }
 
 item :: proc(p: ^Plan, i: Edge_Index, k: u32) -> (u32,bool) {

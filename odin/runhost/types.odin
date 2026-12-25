@@ -276,6 +276,7 @@ Command_Failure :: struct {
 	kind: fr.Node_Kind,
 	text: [COMMAND_METADATA_BYTES + 1]u8, // room for the closing brace
 	n:    int,
+	fanout: bool, // a fan-out refusal; listed under stepFailures for every kind
 }
 
 // The node and variable NAME behind a secret refusal. Never a value.

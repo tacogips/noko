@@ -1,0 +1,131 @@
+package runstate
+
+// A fan-out over items produced during the run
+// (docs/migration/noko-dynamic-fanout.md section 8). The items are a pure
+// function of the plan and the stored source result, so replay derives them
+// again and none of them is stored a second time.
+
+import fr "../flowrun"
+
+// lifetime: spans index Workspace.text (items) and Workspace.arena (results);
+// both live in the same Workspace value and are copied with it.
+Dynamic_Wave :: struct {
+	on:      bool,
+	refusal: fr.Items_Refusal, // why the last settlement was turned into a failure
+	n:       u32,
+	used:    u32, // bytes of arena
+	joined:  u32, // bytes of the join text so far, brackets included
+	items:   [fr.MAX_DYNAMIC_ITEMS]fr.Span,
+	results: [fr.MAX_DYNAMIC_ITEMS]fr.Span,
+}
+
+// The number of items one wave of this run may have. It bounds every item index.
+item_limit :: proc "contextless" (h: Header) -> u32 {
+	return fr.MAX_DYNAMIC_ITEMS if h.dynamic_items else fr.MAX_ITEMS
+}
+
+// The one rule for a failed step that keeps its report: a command or data step,
+// and under a dynamic run also the source and the workers of its fan-out.
+keeps_evidence :: proc(plan: ^fr.Plan, h: Header, step: u32) -> bool {
+	if !h.commands {return false}
+	if fr.kind_traits(fr.plan_node_kind(plan, step)).evidence {return true}
+	return h.dynamic_items && (fr.plan_dynamic_source(plan, step) || fr.plan_dynamic_worker(plan, step))
+}
+
+// Why the settlement just prepared in s turned a success into a failure.
+items_refusal :: proc(s: ^Workspace) -> fr.Items_Refusal {
+	return s.dyn.refusal
+}
+
+// Changes only s.dyn. text is not changed: it may be s.text itself.
+@(private)
+dynamic_check :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket, text: []u8) -> fr.Items_Refusal {
+	if t.wave == 0 {
+		if !fr.plan_dynamic_source(plan, t.step) {return .None}
+		n, why := fr.items_find(text, fr.plan_items_from(plan, t.step), &s.dyn.items)
+		s.dyn.n = n
+		return why
+	}
+	if !s.dyn.on {return .None}
+	// Quotes and the escaped text, and a comma after an earlier result.
+	size := fr.escaped_size(text) + 2 + int(s.dyn.joined > 2)
+	if size > fr.MAX_JOINED_BYTES - int(s.dyn.joined) {return .Join_Size}
+	s.dyn.joined += u32(size)
+	return .None
+}
+
+// The join input: every worker result in item order, escaped as join_items does.
+// False when the text is not exactly the size counted on the way.
+@(private)
+dynamic_join :: proc(s: ^Workspace) -> bool {
+	hex := "0123456789abcdef"
+	n := s.dyn.n
+	if n == 0 || n > fr.MAX_DYNAMIC_ITEMS || s.dyn.joined < 2 || s.dyn.joined > fr.MAX_JOINED_BYTES {return false}
+	want := int(s.dyn.joined)
+	s.text[0] = '['
+	pos := 1
+	for i in 0 ..< n {
+		span := s.dyn.results[i]
+		if span.len == 0 || span.len > fr.MAX_TEXT_BYTES || int(span.off) + int(span.len) > int(s.dyn.used) {return false}
+		result := s.arena[span.off:][:span.len]
+		// Quotes, escapes, the separator and the closing bracket still to come.
+		need := fr.escaped_size(result) + 2 + int(i > 0) + 1
+		if need > want - pos {return false}
+		if i > 0 {s.text[pos] = ','; pos += 1}
+		s.text[pos] = '"'
+		pos += 1
+		for b in result {
+			if b == '"' || b == 92 {
+				s.text[pos], s.text[pos + 1] = 92, b
+				pos += 2
+			} else if b < 32 {
+				s.text[pos], s.text[pos + 1] = 92, 'u'
+				s.text[pos + 2], s.text[pos + 3] = '0', '0'
+				s.text[pos + 4], s.text[pos + 5] = hex[b >> 4], hex[b & 15]
+				pos += 6
+			} else {
+				s.text[pos] = b
+				pos += 1
+			}
+		}
+		s.text[pos] = '"'
+		pos += 1
+	}
+	s.text[pos] = ']'
+	pos += 1
+	if pos != want {return false}
+	s.input = result_ref(s.text[:pos])
+	return true
+}
+
+// After the source of a dynamic fan-out closed. bytes is its result, which the
+// hash already covers. Items are decoded in place in s.text.
+@(private)
+dynamic_open :: proc(s: ^Workspace, step: u32, bytes: []u8) {
+	n := s.dyn.n
+	s.source_step = step
+	s.slots = {}
+	s.input = {}
+	if n == 0 {
+		s.text[0], s.text[1] = '[', ']'
+		s.input = result_ref(s.text[:2])
+		s.dyn = {}
+		return
+	}
+	copy(s.text[:], bytes) // copy allows overlap: a pass source is s.text itself
+	fr.items_decode(s.text[:len(bytes)], &s.dyn.items, n)
+	s.dyn.on = true
+	s.dyn.used = 0
+	s.dyn.joined = 2
+}
+
+// Keeps one worker result until the join. The raw bytes always fit the arena,
+// because their escaped form fitted the join text of the same size.
+@(private)
+dynamic_result :: proc(s: ^Workspace, item: u32, bytes: []u8) -> bool {
+	if item >= fr.MAX_DYNAMIC_ITEMS || len(bytes) > len(s.arena) - int(s.dyn.used) {return false}
+	s.dyn.results[item] = {s.dyn.used, u32(len(bytes))}
+	copy(s.arena[s.dyn.used:], bytes)
+	s.dyn.used += u32(len(bytes))
+	return true
+}

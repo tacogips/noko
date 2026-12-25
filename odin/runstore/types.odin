@@ -10,6 +10,9 @@ HEADER_BYTES :: 144
 HEADER_VERSION_MONITORED :: 2
 // A run whose plan has a command step. NOKORUN1 and normal frames only.
 HEADER_VERSION_COMMAND :: 4
+// A command run whose plan fans out over items of a step result. Item indices and
+// route counts then reach 254; frames do not change.
+HEADER_VERSION_DYNAMIC :: 5
 FRAME_BYTES :: 1088
 SEAL_BYTES :: 80
 MAX_IMAGE_BYTES :: 4455584

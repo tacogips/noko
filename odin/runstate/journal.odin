@@ -109,6 +109,9 @@ Workspace :: struct {
 	slots: [fr.MAX_ITEMS]Ref,
 	text: [fr.MAX_JOINED_BYTES]u8,
 	items: [fr.MAX_ITEMS][fr.MAX_TEXT_BYTES]u8,
+	// A dynamic fan-out keeps its items in text and its results here (dynamic.odin).
+	dyn: Dynamic_Wave,
+	arena: [fr.MAX_JOINED_BYTES]u8,
 }
 
 #assert(size_of(Workspace) <= 512*1024)
@@ -117,6 +120,7 @@ Workspace :: struct {
 create :: proc(out: ^Workspace, plan: ^fr.Plan, header: Header) -> bool {
 	if out == nil || !header_valid(header) {return false}
 	if plan == nil || header.commands != fr.plan_versioned(plan) {return false}
+	if header.dynamic_items != fr.plan_dynamic(plan) {return false}
 	scheduler, ok := fr.sched_init(plan, header.identity.run_id, header.limit)
 	if !ok {return false}
 	out^ = {header = header, revision = 1, last_ms = header.start_ms, scheduler = scheduler}
@@ -152,6 +156,10 @@ reservation_input :: proc(s: ^Workspace, plan: ^fr.Plan, key: Key) -> (kind: fr.
 input_for :: proc(s: ^Workspace, plan: ^fr.Plan, t: fr.Ticket) -> string {
 	if t.wave != 0 {
 		if answer, ok := answer_for(s, t); ok {return "true" if answer else "false"}
+		if s.dyn.on {
+			span := s.dyn.items[t.item]
+			return string(s.text[span.off:][:span.len])
+		}
 		return fr.plan_item(plan, s.source_step, t.item)
 	}
 	return string(s.text[:s.input.size])

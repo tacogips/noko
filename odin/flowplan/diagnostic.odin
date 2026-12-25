@@ -29,7 +29,7 @@ Location :: struct {
 	count: u32,
 }
 
-Denial :: enum u8 {None, Role, Dependency, Agent, Command, Kind}
+Denial :: enum u8 {None, Role, Dependency, Agent, Command, Kind, Dynamic_Items}
 
 Diagnostic :: struct {
 	denial: Denial,
@@ -62,6 +62,7 @@ safe_field :: proc(key: string) -> string {
 		"fanoutDecl","items","concurrency","window","question","item","prompt","response","required",
 		"agentSandbox","command","argv","cwd","env","timeoutMs","output","accept","repeatable","secret",
 		"sleep","durationMs","data","op","config","inputAs",
+		"itemsFrom","writeOwnership","mode",
 	}) {
 		if name == key {return name}
 	}
@@ -176,7 +177,7 @@ prepare_diagnostic :: proc(p: ^Preparation, e: Prepare_Error) -> (d: Diagnostic)
 // buffer makes short destinations and invalid externally-constructed values
 // fail without modifying the destination or allocating.
 format_diagnostic :: proc(d: Diagnostic, dst: []u8) -> (int, bool) {
- if int(d.code) > int(Code.Unsupported_Access) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Kind) {return 0, false}
+ if int(d.code) > int(Code.Unsupported_Access) || int(d.phase) > int(Phase.Execution) || int(d.denial) > int(Denial.Dynamic_Items) {return 0, false}
  buf: [8192]u8
  n := len(fmt.bprintf(buf[:], "%v %v %v ", d.phase, d.code, d.denial))
  ok: bool

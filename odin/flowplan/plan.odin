@@ -13,6 +13,7 @@ Capabilities :: struct {
 	agent: bool,
 	command: bool,
 	kinds: bit_set[Node_Kind; u16], // gated kinds the caller can run; empty refuses them
+	dynamic_items: bool, // fan-out over items of a step result; false refuses it
 }
 
 @(private)
@@ -131,7 +132,8 @@ lower :: proc(p: ^Preparation, b: ^Backing) -> Diagnostic {
 		if err.has_related {d.related = locate(s,err.related)}
 		return d
 	}
-	return check_data(p,b)
+	if d := check_data(p,b); d.code != .None {return d}
+	return check_dynamic(b)
 }
 
 // The effective level of the final record of one agent node. A derived layer
@@ -245,5 +247,5 @@ admit :: proc(p: ^Plan, caps: Capabilities) -> Diagnostic {
 			return {code=.Denied,denial=.Kind,phase=.Admission,at=b.steps[i].at}
 		}
 	}
-	return {}
+	return admit_dynamic(b,caps)
 }

@@ -75,7 +75,7 @@ live_row :: proc(f: ^Fold, key: rs.Key, want: State) -> (^Row, bool) {
 @(private)
 ticket_shape_ok :: proc(f: ^Fold, t: fr.Ticket) -> bool {
 	return t.run_id == f.header.identity.run_id && t.serial != 0 && t.serial <= f.header.limit &&
-		t.step < fr.MAX_STEPS && t.wave < t.serial && t.item < fr.MAX_ITEMS && (t.wave != 0 || t.item == 0)
+		t.step < fr.MAX_STEPS && t.wave < t.serial && t.item < rs.item_limit(f.header) && (t.wave != 0 || t.item == 0)
 }
 
 @(private)

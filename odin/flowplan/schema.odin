@@ -221,6 +221,7 @@ schema_edge :: proc(s: ^Schema, i: u32) -> bool {
 	if !fields(s,target,{"kind","targetStepId","joinStepId","fanoutDecl"},4,&f) ||
 	   !id_field(s,f.values[1]) || !id_field(s,f.values[2]) {return false}
 	wave := f.values[3]
+	if s.commands && s.tape[wave].kind == .Object && lookup_member(s,wave,"itemsFrom") != 0 {return schema_dynamic(s,wave)}
 	// The window key is only a member for an opted in noko-plan-1 source and the
 	// question key only for noko-plan-1. Otherwise each is an unknown key.
 	names := [4]string{"items","concurrency","",""}

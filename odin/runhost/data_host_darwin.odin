@@ -21,8 +21,9 @@ Data_Slot :: struct {
 	view:     fpl.Data_View, // lifetime: owned by s.admitted.handle, released after the pool is destroyed
 	join:     bool,
 	group:    string, // lifetime: owned by s.plan
-	items:    [fr.MAX_ITEMS]string, // lifetime: owned by s.plan
+	items:    [fr.MAX_DYNAMIC_ITEMS]string, // lifetime: into decoded of the same slot, or owned by s.plan
 	n_items:  int,
+	decoded:  [fr.MAX_RESULT_BYTES]u8, // a dynamic source result with its items decoded in place
 	source:   [fr.MAX_RESULT_BYTES]u8,
 	source_n: int,
 	limit:    int,
@@ -75,7 +76,9 @@ join_source :: proc(s: ^Session, ticket: fr.Ticket, slot: ^Data_Slot) -> bool {
 		key := rs.Key{identity = s.identity, ticket = r.ticket, attempt = r.attempt}
 		n, reason := result_reader(&s.result_ctx, key, r.output, slot.source[:])
 		slot.source_n = n
-		return reason == .None
+		if reason != .None {return false}
+		if !fr.plan_dynamic_source(plan, u32(source)) {return true}
+		return dynamic_join_items(slot, fr.plan_items_from(plan, u32(source)))
 	}
 	return false
 }

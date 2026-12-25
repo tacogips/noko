@@ -21,10 +21,13 @@ Header :: struct {
 	// and Prompt_Retry and refuses Replace_Reserve.
 	prompt_retry: bool,
 	// A run whose plan has a versioned step kind: command, sleep or data (journal
-	// header version 4; see flowrun.plan_versioned). The name is kept so that
-	// sibling slices do not conflict. It never combines with the monitored,
-	// prompt repair or stall modes.
+	// header version 4; see flowrun.plan_versioned), or a dynamic fan-out (header
+	// version 5). The name is kept so that sibling slices do not conflict. It
+	// never combines with the monitored, prompt repair or stall modes.
 	commands: bool,
+	// The plan fans out over items of a step result (journal header version 5,
+	// dynamic.odin). Only together with commands.
+	dynamic_items: bool,
 }
 
 // Replacement attempts a monitored run may add beyond one attempt per ticket.
@@ -64,7 +67,8 @@ header_valid :: proc "contextless" (h: Header) -> bool {
 	       h.deadline_ms > 0 && h.deadline_ms <= fr.MAX_DEADLINE_MS &&
 	       h.stall_ms <= fr.MAX_DEADLINE_MS && (!h.monitored || h.stall_ms != 0) &&
 	       (!h.prompt_retry || h.monitored) &&
-	       (!h.commands || !h.monitored && !h.prompt_retry && h.stall_ms == 0)
+	       (!h.commands || !h.monitored && !h.prompt_retry && h.stall_ms == 0) &&
+	       (!h.dynamic_items || h.commands)
 }
 
 // Shape checks alone confer no authority. The scheduler and the committed
@@ -78,7 +82,7 @@ worker_slot :: proc "contextless" (
 	   scheduler.live_n > fr.MAX_CONCURRENCY || len(entries) != int(scheduler.live_n) ||
 	   key.identity != h.identity || t.run_id != h.identity.run_id || key.attempt == 0 ||
 	   t.serial == 0 || t.serial > h.limit || t.serial > scheduler.used ||
-	   t.step >= fr.MAX_STEPS || t.wave >= t.serial || t.item >= fr.MAX_ITEMS ||
+	   t.step >= fr.MAX_STEPS || t.wave >= t.serial || t.item >= item_limit(h) ||
 	   (t.wave == 0 && t.item != 0) || !fr.sched_is_live(scheduler, t) {
 		return 0, false
 	}

@@ -44,6 +44,8 @@ Wave :: struct {
 	batch_start, batch_end: u32,
 	batch_open:             bool,
 	status:                 [MAX_ITEMS]Item,
+	dynamic_items:          bool, // dynamic_sched.odin; never uses batch_* or status
+	next, done:             u32, // dynamic waves only
 }
 
 Sched :: struct {
@@ -169,6 +171,7 @@ sched_issue :: proc "contextless" (s: ^Sched) -> (t: Ticket, ok: bool) {
 		return {}, false
 	}
 	w := &s.wave
+	if w.dynamic_items {return dynamic_issue(s)}
 	if w.batch_open {
 		idx, found := lowest_pending(w)
 		if !found {
@@ -227,6 +230,7 @@ sched_settle_success :: proc "contextless" (s: ^Sched, t: Ticket, r: Route) -> b
 		return true
 	}
 	w := &s.wave
+	if w.dynamic_items {dynamic_settled(s, t); return true}
 	remove_live(s, t)
 	w.status[t.item] = .Done
 	if all_done(w) {
