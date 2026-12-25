@@ -26,12 +26,12 @@ Directory :: struct {
 }
 
 @(private)
-read_end :: proc(source: Source) -> (d: Directory, ok: bool) {
-	if source.size < END_SIZE {return}
-	end_at := source.size - END_SIZE
+read_end :: proc(source: Source, comment: u64 = 0) -> (d: Directory, ok: bool) {
+	if source.size < END_SIZE || source.size - END_SIZE < comment {return}
+	end_at := source.size - END_SIZE - comment
 	record: [END_SIZE]u8
 	if !read_exact(source, end_at, record[:]) {return}
-	if get(record[:], 0, 4) != END_SIGNATURE || get(record[:], 4, 4) != 0 || get(record[:], 20, 2) != 0 {return}
+	if get(record[:], 0, 4) != END_SIGNATURE || get(record[:], 4, 4) != 0 || get(record[:], 20, 2) != comment {return}
 	count := get(record[:], 10, 2)
 	if get(record[:], 8, 2) != count {return}
 	d = {count, get(record[:], 16, 4), get(record[:], 12, 4)}
@@ -133,13 +133,20 @@ Consumer :: struct {
 extract :: proc(source: Source, e: Entry, to: Consumer) -> bool {
 	if e.directory {return false}
 	at := e.offset + LOCAL_SIZE + u64(len(e.name))
+	return expand(source, at, e.compressed, e.size, e.crc, to)
+}
+
+// Inflate one raw deflate stream that starts at `at`.
+@(private)
+expand :: proc(source: Source, at, compressed, size: u64, crc: u32, to: Consumer) -> bool {
+	at := at
 	stream: Z_Stream
 	if inflateInit2_(&stream, RAW_WINDOW_BITS, zlibVersion(), size_of(Z_Stream)) != Z_OK {return false}
 	defer inflateEnd(&stream)
 	input, output: [CHUNK]u8
-	left := e.compressed
+	left := compressed
 	produced: u64
-	crc: u32
+	seen: u32
 	for {
 		if stream.avail_in == 0 && left > 0 {
 			count := int(min(left, CHUNK))
@@ -155,11 +162,11 @@ extract :: proc(source: Source, e: Entry, to: Consumer) -> bool {
 		if status != Z_OK && status != Z_STREAM_END {return false}
 		count := CHUNK - int(stream.avail_out)
 		produced += u64(count)
-		if produced > e.size {return false}
-		crc = crc_update(crc, output[:count])
+		if produced > size {return false}
+		seen = crc_update(seen, output[:count])
 		if count > 0 && !to.consume(to.data, output[:count]) {return false}
 		if status == Z_STREAM_END {break}
 		if count == 0 && stream.avail_in == 0 && left == 0 {return false}
 	}
-	return stream.avail_in == 0 && left == 0 && produced == e.size && crc == e.crc
+	return stream.avail_in == 0 && left == 0 && produced == size && seen == crc
 }

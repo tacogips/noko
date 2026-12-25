@@ -10,6 +10,7 @@ import "core:slice"
 import "core:strings"
 import "core:sys/posix"
 import store "../../pkgstore"
+import reg "../../pkgregistry"
 import view "../../pkgview"
 
 @(private)
@@ -43,6 +44,7 @@ report :: proc(o: Options, command, verb_text: string, entries: []Entry) -> stri
 		item["name"] = json.String(e.name)
 		item["version"] = json.String(e.version)
 		item["digest"] = json.String(e.digest)
+		if e.revision != "" {item["revision"] = json.String(e.revision)}
 		append(&list, item)
 	}
 	root := make(json.Object)
@@ -82,7 +84,11 @@ installed_intact :: proc(w: ^Work, paths: Paths, e: Entry) -> bool {
 @(private)
 root_candidate :: proc(w: ^Work, o: Options, paths: Paths) -> (c: Candidate, err: string) {
 	if o.target == "" {return c, "expected one package source"}
-	if remote_source(o.target) {return c, "remote package sources are not available offline"}
+	if remote_source(o.target) {
+		source, ok := reg.parse_github(o.target)
+		if !ok {return c, "invalid GitHub package URL"}
+		return admit_github(w, source, "")
+	}
 	path := lexical(w.env.cwd, o.target)
 	_, found := path_kind(path)
 	configured := o.registry != "" || o.registry_url != "" || o.local_path != ""
@@ -96,8 +102,29 @@ root_candidate :: proc(w: ^Work, o: Options, paths: Paths) -> (c: Candidate, err
 	return candidate, ""
 }
 
+// What can be refused about a remote address before anything is downloaded.
 @(private)
-install :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
+remote_refusal :: proc(w: ^Work, o: Options, paths: Paths) -> string {
+	source, ok := reg.parse_github(o.target)
+	if !ok {return "invalid GitHub package URL"}
+	if journal_pending(paths) {return "package store has an interrupted transaction"}
+	lock, lock_problem := read_lockfile(paths.lock_root)
+	if lock_problem != "" {return lock_problem}
+	reference := reg.github_reference(source)
+	for e in lock.entries {
+		if e.source_kind == KIND_GITHUB && e.reference == reference && !o.overwrite {
+			return fmt.aprintf("package %s is already installed; use --overwrite", e.name)
+		}
+	}
+	return ""
+}
+
+// command names the verb in the report: "install" or "checkout".
+@(private)
+install :: proc(w: ^Work, o: Options, paths: Paths, command: string) -> Result {
+	if remote_source(o.target) {
+		if refused := remote_refusal(w, o, paths); refused != "" {return refuse(refused)}
+	}
 	root, problem := root_candidate(w, o, paths)
 	if problem != "" {return refuse(problem)}
 	if journal_pending(paths) {return refuse("package store has an interrupted transaction")}
@@ -155,18 +182,28 @@ install :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	upserts := make([dynamic]Upsert)
 	entries := make([dynamic]Entry)
 	for c in acquired {
-		e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies)
+		e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch)
 		append(&upserts, Upsert{c, e})
 		append(&entries, e)
 	}
 	if failed := commit(w, paths, {before = lock, upserts = upserts[:]}); failed != "" {return refuse(failed)}
-	return {out = report(o, "install", "installed", entries[:]), warning = sync_after(w, paths)}
+	return {out = report(o, command, "installed", entries[:]), warning = sync_after(w, paths)}
+}
+
+// Whether typed names the locked source of e.
+@(private)
+names_source :: proc(w: ^Work, e: Entry, typed: string) -> bool {
+	if e.source_kind == KIND_GITHUB {
+		source, ok := reg.parse_github(typed)
+		return ok && reg.github_reference(source) == e.reference
+	}
+	return lexical(w.env.cwd, typed) == e.reference
 }
 
 // Whether the pin selectors of this command agree with the locked source.
 @(private)
 selectors_agree :: proc(w: ^Work, o: Options, paths: Paths, e: Entry) -> bool {
-	if o.source != "" && lexical(w.env.cwd, o.source) != e.reference {return false}
+	if o.source != "" && !names_source(w, e, o.source) {return false}
 	if o.registry != "" && o.registry != e.registry {return false}
 	if o.local_path != "" && !within(lexical(w.env.cwd, o.local_path), e.reference) {return false}
 	if o.registry_url != "" {
@@ -181,9 +218,10 @@ selectors_agree :: proc(w: ^Work, o: Options, paths: Paths, e: Entry) -> bool {
 	return true
 }
 
-// Acquire the locked source of one entry again.
+// Acquire the locked source of one entry again. pinned asks for the locked
+// commit of a GitHub source; otherwise the newest commit of its branch.
 @(private)
-reacquire :: proc(w: ^Work, paths: Paths, e: Entry) -> (c: Candidate, err: string) {
+reacquire :: proc(w: ^Work, paths: Paths, e: Entry, pinned: bool) -> (c: Candidate, err: string) {
 	switch e.source_kind {
 	case KIND_SOURCE, KIND_REGISTRY:
 		c, err = admit_directory(w, e.reference, e.source_kind, e.reference)
@@ -198,8 +236,15 @@ reacquire :: proc(w: ^Work, paths: Paths, e: Entry) -> (c: Candidate, err: strin
 		defer close_fd(parent)
 		if !copy_into(join(paths.store_root, view.installed_key(e.name)), parent, "tree") {return c, "installed package is unavailable"}
 		c, err = admit_directory(w, join(stage, "tree"), e.source_kind, e.reference)
+	case KIND_GITHUB:
+		source, ok := reg.parse_github(e.reference)
+		if !ok {return c, "invalid GitHub package URL"}
+		if pinned && (!reg.valid_revision(e.revision) || reg.github_reference(source) != e.reference) {
+			return c, fmt.aprintf("package ci lock mismatch for %s", e.name)
+		}
+		c, err = admit_github(w, source, e.revision if pinned else "")
 	case:
-		return c, "GitHub package sources are not available offline"
+		return c, "unsupported package source"
 	}
 	c.registry = e.registry
 	return c, err
@@ -212,17 +257,29 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 	if lock_problem != "" {return refuse(lock_problem)}
 	if !lock.present {return refuse("missing lockfile")}
 
+	// The one package asked for, "" for all of them.
+	target := o.target
+	if target == "" && o.source != "" {
+		matches := 0
+		for e in lock.entries {
+			if names_source(w, e, o.source) {
+				matches += 1
+				target = e.name
+			}
+		}
+		if matches != 1 {return refuse("locked source does not uniquely match the lockfile")}
+	}
 	selected := make([dynamic]Entry)
-	if o.target == "" {
+	if target == "" {
 		append(&selected, ..lock.entries)
 	} else {
-		first, found := find_entry(lock, o.target)
-		if !found {return refuse(fmt.aprintf("package %s is not installed", o.target))}
+		first, found := find_entry(lock, target)
+		if !found {return refuse(fmt.aprintf("package %s is not installed", target))}
 		append(&selected, first)
 		if with_dependencies {
 			nodes := make([]store.Node, len(lock.entries))
 			for e, i in lock.entries {nodes[i] = {e.name, e.dependencies}}
-			order, reason := store.dependency_order(nodes, o.target)
+			order, reason := store.dependency_order(nodes, target)
 			if reason != .None {return refuse("missing dependency in lockfile")}
 			clear(&selected)
 			for name in order {
@@ -232,14 +289,21 @@ ci :: proc(w: ^Work, o: Options, paths: Paths, with_dependencies: bool) -> Resul
 		}
 	}
 
+	// The selectors describe the requested package only: a dependency has its own
+	// source and registry. Without one they describe every entry. All of them are
+	// checked before anything is downloaded.
+	for e in selected {
+		if target != "" && e.name != target {continue}
+		if !selectors_agree(w, o, paths, e) {return refuse(fmt.aprintf("package ci lock mismatch for %s", e.name))}
+	}
+
 	upserts := make([dynamic]Upsert)
 	for e in selected {
 		mismatch := fmt.aprintf("package ci lock mismatch for %s", e.name)
-		if !selectors_agree(w, o, paths, e) {return refuse(mismatch)}
-		c, problem := reacquire(w, paths, e)
+		c, problem := reacquire(w, paths, e, true)
 		if problem != "" {return refuse(problem)}
-		locked := store.Pin{e.name, e.version, e.digest, e.source_kind, e.reference}
-		observed := store.Pin{c.name, c.version, c.digest, c.source_kind, c.reference}
+		locked := store.Pin{e.name, e.version, e.digest, e.source_kind, e.reference, e.revision}
+		observed := store.Pin{c.name, c.version, c.digest, c.source_kind, c.reference, c.revision}
 		outcome, _ := store.decide({verb = .Ci, lock_valid = true, installed = true, pin_matches = store.pin_matches(locked, observed)})
 		if outcome != .Committed {return refuse(mismatch)}
 		append(&upserts, Upsert{c, e})
@@ -254,9 +318,29 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	pending := journal_pending(paths)
 	lock, lock_problem := read_lockfile(paths.lock_root)
 	if lock_problem != "" {return refuse(lock_problem)}
-	old, installed := find_entry(lock, o.target)
+	old: Entry
+	installed := false
+	remote := remote_source(o.target)
+	if remote {
+		source, ok := reg.parse_github(o.target)
+		if !ok {return refuse("invalid GitHub package URL")}
+		reference := reg.github_reference(source)
+		for e in lock.entries {
+			if e.source_kind != KIND_GITHUB {continue}
+			locked_source, parsed := reg.parse_github(e.reference)
+			if parsed && reg.github_reference(locked_source) == reference {
+				old, installed = e, true
+				break
+			}
+		}
+	} else {
+		old, installed = find_entry(lock, o.target)
+	}
 	if pending {return refuse("package store has an interrupted transaction")}
-	if !installed {return refuse(fmt.aprintf("package %s is not installed", o.target))}
+	if !installed {
+		if remote {return refuse("package URL is not installed")}
+		return refuse(fmt.aprintf("package %s is not installed", o.target))
+	}
 
 	// A local registry update looks the name up again when a root is named.
 	c: Candidate
@@ -267,7 +351,7 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		c = found
 	} else {
 		problem: string
-		c, problem = reacquire(w, paths, old)
+		c, problem = reacquire(w, paths, old, false)
 		if problem != "" {return refuse(problem)}
 	}
 	if c.name != old.name {return refuse("package source now holds another package")}
@@ -277,7 +361,7 @@ update :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 		if !locked || !installed_intact(w, paths, e) {present = false}
 	}
 	outcome, _ := store.decide({verb = .Update, lock_valid = true, installed = true, dependencies_present = present, dry_run = o.dry_run})
-	e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies)
+	e := new_entry(c.name, c.version, c.digest, c.registry, c.source_kind, c.reference, c.dependencies, c.revision, c.branch)
 	#partial switch outcome {
 	case .Planned:
 		return {out = report(o, "update", "would update", {e})}
@@ -321,7 +405,6 @@ destination_allowed :: proc(env: Env, paths: Paths, destination: string) -> bool
 @(private)
 checkout :: proc(w: ^Work, o: Options, paths: Paths) -> Result {
 	if o.target == "" {return refuse("expected one package name")}
-	if remote_source(o.target) {return refuse("GitHub checkout is not available offline")}
 	lock, lock_problem := read_lockfile(paths.lock_root)
 	if lock_problem != "" {return refuse(lock_problem)}
 	e, installed := find_entry(lock, o.target)
@@ -471,12 +554,20 @@ dispatch :: proc(w: ^Work, o: Options) -> (code: int, out, err: string) {
 			}
 			result = ci(w, replay, paths, !o.no_dependencies)
 		} else {
-			result = install(w, o, paths)
+			result = install(w, o, paths, "install")
 		}
 	case .Ci: result = ci(w, o, paths, false)
 	case .Update: result = update(w, o, paths)
 	case .Remove: result = remove(w, o, paths)
-	case .Checkout: result = checkout(w, o, paths)
+	case .Checkout:
+		// An address is installed; a name is copied out of the store.
+		if !remote_source(o.target) {
+			result = checkout(w, o, paths)
+		} else if o.destination != "" {
+			result = refuse("--destination needs the name of an installed package")
+		} else {
+			result = install(w, o, paths, "checkout")
+		}
 	case .Run, .Temp_Run:
 		status, problem := execute_run(w, o, paths)
 		if problem != "" {return status, "", fmt.aprintf("package: %s\n", problem)}

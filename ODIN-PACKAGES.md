@@ -63,3 +63,9 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+`odin/connectors/github` downloads one public repository snapshot over that
+transport, with no credential. `pkgregistry` holds the address grammar,
+`pkgarchive` reads the `git archive` ZIP file, and `pkgstore/local` takes the
+download as an injected service, so it links no TLS
+(`docs/migration/noko-package-github.md`, `mise run verify:package-github`).

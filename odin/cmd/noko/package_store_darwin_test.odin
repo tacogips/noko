@@ -20,6 +20,9 @@ package_store_parsing_refuses_before_any_effect :: proc(t: ^testing.T) {
 		{"install"},
 		{"install", "a", "--source", "b"},
 		{"install", "a", "b"},
+		{"install", "https://github.com/o/r", "--source", "b"},
+		{"checkout", "https://github.com/o/r", "https://github.com/o/s"},
+		{"update", "https://github.com/o/r", "--overwrite"},
 		{"remove"},
 		{"remove", "a", "--overwrite"},
 		{"sync", "a"},
@@ -42,6 +45,10 @@ package_store_parsing_keeps_selectors_and_grants :: proc(t: ^testing.T) {
 	testing.expect_value(t, usage, "")
 	testing.expect(t, install.options.target == "dir" && install.options.source == "" && install.options.locked)
 	testing.expect_value(t, install.options.local_path, "r")
+	for verb in ([]string{"install", "checkout", "update"}) {
+		command, problem := package_store_parse({verb, "https://github.com/o/r/tree/main/pkg"}, context.temp_allocator)
+		testing.expect(t, problem == "" && command.options.target == "https://github.com/o/r/tree/main/pkg")
+	}
 	ci, ci_usage := package_store_parse({"ci", "name", "--source", "dir"}, context.temp_allocator)
 	testing.expect(t, ci_usage == "" && ci.options.target == "name" && ci.options.source == "dir")
 	run, run_usage := package_store_parse({"run", "name", "--authorize-launch", "--claude", "/c", "--working-dir", "w"}, context.temp_allocator)

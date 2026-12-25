@@ -1,8 +1,11 @@
 #+build darwin
-// Offline package acquisition: directories, archives and local registry roots.
-// Every candidate is admitted by the injected package service before use.
+// Package acquisition: directories, archives, local registry roots and GitHub
+// snapshots. This package opens no connection: the snapshot download is an
+// injected service. Every candidate is admitted by the injected package service
+// before use.
 package pkgstore_local
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:slice"
 import "core:strings"
@@ -26,6 +29,13 @@ Candidate :: struct {
 	tree:                      string, // directory holding the validated files
 	source_kind, reference:    string,
 	registry:                  string,
+	revision, branch:          string, // of a GitHub source, "" otherwise
+}
+
+// A snapshot of one exact commit that this command already downloaded.
+@(private)
+Fetched :: struct {
+	owner, repository, revision, path: string,
 }
 
 // Private staging folders removed when the command ends.
@@ -34,6 +44,7 @@ Work :: struct {
 	env:      Env,
 	services: Services,
 	stages:   [dynamic]string,
+	fetched:  [dynamic]Fetched,
 }
 
 @(private)
@@ -168,17 +179,31 @@ archive_write :: proc(data: rawptr, chunk: []u8) -> bool {
 	return write_all((^Archive_File)(data).fd, chunk)
 }
 
+// Creates the folder name below root with its parents. An existing folder is fine.
+@(private)
+make_directory :: proc(root, name: string) -> bool {
+	dir, found := open_dir(join(root, name), true)
+	if found != .Found {return false}
+	close_fd(dir)
+	return true
+}
+
+// Creates the parents and a new private file below root. -1 on failure, also
+// when the file already exists.
+@(private)
+open_output :: proc(root, name: string, executable: bool) -> i32 {
+	parent, leaf := parent_of(join(root, name))
+	dir, found := open_dir(parent, true)
+	if found != .Found {return -1}
+	defer close_fd(dir)
+	mode: u16 = 0o700 if executable else 0o600
+	return i32(posix.openat(posix.FD(dir), cstr(leaf), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+}
+
 @(private)
 extract_entry :: proc(root: string, source: zip.Source, e: zip.Entry) -> bool {
-	full := join(root, e.name)
-	parent, leaf := parent_of(full)
-	if e.directory {parent = full}
-	dir, found := open_dir(parent, true)
-	if found != .Found {return false}
-	defer close_fd(dir)
-	if e.directory {return true}
-	mode: u16 = 0o700 if e.mode & 0o100 != 0 else 0o600
-	fd := i32(posix.openat(posix.FD(dir), cstr(leaf), {.CREAT, .EXCL, .WRONLY, .NOFOLLOW, .CLOEXEC}, private_mode(mode)))
+	if e.directory {return make_directory(root, e.name)}
+	fd := open_output(root, e.name, e.mode & 0o100 != 0)
 	if fd < 0 {return false}
 	defer close_fd(fd)
 	output := Archive_File{fd}
@@ -329,4 +354,71 @@ discover :: proc(w: ^Work, roots: []Registry_Root, name: string) -> (c: Candidat
 		}
 	}
 	return c, false, ""
+}
+
+// The snapshot file of source at revision, "" for the newest commit of its
+// branch. A pinned commit is downloaded once per command.
+@(private)
+github_archive :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (path, err: string) {
+	if revision != "" {
+		for f in w.fetched {
+			if f.owner == source.owner && f.repository == source.repository && f.revision == revision {return f.path, ""}
+		}
+	}
+	stage, made := new_stage(w)
+	if !made {return "", "cannot create package staging"}
+	target := join(stage, "source.zip")
+	if problem := w.services.github(w.services.ctx, source, revision, target); problem != "" {return "", problem}
+	// lifetime: the strings live in the arena of run, like w itself.
+	if revision != "" {append(&w.fetched, Fetched{source.owner, source.repository, revision, target})}
+	return target, ""
+}
+
+// Extracts the package folder of one snapshot and admits it. The commit is the
+// one the snapshot names; the caller compares it with a locked one.
+@(private)
+admit_github :: proc(w: ^Work, source: reg.Github_Source, revision: string) -> (c: Candidate, err: string) {
+	bad := "invalid GitHub archive"
+	unsafe_directory := "unsafe or missing package directory"
+	if w.services.github == nil {return c, "GitHub package sources are not available"}
+	path, problem := github_archive(w, source, revision)
+	if problem != "" {return c, problem}
+	fd := i32(posix.open(cstr(path), {.NOFOLLOW, .CLOEXEC, .NONBLOCK}))
+	if fd < 0 {return c, bad}
+	defer close_fd(fd)
+	s: posix.stat_t
+	if posix.fstat(posix.FD(fd), &s) != .OK || !is_reg(meta_of(s)) {return c, bad}
+	file := Archive_File{fd}
+	snapshot := zip.Source{&file, archive_read, meta_of(s).size}
+	archive, status := zip.read_git_archive(snapshot, source.path, ENTRY_LIMIT, context.allocator, runtime.heap_allocator())
+	#partial switch status {
+	case .Ok:
+	case .Unsafe: return c, unsafe_directory
+	case .Too_Large: return c, "package is too large"
+	case: return c, bad
+	}
+	if len(archive.entries) == 0 {return c, unsafe_directory}
+	stage, made := new_stage(w)
+	if !made {return c, "cannot create package staging"}
+	tree := join(stage, "tree")
+	if !make_directory(stage, "tree") {return c, "cannot create package staging"}
+	total: u64
+	for e in archive.entries {
+		if !view.safe_inventory_path(e.name) || strings.count(e.name, "/") >= DEPTH_LIMIT {return c, unsafe_directory}
+		if e.size > FILE_LIMIT || TOTAL_LIMIT - total < e.size {return c, "package is too large"}
+		total += e.size
+		if e.directory {
+			if !make_directory(tree, e.name) {return c, bad}
+			continue
+		}
+		target := open_output(tree, e.name, e.executable)
+		if target < 0 {return c, bad}
+		output := Archive_File{target}
+		written := zip.extract_git(snapshot, e, {&output, archive_write})
+		close_fd(target)
+		if !written {return c, bad}
+	}
+	c, err = admit_directory(w, tree, KIND_GITHUB, reg.github_reference(source))
+	c.revision, c.branch = archive.revision, source.branch
+	return c, err
 }

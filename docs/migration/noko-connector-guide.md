@@ -136,3 +136,6 @@ Only Google has a sign-in and commands to list and revoke accounts. The shipped
 `noko gmail` still refuses every read: it does not call `google.lease` yet (N34),
 and there is no Docs or Calendar connector (N36, N38). Linux and Windows report
 `Unsupported`.
+
+GitHub is anonymous: `connectors/github` sends no credential, so `noko package`
+reaches public repositories only.

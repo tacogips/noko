@@ -29,6 +29,8 @@ ROUTES = (("package",), ("workflow", "package"))
 HINT = "package: package store not synced to database; run 'noko package sync'\n"
 FORMAT = "noko-pkg-sha256-v1"
 URL = "https://github.com/owner/repo"
+# Outside the GitHub grammar: the shipped binary must never reach the network here.
+BAD_URL = "https://github.com/owner/repo/tree/main"
 
 
 def literal(workflow_id, text="go"):
@@ -135,7 +137,7 @@ def install(host):
     write(registry / "registry-index.json", compact(
         {"packages": [{"name": "app", "directory": "app"}, {"name": "lib", "directory": "lib"}]}))
     host.refused("missing dependency: lib", "install", str(registry / "app"))
-    host.refused("remote package sources are not available offline", "install", URL)
+    host.refused("invalid GitHub package URL", "install", BAD_URL)
     host.ok("install", "app", "--registry-local-path", str(registry),
             out=f"installed lib 1.0.0 {lib}\ninstalled app 1.0.0 {app}\n")
     # The existing list verb admits the lockfile, receipts and trees.
@@ -277,7 +279,7 @@ def copies_and_removal(host):
     check(not (copy / "local.txt").exists(), "overwrite replaces the destination")
     check(host.state() == before, "checkout does not touch the store")
     host.refused("unsafe checkout destination", "checkout", "app", "--destination", str(host.store / "x"))
-    host.refused("GitHub checkout is not available offline", "checkout", URL)
+    host.refused("invalid GitHub package URL", "checkout", BAD_URL)
     shutil.rmtree(copy)
 
     host.refused("package lib is required by another installed package", "remove", "lib")

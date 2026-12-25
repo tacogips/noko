@@ -64,3 +64,32 @@ checkout_destinations_never_reach_the_store :: proc(t: ^testing.T) {
 	testing.expect_value(t, lexical("/w/p", "a/./b/../c"), "/w/p/a/c")
 	testing.expect(t, within("/a", "/a/b") && !within("/a", "/ab"))
 }
+
+@(test)
+github_entries_record_branch_and_revision :: proc(t: ^testing.T) {
+	arena: vmem.Arena
+	testing.expect(t, vmem.arena_init_growing(&arena) == nil)
+	defer vmem.arena_destroy(&arena)
+	context.allocator = vmem.arena_allocator(&arena)
+	revision :: "0123456789012345678901234567890123456789"
+	reference :: "https://github.com/owner/repo.git/tree/main/pkg/sub"
+	entry := new_entry("tool", "1.0.0", DIGEST, "", KIND_GITHUB, reference, {}, revision, "main")
+	expected := `{"branch":"main","dependencies":[],"integrity":{"algorithm":"sha256","digest":"` + DIGEST + `","format":"noko-pkg-sha256-v1"},"kind":"workflow","name":"tool","plugins":[],"source":{"gitRevision":"` + revision + `","kind":"GitHub","reference":"` + reference + `"},"version":"1.0.0"}`
+	testing.expect_value(t, canonical(entry.raw), expected)
+
+	read, good := lock_entry("tool", entry.raw)
+	testing.expect(t, good)
+	testing.expect_value(t, read.revision, revision)
+	testing.expect_value(t, read.branch, "main")
+
+	plain := new_entry("tool", "1.0.0", DIGEST, "", KIND_SOURCE, "/s", {})
+	_, has_branch := plain.raw["branch"]
+	_, has_revision := object_member(plain.raw, "source")["gitRevision"]
+	testing.expect(t, !has_branch && !has_revision)
+
+	w := Work{env = Env{cwd = "/w"}}
+	testing.expect(t, names_source(&w, read, "https://github.com/owner/repo/tree/main/pkg/sub"))
+	testing.expect(t, names_source(&w, read, reference))
+	testing.expect(t, !names_source(&w, read, "https://github.com/owner/repo/tree/dev/pkg/sub"))
+	testing.expect(t, !names_source(&w, read, "/s"))
+}

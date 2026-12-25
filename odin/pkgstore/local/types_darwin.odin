@@ -6,6 +6,7 @@
 package pkgstore_local
 
 import store "../../pkgstore"
+import reg "../../pkgregistry"
 
 // Parsed command input. Every string is borrowed for the call.
 Options :: struct {
@@ -36,12 +37,17 @@ Validated :: struct {
 	name, version, digest: string,
 }
 
-// The existing validated package service. A non-empty string is a refusal.
-// Results are allocated with the allocator current at the call.
+// The existing validated package service and the GitHub download. A non-empty
+// string is a refusal. Results are allocated with the allocator current at the
+// call.
 Services :: struct {
 	ctx:          rawptr,
 	validate:     proc(ctx: rawptr, path: string) -> (Validated, string),
 	verify_scope: proc(ctx: rawptr, scope: string) -> string,
+	// Writes one repository snapshot to the new file path. revision "" follows
+	// the branch of source. "" means the file is complete. nil means GitHub
+	// sources are unavailable. source borrows for the call.
+	github:       proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string,
 }
 
 // Both streams are owned by the allocator given to run.

@@ -66,10 +66,11 @@ sync_generation_never_decreases :: proc(t: ^testing.T) {
 
 @(test)
 pins_compare_every_field :: proc(t: ^testing.T) {
-	locked := Pin{"a", "1", "sha256:x", "Source", "/p"}
+	locked := Pin{"a", "1", "sha256:x", "Source", "/p", ""}
 	testing.expect(t, pin_matches(locked, locked))
-	for other in ([]Pin{{"b", "1", "sha256:x", "Source", "/p"}, {"a", "2", "sha256:x", "Source", "/p"},
-		{"a", "1", "sha256:y", "Source", "/p"}, {"a", "1", "sha256:x", "Archive", "/p"}, {"a", "1", "sha256:x", "Source", "/q"}}) {
+	for other in ([]Pin{{"b", "1", "sha256:x", "Source", "/p", ""}, {"a", "2", "sha256:x", "Source", "/p", ""},
+		{"a", "1", "sha256:y", "Source", "/p", ""}, {"a", "1", "sha256:x", "Archive", "/p", ""}, {"a", "1", "sha256:x", "Source", "/q", ""},
+		{"a", "1", "sha256:x", "Source", "/p", "0123"}}) {
 		testing.expect(t, !pin_matches(locked, other))
 	}
 }

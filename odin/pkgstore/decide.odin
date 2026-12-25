@@ -9,6 +9,7 @@ package pkgstore
 MUTANT :: #config(PKGSTORE_MUTANT, "")
 MUTANT_STALE_PIN :: "stale_pin"
 MUTANT_UNSYNCED_RUN :: "unsynced_run"
+MUTANT_ANY_REVISION :: "any_revision"
 
 Verb :: enum u8 {
 	Install,
@@ -105,11 +106,16 @@ Pin :: struct {
 	name, version, digest: string,
 	source_kind:           string,
 	reference:             string,
+	revision:              string, // the commit of a GitHub source, "" otherwise
 }
 
 pin_matches :: proc(locked, observed: Pin) -> bool {
 	when MUTANT == MUTANT_STALE_PIN {
 		return true
+	} else when MUTANT == MUTANT_ANY_REVISION {
+		a, b := locked, observed
+		a.revision, b.revision = "", ""
+		return a == b
 	} else {
 		return locked == observed
 	}

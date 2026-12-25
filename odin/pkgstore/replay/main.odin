@@ -120,7 +120,7 @@ apply_step :: proc(s: ^Replay_State, a: Action) -> bool {
 	if !known {return false}
 	lock_digest := digest_text(s.lock_digest)
 	state := store.Sync_State{s.synced != 0, digest_text(s.synced), i64(s.generation)}
-	locked := store.Pin{"name", "1", lock_digest, "Source", "/source"}
+	locked := store.Pin{"name", "1", lock_digest, "Source", "/source", ""}
 	observed := locked
 	if !a.pin {observed.digest = "other"}
 	outcome, reason := store.decide({
