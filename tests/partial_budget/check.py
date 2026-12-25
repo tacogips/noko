@@ -18,6 +18,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / 'odin' / 'partialbudget'
@@ -154,7 +156,7 @@ def main():
              'proof file has no sorry, native_decide or axiom')
 
         # Pure and native tests in both builds.
-        for mode in ('none', 'speed'):
+        for mode in check_modes.select(('none', 'speed')):
             note(passed(odin_test(f'pure-{mode}', PKG, mode), 9), f'pure tests {mode}')
             result = odin_test(f'native-{mode}', ROOT / 'odin' / 'runhost', mode, NATIVE_TESTS,
                                cwd=fixture('native'))
@@ -191,7 +193,7 @@ def main():
 
         # Replay through production.
         names = [str(traces[n]) for n in DIRECTED if n in traces]
-        for mode, extra in (('debug', []), ('speed', ['-o:speed'])):
+        for mode, extra in check_modes.select((('debug', check_modes.plain()), ('speed', ['-o:speed']))):
             binary = scratch / f'replay-{mode}'
             built = run(f'replay-build-{mode}', ['mise', 'exec', '--', 'odin', 'build', str(PKG / 'replay'),
                                                  '-vet', *extra, '-out:' + str(binary)])
@@ -225,7 +227,7 @@ def main():
                 continue
             source.write_text(original.replace(anchor, mutant))
             binary = scratch / f'mutant-{name}'
-            build = ['mise', 'exec', '--', 'odin', 'build', str(tree / 'odin' / 'partialbudget' / 'replay'),
+            build = ['mise', 'exec', '--', 'odin', 'build', str(tree / 'odin' / 'partialbudget' / 'replay'), *check_modes.plain(),
                      '-vet', '-out:' + str(binary)]
             if not note(run(f'control-{name}-build', build).returncode == 0, f'control {name}: mutant compiles'):
                 continue
@@ -253,7 +255,7 @@ def main():
                  f'control {name}: mutant compiles and fails {test}')
 
         # Public imports and the private seam.
-        for mode in ('none', 'speed'):
+        for mode in check_modes.select(('none', 'speed')):
             binary = scratch / f'consumer-{mode}'
             built = run(f'consumer-build-{mode}', [
                 'mise', 'exec', '--', 'odin', 'build', 'tests/partial_budget/consumer', '-vet',

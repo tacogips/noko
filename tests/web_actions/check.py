@@ -17,13 +17,15 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = "odin/webactions/model.qnt"
 PROOF = "odin/webactions/proofs/Bound.lean"
 REPLAY = "tests/web_actions/replay"
-MODES = {"debug": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"debug": "-debug", "speed": "-o:speed"})
 SEED = "12345"
 TESTS = {
     "webactions": ["routes_match_only_the_six_shapes", "bodies_need_exact_string_members",
@@ -97,7 +99,7 @@ def main():
     deps("consumer", "tests/web_actions/consumer", require=["odin/webactions"], forbid=["odin/webhost", "vendor"])
     deps("replay", REPLAY, require=["odin/webactions"], forbid=["odin/webhost", "vendor"])
 
-    refused = run("private-probe", ["odin", "build", "tests/web_actions/probe_private", "-vet",
+    refused = run("private-probe", ["odin", "build", "tests/web_actions/probe_private", *check_modes.plain(), "-vet",
                                     "-max-error-count:20", f"-out:{work}/probe-private"], fails=True)
     for name, package in (("take", "webactions"), ("read_string", "webactions"), ("accept", "webactions"),
                           ("select_write", "webhost"), ("dispatch_write", "webhost"),
@@ -147,7 +149,7 @@ def main():
         sys.exit("seeded traces are missing")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses, *samples])
     vectors = [",".join(row) for row in re.findall(r"^#guard versionFits (\d+) (\d+) == (true|false)$",
                                                   (ROOT / PROOF).read_text(), re.M)]
@@ -187,12 +189,12 @@ def main():
             sys.exit(f"mutant {name} no longer names one production decision")
         (package / "transition.odin").write_text(source.replace(old, new))
         binary = work / f"replay-{name}"
-        run(f"mutant-build-{name}", ["odin", "build", tree / REPLAY, f"-out:{binary}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / REPLAY, *check_modes.plain(), f"-out:{binary}"])
         if "MISMATCH" not in run(f"mutant-{name}", [binary, traces / f"{witness}_run.itf.json"], fails=True):
             sys.exit(f"mutant {name} failed without a divergence")
 
     oracle = work / "oracle"
-    run("oracle-build", ["odin", "build", "tests/web_actions/oracle", "-vet", f"-out:{oracle}"])
+    run("oracle-build", ["odin", "build", "tests/web_actions/oracle", *check_modes.plain(), "-vet", f"-out:{oracle}"])
     binaries = []
     for mode, option in MODES.items():
         (work / mode).mkdir()

@@ -11,6 +11,8 @@ import importlib.util
 from pathlib import Path
 import re
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path("tests/graphql_public_catalog")
@@ -92,19 +94,19 @@ def model():
                               f"-out:{binary}"])
         return binary
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = build(f"replay-{mode}", f"-o:{mode}")
         out = run(f"replay-run-{mode}", [binary, *named, *random])
         require("leaks=0 bad_frees=0" in out, f"replay {mode} did not report clean memory")
     for mutant, witness, step in MUTANTS:
-        binary = build(f"mutant-{mutant}", f"-define:PUBLIC_CATALOG_MUTANT={mutant}")
+        binary = build(f"mutant-{mutant}", *check_modes.plain(), f"-define:PUBLIC_CATALOG_MUTANT={mutant}")
         out = run(f"mutant-run-{mutant}", [binary, traces / f"{witness}.itf.json"], expect=(1,))
         require(re.search(rf"step {step} action \w+ kind STATE_MISMATCH", out),
                 f"mutant {mutant} did not diverge at step {step} of {witness}")
 
 
 def main():
-    require(len(sys.argv) == 3, "usage: check.py DEBUG_NOKO SPEED_NOKO")
+    require(len(sys.argv) in (2, 3), "usage: check.py DEBUG_NOKO [SPEED_NOKO]")
     boundaries()
     proof()
     model()

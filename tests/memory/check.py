@@ -21,6 +21,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memory"
@@ -138,7 +140,7 @@ def main():
 
     # Unit tests of the decision layer and the CLI parser, checked and speed.
     unit_tmp = private("unit-tmp")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for label, package in (("memory", PKG), ("cli", CLI)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"],
@@ -151,7 +153,7 @@ def main():
                    env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
     # The store on real private files: bad memory is fatal, with and without fault barriers.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for faults in ("false", "true"):
             run(f"store-{mode}-faults-{faults}", ["odin", "test", STORE, "-vet", f"-o:{mode}", f"-define:MEMORY_FAULTS={faults}",
                                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -159,7 +161,7 @@ def main():
                 env={"TMPDIR": str(unit_tmp)})
 
     # External public consumer on real files, debug and speed builds.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"consumer-{mode}"
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,memory,store",
                                        f"-o:{mode}", *extra, f"-out:{binary}"])
@@ -194,12 +196,12 @@ def main():
     # Replay through the production decision; clean first, then each control.
     clean = work / "replay-clean"
     env = {"RAVEN_RUN_DIR": str(private("replay-scratch"))}
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env=env)
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
         # No vet here, a seeded defect may leave a helper unused. Clean builds keep vet.
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", check_modes.tool(),
                                          f"-define:MEMORY_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -224,8 +226,8 @@ def main():
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli"
     harness = work / "harness"
-    run("harness-build", ["odin", "build", TESTS / "harness", "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}"])
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    run("harness-build", ["odin", "build", TESTS / "harness", *check_modes.plain(), "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}"])
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                     f"-o:{mode}", *extra, f"-out:{binary}"])

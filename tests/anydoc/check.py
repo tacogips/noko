@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/anydoc"
@@ -145,7 +147,7 @@ def main():
     run("lean-broken-proof", [ROOT / ".raven/raven", "lean", "prove", false_copy], expect_fail=True)
 
     # ---- unit tests of the pure package, both modes, bad memory fatal ------------------------
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("pure-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}",
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                              f"-out:{work}/pure-{mode}"])
@@ -156,16 +158,16 @@ def main():
 
     # ---- in-package seams of the local adapter: page writer, bounded allocator, reader codes --------
     # (@(test) procedures in _test.odin files; the production closure above forbids them.)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("local-" + mode, ["odin", "test", LOCAL, "-vet", "-vet-packages:anydoc,anydoc_local,local", f"-o:{mode}",
                               "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                               f"-out:{work}/local-{mode}"])
 
     # ---- compiled consumer on real private files -----------------------------------------------
-    flavors = (("none", ["-debug"], []), ("speed", [], []),
-               ("hooks", [], ["-define:ANYDOC_HOOKS=true"]))
+    flavors = check_modes.select((("none", ["-debug"], []), ("speed", [], []),
+               ("hooks", [], ["-define:ANYDOC_HOOKS=true"])))
     for label, extra, defines in flavors:
-        mode = "none" if label == "none" else "speed"
+        mode = label if label == "none" else check_modes.last()
         binary = work / ("consumer-" + label)
         run("consumer-build-" + label, ["odin", "build", TESTS / "consumer", "-vet",
                                         "-vet-packages:main,anydoc,local", f"-o:{mode}", *extra, *defines,
@@ -176,7 +178,7 @@ def main():
     # The same real files with the seeded permission defect must be caught by the consumer.
     mutant_bin = work / "consumer-mutant"
     run("consumer-build-group_ok", ["odin", "build", TESTS / "consumer", "-vet", "-vet-packages:main,anydoc,local",
-                                    "-o:speed", "-define:ANYDOC_MUTANT=group_ok", f"-out:{mutant_bin}"])
+                                    check_modes.tool(), "-define:ANYDOC_MUTANT=group_ok", f"-out:{mutant_bin}"])
     private, public = prepare(work, "mutant", fixtures)
     text = run("consumer-run-group_ok", [mutant_bin, private, public, TESTS], expect_fail=True)
     require("public.csv" in text, "the permission defect was not caught on public.csv")
@@ -191,7 +193,7 @@ def main():
     data[data.index(b"alpha")] ^= 0x01
     golden.write_bytes(bytes(data))
     private, public = prepare(work, "golden", fixtures)
-    text = run("consumer-run-golden-mutation", [work / "consumer-speed", private, public, shadow], expect_fail=True)
+    text = run("consumer-run-golden-mutation", [work / f"consumer-{check_modes.last()}", private, public, shadow], expect_fail=True)
     require("basic.csv" in text, "golden mutation failed for the wrong reason")
 
     # ---- negative compile controls: private symbols and closed tags -----------------------------
@@ -228,11 +230,11 @@ def main():
 
     # ---- replay through production advance; every control must fail on its field --------------------
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, field in REPLAY_CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:ANYDOC_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces[:witness_count]:
@@ -259,7 +261,7 @@ def main():
 
     # ---- pristine rerun of the proof and the unit tests after every control -----------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])
-    run("pure-final", ["odin", "test", PKG, "-vet", "-o:speed", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+    run("pure-final", ["odin", "test", PKG, "-vet", check_modes.tool(), "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                        "-define:ODIN_TEST_THREADS=1", f"-out:{work}/pure-final"])
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
     # The witnesses replay the unchanged batch state machine only. EPUB parsing, native

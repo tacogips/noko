@@ -17,6 +17,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = ROOT / "odin" / "runhost"
@@ -166,7 +168,7 @@ def build_replay(label, tree, out, mode):
 
 
 def replay(directed, random):
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         exe = RUN / f"replay-{mode}"
         if build_replay(f"replay-build-{mode}", ROOT, exe, mode):
             replay_ok(f"replay-{mode}", exe, [*directed.values(), *random])
@@ -198,7 +200,7 @@ NATIVE = ["library_route_admits_only_guarded_requests", "library_bad_shapes_refu
 
 def native_and_processes():
     names = ",".join(f"runhost.{n}" for n in NATIVE)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         fixture = RUN / f"native-fixture-{mode}"
         (fixture / ".raven").mkdir(parents=True)
         ok, out = run(f"native-{mode}", ["odin", "test", HOST, "-vet", f"-o:{mode}",

@@ -35,6 +35,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "httpgrant"
@@ -48,7 +50,7 @@ SEED_TRACES = 20
 SEED_STEPS = 30
 SEED_SAMPLES = 100
 REPLAY_TEST = "httpgrant.replay_itf_traces"
-MODES = {"debug": ["-o:none", "-debug"], "speed": ["-o:speed"]}
+MODES = check_modes.select({"debug": ["-o:none", "-debug"], "speed": ["-o:speed"]})
 OKS = {"ok", "settled", "crashed"}
 BRANCHES = {"success", "status_429", "lost_response", "redeem_fail", "invalid_usage", "malformed_result",
             "cancel_before_send", "cancel_mid_stream", "crash_before_send", "crash_after_send"}
@@ -361,8 +363,9 @@ def stages(gate, scratch, evidence, summary):
         out_file = evidence / f"replay-{mode}.out"
         code, parsed, text = replay(gate, f"replay-{mode}", bins, mode, listing, out_file)
         results[mode], texts[mode] = parsed, text
-    gate.note(texts["debug"] is not None and texts["debug"] == texts["speed"],
-              "debug and speed replays give identical results")
+    gate.note(texts["debug"] is not None, "the checked replay produced a result")
+    if len(texts) > 1:
+        gate.note(texts["debug"] == texts["speed"], "debug and speed replays give identical results")
     base = results["debug"]
     if base is not None:
         failing = sorted(n for n, r in base.items() if r["status"] == "FAIL")

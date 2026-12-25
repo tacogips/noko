@@ -9,6 +9,10 @@ import re
 import subprocess
 
 from common import PT
+import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 SEEDS = (12345, 5162887)
 TRACES = 120
@@ -20,7 +24,7 @@ MUTANTS = (
     "metadata-refreshes-deadline", "write-guard-skips-fault", "second-close-closes-again",
     "release-keeps-owner-handle", "repeated-dial-admitted", "revocation-before-expiry",
 )
-MODES = ("none", "speed")
+MODES = check_modes.select(("none", "speed"))
 
 # Install names the macOS linker may reference. Anything else is a new dependency.
 SYSTEM_PREFIXES = ("/usr/lib/", "/System/Library/")
@@ -30,7 +34,7 @@ TRACE_MARKERS = (b"providertransport.trace_", b"PROVIDER_TRANSPORT_TRACE", b"tra
 
 
 def replay_defaults(source):
-    """The replay must keep its full defaults, both seeds, 120 traces, 40 steps, both modes."""
+    """The replay must keep its full defaults, both seeds, 120 traces, 40 steps, every selected mode."""
     bad = []
     if re.search(r"^DEFAULT_SEEDS\s*=\s*\(%d,\s*%d\)" % SEEDS, source, re.M) is None:
         bad.append("replay.py default seeds changed")
@@ -90,7 +94,7 @@ def damaged_reports(report):
     problems = replay_report(report)
     if problems:
         raise ValueError("incomplete or failing replay report: " + "; ".join(problems))
-    for path in (("modes", "none", "mutants", MUTANTS[0], "status"), ("modes", "speed", "baseline", "traces")):
+    for path in (("modes", "none", "mutants", MUTANTS[0], "status"), ("modes", check_modes.last(), "baseline", "traces")):
         node = report
         for key in path:
             if not isinstance(node, dict) or key not in node:
@@ -101,10 +105,10 @@ def damaged_reports(report):
     survived["modes"]["none"]["mutants"][MUTANTS[0]]["status"] = "SURVIVED"
     out.append((survived, f"mutant {MUTANTS[0]}"))
     short = copy.deepcopy(report)
-    del short["modes"]["speed"]
+    del short["modes"][check_modes.last()]
     out.append((short, "modes"))
     cut = copy.deepcopy(report)
-    cut["modes"]["speed"]["baseline"]["traces"] -= 1
+    cut["modes"][check_modes.last()]["baseline"]["traces"] -= 1
     out.append((cut, "baseline traces"))
     return out
 

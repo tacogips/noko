@@ -7,12 +7,14 @@ import json
 from pathlib import Path
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 root = Path(__file__).resolve().parents[3]
 evidence = Path(sys.argv[1]) if len(sys.argv) > 1 else root / '.raven' / 'agentpolicy-terra-settlement-controls'
 evidence.mkdir(parents=True, exist_ok=True)
 binary = evidence / 'replay'
-build = subprocess.run(['odin', 'build', 'odin/agentpolicy/replay', '-vet', '-out:' + str(binary)], cwd=root)
+build = subprocess.run(['odin', 'build', 'odin/agentpolicy/replay', *check_modes.plain(), '-vet', '-out:' + str(binary)], cwd=root)
 if build.returncode:
     sys.exit(build.returncode)
 BASE = dict(phase='Idle', grant_state='Fresh', charged=False, published=False, spent=False,

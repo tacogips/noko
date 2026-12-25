@@ -18,6 +18,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 import noko_artifact  # noqa: E402
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -83,7 +85,7 @@ TESTS = {
                       "main.manager_legacy_typed_projection_refuses_a_null_body"],
 }
 BINARIES = {}
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     for package, names in TESTS.items():
         name = Path(package).name
         ok, out = run(f"unit-{name}-{mode}", [
@@ -120,7 +122,7 @@ if ok:
         require(False, f"simulation validation: {exc}")
 
 exe = RUN / "replay"
-build = ["odin", "build", "odin/managerpolicy/legacy_replay", "-vet", "-vet-packages:main,managerpolicy", ATTR]
+build = ["odin", "build", "odin/managerpolicy/legacy_replay", *check_modes.plain(), "-vet", "-vet-packages:main,managerpolicy", ATTR]
 built, _ = run("replay-build", [*build, f"-out:{exe}"])
 if built:
     named = [traces / f"{n}_run.itf.json" for n in NAMED]
@@ -139,7 +141,8 @@ if built:
 
 if all(path.is_file() for path in BINARIES.values()):
     run("acceptance", ["python", "-B", "tests/graphql_manager/e2e.py", BINARIES[("noko", "none")],
-                       BINARIES[("noko", "speed")], BINARIES[("driver", "none")], BINARIES[("driver", "speed")]])
+                       check_modes.path(BINARIES, ("noko", "speed")), BINARIES[("driver", "none")],
+                       check_modes.path(BINARIES, ("driver", "speed"))])
 else:
     require(False, "an executable is missing")
 

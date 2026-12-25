@@ -20,12 +20,14 @@ import tempfile
 import time
 from pathlib import Path
 
-if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not (sys.argv[1] and sys.argv[3]):
     sys.exit("usage: cli.py ABS_DEBUG_NOKO ABS_SPEED_NOKO ABS_BARRIER_NOKO")
 DEBUG, SPEED, BARRIER = sys.argv[1:]
 ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "odin/runhost"))
 from scratch import active_run  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 WORK = Path(tempfile.mkdtemp(prefix="sessiondiff-cli-", dir=active_run() or (ROOT / ".raven").resolve(strict=True)))
 ENV = {"PATH": "/usr/bin:/bin"}
@@ -175,7 +177,7 @@ def refused(r, why):
 
 
 def both(fn):
-    for name, binary in (("debug", DEBUG), ("speed", SPEED)):
+    for name, binary in check_modes.given((("debug", DEBUG), ("speed", SPEED))):
         fn(name, binary)
 
 
@@ -295,8 +297,9 @@ def main_cases():
 
     both(compatible_rows)
     check(snapshot(c.store) == before, "compatible compare wrote nothing")
-    check(c.diff(DEBUG, 1, 2, "--output", "json").stdout == c.diff(SPEED, 1, 2, "--output", "json").stdout,
-          "debug and speed builds agree on the compatible report")
+    if len(check_modes.given((DEBUG, SPEED))) > 1:
+        check(c.diff(DEBUG, 1, 2, "--output", "json").stdout == c.diff(SPEED, 1, 2, "--output", "json").stdout,
+              "debug and speed builds agree on the compatible report")
 
     # ---- incompatible definitions ---------------------------------------
     c = Case()

@@ -21,7 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 RUN = Path(sys.argv[1]).resolve()
-BINARIES = [Path(p).resolve() for p in sys.argv[2:]]
+BINARIES = [Path(p).resolve() for p in sys.argv[2:] if p]  # the optimized build is empty outside a release check
 ONLY = [c for c in os.environ.get("NOKO_DELEGATE_CASES", "").split(",") if c]
 FAKE = (Path(__file__).resolve().parent / "fake.py").read_text(encoding="utf-8")
 LIMIT = 1048576

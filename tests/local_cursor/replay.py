@@ -12,6 +12,9 @@ import os
 import re
 import subprocess
 from pathlib import Path
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/local_cursor/Route.qnt"
@@ -126,7 +129,7 @@ def main():
     work = Path(os.environ["RAVEN_RUN_DIR"])
     print(f"Logs: {work}", flush=True)
     binary = work / "local-cursor-replay"
-    built = run(["odin", "build", "tests/local_cursor/replay", f"-out:{binary}"], work / "build.log")
+    built = run(["odin", "build", "tests/local_cursor/replay", *check_modes.plain(), f"-out:{binary}"], work / "build.log")
     need(built.returncode == 0, "replay build failed")
     env = os.environ.copy()
     env["RAVEN_RUNNER"] = "tests/local_cursor/replay"

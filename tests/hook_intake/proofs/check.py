@@ -49,6 +49,8 @@ LEAN = "odin/hookintake/policy/proofs/Intake.lean"
 REGRESSIONS = Path(__file__).resolve().parent / "regressions"
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run -- python -B tests/hook_intake/proofs/check.py")
@@ -214,7 +216,7 @@ for name, wanted in WITNESSES.items():
 # 5. Production replay over named, simulated and checked-in traces.
 VET = ["-vet", "-vet-packages:main,hookintake_policy"]
 exe = RUN / "replay"
-built, _ = run("replay-build", ["odin", "build", "odin/hookintake/policy/replay", *VET, f"-out:{exe}"])
+built, _ = run("replay-build", ["odin", "build", "odin/hookintake/policy/replay", *check_modes.plain(), *VET, f"-out:{exe}"])
 FAILED_RE = re.compile(r"^(.+?) step (\d+) action (\S+) kind (\S+)$", re.M)
 
 
@@ -257,7 +259,7 @@ if built:
         if not trace.is_file():
             continue
         mexe = RUN / f"replay-{name}"
-        mb, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/hookintake/policy/replay", *VET,
+        mb, _ = run(f"mutant-build-{name}", ["odin", "build", "odin/hookintake/policy/replay", *check_modes.plain(), *VET,
                                              f"-define:HOOK_MUTANT={name}", f"-out:{mexe}"])
         if not mb:
             continue

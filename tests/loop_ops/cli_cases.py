@@ -17,6 +17,8 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "odin/planhost/tests"))
 from review_persist_fixture import plan  # noqa: E402
 from review_persist_prod import FINDING, Prod  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 PLAN_LIMIT = 60
 REVIEWED, CLEAN, OTHER_CONTRACT = 701, 702, 703
@@ -232,7 +234,7 @@ def diff(cli):
 
 def main():
     binaries = [Path(a).resolve() for a in sys.argv[1:]]
-    assert len(binaries) == 2, "usage: cli_cases.py NOKO_DEBUG NOKO_SPEED"
+    assert len(binaries) in (1, 2), "usage: cli_cases.py NOKO_DEBUG [NOKO_SPEED]"
     answers = []
     for noko in binaries:
         with tempfile.TemporaryDirectory(prefix="loop-ops.") as tmp:
@@ -246,7 +248,8 @@ def main():
             # and diff answers are compared between the builds.
             recover_and_start(cli)
             answers.append(pure)
-    assert answers[0] == answers[1], "debug and speed answers differ"
+    if len(answers) > 1:
+        assert answers[0] == answers[1], "debug and speed answers differ"
     print("loop ops cli ok")
 
 

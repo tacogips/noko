@@ -26,6 +26,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
@@ -738,7 +740,7 @@ def main():
     require("error" in text.lower(), "a false statement was accepted by the prover")
 
     # ---- unit vectors, seeded defects and the native derived rebuild ---------------------------------------------------
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run(f"unit-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
         # The native fixtures create their stores under a private .raven of the working directory.
@@ -768,11 +770,11 @@ def main():
                                     "--max-samples", "20", "--seed", str(seed), "--out-itf", str(target)])
         traces.append(target)
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", HERE / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", HERE / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces])
     for mutant, field in REPLAY_CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", HERE / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", HERE / "replay", "-vet", check_modes.tool(),
                                        f"-define:GITFINALIZE_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces[:witnesses]:
@@ -787,7 +789,7 @@ def main():
     run("replay-clean-final", [clean, *traces])
 
     # ---- real CLI binaries ---------------------------------------------------------------------------------------------
-    for mode, flags in (("none", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("none", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         binary, driver = work / ("noko-" + mode), work / ("noko-driver-" + mode)
         run("cli-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, *flags, f"-out:{binary}"])
         run("cli-build-driver-" + mode, ["odin", "build", ROOT / "odin/cmd/noko", VET, *flags, "-define:GF_DRIVER=true", f"-out:{driver}"])

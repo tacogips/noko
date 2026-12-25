@@ -21,6 +21,8 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fd_env, fixture_fds  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 REQUEST_KEY = "%032x"
 MODEL = "claude-sonnet-5-6"
@@ -357,10 +359,10 @@ def main(argv):
         raise RuntimeError("Assertions are required")
     if len(argv) != 4:
         raise SystemExit(__doc__)
-    scratch, debug, speed = (Path(a).resolve(strict=True) for a in argv[1:])
+    scratch, debug, speed = (Path(a).resolve(strict=True) if a else "" for a in argv[1:])
     assert debug != speed, "the debug and speed binaries must differ"
-    verify("debug", debug, scratch)
-    verify("speed", speed, scratch)
+    for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
+        verify(label, binary, scratch)
 
 
 if __name__ == "__main__":

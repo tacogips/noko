@@ -21,6 +21,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 if not os.environ.get("RAVEN_RUN_DIR"):
@@ -575,7 +577,7 @@ def main():
         assert f"Specialist.{theorem}" in audit, (theorem, audit)
     assert "warning" not in audit and "sorryAx" not in audit and "ofReduceBool" not in audit, audit
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, count in NATIVE_TESTS.items():
             name = Path(package).name
             out = run(f"native-{name}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}",
@@ -600,17 +602,17 @@ def main():
                             "--verbosity=1"])
     names = ("intake", "racing", "missing", "replay", "cancelled", "launch_finish", "cancel_race")
     replay = RUN / "replay"
-    run("build-replay", ["odin", "build", f"{PKG}/replay", "-vet", f"-out:{replay}"])
+    run("build-replay", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     for name in names:
         run(f"replay-{name}", [replay, traces / f"{name}_run.itf.json"])
     for mutant, trace in (("intake", "intake"), ("cancel", "racing"), ("version", "replay"), ("receipt", "replay"),
                           ("stale_finish", "cancel_race")):
         binary = RUN / f"replay-{mutant}"
-        run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
+        run(f"build-{mutant}", ["odin", "build", f"{PKG}/replay", *check_modes.plain(), "-vet", f"-define:SPECIALIST_MUTANT={mutant}",
                                 f"-out:{binary}"])
         out = run(f"reject-{mutant}", [binary, traces / f"{trace}_run.itf.json"], expect=1)
         assert "STATE_MISMATCH" in out, (mutant, out)
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for cases in (execution_cases, agent_cases, store_cases, transport_cases):
             cases(mode, RUN / f"noko-{mode}")
     print("specialist lifecycle gate passed")

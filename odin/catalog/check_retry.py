@@ -2,11 +2,14 @@
 import json
 from pathlib import Path
 import subprocess
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 
 def run(root, scratch):
     binary = scratch / 'catalog-replay'
-    subprocess.run(['odin', 'build', 'odin/catalog/replay', '-out:' + str(binary)],
+    subprocess.run(['odin', 'build', 'odin/catalog/replay', *check_modes.plain(), '-out:' + str(binary)],
                    cwd=root, check=True)
     fixtures = root / 'odin/catalog/tests'
     authority = fixtures / 'foreign-authority-retry.itf.json'

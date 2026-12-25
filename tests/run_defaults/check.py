@@ -24,6 +24,8 @@ import tempfile
 import threading
 
 ROOT = Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes  # noqa: E402
 PKG = ROOT / "odin/runhome"
 TESTS = ROOT / "tests/run_defaults"
 PROOF = PKG / "proofs/RunNumber.lean"
@@ -121,7 +123,7 @@ def main():
                           "-define:ODIN_TEST_THREADS=1", f"-out:{work}/{label}"])
         require(re.search(rf"Finished {count} tests", out), f"{label} did not run exactly {count} tests")
 
-    both([lambda p=p, c=c, m=m: unit(p, c, m) for p, c in UNIT_COUNTS.items() for m in ("none", "speed")])
+    both([lambda p=p, c=c, m=m: unit(p, c, m) for p, c in UNIT_COUNTS.items() for m in check_modes.select(("none", "speed"))])
 
     out = run("quint-negative", ["quint", "run", PKG / "reserve.qnt", "--main=reserve_shared", "--invariant=inv",
                                  "--max-samples=2000", "--max-steps=12", "--seed=12345", "--backend", "rust",
@@ -129,14 +131,18 @@ def main():
     require("violation" in out, "the shared-number model did not violate the invariant")
 
     vet = ["-vet", "-vet-packages:main,approot,runhome,directrun"]
-    debug, speed, driver = work / "noko-debug", work / "noko-speed", work / "noko-driver"
-    both([
-        lambda: run("build-debug", ["odin", "build", "odin/cmd/noko", *vet, "-debug", f"-out:{debug}"]),
-        lambda: run("build-speed", [sys.executable, "-IB", ROOT / "scripts/noko_artifact.py", "build", "--", "odin",
-                                    "build", "odin/cmd/noko", *vet, "-o:speed", f"-out:{speed}"]),
+    binaries = {mode: work / f"noko-{mode}" for mode in check_modes.select(("debug", "speed"))}
+    driver = work / "noko-driver"
+    builds = [
+        lambda: run("build-debug", ["odin", "build", "odin/cmd/noko", *vet, "-debug", f"-out:{binaries['debug']}"]),
         lambda: run("build-driver", ["odin", "build", "odin/cmd/noko", "-debug", "-define:RUNHOST_DRIVER=true",
                                      f"-out:{driver}"]),
-    ])
+    ]
+    if check_modes.release():
+        builds.append(lambda: run("build-speed", [sys.executable, "-IB", ROOT / "scripts/noko_artifact.py", "build",
+                                                  "--", "odin", "build", "odin/cmd/noko", *vet, "-o:speed",
+                                                  f"-out:{binaries['speed']}"]))
+    both(builds)
 
     def cli(name, binary, only=None, expect_fail=False):
         area = cases / name
@@ -146,7 +152,7 @@ def main():
             argv += ["--only", only]
         return run("cli-" + name, argv, expect_fail=expect_fail)
 
-    for name, binary in (("debug", debug), ("speed", speed)):
+    for name, binary in binaries.items():
         require("run defaults CLI checks ok (16 cases)" in cli(name, binary), "CLI checks did not finish")
 
     def mutant(name, define, case):

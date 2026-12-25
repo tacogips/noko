@@ -4,6 +4,8 @@ import os
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 DEPS = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
@@ -59,7 +61,7 @@ def verify():
             if set(observed.splitlines()) != expected:
                 raise ValueError(f"{label} source boundary changed: {observed}")
         binary = evidence / "runner"
-        command("build", "odin", "build", REPLAY, "-vet", "-out:" + str(binary))
+        command("build", "odin", "build", REPLAY, "-vet", *check_modes.plain(), "-out:" + str(binary))
         libs = linked(command("links", "otool", "-L", binary))
         print("Compiler and replay source closures verified. Linked libraries", sorted(libs))
 

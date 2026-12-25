@@ -26,6 +26,8 @@ sys.path.insert(0, str(ROOT / "tests" / "catalog_admission"))
 from acceptance.harness import Fixture  # noqa: E402
 from fixture_fds import fd_env  # noqa: E402
 import check_link  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 CUTS = ("consolidate-before-begin-v1", "consolidate-after-replacement-v1", "consolidate-between-sources-v1",
         "consolidate-before-receipt-v1", "consolidate-after-receipt-v1", "consolidate-before-commit-v1",
@@ -486,16 +488,16 @@ def main(argv):
         raise RuntimeError("Assertions are required")
     if len(argv) != 5:
         raise SystemExit(__doc__)
-    debug, speed, probe, consumer = (Path(a).resolve(strict=True) for a in argv[1:])
+    debug, speed, probe, consumer = (Path(a).resolve(strict=True) if a else "" for a in argv[1:])
     base = os.environ.get("RAVEN_RUN_DIR")
     if not base or not Path(base).is_dir():
         raise SystemExit("RAVEN_RUN_DIR is required: run inside `raven builds run`")
     run = Path(tempfile.mkdtemp(prefix="workflow-consolidation.", dir=base)).resolve()
     try:
-        # Both shipped modes embed the pinned Hako SQLite and no system SQLite.
-        for binary in (debug, speed):
+        # Every built mode embeds the pinned Hako SQLite and no system SQLite.
+        for binary in check_modes.given((debug, speed)):
             check_link.check(binary, ROOT)
-        for label, binary in (("debug", debug), ("speed", speed)):
+        for label, binary in check_modes.given((("debug", debug), ("speed", speed))):
             job = run / label
             job.mkdir(mode=0o700)
             for name, case in (("cli", lambda p: cli_cases(binary, p, consumer)),

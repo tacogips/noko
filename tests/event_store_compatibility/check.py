@@ -34,6 +34,8 @@ import tempfile
 import time
 import traceback
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HOST = "127.0.0.1"
@@ -90,8 +92,8 @@ def build(out_dir):
     if shutil.which("odin") is None:
         sys.exit("odin is not on PATH; run through mise")
     env = dict(os.environ, **{k: BASE_ENV[k] for k in ("HOME", "TMPDIR", "TMP", "TEMP")})
-    for name, flags in (("debug", ["-o:none"]), ("speed", ["-o:speed"]),
-                        ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"])):
+    for name, flags in check_modes.select((("debug", ["-o:none"]), ("speed", ["-o:speed"]),
+                        ("fault", ["-o:none", "-define:EVENTSTORE_FAULTS=true"]))):
         target = out_dir / f"noko-compat-{name}"
         cmd = ["odin", "build", "odin/cmd/noko", "-vet", "-vet-packages:main,operator,eventstore", *flags, ATTR,
                f"-out:{target}"]
@@ -183,7 +185,7 @@ class Store:
         self.root.mkdir(mode=0o700)
         os.chmod(self.root, 0o700)
         self.name = name
-        self.order = ["debug", "speed"] if first == "debug" else ["speed", "debug"]
+        self.order = check_modes.select(["debug", "speed"]) if first == "debug" else check_modes.select(["speed", "debug"])
         self.turn = 0
         self.n = 0
         self.bound = bool(binds)
@@ -193,7 +195,7 @@ class Store:
         ok(self.cmd("init", *extra), f"{name}: init")
 
     def binary(self):
-        chosen = BIN[self.order[self.turn % 2]]
+        chosen = BIN[self.order[self.turn % len(self.order)]]
         self.turn += 1
         return chosen
 
@@ -801,7 +803,7 @@ def journal_recovery(first):
 
 
 def inert_controls():
-    for mode in ("debug", "speed"):
+    for mode in check_modes.select(("debug", "speed")):
         s = Store(f"inert-{mode}", mode)
         env = dict(BASE_ENV, NOKO_EVENTS_FAULT="crash@receive-write")
         leaf = s.put("feed", "e1", 1)
@@ -831,7 +833,7 @@ def main():
     build(out_dir)
 
     cases = []
-    for first in ("debug", "speed"):
+    for first in check_modes.select(("debug", "speed")):
         cases += [
             (v1_legacy, (first,)),
             (v1_both_orders, (first, "occurrence-first")),

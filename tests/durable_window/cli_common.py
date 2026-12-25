@@ -97,7 +97,7 @@ def work_root(prefix):
 
 
 def parse_binaries(argv, count, usage):
-    if len(argv) != count or not all(os.path.isabs(a) and os.path.isfile(a) for a in argv):
+    if len(argv) != count or not any(argv) or not all(os.path.isabs(a) and os.path.isfile(a) for a in argv if a):
         sys.exit(usage)
     return argv
 

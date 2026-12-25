@@ -37,10 +37,12 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
-if len(sys.argv) != 5 or not all(os.path.isabs(a) and os.access(a, os.X_OK) for a in sys.argv[1:]):
+if len(sys.argv) != 5 or not any(sys.argv[1:]) or not all(os.path.isabs(a) and os.access(a, os.X_OK) for a in sys.argv[1:] if a):
     sys.exit("usage: check.py PLAIN_NONE PLAIN_SPEED DRIVER_NONE DRIVER_SPEED (absolute executables)")
-MODES = [("none", sys.argv[1], sys.argv[3]), ("speed", sys.argv[2], sys.argv[4])]
+MODES = check_modes.given([("none", sys.argv[1], sys.argv[3]), ("speed", sys.argv[2], sys.argv[4])])
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -807,8 +809,9 @@ def mode_checks(mode, plain, drv):
 for mode, plain, drv in MODES:
     mode_checks(mode, plain, drv)
 
-check(SUCCESS_REV["none"] == SUCCESS_REV["speed"] and BASE_REV["none"] == BASE_REV["speed"],
-      f"debug and optimized revisions differ {SUCCESS_REV} {BASE_REV}")
+if len(MODES) > 1:
+    check(SUCCESS_REV["none"] == SUCCESS_REV["speed"] and BASE_REV["none"] == BASE_REV["speed"],
+          f"debug and optimized revisions differ {SUCCESS_REV} {BASE_REV}")
 check(not any(CANARY.encode() in blob for blob in OUTPUTS), "the environment canary reached an output")
 check(os.listdir(HOME) == [] and os.listdir(CWD) == [], "a command wrote HOME or the working directory")
 for p in procs:

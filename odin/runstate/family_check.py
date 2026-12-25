@@ -24,6 +24,9 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -190,7 +193,7 @@ def verify():
 
     paths = [str(p) for p in traces.values()]
     clean = {}
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         exe = build(mode, "clean")
         clean[mode] = exe
         expected = f"Replayed {len(paths)} traces ({NAME}) leaks=0 bad_frees=0\n".encode()

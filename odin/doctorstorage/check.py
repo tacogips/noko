@@ -15,6 +15,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 os.chdir(ROOT)
 RUN = run_dir(ROOT) / "doctorstorage-check"
@@ -69,7 +71,7 @@ if re.search(r"\b(sorry|axiom|admit)\b", proof):
 run("lean", [".raven/raven", "lean", "prove", "odin/doctorstorage/proofs/DoctorStorage.lean"])
 
 # Native tests, checked memory and exact counts. Each mode has a fresh fixture.
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     common = ["-vet", f"-o:{mode}", "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
     out = run(f"unit-pure-{mode}", ["odin", "test", ROOT / "odin/doctorstorage", *common,
                                     f"-out:{RUN}/pure-{mode}"])
@@ -104,7 +106,7 @@ if not all(p.is_file() for p in named) or len(list(traces.glob("*_run.itf.json")
 def build(label, *defines):
     exe = RUN / label
     run(f"build-{label}", ["odin", "build", "odin/doctorstorage/replay", "-vet",
-                           "-vet-packages:main,doctorstorage", *defines, f"-out:{exe}"])
+                           "-vet-packages:main,doctorstorage", *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe
 
 
@@ -125,7 +127,7 @@ run("replay-restored", [replay, *named])
 
 # Real executables: checked and optimized.
 binaries = []
-for mode, extra in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+for mode, extra in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
     binary = RUN / f"noko-{mode}"
     run(f"cli-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                               "-vet-packages:main,doctorstorage,doctorstorage_local", *extra, f"-out:{binary}"])

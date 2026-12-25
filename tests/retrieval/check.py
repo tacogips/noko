@@ -19,6 +19,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from local_quint import verify as verify_quint  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 PKG = ROOT / "odin/retrieval"
 TESTS = ROOT / "tests/retrieval"
 HAKO = ROOT / "vendor/hako"
@@ -100,7 +102,7 @@ def main():
     require("decide" in text and "false" in text, "Lean control failed for the wrong reason")
 
     # Unit tests of the package, checked and speed modes, bad memory fatal.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run("unit-" + mode, ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
     # Seeded defects make exactly the intended unit test fail.
@@ -112,7 +114,7 @@ def main():
 
     # Independent consumer on real private stores, debug and speed builds.
     metrics = {}
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet", f"-o:{mode}", *extra,
                                        f"-out:{binary}"])
@@ -125,7 +127,7 @@ def main():
         metrics[mode] = json.loads(line.split(" ", 1)[1])
         require(metrics[mode]["recall_den"] > 0 and metrics[mode]["recall_num"] == metrics[mode]["recall_den"]
                 and metrics[mode]["extras"] == 0, "recall below 100% or extras present")
-        if mode == "speed":
+        if mode == check_modes.last():
             speed_binary = binary
 
     # Static SQLite: definitions come from the pinned archive and are linked into the
@@ -191,11 +193,11 @@ def main():
 
     # Replay through production lifecycle code; clean first, then each control.
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
                                          f"-define:RETRIEVAL_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:

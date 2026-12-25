@@ -15,6 +15,8 @@ import signal
 import subprocess
 import sys
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 NOKO = DRIVER = SCRATCH = ENV = MODE = None
 COUNTER = 0
@@ -836,7 +838,7 @@ def run_all():
     settings_admission()
     legacy_cases(store("legacy"))
     competing_edits(store("compete"))
-    admission_and_races(store("admission"), full_cap=(MODE == "speed"))
+    admission_and_races(store("admission"), full_cap=(MODE == check_modes.last()))
     private_failures(store("private"))
     sweeps(store("sweep"))
 

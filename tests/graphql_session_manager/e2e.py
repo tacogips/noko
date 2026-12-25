@@ -28,9 +28,11 @@ from noko_simulation import run_dir  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
-if len(sys.argv) != 5 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+if len(sys.argv) != 5 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not (sys.argv[1] and sys.argv[3]):
     sys.exit("usage: e2e.py NOKO_DEBUG NOKO_SPEED DRIVER_DEBUG DRIVER_SPEED")
 DEBUG, SPEED, DRIVER_DEBUG, DRIVER_SPEED = sys.argv[1:]
+# Without an optimized build its steps run on the checked binary.
+SPEED, DRIVER_SPEED = SPEED or DEBUG, DRIVER_SPEED or DRIVER_DEBUG
 RUN = Path(os.path.realpath(tempfile.mkdtemp(prefix="graphql-session-manager.", dir=run_dir(ROOT))))
 (RUN / "no-home").mkdir()
 ENV = {"PATH": "/usr/bin:/bin", "HOME": str(RUN / "no-home"), "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN)}

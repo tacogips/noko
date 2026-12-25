@@ -20,6 +20,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/gitfinalize"
@@ -117,7 +119,7 @@ def main():
     require("error" in text.lower(), "a false statement was accepted by the prover")
 
     # ---- unit tests (checked memory, both modes) and seeded defects -------------------------------------------------
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         run(f"unit-{mode}", ["odin", "test", PKG, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                              "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mode}"])
     for mutant, test in UNIT_CONTROLS.items():
@@ -126,7 +128,7 @@ def main():
         require(test in text, f"control {mutant} did not fail {test}")
     run("unit-operator", ["odin", "test", ROOT / "odin/operator", "-o:none", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                           "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-operator"])
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", ROOT / "tests/operator_consumer", "-vet", "-vet-packages:main", f"-o:{mode}", f"-out:{binary}"])
         run("consumer-run-" + mode, [binary])
@@ -165,11 +167,11 @@ def main():
         require("violat" in low and re.search(r"QNT\d+", text) is None, f"{bad}: expected a real counterexample")
         directed(f"quint-restored-{bad}", "safe")
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces])
     for mutant, field in REPLAY_CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", "-o:speed", f"-define:GITFINALIZE_MUTANT={mutant}", f"-out:{binary}"])
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-define:GITFINALIZE_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces[:witnesses]:
             log = evidence / f"control-{mutant}-{trace.stem}.log"
@@ -184,13 +186,13 @@ def main():
 
     # ---- real CLI binaries over private local repositories ---------------------------------------------------------
     built = {}
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / ("noko-" + mode)
         run("cli-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, f"-o:{mode}", f"-out:{binary}"])
         built[mode] = binary
     driver = work / "noko-driver"
     run("cli-build-driver", ["odin", "build", ROOT / "odin/cmd/noko", VET, "-o:none", "-define:GF_DRIVER=true", f"-out:{driver}"])
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         cli_cases(built[mode], mode, work, require, summary, driver if mode == "none" else None)
 
     # ---- package boundaries (after) ---------------------------------------------------------------------------------

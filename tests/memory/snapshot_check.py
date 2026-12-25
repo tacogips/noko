@@ -23,6 +23,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/memory"
@@ -139,7 +141,7 @@ def main():
 
     # Unit tests of the decision layer and the CLI parser, checked and speed.
     unit_tmp = private("unit-tmp")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for label, package in (("memory", PKG), ("cli", CLI)):
             run(f"unit-{label}-{mode}", ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{label}-{mode}"], env={"TMPDIR": str(unit_tmp)})
@@ -149,7 +151,7 @@ def main():
                    env={"TMPDIR": str(unit_tmp)}, expect_fail=True)
         require(test in text, f"control {mutant} did not fail {test}")
     # The store on real private files, with and without the fault barriers and test clock.
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for faults in ("false", "true"):
             run(f"store-{mode}-faults-{faults}", ["odin", "test", STORE, "-vet", f"-o:{mode}", f"-define:MEMORY_FAULTS={faults}",
                                                   "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
@@ -162,7 +164,7 @@ def main():
 
     # Real CLI children against debug and speed builds of the composed executable.
     packages = "main,aicli,pdfcli,flowgraph,flowapi,flowrun,operator,knowledgecli,memorycli"
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / f"noko-{mode}"
         run("noko-build-" + mode, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet", f"-vet-packages:{packages}",
                                    f"-o:{mode}", *extra, f"-out:{binary}"])
@@ -175,7 +177,7 @@ def main():
         scratch2 = private("cli-history-" + mode)
         harness = work / "harness"
         if not harness.exists():
-            run("harness-build", ["odin", "build", TESTS / "harness", "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}"])
+            run("harness-build", ["odin", "build", TESTS / "harness", *check_modes.plain(), "-vet", "-vet-packages:main", "-define:MEMORY_FAULTS=true", f"-out:{harness}"])
         out = run("cli-history-" + mode, [sys.executable, "-B", TESTS / "cli_check.py", binary, harness, scratch2])
         require("memory CLI checks ok" in out, "history CLI checks did not finish")
 

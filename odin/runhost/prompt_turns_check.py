@@ -16,6 +16,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin" / "runhost"
@@ -77,7 +79,7 @@ def main():
     names = {p.name[: -len("_run.itf.json")] for p in traces}
     if names != RUNS:
         raise ValueError(f"directed traces {sorted(names)}")
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         exe = build(out, "replay-" + mode, PKG / "prompt_turns_replay", mode)
         replay(out, "replayed-" + mode, exe, traces)
 

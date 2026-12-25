@@ -20,6 +20,8 @@ import time
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR") or not os.environ.get("TMPDIR"):
     sys.exit("run through .raven/raven builds run with a private TMPDIR")
@@ -190,7 +192,7 @@ require(re.search(r"\b(sorry|admit|native_decide)\b|^\s*axiom\b", proof, re.M) i
 run("lean", [".raven/raven", "lean", "prove", proof_path])
 
 binaries = []
-for mode in ("none", "speed"):
+for mode in check_modes.select(("none", "speed")):
     for label, package, prefix, names, vet in (
             ("decision", PACKAGE, "instanceexecution", DECISION_TESTS, "instanceexecution"),
             ("host", "odin/cmd/noko", "main", HOST_TESTS, "main,instances,instanceexecution")):
@@ -226,7 +228,7 @@ def build(label, *defines):
     exe = RUN / label
     ok, _ = run(f"build-{label}", ["odin", "build", f"{PACKAGE}/replay", "-vet",
                                    "-vet-packages:main,instanceexecution",
-                                   "-custom-attribute:raven_checked,raven_wrap", *defines, f"-out:{exe}"])
+                                   "-custom-attribute:raven_checked,raven_wrap", *check_modes.plain(), *defines, f"-out:{exe}"])
     return exe if ok else None
 
 
@@ -248,8 +250,9 @@ if exe:
             ok, out = run(label, [mutated, trace], expect=(1,))
             require(ok and "STATE_MISMATCH" in out, f"{label} was not rejected")
 
-if require(len(binaries) == 2, "both executables are required"):
-    for binary, where in zip(binaries, (("local", "user", "nightly"), ("other", "project", "weekly"))):
+if require(len(binaries) == len(check_modes.select(("none", "speed"))), "every selected build is required"):
+    # Both journeys run in both settings: one build takes both, two builds one each.
+    for binary, where in zip((binaries[0], binaries[-1]), (("local", "user", "nightly"), ("other", "project", "weekly"))):
         journey(binary, *where)
 
 if FAILURES:

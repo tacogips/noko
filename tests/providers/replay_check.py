@@ -13,6 +13,9 @@ import pathlib
 import shutil
 import subprocess
 import sys
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 WITNESSES = {"ordered_run", "update_run", "denial_run", "refresh_run", "remove_run", "exhaust_run", "private_run"}
@@ -82,7 +85,7 @@ def main():
             sys.exit(f"mutant {name}: edit target not found exactly once")
         path.write_text(text.replace(old, new))
         mutant = tree / "replay-bin"
-        require(run(["odin", "build", tree / "odin" / "providers" / "replay", "-vet", f"-out:{mutant}"]), f"mutant {name} build")
+        require(run(["odin", "build", tree / "odin" / "providers" / "replay", *check_modes.plain(), "-vet", f"-out:{mutant}"]), f"mutant {name} build")
         result = run([mutant, directed[witness]])
         output = result.stdout + result.stderr
         if result.returncode != 1 or "field " not in output:

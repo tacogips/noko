@@ -1,6 +1,7 @@
 #!/bin/sh
 # Gate of verify:workflow-manifest. Run through `.raven/raven builds run`.
 set -eu
+. scripts/check-modes.sh
 work="$RAVEN_RUN_DIR"
 deps=.agents/skills/odin-package-design/scripts/deps.py
 tests=tests/workflow_manifest
@@ -18,13 +19,13 @@ fi
 quint run "$tests/model.qnt" --main=model --invariant=inv --max-samples=1000 --max-steps=12 --seed=12345 --backend rust --verbosity=1
 quint test "$tests/model.qnt" --main=model --match='Test$' --backend rust --seed=12345 --out-itf "$work/{test}.itf.json"
 
-odin build "$tests/replay" -vet -vet-packages:main,pkgcli -out:"$work/replay"
+odin build "$tests/replay" $check_plain -vet -vet-packages:main,pkgcli -out:"$work/replay"
 for mutant in basename precedence pin switch output; do
-  odin build "$tests/replay" -vet -vet-packages:pkgcli -define:MANIFEST_MUTANT="$mutant" -out:"$work/replay-$mutant"
+  odin build "$tests/replay" $check_plain -vet -vet-packages:pkgcli -define:MANIFEST_MUTANT="$mutant" -out:"$work/replay-$mutant"
 done
 python -B "$tests/replay.py" "$work"
 
-for mode in none speed; do
+for mode in $check_modes; do
   out=$(odin test "$tests/unit" -vet -vet-packages:workflow_manifest_unit,pkgcli -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/unit-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 6 tests"
@@ -32,11 +33,11 @@ for mode in none speed; do
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,pkgview,pkgcli -o:"$mode" -out:"$work/$mode/noko"
 done
 
-if odin build "$tests/probe_private" -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
+if odin build "$tests/probe_private" $check_plain -vet -max-error-count:20 -out:"$work/probe-private" > "$work/probe-private.log" 2>&1; then
   echo "private probe compiled"; exit 1
 fi
 for name in parse_workflow_args workflow_decode unsupported_key semantic_problem read_manifest_file lacks_algorithm; do
   grep -q "'$name' is not exported by 'pkgcli'" "$work/probe-private.log"
 done
 
-python -B "$tests/cli.py" "$work/none/noko" "$work/speed/noko"
+python -B "$tests/cli.py" "$work/none/noko" ${check_release:+"$work/speed/noko"}

@@ -13,6 +13,8 @@ import re
 import shutil
 import subprocess
 import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = "tests/task_transfer/TaskTransfer.qnt"
@@ -106,7 +108,7 @@ def main():
                 return f"{path.name} step {index}: {line} != {want}"
         return ""
 
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         replay = work / f"replay-{mode}"
         run(f"replay-build-{mode}", ["odin", "build", "tests/task_transfer/replay", "-vet", f"-o:{mode}",
                                      f"-out:{replay}"])
@@ -124,17 +126,17 @@ def main():
         need(old in body, f"mutant {name} no longer matches the source")
         source.write_text(body.replace(old, new))
         binary = tree / "replay-bin"
-        run(f"mutant-build-{name}", ["odin", "build", tree / "tests/task_transfer/replay", f"-out:{binary}"])
+        run(f"mutant-build-{name}", ["odin", "build", tree / "tests/task_transfer/replay", *check_modes.plain(), f"-out:{binary}"])
         need(any(diverges(binary, p) for p in directed), f"mutant {name} survived the witnesses")
 
-    run("probe-public", ["odin", "build", "tests/task_transfer/probe_ok", "-vet", f"-out:{work / 'probe-ok'}"])
-    out = run("probe-private", ["odin", "build", "tests/task_transfer/probe_private", "-max-error-count:20",
+    run("probe-public", ["odin", "build", "tests/task_transfer/probe_ok", *check_modes.plain(), "-vet", f"-out:{work / 'probe-ok'}"])
+    out = run("probe-private", ["odin", "build", "tests/task_transfer/probe_private", *check_modes.plain(), "-max-error-count:20",
                                 f"-out:{work / 'probe-private'}"], expect_fail=True)
     for name in PRIVATE:
         need(f"'{name}' is not exported by 'runhost'" in out, f"private probe {name}")
 
     test = "main.task_transfer_forms_stay_disjoint"
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         out = run(f"dispatch-{mode}", ["odin", "test", "odin/cmd/noko", "-vet", "-vet-packages:main", f"-o:{mode}",
                                        "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                                        f"-define:ODIN_TEST_NAMES={test}", f"-out:{work / ('dispatch-' + mode)}"])

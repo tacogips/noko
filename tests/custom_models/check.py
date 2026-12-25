@@ -25,6 +25,9 @@ import subprocess
 import sys
 import time
 import urllib.parse
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -302,7 +305,8 @@ def main(argv):
     assert len(ALL) == 96 and len(MAX) == 256 and len(OVER) == 257
     work = pathlib.Path(argv[0]).resolve()
     work.mkdir(mode=0o700, parents=True, exist_ok=False)
-    for label, binary in zip(("first", "second"), (str(pathlib.Path(a).resolve()) for a in argv[1:])):
+    for label, path in check_modes.given(list(zip(("first", "second"), argv[1:]))):
+        binary = str(pathlib.Path(path).resolve())
         out = md.private_dir(work / label)
         for test, case in TESTS.items():
             if only in (None, test):

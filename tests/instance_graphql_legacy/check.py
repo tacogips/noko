@@ -15,6 +15,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = "tests/instance_graphql_legacy"
@@ -22,7 +24,7 @@ DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 MODEL = f"{HERE}/legacy.qnt"
 PROOF = f"{HERE}/Legacy.lean"
 REPLAY = f"{HERE}/replay"
-MODES = {"checked": "-debug", "speed": "-o:speed"}
+MODES = check_modes.select({"checked": "-debug", "speed": "-o:speed"})
 VET_PACKAGES = "-vet-packages:main,instances,instancedecision"
 # package path -> (package name, vet packages, tests)
 TESTS = {
@@ -122,10 +124,10 @@ def main():
         sys.exit("witness traces differ from the required set")
 
     replay = work / "replay"
-    run("replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses])
     mutant = work / "replay-mutant"
-    run("mutant-build", ["odin", "build", stale_copy(work / "stale-decision"), f"-out:{mutant}"])
+    run("mutant-build", ["odin", "build", stale_copy(work / "stale-decision"), *check_modes.plain(), f"-out:{mutant}"])
     output = run("mutant", [mutant, traces / "stale_run.itf.json"], fails=True)
     if any(text not in output for text in STALE_FAILURE):
         sys.exit("the stale bypass mutant did not fail at the expected state comparison")

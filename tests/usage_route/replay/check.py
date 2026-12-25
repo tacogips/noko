@@ -11,6 +11,9 @@ from pathlib import Path
 import subprocess
 import time
 import re
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 MODEL = Path('tests/usage_route/UsageRoute.qnt')
 SEED = '5162887'
@@ -160,7 +163,7 @@ def main():
     pristine = output / 'replay.json'
     pristine.write_text(json.dumps(cases, indent=2) + '\n')
     runners = []
-    for mode in ('none', 'speed'):
+    for mode in check_modes.select(('none', 'speed')):
         runner = output / f'runner-{mode}'
         subprocess.run(['odin', 'build', 'tests/usage_route/replay_runner', '-vet', f'-o:{mode}', f'-out:{runner}'], check=True)
         runners.append(runner)

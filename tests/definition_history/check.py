@@ -13,6 +13,9 @@ from pathlib import Path
 import re
 import secrets
 import sqlite3
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path("tests/definition_history")
@@ -64,7 +67,7 @@ def unit():
     require(len(catalog) == 7, "the catalog history tests changed in number")
     suites = (("odin/catalog", ["catalog." + n for n in catalog], []),
               ("odin/cmd/noko", ["main." + n for n in COMMAND_TESTS], ["-vet-packages:main"]))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, extra in suites:
             label = f"unit-{Path(package).name}-{mode}"
             out = run(label, ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, *extra,
@@ -88,11 +91,11 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
     replay = RUN / "history-replay"
-    run("replay-build", ["odin", "build", HERE / "replay", "-vet", f"-out:{replay}"])
+    run("replay-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *named])
     # Failure control. Cursor only membership loses the redo row after an undo.
     mutant = RUN / "history-replay-mutant"
-    run("mutant-build", ["odin", "build", HERE / "replay", "-define:DEFINITION_MUTANT=cursor_membership",
+    run("mutant-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-define:DEFINITION_MUTANT=cursor_membership",
                          f"-out:{mutant}"])
     out = run("mutant", [mutant, traces / "retained_redo_run.itf.json"], expect=(1,))
     require("step=3 field=retained" in out, "the membership mutant did not diverge on the retained redo row")
@@ -571,7 +574,7 @@ def large_pages(binary, stack):
 
 
 def processes():
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-history-{mode}"
         run(f"build-history-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                                       "-vet-packages:main,definitionapi,definitionedit,definitiongraphql", *flags,

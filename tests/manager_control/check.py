@@ -31,12 +31,16 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
 sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
-if len(sys.argv) != 6 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+if len(sys.argv) != 6 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not (sys.argv[1] and sys.argv[3] and sys.argv[5]):
     sys.exit("usage: check.py NOKO_DEBUG NOKO_SPEED DRIVER_DEBUG DRIVER_SPEED CONSUMER")
-DEBUG, SPEED, DRIVER_DEBUG, DRIVER_SPEED, CONSUMER = sys.argv[1:]
+DEBUG, SPEED_BUILD, DRIVER_DEBUG, DRIVER_SPEED_BUILD, CONSUMER = sys.argv[1:]
+# Without an optimized build its steps run on the checked binary.
+SPEED, DRIVER_SPEED = SPEED_BUILD or DEBUG, DRIVER_SPEED_BUILD or DRIVER_DEBUG
 RUN = Path(tempfile.mkdtemp(prefix="manager-control.", dir=run_dir(ROOT)))
 (RUN / "no-home").mkdir()
 ENV = {"PATH": "/usr/bin:/bin", "HOME": str(RUN / "no-home"), "TMPDIR": str(RUN), "TMP": str(RUN), "TEMP": str(RUN)}
@@ -786,7 +790,7 @@ def catalog_admission_flow(binary):
 main_flow()
 reply_limit_flow()
 damaged_flow()
-for build, label in ((DEBUG, "debug"), (SPEED, "speed")):
+for label, build in check_modes.given((("debug", DEBUG), ("speed", SPEED_BUILD))):
     dispatch_flow(build, label)
     catalog_admission_flow(build)
 check(CHECKED[0] > 100, f"too few checks ran: {CHECKED[0]}")

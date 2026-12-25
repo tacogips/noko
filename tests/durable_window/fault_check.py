@@ -36,9 +36,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import cli_common as cc  # noqa: E402
 from cli_common import (Case, check, expect, plan, tokens, array_bytes, view, cause, sink_ref, verdict,  # noqa: E402
                         wait_events, has_start, success_receipts, phases, uncertain_items)
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 cc.parse_binaries(sys.argv[1:], 2, "usage: fault_check.py ABS_DEBUG_DRIVER ABS_SPEED_DRIVER")
-BINS = {"debug": sys.argv[1], "speed": sys.argv[2]}
+BINS = check_modes.given({"debug": sys.argv[1], "speed": sys.argv[2]})
 cc.work_root("durable-window-fault-")
 
 CRASH_ENV = "RH_CRASH_POINT"

@@ -240,3 +240,17 @@ unsafe_files_are_refused_not_repaired :: proc(t: ^testing.T) {
 	expect(t, &s, g, .Unsafe)
 	testing.expect(t, posix.chmod(dir, {.IRUSR, .IWUSR, .IXUSR}) == .OK)
 }
+
+// Callers release the record before they look at the status, so a refused one must be empty.
+@(test)
+refused_record_is_empty :: proc(t: ^testing.T) {
+	HEAD :: "noko-credential 1\ngeneration 1\nstate active\nservice gmail\naccount work\n" +
+		"subject me@example.test\nscopes read\nclient-id id\nclient-private private\nexpires-at 5\n"
+	for tail in ([]string{"access \nrefresh fresh\nend\n", "access token\nrefresh a b\nend\n"}) {
+		text := strings.concatenate({HEAD, tail}, context.temp_allocator)
+		r, st := decode(transmute([]u8)text, "gmail", "work")
+		testing.expect_value(t, st, Status.Corrupt)
+		testing.expect_value(t, r, Record{})
+		record_destroy(&r)
+	}
+}

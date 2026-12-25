@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests" / "monitor_usage"
 sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 from scratch import active_run  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SEED = 3301
 SEEDED = 100
@@ -109,7 +111,7 @@ def main():
             args += ["--forbid", item]
         run(f"deps-{index}", args)
 
-    code, text = run("probe-private", ["odin", "build", HERE / "probe_private", "-vet", "-max-error-count:20",
+    code, text = run("probe-private", ["odin", "build", HERE / "probe_private", *check_modes.plain(), "-vet", "-max-error-count:20",
                                        f"-out:{work / 'probe'}"], expect=None)
     check(code != 0, "private probe must not compile")
     for name in ("mon_usage_pair", "mon_usage_capture", "progress_publish_pair", "Monitor_Claim"):
@@ -128,7 +130,7 @@ def main():
         "runstore.timed_pair_round_trip_and_damage", "runstore.timed_pair_refuses_version_and_length_mismatch",
         "runstore.timed_pair_time_bound_and_chain",
     ])
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, count in (("runhost", native_names, 5), ("runstore", store_names, 7)):
             fixture = Path(tempfile.mkdtemp(prefix=f"{package}-", dir=work))
             (fixture / ".raven").mkdir()
@@ -162,7 +164,7 @@ def main():
     corpus = sorted(seeded.glob("*.itf.json"))
     check(len(corpus) == SEEDED, f"seeded corpus size {len(corpus)}")
     replayer = work / "replay"
-    run("replay-build", ["odin", "build", HERE / "replay", "-vet", f"-out:{replayer}"])
+    run("replay-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-vet", f"-out:{replayer}"])
     if replayer.is_file() and witnesses and corpus:
         traces = [*witnesses.values(), *corpus]
         _, text = run("replay", [replayer, "trace", *traces])
@@ -180,7 +182,7 @@ def main():
             continue
         (tree / filename).write_text(source.replace(anchor, replacement))
         binary = work / f"replay-{name}"
-        code, _ = run(f"mutant-build-{name}", ["odin", "build", tree / "tests/monitor_usage/replay", f"-out:{binary}"])
+        code, _ = run(f"mutant-build-{name}", ["odin", "build", tree / "tests/monitor_usage/replay", *check_modes.plain(), f"-out:{binary}"])
         if code != 0 or witness not in witnesses:
             continue
         code, text = run(f"mutant-{name}", [binary, "trace", witnesses[witness]], expect=None)
@@ -188,8 +190,8 @@ def main():
               f"mutant {name}: {witness} diverges in {field}: {text[-300:]}")
 
     bins = {}
-    for mode in ("none", "speed"):
-        flags = ["-debug", "-o:none"] if mode == "none" else ["-o:speed"]
+    for mode in check_modes.select(("none", "speed")):
+        flags = ["-debug", "-o:none"] if mode == "none" else [check_modes.tool()]
         normal, driver = work / f"noko-{mode}", work / f"driver-{mode}"
         run(f"cli-build-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", *flags, f"-out:{normal}"])
         run(f"driver-build-{mode}", ["odin", "build", "odin/cmd/noko", "-vet", *flags,

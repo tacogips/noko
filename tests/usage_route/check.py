@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 GOLDENS = {
@@ -95,7 +97,7 @@ def main():
     fixture.write_text('#!/bin/sh\nexec /usr/bin/env -u PWD -u SHLVL ' + shlex.quote(sys.executable) + ' ' +
                        shlex.quote(str(ROOT / 'tests/usage_route/provider.py')) + ' "$@"\n')
     fixture.chmod(0o755)
-    for mode in ('none', 'speed'):
+    for mode in check_modes.select(('none', 'speed')):
         binary = base / ('noko-' + mode)
         subprocess.run(['python', '-IB', str(ROOT / 'scripts/noko_artifact.py'), 'build', '--', 'odin', 'build', 'odin/cmd/noko', '-vet', '-o:' + mode, '-out:' + str(binary)], cwd=ROOT, check=True)
         fault_binary = base / ('noko-close-fault-' + mode)

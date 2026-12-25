@@ -10,6 +10,9 @@ import sys
 
 import check
 
+sys.path.append(str(check.ROOT / "scripts"))
+import check_modes  # noqa: E402
+
 MUTANTS = {
     "credential_follows": "redirect_credential",
     "address_unchecked": "address_refused",
@@ -24,7 +27,7 @@ CASES = [f.__name__ for f in check.CASES if f.__name__ != "noko_gmail_denied"]
 def build(directory, name):
     out = directory / f"driver-{name or 'clean'}"
     define = [f"-define:CONNECTOR_MUTANT={name}"] if name else []
-    subprocess.run(["odin", "build", str(check.HERE / "driver"), "-vet", f"-out:{out}", *define],
+    subprocess.run(["odin", "build", str(check.HERE / "driver"), *check_modes.plain(), "-vet", f"-out:{out}", *define],
                    cwd=check.ROOT, check=True, timeout=check.PROCESS_LIMIT)
     return out
 

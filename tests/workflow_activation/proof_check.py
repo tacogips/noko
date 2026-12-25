@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 MODEL = ROOT / 'odin' / 'catalog' / 'activation.qnt'
@@ -87,7 +89,7 @@ def main():
         require(status == 0 and binary.exists(), f'{name} builds', text)
         return binary
 
-    binaries = {mode: build(f'replay-{mode}', f'-o:{mode}') for mode in ('none', 'speed')}
+    binaries = {mode: build(f'replay-{mode}', f'-o:{mode}') for mode in check_modes.select(('none', 'speed'))}
     for mode, binary in binaries.items():
         for name in sorted(WANT):
             status, text = run([binary, found[name]], f'replay {mode} {name}')

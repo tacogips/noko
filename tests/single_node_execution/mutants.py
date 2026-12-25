@@ -12,6 +12,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 if len(sys.argv) != 3 or not all(os.path.isabs(a) for a in sys.argv[1:]):
     sys.exit("usage: mutants.py ABSOLUTE_SCRATCH_DIR ITF_DIR")
@@ -41,7 +43,7 @@ def copy_tree(dst):
 
 def replay(tree, tag, traces):
     binary = SCRATCH / f"replay-{tag}"
-    built = subprocess.run(["odin", "build", str(tree / "odin/noderun/replay"), "-vet", f"-out:{binary}"],
+    built = subprocess.run(["odin", "build", str(tree / "odin/noderun/replay"), *check_modes.plain(), "-vet", f"-out:{binary}"],
                            capture_output=True, text=True, cwd=tree)
     if built.returncode != 0:
         sys.exit(f"{tag}: build failed\n{built.stdout}{built.stderr}")

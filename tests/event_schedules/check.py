@@ -15,8 +15,10 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
-if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:]):
+if len(sys.argv) != 4 or not all(os.path.isabs(a) for a in sys.argv[1:] if a) or not (sys.argv[1] and sys.argv[3]):
     sys.exit("usage: check.py ABS_DEBUG_NOKO ABS_SPEED_NOKO ABS_WORK_DIR")
 DEBUG, SPEED = sys.argv[1:3]
 WORK = Path(sys.argv[3])
@@ -112,7 +114,7 @@ def year_after(second):
     return iso(calendar.timegm((time.gmtime(second).tm_year + 1, 1, 1, 0, 0, 0)))
 
 
-for exe in (DEBUG, SPEED):
+for exe in check_modes.given((DEBUG, SPEED)):
     root = fixture(MIXED)
     original = (root / "events.json").read_bytes()
     zulu = row("zulu", YEARLY, True, "cancel-running")

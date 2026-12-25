@@ -28,6 +28,8 @@ from review_persist_fixture import Case, gone  # noqa: E402
 from review_persist_prod import Prod  # noqa: E402
 from review_targets import TYPED_KEYS, Barrier, Typed  # noqa: E402
 from review_targets_fixture import rejection  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 D, I = "design", "implementation"
 OTHER = {D: I, I: D}
@@ -493,7 +495,7 @@ def crash_cases(mode):
 
 def main(noko_debug, noko_speed, harness_debug, harness_speed, scratch):
     results = {}
-    for name, noko, harness in (("debug", noko_debug, harness_debug), ("speed", noko_speed, harness_speed)):
+    for name, noko, harness in check_modes.given((("debug", noko_debug, harness_debug), ("speed", noko_speed, harness_speed))):
         root = scratch / name
         root.mkdir(mode=0o700)
         mode = Mode(name, noko, harness, root)
@@ -501,17 +503,18 @@ def main(noko_debug, noko_speed, harness_debug, harness_speed, scratch):
             cases(mode)
             print(f"review-joint process: {name} {cases.__name__} ok", flush=True)
         results[name] = mode.seen
-    assert results["debug"].keys() == results["speed"].keys()
-    for key, value in results["debug"].items():
-        assert value == results["speed"][key], (key, value, results["speed"][key])
-    print(f"review-joint process: both modes agree on {len(results['debug'])} observations")
+    if len(results) > 1:
+        assert results["debug"].keys() == results["speed"].keys()
+        for key, value in results["debug"].items():
+            assert value == results["speed"][key], (key, value, results["speed"][key])
+    print(f"review-joint process: {check_modes.describe(results)} agree on {len(results['debug'])} observations")
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Assertions are required")
     assert len(sys.argv) == 6, __doc__
-    paths = [Path(p).resolve(strict=True) for p in sys.argv[1:6]]
+    paths = [Path(p).resolve(strict=True) if p else "" for p in sys.argv[1:6]]
     with tempfile.TemporaryDirectory(dir=paths[4], prefix="review-joint.") as td:
         os.chmod(td, 0o700)
         main(*paths[:4], Path(td))

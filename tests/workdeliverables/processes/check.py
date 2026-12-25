@@ -27,6 +27,8 @@ import subprocess
 import sys
 import tempfile
 import time
+sys.path.append(str(Path(__file__).resolve().parents[3] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[3]
 HP_PATH = ROOT / "tests/workhandover/processes/check.py"
@@ -368,10 +370,10 @@ def main():
     g = Gate()
     deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
     signer = g.work / "signer"
-    g.run("build-signer", ["odin", "build", ROOT / "tests/workhandover/processes/signer", "-vet", "-o:speed",
+    g.run("build-signer", ["odin", "build", ROOT / "tests/workhandover/processes/signer", "-vet", check_modes.tool(),
                            f"-out:{signer}"])
     exes = {}
-    for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         out = g.work / f"noko-{label}"
         g.run(f"build-noko-{label}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet",
                                       "-vet-packages:main,workcli,workplan,workview,operator,workdeliverables",

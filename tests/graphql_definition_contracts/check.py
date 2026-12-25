@@ -15,6 +15,9 @@ import sqlite3
 import subprocess
 import threading
 from contextlib import ExitStack
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path("tests/graphql_definition_contracts")
@@ -52,7 +55,7 @@ def unit():
               ("odin/definitiongraphql/memoryhost", ["odin/definitiongraphql/memoryhost/contract_test.odin"], 12, []),
               ("odin/cmd/noko", command, 4,
                ["-vet-packages:main", "-define:ODIN_TEST_NAMES=" + ",".join("main." + n for n in declared(command))]))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, files, count, extra in suites:
             require(len(declared(files)) == count, f"{package} declares another number of tests")
             label = f"unit-{Path(package).name}-{mode}"
@@ -76,11 +79,11 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
     replay = RUN / "public-replay"
-    run("public-replay-build", ["odin", "build", HERE / "replay", "-vet", f"-out:{replay}"])
+    run("public-replay-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("public-replay", [replay, *named])
     # Failure control. Without the revision check a stale ABA request publishes.
     mutant = RUN / "public-replay-mutant"
-    run("public-mutant-build", ["odin", "build", HERE / "replay", "-define:DEFINITION_MUTANT=missing_revision_check",
+    run("public-mutant-build", ["odin", "build", HERE / "replay", *check_modes.plain(), "-define:DEFINITION_MUTANT=missing_revision_check",
                                 f"-out:{mutant}"])
     out = run("public-mutant", [mutant, traces / "stale_aba_run.itf.json"], expect=(1,))
     require("step=3 field=status" in out, "the revision mutant did not diverge on the stale request")
@@ -296,7 +299,7 @@ def scenario(binary, stack):
 
 
 def processes():
-    for mode, flags in (("debug", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("debug", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = RUN / f"noko-public-{mode}"
         run(f"build-public-{mode}", ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet",
                                      "-vet-packages:main,definitionapi,definitiongraphql", *flags, f"-out:{binary}"])

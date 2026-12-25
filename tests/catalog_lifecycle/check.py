@@ -27,6 +27,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'odin' / 'catalog'))
 from check_server import Server, denied  # noqa: E402
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 
 def source(ident, text):
@@ -411,8 +413,8 @@ def check_damage(binary):
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
-    debug, speed, probe = (str(Path(p).resolve(strict=True)) for p in sys.argv[1:])
-    for binary in (debug, speed):
+    debug, speed, probe = (str(Path(p).resolve(strict=True)) if p else "" for p in sys.argv[1:])
+    for binary in check_modes.given((debug, speed)):
         for check in (scenario, check_edit_race, check_selection_race):
             with ExitStack() as stack:
                 check(stack, binary)
@@ -421,7 +423,7 @@ def main():
         print(f'ok: check_damage {binary}', flush=True)
     check_upgrade_interruption(debug, probe)
     print('ok: check_upgrade_interruption', flush=True)
-    print('catalog lifecycle: debug and speed executables passed')
+    print(f'catalog lifecycle: {len(check_modes.given((debug, speed)))} executables passed')
 
 
 if __name__ == '__main__':

@@ -13,6 +13,8 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 HERE = ROOT / "tests/terminal_input"
@@ -107,7 +109,7 @@ def main():
     require("decide" in text, f"the false statement failed for another reason\n{text}")
 
     # Public consumer with checked memory in both modes.
-    for mode in ("-debug", "-o:speed"):
+    for mode in check_modes.select(("-debug", "-o:speed")):
         text = run("consumer" + mode.replace(":", "-"), [
             "odin", "test", HERE / "consumer", "-vet", mode, "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
             "-define:ODIN_TEST_THREADS=1", f"-out:{work}/consumer{mode.replace(':', '-')}"])
@@ -133,7 +135,7 @@ def main():
 
     vet = "-vet-packages:main,tui,terminalinput"
     clean = work / "replay-clean"
-    run("replay-build", ["odin", "build", HERE / "replay", "-vet", vet, "-o:speed", f"-out:{clean}"])
+    run("replay-build", ["odin", "build", HERE / "replay", "-vet", vet, check_modes.tool(), f"-out:{clean}"])
     text = run("replay-clean", [clean, *witnesses, *seeded])
     require(f"Replayed {len(witnesses) + len(seeded)} traces" in text, "replay count changed")
 
@@ -150,7 +152,7 @@ def main():
         require(production.count(old) == 1, f"mutant {name} must match one place")
         source.write_text(production.replace(old, new))
         binary = work / ("replay-" + name)
-        run("mutant-build-" + name, ["odin", "build", tree / "tests/terminal_input/replay", "-o:speed",
+        run("mutant-build-" + name, ["odin", "build", tree / "tests/terminal_input/replay", check_modes.tool(),
                                      f"-out:{binary}"], cwd=tree)
         trace = [p for p in witnesses if p.name.startswith(witness)]
         require(len(trace) == 1, f"witness {witness} is missing")
@@ -160,7 +162,7 @@ def main():
 
     # The shipped entry point on headless PTYs, with the unchanged status view checks.
     plain = []
-    for mode in ("-debug", "-o:speed"):
+    for mode in check_modes.select(("-debug", "-o:speed")):
         label = mode.replace(":", "-")
         binary = work / ("noko" + label)
         run("cli-build" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", "odin/cmd/noko", "-vet", vet, mode, f"-out:{binary}"])
@@ -174,7 +176,8 @@ def main():
         private.mkdir()
         run("cli-input" + label, [sys.executable, "-B", HERE / "pty_check.py", binary, private])
         plain.append((private / "plain.txt").read_bytes())
-    require(plain[0] == plain[1], "plain output differs between modes")
+    if len(plain) > 1:
+        require(plain[0] == plain[1], "plain output differs between modes")
     print(f"terminal input: {CONSUMER_TESTS} consumer tests per mode, {len(witnesses)} witnesses, "
           f"{len(seeded)} seeded traces, {len(MUTANTS)} mutants rejected, 8 PTY cases per mode")
 

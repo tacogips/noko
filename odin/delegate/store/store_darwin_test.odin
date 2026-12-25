@@ -217,9 +217,12 @@ test_lock_probing :: proc(t: ^testing.T) {
 	threads: [4]^thread.Thread
 	for &p, i in probers {
 		p.fd = f.fd
+		// lifetime: probers outlives the joins below.
 		threads[i] = thread.create_and_start_with_poly_data(&p, probe_many)
+		testing.expect(t, threads[i] != nil)
 	}
 	for th in threads {
+		if th == nil {continue}
 		thread.join(th)
 		thread.destroy(th)
 	}
@@ -232,7 +235,7 @@ Holder :: struct {
 }
 
 @(private)
-drop_later :: proc(h: ^Holder) {
+drop_later :: proc(h: Holder) {
 	time.sleep(15 * time.Millisecond)
 	_ = posix.close(h.fd)
 }
@@ -265,7 +268,11 @@ test_lock_acquiring :: proc(t: ^testing.T) {
 	testing.expect_value(t, names(&f), 2)
 	h := Holder{posix.openat(posix.FD(f.fd), "b.lock", {})}
 	testing.expect(t, flock(i32(h.fd), LOCK_SH | LOCK_NB) == 0)
-	th := thread.create_and_start_with_poly_data(&h, drop_later)
+	th := thread.create_and_start_with_poly_data(h, drop_later)
+	if !testing.expect(t, th != nil) {
+		_ = posix.close(h.fd)
+		return
+	}
 	kept: Lock
 	testing.expect_value(t, lock_acquire(&kept, f.fd, "b.lock", true), Lock_State.Free)
 	thread.join(th)

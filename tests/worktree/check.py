@@ -12,6 +12,8 @@ import re
 import subprocess
 import sys
 import tempfile
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/workboard"
@@ -87,7 +89,7 @@ def main():
 
     # Unit tests in checked and speed modes with bad memory fatal.
     for package in ("workboard", "workplan", "workview", "workcli", "operator"):
-        for mode in ("none", "speed"):
+        for mode in check_modes.select(("none", "speed")):
             run(f"{package}-{mode}", ["odin", "test", ROOT / "odin" / package, "-vet", f"-o:{mode}",
                                       "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
                                       "-define:ODIN_TEST_THREADS=1", f"-out:{work}/{package}-{mode}"])
@@ -99,7 +101,7 @@ def main():
         require(test in text, f"control {mutant} did not fail {test}")
 
     # Public consumer on real private directories, both modes.
-    for mode, extra in (("none", ["-debug"]), ("speed", [])):
+    for mode, extra in check_modes.select((("none", ["-debug"]), ("speed", []))):
         binary = work / ("consumer-" + mode)
         run("consumer-build-" + mode, ["odin", "build", TESTS / "consumer", "-vet",
                                        "-vet-packages:main,workboard,store", f"-o:{mode}", *extra,
@@ -138,11 +140,11 @@ def main():
     # Production replay, clean first, then each control must differ on its field.
     replay = PKG / "treereplay"
     clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", replay, "-vet", "-o:speed", f"-out:{clean}"])
+    run("replay-build-clean", ["odin", "build", replay, "-vet", check_modes.tool(), f"-out:{clean}"])
     run("replay-clean", [clean, *traces], env={"RAVEN_RUN_DIR": str(work)})
     for mutant, (_, field) in CONTROLS.items():
         binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", replay, "-vet", "-o:speed",
+        run("replay-build-" + mutant, ["odin", "build", replay, "-vet", check_modes.tool(),
                                          f"-define:WORKBOARD_MUTANT={mutant}", f"-out:{binary}"])
         failing = None
         for trace in traces:
@@ -164,7 +166,7 @@ def main():
     summary["coverage"] = {"witnesses": witness_count, "seeds": SEEDS, "steps_per_seed": STEPS}
 
     # Real command line journeys, debug and speed builds.
-    for label, flags in (("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"])):
+    for label, flags in check_modes.select((("debug", ["-debug", "-o:none"]), ("speed", ["-o:speed"]))):
         exe = work / ("noko-" + label)
         run("build-noko-" + label, ["python", "-IB", str(ROOT / "scripts/noko_artifact.py"), "build", "--", "odin", "build", ROOT / "odin/cmd/noko", "-vet",
                                      "-vet-packages:main,workcli,workplan,workview,operator",

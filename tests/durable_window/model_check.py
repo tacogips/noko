@@ -83,6 +83,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 sys.path.insert(0, str(ROOT / "odin" / "runhost"))
 from odin_paths import build_dir  # noqa: E402
 from scratch import active_run  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 SEEDS = (12345, 20260)
 RANDOM_TRACES = 300
@@ -370,7 +372,7 @@ class Gate:
 
     def build(self, name, source, mode, out_dir):
         exe = Path(out_dir) / name
-        flags = ["-debug"] if mode == "debug" else ["-o:speed"]
+        flags = ["-debug"] if mode == "debug" else [check_modes.tool()]
         self.cmd(f"build-{name}", ["odin", "build", source, "-vet", "-vet-packages:main,flowrun,runstate", *flags,
                                    f"-out:{exe}"])
         return exe
@@ -380,7 +382,7 @@ class Gate:
 
     def stage_replay(self):
         self.stage("replay")
-        for mode in ("debug", "speed"):
+        for mode in check_modes.select(("debug", "speed")):
             exe = self.build(f"replay-{mode}", REPLAY, mode, self.work)
             groups = [("directed", list(self.directed.values()))]
             groups += [(f"random-{seed}", traces) for seed, traces in self.random]
@@ -505,7 +507,7 @@ class Gate:
         found = {p.name[: -len(".itf.json")]: p for p in out.glob("*.itf.json")}
         self.need(sorted(found) == sorted(CLOCK_WITNESSES), f"clock traces {sorted(found)} != {sorted(CLOCK_WITNESSES)}")
         clean = f"Replayed {len(found)} traces (clock) leaks=0 bad_frees=0"
-        for mode in ("debug", "speed"):
+        for mode in check_modes.select(("debug", "speed")):
             exe = self.build(f"clock-{mode}", CLOCK_REPLAY, mode, self.work)
             text = self.cmd(f"clock-{mode}-replay", [exe, *found.values()])
             self.need(text.splitlines().count(clean) == 1, f"missing clean clock replay line in {mode}")

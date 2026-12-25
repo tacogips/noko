@@ -24,6 +24,8 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'odin' / 'catalog'))
 from check_server import Server, denied  # noqa: E402
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 CUTS = ('activation-before-begin-v1', 'activation-after-column-v1', 'activation-after-marker-table-v1',
         'activation-after-marker-v1', 'activation-after-update-v1', 'activation-before-commit-v1',
@@ -500,8 +502,8 @@ def check_imports(work):
 def main():
     if len(sys.argv) != 4:
         raise SystemExit(__doc__)
-    debug, speed, probe = (str(Path(p).resolve(strict=True)) for p in sys.argv[1:])
-    for binary in (debug, speed):
+    debug, speed, probe = (str(Path(p).resolve(strict=True)) if p else "" for p in sys.argv[1:])
+    for binary in check_modes.given((debug, speed)):
         for check in (check_cli, check_graphql, check_race, check_update_race, check_contention,
                       check_visibility, check_envelope):
             with ExitStack() as stack:

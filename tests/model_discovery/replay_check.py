@@ -15,6 +15,8 @@ import subprocess
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.append(str(ROOT / "scripts"))
+import check_modes
 WITNESSES = {
     "refresh_keeps_user_run", "user_over_fetched_run", "explicit_wins_run", "failure_run",
     "concurrent_set_run", "concurrent_clear_run", "previous_run", "bad_default_run",
@@ -80,7 +82,7 @@ def main():
             sys.exit(f"mutant {name}: edit target not found exactly once")
         path.write_text(text.replace(old, new))
         mutant = tree / "replay-bin"
-        require(run(["odin", "build", tree / "odin" / "modelconfig" / "replay", "-vet", f"-out:{mutant}"]),
+        require(run(["odin", "build", tree / "odin" / "modelconfig" / "replay", "-vet", *check_modes.plain(), f"-out:{mutant}"]),
                 f"mutant {name} build")
         result = run([mutant, directed[witness]])
         output = result.stdout + result.stderr

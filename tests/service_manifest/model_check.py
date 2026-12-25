@@ -26,6 +26,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 MODEL = ROOT / "odin" / "servicemanifest" / "service_manifest.qnt"
@@ -307,7 +310,7 @@ def main():
     docs = check_witnesses(traces)
 
     binaries = {}
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         binary = work / f"replay-{mode}"
         code, _ = run(["odin", "build", REPLAY, "-vet", "-vet-packages:main", f"-o:{mode}", f"-out:{binary}"],
                       work, f"build-replay-{mode}")

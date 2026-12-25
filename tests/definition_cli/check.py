@@ -15,6 +15,9 @@ import signal
 import sqlite3
 import subprocess
 from contextlib import ExitStack
+import sys
+sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
+import check_modes  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location(
     "definition_edit_gate", Path(__file__).resolve().parents[1] / "definition_edits" / "check.py")
@@ -50,7 +53,7 @@ def unit():
                   "definition_cli_dispatch_claims_only_its_words",
                   "definition_cli_paths_collapse_and_refuse_parents",
                   "lifecycle_dispatch_takes_exact_words_only")), 3))
-    for mode in ("none", "speed"):
+    for mode in check_modes.select(("none", "speed")):
         for package, names, count in suites:
             label = f"cli-unit-{Path(package).name}-{mode}"
             cmd = ["odin", "test", package, "-vet", f"-o:{mode}", *edits.MEMORY, f"-out:{RUN}/{label}"]
@@ -76,10 +79,10 @@ def model():
     require(all(p.is_file() for p in named) and len(list(traces.glob("*.itf.json"))) == len(named),
             "the witness traces are not exactly the named set")
     replay = RUN / "cli-replay"
-    run("cli-replay-build", ["odin", "build", REPLAY, "-vet", f"-out:{replay}"])
+    run("cli-replay-build", ["odin", "build", REPLAY, *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("cli-replay", [replay, *named])
     mutant = RUN / "cli-replay-foreign"
-    run("cli-mutant-build", ["odin", "build", REPLAY, "-define:DEFINITION_CLI_MUTANT=foreign_owner",
+    run("cli-mutant-build", ["odin", "build", REPLAY, *check_modes.plain(), "-define:DEFINITION_CLI_MUTANT=foreign_owner",
                              f"-out:{mutant}"])
     out = run("cli-mutant", [mutant, traces / "isolation_run.itf.json"], expect=(1,))
     require("step=3 field=status" in out, "the ownership mutant did not diverge on the foreign target")
@@ -389,7 +392,7 @@ def interrupted(probe, binary, stack):
 
 
 def processes():
-    for mode, flags in (("checked", ["-debug"]), ("speed", ["-o:speed"])):
+    for mode, flags in check_modes.select((("checked", ["-debug"]), ("speed", ["-o:speed"]))):
         binary = str(RUN / f"noko-cli-{mode}")
         run(f"build-noko-cli-{mode}", ["odin", "build", "odin/cmd/noko", "-vet",
                                        "-vet-packages:main,definitioncli", *flags, f"-out:{binary}"])
@@ -409,10 +412,10 @@ def processes():
             race(binary, stack)
         print(f"process scenario {mode}: ok", flush=True)
     probe = str(RUN / "noko-cli-durability")
-    run("build-cli-probe", ["odin", "build", "odin/cmd/noko", "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
+    run("build-cli-probe", ["odin", "build", "odin/cmd/noko", *check_modes.plain(), "-define:NOKO_CATALOG_DURABILITY_PROBE=true",
                             f"-out:{probe}"])
     with ExitStack() as stack:
-        interrupted(probe, str(RUN / "noko-cli-speed"), stack)
+        interrupted(probe, str(RUN / f"noko-cli-{check_modes.last('checked')}"), stack)
     print("interrupted publication: ok", flush=True)
 
 
