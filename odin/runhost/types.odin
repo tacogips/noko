@@ -133,6 +133,9 @@ Request :: struct {
 	pause_uncertain: bool,
 	// Reconcile only. Every field is parsed from canonical argv text.
 	reconcile:     Reconcile_Args,
+	// Run only. The directory of callee definitions (call_tree_darwin.odin).
+	workflows:     bool,
+	workflow_dir:  string, // borrows argv
 	// Catalog selection. Run starts from has_snapshot instead of file. Resume
 	// may resupply inputs for a catalog binding. The ID and the values borrow
 	// argv or the typed caller for the whole call.
@@ -256,6 +259,9 @@ View :: struct {
 	pending_revision: u64,
 	pending_prompt:  [fr.MAX_QUESTION_PROMPT_BYTES]u8,
 	pending_prompt_len: int,
+	// The "calls" member of a run with workflow calls (call_view_darwin.odin).
+	calls:           [CALLS_JSON_MAX]u8,
+	calls_n:         int,
 	// Version two only. Version one views never carry these fields.
 	// "agentAccess" of the applied plan, empty for a plan without agents.
 	agent_access:    [ACCESS_JSON_MAX]u8,
@@ -277,6 +283,13 @@ Command_Failure :: struct {
 	text: [COMMAND_METADATA_BYTES + 1]u8, // room for the closing brace
 	n:    int,
 	fanout: bool, // a fan-out refusal; listed under stepFailures for every kind
+}
+
+// The workflow named by a call refusal. A validated identifier.
+Call_Detail :: struct {
+	set:    bool,
+	id:     [128]u8,
+	id_len: int,
 }
 
 // The node and variable NAME behind a secret refusal. Never a value.
@@ -329,6 +342,8 @@ Report :: struct {
 	access:     Access_Detail,
 	// Set with codes secret_missing and secret_invalid.
 	command:    Command_Detail,
+	// Set with the call_* codes and a callee refusal.
+	call:       Call_Detail,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in

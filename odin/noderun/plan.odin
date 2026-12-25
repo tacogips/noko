@@ -135,6 +135,7 @@ kind_name :: proc "contextless" (k: fpl.Node_Kind) -> string {
 	case .Command: return "command"
 	case .Sleep: return "sleep"
 	case .Data: return "data"
+	case .Workflow: return "workflow"
 	}
 	return ""
 }
@@ -146,7 +147,7 @@ builtin_of :: proc "contextless" (id: string) -> (fpl.Node_Kind, bool) {
 		return .Data, op != .Gather
 	}
 	for k in fpl.Node_Kind {
-		if k != .Agent && k != .Command && k != .Data && kind_name(k) == id {
+		if k != .Agent && k != .Command && k != .Data && k != .Workflow && kind_name(k) == id {
 			return k, true
 		}
 	}

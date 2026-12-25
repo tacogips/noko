@@ -81,7 +81,7 @@ check_dynamic :: proc(b: ^Backing) -> Diagnostic {
 		if !e.dynamic_items {continue}
 		node := g.steps[e.destination].node
 		kind := g.nodes[node].kind
-		writes := kind == .Command || kind == .Agent && b.access[node].level > .Read_Only
+		writes := kind == .Command || kind == .Workflow || kind == .Agent && b.access[node].level > .Read_Only
 		if writes && (e.ownership == .Read_Only || e.concurrency > 1 && e.ownership == .Unstated) {
 			return {code = .Invalid_Policy, phase = .Graph, at = b.steps[e.source].at}
 		}

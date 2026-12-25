@@ -86,6 +86,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			p.nodes[i].repeatable = c.repeatable
 		case .Sleep: p.nodes[i].kind = .Sleep
 		case .Data: p.nodes[i].kind = .Data
+		case .Workflow: p.nodes[i].kind = .Workflow
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -164,6 +165,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	}
 	for row in p.steps[:p.n_steps] {
 		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
+		if p.nodes[row.node].kind == .Workflow {p.calls += 1}
 	}
 	// A dynamic fan-out needs versioned records even over old kinds only.
 	p.versioned += p.dynamics

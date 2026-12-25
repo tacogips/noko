@@ -43,6 +43,7 @@ Backing :: struct {
 	mode: Plan_Mode,
 	sleeps: [128]u32, // sleep nodes: durationMs
 	datas: [128]Data_Record, // data nodes only
+	workflows: [128]Workflow_Record, // workflow nodes only
 }
 
 #assert(size_of(Backing) <= 2*1024*1024)

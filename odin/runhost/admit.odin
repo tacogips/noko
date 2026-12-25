@@ -45,8 +45,9 @@ admit_checked_plan :: proc(source: []u8, agent_cap: bool, a: mem.Allocator) -> (
 // agent is the validated consent bit. Reopen passes true because launch
 // authority is checked separately against the sealed grant or manifest.
 @(private)
-admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator, command := false) -> (ad: Admitted, code: string) {
-	caps := ph.run_caps(agent, command)
+admit_source :: proc(source: []u8, agent: bool, a: mem.Allocator, command := false, workflow := false) -> (ad: Admitted, code: string) {
+	// A run with calls is versioned, so a reopen that passes command admits it.
+	caps := ph.run_caps(agent, command, command || workflow)
 	handle, d := ph.open(source, nil, caps, a)
 	if d.code != .None {
 		return {}, admit_code_text(d.code)

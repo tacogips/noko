@@ -36,6 +36,26 @@ when RUNHOST_DRIVER {
 		driver__exit :: proc(code: i32) ---
 	}
 
+	// Workflow calls: the cut right after a child made its host directory, and
+	// with RH_CALL_BARRIER=1 the parent's named barriers inside child runs.
+	@(private)
+	driver_call_host :: proc(ctx: rawptr) {
+		st.probe_cut("call_host")
+	}
+
+	@(private)
+	driver_call_barrier_wanted :: proc() -> bool {
+		value := os.get_env_alloc("RH_CALL_BARRIER", context.allocator)
+		defer delete(value, context.allocator)
+		return value == "1"
+	}
+
+	@(private)
+	driver_call_barrier :: proc(ctx: rawptr, point: Barrier_Point) {
+		parent := (^Call_Frame)(ctx).parent
+		if parent.barrier != nil {parent.barrier(parent.ctx, point)}
+	}
+
 	@(private)
 	driver_point_name :: proc(point: Barrier_Point) -> string {
 		switch point {
@@ -432,4 +452,12 @@ history_crash_cut :: proc(name: string) {
 			driver__exit(42)
 		}
 	}
+}
+
+// A named crash cut of a workflow call (call_record, call_dir,
+// call_child_done). Release builds compile this to nothing.
+@(private)
+call_cut :: proc(name: string) {
+	_ = name
+	when RUNHOST_DRIVER {st.probe_cut(name)}
 }

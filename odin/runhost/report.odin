@@ -291,6 +291,11 @@ render_view_json :: proc(b: ^Builder, v: View) {
 	// Commands keep their own member; every other kind shares "stepFailures".
 	render_failures(b, v, ",\"commandFailures\":[", true)
 	render_failures(b, v, ",\"stepFailures\":[", false)
+	if v.calls_n > 0 {
+		bput(b, ",\"calls\":")
+		calls := v.calls // a parameter is not addressable
+		bput(b, string(calls[:v.calls_n]))
+	}
 	bput(b, "}\n")
 }
 
@@ -428,6 +433,10 @@ write_error_line :: proc(out: ^Report, platform: Platform) -> bool {
 		bput(&b, string(out.command.node[:out.command.node_len]))
 		bput(&b, " name=")
 		bput(&b, string(out.command.name[:out.command.name_len]))
+	}
+	if out.call.set {
+		bput(&b, " workflow=")
+		bput(&b, string(out.call.id[:out.call.id_len]))
 	}
 	if out.has_unknown {
 		bput(&b, " id=")

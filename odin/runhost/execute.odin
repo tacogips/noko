@@ -26,6 +26,7 @@ Session :: struct {
 	rule:        Access_Rule,
 	command:     Command_Session,
 	steps:       Step_Hosts, // slots of the other recorded step kinds
+	calls:       Call_Session,
 	admitted:    Admitted,
 	qplan:       ^fr.Plan, // durable question source (legacy contract, no pin)
 	source:      []u8, // exact create-path snapshot bytes, freed after staging
@@ -145,6 +146,7 @@ validate_request :: proc(req: Request) -> bool {
 	} else if len(req.command_dir) != 0 {
 		return false
 	}
+	if !workflows_request_ok(req) {return false}
 	if !progress_request_valid(req) || !prompt_request_valid(req) {
 		return false
 	}
@@ -262,6 +264,7 @@ execute_catalog :: proc(req: Request, host: ^Catalog_Host, platform: Platform, a
 execute_with_host :: proc(
 	req: Request, platform: Platform, cat: ^Catalog_Host, a: mem.Allocator, out: ^Report,
 	guard: ^Control_Guard, observer := false, typed: ^Http_Input = nil, expected: Maybe(u64) = nil,
+	call: ^Call_Frame = nil,
 ) -> int {
 	out^ = {}
 	out.kind = .None
@@ -284,6 +287,7 @@ execute_with_host :: proc(
 	s.guard = guard
 	s.observer = observer
 	s.typed = typed
+	if call != nil {s.calls = {tree = call.tree, frame = call}}
 	s.expected = expected
 	s.root_fd = -1
 	s.host_fd = -1
@@ -315,6 +319,7 @@ execute_with_host :: proc(
 	case .Model_Inspect, .Model_Set:
 		report_error(out, "usage")
 	}
+	call_capture(s) // does nothing without a caller
 	return exit_for_report(out)
 }
 
@@ -491,7 +496,11 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		catalog_cut(CATALOG_CUT_AFTER_SELECT)
 		ad, acode = admit_source_inputs(s.source, ph.input_view(&s.req.inputs), supplied, s.a)
 	} else {
-		ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands)
+		if s.calls.frame != nil {
+			ad, acode = admit_bound(s.source, s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
+		} else {
+			ad, qplan, acode = admit_or_question(s.source, supplied || typed, s.a, command = req.commands, workflow = req.workflows)
+		}
 	}
 	if len(acode) != 0 {
 		report_error(out, acode)
@@ -539,16 +548,18 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 		report_error(out, "usage")
 		return
 	}
-	if plan.agents > 0 && !supplied && !typed {
+	if !calls_open(s, out) {return}
+	need_agents, need_commands := tree_need(s)
+	if need_agents && !supplied && !typed {
 		report_error(out, "denied")
 		return
 	}
-	if plan.agents == 0 && (supplied || typed) {
+	if !need_agents && (supplied || typed) {
 		report_error(out, "denied")
 		return
 	}
 	// Commands need their own grant, and a grant needs commands.
-	if (plan.commands > 0) != req.commands || typed && req.commands {
+	if need_commands != req.commands || typed && req.commands {
 		report_error(out, "denied")
 		return
 	}
@@ -635,6 +646,8 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if req.commands && !command_secrets(s, out) {
 		return
 	}
+	// Every gate passed, so call steps may start. A child was admitted by its root.
+	s.calls.granted = plan.calls > 0
 	// Walk the root and arm signals before creating anything durable.
 	root_fd, device, inode, wreason := walk_root(req.root)
 	if wreason != .None {
@@ -728,6 +741,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 	if req.commands {
 		fp = command_fingerprint(req.command_dir, req.has_grant, req.grant)
 	}
+	if plan.calls > 0 {fp = s.calls.tree.digest}
 	stall_ms: u64
 	progress_pol: rc.Policy
 	grant_fp := fp
@@ -885,6 +899,7 @@ execute_run :: proc(s: ^Session, out: ^Report) {
 			return
 		}
 	}
+	if !calls_stage(s, out) {return}
 	if r := write_immutable(host_fd, "source", s.source, device); r != .None {
 		set_store_error(out, r, .Stage)
 		return
@@ -1254,6 +1269,8 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 	if s.is_catalog {
 		// Frozen bytes recompiled with the resupplied inputs. No catalog read.
 		ad, acode = admit_source_inputs(source_buf[:sn], ph.input_view(&s.req.inputs), true, s.a)
+	} else if s.calls.frame != nil {
+		ad, acode = admit_bound(source_buf[:sn], s.calls.frame.bindings[:s.calls.frame.n_bindings], s.a)
 	} else {
 		ad, qplan, acode = admit_or_question(source_buf[:sn], true, s.a, info.version, info.header.commands)
 	}
@@ -1289,6 +1306,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		structural(s, out, "corrupt_validate")
 		return
 	}
+	if !calls_reopen(s, out) {return}
 	// The record generation that admitted this run, never the current one.
 	s.rule = info.rule
 	apply_access_rule(plan, s.rule)
@@ -1404,11 +1422,14 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 		supplied := req.has_grant || req.profile_mode
 		// --commands on a run without command steps is refused like any other
 		// foreign authority.
-		if req.commands && plan.commands == 0 {
+		need_agents, need_commands := tree_need(s)
+		if req.commands && !need_commands {
 			report_error(out, "denied")
 			return
 		}
-		if plan.commands > 0 {
+		if plan.calls > 0 {
+			grant_matches = calls_grant_ok(s)
+		} else if plan.commands > 0 {
 			// One fingerprint seals the directory and the agent grant together.
 			grant_matches = req.commands && len(req.allow_model) == 0 && !req.profile_mode &&
 				(!req.has_grant || fr.grant_valid(&req.grant)) &&
@@ -1436,7 +1457,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			grant_matches = req.has_grant && fr.grant_valid(&req.grant) && fp_now == fp &&
 				len(req.allow_model) == 0
 		}
-		if plan.agents == 0 && supplied {
+		if !need_agents && supplied {
 			report_error(out, "denied")
 			return
 		}
@@ -1460,7 +1481,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			fill_view(s, out)
 			return
 		}
-		launches := plan.agents > 0 || plan.commands > 0
+		launches := need_agents || need_commands || plan.calls > 0
 		if launches && !safety && !grant_matches {
 			report_error(out, "denied")
 			return
@@ -1489,6 +1510,7 @@ execute_reopen :: proc(s: ^Session, out: ^Report) {
 			if refuse_access(s, out, plan) {
 				return
 			}
+			s.calls.granted = plan.calls > 0 && !safety
 			s.command.granted = plan.commands > 0 && !safety
 			if s.command.granted && !command_secrets(s, out) {
 				return

@@ -30,6 +30,7 @@ Node_Kind :: enum u8 {
 	Command = 4,
 	Sleep   = 5,
 	Data    = 6,
+	Workflow = 10,
 }
 
 Succ_Kind :: enum u8 {
@@ -85,6 +86,7 @@ Plan :: struct {
 	entry:    u32,
 	agents:   int, // number of agent steps
 	commands: int, // number of command steps
+	calls:    int, // number of workflow call steps (flowplan/local)
 	versioned: int, // number of steps whose kind needs version 4 records
 	dynamics: int, // number of dynamic fan-out sources (dynamic.odin)
 	admitted: bool,

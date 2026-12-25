@@ -220,6 +220,25 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	workflow_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, dir, found, wok := strip_workflows(rest, &workflow_buf)
+		// Resume never reads definitions: they are frozen with the run.
+		if !wok || found && op != .Run {
+			return {}, .Usage
+		}
+		if found {
+			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
+			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
+				return {}, .Usage
+			}
+			for token in stripped {
+				if token == "--allow-model" {return {}, .Usage}
+			}
+			req.workflows, req.workflow_dir = true, dir
+		}
+		rest = stripped
+	}
 	command_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, dir, found, cok := strip_commands(rest, &command_buf)

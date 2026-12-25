@@ -438,6 +438,7 @@ fill_view :: proc(s: ^Session, out: ^Report) {
 		http := s.typed != nil || kind == .Http || catalog_binding_kind(s.binding_bytes[:]) == .Http
 		v.agent_access_n = render_agent_access(v.agent_access[:], plan, http)
 	}
+	fill_calls(s, &v)
 	out.view = v
 	out.kind = .View_Report
 }
@@ -1148,6 +1149,7 @@ dispatch_one :: proc(s: ^Session, key: rs.Key, out: ^Report) -> bool {
 	if kind == .Command {
 		has_auth = s.command.granted
 	}
+	if kind == .Workflow {has_auth = s.calls.granted}
 	if http_agent {
 		// No legacy grant ever stands in for HTTP authority.
 		has_auth = s.http_on && s.http != nil && !s.has_grant && http_prompt_ok(input_copy) &&

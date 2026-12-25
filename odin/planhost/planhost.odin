@@ -17,11 +17,12 @@ local_caps :: proc(check_agent: bool) -> fp.Capabilities {
 // The durable run and `validate`, which launches nothing, also admit command
 // steps and the gated kinds. Every other profile keeps command = false and
 // no gated kind. Sleep and data steps need no launch consent.
-run_caps :: proc(agent, command: bool) -> fp.Capabilities {
+run_caps :: proc(agent, command: bool, workflow := false) -> fp.Capabilities {
 	caps := local_caps(agent)
 	caps.command = command
 	caps.kinds += {.Sleep}
 	caps.kinds += {.Data}
+	if workflow {caps.kinds += {.Workflow}}
 	caps.dynamic_items = true
 	return caps
 }
