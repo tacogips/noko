@@ -111,3 +111,9 @@ service, with a saved account that fixes the endpoint, bucket, key prefix and
 rights. It uses `transport`, `auth`, `secret` and Soko's pure `sigv4` and `s3xml`
 packages, not Soko's `s3` client. The local `storage` verbs and packages are
 unchanged (`docs/migration/noko-s3-live.md`, `mise run verify:s3-live`).
+
+`odin/connectors/github` downloads one public repository snapshot over that
+transport, with no credential. `pkgregistry` holds the address grammar,
+`pkgarchive` reads the `git archive` ZIP file, and `pkgstore/local` takes the
+download as an injected service, so it links no TLS
+(`docs/migration/noko-package-github.md`, `mise run verify:package-github`).

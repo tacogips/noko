@@ -26,7 +26,7 @@ UNAVAILABLE = ()
 # Refusals of the package store verbs that need no installed package.
 STORE_REFUSALS = (
     (("install", "absent"), 1, "package not found in offline registry: absent"),
-    (("install", "https://github.com/owner/repo"), 1, "remote package sources are not available offline"),
+    (("install", "https://github.com/owner/repo/tree/main"), 1, "invalid GitHub package URL"),
     (("install",), 2, "expected one package source"),
     (("ci",), 1, "missing lockfile"),
     (("update", "absent"), 1, "package absent is not installed"),

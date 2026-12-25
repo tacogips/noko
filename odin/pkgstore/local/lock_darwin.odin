@@ -128,6 +128,7 @@ digest_values :: proc(data: string) -> json.Array {
 Entry :: struct {
 	name, version, digest, registry: string,
 	source_kind, reference:          string,
+	revision, branch:                string, // of a GitHub source, "" otherwise
 	dependencies:                    []string, // sorted
 	raw:                             json.Object,
 }
@@ -154,6 +155,8 @@ lock_entry :: proc(key: string, value: json.Value) -> (e: Entry, ok: bool) {
 	case KIND_SOURCE, KIND_ARCHIVE, KIND_INSTALLED, KIND_REGISTRY, KIND_GITHUB:
 	case: return e, false
 	}
+	e.revision = text_member(source, "gitRevision")
+	e.branch = text_member(e.raw, "branch")
 	integrity := object_member(e.raw, "integrity")
 	e.digest = text_member(integrity, "digest")
 	if text_member(integrity, "format") != DIGEST_FORMAT || !view.valid_sha256(e.digest) {return e, false}
@@ -260,7 +263,7 @@ entry_fingerprint :: proc(e: Entry) -> json.Array {
 }
 
 @(private)
-new_entry :: proc(name, version, digest, registry, source_kind, reference: string, dependencies: []string) -> Entry {
+new_entry :: proc(name, version, digest, registry, source_kind, reference: string, dependencies: []string, revision := "", branch := "") -> Entry {
 	integrity := make(json.Object)
 	integrity["algorithm"] = json.String("sha256")
 	integrity["format"] = json.String(DIGEST_FORMAT)
@@ -268,6 +271,7 @@ new_entry :: proc(name, version, digest, registry, source_kind, reference: strin
 	source := make(json.Object)
 	source["kind"] = json.String(source_kind)
 	source["reference"] = json.String(reference)
+	if revision != "" {source["gitRevision"] = json.String(revision)}
 	names := slice.clone(dependencies)
 	slice.sort(names)
 	raw := make(json.Object)
@@ -275,11 +279,12 @@ new_entry :: proc(name, version, digest, registry, source_kind, reference: strin
 	raw["version"] = json.String(version)
 	raw["kind"] = json.String("workflow")
 	if registry != "" {raw["registry"] = json.String(registry)}
+	if branch != "" {raw["branch"] = json.String(branch)}
 	raw["source"] = source
 	raw["integrity"] = integrity
 	raw["dependencies"] = text_array(names)
 	raw["plugins"] = make(json.Array)
-	return Entry{name, version, digest, registry, source_kind, reference, names, raw}
+	return Entry{name, version, digest, registry, source_kind, reference, revision, branch, names, raw}
 }
 
 @(private)

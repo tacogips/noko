@@ -215,7 +215,7 @@ In `tests/package_lifecycle/cli.py`, update `UNAVAILABLE` to `("publish",)` only
 
 The following historical Rust capabilities depend on live network endpoints, external runtimes or separate slices and remain explicitly refused offline.
 
-* Live GitHub repository cloning in `checkout` and `GitHub` source re-acquisition in `update` or `ci`.
+* GitHub `install`, `checkout`, `update` and `ci` of public repositories are implemented in `noko-package-github.md` (written, not yet built or run). Private repositories remain refused.
 * Remote HTTPS registry fetching or `--refresh` against live endpoints.
 * `Cli.package.publish` (handled in a separate independent slice and kept unavailable in `odin/pkgcli`).
 * Container pre-install scanning (`--pre-install-check` container runner) and external package code execution.

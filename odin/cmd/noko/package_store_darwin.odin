@@ -3,24 +3,30 @@ package main
 // Argument grammar and host wiring of the package store verbs. Parsing performs
 // no I/O. Package validation stays with pkgcli and is injected as a service.
 
+import "base:runtime"
 import "core:encoding/json"
 import "core:fmt"
 import "core:strings"
 import "core:sys/posix"
+import connector_github "../../connectors/github"
+import transport "../../connectors/transport"
 import pdfcli "../../pdfcli"
 import pkgcli "../../pkgcli"
 import store "../../pkgstore"
 import pkglocal "../../pkgstore/local"
+import reg "../../pkgregistry"
 
-PACKAGE_STORE_USAGE :: `Usage: noko package install [SOURCE] [--source SOURCE] [--locked] [--overwrite] [--no-dependencies] [REGISTRY]
+PACKAGE_STORE_USAGE :: `Usage: noko package install [SOURCE|URL] [--source SOURCE] [--locked] [--overwrite] [--no-dependencies] [REGISTRY]
        noko package ci [NAME] [--source SOURCE] [--no-dependencies] [REGISTRY]
-       noko package update NAME [--dry-run] [--local-path DIR] [--registry-local-path DIR]
+       noko package update NAME|URL [--dry-run] [--local-path DIR] [--registry-local-path DIR]
        noko package remove NAME
        noko package checkout NAME [--destination DIR] [--overwrite]
+       noko package checkout URL [--overwrite]
        noko package sync [--scope user|project|all]
        noko package run TARGET [--store DIR] [--input FILE] [GRANT]
        noko package temp-run PATH [--store DIR] [--input FILE] [GRANT]
 Common: [--scope project|user] [--working-dir DIR] [--output text|json]
+URL: https://github.com/OWNER/REPO[/tree/REF/PATH], public repositories only
 REGISTRY: [--registry ID] [--registry-url URL] [--local-path DIR] [--registry-local-path DIR]
 GRANT: --authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]
 `
@@ -148,6 +154,11 @@ package_store_parse :: proc(args: []string, allocator := context.allocator) -> (
 
 Package_Store_Host :: struct {
 	cwd, home: string,
+	// lifetime: package_store_main owns the client, opens it on the first
+	// download and closes it after pkglocal.run returns. The host is never
+	// copied, so the client keeps its address.
+	client:    transport.Client,
+	connected: bool,
 }
 
 // A refusal of the package service without its command prefix.
@@ -177,6 +188,21 @@ package_verify_service :: proc(ctx: rawptr, scope: string) -> string {
 	defer pkgcli.outcome_destroy(&result)
 	if result.code != 0 {return package_service_reason(result.err)}
 	return ""
+}
+
+// The heap allocator, not the arena of the command: the transport starts a
+// guard thread and the client outlives that arena.
+package_github_service :: proc(ctx: rawptr, source: reg.Github_Source, revision, path: string) -> string {
+	host := (^Package_Store_Host)(ctx)
+	if !host.connected {
+		if !connector_github.open(&host.client, nil, runtime.heap_allocator()) {
+			return connector_github.message({status = .Unsupported})
+		}
+		host.connected = true
+	}
+	result := connector_github.fetch(&host.client, source, revision, path)
+	if result.status == .Ok {return ""}
+	return connector_github.message(result)
 }
 
 package_real_path :: proc(path: string) -> (string, bool) {
@@ -215,9 +241,15 @@ package_store_main :: proc(args: []string) -> int {
 	if typed := string(posix.getenv("HOME")); strings.has_prefix(typed, "/") {
 		if resolved, ok := package_real_path(typed); ok {home = resolved}
 	}
-	host := Package_Store_Host{cwd, home}
+	host := Package_Store_Host{cwd = cwd, home = home}
+	defer if host.connected {transport.client_close(&host.client)}
 	environment := pkglocal.Env{cwd, home, package_database_path(string(posix.getenv("NOKO_DB_PATH")), home)}
-	services := pkglocal.Services{&host, package_validate_service, package_verify_service}
+	services := pkglocal.Services {
+		ctx          = &host,
+		validate     = package_validate_service,
+		verify_scope = package_verify_service,
+		github       = package_github_service,
+	}
 	result := pkglocal.run(command.options, environment, services)
 	defer pkglocal.outcome_destroy(&result)
 	if !pdfcli.write_all(.Out, result.out) {

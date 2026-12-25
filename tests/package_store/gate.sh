@@ -37,7 +37,7 @@ vetted=pkgstore,pkgstore_local,pkgview,pkgcli,pkgarchive,pkgindex,pkgregistry
 command_tests=main.package_store_claims_exactly_the_eight_verbs,main.package_store_parsing_refuses_before_any_effect,main.package_store_parsing_keeps_selectors_and_grants
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for spec in pkgstore:5 pkgstore/local:3; do
+  for spec in pkgstore:5 pkgstore/local:4; do
     package=${spec%:*}
     out=$(odin test "odin/$package" -vet -vet-packages:"$vetted" -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/$mode/package-test" 2>&1) || { echo "$out"; exit 1; }
     echo "$out"

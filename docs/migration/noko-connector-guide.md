@@ -170,3 +170,7 @@ needs fixed hosts, and the S3 host belongs to the account. The client is given
 exactly that host, the store service is `s3`, and the record holds a secret
 access key that only signs and is never sent
 (`docs/migration/noko-s3-live.md`).
+
+
+GitHub is anonymous: `connectors/github` sends no credential, so `noko package`
+reaches public repositories only.
