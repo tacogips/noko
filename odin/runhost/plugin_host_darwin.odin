@@ -136,7 +136,8 @@ plugin_prepare :: proc(s: ^Session, slot_idx: int, ticket: fr.Ticket) -> bool {
 	}
 	mem.zero_explicit(slot, size_of(Plugin_Slot))
 	slot.a = s.a
-	exe := pr.self_path(&slot.guard)
+	guard := s.platform.plugin_guard
+	exe := guard(s.platform.ctx, &slot.guard) if guard != nil else pr.self_path(&slot.guard)
 	if exe == "" {return false}
 	slot.guard_n = len(exe)
 	slot.view = view

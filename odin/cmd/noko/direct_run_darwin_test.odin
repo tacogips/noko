@@ -6,6 +6,7 @@ package main
 // refused or decoded before any file, catalog, store or process is opened.
 
 import directrun "../../directrun"
+import pdfcli "../../pdfcli"
 import runhome "../../runhome"
 import runhost "../../runhost"
 import "base:runtime"
@@ -114,6 +115,93 @@ session_allocation_failures_refuse_before_any_effect :: proc(t: ^testing.T) {
 		info, err := os.stat(journal, context.temp_allocator)
 		testing.expect(t, err == nil && info.size == 0)
 	}
+}
+
+// What reached the sink, and what the builder was given.
+@(private = "file")
+Report_Record :: struct {
+	text:         [1024]u8,
+	n, sends:     int,
+	calls, fail:  int, // builder allocations seen, and the one that fails
+	refused:      bool,
+	broken_sink:  bool,
+}
+
+@(private = "file")
+record_sink :: proc(stream: pdfcli.Stream, data: string) -> bool {
+	r := (^Report_Record)(context.user_ptr)
+	r.sends += 1
+	r.n = copy(r.text[:], data)
+	return !r.broken_sink
+}
+
+@(private = "file")
+refuse_nth :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, runtime.Allocator_Error) {
+	r := (^Report_Record)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		r.calls += 1
+		if r.calls == r.fail {
+			r.refused = true
+			return nil, .Out_Of_Memory
+		}
+	}
+	return runtime.heap_allocator_proc(nil, mode, size, alignment, old_memory, old_size, loc)
+}
+
+// A builder that cannot grow sends nothing, whichever allocation fails.
+@(test)
+a_session_report_is_sent_whole_or_not_at_all :: proc(t: ^testing.T) {
+	buf: [posix.PATH_MAX + 1]u8
+	home, made := private_folder(t, &buf)
+	if !made {return}
+	n, failure := runhome.reserve(home)
+	if !testing.expect(t, failure.reason == .None && n == 1) {return}
+	path_buf: [runhome.MAX_NAME + posix.PATH_MAX]u8
+	run_path, rooted := runhome.root(home, n, path_buf[:])
+	if !testing.expect(t, rooted) {return}
+	store := fmt.tprintf("%s/%s", run_path, "0000000000000001")
+	if !testing.expect(t, os.make_directory(store, {.Read_User, .Write_User, .Execute_User}) == nil) {return}
+	journal := fmt.tprintf("%s/journal", store)
+	if !testing.expect(t, os.write_entire_file(journal, []u8{}, {.Read_User, .Write_User}) == nil) {return}
+
+	// An empty journal names no workflow and cannot be read.
+	row := `{"sessionId":"1","workflowId":null,"status":"unreadable"`
+	table := "SESSION\tWORKFLOW\tSTATUS\n1\t-\tUnreadable\n"
+	Case :: struct {args: []string, want: string}
+	cases := [?]Case {
+		{{"list"}, table},
+		{{"latest"}, table},
+		{{"list", "--output", "json"}, fmt.tprintf("[%s}]\n", row)},
+		{{"latest", "--output", "json"}, fmt.tprintf("%s}\n", row)},
+		{{"show", "1"}, fmt.tprintf("run: 1\nworkflow: -\nversion: -\nstatus: unreadable\nstore: %s\n", run_path)},
+		{{"show", "1", "--output", "json"}, fmt.tprintf("%s,\"version\":null,\"store\":\"%s\"}}\n", row, run_path)},
+	}
+	for c in cases {
+		grown := 0
+		for fail in 1 ..= 32 {
+			r := Report_Record{fail = fail}
+			context.user_ptr = &r
+			code := default_session_at(home, c.args, {builder = {refuse_nth, &r}, sink = record_sink})
+			if r.refused {
+				testing.expectf(t, code == 1 && r.sends == 0, "%v allocation %d: exit %d, %d sends", c.args, fail, code, r.sends)
+				grown = fail
+				continue
+			}
+			testing.expect_value(t, code, 0)
+			testing.expect_value(t, r.sends, 1)
+			testing.expect_value(t, string(r.text[:r.n]), c.want)
+			break
+		}
+		// The first allocation and at least one later growth were refused.
+		testing.expectf(t, grown >= 2, "%v: only %d allocations", c.args, grown)
+	}
+	r := Report_Record{broken_sink = true}
+	context.user_ptr = &r
+	testing.expect_value(t, default_session_at(home, {"list"}, {sink = record_sink}), 1)
 }
 
 @(private = "file")

@@ -30,7 +30,8 @@ in `model.qnt` / `publication.qnt`, all preserved unchanged):
   fences ordinary `append` until `recover` commits `Ambiguous` for
   uncertain dispatched work; uncertain effects are never relaunched.
 - Replay: `rebuild` folds the selected history through `rs.rebuild` with
-  a streaming reader, verifies the chain envelope per frame, and returns
+  a streaming reader, verifies the chain envelope per frame (the validation and
+  staging loops read `FRAME_BLOCK` frames per call), and returns
   distinct `Missing_Result`/`Bad_Result`/`Cancelled` reasons.
   `inspect` exposes terminal metadata without reading agent blobs.
 - Storage hygiene: non-local volumes rejected at `acquire` (`fstatfs`

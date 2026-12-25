@@ -6075,6 +6075,7 @@ python -B "$deps" odin/flowplan --require odin/agentaccess --forbid odin/command
 python -B "$deps" odin/flowrun --require odin/adapter --forbid odin/commandrun --forbid odin/runhost --forbid odin/cmd
 python -B "$deps" odin/runhost --require odin/commandrun --require odin/runstate --forbid odin/cmd --forbid vendor/raven
 python -B tests/command_steps/work_claim.py
+python -B tests/command_steps/controls_check.py
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
@@ -6719,7 +6720,7 @@ python -B "$deps" odin/runhost --require odin/stepgrant --require odin/statestep
 opts="-vet -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"
 for mode in $check_modes; do
   mkdir "$work/$mode"
-  for suite in cachepolicy statestep statestep/host flowplan flowplan/local runstate; do
+  for suite in cachepolicy statestep statestep/host workflowcache flowplan flowplan/local runstate; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
   for row in flowrun:1 runhost:6; do
@@ -6827,7 +6828,7 @@ for mode in $check_modes; do
   for suite in pluginrun pluginexec pluginexec/local datastep flowplan flowplan/local; do
     odin test "odin/$suite" $opts -o:"$mode" -out:"$work/$mode/$(echo "$suite" | tr / -)-tests"
   done
-  for row in flowrun:1 runhost:6; do
+  for row in flowrun:1 runhost:7; do
     package="${row%:*}"; count="${row#*:}"
     fixture=$(mktemp -d "$work/$mode/$package.XXXXXXXX")
     mkdir "$fixture/.raven"

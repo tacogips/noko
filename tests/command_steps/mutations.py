@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import mutation_unit  # noqa: E402
 from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
@@ -33,14 +34,19 @@ def stage(work, name):
     return copy
 
 
+def command_stage(work, name):
+    """The stage of these controls. The wrappers of stage() add their own
+    scripts folder, so this one stays apart."""
+    copy = stage(work, name)
+    # The staged check.py imports the check modes from scripts/.
+    (copy / "scripts").mkdir()
+    shutil.copy(ROOT / "scripts" / "check_modes.py", copy / "scripts" / "check_modes.py")
+    return copy
+
+
 def unit(package, *tests):
-    def run(copy):
-        fixture = copy / ("fixture-" + package.replace("/", "-"))
-        (fixture / ".raven").mkdir(parents=True, exist_ok=True)
-        names = ",".join("%s.%s" % (package, t) for t in tests)
-        return sh(["odin", "test", str(copy / "odin" / package), *check_modes.plain(), "-define:ODIN_TEST_THREADS=1",
-                   "-define:ODIN_TEST_NAMES=" + names, "-out:" + str(fixture / "tests")], fixture)
-    return run
+    """Tests of odin/<package>, whose package name is <package>."""
+    return mutation_unit.unit(package, package, tests)
 
 
 def case(name, kind="driver"):
@@ -129,7 +135,7 @@ def main():
 
     def control(item):
         index, (name, path, old, new, check, reason) = item
-        copy = stage(work, "m%d" % index)
+        copy = command_stage(work, "m%d" % index)
         source = copy / path
         text = source.read_text()
         if text.count(old) != 1:
@@ -145,7 +151,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(2) as pool:
         problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
     for p in problems:
         print("FAIL " + p)

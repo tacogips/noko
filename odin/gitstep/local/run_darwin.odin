@@ -27,6 +27,8 @@ Host :: struct {
 	cancelled: cr.Cancel_Check,
 	ctx:       rawptr,
 	cut:       Cut_Hook,
+	// nil in production. The check driver shortens a write of an index copy.
+	write:     Write_Once, // called with ctx
 	a:         mem.Allocator, // thread safe; all of it is freed before return
 }
 
@@ -40,6 +42,11 @@ Run :: struct {
 	a:       mem.Allocator, // the arena of the call
 	begun:   time.Tick,
 	started: bool, // a git child of this step ran
+	// nil in production. local_test.odin changes a file while it is being read.
+	probe:     File_Probe,
+	probe_ctx: rawptr, // lifetime: the test's, for the whole call
+	write:     Write_Once, // Host.write
+	write_ctx: rawptr, // lifetime: the Host's ctx
 }
 
 // Settle ignores cancel and has its own limit; it is used once an update or a

@@ -7,6 +7,8 @@ package gitstep_local
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
+import cr "../../commandrun"
 import gs ".."
 
 @(private)
@@ -135,16 +137,65 @@ exists :: proc(path: string) -> bool {
 	return posix.errno() != .ENOENT
 }
 
-// A regular file of at most limit bytes, not reached through a final link. The
-// bytes belong to `a`.
+// Where a file operation stands, for the test probe.
 @(private)
-read_bounded :: proc(path: string, limit: int, a: mem.Allocator) -> (data: []u8, found: Look) {
+File_Point :: enum u8 {Sampled, Chunk, Metadata, Chmod}
+
+// Returning false makes the step at the point fail. fd is the file being read
+// at Sampled and the file being written otherwise.
+@(private)
+File_Probe :: #type proc(ctx: rawptr, point: File_Point, fd: posix.FD) -> bool
+
+// The time and cancel limits of one copy. The zero limit is already expired.
+@(private)
+Copy_Control :: struct {
+	begun:     time.Tick,
+	limit:     time.Duration,
+	cancelled: cr.Cancel_Check, // nil during settlement
+	ctx:       rawptr, // lifetime: the Host's
+	probe:     File_Probe,
+	probe_ctx: rawptr, // lifetime: the test's
+	write:     Write_Once, // nil selects write(2)
+	write_ctx: rawptr, // lifetime: the Host's or the test's
+}
+
+@(private)
+Copy_Result :: enum u8 {Done, Failed, Changed, Stopped, Expired}
+
+@(private)
+copy_allowed :: proc(c: ^Copy_Control) -> Copy_Result {
+	if c.cancelled != nil && c.cancelled(c.ctx) {return .Stopped}
+	if time.tick_since(c.begun) >= c.limit {return .Expired}
+	return .Done
+}
+
+@(private)
+passes :: proc(probe: File_Probe, ctx: rawptr, point: File_Point, fd: posix.FD) -> bool {
+	return probe == nil || probe(ctx, point, fd)
+}
+
+// The open file and its name still show exactly what was sampled.
+@(private)
+unchanged :: proc(fd: posix.FD, path: cstring, sampled: Seen_File) -> bool {
+	held, named: posix.stat_t
+	return posix.fstat(fd, &held) == .OK && posix.lstat(path, &named) == .OK &&
+		seen_of(held) == sampled && seen_of(named) == sampled
+}
+
+// A regular file of at most limit bytes, not reached through a final link, read
+// whole: a short, grown or replaced file is refused. Missing means only that the
+// name did not exist when it was opened. The bytes belong to `a`.
+@(private)
+read_bounded :: proc(
+	path: string, limit: int, a: mem.Allocator, probe: File_Probe = nil, probe_ctx: rawptr = nil,
+) -> (data: []u8, found: Look) {
 	buf: [2100]u8
 	cpath, ok := c_name(buf[:], path)
 	if !ok {return nil, .Refused}
 	fd := posix.open(cpath, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return nil, .Missing if posix.errno() == .ENOENT else .Refused}
-	defer posix.close(fd)
+	closed := false
+	defer if !closed {posix.close(fd)}
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK {return nil, .Refused}
 	mode := u32(transmute(posix._mode_t)st.st_mode)
@@ -152,6 +203,7 @@ read_bounded :: proc(path: string, limit: int, a: mem.Allocator) -> (data: []u8,
 	// One spare byte shows a file that grew while it was read.
 	out, err := make([]u8, int(st.st_size) + 1, a)
 	if err != nil {return nil, .Refused}
+	if !passes(probe, probe_ctx, .Sampled, fd) {return nil, .Refused}
 	n := 0
 	for n < len(out) {
 		left := len(out) - n
@@ -163,24 +215,43 @@ read_bounded :: proc(path: string, limit: int, a: mem.Allocator) -> (data: []u8,
 		}
 		n += int(got)
 	}
-	if n > int(st.st_size) {return nil, .Refused}
+	if n != int(st.st_size) || !unchanged(fd, cpath, seen_of(st)) {return nil, .Refused}
+	closed = true
+	if posix.close(fd) != .OK {return nil, .Refused}
 	return out[:n], .Found
 }
 
+// One write call: the count, and the error when the count is negative. Host.write
+// replaces it in the check driver and the tests; nil is write(2).
+Write_Once :: #type proc(ctx: rawptr, fd: posix.FD, data: []u8) -> (n: int, err: posix.Errno)
+
 @(private)
-write_all :: proc(fd: posix.FD, data: []u8) -> bool {
+write_once :: proc(_: rawptr, fd: posix.FD, data: []u8) -> (int, posix.Errno) {
+	n := posix.write(fd, raw_data(data), uint(len(data)))
+	return int(n), posix.errno() if n < 0 else .NONE
+}
+
+// Writes all of data. The limits of a control are checked before the first
+// write and before every retry, so an interrupted or short write cannot outlast
+// them. Only EINTR is retried.
+@(private)
+write_fully :: proc(fd: posix.FD, data: []u8, c: ^Copy_Control) -> Copy_Result {
+	write, ctx := write_once, rawptr(nil)
+	if c != nil && c.write != nil {write, ctx = c.write, c.write_ctx}
 	done := 0
 	for done < len(data) {
-		left := len(data) - done
-		n := posix.write(fd, raw_data(data[done:]), uint(left))
-		if n < 0 {
-			if posix.errno() == .EINTR {continue}
-			return false
+		if c != nil {
+			if q := copy_allowed(c); q != .Done {return q}
 		}
-		if n == 0 {return false}
-		done += int(n)
+		n, err := write(ctx, fd, data[done:])
+		if n < 0 {
+			if err == .EINTR {continue}
+			return .Failed
+		}
+		if n == 0 || n > len(data) - done {return .Failed}
+		done += n
 	}
-	return true
+	return .Done
 }
 
 @(private)
@@ -199,25 +270,74 @@ write_private :: proc(path: string, data: []u8) -> bool {
 	if !ok {return false}
 	fd := posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {return false}
-	good := write_all(fd, data)
+	good := write_fully(fd, data, nil) == .Done
 	if posix.close(fd) != .OK {good = false}
 	if !good {remove_file(path)}
 	return good
 }
 
-// Appends every byte of source, from its current offset, to target.
+// Appends the size bytes of source, from its current offset, to target. Fewer or
+// more bytes than that are a changed source; no byte past size is written.
 @(private)
-copy_fd :: proc(source, target: posix.FD) -> bool {
+copy_fd :: proc(source, target: posix.FD, size: i64, c: ^Copy_Control) -> Copy_Result {
 	chunk: [32768]u8
+	done: i64
 	for {
-		got := posix.read(source, raw_data(chunk[:]), len(chunk))
-		if got == 0 {return true}
+		if q := copy_allowed(c); q != .Done {return q}
+		// One byte past the extent shows growth.
+		want := min(i64(len(chunk)), size - done + 1)
+		got := posix.read(source, raw_data(chunk[:]), uint(want))
+		if got == 0 {return .Done if done == size else .Changed}
 		if got < 0 {
 			if posix.errno() == .EINTR {continue}
-			return false
+			return .Failed
 		}
-		if !write_all(target, chunk[:got]) {return false}
+		if i64(got) > size - done {return .Changed}
+		if w := write_fully(target, chunk[:got], c); w != .Done {return w}
+		done += i64(got)
+		if !passes(c.probe, c.probe_ctx, .Chunk, target) {return .Failed}
 	}
+}
+
+// An open regular file and what it showed when it was opened.
+@(private)
+Snapshot :: struct {
+	fd:     posix.FD,
+	st:     posix.stat_t,
+	source: string, // lifetime: borrowed until snapshot_close
+}
+
+// missing is true only for ENOENT at the open. On false nothing is open.
+@(private)
+snapshot_open :: proc(path: string) -> (s: Snapshot, ok, missing: bool) {
+	buf: [2100]u8
+	cpath, named := c_name(buf[:], path)
+	if !named {return {}, false, false}
+	fd := posix.open(cpath, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	if fd < 0 {return {}, false, posix.errno() == .ENOENT}
+	st: posix.stat_t
+	if posix.fstat(fd, &st) != .OK || u32(transmute(posix._mode_t)st.st_mode) & MODE_TYPE != MODE_REGULAR ||
+	   st.st_size < 0 {
+		posix.close(fd)
+		return {}, false, false
+	}
+	return {fd = fd, st = st, source = path}, true, false
+}
+
+// Copies the sampled extent into target, then requires the descriptor and the
+// name to show what was sampled. Closes the source; a failed close is Failed.
+@(private)
+snapshot_copy :: proc(s: ^Snapshot, target: posix.FD, c: ^Copy_Control) -> Copy_Result {
+	buf: [2100]u8
+	cpath, named := c_name(buf[:], s.source)
+	result := Copy_Result.Failed
+	if named && passes(c.probe, c.probe_ctx, .Sampled, s.fd) {
+		result = copy_fd(s.fd, target, i64(s.st.st_size), c)
+		if result == .Done && !unchanged(s.fd, cpath, seen_of(s.st)) {result = .Changed}
+	}
+	if posix.close(s.fd) != .OK && result == .Done {result = .Failed}
+	s.fd = -1
+	return result
 }
 
 // Copies the index into a new private file. A missing index counts as an empty
@@ -225,25 +345,24 @@ copy_fd :: proc(source, target: posix.FD) -> bool {
 // git takes the time of an index as the point from which its entries are racily
 // clean, and a later time would let it trust a changed file by its stat data.
 @(private)
-copy_index :: proc(from, to: string) -> bool {
+copy_index :: proc(from, to: string, c: ^Copy_Control) -> Copy_Result {
 	remove_file(to)
-	source_buf, target_buf: [2100]u8
-	source_path, ok1 := c_name(source_buf[:], from)
-	target_path, ok2 := c_name(target_buf[:], to)
-	if !ok1 || !ok2 {return false}
-	source := posix.open(source_path, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if source < 0 {return posix.errno() == .ENOENT}
-	defer posix.close(source)
-	st: posix.stat_t
-	if posix.fstat(source, &st) != .OK {return false}
+	target_buf: [2100]u8
+	target_path, named := c_name(target_buf[:], to)
+	if !named {return .Failed}
+	source, opened, missing := snapshot_open(from)
+	if !opened {return .Done if missing else .Failed}
 	target := posix.open(target_path, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
-	if target < 0 {return false}
-	good := copy_fd(source, target)
-	times := [2]posix.timespec{{tv_nsec = posix.UTIME_OMIT}, st.st_mtim}
-	if good && posix.futimens(target, &times) != .OK {good = false}
-	if posix.close(target) != .OK {good = false}
-	if !good {remove_file(to)}
-	return good
+	if target < 0 {
+		posix.close(source.fd)
+		return .Failed
+	}
+	result := snapshot_copy(&source, target, c)
+	times := [2]posix.timespec{{tv_nsec = posix.UTIME_OMIT}, source.st.st_mtim}
+	if result == .Done && posix.futimens(target, &times) != .OK {result = .Failed}
+	if posix.close(target) != .OK && result == .Done {result = .Failed}
+	if result != .Done {remove_file(to)}
+	return result
 }
 
 // The real index held by git's own lock file, so no git writer can change it
@@ -263,7 +382,7 @@ Index_Lock :: struct {
 index_lock_take :: proc(index, lock: string) -> (l: Index_Lock, ok: bool) {
 	buf: [2100]u8
 	cpath := c_name(buf[:], lock) or_return
-	fd := posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR, .IRGRP, .IROTH})
+	fd := posix.open(cpath, {.WRONLY, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, {.IRUSR, .IWUSR})
 	if fd < 0 {return}
 	st: posix.stat_t
 	if posix.fstat(fd, &st) != .OK {
@@ -303,23 +422,32 @@ index_lock_owned :: proc(l: ^Index_Lock) -> bool {
 }
 
 // Writes the successor into the lock file and renames it over the index, which
-// keeps its permission bits. On false the index is unchanged.
+// keeps its permission bits; a new index gets the bits git gave the successor.
+// The lock stays private until the content is complete. On false the index is
+// unchanged.
 @(private)
-index_lock_install :: proc(l: ^Index_Lock, successor: string) -> bool {
+index_lock_install :: proc(l: ^Index_Lock, successor: string, c: ^Copy_Control) -> bool {
 	if l.fd < 0 || !index_lock_owned(l) {return false}
-	source_buf, lock_buf, index_buf: [2100]u8
-	source_path, ok1 := c_name(source_buf[:], successor)
-	lock_path, ok2 := c_name(lock_buf[:], l.lock)
-	index_path, ok3 := c_name(index_buf[:], l.index)
-	if !ok1 || !ok2 || !ok3 {return false}
-	source := posix.open(source_path, {.NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if source < 0 {return false}
-	defer posix.close(source)
-	if !copy_fd(source, l.fd) {return false}
+	lock_buf, index_buf: [2100]u8
+	lock_path, ok1 := c_name(lock_buf[:], l.lock)
+	index_path, ok2 := c_name(index_buf[:], l.index)
+	if !ok1 || !ok2 {return false}
+	source, opened, _ := snapshot_open(successor)
+	if !opened {return false}
+	// snapshot_copy closes the source and reports a failed close.
+	if snapshot_copy(&source, l.fd, c) != .Done {return false}
+	bits: posix._mode_t
 	st: posix.stat_t
+	if !passes(c.probe, c.probe_ctx, .Metadata, l.fd) {return false}
 	if posix.lstat(index_path, &st) == .OK {
-		bits := transmute(posix._mode_t)st.st_mode & 0o777
-		if posix.fchmod(l.fd, transmute(posix.mode_t)bits) != .OK {return false}
+		bits = transmute(posix._mode_t)st.st_mode & 0o777
+	} else if posix.errno() == .ENOENT {
+		bits = transmute(posix._mode_t)source.st.st_mode & 0o644
+	} else {
+		return false
+	}
+	if !passes(c.probe, c.probe_ctx, .Chmod, l.fd) || posix.fchmod(l.fd, transmute(posix.mode_t)bits) != .OK {
+		return false
 	}
 	if posix.fsync(l.fd) != .OK {return false}
 	closed := posix.close(l.fd)

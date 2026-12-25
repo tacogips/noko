@@ -206,7 +206,9 @@ TOKEN is the first 32 hex digits of SHA-256 over `"noko-git-step-1"`, run id (u6
 step, wave and item (u32le each). The attempt number is left out on purpose: every attempt of one ticket has one token.
 
 1. **Admit the repository again** (section 7): the user may have changed it since the preflight.
-2. **Head.** `symbolic-ref -q HEAD` must name `refs/heads/…` and the branch itself must not be symbolic, else
+2. **Head.** `symbolic-ref --no-recurse -q HEAD` must name `refs/heads/…` directly: a branch that is itself symbolic (an
+   alias chain) would leave a ref outside the index transaction, so it is `detached`. Only exit 1 of the same query on
+   the branch shows a direct ref; any other answer is `git`. A detached HEAD is also
    `detached`. `rev-parse --verify --end-of-options HEAD^{commit}` gives P, else `no_commit`.
 3. **Reconcile.** Read the reflogs of **all** branches, since the user may have switched branches after a kill:
    `log --walk-reflogs --fixed-strings --grep-reflog=noko-git-step:TOKEN --format=%H%x00%gD%x00%gs --branches`. Accept
@@ -708,6 +710,8 @@ this phase. Read `shared/odin-safety/SKILL.md` first.
     `case .Data, .Git:` in `step_failure_text`, the changed parameter, and the authority check beside `:1145`. Under
     `when RUNHOST_DRIVER` the host's hook calls `st.probe_cut` with `git_before_update`, `git_after_update`,
     `git_after_sync`, `git_before_send` and `git_after_send`; otherwise it is nil.
+    The driver also sets `write`, which with `RH_GIT_SHORT` stops at
+    `git_index_write` and halves one write of an index copy.
 12. **`git_prepare`**: allocate or zero the slot, resolve the view, copy the token, `repeated`, the host strings, and for
     a push the predecessor's result. A predecessor that cannot be read is not a prepare failure: the worker refuses with
     `expected_commit`.

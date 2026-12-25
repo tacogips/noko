@@ -14,6 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import mutation_unit  # noqa: E402
 from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
@@ -36,17 +37,6 @@ def stage(work, name):
     return copy
 
 
-def unit(package, *tests):
-    def run(copy):
-        fixture = copy / ("fixture-" + package.replace("/", "-"))
-        (fixture / ".raven").mkdir(parents=True, exist_ok=True)
-        leaf = package.rsplit("/", 1)[-1]
-        names = ",".join("%s.%s" % (leaf, t) for t in tests)
-        return sh(["odin", "test", str(copy / "odin" / package), *check_modes.plain(), "-define:ODIN_TEST_THREADS=1",
-                   "-define:ODIN_TEST_NAMES=" + names, "-out:" + str(fixture / "tests")], fixture)
-    return run
-
-
 def case(name):
     def run(copy):
         out = copy / "driver-bin"
@@ -67,12 +57,12 @@ def quint(name):
 # name, file, [(old, new)], check, the text its failure must show
 CONTROLS = [
     ("M1 a commit permission allows a push", "odin/gitstep/decide.odin",
-     [("return commit && push", "return commit")], unit("gitstep", "decision_tables"), "decision_tables"),
+     [("return commit && push", "return commit")], mutation_unit.unit("gitstep", "gitstep", ["decision_tables"]), "decision_tables"),
     ("M2 a push needs no permission of its own", "odin/runhost/step_grant.odin",
      [("if req.git.push {given += {.Git_Push}}", "given += {.Git_Push}")], case("grants"), "push_denied"),
     ("M3 the push permission is not sealed", "odin/stepgrant/grant.odin",
      [("push := [1]u8{1 if .Git_Push in g.given else 0}", "push := [1]u8{0}")],
-     unit("runhost", "git_fingerprint_covers_every_field"), "git_fingerprint_covers_every_field"),
+     mutation_unit.unit("runhost", "runhost", ["git_fingerprint_covers_every_field"]), "git_fingerprint_covers_every_field"),
     ("M4 the reflog scan reports no entry", "odin/gitstep/local/commit_darwin.odin",
      [("if subject != message {continue}", 'if subject != "" {continue}')],
      case("crash_then_user_commit"), "crash_then_user_commit"),
@@ -90,7 +80,7 @@ CONTROLS = [
        's.phase == "push_send", s.remote == 0,')],
      quint("push_needs_permission_run"), "push_needs_permission_run"),
     ("M9 git is a supported builtin", "odin/noderun/plan.odin",
-     [(" && k != .Git", "")], unit("noderun", "sleep_and_data_operations_become_a_two_step_plan"),
+     [(" && k != .Git", "")], mutation_unit.unit("noderun", "noderun", ["sleep_and_data_operations_become_a_two_step_plan"]),
      "sleep_and_data_operations_become_a_two_step_plan"),
     ("M10 the size check uses the shorter status", "odin/gitstep/local/commit_darwin.odin",
      [("c.in_.files, true); !fits", "c.in_.files, false); !fits")], case("crash_at_limit"), "crash_at_limit"),
@@ -131,7 +121,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(2) as pool:
         problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
     for p in problems:
         print("FAIL " + p)

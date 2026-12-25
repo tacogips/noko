@@ -610,7 +610,10 @@ It must print `invalid_plan` and `unsupported_validate`, exit 1 and leave every 
 build takes seconds. If the commit is not available the check fails; it never skips.
 
 **Mutation controls.** `tests/command_steps/mutations.py` applies one edit to a staged copy, requires
-the unmodified copy to pass, and requires the named test to fail for the stated reason:
+the unmodified copy to pass, and requires the named test to fail for the stated reason. Unit controls
+go through `scripts/mutation_unit.py`: one test binary per package, source state and mode, tests chosen
+with `-tests:`, fatal memory diagnostics, and only the exact green run or the one named failing test
+counts. `tests/command_steps/controls_check.py` checks the adapter and the stage without a compiler:
 
 | Mutant | Must be caught by |
 |---|---|

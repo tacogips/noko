@@ -28,13 +28,7 @@ def stage(work, name):
 
 def unit(folder, package, test):
     """One test of odin/<folder>, whose package name is <package>."""
-    def run(copy):
-        fixture = copy / ("fixture-" + package)
-        (fixture / ".raven").mkdir(parents=True, exist_ok=True)
-        return cm.sh(["odin", "test", str(copy / "odin" / folder), *cm.check_modes.plain(),
-                      "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_NAMES=%s.%s" % (package, test),
-                      "-out:" + str(fixture / "tests")], fixture)
-    return run
+    return cm.mutation_unit.unit(folder, package, [test])
 
 
 def build(copy, kind):
@@ -168,7 +162,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(2) as pool:
         problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
     for p in problems:
         print("FAIL " + p)

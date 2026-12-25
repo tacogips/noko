@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.append(str(ROOT / "scripts"))
 import check_modes  # noqa: E402
+import mutation_unit  # noqa: E402
 from mutation_work import claim_work  # noqa: E402
 
 TIMEOUT = 1800
@@ -31,13 +32,9 @@ def stage(work, name):
     return copy
 
 
-def unit(package, odin_name, test):
-    def run(copy):
-        fixture = copy / ("fixture-" + odin_name)
-        (fixture / ".raven").mkdir(parents=True, exist_ok=True)
-        return sh(["odin", "test", str(copy / "odin" / package), *check_modes.plain(), "-define:ODIN_TEST_THREADS=1",
-                   "-define:ODIN_TEST_NAMES=%s.%s" % (odin_name, test), "-out:" + str(fixture / "tests")], fixture)
-    return run
+def unit(folder, package, test):
+    """One test of odin/<folder>, whose package name is <package>."""
+    return mutation_unit.unit(folder, package, [test])
 
 
 def case(name):
@@ -99,7 +96,7 @@ def main():
         shutil.rmtree(copy, ignore_errors=True)
         return None
 
-    with ThreadPoolExecutor(3) as pool:
+    with ThreadPoolExecutor(2) as pool:
         problems = [p for p in pool.map(control, enumerate(CONTROLS, 1)) if p]
     for p in problems:
         print("FAIL " + p)

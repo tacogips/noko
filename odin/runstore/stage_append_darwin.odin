@@ -41,16 +41,20 @@ stage_append :: proc(source, candidate: i32, source_size: u64, expected: Summary
  running: Digest
  copy(running[:], hbytes[112:])
  terminal_seen := false
- frame_buf: [FRAME_BYTES]u8
+ block: Frame_Block
  for rev in u64(2)..=expected.revision {
   if cancel != nil && cancel(cancel_ctx) {return {}, .Cancelled}
-  offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
-  if _, r := transfer_all_checked(source, frame_buf[:], offset, false, transfer); r != .None {return {}, r}
-  next, prior_record, good := scan_frame(frame_buf[:], running, header, rev, contract, mode, &pin)
+  frame_read, r := block_frame(&block, source, rev, expected.revision, transfer)
+  if r != .None {return {}, r}
+  next, prior_record, good := scan_frame(frame_read, running, header, rev, contract, mode, &pin)
   if !good || terminal_seen {return {}, .Corrupt}
   if prior_record.terminal.cause != .None {terminal_seen = true}
-  if _, written := transfer_all(candidate, frame_buf[:], offset, true, transfer); !written {return {}, .IO}
   running = next
+  // The block is written once all the frames it holds were checked.
+  if rev == block.first+block.whole-1 {
+   offset := u64(HEADER_BYTES)+(block.first-2)*FRAME_BYTES
+   if _, written := transfer_all(candidate, block.bytes[:block.whole*FRAME_BYTES], offset, true, transfer); !written {return {}, .IO}
+  }
  }
  if running != expected.digest {return {}, .Corrupt}
  if terminal_seen {return {}, .Frozen}

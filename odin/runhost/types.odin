@@ -411,6 +411,9 @@ Platform :: struct {
 	// Test seam of plugin_resolve, on the coordinator thread of a session. Nil
 	// resolves from the plugin stores.
 	resolve_plugin: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl.Step_Target, a: mem.Allocator) -> px.Step_Refusal,
+	// Test seam of plugin_prepare, on the coordinator thread. Nil takes the path
+	// of the running program; "" is the failure to find it.
+	plugin_guard: proc(ctx: rawptr, buf: ^[1100]u8) -> string,
 	// Coordinator thread only; the clock callback's copy of this struct never
 	// touches it. lifetime: owned by the CLI entry's Trace, which outlives execute; nil when off.
 	trace: ^tm.Recorder,

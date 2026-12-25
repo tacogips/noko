@@ -610,9 +610,9 @@ def case_crash_then_switch(driver, scratch):
 
 # ---------------------------------------------------------------- pauses
 
-def paused_run(h, repo, plan, point, push, act, verb="run"):
+def paused_run(h, repo, plan, point, push, act, verb="run", env=None):
     """Runs until the process stops itself at `point`, calls act, continues."""
-    env = h.env({"RH_CUT_PAUSE": point})
+    env = h.env({"RH_CUT_PAUSE": point, **(env or {})})
     child = subprocess.Popen(h.argv(verb, [*grant(repo, push), *([plan] if plan else [])]), env=env, cwd=h.root,
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, stdin=subprocess.DEVNULL)
     try:
@@ -766,6 +766,41 @@ def case_index_switch_resume(driver, scratch):
     expect(repo.tip("main") == ours and repo.tip("other") == parent, "switch_resume: no second commit")
 
 
+def chain_head(repo, seen=None):
+    """HEAD names an alias of main. A writer could retarget the alias while HEAD
+    and main are locked, so the chain is no checked out branch."""
+    repo.git("symbolic-ref", "refs/heads/alias", "refs/heads/main")
+    repo.git("symbolic-ref", "HEAD", "refs/heads/alias")
+    if seen is not None:
+        seen.append((repo.index(), repo.worktree()))
+
+
+def case_chained_head(binary, scratch):
+    refusal_row(binary, scratch, "chained_head", "detached", chain_head)
+
+
+def case_chained_compared(driver, scratch):
+    h = cs.Home(driver, scratch, "chained_compared")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    seen = []
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_index_compared", False,
+                      lambda: chain_head(repo, seen))
+    index_refused(done, repo, "chained_compared")
+    expect(seen and (repo.index(), repo.worktree()) == seen[0], "chained_compared: index and files stay")
+    expect(len(repo.tokens()) == 1, "chained_compared: one commit, on main")
+
+
+def case_chained_resume(driver, scratch):
+    h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", "chained_resume")
+    ours, seen = repo.tip(), []
+    done = paused_run(h, repo, None, "git_index_compared", False,
+                      lambda: chain_head(repo, seen), verb="resume")
+    index_refused(done, repo, "chained_resume")
+    expect(seen and (repo.index(), repo.worktree()) == seen[0], "chained_resume: index and files stay")
+    expect(repo.tip("main") == ours and len(repo.tokens()) == 1, "chained_resume: no second commit")
+
+
 def case_index_refs_held(driver, scratch):
     """While the index is installed no writer moves HEAD or the branch."""
     h = cs.Home(driver, scratch, "refs_held")
@@ -819,6 +854,50 @@ def case_crash_under_lock(driver, scratch):
     index_refused(done, repo, "crash_under_lock")
     expect(repo.tip() == ours and len(repo.tokens()) == 1, "crash_under_lock: no second commit")
     expect(lock.read_bytes() == held and repo.index() == index, "crash_under_lock: lock and index stay")
+
+
+def index_leftovers(repo):
+    """Private files and locks of a step that are still there."""
+    git = repo.path / ".git"
+    names = [p.name for p in git.iterdir() if p.name.startswith("noko-") or p.name in ("index.lock", "HEAD.lock")]
+    if (git / "refs" / "heads" / "main.lock").exists():
+        names.append("main.lock")
+    return names
+
+
+def case_write_stopped(driver, scratch):
+    """A cancel during the write of the private index copy, before any update."""
+    h = cs.Home(driver, scratch, "write_stopped")
+    repo = Repo(h)
+    put(repo.path, "a.txt", b"two\n")
+    before = repo.state()
+    done = paused_run(h, repo, job_plan(h, "m", ["a.txt"]), "git_index_write", False,
+                      lambda: expect(h.call("cancel").returncode in (0, 1), "cancel is accepted"),
+                      env={"RH_GIT_SHORT": "/noko-index-", "RH_GIT_SHORT_UNTIL": "cancel"})
+    expect(cause(done) == "cancelled", "write_stopped " + describe(done))
+    expect(repo.state() == before and not repo.tokens(), "write_stopped: no commit, ref and index stay")
+    left = index_leftovers(repo)
+    expect(not left, "write_stopped: nothing private stays %r" % left)
+
+
+def case_write_expired(driver, scratch, resume):
+    """The settlement limit passes during the write to index.lock, under both ref
+    locks. The pause is longer than SETTLE_MS of package gitstep."""
+    what = "write_expired_resume" if resume else "write_expired"
+    if resume:
+        h, repo, after, parent, started = crashed_commit(driver, scratch, "git_after_update", what)
+    else:
+        h = cs.Home(driver, scratch, what)
+        repo = Repo(h)
+        put(repo.path, "a.txt", b"two\n")
+    index, worktree = repo.index(), repo.worktree()
+    done = paused_run(h, repo, None if resume else job_plan(h, "m", ["a.txt"]), "git_index_write", False,
+                      lambda: time.sleep(11), verb="resume" if resume else "run", env={"RH_GIT_SHORT": "/index.lock"})
+    index_refused(done, repo, what)
+    expect((repo.index(), repo.worktree()) == (index, worktree), what + ": index and files stay")
+    expect(len(repo.tokens()) == 1, what + ": one commit")
+    left = index_leftovers(repo)
+    expect(not left, what + ": no lock or private file stays %r" % left)
 
 
 def case_cancel(driver, scratch):
@@ -955,7 +1034,7 @@ def case_private_text(binary, scratch):
 def process(binary, scratch):
     driver = Path(binary).name != "noko"
     cases = [(case_commit, "sha1"), (case_commit, "sha256"), (case_commit_worktree,), (case_too_large,),
-             (case_planted,), (case_preflight,), (case_grants,), (case_private_text,)]
+             (case_planted,), (case_preflight,), (case_grants,), (case_private_text,), (case_chained_head,)]
     cases += [(case_refusal, row[0]) for row in REFUSALS]
     if driver:
         cases += [(case_crash_commit, "git_before_update", "crash_before_update", False),
@@ -964,8 +1043,9 @@ def process(binary, scratch):
                   (case_crash_at_limit,), (case_crash_then_user_commit,), (case_crash_then_switch,), (case_race,),
                   (case_index_stage,), (case_index_foreign_lock,), (case_index_switch,), (case_crash_under_lock,),
                   (case_index_switch_compared,), (case_index_moved_tip,), (case_index_switch_resume,),
-                  (case_index_refs_held,), (case_index_ref_lock,),
-                  (case_cancel,), (case_grants_resume,), (case_grants_safety,), (case_push,), (case_push_already,),
+                  (case_index_refs_held,), (case_index_ref_lock,), (case_chained_compared,), (case_chained_resume,),
+                  (case_cancel,), (case_write_stopped,), (case_write_expired, False),
+                  (case_write_expired, True), (case_grants_resume,), (case_grants_safety,), (case_push,), (case_push_already,),
                   (case_push_diverged,), (case_push_rejected,), (case_push_wrong_hash,),
                   (case_crash_send, "git_before_send", False), (case_crash_send, "git_after_send", True),
                   (case_crash_push_diverged,)]

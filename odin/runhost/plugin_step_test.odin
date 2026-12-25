@@ -64,21 +64,47 @@ fake_resolve :: proc(ctx: rawptr, env: pxl.Env, want: px.Step_Want, target: ^pxl
 	return .None
 }
 
+// Where the setup of the fixture is refused.
+@(private = "file")
+Setup_Fault :: enum u8 {None, Session, Guard_Path}
+
+@(private = "file")
+no_guard_path :: proc(ctx: rawptr, buf: ^[1100]u8) -> string {
+	return ""
+}
+
+@(private = "file")
+refuse_memory :: proc(
+	data: rawptr, mode: mem.Allocator_Mode, size, alignment: int,
+	old_memory: rawptr, old_size: int, loc := #caller_location,
+) -> ([]byte, mem.Allocator_Error) {
+	if mode == .Free || mode == .Free_All {return nil, nil}
+	return nil, .Out_Of_Memory
+}
+
 // What a resume does: resolve, compare the values with the grant, run the
 // preflight, fill the slot of the dispatched step and run its worker. `child` adds the subset
 // check of a child session against the root's approved values.
 @(private = "file")
-resume_keeps_the_approved_target :: proc(t: ^testing.T, later: u8, child: bool) {
+resume_keeps_the_approved_target :: proc(t: ^testing.T, later: u8, child: bool, fault := Setup_Fault.None) {
 	ad, code := admit_source(transmute([]u8)string(RESOLVE_PLAN), false, context.allocator)
 	if !testing.expect_value(t, code, "") {return}
-	s := new(Session)
-	defer free(s)
+	sessions := context.allocator
+	if fault == .Session {sessions = mem.Allocator{refuse_memory, nil}}
+	s, session_err := new(Session, sessions)
+	if session_err != nil {
+		testing.expect_value(t, fault, Setup_Fault.Session)
+		admitted_release(&ad)
+		return
+	}
+	defer free(s, sessions)
 	store := Fake_Store{first = 0xa, later = later}
 	s.a = context.allocator
-	s.admitted = ad
+	s.admitted, ad = ad, {} // the Session is the one owner from here
 	defer admitted_release(&s.admitted)
 	s.plan = admitted_plan(&s.admitted)
 	s.platform = {ctx = &store, resolve_plugin = fake_resolve}
+	if fault == .Guard_Path {s.platform.plugin_guard = no_guard_path}
 	s.req.plugin_dir = "/nonexistent"
 	defer plugin_release(s)
 	defer delete(s.targets)
@@ -107,8 +133,15 @@ resume_keeps_the_approved_target :: proc(t: ^testing.T, later: u8, child: bool) 
 		sv, found := fpl.step(&s.admitted.handle, fpl.Step_Index(i))
 		if found && int(sv.node) == at {step = i}
 	}
-	if !testing.expect(t, step >= 0) || !testing.expect(t, plugin_prepare(s, 0, {step = u32(step)})) {return}
-	defer free(s.steps.plugins[0])
+	if !testing.expect(t, step >= 0) {return}
+	// Before preparation: a refusal can leave the slot already filled.
+	defer if s.steps.plugins[0] != nil {free(s.steps.plugins[0], s.a)}
+	prepared := plugin_prepare(s, 0, {step = u32(step)})
+	if fault == .Guard_Path {
+		testing.expect(t, !prepared && s.steps.plugins[0] != nil)
+		return
+	}
+	if !testing.expect(t, prepared) {return}
 	slot := s.steps.plugins[0]
 	testing.expect(t, slot.target == s.plugin.targets[at])
 
@@ -141,6 +174,22 @@ resume_keeps_the_approved_target :: proc(t: ^testing.T, later: u8, child: bool) 
 		testing.expect_value(t, worker.launches, 0)
 		testing.expect_value(t, job.status, fr.Status.Failed)
 		testing.expectf(t, job.command_failed && text == `{"status":"failed","plugin":"acme/send/run","reason":"changed"}`, "%s", text)
+	}
+}
+
+// Each refusal of the setup ends without a trap and with nothing left allocated.
+@(test)
+a_refused_plugin_setup_leaves_no_owner :: proc(t: ^testing.T) {
+	for fault in ([2]Setup_Fault{.Session, .Guard_Path}) {
+		track: mem.Tracking_Allocator
+		mem.tracking_allocator_init(&track, context.allocator)
+		defer mem.tracking_allocator_destroy(&track)
+		{
+			context.allocator = mem.tracking_allocator(&track)
+			resume_keeps_the_approved_target(t, 0xa, false, fault)
+		}
+		testing.expectf(t, len(track.allocation_map) == 0, "%v leaves %d allocations", fault, len(track.allocation_map))
+		testing.expectf(t, len(track.bad_free_array) == 0, "%v frees what it does not own", fault)
 	}
 }
 

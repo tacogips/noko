@@ -248,7 +248,7 @@ git_work :: proc(ctx: rawptr, job: ^fr.Job) {
 		guard = string(g.guard[:g.guard_n]), git = g.git, repo = g.repo, env = g.env,
 		cancelled = fr.job_cancelled, ctx = job, a = g.a,
 	}
-	when RUNHOST_DRIVER {host.cut = git_cut}
+	when RUNHOST_DRIVER {host.cut, host.write = git_cut, git_write}
 	at := gl.Attempt{token = string(g.token[:]), repeated = g.repeated, now_s = time.time_to_unix(time.now())}
 
 	n: int

@@ -39,6 +39,7 @@ HOST_TESTS = [
     "main.direct_routes_precede_the_agent_fallback",
     "main.direct_allocation_failures_refuse_before_any_effect",
     "main.session_allocation_failures_refuse_before_any_effect",
+    "main.a_session_report_is_sent_whole_or_not_at_all",
 ]
 RUNS = ["standalone", "catalog", "success", "unsupported", "grant", "caller", "stale", "authority", "self", "reuse",
         "cancel", "expiry"]

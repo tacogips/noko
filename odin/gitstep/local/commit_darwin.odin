@@ -8,6 +8,7 @@ import "core:mem"
 import "core:slice"
 import "core:strconv"
 import "core:strings"
+import "core:time"
 import gs ".."
 
 // Paths in one git call; commandrun takes 64 arguments.
@@ -37,13 +38,6 @@ Scan :: struct {
 	at_tip:          bool,
 	tip_is_parent:   bool,
 	chosen:          gs.Oid,
-}
-
-@(private)
-text_of :: proc(c: ^Commit_Run, o: gs.Oid) -> string {
-	copied := o
-	out, err := strings.clone(gs.oid_text(&copied), c.r.a)
-	return out if err == nil else ""
 }
 
 @(private)
@@ -101,8 +95,8 @@ scan :: proc(c: ^Commit_Run, mode: Mode) -> (found: Scan, p: Problem) {
 	found.ok = true
 	if len(entries) == 0 {return found, {}}
 	found.entry, found.chosen = true, entries[0]
-	for entry in entries {
-		yes, q := is_ancestor(r, text_of(c, entry), c.branch, mode)
+	for &entry in entries {
+		yes, q := is_ancestor(r, gs.oid_text(&entry), c.branch, mode)
 		if q.kind == .Refuse {return {}, {}}
 		if q.kind != .Go {return {}, q}
 		if yes {
@@ -119,7 +113,7 @@ relate :: proc(c: ^Commit_Run, found: ^Scan, tip: gs.Oid, mode: Mode) -> Problem
 	if !found.entry {return {}}
 	found.at_tip = found.chosen == tip
 	if found.contained {return {}}
-	parent_rev, ok := concat(c, text_of(c, found.chosen), "^")
+	parent_rev, ok := concat(c, gs.oid_text(&found.chosen), "^")
 	if !ok {return refuse(.Memory)}
 	parent, p := rev_of(c.r, c.repo, parent_rev, mode, .Git)
 	if p.kind == .Refuse {
@@ -333,7 +327,7 @@ candidate :: proc(c: ^Commit_Run, env: []Env_Pair) -> (commit: gs.Oid, p: Proble
 		{"GIT_COMMITTER_NAME", c.repo.config.name}, {"GIT_COMMITTER_EMAIL", c.repo.config.email},
 		{"GIT_COMMITTER_DATE", date},
 	}
-	end := git_run(r, {"commit-tree", tree, "-p", text_of(c, c.parent)}, transmute([]u8)message, who[:], .Normal)
+	end := git_run(r, {"commit-tree", tree, "-p", gs.oid_text(&c.parent)}, transmute([]u8)message, who[:], .Normal)
 	if q := check(end); q.kind != .Go {return {}, q}
 	line, ok4 := one_line(end.out)
 	oid, good := gs.oid_parse(line)
@@ -378,7 +372,12 @@ sync_index :: proc(c: ^Commit_Run, commit: gs.Oid, later: bool, listing, info: [
 		remove_file(next)
 		remove_file(next_lock)
 	}
-	if !copy_index(index, next) {return refuse(.Index_Not_Updated)}
+	// Settlement: cancel is ignored and the file work has its own limit, so an
+	// attempted update is never abandoned half way.
+	control := Copy_Control{begun = start_tick(), limit = gs.SETTLE_MS * time.Millisecond}
+	control.probe, control.probe_ctx = c.r.probe, c.r.probe_ctx
+	control.write, control.write_ctx = c.r.write, c.r.write_ctx
+	if copy_index(index, next, &control) != .Done {return refuse(.Index_Not_Updated)}
 	env := [?]Env_Pair{{"GIT_INDEX_FILE", next}}
 	if !later {
 		current, s := listed_entries(c, env[:], .Settle)
@@ -405,10 +404,25 @@ sync_index :: proc(c: ^Commit_Run, commit: gs.Oid, later: bool, listing, info: [
 	if h.kind == .Lost {return h}
 	if h.kind != .Go || branch != c.branch || tip != commit {return refuse(.Index_Not_Updated)}
 	at_cut(c.r, .Refs_Held)
-	if !index_lock_owned(&head_held) || !index_lock_owned(&ref_held) || !index_lock_install(&held, next) {
+	if !index_lock_owned(&head_held) || !index_lock_owned(&ref_held) || !index_lock_install(&held, next, &control) {
 		return refuse(.Index_Not_Updated)
 	}
 	return {}
+}
+
+// The texts of the ref transaction, all in the call arena.
+@(private)
+Update_Request :: struct {message, transaction, revision: string}
+
+// Both ids are borrowed from live values and copied by the concatenations, so a
+// failed allocation leaves no request at all, never one with an empty id.
+@(private)
+update_request :: proc(c: ^Commit_Run, commit: ^gs.Oid) -> (u: Update_Request, ok: bool) {
+	message := concat(c, "noko-git-step:", c.at.token) or_return
+	transaction := concat(c, "start\x00option no-deref\x00update ", c.branch, "\x00", gs.oid_text(commit), "\x00",
+		gs.oid_text(&c.parent), "\x00prepare\x00commit\x00") or_return
+	revision := concat(c, c.branch, "^{commit}") or_return
+	return {message, transaction, revision}, true
 }
 
 // Steps 4 to 17 once reconciliation said that no commit of this ticket exists.
@@ -436,9 +450,17 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 		remove_file(private)
 		remove_file(private_lock)
 	}
-	if !copy_index(index, private) {return 0, refuse(.Index)}
+	control := Copy_Control{begun = r.begun, limit = gs.STEP_MS * time.Millisecond, cancelled = r.h.cancelled, ctx = r.h.ctx}
+	control.probe, control.probe_ctx = r.probe, r.probe_ctx
+	control.write, control.write_ctx = r.write, r.write_ctx
+	#partial switch copy_index(index, private, &control) {
+	case .Done:
+	case .Stopped: return 0, {kind = .Stopped}
+	case .Expired: return 0, refuse(.Timeout)
+	case: return 0, refuse(.Index)
+	}
 	env := [?]Env_Pair{{"GIT_INDEX_FILE", private}}
-	parent := text_of(c, c.parent)
+	parent := gs.oid_text(&c.parent) // lifetime: borrows c.parent, which outlives the call
 
 	states, listing, s1 := examine(c, env[:], parent)
 	if s1.kind != .Go {return 0, s1}
@@ -467,20 +489,17 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	if branch != c.branch || tip != c.parent {return 0, refuse(.Moved)}
 	if cancel_seen(r) {return 0, {kind = .Stopped}}
 
-	// Step 14.
+	// Step 14. The request is whole before the update counts as attempted.
+	update_texts, built := update_request(c, &commit)
+	if !built {return 0, refuse(.Memory)}
 	c.updating = true
-	text := text_of(c, commit)
-	message, ok5 := concat(c, "noko-git-step:", c.at.token)
-	transaction, ok6 := concat(c, "start\x00option no-deref\x00update ", c.branch, "\x00", text, "\x00", parent,
-		"\x00prepare\x00commit\x00")
-	if !ok5 || !ok6 {return 0, refuse(.Memory)}
-	moved := git_run(r, {"update-ref", "--create-reflog", "-m", message, "--stdin", "-z"},
-		transmute([]u8)transaction, nil, .Settle)
+	moved := git_run(r, {"update-ref", "--create-reflog", "-m", update_texts.message, "--stdin", "-z"},
+		transmute([]u8)update_texts.transaction, nil, .Settle)
 	if moved.status == .Lost {return 0, {kind = .Lost}}
 	at_cut(r, .After_Update)
 
 	// Step 15.
-	now, tip_problem := rev_of(r, c.repo, concat_commit(c, c.branch), .Settle, .Git)
+	now, tip_problem := rev_of(r, c.repo, update_texts.revision, .Settle, .Git)
 	found: Scan
 	scan_problem: Problem
 	if tip_problem.kind == .Go {
@@ -515,12 +534,6 @@ prepare_and_update :: proc(c: ^Commit_Run) -> (n: int, p: Problem) {
 	case .Lost:       return 0, {kind = .Lost}
 	}
 	return 0, {kind = .Lost}
-}
-
-@(private)
-concat_commit :: proc(c: ^Commit_Run, revision: string) -> string {
-	out, ok := concat(c, revision, "^{commit}")
-	return out if ok else ""
 }
 
 @(private)
@@ -579,7 +592,7 @@ commit :: proc(h: ^Host, at: Attempt, in_: gs.Commit_Input, out: []u8) -> (n: in
 	arena: mem.Dynamic_Arena
 	mem.dynamic_arena_init(&arena, h.a, h.a)
 	defer mem.dynamic_arena_destroy(&arena)
-	r := Run{h = h, a = mem.dynamic_arena_allocator(&arena), begun = start_tick()}
+	r := Run{h = h, a = mem.dynamic_arena_allocator(&arena), begun = start_tick(), write = h.write, write_ctx = h.ctx}
 	c := Commit_Run{r = &r, at = at, in_ = in_, out = out[:min(len(out), gs.MAX_RESULT)]}
 	size, p := commit_steps(&c)
 	return conclude(&c, size, p, out)

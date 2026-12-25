@@ -37,12 +37,12 @@ validate_stream_prefixes_checked :: proc(fd: i32, size: u64, checkpoint_revision
  if second != nil && second_revision == 1 {second_value = digest}
  terminal := false
  terminal_metadata: rs.Terminal
- frame: [FRAME_BYTES]u8
+ block: Frame_Block
  for rev in u64(2)..=revision {
   if cancel != nil && cancel(cancel_ctx) {return {}, {}, .Cancelled}
-  offset := u64(HEADER_BYTES)+(rev-2)*FRAME_BYTES
-  if _, r := transfer_all_checked(fd, frame[:], offset, false, transfer); r != .None {return {}, {}, r}
-  next, record, good := scan_frame(frame[:], digest, h, rev, contract, mode, &pin)
+  frame, r := block_frame(&block, fd, rev, revision, transfer)
+  if r != .None {return {}, {}, r}
+  next, record, good := scan_frame(frame, digest, h, rev, contract, mode, &pin)
   if !good || terminal {return {}, {}, .Corrupt}
   if record.terminal.cause != .None {
    terminal = true

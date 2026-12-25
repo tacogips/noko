@@ -468,11 +468,13 @@ stream_replay_discards_applied_prefix_on_read_failure :: proc(t: ^testing.T) {
  copy(stream_chain[HEADER_BYTES+2*FRAME_BYTES:], seal[:])
  eof_cases := [2]bool{false, true}
  for eof in eof_cases {
-  replay_chain_calls, replay_chain_failure, replay_chain_eof = 0, 7, eof
+  // Header, seal, one block of both frames, header again, then the replay
+  // reads each frame by itself: call 6 is the second of those.
+  replay_chain_calls, replay_chain_failure, replay_chain_eof = 0, 6, eof
   head, summary, reason := replay_stream(0, u64(len(stream_chain)), h, plan, 0, {}, replay_chain_injected_read, nil, nil, a, b)
   want := Reason.IO
   if eof {want = .Corrupt}
-  testing.expect_value(t, replay_chain_calls, 7)
+  testing.expect_value(t, replay_chain_calls, 6)
   testing.expect_value(t, reason, want)
   testing.expect(t, head == nil && summary == (Summary{}))
   testing.expect(t, a.revision == 0 && b.revision == 0 && a.active_n == 0 && b.active_n == 0)
