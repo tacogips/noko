@@ -117,6 +117,12 @@ Item :: struct {
 @(private)
 IV_BLOCK :: 4096
 
+when ODIN_TEST {
+ Outline_Classification_Count :: int
+} else {
+ Outline_Classification_Count :: struct {}
+}
+
 // One writer for many outputs of the same sources: per object state is reset by
 // a serial number, not cleared. Do not copy an initialized Emitter.
 Emitter :: struct {
@@ -125,6 +131,8 @@ Emitter :: struct {
 	budget:    ^Budget, // lifetime: the command's budget outlives the emitter
 	allocator: mem.Allocator,
 	serial:    u32,
+	outline_classifications: Outline_Classification_Count,
+	resource_scans: Outline_Classification_Count,
 	// per source and object: decided in this part, its number (0: dropped),
 	// listed by a picked page, visited by a walk
 	mark:      [][]u32,

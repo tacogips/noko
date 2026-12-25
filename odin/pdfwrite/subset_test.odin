@@ -2,6 +2,7 @@
 package pdfwrite
 
 import "core:strings"
+import "core:fmt"
 import "core:testing"
 
 @(private = "file")
@@ -158,4 +159,408 @@ test_outline_cycle_warns :: proc(t: ^testing.T) {
 	testing.expect(t, f == nil)
 	testing.expect(t, .Outline in out.warnings)
 	testing.expect(t, has(out.buf[:], "(loop)"))
+}
+
+@(test)
+test_outline_root_cannot_alias_pages :: proc(t: ^testing.T) {
+ for root in ([?]string{"4 0 R", "3 0 R", "2 0 R", "8 0 R"}) {
+  catalog := fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", root)
+  input := build_pdf({catalog,
+   "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /First 7 0 R >>",
+   "<< /Type /Page /Parent 2 0 R /Contents 5 0 R /First 7 0 R /PieceInfo << /Self 3 0 R /Other 4 0 R >> >>",
+   "<< /Type /Page /Parent 2 0 R /Contents 6 0 R /First 7 0 R >>",
+   stream_object("PAGE-ONE"), stream_object("PAGE-TWO"),
+   "<< /Title (leaf) >>", "4 0 R"})
+  s: Session
+  if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+  for pick in 0 ..< 2 {
+   out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(u32(pick))})
+   testing.expect(t, f == nil)
+   testing.expect(t, .Outline in out.warnings)
+   data := out.buf[:]
+   _, ok := scan_offsets(data)
+   testing.expect(t, ok)
+   testing.expect(t, !strings.contains(object_text(data, 1), "/Outlines"))
+   testing.expect(t, strings.contains(object_text(data, 2), "/Kids [3 0 R]"))
+   testing.expect_value(t, has(data, "PAGE-ONE"), pick == 0)
+   testing.expect_value(t, has(data, "PAGE-TWO"), pick == 1)
+   if pick == 0 {
+    testing.expect(t, strings.contains(object_text(data, 3), "/Self 3 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 3), "/Other null"))
+   }
+   output_destroy(&out)
+  }
+  session_close(&s)
+ }
+}
+
+@(test)
+test_direct_outline_root_survives :: proc(t: ^testing.T) {
+ input := build_pdf({
+  "<< /Type /Catalog /Pages 2 0 R /Outlines << /First 5 0 R >> >>",
+  PAGES_TWO,
+  "<< /Type /Page /Parent 2 0 R >>",
+  "<< /Type /Page /Parent 2 0 R >>",
+  "<< /Title (direct-root-leaf) >>",
+ })
+ s: Session
+ defer session_close(&s)
+ if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); return}
+ out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+ defer output_destroy(&out)
+ testing.expect(t, f == nil)
+ testing.expect(t, .Outline not_in out.warnings)
+ testing.expect(t, has(out.buf[:], "(direct-root-leaf)"))
+ testing.expect(t, strings.contains(object_text(out.buf[:], 1), "/Outlines"))
+}
+
+@(test)
+test_outline_rejects_widget_ownership :: proc(t: ^testing.T) {
+ for mode in 0 ..< 4 {
+  form := ""
+  if mode == 0 {form = "/AcroForm << /Fields [8 0 R] >>"}
+  outline := "8 0 R"
+  if mode == 2 {outline = "9 0 R"}
+  annots := "/Annots [8 0 R]"
+  if mode == 3 {annots = ""}
+  input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s %s >>", outline, form), PAGES_TWO,
+   "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
+   fmt.tprintf("<< /Type /Page /Parent 2 0 R /Contents 6 0 R %s >>", annots),
+   stream_object("KEPT"), stream_object("OTHER"), "<< /Title (leaf) >>",
+   "<< /Subtype /Widget /FT /Tx /P 4 0 R /V (PRIVATE) /First 7 0 R >>",
+   "<< /Type /Outlines /First 8 0 R >>"})
+  s: Session
+  if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+  for pick in 0 ..< 2 {
+   out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(u32(pick))})
+   testing.expect(t, f == nil)
+   _, ok := scan_offsets(out.buf[:]); testing.expect(t, ok)
+   if pick == 0 {
+    testing.expect(t, .Outline in out.warnings)
+    testing.expect(t, !strings.contains(object_text(out.buf[:], 1), "/Outlines"))
+    testing.expect(t, !has(out.buf[:], "PRIVATE"))
+    if mode == 0 {testing.expect(t, strings.contains(object_text(out.buf[:], 1), "/Fields []"))}
+   } else if mode != 3 {
+    found := false
+    for num in 4 ..< 20 {
+     ref := fmt.tprintf("%d 0 R", num)
+     if strings.contains(object_text(out.buf[:], num), "/V (PRIVATE)") &&
+        strings.contains(object_text(out.buf[:], 3), fmt.tprintf("/Annots [%s]", ref)) {
+      found = true
+      if mode == 0 {testing.expect(t, strings.contains(object_text(out.buf[:], 1), fmt.tprintf("/Fields [%s]", ref)))}
+     }
+    }
+    testing.expect(t, found)
+   }
+   output_destroy(&out)
+  }
+  session_close(&s)
+ }
+}
+
+@(test)
+test_outline_cannot_replace_stream :: proc(t: ^testing.T) {
+ for mode in 0 ..< 3 {
+  root := "5 0 R"
+  extra := ""
+  if mode == 1 {extra = "/First 7 0 R "}
+  if mode == 2 {root = "8 0 R"}
+  input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", root), PAGES_TWO,
+   "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>", "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+   stream_object("UNIQUE-STREAM", extra), stream_object("EXCLUDED"), "<< /Title (leaf) >>", "<< /First 5 0 R >>"})
+  s: Session
+  if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+  out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+  testing.expect(t, f == nil)
+  _, ok := scan_offsets(out.buf[:]); testing.expect(t, ok)
+  testing.expect(t, .Outline in out.warnings)
+  testing.expect(t, !strings.contains(object_text(out.buf[:], 1), "/Outlines"))
+  testing.expect(t, strings.contains(object_text(out.buf[:], 3), "/Contents 4 0 R"))
+  stream := object_text(out.buf[:], 4)
+  testing.expect(t, strings.contains(stream, "/Length 13"))
+  testing.expect(t, strings.contains(stream, "stream\nUNIQUE-STREAM\nendstream"))
+  testing.expect(t, !has(out.buf[:], "EXCLUDED"))
+  output_destroy(&out); session_close(&s)
+ }
+}
+
+@(test)
+test_outline_reserves_effective_page_resources :: proc(t: ^testing.T) {
+ for inherited in 0 ..< 2 {
+  for mode in 0 ..< 3 {
+   root := "8 0 R"
+   outline := "<< /First 8 0 R >>"
+   if mode == 1 {root = "10 0 R"}
+   if mode == 2 {root = "10 0 R"; outline = "<< /First 7 0 R >>"}
+   parent_resources := ""
+   page_resources := "/Resources 8 0 R"
+   if inherited == 1 {parent_resources = page_resources; page_resources = ""}
+   input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", root),
+    fmt.tprintf("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 %s >>", parent_resources),
+    fmt.tprintf("<< /Type /Page /Parent 2 0 R /Contents 5 0 R %s >>", page_resources),
+    "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+    stream_object("/F1 12 Tf KEPT"), stream_object("EXCLUDED"), "<< /Title (valid-leaf) >>",
+    "<< /Font << /F1 9 0 R >> >>", "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", outline})
+   s: Session
+   if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+   out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+   testing.expect(t, f == nil)
+   data := out.buf[:]
+   _, ok := scan_offsets(data); testing.expect(t, ok)
+   testing.expect(t, has(data, "/F1 12 Tf KEPT")); testing.expect(t, !has(data, "EXCLUDED"))
+   testing.expect_value(t, .Outline in out.warnings, mode != 2)
+   testing.expect_value(t, strings.contains(object_text(data, 1), "/Outlines"), mode == 2)
+   testing.expect_value(t, has(data, "(valid-leaf)"), mode == 2)
+   found := false
+   for resource in 4 ..< 12 {
+    if !strings.contains(object_text(data, 3), fmt.tprintf("/Resources %d 0 R", resource)) {continue}
+    for font in 4 ..< 12 {
+     if strings.contains(object_text(data, resource), fmt.tprintf("/F1 %d 0 R", font)) &&
+        strings.contains(object_text(data, font), "/BaseFont /Helvetica") {found = true}
+    }
+   }
+   testing.expect(t, found)
+   if mode != 2 {
+    testing.expect(t, strings.contains(object_text(data, 3), "/Contents 4 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 3), "/Resources 5 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 5), "/F1 6 0 R"))
+   }
+   output_destroy(&out); session_close(&s)
+  }
+ }
+}
+
+@(test)
+test_outline_root_cannot_claim_font_resources :: proc(t: ^testing.T) {
+ for inherited in 0 ..< 2 {
+  for mode in 0 ..< 6 {
+   root := "9 0 R"
+   resources := "<< /Font << /F1 9 0 R >> >>"
+   font := "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+   if mode == 1 {font = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /First 7 0 R >>"}
+   if mode == 2 {root = "11 0 R"; resources = "<< /Font 11 0 R >>"}
+   outline := "<< /Type /Outlines >>"
+   if mode >= 3 {root = "10 0 R"}
+   if mode == 4 {outline = "<< >>"}
+   if mode == 5 {outline = "<< /First /bad >>"}
+   parent_resources := ""
+   page_resources := "/Resources 8 0 R"
+   if inherited == 1 {parent_resources = page_resources; page_resources = ""}
+   input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", root),
+    fmt.tprintf("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 %s >>", parent_resources),
+    fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R %s >>", page_resources),
+    "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+    stream_object("BT /F1 12 Tf 20 20 Td (KEPT) Tj ET"), stream_object("EXCLUDED"),
+    "<< /Title (leaf) >>", resources, font, outline, "<< /F1 9 0 R >>"})
+   s: Session
+   if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+   out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+   testing.expect(t, f == nil)
+   data := out.buf[:]
+   _, ok := scan_offsets(data); testing.expect(t, ok)
+   testing.expect_value(t, .Outline in out.warnings, mode < 3 || mode == 5)
+   testing.expect(t, !strings.contains(object_text(data, 1), "/Outlines"))
+   page := object_text(data, 3)
+   testing.expect(t, strings.contains(page, "/Contents 4 0 R"))
+   testing.expect(t, strings.contains(page, "/Resources 5 0 R"))
+   testing.expect(t, strings.contains(object_text(data, 4), "BT /F1 12 Tf 20 20 Td (KEPT) Tj ET"))
+   testing.expect(t, !has(data, "EXCLUDED"))
+   if mode == 2 {
+    testing.expect(t, strings.contains(object_text(data, 5), "/Font 6 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 6), "/F1 7 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 7), "/BaseFont /Helvetica"))
+   } else {
+    testing.expect(t, strings.contains(object_text(data, 5), "/F1 6 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 6), "/Type /Font"))
+    testing.expect(t, strings.contains(object_text(data, 6), "/BaseFont /Helvetica"))
+   }
+   output_destroy(&out); session_close(&s)
+  }
+ }
+}
+
+@(test)
+test_outline_does_not_claim_resource_maps_or_typed_children :: proc(t: ^testing.T) {
+ image_extra := "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+ for mode in 0 ..< 4 {
+  for inherited in 0 ..< 2 {
+   root := "10 0 R"
+   outline := "<< /Type /Outlines /First 11 0 R >>"
+   resources := "/Resources 8 0 R"
+   parent_resources := ""
+   if mode == 0 {root = "11 0 R"}
+   if mode == 2 {resources = "/Resources << /XObject 11 0 R >>"}
+   if inherited == 1 {parent_resources = resources; resources = ""}
+   resource_body := "<< /XObject 11 0 R >>"
+   first := stream_object("ABC", image_extra)
+   map_body := "<< /First 9 0 R /Kept 12 0 R >>"
+   content := "q 50 0 0 50 0 0 cm /Kept Do Q"
+   seventh := "<< >>"
+   if mode == 3 {
+    outline = "<< /Type /Outlines /First 9 0 R >>"
+    resource_body = "<< /Font << /F1 9 0 R >> >>"
+    first = "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /First 7 0 R >>"
+    seventh = stream_object("FONT-AUX")
+    content = "BT /F1 12 Tf 20 20 Td (KEPT) Tj ET"
+   }
+   input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", root),
+    fmt.tprintf("<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 %s >>", parent_resources),
+    fmt.tprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R %s >>", resources),
+    "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>", stream_object(content), stream_object("EXCLUDED"),
+    seventh, resource_body, first, outline, map_body, stream_object("XYZ", image_extra)})
+   s: Session
+   if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+   out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+   testing.expect(t, f == nil)
+   data := out.buf[:]
+   _, ok := scan_offsets(data); testing.expect(t, ok)
+   testing.expect(t, .Outline in out.warnings)
+   testing.expect(t, !strings.contains(object_text(data, 1), "/Outlines"))
+   testing.expect(t, !has(data, "EXCLUDED"))
+   testing.expect(t, strings.contains(object_text(data, 3), "/Contents 4 0 R"))
+   testing.expect(t, strings.contains(object_text(data, 4), content))
+   if mode == 3 {
+    testing.expect(t, strings.contains(object_text(data, 3), "/Resources 5 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 5), "/F1 6 0 R"))
+    font := object_text(data, 6)
+    testing.expect(t, strings.contains(font, "/Type /Font") && strings.contains(font, "/Subtype /Type1") && strings.contains(font, "/BaseFont /Helvetica") && strings.contains(font, "/First 7 0 R"))
+    testing.expect(t, strings.contains(object_text(data, 7), "stream\nFONT-AUX\nendstream"))
+   } else {
+    map_num := 6
+    if mode == 2 && inherited == 0 {map_num = 5} else {
+     testing.expect(t, strings.contains(object_text(data, 3), "/Resources 5 0 R"))
+     testing.expect(t, strings.contains(object_text(data, 5), "/XObject 6 0 R"))
+    }
+    if mode == 2 && inherited == 0 {testing.expect(t, strings.contains(object_text(data, 3), "/XObject 5 0 R"))}
+    m := object_text(data, map_num)
+    testing.expect(t, strings.contains(m, fmt.tprintf("/First %d 0 R", map_num + 1)))
+    testing.expect(t, strings.contains(m, fmt.tprintf("/Kept %d 0 R", map_num + 2)))
+    bodies := [2]string{"ABC", "XYZ"}
+    for body, index in bodies {
+     image := object_text(data, map_num + index + 1)
+     testing.expect(t, strings.contains(image, "/Subtype /Image") && strings.contains(image, "/Length 3") && strings.contains(image, fmt.tprintf("stream\n%s\nendstream", body)))
+    }
+   }
+   output_destroy(&out); session_close(&s)
+  }
+ }
+}
+
+@(test)
+test_outline_rejected_form_resource_map :: proc(t: ^testing.T) {
+ image_extra := "/Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 "
+ for mode in 0 ..< 3 {
+  root := "10 0 R"
+  if mode == 0 {root = "11 0 R"}
+  map_body := "<< /First 9 0 R /Kept 12 0 R >>"
+  if mode == 2 {map_body = "<< /First 9 0 R /Title 9 0 R /Kept 12 0 R >>"}
+  input := build_pdf({fmt.tprintf("<< /Type /Catalog /Pages 2 0 R /Outlines %s >>", root), PAGES_TWO,
+   "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 100 100] /Contents 5 0 R /Resources 8 0 R >>",
+   "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>",
+   stream_object("q /Fm Do Q"), stream_object("EXCLUDED"),
+   stream_object("q 50 0 0 50 0 0 cm /Kept Do Q", "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Resources << /XObject 11 0 R >> "),
+   "<< /XObject << /Fm 7 0 R >> >>", stream_object("ABC", image_extra),
+   "<< /Type /Outlines /First 11 0 R >>", map_body, stream_object("XYZ", image_extra)})
+  s: Session
+  if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); session_close(&s); continue}
+  out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+  testing.expect(t, f == nil)
+  data := out.buf[:]
+  _, ok := scan_offsets(data); testing.expect(t, ok)
+  testing.expect(t, .Outline in out.warnings)
+  testing.expect(t, !strings.contains(object_text(data, 1), "/Outlines") && !has(data, "EXCLUDED"))
+  page := object_text(data, 3)
+  testing.expect(t, strings.contains(page, "/Contents 4 0 R") && strings.contains(page, "/Resources 5 0 R"))
+  testing.expect(t, strings.contains(object_text(data, 4), "stream\nq /Fm Do Q\nendstream"))
+  testing.expect(t, strings.contains(object_text(data, 5), "/Fm 6 0 R"))
+  form := object_text(data, 6)
+  testing.expect(t, strings.contains(form, "/Type /XObject") && strings.contains(form, "/Subtype /Form") && strings.contains(form, "/BBox [0 0 100 100]") && strings.contains(form, "/XObject 7 0 R"))
+  testing.expect(t, strings.contains(form, "stream\nq 50 0 0 50 0 0 cm /Kept Do Q\nendstream"))
+  map_text := object_text(data, 7)
+  testing.expect(t, strings.contains(map_text, "/First 8 0 R") && strings.contains(map_text, "/Kept 9 0 R"))
+  for body, index in ([2]string{"ABC", "XYZ"}) {
+   img := object_text(data, 8 + index)
+   testing.expect(t, strings.contains(img, "/Type /XObject") && strings.contains(img, "/Subtype /Image") && strings.contains(img, "/Width 1") && strings.contains(img, "/Height 1") && strings.contains(img, "/ColorSpace /DeviceRGB") && strings.contains(img, "/BitsPerComponent 8") && strings.contains(img, "/Length 3") && strings.contains(img, fmt.tprintf("stream\n%s\nendstream", body)))
+  }
+  output_destroy(&out); session_close(&s)
+ }
+}
+
+@(test)
+test_outline_confirmed_pruned_objects_stay_dropped :: proc(t: ^testing.T) {
+ input := build_pdf({"<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>", PAGES_TWO,
+  "<< /Type /Page /Parent 2 0 R /PieceInfo << /RootRef 5 0 R /ItemRef 6 0 R >> >>",
+  "<< /Type /Page /Parent 2 0 R >>", "<< /First 6 0 R >>",
+  "<< /Title (REMOVED-TITLE) /Parent 5 0 R /Dest [4 0 R /Fit] >>"})
+ s: Session
+ defer session_close(&s)
+ if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); return}
+ out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0)})
+ defer output_destroy(&out)
+ testing.expect(t, f == nil)
+ data := out.buf[:]
+ _, ok := scan_offsets(data); testing.expect(t, ok)
+ testing.expect(t, !strings.contains(object_text(data, 1), "/Outlines") && !has(data, "REMOVED-TITLE"))
+ testing.expect(t, strings.contains(object_text(data, 3), "/RootRef null") && strings.contains(object_text(data, 3), "/ItemRef null"))
+}
+
+@(test)
+test_outline_scans_shared_resources_once_per_part :: proc(t: ^testing.T) {
+ input := build_pdf({"<< /Type /Catalog /Pages 2 0 R /Outlines 8 0 R >>",
+  "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /Resources << /XObject 8 0 R >> >>",
+  "<< /Type /Page /Parent 2 0 R >>", "<< /Type /Page /Parent 2 0 R >>",
+  "<< >>", "<< >>", "<< >>", "<< /First 5 0 R >>"})
+ s: Session
+ defer session_close(&s)
+ if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); return}
+ for _ in 0 ..< 2 {
+  before := s.emitter.resource_scans
+  out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(0, 1)})
+  testing.expect(t, f == nil)
+  testing.expect_value(t, s.emitter.resource_scans - before, 1)
+  testing.expect(t, .Outline in out.warnings)
+  output_destroy(&out)
+ }
+}
+
+@(test)
+test_outline_classifies_rejected_field_once_per_part :: proc(t: ^testing.T) {
+ input := build_pdf({
+  "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>", PAGES_TWO,
+  "<< /Type /Page /Parent 2 0 R >>",
+  "<< /Type /Page /Parent 2 0 R /PieceInfo << /Ref 9 0 R >> >>",
+  "<< /First 6 0 R >>",
+  "<< /Title (one) /First 9 0 R /Next 7 0 R >>",
+  "<< /Title (two) /First 9 0 R /Next 8 0 R >>",
+  "<< /Title (three) /First 9 0 R >>",
+  "<< /FT /Tx /P 4 0 R /V (PRIVATE-FIELD) /Filler1 1 /Filler2 2 /Filler3 3 >>",
+ })
+ s: Session
+ defer session_close(&s)
+ if session_open(&s, {input}) != nil {testing.expect(t, false, "open"); return}
+ previous_serial := s.emitter.serial
+ for pick in 0 ..< 2 {
+  before := s.emitter.outline_classifications
+  out, f := emitter_write(&s.emitter, Plan{mode = .Subset, picks = picks_of(u32(pick))})
+  testing.expect(t, f == nil)
+  testing.expect(t, s.emitter.serial != previous_serial)
+  previous_serial = s.emitter.serial
+  testing.expect_value(t, s.emitter.outline_classifications - before, 5)
+  _, ok := scan_offsets(out.buf[:]); testing.expect(t, ok)
+  testing.expect(t, .Outline in out.warnings)
+  testing.expect_value(t, s.emitter.seen[0][9], s.emitter.serial)
+  if pick == 0 {
+   testing.expect(t, s.emitter.mark[0][9] != s.emitter.serial)
+   testing.expect(t, !has(out.buf[:], "PRIVATE-FIELD"))
+   testing.expect(t, !strings.contains(object_text(out.buf[:], 1), "/Outlines"))
+  } else {
+   found := false
+   for num in 4 ..< 15 {
+    if strings.contains(object_text(out.buf[:], 3), fmt.tprintf("/Ref %d 0 R", num)) &&
+       strings.contains(object_text(out.buf[:], num), "/V (PRIVATE-FIELD)") {found = true}
+   }
+   testing.expect(t, found)
+  }
+  output_destroy(&out)
+ }
 }

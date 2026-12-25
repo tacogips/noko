@@ -310,42 +310,74 @@ convert_pdf :: proc(input: []u8, out: []u8, b: ^anydoc.Budget, l: anydoc.Limits,
 	}
 	defer pdf.close(&doc)
 	if !anydoc.charge_pages(b, facts.page_count) {return {failure = .Limit}}
-	sink := anydoc.Sink {
-		buf    = out,
-		active = true,
-	}
-	request_units := min(anydoc.PDF_PAGE_UNITS, u64(len(out)) + 1)
-	failure := anydoc.Failure.None
-	for page in u64(1) ..= facts.page_count {
-		if !anydoc.charge_work(b, l, request_units) {
-			failure = .Limit
-			break
-		}
-		text := pdf.text(doc, u32(page), request_units, allocator)
-		switch text.status {
-		case .Ok:
-		case .Missing:
-			failure = .Missing_Text
-		case .No_Memory:
-			failure = .Allocation
-		}
-		if failure != .None {break}
-		if text.total_units > anydoc.PDF_PAGE_UNITS {
-			delete(text.units, allocator)
-			failure = .Limit
-			break
-		}
-		units := text.units
-		short := u64(len(units)) < text.total_units
-		// A bounded prefix may end inside a surrogate pair: that half is not examined.
-		if short && len(units) > 0 && units[len(units) - 1] >= 0xD800 && units[len(units) - 1] <= 0xDBFF {
-			units = units[:len(units) - 1]
-		}
-		failure = anydoc.pdf_append_page(&sink, units, page == 1)
-		if short {sink.omitted = true} // tail not examined
-		delete(text.units, allocator)
-		if failure != .None {break}
-	}
-	if failure != .None {return {charged = sink.high, failure = failure}}
-	return {length = sink.len, charged = sink.high, truncated = sink.omitted}
+ // lifetime: doc is owned by convert_pdf and stays live through all synchronous reads.
+ return pdf_write_pages(pdf_native_read, &doc, facts.page_count, out, b, l, allocator)
+}
+
+@(private)
+pdf_native_read :: proc(ctx: rawptr, page: u32, count: u64, allocator: runtime.Allocator) -> pdf.Page_Units {
+ // lifetime: ctx borrows the document owned by convert_pdf for this synchronous call.
+ return pdf.text((cast(^pdf.Document)ctx)^, page, count, allocator)
+}
+
+// The reader and its context are borrowed synchronously. Each owned result is released
+// before another read. A short prefix is appended only when it already proves loss.
+@(private)
+pdf_write_pages :: proc(read: proc(rawptr, u32, u64, runtime.Allocator) -> pdf.Page_Units, ctx: rawptr, pages: u64, out: []u8, b: ^anydoc.Budget, l: anydoc.Limits, allocator: runtime.Allocator) -> anydoc.Convert_Result {
+ sink := anydoc.Sink{buf = out, active = true}
+ request_units := min(anydoc.PDF_PAGE_UNITS, u64(len(out)) + 1)
+ failure := anydoc.Failure.None
+ for page in u64(1) ..= pages {
+  if !anydoc.charge_work(b, l, request_units) {failure = .Limit; break}
+  text := read(ctx, u32(page), request_units, allocator)
+  if text.status != .Ok {
+   if text.status == .Missing {failure = .Missing_Text} else {failure = .Allocation}
+   delete(text.units, allocator)
+   break
+  }
+  total := text.total_units
+  if total > anydoc.PDF_PAGE_UNITS {
+   delete(text.units, allocator)
+   failure = .Limit
+   break
+  }
+  if u64(len(text.units)) > total || u64(len(text.units)) > request_units {
+   delete(text.units, allocator)
+   failure = .Malformed
+   break
+  }
+  if u64(len(text.units)) < total {
+   loss, inspect_failure := anydoc.pdf_prefix_loss(&sink, text.units, page == 1)
+   if inspect_failure != .None {delete(text.units, allocator); failure = inspect_failure; break}
+   if loss {
+    // Retain the full allocation for deletion, excluding a split pair only from the view.
+    view := text.units
+    if len(view) > 0 && view[len(view)-1] >= 0xD800 && view[len(view)-1] <= 0xDBFF {view = view[:len(view)-1]}
+    failure = anydoc.pdf_append_page(&sink, view, page == 1)
+    sink.omitted = true
+    sink.full = true
+    delete(text.units, allocator)
+    if failure != .None {break}
+    continue
+   }
+   delete(text.units, allocator)
+   if !anydoc.charge_work(b, l, total) {failure = .Limit; break}
+   text = read(ctx, u32(page), total, allocator)
+   if text.status != .Ok {
+    if text.status == .Missing {failure = .Missing_Text} else {failure = .Allocation}
+    delete(text.units, allocator)
+    break
+   }
+   if text.total_units != total || u64(len(text.units)) != total {
+    delete(text.units, allocator)
+    failure = .Malformed
+    break
+   }
+  }
+  failure = anydoc.pdf_append_page(&sink, text.units, page == 1)
+  delete(text.units, allocator)
+  if failure != .None {break}
+ }
+ if failure != .None {return {charged = sink.high, failure = failure}}
+ return {length = sink.len, charged = sink.high, truncated = sink.omitted}
 }
