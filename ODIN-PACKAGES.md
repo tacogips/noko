@@ -63,3 +63,34 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+## Noko app
+
+`noko-app` is the macOS menu bar app: a status item and a window over the runs of
+the default run store (`docs/migration/noko-app-shell.md`,
+`mise run verify:app-shell`).
+
+```
+odin/cmd/noko-app/          composition only: HOME, logs folder, exit status
+  screens.odin              the registration list, one line per screen
+odin/appscreens/<name>/     one package per screen: its data type, its reader, its drawing
+odin/appshell/              window, status item, sidebar, input, frame builder
+odin/appshell/decide/       pure decisions: rows, confirmation, resident turn
+odin/appmodel/              the shared read-only model and the worker that feeds it
+odin/appservice/            the supervisor
+```
+
+Rules for every screen:
+
+* A screen package exports `SCREEN`, an `appshell.Screen`, and is registered by
+  one line in `odin/cmd/noko-app/screens.odin` with its import.
+* All IO is in the screen's `Source`, which runs on the worker thread. `build`,
+  `event` and `menu` run on the main thread and must not open a file, wait or
+  start a process.
+* Snapshots are immutable. Any screen may read another screen's data with
+  `appshell.view_data`.
+* Draw what is visible, with `appshell.list_range`. A build costs time in
+  proportion to the visible rows, never to the length of the data.
+* Labels lie above every rectangle: never place a panel over text.
+* The desktop calls that show something are bound only in
+  `odin/appshell/desk_darwin.odin`. Checks use their own `appshell.Desk`.

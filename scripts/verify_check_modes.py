@@ -43,7 +43,7 @@ ALL_ARGUMENTS = re.compile(r"\$@|\$\{@")
 FUNCTION = re.compile(r"^(\s*)([A-Za-z_]\w*)\s*\(\)\s*[({]")
 COMPILE_LINE = re.compile(r"(?<![\w./-])odin (build|run|test)(?![\w-])")
 FLAG_NAMES = re.compile(r"mode(?!l)|flag|opt|extra", re.I)
-PRODUCT_TASKS = ("build:noko", "build:noko-storage")
+PRODUCT_TASKS = ("build:noko", "build:noko-storage", "build:noko-app")
 
 # (file or task, rule, reason). Every entry must match something.
 def exempt(where, rules, reason):
@@ -53,6 +53,7 @@ def exempt(where, rules, reason):
 EXEMPTIONS = [
     *exempt("build:noko", "R1 R4", "the product build that users start"),
     *exempt("build:noko-storage", "R1 R4", "the product build that users start"),
+    *exempt("build:noko-app", "R1 R4", "the product build that users start"),
     *exempt("build:cli", "R3", "builds the Raven tool, not a check"),
     *exempt("noko:raven-bootstrap", "R3", "builds the Raven tool, not a check"),
     *exempt("scripts/check-modes.sh", "R1 R2 R4", "the shell helper itself decides the modes"),
