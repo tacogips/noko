@@ -332,15 +332,11 @@ workflow_import_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> i
 		entries[i] = entry
 	}
 
-	root, valid_root := catalog_read_root()
-	if !valid_root {
-		return workflow_cli_say("catalog root unavailable")
+	access, owner, code := catalog_cli_acquire(.Write, "catalog root unavailable\n")
+	if code != 0 {
+		return code
 	}
-	defer catalog_close_root(root)
-	owner, open_error := catalog.open(root, .Existing, context.allocator)
-	if open_error != .None {
-		return catalog_exit(open_error)
-	}
+	defer catalog_close_root(access.root)
 	defer _ = catalog.close(&owner)
 	records := make([]catalog.Import_Record, len(entries), a)
 	refusal, err := catalog.import_batch(&owner, workflow_cli_caller(request), entries, request.overwrite, records, a)
@@ -457,16 +453,13 @@ place_export :: proc(root: catalog.Verified_Root, destination, text: string, bun
 }
 
 workflow_export_run :: proc(request: workflowcli.Request, a: mem.Allocator) -> int {
-	root, valid_root := catalog_read_root()
-	if !valid_root {
-		return workflow_cli_say("catalog root unavailable")
+	access, owner, code := catalog_cli_acquire(.Read, "catalog root unavailable\n")
+	if code != 0 {
+		return code
 	}
+	root := access.root
 	// The descriptors stay open through placement, which compares identities.
 	defer catalog_close_root(root)
-	owner, open_error := catalog.open(root, .Existing, context.allocator)
-	if open_error != .None {
-		return catalog_exit(open_error)
-	}
 	defer _ = catalog.close(&owner)
 	caller := workflow_cli_caller(request)
 	found, err := catalog.registry_detail(&owner, caller, request.id, true, a)

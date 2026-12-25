@@ -7,14 +7,17 @@ package approot
 import "core:sys/posix"
 
 @(private)
-MAX_PARTS :: 3
+MAX_PARTS :: 4
 
 @(private)
 area_parts :: proc "contextless" (area: Area) -> (parts: [MAX_PARTS]cstring, n: int) {
 	switch area {
-	case .App: return {".noko", "nokoapp", nil}, 2
-	case .Profiles: return {".noko", "nokoapp", "profiles"}, 3
-	case .Memory: return {".noko", "nokoapp", "memory"}, 3
+	case .App: return {".noko", "nokoapp", nil, nil}, 2
+	case .Profiles: return {".noko", "nokoapp", "profiles", nil}, 3
+	case .Memory: return {".noko", "nokoapp", "memory", nil}, 3
+	case .Catalog_Config: return {".noko", "nokoapp", "catalog", "config"}, 4
+	case .Catalog_Store: return {".noko", "nokoapp", "catalog", "store"}, 4
+	case .Runs: return {".noko", "nokoapp", "runs", nil}, 3
 	}
 	return {}, 0
 }
@@ -29,22 +32,50 @@ facts_of :: proc(fd: posix.FD) -> (f: Facts, ok: bool) {
 	return f, true
 }
 
+// Why facts of an opened directory are refused. Owner is reported first.
+@(private)
+refusal_of :: proc "contextless" (f: Facts, got: bool) -> Cause {
+	if !got {return .Open}
+	if f.mode & 0o170000 != 0o040000 {return .Not_Directory}
+	if f.uid != f.euid {return .Owner}
+	return .Mode
+}
+
+// The cause of a directory that could not be opened, read without following.
+@(private)
+closed_cause :: proc(parent: posix.FD, part: cstring) -> Cause {
+	st: posix.stat_t
+	if posix.fstatat(parent, part, &st, {.SYMLINK_NOFOLLOW}) != .OK {return .Open}
+	if !posix.S_ISDIR(st.st_mode) {return .Not_Directory}
+	if st.st_uid != posix.geteuid() {return .Owner}
+	if u32(transmute(posix._mode_t)st.st_mode) & 0o7777 != 0o700 {return .Mode}
+	return .Open
+}
+
 // HOME must be canonical, owned by this user and closed to other writers.
 @(private)
-open_home :: proc(home: string) -> (dir: posix.FD, ok: bool) {
-	if len(home) > MAX_PATH {return -1, false}
+open_home :: proc(home: string) -> (dir: posix.FD, cause: Cause) {
+	if len(home) > MAX_PATH {return -1, .Spelling}
 	path: [MAX_PATH + 1]u8
 	copy(path[:], home)
 	resolved: [4096]u8
 	real := posix.realpath(cstring(&path[0]), raw_data(resolved[:]))
-	if real == nil || string(real) != home {return -1, false}
-	dir = posix.open(cstring(&path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {return -1, false}
-	if f, got := facts_of(dir); !got || !home_private(f) {
-		posix.close(dir)
-		return -1, false
+	if real == nil {return -1, .Open}
+	if string(real) != home {
+		st: posix.stat_t
+		if posix.lstat(cstring(&path[0]), &st) == .OK && posix.S_ISLNK(st.st_mode) {return -1, .Not_Directory}
+		return -1, .Spelling
 	}
-	return dir, true
+	dir = posix.open(cstring(&path[0]), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
+	if dir < 0 {
+		return -1, .Not_Directory if posix.errno() == .ENOTDIR else .Open
+	}
+	f, got := facts_of(dir)
+	if !got || !home_private(f) {
+		posix.close(dir)
+		return -1, refusal_of(f, got)
+	}
+	return dir, .None
 }
 
 @(private)
@@ -54,60 +85,73 @@ open_child :: proc(parent: posix.FD, part: cstring) -> posix.FD {
 
 // One component. The returned descriptor is valid only on Ready.
 @(private)
-open_component :: proc(parent: posix.FD, part: cstring, create: bool) -> (dir: posix.FD, status: Status) {
+open_component :: proc(parent: posix.FD, part: cstring, create: bool) -> (dir: posix.FD, status: Status, cause: Cause) {
 	dir = open_child(parent, part)
 	presence: Presence
 	if dir >= 0 {
 		f, got := facts_of(dir)
 		presence = .Private if got && component_private(f) else .Unsafe
+		if presence == .Unsafe {cause = refusal_of(f, got)}
 	} else {
 		presence = .Absent if posix.errno() == .ENOENT else .Unsafe
+		if presence == .Unsafe {cause = closed_cause(parent, part)}
 	}
 	switch component_step(presence, create) {
 	case .Enter:
-		return dir, .Ready
+		return dir, .Ready, .None
 	case .Refuse:
 		if dir >= 0 {posix.close(dir)}
-		return -1, .Unsafe
+		return -1, .Unsafe, cause
 	case .Stop_Absent:
-		return -1, .Absent
+		return -1, .Absent, .None
 	case .Make:
 	}
 	mode := transmute(posix.mode_t)u16(0o700)
 	made := posix.mkdirat(parent, part, mode) == .OK
-	if !made && posix.errno() != .EEXIST {return -1, .IO}
+	if !made && posix.errno() != .EEXIST {return -1, .IO, .Create}
 	// The umask may have narrowed a directory that this call made, even so
 	// far that it could not be opened.
-	if made && posix.fchmodat(parent, part, mode, {.SYMLINK_NOFOLLOW}) != .OK {return -1, .IO}
+	if made && posix.fchmodat(parent, part, mode, {.SYMLINK_NOFOLLOW}) != .OK {return -1, .IO, .Create}
 	dir = open_child(parent, part)
-	if dir < 0 {return -1, .Unsafe}
+	if dir < 0 {return -1, .Unsafe, closed_cause(parent, part)}
 	if made && posix.fchmod(dir, mode) != .OK {
 		posix.close(dir)
-		return -1, .IO
+		return -1, .IO, .Create
 	}
-	if f, got := facts_of(dir); !got || !component_private(f) {
+	f, got := facts_of(dir)
+	if !got || !component_private(f) {
 		posix.close(dir)
-		return -1, .Unsafe
+		return -1, .Unsafe, refusal_of(f, got)
 	}
-	return dir, .Ready
+	return dir, .Ready, .None
 }
 
-// Walk to an area. fd is owned by the caller and valid only on Ready,
-// otherwise -1.
-open :: proc(home: string, area: Area, create: bool) -> (fd: i32, status: Status) {
-	if home == "" {return -1, .No_Home}
+// Walk to an area and name the folder and the reason of a refusal. fd is owned
+// by the caller and valid only on Ready, otherwise -1. why is zero on Ready,
+// Absent and No_Home.
+open_explained :: proc(home: string, area: Area, create: bool) -> (fd: i32, status: Status, why: Refusal) {
+	if home == "" {return -1, .No_Home, {}}
 	buf: [MAX_PATH]u8
-	if _, ok := locate(home, area, buf[:]); !ok {return -1, .Unsafe}
-	current, admitted := open_home(home)
-	if !admitted {return -1, .Unsafe}
+	if _, ok := locate(home, area, buf[:]); !ok {return -1, .Unsafe, {"HOME", .Spelling}}
+	current, cause := open_home(home)
+	if cause != .None {return -1, .Unsafe, {"HOME", cause}}
 	parts, n := area_parts(area)
 	for i in 0 ..< n {
-		next, step := open_component(current, parts[i], create)
+		next, step, refused := open_component(current, parts[i], create)
 		posix.close(current)
-		if step != .Ready {return -1, step}
+		if step != .Ready {
+			if step == .Absent {return -1, step, {}}
+			return -1, step, {string(parts[i]), refused}
+		}
 		current = next
 	}
-	return i32(current), .Ready
+	return i32(current), .Ready, {}
+}
+
+// open_explained without the reason.
+open :: proc(home: string, area: Area, create: bool) -> (fd: i32, status: Status) {
+	fd, status, _ = open_explained(home, area, create)
+	return fd, status
 }
 
 // open, then close.

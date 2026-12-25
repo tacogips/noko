@@ -87,6 +87,40 @@ run_refusals :: proc(t: ^testing.T) {
 }
 
 @(test)
+named_route_takes_a_plain_workflow_id :: proc(t: ^testing.T) {
+	route_of :: proc(args: ..string) -> (Route, Code) {
+		o, refusal := parse_run(args)
+		return o.route, refusal.code
+	}
+	route, code := route_of("daily")
+	testing.expect_value(t, code, Code.None)
+	testing.expect_value(t, route, Route.Named)
+	for operand in ([?]string{"daily.json", "./daily", "/x/daily", "a..b"}) {
+		route, _ = route_of(operand)
+		testing.expectf(t, route == .Standalone, "%q is not a file route", operand)
+	}
+	_, code = route_of("daily", "--run-id", "1")
+	testing.expect_value(t, code, Code.Missing_Required)
+	_, code = route_of("daily", "--codex", "x")
+	testing.expect_value(t, code, Code.Unsupported)
+	route, code = route_of("daily", "--var", "a=1", "--allow-dependency", "d", "--variables", "{}")
+	testing.expect_value(t, code, Code.None)
+	testing.expect_value(t, route, Route.Named)
+	route, code = route_of("daily", "--store", "/s", "--run-id", "1")
+	testing.expect_value(t, route, Route.Durable)
+
+	o, r := parse_run({"daily", "--var", "a=1", "--max-steps", "4", "--timeout-ms", "9", "--authorize-launch",
+	                   "--claude", "/c", "--workdir", "/w", "--home", "/h", "--model", "m"})
+	testing.expect_value(t, r.code, Code.None)
+	buf: [MAX_DELEGATED]string
+	tail := delegated_tail(&o, &buf)
+	want := [?]string{"--max-steps", "4", "--deadline-ms", "9", "--claude", "/c", "--workdir", "/w", "--home", "/h",
+	                  "--model", "m", "--authorize-launch"}
+	testing.expect_value(t, len(tail), len(want))
+	for v, i in want {if i < len(tail) {testing.expect_value(t, tail[i], v)}}
+}
+
+@(test)
 call_requires_bound_distinct_snapshots :: proc(t: ^testing.T) {
 	args := []string{"a", "b", "--caller-expected", A + "/a/1", "--target-expected", A + "/b/3", "--store", "/s", "--run-id", "1", "--timeout-ms", "10", "--max-steps", "1"}
 	o, r := parse_workflow_call(args)

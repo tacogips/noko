@@ -1,0 +1,170 @@
+"""Gate for `noko run <workflow-id>` with only HOME set
+(docs/migration/noko-run-defaults.md).
+
+Source rules, a portable type check, counted unit tests in checked and speed
+modes with fatal bad memory, the negative control of the Quint model, real
+debug, -o:speed and driver noko processes and five mutants that must each be
+rejected in a named case. The Lean proof, the Quint check and the model run are
+in the mise task.
+
+Run through `.raven/raven builds run` so RAVEN_RUN_DIR is private scratch.
+Complete logs stay under .raven. At most two jobs run at once. No network,
+provider or user data.
+"""
+import atexit
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parents[2]
+PKG = ROOT / "odin/runhome"
+TESTS = ROOT / "tests/run_defaults"
+PROOF = PKG / "proofs/RunNumber.lean"
+THEOREMS = ["fold_ge", "next_fresh", "next_bounded", "next_full"]
+UNIT_COUNTS = {"odin/runhome": 7, "odin/approot": 8, "odin/directrun": 10}
+NEW_COMMAND_FILES = ["odin/cmd/noko/" + n for n in
+                     ("default_catalog_darwin.odin", "default_run_darwin.odin", "default_session_darwin.odin")]
+# mutant: (define, the process case that must reject it)
+MUTANTS = {"share_number": ("RUNHOME_MUTANT", "G"), "hide_unrecorded": ("RUNHOME_MUTANT", "K"),
+           "reuse_gap": ("RUNHOME_MUTANT", "K"), "trust_entry": ("RUNHOME_MUTANT", "K"),
+           "accept_mode": ("APPROOT_MUTANT", "F")}
+LIMIT = 3600
+PRINT = threading.Lock()
+
+
+def require(ok, detail):
+    if not ok:
+        raise ValueError(detail)
+
+
+def ancestors_private(path):
+    """The rule the CLI applies to an explicit private directory."""
+    for directory in path.parents:
+        info = os.stat(directory)
+        if info.st_uid not in (0, os.geteuid()) or stat.S_IMODE(info.st_mode) & 0o022:
+            return False
+    return True
+
+
+def private_scratch(base):
+    """Scratch below the Raven run directory when the CLI accepts private roots
+    there, else below the per-user temporary directory. Removed at exit."""
+    if not ancestors_private(base / "x"):
+        user = subprocess.run(["getconf", "DARWIN_USER_TEMP_DIR"], check=True, capture_output=True,
+                              timeout=30).stdout.decode().strip()
+        base = Path(os.path.realpath(user))
+    path = Path(tempfile.mkdtemp(prefix="run-defaults.", dir=base)).resolve()
+    path.chmod(0o700)
+    atexit.register(shutil.rmtree, path, True)
+    return path
+
+
+def source_rules():
+    for source in sorted(PKG.glob("*.odin")):
+        if source.name.endswith("_test.odin"):
+            continue
+        for word in ("getenv", "core:os", "core:net"):
+            require(word not in source.read_text(), f"{source.name} mentions {word}")
+    require("core:sys" not in (PKG / "runhome.odin").read_text(), "runhome.odin is not pure")
+    for name in NEW_COMMAND_FILES:
+        for literal in re.findall(r'"(?:[^"\\]|\\.)*"', (ROOT / name).read_text()):
+            require(".noko/nokoapp" not in literal or literal.startswith('"~/'), f"{name} builds {literal}")
+    code = "\n".join(line.split("--")[0] for line in re.sub(r"/-.*?-/", "", PROOF.read_text(), flags=re.S).splitlines())
+    for banned in ("sorry", "admit", "axiom", "native_decide", "unsafe", "implemented_by", "opaque"):
+        require(re.search(r"\b" + banned + r"\b", code) is None, "proof uses " + banned)
+    for theorem in THEOREMS:
+        require(re.search(r"\btheorem " + theorem + r"\b", code), "missing theorem " + theorem)
+
+
+def main():
+    os.chdir(ROOT)
+    scratch = os.environ.get("RAVEN_RUN_DIR")
+    if not scratch:
+        sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
+    evidence = Path(tempfile.mkdtemp(prefix="run-defaults-check.", dir=ROOT / ".raven"))
+    work = Path(tempfile.mkdtemp(prefix="run-defaults.", dir=os.path.realpath(scratch)))
+    (work / "tmp").mkdir(mode=0o700)
+    env = dict(os.environ, TMPDIR=str(work / "tmp"), TMP=str(work / "tmp"), TEMP=str(work / "tmp"))
+    cases = private_scratch(work)
+    print("evidence", evidence.relative_to(ROOT), flush=True)
+
+    def run(name, argv, expect_fail=False):
+        log = evidence / (name + ".log")
+        with log.open("x") as output:
+            result = subprocess.run([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT, env=env,
+                                    cwd=ROOT, stdin=subprocess.DEVNULL, timeout=LIMIT)
+        with PRINT:
+            print(name, "exit", result.returncode, "log", log.relative_to(ROOT),
+                  "(expected failure)" if expect_fail else "", flush=True)
+        text = log.read_text(errors="replace")
+        require((result.returncode != 0) == expect_fail, f"{name}: exit {result.returncode}\n{text[-3000:]}")
+        return text
+
+    def both(jobs):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            for future in [pool.submit(job) for job in jobs]:
+                future.result()
+
+    source_rules()
+    run("check-linux", ["odin", "check", PKG, "-no-entry-point", "-vet", "-target:linux_amd64"])
+
+    def unit(package, count, mode):
+        label = f"unit-{Path(package).name}-{mode}"
+        out = run(label, ["odin", "test", package, "-vet", f"-o:{mode}", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true",
+                          "-define:ODIN_TEST_THREADS=1", f"-out:{work}/{label}"])
+        require(re.search(rf"Finished {count} tests", out), f"{label} did not run exactly {count} tests")
+
+    both([lambda p=p, c=c, m=m: unit(p, c, m) for p, c in UNIT_COUNTS.items() for m in ("none", "speed")])
+
+    out = run("quint-negative", ["quint", "run", PKG / "reserve.qnt", "--main=reserve_shared", "--invariant=inv",
+                                 "--max-samples=2000", "--max-steps=12", "--seed=12345", "--backend", "rust",
+                                 "--verbosity=1"], expect_fail=True)
+    require("violation" in out, "the shared-number model did not violate the invariant")
+
+    vet = ["-vet", "-vet-packages:main,approot,runhome,directrun"]
+    debug, speed, driver = work / "noko-debug", work / "noko-speed", work / "noko-driver"
+    both([
+        lambda: run("build-debug", ["odin", "build", "odin/cmd/noko", *vet, "-debug", f"-out:{debug}"]),
+        lambda: run("build-speed", [sys.executable, "-IB", ROOT / "scripts/noko_artifact.py", "build", "--", "odin",
+                                    "build", "odin/cmd/noko", *vet, "-o:speed", f"-out:{speed}"]),
+        lambda: run("build-driver", ["odin", "build", "odin/cmd/noko", "-debug", "-define:RUNHOST_DRIVER=true",
+                                     f"-out:{driver}"]),
+    ])
+
+    def cli(name, binary, only=None, expect_fail=False):
+        area = cases / name
+        area.mkdir(mode=0o700)
+        argv = [sys.executable, "-IB", TESTS / "cli_check.py", binary, driver, area]
+        if only:
+            argv += ["--only", only]
+        return run("cli-" + name, argv, expect_fail=expect_fail)
+
+    for name, binary in (("debug", debug), ("speed", speed)):
+        require("run defaults CLI checks ok (16 cases)" in cli(name, binary), "CLI checks did not finish")
+
+    def mutant(name, define, case):
+        binary = work / ("noko-" + name)
+        # A build failure raises here and never counts as a rejection.
+        run("build-" + name, ["odin", "build", "odin/cmd/noko", "-debug", f"-define:{define}={name}",
+                              f"-out:{binary}"])
+        out = cli(name, binary, only=case, expect_fail=True)
+        require(f"FAIL case {case}:" in out, f"mutant {name} was not rejected by case {case}\n{out[-2000:]}")
+
+    both([lambda n=n, d=d, c=c: mutant(n, d, c) for n, (d, c) in MUTANTS.items()])
+
+    print("run defaults check passed", evidence.relative_to(ROOT))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+        print(error, file=sys.stderr)
+        sys.exit(1)

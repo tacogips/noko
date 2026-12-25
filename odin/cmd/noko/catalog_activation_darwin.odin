@@ -15,11 +15,9 @@ activation_main :: proc(args: []string) -> int {
   return 2
  }
  if parsed.help { return 0 if pdfcli.write_all(.Out, clispec.ACTIVATION_HELP) else 1 }
- root, valid_root := catalog_read_root()
- if !valid_root { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  // Exactly the verb's own right.
  caller := catalog.Caller{principal = catalog.ACTIVATION_OWNER, activate = parsed.request.active, deactivate = !parsed.request.active}
  result, set_error := catalog.set_activation(&owner, caller, parsed.request, context.allocator)

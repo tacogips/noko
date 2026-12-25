@@ -401,6 +401,10 @@ main :: proc() {
 	if len(args) >= 2 && (args[1] == "graphql" || args[1] == "gql") {
 		os.exit(graphql_main(args[2:]))
 	}
+	// The default run store: session commands that name no store.
+	if len(args) >= 3 && args[1] == "session" && default_session_routed(args[2:]) {
+		os.exit(default_session_main(args[2:]))
+	}
 	// The five exact history and recovery verbs, before the other session forms.
 	if len(args) >= 3 && args[1] == "session" {
 		if _, routed := sessioncli.action_of(args[2]); routed { os.exit(session_commands_main(args[2:])) }

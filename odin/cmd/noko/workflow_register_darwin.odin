@@ -80,7 +80,7 @@ register_source :: proc(source: string) -> ([]u8, int) {
 		}
 		return bytes, 0
 	}
-	cwd := catalog_project_directory()
+	cwd := catalog_input_directory()
 	if cwd < 0 {
 		register_say("the project directory is not available")
 		return nil, 1
@@ -149,13 +149,14 @@ workflow_register_main :: proc(args: []string) -> int {
 	defer register_wipe(candidate)
 	defer delete(id)
 
-	root, valid_root := catalog_read_root()
-	if !valid_root {
-		register_say("the catalog is not available")
+	access, found := catalog_cli_root(.Write)
+	if found != .Ready {
+		if !access.fallback {register_say("the catalog is not available")}
 		return 1
 	}
+	root := access.root
 	defer catalog_close_root(root)
-	owner, open_err := catalog.open(root, .Existing, context.allocator)
+	owner, open_err := catalog_cli_open(access, .Write)
 	if open_err != .None {return catalog_exit(open_err)}
 	open := true
 	defer if open {_ = catalog.close(&owner)}

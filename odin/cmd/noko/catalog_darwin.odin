@@ -80,7 +80,9 @@ catalog_dispatch :: proc(tail: []string) -> int {
 catalog_init :: proc(args: []string) -> int {
  // The parser rejects every operand and option; init takes none.
  if _, ok := catalog.cli_parse(args, {.Admin}); !ok { return 2 }
- root, valid := catalog_read_root(); if !valid { return 1 }
+ access, found := catalog_cli_root(.Write)
+ if found != .Ready { return 1 }
+ root := access.root
  defer catalog_close_root(root)
  owner, err := catalog.open(root, .Init, context.allocator)
  if err != .None { _ = pdfcli.write_all(.Err, "noko: catalog initialization failed\n"); return 1 }
@@ -117,7 +119,7 @@ catalog_mutate :: proc(args: []string) -> int {
  batch: catalog.Input_Batch
  defer catalog.free_input_batch(&batch, context.allocator)
  if intent == .Import || intent == .Update {
-  cwd := catalog_project_directory(); if cwd < 0 { return 1 }
+  cwd := catalog_input_directory(); if cwd < 0 { return 1 }
   defer _ = posix.close(posix.FD(cwd))
   total := 0
   for i in 0..<count {
@@ -134,10 +136,9 @@ catalog_mutate :: proc(args: []string) -> int {
  } else { items[0].id = parsed.positional[0] }
  if intent != .Import { items[0].expected = parsed.expected }
  if intent == .Restore { items[0].target, _ = catalog.cli_snapshot(parsed.positional[1]) }
- root, valid_root := catalog_read_root(); if !valid_root { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Write if intent == .Import else .Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  defer _ = catalog.close(&owner)
  receipt, apply_err := catalog.apply(&owner, caller, parsed.request, catalog.Change{intent = intent, items = items[:count], reason = parsed.reason}, context.allocator)
  if apply_err != .None { return catalog_exit(apply_err) }
@@ -158,11 +159,9 @@ catalog_receipt :: proc(args: []string) -> int {
  parsed, ok := catalog.cli_parse(args, {.Read})
  if !ok || parsed.descriptor.verb != .Receipt { return 2 }
  request, valid := catalog.cli_key(parsed.positional[0]); if !valid { return 2 }
- root, valid_root := catalog_read_root()
- if !valid_root { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  defer _ = catalog.close(&owner)
  reply, read_err := catalog.read(&owner, catalog.Caller{principal = "local", read = true}, catalog.Query{kind = .Lookup, request = request}, context.allocator)
  if read_err != .None { return catalog_exit(read_err) }
@@ -180,10 +179,9 @@ catalog_admission :: proc(args: []string) -> int {
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
  inputs: [1]ph.Input_Set
  if !catalog.cli_inputs(args, inputs[:]) { return 2 }
- root, valid_root := catalog_read_root(); if !valid_root { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  defer _ = catalog.close(&owner)
  view, read_err := catalog.inspect_inputs(&owner, catalog.Caller{principal = "local", read = true}, parsed.positional[0], key, ph.input_view(&inputs[0]), context.allocator)
  if read_err != .None { return catalog_exit(read_err) }
@@ -204,10 +202,9 @@ catalog_run :: proc(args: []string) -> int {
  sets: [1]ph.Input_Set
  if !catalog.cli_inputs(args, sets[:]) { return 2 }
  inputs := ph.input_view(&sets[0])
- root, valid_root := catalog_read_root(); if !valid_root { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  selection, se := catalog.select_head_plan_inputs(&owner, catalog.Caller{principal = "local", read = true}, parsed.expected, inputs, context.allocator)
  close_err := catalog.close(&owner)
  if se != .None { return catalog_exit(se) }
@@ -303,11 +300,9 @@ catalog_source :: proc(args: []string) -> int {
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
  inputs: [1]ph.Input_Set
  if !catalog.cli_inputs(args, inputs[:]) { return 2 }
- root, valid := catalog_read_root()
- if !valid { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  caller := catalog.Caller{principal = "local", read = true, source = true}
  detail, read_err := catalog.detail_inputs(&owner, caller, parsed.positional[0], key, true, ph.input_view(&inputs[0]), context.allocator)
  close_err := catalog.close(&owner)
@@ -338,11 +333,9 @@ catalog_pages :: proc(args: []string) -> int {
    q.cursor.commit = snap.sequence
   }
  }
- root, valid := catalog_read_root()
- if !valid { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  defer _ = catalog.close(&owner)
  reply, re := catalog.read(&owner, catalog.Caller{principal="local", read=true}, q, context.allocator)
  if re != .None { return catalog_exit(re) }
@@ -360,11 +353,9 @@ catalog_detail :: proc(args: []string) -> int {
  if parsed.positional_count == 2 { key, _ = catalog.cli_snapshot(parsed.positional[1]) }
  inputs: [1]ph.Input_Set
  if !catalog.cli_inputs(args, inputs[:]) { return 2 }
- root, valid := catalog_read_root()
- if !valid { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  d, e := catalog.detail_inputs(&owner, catalog.Caller{principal="local", read=true}, parsed.positional[0], key, false, ph.input_view(&inputs[0]), context.allocator)
  ce := catalog.close(&owner)
  if e != .None { return catalog_exit(e) }
@@ -384,11 +375,9 @@ catalog_compare :: proc(args: []string) -> int {
  // Each side has its own borrowed inputs that outlive the compare call.
  left_set, right_set: ph.Input_Set
  if !catalog.cli_compare_inputs(args, &left_set, &right_set) { return 2 }
- root, valid := catalog_read_root()
- if !valid { return 1 }
- defer catalog_close_root(root)
- owner, err := catalog.open(root, .Existing, context.allocator)
- if err != .None { return catalog_exit(err) }
+ access, owner, code := catalog_cli_acquire(.Read)
+ if code != 0 { return code }
+ defer catalog_close_root(access.root)
  c, e := catalog.compare_snapshots_inputs(&owner, catalog.Caller{principal="local", read=true, source=true}, left, right, ph.input_view(&left_set), ph.input_view(&right_set), context.allocator)
  ce := catalog.close(&owner)
  if e != .None { return catalog_exit(e) }
