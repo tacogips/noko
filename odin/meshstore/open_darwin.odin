@@ -5,6 +5,7 @@ package meshstore
 // supplies an existing private root. Only mesh/mesh.sqlite is appended. Links
 // are never followed and permissions are never repaired.
 
+import "../sqlitefile"
 import "core:strings"
 import "core:sys/posix"
 
@@ -14,6 +15,8 @@ foreign import mesh_libc "system:c"
 foreign mesh_libc {
 	@(private, link_name = "mkdirat")
 	mesh_mkdirat :: proc(dir: i32, path: cstring, mode: u16) -> i32 ---
+	@(private, link_name = "flock")
+	mesh_flock :: proc(fd: i32, operation: i32) -> i32 ---
 	@(private, link_name = "fchmod")
 	mesh_fchmod :: proc(fd: i32, mode: u16) -> i32 ---
 }
@@ -72,11 +75,6 @@ Identity :: struct {
 @(private)
 sys_mode :: proc(st: posix.stat_t) -> u32 {
 	return u32(transmute(posix._mode_t)st.st_mode)
-}
-
-@(private)
-private_file :: proc(st: posix.stat_t) -> bool {
-	return sys_mode(st) == 0o100600 && u32(st.st_uid) == u32(posix.geteuid()) && st.st_nlink == 1
 }
 
 @(private)
@@ -180,49 +178,24 @@ open_subdir :: proc(root_fd: posix.FD, create: bool) -> (dir: posix.FD, present:
 	return dir, true, .None
 }
 
-// The database descriptor is closed before SQLite opens the path so that no
-// close of ours can drop its locks.
+// The database is inspected by name, never opened here: closing a descriptor of
+// ours would drop the locks another connection of this process holds.
 @(private)
 check_file :: proc(dir: posix.FD, create: bool) -> (id: Identity, present: bool, err: Error) {
-	fd := posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	made := false
-	if fd < 0 {
-		if posix.errno() != .ENOENT {
-			return {}, false, .Unsafe
-		}
-		if !create {
-			return {}, false, .None
-		}
-		fd = posix.openat(dir, DB_NAME, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
-		made = fd >= 0
-		if fd < 0 {
-			if posix.errno() != .EEXIST {
-				return {}, false, .IO
-			}
-			fd = posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-			if fd < 0 {
-				return {}, false, .Unsafe
-			}
-		}
+	leaf, admission := sqlitefile.admit(dir, DB_NAME, create)
+	switch admission {
+	case .Admitted: return Identity{i32(leaf.device), leaf.inode}, true, .None
+	case .Absent: return {}, false, .None
+	case .Unsafe: return {}, false, .Unsafe
+	case .Io: return {}, false, .IO
 	}
-	defer posix.close(fd)
-	if made && mesh_fchmod(i32(fd), 0o600) != 0 {
-		return {}, false, .IO
-	}
-	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK {
-		return {}, false, .IO
-	}
-	if !private_file(st) {
-		return {}, false, .Unsafe
-	}
-	return Identity{i32(st.st_dev), u64(st.st_ino)}, true, .None
+	return {}, false, .IO
 }
 
 @(private)
 check_sidecars :: proc(dir: posix.FD) -> Error {
 	st: posix.stat_t
-	if posix.fstatat(dir, DB_NAME + "-journal", &st, {.SYMLINK_NOFOLLOW}) == .OK && !private_file(st) {
+	if posix.fstatat(dir, DB_NAME + "-journal", &st, {.SYMLINK_NOFOLLOW}) == .OK && !sqlitefile.private_file(st) {
 		return .Unsafe
 	}
 	// Only rollback journaling is supported.
@@ -251,7 +224,7 @@ same_identity :: proc(root: string, dir: posix.FD, file: Identity) -> bool {
 	defer posix.close(again)
 	found, found_ok := private_dir(again)
 	st: posix.stat_t
-	if posix.fstatat(again, DB_NAME, &st, {.SYMLINK_NOFOLLOW}) != .OK || !private_file(st) {
+	if posix.fstatat(again, DB_NAME, &st, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(st) {
 		return false
 	}
 	return held_ok && found_ok && held == found && file == Identity{i32(st.st_dev), u64(st.st_ino)}

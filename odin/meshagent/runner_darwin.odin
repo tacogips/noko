@@ -124,7 +124,7 @@ topic_ok :: proc(ctx: rawptr, topic: string) -> bool {
 }
 
 @(private)
-start_task :: proc(ctx: rawptr, task: meshserve.Run_Task) -> bool {
+start_task :: proc(ctx: rawptr, task: meshserve.Run_Task) -> meshserve.Launch_Result {
 	s := cast(^State)ctx
 	for &slot, i in s.slots {
 		if slot.used || delegatehost.slot_id(&slot) != "" {continue}
@@ -141,18 +141,19 @@ start_task :: proc(ctx: rawptr, task: meshserve.Run_Task) -> bool {
 		}
 		switch delegatehost.start(&s.host, &slot, task.drone_id, spec) {
 		case .Not_Recorded:
-			return false
+			return .Not_Recorded
 		case .Failed:
 			delegatehost.slot_release(&s.host, &slot)
+			return .Recorded_Failure
 		case .Started:
 			s.stops[i] = false
 			if slot.shared > 0 {
 				say(s.err_fd, "noko: warning: another drone may also write to ", spec.working_dir, "\n")
 			}
 		}
-		return true
+		return .Started
 	}
-	return false
+	return .Not_Recorded
 }
 
 @(private)

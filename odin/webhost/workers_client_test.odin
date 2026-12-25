@@ -132,3 +132,104 @@ workers_client_faults :: proc(t: ^testing.T) {
 		testing.expectf(t, fault == c.command && stale == c.stale, "command %v %v: %v", c.err, c.status, fault)
 	}
 }
+
+// A running host for workers_client_bound_send: the published port and token.
+@(private = "file")
+Fake_Host :: struct {
+	port:    u16,
+	token:   u8, // the token is this byte repeated
+	fetches: int,
+	applied: [2]int, // commands applied by a host on port 4100 and on another
+}
+
+@(private = "file", thread_local)
+fake: Fake_Host
+
+@(private = "file")
+fake_port :: proc() -> (u16, bool) {return fake.port, true}
+
+@(private = "file")
+fake_exchange :: proc(port: u16, request: string, body: []u8) -> (size: int, status: int, err: Probe_Error) {
+	if port != fake.port {return 0, 0, .Refused}
+	raw: [lw.TOKEN_BYTES]u8
+	for &b in raw {b = fake.token}
+	token := string(raw[:])
+	read := strings.has_prefix(request, "GET /api/v1/settings/workers ")
+	command := strings.has_prefix(request, "PUT ") || strings.has_prefix(request, "POST ")
+	if !read && !command {
+		fake.fetches += 1
+		view, decided := lw.bootstrap_decide({bound_port = port, capabilities = {.Workflows, .Workers, .Workers_Write}})
+		if !decided {return 0, 0, .Invalid_Response}
+		document, rendered := lw.bootstrap_body(body, token, "team", view)
+		if !rendered {return 0, 0, .Invalid_Response}
+		return len(document), 200, .None
+	}
+	if !strings.contains(request, token) {return 0, 403, .Status}
+	if command {
+		fake.applied[0 if port == 4100 else 1] += 1
+		return 0, 200, .None
+	}
+	snapshot :: `{"enabled":true,"count":3,"phase":"running","generation":1,"live":3,"queued":0,"busy":0,"completed":1,"result":6,"failure":null}`
+	return copy(body, snapshot), 200, .None
+}
+
+@(private = "file")
+observe :: proc(t: ^testing.T, s: ^Workers_Session) -> Workers_Observation {
+	_, fault := workers_read("unused", s)
+	testing.expect_value(t, fault, Workers_Fault.None)
+	seen := workers_observation(s)
+	testing.expect(t, seen != 0)
+	return seen
+}
+
+@(test)
+workers_client_bound_send :: proc(t: ^testing.T) {
+	test_workers_port, test_workers_exchange = fake_port, fake_exchange
+	defer {
+		test_workers_port, test_workers_exchange = nil, nil
+		fake = {}
+	}
+	fake = {port = 4100, token = 'a'}
+	start := Workers_Command{verb = .Start}
+	s: Workers_Session
+	defer workers_session_clear(&s)
+
+	// Absent: nothing is fetched or sent.
+	testing.expect_value(t, workers_observation(&s), Workers_Observation(0))
+	testing.expect_value(t, workers_send_bound("unused", &s, start, 0), Workers_Fault.Refused)
+	testing.expect_value(t, fake.fetches, 0)
+
+	seen := observe(t, &s)
+	testing.expect_value(t, workers_send_bound("unused", &s, start, seen), Workers_Fault.None)
+	testing.expect_value(t, fake.applied, [2]int{1, 0})
+
+	// Another host on another port: the click for the first changes nothing.
+	fake.port, fake.token = 4200, 'b'
+	fetches := fake.fetches
+	testing.expect_value(t, workers_send_bound("unused", &s, start, seen), Workers_Fault.Refused)
+	testing.expect_value(t, fake.fetches, fetches)
+	testing.expect_value(t, fake.applied, [2]int{1, 0})
+	second := observe(t, &s)
+	testing.expect(t, second != seen)
+
+	// A restart on the same port is refused once and never retried.
+	fake.token = 'c'
+	fetches = fake.fetches
+	testing.expect_value(t, workers_send_bound("unused", &s, start, second), Workers_Fault.Refused)
+	testing.expect_value(t, fake.fetches, fetches)
+	testing.expect_value(t, fake.applied, [2]int{1, 0})
+	testing.expect_value(t, workers_observation(&s), Workers_Observation(0))
+
+	// A read that fetches again, with the same profile and grants, ends the
+	// earlier observation.
+	third := observe(t, &s)
+	testing.expect(t, third != second && third != seen)
+	fake.token = 'd'
+	fourth := observe(t, &s)
+	testing.expect(t, fourth != third)
+	testing.expect_value(t, workers_send_bound("unused", &s, start, third), Workers_Fault.Refused)
+	testing.expect_value(t, fake.applied, [2]int{1, 0})
+	// The newer session was not discarded by the old click.
+	testing.expect_value(t, workers_send_bound("unused", &s, start, fourth), Workers_Fault.None)
+	testing.expect_value(t, fake.applied, [2]int{1, 1})
+}

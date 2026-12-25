@@ -140,8 +140,9 @@ col_text :: proc(stmt: rawptr, col: i32, a: mem.Allocator) -> (string, Error) {
 // One open database. Closing rolls back anything uncommitted.
 @(private)
 Conn :: struct {
-	db:     rawptr,
-	in_txn: bool,
+	db:      rawptr,
+	in_txn:  bool,
+	writing: bool, // the transaction holds the writer
 }
 
 @(private)
@@ -157,11 +158,6 @@ commit :: proc(c: ^Conn) -> Error {
 	exec(c.db, "COMMIT") or_return
 	c.in_txn = false
 	return .None
-}
-
-@(private)
-private_file :: proc(st: posix.stat_t) -> bool {
-	return u32(transmute(posix._mode_t)st.st_mode) == 0o100600 && u32(st.st_uid) == u32(posix.geteuid()) && st.st_nlink == 1
 }
 
 when ODIN_TEST {
@@ -196,27 +192,23 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool) -> Error {
 	dst: posix.stat_t
 	if posix.fstat(dir, &dst) != .OK {return .Io}
 	if u32(transmute(posix._mode_t)dst.st_mode) != 0o040700 || u32(dst.st_uid) != u32(posix.geteuid()) {return .Invalid}
-	fd := posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if fd < 0 {
-		if posix.errno() != .ENOENT {return .Invalid}
-		if !create {return .Not_Found}
-		fd = posix.openat(dir, DB_NAME, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
-		if fd < 0 {return .Busy}
+	// No descriptor of ours is left on an existing database: SQLite owns them all.
+	leaf, admission := sqlitefile.admit(dir, DB_NAME, create)
+	switch admission {
+	case .Admitted:
+	case .Absent: return .Not_Found
+	case .Unsafe: return .Invalid
+	case .Io: return .Io
 	}
-	st: posix.stat_t
-	ok := posix.fstat(fd, &st) == .OK && private_file(st)
-	// Close before SQLite opens the path so no descriptor of ours drops its locks.
-	posix.close(fd)
-	if !ok {return .Invalid}
 	n += copy(path[n:], "/" + DB_NAME)
 	when ODIN_TEST {if around_open != nil {around_open(false)}}
 	rc := sqlite3_open_v2(cstring(&path[0]), &c.db, 0x2, sqlitefile.VFS)
 	when ODIN_TEST {if around_open != nil {around_open(true)}}
 	if rc != 0 {return rc_error(rc)}
 	// Before the first statement: nothing is read from or written to another file.
-	if !sqlitefile.opened_file_is(c.db, u64(st.st_dev), u64(st.st_ino)) {return .Invalid}
+	if !sqlitefile.opened_file_is(c.db, leaf.device, leaf.inode) {return .Invalid}
 	after: posix.stat_t
-	if posix.fstatat(dir, DB_NAME, &after, {.SYMLINK_NOFOLLOW}) != .OK || !private_file(after) || after.st_ino != st.st_ino || after.st_dev != st.st_dev {
+	if posix.fstatat(dir, DB_NAME, &after, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(after) || u64(after.st_ino) != leaf.inode || u64(after.st_dev) != leaf.device {
 		return .Invalid
 	}
 	if sqlite3_busy_timeout(c.db, BUSY_MS) != 0 {return .Io}
@@ -224,7 +216,7 @@ open_into :: proc(c: ^Conn, root: string, write, create: bool) -> Error {
 	exec(c.db, "PRAGMA synchronous=FULL") or_return
 	exec(c.db, "PRAGMA fullfsync=ON") or_return
 	exec(c.db, write ? "BEGIN IMMEDIATE" : "BEGIN") or_return
-	c.in_txn = true
+	c.in_txn, c.writing = true, write
 	return validate(c, create)
 }
 

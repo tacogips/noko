@@ -63,31 +63,37 @@ give_back :: proc(s: ^Server, task_id: string) -> store.Error {
 	return not_launched(s.root, task_id, target, now_seconds())
 }
 
-// Hand a claimed task to the runner. False when no drone row exists; the task
-// is then ended at once, so a retry never follows a refusal. After a stop signal
-// the claim is given back instead: nothing was started for it.
+// Hand a claimed task to the runner. When no drone row exists the task is ended
+// at once, so a retry never follows a refusal. A recorded row, started or not,
+// is left to reconciliation and never launched again. After a stop signal the
+// claim is given back instead: nothing was started for it.
 @(private)
-launch_claimed :: proc(s: ^Server, task: Sub_Task, drone_id: string) -> (ok: bool, err: store.Error) {
+launch_claimed :: proc(s: ^Server, task: Sub_Task, drone_id: string) -> (launch: Launch_Result, err: store.Error) {
 	if !may_start(stopped(), s.live, s.runner.max_drones) {
-		return false, give_back(s, task.task_id)
+		return .Not_Recorded, give_back(s, task.task_id)
 	}
 	reason := "invalid_topic"
 	if s.runner.topic_ok(s.runner.ctx, task.topic) {
 		// The signal may have arrived inside the check. This is the last look
 		// before the task is handed to the runner.
 		if !may_start(stopped(), s.live, s.runner.max_drones) {
-			return false, give_back(s, task.task_id)
+			return .Not_Recorded, give_back(s, task.task_id)
 		}
-		if s.runner.start(s.runner.ctx, {task.task_id, drone_id, task.topic, task.payload}) {
+		switch s.runner.start(s.runner.ctx, {task.task_id, drone_id, task.topic, task.payload}) {
+		case .Started:
 			s.live += 1
 			s.work_due = true
-			return true, .None
+			return .Started, .None
+		case .Recorded_Failure:
+			s.work_due = true
+			return .Recorded_Failure, .None
+		case .Not_Recorded:
 		}
 		reason = "drone_store_unavailable"
 	}
 	target := result_target(s.root) or_return
 	refused := Run_Result{state = "FailedError", reason = reason}
-	return false, settle_task(s.root, task.task_id, target, drone_id, refused, now_seconds())
+	return .Not_Recorded, settle_task(s.root, task.task_id, target, drone_id, refused, now_seconds())
 }
 
 // Ask the drone of every claimed task what happened and record what is proven.
@@ -196,17 +202,22 @@ launch_route :: proc(s: ^Server, body: []u8) -> Reply {
 	if cerr != .None {return store_reply(cerr)}
 	failed := error_reply(502, "local drone launch failed")
 	if !claimed {return failed}
-	ok, err := launch_claimed(s, task, drone_id)
+	launch, err := launch_claimed(s, task, drone_id)
 	if err != .None {return store_reply(err)}
-	if !ok {return failed}
-	// A refusal that was recorded in the drone row is already final.
-	result: Run_Result
-	defer run_result_release(&result)
-	if s.runner.inspect(s.runner.ctx, drone_id, &result) == .Settled && result.state == "FailedError" {
-		target, terr := result_target(s.root)
-		if terr != .None {return store_reply(terr)}
-		if serr := settle_task(s.root, task.task_id, target, drone_id, result, now_seconds()); serr != .None {
-			return store_reply(serr)
+	switch launch {
+	case .Started:
+	case .Not_Recorded:
+		return failed
+	case .Recorded_Failure:
+		// Settle from the row now when it can be read; else reconciliation does.
+		result: Run_Result
+		defer run_result_release(&result)
+		if s.runner.inspect(s.runner.ctx, drone_id, &result) == .Settled {
+			target, terr := result_target(s.root)
+			if terr != .None {return store_reply(terr)}
+			if serr := settle_task(s.root, task.task_id, target, drone_id, result, now_seconds()); serr != .None {
+				return store_reply(serr)
+			}
 		}
 		return failed
 	}
@@ -234,7 +245,8 @@ task_route :: proc(s: ^Server, id: string) -> Reply {
 	if answered && s.runner.inspect(s.runner.ctx, row.drone_id, &result) != .Settled {
 		return error_reply(500, "sub task output is unavailable")
 	}
-	b := strings.builder_make(context.temp_allocator)
+	b, reserved := json_builder(row.task_id, row.topic, phase_name(row.phase), row.drone_id, row.terminal_status, row.reason, result.answer)
+	if !reserved {return error_reply(500, "out of memory")}
 	strings.write_string(&b, `{"task_id":`)
 	specialistcli.write_string(&b, row.task_id)
 	strings.write_string(&b, `,"topic":`)

@@ -3,7 +3,9 @@
 package meshserve
 
 import store "../meshstore"
+import "../specialistcli"
 import "base:intrinsics"
+import "core:mem"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
@@ -190,8 +192,8 @@ a_stop_signal_starts_nothing_more_until_a_restart :: proc(t: ^testing.T) {
 		drone_id := new_drone_id(&buffer)
 		claimed, cerr := claim_task(f.root, "t-3", drone_id, 1)
 		testing.expect(t, claimed && cerr == .None)
-		ok, lerr := launch_claimed(&s, {task_id = "t-3", topic = "topic:a", payload = "go"}, drone_id)
-		testing.expect(t, !ok && lerr == .None)
+		launch, lerr := launch_claimed(&s, {task_id = "t-3", topic = "topic:a", payload = "go"}, drone_id)
+		testing.expect(t, launch == .Not_Recorded && lerr == .None)
 		testing.expect_value(t, fake.starts, starts)
 		given_back, _ := phase_of(t, f.root, "t-3")
 		testing.expect_value(t, given_back, Phase.Pending)
@@ -336,5 +338,189 @@ capacity_refuses_without_a_row :: proc(t: ^testing.T) {
 	fake.view, fake.state, fake.live, fake.finished = .Settled, "Completed", 0, true
 	testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
 	testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+a_reset_leaves_no_task_of_the_old_environment :: proc(t: ^testing.T) {
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	fake := Fake{accept = true, view = .Live}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 4)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+	testing.expect_value(t, post(&s, "/sub/cancel", `{"task_id":"t-2"}`).status, 200)
+
+	refusal, err := store.initialize(f.root, {env_id = "sub-2", role = .Sub, has_listen = true, listen = "100.64.0.1:4000", socket = "/tmp/ts.sock"}, true)
+	testing.expect(t, refusal == .None && err == .None)
+	testing.expect_value(t, prepare_sub_tasks(f.root), store.Error.None)
+	testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+	testing.expect_value(t, fake.starts, 0)
+
+	// The old ids are free, the queued records included.
+	testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+	testing.expect_value(t, post(&s, "/sub/task", TASK_TWO).status, 201)
+	first, found := phase_of(t, f.root, "t-1")
+	testing.expect(t, found && first == .Pending)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+a_recorded_launch_failure_is_final_and_never_relaunched :: proc(t: ^testing.T) {
+	for direct in ([]bool{true, false}) {
+		f: Mesh_Fixture
+		mesh_fixture(t, &f)
+		defer mesh_done(&f)
+		fake := Fake{recorded = true, view = .Unknown}
+		defer fake_release(&fake)
+		s := fake_server(&f, &fake, 1)
+		if direct {
+			testing.expect_value(t, post(&s, "/sub/launch", TASK_ONE).status, 502)
+		} else {
+			testing.expect_value(t, post(&s, "/sub/task", TASK_ONE).status, 201)
+			testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		}
+		testing.expect_value(t, s.live, 0)
+		testing.expect_value(t, fake.starts, 1)
+		// The row cannot be read: the task stays claimed and nothing is relaunched.
+		blind := agent_pass(&s, false, true)
+		testing.expect_value(t, blind.err, store.Error.IO)
+		testing.expect_value(t, blind.live, 0)
+		running, _ := phase_of(t, f.root, "t-1")
+		testing.expect_value(t, running, Phase.Running)
+		testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+		// The lost owner is settled once.
+		fake.view, fake.state = .Settled, "Unknown"
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		ended, _ := phase_of(t, f.root, "t-1")
+		testing.expect_value(t, ended, Phase.Terminal)
+		record := strings.clone(outbox_row(t, f.root, "sub-result:t-1"), context.temp_allocator)
+		testing.expect(t, strings.contains(record, `"status":"Unknown"`))
+		testing.expect_value(t, agent_pass(&s, false, true).err, store.Error.None)
+		testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), record)
+		testing.expect_value(t, fake.starts, 1)
+	}
+
+	// A readable row is settled by the launch request itself.
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	fake := Fake{recorded = true, view = .Settled, state = "FailedError"}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 1)
+	testing.expect_value(t, post(&s, "/sub/launch", TASK_ONE).status, 502)
+	phase, _ := phase_of(t, f.root, "t-1")
+	testing.expect_value(t, phase, Phase.Terminal)
+	testing.expect(t, strings.contains(outbox_row(t, f.root, "sub-result:t-1"), `"status":"FailedError"`))
+	free_all(context.temp_allocator)
+}
+
+// Fails exactly one allocation, after left others, and serves every later one.
+@(private = "file")
+Fail_Once :: struct {
+	backing: mem.Allocator,
+	left:    int,
+	failed:  bool,
+}
+
+@(private = "file")
+fail_once :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Fail_Once)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && !f.failed {
+			if f.left == 0 {
+				f.failed = true
+				return nil, .Out_Of_Memory
+			}
+			f.left -= 1
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(private = "file")
+claimed_task :: proc(t: ^testing.T, root: string) {
+	outcome, err := admit_task(root, {task_id = "t-1", topic = "topic:a", payload = "go"}, "main-1", 1)
+	testing.expect(t, outcome == .Created && err == .None)
+	_, found, cerr := claim_oldest(root, "drone-one", 1)
+	testing.expect(t, found && cerr == .None)
+}
+
+@(test)
+a_result_that_does_not_fit_in_memory_is_not_recorded :: proc(t: ^testing.T) {
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	claimed_task(t, f.root)
+	result := Run_Result{state = "Completed", answer = "done", total = 4}
+	failures := 0
+	for point in 0 ..< 32 {
+		failing := Fail_Once{backing = context.temp_allocator, left = point}
+		digests_taken = 0
+		err: store.Error
+		{
+			context.temp_allocator = {fail_once, &failing}
+			err = settle_task(f.root, "t-1", "main-1", "drone-one", result, 7)
+		}
+		if !failing.failed {
+			testing.expect_value(t, err, store.Error.None)
+			break
+		}
+		failures += 1
+		testing.expect_value(t, err, store.Error.Out_Of_Memory)
+		phase, _ := phase_of(t, f.root, "t-1")
+		testing.expect_value(t, phase, Phase.Running)
+		testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), "")
+	}
+	testing.expect(t, failures >= 3, "too few allocations were failed")
+	testing.expect_value(t, digests_taken, 1)
+	// The SHA-256 of "done".
+	want := `{"task_id":"t-1","attempt_id":1,"receipt":{"status":"Completed","exit_code":null,"steps_completed":1,"artifact_count":0},"output":{"purpose":"output","task_id":"t-1","attempt_id":1,"sha256":"a4c3ed04a95a3da14a9d235c83d868bed7c0f45cf7f3faa751ee8f50598d2211","byte_len":4,"media_type":"text/plain"},"patch":null,"epoch":0}`
+	testing.expect_value(t, outbox_row(t, f.root, "sub-result:t-1"), want)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+a_task_reply_that_does_not_fit_is_not_a_success :: proc(t: ^testing.T) {
+	f: Mesh_Fixture
+	mesh_fixture(t, &f)
+	defer mesh_done(&f)
+	claimed_task(t, f.root)
+	answer := "a \"q\"\n\x01"
+	testing.expect_value(t, settle_task(f.root, "t-1", "main-1", "drone-one", {state = "Completed", answer = answer, total = i64(len(answer))}, 7), store.Error.None)
+	fake := Fake{view = .Settled, state = "Completed", answer = answer}
+	defer fake_release(&fake)
+	s := fake_server(&f, &fake, 1)
+	want := `{"task_id":"t-1","topic":"topic:a","status":"terminal","attempt_id":1,"drone_id":"drone-one","terminal_status":"Completed","reason":"","output":"a \"q\"\n\u0001","output_bytes":7,"truncated":false}`
+	failures := 0
+	for point in 0 ..< 32 {
+		failing := Fail_Once{backing = context.temp_allocator, left = point}
+		reply: Reply
+		{
+			context.temp_allocator = {fail_once, &failing}
+			reply = respond(&s, "GET", "/sub/task/t-1", nil)
+		}
+		if reply.status == 200 {
+			testing.expect_value(t, reply.body, want)
+		}
+		if !failing.failed {
+			testing.expect_value(t, reply.status, 200)
+			break
+		}
+		failures += 1
+		testing.expect(t, reply.status != 200, "a reply was built past a failed allocation")
+	}
+	testing.expect(t, failures >= 3, "too few allocations were failed")
+
+	// The reserved size is the size written, for every byte.
+	for c in 0 ..< 256 {
+		one := [1]u8{u8(c)}
+		b := strings.builder_make(context.temp_allocator)
+		specialistcli.write_string(&b, string(one[:]))
+		testing.expectf(t, len(b.buf) == specialistcli.quoted_len(string(one[:])), "byte %d", c)
+	}
 	free_all(context.temp_allocator)
 }

@@ -9,6 +9,13 @@ Run_Task :: struct {
 	task_id, drone_id, topic, payload: string,
 }
 
+// What start did. The zero value: no drone row exists.
+Launch_Result :: enum u8 {
+	Not_Recorded,
+	Recorded_Failure, // the row exists and says the drone never ran
+	Started,
+}
+
 // What the drone store says about one drone. The zero value proves nothing.
 Drone_View :: enum u8 {
 	Unknown,
@@ -37,8 +44,7 @@ Runner :: struct {
 	ctx:        rawptr,
 	max_drones: int,
 	topic_ok:   proc(ctx: rawptr, topic: string) -> bool,
-	// False: no drone row exists.
-	start:      proc(ctx: rawptr, task: Run_Task) -> bool,
+	start:      proc(ctx: rawptr, task: Run_Task) -> Launch_Result,
 	// Drives every running drone. live counts them, finished is true when one ended.
 	tick:       proc(ctx: rawptr, stop: bool) -> (live: int, finished: bool),
 	cancel:     proc(ctx: rawptr, drone_id: string),

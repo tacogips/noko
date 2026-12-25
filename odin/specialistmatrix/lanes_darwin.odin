@@ -40,6 +40,7 @@ Halt :: enum u32 {
 	Address,
 	Unreachable,
 	Memory,
+	Cursor_Conflict,
 }
 
 // Static text.
@@ -59,6 +60,8 @@ halt_text :: proc(h: Halt) -> string {
 		return "Matrix homeserver did not answer"
 	case .Memory:
 		return "out of memory"
+	case .Cursor_Conflict:
+		return "another service moved the Matrix position; nothing was taken"
 	}
 	return "refused"
 }
@@ -305,6 +308,19 @@ intake_events :: proc(page: mx.Page) -> ([]host.Matrix_Event, bool) {
 	return events, true
 }
 
+when ODIN_TEST {
+	// A host test answers the poll on its own thread. No product build has this.
+	@(private, thread_local)
+	test_poll: proc(since: string) -> (mx.Page, mx.Poll_Report)
+}
+
+@(private)
+poll_page :: proc(l: ^Lanes, since: string, wait: int) -> (mx.Page, mx.Poll_Report) {
+	when ODIN_TEST {if test_poll != nil {return test_poll(since)}}
+	session := session_of(l, .Intake)
+	return mx.poll(&session, since, wait)
+}
+
 @(private)
 Intake_State :: struct {
 	positioned: bool, // --cursor has been used, or was not given
@@ -326,8 +342,7 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 	since := stored if has_stored else ""
 	if !state.positioned && l.settings.position != "" {since = l.settings.position}
 	wait := 0 if once || since == "" else mx.LONG_POLL_MS
-	session := session_of(l, .Intake)
-	page, report := mx.poll(&session, since, wait)
+	page, report := poll_page(l, since, wait)
 	switch report.end {
 	case .Cancelled:
 		return false
@@ -361,7 +376,13 @@ intake_step :: proc(l: ^Lanes, once: bool, state: ^Intake_State) -> bool {
 	#partial switch status {
 	case .Ok:
 	case .Conflict:
-		// Another service moved the position. Read it again.
+		// Another service moved the position and its checkpoint wins, also over
+		// --cursor: the page asked from there is dropped.
+		state.positioned = true
+		if once {
+			set_halt(l, .Cursor_Conflict)
+			return false
+		}
 		state.failures += 1
 		pause(l, sp.matrix_backoff_ms(state.failures, -1))
 		return true

@@ -1,12 +1,16 @@
 // Local mesh administration. Durable state is the configuration, per
 // environment peer, address, binding, policy, cache and queue rows, plus a
 // synthetic clock. Every transition records its inputs and reply.
+// One sub task with a fixed id stands for the tables of meshserve: a reset
+// moves them to history, and is refused while the task is neither pending nor
+// terminal. The status of an inserted task travels in `tags`.
 module meshlocal {
   type Cfg = { present: bool, env: str, role: str }
   type Node = {
     peer: bool, id: str, role: str, addr: bool, binding: str, policy: str,
     cache: bool, dead: int, outbox: int
   }
+  type Work = { task: str, history: int }
   type Inp = {
     op: str, env: str, id: str, role: str, addr: bool, reset: bool,
     tags: str, point: int, at: int
@@ -14,6 +18,7 @@ module meshlocal {
 
   pure val ENVS = Set("a", "b")
   pure val RECEIVED = 1000
+  pure val NO_WORK: Work = { task: "none", history: 0 }
   pure val NO_CFG: Cfg = { present: false, env: "", role: "" }
   pure val EMPTY: Node = {
     peer: false, id: "", role: "", addr: false, binding: "", policy: "",
@@ -29,6 +34,7 @@ module meshlocal {
   var now: int
   var rep: str
   var health: str -> str
+  var work: Work
   var inp: Inp
 
   pure def ageOf(at: int): int = if (at > RECEIVED) at - RECEIVED else 0
@@ -39,8 +45,9 @@ module meshlocal {
   pure def healthOf(node: Node, at: int): str =
     if (node.peer and node.cache) healthOfAge(ageOf(at)) else "unknown"
 
-  pure def initReply(current: Cfg, env: str, role: str, reset: bool): str =
-    if (current.present and not(reset) and current.role != role) "Role_Change"
+  pure def initReply(current: Cfg, tasks: Work, env: str, role: str, reset: bool): str =
+    if (reset and tasks.task == "running") "Active_Work"
+    else if (current.present and not(reset) and current.role != role) "Role_Change"
     else if (current.present and not(reset) and current.env != env) "Env_Change"
     else "None"
 
@@ -64,22 +71,35 @@ module meshlocal {
   pure def removed(nodes: str -> Node, env: str): str -> Node =
     nodes.setBy(env, node => { ...EMPTY, dead: node.dead, outbox: node.outbox })
 
-  action recordStep(newCfg: Cfg, newEnvs: str -> Node, clock: int, reply: str, input: Inp): bool = all {
+  action recordWork(newCfg: Cfg, newEnvs: str -> Node, newWork: Work, clock: int, reply: str, input: Inp): bool = all {
     cfg' = newCfg,
     envs' = newEnvs,
     now' = clock,
     rep' = reply,
     health' = ENVS.mapBy(e => healthOf(newEnvs.get(e), clock)),
+    work' = newWork,
     inp' = input,
   }
 
-  action init = recordStep(NO_CFG, ENVS.mapBy(e => EMPTY), 1000, "None", BLANK)
+  action recordStep(newCfg: Cfg, newEnvs: str -> Node, clock: int, reply: str, input: Inp): bool =
+    recordWork(newCfg, newEnvs, work, clock, reply, input)
+
+  action init = recordWork(NO_CFG, ENVS.mapBy(e => EMPTY), NO_WORK, 1000, "None", BLANK)
 
   action doInit(env: str, role: str, reset: bool): bool =
-    val reply = initReply(cfg, env, role, reset)
+    val reply = initReply(cfg, work, env, role, reset)
     val newCfg = if (reply == "None") { present: true, env: env, role: role } else cfg
     val newEnvs = if (reply == "None" and reset) ENVS.mapBy(e => EMPTY) else envs
-    recordStep(newCfg, newEnvs, now, reply, { ...BLANK, op: "init", env: env, role: role, reset: reset })
+    val newWork =
+      if (reply == "None" and reset and work.task != "none") { task: "none", history: work.history + 1 }
+      else work
+    recordWork(newCfg, newEnvs, newWork, now, reply, { ...BLANK, op: "init", env: env, role: role, reset: reset })
+
+  // The same id every time: it is free again only when a reset retired it.
+  action seedTask(status: str): bool = all {
+    cfg.present,
+    recordWork(cfg, envs, { ...work, task: status }, now, "None", { ...BLANK, op: "task", tags: status }),
+  }
 
   action doAdd(env: str, id: str, role: str, addr: bool): bool =
     val reply = addReply(cfg, envs, env, id, role, addr)
@@ -133,9 +153,11 @@ module meshlocal {
     recordStep(cfg, envs, now, "IO", { ...BLANK, op: "faultRemove", env: env, point: point }),
   }
 
+  // Seven deletes and the configuration, and two renames when tasks exist.
   action faultReset(env: str, role: str, point: int): bool = all {
     cfg.present,
-    point <= 8,
+    work.task != "running",
+    point <= (if (work.task == "none") 8 else 10),
     recordStep(cfg, envs, now, "IO", { ...BLANK, op: "faultReset", env: env, role: role, point: point }),
   }
 
@@ -147,7 +169,8 @@ module meshlocal {
     nondet flag = oneOf(Set(true, false))
     nondet tags = oneOf(Set("rust", "rust,auth:cursor"))
     nondet clock = oneOf(Set(1000, 25999, 26000, 35999, 36000, 46001))
-    nondet point = oneOf(1.to(8))
+    nondet point = oneOf(1.to(10))
+    nondet status = oneOf(Set("pending", "running", "terminal"))
     any {
       doInit(localName, role, flag),
       doAdd(env, id, role, flag),
@@ -156,6 +179,7 @@ module meshlocal {
       seedCache(env),
       seedBinding(env, id),
       seedQueues(env),
+      seedTask(status),
       tick(clock),
       faultAdd(env, id, role, flag, point),
       faultRemove(env, point),
@@ -247,4 +271,16 @@ module meshlocal {
       .then(seedQueues("b"))
       .then(doInit("local", "main", true))
       .then(doInit("local", "main", true))
+
+  run isolationTest =
+    init
+      .then(doInit("local", "sub", false))
+      .then(seedTask("running"))
+      .then(doInit("a", "sub", true))
+      .then(seedTask("pending"))
+      .then(faultReset("a", "sub", 10))
+      .then(doInit("a", "sub", true))
+      .then(seedTask("terminal"))
+      .then(doInit("a", "sub", true))
+      .then(seedTask("pending"))
 }

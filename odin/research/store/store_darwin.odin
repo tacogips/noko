@@ -1,8 +1,10 @@
 #+build darwin
 // Owner scoped persistence of research threads, intents, links, hand-backs and
 // receipts in one private database. Every call opens, uses one transaction and
-// closes. No database handle leaves this package. Inputs are borrowed through
-// return. Returned values are owned by the caller's allocator.
+// closes, except an append to a stored thread, which sizes it in a read
+// transaction before its write transaction. No database handle leaves this
+// package. Inputs are borrowed through return. Returned values are owned by the
+// caller's allocator.
 package researchstore
 
 import rs ".."
@@ -346,8 +348,25 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 	added := rs.transcript_turn_bytes(.Bot, len(a.answer))
 	added += u64(len(a.drones)) * rs.transcript_turn_bytes(.DroneRef, rs.REF_BYTES)
 	question_bytes := rs.transcript_turn_bytes(.User, len(a.question))
-	c := open_conn(root, true, false) or_return
+	// An append sizes the stored turns in a read transaction, so the writer is
+	// not held for that scan, and then takes the writer on the same connection.
+	// Under a rollback journal the scan can still delay another writer's commit.
+	c := open_conn(root, a.create, false) or_return
 	defer close_conn(&c)
+	turn_bytes: u64
+	version: i64
+	if !a.create {
+		turn_bytes = stored_turn_bytes(&c, q.owner, ref) or_return
+		version = scalar(c.db, "PRAGMA data_version") or_return
+		take_writer(&c) or_return
+		// Another connection committed between the two transactions: the format
+		// checked at open and the sum may both be stale.
+		current := scalar(c.db, "PRAGMA data_version") or_return
+		if current != version {
+			validate(&c, false) or_return
+			turn_bytes = stored_turn_bytes(&c, q.owner, ref) or_return
+		}
+	}
 	last := i64(-1)
 	pending := false
 	if a.create {
@@ -372,7 +391,7 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 		facts := rs.Thread_Facts{
 			owner = q.owner, topic = stored, status = t.status, failed = t.failed,
 			archived = t.note_id != 0, conflict = t.pending, revision = t.revision, last_seq = t.last_seq,
-			bytes = stored_transcript_bytes(&c, q.owner, ref, len(t.topic)) or_return,
+			bytes = rs.transcript_header_bytes(len(t.topic)) + turn_bytes,
 		}
 		// A reused question is already counted in the stored transcript.
 		admission := rs.Admission{
@@ -400,10 +419,31 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 	return commit(&c)
 }
 
-// The transcript size of the stored turns. length() of a blob reads no content.
+when ODIN_TEST {
+	// Turn rows the size aggregate visited, apart for a holder of the writer.
+	// before_writer runs between the read and the write transaction of an append.
+	// No product build has these.
+	@(private, thread_local)
+	summed_reading, summed_writing: i64
+	@(private, thread_local)
+	before_writer: proc()
+}
+
+// End the read transaction and take the writer.
 @(private)
-stored_transcript_bytes :: proc(c: ^Conn, owner: u64, ref: string, topic_bytes: int) -> (bytes: u64, err: Error) {
-	stmt := prepare(c.db, "SELECT COALESCE(SUM(length(body)+CASE role WHEN 0 THEN ?3 WHEN 1 THEN ?4 ELSE ?5+length(body) END),0) FROM turns WHERE owner=?1 AND thread=?2",
+take_writer :: proc(c: ^Conn) -> Error {
+	commit(c) or_return
+	when ODIN_TEST {if before_writer != nil {before_writer()}}
+	exec(c.db, "BEGIN IMMEDIATE") or_return
+	c.in_txn, c.writing = true, true
+	return .None
+}
+
+// The transcript size of the stored turns, without the header. length() of a
+// blob reads no content, but every turn row is visited.
+@(private)
+stored_turn_bytes :: proc(c: ^Conn, owner: u64, ref: string) -> (bytes: u64, err: Error) {
+	stmt := prepare(c.db, "SELECT COALESCE(SUM(length(body)+CASE role WHEN 0 THEN ?3 WHEN 1 THEN ?4 ELSE ?5+length(body) END),0),count(*) FROM turns WHERE owner=?1 AND thread=?2",
 		owner_key(owner), ref, i64(rs.transcript_turn_bytes(.User, 0)), i64(rs.transcript_turn_bytes(.Bot, 0)),
 		i64(rs.transcript_turn_bytes(.DroneRef, 0))) or_return
 	defer finish(stmt)
@@ -411,7 +451,11 @@ stored_transcript_bytes :: proc(c: ^Conn, owner: u64, ref: string, topic_bytes: 
 	if !found {return 0, .Corrupt}
 	turns := col_int(stmt, 0) or_return
 	if turns < 0 {return 0, .Corrupt}
-	return rs.transcript_header_bytes(topic_bytes) + u64(turns), .None
+	when ODIN_TEST {
+		rows := col_int(stmt, 1) or_return
+		if c.writing {summed_writing += rows} else {summed_reading += rows}
+	}
+	return u64(turns), .None
 }
 
 // A thread holding one unanswered question, for a host that hands a

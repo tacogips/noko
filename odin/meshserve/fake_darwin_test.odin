@@ -46,6 +46,7 @@ mesh_done :: proc(f: ^Mesh_Fixture) {
 @(private)
 Fake :: struct {
 	accept:    bool,
+	recorded:  bool, // a refused start leaves a drone row
 	view:      Drone_View,
 	state:     string, // of a settled view
 	answer:    string,
@@ -78,15 +79,18 @@ fake_topic_ok :: proc(ctx: rawptr, topic: string) -> bool {
 }
 
 @(private)
-fake_start :: proc(ctx: rawptr, task: Run_Task) -> bool {
+fake_start :: proc(ctx: rawptr, task: Run_Task) -> Launch_Result {
 	f := cast(^Fake)ctx
 	f.starts += 1
 	if f.stop_on_start {on_stop(.SIGTERM)}
 	f.seen = task.task_id == "t-1" && task.topic == "topic:a" && task.payload == "go"
 	delete(f.drone_id)
 	f.drone_id = strings.clone(task.drone_id)
-	if f.accept {f.live += 1}
-	return f.accept
+	if f.accept {
+		f.live += 1
+		return .Started
+	}
+	return f.recorded ? .Recorded_Failure : .Not_Recorded
 }
 
 @(private)

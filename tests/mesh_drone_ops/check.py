@@ -57,7 +57,7 @@ MUTANTS = {
                         "serveUninitializedAndMainFailTest"),
 }
 STAGED = ["odin/workboard", "odin/taskattempt", "odin/meshserve", "odin/meshstore", "odin/meshrules",
-          "odin/specialistcli", "vendor/raven/quint-odin", "tests/mesh_drone_ops/replay"]
+          "odin/sqlitefile", "odin/specialistcli", "vendor/raven/quint-odin", "tests/mesh_drone_ops/replay"]
 
 
 def require(ok, detail):

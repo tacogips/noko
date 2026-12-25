@@ -10,6 +10,8 @@ import "core:mem"
 
 // Insert or replace the local configuration. A changed role or environment
 // needs reset, and reset alone confirms deletion of all peer state and queues.
+// It also retires the sub tasks. Reset is Busy while a server holds the store
+// and is refused while a task may still have a running agent.
 initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal: rules.Refusal, err: Error) {
 	if !rules.env_valid(config.env_id) || !rules.socket_valid(config.socket) {
 		return .None, .Invalid
@@ -25,8 +27,11 @@ initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal:
 	}
 	c, _ := open_conn(root, .Init) or_return
 	defer close_conn(&c)
+	// Held until close_conn: no server starts while the reset is in progress.
+	if reset {lock_directory(c.dir, LOCK_EX) or_return}
 
 	facts := rules.Init_Facts{reset = reset}
+	if reset {facts.active = active_tasks(c.db) or_return}
 	{
 		stmt := prepare(c.db, "SELECT role, env_id FROM mesh_config WHERE singleton=1", nil) or_return
 		defer sqlite3_finalize(stmt)
@@ -56,6 +61,7 @@ initialize :: proc(root: string, config: Config_Input, reset: bool) -> (refusal:
 		for sql in statements {
 			change(c.db, sql) or_return
 		}
+		retire_tasks(c.db) or_return
 	}
 	listen: Arg
 	if config.has_listen {

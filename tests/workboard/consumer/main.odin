@@ -39,7 +39,23 @@ T :: proc(s: string) -> wb.Topic_ID {
 	return t
 }
 
-// A new private 0700 directory.
+// Directory descriptors this process holds. Every case must give back its own.
+open_directories :: proc() -> (held: int) {
+	for fd in 0 ..< 1024 {
+		st: posix.stat_t
+		if posix.fstat(posix.FD(fd), &st) == .OK && u32(transmute(posix._mode_t)st.st_mode) & 0o170000 == 0o040000 {
+			held += 1
+		}
+	}
+	return
+}
+
+drop_dir :: proc(dir: i32) {
+	check(posix.close(posix.FD(dir)) == .OK, "close dir")
+}
+
+// A new private 0700 directory. The caller defers drop_dir before it opens a
+// store on it, so the store closes first.
 fresh_dir :: proc(name: string) -> i32 {
 	cases += 1
 	path := fmt.ctprintf("%s/%s", root, name)
@@ -130,6 +146,7 @@ write_file :: proc(dir: i32, name: cstring, data: []u8, mode: u16) {
 
 case_missing_read :: proc() {
 	dir := fresh_dir("missing")
+	defer drop_dir(dir)
 	h, why := store.open(dir)
 	check(why == .None, "open")
 	defer store.close(h)
@@ -158,6 +175,7 @@ case_missing_read :: proc() {
 
 case_roundtrip :: proc() {
 	dir := fresh_dir("roundtrip")
+	defer drop_dir(dir)
 	c := open_ctx(dir)
 	defer store.close(c.h)
 	a := must(&c, wb.Create{T("topic:general"), .Task, "alpha", 0}, "create")
@@ -195,6 +213,7 @@ case_roundtrip :: proc() {
 
 case_hierarchy :: proc() {
 	dir := fresh_dir("hierarchy")
+	defer drop_dir(dir)
 	c := open_ctx(dir)
 	defer store.close(c.h)
 	top := T("topic:general")
@@ -242,6 +261,7 @@ case_hierarchy :: proc() {
 
 case_stale_writers :: proc() {
 	dir := fresh_dir("writers")
+	defer drop_dir(dir)
 	one := open_ctx(dir)
 	two := open_ctx(dir)
 	defer store.close(one.h)
@@ -269,6 +289,7 @@ case_stale_writers :: proc() {
 
 case_promotion :: proc() {
 	dir := fresh_dir("promotion")
+	defer drop_dir(dir)
 	c := open_ctx(dir)
 	top := T("topic:general")
 	item := must(&c, wb.Create{top, .Task, "item", 0}, "item").task
@@ -297,7 +318,10 @@ case_promotion :: proc() {
 case_faults :: proc() {
 	for cut in 1 ..= store.CUT_POINTS {
 		name := fmt.tprintf("fault-%d", cut)
+		held := open_directories()
+		defer check(open_directories() == held, "fault case left a directory open")
 		dir := fresh_dir(name)
+		defer drop_dir(dir)
 		c := open_ctx(dir)
 		top := T("topic:general")
 		must(&c, wb.Create{top, .Task, "first", 0}, "first")
@@ -331,6 +355,7 @@ case_faults :: proc() {
 // every foreign stage stays.
 case_stale_stages :: proc() {
 	dir := fresh_dir("stages")
+	defer drop_dir(dir)
 	top := T("topic:general")
 	{
 		c := open_ctx(dir)
@@ -351,7 +376,9 @@ case_stale_stages :: proc() {
 		tasks_before = len(snap.tasks)
 		wb.state_release(&snap)
 	}
+	held := open_directories()
 	for attempt in 0 ..< 16 {
+		defer check(open_directories() == held, "a failed writer left a directory open")
 		c := open_ctx(dir)
 		c.h.cut = 1 + attempt % 4
 		check(run(&c, wb.Create{top, .Task, "second", 0}).reason == .IO, "prepublish fault beside orphans")
@@ -381,43 +408,54 @@ case_unsafe :: proc() {
 	defer delete(image)
 	wb.state_release(&st)
 
-	dir := fresh_dir("unsafe-mode")
-	write_file(dir, "board.img", image, 0o644)
-	h, _ := store.open(dir)
-	r := store.read(h, store.List_Query{nil, nil})
-	check(r.reason == .Unsafe_Path, "group readable file")
-	store.reply_release(&r)
-	c := Ctx{h, 0}
-	check(run(&c, wb.Register_Topic{T("topic:x")}).reason == .Unsafe_Path, "write over unsafe file")
-	store.close(h)
-
-	dir = fresh_dir("unsafe-link")
-	write_file(dir, "target", image, 0o600)
-	check(posix.symlink("target", fmt.ctprintf("%s/board.img", dir_path("unsafe-link"))) == .OK, "symlink")
-	h, _ = store.open(dir)
-	r = store.read(h, store.List_Query{nil, nil})
-	check(r.reason == .Unsafe_Path, "symlink image")
-	store.reply_release(&r)
-	store.close(h)
-
-	dir = fresh_dir("unsafe-hardlink")
-	write_file(dir, "board.img", image, 0o600)
-	check(posix.link(fmt.ctprintf("%s/board.img", dir_path("unsafe-hardlink")), fmt.ctprintf("%s/other", dir_path("unsafe-hardlink"))) == .OK, "hardlink")
-	h, _ = store.open(dir)
-	r = store.read(h, store.List_Query{nil, nil})
-	check(r.reason == .Unsafe_Path, "multi-link image")
-	store.reply_release(&r)
-	store.close(h)
+	{
+		dir := fresh_dir("unsafe-mode")
+		defer drop_dir(dir)
+		write_file(dir, "board.img", image, 0o644)
+		h, _ := store.open(dir)
+		defer store.close(h)
+		r := store.read(h, store.List_Query{nil, nil})
+		check(r.reason == .Unsafe_Path, "group readable file")
+		store.reply_release(&r)
+		c := Ctx{h, 0}
+		check(run(&c, wb.Register_Topic{T("topic:x")}).reason == .Unsafe_Path, "write over unsafe file")
+	}
+	{
+		dir := fresh_dir("unsafe-link")
+		defer drop_dir(dir)
+		write_file(dir, "target", image, 0o600)
+		check(posix.symlink("target", fmt.ctprintf("%s/board.img", dir_path("unsafe-link"))) == .OK, "symlink")
+		h, _ := store.open(dir)
+		defer store.close(h)
+		r := store.read(h, store.List_Query{nil, nil})
+		check(r.reason == .Unsafe_Path, "symlink image")
+		store.reply_release(&r)
+	}
+	{
+		dir := fresh_dir("unsafe-hardlink")
+		defer drop_dir(dir)
+		write_file(dir, "board.img", image, 0o600)
+		check(posix.link(fmt.ctprintf("%s/board.img", dir_path("unsafe-hardlink")), fmt.ctprintf("%s/other", dir_path("unsafe-hardlink"))) == .OK, "hardlink")
+		h, _ := store.open(dir)
+		defer store.close(h)
+		r := store.read(h, store.List_Query{nil, nil})
+		check(r.reason == .Unsafe_Path, "multi-link image")
+		store.reply_release(&r)
+	}
 
 	// A group-readable directory is refused at open.
 	loose := fresh_dir("unsafe-dir")
+	defer drop_dir(loose)
 	check(posix.fchmod(posix.FD(loose), transmute(posix.mode_t)u16(0o750)) == .OK, "chmod dir")
 	_, why = store.open(loose)
 	check(why == .Unsafe_Path, "loose directory")
 
 	// Every truncation of a valid image is corrupt, never a crash or a success.
-	dir = fresh_dir("truncated")
-	h, _ = store.open(dir)
+	dir := fresh_dir("truncated")
+	defer drop_dir(dir)
+	h, _ := store.open(dir)
+	defer store.close(h)
+	r: store.Reply
 	for n in 0 ..< len(image) {
 		write_file(dir, "board.img", image[:n], 0o600)
 		r = store.read(h, store.List_Query{nil, nil})
@@ -444,7 +482,6 @@ case_unsafe :: proc() {
 	r = store.read(h, store.List_Query{nil, nil})
 	check(r.reason == .Corrupt, "unknown schema")
 	store.reply_release(&r)
-	store.close(h)
 }
 
 case_corrupt_graph :: proc() {
@@ -463,6 +500,7 @@ case_corrupt_graph :: proc() {
 	wb.state_release(&st)
 
 	dir := fresh_dir("corrupt-graph")
+	defer drop_dir(dir)
 	write_file(dir, "board.img", image, 0o600)
 	h, _ := store.open(dir)
 	defer store.close(h)
@@ -486,6 +524,7 @@ case_corrupt_graph :: proc() {
 
 case_limits :: proc() {
 	dir := fresh_dir("limits")
+	defer drop_dir(dir)
 	c := open_ctx(dir)
 	top := T("topic:general")
 	long := make([]u8, wb.MAX_TEXT + 1)
@@ -512,6 +551,7 @@ case_limits :: proc() {
 	defer delete(image)
 	wb.state_release(&st)
 	full := fresh_dir("limits-full")
+	defer drop_dir(full)
 	write_file(full, "board.img", image, 0o600)
 	f := open_ctx(full)
 	defer store.close(f.h)
@@ -538,6 +578,7 @@ fail_alloc :: proc(allocator_data: rawptr, mode: mem.Allocator_Mode, old_size: i
 
 case_allocation_failure :: proc() {
 	dir := fresh_dir("allocfail")
+	defer drop_dir(dir)
 	c := open_ctx(dir)
 	defer store.close(c.h)
 	top := T("topic:general")
@@ -595,6 +636,7 @@ case_allocation_failure :: proc() {
 
 case_ordering :: proc() {
 	dir := fresh_dir("ordering")
+	defer drop_dir(dir)
 	c := open_ctx(dir)
 	defer store.close(c.h)
 	top := T("topic:general")
@@ -631,18 +673,14 @@ main :: proc() {
 	mem.tracking_allocator_init(&tracking, context.allocator)
 	context.allocator = mem.tracking_allocator(&tracking)
 
-	case_missing_read()
-	case_roundtrip()
-	case_hierarchy()
-	case_stale_writers()
-	case_promotion()
-	case_faults()
-	case_stale_stages()
-	case_unsafe()
-	case_corrupt_graph()
-	case_limits()
-	case_allocation_failure()
-	case_ordering()
+	for scenario in ([?]proc(){
+		case_missing_read, case_roundtrip, case_hierarchy, case_stale_writers, case_promotion, case_faults,
+		case_stale_stages, case_unsafe, case_corrupt_graph, case_limits, case_allocation_failure, case_ordering,
+	}) {
+		held := open_directories()
+		scenario()
+		check(open_directories() == held, "a case left a directory open")
+	}
 
 	leaks, bad := len(tracking.allocation_map), len(tracking.bad_free_array)
 	for _, leak in tracking.allocation_map {

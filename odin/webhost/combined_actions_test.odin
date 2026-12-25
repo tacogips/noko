@@ -204,7 +204,7 @@ send_part :: proc(t: ^testing.T, peer: i32, part: string) {
 // status is 0 while the host still waits for input. At most one response is
 // ever written.
 @(private = "file")
-converse :: proc(t: ^testing.T, r: ^Rig, parts: []string, hang_up := false) -> (status: int, body: string) {
+converse :: proc(t: ^testing.T, r: ^Rig, parts: []string, hang_up := false, started: Maybe(time.Tick) = nil) -> (status: int, body: string) {
 	fds: [2]c.int
 	testing.expect(t, combined_socketpair(1, 1, 0, &fds) == 0) // AF_UNIX, SOCK_STREAM
 	server, peer := i32(fds[0]), i32(fds[1])
@@ -213,7 +213,7 @@ converse :: proc(t: ^testing.T, r: ^Rig, parts: []string, hang_up := false) -> (
 	conn := new(Connection)
 	conn.socket = net.TCP_Socket(server)
 	conn.loopback = true
-	conn.started = time.tick_now()
+	conn.started = started.? or_else time.tick_now()
 	defer release(conn, context.allocator)
 
 	reply := strings.builder_make(context.temp_allocator)
@@ -458,6 +458,87 @@ head_of :: proc(method, target: string, length: int) -> string {
 	return fmt.tprintf("%s %s HTTP/1.1\r\n%sContent-Length: %d\r\n\r\n", method, target, FULL, length)
 }
 
+// The injected clock reads before for the first `early` calls and after later.
+@(private = "file")
+Clock :: struct {
+	start:         time.Tick,
+	before, after: time.Duration,
+	reads, early:  int,
+}
+
+@(private = "file", thread_local)
+clock: Clock
+
+@(private = "file")
+scripted_clock :: proc() -> time.Tick {
+	clock.reads += 1
+	return time.tick_add(clock.start, clock.before if clock.reads <= clock.early else clock.after)
+}
+
+// Only a last read that ends before the deadline may change anything. The clock
+// is read once before the read and once before the dispatch.
+@(private = "file")
+deadlines :: proc(t: ^testing.T, r: ^Rig) {
+	LIMIT :: time.Duration(lw.READ_LIMIT_MS) * time.Millisecond
+	JUST :: LIMIT - time.Nanosecond
+	Case :: struct {
+		before, after: time.Duration,
+		status:        int,
+	}
+	payload: string = GENERATION
+	half := len(payload) / 2
+	head := head_of("POST", RUNS, len(GENERATION))
+	for row in ([]Case {
+			{JUST, JUST, 200},
+			{LIMIT, LIMIT, 408},
+			{LIMIT + time.Second, LIMIT + time.Second, 408},
+			{JUST, LIMIT, 408},
+		}) {
+		start := time.tick_now()
+		clock = {start = start, before = row.before, after = row.after, early = 1}
+		test_clock = scripted_clock
+		writes := r.calls.count
+		// The first part does not complete the body, so only the last read counts.
+		status, _ := converse(t, r, {fmt.tprintf("%s%s", head, payload[:half]), payload[half:]}, started = start)
+		test_clock = nil
+		testing.expect_value(t, status, row.status)
+		testing.expect_value(t, r.calls.count, writes + (1 if row.status == 200 else 0))
+
+		// The control slot: a complete request whose end arrives in the last read.
+		control_limit := CONTROL_DEADLINE - (LIMIT - row.before)
+		control_after := CONTROL_DEADLINE - (LIMIT - row.after)
+		control_case(t, r, control_limit, control_after, row.status == 200)
+	}
+}
+
+@(private = "file")
+control_case :: proc(t: ^testing.T, r: ^Rig, before, after: time.Duration, answered: bool) {
+	fds: [2]c.int
+	testing.expect(t, combined_socketpair(1, 1, 0, &fds) == 0)
+	server, peer := i32(fds[0]), i32(fds[1])
+	defer close_fd(peer)
+	testing.expect(t, set_nonblocking(server) && set_nonblocking(peer))
+	start := time.tick_now()
+	slot: Control_Slot
+	slot.fd, slot.started = server, start
+	defer control_release(&slot)
+	frame: [512]u8
+	n, ok := encode_request(frame[:], {.Reload, "team", "alpha"})
+	testing.expect(t, ok)
+	send_part(t, peer, string(frame[:n]))
+	// The bytes arrive in time. The end of the request is the read under test.
+	testing.expect(t, !control_advance(&r.control, &slot))
+	testing.expect(t, net.shutdown(net.TCP_Socket(peer), .Send) == nil)
+	clock = {start = start, before = before, after = after, early = 1}
+	test_clock = scripted_clock
+	done := control_advance(&r.control, &slot)
+	test_clock = nil
+	testing.expect(t, done)
+	reply: [CONTROL_MAX]u8
+	got := posix.recv(posix.FD(peer), raw_data(reply[:]), len(reply), {})
+	testing.expectf(t, (got > 0) == answered, "control dispatch after %v: %v bytes", after, got)
+}
+
 @(test)
 combined_framing_is_bounded_and_recovers :: proc(t: ^testing.T) {
 	r := rig_open(t, ALL_GRANTS)
@@ -500,6 +581,9 @@ combined_framing_is_bounded_and_recovers :: proc(t: ^testing.T) {
 		head := message("POST", target, "", FULL + CHUNKED)
 		_ = expect(t, r, {head, fmt.tprintf("%x\r\n", lw.API_BODY_MAX + 1)}, 413, "body_too_large")
 	}
+
+	deadlines(t, r)
+	testing.expect_value(t, r.calls.count, 3)
 
 	// The editor refuses surplus and any GET body.
 	untouched(t, r, fmt.tprintf("%sx", message("POST", DEFINITION, SOURCE_VIEW)), 400, "invalid_request_body")

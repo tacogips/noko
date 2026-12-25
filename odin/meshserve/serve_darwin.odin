@@ -214,8 +214,13 @@ ready :: proc(sock: net.TCP_Socket, events: posix.Poll_Event, start: time.Tick) 
 
 @(private)
 send_reply :: proc(client: net.TCP_Socket, reply: Reply, start: time.Tick) {
-	wire := fmt.tprintf("HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", reply.status, reason_phrase(reply.status), len(reply.body), reply.body)
-	data := transmute([]u8)wire
+	head_buffer: [160]u8
+	head := fmt.bprintf(head_buffer[:], "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", reply.status, reason_phrase(reply.status), len(reply.body))
+	// The whole response or nothing: a body cut short must not look complete.
+	data, merr := make([]u8, len(head) + len(reply.body), context.temp_allocator)
+	if merr != nil {return}
+	copy(data, head)
+	copy(data[len(head):], reply.body)
 	sent := 0
 	for sent < len(data) {
 		if !ready(client, {.OUT}, start) {
@@ -397,6 +402,13 @@ serve_loop :: proc(s: ^Server, address: rules.Address, limit: int, out_fd, err_f
 // Admit and serve the configured sub node. Zero after a clean stop, one after a
 // refusal or failure. A refusal writes nothing to the store.
 serve_cli :: proc(root: string, out_fd, err_fd: i32, options: Options) -> int {
+	// Held from the read of the configuration until the server ends, so that no
+	// reset changes the environment under it.
+	hold, herr := store.hold_serving(root)
+	if herr != .None {
+		return fail(err_fd, store_text(herr))
+	}
+	defer store.release_serving(&hold)
 	config, found, cerr := store.read_config(root)
 	if cerr != .None {
 		return fail(err_fd, store_text(cerr))
@@ -404,7 +416,7 @@ serve_cli :: proc(root: string, out_fd, err_fd: i32, options: Options) -> int {
 	defer store.config_destroy(&config)
 
 	facts := Serve_Facts {
-		configured     = found,
+		configured     = found && hold.held,
 		role           = config.role,
 		has_listen     = config.has_listen,
 		socket_valid   = rules.socket_valid(config.socket),

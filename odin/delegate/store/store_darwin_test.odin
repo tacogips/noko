@@ -3,6 +3,7 @@ package delegatestore
 
 import delegate "../"
 import "core:fmt"
+import "core:mem"
 import "core:os"
 import "core:strings"
 import "core:sys/posix"
@@ -310,4 +311,191 @@ test_cancel_and_withdraw :: proc(t: ^testing.T) {
 	testing.expect_value(t, len(all), 3)
 	none, _ := list(&s, "topic:other")
 	testing.expect_value(t, len(none), 0)
+}
+
+// Fails exactly one allocation, after left others, and serves every later one.
+@(private = "file")
+Fail_Once :: struct {
+	backing: mem.Allocator,
+	left:    int,
+	failed:  bool,
+}
+
+@(private = "file")
+fail_once :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, mem.Allocator_Error) {
+	f := (^Fail_Once)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+		if size > 0 && !f.failed {
+			if f.left == 0 {
+				f.failed = true
+				return nil, .Out_Of_Memory
+			}
+			f.left -= 1
+		}
+	}
+	return f.backing.procedure(f.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+// One read. complete: the exact stored values came back. empty: nothing did.
+@(private = "file")
+Reading :: proc(s: ^Store) -> (status: Status, complete, empty: bool)
+
+@(private = "file")
+read_get :: proc(s: ^Store) -> (Status, bool, bool) {
+	r, status := get(s, "a")
+	return status, r.id == "a" && r.topic == "topic:general" && r.working_dir == "/w" && r.model == "m" && r.usage == "u" && r.answer_bytes == 11, r.id == "" && r.topic == ""
+}
+
+@(private = "file")
+read_answer :: proc(s: ^Store) -> (Status, bool, bool) {
+	text, status := answer(s, "a")
+	return status, text == "kept answer", text == ""
+}
+
+@(private = "file")
+read_list :: proc(s: ^Store) -> (Status, bool, bool) {
+	rows, status := list(s, "")
+	return status, len(rows) == 1 && rows[0].id == "a" && rows[0].usage == "u", len(rows) == 0
+}
+
+@(private = "file")
+read_recent :: proc(s: ^Store) -> (Status, bool, bool) {
+	rows, _, status := recent(s, 4)
+	return status, len(rows) == 1 && rows[0].usage == "u", len(rows) == 0
+}
+
+@(private = "file")
+read_timeline :: proc(s: ^Store) -> (Status, bool, bool) {
+	rows, _, status := timeline(s, "topic:general", 4)
+	return status, len(rows) == 1 && rows[0].start == "do" && rows[0].usage == "u", len(rows) == 0
+}
+
+@(private = "file")
+read_message :: proc(s: ^Store) -> (Status, bool, bool) {
+	text, status := message(s, "a")
+	return status, text == "do", text == ""
+}
+
+@(private = "file")
+read_topics :: proc(s: ^Store) -> (Status, bool, bool) {
+	rows, status := topics(s, 4)
+	return status, len(rows) == 1 && rows[0].topic == "topic:general" && rows[0].turns == 1, len(rows) == 0
+}
+
+@(test)
+test_a_failed_copy_is_a_read_failure :: proc(t: ^testing.T) {
+	f := fixture(t)
+	defer done(&f)
+	s, _ := open(f.fd, f.path, .Create)
+	defer close(&s)
+	_, inserted := insert(&s, sample("a", "/w"), {"do", "/x", "/h"}, .Queued)
+	testing.expect_value(t, inserted, Status.Ok)
+
+	// A claim that loses a column is rolled back.
+	failures := 0
+	for point in 0 ..< 64 {
+		failing := Fail_Once{backing = context.temp_allocator, left = point}
+		r: Record
+		l: Launch
+		status: Status
+		{
+			context.temp_allocator = {fail_once, &failing}
+			r, l, status = claim(&s, "a", 5)
+		}
+		if !failing.failed {
+			testing.expect_value(t, status, Status.Ok)
+			testing.expect_value(t, l, Launch{"do", "/x", "/h"})
+			testing.expect_value(t, r.id, "a")
+			break
+		}
+		failures += 1
+		testing.expect_value(t, status, Status.Io)
+		testing.expect_value(t, l, Launch{})
+		testing.expect_value(t, r.id, "")
+		kept, got := get(&s, "a")
+		testing.expect_value(t, got, Status.Ok)
+		testing.expect_value(t, kept.state, delegate.State.Queued)
+	}
+	testing.expect(t, failures >= 3, "too few copies were failed")
+	testing.expect_value(t, settle(&s, "a", .Completed, "", "", "u", "kept answer", 11), Status.Ok)
+
+	readings := [?]Reading{read_get, read_answer, read_list, read_recent, read_timeline, read_message, read_topics}
+	for reading, i in readings {
+		refused := 0
+		for point in 0 ..< 64 {
+			failing := Fail_Once{backing = context.temp_allocator, left = point}
+			status: Status
+			complete, empty: bool
+			{
+				context.temp_allocator = {fail_once, &failing}
+				status, complete, empty = reading(&s)
+			}
+			if !failing.failed {
+				testing.expectf(t, status == .Ok && complete, "reading %d: %v", i, status)
+				break
+			}
+			refused += 1
+			testing.expectf(t, status == .Io && empty, "reading %d point %d: %v", i, point, status)
+		}
+		testing.expectf(t, refused >= 1, "reading %d was never failed", i)
+	}
+	free_all(context.temp_allocator)
+}
+
+@(test)
+test_a_failed_id_copy_or_growth_hides_no_drone :: proc(t: ^testing.T) {
+	f := fixture(t)
+	defer done(&f)
+	s, _ := open(f.fd, f.path, .Create)
+	defer close(&s)
+	// Enough active drones that the list grows more than once.
+	wanted: [20]string
+	for &id, i in wanted {
+		id = fmt.tprintf("d%02d", i)
+		_, inserted := insert(&s, sample(id, "/w", 1), {"do", "/x", "/h"}, .Starting)
+		testing.expect_value(t, inserted, Status.Ok)
+	}
+	for id in ([]string{"q0", "q1"}) {
+		_, inserted := insert(&s, sample(id, "/w", 1), {"do", "/x", "/h"}, .Queued)
+		testing.expect_value(t, inserted, Status.Ok)
+	}
+	failures := 0
+	for point in 0 ..< 64 {
+		failing := Fail_Once{backing = context.temp_allocator, left = point}
+		found: []string
+		status: Status
+		{
+			context.temp_allocator = {fail_once, &failing}
+			found, status = active(&s)
+		}
+		if !failing.failed {
+			testing.expect_value(t, status, Status.Ok)
+			if testing.expect_value(t, len(found), len(wanted)) {
+				for id, i in found {testing.expect_value(t, id, wanted[i])}
+			}
+			break
+		}
+		failures += 1
+		testing.expect_value(t, status, Status.Io)
+		testing.expect_value(t, len(found), 0)
+	}
+	testing.expect(t, failures > len(wanted), "the copies and growths were not all failed")
+	for point in 0 ..< 8 {
+		failing := Fail_Once{backing = context.temp_allocator, left = point}
+		id: string
+		status: Status
+		{
+			context.temp_allocator = {fail_once, &failing}
+			id, status = oldest_queued(&s)
+		}
+		if !failing.failed {
+			testing.expect_value(t, status, Status.Ok)
+			testing.expect_value(t, id, "q0")
+			break
+		}
+		testing.expect_value(t, status, Status.Io)
+		testing.expect_value(t, id, "")
+	}
+	free_all(context.temp_allocator)
 }

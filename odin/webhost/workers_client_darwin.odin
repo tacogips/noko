@@ -6,6 +6,7 @@ package webhost
 // published port. The CSRF token of the host stays in the caller's session and
 // in buffers of this file, which are wiped on every path.
 
+import "base:intrinsics"
 import "core:encoding/json"
 import "core:mem"
 import "core:net"
@@ -26,7 +27,12 @@ Workers_Session :: struct {
 	profile:           [lw.PROFILE_MAX]u8,
 	profile_n:         int,
 	enabled, writable: bool,
+	observation:       Workers_Observation, // of the fetch that filled this
 }
+
+// Names one fetched session. It says nothing about the token, is never zero for
+// a session and is never given out twice by this process.
+Workers_Observation :: distinct u64
 
 Workers_Fault :: enum u8 {
 	None,
@@ -66,6 +72,14 @@ Workers_Target :: enum u8 {
 	Start,
 	Stop,
 }
+
+// The observation to hand to workers_send_bound. Zero without a session.
+workers_observation :: proc(s: ^Workers_Session) -> Workers_Observation {
+	return s.observation if s.ready else 0
+}
+
+@(private = "file")
+observations: u64
 
 workers_session_clear :: proc(s: ^Workers_Session) {
 	mem.zero_explicit(s, size_of(Workers_Session))
@@ -235,10 +249,26 @@ workers_fault_of :: proc(err: Probe_Error, status: int, command: bool) -> (fault
 	return .Invalid_Reply, false
 }
 
+when ODIN_TEST {
+	// A test plays the published port and the running host on its own thread.
+	// No product build has these.
+	@(private, thread_local)
+	test_workers_exchange: proc(port: u16, request: string, body: []u8) -> (size: int, status: int, err: Probe_Error)
+	@(private, thread_local)
+	test_workers_port: proc() -> (u16, bool)
+}
+
+@(private = "file")
+workers_port :: proc(home: string) -> (u16, bool) {
+	when ODIN_TEST {if test_workers_port != nil {return test_workers_port()}}
+	return read_port(home)
+}
+
 // One exchange on a new loopback socket. since is chosen by the caller so that
 // PROBE_LIMIT counted from it ends at the deadline of the whole call.
 @(private = "file")
 workers_exchange :: proc(port: u16, request: string, body: []u8, since: time.Tick) -> (size: int, status: int, err: Probe_Error) {
+	when ODIN_TEST {if test_workers_exchange != nil {return test_workers_exchange(port, request, body)}}
 	socket, dial_err := dial_loopback(port, since)
 	if dial_err != .None {return 0, 0, dial_err}
 	defer net.close(socket)
@@ -258,6 +288,7 @@ workers_fetch :: proc(port: u16, s: ^Workers_Session, since: time.Tick) -> Worke
 		return .Refused if fault == .Refused else fault
 	}
 	if !workers_bootstrap_decode(reply[:size], port, s) {return .Invalid_Reply}
+	s.observation = Workers_Observation(intrinsics.atomic_add(&observations, 1) + 1)
 	return .None
 }
 
@@ -267,7 +298,7 @@ workers_fetch :: proc(port: u16, s: ^Workers_Session, since: time.Tick) -> Worke
 workers_call :: proc(home: string, s: ^Workers_Session, command: Maybe(Workers_Command), view: ^ww.Snapshot) -> Workers_Fault {
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
-	port, found := read_port(home)
+	port, found := workers_port(home)
 	if !found {
 		workers_session_clear(s)
 		return .Not_Running
@@ -317,6 +348,44 @@ workers_call :: proc(home: string, s: ^Workers_Session, command: Maybe(Workers_C
 		}
 		return fault
 	}
+}
+
+// Sends c only to the host that was observed. seen is workers_observation of s
+// at the time the caller showed that host. Nothing is fetched and nothing is
+// sent a second time. .Refused means that the session is absent, newer than
+// seen or no longer that of the running host: read again and ask again.
+workers_send_bound :: proc(home: string, s: ^Workers_Session, c: Workers_Command, seen: Workers_Observation) -> Workers_Fault {
+	ignore := posix.SIG_IGN
+	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)
+	port, found := workers_port(home)
+	if !found {
+		workers_session_clear(s)
+		return .Not_Running
+	}
+	since := time.tick_add(time.tick_now(), WORKERS_CLIENT_LIMIT - PROBE_LIMIT)
+	// A session newer than seen stays for its own caller.
+	if seen == 0 || workers_observation(s) != seen {return .Refused}
+	if s.port != port {
+		workers_session_clear(s)
+		return .Refused
+	}
+	if !s.enabled {return .Not_Enabled}
+	if !s.writable {return .Read_Only}
+	target: Workers_Target
+	switch c.verb {
+	case .Write: target = .Write
+	case .Start: target = .Start
+	case .Stop: target = .Stop
+	}
+	request_buf: [WORKERS_REQUEST_MAX]u8
+	reply: [WORKERS_SNAPSHOT_MAX]u8
+	defer mem.zero_explicit(raw_data(request_buf[:]), len(request_buf))
+	defer mem.zero_explicit(raw_data(reply[:]), len(reply))
+	request := workers_request(request_buf[:], target, port, string(s.profile[:s.profile_n]), string(s.token[:]), c.setting)
+	_, status, err := workers_exchange(port, request, reply[:], since)
+	fault, stale := workers_fault_of(err, status, true)
+	if stale {workers_session_clear(s)}
+	return fault
 }
 
 // view is meaningful only when fault is None.

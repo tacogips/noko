@@ -9,6 +9,23 @@ import "core:unicode/utf8"
 
 MAX_DEPTH :: 128
 
+// The exact number of bytes write_string adds for text, for a caller that must
+// reserve a builder in one checked allocation.
+quoted_len :: proc(text: string) -> int {
+	n := 2
+	for i in 0 ..< len(text) {
+		switch text[i] {
+		case '"', '\\', '\b', '\f', '\n', '\r', '\t':
+			n += 2
+		case 0 ..< 0x20:
+			n += 6
+		case:
+			n += 1
+		}
+	}
+	return n
+}
+
 write_string :: proc(b: ^strings.Builder, text: string) {
 	digits := "0123456789abcdef"
 	strings.write_byte(b, '"')

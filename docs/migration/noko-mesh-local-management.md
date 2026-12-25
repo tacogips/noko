@@ -114,6 +114,10 @@ uncertain commit errors explicitly and reopen to establish durable state.
   `--reset`. That flag alone confirms deletion even for unchanged identity.
   Clear exactly addresses, bindings, peers, cache, policy, outbox and dead
   letters. Never delete the database.
+* A reset is refused beside a running server of the same directory and while a
+  task is active. `serve` holds a shared lock on the directory and a reset takes
+  it exclusively. A reset retires the task and run history into numbered
+  `sub_tasks_reset_N` and `sub_runs_reset_N` tables.
 * Add requires initialization, a different environment and opposite role.
   Main needs a sub address. Reject conflicting identities for one environment,
   reused peer IDs and conflicting bindings. Repeat enrollment preserves

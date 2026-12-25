@@ -585,3 +585,195 @@ an_append_stops_at_the_exact_transcript_bound :: proc(t: ^testing.T) {
 		{ref = reused, topic = "topic:ops", revision = 1, question = "more", answer = "y", now_ms = 3}, {json = "{}", body = "y"}), Error.Full)
 	free_all(context.temp_allocator)
 }
+
+// A second process asks for the writer and gives up at once. True when it got
+// it. process_exec waits for the child and reaps it.
+@(private = "file")
+other_process_can_write :: proc(t: ^testing.T, database: string) -> bool {
+	state, out, complaint, err := os.process_exec(
+		{command = {"/usr/bin/sqlite3", "-batch", "-init", "/dev/null", database, "BEGIN IMMEDIATE; ROLLBACK;"}},
+		context.allocator,
+	)
+	defer delete(out)
+	defer delete(complaint)
+	testing.expect(t, err == nil)
+	if !state.success {testing.expect(t, strings.contains(string(complaint), "locked"), string(complaint))}
+	return state.success
+}
+
+@(test)
+a_second_preflight_keeps_the_writers_lock :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	ref := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a60")
+	testing.expect_value(t, create_handoff(root, OWNER, ref, "topic:ops", "why", 1), Error.None)
+	database := strings.concatenate({root, "/research.db"}, context.temp_allocator)
+	testing.expect(t, other_process_can_write(t, database), "the oracle cannot write a free database")
+
+	holder, err := open_conn(root, true, false)
+	if !testing.expect_value(t, err, Error.None) {return}
+	defer close_conn(&holder)
+	testing.expect(t, !other_process_can_write(t, database))
+	// Another call of this process opens and closes the same database.
+	s, lerr := load(root, OWNER, ref)
+	testing.expect_value(t, lerr, Error.None)
+	snapshot_release(&s)
+	testing.expect(t, !other_process_can_write(t, database), "a second preflight dropped the writer's lock")
+	close_conn(&holder)
+	testing.expect(t, other_process_can_write(t, database))
+	free_all(context.temp_allocator)
+}
+
+@(test)
+an_uncontended_append_sums_no_turn_under_the_writer :: proc(t: ^testing.T) {
+	for turns in ([]int{16, 32}) {
+		root := folder(t)
+		defer discard(root)
+		ref := ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a61")
+		testing.expect_value(t, create_handoff(root, OWNER, ref, "topic:ops", "why", 1), Error.None)
+		for seq in 1 ..< turns {add_turn(t, root, ref, i64(seq), .User, "x")}
+		q := ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a62")
+		testing.expect_value(t, request_begin(root, q), Error.None)
+		summed_reading, summed_writing = 0, 0
+		testing.expect_value(t, commit_ask(root, q, {ref = ref, topic = "topic:ops", question = "next", answer = "y", now_ms = 2}, {json = "{}", body = "y"}), Error.None)
+		testing.expect_value(t, summed_reading, i64(turns))
+		testing.expect_value(t, summed_writing, i64(0))
+	}
+	free_all(context.temp_allocator)
+}
+
+// What the interposed rival of an append works on. The strings are borrowed
+// from the test that installs the hook and clears it before they end.
+@(private = "file", thread_local)
+rival_root: string
+@(private = "file", thread_local)
+rival_ref: rs.Thread_Ref
+@(private = "file", thread_local)
+rival_test: ^testing.T
+
+@(private = "file")
+rival_answers :: proc() {
+	before_writer = nil
+	q := ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a63")
+	testing.expect_value(rival_test, request_begin(rival_root, q), Error.None)
+	testing.expect_value(rival_test, commit_ask(rival_root, q, {ref = rival_ref, topic = "topic:ops", question = "rival", answer = "r", now_ms = 2}, {json = "{}", body = "r"}), Error.None)
+}
+
+// 14 transcript bytes that move no revision.
+@(private = "file")
+rival_fills :: proc() {
+	before_writer = nil
+	add_turn(rival_test, rival_root, rival_ref, 255, .User, "again?")
+}
+
+@(private = "file", thread_local)
+rival_runs: int
+
+@(private = "file")
+raw_open :: proc(t: ^testing.T, root: string, flags: i32) -> (db: rawptr) {
+	path := strings.clone_to_cstring(strings.concatenate({root, "/research.db"}, context.temp_allocator), context.temp_allocator)
+	testing.expect_value(t, sqlite3_open_v2(path, &db, flags, nil), i32(0))
+	return db
+}
+
+// Changes only the format version, which every query of an append survives.
+@(private = "file")
+rival_upgrades :: proc() {
+	before_writer = nil
+	rival_runs += 1
+	db := raw_open(rival_test, rival_root, 0x2)
+	testing.expect_value(rival_test, exec(db, "BEGIN IMMEDIATE"), Error.None)
+	testing.expect_value(rival_test, exec(db, "PRAGMA user_version=2"), Error.None)
+	testing.expect_value(rival_test, exec(db, "COMMIT"), Error.None)
+	testing.expect_value(rival_test, sqlite3_close(db), i32(0))
+}
+
+// The first column of the only row of sql.
+@(private = "file")
+raw_int :: proc(t: ^testing.T, db: rawptr, sql: cstring, args: ..Arg) -> i64 {
+	stmt, err := prepare(db, sql, ..args)
+	testing.expect_value(t, err, Error.None)
+	defer finish(stmt)
+	found, serr := step(stmt)
+	testing.expect(t, found && serr == .None)
+	if !found {return -1}
+	value, verr := col_int(stmt, 0)
+	testing.expect_value(t, verr, Error.None)
+	return value
+}
+
+@(test)
+an_append_after_a_competing_commit_recomputes_under_the_writer :: proc(t: ^testing.T) {
+	root := folder(t)
+	defer discard(root)
+	question := strings.repeat("q", 65536)
+	defer delete(question)
+	answer := strings.repeat("a", 65536)
+	defer delete(answer)
+	rival_root, rival_test = root, t
+	defer {before_writer, rival_root, rival_test = nil, "", nil}
+
+	// A rival exchange moves the revision: the stale append is refused whole.
+	rival_ref = ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a64")
+	testing.expect_value(t, create_handoff(root, OWNER, rival_ref, "topic:ops", "why", 1), Error.None)
+	stale := ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a65")
+	testing.expect_value(t, request_begin(root, stale), Error.None)
+	summed_writing = 0
+	before_writer = rival_answers
+	testing.expect_value(t, commit_ask(root, stale, {ref = rival_ref, topic = "topic:ops", question = "mine", answer = "m", now_ms = 3}, {json = "{}", body = "m"}), Error.Conflict)
+	// The handoff turn and the two of the rival.
+	testing.expect_value(t, summed_writing, i64(3))
+	s, err := load(root, OWNER, rival_ref)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, len(s.turns), 3)
+	snapshot_release(&s)
+	r, rerr := receipt(root, stale.id)
+	testing.expect(t, rerr == .None && r.status == .Pending)
+	receipt_release(&r)
+
+	// The batch fits the thread as summed: 16646234 + 65544 + 65431 + 7 is
+	// rs.TRANSCRIPT_MAX. The rival's 14 bytes must still be counted.
+	rival_ref = ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a66")
+	testing.expect_value(t, create_handoff(root, OWNER, rival_ref, "topic:ops", "why", 1), Error.None)
+	fill_thread(t, root, rival_ref, question, answer)
+	late := ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a67")
+	testing.expect_value(t, request_begin(root, late), Error.None)
+	before_writer = rival_fills
+	testing.expect_value(t, commit_ask(root, late, {ref = rival_ref, topic = "topic:ops", question = question, answer = answer[:65431], now_ms = 3}, {json = "{}", body = "x"}), Error.Full)
+	after, aerr := load(root, OWNER, rival_ref)
+	testing.expect_value(t, aerr, Error.None)
+	testing.expect_value(t, len(after.turns), 256)
+	snapshot_release(&after)
+	pending, perr := receipt(root, late.id)
+	testing.expect(t, perr == .None && pending.status == .Pending)
+	receipt_release(&pending)
+
+	// A rival changes only the format. The append validates the snapshot it
+	// would write to and refuses it.
+	other := folder(t)
+	defer discard(other)
+	rival_root = other
+	rival_ref = ref_of(t, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a68")
+	testing.expect_value(t, create_handoff(other, OWNER, rival_ref, "topic:ops", "why", 1), Error.None)
+	newer := ask_request("0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a69")
+	testing.expect_value(t, request_begin(other, newer), Error.None)
+	rival_runs, summed_reading, summed_writing = 0, 0, 0
+	before_writer = rival_upgrades
+	testing.expect_value(t, commit_ask(other, newer, {ref = rival_ref, topic = "topic:ops", question = "next", answer = "y", now_ms = 3}, {json = "{}", body = "y"}), Error.Corrupt)
+	testing.expect_value(t, rival_runs, 1)
+	testing.expect_value(t, summed_writing, i64(0))
+
+	// The store refuses the new version, so the rows are read without it.
+	db := raw_open(t, other, 0x1)
+	defer testing.expect_value(t, sqlite3_close(db), i32(0))
+	id := ref_text(&rival_ref)
+	testing.expect_value(t, raw_int(t, db, "PRAGMA user_version"), i64(2))
+	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM turns"), i64(1))
+	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM turns WHERE owner=?1 AND thread=?2 AND seq=0 AND role=0 AND body=?3 AND cited=?4 AND drone=?4",
+		owner_key(OWNER), id, "why", ""), i64(1))
+	testing.expect_value(t, raw_int(t, db, "SELECT revision FROM threads WHERE owner=?1 AND id=?2", owner_key(OWNER), id), i64(0))
+	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM requests"), i64(1))
+	testing.expect_value(t, raw_int(t, db, "SELECT count(*) FROM requests WHERE id=?1 AND owner=?2 AND op=?3 AND input=?4 AND state=1 AND thread=?5 AND json=?5 AND body=?5",
+		newer.id, owner_key(newer.owner), i64(newer.op), newer.input, ""), i64(1))
+	free_all(context.temp_allocator)
+}

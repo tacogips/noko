@@ -277,6 +277,12 @@ only 200, one JSON content type and exact framing. Mapping of its result:
 | `.Status` 409, 503 | Conflict, Unavailable |
 | all others | Invalid_Reply |
 
+A click on a shown host uses `workers_send_bound(home, s, c, seen)`, where
+`seen = workers_observation(s)` was taken with the shown state. Every fetch of a
+session gives it a new nonzero observation. The bound send never fetches and
+never sends twice. An absent or different observation, another published port or
+a 401, 403 or 404 is Refused; read again and ask again.
+
 Requests are written into a `[1024]u8` buffer by one procedure, so a test can
 compare them:
 

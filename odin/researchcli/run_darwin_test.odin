@@ -914,8 +914,9 @@ the_transcript_bound_is_exact_through_close_and_promotion :: proc(t: ^testing.T)
 	free_all(context.temp_allocator)
 }
 
-// History written before appends were bounded: one byte over the knowledge limit.
-// The store rows are written directly, as the append bound now refuses them.
+// History written before appends were bounded, as a snapshot built in memory:
+// 257 full turns, far over the knowledge limit. No store holds it; the CLI check
+// in tests/research/check.py seeds a database one byte over the limit.
 @(test)
 an_oversized_legacy_history_allocates_no_transcript :: proc(t: ^testing.T) {
 	f: Fixture

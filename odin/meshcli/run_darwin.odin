@@ -103,6 +103,8 @@ refusal_message :: proc(refusal: rules.Refusal) -> string {
 		return "noko: error: peer binding conflicts\n"
 	case .Not_Enrolled:
 		return "noko: error: node is not an enrolled peer\n"
+	case .Active_Work:
+		return "noko: error: sub tasks are still running; serve until they end before --reset\n"
 	}
 	return "noko: error: mesh request refused\n"
 }

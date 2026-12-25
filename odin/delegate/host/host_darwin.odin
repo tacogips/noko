@@ -392,6 +392,9 @@ inspect :: proc(h: ^Host, id: string, out: ^View) -> dstore.Status {
 	if built.reason, err = strings.clone(r.reason, h.a); err != nil {return .Io}
 	if r.state == .Completed || r.state == .Truncated {
 		text, got := dstore.answer(s, id)
+		// The kept bytes must be all the row holds. answer_total also counts what
+		// was cut off before it was stored.
+		if got == .Ok && i64(len(text)) != r.answer_bytes {got = .Io}
 		if got != .Ok {
 			delete(built.reason, h.a)
 			return got

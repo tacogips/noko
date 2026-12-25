@@ -527,6 +527,7 @@ close :: proc(l: ^Lanes)                 // stop, then stores, clients, lists, t
 | Address | `Matrix homeserver address is not allowed` |
 | Unreachable (`--once` only) | `Matrix homeserver did not answer` |
 | Memory | `out of memory` |
+| Cursor_Conflict (`--once` only) | `another service moved the Matrix position; nothing was taken` |
 
 `open` opens both stores with `.Write` (the caller created the store) and both clients on the main thread.
 
@@ -538,8 +539,9 @@ Only a lane started with `once` appends to `first` and `second`. A continuous se
 2. Read the stored position. `since` = `settings.position` for the first good page if given, else the stored one.
 3. `poll` with 0 ms if `once` or if `since` is empty, else 25 s.
 4. `Page`: without any `since` drop the events and note `first start, only messages from now on become jobs`. If
-   `limited` and `since` is not empty, note `older messages were left out`. Map the events and call `matrix_accept`. `.Conflict`: read the
-   position again (counts as a failure for the backoff). Then route again if events were accepted.
+   `limited` and `since` is not empty, note `older messages were left out`. Map the events and call `matrix_accept`. `.Conflict`: nothing
+   of the page is stored and `settings.position` is used up. With `once` set `Cursor_Conflict` and end. Otherwise
+   continue from the stored position (counts as a failure for the backoff). Route again if events were accepted.
 5. `Retry`: with `once` set `Unreachable` and end. Otherwise note a new problem and wait `matrix_backoff_ms`.
 6. `Halt`: `Address` for an address or host code, else `Sync_Refused`. `Cancelled`: end.
 
