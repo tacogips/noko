@@ -96,8 +96,8 @@ finish_request :: proc(body: []u8, response_keys: []string, scratch: mem.Allocat
 }
 
 @(private)
-status_route :: proc(service: ^wl.Service, token: string, b: ^strings.Builder, allocator: mem.Allocator) -> wa.Error {
-	name := wl.status(service, token, 0, allocator) or_return
+status_route :: proc(service: ^wl.Service, devices: wl.Device_Check, token: string, b: ^strings.Builder, allocator: mem.Allocator) -> wa.Error {
+	name := wl.status(service, token, 0, allocator, devices) or_return
 	defer delete(name, allocator)
 	strings.write_string(b, `{"method":"passkey","origin":`)
 	au.write_json_string(b, wl.origin_of(service))
@@ -252,6 +252,7 @@ login_finish_route :: proc(
 @(private)
 auth_handle :: proc(
 	service: ^wl.Service,
+	devices: wl.Device_Check,
 	route: lw.Auth_Route,
 	token: string,
 	body: []u8,
@@ -281,7 +282,7 @@ auth_handle :: proc(
 	cookie_ok := true
 	switch route {
 	case .Status:
-		err = status_route(service, token, reply, allocator)
+		err = status_route(service, devices, token, reply, allocator)
 	case .Register_Options:
 		err = register_options_route(service, body, reply, scratch, allocator)
 	case .Login_Options:
@@ -330,7 +331,7 @@ auth_reply :: proc(host: ^Host, c: ^Connection) -> bool {
 	token := c.session
 	defer mem.zero_explicit(raw_data(token[:]), len(token))
 	text := string(token[:]) if c.has_session else ""
-	status, set_cookie := auth_handle(host.auth, c.auth_route, text, c.body[:], &reply, cookie[:], host.allocator)
+	status, set_cookie := auth_handle(host.auth, device_check(host.device), c.auth_route, text, c.body[:], &reply, cookie[:], host.allocator)
 	size := strings.builder_len(reply) + len(set_cookie) + RESPONSE_HEAD_MAX
 	return stage_reply(c, gate_reply(status, strings.to_string(reply)), size, UNAVAILABLE, host.allocator, set_cookie)
 }

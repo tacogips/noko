@@ -224,3 +224,29 @@ prepare_private_file :: proc(service: ^Service, name: cstring) -> Error {
 	if !private_file(meta_of(&st)) {return .Unavailable}
 	return .None
 }
+
+// The ID of the enabled user with this exact name, else Missing or Disabled.
+find_enabled_user :: proc(service: ^Service, name: string, allocator := context.allocator) -> (id: au.Id, err: Error) {
+	work: Work
+	if !work_open(&work, allocator) {return {}, .Unavailable}
+	defer work_close(&work, allocator)
+	_ = load(service, &work) or_return
+	at := au.find_name(&work.state, name)
+	if at < 0 {return {}, .Missing}
+	user := work.state.users[at]
+	if !user.enabled {return {}, .Disabled}
+	return user.id, .None
+}
+
+// Whether a user is still enabled. `name` is an owned clone only when active.
+check_user :: proc(service: ^Service, user_id: au.Id, allocator := context.allocator) -> (name: string, active: bool, err: Error) {
+	work: Work
+	if !work_open(&work, allocator) {return "", false, .Unavailable}
+	defer work_close(&work, allocator)
+	_ = load(service, &work) or_return
+	at := au.find_id(&work.state, user_id)
+	if at < 0 || !work.state.users[at].enabled {return "", false, .None}
+	copied, copy_err := strings.clone(work.state.users[at].name, allocator)
+	if copy_err != nil {return "", false, .Unavailable}
+	return copied, true, .None
+}

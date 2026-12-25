@@ -176,7 +176,7 @@ issue_session :: proc(
 
 // The signed-in user name of a cookie token, or "" when signed out. A session
 // whose user or key is no longer active is deleted.
-status :: proc(service: ^Service, token: string, now: i64 = 0, allocator := context.allocator) -> (name: string, err: wa.Error) {
+status :: proc(service: ^Service, token: string, now: i64 = 0, allocator := context.allocator, devices := Device_Check{}) -> (name: string, err: wa.Error) {
 	at := clock(now)
 	if !sql_run(service.db, "DELETE FROM web_auth_sessions WHERE expires_at<=?1", {at}) {return "", .Unavailable}
 	if !au.valid_digest(token) {return "", .None}
@@ -185,7 +185,18 @@ status :: proc(service: ^Service, token: string, now: i64 = 0, allocator := cont
 	if !ok {return "", .Unavailable}
 	if !row.found {return "", .None}
 	defer delete(row.cred_id, allocator)
-	found, active, store_err := authlocal.check_session_subject(&service.users, au.Id(row.user), row.cred_id, allocator)
+	found: string
+	active: bool
+	store_err: authlocal.Error
+	if device_id, is_device := device_subject(row.cred_id); is_device {
+		// Without the device store nobody can tell whether it was revoked.
+		if devices.signed_in == nil {return "", .None}
+		current, checked := devices.signed_in(devices.data, device_id)
+		if !checked {return "", .Unavailable}
+		if current {found, active, store_err = authlocal.check_user(&service.users, au.Id(row.user), allocator)}
+	} else {
+		found, active, store_err = authlocal.check_session_subject(&service.users, au.Id(row.user), row.cred_id, allocator)
+	}
 	if store_err != .None {return "", from_store(store_err)}
 	if !active {
 		if !delete_session(service, token) {return "", .Unavailable}

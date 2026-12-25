@@ -2,8 +2,10 @@
 // Package devicelocal is the durable Hako SQLite store of device
 // authorizations (docs/migration/noko-legacy-web-auth-device.md). Decisions
 // belong to odin/webdevice. Plaintext secrets and session tokens are never
-// stored. approve_device and revoke_device are the narrow seam for a later
-// login ceremony. No HTTP route calls them.
+// stored. An administrator approves or withdraws a device with `noko auth`
+// (docs/migration/noko-device-approve.md). No HTTP route does. The server and
+// that command open the same file, so every change runs in one write
+// transaction.
 package devicelocal
 
 import wd ".."
@@ -11,9 +13,14 @@ import "core:encoding/base64"
 import "core:mem"
 import "core:strings"
 import "core:sys/posix"
+import "core:time"
 
 DATABASE_NAME :: "device_auth.sqlite"
 ORIGIN_MAX :: 256
+
+// Passed as `now` to read the system clock only after the write lock is held, so
+// that another process cannot commit a later second in between.
+CLOCK_NOW :: min(i64)
 
 @(private)
 ROOT_MAX :: 900
@@ -183,14 +190,16 @@ prepare_schema :: proc(db: rawptr, origin: string, create: bool) -> (ok: bool) {
 // Start one write transaction and advance the clock watermark. A clock behind
 // the watermark is refused and nothing changes.
 @(private)
-begin :: proc(s: ^Store, now: i64) -> bool {
-	if s == nil || s.db == nil || !exec(s.db, "BEGIN IMMEDIATE") {return false}
+begin :: proc(s: ^Store, now: i64) -> (at: i64, ok: bool) {
+	if s == nil || s.db == nil || !exec(s.db, "BEGIN IMMEDIATE") {return 0, false}
+	current := now
+	if now == CLOCK_NOW {current = time.time_to_unix(time.now())}
 	last, found := scalar(s.db, "SELECT last_now_sec FROM device_meta WHERE id=1")
-	if !found || !wd.clock_ok(last, now) || !exec(s.db, "UPDATE device_meta SET last_now_sec=?1 WHERE id=1", now) {
+	if !found || !wd.clock_ok(last, current) || !exec(s.db, "UPDATE device_meta SET last_now_sec=?1 WHERE id=1", current) {
 		rollback(s)
-		return false
+		return 0, false
 	}
-	return true
+	return current, true
 }
 
 @(private)
@@ -308,24 +317,25 @@ new_device :: proc(out: ^Started, allocator: mem.Allocator) -> bool {
 
 // Admit and record one new pending device.
 start :: proc(s: ^Store, now: i64) -> (started: Started, err: wd.Error) {
-	if !begin(s, now) {return {}, .Store_Unavailable}
+	at, begun := begin(s, now)
+	if !begun {return {}, .Store_Unavailable}
 	p := s.policy
-	if !exec(s.db, "DELETE FROM devices WHERE status IN (?1, ?2) AND expires_at_sec <= ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), now) ||
-	   !exec(s.db, "DELETE FROM device_starts WHERE started_at_sec <= ?1", now - p.rate_window_seconds) {
+	if !exec(s.db, "DELETE FROM devices WHERE status IN (?1, ?2) AND expires_at_sec <= ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), at) ||
+	   !exec(s.db, "DELETE FROM device_starts WHERE started_at_sec <= ?1", at - p.rate_window_seconds) {
 		return {}, abort(s)
 	}
-	active, counted := scalar(s.db, "SELECT count(*) FROM devices WHERE status IN (?1, ?2) AND expires_at_sec > ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), now)
+	active, counted := scalar(s.db, "SELECT count(*) FROM devices WHERE status IN (?1, ?2) AND expires_at_sec > ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), at)
 	recent, rated := scalar(s.db, "SELECT count(*) FROM device_starts")
 	if !counted || !rated {return {}, abort(s)}
-	decided := wd.decide_start(p, int(active), int(recent), now)
+	decided := wd.decide_start(p, int(active), int(recent), at)
 	if decided != .None {return {}, end(s, decided)}
 	delivered := false
 	defer if !delivered {wipe_started(&started)}
 	if !new_device(&started, s.allocator) {return {}, abort(s)}
 	digest := wd.hash_secret(string(started.secret[:]))
 	if !exec(s.db, "INSERT INTO devices(device_id, secret_sha256, code, created_at_sec, expires_at_sec, status) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-		   string(started.id[:]), Blob(digest[:]), string(started.code[:]), now, now + p.ttl_seconds, i64(wd.Status.Pending)) ||
-	   !exec(s.db, "INSERT INTO device_starts(started_at_sec) VALUES(?1)", now) {
+		   string(started.id[:]), Blob(digest[:]), string(started.code[:]), at, at + p.ttl_seconds, i64(wd.Status.Pending)) ||
+	   !exec(s.db, "INSERT INTO device_starts(started_at_sec) VALUES(?1)", at) {
 		return {}, abort(s)
 	}
 	if err = end(s, .None); err != .None {return {}, err}
@@ -335,19 +345,21 @@ start :: proc(s: ^Store, now: i64) -> (started: Started, err: wd.Error) {
 
 // The confirmation code of a pending device.
 info :: proc(s: ^Store, id: string, now: i64) -> (code: [wd.CODE_LEN]u8, err: wd.Error) {
-	if !begin(s, now) {return {}, .Store_Unavailable}
+	at, begun := begin(s, now)
+	if !begun {return {}, .Store_Unavailable}
 	row, found, ok := load(s, id)
 	if !ok {return {}, abort(s)}
-	decided := wd.decide_info(row.record, now) if found else wd.Error.Expired
+	decided := wd.decide_info(row.record, at) if found else wd.Error.Expired
 	if err = end(s, decided); err != .None {return {}, err}
 	return row.code, .None
 }
 
 approve_device :: proc(s: ^Store, id, user: string, now: i64) -> wd.Error {
-	if !begin(s, now) {return .Store_Unavailable}
+	at, begun := begin(s, now)
+	if !begun {return .Store_Unavailable}
 	row, found, ok := load(s, id)
 	if !ok {return abort(s)}
-	decided := wd.decide_approve(row.record, user, now) if found else wd.Error.Expired
+	decided := wd.decide_approve(row.record, user, at) if found else wd.Error.Expired
 	if decided == .None && !exec(s.db, "UPDATE devices SET status=?1, user_name=?2 WHERE device_id=?3", i64(wd.Status.Authorized), user, id) {
 		return abort(s)
 	}
@@ -355,44 +367,69 @@ approve_device :: proc(s: ^Store, id, user: string, now: i64) -> wd.Error {
 }
 
 revoke_device :: proc(s: ^Store, id: string, now: i64) -> wd.Error {
-	if !begin(s, now) {return .Store_Unavailable}
+	at, begun := begin(s, now)
+	if !begun {return .Store_Unavailable}
 	row, found, ok := load(s, id)
 	if !ok {return abort(s)}
-	decided := wd.decide_revoke(row.record, now) if found else wd.Error.Expired
+	decided := wd.decide_revoke(row.record, at) if found else wd.Error.Expired
 	if decided == .None && !exec(s.db, "UPDATE devices SET revoked=1 WHERE device_id=?1", id) {
 		return abort(s)
 	}
 	return end(s, decided)
 }
 
+// Records the session of an authorized device while its row is locked. `issue`
+// runs before the device is used up. token, device_id and user are borrowed for
+// the call.
+Issuer :: struct {
+	issue: proc(data: rawptr, token, device_id, user: string, now: i64) -> wd.Error,
+	data:  rawptr, // lifetime: the caller of poll keeps it for the call
+}
+
 // Answer a poll. An authorized device is consumed in the same transaction that
-// releases its token, so at most one caller ever receives one.
-poll :: proc(s: ^Store, id, secret: string, now: i64) -> (result: Polled, err: wd.Error) {
-	if !begin(s, now) {return {}, .Store_Unavailable}
+// releases its token, so at most one caller ever receives one. The write lock
+// is held while `issuer` stores the session in its own database. The lock order
+// is always this store, then the sessions. A lost commit here leaves a session
+// whose token nobody received, and the next poll replaces it.
+poll :: proc(s: ^Store, id, secret: string, now: i64, issuer := Issuer{}) -> (result: Polled, err: wd.Error) {
+	at, begun := begin(s, now)
+	if !begun {return {}, .Store_Unavailable}
 	row, found, ok := load(s, id)
 	if !ok {return {}, abort(s)}
 	if !found {return {}, end(s, .Expired)}
-	next, state, decided := wd.decide_poll(row.record, secret, now)
-	delivered := false
-	defer if !delivered {wipe_polled(&result)}
+	next, state, decided := wd.decide_poll(row.record, secret, at)
+	revoked := row.record.revoked
+	out: Polled
+	// Wiped after the return value is copied.
+	defer wipe_polled(&out)
 	if state == .Authorized {
-		if row.user_len == 0 || !new_token(&result.token, s.allocator) {return {}, abort(s)}
-		result.state = .Authorized
-		result.user = row.user
-		result.user_len = row.user_len
+		if row.user_len == 0 || !new_token(&out.token, s.allocator) {return {}, abort(s)}
+		out.state = .Authorized
+		out.user = row.user
+		out.user_len = row.user_len
+		if issuer.issue != nil {
+			issued := issuer.issue(issuer.data, string(out.token[:]), id, polled_user(&out), at)
+			next, revoked, decided = wd.decide_exchange(issued)
+			if decided == .Store_Unavailable {return {}, abort(s)}
+		}
 	}
-	if next != row.record.status && !set_status(s, id, next) {return {}, abort(s)}
-	if err = end(s, decided); err != .None {return {}, err}
-	delivered = true
-	return result, .None
+	if (next != row.record.status || revoked != row.record.revoked) && !set_record(s, id, next, revoked) {return {}, abort(s)}
+	if failed := end(s, decided); failed != .None {return {}, failed}
+	return out, .None
 }
 
 cancel :: proc(s: ^Store, id, secret: string, now: i64) -> wd.Error {
-	if !begin(s, now) {return .Store_Unavailable}
+	at, begun := begin(s, now)
+	if !begun {return .Store_Unavailable}
 	row, found, ok := load(s, id)
 	if !ok {return abort(s)}
 	if !found {return end(s, .Expired)}
-	next, decided := wd.decide_cancel(row.record, secret, now)
+	next, decided := wd.decide_cancel(row.record, secret, at)
 	if next != row.record.status && !set_status(s, id, next) {return abort(s)}
 	return end(s, decided)
+}
+
+@(private)
+set_record :: proc(s: ^Store, id: string, status: wd.Status, revoked: bool) -> bool {
+	return exec(s.db, "UPDATE devices SET status=?1, revoked=?2 WHERE device_id=?3", i64(status), i64(revoked), id)
 }

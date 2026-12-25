@@ -845,7 +845,7 @@ serve :: proc(
 	// The origin of the bound port pins the store, so it opens after the bind.
 	if device_root != "" {
 		mounted: bool
-		host.device, mounted = device_open(device_root, host.port, allocator)
+		host.device, mounted = device_open(device_root, host.port, accounts, allocator)
 		if !mounted {return .Device}
 	}
 	defer device_close(host.device)

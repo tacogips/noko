@@ -13,7 +13,7 @@ TOKEN_BYTES :: 32
 TOKEN_LEN :: 43 // unpadded base64url of TOKEN_BYTES
 CODE_LEN :: 8
 DIGEST_BYTES :: 32
-USER_MAX :: 64
+USER_MAX :: 100 // the longest passkey user name
 TABLE_SLOTS :: 256 // largest pending capacity a policy may select
 RATE_SLOTS :: 256 // largest start rate a policy may select
 VERIFICATION_PATH :: "/#/auth/device/"
@@ -164,6 +164,26 @@ decide_cancel :: proc(r: Record, secret: string, now: i64) -> (next: Status, err
 		return r.status, .Expired
 	}
 	return .Cancelled, .None
+}
+
+// What an admitted exchange does with the answer of its session store. Only a
+// refused subject uses the device up without a sign-in.
+decide_exchange :: proc(issued: Error) -> (next: Status, revoked: bool, err: Error) {
+	#partial switch issued {
+	case .None: return .Consumed, false, .None
+	case .Unauthorized: return .Consumed, true, .Unauthorized
+	case .Capacity: return .Authorized, false, .Capacity
+	}
+	return .Authorized, false, .Store_Unavailable
+}
+
+// An administrator refuses a waiting device, revokes an approval or ends the
+// sign-in of a used device. A repeat succeeds.
+decide_withdraw :: proc(r: Record, now: i64) -> (next: Status, revoked: bool, err: Error) {
+	if r.status == .Consumed {return .Consumed, true, .None}
+	if !open_status(r.status) || !live(r.expires_at, now) {return r.status, r.revoked, .Expired}
+	if r.status == .Pending {return .Cancelled, r.revoked, .None}
+	return .Authorized, true, .None
 }
 
 // origin + VERIFICATION_PATH + device_id in out, or empty when it does not fit.

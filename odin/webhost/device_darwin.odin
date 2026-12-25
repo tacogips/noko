@@ -8,10 +8,11 @@ package webhost
 import "core:mem"
 import "core:net"
 import "core:strings"
-import "core:time"
 import lw "../localweb"
 import wd "../webdevice"
 import wdl "../webdevice/local"
+import wa "../webauth"
+import wl "../webauth/local"
 
 @(private)
 DEVICE_REPLY_MAX :: 1024
@@ -23,6 +24,7 @@ DEVICE_ORIGIN_PREFIX :: "http://127.0.0.1:"
 @(private)
 Device_Host :: struct {
 	store:      ^wdl.Store,
+	accounts:   ^wl.Service, // lifetime: serve closes it after device_close, nil without accounts
 	origin_buf: [DEVICE_ORIGIN_MAX]u8,
 	origin:     string,
 	allocator:  mem.Allocator,
@@ -30,10 +32,10 @@ Device_Host :: struct {
 
 // Open the store below root, pinned to the bound port's origin.
 @(private)
-device_open :: proc(root: string, port: u16, allocator: mem.Allocator) -> (^Device_Host, bool) {
+device_open :: proc(root: string, port: u16, accounts: ^wl.Service, allocator: mem.Allocator) -> (^Device_Host, bool) {
 	d, err := new(Device_Host, allocator)
 	if err != nil {return nil, false}
-	d.allocator = allocator
+	d.allocator, d.accounts = allocator, accounts
 	b := strings.builder_from_bytes(d.origin_buf[:])
 	strings.write_string(&b, DEVICE_ORIGIN_PREFIX)
 	strings.write_uint(&b, uint(port))
@@ -52,6 +54,35 @@ device_close :: proc(d: ^Device_Host) {
 	if d == nil {return}
 	wdl.close(d.store)
 	free(d, d.allocator)
+}
+
+@(private)
+device_issuer :: proc(d: ^Device_Host) -> wdl.Issuer {
+	if d.accounts == nil {return {}}
+	return {issue = device_issue, data = d}
+}
+
+@(private)
+device_issue :: proc(data: rawptr, token, device_id, user: string, now: i64) -> wd.Error {
+	d := (^Device_Host)(data)
+	if now > max(i64) / wa.NS_PER_SECOND {return .Store_Unavailable}
+	#partial switch wl.issue_device_session(d.accounts, token, device_id, user, now * wa.NS_PER_SECOND, d.allocator) {
+	case .None: return .None
+	case .Unauthorized: return .Unauthorized
+	case .Capacity: return .Capacity
+	}
+	return .Store_Unavailable
+}
+
+@(private)
+device_check :: proc(d: ^Device_Host) -> wl.Device_Check {
+	if d == nil {return {}}
+	return {signed_in = device_signed_in, data = d}
+}
+
+@(private)
+device_signed_in :: proc(data: rawptr, device_id: string) -> (active, ok: bool) {
+	return wdl.signed_in((^Device_Host)(data).store, device_id)
 }
 
 // Send one reply through the shared hardening headers. render_response names no
@@ -143,7 +174,7 @@ device_handle :: proc(d: ^Device_Host, c: ^Connection) {
 		device_refuse(c, .Invalid_Request)
 		return
 	}
-	now := time.time_to_unix(time.now())
+	now := wdl.CLOCK_NOW
 	reply: [DEVICE_REPLY_MAX]u8
 	defer mem.zero_explicit(&reply, size_of(reply))
 	b := strings.builder_from_bytes(reply[:])
@@ -178,7 +209,7 @@ device_handle :: proc(d: ^Device_Host, c: ^Connection) {
 		strings.write_byte(&b, ',')
 		write_member(&b, "origin", d.origin)
 	case .Poll:
-		polled, refused := wdl.poll(d.store, parsed.device_id, parsed.device_secret, now)
+		polled, refused := wdl.poll(d.store, parsed.device_id, parsed.device_secret, now, device_issuer(d))
 		defer wdl.wipe_polled(&polled)
 		if refused != .None {
 			device_refuse(c, refused)
