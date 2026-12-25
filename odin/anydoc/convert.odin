@@ -76,7 +76,7 @@ convert_textual :: proc(format: Format, input: []u8, out: []u8, b: ^Budget, l: L
 		if !magic_matches(.Rtf, input) {return {failure = .Malformed}}
 		if !charge_work(b, l, u64(len(input))) {return {failure = .Limit}}
 		f = rtf_convert(input, &sink)
-	case .Pdf, .Epub, .Unknown:
+	case .Pdf, .Epub, .Unknown, .Doc, .Docx, .Ppt, .Pptx, .Excel, .Odt, .Ods, .Odp:
 		return {failure = .Unsupported}
 	}
 	if f != .None {return {charged = sink.high, failure = f}}

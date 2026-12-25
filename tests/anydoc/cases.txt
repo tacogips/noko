@@ -20,10 +20,10 @@ fake.pdf          Unknown   Malformed    -
 three.pdf         Pdf       None         three.out
 locked.pdf        Unknown   Encrypted    -
 garbage.pdf       Unknown   Malformed    -
-sheet.xlsx        Unknown   Unsupported  -
-report.docx       Unknown   Unsupported  -
+sheet.xlsx        Unknown   Malformed    -
+report.docx       Unknown   Malformed    -
 book.epub         Unknown   Unsupported  -
-legacy.doc        Unknown   Unsupported  -
+legacy.doc        Unknown   Malformed    -
 noext             Unknown   Unsupported  -
 data.bin          Unknown   Unsupported  -
 zipped.txt        Unknown   Unsupported  -

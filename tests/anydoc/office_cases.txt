@@ -1,0 +1,26 @@
+# Office expectations, written by hand from docs/migration/noko-office-read.md and the Rust tests.
+# name  format  failure  golden (- when no Markdown)
+rust.docx      Docx     None         office_rust_docx.out
+rust.pptx      Pptx     None         office_rust_pptx.out
+rust.odt       Odt      None         office_rust_odt.out
+rust.ods       Ods      None         office_rust_ods.out
+rust.odp       Odp      None         office_rust_odp.out
+shared.xlsx    Excel    None         office_shared.out
+cells.xlsx     Excel    None         office_cells.out
+rich.docx      Docx     None         office_rich.out
+MACRO.DOCM     Docx     None         office_macro.out
+eleven.pptx    Pptx     None         office_eleven.out
+SHOW.PPSX      Pptx     None         office_show.out
+sparse.xlsx    Excel    None         office_sparse.out
+letter.doc     Doc      None         office_letter.out
+talk.ppt       Ppt      None         office_talk.out
+empty.docx     Docx     None         office_empty.out
+locked.docx    Unknown  Encrypted    -
+flag1.docx     Unknown  Encrypted    -
+old.xls        Unknown  Unsupported  -
+renamed.docx   Unknown  Unsupported  -
+book.xlsb      Unknown  Unsupported  -
+badcrc.docx    Unknown  Malformed    -
+doctype.docx   Unknown  Malformed    -
+nopart.docx    Unknown  Malformed    -
+bomb.docx      Unknown  Limit        -

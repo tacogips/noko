@@ -393,12 +393,12 @@ check(len(KNOWLEDGE_IDS) == 11 and ROWS[-1][1] == "noko.search", "knowledge and 
 PRIOR_IDS = [r[1] for r in ROWS]
 AUTH = "--authorize-read asserts DIR is an absolute private (0700) local directory in your exclusive custody"
 ROWS += [
-    (DOCUMENT_GROUP, "noko.document.detect", "classify local CSV, text, Markdown, RTF, PDF and EPUB documents without converting",
+    (DOCUMENT_GROUP, "noko.document.detect", "classify local CSV, text, Markdown, RTF, PDF, EPUB and Office documents without converting",
      "noko document detect --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--output json]",
      ['noko document detect --authorize-read --directory "$DIR" --file report.csv --file notes.pdf'],
      "reads a bounded prefix of each LEAF inside DIR but an eligible size-capped EPUB is read in full to index it, never converts or follows links", AUTH,
      "itself; noko document detect --help"),
-    (DOCUMENT_GROUP, "noko.document.convert", "convert local CSV, text, Markdown, RTF, PDF text and EPUB to untrusted Markdown",
+    (DOCUMENT_GROUP, "noko.document.convert", "convert local CSV, text, Markdown, RTF, PDF text, EPUB and Office documents to untrusted Markdown",
      "noko document convert --authorize-read --directory ABS --file LEAF [--file LEAF ...] [--policy stop|continue] [--max-input-kib N] [--max-output-kib N] [--output json]",
      ['noko document convert --authorize-read --directory "$DIR" --file report.csv --policy continue'],
      "reads each LEAF inside DIR (an eligible size-capped EPUB is read in full) and prints bounded Markdown as untrusted data, never executes it", AUTH,

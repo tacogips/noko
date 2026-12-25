@@ -60,6 +60,14 @@ FORMAT_NAMES := [anydoc.Format]string {
 	.Rtf      = "rtf",
 	.Pdf      = "pdf",
 	.Epub     = "epub",
+	.Doc      = "doc",
+	.Docx     = "docx",
+	.Ppt      = "ppt",
+	.Pptx     = "pptx",
+	.Excel    = "excel",
+	.Odt      = "odt",
+	.Ods      = "ods",
+	.Odp      = "odp",
 }
 
 @(private)
@@ -72,7 +80,7 @@ host_format :: proc(name: string, input: []u8, convert: bool) -> (anydoc.Format,
 		return f, true
 	case .Pdf:
 		return f, !convert
-	case .Epub, .Unknown:
+	case .Epub, .Unknown, .Doc, .Docx, .Ppt, .Pptx, .Excel, .Odt, .Ods, .Odp:
 	}
 	return .Unknown, false
 }

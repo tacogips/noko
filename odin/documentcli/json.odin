@@ -26,6 +26,14 @@ FORMAT_NAMES := [anydoc.Format]string {
 	.Rtf      = "rtf",
 	.Pdf      = "pdf",
 	.Epub     = "epub",
+	.Doc      = "doc",
+	.Docx     = "docx",
+	.Ppt      = "ppt",
+	.Pptx     = "pptx",
+	.Excel    = "excel",
+	.Odt      = "odt",
+	.Ods      = "ods",
+	.Odp      = "odp",
 }
 
 @(private, rodata)
