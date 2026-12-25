@@ -63,7 +63,7 @@ direct_load_source :: proc(command, value: string, file: bool) -> (Direct_Source
 		if len(value) == 0 || value[0] != '@' {return {bytes = transmute([]u8)value}, 0}
 		path = value[1:]
 	}
-	project := catalog_project_directory()
+	project := catalog_input_directory() if command == RUN_COMMAND else catalog_project_directory()
 	if project < 0 {return {}, fail_direct(1, command, "project root unavailable")}
 	defer _ = posix.close(posix.FD(project))
 	bytes, err := catalog.read_input_file(project, path, nil, context.allocator)
@@ -153,6 +153,34 @@ direct_load_variables :: proc(o: ^directrun.Run_Options, v: ^Direct_Variables) -
 	return 0
 }
 
+// Variables and dependency permissions of one durable request. The request
+// borrows them, so they live until it ran.
+direct_add_inputs :: proc(o: ^directrun.Run_Options, variables: ^Direct_Variables, inputs: ^ph.Input_Set) -> int {
+	for pair in variables.merged.pairs[:variables.merged.n] {
+		if ph.input_add_binding(inputs, pair.name, pair.value) != .None {return direct_invalid(.Binding_Count)}
+	}
+	for id in o.dependencies[:o.n_dependencies] {
+		if ph.input_add_dependency(inputs, id) != .None {return fail_direct(2, RUN_COMMAND, "invalid input", "dependency limit")}
+	}
+	return 0
+}
+
+// Starts one parsed catalog request over an open root. begin takes the catalog
+// writer and is catalog_run_begin or a wrapper that waits for it.
+direct_catalog_start :: proc(root: catalog.Verified_Root, req: ^runhost.Request, begin: proc(ctx: rawptr, out: ^runhost.Catalog_Selected) -> runhost.Catalog_Status) -> int {
+	if !catalog_run_roots_apart(root, req.root) {return fail_direct(1, RUN_COMMAND, "store root refused")}
+	state := Catalog_Run_State{
+		root     = root,
+		expected = catalog.Snapshot{authority = req.snapshot.authority, id = req.snapshot.id, sequence = req.snapshot.sequence},
+		inputs   = ph.input_view(&req.inputs),
+	}
+	host := runhost.Catalog_Host{ctx = &state, begin = begin, revalidate = catalog_run_revalidate, release = catalog_run_release}
+	code := runhost.catalog_main(req^, &host)
+	// The host releases after publication. An early return leaves the abort here.
+	if state.opened && !catalog_run_release(&state) && code == 0 {code = 1}
+	return code
+}
+
 // The durable catalog route. The grant and keys are judged by the runner's own
 // parser before any variable file, catalog or store is opened.
 @(private = "file")
@@ -164,27 +192,13 @@ direct_catalog_run :: proc(o: ^directrun.Run_Options, tail: []string) -> int {
 	defer free(variables)
 	defer direct_release_variables(variables)
 	if code := direct_load_variables(o, variables); code != 0 {return code}
-	for pair in variables.merged.pairs[:variables.merged.n] {
-		if ph.input_add_binding(&req.inputs, pair.name, pair.value) != .None {return direct_invalid(.Binding_Count)}
-	}
-	for id in o.dependencies[:o.n_dependencies] {
-		if ph.input_add_dependency(&req.inputs, id) != .None {return fail_direct(2, RUN_COMMAND, "invalid input", "dependency limit")}
-	}
+	if code := direct_add_inputs(o, variables, &req.inputs); code != 0 {return code}
 
-	root, root_ok := catalog_read_root()
-	if !root_ok {return fail_direct(1, RUN_COMMAND, "catalog unavailable")}
-	defer catalog_close_root(root)
-	if !catalog_run_roots_apart(root, req.root) {return fail_direct(1, RUN_COMMAND, "store root refused")}
-	state := Catalog_Run_State{
-		root     = root,
-		expected = catalog.Snapshot{authority = req.snapshot.authority, id = req.snapshot.id, sequence = req.snapshot.sequence},
-		inputs   = ph.input_view(&req.inputs),
-	}
-	host := runhost.Catalog_Host{ctx = &state, begin = catalog_run_begin, revalidate = catalog_run_revalidate, release = catalog_run_release}
-	code := runhost.catalog_main(req, &host)
-	// The host releases after publication. An early return leaves the abort here.
-	if state.opened && !catalog_run_release(&state) && code == 0 {code = 1}
-	return code
+	access, found := catalog_cli_root(.Read, "noko: run: ")
+	if found == .Absent {return fail_direct(1, RUN_COMMAND, "catalog unavailable", NO_WORKFLOW_TEXT)}
+	if found != .Ready {return 1 if access.fallback else fail_direct(1, RUN_COMMAND, "catalog unavailable")}
+	defer catalog_close_root(access.root)
+	return direct_catalog_start(access.root, &req, catalog_run_begin)
 }
 
 direct_run_main :: proc(args: []string) -> int {
@@ -200,6 +214,7 @@ direct_run_main :: proc(args: []string) -> int {
 	case .Standalone: return phcli.run_main(tail)
 	case .Durable: return runhost.process_main(RUN_COMMAND, tail)
 	case .Catalog: return direct_catalog_run(&options, tail)
+	case .Named: return named_run_main(&options, tail)
 	}
 	return 2
 }

@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PKG = ROOT / "odin/approot"
 TESTS = ROOT / "tests/default_root"
 PROOF = PKG / "proofs/AppRoot.lean"
-UNIT_COUNT = 6
+UNIT_COUNT = 8
 THEOREMS = ["explicit_wins", "read_never_makes", "unsafe_never_enters", "walk_ready_all_private",
             "walk_read_makes_zero"]
 # mutant: the process case that must reject it

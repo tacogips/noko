@@ -14,6 +14,40 @@ Area :: enum u8 {
 	App,
 	Profiles,
 	Memory,
+	Catalog_Config,
+	Catalog_Store,
+	Runs,
+}
+
+// Why a folder on the way to an area was refused. Mode and Owner of one folder
+// report Owner.
+Cause :: enum u8 {
+	None,
+	Spelling,
+	Not_Directory,
+	Owner,
+	Mode,
+	Open,
+	Create,
+}
+
+// part is a literal such as "HOME", ".noko" or "runs". It is never user text.
+Refusal :: struct {
+	part:  string,
+	cause: Cause,
+}
+
+cause_text :: proc "contextless" (c: Cause) -> string {
+	switch c {
+	case .None: return ""
+	case .Spelling: return "is not a plain absolute path"
+	case .Not_Directory: return "is a link or is not a folder"
+	case .Owner: return "belongs to another user"
+	case .Mode: return "must be private (mode 0700)"
+	case .Open: return "cannot be opened"
+	case .Create: return "cannot be created"
+	}
+	return ""
 }
 
 Status :: enum u8 {
@@ -72,6 +106,9 @@ locate :: proc "contextless" (home: string, area: Area, buf: []u8) -> (path: str
 	case .App: suffix = "/.noko/nokoapp"
 	case .Profiles: suffix = "/.noko/nokoapp/profiles"
 	case .Memory: suffix = "/.noko/nokoapp/memory"
+	case .Catalog_Config: suffix = "/.noko/nokoapp/catalog/config"
+	case .Catalog_Store: suffix = "/.noko/nokoapp/catalog/store"
+	case .Runs: suffix = "/.noko/nokoapp/runs"
 	}
 	n := len(home) + len(suffix)
 	if n > MAX_PATH || n > len(buf) {return "", false}

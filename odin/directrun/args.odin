@@ -3,10 +3,11 @@ package directrun
 // The argv grammar of `noko run` and `noko workflow-call`. Parsing reads argv
 // only. Every string borrows argv or is a literal.
 
-RUN_HELP_TEXT :: "usage: noko run <workflow-file> [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
+RUN_HELP_TEXT :: "usage: noko run <workflow-id> [--variables JSON|@FILE] [--variables-file FILE] [--var KEY=VALUE]... [--allow-dependency ID]... [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
+	"       noko run <workflow-file> [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
 	"       noko run <workflow-file> --store ROOT --run-id ID [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
 	"       noko run [workflow-id] --store ROOT --run-id ID --catalog-snapshot AUTHORITY/ID/SEQ [--variables JSON|@FILE] [--variables-file FILE] [--var KEY=VALUE]... [--allow-dependency ID]... [--max-steps N] [--timeout-ms N | --deadline-ms N] [GRANT]\n" +
-	"GRANT is --authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]. A standalone file also takes the provider grants of `noko workflow run`.\n"
+	"GRANT is --authorize-launch --claude PATH --workdir DIR --home DIR [--model NAME]. A standalone file also takes the provider grants of `noko workflow run`. A name is a registered workflow. A file needs a / or a .json ending.\n"
 
 CALL_HELP_TEXT :: "usage: noko workflow-call <caller-workflow> <target-workflow> --caller-expected AUTHORITY/ID/N --target-expected AUTHORITY/ID/N --store ROOT --run-id ID --timeout-ms N --max-steps N [--variables JSON|@FILE] [--message-json JSON|@FILE | --message-file FILE] [--allow-dependency ID]... [--authorize-launch --claude PATH --workdir DIR --home DIR]\n"
 
@@ -177,7 +178,9 @@ Arguments :: struct {
 	timeout_ms:     u64, // zero when absent
 }
 
-Route :: enum u8 {Standalone, Durable, Catalog}
+// Named is a registered workflow by ID alone: the default catalog and run
+// store apply.
+Route :: enum u8 {Standalone, Durable, Catalog, Named}
 
 Run_Options :: struct {
 	using args: Arguments,
@@ -231,6 +234,15 @@ refuse :: proc "contextless" (f: Findings) -> Refusal {
 	case .Bad_Snapshot: return {.Invalid_Selection, f.selection}
 	}
 	return {.Invalid_Argument, ""}
+}
+
+// An operand without '/', not ending in ".json", that is a valid catalog ID.
+names_workflow :: proc "contextless" (operand: string) -> bool {
+	for i in 0 ..< len(operand) {
+		if operand[i] == '/' {return false}
+	}
+	if len(operand) >= 5 && operand[len(operand) - 5:] == ".json" {return false}
+	return id_valid(operand)
 }
 
 @(private)
@@ -389,12 +401,15 @@ parse_run :: proc(args: []string) -> (o: Run_Options, refusal: Refusal) {
 	if o.n_positional > 1 {return o, {.Invalid_Argument, ""}}
 	p := o.present
 	o.route = .Catalog if .Catalog_Snapshot in p else .Durable if .Store in p else .Standalone
+	if o.route == .Standalone && .Run_Id not_in p && o.n_positional == 1 && names_workflow(o.positional[0]) {
+		o.route = .Named
+	}
 
 	if (.Store in p) != (.Run_Id in p) {note(&f.facts.missing, &f.missing, "--store and --run-id")}
 	if o.route == .Catalog && (.Store not_in p || .Run_Id not_in p) {
 		note(&f.facts.missing, &f.missing, "--store and --run-id")
 	}
-	if o.route != .Catalog {
+	if o.route == .Standalone || o.route == .Durable {
 		if o.n_positional != 1 {note(&f.facts.missing, &f.missing, "workflow file")}
 		for option in Option {
 			if option in p && option in CATALOG_ONLY {note(&f.facts.unsupported, &f.unsupported, OPTION_NAMES[option])}
@@ -483,7 +498,7 @@ delegated_tail :: proc(o: ^Run_Options, buf: ^[MAX_DELEGATED]string) -> []string
 			}
 		}
 	}
-	if o.route != .Standalone {put(buf, &n, "--store", o.values[.Store], "--run-id", o.values[.Run_Id])}
+	if o.route == .Durable || o.route == .Catalog {put(buf, &n, "--store", o.values[.Store], "--run-id", o.values[.Run_Id])}
 	if o.route == .Catalog {put(buf, &n, "--catalog-snapshot", o.values[.Catalog_Snapshot])}
 	if .Max_Steps in o.present {put(buf, &n, "--max-steps", o.values[.Max_Steps])}
 	if .Timeout_Ms in o.present {put(buf, &n, "--deadline-ms", o.values[.Timeout_Ms])}
@@ -496,6 +511,6 @@ delegated_tail :: proc(o: ^Run_Options, buf: ^[MAX_DELEGATED]string) -> []string
 			put(buf, &n, OPTION_NAMES[option], o.values[option])
 		}
 	}
-	if o.route != .Catalog {put(buf, &n, o.positional[0])}
+	if o.route == .Standalone || o.route == .Durable {put(buf, &n, o.positional[0])}
 	return buf[:n]
 }

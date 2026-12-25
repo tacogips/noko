@@ -29,7 +29,7 @@ RUN = Path(os.path.realpath(run_dir(ROOT))) / "direct-run-check"
 RUN.mkdir(mode=0o700)
 DEPS = ".agents/skills/odin-package-design/scripts/deps.py"
 SEED = "12345"
-PACKAGE_TESTS = 9
+PACKAGE_TESTS = 10
 HOST_TESTS = [
     "main.direct_run_refusals_exit_two",
     "main.direct_variables_keep_precedence",

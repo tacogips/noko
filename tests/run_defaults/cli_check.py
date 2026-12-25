@@ -1,0 +1,586 @@
+"""Real noko processes for `noko run <workflow-id>` with only HOME set
+(docs/migration/noko-run-defaults.md, section 11).
+
+usage: cli_check.py NOKO DRIVER SCRATCH [--only CASE]
+
+NOKO is a debug or -o:speed build and DRIVER the build with RUNHOST_DRIVER=true.
+SCRATCH is a private directory whose ancestors no other user can write. Every
+HOME is new, the environment is built from nothing and the only agent is the
+offline fixture, so the real HOME, login and network are never used. Expected
+output, modes and paths are literals from the design. The first failure prints
+"FAIL case X: ...".
+"""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parents[2]
+NOKO = sys.argv[1]
+DRIVER = sys.argv[2]
+SCRATCH = Path(sys.argv[3]).resolve()
+ONLY = sys.argv[5] if len(sys.argv) > 4 and sys.argv[4] == "--only" else None
+
+# The fixture echoes this name. It is test data, never a product default.
+MODEL = "claude-sonnet-5-6"
+TIMEOUT = 600
+APP = ".noko/nokoapp"
+RUNS = APP + "/runs"
+UNSET = object()
+
+DAILY = {"format": "noko-plan-1", "id": "daily", "entryStepId": "a",
+         "nodes": [{"id": "seed", "kind": "literal", "text": "q"}], "steps": [{"id": "a", "nodeId": "seed"}],
+         "transitions": []}
+AGENT = {"format": "noko-plan-1", "id": "ask", "entryStepId": "a",
+         "nodes": [{"id": "seed", "kind": "literal", "text": "q"}, {"id": "ask", "kind": "agent"}],
+         "steps": [{"id": "a", "nodeId": "seed"},
+                   {"id": "q", "nodeId": "ask", "input": {"kind": "prefix", "value": "ASK:"}}],
+         "transitions": [{"fromStepId": "a", "target": {"kind": "local", "toStepId": "q"}}]}
+PARAM = {"format": "noko-plan-1", "id": "param", "entryStepId": "a", "parameters": [{"name": "p", "type": "text"}],
+         "nodes": [{"id": "n", "kind": "literal", "text": {"param": "p"}}], "steps": [{"id": "a", "nodeId": "n"}],
+         "transitions": []}
+
+
+def check(ok, *detail):
+    if not ok:
+        raise AssertionError(" ".join(repr(d) for d in detail)[:2500])
+
+
+def private(path):
+    path.mkdir(mode=0o700)
+    os.chmod(path, 0o700)
+    return path
+
+
+def document(source, ident=None):
+    doc = dict(source)
+    if ident:
+        doc["id"] = ident
+    return json.dumps(doc, separators=(",", ":"))
+
+
+def tree(root):
+    """path -> (type, mode, link target, content) of everything below root."""
+    out = {}
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in dirs + files:
+            path = Path(directory) / name
+            st = path.lstat()
+            link = os.readlink(path) if stat.S_ISLNK(st.st_mode) else None
+            data = path.read_bytes() if stat.S_ISREG(st.st_mode) else None
+            out[str(path.relative_to(root))] = (stat.S_IFMT(st.st_mode), stat.S_IMODE(st.st_mode), link, data)
+    return out
+
+
+class Box:
+    """One case directory with a private HOME and working directory."""
+
+    def __init__(self, name):
+        self.base = Path(tempfile.mkdtemp(prefix=name + ".", dir=SCRATCH))
+        self.home = private(self.base / "home")
+        self.cwd = private(self.base / "cwd")
+
+    def env(self, home=UNSET, **extra):
+        env = {"PATH": "/usr/bin:/bin", "TMPDIR": str(self.base)}
+        home = str(self.home) if home is UNSET else home
+        if home is not None:
+            env["HOME"] = home
+        env.update(extra)
+        return env
+
+    def spawn(self, args, binary=NOKO, umask=None, **env):
+        before = None if umask is None else (lambda: os.umask(umask))
+        return subprocess.Popen([binary, *args], env=self.env(**env), cwd=self.cwd, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, preexec_fn=before)
+
+    def run(self, *args, binary=NOKO, umask=None, **env):
+        child = self.spawn(args, binary=binary, umask=umask, **env)
+        try:
+            out, err = child.communicate(timeout=TIMEOUT)
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+        return subprocess.CompletedProcess(args, child.returncode, out, err)
+
+    def ok(self, *args, **kw):
+        r = self.run(*args, **kw)
+        check(r.returncode == 0, args, r)
+        return r.stdout
+
+    def exits(self, code, stderr, *args, **kw):
+        r = self.run(*args, **kw)
+        check(r.returncode == code and r.stdout == b"", args, r)
+        check(r.stderr == stderr if isinstance(stderr, bytes) else stderr(r.stderr), args, r)
+        return r
+
+    def write(self, name, text):
+        path = self.cwd / name
+        path.write_text(text)
+        path.chmod(0o600)
+
+    def register(self, source=DAILY, ident=None):
+        ident = ident or source["id"]
+        self.write(ident + ".json", document(source, ident))
+        check(self.ok("workflow", "register", ident + ".json") == (ident + "\n").encode(), "register", ident)
+
+    def started(self, number, name="daily", version=1):
+        return (f"noko: run {number}: starting {name} version {version}\n"
+                f"noko: see it again with: noko session show {number}\n").encode()
+
+    def run_named(self, number, name="daily", *extra, **kw):
+        r = self.run("run", name, *extra, **kw)
+        check(r.returncode == 0 and r.stderr.startswith(self.started(number, name)), "run", number, r)
+        check(json.loads(r.stdout)["id"] == str(number), r)
+        return r
+
+    def listing(self):
+        return json.loads(self.ok("session", "list", "--output", "json", "--limit", "64"))
+
+    def runs(self):
+        path = self.home / RUNS
+        return sorted(os.listdir(path)) if path.is_dir() else []
+
+
+def journal(box, number):
+    return box.home / RUNS / str(number) / f"{number:016x}" / "journal"
+
+
+def row(number, name, status):
+    return {"sessionId": str(number), "workflowId": name, "status": status}
+
+
+class Agent:
+    """The offline claude fixture with its launch grant."""
+
+    def __init__(self, box):
+        base = box.base
+        for name in ("record", "work", "agent-home"):
+            private(base / name)
+        self.record = base / "record"
+        self.claude = base / "claude"
+        fixture = ROOT / "tests/direct_run/fake_claude.py"
+        command = [sys.executable, "-IB", str(fixture), str(self.record)]
+        self.claude.write_text("#!/bin/sh\nexec " + shlex.join(command) + ' "$@"\n')
+        self.claude.chmod(0o700)
+        self.grant = ["--authorize-launch", "--claude", str(self.claude), "--workdir", str(base / "work"),
+                      "--home", str(base / "agent-home")]
+        models = box.home / APP / "models.conf"
+        models.write_text(f"format=noko-models-1\nrevision=1\nroute=claude-code\nuser={MODEL}\n")
+        models.chmod(0o600)
+
+    def starts(self):
+        ledger = self.record / "ledger"
+        return [json.loads(line) for line in ledger.read_text().splitlines()] if ledger.exists() else []
+
+
+def case_a():
+    """HOME only: register and run by name."""
+    box = Box("a")
+    box.register()
+    r = box.run("run", "daily")
+    check(r.returncode == 0 and r.stderr == box.started(1), r)
+    view = json.loads(r.stdout)
+    check(view["id"] == "1" and view["terminal"]["cause"] == "succeeded", view)
+    check(journal(box, 1).is_file(), tree(box.home).keys())
+
+
+def case_b():
+    """Every directory the slice creates is 0700 under either umask."""
+    for mask in (0o000, 0o022):
+        box = Box("b")
+        box.write("daily.json", document(DAILY))
+        box.ok("workflow", "register", "daily.json", umask=mask)
+        box.ok("run", "daily", umask=mask)
+        box.ok("session", "list", umask=mask)
+        directories = {name: mode for name, (kind, mode, _, _) in tree(box.home).items() if kind == stat.S_IFDIR}
+        for name in (".noko", APP, APP + "/catalog", APP + "/catalog/config", APP + "/catalog/store", RUNS,
+                     RUNS + "/1", RUNS + "/1/0000000000000001", RUNS + "/1/h-0000000000000001"):
+            check(name in directories, name, sorted(directories))
+        check(all(mode == 0o700 for mode in directories.values()), mask, directories)
+
+
+def case_c():
+    """Reads and a run without a catalog create nothing."""
+    box = Box("c")
+    check(box.ok("workflow", "list") == b"", "an absent catalog does not list as empty")
+    box.exits(1, b"noko: run: no workflow is registered yet; add one with: noko workflow register FILE\n", "run", "daily")
+    check(box.ok("session", "list") == b"SESSION\tWORKFLOW\tSTATUS\n", "list")
+    check(box.ok("session", "latest") == b"SESSION\tWORKFLOW\tSTATUS\n", "latest")
+    check(box.ok("session", "latest", "--output", "json") == b"null\n", "latest json")
+    box.exits(1, b"noko session: there is no run 1\n", "session", "show", "1")
+    check(tree(box.home) == {}, "a read created entries", sorted(tree(box.home)))
+
+
+def case_d():
+    """list, latest, show and resume find the run without flags."""
+    box = Box("d")
+    box.register()
+    box.run_named(1)
+    table = b"SESSION\tWORKFLOW\tSTATUS\n1\tdaily\tCompleted\n"
+    check(box.ok("session", "list") == table, "list")
+    check(box.ok("session", "latest") == table, "latest")
+    check(box.listing() == [row(1, "daily", "completed")], box.listing())
+    check(json.loads(box.ok("session", "latest", "--output", "json")) == row(1, "daily", "completed"), "latest json")
+    store = str(box.home / RUNS / "1")
+    shown = box.ok("session", "show", "1")
+    check(shown == f"run: 1\nworkflow: daily\nversion: 1\nstatus: completed\nstore: {store}\n".encode(), shown)
+    value = json.loads(box.ok("session", "show", "1", "--output", "json"))
+    check(value == dict(row(1, "daily", "completed"), version="1", store=store), value)
+    resumed = json.loads(box.ok("session", "resume", "1"))
+    check(resumed["id"] == "1" and resumed["terminal"]["cause"] == "succeeded", resumed)
+    # Filters, order, paging and usage.
+    box.run_named(2)
+    check(box.listing() == [row(2, "daily", "completed"), row(1, "daily", "completed")], box.listing())
+    check(box.ok("session", "list", "--after", "2", "--output", "json") == b'[{"sessionId":"1","workflowId":"daily","status":"completed"}]\n', "after")
+    check(box.ok("session", "list", "--workflow", "other", "--output", "json") == b"[]\n", "workflow filter")
+    check(box.ok("session", "list", "--status", "not_recorded", "--output", "json") == b"[]\n", "status filter")
+    check(len(json.loads(box.ok("session", "list", "--status", "completed", "--limit", "1", "--output", "json"))) == 1, "limit")
+    for args in (["list", "--limit", "65"], ["list", "--limit", "0"], ["latest", "--status", "completed"],
+                 ["show"], ["show", "01"], ["list", "--scope", "global"], ["list", "--bogus", "1"]):
+        box.exits(2, b"noko session: error: usage\n", "session", *args)
+
+
+def case_e():
+    """Explicit locations keep their meaning and win."""
+    box = Box("e")
+    box.register()
+    box.run_named(1)
+    token = json.loads(box.ok("workflow", "catalog", "show", "daily"))["snapshot"]
+    store = private(box.base / "explicit-store")
+    before = box.runs()
+    out = box.ok("run", "daily", "--store", str(store), "--run-id", "7", "--catalog-snapshot", token)
+    check(json.loads(out)["id"] == "7" and (store / "0000000000000007" / "journal").is_file(), out)
+    check(box.runs() == before, "the default run store changed", box.runs())
+
+    other = Box("e-env")
+    config, database = private(other.base / "config"), private(other.base / "database")
+    env = {"NOKO_CATALOG_CONFIG": str(config), "NOKO_CATALOG_STORE": str(database)}
+    check(other.run("workflow", "catalog", "init", **env).returncode == 0, "explicit init")
+    check(tree(other.home) == {}, "the default catalog was created", sorted(tree(other.home)))
+    bad = {"NOKO_CATALOG_CONFIG": str(other.base / "absent"), "NOKO_CATALOG_STORE": str(other.base / "absent")}
+    r = other.run("workflow", "list", **bad)
+    check(r.returncode == 1 and r.stderr == b"catalog root unavailable\n", r)
+    r = other.run("run", "daily", **bad)
+    check(r.returncode == 1 and r.stderr == b"noko: run: catalog unavailable\n", r)
+    check(tree(other.home) == {}, "a bad variable fell back to the default", sorted(tree(other.home)))
+
+
+def case_f():
+    """HOME unset, and each unsafe folder is refused without repair."""
+    box = Box("f")
+    for home in (None, ""):
+        box.exits(2, lambda e: e.startswith(b"noko: run: HOME is not set"), "run", "daily", home=home)
+        box.exits(2, lambda e: e.startswith(b"noko session: HOME is not set"), "session", "list", home=home)
+    folders = {".noko": "~/.noko", APP: "~/.noko/nokoapp", APP + "/catalog": "~/.noko/nokoapp/catalog",
+               APP + "/catalog/config": "~/.noko/nokoapp/catalog/config",
+               APP + "/catalog/store": "~/.noko/nokoapp/catalog/store", RUNS: "~/.noko/nokoapp/runs"}
+    for relative, shown in folders.items():
+        for shape in ("open", "link", "file"):
+            box = Box("f")
+            box.register()
+            box.run_named(1)
+            leaf = box.home / relative
+            moved = box.base / "moved"
+            os.rename(leaf, moved)
+            if shape == "open":
+                os.rename(moved, leaf)
+                os.chmod(leaf, 0o755)
+                word = b"must be private (mode 0700)"
+            elif shape == "link":
+                leaf.symlink_to(moved)
+                word = b"is a link or is not a folder"
+            else:
+                leaf.write_bytes(b"synthetic\n")
+                leaf.chmod(0o600)
+                word = b"is a link or is not a folder"
+            before = tree(box.base)
+            wanted = b"noko: run: " + shown.encode() + b" " + word + b"\n"
+            box.exits(1, wanted, "run", "daily")
+            if relative in (".noko", APP, RUNS):
+                box.exits(1, b"noko session: " + shown.encode() + b" " + word + b"\n", "session", "list")
+            check(tree(box.base) == before, "an unsafe folder was changed", relative, shape)
+
+
+def case_g():
+    """Runs started at once take different numbers."""
+    for round_ in range(10):
+        box = Box("g")
+        box.register()
+        children = [box.spawn(["run", "daily"]) for _ in range(8)]
+        try:
+            results = [(c.communicate(timeout=TIMEOUT), c.returncode) for c in children]
+        finally:
+            for child in children:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait()
+        numbers = []
+        for (out, err), code in results:
+            check(code == 0, "round", round_, code, err)
+            number = int(err.split(b":")[1].split()[1])
+            numbers.append(number)
+            check(json.loads(out)["id"] == str(number), "round", round_, number, out)
+        check(sorted(numbers) == list(range(1, 9)), "round", round_, sorted(numbers))
+        for number in numbers:
+            check(journal(box, number).is_file(), "round", round_, number)
+
+
+def case_h():
+    """First registrations on an empty HOME at once."""
+    box = Box("h")
+    names = ["w1", "w2", "w3", "w4"]
+    for name in names:
+        box.write(name + ".json", document(DAILY, name))
+    children = {name: box.spawn(["workflow", "register", name + ".json"]) for name in names}
+    try:
+        results = {name: (c.communicate(timeout=TIMEOUT), c.returncode) for name, c in children.items()}
+    finally:
+        for child in children.values():
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+    for name, ((out, err), code) in results.items():
+        check(code == 0 and out == (name + "\n").encode(), name, code, out, err)
+    listed = box.ok("workflow", "list")
+    check(all(name.encode() in listed for name in names), listed)
+
+
+def stopped_then_killed(child):
+    """Wait for the driver's SIGSTOP, then kill the process."""
+    deadline = time.monotonic() + TIMEOUT
+    try:
+        while True:
+            pid, status = os.waitpid(child.pid, os.WUNTRACED | os.WNOHANG)
+            if pid:
+                check(os.WIFSTOPPED(status), "the driver exited instead of stopping", status)
+                break
+            check(time.monotonic() < deadline, "the driver never stopped")
+            time.sleep(0.02)
+    finally:
+        try:
+            os.kill(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait()
+
+
+def case_i():
+    """A kill between the number and the record leaves a truthful state."""
+    box = Box("i")
+    box.register()
+    child = box.spawn(["run", "daily"], binary=DRIVER, RH_PAUSE_POINT="catalog_begin_selected")
+    stopped_then_killed(child)
+    child.stdout.close()
+    child.stderr.close()
+    check(box.runs() == ["1"] and not journal(box, 1).exists(), box.runs())
+    check(box.listing() == [row(1, None, "not_recorded")], box.listing())
+    shown = box.ok("session", "show", "1")
+    check(b"status: not_recorded\n" in shown and b"note: this run was reserved but not recorded." in shown, shown)
+    check(not (box.home / RUNS / "1" / "owner.lock").exists(), "a read created owner.lock")
+    box.exits(1, lambda e: e.startswith(b"noko session: note: this run was reserved but not recorded."),
+              "session", "resume", "1")
+    box.run_named(2)
+
+
+def case_j():
+    """Crash cuts around the journal selection."""
+    for point, state in (("create_before_select", "not_recorded"), ("create_after_select", "nonterminal")):
+        box = Box("j")
+        box.register()
+        r = box.run("run", "daily", binary=DRIVER, RH_CRASH_POINT=point)
+        check(r.returncode == 42, point, r)
+        check(box.listing() == [row(1, "daily", state)], point, box.listing())
+        if state == "nonterminal":
+            shown = box.ok("session", "show", "1")
+            check(b"note: continue it with: noko session resume 1\n" in shown, shown)
+            resumed = json.loads(box.ok("session", "resume", "1"))
+            check(resumed["terminal"]["cause"] == "succeeded", resumed)
+            check(box.listing() == [row(1, "daily", "completed")], box.listing())
+        else:
+            box.run_named(2)
+
+
+def case_k():
+    """Hand-made entries are listed truthfully and never used."""
+    box = Box("k")
+    box.register()
+    box.ok("run", "daily")
+    empty = private(box.home / RUNS / "5")
+    listed = box.listing()
+    check(listed == [row(5, None, "not_recorded"), row(1, "daily", "completed")], listed)
+    box.run_named(6)
+    check(list(empty.iterdir()) == [], "the hand-made folder changed")
+
+    box = Box("k")
+    box.register()
+    runs = box.home / RUNS
+    private(box.home / APP / "runs")
+    target = private(box.base / "target")
+    (runs / "1").symlink_to(target)
+    (runs / "2").write_bytes(b"synthetic\n")
+    (runs / "2").chmod(0o600)
+    private(runs / "3")
+    (runs / "3").chmod(0o755)
+    private(runs / "4")
+    private(runs / "4" / "0000000000000004")
+    (runs / "4" / "0000000000000004" / "journal").symlink_to(runs / "2")
+    before = tree(box.home)
+    listed = box.listing()
+    check(listed == [row(n, None, "unreadable") for n in (4, 3, 2, 1)], listed)
+    for number in (1, 2, 3, 4):
+        for verb in ("show", "resume"):
+            r = box.exits(1, lambda e: e.startswith(f"noko session: ~/.noko/nokoapp/runs/{number} ".encode()),
+                          "session", verb, str(number))
+            check(b"not recorded" not in r.stderr and b"not_recorded" not in r.stderr, r)
+    check(tree(box.home) == before, "an unsafe entry changed")
+    box.run_named(5)
+
+
+def case_l():
+    """An unknown or deactivated workflow is explained and takes no number."""
+    box = Box("l")
+    box.register(ident="daily")
+    box.exits(1, b'noko: run: there is no workflow "dialy"; registered: daily\n', "run", "dialy")
+    for i in range(24):
+        box.register(ident=f"w{i:02d}")
+    r = box.exits(1, lambda e: e.startswith(b'noko: run: there is no workflow "dialy"; registered: ')
+                  and e.endswith(b" and 5 more\n"), "run", "dialy")
+    check(r.stderr.split(b"registered: ")[1].count(b",") == 19, r.stderr)
+    box.ok("workflow", "deactivate", "daily")
+    box.exits(1, b'noko: run: workflow "daily" is deactivated; turn it on with: noko workflow activate daily\n',
+              "run", "daily")
+    check(box.runs() == [], "a refusal took a number", box.runs())
+
+
+def case_m():
+    """Variables are judged against the stored version before a number is taken."""
+    box = Box("m")
+    box.ok("workflow", "catalog", "init")
+    box.write("param.json", document(PARAM))
+    box.ok("workflow", "catalog", "import", "param", "param.json", "--param", "p=x",
+           "--request", "%032x" % 1, "--reason", "case")
+    box.run_named(1, "param", "--var", "p=x")
+    box.write("vars.json", '{"p":"x"}')
+    box.run_named(2, "param", "--variables-file", "vars.json")
+    mismatch = b'noko: run: the variables do not match what workflow "param" declares\n'
+    box.exits(2, mismatch, "run", "param")
+    box.exits(1, b'noko: run: a variable differs from the value stored with version 1 of "param"\n',
+              "run", "param", "--var", "p=y")
+    check(box.runs() == ["1", "2"], box.runs())
+
+
+def model_line(number, model):
+    return f"noko: run {number} uses model {model}; resume it with the same grant and --model\n".encode()
+
+
+def case_n():
+    """Agents need a grant; the configured or typed model is named once."""
+    box = Box("n")
+    box.register(AGENT)
+    box.exits(1, b'noko: run: workflow "ask" starts agents; allow it with: '
+                 b"--authorize-launch --claude PATH --workdir DIR --home DIR\n", "run", "ask")
+    check(box.runs() == [], "a refusal took a number", box.runs())
+    agent = Agent(box)
+
+    r = box.run("run", "ask", *agent.grant)
+    check(r.returncode == 0 and r.stderr == box.started(1, "ask") + model_line(1, MODEL), r)
+    started = agent.starts()
+    check(len(started) == 1 and started[0]["prompt"] == "ASK:q", started)
+    argv = started[0]["argv"]
+    check(argv[argv.index("--model") + 1] == MODEL, argv)
+    check(argv[argv.index("--permission-mode") + 1] == "bypassPermissions", argv)
+
+    r = box.run("run", "ask", *agent.grant, "--model", "typed-model")
+    check(r.stderr.count(b"uses model") == 1 and model_line(2, "typed-model") in r.stderr, r)
+
+    r = box.run("run", "ask", *agent.grant, binary=DRIVER, RH_CRASH_POINT="create_after_select")
+    check(r.returncode == 42 and r.stderr.count(model_line(3, MODEL)) == 1, r)
+    r = box.run("session", "resume", "3", *agent.grant)
+    check(r.returncode != 0 and r.stdout == b"", r)
+    r = box.run("session", "resume", "3", *agent.grant, "--model", MODEL)
+    check(r.returncode == 0 and json.loads(r.stdout)["terminal"]["cause"] == "succeeded", r)
+
+    # A run without agents prints no model line.
+    box.register()
+    r = box.run("run", "daily")
+    check(r.returncode == 0 and b"uses model" not in r.stderr, r)
+
+
+def case_o():
+    """A live run shows running and another runs meanwhile."""
+    box = Box("o")
+    box.register(AGENT)
+    box.register()
+    agent = Agent(box)
+    (agent.record / "mode").write_text("hold")
+    held = box.spawn(["run", "ask", *agent.grant])
+    try:
+        deadline = time.monotonic() + TIMEOUT
+        while not (agent.starts() and box.listing()[0]["status"] == "running"):
+            check(held.poll() is None and time.monotonic() < deadline, "the held run never showed running")
+            time.sleep(0.1)
+        box.run_named(2)
+        check(box.listing() == [row(2, "daily", "completed"), row(1, "ask", "running")], box.listing())
+        held.send_signal(signal.SIGINT)
+        held.communicate(timeout=TIMEOUT)
+    finally:
+        if held.poll() is None:
+            held.kill()
+            held.wait()
+    check(held.returncode == 130, held.returncode)
+    check(box.listing()[1] == row(1, "ask", "cancelled"), box.listing())
+
+
+def case_p():
+    """Files are still files, and explicit session forms are unchanged."""
+    box = Box("p")
+    box.register()
+    box.write("daily", document(DAILY))
+    check(box.ok("run", "daily.json") == b"q\n", "file")
+    check(box.ok("run", "./daily") == b"q\n", "extensionless file")
+    check(box.runs() == [], "a file run took a number")
+    legacy = "0b9e5a2e-3c1a-4a4a-9b1d-000000000001"
+    box.exits(1, lambda e: b"session store unavailable" in e,
+              "session", "resume", legacy)
+    store = private(box.base / "explicit")
+    box.ok("run", "daily.json", "--store", str(store), "--run-id", "1")
+    listed = json.loads(box.ok("session", "list", "--store", str(store)))
+    check([r["sessionId"] for r in listed] == ["1"], listed)
+
+
+CASES = [case_a, case_b, case_c, case_d, case_e, case_f, case_g, case_h, case_i, case_j, case_k, case_l, case_m,
+         case_n, case_o, case_p]
+
+
+def one(case):
+    letter = case.__name__[-1].upper()
+    try:
+        case()
+    except Exception as error:  # every failure names its case
+        print(f"FAIL case {letter}: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        return False
+    print("ok case", letter, flush=True)
+    return True
+
+
+def main():
+    selected = [c for c in CASES if ONLY is None or c.__name__[-1].upper() == ONLY]
+    check(selected, "no such case", ONLY)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        passed = list(pool.map(one, selected))
+    if not all(passed):
+        sys.exit(1)
+    if ONLY is None:
+        print(f"run defaults CLI checks ok ({len(selected)} cases)")
+
+
+if __name__ == "__main__":
+    main()

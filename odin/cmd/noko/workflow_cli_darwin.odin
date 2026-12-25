@@ -329,12 +329,24 @@ workflow_cli_main :: proc(args: []string) -> int {
 		source, authored = loaded, id
 	}
 
-	root, valid_root := catalog_read_root()
-	if !valid_root {
-		return workflow_cli_say("catalog root unavailable")
+	access, found := catalog_cli_root(.Read)
+	if found == .Absent && request.verb == .List {
+		// An absent default catalog lists like an empty one.
+		return 0 if pdfcli.write_all(.Out, workflowcli.format_list(nil, request.output, a)) else 1
 	}
+	if found != .Ready {
+		if found == .Absent {return workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)}
+		return 1 if access.fallback else workflow_cli_say("catalog root unavailable")
+	}
+	root := access.root
 	defer catalog_close_root(root)
-	owner, open_error := catalog.open(root, .Existing, context.allocator)
+	owner, open_error := catalog_cli_open(access, .Read)
+	if open_error == .Missing && access.fallback {
+		if request.verb == .List {
+			return 0 if pdfcli.write_all(.Out, workflowcli.format_list(nil, request.output, a)) else 1
+		}
+		return workflow_cli_say("noko: workflow: " + NO_WORKFLOW_TEXT)
+	}
 	if open_error != .None {
 		return catalog_exit(open_error)
 	}

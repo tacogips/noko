@@ -425,7 +425,13 @@ def boot_cases():
 
 def usage_cases(store):
     s = ["--store", str(store)]
-    bad = [["list"], ["latest"], ["list", "--store"], ["list", "--store", "relative"], ["list", *s, "--limit"],
+    # Without --store these two read the default run store below HOME
+    # (docs/migration/noko-run-defaults.md). This HOME has none.
+    for verb in ("list", "latest"):
+        got = noko(["session", verb])
+        check(got == (0, "SESSION\tWORKFLOW\tSTATUS\n", ""), f"default store {verb}: {got}")
+        check(not (WORK / "home" / ".noko").exists(), f"default store {verb} created folders")
+    bad = [["list", "--store"], ["list", "--store", "relative"], ["list", *s, "--limit"],
            ["list", *s, "--limit", "65"], ["list", *s, "--limit", "-1"], ["list", *s, "--limit", "+1"],
            ["list", *s, "--limit", "01"], ["list", *s, "--limit", "18446744073709551616"],
            ["list", *s, "--after", "0"], ["list", *s, "--after", "07"], ["list", *s, "--status", "running"],

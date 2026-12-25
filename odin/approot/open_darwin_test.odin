@@ -89,3 +89,84 @@ walk_creates_private_directories_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, mode, u32(0o040755))
 	testing.expect(t, posix.chmod(capp, transmute(posix.mode_t)u16(0o700)) == .OK)
 }
+
+@(private = "file")
+remove_new_tree :: proc(home: string) {
+	for leaf in ([]string{"/.noko/nokoapp/catalog/config", "/.noko/nokoapp/catalog/store", "/.noko/nokoapp/catalog",
+		             "/.noko/nokoapp/runs", "/.noko/nokoapp", "/.noko", ""}) {
+		remove_dir(strings.concatenate({home, leaf}, context.temp_allocator))
+	}
+}
+
+@(test)
+catalog_and_run_areas_are_created_private :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator)
+	for mask in ([]u16{0o777, 0}) {
+		home := fixture(t, "areas")
+		{
+			previous := posix.umask(transmute(posix.mode_t)mask)
+			defer posix.umask(previous)
+			testing.expect_value(t, admit(home, .Catalog_Config, true), Status.Ready)
+			testing.expect_value(t, admit(home, .Catalog_Store, true), Status.Ready)
+			testing.expect_value(t, admit(home, .Runs, true), Status.Ready)
+		}
+		for leaf in ([]string{"/.noko", "/.noko/nokoapp", "/.noko/nokoapp/catalog", "/.noko/nokoapp/catalog/config",
+			             "/.noko/nokoapp/catalog/store", "/.noko/nokoapp/runs"}) {
+			mode, present := mode_of(strings.concatenate({home, leaf}, context.temp_allocator))
+			testing.expectf(t, present && mode == 0o040700, "mask %o %s %o", mask, leaf, mode)
+		}
+		remove_new_tree(home)
+	}
+}
+
+@(test)
+refusals_name_the_folder_and_the_cause :: proc(t: ^testing.T) {
+	home := fixture(t, "why")
+	defer free_all(context.temp_allocator)
+	defer remove_new_tree(home)
+	cpath :: proc(home, leaf: string) -> cstring {
+		return strings.clone_to_cstring(strings.concatenate({home, leaf}, context.temp_allocator), context.temp_allocator)
+	}
+	check :: proc(t: ^testing.T, home: string, part: string, cause: Cause, loc := #caller_location) {
+		fd, status, why := open_explained(home, .Catalog_Store, true)
+		testing.expect_value(t, status, Status.Unsafe, loc = loc)
+		testing.expect_value(t, fd, i32(-1), loc = loc)
+		testing.expect_value(t, why.part, part, loc = loc)
+		testing.expect_value(t, why.cause, cause, loc = loc)
+	}
+	_, ready, zero := open_explained(home, .Runs, false)
+	testing.expect_value(t, ready, Status.Absent)
+	testing.expect_value(t, zero, Refusal{})
+	_, no_home, none := open_explained("", .Runs, true)
+	testing.expect_value(t, no_home, Status.No_Home)
+	testing.expect_value(t, none, Refusal{})
+
+	check(t, "relative", "HOME", .Spelling)
+	check(t, strings.concatenate({home, "/absent"}, context.temp_allocator), "HOME", .Open)
+
+	testing.expect(t, posix.chmod(cpath(home, ""), transmute(posix.mode_t)u16(0o770)) == .OK)
+	check(t, home, "HOME", .Mode)
+	testing.expect(t, posix.chmod(cpath(home, ""), transmute(posix.mode_t)u16(0o700)) == .OK)
+
+	fd := posix.open(cpath(home, "/.noko"), {.CREAT, .WRONLY}, {.IRUSR, .IWUSR})
+	testing.expect(t, fd >= 0)
+	posix.close(fd)
+	check(t, home, ".noko", .Not_Directory)
+	testing.expect(t, posix.unlink(cpath(home, "/.noko")) == .OK)
+
+	testing.expect(t, posix.symlink(cpath(home, ""), cpath(home, "/.noko")) == .OK)
+	check(t, home, ".noko", .Not_Directory)
+	testing.expect(t, posix.unlink(cpath(home, "/.noko")) == .OK)
+
+	testing.expect(t, posix.mkdir(cpath(home, "/.noko"), transmute(posix.mode_t)u16(0o700)) == .OK)
+	testing.expect(t, posix.chmod(cpath(home, "/.noko"), transmute(posix.mode_t)u16(0o755)) == .OK)
+	check(t, home, ".noko", .Mode)
+	// A mode that forbids opening is still reported as a mode problem.
+	testing.expect(t, posix.chmod(cpath(home, "/.noko"), transmute(posix.mode_t)u16(0o000)) == .OK)
+	check(t, home, ".noko", .Mode)
+	testing.expect(t, posix.chmod(cpath(home, "/.noko"), transmute(posix.mode_t)u16(0o700)) == .OK)
+
+	testing.expect_value(t, cause_text(.Mode), "must be private (mode 0700)")
+	testing.expect_value(t, cause_text(.Not_Directory), "is a link or is not a folder")
+	testing.expect_value(t, refusal_of({mode = 0o040755, uid = 0, euid = 501}, true), Cause.Owner)
+}

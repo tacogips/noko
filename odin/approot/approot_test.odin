@@ -19,6 +19,9 @@ locate_joins_only_admitted_homes :: proc(t: ^testing.T) {
 		.App      = "/h/u/.noko/nokoapp",
 		.Profiles = "/h/u/.noko/nokoapp/profiles",
 		.Memory   = "/h/u/.noko/nokoapp/memory",
+		.Catalog_Config = "/h/u/.noko/nokoapp/catalog/config",
+		.Catalog_Store  = "/h/u/.noko/nokoapp/catalog/store",
+		.Runs     = "/h/u/.noko/nokoapp/runs",
 	}
 	for want, area in expected {
 		got, ok := locate("/h/u", area, buf[:])
