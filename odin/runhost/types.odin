@@ -130,6 +130,8 @@ Request :: struct {
 	// Run and resume only. The route selector of command steps.
 	commands:      bool,
 	command_dir:   string, // borrows argv
+	// Run and resume only. The consent of container steps.
+	containers:    bool,
 	// Run only: select the version two contract at creation. Never read on reopen.
 	pause_uncertain: bool,
 	// Reconcile only. Every field is parsed from canonical argv text.
@@ -288,6 +290,14 @@ Command_Detail :: struct {
 	name_len: int,
 }
 
+// Why the engine side of a container step refused: the node and a static word.
+Container_Detail :: struct {
+	set:      bool,
+	node:     [128]u8,
+	node_len: int,
+	reason:   string, // static word
+}
+
 // One unresolved dispatch with the chain digest of its Dispatch frame, which
 // the operator copies into a reconcile command.
 Pending_View :: struct {
@@ -329,6 +339,8 @@ Report :: struct {
 	access:     Access_Detail,
 	// Set with codes secret_missing and secret_invalid.
 	command:    Command_Detail,
+	// Set with code container_unavailable.
+	container:  Container_Detail,
 }
 
 // Named coordinator boundaries a test-only barrier may observe (or, in

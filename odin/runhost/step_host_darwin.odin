@@ -28,6 +28,9 @@ step_worker :: proc(s: ^Session, slot: int, kind: fr.Node_Kind, ticket: fr.Ticke
 	case .Sleep:
 		if !sleep_prepare(s, slot, ticket.step) {return {}, false}
 		return {ctx = s.steps.sleeps[slot], run = sleep_work}, true
+	case .Container:
+		if !container_prepare(s, slot, ticket) {return {}, false}
+		return {ctx = s.container.slots[slot], run = container_work}, true
 	case .Data:
 		if !data_prepare(s, slot, ticket) {return {}, false}
 		return {ctx = s.steps.datas[slot], run = data_work}, true
@@ -64,6 +67,8 @@ step_failure_text :: proc(kind: fr.Node_Kind, evidence: []u8, dst: []u8) -> (n: 
 		// Fixed words only (datastep.render_failure), so it is shown whole.
 		if len(evidence) == 0 || len(evidence) > len(dst) || evidence[0] != '{' {return 0, false}
 		return copy(dst, evidence), true
+	case .Container:
+		return container_failure_text(evidence, dst)
 	}
 	return 0, false
 }

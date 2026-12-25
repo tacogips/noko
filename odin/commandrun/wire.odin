@@ -10,7 +10,7 @@ import "core:mem"
 //   noko to guard: 'R' request, once; 'T' with length 0, stop politely.
 
 MAX_REQUEST :: 1 << 20
-MAX_ARGS    :: 64
+MAX_ARGS    :: 192
 MAX_ENV     :: 32
 MAX_ARG     :: 4096
 MAX_PATH    :: 1023

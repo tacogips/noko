@@ -23,6 +23,7 @@ kind_traits :: proc "contextless" (k: Node_Kind) -> Kind_Traits {
 	case .Command: return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared, limit = MAX_TEXT_BYTES}
 	case .Sleep:   return {recorded = true, versioned = true, repeat = .Always, limit = MAX_TEXT_BYTES}
 	case .Data:    return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Always, limit = MAX_RESULT_BYTES}
+	case .Container: return {input = true, recorded = true, evidence = true, versioned = true, repeat = .Declared, limit = MAX_TEXT_BYTES}
 	}
 	return {}
 }

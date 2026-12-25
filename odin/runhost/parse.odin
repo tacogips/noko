@@ -220,6 +220,25 @@ parse_request :: proc(verb: string, tail: []string) -> (Request, Parse_Kind) {
 			return {}, .Usage
 		}
 	}
+	container_buf: [32]string
+	if op == .Run || op == .Resume {
+		stripped, found, cok := strip_containers(rest, &container_buf)
+		if !cok {
+			return {}, .Usage
+		}
+		if found {
+			// Containers run only in the ordinary durable run.
+			if req.pause_uncertain || req.progress.enabled || req.prompt != {} || req.has_snapshot ||
+			   req.inputs.n_pairs != 0 || req.inputs.n_dependencies != 0 || contains_profile_flag(stripped) {
+				return {}, .Usage
+			}
+			for token in stripped {
+				if token == "--allow-model" {return {}, .Usage}
+			}
+			req.containers = true
+		}
+		rest = stripped
+	}
 	command_buf: [32]string
 	if op == .Run || op == .Resume {
 		stripped, dir, found, cok := strip_commands(rest, &command_buf)

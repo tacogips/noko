@@ -85,6 +85,11 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 			p.nodes[i].repeatable = c.repeatable
 		case .Sleep: p.nodes[i].kind = .Sleep
 		case .Data: p.nodes[i].kind = .Data
+		case .Container:
+			p.nodes[i].kind = .Container
+			c, known := fp.container(source, fp.Node_Index(i))
+			if !known {release_view(&v); return v, .Internal}
+			p.nodes[i].repeatable = c.repeatable
 		}
 	}
 	for i in 0 ..< s.steps {
@@ -151,6 +156,7 @@ make_view :: proc(source: ^fp.Plan, a: mem.Allocator, windows := false) -> (v: V
 	}
 	for row in p.steps[:p.n_steps] {
 		if fr.kind_traits(p.nodes[row.node].kind).versioned {p.versioned += 1}
+		if p.nodes[row.node].kind == .Container {p.containers += 1}
 	}
 	if !put_question(&v, source) {release_view(&v); return v, .Internal}
 	return v, .None

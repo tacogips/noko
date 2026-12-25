@@ -30,6 +30,7 @@ Node_Kind :: enum u8 {
 	Command = 4,
 	Sleep   = 5,
 	Data    = 6,
+	Container = 9,
 }
 
 Succ_Kind :: enum u8 {
@@ -82,6 +83,7 @@ Plan :: struct {
 	entry:    u32,
 	agents:   int, // number of agent steps
 	commands: int, // number of command steps
+	containers: int, // number of container steps
 	versioned: int, // number of steps whose kind needs version 4 records
 	admitted: bool,
 	a:        mem.Allocator,
