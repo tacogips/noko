@@ -7,6 +7,7 @@ import flows_screen "../../appscreens/flows"
 import runs_screen "../../appscreens/runs"
 import timeline_screen "../../appscreens/timeline"
 import settings_screen "../../appscreens/settings"
+import topics_screen "../../appscreens/topics"
 import appshell "../../appshell"
 
 // The registration list, in sidebar order. A new screen adds one line here and
@@ -18,4 +19,5 @@ SCREENS := [?]appshell.Screen {
 	instances_screen.SCREEN,
 	settings_screen.SCREEN,
 	flows_screen.SCREEN,
+	topics_screen.SCREEN,
 }

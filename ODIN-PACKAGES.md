@@ -148,7 +148,10 @@ gate.
 
 `noko-app` is the macOS menu bar app: a status item and a window over the runs of
 the default run store (`docs/migration/noko-app-shell.md`,
-`mise run verify:app-shell`).
+`mise run verify:app-shell`). The Topics screen shows the topics, their board
+tasks and agent tasks, with cancel, pause and resume
+(`odin/appscreens/topics`, `docs/migration/noko-app-topics.md`,
+`mise run verify:app-topics`).
 
 The Instances and Settings screens (`odin/appscreens/instances` and
 `odin/appscreens/settings`, with `appscreens/fence` for stamped click keys,
