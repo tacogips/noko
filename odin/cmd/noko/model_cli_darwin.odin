@@ -102,6 +102,7 @@ model_fail :: proc(reason: string, code: int) -> int {
 }
 
 model_main :: proc(args: []string) -> int {
+	if text, ok := model_help(args); ok {return help_write(text)}
 	if len(args) > 0 && args[0] == "refresh" {return model_refresh_main(args[1:])}
 	if len(args) > 0 && args[0] == "default" {return model_default_main(args[1:])}
 	a, ok := model_parse(args)

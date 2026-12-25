@@ -1,0 +1,318 @@
+"""Checks of `noko help`, the agent guides and the workflow help.
+
+usage: check.py source
+       check.py run NOKO WORK_DIR
+       check.py controls WORK_DIR
+
+source reads files only. run drives a built command offline with an empty private
+HOME and working directory. controls seeds four defects and requires that each
+one is noticed. The expected words are authored here, from the table of
+docs/migration/noko-help.md, not read from the guides.
+"""
+import concurrent.futures
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts"))
+import check_modes
+
+MAIN = ROOT / "odin/cmd/noko/main.odin"
+TEXTS = ROOT / "odin/guides/text"
+LIMIT = 1800
+WORKERS = 3
+
+ACTIONS = """list show register import export update delete activate deactivate checkout create consolidate
+self-improve catalog versions version restore definition inspect usage validate manifest package run
+review-run status cancel resume continue reconcile rerun run-child resume-child cancel-child model manager
+git-finalize serve""".split()
+
+GRAPHQL = """execute document schema session inspect-session workflow-session session-health session-progress
+manager-session send-manager-message replay-communication retry-communication retry-communication-delivery"""
+
+WORDS = {word: actions.split() for word, actions in {
+    "ai": "run quota",
+    "auth": "invite users revoke-user revoke-key",
+    "board": "create move locate unlocate status comment promote list show view link",
+    "cache": "configure put get keys protect reconcile maintain delete prune",
+    "call-step": "",
+    "config": "path show init validate set",
+    "connector": "list create install inspect activate resolve invoke revoke remove upgrade",
+    "doctor": "storage",
+    "document": "detect convert",
+    "drone": "list status monitor answer cancel approve",
+    "environment": "status reload session",
+    "events": "init receive replay deliver ack reconcile occurrence schedules validate emit serve list replies",
+    "gc": "",
+    "gmail": "message messages collect resume digest profile labels thread threads attachment",
+    "google": "auth login accounts status refresh logout revoke",
+    "gql": GRAPHQL,
+    "graphql": GRAPHQL,
+    "hook": "claude codex cursor gemini intake",
+    "instance": "create show list update remove serve reload run executions cancel",
+    "knowledge": "add update show list search attach link find related export read-attachment create edit delete",
+    "loop": "status evidence gates list history stats baseline findings regress diff promote recover start",
+    "memory": "save load search tags related-ids metadata history undo redo show-version restore-version retire-history get put update delete snapshot gc",
+    "mesh": "init peer serve nodes telemetry delegate-policy",
+    "model": "list show refresh default",
+    "node": "list search run install",
+    "package": "init validate list status pack search registry publish install ci update remove checkout sync run temp-run",
+    "pdf": "info pages text outline validate attachments images extract-attachments extract-images",
+    "plugin": "list enable disable log install link unlink uninstall update trust search download action exec config config-dir",
+    "provider": "list show add update refresh remove serve",
+    "research": "ask show close promote",
+    "routine": "create inspect list disable set-status set-overlap-policy complete delete serve",
+    "rrun": "",
+    "run": "",
+    "sandbox": "container list register remove default show",
+    "search": "",
+    "search-index": "rebuild sync status query",
+    "send": "",
+    "serve": "status health overview graphql",
+    "service": "discover serve key issue inspect revoke",
+    "session": "list latest show status logs export monitor events diff family lineage result reconcile prune health handover continue progress rerun resume step-runs",
+    "setup": "container",
+    "specialist": "submit status cancel smoke reconcile execute serve catalog catalog-refresh preview delegate renew run handover release resume retry",
+    "storage": "put get head list delete compact container",
+    "task": "list show run answer decide reconcile bind handover seal handovers awaiting serve head takeover",
+    "topic": "list show activity create set-policy rename reorder pin unpin pause snooze resume settle archive",
+    "tui": "",
+    "version": "",
+    "voice": "listen devices",
+    "web": "fetch feed",
+    "work": "register create retitle move locate unlocate status link unlink comment promote list lanes show tree dependencies depend undepend unblock assign deliver accept reject retry supersede reopen handover-show serve deliverable-record deliverable-list deliverable-verify",
+    "worker": "classify resume cancel inspect",
+    "workflow": " ".join(ACTIONS),
+    "workflow-call": "",
+}.items()}
+
+failures = []
+checked = 0
+
+
+def check(cond, what, detail=""):
+    global checked
+    checked += 1
+    if not cond:
+        failures.append(what)
+        print(f"FAIL: {what} {detail}")
+
+
+def holds_word(text, word):
+    return re.search(rf"(?<![a-z0-9-]){re.escape(word)}(?![a-z0-9-])", text) is not None
+
+
+def code_of(source):
+    return "\n".join(line.split("//", 1)[0] for line in source.splitlines())
+
+
+def dispatch_problems(main_text, texts):
+    """The dispatched words, the expected words and the guide files agree."""
+    code = code_of(main_text)
+    dispatched = {w for w in re.findall(r'args\[1\] == "([^"]+)"', code) if not w.startswith("-")} - {"help"}
+    problems = []
+    for what, other in (("expected words", set(WORDS)), ("guide files", set(texts) - {"noko"})):
+        for word in sorted(dispatched - other):
+            problems.append(f"dispatched {word} is missing from the {what}")
+        for word in sorted(other - dispatched):
+            problems.append(f"{word} of the {what} is not dispatched")
+    for condition in re.findall(r"\bif\b([^{]*)\{", code):
+        if 'args[1] == "workflow"' in condition:
+            for action in re.findall(r'args\[2\] == "([^"]+)"', condition):
+                if action not in ACTIONS:
+                    problems.append(f"workflow action {action} is unknown here")
+    return problems
+
+
+def word_problems(texts):
+    return [f"{word} {action}" for word, actions in WORDS.items() for action in actions
+            if not holds_word(texts.get(word, ""), action)]
+
+
+def guide_texts():
+    return {path.stem: path.read_text() for path in TEXTS.glob("*.md")}
+
+
+def source():
+    texts = guide_texts()
+    problems = dispatch_problems(MAIN.read_text(), texts)
+    check(not problems, "main.odin, the words and the guide files agree", problems)
+    missing = word_problems(texts)
+    check(not missing, "every expected word is in its guide", missing)
+
+
+def private_dir(parent, name):
+    path = pathlib.Path(tempfile.mkdtemp(prefix=f"{name}-", dir=parent))
+    os.chmod(path, 0o700)
+    return path
+
+
+def run(noko, work):
+    noko = str(pathlib.Path(noko).resolve())
+    work = pathlib.Path(work).resolve()
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    home, cwd = private_dir(work, "home"), private_dir(work, "cwd")
+    # Refused options may still make an action look at HOME, so they get their own.
+    probe_home, probe_cwd = private_dir(work, "probe-home"), private_dir(work, "probe-cwd")
+    texts = guide_texts()
+
+    def call(*args, probe=False, **kw):
+        kw.setdefault("stdout", subprocess.PIPE)
+        return subprocess.run([noko, *args], stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=LIMIT,
+                              env={"PATH": "/usr/bin:/bin", "HOME": str(probe_home if probe else home)},
+                              cwd=probe_cwd if probe else cwd, **kw)
+
+    def shown(result):
+        return f"exit={result.returncode} out={result.stdout[:200]!r} err={result.stderr[:200]!r}"
+
+    def guide(word):
+        return call("help", word), call(word, "--skill")
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        for word, (by_help, by_skill) in zip(WORDS, pool.map(guide, WORDS)):
+            head = f"---\nname: noko-{word}\ndescription: ".encode()
+            check(by_help.returncode == 0 and by_help.stderr == b"" and by_help.stdout.startswith(head)
+                  and by_help.stdout.endswith(texts[word].encode()), f"help {word}", shown(by_help))
+            check((by_skill.returncode, by_skill.stdout, by_skill.stderr) ==
+                  (0, by_help.stdout, b""), f"{word} --skill equals help {word}", shown(by_skill))
+
+    root = call("help")
+    check(root.returncode == 0 and root.stderr == b"" and root.stdout.startswith(b"---\nname: noko\n"),
+          "help", shown(root))
+    for args in (("help", "--help"), ("help", "-h"), ("--skill",)):
+        other = call(*args)
+        check((other.returncode, other.stdout, other.stderr) == (0, root.stdout, b""), f"{args} equals help", shown(other))
+    for word in WORDS:
+        check(f"\n- `{word}`: ".encode() in root.stdout, f"root lists {word}")
+
+    for args in (("help", "nosuch-canary"), ("help", "a", "b")):
+        result = call(*args)
+        check(result.returncode == 2 and result.stdout == b"" and result.stderr.count(b"\n") == 1
+              and result.stderr.endswith(b"\n") and b"canary" not in result.stderr, f"refused {args}", shown(result))
+
+    forms = set()
+    for text in texts.values():
+        for tail in re.findall(r"(?<![\w-])noko((?: [a-z-]+)+? --help)(?![\w-])", text):
+            forms.add(tuple(tail.split()))
+    check(len(forms) >= 20, "at least 20 help forms are named", len(forms))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        ordered = sorted(forms)
+        for form, result in zip(ordered, pool.map(lambda f: call(*f), ordered)):
+            check(result.returncode == 0 and result.stdout != b"", f"noko {' '.join(form)}", shown(result))
+
+    long_help, short_help = call("workflow", "--help"), call("workflow", "-h")
+    check(long_help.returncode == 0 and long_help.stderr == b"", "workflow --help", shown(long_help))
+    check((short_help.returncode, short_help.stdout, short_help.stderr) == (0, long_help.stdout, b""),
+          "workflow -h equals --help", shown(short_help))
+    missing = [name for name in ACTIONS if f"\n  {name} ".encode() not in long_help.stdout]
+    check(not missing, "workflow help names every action", missing)
+
+    # Each listed action has an owner: only the last fallback prints this exact line.
+    fallback = b"noko: workflow: usage\n"
+    control = call("workflow", "nosuch", "--no-such-option", probe=True)
+    check(control.returncode == 2 and control.stderr == fallback, "control: an unknown action falls back", shown(control))
+    second = {"package": ["list"], "manifest": ["validate"]}
+    for name in ACTIONS:
+        # The owners of these print the same line as the fallback.
+        if name in ("inspect", "validate", "run", "review-run"):
+            continue
+        result = call("workflow", name, *second.get(name, []), "--no-such-option", probe=True)
+        check(result.stderr != fallback, f"workflow {name} has an owner", shown(result))
+    for name in ("run", "review-run"):
+        result = call("workflow", name, "--help")
+        check(result.returncode == 0 and f"noko workflow {name} ".encode() in result.stdout,
+              f"workflow {name} has an owner", shown(result))
+
+    for args in (("--help",), ("-h",), ("list", "--help"), ("refresh", "--help"), ("default", "set", "-h")):
+        result = call("model", *args)
+        check(result.returncode == 0 and result.stderr == b"" and result.stdout.startswith(b"usage: noko model"),
+              f"model help {args}", shown(result))
+    result = call("model", "nosuch", "--help")
+    check(result.returncode == 2 and result.stdout == b"", "model nosuch --help is usage", shown(result))
+
+    result = call("workflow", "show", "--skill")
+    check(result.returncode == 2 and result.stdout == b"", "a deeper --skill stays data", shown(result))
+
+    read, write = os.pipe()
+    os.close(read)
+    try:
+        broken = call("help", "workflow", stdout=write)
+    finally:
+        os.close(write)
+    check(broken.returncode == 1, "a closed stdout is a reported failure, not a signal", broken.returncode)
+
+    for directory in (home, cwd):
+        check(not list(directory.iterdir()), "help wrote nothing", sorted(p.name for p in directory.iterdir()))
+
+
+def controls(work):
+    work = pathlib.Path(work).resolve()
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+    def build(mutant, names):
+        out = work / f"guides-{mutant or 'clean'}"
+        argv = ["odin", "test", "odin/guides", "-vet", check_modes.tool(),
+                "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", f"-define:ODIN_TEST_NAMES={names}",
+                f"-out:{out}"]
+        if mutant:
+            # odin test removes -out: after its run unless told to keep it; the seeded run needs it.
+            argv.extend(["-keep-executable", f"-define:GUIDES_MUTANT={mutant}"])
+        result = subprocess.run(argv, cwd=ROOT, capture_output=True, text=True, timeout=LIMIT)
+        return out, result
+
+    # The runner exits 0 when no name matches, so every run must also report its test count.
+    def ran(output, count):
+        return f"Finished {count} test{'' if count == 1 else 's'} in" in output
+
+    # Seeded defect, the test that must fail, the test that must still pass.
+    mutants = (("skill_anywhere", "guides.skill_is_exact", "guides.help_words_route"),
+               ("publish_short", "guides.render_refuses_one_byte_short", "guides.render_writes_front_matter"))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=WORKERS) as pool:
+        clean = pool.submit(build, "", ",".join(name for row in mutants for name in row[1:]))
+        built = [pool.submit(build, mutant, passing) for mutant, _, passing in mutants]
+        _, result = clean.result()
+        output = result.stdout + result.stderr
+        check(result.returncode == 0 and ran(output, 4), "clean run of the four named tests", output)
+        for (mutant, failing, passing), future in zip(mutants, built):
+            binary, result = future.result()
+            output = result.stdout + result.stderr
+            check(result.returncode == 0 and ran(output, 1), f"{mutant}: {passing} still passes", output)
+            if not binary.exists():
+                check(False, f"{mutant}: the test binary was built")
+                continue
+            seeded = subprocess.run([str(binary), f"-tests:{failing}"], cwd=ROOT, capture_output=True,
+                                    text=True, timeout=LIMIT)
+            output = seeded.stdout + seeded.stderr
+            check(seeded.returncode != 0 and failing.split(".")[1] in output and ran(output, 1),
+                  f"{mutant}: {failing} fails", output)
+
+    main_text, texts = MAIN.read_text(), guide_texts()
+    check(not dispatch_problems(main_text, texts), "the unchanged main.odin agrees")
+    seeded = main_text + '\n\tif len(args) >= 2 && args[1] == "zzcommand" {}\n'
+    problems = dispatch_problems(seeded, texts)
+    check(any("zzcommand" in problem for problem in problems), "new_command is noticed", problems)
+
+    check(not word_problems(texts), "the unchanged guides hold every word")
+    lost = dict(texts, session=re.sub(r"(?<![a-z0-9-])lineage(?![a-z0-9-])", "x", texts["session"]))
+    check(word_problems(lost) == ["session lineage"], "lost_action is noticed", word_problems(lost))
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["source"]:
+        source()
+    elif len(args) == 3 and args[0] == "run":
+        run(args[1], args[2])
+    elif len(args) == 2 and args[0] == "controls":
+        controls(args[1])
+    else:
+        sys.exit("usage: check.py source | run NOKO WORK_DIR | controls WORK_DIR")
+    print(f"checked={checked} failures={len(failures)}")
+    sys.exit(1 if failures else 0)
+
+
+main()

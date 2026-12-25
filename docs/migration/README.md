@@ -138,6 +138,16 @@ The [registry check](../../odin/operator/tests/check.py) covers root discovery.
 It does not prove that every subcommand routed by
 [`main.odin`](../../odin/cmd/noko/main.odin) is listed.
 
+### Command help and agent guides
+
+`noko help COMMAND` and `noko COMMAND --skill` print an embedded guide for each
+top-level command, and `noko model --help` and `noko workflow --help` print their
+whole grammar ([design](noko-help.md)). The code is written and type-checked but
+not yet built or tested. The guides describe this binary's commands. They do not
+restore the Rust skills of integrations that are not ported. `research`,
+`plugin`, `sandbox`, `mesh` and `gmail` still have no `--help` of their own, and
+`package`, `node`, `session` and `setup` lack it only for the bare word.
+
 ### Offline checks and live access
 
 Help, validation, store reads, tests with fake providers and offline quota

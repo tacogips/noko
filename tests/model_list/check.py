@@ -305,7 +305,7 @@ def anonymous(env, want):
 def grammar(env):
     pair = env.loc("dev")
     bad = [
-        [], ["--help"], ["lists"], ["--output", "json", "list"], ["list", CANARY], ["show"], ["show", "a", "b"],
+        [], ["lists"], ["--output", "json", "list"], ["list", CANARY], ["show"], ["show", "a", "b"],
         ["list", "--scope", "local"], ["list", "--all-remotes"], ["list", "--remote", "local"], ["list", "--host", CANARY],
         ["list", "--id", CANARY], ["show", "a", "--provider", "codex"], ["list", "--driver", "codex"],
         ["list", "--custom-model", CANARY], ["list", "--clear-custom-models"], ["list", "-o", "json"], ["list", "--"],
@@ -318,6 +318,10 @@ def grammar(env):
         ["show", "a", "--output", "json", "--output", "text"], ["show", "a", "--actor", "local"],
         ["show", "a", "--scope", "local"], ["show", "a", "--all-remotes"], ["show", "--", "a"], ["show", "-x"],
     ]
+    for args in (["--help"], ["-h"], ["list", "--help"], ["refresh", "--help"], ["default", "set", "-h"]):
+        result = env.raw("model", *args)
+        check(result.returncode == 0 and result.stderr == "" and result.stdout.startswith("usage: noko model"),
+              f"help {args}", f"{result.returncode} {result.stderr!r}")
     for args in bad:
         result = env.raw("model", *args)
         check(result.returncode == 2 and result.stdout == "" and result.stderr.startswith("noko: error: usage")

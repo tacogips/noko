@@ -33,6 +33,7 @@ def check(cond, what):
 HEADER = (
     "noko: shipped operations (noko --help | noko -h)\n"
     "Every command also has its own help where listed; help never reads files, starts agents or writes.\n"
+    "noko help prints a short guide per command for agents: noko help COMMAND.\n"
     "Listing a command grants nothing: launches and writes need the explicit options shown.\n"
     "\n"
     "key:\n"

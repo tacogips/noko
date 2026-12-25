@@ -24,7 +24,7 @@ SERVICE_SERVE_BACKSTOP_SECONDS :: 6
 @(rodata)
 SERVICE_RESERVED := [?]string {
 	"ai", "auth", "board", "cache", "call-step", "config", "connector", "doctor", "document", "drone",
-	"environment", "events", "gc", "gmail", "google", "gql", "graphql", "hook", "instance", "knowledge", "loop",
+	"environment", "events", "gc", "gmail", "google", "gql", "graphql", "help", "hook", "instance", "knowledge", "loop",
 	"memory", "mesh", "model", "node", "package", "pdf", "plugin", "provider", "quota", "research",
 	"routine", "rrun", "run", "sandbox", "search", "search-index", "send", "serve", "service", "session",
 	"setup", "specialist", "storage", "task", "topic", "tui", "version", "voice", "web", "work", "worker",

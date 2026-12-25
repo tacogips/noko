@@ -63,3 +63,11 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+## Agent guides
+
+`odin/guides` holds the texts of `noko help`, one guide per top-level command of
+`cmd/noko`, the request decision and the rendering. It imports nothing, so the
+operator registry and its consumers do not carry the texts. A new top-level
+command adds a guide file, a table row and its words in
+`tests/help_guides/check.py`. Run `mise run verify:help-guides`.

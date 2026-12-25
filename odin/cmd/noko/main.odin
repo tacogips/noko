@@ -268,6 +268,10 @@ main :: proc() {
 	if len(args) == 2 && (args[1] == "--help" || args[1] == "-h") {
 		os.exit(root_help())
 	}
+	// Embedded agent guides: `help [COMMAND]`, `--skill` and `COMMAND --skill` only.
+	if len(args) >= 2 && (args[1] == "help" || args[len(args) - 1] == "--skill") {
+		if code, handled := guide_main(args[1:]); handled { os.exit(code) }
+	}
 	// Launch commands that leave the model unnamed get the configured one here,
 	// so parsers, grants and drivers see one explicit model.
 	when ODIN_OS == .Darwin {
