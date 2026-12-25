@@ -47,7 +47,7 @@ A script printed a marker before its first change. A failure before the marker w
 | An alarm write read the list in a first process | One process | The list could change between the two |
 | `alarms` on another tab of Clock gave an empty list | `APP_UNAVAILABLE` with an instruction | "No alarms" would be false |
 | Two alarms could get the same label | `CONFLICT` | Labels are the only identifier, so neither could be changed later |
-| An alarm write succeeded once the button was pressed | It succeeds when the list shows the result | The sheet can refuse a time |
+| An alarm write succeeded once the button was pressed | It succeeds when the list shows the result, for create and update the label with the requested time | The sheet can refuse a time |
 | Notification helper app for post, list, dismiss and settings | `notifications post` through `osascript`; the others are left open | See section 10 |
 
 ## 3. Commands and output
@@ -253,7 +253,7 @@ Additions to `world.js`, without changing what the reader's cases see:
 - Events and reminders also have `calendar: {allowsContentModifications}` (false when the world's calendar has `fixed`), `hasRecurrenceRules` (from `repeats`) and `isDetached`. Two world events may share an id. `eventWithIdentifier` and `calendarItemWithIdentifier` return the first match or a nil object.
 - The store has `defaultCalendarForNewEvents`, `defaultCalendarForNewReminders` (nil when the world says `no_default`) and the four save and remove methods. A saved new item gets the id `new`.
 - Notes: `attachments`, a `body` and the mail properties `readStatus` and `flaggedStatus` whose getter returns a function and whose setter logs. `Note`, `Folder`, `push`, `move` and `delete` on the app and collections. Mailboxes get `exists`.
-- `Application.currentApplication()` with `displayNotification`. `Application('System Events')` with one Clock process built from `world.clock = {running, tab, alarms}`; groups have `whose`, the sheet appears after `Add Alarm` or `Edit`, and `Save` changes the list unless `world.clock.stuck`.
+- `Application.currentApplication()` with `displayNotification`. `Application('System Events')` with one Clock process built from `world.clock = {running, tab, alarms}`; groups have `whose`, the sheet appears after `Add Alarm` or `Edit`, and `Save` changes the list unless `world.clock.stuck`; `keeps_time` closes the sheet without the new time and `slow` applies the change after that many delays.
 - `world.fail = {kind, number}` throws that error number right after that write was logged.
 
 | Case | What it shows |
@@ -267,7 +267,7 @@ Additions to `world.js`, without changing what the reader's cases see:
 | `notification` | One `displayNotification` with title and body |
 | `alarms` | List, create, update, toggle, delete with the returned row. Toggle to the present state writes nothing. Two equal labels, an existing new label, no accessibility permission |
 | `clock_tab` | Another tab, no window and no running Clock: `APP_UNAVAILABLE`, for `list` too |
-| `outcome` | Notes with -600 at the start: `not_dispatched`. `world.fail` with -1712 on `push`: `APPLE_EVENT_TIMEOUT`, `unknown`. A stuck Clock sheet: `unknown`. A sleeping child with a ten-second limit: `TIMEOUT`, `unknown`, and the child is gone. Exit 1: `unknown`. A missing program: `not_dispatched`. One process record per command |
+| `outcome` | Notes with -600 at the start: `not_dispatched`. `world.fail` with -1712 on `push`: `APPLE_EVENT_TIMEOUT`, `unknown`. A stuck Clock sheet: `unknown`. A time that Save did not take: `unknown` after one Save, and a delayed one is returned. A sleeping child with a ten-second limit: `TIMEOUT`, `unknown`, and the child is gone. Exit 1: `unknown`. A missing program: `not_dispatched`. One process record per command |
 | `injection` | The body `"}; Application("Mail"); const rest = {"x":"` arrives unchanged, and `EVENT app Mail` is not in the log; that check comes first. `body` is the last key, so unescaped it would be a valid program |
 | `body_file` | 1,048,576 bytes are accepted. One more, a missing file, a folder, a FIFO and invalid UTF-8 are refused without a process |
 | `shipped` | The real `noko apple` only with arguments that stop before a process: `--help` names `alarms create`; `calendar delete`, `notes create` without a body, and `notes replace --id n --body-file` with a missing file exit 2. HOME stays empty. Never pass a complete valid command here |
@@ -276,7 +276,7 @@ Only `injection` may use a double quote in its text, and only `outcome` may expe
 
 ### 7.3 Mutation controls
 
-`tests/apple_write/mutants.py` follows the reader's: one driver per `APPLE_MUTANT`, a clean run before and after, exactly the named case fails, `shipped` is left out.
+`tests/apple_write/mutants.py` follows the reader's: one driver per `APPLE_MUTANT`, a clean run before and after, exactly the named case fails, `shipped` is left out. The run is `tests/apple_read/mutation.py`.
 
 | Mutant | Fails |
 | --- | --- |
@@ -314,7 +314,7 @@ done
 odin build tests/apple_read/driver -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 ```
 

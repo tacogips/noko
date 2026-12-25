@@ -132,6 +132,35 @@ pins_match_the_immutable_table :: proc(t: ^testing.T) {
 }
 
 @(test)
+one_listing_hashes_each_shared_source_once :: proc(t: ^testing.T) {
+	// The first route's first release gets an expected digest with one changed hex digit.
+	victim, _ := catalog.registration_at(0)
+	expected, found := locked_pin(victim.id, victim.release)
+	if !testing.expect(t, found, "no locked pin") {return}
+	right := hex_of(expected)
+	wrong := fmt.tprintf("%s%s", "1" if right[:1] == "0" else "0", right[1:])
+	lock, _ := strings.replace(PINS_LOCK, right, wrong, 1, context.temp_allocator)
+	testing.expect(t, lock != PINS_LOCK)
+
+	cache: Pin_Cache
+	bad: Pin_Cache
+	for i in 0 ..< catalog.REG_COUNT {
+		r, _ := catalog.registration_at(i)
+		// The uncached public path is the oracle.
+		computed, ok := computed_pin(r.id, r.release)
+		testing.expect(t, ok)
+		_, why := verified_pin(r.id, r.release)
+		pin, verified := listed_pin(r, PINS_LOCK, &cache)
+		testing.expectf(t, pin == computed && verified == (why == .None), "row %d differs", i)
+		pin, verified = listed_pin(r, lock, &bad)
+		testing.expectf(t, pin == computed, "row %d: the expected digest changed the computed pin", i)
+		testing.expectf(t, verified == (why == .None && i != 0), "row %d: verified %v", i, verified)
+	}
+	testing.expect_value(t, cache.adapter_hashes, 2)
+	testing.expect_value(t, cache.impl_hashes, 2)
+}
+
+@(test)
 registrations_are_closed :: proc(t: ^testing.T) {
 	testing.expect_value(t, catalog.REG_COUNT, 6)
 	for id in ([]string{catalog.ID_DETECT, catalog.ID_CONVERT, catalog.ID_PDF_INFO}) {

@@ -459,11 +459,11 @@ parse_arguments :: proc(args: []string, now: i64, allocator: mem.Allocator) -> (
 parse_time :: proc(s: string) -> (ms: i64, ok: bool)
 ```
 
-**Arguments.** Two command words select a row of a table `[Operation]struct {area, verb: string, allowed, required: bit_set[Flag], timeout: time.Duration, output: int}`. An unknown word, an unknown, repeated or not allowed flag, a missing value or a missing required flag is a problem. `notes get`, `mail get` use `MAX_CONTENT_OUTPUT`, all others `MAX_OUTPUT`. `notes search` and `mail get` use `SEARCH_TIMEOUT`, the request `REQUEST_TIMEOUT`, all others `LIST_TIMEOUT`. `mail get --id` is 1 to 15 digits. After the flags: resolve the window, then read the cursor, then parse the mailbox identifier.
+**Arguments.** Two command words select a row of a table `[Operation]struct {area, verb: string, allowed, required: bit_set[Flag], timeout: time.Duration, output: int}`. An unknown word, an unknown, repeated or not allowed flag, a missing value or a missing required flag is a problem. `notes get`, `mail get` use `MAX_CONTENT_OUTPUT`, all others `MAX_OUTPUT`. `notes search` and `mail get` use `SEARCH_TIMEOUT`, the request `REQUEST_TIMEOUT`, all others `LIST_TIMEOUT`. `mail get --id` is 1 to 15 digits. After the flags: parse the typed bounds, read the cursor, resolve and judge the window, then parse the mailbox identifier.
 
 **Time.** `YYYY-MM-DDThh:mm:ss`, an optional fraction of 1 to 9 digits, then `Z` or `+hh:mm`/`-hh:mm` (hour at most 23, minute at most 59). `t`, `z` are accepted. Copy the first 19 bytes and the zone into a 25-byte buffer and call `time.rfc3339_to_time_and_offset`, whose own fraction reader takes two digits only; require that it consumed everything. The result is `(seconds - offset * 60) * 1000` plus the first three fraction digits, padded with zeros.
 
-**Window.** For events, a missing start is `(now - 365*86400)*1000` and a missing end `(now + 365*86400)*1000`. `start > end` is a problem for both lists. For events, `end - start > MAX_RANGE_MS` is a problem (`Choose at most 1460 days.`). Equal bounds are allowed.
+**Window.** For events on a first page, a missing start is `(now - 365*86400)*1000` and a missing end `(now + 365*86400)*1000`; with `--after` the window is the cursor's, applied before the range is judged. `start > end` is a problem for both lists. For events, `end - start > MAX_RANGE_MS` is a problem (`Choose at most 1460 days.`). Equal bounds are allowed.
 
 **Cursor.** The text is `1:START:END:OFFSET:CHECK` in unpadded base64url. START and END are the window for events and 0 otherwise. CHECK is the first 24 lower-case hexadecimal digits of the SHA-256 of
 
@@ -486,7 +486,11 @@ Reply :: struct($T: typeid) {ok: bool, reason: string, number: i64, value: T}
 Page_Reply :: struct($T: typeid) {items: []T, more: bool}
 ```
 
-A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `permission` is `Permission` with the EventKit state in `number`; `changed`, `too_large`, `not_found`, `timeout` and `native` map by name; `event` maps by number as in section 2; anything else is `Native`. `Run_Status` maps as `Launch` to `App`, `Unsupported` to `Platform`, `Failed` to `Native`, others by name. `APPLE_MUTANT=denied_as_empty` turns `permission` into an empty page or array.
+A parse error is `Native` (`Memory` for an allocation error). With `ok` false: `permission` is `Permission` with the EventKit state in `number`; `changed`, `too_large`, `not_found`, `timeout` and `native` map by name; `event` maps by number as in section 2; anything else is `Native`. `Run_Status` maps as `Setup` (the pipes or their flags could not be prepared, so nothing was started) to `Native` and not dispatched, `Launch` to `App`, `Unsupported` to `Platform`, `Failed` to `Native`, others by name. `APPLE_MUTANT=denied_as_empty` turns `permission` into an empty page or array.
+
+**Snippet.** At most 40 UTF-16 units on each side of the hit; an edge that would cut a surrogate pair moves inward.
+
+**Output.** `run` reserves room for one failure line before anything runs and reports a refusal of help or of the success line in that room. When not even that room exists nothing is appended or started, and the exit status is 5 with `output failed`.
 
 **Next cursor.** Only when `more` is true and `items` is not empty: OFFSET is `offset + len(items)`. More than `first` items is `Native`. The sum is at most 1,000,000,100; when it is above 1,000,000,000, the answer is `Too_Large`.
 
@@ -676,12 +680,7 @@ const notes = Application('Notes').notes;
 const ids = notes.id(), bodies = notes.body();
 same(ids, bodies);
 const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
-return page(ids.filter((_, i) => found(bodies[i]) >= 0), id => own(() => {
-  const note = notes.byId(id), body = note.body(), at = found(body);
-  if (at < 0) refuse('changed');
-  return {id: str(id), name: str(note.name()),
-    snippet: body.slice(Math.max(0, at - 40), at + input.query.length + 40)};
-}));
+// Matching stops at the first hit behind the page; scripts.odin has the text.
 `
 
 @(private)
@@ -930,7 +929,7 @@ It runs the script with `/System/Library/Frameworks/JavaScriptCore.framework/Ver
 
 ### 7.3 Mutation controls
 
-`mutants.py` builds the driver once per value of `APPLE_MUTANT` and expects exactly the named case to fail. A clean run comes before and after. `shipped` takes no define and is left out.
+`mutants.py` builds the driver once per value of `APPLE_MUTANT`, takes the clean driver the task has just built (or builds it when run alone), runs at most two builds at once and expects exactly the named case to fail. A clean run comes before and after. `shipped` takes no define and is left out.
 
 | Mutant | Fails |
 | --- | --- |
@@ -967,7 +966,7 @@ done
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 ```
 

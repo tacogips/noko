@@ -16,7 +16,18 @@
     if (world.fail && world.fail.kind === kind) throw {errorNumber: world.fail.number};
   };
 
-  globalThis.delay = () => {};
+  // A Save that Clock has not applied yet is applied on a later delay.
+  let pendingAlarm = null;
+  globalThis.delay = () => {
+    if (pendingAlarm && --pendingAlarm.ticks === 0) { pendingAlarm.apply(); pendingAlarm = null; }
+  };
+  // With world.count_bodies, each body taken from the bulk answer is noted.
+  const counted = values => new Proxy(values, {
+    get: (list, p) => {
+      if (typeof p === 'string' && /^[0-9]+$/.test(p)) note('candidate ' + p);
+      return list[p];
+    },
+  });
   globalThis.ObjC = {import: () => {}, unwrap: x => x, block: (result, args, f) => f};
 
   const state = Object.assign({'0': 3, '1': 3}, world.state);
@@ -125,13 +136,14 @@
         if (p === 'byName') return name => items.find(x => x.name() === name) || missing();
         return () => {
           const values = items.map(x => x[p]());
-          if (!world.swap || items.length < 2 || items[0].kind !== 'note') return values;
+          const given = () => world.count_bodies && p === 'body' ? counted(values) : values;
+          if (!world.swap || items.length < 2 || items[0].kind !== 'note') return given();
           if (p === 'id') reordered = true;
           else if (reordered) {
             [values[0], values[1]] = [values[1], values[0]];
             if (world.swap === 'once') reordered = false;
           }
-          return values;
+          return given();
         };
       },
     });
@@ -226,9 +238,15 @@
           if (name !== 'Save') return;
           write('save_alarm', {old: editing ? editing.label : null, label: typed.Label, time: typed.Time});
           if (clock.stuck) return;
-          if (editing) Object.assign(editing, {label: typed.Label, time: typed.Time});
-          else alarms.push({label: typed.Label, time: typed.Time, enabled: true});
+          // clock.keeps_time: the sheet closes and the edited time is not taken.
+          // clock.slow: the change shows only after that many delays.
+          const apply = () => {
+            if (editing) Object.assign(editing, {label: typed.Label, time: clock.keeps_time ? editing.time : typed.Time});
+            else alarms.push({label: typed.Label, time: typed.Time, enabled: true});
+          };
           sheet = null;
+          if (clock.slow) pendingAlarm = {ticks: clock.slow, apply: apply};
+          else apply();
         }})},
       };
     };

@@ -303,7 +303,13 @@ const fill = () => {
   sheet.textFields.byName('Label').value = input.label;
   sheet.textFields.byName('Time').value = input.time;
   sheet.buttons.byName('Save').click();
-  settled(() => win.sheets.length === 0 && named(input.label).length === 1);
+  // A sheet that closes does not prove that the time was taken: an alarm with
+  // the label is confirmed only when it also shows the requested time.
+  settled(() => {
+    if (win.sheets.length > 0) return false;
+    const found = named(input.label);
+    return found.length === 1 && alarm(found[0]).time === input.time;
+  });
   return alarm(only(input.label));
 };
 `

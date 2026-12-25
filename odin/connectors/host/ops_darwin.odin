@@ -176,7 +176,8 @@ Prepared :: struct {
 	now:     u64, // the trusted time this was prepared at
 }
 
-prepared_release :: proc(p: ^Prepared) {
+// `a` keeps the earlier call form; see snapshot_release.
+prepared_release :: proc(p: ^Prepared, a: runtime.Allocator = {}) {
 	snapshot_release(&p.snap)
 }
 
@@ -295,7 +296,8 @@ Invocation :: struct {
 	alloc:    runtime.Allocator, // owner's
 }
 
-invocation_release :: proc(i: ^Invocation) {
+// `a` keeps the earlier call form; see snapshot_release.
+invocation_release :: proc(i: ^Invocation, a: runtime.Allocator = {}) {
 	if i.owner != nil {delete(i.owner, i.alloc)}
 	i^ = {}
 }

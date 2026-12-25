@@ -122,6 +122,7 @@ outcomes :: proc(t: ^testing.T) {
 		{`{}`, .Ok, "NATIVE_FAILURE", 6, false},
 		{`{"ok":true,"value":`, .Ok, "NATIVE_FAILURE", 6, false},
 		{"", .Launch, "APP_UNAVAILABLE", 5, true},
+		{"", .Setup, "NATIVE_FAILURE", 6, true},
 		{"", .Unsupported, "PLATFORM_UNAVAILABLE", 5, true},
 		{"", .Failed, "NATIVE_FAILURE", 6, false},
 		{"", .Timeout, "TIMEOUT", 6, false},
@@ -308,8 +309,48 @@ change_permissions :: proc(t: ^testing.T) {
 	}
 }
 
+// The caller's builder, on an allocator of its own that stops growing it: a whole
+// failure line with the right outcome behind what was there, or no line at all.
+@(private = "file")
+refused_output :: proc(t: ^testing.T) {
+	PREFIX :: "kept\n"
+	for row in STATUS_ROWS {
+		testing.expect(t, len(row.code) + len(row.message) + len(MAYBE_AFTER_DIALOG) + 80 <= FAILURE_ROOM)
+	}
+	title := strings.repeat("a", 2 * FAILURE_ROOM, context.temp_allocator)
+	big := strings.concatenate({`{"id":"e","title":"`, title, `","start":"s","end":"f","all_day":false}`}, context.temp_allocator)
+	create := []string{"calendar", "create", "--title", "t", "--start", "2026-03-01T00:00:00Z", "--end", "2026-03-01T01:00:00Z"}
+	Row :: struct {
+		args:        []string,
+		fail_at:     int, // the first growth of the output that is refused
+		code, calls: int,
+		line:        string, // behind PREFIX
+	}
+	for row in ([]Row {
+		{create, 1, OUTPUT_FAILED, 0, ""},
+		{{"--help"}, 2, 1, 0, `{"ok":false,"code":"INTERNAL_ERROR","message":"Not enough memory."}` + "\n"},
+		{{"--help"}, max(int), 0, 0, HELP},
+		// The one change ran and its success line has no room: unknown, never retried.
+		{create, 2, 1, 1, `{"ok":false,"code":"INTERNAL_ERROR","message":"The change may have been made. Look before you repeat it.","write_outcome":"unknown"}` + "\n"},
+	}) {
+		f := ok_fake(big)
+		system := fake_system(&f)
+		growth := Flaky{context.allocator, 0, max(int)}
+		out := strings.Builder{buf = make([dynamic]u8, 0, 0, mem.Allocator{flaky_proc, &growth})}
+		defer strings.builder_destroy(&out)
+		strings.write_string(&out, PREFIX)
+		growth.calls, growth.fail_at = 0, row.fail_at
+		code := run(&system, row.args, &out)
+		testing.expectf(t, code == row.code, "%v at %d: exit %d", row.args[0], row.fail_at, code)
+		testing.expect_value(t, strings.to_string(out), strings.concatenate({PREFIX, row.line}, context.temp_allocator))
+		testing.expect_value(t, f.calls, row.calls)
+	}
+}
+
 @(test)
 change_memory :: proc(t: ^testing.T) {
+	refused_output(t)
+	when ODIN_OS == .Darwin {setup_refusals(t)}
 	args := []string{"calendar", "create", "--title", "é", "--start", "2026-03-01T00:00:00Z", "--end", "2026-03-01T01:00:00Z"}
 	// Not the temporary allocator, for the reason given in the reader's test.
 	arena: virtual.Arena

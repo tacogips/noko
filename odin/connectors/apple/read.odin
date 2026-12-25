@@ -177,6 +177,7 @@ exchange :: proc(sys: ^System, r: ^Request, body: string, $T: typeid, allocator:
 	switch sys.run(sys.ctx, strings.to_string(script), {row.timeout, row.output}, &output) {
 	case .Ok:
 	case .Failed: return value, failure(.Native)
+	case .Setup: return value, not_sent(failure(.Native))
 	case .Launch: return value, not_sent(failure(.App))
 	case .Timeout: return value, failure(.Timeout)
 	case .Too_Large: return value, failure(.Too_Large)

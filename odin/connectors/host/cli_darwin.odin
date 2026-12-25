@@ -121,6 +121,7 @@ render_list :: proc(sink: Sink) -> int {
 	o := out_make(buf[:])
 	out_put(&o, `{"schema":"noko.connector.list/1","operations":[`)
 	t := catalog.registration_table()
+	cache: Pin_Cache
 	for r, i in t {
 		if i > 0 {out_byte(&o, ',')}
 		out_put(&o, `{"id":"`)
@@ -134,11 +135,10 @@ render_list :: proc(sink: Sink) -> int {
 		out_put(&o, `,"outputCeiling":`)
 		out_u64(&o, r.output_ceiling)
 		out_put(&o, `,"pin":"`)
-		pin, pw := verified_pin(r.id, r.release)
-		if pw == .Unverified {pin, _ = computed_pin(r.id, r.release)}
+		pin, verified := listed_pin(r, PINS_LOCK, &cache)
 		out_hex(&o, pin)
 		out_put(&o, `","pinVerified":`)
-		out_put(&o, "true" if pw == .None else "false")
+		out_put(&o, "true" if verified else "false")
 		out_byte(&o, '}')
 	}
 	out_put(&o, "]}\n")
@@ -277,6 +277,13 @@ perform :: proc(p: ^Parsed, route: int, env: Env) -> Answer {
 
 // Run one invocation. argv is the tail after `connector`.
 execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
+	return execute_shared(argv, sink, env, &process_signals)
+}
+
+// execute with the share that holds SIGINT, so a test can fail its setup and restoration.
+// lifetime: share is the caller's and outlives the call.
+@(private)
+execute_shared :: proc(argv: []string, sink: Sink, env: Env, share: ^Signal_Share) -> int {
 	p: Parsed
 	if !parse(argv, &p) {return usage(sink)}
 	if p.help {
@@ -297,13 +304,21 @@ execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
 	}
 	// Signals are latched only after admission, so an early interrupt ends the process
 	// by default action with nothing on stdout.
-	act := Sigaction {
-		handler = transmute(uintptr)on_sigint,
-	}
-	previous: Sigaction
-	latched := cli_sigaction(SIGINT, &act, &previous) == 0
-	defer if latched {_ = cli_sigaction(SIGINT, &previous, nil)}
+	// The share is the same one a bounded write takes, so overlapping calls in one
+	// process restore the handler that was there before the first of them.
+	// Without the latch nothing is created or dispatched.
+	latched, ok := signals_acquire(share, {.Int})
+	if !ok {return fail(sink, "signals", .IO)}
+	code := run_admitted(&p, route, sink, env)
+	// A handler that could not be put back is a failure. It never hides an earlier one,
+	// and nothing is repeated.
+	if !signals_release(share, latched) && code == 0 {return fail(sink, "signals", .IO)}
+	return code
+}
 
+// An admitted verb that needs a store, while the caller holds SIGINT.
+@(private)
+run_admitted :: proc(p: ^Parsed, route: int, sink: Sink, env: Env) -> int {
 	if p.verb == .Create {
 		// op_create releases the lock before it returns.
 		id, why := op_create(p.store)
@@ -317,7 +332,7 @@ execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
 		return emit(sink, buf[:o.n])
 	}
 
-	answer := perform(&p, route, env)
+	answer := perform(p, route, env)
 	defer invocation_release(&answer.invocation)
 	if answer.class != "" {return fail(sink, answer.class, answer.why)}
 	// The complete envelope or a failure. A short write is not a success.
@@ -325,11 +340,20 @@ execute :: proc(argv: []string, sink: Sink, env: Env) -> int {
 	return emit(sink, answer.buf[:answer.n])
 }
 
-// `tail` is argv after "connector". SIGPIPE is ignored so a closed stdout is a write error.
+// The sink a test puts in place of the process's, to run the entry point itself.
+when ODIN_TEST {
+	// lifetime: the test's, which clears it before its frame ends. Thread local.
+	@(private, thread_local)
+	entry_sink: ^Sink
+}
+
+// `tail` is argv after "connector". No handler is installed here: each write of the sink
+// ignores SIGPIPE for its own duration, so a closed stdout is a write error and the
+// caller's disposition is unchanged on return.
 process_main :: proc(tail: []string) -> int {
-	ignore := Sigaction {
-		handler = SIG_IGN,
+	sink := real_sink()
+	when ODIN_TEST {
+		if entry_sink != nil {sink = entry_sink^}
 	}
-	_ = cli_sigaction(SIGPIPE, &ignore, nil)
-	return execute(tail, real_sink(), real_env(context.allocator))
+	return execute(tail, sink, real_env(context.allocator))
 }

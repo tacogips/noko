@@ -20,7 +20,9 @@ Snapshot :: struct {
 	size:   u64,
 }
 
-snapshot_release :: proc(s: ^Snapshot) {
+// `a` keeps the earlier two-argument call form. The buffer is always freed through the
+// allocator that made it, so `a` is not used.
+snapshot_release :: proc(s: ^Snapshot, a: runtime.Allocator = {}) {
 	if s.owner != nil {delete(s.owner, s.alloc)}
 	s^ = {}
 }

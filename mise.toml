@@ -2473,7 +2473,7 @@ done
 odin build "$suite/driver" -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 
 [tasks."verify:apple-write"]
@@ -2497,7 +2497,7 @@ done
 odin build tests/apple_read/driver -vet -o:none -out:"$d/driver"
 odin build odin/cmd/noko -vet -vet-packages:main,connector_apple -o:none -out:"$d/noko"
 python -B "$suite/check.py" run "$d/driver" "$d/noko" "$d/run"
-python -B "$suite/mutants.py" "$d/mutants"
+python -B "$suite/mutants.py" "$d/mutants" "$d/driver"
 '''
 
 [tasks."verify:notion-read"]

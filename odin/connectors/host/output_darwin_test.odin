@@ -8,8 +8,12 @@ package connector_host
 
 import "core:c"
 import "core:fmt"
+import "core:os"
+import "core:strings"
+import "core:sync"
 import "core:sys/posix"
 import "core:testing"
+import "core:thread"
 import "core:time"
 
 @(private = "file")
@@ -161,15 +165,31 @@ fixture_prepare :: proc(f: ^Fixture, full: bool) -> Fixture_Step {
 	return .None
 }
 
+// Takes one end out of its slot and closes it. The slot is cleared first, so a refused
+// close is never tried again on a number that may by then name something else.
+@(private = "file")
+fixture_close_end :: proc(f: ^Fixture, i: int) -> bool {
+	fd := f.ends[i]
+	if fd < 0 {return true}
+	f.ends[i] = -1
+	return f.native.close(f.native.ctx, fd)
+}
+
 // Closes each owned end once. Both are tried.
 @(private = "file")
 fixture_close :: proc(f: ^Fixture) -> bool {
-	ok := true
-	for &fd in f.ends {
-		if fd >= 0 && !f.native.close(f.native.ctx, fd) {ok = false}
-		fd = -1
-	}
-	return ok
+	reader := fixture_close_end(f, 0)
+	writer := fixture_close_end(f, 1)
+	return reader && writer
+}
+
+// Gives up the reader, then runs `write` on the writer, which the fixture still owns and
+// closes. Nothing is written when the reader could not be closed.
+@(private = "file")
+lose_reader :: proc(f: ^Fixture, ctx: rawptr, write: proc(ctx: rawptr, f: ^Fixture)) -> bool {
+	if !fixture_close_end(f, 0) {return false}
+	write(ctx, f)
+	return true
 }
 
 // Runs body only on a prepared pipe, and closes what was acquired either way.
@@ -231,6 +251,10 @@ pipe_ops :: proc(x: ^Pipe_Script) -> Write_Ops {
 	}
 }
 
+// Held by a test while it reads or changes the real dispositions of the process.
+@(private = "file")
+real_dispositions: sync.Mutex
+
 @(private = "file")
 dispositions :: proc() -> (d: [3]Sigaction, ok: bool) {
 	ok = true
@@ -269,6 +293,8 @@ output_case :: proc(ctx: rawptr, f: ^Fixture) {
 	x := row.script
 	x.fix = f
 	flags := f.native.get_flags(f.native.ctx, f.ends[1])
+	sync.mutex_lock(&real_dispositions)
+	defer sync.mutex_unlock(&real_dispositions)
 	before, asked := dispositions()
 	if !testing.expectf(t, flags >= 0 && asked, "%s: baseline", row.name) {return}
 	start := time.tick_now()
@@ -330,13 +356,20 @@ output_is_bounded_and_restores_what_it_borrows :: proc(t: ^testing.T) {
 	f := Fixture{native = real_pipe(), got = got}
 	step, closed := on_pipe(&f, false, &gone, proc(ctx: rawptr, f: ^Fixture) {
 		g := (^Gone)(ctx) // lifetime: the test's, for one on_pipe call
-		if !testing.expect(g.t, f.native.close(f.native.ctx, f.ends[0]), "close the reader") {return}
-		f.ends[0] = -1
-		before, asked := dispositions()
-		running := Write_Ops{stopped = proc(_: rawptr) -> bool {return false}}
-		testing.expect(g.t, !write_bounded(f.ends[1], g.data[:100], time.Second, .Result, running))
-		after, asked_again := dispositions()
-		testing.expect(g.t, asked && asked_again && after == before)
+		closed := lose_reader(f, g, proc(ctx: rawptr, f: ^Fixture) {
+			g := (^Gone)(ctx) // lifetime: the test's, for one lose_reader call
+			flags := f.native.get_flags(f.native.ctx, f.ends[1])
+			sync.mutex_lock(&real_dispositions)
+			defer sync.mutex_unlock(&real_dispositions)
+			before, asked := dispositions()
+			running := Write_Ops{stopped = proc(_: rawptr) -> bool {return false}}
+			testing.expect(g.t, !write_bounded(f.ends[1], g.data[:100], time.Second, .Result, running))
+			now := f.native.get_flags(f.native.ctx, f.ends[1])
+			testing.expectf(g.t, flags >= 0 && now >= 0 && now &~ FD_WAS_WRITTEN == flags &~ FD_WAS_WRITTEN, "flags %x, were %x", now, flags)
+			after, asked_again := dispositions()
+			testing.expect(g.t, asked && asked_again && after == before)
+		})
+		testing.expect(g.t, closed, "close the reader")
 	})
 	testing.expect(t, step == .None && closed, "the closed reader case")
 }
@@ -517,6 +550,188 @@ a_pipe_that_cannot_be_prepared_is_never_used :: proc(t: ^testing.T) {
 }
 
 @(test)
+a_refused_reader_close_is_tried_once_and_nothing_is_written :: proc(t: ^testing.T) {
+	got: [16]u8
+	d := Double{fault = .Close, at = 0} // the reader is descriptor 0
+	f := Fixture{native = double_pipe(&d), got = got[:]}
+	Attempt :: struct {
+		writes:   int,
+		reported: bool,
+	}
+	a: Attempt
+	step, closed := on_pipe(&f, false, &a, proc(ctx: rawptr, f: ^Fixture) {
+		a := (^Attempt)(ctx) // lifetime: the test's, for one on_pipe call
+		a.reported = !lose_reader(f, a, proc(ctx: rawptr, _: ^Fixture) {(^Attempt)(ctx).writes += 1})
+	})
+	testing.expect(t, step == .None && a.reported && a.writes == 0, "a refused close was not reported")
+	// Only the writer is left for the fixture, and its close succeeds.
+	testing.expect(t, closed)
+	testing.expect_value(t, d.closes, [2]int{1, 1})
+	testing.expect(t, d.writes == 0 && d.stray == 0)
+}
+
+// The handlers of a fake process, in the order of SIGPIPE, SIGINT and SIGTERM. Calls
+// arrive under the share's mutex.
+@(private = "file")
+Fake_Signals :: struct {
+	now:          [3]uintptr,
+	fail_install: c.int, // signal whose next install is refused, 0 for none
+	fail_restore: c.int, // signal whose next restoration is refused
+	refused:      int, // restorations refused
+}
+
+@(private = "file")
+ORIGINAL_HANDLERS :: [3]uintptr{0x10, 0x20, 0x30}
+
+@(private = "file")
+fake_index :: proc(sig: c.int) -> int {
+	return sig == SIGPIPE ? 0 : sig == SIGINT ? 1 : 2
+}
+
+@(private = "file")
+fake_set :: proc(ctx: rawptr, sig: c.int, act: ^Sigaction, old: ^Sigaction) -> bool {
+	s := (^Fake_Signals)(ctx) // lifetime: the test's
+	i := fake_index(sig)
+	// Only a restoration asks for no old value.
+	if old == nil {
+		if s.fail_restore == sig {
+			s.fail_restore = 0
+			s.refused += 1
+			return false
+		}
+	} else {
+		if s.fail_install == sig {
+			s.fail_install = 0
+			return false
+		}
+		old^ = Sigaction{handler = s.now[i]}
+	}
+	s.now[i] = act.handler
+	return true
+}
+
+@(test)
+a_failed_signal_setup_or_restoration_leaves_no_holder_and_keeps_the_original :: proc(t: ^testing.T) {
+	fake := Fake_Signals{now = ORIGINAL_HANDLERS, fail_install = SIGTERM}
+	share := Signal_Share{set = fake_set, ctx = &fake}
+	held, ok := signals_acquire(&share, GUARDED_ALL)
+	testing.expect(t, !ok && held == {})
+	testing.expect_value(t, fake.now, ORIGINAL_HANDLERS)
+	testing.expect_value(t, share.holders, [Guarded_Signal]int{})
+
+	// Nothing is written without the protection.
+	got: [16]u8
+	f := Fixture{native = real_pipe(), got = got[:]}
+	defer testing.expect(t, fixture_close(&f), "close")
+	if !testing.expect_value(t, fixture_prepare(&f, false), Fixture_Step.None) {return}
+	fake.fail_install = SIGINT
+	data := [3]u8{'a', 'b', 'c'}
+	gate: Stream_Gate
+	ops := Write_Ops{signals = &share, streams = &gate}
+	testing.expect(t, !write_bounded(f.ends[1], data[:], time.Second, .Result, ops))
+	testing.expect(t, fixture_drain(&f) && f.len == 0)
+	testing.expect_value(t, fake.now, ORIGINAL_HANDLERS)
+
+	// A restoration that fails is a failed write, and the next write still puts the
+	// original back, not the temporary handler it found.
+	fake.fail_restore = SIGINT
+	testing.expect(t, !write_bounded(f.ends[1], data[:], time.Second, .Result, ops))
+	testing.expect(t, fake.now[1] != ORIGINAL_HANDLERS[1], "the refused restoration changed it")
+	testing.expect(t, write_bounded(f.ends[1], data[:], time.Second, .Result, ops))
+	testing.expect_value(t, fake.now, ORIGINAL_HANDLERS)
+	testing.expect_value(t, share.holders, [Guarded_Signal]int{})
+}
+
+// Two writes on one open file description under two numbers. A is held inside its write
+// until B has found the gate taken.
+@(private = "file")
+Aliased :: struct {
+	fd:                            [2]c.int,
+	share:                         Signal_Share,
+	gate:                          Stream_Gate,
+	a_inside, a_go, b_waiting:     sync.Sema,
+	ok:                            [2]bool,
+	nonblocking:                   [2]bool, // at each write
+	holders_at_b:                  int, // shares of SIGINT while B waited
+	data:                          [4]u8,
+}
+
+@(private = "file")
+ALIAS_WAIT :: 30 * time.Second
+
+@(private = "file")
+alias_write :: proc(x: ^Aliased, who: int, fd: c.int, data: []u8) -> (int, posix.Errno) {
+	flags := c.int(posix.fcntl(posix.FD(fd), .GETFL))
+	x.nonblocking[who] = flags >= 0 && flags & O_NONBLOCK != 0
+	if who == 0 {
+		sync.sema_post(&x.a_inside)
+		_ = sync.sema_wait_with_timeout(&x.a_go, ALIAS_WAIT)
+	}
+	n := cli_write(fd, raw_data(data), c.size_t(len(data)))
+	return int(n), n < 0 ? posix.errno() : .NONE
+}
+
+@(private = "file")
+alias_run :: proc(x: ^Aliased, who: int) {
+	ops := Write_Ops {
+		ctx = x,
+		signals = &x.share,
+		streams = &x.gate,
+		stopped = proc(_: rawptr) -> bool {return false},
+	}
+	if who == 0 {
+		ops.write = proc(ctx: rawptr, fd: c.int, data: []u8) -> (int, posix.Errno) {return alias_write((^Aliased)(ctx), 0, fd, data)}
+	} else {
+		ops.write = proc(ctx: rawptr, fd: c.int, data: []u8) -> (int, posix.Errno) {return alias_write((^Aliased)(ctx), 1, fd, data)}
+		ops.blocked = proc(ctx: rawptr) {
+			x := (^Aliased)(ctx) // lifetime: the test's, joined before it ends
+			sync.mutex_lock(&x.share.mu)
+			x.holders_at_b = x.share.holders[.Int]
+			sync.mutex_unlock(&x.share.mu)
+			sync.sema_post(&x.b_waiting)
+		}
+	}
+	x.ok[who] = write_bounded(x.fd[who], x.data[:], ALIAS_WAIT, .Result, ops)
+}
+
+@(test)
+overlapping_writes_on_one_stream_restore_the_original_flags_and_handlers :: proc(t: ^testing.T) {
+	got: [64]u8
+	f := Fixture{native = real_pipe(), got = got[:]}
+	defer testing.expect(t, fixture_close(&f), "close")
+	if !testing.expect_value(t, fixture_prepare(&f, false), Fixture_Step.None) {return}
+	alias := c.int(posix.dup(posix.FD(f.ends[1])))
+	if !testing.expect(t, alias >= 0, "dup") {return}
+	defer posix.close(posix.FD(alias))
+	before := f.native.get_flags(f.native.ctx, f.ends[1])
+
+	fake := Fake_Signals{now = ORIGINAL_HANDLERS}
+	x := Aliased{fd = {f.ends[1], alias}, data = {'w', 'x', 'y', 'z'}}
+	x.share = Signal_Share{set = fake_set, ctx = &fake}
+	// lifetime: x and fake are this test's; both threads are joined below before it ends.
+	a := thread.create_and_start_with_poly_data2(&x, 0, alias_run)
+	if !testing.expect(t, a != nil, "thread") {return}
+	inside := sync.sema_wait_with_timeout(&x.a_inside, ALIAS_WAIT)
+	// lifetime: as for A; b is destroyed, which joins it, before x ends.
+	b := thread.create_and_start_with_poly_data2(&x, 1, alias_run)
+	waited := b != nil && sync.sema_wait_with_timeout(&x.b_waiting, ALIAS_WAIT)
+	sync.sema_post(&x.a_go)
+	thread.destroy(a)
+	if b != nil {thread.destroy(b)}
+
+	testing.expect(t, inside && waited, "B did not wait for A")
+	testing.expect_value(t, x.ok, [2]bool{true, true})
+	testing.expect(t, x.nonblocking[0] && x.nonblocking[1], "a write with a blocking stream")
+	testing.expect_value(t, x.holders_at_b, 2)
+	testing.expect_value(t, fake.now, ORIGINAL_HANDLERS)
+	testing.expect_value(t, x.share.holders, [Guarded_Signal]int{})
+	after := f.native.get_flags(f.native.ctx, f.ends[1])
+	testing.expectf(t, after &~ FD_WAS_WRITTEN == before &~ FD_WAS_WRITTEN, "flags %x, were %x", after, before)
+	testing.expect(t, fixture_drain(&f))
+	testing.expect_value(t, string(got[:f.len]), "wxyzwxyz")
+}
+
+@(test)
 a_pipe_fill_needs_one_byte_to_block_and_is_bounded :: proc(t: ^testing.T) {
 	Row :: struct {
 		mode:   Fill_Mode,
@@ -634,4 +849,169 @@ a_stopped_run_delivers_no_result_and_dispatches_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, run.script.writes, 1)
 	testing.expect(t, fixture_drain(&f))
 	testing.expect_value(t, string(got[:f.len]), "noko: connector: output: io\n")
+}
+
+@(private = "file")
+Captured :: struct {
+	bytes: [8192]u8,
+	n:     int,
+	calls: int,
+}
+
+@(private = "file")
+captured_write :: proc(ctx: rawptr, data: []u8) -> bool {
+	c := (^Captured)(ctx) // lifetime: the test's
+	c.calls += 1
+	c.n += copy(c.bytes[c.n:], data)
+	return true
+}
+
+// The entry point itself leaves the caller's SIGPIPE disposition as it found it. A
+// handler of our own stands for the caller's, so an installed SIG_IGN shows. The process
+// share is locked while it has no holder, so no other test changes a handler meanwhile;
+// help and list take no share.
+@(test)
+the_entry_point_keeps_the_callers_pipe_disposition :: proc(t: ^testing.T) {
+	sync.mutex_lock(&real_dispositions)
+	defer sync.mutex_unlock(&real_dispositions)
+	start := time.tick_now()
+	nobody: [Guarded_Signal]int
+	for {
+		sync.mutex_lock(&process_signals.mu)
+		if process_signals.holders == nobody {break}
+		sync.mutex_unlock(&process_signals.mu)
+		if !testing.expect(t, time.tick_since(start) < FIXTURE_TIME, "the share stayed held") {return}
+		time.sleep(time.Millisecond)
+	}
+	defer sync.mutex_unlock(&process_signals.mu)
+
+	known := Sigaction{handler = transmute(uintptr)on_caller_pipe}
+	original: Sigaction
+	if !testing.expect(t, cli_sigaction(SIGPIPE, &known, &original) == 0, "install") {return}
+	defer testing.expect(t, cli_sigaction(SIGPIPE, &original, nil) == 0, "restore")
+	before, asked := dispositions()
+	if !testing.expect(t, asked && before[0].handler == known.handler, "baseline") {return}
+
+	out, errs: Captured
+	sink := Sink {
+		ctx = &out, // lifetime: this test's, for the calls below
+		write_out = captured_write,
+		write_err = proc(_: rawptr, _: []u8) -> bool {return false},
+	}
+	entry_sink = &sink
+	defer entry_sink = nil
+	for argv in ([][]string{{"--help"}, {"list"}}) {
+		out, errs = {}, {}
+		testing.expectf(t, process_main(argv) == 0, "%s", argv[0])
+		testing.expectf(t, out.calls == 1 && out.n > 0, "%s was not captured", argv[0])
+		after, asked_again := dispositions()
+		testing.expectf(t, asked_again && after == before, "%s changed a disposition", argv[0])
+	}
+}
+
+@(private = "file")
+on_caller_pipe :: proc "c" (_: c.int) {}
+
+// An invocation whose sink is the bounded writer, sharing the handlers of its caller.
+@(private = "file")
+Shared_Run :: struct {
+	fake:            Fake_Signals,
+	share:           Signal_Share,
+	gate:            Stream_Gate,
+	fd:              c.int,
+	out, errs:       int,
+	int_at_error:    uintptr, // SIGINT's handler when a diagnostic was submitted
+}
+
+@(private = "file")
+shared_ops :: proc(r: ^Shared_Run) -> Write_Ops {
+	return {signals = &r.share, streams = &r.gate, stopped = proc(_: rawptr) -> bool {return false}}
+}
+
+@(private = "file")
+shared_sink :: proc(r: ^Shared_Run) -> Sink {
+	return {
+		ctx = r, // lifetime: the test's
+		write_out = proc(ctx: rawptr, data: []u8) -> bool {
+			r := (^Shared_Run)(ctx)
+			r.out += 1
+			return write_bounded(r.fd, data, time.Second, .Result, shared_ops(r))
+		},
+		write_err = proc(ctx: rawptr, data: []u8) -> bool {
+			r := (^Shared_Run)(ctx)
+			r.errs += 1
+			r.int_at_error = r.fake.now[1]
+			return write_bounded(r.fd, data, time.Second, .Diagnostic, shared_ops(r))
+		},
+	}
+}
+
+@(test)
+a_refused_interrupt_handler_stops_the_invocation_and_its_restoration_is_checked :: proc(t: ^testing.T) {
+	lab: Lab
+	lab_make(t, &lab)
+	csv := "name,value\nalpha,42\n"
+	testing.expect(t, write_file(lab.input, "a.csv", transmute([]u8)csv, 0o600))
+	fake_time := new_fake()
+	env := fake_env(&fake_time, context.allocator)
+	a := bring_up(t, &lab, 1, 2, "a.csv", transmute([]u8)csv, BASE_TIME + 3600, env)
+	id, pin := hex_of(lab.id), hex_of(a.pin)
+	invoke := []string{"invoke", "--store", lab.store, "--store-id", id, "--operation", route_id(1), "--generation", fmt.tprint(a.generation), "--pin", pin, "--directory", lab.input, "--file", "a.csv"}
+	stale := []string{"invoke", "--store", lab.store, "--store-id", id, "--operation", route_id(1), "--generation", "1", "--pin", pin, "--directory", lab.input, "--file", "a.csv"}
+	fresh := fmt.tprintf("%s/unmade", lab.input)
+	create := []string{"create", "--store", fresh}
+
+	got: [8192]u8
+	f := Fixture{native = real_pipe(), got = got[:]}
+	defer testing.expect(t, fixture_close(&f), "close")
+	if !testing.expect_value(t, fixture_prepare(&f, false), Fixture_Step.None) {return}
+
+	// lifetime: r outlives every share and sink made from it below.
+	r: Shared_Run
+	sink := shared_sink(&r)
+	begin :: proc(r: ^Shared_Run, fd: c.int, fail_install, fail_restore: c.int) {
+		r^ = {fake = {now = ORIGINAL_HANDLERS, fail_install = fail_install, fail_restore = fail_restore}, fd = fd}
+		r.share = {set = fake_set, ctx = &r.fake}
+	}
+	probe: Handler_Probe
+	outer := observe(&probe)
+	defer observe(outer)
+
+	// Refused setup: no dispatch, no result, no store. The diagnostic's own install succeeds.
+	for argv in ([][]string{invoke, create}) {
+		begin(&r, f.ends[1], SIGINT, 0)
+		f.len = 0
+		testing.expectf(t, execute_shared(argv, sink, env, &r.share) == 1, "%s", argv[0])
+		testing.expectf(t, r.out == 0 && r.errs == 1, "%s: %d out, %d err", argv[0], r.out, r.errs)
+		testing.expect(t, fixture_drain(&f))
+		testing.expect_value(t, string(got[:f.len]), "noko: connector: signals: io\n")
+		testing.expect_value(t, r.share.holders, [Guarded_Signal]int{})
+		testing.expect_value(t, r.fake.now, ORIGINAL_HANDLERS)
+	}
+	testing.expect_value(t, probe.calls[.Anydoc_Convert], u32(0))
+	testing.expect(t, !os.exists(fresh), "a store was created")
+
+	// Refused last restoration after a delivered result.
+	probe = {}
+	begin(&r, f.ends[1], 0, SIGINT)
+	f.len = 0
+	testing.expect_value(t, execute_shared(invoke, sink, env, &r.share), 1)
+	testing.expect_value(t, r.fake.refused, 1)
+	testing.expect_value(t, probe.calls[.Anydoc_Convert], u32(1))
+	testing.expect(t, r.out == 1 && r.errs == 1)
+	// The diagnostic found our handler still installed, and its release put the original back.
+	testing.expect(t, r.int_at_error != ORIGINAL_HANDLERS[1], "the refused restoration changed it")
+	testing.expect_value(t, r.fake.now, ORIGINAL_HANDLERS)
+	testing.expect_value(t, r.share.holders, [Guarded_Signal]int{})
+	testing.expect(t, fixture_drain(&f))
+	testing.expect(t, strings.has_prefix(string(got[:f.len]), "{"), "no result")
+	testing.expect(t, strings.has_suffix(string(got[:f.len]), "noko: connector: signals: io\n"), "no diagnostic")
+
+	// An earlier failure keeps its own code and says nothing more.
+	begin(&r, f.ends[1], 0, SIGINT)
+	f.len = 0
+	testing.expect_value(t, execute_shared(stale, sink, env, &r.share), 3)
+	testing.expect(t, r.fake.refused == 1 && r.out == 0 && r.errs == 1)
+	testing.expect_value(t, r.share.holders, [Guarded_Signal]int{})
+	testing.expect(t, fixture_drain(&f))
 }

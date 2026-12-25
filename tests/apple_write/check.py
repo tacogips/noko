@@ -295,6 +295,14 @@ def outcome(c):
     check(c.apple(*delete, mode={"kind": "text", "text": '{"ok":true,"value":true}', "code": 1}),
           "NATIVE_FAILURE", 6, "unknown", MAYBE)
     check(c.apple(*delete, program=c.dir / "absent"), "APP_UNAVAILABLE", 5, "not_dispatched", ran=False)
+    # Save closes and the alarm keeps its old time under the same label.
+    retime = ("alarms", "update", "--label", "Wake", "--new-label", "Wake", "--time", "06:30")
+    wake = alarm("Wake", "07:00")
+    ignored = c.apple(*retime, world=clock_world(wake, keeps_time=True))
+    check(ignored, "NATIVE_FAILURE", 6, "unknown", MAYBE)
+    equal([kind for kind, _ in writes(ignored)], ["save_alarm"], "one Save of an ignored time")
+    slow = c.apple(*retime, world=clock_world(wake, slow=3))
+    done(slow, alarm("Wake", "06:30"), ("save_alarm", {"old": "Wake", "label": "Wake", "time": "06:30"}))
 
 
 def injection(c):

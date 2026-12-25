@@ -280,6 +280,31 @@ cursor_keeps_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, second, 0)
 	testing.expect(t, strings.contains(f.script, window))
 	testing.expect(t, strings.contains(f.script, `"offset":1,`))
+
+	// A given start and a default end span exactly 1460 days on the first page. The
+	// next page, a second later and with another size, keeps that window; a default
+	// taken again would make it a second too long. NOW - 1095 days, NOW + 365 days.
+	bound := `"start":1672715045000,"end":1798859045000`
+	typed := []string{"calendar", "events", "--start", "2023-01-03T03:04:05Z"}
+	first_code, first_line := call(&f, typed)
+	testing.expect_value(t, first_code, 0)
+	testing.expect(t, strings.contains(f.script, bound))
+	after := next_cursor(first_line)
+	next_code, _ := call(&f, {"calendar", "events", "--start", "2023-01-03T03:04:05Z", "--first", "7", "--after", after}, NOW + 1)
+	testing.expect_value(t, next_code, 0)
+	testing.expect(t, strings.contains(f.script, bound))
+
+	ran := f.calls
+	for args in ([][]string {
+		{"calendar", "events", "--start", "2023-01-03T03:04:04Z"}, // over 1460 days
+		{"calendar", "events", "--start", "2023-01-03"}, // malformed
+		{"calendar", "events", "--start", "2026-02-01T00:00:00Z", "--end", "2026-01-01T00:00:00Z"}, // reversed
+		{"calendar", "events", "--start", "2023-01-04T00:00:00Z", "--after", after}, // another filter
+	}) {
+		refused_code, _ := call(&f, args)
+		testing.expectf(t, refused_code == 2, "%v: exit %d", args, refused_code)
+	}
+	testing.expect_value(t, f.calls, ran)
 }
 
 @(test)

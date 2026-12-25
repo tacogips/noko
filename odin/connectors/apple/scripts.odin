@@ -161,19 +161,38 @@ return {id: str(note.id()), name: str(note.name()), body: body};
 
 // input: query, offset, first. One event reads every body, so no note costs an
 // event unless it is a hit of the page. The position of a body only proposes an
-// identifier: the hit is read again from that note.
+// identifier: the hit is read again from that note. Matching stops at the first
+// hit behind the page, and only the identifiers of the page are kept. A snippet
+// has at most 40 units on each side of the hit; an edge that would cut a UTF-16
+// pair moves inward, which the match itself never does.
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
 const ids = notes.id(), bodies = notes.body();
 same(ids, bodies);
 const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
-return page(ids.filter((_, i) => found(bodies[i]) >= 0), id => own(() => {
+const picked = [];
+let hits = 0, more = false;
+for (let i = 0; i < ids.length; i++) {
+  if (found(bodies[i]) < 0 || hits++ < input.offset) continue;
+  if (picked.length === input.first) { more = true; break; }
+  picked.push(ids[i]);
+}
+if (input.offset > 0 && picked.length === 0) refuse('changed');
+const paired = (body, i) => i > 0 && i < body.length
+  && body.charCodeAt(i - 1) >= 0xd800 && body.charCodeAt(i - 1) <= 0xdbff
+  && body.charCodeAt(i) >= 0xdc00 && body.charCodeAt(i) <= 0xdfff;
+const snippet = (body, at) => {
+  let from = Math.max(0, at - 40), to = Math.min(body.length, at + input.query.length + 40);
+  if (paired(body, from)) from++;
+  if (paired(body, to)) to--;
+  return body.slice(from, to);
+};
+return {more: more, items: picked.map(id => own(() => {
   const note = notes.byId(id), body = note.body(), at = found(body);
   if (at < 0) refuse('changed');
-  return {id: str(id), name: str(note.name()),
-    snippet: body.slice(Math.max(0, at - 40), at + input.query.length + 40)};
-}));
+  return {id: str(id), name: str(note.name()), snippet: snippet(body, at)};
+}))};
 `
 
 @(private)

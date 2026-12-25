@@ -23,44 +23,94 @@ again :: proc() -> bool {
 	return e == .EAGAIN || e == .EINTR
 }
 
+// The calls that prepare a child, so that a test can refuse each one. The zero
+// value of a member is the real call.
+// lifetime: ctx is the caller's and outlives the one run.
+@(private)
+Child_Ops :: struct {
+	ctx:   rawptr,
+	pipe:  proc(ctx: rawptr) -> (reader, writer: ^os.File, err: os.Error),
+	flags: proc(ctx: rawptr, step: Flag_Step, fd: posix.FD) -> bool,
+	close: proc(ctx: rawptr, f: ^os.File),
+	start: proc(ctx: rawptr, desc: os.Process_Desc) -> (os.Process, os.Error),
+}
+
+@(private)
+Flag_Step :: enum u8 {
+	No_Sigpipe,
+	Nonblocking_Write,
+	Nonblocking_Read,
+}
+
+@(private = "file")
+child_pipe :: proc(ops: Child_Ops) -> (reader, writer: ^os.File, err: os.Error) {
+	if ops.pipe != nil {return ops.pipe(ops.ctx)}
+	return os.pipe()
+}
+
+@(private = "file")
+child_flags :: proc(ops: Child_Ops, step: Flag_Step, fd: posix.FD) -> bool {
+	if ops.flags != nil {return ops.flags(ops.ctx, step, fd)}
+	if step == .No_Sigpipe {return posix.fcntl(fd, F_SETNOSIGPIPE, c.int(1)) != -1}
+	return nonblocking(fd)
+}
+
+@(private = "file")
+child_close :: proc(ops: Child_Ops, f: ^os.File) {
+	if ops.close != nil {
+		ops.close(ops.ctx, f)
+		return
+	}
+	os.close(f)
+}
+
 // Runs one script with an empty environment. The script goes through standard
 // input: an argument list is readable by other users of the Mac. Standard error
 // is discarded because it can quote user text. The child stays in the caller's
 // process group so that Ctrl-C reaches it, and it is always reaped.
 @(private)
 native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
-	n := (^Native)(ctx)
+	return native_run_with((^Native)(ctx), Child_Ops{}, script, limits, out)
+}
+
+@(private)
+native_run_with :: proc(n: ^Native, ops: Child_Ops, script: string, limits: Run_Limits, out: ^[dynamic]u8) -> Run_Status {
 	deadline := limits.timeout
 	when MUTANT == "deadline_ignored" {deadline = time.Hour}
-	child_in, to_child, in_err := os.pipe()
-	if in_err != nil {return .Failed}
-	from_child, child_out, out_err := os.pipe()
+	child_in, to_child, in_err := child_pipe(ops)
+	if in_err != nil {return .Setup}
+	from_child, child_out, out_err := child_pipe(ops)
 	if out_err != nil {
-		os.close(child_in)
-		os.close(to_child)
-		return .Failed
+		child_close(ops, child_in)
+		child_close(ops, to_child)
+		return .Setup
 	}
-	defer os.close(from_child)
+	defer child_close(ops, from_child)
 	write_fd, read_fd := posix.FD(os.fd(to_child)), posix.FD(os.fd(from_child))
 	input_open := true
-	defer if input_open {os.close(to_child)}
+	defer if input_open {child_close(ops, to_child)}
 
-	ready := posix.fcntl(write_fd, F_SETNOSIGPIPE, c.int(1)) != -1 && nonblocking(write_fd) && nonblocking(read_fd)
+	ready := child_flags(ops, .No_Sigpipe, write_fd) && child_flags(ops, .Nonblocking_Write, write_fd) && child_flags(ops, .Nonblocking_Read, read_fd)
 	started := time.tick_now()
 	process: os.Process
 	start_err: os.Error
 	if ready {
 		empty: [1]string
-		process, start_err = os.process_start({
+		desc := os.Process_Desc {
 			command = {n.program, "-l", "JavaScript", "-"},
 			env     = empty[:0],
 			stdin   = child_in,
 			stdout  = child_out,
-		})
+		}
+		if ops.start != nil {
+			process, start_err = ops.start(ops.ctx, desc)
+		} else {
+			process, start_err = os.process_start(desc)
+		}
 	}
-	os.close(child_in)
-	os.close(child_out)
-	if !ready {return .Failed}
+	child_close(ops, child_in)
+	child_close(ops, child_out)
+	if !ready {return .Setup}
 	if start_err != nil {return .Launch}
 
 	status := Run_Status.Ok
@@ -85,7 +135,7 @@ native_run :: proc(ctx: rawptr, script: string, limits: Run_Limits, out: ^[dynam
 			wrote := posix.write(write_fd, raw_data(script[sent:]), uint(remaining))
 			if wrote > 0 {sent += int(wrote)}
 			if sent == len(script) || (wrote < 0 && !again()) {
-				os.close(to_child)
+				child_close(ops, to_child)
 				input_open = false
 			}
 		}

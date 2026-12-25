@@ -199,6 +199,55 @@ def search(c):
     found = c.apple("notes", "search", "--query", "needle", world=world).data()
     equal(found["items"], [{"id": "1", "name": "n-1", "snippet": "x" * 40 + "needle" + "y" * 40}], "the hit")
     c.apple("notes", "search", "--query", "needle", world={**world, "short": True}).failed("CONFLICT", 2)
+    snippets(c)
+    search_pages(c)
+
+
+def snippets(c):
+    """An edge that would cut a UTF-16 pair moves inward; a whole pair stays."""
+    face = "\U0001F600"
+    # With 39 units the pair straddles the edge; with 38 it lies inside.
+    for plain, kept in ((39, False), (38, True)):
+        body = "ab" + face + "x" * plain + "needle" + "y" * plain + face + "cd"
+        edge = face if kept else ""
+        found = c.apple("notes", "search", "--query", "needle", world=notes_world(note("1", body))).data()
+        snippet = found["items"][0]["snippet"]
+        equal(snippet, edge + "x" * plain + "needle" + "y" * plain + edge, f"snippet with {plain} units")
+        snippet.encode()  # raises on an unpaired surrogate
+        require("\ufffd" not in snippet, "a replaced character")
+
+
+def search_pages(c):
+    def candidates(result):
+        return result.log.count("EVENT candidate ")
+
+    def page(world, first, after=()):
+        result = c.apple("notes", "search", "--query", "needle", "--first", str(first), *after, world=world)
+        data = result.data()
+        return [h["id"] for h in data["items"]], data["next_cursor"], candidates(result)
+
+    dense = notes_world(*[note(str(i), "needle") for i in range(1, 8)], count_bodies=True)
+    ids, cursor, inspected = page(dense, 1)
+    equal((ids, inspected), (["1"], 2), "one hit and one look ahead")
+    require(cursor is not None, "no next page")
+
+    # Hits at the positions 1, 3 and 5.
+    sparse = notes_world(*[note(str(i), "needle" if i % 2 else "other") for i in range(6)], count_bodies=True)
+    seen, after = [], ()
+    for want, inspected_want in ((["1"], 4), (["3"], 6), (["5"], 6)):
+        ids, cursor, inspected = page(sparse, 1, after)
+        equal((ids, inspected), (want, inspected_want), "a sparse page")
+        seen += ids
+        after = ("--after", cursor) if cursor else ()
+    equal((seen, cursor), (["1", "3", "5"], None), "no hit skipped and the end reached")
+
+    ids, cursor, _ = page(sparse, 2)
+    equal(ids, ["1", "3"], "two hits")
+    ids, last, _ = page(sparse, 2, ("--after", cursor))
+    equal((ids, last), (["5"], None), "the rest")
+    # The hits are gone: the offset is stale.
+    fewer = notes_world(note("1", "needle"), note("3", "needle"))
+    c.apple("notes", "search", "--query", "needle", "--after", cursor, world=fewer).failed("CONFLICT", 2)
 
 
 def reordered_notes(c):

@@ -73,9 +73,20 @@ render_failure :: proc(out: ^strings.Builder, f: Failure, change := false) {
 	strings.write_string(out, "\"}\n")
 }
 
+// Room for any one failure line. It is reserved before anything runs, so that a
+// failure is always a whole line.
+@(private)
+FAILURE_ROOM :: 512
+
+// The exit status when not even a failure line has room: nothing was appended and
+// nothing was started.
+@(private)
+OUTPUT_FAILED :: 5
+
 // Checks args, runs at most one script and appends one line to out. Returns the
-// exit status.
+// exit status. What out held before stays in front of the line.
 run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
+	if reserve(&out.buf, len(out.buf) + FAILURE_ROOM) != nil {return OUTPUT_FAILED}
 	arena: virtual.Arena
 	if virtual.arena_init_growing(&arena) != nil {
 		render_failure(out, failure(.Memory))
@@ -89,7 +100,12 @@ run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
 	switch {
 	case problem == MEMORY_PROBLEM: f = not_sent(failure(.Memory)) // no process was started
 	case problem != "": f = {status = .Usage, message = problem}
-	case r.help: strings.write_string(out, HELP)
+	case r.help:
+		if reserve(&out.buf, len(out.buf) + len(HELP)) != nil {
+			f = not_sent(failure(.Memory))
+		} else {
+			strings.write_string(out, HELP)
+		}
 	case:
 		f = load_body(sys, &r, allocator)
 		if f.status == .Ok {f = read(sys, &r, out, allocator)}
@@ -102,19 +118,23 @@ run :: proc(sys: ^System, args: []string, out: ^strings.Builder) -> int {
 process_main :: proc(sys: ^System, args: []string) -> int {
 	out := strings.builder_make()
 	defer strings.builder_destroy(&out)
-	code: int
+	code := OUTPUT_FAILED
 	if _, found := registry.find("apple"); found {
 		code = run(sys, args, &out)
-	} else {
+	} else if reserve(&out.buf, FAILURE_ROOM) == nil {
 		render_failure(&out, failure(.Platform))
 		code = STATUS_ROWS[.Platform].exit
 	}
 	text := strings.to_string(out)
+	if len(text) == 0 {
+		fmt.eprintln("noko apple: output failed")
+		return OUTPUT_FAILED
+	}
 	for len(text) > 0 {
 		n, err := os.write_string(os.stdout, text)
 		if err != nil || n <= 0 {
 			fmt.eprintln("noko apple: output failed")
-			return 5
+			return OUTPUT_FAILED
 		}
 		text = text[n:]
 	}

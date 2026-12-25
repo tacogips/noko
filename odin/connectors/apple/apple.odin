@@ -72,6 +72,7 @@ Run_Status :: enum u8 {
 	Too_Large,
 	Memory,
 	Unsupported,
+	Setup, // the pipes or their flags could not be prepared; no process was started
 }
 
 Access :: enum u8 {

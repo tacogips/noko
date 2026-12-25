@@ -281,3 +281,68 @@ the_lock_is_free_before_anything_is_said :: proc(t: ^testing.T) {
 		testing.expectf(t, x.held == 0, "%s wrote while it held the lock", row.argv[0])
 	}
 }
+
+@(test)
+both_release_call_forms_free_through_the_owning_allocator :: proc(t: ^testing.T) {
+	// `owning` made every buffer. `given` is what an earlier caller passes and must
+	// never be asked to free anything: a free there is counted as wrong.
+	owning := Sized{inner = context.allocator, limit = max(int)}
+	given := Sized{inner = context.allocator, limit = max(int)}
+	a := sized_allocator(&owning)
+	other := sized_allocator(&given)
+	owned :: proc(a: runtime.Allocator) -> []u8 {
+		buf, err := make([]u8, 32, a)
+		return buf if err == nil else nil
+	}
+	for form in 0 ..< 3 {
+		buf := owned(a)
+		if !testing.expect(t, buf != nil) {return}
+		s := Snapshot{owner = buf, bytes = buf[:8], alloc = a}
+		switch form {
+		case 0:
+			snapshot_release(&s)
+			snapshot_release(&s)
+		case 1:
+			snapshot_release(&s, other)
+			snapshot_release(&s, other)
+		case 2:
+			snapshot_release(&s, a = other)
+			snapshot_release(&s, a = other)
+		}
+		testing.expect(t, s.owner == nil && s.bytes == nil)
+
+		buf = owned(a)
+		if !testing.expect(t, buf != nil) {return}
+		p := Prepared{snap = Snapshot{owner = buf, bytes = buf[:8], alloc = a}}
+		switch form {
+		case 0:
+			prepared_release(&p)
+			prepared_release(&p)
+		case 1:
+			prepared_release(&p, other)
+			prepared_release(&p, other)
+		case 2:
+			prepared_release(&p, a = other)
+			prepared_release(&p, a = other)
+		}
+		testing.expect(t, p.snap.owner == nil)
+
+		buf = owned(a)
+		if !testing.expect(t, buf != nil) {return}
+		i := Invocation{owner = buf, envelope = buf[:4], alloc = a}
+		switch form {
+		case 0:
+			invocation_release(&i)
+			invocation_release(&i)
+		case 1:
+			invocation_release(&i, other)
+			invocation_release(&i, other)
+		case 2:
+			invocation_release(&i, a = other)
+			invocation_release(&i, a = other)
+		}
+		testing.expect(t, i.owner == nil && i.envelope == nil)
+		testing.expectf(t, owning.live == 0 && owning.wrong == 0, "form %d: %d live, %d wrong", form, owning.live, owning.wrong)
+		testing.expect(t, given.seen == 0 && given.wrong == 0, "the passed allocator was used")
+	}
+}
