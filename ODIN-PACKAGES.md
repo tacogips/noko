@@ -63,3 +63,8 @@ host opens the store and the client. `mise run verify:google-auth` checks it
 `odin/connectors/web` is `noko web`: public pages and feeds as readable,
 untrusted text over that transport, with no credential
 (`docs/migration/noko-web-fetch.md`, `mise run verify:web-fetch`).
+
+`odin/sandbox` confines one command with macOS Seatbelt. It imports only `core:`
+and never falls back to an unconfined start; callers pass HOME, the app root and
+all grants. `odin/sandbox/cli` is `noko sandbox run`
+(`docs/migration/noko-sandbox.md`, `mise run verify:sandbox-run`).
