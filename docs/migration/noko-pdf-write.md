@@ -350,7 +350,7 @@ The encryption dictionary is its own object and is not encrypted. `/Contents` of
 7. For each part: `emitter_write`, `agree`, write all bytes, `sync`, `close`, `output_destroy`. Only one part is in memory.
 8. Split: `sync` the stage directory. Then, before Seal, look at the names again without following links: the stage must still be the created entry; a file must be regular, mode 0600, owned by this user, under one name and of the written length; a split stage must be a private directory holding exactly its parts (`fs.entries`), each such a file. A difference or a failed lookup is exit 7 and nothing is renamed.
 9. `rename_excl(stage, leaf)`. `Exists` is exit 3.
-10. `sync` the parent. A failure here is exit 7 with "the output was published but could not be confirmed on disk"; the output stays.
+10. `sync` the parent, then close it. A split stage descriptor is closed first. A failed parent sync, or a failed close of either directory descriptor after the rename, is exit 7 with "the output was published but could not be confirmed on disk"; the output stays, nothing is written to stdout and nothing is removed.
 11. Write the line. A failure is exit 1 with "the output was published but the result could not be written".
 
 A failure from 6 to 9 removes the parts, then the stage, but only a name that still is the entry this call created. A replaced or unidentifiable entry is left alone. If anything may remain the message ends with ", a private staging file may remain".
@@ -394,7 +394,7 @@ The shell renames only when `may_commit`, and cleans only when `phase == .Failed
 | nodes, kids, objects, pages, decoded streams, named destinations, edges | their Source | `source_close` |
 | Emitter arrays | `execute_write` | `emitter_destroy`, before the sources |
 | `Output.buf` | the loop body | `output_destroy` after the part is written. `emitter_write` builds in a local and returns it once; on failure it frees it and returns `{}` |
-| parent and stage descriptors | `execute_write` | closed once on every path. The stage file descriptor is closed before the rename and its result is checked |
+| parent and stage descriptors | `execute_write` | closed once on every path. The stage file descriptor is closed before the rename and its result is checked. Both directory results are checked after a commit (step 10); on a refusal the earlier error is kept |
 | passwords, keys | stack, Emitter | zeroed on every exit |
 
 Every `make`, `reserve` and `append` result is checked before counters move. No node pointer is kept over an append: use indices. There are no threads and no callbacks from foreign code.

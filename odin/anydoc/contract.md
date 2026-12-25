@@ -23,8 +23,12 @@ Order of decisions: grant present with read permission, operation, policy, overr
 limits, count, every name, duplicates (the whole batch is rejected before any `stat`);
 then directory owner, type and mode; then per item `fstatat` without following links,
 `openat` with `O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC`, `fstat` on the descriptor, identity and
-size comparison, bounded reads on that descriptor only, an extra read that must return
-EOF, and a final `fstat`. A refusal is never converted. Names are 1 to 255 bytes of
+size comparison, bounded reads on that descriptor only, and a final `fstat` with the same
+admission. A read of the whole file is followed by an extra read that must return EOF;
+Detect reads only the head and makes no such read, but ends with the same `fstat`, so it
+names no format for a file that grew, shrank or changed permissions. A held descriptor
+with no name left was replaced or removed after the open and fails as `Io`; more than one
+name is `Denied`. A refusal is never converted. Names are 1 to 255 bytes of
 strict UTF-8 with no `/`, `:`, controls (NUL included) or dot entries, and must be distinct.
 Overrides (converter, URL, provider, environment, shell) and unknown tags reject the
 batch. Nothing reads the working directory, configuration, environment, shell or network.
@@ -40,7 +44,8 @@ Per item (default / ceiling): documents 10 / 50, input 25,000,000 / 256,000,000,
 units, 16,384 read attempts, 1,000 PDF pages; all lowerable, never raisable. Every debit
 checks `n > cap - used` first. Input is reserved before reading and stays charged on
 failure; emitted bytes stay charged on rollback; a work or read debit that does not fit
-fails the item with `Limit`. One output arena is allocated up front and never grows.
+fails the item with `Limit`. A worksheet gap costs one work unit per tab written, plus one for the
+first tab that does not fit; a gap after lost output costs nothing. One output arena is allocated up front and never grows.
 
 ## Result ownership
 

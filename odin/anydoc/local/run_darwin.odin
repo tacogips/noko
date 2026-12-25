@@ -215,9 +215,7 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	// The descriptor must be the file that was checked.
 	opened, mok := fd_meta(fd)
 	if !mok {return {failure = .Io}}
-	if v := anydoc.admit_read(facts_of(opened, c.euid, c.dir_device), l, admit_budget); v != .Ok {
-		return {failure = anydoc.verdict_failure(v)}
-	}
+	if f := held_failure(c, opened, admit_budget); f != .None {return {failure = f}}
 	if opened.device != pre.device || opened.inode != pre.inode || opened.size != pre.size {return {failure = .Io}}
 	size := u64(opened.size)
 
@@ -231,6 +229,9 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 		if anydoc.epub_candidate(name, head[:int(want)]) {
 			return detect_epub(c, index, fd, opened, head[:], int(want))
 		}
+		fire(.After_Read, index)
+		// The head answers only for the file that was admitted.
+		if rc := recheck(c, fd, opened, admit_budget); rc != .None {return {failure = rc}}
 		if of := anydoc.office_candidate(name, head[:int(want)]); of != .Unknown {
 			return {format = of, input_bytes = size}
 		}
@@ -275,6 +276,24 @@ process :: proc(c: ^Run, index: int) -> (item: anydoc.Item) {
 	_ = anydoc.charge(&b.output, l.batch_output_bytes, u64(res.charged))
 	if res.failure != .None {return {failure = res.failure}}
 	return anydoc.Item{format = format, input_bytes = size, markdown = c.batch.arena[offset:offset + res.length], truncated = res.truncated}
+}
+
+// Admission of a held descriptor. Without any name left the file was replaced or removed
+// after the open: the input changed, which is not a forbidden link.
+@(private)
+held_failure :: proc(c: ^Run, m: Meta, admit: anydoc.Budget) -> anydoc.Failure {
+	if m.links == 0 {return .Io}
+	return anydoc.verdict_failure(anydoc.admit_read(facts_of(m, c.euid, c.dir_device), c.req.limits, admit))
+}
+
+// After the reads: the descriptor is still an admitted file, the one `opened`, at its size.
+@(private)
+recheck :: proc(c: ^Run, fd: i32, opened: Meta, admit: anydoc.Budget) -> anydoc.Failure {
+	last, ok := fd_meta(fd)
+	if !ok {return .Io}
+	if f := held_failure(c, last, admit); f != .None {return f}
+	if last.device != opened.device || last.inode != opened.inode || last.size != opened.size {return .Io}
+	return .None
 }
 
 // Fill dst completely or fail. Every attempt, including an interrupted one, is charged.

@@ -522,6 +522,8 @@ Race_Mode :: enum {
 	Grow_After_Read,
 	Shrink_After_Read,
 	Chmod_After_Read,
+	Replace_After_Open,
+	Replace_After_Read,
 }
 
 Race :: struct {
@@ -530,6 +532,9 @@ Race :: struct {
 	target:  string, // the leaf the hook attacks
 	counter: int,
 	opens:   int,
+	content: string, // what a replacement of the target holds
+	swapped: bool, // the sole name of the first item's file was replaced
+	reads:   int, // After_Read of the first item
 }
 
 race: Race
@@ -558,6 +563,7 @@ fresh_swap :: proc() -> bool {return fresh_file("swap.csv", "a,b\n1,2\n")}
 
 race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
 	if stage == .After_Open {race.opens += 1}
+	if stage == .After_Read && index == 0 {race.reads += 1}
 	swap := path_in(race.target)
 	n := race.counter
 	switch race.mode {
@@ -591,6 +597,10 @@ race_hook :: proc(ctx: rawptr, stage: local.Stage, index: int) {
 		if stage == .After_Read {_ = posix.truncate(swap, 2)}
 	case .Chmod_After_Read:
 		if stage == .After_Read {_ = posix.chmod(swap, transmute(posix.mode_t)u16(0o644))}
+	case .Replace_After_Open:
+		if stage == .After_Open && index == 0 {race.swapped = fresh_file(race.target, race.content)}
+	case .Replace_After_Read:
+		if stage == .After_Read && index == 0 {race.swapped = fresh_file(race.target, race.content)}
 	}
 }
 
@@ -625,20 +635,71 @@ scenario_races :: proc(env: Env) {
 			{.Grow_After_Read, .Io},
 			{.Shrink_After_Read, .Io},
 			{.Chmod_After_Read, .Denied},
+			{.Replace_After_Open, .Io},
+			{.Replace_After_Read, .Io},
 		}
+		race.content = "a,b\n1,2\n"
 		pair := []string{"swap.csv", "basic.csv"}
 		for c in table {
 			check(fresh_swap(), "race %v: cannot prepare swap.csv", c.mode)
 			race.mode = c.mode
+			race.swapped = false
 			b, rej := run_batch(env.dirfd, .Convert, .Continue, pair, base_limits())
 			check(rej == .None && b.completed == 2, "race %v: completed %d", c.mode, b.completed)
 			check(b.items[0].failure == c.want, "race %v: got %v want %v", c.mode, b.items[0].failure, c.want)
 			if c.want != .None {check(len(b.items[0].markdown) == 0, "race %v: converted a refused file", c.mode)}
 			if c.want == .None {check(string(b.items[0].markdown) == "| a | b |\n| --- | --- |\n| 1 | 2 |", "race none: %q", string(b.items[0].markdown))}
 			check(b.items[1].failure == .None && string(b.items[1].markdown) == string(golden(env, "basic.out")), "race %v: next item disturbed", c.mode)
+			if c.mode == .Replace_After_Open || c.mode == .Replace_After_Read {check(race.swapped, "race %v: no replacement", c.mode)}
 			anydoc.batch_release(&b)
 		}
 		race.mode = .None
+		detect_races(env)
+	}
+}
+
+// Detect reads only a head and still rechecks its descriptor, for text and Office names.
+detect_races :: proc(env: Env) {
+	when local.HOOKS {
+		Target :: struct {
+			name, content: string,
+			format:        anydoc.Format,
+		}
+		targets := [?]Target{{"swap.csv", "a,b\n1,2\n", .Csv}, {"swap.docx", "PK\x03\x04body", .Docx}}
+		Case :: struct {
+			mode: Race_Mode,
+			want: anydoc.Failure,
+		}
+		table := [?]Case{{.None, .None}, {.Grow_After_Read, .Io}, {.Chmod_After_Read, .Denied}, {.Replace_After_Open, .Io}, {.Replace_After_Read, .Io}}
+		for target in targets {
+			race.target, race.content = target.name, target.content
+			reads, input: u64
+			for c in table {
+				check(fresh_file(target.name, target.content), "detect %v: cannot prepare %s", c.mode, target.name)
+				race.mode, race.reads, race.swapped = c.mode, 0, false
+				b, rej := run_batch(env.dirfd, .Detect, .Continue, []string{target.name, "basic.csv"}, base_limits())
+				check(rej == .None && b.completed == 2, "detect %v: completed %d", c.mode, b.completed)
+				if b.completed == 2 {
+					item := b.items[0]
+					check(item.failure == c.want, "detect %s %v: got %v want %v", target.name, c.mode, item.failure, c.want)
+					check(len(item.markdown) == 0, "detect %v: published bytes", c.mode)
+					check(c.want != .None || item.format == target.format, "detect %v: format %v", c.mode, item.format)
+					check(c.want == .None || item.format == .Unknown, "detect %v: stale format %v", c.mode, item.format)
+					check(b.items[1].failure == .None && b.items[1].format == .Csv, "detect %v: next item disturbed", c.mode)
+				}
+				// A file replaced at the open is refused before anything is read or debited.
+				refused_early := c.mode == .Replace_After_Open
+				check(race.reads == (0 if refused_early else 1), "detect %v: %d After_Read hooks", c.mode, race.reads)
+				if c.mode == .Replace_After_Open || c.mode == .Replace_After_Read {check(race.swapped, "detect %v: no replacement", c.mode)}
+				if c.mode == .None {reads, input = b.budget.reads, b.budget.input}
+				if !refused_early {
+					check(b.budget.reads == reads && b.budget.input == input, "detect %v: debits %d %d", c.mode, b.budget.reads, b.budget.input)
+				}
+				anydoc.batch_release(&b)
+			}
+		}
+		race.mode = .None
+		race.target = "swap.csv"
 	}
 }
 

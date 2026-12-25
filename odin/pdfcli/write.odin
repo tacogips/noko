@@ -493,8 +493,9 @@ write_visit_member :: proc(user: rawptr, name: string) -> bool {
 	}
 	number := write_part_number(name)
 	if number < 1 || number > min(m.count, len(m.seen)) || m.seen[number - 1] {
+		// The stage is already refused; nothing further is listed.
 		m.bad = true
-		return true
+		return false
 	}
 	m.seen[number - 1] = true
 	m.found += 1
@@ -582,7 +583,11 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		}
 		return write_fault(3, "the output directory is unusable")
 	}
-	defer _ = host.fs.close(host.fs.ctx, dir)
+	// Closed once: here on a refusal, or explicitly after the commit, where a failure counts.
+	dir_open := true
+	defer if dir_open {
+		_ = host.fs.close(host.fs.ctx, dir)
+	}
 	found, xerr := host.fs.exists(host.fs.ctx, dir, leaf)
 	if xerr != .None {
 		return write_fs_fault(xerr)
@@ -739,8 +744,10 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		state = pdfwrite.pub_step(state, {op = .Clean, ok = removed})
 		fault.residue = state.stage_exists || left
 	}
+	// A failed close before the commit keeps the earlier error.
+	stage_closed := true
 	if split {
-		_ = host.fs.close(host.fs.ctx, stage_fd)
+		stage_closed = host.fs.close(host.fs.ctx, stage_fd) == .None
 	}
 	if !state.committed {
 		if fault.code == 0 {
@@ -748,7 +755,11 @@ write_publish :: proc(host: Write_Host, p: ^Write_Publish, a: mem.Allocator) -> 
 		}
 		return fault
 	}
-	confirmed := host.sync(host.base.ctx, dir) == .None
+	// Every step is attempted; the output stays whatever they report.
+	synced := host.sync(host.base.ctx, dir) == .None
+	dir_open = false
+	dir_closed := host.fs.close(host.fs.ctx, dir) == .None
+	confirmed := stage_closed && synced && dir_closed
 	state = pdfwrite.pub_step(state, {op = .Confirm, ok = confirmed})
 	if !confirmed {
 		return write_fault(7, "the output was published but could not be confirmed on disk")

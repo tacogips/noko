@@ -2,12 +2,64 @@
 package anydoc_office
 
 import "base:runtime"
+import "core:slice"
 import anydoc ".."
+
+@(private)
+CACHE_SLOTS :: 4096
+@(private)
+CACHE_BYTES :: 256 * 1024
 
 // The content of one `si` element, as offsets into the shared strings part.
 @(private)
 Span :: struct {
 	start, end: u32,
+}
+
+@(private)
+Cached :: struct {
+	key:                    u32, // string index + 1, 0 when free
+	start, content, length: u32, // in Cache.bytes; content ends at the last visible character
+	kept:                   bool, // false: the value did not fit and is rendered each time
+}
+
+// Flat values of shared strings, rendered once and copied for later references. The zero
+// value caches nothing. At most CACHE_SLOTS records and CACHE_BYTES bytes per workbook.
+@(private)
+Cache :: struct {
+	slots:  []Cached, // direct mapped by string index; the first to arrive stays
+	bytes:  []u8,
+	used:   int,
+	parses: int, // renderings of a span, for the tests
+}
+
+// What every sheet of one workbook shares. All of it is owned by sheets_convert.
+@(private)
+Shared :: struct {
+	part:  []u8,
+	table: []Span,
+	cache: Cache,
+}
+
+// `count` strings in a part of `size` bytes. Release with cache_destroy and `allocator`.
+@(private)
+cache_make :: proc(count, size: int, allocator: runtime.Allocator) -> (cache: Cache, ok: bool) {
+	if count == 0 {return {}, true}
+	slots, serr := make([]Cached, min(count, CACHE_SLOTS), allocator)
+	if serr != nil {return {}, false}
+	bytes, berr := make([]u8, min(size, CACHE_BYTES), allocator)
+	if berr != nil {
+		delete(slots, allocator)
+		return {}, false
+	}
+	return Cache{slots = slots, bytes = bytes}, true
+}
+
+@(private)
+cache_destroy :: proc(cache: ^Cache, allocator: runtime.Allocator) {
+	delete(cache.slots, allocator)
+	delete(cache.bytes, allocator)
+	cache^ = {}
 }
 
 // One scan that counts `si` elements (and checks every character) or, with `table`, fills
@@ -40,13 +92,7 @@ shared_scan :: proc(part: []u8, table: []Span) -> (count: int, f: anydoc.Failure
 			count += 1
 			inside = 0
 		case .Text, .Cdata:
-			if table != nil {continue}
-			c := chars_of(t)
-			for {
-				_, char_ok, end := chars_next(&c)
-				if end {break}
-				if !char_ok {return 0, .Malformed}
-			}
+			if table == nil && !token_valid(t) {return 0, .Malformed}
 		}
 	}
 }
@@ -111,7 +157,10 @@ rich_text :: proc(x: ^Xml, floor: int, o: ^Out) -> anydoc.Failure {
 			if x.depth + 1 == skip_depth {skip_depth = 0}
 			if x.depth + 1 == text_depth {text_depth = 0}
 		case .Text, .Cdata:
-			if skip_depth != 0 || text_depth == 0 {continue}
+			if skip_depth != 0 || text_depth == 0 {
+				if !x.checked && !token_valid(t) {return .Malformed}
+				continue
+			}
 			if !out_token(o, t) {return .Malformed}
 		}
 	}
@@ -122,8 +171,7 @@ rich_text :: proc(x: ^Xml, floor: int, o: ^Out) -> anydoc.Failure {
 value_text :: proc(
 	x: ^Xml,
 	is_index: bool,
-	strings: []u8,
-	table: []Span,
+	s: ^Shared,
 	o: ^Out,
 	b: ^anydoc.Budget,
 	l: anydoc.Limits,
@@ -145,40 +193,113 @@ value_text :: proc(
 			r, char_ok, end := chars_next(&c)
 			if end {break}
 			if !char_ok || r < '0' || r > '9' {return .Malformed}
-			// index < len(table) before the step, so this cannot wrap.
+			// index < len(s.table) before the step, so this cannot wrap.
 			index = index * 10 + u64(r - '0')
-			if index >= u64(len(table)) {return .Malformed}
+			if index >= u64(len(s.table)) {return .Malformed}
 			digits += 1
 		}
 	}
 	if !is_index {return .None}
 	if digits == 0 {return .Malformed}
-	return shared_text(index, strings, table, o, b, l)
+	return shared_text(index, s, o, b, l)
 }
 
 @(private)
-shared_text :: proc(
-	index: u64,
-	strings: []u8,
-	table: []Span,
-	o: ^Out,
-	b: ^anydoc.Budget,
-	l: anydoc.Limits,
-) -> anydoc.Failure {
+shared_text :: proc(index: u64, s: ^Shared, o: ^Out, b: ^anydoc.Budget, l: anydoc.Limits) -> anydoc.Failure {
 	index := index
 	if MUTANT == "next_string" {index += 1}
-	if index >= u64(len(table)) {return .Malformed}
+	if index >= u64(len(s.table)) {return .Malformed}
 	// Lost output stays lost: only the index is checked then.
 	if o.sink.omitted {return .None}
-	span := table[index]
-	raw, ok := cut(strings, u64(span.start), u64(span.end) - u64(span.start))
+	span := s.table[index]
+	raw, ok := cut(s.part, u64(span.start), u64(span.end) - u64(span.start))
 	if !ok {return .Malformed}
+	// A cached value costs the same work units as its first rendering.
 	if MUTANT != "free_strings" && !anydoc.charge_work(b, l, u64(len(raw))) {return .Limit}
-	// A balanced piece of a part that was already checked for UTF-8.
+	cache := &s.cache
+	if len(cache.slots) == 0 {return span_text(cache, raw, o)}
+	// index < len(s.table), which fits u32 because a span is offsets into a capped part.
+	key := u32(index) + 1
+	slot := &cache.slots[index % u64(len(cache.slots))]
+	if slot.key == 0 {
+		if f := cache_fill(cache, slot, key, raw); f != .None {return f}
+	}
+	if slot.key != key || !slot.kept {return span_text(cache, raw, o)}
+	cached_text(o, cache.bytes[slot.start:][:slot.length], int(slot.content))
+	return .None
+}
+
+// A balanced piece of a part that was already checked for UTF-8 and for its characters.
+@(private)
+span_text :: proc(cache: ^Cache, raw: []u8, o: ^Out) -> anydoc.Failure {
+	cache.parses += 1
 	x := Xml {
-		data = raw,
+		data    = raw,
+		checked = true,
 	}
 	return rich_text(&x, 0, o)
+}
+
+// Renders into the free bytes of the cache as a cell would, without trimming the end.
+@(private)
+cache_fill :: proc(cache: ^Cache, slot: ^Cached, key: u32, raw: []u8) -> anydoc.Failure {
+	sink := anydoc.Sink {
+		buf    = cache.bytes[cache.used:],
+		active = true,
+	}
+	o := Out {
+		sink = &sink, // lifetime: this frame
+		flat = true,
+	}
+	if f := span_text(cache, raw, &o); f != .None {return f}
+	slot^ = {key = key}
+	if !sink.full {
+		slot.start, slot.content, slot.length = u32(cache.used), u32(o.mark), u32(sink.len)
+		slot.kept = true
+		cache.used += sink.len
+	}
+	return .None
+}
+
+// What out_rune would have written for a cached value into an open cell: the content up to
+// a whole character, then its trailing spaces, which fill the sink without being a loss.
+@(private)
+cached_text :: proc(o: ^Out, value: []u8, content: int) {
+	s := o.sink
+	start := s.len
+	room := 0 if s.full else len(s.buf) - s.len
+	take := content
+	if take > room {
+		take = room
+		for take > 0 && value[take] & 0xc0 == 0x80 {take -= 1}
+		s.full, s.omitted = true, true
+	}
+	s.len += copy(s.buf[s.len:], value[:take])
+	tail := len(value) - content
+	if tail > 0 && !s.full {
+		fit := min(tail, len(s.buf) - s.len)
+		s.len += copy(s.buf[s.len:], value[content:][:fit])
+		if fit < tail {s.full = true}
+	}
+	s.high = max(s.high, s.len)
+	if content > 0 {
+		o.any, o.some = true, true
+		if !s.omitted {o.mark = start + content}
+	}
+}
+
+// The tabs between two columns: what fits at once, then the first that does not. The debit
+// covers exactly those, so a wide gap is paid for and nothing after a loss is.
+@(private)
+put_tabs :: proc(s: ^anydoc.Sink, count: int, b: ^anydoc.Budget, l: anydoc.Limits) -> bool {
+	room := 0 if s.full else len(s.buf) - s.len
+	if !anydoc.charge_work(b, l, u64(min(count, room + 1))) {return false}
+	fit := min(count, room)
+	slice.fill(s.buf[s.len:][:fit], '\t')
+	s.len += fit
+	s.high = max(s.high, s.len)
+	if fit < count {anydoc.sink_put_string(s, "\t")}
+	return true
 }
 
 // The rest of the cell just opened. Whichever of `v` and `is` comes first is used.
@@ -186,8 +307,7 @@ shared_text :: proc(
 cell_text :: proc(
 	x: ^Xml,
 	is_index: bool,
-	strings: []u8,
-	table: []Span,
+	s: ^Shared,
 	o: ^Out,
 	b: ^anydoc.Budget,
 	l: anydoc.Limits,
@@ -197,7 +317,12 @@ cell_text :: proc(
 	for {
 		t, ok := xml_next(x)
 		if !ok || t.kind == .End {return .Malformed}
-		if t.kind == .Close && x.depth < floor {return .None}
+		// A shared string cell needs its index.
+		if t.kind == .Close && x.depth < floor {return .Malformed if is_index && !used else .None}
+		if t.kind == .Text || t.kind == .Cdata {
+			if !token_valid(t) {return .Malformed}
+			continue
+		}
 		if used || (t.kind != .Open && t.kind != .Empty) {continue}
 		if t.name == "v" {
 			used = true
@@ -205,7 +330,7 @@ cell_text :: proc(
 				if is_index {return .Malformed}
 				continue
 			}
-			if f := value_text(x, is_index, strings, table, o, b, l); f != .None {return f}
+			if f := value_text(x, is_index, s, o, b, l); f != .None {return f}
 		} else if t.name == "is" && !is_index {
 			used = true
 			if t.kind == .Empty {continue}
@@ -217,8 +342,8 @@ cell_text :: proc(
 // One worksheet. `rows` counts printed rows across all sheets.
 @(private)
 sheet_text :: proc(
-	sheet, strings: []u8,
-	table: []Span,
+	sheet: []u8,
+	s: ^Shared,
 	o: ^Out,
 	rows: ^u64,
 	b: ^anydoc.Budget,
@@ -262,19 +387,22 @@ sheet_text :: proc(
 				rows^ += 1
 				started = true
 			}
-			for i := max(previous, 1); i < column && !o.sink.omitted; i += 1 {
-				anydoc.sink_put_string(o.sink, "\t")
-			}
+			gap := column - max(previous, 1)
+			if gap > 0 && !o.sink.omitted && !put_tabs(o.sink, gap, b, l) {return .Limit}
 			previous = column
-			if t.kind == .Empty {continue}
 			kind, _ := attribute(t.attrs, "t")
+			if t.kind == .Empty {
+				if kind == "s" {return .Malformed}
+				continue
+			}
 			o.flat, o.gap = true, ""
 			out_begin(o)
-			f := cell_text(&x, kind == "s", strings, table, o, b, l)
+			f := cell_text(&x, kind == "s", s, o, b, l)
 			out_end(o)
 			o.flat = false
 			if f != .None {return f}
 		case .Text, .Cdata:
+			if !token_valid(t) {return .Malformed}
 		}
 	}
 }

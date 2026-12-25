@@ -166,6 +166,11 @@ Fake :: struct {
 	stat_at_fails: bool,
 	entries_fails: bool,
 	pages:        [dynamic]int, // of each output judged
+	close_fails:  i32, // the close of this descriptor fails, 0 for none
+	parent_syncs: int,
+	// When set, the stage listing is these names; `visits` counts those asked for.
+	listing:      []string,
+	visits:       int,
 	// lifetime: names and log lines are in the temporary allocator
 	names:        [dynamic]string,
 	ids:          [dynamic]int, // ids[i] tells the entry at names[i] from any other
@@ -432,7 +437,7 @@ f_close :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
 	if s.at == .Close && name == fake_target(s) {
 		fake_tamper(s)
 	}
-	if s.fail == .Close && name != "." {
+	if s.fail == .Close && name != "." || fd == s.close_fails {
 		return .Io
 	}
 	return .None
@@ -535,6 +540,15 @@ f_entries :: proc(ctx: rawptr, dir: i32, visit: pdfinspect.Visit, user: rawptr) 
 	if !visit(user, ".") || !visit(user, "..") {
 		return .Io
 	}
+	if s.listing != nil {
+		for n in s.listing {
+			s.visits += 1
+			if !visit(user, n) {
+				return .Io
+			}
+		}
+		return .None
+	}
 	for n in s.names {
 		if strings.has_prefix(n, prefix) && !visit(user, n[len(prefix):]) {
 			return .Io
@@ -558,6 +572,9 @@ f_sync :: proc(ctx: rawptr, fd: i32) -> pdfinspect.Fs_Err {
 	s := (^Fake)(ctx)
 	s.effects += 1
 	parent := s.fds[fd - 100] == "."
+	if parent {
+		s.parent_syncs += 1
+	}
 	if s.at == .Stage_Sync && s.fds[fd - 100] == s.stage_name {
 		fake_tamper(s)
 	}
@@ -834,6 +851,87 @@ test_write_partial_creation_is_reported :: proc(t: ^testing.T) {
 		testing.expect_value(t, string(s.err[:]), CLEAN)
 		testing.expect_value(t, s.removals, 0)
 		testing.expect_value(t, s.closed, len(s.fds))
+	}
+}
+
+// Descriptor 100 is the output directory; 101 is the split stage, or the staged file.
+@(test)
+test_write_reports_a_failed_directory_close :: proc(t: ^testing.T) {
+	UNCONFIRMED :: "noko: error: the output was published but could not be confirmed on disk\n"
+	Case :: struct {
+		split:  bool,
+		handle: i32,
+		fail:   Fail,
+	}
+	for c, k in ([]Case{{true, 101, .None}, {true, 100, .None}, {false, 100, .None}, {true, 101, .Parent_Sync}, {true, 0, .None}, {false, 0, .None}}) {
+		s := Fake{pdf = paged_pdf(3), fail = c.fail, close_fails = c.handle}
+		defer fake_destroy(&s)
+		args := []string{"split", "a.pdf", "--each-page", "--output-dir", "parts"} if c.split else []string{"optimize", "a.pdf", "--output", "out.pdf"}
+		code := run_fake(&s, args)
+		testing.expectf(t, code == (0 if c.handle == 0 else 7), "case %d: %d", k, code)
+		if c.handle == 0 {
+			testing.expect_value(t, len(s.err), 0)
+			testing.expectf(t, len(s.out) > 0, "case %d reported nothing", k)
+		} else {
+			testing.expectf(t, string(s.err[:]) == UNCONFIRMED, "case %d: %s", k, string(s.err[:]))
+			testing.expectf(t, len(s.out) == 0, "case %d reported a result", k)
+		}
+		expect_names(t, &s, {"parts", "parts/part-1.pdf", "parts/part-2.pdf", "parts/part-3.pdf"} if c.split else {"out.pdf"})
+		testing.expectf(t, s.parent_syncs == 1, "case %d: %d parent syncs", k, s.parent_syncs)
+		testing.expectf(t, s.closed == len(s.fds), "case %d closed %d of %d", k, s.closed, len(s.fds))
+		parents := 0
+		for line in s.log {
+			if line == "close ." {
+				parents += 1
+			}
+		}
+		testing.expectf(t, parents == 1, "case %d closed the parent %d times", k, parents)
+		testing.expect_value(t, s.removals + s.outer, 0)
+	}
+
+	// Before a commit the earlier error stands.
+	for handle in ([2]i32{100, 101}) {
+		s := Fake{pdf = paged_pdf(3), fail = .Rename, close_fails = handle}
+		defer fake_destroy(&s)
+		testing.expect_value(t, run_fake(&s, {"split", "a.pdf", "--each-page", "--output-dir", "parts"}), 3)
+		testing.expect_value(t, string(s.err[:]), "noko: error: the output already exists\n")
+		testing.expect_value(t, s.parent_syncs, 0)
+		testing.expect_value(t, s.closed, len(s.fds))
+		expect_names(t, &s, nil)
+	}
+}
+
+// A refused stage is not listed further: nothing after the bad name is asked for.
+@(test)
+test_write_stops_listing_a_rejected_split :: proc(t: ^testing.T) {
+	Case :: struct {
+		listing: []string,
+		code:    int,
+		visits:  int,
+	}
+	for c, k in ([]Case {
+		{{"extra", "part-1.pdf", "part-2.pdf", "part-3.pdf"}, 7, 1},
+		{{"part-1.pdf", "part-1.pdf", "part-2.pdf", "part-3.pdf"}, 7, 2},
+		{{"part-4.pdf", "part-1.pdf", "part-2.pdf", "part-3.pdf"}, 7, 1},
+		{{"part-1.pdf", "part-2.pdf", "part-3.pdf", "extra", "part-1.pdf"}, 7, 4},
+		{{"part-3.pdf", "part-1.pdf", "part-2.pdf"}, 0, 3},
+		{{"part-1.pdf", "part-3.pdf"}, 7, 2},
+	}) {
+		s := Fake{pdf = paged_pdf(3), listing = c.listing}
+		defer fake_destroy(&s)
+		code := run_fake(&s, {"split", "a.pdf", "--each-page", "--output-dir", "parts"})
+		testing.expectf(t, code == c.code, "case %d: %d", k, code)
+		testing.expectf(t, s.visits == c.visits, "case %d: %d visits", k, s.visits)
+		testing.expectf(t, s.closed == len(s.fds), "case %d closed %d of %d", k, s.closed, len(s.fds))
+		renamed := false
+		for line in s.log {
+			renamed ||= strings.has_prefix(line, "rename ")
+		}
+		testing.expectf(t, renamed == (c.code == 0), "case %d: renamed %v", k, renamed)
+		if c.code != 0 {
+			testing.expect_value(t, string(s.err[:]), "noko: error: writing the output failed\n")
+			expect_names(t, &s, nil)
+		}
 	}
 }
 

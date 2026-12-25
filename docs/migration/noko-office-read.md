@@ -179,13 +179,16 @@ PART_PASSES    :: u64(5) // inflate, checksum, UTF-8, two scans
 ```
 
 `convert` charges `OPEN_PASSES * len(input)` first. A ZIP part charges `compressed + PART_PASSES * inflated`
-before it is inflated. Rendering a shared string charges its raw length. An OLE chain charges its
+before it is inflated. Each reference to a shared string charges its raw length, whether it is
+rendered or copied from the cache. A gap between two cells charges one unit per tab written, plus one
+for the first tab that does not fit. An OLE chain charges its
 length in bytes before it is copied. A `doc` piece charges its byte length. The `ppt` record walk
 charges the stream length. A refused charge is `Limit`. All sums are `u64`, and each term is at most
 256,000,000 * 5, so they cannot wrap.
 
 Largest live memory: 32 MB of parts, 10,000 directory rows, one inflate window, and 8 bytes per
-shared string (at most 32,000,000 / 5 strings, 51 MB). For OLE files: three chains and the sector
+shared string (at most 32,000,000 / 5 strings, 51 MB). The shared string cache of a workbook adds at
+most 4,096 records of 20 bytes and 256 KiB of values, both allocated once. For OLE files: three chains and the sector
 list, each no larger than the input and at most 32 MB.
 
 ### 5.3 Checked reads (`office.odin`)
@@ -326,7 +329,8 @@ Scanning continues after text was omitted.
 Span :: struct {start, end: u32} // inside the shared strings part
 shared_table :: proc(part: []u8, allocator: runtime.Allocator) -> (table: []Span, f: anydoc.Failure)
 column_of    :: proc(ref: string) -> (column: int, ok: bool) // "C7" is 3
-sheet_text   :: proc(sheet, strings: []u8, table: []Span, o: ^Out, rows: ^u64, b: ^anydoc.Budget, l: anydoc.Limits) -> anydoc.Failure
+Shared       :: struct {part: []u8, table: []Span, cache: Cache} // owned by sheets_convert
+sheet_text   :: proc(sheet: []u8, s: ^Shared, o: ^Out, rows: ^u64, b: ^anydoc.Budget, l: anydoc.Limits) -> anydoc.Failure
 ```
 
 - `shared_table` scans once to count `si` elements and to check every character, allocates exactly
@@ -340,12 +344,20 @@ sheet_text   :: proc(sheet, strings: []u8, table: []Span, o: ^Out, rows: ^u64, b
   `r`, or `previous + 1` without `r`. It must be larger than `previous` and at most `MAX_COLUMN`, in both
   cases, otherwise `Malformed`. Write `column - max(previous, 1)` tabs, then set `previous = column`.
   So a first cell `A1`, or one without `r`, gets no tab, a first cell `C1` gets two, and `B1` after `A1`
-  gets one. Tabs and row line feeds are written with `content = true`. Stop writing tabs once
-  `sink.omitted` is set.
+  gets one. Tabs and row line feeds are written with `content = true`. The tabs of one gap are charged
+  first, then the fitting ones are filled in bulk. Stop writing and charging tabs once `sink.omitted`
+  is set.
 - Cell text: `flat = true`, `gap = ""`, `out_begin` after the tabs, `out_end` at the end of the cell.
 - Attribute `t` equal to `s`: the digits of `v` are an index into the table. No digits, another
   character or an index out of range is `Malformed`. Charge the span length, then print the `t`
   elements of the span, without `rPh`. If `sink.omitted` is already set, check the index only.
+- A cell with `t="s"` needs a first `v` that names a string: an empty cell element, a missing `v` or
+  an empty one is `Malformed`. A cell of another type, or a styled blank, may be empty.
+- The flat value of a shared string (leading whitespace dropped, trailing spaces kept) is rendered
+  once into a direct-mapped cache and copied for later references. A value that does not fit, or whose
+  slot holds another string, is rendered each time. Output and charges are the same either way.
+- Text and CDATA that are not printed (skipped subtrees, instructions, formulas, unused cell content)
+  must still be XML characters, also after the output is full.
 - Any other type: print `v`. If the cell had no `v`, print the `t` elements inside `is`, without `rPh`. `f`
   is ignored. Whichever of `v` and `is` comes first is used, and later ones are ignored.
 - Booleans stay `1` and `0`, dates stay numbers, as in Rust.
@@ -362,7 +374,8 @@ Compound :: struct {
 	sectors:    u64,   // len(input) / sector
 	fat:        []u32, // owned: sector numbers of the FAT
 	directory:  []u8,  // owned
-	root_start, root_size, mini_fat_start: u32,
+	root_start, mini_fat_start, mini_fat_count: u32,
+	root_size:  u64,
 	allocator:  runtime.Allocator,
 }
 ole_open    :: proc(c: ^Compound, input: []u8, b: ^anydoc.Budget, l: anydoc.Limits, allocator: runtime.Allocator) -> anydoc.Failure
@@ -371,8 +384,9 @@ ole_find    :: proc(c: ^Compound, name: string) -> (entry: int, found: bool, f: 
 ole_read    :: proc(c: ^Compound, entry: int, b: ^anydoc.Budget, l: anydoc.Limits) -> (data: []u8, f: anydoc.Failure) // caller frees
 ```
 
-- Header: signature, byte order `0xfffe` at 28, sector shift 9 or 12 at 30, mini shift 6 at 32. FAT
-  sector count at 44, directory start at 48, mini FAT start at 60, DIFAT start at 68, DIFAT count at
+- Header: signature, major version at 26, byte order `0xfffe` at 28, sector shift at 30, mini shift 6
+  at 32. Version 3 goes with shift 9 and version 4 with shift 12; any other pair is `Malformed`. FAT
+  sector count at 44, directory start at 48, mini FAT start at 60, mini FAT sector count at 64, DIFAT start at 68, DIFAT count at
   72, 109 numbers from 76. Counts above `sectors` are `Malformed`. Collect the numbers that are not
   `0xffffffff` until there are FAT-count of them, then stop; fewer is `Malformed`.
 - Sector `id` begins at `(id + 1) * sector`. The next sector of `id` is number `id % (sector / 4)` in
@@ -380,9 +394,12 @@ ole_read    :: proc(c: ^Compound, entry: int, b: ^anydoc.Budget, l: anydoc.Limit
 - A chain is walked twice. The first walk counts to `0xfffffffe`. A number above `0xfffffffa`, a
   failed read, or more steps than `sectors` is `Malformed`, so a cycle ends. More than `MAX_STREAM`
   bytes is `Limit`. Then charge, allocate and copy. A mini chain works the same way on 64 byte pieces of
-  the root chain with the mini FAT, and its step limit is the number of mini FAT entries.
+  the root stream with the mini FAT, and its step limit is the number of mini FAT entries. The mini
+  FAT chain must be exactly the header's count of sectors. The root stream is the root entry's declared
+  size (at most `MAX_STREAM`, no longer than its chain), so no mini sector lies outside it.
 - Directory entries have 128 bytes: name length in bytes with the final zero at 64, type at 66, left,
-  right and child at 68, 72 and 76, start at 116, size at 120. Entry 0 must have type 5.
+  right and child at 68, 72 and 76, start at 116, size at 120. Entry 0 must have type 5. A size is the word at 120; version 4 adds the word at 124 as
+  its high half, and version 3 ignores it.
 - `ole_find` visits only the children of the root, through left and right, with a fixed stack of 64
   entries. More visits than entries, a number outside the directory, or a full stack is `Malformed`.
   A stream (type 2) needs an even name length from 2 to 64. Names are compared as UTF-16, exactly.

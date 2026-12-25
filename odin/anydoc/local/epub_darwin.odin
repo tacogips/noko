@@ -155,13 +155,7 @@ load_input :: proc(c: ^Run, index: int, fd: i32, opened: Meta, admit: anydoc.Bud
 	extra, ef := read_some(fd, probe_byte[:], b, l)
 	if ef != .None {return input, ef}
 	if extra != 0 {return input, .Io}
-	last, lok := fd_meta(fd)
-	if !lok {return input, .Io}
-	if v := anydoc.admit_read(facts_of(last, c.euid, c.dir_device), l, admit); v != .Ok {
-		return input, anydoc.verdict_failure(v)
-	}
-	if last.device != opened.device || last.inode != opened.inode || last.size != opened.size {return input, .Io}
-	return input, .None
+	return input, recheck(c, fd, opened, admit)
 }
 
 // Detect for a `PK 03 04` head with the book suffix: extend the head read on the same

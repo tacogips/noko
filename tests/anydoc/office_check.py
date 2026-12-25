@@ -20,7 +20,7 @@ LOCAL = PKG / "local"
 TESTS = ROOT / "tests/anydoc"
 LIMIT = 1800
 WORKERS = 3
-OFFICE_TESTS = 17
+OFFICE_TESTS = 23
 IMPORTS = {"base:runtime", "core:compress", "core:compress/deflate", "core:hash", "core:io",
            "core:slice", "core:unicode/utf8", ".."}
 CONTROLS = {
