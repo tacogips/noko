@@ -507,5 +507,7 @@ dependencies do not exist in this offline build.
 * Live remote Main-to-Sub federation and live external AI agent execution
   through `noko mesh serve` are not started in the offline CLI build. Agent
   execution remains gated behind the `Drone_Launcher` Miko callback interface.
+  Later: [noko-research-mesh](noko-research-mesh.md) replaces that callback with
+  an agent host, written but not yet built or run.
 * No Turso client, external endpoints, credentials, host configuration, or GUI
   controls are added.

@@ -33,6 +33,12 @@ foreign serve_sqlite {
 	sqlite3_column_int64 :: proc(stmt: rawptr, col: i32) -> i64 ---
 	@(private)
 	sqlite3_get_autocommit :: proc(db: rawptr) -> i32 ---
+	@(private)
+	sqlite3_changes :: proc(db: rawptr) -> i32 ---
+	@(private)
+	sqlite3_column_text :: proc(stmt: rawptr, col: i32) -> rawptr ---
+	@(private)
+	sqlite3_column_bytes :: proc(stmt: rawptr, col: i32) -> i32 ---
 }
 
 @(private)
@@ -42,6 +48,9 @@ BUSY_MS :: 5000
 
 @(private)
 SUB_TASKS :: "CREATE TABLE IF NOT EXISTS sub_tasks (task_id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)"
+
+@(private)
+SUB_RUNS :: "CREATE TABLE IF NOT EXISTS sub_runs (task_id TEXT PRIMARY KEY, attempt_id INTEGER NOT NULL, drone_id TEXT NOT NULL, terminal_status TEXT, reason TEXT NOT NULL, output_bytes INTEGER NOT NULL, output_total INTEGER NOT NULL, output_sha256 TEXT NOT NULL, updated_at INTEGER NOT NULL)"
 
 @(private)
 Value :: union {
@@ -177,31 +186,46 @@ start_txn :: proc(db: rawptr) -> store.Error {
 	return .None
 }
 
-// Create the sub task table of an admitted store.
+// Create the sub task tables of an admitted store.
 prepare_sub_tasks :: proc(root: string) -> store.Error {
 	db := open_db(root) or_return
 	defer close_db(db)
 	run(db, SUB_TASKS) or_return
+	run(db, SUB_RUNS) or_return
 	return run(db, "COMMIT")
 }
 
+// The zero value admits nothing.
+Admit_Outcome :: enum u8 {
+	Duplicate,
+	Full,
+	Created,
+}
+
 // Admit one task and its outbox record in one transaction. A repeated task id
-// changes nothing. target is empty while no main peer is enrolled.
-admit_task :: proc(root: string, task: Sub_Task, target: string, now_sec: i64) -> (created: bool, err: store.Error) {
+// changes nothing and is reported before a full node. max_drones zero means no
+// limit. target is empty while no main peer is enrolled.
+admit_task :: proc(root: string, task: Sub_Task, target: string, now_sec: i64, max_drones := 0) -> (outcome: Admit_Outcome, err: store.Error) {
 	db := open_db(root) or_return
 	defer close_db(db)
 	found := number(db, "SELECT count(*) FROM sub_tasks WHERE task_id = ?1", task.task_id) or_return
 	if found != 0 {
-		return false, .None
+		return .Duplicate, .None
+	}
+	if max_drones > 0 {
+		busy := number(db, "SELECT count(*) FROM sub_tasks WHERE status <> 'terminal'") or_return
+		if !has_room(busy, max_drones) {
+			return .Full, .None
+		}
 	}
 	run(db, "INSERT INTO sub_tasks(task_id, topic, payload, status, created_at) VALUES(?1, ?2, ?3, 'pending', ?4)", task.task_id, task.topic, task.payload, now_sec) or_return
 	key, kerr := strings.concatenate({"sub-task:", task.task_id}, context.temp_allocator)
 	if kerr != nil {
-		return false, .Out_Of_Memory
+		return .Duplicate, .Out_Of_Memory
 	}
 	run(db, "INSERT INTO outbox(message_key, target_env, payload) VALUES(?1, ?2, CAST(?3 AS BLOB))", key, target, task.payload) or_return
 	run(db, "COMMIT") or_return
-	return true, .None
+	return .Created, .None
 }
 
 queue_counts :: proc(root: string) -> (tasks, queued: i64, err: store.Error) {

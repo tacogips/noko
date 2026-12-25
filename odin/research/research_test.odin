@@ -99,3 +99,48 @@ values_keep_the_native_text_shapes :: proc(t: ^testing.T) {
 	testing.expect_value(t, rfc3339(0, &buf), "1970-01-01T00:00:00.000Z")
 	testing.expect_value(t, rfc3339(951_782_400_123, &buf), "2000-02-29T00:00:00.123Z")
 }
+
+@(test)
+rounds_stop_at_three_turns_and_two_drones :: proc(t: ^testing.T) {
+	// Typed out per round and drone count, from the design. Index 0 is -1.
+	Row :: [5]Round // drones -1, 0, 1, 2, 3
+	wanted := [5]Row{
+		{.Limit, .Limit, .Limit, .Limit, .Limit}, // round -1
+		{.Limit, .Launch, .Launch, .Limit, .Limit}, // round 0
+		{.Limit, .Launch, .Launch, .Limit, .Limit}, // round 1
+		{.Limit, .Limit, .Limit, .Limit, .Limit}, // round 2
+		{.Limit, .Limit, .Limit, .Limit, .Limit}, // round 3
+	}
+	quiet := [5]Row{
+		{.Limit, .Limit, .Limit, .Limit, .Limit},
+		{.Limit, .Answer, .Answer, .Answer, .Answer},
+		{.Limit, .Answer, .Answer, .Answer, .Answer},
+		{.Limit, .Answer, .Answer, .Answer, .Answer},
+		{.Limit, .Answer, .Answer, .Answer, .Answer},
+	}
+	for round in -1 ..= 3 {
+		for drones in -1 ..= 3 {
+			testing.expectf(t, decide_round(round, drones, true) == wanted[round + 1][drones + 1], "plan round %d drones %d", round, drones)
+			testing.expectf(t, decide_round(round, drones, false) == quiet[round + 1][drones + 1], "answer round %d drones %d", round, drones)
+		}
+	}
+}
+
+@(test)
+batches_of_one_to_four_turns_keep_the_exact_bound :: proc(t: ^testing.T) {
+	facts := Thread_Facts{owner = 7, topic = general(), status = .Open, revision = 3, last_seq = 0}
+	ask := Admission{owner = 7, topic = general(), revision = 3}
+	for width in u64(1) ..= 4 {
+		f, a := facts, ask
+		a.width = width
+		f.last_seq = max(i64) - i64(width)
+		testing.expectf(t, admit_append(f, a) == .Admitted, "width %d at the bound", width)
+		f.last_seq += 1
+		testing.expectf(t, admit_append(f, a) == .Overflow, "width %d past the bound", width)
+	}
+	for width in ([]u64{0, 5}) {
+		a := ask
+		a.width = width
+		testing.expectf(t, admit_append(facts, a) == .Overflow, "width %d is refused", width)
+	}
+}

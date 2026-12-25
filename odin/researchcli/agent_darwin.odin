@@ -1,9 +1,10 @@
 #+build darwin
 package researchcli
 
-// One foreground turn through the Miko backed Claude Code adapter.
+// One foreground answer turn through the Miko backed Claude Code adapter.
 
 import "../adapter"
+import rs "../research"
 import agent "../../vendor/miko/agent"
 import "core:encoding/json"
 import "core:strings"
@@ -14,8 +15,10 @@ import "core:sys/posix"
 TURN_DEADLINE_MS :: 120_000
 
 @(private)
-SYSTEM_PROMPT :: "Answer the research question from the supplied snippets only. Reply with exactly one JSON object and no other text. " +
-	"Fields: answer_markdown (string), cited_doc_keys (array of supplied doc_key strings), needs_research_drone (boolean), research_plan (string)."
+SYSTEM_PROMPT :: "Answer the research question from the supplied snippets and drone_outputs only. Reply with exactly one JSON object and no other text. " +
+	"Fields: answer_markdown (string), cited_doc_keys (array of supplied doc_key strings), needs_research_drone (boolean), research_plan (string). " +
+	"If they are not enough, set needs_research_drone to true and write in research_plan the complete task for one read-only agent; its answer is then added to drone_outputs. " +
+	"At most two drones run per question. Otherwise research_plan is an empty string."
 
 @(private)
 interrupted: bool
@@ -47,22 +50,30 @@ answer_release :: proc(a: ^Answer) {
 	a^ = {}
 }
 
-// Strict decoding of the structured turn. A plan is never an answer.
+// Strict decoding of the structured turn. A plan is never an answer. When the
+// turn asks for a drone only the plan is returned, as an owned copy; else plan
+// is empty.
 @(private)
-decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, problem: string) {
+decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, plan: string, problem: string) {
 	invalid :: "research agent returned an invalid answer"
 	value, err := json.parse(transmute([]u8)text, json.DEFAULT_SPECIFICATION, true)
-	if err != .None {return {}, invalid}
+	if err != .None {return {}, "", invalid}
 	defer json.destroy_value(value)
 	object, ook := value.(json.Object)
-	if !ook {return {}, invalid}
+	if !ook {return {}, "", invalid}
 	markdown, mok := object["answer_markdown"].(json.String)
 	cited, cok := object["cited_doc_keys"].(json.Array)
 	drone, dok := object["needs_research_drone"].(json.Boolean)
-	_, pok := object["research_plan"].(json.String)
-	if !mok || !cok || !dok || !pok {return {}, invalid}
-	if bool(drone) {return {}, "research drone execution is unavailable"}
-	if len(strings.trim_space(string(markdown))) == 0 {return {}, invalid}
+	research_plan, pok := object["research_plan"].(json.String)
+	if !mok || !cok || !dok || !pok {return {}, "", invalid}
+	if bool(drone) {
+		wanted := string(research_plan)
+		if len(strings.trim_space(wanted)) == 0 || len(wanted) > rs.MAX_TURN_BYTES {return {}, "", invalid}
+		copied, cerr := strings.clone(wanted)
+		if cerr != nil {return {}, "", invalid}
+		return {}, copied, ""
+	}
+	if len(strings.trim_space(string(markdown))) == 0 {return {}, "", invalid}
 	keys := make([dynamic]string)
 	for item in cited {
 		key, kok := item.(json.String)
@@ -75,17 +86,17 @@ decode_answer :: proc(text: string, sources: []Source) -> (out: Answer, problem:
 		if !found {
 			partial := Answer{cited = keys[:]}
 			answer_release(&partial)
-			return {}, "answer cites a document outside retrieved sources"
+			return {}, "", "answer cites a document outside retrieved sources"
 		}
 		append(&keys, strings.clone(string(key)))
 	}
 	out.markdown = strings.clone(string(markdown))
 	out.cited = keys[:]
-	return out, ""
+	return out, "", ""
 }
 
 @(private)
-run_agent :: proc(b: ^Binding, request_id, question: string, sources: []Source) -> (out: Answer, problem: string) {
+run_agent :: proc(b: ^Binding, request_id: string, round: int, question: string, sources: []Source, outputs: []string) -> (out: Answer, plan: string, problem: string) {
 	prompt := strings.builder_make()
 	defer strings.builder_destroy(&prompt)
 	strings.write_string(&prompt, `{"question":`)
@@ -99,9 +110,14 @@ run_agent :: proc(b: ^Binding, request_id, question: string, sources: []Source) 
 		json_string(&prompt, s.text)
 		strings.write_byte(&prompt, '}')
 	}
+	strings.write_string(&prompt, `],"drone_outputs":[`)
+	for output, i in outputs {
+		if i > 0 {strings.write_byte(&prompt, ',')}
+		json_string(&prompt, output)
+	}
 	strings.write_string(&prompt, "]}")
 
-	identity := adapter.Step_Identity{workflow_execution_id = request_id, step_id = "research", node_id = "research-answer", execution_index = 1}
+	identity := adapter.Step_Identity{workflow_execution_id = request_id, step_id = "research", node_id = "research-answer", execution_index = u32(round + 1)}
 	step := adapter.Step{
 		identity = identity, route = .Claude_Code, permission = .Deny_All, effort = .Medium,
 		model = b.model, prompt = strings.to_string(prompt), system_prompt = SYSTEM_PROMPT,
@@ -117,6 +133,6 @@ run_agent :: proc(b: ^Binding, request_id, question: string, sources: []Source) 
 	outcome := adapter.run_claude_step(step, &auth, launch, adapter.Limits{deadline_ms = TURN_DEADLINE_MS}, agent.Event_Sink{},
 		agent.Cancel{requested = cancel_requested}, context.allocator)
 	defer adapter.free_step_outcome(&outcome, context.allocator)
-	if outcome.reason != .None {return {}, "research agent did not complete"}
+	if outcome.reason != .None {return {}, "", "research agent did not complete"}
 	return decode_answer(outcome.result_text, sources)
 }

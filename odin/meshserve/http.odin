@@ -21,6 +21,7 @@ Head_State :: enum u8 {
 // The strings borrow from the request buffer.
 Head :: struct {
 	method, path:  string,
+	authorization: string, // "" when the header is absent
 	head_len:      int,
 	content_length: int,
 }
@@ -50,7 +51,7 @@ parse_head :: proc(data: []u8) -> (head: Head, state: Head_State) {
 	if head.path[0] != '/' || strings.index_byte(head.path, ' ') >= 0 {
 		return {}, .Bad
 	}
-	seen_length := false
+	seen_length, seen_authorization := false, false
 	for len(rest) > 0 {
 		next_end := strings.index(rest, "\r\n")
 		field := next_end < 0 ? rest : rest[:next_end]
@@ -62,6 +63,14 @@ parse_head :: proc(data: []u8) -> (head: Head, state: Head_State) {
 		name, value := field[:colon], strings.trim(field[colon + 1:], " \t")
 		if strings.equal_fold(name, "Transfer-Encoding") {
 			return {}, .Bad
+		}
+		if strings.equal_fold(name, "Authorization") {
+			if seen_authorization {
+				return {}, .Bad
+			}
+			seen_authorization = true
+			head.authorization = value
+			continue
 		}
 		if !strings.equal_fold(name, "Content-Length") {
 			continue
@@ -159,4 +168,22 @@ parse_sub_task :: proc(body: []u8) -> (task: Sub_Task, ok: bool) {
 	payload := object["payload"].(json.String) or_return
 	task = Sub_Task{string(id), string(topic), string(payload)}
 	return task, task_id_valid(task.task_id) && text_valid(task.topic, MAX_TOPIC) && text_valid(task.payload, MAX_PAYLOAD)
+}
+
+// Exactly {"task_id":ID}. The result is owned by the temp allocator.
+parse_cancel :: proc(body: []u8) -> (id: string, ok: bool) {
+	trimmed := strings.trim(string(body), " \t\r\n")
+	if !strings.has_prefix(trimmed, "{") || !strings.has_suffix(trimmed, "}") || !utf8.valid_string(trimmed) || !flat_object(body) {
+		return "", false
+	}
+	value, err := json.parse(body, .JSON, false, context.temp_allocator)
+	if err != .None {
+		return "", false
+	}
+	object := value.(json.Object) or_return
+	if len(object) != 1 {
+		return "", false
+	}
+	task_id := object["task_id"].(json.String) or_return
+	return string(task_id), task_id_valid(string(task_id))
 }

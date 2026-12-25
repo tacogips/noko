@@ -12,6 +12,14 @@ MAX_HITS :: 20
 REF_BYTES :: 36
 GENERAL_TOPIC :: "topic:general"
 
+// One question uses at most MAX_ROUNDS answer turns and MAX_DRONES drones. A
+// drone answer is cut to MAX_DRONE_BYTES. MAX_BATCH is User, one DroneRef per
+// drone and Bot.
+MAX_ROUNDS :: 3
+MAX_DRONES :: 2
+MAX_DRONE_BYTES :: 32768
+MAX_BATCH :: 2 + MAX_DRONES
+
 // Compile-time seeded defects for negative controls. Empty in production.
 MUTANT :: #config(RESEARCH_MUTANT, "")
 
@@ -47,7 +55,7 @@ Admission :: struct {
 	owner:    u64,
 	topic:    Topic_ID,
 	revision: u64,
-	width:    u64, // turns appended by this batch, 1 or 2
+	width:    u64, // turns appended by this batch, 1 to MAX_BATCH
 }
 
 Admit_Result :: enum u8 {

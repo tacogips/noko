@@ -57,6 +57,8 @@ USAGE :: `Usage: noko mesh <init|peer|serve|nodes|telemetry|delegate-policy> [ar
   peer add ENV --peer-id ID --role main|sub [--addr IP:PORT]
   peer remove ENV | peer list [--output text|json]
   serve | nodes [--output text|json] | telemetry [NODE] [--output text|json]
+  serve --authorize-launch --agent PROFILE --executable EXE [--home DIR] [--model MODEL] [--access LEVEL]
+        [--working-dir DIR] [--deadline-ms N] [--max-drones N]  (needs NOKO_MESH_LOCAL_TOKEN)
   delegate-policy set NODE --allow-tags TAGS | show NODE
 The root is NOKO_MESH_ROOT when set, else HOME/.noko/nokoapp.
 `

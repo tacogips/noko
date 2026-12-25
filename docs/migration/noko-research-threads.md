@@ -123,7 +123,7 @@ Historically submission serialized inbox insertion and selected an ephemeral hos
 
 Ordinary refusal leaves domain data unchanged, including no empty thread, partial pair, archive, card or hand-back. Keep failure receipts distinct from domain effects. Roll back precommit faults. After an uncertain commit or interruption report failure and reconcile on reopen by the intent's owner, operation and input. Never promise rollback after publication.
 
-Persistent host attachment, hook delivery, hand-back consumption and supervised read-only drones require their respective hosts. Do not start a service here. Reject unsupported execution explicitly, including unavailable agents and drone requests without supervision. Never treat a research plan as an answer. Historical bounds were three rounds and two drones. Preserve existing links without claiming new drone execution. Missing durable archive, queue, board or foreground support blocks acceptance of the affected command.
+Persistent host attachment, hook delivery and hand-back consumption require their respective hosts. Do not start a service here. Reject unsupported execution explicitly, including unavailable agents. A drone request starts a supervised read-only drone as [noko-research-mesh](noko-research-mesh.md) describes (written, not yet built or run). Never treat a research plan as an answer. The bounds are three rounds and two drones. Preserve existing links. Missing durable archive, queue, board or foreground support blocks acceptance of the affected command.
 
 ## Acceptance evidence
 

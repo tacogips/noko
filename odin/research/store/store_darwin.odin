@@ -282,15 +282,21 @@ Ask_Commit :: struct {
 	question: string, // redacted
 	answer:   string, // redacted
 	cited:    []string,
+	drones:   []string, // drone IDs, oldest first, borrowed; at most rs.MAX_DRONES
 	now_ms:   i64,
 }
 
-// Commit new metadata, the turn pair and the Done receipt together. The same
-// revision is compared again inside the write transaction.
+// Commit new metadata, the question, one DroneRef turn per drone, the answer
+// and the Done receipt together. The same revision is compared again inside the
+// write transaction.
 commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> Error {
 	ac := a
 	ref := ref_text(&ac.ref)
 	if len(a.question) > rs.MAX_TURN_BYTES || len(a.answer) > rs.MAX_TURN_BYTES {return .Invalid}
+	if len(a.drones) > rs.MAX_DRONES {return .Invalid}
+	for id in a.drones {
+		if _, ok := rs.thread_ref_parse(id); !ok {return .Invalid}
+	}
 	cited := strings.join(a.cited, "\n", context.temp_allocator)
 	c := open_conn(root, true, false) or_return
 	defer close_conn(&c)
@@ -306,7 +312,7 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 			owner = q.owner, topic = stored, status = t.status, failed = t.failed,
 			archived = t.note_id != 0, conflict = t.pending, revision = t.revision, last_seq = t.last_seq,
 		}
-		if rs.admit_append(facts, {owner = q.owner, topic = topic, revision = a.revision, width = 2}) != .Admitted {
+		if rs.admit_append(facts, {owner = q.owner, topic = topic, revision = a.revision, width = u64(2 + len(a.drones))}) != .Admitted {
 			return .Conflict
 		}
 		last = t.last_seq
@@ -323,6 +329,11 @@ commit_ask :: proc(root: string, q: Request, a: Ask_Commit, result: Result) -> E
 	if !pending {
 		last += 1
 		insert_turn(&c, q.owner, ref, last, .User, a.question, "", "") or_return
+	}
+	// The read side requires both columns of a DroneRef turn to be the drone ID.
+	for id in a.drones {
+		last += 1
+		insert_turn(&c, q.owner, ref, last, .DroneRef, id, "", id) or_return
 	}
 	insert_turn(&c, q.owner, ref, last + 1, .Bot, a.answer, cited, "") or_return
 	exec(c.db, "UPDATE threads SET revision=revision+1 WHERE owner=?1 AND id=?2", owner_key(q.owner), ref) or_return
