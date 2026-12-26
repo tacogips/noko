@@ -935,10 +935,14 @@ of the Python parts are `checks_test.py`, run by `verify:app-shell`):
   nothing and no dependent request follows.
 * A seeded Quint model counts only with exit 1, on both streams together one
   violation verdict (stdout) and one invariant error (stderr), and a new ITF
-  trace of that model whose last state shows the seeded defect. An undrawn send
-  is the step from that run Armed, and counts one send. A repeated request
-  follows a success: the reader wants the selection, nothing is in flight and not
-  every post was refused.
+  trace of that model, a nonempty regular file by `lstat`, whose last state
+  shows the seeded defect. An undrawn send is the step from that run Armed,
+  counts one send and has no ticket outstanding on either side. A repeated
+  request follows a success: the reader wants the selection, nothing is in flight
+  and not every post was refused; after a single success it has published no
+  detail or that of the selection, and none is on screen. A follow request beside
+  an open one names that one in `asked`, and while it is queued or has failed the
+  target is what was sent.
 * `held.py`: a failed check interrupts its own `noko`, waits, and kills only that
   child as a last resort. A signal that cannot be sent is reported and never skips
   a wait. Launches that are new in the private ledger are only
@@ -954,7 +958,9 @@ app suites: it admits at most two jobs at once (fewer when `MISE_JOBS` says so),
 accepts only one complete test summary with the expected total, names and exit
 status, each failure row whole up to its line end, and compares file trees only after every listing and read worked.
 Only LF ends a line: a summary or failure row hidden behind a carriage return, on
-either stream, contradicts the report.
+either stream, contradicts the report. So does a second record that begins the
+runner's count, whole or cut, at the start of a line or behind a carriage return.
+A forced exit has no such record at all.
 `harness_test.py` holds its controls.
 
 | Define | Defect | Must fail |

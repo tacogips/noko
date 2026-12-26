@@ -51,6 +51,16 @@ def output(total, failed=(), tail=None, name="appshell"):
     return "\n".join(lines) + "\n"
 
 
+def second_counts():
+    """(what, a count record that contradicts output(18))."""
+    return (("cut before the timing", "Finished 17 tests in "),
+            ("cut at the noun", "Finished 17 tests"),
+            ("cut in the noun", "Finished 17 te"),
+            ("cut after the count", "Finished 17"),
+            ("a whole conflict", "Finished 17 tests in 1ms. All tests were successful.\n"),
+            ("a duplicate", "Finished 18 tests in 1ms. All tests were successful.\n"))
+
+
 def read(text, code, out=""):
     return harness.read_summary(out, text, code, "appshell", 3, "control")
 
@@ -141,6 +151,23 @@ class Reader(unittest.TestCase):
             read("said on stderr\n", 0, out="said on stdout\n")
         for part in ("said on stderr", "said on stdout"):
             self.assertIn(part, str(caught.exception))
+
+
+    def test_a_second_count_is_refused(self):
+        clean = output(18, name="appservice")
+        for what, record in second_counts():
+            # A fragment before the report on its own stream ends its line there.
+            ended = record.rstrip("\n") + "\n"
+            for out, err in (("", clean + record), ("", ended + clean), (record, clean), (clean, record),
+                             ("", "note\r" + ended + clean), ("", clean + "\x1b[31m" + record + "\x1b[0m")):
+                with self.subTest(what, out=out[:20], err=err[:20]), self.assertRaises(AssertionError):
+                    harness.read_summary(out, err, 0, "appservice", 18, "control")
+        # The same words behind a prefix are a diagnostic, not a record, and so
+        # is another sentence that starts alike.
+        for note in ("note: Finished 17 tests in ", "[INFO ] --- Finished 17 tests in 1ms.\n",
+                     "Finished 17 jobs\n", "Finished\n"):
+            with self.subTest(note=note):
+                self.assertEqual(harness.read_summary(note, clean, 0, "appservice", 18, "control"), [])
 
 
 class Jobs(unittest.TestCase):
@@ -498,6 +525,11 @@ class FirstRun(unittest.TestCase):
                 self.first(out, err, code)
         with self.assertRaises(AssertionError):
             self.first(err=clean, count=17)
+        for what, record in second_counts():
+            for out, err in ((record, clean), (clean, record)):
+                with self.subTest(what, out=out[:20]), self.assertRaises(AssertionError):
+                    self.first(out, err)
+        self.first("note: Finished 17 tests in \n", clean)
 
 
 class ForcedExit(unittest.TestCase):
@@ -558,6 +590,14 @@ class ForcedExit(unittest.TestCase):
                     self.forced(package, good, out=out)
             with self.subTest(package=package, what="ordinary text on stdout"):
                 self.forced(package, good, out="[INFO ] --- note\n")
+            # The runner reported: the test ran on and was not forced out.
+            for completion in ("Finished 1 test in 1ms. The test failed.\n",
+                               "Finished 1 test in 1ms. The test was successful.\n",
+                               "Finished 1 test in "):
+                for out, err in (("", good + completion), (completion, good)):
+                    with self.subTest(package=package, completion=completion, out=out[:8]):
+                        with self.assertRaisesRegex(AssertionError, "reported completion"):
+                            self.forced(package, err, out=out)
 
     def test_the_fixtures_say_these_lines(self):
         sources = {"appservice": "appservice/appservice_test.odin", "cmd/noko-app": "cmd/noko-app/cleanup_darwin_test.odin"}

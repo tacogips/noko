@@ -205,14 +205,14 @@ fake_remove :: proc(user: rawptr, home: string, who: Who, revision: u64, a: mem.
 	if who.root != f.root {return .Unsafe}
 	if f.remove_result != .None {return f.remove_result}
 	for item, i in f.items {
-		if item.profile == who.profile && item.scope == who.scope && item.identity == who.identity {
-			ordered_remove(&f.items, i)
-			f.image.size += 1
-			f.removed += 1
-			break
-		}
+		if item.profile != who.profile || item.scope != who.scope || item.identity != who.identity {continue}
+		if item.revision != revision {return .Stale}
+		ordered_remove(&f.items, i)
+		f.image.size += 1
+		f.removed += 1
+		return .None
 	}
-	return .None
+	return .Not_Found
 }
 
 @(private = "file")
@@ -451,6 +451,10 @@ read_across_images_is_refused :: proc(t: ^testing.T) {
 		root, stamp := r.root, r.stamp
 		refused = read(r)
 		testing.expect_value(t, refused.status, appmodel.Read_Status.Failed)
+		// The list and the history are refused by the pin, which says nothing
+		// about the mode. The last swap is found by the second look at the folder.
+		told := CHANGED if swap == 2 else "The instances folder changed or is not safe to use."
+		testing.expect_value(t, appmodel.problem_text(&refused.problem), told)
 		testing.expect(t, refused.data == nil)
 		testing.expect_value(t, r.stamp, stamp)
 		testing.expect(t, r.root == root && len(r.rows) == 3)
@@ -607,6 +611,35 @@ remove_is_fenced :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.remove_calls, calls + 1)
 	testing.expect_value(t, f.removed, 1)
 	testing.expect_value(t, f.removed_revision, u64(2))
+
+	// The store changes after the publication and nothing polls: the stamped key
+	// still opens, and the store refuses the row it names.
+	for race in 0 ..< 2 {
+		clear(&f.items)
+		if !testing.expect(t, add(&f, "alpha", revision = u64(3 + 2 * race))) {return}
+		f.image.size += 1
+		if _, fresh := must_publish(t, r, 1); !fresh {return}
+		if race == 0 {
+			if !testing.expect(t, changed(&f)) {return}
+		} else {
+			clear(&f.items)
+			f.image.size += 1
+		}
+		image, left, asked := f.image, len(f.items), f.remove_calls
+		testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(r.stamp, 0)), Code.Stale)
+		testing.expect_value(t, f.remove_calls, asked + 1)
+		testing.expect_value(t, f.removed, 1)
+		testing.expect_value(t, len(f.items), left)
+		testing.expect(t, f.image == image)
+	}
+	// Published again, the current row is removed once.
+	if !testing.expect(t, add(&f, "alpha", revision = 6)) {return}
+	f.image.size += 1
+	if _, current := must_publish(t, r, 1); !current {return}
+	testing.expect_value(t, act(r, VERB_REMOVE, screenfence.key_make(r.stamp, 0)), Code.Done)
+	testing.expect_value(t, f.removed, 2)
+	testing.expect_value(t, f.removed_revision, u64(6))
+	testing.expect_value(t, len(f.items), 0)
 }
 
 @(test)
@@ -720,24 +753,462 @@ remove_needs_runs :: proc(t: ^testing.T) {
 @(private = "file")
 PLAN :: `{"format":"noko-local-v1","id":"daily","entryStepId":"s","nodes":[{"id":"n","kind":"literal","text":"synthetic"}],"steps":[{"id":"s","nodeId":"n"}],"transitions":[]}`
 
+// What the private store of a case is made through, so that a test can refuse
+// one call and count the others.
 @(private = "file")
-cpath :: proc(s: string) -> cstring {
-	return strings.clone_to_cstring(s, context.temp_allocator)
+Files :: struct {
+	paths:  mem.Allocator, // of every path of the setup
+	user:   rawptr, // lifetime: the caller's, for one setup
+	mkdir:  proc(user: rawptr, path: cstring) -> posix.result,
+	chmod:  proc(user: rawptr, path: cstring) -> posix.result,
+	open:   proc(user: rawptr, path: cstring) -> posix.FD, // a new file, to write
+	write:  proc(user: rawptr, fd: posix.FD, data: []u8) -> int,
+	fchmod: proc(user: rawptr, fd: posix.FD) -> posix.result,
+	close:  proc(user: rawptr, fd: posix.FD) -> posix.result,
+	create: proc(user: rawptr, target: instances.Target, definition: string) -> instances.Error,
+	// The operands of rename, spelled apart from every other path.
+	spell:    proc(user: rawptr, path: string, a: mem.Allocator) -> (cstring, mem.Allocator_Error),
+	rename:   proc(user: rawptr, from, to: cstring) -> c.int,
+	transact: proc(user: rawptr, target: instances.Target, call: ^Step_Call) -> instances.Error,
 }
 
 @(private = "file")
-put_file :: proc(t: ^testing.T, path, data: string) {
-	fd := posix.open(cpath(path), {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
-	testing.expect(t, fd >= 0)
-	testing.expect_value(t, int(posix.write(fd, raw_data(data), c.size_t(len(data)))), len(data))
-	testing.expect(t, posix.fchmod(fd, transmute(posix.mode_t)u16(0o600)) == .OK)
-	posix.close(fd)
+native_mkdir :: proc(user: rawptr, path: cstring) -> posix.result {
+	return posix.mkdir(path, transmute(posix.mode_t)u16(0o700))
 }
 
 @(private = "file")
-make_dir :: proc(t: ^testing.T, path: string) {
-	testing.expect(t, posix.mkdir(cpath(path), transmute(posix.mode_t)u16(0o700)) == .OK)
-	testing.expect(t, posix.chmod(cpath(path), transmute(posix.mode_t)u16(0o700)) == .OK)
+native_chmod :: proc(user: rawptr, path: cstring) -> posix.result {
+	return posix.chmod(path, transmute(posix.mode_t)u16(0o700))
+}
+
+@(private = "file")
+native_open :: proc(user: rawptr, path: cstring) -> posix.FD {
+	return posix.open(path, {.WRONLY, .CREAT, .EXCL}, transmute(posix.mode_t)u16(0o600))
+}
+
+@(private = "file")
+native_write :: proc(user: rawptr, fd: posix.FD, data: []u8) -> int {
+	return int(posix.write(fd, raw_data(data), c.size_t(len(data))))
+}
+
+@(private = "file")
+native_fchmod :: proc(user: rawptr, fd: posix.FD) -> posix.result {
+	return posix.fchmod(fd, transmute(posix.mode_t)u16(0o600))
+}
+
+@(private = "file")
+native_close :: proc(user: rawptr, fd: posix.FD) -> posix.result {
+	return posix.close(fd)
+}
+
+// The instance nightly of the plan at definition.
+@(private = "file")
+native_create :: proc(user: rawptr, target: instances.Target, definition: string) -> instances.Error {
+	created := instances.execute(target, {verb = .Create, identity = "nightly", workflow = "daily", display_name = "nightly", definition = definition})
+	defer instances.result_release(&created)
+	return created.error
+}
+
+@(private = "file")
+native_spell :: proc(user: rawptr, path: string, a: mem.Allocator) -> (cstring, mem.Allocator_Error) {
+	return strings.clone_to_cstring(path, a)
+}
+
+@(private = "file")
+native_rename :: proc(user: rawptr, from, to: cstring) -> c.int {
+	return posix.rename(from, to)
+}
+
+@(private = "file")
+native_transact :: proc(user: rawptr, target: instances.Target, call: ^Step_Call) -> instances.Error {
+	return instances.execution_transact(target, "nightly", true, nil, call, step_visit)
+}
+
+@(private = "file")
+native_files :: proc() -> Files {
+	return {
+		paths = context.temp_allocator,
+		mkdir = native_mkdir,
+		chmod = native_chmod,
+		open = native_open,
+		write = native_write,
+		fchmod = native_fchmod,
+		close = native_close,
+		create = native_create,
+		spell = native_spell,
+		rename = native_rename,
+		transact = native_transact,
+	}
+}
+
+// A new private folder. One that exists is refused and left as it is.
+@(private = "file")
+make_dir :: proc(files: ^Files, path: string) -> bool {
+	spelled, err := strings.clone_to_cstring(path, files.paths)
+	if err != nil {return false}
+	return files.mkdir(files.user, spelled) == .OK && files.chmod(files.user, spelled) == .OK
+}
+
+// Writes a new private file whole. A short write is continued, an interrupted
+// one repeated at most MOST_INTERRUPTS times in a row, and an opened file is
+// closed once, whatever failed.
+@(private = "file")
+put_file :: proc(files: ^Files, path, data: string) -> bool {
+	spelled, err := strings.clone_to_cstring(path, files.paths)
+	if err != nil {return false}
+	fd := files.open(files.user, spelled)
+	if fd < 0 {return false}
+	left := transmute([]u8)data
+	interrupts := 0
+	for len(left) > 0 {
+		n := files.write(files.user, fd, left)
+		if n > 0 && n <= len(left) {
+			left = left[n:]
+			interrupts = 0
+			continue
+		}
+		if n >= 0 || posix.errno() != .EINTR || interrupts == MOST_INTERRUPTS {break}
+		interrupts += 1
+	}
+	written := len(left) == 0 && files.fchmod(files.user, fd) == .OK
+	closed := files.close(files.user, fd) == .OK
+	return written && closed
+}
+
+// The folders `leaves` below home, in order. Nothing is tried after a path or a
+// folder that could not be made.
+@(private = "file")
+make_dirs :: proc(files: ^Files, home: string, leaves: []string) -> bool {
+	for leaf in leaves {
+		path, err := strings.concatenate({home, leaf}, files.paths)
+		if err != nil || !make_dir(files, path) {return false}
+	}
+	return true
+}
+
+// The folders `leaves` below home, then the plan and the instance nightly in the
+// store folder. made false: a step failed and nothing after it was tried. The
+// strings are of files.paths.
+@(private = "file")
+private_store :: proc(files: ^Files, home: string, leaves: []string) -> (target: instances.Target, definition: string, made: bool) {
+	if !make_dirs(files, home, leaves) {return {}, "", false}
+	root, root_err := strings.concatenate({home, FOLDER}, files.paths)
+	if root_err != nil {return {}, "", false}
+	plan, plan_err := strings.concatenate({home, "/plan.json"}, files.paths)
+	if plan_err != nil || !put_file(files, plan, PLAN) {return {}, "", false}
+	built := instances.Target{root = root, profile = "default", scope = .User}
+	if files.create(files.user, built, plan) != .None {return {}, "", false}
+	return built, plan, true
+}
+
+// Moves the store folder of target to its name with ".a" and makes another one,
+// with the same instance, under the old path. Nothing is tried after a step
+// that failed.
+@(private = "file")
+replace_store :: proc(files: ^Files, target: instances.Target, definition: string) -> bool {
+	from, from_err := files.spell(files.user, target.root, files.paths)
+	if from_err != nil {return false}
+	moved, moved_err := strings.concatenate({target.root, ".a"}, files.paths)
+	if moved_err != nil {return false}
+	to, to_err := files.spell(files.user, moved, files.paths)
+	if to_err != nil {return false}
+	if files.rename(files.user, from, to) != 0 {return false}
+	return make_dir(files, target.root) && files.create(files.user, target, definition) == .None
+}
+
+// Reload, Run and Start of nightly. Nothing is tried after a step that failed or
+// was refused. started false: session is zero.
+@(private = "file")
+start_session :: proc(files: ^Files, target: instances.Target, source: []u8, binding: instances.Binding) -> (session: u64, started: bool) {
+	call := Step_Call{source = source, request = {op = .Reload, expected = 1, candidate = {binding.revision, binding.instance}}}
+	if files.transact(files.user, target, &call) != .None || call.reason != .None {return}
+	call.request = {op = .Run, expected = 1}
+	if files.transact(files.user, target, &call) != .None || call.reason != .None || call.record.session == 0 {return}
+	reserved := call.record.session
+	call.request = {op = .Start, session = reserved}
+	if files.transact(files.user, target, &call) != .None || call.reason != .None {return}
+	if call.record.session != reserved || call.record.phase != .Running {return}
+	return reserved, true
+}
+
+// True only when the lookup shows that nothing is at path: it failed and said
+// ENOENT. Every other failure says nothing about the path.
+@(private = "file")
+shown_absent :: proc(lookup: proc(path: cstring, into: ^posix.stat_t) -> posix.result, path: string, a: mem.Allocator) -> bool {
+	spelled, err := strings.clone_to_cstring(path, a)
+	if err != nil {return false}
+	st: posix.stat_t
+	if lookup(spelled, &st) == .OK {return false}
+	return posix.errno() == .ENOENT
+}
+
+@(private = "file")
+entry_lookup :: proc(path: cstring, into: ^posix.stat_t) -> posix.result {
+	return posix.lstat(path, into)
+}
+
+@(private = "file")
+Fault :: enum {
+	None,
+	Paths, // no path can be allocated
+	Second_Folder,
+	Write,
+	One_Interrupt,
+	Endless_Interrupts,
+	Short_Writes,
+	Close, // reported after the whole plan was written
+	Source_Spelling,
+	Destination_Spelling,
+}
+
+// Counts the calls of one setup and refuses as `fault` says.
+@(private = "file")
+Probe :: struct {
+	fault:                                        Fault,
+	mkdirs, chmods, opens, writes, closes, creates: int,
+	spells, renames:                                int,
+	from, to:                                       string, // lifetime: the case's, for one replacement
+}
+
+@(private = "file")
+probe_files :: proc(p: ^Probe) -> Files {
+	files := native_files()
+	files.user = p
+	if p.fault == .Paths {files.paths = mem.Allocator{procedure = no_memory}}
+	files.mkdir = proc(user: rawptr, path: cstring) -> posix.result {
+		p := (^Probe)(user)
+		p.mkdirs += 1
+		if p.fault == .Second_Folder && p.mkdirs == 2 {
+			posix.errno(.EACCES)
+			return .FAIL
+		}
+		return native_mkdir(nil, path)
+	}
+	files.chmod = proc(user: rawptr, path: cstring) -> posix.result {
+		(^Probe)(user).chmods += 1
+		return native_chmod(nil, path)
+	}
+	files.open = proc(user: rawptr, path: cstring) -> posix.FD {
+		(^Probe)(user).opens += 1
+		return native_open(nil, path)
+	}
+	files.write = proc(user: rawptr, fd: posix.FD, data: []u8) -> int {
+		p := (^Probe)(user)
+		p.writes += 1
+		#partial switch p.fault {
+		case .Write:
+			posix.errno(.EIO)
+			return -1
+		case .One_Interrupt, .Endless_Interrupts:
+			if p.fault == .Endless_Interrupts || p.writes == 1 {
+				posix.errno(.EINTR)
+				return -1
+			}
+		case .Short_Writes:
+			return native_write(nil, fd, data[:min(len(data), 7)])
+		}
+		return native_write(nil, fd, data)
+	}
+	files.close = proc(user: rawptr, fd: posix.FD) -> posix.result {
+		p := (^Probe)(user)
+		p.closes += 1
+		closed := native_close(nil, fd)
+		if p.fault == .Close {return .FAIL}
+		return closed
+	}
+	files.create = proc(user: rawptr, target: instances.Target, definition: string) -> instances.Error {
+		(^Probe)(user).creates += 1
+		return native_create(nil, target, definition)
+	}
+	files.spell = proc(user: rawptr, path: string, a: mem.Allocator) -> (cstring, mem.Allocator_Error) {
+		p := (^Probe)(user)
+		p.spells += 1
+		if p.fault == .Source_Spelling && p.spells == 1 || p.fault == .Destination_Spelling && p.spells == 2 {
+			return nil, .Out_Of_Memory
+		}
+		return native_spell(nil, path, a)
+	}
+	files.rename = proc(user: rawptr, from, to: cstring) -> c.int {
+		p := (^Probe)(user)
+		p.renames += 1
+		// Only the two operands the control expects reach the system.
+		if from == nil || to == nil || string(from) != p.from || string(to) != p.to {return -1}
+		return native_rename(nil, from, to)
+	}
+	return files
+}
+
+@(private = "file")
+Setup_Case :: struct {
+	t:     ^testing.T, // lifetime: the test's, through the synchronous with_home
+	fault: Fault,
+	made:  bool,
+	want:  Probe,
+}
+
+@(private = "file")
+setup_fault_case :: proc(user: rawptr, home: string) {
+	of := (^Setup_Case)(user)
+	t := of.t
+	probe := Probe{fault = of.fault}
+	files := probe_files(&probe)
+	_, _, made := private_store(&files, home, {"/.noko", "/.noko/nokoapp", FOLDER})
+	testing.expect_value(t, made, of.made)
+	want := of.want
+	want.fault = of.fault
+	testing.expect_value(t, probe, want)
+	// The plan is whole wherever every write was let through.
+	if of.made || of.fault == .Close {
+		path, err := strings.concatenate({home, "/plan.json"}, context.temp_allocator)
+		if !testing.expect(t, err == nil, "the plan has no path") {return}
+		plan, whole := read_image_file(path)
+		testing.expect(t, whole && plan == PLAN, "not the whole plan")
+	}
+}
+
+@(private = "file")
+setup_faults :: proc(t: ^testing.T) {
+	short := (len(PLAN) + 6) / 7
+	cases := [?]Setup_Case{
+		{t, .None, true, {mkdirs = 3, chmods = 3, opens = 1, writes = 1, closes = 1, creates = 1}},
+		{t, .Short_Writes, true, {mkdirs = 3, chmods = 3, opens = 1, writes = short, closes = 1, creates = 1}},
+		{t, .One_Interrupt, true, {mkdirs = 3, chmods = 3, opens = 1, writes = 2, closes = 1, creates = 1}},
+		{t, .Endless_Interrupts, false, {mkdirs = 3, chmods = 3, opens = 1, writes = MOST_INTERRUPTS + 1, closes = 1}},
+		{t, .Write, false, {mkdirs = 3, chmods = 3, opens = 1, writes = 1, closes = 1}},
+		{t, .Close, false, {mkdirs = 3, chmods = 3, opens = 1, writes = 1, closes = 1}},
+		{t, .Second_Folder, false, {mkdirs = 2, chmods = 1}},
+		{t, .Paths, false, {}},
+	}
+	for &each in cases {
+		testing.expect(t, with_home(context.temp_allocator, &each, setup_fault_case), "no private home")
+	}
+}
+
+@(private = "file")
+Replace_Case :: struct {
+	t:     ^testing.T, // lifetime: the test's, through the synchronous with_home
+	fault: Fault,
+	made:  bool,
+	want:  Probe,
+}
+
+@(private = "file")
+replace_fault_case :: proc(user: rawptr, home: string) {
+	of := (^Replace_Case)(user)
+	t := of.t
+	files := native_files()
+	target, definition, made := private_store(&files, home, {"/.noko", "/.noko/nokoapp", FOLDER})
+	if !testing.expect(t, made, "no private store") {return}
+	moved, err := strings.concatenate({target.root, ".a"}, context.temp_allocator)
+	if !testing.expect(t, err == nil, "the moved folder has no path") {return}
+	probe := Probe{fault = of.fault, from = target.root, to = moved}
+	faulted := probe_files(&probe)
+	testing.expect_value(t, replace_store(&faulted, target, definition), of.made)
+	want := of.want
+	want.fault, want.from, want.to = of.fault, target.root, moved
+	testing.expect_value(t, probe, want)
+}
+
+// A spelling that is refused reaches no rename and no replacement.
+@(private = "file")
+replace_faults :: proc(t: ^testing.T) {
+	cases := [?]Replace_Case{
+		{t, .None, true, {spells = 2, renames = 1, mkdirs = 1, chmods = 1, creates = 1}},
+		{t, .Source_Spelling, false, {spells = 1}},
+		{t, .Destination_Spelling, false, {spells = 2}},
+	}
+	for &each in cases {
+		testing.expect(t, with_home(context.temp_allocator, &each, replace_fault_case), "no private home")
+	}
+}
+
+// One step of a session, by number, that goes wrong.
+@(private = "file")
+Session_Fault :: enum {
+	None,
+	Error,
+	Refused,
+	No_Session,
+	Other_Session,
+	Not_Running,
+}
+
+@(private = "file")
+Session_Probe :: struct {
+	fault:     Session_Fault,
+	at, calls: int,
+}
+
+// No step follows one that failed, was refused or gave the wrong record.
+@(private = "file")
+session_faults :: proc(t: ^testing.T) {
+	cases := [?]Session_Probe{
+		{.None, 0, 3},
+		{.Error, 1, 1},
+		{.Refused, 1, 1},
+		{.Error, 2, 2},
+		{.Refused, 2, 2},
+		{.No_Session, 2, 2},
+		{.Error, 3, 3},
+		{.Refused, 3, 3},
+		{.Other_Session, 3, 3},
+		{.Not_Running, 3, 3},
+	}
+	for each, i in cases {
+		probe := Session_Probe{fault = each.fault, at = each.at}
+		files := Files{user = &probe}
+		files.transact = proc(user: rawptr, target: instances.Target, call: ^Step_Call) -> instances.Error {
+			p := (^Session_Probe)(user)
+			p.calls += 1
+			call.reason = .None
+			#partial switch call.request.op {
+			case .Run:
+				call.record = {session = 4, phase = .Starting}
+			case .Start:
+				call.record = {session = call.request.session, phase = .Running}
+			}
+			if p.calls != p.at {return .None}
+			switch p.fault {
+			case .None:
+			case .Error:
+				return .IO
+			case .Refused:
+				call.reason = .Stale
+			case .No_Session:
+				call.record.session = 0
+			case .Other_Session:
+				call.record.session += 1
+			case .Not_Running:
+				call.record.phase = .Starting
+			}
+			return .None
+		}
+		session, started := start_session(&files, {}, nil, {})
+		testing.expectf(t, started == (each.fault == .None) && session == (4 if started else 0), "session %d", i)
+		testing.expectf(t, probe.calls == each.calls, "%d calls in case %d", probe.calls, i)
+	}
+}
+
+// Only a lookup that says ENOENT shows that a path is not there.
+@(private = "file")
+absence_control :: proc(t: ^testing.T) {
+	Case :: struct {
+		lookup: proc(path: cstring, into: ^posix.stat_t) -> posix.result,
+		absent: bool,
+	}
+	cases := [?]Case{
+		{proc(path: cstring, into: ^posix.stat_t) -> posix.result {posix.errno(.ENOENT); return .FAIL}, true},
+		{proc(path: cstring, into: ^posix.stat_t) -> posix.result {posix.errno(.EIO); return .FAIL}, false},
+		{proc(path: cstring, into: ^posix.stat_t) -> posix.result {posix.errno(.EACCES); return .FAIL}, false},
+		// A present entry, with an old ENOENT still in errno.
+		{proc(path: cstring, into: ^posix.stat_t) -> posix.result {posix.errno(.ENOENT); return .OK}, false},
+	}
+	for each, i in cases {
+		testing.expectf(t, shown_absent(each.lookup, "/absent", context.temp_allocator) == each.absent, "lookup %d", i)
+	}
+	// No path, so nothing is looked up and nothing is shown.
+	testing.expect(t, !shown_absent(cases[0].lookup, "/absent", mem.Allocator{procedure = no_memory}))
 }
 
 // A new private folder below TMPDIR, by its real path since the store refuses
@@ -806,8 +1277,10 @@ step_visit :: proc(ctx: rawptr, p: ^instances.Key_View) -> instances.Change {
 
 @(private = "file")
 IMAGE_LIMIT :: 1024 * 1024
+// The most times in a row that a read or a write of a test is interrupted before
+// it gives up.
 @(private = "file")
-IMAGE_INTERRUPTS :: 16
+MOST_INTERRUPTS :: 16
 
 // The file being compared. The native form and the faults of the control below
 // share read_whole.
@@ -819,7 +1292,7 @@ Image_Source :: struct {
 }
 
 // The whole file of at most limit bytes, or nothing. A short read is continued,
-// an interrupted one retried at most IMAGE_INTERRUPTS times in a row, and one
+// an interrupted one retried at most MOST_INTERRUPTS times in a row, and one
 // byte past the limit is asked for, so a cut file is never taken for a whole one.
 // The source is closed on every path. a is an arena: nothing is freed here.
 @(private = "file")
@@ -832,7 +1305,7 @@ read_whole :: proc(src: Image_Source, limit: int, a: mem.Allocator) -> (string, 
 		n, interrupted := src.read(src.user, data[used:])
 		if interrupted {
 			interrupts += 1
-			if interrupts > IMAGE_INTERRUPTS {break}
+			if interrupts > MOST_INTERRUPTS {break}
 			continue
 		}
 		if n < 0 || n > len(data) - used {break}
@@ -908,7 +1381,7 @@ only_whole_images_compare :: proc(t: ^testing.T) {
 	whole := Fake_Image{size = 10, chunk = 4, last = 'z', fail_at = -1}
 	refused := [?]Fake_Image {
 		{size = 10, chunk = 4, last = 'z', fail_at = 4}, // a prefix, then an error
-		{size = 10, chunk = 4, last = 'z', fail_at = -1, interrupts = IMAGE_INTERRUPTS + 1},
+		{size = 10, chunk = 4, last = 'z', fail_at = -1, interrupts = MOST_INTERRUPTS + 1},
 		{size = 10, chunk = 4, last = 'z', fail_at = -1, close_fails = true},
 		{size = 0, chunk = 4, fail_at = -1},
 		{size = IMAGE_LIMIT + 1, chunk = IMAGE_LIMIT + 1, last = 'z', fail_at = -1},
@@ -924,7 +1397,7 @@ only_whole_images_compare :: proc(t: ^testing.T) {
 	testing.expect_value(t, first, "aaaaaaaaaz")
 	testing.expect_value(t, short.closes, 1)
 	retried := whole
-	retried.interrupts = IMAGE_INTERRUPTS
+	retried.interrupts = MOST_INTERRUPTS
 	again, again_ok := read_fake_image(&retried, IMAGE_LIMIT)
 	testing.expect(t, again_ok && again == first)
 	changed := whole
@@ -947,6 +1420,10 @@ native_stop_without_journal :: proc(t: ^testing.T) {
 	testing.expect(t, with_home(context.temp_allocator, &calls, count))
 	testing.expect_value(t, calls, 1)
 
+	setup_faults(t)
+	replace_faults(t)
+	session_faults(t)
+	absence_control(t)
 	testing.expect(t, with_home(context.temp_allocator, t, native_stop_case), "no private home")
 }
 
@@ -956,48 +1433,36 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	store := native_store()
 	problem: appmodel.Problem
 	place, _, _ := store.place(store.user, home, &problem)
-	testing.expect_value(t, place, Place.Absent)
-	make_dir(t, fmt.tprintf("%s/.noko", home))
-	make_dir(t, fmt.tprintf("%s/.noko/nokoapp", home))
+	if !testing.expect_value(t, place, Place.Absent) {return}
+	files := native_files()
+	if !testing.expect(t, make_dirs(&files, home, {"/.noko", "/.noko/nokoapp"}), "no app folders") {return}
 	place, _, _ = store.place(store.user, home, &problem)
-	testing.expect_value(t, place, Place.Absent)
-	root := fmt.tprintf("%s%s", home, FOLDER)
-	make_dir(t, root)
-	definition := fmt.tprintf("%s/plan.json", home)
-	put_file(t, definition, PLAN)
-	target := instances.Target{root = root, profile = "default", scope = .User}
-
-	created := instances.execute(target, {verb = .Create, identity = "nightly", workflow = "daily", display_name = "nightly", definition = definition})
-	testing.expect_value(t, created.error, instances.Error.None)
-	instances.result_release(&created)
+	if !testing.expect_value(t, place, Place.Absent) {return}
+	target, definition, made := private_store(&files, home, {FOLDER})
+	if !testing.expect(t, made, "no private store") {return}
+	root := target.root
 
 	source, binding, why := instances.read_selection(definition, "daily")
-	testing.expect_value(t, why, instances.Error.None)
+	if !testing.expect_value(t, why, instances.Error.None) {return}
 	defer delete(source)
-	call := Step_Call{source = source, request = {op = .Reload, expected = 1, candidate = {binding.revision, binding.instance}}}
-	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &call, step_visit), instances.Error.None)
-	testing.expect_value(t, call.reason, execution.Reason.None)
-	call.request = {op = .Run, expected = 1}
-	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &call, step_visit), instances.Error.None)
-	testing.expect_value(t, call.reason, execution.Reason.None)
-	session := call.record.session
-	call.request = {op = .Start, session = session}
-	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &call, step_visit), instances.Error.None)
-	testing.expect_value(t, call.reason, execution.Reason.None)
+	session, started := start_session(&files, target, source, binding)
+	if !testing.expect(t, started, "no running session") {return}
 
-	image := fmt.tprintf("%s/instances.img", root)
+	image, image_err := strings.concatenate({root, "/instances.img"}, files.paths)
+	if !testing.expect(t, image_err == nil, "the image has no path") {return}
 	before, whole := read_image_file(image)
 	if !testing.expect(t, whole, "cannot read the whole image") {return}
 	pin: instances.Root_Pin
 	place, _, pin = store.place(store.user, home, &problem)
-	testing.expect_value(t, place, Place.Ready)
-	testing.expect(t, pin.inode != 0)
+	if !testing.expect_value(t, place, Place.Ready) {return}
+	if !testing.expect(t, pin.inode != 0) {return}
 	who := Who{profile = "default", scope = .User, identity = "nightly", root = pin}
 	listed := store.list(store.user, home, "default", .User, pin, context.allocator)
-	testing.expect_value(t, len(listed.items), 1)
+	rows := len(listed.items)
 	instances.result_release(&listed)
+	if !testing.expect_value(t, rows, 1) {return}
 	detail: Detail
-	testing.expect_value(t, store.runs(store.user, home, who, &detail, context.allocator), instances.Error.None)
+	if !testing.expect_value(t, store.runs(store.user, home, who, &detail, context.allocator), instances.Error.None) {return}
 	if !testing.expect_value(t, detail.run_count, 1) {return}
 	testing.expect_value(t, detail.runs[0].session, session)
 	testing.expect_value(t, detail.runs[0].phase, execution.Phase.Running)
@@ -1014,7 +1479,7 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	code := store.stop(store.user, home, who, detail.runs[0], virtual.arena_allocator(&arena))
 	testing.expect_value(t, code, Code.Unreachable)
 	after: Detail
-	testing.expect_value(t, store.runs(store.user, home, who, &after, context.allocator), instances.Error.None)
+	if !testing.expect_value(t, store.runs(store.user, home, who, &after, context.allocator), instances.Error.None) {return}
 	if !testing.expect_value(t, after.run_count, 1) {return}
 	testing.expect_value(t, after.runs[0].phase, execution.Phase.Running)
 	left, last := read_image_file(image)
@@ -1023,21 +1488,18 @@ native_stop_case :: proc(user: rawptr, home: string) {
 
 	// Another folder under the same path, with the same instance and the same
 	// running session: A's pin names none of it.
-	if !testing.expect(t, posix.rename(cpath(root), cpath(fmt.tprintf("%s.a", root))) == 0) {return}
-	make_dir(t, root)
-	again_created := instances.execute(target, {verb = .Create, identity = "nightly", workflow = "daily", display_name = "nightly", definition = definition})
-	testing.expect_value(t, again_created.error, instances.Error.None)
-	instances.result_release(&again_created)
-	second := Step_Call{source = source, request = {op = .Reload, expected = 1, candidate = {binding.revision, binding.instance}}}
-	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &second, step_visit), instances.Error.None)
-	second.request = {op = .Run, expected = 1}
-	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &second, step_visit), instances.Error.None)
-	second.request = {op = .Start, session = second.record.session}
-	testing.expect_value(t, instances.execution_transact(target, "nightly", true, nil, &second, step_visit), instances.Error.None)
-	testing.expect_value(t, second.reason, execution.Reason.None)
-	testing.expect_value(t, second.record.session, session)
+	if !testing.expect(t, replace_store(&files, target, definition), "no second store") {return}
+	second, restarted := start_session(&files, target, source, binding)
+	if !testing.expect(t, restarted, "no second running session") {return}
+	if !testing.expect_value(t, second, session) {return}
 	replaced, readable := read_image_file(image)
 	if !testing.expect(t, readable, "cannot read the whole image") {return}
+
+	run_path: [posix.PATH_MAX]u8
+	run_folder := fmt.bprintf(run_path[:], "%s/run-%d", root, session)
+	// A spelling that fills the buffer may be cut.
+	if !testing.expect(t, len(run_folder) < len(run_path), "the run folder has no path") {return}
+	testing.expect(t, shown_absent(entry_lookup, run_folder, context.temp_allocator), "a run folder before Stop")
 
 	refused_list := store.list(store.user, home, "default", .User, pin, context.allocator)
 	testing.expect_value(t, refused_list.error, instances.Error.Unsafe)
@@ -1058,8 +1520,7 @@ native_stop_case :: proc(user: rawptr, home: string) {
 	untouched, still := read_image_file(image)
 	if !testing.expect(t, still, "cannot read the whole image") {return}
 	testing.expect_value(t, untouched, replaced)
-	marker: posix.stat_t
-	testing.expect(t, posix.lstat(cpath(fmt.tprintf("%s/run-%d", root, session)), &marker) != .OK, "a stop marker")
+	testing.expect(t, shown_absent(entry_lookup, run_folder, context.temp_allocator), "a stop marker")
 	_, _, pin_b := store.place(store.user, home, &problem)
 	testing.expect(t, pin_b != pin && pin_b.inode != 0)
 }
@@ -2014,16 +2475,9 @@ refused_folder_release :: proc(t: ^testing.T) {
 @(private = "file")
 refused_release_case :: proc(user: rawptr, home: string) {
 	t := (^testing.T)(user)
-	for leaf in ([?]string{"/.noko", "/.noko/nokoapp", "/.noko/nokoapp/profiles", FOLDER}) {
-		make_dir(t, fmt.tprintf("%s%s", home, leaf))
-	}
-	root := fmt.tprintf("%s%s", home, FOLDER)
-	definition := fmt.tprintf("%s/plan.json", home)
-	put_file(t, definition, PLAN)
-	target := instances.Target{root = root, profile = "default", scope = .User}
-	created := instances.execute(target, {verb = .Create, identity = "nightly", workflow = "daily", display_name = "nightly", definition = definition})
-	testing.expect_value(t, created.error, instances.Error.None)
-	instances.result_release(&created)
+	files := native_files()
+	_, _, made := private_store(&files, home, {"/.noko", "/.noko/nokoapp", "/.noko/nokoapp/profiles", FOLDER})
+	if !testing.expect(t, made, "no private store") {return}
 
 	releases: Releases
 	release := screenprofiles.Release{user = &releases, close = release_counted}

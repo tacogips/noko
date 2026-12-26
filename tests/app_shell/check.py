@@ -228,7 +228,13 @@ def violated(result, trace, model, shows):
             and verdicts[0][1].startswith("[violation] Found an issue ") and "No violation found" not in whole,
             f"{model.name}: not one violation: exit {result.returncode}: {whole[-2000:]!r}")
     equal(errors, [("stderr", "error: Invariant violated")], model.name + " errors")
-    require(trace.is_file(), f"{model.name}: no trace of the violation")
+    # Not through a link: a link could name the trace of an earlier run.
+    try:
+        found = trace.lstat()
+    except OSError:
+        found = None
+    require(found is not None and stat.S_ISREG(found.st_mode) and found.st_size > 0,
+            f"{model.name}: no trace of the violation")
     try:
         data = strict_object(trace.read_bytes())
     except ValueError as error:
@@ -254,7 +260,9 @@ def sent_before_display(states):
     and makes Ready, so an undrawn send has shown 0 and a new Sent record. The
     step before it left that run Armed. confirm.qnt emit keeps the live runs of a
     confirmation and counts it and its send once, never more sends than
-    confirmations."""
+    confirmations. A ticket stays outstanding only while its send is Sent, so
+    none is open on either side of this step: with one, safe was at its limit
+    or past it before."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     record, event = last["c"], last["ev"]
     run = number(record["run"])
@@ -271,6 +279,7 @@ def sent_before_display(states):
             and number(event["ticket"]) == 0 and number(last["shown"]) == 0
             and armed["phase"] == "Armed" and number(armed["run"]) == run and number(armed["ticket"]) == 0
             and number(before["shown"]) == 0 and before["bad"] is False
+            and members(before["outstanding"]) == set() and members(last["outstanding"]) == set()
             and 0 <= prior_sends <= prior_confirms and number(last["sends"]) == prior_sends + 1
             and number(last["confirms"]) == prior_confirms + 1)
 

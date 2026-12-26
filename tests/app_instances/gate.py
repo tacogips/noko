@@ -70,7 +70,12 @@ def reposts_answered_key(states):
     selection, no request is in flight and not every post was refused. Each post
     took one ticket and, until this one, followed a move or a refusal
     (ask.qnt safe: posts <= moves + refusals). The state before it (quiet_before) had that key and no
-    request open already."""
+    request open already.
+
+    The reader loads only the identity it was asked for, and only a success
+    changes that. With a single success it has asked for the selection alone, so
+    it has published no detail or that one, and the screen, which does not show
+    the selection, shows none."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     event, seen = last["ev"], last["seen"]
     key = number(event["key"])
@@ -78,10 +83,13 @@ def reposts_answered_key(states):
     listed = number(last["list"])
     want, posts, refusals = number(last["want"]), number(last["posts"]), number(last["refusals"])
     moves = number(last["moves"])
+    read = number(last["read"])
+    loaded = read in (0, 1, 2) and (posts - refusals != 1 or (read in (0, selected) and shown == 0))
     answered = (want == selected and last["flight"] == {"#set": []} and 0 <= refusals < posts
                 and 0 <= moves and posts <= moves + refusals
                 and number(last["nextTicket"]) == posts + 1)
-    return (quiet_before(before, last) and answered and selected in (1, 2) and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected
+    return (quiet_before(before, last) and answered and loaded and selected in (1, 2)
+            and stamp in (1, 2, 3) and stamp <= listed <= 3 and key == stamp * 10 + selected
             # Some other detail or none is on screen.
             and shown in (0, 1, 2) and shown != selected
             and number(last["a"]["asked"]) == key and number(last["a"]["ticket"]) == 0

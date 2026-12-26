@@ -451,10 +451,11 @@ again after the period.
   `…/instances.img`: missing gives a zero stamp and Ready.
 * `list`: `instances.execute({root, profile, scope}, {verb = .List, all = true}, a)`.
   `show` and `remove` likewise with `.Show` and `.Remove` (`expected = revision`).
-  Errors as problems: `.Unsafe` "The instances folder must be private (mode
-  0700).", `.Corrupt` and `.Unsupported` "The instance store cannot be read by
-  this version.", `.Busy` "The instance store is in use by another command.",
-  others "The instances cannot be read."
+  Errors as problems: `.Unsafe` "The instances folder changed or is not safe to
+  use." (the store does not say whether the folder was replaced under the pin or
+  is unsafe, so no cause is named), `.Corrupt` and `.Unsupported` "The instance
+  store cannot be read by this version.", `.Busy` "The instance store is in use
+  by another command.", others "The instances cannot be read."
 * `runs`: `execution_transact(target, identity, false, nil, &call, visit_runs, a)`.
   The visitor copies the newest runs that are not retired out of `p.history`
   (`#reverse for`), counts them and returns no change. It leaves names alone.

@@ -46,6 +46,9 @@ COUNTS = {
 
 ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 SUMMARY = re.compile(r"Finished (\d+) tests? in \S+\.(.*)")
+# The start of the runner's count record, whole or cut anywhere after the count.
+# A diagnostic with a prefix of its own is none.
+COUNT_RECORD = re.compile(r"Finished \d+(?:(?: t| te| tes)?$| tests?\b)")
 # The whole record: " - package.name", padding, a tab, a reason and the LF.
 FAILED_LINE = re.compile(r" - (\w+)\.(\w+) *\t[ \t]*\S[^\n]*\n")
 
@@ -225,6 +228,13 @@ def package_name(package):
     return names.pop()
 
 
+def count_records(stdout, stderr):
+    """The records of both streams that begin the runner's count, without their
+    colour codes. A carriage return starts a record too."""
+    return [part for text in (stdout, stderr) for part in re.split(r"[\r\n]", ANSI.sub("", text))
+            if COUNT_RECORD.match(part.rstrip())]
+
+
 def read_summary(stdout, stderr, returncode, name, total, label):
     """The failed tests of one complete run of `total` tests of package `name`.
     Anything else that a run can end with is an error. Each stream is read by
@@ -244,6 +254,9 @@ def read_summary(stdout, stderr, returncode, name, total, label):
     found = [(stream, index, m) for stream, lines in enumerate(streams) for index, line in enumerate(lines)
              if (m := SUMMARY.fullmatch(line.rstrip()))]
     check(len(found) == 1, f"{len(found)} summaries")
+    # Another count, even one cut before its timing, contradicts the summary.
+    counts = count_records(stdout, stderr)
+    check(len(counts) == 1, f"runner count records {counts!r}")
     stream, at, summary = found[0]
     lines = streams[stream]
     # A row beside the report, whole or cut, contradicts it whatever it counts,
@@ -355,8 +368,8 @@ CLEANUP_RAN = "cleanup ran after a failed join"
 
 def require_forced_exit(package, stdout, stderr, returncode):
     """A held worker, then the forced exit, before anything unwound: on stderr
-    the held line once, then the report once, each ended by its LF, exit 1 and
-    no line of a deferred cleanup. No other line of either stream, a cut one
+    the held line once, then the report once, each ended by its LF, exit 1, no
+    line of a deferred cleanup and no count of the test runner. No other line of either stream, a cut one
     included, is one of either fixture. A report without a held worker shows
     nothing."""
     _, held, report = STUCK[package]
@@ -378,6 +391,10 @@ def require_forced_exit(package, stdout, stderr, returncode):
     check(not any(tail and any(marker.startswith(tail) for marker in markers) for tail in (out[-1], err[-1])),
           "a cut line of a fixture")
     check(CLEANUP_RAN not in stdout and CLEANUP_RAN not in stderr, "a deferred cleanup ran")
+    # The exit came before the runner could report: a completion, whole or cut,
+    # means the test ran to its end.
+    completed = count_records(stdout, stderr)
+    check(not completed, f"the runner reported completion {completed!r}")
 
 
 def forced_exit(package, directory, binary, run=subprocess.run):

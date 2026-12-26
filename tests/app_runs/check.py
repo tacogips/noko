@@ -87,21 +87,24 @@ def nothing_delivered(last):
 
 
 def followed(before, older, answers):
-    """follow.qnt target, of the state a post starts from while ticket `older`
-    is open: work(true) sets it to the key asked before the delivery, and before
-    the first work, a pending failure of ticket 1 included, it is 0. A later
-    success can be a pause, key 0; ticket 1 cannot."""
-    target = shell.number(before["target"])
-    if answers and answers[-1]["ok"] is True:
-        return 0 <= target <= 2 and target == shell.number(before["asked"]) and (older > 1 or target != 0)
-    return target == 0 if older == 1 else 0 <= target <= 2
+    """follow.qnt asked and target, of the state a post starts from while ticket
+    `older` is open. asked is the key of that request, which is never 0 for
+    ticket 1. While it is queued it is the head of the queue. work(true) sets
+    target to it; with the request queued or failed, target is still what was
+    sent. A later success can be a pause, key 0."""
+    asked, target = shell.number(before["asked"]), shell.number(before["target"])
+    if asked not in (0, 1, 2) or (older == 1 and asked == 0):
+        return False
+    if answers:
+        return target == (asked if answers[-1]["ok"] is True else shell.number(before["sent"]))
+    return queued_keys(before)[:1] == [asked] and target == shell.number(before["sent"])
 
 
 def appended(before, last):
     """follow.qnt post as a step: `last` is `before` with one request appended,
     for what was wanted under the next ticket, which is consumed. The answers,
     the target, the opening of the source and the inputs of isDue are kept. The
-    key asked before may be another. Integers are compared as read."""
+    key asked before is replaced (followed). Integers are compared as read."""
     if not before:
         return False
     (queued, answered), (now, delivered) = requests(before), requests(last)
@@ -142,11 +145,11 @@ def second_request(states):
 def posted_before_open(states):
     """follow.qnt: a post that queued a request before the source was open. It is
     the first violation, so it is ticket 1, and key 0 is not due before it. No
-    ticket was open, and with nothing sent nor worked the target was what was
-    sent, 0."""
+    ticket was open, nothing had been asked for, and with nothing sent nor
+    worked the target was what was sent, 0."""
     before, last = states[-2] if len(states) > 1 else {}, states[-1]
     queued, answered = requests(last)
-    return (appended(before, last) and shell.number(before["ticket"]) == 0
+    return (appended(before, last) and shell.number(before["ticket"]) == 0 and shell.number(before["asked"]) == 0
             and last["lastAction"] == "post" and last["ready"] is False and last["opened"] is False
             and queued == [1] and answered == [] and nothing_delivered(last) and shell.number(last["target"]) == 0
             and queued_keys(last) != [0] and posted(last, 1))

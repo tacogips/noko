@@ -98,7 +98,8 @@ reader_close :: proc(r: ^Reader) {
 @(private)
 error_text :: proc(why: instances.Error) -> string {
 	#partial switch why {
-	case .Unsafe: return "The instances folder must be private (mode 0700)."
+	// Also a folder replaced under the pin, so no cause is named.
+	case .Unsafe: return "The instances folder changed or is not safe to use."
 	case .Corrupt, .Unsupported: return "The instance store cannot be read by this version."
 	case .Busy: return "The instance store is in use by another command."
 	case .Resource: return "Not enough memory."
