@@ -214,6 +214,7 @@ Package_State :: enum u8 {
 	Other_Version, // installed, and another version is offered
 	Ambiguous,     // offered more than once, or its source is not one identity
 	Unsupported,   // not a workflow package
+	Unindexed,     // its registry has no index: shown, cannot be installed
 }
 Package :: struct {
 	key:                                     u64,
@@ -270,7 +271,7 @@ Store :: struct {
 	workflows:  proc(user: rawptr, a: mem.Allocator) -> ([]Found, string),
 	definition: proc(user: rawptr, id: string, a: mem.Allocator) -> (Definition, string),
 	packages:   proc(user: rawptr, listing: Listing, a: mem.Allocator) -> (json: string, problem: string),
-	offers:     proc(user: rawptr, a: mem.Allocator) -> (offers: []pkgcli.Offer, problem: string),
+	offered:    proc(user: rawptr, a: mem.Allocator) -> (rows: []pkgcli.Listed_Offer, problem: string),
 	install:    proc(user: rawptr, offer: pkgcli.Offer, a: mem.Allocator) -> (json, warning, problem: string, unknown: bool),
 }
 
@@ -325,7 +326,7 @@ workflow leaves the list, drop the wanted key and the graph.
    is exactly one, of kind `workflow`, with the same version and directory:
    `Changed`, "The registry changed. Look at it again before you install."
 3. `install(offer)` with the registry, root, directory, kind, name and version
-   of the row. `offers` is not called for a click. On a problem `Failed` with that text. Otherwise `Done` with
+   of the row. `offered` is not called for a click. On a problem `Failed` with that text. Otherwise `Done` with
    "Installed NAME VERSION.", taking the version from the entry with this name in
    the report. With N more entries: "Installed NAME VERSION and N packages it
    needs." (1: "1 package"). A warning is added after a space. After a commit
@@ -349,11 +350,15 @@ workflow leaves the list, drop the wanted key and the graph.
 A small window remains between steps 2 and 3. The text then names the version that
 was really installed.
 
-**Offered identities.** A read of the Offered part calls `offers` right after
-`packages`. A problem fails the part and keeps the old rows. A listed row takes
-the registry and root of the one offer with its name, version, directory and
-kind, compared in full; with none or two it is not typed, and an offered
-workflow that is not typed is `Ambiguous`. A change of registry or root, or of a
+**Offered rows.** A read of the Offered part calls `offered` once: every row
+comes with the source and choice of the same confirmed reading, so the texts of
+one root are never joined with the source of another. The reader passes its own
+allocator, copies the rows into the bundle and releases them once with
+`pkgcli.listing_destroy`, also when the rows did not change or a copy failed. No
+registry is an empty list; a read or memory failure keeps the old rows and is
+tried again. Only a name with one entry whose choice is `Installable` shows a
+source and can be installed; one entry that is `Browse_Only` is `Unindexed`, one
+that is `Ambiguous` is `Ambiguous`. A change of registry or root, or of a
 displayed title, description, workflow list or tags, gives the row a new offer
 serial, so an older click is `Changed`. The reread of a click compares those
 texts too, cut as they are shown, without keeping anything.
@@ -369,14 +374,15 @@ planhost.definition_caps(), scratch)`, `defer flowplan.release`, then
 
 * `list`: `packages[]` with `name`, `version`, `dependencies[]`. Both listings may
   also be the empty form with `"packages":[]`.
-* `search`: `packages[]` with `name`, `directory`, `kind`, and optional `version`,
-  `title`, `description`, `workflowIds[]`, `tags[]`.
+* `search`, read again for a click only: `packages[]` with `name`, `directory`,
+  `kind`, and optional `version`, `title`, `description`, `workflowIds[]`,
+  `tags[]`. The rows of the list come typed from `offered`.
 * Anything of another type makes the part fail with "The package list cannot be
   read." A `description` or joined list is cut at 480 bytes on a character
   boundary.
 
 Merge by name; both inputs are sorted by name. More than one offer for a name:
-`Ambiguous`, or the installed state if installed. Not a workflow and not
+`Ambiguous`, or the installed state if installed, and no source is shown. Not a workflow and not
 installed: `Unsupported`. `needs` comes from `dependencies` of the installed row;
 a search row gives no names of dependencies.
 
@@ -406,21 +412,15 @@ a search row gives no names of dependencies.
 * **`packages`**: `pkgcli.run({"list", "--scope", "user", "--output", "json"},
   real, real, a)`, or `search` with `"--limit", "2049"`. Exit 1 with "no local
   registry roots found" is no problem and gives an empty list.
-* **`offers`**: `pkgcli.find_offers({user_scope = true}, real, real, a)`: the
-  roots of the search, read twice. `.Missing` is an empty list, `.Unreadable`
-  "The package list cannot be read.".
-* **Paired listing** (not yet adopted by the screen): `pkgcli.find_listing`
-  returns the rows of the search, each with the identity of the root it was read
-  from, from one sample that a second reading confirmed. Release once with
-  `listing_destroy`. It selects with the search's own steps, so a limit cuts by
-  name and directory before `--all` orders by identity; an exact name or version
-  is selected before the cut. Only an `Installable` row carries registry and root;
-  `Ambiguous` means another identity shows alike, also past the limit;
-  `Browse_Only` comes from a root without `registry-index.json`, which `discover`
-  skips. `find_offer` and `find_offers` report indexed roots only. Where an
+* **`offered`**: `pkgcli.find_listing({user_scope = true}, real, real, a, 2049)`:
+  the rows of the search, each with the identity of the root it was read from,
+  from one sample that a second reading confirmed. `.Missing` is an empty list,
+  `.Unreadable` "The package list cannot be read.". It selects with the search's
+  own steps. Only an `Installable` row carries registry and root; `Ambiguous`
+  means another identity shows alike, also past the limit; `Browse_Only` comes
+  from a root without `registry-index.json`, which `discover` skips. Where an
   indexed and an indexless root hold the same registry, name and directory, the
-  search shows the indexed row. The two older calls pair rows and identities by
-  four texts and cannot tell which root a shown row came from.
+  search shows the indexed row. A listing of 2049 rows omits its last name.
 * **`install`**: `pkgstore_local.install_observed` with the listed offer, `{verb =
   .Install, target = offer.name, scope = "user", json = true}` and `Env{cwd = "/dev/null/noko-app", home = real,
   db_path = db}`. **The working folder must not exist**: `root_candidate` looks
@@ -511,7 +511,9 @@ window draws less and never fails.
   noko package update NAME --scope user";
   `Ambiguous`: "More than one entry has this name." and below it "Only if a
   registry has one such entry: noko package install NAME --registry ID --scope
-  user"; `Unsupported`: "This screen installs only workflow packages."
+  user"; `Unsupported`: "This screen installs only workflow packages.";
+  `Unindexed`, listed as "Browse only": "Browse only: its registry has no
+  registry-index.json."
   While the result of the last install of a row is a success with a warning,
   that row gets neither the run nor the update sentence.
   **Install** is drawn only whole: a window that cuts the button or its title

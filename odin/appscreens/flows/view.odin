@@ -378,6 +378,7 @@ state_title :: proc "contextless" (s: Package_State) -> string {
 	case .Other_Version: return "Other version"
 	case .Ambiguous: return "Ambiguous"
 	case .Unsupported: return "Unsupported"
+	case .Unindexed: return "Browse only"
 	}
 	return ""
 }
@@ -462,6 +463,9 @@ pane_line :: proc(f: ^appshell.Frame, x, width: f32, y: ^f32, text: string, styl
 UNRESOLVED_OFFER :: "The source of this offer is unclear. Cmd-R looks again."
 
 @(private)
+NO_INDEX :: "Browse only: its registry has no registry-index.json."
+
+@(private)
 draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, data: ^Data, a: Areas, p: ^Package) {
 	theme := v.theme
 	x := a.detail.left + 16
@@ -520,6 +524,8 @@ draw_package :: proc(s: ^Screen_State, v: ^appshell.View, f: ^appshell.Frame, da
 	case p.state == .Ambiguous:
 		// One listed row without one source: not a duplicate, and nothing to install.
 		sentence = UNRESOLVED_OFFER
+	case p.state == .Unindexed:
+		sentence = NO_INDEX
 	case p.state == .Unsupported:
 		sentence = "This screen installs only workflow packages."
 	}

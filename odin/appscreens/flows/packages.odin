@@ -22,9 +22,9 @@ MAX_ROWS_PER_LISTING :: MAX_PACKAGES + 1
 Listed :: struct {
 	name, directory, kind, version:           string,
 	title, description, workflows, tags, needs: string,
-	// The source of an offered row, when exactly one offer is that row.
+	// Of an offered row: its own source, "" unless choice is Installable.
 	registry, root:                             string,
-	typed:                                      bool,
+	choice:                                     pkgcli.Offer_Choice,
 }
 
 // Cuts at a character boundary.
@@ -82,14 +82,26 @@ text_of :: proc(row: json.Object, key: string, limit: int, a: mem.Allocator) -> 
 @(private = "file")
 Joined :: [MAX_JOINED + utf8.UTF_MAX]u8
 
+// Appends item i of a joined list at n^ of out.
+@(private = "file")
+join_item :: proc(out: ^Joined, n: ^int, i: int, text: string) {
+	if i > 0 {n^ += copy(out[n^:], ", ")}
+	n^ += copy(out[n^:], text)
+}
+
 // A list of strings joined with ", " and cut to MAX_JOINED bytes, in out.
 @(private = "file")
 joined_in :: proc(out: ^Joined, list: json.Array) -> string {
 	n := 0
-	for item, i in list {
-		if i > 0 {n += copy(out[n:], ", ")}
-		n += copy(out[n:], string(item.(json.String)))
-	}
+	for item, i in list {join_item(out, &n, i, string(item.(json.String)))}
+	return cut(string(out[:n]), MAX_JOINED)
+}
+
+// joined_in for typed texts.
+@(private = "file")
+joined_texts :: proc(out: ^Joined, list: []string) -> string {
+	n := 0
+	for text, i in list {join_item(out, &n, i, text)}
 	return cut(string(out[:n]), MAX_JOINED)
 }
 
@@ -103,7 +115,7 @@ joined_of :: proc(row: json.Object, key: string, a: mem.Allocator) -> (string, b
 	return keep(joined_in(&joined, list), a)
 }
 
-// The texts of an offered row that the pane shows, as parse_listing keeps them.
+// The texts of an offered row that the pane shows, as offered_listing keeps them.
 @(private)
 Displayed :: struct {
 	title, description, workflows, tags: string,
@@ -133,9 +145,9 @@ named_row :: proc(item: json.Value) -> (row: json.Object, name: string, ok: bool
 // Whether a fresh offered listing still offers what a row showed: exactly one
 // hit of the name, a workflow of that version and directory with the same
 // displayed texts. Every row is
-// checked as parse_listing checks it, in one pass over the parsed values, and
-// nothing is kept, joined or sorted. A listing as long as the search limit
-// omits its last name (parse_listing): a name then counts only when it and the
+// type checked in one pass over the parsed values, and nothing is kept or
+// sorted. A listing as long as the search limit
+// omits its last name (offered_listing): a name then counts only when it and the
 // names before it fill less than the limit. ok false: it cannot be read.
 @(private)
 still_offered :: proc(text, name, version, directory: string, shown: Displayed, scratch: mem.Allocator) -> (same: bool, ok: bool) {
@@ -169,73 +181,60 @@ by_name :: proc(a, b: Listed) -> bool {
 	return a.name < b.name
 }
 
-// Rows sorted by name, at most MAX_ROWS_PER_LISTING. Parsed values live in
-// scratch; every kept string is cloned into a. Version, kind and directory
-// identify an offer and are never cut. A search that returned as many hits as
-// it was asked for may have dropped hits of its last name, so an offered listing
-// then omits that name and sets cut_off. ok false: the listing cannot be read.
+// The installed rows of `list`, sorted by name, at most MAX_ROWS_PER_LISTING.
+// Parsed values live in scratch; every kept string is cloned into a. A version
+// is never cut. ok false: the listing cannot be read.
 @(private)
-parse_listing :: proc(text: string, listing: Listing, a, scratch: mem.Allocator) -> (rows: []Listed, cut_off, ok: bool) {
+parse_listing :: proc(text: string, a, scratch: mem.Allocator) -> (rows: []Listed, ok: bool) {
 	list := listing_rows(text, scratch) or_return
 	out, aerr := make([dynamic]Listed, 0, min(len(list), MAX_ROWS_PER_LISTING), a)
 	if aerr != nil {return}
 	for item in list {
 		row, name := named_row(item) or_return
 		r: Listed
-		kept: bool
-		r.name, kept = keep(name, a)
-		if !kept {return}
+		r.name = keep(name, a) or_return
 		r.version = text_of(row, "version", max(int), a) or_return
-		if listing == .Installed {
-			r.needs = joined_of(row, "dependencies", a) or_return
-		} else {
-			r.directory = text_of(row, "directory", max(int), a) or_return
-			r.kind = text_of(row, "kind", max(int), a) or_return
-			r.title = text_of(row, "title", MAX_JOINED, a) or_return
-			r.description = text_of(row, "description", MAX_JOINED, a) or_return
-			r.workflows = joined_of(row, "workflowIds", a) or_return
-			r.tags = joined_of(row, "tags", a) or_return
-		}
+		r.needs = joined_of(row, "dependencies", a) or_return
+		if _, e := append(&out, r); e != nil {return}
+	}
+	slice.stable_sort_by(out[:], by_name)
+	// safety: the rows live in the arena of the bundle and are never deleted.
+	return out[:min(len(out), MAX_ROWS_PER_LISTING)], true
+}
+
+// The paired rows of the registries, sorted by name, each with its own source
+// and choice. Every kept string is cloned into a, so found may be released.
+// Version, kind and directory identify an offer and are never cut. A search that
+// returned as many rows as it was asked for may have dropped rows of its last
+// name, so that name is omitted and cut_off set. ok false: no memory.
+@(private)
+offered_listing :: proc(found: []pkgcli.Listed_Offer, a: mem.Allocator) -> (rows: []Listed, cut_off, ok: bool) {
+	out, aerr := make([dynamic]Listed, 0, len(found), a)
+	if aerr != nil {return}
+	for f in found {
+		r := Listed{choice = f.choice}
+		r.name = keep(f.offer.name, a) or_return
+		r.version = keep(f.offer.version, a) or_return
+		r.directory = keep(f.offer.directory, a) or_return
+		r.kind = keep(f.offer.kind, a) or_return
+		r.registry = keep(f.offer.registry, a) or_return
+		r.root = keep(f.offer.root, a) or_return
+		r.title = keep(cut(f.title, MAX_JOINED), a) or_return
+		r.description = keep(cut(f.description, MAX_JOINED), a) or_return
+		workflows, tags: Joined
+		r.workflows = keep(joined_texts(&workflows, f.workflow_ids), a) or_return
+		r.tags = keep(joined_texts(&tags, f.tags), a) or_return
 		if _, e := append(&out, r); e != nil {return}
 	}
 	slice.stable_sort_by(out[:], by_name)
 	n := min(len(out), MAX_ROWS_PER_LISTING)
-	if listing == .Offered && len(list) >= MAX_ROWS_PER_LISTING {
+	if len(found) >= MAX_ROWS_PER_LISTING {
 		cut_off = true
 		last := out[n - 1].name
 		for n > 0 && out[n - 1].name == last {n -= 1}
 	}
 	// safety: the rows live in the arena of the bundle and are never deleted.
 	return out[:n], cut_off, true
-}
-
-@(private = "file")
-offer_by_name :: proc(a, b: pkgcli.Offer) -> bool {
-	return a.name < b.name
-}
-
-// A listed row takes the source of the one offer with its name, version,
-// directory and kind, compared in full. rows is sorted by name; offers is sorted
-// here and both are walked once. The kept texts are cloned into a. False: no
-// memory.
-@(private)
-join_offers :: proc(rows: []Listed, offers: []pkgcli.Offer, a: mem.Allocator) -> bool {
-	slice.sort_by(offers, offer_by_name)
-	j := 0
-	for &row in rows {
-		for j < len(offers) && offers[j].name < row.name {j += 1}
-		at, matches := 0, 0
-		for k := j; k < len(offers) && offers[k].name == row.name; k += 1 {
-			o := &offers[k]
-			if o.version != row.version || o.directory != row.directory || o.kind != row.kind {continue}
-			at, matches = k, matches + 1
-		}
-		if matches != 1 {continue}
-		row.registry = keep(offers[at].registry, a) or_return
-		row.root = keep(offers[at].root, a) or_return
-		row.typed = true
-	}
-	return true
 }
 
 // False when the tree found for the package that was asked for has another
@@ -273,6 +272,7 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 		p.name, kept = keep(name, a)
 		if !kept {return nil, false, false}
 		p.offers = offers
+		choice: pkgcli.Offer_Choice
 		if offers > 0 {
 			first := offered[j]
 			p.offered = keep(first.version, a) or_return
@@ -282,9 +282,13 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 			p.kind = keep(first.kind, a) or_return
 			p.workflows = keep(first.workflows, a) or_return
 			p.tags = keep(first.tags, a) or_return
-			p.registry = keep(first.registry, a) or_return
-			p.root = keep(first.root, a) or_return
-			p.typed = first.typed
+			choice = first.choice
+			// Under a name with several entries the source of the first row
+			// would be shown for all of them.
+			if offers == 1 {
+				p.registry = keep(first.registry, a) or_return
+				p.root = keep(first.root, a) or_return
+			}
 		}
 		if has_installed {
 			p.installed = keep(installed[i].version, a) or_return
@@ -295,8 +299,12 @@ merge_listings :: proc(installed, offered: []Listed, cut_off: bool, a: mem.Alloc
 		} else if p.kind != "workflow" {
 			p.state = .Unsupported
 		} else {
-			// A row whose source is not one identity cannot be installed.
-			p.state = .Offered if p.typed else .Ambiguous
+			// Only a row that names one indexed identity can be installed.
+			switch choice {
+			case .Installable: p.state = .Offered
+			case .Ambiguous: p.state = .Ambiguous
+			case .Browse_Only: p.state = .Unindexed
+			}
 		}
 		if _, e := append(&rows, p); e != nil {return nil, false, false}
 		if has_installed {
