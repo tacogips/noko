@@ -27,6 +27,9 @@ MUTANTS = [
      ["image_read_on_change", "read_across_images_is_refused"]),
     ("INSTANCES_SCREEN_MUTANT", "remove_unread", "appscreens/instances", ["remove_needs_runs"]),
     ("SETTINGS_SCREEN_MUTANT", "busy_clears", "appscreens/settings", ["busy_keeps_profiles", "one_write_at_a_time"]),
+    ("SETTINGS_SCREEN_MUTANT", "unbound_worker", "appscreens/settings", ["workers_send_names_the_shown_host"]),
+    # The production store of native_profiles refuses an unseen selection too.
+    ("SETTINGS_SCREEN_MUTANT", "unseen_color", "appscreens/settings", ["color_names_the_shown_profile", "native_profiles"]),
 ]
 
 

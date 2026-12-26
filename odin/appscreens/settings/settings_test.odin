@@ -48,6 +48,10 @@ Fake :: struct {
 	color_calls:    int,
 	color_change:   lc.Appearance_Change,
 	color_profile:  lc.Profile_Name,
+	color_seen:     lc.Observed_Selection, // active is in color_profile
+	color_reply:    lc.Reason, // other than None: what the store answers
+	observation:    webhost.Workers_Observation, // of the host on the port
+	command_seen:   webhost.Workers_Observation,
 	command_calls:  int,
 	command:        webhost.Workers_Command,
 	after:          After, // what the next commands do to the session
@@ -58,6 +62,7 @@ After :: enum u8 {
 	Keep,
 	Clear, // the host is gone: the session is cleared
 	Replace, // another host answered on the port
+	Refuse, // the host is not the observed one
 }
 
 @(private = "file")
@@ -122,15 +127,18 @@ fake_change :: proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.C
 }
 
 @(private = "file")
-fake_color :: proc(user: rawptr, target: ^lc.Locator, profile: string, change: lc.Appearance_Change) -> lc.Reason {
+fake_color :: proc(user: rawptr, home: string, seen: lc.Observed_Selection, color: lc.Color) -> lc.Reason {
 	f := (^Fake)(user)
 	f.color_calls += 1
-	f.color_change = change
-	f.color_profile = name_of(profile)
-	// The store of the diagnosis, and only at the revision it had.
-	if lc.locator_name(target) != profile || change.expected != f.settings {return .Stale}
+	f.color_change = {color = color, expected = seen.settings_revision}
+	f.color_profile = name_of(seen.active)
+	f.color_seen = seen
+	f.color_seen.active = ""
+	if f.color_reply != .None {return f.color_reply}
+	// The active profile, and only at the revision it had.
+	if seen.active != f.active || seen.settings_revision != f.settings {return .Stale}
 	f.settings += 1
-	f.color = change.color
+	f.color = color
 	return .None
 }
 
@@ -146,14 +154,17 @@ fake_workers :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session) ->
 	s.profile = {}
 	s.profile_n = copy(s.profile[:], f.served if f.served != "" else "default")
 	if f.fault != .None {return {}, f.fault}
+	s.ready = true
+	s.observation = f.observation
 	return f.view, .None
 }
 
 @(private = "file")
-fake_command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault {
+fake_command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault {
 	f := (^Fake)(user)
 	f.command_calls += 1
 	f.command = c
+	f.command_seen = seen
 	switch f.after {
 	case .Keep:
 	case .Clear:
@@ -163,6 +174,8 @@ fake_command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c:
 		s.profile = {}
 		s.profile_n = copy(s.profile[:], "b")
 		return .Conflict
+	case .Refuse:
+		return .Refused
 	}
 	return .None
 }
@@ -183,7 +196,7 @@ store_of :: proc(f: ^Fake) -> Store {
 
 @(private = "file")
 fake_make :: proc(names: []string, active := "default", a := context.allocator) -> (Fake, bool) {
-	f := Fake{state = .Ready, active = active, revision = 5, settings = 7, color = .Dark, fault = .Not_Running}
+	f := Fake{state = .Ready, active = active, revision = 5, settings = 7, color = .Dark, fault = .Not_Running, observation = 1}
 	f.names = make([dynamic]string, a)
 	for name in names {
 		n, err := append(&f.names, name)
@@ -488,6 +501,64 @@ color_sends_revision :: proc(t: ^testing.T) {
 	testing.expect_value(t, f.color_calls, 1)
 	testing.expect_value(t, f.color_change, lc.Appearance_Change{color = .Light, expected = 7})
 	testing.expect_value(t, lc.name_string(&f.color_profile), "default")
+}
+
+// The store is told exactly what was on screen, and its answer is the result.
+@(test)
+color_names_the_shown_profile :: proc(t: ^testing.T) {
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	f.generation, f.color = 3, .Light
+	r, ready := opened(t, &f)
+	if !ready {return}
+	defer reader_close(r)
+	read(r)
+	light := screenfence.key_make(1, int(lc.Color.Light))
+	testing.expect_value(t, act(r, VERB_COLOR, light), Code.Done)
+	testing.expect_value(t, f.color_seen, lc.Observed_Selection{catalog_revision = 5, generation = 3, settings_revision = 7})
+	testing.expect_value(t, lc.name_string(&f.color_profile), "default")
+	testing.expect_value(t, f.color_change.color, lc.Color.Light)
+	Answer :: struct {
+		reason: lc.Reason,
+		code:   Code,
+	}
+	for answer in ([?]Answer{{.Stale, .Stale}, {.Bad_Profile, .Stale}, {.Missing, .Stale}, {.Unsafe, .Failed}}) {
+		f.color_reply = answer.reason
+		calls := f.color_calls
+		testing.expect_value(t, act(r, VERB_COLOR, light), answer.code)
+		testing.expect_value(t, f.color_calls, calls + 1)
+	}
+}
+
+// A host that was restarted on the same port and profile is another one: a
+// button drawn for the first sends nothing.
+@(test)
+workers_send_names_the_shown_host :: proc(t: ^testing.T) {
+	f, built := fake_make({"default"})
+	if !testing.expect(t, built) {return}
+	defer fake_done(&f)
+	f.fault, f.writable, f.port, f.observation = .None, true, 1, 5
+	f.view = {enabled = true, count = 1, phase = .Stopped}
+	r, ready := opened(t, &f)
+	if !ready {return}
+	defer reader_close(r)
+	first := read(r)
+	if !testing.expect(t, first.data != nil) {return}
+	old := screenfence.key_make(first.data.workers.stamp, 0)
+	f.observation = 6
+	second := read(r)
+	testing.expect_value(t, act(r, VERB_START, old), Code.Stale)
+	testing.expect_value(t, f.command_calls, 0)
+	if !testing.expect(t, second.data != nil) {return}
+	next := screenfence.key_make(second.data.workers.stamp, 0)
+	testing.expect_value(t, act(r, VERB_START, next), Code.Done)
+	testing.expect_value(t, f.command_calls, 1)
+	testing.expect_value(t, f.command_seen, webhost.Workers_Observation(6))
+	// The host answers that it is no longer the one: nothing is repeated.
+	f.after = .Refuse
+	testing.expect_value(t, act(r, VERB_START, next), Code.Stale)
+	testing.expect_value(t, f.command_calls, 2)
 }
 
 @(test)

@@ -83,10 +83,11 @@ Store :: struct {
 	diagnose: proc(user: rawptr, home, profile: string) -> (lc.Diagnosis, lc.Locator, bool),
 	legacy:   proc(user: rawptr, home: string) -> bool,
 	change:   proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalog_Reason,
-	// Writes to the store that was diagnosed, with no second lookup by name.
-	color:    proc(user: rawptr, target: ^lc.Locator, profile: string, change: lc.Appearance_Change) -> lc.Reason,
+	// Writes only while the root still selects what seen names.
+	color:    proc(user: rawptr, home: string, seen: lc.Observed_Selection, color: lc.Color) -> lc.Reason,
 	workers:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.Snapshot, webhost.Workers_Fault),
-	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault,
+	// Sends only to the host that seen names.
+	command:  proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault,
 }
 
 SCREEN :: appshell.Screen {

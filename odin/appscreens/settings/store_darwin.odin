@@ -57,8 +57,11 @@ change :: proc(user: rawptr, home: string, input: lc.Catalog_Input) -> lc.Catalo
 }
 
 @(private = "file")
-color :: proc(user: rawptr, target: ^lc.Locator, profile: string, change: lc.Appearance_Change) -> lc.Reason {
-	_, reason := lc.set_appearance(target, profile, change)
+color :: proc(user: rawptr, home: string, seen: lc.Observed_Selection, color: lc.Color) -> lc.Reason {
+	buf: [approot.MAX_PATH]u8
+	root, ok := screenprofiles.root(home, buf[:])
+	if !ok {return .Unsafe}
+	_, reason := lc.set_observed_appearance(root, seen, color)
 	return reason
 }
 
@@ -68,8 +71,8 @@ workers :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session) -> (ww.
 }
 
 @(private = "file")
-command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command) -> webhost.Workers_Fault {
-	return webhost.workers_send(home, s, c)
+command :: proc(user: rawptr, home: string, s: ^webhost.Workers_Session, c: webhost.Workers_Command, seen: webhost.Workers_Observation) -> webhost.Workers_Fault {
+	return webhost.workers_send_bound(home, s, c, seen)
 }
 
 native_store :: proc() -> Store {
