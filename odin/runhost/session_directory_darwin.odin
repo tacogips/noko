@@ -164,8 +164,9 @@ directory_add :: proc(set: ^Directory_Set, id: u64, kind: u8) -> sd.Reason {
 @(private)
 directory_scan :: proc(root_fd: i32, set: ^Directory_Set) -> sd.Reason {
 	set^ = {}
-	fd := posix.openat(posix.FD(root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	fd := sys_openat(posix.FD(root_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return .Unavailable}
+	note_scan(i32(fd))
 	dir := posix.fdopendir(fd)
 	if dir == nil {
 		posix.close(fd)

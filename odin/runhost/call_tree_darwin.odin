@@ -406,8 +406,9 @@ calls_stage :: proc(s: ^Session, out: ^Report) -> bool {
 @(private)
 call_entries :: proc(calls_fd: i32, ctx: rawptr, visit: proc(ctx: rawptr, leaf: string)) -> bool {
 	// A fresh descriptor, so no shared directory offset is moved.
-	fd := posix.openat(posix.FD(calls_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	fd := sys_openat(posix.FD(calls_fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return false}
+	note_scan(i32(fd))
 	dir := posix.fdopendir(fd)
 	if dir == nil {
 		posix.close(fd)

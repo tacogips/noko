@@ -494,6 +494,7 @@ report_list :: proc(root_fd: i32, ids: ^Report_Ids) -> Report_Reason {
 	ids.n_hosts, ids.n_journals = 0, 0
 	duplicate := posix.dup(posix.FD(root_fd))
 	if duplicate < 0 {return .IO}
+	note_scan(i32(duplicate))
 	dir := posix.fdopendir(duplicate)
 	if dir == nil {
 		posix.close(duplicate)

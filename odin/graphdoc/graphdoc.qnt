@@ -54,15 +54,20 @@ module graphdoc {
 
   pure def admits(d: str, w: str): bool = selects(d, w) and d != "mutation"
 
-  // The runtime profile admits the root and then refuses the repeat.
-  pure def repeatRefused(g: str, d: str): bool = g == "runtime" and d == "repeat"
+  // The runtime profile has one root occurrence for the whole document,
+  // including unselected operations. Selection is performed before planning.
+  pure def exceedsRuntimeRoots(g: str, d: str): bool =
+    g == "runtime" and (d == "two" or d == "repeat")
+
+  pure def admittedRequest(g: str, d: str, w: str): bool =
+    admits(d, w) and not(exceedsRuntimeRoots(g, d))
 
   pure def readsOf(g: str, d: str, w: str): int =
-    if (admits(d, w) and not(repeatRefused(g, d))) 1 else 0
+    if (admittedRequest(g, d, w)) 1 else 0
 
   pure def resultOf(g: str, d: str, w: str, reader: str): str =
     if (not(selects(d, w))) "selection"
-    else if (not(admits(d, w)) or repeatRefused(g, d)) "rejected"
+    else if (not(admittedRequest(g, d, w))) "rejected"
     else if (g == "runtime" and reader == "fail") "failed"
     else "data"
 
@@ -73,7 +78,7 @@ module graphdoc {
     else if (outcome != "none" or stage == "done")
       commit("submit", reader, grant, doc, wanted, admitted, attempts, reads, "spent", stage)
     else
-      commit("submit", reader, grant, doc, wanted, admits(doc, wanted), attempts,
+      commit("submit", reader, grant, doc, wanted, admittedRequest(grant, doc, wanted), attempts,
              reads + readsOf(grant, doc, wanted), resultOf(grant, doc, wanted, reader), stage),
   }
 
@@ -119,9 +124,13 @@ module graphdoc {
     .then(finishCall).expect(stage == "done" and safe)
 
   run runtimeSuccess_run = init
-    .then(chooseGrant("runtime")).then(chooseDocument("two", "B")).then(submitRequest("ok"))
+    .then(chooseGrant("runtime")).then(chooseDocument("named", "A")).then(submitRequest("ok"))
     .expect(outcome == "data" and reads == 1 and admitted and safe)
     .then(finishCall).expect(stage == "done" and safe)
+
+  run runtimeRootBudget_run = init
+    .then(chooseGrant("runtime")).then(chooseDocument("two", "B")).then(submitRequest("ok"))
+    .expect(outcome == "rejected" and reads == 0 and not(admitted) and safe)
 
   run mixedGrant_run = init
     .then(chooseGrant("mixed")).then(chooseDocument("anon", "")).then(submitRequest("ok"))

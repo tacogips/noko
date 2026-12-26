@@ -11,12 +11,15 @@ import os
 from pathlib import Path
 import secrets
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -37,6 +40,59 @@ if scenario.get("signal"):
     os.kill(os.getpid(), signal.SIGKILL)
 sys.exit(scenario["code"])
 '''
+
+
+SIGNAL_CHECKER = r"""
+import os, signal, subprocess, sys, time
+from pathlib import Path
+
+ready, stubborn = Path(sys.argv[1]), sys.argv[2] == "stubborn"
+if stubborn:
+    child_ready = ready.with_suffix(".child")
+    code = (
+        "import os, signal, sys, time; from pathlib import Path; "
+        "signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+        "Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(30)"
+    )
+    child = subprocess.Popen([sys.executable, "-B", "-c", code, str(child_ready)])
+    end = time.monotonic() + 5
+    while not child_ready.is_file() and time.monotonic() < end:
+        time.sleep(0.01)
+    assert child_ready.is_file()
+    assert child.poll() is None
+ready.write_text(str(os.getpid()))
+time.sleep(30)
+"""
+
+SIGNAL_SUPERVISOR = r"""
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import local_quint
+
+work, checker, arrangement = Path(sys.argv[2]), sys.argv[3], sys.argv[4]
+
+def verify_one(name):
+    argv = [sys.executable, "-B", "-c", checker, str(work / (name + ".ready")), arrangement]
+    first = local_quint._run(argv, work, work / (name + ".log"), 30)
+    late = [sys.executable, "-B", "-c", "from pathlib import Path; Path('late-launch').touch()"]
+    second = local_quint._run(late, work, work / (name + ".late.log"), 30)
+    print(name, first, second, flush=True)
+    assert first[2] is not None and "stopped by a signal" in first[2], first
+    assert "stopped by a signal before launch" in second[2], second
+    (work / (name + ".classified")).touch()
+
+with local_quint.stop_on_signal():
+    if arrangement == "pool":
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(verify_one, name) for name in ("first", "second")]
+            for future in futures:
+                future.result()
+    else:
+        verify_one("first")
+"""
 
 
 def launch(port, pid=4242):
@@ -303,6 +359,78 @@ class SupervisedAttempts(Fixture):
             lq.verify(MODEL, "safe", 8, "safe", self.work, self.evidence, "step",
                       argv_builder=lambda *a: [str(self.work / "missing-binary")])
         self.assertIn("launch failure", caught.exception.records[0]["verdict"])
+
+    def test_exception_reaps_the_group_and_preserves_the_exception(self):
+        real_popen = subprocess.Popen
+        started = []
+
+        def checker(*args, **kwargs):
+            child = real_popen(*args, **kwargs)
+            if started:
+                return child
+            started.append(child)
+            wait = child.wait
+
+            def fail_once(*args, **kwargs):
+                child.wait = wait
+                raise RuntimeError("wait failed")
+
+            child.wait = fail_once
+            return child
+
+        with mock.patch.object(lq.subprocess, "Popen", side_effect=checker):
+            with self.assertRaisesRegex(RuntimeError, "^wait failed$"):
+                lq._run([sys.executable, "-B", "-c", "import time; time.sleep(30)"],
+                        self.work, self.evidence / "exception.log", 30)
+        self.assertEqual(len(started), 1)
+        self.assertIsNotNone(started[0].returncode)
+        groups = subprocess.check_output(["/bin/ps", "-axo", "pgid="], text=True, timeout=5).split()
+        self.assertNotIn(str(started[0].pid), groups)
+
+    def test_termination_reaps_owned_checkers_and_prevents_new_launches(self):
+        for arrangement in ("single", "pool", "stubborn"):
+            with self.subTest(arrangement=arrangement):
+                work = self.work / arrangement
+                work.mkdir()
+                names = ("first", "second") if arrangement == "pool" else ("first",)
+                ready = [work / (name + ".ready") for name in names]
+                argv = [sys.executable, "-B", "-c", SIGNAL_SUPERVISOR, str(ROOT / "scripts"),
+                        str(work), SIGNAL_CHECKER, arrangement]
+                groups = []
+                with (self.evidence / (arrangement + ".log")).open("wb") as output:
+                    proc = subprocess.Popen(argv, stdout=output, stderr=subprocess.STDOUT)
+                    try:
+                        end = time.monotonic() + 10
+                        while not all(p.is_file() and p.stat().st_size for p in ready):
+                            self.assertIsNone(proc.poll())
+                            self.assertLess(time.monotonic(), end, "checkers never became ready")
+                            time.sleep(0.01)
+                        groups = [int(p.read_text()) for p in ready]
+                        proc.send_signal(signal.SIGTERM)
+                        self.assertEqual(proc.wait(timeout=16), 143)
+                        self.assertFalse((work / "late-launch").exists())
+                        for name in names:
+                            self.assertTrue((work / (name + ".classified")).is_file(),
+                                            (self.evidence / (arrangement + ".log")).read_text())
+                        remaining = subprocess.check_output(["/bin/ps", "-axo", "pgid="], text=True, timeout=5).split()
+                        for group in groups:
+                            self.assertNotIn(str(group), remaining)
+                    finally:
+                        if proc.poll() is None:
+                            proc.terminate()
+                            try:
+                                proc.wait(timeout=16)
+                            except subprocess.TimeoutExpired:
+                                proc.kill()
+                                proc.wait(timeout=5)
+                        for group in groups:
+                            try:
+                                os.killpg(group, signal.SIGKILL)
+                            except ProcessLookupError:
+                                pass
+                            except PermissionError:
+                                if lq._group_exists(group):
+                                    raise
 
     def test_sink_receives_failed_attempts(self):
         sink = []

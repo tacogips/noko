@@ -48,7 +48,14 @@ Select_Fn :: #type proc "contextless" (dir, pinned: i32) -> Reason
 @(private)
 native_select :: proc "contextless" (dir, pinned: i32) -> Reason {
  if posix.renameat(posix.FD(dir), "pending", posix.FD(dir), "journal") != .OK {return .IO}
- if posix.fsync(posix.FD(dir)) != .OK || fullsync(pinned) != .None {return .IO}
+ when RUNHOST_DRIVER {
+  probe_cut("select_renamed")
+  if probe_fault("select_sync") {return .IO}
+ }
+ if posix.fsync(posix.FD(dir)) != .OK {return .IO}
+ when RUNHOST_DRIVER {probe_cut("select_directory")}
+ if fullsync(pinned) != .None {return .IO}
+ when RUNHOST_DRIVER {probe_cut("select_volume")}
  return .None
 }
 

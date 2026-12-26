@@ -211,12 +211,16 @@ fake_draw :: proc(user: rawptr, screen: ^ui.Screen) -> bool {
 	return true
 }
 
+READS_PAST_SCRIPT :: 4
+
 fake_read :: proc(user: rawptr, dst: []byte) -> (int, bool) {
 	f := (^Fake)(user)
 	if f.fail_read {return 0, false}
 	if f.at < len(f.commands_at_read) {f.commands_at_read[f.at] = f.commands}
 	data := "q"
 	if f.at < len(f.reads) {data = f.reads[f.at]}
+	// Past the script q must end the desk. A session that keeps reading fails.
+	if f.at >= len(f.reads) + READS_PAST_SCRIPT {return 0, false}
 	if f.at == f.change_at {
 		// Past the poll time, so the row is read again after this read.
 		f.stamp = 2
@@ -302,7 +306,7 @@ desk_confirms_only_the_shown_subject :: proc(t: ^testing.T) {
 
 @(test)
 desk_sends_once :: proc(t: ^testing.T) {
-	f := Fake{reads = []string{"m", "hi", "\rx", "\r"}, change_at = -1, screen = .Topic}
+	f := Fake{reads = []string{"m", "hi", "\rx", "\r", "\x07"}, change_at = -1, screen = .Topic}
 	testing.expect(t, session(&f))
 	// Enter came with another byte, then alone.
 	testing.expect_value(t, f.commands_at_read[3], 0)

@@ -605,6 +605,26 @@ def answered_cases(binary, driver, base):
     check(owner.returncode == 0, f"the gated run completes: {owner.returncode}")
     check("t-c" not in flags("completed"), "the completed task leaves the list")
 
+    # Each worker result is a file of its run. Losing one fails every read of it.
+    host = w.store / "h-0000000000000003"
+    paths = sorted(host.glob("r-*"))
+    need(len(paths) == 2, f"expected exactly two worker result paths: {paths}")
+    results = {p.read_bytes(): p for p in paths}
+    need(set(results) == {b"true-out", b"right-out"}, f"two committed worker results: {sorted(results)}")
+    code, whole = w.lookup("t-c")
+    need(code == 0 and whole["handover"], f"packet of the completed run: {whole}")
+    aside = w.base / "aside"
+    for text, path in results.items():
+        path.rename(aside)
+        try:
+            code, value = w.lookup("t-c")
+            check(code == 1 and value["handover"] is None and error_code(value) == "internal",
+                  f"missing result {text}: {value}")
+        finally:
+            aside.rename(path)
+        code, value = w.lookup("t-c")
+        check(code == 0 and value == whole, f"restored result {text}: {value}")
+
 
 def cancelled_cases(binary, base):
     w = World(binary, base / "cancelled")
@@ -684,15 +704,10 @@ def evidence_cases(binary, driver, base):
             check(code == 1 and error_code(value) == "internal" and value["requestId"] is None,
                   f"request over substituted {name}: {value}")
 
-    seed = [p for p in host(1).iterdir() if p.is_file() and p.read_bytes() == b"go"]
-    need(len(seed) == 1, f"one committed seed result: {seed}")
-    aside = w.base / "seed-result"
-    seed[0].rename(aside)
-    try:
-        reads_fail("missing seed result")
-    finally:
-        aside.rename(seed[0])
-    reads_recover("missing seed result")
+    # Only an agent or command result is a file. The literal's text is replayed
+    # from the frozen source, whose substitution is refused above.
+    results = sorted(p.name for p in host(1).glob("r-*"))
+    check(results == [], f"a parked pause holds no result file: {results}")
 
     old = (host(1) / "receipt").read_bytes()
     w.answer_then_crash(1, q1, "true")

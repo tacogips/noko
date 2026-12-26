@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
 """Phase 6 restart, fault and integrity checks of real noko processes.
 
-    python -B tests/prompt_stress/check.py NOKO NOKO_DRIVER READER WORK_DIRECTORY
+    python -B tests/prompt_stress/check.py NOKO NOKO_DRIVER READER TYPED WORK_DIRECTORY
 
 NOKO is the checked CLI, NOKO_DRIVER the same CLI built with
 RUNHOST_DRIVER=true (test-only process cuts) and READER the native reader in
-reader/. "check.py --scan-logs LOG..." scans finished tool logs. The case helpers, the independent wire encoder and the ordinary
+reader/. TYPED runs the public typed host entry and records store access.
+"check.py --scan-logs LOG..." scans finished tool logs. The case helpers, the independent wire encoder and the ordinary
 control scenarios are those of tests/prompt_turns/check.py. The provider is its
 offline fixture, changed to claim its start marker on entry. Offline: no
 network, credential or user data.
 """
+import hashlib
 import importlib.util
 import json
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -44,16 +47,18 @@ MANIFEST = (
     + [f"provider-bound-{d}" for d in ("smaller", "equal", "larger")] + ["provider-larger-encoded"]
     + ["restart-history", "race-first", "race-swapped", "busy-cancel-damaged"]
     + ["integrity-parked", "integrity-completed", "legacy-repair", "monitored-repair"]
-    + ["zero-replacements", "content-bounds", "changed-boot", "expired-deadline"]
+    + ["zero-replacements", "terminal-step-limit", "content-bounds", "changed-boot", "expired-deadline"]
     + ["cut-" + n for n in ("run-before-reserve", "run-after-reserve", "run-before-dispatch",
                             "run-after-dispatch", "run-seed-receipt", "run-agent-dispatch",
                             "retry-before-rename", "retry-after-ack", "retry-before-dispatch",
                             "retry-after-dispatch", "retry-after-receipt")]
-    + ["privacy"]
+    + ["cut-host-" + n for n in ("image", "pending", "renamed", "directory", "volume", "result", "lost-ack")]
+    + ["cut-reopen", "fault-sync", "receipt-walk", "sealed-route", "typed-zero-open", "privacy"]
 )
 
 observed = []
 sources = {}
+streams = {"stdout": [], "stderr": []}
 last_checked = 0
 
 
@@ -84,11 +89,13 @@ def entry_fake(text):
                 "        sys.exit(9)\n"
                 "    raw = sys.stdin.buffer.read()\n")
     argv_line = '    write_exclusive(f"argv-{n}.json", json.dumps(sys.argv[1:]).encode())\n'
-    return swap(text, argv_line, argv_line + '    write_exclusive(f"ready-{n}", b"1")\n')
+    return swap(text, argv_line, argv_line +
+                '    write_exclusive(f"exe-{n}", os.fsencode(sys.argv[0]))\n'
+                '    write_exclusive(f"ready-{n}", b"1")\n')
 
 
-def private_cli(self, argv, binary=None, extra=None):
-    """One process with its own working directory, HOME and temporary directory."""
+def private_environment(self):
+    """The command and its tools see only the fixture's private configuration."""
     env = {"PATH": "/usr/bin:/bin", "ANTHROPIC_API_KEY": CREDENTIAL_CANARY}
     for name, keys in (("cli-cwd", ()), ("cli-home", ("HOME",)), ("cli-tmp", ("TMPDIR", "TMP", "TEMP"))):
         path = self.dir / name
@@ -102,28 +109,56 @@ def private_cli(self, argv, binary=None, extra=None):
         config.chmod(0o700)
         (config / "models.conf").write_bytes((self.dir / ".noko" / "nokoapp" / "models.conf").read_bytes())
         (config / "models.conf").chmod(0o600)
+    return env
+
+
+def private_cli(self, argv, binary=None, extra=None):
+    sources.setdefault(self.store, self.file.read_bytes())
+    env = private_environment(self)
     env.update(extra or {})
     r = subprocess.run([binary or self.noko, *argv], capture_output=True, timeout=120, env=env,
                        cwd=self.dir / "cli-cwd")
-    turns.outputs.append(r.stdout + r.stderr)
+    capture(r.stdout, r.stderr)
     view = json.loads(r.stdout) if r.stdout.startswith(b"{") else None
     return r.returncode, view, r.stderr.decode("utf-8", "replace")
 
 
+def capture(stdout, stderr):
+    turns.outputs.append(stdout + stderr)
+    streams["stdout"].append(stdout)
+    streams["stderr"].append(stderr)
+
+
+def finished(running):
+    try:
+        stdout, stderr = running.communicate(timeout=WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
+        running.kill()
+        running.communicate(timeout=5)
+        raise
+    capture(stdout, stderr)
+    view = json.loads(stdout) if stdout.startswith(b"{") else None
+    return running.returncode, view, stderr.decode("utf-8", "replace")
+
+
 class Run:
-    def __init__(self, work, noko, driver, reader):
-        self.work, self.noko, self.driver, self.reader = work, noko, driver, reader
+    def __init__(self, work, noko, driver, reader, typed):
+        self.work, self.noko, self.driver, self.reader, self.typed = work, noko, driver, reader, typed
 
     def case(self, label, script, text=turns.INPUT):
         c = turns.Case(self.work, self.noko, label, script, text=text)
         sources[c.store] = c.file.read_bytes()
         return c
 
-    def read(self, c):
+    def read(self, c, receipts=None):
         """A fresh process verifies the store through the public host."""
-        r = subprocess.run([self.reader, str(c.store)], capture_output=True, timeout=120,
-                           env={"PATH": "/usr/bin:/bin"}, cwd=c.dir)
-        turns.outputs.append(r.stdout + r.stderr)
+        env = private_environment(c)
+        if receipts is not None:
+            env["RH_PROMPT_RECEIPTS"] = "1"
+        r = subprocess.run([self.reader, str(c.store)], capture_output=True, timeout=120, env=env, cwd=c.dir)
+        capture(r.stdout, r.stderr)
+        if receipts is not None:
+            receipts.extend(r.stderr.decode().splitlines())
         check(r.returncode == 0, f"{c.label}: reader {r.returncode} {r.stderr!r}")
         return json.loads(r.stdout) if r.returncode == 0 else {}
 
@@ -149,15 +184,20 @@ def release(c, n):
     (c.record / f"release-{n}").write_bytes(b"1")
 
 
-def stop(running):
+def stop(c, running):
     if running.poll() is None:
+        release(c, 2)
+    try:
+        running.communicate(timeout=WAIT_SECONDS)
+    except subprocess.TimeoutExpired:
         running.kill()
-        running.communicate()
+        running.communicate(timeout=5)
+        raise
 
 
 def spawn(c, argv):
     return subprocess.Popen([c.noko, *argv], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                            env={"PATH": "/usr/bin:/bin"}, cwd=c.dir)
+                            env=private_environment(c), cwd=c.dir)
 
 
 def controls(run):
@@ -274,7 +314,7 @@ def restart_history(run):
         release(c, 2)
         c.ended(turns.finished(running), 0, "succeeded", 2)
     finally:
-        stop(running)
+        stop(c, running)
     replacement.write_bytes(REPLACEMENT.encode("utf-8"))
     check(c.stdin(2) == record_bytes(REFUSAL + REPLACEMENT), "history: issued bytes changed")
     check(c.argv(1) is not None and c.argv(1) == c.argv(2), "history: the successor changed its argv")
@@ -320,7 +360,7 @@ def race(run):
             release(c, 2)
             c.ended(turns.finished(running), 0, "succeeded", 2)
         finally:
-            stop(running)
+            stop(c, running)
         c.ended(c.cli(c.repair_argv(winner, head)), 0, "succeeded", 2)
         c.refused(c.repair_argv(other, head), "the conflicting loser", "retry_conflict")
         c.refused(c.repair_argv(winner, head, rid=2), "the distinct loser", "retry_consumed")
@@ -330,27 +370,83 @@ def race(run):
         done("race-" + name)
 
 
+# Byte widths and offsets from runstore's prompt framing and receipt codecs.
+HEADER_BYTES, FRAME_BYTES, SEAL_BYTES = 144, 3136, 80
+BODY_START, RECEIPT_START, DIGEST_START = 14, 1056, 3104
+REQUEST_OP, START_REQUEST = 402, 3
+
+
+def digest(data):
+    return hashlib.sha256(data).digest()
+
+
+def selected_frames(c):
+    """Read one selected image and verify its structure and digest chain."""
+    blob = (c.store / "0000000000000007/journal").read_bytes()
+    header, seal = blob[:HEADER_BYTES], blob[-SEAL_BYTES:]
+    rev = int.from_bytes(seal[8:16], "little")
+    if (rev < 1 or header[:8] != b"NOKORUN1" or seal[:8] != b"NOKOEND1"
+            or len(blob) != HEADER_BYTES + (rev - 1) * FRAME_BYTES + SEAL_BYTES):
+        raise AssertionError(f"{c.label}: invalid selected journal shape")
+    journal = digest(header[:112])
+    if journal != header[112:] or digest(seal[:48]) != seal[48:]:
+        raise AssertionError(f"{c.label}: invalid selected header or seal")
+    receipt_digest = (host_dir(c) / "prompt").read_bytes()[-32:]
+    rows = []
+    for number in range(2, rev + 1):
+        start = HEADER_BYTES + (number - 2) * FRAME_BYTES
+        frame = blob[start:start + FRAME_BYTES]
+        body, receipt = frame[BODY_START:RECEIPT_START], frame[RECEIPT_START:DIGEST_START]
+        linked_rev = int.from_bytes(receipt[82:90], "little")
+        if (frame[:8] != b"NOKOPRC1" or receipt[:8] != b"NOKOPRR1" or linked_rev != number
+                or receipt[90:186] != journal + receipt_digest + digest(body)):
+            raise AssertionError(f"{c.label}: invalid receipt links at revision {number}")
+        next_journal = digest(journal + frame[:DIGEST_START])
+        if frame[DIGEST_START:] != next_journal:
+            raise AssertionError(f"{c.label}: invalid frame digest at revision {number}")
+        next_receipt = digest(receipt)
+        rows.append((number, receipt[REQUEST_OP], journal, receipt_digest, digest(body), next_receipt, next_journal))
+        journal, receipt_digest = next_journal, next_receipt
+    if journal != seal[16:48]:
+        raise AssertionError(f"{c.label}: selected seal disagrees with the frames")
+    return rows
+
+
+def owner_settled(c, running, parked_revision):
+    """The held successor's Start must already be in the selected history."""
+    end = time.monotonic() + WAIT_SECONDS
+    while running.poll() is None and time.monotonic() < end:
+        if any(rev > parked_revision and request == START_REQUEST for rev, request, *_ in selected_frames(c)):
+            return
+        time.sleep(0.01)
+    raise AssertionError(f"{c.label}: no committed successor Start while the worker was held")
+
+
 def damaged_cancel(run):
     c = run.case("cancel-damaged", ["refuse", "hold"])
     head = c.parked(c.cli(c.run_argv(4000)), 1)
+    parked = run.read(c)
+    image = host_dir(c) / f"i-{parked['image']}"
+    saved = image.read_bytes()
     running = spawn(c, c.repair_argv(REPLACEMENT, head))
     try:
         wait_ready(c, 2, running)
-        image = sorted(host_dir(c).glob("i-*"))[0]
-        saved = image.read_bytes()
+        owner_settled(c, running, head)
         image.write_bytes(saved[:-1])
+        try:
+            code, _, err = c.cli(c.base("cancel"))
+            check(code != 0, f"cancel-damaged: a damaged history was accepted: {err}")
+            check(not (host_dir(c) / "cancel").exists(), "cancel-damaged: a marker was placed")
+            check(running.poll() is None, "cancel-damaged: the owner was not live")
+        finally:
+            image.write_bytes(saved)
         code, _, err = c.cli(c.base("cancel"))
-        check(code != 0, "cancel-damaged: a damaged history was accepted")
-        check(not (host_dir(c) / "cancel").exists(), "cancel-damaged: a marker was placed")
-        check(running.poll() is None, "cancel-damaged: the owner was not live")
-        image.write_bytes(saved)
-        # The canceller waits only briefly, so its own exit code depends on how
-        # fast the owner drains. The marker and the owner's end are the evidence.
-        c.cli(c.base("cancel"))
+        check(code == 0, f"cancel-damaged: restored cancel failed: {code} {err}")
         check((host_dir(c) / "cancel").exists(), "cancel-damaged: restored cancel placed no marker")
+        release(c, 2)
         c.ended(turns.finished(running), 130, "cancelled", 2)
     finally:
-        stop(running)
+        stop(c, running)
     done("busy-cancel-damaged")
 
 
@@ -428,6 +524,15 @@ def limits(run):
     check(run.read(c).get("charged") == 0, "zero-replacements: charged")
     done("zero-replacements")
 
+    c = run.case("step-limit", ["ok"])
+    code, _, err = c.cli(c.run_argv(4000, steps=1, ceiling=6))
+    ended = run.read(c)
+    check(code != 0 and ended["terminal"] == "Step_Limit" and ended["charged"] == 0
+          and c.starts() == 0, f"step-limit: {code} {err} {ended}")
+    c.refused(c.repair_argv(REPLACEMENT, ended["revision"], renew=6), "a terminal step limit")
+    check(run.read(c) == ended and c.starts() == 0, "step-limit: a denied repair changed the history")
+    done("terminal-step-limit")
+
     c = run.case("content", ["refuse", "ok"])
     head = c.parked(c.cli(c.run_argv(4000)), 1)
     c.refused(c.repair_argv("a\x00b", head), "a NUL", "invalid_input")
@@ -471,8 +576,8 @@ def blocked_after_cut(run, c, starts):
     return before
 
 
-def cut(c, run, argv, point):
-    code, _, err = c.cli(argv, binary=run.driver, extra={"RH_CRASH_POINT": point})
+def cut(c, run, argv, point, variable="RH_CRASH_POINT"):
+    code, _, err = c.cli(argv, binary=run.driver, extra={variable: point})
     check(code == DRIVER_EXIT, f"{c.label}: the cut {point} was not hit: {code} {err}")
     scan_stores([c.store], c.label)
 
@@ -535,6 +640,167 @@ def retry_cuts(run):
         done("cut-" + name)
 
 
+def host_cuts(run):
+    cases = (
+        ("image", "prompt_after_image", "RH_CRASH_POINT", "retry"),
+        ("pending", "prompt_pending_synced", "RH_CUT_EXIT", "old"),
+        ("renamed", "select_renamed", "RH_CUT_EXIT", "retry"),
+        ("directory", "select_directory", "RH_CUT_EXIT", "retry"),
+        ("volume", "select_volume", "RH_CUT_EXIT", "retry"),
+        ("result", "prompt_after_result", "RH_CRASH_POINT", "result"),
+        ("lost-ack", "prompt_after_ack:complete", "RH_CRASH_POINT", "complete"),
+    )
+    for name, point, variable, expected in cases:
+        c = run.case("cut-host-" + name, ["refuse", "ok"])
+        head = c.parked(c.cli(c.run_argv(4000)), 1)
+        parked = run.read(c)
+        argv = c.repair_argv(REPLACEMENT, head)
+        cut(c, run, argv, point, variable)
+        view = run.read(c)
+        starts = 2 if expected in ("result", "complete") else 1
+        check(c.starts() == starts, f"{name}: expected {starts} starts, got {c.starts()}")
+        check(run.read(c) == view, f"{name}: reopening changed the selected prefix")
+        if expected == "old":
+            check(view == parked, f"{name}: expected the old parked prefix: {view}")
+            c.ended(c.cli(argv), 0, "succeeded", 2)
+            final = run.read(c)
+            c.ended(c.cli(argv), 0, "succeeded", 2)
+            check(run.read(c) == final, f"{name}: repeated repair changed history")
+        else:
+            check(view["phase"] == "Retried" and view["charged"] == 1 and view["digest"] != parked["digest"],
+                  f"{name}: expected one selected retry: {view}")
+            if expected == "retry":
+                check(view["revision"] == head + 1 and view["blocked"] == "true" and view["terminal"] == "None",
+                      f"{name}: successor unexpectedly selected: {view}")
+            elif expected == "result":
+                frames = selected_frames(c)
+                check(view["revision"] > head + 1 and view["terminal"] == "None"
+                      and any(rev > head and req == START_REQUEST for rev, req, *_ in frames),
+                      f"{name}: expected a selected Start with unsettled completion: {view}")
+                check(bool(list(host_dir(c).glob("r-*"))), f"{name}: result was not staged")
+            else:
+                check(view["revision"] > head + 1 and view["terminal"] == "Succeeded", f"{name}: {view}")
+                c.ended(c.cli(c.base("resume") + c.grant()), 0, "succeeded", 2)
+            code, repeated, err = c.cli(argv)
+            check(repeated is not None and c.starts() == starts, f"{name}: repeat {code} {err}")
+            check(run.read(c) == view, f"{name}: history-only repeat changed the prefix")
+        done("cut-host-" + name)
+
+    c = run.case("cut-reopen", ["refuse", "ok"])
+    head = c.parked(c.cli(c.run_argv(4000)), 1)
+    argv = c.repair_argv(REPLACEMENT, head)
+    cut(c, run, argv, "select_renamed", "RH_CUT_EXIT")
+    selected = run.read(c)
+    cut(c, run, argv, "prompt_after_reopen")
+    check(run.read(c) == selected and c.starts() == 1 and selected["revision"] == head + 1
+          and selected["phase"] == "Retried" and selected["charged"] == 1, f"reopen: {selected}")
+    code, repeated, err = c.cli(argv)
+    check(repeated is not None and c.starts() == 1 and run.read(c) == selected, f"reopen repeat {code} {err}")
+    done("cut-reopen")
+
+
+def fault_sync(run):
+    for point in ("prompt_sync", "select_sync"):
+        c = run.case(point, ["refuse", "ok"])
+        head = c.parked(c.cli(c.run_argv(4000)), 1)
+        parked = run.read(c)
+        argv = c.repair_argv(REPLACEMENT, head)
+        code, _, err = c.cli(argv, binary=run.driver, extra={"RH_FAULT_POINT": point})
+        check(code not in (0, DRIVER_EXIT) and c.starts() == 1, f"{point}: {code} {err}")
+        view = run.read(c)
+        if point == "prompt_sync":
+            check(view == parked, f"{point}: pending failure selected a record")
+            c.ended(c.cli(argv), 0, "succeeded", 2)
+        else:
+            check("unknown" in err and view["digest"] != parked["digest"] and view["revision"] == head + 1
+                  and view["charged"] == 1 and view["phase"] == "Retried", f"{point}: {err} {view}")
+            code, repeated, err = c.cli(argv)
+            check(repeated is not None and c.starts() == 1 and run.read(c) == view, f"repeat {point}: {code} {err}")
+    done("fault-sync")
+
+
+def complete_receipt_walk(rows, expected):
+    return rows == expected
+
+
+def receipt_walk(run):
+    c = run.case("receipt-walk", ["refuse", "ok"])
+    head = c.parked(c.cli(c.run_argv(4000)), 1)
+    for phase in ("Parked", "Retried"):
+        rows = []
+        view = run.read(c, rows)
+        frames = selected_frames(c)
+        expected = [" ".join(("prompt-receipt", str(rev), *(d.hex() for d in (journal, prior, record, current))))
+                    for rev, _, journal, prior, record, current, _ in frames]
+        check(len(expected) == view["revision"] - 1 and frames[-1][-1].hex() == view["digest"],
+              f"{phase}: reader and selected head disagree")
+        check(complete_receipt_walk(rows, expected), f"{phase}: incomplete or disordered receipt walk")
+        for altered in (rows[:-1], rows[::-1], rows + rows[:1]):
+            check(not complete_receipt_walk(altered, expected), f"{phase}: accepted an altered receipt walk")
+        check(view["phase"] == phase, f"{phase}: {view}")
+        if phase == "Parked":
+            c.ended(c.cli(c.repair_argv(REPLACEMENT, head)), 0, "succeeded", 2)
+        else:
+            check(view["terminal"] == "Succeeded", f"receipt walk: {view}")
+    done("receipt-walk")
+
+
+def sealed_route(run):
+    c = run.case("sealed-route", ["refuse", "ok"])
+    head = c.parked(c.cli(c.run_argv(4000)), 1)
+    decoy = c.dir / "decoy"
+    decoy.mkdir(mode=0o700)
+    executable = decoy / "claude"
+    executable.write_text(f"#!/bin/sh\necho unexpected > '{decoy}/start'\nexit 1\n")
+    executable.chmod(0o700)
+    env = private_environment(c)
+    config = Path(env["HOME"]) / ".noko/nokoapp/models.conf"
+    original = config.read_bytes()
+    sealed_model = next(line[5:] for line in original.decode().splitlines() if line.startswith("user="))
+    changed = sealed_model + "-alternate"
+    config.write_bytes(original.replace(sealed_model.encode(), changed.encode()))
+    try:
+        c.refused(c.repair_argv(REPLACEMENT, head, model=changed), "a substituted grant")
+        check(c.starts() == 1, "sealed-route: the alternate grant started a provider")
+        argv = c.repair_argv(REPLACEMENT, head, model=sealed_model)
+        c.ended(c.cli(argv, extra={"PATH": f"{decoy}:/usr/bin:/bin", "ANTHROPIC_MODEL": changed}), 0, "succeeded", 2)
+        check(c.argv(2) == c.argv(1) and (c.record / "exe-2").read_bytes() == (c.record / "exe-1").read_bytes(),
+              "sealed-route: the two launches used different executable or argv")
+        check(not (decoy / "start").exists() and run.read(c)["terminal"] == "Succeeded",
+              "sealed-route: a decoy started or the original route did not finish")
+    finally:
+        config.write_bytes(original)
+    done("sealed-route")
+
+
+def typed_zero_open(run):
+    variants = ("valid", "grant", "window", "profile", "progress", "operation", "limit", "grammar")
+    for name in variants:
+        c = run.case("typed-" + name, ["refuse"])
+        access = c.dir / "access.log"
+        env = {**private_environment(c), "RH_ACCESS_LOG": str(access)}
+        args = c.run_argv(200)[2:]
+        if name == "grammar":
+            args = [*args, "--prompt-limit", "0"]
+        result = subprocess.run([run.typed, name, *args], cwd=c.dir, env=env, capture_output=True, timeout=120)
+        capture(result.stdout, result.stderr)
+        check(result.returncode == 0, f"typed {name}: {result.returncode} {result.stdout!r} {result.stderr!r}")
+        evidence = access.read_bytes()
+        rows = evidence.decode().splitlines()
+        check(evidence.endswith(b"\n") and len(rows) >= 2 and rows[0] == "start"
+              and rows[-1] == f"done\t{len(rows) - 2}", f"typed {name}: incomplete access evidence")
+        calls = [line.split("\t", 1) for line in rows[1:-1]]
+        check(all(len(item) == 2 and "?" not in item[1] for item in calls), f"typed {name}: malformed access record")
+        opened = sum(op == "open" and (path == str(c.store) or path.startswith(str(c.store) + "/"))
+                     for op, path in calls)
+        snapshots = re.match(rb"^snapshots (\d+) ", result.stdout)
+        check(snapshots is not None and int(snapshots[1]) == (1 if name == "valid" else 0),
+              f"typed {name}: unexpected snapshots {result.stdout!r}")
+        check(opened > 0 if name == "valid" else opened == 0, f"typed {name}: {opened} store opens")
+        check(c.starts() == 0, f"typed {name}: a provider started")
+    done("typed-zero-open")
+
+
 def forms(canary):
     return turns.forms(canary) | {json.dumps(canary)[1:-1].encode()}
 
@@ -548,9 +814,13 @@ def store_blobs(stores):
     blobs, plans = [], []
     for store in stores:
         for name, data in tree(store).items():
-            (plans if Path(name).name == "source" else blobs).append((f"{store.parent.name}/{name[:20]}", data))
-            if Path(name).name == "source":
-                check(data == sources.get(store, data), f"privacy: {store.parent.name} source differs from its plan")
+            row = (f"{store.parent.name}/{name}", data)
+            if name == "h-0000000000000007/source" and store in sources and data == sources[store]:
+                plans.append(row)
+            else:
+                if name == "h-0000000000000007/source" and store in sources:
+                    check(False, f"privacy: {store.parent.name} source differs from its plan")
+                blobs.append(row)
     return blobs, plans
 
 
@@ -575,36 +845,66 @@ def privacy(run):
         for sink, blobs in (("output", outputs), ("argv", argvs)):
             found = hits(blobs, canary)
             check(not found, f"privacy: a canary in {sink} at {found[:3]}")
+    store, _ = store_blobs(turns.stores)
+    samples = [("store file", store[0][1]), ("argv record", argvs[0][1])]
+    for sink, seen in streams.items():
+        check(len(seen) > 0, f"privacy: no dedicated {sink} observations")
+        samples.append((sink, b"\n".join(seen)))
+    sink_controls(samples)
     done("privacy")
+
+
+def sink_controls(sinks):
+    for sink, blob in sinks:
+        for canary in (turns.INPUT_CANARY, turns.REPLACEMENT_CANARY, turns.REPLY_CANARY, CREDENTIAL_CANARY):
+            if hits([(sink, blob)], canary):
+                raise SystemExit(f"scan-sinks: unseeded {sink} contains a canary")
+            for form in forms(canary):
+                corrupted = [(sink, blob + b"\n" + form)]
+                if not any(found == sink for found, _ in hits(corrupted, canary)):
+                    raise SystemExit(f"scan-sinks: missed seeded {sink}")
+
+
+def log_bytes(blobs):
+    if not blobs or any(not blob.endswith(b"\n") for _, blob in blobs):
+        raise ValueError("log scan: missing, empty or unterminated evidence")
+    return blobs
 
 
 def scan_logs(paths):
     """The complete tool logs, scanned after their writers have exited."""
-    blobs = [(Path(p).name, Path(p).read_bytes()) for p in paths]
-    if not blobs or any(not blob.endswith(b"\n") for _, blob in blobs):
-        raise SystemExit("log scan: missing, empty or unterminated evidence")
+    blobs = log_bytes([(Path(p).name, Path(p).read_bytes()) for p in paths])
     for canary in (turns.INPUT_CANARY, turns.REPLACEMENT_CANARY, turns.REPLY_CANARY, CREDENTIAL_CANARY):
         if not all(hits([("seed", b"x" + form)], canary) for form in forms(canary)):
             raise SystemExit("log scan: a seeded leak was missed")
         found = hits(blobs, canary)
         if found:
             raise SystemExit(f"log scan: a canary at {found[:3]}")
+    sink_controls(blobs)
+    try:
+        log_bytes([("unterminated", b"line")])
+    except ValueError:
+        pass
+    else:
+        raise SystemExit("scan-sinks: an unterminated log passed")
     print(f"prompt stress logs clean: {len(blobs)}", flush=True)
+    print("case scan-sinks", flush=True)
     return 0
 
 
 def main():
     if sys.argv[1:2] == ["--scan-logs"]:
         return scan_logs(sys.argv[2:])
-    if len(sys.argv) != 5:
-        raise SystemExit("usage: check.py NOKO NOKO_DRIVER READER WORK_DIRECTORY")
-    noko, driver, reader = (str(Path(a).resolve(strict=True)) for a in sys.argv[1:4])
-    work = Path(os.path.realpath(tempfile.mkdtemp(prefix="ps.", dir=Path(sys.argv[4]).resolve(strict=True))))
+    if len(sys.argv) != 6:
+        raise SystemExit("usage: check.py NOKO NOKO_DRIVER READER TYPED WORK_DIRECTORY")
+    noko, driver, reader, typed = (str(Path(a).resolve(strict=True)) for a in sys.argv[1:5])
+    work = Path(os.path.realpath(tempfile.mkdtemp(prefix="ps.", dir=Path(sys.argv[5]).resolve(strict=True))))
     turns.FAKE = entry_fake(turns.FAKE)
     turns.Case.cli = private_cli
-    run = Run(work, noko, driver, reader)
+    turns.finished = finished
+    run = Run(work, noko, driver, reader, typed)
     for scenario in (controls, wire, boundaries, restart_history, race, damaged_cancel, integrity, limits,
-                     run_cuts, retry_cuts, privacy):
+                     run_cuts, retry_cuts, host_cuts, fault_sync, receipt_walk, sealed_route, typed_zero_open, privacy):
         scenario(run)
     # The comparator itself must reject a partial, a duplicated and an extra row.
     check(not complete(MANIFEST[:-1]) and not complete(MANIFEST + MANIFEST[:1])

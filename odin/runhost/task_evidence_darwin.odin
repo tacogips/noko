@@ -35,6 +35,7 @@ Task_Observation :: struct {
 @(private)
 task_observe :: proc(ctx: rawptr, revision: u64, digest: st.Digest, record: ^rs.Record) {
 	o := (^Task_Observation)(ctx)
+	if o == nil || record == nil {return} // revision one is the header
 	op := record.event.op
 	if !o.found && op == .Dispatch && record.event.key.ticket.step == o.worker {o.early_dispatch = true}
 	if revision == o.want && op == .Park {
@@ -157,6 +158,13 @@ task_evidence :: proc(root: string, id, want: u64, a: mem.Allocator) -> (ev: Tas
 	ev.stopped = cancelled || unsure
 	boot, boot_ok := native_boot(nil)
 	now, now_ok := native_now(nil)
-	ev.in_budget = boot_ok && now_ok && boot == info.boot && now < header.deadline_ms
+	ev.in_budget = boot_ok && now_ok && boot == info.boot && task_in_time(header, now)
 	return ev, .None
+}
+
+// deadline_ms is a budget counted from start_ms, not a clock time.
+@(private)
+task_in_time :: proc(header: rs.Header, now: u64) -> bool {
+	_, in_time := fr.remaining_ms(header.start_ms, now, header.deadline_ms)
+	return in_time
 }

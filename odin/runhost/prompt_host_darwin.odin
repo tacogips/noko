@@ -13,7 +13,9 @@ import rp "../runprogress"
 import rs "../runstate"
 import st "../runstore"
 import "base:runtime"
+import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:unicode/utf8"
 
@@ -317,7 +319,31 @@ prompt_observe :: proc(ctx: rawptr, prior, next: ^rs.Workspace, record: ^rs.Reco
 		if r := prompt_image_check(h, &derived); r != .None {return r}
 		e.cur = e.next
 	}
+	prompt_receipt_evidence(record, receipt)
 	return .None
+}
+
+@(private)
+prompt_receipt_evidence :: proc(record: ^rs.Record, receipt: ^st.Prompt_Receipt) {
+	when RUNHOST_DRIVER {
+		if os.get_env_alloc("RH_PROMPT_RECEIPTS", context.temp_allocator) == "1" {
+			encoded := st.prompt_receipt_encode(receipt^)
+			digest := sha256(encoded[:])
+			buf: [4][64]u8
+			journal_previous, receipt_previous, record_digest := receipt.journal_previous, receipt.receipt_previous, receipt.record
+			a := hex_lower(buf[0][:], journal_previous[:])
+			b := hex_lower(buf[1][:], receipt_previous[:])
+			c := hex_lower(buf[2][:], record_digest[:])
+			d := hex_lower(buf[3][:], digest[:])
+			fmt.eprintfln("prompt-receipt %d %s %s %s %s", record.revision,
+				string(buf[0][:a]), string(buf[1][:b]), string(buf[2][:c]), string(buf[3][:d]))
+		}
+	} else {
+		_ = fmt.eprintfln
+		_ = os.get_env_alloc
+		_ = record
+		_ = receipt
+	}
 }
 
 // Verified reopen under the owner. A supplied grant must be the sealed one even
@@ -354,6 +380,7 @@ prompt_host_open :: proc(root: string, run_id: u64, a: mem.Allocator, supplied: 
 	host.chain = chain
 	host.stamp = stamp
 	host.fenced = true
+	history_crash_cut("prompt_after_reopen")
 	return host, .None
 }
 
@@ -395,6 +422,7 @@ prompt_cut :: proc(op: rs.Operation, acknowledged: bool) {
 	case .Reserve: name = acknowledged ? "prompt_after_ack:reserve" : "prompt_before_rename:reserve"
 	case .Dispatch: name = acknowledged ? "prompt_after_ack:dispatch" : "prompt_before_rename:dispatch"
 	case .Prompt_Retry: name = acknowledged ? "prompt_after_ack:retry" : "prompt_before_rename:retry"
+	case .Complete: if acknowledged {name = "prompt_after_ack:complete"}
 	}
 	// An empty name would equal an unset selector.
 	if name != "" {history_crash_cut(name)}
@@ -431,6 +459,7 @@ prompt_host_step :: proc(h: ^Prompt_Host, command: rs.Command, now_ms: u64, canc
 			out.reason = r
 			return
 		}
+		history_crash_cut("prompt_after_image")
 	}
 	// The result blob is durable before the record that names it.
 	if record.event.op == .Complete && record.event.outcome == .Success && len(command.payload) != 0 &&
@@ -439,6 +468,7 @@ prompt_host_step :: proc(h: ^Prompt_Host, command: rs.Command, now_ms: u64, canc
 			out.reason = r
 			return
 		}
+		history_crash_cut("prompt_after_result")
 	}
 	// A cancellation that becomes visible during publication wins over new work.
 	// Closing records are never held back by it.

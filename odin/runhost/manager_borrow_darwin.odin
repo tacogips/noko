@@ -51,7 +51,7 @@ manager_borrow :: proc(root: string, id: u64, use: Manager_Use, ctx: rawptr, a: 
 	defer close_fd(root_fd)
 	// Acquisition could create owner.lock, so it must already exist.
 	meta: posix.stat_t
-	if posix.fstatat(posix.FD(root_fd), "owner.lock", &meta, {.SYMLINK_NOFOLLOW}) != .OK {return .Unavailable}
+	if sys_lstatat(posix.FD(root_fd), "owner.lock", &meta) != .OK {return .Unavailable}
 	owner: st.Owner
 	token, ist := st.acquire(&owner, root_fd, device, inode)
 	if ist.reason != .None {return .Unavailable}

@@ -202,7 +202,7 @@ class CommandPlan(unittest.TestCase):
     def test_the_gate_and_the_test_name_the_same_runs(self):
         source = (common.PKG / "launch_darwin_test.odin").read_text()
         self.assertIn("[?]string{" + ", ".join(f'"{name}"' for name in run.SLOT_RUNS) + "}", source)
-        self.assertIn(f'testing.log(t, "{run.WITNESS_MARK}")', source)
+        self.assertIn(f'log.info("{run.WITNESS_MARK}")', source)
 
 
 class MissingExecutable(unittest.TestCase):

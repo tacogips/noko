@@ -10,6 +10,7 @@ package providertransport
 // itself as a helper.
 
 import "core:c"
+import "core:log"
 import "core:mem"
 // Only the witness replay uses these, and only when traces are passed in.
 @(require) import "core:encoding/json"
@@ -1242,7 +1243,7 @@ run_race :: proc(slot: ^Trust_Slot, fx: ^Fx, refuse_thread, refuse_open: int, st
 	m: Meet
 	for i in 0 ..< RACERS {
 		old := context.allocator
-		if refuse_thread == i + 1 { context.allocator = REFUSING }
+		context.allocator = REFUSING if refuse_thread == i + 1 else old // set here: an inner block would end it
 		// lifetime: slot and fx are the caller's, m and racers[i] are this frame's. All are
 		// used only until the join below.
 		threads[i] = thread.create_and_start_with_poly_data(Racer_Job{slot = slot, fx = fx, meet = &m, out = &racers[i], refuse = refuse_open == i + 1, stop_on_spawn = stop_on_spawn}, race)
@@ -1430,7 +1431,7 @@ run_drainers :: proc(slot: ^Trust_Slot, refuse_thread: int) -> (ok: [2]bool, set
 	set_up = true
 	for i in 0 ..< len(threads) {
 		old := context.allocator
-		if refuse_thread == i + 1 { context.allocator = REFUSING }
+		context.allocator = REFUSING if refuse_thread == i + 1 else old // set here: an inner block would end it
 		// lifetime: slot is the caller's, m and ok are this frame's, joined below.
 		threads[i] = thread.create_and_start_with_poly_data(Drainer_Job{slot = slot, meet = &m, ok = &ok[i]}, drain_together)
 		context.allocator = old
@@ -2013,7 +2014,7 @@ when SLOT_TRACE_DIR != "" {
 			testing.expect(t, seen[outcome], outcome)
 		}
 		// The gate runs this once with every other test and requires this line.
-		testing.log(t, "slot witness replay completed")
+		log.info("slot witness replay completed")
 	}
 }
 

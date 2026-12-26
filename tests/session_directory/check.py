@@ -14,6 +14,7 @@ import json
 import os
 from pathlib import Path
 import re
+import secrets
 import select
 import shutil
 import socket
@@ -66,15 +67,15 @@ def literal_plan(name, text=SENTINEL, kind="literal"):
 
 
 def question_plan(name):
-    """The older local question. It parks without any agent."""
+    """The older local question. It parks before its first agent starts."""
     return {"format": "noko-local-v1", "id": name, "entryStepId": "start",
-            "nodes": [{"id": "seed", "kind": "literal", "text": SENTINEL}, {"id": "ag", "kind": "pass"},
+            "nodes": [{"id": "seed", "kind": "literal", "text": SENTINEL}, {"id": "ag", "kind": "agent"},
                       {"id": "cp", "kind": "pass"}],
             "steps": [{"id": "start", "nodeId": "seed"}, {"id": "each", "nodeId": "ag"}, {"id": "end", "nodeId": "cp"}],
             "transitions": [{"fromStepId": "start", "target": {
                 "kind": "fanout", "targetStepId": "each", "joinStepId": "end",
                 "fanoutDecl": {"items": ["left", "right"], "concurrency": 1,
-                               "question": {"item": 1, "prompt": "Publish result?", "response": "boolean"}}}}]}
+                               "question": {"item": 0, "prompt": "Publish result?", "response": "boolean"}}}}]}
 
 
 def new_store(name):
@@ -87,10 +88,25 @@ def host_dir(store, rid):
     return store / f"h-{rid:016x}"
 
 
+def launch_grant():
+    """A grant whose provider records any start. No case here may start one."""
+    base = WORK / "grant"
+    if not base.exists():
+        for d in (base, base / "wd", base / "home"):
+            d.mkdir(mode=0o700)
+        (base / "claude").write_text(f"#!/bin/sh\necho start >> '{base}/starts'\nexit 1\n")
+        (base / "claude").chmod(0o755)
+        (base / "model.conf").write_text(secrets.token_hex(8))
+        (base / "model.conf").chmod(0o600)
+    return ["--authorize-launch", "--claude", base / "claude", "--workdir", base / "wd", "--home", base / "home",
+            "--model", (base / "model.conf").read_text()]
+
+
 def produce(store, rid, plan, binary=None, extra=None):
     wf = WORK / f"{store.name}-{rid}.json"
     wf.write_text(json.dumps(plan))
-    code, out, err = noko(["workflow", "run", "--store", store, "--run-id", rid, wf], binary, extra)
+    code, out, err = noko(["workflow", "run", "--store", store, "--run-id", rid,
+                           *(launch_grant() if any(n["kind"] == "agent" for n in plan["nodes"]) else []), wf], binary, extra)
     check((host_dir(store, rid) / "receipt").is_file(), f"producer {rid} publishes a receipt: {code} {err!r}")
     # A later change of the original input file must not matter.
     wf.write_text("{}")
@@ -279,6 +295,7 @@ def main_cases():
     check((host_dir(store, 1) / "instance").is_file() and not (host_dir(store, 3) / "instance").exists(),
           "both pinned and legacy bindings are present")
     check(cause(store, 3) is None and cause(store, 2) == "failed", "producer outcomes")
+    check(not (WORK / "grant/starts").exists(), "a parked question started no provider")
 
     rows = list(reversed(created))
     base = ["--store", store]
@@ -403,9 +420,12 @@ def refusal_cases(source, rows):
     question = json.loads(out).get("pending_question") if out.startswith("{") else None
     if check(question is not None, f"stale: question parks {out!r}"):
         code, _, err = noko(["workflow", "continue", "--store", stale, "--run-id", 1, "--question-id", question["id"],
-                             "--if-revision", question["revision"], "--answer", "true"])
-        check(code == 0, f"stale: answer appends {code} {err!r}")
-        expect_cli(["list", "--store", stale], compact([row(1, "t", "completed")]), "stale: fresh head")
+                             "--if-revision", question["revision"], "--answer", "true", *launch_grant()],
+                            DRIVER, {"RH_CRASH_POINT": "after_answer"})
+        check(code == 42, f"stale: the driver stops after the committed answer: {code} {err!r}")
+        check((host_dir(stale, 1) / "receipt").read_bytes() != old, "stale: the answer publishes a receipt")
+        expect_cli(["list", "--store", stale], compact([row(1, "t", "nonterminal")]), "stale: fresh head")
+        check(not (WORK / "grant/starts").exists(), "the answer cut started no provider")
         (host_dir(stale, 1) / "receipt").write_bytes(old)
         expect_unavailable(["list", "--store", stale], "stale receipt after append")
 

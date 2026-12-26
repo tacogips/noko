@@ -224,6 +224,52 @@ module model {
     (inp.op == "query" and (status == "Revoked" or status == "Stale")) implies (cur.visible == List())
   }
 
+  // Reachable states also number generations below nextgen, and an open build
+  // is neither the head nor pinned.
+  pure def headOf(b: (bool, bool, bool, bool), n: (int, int, int, int, int, int, int, int, int)): Head = {
+    exists:b._1, gen:n._1, s:List({ ver:n._2, img:n._3 }, { ver:n._4, img:n._5 }), epoch:n._6,
+    keys:List(b._2, b._3, b._4), content:List(n._7, n._8, n._9)
+  }
+  pure def framedState(s: State): bool = and {
+    s.nextgen >= 1, s.pin >= 0,
+    s.gens.indices().forall(i => 1 <= s.gens[i] and s.gens[i] < s.nextgen),
+    s.head.exists implies has(s.gens, s.head.gen),
+    s.pin != 0 implies has(s.gens, s.pin),
+    s.sh.on implies (s.sh.target.exists and s.sh.target.gen == s.sh.gen),
+    s.sh.on implies has(s.gens, s.sh.gen),
+    s.sh.on implies (s.sh.gen != s.pin and (s.head.exists implies s.head.gen != s.sh.gen))
+  }
+
+  val inductive = safe and framedState(cur)
+
+  // Project the predecessor for one step. Nine generation IDs cover every
+  // predecessor needed through depth eight because each step allocates at most one.
+  action anywhere = {
+    nondet sv = tuples(Int, Int, Int, Int).oneOf()
+    nondet here = tuples(Bool, Bool, Bool, Bool).oneOf()
+    nondet wn = tuples(Int, Int, Int, Int, Int, Int).oneOf()
+    nondet hb = tuples(Bool, Bool, Bool, Bool).oneOf()
+    nondet hn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet pb = tuples(Bool, Bool, Bool, Bool).oneOf()
+    nondet pn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet tb = tuples(Bool, Bool, Bool, Bool).oneOf()
+    nondet tn = tuples(Int, Int, Int, Int, Int, Int, Int, Int, Int).oneOf()
+    nondet built = tuples(Bool, Bool, Bool, Bool, Bool, Bool).oneOf()
+    nondet flags = tuples(Bool, Bool, Bool).oneOf()
+    nondet nums = tuples(Int, Int, Int, Int, Int).oneOf()
+    nondet kept = 1.to(9).powerset().oneOf()
+    val s: State = {
+      w:{ s:List({ ver:sv._1, img:sv._2 }, { ver:sv._3, img:sv._4 }), present:List(here._1, here._2, here._3),
+          content:List(wn._1, wn._2, wn._3), perm:List(wn._4, wn._5), epoch:wn._6, active:here._4 },
+      head:headOf(hb, hn), pin:nums._1, pinv:headOf(pb, pn),
+      sh:{ on:flags._1, gen:nums._2, base:nums._3, mode:nums._4, target:headOf(tb, tn),
+           lit:List(built._1, built._2, built._3), word:List(built._4, built._5, built._6),
+           litdone:flags._2, worddone:flags._3 },
+      gens:List(1, 2, 3, 4, 5, 6, 7, 8, 9).select(g => g.in(kept)), nextgen:nums._5, visible:List()
+    }
+    all { cur' = s, prev' = s, inp' = mk("init", 0, 0), status' = "Ok", framedState(s) }
+  }
+
   // Reachability goals: each is violated exactly when the outcome can happen.
   val neverPublish = not(inp.op == "publish" and status == "Ok")
   val neverIncomplete = not(inp.op == "publish" and status == "Incomplete")

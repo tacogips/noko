@@ -380,8 +380,8 @@ def model(g):
     for name, filename, old, new, expect in MUTANTS:
         tree = g.scratch("mutant-" + name)
         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns("proofs"))
-        shutil.copytree(ROOT / "vendor/raven/quint-odin", tree / "vendor/raven/quint-odin")
-        shutil.copytree(ROOT / "vendor/miko", tree / "vendor/miko", ignore=shutil.ignore_patterns("tests", ".git"))
+        for name_in_tree in ("vendor", "examples"):
+            (tree / name_in_tree).symlink_to(ROOT / name_in_tree, target_is_directory=True)
         shutil.copytree(TESTS / "model", tree / "tests/sessionhandover/model")
         shutil.copytree(TESTS / "fixture", tree / "tests/sessionhandover/fixture")
         target = tree / "odin/workboard" / filename

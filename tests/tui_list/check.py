@@ -97,6 +97,8 @@ def main():
         tree.mkdir()
         shutil.copytree(ROOT / "odin", tree / "odin", ignore=shutil.ignore_patterns(".raven", "*.bin"), symlinks=True)
         (tree / "vendor").symlink_to(ROOT / "vendor")
+        # Test builds load the fixtures of imported packages.
+        (tree / "examples").symlink_to(ROOT / "examples")
         shutil.copytree(HERE / test_dir, tree / "tests/tui_list" / test_dir)
         source = tree / "odin" / file
         production = source.read_text()

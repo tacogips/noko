@@ -138,7 +138,15 @@ THEOREMS = ["grant_file", "grant_runtime", "select_named", "select_unnamed", "di
 def proof():
     source = ROOT / "odin/graphdoc/proofs/Graphdoc.lean"
     # `admit` is a definition of this model, so sorryAx is caught by the axiom audit.
-    check(not re.search(r"\b(sorry|native_decide)\b", source.read_text()), "the proof uses an unsound construct")
+    def forbidden(text):
+        code = re.sub(r"^[ \t]*--[^\n]*", "", text, flags=re.M)
+        return re.search(r"\b(sorry|native_decide)\b", code)
+
+    check(not forbidden("  -- sorry and native_decide"), "standalone Lean comments must be ignored")
+    check(forbidden("theorem t : True := by sorry"), "the audit missed a Lean proof hole")
+    check(forbidden('example : "--" = "--" := by native_decide'), "the audit missed code after a string")
+    code = source.read_text()
+    check(not forbidden(code), "the proof uses an unsound construct")
     run("lean-prove", [".raven/raven", "lean", "prove", source.relative_to(ROOT)])
     where = subprocess.run(["mise", "where", "github:leanprover/lean4"], capture_output=True, text=True, check=True)
     root = Path(where.stdout.strip())
@@ -213,7 +221,7 @@ def build_products():
 # ---------------------------------------------------------------------------
 
 SPEC = "odin/graphdoc/graphdoc.qnt"
-NAMED = ["fileSuccess", "runtimeSuccess", "mixedGrant", "partialGrant", "missingName", "wrongName", "mutation",
+NAMED = ["fileSuccess", "runtimeSuccess", "runtimeRootBudget", "mixedGrant", "partialGrant", "missingName", "wrongName", "mutation",
          "repeatDenied", "repeatMerged", "failedRead", "retry", "afterFinish"]
 # mutant -> (trace that must diverge, field that must differ)
 MUTANTS = {"wrong_name": ("wrongName", "outcome"), "mixed_grant": ("mixedGrant", "grant"),
@@ -431,9 +439,7 @@ def usage_and_help(binary, workflow):
     grant = ["--file", workflow]
     missing = ["--file", "/nonexistent/" + CANARY]
     q = ["--query", "{ metadata { nodeCount } }"]
-    refused = [["session", "7"], ["inspect-session", "7"], ["workflow-session", "7"], ["session-health", "7"],
-               ["session-progress", "7", "--include-children"],
-               ["execute", *q],["execute", *grant], ["execute", *q, "--document", "{a}", *missing],
+    refused = [["execute", *q],["execute", *grant], ["execute", *q, "--document", "{a}", *missing],
                ["execute", *q, *missing, *missing], ["execute", *q, *missing, "--runtime", "7", "--store", "/x"],
                ["execute", *q, "--runtime", "7"], ["execute", *q, "--store", "/x"],
                ["execute", *q, "--runtime", "7", "--runtime", "8", "--store", "/x"],
@@ -447,6 +453,21 @@ def usage_and_help(binary, workflow):
         for family in ("graphql", "gql"):
             result = product([binary, family, *tail])
             check(result == (2, "", USAGE), f"usage {family} {tail[:3]}: {result}")
+    # The assembled CLI restores these aliases with their own grammars.
+    # None may infer a run store when --store is absent.
+    snapshot_usage = ("usage: noko graphql|gql session|inspect-session|workflow-session N "
+                      "--store ROOT [--output json|jsonl|text]\n")
+    health_usage = "INVALID_SESSION_ID\nusage: noko graphql|gql session-health N --store ROOT [--output json|text]\n"
+    progress_usage = "INVALID_SESSION_ID\nusage: noko graphql|gql session-progress N --store ROOT [--output json|text]\n"
+    session_cases = [
+        *[([alias, "7"], snapshot_usage) for alias in ("session", "inspect-session", "workflow-session")],
+        (["session-health", "7"], health_usage),
+        (["session-progress", "7", "--include-children"], progress_usage),
+    ]
+    for tail, usage in session_cases:
+        for family in ("graphql", "gql"):
+            result = product([binary, family, *tail])
+            check(result == (2, "", usage), f"usage {family} {tail}: {result}")
     # The manager commands have their own grammar and fail closed without a default store.
     manager_usage = ("usage: noko graphql <manager-session|send-manager-message|replay-communication|"
                      "retry-communication|retry-communication-delivery> [options]\n")
@@ -590,6 +611,9 @@ def suite(mode, binary, consumer):
         nested = "query Q { sessionStatus { sessionId sessionId revision revision } }"
         expect_envelope(label + " nested", surfaces(label + " nested", binary, consumer, *grants, nested, "Q", ""),
                         {"sessionStatus": {"sessionId": want["sessionId"], "revision": want["revision"]}}, None)
+        two_runtime = "query A { sessionStatus { revision } } query B { sessionStatus { sessionId } }"
+        over_budget = surfaces(label + " root budget", binary, consumer, *grants, two_runtime, "B", "")
+        expect_envelope(label + " root budget", over_budget, ERROR, "RESOURCE_LIMIT")
         for document in ("{ a: sessionStatus { sessionId } b: sessionStatus { revision } }",
                          "{ a: sessionStatus { sessionId } }",
                          "{ sessionStatus { sessionId } sessionStatus { sessionId } }",

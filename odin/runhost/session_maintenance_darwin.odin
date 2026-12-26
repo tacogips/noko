@@ -796,8 +796,9 @@ maint_dir_identity :: proc(dir: i32, name: string) -> (device, inode: u64, exist
 @(private)
 maint_tree :: proc(dir: i32, device: u64, depth: int, budget: ^int, remove: bool) -> bool {
 	if depth > MAINT_TREE_DEPTH {return false}
-	fd := posix.openat(posix.FD(dir), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
+	fd := sys_openat(posix.FD(dir), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
 	if fd < 0 {return false}
+	note_scan(i32(fd))
 	stream := posix.fdopendir(fd)
 	if stream == nil {
 		posix.close(fd)
