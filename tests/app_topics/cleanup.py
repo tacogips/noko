@@ -2,16 +2,19 @@
 
 The agent runs in a process group of its own, which its record names. Nothing
 here signals that group or any recorded number: after the agent has ended the
-number may belong to someone else. On failure the agent's private release file
-ends it, and its exit is only observed.
+number may belong to someone else. The fixture lock also witnesses admitted
+agents that have yet to log. The private closed marker fences later starts.
 """
 from pathlib import Path
 import subprocess
 import sys
 import time
 
-sys.path.append(str(Path(__file__).resolve().parents[1] / "app_shell"))
+tests = Path(__file__).resolve().parents[1]
+sys.path.append(str(tests))
+sys.path.append(str(tests / "app_shell"))
 from held import alive, ending, gone_within, strict_object  # noqa: E402
+from owned import RaceFailed, wait_unlocked  # noqa: E402
 
 # The longest wait for the held noko once nothing holds its agent.
 REAP_LIMIT = 60
@@ -72,16 +75,38 @@ def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.slee
     agent was seen running, so its launch must be on record. No failure of one
     step keeps the later steps from running."""
     release = Path(f"{exe}.release")
+    closed = exe.parent / "closed"
     problems = []
+    release_attempted = False
 
     def let_go():
+        nonlocal release_attempted
+        release_attempted = True
         try:
             release.touch(mode=0o600)
         except OSError as error:
             problems.append(f"the fixture cannot be released: {error}")
 
-    if not passed:
+    def fence():
+        try:
+            closed.touch(mode=0o600)
+        except OSError as error:
+            problems.append(f"the fixture directory cannot be closed: {error}")
+
+    def stop():
         let_go()
+        fence()
+
+    def drain(limit, problem):
+        try:
+            wait_unlocked(exe.parent, limit)
+        except (OSError, RaceFailed) as error:
+            problems.append(f"{problem}: {error}")
+            return False
+        return True
+
+    if not passed:
+        stop()
     forced = False
     try:
         if held.poll() is None:
@@ -89,6 +114,8 @@ def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.slee
                 held.wait(REAP_LIMIT)
             except subprocess.TimeoutExpired:
                 forced = True
+                if passed:
+                    stop()
                 refused = None
                 # Our own child, not yet collected, so the number is still its own.
                 try:
@@ -99,26 +126,41 @@ def settle(exe, held, passed, probe=alive, clock=time.monotonic, sleep=time.slee
                     problems.append("the held noko did not end and was killed")
                 else:
                     problems += ["the held noko did not end", f"the held noko could not be killed: {refused}"]
-                    # Its agent's end is what lets it end by itself.
+                    # A release retry can still let the sender exit by itself.
                     let_go()
                 held.wait(REAP_LIMIT)
     except (OSError, subprocess.TimeoutExpired) as error:
+        if passed and not forced:
+            stop()
         forced = True
         problems.append(f"the held noko was not reaped: {error}")
-    left, others, faults = recorded(exe)
-    if faults:
-        problems += faults
-        let_go()
-    if (passed or ready or forced) and not left:
-        problems.append("no complete launch record of the fixture")
-        let_go()
-    left += others
 
-    if passed and left:
-        left = gone_within(GRACE, left, probe, clock, sleep)
-        if left:
-            problems.append(f"the cancel left the fixture running: {left}")
+    def read_launches():
+        pids, others, faults = recorded(exe)
+        if (passed or ready or forced) and not pids:
+            faults.append("no complete launch record of the fixture")
+        return pids + others, faults
+
+    left, first_faults, gone = [], [], set()
+    if passed and not forced:
+        if drain(GRACE, "the cancel did not drain the fixture lock"):
+            pids, first_faults = read_launches()
+            problems.extend(first_faults)
+            left = gone_within(GRACE, pids, probe, clock, sleep)
+            gone = set(pids).difference(left)
+            if left:
+                problems.append(f"the cancel left the fixture running: {left}")
+        fence()
+        if problems:
             let_go()
+
+    drain(GONE_LIMIT, "fixture lock drain failed")
+    pids, faults = read_launches()
+    new_faults = [fault for fault in faults if fault not in first_faults]
+    problems.extend(new_faults)
+    if problems and not release_attempted:
+        let_go()
+    left = list(dict.fromkeys(pid for pid in left + pids if pid not in gone))
     left = gone_within(GONE_LIMIT, left, probe, clock, sleep)
     if left:
         problems.append(f"fixture exit not observed: {left}")

@@ -71,3 +71,37 @@ The runner exited 0. `completion/audit.json` records finished=true, dirty=false,
 | verify:worker-settings | 0 | `checks.hcwei6b3/verify-worker-settings.log` | HTTP exit 0 including journey, refusals, framing and ownership |
 
 No staging, linking or pinned dependency failure was observed. Linker duplicate-library warnings did not prevent execution. The additional runtime evidence left open above requires results tied to the relevant integrated revision from the owning slices.
+
+## Implementation evidence
+
+The Topics harness uses the fixture directory as the lifetime boundary. On failed launch or forced collection it publishes `.release` and `closed` before the remaining sender wait, then observes the lock with the existing bounded helper. On nominal success it first checks for an unassisted lock drain and retains the recorded-PID grace. It then publishes `closed` and observes the lock again before reading the final records. The final read can account for launches admitted before the fence. A lock failure is reported with any original journey failure. The fixture records still supply numbers only for signal-zero observation.
+
+The prereadiness regression uses a copy of the offline gate fixture with a pipe barrier immediately before its first record. The sender exits 1 and cleanup keeps the original prereadiness error. A second shared descriptor remains held after `closed` stops the fixture, so zero-deadline exclusive acquisition must fail before that descriptor is released. The regression requires the bounded drain to run, then checks a late start exits 143 with no output or record. Separate controls hold a shared descriptor through a deadline, require unassisted quiescence despite a gone recorded PID, and inject isolated release, closed and lock-open failures.
+
+The initial focused run exited 1 because `Path.touch` accepted the directory used to simulate a closed-marker refusal. This also left the fixture lock in place for the next subcase. The revised tests inject a permission error directly for `closed` and use a fresh directory for the actual lock-open error. The complete initial task log is `checks.w1fu9mow/verify-app-topics.log`, and `completion/topics-implementation.json` records the runner and task exits.
+
+The focused retry exited 0 for both the runner and `verify:app-topics`. It passed 24 cleanup controls, 32 native tests and all six existing mutants with clean runs on either side. The offscreen journey exercised Topics cancellation and pause with the same sender exit, fresh status, driver rows and board checks. Its report is `completion/topics-retry.json` and its complete task log is `checks.xyffmq6q/verify-app-topics.log`.
+
+With the post-fence `drain(GONE_LIMIT, ...)` call temporarily removed, the same runner and `verify:app-topics` both exited 1. The pre-log regression received zero drain calls while it still held the independent descriptor and failed its drain assertion. The complete negative-control task log is `checks.n0i_gfxc/verify-app-topics.log` and its report is `completion/topics-no-drain.json`. The call was restored before the seven-check run. The verified implementation source blobs are `ecc93dad96af2548d58834b6e35dfcb5930b7071` for `cleanup.py` and `dca305ed6fb5b8d28f98f751afca30012ee18482` for `cleanup_test.py`.
+
+The implementation checks use HEAD `80887f081c617881e3cfbffc079c40573d0be8ee` with local changes, unoptimized modes and the runner's private homes. The foreground wrapper invoked the following runner arguments in the mise environment. The focus used the corresponding report filename for each run.
+
+```sh
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/topics-retry.json verify:app-topics
+mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/implementation-checks.json verify:app-topics verify:app-shell test:window-quick verify:web-editor test:flowgraph verify:graphql-diff verify:worker-settings
+```
+
+The foreground runner exited 0 and recorded eight passes in `completion/implementation-checks.json`, with `finished=true` and `dirty=true`. Its complete console log is `completion/implementation-checks.log`. The task logs below are relative to the physical `.raven` root in the verification record above.
+
+| Gate | Final exit | Complete task log | Observation |
+| --- | ---: | --- | --- |
+| Shared builds and verify:packages | 0 | `checks.itldmkxu/builds.log` | Shared prerequisites completed |
+| verify:app-topics | 0 | `checks.itldmkxu/verify-app-topics.log` | 24 Python controls, 32 native tests, offscreen cancellation and pause, six mutants and a clean rerun |
+| verify:app-shell | 0 | `checks.itldmkxu/verify-app-shell.log` | 33 harness controls, 104 check controls, and 18 appservice tests including both cold-writer cases. The offscreen runs assertions require held exit 130, a fresh cancelled ask and preserved completed daily bytes. Both replay mutants were rejected. |
+| test:window-quick | 0 | `checks.itldmkxu/test-window-quick.log` | Actual successful test counts 14, 50, 11, 10 and 11, total 96 |
+| verify:web-editor | 0 | `checks.itldmkxu/verify-web-editor.log` | Replay mutants rejected and CLI journey, read-only/default, refusals and capacity passed |
+| test:flowgraph | 0 | `checks.itldmkxu/test-flowgraph.log` | 100 replay traces with zero leaks and bad frees, 21 native tests and 78 executable checks |
+| verify:graphql-diff | 0 | `checks.itldmkxu/verify-graphql-diff.log` | Four named mutant divergences at exit 1 and 3,224 GraphQL checks with zero failures |
+| verify:worker-settings | 0 | `checks.itldmkxu/verify-worker-settings.log` | HTTP journey, refusals, framing and ownership passed, and replay mutants were rejected |
+
+REQ-services-10 has both a failing baseline witness and a passing regression with the repair. The full rerun confirms the assigned app-shell, window, web-editor, flowgraph, GraphQL diff and worker-settings evidence above. The audited spool and web-settings journeys and the downstream workflows and instances journeys remain open for their owning checks. Independent implementation review and the commit gate remain pending.
