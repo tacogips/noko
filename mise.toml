@@ -1244,9 +1244,11 @@ python -B odin/diffgraph/check.py
 # Native tests of the host, each with an exact count so a renamed or filtered test cannot pass silently.
 for mode in $check_modes; do
   names=main.diff_help_matches_the_independent_oracle,main.diff_serve_parse_accepts_only_the_exact_form,main.diff_serve_identify_needs_the_launch_bearer_and_wrapper_acceptance,main.diff_valid_query_reads_once_and_projects_every_field,main.diff_incompatible_projects_null_counts,main.diff_rejected_requests_perform_no_read,main.diff_aliases_directives_and_other_operations_perform_no_read,main.diff_foreign_principal_and_missing_identity_perform_no_read,main.diff_mismatched_owner_never_publishes,main.diff_unavailable_read_is_a_resolver_error_with_null_data,main.diff_at_most_one_read_per_session,main.diff_allocation_failure_never_publishes,main.diff_maximum_response_fits_every_budget,main.diff_unrepresentable_counts_fail_the_projection,main.diff_cause_spellings_match_the_cli,main.diff_limits_allow_exactly_one_root_field,main.diff_projection_keeps_order_and_refuses_unknown_labels
-  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/diff-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/diff-cmd-$mode"
+  status=0
+  out=$("$work/diff-cmd-$mode" -tests:"$names" 2>&1) || status=$?
   echo "$out"
-  echo "$out" | grep -Eq "Finished 17 tests"
+  printf '%s\n' "$out" | python3 -B scripts/test_completion.py 17 "$status"
   mkdir "$work/diff-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,diffgraph -o:"$mode" -out:"$work/diff-$mode/noko"
 done
@@ -2414,13 +2416,14 @@ python -B "$deps" odin/cmd/noko --require odin/sandbox/cli
 .raven/raven quint check odin/sandbox/machine.qnt
 odin build odin/sandbox/replay -vet -o:none -out:"$d/replay"
 python -B "$suite/check.py" model "$d/replay" "$d/model"
-for row in sandbox:15 sandbox/cli:5; do
+for row in sandbox:17 sandbox/cli:5; do
   package="${row%:*}"; count="${row#*:}"
   name=$(echo "$package" | tr / -)
   fixture=$(mktemp -d "$d/$name.XXXXXXXX")
-  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$name-tests" 2>&1) || { echo "$out"; exit 1; }
+  status=0
+  out=$(cd "$fixture" && TMPDIR="$fixture" odin test "$root/odin/$package" -vet -o:none -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$d/$name-tests" 2>&1) || status=$?
   echo "$out"
-  echo "$out" | grep -Eq "Finished $count tests"
+  printf '%s\n' "$out" | python3 -B scripts/test_completion.py "$count" "$status"
 done
 odin build "$suite/driver" -vet -vet-packages:main,sandbox,sandbox_cli -o:none -out:"$d/driver"
 python -B "$suite/check.py" run "$d/driver" "$d/run-driver"
@@ -5329,10 +5332,12 @@ python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cm
 .raven/raven quint check odin/specialist/service.qnt
 python -B tests/test_completion/check.py
 for mode in $check_modes; do
+  bin="$RAVEN_RUN_DIR/specialist-cmd-$mode"
+  odin build odin/cmd/noko -build-mode:test -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$bin"
   status=0
-  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.queued_work_storage_failures_lose_no_plan_and_run_nothing,main.queued_work_refusals_are_skipped_only_on_request,main.mock_pass_keeps_the_limit_when_a_report_list_cannot_grow,main.queued_and_lane_lists_report_every_id_or_fail,main.scenario_decode_refuses_every_lost_allocation_before_the_store,main.mock_pages_at_limit_one_visit_both_events_in_order,main.strict_serve_dispatches_nothing_after_an_incomplete_preflight,main.serve_reply_is_written_whole_or_not_at_all,main.unsupported_growth_in_the_scenario_refuses_before_the_store,main.unsupported_growth_in_a_store_listing_fails_the_pass,main.unsupported_growth_in_the_reply_prints_nothing -out:"$RAVEN_RUN_DIR/specialist-cmd-$mode" 2>&1) || status=$?
+  out=$("$bin" -tests:main.queued_work_storage_failures_lose_no_plan_and_run_nothing,main.queued_work_refusals_are_skipped_only_on_request,main.mock_pass_keeps_the_limit_when_a_report_list_cannot_grow,main.queued_and_lane_lists_report_every_id_or_fail,main.scenario_decode_refuses_every_lost_allocation_before_the_store,main.mock_pages_at_limit_one_visit_both_events_in_order,main.strict_serve_dispatches_nothing_after_an_incomplete_preflight,main.serve_reply_is_written_whole_or_not_at_all,main.unsupported_growth_in_the_scenario_refuses_before_the_store,main.unsupported_growth_in_a_store_listing_fails_the_pass,main.unsupported_growth_in_the_reply_prints_nothing,main.execute_reply_is_written_whole_or_not_at_all 2>&1) || status=$?
   echo "$out"
-  printf '%s\n' "$out" | python3 -B scripts/test_completion.py 11 "$status"
+  printf '%s\n' "$out" | python3 -B scripts/test_completion.py 12 "$status"
 done
 python -B tests/specialist_serve/check.py "$check_noko"
 python -B tests/specialist_serve/mutations.py "$RAVEN_RUN_DIR/specialist-mutations"

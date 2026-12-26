@@ -148,6 +148,13 @@ discard :: proc(s: ^Session, store_path, path: string, owned: Object_Id) {
 	}
 }
 
+// Where an operation prepares what it reads and renders before it changes
+// anything. A test may supply it.
+@(private)
+scratch_of :: proc(fault: ^Faults) -> runtime.Allocator {
+	return fault != nil && fault.scratch.procedure != nil ? fault.scratch : context.allocator
+}
+
 // Commit one checked tree. With a release, the serial is re-checked under the
 // transaction lock and the watermark advances only after the record exists.
 @(private)
@@ -159,18 +166,11 @@ install :: proc(
 	source_uri: string,
 	release: ^px.Release,
 ) -> int {
-	digests := make([]string, len(manifest.executables))
-	for path, i in manifest.executables {
-		for file in files {
-			if file.path == path && file.executable {digests[i] = hex_of(file.data)}
-		}
-		if digests[i] == "" {return fail(s, "plugin executable is missing or not executable")}
-	}
-	manifest_digest := ""
-	for file in files {
-		if file.path == MANIFEST_NAME {manifest_digest = hex_of(file.data)}
-	}
-	if manifest_digest == "" {return fail(s, "plugin manifest is missing")}
+	// What does not depend on the stores is prepared before a lock or a change.
+	scratch := scratch_of(s.env.fault)
+	verified := release != nil && target_root == home_root
+	facts, problem := install_facts(files, manifest, verified, scratch)
+	if problem != "" {return fail(s, problem)}
 
 	if !create_store(home_root) {return fail(s, UNSAFE_STORE)}
 	if !create_store(target_root) {return fail(s, UNSAFE_STORE)}
@@ -184,10 +184,10 @@ install :: proc(
 	store, loaded := load_store(target_root)
 	if !loaded {return fail(s, UNSAFE_STORE)}
 	_, duplicate := find_record(&store, manifest.id)
-	serials: Serials
+	// The next watermark, complete before anything is installed.
+	serial_text: []u8
 	if release != nil {
-		known: bool
-		serials, known = read_serials(home_root)
+		serials, known := read_serials(home_root, scratch)
 		if !known {return fail(s, "catalog serial state is unreadable")}
 		refusal := px.decide_acquire({
 			installed     = duplicate,
@@ -197,6 +197,9 @@ install :: proc(
 			stored_serial = serials[release.registry_id],
 		})
 		if refusal != .None {return fail(s, px.acquire_refusal_text(refusal))}
+		rendered: bool
+		serial_text, rendered = render_serials(serials, release.registry_id, release.catalog_serial, scratch)
+		if !rendered {return fail(s, "catalog serial state cannot be prepared; nothing was installed")}
 	} else if duplicate {
 		return fail(s, px.acquire_refusal_text(.Installed))
 	}
@@ -231,16 +234,15 @@ install :: proc(
 		id              = manifest.id,
 		root_path       = destination,
 		source_uri      = source_uri,
-		manifest_digest = manifest_digest,
+		manifest_digest = string(facts.manifest[:]),
 		executables     = manifest.executables,
-		digests         = digests,
+		digests         = facts.digests,
 		installed_at    = now_text(),
 	})
 	sidecar := join(store.root, "verified-releases", strings.concatenate({manifest.id, ".json"}))
-	verified := release != nil && target_root == home_root
 	published := Publication.Unpublished
 	sidecar_id: Object_Id
-	if !verified || write_verified(store.root, release, tree_digest(files), spelled, &sidecar_id) {
+	if !verified || write_verified(store.root, release, string(facts.tree[:]), spelled, &sidecar_id) {
 		reached(s.env.fault, .Before_Index)
 		published = publish_record(&store, manifest.id, spelled, s.env.fault)
 	}
@@ -250,9 +252,18 @@ install :: proc(
 		discard(s, store.root, destination, tree_id)
 		return fail(s, "publishing the plugin record failed")
 	}
+	// Only after the index names the plugin, or may name it.
+	serial_state := Publication.Durable
 	if release != nil {
-		serials[release.registry_id] = max(serials[release.registry_id], release.catalog_serial)
-		if !write_serials(home_root, serials) {return fail(s, "recording the catalog serial failed")}
+		serial_state = replace_file(home_root, SERIALS_NAME, serial_text,
+			s.env.fault != nil && s.env.fault.serial_rename, s.env.fault != nil && s.env.fault.serial_sync)
+		switch serial_state {
+		case .Unpublished:
+			say(s, "recording the catalog serial failed; the plugin is kept and the recorded serial is unchanged")
+		case .Visible:
+			say(s, "catalog serial written but not confirmed durable; the plugin is kept")
+		case .Durable:
+		}
 	}
 	if published == .Visible {
 		// Still under both locks: report what the index now shows.
@@ -264,7 +275,7 @@ install :: proc(
 		}
 		return fail(s, "plugin publication is uncertain; its files are kept")
 	}
-	return EXIT_OK
+	return serial_state == .Durable ? EXIT_OK : EXIT_FAILURE
 }
 
 @(private)
@@ -276,15 +287,30 @@ Offer :: struct {
 	route:    Route,
 }
 
+// Every manifest and release an operation holds is counted when it is taken and
+// when it is released, so a test sees one that stays.
 @(private)
-destroy_offer :: proc(o: ^Offer) {
+held :: proc(fault: ^Faults, manifest: ^px.Manifest) {
+	if fault != nil && manifest.arena != nil {fault.acquired += 1}
+}
+
+@(private)
+release_manifest :: proc(fault: ^Faults, manifest: ^px.Manifest) {
+	if fault != nil && manifest.arena != nil {fault.released += 1}
+	px.destroy_manifest(manifest)
+}
+
+// An offer holds two arenas. Safe on an empty one.
+@(private)
+destroy_offer :: proc(o: ^Offer, fault: ^Faults = nil) {
+	if fault != nil && o.release.arena != nil {fault.released += 1}
 	px.destroy_release(&o.release)
-	px.destroy_manifest(&o.manifest)
+	release_manifest(fault, &o.manifest)
 }
 
 // A verified release whose signed manifest names the same plugin and version.
 @(private)
-offer_of :: proc(index: []u8, id: string, catalog: Catalog) -> (offer: Offer, problem: string) {
+offer_of :: proc(index: []u8, id: string, catalog: Catalog, fault: ^Faults = nil) -> (offer: Offer, problem: string) {
 	release, status := px.verify_release(index, id, catalog.registry_id, catalog.keys)
 	if status != .None {return offer, px.release_error_text(status)}
 	manifest, parsed := px.parse_manifest(release.manifest)
@@ -300,6 +326,8 @@ offer_of :: proc(index: []u8, id: string, catalog: Catalog) -> (offer: Offer, pr
 		px.destroy_release(&release)
 		return offer, "invalid release archive address"
 	}
+	if fault != nil {fault.acquired += 1}
+	held(fault, &manifest)
 	return Offer{index, release, manifest, archive, route}, ""
 }
 
@@ -336,10 +364,10 @@ acquire :: proc(
 ) -> int {
 	index, unfetched := fetch_index(s, catalog)
 	if unfetched != "" {return fail(s, unfetched)}
-	offer, problem := offer_of(index, id, catalog)
+	offer, problem := offer_of(index, id, catalog, s.env.fault)
 	if problem != "" {return fail(s, problem)}
-	defer destroy_offer(&offer)
-	serials, known := read_serials(home_root)
+	defer destroy_offer(&offer, s.env.fault)
+	serials, known := read_serials(home_root, scratch_of(s.env.fault))
 	if !known {return fail(s, "catalog serial state is unreadable")}
 	refusal := px.decide_acquire({
 		installed     = registered(stores, id),
@@ -400,7 +428,8 @@ node_install :: proc(s: ^Session, argv: []string) -> int {
 	}
 	manifest, valid := px.parse_manifest(text)
 	if !valid {return fail(s, "invalid plugin manifest")}
-	defer px.destroy_manifest(&manifest)
+	held(s.env.fault, &manifest)
+	defer release_manifest(s.env.fault, &manifest)
 	if request.source != "" && manifest.id != request.plugin {
 		return fail(s, "plugin source does not match requested identifier")
 	}
@@ -416,11 +445,13 @@ Admitted :: struct {
 }
 
 // Read the registered manifest. ok is false when it cannot be parsed at all.
+// The caller releases the manifest of an admitted record.
 @(private)
-admit :: proc(store: ^Store, record: ^reg.Record) -> (out: Admitted, ok: bool) {
+admit :: proc(store: ^Store, record: ^reg.Record, fault: ^Faults = nil) -> (out: Admitted, ok: bool) {
 	data, _, status := read_file(join(record.root_path, MANIFEST_NAME), MAX_SOURCE_MANIFEST)
 	if status != .Ok {return}
 	manifest := px.parse_manifest(string(data)) or_return
+	held(fault, &manifest)
 	return Admitted{store, record, manifest, hex_of(data) == record.digest}, true
 }
 
@@ -489,9 +520,9 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 		if !allowed {return usage(s, "plugin action not found")}
 		index, unfetched := fetch_index(s, catalog)
 		if unfetched != "" {return fail(s, unfetched)}
-		offer, problem := offer_of(index, r.plugin, catalog)
+		offer, problem := offer_of(index, r.plugin, catalog, s.env.fault)
 		if problem != "" {return fail(s, problem)}
-		defer destroy_offer(&offer)
+		defer destroy_offer(&offer, s.env.fault)
 		action, declared := px.find_action(&offer.manifest, r.name)
 		if !declared {return usage(s, "plugin action not found")}
 		if len(action.host_scopes) > 0 {return fail(s, "plugin action requires host scopes")}
@@ -503,27 +534,27 @@ plugin_action :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_r
 	// One owned candidate; every other declaration is released and counted.
 	chosen: Admitted
 	declaring := 0
-	defer px.destroy_manifest(&chosen.manifest)
+	defer release_manifest(s.env.fault, &chosen.manifest)
 	for &store in stores_of(&set) {
 		record := find_record(&store, r.plugin) or_continue
 		if !record.enabled {return fail(s, px.launch_refusal_text(.Disabled))}
-		admitted, parsed := admit(&store, record)
+		admitted, parsed := admit(&store, record, s.env.fault)
 		if !parsed {return fail(s, px.launch_refusal_text(.Manifest_Drift))}
 		if _, declared := px.find_action(&admitted.manifest, r.name); declared {
 			if !collected(s.env.fault) {
-				px.destroy_manifest(&admitted.manifest)
+				release_manifest(s.env.fault, &admitted.manifest)
 				return fail(s, LOOKUP_FAILED)
 			}
 			if declaring == 0 {
 				chosen = admitted
 			} else {
-				px.destroy_manifest(&admitted.manifest)
+				release_manifest(s.env.fault, &admitted.manifest)
 			}
 			declaring += 1
 		} else {
 			// Drift is reported before absence, so tampering is never silent.
 			drifted := !admitted.digest_ok
-			px.destroy_manifest(&admitted.manifest)
+			release_manifest(s.env.fault, &admitted.manifest)
 			if drifted {return fail(s, px.launch_refusal_text(.Manifest_Drift))}
 		}
 	}
@@ -546,7 +577,9 @@ list_commands :: proc(s: ^Session, stores: []Store) -> int {
 	for &store in stores {
 		for &record in store.document.records {
 			if !record.enabled {continue}
-			admitted, parsed := admit(&store, &record)
+			admitted, parsed := admit(&store, &record, s.env.fault)
+			// The names are copied out, so every listed manifest ends here.
+			defer release_manifest(s.env.fault, &admitted.manifest)
 			refusal := px.Launch_Refusal.Manifest_Drift
 			if parsed {
 				binary_ok := true
@@ -560,7 +593,11 @@ list_commands :: proc(s: ^Session, stores: []Store) -> int {
 				say(s, "skipping plugin ", record.id, ": ", px.launch_refusal_text(refusal))
 				continue
 			}
-			for command in admitted.manifest.commands {append(&names, strings.clone(command.name))}
+			for command in admitted.manifest.commands {
+				name, clone_error := strings.clone(command.name)
+				if clone_error != nil || len(name) != len(command.name) {return fail(s, LOOKUP_FAILED)}
+				if _, append_error := append(&names, name); append_error != nil {return fail(s, LOOKUP_FAILED)}
+			}
 		}
 	}
 	slice.sort(names[:])
@@ -586,26 +623,26 @@ declaring_commands :: proc(s: ^Session, stores: []Store, name: string, out: ^Dec
 	for &store in stores {
 		for &record in store.document.records {
 			if !record.enabled {continue}
-			admitted, parsed := admit(&store, &record)
+			admitted, parsed := admit(&store, &record, s.env.fault)
 			if !parsed {
 				say(s, "skipping plugin ", record.id, ": ", px.launch_refusal_text(.Manifest_Drift))
 				continue
 			}
 			_, declared := px.find_command(&admitted.manifest, name)
 			if !declared {
-				px.destroy_manifest(&admitted.manifest)
+				release_manifest(s.env.fault, &admitted.manifest)
 				continue
 			}
 			if !collected(s.env.fault) {
-				px.destroy_manifest(&admitted.manifest)
-				px.destroy_manifest(&out.chosen.manifest)
+				release_manifest(s.env.fault, &admitted.manifest)
+				release_manifest(s.env.fault, &out.chosen.manifest)
 				out^ = {}
 				return false
 			}
 			if out.count == 0 {
 				out.chosen = admitted
 			} else {
-				px.destroy_manifest(&admitted.manifest)
+				release_manifest(s.env.fault, &admitted.manifest)
 			}
 			out.count += 1
 		}
@@ -620,7 +657,9 @@ final_args :: proc(command: px.Command, trailing: []string) -> []string {
 }
 
 // The one catalog release that declares the command, installed only when the
-// signed command already passes policy.
+// signed command already passes policy. chosen starts empty and receives the
+// first declaring offer; the caller releases it after its last look at the
+// signed command, whatever the code.
 @(private)
 auto_install_command :: proc(
 	s: ^Session,
@@ -628,36 +667,34 @@ auto_install_command :: proc(
 	config: Config,
 	catalog: Catalog,
 	home_root: string,
-) -> (
-	signed: px.Command,
-	code: int,
-) {
+	chosen: ^Offer,
+) -> int {
 	index, unfetched := fetch_index(s, catalog)
-	if unfetched != "" {return signed, fail(s, unfetched)}
+	if unfetched != "" {return fail(s, unfetched)}
 	names, listed := px.release_names(index)
-	if !listed {return signed, fail(s, px.release_error_text(.Invalid))}
-	chosen: Offer
+	if !listed {return fail(s, px.release_error_text(.Invalid))}
 	matches := 0
 	for id in names {
-		offer, problem := offer_of(index, id, catalog)
+		offer, problem := offer_of(index, id, catalog, s.env.fault)
 		if problem != "" {continue}
 		if _, declared := px.find_command(&offer.manifest, r.name); declared {
-			chosen = offer
 			matches += 1
-		} else {
-			destroy_offer(&offer)
+			if matches == 1 {
+				chosen^ = offer
+				continue
+			}
 		}
+		destroy_offer(&offer, s.env.fault)
 	}
-	if matches == 0 {return signed, usage(s, "plugin command not found")}
-	if matches > 1 {return signed, fail(s, px.launch_refusal_text(.Ambiguous))}
+	if matches == 0 {return usage(s, "plugin command not found")}
+	if matches > 1 {return fail(s, px.launch_refusal_text(.Ambiguous))}
 	command, _ := px.find_command(&chosen.manifest, r.name)
 	if !px.command_allowed(command^, final_args(command^, r.trailing), config.denials) {
-		return signed, fail(s, px.launch_refusal_text(.Denied))
+		return fail(s, px.launch_refusal_text(.Denied))
 	}
-	if len(command.host_scopes) > 0 {return signed, fail(s, "plugin command requires host scopes")}
-	if px.has_hooks(&chosen.manifest) {return signed, fail(s, "run noko plugin download ", chosen.manifest.id)}
-	// The manifest arena outlives this call: the operation is one short process.
-	return command^, materialize(s, &chosen, home_root, home_root)
+	if len(command.host_scopes) > 0 {return fail(s, "plugin command requires host scopes")}
+	if px.has_hooks(&chosen.manifest) {return fail(s, "run noko plugin download ", chosen.manifest.id)}
+	return materialize(s, chosen, home_root, home_root)
 }
 
 @(private)
@@ -686,14 +723,19 @@ plugin_exec :: proc(s: ^Session, r: ^px.Plugin_Request, config: Config, home_roo
 
 	found: Declaring
 	if !declaring_commands(s, stores_of(&set), r.name, &found) {return fail(s, LOOKUP_FAILED)}
-	defer px.destroy_manifest(&found.chosen.manifest)
+	defer release_manifest(s.env.fault, &found.chosen.manifest)
+	// signed borrows the offer, which lives until the command was compared.
+	offer: Offer
+	defer destroy_offer(&offer, s.env.fault)
 	signed: Maybe(px.Command)
 	if found.count == 0 {
 		catalog, allowed := may_acquire(config, r.offline)
 		if !allowed {return usage(s, "plugin command not found")}
-		command, code := auto_install_command(s, r, config, catalog, home_root)
+		code := auto_install_command(s, r, config, catalog, home_root, &offer)
 		if code != EXIT_OK {return code}
-		signed = command
+		promised, _ := px.find_command(&offer.manifest, r.name)
+		signed = promised^
+		reached(s.env.fault, .Published)
 		if looked := load_stores(home_root, work_root, &set, s.env.fault); looked != .Ok {return fail(s, lookup_text(looked))}
 		if !declaring_commands(s, stores_of(&set), r.name, &found) {return fail(s, LOOKUP_FAILED)}
 		if found.count == 0 {return usage(s, "plugin command not found")}

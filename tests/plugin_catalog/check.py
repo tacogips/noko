@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "tests/connector_base"))
 sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+sys.path.insert(0, str(ROOT / "scripts"))
+import test_completion  # noqa: E402
 from pki import Pki  # noqa: E402
 from server import Server, reply  # noqa: E402
 
@@ -717,6 +719,15 @@ SUITES = {
         install_lists_launches_and_refuses_duplicates drifted_executable_is_refused_before_launch
         project_catalog_and_unconfigured_download_refuse publication_faults_keep_what_the_index_names
         incomplete_lookup_neither_fetches_nor_launches
+        tree_digest_matches_a_fixed_vector_without_copying_contents
+        an_install_that_cannot_prepare_changes_nothing
+        a_serial_that_is_not_recorded_is_named_after_the_publication
+        the_watermark_keeps_every_registry_and_never_falls
+        every_listed_and_offered_manifest_is_released
+        fixture_setup_fails_closed an_unprepared_serial_path_is_not_read_as_absent
+        only_genuine_absence_starts_an_empty_watermark
+        a_failed_serial_preflight_fetches_and_publishes_nothing
+        the_in_memory_fixture_never_reaches_transport
         resolve_reads_two_stores_and_creates_nothing resolve_refuses_every_drift
         resolve_refuses_what_a_step_cannot_confine resolve_releases_all_when_memory_fails
     """,
@@ -740,9 +751,9 @@ def declared_tests(directory):
 def check_inventory(package, directory, log):
     names = SUITES[package].split()
     equal(sorted(declared_tests(directory)), sorted(names), f"tests declared by {package}")
-    finished = re.search(r"Finished (\d+) tests? in .*?All tests were successful", log, flags=re.S)
-    require(finished, f"{package}: the run did not finish successfully")
-    equal(int(finished.group(1)), len(names), f"tests run by {package}")
+    # The exit status is judged by the task, which stops before this on a failed run.
+    found = test_completion.problem(log, len(names), 0)
+    require(found is None, f"{package}: {found}")
 
 
 def inventory_controls():
@@ -768,6 +779,13 @@ def inventory_controls():
         refused(names[1:] + ["test_another"], good, "a substituted name")
         refused(names, f"Finished {len(names)} tests in 1ms. 1 test failed.", "a failed run")
         refused(names, f"Finished {len(names) - 1} tests in 1ms. All tests were successful.", "a short run")
+        # The count of a failed run and the success of a shorter one.
+        refused(names, f"Finished {len(names)} tests in 1ms. 1 test failed.\n"
+                f"Finished {len(names) - 1} tests in 1ms. All tests were successful.\n", "a split verdict")
+        refused(names, f'note: "{good}"\n', "a quoted report")
+        refused(names, f"{good}\n{good}\n", "a repeated report")
+        check_inventory("nodecatalog", directory,
+                        f"log\n{good.replace('successful.', chr(27) + '[32msuccessful.' + chr(27) + '[0m')}\n")
 
 
 def rules():
