@@ -288,10 +288,11 @@ exchange_sequence :: proc(revision: string) -> (sequence: u64, named: bool) {
 	return sequence, true
 }
 
-// The durable counter is at or above everything a row shows it has issued, so
-// the next sequence repeats neither a rank nor an exchange revision.
+// A rank is never negative, which would sort ahead of every real victim. The
+// durable counter is at or above everything a row shows it has issued, so the
+// next sequence repeats neither a rank nor an exchange revision.
 counter_covers :: proc(counter, rank: i64, revision: string) -> bool {
-	if counter < 0 || rank > counter {
+	if rank < 0 || rank > counter {
 		return false
 	}
 	issued, named := exchange_sequence(revision)

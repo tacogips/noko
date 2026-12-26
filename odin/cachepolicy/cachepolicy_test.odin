@@ -105,6 +105,7 @@ revision_checks :: proc(t: ^testing.T) {
 	testing.expect(t, counter_covers(2, 2, string(second[:])) && counter_covers(0, 0, "a"))
 	testing.expect(t, !counter_covers(1, 0, string(second[:])), "an exchange revision ahead")
 	testing.expect(t, !counter_covers(2, 3, string(second[:])), "a rank ahead")
+	testing.expect(t, !counter_covers(2, -1, string(second[:])), "a negative rank")
 }
 
 @(test)
