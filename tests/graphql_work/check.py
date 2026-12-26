@@ -32,7 +32,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -41,7 +40,10 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
 from noko_simulation import run_dir  # noqa: E402
+import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 ID = "noko.work.serve"
 SYNTAX = "noko work serve --store ROOT --topic TOPIC --once"
@@ -156,44 +158,17 @@ def projection(topic, j):
                       "revision": str(r["revision"])} for r in rows[:LIMIT]]}
 
 
-class Host:
+class Host(one_shot.Host):
     """One `work serve` process with its announced URL."""
 
     def __init__(self, binary, store, topic, token, tail=None):
         args = tail if tail is not None else ["work", "serve", "--store", str(store), "--topic", topic, "--once"]
-        self.token = token
-        self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(token.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+        super().__init__([str(binary), *args], ENV, RUN, token=token)
+        self.failed = None
 
     def request(self, raw, timeout=15, read=True):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass  # the host may refuse and close before the whole body is sent
-            if not read:
-                return None
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+        reply, self.failed = super().request(raw, timeout, read)
+        return reply
 
     def post(self, body, token=None, host=None, auth=True):
         body = body if isinstance(body, bytes) else body.encode()
@@ -204,16 +179,8 @@ class Host:
         return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
 
     def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        code, rest, err = super().finish(timeout)
+        check(not self.echoed, "a launch bearer appeared in host output or a reply")
         LEAKS.append((self.token, self.line + rest + err))
         return code, rest, err
 
@@ -233,13 +200,18 @@ def token():
 
 
 def serve_once(binary, store, topic, send):
-    """Start a host, let `send(host)` talk to it, reap it, return (reply, exit, stdout, stderr)."""
+    """Start a host, let `send(host)` talk to it, reap it, return (reply, exit, stdout, stderr).
+    A host without a usable announcement raises, so that no comparison of the
+    board can count as evidence."""
     host = Host(binary, store, topic, token())
-    if not check(host.port is not None, f"no announced URL for {Path(store).name}: {host.line!r}"):
-        host.finish(5)
-        return None, None, "", ""
-    reply = send(host)
-    code, out, err = host.finish()
+    try:
+        if not check(host.port is not None, f"no announced URL for {Path(store).name}: {host.line!r}"):
+            raise owned.RaceFailed(f"no host for {Path(store).name}: {host.failure}")
+        reply = send(host)
+        code, out, err = host.finish()
+        check(host.failed is None, f"{Path(store).name}: the exchange: {host.failed}")
+    finally:
+        host.close()
     gone = False
     try:
         socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
@@ -294,17 +266,7 @@ def invalid_forms(binary):
                 ["--store", "/x", "--topic", "a", "--once"], ["--store", "/x", "--topic", "topic:A", "--once"],
                 ["--help", "--once"], ["--catalog"]):
         # stdin stays open and empty: only an exit before any read returns in time.
-        p = subprocess.Popen([str(binary), "work", "serve", *bad], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        try:
-            code = p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = None
-        stdout, stderr = p.stdout.read(), p.stderr.read()
-        for stream in (p.stdin, p.stdout, p.stderr):
-            stream.close()
+        code, stdout, stderr = one_shot.misuse([str(binary), "work", "serve", *bad], ENV, RUN)
         check(code == 2 and stdout == b"" and stderr.decode() == USAGE, f"invalid form {bad}: exit {code} {stdout!r} {stderr!r}")
 
 
@@ -433,10 +395,13 @@ def main():
     binaries = sys.argv[1:]
     if not binaries:
         sys.exit("usage: check.py BINARY [BINARY ...]")
-    for binary in binaries:
-        if not os.access(binary, os.X_OK):
-            sys.exit(f"missing executable {binary}")
-        suite(binary)
+    try:
+        for binary in binaries:
+            if not os.access(binary, os.X_OK):
+                sys.exit(f"missing executable {binary}")
+            suite(binary)
+    finally:
+        one_shot.close_all()
     # No host stream or reply carries a launch bearer.
     for secret, text in LEAKS:
         check(secret not in text, "a launch bearer appeared in host output or a reply")
@@ -447,4 +412,5 @@ def main():
     shutil.rmtree(RUN, ignore_errors=True)
 
 
-main()
+if __name__ == "__main__":
+    main()

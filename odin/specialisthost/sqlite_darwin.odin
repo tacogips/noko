@@ -35,6 +35,24 @@ foreign sqlite {
 	sqlite3_changes :: proc "c" (db: rawptr) -> i32 ---
 }
 
+when ODIN_TEST {
+	foreign sqlite {
+		@(private)
+		sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+	}
+	// Virtual machine steps of every statement this thread finished. No product
+	// build has it.
+	@(private, thread_local)
+	vm_steps: int
+}
+
+@(private)
+finalize :: proc(stmt: rawptr) -> i32 {
+	// SQLITE_STMTSTATUS_VM_STEP
+	when ODIN_TEST {vm_steps += int(sqlite3_stmt_status(stmt, 4, 0))}
+	return sqlite3_finalize(stmt)
+}
+
 @(private) SQLITE_OK :: 0
 @(private) SQLITE_ROW :: 100
 @(private) SQLITE_DONE :: 101
@@ -45,7 +63,13 @@ Value :: union {
 	i64,
 	string,
 	[]u8,
+	Stamp,
 }
+
+// One UTC time as "YYYY-MM-DDTHH:MM:SSZ". A value, so that no allocation can
+// leave a time short.
+@(private)
+Stamp :: distinct [20]u8
 
 // A nil pointer would bind NULL, so empty values point at a static byte.
 @(private)
@@ -71,6 +95,10 @@ prepare :: proc(db: rawptr, sql: cstring, args: []Value) -> (stmt: rawptr, ok: b
 		case []u8:
 			data := rawptr(raw_data(v)) if len(v) > 0 else rawptr(&EMPTY[0])
 			rc = sqlite3_bind_blob(stmt, index, data, i32(len(v)), transient)
+		case Stamp:
+			// SQLite copies before the call returns.
+			local := v
+			rc = sqlite3_bind_text(stmt, index, &local[0], len(local), transient)
 		}
 		if rc != SQLITE_OK {
 			_ = sqlite3_finalize(stmt)
@@ -88,7 +116,7 @@ execute :: proc(db: rawptr, sql: cstring, args: ..Value) -> (changed: int, ok: b
 	for rc == SQLITE_ROW {
 		rc = sqlite3_step(stmt)
 	}
-	if sqlite3_finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE {return 0, false}
+	if finalize(stmt) != SQLITE_OK || rc != SQLITE_DONE {return 0, false}
 	return int(sqlite3_changes(db)), true
 }
 
@@ -101,31 +129,40 @@ Row :: struct {
 	texts:    [6]string,
 }
 
-// The first column of every row, as temporary copies.
+// A temporary copy of one column that is not NULL. SQLite returns nil when it
+// cannot convert the value, which is a failure and not an empty text.
+@(private)
+column_copy :: proc(stmt: rawptr, column: i32) -> (text: string, ok: bool) {
+	data := ([^]u8)(sqlite3_column_text(stmt, column))
+	if data == nil {return "", false}
+	size := int(sqlite3_column_bytes(stmt, column))
+	if size == 0 {return "", true}
+	copied, failed := strings.clone(string(data[:size]), context.temp_allocator)
+	return copied, failed == nil
+}
+
+// The first column of every row, as temporary copies. The whole list or
+// nothing: a NULL, a failed step, copy or growth returns no list, so that a
+// short batch is never taken for the end of the work.
 @(private)
 query_texts :: proc(db: rawptr, sql: cstring, args: ..Value) -> (texts: [dynamic]string, ok: bool) {
-	texts = make([dynamic]string, context.temp_allocator)
-	stmt, prepared := prepare(db, sql, args)
-	if !prepared {return texts, false}
-	defer _ = sqlite3_finalize(stmt)
+	stmt := prepare(db, sql, args) or_return
+	defer _ = finalize(stmt)
+	found, failed := make([dynamic]string, context.temp_allocator)
+	if failed != nil {return nil, false}
 	for {
 		rc := sqlite3_step(stmt)
-		if rc == SQLITE_DONE {return texts, true}
-		if rc != SQLITE_ROW {return texts, false}
-		data := ([^]u8)(sqlite3_column_text(stmt, 0))
-		size := int(sqlite3_column_bytes(stmt, 0))
-		if data == nil || size == 0 {
-			append(&texts, "")
-			continue
-		}
-		append(&texts, strings.clone(string(data[:size]), context.temp_allocator))
+		if rc == SQLITE_DONE {return found, true}
+		if rc != SQLITE_ROW || sqlite3_column_type(stmt, 0) == SQLITE_NULL {return nil, false}
+		text := column_copy(stmt, 0) or_return
+		if _, grown := append(&found, text); grown != nil {return nil, false}
 	}
 }
 
 @(private)
 query :: proc(db: rawptr, sql: cstring, columns: int, args: ..Value) -> (row: Row, ok: bool) {
 	stmt := prepare(db, sql, args) or_return
-	defer _ = sqlite3_finalize(stmt)
+	defer _ = finalize(stmt)
 	rc := sqlite3_step(stmt)
 	if rc == SQLITE_DONE {return {}, true}
 	if rc != SQLITE_ROW {return {}, false}
@@ -135,11 +172,9 @@ query :: proc(db: rawptr, sql: cstring, columns: int, args: ..Value) -> (row: Ro
 		row.null[i] = sqlite3_column_type(stmt, col) == SQLITE_NULL
 		if row.null[i] {continue}
 		row.integers[i] = sqlite3_column_int64(stmt, col)
-		data := ([^]u8)(sqlite3_column_text(stmt, col))
-		size := int(sqlite3_column_bytes(stmt, col))
-		if data != nil && size > 0 {
-			row.texts[i] = strings.clone(string(data[:size]), context.temp_allocator)
-		}
+		text, copied := column_copy(stmt, col)
+		if !copied {return {}, false}
+		row.texts[i] = text
 	}
 	return row, true
 }

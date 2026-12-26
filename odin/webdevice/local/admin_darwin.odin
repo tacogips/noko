@@ -43,6 +43,15 @@ release_devices :: proc(l: ^Device_List) {
 // The approved user, borrowed from the row. Empty while waiting.
 row_user :: proc(r: ^Device_Row) -> string {return string(r.user[:r.user_len])}
 
+// The listed rows newest first. Each branch reads its own index and keeps at
+// most the limit, so only rows that can be listed are visited.
+@(private)
+LIST_DEVICES :: "SELECT device_id, code, status, expires_at_sec, user_name FROM (" +
+	"SELECT * FROM (SELECT device_id, code, status, expires_at_sec, user_name, created_at_sec FROM devices INDEXED BY devices_by_status WHERE status IN (0, 1) AND expires_at_sec > ?1 AND revoked = 0 ORDER BY created_at_sec DESC, device_id LIMIT ?3)" +
+	" UNION ALL " +
+	"SELECT * FROM (SELECT device_id, code, status, expires_at_sec, user_name, created_at_sec FROM devices INDEXED BY devices_used WHERE status = 2 AND revoked = 0 AND user_name IS NOT NULL AND created_at_sec > ?2 ORDER BY created_at_sec DESC, device_id LIMIT ?3)" +
+	") ORDER BY created_at_sec DESC, device_id LIMIT ?3"
+
 // The live open devices and the recently used ones that are not revoked, newest
 // first. The buffer is allocated before the transaction starts.
 devices :: proc(s: ^Store, now: i64, limit := DEVICE_ROWS_MAX, allocator := context.allocator) -> (list: Device_List, err: wd.Error) {
@@ -62,11 +71,7 @@ devices :: proc(s: ^Store, now: i64, limit := DEVICE_ROWS_MAX, allocator := cont
 
 @(private)
 read_rows :: proc(s: ^Store, at: i64, out: ^Device_List) -> bool {
-	stmt := prepare(
-		s.db,
-		"SELECT device_id, code, status, expires_at_sec, user_name FROM devices WHERE revoked=0 AND ((status IN (0, 1) AND expires_at_sec > ?1) OR (status=2 AND user_name IS NOT NULL AND created_at_sec > ?2)) ORDER BY created_at_sec DESC, device_id LIMIT ?3",
-		{at, at - USED_LIST_SECONDS, i64(len(out.buffer)) + 1},
-	) or_return
+	stmt := prepare(s.db, LIST_DEVICES, {at, at - USED_LIST_SECONDS, i64(len(out.buffer)) + 1}) or_return
 	defer finish(stmt)
 	for {
 		switch sqlite3_step(stmt) {

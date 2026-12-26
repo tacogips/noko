@@ -17,6 +17,9 @@ import subprocess
 import sys
 import time
 
+sys.path.append(str(Path(__file__).resolve().parents[1]))
+import owned  # noqa: E402
+
 ORIGIN = "http://localhost:8787"
 CEREMONY_TTL = 300
 SESSION_AGE = 28800
@@ -24,6 +27,9 @@ STARTS_PER_MINUTE = 60
 ROUTES = ["status", "register/options", "register/finish", "login/options", "login/finish", "logout",
           "device/start", "device/info", "device/poll", "device/cancel"]
 TOKEN = re.compile(r"#invitation=([A-Za-z0-9_-]{43})\n")
+# The plain line that `noko serve` announces.
+URL = re.compile(rb"http://127\.0\.0\.1:([1-9][0-9]{0,4})\n")
+START_SECONDS = 60.0
 
 
 def check(condition, label):
@@ -60,22 +66,36 @@ class Fixture:
         return found.group(1)
 
     def start(self, accounts=True):
+        """Starts `noko serve` and reads its port under a deadline. A server
+        that cannot be used is reaped before this raises. stderr goes to a
+        private log, so that a talking server never waits for a reader."""
         extra = ["--auth-root", str(self.store), "--auth-origin", ORIGIN] if accounts else []
-        self.process = subprocess.Popen([self.binary, "serve", "--port", "0", *extra], env=self.env, cwd=self.root,
-                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        line = self.process.stdout.readline().decode().strip()
-        check(line.startswith("http://127.0.0.1:"), "readiness")
-        self.port = int(line.rsplit(":", 1)[1])
+        with open(self.root / "serve.stderr", "ab") as log:
+            self.process = subprocess.Popen([self.binary, "serve", "--port", "0", *extra], env=self.env, cwd=self.root,
+                                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=log)
+
+        def port(process):
+            line = owned.read_line(process.stdout, START_SECONDS)
+            found = URL.fullmatch(line)
+            if found is None or int(found.group(1)) > 65535:
+                raise owned.NotReady("not a loopback URL", line)
+            return int(found.group(1))
+
+        try:
+            self.port = owned.started(self.process, port)
+        except BaseException:
+            # It was reaped and closed.
+            self.process = None
+            raise
 
     def stop(self):
-        if self.process and self.process.poll() is None:
-            self.process.terminate()
-            try:
-                self.process.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                self.process.kill()
-                self.process.wait()
+        """Ends the server, closes its pipe and collects it. Safe to repeat."""
+        if self.process is None:
+            return
+        [ended] = owned.reap([self.process], grace=30.0)
         self.process = None
+        if ended.errors:
+            raise owned.RaceFailed(f"server cleanup failed: {ended.errors}")
 
     def request(self, method, route, body=None, cookie=None, origin=ORIGIN, content="application/json"):
         headers = {}
@@ -290,6 +310,15 @@ def unreadable_store(f):
     check(stored.read_bytes() == before, "refused store changed")
 
 
+def stop_all(fixtures):
+    """Stops every server, whatever the others do, then reports what failed."""
+    errors = []
+    for f in fixtures:
+        owned.guarded(errors, f.root.name, f.stop)
+    if errors:
+        raise owned.RaceFailed("; ".join(errors))
+
+
 def main():
     work, signer, *binaries = sys.argv[1:]
     work = Path(work).resolve(strict=True)
@@ -317,8 +346,7 @@ def main():
             unreadable_store(f)
             print("ok recovery", f.root.name, flush=True)
     finally:
-        for f, _, _ in cases:
-            f.stop()
+        stop_all([f for f, _, _ in cases])
 
 
 if __name__ == "__main__":

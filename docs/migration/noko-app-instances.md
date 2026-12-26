@@ -252,7 +252,7 @@ workers_read :: proc(home: string, s: ^Workers_Session) -> (view: ww.Snapshot, f
 workers_send :: proc(home: string, s: ^Workers_Session, c: Workers_Command) -> Workers_Fault
 ```
 
-One call, with `started := time.tick_now()`:
+One call, with `started := deadline_now()`:
 
 1. Set SIGPIPE to ignore as `environment_control` does. `read_port(home)`; false
    clears the session and is Not_Running.
@@ -267,20 +267,29 @@ One call, with `started := time.tick_now()`:
    it is Refused.
 
 An exchange is `dial_loopback(port, since)`, then `exchange(socket, request,
-body[:], true, since)` with `since = time.tick_add(started, WORKERS_CLIENT_LIMIT -
-PROBE_LIMIT)`. Both count `PROBE_LIMIT` from `since`, so they end 1500 ms after
-`started`. Close the socket on every path. With `strict` the exchange accepts
-only 200, one JSON content type and exact framing. Mapping of its result:
+body[:], true, since, pending)` with `since = time.tick_add(started,
+WORKERS_CLIENT_LIMIT - PROBE_LIMIT)`. The dial, every write and every read count
+`PROBE_LIMIT` from `since`, so one budget of 1500 ms covers the whole call,
+also a refetched session. The socket stays nonblocking; a short or interrupted
+write resumes at its suffix. Close the socket on every path. With `strict` the
+exchange accepts only 200, one JSON content type and exact framing. `pending`,
+set for a command, also admits 202 under the same demands, and that reply counts
+only if its body is a valid snapshot (see Decoding). Mapping of the result:
 
 | Result | Fault |
 | --- | --- |
-| `.None` | None |
-| `.Invalid_Response` with status 202 | None for a command: accepted and pending. For a read Invalid_Reply |
+| `.None` | None. A command answered 202 whose document does not decode is Invalid_Reply |
 | `.Refused` | Not_Running |
 | `.Timeout` | Timeout |
 | `.Status` 401, 403, 404 | step 4 |
 | `.Status` 409, 503 | Conflict, Unavailable |
 | all others | Invalid_Reply |
+
+A click on a shown host uses `workers_send_bound(home, s, c, seen)`, where
+`seen = workers_observation(s)` was taken with the shown state. Every fetch of a
+session gives it a new nonzero observation. The bound send never fetches and
+never sends twice. An absent or different observation, another published port or
+a 401, 403 or 404 is Refused; read again and ask again.
 
 Requests are written into a `[1024]u8` buffer by one procedure, so a test can
 compare them:

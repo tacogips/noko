@@ -163,6 +163,20 @@ class Env:
         finally:
             db.close()
 
+    def receipts(self):
+        """Every stored request receipt, all columns."""
+        db = sqlite3.connect(f"file:{self.root / 'store' / 'research.db'}?mode=ro", uri=True)
+        try:
+            return db.execute("SELECT * FROM requests ORDER BY rowid").fetchall()
+        finally:
+            db.close()
+
+    def keeps_no_secret(self, marker):
+        """Neither a receipt nor a turn holds the marker."""
+        for row in self.receipts() + self.rows()["turns"]:
+            require(not any(isinstance(value, bytes) and marker.encode() in value for value in row),
+                    f"secret stored in {row}")
+
     def domain(self):
         return (self.rows(), (self.root / "board" / "board.img").read_bytes(), self.seed("notes"))
 
@@ -309,6 +323,17 @@ def conversation():
     secret = env.ask("research", "evidence sk-abcdefgh12345678")
     require("sk-abcdefgh" not in json.dumps(env.show(secret["thread_ref"])), "stored text is not redacted")
     require("sk-abcdefgh" not in env.launches()[-1]["prompt"], "prompt is not redacted")
+    env.keeps_no_secret("sk-abcdefgh")
+    # Two questions that redact alike are still bound differently.
+    env.ask("research", "evidence sk-ijklmnop87654321")
+    env.keeps_no_secret("sk-ijklmnop")
+    inputs = [row[3] for row in env.receipts()[-2:]]
+    require(all(value.startswith(b"sha256-v1:") and len(value) == 74 for value in inputs) and inputs[0] != inputs[1],
+            f"ask inputs {inputs}")
+    # A failed turn leaves a receipt without the question too.
+    env.script({"action": "exit", "code": 7})
+    env.refused("research agent did not complete", "research", "evidence sk-qrstuvwx12121212")
+    env.keeps_no_secret("sk-qrstuvwx")
     env.answer(EVIDENCE)
     env.ok("research", "e" * 65536)
 
@@ -358,7 +383,7 @@ def conversation():
 def interrupted():
     env = Env("interrupted")
     env.script({"action": "stall", "key": "stall"})
-    child = subprocess.Popen([str(NOKO), "research", "evidence"], env=env.variables(), cwd=env.root / "home",
+    child = subprocess.Popen([str(NOKO), "research", "evidence sk-abcdefgh12345678"], env=env.variables(), cwd=env.root / "home",
                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
         deadline = time.monotonic() + 30
@@ -373,6 +398,8 @@ def interrupted():
             child.wait()
     require(child.returncode == 1 and out == "", f"interruption {child.returncode} {out!r} {err!r}")
     require(env.rows()["threads"] == [], "interrupted turn left a thread")
+    require(len(env.receipts()) == 1, "interrupted turn left no receipt")
+    env.keeps_no_secret("sk-abcdefgh")
 
 
 def archive_and_promote():
@@ -434,6 +461,74 @@ def archive_and_promote():
     notes = env.seed("notes")
     require(ref in notes and "User: evidence" in notes and f"Bot: {EVIDENCE}" in notes, "transcript")
     require(len(env.launches()) == calls, "show, close or promote ran the agent")
+
+
+def corrupt_history():
+    """A history that does not validate is refused before any receipt, also where
+    a recorded link or a missing anchor would otherwise decide the command."""
+    env = Env("corrupt-history")
+
+    def thread(topic):
+        return env.ask("research", "evidence", "--topic", topic)["thread_ref"]
+
+    def damage(ref):
+        db = sqlite3.connect(env.root / "store" / "research.db")
+        try:
+            with db:
+                changed = db.execute("UPDATE turns SET drone=x'78' WHERE owner=7 AND thread=? AND role=0", (ref.encode(),))
+                require(changed.rowcount == 1, "one User turn to damage")
+        finally:
+            db.close()
+
+    def refused(*args):
+        before, receipts = env.domain(), env.receipts()
+        env.refused("research store is corrupt", *args)
+        require(env.domain() == before, f"{args}: a corrupt history had an effect")
+        require(env.receipts() == receipts, f"{args}: a corrupt history left a receipt")
+
+    linked, unarchived, bare = thread("ops"), thread("ops"), thread("bare")
+    env.ok("research", "promote", linked, "--title", "linked")
+    for ref in (linked, unarchived, bare):
+        damage(ref)
+    refused("research", "promote", linked, "--title", "linked")
+    refused("research", "close", unarchived)
+    refused("research", "promote", unarchived, "--title", "fresh")
+    refused("research", "promote", bare, "--title", "no anchor")
+
+
+def oversized_history():
+    """History written before appends were bounded, one byte over the knowledge
+    limit: it stays readable, and close and promotion name the bound."""
+    env = Env("oversized")
+    env.ask("research", "evidence", "--topic", "ops")  # creates the database
+    ref = "01900000-0000-7000-8000-0000000000ff"
+    # A 79 byte header, then 8 and 7 bytes of framing for each User and Bot turn:
+    # 79 + 127 * 131072 + 130994 = 16777217.
+    texts = ["u" * 65528, "b" * 65529] * 127 + ["u" * 65528, "b" * 65451]
+    require(79 + sum(map(len, texts)) + 15 * 128 == 16 * 1024 * 1024 + 1, "fixture arithmetic")
+    db = sqlite3.connect(env.root / "store" / "research.db")
+    try:
+        with db:
+            db.execute("INSERT INTO threads VALUES(7,?,?,0,0,1,0,0,0)", (ref.encode(), b"topic:ops"))
+            db.executemany("INSERT INTO turns VALUES(7,?,?,?,?,x'',x'')",
+                           [(ref.encode(), seq, seq % 2, text.encode()) for seq, text in enumerate(texts)])
+    finally:
+        db.close()
+    shown = env.show(ref)["turns"]
+    require([(t["seq"], t["role"], t["text"]) for t in shown]
+            == [(seq, ("User", "Bot")[seq % 2], text) for seq, text in enumerate(texts)], "oversized history lost")
+
+    # (operation number, request input, arguments)
+    for op, parts, args in ((1, ("close", ref), ("close", ref)),
+                            (2, ("promote", ref, "legacy"), ("promote", ref, "--title", "legacy"))):
+        before, receipts = env.domain(), env.receipts()
+        env.refused("research thread is full", "research", *args)
+        require(env.domain() == before, f"{args}: a refused note had an effect")
+        after = env.receipts()
+        require(after[:len(receipts)] == receipts and len(after) == len(receipts) + 1, f"{args}: receipts")
+        _, owner, operation, given, state, *_ = after[-1]
+        require((owner, operation, given, state) == (7, op, "\0".join(parts).encode(), 3),
+                f"{args}: not this request's Failed receipt")
 
 
 def moved_and_removed():
@@ -600,12 +695,12 @@ def during_turn():
 
     lost("vanished", "thread is closed or belongs to another topic", vanish, "research", "evidence", "--thread", ref)
 
-    # A receipt for another input is reported as failure.
+    # A receipt for another input is reported as failure and commits nothing.
     def mismatch():
         require(requests("UPDATE requests SET input=x'00' WHERE state=1") == 1, "one pending request")
+        return env.domain()
 
-    code, out, err, _ = held("mismatch", mismatch, "research", "evidence", "--thread", ref)
-    require(code == 1 and out == "" and "research request failed" in err, f"mismatch: {code} {out!r} {err!r}")
+    lost("mismatch", "research request failed", mismatch, "research", "evidence", "--thread", ref)
 
     # Close wins over a turn that is still running.
     def close():
@@ -632,8 +727,8 @@ def handback_is_recorded():
 
 if __name__ == "__main__":
     os.umask(0o077)
-    for case in (grammar, binding, conversation, interrupted, archive_and_promote, moved_and_removed, cuts,
-                 during_turn, handback_is_recorded):
+    for case in (grammar, binding, conversation, interrupted, archive_and_promote, corrupt_history,
+                 oversized_history, moved_and_removed, cuts, during_turn, handback_is_recorded):
         case()
         print("case", case.__name__, "passed", flush=True)
     print("research acceptance passed")

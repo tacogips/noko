@@ -120,7 +120,7 @@ require("def H : Nat := 316224000" in proof.read_text() and "HORIZON :: i64(3162
 # 3. Native tests with an exact count in both build modes.
 TESTFLAGS = ["-vet", ATTR, "-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
 for mode in check_modes.select(("none", "speed")):
-    for label, package, count, extra in (("pure", PKG, 9, []), ("file", FILES, 8, ["root"])):
+    for label, package, count, extra in (("pure", PKG, 9, []), ("file", FILES, 10, ["root"])):
         flags = list(TESTFLAGS)
         if extra:
             root = RUN / f"native-{mode}"

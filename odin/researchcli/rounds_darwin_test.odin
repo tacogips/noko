@@ -2,6 +2,7 @@
 #+build darwin
 package researchcli
 
+import delegatehost "../delegate/host"
 import "core:strings"
 import "core:testing"
 
@@ -56,5 +57,23 @@ drone_output_is_redacted_before_it_is_cut :: proc(t: ^testing.T) {
 
 	_, nul := drone_output("a\x00b")
 	testing.expect(t, !nul)
+	free_all(context.temp_allocator)
+}
+
+@(test)
+an_unrecorded_drone_answer_is_not_used :: proc(t: ^testing.T) {
+	outcome := delegatehost.Outcome{state = .Completed, answer = "the finding", stored = false}
+	trail: Drone_Trail
+	defer trail_release(&trail)
+	problem := accept_drone(outcome, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b", &trail)
+	testing.expect_value(t, problem, "research drone failed: its outcome could not be stored")
+	testing.expect_value(t, trail.count, 0)
+	testing.expect_value(t, trail.ids[0], "")
+
+	outcome.stored = true
+	testing.expect_value(t, accept_drone(outcome, "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b", &trail), "")
+	testing.expect_value(t, trail.count, 1)
+	testing.expect_value(t, trail.ids[0], "0190a1b2-c3d4-4e5f-8a9b-0c1d2e3f4a5b")
+	testing.expect_value(t, trail.outputs[0], "the finding")
 	free_all(context.temp_allocator)
 }

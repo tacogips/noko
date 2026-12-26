@@ -124,6 +124,16 @@ module schedules {
     startedOver' = startedOver
   }
 
+  // Another writer held the receipt log: the host does not call settle, so the
+  // occurrence stays current and waits for no slot.
+  action settleLocked(dt: int): bool = all {
+    st.act == "fire",
+    inp' = { ...noInp, op: "settleLocked", now: st.now + dt },
+    st' = { ...st, now: st.now + dt, act: "none", second: 0 },
+    fired' = fired,
+    startedOver' = startedOver
+  }
+
   action runEnds = all {
     st.act != "fire",
     st.active > 0,
@@ -146,6 +156,7 @@ module schedules {
       pass(1, true),
       settleOk(launches, took),
       settleBusy(took),
+      settleLocked(took),
       runEnds
     }
   }
@@ -208,6 +219,15 @@ module schedules {
       .expect(and { st.act == "fire", st.second == 0 })
       .then(settleBusy(0)).then(pass(1, false))
       .expect(and { st.act == "fire", st.second == 1, st.skipped == 1 })
+
+  // A retry after a held log needs no free slot, unlike busy_run.
+  run lock_run =
+    init.then(configure("skip", 0)).then(pass(0, true)).then(settleLocked(0))
+      .expect(and { st.hasCurrent, not(st.blocked), st.skipped == 0, fired == List() })
+      .then(pass(1, false))
+      .expect(and { st.act == "fire", st.second == 0, not(st.blocked), st.skipped == 1 })
+      .then(settleOk(false, 0))
+      .expect(and { fired == List(0), st.skipped == 1 })
 
   run collapse_run =
     init.then(configure("skip", 0)).then(pass(0, true)).then(settleOk(false, 0)).then(pass(3, true))

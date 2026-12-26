@@ -31,7 +31,6 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import shutil
 import socket
 import subprocess
@@ -41,6 +40,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 PROMPT_SENTINEL = "CANARY-VIEWS-PROMPT-8b41"
 USAGE = "usage: noko workflow serve --session-views N --store ROOT --once --allow family|result|progress\n"
@@ -195,41 +196,19 @@ class Fixtures:
         return store, 9
 
 
-class Host:
+class Host(one_shot.Host):
+    """One views host, owned from its launch. failed is what went wrong with its
+    one exchange."""
+
     def __init__(self, binary, store, run_id, grant, token, tail=None):
         args = tail if tail is not None else ["workflow", "serve", "--session-views", str(run_id), "--store", str(store),
                                               "--once", "--allow", grant]
-        self.token = token
-        self.proc = subprocess.Popen([str(binary), *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(token.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+        super().__init__([str(binary), *args], ENV, RUN, token=token)
+        self.failed = None
 
     def request(self, raw, timeout=15):
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=timeout)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+        reply, self.failed = super().request(raw, seconds=timeout)
+        return reply
 
     def post(self, document=None, token=None, host=None, extra=(), body=None, auth=True):
         body = body if body is not None else json.dumps({"query": document})
@@ -242,16 +221,7 @@ class Host:
         return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
 
     def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        code, rest, err = super().finish(timeout)
         LEAKS.append((self.token, self.line + rest + err))
         return code, rest, err
 
@@ -268,10 +238,12 @@ def token():
 
 def serve_once(binary, store, run_id, grant, send):
     host = Host(binary, store, run_id, grant, token())
-    if not check(host.port is not None, f"no announced URL for {store.name}/{grant}: {host.line!r}"):
+    if not check(host.port is not None, f"no announced URL for {store.name}/{grant}: {host.line!r} {host.failure}"):
         host.finish(5)
         return None, None
     reply = host.post(send) if isinstance(send, str) else send(host)
+    # A refused first connection is not a rejection by the host.
+    check(host.failed is None, f"{store.name}/{grant}: the exchange failed: {host.failed}")
     code, _, _ = host.finish()
     gone = False
     try:
@@ -530,11 +502,23 @@ def isolation(binary, singleton, sid):
         check(status != 200 or "errors" in body, f"{name}: HTTP 200 without errors")
         check(code in (0, 1), f"{name}: exit {code}")
         check(tree(singleton) == before, f"{name}: the store changed")
-    # A credential minted for one host never opens another.
-    host_a = Host(binary, singleton, sid, "family", token())
-    reply = host_a.post(good, token=token())
-    check(parse(reply)[0] == 401, "foreign credential accepted")
-    host_a.finish()
+    foreign_credential(binary, singleton, sid)
+
+
+def foreign_credential(binary, singleton, sid):
+    """A credential minted for one host never opens another: a whole 401 reply
+    and a host that then ends cleanly. Neither credential reaches a message."""
+    host = Host(binary, singleton, sid, "family", token())
+    if not check(host.port is not None, f"foreign credential: no announced URL: {host.failure}"):
+        host.finish()
+        return
+    foreign = token()
+    reply = host.post(QUERIES["family"], token=foreign)
+    code, rest, err = host.finish()
+    status, body = parse(reply)
+    LEAKS.append((foreign, host.line + rest + err + body))
+    check(host.failed is None and status == 401 and code == 0,
+          f"foreign credential not refused cleanly: status {status}, exit {code}, {host.failed}")
 
 
 def discovery(binary):
@@ -553,17 +537,8 @@ def discovery(binary):
         ["--session-views", "--help", "7"],
     )
     for bad in bad_forms:
-        p = subprocess.Popen([str(binary), "workflow", "serve", *bad], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        try:
-            code = p.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            p.kill()
-            p.wait()
-            code = None
-        stdout, stderr = p.stdout.read(), p.stderr.read()
-        for stream in (p.stdin, p.stdout, p.stderr):
-            stream.close()
+        # stdin stays open: a usage failure must not wait for the secret.
+        code, stdout, stderr = one_shot.misuse([str(binary), "workflow", "serve", *bad], ENV, RUN)
         check(code == 2 and stdout == b"" and stderr.decode() == USAGE, f"invalid form {bad}: exit {code} {stdout!r} {stderr!r}")
 
 
@@ -586,6 +561,7 @@ def main():
         for secret, text in LEAKS:
             check(secret not in text and PROMPT_SENTINEL not in text, "a secret or prompt sentinel reached a response or log")
     finally:
+        one_shot.close_all()
         print(f"checked={CHECKED[0]} failures={len(FAILURES)} scratch={RUN}", flush=True)
     if FAILURES:
         print("FAILED:", *FAILURES, sep="\n  ")

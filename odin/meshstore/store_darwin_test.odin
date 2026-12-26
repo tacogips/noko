@@ -9,18 +9,19 @@ package meshstore
 import rules "../meshrules"
 import "core:fmt"
 import "core:mem"
+import "core:os"
 import "core:strings"
 import "core:sys/posix"
 import "core:testing"
 
 SNAPSHOT :: `{"node_id":"remote","role":"sub","cpu_utilization":0.1,"memory_free_mib":256,"disk_free_mib":1024,"active_drones":0,"max_drones":1,"delegatable_tags":["rust"],"capability_tags":["auth:cursor"],"toolchains":[],"ai_quotas":[],"workflow_catalog_digest":"d\u0041","active_tasks":[],"epoch":18446744073709551615}`
 
-@(private = "file")
+@(private)
 cpath :: proc(root: string, rest: string) -> cstring {
 	return strings.clone_to_cstring(fmt.tprintf("%s%s", root, rest), context.temp_allocator)
 }
 
-@(private = "file")
+@(private)
 make_root :: proc(t: ^testing.T) -> string {
 	base := posix.getenv("TMPDIR")
 	if base == nil {
@@ -44,7 +45,32 @@ drop_root :: proc(root: string) {
 	posix.rmdir(cpath(root, ""))
 }
 
-@(private = "file")
+// A root whose path is also kept outside the temporary allocator, so cleanup is
+// checked even when that allocator no longer holds root.
+@(private)
+Fixture :: struct {
+	root:  string, // temporary allocator
+	saved: [700]u8, // the same path, NUL terminated
+}
+
+@(private)
+make_fixture :: proc(t: ^testing.T, f: ^Fixture) {
+	f.root = make_root(t)
+	n := copy(f.saved[:len(f.saved) - 1], f.root)
+	testing.expect_value(t, n, len(f.root))
+	st: posix.stat_t
+	testing.expect(t, posix.lstat(cstring(&f.saved[0]), &st) == .OK)
+}
+
+@(private)
+drop_fixture :: proc(t: ^testing.T, f: ^Fixture) {
+	drop_root(f.root)
+	st: posix.stat_t
+	gone := posix.lstat(cstring(&f.saved[0]), &st) != .OK && posix.errno() == .ENOENT
+	testing.expect(t, gone, "the fixture directory was left behind")
+}
+
+@(private)
 config :: proc(env: string, role: rules.Role) -> Config_Input {
 	return Config_Input {
 		env_id = env,
@@ -55,7 +81,7 @@ config :: proc(env: string, role: rules.Role) -> Config_Input {
 	}
 }
 
-@(private = "file")
+@(private)
 seed :: proc(t: ^testing.T, root: string, sql: cstring, args: ..Arg) {
 	c, present, err := open_conn(root, .Write)
 	testing.expect_value(t, err, Error.None)
@@ -68,7 +94,7 @@ seed :: proc(t: ^testing.T, root: string, sql: cstring, args: ..Arg) {
 }
 
 // A raw connection without any admission, for damaging a fixture.
-@(private = "file")
+@(private)
 damage :: proc(t: ^testing.T, root: string, sql: cstring) {
 	db: rawptr
 	rc := sqlite3_open_v2(cpath(root, "/mesh/mesh.sqlite"), &db, SQLITE_OPEN_READWRITE, nil)
@@ -78,7 +104,7 @@ damage :: proc(t: ^testing.T, root: string, sql: cstring) {
 }
 
 // Row counts of every relation, read through the store's own admission.
-@(private = "file")
+@(private)
 counts :: proc(t: ^testing.T, root: string) -> (out: [8]i64) {
 	c, present, err := open_conn(root, .Read)
 	testing.expect_value(t, err, Error.None)
@@ -106,7 +132,7 @@ counts :: proc(t: ^testing.T, root: string) -> (out: [8]i64) {
 
 // One peer with a binding, policy, cache and both queue kinds, plus rows of
 // another environment that no scoped operation may touch.
-@(private = "file")
+@(private)
 populate :: proc(t: ^testing.T, root: string) {
 	_, e1 := initialize(root, config("local", .Main), false)
 	testing.expect_value(t, e1, Error.None)
@@ -281,6 +307,24 @@ unsafe_paths_are_refused :: proc(t: ^testing.T) {
 	_, restored := initialize(root, config("local", .Main), false)
 	testing.expect_value(t, restored, Error.None)
 
+	// A stat that fails for another reason than absence refuses the store before
+	// SQLite opens it, and keeps nothing.
+	defer failing_sidecar = ""
+	for c in sidecars {
+		failing_sidecar = c.name[len("/mesh/"):]
+		dirs_held, dirs_closed, dbs_held, dbs_closed = 0, 0, 0, 0
+		_, uncertain := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, uncertain, Error.IO)
+		testing.expect_value(t, dbs_held, 0)
+		testing.expect_value(t, dirs_held, 1)
+		testing.expect_value(t, dirs_closed, 1)
+		failing_sidecar = ""
+		_, retried := initialize(root, config("local", .Main), false)
+		testing.expect_value(t, retried, Error.None)
+		testing.expect_value(t, dbs_held, 1)
+		testing.expect_value(t, dbs_closed, 1)
+	}
+
 	alias :=fmt.tprintf("%s.alias", root)
 	testing.expect_value(t, posix.symlink(cpath(root, ""), cpath(alias, "")), posix.result.OK)
 	_, aliased := initialize(alias, config("local", .Main), false)
@@ -401,7 +445,7 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 	mem.tracking_allocator_init(&track, context.allocator)
 	defer mem.tracking_allocator_destroy(&track)
 
-	for reader in 0 ..< 4 {
+	for reader in 0 ..< 5 {
 		succeeded := false
 		for allowed in 0 ..< 400 {
 			budget := Budget{mem.tracking_allocator(&track), allowed}
@@ -426,6 +470,14 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 				if e == .None {
 					policy_destroy(&value)
 				}
+			case 4:
+				value, e := read_target(root, a)
+				err = e
+				if e == .None {
+					delete(value, a)
+				} else {
+					testing.expect_value(t, value, "")
+				}
 			case 3:
 				value, e := read_telemetry(root, true, "remote", a)
 				err = e
@@ -442,7 +494,239 @@ every_allocation_failure_unwinds :: proc(t: ^testing.T) {
 		}
 		testing.expectf(t, succeeded, "reader %d never succeeded", reader)
 	}
+
+	// populate enrols no main peer, so the loop above never copies a target. The
+	// lookup of one main peer asks for its environment, its peer id and the
+	// chosen copy, in that order.
+	chosen := make_root(t)
+	defer drop_root(chosen)
+	_, initialized := initialize(chosen, config("local", .Sub), false)
+	testing.expect_value(t, initialized, Error.None)
+	refusal, added := peer_add(chosen, "main", "nodekey:main", .Main, false, "")
+	testing.expect(t, added == .None && refusal == .None)
+	for allowed in ([2]int{2, 3}) {
+		budget := Budget{mem.tracking_allocator(&track), allowed}
+		a := mem.Allocator{budget_proc, &budget}
+		dirs_held, dirs_closed, dbs_held, dbs_closed = 0, 0, 0, 0
+		target, err := read_target(chosen, a)
+		testing.expect_value(t, err, allowed == 2 ? Error.Out_Of_Memory : Error.None)
+		testing.expect_value(t, target, allowed == 2 ? "" : "main")
+		testing.expect_value(t, budget.left, 0)
+		delete(target, a)
+		testing.expect_value(t, len(track.allocation_map), 0)
+		testing.expect(t, dirs_held == 1 && dirs_closed == 1 && dbs_held == 1 && dbs_closed == 1)
+	}
 	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// A failed read hands out nothing: every copy of every row fails in turn, the
+// second row after a complete first one included.
+@(test)
+a_failed_reader_returns_no_partial_result :: proc(t: ^testing.T) {
+	root := make_root(t)
+	defer drop_root(root)
+	populate(t, root)
+	added, add_err := peer_add(root, "second", "nodekey:def", .Sub, true, "100.64.0.3:4444")
+	testing.expect_value(t, add_err, Error.None)
+	testing.expect_value(t, added, rules.Refusal.None)
+	other, _ := strings.replace(SNAPSHOT, `"node_id":"remote"`, `"node_id":"second"`, 1, context.temp_allocator)
+	seed(t, root, "INSERT INTO telemetry_cache VALUES('second',?1,2000)", other)
+	track: mem.Tracking_Allocator
+	mem.tracking_allocator_init(&track, context.allocator)
+	defer mem.tracking_allocator_destroy(&track)
+
+	done := [3]bool{}
+	for allowed in 0 ..< 400 {
+		if done[0] && done[1] && done[2] {break}
+		if !done[0] {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			value, found, err := read_config(root, mem.Allocator{budget_proc, &budget})
+			if err == .None {
+				done[0] = true
+				testing.expect(t, found)
+				testing.expect_value(t, value.env_id, "local")
+				testing.expect_value(t, value.socket, "/synthetic/tailscaled.sock")
+			} else {
+				testing.expect_value(t, err, Error.Out_Of_Memory)
+				testing.expect(t, !found && value == {}, "a failed config read returned a value")
+			}
+			config_destroy(&value)
+		}
+		if !done[1] {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			value, err := read_peers(root, mem.Allocator{budget_proc, &budget})
+			if err == .None {
+				done[1] = true
+				if testing.expect_value(t, len(value.rows), 2) {
+					testing.expect_value(t, value.rows[0].env_id, "remote")
+					testing.expect_value(t, value.rows[0].addr, "100.64.0.2:4444")
+					testing.expect_value(t, value.rows[1].env_id, "second")
+					testing.expect_value(t, value.rows[1].peer_id, "nodekey:def")
+				}
+			} else {
+				testing.expect_value(t, err, Error.Out_Of_Memory)
+				testing.expect(t, len(value.rows) == 0 && value.allocator.procedure == nil, "a failed peer read returned rows")
+			}
+			peers_destroy(&value)
+		}
+		if !done[2] {
+			budget := Budget{mem.tracking_allocator(&track), allowed}
+			value, err := read_telemetry(root, false, "", mem.Allocator{budget_proc, &budget})
+			if err == .None {
+				done[2] = true
+				if testing.expect_value(t, len(value.rows), 2) {
+					testing.expect_value(t, value.rows[0].node, "remote")
+					testing.expect_value(t, value.rows[1].node, "second")
+					testing.expect_value(t, value.rows[1].received_at_ms, i64(2000))
+				}
+			} else {
+				testing.expect_value(t, err, Error.Out_Of_Memory)
+				testing.expect(t, len(value.rows) == 0 && value.allocator.procedure == nil, "a failed telemetry read returned rows")
+			}
+			telemetry_destroy(&value)
+		}
+		testing.expect_value(t, len(track.allocation_map), 0)
+	}
+	testing.expect(t, done[0] && done[1] && done[2])
+	testing.expect_value(t, len(track.bad_free_array), 0)
+}
+
+// Rows of one table, or -1 when it does not exist.
+@(private = "file")
+table_rows :: proc(t: ^testing.T, root, table: string) -> i64 {
+	c, present, err := open_conn(root, .Read)
+	testing.expect_value(t, err, Error.None)
+	if !present {
+		testing.fail_now(t, "no store to read")
+	}
+	defer close_conn(&c)
+	exists, eerr := table_exists(c.db, table)
+	testing.expect_value(t, eerr, Error.None)
+	if !exists {return -1}
+	rows, rerr := scalar(c.db, fmt.ctprintf("SELECT count(*) FROM %s", table))
+	testing.expect_value(t, rerr, Error.None)
+	return rows
+}
+
+// The indexes of the live-work name on one table, whatever their definition.
+@(private = "file")
+live_index_count :: proc(t: ^testing.T, root, table: string) -> i64 {
+	c, present, err := open_conn(root, .Read)
+	testing.expect_value(t, err, Error.None)
+	if !present {
+		testing.fail_now(t, "no store to read")
+	}
+	defer close_conn(&c)
+	n, serr := scalar(c.db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND name=?1 AND tbl_name=?2", SUB_TASKS_LIVE_INDEX, table)
+	testing.expect_value(t, serr, Error.None)
+	return n
+}
+
+@(private = "file")
+TASKS_DDL :: "CREATE TABLE sub_tasks (task_id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL)"
+
+@(private = "file")
+RUNS_DDL :: "CREATE TABLE sub_runs (task_id TEXT PRIMARY KEY, attempt_id INTEGER NOT NULL, drone_id TEXT NOT NULL, terminal_status TEXT, reason TEXT NOT NULL, output_bytes INTEGER NOT NULL, output_total INTEGER NOT NULL, output_sha256 TEXT NOT NULL, updated_at INTEGER NOT NULL)"
+
+@(test)
+a_reset_retires_tasks_of_old_and_extended_layouts :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
+	fixture: Fixture
+	make_fixture(t, &fixture)
+	defer drop_fixture(t, &fixture)
+	root := fixture.root
+	populate(t, root)
+	seed(t, root, "CREATE TABLE unrelated (x INTEGER)")
+	seed(t, root, "INSERT INTO unrelated VALUES(1)")
+	// The old layout has no run table.
+	seed(t, root, TASKS_DDL)
+	seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','pending',1)")
+	seed(t, root, "INSERT INTO sub_tasks VALUES('t2','topic:a','go','terminal',2)")
+
+	refusal, err := initialize(root, config("other", .Sub), true)
+	testing.expect(t, err == .None && refusal == .None)
+	testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(-1))
+	testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(2))
+	testing.expect_value(t, table_rows(t, root, "sub_runs_reset_1"), i64(-1))
+
+	// An extended layout with another column, an index and a foreign key, and
+	// the same task id again. A reset of the same environment retires it too.
+	seed(t, root, "CREATE TABLE sub_tasks (task_id TEXT PRIMARY KEY, topic TEXT NOT NULL, payload TEXT NOT NULL, status TEXT NOT NULL, created_at INTEGER NOT NULL, extra TEXT)")
+	seed(t, root, "CREATE INDEX sub_tasks_by_status ON sub_tasks(status)")
+	seed(t, root, "CREATE TABLE sub_runs (task_id TEXT PRIMARY KEY REFERENCES sub_tasks(task_id), note TEXT)")
+	seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','terminal',3,'kept')")
+	seed(t, root, "INSERT INTO sub_runs VALUES('t1','kept')")
+	// An object of the live index name that is not ours moves with its table.
+	seed(t, root, "CREATE INDEX sub_tasks_live ON sub_tasks(task_id)")
+	again, aerr := initialize(root, config("other", .Sub), true)
+	testing.expect(t, aerr == .None && again == .None)
+	testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(-1))
+	testing.expect_value(t, table_rows(t, root, "sub_runs"), i64(-1))
+	testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(2))
+	testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_2"), i64(1))
+	testing.expect_value(t, table_rows(t, root, "sub_runs_reset_2"), i64(1))
+	testing.expect_value(t, live_index_count(t, root, "sub_tasks_reset_2"), i64(1))
+	testing.expect_value(t, table_rows(t, root, "unrelated"), i64(1))
+}
+
+@(test)
+a_reset_is_refused_beside_active_work_or_a_server :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
+	fixture: Fixture
+	make_fixture(t, &fixture)
+	defer drop_fixture(t, &fixture)
+	root := fixture.root
+	// Nothing to hold and nothing created before the first init.
+	none, nerr := hold_serving(root)
+	defer release_serving(&none)
+	testing.expect(t, nerr == .None && !none.held)
+	st: posix.stat_t
+	testing.expect(t, posix.stat(cpath(root, "/mesh"), &st) != .OK)
+
+	populate(t, root)
+	seed(t, root, TASKS_DDL)
+	seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','running',1)")
+	for status in ([]string{"running", "cancelling", "unheard-of"}) {
+		seed(t, root, "UPDATE sub_tasks SET status=?1", status)
+		refusal, err := initialize(root, config("local", .Main), true)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, refusal, rules.Refusal.Active_Work)
+		testing.expect_value(t, counts(t, root), POPULATED)
+		testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(1))
+	}
+	seed(t, root, "UPDATE sub_tasks SET status='terminal'")
+
+	// Two servers share the store; a reset waits for both to end.
+	first, ferr := hold_serving(root)
+	second, serr := hold_serving(root)
+	defer release_serving(&first)
+	defer release_serving(&second)
+	testing.expect(t, ferr == .None && serr == .None && first.held && second.held)
+	_, busy := initialize(root, config("local", .Main), true)
+	testing.expect_value(t, busy, Error.Busy)
+	release_serving(&first)
+	_, still := initialize(root, config("local", .Main), true)
+	testing.expect_value(t, still, Error.Busy)
+	// A change that clears nothing needs no fence.
+	_, plain := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, plain, Error.None)
+	testing.expect_value(t, counts(t, root), POPULATED)
+	release_serving(&second)
+
+	// No server joins while a reset holds the store.
+	c, present, werr := open_conn(root, .Write)
+	if !testing.expect(t, present && werr == .None) {return}
+	defer close_conn(&c)
+	testing.expect_value(t, lock_directory(c.dir, LOCK_EX), Error.None)
+	late, lerr := hold_serving(root)
+	defer release_serving(&late)
+	testing.expect_value(t, lerr, Error.Busy)
+	testing.expect(t, !late.held)
+	close_conn(&c)
+
+	refusal, err := initialize(root, config("local", .Main), true)
+	testing.expect(t, err == .None && refusal == .None)
+	testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(1))
 }
 
 when FAULTS {
@@ -493,4 +777,168 @@ when FAULTS {
 		testing.expect_value(t, final, Error.None)
 		testing.expect_value(t, counts(t, root), [8]i64{1, 0, 0, 0, 0, 0, 0, 0})
 	}
+
+	@(test)
+	an_interrupted_reset_keeps_every_task :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		populate(t, root)
+		seed(t, root, TASKS_DDL)
+		seed(t, root, RUNS_DDL)
+		seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','pending',1)")
+		completed := 0
+		for point in 1 ..< 20 {
+			fail_after_writes = point
+			_, err := initialize(root, config("local", .Sub), true)
+			fail_after_writes = 0
+			if err == .None {
+				completed = point
+				break
+			}
+			testing.expect_value(t, err, Error.IO)
+			testing.expect_value(t, counts(t, root), POPULATED)
+			testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(1))
+			testing.expect_value(t, table_rows(t, root, "sub_runs"), i64(0))
+			testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(-1))
+		}
+		// Seven deletes, two renames and the configuration.
+		testing.expect_value(t, completed, 11)
+		testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(1))
+	}
+
+	// The drop of the live index is one more write, and each interrupted
+	// attempt keeps it on the current table.
+	@(test)
+	an_interrupted_reset_keeps_the_live_index :: proc(t: ^testing.T) {
+		root := make_root(t)
+		defer drop_root(root)
+		populate(t, root)
+		seed(t, root, TASKS_DDL)
+		seed(t, root, RUNS_DDL)
+		seed(t, root, SUB_TASKS_LIVE_DDL)
+		seed(t, root, "INSERT INTO sub_tasks VALUES('t1','topic:a','go','pending',1)")
+		completed := 0
+		for point in 1 ..< 20 {
+			fail_after_writes = point
+			_, err := initialize(root, config("local", .Sub), true)
+			fail_after_writes = 0
+			if err == .None {
+				completed = point
+				break
+			}
+			testing.expect_value(t, err, Error.IO)
+			testing.expect_value(t, live_index_count(t, root, "sub_tasks"), i64(1))
+			testing.expect_value(t, table_rows(t, root, "sub_tasks"), i64(1))
+		}
+		testing.expect_value(t, completed, 12)
+		testing.expect_value(t, live_index_count(t, root, "sub_tasks"), i64(0))
+		testing.expect_value(t, live_index_count(t, root, "sub_tasks_reset_1"), i64(0))
+		testing.expect_value(t, table_rows(t, root, "sub_tasks_reset_1"), i64(1))
+	}
+}
+
+// A second process asks for the writer and gives up at once. True when it got
+// it. process_exec waits for the child and reaps it.
+@(private = "file")
+other_process_can_write :: proc(t: ^testing.T, database: string) -> bool {
+	state, out, complaint, err := os.process_exec(
+		{command = {"/usr/bin/sqlite3", "-batch", "-init", "/dev/null", database, "BEGIN IMMEDIATE; ROLLBACK;"}},
+		context.allocator,
+	)
+	defer delete(out)
+	defer delete(complaint)
+	testing.expect(t, err == nil)
+	if !state.success {testing.expect(t, strings.contains(string(complaint), "locked"), string(complaint))}
+	return state.success
+}
+
+@(test)
+a_second_preflight_keeps_the_writers_lock :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the root
+	fixture: Fixture
+	make_fixture(t, &fixture)
+	defer drop_fixture(t, &fixture)
+	root := fixture.root
+	_, ierr := initialize(root, config("local", .Main), false)
+	testing.expect_value(t, ierr, Error.None)
+	database := fmt.tprintf("%s/mesh/mesh.sqlite", root)
+	testing.expect(t, other_process_can_write(t, database), "the oracle cannot write a free database")
+
+	holder, present, err := open_conn(root, .Write)
+	if !testing.expect(t, err == .None && present) {return}
+	defer close_conn(&holder)
+	testing.expect(t, !other_process_can_write(t, database))
+	// Another call of this process opens and closes the same database.
+	found_config, found, cerr := read_config(root)
+	testing.expect(t, found && cerr == .None)
+	config_destroy(&found_config)
+	testing.expect(t, !other_process_can_write(t, database), "a second preflight dropped the writer's lock")
+	close_conn(&holder)
+	testing.expect(t, other_process_can_write(t, database))
+}
+
+// The paths of one interposed swap: the other database stands at the pinned
+// name only while SQLite opens it.
+@(private = "file", thread_local)
+swap_own, swap_other, swap_aside: cstring
+@(private = "file", thread_local)
+swaps, swap_failures: int
+
+@(private = "file")
+swap_in :: proc() {
+	swaps += 1
+	if posix.rename(swap_own, swap_aside) != 0 {swap_failures += 1}
+	if posix.rename(swap_other, swap_own) != 0 {swap_failures += 1}
+}
+
+@(private = "file")
+swap_back :: proc() {
+	if posix.rename(swap_own, swap_other) != 0 {swap_failures += 1}
+	if posix.rename(swap_aside, swap_own) != 0 {swap_failures += 1}
+}
+
+@(test)
+a_swapped_database_is_refused_before_any_statement :: proc(t: ^testing.T) {
+	defer free_all(context.temp_allocator) // runs last: cleanup borrows the roots
+	own, other: Fixture
+	make_fixture(t, &own)
+	defer drop_fixture(t, &own)
+	make_fixture(t, &other)
+	defer drop_fixture(t, &other)
+	populate(t, own.root)
+	populate(t, other.root)
+
+	swap_own = cpath(own.root, "/mesh/mesh.sqlite")
+	swap_other = cpath(other.root, "/mesh/mesh.sqlite")
+	swap_aside = cpath(own.root, "/mesh/second")
+	swaps, swap_failures = 0, 0
+	before_open, after_open = swap_in, swap_back
+	defer before_open, after_open = nil, nil
+
+	_, _, cerr := read_config(own.root)
+	testing.expect_value(t, cerr, Error.Unsafe)
+	_, perr := read_peers(own.root)
+	testing.expect_value(t, perr, Error.Unsafe)
+	target, terr := read_target(own.root)
+	testing.expect_value(t, terr, Error.Unsafe)
+	testing.expect_value(t, target, "")
+	_, aerr := peer_add(own.root, "second", "p:2", .Sub, true, "100.64.0.3:1")
+	testing.expect_value(t, aerr, Error.Unsafe)
+	testing.expect_value(t, peer_remove(own.root, "remote"), Error.Unsafe)
+	testing.expect_value(t, swaps, 5)
+	testing.expect_value(t, swap_failures, 0)
+	// The refused value itself holds nothing: there is no handle to close again.
+	refused, present, oerr := open_conn(own.root, .Read)
+	testing.expect_value(t, oerr, Error.Unsafe)
+	testing.expect(t, !present)
+	testing.expect(t, refused.db == nil)
+	testing.expect_value(t, refused.dir, posix.FD(-1))
+	testing.expect(t, !refused.in_txn)
+	testing.expect_value(t, swaps, 6)
+	testing.expect_value(t, swap_failures, 0)
+
+	before_open, after_open = nil, nil
+	testing.expect_value(t, counts(t, own.root), POPULATED)
+	testing.expect_value(t, counts(t, other.root), POPULATED)
+	testing.expect_value(t, peer_remove(own.root, "remote"), Error.None)
 }

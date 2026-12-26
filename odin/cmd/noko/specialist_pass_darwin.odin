@@ -51,11 +51,17 @@ Spec_Live :: struct {
 	lease: ^Spec_Lease,
 	// The delivered list keeps the latched allocator, so the latch lives here.
 	latch: Typed_Latch,
+	// The store is unknown or the lease is lost. The caller then settles, renews,
+	// delivers and reports nothing as success.
+	broken: bool,
 }
 
 @(private = "file")
 spec_live_renew :: proc(ctx: rawptr) -> bool {
-	return spec_lease_renew((^Spec_Live)(ctx).lease)
+	live := (^Spec_Live)(ctx)
+	if spec_lease_renew(live.lease) {return true}
+	live.broken = true
+	return false
 }
 
 @(private = "file")
@@ -77,16 +83,19 @@ spec_live_pick :: proc(ctx: rawptr, event: ^Spec_Event) -> (dispatch_id: string,
 @(private = "file")
 spec_live_execute :: proc(ctx: rawptr, dispatch_id: string, prepared: ^Spec_Prepared) -> (reason: string) {
 	live := (^Spec_Live)(ctx)
+	end: Spec_End
 	if prepared != nil {
-		_, _, reason = spec_run(live.ctx, live.store, live.lease, dispatch_id, prepared)
+		_, end, reason = spec_run(live.ctx, live.store, live.lease, dispatch_id, prepared)
+		live.broken |= end == .Broken
 		return
 	}
 	preview, read := host.dispatch_preview(live.store, dispatch_id)
 	if read != .Ok {return job_status_text(read)}
-	admitted, refused := spec_prepare(live.ctx, &preview, live.ctx.command.values[.Mock_Workflow])
+	admitted, refused, _ := spec_prepare(live.ctx, &preview, live.ctx.command.values[.Mock_Workflow])
 	if refused != "" {return refused}
 	defer flowrun.plan_release(&admitted.plan)
-	_, _, reason = spec_run(live.ctx, live.store, live.lease, dispatch_id, &admitted)
+	_, end, reason = spec_run(live.ctx, live.store, live.lease, dispatch_id, &admitted)
+	live.broken |= end == .Broken
 	return
 }
 
@@ -187,10 +196,13 @@ spec_mock_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Leas
 	return spec_mock_drive(spec_live_effects(&live), scenario, report)
 }
 
+// Runs the preflighted work in order and stops at the first job that does not
+// complete. broken: see Spec_Live.
 @(private)
-spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: []Spec_Work, report: ^Spec_Report) -> string {
+spec_queued_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: []Spec_Work, report: ^Spec_Report) -> (reason: string, broken: bool) {
 	live := Spec_Live{ctx = ctx, store = store, lease = lease}
-	return spec_queued_drive(spec_live_effects(&live), work, report)
+	reason = spec_queued_drive(spec_live_effects(&live), work, report)
+	return reason, live.broken
 }
 
 @(private = "file")

@@ -55,10 +55,11 @@ arguments_follow_the_historical_grammar :: proc(t: ^testing.T) {
 json_is_strict_and_renders_sorted :: proc(t: ^testing.T) {
 	d := document(t, `{"b":1.50,"a":["\u00e9",null,true]}`)
 	defer destroy(&d)
-	out: [dynamic]u8
-	defer delete(out)
+	out := writer(context.allocator)
+	defer delete(out.bytes)
 	render(&d, 0, &out)
-	testing.expect_value(t, string(out[:]), `{"a":["é",null,true],"b":1.50}`)
+	testing.expect(t, !out.failed)
+	testing.expect_value(t, string(out.bytes[:]), `{"a":["é",null,true],"b":1.50}`)
 	for bad in ([]string{`{"a":1,"a":2}`, `[1,]`, `01`, `{} x`, `"\ud800"`, ""}) {
 		_, ok := parse(transmute([]u8)bad, context.allocator)
 		testing.expect(t, !ok, bad)
@@ -143,10 +144,10 @@ receipts_round_trip_and_reject_bad_lines :: proc(t: ^testing.T) {
 	testing.expect(t, ok)
 	defer receipt_destroy(&r, context.allocator)
 	testing.expect_value(t, receipt_key(r), Key{"s", "e", "r"})
-	out: [dynamic]u8
-	defer delete(out)
+	out := writer(context.allocator)
+	defer delete(out.bytes)
 	render_receipt(&out, r, true)
-	testing.expect(t, strings.has_prefix(string(out[:]), `{"duplicate":true,"envelope":{"event_id":"e",`))
+	testing.expect(t, strings.has_prefix(string(out.bytes[:]), `{"duplicate":true,"envelope":{"event_id":"e",`))
 	bad := `{"receipt_id":"evt-1"}`
 	_, ok = parse_receipt(transmute([]u8)bad, context.allocator)
 	testing.expect(t, !ok)
@@ -159,11 +160,12 @@ templates_resolve_every_reference_or_fail :: proc(t: ^testing.T) {
 	events := document(t, `{"n":5}`)
 	defer destroy(&events)
 	envelope := Envelope{"s", "e", 1, 0}
-	_, ok := render_template(&config, 0, &events, envelope, context.temp_allocator)
+	limits := Template_Limits{bindings = 64, bytes = 270336}
+	_, ok := render_template(&config, 0, &events, envelope, limits, context.temp_allocator)
 	testing.expect(t, !ok)
 	good := document(t, `{"a":"x {{ event.payload.n }} {{event.id}}"}`)
 	defer destroy(&good)
-	pairs, fine := render_template(&good, 0, &events, envelope, context.temp_allocator)
+	pairs, fine := render_template(&good, 0, &events, envelope, limits, context.temp_allocator)
 	testing.expect(t, fine)
 	testing.expect_value(t, len(pairs), 1)
 	testing.expect_value(t, pairs[0].value, "x 5 e")

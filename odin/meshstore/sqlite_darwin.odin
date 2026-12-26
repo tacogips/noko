@@ -28,6 +28,13 @@ foreign sqlite {
 	sqlite3_get_autocommit :: proc "c" (db: rawptr) -> i32 ---
 }
 
+when ODIN_TEST {
+	foreign sqlite {
+		@(private)
+		sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+	}
+}
+
 @(private)
 SQLITE_OK :: 0
 @(private)
@@ -196,15 +203,26 @@ scalar :: proc(db: rawptr, sql: cstring, args: ..Arg) -> (value: i64, err: Error
 	return col_int(stmt, 0)
 }
 
-// True when a one column text query returns exactly the expected value.
+// True when a one column text query returns exactly one row with the expected
+// value and then ends. A further row is a mismatch: PRAGMA quick_check reports
+// several faults as several rows. A failed step or finalize is an error.
 @(private)
 text_is :: proc(db: rawptr, sql: cstring, want: string) -> (same: bool, err: Error) {
 	stmt := prepare(db, sql, nil) or_return
-	defer sqlite3_finalize(stmt)
-	more := next_row(stmt) or_return
-	if !more {
-		return false, .None
+	more, failed := next_row(stmt)
+	matched := false
+	if failed == .None && more {
+		// got borrows the statement, so it is compared before the next step.
+		got: string
+		got, failed = col_view(stmt, 0)
+		matched = failed == .None && got == want
+		if matched {
+			more, failed = next_row(stmt)
+			matched = !more
+		}
 	}
-	got := col_view(stmt, 0) or_return
-	return got == want, .None
+	finished := rc_error(sqlite3_finalize(stmt))
+	if failed == .None {failed = finished}
+	if failed != .None {return false, failed}
+	return matched, .None
 }

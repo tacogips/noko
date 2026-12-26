@@ -43,6 +43,8 @@ SQLITE_BLOB :: 4
 @(private)
 SQLITE_OPEN_READWRITE :: 0x2
 @(private)
+SQLITE_OPEN_NOFOLLOW :: 0x01000000
+@(private)
 SQLITE_DBCONFIG_ENABLE_LOAD_EXTENSION :: 1005
 @(private)
 SQLITE_DBCONFIG_DEFENSIVE :: 1010
@@ -86,9 +88,23 @@ prepare :: proc(db: rawptr, sql: cstring, values: []Value) -> (stmt: rawptr, ok:
 	return stmt, true
 }
 
+when ODIN_TEST {
+	foreign sqlite {
+		@(private)
+		sqlite3_stmt_status :: proc "c" (stmt: rawptr, op, reset: i32) -> i32 ---
+	}
+	// Virtual machine steps of every statement this thread finished: what the
+	// store visits. No product build has it.
+	@(private, thread_local)
+	vm_steps: int
+}
+
 @(private)
 finish :: proc(stmt: rawptr) {
-	if stmt != nil {_ = sqlite3_finalize(stmt)}
+	if stmt == nil {return}
+	// SQLITE_STMTSTATUS_VM_STEP
+	when ODIN_TEST {vm_steps += int(sqlite3_stmt_status(stmt, 4, 0))}
+	_ = sqlite3_finalize(stmt)
 }
 
 // Run one statement to completion, draining any rows.

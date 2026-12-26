@@ -22,6 +22,8 @@ recent :: proc(s: ^Store, limit: int) -> (records: []Record, more: bool, status:
 			more = true
 			continue
 		}
-		if _, err := append(&out, read_record(stmt)); err != nil {return nil, false, .Io}
+		record, read := read_record(stmt)
+		if read != .Ok {return nil, false, read}
+		if _, err := append(&out, record); err != nil {return nil, false, .Io}
 	}
 }

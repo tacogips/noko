@@ -428,3 +428,35 @@ zones_are_explicit_and_unsafe_names_are_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, e4, Error.None)
 	testing.expect_value(t, occurrence.format_second(r4.evaluation.selected, buf[:]), "2024-01-01T09:15:00Z")
 }
+
+// Failed COMMITs need the fault build; set_fault is in store_darwin_test.odin.
+when EVENTSTORE_FAULTS {
+	@(test)
+	an_occurrence_commit_that_cannot_be_ended_is_never_accepted :: proc(t: ^testing.T) {
+		defer clear_fault()
+		root := oc_fresh(t)
+		req := oc_req("2024-02-29T12:00:01Z", 1, true)
+		event := Ident{instance = "local", source = "routine.report", event = "at.20240229T120000Z"}
+		set_fault("stuck@commit-occurrence")
+		res, err := occurrence_run(root, req)
+		clear_fault()
+		testing.expect_value(t, err, Error.Uncertain)
+		testing.expect(t, !res.accepted && !res.snapshot.found)
+		occurrence_result_destroy(&res)
+		gone, rerr := replay(root, event)
+		snapshot_destroy(&gone)
+		testing.expect_value(t, rerr, Error.Unknown_Event)
+
+		set_fault("lost@commit-occurrence")
+		once, lerr := occurrence_run(root, req)
+		clear_fault()
+		defer occurrence_result_destroy(&once)
+		testing.expect_value(t, lerr, Error.None)
+		testing.expect(t, once.accepted)
+		again, aerr := occurrence_run(root, req)
+		defer occurrence_result_destroy(&again)
+		testing.expect_value(t, aerr, Error.None)
+		testing.expect_value(t, again.verdict, Occurrence_Verdict.Duplicate)
+		testing.expect_value(t, again.snapshot.token, once.snapshot.token)
+	}
+}

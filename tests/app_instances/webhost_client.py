@@ -1,5 +1,5 @@
 """The workers client's tests in odin/webhost: the test binary is built once
-and only these four are selected when it runs. The whole webhost suite, which
+and only these five are selected when it runs. The whole webhost suite, which
 this screen does not own, is never run.
 
 usage: webhost_client.py <dir of the mode> <none|speed>
@@ -13,7 +13,7 @@ import harness  # noqa: E402
 from harness import PROCESS_LIMIT, ROOT, require  # noqa: E402
 
 NAMES = ("workers_client_requests", "workers_client_bootstrap", "workers_client_snapshot",
-         "workers_client_faults")
+         "workers_client_faults", "workers_client_bound_send")
 
 
 def check(directory, mode, run=subprocess.run):

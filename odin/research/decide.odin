@@ -1,7 +1,7 @@
 package research
 
 // Admit one append batch of width one to MAX_BATCH. Sequences start at zero and must
-// stay within the signed SQLite range.
+// stay within the signed SQLite range, and the transcript within TRANSCRIPT_MAX.
 admit_append :: proc(f: Thread_Facts, a: Admission) -> Admit_Result {
 	when MUTANT != "owner_omitted" {
 		if f.owner != a.owner {return .Foreign}
@@ -16,6 +16,9 @@ admit_append :: proc(f: Thread_Facts, a: Admission) -> Admit_Result {
 	when MUTANT != "seq_overflow" {
 		if a.width < 1 || a.width > MAX_BATCH || f.last_seq < -1 {return .Overflow}
 		if f.last_seq > max(i64) - i64(a.width) {return .Overflow}
+	}
+	when MUTANT != "transcript_overflow" {
+		if !transcript_fits(f.bytes, a.added) {return .Overflow}
 	}
 	return .Admitted
 }
@@ -86,6 +89,41 @@ recover_archive :: proc(f: Archive_Facts) -> Archive_Recovery {
 	if f.live {return f.match ? .Record : .Replace}
 	if f.tombstone {return .Indeterminate}
 	return .Publish
+}
+
+// The archive and the promotion intent share these two rules. Another writer may
+// act between a read and a write, so both are decided again inside the write
+// transaction.
+Intent_Step :: enum u8 {
+	Write,
+	Stale, // the store no longer holds what this writer read
+	Finished, // the publication is already recorded
+}
+
+// Claiming or replacing an intent. unchanged: the store holds exactly the intent
+// the writer read, or still none.
+claim_intent :: proc(published, unchanged: bool) -> Intent_Step {
+	if published {return .Finished}
+	when MUTANT != "blind_claim" {
+		if !unchanged {return .Stale}
+	}
+	return .Write
+}
+
+// Completing a publication. recorded is the target of the finished publication,
+// intent that of the open intent and target that of this writer; zero is absent.
+// same: the open intent equals, field for field, the one this writer published
+// under. A replacement may keep the target.
+complete_intent :: proc(recorded, intent, target: u64, same: bool) -> Intent_Step {
+	if target == 0 {return .Stale}
+	if recorded != 0 {return recorded == target ? .Finished : .Stale}
+	when MUTANT != "stale_completion" {
+		if intent != target {return .Stale}
+		when MUTANT != "target_only_completion" {
+			if !same {return .Stale}
+		}
+	}
+	return .Write
 }
 
 Receipt_Status :: enum u8 {

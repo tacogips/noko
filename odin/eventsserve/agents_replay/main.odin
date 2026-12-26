@@ -22,6 +22,7 @@ Op :: enum u8 {
 	Configure,
 	Offer,
 	Record,
+	Stop,
 	Spawn,
 	Spawn_Failed,
 	Confirm,
@@ -35,6 +36,7 @@ OPS := [Op]string {
 	.Configure    = "configure",
 	.Offer        = "offer",
 	.Record       = "record",
+	.Stop         = "stop",
 	.Spawn        = "spawn",
 	.Spawn_Failed = "spawnFailed",
 	.Confirm      = "confirm",
@@ -224,8 +226,15 @@ apply_step :: proc(r: ^Run, a: Action) -> bool {
 	case .Offer:
 		offer(r, a)
 	case .Record:
+		evs.launch_may_record(r.phase, false) or_return
 		advance(r, .Recorded) or_return
 		append_log(r, r.event, "dispatched")
+	case .Stop:
+		if evs.launch_may_record(r.phase, true) {
+			append_log(r, r.event, "dispatched")
+		} else {
+			r.verdict = "stopped"
+		}
 	case .Spawn:
 		advance(r, .Spawned) or_return
 		append(&r.spawned, r.event)

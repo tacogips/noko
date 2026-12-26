@@ -5,6 +5,7 @@ package meshstore
 // supplies an existing private root. Only mesh/mesh.sqlite is appended. Links
 // are never followed and permissions are never repaired.
 
+import "../sqlitefile"
 import "core:strings"
 import "core:sys/posix"
 
@@ -14,6 +15,8 @@ foreign import mesh_libc "system:c"
 foreign mesh_libc {
 	@(private, link_name = "mkdirat")
 	mesh_mkdirat :: proc(dir: i32, path: cstring, mode: u16) -> i32 ---
+	@(private, link_name = "flock")
+	mesh_flock :: proc(fd: i32, operation: i32) -> i32 ---
 	@(private, link_name = "fchmod")
 	mesh_fchmod :: proc(fd: i32, mode: u16) -> i32 ---
 }
@@ -72,11 +75,6 @@ Identity :: struct {
 @(private)
 sys_mode :: proc(st: posix.stat_t) -> u32 {
 	return u32(transmute(posix._mode_t)st.st_mode)
-}
-
-@(private)
-private_file :: proc(st: posix.stat_t) -> bool {
-	return sys_mode(st) == 0o100600 && u32(st.st_uid) == u32(posix.geteuid()) && st.st_nlink == 1
 }
 
 @(private)
@@ -180,59 +178,65 @@ open_subdir :: proc(root_fd: posix.FD, create: bool) -> (dir: posix.FD, present:
 	return dir, true, .None
 }
 
-// The database descriptor is closed before SQLite opens the path so that no
-// close of ours can drop its locks.
+// The database is inspected by name, never opened here: closing a descriptor of
+// ours would drop the locks another connection of this process holds.
 @(private)
 check_file :: proc(dir: posix.FD, create: bool) -> (id: Identity, present: bool, err: Error) {
-	fd := posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	made := false
-	if fd < 0 {
-		if posix.errno() != .ENOENT {
-			return {}, false, .Unsafe
-		}
-		if !create {
-			return {}, false, .None
-		}
-		fd = posix.openat(dir, DB_NAME, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC, .NONBLOCK}, transmute(posix.mode_t)u16(0o600))
-		made = fd >= 0
-		if fd < 0 {
-			if posix.errno() != .EEXIST {
-				return {}, false, .IO
-			}
-			fd = posix.openat(dir, DB_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-			if fd < 0 {
-				return {}, false, .Unsafe
-			}
-		}
+	leaf, admission := sqlitefile.admit(dir, DB_NAME, create)
+	switch admission {
+	case .Admitted: return Identity{i32(leaf.device), leaf.inode}, true, .None
+	case .Absent: return {}, false, .None
+	case .Unsafe: return {}, false, .Unsafe
+	case .Io: return {}, false, .IO
 	}
-	defer posix.close(fd)
-	if made && mesh_fchmod(i32(fd), 0o600) != 0 {
-		return {}, false, .IO
-	}
-	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK {
-		return {}, false, .IO
-	}
-	if !private_file(st) {
-		return {}, false, .Unsafe
-	}
-	return Identity{i32(st.st_dev), u64(st.st_ino)}, true, .None
+	return {}, false, .IO
 }
 
-@(private)
+// The sidecars of the database in the checked mesh directory dir, before SQLite
+// opens it: a journal must be private, and write ahead log files are refused.
+// The task connections of odin/meshserve ask the same.
 check_sidecars :: proc(dir: posix.FD) -> Error {
 	st: posix.stat_t
-	if posix.fstatat(dir, DB_NAME + "-journal", &st, {.SYMLINK_NOFOLLOW}) == .OK && !private_file(st) {
+	journal := sidecar_stat(dir, DB_NAME + "-journal", &st) or_return
+	if journal && !sqlitefile.private_file(st) {
 		return .Unsafe
 	}
 	// Only rollback journaling is supported.
-	if posix.fstatat(dir, DB_NAME + "-wal", &st, {.SYMLINK_NOFOLLOW}) == .OK {
-		return .Unsupported
-	}
-	if posix.fstatat(dir, DB_NAME + "-shm", &st, {.SYMLINK_NOFOLLOW}) == .OK {
-		return .Unsupported
+	for name in ([2]cstring{DB_NAME + "-wal", DB_NAME + "-shm"}) {
+		if sidecar_stat(dir, name, &st) or_return {
+			return .Unsupported
+		}
 	}
 	return .None
+}
+
+when ODIN_TEST {
+	// The sidecar whose stat fails with EIO on this thread. No product build has
+	// this.
+	@(private, thread_local)
+	failing_sidecar: string
+
+	// For the tests of another package that shares check_sidecars. "" ends it.
+	// name is borrowed until then.
+	fail_sidecar_for_test :: proc(name: string) {
+		failing_sidecar = name
+	}
+}
+
+// Only ENOENT is absence. A stat that failed otherwise says nothing about the
+// name, so the store is refused.
+@(private = "file")
+sidecar_stat :: proc(dir: posix.FD, name: cstring, st: ^posix.stat_t) -> (present: bool, err: Error) {
+	result := posix.fstatat(dir, name, st, {.SYMLINK_NOFOLLOW})
+	when ODIN_TEST {
+		if failing_sidecar == string(name) {
+			result = .FAIL
+			posix.errno(.EIO)
+		}
+	}
+	if result == .OK {return true, .None}
+	if posix.errno() != .ENOENT {return false, .IO}
+	return false, .None
 }
 
 // The names still lead to the checked directory and file after SQLite opened.
@@ -251,14 +255,27 @@ same_identity :: proc(root: string, dir: posix.FD, file: Identity) -> bool {
 	defer posix.close(again)
 	found, found_ok := private_dir(again)
 	st: posix.stat_t
-	if posix.fstatat(again, DB_NAME, &st, {.SYMLINK_NOFOLLOW}) != .OK || !private_file(st) {
+	if posix.fstatat(again, DB_NAME, &st, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(st) {
 		return false
 	}
 	return held_ok && found_ok && held == found && file == Identity{i32(st.st_dev), u64(st.st_ino)}
 }
 
+when ODIN_TEST {
+	// The handles this thread's connections took and released, and the number
+	// of the last directory descriptor. No product build has these.
+	@(private, thread_local)
+	dirs_held, dirs_closed, dbs_held, dbs_closed: int
+	@(private, thread_local)
+	held_dir: posix.FD
+}
+
 @(private)
 close_conn :: proc(c: ^Conn) {
+	when ODIN_TEST {
+		if c.db != nil {dbs_closed += 1}
+		if c.dir >= 0 {dirs_closed += 1}
+	}
 	if c.db != nil {
 		if c.in_txn {
 			_ = exec(c.db, "ROLLBACK")
@@ -273,26 +290,67 @@ close_conn :: proc(c: ^Conn) {
 	}
 }
 
+when ODIN_TEST {
+	// The whole-store checks this thread stepped. No product build has these.
+	@(private, thread_local)
+	quick_checks, key_checks: int
+}
+
+when ODIN_TEST {
+	// A test changes the name around the SQLite open. No product build has these.
+	@(private, thread_local)
+	before_open, after_open: proc()
+}
+
+when ODIN_TEST {
+	// The length cap in effect on a live connection, borrowed for the call and
+	// read without a change. For the tests of a package that shares
+	// configure_connection.
+	length_limit_for_test :: proc(db: rawptr) -> int {
+		return int(sqlite3_limit(db, SQLITE_LIMIT_LENGTH, -1))
+	}
+}
+
+// What every connection to the mesh database sets before its transaction: the
+// busy wait, the length cap, the pragmas and proof that foreign keys are
+// enforced. db is a handle of the pinned SQLite archive, borrowed for the call.
+configure_connection :: proc(db: rawptr) -> Error {
+	if sqlite3_busy_timeout(db, BUSY_MS) != SQLITE_OK || sqlite3_limit(db, SQLITE_LIMIT_LENGTH, LENGTH_LIMIT) < 0 {
+		return .IO
+	}
+	exec(db, "PRAGMA foreign_keys=ON") or_return
+	exec(db, "PRAGMA trusted_schema=OFF") or_return
+	exec(db, "PRAGMA synchronous=FULL") or_return
+	exec(db, "PRAGMA fullfsync=ON") or_return
+	enforced := scalar(db, "PRAGMA foreign_keys") or_return
+	return .None if enforced == 1 else .Unsupported
+}
+
 // One checked connection inside its transaction. When present is false or err
-// is set, everything is already closed and the connection must not be used.
+// is set, everything is already closed and c is inert: no handle, dir -1.
 @(private)
 open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Error) {
 	c.dir = -1
-	defer if err != .None || !present {
-		close_conn(&c)
-	}
+	// lifetime: own holds every handle until the last line moves it to c; the
+	// defer closes only what is still in own, so c never names a closed handle.
+	own := Conn{dir = -1}
+	defer close_conn(&own)
 	root_fd := open_root(root) or_return
 	defer posix.close(root_fd)
 	dir, has_dir := open_subdir(root_fd, mode == .Init) or_return
 	if !has_dir {
 		return
 	}
-	c.dir = dir
-	file, has_file := check_file(c.dir, mode == .Init) or_return
+	own.dir = dir
+	when ODIN_TEST {
+		dirs_held += 1
+		held_dir = dir
+	}
+	file, has_file := check_file(own.dir, mode == .Init) or_return
 	if !has_file {
 		return
 	}
-	check_sidecars(c.dir) or_return
+	check_sidecars(own.dir) or_return
 	full, cerr := strings.concatenate({root, "/", SUBDIR, "/", DB_NAME}, context.temp_allocator)
 	if cerr != nil {
 		return c, false, .Out_Of_Memory
@@ -301,31 +359,33 @@ open_conn :: proc(root: string, mode: Mode) -> (c: Conn, present: bool, err: Err
 	if nerr != nil {
 		return c, false, .Out_Of_Memory
 	}
-	rc := sqlite3_open_v2(name, &c.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, nil)
+	when ODIN_TEST {if before_open != nil {before_open()}}
+	rc := sqlite3_open_v2(name, &own.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, sqlitefile.VFS)
+	when ODIN_TEST {
+		if own.db != nil {dbs_held += 1}
+		if after_open != nil {after_open()}
+	}
 	if rc != SQLITE_OK {
 		return c, false, rc_error(rc)
 	}
-	if !same_identity(root, c.dir, file) {
+	// SQLite opened by path: it must hold the admitted file before any SQL runs,
+	// and the names must still lead to it.
+	if !sqlitefile.opened_file_is(own.db, u64(file.device), file.inode) || !same_identity(root, own.dir, file) {
 		return c, false, .Unsafe
 	}
-	if sqlite3_busy_timeout(c.db, BUSY_MS) != SQLITE_OK || sqlite3_limit(c.db, SQLITE_LIMIT_LENGTH, LENGTH_LIMIT) < 0 {
-		return c, false, .IO
-	}
-	exec(c.db, "PRAGMA foreign_keys=ON") or_return
-	exec(c.db, "PRAGMA trusted_schema=OFF") or_return
-	exec(c.db, "PRAGMA synchronous=FULL") or_return
-	exec(c.db, "PRAGMA fullfsync=ON") or_return
-	enforced := scalar(c.db, "PRAGMA foreign_keys") or_return
-	if enforced != 1 {
-		return c, false, .Unsupported
-	}
+	configure_connection(own.db) or_return
 	begin: cstring = "BEGIN IMMEDIATE"
 	if mode == .Read {
 		begin = "BEGIN"
 	}
-	exec(c.db, begin) or_return
-	c.in_txn = true
-	present = validate(c.db, mode == .Init) or_return
+	exec(own.db, begin) or_return
+	own.in_txn = true
+	found := validate(own.db, mode == .Init) or_return
+	if !found {
+		return
+	}
+	c, own = own, {dir = -1}
+	present = true
 	return
 }
 
@@ -378,6 +438,7 @@ validate :: proc(db: rawptr, may_init: bool) -> (present: bool, err: Error) {
 	if attached != 0 || referring != 0 {
 		return false, .Unsupported
 	}
+	when ODIN_TEST {quick_checks += 1}
 	sound := text_is(db, "PRAGMA quick_check", "ok") or_return
 	if !sound {
 		return false, .Corrupt
@@ -395,6 +456,7 @@ validate :: proc(db: rawptr, may_init: bool) -> (present: bool, err: Error) {
 @(private)
 consistent :: proc(db: rawptr) -> Error {
 	stmt := prepare(db, "PRAGMA foreign_key_check", nil) or_return
+	when ODIN_TEST {key_checks += 1}
 	broken, err := next_row(stmt)
 	_ = sqlite3_finalize(stmt)
 	if err != .None {

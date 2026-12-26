@@ -7,6 +7,10 @@ Each BINARY is a freshly built `noko` (the gate passes a checked and an
 optimized build). Everything runs against the real executables over fresh
 synthetic private stores in RAVEN_RUN_DIR and real ephemeral loopback sockets.
 No network, provider, credential, user data or UI. Standard library only.
+
+A diagnostic never repeats what may hold a marker or a bearer: an unusable
+announcement is named only, and a reply or command output that echoes one is
+recorded as a failure and withheld from every later report.
 """
 import fcntl
 import hashlib
@@ -14,16 +18,19 @@ import json
 import os
 from pathlib import Path
 import re
-import select
 import socket
 import subprocess
 import sys
 import tempfile
-import threading
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
+sys.path.append(str(ROOT / "tests"))
+sys.path.append(str(ROOT / "tests" / "graphql_configuration"))
 from noko_simulation import run_dir  # noqa: E402
+import appearance_race  # noqa: E402
+import one_shot  # noqa: E402
+import owned  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -40,6 +47,14 @@ USAGE = ("usage: noko workflow serve --configuration --profile-dir ROOT --profil
 LEGACY = b"artifact_root=beta\nrevision=1\nrun_store=alpha\nformat=1\n"
 VIEW = "profile revision profiles appearance { colorScheme }"
 READ = "query { configuration { " + VIEW + " } }"
+# Stands for text that must not be repeated.
+WITHHELD = "<withheld: it echoed a secret>"
+# A launch token is 64 hex digits. Runs are of lowercased text.
+HEX_TOKEN = re.compile(r"[0-9a-f]{64}")
+HEX_RUN = re.compile(r"[0-9a-f]{64,}")
+# Requests that no client library would send. Without bytes the client connects
+# and leaves at once.
+RAW_PROBES = (("disconnect", b""), ("bad framing", b"POST /graphql HTTP/1.1\r\nContent-Length: -1\r\n\r\n"))
 FAILURES = []
 CHECKED = [0]
 CASES = [0]
@@ -75,9 +90,56 @@ def tree(root):
     return seen
 
 
-def cli(binary, *args, stdin=b""):
+class TokenIndex:
+    """The launch tokens of the hosts of an append-only list, each indexed once.
+    found() takes expected time linear in the text, whatever the number of
+    hosts: every 64 digit window of a hex run is one lookup."""
+
+    def __init__(self, hosts):
+        self.hosts, self.indexed, self.lookups = hosts, 0, 0
+        self.tokens = set()
+        # A token of another shape can only be searched for on its own.
+        self.others = []
+
+    def found(self, lowered):
+        for host in self.hosts[self.indexed:]:
+            token = host.token.lower()
+            if HEX_TOKEN.fullmatch(token):
+                self.tokens.add(token)
+            else:
+                self.others.append(token)
+        self.indexed = len(self.hosts)
+        if any(token in lowered for token in self.others):
+            return True
+        for run in HEX_RUN.finditer(lowered):
+            for at in range(run.start(), run.end() - 63):
+                self.lookups += 1
+                if lowered[at:at + 64] in self.tokens:
+                    return True
+        return False
+
+
+TOKENS = TokenIndex(one_shot.HOSTS)
+
+
+def private_markers():
+    """What a setter has no reason to write: the private root and the markers."""
+    return (str(RUN), "store marker", "sibling", "home-marker", "ambient-marker")
+
+
+def cli(binary, *args, stdin=b"", bearers=()):
     p = subprocess.run([binary, *map(str, args)], input=stdin, capture_output=True, env=ENV, cwd=RUN, timeout=60)
-    return p.returncode, p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    out, err = p.stdout.decode("utf-8", "replace"), p.stderr.decode("utf-8", "replace")
+    # Paths may be printed by an offline command; the key and a bearer may not.
+    written = (out + err).lower()
+    echoed = any(secret.lower() in written for secret in (SECRET, *bearers)) or TOKENS.found(written)
+    if not check(not echoed, "a command echoed a secret"):
+        out = err = WITHHELD
+    elif tuple(map(str, args[:2])) == ("config", "set"):
+        clean = not any(marker.lower() in written for marker in private_markers())
+        if not check(clean, "a setter echoed a private marker"):
+            out = err = WITHHELD
+    return p.returncode, out, err
 
 
 def private_dir(path):
@@ -115,43 +177,21 @@ class Store:
                                   "--profile", name, "--allow", allow, "--once"], root or self.root)
 
 
-class Host:
+class Host(one_shot.Host):
     """One `--configuration` process with its announced URL."""
 
     def __init__(self, binary, tail, root):
-        self.token = hashlib.sha256(os.urandom(32)).hexdigest()
+        super().__init__([str(binary), *map(str, tail)], ENV, RUN)
         self.root = str(root)
-        self.proc = subprocess.Popen([binary, *map(str, tail)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        self.proc.stdin.write(self.token.encode() + b"\n")
-        self.proc.stdin.close()
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        self.port = int(m.group(1)) if m else None
-        check(self.port is not None, f"no announced URL: {self.line!r}")
+        self.failed = None
+        # The line and the failure quote the child, so neither is printed.
+        check(self.port is not None, "no announced URL")
 
-    def send(self, raw):
+    def request(self, raw, timeout=60, read=True):
         if self.port is None:
             return b""
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=60)
-        try:
-            try:
-                s.sendall(raw)
-            except OSError:
-                pass
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+        reply, self.failed = super().request(raw, timeout, read)
+        return reply
 
     def post(self, body, token=None, hosts=None, auth=True, copies=1):
         body = body.encode()
@@ -161,25 +201,19 @@ class Host:
         lines += [b"Content-Type: application/json", f"Content-Length: {len(body)}".encode()]
         if auth:
             lines += [f"Authorization: Bearer {token or self.token}".encode()] * copies
-        return self.send(b"\r\n".join(lines) + b"\r\n\r\n" + body)
+        return self.request(b"\r\n".join(lines) + b"\r\n\r\n" + body)
 
     def finish(self, timeout=30):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
+        code, rest, err = super().finish(timeout)
+        check(not self.echoed, "output leaked the launch bearer")
         self.leaks(rest + err)
         return code
 
     def leaks(self, text):
-        for marker in (self.token, self.root, "store marker", "sibling", "home-marker", "ambient-marker", SECRET):
-            check(marker not in text, f"output leaked {marker[:20]!r}")
+        # The marker is named by its position: a diagnostic must not repeat it.
+        markers = (self.token, self.root, "store marker", "sibling", "home-marker", "ambient-marker", SECRET)
+        clean = [check(marker not in text, f"output leaked marker {index}") for index, marker in enumerate(markers)]
+        return not all(clean)
 
 
 def reply_of(raw):
@@ -196,7 +230,10 @@ def reply_of(raw):
 def ask(host, query=None, body=None, **kw):
     """One request, then reap the host and prove the listener is gone."""
     status, text, doc = reply_of(host.post(body if body is not None else json.dumps({"query": query}), **kw))
-    host.leaks(text)
+    check(host.failed is None, f"the exchange failed: {host.failed}")
+    # Also the parsed strings, where an escaped echo is plain again.
+    if host.leaks(text if doc is None else text + json.dumps(doc, ensure_ascii=False)):
+        text, doc = WITHHELD, None
     check(host.finish() is not None, "the one-shot host never exited")
     if host.port is not None:
         try:
@@ -253,7 +290,7 @@ def arguments(binary):
     good = "0123456789abcdef" * 4
     for stdin in (b"", good.encode(), good.upper().encode() + b"\n", good[:-1].encode() + b"\n",
                   good.encode() + b"\nx"):
-        code, out, err = cli(binary, *base, "--allow", "read", "--once", stdin=stdin)
+        code, out, err = cli(binary, *base, "--allow", "read", "--once", stdin=stdin, bearers=(good[:-1],))
         check(code == 1 and out == "" and good not in err, f"stdin {stdin[:8]!r}: {code} {out!r} {err!r}")
     check(not ghost.exists(), "argument and stdin cases touched the root")
 
@@ -269,6 +306,13 @@ def offline(store):
             outputs.append(cli(store.binary, *command, "--profile-dir", store.root, "--profile", "dev",
                                "--output", fmt))
     return outputs
+
+
+def set_gamma(binary, root, expected):
+    """The one setter of the suite, as the lifecycle, the race and its retry
+    run it."""
+    return cli(binary, "config", "set", "run_store", "gamma", "--profile-dir", root, "--profile", "dev",
+               "--expected-revision", expected)
 
 
 def lifecycle(binary):
@@ -300,8 +344,8 @@ def lifecycle(binary):
                 for c, o, e in before_outputs]
     check(offline(store) == expected, "an offline command output changed beyond the revision")
     loc = ["--profile-dir", store.root, "--profile", "dev"]
-    code, out, err = cli(binary, "config", "set", "run_store", "gamma", *loc, "--expected-revision", "3")
-    check(code == 0 and out == "updated run_store; revision 4\n", f"set after change: {code} {out!r} {err!r}")
+    code, out, err = set_gamma(binary, store.root, "3")
+    check(code == 0 and out == "updated run_store; revision 4\n", f"set after change: exit {code}")
     check(store.bytes() == b"format=1\nrevision=4\nrun_store=gamma\nartifact_root=beta\ncolor_scheme=dark\n",
           f"set did not keep the color {store.bytes()!r}")
     code, _, _ = cli(binary, "config", "init", *loc)
@@ -362,6 +406,24 @@ def documents(binary):
     check(doc == {"data": {"updateAppearanceConfiguration": {"revision": "2"}}}, f"variables: {text!r}")
 
 
+def raw_probe(store, label, raw, before):
+    """One of RAW_PROBES against its own host. It must be connected to: a host
+    that refused and was killed for it says nothing about a second connection."""
+    host = store.serve("update-appearance")
+    if check(host.port is not None, f"{label}: no usable announcement"):
+        host.request(raw, timeout=15, read=bool(raw))
+        check(host.failed is None, f"{label}: the exchange failed: {host.failed}")
+    code = host.finish()
+    check(code is not None and code >= 0, f"{label}: the host did not exit by itself: {code}")
+    if host.port is not None:
+        try:
+            socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
+            check(False, f"{label}: a second connection was accepted")
+        except OSError:
+            check(True, "refused reuse")
+    check(tree(store.root) == before, f"{label}: the store changed")
+
+
 def transport(binary):
     store = Store(binary, init=("dev",))
     before = tree(store.root)
@@ -378,74 +440,78 @@ def transport(binary):
         if label in ("wrong bearer", "no bearer"):
             check(status == 401, f"{label}: status {status}")
         check(tree(store.root) == before, f"{label}: the store changed")
-    for label, raw in (("disconnect", b""), ("bad framing", b"POST /graphql HTTP/1.1\r\nContent-Length: -1\r\n\r\n")):
-        host = store.serve("update-appearance")
-        if raw:
-            host.send(raw)
-        else:
-            socket.create_connection(("127.0.0.1", host.port), timeout=5).close()
-        check(host.finish() is not None, f"{label}: the host did not exit")
-        try:
-            socket.create_connection(("127.0.0.1", host.port), timeout=2).close()
-            check(False, f"{label}: a second connection was accepted")
-        except OSError:
-            check(True, "refused reuse")
-        check(tree(store.root) == before, f"{label}: the store changed")
+    for label, raw in RAW_PROBES:
+        raw_probe(store, label, raw, before)
 
 
-def races(binary):
-    store = Store(binary, init=("dev",))
+def busy(store):
+    """A writer is refused while another holds the profile lock, which is
+    released on every path."""
     held = os.open(store.root / "dev", os.O_RDONLY)
-    fcntl.flock(held, fcntl.LOCK_EX)
-    text = refused(store, "update-appearance", "busy", change("dark", 1))
-    check("RESOLVER" in text, f"busy: {text!r}")
-    os.close(held)
+    try:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        text = refused(store, "update-appearance", "busy", change("dark", 1))
+        check("RESOLVER" in text, f"busy: {text!r}")
+    finally:
+        os.close(held)
 
-    def together(first, second):
-        results = [None, None]
 
-        def go(i, action):
-            results[i] = action()
+def together(hosts, *actions):
+    """The result of every action. One that raises or does not return fails the
+    race after all of them were joined."""
+    return owned.race_threads(list(actions), limit=150, unblock=[host.proc.kill for host in hosts])
 
-        threads = [threading.Thread(target=go, args=(i, a)) for i, a in enumerate((first, second))]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        return results
 
+def two_hosts(binary):
+    store = Store(binary, init=("dev",))
     colors = ("light", "dark")
-    hosts = [store.serve("update-appearance"), store.serve("update-appearance")]
-    results = together(*[lambda h=h, c=c: ask(h, change(c, 1)) for h, c in zip(hosts, colors)])
-    wins = [i for i, r in enumerate(results) if succeeded(r[2])]
-    if check(len(wins) == 1, f"two writers: winners {wins}"):
-        winner, loser = wins[0], 1 - wins[0]
-        check("RESOLVER" in results[loser][1], f"loser: {results[loser][1]!r}")
+    hosts = []
+    try:
+        for _ in colors:
+            hosts.append(store.serve("update-appearance"))
+        results = together(hosts, *[lambda h=h, c=c: ask(h, change(c, 1)) for h, c in zip(hosts, colors)])
+    finally:
+        for host in hosts:
+            host.close()
+    winner = appearance_race.two_hosts(results, [view(2, color) for color in colors])
+    if check(winner is not None, f"two writers: {results}"):
+        loser = 1 - winner
         check(store.bytes() == f"format=1\nrevision=2\ncolor_scheme={colors[winner]}\n".encode(),
               f"race image {store.bytes()!r}")
         _, text, doc = ask(store.serve("update-appearance"), change(colors[loser], 2))
         check(view_of(doc) == view(3, colors[loser]), f"loser retry: {text!r}")
 
+
+def host_and_cli(binary, attempt):
+    store = Store(binary, init=("dev",))
+    hosts = []
+    try:
+        hosts.append(store.serve("update-appearance"))
+        served, command = together(hosts, lambda: ask(hosts[0], change("dark", 1)),
+                                   lambda: set_gamma(binary, store.root, "1"))
+    finally:
+        for host in hosts:
+            host.close()
+    winner = appearance_race.host_and_cli(served, command, view(2, "dark"))
+    if not check(winner is not None, f"writer against set {attempt}: graphql={served} set exit {command[0]}"):
+        return
+    if winner == "graphql":
+        check(store.bytes() == b"format=1\nrevision=2\ncolor_scheme=dark\n", f"graphql winner {store.bytes()!r}")
+        code, _, _ = set_gamma(binary, store.root, "2")
+        check(code == 0, f"set retry: exit {code}")
+    else:
+        check(store.bytes() == b"format=1\nrevision=2\nrun_store=gamma\n", f"set winner {store.bytes()!r}")
+        _, text, doc = ask(store.serve("update-appearance"), change("dark", 2))
+        check(view_of(doc) == view(3, "dark"), f"graphql retry: {text!r}")
+    check(store.bytes() == b"format=1\nrevision=3\nrun_store=gamma\ncolor_scheme=dark\n",
+          f"both increments {store.bytes()!r}")
+
+
+def races(binary):
+    busy(Store(binary, init=("dev",)))
+    two_hosts(binary)
     for attempt in range(3):
-        store = Store(binary, init=("dev",))
-        host = store.serve("update-appearance")
-        setter = ["config", "set", "run_store", "gamma", "--profile-dir", store.root, "--profile", "dev",
-                  "--expected-revision"]
-        served, command = together(lambda: ask(host, change("dark", 1)), lambda: cli(binary, *setter, "1"))
-        graphql, cli_won = succeeded(served[2]), command[0] == 0
-        if not check(graphql != cli_won, f"writer against set {attempt}: graphql={graphql} set={command}"):
-            continue
-        if graphql:
-            check(command[0] in (1, 3) and store.bytes() == b"format=1\nrevision=2\ncolor_scheme=dark\n",
-                  f"graphql winner {store.bytes()!r} {command}")
-            code, _, err = cli(binary, *setter, "2")
-            check(code == 0, f"set retry: {err!r}")
-        else:
-            check(store.bytes() == b"format=1\nrevision=2\nrun_store=gamma\n", f"set winner {store.bytes()!r}")
-            _, text, doc = ask(store.serve("update-appearance"), change("dark", 2))
-            check(view_of(doc) == view(3, "dark"), f"graphql retry: {text!r}")
-        check(store.bytes() == b"format=1\nrevision=3\nrun_store=gamma\ncolor_scheme=dark\n",
-              f"both increments {store.bytes()!r}")
+        host_and_cli(binary, attempt)
 
 
 def files(binary):
@@ -494,23 +560,27 @@ def files(binary):
 
 def main():
     idle = []
-    for binary in sys.argv[1:]:
-        store = Store(binary, init=("dev",))
-        # Never contacted. Each must stop by itself at the launch deadline.
-        idle.append((store, tree(store.root), store.serve("update-appearance")))
-    for binary in sys.argv[1:]:
-        arguments(binary)
-        lifecycle(binary)
-        documents(binary)
-        transport(binary)
-        races(binary)
-        files(binary)
-    for store, before, host in idle:
-        code = host.finish(timeout=90)
-        check(code == 124, f"timeout exit {code}")
-        check(tree(store.root) == before, "a timed out launch changed the store")
+    try:
+        for binary in sys.argv[1:]:
+            store = Store(binary, init=("dev",))
+            # Never contacted. Each must stop by itself at the launch deadline.
+            idle.append((store, tree(store.root), store.serve("update-appearance")))
+        for binary in sys.argv[1:]:
+            arguments(binary)
+            lifecycle(binary)
+            documents(binary)
+            transport(binary)
+            races(binary)
+            files(binary)
+        for store, before, host in idle:
+            code = host.finish(timeout=90)
+            check(code == 124, f"timeout exit {code}")
+            check(tree(store.root) == before, "a timed out launch changed the store")
+    finally:
+        one_shot.close_all()
     print(f"checked={CHECKED[0]} failures={len(FAILURES)}")
     sys.exit(1 if FAILURES else 0)
 
 
-main()
+if __name__ == "__main__":
+    main()

@@ -172,19 +172,19 @@ receipt_carries_the_level :: proc(t: ^testing.T) {
 	r, ok := parse_receipt(transmute([]u8)string(line), context.allocator)
 	testing.expect(t, ok)
 	testing.expect_value(t, r.agent_access, Agent_Access.Danger_Full_Access)
-	out: [dynamic]u8
-	defer delete(out)
+	out := writer(context.allocator)
+	defer delete(out.bytes)
 	render_receipt(&out, r)
-	testing.expect_value(t, string(out[:]), line)
+	testing.expect_value(t, string(out.bytes[:]), line)
 	receipt_destroy(&r, context.allocator)
 
 	old := `{"envelope":{"event_id":"e","occurred_at":1,"payload":{},"source_id":"s"},"event_id":"e","outcome":{"kind":"skipped","reason":"read-only"},"receipt_id":"evt-1","rule_id":"r"}`
 	before, loaded := parse_receipt(transmute([]u8)string(old), context.allocator)
 	testing.expect(t, loaded)
 	testing.expect_value(t, before.agent_access, Agent_Access.Unstated)
-	clear(&out)
+	clear(&out.bytes)
 	render_receipt(&out, before)
-	testing.expect_value(t, string(out[:]), old)
+	testing.expect_value(t, string(out.bytes[:]), old)
 	receipt_destroy(&before, context.allocator)
 
 	bad, _ := strings.replace(line, `"danger-full-access"`, `"full"`, 1, context.temp_allocator)
@@ -209,9 +209,10 @@ agent_request_round_trip :: proc(t: ^testing.T) {
 		home = "/home/é", model = "m", run_id = max(u64), deadline_ms = 86_399_000, max_steps = 256,
 		inputs = {{"text", "a \"quote\"\nnew line é"}, {"empty", ""}},
 	}
-	out := make([dynamic]u8, context.temp_allocator)
+	out := writer(context.temp_allocator)
 	render_agent_request(&out, sent)
-	got, ok := parse_agent_request(out[:], context.temp_allocator)
+	testing.expect(t, !out.failed)
+	got, ok := parse_agent_request(out.bytes[:], context.temp_allocator)
 	testing.expect(t, ok)
 	testing.expect_value(t, got.store, sent.store)
 	testing.expect_value(t, got.snapshot, sent.snapshot)

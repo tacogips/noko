@@ -286,6 +286,8 @@ refuse :: proc(c: ^Connection, reject: lw.Reject) {
 
 @(private)
 dispatch :: proc(host: ^Host, c: ^Connection) -> bool {
+	// The read that completed the request may itself have crossed the deadline.
+	if connection_expired(c) {return read_timeout(c)}
 	if c.auth_route != .None {return auth_reply(host, c)}
 	if c.device != .None {
 		device_handle(host.device, c)
@@ -561,6 +563,8 @@ send_continue :: proc(c: ^Connection, head: ^Head, end: int) -> bool {
 // One readable event. True when the connection is finished.
 @(private)
 advance :: proc(host: ^Host, c: ^Connection) -> bool {
+	// A ready last frame is not admitted after the request deadline.
+	if (c.phase == .Head || c.phase == .Body) && connection_expired(c) {return read_timeout(c)}
 	switch c.phase {
 	case .Head:
 		n, err := net.recv_tcp(c.socket, c.buf[c.used:])
@@ -595,10 +599,29 @@ advance :: proc(host: ^Host, c: ^Connection) -> bool {
 
 // A staged editor reply has its own send deadline. Everything else, console
 // replies included, keeps the request deadline.
+when ODIN_TEST {
+	// A deadline test supplies the time on its own thread. No product build has this.
+	@(private, thread_local)
+	test_clock: proc() -> time.Tick
+}
+
+// The clock of every request and control deadline.
+@(private)
+deadline_now :: proc() -> time.Tick {
+	when ODIN_TEST {if test_clock != nil {return test_clock()}}
+	return time.tick_now()
+}
+
 @(private)
 connection_expired :: proc(c: ^Connection) -> bool {
-	if c.phase == .Reply && c.editor_route.op != .None {return time.tick_since(c.staged) >= EDITOR_SEND_LIMIT}
-	return lw.read_expired(i64(time.tick_since(c.started) / time.Millisecond))
+	if c.phase == .Reply && c.editor_route.op != .None {return time.tick_diff(c.staged, deadline_now()) >= EDITOR_SEND_LIMIT}
+	return lw.read_expired(i64(time.tick_diff(c.started, deadline_now()) / time.Millisecond))
+}
+
+@(private)
+read_timeout :: proc(c: ^Connection) -> bool {
+	respond(c, gate_reply(408, `{"error":"read_timeout"}`))
+	return true
 }
 
 @(private)
@@ -701,7 +724,7 @@ serve_loop :: proc(host: ^Host, listener: net.TCP_Socket, control: ^Control, all
 			i := owners[k]
 			done := fds[k].revents != {} && advance(host, slots[i])
 			if !done && connection_expired(slots[i]) {
-				if slots[i].phase != .Reply {respond(slots[i], gate_reply(408, `{"error":"read_timeout"}`))}
+				if slots[i].phase != .Reply {_ = read_timeout(slots[i])}
 				done = true
 			}
 			if done {

@@ -29,9 +29,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
-import select
-import socket
 import subprocess
 import sys
 import tempfile
@@ -39,6 +36,8 @@ import tempfile
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import one_shot  # noqa: E402
 
 USAGE = "usage: noko workflow serve --launch N --store ROOT --once [--max-steps K] [--deadline-ms D] [GRANT] FILE\n"
 # Independent byte oracle of `noko workflow serve --launch --help`.
@@ -72,7 +71,6 @@ ENV = {"PATH": "/usr/bin:/bin", "HOME": str(HOME), "TMPDIR": str(RUN), "TMP": st
 FAILURES = []
 CHECKED = [0]
 LEAKS = []
-PROCS = []
 COUNTER = [0]
 
 
@@ -178,72 +176,33 @@ def status(binary, store, rid):
     return code, (json.loads(out)["session"] if code == 0 else None)
 
 
-class Host:
-    """One `--launch` process with its announced URL."""
+class Host(one_shot.Host):
+    """One `--launch` process, owned from its launch."""
 
-    def __init__(self, binary, args, tok, stdin=None):
-        self.token = tok
-        self.proc = subprocess.Popen([str(binary), *map(str, args)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                                     stderr=subprocess.PIPE, env=ENV, cwd=RUN)
-        PROCS.append(self.proc)
-        self.proc.stdin.write(stdin if stdin is not None else tok.encode() + b"\n")
-        self.proc.stdin.close()
-        self.port = None
-        ready = select.select([self.proc.stdout], [], [], 20)[0]
-        self.line = self.proc.stdout.readline().decode() if ready else ""
-        m = re.fullmatch(r"http://127\.0\.0\.1:([0-9]{1,5})/graphql\n", self.line)
-        if m:
-            self.port = int(m.group(1))
+    def __init__(self, binary, args, tok, refusable=False):
+        super().__init__([str(binary), *map(str, args)], ENV, RUN, token=tok, refusable=refusable)
 
     def post(self, body, auth=True, token=None, headers=()):
-        body = body if isinstance(body, bytes) else body.encode()
-        lines = [b"POST /graphql HTTP/1.1", f"Host: 127.0.0.1:{self.port}".encode(), b"Content-Type: application/json",
-                 f"Content-Length: {len(body)}".encode(), *[h.encode() for h in headers]]
-        if auth:
-            lines.append(f"Authorization: Bearer {token or self.token}".encode())
-        s = socket.create_connection(("127.0.0.1", self.port), timeout=60)
-        try:
-            try:
-                s.sendall(b"\r\n".join(lines) + b"\r\n\r\n" + body)
-            except OSError:
-                pass
-            chunks = []
-            while True:
-                try:
-                    chunk = s.recv(65536)
-                except (socket.timeout, ConnectionResetError):
-                    break
-                if not chunk:
-                    break
-                chunks.append(chunk)
-            return b"".join(chunks)
-        finally:
-            s.close()
+        """One request. Returns the reply. A failed transport is a failed check."""
+        raw = one_shot.request_bytes(self.port, body, (token or self.token) if auth else None, extra=headers)
+        reply, failure = self.request(raw, 60.0)
+        check(failure is None, f"the exchange failed: {failure}")
+        return reply
 
-    def finish(self, timeout=60):
-        try:
-            code = self.proc.wait(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
-            self.proc.wait()
-            code = None
-        rest = self.proc.stdout.read().decode("utf-8", "replace")
-        err = self.proc.stderr.read().decode("utf-8", "replace")
-        self.proc.stdout.close()
-        self.proc.stderr.close()
-        LEAKS.append((self.token, self.line + rest + err))
-        return code, rest, err
+    def finish(self, seconds=60.0):
+        code, out, err = super().finish(seconds)
+        check(not self.echoed, one_shot.ECHOED)
+        LEAKS.append((self.token, self.line + out + err))
+        return code, out, err
 
 
 def parse(response):
-    head, _, body = (response or b"").partition(b"\r\n\r\n")
-    m = re.match(rb"HTTP/1\.[01] (\d{3}) ", head)
-    code = int(m.group(1)) if m else None
+    code, body = one_shot.parse(response)
     try:
-        data = json.loads(body.decode("utf-8", "replace")) if body else {}
+        data = json.loads(body) if body else {}
     except ValueError:
         data = {}
-    return code, body.decode("utf-8", "replace"), data
+    return code, body, data
 
 
 def tok():
@@ -263,17 +222,58 @@ def resolver_failure(data):
     return data.get("data") is None and errs[0].get("extensions", {}).get("code") == "RESOLVER"
 
 
+def refused_before_endpoint(binary, args):
+    """A preflight refusal: exit 1, not one byte of stdout and no endpoint."""
+    with Host(binary, args, tok(), refusable=True) as host:
+        code, out, err = host.finish(20)
+    return host.port is None and host.line == "" and out == "" and code == 1
+
+
 def launch(binary, case, rid, file, *extra, send=None, exits=(0,)):
-    host = Host(binary, launch_args(rid, case.store, file, *extra), tok())
-    if not check(host.port is not None, f"no announced URL for run {rid}: {host.line!r}"):
-        host.finish(5)
-        return (None, "", {}), None
-    reply = send(host) if send else host.post(mutation(rid))
-    code, out, err = host.finish()
+    with Host(binary, launch_args(rid, case.store, file, *extra), tok()) as host:
+        if not check(host.port is not None, f"no announced URL for run {rid}: {host.failure}"):
+            host.finish(5)
+            return (None, "", {}), None
+        reply = send(host) if send else host.post(mutation(rid))
+        code, out, err = host.finish()
     check(code in exits, f"run {rid}: host exit {code} {err!r}")
     check(code != 0 or err == "", f"run {rid}: host wrote to stderr {err!r}")
     check(SENTINEL not in err, f"run {rid}: host stderr leaked the source")
     return parse(reply), (code, out, err)
+
+
+def contenders(binary, args, rid, count=2):
+    """Launches every contender before any is sent to and posts to each in turn.
+    All are owned until collected, also if a later launch or a post raises.
+    Returns (parsed reply or None without an endpoint, exit status) of each."""
+    hosts = []
+    outcomes = []
+    try:
+        for _ in range(count):
+            hosts.append(Host(binary, args, tok()))
+        for host in hosts:
+            reply = parse(host.post(mutation(rid))) if check(host.port is not None, "contender without a URL") else None
+            outcomes.append((reply, host.finish()[0]))
+    finally:
+        for host in hosts:
+            host.close()
+    return outcomes
+
+
+def one_launch_one_refusal(outcomes, rid):
+    """Whether two clean contenders gave one typed launch and one resolver
+    refusal. A dead peer is neither."""
+    if len(outcomes) != 2 or any(reply is None or reply[0] != 200 or code != 0 for reply, code in outcomes):
+        return False
+
+    def typed(data):
+        got = (data.get("data") or {}).get("launchWorkflow")
+        return ("errors" not in data and isinstance(got, dict) and set(got) == {"sessionId", "revision", "waiting", "cause"}
+                and got["sessionId"] == rid and isinstance(got["revision"], str) and isinstance(got["waiting"], bool)
+                and (got["cause"] is None or isinstance(got["cause"], str)))
+
+    datas = [reply[2] for reply, _ in outcomes]
+    return sum(map(typed, datas)) == 1 and sum(map(resolver_failure, datas)) == 1
 
 
 def main(binary, suite):
@@ -347,19 +347,15 @@ def main(binary, suite):
         "missing source": launch_args("1", case.store, case.src / "absent.json"),
     }
     for label, argv in refusals.items():
-        host = Host(binary, argv, tok())
-        check(host.port is None, f"{pre}: {label}: an endpoint was announced")
-        code, out, err = host.finish(20)
-        check(code == 1 and out == "", f"{pre}: {label}: exit {code} {out!r}")
+        check(refused_before_endpoint(binary, argv), f"{pre}: {label}: not a preflight refusal")
         check(tree(case.store) == before, f"{pre}: {label}: the store changed")
     loose = case.file(PURE, "loose.json")
     loose.chmod(0o644)
-    host = Host(binary, launch_args("1", case.store, loose), tok())
-    check(host.port is None and host.finish(20)[0] == 1, f"{pre}: a group-readable source was accepted")
+    check(refused_before_endpoint(binary, launch_args("1", case.store, loose)),
+          f"{pre}: a group-readable source was accepted")
     code, out, err = cli(binary, ["workflow", "run", "--store", case.store, "--run-id", "5", pure])
     before = tree(case.store)
-    host = Host(binary, launch_args("5", case.store, pure), tok())
-    check(host.port is None and host.finish(20)[0] == 1, f"{pre}: an existing entry was accepted")
+    check(refused_before_endpoint(binary, launch_args("5", case.store, pure)), f"{pre}: an existing entry was accepted")
     check(tree(case.store) == before, f"{pre}: an existing entry changed")
 
     # ------------------------------------------------------------ requests that must not create
@@ -395,9 +391,8 @@ def main(binary, suite):
     before = tree(case.store)
     missing = ["--authorize-launch", "--claude", str(case.dir / "absent-claude"), "--workdir", str(case.wd),
                "--home", str(case.home)]
-    host = Host(binary, launch_args("1", case.store, agent, *missing), tok())
-    check(host.port is None, f"{pre}: an unready grant announced an endpoint")
-    check(host.finish(20)[0] == 1 and tree(case.store) == before, f"{pre}: an unready grant changed the store")
+    check(refused_before_endpoint(binary, launch_args("1", case.store, agent, *missing)) and tree(case.store) == before,
+          f"{pre}: an unready grant was accepted or changed the store")
 
     case = Case(suite)
     agent = case.file(AGENT)
@@ -438,29 +433,22 @@ def main(binary, suite):
 
     case = Case(suite)
     pure = case.file(PURE)
-    a = Host(binary, launch_args("1", case.store, pure), tok())
-    b = Host(binary, launch_args("1", case.store, pure), tok())
-    replies = []
-    for host in (a, b):
-        if check(host.port is not None, f"{pre}: contender without a URL"):
-            replies.append(parse(host.post(mutation("1"))))
-        host.finish()
-    won = [r for r in replies if r[0] == 200 and (r[2].get("data") or {}).get("launchWorkflow")]
-    check(len(won) == 1 and len(case.hosts()) == 1, f"{pre}: two contenders did not produce exactly one run: {replies}")
+    outcomes = contenders(binary, launch_args("1", case.store, pure), "1")
+    check(one_launch_one_refusal(outcomes, "1") and len(case.hosts()) == 1,
+          f"{pre}: two contenders did not produce exactly one run: {outcomes}")
 
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         sys.exit("usage: check.py BINARY [BINARY ...]")
     suite = RUN
-    for index, binary in enumerate(sys.argv[1:]):
-        sub = suite / f"binary{index}"
-        sub.mkdir()
-        main(binary, sub)
-    for proc in PROCS:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
+    try:
+        for index, binary in enumerate(sys.argv[1:]):
+            sub = suite / f"binary{index}"
+            sub.mkdir()
+            main(binary, sub)
+    finally:
+        one_shot.close_all()
     for secret, text in LEAKS:
         check(secret not in text, "a token appeared on a host stream")
     if FAILURES:

@@ -9,6 +9,7 @@
 package devicelocal
 
 import wd ".."
+import "../../sqlitefile"
 import "core:encoding/base64"
 import "core:mem"
 import "core:strings"
@@ -35,11 +36,28 @@ SCHEMA_DEVICES :: "CREATE TABLE devices (device_id TEXT PRIMARY KEY, secret_sha2
 @(private)
 SCHEMA_STARTS :: "CREATE TABLE device_starts (id INTEGER PRIMARY KEY AUTOINCREMENT, started_at_sec INTEGER NOT NULL)"
 
+// The only indexes of the store. Every start and listing names them, so a
+// store without them answers nothing. Ended devices stay in the table and are
+// never visited: live rows are found by status and expiry, recently used ones in
+// listing order.
+@(private)
+INDEX_STATUS :: "CREATE INDEX devices_by_status ON devices(status, expires_at_sec)"
+@(private)
+INDEX_USED :: "CREATE INDEX devices_used ON devices(created_at_sec DESC, device_id) WHERE status = 2 AND revoked = 0 AND user_name IS NOT NULL"
+
+// The two device statements of a new request: forget the expired open ones,
+// then count the live open ones.
+@(private)
+START_EXPIRE :: "DELETE FROM devices INDEXED BY devices_by_status WHERE status IN (?1, ?2) AND expires_at_sec <= ?3"
+@(private)
+START_ACTIVE :: "SELECT count(*) FROM devices INDEXED BY devices_by_status WHERE status IN (?1, ?2) AND expires_at_sec > ?3"
+
 // One open store. Fields are private.
 Store :: struct {
 	db:        rawptr,
 	policy:    wd.Policy,
 	allocator: mem.Allocator,
+	no_wait:   bool, // a change gives up at once instead of waiting for a writer
 }
 
 // The one delivery of a new device. wipe_started clears it.
@@ -82,57 +100,101 @@ attach :: proc(root: string, policy := wd.DEFAULT_POLICY, allocator := context.a
 	return open_store(root, "", false, policy, allocator)
 }
 
+// A server answers many connections on one thread, so it must not sleep on
+// another writer: from now on a contended change is Store_Unavailable at once.
+// Waiting at commit is unchanged, as a decided change is never retried.
+refuse_contention :: proc(s: ^Store) {
+	s.no_wait = true
+}
+
 close :: proc(s: ^Store) {
 	if s == nil {return}
 	if s.db != nil {_ = sqlite3_close(s.db)}
 	free(s, s.allocator)
 }
 
+when ODIN_TEST {
+	// A test changes the name around the SQLite open, and stops an upgrade
+	// between its two indexes. No product build has these.
+	@(private, thread_local)
+	before_open, after_open: proc()
+	@(private, thread_local)
+	fail_upgrade: bool
+}
+
+// The private directory held open across one SQLite open, and the database leaf
+// admitted below it.
 @(private)
-private_entry :: proc(fd: posix.FD, want: u32, single_link: bool) -> bool {
-	st: posix.stat_t
-	if posix.fstat(fd, &st) != .OK {return false}
-	mode := u32(transmute(posix._mode_t)st.st_mode)
-	if mode != want || u32(st.st_uid) != u32(posix.geteuid()) {return false}
-	return !single_link || st.st_nlink == 1
+Admitted :: struct {
+	dir:  posix.FD,
+	leaf: sqlitefile.Leaf,
+}
+
+// A directory of this user with mode 0700.
+@(private)
+private_directory :: proc(st: posix.stat_t) -> bool {
+	return u32(transmute(posix._mode_t)st.st_mode) == 0o040700 && u32(st.st_uid) == u32(posix.geteuid())
 }
 
 // The root must be a private directory of this user and the database a private
-// single link file in it. The full database path is written into path.
+// single link file in it. The database is created when create asks for it, and
+// an existing one is never opened here: closing a descriptor of ours would drop
+// the locks another connection of this process holds. The full database path is
+// written into path. The caller closes the directory when ok.
 @(private)
-check_files :: proc(root: string, create: bool, path: []u8) -> bool {
-	if len(root) < 2 || len(root) > ROOT_MAX || root[0] != '/' || strings.index_byte(root, 0) >= 0 {return false}
+admit_files :: proc(root: string, create: bool, path: []u8) -> (admitted: Admitted, ok: bool) {
+	if len(root) < 2 || len(root) > ROOT_MAX || root[0] != '/' || strings.index_byte(root, 0) >= 0 {return {}, false}
 	n := copy(path, root)
 	path[n] = 0
 	dir := posix.open(cstring(raw_data(path)), {.DIRECTORY, .NOFOLLOW, .CLOEXEC})
-	if dir < 0 {return false}
-	defer posix.close(dir)
-	if !private_entry(dir, 0o040700, false) {return false}
-	fd := posix.openat(dir, DATABASE_NAME, {.RDWR, .NOFOLLOW, .CLOEXEC, .NONBLOCK})
-	if fd < 0 {
-		if posix.errno() != .ENOENT || !create {return false}
-		fd = posix.openat(dir, DATABASE_NAME, {.RDWR, .CREAT, .EXCL, .NOFOLLOW, .CLOEXEC}, transmute(posix.mode_t)u16(0o600))
-		if fd < 0 {return false}
+	if dir < 0 {return {}, false}
+	st: posix.stat_t
+	if posix.fstat(dir, &st) != .OK || !private_directory(st) {
+		posix.close(dir)
+		return {}, false
 	}
-	// Closed before SQLite opens the path so no descriptor of ours drops its locks.
-	defer posix.close(fd)
-	if !private_entry(fd, 0o100600, true) {return false}
+	leaf, admission := sqlitefile.admit(dir, DATABASE_NAME, create)
+	if admission != .Admitted {
+		posix.close(dir)
+		return {}, false
+	}
 	n += copy(path[n:], "/" + DATABASE_NAME)
 	path[n] = 0
-	return true
+	return {dir, leaf}, true
+}
+
+// SQLite opened by path: before any SQL it must hold the admitted file, and the
+// root and the name must still lead to it.
+@(private)
+holds_admitted :: proc(db: rawptr, root: string, admitted: Admitted) -> bool {
+	if !sqlitefile.opened_file_is(db, admitted.leaf.device, admitted.leaf.inode) {return false}
+	name: [ROOT_MAX + 1]u8
+	copy(name[:ROOT_MAX], root)
+	held, named, st: posix.stat_t
+	if posix.fstat(admitted.dir, &held) != .OK || posix.lstat(cstring(&name[0]), &named) != .OK {return false}
+	if !private_directory(named) || named.st_dev != held.st_dev || named.st_ino != held.st_ino {return false}
+	if posix.fstatat(admitted.dir, DATABASE_NAME, &st, {.SYMLINK_NOFOLLOW}) != .OK || !sqlitefile.private_file(st) {
+		return false
+	}
+	return sqlitefile.Leaf{u64(st.st_dev), u64(st.st_ino)} == admitted.leaf
 }
 
 @(private)
 open_store :: proc(root, origin: string, create: bool, policy: wd.Policy, allocator: mem.Allocator) -> (^Store, wd.Error) {
 	if !wd.policy_valid(policy) {return nil, .Store_Unavailable}
 	path: [ROOT_MAX + len(DATABASE_NAME) + 2]u8
-	if !check_files(root, create, path[:]) {return nil, .Store_Unavailable}
+	admitted, ok := admit_files(root, create, path[:])
+	if !ok {return nil, .Store_Unavailable}
+	defer posix.close(admitted.dir)
 	s, err := new(Store, allocator)
 	if err != nil {return nil, .Store_Unavailable}
 	s.allocator, s.policy = allocator, policy
 	ready := false
 	defer if !ready {close(s)}
-	if sqlite3_open_v2(cstring(raw_data(path[:])), &s.db, SQLITE_OPEN_READWRITE, nil) != SQLITE_OK {return nil, .Store_Unavailable}
+	when ODIN_TEST {if before_open != nil {before_open()}}
+	rc := sqlite3_open_v2(cstring(raw_data(path[:])), &s.db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_NOFOLLOW, sqlitefile.VFS)
+	when ODIN_TEST {if after_open != nil {after_open()}}
+	if rc != SQLITE_OK || !holds_admitted(s.db, root, admitted) {return nil, .Store_Unavailable}
 	if !harden(s.db) || !prepare_schema(s.db, origin, create) {return nil, .Store_Unavailable}
 	ready = true
 	return s, .None
@@ -154,7 +216,22 @@ harden :: proc(db: rawptr) -> bool {
 	return exec(db, "PRAGMA trusted_schema=OFF") && exec(db, "PRAGMA synchronous=FULL") && exec(db, "PRAGMA fullfsync=ON")
 }
 
-// Create the schema in an empty database or check the exact existing one.
+// The one metadata row must hold a TEXT origin of 1 to ORIGIN_MAX bytes, equal
+// to origin when the caller expects one. Nothing is written.
+@(private)
+pinned :: proc(db: rawptr, origin: string) -> bool {
+	stmt := prepare(db, "SELECT origin FROM device_meta WHERE id=1", nil) or_return
+	defer finish(stmt)
+	if sqlite3_step(stmt) != SQLITE_ROW {return false}
+	stored: [ORIGIN_MAX]u8
+	length := column_copy(stmt, 0, SQLITE_TEXT, stored[:]) or_return
+	if length == 0 || sqlite3_step(stmt) != SQLITE_DONE {return false}
+	return origin == "" || string(stored[:length]) == origin
+}
+
+// Create the schema in an empty database or check the exact existing one. A
+// pinned store made before the indexes gains both in the same transaction; a
+// missing or damaged pin, any other object, definition or partial set refuses it.
 @(private)
 prepare_schema :: proc(db: rawptr, origin: string, create: bool) -> (ok: bool) {
 	exec(db, "BEGIN IMMEDIATE") or_return
@@ -177,21 +254,41 @@ prepare_schema :: proc(db: rawptr, origin: string, create: bool) -> (ok: bool) {
 	if application != APPLICATION_ID || version != SCHEMA_VERSION {return false}
 	exact := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='table' AND sql IN (?1, ?2, ?3)",
 		string(SCHEMA_META), string(SCHEMA_DEVICES), string(SCHEMA_STARTS)) or_return
-	others := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='index' AND sql IS NOT NULL) OR (type='table' AND name NOT IN ('device_meta','devices','device_starts','sqlite_sequence'))") or_return
+	others := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type IN ('trigger','view') OR (type='index' AND sql IS NOT NULL AND sql NOT IN (?1, ?2)) OR (type='table' AND name NOT IN ('device_meta','devices','device_starts','sqlite_sequence'))",
+		string(INDEX_STATUS), string(INDEX_USED)) or_return
 	if exact != 3 || others != 0 {return false}
-	if origin != "" {
-		matching := scalar(db, "SELECT count(*) FROM device_meta WHERE id=1 AND origin=?1", origin) or_return
-		if matching != 1 {return false}
+	pinned(db, origin) or_return
+	indexed := scalar(db, "SELECT count(*) FROM sqlite_master WHERE type='index' AND sql IN (?1, ?2)", string(INDEX_STATUS), string(INDEX_USED)) or_return
+	switch indexed {
+	case 0:
+		exec(db, INDEX_STATUS) or_return
+		when ODIN_TEST {if fail_upgrade {return false}}
+		exec(db, INDEX_USED) or_return
+	case 2:
+	case:
+		return false
 	}
 	exec(db, "COMMIT") or_return
 	return true
+}
+
+// BEGIN IMMEDIATE under the store's waiting policy. The normal busy timeout is
+// back before anything else runs, or the transaction is given up.
+@(private)
+take_writer :: proc(s: ^Store) -> bool {
+	if !s.no_wait {return exec(s.db, "BEGIN IMMEDIATE")}
+	if sqlite3_busy_timeout(s.db, 0) != SQLITE_OK {return false}
+	taken := exec(s.db, "BEGIN IMMEDIATE")
+	restored := sqlite3_busy_timeout(s.db, BUSY_TIMEOUT_MS) == SQLITE_OK
+	if taken && !restored {rollback(s)}
+	return taken && restored
 }
 
 // Start one write transaction and advance the clock watermark. A clock behind
 // the watermark is refused and nothing changes.
 @(private)
 begin :: proc(s: ^Store, now: i64) -> (at: i64, ok: bool) {
-	if s == nil || s.db == nil || !exec(s.db, "BEGIN IMMEDIATE") {return 0, false}
+	if s == nil || s.db == nil || !take_writer(s) {return 0, false}
 	current := now
 	if now == CLOCK_NOW {current = time.time_to_unix(time.now())}
 	last, found := scalar(s.db, "SELECT last_now_sec FROM device_meta WHERE id=1")
@@ -320,11 +417,11 @@ start :: proc(s: ^Store, now: i64) -> (started: Started, err: wd.Error) {
 	at, begun := begin(s, now)
 	if !begun {return {}, .Store_Unavailable}
 	p := s.policy
-	if !exec(s.db, "DELETE FROM devices WHERE status IN (?1, ?2) AND expires_at_sec <= ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), at) ||
+	if !exec(s.db, START_EXPIRE, i64(wd.Status.Pending), i64(wd.Status.Authorized), at) ||
 	   !exec(s.db, "DELETE FROM device_starts WHERE started_at_sec <= ?1", at - p.rate_window_seconds) {
 		return {}, abort(s)
 	}
-	active, counted := scalar(s.db, "SELECT count(*) FROM devices WHERE status IN (?1, ?2) AND expires_at_sec > ?3", i64(wd.Status.Pending), i64(wd.Status.Authorized), at)
+	active, counted := scalar(s.db, START_ACTIVE, i64(wd.Status.Pending), i64(wd.Status.Authorized), at)
 	recent, rated := scalar(s.db, "SELECT count(*) FROM device_starts")
 	if !counted || !rated {return {}, abort(s)}
 	decided := wd.decide_start(p, int(active), int(recent), at)

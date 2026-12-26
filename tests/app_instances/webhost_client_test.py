@@ -15,7 +15,7 @@ import webhost_client as client
 
 
 class Runner:
-    def __init__(self, summary="Finished 4 tests in 1ms. All tests were successful.\n", code=0, out=""):
+    def __init__(self, summary="Finished 5 tests in 1ms. All tests were successful.\n", code=0, out=""):
         self.calls, self.summary, self.code, self.out = [], summary, code, out
 
     def __call__(self, command, **options):
@@ -54,32 +54,33 @@ class Client(unittest.TestCase):
         self.assertIn("-o:none", build)
         self.assertFalse([word for word in build if "ODIN_TEST_NAMES" in word])
         self.assertEqual(start[1:], ["-tests:webhost.workers_client_requests,webhost.workers_client_bootstrap,"
-                                     "webhost.workers_client_snapshot,webhost.workers_client_faults"])
+                                     "webhost.workers_client_snapshot,webhost.workers_client_faults,"
+                                     "webhost.workers_client_bound_send"])
         self.assertEqual(Path(build[-1].removeprefix("-out:")).name, Path(start[0]).name)
 
     def test_refusals(self):
         for what, summary, code in (
                 ("a missing name", 'No test found for the name: "webhost.workers_client_faults"\n'
-                                   "Finished 3 tests in 1ms. All tests were successful.\n", 0),
+                                   "Finished 4 tests in 1ms. All tests were successful.\n", 0),
                 ("nothing selected", "No tests to run.\n", 0),
                 ("the whole suite", "Finished 90 tests in 1ms. All tests were successful.\n", 0),
-                ("a nonzero exit", "Finished 4 tests in 1ms. All tests were successful.\n", 1),
-                ("a failure", "Finished 4 tests in 1ms. 1 test failed.\n - webhost.workers_client_faults\tx\n", 1)):
+                ("a nonzero exit", "Finished 5 tests in 1ms. All tests were successful.\n", 1),
+                ("a failure", "Finished 5 tests in 1ms. 1 test failed.\n - webhost.workers_client_faults\tx\n", 1)):
             with self.subTest(what), self.assertRaises(AssertionError):
                 check(Runner(summary, code))
 
     def test_a_report_on_stdout(self):
-        check(Runner("[INFO ] --- note\n", out="Finished 4 tests in 1ms. All tests were successful.\n"))
+        check(Runner("[INFO ] --- note\n", out="Finished 5 tests in 1ms. All tests were successful.\n"))
 
     def test_a_failure_row_beside_success_is_refused(self):
-        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
+        clean = "Finished 5 tests in 1ms. All tests were successful.\n"
         row = " - webhost.workers_client_faults\tx\n"
         for out, err in ((clean, row), (row, clean)):
             with self.subTest(first=out[:20]), self.assertRaises(AssertionError):
                 check(Runner(err, 0, out))
 
     def test_a_failure_row_before_success_is_refused(self):
-        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
+        clean = "Finished 5 tests in 1ms. All tests were successful.\n"
         row = " - webhost.workers_client_faults\tx\n"
         for out, err in ((row + clean, ""), ("", row + clean)):
             with self.subTest(first=out[:20]), self.assertRaises(AssertionError):
@@ -87,11 +88,11 @@ class Client(unittest.TestCase):
         check(Runner("[INFO ] --- - webhost.note\tx\n" + clean))
 
     def test_records_split_between_the_streams_are_refused(self):
-        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
+        clean = "Finished 5 tests in 1ms. All tests were successful.\n"
         for what, out, err, code in (
                 ("a split summary", clean[:25], clean[25:], 0),
                 ("a summary without its LF", "", clean[:-1], 0),
-                ("a failure row on the other stream", "Finished 4 tests in 1ms. 1 test failed.\n",
+                ("a failure row on the other stream", "Finished 5 tests in 1ms. 1 test failed.\n",
                  " - webhost.workers_client_faults\tx\n", 1)):
             with self.subTest(what), self.assertRaises(AssertionError):
                 check(Runner(err, code, out))
@@ -104,8 +105,8 @@ class Client(unittest.TestCase):
         self.assertFalse({"text", "encoding", "errors", "universal_newlines"} & set(options))
 
     def test_a_carriage_return_ends_no_line(self):
-        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
-        failed = "Finished 4 tests in 1ms. 1 test failed.\n"
+        clean = "Finished 5 tests in 1ms. All tests were successful.\n"
+        failed = "Finished 5 tests in 1ms. 1 test failed.\n"
         row = " - webhost.workers_client_faults\tx\n"
         for what, out, err, code in (
                 ("a summary ended by CR", "", clean[:-1] + "\r", 0),
@@ -120,8 +121,8 @@ class Client(unittest.TestCase):
                 check(Runner(err, code, out))
 
     def test_no_summary_hides_behind_a_carriage_return(self):
-        clean = "Finished 4 tests in 1ms. All tests were successful.\n"
-        failed = "Finished 4 tests in 1ms. 1 test failed.\n"
+        clean = "Finished 5 tests in 1ms. All tests were successful.\n"
+        failed = "Finished 5 tests in 1ms. 1 test failed.\n"
         row = " - webhost.workers_client_faults\tx\n"
         for what, out, err, code in (
                 ("a failure on stdout", "note\r" + failed, clean, 0),

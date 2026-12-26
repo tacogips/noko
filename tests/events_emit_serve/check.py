@@ -16,7 +16,6 @@ import os
 from pathlib import Path
 import re
 import secrets
-import select
 import shutil
 import signal
 import subprocess
@@ -30,6 +29,8 @@ sys.path.insert(0, str(ROOT / "scripts"))
 from noko_simulation import run_dir, simulation_dir  # noqa: E402
 sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 import check_modes  # noqa: E402
+sys.path.append(str(ROOT / "tests"))
+import owned  # noqa: E402
 
 if not os.environ.get("RAVEN_RUN_DIR"):
     sys.exit("run through .raven/raven builds run so RAVEN_RUN_DIR names private scratch")
@@ -254,13 +255,15 @@ class Server:
     def __init__(self, fx, *args, stdin=subprocess.DEVNULL):
         self.process = subprocess.Popen([fx.binary, "events", "serve", *args], cwd=fx.project, env=fx.env,
                                         stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        ready, _, _ = select.select([self.process.stderr], [], [], 60)
-        assert ready, "the listener did not become ready"
-        line = self.process.stderr.readline()
-        info = json.loads(line)
-        assert info["ready"] is True and info["host"] == "127.0.0.1", info
-        assert re.fullmatch("[0-9a-f]{64}", info["probe_token"]), info
-        self.port, self.token = info["port"], info["probe_token"]
+        owned.reap_at_exit(self.process)
+
+        def ready(process):
+            info = json.loads(owned.read_line(process.stderr, 60))
+            assert info["ready"] is True and info["host"] == "127.0.0.1", info
+            assert re.fullmatch("[0-9a-f]{64}", info["probe_token"]), info
+            self.port, self.token = info["port"], info["probe_token"]
+
+        owned.started(self.process, ready)
 
     def request(self, method, path, body=None, token=None, headers=None):
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
@@ -283,9 +286,7 @@ class Server:
         return err
 
     def close(self):
-        if self.process.poll() is None:
-            self.process.kill()
-            self.process.wait()
+        owned.reap([self.process], grace=0.0)
 
 
 def serve_fixtures(binary):

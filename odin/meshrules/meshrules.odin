@@ -185,6 +185,7 @@ Refusal :: enum u8 {
 	Peer_Id_Conflict,
 	Binding_Conflict,
 	Not_Enrolled,
+	Active_Work,
 }
 
 Init_Facts :: struct {
@@ -192,6 +193,7 @@ Init_Facts :: struct {
 	same_role: bool,
 	same_env:  bool,
 	reset:     bool,
+	active:    bool, // a sub task is neither pending nor ended
 }
 
 Init_Verdict :: struct {
@@ -200,6 +202,10 @@ Init_Verdict :: struct {
 }
 
 decide_init :: proc(f: Init_Facts) -> Init_Verdict {
+	// A claimed task may have a running agent; a reset would forget it.
+	if f.reset && f.active {
+		return {refusal = .Active_Work}
+	}
 	if f.exists && !f.reset {
 		if !f.same_role {
 			return {refusal = .Role_Change}

@@ -21,7 +21,7 @@ import "core:sys/posix"
 import "core:time"
 import "core:unicode/utf8"
 
-@(private = "file")
+@(private)
 LEASE_NAME :: "noko-specialist"
 @(private = "file")
 LEASE_TTL_SECONDS :: 5
@@ -44,11 +44,31 @@ MATRIX_FIELDS_REASON :: "Matrix transport requires accountId, localUserId, and r
 ANSWER_BYTES :: 8192
 @(private = "file")
 MESSAGE_REFUSED :: "the message is blank, or longer than 4096 bytes"
+@(private)
+OUT_OF_MEMORY :: "out of memory"
+@(private)
+ROOTS_UNKNOWN :: "cannot check the state root against the workflow catalog"
+@(private)
+GRANT_UNKNOWN :: "cannot check the launch grant path"
 
 @(private)
 Spec_Context :: struct {
 	command:       ^cli.Command,
 	cwd, job_root: string,
+	// lifetime: nil in every command. A test owns the pointee and keeps it alive
+	// while a call that was given this context runs.
+	specialist_test_hooks: ^Spec_Faults,
+}
+
+// Test seams of a preflight and a run. A nil member keeps the production step.
+// lifetime: the owner of the hooks owns the data of plans and whatever a hook
+// reads. No step keeps a hook or an argument of one after the call returns.
+@(private)
+Spec_Faults :: struct {
+	plans:        mem.Allocator, // compiles the plans of a preflight
+	before_claim: proc(dispatch_id: string),
+	cancel_read:  host.Cancel_Read, // the reads of the settlement only
+	settle:       proc(store: ^host.Store, limit: i64) -> (i64, host.Status), // after the jobs of a pass
 }
 
 // A compiled, admitted workflow and the grant that may run it.
@@ -138,11 +158,34 @@ spec_directory :: proc(path: string) -> bool {
 	return posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) == .OK && posix.S_ISDIR(st.st_mode)
 }
 
+// What a path check proved. The zero value proves nothing and is no refusal
+// of the path either.
 @(private = "file")
-spec_real_path :: proc(path: string) -> (string, bool) {
+Spec_Path :: enum u8 {
+	Uncertain,
+	Real,
+	Invalid,
+	Out_Of_Memory,
+}
+
+// Whether a failed path call says that the path is bad. Any other failure says
+// nothing about it.
+@(private = "file")
+spec_path_failure :: proc(code: posix.Errno) -> Spec_Path {
+	if job_missing(code) || code == .ELOOP || code == .ENAMETOOLONG {return .Invalid}
+	return .Out_Of_Memory if code == .ENOMEM else .Uncertain
+}
+
+// The real path, from the scratch allocator of the probe. Empty unless Real.
+@(private = "file")
+spec_real_path :: proc(path: string, probe: Job_Probe) -> (string, Spec_Path) {
+	name, unnamed := strings.clone_to_cstring(path, probe.scratch)
+	if unnamed != nil {return "", .Out_Of_Memory}
 	resolved: [posix.PATH_MAX]u8
-	if posix.realpath(strings.clone_to_cstring(path, context.temp_allocator), raw_data(resolved[:])) == nil {return "", false}
-	return strings.clone(string(cstring(raw_data(resolved[:]))), context.temp_allocator), true
+	if code := probe.resolve(name, &resolved); code != .NONE {return "", spec_path_failure(code)}
+	real, failed := strings.clone(string(cstring(raw_data(resolved[:]))), probe.scratch)
+	if failed != nil {return "", .Out_Of_Memory}
+	return real, .Real
 }
 
 @(private)
@@ -152,22 +195,41 @@ spec_joined :: proc(base, path: string) -> string {
 }
 
 // Grant paths are real, caller owned, private and apart from every work tree.
+// fatal means that this could not be decided. Reasons are static.
 @(private = "file")
-spec_private_path :: proc(path: string, directory: bool, apart: []string) -> bool {
-	real, resolved := spec_real_path(path)
-	if !resolved || real != path {return false}
+spec_private_path :: proc(path: string, directory: bool, apart: []string) -> (reason: string, fatal: bool) {
+	UNSAFE :: "unsafe launch grant path"
+	probe := job_probe()
+	real, found := spec_real_path(path, probe)
 	st: posix.stat_t
-	if posix.stat(strings.clone_to_cstring(path, context.temp_allocator), &st) != .OK || st.st_uid != posix.geteuid() {return false}
+	if found == .Real {
+		if real != path {return UNSAFE, false}
+		name, unnamed := strings.clone_to_cstring(path, probe.scratch)
+		if unnamed != nil {return OUT_OF_MEMORY, true}
+		if code := probe.stat(name, &st); code != .NONE {found = spec_path_failure(code)}
+	}
+	switch found {
+	case .Real:
+	case .Invalid: return UNSAFE, false
+	case .Uncertain: return GRANT_UNKNOWN, true
+	case .Out_Of_Memory: return OUT_OF_MEMORY, true
+	}
+	if st.st_uid != posix.geteuid() {return UNSAFE, false}
 	mode := transmute(u16)st.st_mode
 	if directory {
-		if !posix.S_ISDIR(st.st_mode) || mode & 0o777 != 0o700 {return false}
+		if !posix.S_ISDIR(st.st_mode) || mode & 0o777 != 0o700 {return UNSAFE, false}
 	} else if !posix.S_ISREG(st.st_mode) || mode & 0o022 != 0 {
-		return false
+		return UNSAFE, false
 	}
 	for tree in apart {
-		if !job_roots_apart(path, tree) {return false}
+		switch job_roots_apart(path, tree) {
+		case .Apart:
+		case .Overlaps: return UNSAFE, false
+		case .Unknown: return ROOTS_UNKNOWN, true
+		case .Out_Of_Memory: return OUT_OF_MEMORY, true
+		}
 	}
-	return true
+	return "", false
 }
 
 // The grant comes from the command line alone.
@@ -216,28 +278,29 @@ spec_payload_workflow :: proc(payload, fallback: string) -> (workflow: string, r
 }
 
 // Everything a launch needs is checked here, before the first write. The
-// caller releases the plan.
+// caller releases the plan. fatal means that memory ran out or a path could not
+// be checked, which says nothing about the job. The reason is then static.
 @(private)
-spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: string) -> (out: Spec_Prepared, reason: string) {
+spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
 	config_root, store_root, workflow: string
 	if start.has_binding {
 		config_root, store_root, workflow = start.binding.config_root, start.binding.store_root, start.binding.workflow
 		// The binding wins over the payload, but variables must still be an object.
 		if variables, found := cli.json_member(start.payload, "variables"); found && !strings.has_prefix(variables, "{") {
-			return {}, "variables must be an object"
+			return {}, "variables must be an object", false
 		}
 	} else {
 		workflow, reason = spec_payload_workflow(start.payload, fallback)
-		if reason != "" {return {}, reason}
+		if reason != "" {return {}, reason, false}
 		catalog_value := ctx.command.values[.Catalog_Root] if .Catalog_Root in ctx.command.present else "state"
-		store_ok, config_ok: bool
-		store_root, store_ok = sc.resolve_path(ctx.cwd, catalog_value, context.temp_allocator)
-		config_root, config_ok = sc.resolve_path(ctx.cwd, ".noko/config", context.temp_allocator)
-		if !store_ok || !config_ok {return {}, "unsafe catalog path"}
+		scratch := job_probe().scratch
+		store_found, config_found: sc.Path_Result
+		store_root, store_found = sc.resolve_path_checked(ctx.cwd, catalog_value, scratch)
+		config_root, config_found = sc.resolve_path_checked(ctx.cwd, ".noko/config", scratch)
+		if store_found == .Out_Of_Memory || config_found == .Out_Of_Memory {return {}, OUT_OF_MEMORY, true}
+		if store_found != .Ok || config_found != .Ok {return {}, "unsafe catalog path", false}
 	}
-	if !job_roots_apart(ctx.job_root, store_root) || !job_roots_apart(ctx.job_root, config_root) {
-		return {}, "state root overlaps the workflow catalog"
-	}
+	if why, broken := job_roots_reason(ctx.job_root, {store_root, config_root}); why != "" {return {}, why, broken}
 	// An unbound job may carry the message of a transport. A literal node that is
 	// exactly {{message}} receives it.
 	message: Job_Message
@@ -250,39 +313,46 @@ spec_prepare :: proc(ctx: ^Spec_Context, start: ^host.Dispatch_Start, fallback: 
 			}
 		}
 	}
-	admitted, ok := job_admit_workflow(config_root, store_root, workflow, &out.plan, wanted)
-	if !ok {return {}, MESSAGE_REFUSED if message.refused else "workflow selection failed"}
+	plans := context.allocator
+	if ctx.specialist_test_hooks != nil && ctx.specialist_test_hooks.plans.procedure != nil {plans = ctx.specialist_test_hooks.plans}
+	admitted, admission := job_admit_workflow(config_root, store_root, workflow, &out.plan, wanted, plans)
+	if admission == .Out_Of_Memory {return {}, OUT_OF_MEMORY, true}
+	if admission != .Admitted {return {}, MESSAGE_REFUSED if message.refused else "workflow selection failed", false}
 	bound := start.binding
 	if start.has_binding && (admitted.authority != bound.authority || admitted.revision != bound.revision || admitted.instance != bound.instance) {
 		flowrun.plan_release(&out.plan)
-		return {}, "workflow selection failed"
+		return {}, "workflow selection failed", false
 	}
-	reason = spec_authorize(ctx, &out, config_root, store_root)
-	if reason != "" {flowrun.plan_release(&out.plan)}
-	return out, reason
+	reason, fatal = spec_authorize(ctx, &out, config_root, store_root)
+	if reason != "" {
+		flowrun.plan_release(&out.plan)
+		return {}, reason, fatal
+	}
+	return out, "", false
 }
 
 @(private = "file")
-spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, store_root: string) -> string {
+spec_authorize :: proc(ctx: ^Spec_Context, out: ^Spec_Prepared, config_root, store_root: string) -> (reason: string, fatal: bool) {
 	if ctx.command.route == .None {
-		return "" if out.plan.agents == 0 else "specialist workflow requires --authorize-launch"
+		return "" if out.plan.agents == 0 else "specialist workflow requires --authorize-launch", false
 	}
 	grant, built := spec_grant(ctx)
-	if !built {return "launch grant refused"}
+	if !built {return "launch grant refused", false}
 	apart := [4]string{ctx.cwd, config_root, store_root, ctx.job_root}
-	if !spec_private_path(grant.executable, false, apart[:]) || !spec_private_path(grant.home, true, apart[:]) {
-		return "unsafe launch grant path"
-	}
-	if !flowrun.grant_valid(&grant) {return "launch grant refused"}
+	if reason, fatal = spec_private_path(grant.executable, false, apart[:]); reason != "" {return}
+	if reason, fatal = spec_private_path(grant.home, true, apart[:]); reason != "" {return}
+	if !flowrun.grant_valid(&grant) {return "launch grant refused", false}
 	if grant.standalone.active && out.plan.agents > 0 {
 		nodes := make([dynamic]string, context.temp_allocator)
 		for step in 0 ..< out.plan.n_steps {
-			if flowrun.plan_node_kind(out.plan, u32(step)) == .Agent {append(&nodes, flowrun.plan_node_id(out.plan, u32(step)))}
+			if flowrun.plan_node_kind(out.plan, u32(step)) != .Agent {continue}
+			// A shortened list would admit a node that was never checked.
+			if _, failed := append(&nodes, flowrun.plan_node_id(out.plan, u32(step))); failed != nil {return OUT_OF_MEMORY, true}
 		}
-		if !flowrun.standalone_admit(&grant, nodes[:]) {return "launch grant refused"}
+		if !flowrun.standalone_admit(&grant, nodes[:]) {return "launch grant refused", false}
 	}
 	out.grant, out.has_grant = grant, true
-	return ""
+	return "", false
 }
 
 // What is posted of a result: nothing for blank or binary text, else at most
@@ -312,10 +382,22 @@ Spec_End :: enum {
 @(private)
 spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dispatch_id: string, prepared: ^Spec_Prepared) -> (task_id: string, end: Spec_End, reason: string) {
 	lock, held := host.hold_run(ctx.job_root, dispatch_id)
-	if !held {return "", .Refused, "dispatch is already running"}
+	switch held {
+	case .Unusable:
+		return "", .Refused, "unsafe run lock"
+	case .Live:
+		return "", .Refused, "dispatch is already running"
+	case .Held:
+	}
 	defer host.release_run(&lock)
-	started, status := host.start_dispatch(store, dispatch_id)
-	if status != .Ok {return "", .Broken if status == .Store_Failed else .Refused, job_status_text(status)}
+	claim: host.Lease_Claim
+	if lease != nil {claim = {LEASE_NAME, lease.holder, lease.generation}}
+	if ctx.specialist_test_hooks != nil && ctx.specialist_test_hooks.before_claim != nil {ctx.specialist_test_hooks.before_claim(dispatch_id)}
+	started, status := host.start_dispatch(store, dispatch_id, claim)
+	if status != .Ok {
+		lost := status == .Store_Failed || status == .Lease_Held
+		return "", .Broken if lost else .Refused, job_status_text(status)
+	}
 	task_id = started.task_id
 
 	runner := Spec_Runner {
@@ -348,36 +430,34 @@ spec_run :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, dis
 	result := flowrun.run(prepared.plan, config, callbacks, context.allocator)
 	defer flowrun.run_result_release(&result)
 
-	requested, read := host.is_cancel_requested(store, task_id)
-	succeeded := result.code == .None && !runner.store_lost && read == .Ok
-	if !requested {
-		answer := spec_answer(flowrun.result_bytes(&result)) if succeeded else ""
-		status = host.finish_dispatch(store, dispatch_id, task_id, started.running_version, succeeded, answer)
-		if status != .Ok {
-			// A cancel may commit between the last read and the finish.
-			requested, read = host.is_cancel_requested(store, task_id)
-			if !requested {
-				broken := runner.store_lost || status == .Store_Failed
-				return task_id, .Broken if broken else .Failed, job_status_text(status)
-			}
-		}
+	succeeded := result.code == .None && !runner.store_lost
+	settled := host.Run_Result {
+		dispatch_id     = dispatch_id,
+		task_id         = task_id,
+		running_version = started.running_version,
+		succeeded       = succeeded,
+		store_lost      = runner.store_lost,
+		answer          = spec_answer(flowrun.result_bytes(&result)) if succeeded else "",
 	}
-	if requested {
-		if fenced := host.fence_cancelled_dispatch(store, dispatch_id, task_id); fenced != .Ok {
-			broken := runner.store_lost || fenced == .Store_Failed
-			return task_id, .Broken if broken else .Failed, job_status_text(fenced)
-		}
-		return task_id, .Broken if runner.store_lost else .Cancelled, CANCELLED_REASON
-	}
-	if !succeeded {
-		text := fmt.tprintf("specialist workflow did not complete: %s", flowrun.code_text(result.code))
-		return task_id, .Broken if runner.store_lost else .Failed, text
+	read: host.Cancel_Read = host.is_cancel_requested
+	if ctx.specialist_test_hooks != nil && ctx.specialist_test_hooks.cancel_read != nil {read = ctx.specialist_test_hooks.cancel_read}
+	ended, recorded := host.settle_run(store, settled, read)
+	if recorded != .Ok {reason = job_status_text(recorded)}
+	switch ended {
+	case .Broken:
+		return task_id, .Broken, reason if reason != "" else job_status_text(.Store_Failed)
+	case .Cancelled:
+		return task_id, .Cancelled, CANCELLED_REASON
+	case .Failed:
+		if reason == "" {reason = fmt.tprintf("specialist workflow did not complete: %s", flowrun.code_text(result.code))}
+		return task_id, .Failed, reason
+	case .Completed:
 	}
 	return task_id, .Completed, ""
 }
 
 specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
-	ctx := Spec_Context{command, cwd, job_root}
+	ctx := Spec_Context{command = command, cwd = cwd, job_root = job_root}
 	if !spec_directory(cwd) {return job_error("working directory does not exist")}
 	prepared: Spec_Prepared
 	defer flowrun.plan_release(&prepared.plan)
@@ -389,7 +469,7 @@ specialist_execute :: proc(command: ^cli.Command, cwd, job_root: string) -> int 
 		preview, read := host.dispatch_preview(&reader, command.id)
 		if read != .Ok {return job_error(job_status_text(read))}
 		reason: string
-		prepared, reason = spec_prepare(&ctx, &preview, "")
+		prepared, reason, _ = spec_prepare(&ctx, &preview, "")
 		if reason != "" {return job_error(reason)}
 	}
 	store, status := host.open_store(job_root, .Write, catalog_directory)
@@ -548,11 +628,12 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 		if !numeric || limit < 1 || limit > SERVE_LIMIT_MAX {return "invalid --limit"}
 		out.limit = int(limit)
 	}
-	path, resolved := spec_real_path(spec_joined(ctx.cwd, command.values[.Mock_Scenario]))
-	if !resolved {return "cannot read mock scenario"}
+	path, found := spec_real_path(spec_joined(ctx.cwd, command.values[.Mock_Scenario]), job_probe())
+	if found != .Real {return "cannot read mock scenario"}
 	text, read_text := job_read_config(path)
 	if !read_text {return "cannot read mock scenario"}
 	if refused := spec_scenario_decode(text, path, out); refused != "" {return refused}
+	if out.cursor_key == "" {return "cannot read mock scenario"}
 	if .Cursor in command.present {
 		out.cursor, out.has_cursor = command.values[.Cursor], true
 	} else {
@@ -579,7 +660,7 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 	out.count = min(out.limit, len(out.events) - out.first)
 	for event in out.events[out.first:][:out.count] {
 		start := host.Dispatch_Start{task_id = event.task_id, payload = event.payload}
-		prepared, reason := spec_prepare(ctx, &start, command.values[.Mock_Workflow])
+		prepared, reason, _ := spec_prepare(ctx, &start, command.values[.Mock_Workflow])
 		if reason != "" {return reason}
 		flowrun.plan_release(&prepared.plan)
 	}
@@ -594,36 +675,39 @@ Spec_Work :: struct {
 	prepared:    Spec_Prepared,
 }
 
-// Preflights one dispatch: a plan that the caller now owns, a refusal of this
-// job alone, or a failure that ends the preflight. ctx is borrowed for the call.
+// Prepares one queued job. An empty reason means that out holds a plan that the
+// caller releases. fatal means that the store or memory failed, not that the job
+// is bad.
 @(private)
-Spec_Preflight :: #type proc(ctx: rawptr, dispatch_id: string) -> (prepared: Spec_Prepared, refused, failed: string)
+Spec_Preflight :: proc(data: rawptr, id: string) -> (out: Spec_Prepared, reason: string, fatal: bool)
 
-// Collects one plan per id. The slot is reserved before the plan is compiled,
-// so a prepared plan always gets an owner. With skip a refused job is left out
-// and the first refusal is reported; without it the first one ends the
-// preflight. complete is false when ids were left unvisited, and the list must
-// then not be executed.
+// Room for every job is made once, before the first is prepared, so that every
+// prepared plan has an owner. skip leaves out a refused job and returns the first
+// such reason at the end. A fatal reason ends the preflight in either mode: nothing may be
+// dispatched from a partial list.
 @(private)
-spec_collect_work :: proc(ids: []string, work: ^[dynamic]Spec_Work, skip: bool, ctx: rawptr, preflight: Spec_Preflight) -> (reason: string, complete: bool) {
+spec_collect :: proc(ids: []string, work: ^[dynamic]Spec_Work, skip: bool, data: rawptr, preflight: Spec_Preflight) -> (reason: string, fatal: bool) {
+	refused := ""
+	if len(ids) > max(int) - len(work) || reserve(work, len(work) + len(ids)) != nil {return OUT_OF_MEMORY, true}
 	for id in ids {
-		if len(work) == cap(work) && reserve(work, max(8, 2 * cap(work))) != nil {return "out of memory", false}
-		prepared, refused, failed := preflight(ctx, id)
-		if failed != "" {return failed, false}
-		if refused != "" {
-			if !skip {return refused, false}
-			if reason == "" {reason = refused}
+		prepared, why, broken := preflight(data, id)
+		if broken {return why, true}
+		if why != "" {
+			if !skip {return why, false}
+			if refused == "" {refused = why}
 			continue
 		}
 		added, error := append(work, Spec_Work{id, prepared})
 		if added != 1 || error != nil {
 			flowrun.plan_release(&prepared.plan)
-			return "out of memory", false
+			return OUT_OF_MEMORY, true
 		}
 	}
-	return reason, true
+	return refused, false
 }
 
+// lifetime: spec_queued_work owns both pointees. spec_collect hands the queue
+// to the preflight during that call only.
 @(private = "file")
 Spec_Queue :: struct {
 	ctx:    ^Spec_Context,
@@ -631,51 +715,83 @@ Spec_Queue :: struct {
 }
 
 @(private = "file")
-spec_queue_preflight :: proc(ctx: rawptr, dispatch_id: string) -> (prepared: Spec_Prepared, refused, failed: string) {
-	queue := (^Spec_Queue)(ctx)
-	preview, read := host.dispatch_preview(queue.reader, dispatch_id)
-	if read != .Ok {return {}, "", job_status_text(read)}
-	prepared, refused = spec_prepare(queue.ctx, &preview, "")
-	return
+spec_queued_preflight :: proc(data: rawptr, id: string) -> (out: Spec_Prepared, reason: string, fatal: bool) {
+	queue := (^Spec_Queue)(data)
+	preview, read := host.dispatch_preview(queue.reader, id)
+	if read != .Ok {return {}, job_status_text(read), true}
+	return spec_prepare(queue.ctx, &preview, "")
 }
 
-@(private = "file")
-spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work, skip := false) -> (reason: string, complete: bool) {
+@(private)
+spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work, skip := false) -> (reason: string, fatal: bool) {
 	reader, status := host.open_store(ctx.job_root, .Read, catalog_directory)
-	if status == .Absent {return "", true}
-	if status != .Ok {return job_status_text(status), false}
+	if status == .Absent {return "", false}
+	if status != .Ok {return job_status_text(status), true}
 	defer host.close_store(&reader)
 	latch: Typed_Latch
 	ids, unlisted := spec_listed(&latch, &reader, proc(ctx: rawptr) -> ([dynamic]string, host.Status) {
 		return host.list_dispatchable((^host.Store)(ctx))
 	})
-	if unlisted != "" {return unlisted, false}
+	if unlisted != "" {return unlisted, true}
 	queue := Spec_Queue{ctx, &reader}
-	return spec_collect_work(ids[:], work, skip, &queue, spec_queue_preflight)
+	return spec_collect(ids[:], work, skip, &queue, spec_queued_preflight)
 }
 
-// One intake, the jobs and one delivery. Delivery runs also after a failed job,
-// so that the room hears of it; the first reason is reported.
+// Sends what waits in the outbox once.
+@(private)
+Spec_Deliver :: proc(data: rawptr) -> string
+
+// The jobs of a Matrix pass, after intake. New jobs arrived only now, so they
+// are preflighted here; a message of a room member must not stop the jobs of the
+// others. Delivery runs also after a failed job, so that the room hears of it;
+// the first reason is reported. A fatal preflight starts nothing. A broken run
+// or a failed settlement ends the pass with no further write or send. The caller
+// releases the plans in work.
+// lifetime: the caller owns every pointer and data for the whole call. data is
+// passed to deliver only, and nothing here keeps it or the other arguments.
+@(private)
+spec_matrix_jobs :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, work: ^[dynamic]Spec_Work, report: ^Spec_Report, data: rawptr, deliver: Spec_Deliver) -> string {
+	refused, fatal := spec_queued_work(ctx, work, true)
+	if fatal {return refused}
+	reason, broken := spec_queued_pass(ctx, store, lease, work[:], report)
+	if broken {return reason}
+	if reason == "" {reason = refused}
+	settle: proc(store: ^host.Store, limit: i64) -> (i64, host.Status) = host.settle_cancelled
+	if ctx.specialist_test_hooks != nil && ctx.specialist_test_hooks.settle != nil {settle = ctx.specialist_test_hooks.settle}
+	if _, settled := settle(store, -1); settled != .Ok {return reason if reason != "" else job_status_text(settled)}
+	// Nothing is sent for a lost lease.
+	if !spec_lease_renew(lease, true) {return reason if reason != "" else job_status_text(.Lease_Held)}
+	sent := deliver(data)
+	return reason if reason != "" else sent
+}
+
+// lifetime: spec_matrix_pass owns the value and its pointees outlive that call.
+// spec_matrix_jobs calls spec_matrix_deliver before it returns.
+@(private = "file")
+Spec_Delivery :: struct {
+	m:      ^Spec_Matrix,
+	lease:  ^Spec_Lease,
+	report: ^Spec_Report,
+}
+
+@(private = "file")
+spec_matrix_deliver :: proc(data: rawptr) -> string {
+	delivery := (^Spec_Delivery)(data)
+	sent := spec_matrix_run_lane(delivery.m, delivery.lease, .Delivery)
+	intake, posted := &delivery.m.lanes.lanes[.Intake], &delivery.m.lanes.lanes[.Delivery]
+	listed := spec_lane_report(intake.first[:], intake.second[:], posted.first[:], delivery.report)
+	if sent != "" {return sent}
+	return "" if listed else OUT_OF_MEMORY
+}
+
+// One intake, the jobs and one delivery.
 @(private = "file")
 spec_matrix_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Lease, m: ^Spec_Matrix, work: ^[dynamic]Spec_Work, report: ^Spec_Report) -> string {
 	if _, settled := host.settle_cancelled(store); settled != .Ok {return job_status_text(settled)}
 	if opened := spec_matrix_open(ctx, m); opened != "" {return opened}
 	if intake := spec_matrix_run_lane(m, lease, .Intake); intake != "" {return intake}
-	// New jobs arrived only now, so they are preflighted here. A message of a room
-	// member must not stop the jobs of the others. A preflight that could not visit
-	// every job runs none of them, but delivery still happens.
-	refused, complete := spec_queued_work(ctx, work, true)
-	reason := spec_queued_pass(ctx, store, lease, work[:], report) if complete else ""
-	if reason == "" {reason = refused}
-	if _, settled := host.settle_cancelled(store); settled != .Ok && reason == "" {reason = job_status_text(settled)}
-	// Nothing is sent for a lost lease.
-	if !spec_lease_renew(lease, true) {return reason if reason != "" else job_status_text(.Lease_Held)}
-	sent := spec_matrix_run_lane(m, lease, .Delivery)
-	intake, delivery := &m.lanes.lanes[.Intake], &m.lanes.lanes[.Delivery]
-	listed := spec_lane_report(intake.first[:], intake.second[:], delivery.first[:], report)
-	if reason != "" {return reason}
-	if sent != "" {return sent}
-	return "" if listed else "out of memory"
+	delivery := Spec_Delivery{m, lease, report}
+	return spec_matrix_jobs(ctx, store, lease, work, report, &delivery, spec_matrix_deliver)
 }
 
 // The continuous form with both lanes.
@@ -724,7 +840,7 @@ Spec_Serve :: struct {
 spec_serve_preflight :: proc(ctx: rawptr, work: ^[dynamic]Spec_Work) -> (reason: string) {
 	serve := (^Spec_Serve)(ctx)
 	if serve.mock {return spec_scenario(&serve.ctx, &serve.scenario)}
-	// Without skip every incomplete preflight carries its reason.
+	// Without skip every incomplete preflight carries its reason, also a fatal one.
 	reason, _ = spec_queued_work(&serve.ctx, work)
 	return
 }
@@ -768,7 +884,7 @@ spec_serve_hosted :: proc(data: rawptr, work: ^[dynamic]Spec_Work) -> int {
 			if _, settled := host.settle_cancelled(&store); settled != .Ok {
 				reason = job_status_text(settled)
 			} else {
-				reason = spec_queued_pass(ctx, &store, &lease, work[:], &report)
+				reason, _ = spec_queued_pass(ctx, &store, &lease, work[:], &report)
 			}
 		}
 		// A signal is the normal end of the continuous form only.
@@ -785,7 +901,7 @@ spec_serve_hosted :: proc(data: rawptr, work: ^[dynamic]Spec_Work) -> int {
 }
 
 specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
-	ctx := Spec_Context{command, cwd, job_root}
+	ctx := Spec_Context{command = command, cwd = cwd, job_root = job_root}
 	mock := .Mock_Scenario in command.present
 	once := .Once in command.present
 	if mock && !once {return job_error("mock transport requires --once")}
@@ -824,7 +940,8 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 		once         = once,
 		use_matrix   = use_matrix,
 	}
-	work := make([dynamic]Spec_Work, context.temp_allocator)
+	work, unmade := make([dynamic]Spec_Work, context.temp_allocator)
+	if unmade != nil {return job_error(OUT_OF_MEMORY)}
 	// The continuous form preflights each job when its turn comes, so that one
 	// bad job cannot stop the service.
 	// With Matrix the jobs arrive later, and spec_matrix_pass preflights them.

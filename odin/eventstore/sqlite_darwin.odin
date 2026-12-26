@@ -227,6 +227,9 @@ sql_write :: proc(db: rawptr, sql: cstring, args: []Arg, want: i32) -> Error {
 // found=false. More than one row, or a non-integer column, is corruption.
 @(private)
 sql_int :: proc(db: rawptr, sql: cstring, args: []Arg) -> (value: i64, found: bool, err: Error) {
+	when EVENTSTORE_FAULTS {
+		scan_probe_read(sql)
+	}
 	stmt, perr := sql_prepare(db, sql)
 	if perr != .None {
 		return 0, false, perr
@@ -347,6 +350,11 @@ HOOK_SCHEMA := [?]cstring {
 	"CREATE TABLE hook_state (singleton INTEGER PRIMARY KEY CHECK(singleton=1), checkpoint INTEGER NOT NULL CHECK(checkpoint>=0), key_quota INTEGER NOT NULL CHECK(key_quota BETWEEN 1 AND 1048576), outcome_quota INTEGER NOT NULL CHECK(outcome_quota BETWEEN 1 AND 1048576)) STRICT",
 }
 
+// The intake rows without exactly one original key. The keys are grouped once
+// and the two sets compared, so no intake row scans the keys on its own.
+@(private)
+ORIGINAL_KEY_INVARIANT :: "SELECT count(*) FROM (SELECT seq FROM hook_intake EXCEPT SELECT seq FROM hook_keys WHERE role=0 GROUP BY seq HAVING count(*)=1)"
+
 // Hook invariants, each a count that must be zero. They run whenever the hook
 // tables exist, read only or writable. Checkpoint equality is separate, because
 // a lagging checkpoint is stale and not corrupt.
@@ -356,7 +364,7 @@ HOOK_INVARIANTS := [?]cstring {
 	"SELECT count(*) FROM hook_keys k WHERE NOT EXISTS (SELECT 1 FROM hook_intake i WHERE i.seq=k.seq AND i.source=k.source) OR NOT EXISTS (SELECT 1 FROM hook_sources s WHERE s.source=k.source)",
 	"SELECT count(*) FROM hook_intake i WHERE NOT EXISTS (SELECT 1 FROM hook_sources s WHERE s.source=i.source)",
 	// Every intake row has exactly one original key, its stable receipt role.
-	"SELECT count(*) FROM hook_intake i WHERE (SELECT count(*) FROM hook_keys k WHERE k.seq=i.seq AND k.role=0) != 1",
+	ORIGINAL_KEY_INVARIANT,
 	// A pending intake row matches one unsettled or confirmed event.
 	"SELECT count(*) FROM hook_intake i WHERE i.outcome=0 AND (i.row_id IS NULL OR NOT EXISTS (SELECT 1 FROM events e WHERE e.row_id=i.row_id AND e.source=i.source AND e.event_id=i.relay_id AND e.phase BETWEEN 0 AND 3))",
 	// Every event of a registered source belongs to exactly one pending intake row.
@@ -422,11 +430,14 @@ sql_hook_shape :: proc(db: rawptr) -> (shape: Shape, err: Error) {
 
 // Contents of the hook tables after their definitions passed.
 @(private)
-sql_validate_hook :: proc(db: rawptr) -> Error {
+sql_validate_hook :: proc(db: rawptr, budget := Budget{}) -> Error {
 	if e := sql_expect(db, "SELECT count(*) FROM hook_state", 1); e != .None {
 		return e
 	}
 	for q in HOOK_INVARIANTS {
+		if e := read_halted(budget); e != .None {
+			return e
+		}
 		if e := sql_expect(db, q, 0); e != .None {
 			return e
 		}
@@ -498,7 +509,7 @@ sql_open :: proc(path: cstring, read_only: bool) -> (rawptr, Error) {
 // tables. Nothing else passes, so a foreign or altered file cannot authorize
 // this store.
 @(private)
-sql_validate :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8) -> (instance_len: int, shape: Shape, err: Error) {
+sql_validate :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8, budget := Budget{}) -> (instance_len: int, shape: Shape, err: Error) {
 	if e := sql_expect(db, "PRAGMA application_id", APPLICATION_ID); e != .None {
 		return 0, .Plain, e
 	}
@@ -524,6 +535,9 @@ sql_validate :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8) -> (ins
 	}
 	if bound_tables == 1 {
 		for q in BINDING_INVARIANTS {
+			if e := read_halted(budget); e != .None {
+				return 0, .Plain, e
+			}
 			if e := sql_expect(db, q, 0); e != .None {
 				return 0, .Plain, e
 			}
@@ -552,16 +566,22 @@ sql_validate :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8) -> (ins
 		return 0, .Plain, .Corrupt
 	}
 	for q in INVARIANTS {
+		if e := read_halted(budget); e != .None {
+			return 0, .Plain, e
+		}
 		if e := sql_expect(db, q, 0); e != .None {
 			return 0, .Plain, e
 		}
 	}
 	if hooks == .Hook {
-		if e := sql_validate_hook(db); e != .None {
+		if e := sql_validate_hook(db, budget); e != .None {
 			return 0, .Plain, e
 		}
 		// Each source has one extension owner.
 		if bound_tables == 1 {
+			if e := read_halted(budget); e != .None {
+				return 0, .Plain, e
+			}
 			if e := sql_expect(db, "SELECT count(*) FROM source_bindings b JOIN hook_sources h ON h.source=b.source", 0); e != .None {
 				return 0, .Plain, e
 			}
@@ -650,7 +670,7 @@ sql_format :: proc(db: rawptr) -> (format: Format, err: Error) {
 // Identity and structure of an opened version 2 database. The catalog is the
 // version 2 schema and optionally all hook tables.
 @(private)
-sql_validate_bound :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8) -> (instance_len: int, err: Error) {
+sql_validate_bound :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8, budget := Budget{}) -> (instance_len: int, err: Error) {
 	if e := sql_expect(db, "PRAGMA application_id", APPLICATION_ID); e != .None {
 		return 0, e
 	}
@@ -696,15 +716,21 @@ sql_validate_bound :: proc(db: rawptr, instance_buf: []u8, authority: ^[16]u8) -
 		return 0, .Corrupt
 	}
 	for q in BOUND_INVARIANTS {
+		if e := read_halted(budget); e != .None {
+			return 0, e
+		}
 		if e := sql_expect(db, q, 0); e != .None {
 			return 0, e
 		}
 	}
 	if hooks == .Hook {
-		if e := sql_validate_hook(db); e != .None {
+		if e := sql_validate_hook(db, budget); e != .None {
 			return 0, e
 		}
 		// A registration never stands without its immutable source mapping.
+		if e := read_halted(budget); e != .None {
+			return 0, e
+		}
 		if e := sql_expect(db, "SELECT count(*) FROM hook_sources h WHERE NOT EXISTS (SELECT 1 FROM bindings b WHERE b.source=h.source)", 0); e != .None {
 			return 0, e
 		}

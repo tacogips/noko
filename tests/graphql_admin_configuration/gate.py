@@ -89,6 +89,12 @@ private.mkdir()
     'main :: proc() {\n\tp: lc.Profile\n\t_, _ = lc.read_base(&p)\n}\n')
 run("private-access-refused", ["odin", "check", private], expect=(1,))
 
+# The verdicts of both hold also when optimization removes asserts.
+for label, flags in (("", []), ("-optimized", ["-O"])):
+    run(f"one-shot-controls{label}", ["python", "-B", *flags, "tests/one_shot_test.py"])
+    run(f"settings-record-controls{label}",
+        ["python", "-B", *flags, "tests/graphql_admin_configuration/settings_record.py"])
+
 # 2. Lean.
 run("lean", [".raven/raven", "lean", "prove", "odin/configadmin/proofs/Configadmin.lean"])
 
