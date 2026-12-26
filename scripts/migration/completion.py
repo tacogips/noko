@@ -78,6 +78,17 @@ def riela(workflow, cwd, log, attempts=3):
     return False
 
 
+def detach_build_links(target):
+    """Discard copied output links so each build prepares its own directories."""
+    for package in (target, *(target / "vendor").iterdir()):
+        if package.is_symlink() or not package.is_dir():
+            continue
+        for name in (".raven", "_apalache-out"):
+            link = package / name
+            if link.is_symlink():
+                link.unlink()
+
+
 def copy_checkout(name):
     """An independent copy with submodules. Its Raven output links must not point here."""
     target = COPIES / name
@@ -88,9 +99,7 @@ def copy_checkout(name):
     COPIES.mkdir(parents=True, exist_ok=True)
     with LOCK:
         subprocess.run(["cp", "-cR", str(ROOT), str(target)], check=True)
-    for link in (".raven", "_apalache-out"):
-        if (target / link).is_symlink():
-            (target / link).unlink()
+    detach_build_links(target)
     shutil.rmtree(target / ".riela/sessions", ignore_errors=True)
     git("checkout", "-q", "-B", f"slice/{name}", cwd=target)
     for command in (["mise", "trust"], ["mise", "run", "build:cli"]):
