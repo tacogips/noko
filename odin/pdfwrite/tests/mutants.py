@@ -16,14 +16,19 @@ commands, to check what is built and selected and which results are refused.
 
 A test mutant earns credit only when its one selected test fails in the row
 that names it, on one of the assertions in ASSERTIONS, with no trap and no
-memory report. A rejection names the log of the run; it never repeats output,
-which can hold bytes of a document.
+memory report. A rejection names the status and the log of the run; it never
+repeats output, which can hold bytes of a document. The log holds the combined
+bytes as the process wrote them; only a decoded copy is judged. A timeout never
+passes, whatever the output holds.
 """
+import contextlib
 import hashlib
+import io
 import json
 import re
 import subprocess
 import sys
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
@@ -32,9 +37,10 @@ PACKAGE = HERE.parent
 sys.path.insert(0, str(HERE.parents[2] / "scripts"))
 import check_modes  # noqa: E402
 sys.path.append(str(HERE.parents[2] / "tests"))
-from workflow_process import failures_of, memory_fault, source_line  # noqa: E402
+from workflow_process import (  # noqa: E402
+    ANY, ScriptedChild, failures_of, memory_fault, run_logged, source_line)
 sys.path.append(str(HERE.parents[2] / "tests" / "web_editor"))
-from judgments import ANSI, one_summary  # noqa: E402
+from judgments import failed_row, one_summary  # noqa: E402
 
 TIMEOUT = 1800
 WORKERS = 2
@@ -72,14 +78,19 @@ ASSERTIONS = {
 CLEAN = sorted({name for pair in TESTS.values() for name in pair})
 
 
-def execute(command):
-    """Runs one command and keeps its whole output in a log beside its binary.
-    A wrong key prints bytes that are no text."""
+def execute(command, popen=subprocess.Popen):
+    """Runs one command with both streams in one log of its own beside its
+    binary. Gives (exit status, the output decoded from a copy of those bytes); a
+    wrong key prints bytes that are no text. A command that timed out or gave no
+    status raises with its status and log, after it is reaped."""
     command = [str(c) for c in command]
-    result = subprocess.run(command, text=True, errors="replace", capture_output=True, timeout=TIMEOUT)
-    out = result.stdout + result.stderr
-    log_path(command).write_text(out)
-    return result.returncode, out
+    log = log_path(command)
+    done = run_logged(log.name, command, log, expect=ANY, timeout=TIMEOUT, popen=popen, quiet=True)
+    if done.interrupt is not None:
+        raise done.interrupt
+    if done.timed_out or done.returncode is None:
+        raise RuntimeError(f"{done.status}; see {log}")
+    return done.returncode, done.text
 
 
 def log_path(command):
@@ -91,9 +102,9 @@ def log_path(command):
 
 
 def build(run, what, command):
-    code, out = run(command)
+    code, _ = run(command)
     if code != 0:
-        raise RuntimeError(f"{what} does not build (exit {code})\n{out}")
+        raise RuntimeError(f"{what} does not build (exit {code}); see {log_path([str(c) for c in command])}")
 
 
 def build_tests(run, work, number):
@@ -137,8 +148,7 @@ def selected(run, binary, names, seed=None):
     fails = seed is not None
     ok = one_summary(out, len(names), failed=fails) and not memory_fault(out) and "trapped" not in out
     if fails:
-        rows = re.findall(r"(?m)^ - (\S+)", ANSI.sub("", out))
-        ok = ok and code == 1 and rows == full and broke(seed, names[0], out)
+        ok = ok and code == 1 and failed_row(out, full[0]) and broke(seed, names[0], out)
     else:
         ok = ok and code == 0
     if not ok:
@@ -158,12 +168,14 @@ def replay_control(run, work, traces, number):
         "odin", "build", PACKAGE / "replay", *check_modes.plain(), "-vet", "-vet-packages:main,pdfwrite",
         f"-define:PDF_WRITE_MUTANT={number}", f"-out:{binary}"])
     for name, path in traces.items():
-        code, out = run([binary, path])
+        command = [str(binary), str(path)]
+        code, out = run(command)
         if name == target:
             if code != 1 or f"action {action} kind STATE_MISMATCH" not in out:
-                raise RuntimeError(f"mutant {number} must diverge at {action} of {name} (exit {code})\n{out}")
+                raise RuntimeError(f"mutant {number} must diverge at {action} of {name} (exit {code}); "
+                                   f"see {log_path(command)}")
         elif code != 0:
-            raise RuntimeError(f"mutant {number} must still pass {name} (exit {code})\n{out}")
+            raise RuntimeError(f"mutant {number} must still pass {name} (exit {code}); see {log_path(command)}")
     return f"mutant {number} rejected on {target} at {action}"
 
 
@@ -279,7 +291,91 @@ def require(cond, what):
         sys.exit(f"mutant control of the controls: {what}")
 
 
+def clean_replay(run, work, traces):
+    """The unseeded replay accepts every witness."""
+    for name, path in traces.items():
+        command = [str(work / "replay"), str(path)]
+        code, _ = run(command)
+        if code != 0:
+            raise RuntimeError(f"the clean replay must accept {name} (exit {code}); see {log_path(command)}")
+
+
+def check_execute(work):
+    """One launch keeps its bytes and its status apart: a normal, a failed and a
+    timed-out child that writes no UTF-8, CRLF and a cut line. Nothing runs."""
+    said, late = b"Finished 1 test in 1ms. The test was successful.\r\n\xff\xfe par", b"tial"
+    text = "Finished 1 test in 1ms. The test was successful.\r\n\ufffd\ufffd partial"
+    evidence = Path(tempfile.mkdtemp(prefix="evidence.", dir=work))
+    logs = []
+    for name, waits, status in (("normal", (0,), "exit 0"), ("nonzero", (3,), "exit 3"),
+                                ("timeout", (None, 0), f"exit 0, timeout after {TIMEOUT} s")):
+        command = [str(evidence / name), "-tests:pdfwrite.x"]
+        child = ScriptedChild(said, waits, late)
+        log = log_path(command)
+        logs.append(log)
+        with contextlib.redirect_stdout(io.StringIO()):
+            try:
+                result, error = execute(command, popen=child), None
+            except RuntimeError as caught:
+                result, error = None, str(caught)
+        if name == "timeout":
+            require(result is None and child.kills == 1 and error == f"{status}; see {log}",
+                    f"a timeout after a valid line was judged: {result} {error}")
+        else:
+            require(result == (waits[0], text) and child.kills == 0, f"a {name} launch gave {result} {error}")
+        head = ("$ " + " ".join(command) + "\n").encode()
+        require(log.read_bytes() == head + said + late + f"\n[{status}]\n".encode(), f"the {name} log differs")
+    require(len(set(logs)) == 3, "launches share a log")
+
+
+def check_errors(work):
+    """A refused build or replay names its status and log and repeats no output."""
+    def noisy(command):
+        return 2, "DOCUMENT-BYTES"
+
+    traces = {name: work / f"{name}.itf.json" for name in WITNESSES}
+    for what, job, log in (
+            ("a build", lambda: build(noisy, "mutant", ["odin", "build", *check_modes.plain(), f"-out:{work}/x"]),
+             f"{work}/x.build.log"),
+            ("a seeded replay", lambda: replay_control(
+                lambda command: (0, "") if command[0] == "odin" else noisy(command), work, traces, 1),
+             str(work / "replay-mutant-1.")),
+            ("a clean replay", lambda: clean_replay(noisy, work, traces), str(work / "replay."))):
+        try:
+            job()
+        except RuntimeError as error:
+            said = str(error)
+            require("exit 2" in said and log in said and "DOCUMENT-BYTES" not in said, f"{what} reported {said}")
+        else:
+            require(False, f"{what} with exit 2 was accepted")
+
+
+def clean_selection(commands):
+    """Whether the unseeded binary ran once, and then exactly every test that any
+    seeded binary runs, each once. CLEAN is not consulted."""
+    chosen = [c[1] for c in commands if Path(c[0]).name == "test-0"]
+    wanted = sorted({f"pdfwrite.{name}" for pair in TESTS.values() for name in pair})
+    return len(chosen) == 1 and sorted(chosen[0].removeprefix("-tests:").split(",")) == wanted
+
+
+def check_clean_selection(commands):
+    """The judgment on the recorded command of the unseeded binary, changed."""
+    command = next(c for c in commands if Path(c[0]).name == "test-0")
+    names = command[1].removeprefix("-tests:").split(",")
+    for what, changed, accepted in (
+            ("in another order", names[::-1], True),
+            ("with another test", ["pdfwrite.test_reference_closure", *names[1:]], False),
+            ("with a duplicate", [*names, names[0]], False),
+            ("with a duplicate for a name", [names[0], *names[:-1]], False),
+            ("with another package", ["pdfcli." + names[0].removeprefix("pdfwrite."), *names[1:]], False),
+            ("with a name missing", names[1:], False)):
+        require(clean_selection([[command[0], "-tests:" + ",".join(changed)]]) == accepted,
+                f"a clean selection {what} was judged wrong")
+
+
 def check_controls(work):
+    check_execute(work)
+    check_errors(work)
     traces = {name: work / f"{name}.itf.json" for name in WITNESSES}
     good = Recorder(traces)
     messages, failures = controls(good, work, traces)
@@ -290,8 +386,8 @@ def check_controls(work):
     require(seeds == [(False, "1"), (False, "2"), (True, "0"), (True, "3"), (True, "4"), (True, "5")],
             f"one build for each configuration: {seeds}")
     runs = [c for c in good.commands if Path(c[0]).name.startswith("test-")]
-    clean = [c[1].removeprefix("-tests:").split(",") for c in runs if Path(c[0]).name == "test-0"]
-    require(len(clean) == 1 and len(set(clean[0])) == len(clean[0]) == 5, f"five clean names once: {clean}")
+    require(clean_selection(runs), f"every seeded test once without a seed: {runs}")
+    check_clean_selection(runs)
     for number, (must_fail, must_pass) in TESTS.items():
         chosen = sorted(c[1] for c in runs if Path(c[0]).name == f"test-{number}")
         require(chosen == sorted([f"-tests:pdfwrite.{must_fail}", f"-tests:pdfwrite.{must_pass}"]),
@@ -330,10 +426,10 @@ def main(argv):
         if len(json.loads(path.read_text()).get("states", [])) < 2:
             sys.exit(f"witness {name} has no steps")
         traces[name] = path
-    for name, path in traces.items():
-        code, out = execute([work / "replay", path])
-        if code != 0:
-            sys.exit(f"the clean replay must accept {name} (exit {code})\n{out}")
+    try:
+        clean_replay(execute, work, traces)
+    except (RuntimeError, OSError) as error:
+        sys.exit(str(error))
     messages, failures = controls(execute, work, traces)
     for message in messages:
         print(message, flush=True)

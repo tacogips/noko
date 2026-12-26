@@ -28,7 +28,7 @@ UNIT_CONTROLS = {
     "group_ok": seeded.Expect(
         "boundary_vectors", None,
         'testing.expectf(t, fmt.tprint(got) == f[11], "vector %q got %v", text, got)',
-        r'vector "read 0o100(?:644|660|604) [^"]* Not_Private" got Ok',
+        r'vector "read 0o100(?:644|660|604) 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok',
         'vector "read 0o100644 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok'),
     "cancel_beats_done": seeded.Expect(
         "advance_policies", "// Completion beats cancel even when nothing was ever admitted.",
@@ -43,6 +43,13 @@ UNIT_CONTROLS = {
         "testing.expect_value(t, s.phase, Phase.Stopped)",
         r"expected s\.phase to be Stopped, got Idle", "expected s.phase to be Stopped, got Idle"),
 }
+# The other two vector rows that the group_ok mutant breaks, and wrong rows.
+UNIT_AUTHENTIC = {"group_ok": tuple(
+    f'vector "read {mode} 501 501 1 7 7 100 1000 5000 0 Not_Private" got Ok' for mode in ("0o100660", "0o100604"))}
+UNIT_NEAR = {"group_ok": tuple(
+    f'vector "read 0o100644 {row}" got {got}' for row, got in (
+        ("501 501 1 7 7 100 1000 5000 1 Not_Private", "Ok"),
+        ("501 501 1 7 7 100 1000 5000 0 Not_Private", "Linked")))}
 REPLAY_CONTROLS = {
     # mutant: trace field that must differ
     "cancel_beats_done": "st.phase",
@@ -167,7 +174,7 @@ def main():
                              "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1",
                              f"-out:{work}/pure-{mode}"])
     require(len(UNIT_CONTROLS) == 4, "four pure mutants")
-    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
+    seeded.check_controls(work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS, UNIT_AUTHENTIC, UNIT_NEAR)
     seeded.controls(seeded.launcher(evidence, ROOT, summary["steps"]), work, PKG, "ANYDOC_MUTANT", "anydoc", UNIT_CONTROLS)
 
     # ---- in-package seams of the local adapter: page writer, bounded allocator, reader codes --------

@@ -18,7 +18,7 @@ sys.path.append(str(Path(__file__).resolve().parents[2] / "scripts"))
 sys.path.append(str(Path(__file__).resolve().parents[1]))
 sys.path.append(str(Path(__file__).resolve().parent))
 import check_modes  # noqa: E402
-from judgments import Verdicts, declared_tests, one_summary  # noqa: E402
+from judgments import Verdicts, declared_tests, launch_controls, one_summary  # noqa: E402
 from workflow_process import ScriptedTests, test_build, test_launches, test_run  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -296,14 +296,8 @@ def check_host_tests():
     if not stopped(lambda: host_tests(scripted(says=echoed), work, modes)):
         sys.exit("a test run with two counts was accepted")
 
-    build = next(command for command in good.commands if command[:2] == ["odin", "build"])
-    for label, commands in (("an embedded name", [[*build, "-define:ODIN_TEST_NAMES=webeditor.x"]]),
-                            ("a second identical build", [build, list(build)])):
-        try:
-            test_launches(commands)
-        except ValueError:
-            continue
-        sys.exit(f"launches accepted {label}")
+    launch_controls(require, test_launches,
+                    next(command for command in good.commands if command[:2] == ["odin", "build"]))
     dropped = [[part.replace(",webeditor.jobs_are_bounded_owned_and_frozen", "") for part in command]
                for command in good.test_commands()]
     if test_launches(dropped) == expected:

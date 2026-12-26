@@ -22,7 +22,7 @@ sys.path.insert(0, str(ROOT / "odin" / "catalog"))
 from fixture_fds import fixture_fds, fd_env  # noqa: E402
 sys.path.insert(0, str(ROOT / "tests"))
 sys.path.append(str(ROOT / "tests" / "web_editor"))
-from judgments import Verdicts, one_summary  # noqa: E402
+from judgments import Verdicts, failed_row, one_summary  # noqa: E402
 from private_scratch import private_scratch  # noqa: E402
 from workflow_process import (  # noqa: E402
     ANY, Checkout, ScriptedChild, ScriptedTests, failures_of, memory_fault, source_line, test_build,
@@ -138,6 +138,11 @@ def layout_refused(text):
     return bool(found) and all(record == wanted for record in found) and not memory_fault(text)
 
 
+def layout_caught(out):
+    """The damage test failed alone, in its own row, on the mapped assertion."""
+    return one_summary(out, 1, failed=True) and failed_row(out, LAYOUT_TEST) and layout_refused(out)
+
+
 def layout_mutant(run=run, root=RUN):
     """Without the in-transaction layout check the damage test must fail.
 
@@ -159,8 +164,7 @@ def layout_mutant(run=run, root=RUN):
     test_build(run, "build-layout-mutant", tree / "odin/catalog", root / "layout-mutant-test",
                [*check_modes.plain(), *MEMORY])
     out, _ = test_run(run, "layout-mutant", root / "layout-mutant-test", (LAYOUT_TEST,), 1, expect=(1,))
-    require(one_summary(out, 1, failed=True) and LAYOUT_NAME in out and layout_refused(out),
-            "the layout mutant did not fail its damage assertion")
+    require(layout_caught(out), "the layout mutant did not fail its damage assertion")
 
 
 # -- model and replay -------------------------------------------------------
@@ -434,6 +438,16 @@ def check_launches(root):
             ("a memory error", record + "[ERROR] --- [runner.odin:1:x()] Memory failure in `catalog.x`\n"),
             ("no diagnostic", "")):
         require(not layout_refused(text + summary), f"{what} counted as the layout failure")
+
+    # The failed test is named by its one row, never by a diagnostic.
+    verdict = f"[INFO ] --- selected {LAYOUT_TEST}\n{record * 3}Finished 1 test in 1ms. The test failed.\n"
+    for what, rows, accepted in (
+            ("the catalog row", f" - {LAYOUT_TEST}    \t\n", True), ("another row", " - catalog.other\n", False),
+            ("no row", "", False), ("two rows", f" - {LAYOUT_TEST}\n" * 2, False)):
+        require(layout_caught(verdict + rows) is accepted, f"a layout failure with {what} was judged wrong")
+    # The row as a second line of a diagnostic, and nothing after the verdict.
+    quoted = verdict.replace("\n", f"\n - {LAYOUT_TEST}\n", 1)
+    require(not layout_caught(quoted), "a layout failure named only inside a diagnostic was accepted")
 
 
 def control_replay(path, rows, outputs):

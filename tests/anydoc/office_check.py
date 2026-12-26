@@ -28,30 +28,55 @@ WORKERS = seeded.WORKERS
 OFFICE_TESTS = 24
 IMPORTS = {"base:runtime", "core:compress", "core:compress/deflate", "core:hash", "core:io",
            "core:slice", "core:unicode/utf8", ".."}
+
+
+def _said(message):
+    """An Expect's pattern and sample from one whole message of its expectation."""
+    return re.escape(message), message
+
+
+# The whole messages, derived by hand from office_test.odin and each seeded branch.
+_TRAILING = "testing.expect_value(t, r.text, c.want)"
+# A lexical order of the four names is slide1, slide10, slide11, slide2.
+_LEXICAL = "expected r.text to be one\n\ntwo\n\nten\n\neleven, got one\n\nten\n\neleven\n\ntwo"
+# Text outside `t` is kept: the deleted run, the field code and the drawing offset.
+_DELETED = "expected r.text to be A\tB\nC-D\nbox\n\u6771\u4eac, got A\tB\nC-D\ngone PAGE 12345box\n\u6771\u4eac"
+# A full sink that stays full drops the later section: slides and cells, then PowerPoint.
+_FULL = ("expected r.text to be ab\n\nc, got ab", "expected r.text to be a\tb, got a",
+         "expected r.text to be ab\nc, got ab")
 CONTROLS = {
     # OFFICE_MUTANT: the expectation that must fail
     "slide_order": seeded.Expect(
         "slides_in_number_order", None,
-        r'expect_text(t, .Pptx, input, "one\n\ntwo\n\nten\n\neleven")',
-        r"expected r\.text to be one", "expected r.text to be one"),
+        r'expect_text(t, .Pptx, input, "one\n\ntwo\n\nten\n\neleven")', *_said(_LEXICAL)),
     "skip_crc": seeded.Expect(
         "zip_refuses_damage", None, "expect_failure(t, .Docx, changed, .Malformed)",
-        r"expected r\.res\.failure to be Malformed, got None", "expected r.res.failure to be Malformed, got None"),
+        *_said("expected r.res.failure to be Malformed, got None")),
     "no_total": seeded.Expect(
         "zip_total_limit", None, "testing.expect_value(t, r.res.failure, anydoc.Failure.Limit)",
-        r"expected r\.res\.failure to be Limit, got Malformed", "expected r.res.failure to be Limit, got Malformed"),
+        *_said("expected r.res.failure to be Limit, got Malformed")),
     "next_string": seeded.Expect(
         "sheet_cells", None, r'expect_text(t, .Excel, book(shared), "zero\t\ttwo")',
-        r"expected r\.res\.failure to be None, got Malformed", "expected r.res.failure to be None, got Malformed"),
+        *_said("expected r.res.failure to be None, got Malformed")),
     "free_strings": seeded.Expect(
         "shared_strings_are_charged", None, "testing.expect_value(t, r.res.failure, anydoc.Failure.Limit)",
-        r"expected r\.res\.failure to be Limit, got None", "expected r.res.failure to be Limit, got None"),
+        *_said("expected r.res.failure to be Limit, got None")),
     "keep_deleted": seeded.Expect(
         "word_text_rules", None, r'expect_text(t, .Docx, docx(body), "A\tB\nC-D\nbox\n東京")',
-        r"expected r\.text to be A", "expected r.text to be A"),
+        *_said(_DELETED)),
     "stay_full": seeded.Expect(
-        "trailing_space_reopens", None, "testing.expect_value(t, r.text, c.want)",
-        r"expected r\.text to be a", "expected r.text to be ab"),
+        "trailing_space_reopens", None, _TRAILING,
+        "|".join(re.escape(message) for message in _FULL), _FULL[0]),
+}
+AUTHENTIC = {"stay_full": _FULL[1:]}
+# Wrong values that begin as a right message does.
+NEAR = {
+    "slide_order": ("expected r.text to be one\n\ntwo\n\nten\n\neleven, got one\n\ntwo\n\nten\n\neleven",
+                    "expected r.text to be one\n\ntwo\n\nten\n\neleven, got eleven\n\none\n\nten\n\ntwo"),
+    "keep_deleted": ("expected r.text to be A\tB\nC-D\nbox\n\u6771\u4eac, got A\tB\nC-D\ngone box\n\u6771\u4eac",),
+    # The last three differ from a right message only in trailing whitespace.
+    "stay_full": ("expected r.text to be a\tb, got ab", "expected r.text to be ab\n\nc, got abc",
+                  _FULL[1] + "\t", _FULL[0] + " ", _FULL[0] + "\n"),
 }
 # `detect` of the rows of office_cases.txt that do not convert: the format named by head and
 # suffix, or the failure word.
@@ -175,7 +200,7 @@ def main():
     parallel(jobs)
     # The mutants run after the clean jobs, under the same bound of two.
     require(len(CONTROLS) == 7, "seven Office mutants")
-    seeded.check_controls(work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS)
+    seeded.check_controls(work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS, AUTHENTIC, NEAR)
     seeded.controls(seeded.launcher(evidence, ROOT), work, OFFICE, "OFFICE_MUTANT", "anydoc_office", CONTROLS)
 
     # ---- connector pins cover the changed pure files -------------------------------------

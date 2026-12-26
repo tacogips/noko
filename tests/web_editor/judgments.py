@@ -38,6 +38,37 @@ def one_summary(text, count, failed=False):
     return len(COUNTED.findall(plain)) == 1 and re.search(line, plain) is not None
 
 
+def failed_row(text, name):
+    """Whether `text` has exactly one row of failed tests, it names `name` and it
+    directly follows the verdict of the one failed test. ANSI colors, the
+    runner's padding and a reason after the name are allowed; a line that only a
+    diagnostic repeats is no row."""
+    plain = ANSI.sub("", text)
+    listed = rf"(?m)^Finished 1 test in {DURATION}\. The test failed\.\n - {re.escape(name)}(?!\S)"
+    return re.findall(r"(?m)^ - (\S+)", plain) == [name] and re.search(listed, plain) is not None
+
+
+def launch_controls(require, launches, build):
+    """`launches` (workflow_process.test_launches) accepts `build` with its one
+    matching run and refuses each single fault beside it, with that fault's own
+    reason, so a reader that ignores a fault cannot be masked by another one."""
+    binary = next(part.removeprefix("-out:") for part in build if part.startswith("-out:"))
+    run = [binary, "-tests:x.clean"]
+    mode = "".join(part for part in build if part.startswith("-o:") or part == "-debug")
+    require(launches([build, run]) == {(build[2], mode): [("x.clean",)]}, "the clean launch was refused")
+    for what, commands, reason in (
+            ("an embedded name", [[*build, "-define:ODIN_TEST_NAMES=x.y"], run],
+             "a test name was given to the compiler"),
+            ("a second identical build", [build, list(build), run], "the same build twice"),
+            ("a binary never run", [build], "built and never run")):
+        try:
+            launches(commands)
+        except ValueError as error:
+            require(str(error).startswith(reason), f"{what} was refused as {error}")
+            continue
+        require(False, f"launches accepted {what}")
+
+
 def declared_tests(paths):
     """The names of the tests that the Odin files declare, with multiplicity, or
     None when some `@` does not begin a line of one of two exact layouts, so no
@@ -62,14 +93,7 @@ def unit_controls(require, unit, scripted, expected, launches, labels):
     unit(good)
     found = good.test_commands()
     require(launches(found) == expected, f"test launches {found}")
-    build = next(command for command in found if command[:2] == ["odin", "build"])
-    for what, commands in (("an embedded name", [[*build, "-define:ODIN_TEST_NAMES=x.y"]]),
-                           ("a second identical build", [build, list(build)])):
-        try:
-            launches(commands)
-        except ValueError:
-            continue
-        require(False, f"launches accepted {what}")
+    launch_controls(require, launches, next(command for command in found if command[:2] == ["odin", "build"]))
     selections = [command for command in found if any(part.startswith("-tests:") for part in command)]
     if selections:
         short = [[part.rsplit(",", 1)[0] if part.startswith("-tests:") else part for part in command]
@@ -103,6 +127,25 @@ def unit_controls(require, unit, scripted, expected, launches, labels):
                 return change(text)
 
             refused(damaged, f"{what} of {label}")
+        # After a genuine success, a later count contradicts it: the counts of
+        # the other suites in both orders, and a second count cut at the end.
+        for what, suffix in (
+                ("a count of 5 appended", "\nFinished 5 tests in 1ms. All tests were successful.\n"),
+                ("a count of 7 appended", "\nFinished 7 tests in 1ms. All tests were successful.\n"),
+                ("a cut count appended", "\nFinished 9 tests")):
+            runner, genuine = scripted(), []
+
+            def appended(name, command, expect=(0,), runner=runner, label=label, suffix=suffix, genuine=genuine):
+                text = runner(name, command, expect)
+                if name != label:
+                    return text
+                genuine.append(text)
+                return text + suffix
+
+            refused(appended, f"{what} to {label}")
+            ran = COUNTED.search(genuine[0]) if len(genuine) == 1 else None
+            require(ran is not None and one_summary(genuine[0], int(ran[0].split()[1])),
+                    f"{what} did not follow a genuine success of {label}")
 
 
 class Verdicts:
