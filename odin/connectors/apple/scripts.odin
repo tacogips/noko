@@ -7,7 +7,8 @@ package connector_apple
 // Script text: "const input = {...};\n" + SCRIPT_HEAD + body + SCRIPT_TAIL.
 // The result is ASCII, so the encoding of standard output does not matter.
 @(private)
-SCRIPT_HEAD :: `const result = (function () {
+SCRIPT_HEAD :: `const ascii = text => text.replace(/[\u007f-\uffff]/g, c => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4));
+const result = (function () {
   const refuse = (reason, number) => { throw {noko: reason, number: number || 0}; };
   let touched = false;
   const will = () => { touched = true; };
@@ -31,7 +32,7 @@ SCRIPT_TAIL :: `
     return {ok: false, untouched: !touched, reason: 'event', number: Number(e && e.errorNumber) || (quoted ? Number(quoted[1]) : 0)};
   }
 })();
-JSON.stringify(result).replace(/[\u007f-\uffff]/g, c => '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4));
+ascii(JSON.stringify(result));
 `
 
 // EventKit. The status check comes first and never asks: without it EventKit
@@ -159,14 +160,27 @@ if (body.length > input.limit) refuse('too_large');
 return {id: str(note.id()), name: str(note.name()), body: body};
 `
 
-// input: query, offset, first. One event reads every body, so no note costs an
-// event unless it is a hit of the page. The identifiers come first, in their own
-// event: a note is at most one hit, so an offset that is not below their number
-// is a change, and no body is read for it. The position of a body only proposes an
+// input: query, offset, first, limit, output. One event reads every body, so no note
+// costs an event unless it is a hit of the page. The identifiers come first, in
+// their own event: a note is at most one hit, so a positive offset that is not
+// below their number is a change, and no body is read for it. The position of a body only proposes an
 // identifier: the hit is read again from that note. Matching stops at the first
 // hit behind the page, and only the identifiers of the page are kept. A snippet
 // has at most 40 units on each side of the hit; an edge that would cut a UTF-16
 // pair moves inward, which the match itself never does.
+// A hit of the page whose body is over `limit` UTF-8 bytes, the limit of `notes
+// get`, is too large. When the bulk answer already shows it, no note is read by
+// identifier. A note that grew after the bulk event is judged on the value read
+// from it: that read has already delivered the whole body, and only then is the
+// page refused. Skipped hits and the one behind the page are not judged.
+// Every snippet holds the query, so a reply holds it at least once per picked
+// hit. When that alone is over `output`, the parent's limit on the reply, no note
+// is read by identifier. Then `size` is the shortest success the picked ids can
+// still produce, as SCRIPT_TAIL writes it: empty names, and the query as each
+// snippet. A hit adds what its snippet has beyond the query before its name is
+// read, then its name before the next body, and `size` over `output` refuses the
+// page at once. What is added is counted unit by unit, without an encoded copy.
+// No size bounds either delivery (CONNECT-A1-016 part B).
 @(private)
 NOTES_SEARCH :: NOTE_OF + `
 const notes = Application('Notes').notes;
@@ -175,17 +189,50 @@ if (input.offset > 0 && input.offset >= ids.length) refuse('changed');
 const bodies = notes.body();
 same(ids, bodies);
 const found = body => typeof body === 'string' ? body.indexOf(input.query) : -1;
-const picked = [];
-let hits = 0, more = false;
-for (let i = 0; i < ids.length; i++) {
-  if (found(bodies[i]) < 0 || hits++ < input.offset) continue;
-  if (picked.length === input.first) { more = true; break; }
-  picked.push(ids[i]);
-}
-if (input.offset > 0 && picked.length === 0) refuse('changed');
 const paired = (body, i) => i > 0 && i < body.length
   && body.charCodeAt(i - 1) >= 0xd800 && body.charCodeAt(i - 1) <= 0xdbff
   && body.charCodeAt(i) >= 0xdc00 && body.charCodeAt(i) <= 0xdfff;
+// Counts without an encoded copy. A UTF-16 unit is 1 to 3 bytes, a pair is 4, so
+// more units than the limit are too large without being looked at.
+const bounded = body => {
+  if (body.length > input.limit) refuse('too_large');
+  if (body.length * 3 <= input.limit) return;
+  let bytes = 0;
+  for (let i = 0; i < body.length && bytes <= input.limit; i++) {
+    const unit = body.charCodeAt(i);
+    if (paired(body, i + 1)) { bytes += 4; i++; }
+    else bytes += unit < 0x80 ? 1 : unit < 0x800 ? 2 : 3;
+  }
+  if (bytes > input.limit) refuse('too_large');
+};
+const picked = [];
+let hits = 0, more = false;
+for (let i = 0; i < ids.length; i++) {
+  const body = bodies[i];
+  if (found(body) < 0 || hits++ < input.offset) continue;
+  if (picked.length === input.first) { more = true; break; }
+  bounded(body);
+  picked.push(ids[i]);
+}
+if (input.offset > 0 && picked.length === 0) refuse('changed');
+const quoted = ascii(JSON.stringify(input.query)).length;
+if (picked.length * (quoted - 2) > input.output) refuse('too_large');
+let size = 0;
+const grow = count => { size += count; if (size > input.output) refuse('too_large'); };
+// What JSON.stringify and then ascii() write for each UTF-16 unit inside quotes;
+// each half of a pair and a lone surrogate are six.
+const written = text => {
+  for (let i = 0; i < text.length; i++) {
+    const unit = text.charCodeAt(i);
+    grow(unit === 34 || unit === 92 || unit === 8 || unit === 9 || unit === 10 || unit === 12 || unit === 13 ? 2
+      : unit < 32 || unit >= 0x7f ? 6 : 1);
+  }
+};
+grow(ascii(JSON.stringify({ok: true, value: {more: more, items: []}})).length + Math.max(0, picked.length - 1));
+for (const id of picked) {
+  grow('{"id":"","name":"","snippet":}'.length + quoted);
+  written(str(id));
+}
 const snippet = (body, at) => {
   let from = Math.max(0, at - 40), to = Math.min(body.length, at + input.query.length + 40);
   if (paired(body, from)) from++;
@@ -195,7 +242,13 @@ const snippet = (body, at) => {
 return {more: more, items: picked.map(id => own(() => {
   const note = notes.byId(id), body = note.body(), at = found(body);
   if (at < 0) refuse('changed');
-  return {id: str(id), name: str(note.name()), snippet: snippet(body, at)};
+  bounded(body);
+  const part = snippet(body, at);
+  size -= quoted - 2;
+  written(part);
+  const name = str(note.name());
+  written(name);
+  return {id: str(id), name: name, snippet: part};
 }))};
 `
 
