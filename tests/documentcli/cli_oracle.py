@@ -614,8 +614,8 @@ def suite(binary, work, label, only=None, log=None, observed=None):
 
     # ---- root authority ---------------------------------------------------------------------------------------------
     if "root" in only:
-        def root_fail(args, what, codes=("alias",)):
-            p = run(args)
+        def root_fail(args, what, codes=("alias",), *, timeout=LIMIT):
+            p = run(args, timeout=timeout)
             check(p.returncode == 1 and p.stdout == b"", f"{what}: exit {p.returncode}, stdout {p.stdout[:80]!r}")
             check(any(p.stderr == f"noko: document: root: {c}\n".encode() for c in codes), f"{what}: stderr {p.stderr!r} want one of {codes}")
             stderr_clean(p, what)
@@ -639,7 +639,8 @@ def suite(binary, work, label, only=None, log=None, observed=None):
         # Nonlocal volume: the automounted home map on a Mac is never MNT_LOCAL.
         auto = "/System/Volumes/Data/home"
         if os.path.isdir(auto):
-            root_fail(doc("detect", ["x"], d=auto), "nonlocal mount", codes=("not_local", "alias", "indeterminate", "open"))
+            root_fail(doc("detect", ["x"], d=auto), "nonlocal mount",
+                      codes=("not_local", "alias", "indeterminate", "open"), timeout=10)
         # Extended ACL on the directory and on a child.
         acl_dir = make_private(base / "acl-dir")
         (acl_dir / "a.csv").write_bytes(b"a,b\n")

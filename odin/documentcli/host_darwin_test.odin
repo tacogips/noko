@@ -128,23 +128,107 @@ the_converter_runs_only_under_a_certain_guard :: proc(t: ^testing.T) {
 
 // ---- the authority walk ------------------------------------------------------------------
 
+@(private = "file")
+Mount_Fake :: struct {
+	rows:              []struct {path: string, flags: u32},
+	interrupts, reads: int,
+	err, count, size, flags: c.int,
+}
+
+@(private = "file")
+fake_mount_read :: proc(user: rawptr, records: ^Mount_Record, size, flags: c.int) -> (c.int, c.int) {
+	s := (^Mount_Fake)(user)
+	s.reads += 1
+	s.size = size
+	s.flags = flags
+	if s.reads <= s.interrupts {return -1, EINTR}
+	if s.err != 0 {return -1, s.err}
+	if size != c.int(size_of(Mount_Table)) {return -1, 5}
+	table := (^Mount_Table)(records)
+	for row, i in s.rows {
+		table[i].flags = row.flags
+		copy(table[i].on[:], row.path)
+	}
+	return s.count if s.count != 0 else c.int(len(s.rows)), 0
+}
+
+@(test)
+mount_snapshot_screens_complete_components :: proc(t: ^testing.T) {
+	Case :: struct {
+		root: string,
+		fake: Mount_Fake,
+		want: Root_Failure,
+	}
+	for cs in ([]Case {
+		{"/Volumes/Work/Remote", {rows = {{"/", MNT_LOCAL}, {"/Volumes/Work", MNT_LOCAL}, {"/Volumes/Work/Remote", 0}}}, .Not_Local},
+		{"/Volumes/Work/Remote/sub", {rows = {{"/Volumes/Work/Remote", 0}, {"/", MNT_LOCAL}, {"/Volumes/Work", MNT_LOCAL}}}, .Not_Local},
+		{"/Volumes/work/rEmOtE/sub", {rows = {{"/", MNT_LOCAL}, {"/volumes/WORK/Remote", 0}}}, .Not_Local},
+		{"/Volumes/日本-a/sub", {rows = {{"/", MNT_LOCAL}, {"/Volumes/日本-A", 0}}}, .Not_Local},
+		{"/Volumes/ä-A", {rows = {{"/", MNT_LOCAL}, {"/Volumes/Ä-a", 0}}}, .None},
+		{"/Volumes/Remote/sub", {rows = {{"/", 0}, {"/Volumes", MNT_LOCAL}}}, .Not_Local},
+		{"/Volumes/Remote/sub", {rows = {{"/Volumes/Remote/sub", MNT_LOCAL}, {"/", MNT_LOCAL}, {"/Volumes/Remote", 0}}}, .Not_Local},
+		{"/Volumes/RemoteBackup", {rows = {{"/", MNT_LOCAL}, {"/Volumes/Remote", 0}}}, .None},
+		{"/Volumes/Work", {rows = {{"/", MNT_LOCAL}, {"/Volumes/Work", MNT_LOCAL}, {"/unrelated:name", 0}}}, .None},
+	}) {
+		s := cs.fake
+		failure := screen_mounts(fake_mount_read, &s, cs.root)
+		testing.expectf(t, failure == cs.want, "%s: expected %v, got %v", cs.root, cs.want, failure)
+		testing.expectf(t, s.reads == 1 && s.size == 277_504 && s.flags == 2,
+			"snapshot read %d times, size %d, flags %d", s.reads, s.size, s.flags)
+	}
+}
+
+@(test)
+mount_snapshot_refuses_unusable_tables :: proc(t: ^testing.T) {
+	unterminated: [1024]u8
+	for &b in unterminated {b = 'x'}
+	unterminated[0] = '/'
+	for fake, i in ([]Mount_Fake {
+		{err = 5},
+		{},
+		{rows = {{"/a", 0}}},
+		{rows = {{"/", MNT_LOCAL}}, count = MOUNT_CAPACITY},
+		{rows = {{"/", MNT_LOCAL}}, count = MOUNT_CAPACITY + 1},
+		{rows = {{"/", MNT_LOCAL}, {string(unterminated[:]), 0}}},
+		{rows = {{"/", MNT_LOCAL}, {"", 0}}},
+		{rows = {{"/", MNT_LOCAL}, {"relative", 0}}},
+		{rows = {{"/", MNT_LOCAL}, {"/a//b", 0}}},
+		{rows = {{"/", MNT_LOCAL}, {"/a/.", 0}}},
+		{rows = {{"/", MNT_LOCAL}, {"/a/../b", 0}}},
+		{rows = {{"/", MNT_LOCAL}, {"/a/", 0}}},
+	}) {
+		s := fake
+		testing.expectf(t, screen_mounts(fake_mount_read, &s, "/a") == .Indeterminate && s.reads == 1,
+			"unusable snapshot %d was accepted or retried", i)
+	}
+	s := Mount_Fake{rows = {{"/", MNT_LOCAL}}, interrupts = EINTR_RETRIES}
+	testing.expect(t, screen_mounts(fake_mount_read, &s, "/a") == .None && s.reads == EINTR_RETRIES + 1)
+	s.interrupts += 1
+	s.reads = 0
+	testing.expect(t, screen_mounts(fake_mount_read, &s, "/a") == .Indeterminate && s.reads == EINTR_RETRIES + 1)
+}
+
 // Every descriptor slot holds the number of the directory level open in it (1 is "/"),
 // 0 when free. An open takes the lowest free slot, like the kernel does.
 @(private = "file")
 Walk_Fake :: struct {
-	slots:        [16]int,
-	dup_err:      c.int,
-	dup_eintr:    int, // copies that are interrupted before one works
-	dups:         int,
-	fail_close:   int, // the level whose close reports an error, 0 for none
-	fail_open:    int, // the level that does not open, 0 for none
-	bad_verify:   bool,
-	level:        int,
-	double_close: int,
-	granted:      int, // the level the converter was lent
-	lent:         c.int,
-	conversions:  int,
-	redirects:    int,
+	slots:          [16]int,
+	mounts:         ^Mount_Fake,
+	screens:        int,
+	verifies:       int,
+	closes:         int,
+	dup_err:        c.int,
+	dup_eintr:      int, // copies that are interrupted before one works
+	dups:           int,
+	fail_close:     int, // the level whose close reports an error, 0 for none
+	fail_open:      int, // the level that does not open, 0 for none
+	verify_failure: Root_Failure,
+	level:          int,
+	double_close:   int,
+	granted:        int, // the level the converter was lent
+	lent:           c.int,
+	conversions:    int,
+	redirects:      int,
 }
 
 @(private = "file")
@@ -160,6 +244,12 @@ take_slot :: proc(s: ^Walk_Fake, from: int, level: int) -> c.int {
 
 @(private = "file")
 fake_walk :: proc(s: ^Walk_Fake) -> Walk_Calls {
+	preflight :: proc(user: rawptr, root: string) -> Root_Failure {
+		s := (^Walk_Fake)(user)
+		s.screens += 1
+		if s.mounts == nil {return .None} // explicitly local for the slot tests
+		return screen_mounts(fake_mount_read, s.mounts, root)
+	}
 	probe :: proc(user: rawptr, fd: c.int) -> c.int {
 		return EBADF if (^Walk_Fake)(user).slots[fd] == 0 else 0
 	}
@@ -184,6 +274,7 @@ fake_walk :: proc(s: ^Walk_Fake) -> Walk_Calls {
 	}
 	close :: proc(user: rawptr, fd: c.int) -> c.int {
 		s := (^Walk_Fake)(user)
+		s.closes += 1
 		level := s.slots[fd]
 		if level == 0 {s.double_close += 1}
 		s.slots[fd] = 0
@@ -201,13 +292,46 @@ fake_walk :: proc(s: ^Walk_Fake) -> Walk_Calls {
 		return take_slot(s, 0, s.level), .None
 	}
 	verify :: proc(user: rawptr, fd: c.int, root: string) -> Root_Failure {
-		return .Acl if (^Walk_Fake)(user).bad_verify else .None
+		s := (^Walk_Fake)(user)
+		s.verifies += 1
+		return s.verify_failure
 	}
 	return Walk_Calls {
 		fds = Guard_Calls{user = s, probe = probe, dup_above = dup_above, open_null = open_null, redirect = redirect, close = close},
+		preflight = preflight,
 		open_top = open_top,
 		open_at = open_at,
 		verify = verify,
+	}
+}
+
+@(test)
+nonlocal_before_open :: proc(t: ^testing.T) {
+	mounts := Mount_Fake{rows = {{"/", MNT_LOCAL}, {"/a", 0}}}
+	s := Walk_Fake{slots = {0 = -1, 2 = -1}, mounts = &mounts, fail_open = 2}
+	slots := s.slots
+	fd, failure := walk_root(fake_walk(&s), "/a/b")
+	refused_before_open := fd == -1 && failure == .Not_Local && s.screens == 1 && s.level == 0 &&
+		s.verifies == 0 && s.dups == 0 && s.closes == 0 && s.slots == slots
+	testing.expectf(t, refused_before_open, "nonlocal root reached open")
+}
+
+@(test)
+mount_screen_keeps_descriptor_refusals :: proc(t: ^testing.T) {
+	mounts := Mount_Fake{}
+	s := Walk_Fake{slots = {0 = -1, 2 = -1}, mounts = &mounts}
+	slots := s.slots
+	fd, failure := walk_root(fake_walk(&s), "/a/b")
+	testing.expect(t, fd == -1 && failure == .Indeterminate && s.screens == 1 && s.level == 0 &&
+		s.verifies == 0 && s.dups == 0 && s.closes == 0 && s.slots == slots)
+
+	local_mounts := Mount_Fake{rows = {{"/", MNT_LOCAL}}}
+	for late in ([]Root_Failure{.Not_Local, .Alias, .Acl}) {
+		s = Walk_Fake{slots = slots, mounts = &local_mounts, verify_failure = late}
+		fd, failure = walk_root(fake_walk(&s), "/a/b")
+		testing.expectf(t, fd == -1 && failure == late && s.screens == 1 && s.level == 3 &&
+			s.verifies == 1 && s.dups == 0 && s.closes == 3 && s.double_close == 0 && s.slots == slots,
+			"late %v refusal did not release exactly the opened descriptors", late)
 	}
 }
 
@@ -244,7 +368,7 @@ the_directory_grant_never_sits_in_a_standard_slot :: proc(t: ^testing.T) {
 		{"slot does not close", "/a/b", {2}, {fail_close = 3}, .Open, 1},
 		{"parent does not close", "/a/b", {2}, {fail_close = 1}, .Open, 0},
 		{"component refused", "/a/b", {2}, {fail_open = 3}, .Alias, 0},
-		{"verification refused", "/a/b", {2}, {bad_verify = true}, .Acl, 0},
+		{"verification refused", "/a/b", {2}, {verify_failure = .Acl}, .Acl, 0},
 	}) {
 		s := cs.fake
 		for slot in 0 ..< 3 {s.slots[slot] = -1} // the standard descriptors
