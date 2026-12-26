@@ -65,8 +65,10 @@ theorem launch_within_limit (f : Facts) (h : verdict f = .launch) :
   repeat' split at h
   all_goals first
     | contradiction
-    | (simp_all [ranked, withinLimit, Access.rank]; done)
-    | (simp_all [ranked, withinLimit, Access.rank]; omega)
+    | (simp only [ranked, withinLimit, Bool.or_eq_true, Bool.not_eq_true', decide_eq_false_iff_not,
+        not_or, Nat.not_le, Nat.not_lt] at *
+       have low : Access.readOnly.rank = 2 := rfl
+       omega)
 
 theorem no_agents_in_process (f : Facts) : verdict f = .inProcess ↔ f.agents = false := by
   constructor

@@ -18,8 +18,8 @@ import sys
 import time
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tests/connector_base"))
-sys.path.insert(0, str(ROOT / "tests/provider_transport/loopback_tls"))
+sys.path.append(str(ROOT / "tests/connector_base"))
+sys.path.append(str(ROOT / "tests/provider_transport/loopback_tls"))
 from evidence import (arguments, collect, credit, form_pairs, hand, private_ended, private_exited, report,  # noqa: E402
                       require, run_suite, same, select, self_test, teardown)
 from pki import Pki  # noqa: E402

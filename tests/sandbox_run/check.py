@@ -108,6 +108,13 @@ class Case:
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait(timeout=PROCESS_LIMIT)
+        # The verdict is in. A folder that a mutant kept may hold a directory without
+        # any mode bits, which the owner of the output directory could not remove.
+        for parent, names, _ in os.walk(self.app):
+            for name in names:
+                path = os.path.join(parent, name)
+                if not os.path.islink(path):
+                    os.chmod(path, 0o700)
 
 
 def confined(code, what):

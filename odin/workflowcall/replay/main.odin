@@ -14,7 +14,7 @@ import wc ".."
 State :: struct {
 	tries: [wc.MAX_TRIES]int, // the model's stored cells
 	up, acked: bool,
-	step, at, action, child, effect, starts, outcome: int,
+	step, at, decided, child, effect, starts, outcome: int,
 	repeatable, stopped: bool,
 }
 
@@ -46,7 +46,7 @@ decode_action :: proc(row: q.Record, a: mem.Allocator) -> (v: Action, err: q.Dec
 
 decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.Decode_Error) {
 	r := q.expect_record(q.field_value(row, "cur")) or_return
-	q.require_exact_fields(r, {"tries", "up", "step", "at", "action", "child", "effect", "starts", "repeatable",
+	q.require_exact_fields(r, {"tries", "up", "step", "at", "decided", "child", "effect", "starts", "repeatable",
 	                           "stopped", "outcome", "acked"}) or_return
 	cells := q.expect_list(q.field_value(r, "tries")) or_return
 	if len(cells) != wc.MAX_TRIES {return e, bad("tries")}
@@ -59,7 +59,7 @@ decode_expected :: proc(row: q.Record, a: mem.Allocator) -> (e: State, err: q.De
 	e.up = flag(r, "up") or_return
 	e.step = number(r, "step") or_return
 	e.at = number(r, "at") or_return
-	e.action = number(r, "action") or_return
+	e.decided = number(r, "decided") or_return
 	e.child = number(r, "child") or_return
 	e.effect = number(r, "effect") or_return
 	e.starts = number(r, "starts") or_return
@@ -96,14 +96,14 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		for cell, i in s.tries {tries[i] = probe(cell)}
 		action, try := wc.decide_call(tries)
 		switch action {
-		case .Create: s.action, s.at, s.step = 1, try, 1
+		case .Create: s.decided, s.at, s.step = 1, try, 1
 		case .Reopen:
-			s.action, s.at, s.step = 2, try, 2
+			s.decided, s.at, s.step = 2, try, 2
 			if s.child == 1 && s.effect == 1 {
 				if s.repeatable {s.starts += 1} else {s.child, s.effect = 4, 2}
 			}
-		case .Refuse: s.action, s.at, s.step, s.outcome = 3, try, 3, 2
-		case .Uncertain: s.action, s.at, s.step, s.outcome = 4, try, 3, 4
+		case .Refuse: s.decided, s.at, s.step, s.outcome = 3, try, 3, 2
+		case .Uncertain: s.decided, s.at, s.step, s.outcome = 4, try, 3, 4
 		}
 	case "reserve": s.tries[s.at] = 1
 	case "publish": s.tries[s.at], s.child, s.step = 2, 1, 2
@@ -136,7 +136,7 @@ apply_step :: proc(s: ^State, a: Action) -> bool {
 		}
 		s.step = 3
 	case "cancel": s.stopped = true
-	case "crash": s.up, s.step, s.action, s.stopped, s.acked = false, 0, 0, false, true
+	case "crash": s.up, s.step, s.decided, s.stopped, s.acked = false, 0, 0, false, true
 	case "recover": s.up = true
 	case: return false
 	}
@@ -148,7 +148,7 @@ compare :: proc(s: ^State, e: State, diffs: ^[dynamic]q.Field_Diff) -> bool {
 	ok = q.check_field(diffs, "up", e.up, s.up) && ok
 	ok = q.check_field(diffs, "step", e.step, s.step) && ok
 	ok = q.check_field(diffs, "at", e.at, s.at) && ok
-	ok = q.check_field(diffs, "action", e.action, s.action) && ok
+	ok = q.check_field(diffs, "decided", e.decided, s.decided) && ok
 	ok = q.check_field(diffs, "child", e.child, s.child) && ok
 	ok = q.check_field(diffs, "effect", e.effect, s.effect) && ok
 	ok = q.check_field(diffs, "starts", e.starts, s.starts) && ok

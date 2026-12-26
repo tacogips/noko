@@ -42,7 +42,7 @@ PRIVATE_STORE = ["sql_open", "open_handle", "Handle", "derive_token", "cancel_fl
                  "snapshot_build", "reconcile_bound", "issue_bound", "confirm_bound", "load_bound_row", "fill_bound",
                  "receive_bound", "bound_frame", "open_bound_sink", "init_schema_bound", "bound_request_ok",
                  "sql_validate_bound", "derive_store_id", "verify_sink", "issue_and_publish", "confirm", "root_bound",
-                 "open_handle_inner", "init_schema", "load_row", "check_authority"]
+                 "open_handle_inner", "init_schema", "load_row", "check_authority", "fill_keep", "retire_journal"]
 PUBLIC_POLICY = ["receive_decide", "deliver_decide", "ack_decide", "reconcile_decide", "bound_receive_decide",
                  "bound_gate", "zero_effects", "parse_binding", "bindings_valid", "next_cursor"]
 PRIVATE_POLICY = ["read_line", "field", "put", "put_dec"]
@@ -52,7 +52,7 @@ def check(label, source, expect_ok, must_name=None, package_dir=None):
     COUNTER[0] += 1
     d = TMP / f"{COUNTER[0]:03d}-{label}"
     d.mkdir(mode=0o700)
-    (d / "main.odin").write_text(source.replace("@PKG@", os.path.relpath(package_dir, d / "x")))
+    (d / "main.odin").write_text(source.replace("@PKG@", os.path.relpath(package_dir, d)))
     cmd = ["odin", "check", str(d), "-vet", "-no-entry-point"]
     try:
         p = subprocess.run(cmd, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
@@ -74,7 +74,8 @@ def probe(package_dir, alias, public, private, tag):
     body = "main :: proc() {\n" + "".join(f"\t_ = {alias}.{n}\n" for n in public) + "}\n"
     check(f"{tag}-public", head + body, True, package_dir=package_dir)
     for name in private:
-        check(f"{tag}-private-{name}", head + f"main :: proc() {{\n\t_ = {alias}.{name}\n}}\n", False, must_name=name,
+        check(f"{tag}-private-{name}", head + f"main :: proc() {{\n\t_ = {alias}.{name}\n}}\n", False,
+              must_name=f"'{name}' is not exported by '{alias}'",
               package_dir=package_dir)
 
 

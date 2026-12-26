@@ -40,27 +40,27 @@ theorem done_is_whole (u : Upload) (endAt : Nat) (complete : Bool) (acked : Nat)
     (next u endAt complete acked).2 = Step.done ↔ complete = true ∧ endAt = u.total := by
   unfold next
   by_cases hc : complete = true
-  · rw [if_pos hc]
+  · rw [ite_eq_left hc]
     by_cases he : endAt = u.total
-    · rw [if_pos he]
+    · rw [ite_eq_left he]
       exact ⟨fun _ => ⟨hc, he⟩, fun _ => rfl⟩
-    · rw [if_neg he]
-      exact ⟨fun h => by cases h, fun h => absurd h.2 he⟩
-  · rw [if_neg hc]
+    · rw [ite_eq_right he]
+      exact ⟨fun h => (by cases h), fun h => absurd h.2 he⟩
+  · rw [ite_eq_right hc]
     have no : ¬ (complete = true ∧ endAt = u.total) := fun h => hc h.1
     by_cases h1 : acked < u.offset ∨ endAt < acked
-    · rw [if_pos h1]
-      exact ⟨fun h => by cases h, fun h => absurd h no⟩
-    · rw [if_neg h1]
+    · rw [ite_eq_left h1]
+      exact ⟨fun h => (by cases h), fun h => absurd h no⟩
+    · rw [ite_eq_right h1]
       by_cases h2 : acked = u.total
-      · rw [if_pos h2]
-        exact ⟨fun h => by cases h, fun h => absurd h no⟩
-      · rw [if_neg h2]
+      · rw [ite_eq_left h2]
+        exact ⟨fun h => (by cases h), fun h => absurd h no⟩
+      · rw [ite_eq_right h2]
         by_cases h3 : maxStalls < (advance u acked).stalls ∨ maxParts ≤ (advance u acked).parts
-        · rw [if_pos h3]
-          exact ⟨fun h => by cases h, fun h => absurd h no⟩
-        · rw [if_neg h3]
-          exact ⟨fun h => by cases h, fun h => absurd h no⟩
+        · rw [ite_eq_left h3]
+          exact ⟨fun h => (by cases h), fun h => absurd h no⟩
+        · rw [ite_eq_right h3]
+          exact ⟨fun h => (by cases h), fun h => absurd h no⟩
 
 /-- What is known when the upload continues. -/
 theorem again_shape (u : Upload) (endAt : Nat) (complete : Bool) (acked : Nat)
@@ -69,25 +69,25 @@ theorem again_shape (u : Upload) (endAt : Nat) (complete : Bool) (acked : Nat)
       (advance u acked).stalls ≤ maxStalls ∧ (advance u acked).parts < maxParts := by
   unfold next at h ⊢
   by_cases hc : complete = true
-  · rw [if_pos hc] at h
+  · rw [ite_eq_left hc] at h
     by_cases he : endAt = u.total
-    · rw [if_pos he] at h
+    · rw [ite_eq_left he] at h
       cases h
-    · rw [if_neg he] at h
+    · rw [ite_eq_right he] at h
       cases h
-  · rw [if_neg hc] at h ⊢
+  · rw [ite_eq_right hc] at h ⊢
     by_cases h1 : acked < u.offset ∨ endAt < acked
-    · rw [if_pos h1] at h
+    · rw [ite_eq_left h1] at h
       cases h
-    · rw [if_neg h1] at h ⊢
+    · rw [ite_eq_right h1] at h ⊢
       by_cases h2 : acked = u.total
-      · rw [if_pos h2] at h
+      · rw [ite_eq_left h2] at h
         cases h
-      · rw [if_neg h2] at h ⊢
+      · rw [ite_eq_right h2] at h ⊢
         by_cases h3 : maxStalls < (advance u acked).stalls ∨ maxParts ≤ (advance u acked).parts
-        · rw [if_pos h3] at h
+        · rw [ite_eq_left h3] at h
           cases h
-        · rw [if_neg h3]
+        · rw [ite_eq_right h3]
           have ⟨low, high⟩ := not_or.mp h1
           have ⟨stalls, parts⟩ := not_or.mp h3
           exact ⟨by omega, by omega, h2, rfl, by omega, by omega⟩
@@ -130,7 +130,7 @@ theorem follow_counts (steps : List (Nat × Bool × Nat)) :
     obtain ⟨endAt, complete, acked⟩ := s
     unfold follow at h
     by_cases hs : (next u endAt complete acked).2 = Step.again
-    · rw [if_pos hs] at h
+    · rw [ite_eq_left hs] at h
       have count := again_counts u endAt complete acked hs
       have tail := ih (next u endAt complete acked).1 v h
       constructor
@@ -144,7 +144,7 @@ theorem follow_counts (steps : List (Nat × Bool × Nat)) :
           rw [List.length_nil] at one
           omega
         · exact tail.2 hr
-    · rw [if_neg hs] at h
+    · rw [ite_eq_right hs] at h
       cases h
 
 /-- With the part that ends the upload, at most 256 parts are sent. -/

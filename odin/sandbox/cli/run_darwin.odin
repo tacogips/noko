@@ -93,11 +93,18 @@ handle_signals :: proc() {
 		hup_ignored = false
 	}
 	if !hup_ignored {posix.signal(.SIGHUP, on_signal)}
-	// An ignored SIGCHLD survives exec and discards the status that run waits for.
-	when sandbox.MUTANT != "chld_ignored" {
-		reap := posix.SIG_DFL
-		posix.signal(.SIGCHLD, cast(proc "c" (posix.Signal))reap)
+	// An ignored SIGCHLD can discard the status that run waits for. On the tested
+	// Darwin host, inherited ignore alone did not lose the status. Set the
+	// default explicitly before launching children. The mutant explicitly
+	// reinstalls an inherited ignore.
+	reap := posix.SIG_DFL
+	when sandbox.MUTANT == "chld_ignored" {
+		inherited: posix.sigaction_t
+		if posix.sigaction(.SIGCHLD, nil, &inherited) == .OK && rawptr(inherited.sa_handler) == posix.SIG_IGN {
+			reap = posix.SIG_IGN
+		}
 	}
+	posix.signal(.SIGCHLD, cast(proc "c" (posix.Signal))reap)
 	// run writes to our descriptors: a closed reader must be EPIPE.
 	ignore := posix.SIG_IGN
 	posix.signal(.SIGPIPE, cast(proc "c" (posix.Signal))ignore)

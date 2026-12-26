@@ -32,7 +32,7 @@ TIMEOUT = 1800
 WORKERS = 3
 TEST_COUNT = 12
 RUNS = ["signIn", "refused", "revokedEarly", "revokedLate", "disabledEarly", "disabledLate", "lost", "lostUnseen"]
-MODEL_CONTROL = ('(device == "approved" or device == "used")', 'device == "approved"')
+MODEL_CONTROL = ('(device == "approved" or device == "used")', '(device == "approved")')
 # name -> (file, production text, mutated text, test that must fail)
 MUTANTS = {
     "capacity_uses_up": (

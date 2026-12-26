@@ -218,8 +218,9 @@ def main():
                                     "--out-itf", str(target)])
         traces.append(target)
     coverage(traces, require)
-    for bad in ("neverConfirmed", "neverUnknown", "neverStale", "neverDispatched"):
-        text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--invariant", bad,
+    for bad, action in (("neverConfirmed", "admitted"), ("neverUnknown", "step"), ("neverStale", "step"),
+                        ("neverDispatched", "admitted")):
+        text = run("quint-false-" + bad, ["quint", "run", model, "--backend", "rust", "--step", action, "--invariant", bad,
                                            "--max-steps", "12", "--max-samples", "2000", "--seed", "7"],
                    expect_fail=True, timeout=900)
         low = text.lower()
@@ -268,13 +269,24 @@ def main():
         print("cli", label, "failures", len(fails), flush=True)
         require(not fails, f"{label} CLI suite failed:\n" + "\n".join(fails[:12]))
 
-    # ---- a seeded defect must break the shipped command ----------------------------------------------------------------------
-    for mutant, needle in (("drop_owner", "wrong_owner"), ("drop_generation", "stale"), ("equal_expiry", "expired")):
+    # Exercise the outer CLI guards as well as defects that reach the command.
+    for mutant, first_failure in (
+        ("drop_owner", None),
+        ("drop_generation", None),
+        ("equal_expiry", None),
+        ("drop_target", "changed bytes: exit 0 want 1"),
+        ("allow_downgrade", "reinstall below the floor: exit 0 want 1"),
+        ("retain_grant", "revoke noko.document.detect: exit 1 stderr b'noko: connector: revoke: corrupt"),
+    ):
         binary = work / ("noko-" + mutant)
         run("noko-build-" + mutant, ["odin", "build", ROOT / "odin/cmd/noko", "-vet", VET, check_modes.tool(), f"-define:HOST_MUTANT={mutant}", f"-out:{binary}"])
         with (evidence / f"cli-control-{mutant}.log").open("x") as log:
             fails = cli_oracle.suite(binary, work, "ctl-" + mutant, log=log)
-        require(fails, f"control {mutant} did not break the CLI oracle")
+        if first_failure is None:
+            require(not fails, f"outer CLI guards failed with {mutant}:\n" + "\n".join(fails[:12]))
+        else:
+            require(fails and fails[0].startswith(first_failure),
+                    f"control {mutant}: expected first failure {first_failure!r}, got {fails[:1]!r}")
 
     # ---- pristine reruns after every control ---------------------------------------------------------------------------------------
     run("lean-final", [ROOT / ".raven/raven", "lean", "prove", lean])

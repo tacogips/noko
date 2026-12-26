@@ -197,6 +197,7 @@ def invoke_parts(stdout):
 
 
 CSV = b"name,value\nalpha,42\n"
+SERVICE_LINE = b"    effect:  compiles built-in connectors or reads private DIR once and prints JSON; executes nothing, writes nothing\n"
 MD = "| name | value |\n| --- | --- |\n| alpha | 42 |"
 
 
@@ -321,9 +322,13 @@ def input_dependence_and_refusals(lab):
     os.chmod(path, 0o644)
     lab.refused(lab.use("invoke", op, gen, 2, leaf), "loose mode", "unsafe")
     os.chmod(path, 0o600)
-    check(lab.use("invoke", op, gen, 2, leaf).returncode == 0, "restored target runs again")
+    # The change time is part of the target, so the links and modes above ended the approval.
+    lab.refused(lab.use("invoke", op, gen, 2, leaf), "restored target", "target_changed")
+    gen = lab.doc(lab.simple("revoke", op, gen, 2), "revoke restored", "noko.connector.change/1").get("generation", gen)
+    gen = lab.doc(lab.activate(op, gen, 2, leaf, second), "reapprove restored", "noko.connector.change/1").get("generation", gen)
+    check(lab.use("invoke", op, gen, 2, leaf).returncode == 0, "reapproved target runs again")
     lab.refused(lab.use("invoke", op, gen, 2, "missing.csv"), "missing leaf", "missing")
-    lab.refused(lab.use("invoke", op, gen, 2, "../x"), "dotted leaf", "invalid_request", 1)
+    lab.refused(lab.use("invoke", op, gen, 2, "../x"), "dotted leaf", "invalid_request", 2)
     lab.put("replacement.csv", second)
     (Path(lab.input) / "replacement.csv").rename(path)
     lab.refused(lab.use("invoke", op, gen, 2, leaf), "same bytes, new file", "target_changed")
@@ -353,30 +358,39 @@ def expiry_and_limits(lab):
     beyond = b"c" * 500_001
     lab.put("exact.txt", exact)
     lab.put("beyond.txt", beyond)
+    gen = lab.doc(lab.simple("remove", op, gen, 2), "remove revoked", "noko.connector.change/1").get("generation", gen)
     lab.refused(lab.install(op, 1), "downgrade after remove", "downgrade")
+    gen = lab.doc(lab.install(op, 2), "reinstall release 2", "noko.connector.change/1").get("generation", gen)
     gen = lab.doc(lab.simple("upgrade", op, gen, 2, ["--release", "2", "--new-pin", lab.pin(op, 2)]), "noop upgrade", "noko.connector.change/1").get("generation", gen) \
         if False else gen
-    # A second operation with release 1 for the boundary: detect (installed fresh, release 1).
+    # Release 1 for the boundary. Every operation of this store has the floor 2, so detect
+    # starts in a store of its own.
+    first = Lab(lab.binary, lab.base / "limits", lab.log)
+    first.vendor = lab.vendor
+    first.store_id = first.doc(first.run(["connector", "create", "--store", first.store]), "create limits", "noko.connector.create/1").get("store")
+    first.put("exact.txt", exact)
+    first.put("beyond.txt", beyond)
     d = "noko.document.detect"
-    dgen = lab.inspect(d).get("generation", 0)
-    dgen = lab.doc(lab.install(d, 1), "install detect r1", "noko.connector.change/1").get("generation", dgen)
-    lab.refused(lab.activate(d, dgen, 1, "beyond.txt", beyond), "release 1 beyond 500000", "limit")
-    check(lab.inspect(d).get("state") == "inactive" and lab.inspect(d).get("generation") == dgen, "refused activation changed the slot")
-    act = lab.doc(lab.activate(d, dgen, 1, "exact.txt", exact), "release 1 at 500000", "noko.connector.change/1")
+    dgen = first.inspect(d).get("generation", 0)
+    dgen = first.doc(first.install(d, 1), "install detect r1", "noko.connector.change/1").get("generation", dgen)
+    first.refused(first.activate(d, dgen, 1, "beyond.txt", beyond), "release 1 beyond 500000", "limit")
+    first.check(first.inspect(d).get("state") == "inactive" and first.inspect(d).get("generation") == dgen, "refused activation changed the slot")
+    act = first.doc(first.activate(d, dgen, 1, "exact.txt", exact), "release 1 at 500000", "noko.connector.change/1")
     dgen = act.get("generation", dgen)
-    ok = lab.use("invoke", d, dgen, 1, "exact.txt")
-    check(ok.returncode == 0 and json.loads(invoke_parts(ok.stdout)[0]) == {"format": "text"}, "release 1 admits exactly 500000")
-    lab.refused(lab.use("invoke", d, dgen, 1, "exact.txt", ["--max-input-bytes", "499999"]), "cap minus one", "limit")
-    dgen = lab.doc(lab.simple("revoke", d, dgen, 1), "revoke", "noko.connector.change/1").get("generation", dgen)
-    up = lab.doc(lab.simple("upgrade", d, dgen, 1, ["--release", "2", "--new-pin", lab.pin(d, 2)]), "upgrade", "noko.connector.change/1")
+    ok = first.use("invoke", d, dgen, 1, "exact.txt")
+    first.check(ok.returncode == 0 and json.loads(invoke_parts(ok.stdout)[0]) == {"format": "text"}, "release 1 admits exactly 500000")
+    first.refused(first.use("invoke", d, dgen, 1, "exact.txt", ["--max-input-bytes", "499999"]), "cap minus one", "limit")
+    dgen = first.doc(first.simple("revoke", d, dgen, 1), "revoke", "noko.connector.change/1").get("generation", dgen)
+    up = first.doc(first.simple("upgrade", d, dgen, 1, ["--release", "2", "--new-pin", first.pin(d, 2)]), "upgrade", "noko.connector.change/1")
     dgen = up.get("generation", dgen)
-    act = lab.doc(lab.activate(d, dgen, 2, "beyond.txt", beyond), "release 2 beyond 500000", "noko.connector.change/1")
+    act = first.doc(first.activate(d, dgen, 2, "beyond.txt", beyond), "release 2 beyond 500000", "noko.connector.change/1")
     dgen = act.get("generation", dgen)
-    ok = lab.use("invoke", d, dgen, 2, "beyond.txt")
-    check(ok.returncode == 0 and json.loads(ok.stdout)["release"] == 2, "release 2 admits the file beyond release 1")
+    ok = first.use("invoke", d, dgen, 2, "beyond.txt")
+    first.check(ok.returncode == 0 and json.loads(ok.stdout)["release"] == 2, "release 2 admits the file beyond release 1")
     # Handler failures run once and print nothing.
     lab.put("bad.txt", b"ab\xff")
-    act = lab.doc(lab.simple("revoke", d, dgen, 2), "revoke", "noko.connector.change/1")
+    act = first.doc(first.simple("revoke", d, dgen, 2), "revoke", "noko.connector.change/1")
+    lab.fails.extend(first.fails)
     c = "noko.document.convert"
     cgen = lab.inspect(c).get("generation", 0)
     cact = lab.doc(lab.activate(c, cgen, 2, "bad.txt", b"ab\xff"), "activate bad text", "noko.connector.change/1")
@@ -688,7 +702,11 @@ def suite(binary, work, label, log=None):
     h = lab.run(["connector", "--help"])
     check(h.returncode == 0 and h.stderr == b"" and b"noko connector" in h.stdout and h.stdout == lab.run(["connector", "-h"]).stdout, "help")
     root = lab.run(["--help"])
-    check(root.returncode == 0 and b"connector" not in root.stdout and b"gmail" not in root.stdout, "root discovery changed unexpectedly")
+    # The service discovery help names its built-in connectors.
+    lines = root.stdout.splitlines(keepends=True)
+    others = b"".join(line for line in lines if line != SERVICE_LINE)
+    check(root.returncode == 0 and lines.count(SERVICE_LINE) == 1
+          and b"connector" not in others and b"gmail" not in others, "root discovery changed unexpectedly")
     check(lab.run(["--help"]).stdout == root.stdout, "root discovery is not deterministic")
     zero = "0" * 64
     for args in (["connector"], ["connector", "bogus"], ["connector", "list", "x"], ["connector", "create"],
@@ -696,12 +714,15 @@ def suite(binary, work, label, log=None):
                  ["connector", "inspect", "--store=" + lab.store], ["connector", "create", "--store", "relative"],
                  ["connector", "create", "--store", lab.store, "--store", lab.store],
                  ["connector", "revoke", "--store", lab.store, "--store-id", zero, "--operation", "noko.pdf.info",
-                  "--generation", "1", "--pin", zero, "--authorize-read"],
-                 ["connector", "inspect", "--store", lab.store, "--store-id", zero, "--operation", "noko.gmail.send"],
+                  "--generation", "1", "--pin", zero, "--authorize-read"]):
+        q = lab.run(args)
+        check(q.returncode == 2 and q.stdout == b"" and q.stderr.startswith(b"noko: connector: "),
+              f"refusal {args[:3]}: {q.returncode} {q.stderr[:80]!r}")
+    for args in (["connector", "inspect", "--store", lab.store, "--store-id", zero, "--operation", "noko.gmail.send"],
                  ["connector", "install", "--store", lab.store, "--store-id", zero, "--operation", "noko.pdf.info",
                   "--release", "3", "--generation", "0", "--pin", zero]):
         q = lab.run(args)
-        check(q.returncode == 2 and q.stdout == b"" and q.stderr.startswith(b"noko: connector: "),
+        check((q.returncode, q.stdout, q.stderr) == (2, b"", b"noko: connector: refused: unsupported\n"),
               f"refusal {args[:3]}: {q.returncode} {q.stderr[:80]!r}")
     check(list(Path(lab.store).iterdir()) == [], "refusals touched the store directory")
 

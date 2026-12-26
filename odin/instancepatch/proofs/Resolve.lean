@@ -20,7 +20,7 @@ theorem resolve_sound (base m : Nat) (ps : List (Option Nat))
   cases ps with
   | nil => simp [resolve] at h
   | cons p ps =>
-    unfold resolve at h
+    simp only [resolve] at h
     split at h
     · rename_i hc
       have hm : need base p = m := Option.some.inj h
@@ -36,7 +36,7 @@ theorem resolve_keeps_base (base m : Nat) (ps : List (Option Nat))
   cases ps with
   | nil => simp [resolve] at h
   | cons p ps =>
-    unfold resolve at h
+    simp only [resolve] at h
     split at h
     · rename_i hc
       have hm : need base p = m := Option.some.inj h
@@ -61,5 +61,5 @@ theorem resolve_complete (base m : Nat) (ps : List (Option Nat)) (hne : ps ≠ [
       · intro q hq
         rw [hp]
         exact hall q (List.mem_cons.mpr (Or.inr hq))
-    unfold resolve
-    rw [if_pos hc, hp]
+    simp only [resolve]
+    rw [ite_eq_left hc, hp]

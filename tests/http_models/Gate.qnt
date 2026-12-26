@@ -45,13 +45,13 @@ module Gate {
   // gate_wait checks its stop sources first, so a stopped waiter never tries.
   action tryGate(i: int): bool = {
     val won = holder == 0 or NO_GATE
-    val next = if (won) i else holder
+    val heir = if (won) i else holder
     all {
       phase.get(i) == "waiting",
       or { not(stopped.get(i)), TRY_AFTER_STOP },
-      holder' = next,
+      holder' = heir,
       phase' = if (won) phase.set(i, "held") else phase,
-      obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(next) },
+      obs' = { kind: "try", id: idName(i), out: flag(won), holder: idName(heir) },
       slot' = slot, posts' = posts, stopped' = stopped,
     }
   }
@@ -65,10 +65,10 @@ module Gate {
   }
 
   // open, reserve or validation failed. A failed launch may miss its drain.
-  action refuseWith(i: int, next: int): bool = all {
+  action refuseWith(i: int, heir: int): bool = all {
     phase.get(i) == "held",
     phase' = phase.set(i, "leaving"),
-    slot' = next,
+    slot' = heir,
     obs' = NONE, holder' = holder, posts' = posts, stopped' = stopped,
   }
   action refuse(i: int): bool = refuseWith(i, slot)
@@ -77,13 +77,13 @@ module Gate {
   // A successful dial proves the slot free, then turn_dial gives the gate back.
   action dialOk(i: int): bool = {
     val won = holder == i
-    val next = if (won) 0 else holder
+    val heir = if (won) 0 else holder
     all {
       phase.get(i) == "reserved",
       slot' = 0,
-      holder' = next,
+      holder' = heir,
       phase' = phase.set(i, "dialed"),
-      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
+      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(heir) },
       posts' = posts, stopped' = stopped,
     }
   }
@@ -97,10 +97,10 @@ module Gate {
   }
 
   // release and supervise: the slot becomes free, or stays with the supervisor.
-  action dropWith(i: int, next: int): bool = all {
+  action dropWith(i: int, heir: int): bool = all {
     or { phase.get(i) == "reserved", phase.get(i) == "failed" },
     phase' = phase.set(i, "leaving"),
-    slot' = next,
+    slot' = heir,
     obs' = NONE, holder' = holder, posts' = posts, stopped' = stopped,
   }
   action drop(i: int): bool = dropWith(i, if (slot == i) 0 else slot)
@@ -109,12 +109,12 @@ module Gate {
   // The deferred turn_leave of perform_ops.
   action leave(i: int): bool = {
     val won = holder == i
-    val next = if (won and not(KEEP_ON_LEAVE)) 0 else holder
+    val heir = if (won and not(KEEP_ON_LEAVE)) 0 else holder
     all {
       phase.get(i) == "leaving",
-      holder' = next,
+      holder' = heir,
       phase' = phase.set(i, "done"),
-      obs' = if (KEEP_ON_LEAVE) NONE else { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
+      obs' = if (KEEP_ON_LEAVE) NONE else { kind: "release", id: idName(i), out: flag(won), holder: idName(heir) },
       slot' = slot, posts' = posts, stopped' = stopped,
     }
   }
@@ -156,11 +156,11 @@ module Gate {
   // A second release by a turn that no longer holds the gate.
   action lateRelease(i: int): bool = {
     val won = holder == i or RELEASE_UNCHECKED
-    val next = if (won) 0 else holder
+    val heir = if (won) 0 else holder
     all {
       or { phase.get(i) == "dialed", phase.get(i) == "done" },
-      holder' = next,
-      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(next) },
+      holder' = heir,
+      obs' = { kind: "release", id: idName(i), out: flag(won), holder: idName(heir) },
       slot' = slot, posts' = posts, phase' = phase, stopped' = stopped,
     }
   }

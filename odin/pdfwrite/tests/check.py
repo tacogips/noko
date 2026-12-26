@@ -383,6 +383,9 @@ def rotations(path):
 A = [("A-1", 200, 300), ("A-2", 210, 310), ("A-3", 220, 320)]
 B = [("B-1", 400, 500), ("B-2", 410, 510)]
 
+FONT_REFUSED = b"noko: error: the PDF uses an unsupported feature (unsupported-content)\n"
+VALID = {"schema": "noko.pdf.validate/1", "valid": True, "findings": []}
+
 # --- sections -----------------------------------------------------------------------------------
 
 
@@ -396,7 +399,18 @@ def pages_section():
     result = succeed("merge", "merge", a, b, "--output", out)
     check(result.get("operation") == "merge" and result.get("outputs") == [str(out)], f"merge line {result}")
     check(texts(out) == ["A-1", "A-2", "A-3", "B-1", "B-2"], "merge order")
-    succeed("validate merged", "validate", out)
+    # Fonts are outside the strict subset of noko-pdf-inspection.md, before and after.
+    for path in (a, b, out):
+        proc = run("validate", path)
+        check((proc.returncode, proc.stdout, proc.stderr) == (4, b"", FONT_REFUSED),
+              f"validate {path.name}: exit {proc.returncode} {proc.stdout!r} {proc.stderr!r}")
+    plain_a = area.put("plain-a.pdf", oracle.document(A, title="Alpha", plain=True))
+    plain_b = area.put("plain-b.pdf", oracle.document(B, title="Beta", plain=True))
+    plain = area.out / "plain-merged.pdf"
+    succeed("merge plain", "merge", plain_a, plain_b, "--output", plain)
+    for path, count in ((plain_a, 3), (plain_b, 2), (plain, 5)):
+        line = succeed(f"validate {path.name}", "validate", path)
+        check(line == VALID | {"pageCount": count}, f"validate {path.name}: {line}")
 
     cases = [
         ("extract", ["extract-pages", a, "--pages", "3,1"], ["A-3", "A-1"]),

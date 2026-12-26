@@ -48,7 +48,7 @@ module ask {
     moves' = 0, posting' = false,
   }
 
-  action select(i: int): bool = all {
+  action choose(i: int): bool = all {
     not(posting), moves < 6,
     selected' = i, moves' = moves + 1, ev' = none, post' = false,
     a' = a, seen' = seen, list' = list, want' = want, read' = read, flight' = flight,
@@ -135,7 +135,7 @@ module ask {
     nondet i = oneOf(Set(0, 1, 2))
     nondet t = oneOf(flight.map(f => f.ticket).union(Set(0)))
     any {
-      select(i), need, posted, hubFull, change, take, answer(t), load,
+      choose(i), need, posted, hubFull, change, take, answer(t), load,
     }
   }
 
@@ -148,25 +148,25 @@ module ask {
   }
 
   run detail_run =
-    init.then(select(1)).then(need).then(posted).then(answer(1)).then(load).then(take).then(need)
+    init.then(choose(1)).then(need).then(posted).then(answer(1)).then(load).then(take).then(need)
       .expect(not(post) and posts == 1)
 
   // Accepted, but the detail is not on screen yet: no second request.
   run answered_waits_run =
-    init.then(select(1)).then(need).then(posted).then(answer(1)).then(need)
+    init.then(choose(1)).then(need).then(posted).then(answer(1)).then(need)
       .expect(not(post))
 
   // The list changed while the request was open; the refusal asks again.
   run stale_run =
-    init.then(select(1)).then(need).then(posted).then(change).then(answer(1)).then(need)
+    init.then(choose(1)).then(need).then(posted).then(change).then(answer(1)).then(need)
       .expect(post and ev.key == 21 and refusals == 1)
 
   run back_and_forth_run =
-    init.then(select(1)).then(need).then(posted).then(select(2)).then(need).expect(not(post))
-      .then(answer(1)).then(need).then(posted).then(select(1)).then(answer(2)).then(need).then(posted)
+    init.then(choose(1)).then(need).then(posted).then(choose(2)).then(need).expect(not(post))
+      .then(answer(1)).then(need).then(posted).then(choose(1)).then(answer(2)).then(need).then(posted)
       .expect(posts == 3 and posts <= moves)
 
   run full_hub_run =
-    init.then(select(1)).then(need).then(hubFull).then(need).expect(post)
+    init.then(choose(1)).then(need).then(hubFull).then(need).expect(post)
       .then(posted).expect(posts == 1)
 }

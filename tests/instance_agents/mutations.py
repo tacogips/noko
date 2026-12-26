@@ -76,6 +76,8 @@ def one(mutant):
     tree.mkdir(parents=True)
     shutil.copytree(ROOT / "odin", tree / "odin", symlinks=True)
     (tree / "vendor").symlink_to(ROOT / "vendor")
+    (tree / "examples").symlink_to(ROOT / "examples")
+    shutil.copytree(ROOT / "tests", tree / "tests")
     for file, anchor, replacement in edits:
         verdicts.replace_once(tree / file, anchor, replacement, name)
     for i, control in enumerate(controls):

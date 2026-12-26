@@ -10,11 +10,11 @@ package providertransport
 // itself as a helper.
 
 import "core:c"
-import "core:log"
 import "core:mem"
 // Only the witness replay uses these, and only when traces are passed in.
 @(require) import "core:encoding/json"
 @(require) import "core:fmt"
+@(require) import "core:log"
 @(require) import "core:os"
 @(require) import "core:strings"
 import "core:sync"

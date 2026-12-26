@@ -155,13 +155,13 @@ theorem run_refused_certain (es : List Event) :
         · rfl
         · rw [unsure_latched s e hb] at hn
           exact Bool.noConfusion hn
-      · rw [if_pos hc]
+      · rw [ite_eq_left hc]
         simp only [List.mem_cons, not_or]
         exact ⟨not_lost hn, hm⟩
     · rename_i hc
       obtain ⟨hs, hn⟩ := refused_is_certain s e h
       refine ⟨hs, ?_⟩
-      rw [if_neg hc]
+      rw [ite_eq_right hc]
       simp only [List.mem_singleton]
       exact not_lost hn
 

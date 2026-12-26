@@ -31,8 +31,9 @@ inductive Step : W → W → Prop
 
 theorem opened (n c used limit : Nat) (h : Room ⟨n, c, 0, 0, 0, used, limit⟩) :
     Inv ⟨n, c, 0, 0, 0, used, limit⟩ := by
-  simp only [Room, Inv] at *
-  omega
+  obtain ⟨h1, h2⟩ := h
+  dsimp only at h1 h2
+  refine ⟨?_, ?_, ?_, ?_⟩ <;> dsimp only <;> omega
 
 theorem kept {a b : W} (h : Inv a) (s : Step a b) : Inv b := by
   cases s <;> simp only [Inv] at * <;> omega

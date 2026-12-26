@@ -216,9 +216,10 @@ def _hex(data):
 # --- documents --------------------------------------------------------------------------------
 
 
-def document(pages, title=None, outline=False, handler=None, file_id=bytes(range(16))):
+def document(pages, title=None, outline=False, handler=None, file_id=bytes(range(16)), plain=False):
     """pages: a list of (mark, width, height). Each page shows its mark in
-    Helvetica. outline adds one top level bookmark per page. With a handler
+    Helvetica. plain leaves out the font and the text: each page fills a
+    rectangle, which the strict `noko pdf validate` admits. outline adds one top level bookmark per page. With a handler
     every string and stream outside the encryption dictionary is encrypted."""
     count = len(pages)
     font = 3
@@ -242,12 +243,14 @@ def document(pages, title=None, outline=False, handler=None, file_id=bytes(range
     objects[1] = catalog + b" >>"
     kids = b" ".join(b"%d 0 R" % (first_page + i) for i in range(count))
     objects[2] = b"<< /Type /Pages /Kids [" + kids + b"] /Count %d >>" % count
-    objects[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
+    if not plain:
+        objects[font] = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"
     for i, (mark, width, height) in enumerate(pages):
         objects[first_page + i] = (
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 %d %d] /Contents %d 0 R "
-            b"/Resources << /Font << /F1 %d 0 R >> >> >>" % (width, height, first_content + i, font))
-        data = b"BT /F1 24 Tf 20 40 Td (%s) Tj ET" % mark.encode("ascii")
+            b"/Resources %s >>" % (width, height, first_content + i,
+                                   b"<< >>" if plain else b"<< /Font << /F1 %d 0 R >> >>" % font))
+        data = b"20 40 24 24 re f" if plain else b"BT /F1 24 Tf 20 40 Td (%s) Tj ET" % mark.encode("ascii")
         if handler:
             data = handler.encrypt(first_content + i, data)
         objects[first_content + i] = b"<< /Length %d >>\nstream\n" % len(data) + data + b"\nendstream"

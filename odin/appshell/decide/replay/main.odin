@@ -81,7 +81,7 @@ compare :: proc(path: string, n: int, c: decide.Confirm, send: bool, state: json
 	want, ok := state["c"].(json.Object)
 	if !ok {fail(where_, "no record")}
 	if phase_name(c.phase) != text_of(where_, want["phase"]) {mismatch(path, n, "phase")}
-	if c.run != integer(where_, want["run"]) {mismatch(path, n, "run")}
+	if c.run != integer(where_, want["runId"]) {mismatch(path, n, "runId")}
 	if c.ticket != integer(where_, want["ticket"]) {mismatch(path, n, "ticket")}
 	if send != boolean(where_, state["sent"]) {mismatch(path, n, "sent")}
 }
@@ -105,7 +105,7 @@ main :: proc() {
 				event, _ := state["ev"].(json.Object)
 				e := decide.Confirm_Event {
 					kind   = kind_of(where_, text_of(where_, event["kind"])),
-					run    = integer(where_, event["run"]),
+					run    = integer(where_, event["runId"]),
 					ticket = integer(where_, event["ticket"]),
 					live   = boolean(where_, event["live"]),
 				}

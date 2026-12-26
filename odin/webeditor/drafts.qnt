@@ -35,14 +35,14 @@ module workflow_drafts {
     else best)
 
   action record(name: str, i: int, r: int, g: bool, result: str, list: List[Slot],
-                next: int, age: int, saved: bool, late: bool): bool = all {
+                fresh: int, age: int, saved: bool, late: bool): bool = all {
     op' = name,
     inSlot' = i,
     inRev' = r,
     inGood' = g,
     out' = result,
     slots' = list,
-    nextRev' = next,
+    nextRev' = fresh,
     serial' = age,
     savedGood' = saved,
     lateChange' = late,

@@ -181,7 +181,9 @@ theorem guard_rest (room : Nat) (parts : List Nat) :
   | nil => intro used h; simp [guardGo, tailLen, h]
   | cons p rest ih =>
     intro used _
-    simp only [guardGo, tailLen]
+    have whole : tailLen (p :: rest) = 1 + p + tailLen rest := rfl
+    rw [whole]
+    simp only [guardGo]
     split
     · rename_i hf
       rw [guardFits_iff] at hf
@@ -190,22 +192,25 @@ theorem guard_rest (room : Nat) (parts : List Nat) :
       rw [e]
     · rename_i hf
       rw [guardFits_iff] at hf
-      rw [if_neg (by omega)]
+      rw [ite_eq_right (by omega)]
 
 /-- With `fixed` bytes around the list, the guard admits the parts exactly when
 the serialized block is within `room`, and then holds its length. -/
 theorem guard_agrees (room fixed p : Nat) (rest : List Nat) :
     guardGo room fixed 0 (p :: rest) =
       if fixed + joinedLen (p :: rest) ≤ room then some (fixed + joinedLen (p :: rest)) else none := by
-  simp only [guardGo, joinedLen]
+  have whole : joinedLen (p :: rest) = p + tailLen rest := rfl
+  rw [whole]
+  simp only [guardGo]
   split
   · rename_i hf
     rw [guardFits_iff] at hf
     rw [guard_rest room rest (fixed + 0 + p) hf]
-    simp [Nat.add_assoc]
+    have e : fixed + 0 + p + tailLen rest = fixed + (p + tailLen rest) := by omega
+    rw [e]
   · rename_i hf
     rw [guardFits_iff] at hf
-    rw [if_neg (by omega)]
+    rw [ite_eq_right (by omega)]
 
 /-- A list sent in two pieces, the first with its parent, keeps its order. -/
 theorem cut_keeps_order {α : Type} (k : Nat) (l : List α) : l.take k ++ l.drop k = l :=

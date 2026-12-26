@@ -163,8 +163,8 @@ module git_step {
 
   action user_commits = all {
     s.tip != 3, s.tip != 4,
-    val next = if (s.tip == 0) 4 else 3
-    emit({...s, tip:next, inBranch:s.inBranch.union(Set(next))}, silent)
+    val made = if (s.tip == 0) 4 else 3
+    emit({...s, tip:made, inBranch:s.inBranch.union(Set(made))}, silent)
   }
   action user_switches = all {
     not(s.switched), s.phase != "end",
@@ -196,7 +196,7 @@ module git_step {
       emit({...s, remote:1, lateSend:false}, silent)
     }
   // A step that ended Lost is repeated by a later resume.
-  action resume_run = all {
+  action resume = all {
     s.phase == "end", s.result == "lost", not(s.stopped),
     if (s.commitOk) all {
       s.pushAttempt < 3,
@@ -278,7 +278,7 @@ module git_step {
 
   action step = any {
     scan, prepare, update_ok, update_fail, entry_without_ref, observe, sync, user_commits, user_switches,
-    kill, late_lands, resume_run, cancel, next_step, read_remote, send_ok, send_lost, send_refused,
+    kill, late_lands, resume, cancel, next_step, read_remote, send_ok, send_lost, send_refused,
     remote_moves, read_again, idle
   }
 
@@ -327,8 +327,8 @@ module git_step {
     .then(all { assert(s.result == "ok" and s.remote == 1 and safe), done })
   run push_needs_permission_run = init_with(true, false, 0).then(scan_with(true)).then(prepare).then(update_ok)
     .then(observe_with(true)).then(sync).then(next_step).then(read_remote_with(true))
+    .then(all { assert(s.phase == "push_send" and s.sent == 0 and s.remote == 0 and safe), done })
     .then(send_ok.fail())
-    .then(all { assert(s.sent == 0 and s.remote == 0 and safe), done })
   run killed_push_landed_run = init_with(true, true, 0).then(scan_with(true)).then(prepare).then(update_ok)
     .then(observe_with(true)).then(sync).then(next_step).then(read_remote_with(true)).then(send_ok).then(kill)
     .then(read_remote_with(true))
