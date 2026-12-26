@@ -11,13 +11,7 @@ import "core:testing"
 
 // The budget row, each field typed as it is stored.
 @(private)
-raw_budget :: proc(t: ^testing.T, s: ^Store) -> string {
-	h, ok := prepare(s, "SELECT quote(requests)||','||quote(bytes)||','||quote(refs)||','||quote(epoch)||','||quote(pend_requests)||','||quote(pend_bytes) FROM budgets")
-	if !testing.expect(t, ok) {return ""}
-	defer sqlite3_finalize(h.h)
-	if !testing.expect_value(t, sqlite3_step(h.h), i32(SQLITE_ROW)) {return ""}
-	return col_text(h, 0, context.temp_allocator)
-}
+RAW_BUDGET :: "SELECT quote(requests)||','||quote(bytes)||','||quote(refs)||','||quote(epoch)||','||quote(pend_requests)||','||quote(pend_bytes) FROM budgets"
 
 @(private)
 ZERO_BUDGET :: "UPDATE budgets SET requests=0,bytes=0,refs=0,epoch=0,pend_requests=0,pend_bytes=0"
@@ -57,12 +51,15 @@ check_corrupt_reservations :: proc(t: ^testing.T) {
 	for fields in corrupt {
 		if !testing.expect(t, exec(&s, ZERO_BUDGET), "zero") {return}
 		if !testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET %s", fields)), fields) {return}
-		before := raw_budget(t, &s)
+		before, held := kept_record(&s, RAW_BUDGET, context.temp_allocator, t, report_to_test)
+		if !held {return}
 		other: Ledger
 		testing.expectf(t, ledger_begin(&other, &s, key, 0) == .Storage && other == {}, "%s was accepted", fields)
 		granted, rst := ledger_reserve(&l, 10)
 		testing.expectf(t, rst != .Ok && granted == 0, "%s dispatched", fields)
-		testing.expectf(t, raw_budget(t, &s) == before, "%s: %s became %s", fields, before, raw_budget(t, &s))
+		after, kept := kept_record(&s, RAW_BUDGET, context.temp_allocator, t, report_to_test)
+		if !kept {return}
+		testing.expectf(t, after == before, "%s: %s became %s", fields, before, after)
 	}
 }
 

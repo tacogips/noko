@@ -12,6 +12,7 @@ import "core:strconv"
 import "core:strings"
 import "core:sys/posix"
 import "core:time"
+import "core:unicode/utf8"
 
 foreign import sqlite "../../../vendor/hako/.raven/libhako_sqlite.a"
 foreign sqlite {
@@ -183,6 +184,19 @@ col_kept :: proc(st: Stmt, col: i32, a: mem.Allocator, out: ^string) -> bool {
 	return len(out^) == int(sqlite3_column_bytes(st.h, col))
 }
 
+// The bytes of a TEXT column, borrowed until the statement steps or ends. False
+// when they are longer than limit or could not be read. The caller asks the
+// stored type first.
+@(private)
+col_view :: proc(st: Stmt, col: i32, limit: int) -> (string, bool) {
+	n := int(sqlite3_column_bytes(st.h, col))
+	if n > limit {return "", false}
+	if n == 0 {return "", true}
+	p := sqlite3_column_text(st.h, col)
+	if p == nil {return "", false}
+	return string(([^]u8)(p)[:n]), true
+}
+
 // Key binds principal, account, operation, query, page size and version. It is
 // empty when there is no memory for it, so a cut key never names another
 // collection.
@@ -261,23 +275,27 @@ store_load :: proc(s: ^Store, key: string, allocator: mem.Allocator) -> (c: Coll
 // Fills c inside the caller's transaction. The caller destroys c on failure.
 @(private)
 load_snapshot :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> (found: bool, status: Status) {
-	// The last column says that every number and the cursor have the stored type,
-	// and that the numbers are in range. A BLOB cursor reads as text but never
+	// The last column says that every number and text has the stored type, and
+	// that the numbers are in range. A BLOB cursor reads as text but never
 	// compares equal to it.
-	h, ok := prepare(s, "SELECT bound,version,gen,cursor,done,calls,typeof(version)='integer' AND typeof(gen)='integer' AND typeof(done)='integer' AND typeof(calls)='integer' AND typeof(cursor)='text' AND gen>=0 AND calls>=0 AND done IN (0,1) FROM heads WHERE key=?1")
+	h, ok := prepare(s, "SELECT bound,version,gen,cursor,done,calls,typeof(bound)='text' AND typeof(version)='integer' AND typeof(gen)='integer' AND typeof(done)='integer' AND typeof(calls)='integer' AND typeof(cursor)='text' AND gen>=0 AND calls>=0 AND done IN (0,1) FROM heads WHERE key=?1")
 	if !ok {return false, .Storage}
 	defer sqlite3_finalize(h.h)
 	if !bind_text(h, 1, key) {return false, .Storage}
 	rc := sqlite3_step(h.h)
 	if rc == SQLITE_DONE {return false, .Ok}
 	if rc != SQLITE_ROW || sqlite3_column_int64(h.h, 6) != 1 {return false, .Storage}
-	bound := col_text(h, 0, context.temp_allocator)
-	version := sqlite3_column_int64(h.h, 1)
+	// Everything is bounded before it is copied.
+	bound, bound_ok := col_view(h, 0, len(key))
+	if !bound_ok || bound != key || sqlite3_column_int64(h.h, 1) != SCHEMA_VERSION {return false, .Storage}
 	c.gen = u64(sqlite3_column_int64(h.h, 2))
-	if !col_kept(h, 3, allocator, &c.cursor) {return false, .Storage}
+	if c.gen > MAX_PAGES {return false, .Storage}
+	cursor, cursor_ok := col_view(h, 3, MAX_TEXT)
+	if !cursor_ok {return false, .Storage}
+	copied: bool
+	if c.cursor, copied = clone_checked(cursor, allocator); !copied {return false, .Storage}
 	c.done = sqlite3_column_int64(h.h, 4) == 1
 	c.calls = u64(sqlite3_column_int64(h.h, 5))
-	if bound != key || version != SCHEMA_VERSION {return false, .Storage}
 	// The head before the first page, a head with a page to read, or the end.
 	// Any other shape would skip pages or start over.
 	switch {
@@ -295,25 +313,42 @@ load_snapshot :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.All
 	return true, .Ok
 }
 
+// Reads the committed rows. c.gen is already set. A row that no commit could
+// have written is Storage: another type, an id that is not valid or not after
+// the one before it, a snippet that is too long or not UTF-8, more rows than
+// one collection may reference, or a row before the first page. A decoded id
+// can repeat although the stored values differ, so the order is judged here.
 @(private)
 load_rows :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
-	r, ok := prepare(s, "SELECT id,thread,snippet FROM rows WHERE key=?1 ORDER BY id")
+	r, ok := prepare(s, "SELECT id,thread,snippet,typeof(id)='text' AND typeof(thread)='text' AND typeof(snippet)='text' FROM rows WHERE key=?1 ORDER BY id")
 	if !ok {return .Storage}
 	defer sqlite3_finalize(r.h)
 	if !bind_text(r, 1, key) {return .Storage}
 	for {
 		step := sqlite3_step(r.h)
 		if step == SQLITE_DONE {return .Ok}
-		if step != SQLITE_ROW {return .Storage}
+		if step != SQLITE_ROW || sqlite3_column_int64(r.h, 3) != 1 {return .Storage}
+		if c.gen == 0 || len(c.rows) >= MAX_REFS {return .Storage}
+		id, id_ok := col_view(r, 0, MAX_ID)
+		thread, thread_ok := col_view(r, 1, MAX_ID)
+		snippet, snippet_ok := col_view(r, 2, MAX_METADATA)
+		if !id_ok || !thread_ok || !snippet_ok {return .Storage}
+		if !valid_id(id) || !valid_id(thread) || !utf8.valid_string(snippet) {return .Storage}
+		if len(c.rows) > 0 && c.rows[len(c.rows) - 1].id >= id {return .Storage}
 		// Appended first, so that collection_destroy releases a partial row.
 		if _, err := append(&c.rows, Item{}); err != nil {return .Storage}
 		it := &c.rows[len(c.rows) - 1]
-		if !col_kept(r, 0, allocator, &it.id) || !col_kept(r, 1, allocator, &it.thread) || !col_kept(r, 2, allocator, &it.snippet) {
-			return .Storage
-		}
+		id_kept, thread_kept, snippet_kept: bool
+		it.id, id_kept = clone_checked(id, allocator)
+		it.thread, thread_kept = clone_checked(thread, allocator)
+		it.snippet, snippet_kept = clone_checked(snippet, allocator)
+		if !id_kept || !thread_kept || !snippet_kept {return .Storage}
 	}
 }
 
+// Reads the consumed cursors. A collection has one for every page but the first
+// and at most MAX_PAGES pages. Their contents are judged by history_sound, so
+// that replay can still load a malformed history.
 @(private)
 load_cursors :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
 	t, ok := prepare(s, "SELECT tok,typeof(tok)='text' FROM cursors WHERE key=?1 ORDER BY tok")
@@ -324,38 +359,89 @@ load_cursors :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allo
 		step := sqlite3_step(t.h)
 		if step == SQLITE_DONE {return .Ok}
 		if step != SQLITE_ROW || sqlite3_column_int64(t.h, 1) != 1 {return .Storage}
+		if len(c.cursors) >= MAX_PAGES - 1 {return .Storage}
+		tok, tok_ok := col_view(t, 0, MAX_TEXT)
+		if !tok_ok {return .Storage}
 		if _, err := append(&c.cursors, ""); err != nil {return .Storage}
-		if !col_kept(t, 0, allocator, &c.cursors[len(c.cursors) - 1]) {return .Storage}
+		kept: bool
+		if c.cursors[len(c.cursors) - 1], kept = clone_checked(tok, allocator); !kept {return .Storage}
 	}
 }
 
+// read_part and attachment_extract write no field longer than these.
+@(private = "file")
+MAX_STATUS :: 32
+@(private = "file")
+MAX_SUMMARY :: MAX_SUMMARY_SCALARS * utf8.UTF_MAX
+
+// read_attachment fills at from one stored row. False when a text is longer
+// than read_part and attachment_extract write, is not UTF-8, the key is empty or
+// there is no memory. The fields kept so far stay with at, which the collection
+// owns. message is the id of the parent row, checked by the caller.
+@(private = "file")
+read_attachment :: proc(a: Stmt, at: ^Attachment, message: string, allocator: mem.Allocator) -> bool {
+	Field :: struct {
+		col:   i32,
+		limit: int,
+		out:   ^string,
+	}
+	fields := [?]Field {
+		{1, MAX_ATTACHMENT_ID, &at.key},
+		{2, MAX_PART_ID, &at.part},
+		{3, MAX_FILENAME, &at.filename},
+		{4, MAX_MIME, &at.mime},
+		{7, MAX_CATEGORY, &at.category},
+		{8, MAX_SUMMARY, &at.summary},
+	}
+	kept: bool
+	if at.message, kept = clone_checked(message, allocator); !kept {return false}
+	for f in fields {
+		text, ok := col_view(a, f.col, f.limit)
+		if !ok || !utf8.valid_string(text) {return false}
+		// The writer bounds a summary in scalars, not in bytes. A text of at
+		// most that many bytes always fits.
+		if f.out == &at.summary && len(text) > MAX_SUMMARY_SCALARS && utf8.rune_count_in_string(text) > MAX_SUMMARY_SCALARS {return false}
+		if f.out^, kept = clone_checked(text, allocator); !kept {return false}
+	}
+	return true
+}
+
 // load_attachments reads the committed attachment projections in storage
-// order. A row that does not parse is Storage, never a silent skip.
+// order, after the rows. A row that does not parse, has no parent among the
+// rows, does not follow the pair before it or is one more than the committed
+// pages can hold is Storage, never a silent skip.
 @(private)
 load_attachments :: proc(s: ^Store, key: string, c: ^Collection, allocator: mem.Allocator) -> Status {
-	a, ok := prepare(s, "SELECT message,att,part,filename,mime,size,status,category,summary,typeof(size)='integer' FROM attachments WHERE key=?1 ORDER BY message,att")
+	a, ok := prepare(s, "SELECT message,att,part,filename,mime,size,status,category,summary,typeof(message)='text' AND typeof(att)='text' AND typeof(part)='text' AND typeof(filename)='text' AND typeof(mime)='text' AND typeof(size)='integer' AND typeof(status)='text' AND typeof(category)='text' AND typeof(summary)='text' FROM attachments WHERE key=?1 ORDER BY message,att")
 	if !ok {return .Storage}
 	defer sqlite3_finalize(a.h)
 	if !bind_text(a, 1, key) {return .Storage}
+	parent := 0
+	// load_snapshot bounds gen, so this cannot overflow.
+	most := int(c.gen) * MAX_PAGE_ATTACHMENTS
 	for {
 		step := sqlite3_step(a.h)
 		if step == SQLITE_DONE {return .Ok}
-		if step != SQLITE_ROW {return .Storage}
-		status, sok := part_status_parse(col_text(a, 6, context.temp_allocator))
-		size := sqlite3_column_int64(a.h, 5)
 		// Text and fractions would convert to a number.
-		if !sok || sqlite3_column_int64(a.h, 9) != 1 || size < 0 || size > MAX_COUNT {return .Storage}
-		if _, err := append(&c.attachments, Attachment{size = int(size), status = status}); err != nil {return .Storage}
-		at := &c.attachments[len(c.attachments) - 1]
-		if !col_kept(a, 0, allocator, &at.message) ||
-		   !col_kept(a, 1, allocator, &at.key) ||
-		   !col_kept(a, 2, allocator, &at.part) ||
-		   !col_kept(a, 3, allocator, &at.filename) ||
-		   !col_kept(a, 4, allocator, &at.mime) ||
-		   !col_kept(a, 7, allocator, &at.category) ||
-		   !col_kept(a, 8, allocator, &at.summary) {
-			return .Storage
+		if step != SQLITE_ROW || sqlite3_column_int64(a.h, 9) != 1 {return .Storage}
+		if len(c.attachments) >= most {return .Storage}
+		name, named := col_view(a, 6, MAX_STATUS)
+		status, sok := part_status_parse(name)
+		size := sqlite3_column_int64(a.h, 5)
+		if !named || !sok || size < 0 || size > MAX_COUNT {return .Storage}
+		message, message_ok := col_view(a, 0, MAX_ID)
+		if !message_ok {return .Storage}
+		// Both lists are sorted bytewise, so the parent is only ever ahead.
+		for parent < len(c.rows) && c.rows[parent].id < message {parent += 1}
+		if parent == len(c.rows) || c.rows[parent].id != message {return .Storage}
+		att_key, key_ok := col_view(a, 1, MAX_ATTACHMENT_ID)
+		if !key_ok || len(att_key) == 0 {return .Storage}
+		if n := len(c.attachments); n > 0 {
+			last := c.attachments[n - 1]
+			if last.message == message && last.key >= att_key {return .Storage}
 		}
+		if _, err := append(&c.attachments, Attachment{size = int(size), status = status}); err != nil {return .Storage}
+		if !read_attachment(a, &c.attachments[len(c.attachments) - 1], c.rows[parent].id, allocator) {return .Storage}
 	}
 }
 
@@ -447,6 +533,9 @@ store_commit_page :: proc(s: ^Store, key: string, before: u64, pg: Page, after: 
 	fail :: proc(s: ^Store, st: Status) -> (Status, bool) {
 		return st, !command(s, "ROLLBACK")
 	}
+	// The column is signed. A larger count would be stored as a negative one and
+	// the head could never be loaded again.
+	if after.calls > u64(max(i64)) {return fail(s, .Storage)}
 	h, hok := prepare(s, "UPDATE heads SET gen=gen+1,cursor=?2,done=?3,calls=?4 WHERE key=?1 AND gen=?5 AND cursor=?6 AND done=0")
 	if !hok {return fail(s, .Storage)}
 	good := bind_text(h, 1, key) && bind_text(h, 2, after.cursor) && bind_int(h, 3, u64(1) if after.done else u64(0)) && bind_int(h, 4, after.calls) && bind_int(h, 5, before) && bind_text(h, 6, pg.cursor)

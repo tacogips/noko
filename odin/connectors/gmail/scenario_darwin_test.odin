@@ -77,16 +77,20 @@ Fault :: enum {
 	Parts_Renamed, // as many attachments, the first under another key
 	Cursor_Refused, // no memory for the copy of the live cursor
 	Transition_Refused, // the page is staged for another generation
-	Trigger_Refused, // a trigger is not installed or removed
+	Statement_Refused, // a setup statement is not run
 	Create_Refused, // no new head
 	Lock_Refused, // no read lock
+	Begin_Refused, // no write or exclusive lock
+	Rollback_Refused, // the lock is not given back
+	Usage_Refused, // the budget row is not read
 }
 
 // The store calls whose answer a scenario judges before its next step. Each one
 // is counted, and call number at of the faulted kind answers with the fault.
 // reconciles counts reconcile_commit, which is never faulted. copies counts the
-// cursor copies of calls_stage, one before each of its transitions. triggers
-// counts installed and removed triggers, runs the dispatched collection runs.
+// cursor copies of calls_stage, one before each of its transitions. statements
+// counts setup statements, runs the dispatched collection runs, steps the runs
+// of the provider host and reads its reads of the budget row.
 @(private)
 Calls :: struct {
 	report:                             Report,
@@ -96,7 +100,74 @@ Calls :: struct {
 	at:                                 int,
 	opens, loads, commits, reconciles: int,
 	copies:                             int,
-	creates, locks, triggers, runs:     int,
+	creates, locks, statements, runs:   int,
+	begins, rollbacks, reads, steps:    int,
+}
+
+// A statement that a scenario depends on, such as a trigger or an update of the
+// budget row. A refusal is one report, and nothing may follow: without fail_row
+// the page that has to fail would land.
+@(private)
+calls_statement :: proc(c: ^Calls, s: ^Store, sql: string, loc := #caller_location) -> bool {
+	c.statements += 1
+	refused := c.fault == .Statement_Refused && c.statements == c.at
+	return needed(!refused && exec(s, sql), "the setup statement failed", c.data, c.report, loc)
+}
+
+// Takes the lock that sql names. On false nothing is held by this call and no
+// ROLLBACK may follow it.
+@(private)
+calls_begin :: proc(c: ^Calls, s: ^Store, sql: string, loc := #caller_location) -> bool {
+	c.begins += 1
+	refused := c.fault == .Begin_Refused && c.begins == c.at
+	return needed(!refused && exec(s, sql), "a transaction or lock lingers", c.data, c.report, loc)
+}
+
+// Gives the lock back. On false it may still be held until s is closed.
+@(private)
+calls_rollback :: proc(c: ^Calls, s: ^Store, loc := #caller_location) -> bool {
+	c.rollbacks += 1
+	refused := c.fault == .Rollback_Refused && c.rollbacks == c.at
+	return needed(!refused && exec(s, "ROLLBACK"), "the transaction did not end", c.data, c.report, loc)
+}
+
+// The budget row of key. On false it says nothing and may not be compared.
+@(private)
+calls_usage :: proc(c: ^Calls, s: ^Store, key: string, loc := #caller_location) -> (Usage, bool) {
+	c.reads += 1
+	if c.fault == .Usage_Refused && c.reads == c.at {
+		needed(false, "the budget row is not read", c.data, c.report, loc)
+		return {}, false
+	}
+	u, st := usage_read(s, key)
+	return u, needed(st == .Ok, "the budget row is not read", c.data, c.report, loc)
+}
+
+// Whether no budget row is stored under key. usage_read answers Storage for a
+// missing and for a bad row alike, so the rows are counted. A probe that fails
+// is a report and never an absence.
+@(private)
+no_budget :: proc(s: ^Store, key: string, data: rawptr, report: Report, loc := #caller_location) -> bool {
+	h, ok := prepare(s, "SELECT count(*) FROM budgets WHERE key=?1")
+	if !needed(ok, "the budget probe does not prepare", data, report, loc) {return false}
+	defer sqlite3_finalize(h.h)
+	if !needed(bind_text(h, 1, key), "the budget probe does not bind", data, report, loc) {return false}
+	if !needed(sqlite3_step(h.h) == SQLITE_ROW, "the budget probe has no answer", data, report, loc) {return false}
+	return needed(sqlite3_column_int64(h.h, 0) == 0, "there is a budget row", data, report, loc)
+}
+
+// The one text column that sql gives, kept in allocator. False, after one report,
+// when it was not read, not kept or is empty, so that two failures never compare
+// as an unchanged record.
+@(private)
+kept_record :: proc(s: ^Store, sql: string, allocator: mem.Allocator, data: rawptr, report: Report, loc := #caller_location) -> (string, bool) {
+	h, ok := prepare(s, sql)
+	if !needed(ok, "the record query does not prepare", data, report, loc) {return "", false}
+	defer sqlite3_finalize(h.h)
+	if !needed(sqlite3_step(h.h) == SQLITE_ROW, "there is no record", data, report, loc) {return "", false}
+	text: string
+	kept := col_kept(h, 0, allocator, &text)
+	return text, needed(kept && len(text) > 0, "the record was not kept", data, report, loc)
 }
 
 @(private)

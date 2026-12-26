@@ -19,6 +19,7 @@ MAX_PAGE_ATTACHMENTS :: 2000
 MAX_PART_ID :: 32
 MAX_FILENAME :: 255
 MAX_MIME :: 127
+MAX_CATEGORY :: 32 // classify_text names are shorter
 ENVELOPE_SLACK :: 256
 
 Part_Status :: enum u8 {

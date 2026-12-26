@@ -284,6 +284,8 @@ page_admit :: proc(c: ^Collection, auth: Authority, cancelled: bool) -> Status {
 	if auth != .Granted && MUTANT != "bypass_grant" {return .Denied}
 	if cancelled && MUTANT != "ignore_cancel" {return .Cancelled}
 	if c.done {return .Complete}
+	// The head stores the count in a signed column.
+	if c.calls >= u64(max(i64)) {return .Storage}
 	c.calls += 1
 	return .Ok
 }

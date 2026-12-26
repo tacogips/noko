@@ -191,15 +191,6 @@ store_persists_attachments_and_reloads_the_same_digest_after_reopen :: proc(t: ^
 	check_restart(t)
 }
 
-// A trigger is installed or removed. A refusal is one report, and nothing may
-// follow: without fail_row the page that has to fail would land.
-@(private = "file")
-trigger_exec :: proc(c: ^Calls, s: ^Store, sql: string) -> bool {
-	c.triggers += 1
-	refused := c.fault == .Trigger_Refused && c.triggers == c.at
-	return needed(!refused && exec(s, sql), "the trigger statement failed", c.data, c.report)
-}
-
 // Each refused statement rolls the whole page back.
 @(private = "file")
 rollback_scenario :: proc(t: ^testing.T, calls: ^Calls) {
@@ -219,30 +210,30 @@ rollback_scenario :: proc(t: ^testing.T, calls: ^Calls) {
 	}
 
 	// The second row fails after the head and the first row were written.
-	if !trigger_exec(calls, &s, "CREATE TRIGGER fail_row BEFORE INSERT ON rows WHEN NEW.id='bad' BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_row BEFORE INSERT ON rows WHEN NEW.id='bad' BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
 	if !offer(t, calls, &s, key, {item_of("A", "t1"), item_of("bad", "t1")}, "p2", atts[:], .Storage) {return}
 	expect_state(t, &s, key, 0, 0, 0, 0, "")
-	if !trigger_exec(calls, &s, "DROP TRIGGER fail_row") {return}
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_row") {return}
 
 	// An attachment fails after its row was written.
-	if !trigger_exec(calls, &s, "CREATE TRIGGER fail_att BEFORE INSERT ON attachments WHEN NEW.att='boom' BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_att BEFORE INSERT ON attachments WHEN NEW.att='boom' BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
 	boom := [?]Attachment{att_of("A", "boom", "1")}
 	if !offer(t, calls, &s, key, {item_of("A", "t1")}, "p2", boom[:], .Storage) {return}
 	expect_state(t, &s, key, 0, 0, 0, 0, "")
-	if !trigger_exec(calls, &s, "DROP TRIGGER fail_att") {return}
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_att") {return}
 
 	// A good page lands, then later failures leave it exactly as it was.
 	if !offer(t, calls, &s, key, {item_of("A", "t1")}, "p2", atts[:]) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
 	next_atts := [?]Attachment{att_of("B", "att1", "1")}
-	if !trigger_exec(calls, &s, "CREATE TRIGGER fail_cursor BEFORE INSERT ON cursors BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_cursor BEFORE INSERT ON cursors BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
 	if !offer(t, calls, &s, key, {item_of("B", "t1")}, "p3", next_atts[:], .Storage) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
-	if !trigger_exec(calls, &s, "DROP TRIGGER fail_cursor") {return}
-	if !trigger_exec(calls, &s, "CREATE TRIGGER fail_head BEFORE UPDATE ON heads BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_cursor") {return}
+	if !calls_statement(calls, &s, "CREATE TRIGGER fail_head BEFORE UPDATE ON heads BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
 	if !offer(t, calls, &s, key, {item_of("B", "t1")}, "p3", next_atts[:], .Storage) {return}
 	expect_state(t, &s, key, 1, 1, 1, 0, "p2")
-	if !trigger_exec(calls, &s, "DROP TRIGGER fail_head") {return}
+	if !calls_statement(calls, &s, "DROP TRIGGER fail_head") {return}
 
 	// Nothing of the failed pages lingers. The same page now commits once.
 	if !offer(t, calls, &s, key, {item_of("B", "t1")}, "p3", next_atts[:]) {return}
@@ -253,41 +244,64 @@ rollback_scenario :: proc(t: ^testing.T, calls: ^Calls) {
 injected_write_failure_before_commit_rolls_back_rows_attachments_and_cursors :: proc(t: ^testing.T) {
 	clean := Calls{report = report_to_test, data = t}
 	rollback_scenario(t, &clean)
-	testing.expect(t, clean.triggers == 8 && clean.commits == 6, "another number of steps")
+	testing.expect(t, clean.statements == 8 && clean.commits == 6, "another number of steps")
 	// Statement at is refused after commits pages were offered.
 	Row :: struct {
 		at, commits: int,
 	}
 	for row in ([]Row{{1, 0}, {2, 1}, {3, 1}, {4, 2}, {5, 3}, {6, 4}, {7, 4}, {8, 5}}) {
 		reports := 0
-		calls := Calls{report = count_report, data = &reports, fault = .Trigger_Refused, at = row.at}
+		calls := Calls{report = count_report, data = &reports, fault = .Statement_Refused, at = row.at}
 		rollback_scenario(t, &calls)
-		testing.expectf(t, reports == 1 && calls.triggers == row.at && calls.commits == row.commits,
-			"statement %d: %d reports, %d statements, %d pages", row.at, reports, calls.triggers, calls.commits)
+		testing.expectf(t, reports == 1 && calls.statements == row.at && calls.commits == row.commits,
+			"statement %d: %d reports, %d statements, %d pages", row.at, reports, calls.statements, calls.commits)
 	}
 }
 
-@(test)
-busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^testing.T) {
+// The contention itself: the page is offered only while the other writer holds
+// the database, and again only after it has let go.
+@(private = "file")
+busy_writer :: proc(t: ^testing.T, calls: ^Calls) {
 	root := make_root(t)
 	defer drop_root(root)
 	key, keyed := test_key(t)
 	if !keyed {return}
-	a, ast := store_open(db_path(root), true)
-	if !testing.expect_value(t, ast, Status.Ok) {return}
+	a, ast := calls_open(calls, db_path(root), true)
+	if !needed(ast == .Ok, "the store does not open", calls.data, calls.report) {return}
 	defer store_close(&a)
-	b, bst := store_open(db_path(root), true)
-	if !testing.expect_value(t, bst, Status.Ok) {return}
+	// Closing also ends a lock that a refused ROLLBACK left.
+	b, bst := calls_open(calls, db_path(root), true)
+	if !needed(bst == .Ok, "the other writer does not open", calls.data, calls.report) {return}
 	defer store_close(&b)
-	if !testing.expect_value(t, store_create(&a, key), Status.Ok) {return}
+	if !needed(calls_create(calls, &a, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
 	// Another writer holds the database for longer than the busy timeout.
-	testing.expect(t, exec(&b, "BEGIN IMMEDIATE"))
+	if !calls_begin(calls, &b, "BEGIN IMMEDIATE") {return}
 	// A refused BEGIN wrote nothing, so the outcome is known, not uncertain.
+	calls.commits += 1
 	if !stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil, .Storage) {return}
-	testing.expect(t, exec(&b, "ROLLBACK"))
+	if !calls_rollback(calls, &b) {return}
 	expect_state(t, &a, key, 0, 0, 0, 0, "")
+	calls.commits += 1
 	if !stage_commit(t, &a, key, {item_of("A", "t1")}, "p2", nil) {return}
 	expect_state(t, &b, key, 1, 1, 0, 0, "p2")
+}
+
+@(test)
+busy_writer_is_refused_without_writing_and_the_page_commits_later :: proc(t: ^testing.T) {
+	clean := Calls{report = report_to_test, data = t}
+	busy_writer(t, &clean)
+	testing.expect(t, clean.begins == 1 && clean.rollbacks == 1 && clean.commits == 2, "another number of steps")
+	Row :: struct {
+		fault:                 Fault,
+		begins, rolls, offers: int,
+	}
+	for row in ([]Row{{.Begin_Refused, 1, 0, 0}, {.Rollback_Refused, 1, 1, 1}}) {
+		reports := 0
+		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = 1}
+		busy_writer(t, &calls)
+		testing.expectf(t, reports == 1 && calls.begins == row.begins && calls.rollbacks == row.rolls && calls.commits == row.offers,
+			"%v: %d reports, %d begins, %d rollbacks, %d pages", row.fault, reports, calls.begins, calls.rollbacks, calls.commits)
+	}
 }
 
 // The ordinary setup commit that a run of the scenario blocks.
@@ -671,13 +685,14 @@ settle_charges_received_bytes_or_the_whole_reservation_and_survives_reopen :: pr
 @(private = "file")
 STALE_MARK :: 9
 
+// No connection holds a lock on the database of path. False after one report:
+// it did not open, or the exclusive lock was not taken and given back.
 @(private)
-expect_unlocked :: proc(t: ^testing.T, path: string) {
-	s, st := store_open(path, true)
-	testing.expect_value(t, st, Status.Ok)
+expect_unlocked :: proc(calls: ^Calls, path: string, loc := #caller_location) -> bool {
+	s, st := calls_open(calls, path, true)
+	if !needed(st == .Ok, "the store does not open", calls.data, calls.report, loc) {return false}
 	defer store_close(&s)
-	testing.expect(t, exec(&s, "BEGIN EXCLUSIVE"), "a transaction or lock lingers")
-	testing.expect(t, exec(&s, "ROLLBACK"))
+	return calls_begin(calls, &s, "BEGIN EXCLUSIVE", loc) && calls_rollback(calls, &s, loc)
 }
 
 @(private = "file")
@@ -712,8 +727,7 @@ failed_begin_publishes_nothing :: proc(t: ^testing.T) {
 
 	testing.expect(t, exec(&s, "CREATE TRIGGER fail_insert BEFORE INSERT ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
 	expect_refused_begin(t, &s, key)
-	_, absent := usage_read(&s, key)
-	testing.expect_value(t, absent, Status.Storage)
+	if !no_budget(&s, key, t, report_to_test) {return}
 	testing.expect(t, exec(&s, "DROP TRIGGER fail_insert"))
 
 	// Leave one open reservation of 500 bytes for recovery to charge.
@@ -744,7 +758,8 @@ failed_begin_publishes_nothing :: proc(t: ^testing.T) {
 	testing.expect(t, !exec(&s, "COMMIT"), "the control commit must fail")
 	testing.expect(t, exec(&s, "ROLLBACK"))
 	expect_refused_begin(t, &s, key)
-	expect_unlocked(t, path)
+	clean := Calls{report = report_to_test, data = t}
+	if !expect_unlocked(&clean, path) {return}
 	expect_usage(t, &s, key, 0, 0, 0, 1, 500)
 	after, _ := usage_read(&s, key)
 	testing.expect_value(t, after.epoch, before.epoch)

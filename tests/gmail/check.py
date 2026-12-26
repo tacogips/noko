@@ -120,6 +120,130 @@ def structure_controls(run_text, project_text):
             raise ValueError("one preflight: accepted " + what)
 
 
+OWNERSHIP = "gmail replay ownership ok"
+
+
+def require_traces(traces):
+    """traces is [(file name, parsed trace)]: the witness runs and the seeds.
+    Every witness is there under its whole name and every trace takes a step.
+    The number of steps of all of them, which both clean replays must report.
+    ValueError otherwise. A prefix of one state stays legal for the shrinker,
+    which is not judged here."""
+    names = {name for name, _ in traces}
+    missing = [name for name in WITNESSES if name + ".itf.json" not in names]
+    if missing:
+        raise ValueError(f"missing witness traces {missing}")
+    steps = 0
+    for name, data in traces:
+        taken = len(data.get("states", [])) - 1
+        if taken < 1:
+            raise ValueError(f"trace without a transition: {name}")
+        steps += taken
+    return steps
+
+
+def require_clean(code, text, runs, steps):
+    """ValueError unless a clean replay ended well, checked the ownership of its
+    observations and reported exactly these totals."""
+    lines = text.splitlines()
+    wanted = f"gmail replay runs={runs} steps={steps}"
+    if code != 0 or OWNERSHIP not in lines or wanted not in lines:
+        raise ValueError(f"clean replay (exit {code}) did not check ownership and report {wanted}")
+
+
+def divergence(code, text, trace, field):
+    """What one probe of a seeded defect showed. True: exactly the wanted field
+    of this trace differed after a step. False: the trace passed or failed for
+    another cause. ValueError: the probe itself failed, which is no evidence."""
+    if code == 0:
+        return False
+    lines = text.splitlines()
+    header = re.compile(re.escape(str(trace)) + r" step ([0-9]+) action (\S+) kind (\S+)")
+    found = [match for match in map(header.fullmatch, lines) if match]
+    if code != 1 or OWNERSHIP not in lines or len(found) != 1:
+        raise ValueError(f"replay of {trace} failed outside its comparison (exit {code})")
+    return (int(found[0][1]) >= 1 and found[0][3] == "STATE_MISMATCH"
+            and any(line.startswith(f"  field {field}: expected ") for line in lines))
+
+
+def assertion_failure(code, text, test):
+    """True when exactly the named test ran to its end and failed an assertion."""
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", text)
+    return (code == 1
+            and re.search(r"^Finished 1 test in [^\n]*\. The test failed\.$", plain, re.M) is not None
+            and re.search(rf"^ - gmail\.{re.escape(test)}\s+(?!\s|Signal caught)", plain, re.M) is not None
+            # A time and the procedure are in the header unless the logs are short.
+            and re.search(r"^\[ERROR\] --- (?:\[[^\]\n]*\] )?\[\w+_test\.odin:\d+(?::[^\]\n]*)?\] ", plain, re.M) is not None)
+
+
+def rejected(what, judge):
+    """RuntimeError unless judge answers False or raises ValueError."""
+    try:
+        if not judge():
+            return
+    except ValueError:
+        return
+    raise RuntimeError("accepted " + what)
+
+
+def traces_self_test():
+    """Synthetic traces: the genuine set is accepted, and a longer witness name,
+    a missing witness and a trace of one state are refused."""
+    one, two = {"states": [{}]}, {"states": [{}, {}]}
+    good = [(name + ".itf.json", two) for name in WITNESSES]
+    good += [(f"seed-{seed}.itf.json", two) for seed in list(range(1, SEEDS + 1)) + [5162887]]
+    if require_traces(good) != len(WITNESSES) + SEEDS + 1:
+        raise RuntimeError("traces: wrong number of steps")
+
+    def accepted(traces):
+        require_traces(traces)
+        return True
+    rejected("a longer witness name", lambda: accepted([("denial_run_more.itf.json", two), *good[1:]]))
+    rejected("a missing witness", lambda: accepted(good[1:]))
+    rejected("a trace without a step", lambda: accepted([*good[:-1], (good[-1][0], one)]))
+    totals = f"{OWNERSHIP}\ngmail replay runs=30 steps=99\n"
+    require_clean(0, totals, 30, 99)
+    for what, code, text in (("a failed clean run", 1, totals), ("no ownership check", 0, totals.split("\n", 1)[1]),
+                             ("other totals", 0, totals.replace("steps=99", "steps=990"))):
+        rejected(what, lambda: require_clean(code, text, 30, 99) is None)
+
+
+def divergence_self_test():
+    """Stub probe outputs for each seeded defect."""
+    trace = "/evidence/seed-1.itf.json"
+    for _, field in MUTANTS.values():
+        head = f"{OWNERSHIP}\n{trace} step 2 action page kind STATE_MISMATCH\n  detail: differs\n"
+        line = f"  field {field}: expected 1 actual 2\n"
+        for extra in ("", "  field prev.gen: expected 1 actual 2\n"):
+            if divergence(1, head + extra + line, trace, field) is not True:
+                raise RuntimeError("divergence: refused the mapped field " + field)
+        rejected("a signal", lambda: divergence(-11, head + line, trace, field))
+        rejected("a memory error exit", lambda: divergence(3, head + line, trace, field))
+        rejected("a setup failure", lambda: divergence(1, "gmail replay: the setup check failed\n", trace, field))
+        rejected("a label in prose", lambda: divergence(1, f"{OWNERSHIP}\nfield {field} {trace}\n", trace, field))
+        rejected("another trace", lambda: divergence(1, head + line, trace + ".other", field))
+        rejected("another field", lambda: divergence(1, head + f"  field durable.{field}: expected 1 actual 2\n", trace, field))
+        rejected("another cause", lambda: divergence(1, head.replace("STATE_MISMATCH", "ACTION_REJECTED"), trace, field))
+        rejected("the first state", lambda: divergence(1, head.replace("step 2", "step 0") + line, trace, field))
+
+
+def assertion_self_test():
+    """Stub test runner outputs for each seeded defect."""
+    error = "[ERROR] --- [2026-01-02 03:04:05] [gmail_test.odin:12:a_test()] expected st to be Stale, got Ok\n"
+    end = "Finished 1 test in 1.5ms. The test failed.\n"
+    for test, _ in MUTANTS.values():
+        summary = f" - gmail.{test}   \texpected st to be Stale, got Ok\n"
+        if not assertion_failure(1, error + end + summary, test):
+            raise RuntimeError("assertion: refused a genuine failure of " + test)
+        for what, code, text in (
+                ("compile diagnostics", 1, f"gmail_test.odin(3:1) Error: {test}\n"),
+                ("a signal", -6, error + end + summary),
+                ("a caught signal", 1, error + end + f" - gmail.{test}   \tSignal caught: Illegal_Instruction\n"),
+                ("truncated output", 1, error + summary),
+                ("another test that names it", 1, error + end + f" - gmail.other_test   \t{test}\n")):
+            rejected(what, lambda: assertion_failure(code, text, test))
+
+
 def replay_process(binary, trace, output, env, launch=subprocess.run):
     return launch([str(binary), str(trace)], stdout=output, stderr=subprocess.STDOUT, env=env, timeout=LIMIT)
 
@@ -226,6 +350,123 @@ def probe_self_test():
         raise RuntimeError("probe: another source")
 
 
+PRIVATE_NAMES = ("row_insert", "attachment_insert", "remove_message_attachments", "attachment_merge", "store_commit")
+
+
+def caller_probe(evidence, summary, base_env, launch=subprocess.run):
+    """A probe whose exit and log the caller judges. Both are recorded, with
+    whether a failure of it is expected."""
+    def probe(name, argv, expect_fail, env=None):
+        log = evidence / (name + ".log")
+        with log.open("x") as output:
+            result = launch([str(a) for a in argv], stdout=output, stderr=subprocess.STDOUT,
+                            timeout=LIMIT, env=dict(base_env, **(env or {})), cwd=ROOT)
+        summary["steps"].append({"name": name, "exit": result.returncode, "expected_failure": expect_fail,
+                                 "log": str(log.relative_to(ROOT))})
+        return result.returncode, log.read_text(errors="replace")
+    return probe
+
+
+def private_access_checks(run, evidence):
+    """One consumer for each row mutator, the mutators that attachment_merge
+    replaced and the removed commit wrapper, so that every name fails on its own."""
+    for name in PRIVATE_NAMES:
+        probe_path = evidence / f"probe_{name}.odin"
+        probe_path.write_text(private_probe(name, os.path.relpath(PKG, evidence)))
+        text = run("negative-" + name.replace("_", "-"), ["odin", "check", probe_path, "-file", "-vet"], expect_fail=True)
+        if re.search(rf"\b{name}\b", text) is None:
+            raise ValueError(f"the probe of {name} failed for the wrong reason")
+
+
+def replay_controls(run, probe, traces, work, evidence, base_env, summary, launch=subprocess.run):
+    """Replay through the production decisions: clean first, then each seeded
+    defect, clean last."""
+    env = {"RAVEN_RUN_DIR": str(work)}
+    clean = work / "replay-clean"
+    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
+    # The runner accepts a trace with no step, so the gate requires the steps and their exact number.
+    steps = require_traces([(t.name, json.loads(t.read_text())) for t in traces])
+    require_clean(*probe("replay-clean", [clean, *traces], False, env), len(traces), steps)
+    for mutant, (_, field) in MUTANTS.items():
+        binary = work / ("replay-" + mutant)
+        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
+                                         f"-define:GMAIL_MUTANT={mutant}", f"-out:{binary}"])
+        failing = None
+        for trace in traces:
+            log = evidence / f"control-{mutant}-{trace.stem}.log"
+            with log.open("x") as output:
+                result = replay_process(binary, trace, output, dict(base_env, **env), launch=launch)
+            summary["steps"].append({"name": log.stem, "exit": result.returncode, "expected_failure": True,
+                                     "log": str(log.relative_to(ROOT))})
+            if divergence(result.returncode, log.read_text(errors="replace"), trace, field):
+                failing = trace
+                break
+        if failing is None:
+            raise ValueError(f"control {mutant} never failed the {field} comparison")
+        minimized = evidence / f"minimized-{mutant}.itf.json"
+        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
+            env={"RAVEN_RUNNER_BIN": str(binary), **env})
+        code, text = probe(f"minimized-{mutant}-fails", [binary, minimized], True, env)
+        if not divergence(code, text, minimized, field):
+            raise ValueError(f"the minimized trace of {mutant} lost the {field} comparison")
+        kept = len(json.loads(minimized.read_text())["states"]) - 1
+        require_clean(*probe(f"minimized-{mutant}-clean", [clean, minimized], False, env), 1, kept)
+        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
+    require_clean(*probe("replay-clean-final", [clean, *traces], False, env), len(traces), steps)
+
+
+def sequence_self_test(folder):
+    """The private access checks and then the whole replay sequence, as main runs
+    them, with stubs for every process. folder is below ROOT and new."""
+    folder.mkdir()
+    summary = {"steps": []}
+    prepared = []
+    traces = []
+    for name in WITNESSES + [f"seed-{seed}" for seed in [*range(1, SEEDS + 1), 5162887]]:
+        trace = folder / f"{name}.itf.json"
+        trace.write_text(json.dumps({"states": [{}, {}]}))
+        traces.append(trace)
+
+    def run(name, argv, env=None, expect_fail=False, cwd=None):
+        if name.startswith("negative-"):
+            wanted = name.removeprefix("negative-").replace("-", "_")
+            if f"gm.{wanted}\n" not in Path(argv[2]).read_text():
+                raise RuntimeError("sequence: no source for " + wanted)
+            prepared.append(wanted)
+            return f"Error: '{wanted}' is not exported"
+        if name.startswith("shrink-"):
+            Path(argv[-1]).write_text(json.dumps({"states": [{}, {}]}))
+        return ""
+
+    def launch(argv, stdout, **options):
+        binary, given = Path(argv[0]).name, argv[1:]
+        if binary == "replay-clean":
+            taken = sum(len(json.loads(Path(t).read_text())["states"]) - 1 for t in given)
+            stdout.write(f"{OWNERSHIP}\ngmail replay runs={len(given)} steps={taken}\n")
+            return types.SimpleNamespace(returncode=0)
+        field = MUTANTS[binary.removeprefix("replay-")][1]
+        stdout.write(f"{OWNERSHIP}\n{given[0]} step 1 action page kind STATE_MISMATCH\n  field {field}: expected 1 actual 2\n")
+        return types.SimpleNamespace(returncode=1)
+
+    private_access_checks(run, folder)
+    probe = caller_probe(folder, summary, {}, launch)
+    replay_controls(run, probe, traces, folder, folder, {}, summary, launch)
+    steps = {step["name"]: step for step in summary["steps"]}
+    final = steps.get("replay-clean-final")
+    log = (folder / "replay-clean-final.log").read_text()
+    wanted = f"{OWNERSHIP}\ngmail replay runs={len(traces)} steps={len(traces)}\n"
+    if final is None or final["exit"] != 0 or final["expected_failure"] is not False or log != wanted:
+        raise RuntimeError(f"sequence: final clean replay {final} {log!r}")
+    flags = {"replay-clean": False}
+    for mutant in MUTANTS:
+        flags.update({f"minimized-{mutant}-fails": True, f"minimized-{mutant}-clean": False,
+                      f"control-{mutant}-{traces[0].stem}": True})
+    if {name: steps.get(name, {}).get("expected_failure") for name in flags} != flags:
+        raise RuntimeError(f"sequence: recorded steps {steps}")
+    if prepared != list(PRIVATE_NAMES) or set(summary.get("controls", {})) != set(MUTANTS):
+        raise RuntimeError(f"sequence: {prepared} {summary.get('controls')}")
+
+
 def limits_self_test():
     """Stubs the launch of a replay: its arguments and limit, and one launch per call."""
     seen = []
@@ -236,6 +477,9 @@ def limits_self_test():
     revision_self_test()
     discovery_self_test()
     probe_self_test()
+    traces_self_test()
+    divergence_self_test()
+    assertion_self_test()
 
 
 def main():
@@ -278,6 +522,9 @@ def main():
     def require(ok, detail):
         if not ok:
             raise ValueError(detail)
+
+    probe = caller_probe(evidence, summary, base_env)
+    sequence_self_test(evidence / "sequence-self-test")
 
     # Package boundaries, transitive. Gmail never imports a CLI, a writer or auth lifecycle code.
     deps = ROOT / ".agents/skills/odin-package-design/scripts/deps.py"
@@ -376,20 +623,17 @@ def main():
             require(match is not None and int(match.group(1)) == UNIT_COUNT[config],
                     f"unit-{config}-{mode} ran {match.group(1) if match else 'no'} tests, wanted {UNIT_COUNT[config]}")
     for mutant, (test, _) in MUTANTS.items():
-        text = run("unit-control-" + mutant, ["odin", "test", PKG, "-vet", "-o:none", f"-define:GMAIL_MUTANT={mutant}",
-                                               "-define:ODIN_TEST_THREADS=1", f"-out:{work}/unit-{mutant}"], expect_fail=True)
-        require(test in text, f"control {mutant} did not fail {test}")
+        # A build failure is fatal here, never a rejection of the defect.
+        binary = work / f"unit-{mutant}"
+        run("unit-build-" + mutant, ["odin", "build", PKG, "-build-mode:test", "-vet", "-o:none", f"-define:GMAIL_MUTANT={mutant}",
+                                       "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true", "-define:ODIN_TEST_THREADS=1", f"-out:{binary}"])
+        code, text = probe("unit-control-" + mutant, [binary, f"-tests:{test}"], True)
+        require(assertion_failure(code, text, test), f"control {mutant} did not fail an assertion of {test}")
 
     # Private helpers and fixture entry points are unreachable from outside.
     text = run("negative-private", ["odin", "check", TESTS / "negative/private_access.odin", "-file", "-vet"], expect_fail=True)
     require("valid_account" in text, "private access failed for the wrong reason")
-    # One probe for each row mutator, the mutators that attachment_merge
-    # replaced and the removed commit wrapper, so that every name fails on its own.
-    for name in ("row_insert", "attachment_insert", "remove_message_attachments", "attachment_merge", "store_commit"):
-        probe = evidence / f"probe_{name}.odin"
-        probe.write_text(private_probe(name, os.path.relpath(PKG, evidence)))
-        text = run("negative-" + name.replace("_", "-"), ["odin", "check", probe, "-file", "-vet"], expect_fail=True)
-        require(re.search(rf"\b{name}\b", text) is not None, f"the probe of {name} failed for the wrong reason")
+    private_access_checks(run, evidence)
     run("negative-typed-ok", ["odin", "check", TESTS / "negative/typed_ok.odin", "-file", "-vet"])
     text = run("negative-fixture-off", ["odin", "check", TESTS / "driver", "-vet"], expect_fail=True)
     require("GMAIL_FIXTURE" in text, "the driver compiled without the fixture switch")
@@ -405,51 +649,14 @@ def main():
                                          "--out-itf", str(evidence / "{test}.itf.json")])
     require("passing" in witnesses and "failing" not in witnesses, "witness runs did not all pass")
     traces = sorted(evidence.glob("*_run*.itf.json"))
-    for name in WITNESSES:
-        require(any(t.name.startswith(name) for t in traces), f"missing witness trace {name}")
-    for trace in traces:
-        data = json.loads(trace.read_text())
-        require(len(data.get("states", [])) >= 2, f"empty trace {trace.name}")
     for seed in list(range(1, SEEDS + 1)) + [5162887]:
         target = evidence / f"seed-{seed}.itf.json"
         run(f"quint-seed-{seed}", ["quint", "run", model, "--backend", "rust", "--invariant", "safe",
                                     "--max-steps", str(STEPS), "--max-samples", "1", "--seed", str(seed),
                                     "--out-itf", str(target)])
         traces.append(target)
-    env = {"RAVEN_RUN_DIR": str(work)}
 
-    # Replay through the production decisions: clean first, then each seeded defect, clean last.
-    clean = work / "replay-clean"
-    run("replay-build-clean", ["odin", "build", PKG / "replay", "-vet", check_modes.tool(), f"-out:{clean}"])
-    # The runner accepts a trace with no step, so the gate requires the steps and their exact number.
-    steps = sum(len(json.loads(t.read_text())["states"]) - 1 for t in traces)
-    require(steps > 0, "the traces hold no step")
-    replayed = f"gmail replay runs={len(traces)} steps={steps}"
-    lines = run("replay-clean", [clean, *traces], env=env).splitlines()
-    # Printed after the setup, page and commit checks and the ownership check.
-    require("gmail replay ownership ok" in lines, "the replay did not check the ownership of its observations")
-    require(replayed in lines, f"clean replay did not report {replayed}")
-    for mutant, (_, field) in MUTANTS.items():
-        binary = work / ("replay-" + mutant)
-        run("replay-build-" + mutant, ["odin", "build", PKG / "replay", "-vet", check_modes.tool(),
-                                         f"-define:GMAIL_MUTANT={mutant}", f"-out:{binary}"])
-        failing = None
-        for trace in traces:
-            log = evidence / f"control-{mutant}-{trace.stem}.log"
-            with log.open("x") as output:
-                result = replay_process(binary, trace, output, dict(base_env, **env))
-            if result.returncode != 0 and field in log.read_text(errors="replace"):
-                failing = trace
-                break
-        require(failing is not None, f"control {mutant} never failed the {field} comparison")
-        minimized = evidence / f"minimized-{mutant}.itf.json"
-        run("shrink-" + mutant, [sys.executable, "-B", ROOT / "vendor/raven/quint-odin/shrink.py", failing, minimized],
-            env={"RAVEN_RUNNER_BIN": str(binary), **env})
-        run("minimized-" + mutant + "-fails", [binary, minimized], expect_fail=True, env=env)
-        run("minimized-" + mutant + "-clean", [clean, minimized], env=env)
-        summary.setdefault("controls", {})[mutant] = {"trace": failing.name, "minimized": str(minimized.relative_to(ROOT))}
-    require(replayed in run("replay-clean-final", [clean, *traces], env=env).splitlines(),
-            f"final clean replay did not report {replayed}")
+    replay_controls(run, probe, traces, work, evidence, base_env, summary)
     summary["coverage"] = {"witnesses": len(WITNESSES), "seeds": SEEDS + 1, "steps_per_seed": STEPS}
 
     # Real processes. The shipping noko and the fixture driver in checked and speed builds.

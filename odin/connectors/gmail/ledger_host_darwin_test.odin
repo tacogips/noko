@@ -108,23 +108,26 @@ reused_host_stays_empty_without_a_provider :: proc(t: ^testing.T) {
 	check_unparsed_dispatch(t)
 	clean := Calls{report = report_to_test, data = t}
 	unprovided_runs(t, &clean)
-	testing.expect(t, clean.opens == 2 && clean.creates == 1 && clean.locks == 1 && clean.runs == 6 && clean.loads == 1, "another number of steps")
+	testing.expect(t, clean.opens == 3 && clean.creates == 1 && clean.locks == 1 && clean.runs == 6 && clean.loads == 1 && clean.begins == 1 && clean.rollbacks == 1, "another number of steps")
 	Row :: struct {
-		fault:                             Fault,
-		at, opens, creates, locks, runs: int,
+		fault:                                           Fault,
+		at, opens, creates, locks, runs, loads, begins: int,
 	}
 	rows := [?]Row {
-		{.Open_Failed, 1, 1, 0, 0, 0},
-		{.Create_Refused, 1, 1, 1, 0, 1},
-		{.Open_Failed, 2, 2, 1, 0, 1},
-		{.Lock_Refused, 1, 2, 1, 1, 1},
+		{.Open_Failed, 1, 1, 0, 0, 0, 0, 0},
+		{.Create_Refused, 1, 1, 1, 0, 1, 0, 0},
+		// Without a reader the locks are still checked, by a third open.
+		{.Open_Failed, 2, 3, 1, 0, 1, 0, 1},
+		{.Lock_Refused, 1, 3, 1, 1, 1, 0, 1},
+		{.Open_Failed, 3, 3, 1, 1, 6, 1, 0},
+		{.Begin_Refused, 1, 3, 1, 1, 6, 1, 1},
 	}
 	for row in rows {
 		reports := 0
 		calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
 		unprovided_runs(t, &calls)
-		testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.creates == row.creates && calls.locks == row.locks && calls.runs == row.runs && calls.loads == 0,
-			"%v at %d: %d reports, %d opens, %d creates, %d locks, %d runs, %d loads", row.fault, row.at, reports, calls.opens, calls.creates, calls.locks, calls.runs, calls.loads)
+		testing.expectf(t, reports == 1 && calls.opens == row.opens && calls.creates == row.creates && calls.locks == row.locks && calls.runs == row.runs && calls.loads == row.loads && calls.begins == row.begins,
+			"%v at %d: %d reports, %d opens, %d creates, %d locks, %d runs, %d loads, %d begins", row.fault, row.at, reports, calls.opens, calls.creates, calls.locks, calls.runs, calls.loads, calls.begins)
 	}
 }
 
@@ -147,13 +150,12 @@ unprovided_runs :: proc(t: ^testing.T, calls: ^Calls) {
 	// The first budget row cannot commit.
 	reader, held := hold_reader(calls, path)
 	if !held {
-		expect_unlocked(t, path)
+		expect_unlocked(calls, path)
 		return
 	}
 	calls_run(t, calls, &env, "resume", "x", .Storage)
 	if !release_reader(calls, &reader) {return}
-	_, absent := usage_read(&s, key)
-	testing.expect_value(t, absent, Status.Storage)
+	if !no_budget(&s, key, calls.data, calls.report) {return}
 	ctx.grants = nil
 	calls_run(t, calls, &env, "resume", "x", .Denied)
 	ctx.grants = grants[:]
@@ -169,7 +171,7 @@ unprovided_runs :: proc(t: ^testing.T, calls: ^Calls) {
 	testing.expect_value(t, env.bytes, 0)
 	testing.expect_value(t, ctx.now, i64(HOST_NOW))
 	expect_usage(t, &s, key, 0, 0, 0, 0, 0)
-	expect_unlocked(t, path)
+	expect_unlocked(calls, path)
 }
 
 // Keeps the imports used when the provider is excluded.
@@ -679,12 +681,17 @@ when FIXTURE {
 		requests: u64, // settled requests of collection x
 		bytes:    u64,
 		refs:     u64,
+		// lifetime: owned by the scenario that owns this value.
+		calls:    ^Calls,
 	}
 
 	// Runs once and checks dispatches, the host counters, the clock, the durable
 	// row of collection x as a fresh handle reads it, and that no lock remains.
+	// False after one report: the row was not read or the lock not checked, and
+	// the scenario stops.
 	@(private = "file")
-	step_run :: proc(t: ^testing.T, h: ^Host, command: string, want: Status, dispatches: int, output := "", pending := 0, loc := #caller_location) {
+	step_run :: proc(t: ^testing.T, h: ^Host, command: string, want: Status, dispatches: int, output := "", pending := 0, loc := #caller_location) -> bool {
+		h.calls.steps += 1
 		seen, sent := provider_totals(&h.provider)
 		requests, now := h.env.requests, h.env.ctx.now
 		received := h.env.bytes
@@ -700,22 +707,59 @@ when FIXTURE {
 			h.bytes += u64(body_bytes - sent)
 		}
 		path := db_path(h.env.store_root)
-		r, st := store_open(path, false)
-		testing.expect_value(t, st, Status.Ok, loc = loc)
+		r, st := calls_open(h.calls, path, false)
+		if !needed(st == .Ok, "the store does not open", h.calls.data, h.calls.report, loc) {return false}
 		defer store_close(&r)
 		key, keyed := test_key(t, loc)
-		if !keyed {return}
-		u, ust := usage_read(&r, key)
-		testing.expect_value(t, ust, Status.Ok, loc = loc)
+		if !keyed {return false}
+		u, read := calls_usage(h.calls, &r, key, loc)
+		if !read {return false}
 		testing.expect_value(t, u.requests, h.requests, loc = loc)
 		testing.expect_value(t, u.bytes, h.bytes, loc = loc)
 		testing.expect_value(t, u.refs, h.refs, loc = loc)
 		testing.expect_value(t, u.pend_requests, u64(pending), loc = loc)
-		expect_unlocked(t, path)
+		return expect_unlocked(h.calls, path, loc)
 	}
 
+	// The clean host, then one refused prerequisite at a time: each setup
+	// statement, and each open, read and lock of the first step.
 	@(private)
 	reused_host_stays_empty_with_a_provider :: proc(t: ^testing.T) {
+		clean := Calls{report = report_to_test, data = t}
+		provided_runs(t, &clean)
+		testing.expect(t, clean.statements == 8 && clean.steps == 11 && clean.runs == 1, "another number of steps")
+		Row :: struct {
+			fault:                                       Fault,
+			at, statements, steps, runs, reads, begins: int,
+		}
+		rows := [?]Row {
+			{.Statement_Refused, 1, 1, 1, 0, 1, 1},
+			{.Statement_Refused, 2, 2, 2, 0, 2, 2},
+			{.Statement_Refused, 3, 3, 2, 1, 2, 2},
+			{.Statement_Refused, 4, 4, 3, 1, 3, 3},
+			{.Statement_Refused, 5, 5, 3, 1, 3, 3},
+			{.Statement_Refused, 6, 6, 5, 1, 5, 5},
+			{.Statement_Refused, 7, 7, 6, 1, 6, 6},
+			{.Statement_Refused, 8, 8, 7, 1, 7, 7},
+			// Opens 1 is the writer, 2 the read of the first step, 3 its lock.
+			{.Open_Failed, 2, 0, 1, 0, 0, 0},
+			{.Usage_Refused, 1, 0, 1, 0, 1, 0},
+			{.Open_Failed, 3, 0, 1, 0, 1, 0},
+			{.Begin_Refused, 1, 0, 1, 0, 1, 1},
+		}
+		for row in rows {
+			reports := 0
+			calls := Calls{report = count_report, data = &reports, fault = row.fault, at = row.at}
+			provided_runs(t, &calls)
+			testing.expectf(t, reports == 1 && calls.statements == row.statements && calls.steps == row.steps && calls.runs == row.runs && calls.reads == row.reads && calls.begins == row.begins,
+				"%v at %d: %d reports, %d statements, %d steps, %d runs, %d reads, %d begins", row.fault, row.at, reports, calls.statements, calls.steps, calls.runs, calls.reads, calls.begins)
+		}
+	}
+
+	// One reused host from its first run to the end of its collection. The clean
+	// run goes on into the other host scenarios.
+	@(private = "file")
+	provided_runs :: proc(t: ^testing.T, calls: ^Calls) {
 		root := make_root(t)
 		defer drop_root(root)
 		path := db_path(root)
@@ -723,81 +767,80 @@ when FIXTURE {
 		if !keyed {return}
 		grants := host_grants()
 		ctx := Context{principal = "p1", grants = grants[:], now = HOST_NOW}
-		h := Host{env = {ctx = &ctx, token = "synthetic", store_root = root, step = 1}}
+		h := Host{env = {ctx = &ctx, token = "synthetic", store_root = root, step = 1}, calls = calls}
 		provider_start(t, &h.provider)
 		defer provider_stop(&h.provider)
 		h.env.port = h.provider.port
-		s, st := store_open(path, true)
-		if !testing.expect_value(t, st, Status.Ok) {return}
+		s, st := calls_open(calls, path, true)
+		if !needed(st == .Ok, "the store does not open", calls.data, calls.report) {return}
 		defer store_close(&s)
-		if !testing.expect_value(t, store_create(&s, key), Status.Ok) {return}
+		if !needed(calls_create(calls, &s, key) == .Ok, "there is no new head", calls.data, calls.report) {return}
 		// Creates the zero budget row.
 		ctx.grants = nil
-		step_run(t, &h, "resume", .Denied, 0)
+		if !step_run(t, &h, "resume", .Denied, 0) {return}
 		ctx.grants = grants[:]
 
 		// Budget refusal at the request ceiling.
-		testing.expect(t, exec(&s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS)))
+		if !calls_statement(calls, &s, fmt.tprintf("UPDATE budgets SET requests=%d", MAX_REQUESTS)) {return}
 		h.requests = MAX_REQUESTS
-		step_run(t, &h, "resume", .Limit, 0)
-		testing.expect(t, exec(&s, "UPDATE budgets SET requests=0"))
+		if !step_run(t, &h, "resume", .Limit, 0) {return}
+		if !calls_statement(calls, &s, "UPDATE budgets SET requests=0") {return}
 		h.requests = 0
 
 		// The reservation cannot commit, so nothing is sent.
-		clean := Calls{report = report_to_test, data = t}
-		reader, held := hold_reader(&clean, path)
+		reader, held := hold_reader(calls, path)
 		if !held {return}
-		host_run(t, &h.env, "resume", "x", .Storage)
-		if !release_reader(&clean, &reader) {return}
+		calls_run(t, calls, &h.env, "resume", "x", .Storage)
+		if !release_reader(calls, &reader) {return}
 		sent_now, _ := provider_totals(&h.provider)
 		testing.expect_value(t, sent_now, 0)
 		testing.expect_value(t, h.env.requests, 0)
 		expect_usage(t, &s, key, 0, 0, 0, 0, 0)
 
 		// The reference charge fails after the list reply was settled.
-		testing.expect(t, exec(&s, "CREATE TRIGGER fail_refs BEFORE UPDATE OF refs ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END"))
-		step_run(t, &h, "resume", .Storage, 1)
-		testing.expect(t, exec(&s, "DROP TRIGGER fail_refs"))
+		if !calls_statement(calls, &s, "CREATE TRIGGER fail_refs BEFORE UPDATE OF refs ON budgets BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+		if !step_run(t, &h, "resume", .Storage, 1) {return}
+		if !calls_statement(calls, &s, "DROP TRIGGER fail_refs") {return}
 
 		// Settlement fails and leaves the list reservation open. The next run then
 		// fails in recovery and sends nothing.
-		testing.expect(t, exec(&s, "CREATE TRIGGER fail_settle BEFORE UPDATE ON budgets WHEN OLD.pend_requests=1 AND NEW.pend_requests=0 BEGIN SELECT RAISE(ABORT,'injected'); END"))
-		step_run(t, &h, "resume", .Storage, 1, pending = 1)
-		step_run(t, &h, "resume", .Storage, 0, pending = 1)
-		testing.expect(t, exec(&s, "DROP TRIGGER fail_settle"))
+		if !calls_statement(calls, &s, "CREATE TRIGGER fail_settle BEFORE UPDATE ON budgets WHEN OLD.pend_requests=1 AND NEW.pend_requests=0 BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
+		if !step_run(t, &h, "resume", .Storage, 1, pending = 1) {return}
+		if !step_run(t, &h, "resume", .Storage, 0, pending = 1) {return}
+		if !calls_statement(calls, &s, "DROP TRIGGER fail_settle") {return}
 
 		// Recovery charges the whole list reservation once. Then the provider fails.
 		h.requests += 1
 		h.bytes += MAX_LIST_BODY
 		provider_fail(&h.provider, "messages?")
-		step_run(t, &h, "resume", .Http, 1)
+		if !step_run(t, &h, "resume", .Http, 1) {return}
 		provider_fail(&h.provider, "")
 
 		// The page cannot be written. Its four reads and two references stay charged.
-		testing.expect(t, exec(&s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END"))
+		if !calls_statement(calls, &s, "CREATE TRIGGER fail_page BEFORE INSERT ON rows BEGIN SELECT RAISE(ABORT,'injected'); END") {return}
 		h.refs += 2
-		step_run(t, &h, "resume", .Storage, 4)
+		if !step_run(t, &h, "resume", .Storage, 4) {return}
 		expect_state(t, &s, key, 0, 0, 0, 0, "")
-		testing.expect(t, exec(&s, "DROP TRIGGER fail_page"))
+		if !calls_statement(calls, &s, "DROP TRIGGER fail_page") {return}
 
 		// Cancellation after one committed page.
 		h.env.stop_after = 1
 		h.refs += 2
-		step_run(t, &h, "resume", .Cancelled, 4)
+		if !step_run(t, &h, "resume", .Cancelled, 4) {return}
 		h.env.stop_after = 0
 		expect_state(t, &s, key, 1, 2, 1, 0, "p2")
 
 		// A later read fails and the committed prefix stays.
 		provider_fail(&h.provider, "/messages/mc?")
 		h.refs += 2
-		step_run(t, &h, "resume", .Http, 2)
+		if !step_run(t, &h, "resume", .Http, 2) {return}
 		provider_fail(&h.provider, "")
 		expect_state(t, &s, key, 1, 2, 1, 0, "p2")
 
 		h.refs += 2
-		step_run(t, &h, "resume", .Ok, 2, `"pages":1,"messages":3,"complete":true`)
+		if !step_run(t, &h, "resume", .Ok, 2, `"pages":1,"messages":3,"complete":true`) {return}
 		expect_state(t, &s, key, 2, 3, 1, 1, "")
-		step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`)
+		if !step_run(t, &h, "resume", .Ok, 0, `"pages":0,"messages":3,"complete":true`) {return}
 		error_bodies_stay_inside_the_reservation(t)
 		nothing_leaves_after_the_deadline(t)
 		no_page_is_committed_after_the_deadline(t)

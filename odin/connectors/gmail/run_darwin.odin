@@ -815,6 +815,11 @@ run_collect :: proc(env: ^Env, req: Request, out: ^strings.Builder) -> Status {
 	// Checked here and not by the load, so that replay can still load the history
 	// that a seeded cycle defect leaves. Nothing is charged or read before it.
 	if !history_sound(&c) {return .Storage}
+	// A call count that cannot grow is refused before recovery charges anything.
+	// page_admit is asked about a copy, so that nothing is counted, and every
+	// other answer of it is left to the loop.
+	probe := c
+	if c.gen < MAX_PAGES && page_admit(&probe, authority_of(env.ctx, req), cancelled_at(env, 0)) == .Storage {return .Storage}
 	// Budgets are durable. Recovery charges a reservation that a crash left.
 	// The ledger borrows store and key, so it lives and ends in this frame.
 	ledger: Ledger
