@@ -274,3 +274,27 @@ exchange_revision :: proc(sequence: i64) -> (out: Revision) {
 	}
 	return
 }
+
+// The sequence named by a revision of the exchange namespace. named is false
+// for a content revision and for a spelling exchange_revision never writes.
+exchange_sequence :: proc(revision: string) -> (sequence: u64, named: bool) {
+	if !valid_revision(revision) || revision[:32] != EXCHANGE_PREFIX || revision[48:] != EXCHANGE_PREFIX[:16] {
+		return 0, false
+	}
+	for i in 32 ..< 48 {
+		c := revision[i]
+		sequence = sequence << 4 | u64(c - '0' if c <= '9' else c - 'a' + 10)
+	}
+	return sequence, true
+}
+
+// A rank is never negative, which would sort ahead of every real victim. The
+// durable counter is at or above everything a row shows it has issued, so the
+// next sequence repeats neither a rank nor an exchange revision.
+counter_covers :: proc(counter, rank: i64, revision: string) -> bool {
+	if rank < 0 || rank > counter {
+		return false
+	}
+	issued, named := exchange_sequence(revision)
+	return !named || issued <= u64(counter)
+}

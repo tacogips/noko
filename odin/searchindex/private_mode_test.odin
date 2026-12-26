@@ -105,7 +105,7 @@ make_dir :: proc(path: string, mode: u16) -> bool {
 	return posix.mkdir(cpath, transmute(posix.mode_t)mode) == .OK && posix.chmod(cpath, transmute(posix.mode_t)mode) == .OK
 }
 
-@(private = "file")
+@(private)
 exists :: proc(root, name: string) -> bool {
 	st: posix.stat_t
 	path := fmt.tprintf("%s/%s", root, name)
@@ -180,23 +180,24 @@ released_generation_is_retired_however_far_the_head_moved :: proc(t: ^testing.T)
 	rival_heads_are_never_replaced(t)
 	moved_generations_are_neither_published_nor_removed(t)
 	failed_closes_stop_the_publication(t)
+	incomplete_head_observations_stop_the_publication(t)
 }
 
-@(private = "file")
+@(private)
 identity :: proc(path: string) -> [2]u64 {
 	st: posix.stat_t
 	if posix.lstat(strings.clone_to_cstring(path, context.temp_allocator), &st) != .OK {return {}}
 	return {u64(u32(st.st_dev)), u64(st.st_ino)}
 }
 
-@(private = "file")
+@(private)
 content :: proc(path: string) -> string {
 	data, err := os.read_entire_file(path, context.temp_allocator)
 	return "" if err != nil else string(data)
 }
 
 // A single-link file only the owner can read and write, as the engine's own are.
-@(private = "file")
+@(private)
 write_owned :: proc(path, data: string) -> bool {
 	if os.write_entire_file(path, data) != nil {return false}
 	return posix.chmod(strings.clone_to_cstring(path, context.temp_allocator), transmute(posix.mode_t)u16(OWNER_FILE)) == .OK
@@ -588,7 +589,7 @@ older_probes_never_exceed_the_ceiling :: proc(t: ^testing.T) {
 }
 
 // One private root holding a published first generation.
-@(private = "file")
+@(private)
 Published :: struct {
 	root:   string,
 	fd:     i32, // owned: published_close releases it
@@ -598,7 +599,7 @@ Published :: struct {
 }
 
 // `x` must not move afterwards. `first` publishes generation 1.
-@(private = "file")
+@(private)
 published_open :: proc(t: ^testing.T, x: ^Published, first := true) -> bool {
 	x.fd = -1
 	root, err := os.make_directory_temp("", "searchindex-fault-", context.temp_allocator)
@@ -622,14 +623,14 @@ published_open :: proc(t: ^testing.T, x: ^Published, first := true) -> bool {
 	return testing.expect_value(t, f, engine.Failure.None) && testing.expect_value(t, built.generation, u64(1))
 }
 
-@(private = "file")
+@(private)
 published_close :: proc(x: ^Published) {
 	if x.fd >= 0 {posix.close(posix.FD(x.fd))}
 	if x.root != "" {os.remove_all(x.root)}
 }
 
 // The head is readable and both modes of its generation open.
-@(private = "file")
+@(private)
 expect_complete :: proc(t: ^testing.T, dir: engine.Dir, generation: u64, loc := #caller_location) {
 	r, f := engine.open_reader(dir)
 	if !testing.expect_value(t, f, engine.Failure.None, loc = loc) {return}
@@ -643,18 +644,22 @@ expect_complete :: proc(t: ^testing.T, dir: engine.Dir, generation: u64, loc := 
 }
 
 // Reports the chosen operation as failed.
-@(private = "file")
+@(private)
 Op_Fault :: struct {
 	root: string,
 	site: engine.Fault_Site,
 	name: string,
+	from: int, // the first matching call that fails, every one when zero
+	seen: int,
 	hits: int,
 }
 
-@(private = "file")
+@(private)
 fail_operation :: proc(data: rawptr, site: engine.Fault_Site, name: string) -> bool {
 	x := (^Op_Fault)(data)
 	if site != x.site || name != x.name {return false}
+	x.seen += 1
+	if x.seen < x.from {return false}
 	x.hits += 1
 	return true
 }
@@ -861,44 +866,4 @@ moved_generations_are_neither_published_nor_removed :: proc(t: ^testing.T) {
 	testing.expect_value(t, rf, engine.Failure.None)
 	testing.expect_value(t, built.generation, u64(4))
 	expect_complete(t, x.dir, 4)
-}
-
-// A failed close of the manifest or of either copied file stops the publication.
-@(private = "file")
-failed_closes_stop_the_publication :: proc(t: ^testing.T) {
-	x: Published
-	defer published_close(&x)
-	if !published_open(t, &x) {return}
-	head := fmt.tprintf("%s/%s", x.root, engine.HEAD_NAME)
-	before := strings.clone(content(head), context.temp_allocator)
-	old, of := engine.open_reader(x.dir)
-	if !testing.expect_value(t, of, engine.Failure.None) {return}
-	defer engine.reader_close(old)
-
-	manifest := Op_Fault{site = .Manifest_Close, name = engine.MANIFEST_NAME}
-	// lifetime: the hooks and `manifest` are used only during the call below.
-	hooks := engine.Hooks{data = &manifest, faults = fail_operation}
-	_, f := engine.rebuild(x.dir, &x.target, &hooks)
-	testing.expect_value(t, manifest.hits, 1)
-	testing.expect_value(t, f, engine.Failure.Engine)
-	testing.expect_value(t, content(head), before)
-
-	x.docs[0].body = "changed"
-	x.target.vector.version[0] += 1
-	for site in ([]engine.Fault_Site{.Copy_Source_Close, .Copy_Target_Close}) {
-		for name in ([]string{"literal.db", "word.db"}) {
-			copied := Op_Fault{site = site, name = name}
-			// lifetime: the hooks and `copied` are used only during the call below.
-			hooks = engine.Hooks{data = &copied, faults = fail_operation}
-			_, sf := engine.sync(x.dir, &x.target, &hooks)
-			testing.expectf(t, copied.hits == 1 && sf == .Engine, "%v %s: %d hits, %v", site, name, copied.hits, sf)
-			testing.expect_value(t, content(head), before)
-			testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
-		}
-	}
-	built, sf := engine.sync(x.dir, &x.target)
-	testing.expect_value(t, sf, engine.Failure.None)
-	testing.expect_value(t, built.generation, u64(2))
-	expect_complete(t, x.dir, 2)
-	testing.expect_value(t, engine.reader_verify(old), engine.Failure.None)
 }

@@ -129,6 +129,19 @@ sizes :: proc(root: string) {
 		cache.destroy_result(&result)
 		check(durable(broken, "c") == before, bad)
 	}
+
+	// A negative rank would make the newer row the victim.
+	negative := subdir(root, "negative")
+	seed_many(negative, "s", 2)
+	alter(negative, "c", "UPDATE cache_entries SET access_seq=-1 WHERE key='k001'")
+	before := durable(negative, "c")
+	_, refused := capacity(negative, 1)
+	check(refused == .Foreign_Database, "a negative rank is refused")
+	check(durable(negative, "c") == before, "no row, policy or sequence moved")
+	alter(negative, "c", "UPDATE cache_entries SET access_seq=0")
+	mended, mended_err := capacity(negative, 1)
+	check(mended_err == .None && mended.evicted_count == 1, "one eviction once the ranks are mended")
+	check(surviving(negative, "c") == "s/k001", "the binary least key is the victim")
 }
 
 // 9999-12-31T23:59:58.999Z, which with a ttl of one second expires at the last

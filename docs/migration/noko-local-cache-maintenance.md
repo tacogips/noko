@@ -34,7 +34,8 @@ Allow alphanumerics, dot, underscore and hyphen. Reserve `x-gateway-` and
 `x-plugin-` for existing-only keys and authorized maintenance.
 
 Validate all arguments, file contents and store-independent limits before
-opening or creating the root. Pin private owner directory identity. Serialize
+opening or creating the root. A root that is empty, longer than 1024 bytes or
+holds a NUL is invalid and reaches no system call. Pin private owner directory identity. Serialize
 creation and revalidate device, inode, ownership, single links and sidecars
 under lock through SQLite handoff. Refuse path drift and symlinks.
 For absence only, sync a private identity seed, publish without replacement
@@ -59,8 +60,15 @@ collation on every `cache_entries` column as SQLite's column metadata reports
 it (any spelling of `COLLATE BINARY` is accepted), an ascending binary primary key on
 (scope, key) and, when `cache_lru` exists, a full ascending binary index on
 (access_seq, scope, key). No layout has a generated or hidden `cache_entries` column,
-so each one is refused. Refuse other layouts as foreign before and under the
-writer lock. A missing index is created in that form.
+so each one is refused. When `cache_expiry` exists it is a full, nonunique,
+ascending binary index on fetched_ms. Refuse other layouts as foreign before
+and under the writer lock. A missing index is created in that form.
+Both inspections read every row without copying it. They refuse names or
+revisions no put accepts, a protection flag other than integer 0 or 1, and a
+policy sequence below any access rank or any sequence an exchange revision
+names.
+A failed close of an inspected header or of either end of a probe copy fails
+the admission.
 Upgrade only recognized layouts to version 2 with missing protection default
 zero. Preserve `cache_policy` sequence and `cache_entries` keyed by scope and key,
 with LRU and expiry indexes. Keep host `durable_bindings` outside eviction
@@ -114,6 +122,7 @@ and prune return empty results. Recursively sort configure and prune envelopes.
 
 Maintain validates all IDs first. Visit sorted existing files independently
 under stored policy. Skip absent, nonregular, multiply linked or foreign files.
+A lookup that fails for any reason but absence is a failure of that ID.
 Defer busy files and eligible files at or beyond the monotonic deadline.
 Record other failures and continue. Emit `status, cacheCount, failedCacheCount,
 failedCacheIds, deferredCacheCount, skippedCacheCount, entryCount, byteCount,
@@ -169,6 +178,13 @@ CLI emits even a failed report. Workflow fails on failed status.
   Protect exactly retained rows. Empty snapshots release all in scope.
   Emit changed protected or released keys in stored order then missing
   keys in NFC order with notFound. Emit no entries for these changes.
+  An explicit reconcile checks the revisions and collects the rows it reports
+  in one scan and writes them after it, so scratch follows the references and
+  the reply, which the frame bounds. The reconciliation inside a put builds no
+  reply. It checks every referenced revision in one scan, skipped without
+  references, then reads pages of 64 rows in binary (scope, key) order and
+  writes each page before the next, so scratch does not grow with the number of
+  rows or releases and no number of releases is refused.
 
 ## Workflow boundary
 

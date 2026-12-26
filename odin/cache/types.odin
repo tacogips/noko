@@ -54,6 +54,15 @@ Fault :: enum u8 {
 
 CACHE_FAULTS :: #config(CACHE_FAULTS, false)
 
+// The releases of the admission copies that a CACHE_FAULTS build can report as
+// failed, after the descriptor was closed.
+Close_Site :: enum u8 {
+	None,
+	Header,
+	Copy_Source,
+	Copy_Target,
+}
+
 // Counts the allocations and SQL text conversions of one operation and refuses
 // the chosen one, counted from 1; 0 refuses none. refuse_in additionally refuses
 // the refuse_nth-th allocation made by that procedure and records its sizes, so
@@ -82,6 +91,18 @@ Probe :: struct {
 	commit_refused:    bool,
 	commit_active:     bool,
 	commit_changes:    int,
+	// Protection updates of a reconcile, and a failure after the chosen one,
+	// counted from 1; 0 fails none.
+	updated:             int,
+	fail_after_update:   int,
+	failed_after_update: bool,
+	// Admission releases by site, and the site whose releases report failure.
+	releases:          [Close_Site]int,
+	fail_close:        Close_Site,
+	// Maintenance lookups of ids with this prefix fail with an IO error, "" for
+	// none. Borrowed. lookups_failed counts them.
+	fail_lookup:       string,
+	lookups_failed:    int,
 	inner:             mem.Allocator, // set by the operation
 }
 

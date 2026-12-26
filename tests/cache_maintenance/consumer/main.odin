@@ -3,7 +3,8 @@
 // CACHE_FAULTS build: "fault-publish ROOT" and "fault-commit ROOT" exit 86 inside
 // a write, "fault-refusals ROOT" refuses each scratch array, then every allocation
 // and SQL conversion of reconcile, put and get in turn, then measures eviction
-// work, loses eviction candidates and has a COMMIT refused.
+// work, loses eviction candidates, has a COMMIT refused, and fails lookups,
+// inspection closes and late protection updates.
 package main
 
 import "core:fmt"
@@ -933,6 +934,12 @@ main :: proc() {
 		lost_victims(root)
 		refused_commit(root)
 		payload_evidence(root)
+		invalid_roots(root)
+		lookup_failures(root)
+		inspection_closes(root)
+		bounded_reconcile(root)
+		nested_releases(root)
+		nested_aliases(root)
 	} else {
 		golden(root)
 		rollback(root)
@@ -950,6 +957,12 @@ main :: proc() {
 		sizes(root)
 		last_year(root)
 		content_identity(root)
+		regressed_counter(root)
+		expiry_index(root)
+		protection_domain(root)
+		stored_fields(root)
+		mixed_aliases(root)
+		late_oversize(root)
 	}
 	for _, leak in track.allocation_map {
 		fmt.eprintln("leak", leak.location, leak.size)
