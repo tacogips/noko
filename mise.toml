@@ -448,10 +448,10 @@ for mode in $check_modes; do
   out=$(odin test odin/eventquery -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/eventquery-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 3 tests"
-  names=main.events_page_projects_exact_cli_fields,main.events_defaults_and_variables_follow_the_schema,main.invalid_bounds_and_shapes_perform_no_read,main.single_root_alias_and_nested_aliases_use_one_page,main.unconfirmed_page_is_a_resolver_error_with_null_data,main.foreign_principal_and_missing_identity_perform_no_events_read,main.events_parse_accepts_only_the_exact_opt_in,main.runtime_help_matches_the_independent_oracle
+  names=main.events_page_projects_exact_cli_fields,main.events_defaults_and_variables_follow_the_schema,main.invalid_bounds_and_shapes_perform_no_read,main.single_root_alias_and_nested_aliases_use_one_page,main.unconfirmed_page_is_a_resolver_error_with_null_data,main.foreign_principal_and_missing_identity_perform_no_events_read,main.failed_projection_of_a_read_page_is_a_resolver_error_with_null_data,main.events_parse_accepts_only_the_exact_opt_in,main.runtime_help_matches_the_independent_oracle
   out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/events-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 8 tests"
+  echo "$out" | grep -Eq "Finished 9 tests"
   mkdir -p "$work/events-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,eventquery -o:"$mode" -out:"$work/events-$mode/noko"
 done
@@ -1448,10 +1448,10 @@ for mode in $check_modes; do
   out=$(odin test odin/modelquery -vet -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -out:"$work/modelquery-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
   echo "$out" | grep -Eq "Finished 4 tests"
-  names=main.models_projects_the_exact_public_shape,main.aliases_fragments_and_variables_use_one_read,main.skipped_sole_root_reads_nothing,main.invalid_shapes_and_foreign_roots_perform_no_read,main.failed_read_is_a_resolver_error_with_null_data,main.foreign_principal_and_missing_identity_perform_no_models_read,main.models_parse_accepts_only_the_exact_opt_in,main.runtime_help_matches_the_independent_oracle
+  names=main.models_projects_the_exact_public_shape,main.aliases_fragments_and_variables_use_one_read,main.skipped_sole_root_reads_nothing,main.invalid_shapes_and_foreign_roots_perform_no_read,main.failed_read_is_a_resolver_error_with_null_data,main.foreign_principal_and_missing_identity_perform_no_models_read,main.failed_projection_of_a_read_snapshot_is_a_resolver_error_with_null_data,main.models_parse_accepts_only_the_exact_opt_in,main.runtime_help_matches_the_independent_oracle
   out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES="$names" -out:"$work/models-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
   echo "$out"
-  echo "$out" | grep -Eq "Finished 8 tests"
+  echo "$out" | grep -Eq "Finished 9 tests"
   mkdir -p "$work/models-$mode"
   python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,operator,runtimesession,eventquery,modelquery -o:"$mode" -out:"$work/models-$mode/noko"
 done
@@ -2216,7 +2216,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
   odin build tests/google_auth/driver -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_google -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_google -o:"$mode" -out:"$d/$mode/noko"
   python -B tests/google_auth/check.py run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B tests/google_auth/mutants.py "$d/mutants"
@@ -2246,7 +2246,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_googledocs -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_googledocs -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B "$suite/mutants.py" "$d/mutants"
@@ -2279,7 +2279,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_googledocs -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_googledocs -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/write_check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B "$suite/write_mutants.py" "$d/mutants"
@@ -2391,7 +2391,7 @@ for mode in $check_modes; do
   echo "$out"
   echo "$out" | grep -Eq "Finished 12 tests"
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_s3 -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B "$suite/mutants.py" "$d/mutants"
@@ -2591,7 +2591,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
   odin build "$suite/driver" -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_calendar -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_calendar -o:"$mode" -out:"$d/$mode/noko"
   python -B "$suite/check.py" run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B "$suite/mutants.py" "$d/mutants"
@@ -2620,7 +2620,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
   odin build tests/gmail_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_gmailcli,gmail -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_gmailcli,gmail -o:"$mode" -out:"$d/$mode/noko"
   python -B tests/gmail_read/check.py run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B tests/gmail_read/mutants.py "$d/mutants"
@@ -2661,7 +2661,7 @@ for mode in $check_modes; do
     echo "$out" | grep -Eq "Finished $count tests"
   done
   odin build tests/gmail_read/driver -vet -o:"$mode" -out:"$d/$mode/driver"
-  odin build odin/cmd/noko -vet -vet-packages:main,connector_gmailcli,connector_gmailwrite,gmail -o:"$mode" -out:"$d/$mode/noko"
+  python -IB scripts/noko_artifact.py build -- odin build odin/cmd/noko -vet -vet-packages:main,connector_gmailcli,connector_gmailwrite,gmail -o:"$mode" -out:"$d/$mode/noko"
   python -B tests/gmail_write/check.py run "$d/$mode/driver" "$d/$mode/noko" "$d/$mode/run"
 done
 python -B tests/gmail_write/mutants.py "$d/mutants"
@@ -5325,6 +5325,11 @@ python -B "$deps" odin/specialisthost --require odin/specialist --forbid odin/cm
 .raven/raven lean prove odin/specialist/proofs/Specialist.lean
 .raven/raven quint check odin/specialist/model.qnt
 .raven/raven quint check odin/specialist/service.qnt
+for mode in $check_modes; do
+  out=$(odin test odin/cmd/noko -vet -vet-packages:main -o:"$mode" -define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true -define:ODIN_TEST_THREADS=1 -define:ODIN_TEST_NAMES=main.queued_work_storage_failures_lose_no_plan_and_run_nothing,main.queued_work_refusals_are_skipped_only_on_request -out:"$RAVEN_RUN_DIR/specialist-cmd-$mode" 2>&1) || { echo "$out"; exit 1; }
+  echo "$out"
+  echo "$out" | grep -Eq "Finished 2 tests"
+done
 python -B tests/specialist_serve/check.py "$check_noko"
 python -B tests/specialist_serve/mutations.py "$RAVEN_RUN_DIR/specialist-mutations"
 '''

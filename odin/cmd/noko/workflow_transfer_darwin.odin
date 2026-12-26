@@ -79,6 +79,8 @@ Walk_Release :: struct {
 	data:     rawptr, // lifetime: owned by the test that set it
 	close:    proc(data: rawptr, fd: i32) -> bool,
 	closedir: proc(data: rawptr, handle: posix.DIR) -> bool,
+	// Asked at the end of a stream. true makes it end in a read failure.
+	read_failed: proc(data: rawptr) -> bool,
 }
 
 @(private, thread_local)
@@ -134,64 +136,96 @@ open_leaf_parent :: proc(path: string, a: mem.Allocator) -> (fd: i32, leaf: cstr
 	return current, last, true
 }
 
-// Entry names of an open directory in byte order. fd stays open. Names are
-// returned only when the listing and the release of its stream succeeded.
+// Sees one entry name. The name borrows the stream's buffer and ends with this
+// call, so keeping it means copying it. false stops the listing.
 @(private)
-entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
+Entry_Visitor :: #type proc(ctx: rawptr, name: string) -> bool
+
+// Visits the entries of an open directory except "." and "..", in directory
+// order, without allocating. fd stays open and its link is never followed. false
+// means a refused visit, a failed read or a stream that did not release, and the
+// caller must then discard what it collected.
+// lifetime: ctx is borrowed until this returns.
+@(private)
+visit_entry_names :: proc(fd: i32, visit: Entry_Visitor, ctx: rawptr) -> bool {
 	copy_fd := posix.openat(posix.FD(fd), ".", {.DIRECTORY, .NOFOLLOW, .CLOEXEC}, {})
 	if copy_fd < 0 {
-		return nil, false
+		return false
 	}
 	handle := posix.fdopendir(copy_fd)
 	if handle == nil {
 		_ = posix.close(copy_fd)
-		return nil, false
+		return false
 	}
-	found := make([dynamic]string, a)
-	listed := read_names(handle, &found, a)
+	visited := stream_names(handle, visit, ctx)
 	released := release_stream(handle)
-	exact: []string
-	ok = listed && released
-	if ok {
-		copied, copy_error := make([]string, len(found), a)
-		ok = copy_error == nil
-		if ok {
-			copy(copied, found[:])
-			slice.sort(copied)
-			exact = copied
-		}
-	}
-	if !ok {
-		for name in found {
-			delete(name, a)
-		}
-	}
-	delete(found)
-	return exact, ok
+	return visited && released
 }
 
-// Every name appended to found is owned by it, also on failure.
 @(private = "file")
-read_names :: proc(handle: posix.DIR, found: ^[dynamic]string, a: mem.Allocator) -> bool {
+stream_names :: proc(handle: posix.DIR, visit: Entry_Visitor, ctx: rawptr) -> bool {
 	for {
 		posix.set_errno(.NONE)
 		entry := posix.readdir(handle)
 		if entry == nil {
-			return posix.errno() == .NONE
+			failed := posix.errno() != .NONE
+			if walk_release.read_failed != nil && walk_release.read_failed(walk_release.data) {failed = true}
+			return !failed
 		}
 		name := string(cstring(rawptr(&entry.d_name[0])))
 		if name == "." || name == ".." {
 			continue
 		}
-		kept, clone_error := strings.clone(name, a)
-		if clone_error != nil {
-			return false
-		}
-		if _, err := append(found, kept); err != nil {
-			delete(kept, a)
+		if !visit(ctx, name) {
 			return false
 		}
 	}
+}
+
+// Every name in found is owned by it.
+@(private = "file")
+Name_List :: struct {
+	found:     [dynamic]string,
+	allocator: mem.Allocator,
+}
+
+@(private = "file")
+keep_name :: proc(ctx: rawptr, name: string) -> bool {
+	list := (^Name_List)(ctx)
+	kept, clone_error := strings.clone(name, list.allocator)
+	if clone_error != nil {
+		return false
+	}
+	if _, err := append(&list.found, kept); err != nil {
+		delete(kept, list.allocator)
+		return false
+	}
+	return true
+}
+
+// Entry names of an open directory in byte order. fd stays open. Names are
+// returned only when the listing and the release of its stream succeeded.
+@(private)
+entry_names :: proc(fd: i32, a: mem.Allocator) -> (names: []string, ok: bool) {
+	list := Name_List{make([dynamic]string, a), a}
+	exact: []string
+	listed := visit_entry_names(fd, keep_name, &list)
+	if listed {
+		copied, copy_error := make([]string, len(list.found), a)
+		listed = copy_error == nil
+		if listed {
+			copy(copied, list.found[:])
+			slice.sort(copied)
+			exact = copied
+		}
+	}
+	if !listed {
+		for name in list.found {
+			delete(name, a)
+		}
+	}
+	delete(list.found)
+	return exact, listed
 }
 
 @(private = "file")

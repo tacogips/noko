@@ -1418,7 +1418,7 @@ fault_walk_closedir :: proc(data: rawptr, handle: posix.DIR) -> bool {
 
 @(private = "file")
 refuse_walk :: proc(fault: ^Walk_Fault) {
-	walk_release = {fault, fault_walk_close, fault_walk_closedir}
+	walk_release = {fault, fault_walk_close, fault_walk_closedir, nil}
 }
 
 // Each join and C copy of the walk fixture is refused alone, then each step on
@@ -1544,5 +1544,144 @@ walk_and_listing_release_errors_refuse_the_import :: proc(t: ^testing.T) {
 		testing.expect_value(t, reply, "")
 		testing.expect(t, diagnostic != "")
 		testing.expect_value(t, root.acquired, 0)
+	}
+}
+
+// Keeps only the name "selected" and counts the rest.
+@(private = "file")
+Selection :: struct {
+	allocator: mem.Allocator,
+	visited:   int,
+	stop_at:   int, // the visit that is refused, zero for none
+	kept:      string,
+}
+
+@(private = "file")
+select_entry :: proc(ctx: rawptr, name: string) -> bool {
+	selection := (^Selection)(ctx)
+	selection.visited += 1
+	if selection.visited == selection.stop_at {return false}
+	if name != "selected" {return true}
+	kept, err := strings.clone(name, selection.allocator)
+	selection.kept = kept
+	return err == nil
+}
+
+@(private = "file")
+Listing_Faults :: struct {
+	releases:    int,
+	fail_close:  bool,
+	fail_read:   bool,
+}
+
+@(private = "file")
+listing_close :: proc(data: rawptr, fd: i32) -> bool {
+	return posix.close(posix.FD(fd)) == .OK
+}
+
+@(private = "file")
+listing_closedir :: proc(data: rawptr, handle: posix.DIR) -> bool {
+	faults := (^Listing_Faults)(data)
+	faults.releases += 1
+	released := posix.closedir(handle) == .OK
+	return released && !faults.fail_close
+}
+
+@(private = "file")
+listing_read_failed :: proc(data: rawptr) -> bool {
+	return (^Listing_Faults)(data).fail_read
+}
+
+@(private = "file")
+IGNORED_ENTRIES :: 100_000
+
+@(test)
+entry_visitor_streams_a_large_directory_with_one_release :: proc(t: ^testing.T) {
+	base, have_base := os.lookup_env("TMPDIR", context.temp_allocator)
+	if !have_base || base == "" {
+		base = "/tmp"
+	}
+	made, made_error := os.make_directory_temp(base, "noko-visit-test-*", context.temp_allocator)
+	if !testing.expect(t, made_error == nil) {return}
+	defer os.remove_all(made)
+	made_c, cloned := strings.clone_to_cstring(made, context.temp_allocator)
+	if !testing.expect(t, cloned == nil) {return}
+	directory := i32(posix.open(made_c, {.DIRECTORY, .CLOEXEC}))
+	if !testing.expect(t, directory >= 0) {return}
+	defer posix.close(posix.FD(directory))
+	// Links are the cheapest entries to make, and none is ever followed.
+	name: [32]u8
+	for index in 0 ..< IGNORED_ENTRIES {
+		name = {}
+		fmt.bprintf(name[:len(name) - 1], "n%06d", index)
+		if posix.symlinkat("nowhere", posix.FD(directory), cstring(raw_data(name[:]))) != .OK {
+			testing.expectf(t, false, "entry %d was not made", index)
+			return
+		}
+	}
+	testing.expect(t, posix.symlinkat("nowhere", posix.FD(directory), "selected") == .OK)
+
+	faults: Listing_Faults
+	walk_release = {&faults, listing_close, listing_closedir, listing_read_failed}
+	defer walk_release = {}
+
+	// The live scratch is one kept name, whatever the directory holds.
+	scratch: [64]u8
+	arena: mem.Arena
+	mem.arena_init(&arena, scratch[:])
+	selection := Selection{allocator = mem.arena_allocator(&arena)}
+	testing.expect(t, visit_entry_names(directory, select_entry, &selection))
+	testing.expect_value(t, selection.visited, IGNORED_ENTRIES + 1)
+	testing.expect_value(t, selection.kept, "selected")
+	testing.expect_value(t, faults.releases, 1)
+
+	refused := Selection{allocator = context.temp_allocator, stop_at = 3}
+	faults = {}
+	testing.expect(t, !visit_entry_names(directory, select_entry, &refused))
+	testing.expect_value(t, refused.visited, 3)
+	testing.expect_value(t, faults.releases, 1)
+
+	// A failure after every entry was seen, then a release that reports one.
+	for late in ([]Listing_Faults{{fail_read = true}, {fail_close = true}}) {
+		faults = late
+		all := Selection{allocator = context.temp_allocator}
+		testing.expect(t, !visit_entry_names(directory, select_entry, &all))
+		testing.expect_value(t, all.visited, IGNORED_ENTRIES + 1)
+		testing.expect_value(t, faults.releases, 1)
+	}
+
+	// The selected name's own copy is refused.
+	nothing: mem.Arena
+	mem.arena_init(&nothing, scratch[:0])
+	starved := Selection{allocator = mem.arena_allocator(&nothing)}
+	faults = {}
+	testing.expect(t, !visit_entry_names(directory, select_entry, &starved))
+	testing.expect_value(t, faults.releases, 1)
+}
+
+@(test)
+sorted_entry_names_survive_on_top_of_the_visitor :: proc(t: ^testing.T) {
+	base, have_base := os.lookup_env("TMPDIR", context.temp_allocator)
+	if !have_base || base == "" {
+		base = "/tmp"
+	}
+	made, made_error := os.make_directory_temp(base, "noko-sorted-test-*", context.temp_allocator)
+	if !testing.expect(t, made_error == nil) {return}
+	defer os.remove_all(made)
+	made_c, cloned := strings.clone_to_cstring(made, context.temp_allocator)
+	if !testing.expect(t, cloned == nil) {return}
+	directory := i32(posix.open(made_c, {.DIRECTORY, .CLOEXEC}))
+	if !testing.expect(t, directory >= 0) {return}
+	defer posix.close(posix.FD(directory))
+	for name in ([]cstring{"c", "a", ".hidden", "b"}) {
+		testing.expect(t, posix.symlinkat("nowhere", posix.FD(directory), name) == .OK)
+	}
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) {return}
+	defer virtual.arena_destroy(&arena)
+	names, listed := entry_names(directory, virtual.arena_allocator(&arena))
+	testing.expect(t, listed && len(names) == 4)
+	if len(names) == 4 {
+		testing.expect(t, names[0] == ".hidden" && names[1] == "a" && names[2] == "b" && names[3] == "c")
 	}
 }

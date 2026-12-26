@@ -3,8 +3,12 @@
 package main
 
 import "core:mem"
+import "core:mem/virtual"
+import "core:os"
 import "core:strings"
+import "core:sys/posix"
 import "core:testing"
+import runhost "../../runhost"
 import rs "../../runtimesession"
 import gql "../../../vendor/odin-graphql/graphql"
 
@@ -178,6 +182,73 @@ failed_read_is_a_resolver_error_with_null_data :: proc(t: ^testing.T) {
 	testing.expect(t, strings.contains(text, "RESOLVER") && strings.contains(text, `"data":null`), text)
 	testing.expect(t, !strings.contains(text, ROOT_SENTINEL) && !strings.contains(text, "claude_code"), text)
 	testing.expect_value(t, fake.calls, 1)
+	testing.expect_value(t, server.session.read, rs.Read_State.Unavailable)
+}
+
+// One agent step between a literal and a pass.
+@(private = "file")
+SEALED_WORKFLOW :: `{"format":"noko-local-v1","id":"t","entryStepId":"start","nodes":[{"id":"askn","kind":"literal","text":"ask"},{"id":"ag","kind":"agent"},{"id":"cp","kind":"pass"}],"steps":[{"id":"start","nodeId":"askn"},{"id":"a","nodeId":"ag"},{"id":"end","nodeId":"cp"}],"transitions":[{"fromStepId":"start","target":{"kind":"local","toStepId":"a"}},{"fromStepId":"a","target":{"kind":"local","toStepId":"end"}}]}`
+
+// Seals run 7 with two permitted models below `base`. The agent executable fails
+// at once, which leaves a finished run that inspects like any other.
+@(private = "file")
+seal_models_run :: proc(t: ^testing.T, base: string) -> (store: string, ok: bool) {
+	join :: proc(base, name: string) -> string { return strings.concatenate({base, "/", name}, context.temp_allocator) }
+	store = join(base, "store")
+	home, work := join(base, "home"), join(base, "work")
+	claude, workflow := join(base, "claude"), join(base, "workflow.json")
+	for directory in ([3]string{store, home, work}) {
+		if !testing.expect(t, os.make_directory(directory) == nil) { return }
+		name := strings.clone_to_cstring(directory, context.temp_allocator)
+		if !testing.expect(t, posix.chmod(name, {.IRUSR, .IWUSR, .IXUSR}) == .OK) { return }
+	}
+	if !testing.expect(t, os.write_entire_file(claude, "#!/bin/sh\nexit 1\n") == nil) { return }
+	if !testing.expect(t, posix.chmod(strings.clone_to_cstring(claude, context.temp_allocator), {.IRUSR, .IWUSR, .IXUSR}) == .OK) { return }
+	if !testing.expect(t, os.write_entire_file(workflow, SEALED_WORKFLOW) == nil) { return }
+	// The run reports its own failure. The inspection below proves what it sealed.
+	_ = runhost.process_main("run", {
+		"--store", store, "--run-id", "7", "--authorize-launch", "--claude", claude, "--workdir", work,
+		"--home", home, "--model", "m-base", "--allow-model", "m-alt", workflow,
+	})
+	return store, true
+}
+
+@(test)
+failed_projection_of_a_read_snapshot_is_a_resolver_error_with_null_data :: proc(t: ^testing.T) {
+	// The run and the inspection allocate for a process lifetime.
+	arena: virtual.Arena
+	if !testing.expect(t, virtual.arena_init_growing(&arena) == nil) { return }
+	defer virtual.arena_destroy(&arena)
+	temporary, have := os.lookup_env("TMPDIR", context.temp_allocator)
+	if !have || temporary == "" { temporary = "/tmp" }
+	made, made_error := os.make_directory_temp(temporary, "noko-models-*", context.temp_allocator)
+	if !testing.expect(t, made_error == nil) { return }
+	defer os.remove_all(made)
+	resolved: [1024]u8 // PATH_MAX on Darwin
+	given := strings.clone_to_cstring(made, context.temp_allocator)
+	if !testing.expect(t, posix.realpath(given, raw_data(resolved[:])) != nil) { return }
+	context.allocator = virtual.arena_allocator(&arena)
+	store, sealed := seal_models_run(t, string(cstring(raw_data(resolved[:]))))
+	if !sealed { return }
+
+	// Control: the production read projects this snapshot.
+	healthy: Models_Server
+	testing.expect(t, models_server_init(&healthy, store, 7, models_read_inspect, nil))
+	testing.expect(t, rs.rs_prepare(&healthy.session, true) && rs.rs_bind(&healthy.session, true) && rs.rs_begin(&healthy.session) && rs.rs_identify(&healthy.session, true))
+	text, outcome := models_run(&healthy, `{ sessionModels { sessionId default { model } } }`)
+	testing.expectf(t, outcome == .Data && strings.contains(text, `"model":"m-base"`), "healthy read: %s", text)
+
+	refused := 0
+	failing := mem.Allocator{refusing_projection, &refused}
+	server: Models_Server
+	testing.expect(t, models_server_init(&server, store, 7, models_read_inspect, &failing))
+	testing.expect(t, rs.rs_prepare(&server.session, true) && rs.rs_bind(&server.session, true) && rs.rs_begin(&server.session) && rs.rs_identify(&server.session, true))
+	text, outcome = models_run(&server, `{ sessionModels { sessionId } }`)
+	testing.expect(t, refused > 0, "the projection did not fail")
+	testing.expect(t, outcome != .Data, text)
+	testing.expect(t, strings.contains(text, "RESOLVER") && strings.contains(text, `"data":null`), text)
+	testing.expect(t, !strings.contains(text, `"sessionId":`) && !strings.contains(text, "m-base"), text)
+	testing.expect_value(t, server.reads, 1)
 	testing.expect_value(t, server.session.read, rs.Read_State.Unavailable)
 }
 

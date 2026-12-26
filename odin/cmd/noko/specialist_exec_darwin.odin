@@ -566,36 +566,69 @@ spec_scenario :: proc(ctx: ^Spec_Context, out: ^Spec_Scenario) -> string {
 	return ""
 }
 
-// Queued work of an existing store, preflighted before the pass writes.
-@(private = "file")
+// Queued work of an existing store, preflighted before the pass writes. The
+// list owns every plan in it.
+@(private)
 Spec_Work :: struct {
 	dispatch_id: string,
 	prepared:    Spec_Prepared,
 }
 
-// skip leaves out a job that the preflight refuses and returns the first such
-// reason at the end. Without it the first refusal ends the preflight.
-@(private = "file")
-spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work, skip := false) -> string {
-	reader, status := host.open_store(ctx.job_root, .Read, catalog_directory)
-	if status == .Absent {return ""}
-	if status != .Ok {return job_status_text(status)}
-	defer host.close_store(&reader)
-	ids, listed := host.list_dispatchable(&reader)
-	if listed != .Ok {return job_status_text(listed)}
-	refused := ""
+// Preflights one dispatch: a plan that the caller now owns, a refusal of this
+// job alone, or a failure that ends the preflight. ctx is borrowed for the call.
+@(private)
+Spec_Preflight :: #type proc(ctx: rawptr, dispatch_id: string) -> (prepared: Spec_Prepared, refused, failed: string)
+
+// Collects one plan per id. The slot is reserved before the plan is compiled,
+// so a prepared plan always gets an owner. With skip a refused job is left out
+// and the first refusal is reported; without it the first one ends the
+// preflight. complete is false when ids were left unvisited, and the list must
+// then not be executed.
+@(private)
+spec_collect_work :: proc(ids: []string, work: ^[dynamic]Spec_Work, skip: bool, ctx: rawptr, preflight: Spec_Preflight) -> (reason: string, complete: bool) {
 	for id in ids {
-		preview, read := host.dispatch_preview(&reader, id)
-		if read != .Ok {return job_status_text(read)}
-		prepared, reason := spec_prepare(ctx, &preview, "")
-		if reason != "" {
-			if !skip {return reason}
-			if refused == "" {refused = reason}
+		if len(work) == cap(work) && reserve(work, max(8, 2 * cap(work))) != nil {return "out of memory", false}
+		prepared, refused, failed := preflight(ctx, id)
+		if failed != "" {return failed, false}
+		if refused != "" {
+			if !skip {return refused, false}
+			if reason == "" {reason = refused}
 			continue
 		}
-		append(work, Spec_Work{id, prepared})
+		added, error := append(work, Spec_Work{id, prepared})
+		if added != 1 || error != nil {
+			flowrun.plan_release(&prepared.plan)
+			return "out of memory", false
+		}
 	}
-	return refused
+	return reason, true
+}
+
+@(private = "file")
+Spec_Queue :: struct {
+	ctx:    ^Spec_Context,
+	reader: ^host.Store,
+}
+
+@(private = "file")
+spec_queue_preflight :: proc(ctx: rawptr, dispatch_id: string) -> (prepared: Spec_Prepared, refused, failed: string) {
+	queue := (^Spec_Queue)(ctx)
+	preview, read := host.dispatch_preview(queue.reader, dispatch_id)
+	if read != .Ok {return {}, "", job_status_text(read)}
+	prepared, refused = spec_prepare(queue.ctx, &preview, "")
+	return
+}
+
+@(private = "file")
+spec_queued_work :: proc(ctx: ^Spec_Context, work: ^[dynamic]Spec_Work, skip := false) -> (reason: string, complete: bool) {
+	reader, status := host.open_store(ctx.job_root, .Read, catalog_directory)
+	if status == .Absent {return "", true}
+	if status != .Ok {return job_status_text(status), false}
+	defer host.close_store(&reader)
+	ids, listed := host.list_dispatchable(&reader)
+	if listed != .Ok {return job_status_text(listed), false}
+	queue := Spec_Queue{ctx, &reader}
+	return spec_collect_work(ids[:], work, skip, &queue, spec_queue_preflight)
 }
 
 @(private = "file")
@@ -671,9 +704,10 @@ spec_matrix_pass :: proc(ctx: ^Spec_Context, store: ^host.Store, lease: ^Spec_Le
 	if opened := spec_matrix_open(ctx, m); opened != "" {return opened}
 	if intake := spec_matrix_run_lane(m, lease, .Intake); intake != "" {return intake}
 	// New jobs arrived only now, so they are preflighted here. A message of a room
-	// member must not stop the jobs of the others.
-	refused := spec_queued_work(ctx, work, true)
-	reason := spec_queued_pass(ctx, store, lease, work[:], report)
+	// member must not stop the jobs of the others. A preflight that could not visit
+	// every job runs none of them, but delivery still happens.
+	refused, complete := spec_queued_work(ctx, work, true)
+	reason := spec_queued_pass(ctx, store, lease, work[:], report) if complete else ""
 	if reason == "" {reason = refused}
 	if _, settled := host.settle_cancelled(store); settled != .Ok && reason == "" {reason = job_status_text(settled)}
 	// Nothing is sent for a lost lease.
@@ -745,7 +779,13 @@ specialist_serve :: proc(command: ^cli.Command, cwd, job_root: string) -> int {
 	// bad job cannot stop the service.
 	// With Matrix the jobs arrive later, and spec_matrix_pass preflights them.
 	if once && !use_matrix {
-		preflight := spec_scenario(&ctx, &scenario) if mock else spec_queued_work(&ctx, &work)
+		preflight: string
+		if mock {
+			preflight = spec_scenario(&ctx, &scenario)
+		} else {
+			// Without skip every incomplete preflight carries its reason.
+			preflight, _ = spec_queued_work(&ctx, &work)
+		}
 		if preflight != "" {return job_error(preflight)}
 	}
 

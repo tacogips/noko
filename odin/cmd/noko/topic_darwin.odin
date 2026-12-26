@@ -51,7 +51,7 @@ TOPIC_GIT_DEADLINE :: 30 * time.Second
 TOPIC_GIT_POLL :: 2 * time.Millisecond
 @(private = "file")
 TOPIC_SPAWN_CLOEXEC_DEFAULT :: c.short(0x4000)
-@(private = "file")
+@(private)
 TOPIC_WNOHANG :: c.int(1)
 @(private = "file")
 TOPIC_SIGKILL :: c.int(9)
@@ -144,6 +144,81 @@ topic_repository_root :: proc(data: rawptr, path: string, out: []u8) -> (n: int,
 	return copy(out, root), true
 }
 
+// The process operations on one spawned child. ctx is borrowed for the call.
+@(private)
+Topic_Child :: struct {
+	ctx:     rawptr,
+	wait:    proc(ctx: rawptr, pid: c.int, status: ^c.int, options: c.int) -> (done: c.int, error: posix.Errno),
+	kill:    proc(ctx: rawptr, pid: c.int) -> bool,
+	expired: proc(ctx: rawptr) -> bool,
+	pause:   proc(ctx: rawptr),
+}
+
+// The zero value is the worst case.
+@(private)
+Topic_Collect :: enum u8 {
+	Failed, // the child could not be stopped or collected, or is not ours
+	Exited, // it ended by itself and status holds how
+	Timed_Out, // it passed the deadline, was killed and collected
+}
+
+// Polls allowed for a child that could not be signalled. The count is its own
+// budget, since the probe deadline has already passed.
+@(private)
+TOPIC_CLEANUP_POLLS :: 8
+
+// Collects the one child this caller owns. It is signalled only while still
+// uncollected, so its identity cannot name another process. A wait that says
+// the child is not ours ends without a signal.
+@(private)
+topic_collect :: proc(child: Topic_Child, pid: c.int, status: ^c.int) -> Topic_Collect {
+	for {
+		done, error := child.wait(child.ctx, pid, status, TOPIC_WNOHANG)
+		if done == pid {return .Exited}
+		if done < 0 && error != .EINTR {return .Failed}
+		if child.expired(child.ctx) {break}
+		child.pause(child.ctx)
+	}
+	// Without a delivered SIGKILL a blocking wait could last for ever. The child
+	// may have ended since the last poll, so it is polled for, never waited for
+	// or signalled again. The probe stays failed even if that collects it.
+	if !child.kill(child.ctx, pid) {
+		for _ in 0 ..< TOPIC_CLEANUP_POLLS {
+			done, error := child.wait(child.ctx, pid, status, TOPIC_WNOHANG)
+			if done == pid || (done < 0 && error != .EINTR) {break}
+			if done == 0 {child.pause(child.ctx)}
+		}
+		return .Failed
+	}
+	for {
+		done, error := child.wait(child.ctx, pid, status, 0)
+		if done == pid {return .Timed_Out}
+		if done >= 0 || error != .EINTR {return .Failed}
+	}
+}
+
+@(private = "file")
+topic_child_wait :: proc(ctx: rawptr, pid: c.int, status: ^c.int, options: c.int) -> (done: c.int, error: posix.Errno) {
+	done = topic_waitpid(pid, status, options)
+	if done < 0 {error = posix.errno()}
+	return
+}
+
+@(private = "file")
+topic_child_kill :: proc(ctx: rawptr, pid: c.int) -> bool {
+	return topic_kill(pid, TOPIC_SIGKILL) == 0
+}
+
+@(private = "file")
+topic_child_expired :: proc(ctx: rawptr) -> bool {
+	return time.tick_since((^time.Tick)(ctx)^) > TOPIC_GIT_DEADLINE
+}
+
+@(private = "file")
+topic_child_pause :: proc(ctx: rawptr) {
+	time.sleep(TOPIC_GIT_POLL)
+}
+
 @(private = "file")
 topic_git_toplevel :: proc(dir: i32, answer: []u8) -> (used: int, ok: bool) {
 	pipe: [2]posix.FD
@@ -184,17 +259,8 @@ topic_git_toplevel :: proc(dir: i32, answer: []u8) -> (used: int, ok: bool) {
 	// One path fits the pipe, so the child can finish before it is read.
 	status: c.int
 	start := time.tick_now()
-	for {
-		done := topic_waitpid(pid, &status, TOPIC_WNOHANG)
-		if done == pid {break}
-		if done < 0 && posix.errno() != .EINTR {return 0, false}
-		if time.tick_since(start) > TOPIC_GIT_DEADLINE {
-			_ = topic_kill(pid, TOPIC_SIGKILL)
-			_ = topic_waitpid(pid, &status, 0)
-			return 0, false
-		}
-		time.sleep(TOPIC_GIT_POLL)
-	}
+	child := Topic_Child{&start, topic_child_wait, topic_child_kill, topic_child_expired, topic_child_pause}
+	if topic_collect(child, pid, &status) != .Exited {return 0, false}
 	// A normal exit with status zero.
 	if status != 0 {return 0, false}
 	for used < len(answer) {

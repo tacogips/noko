@@ -494,7 +494,8 @@ def declared(path):
 
 pure_names = [name for path in sorted(PKG.glob("*_test.odin")) for name in declared(path)]
 host_names = (declared(ROOT / "odin/cmd/noko/events_darwin_test.odin")
-              + declared(ROOT / "odin/cmd/noko/events_emit_serve_darwin_test.odin"))
+              + declared(ROOT / "odin/cmd/noko/events_emit_serve_darwin_test.odin")
+              + declared(ROOT / "odin/cmd/noko/events_status_darwin_test.odin"))
 for mode in check_modes.select(("none", "speed")):
     for label, package, names, flags in (
             ("decisions", "odin/eventsserve", pure_names, []),
