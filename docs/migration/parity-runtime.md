@@ -235,7 +235,7 @@ These are source-level reproductions for follow-up, not observed failures of ver
 
 Open decisions include exact signal status compatibility, ordinary doctor metadata, the approved service route for snapshot launch, share semantics and the conformance package behind delta 11.1–11.5. The exact delta source is not in the pinned tree under that basename. **delta_package_conformance** needs authenticated source material for the package, its graph, runtime inputs and expected output. Replay it through package_owner_replay and reload_fanout_pinned_inputs, including corrupt asset and missing dependency. Do not infer retirement or fabricate an expected result. The other unexecuted cases above remain open. No dependency revision change is proposed.
 
-## Verification evidence
+## Design verification evidence
 
 Only the prescribed foreground task ran, from clean 822a1feaef307dd7e05e53b97a010f87969f16a0 before writing this report. An initial shell setup request was rejected by automatic approval review with “approval request failed” before execution. The retry used Python TemporaryDirectory under the quoted result of python3 -B scripts/odin_paths.py, exported TMPDIR, TMP and TEMP, and cleaned only that run. The shared runner created the private check HOME. The offline child environment exception at T workflow_usage/check.py:45,154 is recorded above. ODIN_CHECK_RELEASE unset per scripts/check_modes.py:1–21. No independent build, release run or new probe. The task's required debug build and replay are in mise.toml:861–900.
 
@@ -243,8 +243,21 @@ Only the prescribed foreground task ran, from clean 822a1feaef307dd7e05e53b97a01
 mise exec -- python -B scripts/migration/run_checks.py --jobs 1 --report .raven/completion/parity-runtime-check.json verify:workflow-usage
 ```
 
-* Runner process exit 0, report .raven/completion/parity-runtime-check.json finished=true, dirty=false, runnerExit=0, no failed tasks.
+* Runner process exit 0. At design time, .raven/completion/parity-runtime-check.json recorded finished=true, dirty=false, runnerExit=0 and no failed tasks for the evidence base above.
 * Shared builds including verify:packages exit 0. Complete log `/Volumes/NVME 4TB/builds/raven/r1-parity-runtime-95e1a15e260a2b65/checks.sck9gi9e/builds.log`.
 * verify:workflow-usage exit 0. Complete log `/Volumes/NVME 4TB/builds/raven/r1-parity-runtime-95e1a15e260a2b65/checks.sck9gi9e/verify-workflow-usage.log`. Lines 298–315 report 22 and 50 tests, a duplicate SQLite library linker warning, five mutants killed (count_on_ready, merge_by_step, missing_as_zero, publish_after_cancel, duplicate_double_count), 82 checks and zero failures, Settlement.lean axiom audit 32 declarations and 20 theorems. Lines 530 onward report no sampled invariant violation, seed 0x4fd3d7. Neither the bounded sample nor the accounting theorem establishes durable or service parity.
 
 No fixture was added because this task exercises only its own fixtures. Keep phase 4 count and harness findings REQ-system-11, REQ-system-15 and REQ-documents-16 (noko-open-findings.md:46,49,87) separate. The report itself postdates the clean check. Require independent design and implementation reviews against the actual checked revisions, with the same focused command on the implementation revision. No migration acceptance.
+
+## Implementation evidence
+
+Design review approved `3739c835f17a49059c661190dc856edcec77ed16` with zero findings. Both Python blocks above reproduced the historical join on that revision. The 16 disjoint groups covered 292 records. The storage and workflow gates contributed 23 excluded capabilities and 23 matching replacement records, for 338 records total. The 27 triage joins, 470 citations, 378 distinct citations and nine delegating helpers also matched. The approved revision differs from the evidence base only by this report.
+
+RT-01 through RT-05 remain open for their named consumer tests. The focused check exercises standalone usage. Carry forward `help_signal_exit`, `doctor_unavailable_host`, `torn_reopen_previous_revision` and `reload_fanout_pinned_inputs` as separate probes. The closed-stdout case at tests/workflow_usage/check.py:239–242 observes the diagnostic and exit. Its launch count and reopened accounting remain open under `usage_closed_stdout_once`. The existing test uses a private home for the fixture driver and the explicit subprocess environment at lines 45 and 154 for the CLI.
+
+The foreground command above completed on clean `3739c835f17a49059c661190dc856edcec77ed16` on 2026-12-27 at 07:28 JST with the same scratch setup and release checks disabled. The runner exited 0. The current report at `.raven/completion/parity-runtime-check.json` records `finished=true`, `dirty=false`, `runnerExit=0` and an empty failed list.
+
+* Shared builds and `verify:packages` exited 0. Complete log `/Volumes/NVME 4TB/builds/raven/r1-parity-runtime-95e1a15e260a2b65/checks.e026qnau/builds.log`.
+* `verify:workflow-usage` exited 0. Complete log `/Volumes/NVME 4TB/builds/raven/r1-parity-runtime-95e1a15e260a2b65/checks.e026qnau/verify-workflow-usage.log`. Lines 298–315 record 22 and 50 passing Odin tests, all five mutants killed, 82 CLI checks with zero failures and a passing Lean axiom audit of 32 declarations and 20 theorems. Lines 530–535 record the bounded Quint sample with no invariant violation at seed `0x4fd3d7`.
+
+This addendum records the run on the approved design revision. The gate reruns the focused task on the implementation commit for independent implementation review.
