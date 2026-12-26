@@ -316,6 +316,83 @@ nonlocal_before_open :: proc(t: ^testing.T) {
 	testing.expectf(t, refused_before_open, "nonlocal root reached open")
 }
 
+@(private = "file")
+Mount_Allocations :: struct {
+	backing:             runtime.Allocator,
+	refuse:              bool,
+	requests, frees:     int,
+	requested, freed:    int,
+	allocated, released: rawptr,
+}
+
+@(private = "file")
+mount_allocator_proc :: proc(data: rawptr, mode: runtime.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]byte, runtime.Allocator_Error) {
+	s := (^Mount_Allocations)(data)
+	#partial switch mode {
+	case .Alloc, .Alloc_Non_Zeroed:
+		s.requests += 1
+		s.requested = size
+		if s.refuse {return nil, .Out_Of_Memory}
+		out, err := s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+		s.allocated = raw_data(out)
+		return out, err
+	case .Free:
+		s.frees += 1
+		s.freed = old_size
+		s.released = old
+	}
+	return s.backing.procedure(s.backing.data, mode, size, alignment, old, old_size, loc)
+}
+
+@(test)
+mount_snapshot_allocation_lifetime :: proc(t: ^testing.T) {
+	walk :: proc(s: ^Walk_Fake, allocations: ^Mount_Allocations) -> (c.int, Root_Failure) {
+		context.allocator = {mount_allocator_proc, allocations}
+		return walk_root(fake_walk(s), "/a/b")
+	}
+	screen :: proc(mounts: ^Mount_Fake, allocations: ^Mount_Allocations) -> Root_Failure {
+		context.allocator = {mount_allocator_proc, allocations}
+		return screen_mounts(fake_mount_read, mounts, "/a/b")
+	}
+
+	SNAPSHOT_BYTES :: 277_504
+	allocations := Mount_Allocations{backing = context.allocator, refuse = true}
+	mounts := Mount_Fake{rows = {{"/", MNT_LOCAL}}}
+	s := Walk_Fake{slots = {0 = -1, 2 = -1}, mounts = &mounts, fail_open = 2}
+	slots := s.slots
+	fd, failure := walk(&s, &allocations)
+	testing.expectf(t, allocations.requests == 1 && allocations.requested == SNAPSHOT_BYTES && allocations.frees == 0,
+		"refusal made %d requests of %d bytes and %d frees", allocations.requests, allocations.requested, allocations.frees)
+	testing.expectf(t, fd == -1 && failure == .Indeterminate && s.screens == 1 && mounts.reads == 0 && s.level == 0 &&
+		s.verifies == 0 && s.dups == 0 && s.closes == 0 && s.double_close == 0 && s.redirects == 0 && s.slots == slots,
+		"allocation refusal returned %v after %d reads and reached descriptor level %d", failure, mounts.reads, s.level)
+
+	Case :: struct {
+		name:  string,
+		fake:  Mount_Fake,
+		want:  Root_Failure,
+		reads: int,
+	}
+	for cs in ([]Case {
+		{"interrupted then local", {rows = {{"/", MNT_LOCAL}}, interrupts = 1}, .None, 2},
+		{"nonlocal", {rows = {{"/", MNT_LOCAL}, {"/a", 0}}}, .Not_Local, 1},
+		{"malformed", {rows = {{"/", MNT_LOCAL}, {"relative", 0}}}, .Indeterminate, 1},
+		{"retry exhaustion", {interrupts = EINTR_RETRIES + 1}, .Indeterminate, EINTR_RETRIES + 1},
+	}) {
+		allocations = Mount_Allocations{backing = context.allocator}
+		mounts = cs.fake
+		failure = screen(&mounts, &allocations)
+		testing.expectf(t, failure == cs.want && mounts.reads == cs.reads,
+			"%s returned %v after %d reads", cs.name, failure, mounts.reads)
+		testing.expectf(t, allocations.requests == 1 && allocations.requested == SNAPSHOT_BYTES &&
+			allocations.frees == 1 && allocations.freed == SNAPSHOT_BYTES &&
+			allocations.allocated != nil && allocations.released == allocations.allocated,
+			"%s made %d requests of %d bytes and %d frees of %d bytes (allocated %p, released %p)",
+			cs.name, allocations.requests, allocations.requested, allocations.frees, allocations.freed,
+			allocations.allocated, allocations.released)
+	}
+}
+
 @(test)
 mount_screen_keeps_descriptor_refusals :: proc(t: ^testing.T) {
 	mounts := Mount_Fake{}

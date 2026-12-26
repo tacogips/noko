@@ -54,11 +54,14 @@ mount_preflight :: proc(user: rawptr, root: string) -> Root_Failure {
 
 @(private)
 screen_mounts :: proc(read: Mount_Reader, user: rawptr, root: string) -> Root_Failure {
-	records: Mount_Table
+	allocator := context.allocator
+	records, alloc_err := make([]Mount_Record, MOUNT_CAPACITY, allocator)
+	if alloc_err != nil {return .Indeterminate}
+	defer delete(records, allocator)
 	for _ in 0 ..= EINTR_RETRIES {
 		count, err := read(user, &records[0], c.int(size_of(Mount_Table)), MNT_NOWAIT)
 		if count < 0 && err == EINTR {continue}
-		if err != 0 || count <= 0 || count >= len(records) {return .Indeterminate}
+		if err != 0 || count <= 0 || int(count) >= len(records) {return .Indeterminate}
 		return classify_mounts(records[:count], root)
 	}
 	return .Indeterminate
