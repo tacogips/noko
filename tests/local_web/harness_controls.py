@@ -4,6 +4,8 @@ Children and peers are scripted. Real pipes and loopback sockets are used where
 a wait or a wake is what is judged; no process is started. Importing this module
 starts nothing.
 """
+import contextlib
+import io
 import itertools
 import json
 import os
@@ -220,7 +222,13 @@ def web_servers(cli):
         with scripted(child)():
             raise ValueError("primary")
 
-    check(isinstance(raised(fail), ValueError), "control: cleanup replaced the primary error")
+    # The one line a failed cleanup says is taken here, so the gate can compare
+    # the whole transcript of this harness.
+    said = io.StringIO()
+    with contextlib.redirect_stdout(said):
+        failed = raised(fail)
+    check(isinstance(failed, ValueError), "control: cleanup replaced the primary error")
+    check(said.getvalue() == "cleanup of web host also failed: OSError: drain\n", "control: the cleanup report")
     ended(check, child, "a primary error")
 
 
@@ -651,6 +659,170 @@ def editor_replies(cli):
             check(isinstance(raised(lambda: cli.routed(name, bad)), AssertionError), f"control: {name} took {bad}")
 
 
+def command_verdicts(cli):
+    """Help, usage, a probe without state and each refusal to start."""
+    check = cli.check
+
+    def result(code, stdout=b"", stderr=b""):
+        return subprocess.CompletedProcess(["serve"], code, stdout, stderr)
+
+    usage = b"Usage: noko serve graphql\n\nQuery the running server's GraphQL endpoint.\n"
+    check(cli.helped(result(0, usage), cli.GRAPHQL_USAGE), "control: clean help")
+    for wrong in (result(1, usage), result(2, usage), result(0), result(0, usage + b"x"), result(0, usage, b"x")):
+        check(not cli.helped(wrong, cli.GRAPHQL_USAGE), f"control: help accepted {wrong}")
+    arguments = b"noko serve: error: unexpected probe arguments\n"
+    check(cli.usage_refused(result(2, b"", arguments)), "control: a clean usage refusal")
+    for wrong in (result(0, b"", arguments), result(1, b"", arguments), result(2, usage, arguments),
+                  result(2, b"", b"unexpected probe arguments\n")):
+        check(not cli.usage_refused(wrong), f"control: usage accepted {wrong}")
+
+    missing = b"noko serve: error: server state is missing or invalid\n"
+    loose = b"noko serve: error: private server state is unavailable\n"
+    unpublished = b"noko serve: error: cannot publish server state\n"
+    bind = b"noko serve: error: cannot bind the loopback port\n"
+    verdicts_of = ((cli.MISSING_STATE, missing), (cli.STARTUP_CAUSES["loose"], loose),
+                   (cli.STARTUP_CAUSES["lock"], unpublished), (cli.STARTUP_CAUSES["link"], unpublished))
+    for cause, line in verdicts_of:
+        check(cli.failed_probe(result(1, b"", line), cause), f"control: a clean {cause}")
+        wrong = [result(0, b"", line), result(2, b"", line), result(1, usage, line), result(1, b"", line + b"x")]
+        wrong += [result(1, b"", other) for other in (missing, loose, unpublished, bind) if other != line]
+        for bad in wrong:
+            check(not cli.failed_probe(bad, cause), f"control: {cause} accepted {bad}")
+
+
+def status_lines(cli):
+    check = cli.check
+    body = b'{"error":"not_found"}'
+
+    def frame(line):
+        head = "\r\n".join([line, *reply_headers(body, "Cache-Control: no-store")])
+        return head.encode() + b"\r\n\r\n" + body
+
+    cli.expect(cli.parse(frame("HTTP/1.1 404 Not Found")), 404, body)
+    for status, line in ((410, b"HTTP/1.1 410 Gone"), (429, b"HTTP/1.1 429 Too Many Requests"),
+                         (500, b"HTTP/1.1 500 Internal Server Error")):
+        check(cli.parse(line + b"\r\n\r\n") == (status, [], b""), f"control: a clean {status}")
+    for line in ("BROKEN 404 Not Found", "BROKEN +404", "HTTP/1.0 404 Not Found", "HTTP/1.1 +404 Not Found",
+                 "HTTP/1.1  404 Not Found", "HTTP/1.1 0404 Not Found", "HTTP/1.1 40 Not Found",
+                 "HTTP/1.1 404Not Found", "HTTP/1.1\t404 Not Found", "HTTP/1.1 404", "HTTP/1.1 404 Forbidden",
+                 "HTTP/1.1 404 Not Found "):
+        error = raised(lambda: cli.parse(frame(line)))
+        check(isinstance(error, AssertionError) and str(error) == "status line", f"control: {line!r} was accepted")
+
+
+def probe_requests(cli):
+    check = cli.check
+    clean = b"GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:4100\r\nConnection: close\r\n\r\n"
+    host = b"Host: 127.0.0.1:4100\r\n"
+    for name, request in (("status", clean), ("health", clean), ("overview", clean.replace(b"healthz", b"overview"))):
+        check(cli.probe_sent(request, name, 4100), f"control: a clean {name} request")
+    wrong = {
+        "through the host": clean[:clean.index(b"Connection")],
+        "no blank line": clean[:-2],
+        "two hosts": clean.replace(host, host + host),
+        "another port": clean.replace(b"4100", b"4101"),
+        "an added header": clean.replace(host, host + b"Accept: */*\r\n"),
+        "trailing bytes": clean + b"x",
+        "a credential": clean.replace(host, host + b"Authorization: Bearer " + BEARER.encode() + b"\r\n"),
+        "another path": clean.replace(b"healthz", b"overview"),
+    }
+    for what, request in wrong.items():
+        check(not cli.probe_sent(request, "status", 4100), f"control: {what} was accepted")
+
+
+def route_refusals(cli):
+    check = cli.check
+    missing = b'{"error":{"code":"not_found","message":"Unknown API route"},"revision":2}'
+    unavailable = b'{"error":{"code":"service_unavailable","message":"service_unavailable"}}'
+    locked = ((403, b'{"error":"invalid_host"}'), (403, b'{"error":"invalid_origin"}'),
+              (401, b'{"error":"invalid_bearer"}'), (403, b'{"error":"invalid_csrf"}'), (404, missing),
+              (400, b'{"error":"invalid_path"}'))
+    caps = {"/api/v1/auth/logout": (503, unavailable), "/api/v1/x": (404, missing)}
+    check(cli.LOCKED_REPLIES == locked and cli.CAP_REPLIES == caps, "control: the refusal tables")
+    every = [*locked, *caps.values()]
+    for status, body in every:
+        headers = reply_headers(body, "Cache-Control: no-store")
+        cli.expect((status, headers, body), status, body)
+        wrong = [(status, reply_headers(other, "Cache-Control: no-store"), other)
+                 for _, other in every if other != body]
+        wrong += [(status, headers[:at] + headers[at + 1:], body) for at in range(len(headers))]
+        for bad in wrong:
+            check(isinstance(raised(lambda: cli.expect(bad, status, body)), AssertionError),
+                  f"control: {status} accepted another reply")
+
+
+class Ports:
+    """Scripted sockets whose port is free again the moment it is released.
+    `refused` is the 1-based number of the socket whose bind raises `refusal`.
+    `faults` maps such a number to what its close raises after releasing."""
+
+    def __init__(self, refused=0, faults=None):
+        self.refused, self.bound, self.made = refused, set(), []
+        self.refusal, self.faults = OSError("bind"), faults or {}
+
+    def __call__(self):
+        kernel = self
+
+        class Socket:
+            number, port, closes = len(kernel.made) + 1, None, 0
+
+            def bind(self, _address):
+                if len(kernel.made) == kernel.refused:
+                    raise kernel.refusal
+                self.port = next(port for port in itertools.count(4000) if port not in kernel.bound)
+                kernel.bound.add(self.port)
+
+            def getsockname(self):
+                return ("127.0.0.1", self.port)
+
+            def close(self):
+                self.closes += 1
+                kernel.bound.discard(self.port)
+                if self.number in kernel.faults:
+                    raise kernel.faults[self.number]
+
+        kernel.made.append(Socket())
+        return kernel.made[-1]
+
+
+def port_reservations(cli):
+    check = cli.check
+
+    def released(kernel, count):
+        return not kernel.bound and [sock.closes for sock in kernel.made] == [1] * count
+
+    kernel = Ports()
+    check(cli.free_ports(1, kernel) == cli.free_ports(1, kernel), "control: the script reuses a released port")
+    kernel = Ports()
+    check(cli.free_ports(2, kernel) == [4000, 4001] and released(kernel, 2), "control: two distinct ports")
+    kernel = Ports(refused=2)
+    check(raised(lambda: cli.free_ports(2, kernel)) is kernel.refusal and released(kernel, 2),
+          "control: a failed bind left a socket")
+    kernel, primary = Ports(), ValueError("primary")
+
+    def held(kernel):
+        with cli.reserved_ports(2, kernel):
+            check(kernel.bound == {4000, 4001}, "control: the ports are held together")
+            raise primary
+
+    check(raised(lambda: held(kernel)) is primary and released(kernel, 2), "control: a failed block left a socket")
+    # A failed first close: the second socket is still closed, and the close
+    # error surfaces only when nothing failed before it.
+    first, second = OSError("close first"), OSError("close second")
+    kernel = Ports(faults={1: first})
+    check(raised(lambda: cli.free_ports(2, kernel)) is first and released(kernel, 2),
+          "control: a failed close after a clean body")
+    kernel = Ports(refused=2, faults={1: first})
+    check(raised(lambda: cli.free_ports(2, kernel)) is kernel.refusal and released(kernel, 2),
+          "control: a failed close replaced the bind error")
+    kernel = Ports(faults={1: first})
+    check(raised(lambda: held(kernel)) is primary and released(kernel, 2),
+          "control: a failed close replaced the block error")
+    kernel = Ports(faults={1: first, 2: second})
+    check(raised(lambda: cli.free_ports(2, kernel)) is first and released(kernel, 2),
+          "control: the first of two failed closes")
+
+
 def check_harness(cli, work):
     announcements(cli.check)
     web_servers(cli)
@@ -660,3 +832,8 @@ def check_harness(cli, work):
     verdicts(cli)
     queued_snapshots(cli)
     editor_replies(cli)
+    command_verdicts(cli)
+    status_lines(cli)
+    probe_requests(cli)
+    route_refusals(cli)
+    port_reservations(cli)

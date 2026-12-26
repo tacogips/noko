@@ -67,7 +67,26 @@ REPLAY_TESTS = ["replayed_reads_own_no_storage", "a_refused_allocation_observes_
 # The web replay's authority headers ask for no temporary memory.
 WEB_REPLAY_TESTS = ["authority_formatting_uses_no_temporary_memory", "authority_buffers_hold_any_port"]
 MEMORY = ["-define:ODIN_TEST_THREADS=1", "-define:ODIN_TEST_FAIL_ON_BAD_MEMORY=true"]
-WEB_VECTORS, BOOTSTRAP_VECTORS = 11, 12
+MAX = "18446744073709551615"
+# The boundary rows of the two proofs, inputs and results, written out here: a
+# repeated or edited row must not pass because the count is unchanged.
+WEB_VECTORS = [
+    "sizeAdmit,0,0,0,true", "sizeAdmit,10,10,10,true", "sizeAdmit,11,0,10,false", "sizeAdmit,0,11,10,false",
+    f"sizeAdmit,{MAX},0,10,false", "appendFits,0,0,0,true", "appendFits,4,6,10,true", "appendFits,4,7,10,false",
+    f"appendFits,1,{MAX},{MAX},false", f"appendFits,0,{MAX},{MAX},true", "appendFits,11,0,10,false",
+]
+BOOTSTRAP_VECTORS = [
+    "0,4100,0,0,0,0,1=1,4100,4100,1,0,0,1", "8787,8787,0,0,0,0,1=1,8787,8787,1,0,0,1",
+    "0,4100,1,4100,1,2,1=1,4100,4100,1,2,0,1", "0,4100,1,4200,1,3,1=1,4200,4100,1,3,1,1",
+    "4100,4100,1,4100,0,4,1=1,4100,4100,0,4,1,1",
+    "65535,65535,1,1,1,2147483647,63=1,1,65535,1,2147483647,1,63",
+    "0,0,0,0,0,0,1=0", "8787,8788,0,0,0,0,1=0", "0,4100,1,0,1,2,1=0", "0,4100,1,4100,1,0,1=0",
+    "0,4100,0,0,0,0,9=0", "0,4100,0,0,0,0,33=0",
+]
+# The cases of tests/local_web/cli.py, in the order it runs them for each binary.
+CLI_CASES = ["arguments", "lifecycle", "unsafe_startup", "client", "granted", "unset", "refused_grants",
+             "live_refusals", "mounts"]
+CONSUMER_RECORD = "localweb consumer ok"
 BOOTSTRAP_RUNS = ["launchRead", "changeRead", "disableRestore", "refusal", "rebind", "mounts"]
 BOOTSTRAP_OPS = {"init", "launch", "read", "commit", "damage", "repair", "stop"}
 # name -> (production text, mutated text, witness, first divergent row, field)
@@ -149,6 +168,36 @@ def same_names(found, listed):
     return sorted(found) == sorted(listed) and len(set(listed)) == len(listed)
 
 
+def same_rows(found, expected):
+    """Every row, its inputs and result, once and in the order of the proof."""
+    return found == expected
+
+
+def read_log(path):
+    """A log as it was written: CR and CRLF are not read as LF."""
+    with path.open("r", encoding="utf-8", errors="replace", newline="") as log:
+        return log.read()
+
+
+def check_line_endings(work):
+    """The verdict over bytes in a file, read as `run` reads a log."""
+    cases = [(CONSUMER_RECORD, (CONSUMER_RECORD + "\n").encode(), True),
+             (CONSUMER_RECORD, (CONSUMER_RECORD + "\r").encode(), False),
+             (CONSUMER_RECORD, (CONSUMER_RECORD + "\r\n").encode(), False)]
+    for modes in (["first"], ["first", "second"]):
+        record = journey_record(modes)
+        clean = (record + "\n").encode()
+        cases.append((record, clean, True))
+        for mode in modes:
+            line = f"ok {mode} {CLI_CASES[0]}\n".encode()
+            cases += [(record, clean.replace(line, line[:-1] + ending), False) for ending in (b"\r", b"\r\n")]
+    path = work / "line-endings.log"
+    for number, (record, data, good) in enumerate(cases):
+        path.write_bytes(data)
+        if completed(0, read_log(path), record) != good:
+            sys.exit(f"the gate's own line ending control {number} failed")
+
+
 def check_judgments():
     """The gate's own judgments on literal values, before anything is compiled."""
     trace = "/t/oversizedInput_run.itf.json"
@@ -191,8 +240,39 @@ def check_judgments():
         (1, valid + errors[0]),
         (1, valid + f"{probe}(1:1) Error: Undeclared name: x\n"),
         (1, valid + "Error: out of memory\n"))]
+    accepted.append(completed(0, CONSUMER_RECORD + "\n", CONSUMER_RECORD))
+    refused += [completed(code, text, CONSUMER_RECORD) for code, text in (
+        (0, ""), (0, CONSUMER_RECORD), (0, CONSUMER_RECORD + "\nx\n"), (1, CONSUMER_RECORD + "\n"))]
+    for modes in (["first"], ["first", "second"]):
+        record = journey_record(modes)
+        lines = record.split("\n")
+        accepted += [completed(0, record + "\n", record), len(lines) == 1 + 9 * len(modes)]
+        refused += [completed(code, "".join(f"{line}\n" for line in found), record) for code, found in (
+            (0, []), (0, lines[1:]), (0, lines[:-1]), (0, lines[:-9]), (0, [*lines, lines[-1]]),
+            (0, [lines[0], lines[2], lines[1], *lines[3:]]), (0, [*lines, "x"]), (1, lines))]
+    # An equal count with a repeated row, a changed boundary or a changed answer.
+    for rows, answer, other in ((WEB_VECTORS, "true", "false"), (BOOTSTRAP_VECTORS, "=1,", "=0,")):
+        repeated = [*rows[:-1], rows[0]]
+        boundary = [rows[0].replace("0", "7", 1), *rows[1:]]
+        changed = [rows[0].replace(answer, other, 1), *rows[1:]]
+        accepted.append(same_rows(list(rows), rows))
+        refused += [same_rows(found, rows) for found in (repeated, boundary, changed)]
     if not all(accepted) or any(refused):
         sys.exit(f"the gate's own judgments failed: {accepted} {refused}")
+
+
+def journey_record(modes):
+    """The whole output of cli.py over one binary for each of `modes`."""
+    return "\n".join(["ok harness controls", *(f"ok {mode} {case}" for mode in modes for case in CLI_CASES)])
+
+
+def web_rows(proof):
+    return [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$", proof, re.M)]
+
+
+def bootstrap_rows(proof):
+    return [f"{','.join(inputs.split())}={expected.replace(' ', '')}" for inputs, expected in
+            re.findall(r"^#guard row ([\d ]+) == \[([\d, ]+)\]$", proof, re.M)]
 
 
 def omitted(run, label, replay, traces, vectors):
@@ -212,6 +292,7 @@ def main():
     os.chdir(ROOT)
     run_dir = Path(os.environ["RAVEN_RUN_DIR"]).resolve(strict=True)
     work = Path(tempfile.mkdtemp(prefix="web.", dir=run_dir))
+    check_line_endings(work)
     logs = Path(tempfile.mkdtemp(prefix="web-bootstrap-logs.", dir=ROOT / ".raven"))
     print("logs", logs, flush=True)
     counter = [0]
@@ -222,7 +303,7 @@ def main():
         with log.open("x") as output:
             result = subprocess.run([str(c) for c in command], stdout=output, stderr=subprocess.STDOUT,
                                     stdin=subprocess.DEVNULL, timeout=timeout, cwd=ROOT)
-        text = log.read_text(errors="replace")
+        text = read_log(log)
         if judged is not None:
             good = judged(result.returncode, text)
         elif divergence is not None:
@@ -288,7 +369,7 @@ def main():
     for mode, option in MODES.items():
         run(f"consumer-build-{mode}", ["odin", "build", "tests/local_web/consumer", "-vet", option,
                                        f"-out:{work}/consumer-{mode}"])
-        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"])
+        run(f"consumer-{mode}", [f"{work}/consumer-{mode}"], record=CONSUMER_RECORD)
 
     traces = work / "traces"
     traces.mkdir()
@@ -304,11 +385,10 @@ def main():
     replay = work / "replay"
     run("replay-build", ["odin", "build", "odin/localweb/replay", *check_modes.plain(), "-vet", f"-out:{replay}"])
     run("replay", [replay, *witnesses], record=f"replayed {len(RUNS)}")
-    vectors = [",".join(row) for row in re.findall(r"^#guard (\w+) (\d+) (\d+) (\d+) == (true|false)$",
-                                                  (ROOT / PROOF).read_text(), re.M)]
-    if len(vectors) != WEB_VECTORS:
-        sys.exit("Lean decision vectors are missing")
-    run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {WEB_VECTORS}")
+    vectors = web_rows((ROOT / PROOF).read_text())
+    if not same_rows(vectors, WEB_VECTORS):
+        sys.exit("Lean decision vectors differ from the boundary rows")
+    run("replay-vectors", [replay, "vectors", *vectors], record=f"vectors {len(WEB_VECTORS)}")
     omitted(run, "replay", replay, witnesses, vectors)
 
     for name, (source, old, new, witness, row, field, want, got) in MUTANTS.items():
@@ -344,11 +424,10 @@ def main():
     bootstrap_replay = work / "bootstrap-replay"
     run("bootstrap-replay-build", ["odin", "build", BOOTSTRAP_REPLAY, *check_modes.plain(), "-vet", f"-out:{bootstrap_replay}"])
     run("bootstrap-replay", [bootstrap_replay, *documents], record=f"replayed {len(BOOTSTRAP_RUNS)}")
-    rows = [f"{','.join(inputs.split())}={expected.replace(' ', '')}" for inputs, expected in
-            re.findall(r"^#guard row ([\d ]+) == \[([\d, ]+)\]$", (ROOT / BOOTSTRAP_PROOF).read_text(), re.M)]
-    if len(rows) != BOOTSTRAP_VECTORS:
-        sys.exit("Lean bootstrap vectors are missing")
-    run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows], record=f"vectors {BOOTSTRAP_VECTORS}")
+    rows = bootstrap_rows((ROOT / BOOTSTRAP_PROOF).read_text())
+    if not same_rows(rows, BOOTSTRAP_VECTORS):
+        sys.exit("Lean bootstrap vectors differ from the boundary rows")
+    run("bootstrap-vectors", [bootstrap_replay, "vectors", *rows], record=f"vectors {len(BOOTSTRAP_VECTORS)}")
     omitted(run, "bootstrap", bootstrap_replay, documents, rows)
     mounts = json.loads((live / "mounts_run.itf.json").read_text())
     shown = [state["s"]["shown"]["capabilities"] for state in mounts["states"]]
@@ -389,7 +468,8 @@ def main():
         binaries.append(work / mode / "noko")
     fixtures = work / "cli"
     fixtures.mkdir()
-    print(run("cli", ["python", "-B", "tests/local_web/cli.py", fixtures, *binaries]), end="")
+    print(run("cli", ["python", "-B", "tests/local_web/cli.py", fixtures, *binaries],
+              record=journey_record(MODES)), end="")
     print("web-bootstrap gate ok; logs", logs)
 
 

@@ -5,6 +5,7 @@ Usage: cli.py WORK NOKO... Every HOME, record, profile and socket is synthetic
 and lives below WORK. Only loopback is used. Each child is owned, bounded and
 reaped. Secrets are compared, never printed.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -38,6 +39,18 @@ HEALTH = b'{"serviceName":"noko"}'
 API_404 = b'{"error":{"code":"not_found","message":"Unknown API route"},"revision":2}'
 AUTH_503 = b'{"error":{"code":"service_unavailable","message":"service_unavailable"}}'
 AUTH_404 = b'{"error":{"code":"not_found","message":"not_found"}}'
+# The reason phrases of webhost's status lines; any other status reads
+# Internal Server Error.
+REASONS = {200: "OK", 201: "Created", 202: "Accepted", 400: "Bad Request", 401: "Unauthorized", 403: "Forbidden",
+           404: "Not Found", 405: "Method Not Allowed", 408: "Request Timeout", 409: "Conflict", 410: "Gone",
+           413: "Payload Too Large", 415: "Unsupported Media Type", 422: "Unprocessable Entity",
+           429: "Too Many Requests", 431: "Request Header Fields Too Large", 500: "Internal Server Error",
+           503: "Service Unavailable"}
+GRAPHQL_USAGE = b"Usage: noko serve graphql\n\nQuery the running server's GraphQL endpoint.\n"
+MISSING_STATE = b"server state is missing or invalid"
+# Why `serve` must refuse to start over each unsafe state of unsafe_startup.
+STARTUP_CAUSES = {"lock": b"cannot publish server state", "link": b"cannot publish server state",
+                  "loose": b"private server state is unavailable"}
 AUTH_PATHS = ["status", "logout", "register/options", "register/finish", "login/options", "login/finish",
               "device/start", "device/info", "device/poll", "device/cancel"]
 
@@ -166,7 +179,9 @@ def parse(data):
     head, separator, body = data.partition(b"\r\n\r\n")
     check(separator, "incomplete response")
     lines = head.decode("ascii").split("\r\n")
-    return int(lines[0].split(" ")[1]), lines[1:], body
+    status = re.fullmatch(r"HTTP/1\.1 ([0-9]{3}) ([A-Za-z ]+)", lines[0])
+    check(status and REASONS.get(int(status[1]), REASONS[500]) == status[2], "status line")
+    return int(status[1]), lines[1:], body
 
 
 def exchange(port, data, finish=False):
@@ -185,7 +200,7 @@ def expect(response, status, body, no_store=True, head=False):
     wanted[1] = f"Content-Length: {len(body)}"
     if no_store:
         wanted.append(NO_STORE)
-    check(headers == wanted, f"headers {headers}")
+    check(headers == wanted, f"headers of {status} response")
 
 
 def refused(server, response, status, code, head=False):
@@ -194,14 +209,48 @@ def refused(server, response, status, code, head=False):
     expect(server.get("/healthz"), 200, HEALTH, no_store=False)
 
 
+@contextlib.contextmanager
+def reserved_ports(count, make=socket.socket):
+    """`count` distinct loopback ports, all held bound until the block ends.
+    Every socket made is closed once. An earlier failure stays the error;
+    otherwise the first failed close is raised after all were attempted."""
+    sockets, failures = [], []
+    try:
+        for _ in range(count):
+            sockets.append(make())
+            sockets[-1].bind(("127.0.0.1", 0))
+        yield [sock.getsockname()[1] for sock in sockets]
+    finally:
+        for sock in sockets:
+            try:
+                sock.close()
+            except BaseException as error:
+                failures.append(error)
+    if failures:
+        raise failures[0]
+
+
+def free_ports(count, make=socket.socket):
+    """Distinct because they were held together; released before they are used."""
+    with reserved_ports(count, make) as ports:
+        return ports
+
+
 def free_port():
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
+    return free_ports(1)[0]
 
 
 def mode(path):
     return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def helped(result, usage):
+    return result.returncode == 0 and result.stdout == usage and not result.stderr
+
+
+def usage_refused(result):
+    return (result.returncode == 2 and not result.stdout and result.stderr.startswith(b"noko serve: error: ")
+            and len(result.stderr) < 200)
 
 
 def arguments(work, binary):
@@ -210,20 +259,20 @@ def arguments(work, binary):
         result = f.run("serve", *args)
         check(result.returncode == 0 and result.stdout.startswith(b"Usage: noko serve") and not result.stderr,
               f"help {args}")
+    for flag in ("--help", "-h"):
+        check(helped(f.run("serve", "graphql", flag), GRAPHQL_USAGE), f"help graphql {flag}")
     bad = [["--host", "0.0.0.0"], ["--host=localhost"], ["--port", "65536"], ["--port", "x"], ["--port"],
            ["--profile", ".."], ["--profile", "bad/name"], ["--profile", "bad name"], ["--profile="],
            ["--session-store", "x"], ["--pairing-address", "x"], ["--pairing-scope", "x"], ["--web-root", "x"],
-           ["--before-snapshot"], ["--before-snapshot=true"], ["graphql"], ["status", "extra"], ["nope"],
+           ["--before-snapshot"], ["--before-snapshot=true"], ["graphql", "extra"], ["status", "extra"], ["nope"],
            ["--nope", CANARY]]
     for args in bad:
         result = f.run("serve", *args)
-        check(result.returncode == 2 and not result.stdout, f"usage exit {args}")
-        check(result.stderr.startswith(b"noko serve: error: ") and len(result.stderr) < 200, f"usage text {args}")
+        check(usage_refused(result), f"usage refusal {args}")
         check(CANARY.encode() not in result.stderr, "argument echoed")
     check(b"use noko workflow versions --before-snapshot" in f.run("serve", "--before-snapshot").stderr, "snapshot hint")
-    for probe in ("status", "health", "overview"):
-        result = f.run("serve", probe)
-        check(result.returncode == 1 and not result.stdout, "probe without state")
+    for probe in ("status", "health", "overview", "graphql"):
+        check(failed_probe(f.run("serve", probe), MISSING_STATE), f"{probe} without state")
     check(not f.state.exists(), "help, usage or probe created state")
     with socket.socket() as busy:
         busy.bind(("127.0.0.1", 0))
@@ -338,13 +387,16 @@ def routes(server, token):
     expect(server.get("/" + CANARY, ["Authorization: Bearer " + CANARY]), 404, gate("not_found"))
 
 
+# The reply to a body of exactly the route's limit.
+CAP_REPLIES = {"/api/v1/auth/logout": (503, AUTH_503), "/api/v1/x": (404, API_404)}
+
+
 def framing(server):
     own = f"Host: 127.0.0.1:{server.port}\r\n"
     refused(server, server.get("/healthz", length=1), 413, "body_too_large")
     refused(server, server.get("/overview", length=1), 413, "body_too_large")
     for path, cap in (("/api/v1/auth/logout", 65536), ("/api/v1/x", 2 * 1024 * 1024)):
-        response = server.get(path, method="POST", body=b"a" * cap)
-        check(response[0] == (503 if "auth" in path else 404), "exact body limit")
+        expect(server.get(path, method="POST", body=b"a" * cap), *CAP_REPLIES[path])
         refused(server, server.get(path, method="POST", length=cap + 1), 413, "body_too_large")
     chunked = f"POST /api/v1/auth/logout HTTP/1.1\r\n{own}Transfer-Encoding: chunked\r\n\r\n".encode()
     expect(exchange(server.port, chunked + b"10000\r\n" + b"a" * 65536 + b"\r\n0\r\n\r\n"), 503, AUTH_503)
@@ -471,15 +523,13 @@ def lifecycle(work, binary):
 
 
 def unsafe_startup(work, binary):
-    def refused(f):
-        result = f.run("serve", "--port", "0")
-        check(result.returncode == 1 and not result.stdout, "unsafe startup accepted")
-        check(result.stderr.startswith(b"noko serve: error: "), "unsafe startup diagnostic")
+    def refused(f, case):
+        check(failed_probe(f.run("serve", "--port", "0"), STARTUP_CAUSES[case]), f"unsafe startup: {case}")
 
     f = Fixture(work, binary, "lock")
     f.private_dir(f.state)
     f.private_file(f.state / "serve-web.lock", b"", 0o644)
-    refused(f)
+    refused(f, "lock")
     check(not f.record.exists() and mode(f.state / "serve-web.lock") == 0o644, "unsafe lock changed")
 
     f = Fixture(work, binary, "link")
@@ -487,13 +537,14 @@ def unsafe_startup(work, binary):
     target = f.root / "target"
     f.private_file(target, b"keep")
     os.symlink(target, f.record)
-    refused(f)
+    refused(f, "link")
     check(f.record.is_symlink() and target.read_bytes() == b"keep", "unsafe record changed")
 
     f = Fixture(work, binary, "loose")
     f.state.mkdir()
     f.state.chmod(0o755)
-    refused(f)
+    refused(f, "loose")
+    check(mode(f.state) == 0o755, "loose directory changed")
     check(not f.record.exists(), "published in a loose directory")
 
     f = Fixture(work, binary, "announce")
@@ -616,6 +667,16 @@ def timed_out(result):
     return failed_probe(result, b"probe response timed out")
 
 
+def probe_request(name, port):
+    """The whole request of one probe; it carries no credential."""
+    path = "/overview" if name == "overview" else "/healthz"
+    return f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode()
+
+
+def probe_sent(data, name, port):
+    return data == probe_request(name, port)
+
+
 def client(work, binary):
     f = Fixture(work, binary, "client")
     f.private_dir(f.state)
@@ -631,10 +692,7 @@ def client(work, binary):
         finally:
             responder.close()
         check(len(responder.requests) == 1, "one request per probe")
-        request = responder.requests[0].decode()
-        path = "/overview" if name == "overview" else "/healthz"
-        check(request.startswith(f"GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{responder.port}\r\n"), "probe request")
-        check("authorization" not in request.lower(), "probe sent a credential")
+        check(probe_sent(responder.requests[0], name, responder.port), "probe request")
         return result
 
     good = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
@@ -711,10 +769,16 @@ def grant_args(owner, *args):
 
 
 def granted(work, binary):
+    # Held for the whole case, so neither released port below can equal it and
+    # no ephemeral bind can be given it.
+    with reserved_ports(1) as (held,):
+        granted_ports(work, binary, held)
+
+
+def granted_ports(work, binary, held):
     f = Fixture(work, binary, "granted")
     owner = Owner(binary, f.root, f.env)
-    port, other = free_port(), free_port()
-    check(port != other, "two distinct ports")
+    port, other = free_ports(2)
     owner.http(configuredPort=port, isEnabled=True)
 
     def seen(server, configured, enabled=True):
@@ -745,9 +809,10 @@ def granted(work, binary):
         server.stop()
 
     # A zero request stays a request. The configured number never follows it.
+    owner.http(configuredPort=held)
     with Server(f, *grant_args(owner, "--port", "0")) as server:
-        check(server.port != other, "ephemeral port differs")
-        seen(server, other)
+        check(server.port != held, "ephemeral port differs")
+        seen(server, held)
         server.stop()
 
 
@@ -792,6 +857,11 @@ def refused_grants(work, binary):
     refused(["--profile-dir", root], "corrupt image")
     check(image.read_bytes() == CANARY.encode(), "a refused grant wrote")
     image.write_bytes(saved)
+
+
+# Refused before the configuration is read, in the order live_refusals asks.
+LOCKED_REPLIES = ((403, gate("invalid_host")), (403, gate("invalid_origin")), (401, gate("invalid_bearer")),
+                  (403, gate("invalid_csrf")), (404, API_404), (400, gate("invalid_path")))
 
 
 def live_refusals(work, binary):
@@ -847,15 +917,16 @@ def live_refusals(work, binary):
             # Refusals precede configuration reads, so none of them waits.
             own = f"127.0.0.1:{server.port}"
             origin = f"Origin: http://{own}"
-            for path, headers, method, status in (
-                    ("/api/v1/bootstrap", [f"Host: {own}"], "GET", 403),
-                    ("/api/v1/bootstrap", [origin, origin], "GET", 403),
-                    ("/api/v1/bootstrap", ["Authorization: Basic a"], "GET", 401),
-                    ("/api/v1/bootstrap", [origin, "Content-Type: application/json"], "POST", 403),
-                    ("/api/v1/bootstrap", [], "POST", 404),
-                    ("/api/v1/%zz", [], "GET", 400)):
+            locked = (
+                ("/api/v1/bootstrap", [f"Host: {own}"], "GET"),
+                ("/api/v1/bootstrap", [origin, origin], "GET"),
+                ("/api/v1/bootstrap", ["Authorization: Basic a"], "GET"),
+                ("/api/v1/bootstrap", [origin, "Content-Type: application/json"], "POST"),
+                ("/api/v1/bootstrap", [], "POST"),
+                ("/api/v1/%zz", [], "GET"))
+            for (path, headers, method), (status, body) in zip(locked, LOCKED_REPLIES, strict=True):
                 started = time.monotonic()
-                check(server.get(path, headers, method=method)[0] == status, f"refusal {status} {headers}")
+                expect(server.get(path, headers, method=method), status, body)
                 check(time.monotonic() - started < UNBLOCKED_SECONDS, f"refusal {status} read the owner")
             # A foreign authority and an oversized announcement are refused the same way.
             for options, status, code in (
